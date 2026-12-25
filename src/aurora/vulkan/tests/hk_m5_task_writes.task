@@ -1,0 +1,50 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_buffer_reference : require
+/* The writes of one task shader, by the form in test-hk-m5-task-writes-draw.c.
+ * Every invocation adds one to its own word of the draw's target. */
+layout(constant_id = 0) const uint form = 0;
+layout(local_size_x_id = 1) in;
+layout(buffer_reference, std430) buffer Words { uint words[]; };
+layout(set = 0, binding = 0, std430) coherent buffer Target { uint target[]; };
+layout(set = 0, binding = 1, r32ui) uniform coherent uimage2D image;
+layout(push_constant) uniform Push { Words address; uint input_word; };
+struct Payload { uint task; uint value; uint lane[32]; };
+taskPayloadSharedEXT Payload payload;
+shared uint count;
+
+void main()
+{
+   const uint lane = gl_LocalInvocationIndex;
+   const uint index = gl_WorkGroupID.x * gl_WorkGroupSize.x + lane;
+   uint value = target[input_word];
+   if (form == 1u) {
+      if (lane == 0u)
+         count = 0u;
+      memoryBarrierShared();
+      barrier();
+      atomicAdd(count, 1u);
+      memoryBarrierShared();
+      barrier();
+      value += count - gl_WorkGroupSize.x;
+   } else if (form == 2u) {
+      target[index] = target[index] + 1u;
+   } else if (form == 3u) {
+      atomicAdd(target[index], 1u);
+   } else if (form == 4u) {
+      const ivec2 at = ivec2(index % 64u, index / 64u);
+      imageStore(image, at, uvec4(imageLoad(image, at).x + 1u));
+   } else if (form == 5u) {
+      imageAtomicAdd(image, ivec2(index % 64u, index / 64u), 1u);
+   } else if (form == 6u) {
+      address.words[index] = address.words[index] + 1u;
+   } else if (form == 7u) {
+      atomicAdd(address.words[index], 1u);
+   }
+   if (lane == 0u) {
+      payload.task = gl_WorkGroupID.x;
+      payload.value = value;
+   }
+   payload.lane[lane] = index;
+   EmitMeshTasksEXT(gl_WorkGroupID.x + 1u, 1, 1);
+}

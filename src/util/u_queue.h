@@ -48,6 +48,10 @@
 extern "C" {
 #endif
 
+/* Nothing on the critical path waits for this queue's threads. Run them at the
+ * lowest priority and, on CPUs of different capacity, let them fit the
+ * smallest ones however busy they are.
+ */
 #define UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY      (1 << 0)
 #define UTIL_QUEUE_INIT_RESIZE_IF_FULL            (1 << 1)
 #define UTIL_QUEUE_INIT_SET_FULL_THREAD_AFFINITY  (1 << 2)
@@ -57,6 +61,12 @@ extern "C" {
  * ones.
  */
 #define UTIL_QUEUE_INIT_PREFER_BIG_CPUS           (1 << 4)
+/* Like UTIL_QUEUE_INIT_PREFER_BIG_CPUS, but raise the minimum utilisation
+ * clamp to big_cpu_capacity (half the largest CPU's capacity) instead of
+ * big_cpu_min_clamp, keeping the higher big-CPU frequency floor for
+ * latency-sensitive pipelines such as glthread.
+ */
+#define UTIL_QUEUE_INIT_PREFER_BIG_CPUS_HIGH_FLOOR (1 << 5)
 /* Wake a thread which waits for a free slot in a full queue once the queue
  * is half empty instead of after every job.
  */

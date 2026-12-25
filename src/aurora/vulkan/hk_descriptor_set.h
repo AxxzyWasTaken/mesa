@@ -16,6 +16,7 @@
 
 #include "util/list.h"
 #include "util/u_atomic.h"
+#include "util/u_dynarray.h"
 #include "util/vma.h"
 
 struct hk_descriptor_set_layout;
@@ -129,7 +130,8 @@ struct hk_descriptor_pool {
    struct vk_object_base base;
 
    struct list_head sets;
-   /* Recycled zero-dynamic-descriptor set objects, returned on free/reset. */
+   /* Set objects without dynamic descriptors that can be used again, returned
+    * on free/reset. They still own what hk_descriptor_set_release() frees. */
    struct list_head free_sets;
 
    struct agx_bo *bo;
@@ -141,13 +143,20 @@ struct hk_descriptor_pool {
    bool linear;
    uint64_t linear_offset;
 
+   /* Only for linear pools, whose sets all end together: a reference on each
+    * layout the sets use, instead of one for each set. The last ones added are
+    * in held_layouts[], by a hash of the pointer. One that was replaced there
+    * is added again when it is next used. */
+   struct util_dynarray layouts;
+   struct hk_descriptor_set_layout *held_layouts[16];
+
+   /* A set allocated since the last reset has dynamic descriptors, so its
+    * object cannot be used again. */
+   bool has_dynamic_sets;
+
    /* True on pools created by hk_CreateDescriptorPool() whose free_sets list is
     * initialized and drained on destruction. */
    bool recycle_sets;
-
-   /* The pool BO is CPU-cached: every CPU write is cleaned to the point of
-    * coherency as it is made, and queue submission fences those cleans. */
-   bool cpu_cached;
 
    /* True if created with VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT. */
    bool update_after_bind;
@@ -183,8 +192,6 @@ struct hk_descriptor_set {
     * copy into this set, so command-buffer root retention detects in-place
     * descriptor updates. */
    uint32_t update_seq;
-   /* mapped_ptr is in a CPU-cached pool BO (hk_descriptor_pool::cpu_cached). */
-   bool cpu_cached;
 
    /* Exact-image bloom filters for vertex-visible and graphics-visible image
     * descriptors written into this set (monotonic OR of
@@ -208,6 +215,10 @@ struct hk_descriptor_set {
    bool gfx_img_view_unsafe;
    /* True if the pool or layout permits update-after-bind / update-while-pending. */
    bool update_after_bind;
+   /* True when backed by a CPU write-back (AGX_BO_WRITEBACK) descriptor pool
+    * BO and cache maintenance ops are available, so descriptor writes evict
+    * written lines out of CPU L2 (dc civac) before GPU consumption. */
+   bool cpu_cached;
    /* Atomic monotonic flag: true if any fd/dma-buf imported resource has been
     * written or copied into this set. */
    bool has_alias_fd;
@@ -215,6 +226,9 @@ struct hk_descriptor_set {
     * emulation (sampler->minmax_flags != 0) has been written, initialized, or
     * copied into this set. */
    bool has_minmax_sampler;
+   /* Atomic monotonic HK_BORDER_SAMPLER_* bitmask of emulated border samplers
+    * written, initialized, or copied into this set. */
+   uint8_t border_sampler_flags;
 
    /* Optional CPU provenance, for ordinary single-element storage bindings. */
    struct hk_storage_backing *storage_backings;
@@ -267,6 +281,7 @@ struct hk_push_descriptor_set {
    bool gfx_img_view_unsafe;
    bool has_alias_fd;
    bool has_minmax_sampler;
+   uint8_t border_sampler_flags;
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];
 };
 
@@ -292,4 +307,4 @@ bool hk_push_descriptor_set_update_template(
 void hk_get_descriptor(struct hk_device *dev,
                        const VkDescriptorGetInfoEXT *pDescriptorInfo,
                        size_t dataSize, void *pDescriptor,
-                       bool track_desc_buffer_minmax);
+                       bool track_desc_buffer_samplers);

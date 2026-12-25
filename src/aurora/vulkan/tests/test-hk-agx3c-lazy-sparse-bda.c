@@ -21,9 +21,12 @@
  *     is the same with and without sparseResidencyBuffer.
  */
 
+#define _XOPEN_SOURCE 700
+#include <ftw.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/lib/agx_device.h"
@@ -40,6 +43,8 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/blob.h"
+#include "util/disk_cache.h"
+#include "vk_pipeline.h"
 
 #define CHECK(x)                                                               \
    do {                                                                        \
@@ -621,6 +626,24 @@ compile_compute(struct hk_device *dev, nir_shader *nir)
    return compile_compute_with_layouts(dev, nir, 0, NULL);
 }
 
+/* Compile a built-in stage the way vk_meta does. */
+static struct hk_api_shader *
+compile_builtin(struct hk_device *dev,
+                const VkPipelineShaderStageCreateInfo *stage)
+{
+   struct vk_physical_device *pdev = dev->vk.physical;
+   const struct vk_device_shader_ops *ops = dev->vk.shader_ops;
+   const struct spirv_to_nir_options spirv =
+      ops->get_spirv_options(pdev, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
+   const struct nir_shader_compiler_options *options =
+      ops->get_nir_options(pdev, MESA_SHADER_COMPUTE, &vk_robustness_disabled);
+   nir_shader *nir;
+   CHECK(vk_pipeline_shader_stage_to_nir(&dev->vk, 0, stage, &spirv, options,
+                                         NULL, &nir) == VK_SUCCESS);
+   ops->preprocess_nir(pdev, nir, &vk_robustness_disabled);
+   return compile_compute(dev, nir);
+}
+
 static void
 check_direct_refit(struct hk_device *dev)
 {
@@ -639,6 +662,9 @@ check_direct_refit(struct hk_device *dev)
       {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, NULL, 0, sizeof(f16), f16},
    };
 
+   const uint64_t saved_features = dev->dev.params.features;
+   CHECK(saved_features & DRM_ASAHI_FEATURE_SOFT_FAULTS);
+
    for (unsigned i = 0; i < ARRAY_SIZE(modules); i++) {
       const VkPipelineShaderStageCreateInfo stage = {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -646,6 +672,31 @@ check_direct_refit(struct hk_device *dev)
          .stage = VK_SHADER_STAGE_COMPUTE_BIT,
          .pName = "main",
       };
+
+      /* With soft faults the refit takes the deferred twin: no guards until the
+       * device has a sparse residency buffer, the same shader as a device that
+       * never enabled the feature. */
+      CHECK(!hk_m5_direct_refit_versions_reads(dev));
+      struct hk_api_shader *lazy = compile_builtin(dev, &stage);
+      CHECK(lazy->sparse_bda_source != NULL && !lazy->sparse_bda_guarded);
+
+      dev->vk.enabled_features.sparseResidencyBuffer = false;
+      struct hk_api_shader *plain = compile_builtin(dev, &stage);
+      dev->vk.enabled_features.sparseResidencyBuffer = true;
+      CHECK(instrs(lazy) == instrs(plain));
+
+      p_atomic_set(&hk_device_physical(dev)->sparse_bda_residency, 1);
+      struct hk_api_shader *twin = hk_sparse_bda_twin(dev, lazy);
+      CHECK(twin != NULL && twin->sparse_bda_guarded);
+      CHECK(instrs(twin) > instrs(lazy));
+      p_atomic_set(&hk_device_physical(dev)->sparse_bda_residency, 0);
+      hk_api_shader_destroy(&dev->vk, &plain->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &lazy->vk, &dev->vk.alloc);
+
+      /* Without soft faults the shader versions its own reads. */
+      dev->dev.params.features &= ~DRM_ASAHI_FEATURE_SOFT_FAULTS;
+      hk_device_physical(dev)->dev.params.features = dev->dev.params.features;
+      CHECK(hk_m5_direct_refit_versions_reads(dev));
       nir_shader *nir;
       CHECK(hk_m5_direct_refit_stage_to_nir(&dev->vk, &stage, &nir) == VK_SUCCESS);
 
@@ -668,6 +719,8 @@ check_direct_refit(struct hk_device *dev)
       struct hk_api_shader *shader = compile_compute(dev, nir);
       CHECK(instrs(shader) > 0 && shader->sparse_bda_source == NULL);
       hk_api_shader_destroy(&dev->vk, &shader->vk, &dev->vk.alloc);
+      dev->dev.params.features = saved_features;
+      hk_device_physical(dev)->dev.params.features = saved_features;
    }
 }
 
@@ -1185,11 +1238,22 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
       create_single_binding_layout(pdev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
    struct vk_descriptor_set_layout *samp_layouts[1] = {&samp_layout->vk};
 
-   /* 2. Fresh compile with both enabled vs fully lazy compile. */
+   /* 2. Fresh compile with border_emulation=1 stays border-lean unless
+    * assume_border_emulation is set; with assume_border_emulation=true it
+    * eagerly compiles both border and minLod emulation. */
    p_atomic_set(&pdev->border_emulation, 1);
    p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_float);
+   {
+      struct hk_api_shader *lean_border = compile_compute_with_layouts(
+         dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+      CHECK(!lean_border->border_emulating && lean_border->border_source);
+      CHECK(lean_border->min_lod_emulating && !lean_border->min_lod_source);
+      hk_api_shader_destroy(&dev->vk, &lean_border->vk, &dev->vk.alloc);
+   }
+   instance->drirc.performance.assume_border_emulation = true;
    struct hk_api_shader *both_fresh = compile_compute_with_layouts(
       dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+   instance->drirc.performance.assume_border_emulation = false;
    CHECK(both_fresh->border_emulating && both_fresh->min_lod_emulating);
    CHECK(!both_fresh->border_source && !both_fresh->min_lod_source);
 
@@ -1251,6 +1315,20 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
                &dev->vk, &reader, hk_shader_binary_version(chip),
                &dev->vk.alloc, &deser) == VK_SUCCESS &&
             deser != NULL);
+      struct hk_api_shader *d10_lean =
+         container_of(deser, struct hk_api_shader, vk);
+      CHECK(!d10_lean->border_emulating && d10_lean->border_source);
+      CHECK(!d10_lean->min_lod_emulating && d10_lean->min_lod_source);
+      hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
+
+      instance->drirc.performance.assume_border_emulation = true;
+      deser = NULL;
+      blob_reader_init(&reader, lazy_blob.data, lazy_blob.size);
+      CHECK(hk_device_shader_ops.deserialize(
+               &dev->vk, &reader, hk_shader_binary_version(chip),
+               &dev->vk.alloc, &deser) == VK_SUCCESS &&
+            deser != NULL);
+      instance->drirc.performance.assume_border_emulation = false;
       struct hk_api_shader *d10 = container_of(deser, struct hk_api_shader, vk);
       CHECK(d10->border_emulating && !d10->border_source);
       CHECK(!d10->min_lod_emulating && d10->min_lod_source);
@@ -1288,13 +1366,29 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
       CHECK(instrs(d01_border) == instrs(both_fresh));
       hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
 
-      /* (1, 1): eagerly promotes both border and minLod in one step. */
+      /* (1, 1): stays border-lean while promoting minLod without
+       * assume_border_emulation, and eagerly promotes both when
+       * assume_border_emulation is enabled. */
       deser = NULL;
       blob_reader_init(&reader, lazy_blob.data, lazy_blob.size);
       CHECK(hk_device_shader_ops.deserialize(
                &dev->vk, &reader, hk_shader_binary_version(chip),
                &dev->vk.alloc, &deser) == VK_SUCCESS &&
             deser != NULL);
+      struct hk_api_shader *d11_lean =
+         container_of(deser, struct hk_api_shader, vk);
+      CHECK(!d11_lean->border_emulating && d11_lean->border_source);
+      CHECK(d11_lean->min_lod_emulating && !d11_lean->min_lod_source);
+      hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
+
+      instance->drirc.performance.assume_border_emulation = true;
+      deser = NULL;
+      blob_reader_init(&reader, lazy_blob.data, lazy_blob.size);
+      CHECK(hk_device_shader_ops.deserialize(
+               &dev->vk, &reader, hk_shader_binary_version(chip),
+               &dev->vk.alloc, &deser) == VK_SUCCESS &&
+            deser != NULL);
+      instance->drirc.performance.assume_border_emulation = false;
       struct hk_api_shader *d11 = container_of(deser, struct hk_api_shader, vk);
       CHECK(d11->border_emulating && !d11->border_source);
       CHECK(d11->min_lod_emulating && !d11->min_lod_source);
@@ -1318,8 +1412,8 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
    CHECK(!a_both->border_source && !a_both->min_lod_source);
    CHECK(instrs(a_both) == instrs(both_fresh));
 
-   /* 4. Flip minLod first: hk_min_lod_twin() compiles a twin (twin_of != NULL),
-    * which keeps custom-border emulation in as well and matches both_fresh. */
+   /* 4. Flip minLod first: hk_min_lod_twin() is non-poisoning and keeps
+    * border emulation deferred; promoting border afterward matches both_fresh. */
    p_atomic_set(&pdev->border_emulation, 0);
    p_atomic_set(&pdev->min_lod_emulation_mask, 0);
    struct hk_api_shader *lazy_b = compile_compute_with_layouts(
@@ -1329,8 +1423,12 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
    p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_float);
    struct hk_api_shader *b_min_lod = hk_min_lod_twin(dev, lazy_b);
    CHECK(b_min_lod && b_min_lod->min_lod_emulating && !b_min_lod->min_lod_source);
-   CHECK(b_min_lod->border_emulating && !b_min_lod->border_source);
-   CHECK(instrs(b_min_lod) == instrs(both_fresh));
+   CHECK(!b_min_lod->border_emulating && b_min_lod->border_source);
+   p_atomic_set(&pdev->border_emulation, 1);
+   struct hk_api_shader *b_both = hk_border_twin(dev, b_min_lod);
+   CHECK(b_both && b_both->border_emulating && !b_both->border_source);
+   CHECK(b_both->min_lod_emulating && !b_both->min_lod_source);
+   CHECK(instrs(b_both) == instrs(both_fresh));
 
    fprintf(stderr,
            "chip %u AGX2 lazy border+min_lod: both=%u border_only=%u "
@@ -1413,22 +1511,26 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
          CHECK(!eager_s->border_source && !eager_s->minmax_source &&
                !eager_s->min_lod_source && !eager_s->lod_bias_source);
          if (agx_chip_sampler_generation(chip) == AGX_SAMPLER_GENERATION_GEN5) {
+            instance->drirc.performance.assume_border_emulation = true;
             p_atomic_set(&pdev->border_emulation, 1);
             p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_float);
             p_atomic_set(&pdev->lod_bias_emulation, HK_LOD_BIAS_EMU_ALL);
             struct hk_api_shader *all_fresh = compile_compute_with_layouts(
                dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+            instance->drirc.performance.assume_border_emulation = false;
             CHECK(instrs(eager_s) == instrs(all_fresh));
             hk_api_shader_destroy(&dev->vk, &all_fresh->vk, &dev->vk.alloc);
             p_atomic_set(&pdev->border_emulation, 0);
             p_atomic_set(&pdev->min_lod_emulation_mask, 0);
             p_atomic_set(&pdev->lod_bias_emulation, 0);
          } else {
+            instance->drirc.performance.assume_border_emulation = true;
             p_atomic_set(&pdev->border_emulation, 1);
             p_atomic_set(&pdev->minmax_emulation, 1);
             p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_float);
             struct hk_api_shader *all_fresh = compile_compute_with_layouts(
                dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+            instance->drirc.performance.assume_border_emulation = false;
             /* Descriptor-scoped minmax stays lazy even when minmax_emulation=1. */
             CHECK(!all_fresh->minmax_emulating && all_fresh->minmax_source != NULL);
             struct hk_api_shader *all_with_minmax =
@@ -2056,11 +2158,20 @@ check_g17p_lazy_border(void)
    struct vk_descriptor_set_layout *samp_layouts[1] = {&samp_layout->vk};
 
    /* G17P border emulation must still defer cleanly with the alt clamp-to-1
-    * branch inside the custom-border if, and hk_border_twin() must recover
-    * the exact emulating shader once border_emulation transitions 0 -> 1. */
+    * branch inside the custom-border if, stay lean even when border_emulation=1
+    * without assume_border_emulation, and hk_border_twin() must recover the
+    * exact emulating shader once border_emulation transitions 0 -> 1. */
    p_atomic_set(&pdev->border_emulation, 1);
+   {
+      struct hk_api_shader *lean_at_1 = compile_compute_with_layouts(
+         dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+      CHECK(!lean_at_1->border_emulating && lean_at_1->border_source != NULL);
+      hk_api_shader_destroy(&dev->vk, &lean_at_1->vk, &dev->vk.alloc);
+   }
+   instance->drirc.performance.assume_border_emulation = true;
    struct hk_api_shader *eager = compile_compute_with_layouts(
       dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+   instance->drirc.performance.assume_border_emulation = false;
    CHECK(eager->border_emulating && !eager->border_source);
 
    p_atomic_set(&pdev->border_emulation, 0);
@@ -2131,8 +2242,16 @@ check_native_lazy_border_late_layouts(enum agx_chip chip)
    struct vk_descriptor_set_layout *samp_layouts[1] = {&samp_layout->vk};
 
    p_atomic_set(&pdev->border_emulation, 1);
+   {
+      struct hk_api_shader *lean_at_1 = compile_compute_with_layouts(
+         dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+      CHECK(!lean_at_1->border_emulating && lean_at_1->border_source != NULL);
+      hk_api_shader_destroy(&dev->vk, &lean_at_1->vk, &dev->vk.alloc);
+   }
+   instance->drirc.performance.assume_border_emulation = true;
    struct hk_api_shader *eager = compile_compute_with_layouts(
       dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+   instance->drirc.performance.assume_border_emulation = false;
    CHECK(eager->border_emulating && !eager->border_source);
 
    p_atomic_set(&pdev->border_emulation, 0);
@@ -2229,6 +2348,461 @@ check_native_lazy_border_late_layouts(enum agx_chip chip)
    free(instance);
 }
 
+/* Sample one texture in both arms of a branch, as game shaders do to filter
+ * near a surface and read a single texel otherwise. The size query orders the
+ * first arm differently, so tail merging can only sink the end of the arms:
+ * the border emulation moves below the branch while its condition stays
+ * behind and turns into a phi. */
+static nir_shader *
+build_branchy_sampled_2d_fragment_shader(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "lazy border tail merge");
+   b.shader->info.internal = false;
+
+   nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in,
+                                          glsl_vec_type(3), "uv_select");
+   in->data.location = VARYING_SLOT_VAR0;
+   nir_def *coord = nir_load_var(&b, in);
+   nir_def *uv = nir_trim_vector(&b, coord, 2);
+
+   nir_variable *var = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "combined_sampler");
+   var->data.descriptor_set = 0;
+   var->data.binding = 0;
+
+   nir_def *texel[2];
+   nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, coord, 2), 0.5));
+   for (unsigned i = 0; i < ARRAY_SIZE(texel); ++i) {
+      if (i)
+         nir_push_else(&b, NULL);
+
+      nir_deref_instr *deref = nir_build_deref_var(&b, var);
+      nir_def *lod = nir_imm_float(&b, 0.0f);
+      nir_def *arm_uv = uv;
+      if (i == 0) {
+         nir_def *size = nir_txs(&b, .texture_deref = deref);
+         arm_uv = nir_fadd(
+            &b, uv, nir_fdiv(&b, nir_imm_vec2(&b, 0.25f, 0.25f),
+                             nir_i2f32(&b, size)));
+      }
+
+      nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+      txl->op = nir_texop_txl;
+      txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      txl->coord_components = 2;
+      txl->dest_type = nir_type_float32;
+      txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+      txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+      txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, arm_uv);
+      txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      nir_def_init(&txl->instr, &txl->def, 4, 32);
+      nir_builder_instr_insert(&b, &txl->instr);
+      texel[i] = &txl->def;
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "color");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&b, out, nir_if_phi(&b, texel[0], texel[1]), 0xf);
+   return b.shader;
+}
+
+static nir_shader *
+build_branchy_sampled_2d_compute_shader(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "lazy border tail merge cs");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *var = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "combined_sampler");
+   var->data.descriptor_set = 0;
+   var->data.binding = 0;
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *tid = nir_channel(&b, gid, 0);
+   nir_def *uv = nir_fmul_imm(
+      &b, nir_u2f32(&b, nir_vec2(&b, tid, nir_channel(&b, gid, 1))), 0.0625f);
+
+   nir_def *texel[2];
+   nir_push_if(&b, nir_ult_imm(&b, tid, 16));
+   for (unsigned i = 0; i < ARRAY_SIZE(texel); ++i) {
+      if (i)
+         nir_push_else(&b, NULL);
+
+      nir_deref_instr *deref = nir_build_deref_var(&b, var);
+      nir_def *lod = nir_imm_float(&b, 0.0f);
+      nir_def *arm_uv = uv;
+      if (i == 0) {
+         nir_def *size = nir_txs(&b, .texture_deref = deref);
+         arm_uv = nir_fadd(
+            &b, uv, nir_fdiv(&b, nir_imm_vec2(&b, 0.25f, 0.25f),
+                             nir_i2f32(&b, size)));
+      }
+
+      nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+      txl->op = nir_texop_txl;
+      txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      txl->coord_components = 2;
+      txl->dest_type = nir_type_float32;
+      txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+      txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+      txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, arm_uv);
+      txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      nir_def_init(&txl->instr, &txl->def, 4, 32);
+      nir_builder_instr_insert(&b, &txl->instr);
+      texel[i] = &txl->def;
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_def *res = nir_if_phi(&b, texel[0], texel[1]);
+   store_global_result(&b, nir_f2u32(&b, nir_channel(&b, res, 0)));
+   return b.shader;
+}
+
+static nir_def *
+emit_tail_mergeable_alu_suffix(nir_builder *b, nir_def *x, nir_def *y)
+{
+   for (unsigned k = 0; k < 28; ++k) {
+      nir_def *r = nir_frcp(b, nir_fadd_imm(b, nir_fabs(b, x), 1.5f + 0.01f * k));
+      x = nir_fadd(b, nir_fmul(b, x, y), r);
+   }
+   return x;
+}
+
+/* Contrasting workload: non-border compute shader relying on
+ * agx_nir_opt_tail_merge_if (exceeds peephole_select limit so only structural
+ * tail-merging collapses the shared suffix). */
+static nir_shader *
+build_non_border_tail_merge_compute_shader(bool mergeable)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "non-border tail merge cs");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *tid = nir_channel(&b, gid, 0);
+   nir_def *f0 = nir_u2f32(&b, tid);
+   nir_def *f1 = nir_u2f32(&b, nir_channel(&b, gid, 1));
+
+   nir_def *arm[2];
+   nir_push_if(&b, nir_ult_imm(&b, tid, 16));
+   arm[0] = emit_tail_mergeable_alu_suffix(
+      &b, nir_fmul_imm(&b, f0, 0.25f), nir_fadd_imm(&b, f1, 1.0f));
+   nir_push_else(&b, NULL);
+   if (mergeable) {
+      arm[1] = emit_tail_mergeable_alu_suffix(
+         &b, nir_fmul_imm(&b, f0, 0.75f), nir_fadd_imm(&b, f1, 2.0f));
+   } else {
+      nir_def *x = nir_fmul_imm(&b, f0, 0.75f);
+      nir_def *y = nir_fadd_imm(&b, f1, 2.0f);
+      for (unsigned k = 0; k < 28; ++k) {
+         nir_def *r = nir_frsq(&b, nir_fadd_imm(&b, nir_fabs(&b, x), 1.5f + 0.01f * k));
+         x = nir_fadd(&b, nir_fmul(&b, x, y), r);
+      }
+      arm[1] = x;
+   }
+   nir_pop_if(&b, NULL);
+
+   store_global_result(&b, nir_f2u32(&b, nir_if_phi(&b, arm[0], arm[1])));
+   return b.shader;
+}
+
+/* Contrasting workload: compute shader with BOTH a custom-border-lowered
+ * texture sample (triggering defer_border_merge) AND a separate large
+ * non-border if/else diamond that still relies on agx_nir_opt_tail_merge_if
+ * running in agx_optimize_nir after hk_find_border_emulation(). */
+static nir_shader *
+build_border_plus_tail_merge_compute_shader(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "border plus tail merge cs");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *var = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_sampler_type(GLSL_SAMPLER_DIM_2D, false, false, GLSL_TYPE_FLOAT),
+      "combined_sampler");
+   var->data.descriptor_set = 0;
+   var->data.binding = 0;
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *tid = nir_channel(&b, gid, 0);
+   nir_def *f0 = nir_u2f32(&b, tid);
+   nir_def *f1 = nir_u2f32(&b, nir_channel(&b, gid, 1));
+   nir_def *uv = nir_fmul_imm(&b, nir_vec2(&b, f0, f1), 0.0625f);
+
+   nir_deref_instr *deref = nir_build_deref_var(&b, var);
+   nir_tex_instr *txl = nir_tex_instr_create(b.shader, 4);
+   txl->op = nir_texop_txl;
+   txl->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   txl->coord_components = 2;
+   txl->dest_type = nir_type_float32;
+   txl->src[0] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &deref->def);
+   txl->src[1] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &deref->def);
+   txl->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+   txl->src[3] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+   nir_def_init(&txl->instr, &txl->def, 4, 32);
+   nir_builder_instr_insert(&b, &txl->instr);
+
+   nir_def *s0 = nir_channel(&b, &txl->def, 0);
+   nir_def *s1 = nir_channel(&b, &txl->def, 1);
+
+   nir_def *arm[2];
+   nir_push_if(&b, nir_ult_imm(&b, tid, 16));
+   arm[0] = emit_tail_mergeable_alu_suffix(&b, s0, nir_fadd_imm(&b, f1, 1.0f));
+   nir_push_else(&b, NULL);
+   arm[1] = emit_tail_mergeable_alu_suffix(&b, s1, nir_fadd_imm(&b, f1, 2.0f));
+   nir_pop_if(&b, NULL);
+
+   store_global_result(&b, nir_f2u32(&b, nir_if_phi(&b, arm[0], arm[1])));
+   return b.shader;
+}
+
+static struct hk_api_shader *
+compile_branchy_fragment(struct hk_device *dev,
+                         struct vk_descriptor_set_layout *const *set_layouts)
+{
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = build_branchy_sampled_2d_fragment_shader(),
+      .robustness = &vk_robustness_disabled,
+      .set_layout_count = 1,
+      .set_layouts = set_layouts,
+   };
+   struct vk_shader *vk_shader = NULL;
+   VkResult res = hk_device_shader_ops.compile(
+      &dev->vk, 1, &info, NULL, &dev->vk.enabled_features, &dev->vk.alloc,
+      &vk_shader);
+   CHECK(res == VK_SUCCESS && vk_shader != NULL);
+   return container_of(vk_shader, struct hk_api_shader, vk);
+}
+
+/* Border emulation must stay removable from lazy-border shaders whose arms
+ * tail merging would otherwise combine before the variant is selected, while
+ * non-patchable late-bound shaders keep early tail merging. */
+static void
+check_lazy_border_tail_merge(enum agx_chip chip)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+
+   instance->vk.base.type = VK_OBJECT_TYPE_INSTANCE;
+   instance->vk.base.client_visible = true;
+   instance->vk.app_info.api_version = VK_API_VERSION_1_4;
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   list_inithead(&instance->vk.debug_report.callbacks);
+
+   pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = chip;
+   pdev->dev.params.num_clusters_total = 2;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->vk.properties.subgroupSize = 32;
+   pdev->vk.properties.minSubgroupSize = 32;
+   pdev->vk.properties.maxSubgroupSize = 32;
+   pdev->vk.properties.subgroupSupportedOperations = 0x1ff;
+   pdev->vk.properties.subgroupSupportedStages =
+      VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+   pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat16 = true;
+   pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat32 = true;
+   memset(&pdev->vk.supported_features, 1, sizeof(pdev->vk.supported_features));
+   memset(&pdev->vk.supported_extensions, 1,
+          sizeof(pdev->vk.supported_extensions));
+
+   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.shader_ops = &hk_device_shader_ops;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->vk.robustness_state = vk_robustness_disabled;
+   dev->vk.enabled_features.customBorderColors = true;
+   dev->dev = pdev->dev;
+   CHECK(hk_init_internal_shaders(&dev->prolog_epilog) == VK_SUCCESS);
+
+   struct hk_descriptor_set_layout *layout = create_single_binding_layout(
+      pdev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+   struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+
+   p_atomic_set(&pdev->border_emulation, 1);
+   {
+      struct hk_api_shader *lean_at_1 = compile_branchy_fragment(dev, layouts);
+      CHECK(!lean_at_1->border_emulating && lean_at_1->border_source != NULL);
+      hk_api_shader_destroy(&dev->vk, &lean_at_1->vk, &dev->vk.alloc);
+   }
+   instance->drirc.performance.assume_border_emulation = true;
+   struct hk_api_shader *eager = compile_branchy_fragment(dev, layouts);
+   instance->drirc.performance.assume_border_emulation = false;
+   CHECK(!eager->border_source);
+
+   p_atomic_set(&pdev->border_emulation, 0);
+   struct hk_api_shader *lazy = compile_branchy_fragment(dev, layouts);
+   fprintf(stderr, "chip %u border tail merge: emulated=%u, border-free=%u\n",
+           chip, instrs(eager), instrs(lazy));
+   CHECK(lazy->border_source && !lazy->border_emulating);
+   CHECK(instrs(lazy) < instrs(eager));
+
+   p_atomic_set(&pdev->border_emulation, 1);
+   struct hk_api_shader *twin = hk_border_twin(dev, lazy);
+   CHECK(twin && twin->border_emulating && !twin->border_source);
+   CHECK(instrs(twin) > instrs(lazy));
+
+   /* Compute stage: same branchy border-emulation pattern must stay removable
+    * when border_emulation == 0 and promote cleanly on 0 -> 1 transition. */
+   p_atomic_set(&pdev->border_emulation, 1);
+   instance->drirc.performance.assume_border_emulation = true;
+   struct hk_api_shader *eager_cs = compile_compute_with_layouts(
+      dev, build_branchy_sampled_2d_compute_shader(), 1, layouts);
+   instance->drirc.performance.assume_border_emulation = false;
+   CHECK(!eager_cs->border_source);
+
+   p_atomic_set(&pdev->border_emulation, 0);
+   struct hk_api_shader *lazy_cs = compile_compute_with_layouts(
+      dev, build_branchy_sampled_2d_compute_shader(), 1, layouts);
+   CHECK(lazy_cs->border_source && !lazy_cs->border_emulating);
+   CHECK(instrs(lazy_cs) < instrs(eager_cs));
+
+   p_atomic_set(&pdev->border_emulation, 1);
+   struct hk_api_shader *twin_cs = hk_border_twin(dev, lazy_cs);
+   CHECK(twin_cs && twin_cs->border_emulating && !twin_cs->border_source);
+   const struct agx2_stats *st_ec = &hk_only_variant(eager_cs)->b.info.stats;
+   const struct agx2_stats *st_lc = &hk_only_variant(lazy_cs)->b.info.stats;
+   const struct agx2_stats *st_tc = &hk_only_variant(twin_cs)->b.info.stats;
+   fprintf(stderr,
+           "chip %u compute border tail merge: emulated=%u (gprs=%u), "
+           "border-free=%u (gprs=%u), twin=%u (gprs=%u)\n",
+           chip, st_ec->instrs, st_ec->gprs, st_lc->instrs, st_lc->gprs,
+           st_tc->instrs, st_tc->gprs);
+   CHECK(st_tc->instrs > st_lc->instrs);
+   CHECK(st_tc->instrs <= st_ec->instrs + 4);
+   CHECK(st_tc->threads == st_ec->threads);
+   CHECK(st_tc->spills == st_ec->spills && st_tc->fills == st_ec->fills);
+
+   /* Late-bound UPDATE_AFTER_BIND compute layout:
+    * - when late lazy twins are enabled, border emulation is removable so
+    *   deferral strips it just like static layouts;
+    * - when late lazy twins are disabled (non-patchable, like TCS/TES/GS),
+    *   border_removable is false so early tail-merge runs and matches eager. */
+   {
+      struct hk_descriptor_set_layout *uab_layout =
+         create_single_binding_layout(
+            pdev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+      uab_layout->vk.flags =
+         VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+      uab_layout->binding[0].flags =
+         VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+      uab_layout->has_update_after_bind = true;
+      struct vk_descriptor_set_layout *uab_layouts[1] = {&uab_layout->vk};
+
+      p_atomic_set(&pdev->border_emulation, 0);
+      struct hk_api_shader *uab_lazy = compile_compute_with_layouts(
+         dev, build_branchy_sampled_2d_compute_shader(), 1, uab_layouts);
+      CHECK(uab_lazy->border_source && !uab_lazy->border_emulating);
+      CHECK(instrs(uab_lazy) == instrs(lazy_cs));
+
+      dev->disable_late_desc_lazy_twins = true;
+      p_atomic_set(&pdev->border_emulation, 1);
+      struct hk_api_shader *uab_eager = compile_compute_with_layouts(
+         dev, build_branchy_sampled_2d_compute_shader(), 1, uab_layouts);
+      p_atomic_set(&pdev->border_emulation, 0);
+      struct hk_api_shader *uab_nopatch = compile_compute_with_layouts(
+         dev, build_branchy_sampled_2d_compute_shader(), 1, uab_layouts);
+      dev->disable_late_desc_lazy_twins = false;
+      const struct agx2_stats *st_ue =
+         &hk_only_variant(uab_eager)->b.info.stats;
+      const struct agx2_stats *st_unp =
+         &hk_only_variant(uab_nopatch)->b.info.stats;
+      CHECK(!uab_nopatch->border_source && !uab_nopatch->border_emulating);
+      CHECK(st_unp->instrs == st_ue->instrs);
+      CHECK(st_unp->gprs == st_ue->gprs);
+      CHECK(st_unp->code_size == st_ue->code_size);
+
+      hk_api_shader_destroy(&dev->vk, &uab_nopatch->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &uab_eager->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &uab_lazy->vk, &dev->vk.alloc);
+      free(uab_layout);
+   }
+
+   /* Contrasting workload 1: non-border compute shader relying on
+    * agx_nir_opt_tail_merge_if compiles identically regardless of
+    * border_emulation and still tail-merges vs unmergeable control. */
+   p_atomic_set(&pdev->border_emulation, 0);
+   struct hk_api_shader *nb_0 = compile_compute_with_layouts(
+      dev, build_non_border_tail_merge_compute_shader(true), 0, NULL);
+   struct hk_api_shader *nb_unmerged = compile_compute_with_layouts(
+      dev, build_non_border_tail_merge_compute_shader(false), 0, NULL);
+   p_atomic_set(&pdev->border_emulation, 1);
+   struct hk_api_shader *nb_1 = compile_compute_with_layouts(
+      dev, build_non_border_tail_merge_compute_shader(true), 0, NULL);
+   const struct agx2_stats *st_nb0 = &hk_only_variant(nb_0)->b.info.stats;
+   const struct agx2_stats *st_nb1 = &hk_only_variant(nb_1)->b.info.stats;
+   CHECK(!nb_0->border_source && !nb_0->border_emulating);
+   CHECK(st_nb0->instrs == st_nb1->instrs);
+   CHECK(st_nb0->gprs == st_nb1->gprs);
+   CHECK(st_nb0->threads == st_nb1->threads);
+   CHECK(st_nb0->spills == st_nb1->spills && st_nb0->fills == st_nb1->fills);
+   CHECK(st_nb0->instrs < instrs(nb_unmerged));
+
+   /* Contrasting workload 2: compute shader with BOTH border sampling
+    * (deferring early tail-merge) and a separate non-border tail-mergeable
+    * diamond still runs tail-merge in agx_optimize_nir without regressing
+    * instructions, GPRs, or occupancy, and promotes cleanly on 0 -> 1. */
+   p_atomic_set(&pdev->border_emulation, 1);
+   instance->drirc.performance.assume_border_emulation = true;
+   struct hk_api_shader *mix_eager = compile_compute_with_layouts(
+      dev, build_border_plus_tail_merge_compute_shader(), 1, layouts);
+   instance->drirc.performance.assume_border_emulation = false;
+   p_atomic_set(&pdev->border_emulation, 0);
+   struct hk_api_shader *mix_lazy = compile_compute_with_layouts(
+      dev, build_border_plus_tail_merge_compute_shader(), 1, layouts);
+   const struct agx2_stats *st_me = &hk_only_variant(mix_eager)->b.info.stats;
+   const struct agx2_stats *st_ml = &hk_only_variant(mix_lazy)->b.info.stats;
+   CHECK(mix_lazy->border_source && !mix_lazy->border_emulating);
+   CHECK(st_ml->instrs < st_me->instrs);
+   CHECK(st_ml->gprs <= st_me->gprs);
+   CHECK(st_ml->threads >= st_me->threads);
+   CHECK(st_ml->spills <= st_me->spills && st_ml->fills <= st_me->fills);
+   p_atomic_set(&pdev->border_emulation, 1);
+   struct hk_api_shader *mix_twin = hk_border_twin(dev, mix_lazy);
+   CHECK(mix_twin && mix_twin->border_emulating && !mix_twin->border_source);
+   CHECK(instrs(mix_twin) == instrs(mix_eager));
+
+   hk_api_shader_destroy(&dev->vk, &mix_lazy->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &mix_eager->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &nb_1->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &nb_unmerged->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &nb_0->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &lazy_cs->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &eager_cs->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &lazy->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &eager->vk, &dev->vk.alloc);
+   hk_destroy_internal_shaders(dev, &dev->prolog_epilog, false);
+   free(layout);
+   free_fake_bos();
+   free(dev);
+   free(pdev);
+   free(instance);
+}
+
 static void
 check_g17s_residency(void)
 {
@@ -2248,6 +2822,237 @@ check_g17p_residency(void)
    check_g17p_lazy_sparse(false);
 }
 
+static int
+remove_cache_entry(const char *path, const struct stat *sb, int typeflag,
+                   struct FTW *ftwbuf)
+{
+   (void)sb;
+   (void)typeflag;
+   (void)ftwbuf;
+   return remove(path);
+}
+
+/* Verify that loading any of the four emulation twins (min_lod, minmax,
+ * lod_bias, long_texel) from the disk cache preserves its
+ * sparse_bda_deferred_* flag so a later upgrade to a sparse-BDA twin keeps
+ * that emulation instead of silently dropping it. */
+static void
+check_cached_twin_sparse_bda_deferred(void)
+{
+   char dir[] = "/tmp/hk-cached-twin-deferred-XXXXXX";
+   CHECK(mkdtemp(dir));
+   unsetenv("MESA_SHADER_CACHE_DISABLE");
+   setenv("MESA_SHADER_CACHE_DIR", dir, 1);
+
+   const enum agx_chip chip = AGX_CHIP_G16G;
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+
+   instance->vk.base.type = VK_OBJECT_TYPE_INSTANCE;
+   instance->vk.base.client_visible = true;
+   instance->vk.app_info.api_version = VK_API_VERSION_1_4;
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   list_inithead(&instance->vk.debug_report.callbacks);
+   pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+   pdev->vk.instance = &instance->vk;
+   pdev->vk.disk_cache = disk_cache_create("hk-cached-twin-deferred", "test", 0);
+   CHECK(pdev->vk.disk_cache);
+   pdev->dev.chip = chip;
+   pdev->dev.params.num_clusters_total = 1;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   pdev->dev.params.features = DRM_ASAHI_FEATURE_SOFT_FAULTS;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->vk.properties.subgroupSize = 32;
+   pdev->vk.properties.minSubgroupSize = 32;
+   pdev->vk.properties.maxSubgroupSize = 32;
+   pdev->vk.properties.subgroupSupportedOperations = 0x1ff;
+   pdev->vk.properties.subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+   pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat16 = true;
+   pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat32 = true;
+   memset(&pdev->vk.supported_features, 1, sizeof(pdev->vk.supported_features));
+   memset(&pdev->vk.supported_extensions, 1,
+          sizeof(pdev->vk.supported_extensions));
+
+   dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.shader_ops = &hk_device_shader_ops;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->vk.robustness_state = vk_robustness_disabled;
+   dev->vk.enabled_features.sparseResidencyBuffer = true;
+   dev->vk.enabled_features.bufferDeviceAddress = true;
+   dev->vk.enabled_features.minLod = true;
+   dev->vk.enabled_features.samplerFilterMinmax = true;
+   dev->vk.enabled_features.customBorderColors = true;
+   dev->dev = pdev->dev;
+
+   struct hk_descriptor_set_layout *cs_layout = create_single_binding_layout(
+      pdev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
+   struct hk_descriptor_set_layout *tb_layout = create_single_binding_layout(
+      pdev, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+   struct vk_descriptor_set_layout *layouts[2] = {&cs_layout->vk,
+                                                  &tb_layout->vk};
+   const uint32_t min_lod_2d =
+      HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_FLOAT);
+
+   /* 1. min_lod twin loaded from disk cache keeps sparse_bda_deferred_min_lod. */
+   {
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+      p_atomic_set(&pdev->minmax_emulation, 0);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+      p_atomic_set(&pdev->long_texel_buffer, 0);
+
+      struct hk_api_shader *p1 = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, layouts);
+      struct hk_api_shader *p2 = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, layouts);
+      CHECK(p1->min_lod_source && p1->sparse_bda_source);
+      CHECK(p2->min_lod_source && p2->sparse_bda_source);
+
+      p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d);
+      struct hk_api_shader *cold = hk_min_lod_twin(dev, p1);
+      CHECK(cold && cold->min_lod_emulating && cold->sparse_bda_source &&
+            cold->sparse_bda_deferred_min_lod);
+      disk_cache_wait_for_idle(pdev->vk.disk_cache);
+
+      struct hk_api_shader *warm = hk_min_lod_twin(dev, p2);
+      CHECK(warm && warm->min_lod_emulating && warm->sparse_bda_source &&
+            warm->sparse_bda_deferred_min_lod);
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *cold_sp = hk_sparse_bda_twin(dev, cold);
+      struct hk_api_shader *warm_sp = hk_sparse_bda_twin(dev, warm);
+      CHECK(cold_sp && warm_sp && cold_sp->sparse_bda_guarded &&
+            warm_sp->sparse_bda_guarded && warm_sp->min_lod_emulating &&
+            instrs(warm_sp) == instrs(cold_sp));
+
+      hk_api_shader_destroy(&dev->vk, &p2->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &p1->vk, &dev->vk.alloc);
+   }
+
+   /* 2. minmax twin loaded from disk cache keeps sparse_bda_deferred_minmax. */
+   {
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+      p_atomic_set(&pdev->minmax_emulation, 0);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+      p_atomic_set(&pdev->long_texel_buffer, 0);
+
+      struct hk_api_shader *p1 = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, layouts);
+      struct hk_api_shader *p2 = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, layouts);
+      CHECK(p1->minmax_source && p1->sparse_bda_source);
+      CHECK(p2->minmax_source && p2->sparse_bda_source);
+
+      p_atomic_set(&pdev->minmax_emulation, 1);
+      struct hk_api_shader *cold = hk_minmax_twin(dev, p1);
+      CHECK(cold && cold->minmax_emulating && cold->sparse_bda_source &&
+            cold->sparse_bda_deferred_minmax);
+      disk_cache_wait_for_idle(pdev->vk.disk_cache);
+
+      struct hk_api_shader *warm = hk_minmax_twin(dev, p2);
+      CHECK(warm && warm->minmax_emulating && warm->sparse_bda_source &&
+            warm->sparse_bda_deferred_minmax);
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *cold_sp = hk_sparse_bda_twin(dev, cold);
+      struct hk_api_shader *warm_sp = hk_sparse_bda_twin(dev, warm);
+      CHECK(cold_sp && warm_sp && cold_sp->sparse_bda_guarded &&
+            warm_sp->sparse_bda_guarded && warm_sp->minmax_emulating &&
+            instrs(warm_sp) == instrs(cold_sp));
+
+      hk_api_shader_destroy(&dev->vk, &p2->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &p1->vk, &dev->vk.alloc);
+   }
+
+   /* 3. lod_bias twin loaded from disk cache keeps sparse_bda_deferred_lod_bias. */
+   {
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+      p_atomic_set(&pdev->minmax_emulation, 0);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+      p_atomic_set(&pdev->long_texel_buffer, 0);
+
+      struct hk_api_shader *p1 = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, layouts);
+      struct hk_api_shader *p2 = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, layouts);
+      CHECK(p1->lod_bias_source && p1->sparse_bda_source);
+      CHECK(p2->lod_bias_source && p2->sparse_bda_source);
+
+      p_atomic_set(&pdev->lod_bias_emulation, 1);
+      struct hk_api_shader *cold = hk_lod_bias_twin(dev, p1);
+      CHECK(cold && cold->lod_bias_emulating && cold->sparse_bda_source &&
+            cold->sparse_bda_deferred_lod_bias);
+      disk_cache_wait_for_idle(pdev->vk.disk_cache);
+
+      struct hk_api_shader *warm = hk_lod_bias_twin(dev, p2);
+      CHECK(warm && warm->lod_bias_emulating && warm->sparse_bda_source &&
+            warm->sparse_bda_deferred_lod_bias);
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *cold_sp = hk_sparse_bda_twin(dev, cold);
+      struct hk_api_shader *warm_sp = hk_sparse_bda_twin(dev, warm);
+      CHECK(cold_sp && warm_sp && cold_sp->sparse_bda_guarded &&
+            warm_sp->sparse_bda_guarded && warm_sp->lod_bias_emulating &&
+            instrs(warm_sp) == instrs(cold_sp));
+
+      hk_api_shader_destroy(&dev->vk, &p2->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &p1->vk, &dev->vk.alloc);
+   }
+
+   /* 4. long_texel twin loaded from disk cache keeps sparse_bda_deferred_long_texel. */
+   {
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+      p_atomic_set(&pdev->minmax_emulation, 0);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+      p_atomic_set(&pdev->long_texel_buffer, 0);
+
+      struct hk_api_shader *p1 = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, layouts);
+      struct hk_api_shader *p2 = compile_compute_with_layouts(
+         dev, build_minmax_texel_compute_shader(), 2, layouts);
+      CHECK(p1->long_texel_source && p1->sparse_bda_source);
+      CHECK(p2->long_texel_source && p2->sparse_bda_source);
+
+      p_atomic_set(&pdev->long_texel_buffer, 1);
+      struct hk_api_shader *cold = hk_long_texel_twin(dev, p1);
+      CHECK(cold && cold->long_texel_lowered && cold->sparse_bda_source &&
+            cold->sparse_bda_deferred_long_texel);
+      disk_cache_wait_for_idle(pdev->vk.disk_cache);
+
+      struct hk_api_shader *warm = hk_long_texel_twin(dev, p2);
+      CHECK(warm && warm->long_texel_lowered && warm->sparse_bda_source &&
+            warm->sparse_bda_deferred_long_texel);
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *cold_sp = hk_sparse_bda_twin(dev, cold);
+      struct hk_api_shader *warm_sp = hk_sparse_bda_twin(dev, warm);
+      CHECK(cold_sp && warm_sp && cold_sp->sparse_bda_guarded &&
+            warm_sp->sparse_bda_guarded && warm_sp->long_texel_lowered &&
+            instrs(warm_sp) == instrs(cold_sp));
+
+      hk_api_shader_destroy(&dev->vk, &p2->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &p1->vk, &dev->vk.alloc);
+   }
+
+   disk_cache_destroy(pdev->vk.disk_cache);
+   pdev->vk.disk_cache = NULL;
+   free(tb_layout);
+   free(cs_layout);
+   free_fake_bos();
+   free(dev);
+   free(pdev);
+   free(instance);
+   nftw(dir, remove_cache_entry, 8, FTW_DEPTH | FTW_PHYS);
+}
+
 static void
 check_classic_sparse_residency(void)
 {
@@ -2260,6 +3065,7 @@ check_classic_sparse_residency(void)
    check_classic_lazy_sparse(AGX_CHIP_G16G, true);
    check_classic_lazy_sparse(AGX_CHIP_G16G, false);
    check_classic_lazy_sparse(AGX_CHIP_G18G, false);
+   check_cached_twin_sparse_bda_deferred();
 }
 
 static void
@@ -2270,6 +3076,13 @@ check_border_emulation(void)
    check_agx2_lazy_border_min_lod(AGX_CHIP_G14G);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G17P);
    check_agx2_lazy_border_min_lod(AGX_CHIP_G18G);
+   check_lazy_border_tail_merge(AGX_CHIP_G15G);
+   check_lazy_border_tail_merge(AGX_CHIP_G15S);
+   check_lazy_border_tail_merge(AGX_CHIP_G15C);
+   check_lazy_border_tail_merge(AGX_CHIP_G16G);
+   check_lazy_border_tail_merge(AGX_CHIP_G17P);
+   check_lazy_border_tail_merge(AGX_CHIP_G17S);
+   check_lazy_border_tail_merge(AGX_CHIP_G17C);
 }
 
 int

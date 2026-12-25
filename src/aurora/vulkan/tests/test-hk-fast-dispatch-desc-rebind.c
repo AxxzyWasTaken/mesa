@@ -17,6 +17,9 @@
  *   4. Safe declines (AGX3_UNIFORM_DMA_BUFFER, direct storage/txf texture ABI,
  *      push_dirty != 0), atomic rollback on Ioto arena exhaustion, and zero-
  *      range zero-upload no-op rebinds.
+ *   5. A dispatch that launches nothing (a group count of zero, an empty
+ *      shader, or a copy of a buffer to itself) leaves its base group and
+ *      group count in the root: the next dispatch must not launch with them.
  */
 
 #undef NDEBUG
@@ -1048,6 +1051,210 @@ test_declines_rollback_and_zero_range(void)
    printf("PASS test_declines_rollback_and_zero_range\n");
 }
 
+/* The ways to write the root for a dispatch that launches nothing. */
+enum empty_dispatch {
+   EMPTY_ZERO_BASE,     /* the same pipeline, a base group, no groups */
+   EMPTY_ZERO_PIPELINE, /* another pipeline, no groups */
+   EMPTY_SHADER,        /* another pipeline, whose shader is empty */
+   EMPTY_SELF_COPY,     /* another pipeline, which copies a buffer to itself */
+   EMPTY_DISPATCH_COUNT,
+};
+
+static bool
+test_empty_dispatch_root(enum agx_chip chip, bool root_dma,
+                         enum empty_dispatch empty, bool rebind_set)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   f.pdev.dev.chip = chip;
+   f.dev.dev.chip = chip;
+   /* G15 has the fast path only with this launch. */
+   f.dev.dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+   struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
+   struct hk_shader *s = &f.cs_api->variants[0];
+
+   /* A shader that reads its group count and base group, either through the
+    * root pointer or with DMA from the root, next to push constants. */
+   s->info.agx3_root_reads = 0;
+   s->info.agx3_uses_root = !root_dma;
+   s->info.agx3_root_uniform = 0;
+   s->info.set_count = 1;
+   s->root_descriptor_size = hk_root_descriptor_offset(push) + 32;
+   s->b.info.agx3_root_uniform_usage_valid = true;
+   s->b.info.agx3_main_uses_root_uniform = !root_dma;
+   if (root_dma) {
+      s->b.info.agx3_uniform_dma_count = 2;
+      s->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+         .source = AGX3_UNIFORM_DMA_POINTER,
+         .pointer = s->info.agx3_root_uniform,
+         .offset_B = hk_root_descriptor_offset(push),
+         .dest = 32,
+         .halfs = 8,
+      };
+      s->b.info.agx3_uniform_dma[1] = (struct agx3_uniform_dma_span){
+         .source = AGX3_UNIFORM_DMA_POINTER,
+         .pointer = s->info.agx3_root_uniform,
+         .offset_B = hk_root_descriptor_offset(cs.group_count_addr),
+         .dest = 48,
+         .halfs = 8,
+      };
+   }
+
+   const size_t api_size = sizeof(*f.cs_api) + sizeof(f.cs_api->variants[0]);
+   struct hk_api_shader *other = malloc(api_size);
+   CHECK(other != NULL);
+   memcpy(other, f.cs_api, api_size);
+   if (empty == EMPTY_SHADER)
+      other->variants[0].b.info.stats.instrs = 1;
+
+   desc->root.sets[0] = UINT64_C(0x81000000);
+   uint32_t push[4] = {512, 2, 3, 4};
+
+   /* A shader that copies push[0] words from binding 0 to binding 1, which are
+    * the same buffer. Only the driver finds that out, so it needs a vec4
+    * alternate of the shader and the CPU side of the descriptor set. */
+   const struct hk_storage_backing buffer = {
+      .address = UINT64_C(0x90000000), .size = 4096, .handle = 1};
+   struct hk_storage_backing backings[2] = {buffer, buffer};
+   struct hk_descriptor_set set = {.addr = desc->root.sets[0],
+                                   .storage_backings = backings};
+   struct hk_descriptor_set_layout *layout =
+      calloc(1, sizeof(*layout) + 2 * sizeof(layout->binding[0]));
+   CHECK(layout != NULL);
+   if (empty == EMPTY_SELF_COPY) {
+      other->identity_copy4 = s;
+      other->identity_copy4_info = (struct hk_identity_copy4){
+         .kind = HK_IDENTITY_COPY4_LINEAR_COPY,
+         .src_count = 1,
+         .src_binding = 0,
+         .dst_binding = 1,
+         .push_bytes = sizeof(push),
+         .local = {64, 1, 1},
+      };
+      layout->binding_count = 2;
+      for (unsigned i = 0; i < 2; ++i) {
+         layout->binding[i] = (struct hk_descriptor_set_binding_layout){
+            .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .stage_flags = VK_SHADER_STAGE_COMPUTE_BIT,
+            .array_size = 1,
+            .stride = sizeof(struct hk_storage_buffer_address),
+         };
+      }
+      set.layout = layout;
+      desc->sets[0] = &set;
+   }
+
+   hk_CmdPushConstants(cb, vk_pipeline_layout_to_handle(&f.pl),
+                       VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+   hk_CmdDispatchBase(cb, 0, 0, 0, 2, 1, 1);
+   CHECK(cmd->g17p_cs_fast.valid);
+   CHECK(!cmd->g17p_cs_fast.no_group_count);
+   CHECK(cmd->g17p_cs_fast.desc_rebind_ready);
+   CHECK(cmd->g17p_cs_fast.root_inline_ioto == !root_dma);
+   CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 2, 1, 1));
+
+   const uint8_t *current = f.cs.current;
+   switch (empty) {
+   case EMPTY_ZERO_BASE:
+      hk_CmdDispatchBase(cb, 5, 0, 0, 0, 1, 1);
+      break;
+   case EMPTY_ZERO_PIPELINE:
+      hk_cmd_bind_compute_shader(cmd, other);
+      hk_CmdDispatchBase(cb, 0, 0, 0, 0, 1, 1);
+      break;
+   case EMPTY_SHADER:
+      hk_cmd_bind_compute_shader(cmd, other);
+      hk_CmdDispatchBase(cb, 5, 0, 0, 3, 1, 1);
+      break;
+   case EMPTY_SELF_COPY:
+      hk_cmd_bind_compute_shader(cmd, other);
+      hk_CmdDispatchBase(cb, 0, 0, 0, push[0] / 64, 1, 1);
+      break;
+   default:
+      UNREACHABLE("invalid empty dispatch");
+   }
+   hk_cmd_bind_compute_shader(cmd, f.cs_api);
+   CHECK(f.cs.current == current);
+
+   /* Either change makes the next launch take a new root. */
+   if (rebind_set) {
+      desc->root.sets[0] = UINT64_C(0x82000000);
+      desc->generation++;
+      desc->non_push_generation++;
+   } else {
+      push[0] = 10;
+      hk_CmdPushConstants(cb, vk_pipeline_layout_to_handle(&f.pl),
+                          VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
+   }
+   hk_CmdDispatchBase(cb, 0, 0, 0, 2, 1, 1);
+   CHECK(!vk_command_buffer_has_error(&cmd->vk));
+   CHECK((uint8_t *)f.cs.current > current);
+
+   /* The launch loads its uniforms from the root in fast->last_root_ptr. */
+   const struct hk_agx3_direct_dispatch_fast *fast = &cmd->g17p_cs_fast;
+   CHECK(fast->valid);
+   uint32_t launch[11];
+   memcpy(launch, (uint8_t *)f.cs.current - sizeof(launch), sizeof(launch));
+   CHECK(launch[2] == (uint32_t)(fast->program_va >> 6));
+   CHECK(launch[4] == 128 && launch[5] == 1 && launch[6] == 1);
+
+   struct hk_root_descriptor_table root;
+   memset(&root, 0xff, sizeof(root));
+   memcpy(&root, f.root_map + (fast->last_root_ptr - f.root_va.addr),
+          s->root_descriptor_size);
+   uint32_t groups[3];
+   memcpy(groups, f.main_map + (root.cs.group_count_addr - f.main_va.addr),
+          sizeof(groups));
+   const bool ok = !root.cs.base_group[0] && !root.cs.base_group[1] &&
+                   !root.cs.base_group[2] && groups[0] == 2 &&
+                   groups[1] == 1 && groups[2] == 1;
+   if (!ok) {
+      fprintf(stderr,
+              "FAIL chip %u, root %s, empty dispatch %u, new %s: launched "
+              "with base group %u,%u,%u and group count %u,%u,%u\n",
+              chip, root_dma ? "DMA" : "pointer", empty,
+              rebind_set ? "set" : "push constants", root.cs.base_group[0],
+              root.cs.base_group[1], root.cs.base_group[2], groups[0],
+              groups[1], groups[2]);
+   }
+   CHECK(root.sets[0] == desc->root.sets[0]);
+   if (root_dma) {
+      /* The launch can load the push constants from an upload of their own. */
+      const uint8_t *launch_push =
+         fast->last_push_va >= f.root_va.addr
+            ? f.root_map + (fast->last_push_va - f.root_va.addr)
+            : f.main_map + (fast->last_push_va - f.main_va.addr);
+      CHECK(!memcmp(launch_push, push, sizeof(push)));
+   } else {
+      CHECK(!memcmp(root.push, push, sizeof(push)));
+   }
+
+   free(layout);
+   free(other);
+   fixture_fini(&f);
+   return ok;
+}
+
+static void
+test_empty_dispatch_roots(void)
+{
+   /* Every chip that has the fast path. */
+   static const enum agx_chip chips[] = {
+      AGX_CHIP_G15G, AGX_CHIP_G15S, AGX_CHIP_G15C, AGX_CHIP_G16G, AGX_CHIP_G17P,
+   };
+   unsigned failed = 0;
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned empty = 0; empty < EMPTY_DISPATCH_COUNT; ++empty) {
+         for (unsigned i = 0; i < 4; ++i)
+            failed += !test_empty_dispatch_root(chips[c], i & 1, empty, i & 2);
+      }
+   }
+   CHECK(!failed);
+   printf("PASS test_empty_dispatch_roots\n");
+}
+
 int
 main(void)
 {
@@ -1055,5 +1262,6 @@ main(void)
    test_general_root_dynbuf_and_set_rebind();
    test_barriered_g17p_cs_cache_desc_rebind();
    test_declines_rollback_and_zero_range();
+   test_empty_dispatch_roots();
    return 0;
 }

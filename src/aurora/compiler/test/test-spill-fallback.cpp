@@ -2,20 +2,15 @@
 #include <gtest/gtest.h>
 #include "agx_debug.h"
 #include "agx_test.h"
+#include "agx_test_spill.h"
 
 /* The remat-only pass runs where the register file is split statically:
  * AGX2 and AGX3D (agx_has_static_register_split()). The spiller itself takes
  * any encoding, so the tests also keep the AGX3 keys they were written with.
  */
-struct remat_key {
-   enum agx_isa_encoding encoding;
-   enum agx_chip chip;
-   bool emit_agx3d;
-};
-
-static const remat_key remat_keys[] = {
-   {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G14G, false},
-   {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+static const enum agx_chip remat_chips[] = {
+   AGX_CHIP_G14G,
+   AGX_CHIP_G18G,
 };
 
 /* The remat-only pass is an occupancy optimization of a program that already
@@ -26,16 +21,14 @@ static const remat_key remat_keys[] = {
  * fragment preambles recompile without rematerialization.
  */
 static void
-remat_only_keeps_phi_webs_in_registers(const remat_key &k)
+remat_only_keeps_phi_webs_in_registers(enum agx_chip chip)
 {
    for (unsigned mode = 0; mode < 4; ++mode) {
       SCOPED_TRACE(mode);
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
-      key.dev.encoding = k.encoding;
-      key.dev.chip = k.chip;
-      key.dev.emit_agx3d = k.emit_agx3d;
+      agx_device_key_set_target(&key.dev, chip);
       key.has_scratch = true;
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_COMPUTE;
@@ -91,11 +84,10 @@ remat_only_keeps_phi_webs_in_registers(const remat_key &k)
 
 TEST(SpillFallback, RematOnlyKeepsPhiWebsInRegisters)
 {
-   remat_only_keeps_phi_webs_in_registers(
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false});
-   for (const remat_key &k : remat_keys) {
-      SCOPED_TRACE(k.chip);
-      remat_only_keeps_phi_webs_in_registers(k);
+   remat_only_keeps_phi_webs_in_registers(AGX_CHIP_G17P);
+   for (enum agx_chip chip : remat_chips) {
+      SCOPED_TRACE(chip);
+      remat_only_keeps_phi_webs_in_registers(chip);
    }
 }
 
@@ -105,14 +97,12 @@ TEST(SpillFallback, RematOnlyKeepsPhiWebsInRegisters)
  * exceed the budget. Nothing goes to scratch.
  */
 static void
-remat_only_rematerializes_constants_without_scratch(const remat_key &k)
+remat_only_rematerializes_constants_without_scratch(enum agx_chip chip)
 {
    void *mem = ralloc_context(NULL);
    agx_builder *b = agx_test_builder(mem);
    agx_shader_key key = {};
-   key.dev.encoding = k.encoding;
-   key.dev.chip = k.chip;
-   key.dev.emit_agx3d = k.emit_agx3d;
+   agx_device_key_set_target(&key.dev, chip);
    key.has_scratch = true;
    b->shader->key = &key;
    b->shader->stage = MESA_SHADER_FRAGMENT;
@@ -160,11 +150,10 @@ remat_only_rematerializes_constants_without_scratch(const remat_key &k)
 
 TEST(SpillFallback, RematOnlyRematerializesConstantsWithoutScratch)
 {
-   remat_only_rematerializes_constants_without_scratch(
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, false});
-   for (const remat_key &k : remat_keys) {
-      SCOPED_TRACE(k.chip);
-      remat_only_rematerializes_constants_without_scratch(k);
+   remat_only_rematerializes_constants_without_scratch(AGX_CHIP_G17G);
+   for (enum agx_chip chip : remat_chips) {
+      SCOPED_TRACE(chip);
+      remat_only_rematerializes_constants_without_scratch(chip);
    }
 }
 
@@ -211,7 +200,7 @@ TEST(SpillLoopHeader, LiveThroughValueStaysSpilledAcrossLoop)
    agx_unit_test(b, through);
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 16 + 8, false);
+   agx_test_spill(b->shader, 16);
 
    unsigned in_loop = 0, stores = 0, fills = 0;
    agx_foreach_block(b->shader, block) {
@@ -284,7 +273,7 @@ TEST(SpillLoopHeader, SkippedSpilledLiveThroughDoesNotConsumeRoom)
    agx_unit_test(b, resident_through);
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 16 + 8, false);
+   agx_test_spill(b->shader, 16);
 
    unsigned in_loop = 0, stores = 0, fills = 0;
    agx_foreach_block(b->shader, block) {
@@ -333,7 +322,7 @@ TEST(SpillFallback, RepeatedSplitLaneLeavesNoDeadDestination)
    agx_builder_insert(&b->cursor, split);
    agx_unit_test(b, split->dest[0]);
 
-   /* Fill the 16 halves left after the spiller's parallel-copy reserve. */
+   /* Fill the 16 halves the spiller has for values. */
    agx_index pressure[8];
    for (unsigned i = 0; i < ARRAY_SIZE(pressure); ++i)
       pressure[i] = agx_fadd(b, agx_uniform(4 + 2 * i, AGX_SIZE_32),
@@ -344,7 +333,7 @@ TEST(SpillFallback, RepeatedSplitLaneLeavesNoDeadDestination)
 
    agx_unit_test(b, split->dest[1]);
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 24, false);
+   agx_test_spill(b->shader, 16);
    agx_compute_liveness(b->shader);
 
    EXPECT_FALSE(agx_is_null(split->dest[0]));
@@ -403,7 +392,7 @@ TEST(SpillLoopHeader, ManyLiveValuesGrowNextUsesAndValidate)
       agx_unit_test(b, live[i]);
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 24, false);
+   agx_test_spill(b->shader, 16);
 
    unsigned stores = 0, fills = 0;
    agx_foreach_instr_global(b->shader, I) {
@@ -457,7 +446,7 @@ TEST(SpillLoopHeader, Agx3bRematerializesRepeatableAlu)
    agx_unit_test(b, through);
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 16 + 8, false);
+   agx_test_spill(b->shader, 16);
 
    unsigned mem_ops = 0, exit_fadds = 0;
    agx_foreach_block(b->shader, block) {
@@ -519,7 +508,7 @@ TEST(SpillLoopHeader, RematRemovesDeadLoopHeaderPhi)
    agx_unit_test(b, through);
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 16 + 8, false);
+   agx_test_spill(b->shader, 16);
 
    unsigned header_phis = 0, mem_ops = 0;
    agx_foreach_block(b->shader, block) {
@@ -577,7 +566,7 @@ TEST(SpillLoopHeader, AGX3BRepeatsUniformFaddInsteadOfSpilling)
    agx_unit_test(b, through);
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 16 + 8, false);
+   agx_test_spill(b->shader, 16);
 
    unsigned stores = 0, fills = 0, exit_fadds = 0;
    agx_foreach_block(b->shader, block) {
@@ -637,7 +626,7 @@ TEST(SpillLoopHeader, AGX3BRepeatsReorderableDeviceLoadInsteadOfSpilling)
    agx_unit_test(b, through);
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 16 + 8, false);
+   agx_test_spill(b->shader, 16);
 
    unsigned stores = 0, fills = 0, exit_loads = 0;
    agx_foreach_block(b->shader, block) {
@@ -925,7 +914,7 @@ TEST(SpillPhi, PureMergePhiUsesSpareEntryRoom)
    agx_unit_test(b, phi_dst);
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 16 + 8, false);
+   agx_test_spill(b->shader, 16);
 
    agx_foreach_phi_in_block(join, I) {
       EXPECT_FALSE(I->dest[0].memory);
@@ -1000,7 +989,7 @@ TEST(SpillPhi, InLoopMergePhiUsesSpareEntryRoom)
       }
 
       agx_compute_liveness(b->shader);
-      agx_spill(b->shader, 16 + 8, false);
+      agx_test_spill(b->shader, 16);
 
       agx_foreach_phi_in_block(join, I) {
          EXPECT_EQ(I->dest[0].memory, !use_inside_loop);
@@ -1068,7 +1057,7 @@ TEST(SpillBudget, ForceSpillingFitsWideExplicitLodTextureSample)
    agx_shader_key key;
    agx_builder *b = build_wide_explicit_lod_sample_shader(mem, &key, false);
 
-   EXPECT_EQ(agx_spill_min_registers(b->shader), 13u + 8u + 8u);
+   EXPECT_EQ(agx_spill_min_registers(b->shader), 13u + 8u);
 
    const unsigned saved_debug = agx_compiler_debug;
    agx_compiler_debug |= AGX_DBG_SPILL;
@@ -1086,7 +1075,7 @@ TEST(SpillBudget, InfeasibleBudgetFailsCleanlyWithoutEvictingSources)
    agx_builder *b = build_wide_explicit_lod_sample_shader(mem, &key, false);
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 24, false);
+   agx_test_spill(b->shader, 16);
    EXPECT_TRUE(b->shader->ra_failed);
    ralloc_free(mem);
 }
@@ -1181,7 +1170,7 @@ run_partial_path_spill_store_test(enum spill_store_def_kind kind)
    agx_unit_test(b, through);
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 16 + 8, false);
+   agx_test_spill(b->shader, 16);
 
    unsigned entry_stores = 0, branch_stores = 0;
    agx_foreach_block(b->shader, block) {
@@ -1271,7 +1260,7 @@ TEST(SpillStore, LoopDefinedValueSpilledOutsideStaysOutsideLoop)
    agx_unit_test(b, through);
 
    agx_compute_liveness(b->shader);
-   agx_spill(b->shader, 16 + 8, false);
+   agx_test_spill(b->shader, 16);
 
    unsigned loop_stores = 0, branch_stores = 0;
    agx_foreach_block(b->shader, block) {

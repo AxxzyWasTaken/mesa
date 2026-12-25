@@ -126,6 +126,29 @@ stage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
          last_nonempty = (int)i;
    }
 
+   /* Batched stages are merged directly onto pre_gfx without calling
+    * hk_agx3_prepare_cdm_launch(). Materialize any deferred overlapping pre-gfx
+    * visibility flush (e.g. conditional rendering predicating a batched GS
+    * draw) before merging stage 0 so its consumer sees the written records. */
+   if (cs && last_nonempty >= 0 && !g18 && !agx_chip_is_agx2(dev->dev.chip) &&
+       (cs->pending_robust_index_flush || cs->pending_indirect_vdm_flush ||
+        cs->pending_dgc_prep_flush ||
+        cs->pending_pre_gfx_overlap_class != HK_PRE_GFX_OVERLAP_NONE)) {
+      const uint8_t saved_cls = cmd->state.pre_gfx_overlap_class;
+      const bool saved_robust = cmd->state.robust_index_recording;
+      const bool saved_indirect = cmd->state.indirect_vdm_recording;
+      const bool saved_dgc = cmd->state.dgc_prep_recording;
+      cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+      cmd->state.robust_index_recording = false;
+      cmd->state.indirect_vdm_recording = false;
+      cmd->state.dgc_prep_recording = false;
+      hk_agx3_prepare_cdm_launch(cmd, cs, false, false, false);
+      cmd->state.pre_gfx_overlap_class = saved_cls;
+      cmd->state.robust_index_recording = saved_robust;
+      cmd->state.indirect_vdm_recording = saved_indirect;
+      cmd->state.dgc_prep_recording = saved_dgc;
+   }
+
    for (unsigned i = 0; i < count; ++i) {
       /* Every stage then ends in its last launch's trailing barrier, which the
        * flush below either strengthens in place or keeps (inline flags=5 on
@@ -202,7 +225,7 @@ stage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
       }
 
       /* A stage the merge linked to instead is part of cs now. */
-      const struct agx_ptr root = {.cpu = stage->start, .gpu = stage->addr};
+      const struct agx_ptr root = stage->chunk;
       const bool reuse =
          !stage->stream_linked && (!cs || root.cpu != cs->chunk.cpu);
       hk_cs_destroy(stage);
@@ -236,13 +259,6 @@ hk_tess_batch_stage(struct hk_cmd_buffer *cmd, enum hk_tess_stage stage)
                               batch->dropped_mem, stage, allow_drop);
 }
 
-static bool
-grid_is_empty_direct(struct agx_grid grid)
-{
-   return !agx_is_indirect(grid) &&
-          (!grid.count[0] || !grid.count[1] || !grid.count[2]);
-}
-
 static void
 stage_batch_dispatch_shader(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
                             void **dropped, bool *dropped_mem,
@@ -250,7 +266,7 @@ stage_batch_dispatch_shader(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
                             struct hk_shader *shader, struct agx_grid grid,
                             struct agx_workgroup wg, bool m5)
 {
-   if (agx_is_shader_empty(&shader->b) || grid_is_empty_direct(grid))
+   if (agx_is_shader_empty(&shader->b) || hk_grid_is_empty_direct(grid))
       return;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);

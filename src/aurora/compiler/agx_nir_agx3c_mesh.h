@@ -54,6 +54,9 @@ struct agx_m5_mesh_varyings {
    /* G17P and M5 lines: root byte offset of viewport/flags for Bresenham line
     * stipple setup (0: none). */
    uint16_t line_stipple_root_B;
+   /* G17P and M5: root byte offset of the address of the viewports' position
+    * transforms (0: none), see agx_nir_remap_mesh_viewport. */
+   uint16_t viewport_remap_root_B;
    /* G17P: the layer is a per-vertex VARYING_SLOT_LAYER output that every
     * vertex of a workgroup writes with the same value (hk's multiview
     * lowering writes the view index). It goes straight to each vertex's

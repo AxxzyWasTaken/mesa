@@ -23,6 +23,7 @@
 #include "vk_common_entrypoints.h"
 
 #include "aurora/lib/agx_device.h"
+#include "util/cache_ops.h"
 #include "util/log.h"
 #include "util/os_misc.h"
 #include "util/os_time.h"
@@ -249,6 +250,63 @@ hk_remove_ext_bo(struct hk_device *dev, struct agx_bo *bo)
    }
 }
 
+struct hk_alias_range_key {
+   uint64_t start, end;
+};
+
+static int
+hk_alias_range_compare(const struct rb_node *node, const void *data)
+{
+   const struct hk_alias_range *range =
+      rb_node_data(struct hk_alias_range, node, node);
+   const struct hk_alias_range_key *key = data;
+   return key->end <= range->start ? -1 : key->start >= range->end;
+}
+
+static int
+hk_alias_range_order(const struct rb_node *a, const struct rb_node *b)
+{
+   const struct hk_alias_range *range =
+      rb_node_data(struct hk_alias_range, b, node);
+   const struct hk_alias_range_key key = {range->start, range->end};
+   return hk_alias_range_compare(a, &key);
+}
+
+/* Two ranges are disjoint, or equal if two imports gave the same BO. */
+void
+hk_alias_range_add(struct hk_device *dev, struct hk_alias_range *range,
+                   uint64_t start, uint64_t size)
+{
+   assert(size && !range->end);
+   range->start = start;
+   range->end = start + size;
+   u_rwlock_wrlock(&dev->alias_ranges.lock);
+   rb_tree_insert(&dev->alias_ranges.tree, &range->node, hk_alias_range_order);
+   p_atomic_inc(&dev->alias_ranges.count);
+   u_rwlock_wrunlock(&dev->alias_ranges.lock);
+}
+
+void
+hk_alias_range_remove(struct hk_device *dev, struct hk_alias_range *range)
+{
+   if (!range->end)
+      return;
+   u_rwlock_wrlock(&dev->alias_ranges.lock);
+   rb_tree_remove(&dev->alias_ranges.tree, &range->node);
+   p_atomic_dec(&dev->alias_ranges.count);
+   u_rwlock_wrunlock(&dev->alias_ranges.lock);
+   range->end = 0;
+}
+
+bool
+hk_alias_ranges_overlap_locked(struct hk_device *dev, uint64_t start,
+                               uint64_t end)
+{
+   const struct hk_alias_range_key key = {start, end};
+   return rb_tree_search(&dev->alias_ranges.tree, &key,
+                         hk_alias_range_compare) != NULL;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_GetMemoryFdPropertiesKHR(VkDevice device,
                             VkExternalMemoryHandleTypeFlagBits handleType,
@@ -272,7 +330,7 @@ hk_GetMemoryFdPropertiesKHR(VkDevice device,
 
    uint32_t type_bits = 0;
    for (unsigned t = 0; t < pdev->mem_type_count; t++) {
-      if (pdev->dev.aurora_v2 &&
+      if (agx_has_gpu_cached_binds(&pdev->dev) &&
           !(pdev->mem_types[t].propertyFlags &
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
          continue;
@@ -691,10 +749,17 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          flags |= AGX_BO_NO_CACHE;
       if (type->propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
          flags |= AGX_BO_WRITEBACK;
-      /* Pure DEVICE_LOCAL (non-HOST_VISIBLE) private allocations on drm/aurora
-       * are never CPU-mapped and use GPU L2 + SLC write-back caching. External
-       * and WSI scanout allocations always stay uncached. */
-      if (dev->dev.aurora_v2 && !handle_types && !wsi_alloc &&
+      const bool capture_replay =
+         mem->vk.alloc_flags &
+         VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+
+      /* Pure DEVICE_LOCAL (non-HOST_VISIBLE) private allocations are never
+       * CPU-mapped and use GPU L2 + SLC write-back caching where the kernel
+       * can map them so. External and WSI scanout allocations always stay
+       * uncached, and so does capture/replay memory, which only capture
+       * tools ask for. */
+      if (agx_has_gpu_cached_binds(&dev->dev) && !handle_types && !wsi_alloc &&
+          !capture_replay &&
           (type->propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
           !(type->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
          flags |= AGX_BO_GPU_CACHED;
@@ -707,21 +772,19 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
        * BOs without double-counting or self-import subtraction races. */
       flags |= AGX_BO_UNCOUNTED;
 
-      /* Capture/replay memory is never cached (agx_bo_create_at()). */
-      const bool capture_replay =
-         mem->vk.alloc_flags &
-         VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
-
       /* A BO from the cache allocates nothing new. Fetch from the cache once
        * and run hk_system_memory_fits() only on a real miss (including after
        * discarding purged entries), avoiding both a duplicate cache-lock walk
-       * and per-allocation /proc/meminfo reads. Capture/replay memory always
-       * allocates. */
+       * and per-allocation /proc/meminfo reads. Capture/replay memory never
+       * comes from the cache (agx_bo_create_at()) and always allocates. */
       const bool kernel_reclaims = !dev->dev.is_virtio &&
          (dev->dev.params.features & DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM);
       bool mem_rejected = false;
       /* D3D12 promises 64 KiB alignment for heap addresses, and this costs
-       * only virtual address space. */
+       * only virtual address space. Align large allocations to 2 MiB so UAT
+       * can emit ARM64 PTE_CONT descriptors. */
+      const uint32_t va_align =
+         aligned_size >= (2u << 20) ? (2u << 20) : 64 * 1024;
       if (capture_replay) {
          /* Not from the cache, but as in agx_bo_create_checked(), idle cached
           * BOs must not be why it fails: evict them and ask once more. */
@@ -730,28 +793,45 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
             mem_rejected = !hk_system_memory_fits(aligned_size);
          }
       } else {
+         errno = 0;
          mem->bo = agx_bo_create_checked(
-            &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
+            &dev->dev, aligned_size, va_align, flags, "App memory",
             kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+         if (!mem->bo && !mem_rejected && va_align > 64 * 1024 &&
+             errno == ENOSPC) {
+            mem->bo = agx_bo_create_checked(
+               &dev->dev, aligned_size, 64 * 1024, flags, "App memory",
+               kernel_reclaims ? NULL : hk_allow_bo_alloc, &mem_rejected);
+         }
       }
 
       if (capture_replay && !mem_rejected) {
          /* Capture/replay memory has one address, in the capture/replay
           * region and the captured one on replay. Buffers and images bound
-          * to it take it plus their offset, so they replay with it. */
+          * to it take it plus their offset, so they replay with it. Keep
+          * 64 KiB alignment for fixed replay addresses (which only promise
+          * 64 KiB) and for replay_heap (only 16 GiB, where 2 MiB guard
+          * padding would fragment/exhaust it). */
          const uint64_t fixed_addr =
             capture_info ? capture_info->opaqueCaptureAddress : 0;
          enum agx_va_flags va_flags = fixed_addr ? AGX_VA_FIXED : 0;
          if (dev->dev.replay_heap_initialized)
             va_flags |= AGX_VA_CAPTURE_REPLAY;
+         const uint32_t cr_va_align =
+            (fixed_addr || (va_flags & AGX_VA_CAPTURE_REPLAY))
+               ? 64 * 1024
+               : va_align;
          /* As in agx_bo_create_checked(), a kernel refusal evicts the idle
           * cached BOs and tries once more; with bit 49 this is the only
           * eviction. A failed agx_bo_create_at() frees its address. */
          for (unsigned attempt = 0; !mem->bo && attempt < 2; attempt++) {
             if (attempt)
                agx_bo_cache_evict_all(&dev->dev);
-            struct agx_va *va = agx_va_alloc(&dev->dev, aligned_size, 64 * 1024,
-                                             va_flags, fixed_addr);
+            struct agx_va *va = agx_va_alloc(&dev->dev, aligned_size,
+                                             cr_va_align, va_flags, fixed_addr);
+            if (!va && !fixed_addr && cr_va_align > 64 * 1024)
+               va = agx_va_alloc(&dev->dev, aligned_size, 64 * 1024, va_flags,
+                                 0);
             if (!va) {
                /* A replay address that is already taken is the application's
                 * error to handle, not an out-of-memory condition. */
@@ -834,14 +914,18 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    if (mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED))
       hk_add_ext_bo(dev, mem->bo);
 
+   if (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))
+      hk_alias_range_add(dev, &mem->alias_range, hk_device_memory_addr(mem),
+                         mem->bo->size);
+
    if (mem->alias_import)
       p_atomic_inc(&dev->va_alias_resources);
 
    if (priority_info)
       hk_set_memory_priority(dev, mem, priority_info->priority);
 
-   list_inithead(&mem->image_va_binds);
-   list_inithead(&mem->buffer_va_binds);
+   rb_tree_init(&mem->image_va_binds);
+   rb_tree_init(&mem->buffer_va_binds);
    hk_device_memory_init_linear_alias(mem);
    if (dedicated_info)
       mem->dedicated_buffer = dedicated_info->buffer;
@@ -941,6 +1025,7 @@ hk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
 
    if (mem->bo->flags & (AGX_BO_SHAREABLE | AGX_BO_SHARED))
       hk_remove_ext_bo(dev, mem->bo);
+   hk_alias_range_remove(dev, &mem->alias_range);
 
    if (mem->cover_size) {
       simple_mtx_lock(&dev->image_va_binds_lock);
@@ -1175,6 +1260,47 @@ VKAPI_ATTR VkResult VKAPI_CALL
 hk_FlushMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount,
                            const VkMappedMemoryRange *pMemoryRanges)
 {
+   if (!util_has_cache_ops() || !memoryRangeCount || !pMemoryRanges)
+      return VK_SUCCESS;
+
+   bool flushed = false;
+   for (uint32_t i = 0; i < memoryRangeCount; i++) {
+      const VkMappedMemoryRange *range = &pMemoryRanges[i];
+      VK_FROM_HANDLE(hk_device_memory, mem, range->memory);
+      if (!mem || !mem->bo || !mem->map)
+         continue;
+
+      /* Evict CPU-cached (AGX_BO_WRITEBACK or writable userptr) lines from
+       * CPU L2 (dc civac) so subsequent GPU reads do not stall snooping CPU L2.
+       * Never issue dc civac on read-only host mappings (requires write perm). */
+      const bool cpu_cached =
+         (mem->bo->flags & AGX_BO_WRITEBACK) ||
+         ((mem->bo->flags & AGX_BO_HOST_PTR) &&
+          !(mem->bo->flags & AGX_BO_READONLY));
+      if (!cpu_cached)
+         continue;
+
+      const uint64_t map_limit =
+         MIN2((uint64_t)mem->vk.size,
+              (uint64_t)(mem->map_owned ? mem->map_size
+                                        : agx_bo_map_size(mem->bo)));
+      if (range->offset >= map_limit)
+         continue;
+
+      const uint64_t avail = map_limit - range->offset;
+      const uint64_t size =
+         range->size == VK_WHOLE_SIZE ? avail : MIN2(range->size, avail);
+      if (!size || size > SIZE_MAX)
+         continue;
+
+      util_flush_inval_range_no_fence((uint8_t *)mem->map + range->offset,
+                                      (size_t)size);
+      flushed = true;
+   }
+
+   if (flushed)
+      util_post_flush_fence();
+
    return VK_SUCCESS;
 }
 
@@ -1307,6 +1433,16 @@ hk_cover_write_miss(const struct hk_device_memory *mem,
    }
 }
 
+/* Once the device has physical writes, hk_cover_input_miss() rejects all memory
+ * that an application can have an address of (cover_bda), and neither is ever
+ * cleared. Notes for such memory then change no proof, only what the frame
+ * anatomy says. Many threads write descriptors, so spare them the locks. */
+static inline bool
+hk_cover_addressable_rejected(const struct hk_device *dev)
+{
+   return p_atomic_read(&dev->cover_physical_writes) && !dev->cover_notes;
+}
+
 void
 hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
                     uint64_t size, enum hk_cover_write_cause cause)
@@ -1321,6 +1457,11 @@ hk_cover_note_range_ex(struct hk_device_memory *mem, uint64_t offset,
 {
    if (p_atomic_read(&mem->cover_gpu_written))
       return;
+   if (p_atomic_read(&mem->cover_bda) && !mem->cover_notes) {
+      const struct hk_device *dev = (const struct hk_device *)mem->vk.base.device;
+      if (dev && hk_cover_addressable_rejected(dev))
+         return;
+   }
    if (!size || offset >= mem->vk.size || size > mem->vk.size - offset) {
       hk_cover_note_write(mem, cause);
       return;
@@ -1406,6 +1547,9 @@ void
 hk_cover_address_write(struct hk_device *dev, uint64_t addr, uint64_t size)
 {
    if (!addr || !size || !dev->dev.ops.bo_mmap_independent)
+      return;
+
+   if (hk_cover_addressable_rejected(dev))
       return;
 
    simple_mtx_lock(&dev->image_va_binds_lock);

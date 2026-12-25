@@ -86,144 +86,9 @@ hk_invalidate_storage_backings(struct hk_descriptor_set *set)
    }
 }
 
-struct hk_desc_publish_batch {
-   const struct hk_descriptor_set *set;
-   uint8_t *start;
-   size_t size;
-   bool cleaned;
-};
-
-/* Clean a CPU write to descriptor-set memory (see
- * hk_descriptor_pool::cpu_cached). Returns true if a cache clean was issued
- * and the caller must complete it with util_post_flush_fence() on this PE. */
-static inline bool
-hk_descriptor_set_publish(const struct hk_descriptor_set *set, void *data,
-                          size_t size)
-{
-   if (set->cpu_cached && size > 0) {
-      util_flush_range_no_fence(data, size);
-      return true;
-   }
-   return false;
-}
-
-static inline void
-hk_desc_publish_batch_flush(struct hk_desc_publish_batch *batch)
-{
-   if (batch->size > 0) {
-      util_flush_range_no_fence(batch->start, batch->size);
-      batch->size = 0;
-      batch->cleaned = true;
-   }
-}
-
-/* Complete any pending cache cleans on the writing PE before the descriptors
- * become visible to the GPU or to another thread via update_seq. On AArch64 a
- * DSB only guarantees completion of DC CVAC executed by the same PE, so the
- * fence belongs at descriptor publication rather than at queue submission. */
-static inline void
-hk_desc_publish_batch_finish(struct hk_desc_publish_batch *batch)
-{
-   hk_desc_publish_batch_flush(batch);
-   if (batch->cleaned) {
-      util_post_flush_fence();
-      batch->cleaned = false;
-   }
-}
-
-#define HK_DESC_UPDATE_SEQ_BATCH_CAP 32
-
-/* Flush pending cache cleans, issue a single post-flush fence, and advance
- * update_seq for every modified set. Keeping last_set separate avoids
- * initializing or touching the stack array on single-set updates, avoids
- * O(N^2) deduplication scans on multi-set updates, and keeps last_set and
- * seq_count in registers across the write loop. */
-static ATTRIBUTE_NOINLINE void
-hk_desc_update_seq_flush_sets(struct hk_desc_publish_batch *batch,
-                              struct hk_descriptor_set **sets,
-                              uint32_t count,
-                              struct hk_descriptor_set *last_set)
-{
-   hk_desc_publish_batch_finish(batch);
-   for (uint32_t i = 0; i < count; i++)
-      p_atomic_inc(&sets[i]->update_seq);
-   if (likely(last_set != NULL))
-      p_atomic_inc(&last_set->update_seq);
-}
-
-static inline void
-hk_desc_update_seq_mark(struct hk_desc_publish_batch *batch,
-                        struct hk_descriptor_set **sets,
-                        uint32_t *seq_count,
-                        struct hk_descriptor_set **last_set,
-                        struct hk_descriptor_set *set)
-{
-   struct hk_descriptor_set *prev = *last_set;
-   if (likely(prev == set))
-      return;
-   if (likely(prev == NULL)) {
-      *last_set = set;
-      return;
-   }
-   if (unlikely(*seq_count == HK_DESC_UPDATE_SEQ_BATCH_CAP)) {
-      hk_desc_update_seq_flush_sets(batch, sets, *seq_count, prev);
-      *seq_count = 0;
-      *last_set = set;
-      return;
-   }
-   sets[(*seq_count)++] = prev;
-   *last_set = set;
-}
-
-/* Coalesce CPU-cached writes within the same descriptor set in either order
- * when the next write falls on the same or immediately adjacent 64-byte cache
- * line (symmetric: new_start <= ALIGN_POT(cur_end, 64) and
- * cur_start <= ALIGN_POT(new_end, 64)), which cleans the exact union of cache
- * lines without redundant per-write flushes. Larger gaps flush the prior span
- * immediately to avoid cleaning untouched cache lines. */
-static inline void
-hk_desc_publish_batch_add(struct hk_desc_publish_batch *batch,
-                          const struct hk_descriptor_set *set, void *data,
-                          size_t size)
-{
-   if (!set->cpu_cached || size == 0)
-      return;
-
-   uint8_t *ptr = data;
-   if (batch->size == 0) {
-      batch->set = set;
-      batch->start = ptr;
-      batch->size = size;
-   } else if (batch->set == set) {
-      const uintptr_t cur_start = (uintptr_t)batch->start;
-      const uintptr_t cur_end = cur_start + batch->size;
-      const uintptr_t new_start = (uintptr_t)ptr;
-      const uintptr_t new_end = new_start + size;
-      if (new_start <= ALIGN_POT(cur_end, (uintptr_t)64) &&
-          cur_start <= ALIGN_POT(new_end, (uintptr_t)64)) {
-         const uintptr_t merged_start = MIN2(cur_start, new_start);
-         const uintptr_t merged_end = MAX2(cur_end, new_end);
-         batch->start = (uint8_t *)merged_start;
-         batch->size = merged_end - merged_start;
-         return;
-      }
-      util_flush_range_no_fence(batch->start, batch->size);
-      batch->cleaned = true;
-      batch->start = ptr;
-      batch->size = size;
-   } else {
-      util_flush_range_no_fence(batch->start, batch->size);
-      batch->cleaned = true;
-      batch->set = set;
-      batch->start = ptr;
-      batch->size = size;
-   }
-}
-
 static void
 write_desc(struct hk_descriptor_set *set, uint32_t binding, uint32_t elem,
-           const void *desc_data, size_t desc_size,
-           struct hk_desc_publish_batch *batch)
+           const void *desc_data, size_t desc_size)
 {
    uint32_t dst_size;
    void *dst = desc_ubo_data(set, binding, elem, &dst_size);
@@ -231,8 +96,6 @@ write_desc(struct hk_descriptor_set *set, uint32_t binding, uint32_t elem,
       return;
 
    memcpy(dst, desc_data, desc_size);
-   if (batch)
-      hk_desc_publish_batch_add(batch, set, dst, desc_size);
 }
 
 /*
@@ -281,18 +144,16 @@ get_accel_struct_addr(VkAccelerationStructureKHR _accel_struct)
 static void
 write_accel_struct_desc(struct hk_descriptor_set *set,
                         VkAccelerationStructureKHR _accel_struct,
-                        uint32_t binding, uint32_t elem,
-                        struct hk_desc_publish_batch *batch)
+                        uint32_t binding, uint32_t elem)
 {
    const uint64_t addr = get_accel_struct_addr(_accel_struct);
-   write_desc(set, binding, elem, &addr, sizeof(addr), batch);
+   write_desc(set, binding, elem, &addr, sizeof(addr));
 }
 
 static void
 write_accel_struct_desc_array(struct hk_descriptor_set *set, const void *data,
                               size_t data_stride, uint32_t binding,
-                              uint32_t first_elem, uint32_t count,
-                              struct hk_desc_publish_batch *batch)
+                              uint32_t first_elem, uint32_t count)
 {
    if (count == 0 || !data || !set->layout ||
        binding >= set->layout->binding_count)
@@ -307,8 +168,7 @@ write_accel_struct_desc_array(struct hk_descriptor_set *set, const void *data,
             break;
          const VkAccelerationStructureKHR *accel_struct =
             (const void *)((const uint8_t *)data + i * data_stride);
-         write_accel_struct_desc(set, *accel_struct, binding, first_elem + i,
-                                 batch);
+         write_accel_struct_desc(set, *accel_struct, binding, first_elem + i);
       }
       return;
    }
@@ -325,9 +185,6 @@ write_accel_struct_desc_array(struct hk_descriptor_set *set, const void *data,
       const uint64_t addr = get_accel_struct_addr(*accel_struct);
       memcpy(dst + (size_t)i * sizeof(addr), &addr, sizeof(addr));
    }
-   if (batch)
-      hk_desc_publish_batch_add(batch, set, dst,
-                                (size_t)write_count * sizeof(uint64_t));
 }
 
 /* Select the existing heap entry for zero bias, avoiding an extra allocation. */
@@ -517,7 +374,8 @@ hk_descriptor_set_note_gfx_att_img(struct hk_descriptor_set *set,
 
 static inline void
 hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
-                                const struct vk_image *vk_img)
+                                const struct vk_image *vk_img,
+                                VkImageAspectFlags view_aspects)
 {
    if (!vk_img || !set->layout || binding >= set->layout->binding_count)
       return;
@@ -564,8 +422,19 @@ hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
           (image->plane_count > 1 && !hk_split_depth_stencil(vk_img->format))) {
          __atomic_store_n(&set->gfx_img_view_unsafe, true, __ATOMIC_RELAXED);
       } else {
-         if (bloom)
-            __atomic_fetch_or(&set->gfx_img_view_bloom, bloom, __ATOMIC_RELAXED);
+         uint64_t view_bloom = bloom;
+         if (hk_split_depth_stencil(vk_img->format) && image->plane_count == 2) {
+            uint64_t aspect_bloom = 0;
+            if (view_aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
+               aspect_bloom |= hk_sync_image_bloom(image->planes[0].addr);
+            if (view_aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+               aspect_bloom |= hk_sync_image_bloom(image->planes[1].addr);
+            if (aspect_bloom)
+               view_bloom = aspect_bloom;
+         }
+         if (view_bloom)
+            __atomic_fetch_or(&set->gfx_img_view_bloom, view_bloom,
+                              __ATOMIC_RELAXED);
          hk_descriptor_set_note_gfx_att_img(set, vk_img);
       }
    }
@@ -591,6 +460,10 @@ hk_descriptor_set_note_vs_image(struct hk_descriptor_set *set, uint32_t binding,
       }
       alias_gen = __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
    }
+   /* gfx_img_view_bloom/unsafe intentionally excludes non-attachment images
+    * even when they alias memory (has_va_alias != 0): every attachment-level
+    * consumer checks has_va_alias directly on the attachment image, and
+    * attachment-capable views already recorded their plane bloom above. */
    if (__atomic_load_n(&image->has_va_alias, __ATOMIC_SEQ_CST) != 0) {
       if (vs)
          __atomic_store_n(&set->vs_img_unsafe, true, __ATOMIC_RELAXED);
@@ -641,7 +514,8 @@ hk_descriptor_set_note_vs_image_infos(struct hk_descriptor_set *set,
          (const void *)((const uint8_t *)data + i * data_stride);
       if (info->imageView != VK_NULL_HANDLE) {
          VK_FROM_HANDLE(hk_image_view, view, info->imageView);
-         hk_descriptor_set_note_vs_image(set, binding, view->vk.image);
+         hk_descriptor_set_note_vs_image(set, binding, view->vk.image,
+                                         view->vk.aspects);
       }
    }
 }
@@ -1016,6 +890,97 @@ write_sampled_image_view_desc_general(
    return desc_size;
 }
 
+static inline uint8_t
+hk_sampler_border_flags(const struct hk_sampler *sampler,
+                        VkDescriptorType descriptor_type,
+                        const struct hk_image_view *view)
+{
+   if (likely(!sampler || !sampler->has_border))
+      return 0;
+   if (!sampler->deferred_rgba4_border)
+      return HK_BORDER_SAMPLER_CUSTOM;
+   if (descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+      return (view && view->is_rgba4) ? HK_BORDER_SAMPLER_CUSTOM : 0;
+   return HK_BORDER_SAMPLER_DEFERRED_RGBA4;
+}
+
+static inline void
+hk_descriptor_set_mark_border(struct hk_descriptor_set *set, uint8_t flags)
+{
+   if (!flags)
+      return;
+   const uint8_t prev =
+      __atomic_fetch_or(&set->border_sampler_flags, flags, __ATOMIC_ACQ_REL);
+   if ((prev & flags) != flags && set->base.device != NULL) {
+      struct hk_device *dev =
+         container_of(set->base.device, struct hk_device, vk);
+      __atomic_fetch_add(&hk_device_physical(dev)->border_desc_update_gen, 1u,
+                         __ATOMIC_ACQ_REL);
+   }
+}
+
+static void
+hk_descriptor_set_note_border_samplers(
+   struct hk_descriptor_set *set,
+   const struct hk_descriptor_set_binding_layout *binding_layout,
+   const void *data, size_t data_stride, uint32_t first_elem, uint32_t count,
+   VkDescriptorType descriptor_type)
+{
+   if (descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER &&
+       descriptor_type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+      return;
+   if (__atomic_load_n(&set->border_sampler_flags, __ATOMIC_RELAXED) ==
+       HK_BORDER_SAMPLER_ALL)
+      return;
+
+   uint8_t flags = 0;
+   if (binding_layout->immutable_samplers) {
+      for (uint32_t i = 0; i < count; ++i) {
+         if (i > UINT32_MAX - first_elem)
+            break;
+         const uint32_t elem = first_elem + i;
+         if (elem >= binding_layout->array_size)
+            break;
+         const struct hk_sampler *sampler =
+            binding_layout->immutable_samplers[elem];
+         const struct hk_image_view *view = NULL;
+         if (descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+             data != NULL) {
+            const VkDescriptorImageInfo *info =
+               (const void *)((const uint8_t *)data + i * data_stride);
+            if (info->imageView != VK_NULL_HANDLE)
+               view = hk_image_view_from_handle(info->imageView);
+         }
+         flags |= hk_sampler_border_flags(sampler, descriptor_type, view);
+         if (flags == HK_BORDER_SAMPLER_ALL)
+            break;
+      }
+      if (unlikely(flags))
+         hk_descriptor_set_mark_border(set, flags);
+      return;
+   }
+
+   if (!data)
+      return;
+
+   for (uint32_t i = 0; i < count; ++i) {
+      const VkDescriptorImageInfo *info =
+         (const void *)((const uint8_t *)data + i * data_stride);
+      if (info->sampler == VK_NULL_HANDLE)
+         continue;
+      VK_FROM_HANDLE(hk_sampler, sampler, info->sampler);
+      const struct hk_image_view *view = NULL;
+      if (descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+          info->imageView != VK_NULL_HANDLE)
+         view = hk_image_view_from_handle(info->imageView);
+      flags |= hk_sampler_border_flags(sampler, descriptor_type, view);
+      if (flags == HK_BORDER_SAMPLER_ALL)
+         break;
+   }
+   if (unlikely(flags))
+      hk_descriptor_set_mark_border(set, flags);
+}
+
 static inline void
 hk_descriptor_set_mark_minmax(struct hk_descriptor_set *set)
 {
@@ -1080,8 +1045,7 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
                                     const void *data, size_t data_stride,
                                     uint32_t binding, uint32_t first_elem,
                                     uint32_t count,
-                                    VkDescriptorType descriptor_type,
-                                    struct hk_desc_publish_batch *batch)
+                                    VkDescriptorType descriptor_type)
 {
    if (count == 0 || !set->layout || binding >= set->layout->binding_count)
       return;
@@ -1095,6 +1059,8 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
    const struct hk_descriptor_set_binding_layout *binding_layout =
       &layout->binding[binding];
    hk_descriptor_set_note_minmax_samplers(set, binding_layout, data, data_stride,
+                                          first_elem, count, descriptor_type);
+   hk_descriptor_set_note_border_samplers(set, binding_layout, data, data_stride,
                                           first_elem, count, descriptor_type);
    const unsigned generation = layout->descriptor_generation;
    const struct hk_sampled_image_descriptor_layout native =
@@ -1121,8 +1087,6 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
 
    uint32_t available;
    uint8_t *dst = desc_ubo_data(set, binding, first_elem, &available);
-   uint8_t *span_start = NULL;
-   size_t span_size = 0;
 
    for (uint32_t i = 0; i < count; ++i) {
       if (available == 0 || i > UINT32_MAX - first_elem)
@@ -1131,7 +1095,7 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
       const VkDescriptorImageInfo *info =
          data ? (const void *)((const uint8_t *)data + i * data_stride) : NULL;
       const uint32_t elem = first_elem + i;
-      size_t written = 0;
+      size_t written;
 
       if (!agx3_fast ||
           !write_sampled_image_view_desc_agx3_single(
@@ -1140,30 +1104,14 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
              binding_layout->immutable_samplers, binding_layout->array_size,
              info, elem, descriptor_type,
              has_null_tex ? &null_tex : NULL, dst, available, &written)) {
-         written = write_sampled_image_view_desc_general(
+         write_sampled_image_view_desc_general(
             layout, binding_layout, generation, native, tex_size, direct_copy,
             info, elem, descriptor_type, dst, available);
-      }
-
-      if (batch && written > 0) {
-         if (span_size == 0) {
-            span_start = dst;
-            span_size = written;
-         } else if (span_start + span_size == dst) {
-            span_size += written;
-         } else {
-            hk_desc_publish_batch_add(batch, set, span_start, span_size);
-            span_start = dst;
-            span_size = written;
-         }
       }
 
       dst += stride;
       available = available >= stride ? available - stride : 0;
    }
-
-   if (batch && span_size > 0)
-      hk_desc_publish_batch_add(batch, set, span_start, span_size);
 }
 
 struct hk_storage_desc_layout_info {
@@ -1308,8 +1256,7 @@ static void
 write_storage_image_view_desc_array(struct hk_descriptor_set *set,
                                     const void *data, size_t data_stride,
                                     uint32_t binding, uint32_t first_elem,
-                                    uint32_t count,
-                                    struct hk_desc_publish_batch *batch)
+                                    uint32_t count)
 {
    if (count == 0 || !set->layout || binding >= set->layout->binding_count)
       return;
@@ -1361,9 +1308,6 @@ write_storage_image_view_desc_array(struct hk_descriptor_set *set,
          write_storage_image_view_desc_one(
             &ctx, info, dst + (size_t)i * stride, write_size);
       }
-      if (batch)
-         hk_desc_publish_batch_add(batch, set, dst,
-                                   (size_t)write_count * stride);
       return;
    }
 
@@ -1373,10 +1317,7 @@ write_storage_image_view_desc_array(struct hk_descriptor_set *set,
 
       const VkDescriptorImageInfo *info =
          data ? (const void *)((const uint8_t *)data + i * data_stride) : NULL;
-      const size_t written =
-         write_storage_image_view_desc_one(&ctx, info, dst, available);
-      if (batch && written > 0)
-         hk_desc_publish_batch_add(batch, set, dst, written);
+      write_storage_image_view_desc_one(&ctx, info, dst, available);
 
       dst += stride;
       available = available >= stride ? available - stride : 0;
@@ -1465,8 +1406,7 @@ hk_descriptor_set_storage_backing(const struct hk_descriptor_set *set,
 static void
 write_buffer_desc(struct hk_descriptor_set *set,
                   const VkDescriptorBufferInfo *const info, uint32_t binding,
-                  uint32_t elem, bool read_only,
-                  struct hk_desc_publish_batch *batch)
+                  uint32_t elem, bool read_only)
 {
    if (!info || !set->layout || binding >= set->layout->binding_count)
       return;
@@ -1512,30 +1452,24 @@ write_buffer_desc(struct hk_descriptor_set *set,
        hk_descriptor_generation_is_agx3(set->layout->descriptor_generation)) {
       uint8_t packed[HK_MAX_DESCRIPTOR_SIZE] = {0};
       memcpy(packed, desc_ptr, desc_size);
-      write_desc(set, binding, elem, packed, MIN2(stride, sizeof(packed)),
-                 batch);
+      write_desc(set, binding, elem, packed, MIN2(stride, sizeof(packed)));
       return;
    }
 
-   write_desc(set, binding, elem, desc_ptr, desc_size, batch);
+   write_desc(set, binding, elem, desc_ptr, desc_size);
 }
 
-/* Publish consecutive buffer records with one cache-clean operation. Mutable
- * bindings with larger strides keep per-record publication so cleans stay
- * scoped to the written bytes. All batching state stays local to this call.
- */
 static void
 write_buffer_desc_array(struct hk_descriptor_set *set, const void *data,
                         size_t data_stride, uint32_t binding,
-                        uint32_t first_elem, uint32_t count, bool read_only,
-                        struct hk_desc_publish_batch *batch)
+                        uint32_t first_elem, uint32_t count, bool read_only)
 {
    if (count == 0 || !data || !set->layout ||
        binding >= set->layout->binding_count)
       return;
 
    if (count == 1) {
-      write_buffer_desc(set, data, binding, first_elem, read_only, batch);
+      write_buffer_desc(set, data, binding, first_elem, read_only);
       return;
    }
 
@@ -1553,8 +1487,7 @@ write_buffer_desc_array(struct hk_descriptor_set *set, const void *data,
             break;
          const VkDescriptorBufferInfo *info =
             (const void *)((const uint8_t *)data + i * data_stride);
-         write_buffer_desc(set, info, binding, first_elem + i, read_only,
-                           batch);
+         write_buffer_desc(set, info, binding, first_elem + i, read_only);
       }
       return;
    }
@@ -1578,9 +1511,6 @@ write_buffer_desc_array(struct hk_descriptor_set *set, const void *data,
          entry_size == sizeof(desc) ? (const void *)&desc : (const void *)&desc.base;
       memcpy(dst + (size_t)i * entry_size, src_ptr, entry_size);
    }
-   if (batch)
-      hk_desc_publish_batch_add(batch, set, dst,
-                                (size_t)write_count * entry_size);
 }
 
 static void
@@ -1631,10 +1561,10 @@ write_buffer_view_metadata(uint8_t *dst, const struct hk_buffer_view *view,
                  "texel-buffer software descriptor ABI");
    struct hk_g17p_buffer_texture_metadata meta = view->buffer_metadata;
    /* Storage texel buffers can be written via imageStore / atomics, so they
-    * must not take the constant-cache RAW_RGBA32 load path (mirroring
+    * must not take the constant-cache uniform-only raw load path (mirroring
     * hk_texel_buffer_descriptor()).
     */
-   if (storage && meta.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32)
+   if (storage && AGX_G17P_BUFFER_TEXTURE_RAW_IS_UNIFORM_ONLY(meta.rgb32))
       meta.rgb32 = AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
    memcpy(dst, &meta, sizeof(meta));
 }
@@ -1746,8 +1676,7 @@ write_buffer_view_desc_one(
 static void
 write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
                              size_t data_stride, uint32_t binding,
-                             uint32_t first_elem, uint32_t count, bool storage,
-                             struct hk_desc_publish_batch *batch)
+                             uint32_t first_elem, uint32_t count, bool storage)
 {
    if (count == 0 || !data || !set->layout ||
        binding >= set->layout->binding_count)
@@ -1774,6 +1703,12 @@ write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
                container_of(view->vk.buffer, struct hk_buffer, vk),
                view->vk.offset, view->vk.range, HK_COVER_WRITE_STORAGE);
          hk_descriptor_set_note_alias_fd_buffer_view(set, view);
+         if (unlikely(view->buffer_metadata.rgb32 >=
+                      AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8))
+            hk_note_long_texel_descriptor(
+               hk_device_physical(container_of(view->vk.base.device,
+                                               struct hk_device, vk)),
+               storage);
       }
    }
 
@@ -1806,9 +1741,6 @@ write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
             generation, native, tex_size, pbe_size, can_use_view, stride,
             write_size, *bview, storage, dst + (size_t)i * stride, write_size);
       }
-      if (batch)
-         hk_desc_publish_batch_add(batch, set, dst,
-                                   (size_t)write_count * stride);
       return;
    }
 
@@ -1818,11 +1750,9 @@ write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
 
       const VkBufferView *bview =
          (const void *)((const uint8_t *)data + i * data_stride);
-      const size_t written = write_buffer_view_desc_one(
-         generation, native, tex_size, pbe_size, can_use_view, stride,
-         write_size, *bview, storage, dst, available);
-      if (batch && written > 0)
-         hk_desc_publish_batch_add(batch, set, dst, written);
+      write_buffer_view_desc_one(generation, native, tex_size, pbe_size,
+                                 can_use_view, stride, write_size, *bview,
+                                 storage, dst, available);
 
       dst += stride;
       available = available >= stride ? available - stride : 0;
@@ -1832,8 +1762,7 @@ write_buffer_view_desc_array(struct hk_descriptor_set *set, const void *data,
 static void
 write_inline_uniform_data(struct hk_descriptor_set *set,
                           const VkWriteDescriptorSetInlineUniformBlock *info,
-                          uint32_t binding, uint32_t offset, uint32_t max_size,
-                          struct hk_desc_publish_batch *batch)
+                          uint32_t binding, uint32_t offset, uint32_t max_size)
 {
    if (!info || !info->pData || !set->layout ||
        binding >= set->layout->binding_count ||
@@ -1841,16 +1770,109 @@ write_inline_uniform_data(struct hk_descriptor_set *set,
       return;
 
    const uint32_t copy_size = MIN2(info->dataSize, max_size);
-   write_desc(set, binding, offset, info->pData, copy_size, batch);
+   write_desc(set, binding, offset, info->pData, copy_size);
+}
+
+/* Move update_seq of the last set written once another one is written. The
+ * caller does it for the final set. The increment orders the writes before it
+ * for a thread that reads the new value. */
+static inline void
+hk_desc_update_seq_mark(struct hk_descriptor_set **last_set,
+                        struct hk_descriptor_set *set)
+{
+   struct hk_descriptor_set *prev = *last_set;
+   if (likely(prev == set))
+      return;
+   if (unlikely(prev != NULL))
+      p_atomic_inc(&prev->update_seq);
+   *last_set = set;
+}
+
+struct hk_desc_flush_batch {
+   const struct hk_descriptor_set *set;
+   uintptr_t start;
+   uintptr_t end;
+   bool flushed;
+};
+
+static inline void
+hk_desc_flush_range(struct hk_desc_flush_batch *batch,
+                    const struct hk_descriptor_set *set, const void *ptr,
+                    size_t size)
+{
+   if (!batch || !size || !ptr || !set || !set->cpu_cached)
+      return;
+
+   const uintptr_t s = (uintptr_t)ptr;
+   const uintptr_t e = s + size;
+   /* Coalesce overlapping or near-adjacent spans (<= 128 B gap, i.e. within
+    * one cache line) inside the same descriptor set so adjacent binding
+    * updates emit a single dc civac per line. */
+   if (batch->set == set && batch->end > batch->start) {
+      const bool overlap_or_near =
+         (s <= batch->end && e >= batch->start) ||
+         (s > batch->end && s - batch->end <= 128u) ||
+         (batch->start > e && batch->start - e <= 128u);
+      if (overlap_or_near) {
+         batch->start = MIN2(batch->start, s);
+         batch->end = MAX2(batch->end, e);
+         return;
+      }
+   }
+
+   if (batch->end > batch->start) {
+      util_flush_inval_range_no_fence((void *)batch->start,
+                                      batch->end - batch->start);
+      batch->flushed = true;
+   }
+   batch->set = set;
+   batch->start = s;
+   batch->end = e;
+}
+
+static inline void
+hk_desc_flush_binding_range(struct hk_desc_flush_batch *batch,
+                            struct hk_descriptor_set *set, uint32_t binding,
+                            uint32_t first_elem, uint32_t count)
+{
+   if (!batch || !set || !set->cpu_cached || !count || !set->layout ||
+       binding >= set->layout->binding_count)
+      return;
+
+   const uint32_t stride = set->layout->binding[binding].stride;
+   if (!stride)
+      return;
+
+   uint32_t available = 0;
+   void *dst = desc_ubo_data(set, binding, first_elem, &available);
+   if (!dst || !available)
+      return;
+
+   const uint64_t span = (uint64_t)count * (uint64_t)stride;
+   hk_desc_flush_range(batch, set, dst, (size_t)MIN2((uint64_t)available, span));
+}
+
+static inline void
+hk_desc_flush_finish(struct hk_desc_flush_batch *batch)
+{
+   if (batch->end > batch->start) {
+      util_flush_inval_range_no_fence((void *)batch->start,
+                                      batch->end - batch->start);
+      batch->flushed = true;
+      batch->start = batch->end = 0;
+      batch->set = NULL;
+   }
+   if (batch->flushed) {
+      util_post_flush_fence();
+      batch->flushed = false;
+   }
 }
 
 static ATTRIBUTE_NOINLINE void
 hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
                         const VkCopyDescriptorSet *pDescriptorCopies,
-                        struct hk_desc_publish_batch *batch,
-                        struct hk_descriptor_set **sets,
-                        uint32_t *seq_count,
-                        struct hk_descriptor_set **last_set)
+                        struct hk_descriptor_set **last_set,
+                        struct hk_desc_flush_batch *flush_batch)
 {
    if (descriptorCopyCount == 0 || !pDescriptorCopies)
       return;
@@ -1892,7 +1914,8 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
                memcpy(dst_map, src_map, sizeof(struct hk_buffer_address));
             else
                memcpy(dst_map, src_map, size);
-            hk_desc_publish_batch_add(batch, dst, dst_map, size);
+            hk_desc_flush_range(flush_batch, dst, dst_map, size);
+            hk_desc_flush_range(flush_batch, src, src_map, size);
             updated = true;
          }
       } else if (dst_binding_layout->stride > 0 && src_binding_layout->stride > 0) {
@@ -1915,18 +1938,18 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
             if ((uint64_t)(count - 1) * src_stride > src_max_size - copy_size)
                count = 1 + (src_max_size - copy_size) / src_stride;
 
-            const bool packed_dst = dst_stride == copy_size;
-            const bool publish_each = dst->cpu_cached && !packed_dst;
-
             for (uint32_t j = 0; j < count; j++) {
-               uint8_t *record = dst_map + (size_t)j * dst_stride;
-               memmove(record, src_map + (size_t)j * src_stride, copy_size);
-               if (publish_each)
-                  hk_desc_publish_batch_add(batch, dst, record, copy_size);
+               memmove(dst_map + (size_t)j * dst_stride,
+                       src_map + (size_t)j * src_stride, copy_size);
             }
-            if (packed_dst)
-               hk_desc_publish_batch_add(batch, dst, dst_map,
-                                         (size_t)count * copy_size);
+            if (count > 0) {
+               const size_t dst_bytes =
+                  (size_t)(count - 1) * dst_stride + copy_size;
+               const size_t src_bytes =
+                  (size_t)(count - 1) * src_stride + copy_size;
+               hk_desc_flush_range(flush_batch, dst, dst_map, dst_bytes);
+               hk_desc_flush_range(flush_batch, src, src_map, src_bytes);
+            }
             updated = true;
          }
       }
@@ -2017,6 +2040,10 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
                                       __ATOMIC_ACQUIRE))) {
             hk_descriptor_set_mark_minmax(dst);
          }
+         const uint8_t src_border =
+            __atomic_load_n(&src->border_sampler_flags, __ATOMIC_ACQUIRE);
+         if (unlikely(src_border))
+            hk_descriptor_set_mark_border(dst, src_border);
          if ((dst_binding_layout->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS) &&
              hk_descriptor_type_is_image(dst_binding_layout->type)) {
             const bool copy_bad =
@@ -2050,7 +2077,7 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
             }
          }
 
-         hk_desc_update_seq_mark(batch, sets, seq_count, last_set, dst);
+         hk_desc_update_seq_mark(last_set, dst);
       }
    }
 }
@@ -2066,10 +2093,8 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
    if (!pDescriptorCopies)
       descriptorCopyCount = 0;
 
-   struct hk_desc_publish_batch batch = {0};
-   struct hk_descriptor_set *seq_sets[HK_DESC_UPDATE_SEQ_BATCH_CAP];
    struct hk_descriptor_set *last_set = NULL;
-   uint32_t seq_count = 0;
+   struct hk_desc_flush_batch flush_batch = {0};
 
    for (uint32_t w = 0; w < descriptorWriteCount; w++) {
       const VkWriteDescriptorSet *write = &pDescriptorWrites[w];
@@ -2088,9 +2113,6 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          hk_invalidate_storage_backings(set);
       }
 
-      struct hk_desc_publish_batch *publish_batch =
-         set->cpu_cached ? &batch : NULL;
-
       switch (write->descriptorType) {
       case VK_DESCRIPTOR_TYPE_SAMPLER:
       case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
@@ -2099,14 +2121,19 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          write_sampled_image_view_desc_array(
             set, write->pImageInfo, sizeof(*write->pImageInfo),
             write->dstBinding, write->dstArrayElement, write->descriptorCount,
-            write->descriptorType, publish_batch);
+            write->descriptorType);
+         hk_desc_flush_binding_range(&flush_batch, set, write->dstBinding,
+                                     write->dstArrayElement,
+                                     write->descriptorCount);
          break;
 
       case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
          write_storage_image_view_desc_array(
             set, write->pImageInfo, sizeof(*write->pImageInfo),
-            write->dstBinding, write->dstArrayElement, write->descriptorCount,
-            publish_batch);
+            write->dstBinding, write->dstArrayElement, write->descriptorCount);
+         hk_desc_flush_binding_range(&flush_batch, set, write->dstBinding,
+                                     write->dstArrayElement,
+                                     write->descriptorCount);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
@@ -2114,8 +2141,10 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          write_buffer_view_desc_array(
             set, write->pTexelBufferView, sizeof(*write->pTexelBufferView),
             write->dstBinding, write->dstArrayElement, write->descriptorCount,
-            write->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
-            publish_batch);
+            write->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+         hk_desc_flush_binding_range(&flush_batch, set, write->dstBinding,
+                                     write->dstArrayElement,
+                                     write->descriptorCount);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
@@ -2126,15 +2155,16 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
             write_buffer_desc(set, write->pBufferInfo, write->dstBinding,
                               write->dstArrayElement,
                               write->descriptorType ==
-                                 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                              publish_batch);
+                                 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
          } else {
             write_buffer_desc_array(
                set, write->pBufferInfo, sizeof(*write->pBufferInfo),
                write->dstBinding, write->dstArrayElement, write->descriptorCount,
-               write->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-               publish_batch);
+               write->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
          }
+         hk_desc_flush_binding_range(&flush_batch, set, write->dstBinding,
+                                     write->dstArrayElement,
+                                     write->descriptorCount);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
@@ -2153,13 +2183,15 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
                                  WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR);
          if (!write_accel || !write_accel->pAccelerationStructures)
             continue;
+         const uint32_t as_count =
+            MIN2(write->descriptorCount,
+                 write_accel->accelerationStructureCount);
          write_accel_struct_desc_array(
             set, write_accel->pAccelerationStructures,
             sizeof(*write_accel->pAccelerationStructures), write->dstBinding,
-            write->dstArrayElement,
-            MIN2(write->descriptorCount,
-                 write_accel->accelerationStructureCount),
-            publish_batch);
+            write->dstArrayElement, as_count);
+         hk_desc_flush_binding_range(&flush_batch, set, write->dstBinding,
+                                     write->dstArrayElement, as_count);
          break;
       }
 
@@ -2171,7 +2203,12 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
             continue;
          write_inline_uniform_data(set, write_inline, write->dstBinding,
                                    write->dstArrayElement,
-                                   write->descriptorCount, publish_batch);
+                                   write->descriptorCount);
+         if (set->layout->binding[write->dstBinding].stride == 1) {
+            hk_desc_flush_binding_range(
+               &flush_batch, set, write->dstBinding, write->dstArrayElement,
+               MIN2(write->descriptorCount, write_inline->dataSize));
+         }
          break;
       }
 
@@ -2179,35 +2216,18 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          continue;
       }
 
-      if (unlikely(last_set != set)) {
-         if (unlikely(last_set != NULL)) {
-            if (unlikely(seq_count == HK_DESC_UPDATE_SEQ_BATCH_CAP)) {
-               hk_desc_update_seq_flush_sets(&batch, seq_sets, seq_count,
-                                             last_set);
-               seq_count = 0;
-            } else {
-               seq_sets[seq_count++] = last_set;
-            }
-         }
-         last_set = set;
-      }
+      hk_desc_update_seq_mark(&last_set, set);
    }
 
    if (unlikely(descriptorCopyCount)) {
-      uint32_t copy_seq_count = seq_count;
       struct hk_descriptor_set *copy_last_set = last_set;
       hk_copy_descriptor_sets(descriptorCopyCount, pDescriptorCopies,
-                              &batch, seq_sets, &copy_seq_count,
-                              &copy_last_set);
-      seq_count = copy_seq_count;
+                              &copy_last_set, &flush_batch);
       last_set = copy_last_set;
    }
 
-   hk_desc_publish_batch_finish(&batch);
-   if (unlikely(seq_count != 0)) {
-      for (uint32_t i = 0; i < seq_count; i++)
-         p_atomic_inc(&seq_sets[i]->update_seq);
-   }
+   hk_desc_flush_finish(&flush_batch);
+
    if (likely(last_set != NULL))
       p_atomic_inc(&last_set->update_seq);
 }
@@ -2239,12 +2259,15 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       push_set->gfx_img_view_unsafe = false;
       push_set->has_alias_fd = false;
       push_set->has_minmax_sampler = false;
+      push_set->border_sampler_flags = 0;
       memcpy(push_set->layout_hash, layout->vk.blake3,
              sizeof(push_set->layout_hash));
       push_set->data_dirty = true;
    }
    if (unlikely(layout->has_minmax_immutable_sampler))
       push_set->has_minmax_sampler = true;
+   if (unlikely(layout->immutable_border_sampler_flags))
+      push_set->border_sampler_flags |= layout->immutable_border_sampler_flags;
    if (push_set->layout_flags != layout->vk.flags) {
       push_set->layout_flags = layout->vk.flags;
       push_set->data_dirty = true;
@@ -2279,6 +2302,7 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       .gfx_img_view_unsafe = push_set->gfx_img_view_unsafe,
       .has_alias_fd = push_set->has_alias_fd,
       .has_minmax_sampler = push_set->has_minmax_sampler,
+      .border_sampler_flags = push_set->border_sampler_flags,
    };
    if (push_set->gfx_att_img_count <= ARRAY_SIZE(push_set->gfx_att_imgs)) {
       memcpy(set->gfx_att_imgs, push_set->gfx_att_imgs,
@@ -2352,14 +2376,13 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
          write_sampled_image_view_desc_array(
             &set, write->pImageInfo, sizeof(*write->pImageInfo),
             write->dstBinding, write->dstArrayElement, write->descriptorCount,
-            write->descriptorType, NULL);
+            write->descriptorType);
          break;
 
       case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
          write_storage_image_view_desc_array(
             &set, write->pImageInfo, sizeof(*write->pImageInfo),
-            write->dstBinding, write->dstArrayElement, write->descriptorCount,
-            NULL);
+            write->dstBinding, write->dstArrayElement, write->descriptorCount);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
@@ -2367,8 +2390,7 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
          write_buffer_view_desc_array(
             &set, write->pTexelBufferView, sizeof(*write->pTexelBufferView),
             write->dstBinding, write->dstArrayElement, write->descriptorCount,
-            write->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
-            NULL);
+            write->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
@@ -2379,14 +2401,12 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
             write_buffer_desc(
                &set, write->pBufferInfo, write->dstBinding,
                write->dstArrayElement,
-               write->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-               NULL);
+               write->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
          } else {
             write_buffer_desc_array(
                &set, write->pBufferInfo, sizeof(*write->pBufferInfo),
                write->dstBinding, write->dstArrayElement, write->descriptorCount,
-               write->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-               NULL);
+               write->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
          }
          break;
 
@@ -2401,8 +2421,7 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
             sizeof(*write_accel->pAccelerationStructures), write->dstBinding,
             write->dstArrayElement,
             MIN2(write->descriptorCount,
-                 write_accel->accelerationStructureCount),
-            NULL);
+                 write_accel->accelerationStructureCount));
          break;
       }
 
@@ -2414,7 +2433,7 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
             break;
          write_inline_uniform_data(&set, write_inline, write->dstBinding,
                                    write->dstArrayElement,
-                                   write->descriptorCount, NULL);
+                                   write->descriptorCount);
          break;
       }
 
@@ -2456,6 +2475,7 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
    push_set->gfx_img_view_unsafe |= set.gfx_img_view_unsafe;
    push_set->has_alias_fd |= set.has_alias_fd;
    push_set->has_minmax_sampler |= set.has_minmax_sampler;
+   push_set->border_sampler_flags |= set.border_sampler_flags;
    hk_descriptor_set_merge_vs_img_alias(&push_set->vs_img_alias_state,
                                         &push_set->vs_img_unsafe,
                                         set.vs_img_alias_state);
@@ -2464,6 +2484,55 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
 
 static void hk_descriptor_pool_free(struct hk_descriptor_pool *pool,
                                     uint64_t addr, uint64_t size);
+
+/* Hold a reference on the layout of a new set: for a linear pool until all its
+ * sets end, else until this one does. */
+static bool
+hk_descriptor_pool_hold_layout(struct hk_descriptor_pool *pool,
+                               struct hk_descriptor_set_layout *layout)
+{
+   if (!pool->linear) {
+      vk_descriptor_set_layout_ref(&layout->vk);
+      return true;
+   }
+
+   static_assert(ARRAY_SIZE(pool->held_layouts) == 16, "4-bit index");
+   const unsigned index =
+      ((uint64_t)(uintptr_t)layout * UINT64_C(0x9e3779b97f4a7c15)) >> 60;
+   if (likely(pool->held_layouts[index] == layout))
+      return true;
+
+   struct hk_descriptor_set_layout **held = util_dynarray_grow(
+      &pool->layouts, struct hk_descriptor_set_layout *, 1);
+   if (!held)
+      return false;
+   vk_descriptor_set_layout_ref(&layout->vk);
+   *held = layout;
+   pool->held_layouts[index] = layout;
+   return true;
+}
+
+/* Drop the references of a linear pool that has no more sets. */
+static void
+hk_descriptor_pool_drop_layouts(struct hk_device *dev,
+                                struct hk_descriptor_pool *pool)
+{
+   if (!pool->layouts.size)
+      return;
+   util_dynarray_foreach(&pool->layouts, struct hk_descriptor_set_layout *,
+                         layout)
+      vk_descriptor_set_layout_unref(&dev->vk, &(*layout)->vk);
+   util_dynarray_clear(&pool->layouts);
+   memset(pool->held_layouts, 0, sizeof(pool->held_layouts));
+}
+
+/* Free what a set object owns, but not the object. */
+static void
+hk_descriptor_set_release(struct hk_descriptor_set *set)
+{
+   free(set->storage_backings);
+   vk_object_base_finish(&set->base);
+}
 
 static void
 hk_descriptor_set_destroy(struct hk_device *dev,
@@ -2477,15 +2546,14 @@ hk_descriptor_set_destroy(struct hk_device *dev,
    const bool can_recycle =
       recycle && pool->recycle_sets && set->layout &&
       set->layout->vk.dynamic_descriptor_count == 0;
-   if (set->layout)
+   if (set->layout && !pool->linear)
       vk_descriptor_set_layout_unref(&dev->vk, &set->layout->vk);
-   free(set->storage_backings);
 
    if (can_recycle) {
-      vk_object_base_finish(&set->base);
       list_add(&set->link, &pool->free_sets);
    } else {
-      vk_object_free(&dev->vk, NULL, set);
+      hk_descriptor_set_release(set);
+      vk_free(&dev->vk.alloc, set);
    }
 }
 
@@ -2496,11 +2564,14 @@ hk_destroy_descriptor_pool(struct hk_device *dev,
 {
    list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link)
       hk_descriptor_set_destroy(dev, pool, set, false, false);
+   hk_descriptor_pool_drop_layouts(dev, pool);
+   util_dynarray_fini(&pool->layouts);
 
    if (pool->recycle_sets) {
       list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->free_sets,
                                link) {
          list_del(&set->link);
+         hk_descriptor_set_release(set);
          vk_free(&dev->vk.alloc, set);
       }
    }
@@ -2540,6 +2611,7 @@ hk_CreateDescriptorPool(VkDevice _device,
 
    list_inithead(&pool->sets);
    list_inithead(&pool->free_sets);
+   util_dynarray_init(&pool->layouts, NULL);
    pool->recycle_sets = true;
    pool->linear =
       !(pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
@@ -2691,14 +2763,14 @@ hk_CreateDescriptorPool(VkDevice _device,
        * owner (a command slab, an upload pool, a geometry heap) left behind,
        * which is exactly the shape of a wild descriptor address.
        */
-      /* G17P: write descriptors through the CPU cache and clean what is
-       * written (hk_descriptor_set_publish()); write-combined stores of
-       * every descriptor and of the per-allocation zeroing above stalled
-       * the recording core. */
-      pool->cpu_cached = hk_g17p_cached_cmd_memory(&dev->dev);
+      /* M3 and later: write descriptors through the CPU cache; write-combined
+       * stores of every descriptor and of the per-allocation zeroing above
+       * stalled the recording core. Written ranges are cleaned and invalidated
+       * (dc civac) at update/allocation/reset time so GPU descriptor loads do
+       * not snoop CPU L2. */
       const enum agx_bo_flags pool_flags =
          (agx_chip_native_agx3(dev->dev.chip) ? AGX_BO_ZERO_ON_REUSE : 0) |
-         (pool->cpu_cached ? AGX_BO_WRITEBACK : 0);
+         (hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK : 0);
       pool->bo =
          agx_bo_create(&dev->dev, bo_size, 0, pool_flags, "Descriptor pool");
       if (!pool->bo) {
@@ -2773,18 +2845,20 @@ static VkResult
 hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
                          struct hk_descriptor_set_layout *layout,
                          uint32_t variable_count,
-                         struct hk_descriptor_set **out_set, bool *cleaned_out)
+                         struct hk_desc_flush_batch *flush_batch,
+                         struct hk_descriptor_set **out_set)
 {
    struct hk_descriptor_set *set;
    VkResult result;
 
-   if (!dev || !pool || !layout || !out_set || !cleaned_out)
+   if (!dev || !pool || !layout || !out_set)
       return VK_ERROR_INITIALIZATION_FAILED;
 
    if (layout->vk.dynamic_descriptor_count == 0 && pool->recycle_sets &&
        !list_is_empty(&pool->free_sets)) {
       set = list_first_entry(&pool->free_sets, struct hk_descriptor_set, link);
       list_del(&set->link);
+      hk_descriptor_set_release(set);
       memset(set, 0, sizeof(*set));
       vk_object_base_init(&dev->vk, &set->base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
    } else {
@@ -2852,14 +2926,19 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
        * object that has since been destroyed.  All-zero reads as the reserved
        * null texture / heap index 0, which is bound and safe.
        */
-      set->cpu_cached = pool->cpu_cached;
    }
 
-   vk_descriptor_set_layout_ref(&layout->vk);
+   if (!hk_descriptor_pool_hold_layout(pool, layout)) {
+      vk_object_free(&dev->vk, NULL, set);
+      return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+   }
    set->layout = layout;
+   pool->has_dynamic_sets |= layout->vk.dynamic_descriptor_count > 0;
    set->update_after_bind =
       pool->update_after_bind ||
       hk_descriptor_set_layout_allows_update_after_bind(layout);
+   set->cpu_cached =
+      pool->bo && (pool->bo->flags & AGX_BO_WRITEBACK) && util_has_cache_ops();
 
    /* Record what backs each ordinary compute-visible storage buffer binding on
     * every chip: the compute alternates and pair fusion check it before they
@@ -2870,18 +2949,17 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
          calloc(layout->binding_count, sizeof(*set->storage_backings));
    }
 
-   /* Linear native-AGX3 pools are zeroed (and cache-cleaned) upfront by
-    * AGX_BO_ZERO_ON_REUSE and in bulk on hk_ResetDescriptorPool(), so
-    * per-set allocation avoids redundant memset/DC CVAC/DSB ISH churn. */
+   /* Linear native-AGX3 pools are zeroed upfront by AGX_BO_ZERO_ON_REUSE and
+    * in bulk on hk_ResetDescriptorPool(). */
    const bool zero_whole_set =
       set->size > 0 && !pool->linear && agx_chip_native_agx3(dev->dev.chip);
    if (zero_whole_set)
       memset(set->mapped_ptr, 0, set->size);
 
-   struct hk_desc_publish_batch batch = {0};
-
    if (unlikely(layout->has_minmax_immutable_sampler))
       hk_descriptor_set_mark_minmax(set);
+   if (unlikely(layout->immutable_border_sampler_flags))
+      hk_descriptor_set_mark_border(set, layout->immutable_border_sampler_flags);
 
    if (layout->has_immutable_samplers) {
       for (uint32_t b = 0; b < layout->binding_count; b++) {
@@ -2900,19 +2978,14 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
             array_size = MIN2(variable_count, binding->array_size);
 
          write_sampled_image_view_desc_array(
-            set, NULL, 0, b, 0, array_size, binding->type,
-            zero_whole_set ? NULL : &batch);
+            set, NULL, 0, b, 0, array_size, binding->type);
+         if (!zero_whole_set)
+            hk_desc_flush_binding_range(flush_batch, set, b, 0, array_size);
       }
    }
 
-   if (zero_whole_set) {
-      if (hk_descriptor_set_publish(set, set->mapped_ptr, set->size))
-         *cleaned_out = true;
-   } else {
-      hk_desc_publish_batch_flush(&batch);
-      if (batch.cleaned)
-         *cleaned_out = true;
-   }
+   if (zero_whole_set)
+      hk_desc_flush_range(flush_batch, set, set->mapped_ptr, set->size);
 
    list_addtail(&set->link, &pool->sets);
    *out_set = set;
@@ -2939,11 +3012,11 @@ hk_AllocateDescriptorSets(VkDevice device,
    }
 
    VkResult result = VK_SUCCESS;
-   bool cleaned = false;
    uint32_t i;
    const uint64_t saved_linear_offset = pool->linear_offset;
 
    struct hk_descriptor_set *set = NULL;
+   struct hk_desc_flush_batch flush_batch = {0};
 
    const VkDescriptorSetVariableDescriptorCountAllocateInfo *var_desc_count =
       vk_find_struct_const(
@@ -2967,15 +3040,17 @@ hk_AllocateDescriptorSets(VkDevice device,
             ? var_desc_count->pDescriptorCounts[i]
             : 0;
 
-      result = hk_descriptor_set_create(dev, pool, layout, variable_count, &set,
-                                        &cleaned);
+      result = hk_descriptor_set_create(dev, pool, layout, variable_count,
+                                        &flush_batch, &set);
       if (result != VK_SUCCESS)
          break;
 
       pDescriptorSets[i] = hk_descriptor_set_to_handle(set);
    }
 
-   if (result != VK_SUCCESS) {
+   if (result == VK_SUCCESS) {
+      hk_desc_flush_finish(&flush_batch);
+   } else {
       for (uint32_t j = 0; j < i; j++) {
          VK_FROM_HANDLE(hk_descriptor_set, rolled, pDescriptorSets[j]);
          if (rolled)
@@ -2990,19 +3065,19 @@ hk_AllocateDescriptorSets(VkDevice device,
                const size_t span = (size_t)(end - saved_linear_offset);
                void *start = (uint8_t *)pool->mapped_ptr + saved_linear_offset;
                memset(start, 0, span);
-               if (pool->cpu_cached && util_has_cache_ops()) {
-                  util_flush_range_no_fence(start, span);
-                  util_post_flush_fence();
+               if ((pool->bo->flags & AGX_BO_WRITEBACK) && util_has_cache_ops()) {
+                  util_flush_inval_range(start, span);
+                  flush_batch.flushed = false;
                }
             }
          }
          pool->linear_offset = saved_linear_offset;
       }
+      if (flush_batch.flushed)
+         util_post_flush_fence();
       for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
          pDescriptorSets[i] = VK_NULL_HANDLE;
       }
-   } else if (cleaned) {
-      util_post_flush_fence();
    }
    return result;
 }
@@ -3048,8 +3123,16 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
    if (!dev || !pool)
       return VK_SUCCESS;
 
-   list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link)
-      hk_descriptor_set_destroy(dev, pool, set, true, false);
+   if (pool->linear && pool->recycle_sets && !pool->has_dynamic_sets) {
+      /* Nothing of a set has to end now, so leave the objects alone. */
+      list_splice(&pool->sets, &pool->free_sets);
+      list_inithead(&pool->sets);
+   } else {
+      list_for_each_entry_safe(struct hk_descriptor_set, set, &pool->sets, link)
+         hk_descriptor_set_destroy(dev, pool, set, true, false);
+   }
+   hk_descriptor_pool_drop_layouts(dev, pool);
+   pool->has_dynamic_sets = false;
    if (!pool->linear) {
       util_vma_heap_finish(&pool->heap);
       if (pool->bo && pool->bo->va && pool->bo->size > 0)
@@ -3063,10 +3146,8 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
          pool->bo ? (size_t)MIN2(pool->linear_offset, pool->bo->size) : 0;
       if (used > 0) {
          memset(pool->mapped_ptr, 0, used);
-         if (pool->cpu_cached && util_has_cache_ops()) {
-            util_flush_range_no_fence(pool->mapped_ptr, used);
-            util_post_flush_fence();
-         }
+         if ((pool->bo->flags & AGX_BO_WRITEBACK) && util_has_cache_ops())
+            util_flush_inval_range(pool->mapped_ptr, used);
       }
    }
    pool->linear_offset = 0;
@@ -3078,14 +3159,10 @@ static bool
 hk_descriptor_set_write_template(
    struct hk_descriptor_set *set,
    const struct vk_descriptor_update_template *template, const void *data,
-   bool is_push)
+   bool is_push, struct hk_desc_flush_batch *flush_batch)
 {
    if (!set || !set->layout || !template || !data)
       return false;
-
-   struct hk_desc_publish_batch batch = {0};
-   struct hk_desc_publish_batch *publish_batch =
-      set->cpu_cached ? &batch : NULL;
 
    bool updated = false;
    for (uint32_t i = 0; i < template->entry_count; i++) {
@@ -3111,14 +3188,17 @@ hk_descriptor_set_write_template(
          write_sampled_image_view_desc_array(
             set, (const uint8_t *)data + entry->offset, entry->stride,
             entry->binding, entry->array_element, entry->array_count,
-            entry->type, publish_batch);
+            entry->type);
+         hk_desc_flush_binding_range(flush_batch, set, entry->binding,
+                                     entry->array_element, entry->array_count);
          break;
 
       case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
          write_storage_image_view_desc_array(
             set, (const uint8_t *)data + entry->offset, entry->stride,
-            entry->binding, entry->array_element, entry->array_count,
-            publish_batch);
+            entry->binding, entry->array_element, entry->array_count);
+         hk_desc_flush_binding_range(flush_batch, set, entry->binding,
+                                     entry->array_element, entry->array_count);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
@@ -3126,8 +3206,9 @@ hk_descriptor_set_write_template(
          write_buffer_view_desc_array(
             set, (const uint8_t *)data + entry->offset, entry->stride,
             entry->binding, entry->array_element, entry->array_count,
-            entry->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
-            publish_batch);
+            entry->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+         hk_desc_flush_binding_range(flush_batch, set, entry->binding,
+                                     entry->array_element, entry->array_count);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
@@ -3136,13 +3217,15 @@ hk_descriptor_set_write_template(
             write_buffer_desc(
                set, (const void *)((const uint8_t *)data + entry->offset),
                entry->binding, entry->array_element,
-               entry->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, publish_batch);
+               entry->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
          } else {
             write_buffer_desc_array(
                set, (const uint8_t *)data + entry->offset, entry->stride,
                entry->binding, entry->array_element, entry->array_count,
-               entry->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, publish_batch);
+               entry->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
          }
+         hk_desc_flush_binding_range(flush_batch, set, entry->binding,
+                                     entry->array_element, entry->array_count);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
@@ -3158,16 +3241,18 @@ hk_descriptor_set_write_template(
       case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
          write_accel_struct_desc_array(
             set, (const uint8_t *)data + entry->offset, entry->stride,
-            entry->binding, entry->array_element, entry->array_count,
-            publish_batch);
+            entry->binding, entry->array_element, entry->array_count);
+         hk_desc_flush_binding_range(flush_batch, set, entry->binding,
+                                     entry->array_element, entry->array_count);
          break;
 
       case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
          if (set->layout->binding[entry->binding].stride != 1)
             continue;
          write_desc(set, entry->binding, entry->array_element,
-                    (const uint8_t *)data + entry->offset, entry->array_count,
-                    publish_batch);
+                    (const uint8_t *)data + entry->offset, entry->array_count);
+         hk_desc_flush_binding_range(flush_batch, set, entry->binding,
+                                     entry->array_element, entry->array_count);
          break;
 
       default:
@@ -3177,7 +3262,6 @@ hk_descriptor_set_write_template(
       updated = true;
    }
 
-   hk_desc_publish_batch_finish(&batch);
    return updated;
 }
 
@@ -3190,8 +3274,12 @@ hk_UpdateDescriptorSetWithTemplate(
    VK_FROM_HANDLE(vk_descriptor_update_template, template,
                   descriptorUpdateTemplate);
 
-   if (hk_descriptor_set_write_template(set, template, pData, false))
+   struct hk_desc_flush_batch flush_batch = {0};
+   if (hk_descriptor_set_write_template(set, template, pData, false,
+                                        &flush_batch)) {
+      hk_desc_flush_finish(&flush_batch);
       p_atomic_inc(&set->update_seq);
+   }
 }
 
 bool
@@ -3212,7 +3300,7 @@ hk_push_descriptor_set_update_template(
    else
       push_set->data_dirty = true;
 
-   hk_descriptor_set_write_template(&tmp_set, template, data, true);
+   hk_descriptor_set_write_template(&tmp_set, template, data, true, NULL);
    if (track_whole && memcmp(prev, push_set->data, push_set->size) != 0)
       push_set->data_dirty = true;
    push_set->vs_img_bloom |= tmp_set.vs_img_bloom;
@@ -3244,6 +3332,7 @@ hk_push_descriptor_set_update_template(
    push_set->gfx_img_view_unsafe |= tmp_set.gfx_img_view_unsafe;
    push_set->has_alias_fd |= tmp_set.has_alias_fd;
    push_set->has_minmax_sampler |= tmp_set.has_minmax_sampler;
+   push_set->border_sampler_flags |= tmp_set.border_sampler_flags;
    hk_descriptor_set_merge_vs_img_alias(&push_set->vs_img_alias_state,
                                         &push_set->vs_img_unsafe,
                                         tmp_set.vs_img_alias_state);
@@ -3299,7 +3388,7 @@ void
 hk_get_descriptor(struct hk_device *dev,
                   const VkDescriptorGetInfoEXT *pDescriptorInfo,
                   size_t dataSize, void *pDescriptor,
-                  bool track_desc_buffer_minmax)
+                  bool track_desc_buffer_samplers)
 {
    if (!dev || !pDescriptorInfo || !pDescriptor || dataSize == 0)
       return;
@@ -3390,7 +3479,7 @@ hk_get_descriptor(struct hk_device *dev,
          info = pDescriptorInfo->data.pInputAttachmentImage;
       }
 
-      if (track_desc_buffer_minmax &&
+      if (track_desc_buffer_samplers &&
           (type == VK_DESCRIPTOR_TYPE_SAMPLER ||
            type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
           info && info->sampler != VK_NULL_HANDLE) {
@@ -3400,6 +3489,22 @@ hk_get_descriptor(struct hk_device *dev,
             if (!__atomic_exchange_n(&pdev->minmax_desc_buffer_used, 1u,
                                      __ATOMIC_ACQ_REL)) {
                __atomic_fetch_add(&pdev->minmax_desc_update_gen, 1u,
+                                  __ATOMIC_ACQ_REL);
+            }
+         }
+         const struct hk_image_view *view =
+            (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+             info->imageView != VK_NULL_HANDLE)
+               ? hk_image_view_from_handle(info->imageView)
+               : NULL;
+         const uint8_t border_flags =
+            hk_sampler_border_flags(sampler, type, view);
+         if (unlikely(border_flags)) {
+            struct hk_physical_device *pdev = hk_device_physical(dev);
+            const uint32_t prev = __atomic_fetch_or(
+               &pdev->border_desc_buffer_used, border_flags, __ATOMIC_ACQ_REL);
+            if ((prev & border_flags) != border_flags) {
+               __atomic_fetch_add(&pdev->border_desc_update_gen, 1u,
                                   __ATOMIC_ACQ_REL);
             }
          }

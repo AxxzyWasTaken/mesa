@@ -13,8 +13,6 @@
  *      (leaving unused slots untouched), copies g16_host_unif only when
  *      root_size > offsetof(g16_host_unif), and reuses cleanly without reading
  *      uninitialized dynamic_buffer_sizes[] tail bytes.
- *   4. Dirty range tracking marks only head_B when tail_B >= root_size and
- *      tail_head_end_B when root_size <= offsetof(g16_host_unif).
  */
 
 #undef NDEBUG
@@ -184,9 +182,6 @@ test_cold_tail_skip_and_head_dirty_range(void)
    const uint8_t *up1 = desc->uploaded_root.cpu;
    for (size_t i = expected_head_B; i < small_size; ++i)
       CHECK(up1[i] == 0xaa);
-   /* Dirty range only covers head_B when tail_B >= root_size. */
-   CHECK(f.root_bo.dirty_start == 0);
-   CHECK(f.root_bo.dirty_end == expected_head_B);
    CHECK(f.cmd.state.upload_stats.root_uploads == 1);
    CHECK(f.cmd.state.upload_stats.root_bytes == expected_head_B);
 
@@ -338,8 +333,6 @@ test_trimmed_dynamic_buffer_sizes_and_g16_host_unif(void)
    const uint8_t *up1_bytes = (const uint8_t *)up1;
    for (size_t i = active_dyn_sizes_end; i < g16_off; ++i)
       CHECK(up1_bytes[i] == 0xaa);
-   CHECK(f.root_bo.dirty_start == 0);
-   CHECK(f.root_bo.dirty_end == active_dyn_sizes_end);
 
    /* Re-uploading with identical state MUST reuse even though
     * dynamic_buffer_sizes[2..63] holds 0xaa sentinel bytes! */

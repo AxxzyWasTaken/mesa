@@ -49,7 +49,7 @@ hk_ioto_arena_clean(struct hk_cmd_buffer *cmd)
 
    if (arena->map && arena->cursor &&
        hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev)) {
-      util_flush_range_no_fence(arena->map, arena->cursor);
+      util_flush_inval_range_no_fence(arena->map, arena->cursor);
       return true;
    }
    return false;
@@ -160,9 +160,20 @@ hk_cmd_reserve_ioto_program_slow(struct hk_cmd_buffer *cmd, size_t size,
           * count is the number this recording actually needed. */
          mesa_loge("G17P Ioto arena exhausted requesting %zu bytes for %s "
                    "after %u programs (%" PRIu64 " program bytes "
-                   "in %" PRIu64 " bytes of USC window)",
+                   "in %" PRIu64 " bytes of USC window; %zu bytes built on "
+                   "the GPU, usage flags 0x%x); the CPU expanded %u "
+                   "indirect draws of %" PRIu64 " records, the largest %u "
+                   "records at stride %u: %s",
                    size, label ? label : "(program)", arena->programs,
-                   arena->program_bytes, arena->chunk_bytes);
+                   arena->program_bytes, arena->chunk_bytes,
+                   cmd->state.indirect_vdm_ioto_bytes, cmd->usage_flags,
+                   cmd->state.indirect_cpu.calls,
+                   cmd->state.indirect_cpu.records,
+                   cmd->state.indirect_cpu.max_records,
+                   cmd->state.indirect_cpu.stride,
+                   cmd->state.indirect_cpu.reason
+                      ? cmd->state.indirect_cpu.reason
+                      : "no reason noted");
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return false;
       }

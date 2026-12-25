@@ -255,7 +255,7 @@ fetch_pipeline_generic(struct draw_pt_middle_end *middle,
    if (draw->collect_statistics) {
       draw->statistics.ia_vertices += prim_info->count;
       draw->statistics.ia_primitives +=
-         u_decomposed_prims_for_vertices(prim_info->prim, fetch_info->count);
+         u_decomposed_prims_for_vertices(prim_info->prim, prim_info->count);
       draw->statistics.vs_invocations += fetch_info->count;
    }
 
@@ -321,7 +321,7 @@ fetch_pipeline_generic(struct draw_pt_middle_end *middle,
          }
       }
    }
-   if (prim_info->count == 0) {
+   if (prim_info->count == 0 && num_vertex_streams == 1) {
 //      debug_printf("GS/IA didn't emit any vertices!\n");
 
       FREE(vert_info->verts);
@@ -352,9 +352,11 @@ fetch_pipeline_generic(struct draw_pt_middle_end *middle,
 
    /*
     * if there's no position, need to stop now, or the latter stages
-    * will try to access non-existent position output.
+    * will try to access non-existent position output. There can be vertices
+    * for stream output only, in another stream.
     */
-   if (draw_current_shader_position_output(draw) != -1) {
+   if (prim_info->count > 0 &&
+       draw_current_shader_position_output(draw) != -1) {
       if (draw_pt_post_vs_run(fpme->post_vs, vert_info, prim_info)) {
          opt |= PT_PIPELINE;
       }

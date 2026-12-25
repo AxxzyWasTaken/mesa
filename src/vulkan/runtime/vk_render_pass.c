@@ -1808,7 +1808,8 @@ transition_attachment(struct vk_command_buffer *cmd_buffer,
    return view_mask;
 }
 
-static void
+/* Returns whether it recorded a render that clears. */
+static bool
 load_attachment(struct vk_command_buffer *cmd_buffer,
                 uint32_t att_idx, uint32_t view_mask,
                 VkImageLayout layout, VkImageLayout stencil_layout)
@@ -1823,7 +1824,7 @@ load_attachment(struct vk_command_buffer *cmd_buffer,
    /* Don't load any views we've already loaded */
    view_mask &= ~att_state->views_loaded;
    if (view_mask == 0)
-      return;
+      return false;
 
    /* From here on, if we return, we loaded the views */
    att_state->views_loaded |= view_mask;
@@ -1839,7 +1840,7 @@ load_attachment(struct vk_command_buffer *cmd_buffer,
       need_load_store = true;
 
    if (!need_load_store)
-      return;
+      return false;
 
    const VkRenderingAttachmentFlagsInfoKHR att_flags = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_FLAGS_INFO_KHR,
@@ -1887,6 +1888,7 @@ load_attachment(struct vk_command_buffer *cmd_buffer,
 
    disp->CmdBeginRendering(vk_command_buffer_to_handle(cmd_buffer), &render);
    disp->CmdEndRendering(vk_command_buffer_to_handle(cmd_buffer));
+   return true;
 }
 
 static void
@@ -2407,13 +2409,53 @@ begin_subpass(struct vk_command_buffer *cmd_buffer,
    /* Next, handle any VK_ATTACHMENT_LOAD_OP_CLEAR that we couldn't handle
     * directly by emitting a quick vkCmdBegin/EndRendering to do the load.
     */
+   bool cleared = false;
    for (uint32_t a = 0; a < subpass->attachment_count; a++) {
       const struct vk_subpass_attachment *sp_att = &subpass->attachments[a];
       if (sp_att->attachment == VK_ATTACHMENT_UNUSED)
          continue;
 
-      load_attachment(cmd_buffer, sp_att->attachment, subpass->view_mask,
-                      sp_att->layout, sp_att->stencil_layout);
+      cleared |= load_attachment(cmd_buffer, sp_att->attachment,
+                                 subpass->view_mask, sp_att->layout,
+                                 sp_att->stencil_layout);
+   }
+
+   if (cleared) {
+      /* From the Vulkan spec, "Render Pass Load Operations":
+       *
+       *    "The load operation for each sample in an attachment happens-before
+       *    any recorded command which accesses the sample in that render pass
+       *    instance via that attachment or an alias."
+       *
+       * The application can't order the two, and the barriers of the subpass
+       * dependencies come before the clears.
+       */
+      const VkMemoryBarrier2 mem_barrier = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .dstAccessMask = VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      };
+      const VkDependencyInfo dependency_info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mem_barrier,
+      };
+      cmd_buffer->runtime_rp_barrier = true;
+      disp->CmdPipelineBarrier2(vk_command_buffer_to_handle(cmd_buffer),
+                                &dependency_info);
+      cmd_buffer->runtime_rp_barrier = false;
    }
 
    /* TODO: Handle preserve attachments

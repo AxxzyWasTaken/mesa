@@ -147,6 +147,25 @@ hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs)
    cs->stats.flushes++;
 }
 
+void
+hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                           bool needs_flush, bool writes_images,
+                           bool one_address)
+{
+   (void)needs_flush;
+   (void)writes_images;
+   (void)one_address;
+   if (cs->pending_robust_index_flush || cs->pending_indirect_vdm_flush ||
+       cs->pending_dgc_prep_flush ||
+       cs->pending_pre_gfx_overlap_class != HK_PRE_GFX_OVERLAP_NONE) {
+      hk_cdm_cache_flush(hk_cmd_buffer_device(cmd), cs);
+      cs->pending_robust_index_flush = false;
+      cs->pending_indirect_vdm_flush = false;
+      cs->pending_dgc_prep_flush = false;
+      cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+   }
+}
+
 /* A native launch: the record and its weak ordering tail. */
 static void
 launch(struct hk_cs *cs, unsigned draw, unsigned stage)
@@ -451,6 +470,28 @@ main(void)
    }
    T("alternating: roots reused", nchunks - chunks_before <= 2 &&
                                      cmd->tess_batch.stages[0]->start == roots[0]);
+
+   /* The same where each stream lies behind a flush: a root that is taken
+    * again starts at its chunk and not behind the last flush. */
+   cmd = new_cmd();
+   hk_cmd_buffer_device(cmd)->cdm_host_write_flush = OTHER;
+   open_pre_gfx(cmd);
+   bool behind = true;
+   for (unsigned d = 0; d < 3; ++d) {
+      record_draw(cmd, d, 0);
+      other_work(cmd);
+      for (unsigned i = 0; i < HK_TESS_STAGES; ++i) {
+         const struct hk_cs *stage = cmd->tess_batch.stages[i];
+         behind &= stage->host_write_flush && !stage->stats.cmds &&
+                   stage->start == (uint8_t *)stage->chunk.cpu +
+                                      HK_HOST_WRITE_FLUSH_SIZE &&
+                   stage->addr == stage->chunk.gpu + HK_HOST_WRITE_FLUSH_SIZE;
+         if (!d)
+            roots[i] = stage->start;
+         behind &= stage->start == roots[i];
+      }
+   }
+   T("roots behind a flush stay where they are", behind);
 
    /* 1024 draws: each stage fits its 16 KiB side root unlinked, while all
     * five together outgrow the 16 KiB pre-graphics root so it links to a new
@@ -1256,6 +1297,53 @@ main(void)
 
    for (unsigned i = 0; i < nchunks; ++i)
       free(chunks[i]);
+   /* Merging tessellation stages into an open pre_gfx stream that already
+    * carries pending G17P indirect mesh tail-skip jobs or robust-index jobs
+    * (from a later draw in the same render pass) must succeed and preserve
+    * those pending jobs on the destination stream (mesa#4032). */
+   {
+      struct hk_cmd_buffer *mp_cmd = new_cmd();
+      struct hk_cs *mp_pre = open_pre_gfx(mp_cmd);
+      record_draw(mp_cmd, 0, 0);
+      mp_pre->g17p_mesh_skip_pending.count = 2;
+      /* Direct hk_cs_merge_cdm() call under #undef NDEBUG as well as via
+       * hk_tess_batch_flush(). */
+      struct hk_cs *side = hk_cs_create(mp_cmd, true);
+      put(side, LAUNCH);
+      side->stats.cmds = 1;
+      T("direct hk_cs_merge_cdm keeps a->g17p_mesh_skip_pending",
+        hk_cs_merge_cdm(mp_pre, side) &&
+           mp_pre->g17p_mesh_skip_pending.count == 2);
+      hk_cs_destroy(side);
+      hk_tess_batch_flush(mp_cmd);
+      n = decode(mp_pre, r, MAX_RECORDS, &link_ok);
+      T("pre_gfx with g17p_mesh_skip_pending merges stages and keeps count",
+        link_ok && mp_pre->g17p_mesh_skip_pending.count == 2 &&
+           mp_pre->stats.cmds == 6 && mp_cmd->tess_batch.draws == 0);
+      mp_pre->g17p_mesh_skip_pending.count = 0;
+      hk_tess_batch_reset(mp_cmd);
+   }
+   {
+      struct hk_cmd_buffer *rp_cmd = new_cmd();
+      struct hk_cs *rp_pre = open_pre_gfx(rp_cmd);
+      record_draw(rp_cmd, 0, 0);
+      rp_pre->robust_index_pending.count = 3;
+      struct hk_cs *side = hk_cs_create(rp_cmd, true);
+      put(side, LAUNCH);
+      side->stats.cmds = 1;
+      T("direct hk_cs_merge_cdm keeps a->robust_index_pending",
+        hk_cs_merge_cdm(rp_pre, side) &&
+           rp_pre->robust_index_pending.count == 3);
+      hk_cs_destroy(side);
+      hk_tess_batch_flush(rp_cmd);
+      n = decode(rp_pre, r, MAX_RECORDS, &link_ok);
+      T("pre_gfx with robust_index_pending merges stages and keeps count",
+        link_ok && rp_pre->robust_index_pending.count == 3 &&
+           rp_pre->stats.cmds == 6 && rp_cmd->tess_batch.draws == 0);
+      rp_pre->robust_index_pending.count = 0;
+      hk_tess_batch_reset(rp_cmd);
+   }
+
    printf("%u/%u passed\n", tests - failures, tests);
    return failures ? 1 : 0;
 }
@@ -1356,6 +1444,22 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
 void
 hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_dgc_patch_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_vdm_truncate_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    (void)cmd;
    (void)cs;

@@ -54,6 +54,9 @@ struct hk_buffer {
    /** Reserved VA for sparse buffers, NULL otherwise. */
    struct agx_va *va;
 
+   /* The buffer's range of va, if it has one. */
+   struct hk_alias_range alias_range;
+
    /** Capture/replay address the application asked for, 0 for none. */
    uint64_t opaque_capture_address;
 
@@ -73,9 +76,9 @@ struct hk_buffer {
    struct hk_sparse_va_table sparse_va_table;
 
    /* Live non-sparse buffer VA interval tracking on va_bind_mem->buffer_va_binds
-    * for exact ALIAS_BIT image att_bloom (hk_sync.c). List linkage and
+    * for exact ALIAS_BIT image att_bloom (hk_sync.c). Tree linkage and
     * va_bind_mem are protected by hk_device::image_va_binds_lock. */
-   struct list_head va_bind_link;
+   struct uinterval_node va_bind_node;
    uint64_t va_bind_lo;
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
@@ -88,6 +91,10 @@ struct hk_buffer {
    struct list_head linear_alias_link;
 
    struct hk_fa_cover_reject *cover_reject;
+
+   /** Link in hk_device::descriptor_buffers, if it may hold descriptors and has
+    * an address. */
+   struct list_head descriptor_buffer_link;
 };
 
 /* Tracked direct bindings keep their memory link until destruction/free.
@@ -191,6 +198,20 @@ hk_buffer_address(const struct hk_buffer *buffer, uint64_t offset,
       return hk_buffer_address_sparse_ro(buffer, offset);
 
    return vk_buffer_address(&buffer->vk, offset);
+}
+
+/* The buffer's bytes have one GPU address in this device: the buffer is
+ * bound to memory of this device alone and is addressed through it. Not so
+ * for a sparse buffer or a capture/replay address, which map the memory a
+ * second time at an address of the buffer's own, nor for memory that is
+ * imported or can be exported (fd, dma-buf, host pointer): two imports of the
+ * same pages have different addresses. hk_BindBufferMemory2() sets
+ * storage_backing_handle for exactly the first kind. Any two such buffers
+ * that share memory reach it through the same address. */
+static inline bool
+hk_buffer_has_one_address(const struct hk_buffer *buffer)
+{
+   return buffer && !buffer->va && buffer->storage_backing_handle;
 }
 
 static inline uint64_t
@@ -320,6 +341,10 @@ bool hk_sparse_residency_overlaps(struct hk_device *dev, uint64_t address,
  * outlives every command recorded with that address. */
 const struct hk_buffer *hk_sparse_buffer_at(struct hk_device *dev,
                                             uint64_t address);
+
+/* The end address of the VkBuffer with a descriptor buffer usage that contains
+ * `address`, or 0. */
+uint64_t hk_descriptor_buffer_end(struct hk_device *dev, uint64_t address);
 
 /* The buffer, if any, that a command given an address range must treat as
  * the range's buffer: only a range the application does not promise to be

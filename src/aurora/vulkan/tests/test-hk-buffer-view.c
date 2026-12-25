@@ -434,7 +434,7 @@ check_agx3_g17p_unchanged(void)
       assert(view->buffer_metadata.elements == 16384);
       assert(view->buffer_metadata.offset_el == 1);
       assert(view->buffer_metadata.address == base_addr + 4);
-      assert(view->buffer_metadata.rgb32 == 0);
+      assert(view->buffer_metadata.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_R32);
       assert(view->sampled_heap_index > 0);
 
       struct AGX_TEXTURE_GEN9 tex9;
@@ -504,49 +504,74 @@ check_agx3_g17p_unchanged(void)
       assert(meta.rgb32 == 1);
    }
 
-   /* G17P hk_CreateBufferView & descriptor buffer: non-sparse RGBA32 sets RAW_RGBA32 */
+   /* G17P hk_CreateBufferView & descriptor buffer: non-sparse R32/RG32/RGBA32
+    * set their uniform-only raw kinds, cleared to RAW_NONE on storage, while
+    * non-32-bit and storage-only R64 views stay RAW_NONE.
+    */
    {
-      const VkBufferViewCreateInfo ci = {
-         .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
-         .buffer = hk_buffer_to_handle(&buf),
-         .format = VK_FORMAT_R32G32B32A32_UINT,
-         .offset = 16,
-         .range = 64 * 16,
+      const struct {
+         VkFormat format;
+         uint32_t blocksize_B;
+         uint32_t expected_raw;
+         bool uniform_supported;
+      } cases[] = {
+         {VK_FORMAT_R32_SINT, 4, AGX_G17P_BUFFER_TEXTURE_RAW_R32, true},
+         {VK_FORMAT_R32_SFLOAT, 4, AGX_G17P_BUFFER_TEXTURE_RAW_R32, true},
+         {VK_FORMAT_R32G32_UINT, 8, AGX_G17P_BUFFER_TEXTURE_RAW_RG32, true},
+         {VK_FORMAT_R32G32_SFLOAT, 8, AGX_G17P_BUFFER_TEXTURE_RAW_RG32, true},
+         {VK_FORMAT_R32G32B32A32_UINT, 16, AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
+          true},
+         {VK_FORMAT_R8G8B8A8_UNORM, 4, AGX_G17P_BUFFER_TEXTURE_RAW_NONE, true},
+         {VK_FORMAT_R64_UINT, 8, AGX_G17P_BUFFER_TEXTURE_RAW_NONE, false},
       };
-      VkBufferView bv_handle = VK_NULL_HANDLE;
-      assert(hk_CreateBufferView(hk_device_to_handle(&f.dev), &ci, NULL,
-                                 &bv_handle) == VK_SUCCESS);
-      VK_FROM_HANDLE(hk_buffer_view, view, bv_handle);
 
-      assert(view->buffer_metadata.elements == 64);
-      assert(view->buffer_metadata.offset_el == 0);
-      assert(view->buffer_metadata.address == base_addr + 16);
-      assert(view->buffer_metadata.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32);
-      assert(view->buffer_metadata.sparse == 0);
-      hk_DestroyBufferView(hk_device_to_handle(&f.dev), bv_handle, NULL);
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         const VkBufferViewCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO,
+            .buffer = hk_buffer_to_handle(&buf),
+            .format = cases[i].format,
+            .offset = 16,
+            .range = 64 * cases[i].blocksize_B,
+         };
+         VkBufferView bv_handle = VK_NULL_HANDLE;
+         assert(hk_CreateBufferView(hk_device_to_handle(&f.dev), &ci, NULL,
+                                    &bv_handle) == VK_SUCCESS);
+         VK_FROM_HANDLE(hk_buffer_view, view, bv_handle);
 
-      uint8_t packed_u[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
-      uint8_t packed_s[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
-      const VkDescriptorAddressInfoEXT info = {
-         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
-         .address = base_addr + 16,
-         .range = 64 * 16,
-         .format = VK_FORMAT_R32G32B32A32_UINT,
-      };
-      hk_texel_buffer_descriptor(&f.dev, &info, false, packed_u);
-      hk_texel_buffer_descriptor(&f.dev, &info, true, packed_s);
-      struct hk_g17p_buffer_texture_metadata meta_u, meta_s;
-      memcpy(&meta_u, packed_u + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
-             sizeof(meta_u));
-      memcpy(&meta_s, packed_s + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
-             sizeof(meta_s));
-      assert(meta_u.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32);
-      assert(meta_s.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_NONE);
+         assert(view->buffer_metadata.elements == 64);
+         assert(view->buffer_metadata.offset_el == 0);
+         assert(view->buffer_metadata.address == base_addr + 16);
+         assert(view->buffer_metadata.rgb32 == cases[i].expected_raw);
+         assert(view->buffer_metadata.sparse == 0);
+         hk_DestroyBufferView(hk_device_to_handle(&f.dev), bv_handle, NULL);
+
+         if (!cases[i].uniform_supported)
+            continue;
+
+         uint8_t packed_u[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
+         uint8_t packed_s[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
+         const VkDescriptorAddressInfoEXT info = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+            .address = base_addr + 16,
+            .range = 64 * cases[i].blocksize_B,
+            .format = cases[i].format,
+         };
+         hk_texel_buffer_descriptor(&f.dev, &info, false, packed_u);
+         hk_texel_buffer_descriptor(&f.dev, &info, true, packed_s);
+         struct hk_g17p_buffer_texture_metadata meta_u, meta_s;
+         memcpy(&meta_u, packed_u + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
+                sizeof(meta_u));
+         memcpy(&meta_s, packed_s + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
+                sizeof(meta_s));
+         assert(meta_u.rgb32 == cases[i].expected_raw);
+         assert(meta_s.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_NONE);
+      }
    }
 
    /* G17P hk_CreateBufferView: a raw (long) view holds up to the 32-bit
     * metadata element count; one texel more is rejected, not truncated.
-    * Only an accepted > 2^28-element view sets pdev->long_texel_buffer. */
+    * pdev->long_texel_buffer waits for a descriptor, which says whether the
+    * view is a uniform or a storage texel buffer. */
    {
       assert(p_atomic_read(&f.pdev.long_texel_buffer) == 0);
       struct hk_buffer big;
@@ -568,7 +593,7 @@ check_agx3_g17p_unchanged(void)
             continue;
          }
          assert(res == VK_SUCCESS);
-         assert(p_atomic_read(&f.pdev.long_texel_buffer) == 1);
+         assert(p_atomic_read(&f.pdev.long_texel_buffer) == 0);
          VK_FROM_HANDLE(hk_buffer_view, view, bv_handle);
          assert(view->buffer_metadata.elements == UINT32_MAX);
          assert(view->buffer_metadata.rgb32 ==
@@ -729,9 +754,9 @@ check_agx3_descriptor_buffer_edge_cases(enum agx_chip chip)
       assert(p_atomic_read(&f.pdev.long_texel_buffer) == 0);
    }
 
-   /* 5. A valid > 2^28-element descriptor-buffer texel view flips
-    * pdev->long_texel_buffer to 1. */
-   {
+   /* 5. A valid > 2^28-element descriptor-buffer texel view sets the
+    * pdev->long_texel_buffer bit of its descriptor type. */
+   for (unsigned storage = 0; storage < 2; ++storage) {
       uint8_t packed[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE] = {0};
       const VkDescriptorAddressInfoEXT long_info = {
          .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
@@ -739,9 +764,11 @@ check_agx3_descriptor_buffer_edge_cases(enum agx_chip chip)
          .range = (uint64_t)AGX_TEXTURE_BUFFER_MAX_SIZE + 64,
          .format = VK_FORMAT_R8_UINT,
       };
-      hk_texel_buffer_descriptor(&f.dev, &long_info, false, packed);
+      p_atomic_set(&f.pdev.long_texel_buffer, 0);
+      hk_texel_buffer_descriptor(&f.dev, &long_info, storage, packed);
       assert(memcmp(packed, expected_null, sizeof(expected_null)) != 0);
-      assert(p_atomic_read(&f.pdev.long_texel_buffer) == 1);
+      assert(p_atomic_read(&f.pdev.long_texel_buffer) ==
+             (storage ? HK_LONG_TEXEL_STORAGE : HK_LONG_TEXEL_SAMPLED));
    }
 
    fixture_finish(&f);

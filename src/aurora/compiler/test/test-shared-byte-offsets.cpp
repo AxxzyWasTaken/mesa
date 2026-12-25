@@ -1314,9 +1314,7 @@ TEST(GemmMatch, G18GLowersAndTranscodesToAgx3dMatmad)
    agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G18G);
 
    struct agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.reserved_preamble = 8;
    key.no_preamble = true;
    struct agx_shader_part out = {};
@@ -2914,9 +2912,7 @@ TEST(SharedByteOffsets, SinkEpilogueGatedToAgx3b)
    nir_shader *s_g18_cs = build_shader();
    agx_preprocess_nir_m5_chip(s_g18_cs, AGX_CHIP_G18G);
    struct agx_shader_key k_g18_cs = {};
-   k_g18_cs.dev.chip = AGX_CHIP_G18G;
-   k_g18_cs.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   k_g18_cs.dev.emit_agx3d = true;
+   agx_device_key_set_target(&k_g18_cs.dev, AGX_CHIP_G18G);
    k_g18_cs.reserved_preamble = 16;
    k_g18_cs.no_preamble = true;
    struct agx_shader_part out_g18_cs = {};
@@ -2987,9 +2983,7 @@ TEST(SharedByteOffsets, SinkEpilogueEnabledOnG18GFragment)
 
    agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G18G);
    struct agx_shader_key k = {};
-   k.dev.chip = AGX_CHIP_G18G;
-   k.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   k.dev.emit_agx3d = true;
+   agx_device_key_set_target(&k.dev, AGX_CHIP_G18G);
    k.reserved_preamble = 16;
    k.no_preamble = true;
    struct agx_shader_part out = {};
@@ -4361,6 +4355,119 @@ TEST(WrappedCoordinates, PreambleOnlyForPrivateCompleteThresholds)
          EXPECT_EQ(ge->src[1].src.ssa, trial == Reverse ? left : right);
       else
          EXPECT_EQ(nir_src_as_alu(ge->src[1].src)->op, nir_op_bcsel);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(WrappedCoordinates, FoldPixelTransformOnlyWithPrivateWords)
+{
+   enum Case { Direct, HalfOverlap, Shared, WrongPixel, Missing, ExtraUse,
+               NoConvert, DifferentScale };
+   /* The threshold goes into whichever of its three inputs is stored last. */
+   for (unsigned run = 0; run < 3 * (DifferentScale + 1); ++run) {
+      unsigned trial = run / 3, last = run % 3;
+      SCOPED_TRACE(trial);
+      SCOPED_TRACE(last);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "pixel_transform");
+      nir_function *p = nir_function_create(b.shader, "preamble");
+      b.impl->preamble = p;
+      p->is_preamble = true;
+      nir_function_impl *impl = nir_function_impl_create(p);
+      nir_builder pb = nir_builder_at(nir_before_impl(impl));
+      nir_store_preamble(&pb, nir_imm_int(&pb, 1), .base = 4);
+      nir_def *inputs[] = {nir_imm_int(&pb, 2), nir_imm_float(&pb, 7),
+                           nir_imm_float(&pb, 9)};
+      for (unsigned i = 1; i <= 3; ++i) {
+         unsigned k = (last + i) % 3;
+         nir_store_preamble(&pb, inputs[k], .base = (int)(8 + 2 * k));
+      }
+      if (trial != Missing)
+         nir_store_preamble(&pb, nir_imm_vec2(&pb, 5, 4), .base = 16);
+      nir_store_preamble(&pb, nir_imm_float16(&pb, 1), .base = 20);
+
+      nir_def *mode = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *on = nir_ine_imm(&b, mode, 0);
+      nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 8), 0);
+      nir_def *pixel = nir_channel(&b, nir_load_pixel_coord(&b), 0);
+      nir_def *x = nir_fadd_imm(&b, nir_u2f32(&b, pixel),
+                                trial == WrongPixel ? 0.25f : 0.5f);
+      nir_def *scale = nir_imm_float(&b, 2.0f);
+      auto arm = [&](nir_def *limit) {
+         nir_def *diff = nir_fadd(&b, x, nir_fneg(&b, limit));
+         return nir_fmul(&b, nir_bcsel(&b, nir_fge(&b, x, limit), diff, x),
+                         scale);
+      };
+      nir_def *left = arm(nir_load_preamble(&b, 1, 32, .base = 10));
+      nir_def *right = arm(nir_load_preamble(&b, 1, 32, .base = 12));
+      nir_def *coord = nir_bcsel(&b, on, nir_bcsel(&b, cond, left, right), x);
+      nir_def *use = nir_fabs(&b, coord);
+      nir_def *raw = nir_load_preamble(&b, 2, 32, .base = 16);
+      nir_def *output[2];
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_def *flag = nir_load_preamble(&b, 1, 16, .base = 20);
+         nir_def *test = nir_fneu_imm(&b, flag, 0.0f);
+         nir_def *add = nir_fadd(&b, nir_channel(&b, raw, 0), coord);
+         nir_def *adj = nir_bcsel(&b, test, add, coord);
+         nir_def *half = nir_fmul_imm(&b, adj,
+                                      trial == DifferentScale ? 0.25f : 0.5f);
+         nir_def *v = nir_bcsel(&b, on, half, coord);
+         output[i] = trial == NoConvert ? nir_fabs(&b, v) : nir_f2i32(&b, v);
+      }
+      if (trial == HalfOverlap)
+         nir_load_preamble(&b, 1, 16, .base = 5);
+      if (trial == Shared)
+         nir_fabs(&b, mode);
+      if (trial == ExtraUse)
+         nir_b2i32(&b, on);
+
+      nir_opt_copy_prop(b.shader);
+      nir_divergence_analysis(b.shader);
+      ASSERT_TRUE(agx_nir_fold_coord_mode(b.shader));
+      auto source = nir_src_as_alu(nir_def_as_alu(use)->src[0].src);
+      ASSERT_NE(source, nullptr);
+      EXPECT_EQ(source->op, trial == Direct ? nir_op_fmul : nir_op_bcsel);
+      for (auto *o : output) {
+         auto s = nir_src_as_alu(nir_def_as_alu(o)->src[0].src);
+         ASSERT_NE(s, nullptr);
+         EXPECT_EQ(s->op, trial == Direct ? nir_op_fmul : nir_op_bcsel);
+      }
+      nir_validate_shader(b.shader, "affine pixel map");
+
+      if (trial == Direct) {
+         /* Follow each load to the one value stored in its slot. */
+         nir_opt_constant_folding(b.shader);
+         auto stored = [&](nir_alu_src src) {
+            nir_intrinsic_instr *load = nir_src_as_intrinsic(src.src);
+            float value = NAN;
+            unsigned stores = 0;
+            nir_foreach_instr(I, nir_start_block(impl)) {
+               if (!load || I->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *store = nir_instr_as_intrinsic(I);
+               if (store->intrinsic == nir_intrinsic_store_preamble &&
+                   nir_intrinsic_base(store) == nir_intrinsic_base(load) &&
+                   nir_src_is_const(store->src[0])) {
+                  value = nir_src_as_float(store->src[0]);
+                  ++stores;
+               }
+            }
+            return stores == 1 ? value : NAN;
+         };
+         nir_alu_instr *pick = nir_src_as_alu(source->src[0].src);
+         ASSERT_NE(pick, nullptr);
+         nir_alu_instr *cmp = nir_src_as_alu(pick->src[0].src);
+         ASSERT_NE(cmp, nullptr);
+         EXPECT_EQ(stored(cmp->src[1]), 7.0f);
+         EXPECT_EQ(stored(source->src[1]), 2.0f);
+         for (auto *o : output) {
+            auto s = nir_src_as_alu(nir_def_as_alu(o)->src[0].src);
+            auto sum = nir_src_as_alu(s->src[0].src);
+            ASSERT_NE(sum, nullptr);
+            EXPECT_EQ(stored(sum->src[0]), 5.0f);
+            EXPECT_EQ(stored(s->src[1]), 0.5f);
+         }
+      }
       ralloc_free(b.shader);
    }
 }

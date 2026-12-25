@@ -11,6 +11,7 @@
 #include "../../libagx/agx3c_as_metadata.h"
 #define VK_BVH_AS_ADDRESS(reference) LIBAGX_M5_AS_IMAGE_ADDRESS(reference)
 #endif
+#include "agx3_instance_bounds.h"
 uvec3 batch_global_id;
 #define gl_GlobalInvocationID batch_global_id
 #define main build_leaf_body

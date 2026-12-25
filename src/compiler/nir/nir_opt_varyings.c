@@ -799,7 +799,9 @@ struct linkage_info {
    /* Mask of output components that have only one store instruction, or if
     * they have multiple store instructions, all those instructions store
     * the same value. If the output has multiple vertices, all vertices store
-    * the same value. This is a useful property for:
+    * the same value. A store of a geometry or mesh shader can be for another
+    * vertex in each iteration of a loop, so its value must not come from
+    * inside a loop, unless it is constant. This is a useful property for:
     * - constant and uniform propagation to the next shader
     */
    BITSET_DECLARE(output_equal_mask, NUM_SCALAR_SLOTS);
@@ -1766,13 +1768,15 @@ gather_outputs(struct nir_builder *builder, nir_intrinsic_instr *intr, void *cb_
 
       /* If the store value is inside a loop, there might be multiple
        * different store values to the output. This matters for geometry
-       * shaders because they can each be for a different vertex.
+       * and mesh shaders because they can each be for a different vertex.
        *
        * TODO: This can disable uniform expression propagation and promotion
        * of convergent varyings to flat. We should use some kind of proper
        * loop invariance analysis to determine equility of output values.
        */
-      if (linkage->producer_stage == MESA_SHADER_GEOMETRY && !nir_scalar_is_const(value)) {
+      if ((linkage->producer_stage == MESA_SHADER_GEOMETRY ||
+           linkage->producer_stage == MESA_SHADER_MESH) &&
+          !nir_scalar_is_const(value)) {
          for (nir_cf_node *node = &nir_def_instr(value.def)->block->cf_node;
             node->type != nir_cf_node_function; node = node->parent) {
             if (node->type == nir_cf_node_loop) {

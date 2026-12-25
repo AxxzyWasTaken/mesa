@@ -4212,6 +4212,9 @@ typedef struct nir_function_impl {
    nir_metadata valid_metadata;
    nir_variable_mode loop_analysis_indirect_mask;
    bool loop_analysis_force_unroll_sampler_indirect;
+
+   /** True if the blocks own live sets, even if they are no longer valid */
+   bool live_defs_allocated;
 } nir_function_impl;
 
 #define nir_foreach_function_temp_variable(var, impl) \
@@ -6766,6 +6769,13 @@ typedef struct nir_lower_tex_options {
     */
    bool keep_sampler_lod_bias_for_shadow;
 
+   /**
+    * nir_tex_instr::backend_flags of samples whose operands already hold their
+    * sampler's bias. lower_sampler_lod_bias leaves samples with any of them
+    * alone.
+    */
+   uint32_t sampler_lod_bias_applied_flags;
+
    /* Turns nir_op_tex and other ops with an implicit derivative, in stages
     * without implicit derivatives (like the vertex shader) to have an explicit
     * LOD with a value of 0.
@@ -7119,6 +7129,7 @@ bool nir_normalize_cubemap_coords(nir_shader *shader);
 bool nir_shader_supports_implicit_lod(nir_shader *shader);
 
 void nir_live_defs_impl(nir_function_impl *impl);
+void nir_free_live_defs_impl(nir_function_impl *impl);
 
 struct u_sparse_bitset *nir_get_live_defs(nir_cursor cursor, void *mem_ctx);
 
@@ -7639,6 +7650,13 @@ typedef struct nir_opt_preamble_options {
     * survive CSE, and would otherwise each consume preamble storage.
     */
    bool share_equal_values;
+
+   /* Store only the components of a vector that the main shader still reads,
+    * and use the room for more candidates. This applies to general storage of
+    * 32-bit and wider vectors, whose def_size must be proportional to their
+    * number of components.
+    */
+   bool trim_unused_components;
 
    const void *cb_data;
 } nir_opt_preamble_options;

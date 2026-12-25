@@ -20,7 +20,13 @@
  * separate calls, as separate calls with 25 transfer barriers, and as one
  * call of 115 regions, and 2500 copies of 64 bytes to 64 KiB with mixed
  * alignments as separate calls and as one call, and the bandwidth of a few
- * regions of 1 to 16 MiB, aligned and not, as one call or separate calls.
+ * regions of 1 to 16 MiB, aligned and not, as one call or separate calls,
+ * and 600 copies that each read the previous one's output.
+ * --alias binds the start of buffer 1 to a sparse buffer as well, which gives
+ * that memory a second GPU address for the whole run, and adds cases that
+ * order copies and fills through one address against copies and shader reads
+ * through the other. It exits with 77 where the device has no sparse residency
+ * buffers.
  */
 #include <stdbool.h>
 #include <stdint.h>
@@ -28,6 +34,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
+
+#include "hk_vulkan_queued_buffer_copies.spv.h"
 
 #define CHECK(call) do { VkResult r = (call); if (r != VK_SUCCESS) { \
    fprintf(stderr, "%s: %d\n", #call, r); exit(2); } } while (0)
@@ -42,10 +50,22 @@ static VkCommandPool pool;
 static bool record_only;
 static float timestamp_period;
 
-static VkBuffer bufs[NBUF];
+/* The sparse buffer of --alias: the first ALIAS_SIZE bytes of buffer 1. */
+#define ALIAS NBUF
+#define ALIAS_SIZE (1u << 20)
+
+static VkBuffer bufs[NBUF + 1];
 static VkDeviceMemory mems[NBUF];
+static uint32_t mem_type;
 static uint8_t *maps[NBUF];
-static uint8_t *ref[NBUF];
+static uint8_t *ref[NBUF + 1];
+
+/* The compute shader of --alias, and its buffers: ALIAS to buffer 2. */
+#define DISPATCH_SIZE 416u
+static VkBufferUsageFlags shader_usage;
+static VkPipelineLayout layout;
+static VkPipeline pipeline;
+static VkDescriptorSet set;
 
 static uint32_t rng = 0x12345678;
 static uint32_t
@@ -71,6 +91,7 @@ memory(VkMemoryRequirements req, VkMemoryPropertyFlags flags)
       .allocationSize = req.size, .memoryTypeIndex = i };
    VkDeviceMemory mem;
    CHECK(vkAllocateMemory(dev, &ai, NULL, &mem));
+   mem_type = i;
    return mem;
 }
 
@@ -80,7 +101,8 @@ make_buffers(void)
    for (unsigned b = 0; b < NBUF; ++b) {
       VkBufferCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
          .size = BUF_SIZE,
-         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                  VK_BUFFER_USAGE_TRANSFER_DST_BIT | shader_usage };
       CHECK(vkCreateBuffer(dev, &ci, NULL, &bufs[b]));
       VkMemoryRequirements req;
       vkGetBufferMemoryRequirements(dev, bufs[b], &req);
@@ -90,6 +112,93 @@ make_buffers(void)
       CHECK(vkMapMemory(dev, mems[b], 0, VK_WHOLE_SIZE, 0, (void **)&maps[b]));
       ref[b] = malloc(BUF_SIZE);
    }
+}
+
+static bool
+make_alias(void)
+{
+   VkBufferCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
+               VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
+      .size = ALIAS_SIZE,
+      .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+               VK_BUFFER_USAGE_TRANSFER_DST_BIT | shader_usage };
+   CHECK(vkCreateBuffer(dev, &ci, NULL, &bufs[ALIAS]));
+   ref[ALIAS] = ref[1];
+   if (record_only)
+      return true;
+
+   VkMemoryRequirements req;
+   vkGetBufferMemoryRequirements(dev, bufs[ALIAS], &req);
+   if (!(req.memoryTypeBits & (1u << mem_type)) || req.size != ALIAS_SIZE)
+      return false;
+   VkSparseMemoryBind bind = { .size = ALIAS_SIZE, .memory = mems[1] };
+   VkSparseBufferMemoryBindInfo buffer_bind = { .buffer = bufs[ALIAS],
+      .bindCount = 1, .pBinds = &bind };
+   VkBindSparseInfo bi = { .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+      .bufferBindCount = 1, .pBufferBinds = &buffer_bind };
+   CHECK(vkQueueBindSparse(queue, 1, &bi, VK_NULL_HANDLE));
+   CHECK(vkQueueWaitIdle(queue));
+   return true;
+}
+
+static void
+make_pipeline(void)
+{
+   VkDescriptorSetLayoutBinding bindings[2];
+   for (unsigned i = 0; i < 2; ++i)
+      bindings[i] = (VkDescriptorSetLayoutBinding){ .binding = i,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT };
+   VkDescriptorSetLayoutCreateInfo dlci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 2, .pBindings = bindings };
+   VkDescriptorSetLayout set_layout;
+   CHECK(vkCreateDescriptorSetLayout(dev, &dlci, NULL, &set_layout));
+   VkPushConstantRange range = { .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .size = 2 * sizeof(uint32_t) };
+   VkPipelineLayoutCreateInfo plci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1, .pSetLayouts = &set_layout,
+      .pushConstantRangeCount = 1, .pPushConstantRanges = &range };
+   CHECK(vkCreatePipelineLayout(dev, &plci, NULL, &layout));
+
+   VkShaderModuleCreateInfo smci = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(copy_words_spv), .pCode = copy_words_spv };
+   VkShaderModule module;
+   CHECK(vkCreateShaderModule(dev, &smci, NULL, &module));
+   VkComputePipelineCreateInfo cpci = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module,
+         .pName = "main" },
+      .layout = layout };
+   CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, NULL,
+                                  &pipeline));
+
+   VkDescriptorPoolSize size = {
+      .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 2 };
+   VkDescriptorPoolCreateInfo dpci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 1, .poolSizeCount = 1, .pPoolSizes = &size };
+   VkDescriptorPool descriptors;
+   CHECK(vkCreateDescriptorPool(dev, &dpci, NULL, &descriptors));
+   VkDescriptorSetAllocateInfo dsai = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = descriptors, .descriptorSetCount = 1,
+      .pSetLayouts = &set_layout };
+   CHECK(vkAllocateDescriptorSets(dev, &dsai, &set));
+   const VkDescriptorBufferInfo infos[2] = {
+      { .buffer = bufs[ALIAS], .range = VK_WHOLE_SIZE },
+      { .buffer = bufs[2], .range = VK_WHOLE_SIZE },
+   };
+   VkWriteDescriptorSet write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
+      .descriptorCount = 2,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .pBufferInfo = infos };
+   vkUpdateDescriptorSets(dev, 1, &write, 0, NULL);
 }
 
 static void
@@ -115,6 +224,33 @@ copy(VkCommandBuffer cb, unsigned sb, uint64_t so, unsigned db, uint64_t dof,
       .pRegions = &region };
    vkCmdCopyBuffer2(cb, &info);
    memmove(ref[db] + dof, ref[sb] + so, size);
+}
+
+/* DISPATCH_SIZE bytes through the sparse buffer's address to buffer 2. */
+static void
+dispatch_copy(VkCommandBuffer cb, uint64_t so, uint64_t dof)
+{
+   const uint32_t words[2] = {so / 4, dof / 4};
+   vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+   vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1,
+                           &set, 0, NULL);
+   vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                      sizeof(words), words);
+   vkCmdDispatch(cb, DISPATCH_SIZE / 4 / 8, 1, 1);
+   memcpy(ref[2] + dof, ref[ALIAS] + so, DISPATCH_SIZE);
+}
+
+static void
+barrier(VkCommandBuffer cb, VkPipelineStageFlags2 src_stage,
+        VkAccessFlags2 src_access, VkPipelineStageFlags2 dst_stage,
+        VkAccessFlags2 dst_access)
+{
+   VkMemoryBarrier2 mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = src_stage, .srcAccessMask = src_access,
+      .dstStageMask = dst_stage, .dstAccessMask = dst_access };
+   VkDependencyInfo dep = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1, .pMemoryBarriers = &mb };
+   vkCmdPipelineBarrier2(cb, &dep);
 }
 
 static void
@@ -411,6 +547,113 @@ case_mixed_commands(void)
    return finish(cb, "fills and updates between copies");
 }
 
+/* Memory with two addresses: buffer 1 and the sparse buffer. Every copy here
+ * depends on the one before it. */
+static unsigned
+case_alias(void)
+{
+   fill_random();
+   VkCommandBuffer cb = begin();
+   for (unsigned k = 0; k < ALIAS_SIZE / 32768; ++k) {
+      const uint64_t x = 32768ull * k, out = 4096ull * k;
+      /* Read the bytes through the second address, change them through the
+       * first and read them through the second again. */
+      copy(cb, ALIAS, x, 2, out, 416);
+      xfer_barrier(cb);
+      copy(cb, 0, 512 * k, 1, x, 416);
+      xfer_barrier(cb);
+      copy(cb, ALIAS, x, 2, out + 512, 624);
+      xfer_barrier(cb);
+      /* The other way around. */
+      copy(cb, 0, 65536 + 512 * k, ALIAS, x + 96, 304);
+      xfer_barrier(cb);
+      copy(cb, 1, x, 2, out + 1536, 624);
+      xfer_barrier(cb);
+      /* A chain through the first address, whose end the second reads. */
+      for (unsigned j = 0; j < 4; ++j) {
+         copy(cb, 1, x + 1024 * j, 1, x + 1024 * (j + 1), 416);
+         xfer_barrier(cb);
+      }
+      copy(cb, ALIAS, x + 4096, 2, out + 2560, 416);
+      xfer_barrier(cb);
+      /* A fill through the first address, read through both. */
+      const uint32_t value = 0x01020304u * (k + 1);
+      vkCmdFillBuffer(cb, bufs[1], x + 4096, 256, value);
+      for (unsigned i = 0; i < 256; i += 4)
+         memcpy(ref[1] + x + 4096 + i, &value, 4);
+      xfer_barrier(cb);
+      copy(cb, 1, x + 4096, 1, x + 8192, 300);
+      xfer_barrier(cb);
+      copy(cb, ALIAS, x + 4096, 2, out + 3072, 256);
+      copy(cb, ALIAS, x + 8192, 2, out + 3584, 300);
+      xfer_barrier(cb);
+   }
+   return finish(cb, "copies and fills through two addresses of one memory");
+}
+
+/* Query pool reset (plain CDM flush on G16/G17P) between a deferred
+ * one-address transfer barrier and a read through the second address. */
+static unsigned
+case_alias_query_reset(void)
+{
+   VkQueryPool qp;
+   VkQueryPoolCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
+   CHECK(vkCreateQueryPool(dev, &qci, NULL, &qp));
+
+   fill_random();
+   VkCommandBuffer cb = begin();
+   for (unsigned k = 0; k < ALIAS_SIZE / 32768; ++k) {
+      const uint64_t x = 32768ull * k, out = 4096ull * k;
+      copy(cb, ALIAS, x, 2, out, 416);
+      xfer_barrier(cb);
+      copy(cb, 0, 512 * k, 1, x, 416);
+      xfer_barrier(cb);
+      vkCmdResetQueryPool(cb, qp, 0, 2);
+      copy(cb, ALIAS, x, 2, out + 512, 416);
+      xfer_barrier(cb);
+   }
+   const unsigned fail = finish(
+      cb, "query pool reset between transfer barrier and aliased copy");
+   vkDestroyQueryPool(dev, qp, NULL);
+   return fail;
+}
+
+/* The same between a copy-to-shader barrier and a shader that reads the copy
+ * through the second address, which an earlier dispatch had read. */
+static unsigned
+case_alias_dispatch(bool reset, const char *name)
+{
+   VkQueryPool qp;
+   VkQueryPoolCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2 };
+   CHECK(vkCreateQueryPool(dev, &qci, NULL, &qp));
+
+   fill_random();
+   VkCommandBuffer cb = begin();
+   for (unsigned k = 0; k < ALIAS_SIZE / 32768; ++k) {
+      const uint64_t x = 32768ull * k, out = 4096ull * k;
+      dispatch_copy(cb, x, out);
+      barrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+              VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+              VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+      copy(cb, 0, 512 * k, 1, x, DISPATCH_SIZE);
+      barrier(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+              VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+      if (reset)
+         vkCmdResetQueryPool(cb, qp, 0, 2);
+      dispatch_copy(cb, x, out + 512);
+   }
+   barrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+           VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT,
+           VK_ACCESS_2_HOST_READ_BIT);
+   const unsigned fail = finish(cb, name);
+   vkDestroyQueryPool(dev, qp, NULL);
+   return fail;
+}
+
 /* A call with several regions is dispatched at once: the copies queued
  * before it have to be dispatched first, and the ones after it start a new
  * batch. */
@@ -632,16 +875,33 @@ bench(void)
       }
       printf("BENCH %-24s best of 20: %8.1f us\n", names[mode], best);
    }
+
+   /* No two of these can share a dispatch. */
+   double best = 1e30;
+   for (unsigned rep = 0; rep < 20; ++rep) {
+      VkCommandBuffer cb = begin();
+      vkCmdResetQueryPool(cb, qp, 0, 2);
+      vkCmdWriteTimestamp2(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qp, 0);
+      for (unsigned i = 0; i < 600; ++i) {
+         copy(cb, 1, 2048 * i, 1, 2048 * (i + 1), 416);
+         xfer_barrier(cb);
+      }
+      const double us = submit_timed(cb, qp);
+      if (us < best)
+         best = us;
+   }
+   printf("BENCH %-24s best of 20: %8.1f us\n", "600 dependent copies", best);
    vkDestroyQueryPool(dev, qp, NULL);
 }
 
 int
 main(int argc, char **argv)
 {
-   bool do_bench = false;
+   bool do_bench = false, alias = false;
    for (int i = 1; i < argc; ++i) {
       if (!strcmp(argv[i], "--record-only")) record_only = true;
       else if (!strcmp(argv[i], "--bench")) do_bench = true;
+      else if (!strcmp(argv[i], "--alias")) alias = true;
       else return 2;
    }
    if (record_only && do_bench) return 2;
@@ -659,6 +919,22 @@ main(int argc, char **argv)
    vkGetPhysicalDeviceProperties(physical, &props);
    timestamp_period = props.limits.timestampPeriod;
 
+   VkPhysicalDeviceFeatures features = {0};
+   if (alias) {
+      VkPhysicalDeviceFeatures supported;
+      vkGetPhysicalDeviceFeatures(physical, &supported);
+      VkQueueFamilyProperties family;
+      count = 1;
+      vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, &family);
+      if (!supported.sparseBinding || !supported.sparseResidencyBuffer ||
+          !(family.queueFlags & VK_QUEUE_SPARSE_BINDING_BIT)) {
+         printf("SKIP: no sparse residency buffers\n");
+         return 77;
+      }
+      features.sparseBinding = VK_TRUE;
+      features.sparseResidencyBuffer = VK_TRUE;
+   }
+
    float priority = 1;
    VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
       .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &priority };
@@ -666,7 +942,8 @@ main(int argc, char **argv)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
       .synchronization2 = VK_TRUE };
    VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-      .pNext = &f13, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci };
+      .pNext = &f13, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
+      .pEnabledFeatures = &features };
    CHECK(vkCreateDevice(physical, &dci, NULL, &dev));
    vkGetDeviceQueue(dev, 0, 0, &queue);
    VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
@@ -674,7 +951,15 @@ main(int argc, char **argv)
    fprintf(stderr, "Device: %s; mode: %s\n", props.deviceName,
            record_only ? "record only, no GPU submit" : "GPU readback");
 
+   if (alias)
+      shader_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
    make_buffers();
+   if (alias && !make_alias()) {
+      printf("SKIP: buffer 1's memory cannot back a sparse buffer\n");
+      return 77;
+   }
+   if (alias)
+      make_pipeline();
    unsigned failures = 0;
    failures += case_scattered(0, "115 scattered 416-byte copies, no barrier");
    failures += case_scattered(4, "115 scattered 416-byte copies, barrier every 4");
@@ -691,6 +976,14 @@ main(int argc, char **argv)
    failures += case_conflict_after(600, false, "600 copies, then reads of them");
    failures += case_conflict_after(600, true, "600 copies, then overwrites of them");
    failures += case_large();
+   if (alias) {
+      failures += case_alias();
+      failures += case_alias_query_reset();
+      failures += case_alias_dispatch(
+         false, "copies read by shaders through the second address");
+      failures += case_alias_dispatch(
+         true, "query pool reset between copy-to-shader barrier and aliased read");
+   }
    if (do_bench)
       bench();
 

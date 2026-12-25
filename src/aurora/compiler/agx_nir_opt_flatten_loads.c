@@ -62,7 +62,9 @@
  *    most MIN2(limit, 24) counted ops, and bounded live divergent register
  *    pressure entering the burst), where flattening replaces >= 4 serial
  *    control-flow load-wait barriers with back-to-back overlapping loads
- *    without pushing register-heavy kernels past AGX3 occupancy cliffs.
+ *    without pushing register-heavy kernels past AGX3 occupancy cliffs. An
+ *    if that reads nothing but threadgroup memory, at addresses that are safe
+ *    as they are, may hold a whole filter tap (AGX_BURST_TAP_MAX_*).
  *
  * agx_nir_opt_flatten_short_circuit_uniform_loads() handles one divergent
  * shape too, the second operand of a short-circuit && or || that reads
@@ -329,7 +331,7 @@ reads_memory(nir_intrinsic_instr *intr)
 }
 
 struct arm_cost {
-   unsigned count, loads, redirects, data_loads;
+   unsigned count, loads, redirects, data_loads, shared_loads;
    bool has_const_global;
 };
 
@@ -380,6 +382,9 @@ arm_is_flattenable(nir_shader *shader, nir_block *block, struct arm_cost *cost)
          if (is_redirectable_load(intr) &&
              intr->intrinsic != nir_intrinsic_load_global_constant)
             cost->data_loads++;
+
+         if (intr->intrinsic == nir_intrinsic_load_shared)
+            cost->shared_loads++;
 
          if (intr->intrinsic == nir_intrinsic_load_global_constant)
             cost->has_const_global = true;
@@ -671,9 +676,18 @@ sink_common_store_shared(nir_builder *b, nir_block *block)
    return true;
 }
 
-/* Divergent small single-load guarded if eligible as part of a sibling
- * tile-load burst (>= 4 in one CF list). Excludes load_global_constant so UBO
- * reads remain intact for agx3_nir_lower_uniform_dma. */
+/* A filter tap over a tile kept in threadgroup memory reads up to two vectors,
+ * whose components are still separate loads here, and does its arithmetic
+ * inside the if. */
+#define AGX_BURST_TAP_MAX_LOADS 8u
+#define AGX_BURST_TAP_MAX_COUNT 48u
+
+/* Divergent small if eligible as part of a sibling burst (>= 4 in one CF
+ * list). Either it guards a single tile load, excluding load_global_constant
+ * so UBO reads remain intact for agx3_nir_lower_uniform_dma, or it is a filter
+ * tap that only reads threadgroup memory. A tap may be larger because its
+ * loads run as they are: none may need a redirect, which also keeps the
+ * addresses of its UBO reads. */
 static bool
 is_divergent_burst_if(nir_shader *shader, nir_if *nif,
                       const struct flatten_options *options)
@@ -699,13 +713,22 @@ is_divergent_burst_if(nir_shader *shader, nir_if *nif,
 
    unsigned total_loads = tcost.loads + ecost.loads;
    unsigned total_data_loads = tcost.data_loads + ecost.data_loads;
+   unsigned total_shared_loads = tcost.shared_loads + ecost.shared_loads;
    unsigned total_count = tcost.count + ecost.count;
    bool has_const_global = tcost.has_const_global || ecost.has_const_global;
 
+   if (tcost.count && ecost.count)
+      return false;
+
+   if (total_shared_loads && total_shared_loads == total_data_loads &&
+       tcost.redirects + ecost.redirects == 0 &&
+       total_loads <= AGX_BURST_TAP_MAX_LOADS &&
+       total_count <= AGX_BURST_TAP_MAX_COUNT)
+      return true;
+
    return total_data_loads == 1 && total_loads <= 2 &&
           total_loads <= options->max_loads &&
-          total_count <= MIN2(options->limit, 24u) && !has_const_global &&
-          (tcost.count == 0 || ecost.count == 0);
+          total_count <= MIN2(options->limit, 24u) && !has_const_global;
 }
 
 static bool
@@ -720,7 +743,8 @@ block_breaks_burst_run(nir_block *block)
          break;
       case nir_instr_type_intrinsic: {
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic == nir_intrinsic_store_shared) {
+         if (intr->intrinsic == nir_intrinsic_store_shared ||
+             intr->intrinsic == nir_intrinsic_load_shared) {
             if (nir_intrinsic_access(intr) &
                 (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))
                return true;
@@ -816,7 +840,8 @@ flush_burst_run(struct burst_state *burst, nir_if **run, unsigned *run_len,
                 bool *overflow_admitted, bool *overflow_pressure_ok)
 {
    /* Require a contiguous run of >= 4 guarded loads (separated only by pure
-    * ALU or non-volatile store_shared, with no barriers or other CF nodes)
+    * ALU or non-volatile threadgroup accesses, with no barriers or other CF
+    * nodes)
     * before speculatively flattening divergent ifs: isolated 1-3 loads rarely
     * amortize zero-page redirection on cold lanes, whereas >= 4 consecutive
     * tile loads remove >= 4 serial load-wait barriers so global latencies
@@ -1101,8 +1126,9 @@ flatten_block(nir_builder *b, nir_block *block,
        !arm_is_flattenable(b->shader, else_block, &cost))
       return false;
 
-   if ((!in_burst && cost.redirects == 0) || cost.loads > options->max_loads ||
-       cost.count > options->limit)
+   if (!in_burst &&
+       (cost.redirects == 0 || cost.loads > options->max_loads ||
+        cost.count > options->limit))
       return false;
 
    nir_def *cond = nif->condition.ssa;

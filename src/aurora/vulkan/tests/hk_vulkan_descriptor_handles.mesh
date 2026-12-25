@@ -1,0 +1,46 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_samplerless_texture_functions : require
+/* One invocation, three vertices: M5 pads the workgroup and masks this body,
+ * in two parts because of the barrier. FIRST and SECOND select what the parts
+ * do with the same descriptors, see enum use in hk_vulkan_descriptor_handles.c. */
+layout(local_size_x = 1) in;
+layout(triangles, max_vertices = 3, max_primitives = 1) out;
+layout(constant_id = 0) const uint FIRST = 0;
+layout(constant_id = 1) const uint SECOND = 0;
+layout(set = 0, binding = 0) buffer Words { uint zero, start, result; };
+layout(set = 0, binding = 1, r32ui) uniform coherent uimage2D image;
+layout(set = 0, binding = 2) uniform utextureBuffer texels;
+layout(set = 0, binding = 3) uniform utexture2D textures[2];
+layout(set = 0, binding = 4) uniform sampler nearest;
+
+uint use_descriptor(uint use, int i, uint x)
+{
+   if (use == 0)
+      imageStore(image, ivec2(i, 0), uvec4(x + 11u));
+   else if (use == 1)
+      x = x * 16u + imageLoad(image, ivec2(i, 0)).x;
+   else if (use == 2)
+      x = x * 16u + imageAtomicAdd(image, ivec2(i, 0), 1u);
+   else if (use == 3)
+      x = x * 16u + textureLod(usampler2D(textures[i], nearest), vec2(0.5), 0.0).x;
+   else if (use == 4)
+      x = x * 16u + texelFetch(texels, int(zero) + i).x;
+   return x;
+}
+
+void main()
+{
+   uint x = use_descriptor(FIRST, 0, zero);
+   memoryBarrierImage();
+   barrier();
+   x = use_descriptor(SECOND, 1, x);
+   if (FIRST < 5)
+      result = x;
+
+   SetMeshOutputsEXT(3, 1);
+   gl_MeshVerticesEXT[0].gl_Position = vec4(-1, -1, 0, 1);
+   gl_MeshVerticesEXT[1].gl_Position = vec4(3, -1, 0, 1);
+   gl_MeshVerticesEXT[2].gl_Position = vec4(-1, 3, 0, 1);
+   gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+}

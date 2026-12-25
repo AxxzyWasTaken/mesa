@@ -16,7 +16,6 @@
 #include "agx_nir.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
-#include <vulkan/vulkan_core.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -232,9 +231,9 @@ run(enum glsl_base_type ta, enum glsl_base_type tb, enum glsl_base_type tc,
                   nir_address_format_64bit_global);
          agx_preprocess_nir(nir);
          struct agx_shader_key key = {0};
-         key.dev.encoding =
-            g18g ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
-         key.dev.emit_agx3d = g18g;
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+         if (g18g)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
          key.no_preamble = true;
          struct agx_shader_part part = {0};
          ok = agx_compile_shader_nir(nir, &key, &part) && part.binary;
@@ -458,8 +457,7 @@ compile_g18g_cmat2(nir_shader *nir, const char *name,
    agx_preprocess_nir(nir);
 
    struct agx_shader_key key = {0};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.no_preamble = true;
    struct agx_shader_part part = {0};
    ok = agx_compile_shader_nir(nir, &key, &part) && part.binary;
@@ -1101,7 +1099,7 @@ check_tensor_ssbo_index_cap(unsigned ptr_bits, unsigned dim)
 
    nir_def *desc_idx = nir_load_vulkan_descriptor(
       &b, 1, ptr_bits, nir_imm_int(&b, 0),
-      .desc_type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+      .desc_type = nir_descriptor_type_storage_buffer);
    nir_deref_instr *ssbo = nir_build_deref_cast(
       &b, desc_idx, nir_var_mem_ssbo, glsl_float_type(), 4);
 

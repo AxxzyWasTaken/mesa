@@ -47,6 +47,27 @@ struct libagx_m5_as_metadata {
 #define LIBAGX_M5_AS_INSTANCE_TRANSFORM_WORD 13u
 #define LIBAGX_M5_AS_TRANSFORM_REFERENCE_B   56u
 
+/* A native node starts with eight 64-bit words, one per child. This reads back
+ * what root_word() in bvh/agx3c_legacy_leaf.comp packs. The low halves hold
+ * the grid that child bounds are quantized to: power-of-two step exponents in
+ * words 0 and 4 and the upper half of each binary32 base in words 1 to 3. Word
+ * 7 holds the child count, whose place depends on the kind of node. GEN1 nodes
+ * (root_word() in bvh/agx3_node.h) hold all of these in the same places.
+ */
+#define LIBAGX_M5_NODE_EXPONENT_X(word0) (((word0) >> 8) & 255u)
+#define LIBAGX_M5_NODE_EXPONENT_Y(word4) (((word4) >> 8) & 255u)
+#define LIBAGX_M5_NODE_EXPONENT_Z(word4) ((word4) & 255u)
+#define LIBAGX_M5_NODE_CHILD_COUNT(word7)                                      \
+   (((word7) & 0x1f00u) == 0x1f00u                                             \
+       ? (((word7) & 255u) == 0u ? 8u : (word7) & 255u)                        \
+       : (((word7) & 0x3fu) == 0x3fu ? 8u : ((word7) & 0x3fu) >> 3))
+#define LIBAGX_M5_NODE_LO_X(hi)     (((hi) >> 25) & 127u)
+#define LIBAGX_M5_NODE_LO_Y(hi)     (((hi) >> 18) & 127u)
+#define LIBAGX_M5_NODE_LO_Z(hi)     (((hi) >> 11) & 127u)
+#define LIBAGX_M5_NODE_HI_X(hi)     (((hi) >> 4) & 127u)
+#define LIBAGX_M5_NODE_HI_Y(lo, hi) ((((hi) & 15u) << 3) | ((lo) >> 29))
+#define LIBAGX_M5_NODE_HI_Z(lo)     (((lo) >> 22) & 127u)
+
 #ifndef VULKAN
 static inline GLOBAL uint64_t *
 libagx_m5_as_instance_reference(GLOBAL uint64_t *record)

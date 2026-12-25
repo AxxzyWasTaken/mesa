@@ -36,6 +36,7 @@
 #include "agx3_stage_core.h"
 #include "agx3_zs_core.h"
 #include "agx3_tex_core.h"
+#include "agx3_compose/agx3_decode.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
 #include "aurora/isa/agx_minifloat.h"
@@ -714,7 +715,6 @@ lower_driver_sysvals(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *_)
       nir_def_replace(&intr->def, nir_imm_intN_t(b, 0xFF, 16));
       return true;
    case nir_intrinsic_load_is_first_fan_agx:
-   case nir_intrinsic_load_is_point_agx:
       nir_def_replace(&intr->def, nir_imm_false(b));
       return true;
    case nir_intrinsic_load_provoking_last:
@@ -730,7 +730,7 @@ fs_lower(nir_shader *s)
 {
    NIR_PASS(_, s, agx_nir_lower_discard_zs_emit);
    NIR_PASS(_, s, agx_nir_lower_sample_mask);
-   NIR_PASS(_, s, agx_nir_lower_interpolation, false, true);
+   NIR_PASS(_, s, agx_nir_lower_interpolation, false);
    NIR_PASS(_, s, nir_shader_intrinsics_pass, lower_driver_sysvals,
             nir_metadata_control_flow, NULL);
 }
@@ -999,13 +999,10 @@ build_half_normalized_epilog(enum pipe_format format)
 static bool
 test_g17p_half_norm8_epilog(void)
 {
+   /* Each fltnorm reads its two exported halves directly, unwidened. */
    static const uint8_t expected[] = {
-      0x09,0x0a,0x1c,0x81,0x08,0x02,
-      0x19,0x0a,0x1c,0x81,0x00,0x02,
-      0x97,0x04,0x54,0x01,0x02,0x04,0x02,0x54,0x44,0xc2,
-      0x19,0x08,0x1c,0x81,0x08,0x02,
-      0x29,0x08,0x1c,0x81,0x00,0x02,
-      0x97,0x04,0x54,0x00,0x02,0x08,0x0a,0x54,0x44,0xc2,
+      0x97,0x0c,0x54,0x00,0x02,0x10,0x26,0x2c,0x44,0xc2,
+      0x97,0x04,0x54,0x01,0x02,0x14,0x2e,0x2c,0x44,0xc2,
       0x87,0x02,0x54,0x00,0x06,0x00,
       0x87,0x02,0x54,0x0c,0x08,0x00,
       0xe7,0x06,0x54,0x00,0x00,0x00,0x01,0x4e,0x00,0x00,0x00,0x00,
@@ -2412,20 +2409,24 @@ test_combined_sampler_root(void)
 }
 
 static bool
-test_g17g_combined_sampler_scope(void)
+test_combined_sampler_binding_scope(void)
 {
-   /* Positive layout plus independent rejection axes: API LOD, descriptor
-    * set, sampler offset, implicit derivatives, and integer interpretation. */
+   /* g17p = false, as the driver calls the pass for the M6. A texture in
+    * descriptor set 1 (variant 1) and a sampler that does not follow its
+    * texture (2) are refused. A float sample at level 0 is accepted, and so
+    * are level 1 (3), an implicit level (4) and an integer result (5). */
    for (unsigned variant = 0; variant < 6; variant++) {
+      const bool implicit_level = variant == 4;
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "G17G copy sampler scope");
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "combined sampler binding");
       nir_def *image = nir_bindless_image_agx(
-         &b, nir_imm_int(&b, 64), .desc_set = variant == 2 ? 1 : 0);
+         &b, nir_imm_int(&b, 64), .desc_set = variant == 1 ? 1 : 0);
       nir_def *sampler = nir_bindless_sampler_agx(
-         &b, nir_imm_int(&b, variant == 3 ? 104 : 96),
+         &b, nir_imm_int(&b, variant == 2 ? 104 : 96),
          nir_imm_intN_t(&b, 3, 16), .desc_set = 0);
-      nir_tex_instr *tex = nir_tex_instr_create(b.shader, variant == 4 ? 3 : 4);
-      tex->op = variant == 4 ? nir_texop_tex : nir_texop_txl;
+      nir_tex_instr *tex =
+         nir_tex_instr_create(b.shader, implicit_level ? 3 : 4);
+      tex->op = implicit_level ? nir_texop_tex : nir_texop_txl;
       tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
       tex->dest_type = variant == 5 ? nir_type_uint32 : nir_type_float32;
       tex->coord_components = 2;
@@ -2433,15 +2434,16 @@ test_g17g_combined_sampler_scope(void)
                                        nir_imm_vec2(&b, 0.5, 0.5));
       tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, image);
       tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sampler);
-      if (variant != 4)
+      if (!implicit_level)
          tex->src[3] = nir_tex_src_for_ssa(
-            nir_tex_src_lod, nir_imm_float(&b, variant == 1 ? 1.0 : 0.0));
+            nir_tex_src_lod, nir_imm_float(&b, variant == 3 ? 1.0 : 0.0));
       nir_def_init(&tex->instr, &tex->def, 4, 32);
       nir_builder_instr_insert(&b, &tex->instr);
       fs_store_colour(&b, &tex->def);
       struct agx_g17p_combined_sampler_binding binding = {0};
-      const bool lowered = agx_nir_lower_g17g_combined_sampler(b.shader, &binding);
-      const bool ok = lowered == (variant == 0) &&
+      const bool lowered =
+         agx_nir_lower_g17p_combined_sampler(b.shader, &binding, false);
+      const bool ok = lowered == (variant != 1 && variant != 2) &&
          (!lowered || (binding.texture_offset_B == 64 &&
                        binding.sampler_index_offset_B == 104));
       ralloc_free(b.shader);
@@ -2953,104 +2955,62 @@ fold_formatless_descriptor(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
-/* A formatless load has no format to fold its robustImageAccess2 value from.
- * With view-bounds robustness, G17P reads texel 0 for an out-of-bounds
- * coordinate and selects zero with the view's missing-alpha one afterwards:
- * (0, 0, 0, 1) for an R32F view, (0, 0, 0, 0) for an RGBA32F view. A formatted
- * load, or one without robustness, is left alone. */
+/* Gen9 bounds the x/y of a storage image load to the view in hardware, so the
+ * load keeps its own coordinate and reads no descriptor, with or without a
+ * format qualifier. It clamps an array layer instead, so an array load moves x
+ * outside the view when the layer is, unless the driver already bounded it. */
 static bool
-test_g17p_formatless_robust_image_load(void)
+test_gen9_image_load_hw_bounds(void)
 {
-   for (unsigned robust = 0; robust < 2; ++robust) {
-      for (unsigned formatted = 0; formatted < 2; ++formatted) {
-         for (unsigned alpha_one = 0; alpha_one < 2; ++alpha_one) {
-            nir_builder b = nir_builder_init_simple_shader(
-               MESA_SHADER_COMPUTE, &agx_nir_options,
-               "G17P formatless robust image load");
-            nir_def *handle =
-               nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
-            /* x = 7 is outside the 4x4 image below. */
-            nir_def *load = nir_bindless_image_load(
-               &b, 4, 32, handle, nir_imm_ivec4(&b, 7, 3, 0, 0),
-               nir_imm_int(&b, 0), nir_imm_intN_t(&b, 0, 16),
-               .image_dim = GLSL_SAMPLER_DIM_2D,
-               .format = formatted ? PIPE_FORMAT_R32_FLOAT : PIPE_FORMAT_NONE,
-               .dest_type = nir_type_float32);
-            nir_store_ssbo(&b, load, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
-                           .write_mask = 15, .align_mul = 16);
-            b.shader->info.num_ssbos = 1;
-            agx_nir_lower_texture_with_buffer_metadata(b.shader, 9, robust, 0, false);
+   for (unsigned mode = 0; mode < 6; ++mode) {
+      const bool array = mode & 1, formatted = mode & 2, in_bounds = mode >= 4;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "Gen9 image load bounds");
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_def *coord =
+         nir_pad_vector(&b, nir_load_global_invocation_id(&b, 32), 4);
+      nir_def *load = nir_bindless_image_load(
+         &b, 4, 32, handle, coord, nir_imm_int(&b, 0),
+         nir_imm_intN_t(&b, 0, 16),
+         .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = array,
+         .format = formatted ? PIPE_FORMAT_R32_FLOAT : PIPE_FORMAT_NONE,
+         .access = in_bounds ? ACCESS_IN_BOUNDS : 0,
+         .dest_type = nir_type_float32);
+      nir_store_ssbo(&b, load, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                     .write_mask = 15, .align_mul = 16);
+      b.shader->info.num_ssbos = 1;
+      agx_nir_lower_texture_with_buffer_metadata(
+         b.shader, 9 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS, true, 0, false);
 
-            /* The surviving read is clamped by a select on the predicate. */
-            bool clamped = false;
-            nir_foreach_function_impl(impl, b.shader) {
-               nir_foreach_block(block, impl) {
-                  nir_foreach_instr(instr, block) {
-                     if (instr->type != nir_instr_type_intrinsic ||
-                         nir_instr_as_intrinsic(instr)->intrinsic !=
-                            nir_intrinsic_bindless_image_load)
-                        continue;
-                     nir_instr *coord =
-                        nir_def_instr(nir_instr_as_intrinsic(instr)->src[1].ssa);
-                     clamped = coord->type == nir_instr_type_alu &&
-                               nir_instr_as_alu(coord)->op == nir_op_bcsel;
-                  }
+      unsigned loads = 0, descriptor_reads = 0, selects = 0;
+      bool own_coord = false;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu) {
+               selects += nir_instr_as_alu(instr)->op == nir_op_bcsel;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               descriptor_reads +=
+                  intr->intrinsic == nir_intrinsic_load_global_constant;
+               if (intr->intrinsic == nir_intrinsic_bindless_image_load) {
+                  loads++;
+                  own_coord = intr->src[1].ssa == coord;
                }
             }
-
-            /* Gen9 texture: 2D, 4x4, swizzle A = 1 (Channel 1) or A. */
-            struct formatless_load_fixture f = {0};
-            const uint64_t word0 = 2 | (2 << 4) |
-                                   ((alpha_one ? 4ull : 3ull) << 25) |
-                                   (3ull << 28) | (3ull << 42);
-            const uint64_t word1 = UINT64_C(0x123456780) >> 4;
-            memcpy(f.texture, &word0, 8);
-            memcpy(f.texture + 8, &word1, 8);
-            bool progress;
-            do {
-               progress = nir_shader_intrinsics_pass(
-                  b.shader, fold_formatless_descriptor,
-                  nir_metadata_control_flow, &f);
-               progress |= nir_opt_constant_folding(b.shader);
-               progress |= nir_opt_algebraic(b.shader);
-               progress |= nir_opt_dead_cf(b.shader);
-               progress |= nir_opt_remove_phis(b.shader);
-               progress |= nir_opt_dce(b.shader);
-               progress |= nir_opt_copy_prop(b.shader);
-            } while (progress);
-
-            bool constant = false;
-            float stored[4] = {0};
-            nir_foreach_function_impl(impl, b.shader) {
-               nir_foreach_block(block, impl) {
-                  nir_foreach_instr(instr, block) {
-                     if (instr->type != nir_instr_type_intrinsic)
-                        continue;
-                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-                     if (intr->intrinsic != nir_intrinsic_store_ssbo)
-                        continue;
-                     constant = nir_src_is_const(intr->src[0]);
-                     for (unsigned c = 0; constant && c < 4; ++c)
-                        stored[c] = nir_src_comp_as_float(intr->src[0], c);
-                  }
-               }
-            }
-            ralloc_free(b.shader);
-
-            const bool lowered = robust && !formatted;
-            if (lowered != constant || lowered != clamped)
-               return false;
-            if (lowered &&
-                (stored[0] != 0.0f || stored[1] != 0.0f || stored[2] != 0.0f ||
-                 stored[3] != (alpha_one ? 1.0f : 0.0f)))
-               return false;
          }
       }
+      ralloc_free(b.shader);
+
+      const bool checked = array && !in_bounds;
+      if (loads != 1 || own_coord == checked || (selects != 0) != checked ||
+          (descriptor_reads != 0) != checked)
+         return false;
    }
    return true;
 }
 
-/* An invalid texelFetch on G17P likewise returns zero with the view's
+/* An invalid texelFetch on G17P returns zero with the view's
  * missing-alpha one, not zero alone. */
 static bool
 test_g17p_robust_texel_fetch_value(void)
@@ -3827,6 +3787,7 @@ test_g17p_buffer_image_bounds(void)
          progress |= nir_opt_copy_prop(b.shader);
          progress |= nir_opt_constant_folding(b.shader);
          progress |= nir_opt_algebraic(b.shader);
+         progress |= nir_opt_dead_cf(b.shader);
          progress |= nir_opt_dce(b.shader);
       } while (progress);
 
@@ -6468,9 +6429,10 @@ test_gen9_hw_txf_bounds(void)
     * 1: 2D array lod=0, static layer=0 -> no descriptor loads or bcsels.
     * 2: 2D array lod=0, runtime layer -> layer check + bcsel + umin 65535.
     * 3: 2D runtime lod -> levels check + bcsel.
-    * 4: 2D_MS_ARRAY runtime sample & layer -> sample + layer checks + bcsels. */
-   for (unsigned mode = 0; mode < 5; ++mode) {
-      const bool is_ms = mode == 4;
+    * 4: 2D_MS_ARRAY runtime sample & layer -> sample + spatial + layer checks.
+    * 5: 2D_MS non-array -> sample + spatial X/Y checks + bcsels. */
+   for (unsigned mode = 0; mode < 6; ++mode) {
+      const bool is_ms = mode == 4 || mode == 5;
       const bool is_array = mode == 1 || mode == 2 || mode == 4;
       const bool runtime = mode == 3 || mode == 4;
       nir_shader *nir =
@@ -6497,7 +6459,7 @@ test_gen9_hw_txf_bounds(void)
       agx_nir_lower_texture_with_buffer_metadata(
          nir, 9 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS, true, 0, false);
 
-      unsigned fetches = 0, bcsels = 0, desc_loads = 0;
+      unsigned fetches = 0, bcsels = 0, uges = 0, desc_loads = 0;
       nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_tex) {
@@ -6506,8 +6468,11 @@ test_gen9_hw_txf_bounds(void)
                    nir_tex_instr_src_index(tex, nir_tex_src_backend1) >= 0)
                   fetches++;
             } else if (instr->type == nir_instr_type_alu) {
-               if (nir_instr_as_alu(instr)->op == nir_op_bcsel)
+               const nir_op op = nir_instr_as_alu(instr)->op;
+               if (op == nir_op_bcsel)
                   bcsels++;
+               else if (op == nir_op_uge)
+                  uges++;
             } else if (instr->type == nir_instr_type_intrinsic) {
                if (nir_instr_as_intrinsic(instr)->intrinsic ==
                    nir_intrinsic_load_global_constant)
@@ -6519,10 +6484,340 @@ test_gen9_hw_txf_bounds(void)
       const bool ok =
          (mode == 0 || mode == 1)
             ? (fetches == 1 && bcsels == 0 && desc_loads == 0)
-            : (fetches == 1 && bcsels >= 2 && desc_loads > 0);
+            : (fetches == 1 && bcsels >= 2 && desc_loads > 0 &&
+               (!is_ms || uges >= (is_array ? 4 : 3)));
       ralloc_free(nir);
       if (!ok)
          return false;
+   }
+
+   return true;
+}
+
+static nir_shader *
+build_image_load_layer_case(enum glsl_sampler_dim dim, bool array, bool sparse,
+                            bool bindless, bool coord_16bit, bool const_layer,
+                            uint32_t layer_val, enum gl_access_qualifier access)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "image load layer bounds");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *handle =
+      bindless ? nir_bindless_image_agx(&b, zero, .desc_set = 0) : zero;
+   nir_def *coord =
+      nir_pad_vector(&b, coord_16bit ? nir_i2i16(&b, gid) : gid, 4);
+   const unsigned lidx = dim == GLSL_SAMPLER_DIM_1D ? 1 : 2;
+   if (const_layer) {
+      coord = nir_vector_insert_imm(
+         &b, coord, nir_imm_intN_t(&b, layer_val, coord->bit_size), lidx);
+   }
+
+   nir_def *lod = nir_imm_intN_t(&b, 0, 16);
+   nir_def *load;
+   if (sparse) {
+      load = nir_bindless_image_sparse_load(
+         &b, 5, 32, handle, coord, zero, lod, .image_dim = dim,
+         .image_array = array, .format = PIPE_FORMAT_R32_FLOAT,
+         .access = access, .dest_type = nir_type_float32);
+      nir_store_ssbo(&b, nir_trim_vector(&b, load, 4), zero, zero,
+                     .write_mask = 15, .align_mul = 16);
+      nir_store_ssbo(&b, nir_channel(&b, load, 4), zero, nir_imm_int(&b, 16),
+                     .write_mask = 1, .align_mul = 4);
+   } else if (bindless) {
+      load = nir_bindless_image_load(
+         &b, 4, 32, handle, coord, zero, lod, .image_dim = dim,
+         .image_array = array, .format = PIPE_FORMAT_R32_FLOAT,
+         .access = access, .dest_type = nir_type_float32);
+      nir_store_ssbo(&b, load, zero, zero, .write_mask = 15, .align_mul = 16);
+   } else {
+      load = nir_image_load(
+         &b, 4, 32, handle, coord, zero, lod, .image_dim = dim,
+         .image_array = array, .format = PIPE_FORMAT_R32_FLOAT,
+         .access = access, .dest_type = nir_type_float32);
+      nir_store_ssbo(&b, load, zero, zero, .write_mask = 15, .align_mul = 16);
+   }
+   b.shader->info.num_ssbos = 1;
+   return b.shader;
+}
+
+static void
+inspect_image_load_layer_lowering(nir_shader *nir, unsigned *loads,
+                                  unsigned *desc_loads, unsigned *bcsels,
+                                  unsigned *umin_65535, bool *layer_saturated,
+                                  bool *layer_const, uint32_t *layer_const_val)
+{
+   nir_validate_shader(nir, "after image load layer bounds");
+   *loads = 0;
+   *desc_loads = 0;
+   *bcsels = 0;
+   *umin_65535 = 0;
+   *layer_saturated = false;
+   *layer_const = false;
+   *layer_const_val = 0;
+
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_bcsel) {
+               (*bcsels)++;
+            } else if (alu->op == nir_op_umin) {
+               for (unsigned s = 0; s < 2; ++s) {
+                  if (nir_src_is_const(alu->src[s].src) &&
+                      nir_src_as_uint(alu->src[s].src) == 65535)
+                     (*umin_65535)++;
+               }
+            }
+         } else if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+               (*desc_loads)++;
+            } else if (intr->intrinsic == nir_intrinsic_bindless_image_load ||
+                       intr->intrinsic ==
+                          nir_intrinsic_bindless_image_sparse_load ||
+                       intr->intrinsic == nir_intrinsic_image_load) {
+               (*loads)++;
+               /* After lower_1d_image(), every array/cube image load places
+                * its layer component in channel 2. */
+               nir_scalar ls = nir_scalar_resolved(intr->src[1].ssa, 2);
+               *layer_saturated = ssa_uses_umin_65535(ls.def, 0);
+               *layer_const = nir_scalar_is_const(ls);
+               if (*layer_const)
+                  *layer_const_val = (uint32_t)nir_scalar_as_uint(ls);
+            }
+         }
+      }
+   }
+}
+
+static bool
+test_gen10_and_gen9_image_load_layer_bounds(void)
+{
+   const struct {
+      enum glsl_sampler_dim dim;
+      bool array;
+      bool sparse;
+      bool bindless;
+   } dims[] = {
+      {GLSL_SAMPLER_DIM_1D, true, false, true},
+      {GLSL_SAMPLER_DIM_2D, true, false, true},
+      {GLSL_SAMPLER_DIM_CUBE, false, false, true},
+      {GLSL_SAMPLER_DIM_CUBE, true, false, true},
+      {GLSL_SAMPLER_DIM_MS, true, false, true},
+      {GLSL_SAMPLER_DIM_2D, true, true, true},
+      {GLSL_SAMPLER_DIM_2D, true, false, false},
+   };
+
+   /* 1. Gen10 robust (M5 Borealis, M6 Borealis, Gallium Gen10): every array /
+    *    cube / MS-array / sparse / bound image_load saturates runtime 32-bit
+    *    layers with umin(layer, 65535) and emits ZERO descriptor loads or
+    *    bcsel workarounds. */
+   for (unsigned path = 0; path < 3; ++path) {
+      for (unsigned d = 0; d < ARRAY_SIZE(dims); ++d) {
+         nir_shader *nir = build_image_load_layer_case(
+            dims[d].dim, dims[d].array, dims[d].sparse, dims[d].bindless,
+            false, false, 0, 0);
+         if (path == 0) {
+            agx_nir_lower_texture_with_buffer_metadata(
+               nir, 10 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS, true, 0, false);
+         } else if (path == 1) {
+            agx_nir_lower_texture_with_buffer_metadata(
+               nir,
+               10 | AGX_NIR_TEXTURE_GENERATION_G18G |
+                  AGX_NIR_TEXTURE_HW_TXF_BOUNDS,
+               true, 0, false);
+         } else {
+            agx_nir_lower_texture_for_generation(
+               nir, 10 | AGX_NIR_TEXTURE_GENERATION_G18G);
+         }
+
+         unsigned loads, desc_loads, bcsels, umin_65535;
+         bool layer_saturated, layer_const;
+         uint32_t layer_const_val;
+         inspect_image_load_layer_lowering(
+            nir, &loads, &desc_loads, &bcsels, &umin_65535, &layer_saturated,
+            &layer_const, &layer_const_val);
+         ralloc_free(nir);
+
+         if (loads != 1 || desc_loads != 0 || bcsels != 0 ||
+             umin_65535 != 1 || !layer_saturated) {
+            fprintf(stderr,
+                    "Gen10 image_load runtime path=%u dim=%u failed "
+                    "(loads=%u desc=%u bcsel=%u umin=%u sat=%u)\n",
+                    path, d, loads, desc_loads, bcsels, umin_65535,
+                    layer_saturated);
+            return false;
+         }
+      }
+   }
+
+   /* 2. Gen10 constant layers: <= 65535 stay untouched with zero ALU; values
+    *    > 65535 (65536, -65536, -1) saturate directly to 65535 without
+    *    wrapping into layer 0 and without any descriptor crawl. */
+   const struct {
+      uint32_t in_layer;
+      uint32_t out_layer;
+   } const_layers[] = {
+      {0u, 0u},
+      {3u, 3u},
+      {65535u, 65535u},
+      {65536u, 65535u},
+      {0xffff0000u, 65535u},
+      {0xffffffffu, 65535u},
+   };
+   for (unsigned d = 0; d < 3; ++d) {
+      for (unsigned c = 0; c < ARRAY_SIZE(const_layers); ++c) {
+         nir_shader *nir = build_image_load_layer_case(
+            dims[d].dim, dims[d].array, false, true, false, true,
+            const_layers[c].in_layer, 0);
+         agx_nir_lower_texture_with_buffer_metadata(
+            nir, 10 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS, true, 0, false);
+
+         unsigned loads, desc_loads, bcsels, umin_65535;
+         bool layer_saturated, layer_const;
+         uint32_t layer_const_val;
+         inspect_image_load_layer_lowering(
+            nir, &loads, &desc_loads, &bcsels, &umin_65535, &layer_saturated,
+            &layer_const, &layer_const_val);
+         ralloc_free(nir);
+
+         if (loads != 1 || desc_loads != 0 || bcsels != 0 ||
+             umin_65535 != 0 || !layer_const ||
+             layer_const_val != const_layers[c].out_layer) {
+            fprintf(stderr,
+                    "Gen10 image_load const dim=%u layer=%#x failed "
+                    "(desc=%u bcsel=%u umin=%u const=%u val=%#x)\n",
+                    d, const_layers[c].in_layer, desc_loads, bcsels,
+                    umin_65535, layer_const, layer_const_val);
+            return false;
+         }
+      }
+   }
+
+   /* 3. Gen10 ACCESS_IN_BOUNDS, non-robust, and 16-bit coord skip both
+    *    descriptor crawl and saturation. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      const bool in_bounds = mode == 0;
+      const bool robust = mode != 1;
+      const bool coord_16bit = mode == 2;
+      nir_shader *nir = build_image_load_layer_case(
+         GLSL_SAMPLER_DIM_2D, true, false, true, coord_16bit, false, 0,
+         in_bounds ? ACCESS_IN_BOUNDS : 0);
+      agx_nir_lower_texture_with_buffer_metadata(
+         nir, robust ? (10 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS) : 10, robust, 0,
+         false);
+
+      unsigned loads, desc_loads, bcsels, umin_65535;
+      bool layer_saturated, layer_const;
+      uint32_t layer_const_val;
+      inspect_image_load_layer_lowering(
+         nir, &loads, &desc_loads, &bcsels, &umin_65535, &layer_saturated,
+         &layer_const, &layer_const_val);
+      ralloc_free(nir);
+
+      if (loads != 1 || desc_loads != 0 || bcsels != 0 || umin_65535 != 0 ||
+          layer_saturated) {
+         fprintf(stderr, "Gen10 image_load skip mode=%u failed\n", mode);
+         return false;
+      }
+   }
+
+   /* 4. Gen9 fast paths:
+    *    - Robust + constant layer 0 skips the descriptor crawl (all dims).
+    *    - Non-robust + runtime layer skips the descriptor crawl (all dims).
+    *    - Robust + constant layer 1 or runtime layer keeps the Gen9 crawl. */
+   for (unsigned d = 0; d < 4; ++d) {
+      /* 4a: Gen9 robust + static layer 0 (both Borealis HW_TXF_BOUNDS and
+       *     Gallium robust_texel_fetch). */
+      for (unsigned hw_flag = 0; hw_flag < 2; ++hw_flag) {
+         nir_shader *nir = build_image_load_layer_case(
+            dims[d].dim, dims[d].array, false, true, false, true, 0u, 0);
+         agx_nir_lower_texture_with_buffer_metadata(
+            nir, hw_flag ? (9 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS) : 9, true, 0,
+            false);
+
+         unsigned loads, desc_loads, bcsels, umin_65535;
+         bool layer_saturated, layer_const;
+         uint32_t layer_const_val;
+         inspect_image_load_layer_lowering(
+            nir, &loads, &desc_loads, &bcsels, &umin_65535, &layer_saturated,
+            &layer_const, &layer_const_val);
+         ralloc_free(nir);
+
+         if (loads != 1 || desc_loads != 0 || bcsels != 0 ||
+             !layer_const || layer_const_val != 0u) {
+            fprintf(stderr,
+                    "Gen9 image_load layer=0 dim=%u hw=%u failed\n",
+                    d, hw_flag);
+            return false;
+         }
+      }
+
+      /* 4b: Gen9 non-robust + runtime layer skips crawl. */
+      {
+         nir_shader *nir = build_image_load_layer_case(
+            dims[d].dim, dims[d].array, false, true, false, false, 0u, 0);
+         agx_nir_lower_texture_with_buffer_metadata(nir, 9, false, 0, false);
+
+         unsigned loads, desc_loads, bcsels, umin_65535;
+         bool layer_saturated, layer_const;
+         uint32_t layer_const_val;
+         inspect_image_load_layer_lowering(
+            nir, &loads, &desc_loads, &bcsels, &umin_65535, &layer_saturated,
+            &layer_const, &layer_const_val);
+         ralloc_free(nir);
+
+         if (loads != 1 || desc_loads != 0 || bcsels != 0 ||
+             umin_65535 != 0 || layer_saturated) {
+            fprintf(stderr, "Gen9 image_load non-robust dim=%u failed\n", d);
+            return false;
+         }
+      }
+   }
+
+   /* 4c: Gen9 robust + non-zero constant layer (1) and runtime layer still
+    *     emit the descriptor crawl so OOB layers do not clamp to last layer. */
+   for (unsigned is_const = 0; is_const < 2; ++is_const) {
+      nir_shader *nir = build_image_load_layer_case(
+         GLSL_SAMPLER_DIM_2D, true, false, true, false, is_const != 0, 1u, 0);
+      agx_nir_lower_texture_with_buffer_metadata(
+         nir, 9 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS, true, 0, false);
+
+      unsigned loads, desc_loads, bcsels, umin_65535;
+      bool layer_saturated, layer_const;
+      uint32_t layer_const_val;
+      inspect_image_load_layer_lowering(
+         nir, &loads, &desc_loads, &bcsels, &umin_65535, &layer_saturated,
+         &layer_const, &layer_const_val);
+      ralloc_free(nir);
+
+      if (loads != 1 || desc_loads == 0 || bcsels == 0) {
+         fprintf(stderr,
+                 "Gen9 image_load robust nonzero is_const=%u failed\n",
+                 is_const);
+         return false;
+      }
+   }
+
+   /* 5. Legacy Gen7 (AGX2) keeps the descriptor crawl even for layer=0. */
+   {
+      nir_shader *nir = build_image_load_layer_case(
+         GLSL_SAMPLER_DIM_2D, true, false, true, false, true, 0u, 0);
+      agx_nir_lower_texture_for_generation(nir, 7);
+
+      unsigned loads, desc_loads, bcsels, umin_65535;
+      bool layer_saturated, layer_const;
+      uint32_t layer_const_val;
+      inspect_image_load_layer_lowering(
+         nir, &loads, &desc_loads, &bcsels, &umin_65535, &layer_saturated,
+         &layer_const, &layer_const_val);
+      ralloc_free(nir);
+
+      if (loads != 1 || desc_loads == 0 || bcsels == 0) {
+         fprintf(stderr, "Gen7 image_load legacy regression failed\n");
+         return false;
+      }
    }
 
    return true;
@@ -6769,97 +7064,57 @@ test_indexed_compute_cube_array_shadow_level(void)
    return compiled;
 }
 
+/* Whether a G17P program reads a texture and then makes one image store, to a
+ * 2D image named by its record: a uniform holds the PBE heap and a register,
+ * loaded with the record number, picks the PBE. */
 static bool
-test_indexed_compute_storage(void)
+stores_g17p_image_record(const struct agx_shader_part *part, unsigned heap,
+                         unsigned record, bool is_float)
 {
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options,
-      "AGX3 indexed compute sample and formatted store");
-   b.shader->info.workgroup_size[0] = 1;
-   b.shader->info.workgroup_size[1] = 1;
-   b.shader->info.workgroup_size[2] = 1;
+   const uint8_t *code = part->binary;
+   const unsigned size = part->info.binary_size;
+   uint64_t f[AGX3_MAX_FIELDS], loaded[256] = {0};
+   unsigned stores = 0;
+   bool fetched = false, match = false;
 
-   nir_def *gid = nir_load_global_invocation_id(&b, 32);
-   nir_def *element = nir_channel(&b, gid, 0);
-   nir_def *offset = nir_imul_imm(&b, element, 72);
-   nir_def *set = nir_load_descriptor_set_agx(&b, 4);
-   nir_def *entry = nir_iadd(&b, set, nir_u2u64(&b, offset));
-   nir_def *sampler_index = nir_load_global_constant(
-      &b, 1, 16, nir_iadd_imm(&b, entry, 40), .align_mul = 2);
-   nir_def *image = nir_bindless_image_agx(&b, offset, .desc_set = 4);
-   nir_def *sampler = nir_bindless_sampler_agx(
-      &b, nir_iadd_imm(&b, offset, 32), sampler_index, .desc_set = 4);
-   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
-   tex->op = nir_texop_txl;
-   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
-   tex->dest_type = nir_type_float32;
-   tex->coord_components = 2;
-   tex->backend_flags = AGX_TEXTURE_FLAG_NO_CLAMP;
-   tex->src[0] = nir_tex_src_for_ssa(
-      nir_tex_src_coord,
-      nir_vec2(&b, nir_u2f32(&b, element), nir_imm_float(&b, 0.5f)));
-   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, image);
-   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sampler);
-   tex->src[3] =
-      nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
-   nir_def_init(&tex->instr, &tex->def, 4, 32);
-   nir_builder_instr_insert(&b, &tex->instr);
+   for (unsigned off = 0; off < size;) {
+      const char *op = NULL;
+      const int len = agx3b_instr_length(code + off, size - off, &op);
+      if (len <= 0 || !op)
+         return false;
 
-   nir_def *zero = nir_imm_int(&b, 0);
-   nir_def *coord = nir_vec4(&b, element, zero, zero, zero);
-   nir_def *pbe = nir_bindless_image_agx(
-      &b, nir_imm_int(&b, 176), .desc_set = 0);
-   nir_def *data = nir_fadd_imm(&b, &tex->def, 0.25f);
-   nir_bindless_image_store(
-      &b, pbe, coord, zero, data, zero, .image_dim = GLSL_SAMPLER_DIM_2D,
-      .image_array = false, .format = PIPE_FORMAT_R10G10B10A2_UNORM,
-      .access = ACCESS_RESTRICT);
-
-   NIR_PASS(_, b.shader, agx_nir_lower_texture_for_generation,
-            AGX_DESCRIPTOR_GENERATION_9);
-   struct agx_g17p_indexed_storage_binding binding = {
-      .pbe_offset_B = UINT32_MAX,
-      .pbe_set = UINT8_MAX,
-   };
-   bool ok = agx_nir_lower_g17p_indexed_samplers(b.shader, true) &&
-             agx_nir_lower_g17p_indexed_storage(b.shader, &binding) &&
-             binding.pbe_set == 0 && binding.pbe_offset_B == 176;
-
-   unsigned bindless_stores = 0, ordinary_stores = 0;
-   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
-      nir_foreach_instr(instr, block) {
-         if (instr->type != nir_instr_type_intrinsic)
-            continue;
-         const nir_intrinsic_op op =
-            nir_instr_as_intrinsic(instr)->intrinsic;
-         bindless_stores += op == nir_intrinsic_bindless_image_store;
-         ordinary_stores += op == nir_intrinsic_image_store;
+      if (agx3_decode(&agx3b_table, code + off, len, AGX3_MN_ldimm, f) >= 0) {
+         loaded[f[2] & 0xff] = f[14];
+      } else if (agx3_decode(&agx3b_table, code + off, len, AGX3_MN_imgwci,
+                             f) >= 0) {
+         /* f70: float data. f72 and f73: 2D, no layer. f79: the heap.
+          * f99 = 2: the record is in register f92. */
+         match = fetched && f[70] == is_float && f[72] == 1 && f[73] == 0 &&
+                 f[79] == heap && f[99] == 2 && loaded[f[92] & 0xff] == record;
+         stores++;
       }
+      fetched |= !strncmp(op, "smp", 3);
+      off += len;
    }
-   ok &= bindless_stores == 0 && ordinary_stores == 1;
 
-   NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
-            lower_test_descriptor_set, nir_metadata_control_flow, NULL);
-   agx_preprocess_nir(b.shader);
-   struct agx_shader_key key = {0};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-   key.no_preamble = true;
-   key.reserved_preamble = 80;
-   struct agx_shader_part part = {0};
-   ok &= agx_compile_shader_nir(b.shader, &key, &part) && part.binary != NULL;
-   free(part.binary);
-   ralloc_free(b.shader);
-   return ok;
+   return stores == 1 && match;
 }
 
 static bool
-test_buffer_fetch_r32_store(void)
+test_buffer_fetch_keeps_bindless_store(bool r32)
 {
-   /* CTS buffer_view_memory_test_*_compute uses a textureBuffer followed by
-    * a scalar R32 image store after nir_opt_shrink_stores. Exercise the full
-    * metadata, indexed texture, PBE binding and native integer-state1 path. */
+   /* Lower the buffer fetch to the native indexed texture heap, leave the
+    * image store bindless (hk_shader.c says why) and compile both. With r32
+    * the store has one component, as in CTS buffer_view_memory_test_*_compute
+    * after nir_opt_shrink_stores.
+    *
+    * The store names its image as the driver does after lower_uniforms() and
+    * hk_g17p_lower_storage_records(): the uniform of set 0 and a record. */
+   const unsigned heap = AGX_G17P_TXF_ROOT_HALFS + 4, record = 4;
+   const nir_alu_type type = r32 ? nir_type_uint32 : nir_type_float32;
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "G17P buffer fetch to R32 store");
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "G17P buffer fetch to bindless store");
    b.shader->info.workgroup_size[0] = 1;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
@@ -6868,84 +7123,15 @@ test_buffer_fetch_r32_store(void)
    nir_def *handle = nir_bindless_image_agx(&b, zero, .desc_set = 0);
    nir_def *value = nir_build_tex(
       &b, nir_texop_txf, .texture_handle = handle, .coord = index,
-      .lod = zero, .dim = GLSL_SAMPLER_DIM_BUF, .dest_type = nir_type_uint32);
+      .lod = zero, .dim = GLSL_SAMPLER_DIM_BUF, .dest_type = type);
    nir_def *pbe = nir_bindless_image_agx(
-      &b, nir_imm_int(&b, 128), .desc_set = 0);
+      &b, nir_imm_int(&b, record), .desc_set = heap);
    nir_bindless_image_store(
       &b, pbe, nir_vec4(&b, index, index, zero, zero), zero,
-      nir_channel(&b, value, 0), zero, .image_dim = GLSL_SAMPLER_DIM_2D,
-      .format = PIPE_FORMAT_R32_UINT, .src_type = nir_type_uint32,
-      .access = ACCESS_NON_READABLE);
-   agx_nir_lower_texture_with_buffer_metadata(b.shader, 9, false, 0, false);
-   struct buffer_metadata_fixture fixture = {.elements = 64};
-   bool progress;
-   do {
-      progress = nir_shader_intrinsics_pass(b.shader,
-         fold_buffer_descriptor, nir_metadata_control_flow, &fixture);
-      progress |= nir_opt_constant_folding(b.shader);
-      progress |= nir_opt_dead_cf(b.shader);
-      progress |= nir_opt_dce(b.shader);
-   } while (progress);
-   agx_preprocess_nir_g17p(b.shader);
-   struct agx_g17p_indexed_storage_binding binding = {0};
-   bool ok = agx_nir_lower_g17p_indexed_samplers(b.shader, true) &&
-             agx_nir_lower_g17p_indexed_storage(b.shader, &binding) &&
-             binding.pbe_offset_B == 128 && binding.pbe_set == 0;
-   NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
-            lower_test_descriptor_set, nir_metadata_control_flow, NULL);
-   agx_preprocess_nir_g17p(b.shader);
-   struct agx_shader_key key = {
-      .dev.encoding = AGX_ISA_ENCODING_AGX3B,
-      .no_preamble = true,
-      .promote_constants = true,
-      .reserved_preamble = 32,
-   };
-   struct agx_shader_part part = {0};
-   ok &= agx_compile_shader_nir(b.shader, &key, &part) && part.binary;
-   const uint8_t native[] = {
-      0xd7, 0x10, 0x54, 0x00, 0x40, 0x40, 0x00, 0x00,
-      0x00, 0x04, 0x00, 0x00, 0x88, 0x1a, 0x09, 0x00,
-   };
-   bool saw_native_store = false;
-   for (size_t i = 0; part.binary && i + sizeof(native) <= part.info.binary_size; ++i)
-      saw_native_store |= memcmp((uint8_t *)part.binary + i,
-                                 native, sizeof(native)) == 0;
-   if (!ok || !saw_native_store)
-      fprintf(stderr, "buffer R32 store: compile/binding=%u native=%u size=%u\n",
-              ok, saw_native_store, part.info.binary_size);
-   ok &= saw_native_store && part.info.agx3_staging_known &&
-         part.info.agx3_staging_halfs == 20;
-   free(part.binary);
-   ralloc_free(b.shader);
-   return ok;
-}
-
-static bool
-test_buffer_fetch_unorm_store_fallback(void)
-{
-   /* The native indexed state-1 write following a lowered buffer fetch
-    * resolves an empty normalized state on G17P.  Preserve the descriptor-
-    * backed bindless write while still lowering the fetch to the native
-    * indexed texture heap. */
-   nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options,
-      "G17P buffer fetch to normalized store fallback");
-   b.shader->info.workgroup_size[0] = 1;
-   b.shader->info.workgroup_size[1] = 1;
-   b.shader->info.workgroup_size[2] = 1;
-   nir_def *index = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
-   nir_def *zero = nir_imm_int(&b, 0);
-   nir_def *handle = nir_bindless_image_agx(&b, zero, .desc_set = 0);
-   nir_def *value = nir_build_tex(
-      &b, nir_texop_txf, .texture_handle = handle, .coord = index,
-      .lod = zero, .dim = GLSL_SAMPLER_DIM_BUF, .dest_type = nir_type_float32);
-   nir_def *pbe = nir_bindless_image_agx(
-      &b, nir_imm_int(&b, 128), .desc_set = 0);
-   nir_bindless_image_store(
-      &b, pbe, nir_vec4(&b, index, index, zero, zero), zero, value, zero,
+      r32 ? nir_channel(&b, value, 0) : value, zero,
       .image_dim = GLSL_SAMPLER_DIM_2D,
-      .format = PIPE_FORMAT_R8G8B8A8_UNORM, .src_type = nir_type_float32,
-      .access = ACCESS_NON_READABLE);
+      .format = r32 ? PIPE_FORMAT_R32_UINT : PIPE_FORMAT_R8G8B8A8_UNORM,
+      .src_type = type, .access = ACCESS_NON_READABLE);
 
    agx_nir_lower_texture_with_buffer_metadata(b.shader, 9, false, 0, false);
    struct buffer_metadata_fixture fixture = {.elements = 64};
@@ -6960,9 +7146,7 @@ test_buffer_fetch_unorm_store_fallback(void)
    } while (progress);
    agx_preprocess_nir_g17p(b.shader);
 
-   struct agx_g17p_indexed_storage_binding binding = {0};
-   bool ok = agx_nir_lower_g17p_indexed_samplers(b.shader, true) &&
-             !agx_nir_lower_g17p_indexed_storage(b.shader, &binding);
+   bool ok = agx_nir_lower_g17p_indexed_samplers(b.shader, true);
    unsigned bindless_stores = 0, ordinary_stores = 0;
    nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
       nir_foreach_instr(instr, block) {
@@ -6975,8 +7159,30 @@ test_buffer_fetch_unorm_store_fallback(void)
       }
    }
    ok &= bindless_stores == 1 && ordinary_stores == 0;
+
+   NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
+            lower_test_descriptor_set, nir_metadata_control_flow, NULL);
+   agx_preprocess_nir_g17p(b.shader);
+   struct agx_shader_key key = {.no_preamble = true, .reserved_preamble = 32};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
+   struct agx_shader_part part = {0};
+   const bool compiled = ok && agx_compile_shader_nir(b.shader, &key, &part) &&
+                         part.binary != NULL;
+   const bool stored =
+      compiled && stores_g17p_image_record(&part, heap, record, !r32);
+   /* The same program must not pass for another data type, heap or record. */
+   const bool strict =
+      compiled && !stores_g17p_image_record(&part, heap, record, r32) &&
+      !stores_g17p_image_record(&part, 0, record, !r32) &&
+      !stores_g17p_image_record(&part, heap, record + 1, !r32);
+   if (!stored || !strict)
+      fprintf(stderr,
+              "buffer fetch to bindless %s store: lowered=%u compiled=%u "
+              "stored=%u strict=%u\n",
+              r32 ? "R32_UINT" : "RGBA8_UNORM", ok, compiled, stored, strict);
+   free(part.binary);
    ralloc_free(b.shader);
-   return ok;
+   return stored && strict;
 }
 
 /* Apple's builtin end-of-tile factory, asked for a 2D-multisample attachment
@@ -7691,14 +7897,16 @@ test_g17p_layered_eot_block_store(void)
       uint8_t words;
       bool i32;
       bool multisample;
+      uint32_t offset_B;
       uint8_t selector;
    } cases[] = {
-      {PIPE_FORMAT_R8_UNORM, 0, false, false, 0x75},
-      {PIPE_FORMAT_R8_UNORM, 0, false, true, 0x70},
-      {PIPE_FORMAT_R8_UINT, 1, false, false, 0x55},
-      {PIPE_FORMAT_R16_FLOAT, 2, false, false, 0x15},
-      {PIPE_FORMAT_R16_UNORM, 1, false, true, 0x90},
-      {PIPE_FORMAT_R32_UINT, 1, true, false, 0x35},
+      {PIPE_FORMAT_R8_UNORM, 0, false, false, 0, 0x75},
+      {PIPE_FORMAT_R8_UNORM, 0, false, false, 4, 0x75},
+      {PIPE_FORMAT_R8_UNORM, 0, false, true, 8, 0x70},
+      {PIPE_FORMAT_R8_UINT, 1, false, false, 16, 0x55},
+      {PIPE_FORMAT_R16_FLOAT, 2, false, false, 32, 0x15},
+      {PIPE_FORMAT_R16_UNORM, 1, false, true, 64, 0x90},
+      {PIPE_FORMAT_R32_UINT, 1, true, false, 112, 0x35},
    };
    static const uint8_t expected[] = {
       0x1c,0x9c,0x10,0x06,0x34,0xa8,0x10,0x06,
@@ -7722,7 +7930,7 @@ test_g17p_layered_eot_block_store(void)
          nir_vec3(&b, nir_channel(&b, xy, 0), nir_channel(&b, xy, 1),
                   nir_u2u32(&b, nir_load_layer_id(&b)));
       nir_image_store_block_agx(
-         &b, nir_imm_intN_t(&b, 0, 16), nir_imm_int(&b, 0), coords,
+         &b, nir_imm_intN_t(&b, 0, 16), nir_imm_int(&b, cases[i].offset_B), coords,
          .format = cases[i].physical, .image_dim = GLSL_SAMPLER_DIM_2D,
          .image_array = true, .explicit_coord = true);
       agx_preprocess_nir(b.shader);
@@ -7761,6 +7969,35 @@ test_g17p_layered_eot_block_store(void)
       }
       ok &= case_ok;
 
+      if (compiled)
+         free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Negative control: a tile offset at or beyond AGX_G17P_MAX_BYTES_PER_SAMPLE
+    * must be rejected rather than silently emitting the single-target builtin. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "G17P layered RT0 EOT OOB");
+      nir_def *xy =
+         nir_trim_vector(&b, nir_load_global_invocation_id(&b, 32), 2);
+      nir_def *coords =
+         nir_vec3(&b, nir_channel(&b, xy, 0), nir_channel(&b, xy, 1),
+                  nir_u2u32(&b, nir_load_layer_id(&b)));
+      nir_image_store_block_agx(
+         &b, nir_imm_intN_t(&b, 0, 16),
+         nir_imm_int(&b, AGX_G17P_MAX_BYTES_PER_SAMPLE), coords,
+         .format = PIPE_FORMAT_R8_UNORM, .image_dim = GLSL_SAMPLER_DIM_2D,
+         .image_array = true, .explicit_coord = true);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {
+         .dev.encoding = AGX_ISA_ENCODING_AGX3B,
+         .no_preamble = true,
+      };
+      struct agx_shader_part part = {0};
+      const bool compiled = agx_compile_shader_nir(b.shader, &key, &part);
+      ok &= !compiled;
       if (compiled)
          free(part.binary);
       ralloc_free(b.shader);
@@ -10727,7 +10964,7 @@ test_agx3_native_interpolate_at_offset_pixel_coord(void)
                                    nir_imm_float(&b, 0.0f),
                                    nir_imm_float(&b, 1.0f)));
 
-      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true, true);
+      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true);
 
       bool saw_pixel_coord = false;
       bool saw_frag_coord = false;
@@ -10795,7 +11032,7 @@ test_agx2_interpolate_at_offset_uses_cf_constant_marker(void)
       .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
    fs_store_colour(&b, nir_vec4(&b, val, val, val, nir_imm_float(&b, 1.0f)));
 
-   NIR_PASS(_, b.shader, agx_nir_lower_interpolation, false, true);
+   NIR_PASS(_, b.shader, agx_nir_lower_interpolation, false);
 
    bool saw_fisnormal = false;
    bool saw_exp_mask = false;
@@ -10843,6 +11080,200 @@ compile_agx3b_fs_part(nir_shader *s, struct agx_shader_part *part)
 
    memset(part, 0, sizeof(*part));
    return agx_compile_shader_nir(s, &key, part);
+}
+
+/* gl_ClipDistance and gl_CullDistance share slots, but each has its own
+ * interpolation qualifier (issue #3740). A binding has one, so there must be
+ * one for each qualifier in a slot, and each word must be in the one with its
+ * qualifier. That holds for the packed slots as for the separated ones. */
+static bool
+check_distance_bindings(enum agx_isa_encoding encoding, unsigned clips,
+                        unsigned culls, enum glsl_interp_mode clip,
+                        enum glsl_interp_mode cull, bool separate)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-mixed-distances");
+   nir_def *zero = nir_imm_int(&b, 0), *sum = nir_imm_float(&b, 0);
+   for (unsigned i = 0; i < clips + culls; ++i) {
+      const enum glsl_interp_mode mode = i < clips ? clip : cull;
+      const nir_io_semantics sem = {
+         .location = VARYING_SLOT_CLIP_DIST0 + i / 4,
+         .num_slots = 1,
+      };
+      nir_def *value;
+      if (mode == INTERP_MODE_FLAT) {
+         value =
+            nir_load_input(&b, 1, 32, zero, .component = i % 4,
+                           .dest_type = nir_type_float32, .io_semantics = sem);
+      } else {
+         value = nir_load_interpolated_input(
+            &b, 1, 32, nir_load_barycentric_pixel(&b, 32, .interp_mode = mode),
+            zero, .component = i % 4, .dest_type = nir_type_float32,
+            .io_semantics = sem);
+      }
+      sum = nir_fadd(&b, nir_fmul_imm(&b, sum, 0.5f), value);
+   }
+   fs_store_colour(&b, nir_replicate(&b, sum, 4));
+   b.shader->info.clip_distance_array_size = clips;
+   b.shader->info.cull_distance_array_size = culls;
+   if (separate)
+      agx_nir_separate_cull_distances(b.shader);
+   nir_shader *s = fs_finish(&b);
+
+   struct agx_shader_key key = {0};
+   key.dev.encoding = encoding;
+   key.no_preamble = true;
+   key.reserved_preamble = 8;
+   key.fs.nr_samples = 1;
+
+   struct agx_shader_part part = {0};
+   bool ok = agx_compile_shader_nir(s, &key, &part) && part.info.binary_size;
+   ralloc_free(s);
+
+   const struct agx_varyings_fs *cf = &part.info.varyings.fs;
+   unsigned nr_cf = 0;
+   for (unsigned j = 0; j < cf->nr_bindings; ++j) {
+      const struct agx_cf_binding *binding = &cf->bindings[j];
+      ok &= binding->smooth || !binding->perspective;
+      ok &= binding->cf_base == nr_cf;
+      nr_cf += binding->count;
+   }
+   ok &= cf->nr_cf == nr_cf;
+
+   for (unsigned i = 0; i < clips + culls; ++i) {
+      const enum glsl_interp_mode mode = i < clips ? clip : cull;
+      const unsigned word = 4 * VARYING_SLOT_CLIP_DIST0 +
+                            (separate && i >= clips ? 8 + i - clips : i);
+      unsigned found = 0;
+      for (unsigned j = 0; j < cf->nr_bindings; ++j) {
+         const struct agx_cf_binding *binding = &cf->bindings[j];
+         const unsigned start = 4 * binding->slot + binding->offset;
+         found += word >= start && word < start + binding->count &&
+                  binding->smooth == (mode != INTERP_MODE_FLAT) &&
+                  binding->perspective == (mode == INTERP_MODE_SMOOTH);
+      }
+      ok &= found == 1;
+   }
+
+   if (!ok) {
+      fprintf(stderr,
+              "encoding %u: %u clip distances, mode %u, and %u cull distances, "
+              "mode %u, separate %u: %u bindings\n",
+              encoding, clips, clip, culls, cull, separate, cf->nr_bindings);
+   }
+   free(part.binary);
+   return ok;
+}
+
+static bool
+test_mixed_distance_bindings(void)
+{
+   static const enum agx_isa_encoding encodings[] = {
+      AGX_ISA_ENCODING_AGX2,
+      AGX_ISA_ENCODING_AGX3B,
+      AGX_ISA_ENCODING_AGX3C,
+   };
+   static const uint8_t sizes[][2] = {{1, 1}, {3, 2}, {2, 3}};
+   static const enum glsl_interp_mode modes[] = {
+      INTERP_MODE_SMOOTH,
+      INTERP_MODE_FLAT,
+      INTERP_MODE_NOPERSPECTIVE,
+   };
+   bool ok = true;
+   for (unsigned e = 0; e < ARRAY_SIZE(encodings); ++e) {
+      for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
+         for (unsigned m = 0; m < 2 * 3 * 3; ++m) {
+            ok &=
+               check_distance_bindings(encodings[e], sizes[i][0], sizes[i][1],
+                                       modes[m / 2 % 3], modes[m / 6], m % 2);
+         }
+      }
+   }
+   return ok;
+}
+
+/* The rasterizer makes the point coordinate, always from X on. So a shader that
+ * reads only Y needs a binding of X and Y, and must read the second register.
+ * gl_TexCoord can become the point coordinate when linking. Other inputs start
+ * at the first component that is read. */
+static bool
+test_point_coord_binding(void)
+{
+   static const enum agx_isa_encoding encodings[] = {
+      AGX_ISA_ENCODING_AGX2,
+      AGX_ISA_ENCODING_AGX3B,
+      AGX_ISA_ENCODING_AGX3C,
+   };
+   static const struct {
+      gl_varying_slot slot;
+      bool from_x;
+   } inputs[] = {
+      {VARYING_SLOT_PNTC, true},
+      {VARYING_SLOT_TEX0, true},
+      {VARYING_SLOT_TEX7, true},
+      {VARYING_SLOT_VAR0, false},
+   };
+   bool all_ok = true;
+
+   for (unsigned t = 0; t < ARRAY_SIZE(encodings) * ARRAY_SIZE(inputs); ++t) {
+      const enum agx_isa_encoding encoding = encodings[t / ARRAY_SIZE(inputs)];
+      const gl_varying_slot slot = inputs[t % ARRAY_SIZE(inputs)].slot;
+      const bool from_x = inputs[t % ARRAY_SIZE(inputs)].from_x;
+      struct agx_shader_part part[2] = {0};
+      bool ok = true;
+
+      for (unsigned c = 0; c < 2; ++c) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-point-coord");
+         nir_def *bary = nir_load_barycentric_pixel(
+            &b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+         nir_def *in = nir_load_interpolated_input(
+            &b, 1, 32, bary, nir_imm_int(&b, 0), .component = c,
+            .dest_type = nir_type_float32, .io_semantics.location = slot,
+            .io_semantics.num_slots = 1);
+         fs_store_colour(&b, nir_replicate(&b, in, 4));
+         nir_shader *s = fs_finish(&b);
+
+         struct agx_shader_key key = {0};
+         key.dev.encoding = encoding;
+         key.no_preamble = true;
+         key.reserved_preamble = 8;
+         key.fs.nr_samples = 1;
+         ok &= agx_compile_shader_nir(s, &key, &part[c]) &&
+               part[c].info.binary_size;
+         ralloc_free(s);
+
+         const struct agx_varyings_fs *cf = &part[c].info.varyings.fs;
+         unsigned found = 0;
+         for (unsigned j = 0; j < cf->nr_bindings; ++j) {
+            const struct agx_cf_binding *binding = &cf->bindings[j];
+            if (binding->slot != slot)
+               continue;
+
+            ++found;
+            ok &= binding->offset == (from_x ? 0 : c) &&
+                  binding->count == (from_x ? c + 1 : 1) &&
+                  binding->cf_base + binding->count == cf->nr_cf;
+         }
+         ok &= found == 1;
+      }
+
+      /* With bindings that both start at X, the same shader would read X. */
+      if (ok && from_x) {
+         ok = part[0].info.binary_size != part[1].info.binary_size ||
+              memcmp(part[0].binary, part[1].binary,
+                     part[0].info.binary_size) != 0;
+      }
+
+      if (!ok) {
+         fprintf(stderr, "encoding %u: wrong binding for a read of slot %u.y\n",
+                 encoding, slot);
+      }
+      all_ok &= ok;
+      free(part[0].binary);
+      free(part[1].binary);
+   }
+   return all_ok;
 }
 
 /* agx_nir_per_vertex_inputs() decides whether a fragment shader's draws store
@@ -10910,7 +11341,7 @@ test_g17p_barycentric_coords(void)
       bool match = rhw->slot == VARYING_SLOT_POS && rhw->offset == 3 &&
                    rhw->count == 1 && rhw->smooth && !rhw->perspective &&
                    bc_b->barycentric && bc_b->smooth && bc_b->perspective &&
-                   bc_b->offset == 0 && bc_b->count == 2 && !bc_b->explicit_vertex;
+                   bc_b->offset == 0 && bc_b->count == 2;
       free(part.binary);
       if (!match) {
          fprintf(stderr, "bary persp pixel binding mismatch\n");
@@ -11010,7 +11441,7 @@ test_g17p_barycentric_coords(void)
       agx_preprocess_nir(b.shader);
       NIR_PASS(_, b.shader, agx_nir_lower_discard_zs_emit);
       NIR_PASS(_, b.shader, agx_nir_lower_sample_mask);
-      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true, true);
+      NIR_PASS(_, b.shader, agx_nir_lower_interpolation, true);
       NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_driver_sysvals,
                nir_metadata_control_flow, NULL);
 
@@ -11042,134 +11473,20 @@ test_g17p_barycentric_coords(void)
    return true;
 }
 
-/* Where agx_chip_clipped_barycentrics() is false (the HAL300 path),
- * PerVertexKHR inputs reach the compiler and read explicit-vertex flat
- * bindings. */
+/* Barycentric coords rotate for first-provoking triangle fans via
+ * load_is_first_fan_agx. */
 static bool
-test_explicit_vertex_inputs(void)
+test_barycentric_first_fan(void)
 {
-   /* 1. Constant vertex 1 via load_per_vertex_input: only vertex 1 bound */
-   {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-per-vertex-const1");
-      nir_def *v = nir_load_per_vertex_input(
-         &b, 4, 32, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      fs_store_colour(&b, v);
-      nir_shader *s = fs_finish(&b);
-
-      struct agx_shader_part part;
-      bool ok = compile_agx3b_fs_part(s, &part);
-      ralloc_free(s);
-      if (!ok || !part.info.binary_size ||
-          part.info.varyings.fs.nr_bindings != 1 ||
-          part.info.varyings.fs.nr_cf != 4) {
-         fprintf(stderr, "per-vertex const1 failed: ok=%d bindings=%u cf=%u\n",
-                 ok, part.info.varyings.fs.nr_bindings,
-                 part.info.varyings.fs.nr_cf);
-         free(part.binary);
-         return false;
-      }
-      const struct agx_cf_binding *cb = &part.info.varyings.fs.bindings[0];
-      bool match = cb->slot == VARYING_SLOT_VAR0 && cb->offset == 0 &&
-                   cb->count == 4 && !cb->smooth && !cb->perspective &&
-                   !cb->barycentric && cb->explicit_vertex && cb->vertex == 1;
-      free(part.binary);
-      if (!match) {
-         fprintf(stderr, "per-vertex const1 binding mismatch\n");
-         return false;
-      }
-   }
-
-   /* 2. Constant vertices 0 and 2 via load_input_vertex */
-   {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-input-vertex-const02");
-      nir_def *v0 = nir_load_input_vertex(
-         &b, 4, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      nir_def *v2 = nir_load_input_vertex(
-         &b, 4, 32, nir_imm_int(&b, 2), nir_imm_int(&b, 0),
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      fs_store_colour(&b, nir_fadd(&b, v0, v2));
-      nir_shader *s = fs_finish(&b);
-
-      struct agx_shader_part part;
-      bool ok = compile_agx3b_fs_part(s, &part);
-      ralloc_free(s);
-      if (!ok || !part.info.binary_size ||
-          part.info.varyings.fs.nr_bindings != 2 ||
-          part.info.varyings.fs.nr_cf != 8) {
-         fprintf(stderr, "input-vertex const02 failed: ok=%d bindings=%u cf=%u\n",
-                 ok, part.info.varyings.fs.nr_bindings,
-                 part.info.varyings.fs.nr_cf);
-         free(part.binary);
-         return false;
-      }
-      const struct agx_cf_binding *b0 = &part.info.varyings.fs.bindings[0];
-      const struct agx_cf_binding *b2 = &part.info.varyings.fs.bindings[1];
-      bool match = b0->slot == VARYING_SLOT_VAR0 && b0->explicit_vertex &&
-                   b0->vertex == 0 && !b0->smooth && b0->count == 4 &&
-                   b2->slot == VARYING_SLOT_VAR0 && b2->explicit_vertex &&
-                   b2->vertex == 2 && !b2->smooth && b2->count == 4;
-      free(part.binary);
-      if (!match) {
-         fprintf(stderr, "input-vertex const02 binding mismatch\n");
-         return false;
-      }
-   }
-
-   /* 3. Dynamic vertex index via load_per_vertex_input: all 3 vertices bound */
-   {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-per-vertex-dynamic");
-      nir_def *idx = nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
-      nir_def *v = nir_load_per_vertex_input(
-         &b, 4, 32, idx, nir_imm_int(&b, 0),
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      fs_store_colour(&b, v);
-      nir_shader *s = fs_finish(&b);
-
-      struct agx_shader_part part;
-      bool ok = compile_agx3b_fs_part(s, &part);
-      ralloc_free(s);
-      if (!ok || !part.info.binary_size ||
-          part.info.varyings.fs.nr_bindings != 3 ||
-          part.info.varyings.fs.nr_cf != 12) {
-         fprintf(stderr, "per-vertex dynamic failed: ok=%d bindings=%u cf=%u\n",
-                 ok, part.info.varyings.fs.nr_bindings,
-                 part.info.varyings.fs.nr_cf);
-         free(part.binary);
-         return false;
-      }
-      for (unsigned vtx = 0; vtx < 3; ++vtx) {
-         const struct agx_cf_binding *cb = &part.info.varyings.fs.bindings[vtx];
-         if (cb->slot != VARYING_SLOT_VAR0 || !cb->explicit_vertex ||
-             cb->vertex != vtx || cb->smooth || cb->perspective ||
-             cb->count != 4 || cb->cf_base != vtx * 4) {
-            fprintf(stderr, "per-vertex dynamic binding %u mismatch\n", vtx);
-            free(part.binary);
-            return false;
-         }
-      }
-      free(part.binary);
-   }
-
-   /* 4. Unclipped (HAL300) barycentric coords still rotate for first-provoking
-    * triangle fans via load_is_first_fan_agx. */
    for (unsigned persp = 0; persp < 2; ++persp) {
       nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-hal300-bary-fan");
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-bary-fan");
       nir_def *bc = nir_load_barycentric_coord_pixel(
          &b, 32,
          .interp_mode = persp ? INTERP_MODE_SMOOTH : INTERP_MODE_NOPERSPECTIVE);
       fs_store_colour(&b, nir_pad_vec4(&b, bc));
       nir_shader *s = b.shader;
-      NIR_PASS(_, s, agx_nir_lower_interpolation, true, false);
+      NIR_PASS(_, s, agx_nir_lower_interpolation, true);
 
       bool saw_first_fan = false;
       nir_foreach_block(blk, nir_shader_get_entrypoint(s)) {
@@ -11182,53 +11499,8 @@ test_explicit_vertex_inputs(void)
       }
       ralloc_free(s);
       if (!saw_first_fan) {
-         fprintf(stderr, "hal300 bary persp=%u missing load_is_first_fan_agx\n",
+         fprintf(stderr, "bary persp=%u missing load_is_first_fan_agx\n",
                  persp);
-         return false;
-      }
-   }
-
-   /* 5. Explicit-vertex PerVertexKHR lowering does not rotate on
-    * load_provoking_last, and selects coefficient A via load_is_point_agx for
-    * vertex 1 on point primitives. */
-   for (unsigned vtx = 0; vtx < 3; ++vtx) {
-      nir_builder b = nir_builder_init_simple_shader(
-         MESA_SHADER_FRAGMENT, &agx_nir_options, "fs-explicit-vtx-sysvals");
-      nir_def *v = nir_load_per_vertex_input(
-         &b, 1, 32, nir_imm_int(&b, vtx), nir_imm_int(&b, 0),
-         .dest_type = nir_type_float32,
-         .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1});
-      fs_store_colour(&b, nir_pad_vec4(&b, v));
-      nir_shader *s = b.shader;
-      NIR_PASS(_, s, agx_nir_lower_interpolation, true, false);
-
-      bool saw_fan = false, saw_point = false, saw_last = false;
-      nir_foreach_block(blk, nir_shader_get_entrypoint(s)) {
-         nir_foreach_instr(instr, blk) {
-            if (instr->type != nir_instr_type_intrinsic)
-               continue;
-            switch (nir_instr_as_intrinsic(instr)->intrinsic) {
-            case nir_intrinsic_load_is_first_fan_agx:
-               saw_fan = true;
-               break;
-            case nir_intrinsic_load_is_point_agx:
-               saw_point = true;
-               break;
-            case nir_intrinsic_load_provoking_last:
-               saw_last = true;
-               break;
-            default:
-               break;
-            }
-         }
-      }
-      ralloc_free(s);
-      const bool expect_fan = (vtx == 0 || vtx == 1);
-      const bool expect_point = (vtx == 1);
-      if (saw_fan != expect_fan || saw_point != expect_point || saw_last) {
-         fprintf(stderr,
-                 "explicit vtx=%u sysvals mismatch: fan=%d point=%d last=%d\n",
-                 vtx, saw_fan, saw_point, saw_last);
          return false;
       }
    }
@@ -11408,12 +11680,10 @@ test_g18g_multisample_a2c_sample_mask(void)
    for (unsigned i = 0; i < ARRAY_SIZE(mask_cases); ++i) {
       nir_shader *nir = build_fs_constant_target_alpha_discard(mask_cases[i].target);
       struct agx_shader_key key = {
-         .dev.encoding = AGX_ISA_ENCODING_AGX3C,
-         .dev.emit_agx3d = true,
-         .dev.chip = AGX_CHIP_G18G,
          .no_preamble = true,
          .fs.nr_samples = mask_cases[i].samples,
       };
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       struct agx_shader_part part = {0};
       const bool compiled = agx_compile_shader_nir(nir, &key, &part);
       ok &= compiled == mask_cases[i].expect_ok;
@@ -11618,9 +11888,7 @@ test_g18g_raw_vbo_packed_loads(void)
       agx_preprocess_nir(b.shader);
 
       struct agx_shader_key key = {0};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.reserved_preamble = 8;
       key.agx3_native_cprog = true;
       key.g17p_native_uniforms = true;
@@ -11927,14 +12195,8 @@ main(int argc, char **argv)
       printf("storage-image level-zero compilation: %s\n", ok ? "PASS" : "FAIL");
       return ok ? 0 : 1;
    }
-   if (argc == 2 && !strcmp(argv[1], "--indexed-storage-only")) {
-      const bool ok = test_indexed_compute_storage();
-      printf("indexed compute samples plus RGB10 storage: %s\n",
-             ok ? "PASS" : "FAIL");
-      return ok ? 0 : 1;
-   }
    if (argc == 2 && !strcmp(argv[1], "--sampler-root-only")) {
-      const bool ok = test_g17g_combined_sampler_scope() &&
+      const bool ok = test_combined_sampler_binding_scope() &&
                       test_combined_sampler_root() &&
                       test_combined_sampler_scope() &&
                       test_combined_sampler_integer_scope();
@@ -11999,8 +12261,8 @@ main(int argc, char **argv)
       const bool ok = test_g17p_buffer_metadata() &&
                       test_g17p_buffer_atomic_address() &&
                       test_g17p_buffer_image_metadata() &&
-                      test_buffer_fetch_r32_store() &&
-                      test_buffer_fetch_unorm_store_fallback();
+                      test_buffer_fetch_keeps_bindless_store(false) &&
+                      test_buffer_fetch_keeps_bindless_store(true);
       fprintf(stderr, "G17P buffer metadata lowering: %s\n", ok ? "PASS" : "FAIL");
       return ok ? 0 : 1;
    }
@@ -12097,7 +12359,8 @@ main(int argc, char **argv)
       all_ok = false;
    }
 
-   if (!test_g17g_texture_queries() || !test_g17g_combined_sampler_scope() ||
+   if (!test_g17g_texture_queries() ||
+       !test_combined_sampler_binding_scope() ||
        !test_combined_sampler_scope() || !test_combined_sampler_root() ||
        !test_combined_sampler_integer_scope()) {
       fputs("combined sampler lowering consumed a non-sampler bias\n", stderr);
@@ -12185,11 +12448,6 @@ main(int argc, char **argv)
       all_ok = false;
    }
 
-   if (!test_indexed_compute_storage()) {
-      fputs("indexed compute storage lowering mismatch\n", stderr);
-      all_ok = false;
-   }
-
    if (!test_storage_image_lowering()) {
       fputs("bounded storage-image lowering mismatch\n", stderr);
       all_ok = false;
@@ -12206,14 +12464,15 @@ main(int argc, char **argv)
    }
 
    if (!test_g17p_buffer_metadata() || !test_g17p_buffer_atomic_address() ||
-       !test_g17p_buffer_image_metadata() || !test_buffer_fetch_r32_store() ||
-       !test_buffer_fetch_unorm_store_fallback()) {
+       !test_g17p_buffer_image_metadata() ||
+       !test_buffer_fetch_keeps_bindless_store(false) ||
+       !test_buffer_fetch_keeps_bindless_store(true)) {
       fputs("buffer metadata lowering mismatch\n", stderr);
       all_ok = false;
    }
 
-   if (!test_g17p_formatless_robust_image_load()) {
-      fputs("formatless robust image load lowering mismatch\n", stderr);
+   if (!test_gen9_image_load_hw_bounds()) {
+      fputs("Gen9 image load bounds lowering mismatch\n", stderr);
       all_ok = false;
    }
 
@@ -12323,6 +12582,7 @@ main(int argc, char **argv)
    RUN(test_agx3_graphics_costs);
    RUN(test_g17c_txf_layer_saturation);
    RUN(test_gen9_hw_txf_bounds);
+   RUN(test_gen10_and_gen9_image_load_layer_bounds);
    RUN(test_agx3_tiny_push_vertex_preamble_inlined);
    RUN(test_agx3_vertex_set_pointer_uniform_halfs);
    RUN(test_agx3_packed_byte_word_tile_store);
@@ -12336,8 +12596,10 @@ main(int argc, char **argv)
    RUN(test_g18g_storage_images_entry_limit);
    RUN(test_g18g_raw_vbo_packed_loads);
    RUN(test_g17p_barycentric_coords);
+   RUN(test_mixed_distance_bindings);
+   RUN(test_point_coord_binding);
    RUN(test_per_vertex_inputs_slots);
-   RUN(test_explicit_vertex_inputs);
+   RUN(test_barycentric_first_fan);
    RUN(test_agx_16bit_tex_src_legalize);
 #undef RUN
 

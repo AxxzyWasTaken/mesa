@@ -4,11 +4,19 @@
  * Execute the production GEN1 fused and unfused planner SPIR-V shaders on a
  * Vulkan CPU device (Lavapipe) and verify graph-isomorphic output across
  * single- and multi-chunk small builds, triangle pairing, mixed opacity,
- * updatable plans, TLAS pointer-table clearing, and error paths.
+ * updatable plans, TLAS pointer-table clearing, and error paths. The
+ * multi-phase planner also runs, alone and batched, over larger and
+ * irregular trees against a reference planner on the CPU, and plans by surface
+ * area against the cost of the best plan. The production refit shaders then
+ * retain the jobs of updatable plans and run an update from them. The envelope
+ * of a build and of the refit that follows it are compared over bounds of every
+ * size.
  */
 
 #undef NDEBUG
 #include <assert.h>
+#include <float.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,7 +25,10 @@
 
 #include "bvh/hk_build_interface.h"
 #include "hk_agx3_as_layout.h"
+#include "libagx/gen1_as_metadata.h"
 #include "vulkan/runtime/bvh/vk_bvh_defines.h"
+#include "util/macros.h"
+#include "util/u_math.h"
 
 #define VK_OK(expr) do { \
    VkResult status = (expr); \
@@ -33,14 +44,61 @@ static const uint32_t plan_spv[] = {
 static const uint32_t plan_pairs_spv[] = {
 #include "bvh/hk_agx3_gen1_plan_pairs.spv.h"
 };
+static const uint32_t plan_batched_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_batched.spv.h"
+};
+static const uint32_t plan_pairs_batched_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_pairs_batched.spv.h"
+};
 static const uint32_t plan_fused_spv[] = {
 #include "bvh/hk_agx3_gen1_plan_fused.spv.h"
 };
 static const uint32_t plan_fused_pairs_spv[] = {
 #include "bvh/hk_agx3_gen1_plan_fused_pairs.spv.h"
 };
+static const uint32_t envelope_spv[] = {
+#include "bvh/hk_agx3_gen1_envelope.spv.h"
+};
+static const uint32_t plan_fused_area_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_fused_area.spv.h"
+};
+static const uint32_t plan_fused_pairs_area_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_fused_pairs_area.spv.h"
+};
+static const uint32_t plan_collapse_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_collapse.spv.h"
+};
+static const uint32_t plan_collapse_batched_spv[] = {
+#include "bvh/hk_agx3_gen1_plan_collapse_batched.spv.h"
+};
+static const uint32_t m5_plan_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan.spv.h"
+};
+static const uint32_t m5_plan_pairs_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_pairs.spv.h"
+};
+static const uint32_t m5_plan_collapse_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_collapse.spv.h"
+};
+static const uint32_t refit_spv[] = {
+#include "bvh/hk_agx3_refit.spv.h"
+};
+static const uint32_t refit_propagate_spv[] = {
+#include "bvh/hk_agx3_refit_propagate.spv.h"
+};
+static const uint32_t refit_inner_spv[] = {
+#include "bvh/hk_agx3_refit_inner.spv.h"
+};
+static const uint32_t refit_top_spv[] = {
+#include "bvh/hk_agx3_refit_top.spv.h"
+};
 
-enum { ARENA_BYTES = 16 * 1024 * 1024 };
+/* The largest push constants of these. */
+#define PUSH_BYTES                                                             \
+   MAX4(sizeof(struct hk_agx3_plan_args), sizeof(struct hk_agx3_envelope_args), \
+        sizeof(struct hk_agx3_refit_args), sizeof(struct hk_agx3_refit_top_args))
+
+enum { ARENA_BYTES = 64 * 1024 * 1024 };
 
 struct context {
    VkInstance instance;
@@ -53,6 +111,13 @@ struct context {
    VkDeviceMemory memory;
    VkPipelineLayout layout;
    VkPipeline plan, plan_pairs, plan_fused, plan_fused_pairs;
+   VkPipeline plan_batched, plan_pairs_batched;
+   VkPipeline plan_fused_area, plan_fused_pairs_area;
+   VkPipeline plan_collapse, plan_collapse_batched;
+   VkPipeline m5_plan, m5_plan_pairs, m5_plan_collapse;
+   VkPipeline envelope;
+   VkPipeline refit, refit_propagate, refit_inner, refit_top;
+   uint32_t subgroup_size;
    uint8_t *map;
    uint64_t address;
    size_t used;
@@ -114,7 +179,8 @@ select_device(struct context *ctx, uint32_t *family)
 
    const VkSubgroupFeatureFlags required =
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
-      VK_SUBGROUP_FEATURE_BALLOT_BIT;
+      VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_CLUSTERED_BIT;
 
    for (uint32_t i = 0; i < count && !ctx->physical; ++i) {
       VkPhysicalDeviceSubgroupProperties subgroup = {
@@ -139,11 +205,14 @@ select_device(struct context *ctx, uint32_t *family)
       vkGetPhysicalDeviceFeatures2(devices[i], &features);
       if (props.properties.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU ||
           props.properties.apiVersion < VK_API_VERSION_1_2 ||
+          props.properties.limits.maxPushConstantsSize < PUSH_BYTES ||
           !(subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
           (subgroup.supportedOperations & required) != required ||
           !features.features.shaderInt16 || !features.features.shaderInt64 ||
           !f11.storageBuffer16BitAccess || !f12.storageBuffer8BitAccess ||
-          !f12.shaderInt8 || !f12.bufferDeviceAddress || !f12.scalarBlockLayout)
+          !f12.shaderInt8 || !f12.bufferDeviceAddress || !f12.scalarBlockLayout ||
+          !f12.vulkanMemoryModel || !f12.vulkanMemoryModelDeviceScope ||
+          !f12.vulkanMemoryModelAvailabilityVisibilityChains)
          continue;
 
       uint32_t qcount = 0;
@@ -156,6 +225,7 @@ select_device(struct context *ctx, uint32_t *family)
          if (queues[q].queueFlags & VK_QUEUE_COMPUTE_BIT) {
             *family = q;
             ctx->physical = devices[i];
+            ctx->subgroup_size = subgroup.subgroupSize;
             printf("Executing GEN1 planner SPIR-V on %s (subgroupSize=%u)\n",
                    props.properties.deviceName, subgroup.subgroupSize);
             break;
@@ -201,6 +271,9 @@ init(struct context *ctx)
       .shaderInt8 = VK_TRUE,
       .bufferDeviceAddress = VK_TRUE,
       .scalarBlockLayout = VK_TRUE,
+      .vulkanMemoryModel = VK_TRUE,
+      .vulkanMemoryModelDeviceScope = VK_TRUE,
+      .vulkanMemoryModelAvailabilityVisibilityChains = VK_TRUE,
    };
    const VkPhysicalDeviceVulkan11Features f11 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
@@ -278,7 +351,7 @@ init(struct context *ctx)
    const VkPushConstantRange pc = {
       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
       .offset = 0,
-      .size = sizeof(struct hk_agx3_plan_args),
+      .size = PUSH_BYTES,
    };
    const VkPipelineLayoutCreateInfo linfo = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -291,6 +364,29 @@ init(struct context *ctx)
    ctx->plan_fused = make_pipeline(ctx, plan_fused_spv, sizeof(plan_fused_spv));
    ctx->plan_fused_pairs =
       make_pipeline(ctx, plan_fused_pairs_spv, sizeof(plan_fused_pairs_spv));
+   ctx->plan_fused_area =
+      make_pipeline(ctx, plan_fused_area_spv, sizeof(plan_fused_area_spv));
+   ctx->plan_fused_pairs_area = make_pipeline(
+      ctx, plan_fused_pairs_area_spv, sizeof(plan_fused_pairs_area_spv));
+   ctx->plan_collapse =
+      make_pipeline(ctx, plan_collapse_spv, sizeof(plan_collapse_spv));
+   ctx->plan_collapse_batched = make_pipeline(
+      ctx, plan_collapse_batched_spv, sizeof(plan_collapse_batched_spv));
+   ctx->m5_plan = make_pipeline(ctx, m5_plan_spv, sizeof(m5_plan_spv));
+   ctx->m5_plan_pairs =
+      make_pipeline(ctx, m5_plan_pairs_spv, sizeof(m5_plan_pairs_spv));
+   ctx->m5_plan_collapse =
+      make_pipeline(ctx, m5_plan_collapse_spv, sizeof(m5_plan_collapse_spv));
+   ctx->plan_batched =
+      make_pipeline(ctx, plan_batched_spv, sizeof(plan_batched_spv));
+   ctx->plan_pairs_batched =
+      make_pipeline(ctx, plan_pairs_batched_spv, sizeof(plan_pairs_batched_spv));
+   ctx->envelope = make_pipeline(ctx, envelope_spv, sizeof(envelope_spv));
+   ctx->refit = make_pipeline(ctx, refit_spv, sizeof(refit_spv));
+   ctx->refit_propagate =
+      make_pipeline(ctx, refit_propagate_spv, sizeof(refit_propagate_spv));
+   ctx->refit_inner = make_pipeline(ctx, refit_inner_spv, sizeof(refit_inner_spv));
+   ctx->refit_top = make_pipeline(ctx, refit_top_spv, sizeof(refit_top_spv));
    return true;
 }
 
@@ -301,6 +397,20 @@ fini(struct context *ctx)
    vkDestroyPipeline(ctx->device, ctx->plan_pairs, NULL);
    vkDestroyPipeline(ctx->device, ctx->plan_fused, NULL);
    vkDestroyPipeline(ctx->device, ctx->plan_fused_pairs, NULL);
+   vkDestroyPipeline(ctx->device, ctx->plan_fused_area, NULL);
+   vkDestroyPipeline(ctx->device, ctx->plan_fused_pairs_area, NULL);
+   vkDestroyPipeline(ctx->device, ctx->plan_collapse, NULL);
+   vkDestroyPipeline(ctx->device, ctx->plan_collapse_batched, NULL);
+   vkDestroyPipeline(ctx->device, ctx->m5_plan, NULL);
+   vkDestroyPipeline(ctx->device, ctx->m5_plan_pairs, NULL);
+   vkDestroyPipeline(ctx->device, ctx->m5_plan_collapse, NULL);
+   vkDestroyPipeline(ctx->device, ctx->plan_batched, NULL);
+   vkDestroyPipeline(ctx->device, ctx->plan_pairs_batched, NULL);
+   vkDestroyPipeline(ctx->device, ctx->envelope, NULL);
+   vkDestroyPipeline(ctx->device, ctx->refit, NULL);
+   vkDestroyPipeline(ctx->device, ctx->refit_propagate, NULL);
+   vkDestroyPipeline(ctx->device, ctx->refit_inner, NULL);
+   vkDestroyPipeline(ctx->device, ctx->refit_top, NULL);
    vkDestroyPipelineLayout(ctx->device, ctx->layout, NULL);
    vkUnmapMemory(ctx->device, ctx->memory);
    vkDestroyBuffer(ctx->device, ctx->buffer, NULL);
@@ -314,6 +424,28 @@ static uint32_t
 pack_ir_id(uint32_t offset, uint32_t type)
 {
    return offset | type;
+}
+
+static void
+include_bounds(struct vk_aabb *box, const struct vk_aabb *other)
+{
+   box->min.x = MIN2(box->min.x, other->min.x);
+   box->min.y = MIN2(box->min.y, other->min.y);
+   box->min.z = MIN2(box->min.z, other->min.z);
+   box->max.x = MAX2(box->max.x, other->max.x);
+   box->max.y = MAX2(box->max.y, other->max.y);
+   box->max.z = MAX2(box->max.z, other->max.z);
+}
+
+/* Bound a node by its two children. All IR nodes start with their bounds. */
+static void
+join_bounds(uint8_t *ir_base, struct vk_ir_box_node *box)
+{
+   const struct vk_ir_node *c[2];
+   for (unsigned i = 0; i < 2; ++i)
+      c[i] = (const struct vk_ir_node *)(ir_base + (box->children[i] & ~3u));
+   box->base.aabb = c[0]->aabb;
+   include_bounds(&box->base.aabb, &c[1]->aabb);
 }
 
 /* Build a complete binary IR tree over `leaf_count` leaves in bottom-up order
@@ -340,6 +472,8 @@ build_binary_ir(uint8_t *ir_base, uint32_t leaf_count, uint32_t geom_type,
          memset(inst, 0, sizeof(*inst));
          inst->base.aabb.min.x = (float)i;
          inst->base.aabb.max.x = (float)(i + 1);
+         inst->base.aabb.max.y = (float)(1 + i % 5);
+         inst->base.aabb.max.z = 1.0f;
          inst->instance_id = i;
       } else {
          struct vk_ir_triangle_node *tri =
@@ -363,6 +497,12 @@ build_binary_ir(uint8_t *ir_base, uint32_t leaf_count, uint32_t geom_type,
             tri->coords[1][0] = (float)(i * 3 + 1);
             tri->coords[2][1] = 1.0f;
          }
+         tri->base.aabb.min.x = tri->base.aabb.max.x = tri->coords[0][0];
+         for (unsigned v = 0; v < 3; ++v) {
+            tri->base.aabb.min.x = MIN2(tri->base.aabb.min.x, tri->coords[v][0]);
+            tri->base.aabb.max.x = MAX2(tri->base.aabb.max.x, tri->coords[v][0]);
+         }
+         tri->base.aabb.max.y = 1.0f;
          tri->triangle_id = i;
          const bool opaque = !mixed_opacity || ((i % 3u) != 0);
          tri->geometry_id_and_flags = opaque ? VK_GEOMETRY_OPAQUE : 0u;
@@ -399,6 +539,7 @@ build_binary_ir(uint8_t *ir_base, uint32_t leaf_count, uint32_t geom_type,
             memset(box, 0, sizeof(*box));
             box->children[0] = cur[i];
             box->children[1] = cur[i + 1];
+            join_bounds(ir_base, box);
             next[next_n++] = pack_ir_id(off, vk_ir_node_internal);
             box_n++;
          } else {
@@ -422,9 +563,27 @@ struct plan_output {
    size_t output_bvh_bytes;
 };
 
+/* The phases of a multi-phase plan in order. */
+static const uint32_t plan_phases[] = {0, 1, HK_AGX3_PLAN_COLLAPSE, 2, 3, 4};
+
+/* Threads of a multi-phase plan's phase, as hk_agx3_plan_threads(). */
+static uint32_t
+phase_threads(const struct hk_agx3_plan_args *args, uint32_t phase)
+{
+   if (phase == 4)
+      return args->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
+                ? args->leaf_bound : 1;
+   if (phase == HK_AGX3_PLAN_COLLAPSE &&
+       !HK_AGX3B_PLAN_BY_AREA(args->build_flags, args->geometry_type))
+      return 0;
+   if (phase == 1 || phase == 2 || phase == HK_AGX3_PLAN_COLLAPSE)
+      return args->node_bound > args->leaf_bound
+                ? args->node_bound - args->leaf_bound : 1;
+   return args->node_bound;
+}
+
 static void
-run_plan(struct context *ctx, bool fused, bool pairs,
-         const struct hk_agx3_plan_args *base_args)
+begin_commands(struct context *ctx)
 {
    VK_OK(vkResetCommandBuffer(ctx->cmd, 0));
    const VkCommandBufferBeginInfo binfo = {
@@ -432,44 +591,11 @@ run_plan(struct context *ctx, bool fused, bool pairs,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
    };
    VK_OK(vkBeginCommandBuffer(ctx->cmd, &binfo));
-   const VkMemoryBarrier bar = {
-      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-   };
+}
 
-   if (fused) {
-      VkPipeline pipe = pairs ? ctx->plan_fused_pairs : ctx->plan_fused;
-      vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-      struct hk_agx3_plan_args push = *base_args;
-      push.phase = 0;
-      vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                         sizeof(push), &push);
-      vkCmdDispatch(ctx->cmd, 1, 1, 1);
-   } else {
-      VkPipeline pipe = pairs ? ctx->plan_pairs : ctx->plan;
-      vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
-      for (uint32_t phase = 0; phase < 5; ++phase) {
-         struct hk_agx3_plan_args push = *base_args;
-         push.phase = phase;
-         vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT,
-                            0, sizeof(push), &push);
-         uint32_t threads = base_args->node_bound;
-         if (phase == 4)
-            threads = 1;
-         else if (phase == 1)
-            threads = base_args->node_bound > base_args->leaf_bound
-                         ? base_args->node_bound - base_args->leaf_bound
-                         : 1;
-         vkCmdDispatch(ctx->cmd, (threads + 63u) / 64u, 1, 1);
-         if (phase < 4) {
-            vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
-                                 &bar, 0, NULL, 0, NULL);
-         }
-      }
-   }
-
+static void
+submit_commands(struct context *ctx)
+{
    VK_OK(vkEndCommandBuffer(ctx->cmd));
    const VkSubmitInfo sinfo = {
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -478,6 +604,58 @@ run_plan(struct context *ctx, bool fused, bool pairs,
    };
    VK_OK(vkQueueSubmit(ctx->queue, 1, &sinfo, VK_NULL_HANDLE));
    VK_OK(vkQueueWaitIdle(ctx->queue));
+}
+
+/* Record the first `count` phases of a multi-phase plan. */
+static void
+cmd_plan_phases(struct context *ctx, VkPipeline plan, VkPipeline collapse,
+                const struct hk_agx3_plan_args *args, unsigned count)
+{
+   const VkMemoryBarrier bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+   };
+   for (unsigned p = 0; p < count; ++p) {
+      const uint32_t phase = plan_phases[p];
+      if (!phase_threads(args, phase))
+         continue;
+      vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                        phase == HK_AGX3_PLAN_COLLAPSE ? collapse : plan);
+      struct hk_agx3_plan_args push = *args;
+      push.phase = phase;
+      vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                         sizeof(push), &push);
+      vkCmdDispatch(ctx->cmd, (phase_threads(args, phase) + 63u) / 64u, 1, 1);
+      if (phase != 4) {
+         vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &bar,
+                              0, NULL, 0, NULL);
+      }
+   }
+}
+
+static void
+run_plan(struct context *ctx, bool fused, bool pairs,
+         const struct hk_agx3_plan_args *base_args)
+{
+   begin_commands(ctx);
+   if (fused) {
+      VkPipeline pipe =
+         HK_AGX3B_PLAN_BY_AREA(base_args->build_flags, base_args->geometry_type)
+            ? (pairs ? ctx->plan_fused_pairs_area : ctx->plan_fused_area)
+            : (pairs ? ctx->plan_fused_pairs : ctx->plan_fused);
+      vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+      struct hk_agx3_plan_args push = *base_args;
+      push.phase = 0;
+      vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                         sizeof(push), &push);
+      vkCmdDispatch(ctx->cmd, 1, 1, 1);
+   } else {
+      cmd_plan_phases(ctx, pairs ? ctx->plan_pairs : ctx->plan,
+                      ctx->plan_collapse, base_args, ARRAY_SIZE(plan_phases));
+   }
+   submit_commands(ctx);
 }
 
 static uint32_t
@@ -591,6 +769,23 @@ alloc_plan_output(struct context *ctx, const struct hk_agx3_as_layout *layout,
    args->output_bvh = out->output_bvh_gpu;
 }
 
+/* Planning leaves the structure to node encoding and the envelope but for the
+ * instance pointer table of a TLAS, which it clears: all of it, and nothing
+ * around it. A plan that failed does not know where the table is. */
+static void
+check_output_bvh(const struct plan_output *out, uint32_t leaf_count,
+                 VkGeometryTypeKHR geom_type)
+{
+   size_t begin = 0, end = 0;
+   if (geom_type == VK_GEOMETRY_TYPE_INSTANCES_KHR && !out->state->error) {
+      begin = ((size_t)out->state->next_slot + leaf_count) * 64u;
+      end = begin + (size_t)leaf_count * 16u;
+   }
+   assert(end <= out->output_bvh_bytes);
+   for (size_t i = 0; i < out->output_bvh_bytes; ++i)
+      assert(out->output_bvh[i] == (i >= begin && i < end ? 0 : 0xee));
+}
+
 static void
 test_case(struct context *ctx, uint32_t leaf_count, uint32_t geom_type,
           bool pairs, bool allow_update, bool mixed_opacity,
@@ -682,23 +877,1155 @@ test_case(struct context *ctx, uint32_t leaf_count, uint32_t geom_type,
             assert(fj == UINT32_MAX);
          } else {
             assert(rj < jn && fj == ref_to_got[rj]);
-            assert(ref_out.nodes[n].depth == fused_out.nodes[n].depth);
          }
+         assert(ref_out.nodes[n].parent == fused_out.nodes[n].parent);
       }
    }
 
-   /* Fused TLAS planning cooperatively zeroes the instance pointer table. */
-   if (geom_type == VK_GEOMETRY_TYPE_INSTANCES_KHR) {
-      const uint64_t ptrs =
-         (uint64_t)fused_out.state->next_slot * 64u + (uint64_t)leaf_count * 64u;
-      for (uint32_t i = 0; i < leaf_count * 16u; ++i)
-         assert(fused_out.output_bvh[ptrs + i] == 0);
-   }
+   check_output_bvh(&ref_out, leaf_count, geom_type);
+   check_output_bvh(&fused_out, leaf_count, geom_type);
 
    free(ref_seen);
    free(got_seen);
    free(ref_to_got);
    free(slot_used);
+}
+
+/* A binary IR tree of any shape and the reference plan of it. */
+enum tree_shape {
+   SHAPE_BALANCED,
+   SHAPE_RANDOM,
+   /* One leaf per level: the deepest tree. */
+   SHAPE_CHAIN,
+};
+
+enum tree_bounds {
+   /* Boxes of many sizes along a random walk. */
+   BOUNDS_WALK,
+   /* Every plan costs nothing. */
+   BOUNDS_POINT,
+   /* Some areas are infinite or undefined: any valid plan will do. */
+   BOUNDS_UNDEFINED,
+   /* Small whole numbers: exact sums of areas, and many of them equal. */
+   BOUNDS_GRID,
+   /* The same with some areas infinite or undefined. */
+   BOUNDS_GRID_UNDEFINED,
+};
+
+struct tree_case {
+   uint32_t leaves;
+   VkGeometryTypeKHR geometry_type;
+   enum tree_shape shape;
+   enum tree_bounds bounds;
+   bool pairs, allow_update, fast_build, mixed_opacity;
+};
+
+struct tree {
+   struct tree_case info;
+   uint8_t *ir;
+   uint32_t internal_count, slot_bound;
+   uint32_t (*child)[2]; /* plan indices by internal node */
+   uint32_t *parent;     /* plan index by plan index, UINT32_MAX for the root */
+   uint32_t seed;
+};
+
+static uint32_t
+random_u32(uint32_t *seed)
+{
+   *seed ^= *seed << 13;
+   *seed ^= *seed >> 17;
+   *seed ^= *seed << 5;
+   return *seed;
+}
+
+static float
+random_float(uint32_t *seed)
+{
+   return (float)(random_u32(seed) >> 8) * 0x1p-24f;
+}
+
+static uint32_t
+leaf_bytes(VkGeometryTypeKHR type)
+{
+   return type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? sizeof(struct vk_ir_instance_node)
+          : type == VK_GEOMETRY_TYPE_AABBS_KHR   ? sizeof(struct vk_ir_aabb_node)
+                                                 : sizeof(struct vk_ir_triangle_node);
+}
+
+/* Triangles 2q and 2q + 1 form a quad, except that every seventh quad has its
+ * triangles in two geometries. Opacity changes every 21 triangles. */
+static uint32_t
+leaf_geometry(const struct tree *tree, uint32_t leaf)
+{
+   const uint32_t quad = leaf / 2;
+   const uint32_t geometry = quad % 7 == 3 ? leaf % 2 : 0;
+   const bool opaque = !tree->info.mixed_opacity || (leaf / 21) % 2;
+   return geometry | (opaque ? VK_GEOMETRY_OPAQUE : 0);
+}
+
+static uint32_t
+build_tree(struct tree *tree, uint32_t first, uint32_t count)
+{
+   if (count == 1)
+      return first;
+   uint32_t split = count / 2;
+   if (tree->info.shape == SHAPE_RANDOM)
+      split = 1 + random_u32(&tree->seed) % (count - 1);
+   else if (tree->info.shape == SHAPE_CHAIN)
+      split = random_u32(&tree->seed) % 2 ? 1 : count - 1;
+   const uint32_t a = build_tree(tree, first, split);
+   const uint32_t b = build_tree(tree, first + split, count - split);
+   tree->child[tree->internal_count][0] = a;
+   tree->child[tree->internal_count][1] = b;
+   return tree->info.leaves + tree->internal_count++;
+}
+
+static uint32_t
+node_offset(const struct tree *tree, uint32_t index)
+{
+   const uint32_t leaves = tree->info.leaves;
+   const uint32_t stride = leaf_bytes(tree->info.geometry_type);
+   return index < leaves
+             ? index * stride
+             : leaves * stride + (index - leaves) * (uint32_t)sizeof(struct vk_ir_box_node);
+}
+
+static const struct vk_aabb *
+node_bounds(const struct tree *tree, uint32_t index)
+{
+   return &((const struct vk_ir_node *)(tree->ir + node_offset(tree, index)))->aabb;
+}
+
+static void
+make_leaf_bounds(struct tree *tree)
+{
+   float at[3] = {0};
+   for (uint32_t i = 0; i < tree->info.leaves; ++i) {
+      struct vk_aabb *box = (struct vk_aabb *)node_bounds(tree, i);
+      float size[3];
+      const float scale = i % 11 == 5 ? 40.0f : 2.0f;
+      if (tree->info.bounds >= BOUNDS_GRID) {
+         for (unsigned a = 0; a < 3; ++a) {
+            at[a] = random_u32(&tree->seed) % 16;
+            size[a] = random_u32(&tree->seed) % 4;
+         }
+         if (tree->info.bounds == BOUNDS_GRID_UNDEFINED && i % 37 == 11)
+            size[i % 3] = INFINITY;
+         box->min = (vec3){at[0], at[1], at[2]};
+         box->max = (vec3){at[0] + size[0], at[1] + size[1], at[2] + size[2]};
+         continue;
+      }
+      for (unsigned a = 0; a < 3; ++a) {
+         at[a] += (random_float(&tree->seed) - 0.5f) * 8.0f;
+         size[a] = tree->info.bounds == BOUNDS_POINT
+                      ? 0.0f : random_float(&tree->seed) * scale;
+      }
+      if (tree->info.bounds == BOUNDS_UNDEFINED && i % 37 == 11)
+         size[i % 3] = i % 2 ? INFINITY : NAN;
+      box->min = (vec3){at[0], at[1], at[2]};
+      box->max = (vec3){at[0] + size[0], at[1] + size[1], at[2] + size[2]};
+   }
+}
+
+static void
+make_tree(struct context *ctx, struct tree *tree, const struct tree_case *info,
+          struct plan_output *out, struct hk_agx3_plan_args *args)
+{
+   const uint32_t leaves = info->leaves;
+   const uint32_t stride = leaf_bytes(info->geometry_type);
+   *tree = (struct tree){.info = *info, .seed = 0x9e3779b9u ^ leaves};
+   tree->child = calloc(leaves, sizeof(*tree->child));
+   assert(tree->child && leaves > 1);
+   const uint32_t root = build_tree(tree, 0, leaves);
+   assert(root == 2 * leaves - 2 && tree->internal_count == leaves - 1);
+   tree->parent = malloc((2 * leaves - 1) * sizeof(*tree->parent));
+   assert(tree->parent);
+   tree->parent[root] = UINT32_MAX;
+   for (uint32_t i = 0; i < tree->internal_count; ++i) {
+      for (unsigned c = 0; c < 2; ++c)
+         tree->parent[tree->child[i][c]] = leaves + i;
+   }
+
+   uint64_t ir_gpu, hdr_gpu;
+   const size_t ir_bytes = node_offset(tree, 2 * leaves - 1);
+   tree->ir = alloc_arena(ctx, ir_bytes, 64, &ir_gpu);
+   memset(tree->ir, 0, ir_bytes);
+   const uint32_t leaf_type =
+      info->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? vk_ir_node_instance
+      : info->geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR   ? vk_ir_node_aabb
+                                                            : vk_ir_node_triangle;
+   if (info->geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+      for (uint32_t i = 0; i < leaves; ++i) {
+         struct vk_ir_triangle_node *tri =
+            (struct vk_ir_triangle_node *)(tree->ir + i * stride);
+         /* (0,0) (1,0) (0,1) and (1,1) (0,1) (1,0), quads apart from each
+          * other. */
+         const float x = (float)(i / 2) * 4.0f;
+         const bool odd = i & 1;
+         tri->coords[0][0] = odd ? x + 1.0f : x;
+         tri->coords[0][1] = odd ? 1.0f : 0.0f;
+         tri->coords[1][0] = odd ? x : x + 1.0f;
+         tri->coords[1][1] = odd ? 1.0f : 0.0f;
+         tri->coords[2][0] = odd ? x + 1.0f : x;
+         tri->coords[2][1] = odd ? 0.0f : 1.0f;
+         tri->triangle_id = i;
+         tri->geometry_id_and_flags = leaf_geometry(tree, i);
+      }
+   }
+   make_leaf_bounds(tree);
+   for (uint32_t i = 0; i < tree->internal_count; ++i) {
+      struct vk_ir_box_node *box =
+         (struct vk_ir_box_node *)(tree->ir + node_offset(tree, leaves + i));
+      for (unsigned c = 0; c < 2; ++c) {
+         const uint32_t child = tree->child[i][c];
+         box->children[c] = pack_ir_id(node_offset(tree, child),
+                                       child < leaves ? leaf_type : vk_ir_node_internal);
+      }
+      join_bounds(tree->ir, box);
+      box->bvh_offset = VK_UNKNOWN_BVH_OFFSET;
+      box->flags = 0xa5a5a5a5u;
+   }
+
+   struct vk_ir_header *hdr = alloc_arena(ctx, sizeof(*hdr), 64, &hdr_gpu);
+   memset(hdr, 0, sizeof(*hdr));
+   hdr->active_leaf_count = leaves;
+   hdr->ir_internal_node_count = tree->internal_count;
+
+   struct hk_agx3_as_layout layout;
+   assert(hk_gen1_as_layout_init(leaves, &layout));
+   tree->slot_bound = layout.slot_bound;
+   *args = (struct hk_agx3_plan_args){
+      .intermediate_bvh = ir_gpu,
+      .header = hdr_gpu,
+      .root_offset = leaves * stride,
+      .leaf_bound = leaves,
+      .node_bound = layout.node_bound,
+      .slot_bound = layout.slot_bound,
+      .resource_id = 7,
+      .geometry_type = info->geometry_type,
+      .build_flags =
+         (info->allow_update ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR : 0) |
+         (info->fast_build ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR : 0),
+      .pairs = info->pairs ? 1u : 0u,
+      .homogeneous_opacity = info->mixed_opacity ? 0u : 1u,
+   };
+   alloc_plan_output(ctx, &layout, leaves, info->geometry_type, out, args);
+}
+
+static void
+free_tree(struct tree *tree)
+{
+   free(tree->child);
+   free(tree->parent);
+}
+
+static bool
+reference_pair(const struct tree *tree, uint32_t index)
+{
+   const uint32_t leaves = tree->info.leaves;
+   if (!tree->info.pairs || index < leaves)
+      return false;
+   const uint32_t a = tree->child[index - leaves][0];
+   const uint32_t b = tree->child[index - leaves][1];
+   return a < leaves && b < leaves && a / 2 == b / 2 &&
+          leaf_geometry(tree, a) == leaf_geometry(tree, b);
+}
+
+/* List the records under `index` in order; false past eight or with both
+ * opacities. */
+static bool
+reference_records(const struct tree *tree, uint32_t index, uint32_t *records,
+                  uint32_t *count, uint32_t *opacities)
+{
+   const uint32_t leaves = tree->info.leaves;
+   if (index < leaves || reference_pair(tree, index)) {
+      if (*count == 8)
+         return false;
+      records[(*count)++] = index;
+      if (tree->info.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+         const uint32_t leaf = index < leaves ? index : tree->child[index - leaves][0];
+         *opacities |= leaf_geometry(tree, leaf) & VK_GEOMETRY_OPAQUE ? 2 : 1;
+      }
+      return *opacities != 3;
+   }
+   return reference_records(tree, tree->child[index - leaves][0], records, count,
+                            opacities) &&
+          reference_records(tree, tree->child[index - leaves][1], records, count,
+                            opacities);
+}
+
+static bool
+reference_cluster(const struct tree *tree, uint32_t index, uint32_t *records,
+                  uint32_t *count)
+{
+   uint32_t opacities = 0;
+   *count = 0;
+   return reference_records(tree, index, records, count, &opacities);
+}
+
+static void
+reference_children(const struct tree *tree, uint32_t index, unsigned level,
+                   uint32_t *children, uint32_t *count)
+{
+   uint32_t records[8], n;
+   if (level == 3 || (level && reference_cluster(tree, index, records, &n))) {
+      children[(*count)++] = index;
+      return;
+   }
+   for (unsigned c = 0; c < 2; ++c)
+      reference_children(tree, tree->child[index - tree->info.leaves][c],
+                         level + 1, children, count);
+}
+
+/* A bottom level build that prefers speed does not spend any on its plan. */
+static bool
+reference_by_area(const struct tree_case *info)
+{
+   return !info->fast_build || info->geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+}
+
+static double
+reference_area(const struct tree *tree, uint32_t index)
+{
+   const struct vk_aabb *box = node_bounds(tree, index);
+   const double x = box->max.x - box->min.x, y = box->max.y - box->min.y,
+                z = box->max.z - box->min.z;
+   return x * y + y * z + z * x;
+}
+
+/* The least summed area of the native nodes of any plan. Only instance
+ * clusters may be split. */
+static double
+reference_cost(const struct tree *tree)
+{
+   const uint32_t leaves = tree->info.leaves, nodes = leaves + tree->internal_count;
+   const bool split = tree->info.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+   double (*cost)[9] = calloc(nodes, sizeof(*cost)); /* by native nodes */
+   assert(cost);
+   for (uint32_t n = 0; n < nodes; ++n) {
+      uint32_t records[8], count;
+      const bool cluster = reference_cluster(tree, n, records, &count);
+      const double area = reference_area(tree, n);
+      if (n < leaves || (cluster && !split)) {
+         for (unsigned i = 1; i <= 8; ++i)
+            cost[n][i] = area;
+         continue;
+      }
+      const double *a = cost[tree->child[n - leaves][0]];
+      const double *b = cost[tree->child[n - leaves][1]];
+      double best[9];
+      for (unsigned i = 2; i <= 8; ++i) {
+         best[i] = INFINITY;
+         for (unsigned j = 1; j < i; ++j)
+            best[i] = MIN2(best[i], a[j] + b[i - j]);
+      }
+      cost[n][1] = cluster ? area : area + best[8];
+      for (unsigned i = 2; i <= 8; ++i)
+         cost[n][i] = MIN2(cost[n][i - 1], best[i]);
+   }
+   const double root = cost[nodes - 1][1];
+   free(cost);
+   return root;
+}
+
+/* Take the children of an inner node over `index` from its job: whatever nodes
+ * they are, they cover every leaf once and in order. */
+static void
+planned_children(const struct tree *tree, const struct hk_agx3_leaf_job *job,
+                 uint32_t index, bool top, uint32_t *children, uint32_t *count)
+{
+   assert(*count < job->child_count);
+   if (!top && job->triangle_offsets[*count] == node_offset(tree, index)) {
+      children[(*count)++] = index;
+      return;
+   }
+   uint32_t records[8], n;
+   assert(index >= tree->info.leaves);
+   assert(tree->info.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR ||
+          !reference_cluster(tree, index, records, &n));
+   for (unsigned c = 0; c < 2; ++c)
+      planned_children(tree, job, tree->child[index - tree->info.leaves][c],
+                       false, children, count);
+}
+
+struct reference_walk {
+   const struct tree *tree;
+   const struct plan_output *out;
+   const uint32_t *job_by_slot;
+   bool *slot_used, *node_seen;
+   bool nodes_valid;
+   uint32_t jobs, levels, slots;
+   double cost;
+};
+
+static void
+check_job(struct reference_walk *walk, uint32_t index, uint32_t slot,
+          uint32_t level)
+{
+   const struct tree *tree = walk->tree;
+   const struct plan_output *out = walk->out;
+   const uint32_t id = walk->job_by_slot[slot];
+   assert(id < out->state->job_count);
+   const struct hk_agx3_leaf_job *job = &out->jobs[id];
+   assert(job->child_count >= 1 && job->child_count <= 8);
+   uint32_t children[8], count = 0;
+   const bool cluster = reference_cluster(tree, index, children, &count);
+   if (!cluster) {
+      count = 0;
+      if (reference_by_area(&tree->info))
+         planned_children(tree, job, index, true, children, &count);
+      else
+         reference_children(tree, index, 0, children, &count);
+   }
+   walk->cost += reference_area(tree, index);
+
+   assert(job->root_slot == slot);
+   assert(job->child_count == count);
+   assert(job->node_kind ==
+          (!cluster ? HK_AGX3_NODE_INNER
+           : tree->info.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR
+              ? HK_AGX3_NODE_INSTANCES
+           : tree->info.geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR
+              ? HK_AGX3_NODE_AABBS : HK_AGX3_NODE_LEAF));
+   const uint32_t slots = job_slots(job);
+   assert(job->child_slot >= 3 && slots <= tree->slot_bound &&
+          job->child_slot <= tree->slot_bound - slots);
+   for (uint32_t s = 0; s < slots; ++s) {
+      assert(!walk->slot_used[job->child_slot + s]);
+      walk->slot_used[job->child_slot + s] = true;
+   }
+   assert(!walk->node_seen[index]);
+   walk->node_seen[index] = true;
+   assert(!walk->nodes_valid || out->nodes[index].job == id);
+   if (tree->info.allow_update && tree->info.pairs)
+      assert(((out->nodes[index].depth & HK_AGX3_PLAN_PAIR) != 0) ==
+             reference_pair(tree, index));
+   walk->jobs++;
+   walk->slots += slots;
+   walk->levels = MAX2(walk->levels, level);
+
+   for (uint32_t c = 0; c < count; ++c) {
+      const uint32_t child = children[c];
+      const bool pair = cluster && child >= tree->info.leaves;
+      assert(job->triangle_offsets[c] ==
+             (node_offset(tree, child) | (pair ? HK_AGX3_LEAF_PAIR_OFFSET : 0)));
+      if (!cluster)
+         check_job(walk, child, job->child_slot + c, level + 1);
+   }
+}
+
+/* The fused planner only leaves its nodes for an update. */
+static void
+check_plan(const struct tree *tree, const struct plan_output *out,
+           uint32_t node_bound, bool nodes_valid)
+{
+   const uint32_t jobs = out->state->job_count;
+   assert(out->state->error == 0 && jobs && jobs <= node_bound);
+   uint32_t *job_by_slot = malloc(tree->slot_bound * sizeof(uint32_t));
+   struct reference_walk walk = {
+      .tree = tree,
+      .out = out,
+      .job_by_slot = job_by_slot,
+      .slot_used = calloc(tree->slot_bound, sizeof(bool)),
+      .node_seen = calloc(node_bound, sizeof(bool)),
+      .nodes_valid = nodes_valid,
+   };
+   assert(job_by_slot && walk.slot_used && walk.node_seen);
+   memset(job_by_slot, 0xff, tree->slot_bound * sizeof(uint32_t));
+   for (uint32_t j = 0; j < jobs; ++j) {
+      const uint32_t slot = out->jobs[j].root_slot;
+      assert(slot < tree->slot_bound && job_by_slot[slot] == UINT32_MAX);
+      job_by_slot[slot] = j;
+   }
+   check_job(&walk, 2 * tree->info.leaves - 2, 0, 1);
+   assert(walk.jobs == jobs);
+   assert(out->state->next_slot == 3 + walk.slots);
+   assert(out->state->depth == walk.levels);
+   assert(out->dispatch[0] ==
+          (jobs + HK_AGX3_NODE_JOBS_PER_GROUP - 1) / HK_AGX3_NODE_JOBS_PER_GROUP);
+   assert(out->envelope->node_count == jobs);
+   assert(out->envelope->depth == walk.levels);
+   assert(out->envelope->end_slot == out->state->next_slot);
+   assert(out->envelope->primitive_count == tree->info.leaves);
+   check_output_bvh(out, tree->info.leaves, tree->info.geometry_type);
+   for (uint32_t n = 0; n < node_bound && nodes_valid; ++n) {
+      assert(walk.node_seen[n] || out->nodes[n].job == UINT32_MAX);
+      assert(out->nodes[n].parent == tree->parent[n]);
+   }
+   if (reference_by_area(&tree->info) && tree->info.bounds != BOUNDS_UNDEFINED) {
+      const double best = reference_cost(tree);
+      assert(fabs(walk.cost - best) <= best * 1e-5);
+      /* Empty boxes leave the cost of any plan the same, but not its depth. */
+      if (tree->info.bounds == BOUNDS_POINT && tree->info.shape == SHAPE_BALANCED)
+         assert(walk.levels <= util_logbase2_ceil(tree->info.leaves) / 2 + 1);
+   }
+   free(job_by_slot);
+   free(walk.slot_used);
+   free(walk.node_seen);
+}
+
+static void
+run_refit(struct context *ctx, VkPipeline pipe, const void *push, size_t push_size,
+          uint32_t groups)
+{
+   VK_OK(vkResetCommandBuffer(ctx->cmd, 0));
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
+   VK_OK(vkBeginCommandBuffer(ctx->cmd, &begin));
+   vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+   vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                      push_size, push);
+   vkCmdDispatch(ctx->cmd, groups, 1, 1);
+   VK_OK(vkEndCommandBuffer(ctx->cmd));
+   const VkSubmitInfo submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &ctx->cmd,
+   };
+   VK_OK(vkQueueSubmit(ctx->queue, 1, &submit, VK_NULL_HANDLE));
+   VK_OK(vkQueueWaitIdle(ctx->queue));
+}
+
+/* An updatable structure's retained jobs and what they should be. */
+struct retained {
+   const struct tree *tree;
+   const struct hk_agx3_retained_state *state;
+   const struct hk_agx3_retained_job *records;
+   const uint32_t *level_counts; /* inner jobs of the first HK_AGX3_REFIT_LEVELS */
+   uint64_t gpu;
+   uint32_t *node; /* plan index by retained id */
+};
+
+static uint32_t
+retained_level(const struct hk_agx3_retained_job *record)
+{
+   return record->kind_count >> 8;
+}
+
+/* Keep the jobs of a plan as hk_agx3_refit_save_batch() does, in the room that
+ * hk_get_native_as_size() reserves without knowing the plan, and check them
+ * against the tree. */
+static void
+save_jobs(struct context *ctx, const struct tree *tree,
+          const struct plan_output *out, const struct hk_agx3_plan_args *plan,
+          struct retained *saved)
+{
+   const uint32_t leaves = tree->info.leaves, jobs = out->state->job_count;
+   const size_t reserved = HK_AGX3_RETAINED_BYTES((size_t)plan->node_bound, leaves);
+   const size_t bytes = HK_AGX3_RETAINED_BYTES((size_t)jobs, leaves);
+   uint64_t ids_gpu;
+   uint8_t *retained = alloc_arena(ctx, reserved, 8, &saved->gpu);
+   uint32_t *ids = alloc_arena(ctx, plan->node_bound * sizeof(*ids), 4, &ids_gpu);
+   memset(retained, 0x5a, reserved);
+
+   static const uint32_t phases[] = {
+      HK_AGX3_REFIT_SAVE, HK_AGX3_REFIT_NUMBER, HK_AGX3_REFIT_COUNT_LEVELS,
+      HK_AGX3_REFIT_LIST_LEVELS,
+   };
+   for (unsigned p = 0; p < ARRAY_SIZE(phases); ++p) {
+      const struct hk_agx3_refit_args args = {
+         .retained = saved->gpu, .intermediate_bvh = plan->intermediate_bvh,
+         .header = plan->header, .plan_nodes = plan->nodes, .plan_jobs = plan->jobs,
+         .plan_state = plan->state, .output_bvh = plan->output_bvh,
+         .root_offset = plan->root_offset, .leaf_bound = leaves,
+         .node_bound = plan->node_bound, .phase = phases[p],
+         .geometry_type = plan->geometry_type, .status = ids_gpu,
+      };
+      run_refit(ctx, ctx->refit, &args, sizeof(args),
+                DIV_ROUND_UP(plan->node_bound, HK_AGX3_REFIT_GROUP_SIZE));
+   }
+
+   const struct hk_agx3_retained_state *state = (void *)retained;
+   const struct hk_agx3_retained_job *records =
+      (void *)(retained + HK_AGX3_RETAINED_STATE_BYTES);
+   const uint32_t *table = (void *)(retained + HK_AGX3_RETAINED_LEVELS(jobs, leaves));
+   const uint32_t *list = table + HK_AGX3_RETAINED_LEVEL_BYTES / 4;
+   saved->tree = tree;
+   saved->state = state;
+   saved->records = records;
+   saved->level_counts = table;
+   saved->node = malloc(jobs * sizeof(*saved->node));
+   bool *placed = calloc(jobs, sizeof(*placed)), *listed = calloc(jobs, sizeof(*listed));
+   assert(saved->node && placed && listed);
+
+   /* Whatever the plan, its jobs fit the reservation. */
+   assert(jobs <= plan->node_bound && bytes <= reserved);
+   assert(out->state->saved_offsets == leaves && out->state->saved_positions == jobs - 1);
+   for (size_t i = bytes; i < reserved; ++i)
+      assert(retained[i] == 0x5a);
+
+   memset(saved->node, 0xff, jobs * sizeof(*saved->node));
+   for (uint32_t n = 0; n < plan->node_bound; ++n) {
+      const uint32_t job = out->nodes[n].job;
+      if (job == UINT32_MAX)
+         continue;
+      assert(job < jobs && ids[job] < jobs && saved->node[ids[job]] == UINT32_MAX);
+      saved->node[ids[job]] = n;
+   }
+
+   uint32_t inner_jobs = 0, deepest = 0, counts[HK_AGX3_REFIT_LEVELS] = {0};
+   for (uint32_t id = 0; id < jobs; ++id) {
+      const struct hk_agx3_retained_job *record = &records[id];
+      const bool inner = ((record->kind_count >> 4) & 15) == HK_AGX3_NODE_INNER;
+      const uint32_t n = saved->node[id], level = retained_level(record);
+      uint32_t parent = UINT32_MAX, above = 0, depth = 0;
+      for (uint32_t p = tree->parent[n]; p != UINT32_MAX; p = tree->parent[p]) {
+         ++depth;
+         if (out->nodes[p].job == UINT32_MAX)
+            continue;
+         if (!above++)
+            parent = ids[out->nodes[p].job];
+      }
+      assert(record->root_slot == out->jobs[out->nodes[n].job].root_slot);
+      assert(inner == (id >= state->leaf_jobs));
+      assert(record->parent == parent && record->position < jobs);
+      assert(!placed[record->position]);
+      placed[record->position] = true;
+      if (parent == UINT32_MAX) {
+         assert(id == state->root_job && record->position == jobs - 1);
+      } else {
+         const struct hk_agx3_retained_job *up = &records[parent];
+         assert(record->position - up->first < (up->kind_count & 15));
+         /* Updates encode deeper levels first. */
+         assert(!inner || level > retained_level(up));
+      }
+      assert(level == (inner ? above : 0));
+      if (!inner)
+         continue;
+      assert(reference_by_area(&tree->info) || level == depth / 3);
+      deepest = MAX2(deepest, level);
+      if (level < HK_AGX3_REFIT_LEVELS)
+         counts[level]++;
+      else
+         inner_jobs++;
+   }
+
+   uint32_t next = 0;
+   for (uint32_t level = 0; level < HK_AGX3_REFIT_LEVELS; ++level) {
+      assert(table[level] == counts[level]);
+      for (uint32_t i = 0; i < counts[level]; ++i) {
+         const uint32_t id = list[next++];
+         assert(id >= state->leaf_jobs && id < jobs && !listed[id]);
+         assert(retained_level(&records[id]) == level);
+         listed[id] = true;
+      }
+      inner_jobs += counts[level];
+   }
+   assert(state->job_count == jobs && state->end_slot == out->state->next_slot);
+   assert(state->inner_jobs == inner_jobs && state->leaf_jobs + inner_jobs == jobs);
+   assert(state->deepest_level == deepest);
+   free(placed);
+   free(listed);
+}
+
+/* Run an update from retained jobs, with the encoding of its leaf jobs left
+ * out: their bounds are those of the build. It encodes `levels` levels one by
+ * one and any deeper ones by propagation; or, with `top`, all of them in the
+ * one workgroup of a small update, which propagates past
+ * HK_AGX3_REFIT_LEVELS. Every inner job must get the bounds of its node. */
+static void
+run_update(struct context *ctx, const struct retained *saved,
+           const struct hk_agx3_plan_args *plan, uint32_t levels, bool top)
+{
+   const struct hk_agx3_retained_state *state = saved->state;
+   const uint32_t jobs = state->job_count;
+   uint64_t refit_gpu, counters_gpu, bounds_gpu, status_gpu, grids_gpu, metadata_gpu;
+   struct hk_agx3_refit_state *refit = alloc_arena(ctx, sizeof(*refit), 8, &refit_gpu);
+   uint32_t *counters = alloc_arena(ctx, jobs * sizeof(*counters), 4, &counters_gpu);
+   struct vk_aabb *bounds = alloc_arena(ctx, jobs * sizeof(*bounds), 8, &bounds_gpu);
+   uint32_t *status = alloc_arena(ctx, (jobs + 1) * sizeof(*status), 4, &status_gpu);
+   uint32_t (*grids)[HK_AGX3_REFIT_GRID_BYTES / 4] =
+      alloc_arena(ctx, HK_AGX3_REFIT_GRID_COUNT * sizeof(*grids), 8, &grids_gpu);
+   struct libagx_gen1_as_metadata *metadata =
+      alloc_arena(ctx, sizeof(*metadata), 8, &metadata_gpu);
+   *metadata = (struct libagx_gen1_as_metadata){
+      .native_base = saved->gpu, .leaf_bound = plan->leaf_bound,
+      .node_bound = plan->node_bound,
+   };
+   memset(counters, 0xa5, jobs * sizeof(*counters));
+   memset(bounds, 0xff, jobs * sizeof(*bounds)); /* NaN */
+   memset(status, 0xff, (jobs + 1) * sizeof(*status));
+   memset(grids, 0xa5, HK_AGX3_REFIT_GRID_COUNT * sizeof(*grids));
+
+   struct hk_agx3_refit_args args = {
+      .retained = saved->gpu, .metadata = metadata_gpu,
+      .header = plan->header, .refit = refit_gpu,
+      .counters = top ? 0 : counters_gpu, .bounds = bounds_gpu,
+      .output_bvh = plan->output_bvh, .root_offset = plan->root_offset,
+      .leaf_bound = plan->leaf_bound, .node_bound = plan->node_bound,
+      .phase = HK_AGX3_REFIT_PREPARE, .geometry_type = plan->geometry_type,
+      .status = status_gpu, .grids = top ? 0 : grids_gpu, .level = levels,
+   };
+   run_refit(ctx, ctx->refit, &args, sizeof(args), 1);
+   const bool deeper = state->deepest_level >= levels;
+   assert(refit->job_count == jobs && refit->retained == saved->gpu &&
+          refit->leaf_bound == plan->leaf_bound);
+   assert(refit->dispatch[0] ==
+          DIV_ROUND_UP(state->leaf_jobs, HK_AGX3_NODE_JOBS_PER_GROUP));
+   /* The launch geometries of every indirect pass: the command processor
+    * fetches all of them, so those that launch nothing are written too. */
+   for (uint32_t g = 0; !top && g < HK_AGX3_REFIT_GRID_COUNT; ++g) {
+      const uint32_t local_x = g == HK_AGX3_REFIT_GRID_ENCODE
+                                  ? HK_AGX3_REFIT_ENCODE_GROUP_SIZE
+                                  : HK_AGX3_REFIT_GROUP_SIZE;
+      uint32_t groups = 0;
+      if (g == HK_AGX3_REFIT_GRID_ENCODE)
+         groups = refit->dispatch[0];
+      else if (g == HK_AGX3_REFIT_GRID_PROPAGATE)
+         groups = deeper ? DIV_ROUND_UP(state->leaf_jobs, local_x) : 0;
+      else if (g - HK_AGX3_REFIT_GRID_LEVEL < levels)
+         groups = DIV_ROUND_UP(saved->level_counts[g - HK_AGX3_REFIT_GRID_LEVEL],
+                               local_x / 8);
+      const uint32_t want[] = {groups * local_x, 1, 1, local_x, 1, 1};
+      static_assert(sizeof(want) == sizeof(*grids), "Six words a geometry");
+      assert(memcmp(grids[g], want, sizeof(want)) == 0);
+   }
+
+   for (uint32_t id = 0; id < state->leaf_jobs; ++id)
+      bounds[saved->records[id].position] = *node_bounds(saved->tree, saved->node[id]);
+
+   if (top) {
+      const struct hk_agx3_refit_top_args top_args = {
+         .refit = refit_gpu, .counters = counters_gpu, .bounds = bounds_gpu,
+         .output_bvh = plan->output_bvh, .status = status_gpu,
+         .envelope_status = status_gpu + jobs * sizeof(*status),
+         .header = plan->header, .leaf_bound = plan->leaf_bound,
+         .node_bound = plan->node_bound, .resource_id = plan->resource_id,
+         .geometry_type = plan->geometry_type, .build_flags = plan->build_flags,
+         .top_levels = levels,
+      };
+      run_refit(ctx, ctx->refit_top, &top_args, sizeof(top_args), 1);
+      assert(status[jobs] == HK_AGX3_LEAF_SUCCESS);
+   } else {
+      if (deeper) {
+         args.phase = HK_AGX3_REFIT_PROPAGATE;
+         run_refit(ctx, ctx->refit_propagate, &args, sizeof(args),
+                   grids[HK_AGX3_REFIT_GRID_PROPAGATE][0] / HK_AGX3_REFIT_GROUP_SIZE);
+      }
+      /* Propagation stops at the levels that follow one by one. */
+      for (uint32_t id = state->leaf_jobs; id < jobs; ++id)
+         assert((status[id] == HK_AGX3_LEAF_SUCCESS) ==
+                (retained_level(&saved->records[id]) >= levels));
+      args.phase = HK_AGX3_REFIT_INNER;
+      for (args.level = levels; args.level-- > 0;) {
+         const uint32_t groups = grids[HK_AGX3_REFIT_GRID_LEVEL + args.level][0] /
+                                 HK_AGX3_REFIT_GROUP_SIZE;
+         if (groups)
+            run_refit(ctx, ctx->refit_inner, &args, sizeof(args), groups);
+      }
+   }
+
+   for (uint32_t id = 0; id < jobs; ++id) {
+      const struct vk_aabb *got = &bounds[saved->records[id].position];
+      const struct vk_aabb *want = node_bounds(saved->tree, saved->node[id]);
+      assert(id < state->leaf_jobs || status[id] == HK_AGX3_LEAF_SUCCESS);
+      assert(got->min.x == want->min.x && got->min.y == want->min.y &&
+             got->min.z == want->min.z && got->max.x == want->max.x &&
+             got->max.y == want->max.y && got->max.z == want->max.z);
+   }
+}
+
+struct update_coverage {
+   uint32_t deepest;       /* level of a plan by area */
+   bool uneven;            /* a job of one not at a whole level of three */
+   bool top_past_levels;   /* one propagated in a small update's workgroup */
+};
+
+/* Refit nodes take eight lanes of a subgroup. Lavapipe has only four where
+ * vectors are 128 bits wide, as on ARM64. */
+static bool
+can_update(const struct context *ctx)
+{
+   return ctx->subgroup_size >= 8 && ctx->subgroup_size <= 32;
+}
+
+/* Retain an updatable plan and, if the device can, update from it both ways. */
+static void
+check_updates(struct context *ctx, const struct tree *tree,
+              const struct plan_output *out, const struct hk_agx3_plan_args *plan,
+              struct update_coverage *coverage)
+{
+   const size_t used = ctx->used;
+   struct retained saved;
+   save_jobs(ctx, tree, out, plan, &saved);
+   const uint32_t deepest = saved.state->deepest_level;
+
+   if (can_update(ctx)) {
+      /* hk_agx3_refit_levels() */
+      const int bits = util_logbase2_ceil(tree->info.leaves);
+      run_update(ctx, &saved, plan, CLAMP(bits - 6, 4, (int)HK_AGX3_REFIT_LEVELS), false);
+      run_update(ctx, &saved, plan, HK_AGX3_REFIT_LEVELS, false);
+      /* The first subgroup loads the counts of the levels, one per lane. */
+      if (MIN2(deepest, HK_AGX3_REFIT_LEVELS - 1) < ctx->subgroup_size) {
+         run_update(ctx, &saved, plan, HK_AGX3_REFIT_LEVELS, true);
+         coverage->top_past_levels |= deepest >= HK_AGX3_REFIT_LEVELS;
+      }
+   }
+
+   if (reference_by_area(&tree->info)) {
+      coverage->deepest = MAX2(coverage->deepest, deepest);
+      for (uint32_t id = saved.state->leaf_jobs; id < saved.state->job_count; ++id) {
+         uint32_t depth = 0;
+         for (uint32_t p = tree->parent[saved.node[id]]; p != UINT32_MAX; p = tree->parent[p])
+            ++depth;
+         coverage->uneven |= depth != 3 * retained_level(&saved.records[id]);
+      }
+   }
+   free(saved.node);
+   ctx->used = used;
+}
+
+/* Plan several builds as hk_cmd_build_agx3_batch_from_ir() batches them. */
+static void
+run_plan_batched(struct context *ctx, bool pairs,
+                 const struct hk_agx3_plan_args *args, uint32_t count)
+{
+   struct hk_agx3_plan_batch_args push = {.count = count};
+   uint32_t *ends[ARRAY_SIZE(plan_phases)], groups[ARRAY_SIZE(plan_phases)] = {0};
+   uint64_t ends_gpu[ARRAY_SIZE(plan_phases)];
+   memcpy(alloc_arena(ctx, count * sizeof(*args), 8, &push.tasks), args,
+          count * sizeof(*args));
+   for (unsigned p = 0; p < ARRAY_SIZE(plan_phases); ++p) {
+      ends[p] = alloc_arena(ctx, count * sizeof(uint32_t), 4, &ends_gpu[p]);
+      for (uint32_t i = 0; i < count; ++i) {
+         groups[p] += (phase_threads(&args[i], plan_phases[p]) + 63u) / 64u;
+         ends[p][i] = groups[p];
+      }
+   }
+
+   VK_OK(vkResetCommandBuffer(ctx->cmd, 0));
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
+   const VkMemoryBarrier barrier = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+      .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+      .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+   };
+   VK_OK(vkBeginCommandBuffer(ctx->cmd, &begin));
+   for (unsigned p = 0; p < ARRAY_SIZE(plan_phases); ++p) {
+      if (!groups[p])
+         continue;
+      vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                        plan_phases[p] == HK_AGX3_PLAN_COLLAPSE
+                           ? ctx->plan_collapse_batched
+                           : pairs ? ctx->plan_pairs_batched : ctx->plan_batched);
+      push.phase = plan_phases[p];
+      push.group_ends = ends_gpu[p];
+      vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                         sizeof(push), &push);
+      vkCmdDispatch(ctx->cmd, groups[p], 1, 1);
+      vkCmdPipelineBarrier(ctx->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier,
+                           0, NULL, 0, NULL);
+   }
+   VK_OK(vkEndCommandBuffer(ctx->cmd));
+   const VkSubmitInfo submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &ctx->cmd,
+   };
+   VK_OK(vkQueueSubmit(ctx->queue, 1, &submit, VK_NULL_HANDLE));
+   VK_OK(vkQueueWaitIdle(ctx->queue));
+}
+
+/* The fused planner checks the reference on small trees; the reference then
+ * checks the multi-phase planner on trees the fused one cannot hold. */
+static void
+test_reference(struct context *ctx)
+{
+   static const VkGeometryTypeKHR types[] = {
+      VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      VK_GEOMETRY_TYPE_INSTANCES_KHR,
+      VK_GEOMETRY_TYPE_AABBS_KHR,
+   };
+   static const uint32_t sizes[] = {2, 9, 47, 300, 385, 1500, 4096};
+   struct tree_case cases[ARRAY_SIZE(sizes) * 3 * 4 * 4 + 12];
+   uint32_t n = 0;
+   for (unsigned s = 0; s < ARRAY_SIZE(sizes); ++s) {
+      for (unsigned shape = SHAPE_BALANCED; shape <= SHAPE_CHAIN; ++shape) {
+         for (unsigned kind = 0; kind < 4; ++kind) {
+            const struct tree_case base = {
+               .leaves = shape == SHAPE_CHAIN ? MIN2(sizes[s], 700) : sizes[s],
+               .shape = shape,
+               .allow_update = kind & 1,
+               .fast_build = kind & 2,
+            };
+            /* Triangles alone, in pairs, and in pairs of mixed opacity; then
+             * instances or boxes. */
+            for (unsigned k = 0; k < 4; ++k) {
+               struct tree_case c = base;
+               c.geometry_type = types[k < 3 ? 0 : 1 + (s + kind) % 2];
+               c.pairs = k == 1 || k == 2;
+               c.mixed_opacity = k == 2 || (k == 0 && s % 2);
+               cases[n++] = c;
+            }
+         }
+      }
+   }
+   for (unsigned k = 0; k < 12; ++k) {
+      cases[n++] = (struct tree_case){
+         .leaves = k % 4 < 2 ? 300 : 1500,
+         .shape = k % 3,
+         .bounds = k % 2 ? BOUNDS_POINT : BOUNDS_UNDEFINED,
+         .geometry_type = types[k < 6 ? 0 : 1],
+         .pairs = k < 3,
+      };
+   }
+   assert(n <= ARRAY_SIZE(cases));
+
+   struct tree tree;
+   struct plan_output out;
+   struct hk_agx3_plan_args args;
+   struct update_coverage coverage = {0};
+   for (uint32_t i = 0; i < n; ++i) {
+      /* Updatable builds do not pair triangles. */
+      const bool updates = cases[i].allow_update && !cases[i].pairs;
+      ctx->used = 0;
+      make_tree(ctx, &tree, &cases[i], &out, &args);
+      if (args.node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES) {
+         run_plan(ctx, true, cases[i].pairs, &args);
+         check_plan(&tree, &out, args.node_bound, cases[i].allow_update);
+         if (updates)
+            check_updates(ctx, &tree, &out, &args, &coverage);
+         memset(out.nodes, 0xcc, args.node_bound * sizeof(*out.nodes));
+         memset(out.jobs, 0xdd, args.node_bound * sizeof(*out.jobs));
+         memset(out.output_bvh, 0xee, out.output_bvh_bytes);
+      }
+      run_plan(ctx, false, cases[i].pairs, &args);
+      check_plan(&tree, &out, args.node_bound, true);
+      if (updates)
+         check_updates(ctx, &tree, &out, &args, &coverage);
+      free_tree(&tree);
+   }
+   /* Plans by area had jobs that are not whole levels of three apart, and more
+    * levels than an update encodes one by one. */
+   assert(coverage.uneven && coverage.deepest > 64 + HK_AGX3_REFIT_LEVELS);
+   printf("Retained the jobs of plans by area of up to %u levels\n",
+          coverage.deepest + 1);
+   if (!can_update(ctx))
+      printf("Skipped the updates from retained jobs: they need subgroups of 8 to "
+             "32, not %u\n", ctx->subgroup_size);
+   else if (!coverage.top_past_levels)
+      printf("Skipped updates of more than %u levels in one workgroup: they need "
+             "subgroups of 16, not %u\n", HK_AGX3_REFIT_LEVELS, ctx->subgroup_size);
+
+   /* The same trees again, batched by plan program. */
+   for (unsigned pairs = 0; pairs < 2; ++pairs) {
+      for (uint32_t i = 0; i < n;) {
+         struct tree trees[8];
+         struct plan_output outs[8];
+         struct hk_agx3_plan_args batch[8];
+         uint32_t count = 0;
+         ctx->used = 0;
+         for (; i < n && count < ARRAY_SIZE(trees); ++i) {
+            if (cases[i].pairs == (bool)pairs) {
+               make_tree(ctx, &trees[count], &cases[i], &outs[count], &batch[count]);
+               count++;
+            }
+         }
+         if (!count)
+            continue;
+         run_plan_batched(ctx, pairs, batch, count);
+         for (uint32_t t = 0; t < count; ++t) {
+            check_plan(&trees[t], &outs[t], batch[t].node_bound, true);
+            free_tree(&trees[t]);
+         }
+      }
+   }
+}
+
+/* The terms and their order are those of the planners' half_area(): an infinite
+ * extent times none is undefined. */
+static float
+half_area(const struct tree *tree, uint32_t index)
+{
+   const struct vk_aabb *box = node_bounds(tree, index);
+   const float x = box->max.x - box->min.x, y = box->max.y - box->min.y,
+               z = box->max.z - box->min.z;
+   return x * (y + z) + y * z;
+}
+
+static bool
+same_cost(float a, float b)
+{
+   return a == b || (isnan(a) && isnan(b));
+}
+
+struct budget_coverage {
+   uint32_t solved;
+   uint32_t even;      /* the even split, although others cost the same */
+   uint32_t uneven;    /* the first of several others that cost the same */
+   uint32_t undefined; /* the even split at an undefined cost */
+};
+
+/* The records of the solved nodes hold for each budget the cost, the levels and
+ * the budgets of the children, exactly: of splits that cost the same, the even
+ * one, else the one with the least for the child of the greater index. */
+static void
+check_forests(const struct tree *tree, const struct plan_output *out,
+              struct budget_coverage *coverage)
+{
+   const uint32_t leaves = tree->info.leaves, nodes = leaves + tree->internal_count;
+   const bool split = tree->info.geometry_type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+   const struct hk_agx3_plan_forest *records =
+      (const struct hk_agx3_plan_forest *)out->jobs;
+   float (*cost)[9] = calloc(nodes, sizeof(*cost)); /* by budget */
+   uint32_t (*levels)[9] = calloc(nodes, sizeof(*levels));
+   assert(cost && levels);
+   for (uint32_t n = 0; n < nodes; ++n) {
+      uint32_t list[8], count;
+      const bool cluster = reference_cluster(tree, n, list, &count);
+      const float area = half_area(tree, n);
+      if (n < leaves || (cluster && !split)) {
+         for (unsigned i = 1; i <= 8; ++i) {
+            cost[n][i] = area;
+            levels[n][i] = 1;
+         }
+         continue;
+      }
+      const uint32_t *child = tree->child[n - leaves];
+      const uint32_t a = MAX2(child[0], child[1]), b = MIN2(child[0], child[1]);
+      float best[9];
+      uint32_t share[9], height[9];
+      for (unsigned i = 2; i <= 8; ++i) {
+         const uint32_t even = i / 2;
+         uint32_t equal = 0;
+         share[i] = even;
+         best[i] = cost[a][even] + cost[b][i - even];
+         for (unsigned j = 1; j < i; ++j) {
+            const float c = cost[a][j] + cost[b][i - j];
+            if (c < best[i]) {
+               best[i] = c;
+               share[i] = j;
+            }
+         }
+         for (unsigned j = 1; j < i; ++j)
+            equal += cost[a][j] + cost[b][i - j] == best[i];
+         height[i] = MAX2(levels[a][share[i]], levels[b][i - share[i]]);
+         coverage->undefined += isnan(best[i]);
+         coverage->even += share[i] == even && equal > 1;
+         coverage->uneven += share[i] != even && equal > 1;
+      }
+
+      uint32_t first = cluster ? 0 : share[8], second = cluster ? 0 : 8 - share[8];
+      uint32_t first_budgets = first, second_budgets = second;
+      bool native = true;
+      cost[n][1] = area + (cluster ? 0.0f : best[8]);
+      levels[n][1] = cluster ? 1 : height[8] + 1;
+      for (unsigned i = 2; i <= 8; ++i) {
+         cost[n][i] = cost[n][i - 1];
+         levels[n][i] = levels[n][i - 1];
+         if (cluster ? best[i] < cost[n][i] : best[i] <= cost[n][i]) {
+            cost[n][i] = best[i];
+            levels[n][i] = height[i];
+            first = share[i];
+            second = i - share[i];
+            native = false;
+         }
+         first_budgets |= first << (4 * i - 4);
+         second_budgets |= second << (4 * i - 4);
+      }
+
+      /* The flags are the planners' own: a cluster, native at a budget of 8. */
+      const struct hk_agx3_plan_forest *got = &records[n];
+      const uint32_t parent = MIN2(tree->parent[n], 0x3ffffffu);
+      assert(got->first == (a | (cluster ? 1u << 31 : 0)));
+      assert(got->parent == (parent | (native ? 1u << 31 : 0)));
+      assert(got->first_budgets == first_budgets);
+      assert(got->second_budgets == second_budgets);
+      for (unsigned i = 1; i <= 8; ++i) {
+         assert(same_cost(got->cost[i - 1], cost[n][i]));
+         assert(((got->height[(i - 1) / 2] >> ((i - 1) % 2 * 16)) & 0xffff) ==
+                levels[n][i]);
+      }
+      coverage->solved++;
+      if (n == nodes - 1)
+         assert(out->state->depth == levels[n][1]);
+   }
+   free(cost);
+   free(levels);
+}
+
+/* Both families solve the budgets of every node alike, in any order of arrival,
+ * ties and undefined costs included. */
+static void
+test_forests(struct context *ctx)
+{
+   static const VkGeometryTypeKHR types[] = {
+      VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+      VK_GEOMETRY_TYPE_INSTANCES_KHR,
+      VK_GEOMETRY_TYPE_AABBS_KHR,
+   };
+   static const uint32_t sizes[] = {2, 9, 47, 300, 700};
+   struct budget_coverage coverage = {0};
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes) * 3 * 3 * 2 * 2; ++i) {
+      const unsigned type = i / 4 % 3;
+      const struct tree_case info = {
+         .leaves = sizes[i / 36],
+         .shape = i / 12 % 3,
+         .geometry_type = types[type],
+         .bounds = i & 1 ? BOUNDS_GRID_UNDEFINED : BOUNDS_GRID,
+         .pairs = type == 0 && (i & 2),
+         .mixed_opacity = type == 0 && (i & 1),
+      };
+      for (unsigned family = 0; family < 2; ++family) {
+         struct tree tree;
+         struct plan_output out;
+         struct hk_agx3_plan_args args;
+         ctx->used = 0;
+         make_tree(ctx, &tree, &info, &out, &args);
+         begin_commands(ctx);
+         if (family) {
+            cmd_plan_phases(ctx, info.pairs ? ctx->m5_plan_pairs : ctx->m5_plan,
+                            ctx->m5_plan_collapse, &args, 3);
+         } else {
+            cmd_plan_phases(ctx, info.pairs ? ctx->plan_pairs : ctx->plan,
+                            ctx->plan_collapse, &args, 3);
+         }
+         submit_commands(ctx);
+         check_forests(&tree, &out, &coverage);
+         free_tree(&tree);
+      }
+   }
+   assert(coverage.even && coverage.uneven && coverage.undefined);
+   printf("Checked the budgets of %u nodes: %u even and %u other splits of equal "
+          "cost, %u of undefined cost\n", coverage.solved, coverage.even,
+          coverage.uneven, coverage.undefined);
+}
+
+/* Above 384 instances the multi-phase planner clears the pointer table in its
+ * last phase. Node encoding follows without another pass over the table, so
+ * every entry has to be clear by then: the memory starts out filled. */
+static void
+test_unfused_instance_pointers(struct context *ctx)
+{
+   static const uint32_t sizes[] = {385, 1000, 4096};
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
+      for (unsigned fault = 0; fault < 2; ++fault) {
+         ctx->used = 0;
+         struct tree tree;
+         struct hk_agx3_plan_args args;
+         struct plan_output out;
+         make_tree(ctx, &tree, &(struct tree_case){.leaves = sizes[i],
+                      .geometry_type = VK_GEOMETRY_TYPE_INSTANCES_KHR,
+                      .shape = SHAPE_RANDOM}, &out, &args);
+         assert(args.node_bound > HK_AGX3_PLAN_FUSED_MAX_NODES);
+         assert(phase_threads(&args, 4) == sizes[i]);
+         if (fault) {
+            struct vk_ir_box_node *box =
+               (struct vk_ir_box_node *)(tree.ir + args.root_offset);
+            box[tree.internal_count - 1].children[0] += 16;
+         }
+         run_plan(ctx, false, false, &args);
+         assert(!out.state->error == !fault);
+         check_output_bvh(&out, sizes[i], VK_GEOMETRY_TYPE_INSTANCES_KHR);
+         free_tree(&tree);
+      }
+   }
 }
 
 static void
@@ -790,6 +2117,273 @@ test_negative_controls(struct context *ctx)
       run_plan(ctx, true, false, &args);
       assert((out.state->error & HK_AGX3_PLAN_CYCLE) != 0);
       assert(out.state->job_count == 0);
+      for (unsigned pairs = 0; pairs < 2; ++pairs) {
+         run_plan(ctx, false, pairs, &args);
+         assert(out.state->error != 0);
+         assert(out.state->job_count == 0 && out.dispatch[0] == 0);
+      }
+   }
+
+   /* 4. The multi-phase planner rejects malformed trees: a reference out of
+    * range, a misaligned one, one of another type, a child with two parents,
+    * an internal node with one internal child, one outside the tree, and a
+    * cycle outside the tree. */
+   for (unsigned fault = 0; fault < 7; ++fault) {
+      for (unsigned variant = 0; variant < 6; ++variant) {
+         const bool pairs = variant & 1;
+         ctx->used = 0;
+         const uint32_t leaves = 400;
+         struct tree tree;
+         struct hk_agx3_plan_args args;
+         struct plan_output out;
+         make_tree(ctx, &tree, &(struct tree_case){.leaves = leaves,
+                      .geometry_type = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+                      .shape = SHAPE_BALANCED, .pairs = pairs,
+                      .allow_update = variant >> 1,
+                      .fast_build = variant >> 1 == 2}, &out, &args);
+         struct vk_ir_box_node *box =
+            (struct vk_ir_box_node *)(tree.ir + args.root_offset);
+         struct vk_ir_box_node *root = &box[tree.internal_count - 1];
+         uint32_t expected = HK_AGX3_PLAN_INDEX;
+         switch (fault) {
+         case 0:
+            root->children[1] = pack_ir_id(
+               args.root_offset + (uint32_t)sizeof(*box) * tree.internal_count,
+               vk_ir_node_internal);
+            break;
+         case 1:
+            root->children[0] += 16;
+            break;
+         case 2:
+            root->children[0] = pack_ir_id(0, vk_ir_node_instance);
+            break;
+         case 3:
+            root->children[0] = root->children[1];
+            expected = HK_AGX3_PLAN_SHAPE;
+            break;
+         case 4:
+            /* An internal node with one child that is not a leaf. */
+            root->children[0] = VK_BVH_INVALID_NODE;
+            break;
+         case 5:
+         case 6: {
+            uint32_t orphan = 0, records[8], count;
+            while (reference_cluster(&tree, leaves + orphan, records, &count) ||
+                   !reference_cluster(&tree, tree.child[orphan][0], records, &count) ||
+                   !reference_cluster(&tree, tree.child[orphan][1], records, &count))
+               ++orphan;
+            uint32_t parent = orphan + 1;
+            while (tree.child[parent][0] != leaves + orphan &&
+                   tree.child[parent][1] != leaves + orphan)
+               ++parent;
+            uint32_t *link =
+               &box[parent].children[tree.child[parent][1] == leaves + orphan];
+            /* A node over two leaves gives one up to the orphan's parent, and
+             * takes the orphan for it (a cycle) or nothing. */
+            uint32_t node = orphan;
+            while (tree.child[node][0] >= leaves || tree.child[node][1] >= leaves)
+               node = tree.child[node][tree.child[node][0] < leaves] - leaves;
+            const uint32_t leaf = box[node].children[0];
+            if (fault == 6)
+               expected = HK_AGX3_PLAN_CYCLE;
+            box[node].children[0] = fault == 6 ? *link : VK_BVH_INVALID_NODE;
+            *link = leaf;
+            break;
+         }
+         }
+         run_plan(ctx, false, pairs, &args);
+         assert((out.state->error & expected) != 0);
+         assert(out.state->job_count == 0 && out.dispatch[0] == 0);
+         free_tree(&tree);
+      }
+   }
+}
+
+static void
+run_single(struct context *ctx, VkPipeline pipeline, const void *push,
+           uint32_t push_size)
+{
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+   };
+   VK_OK(vkBeginCommandBuffer(ctx->cmd, &begin));
+   vkCmdBindPipeline(ctx->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+   vkCmdPushConstants(ctx->cmd, ctx->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                      push_size, push);
+   vkCmdDispatch(ctx->cmd, 1, 1, 1);
+   VK_OK(vkEndCommandBuffer(ctx->cmd));
+   const VkSubmitInfo submit = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &ctx->cmd,
+   };
+   VK_OK(vkQueueSubmit(ctx->queue, 1, &submit, VK_NULL_HANDLE));
+   VK_OK(vkQueueWaitIdle(ctx->queue));
+}
+
+/* The envelope that a build writes around its nodes, and the one that a refit
+ * of the same structure writes in its single top pass. `inverse` holds the
+ * bits of one over the area sum of the bounds, or 0 for bounds that both give
+ * a header that is never hit. */
+static void
+check_envelope(struct context *ctx, VkGeometryTypeKHR type, struct vk_aabb box,
+               uint32_t inverse)
+{
+   enum { END_SLOT = 9, LEAVES = 5, PRIMITIVES = 4, JOBS = 1, DEPTH = 1 };
+   const bool instances = type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
+   const uint32_t tail = END_SLOT * 64;
+   const uint32_t pointers = instances ? tail + LEAVES * 64 : tail;
+   const uint32_t descriptor = instances ? pointers + LEAVES * 16 : tail;
+   const uint32_t bytes = descriptor + 184 + 64;
+   const uint32_t want_status = inverse             ? HK_AGX3_LEAF_SUCCESS
+                                : isfinite(box.min.x) ? HK_AGX3_LEAF_RANGE
+                                                      : HK_AGX3_LEAF_NONFINITE;
+
+   ctx->used = 0;
+   uint64_t image_gpu, node_gpu, box_gpu, job_gpu, status_gpu, state_gpu, refit_gpu;
+   uint64_t header_gpu;
+   uint32_t *image = alloc_arena(ctx, bytes, 1024, &image_gpu);
+   struct vk_ir_node *node = alloc_arena(ctx, sizeof(*node), 64, &node_gpu);
+   struct vk_aabb *bounds = alloc_arena(ctx, sizeof(*bounds), 64, &box_gpu);
+   struct hk_agx3_envelope_job *job = alloc_arena(ctx, sizeof(*job), 64, &job_gpu);
+   uint32_t *status = alloc_arena(ctx, 4, 64, &status_gpu);
+   struct hk_agx3_retained_state *state =
+      alloc_arena(ctx, HK_AGX3_RETAINED_BYTES(JOBS, LEAVES), 64, &state_gpu);
+   struct hk_agx3_refit_state *refit = alloc_arena(ctx, sizeof(*refit), 64, &refit_gpu);
+   struct vk_ir_header *header = alloc_arena(ctx, sizeof(*header), 64, &header_gpu);
+   uint32_t built[512];
+   assert(bytes <= sizeof(built));
+
+   node->aabb = *bounds = box;
+   *job = (struct hk_agx3_envelope_job){
+      .bounds = node_gpu, .output_bvh = image_gpu, .end_slot = END_SLOT,
+      .primitive_count = PRIMITIVES, .node_count = JOBS, .depth = DEPTH,
+      .resource_id = 9, .geometry_type = type, .leaf_bound = LEAVES,
+   };
+   memset(state, 0, HK_AGX3_RETAINED_BYTES(JOBS, LEAVES));
+   *state = (struct hk_agx3_retained_state){
+      .job_count = JOBS, .end_slot = END_SLOT, .depth = DEPTH,
+      .active_leaves = PRIMITIVES, .leaf_jobs = JOBS,
+   };
+   *refit = (struct hk_agx3_refit_state){
+      .job_count = JOBS, .retained = state_gpu, .end_slot = END_SLOT,
+   };
+
+   /* An update that generates no leaves does not count them in its header. The
+    * pass ignores the count, but the driver always passes a header, and
+    * Lavapipe loads the count even so. */
+   memset(header, 0, sizeof(*header));
+
+   const struct hk_agx3_envelope_args build_args = {
+      .jobs = job_gpu, .status = status_gpu, .job_count = 1,
+      /* The header byte of a structure that can be updated, and no instance
+       * pointers to clear: what a refit writes. */
+      .reserved = 2, .refit = 1,
+   };
+   const struct hk_agx3_refit_top_args refit_args = {
+      .refit = refit_gpu, .bounds = box_gpu, .output_bvh = image_gpu,
+      .envelope_status = status_gpu, .header = header_gpu, .leaf_bound = LEAVES,
+      .resource_id = 9, .geometry_type = type,
+      .flags = HK_AGX3_REFIT_TOP_NO_LEAVES,
+   };
+   for (unsigned pass = 0; pass < 2; ++pass) {
+      memset(image, 0xee, bytes);
+      *status = UINT32_MAX;
+      if (pass == 0)
+         run_single(ctx, ctx->envelope, &build_args, sizeof(build_args));
+      else
+         run_single(ctx, ctx->refit_top, &refit_args, sizeof(refit_args));
+      if (*status != want_status)
+         fprintf(stderr, "%s envelope of (%g %g %g)-(%g %g %g): status %u, not %u\n",
+                 pass ? "refit" : "build", box.min.x, box.min.y, box.min.z,
+                 box.max.x, box.max.y, box.max.z, *status, want_status);
+      assert(*status == want_status);
+      if (pass == 0)
+         memcpy(built, image, bytes);
+      assert(memcmp(built, image, bytes) == 0);
+   }
+
+   if (!inverse) {
+      /* NaN bounds and no readiness, but the size and offsets of the image. The
+       * descriptor counts no primitives, and the rest of it is not written. */
+      const uint32_t nan = 0x7fc00000;
+      const uint32_t want_header[32] = {
+         instances ? 0x8200f032 : 0x2200f032, 0x08000000, descriptor + 184, 0,
+         nan, nan, nan, nan, nan, nan, tail, 0, descriptor, 0, descriptor, 0,
+         pointers, 0, tail, 0, image_gpu, image_gpu >> 32, tail, 0, 0, 0, 0, 0,
+         9, 0, instances ? 0x41d00000 : 0, 0x01000000,
+      };
+      uint32_t want[ARRAY_SIZE(built)];
+      memset(want, 0xee, sizeof(want));
+      memcpy(&want[64 / 4], want_header, sizeof(want_header));
+      want[descriptor / 4] = 0;
+      for (uint32_t i = 0; i < bytes / 4; ++i) {
+         if (image[i] != want[i])
+            fprintf(stderr, "refused envelope word %u: %08x, not %08x\n", i,
+                    image[i], want[i]);
+         assert(image[i] == want[i]);
+      }
+      return;
+   }
+   /* The header is at byte 64, its bounds at byte 16 of it. */
+   struct vk_aabb bound;
+   memcpy(&bound, &image[(64 + 16) / 4], sizeof(bound));
+   if (box.min.x == box.max.x) { /* a flat axis is padded */
+      assert(isfinite(bound.min.x) && isfinite(bound.max.x));
+      assert(bound.min.x < bound.max.x);
+      assert(bound.min.x <= box.min.x && bound.max.x >= box.max.x);
+      bound.min.x = bound.max.x = box.min.x;
+   }
+   assert(memcmp(&bound, &box, sizeof(box)) == 0);
+   if (image[descriptor / 4 + 27] != inverse)
+      fprintf(stderr, "envelope of (%g ..)-(%g ..): inverse area %08x, not %08x\n",
+              box.min.x, box.max.x, image[descriptor / 4 + 27], inverse);
+   assert(image[descriptor / 4 + 27] == inverse);
+}
+
+static struct vk_aabb
+cube(float half)
+{
+   return (struct vk_aabb){{-half, -half, -half}, {half, half, half}};
+}
+
+/* Bounds that fit the nodes build, also where their area sum leaves the range
+ * of float32: the sum is clamped to the closest normal value. */
+static void
+test_envelope(struct context *ctx, VkGeometryTypeKHR type)
+{
+   const uint32_t largest = 0x00200000; /* 1 / FLT_MAX */
+   const uint32_t smallest = 0x7e800000; /* 1 / FLT_MIN */
+   const struct vk_aabb flat = {{0, -1e20f, -1e20f}, {0, 1e20f, 1e20f}};
+   /* The last 256 floats up to FLT_MAX leave no room to pad a plane upwards. It
+    * is padded downwards instead, to the same thickness as the planes before it,
+    * 2^112. From -0x1.fe0002p127 down, no node origin is as low as the plane. */
+   static const struct {
+      float x;
+      uint32_t inverse;
+   } planes[] = {
+      {0x1.fffcp127f, 0x06800000}, {0x1.fffdfep127f, 0x06800000},
+      {0x1.fffep127f, 0x06800000}, {FLT_MAX, 0x06800000},
+      {-0x1.fep127f, 0x06808081}, {-0x1.fe0002p127f, 0}, {-0x1.fffep127f, 0},
+      {-FLT_MAX, 0}, {INFINITY, 0}, {-INFINITY, 0}, {NAN, 0},
+   };
+
+   check_envelope(ctx, type, (struct vk_aabb){{-1, 2, 3}, {1, 4, 5}}, 0x3daaaaab);
+   check_envelope(ctx, type, cube(1e18f), 0x01e2dadd);
+   check_envelope(ctx, type, cube(5e18f), 0x00244bfa);
+   check_envelope(ctx, type, cube(1e19f), largest);
+   check_envelope(ctx, type, cube(1e20f), largest);
+   check_envelope(ctx, type, cube(1e38f), largest);
+   check_envelope(ctx, type, flat, largest);
+   check_envelope(ctx, type, cube(1e-20f), smallest);
+   check_envelope(ctx, type, cube(1e-30f), smallest);
+   check_envelope(ctx, type, cube(FLT_MAX / 2), 0); /* from its rounded origin */
+   check_envelope(ctx, type, cube(FLT_MAX), 0);
+   for (unsigned i = 0; i < ARRAY_SIZE(planes); ++i) {
+      const float x = planes[i].x;
+      check_envelope(ctx, type, (struct vk_aabb){{x, -1, -1}, {x, 1, 1}},
+                     planes[i].inverse);
    }
 }
 
@@ -818,9 +2412,14 @@ main(void)
              false);
    test_case(&ctx, 384, VK_GEOMETRY_TYPE_INSTANCES_KHR, false, true, false,
              false);
+   test_reference(&ctx);
+   test_forests(&ctx);
+   test_unfused_instance_pointers(&ctx);
    test_negative_controls(&ctx);
+   test_envelope(&ctx, VK_GEOMETRY_TYPE_TRIANGLES_KHR);
+   test_envelope(&ctx, VK_GEOMETRY_TYPE_INSTANCES_KHR);
 
-   printf("hk_gen1_plan_fused: all fused-vs-unfused parity and error checks passed\n");
+   printf("hk_gen1_plan_fused: all fused-vs-unfused parity, reference, error and envelope checks passed\n");
    fini(&ctx);
    return 0;
 }

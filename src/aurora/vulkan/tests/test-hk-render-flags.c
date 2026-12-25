@@ -7,6 +7,10 @@
  *   (not agx_chip_g17_m5) and covers both m5_shader_writes_memory and HK_SYNC_GFX_MEM.
  * - DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS requires a complete, untruncated
  *   fragment attachment set (fragment_attachments.complete && count <= max_attachments).
+ * - DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES requires
+ *   DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES. It doesn't depend on
+ *   DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES, but a render with layers that has the
+ *   first gets the second as well.
  */
 #undef NDEBUG
 #include <assert.h>
@@ -80,18 +84,18 @@ test_chip_flags(enum agx_chip chip)
    init_dev(chip, both_feats, 16);
 
    init_whole_render_cs(&cs, 1, true);
-   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
    assert(!(cmd.flags & DRM_ASAHI_RENDER_SHADER_WRITES));
    assert(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS);
 
    init_whole_render_cs(&cs, 1, true);
    cs.m5_shader_writes_memory = true;
-   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
    assert(cmd.flags & DRM_ASAHI_RENDER_SHADER_WRITES);
 
    init_whole_render_cs(&cs, 1, true);
    cs.sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
-   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
    assert(cmd.flags & DRM_ASAHI_RENDER_SHADER_WRITES);
 
    /* 2. Feature absent: never emit DRM_ASAHI_RENDER_SHADER_WRITES. */
@@ -99,7 +103,7 @@ test_chip_flags(enum agx_chip chip)
    init_whole_render_cs(&cs, 1, true);
    cs.m5_shader_writes_memory = true;
    cs.sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
-   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
    assert(!(cmd.flags & DRM_ASAHI_RENDER_SHADER_WRITES));
 
    /* 3. DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS requires fragment_attachments.complete
@@ -108,24 +112,69 @@ test_chip_flags(enum agx_chip chip)
 
    /* Incomplete attachment set must clear WHOLE_ATTACHMENTS. */
    init_whole_render_cs(&cs, 1, false);
-   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
    assert(!(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS));
 
    /* Exact limit is accepted. */
    init_whole_render_cs(&cs, 16, true);
-   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
    assert(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS);
 
    /* Exceeding max_attachments (truncated on submit) must clear WHOLE_ATTACHMENTS. */
    init_whole_render_cs(&cs, 17, true);
-   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
    assert(!(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS));
 
    /* max_attachments == 0 with non-zero attachments must clear WHOLE_ATTACHMENTS. */
    init_dev(chip, both_feats, 0);
    init_whole_render_cs(&cs, 1, true);
-   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, &cmd));
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
    assert(!(cmd.flags & DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS));
+
+   /* 4. Empty tiles in general and in the first segment of a render that the
+    *    hardware splits. A kernel without the feature would refuse the latter. */
+   for (unsigned i = 0; i < 16; ++i) {
+      const bool process = i & 2, layers = i & 8;
+      const bool feature = i & 1, split = feature && (i & 4);
+      init_dev(chip, feature ? DRM_ASAHI_FEATURE_SPLIT_EMPTY_TILES : 0, 16);
+      init_whole_render_cs(&cs, 1, true);
+      cs.cr.layers = layers ? 4 : 1;
+      cs.cr.process_empty_tiles = process;
+      cs.cr.split_empty_tiles = i & 4;
+      assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
+      assert(!!(cmd.flags & DRM_ASAHI_RENDER_SPLIT_EMPTY_TILES) == split);
+      assert(!!(cmd.flags & DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES) ==
+             (process || (split && layers)));
+   }
+
+   /* 5. Buffered cover depth-load elision clears z_load in the queued command
+    *    without mutating cs->cr.zls_control or stencil control bits. */
+   init_dev(chip, both_feats, 16);
+   init_whole_render_cs(&cs, 1, true);
+   cs.cr.depth.buffer = 0x100000;
+   cs.cr.stencil.buffer = 0x200000;
+   cs.cr.isp_bgobjdepth = 0x3f800000;
+   agx_pack(&cs.cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.z_format = AGX_ZLS_FORMAT_32F;
+      cfg.z_load = true;
+      cfg.z_store = true;
+      cfg.s_load = true;
+      cfg.s_store = true;
+   }
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, false, &cmd));
+   {
+      agx_unpack(NULL, &cmd.zls_ctrl, ZLS_CONTROL, zls);
+      assert(zls.z_load && zls.z_store && zls.s_load && zls.s_store);
+   }
+   assert(asahi_fill_vdm_command(&dev, &cs, &cs.cr.bg.main, true, &cmd));
+   {
+      agx_unpack(NULL, &cmd.zls_ctrl, ZLS_CONTROL, zls);
+      assert(!zls.z_load && zls.z_store && zls.s_load && zls.s_store);
+      assert(zls.z_format == AGX_ZLS_FORMAT_32F);
+      /* Recorded command stream must remain unmodified for concurrent replay. */
+      agx_unpack(NULL, &cs.cr.zls_control, ZLS_CONTROL, rec);
+      assert(rec.z_load && rec.z_store && rec.s_load && rec.s_store);
+   }
 }
 
 int

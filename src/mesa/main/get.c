@@ -582,6 +582,7 @@ EXTRA_EXT(ARB_tessellation_shader);
 EXTRA_EXT(ARB_shader_storage_buffer_object);
 EXTRA_EXT(ARB_indirect_parameters);
 EXTRA_EXT(ATI_meminfo);
+EXTRA_EXT2(EXT_memory_object_win32, EXT_semaphore_win32);
 EXTRA_EXT(NVX_gpu_memory_info);
 EXTRA_EXT(ARB_cull_distance);
 EXTRA_EXT(EXT_window_rectangles);
@@ -2966,6 +2967,8 @@ find_value_indexed(const char *func, GLenum pname, GLuint index, union value *v)
       _mesa_get_device_luid(ctx, v->value_int_2);
       return TYPE_INT_2;
    case GL_DEVICE_NODE_MASK_EXT:
+      if (!_mesa_has_EXT_memory_object_win32(ctx) && !_mesa_has_EXT_semaphore_win32(ctx))
+         goto invalid_enum;
       if (index >= 1)
          goto invalid_value;
       v->value_int = ctx->pipe->screen->get_device_node_mask(ctx->pipe->screen);

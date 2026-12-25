@@ -458,7 +458,6 @@ test_agx3_pbe(void)
       CHECK(agx_pbe_agx3_2d_multisample_pack(
          AGX_PBE_AGX3_GENERATION_10, &fields, samples, &expected));
       CHECK(memcmp(native.opaque, expected.bytes, sizeof(expected.bytes)) == 0);
-      CHECK(agx_gallium_pack_g18_native_pbe(&native, &msaa));
       msaa.levels = 2;
       CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9,
                                           &native, &msaa));
@@ -557,15 +556,13 @@ test_agx3_pbe(void)
    bad[6].dimension = AGX_TEXTURE_DIMENSION_1D;
    bad[7].mode = AGX_IMAGE_MODE_SPARSE;
 
-   /* sRGB on store is supported on both Gen9 and Gen10 (M5), staying off on
-    * G18G's native PBE path. */
+   /* sRGB on store is supported on both Gen9 and Gen10. */
    struct AGX_PBE srgb = rt;
    srgb.srgb = true;
    CHECK(agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &native,
                                      &srgb));
    CHECK(agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &native,
                                      &srgb));
-   CHECK(!agx_gallium_pack_g18_native_pbe(&native, &srgb));
 
    for (unsigned i = 0; i < ARRAY_SIZE(bad); ++i) {
       memset(&native, 0xff, sizeof(native));
@@ -775,7 +772,7 @@ test_g17p_compressed_render_target(void)
        * word0[59], word1[63] and the metadata address >> 4 in word2, and the
        * 2x/4x selector at word0[59:58]. The allocator's page_aligned_layers
        * flag of the single layer is dropped, since the Gen10 codec refuses
-       * it on a compressed packet. G18G stays off. */
+       * it on a compressed packet. */
       for (unsigned s = 0; s <= ARRAY_SIZE(ms_counts); ++s) {
          rt = original;
          rt.page_aligned_layers = true;
@@ -852,11 +849,8 @@ test_g17p_compressed_render_target(void)
       CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &native,
                                          &rt));
 
-      rt = original;
-      CHECK(!agx_gallium_pack_g18_native_pbe(&native, &rt));
-
-      /* Outside the proven compressed 2D (with mips), single-level 2D array /
-       * 3D, and 2x/4x 2D multisample packets nothing is encoded. */
+      /* A compressed packet needs its metadata, the GPU layout and, in 3D, a
+       * single level. */
       rt = original;
       rt.acceleration_buffer = 0;
       CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &native,
@@ -866,23 +860,10 @@ test_g17p_compressed_render_target(void)
       CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &native,
                                          &rt));
       rt = original;
-      rt.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
-      rt.layers = 2;
-      rt.levels = 5;
-      rt.unk_mipmapped = true;
-      CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &native,
-                                         &rt));
-      rt = original;
       rt.dimension = AGX_TEXTURE_DIMENSION_3D;
       rt.layers = 4;
       rt.levels = 5;
       rt.unk_mipmapped = true;
-      CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &native,
-                                         &rt));
-      rt = original;
-      rt.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
-      rt.layers = 2;
-      rt.samples = AGX_SAMPLE_COUNT_4;
       CHECK(!agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &native,
                                          &rt));
       rt = original;
@@ -1366,11 +1347,10 @@ test_reconciled_gallium_edges(void)
       .swizzle_g = AGX_CHANNEL_G,
       .swizzle_b = AGX_CHANNEL_B,
       .swizzle_a = AGX_CHANNEL_A,
-      .width = 64,
-      .height = 64,
-      .depth = 1,
       .address = UINT64_C(0x10000080000),
    };
+   base.width = 64;
+   base.height = 64;
    struct agx_gallium_texture_descriptor out, out2;
 
    /* Gen9 stride/depth overflow guard & AGX_LAYOUT_INTERCHANGE support. */
@@ -1540,10 +1520,12 @@ test_gen9_compressed_depth_array(void)
 static void
 test_dmabuf_modifier_external_only(void)
 {
-   /* AGX2 has in-place decompression, so no modifier is external-only.
-    * AGX3 keeps GPU_TILED_COMPRESSED external-only (imported from Vulkan to
-    * sample), while INTERCHANGE stays renderable for compositor scanout FBOs
-    * (protected against BO reallocation by agx_decompress() / batch reject). */
+   /* AGX2 has in-place decompression for all formats, so no modifier is
+    * external-only. Gen9 (AGX3B) has in-place libagx_agx3_decompress for
+    * agx_g17p_compression_color_format() colour formats (external_only = false)
+    * and keeps unsupported formats external-only. Gen10 keeps
+    * GPU_TILED_COMPRESSED external-only. INTERCHANGE stays renderable on all
+    * generations for compositor scanout FBOs. */
    static const enum agx_descriptor_generation gens[] = {
       AGX_DESCRIPTOR_GENERATION_7,
       AGX_DESCRIPTOR_GENERATION_8,
@@ -1551,16 +1533,111 @@ test_dmabuf_modifier_external_only(void)
       AGX_DESCRIPTOR_GENERATION_10,
    };
    for (unsigned i = 0; i < ARRAY_SIZE(gens); ++i) {
-      const bool agx3 = agx_gallium_descriptor_generation_is_agx3(gens[i]);
+      const bool agx2 = agx_gallium_descriptor_generation_is_agx2(gens[i]);
+      const bool gen9 = gens[i] == AGX_DESCRIPTOR_GENERATION_9;
+
+      /* Gen9-supported colour formats are renderable on AGX2 and Gen9,
+       * external-only on Gen10. */
       CHECK(agx_gallium_dmabuf_modifier_external_only(
-               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED) == agx3);
+               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+               PIPE_FORMAT_B8G8R8A8_UNORM) == (!agx2 && !gen9));
+      CHECK(agx_gallium_dmabuf_modifier_external_only(
+               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+               PIPE_FORMAT_R10G10B10A2_UNORM) == (!agx2 && !gen9));
+      CHECK(agx_gallium_dmabuf_modifier_external_only(
+               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+               PIPE_FORMAT_R16G16B16A16_FLOAT) == (!agx2 && !gen9));
+
+      /* Formats outside agx_g17p_compression_color_format() stay external-only
+       * on both Gen9 and Gen10. */
+      CHECK(agx_gallium_dmabuf_modifier_external_only(
+               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+               PIPE_FORMAT_R32G32B32A32_FLOAT) == !agx2);
+      CHECK(agx_gallium_dmabuf_modifier_external_only(
+               gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+               PIPE_FORMAT_Z32_FLOAT) == !agx2);
+
       CHECK(!agx_gallium_dmabuf_modifier_external_only(
-         gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED));
+         gens[i], DRM_FORMAT_MOD_APPLE_GPU_TILED, PIPE_FORMAT_B8G8R8A8_UNORM));
       CHECK(!agx_gallium_dmabuf_modifier_external_only(
-         gens[i], DRM_FORMAT_MOD_APPLE_INTERCHANGE));
-      CHECK(!agx_gallium_dmabuf_modifier_external_only(gens[i],
-                                                       DRM_FORMAT_MOD_LINEAR));
+         gens[i], DRM_FORMAT_MOD_APPLE_INTERCHANGE, PIPE_FORMAT_B8G8R8A8_UNORM));
+      CHECK(!agx_gallium_dmabuf_modifier_external_only(
+         gens[i], DRM_FORMAT_MOD_LINEAR, PIPE_FORMAT_B8G8R8A8_UNORM));
    }
+}
+
+static bool
+pack_scanout_target(enum agx_chip chip, enum agx_layout layout)
+{
+   const unsigned width = 3024, height = 1964;
+   struct AGX_PBE pbe = {AGX_PBE_header};
+   pbe.dimension = AGX_TEXTURE_DIMENSION_2D;
+   pbe.layout = layout;
+   pbe.channels = AGX_CHANNELS_R8G8B8A8;
+   pbe.type = AGX_TEXTURE_TYPE_UNORM;
+   pbe.swizzle_r = AGX_CHANNEL_B;
+   pbe.swizzle_g = AGX_CHANNEL_G;
+   pbe.swizzle_b = AGX_CHANNEL_R;
+   pbe.swizzle_a = AGX_CHANNEL_A;
+   pbe.width = width;
+   pbe.height = height;
+   pbe.buffer = UINT64_C(0x1000080000);
+
+   if (layout == AGX_LAYOUT_INTERCHANGE) {
+      pbe.stride = DIV_ROUND_UP(width, 16) * 16 - 4;
+      pbe.compressed = true;
+      pbe.extended = true;
+      pbe.acceleration_buffer = UINT64_C(0x1001ec0000);
+   } else if (layout == AGX_LAYOUT_LINEAR) {
+      pbe.stride = ALIGN_POT(width * 4, 64) - 4;
+   }
+
+   struct agx_gallium_pbe_descriptor packed;
+   return agx_gallium_pack_native_pbe(agx_chip_descriptor_generation(chip),
+                                      &packed, &pbe);
+}
+
+/* A compositor renders into whatever scanout layout the driver offers, so a
+ * chip must be able to store to each of them. */
+static void
+test_scanout_modifiers_are_storable(void)
+{
+   static const struct {
+      uint64_t modifier;
+      enum agx_layout layout;
+   } layouts[] = {
+      {DRM_FORMAT_MOD_APPLE_INTERCHANGE, AGX_LAYOUT_INTERCHANGE},
+      {DRM_FORMAT_MOD_APPLE_GPU_TILED, AGX_LAYOUT_GPU},
+      {DRM_FORMAT_MOD_LINEAR, AGX_LAYOUT_LINEAR},
+   };
+
+   for (unsigned c = 0; c < AGX_CHIP_UNKNOWN; ++c) {
+      const enum agx_chip chip = (enum agx_chip)c;
+      if (!agx_gallium_native_pbe_supported(
+             agx_chip_descriptor_generation(chip)))
+         continue;
+
+      for (unsigned i = 0; i < ARRAY_SIZE(layouts); ++i) {
+         if (!agx_gallium_dmabuf_modifier_supported(
+                chip, false, layouts[i].modifier, PIPE_FORMAT_B8G8R8A8_UNORM))
+            continue;
+
+         if (!pack_scanout_target(chip, layouts[i].layout)) {
+            fprintf(stderr, "%s offers scanout layout %u but cannot store it\n",
+                    agx_chip_name(chip), layouts[i].layout);
+            exit(1);
+         }
+      }
+   }
+
+   /* G18G, M5, and G17P all support Interchange scanout stores in Gallium. */
+   CHECK(pack_scanout_target(AGX_CHIP_G18G, AGX_LAYOUT_INTERCHANGE));
+   CHECK(agx_gallium_interchange_supported(AGX_CHIP_G18G,
+                                           PIPE_FORMAT_B8G8R8A8_UNORM));
+   CHECK(agx_gallium_interchange_supported(AGX_CHIP_G17S,
+                                           PIPE_FORMAT_B8G8R8A8_UNORM));
+   CHECK(agx_gallium_interchange_supported(AGX_CHIP_G17P,
+                                           PIPE_FORMAT_B8G8R8A8_UNORM));
 }
 
 static void
@@ -1923,74 +2000,6 @@ check_agx2_pbe_bounds_abort(void)
 }
 
 static int
-check_gen9_single_level_unk_mipmapped(void)
-{
-   struct agx_gallium_pbe_descriptor out;
-   struct AGX_PBE pbe = render_target_pbe();
-   pbe.level = 0;
-   pbe.levels = 1;
-   pbe.unk_mipmapped = true;
-
-   if (agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &out, &pbe)) {
-      fprintf(stderr, "FAIL: Gen9 2D single-level unk_mipmapped accepted\n");
-      return 1;
-   }
-
-   pbe.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
-   pbe.layers = 2;
-   if (agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &out, &pbe)) {
-      fprintf(stderr,
-              "FAIL: Gen9 2D array single-level unk_mipmapped accepted\n");
-      return 1;
-   }
-
-   pbe.dimension = AGX_TEXTURE_DIMENSION_3D;
-   pbe.layers = 4;
-   if (agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &out, &pbe)) {
-      fprintf(stderr, "FAIL: Gen9 3D single-level unk_mipmapped accepted\n");
-      return 1;
-   }
-
-   return 0;
-}
-
-static int
-check_agx3_strided_page_aligned(void)
-{
-   struct agx_gallium_pbe_descriptor out;
-   struct AGX_PBE linear = render_target_pbe();
-   linear.layout = AGX_LAYOUT_LINEAR;
-   linear.stride = 64 - 4;
-   linear.page_aligned_layers = true;
-
-   if (agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &out,
-                                   &linear) ||
-       agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &out,
-                                   &linear)) {
-      fprintf(stderr,
-              "FAIL: AGX3 linear PBE silently accepted page_aligned_layers\n");
-      return 1;
-   }
-
-   struct AGX_PBE ix = render_target_pbe();
-   ix.layout = AGX_LAYOUT_INTERCHANGE;
-   ix.width = 64;
-   ix.height = 64;
-   ix.stride = 4 * 16 - 4;
-   ix.compressed = true;
-   ix.extended = true;
-   ix.acceleration_buffer = UINT64_C(0x4000080000);
-   ix.page_aligned_layers = true;
-   if (agx_gallium_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &out, &ix)) {
-      fprintf(stderr,
-              "FAIL: Gen9 Interchange PBE silently accepted page_aligned_layers\n");
-      return 1;
-   }
-
-   return 0;
-}
-
-static int
 check_null_legacy_zeroes_out(void)
 {
    struct agx_gallium_pbe_descriptor out;
@@ -2041,10 +2050,6 @@ main(int argc, char **argv)
          return check_agx3_enum_truncation();
       if (!strcmp(argv[1], "--check-agx2-pbe-bounds-abort"))
          return check_agx2_pbe_bounds_abort();
-      if (!strcmp(argv[1], "--check-gen9-single-level-unk-mipmapped"))
-         return check_gen9_single_level_unk_mipmapped();
-      if (!strcmp(argv[1], "--check-agx3-strided-page-aligned"))
-         return check_agx3_strided_page_aligned();
       if (!strcmp(argv[1], "--check-null-legacy-zeroes-out"))
          return check_null_legacy_zeroes_out();
       fprintf(stderr, "Unknown check: %s\n", argv[1]);
@@ -2054,6 +2059,7 @@ main(int argc, char **argv)
    test_chip_routing();
    test_feature_gates();
    test_dmabuf_modifier_external_only();
+   test_scanout_modifiers_are_storable();
    test_g17p_txf_sampler();
    test_native_sampler_generations();
    test_g17p_sampler_handles();
@@ -2070,8 +2076,6 @@ main(int argc, char **argv)
    CHECK(check_agx3_dim_truncation() == 0);
    CHECK(check_agx3_enum_truncation() == 0);
    CHECK(check_agx2_pbe_bounds_abort() == 0);
-   CHECK(check_gen9_single_level_unk_mipmapped() == 0);
-   CHECK(check_agx3_strided_page_aligned() == 0);
    CHECK(check_null_legacy_zeroes_out() == 0);
    printf("Gallium AGX native descriptors: %u checks passed\n", checks);
    return 0;

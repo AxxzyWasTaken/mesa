@@ -13,6 +13,9 @@
  *     fetch with OOB coordinate (-1).
  *   - Non-RGB32 texel buffers still add buffer_offset_sw (tail_offset_el) to
  *     the view coordinate before 2D remapping by AGX_TEXTURE_BUFFER_WIDTH.
+ *
+ * OpenGL on M5 also reads RGB32 through its descriptor, but that is a Gen10
+ * one, which has the address elsewhere.
  */
 #include <array>
 #include <cstdint>
@@ -46,10 +49,10 @@ build_buffer_fetch(nir_builder *b, nir_def *handle, nir_def *coord,
 }
 
 static void
-lower_agx2_buffer_shader(nir_shader *shader)
+lower_agx2_buffer_shader(nir_shader *shader, unsigned generation = 7)
 {
    nir_validate_shader(shader, "before AGX2 texture lowering");
-   EXPECT_TRUE(agx_nir_lower_texture_for_generation(shader, 7));
+   EXPECT_TRUE(agx_nir_lower_texture_for_generation(shader, generation));
    bool progress;
    do {
       progress = nir_opt_constant_folding(shader);
@@ -78,6 +81,8 @@ struct Agx2BufferEvaluator {
 
    struct agx_texture_packed desc = {};
    struct agx_pbe_packed pbe_desc = {};
+   struct agx_texture_gen10_packed gen10_desc = {};
+   bool gen10 = false;
    uint32_t coord_input = 0;
 
    unsigned raw_reads = 0;
@@ -109,6 +114,14 @@ struct Agx2BufferEvaluator {
       EXPECT_GE(addr, DESC_ADDR);
       uint64_t off = addr - DESC_ADDR;
       unsigned bytes = bit_size / 8;
+      if (gen10) {
+         uint64_t v = 0;
+         EXPECT_LE(off + bytes, sizeof(gen10_desc));
+         if (off + bytes <= sizeof(gen10_desc))
+            memcpy(&v, reinterpret_cast<const uint8_t *>(&gen10_desc) + off,
+                   bytes);
+         return v;
+      }
       if (off + bytes <= sizeof(desc)) {
          uint64_t v = 0;
          memcpy(&v, reinterpret_cast<const uint8_t *>(&desc) + off, bytes);
@@ -392,6 +405,73 @@ TEST(Agx2TexelBuffer, Rgb32WordTailOffsetAndBounds)
          EXPECT_EQ(eval.tex_reads, 1u);
          EXPECT_EQ(eval.last_tex_x, UINT32_MAX % AGX_TEXTURE_BUFFER_WIDTH);
          EXPECT_EQ(eval.last_tex_y, UINT32_MAX / AGX_TEXTURE_BUFFER_WIDTH);
+      }
+
+      ralloc_free(b.shader);
+   }
+}
+
+/* As the OpenGL driver packs and lowers it on M5: the element count is in the
+ * last word of the descriptor. */
+TEST(Gen10TexelBuffer, Rgb32AddressAndBounds)
+{
+   for (nir_alu_type dest_type : {nir_type_uint32, nir_type_float32}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "gen10_rgb32_texel_buffer");
+      nir_def *coord =
+         nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_tex_instr *tex =
+         build_buffer_fetch(&b, nir_imm_int(&b, 0), coord, dest_type);
+      nir_store_global(&b, &tex->def, nir_imm_int64(&b, 0x80000));
+      lower_agx2_buffer_shader(b.shader, 10 | AGX_NIR_TEXTURE_GENERATION_G18G);
+
+      /* Both the lowest bits that an address can have, and high ones */
+      for (uint64_t offset : {UINT64_C(0), UINT64_C(0x10), UINT64_C(0x30),
+                              UINT64_C(0xabcdef01230)}) {
+         const uint64_t address = Agx2BufferEvaluator::DATA_BASE + offset;
+         const uint32_t elements = 8;
+         for (uint32_t x : {0u, 1u, 7u, 8u, UINT32_MAX}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "type=" << dest_type << " address=" << address
+                         << " x=" << x);
+            struct AGX_TEXTURE_GEN10 desc = {AGX_TEXTURE_GEN10_header};
+            desc.dimension = AGX_TEXTURE_DIMENSION_2D;
+            desc.layout = AGX_LAYOUT_LINEAR;
+            desc.channels = AGX_CHANNELS_R32G32B32_EMULATED;
+            desc.type = AGX_TEXTURE_TYPE_UINT;
+            desc.swizzle_r = AGX_CHANNEL_R;
+            desc.swizzle_g = AGX_CHANNEL_G;
+            desc.swizzle_b = AGX_CHANNEL_B;
+            desc.swizzle_a = AGX_CHANNEL_1;
+            desc.width = AGX_TEXTURE_BUFFER_WIDTH;
+            desc.height = 1;
+            desc.address = address;
+            desc.stride = AGX_TEXTURE_BUFFER_WIDTH * 12 - 16;
+            desc.depth_linear = 1;
+
+            Agx2BufferEvaluator eval;
+            eval.gen10 = true;
+            AGX_TEXTURE_GEN10_pack(eval.gen10_desc.opaque, &desc);
+            eval.gen10_desc.opaque[AGX_GEN10_BUFFER_TEXTURE_SIZE_OFFSET / 4] =
+               elements;
+            eval.coord_input = x;
+            eval.eval_list(&nir_shader_get_entrypoint(b.shader)->body);
+
+            if (x < elements) {
+               const uint64_t word = offset / 4 + uint64_t(x) * 3;
+               EXPECT_EQ(eval.raw_reads, 1u);
+               EXPECT_EQ(eval.tex_reads, 0u);
+               EXPECT_EQ(eval.last_raw_addr, address + uint64_t(x) * 12);
+               for (unsigned c = 0; c < 3; ++c)
+                  EXPECT_EQ(eval.output[c],
+                            Agx2BufferEvaluator::data_word(word + c));
+               EXPECT_EQ(eval.output[3],
+                         dest_type == nir_type_float32 ? 0x3f800000u : 1u);
+            } else {
+               EXPECT_EQ(eval.raw_reads, 0u);
+               EXPECT_EQ(eval.tex_reads, 1u);
+            }
+         }
       }
 
       ralloc_free(b.shader);

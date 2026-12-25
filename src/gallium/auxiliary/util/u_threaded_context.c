@@ -4141,6 +4141,12 @@ tc_call_set_context_param(struct pipe_context *pipe, void *call, struct tc_batch
 }
 
 static void
+tc_raise_min_util_clamp_job(void *job, void *gdata, int thread_index)
+{
+   util_thread_raise_min_util_clamp((unsigned)(uintptr_t)job);
+}
+
+static void
 tc_set_context_param(struct pipe_context *_pipe,
                            enum pipe_context_param param,
                            unsigned value)
@@ -4158,6 +4164,18 @@ tc_set_context_param(struct pipe_context *_pipe,
       struct pipe_context *pipe = tc->pipe;
       if (pipe->set_context_param)
          pipe->set_context_param(pipe, param, value);
+      return;
+   }
+
+   if (param == PIPE_CONTEXT_PARAM_RAISE_THREAD_UTIL_CLAMP) {
+      if (value) {
+         struct util_queue_fence fence;
+         util_queue_fence_init(&fence);
+         util_queue_add_job(&tc->queue, (void *)(uintptr_t)value, &fence,
+                            tc_raise_min_util_clamp_job, NULL, 0);
+         util_queue_fence_wait(&fence);
+         util_queue_fence_destroy(&fence);
+      }
       return;
    }
 

@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* util_thread_raise_min_util_clamp() and UTIL_QUEUE_INIT_PREFER_BIG_CPUS.
+/* util_thread_raise_min_util_clamp() and UTIL_QUEUE_INIT_PREFER_BIG_CPUS,
+ * util_thread_lower_max_util_clamp() and UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY.
  *
  * Each case runs in a forked child, so that the scheduler settings and seccomp
  * filters it applies do not reach the other tests. The child exits with 0 on
@@ -55,8 +56,10 @@ constexpr uint64_t FLAG_KEEP_ALL = 0x18;
 constexpr uint64_t FLAG_UTIL_CLAMP_MIN = 0x20;
 constexpr uint64_t FLAG_UTIL_CLAMP_MAX = 0x40;
 
-/* The capacity the queue's threads ask for in these tests. */
-constexpr unsigned TARGET = 512;
+/* The capacities the queue's threads ask for in these tests. */
+constexpr unsigned TARGET = 384;
+constexpr unsigned HIGH_TARGET = 512;
+constexpr unsigned MAX_TARGET = 576;
 
 bool
 get_attr(sched_attr_v1 *attr)
@@ -117,7 +120,9 @@ void
 pretend_small_cpus(void)
 {
    const struct util_cpu_caps_t *caps = util_get_cpu_caps();
-   const_cast<struct util_cpu_caps_t *>(caps)->big_cpu_capacity = TARGET;
+   const_cast<struct util_cpu_caps_t *>(caps)->big_cpu_min_clamp = TARGET;
+   const_cast<struct util_cpu_caps_t *>(caps)->big_cpu_capacity = HIGH_TARGET;
+   const_cast<struct util_cpu_caps_t *>(caps)->min_cpu_capacity = MAX_TARGET;
 }
 
 struct worker_attr {
@@ -135,16 +140,15 @@ read_worker_attr(void *job, void *gdata, int thread_index)
    w->ok = get_attr(&w->attr) && errno == 0;
 }
 
-/* Create a PREFER_BIG_CPUS queue and read its thread's scheduler settings. */
+/* Create a queue with the given flags and read its thread's scheduler settings. */
 bool
-run_worker(worker_attr *w)
+run_worker(worker_attr *w, unsigned flags = UTIL_QUEUE_INIT_PREFER_BIG_CPUS)
 {
    struct util_queue queue;
    struct util_queue_fence fence;
 
    memset(w, 0, sizeof(*w));
-   if (!util_queue_init(&queue, "uclamp", 4, 1,
-                        UTIL_QUEUE_INIT_PREFER_BIG_CPUS, NULL))
+   if (!util_queue_init(&queue, "uclamp", 4, 1, flags, NULL))
       return false;
    util_queue_fence_init(&fence);
    util_queue_add_job(&queue, w, &fence, read_worker_attr, NULL, 0);
@@ -207,7 +211,7 @@ expect_exit_ok(int status)
 } /* namespace */
 
 /* Under a filter that kills for sched_getattr/sched_setattr, neither the
- * helper nor a PREFER_BIG_CPUS queue thread may make those calls.
+ * helpers nor the threads of a queue that uses them may make those calls.
  */
 TEST(util_thread_util_clamp, seccomp_filter_is_not_tripped)
 {
@@ -216,7 +220,8 @@ TEST(util_thread_util_clamp, seccomp_filter_is_not_tripped)
       if (!install_sched_attr_filter())
          return SKIP;
 
-      if (util_thread_raise_min_util_clamp(TARGET))
+      if (util_thread_raise_min_util_clamp(TARGET) ||
+          util_thread_lower_max_util_clamp(MAX_TARGET))
          return 1;
 
       struct util_queue queue;
@@ -224,6 +229,26 @@ TEST(util_thread_util_clamp, seccomp_filter_is_not_tripped)
       if (!util_queue_init(&queue, "seccomp", 4, 1,
                            UTIL_QUEUE_INIT_PREFER_BIG_CPUS, NULL))
          return 2;
+      util_queue_fence_init(&fence);
+      util_queue_add_job(&queue, &queue, &fence,
+                         [](void *, void *, int) {}, NULL, 0);
+      util_queue_fence_wait(&fence);
+      util_queue_fence_destroy(&fence);
+      util_queue_destroy(&queue);
+
+      if (!util_queue_init(&queue, "seccomp_hi", 4, 1,
+                           UTIL_QUEUE_INIT_PREFER_BIG_CPUS_HIGH_FLOOR, NULL))
+         return 3;
+      util_queue_fence_init(&fence);
+      util_queue_add_job(&queue, &queue, &fence,
+                         [](void *, void *, int) {}, NULL, 0);
+      util_queue_fence_wait(&fence);
+      util_queue_fence_destroy(&fence);
+      util_queue_destroy(&queue);
+
+      if (!util_queue_init(&queue, "seccomp_bg", 4, 1,
+                           UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY, NULL))
+         return 4;
       util_queue_fence_init(&fence);
       util_queue_add_job(&queue, &queue, &fence,
                          [](void *, void *, int) {}, NULL, 0);
@@ -256,6 +281,11 @@ TEST(util_thread_util_clamp, queue_thread_gets_target)
          return 1;
       if (w.attr.sched_util_min != TARGET)
          return 2;
+
+      if (!run_worker(&w, UTIL_QUEUE_INIT_PREFER_BIG_CPUS_HIGH_FLOOR))
+         return 3;
+      if (w.attr.sched_util_min != HIGH_TARGET)
+         return 4;
       return 0;
    }));
 }
@@ -356,6 +386,86 @@ TEST(util_thread_util_clamp, reset_on_fork_is_kept)
           !(attr.sched_flags & FLAG_RESET_ON_FORK) ||
           getpriority(PRIO_PROCESS, 0) != nice)
          return 10;
+      return 0;
+   }));
+}
+
+/* A minimum-priority queue's thread is clamped to the smallest CPU's capacity,
+ * at the lowest priority. The thread that created the queue is not.
+ */
+TEST(util_thread_util_clamp, background_queue_thread_is_capped)
+{
+   expect_exit_ok(in_child([] {
+      if (!have_util_clamp() ||
+          !set_clamps(FLAG_UTIL_CLAMP_MIN | FLAG_UTIL_CLAMP_MAX, 0, 1024))
+         return SKIP;
+      pretend_small_cpus();
+
+      worker_attr w;
+      if (!run_worker(&w, UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY))
+         return 1;
+      if (w.attr.sched_util_min != 0 || w.attr.sched_util_max != MAX_TARGET)
+         return 2;
+      if (w.attr.sched_policy != SCHED_BATCH || w.nice != 19)
+         return 3;
+
+      sched_attr_v1 attr;
+      if (!get_attr(&attr) || attr.sched_util_max != 1024)
+         return 4;
+      return 0;
+   }));
+}
+
+/* The clamp limits the frequency too, so it stays unset when all CPUs have the
+ * same capacity.
+ */
+TEST(util_thread_util_clamp, background_queue_thread_is_not_capped_on_equal_cpus)
+{
+   expect_exit_ok(in_child([] {
+      if (!have_util_clamp() ||
+          !set_clamps(FLAG_UTIL_CLAMP_MIN | FLAG_UTIL_CLAMP_MAX, 0, 1024))
+         return SKIP;
+      pretend_small_cpus();
+      const_cast<struct util_cpu_caps_t *>(util_get_cpu_caps())->min_cpu_capacity = 0;
+
+      worker_attr w;
+      if (!run_worker(&w, UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY))
+         return 1;
+      if (w.attr.sched_util_min != 0 || w.attr.sched_util_max != 1024)
+         return 2;
+      return 0;
+   }));
+}
+
+/* The thread of a queue created by a boosted thread inherits a minimum clamp
+ * above the cap, for which the kernel would reject the cap. The minimum is
+ * cleared, and a maximum already below the cap is kept.
+ */
+TEST(util_thread_util_clamp, background_queue_thread_inherited_clamps)
+{
+   expect_exit_ok(in_child([] {
+      if (!have_util_clamp() ||
+          !set_clamps(FLAG_UTIL_CLAMP_MIN | FLAG_UTIL_CLAMP_MAX, 1024, 1024))
+         return SKIP;
+      pretend_small_cpus();
+
+      worker_attr w;
+      if (!run_worker(&w, UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY))
+         return 1;
+      if (w.attr.sched_util_min != 0 || w.attr.sched_util_max != MAX_TARGET)
+         return 2;
+
+      /* The boosted thread itself keeps its clamps. */
+      sched_attr_v1 attr;
+      if (!get_attr(&attr) || attr.sched_util_min != 1024 ||
+          attr.sched_util_max != 1024)
+         return 5;
+
+      if (!set_clamps(FLAG_UTIL_CLAMP_MIN | FLAG_UTIL_CLAMP_MAX, 100, 300) ||
+          !run_worker(&w, UTIL_QUEUE_INIT_USE_MINIMUM_PRIORITY))
+         return 3;
+      if (w.attr.sched_util_min != 0 || w.attr.sched_util_max != 300)
+         return 4;
       return 0;
    }));
 }

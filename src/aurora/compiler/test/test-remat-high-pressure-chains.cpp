@@ -436,3 +436,185 @@ TEST(RematHighPressureChains, ControlFlowPinnedOutNotRewritten)
       ralloc_free(mem);
    }
 }
+
+namespace {
+
+/* Values computed in the entry block, live through a block that exceeds every
+ * register budget, and first read in the block after it. */
+class CrossBlockRemat : public testing::TestWithParam<enum agx_isa_encoding> {
+ protected:
+   void *mem = ralloc_context(NULL);
+   agx_context *ctx = agx_test_builder(mem)->shader;
+   struct agx_shader_key key = {};
+   struct agx_shader_info info = {};
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *hot = agx_test_block(ctx);
+   agx_block *after = agx_test_block(ctx);
+   agx_builder eb = agx_init_builder(ctx, agx_after_block(entry));
+   agx_builder ab = agx_init_builder(ctx, agx_after_block(after));
+   agx_index base, root, other;
+
+   CrossBlockRemat()
+   {
+      key.dev.encoding = GetParam();
+      ctx->key = &key;
+      ctx->out = &info;
+      ctx->stage = MESA_SHADER_FRAGMENT;
+
+      agx_block_add_successor(entry, hot);
+      agx_block_add_successor(hot, after);
+
+      base = agx_preload(&eb, agx_register(0, AGX_SIZE_64));
+      root = agx_preload(&eb, agx_register(4, AGX_SIZE_32));
+      other = agx_preload(&eb, agx_register(6, AGX_SIZE_32));
+
+      agx_builder hb = agx_init_builder(ctx, agx_after_block(hot));
+      agx_index acc = emit_load_burst(&hb, base, other, 140);
+      agx_device_store(&hb, acc, base, agx_immediate(128), AGX_FORMAT_I32, 1, 0,
+                       false);
+   }
+
+   ~CrossBlockRemat()
+   {
+      ralloc_free(mem);
+   }
+
+   agx_index saturated_add()
+   {
+      agx_instr *I = agx_fadd_to(&eb, agx_temp(ctx, AGX_SIZE_32), root,
+                                 agx_immediate_f(1.0f));
+      I->saturate = true;
+      return I->dest[0];
+   }
+
+   agx_instr *def_in_after(agx_index v)
+   {
+      agx_foreach_instr_in_block(after, I) {
+         agx_foreach_ssa_dest(I, d) {
+            if (I->dest[d].value == v.value)
+               return I;
+         }
+      }
+      return NULL;
+   }
+
+   /* Ordinary instructions found past the logical end of the block. */
+   unsigned misplaced()
+   {
+      unsigned count = 0;
+      bool past_end = false;
+      agx_foreach_instr_in_block(after, I) {
+         past_end |= instr_after_logical_end(I);
+         count += past_end && !instr_after_logical_end(I);
+      }
+      return count;
+   }
+};
+
+TEST_P(CrossBlockRemat, LaterExportUse)
+{
+   /* The immediate operand is cloned with the add that reads it. */
+   agx_index sat = saturated_add();
+   agx_index sum = agx_iadd(&eb, root, agx_mov_imm(&eb, 32, 0x12345678u), 0);
+
+   agx_index local = agx_iadd(&ab, other, agx_immediate(3), 0);
+   agx_export(&ab, local, 0);
+   agx_export(&ab, root, 2);
+   agx_export(&ab, other, 4);
+   agx_instr *sat_export = agx_export(&ab, sat, 6);
+   agx_instr *sum_export = agx_export(&ab, sum, 8);
+
+   agx_validate(ctx, "test setup");
+   EXPECT_TRUE(agx_remat_high_pressure_chains(ctx));
+
+   EXPECT_EQ(misplaced(), 0u);
+   EXPECT_NE(sat_export->src[0].value, sat.value);
+   EXPECT_NE(sum_export->src[0].value, sum.value);
+
+   agx_instr *sat_clone = def_in_after(sat_export->src[0]);
+   ASSERT_NE(sat_clone, nullptr);
+   EXPECT_EQ(sat_clone->op, AGX_OPCODE_FADD);
+   EXPECT_TRUE(sat_clone->saturate);
+   EXPECT_EQ(sat_clone->src[0].value, root.value);
+
+   agx_instr *sum_clone = def_in_after(sum_export->src[0]);
+   ASSERT_NE(sum_clone, nullptr);
+   EXPECT_EQ(sum_clone->op, AGX_OPCODE_IADD);
+   agx_instr *imm_clone = def_in_after(sum_clone->src[1]);
+   ASSERT_NE(imm_clone, nullptr);
+   EXPECT_EQ(imm_clone->op, AGX_OPCODE_MOV_IMM);
+   EXPECT_EQ(imm_clone->imm, 0x12345678u);
+
+   agx_validate(ctx, "export remat");
+}
+
+TEST_P(CrossBlockRemat, OnlyExportsInBlock)
+{
+   agx_index sat = saturated_add();
+
+   agx_export(&ab, root, 0);
+   agx_export(&ab, other, 2);
+   agx_instr *sat_export = agx_export(&ab, sat, 4);
+
+   agx_validate(ctx, "test setup");
+   EXPECT_TRUE(agx_remat_high_pressure_chains(ctx));
+
+   EXPECT_EQ(misplaced(), 0u);
+   EXPECT_NE(sat_export->src[0].value, sat.value);
+   EXPECT_EQ(def_in_after(sat_export->src[0]), agx_first_instr(after));
+   agx_validate(ctx, "export-only remat");
+}
+
+TEST_P(CrossBlockRemat, OrdinaryUseBeforeExport)
+{
+   agx_index sat = saturated_add();
+
+   agx_index local = agx_iadd(&ab, other, agx_immediate(3), 0);
+   agx_instr *use =
+      agx_iadd_to(&ab, agx_temp(ctx, AGX_SIZE_32), local, sat, 0);
+   agx_index last = agx_iadd(&ab, use->dest[0], root, 0);
+   agx_export(&ab, last, 0);
+   agx_instr *sat_export = agx_export(&ab, sat, 2);
+
+   agx_validate(ctx, "test setup");
+   EXPECT_TRUE(agx_remat_high_pressure_chains(ctx));
+   agx_validate(ctx, "ordinary-use remat");
+
+   /* The clone stays right before the first use, and the export shares it. */
+   EXPECT_NE(use->src[1].value, sat.value);
+   EXPECT_EQ(def_in_after(use->src[1]), agx_prev_op(use));
+   EXPECT_EQ(sat_export->src[0].value, use->src[1].value);
+}
+
+TEST_P(CrossBlockRemat, BranchUse)
+{
+   agx_block *then_block = agx_test_block(ctx);
+   agx_block *exit_block = agx_test_block(ctx);
+   agx_block_add_successor(after, then_block);
+   agx_block_add_successor(after, exit_block);
+   agx_block_add_successor(then_block, exit_block);
+
+   agx_index sat = saturated_add();
+
+   agx_index local = agx_iadd(&ab, other, root, 0);
+   agx_device_store(&ab, local, base, agx_immediate(132), AGX_FORMAT_I32, 1, 0,
+                    false);
+   agx_instr *branch = agx_if_icmp(&ab, sat, agx_zero(), 1, AGX_ICOND_UEQ,
+                                   false, exit_block);
+   agx_builder xb = agx_init_builder(ctx, agx_after_block(exit_block));
+   agx_stop(&xb);
+
+   agx_validate(ctx, "test setup");
+   EXPECT_TRUE(agx_remat_high_pressure_chains(ctx));
+   agx_validate(ctx, "branch-use remat");
+
+   EXPECT_NE(branch->src[0].value, sat.value);
+   EXPECT_EQ(def_in_after(branch->src[0]), agx_prev_op(branch));
+}
+
+INSTANTIATE_TEST_SUITE_P(Encodings, CrossBlockRemat,
+                         testing::Values(AGX_ISA_ENCODING_AGX2,
+                                         AGX_ISA_ENCODING_AGX3B,
+                                         AGX_ISA_ENCODING_AGX3C));
+
+} /* namespace */

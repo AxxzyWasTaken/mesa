@@ -237,13 +237,15 @@ TEST(M5Scratch, ScalarByteLoadStore)
 
 /* A local array of 8-bit vectors, read at a dynamic index, lowered by the
  * preprocessing that AGX3B mesh shaders get (agx_preprocess_nir_for_encoding;
- * subgroups.ballot_broadcast.mesh.subgroupbroadcast_{i,u}8vec{3,4}_mesh).
+ * subgroups.ballot_broadcast.mesh.subgroupbroadcast_{i,u}8vec{3,4}_mesh) or by
+ * that of the other stages (agx_preprocess_nir_native).
  * AGX3B's stack forms move whole 16-bit or 32-bit components, so its scratch
  * must reach the backend as words, never as byte vectors. */
 static void
-check_byte_vector_array(agx_chip chip, unsigned comps)
+check_byte_vector_array(agx_chip chip, bool native, unsigned comps)
 {
    SCOPED_TRACE(chip);
+   SCOPED_TRACE(native);
    SCOPED_TRACE(comps);
    const unsigned n = 128;
    nir_builder b = nir_builder_init_simple_shader(
@@ -277,7 +279,10 @@ check_byte_vector_array(agx_chip chip, unsigned comps)
    key.has_scratch = true;
    key.no_preamble = true;
    key.reserved_preamble = 4;
-   agx_preprocess_nir_for_encoding(b.shader, key.dev.encoding);
+   if (native)
+      agx_preprocess_nir_native(b.shader, chip);
+   else
+      agx_preprocess_nir_for_encoding(b.shader, key.dev.encoding);
 
    unsigned accesses = 0;
    nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
@@ -310,8 +315,10 @@ TEST(AGX3BScratch, ByteVectorArray)
 {
    glsl_type_singleton_init_or_ref();
    for (auto chip : {AGX_CHIP_G16G, AGX_CHIP_G17P}) {
-      check_byte_vector_array(chip, 3);
-      check_byte_vector_array(chip, 4);
+      for (bool native : {false, true}) {
+         check_byte_vector_array(chip, native, 3);
+         check_byte_vector_array(chip, native, 4);
+      }
    }
    glsl_type_singleton_decref();
 }

@@ -30,7 +30,49 @@ enum rq_test_kind {
    RQ_SINGLE_STEP_PROCEED,
    RQ_MIXED_TWO_QUERIES,
    RQ_REINITIALIZED,
+   /* `if (proceed) { do { ... } while (proceed); }`, as dxil-spirv emits it. */
+   RQ_ROTATED_EMPTY,
+   RQ_ROTATED_EMPTY_COMPARE,
+   RQ_ROTATED_ELSE_STORE,
+   RQ_ROTATED_LIVE_PHI,
+   RQ_ROTATED_LATCH_OTHER_QUERY,
+   RQ_ROTATED_ALPHA_TEST,
 };
+
+static void
+build_rotated_loop(nir_builder *b, enum rq_test_kind kind, nir_def *rq,
+                   nir_def *other)
+{
+   nir_def *entered = nir_imm_int(b, 1), *skipped = nir_imm_int(b, 0);
+   nir_def *first = nir_rq_proceed(b, 1, rq);
+   if (kind == RQ_ROTATED_EMPTY_COMPARE)
+      first = nir_ine(b, first, nir_imm_false(b));
+   nir_push_if(b, first);
+   nir_push_loop(b);
+   if (kind == RQ_ROTATED_ALPHA_TEST) {
+      nir_def *type = nir_rq_load(b, 1, 32, rq, .committed = false,
+         .ray_query_value = nir_ray_query_value_intersection_type);
+      nir_push_if(b, nir_ieq_imm(b, type, 0));
+      nir_rq_confirm_intersection(b, rq);
+      nir_pop_if(b, NULL);
+   }
+   nir_def *next =
+      nir_rq_proceed(b, 1, kind == RQ_ROTATED_LATCH_OTHER_QUERY ? other : rq);
+   nir_break_if(b, kind == RQ_ROTATED_EMPTY_COMPARE
+                      ? nir_ieq(b, nir_imm_false(b), next) : nir_inot(b, next));
+   nir_pop_loop(b, NULL);
+   if (kind == RQ_ROTATED_ELSE_STORE) {
+      nir_push_else(b, NULL);
+      nir_store_global(b, skipped, nir_imm_int64(b, 0x200000200ull),
+                       .align_mul = 4, .write_mask = 1);
+   }
+   nir_pop_if(b, NULL);
+   if (kind == RQ_ROTATED_LIVE_PHI) {
+      nir_def *phi = nir_if_phi(b, entered, skipped);
+      nir_store_global(b, phi, nir_imm_int64(b, 0x200000200ull),
+                       .align_mul = 4, .write_mask = 1);
+   }
+}
 
 static nir_shader *
 build_rq_shader(enum rq_test_kind kind, uint32_t const_flags, bool dynamic_flags,
@@ -70,6 +112,16 @@ build_rq_shader(enum rq_test_kind kind, uint32_t const_flags, bool dynamic_flags
 
    if (kind == RQ_SINGLE_STEP_PROCEED || kind == RQ_REINITIALIZED) {
       (void)nir_rq_proceed(&b, 1, &qd->def);
+   } else if (kind >= RQ_ROTATED_EMPTY) {
+      nir_def *other = NULL;
+      if (kind == RQ_ROTATED_LATCH_OTHER_QUERY) {
+         nir_variable *q2 =
+            nir_local_variable_create(b.impl, glsl_uint_type(), "rq2");
+         q2->data.ray_query = true;
+         other = &nir_build_deref_var(&b, q2)->def;
+         nir_rq_initialize(&b, other, as, flags, mask, origin, tmin, dir, tmax);
+      }
+      build_rotated_loop(&b, kind, &qd->def, other);
    } else {
       nir_push_loop(&b);
       nir_def *more = nir_rq_proceed(&b, 1, &qd->def);
@@ -147,12 +199,9 @@ build_rq_shader(enum rq_test_kind kind, uint32_t const_flags, bool dynamic_flags
 }
 
 static void
-check_compact_lowering(enum rq_test_kind kind, uint32_t flags,
-                       uint32_t expected_control,
-                       bool load_instance_and_uv, bool load_positions)
+check_compact_shader(nir_shader *nir, uint32_t flags, uint32_t expected_control,
+                     bool load_instance_and_uv, bool load_positions)
 {
-   nir_shader *nir = build_rq_shader(kind, flags, false,
-                                     load_instance_and_uv, load_positions);
    CHECK(agx3b_nir_ray_query_can_use_compact_scs(nir, load_positions));
    if (load_positions)
       CHECK(!agx3b_nir_ray_query_can_use_compact_scs(nir, false));
@@ -161,9 +210,7 @@ check_compact_lowering(enum rq_test_kind kind, uint32_t flags,
       .payload_uniform = 124,
       .bvh_uniform = 96,
       .status_uniform = 130,
-      .instance_traversal = true,
       .candidates = false,
-      .as_table_first = 2048,
       .launch_header = 0x110000,
       .context_uniform = 160,
       .as_table_uniform = 164,
@@ -288,6 +335,223 @@ check_compact_lowering(enum rq_test_kind kind, uint32_t flags,
 }
 
 static void
+check_compact_lowering(enum rq_test_kind kind, uint32_t flags,
+                       uint32_t expected_control,
+                       bool load_instance_and_uv, bool load_positions)
+{
+   check_compact_shader(build_rq_shader(kind, flags, false,
+                                        load_instance_and_uv, load_positions),
+                        flags, expected_control, load_instance_and_uv,
+                        load_positions);
+}
+
+/* Shaders that look at the type of a candidate. */
+enum typed_body {
+   TYPED_ALPHA_TEST,  /* confirms triangles */
+   TYPED_ALPHA_COUNT, /* counts them, too */
+   TYPED_BOX,         /* generates hits of AABBs */
+   TYPED_BOTH,
+   TYPED_NO_LOOP,     /* a single step that only stores the type */
+};
+
+enum typed_query {
+   TYPED_PLAIN,
+   TYPED_ARRAY,
+   TYPED_COPIED,
+   TYPED_UNINITIALIZED,
+};
+
+/* Some invocations initialize the query again with @other_flags. */
+static nir_shader *
+build_typed_shader(enum typed_body body, enum typed_query query,
+                   uint32_t flags, uint32_t other_flags)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b_candidate_type_test");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.ray_queries = 1;
+
+   nir_variable *q = nir_local_variable_create(b.impl,
+      query == TYPED_ARRAY ? glsl_array_type(glsl_uint_type(), 2, 0)
+                           : glsl_uint_type(), "rq");
+   q->data.ray_query = true;
+   nir_deref_instr *deref = nir_build_deref_var(&b, q);
+   if (query == TYPED_ARRAY)
+      deref = nir_build_deref_array_imm(&b, deref, 0);
+   nir_def *rq = &deref->def;
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+   for (unsigned i = 0; i < (other_flags == flags ? 1 : 2); ++i) {
+      if (query == TYPED_UNINITIALIZED)
+         break;
+      if (i)
+         nir_push_if(&b, nir_ieq_imm(&b, gid, 0));
+      nir_rq_initialize(&b, rq, nir_imm_int64(&b, 0x100000000ull),
+                        nir_imm_int(&b, i ? other_flags : flags),
+                        nir_imm_int(&b, 0xff), nir_imm_vec3(&b, 0, 0, 0),
+                        nir_imm_float(&b, 0.001f), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 100.0f));
+      if (i)
+         nir_pop_if(&b, NULL);
+   }
+   if (query == TYPED_COPIED) {
+      nir_variable *copy =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "copy");
+      copy->data.ray_query = true;
+      nir_copy_var(&b, copy, q);
+   }
+
+   nir_def *count = nir_imm_int(&b, 0);
+   if (body == TYPED_NO_LOOP) {
+      (void)nir_rq_proceed(&b, 1, rq);
+      count = nir_rq_load(&b, 1, 32, rq, .committed = false,
+         .ray_query_value = nir_ray_query_value_intersection_type);
+   } else {
+      nir_variable *hits =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "hits");
+      nir_store_var(&b, hits, count, 1);
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_def *type = nir_rq_load(&b, 1, 32, rq, .committed = false,
+         .ray_query_value = nir_ray_query_value_intersection_type);
+      if (body != TYPED_BOX) {
+         nir_push_if(&b, nir_ieq_imm(&b, type, 0));
+         if (body == TYPED_ALPHA_COUNT) {
+            nir_store_var(&b, hits,
+                          nir_iadd_imm(&b, nir_load_var(&b, hits), 1), 1);
+         }
+         nir_rq_confirm_intersection(&b, rq);
+         nir_pop_if(&b, NULL);
+      }
+      if (body == TYPED_BOX || body == TYPED_BOTH) {
+         nir_push_if(&b, nir_ieq_imm(&b, type, 1));
+         nir_rq_generate_intersection(&b, rq, nir_imm_float(&b, 2.5f));
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_loop(&b, NULL);
+      count = nir_iadd(&b, nir_load_var(&b, hits),
+                       nir_rq_load(&b, 1, 32, rq, .committed = true,
+                          .ray_query_value =
+                             nir_ray_query_value_intersection_t));
+   }
+   nir_store_global(&b, count, nir_imm_int64(&b, 0x200000100ull),
+                    .align_mul = 4, .write_mask = 1);
+   if (query != TYPED_COPIED)
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   nir_validate_shader(b.shader, "build_typed_shader");
+   return b.shader;
+}
+
+struct typed_ops {
+   unsigned types, confirms, generates, any;
+};
+
+static struct typed_ops
+count_typed_ops(nir_shader *nir)
+{
+   struct typed_ops ops = {0};
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            ops.types += intr->intrinsic == nir_intrinsic_rq_load &&
+                         !nir_intrinsic_committed(intr);
+            ops.confirms +=
+               intr->intrinsic == nir_intrinsic_rq_confirm_intersection;
+            ops.generates +=
+               intr->intrinsic == nir_intrinsic_rq_generate_intersection;
+            ops.any += nir_intrinsic_is_ray_query(intr->intrinsic);
+         }
+      }
+   }
+   return ops;
+}
+
+/* The ray flags rule out every candidate the shader handles. */
+static void
+check_type_promotes(enum typed_body body, uint32_t flags, uint32_t other_flags,
+                    uint32_t expected_control)
+{
+   nir_shader *nir = build_typed_shader(body, TYPED_PLAIN, flags, other_flags);
+   CHECK(!agx3b_nir_ray_query_can_use_compact_scs(nir, true));
+   CHECK(agx_nir_opt_gen1_candidate_type(nir));
+   nir_validate_shader(nir, "agx_nir_opt_gen1_candidate_type");
+   const struct typed_ops ops = count_typed_ops(nir);
+   CHECK(!ops.types && !ops.confirms && !ops.generates);
+   CHECK(!agx_nir_opt_gen1_candidate_type(nir));
+   if (other_flags == flags) {
+      check_compact_shader(nir, flags, expected_control, false, false);
+   } else {
+      CHECK(agx3b_nir_ray_query_can_use_compact_scs(nir, true));
+      ralloc_free(nir);
+   }
+}
+
+/* The shader still handles a candidate, whether or not its type is known. */
+static void
+check_type_stays(enum typed_body body, enum typed_query query, uint32_t flags,
+                 uint32_t other_flags, bool folds)
+{
+   nir_shader *nir = build_typed_shader(body, query, flags, other_flags);
+   CHECK(agx_nir_opt_gen1_candidate_type(nir) == folds);
+   nir_validate_shader(nir, "agx_nir_opt_gen1_candidate_type");
+   const struct typed_ops ops = count_typed_ops(nir);
+   CHECK((ops.types == 0) == folds);
+   CHECK(ops.confirms || ops.generates);
+   if (!folds) {
+      CHECK(ops.confirms == (body != TYPED_BOX));
+      CHECK(ops.generates == (body == TYPED_BOX || body == TYPED_BOTH));
+   }
+   CHECK(!agx3b_nir_ray_query_can_use_compact_scs(nir, true));
+   ralloc_free(nir);
+}
+
+static void
+check_candidate_types(void)
+{
+   /* Opaque, CullNoOpaque or SkipTriangles leave no triangle to test. */
+   check_type_promotes(TYPED_ALPHA_TEST, 0x1u, 0x1u, 0x4922u);
+   check_type_promotes(TYPED_ALPHA_TEST, 0x201u, 0x201u, 0x4922u);
+   check_type_promotes(TYPED_ALPHA_TEST, 0x80u, 0x80u, 0x00040122u);
+   check_type_promotes(TYPED_ALPHA_TEST, 0x100u, 0x100u, 0x40000122u);
+   check_type_promotes(TYPED_ALPHA_COUNT, 0x1u, 0x1u, 0x4922u);
+   /* SkipAABBs leaves no box to intersect. */
+   check_type_promotes(TYPED_BOX, 0x200u, 0x200u, 0x0122u);
+   /* Two initializers may rule out triangles each in its own way. */
+   check_type_promotes(TYPED_ALPHA_TEST, 0x1u, 0x80u, 0);
+
+   check_type_stays(TYPED_ALPHA_TEST, TYPED_PLAIN, 0x0u, 0x0u, false);
+   check_type_stays(TYPED_ALPHA_TEST, TYPED_PLAIN, 0x2u, 0x2u, false);
+   check_type_stays(TYPED_ALPHA_TEST, TYPED_PLAIN, 0x3u, 0x3u, false);
+   check_type_stays(TYPED_ALPHA_TEST, TYPED_PLAIN, 0x40u, 0x40u, false);
+   check_type_stays(TYPED_ALPHA_TEST, TYPED_PLAIN, 0x200u, 0x200u, true);
+   check_type_stays(TYPED_ALPHA_TEST, TYPED_PLAIN, 0x202u, 0x202u, true);
+   check_type_stays(TYPED_BOX, TYPED_PLAIN, 0x1u, 0x1u, true);
+   check_type_stays(TYPED_BOTH, TYPED_PLAIN, 0x1u, 0x1u, true);
+   check_type_stays(TYPED_BOTH, TYPED_PLAIN, 0x200u, 0x200u, true);
+   /* Initializers that disagree. */
+   check_type_stays(TYPED_ALPHA_TEST, TYPED_PLAIN, 0x1u, 0x0u, false);
+   check_type_stays(TYPED_ALPHA_TEST, TYPED_PLAIN, 0x0u, 0x1u, false);
+   check_type_stays(TYPED_BOTH, TYPED_PLAIN, 0x1u, 0x200u, false);
+   /* Queries whose initializers are not known to be all of them. */
+   check_type_stays(TYPED_ALPHA_TEST, TYPED_ARRAY, 0x1u, 0x1u, false);
+   check_type_stays(TYPED_ALPHA_TEST, TYPED_COPIED, 0x1u, 0x1u, false);
+   check_type_stays(TYPED_ALPHA_TEST, TYPED_UNINITIALIZED, 0x1u, 0x1u, false);
+
+   /* The type can be all that is read of a query. */
+   nir_shader *nir =
+      build_typed_shader(TYPED_NO_LOOP, TYPED_PLAIN, 0x200u, 0x200u);
+   CHECK(count_typed_ops(nir).any == 3);
+   CHECK(agx_nir_opt_gen1_candidate_type(nir));
+   CHECK(count_typed_ops(nir).any == 0);
+   ralloc_free(nir);
+}
+
+static void
 check_candidate_fallback(enum rq_test_kind kind, uint32_t flags,
                          bool dynamic_flags)
 {
@@ -302,9 +566,7 @@ check_candidate_fallback(enum rq_test_kind kind, uint32_t flags,
       .payload_uniform = 118,
       .bvh_uniform = 96,
       .status_uniform = 128,
-      .instance_traversal = true,
       .candidates = true,
-      .as_table_first = 2048,
       .launch_header = 0x210000,
       .context_uniform = 160,
       .as_table_uniform = 164,
@@ -377,6 +639,8 @@ check_compact_runtime_bodies(void)
 int
 main(void)
 {
+   glsl_type_singleton_init_or_ref();
+
    /* Opaque-only & safe-flag empty-loop ray queries use compact 88 B/thread SCS. */
    check_compact_lowering(RQ_EMPTY_LOOP, 0x1u, 0x4922u, false, false);
    check_compact_lowering(RQ_EMPTY_LOOP, 0x1u | 0x4u | 0x8u | 0x200u,
@@ -420,7 +684,21 @@ main(void)
    check_compact_lowering(RQ_EMPTY_LOOP, 0x2u, 0x9122u, false, false);
    check_compact_lowering(RQ_EMPTY_LOOP, 0xc0u, 0x40009122u, false, false);
 
+   /* The same loops with the first Proceed rotated out in front. A shader that
+    * can tell if the loop was entered observes candidates. */
+   check_compact_lowering(RQ_ROTATED_EMPTY, 0x0u, 0x0122u, true, false);
+   check_compact_lowering(RQ_ROTATED_EMPTY, 0x1u, 0x4922u, false, false);
+   check_compact_lowering(RQ_ROTATED_EMPTY, 0x4u | 0x200u, 0x0122u, true, false);
+   check_compact_lowering(RQ_ROTATED_EMPTY, 0xc0u, 0x40009122u, false, false);
+   check_compact_lowering(RQ_ROTATED_EMPTY_COMPARE, 0x0u, 0x0122u, true, false);
+   check_candidate_fallback(RQ_ROTATED_ELSE_STORE, 0x0u, false);
+   check_candidate_fallback(RQ_ROTATED_LIVE_PHI, 0x0u, false);
+   check_candidate_fallback(RQ_ROTATED_LATCH_OTHER_QUERY, 0x0u, false);
+   check_candidate_fallback(RQ_ROTATED_ALPHA_TEST, 0x0u, false);
+
+   check_candidate_types();
    check_compact_runtime_bodies();
+   glsl_type_singleton_decref();
    puts("agx3b_compact_rq: PASS");
    return 0;
 }

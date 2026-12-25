@@ -80,17 +80,13 @@ nir_progress(bool progress, nir_function_impl *impl, nir_metadata preserved)
    if (!(preserved & nir_metadata_dominance))
       assert(!(preserved & nir_metadata_dominance_lca));
 
-   /* If we discard valid liveness information, immediately free the
-    * liveness information for each block. For large shaders, it can
-    * consume a huge amount of memory, and it's usually not immediately
-    * needed after dirtying.
+   /* If we discard liveness information, immediately free it for each block.
+    * For large shaders, it can consume a huge amount of memory, and it's
+    * usually not immediately needed after dirtying. Don't check the valid bit:
+    * adding a def clears it without freeing anything.
     */
-   if ((impl->valid_metadata & ~preserved) & nir_metadata_live_defs) {
-      nir_foreach_block(block, impl) {
-         u_sparse_bitset_free(&block->live_in);
-         u_sparse_bitset_free(&block->live_out);
-      }
-   }
+   if (!(preserved & nir_metadata_live_defs))
+      nir_free_live_defs_impl(impl);
 
    impl->valid_metadata &= preserved;
    return progress;
@@ -111,14 +107,12 @@ nir_metadata_invalidate(nir_shader *shader)
       unsigned instr_idx = UINT32_MAX;
       unsigned block_idx = UINT32_MAX;
 
+      nir_free_live_defs_impl(impl);
+
       nir_foreach_block_unstructured(block, impl) {
          /* This creates an index that is non-unique, backwards and very large. */
          block->index = (block_idx-- & 0xf) + 0xfffffff0;
 
-         if (impl->valid_metadata & nir_metadata_live_defs) {
-            u_sparse_bitset_free(&block->live_in);
-            u_sparse_bitset_free(&block->live_out);
-         }
          u_sparse_bitset_init(&block->live_in, impl->ssa_alloc, NULL);
          u_sparse_bitset_init(&block->live_out, impl->ssa_alloc, NULL);
 

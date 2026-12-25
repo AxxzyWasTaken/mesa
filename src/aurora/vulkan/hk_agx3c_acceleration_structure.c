@@ -79,8 +79,20 @@ static const uint32_t agx3_plan_pairs_spv[] = {
 #include "bvh/hk_agx3c_legacy_plan_pairs.spv.h"
 };
 
+static const uint32_t agx3_plan_collapse_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_collapse.spv.h"
+};
+
 static const uint32_t agx3_plan_fused_spv[] = {
 #include "bvh/hk_agx3c_legacy_plan_fused.spv.h"
+};
+
+static const uint32_t agx3_plan_fused_area_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_fused_area.spv.h"
+};
+
+static const uint32_t agx3_plan_fused_pairs_spv[] = {
+#include "bvh/hk_agx3c_legacy_plan_fused_pairs.spv.h"
 };
 
 static const uint32_t agx3_refit_spv[] = {
@@ -123,6 +135,27 @@ hk_m5_agx3_refit_spirv(size_t *size_B)
 {
    *size_B = sizeof(agx3_refit_spv);
    return agx3_refit_spv;
+}
+
+const uint32_t *
+hk_m5_agx3_plan_spirv(bool fused, bool pairs, bool area_or_collapse,
+                      size_t *size_B)
+{
+   if (fused && pairs) {
+      *size_B = sizeof(agx3_plan_fused_pairs_spv);
+      return agx3_plan_fused_pairs_spv;
+   }
+   if (fused) {
+      *size_B = area_or_collapse ? sizeof(agx3_plan_fused_area_spv)
+                                 : sizeof(agx3_plan_fused_spv);
+      return area_or_collapse ? agx3_plan_fused_area_spv : agx3_plan_fused_spv;
+   }
+   if (area_or_collapse) {
+      *size_B = sizeof(agx3_plan_collapse_spv);
+      return agx3_plan_collapse_spv;
+   }
+   *size_B = pairs ? sizeof(agx3_plan_pairs_spv) : sizeof(agx3_plan_spv);
+   return pairs ? agx3_plan_pairs_spv : agx3_plan_spv;
 }
 
 static void hk_flush_buffer_write_cp(VkCommandBuffer);
@@ -398,6 +431,10 @@ static_assert(sizeof(struct hk_agx3_leaf_args) == 40, "native node push ABI");
 static_assert(sizeof(struct hk_agx3_envelope_job) == 48, "native envelope job ABI");
 static_assert(sizeof(struct hk_agx3_envelope_args) == 64, "native envelope push ABI");
 static_assert(sizeof(struct hk_agx3_plan_node) == 16, "native planner node ABI");
+static_assert(sizeof(struct hk_agx3_plan_forest) == sizeof(struct hk_agx3_leaf_job) &&
+              offsetof(struct hk_agx3_plan_forest, parent) + 4 <=
+                 offsetof(struct hk_agx3_leaf_job, root_slot),
+              "plan_forest budgets/links must not overlap job words written in classify");
 static_assert(sizeof(struct hk_agx3_plan_state) == 32, "native planner state ABI");
 static_assert(sizeof(struct hk_agx3_plan_args) == 120, "native planner push ABI");
 /* The M5 layout: the plan state, then the node encoding dispatch arguments
@@ -465,6 +502,19 @@ version_refit_reads(nir_shader *nir)
 {
    return nir_shader_instructions_pass(nir, version_refit_read,
                                        nir_metadata_none, NULL);
+}
+
+/* Without soft faults every refit read needs a residency check, so the shader
+ * carries both read paths and picks one at execution time. With soft faults
+ * only stores and atomics need checks. The deferred sparse twin covers those as
+ * it does for the other builder shaders, and keeps the refit free of them until
+ * the device has a sparse residency buffer. */
+bool
+hk_m5_direct_refit_versions_reads(const struct hk_device *dev)
+{
+   return dev->vk.enabled_features.sparseResidencyBuffer &&
+          agx_chip_g17_m5(dev->dev.chip) &&
+          !hk_sparse_buffer_unmapped(&dev->dev);
 }
 
 VkResult
@@ -535,8 +585,7 @@ get_pipeline_spv(struct hk_device *dev, const char *name, const uint32_t *spv,
    };
    const bool direct_refit = spv == agx3_direct_refit_spv ||
       spv == agx3_direct_refit_f32_spv || spv == agx3_direct_refit_f16_spv;
-   if (direct_refit && dev->vk.enabled_features.sparseResidencyBuffer &&
-       agx_chip_g17_m5(dev->dev.chip)) {
+   if (direct_refit && hk_m5_direct_refit_versions_reads(dev)) {
       result = hk_m5_direct_refit_stage_to_nir(&dev->vk, &pipeline_info.stage,
                                                &builtin.nir);
       if (result != VK_SUCCESS)
@@ -671,13 +720,21 @@ struct hk_m5_build_item {
    struct hk_m5_plan_schedule schedule;
 };
 
-static_assert(VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR == 1u,
+static_assert(sizeof(struct hk_agx3_plan_forest) == sizeof(struct hk_agx3_leaf_job) &&
+              offsetof(struct hk_agx3_plan_forest, height) <=
+                 offsetof(struct hk_agx3_leaf_job, root_slot),
+              "plan forests lie in the jobs, clear of the words phase 2 writes");
+static_assert(VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR ==
+                 HK_AGX3_PLAN_BUILD_ALLOW_UPDATE,
               "agx3c_legacy_plan.comp tests build_flags bit 0 for allow_update");
-static_assert(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR == 8u,
+static_assert(VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR ==
+                 HK_AGX3_PLAN_BUILD_PREFER_FAST_BUILD,
               "agx3c_legacy_plan.comp tests build_flags bit 3 for prefer_fast_build");
+static_assert(HK_M5_PLAN_COLLAPSE == HK_AGX3_PLAN_COLLAPSE,
+              "HK_M5_PLAN_COLLAPSE must match HK_AGX3_PLAN_COLLAPSE");
 
 /* Plans and encodes a batch of non-update M5 structures phase by phase so
- * independent builds share each CDM barrier. Small unpaired builds
+ * independent builds share each CDM barrier. Small builds
  * (node_bound <= HK_AGX3_PLAN_FUSED_MAX_NODES) finish in one group during
  * phase 0. Because instance encoding derives table offsets from the plan state
  * and leaf_bound, node encoding, envelopes, and retained plan saves write
@@ -695,7 +752,10 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
 
    enum {
       STAGE_PLAN,
+      STAGE_PLAN_COLLAPSE,
       STAGE_PLAN_FUSED,
+      STAGE_PLAN_FUSED_AREA,
+      STAGE_PLAN_FUSED_PAIRS,
       STAGE_PLAN_PAIRS,
       STAGE_NODE,
       STAGE_NODE_PAIRS,
@@ -711,9 +771,20 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    } stages[STAGE_COUNT] = {
       [STAGE_PLAN] = {"hk-agx3-plan", agx3_plan_spv, sizeof(agx3_plan_spv),
                       sizeof(struct hk_agx3_plan_args)},
+      [STAGE_PLAN_COLLAPSE] = {"hk-agx3-plan-collapse", agx3_plan_collapse_spv,
+                               sizeof(agx3_plan_collapse_spv),
+                               sizeof(struct hk_agx3_plan_args)},
       [STAGE_PLAN_FUSED] = {"hk-agx3-plan-fused", agx3_plan_fused_spv,
                             sizeof(agx3_plan_fused_spv),
                             sizeof(struct hk_agx3_plan_args)},
+      [STAGE_PLAN_FUSED_AREA] = {"hk-agx3-plan-fused-area",
+                                 agx3_plan_fused_area_spv,
+                                 sizeof(agx3_plan_fused_area_spv),
+                                 sizeof(struct hk_agx3_plan_args)},
+      [STAGE_PLAN_FUSED_PAIRS] = {"hk-agx3-plan-fused-pairs",
+                                  agx3_plan_fused_pairs_spv,
+                                  sizeof(agx3_plan_fused_pairs_spv),
+                                  sizeof(struct hk_agx3_plan_args)},
       [STAGE_PLAN_PAIRS] = {"hk-agx3-plan-pairs", agx3_plan_pairs_spv,
                             sizeof(agx3_plan_pairs_spv),
                             sizeof(struct hk_agx3_plan_args)},
@@ -746,22 +817,26 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
    for (uint32_t i = 0; i < count; ++i) {
       assert(!static_batch || (!items[i].save && !items[i].retained_offset &&
                                !items[i].retained_bytes));
-      const bool fused = hk_m5_plan_is_fused(
-         items[i].plan.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES, items[i].pairs);
-      const unsigned plan_stage = items[i].pairs ? STAGE_PLAN_PAIRS :
-                                  (fused ? STAGE_PLAN_FUSED : STAGE_PLAN);
+      const bool fused = hk_m5_plan_is_fused(items[i].plan.node_bound,
+                                             HK_AGX3_PLAN_FUSED_MAX_NODES);
+      const bool by_area = HK_AGX3_PLAN_BY_AREA(items[i].plan.build_flags);
       const unsigned node_stage = items[i].pairs ? STAGE_NODE_PAIRS : STAGE_NODE;
-      const bool use_binary_collapse =
-         hk_m5_plan_use_binary_collapse(items[i].plan.build_flags);
       assert(!items[i].save ||
              (items[i].plan.build_flags &
               VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR));
-      assert(!items[i].pairs ||
-             (!fused && !items[i].save && !use_binary_collapse));
-      items[i].schedule = hk_m5_schedule_plan(items[i].plan.leaf_bound, fused,
-                                              use_binary_collapse);
+      assert(!items[i].pairs || (!items[i].save && by_area));
+      items[i].schedule = hk_m5_schedule_plan(fused, by_area);
       rounds = MAX2(rounds, items[i].schedule.count);
-      needed_mask |= (1u << plan_stage) | (1u << node_stage);
+      if (fused) {
+         needed_mask |= 1u << (items[i].pairs ? STAGE_PLAN_FUSED_PAIRS
+                               : by_area      ? STAGE_PLAN_FUSED_AREA
+                                              : STAGE_PLAN_FUSED);
+      } else {
+         needed_mask |= 1u << (items[i].pairs ? STAGE_PLAN_PAIRS : STAGE_PLAN);
+         if (by_area)
+            needed_mask |= 1u << STAGE_PLAN_COLLAPSE;
+      }
+      needed_mask |= 1u << node_stage;
       if (items[i].save)
          save_states[save_count++] = items[i].save;
    }
@@ -782,67 +857,54 @@ hk_cmd_build_agx3_batch_from_ir(VkCommandBuffer command_buffer,
       }
    }
 
-   /* Fused plans, initialization and retained IR saves run together.
-    * Within each round, dispatch indirect HK_M5_PLAN_EXPAND work before
-    * direct phases so any deferred pure-SSBO visibility flush materializes
-    * once at the round boundary instead of mid-round between independent
-    * builds. */
+   /* Fused plans, initialization and retained IR saves run together. All
+    * planning phases use fixed direct dispatches; only the final node-encoding
+    * dispatch consumes indirect arguments. */
    unsigned bound_stage = STAGE_COUNT;
    for (unsigned p = 0; p < rounds; p++) {
-      bool indirect = p + 1 == rounds;
-      for (unsigned pass = 0; pass < 2; ++pass) {
-         const bool want_expand = pass == 0;
-         for (uint32_t i = 0; i < count; ++i) {
-            const struct hk_m5_plan_schedule *schedule = &items[i].schedule;
-            if (p >= schedule->count)
-               continue;
+      for (uint32_t i = 0; i < count; ++i) {
+         const struct hk_m5_plan_schedule *schedule = &items[i].schedule;
+         if (p >= schedule->count)
+            continue;
 
-            const unsigned phase = schedule->phase[p];
-            if ((phase == HK_M5_PLAN_EXPAND) != want_expand)
-               continue;
-
-            const struct hk_agx3_plan_args *args = &items[i].plan;
-            const bool fused = schedule->count == 1;
-            indirect |= p + 1 < schedule->count &&
-                        schedule->phase[p + 1] == HK_M5_PLAN_EXPAND;
-            const unsigned stage = items[i].pairs ? STAGE_PLAN_PAIRS :
-                                   (fused ? STAGE_PLAN_FUSED : STAGE_PLAN);
-            if (bound_stage != stage) {
-               vk_common_CmdBindPipeline(command_buffer,
-                                         VK_PIPELINE_BIND_POINT_COMPUTE,
-                                         pipeline[stage]);
-               bound_stage = stage;
-            }
-            struct hk_agx3_plan_args push = *args;
-            push.phase = phase;
-            vk_common_CmdPushConstants(command_buffer, layout[stage],
-                                       VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                       sizeof(push), &push);
-            if (phase == HK_M5_PLAN_EXPAND) {
-               hk_cmd_dispatch_indirect_addr(
-                  command_buffer, args->state + HK_AGX3_PLAN_ENCODE_DISPATCH);
-            } else {
-               unsigned threads = args->node_bound;
-               if (fused)
-                  threads = HK_AGX3_PLAN_FUSED_GROUP_SIZE;
-               else if (phase == HK_M5_PLAN_LINK)
-                  threads = args->node_bound > args->leaf_bound
-                               ? args->node_bound - args->leaf_bound : 1;
-               else if (phase == HK_M5_PLAN_DRAIN || phase == HK_M5_PLAN_PREFIX)
-                  threads = 64;
-               else if (phase == HK_M5_PLAN_FINISH || phase == HK_M5_PLAN_ADVANCE)
-                  threads = 1;
-               hk_cmd_dispatch_unaligned(command_buffer, threads, 1, 1);
-            }
+         const unsigned phase = schedule->phase[p];
+         const struct hk_agx3_plan_args *args = &items[i].plan;
+         const bool fused = schedule->count == 1;
+         const bool by_area = HK_AGX3_PLAN_BY_AREA(args->build_flags);
+         const unsigned stage =
+            fused ? (items[i].pairs ? STAGE_PLAN_FUSED_PAIRS
+                     : by_area      ? STAGE_PLAN_FUSED_AREA
+                                    : STAGE_PLAN_FUSED)
+            : phase == HK_M5_PLAN_COLLAPSE ? STAGE_PLAN_COLLAPSE
+            : items[i].pairs ? STAGE_PLAN_PAIRS : STAGE_PLAN;
+         if (bound_stage != stage) {
+            vk_common_CmdBindPipeline(command_buffer,
+                                      VK_PIPELINE_BIND_POINT_COMPUTE,
+                                      pipeline[stage]);
+            bound_stage = stage;
          }
+         struct hk_agx3_plan_args push = *args;
+         push.phase = phase;
+         vk_common_CmdPushConstants(command_buffer, layout[stage],
+                                    VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                    sizeof(push), &push);
+         unsigned threads = args->node_bound;
+         if (fused)
+            threads = HK_AGX3_PLAN_FUSED_GROUP_SIZE;
+         else if (phase == HK_M5_PLAN_LINK || phase == HK_M5_PLAN_COLLAPSE ||
+                  phase == HK_M5_PLAN_CLASSIFY)
+            threads = args->node_bound > args->leaf_bound
+                         ? args->node_bound - args->leaf_bound : 1;
+         else if (phase == HK_M5_PLAN_FINISH)
+            threads = 1;
+         hk_cmd_dispatch_unaligned(command_buffer, threads, 1, 1);
       }
       if (p == 0 && save_count) {
          hk_m5_refit_ptrs(command_buffer, save_states, save_count,
                           HK_M5_REFIT_SAVE_IR);
          bound_stage = STAGE_COUNT;
       }
-      /* Both expansion and final encoding consume indirect arguments. */
-      vk_bvh_build_barrier_compute_to_compute(command_buffer, indirect);
+      vk_bvh_build_barrier_compute_to_compute(command_buffer, p + 1 == rounds);
    }
 
    /* Encode nodes, save retained plans, and emit envelopes for every build in
@@ -1232,8 +1294,8 @@ hk_m5_partition_updates(
 }
 
 /* The arguments of one refit phase of one structure (hk_m5_refit_args) and
- * its thread count. The save phases write the destination; the others read
- * the source, which an update may share with its destination. */
+ * its thread count. The layout is that of the destination; the shader finds
+ * what an update's source keeps, whose bound can be another. */
 static bool
 hk_m5_refit_args_init(struct hk_cmd_buffer *cmd,
                       const struct vk_acceleration_structure_build_state *state,
@@ -1248,9 +1310,8 @@ hk_m5_refit_args_init(struct hk_cmd_buffer *cmd,
    const VkAccelerationStructureBuildGeometryInfoKHR *info = state->build_info;
    VK_FROM_HANDLE(vk_acceleration_structure, dst, info->dstAccelerationStructure);
    VK_FROM_HANDLE(vk_acceleration_structure, src, info->srcAccelerationStructure);
-   const bool save = phase == HK_M5_REFIT_SAVE_IR ||
-                     phase == HK_M5_REFIT_SAVE_PLAN;
-   const uint64_t base = vk_acceleration_structure_get_va(save ? dst : src);
+   const bool update = info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+   const uint64_t base = vk_acceleration_structure_get_va(dst);
    const uint64_t retained_offset = hk_agx3_retained_offset(state);
    const uint64_t scratch = info->scratchData.deviceAddress;
    const uint64_t encode = scratch + state->scratch.header_offset +
@@ -1270,10 +1331,10 @@ hk_m5_refit_args_init(struct hk_cmd_buffer *cmd,
       .plan_state = encode + layout.state,
       .plan_envelope = encode + layout.envelope,
       .plan = base + hk_m5_plan_offset(state),
-      .plan_copy = vk_acceleration_structure_get_va(dst) + hk_m5_plan_offset(state),
+      .source = update ? vk_acceleration_structure_get_va(src) : 0,
       .output_bvh = hk_as_native_va(dst),
       .resource_id = phase == HK_M5_REFIT_REFIT ? dst->driver_resource_id : 0,
-      .plan_flags = info->mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR
+      .plan_flags = !update
          ? HK_M5_REFIT_INIT_PLAN |
               (vk_get_as_geometry_type(info) == VK_GEOMETRY_TYPE_TRIANGLES_KHR
                  ? HK_M5_REFIT_INDEX_LEAVES : 0)
@@ -1281,23 +1342,16 @@ hk_m5_refit_args_init(struct hk_cmd_buffer *cmd,
    };
    switch (phase) {
    case HK_M5_REFIT_PREPARE:
-      if (src == dst) {
-         out->plan_copy = 0;
-         *threads = MAX2(layout.node_bound - state->leaf_node_count,
-                         sizeof(struct vk_ir_header) / 4);
-         break;
-      }
-      FALLTHROUGH;
+      *threads = MAX2(layout.node_bound - state->leaf_node_count,
+                      sizeof(struct vk_ir_header) / 4);
+      break;
    case HK_M5_REFIT_SAVE_IR:
       *threads = MAX2(layout.node_bound, (sizeof(struct vk_ir_header) +
                state->internal_node_count * sizeof(struct vk_ir_box_node)) / 4);
       break;
-   case HK_M5_REFIT_COPY_PLAN:
-      *threads = HK_M5_PLAN_BYTES(layout.node_bound, state->leaf_node_count) / 4;
-      break;
    default:
-      /* Saving and refitting: a thread per IR node, which covers every
-       * leaf and every job. */
+      /* Saving, refitting and copying: a thread per IR node, which covers
+       * every leaf and every job. */
       *threads = layout.node_bound;
       break;
    }
@@ -1360,7 +1414,7 @@ hk_m5_native_build_config(VkDevice device,
     * so no build here takes the fused leaf+Morton path that 64-bit keys rule
     * out. When the leaf count fits in 16-bit indices (<= 65534, reserving
     * 0xFFFF for VK_BVH_INVALID_NODE), pack the Morton code and leaf index
-    * into 8 bytes. This keeps workgroup sort storage at 8 KiB. The runtime
+    * into 8 bytes. This keeps workgroup sort storage at 16 KiB. The runtime
     * can use an extra Morton bit per axis when the leaf index fits in 13 bits.
     * Larger TLAS builds use the 12-byte 21-bit/axis key64_id_pair path. */
    if (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
@@ -1369,9 +1423,18 @@ hk_m5_native_build_config(VkDevice device,
          state->config.packed_u64_keys = true;
       else
          state->config.u64_keys = true;
+      /* A world is much wider than it is tall. Cells squashed to its shape put
+       * instances that are far apart on the ground next to each other in the
+       * sort, out of reach of the few neighbours H-PLOC looks at. */
+      state->config.uniform_morton =
+         state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    }
+   state->config.hploc_merge_credit =
+      state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
+   /* agx3c_legacy_envelope.comp refuses infinite bounds. */
+   state->config.finite_instance_bounds = true;
    /* The upstream runtime always builds the internal topology; the former
     * single-leaf shortcut needed a runtime hook this base does not have. */
 }
@@ -1399,6 +1462,9 @@ hk_m5_update_scratch_size(VkDevice device,
 }
 
 static_assert(sizeof(struct hk_m5_refit_args) == 120, "M5 refit task ABI");
+static_assert(offsetof(struct vk_ir_header, driver_internal) ==
+                 HK_M5_RETAINED_LEAF_BOUND_WORD * sizeof(uint32_t),
+              "M5 retained leaf bound");
 static_assert(sizeof(struct hk_m5_envelope_args) == 48, "M5 envelope push ABI");
 static_assert(sizeof(struct libagx_m5_as_metadata) == LIBAGX_M5_AS_METADATA_BYTES,
               "M5 trailer ABI");
@@ -1412,7 +1478,7 @@ static_assert(offsetof(struct hk_m5_retained_job, leaf_job) == 4 &&
               offsetof(struct hk_m5_retained_job, triangle_offsets) ==
                  offsetof(struct hk_agx3_leaf_job, triangle_offsets),
               "M5 retained job fields");
-static_assert(sizeof(struct hk_m5_direct_refit_task) == 96, "M5 direct refit task ABI");
+static_assert(sizeof(struct hk_m5_direct_refit_task) == 104, "M5 direct refit task ABI");
 static_assert(sizeof(struct hk_m5_direct_refit_range) == 8, "M5 direct refit range ABI");
 static_assert(sizeof(struct hk_m5_direct_refit_args) == 24, "M5 direct refit push ABI");
 static_assert(sizeof(struct hk_m5_direct_refit_grid_args) == 40, "M5 direct refit grid ABI");
@@ -1677,23 +1743,15 @@ hk_m5_prepare_direct_triangles(VkCommandBuffer commandBuffer,
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return false;
       }
-      const uint64_t retained_offset = hk_agx3_retained_offset(state);
-      const uint64_t plan_offset = hk_m5_plan_offset(state);
-      const uint64_t plan = vk_acceleration_structure_get_va(dst) + plan_offset;
+      /* The grid pass adds what the structure keeps. */
       tasks[u] = (struct hk_m5_direct_refit_task){
-         .plan = plan,
+         .structure = vk_acceleration_structure_get_va(dst),
          .intermediate_bvh = scratch + state->scratch.ir_offset,
          .output_bvh = hk_as_native_va(dst),
-         .arrivals = plan + HK_M5_PLAN_ARRIVALS(layout.node_bound),
          .node_status = encode + layout.node_status,
          .envelope_status = encode + layout.envelope_status,
          .geometries = geom_table.gpu,
-         .retained_offset = retained_offset,
-         .retained_bytes = plan_offset - retained_offset +
-                           HK_M5_PLAN_BYTES(layout.node_bound, state->leaf_node_count),
          .root_offset = state->leaf_node_count * sizeof(struct vk_ir_triangle_node),
-         .leaf_bound = state->leaf_node_count,
-         .node_bound = layout.node_bound,
          .resource_id = dst->driver_resource_id,
          .geometry_count = g_out,
          .max_groups = groups,
@@ -1963,8 +2021,8 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
    /* Every update's node jobs, in one dispatch. Dispatch indirect node
     * encoding first so the deferred pure-SSBO visibility flush lands once
     * right after PREFIX/envelopes instead of serializing node encoding behind
-    * out-of-place SAVE_IR / COPY_PLAN dispatches (which write disjoint dst
-    * retained IR and plan storage). */
+    * out-of-place COPY dispatches (which write disjoint dst retained IR and
+    * plan storage). */
    uint32_t stack_copy_order[32];
    uint32_t *copy_order = count <= ARRAY_SIZE(stack_copy_order)
       ? stack_copy_order : malloc(count * sizeof(*copy_order));
@@ -2013,13 +2071,10 @@ hk_update_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
    hk_cmd_dispatch_indirect_addr(commandBuffer, dispatch.gpu);
 
    if (copy_count == 1) {
-      hk_m5_refit(commandBuffer, &states[copy_order[0]], HK_M5_REFIT_SAVE_IR);
-      hk_m5_refit(commandBuffer, &states[copy_order[0]], HK_M5_REFIT_COPY_PLAN);
+      hk_m5_refit(commandBuffer, &states[copy_order[0]], HK_M5_REFIT_COPY);
    } else if (copy_count >= 2) {
       hk_m5_refit_batched(commandBuffer, states, copy_order, copy_count,
-                          HK_M5_REFIT_SAVE_IR, 0);
-      hk_m5_refit_batched(commandBuffer, states, copy_order, copy_count,
-                          HK_M5_REFIT_COPY_PLAN, 0);
+                          HK_M5_REFIT_COPY, 0);
    }
    if (copy_order != stack_copy_order)
       free(copy_order);
@@ -2107,13 +2162,7 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
          const VkGeometryTypeKHR geometry_type =
             vk_get_as_geometry_type(state->build_info);
          const bool updatable = flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
-         /* Small static builds stay on the single-workgroup fused planner;
-          * fast builds and updatable structures use binary collapse without
-          * pairing. Refit must keep one record per triangle because shared
-          * coordinates at build time can diverge on update. */
-         const bool pairs = hk_m5_plan_use_pairs(
-            geometry_type, layout.node_bound, HK_AGX3_PLAN_FUSED_MAX_NODES,
-            flags);
+         const bool pairs = hk_m5_plan_use_pairs(geometry_type, flags);
          const uint64_t scratch = state->build_info->scratchData.deviceAddress;
          const uint64_t encode = scratch + state->scratch.header_offset +
                                  sizeof(struct vk_ir_header);
@@ -2140,8 +2189,9 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
                .slot_bound = layout.slot_bound,
                .resource_id = dst->driver_resource_id,
                .geometry_type = geometry_type,
-               .build_flags = hk_m5_plan_encode_flags(
-                  geometry_type, state->leaf_node_count, flags),
+               .build_flags = flags,
+               .homogeneous_opacity =
+                  hk_m5_plan_homogeneous_opacity(state->build_info),
             },
             .node_status = encode + layout.node_status,
             .envelope_status = encode + layout.envelope_status,
@@ -2201,8 +2251,8 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
                         uint32_t build_count, uint32_t build_flags)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   static_assert(sizeof(struct hk_leaf_task) == 88, "leaf task shader ABI");
-   static_assert(offsetof(struct hk_leaf_task, first) == 80, "leaf task first ABI");
+   static_assert(sizeof(struct hk_leaf_task) == 96, "leaf task shader ABI");
+   static_assert(offsetof(struct hk_leaf_task, first) == 88, "leaf task first ABI");
    assert(args->subgroup_size == 32);
    uint64_t task_count = 0;
    for (unsigned i = 0; i < build_count; ++i) {
@@ -2254,6 +2304,8 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
          .bvh = scratch + states[i].scratch.ir_offset,
          .header = scratch + states[i].scratch.header_offset,
          .ids = scratch + states[i].scratch.sort_buffer_offset[0],
+         .leaf_count = vk_dense_indirect_leaf_count(&states[i]),
+         .indirect_stride = states[i].indirect_stride,
       };
       for (unsigned j = 0; j < info->geometryCount; ++j) {
          const VkAccelerationStructureBuildRangeInfoKHR *range = &states[i].build_range_infos[j];
@@ -2297,6 +2349,7 @@ static const struct vk_acceleration_structure_build_ops hk_native_batched_leaf_b
    .init_update_scratch = hk_init_update_scratch,
    .encode = hk_encode_dispatch,
    .build_leaves = hk_build_leaves_batched,
+   .dense_indirect_leaves = true,
 };
 
 static const struct vk_acceleration_structure_build_ops hk_as_build_ops = {
@@ -2391,7 +2444,7 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
       /* Borealis's BVH node formats do not store propagated cull flags. */
       .root_flags_offset = 0,
       .morton_sort_workgroup_size = 512,
-      .morton_sort_kvs_per_thread = 2,
+      .morton_sort_kvs_per_thread = dev->m5_native_as ? 4 : 2,
       .propagate_cull_flags = false,
       /* The native builder refits updates (hk_update_batched). Without
        * this, the common code reports the build scratch size for updates,
@@ -2399,6 +2452,7 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
        * update scratch. */
       .has_update = dev->m5_native_as,
       .hploc_shuffle_max_leaves = dev->m5_native_as ? 4096 : 0,
+      .hploc_short_search_tlas = dev->m5_native_as,
       /* Sort Morton keys one dispatch per pass, matching GEN1, so later
        * workgroups never spin on earlier ones without forward-progress
        * guarantees. */
@@ -2437,8 +2491,10 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
 void
 hk_device_finish_accel_struct_state(struct hk_device *dev)
 {
-   if (hk_agx3_as_format_for_chip(dev->dev.chip) != HK_AGX3_AS_FORMAT_M5)
+   if (hk_agx3_as_format_for_chip(dev->dev.chip) != HK_AGX3_AS_FORMAT_M5) {
+      hk_gen1_rq_finish(dev);
       return;
+   }
    hk_host_as_device_finish(dev);
    hk_m5_rt_finish(dev);
    bool table_unmapped = true;
@@ -3035,6 +3091,26 @@ hk_m5_as_build_va_bounds(const struct hk_as_build_va_interval *iv,
    *max_end_out = max_end;
 }
 
+/* Whether any of the memory can have a second address, at which
+ * hk_as_build_va_intervals_conflict() would not find it. */
+static bool
+hk_as_build_intervals_may_alias(struct hk_device *dev,
+                                const struct hk_as_build_va_interval *iv,
+                                uint32_t count)
+{
+   /* A range is in the tree before the application can name an address in
+    * it. */
+   if (!count || !p_atomic_read(&dev->alias_ranges.count))
+      return false;
+
+   bool may_alias = false;
+   u_rwlock_rdlock(&dev->alias_ranges.lock);
+   for (uint32_t i = 0; i < count && !may_alias; ++i)
+      may_alias = hk_alias_ranges_overlap_locked(dev, iv[i].start, iv[i].end);
+   u_rwlock_rdunlock(&dev->alias_ranges.lock);
+   return may_alias;
+}
+
 static bool
 hk_m5_as_build_intervals_overlap_pending(
    const struct hk_as_build_pending *p,
@@ -3217,13 +3293,13 @@ hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd)
       const uint32_t qcopy_count =
          util_dynarray_num_elements(&local.qcopies, struct hk_as_pending_qcopy);
       const struct hk_as_pending_qcopy *qcopies = local.qcopies.data;
-      for (uint32_t i = 0; i < qcopy_count; ++i) {
+      if (qcopy_count == 1) {
          hk_cmd_copy_query_pool_results_immediate(
-            cmd, qcopies[i].pool, qcopies[i].first_query,
-            qcopies[i].query_count, qcopies[i].dst_buffer,
-            qcopies[i].dst_offset, qcopies[i].stride, qcopies[i].flags);
-         if (vk_command_buffer_has_error(&cmd->vk))
-            break;
+            cmd, qcopies[0].pool, qcopies[0].first_query,
+            qcopies[0].query_count, qcopies[0].dst_buffer,
+            qcopies[0].dst_offset, qcopies[0].stride, qcopies[0].flags);
+      } else {
+         hk_cmd_copy_query_pool_results_batch(cmd, qcopies, qcopy_count);
       }
    }
 
@@ -3263,7 +3339,6 @@ hk_as_build_barrier_entry_keeps(bool has_qcopies,
                                 VkPipelineStageFlags2 dst_stage,
                                 VkAccessFlags2 dst_access)
 {
-   (void)src_access;
    const VkPipelineStageFlags2 as_stages =
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
       VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_COPY_BIT_KHR;
@@ -3271,19 +3346,69 @@ hk_as_build_barrier_entry_keeps(bool has_qcopies,
       VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
    const VkPipelineStageFlags2 allowed = as_stages | copy_stages;
 
-   if (!dst_stage || ((src_stage | dst_stage) & ~allowed))
+   /* A D3D12 UAV barrier between two builds. vkd3d-proton records one on an
+    * acceleration structure as AS_BUILD | RAY_TRACING with AS reads and writes
+    * on both sides, and a global one on a compute queue adds COMPUTE and
+    * shader reads and writes. The later build joins the batch only if none of
+    * its memory conflicts with the pending builds, and only if addresses can
+    * tell (hk_m5_as_build_pending_try_queue()), and the flush records the
+    * dependency on both sides of the batch, so work before and after it stays
+    * ordered. Graphics stages drain: recorded in front of the batch, they
+    * would make its first builds wait for a render they do not depend on. */
+   const VkPipelineStageFlags2 uav_stages =
+      as_stages | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR;
+   const VkAccessFlags2 uav_access =
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   if ((dst_stage & as_stages) && !((src_stage | dst_stage) & ~uav_stages) &&
+       !((src_access | dst_access) & ~uav_access))
+      return true;
+
+   /* Compute-queue UAV / buffer-transition barriers (which add TOP_OF_PIPE on
+    * src, DRAW_INDIRECT + INDIRECT_COMMAND_READ on dst, or COPY/TRANSFER/CLEAR
+    * with transfer accesses) and post-build query-begin barriers
+    * (AS_BUILD[|COMPUTE|RT] -> AS_BUILD|COPY with AS_READ|TRANSFER_WRITE).
+    * Both scopes must include AS stages and stay strictly off graphics, host,
+    * and ALL_COMMANDS stages so repeating the dependency on both sides of the
+    * batch preserves ordering without pulling graphics work ahead of builds. */
+   const VkPipelineStageFlags2 copy_clear_stages =
+      copy_stages | VK_PIPELINE_STAGE_2_CLEAR_BIT;
+   const VkPipelineStageFlags2 q_src_stages =
+      uav_stages | copy_clear_stages | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+   const VkPipelineStageFlags2 q_dst_stages =
+      uav_stages | copy_clear_stages | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   const VkAccessFlags2 q_src_access =
+      uav_access | VK_ACCESS_2_TRANSFER_READ_BIT |
+      VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   const VkAccessFlags2 q_dst_access =
+      q_src_access |
+      ((dst_stage & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT)
+          ? VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+          : 0);
+   if ((src_stage & as_stages) && (dst_stage & as_stages) &&
+       !(src_stage & ~q_src_stages) && !(dst_stage & ~q_dst_stages) &&
+       !(src_access & ~q_src_access) && !(dst_access & ~q_dst_access))
+      return true;
+
+   if (!dst_stage)
       return false;
 
    /* Post-build barrier making AS build writes visible to AS reads
     * (e.g. CmdWriteAccelerationStructuresPropertiesKHR or a subsequent TLAS
     * build, which will drain on type/interval change). */
-   if (!(src_stage & ~as_stages) &&
+   if (!(src_stage & ~as_stages) && !(dst_stage & ~allowed) &&
        !(dst_access & ~VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR))
       return true;
 
-   /* Execution-only post-query-copy barrier (COPY/TRANSFER -> AS_BUILD with
-    * dstAccessMask == 0) once at least one AS query copy is pending. */
-   if (has_qcopies && dst_access == 0)
+   /* Execution-only post-query-copy barrier (e.g. COPY(TRANSFER_WRITE) ->
+    * AS_BUILD or COMPUTE|RT with dstAccessMask == 0) once at least one AS
+    * query copy is pending. Graphics stages still drain. */
+   if (has_qcopies && dst_access == 0 && !(src_stage & ~allowed) &&
+       !(dst_stage & ~(uav_stages | copy_stages)))
       return true;
 
    return false;
@@ -3339,6 +3464,16 @@ hk_as_build_pending_note_kept_barrier(struct hk_cmd_buffer *cmd,
       p->kept_dst_stages |= b->dstStageMask;
       p->kept_dst_access |= b->dstAccessMask;
    }
+}
+
+static void
+hk_as_build_pending_promote_kept_barrier(struct hk_as_build_pending *p)
+{
+   p->has_pre_barrier = true;
+   p->pre_src_stages |= p->kept_src_stages;
+   p->pre_src_access |= p->kept_src_access;
+   p->pre_dst_stages |= p->kept_dst_stages;
+   p->pre_dst_access |= p->kept_dst_access;
 }
 
 bool
@@ -3404,6 +3539,28 @@ hk_as_build_pending_try_queue_prop_writes(
       };
    }
 
+   const bool prop_may_alias = hk_as_build_intervals_may_alias(dev, iv, count);
+   /* A queued property write runs ahead of any already-queued query copy in
+    * this batch, so reject if the queried AS could overlap or alias a pending
+    * query copy destination across a kept barrier. */
+   if (pending_qcopies) {
+      if (p->had_kept_barrier && (p->may_alias || prop_may_alias)) {
+         if (iv != stack_iv)
+            free(iv);
+         return false;
+      }
+      for (uint32_t i = 0; i < count; ++i) {
+         for (uint32_t j = 0; j < pending_qcopies; ++j) {
+            if (iv[i].start < existing_qcopies[j].dst_end &&
+                existing_qcopies[j].dst_start < iv[i].end) {
+               if (iv != stack_iv)
+                  free(iv);
+               return false;
+            }
+         }
+      }
+   }
+
    const unsigned saved_props = p->prop_writes.size;
    const unsigned saved_intervals = p->intervals.size;
    struct hk_as_pending_prop_write *dst = util_dynarray_grow(
@@ -3427,6 +3584,7 @@ hk_as_build_pending_try_queue_prop_writes(
       };
    }
    memcpy(dst_iv, iv, count * sizeof(*iv));
+   p->may_alias |= prop_may_alias;
    for (uint32_t i = 0; i < count; ++i) {
       if (iv[i].start < p->intervals_min_start)
          p->intervals_min_start = iv[i].start;
@@ -3450,13 +3608,8 @@ hk_as_build_pending_try_queue_prop_writes(
          if (!in_batch)
             external_as = true;
       }
-      if (external_as) {
-         p->has_pre_barrier = true;
-         p->pre_src_stages |= p->kept_src_stages;
-         p->pre_src_access |= p->kept_src_access;
-         p->pre_dst_stages |= p->kept_dst_stages;
-         p->pre_dst_access |= p->kept_dst_access;
-      }
+      if (external_as)
+         hk_as_build_pending_promote_kept_barrier(p);
    }
    if (iv != stack_iv)
       free(iv);
@@ -3531,10 +3684,29 @@ hk_as_build_pending_try_queue_qcopy(
    if (hk_m5_as_build_intervals_overlap_pending(p, &dst_iv, 1) ||
        hk_m5_as_build_writes_overlap_pending_inputs(p, &dst_iv, 1))
       return false;
+   const bool may_alias = hk_as_build_intervals_may_alias(dev, &dst_iv, 1);
 
    /* Coalesce contiguous query copies targeting the same pool/buffer/stride. */
    const uint32_t pending_qcopies =
       util_dynarray_num_elements(&p->qcopies, struct hk_as_pending_qcopy);
+   /* Subsequent query copies overlap with earlier ones in the batch, so drain
+    * when a kept barrier separates them and a second address could hide a
+    * write-after-write conflict. The first query copy always runs strictly
+    * after the batch's builds and property writes with flushes in between. */
+   if (p->had_kept_barrier && pending_qcopies && (p->may_alias || may_alias))
+      return false;
+
+   /* If a kept barrier targets copy/transfer stages or transfer writes (e.g.
+    * begin_query_barrier or a compute/transfer UAV barrier), promote it ahead
+    * of the batch so earlier readers/writers of dst_buffer finish before this
+    * query copy writes it. */
+   const bool promote_pre_barrier =
+      p->had_kept_barrier &&
+      ((p->kept_dst_stages & (VK_PIPELINE_STAGE_2_COPY_BIT |
+                              VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                              VK_PIPELINE_STAGE_2_CLEAR_BIT)) ||
+       (p->kept_dst_access & VK_ACCESS_2_TRANSFER_WRITE_BIT));
+
    if (pending_qcopies) {
       struct hk_as_pending_qcopy *prev =
          &((struct hk_as_pending_qcopy *)p->qcopies.data)[pending_qcopies - 1];
@@ -3569,6 +3741,9 @@ hk_as_build_pending_try_queue_qcopy(
             p->writes_max_end = dst_end;
          prev->query_count += queryCount;
          prev->dst_end = dst_end;
+         p->may_alias |= may_alias;
+         if (promote_pre_barrier)
+            hk_as_build_pending_promote_kept_barrier(p);
          return true;
       }
    }
@@ -3599,6 +3774,7 @@ hk_as_build_pending_try_queue_qcopy(
       .dst_end = dst_end,
    };
    *slot_iv = dst_iv;
+   p->may_alias |= may_alias;
    if (dst_addr < p->intervals_min_start)
       p->intervals_min_start = dst_addr;
    if (dst_end > p->intervals_max_end)
@@ -3607,6 +3783,8 @@ hk_as_build_pending_try_queue_qcopy(
       p->writes_min_start = dst_addr;
    if (dst_end > p->writes_max_end)
       p->writes_max_end = dst_end;
+   if (promote_pre_barrier)
+      hk_as_build_pending_promote_kept_barrier(p);
    return true;
 }
 
@@ -3671,6 +3849,14 @@ hk_m5_as_build_pending_try_queue(
       return false;
    }
 
+   /* Two addresses of the same bytes look disjoint below. A barrier between
+    * the builds may be there for exactly those, so nothing joins across one
+    * then. Between builds without a barrier the application says that they do
+    * not conflict. */
+   const bool may_alias =
+      hk_as_build_intervals_may_alias(dev, intervals, interval_count) ||
+      hk_as_build_intervals_may_alias(dev, input_intervals, input_count);
+
    struct hk_as_build_pending *p = &cmd->as_build_pending;
    const uint32_t pending_infos = util_dynarray_num_elements(
       &p->infos, VkAccelerationStructureBuildGeometryInfoKHR);
@@ -3682,7 +3868,8 @@ hk_m5_as_build_pending_try_queue(
         pending_geoms + total_geoms > HK_M5_AS_BATCH_MAX_GEOMS ||
         (p->has_type && p->type != call_type) ||
         (p->had_kept_barrier &&
-         (p->has_unbounded_inputs || incoming_unbounded)) ||
+         (p->has_unbounded_inputs || incoming_unbounded || p->may_alias ||
+          may_alias)) ||
         hk_m5_as_build_intervals_overlap_pending(p, intervals,
                                                  interval_count) ||
         (p->had_kept_barrier &&
@@ -3808,16 +3995,12 @@ hk_m5_as_build_pending_try_queue(
          p->inputs_max_end = in_max;
    }
 
-   if (saved_infos && p->had_kept_barrier) {
-      p->has_pre_barrier = true;
-      p->pre_src_stages |= p->kept_src_stages;
-      p->pre_src_access |= p->kept_src_access;
-      p->pre_dst_stages |= p->kept_dst_stages;
-      p->pre_dst_access |= p->kept_dst_access;
-   }
+   if (saved_infos && p->had_kept_barrier)
+      hk_as_build_pending_promote_kept_barrier(p);
    p->type = call_type;
    p->has_type = true;
    p->has_unbounded_inputs |= incoming_unbounded;
+   p->may_alias |= may_alias;
 
    if (intervals != stack_intervals)
       free(intervals);
@@ -3923,6 +4106,28 @@ hk_as_copy_max_bytes(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+static enum agx_barrier
+hk_agx3_as_indirect_setup_barrier(struct hk_cmd_buffer *cmd)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   return agx_chip_cdm_indirect_arg_weak(dev->dev.chip) &&
+                !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER)
+             ? AGX_BARRIER_NONE
+             : AGX_BARRIER_ALL;
+}
+
+static enum agx_barrier
+hk_agx3_as_chain_barrier(struct hk_cmd_buffer *cmd)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   return agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+                !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER)
+             ? AGX_BARRIER_NONE
+             : AGX_BARRIER_ALL;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_m5_backend_CmdCopyAccelerationStructureKHR(
    VkCommandBuffer commandBuffer, const VkCopyAccelerationStructureInfoKHR *info)
@@ -3941,6 +4146,8 @@ hk_m5_backend_CmdCopyAccelerationStructureKHR(
    if (!hk_as_copy_max_bytes(cmd, src, &max_bytes))
       return;
    const uint64_t src_native = hk_as_native_va(src);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    struct agx_grid grid;
    if (max_bytes <= HK_M5_AS_COPY_DIRECT_MAX_B) {
       grid = agx_1d((uint32_t)DIV_ROUND_UP(max_bytes, 16));
@@ -3948,18 +4155,24 @@ hk_m5_backend_CmdCopyAccelerationStructureKHR(
       struct agx_ptr groups =
          hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8);
       if (!groups.cpu) {
+         cmd->state.xfer_global_store_recording = was_xfer;
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
-      libagx_agx3_as_copy_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
-                                         groups.gpu, src_native, max_bytes);
+      libagx_agx3_as_copy_indirect_setup(
+         cmd, agx_1d(1), hk_agx3_as_indirect_setup_barrier(cmd), groups.gpu,
+         src_native, max_bytes);
       grid = agx_grid_indirect(groups.gpu);
    }
+   const bool was_as_build = cmd->state.as_build_recording;
+   cmd->state.as_build_recording = true;
    libagx_agx3_as_copy(cmd, grid, AGX_BARRIER_NONE,
                        hk_as_native_va(dst), src_native,
                        vk_acceleration_structure_get_va(dst),
                        vk_acceleration_structure_get_va(src),
                        dst->driver_resource_id);
+   cmd->state.as_build_recording = was_as_build;
+   cmd->state.xfer_global_store_recording = was_xfer;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -3979,6 +4192,8 @@ hk_m5_backend_CmdCopyAccelerationStructureToMemoryKHR(
    if (!hk_as_copy_max_bytes(cmd, src, &max_bytes))
       return;
    const uint64_t src_native = hk_as_native_va(src);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    struct agx_grid grid;
    if (max_bytes <= HK_M5_AS_COPY_DIRECT_MAX_B) {
       grid = agx_1d((uint32_t)DIV_ROUND_UP(max_bytes, 16));
@@ -3986,11 +4201,13 @@ hk_m5_backend_CmdCopyAccelerationStructureToMemoryKHR(
       struct agx_ptr groups =
          hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8);
       if (!groups.cpu) {
+         cmd->state.xfer_global_store_recording = was_xfer;
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
-      libagx_agx3_as_serialize_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
-                                              groups.gpu, src_native, max_bytes);
+      libagx_agx3_as_serialize_indirect_setup(
+         cmd, agx_1d(1), hk_agx3_as_indirect_setup_barrier(cmd), groups.gpu,
+         src_native, max_bytes);
       grid = agx_grid_indirect(groups.gpu);
    }
    uint32_t uuid[4];
@@ -3999,6 +4216,7 @@ hk_m5_backend_CmdCopyAccelerationStructureToMemoryKHR(
                             info->dst.deviceAddress, src_native,
                             vk_acceleration_structure_get_va(src),
                             uuid[0], uuid[1], uuid[2], uuid[3]);
+   cmd->state.xfer_global_store_recording = was_xfer;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -4021,6 +4239,8 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
    uint64_t table = hk_m5_upload_as_table_count(cmd, &count);
    if (!table)
       return;
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    struct agx_grid copy_grid, relink_grid;
    if (max_bytes <= HK_M5_AS_COPY_DIRECT_MAX_B) {
       const uint32_t threads = (uint32_t)DIV_ROUND_UP(max_bytes, 16);
@@ -4030,17 +4250,20 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
       struct agx_ptr groups =
          hk_pool_alloc(cmd, 2 * sizeof(VkDispatchIndirectCommand), 8);
       if (!groups.cpu) {
+         cmd->state.xfer_global_store_recording = was_xfer;
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
       const uint64_t relink_gpu = groups.gpu + sizeof(VkDispatchIndirectCommand);
       libagx_agx3_as_deserialize_indirect_setup(
-         cmd, agx_1d(1), AGX_BARRIER_ALL, groups.gpu, relink_gpu,
-         info->src.deviceAddress, max_bytes);
+         cmd, agx_1d(1), hk_agx3_as_indirect_setup_barrier(cmd), groups.gpu,
+         relink_gpu, info->src.deviceAddress, max_bytes);
       copy_grid = agx_grid_indirect(groups.gpu);
       relink_grid = agx_grid_indirect(relink_gpu);
    }
-   libagx_agx3_as_deserialize(cmd, copy_grid, AGX_BARRIER_ALL,
+   const bool was_as_build = cmd->state.as_build_recording;
+   cmd->state.as_build_recording = true;
+   libagx_agx3_as_deserialize(cmd, copy_grid, hk_agx3_as_chain_barrier(cmd),
                               hk_as_native_va(dst), info->src.deviceAddress,
                               vk_acceleration_structure_get_va(dst),
                               dst->driver_resource_id);
@@ -4050,4 +4273,6 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
    libagx_agx3_as_relink(cmd, relink_grid, AGX_BARRIER_NONE,
                          hk_as_native_va(dst), info->src.deviceAddress,
                          table, count);
+   cmd->state.as_build_recording = was_as_build;
+   cmd->state.xfer_global_store_recording = was_xfer;
 }

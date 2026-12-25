@@ -15,6 +15,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
 #include "hk_build_interface.h"
+#include "agx3c_retained.h"
 
 layout(local_size_x = 64) in;
 layout(push_constant) uniform CONSTS { hk_m5_direct_refit_grid_args args; };
@@ -31,9 +32,18 @@ main()
       uint groups = 0u, work = 0u;
       if (task_id < args.count) {
          REF(hk_m5_direct_refit_task) task = INDEX(hk_m5_direct_refit_task, args.tasks, task_id);
+         hk_m5_retained source = m5_find_retained(DEREF(task).structure);
+         DEREF(task).plan = source.plan;
+         DEREF(task).arrivals = REF(uint32_t)(
+            source.plan + uint64_t(HK_M5_PLAN_ARRIVALS(source.node_bound)));
+         DEREF(task).retained_offset = source.span.retained_offset;
+         DEREF(task).retained_bytes = source.span.retained_bytes;
+         DEREF(task).node_bound = source.node_bound;
+         DEREF(task).retained_root_offset =
+            source.leaf_bound * SIZEOF(vk_ir_triangle_node);
          REF(hk_agx3_plan_state) state =
-            REF(hk_agx3_plan_state)(DEREF(task).plan + uint64_t(HK_M5_PLAN_STATE));
-         uint jobs = DEREF(state).job_count;
+            REF(hk_agx3_plan_state)(source.plan + uint64_t(HK_M5_PLAN_STATE));
+         uint jobs = source.leaf_bound != 0u ? DEREF(state).job_count : 0u;
          uint leaves = DEREF(state).saved_offsets;
          bool indexed = DEREF(state).saved_positions == HK_M5_PLAN_LEAF_INDEX_VERSION &&
                         (jobs == 0u ? leaves == 0u : leaves > 0u && leaves <= jobs);

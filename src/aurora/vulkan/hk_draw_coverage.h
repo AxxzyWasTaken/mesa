@@ -415,8 +415,9 @@ hk_cover_bind(struct hk_device *dev, struct hk_cover_input *input,
       rejected = mem->cover_reject != NULL;
       if (!rejected) {
          miss = "bounds";
-         list_for_each_entry(struct hk_buffer, buf, &mem->buffer_va_binds,
-                             va_bind_link) {
+         uinterval_tree_foreach(struct hk_buffer, buf,
+                                hk_va_bind_units(offset, offset + 1),
+                                &mem->buffer_va_binds, va_bind_node) {
             if (original - base < buf->va_bind_lo ||
                 offset >= buf->va_bind_hi ||
                 range.range > buf->va_bind_hi - offset)
@@ -979,18 +980,41 @@ hk_cover_evaluate(const struct hk_cover_draw *d)
    return hk_cover_evaluate_ordered(d, (struct hk_cover_order){0});
 }
 
+static inline bool
+hk_cover_cs_pending(const struct hk_cs *cs)
+{
+   return cs->cover_draw.bg.usc != 0 || cs->cover_draw.depth;
+}
+
+static inline bool
+hk_cover_cs_applies_ordered(const struct hk_cs *cs, bool inputs_ready,
+                            struct hk_cover_order order, const char **miss)
+{
+   const struct hk_cover_draw *d = &cs->cover_draw;
+   if (!hk_cover_cs_pending(cs))
+      return false;
+
+   *miss = !inputs_ready ? "dependency"
+           : cs->m5_continued_pass ? "continued"
+                                   : hk_cover_evaluate_ordered(d, order);
+   return !*miss;
+}
+
+static inline bool
+hk_cover_cs_applies(const struct hk_cs *cs, bool inputs_ready,
+                    const char **miss)
+{
+   return hk_cover_cs_applies_ordered(cs, inputs_ready,
+                                      (struct hk_cover_order){0}, miss);
+}
+
 static inline const struct hk_bg_eot *
 hk_cover_background_ordered(const struct hk_cs *cs, bool inputs_ready,
                             struct hk_cover_order order, const char **miss)
 {
-   const struct hk_cover_draw *d = &cs->cover_draw;
-   if (unlikely(d->bg.usc)) {
-      *miss = !inputs_ready ? "dependency"
-              : cs->m5_continued_pass ? "continued"
-                                      : hk_cover_evaluate_ordered(d, order);
-      if (!*miss)
-         return &d->bg;
-   }
+   if (unlikely(cs->cover_draw.bg.usc) &&
+       hk_cover_cs_applies_ordered(cs, inputs_ready, order, miss))
+      return &cs->cover_draw.bg;
    return &cs->cr.bg.main;
 }
 

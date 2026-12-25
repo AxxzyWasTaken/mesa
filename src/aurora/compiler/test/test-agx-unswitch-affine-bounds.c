@@ -61,13 +61,15 @@ find_first_loop_in_list(struct exec_list *cf_list)
    return NULL;
 }
 
-/* Positive test: fast copy drops ix compares, border copy keeps them. */
-static void
-test_basic_unswitch(void)
+enum traversal { NO_TRAVERSAL, INTERSECT_RAY_GEN1, CONTINUE_RAY_GEN1 };
+
+/* Sum the taps of a window that are in bounds, and maybe trace rays, too. */
+static nir_builder
+basic_shader(const char *name, enum traversal traversal)
 {
-   const nir_shader_compiler_options opts = {0};
+   static const nir_shader_compiler_options opts = {0};
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &opts,
-                                                  "unswitch_basic");
+                                                  "%s", name);
    nir_def *ox = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
    nir_def *kw_bound = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
    nir_def *in_w = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4));
@@ -94,6 +96,11 @@ test_basic_unswitch(void)
          nir_def *addr = nir_iadd(&b, base_ptr, nir_u2u64(&b, nir_imul_imm(&b, ix, 4)));
          nir_def *val = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
          nir_store_var(&b, acc_var, nir_fadd(&b, nir_load_var(&b, acc_var), val), 1);
+         if (traversal == INTERSECT_RAY_GEN1)
+            nir_intersect_ray_gen1_agx(&b, base_ptr, base_ptr, ox,
+                                       nir_imm_int(&b, 0));
+         else if (traversal == CONTINUE_RAY_GEN1)
+            nir_continue_ray_gen1_agx(&b, ox);
       }
       nir_pop_if(&b, NULL);
       nir_store_var(&b, k_var, nir_iadd_imm(&b, k, 1), 1);
@@ -103,7 +110,15 @@ test_basic_unswitch(void)
    nir_store_global(&b, nir_load_var(&b, acc_var), base_ptr);
    nir_lower_vars_to_ssa(b.shader);
    nir_opt_dce(b.shader);
-   nir_validate_shader(b.shader, "before basic unswitch");
+   nir_validate_shader(b.shader, name);
+   return b;
+}
+
+/* Positive test: fast copy drops ix compares, border copy keeps them. */
+static void
+test_basic_unswitch(void)
+{
+   nir_builder b = basic_shader("unswitch_basic", NO_TRAVERSAL);
 
    bool progress = agx_nir_opt_unswitch_affine_bounds(b.shader);
    nir_opt_dead_cf(b.shader);
@@ -128,6 +143,22 @@ test_basic_unswitch(void)
       fprintf(stderr, "FAIL basic: fast ilt=%u (want 0), border ilt=%u (want >0)\n",
               count_op_in_cf(&fast_loop->cf_node, nir_op_ilt),
               count_op_in_cf(&border_loop->cf_node, nir_op_ilt));
+      exit(1);
+   }
+   ralloc_free(b.shader);
+}
+
+/* The two copies of the loop run at different times, and a ray traversal acts
+ * for the whole SIMD-group. */
+static void
+test_traversal(enum traversal traversal)
+{
+   nir_builder b = basic_shader("unswitch_traversal", traversal);
+   bool progress = agx_nir_opt_unswitch_affine_bounds(b.shader);
+   nir_validate_shader(b.shader, "after traversal");
+   if (progress || count_loops_in_list(&b.impl->body) != 1) {
+      fprintf(stderr, "FAIL traversal %u: must not transform (loops=%u)\n",
+              traversal, count_loops_in_list(&b.impl->body));
       exit(1);
    }
    ralloc_free(b.shader);
@@ -799,6 +830,10 @@ main(int argc, char **argv)
    glsl_type_singleton_init_or_ref();
    if (!only || strcmp(only, "basic") == 0)
       test_basic_unswitch();
+   if (!only || strcmp(only, "traversal") == 0) {
+      test_traversal(INTERSECT_RAY_GEN1);
+      test_traversal(CONTINUE_RAY_GEN1);
+   }
    if (!only || strcmp(only, "live_out") == 0)
       test_live_out_folded_check();
    if (!only || strcmp(only, "siblings") == 0)

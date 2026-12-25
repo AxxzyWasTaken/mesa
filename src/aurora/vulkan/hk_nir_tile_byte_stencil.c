@@ -519,33 +519,6 @@ peel_not_alu(nir_def *cond, bool *flipped_out)
    return NULL;
 }
 
-/* Match `a < b` (signed 32-bit), returning true with `*negated` if inverted
- * (`a >= b`, i.e., `!(a < b)`). */
-static bool
-match_slt_or_sge(nir_def *cond, nir_def *a, nir_def *b, bool *is_ge_out)
-{
-   bool flipped = false;
-   nir_alu_instr *alu = peel_not_alu(cond, &flipped);
-   if (!alu || (alu->op != nir_op_ilt && alu->op != nir_op_ige))
-      return false;
-
-   nir_def *s0 = strip_mov(alu->src[0].src.ssa);
-   nir_def *s1 = strip_mov(alu->src[1].src.ssa);
-   bool match_ab = (s0 == a || same_push_const(s0, a)) &&
-                   (s1 == b || same_push_const(s1, b));
-
-   if (alu->op == nir_op_ilt && match_ab) {
-      *is_ge_out = flipped;
-      return true;
-   }
-   if (alu->op == nir_op_ige && match_ab) {
-      *is_ge_out = !flipped;
-      return true;
-   }
-
-   return false;
-}
-
 /* Match signed `a < b` where `a` is an SSA def and `b` is a push constant,
  * extracting the push-constant def in `*bound_out`. */
 static bool

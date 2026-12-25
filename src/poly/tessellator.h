@@ -95,9 +95,10 @@ struct poly_tess_params {
    uint32_t points_mode;
    uint32_t isolines;
 
-   /* When fed into a geometry shader, triangles should be counter-clockwise.
-    * The tessellator always produces clockwise triangles, but we can swap
-    * dynamically in the TES.
+   /* Whether the tessellator writes counter-clockwise triangles to the index
+    * buffer. The hardware and geometry stages both read that buffer as is, so
+    * drivers must not flip the front face for tessellation. Zero for points and
+    * isolines.
     */
    uint32_t ccw;
 
@@ -108,8 +109,9 @@ struct poly_tess_params {
 
    /* Non-zero when the caller handles geometry heap exhaustion through a
     * post-graphics heap status check (e.g. Borealis growing geometry heap
-    * slots), so overflowing point reservations drop the draw without raising
-    * a GPU printf abort. Zero preserves abort() for callers without one.
+    * slots), so a draw whose outputs, indices or points do not fit is dropped
+    * without raising a GPU printf abort. Zero preserves abort() for callers
+    * without one.
     */
    uint32_t no_abort_on_overflow;
 } PACKED;

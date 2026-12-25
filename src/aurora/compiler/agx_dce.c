@@ -208,8 +208,8 @@ agx_narrow_dead_vector_loads(agx_context *ctx)
          }
       } else {
          new_n = util_last_bit(bits);
-         keep = BITFIELD_MASK(new_n);
-         new_mask = keep;
+         new_mask = BITFIELD_MASK(new_n);
+         keep = new_mask;
       }
 
       if (new_n >= 1 && new_n < n_ch) {

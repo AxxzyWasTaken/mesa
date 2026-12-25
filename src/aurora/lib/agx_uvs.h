@@ -76,6 +76,39 @@ struct agx_unlinked_uvs_layout {
 };
 static_assert(sizeof(struct agx_unlinked_uvs_layout) == 88, "packed");
 
+static inline bool
+agx_uvs_has_point_size(const struct agx_unlinked_uvs_layout *layout)
+{
+   return layout->group_offs[UVS_LAYER_VIEWPORT] ==
+          layout->group_offs[UVS_PSIZ] + 1;
+}
+
+/* The slots of gl_ClipDistance and gl_CullDistance. The latter follow the
+ * former in the CLIP_DIST slots, unless agx_nir_separate_cull_distances() moved
+ * them to the CULL_DIST slots.
+ */
+#define AGX_DISTANCE_SLOTS                                                     \
+   (VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 | VARYING_BIT_CULL_DIST0 | \
+    VARYING_BIT_CULL_DIST1)
+
+/* A flat input is one in neither interpolation mask of the shader info, and so
+ * is one that the fragment shader does not read. The linker removes the outputs
+ * for the latter, except the distances, which the clipper needs. Count those as
+ * smooth in the info of the fragment shader or the stage before it, so that
+ * only the distances read flat are in neither mask.
+ */
+void agx_nir_link_unread_distances(struct nir_shader *s,
+                                   uint64_t fs_inputs_read);
+
+/* Give the stage before a fragment shader the qualifiers with which that reads
+ * the distances. nir_opt_varyings() did so for the slots that they had before
+ * agx_nir_separate_cull_distances().
+ */
+void agx_nir_link_distances(struct nir_shader *producer,
+                            const struct nir_shader *fs);
+
+#define AGX_MAX_INTERPOLATED_WORDS 124u
+
 unsigned agx_nir_user_words(struct nir_shader *s);
 
 /* Supply the API's default Layer for drivers transporting it as a varying. */
@@ -104,9 +137,24 @@ struct agx_varyings_vs {
    unsigned slots[VARYING_SLOT_MAX];
 };
 
+/* The vertex and the fragment side must pass the same flat_mask and linear_mask
+ * for the slots in layout->written. For the distances that takes
+ * agx_nir_link_unread_distances() on both.
+ */
 void agx_assign_uvs(struct agx_varyings_vs *varyings,
                     const struct agx_unlinked_uvs_layout *layout,
                     uint64_t flat_mask, uint64_t linear_mask);
+
+/* Replace the qualifiers of a fragment shader by masks that stand for the UVS
+ * indices agx_assign_uvs() gives the written slots with them. Two fragment
+ * shaders get the same masks exactly if all these indices are the same. The
+ * new masks give the same indices as the old ones, and they are zero for the
+ * placeholder indices of a relocatable layout. They do not give the same
+ * VARYING COUNTS. Of the layout, this reads `written` and
+ * `mesh_primitive_page` only.
+ */
+void agx_uvs_placement_masks(const struct agx_unlinked_uvs_layout *layout,
+                             uint64_t *flat_mask, uint64_t *linear_mask);
 
 /* For a relocatable layout, map each placeholder UVS index to the index the
  * layout linked with these fragment interpolation qualifiers gives the same
@@ -117,6 +165,16 @@ void agx_uvs_relocation_map(const struct agx_unlinked_uvs_layout *layout,
                             uint8_t map[256]);
 
 struct agx_varyings_fs;
+
+/* An input that the rasterizer makes, not the vertex shader: gl_PointCoord, and
+ * the texture coordinates that it replaces in point sprites. */
+static inline bool
+agx_slot_is_point_coord(gl_varying_slot slot, uint8_t sprite_coord_enable)
+{
+   return slot == VARYING_SLOT_PNTC ||
+          (slot >= VARYING_SLOT_TEX0 && slot <= VARYING_SLOT_TEX7 &&
+           (sprite_coord_enable & BITFIELD_BIT(slot - VARYING_SLOT_TEX0)));
+}
 
 void agx_link_varyings_vs_fs(void *out, struct agx_varyings_vs *vs,
                              unsigned nr_user_indices,

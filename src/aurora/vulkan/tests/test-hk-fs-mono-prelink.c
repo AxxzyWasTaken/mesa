@@ -1,0 +1,341 @@
+/* Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ *
+ * When the inline-blend program of a pipeline's fragment shader is compiled
+ * (hk_prelink_pipeline_fragment(), hk_get_fast_linked()):
+ * - creating the pipeline links the split program and compiles no second one,
+ *   however often it is created and even if it never draws;
+ * - the first draw gets that split program and queues the inline-blend one,
+ *   once; later draws get the inline-blend program;
+ * - that program is the one a replay compiles at pipeline creation, byte for
+ *   byte.
+ */
+#include "aurora/compiler/agx_compile.h"
+#include "compiler/glsl_types.h"
+#include "compiler/nir/nir_builder.h"
+#include "util/hash_table.h"
+#include "hk_cmd_buffer.h"
+#include "hk_device.h"
+#include "hk_instance.h"
+#include "hk_physical_device.h"
+#include "hk_shader.h"
+#include "vk_alloc.h"
+#include "vk_pipeline.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(x)                                                               \
+   do {                                                                        \
+      if (!(x)) {                                                              \
+         fprintf(stderr, "%s:%d: chip %d: check failed: %s\n", __FILE__,       \
+                 __LINE__, current_chip, #x);                                  \
+         abort();                                                              \
+      }                                                                        \
+   } while (0)
+
+static enum agx_chip current_chip;
+
+struct fake_code_bo {
+   struct agx_bo bo;
+   struct agx_va va;
+   uint8_t *data;
+};
+
+/* The background compile allocates from its own thread. */
+static struct fake_code_bo fake_code_storage[512];
+static uint32_t fake_code_next;
+
+static struct agx_bo *
+alloc_fake_bo(struct agx_device *dev, size_t size)
+{
+   const uint32_t index = p_atomic_inc_return(&fake_code_next) - 1;
+   CHECK(index < ARRAY_SIZE(fake_code_storage));
+   const size_t alloc_size = size ? ALIGN_POT(size, 4096) : 4096;
+   struct fake_code_bo *slot = &fake_code_storage[index];
+   memset(slot, 0, sizeof(*slot));
+   slot->data = calloc(1, alloc_size);
+   CHECK(slot->data);
+   slot->va.addr = dev->shader_base + 0x100000 + (uint64_t)index * 0x100000;
+   slot->va.size_B = alloc_size;
+   slot->bo.dev = dev;
+   slot->bo.va = &slot->va;
+   slot->bo.size = alloc_size;
+   slot->bo._map = slot->data;
+   return &slot->bo;
+}
+
+struct agx_bo *__wrap_hk_code_alloc(struct hk_device *dev, size_t size,
+                                    uint32_t *offset_out);
+struct agx_bo *__wrap_agx_bo_create(struct agx_device *dev, unsigned size,
+                                    unsigned align, enum agx_bo_flags flags,
+                                    const char *label);
+void __wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo);
+
+struct agx_bo *
+__wrap_hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset_out)
+{
+   *offset_out = 0;
+   return alloc_fake_bo(&dev->dev, size);
+}
+
+struct agx_bo *
+__wrap_agx_bo_create(struct agx_device *dev, unsigned size, unsigned align,
+                     enum agx_bo_flags flags, const char *label)
+{
+   return alloc_fake_bo(dev, size);
+}
+
+void
+__wrap_agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
+{
+   (void)dev;
+   (void)bo;
+}
+
+/* A varying colour, so that the shader forms no uniform-colour program. */
+static struct hk_api_shader *
+compile_fs(struct hk_device *dev)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options, "varying");
+   nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in,
+                                          glsl_vec4_type(), "in0");
+   in->data.location = VARYING_SLOT_VAR0;
+   nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "out0");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_def *colour = nir_load_var(&b, in);
+   nir_store_var(&b, out, nir_fsin(&b, nir_fmul(&b, colour, colour)), 0xf);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+   };
+   struct vk_features features = {0};
+   struct hk_api_shader *api = NULL;
+   CHECK(hk_compile_shader(dev, &info, NULL, &features, &dev->vk.alloc, &api) ==
+         VK_SUCCESS);
+   return api;
+}
+
+/* What creating a pipeline with this shader and static state links. */
+static void
+prelink(struct hk_device *dev, struct hk_api_shader *api, bool blend)
+{
+   struct vk_render_pass_state rp = {
+      .color_attachment_count = 1,
+      .color_attachment_formats = {VK_FORMAT_R8G8B8A8_UNORM},
+   };
+   struct vk_multisample_state ms = {
+      .rasterization_samples = 1,
+      .sample_mask = 0xffff,
+   };
+   struct vk_color_blend_state cb = {
+      .attachment_count = 1,
+      .color_write_enables = 1,
+      .attachments = {{
+         .blend_enable = blend,
+         .src_color_blend_factor = VK_BLEND_FACTOR_SRC_ALPHA,
+         .dst_color_blend_factor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+         .color_blend_op = VK_BLEND_OP_ADD,
+         .src_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+         .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+         .alpha_blend_op = VK_BLEND_OP_ADD,
+         .write_mask = 0xf,
+      }},
+   };
+   struct vk_graphics_pipeline_state state = {.rp = &rp, .ms = &ms, .cb = &cb};
+   hk_prelink_pipeline_fragment(dev, NULL, api, &state);
+}
+
+static struct hk_linked_shader *
+only_variant(struct hk_shader *fs)
+{
+   CHECK(fs->linked.ht && _mesa_hash_table_num_entries(fs->linked.ht) == 1);
+   return _mesa_hash_table_next_entry(fs->linked.ht, NULL)->data;
+}
+
+static unsigned
+num_retired(const struct hk_shader *fs)
+{
+   return util_dynarray_num_elements(&fs->linked.retired,
+                                     struct hk_linked_shader *);
+}
+
+static bool
+same_code(const struct hk_linked_shader *a, const struct hk_linked_shader *b)
+{
+   return a->b.size == b->b.size && a->b.entry_offset == b->b.entry_offset &&
+          !memcmp(a->b.bo->_map, b->b.bo->_map, a->b.size);
+}
+
+struct mono_queue_gate {
+   mtx_t lock;
+   cnd_t cond;
+   bool started;
+   bool release;
+};
+
+static void
+mono_queue_gate_run(void *data, void *gdata, int thread_index)
+{
+   struct mono_queue_gate *gate = data;
+   mtx_lock(&gate->lock);
+   gate->started = true;
+   cnd_broadcast(&gate->cond);
+   while (!gate->release)
+      cnd_wait(&gate->cond, &gate->lock);
+   mtx_unlock(&gate->lock);
+}
+
+static void
+check_blend(struct hk_device *dev, bool blend)
+{
+   /* A replay compiles the inline-blend program at creation. */
+   dev->fs_mono_at_creation = true;
+   struct hk_api_shader *replay = compile_fs(dev);
+   struct hk_shader *replay_fs = hk_fs_variant(replay, 1);
+   CHECK(replay_fs->g17p_mono_nir);
+   prelink(dev, replay, blend);
+   struct hk_linked_shader *inlined = only_variant(replay_fs);
+   CHECK(!inlined->mono_on_draw && !inlined->mono_job);
+
+   /* Anything else links the split program and leaves it at that. */
+   dev->fs_mono_at_creation = false;
+   struct hk_api_shader *api = compile_fs(dev);
+   struct hk_shader *fs = hk_fs_variant(api, 1);
+   prelink(dev, api, blend);
+   struct hk_linked_shader *split = only_variant(fs);
+   prelink(dev, api, blend);
+   CHECK(only_variant(fs) == split);
+   CHECK(split->mono_on_draw && !split->mono_job);
+   CHECK(fs->linked.fast_count == 0);
+
+   /* The first draw takes it and queues the other. */
+   struct hk_fast_link_key_fs key = split->fast_key.fs;
+   CHECK(!memcmp(&key, &inlined->fast_key.fs, sizeof(key)));
+   CHECK(hk_get_fast_linked(dev, fs, &key) == split);
+   CHECK(!split->mono_on_draw && split->mono_job);
+
+   util_queue_finish(&dev->fs_mono_queue);
+   struct hk_linked_shader *later = hk_get_fast_linked(dev, fs, &key);
+   CHECK(later != split && later == only_variant(fs));
+   CHECK(!later->mono_on_draw && !later->mono_job);
+   CHECK(num_retired(fs) == 1);
+   CHECK(same_code(later, inlined));
+
+   /* Creating the pipeline again keeps the program. */
+   prelink(dev, api, blend);
+   CHECK(only_variant(fs) == later);
+
+   hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+   hk_api_shader_destroy(&dev->vk, &replay->vk, &dev->vk.alloc);
+
+   /* Destroyed without a draw, and with its compile queued. */
+   for (unsigned drawn = 0; drawn < 2; ++drawn) {
+      api = compile_fs(dev);
+      prelink(dev, api, blend);
+      if (drawn)
+         CHECK(hk_get_fast_linked(dev, hk_fs_variant(api, 1), &key));
+      hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+   }
+
+   /* Once Tier 1 supersedes a Tier 0 shader, a draw does not queue an
+    * inline-blend compile, and one already in the queue returns early while
+    * leaving the split variant intact. */
+   api = compile_fs(dev);
+   fs = hk_fs_variant(api, 1);
+   prelink(dev, api, blend);
+   split = only_variant(fs);
+   __atomic_store_n(&fs->tier1_superseded, true, __ATOMIC_RELEASE);
+   CHECK(hk_get_fast_linked(dev, fs, &key) == split);
+   CHECK(!split->mono_on_draw && !split->mono_job);
+   CHECK(only_variant(fs) == split && num_retired(fs) == 0);
+   hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+
+   {
+      struct mono_queue_gate gate = { 0 };
+      CHECK(mtx_init(&gate.lock, mtx_plain) == thrd_success);
+      CHECK(cnd_init(&gate.cond) == thrd_success);
+      struct util_queue_fence gate_fence;
+      util_queue_fence_init(&gate_fence);
+      util_queue_add_job(&dev->fs_mono_queue, &gate, &gate_fence,
+                         mono_queue_gate_run, NULL, 0);
+      mtx_lock(&gate.lock);
+      while (!gate.started)
+         cnd_wait(&gate.cond, &gate.lock);
+      mtx_unlock(&gate.lock);
+
+      api = compile_fs(dev);
+      fs = hk_fs_variant(api, 1);
+      prelink(dev, api, blend);
+      split = only_variant(fs);
+      CHECK(hk_get_fast_linked(dev, fs, &key) == split);
+      CHECK(!split->mono_on_draw && split->mono_job);
+
+      __atomic_store_n(&fs->tier1_superseded, true, __ATOMIC_RELEASE);
+      mtx_lock(&gate.lock);
+      gate.release = true;
+      cnd_broadcast(&gate.cond);
+      mtx_unlock(&gate.lock);
+
+      util_queue_finish(&dev->fs_mono_queue);
+      CHECK(only_variant(fs) == split && num_retired(fs) == 0);
+      hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
+      util_queue_fence_destroy(&gate_fence);
+      cnd_destroy(&gate.cond);
+      mtx_destroy(&gate.lock);
+   }
+}
+
+static void
+check_chip(enum agx_chip chip)
+{
+   current_chip = chip;
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = chip;
+   pdev->dev.params.num_clusters_total = 1;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   dev->vk.base.device = &dev->vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   CHECK(hk_init_internal_shaders(&dev->prolog_epilog) == VK_SUCCESS);
+   dev->fs_mono_queue_ok =
+      util_queue_init(&dev->fs_mono_queue, "fs_mono", 8, 1, 0, NULL);
+   CHECK(dev->fs_mono_queue_ok);
+
+   check_blend(dev, false);
+   check_blend(dev, true);
+
+   util_queue_destroy(&dev->fs_mono_queue);
+   hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
+   for (unsigned i = 0; i < fake_code_next; ++i)
+      free(fake_code_storage[i].data);
+   fake_code_next = 0;
+   free(dev);
+   free(pdev);
+   free(instance);
+}
+
+int
+main(void)
+{
+   check_chip(AGX_CHIP_G15G);
+   check_chip(AGX_CHIP_G16G);
+   check_chip(AGX_CHIP_G17P);
+   check_chip(AGX_CHIP_G17G);
+   check_chip(AGX_CHIP_G17S);
+   check_chip(AGX_CHIP_G18G);
+   printf("hk_fs_mono_prelink: all checks passed\n");
+   return 0;
+}

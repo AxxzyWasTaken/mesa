@@ -67,6 +67,28 @@ enum hk_agx3_direct_refit_mode {
    HK_AGX3_DIRECT_REFIT_F16,
    HK_AGX3_DIRECT_REFIT_MODE_COUNT,
 };
+/* The direct updates of one build call launch in a batch per mode and size:
+ * for each mode one of fused updates, then for each mode one of larger ones.
+ * The larger ones encode beside prepare with a size taken from their triangle
+ * count, which must not become the size of the others as well (see
+ * hk_agx3_refit_uses_direct_grid()). */
+enum { HK_AGX3_DIRECT_REFIT_BATCH_COUNT = 2 * HK_AGX3_DIRECT_REFIT_MODE_COUNT };
+static inline unsigned
+hk_agx3_direct_refit_batch(enum hk_agx3_direct_refit_mode mode, bool fused_all)
+{
+   const unsigned modes = HK_AGX3_DIRECT_REFIT_MODE_COUNT;
+   return (unsigned)mode + (fused_all ? 0u : modes);
+}
+static inline enum hk_agx3_direct_refit_mode
+hk_agx3_direct_refit_batch_mode(unsigned batch)
+{
+   return (enum hk_agx3_direct_refit_mode)(batch % HK_AGX3_DIRECT_REFIT_MODE_COUNT);
+}
+static inline bool
+hk_agx3_direct_refit_batch_fused_all(unsigned batch)
+{
+   return batch < HK_AGX3_DIRECT_REFIT_MODE_COUNT;
+}
 
 /* The GEN1 encoders that place triangle leaf records: quantized blocks first
  * (G16, G17), or records first (G15, hk_agx3_gen1_records_first(); HK_AGX3_LEAF_RECORD_SLOT_*). */
@@ -103,8 +125,8 @@ const uint32_t *hk_m5_agx3_refit_spirv(size_t *size_B);
 
 void hk_agx3b_native_build_config(VkDevice device,
                                   struct vk_acceleration_structure_build_state *state);
-uint64_t hk_gen1_ray_query_scs_layout_for(const struct hk_device *dev, bool candidates);
-uint64_t hk_gen1_ray_query_scs_layout(const struct hk_device *dev);
+uint64_t hk_gen1_ray_query_scs_layout_for(bool candidates);
+uint64_t hk_gen1_ray_query_scs_layout(void);
 uint64_t hk_gen1_query_state(struct hk_cmd_buffer *cmd,
                             const struct agx_scs_layout_gen2 *scs);
 

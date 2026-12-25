@@ -30,6 +30,17 @@
 #define LIBAGX_GEN1_AS_BASE_WORD 18u
 #define LIBAGX_GEN1_AS_ID_WORD 22u
 
+/* The most threads that one launch of libagx_gen1_as_copy(),
+ * libagx_gen1_as_rebase() or libagx_gen1_as_restore_records() gets. How much
+ * there is to copy is only known on the GPU, and the acceleration structure
+ * object can be far larger: vkd3d-proton creates objects that reach to the end
+ * of their buffer. So the launch does not grow with the object. Each thread
+ * takes every threads-th piece until the live data ends. This is about what an
+ * 18-core GPU holds at once, at 1024 threads per core, and costs next to
+ * nothing when there is little to copy.
+ */
+#define LIBAGX_GEN1_AS_COPY_MAX_THREADS 16384u
+
 /* Node slots (internal, triangle-leaf, AABB-leaf and instance-leaf) start
  * with one of these bytes; QTB, geometry, AABB and instance-record slots
  * start with 0x06, 0x48/0x50, 0x18 and 0x1a. Instance records' second slot
@@ -74,13 +85,6 @@ libagx_gen1_as_serial_size(const struct libagx_gen1_as_metadata *metadata,
 {
    return libagx_gen1_as_serial_image_offset(handles) +
           libagx_gen1_as_compacted_span(metadata);
-}
-
-static inline uint64_t
-libagx_gen1_as_image_bytes(uint64_t header_size)
-{
-   /* Empty-AS construction writes a zero size with NaN bounds. */
-   return header_size ? header_size : LIBAGX_GEN1_AS_EMPTY_BYTES;
 }
 
 static inline uint64_t

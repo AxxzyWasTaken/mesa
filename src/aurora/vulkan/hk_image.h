@@ -16,6 +16,7 @@
 #include "vk_format.h"
 #include "vk_image.h"
 #include "util/list.h"
+#include "util/rb_tree.h"
 
 /* Because small images can end up with an array_stride_B that is less than
  * the sparse block size (in bytes), we have to set SINGLE_MIPTAIL_BIT when
@@ -173,9 +174,10 @@ struct hk_image {
    /* Atomic 0/1: set on compressed write or dormant UNDEFINED transition;
     * paired via SEQ_CST Dekker store-load with g17p_storage_view_created. */
    uint32_t g17p_storage_ever_compressed;
-   /* Atomic count of real decompresses on this image; once >= threshold,
-    * g17p_storage_demoted latches to 1 so future writes use uncompressed EOT /
-    * fills and leave tile_uncompressed metadata intact. */
+   /* Atomic, recent tile load/store sweeps of render passes and decompresses,
+    * including those that writing uncompressed avoided. While there are few
+    * sweeps for each decompress g17p_storage_demoted is 1, and writes use
+    * uncompressed EOT / fills and leave tile_uncompressed metadata intact. */
    uint64_t g17p_storage_render_sweeps;
    uint32_t g17p_storage_decompress_count;
    uint32_t g17p_storage_demoted;
@@ -189,11 +191,11 @@ struct hk_image {
    bool alias_fd;
 
    /* Live non-disjoint image VA interval tracking on va_bind_mem->image_va_binds
-    * for exact ALIAS_BIT att_bloom (hk_sync.c). List linkage and va_bind_mem are
+    * for exact ALIAS_BIT att_bloom (hk_sync.c). Tree linkage and va_bind_mem are
     * protected by hk_device::image_va_binds_lock; has_va_alias is monotonic
     * atomic (0 -> 1 on any overlapping or untracked image bind on the same
     * VkDeviceMemory). */
-   struct list_head va_bind_link;
+   struct uinterval_node va_bind_node;
    uint64_t va_bind_lo;
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
@@ -509,6 +511,19 @@ void hk_ax03_record_decode(struct hk_cmd_buffer *cmd, struct hk_image *image);
 void hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                     enum pipe_format view_format, const uint32_t *clear_value,
                     const VkImageSubresourceRange *range, bool whole_3d);
+void hk_clear_image_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                       enum pipe_format view_format,
+                       const uint32_t *clear_value,
+                       const VkImageSubresourceRange *range, bool whole_3d,
+                       bool layout_hidden);
+void hk_clear_image_with_render(struct hk_cmd_buffer *cmd,
+                                struct hk_image *image,
+                                const VkClearValue *value,
+                                const VkImageSubresourceRange *range);
+bool hk_image_clear_leaves_stale_metadata(const struct hk_device *dev,
+                                          const struct hk_image *image,
+                                          VkImageAspectFlags aspects,
+                                          uint32_t level);
 void hk_init_zero_compressed_image(struct hk_cmd_buffer *cmd,
                                    struct hk_image *image,
                                    const VkImageSubresourceRange *range);

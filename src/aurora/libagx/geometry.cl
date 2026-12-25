@@ -290,23 +290,11 @@ libagx_prefix_sum_geom(constant struct poly_geometry_params *p)
                    p->count_buffer_stride / 4, cl_group_id.x, 1024);
 }
 
-KERNEL(1024)
-libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
-                       global uint *c_invs, global uint *prims_generated,
-                       uint increment_stats__2)
+/* Allocate the index buffer for the `total` indices of a tessellated draw and
+ * write the draw. Returns the number of indices drawn: 0 without room. */
+static uint
+tess_write_draw(global struct poly_tess_params *p, uint64_t total)
 {
-   local uint scratch[32];
-   /* Each workgroup sums at most 1024 patches of bounded tessellation
-    * output. Across groups the index count can exceed 32 bits. */
-   uint64_t total = poly_prefix_sum(scratch, p->counts, p->nr_patches,
-                                    1 /* words */, 0 /* word */, 1024);
-
-   /* After prefix summing, we know the total # of indices, so allocate the
-    * index buffer now. Elect a thread for the allocation.
-    */
-   if (cl_local_id.x != 0)
-      return;
-
    /* Allocate 4-byte indices */
    uint32_t elsize_B = sizeof(uint32_t);
    uint64_t size_B = total * elsize_B;
@@ -327,8 +315,30 @@ libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
    desc[3] = 0;                  /* index_bias */
    desc[4] = 0;                  /* start_instance */
 
-   if (!allocated)
+   if (!allocated && !p->no_abort_on_overflow)
       abort();
+
+   return total;
+}
+
+KERNEL(1024)
+libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
+                       global uint *c_invs, global uint *prims_generated,
+                       uint increment_stats__2)
+{
+   local uint scratch[32];
+   /* Each workgroup sums at most 1024 patches of bounded tessellation
+    * output. Across groups the index count can exceed 32 bits. */
+   uint64_t total = poly_prefix_sum(scratch, p->counts, p->nr_patches,
+                                    1 /* words */, 0 /* word */, 1024);
+
+   /* After prefix summing, we know the total # of indices, so allocate the
+    * index buffer now. Elect a thread for the allocation.
+    */
+   if (cl_local_id.x != 0)
+      return;
+
+   total = tess_write_draw(p, total);
 
    /* If necessary, increment clipper statistics too. This is only used when
     * there's no geometry shader following us. See poly_nir_lower_gs.c for more
@@ -360,61 +370,108 @@ line_stipple_clip_plane(float a, float b, float *t0, float *t1)
    return *t0 <= *t1;
 }
 
-static inline bool
-line_stipple_diamond_inside(float x, float y, float cx, float cy)
+/* The hardware rounds window coordinates to 1/256 pixel, and halves up, before
+ * it picks pixels. Do the same, or a point that this moves to a pixel center or
+ * the outline of a diamond seems to be next to it. Also used by
+ * agx_nir_mesh_line_stipple_record().
+ */
+float
+libagx_line_stipple_snap(float x)
 {
-   return (fabs(x - cx) + fabs(y - cy)) < 0.5f;
+   return floor(x * 256.0f + 0.5f) / 256.0f;
 }
 
-static inline bool
-line_stipple_exits_diamond(float x0, float y0, float x1, float y1,
-                           float cx, float cy)
+/* The column a point is in. On the edge between two rows it is in the row
+ * above, whose diamonds have their bottom tips there
+ * (line_stipple_in_diamond()). Also used by agx_nir_mesh_line_stipple_record().
+ */
+int
+libagx_line_stipple_col(float u, bool y_major)
 {
-   if (line_stipple_diamond_inside(x1, y1, cx, cy))
-      return false;
-   if (line_stipple_diamond_inside(x0, y0, cx, cy))
-      return true;
-
-   float dx = x1 - x0;
-   float dy = y1 - y0;
-   float rx = x0 - cx;
-   float ry = y0 - cy;
-
-   float t0 = 0.0f, t1 = 1.0f;
-   if (!line_stipple_clip_plane(0.5f - (rx + ry), -(dx + dy), &t0, &t1))
-      return false;
-   if (!line_stipple_clip_plane(0.5f - (rx - ry), -(dx - dy), &t0, &t1))
-      return false;
-   if (!line_stipple_clip_plane(0.5f - (-rx + ry), -(-dx + dy), &t0, &t1))
-      return false;
-   if (!line_stipple_clip_plane(0.5f - (-rx - ry), -(-dx - dy), &t0, &t1))
-      return false;
-
-   return t0 < t1;
+   return (int)(y_major ? ceil(u) - 1.0f : floor(u));
 }
 
+/* Whether the hardware takes a point to be in a diamond of the column with
+ * center cu. The lower half of the outline (larger y) and the bottom tip belong
+ * to the diamond, the upper half and the top tip do not. The side tips do not
+ * matter: a line that starts or ends on one draws the same columns either way.
+ */
 static inline bool
-line_stipple_col_exits(float u0, float v0, float u1, float v1, int col)
+line_stipple_in_diamond(float u, float v, float cu, bool y_major)
 {
-   float du = u1 - u0;
-   float v_mid = v0 + (v1 - v0) * (((float)col + 0.5f - u0) / du);
-   int j_mid = (int)floor(v_mid);
+   float du = u - cu;
+   float dv = y_major ? v - floor(v) - 0.5f : v - ceil(v) + 0.5f;
+   float dist = fabs(du) + fabs(dv);
+   return dist < 0.5f || (dist == 0.5f && (y_major ? du : dv) > 0.0f);
+}
+
+/* Whether a line draws fragments in a column. u is the major coordinate and v
+ * the minor one, in window space: y_major lines have rows as their columns. Also
+ * used by the native mesh shader lowering (agx_nir_mesh_line_stipple_record()).
+ *
+ * The hardware draws a line wider than 1 pixel in the columns with their center
+ * between the ends of the line, including a center at the lower end but not at
+ * the upper one, whichever way the line goes. v has no part in it, and neither
+ * has the half pixel that Vulkan moves lines of even width by.
+ *
+ * At width 1 it uses the diamond-exit rule. v changes no faster than u, so a
+ * line only gets closer to the diamonds of a column until it passes the
+ * column's center, and only leaves them after that. It is in a diamond of the
+ * column if it starts in one or passes the center, and exits it unless it ends
+ * in one.
+ *
+ * Exactly on a pixel edge, a line passes the center where the tips of two
+ * diamonds touch. The hardware draws the fragment there too.
+ */
+bool
+libagx_line_stipple_col_exits(float u0, float v0, float u1, float v1, int col,
+                              bool wide, bool y_major)
+{
    float cu = (float)col + 0.5f;
-   for (int dj = -1; dj <= 1; ++dj) {
-      if (line_stipple_exits_diamond(u0, v0, u1, v1, cu,
-                                     (float)(j_mid + dj) + 0.5f))
-         return true;
-   }
-   return false;
+   if (wide)
+      return (u0 <= cu) != (u1 <= cu);
+
+   bool passes = u0 < u1 ? (u0 <= cu && cu < u1) : (u0 >= cu && cu > u1);
+   return (passes || line_stipple_in_diamond(u0, v0, cu, y_major)) &&
+          !line_stipple_in_diamond(u1, v1, cu, y_major);
 }
 
-/* Compute {start_coord, (step_count << 1) | is_y_major} for a single clip-space
- * line segment (p0 -> p1). Returns step_count == 0 when clipped or empty. */
-static inline uint2
-line_stipple_segment_record(float4 p0, float4 p1, uint32_t depth_clip_flags,
-                            bool even_line_width,
-                            float vp_scale_x, float vp_scale_y,
-                            float vp_trans_x, float vp_trans_y)
+/* The first column of a line that is not above the viewport, where col is the
+ * first one it draws. u0 and u1 are the major coordinates of its ends.
+ *
+ * A line of width 1 that goes down from a bottom tip draws the pixel above it
+ * too. On the top edge of the viewport nobody sees that pixel, so the pattern
+ * must not count it. Lines that cross the edge start there after clipping. The
+ * edge is rounded like the ends, as a fractional height can make it inexact.
+ * Also used by agx_nir_mesh_line_stipple_record().
+ */
+int
+libagx_line_stipple_visible_col(int col, float u0, float u1, bool y_major,
+                                float vp_scale_y, float vp_trans_y)
+{
+   float top = libagx_line_stipple_snap(vp_trans_y - fabs(vp_scale_y));
+   return y_major && u0 < u1 && (float)(col + 1) <= top ? col + 1 : col;
+}
+
+/* The first word of a record. The pattern starts at a column and goes on in the
+ * direction of the line. The hardware does not clip lines at the edges of the
+ * viewport, so it can draw the column before if the edge is between two pixels.
+ * The fragment shader needs the direction to hide it.
+ */
+static inline uint
+line_stipple_start(int col, int dir)
+{
+   return ((uint)col << 1) | (dir < 0 ? 1u : 0u);
+}
+
+/* Compute {(start_coord << 1) | is_backward, (step_count << 1) | is_y_major} for
+ * a single clip-space line segment (p0 -> p1). Returns step_count == 0 when
+ * clipped or empty. Not static, so that tests can evaluate it. */
+uint2
+libagx_line_stipple_segment_record(float4 p0, float4 p1,
+                                   uint32_t depth_clip_flags, bool wide,
+                                   float vp_scale_x, float vp_scale_y,
+                                   float vp_trans_x, float vp_trans_y)
 {
    float4 d = p1 - p0;
    float t0 = 0.0f, t1 = 1.0f;
@@ -446,10 +503,10 @@ line_stipple_segment_record(float4 p0, float4 p1, uint32_t depth_clip_flags,
    if (!(c0.w > 0.0f) || !(c1.w > 0.0f))
       return (uint2)(0u, 0u);
 
-   float x0 = (c0.x / c0.w) * vp_scale_x + vp_trans_x;
-   float y0 = (c0.y / c0.w) * vp_scale_y + vp_trans_y;
-   float x1 = (c1.x / c1.w) * vp_scale_x + vp_trans_x;
-   float y1 = (c1.y / c1.w) * vp_scale_y + vp_trans_y;
+   float x0 = libagx_line_stipple_snap((c0.x / c0.w) * vp_scale_x + vp_trans_x);
+   float y0 = libagx_line_stipple_snap((c0.y / c0.w) * vp_scale_y + vp_trans_y);
+   float x1 = libagx_line_stipple_snap((c1.x / c1.w) * vp_scale_x + vp_trans_x);
+   float y1 = libagx_line_stipple_snap((c1.y / c1.w) * vp_scale_y + vp_trans_y);
 
    float dx = x1 - x0;
    float dy = y1 - y0;
@@ -462,32 +519,39 @@ line_stipple_segment_record(float4 p0, float4 p1, uint32_t depth_clip_flags,
    float u1 = is_y_major ? y1 : x1;
    float v1 = is_y_major ? x1 : y1;
 
-   /* Vulkan §27.6.1.2: even-width Bresenham lines shift the minor coordinate
-    * by -0.5 before applying the diamond-exit rule. */
-   if (even_line_width) {
-      v0 -= 0.5f;
-      v1 -= 0.5f;
-   }
-
    int dir = (u1 > u0) ? 1 : -1;
-   int i0 = (int)floor(u0);
-   int i1 = (int)floor(u1);
+
+   /* The hardware does not clip lines at the edges of the viewport. A line that
+    * crosses the bottom edge does not end in the last row, even if the clipped
+    * end is on the bottom tip of a diamond there. Move it past the tip.
+    */
+   if (is_y_major && dir > 0 && t1 < 1.0f && u1 == floor(u1) &&
+       u1 >= libagx_line_stipple_snap(vp_trans_y + fabs(vp_scale_y)))
+      u1 += 0.5f;
+
+   int i0 = libagx_line_stipple_col(u0, is_y_major);
+   int i1 = libagx_line_stipple_col(u1, is_y_major);
 
    int start_c;
-   if (line_stipple_col_exits(u0, v0, u1, v1, i0))
+   if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i0, wide, is_y_major))
       start_c = i0;
-   else if (line_stipple_col_exits(u0, v0, u1, v1, i0 + dir))
+   else if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i0 + dir, wide,
+                                          is_y_major))
       start_c = i0 + dir;
    else
-      return (uint2)((uint)i0, is_y_major ? 1u : 0u);
+      return (uint2)(line_stipple_start(i0, dir), is_y_major ? 1u : 0u);
+
+   start_c = libagx_line_stipple_visible_col(start_c, u0, u1, is_y_major,
+                                             vp_scale_y, vp_trans_y);
 
    int end_c;
-   if (line_stipple_col_exits(u0, v0, u1, v1, i1))
+   if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i1, wide, is_y_major))
       end_c = i1;
-   else if (line_stipple_col_exits(u0, v0, u1, v1, i1 - dir))
+   else if (libagx_line_stipple_col_exits(u0, v0, u1, v1, i1 - dir, wide,
+                                          is_y_major))
       end_c = i1 - dir;
    else
-      return (uint2)((uint)start_c, is_y_major ? 1u : 0u);
+      return (uint2)(line_stipple_start(start_c, dir), is_y_major ? 1u : 0u);
 
    uint steps = 0u;
    if (dir > 0) {
@@ -498,7 +562,8 @@ line_stipple_segment_record(float4 p0, float4 p1, uint32_t depth_clip_flags,
          steps = (uint)(start_c - end_c + 1);
    }
 
-   return (uint2)((uint)start_c, (steps << 1) | (is_y_major ? 1u : 0u));
+   return (uint2)(line_stipple_start(start_c, dir),
+                  (steps << 1) | (is_y_major ? 1u : 0u));
 }
 
 static inline void
@@ -604,7 +669,7 @@ libagx_line_stipple_setup(
    bool is_adj = (flags & 2u) != 0u;
    bool orig_restart = (flags & 4u) != 0u;
    uint32_t depth_clip_flags = (flags >> 3) & 3u;
-   bool even_line_width = (flags & 32u) != 0u;
+   bool wide = (flags & 32u) != 0u;
    bool unrolled_list = !is_strip || orig_restart;
    uint period = stipple_period ? stipple_period : 16u;
 
@@ -625,10 +690,9 @@ libagx_line_stipple_setup(
       float4 p0 = out_buf[poly_tcs_in_offs_el(gv0, VARYING_SLOT_POS, vs_outputs)];
       float4 p1 = out_buf[poly_tcs_in_offs_el(gv1, VARYING_SLOT_POS, vs_outputs)];
 
-      uint2 rec = line_stipple_segment_record(p0, p1, depth_clip_flags,
-                                              even_line_width,
-                                              vp_scale_x, vp_scale_y,
-                                              vp_trans_x, vp_trans_y);
+      uint2 rec = libagx_line_stipple_segment_record(
+         p0, p1, depth_clip_flags, wide, vp_scale_x, vp_scale_y, vp_trans_x,
+         vp_trans_y);
       if (!is_strip)
          rec.y &= 1u;
       records[p] = rec;

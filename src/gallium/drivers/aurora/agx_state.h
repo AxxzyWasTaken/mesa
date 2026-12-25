@@ -19,6 +19,7 @@
 #include "aurora/lib/agx_scratch.h"
 #include "aurora/lib/agx_tilebuffer.h"
 #include "aurora/lib/agx_uvs.h"
+#include "aurora/lib/agx_viewport.h"
 #include "aurora/lib/pool.h"
 #include "compiler/shader_enums.h"
 #include "gallium/auxiliary/util/u_blitter.h"
@@ -144,6 +145,10 @@ struct PACKED agx_draw_uniforms {
 
    /* Address of polygon stipple mask if used */
    uint64_t polygon_stipple;
+
+   /* Address of a struct agx_viewport_remap for each viewport if the hardware
+    * cannot take one of them, else 0 (agx_remaps_viewport()) */
+   uint64_t viewport_remap;
 
    /* Blend constant if any */
    float blend_constant[4];
@@ -393,6 +398,27 @@ struct agx_fast_link_key {
    unsigned nr_samples_shaded;
 };
 
+/* What a program that outputs the corners of triangles as points depends on
+ * (agx_nir_lower_corners()). */
+struct agx_corner_key {
+   /* Varyings that have the value of the provoking vertex */
+   uint64_t flat;
+
+   /* What the draw assembles, if the program is the driver's own */
+   uint8_t prim;
+
+   /* The enum pipe_face to leave out, and which way round a front face is in
+    * normalized device coordinates */
+   uint8_t cull_face;
+   bool front_ccw;
+
+   bool flatshade_first;
+   bool edge_flags;
+   bool prim_id;
+   uint8_t pad[2];
+};
+static_assert(sizeof(struct agx_corner_key) == 16, "no implicit padding");
+
 struct agx_uncompiled_shader {
    struct pipe_shader_state base;
    mesa_shader_stage type;
@@ -430,8 +456,14 @@ struct agx_uncompiled_shader {
       /* A vertex shader that writes gl_ViewportIndex or clip distances. */
       bool writes_viewport;
       bool writes_clip_distance;
+      /* A stage before the fragment shader that writes gl_PointSize. */
+      bool writes_point_size;
+      /* A fragment shader that reads gl_FrontFacing. */
+      bool reads_front_face;
       /* API output, excluding synthetic early depth/stencil mask updates. */
       bool writes_api_sample_mask;
+      /* agx_nir_notices_samples */
+      bool notices_samples;
 
       /* Static fullscreen-triangle and fullscreen-quad coverage analysis for
        * inputless vertex shaders:
@@ -505,8 +537,13 @@ struct agx_uncompiled_shader {
    struct hash_table *variants;
    /* Fast-path cache for compute variants indexed by custom_borders (0/1). */
    struct agx_compiled_shader *cached_cs[2];
-   struct agx_uncompiled_shader *passthrough_progs[MESA_PRIM_COUNT][3][2];
+   /* [output primitive][polygon mode][edge flags][primitive ID] */
+   struct agx_uncompiled_shader *passthrough_progs[MESA_PRIM_COUNT][3][2][2];
    struct agx_uncompiled_shader *passthrough_tcs[32];
+
+   /* agx_corner_key -> agx_uncompiled_shader: geometry shaders that output the
+    * corners of the triangles this shader outputs, NULL until the first one */
+   struct hash_table *corner_progs;
 
    /* agx_fast_link_key -> agx_linked_shader */
    struct hash_table *linked_shaders;
@@ -514,6 +551,7 @@ struct agx_uncompiled_shader {
    uint32_t xfb_strides[4];
    bool has_xfb_info;
    bool is_xfb_passthrough;
+   bool is_passthrough_gs;
 
    /* G17G: this vertex shader for the draw module, which captures transform
     * feedback on the CPU (agx_xfb_cpu.c). */
@@ -531,6 +569,7 @@ struct agx_uncompiled_shader {
    uint8_t g17g_mrt_inputs_valid;
 
    enum mesa_prim gs_mode;
+   unsigned gs_vertices_out;
 
    /* Whether the shader accesses indexed samplers via the bindless heap */
    bool uses_bindless_samplers;
@@ -754,16 +793,23 @@ struct agx_batch {
    uint32_t clear, draw, load, resolve, feedback;
    /* Colour load bits elided by a tile-aligned scissored first draw, together
     * with the scissor pixel box covering all 32x32 REGION_CLIP tiles. Any
-    * subsequent draw escaping elided_tile_box or any clear enabling
-    * PROCESS_EMPTY_TILES restores batch->load |= elided_load_mask. */
+    * subsequent draw escaping elided_tile_box, any clear enabling
+    * PROCESS_EMPTY_TILES or any use of depth or stencil restores
+    * batch->load |= elided_load_mask. */
    uint32_t elided_load_mask;
    struct pipe_scissor_state elided_tile_box;
+   /* RT0 is not loaded because the first draw replaces every pixel of it */
+   bool rt0_covered;
    bool initialized;
 
    /* Only a loader-provided resolve may seed the multisample tile reload. */
    bool g17p_resolve_reload;
    bool g17p_resolve_preserve;
    bool g17p_resolve_blit_attached;
+
+   /* AGX2: the final end-of-tile program resolves RT0 into key.resolve and
+    * does not store the samples (agx_late_resolve_invalidate). */
+   bool agx2_late_resolve;
 
    /* M5: every colour attachment of this multi-attachment batch stays in the
     * tilebuffer, moved by the multi-target tile programs
@@ -824,6 +870,11 @@ struct agx_batch {
 
    /* Whether we're drawing points, lines, or triangles */
    enum mesa_prim reduced_prim;
+
+   /* What the scissors in the stream were clipped to the viewports for. See
+    * agx_viewport_pixel_inset().
+    */
+   struct agx_pixel_inset viewport_inset;
 
    /* Whether the bound FS needs a primitive ID that is not supplied by the
     * bound hardware VS (software GS)
@@ -1006,6 +1057,12 @@ struct asahi_vs_shader_key {
    bool omit_point_size;
    /* Export Layer as a flat input only when the fragment shader reads it. */
    bool layer_as_varying;
+   /* Evaluation shader only: export the index of the patch, as the fragment
+    * shader reads gl_PrimitiveID. */
+   bool write_patch_id;
+   /* Do the part of the viewport transform that the hardware cannot do
+    * (agx_nir_lower_viewport_remap()). */
+   bool viewport_remap;
 
    /* G17G has no UVS store with a register index, so its vertex shaders
     * take the UVS layout linked against the bound fragment shader's
@@ -1016,7 +1073,8 @@ struct asahi_vs_shader_key {
    uint64_t linear_varyings;
 
    /* Nonzero: export only these generic varyings (VARYING_SLOT_VAR0 and
-    * up), the ones a split MRT pass's fragment program reads. */
+    * up) and primitive ID, the ones a split MRT pass's fragment program
+    * reads. */
    uint64_t g17g_fs_inputs;
 };
 
@@ -1039,7 +1097,10 @@ struct asahi_fs_shader_key {
     * inline_uniforms is set.
     */
    uint32_t inlined_uniforms[MAX_INLINABLE_UNIFORMS];
-   uint8_t nr_samples;
+   uint8_t nr_samples : 7;
+   /* The target has several samples, but the draw is not multisampled, and the
+    * shader would notice (agx_nir_lower_multisample_off). */
+   bool multisample_off : 1;
    bool custom_borders;
    /* G17G: keep colour output g17g_mrt_output - 1 alone, at location 0
     * (agx_g17g_split_mrt). Zero keeps every output. */
@@ -1071,8 +1132,10 @@ struct asahi_gs_shader_key {
     * and is not affected. */
    uint64_t rast_varyings;
    uint64_t trim_rast_varyings;
+   /* As asahi_vs_shader_key::viewport_remap, for the copy program. */
+   uint64_t viewport_remap;
 };
-static_assert(sizeof(struct asahi_gs_shader_key) == 40, "no holes");
+static_assert(sizeof(struct asahi_gs_shader_key) == 48, "no holes");
 
 union asahi_shader_key {
    struct asahi_vs_shader_key vs;
@@ -1288,6 +1351,9 @@ struct agx_context {
 
    /* Queue handle */
    uint32_t queue_id, virt_ring_idx;
+   /* This context in agx_bo::user. Never reused on the screen, and known before
+    * the queue is. */
+   uint64_t bo_user;
    /* The queue returns from a submission with output syncs before it retires
     * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT). */
    bool async_submit;
@@ -1387,6 +1453,10 @@ struct agx_context {
    struct agx_blend *blend;
    struct pipe_blend_color blend_color;
    struct pipe_viewport_state viewport[AGX_MAX_VIEWPORTS];
+   /* Whether any viewport has an edge between two pixels */
+   bool viewport_fractional;
+   /* Viewports that the hardware cannot take (agx_viewport_transform()) */
+   uint16_t viewport_misfit;
    struct pipe_scissor_state scissor[AGX_MAX_VIEWPORTS];
    struct pipe_stencil_ref stencil_ref;
    struct agx_streamout streamout;
@@ -1402,6 +1472,7 @@ struct agx_context {
 
    uint32_t poly_stipple[32];
 
+   /* The render condition, until a look at it says to render */
    struct pipe_query *cond_query;
    bool cond_cond;
    enum pipe_render_cond_flag cond_mode;
@@ -1420,6 +1491,7 @@ struct agx_context {
    bool is_noop;
 
    bool in_tess;
+   bool in_texture_subdata;
 
    /* M5: the part of a patch draw being drawn, when one render cannot hold
     * all of it (agx_draw_patches_split). Zero otherwise.
@@ -1431,6 +1503,10 @@ struct agx_context {
 
    struct blitter_context *blitter;
    struct asahi_blitter compute_blitter;
+
+   /* A multisample resolve the application asked for that has not run yet, see
+    * agx_defer_resolve(). Owns its resources; src.resource is NULL if none. */
+   struct pipe_blit_info late_resolve;
 
    /* Map of GEM handle to (batch index + 1) that (conservatively) writes that
     * BO, or 0 if no writer.
@@ -1667,6 +1743,8 @@ struct agx_rasterizer {
    struct pipe_rasterizer_state base;
    uint8_t cull[AGX_CULL_LENGTH];
    uint8_t line_width;
+   /* The point size in the format of line_width */
+   uint8_t corner_size;
    uint8_t polygon_mode;
    bool depth_bias;
 };
@@ -1769,6 +1847,10 @@ struct agx_screen {
    /* Monotonic generation bumped on every resource BO/layout swap so peer
     * share-group contexts re-upload descriptors and VBOs. */
    uint64_t desc_generation;
+   /* Monotonic counter bumped whenever any context is created or destroyed on
+    * this screen, paired with agx_resource::create_context_seq to prove no
+    * second context could have touched or bound a resource. */
+   uint64_t context_seq;
    /* Lock to protect (flush_wait_seqid, flush_pub_gen) updates and reads */
    simple_mtx_t flush_seqid_lock;
 
@@ -1854,6 +1936,32 @@ struct agx_resource {
     */
    uint64_t desc_generation;
 
+   /* Per-batch sequence number (batch->seq) of the most recent full-surface
+    * in-place decompression of this shared compressed resource. Cleared
+    * whenever a compressed write targets this resource in the same batch.
+    */
+   uint64_t last_shared_decompress_seq;
+
+   /* Behavior tracking for small private Gen9 compressed textures: st/mesa
+    * attaches PIPE_BIND_RENDER_TARGET to every renderable GL texture (including
+    * R8/RGBA8 glyph caches), so track whether this resource has ever been bound
+    * as a render target, the screen context_seq at creation, and repeat CPU
+    * subdata uploads. After a sustained run of repeat uploads to a small
+    * single-context never-rendered-to private texture, agx_decompress()
+    * converts it once to uncompressed GPU_TILED (never re-compressed).
+    */
+   uint64_t create_context_seq;
+   uint8_t subdata_uploads;
+   bool rendered_to;
+   /* True if this private Gen9 texture was kept uncompressed at creation or
+    * converted from compression at runtime by the small/dynamic upload gate.
+    * While another context may have seen the resource and this context has an
+    * unsignalled server wait (glWaitSync), synchronized CPU uploads route
+    * through a GPU staging blit so GPU ordering against foreign readers is
+    * preserved without stalling the CPU.
+    */
+   bool upload_uncompressed;
+
    /* Import-only AVD Apple Interchange (AX12/AX03) video plane state.
     * rsrc->bo holds the linear shadow texture seen by descriptors; src_bo
     * holds the imported compressed dma-buf decoded on GPU before sampling. */
@@ -1883,6 +1991,7 @@ agx_resource(struct pipe_resource *pctx)
 static inline void
 agx_resource_bump_desc_generation(struct agx_resource *rsrc)
 {
+   p_atomic_set(&rsrc->last_shared_decompress_seq, 0);
    p_atomic_inc(&rsrc->desc_generation);
    struct pipe_screen *pscreen = rsrc->base.b.screen;
    if (pscreen && p_atomic_read(&pscreen->num_contexts) > 1)
@@ -1969,6 +2078,33 @@ agx_resource_is_shared_interchange(const struct agx_resource *rsrc)
           rsrc->layout.tiling == AIL_TILING_INTERCHANGE;
 }
 
+/* Whether the resource is a shared/shareable GPU-tiled compressed image that
+ * is decompressed in place. Its backing BO cannot be reallocated in
+ * agx_decompress() (which would detach it from peer/display dma-buf holders);
+ * instead, writable shader-image bindings, incompatible-class views, feedback
+ * loops, and spilled render targets run agx_decompress_inplace() and use
+ * uncompressed descriptors. That also marks every tile uncompressed in the
+ * metadata, so the modifier does not change and peers keep reading the image
+ * through it.
+ *
+ * AGX2 (G13/G14) decompresses every compressed format this way, Gen9 only
+ * colour. Gen10 has no in-place decompression in Gallium.
+ */
+static inline bool
+agx_resource_decompresses_in_place(const struct agx_resource *rsrc)
+{
+   if (!agx_resource_is_shared(rsrc) || !rsrc->layout.compressed ||
+       rsrc->layout.tiling != AIL_TILING_GPU)
+      return false;
+
+   const enum agx_descriptor_generation generation =
+      agx_chip_descriptor_generation(agx_device(rsrc->base.b.screen)->chip);
+
+   return agx_gallium_shared_compression_supported(generation) ||
+          (generation == AGX_DESCRIPTOR_GENERATION_9 &&
+           !util_format_is_depth_or_stencil(rsrc->layout.format));
+}
+
 static inline bool
 agx_resource_valid(struct agx_resource *rsrc, int level)
 {
@@ -2046,6 +2182,11 @@ void agx_legalize_compression(struct agx_context *ctx,
                               struct agx_resource *rsrc,
                               enum pipe_format format);
 
+void agx_legalize_render_compression(struct agx_context *ctx,
+                                     struct agx_resource *rsrc,
+                                     enum pipe_format format, unsigned level,
+                                     unsigned layer);
+
 struct agx_transfer {
    struct threaded_transfer base;
    void *map;
@@ -2072,6 +2213,15 @@ void agx_set_cbuf_uniforms(struct agx_batch *batch, mesa_shader_stage stage);
 void agx_set_ssbo_uniforms(struct agx_batch *batch, mesa_shader_stage stage);
 
 bool agx_nir_lower_point_size(nir_shader *nir, bool insert_write);
+
+/* The points for a strip of that many vertices: three for each triangle */
+static inline unsigned
+agx_corner_points(unsigned strip_vertices)
+{
+   return strip_vertices < 3 ? 0 : 3 * (strip_vertices - 2);
+}
+
+bool agx_nir_lower_corners(nir_shader *gs, const struct agx_corner_key *key);
 
 bool agx_nir_lower_sysvals(nir_shader *shader, mesa_shader_stage desc_stage,
                            bool lower_draw_params,
@@ -2102,6 +2252,8 @@ struct agx_lower_bindings_options {
 
 bool agx_nir_lower_bindings(nir_shader *shader,
                        struct agx_lower_bindings_options *options);
+void agx_nir_lower_tes(nir_shader *nir, bool to_hw_vs, bool split,
+                       bool write_patch_id);
 uint32_t agx_lod_bias_samplers(nir_shader *nir);
 bool agx_nir_fold_zero_lod_bias(nir_shader *nir, uint32_t zero_lod_bias);
 bool agx_nir_lower_custom_border_g17p(nir_shader *shader, bool shadow_gather);
@@ -2236,6 +2388,7 @@ agx_batch_add_bo_internal(struct agx_batch *batch, struct agx_bo *bo)
    /* One reference per distinct BO, released when the batch retires. */
    util_dynarray_append(&batch->bo_list.list, bo);
    agx_bo_reference(bo);
+   agx_bo_add_user(bo, batch->ctx->bo_user);
 }
 
 static inline void
@@ -2375,6 +2528,38 @@ void agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info);
 void agx_blit_render(struct pipe_context *pipe,
                      const struct pipe_blit_info *info);
 
+/* SNORM does not round trip through a shader, so its bytes are copied as SINT.
+ * The formats that start with alpha or X have no SINT form in the format table.
+ * RGBA does for them too: both sides of a copy use the same format, so the
+ * order of the channels does not matter. */
+static inline enum pipe_format
+agx_snorm_copy_format(enum pipe_format format)
+{
+   if (!util_format_is_snorm(format))
+      return format;
+
+   const enum pipe_format sint = util_format_snorm_to_sint(format);
+   if (ail_is_valid_pixel_format(sint))
+      return sint;
+
+   assert(util_format_get_blocksize(format) == 4);
+   return PIPE_FORMAT_R8G8B8A8_SINT;
+}
+
+void agx_run_late_resolve(struct agx_context *ctx);
+
+void agx_late_resolve_invalidate(struct agx_context *ctx,
+                                 struct pipe_resource *resource);
+
+/* Run the deferred resolve, if any. Every pipe_context entry point that can
+ * touch a texture, start or end a batch, or order work calls this first. */
+static inline void
+agx_finish_late_resolve(struct agx_context *ctx)
+{
+   if (unlikely(ctx->late_resolve.src.resource))
+      agx_run_late_resolve(ctx);
+}
+
 bool agx_g18_msaa4_storage(const struct agx_device *dev,
                            const struct agx_resource *rsrc,
                            enum pipe_format format);
@@ -2399,9 +2584,6 @@ bool agx_generate_mipmap_agx3_supported(const struct agx_device *dev,
                                         unsigned last_level,
                                         unsigned first_layer,
                                         unsigned last_layer);
-
-bool agx_g17p_compressed_mip_chain_allowed(const struct agx_device *dev,
-                                           const struct pipe_resource *templ);
 
 bool agx_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *prsc,
                          enum pipe_format format, unsigned base_level,

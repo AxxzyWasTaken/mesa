@@ -11,13 +11,16 @@
  * The test starts from an empty cache directory and records the same 2x MSAA
  * draw from two Vulkan instances in turn, counting the shaders compiled
  * while recording (vulkan_compile_count.h) and reading back the resolved
- * image. The first recording must compile the variant, and the second must
+ * image. The first run must compile the pipeline's two shaders once each when
+ * it creates it, and exactly the variant when it records. The second must
  * compile nothing (it loads the variant) and render the same image.
  * Recording times are printed for information only. On the M4 Pro: 3.9 ms
  * against 0.56 ms; a driver that compiles the variant again takes 2.7 ms
  * against 1.5 ms.
  *
- * Usage: vulkan-sample-variant-cache   Exit status 0 = pass.
+ * Usage: vulkan-sample-variant-cache [--shim]
+ * --shim: nothing is executed, check only the counts, not the image.
+ * Exit status 0 = pass.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <stdbool.h>
@@ -93,9 +96,10 @@ static VkShaderModule module(const uint32_t *code, size_t size) {
 }
 
 /* One instance: build the pipeline, record and run the draw, return the
- * recording time, the number of shaders compiled while recording and a hash
- * of the resolved image. */
-static void run(double *record_ms, unsigned *compiles, uint64_t *hash) {
+ * recording time, the number of shaders this thread compiled while recording
+ * and while creating the pipeline, and a hash of the resolved image. */
+static void run(bool shim, double *record_ms, unsigned *compiles,
+                unsigned *pipe_compiles, uint64_t *hash) {
   VkInstance inst;
   CHECK(vkCreateInstance(&(VkInstanceCreateInfo){
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -143,6 +147,8 @@ static void run(double *record_ms, unsigned *compiles, uint64_t *hash) {
   VkShaderModule fs = module(sample_variant_cache_frag,
                              sizeof(sample_variant_cache_frag));
   const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+  struct compile_count pipe_count;
+  compile_count_begin(&pipe_count);
   VkPipeline pipe;
   CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -181,6 +187,7 @@ static void run(double *record_ms, unsigned *compiles, uint64_t *hash) {
           .pDynamicStates = (VkDynamicState[]){
               VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT}},
       .layout = pl}, NULL, &pipe));
+  *pipe_compiles = compile_count_own(&pipe_count);
 
   VkBuffer rb;
   CHECK(vkCreateBuffer(dev, &(VkBufferCreateInfo){
@@ -259,7 +266,7 @@ static void run(double *record_ms, unsigned *compiles, uint64_t *hash) {
                              .imageExtent = {W, H, 1}});
   CHECK(vkEndCommandBuffer(cb));
   clock_gettime(CLOCK_MONOTONIC, &t1);
-  *compiles = compile_count_end(&count);
+  *compiles = compile_count_own(&count);
   *record_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
 
   VkFence fence;
@@ -280,7 +287,7 @@ static void run(double *record_ms, unsigned *compiles, uint64_t *hash) {
     discarded += abs(px[4 * i] - 26) <= 1 && abs(px[4 * i + 1] - 51) <= 1 &&
                  abs(px[4 * i + 2] - 77) <= 1;
   *hash = h;
-  if (discarded == 0 || discarded == W * H) {
+  if (!shim && (discarded == 0 || discarded == W * H)) {
     fprintf(stderr, "the draw does not mix kept and discarded pixels (%u)\n",
             discarded);
     exit(1);
@@ -305,7 +312,8 @@ static void run(double *record_ms, unsigned *compiles, uint64_t *hash) {
   vkDestroyInstance(inst, NULL);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  const bool shim = argc > 1 && !strcmp(argv[1], "--shim");
   char dir[] = "/tmp/hk-sample-variant-cache-XXXXXX";
   if (!mkdtemp(dir)) {
     perror("mkdtemp");
@@ -317,25 +325,32 @@ int main(void) {
 
   double cold, warm;
   unsigned cold_compiles, warm_compiles;
+  unsigned cold_pipe, warm_pipe;
   uint64_t h0, h1;
-  run(&cold, &cold_compiles, &h0);
-  run(&warm, &warm_compiles, &h1);
-  printf("recording with the variant compiled: %u compiles, %.2f ms; "
-         "from the cache: %u compiles, %.2f ms\n",
-         cold_compiles, cold, warm_compiles, warm);
+  run(shim, &cold, &cold_compiles, &cold_pipe, &h0);
+  run(shim, &warm, &warm_compiles, &warm_pipe, &h1);
+  printf("recording with the variant compiled: %u compiles, %.2f ms (creation "
+         "%u); from the cache: %u compiles, %.2f ms (creation %u)\n",
+         cold_compiles, cold, cold_pipe, warm_compiles, warm, warm_pipe);
 
   char cmd[96];
   snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
   if (system(cmd) != 0)
     fprintf(stderr, "could not remove %s\n", dir);
 
-  if (h0 != h1) {
+  if (!shim && h0 != h1) {
     fprintf(stderr, "FAIL: the cached variant renders differently\n");
     return 1;
   }
-  if (cold_compiles == 0) {
-    fprintf(stderr, "FAIL: the first recording compiled nothing, so the draw "
-            "no longer builds a variant and this test checks nothing\n");
+  if (cold_pipe != COMPILE_COUNT_VS_FS || warm_pipe != 0) {
+    fprintf(stderr, "FAIL: creating the pipeline compiled %u shaders in the "
+            "first run, not %u, and %u in the second, not 0\n", cold_pipe,
+            COMPILE_COUNT_VS_FS, warm_pipe);
+    return 1;
+  }
+  if (cold_compiles != 1) {
+    fprintf(stderr, "FAIL: the first recording compiled %u shaders, not just "
+            "the variant\n", cold_compiles);
     return 1;
   }
   if (warm_compiles != 0) {

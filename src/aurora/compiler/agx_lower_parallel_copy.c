@@ -72,9 +72,54 @@ scratch_src_hash(const agx_index *a)
    return h;
 }
 
+/* Scratch register for a copy to memory, given or from RA's reserved prefix */
+static agx_index
+mem_temp(const agx_builder *b, const struct agx_pcopy_temps *temps, unsigned i,
+         enum agx_size size)
+{
+   if (temps && !agx_is_null(temps->mem[i]))
+      return agx_register(temps->mem[i].value, size);
+
+   /* Keep AGX3's r1 available for a full-width divergent-shuffle index when
+    * required. */
+   const bool agx3_shuffle =
+      b->shader->any_quad_divergent_shuffle &&
+      b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2;
+   return agx_register(i ? 6 : agx3_shuffle ? 4 : 2, size);
+}
+
+unsigned
+agx_parallel_copies_mem_temps(const struct agx_copy *copies,
+                              unsigned num_copies)
+{
+   unsigned temps = 0;
+   for (unsigned i = 0; i < num_copies; ++i) {
+      if (!copy_uses_scratch(&copies[i]))
+         continue;
+
+      temps = MAX2(temps, 1);
+
+      /* A cycle needs every slot in it to be both read and written */
+      if (copies[i].src.type != AGX_INDEX_REGISTER ||
+          copies[i].src.value == copies[i].dest)
+         continue;
+
+      const unsigned dw = agx_size_align_16(copies[i].src.size);
+      for (unsigned j = 0; j < num_copies; ++j) {
+         if (j != i && copies[j].dest_mem && copies[j].src.memory &&
+             copies[j].src.value < copies[i].dest + dw &&
+             copies[i].dest <
+                copies[j].src.value + agx_size_align_16(copies[j].src.size))
+            return 2;
+      }
+   }
+
+   return temps;
+}
+
 static void
-do_copy_cached(agx_builder *b, const struct agx_copy *copy,
-               bool *scratch_valid, agx_index *scratch_src)
+do_copy_cached(agx_builder *b, const struct agx_copy *copy, bool *scratch_valid,
+               agx_index *scratch_src, const struct agx_pcopy_temps *temps)
 {
    agx_index dst = copy->dest_mem
                       ? agx_memory_register(copy->dest, copy->src.size)
@@ -84,14 +129,9 @@ do_copy_cached(agx_builder *b, const struct agx_copy *copy,
       /* Memory is written from a register only. Memory-memory copies, and
        * immediate or uniform phi sources of spilled phis (agx_spill.c), are
        * lowered to a register write and a register-memory copy, using a
-       * reserved scratch register. Keep AGX3's r1 available for a full-width
-       * divergent-shuffle index when required.
+       * scratch register.
        */
-      const bool agx3_shuffle =
-         b->shader->any_quad_divergent_shuffle &&
-         b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2;
-      agx_index scratch_reg =
-         agx_register(agx3_shuffle ? 4 : 2, copy->src.size);
+      agx_index scratch_reg = mem_temp(b, temps, 0, copy->src.size);
       if (!scratch_valid || !*scratch_valid ||
           !scratch_src_matches(scratch_src, &copy->src)) {
          if (copy->src.type == AGX_INDEX_IMMEDIATE)
@@ -123,11 +163,12 @@ do_copy_cached(agx_builder *b, const struct agx_copy *copy,
 static void
 do_copy(agx_builder *b, const struct agx_copy *copy)
 {
-   do_copy_cached(b, copy, NULL, NULL);
+   do_copy_cached(b, copy, NULL, NULL, NULL);
 }
 
 static void
-do_swap(agx_builder *b, const struct agx_copy *copy)
+do_swap(agx_builder *b, const struct agx_copy *copy,
+        const struct agx_pcopy_temps *temps)
 {
    assert(copy->src.type == AGX_INDEX_REGISTER && "only GPRs are swapped");
 
@@ -153,8 +194,10 @@ do_swap(agx_builder *b, const struct agx_copy *copy)
 
    /* Memory-memory swaps lowered here, GPR swaps lowered later */
    if (x.memory) {
-      agx_index temp1 = agx_register(4, copy->src.size);
-      agx_index temp2 = agx_register(6, copy->src.size);
+      const bool given = temps && !agx_is_null(temps->mem[1]);
+      agx_index temp1 = given ? mem_temp(b, temps, 0, copy->src.size)
+                              : agx_register(4, copy->src.size);
+      agx_index temp2 = mem_temp(b, given ? temps : NULL, 1, copy->src.size);
 
       agx_mov_to(b, temp1, x);
       agx_mov_to(b, temp2, y);
@@ -237,8 +280,10 @@ split_32bit_copy(struct copy_ctx *ctx, struct agx_copy *entry)
 static void
 agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
                                    unsigned num_copies, bool cls,
-                                   agx_index temp)
+                                   const struct agx_pcopy_temps *temps)
 {
+   const agx_index temp = temps ? temps->gpr : agx_null();
+
    /* A GPR temporary lets a cycle be broken with one extra move: save the
     * value a blocked copy is about to overwrite, retarget the copies that read
     * it, and the cycle becomes a path for step 1.  Only GPR copies use it;
@@ -518,7 +563,8 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
 
             entry->done = true;
             progress = true;
-            do_copy_cached(b, entry, cls ? &scratch_valid : NULL, &scratch_src);
+            do_copy_cached(b, entry, cls ? &scratch_valid : NULL, &scratch_src,
+                           temps);
             for (unsigned j = 0; j < agx_size_align_16(entry->src.size); j++) {
                if (is_real(entry)) {
                   const unsigned r = entry->src.value + j;
@@ -536,7 +582,7 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
                ctx->physreg_dest[entry->dest + j] = NULL;
             }
 
-            /* While the reserved scratch register holds scratch_src, drain any
+            /* While the scratch register holds scratch_src, drain any
              * other ready memory copies with the exact same source to avoid
              * reloading identical immediates, uniforms, or memory slots. */
             if (cls && scratch_valid && same_src_head && i < initial_count) {
@@ -549,7 +595,8 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
                          !scratch_src_matches(&scratch_src, &other->src))
                         continue;
                      other->done = true;
-                     do_copy_cached(b, other, &scratch_valid, &scratch_src);
+                     do_copy_cached(b, other, &scratch_valid, &scratch_src,
+                                    temps);
                      for (unsigned j = 0;
                           j < agx_size_align_16(other->src.size); j++) {
                         if (is_real(other)) {
@@ -600,7 +647,8 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
             if (!entry->done && !entry_blocked(entry, ctx)) {
                entry->done = true;
                progress = true;
-               do_copy_cached(b, entry, cls ? &scratch_valid : NULL, &scratch_src);
+               do_copy_cached(b, entry, cls ? &scratch_valid : NULL,
+                              &scratch_src, temps);
                for (unsigned j = 0; j < agx_size_align_16(entry->src.size); j++) {
                   if (is_real(entry))
                      ctx->physreg_use_count[entry->src.value + j]--;
@@ -616,7 +664,8 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
                             !scratch_src_matches(&scratch_src, &other->src))
                            continue;
                         other->done = true;
-                        do_copy_cached(b, other, &scratch_valid, &scratch_src);
+                        do_copy_cached(b, other, &scratch_valid, &scratch_src,
+                                       temps);
                         for (unsigned j = 0;
                              j < agx_size_align_16(other->src.size); j++) {
                            if (is_real(other))
@@ -824,7 +873,7 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
             continue;
          }
 
-         do_swap(b, entry);
+         do_swap(b, entry, temps);
 
          if (agx_size_align_16(entry->src.size) == 1) {
             const unsigned cur_active = active_count;
@@ -871,7 +920,7 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
             continue;
          }
 
-         do_swap(b, entry);
+         do_swap(b, entry, temps);
 
          /* Split any blocking copies whose sources are only partially
           * contained within our destination.
@@ -936,8 +985,9 @@ copies_mem_reads_gpr_dest(const struct agx_copy *copies, unsigned num_copies)
 }
 
 void
-agx_emit_parallel_copies_temp(agx_builder *b, struct agx_copy *copies,
-                              unsigned num_copies, agx_index temp)
+agx_emit_parallel_copies_temps(agx_builder *b, struct agx_copy *copies,
+                               unsigned num_copies,
+                               const struct agx_pcopy_temps *temps)
 {
    /* Emit copies fo reach register class separately because we don't have
     * register class awareness in the parallel copy lowering data structure.
@@ -951,8 +1001,8 @@ agx_emit_parallel_copies_temp(agx_builder *b, struct agx_copy *copies,
     * memory slot is not read by any memory copy): they touch zero scratch
     * registers, so live preloads in r2..r7 read by GPR copies stay intact. */
    if (!copies_mem_reads_gpr_dest(copies, num_copies)) {
-      agx_emit_parallel_copies_for_class(b, copies, num_copies, false, temp);
-      agx_emit_parallel_copies_for_class(b, copies, num_copies, true, temp);
+      agx_emit_parallel_copies_for_class(b, copies, num_copies, false, temps);
+      agx_emit_parallel_copies_for_class(b, copies, num_copies, true, temps);
       return;
    }
 
@@ -998,17 +1048,18 @@ agx_emit_parallel_copies_temp(agx_builder *b, struct agx_copy *copies,
    }
 
    if (num_direct > 0)
-      agx_emit_parallel_copies_for_class(b, direct, num_direct, true, temp);
+      agx_emit_parallel_copies_for_class(b, direct, num_direct, true, temps);
 
    if (copies_mem_reads_gpr_dest(rem, num_rem)) {
       /* Any remaining direct store is blocked by a memory->memory copy on its
-       * destination; agx_spill ensures GPR copies on this edge do not read
-       * preloads in the reserved scratch prefix r2..r7. */
-      agx_emit_parallel_copies_for_class(b, rem, num_rem, true, temp);
-      agx_emit_parallel_copies_for_class(b, rem, num_rem, false, temp);
+       * destination. The scratch registers are free on this edge, or are in
+       * the reserved prefix r2..r7, and then agx_spill ensures GPR copies on
+       * this edge do not read preloads there. */
+      agx_emit_parallel_copies_for_class(b, rem, num_rem, true, temps);
+      agx_emit_parallel_copies_for_class(b, rem, num_rem, false, temps);
    } else {
-      agx_emit_parallel_copies_for_class(b, rem, num_rem, false, temp);
-      agx_emit_parallel_copies_for_class(b, rem, num_rem, true, temp);
+      agx_emit_parallel_copies_for_class(b, rem, num_rem, false, temps);
+      agx_emit_parallel_copies_for_class(b, rem, num_rem, true, temps);
    }
 
    free(split_heap);
@@ -1018,5 +1069,5 @@ void
 agx_emit_parallel_copies(agx_builder *b, struct agx_copy *copies,
                          unsigned num_copies)
 {
-   agx_emit_parallel_copies_temp(b, copies, num_copies, agx_null());
+   agx_emit_parallel_copies_temps(b, copies, num_copies, NULL);
 }

@@ -55,7 +55,7 @@ test_flags(unsigned reports, bool timestamp, bool indexed, bool specialize)
             assert(layout != LIBAGX_QUERY_LAYOUT_GENERAL);
             libagx_copy_single_query(timestamp ? NULL : availability, values,
                indexed ? remap : NULL, (uintptr_t)output + 16, stride, 1,
-               flags, i, false, layout);
+               flags, i, false, layout, NULL);
          } else {
             libagx_copy_query_g17p_result(
                timestamp ? NULL : availability, values, indexed ? remap : NULL,
@@ -155,7 +155,7 @@ test_wait(bool timestamp, bool specialize)
       assert(timestamp);
       libagx_copy_single_query(NULL, p->reports, NULL, (uintptr_t)p->output,
                                0, 0, flags, 0, true,
-                               LIBAGX_QUERY_LAYOUT_SENTINEL);
+                               LIBAGX_QUERY_LAYOUT_SENTINEL, NULL);
    } else {
       libagx_copy_query_g17p_result(
          timestamp ? NULL : &p->availability, p->reports, NULL,
@@ -201,7 +201,7 @@ test_stamp_slots(void)
          libagx_copy_single_query(
             availability, values, remap, (uintptr_t)output, 0, q,
             flags | (partial ? VK_QUERY_RESULT_PARTIAL_BIT : 0), 0, true,
-            LIBAGX_QUERY_LAYOUT_INDEXED_STAMP);
+            LIBAGX_QUERY_LAYOUT_INDEXED_STAMP, NULL);
          assert(output[1] == available);
          uint64_t expected = UINT64_C(0xa5a5a5a5a5a5a5a5);
          if (available || partial)
@@ -235,7 +235,8 @@ test_large_stride(void)
 
       out[0] = out[1] = 0;
       libagx_copy_single_query(NULL, values, NULL, (uintptr_t)dst, stride, 0,
-                              flags, i, true, LIBAGX_QUERY_LAYOUT_SENTINEL);
+                              flags, i, true, LIBAGX_QUERY_LAYOUT_SENTINEL,
+                              NULL);
       assert(out[0] == values[i] && out[1] == 1);
    }
    assert(munmap(dst, size) == 0);
@@ -321,9 +322,55 @@ test_unused_oq_index(void)
    assert(munmap(region, (size_t)page_sz * 2) == 0);
 }
 
+/* A redirected query takes its value from another query and keeps it, so a
+ * later copy without the table reads the same. Unredirected queries, and
+ * redirects whose source is not available, write nothing back. */
+static void
+test_redirect(void)
+{
+   const unsigned base = VK_QUERY_RESULT_WITH_AVAILABILITY_BIT;
+   for (unsigned poll = 0; poll < 2; ++poll) {
+      for (unsigned wide = 0; wide < 2; ++wide) {
+         uint64_t values[5] = {UINT64_C(0x1111111122222222),
+                               LIBAGX_QUERY_UNAVAILABLE,
+                               UINT64_C(0x3333333344444444),
+                               LIBAGX_QUERY_UNAVAILABLE,
+                               LIBAGX_QUERY_UNAVAILABLE};
+         uint64_t pending = LIBAGX_QUERY_UNAVAILABLE;
+         uint64_t table[4] = {(uintptr_t)&values[0], 0,
+                              (uintptr_t)&pending, 0};
+         const unsigned flags = base | (wide ? VK_QUERY_RESULT_64_BIT : 0);
+         const unsigned word = wide ? 8 : 4;
+
+         /* The table is indexed from the first copied query, 1. */
+         for (unsigned pass = 0; pass < 2; ++pass) {
+            uint8_t out[4 * 16];
+            memset(out, 0, sizeof(out));
+            for (unsigned i = 0; i < 4; ++i) {
+               libagx_copy_single_query(NULL, values, NULL, (uintptr_t)out, 16,
+                                        1, flags, i, poll,
+                                        LIBAGX_QUERY_LAYOUT_SENTINEL,
+                                        pass ? NULL : table);
+            }
+            const uint64_t expected[4] = {values[0], values[2], 0, 0};
+            for (unsigned i = 0; i < 4; ++i) {
+               assert(memcmp(out + i * 16, &expected[i], word) == 0);
+               const uint64_t available = i < 2;
+               assert(memcmp(out + i * 16 + word, &available, word) == 0);
+            }
+         }
+         assert(values[1] == values[0]);
+         assert(values[2] == UINT64_C(0x3333333344444444));
+         assert(values[3] == LIBAGX_QUERY_UNAVAILABLE);
+         assert(values[4] == LIBAGX_QUERY_UNAVAILABLE);
+      }
+   }
+}
+
 int
 main(void)
 {
+   test_redirect();
    test_flags(1, false, true, false);   /* Non-contiguous occlusion heap. */
    test_flags(2, false, false, false);  /* Transform feedback. */
    test_flags(11, false, false, false); /* All pipeline statistics. */

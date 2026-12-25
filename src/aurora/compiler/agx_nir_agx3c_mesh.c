@@ -1,6 +1,7 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT */
 #include "agx_compile.h"
+#include "agx_nir.h"
 #include "agx_nir_agx3c_mesh.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
@@ -8,40 +9,57 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* An execution barrier is admitted in a padded workgroup only at the top
- * level of main, where every physical lane can pass it. */
-static bool
-m5_padded_barrier_ok(const nir_block *block, const nir_intrinsic_instr *i)
-{
-   return nir_intrinsic_execution_scope(i) == SCOPE_NONE ||
-          block->cf_node.parent->type == nir_cf_node_function;
-}
-
 /* Run the API body of a padded workgroup under its exact invocation mask
  * (local index < threads). Top-level execution barriers split the body and
  * stay outside the masked segments, so every physical lane passes them, as
  * Apple passes barriers with all lanes enabled; values that cross a barrier
- * are only consumed by the API lanes. */
+ * are only consumed by the API lanes.
+ *
+ * The padding lanes cannot reach a barrier inside control flow (also one
+ * after an early return), so it must not wait for the whole workgroup. It
+ * need not: a padded workgroup is one SIMD group of at most 32 lanes. Narrow
+ * the barrier to that scope, like agx_nir_narrow_single_subgroup_barriers()
+ * and the Gen1 mesh lowering, so that it only orders memory. */
 static void
 m5_mask_padded_body(nir_function_impl *entry, unsigned threads)
 {
+   assert(threads < 32);
    nir_intrinsic_instr **barriers = NULL;
    unsigned count = 0;
    nir_foreach_block(block, entry) {
-      if (block->cf_node.parent->type != nir_cf_node_function)
-         continue;
+      const bool top_level = block->cf_node.parent->type == nir_cf_node_function;
       nir_foreach_instr(in, block) {
          if (in->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *i = nir_instr_as_intrinsic(in);
-         if (i->intrinsic == nir_intrinsic_barrier &&
-             nir_intrinsic_execution_scope(i) != SCOPE_NONE) {
+         if (i->intrinsic != nir_intrinsic_barrier ||
+             nir_intrinsic_execution_scope(i) == SCOPE_NONE)
+            continue;
+         if (top_level) {
             barriers = realloc(barriers, (count + 1) * sizeof(*barriers));
             barriers[count++] = i;
+            continue;
          }
+         if (nir_intrinsic_execution_scope(i) == SCOPE_WORKGROUP)
+            nir_intrinsic_set_execution_scope(i, SCOPE_SUBGROUP);
+         if (nir_intrinsic_memory_scope(i) == SCOPE_WORKGROUP)
+            nir_intrinsic_set_memory_scope(i, SCOPE_SUBGROUP);
       }
    }
    nir_cursor start = nir_before_cf_list(&entry->body);
+   if (count) {
+      /* Keep constants out of the masked segments. SSA repair would turn one
+       * used across a barrier into a phi, and output offsets must stay
+       * constant. */
+      nir_foreach_block(block, entry) {
+         nir_foreach_instr_safe(in, block) {
+            if (in->type == nir_instr_type_load_const) {
+               nir_instr_move(start, in);
+               start = nir_after_instr(in);
+            }
+         }
+      }
+   }
    for (unsigned k = 0; k <= count; ++k) {
       nir_cf_list segment;
       nir_cf_extract(&segment, start,
@@ -58,8 +76,10 @@ m5_mask_padded_body(nir_function_impl *entry, unsigned threads)
          start = nir_after_instr(&barriers[k]->instr);
    }
    free(barriers);
-   if (count)
+   if (count) {
+      agx_nir_rematerialize_handles_in_use_blocks(entry);
       nir_repair_ssa_impl(entry);
+   }
 }
 
 bool
@@ -101,16 +121,19 @@ agx_nir_m5_canonicalize_empty_mesh(nir_shader *s)
    if (!count)
       return false;
 
-   nir_metadata_require(impl, nir_metadata_dominance);
-   if (!nir_block_dominates(count->instr.block, nir_impl_last_block(impl)))
-      return false;
+   /* The mesh is empty whether or not an invocation reaches its count, but the
+    * native launch reads the counts either way. Set them on entry: control flow
+    * the shader or a lowering pass (such as the soft-FP64 outliner) wrapped
+    * around the original count can then neither skip nor delay them. */
+   nir_instr_remove(&count->instr);
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 0),
+      nir_imm_int(&b, 0), nir_undef(&b, 1, 32));
 
    /* No geometry reaches rasterization. Keep the shader's memory work and
     * use the existing native triangle launch for the proven-empty output. */
    s->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
-   nir_foreach_function_impl(f, s)
-      nir_progress(true, f, nir_metadata_all);
-   return true;
+   return nir_progress(true, impl, nir_metadata_control_flow);
 }
 
 #define M5_MESH_MAX_PLANES (4 + 128 + 1 + 8)
@@ -345,7 +368,8 @@ vertex_output_slot(nir_intrinsic_instr *i)
 /* nir_opt_varyings marks clip distances with no fragment consumer as
  * no_varying. Keep their fixed raster planes, but omit the duplicate user
  * words from both the UVS and the shared arena. Cull distances can follow
- * clip distances in the same slot and have no fixed plane. */
+ * clip distances in the same slot, unless agx_nir_separate_cull_distances()
+ * moved them, and have no fixed plane. */
 static bool
 fixed_clip_only(nir_intrinsic_instr *i, unsigned slot, unsigned clips)
 {
@@ -476,8 +500,8 @@ lower(nir_builder *b,nir_intrinsic_instr *i,void *data)
 }
 
 #define USER_VARYINGS BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32)
-#define MESH_VERTEX_VARYINGS \
-   (USER_VARYINGS | VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1 | \
+#define MESH_VERTEX_VARYINGS                                                   \
+   (USER_VARYINGS | BITFIELD64_RANGE(VARYING_SLOT_CLIP_DIST0, 4) |             \
     BITFIELD64_RANGE(VARYING_SLOT_CULL_PRIMITIVE, 2))
 /* Per-primitive outputs exported as user words of private vertices. */
 #define MESH_PRIMITIVE_WORDS (USER_VARYINGS | VARYING_BIT_PRIMITIVE_ID)
@@ -1112,13 +1136,6 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
             nir_intrinsic_instr *i=nir_instr_as_intrinsic(in);
             switch(i->intrinsic) {
             case nir_intrinsic_set_vertex_and_primitive_count:counts=true;break;
-            case nir_intrinsic_barrier:
-               /* Padding moves the API body under its exact active mask;
-                * see m5_mask_padded_body. */
-               if (physical_threads != threads &&
-                   !m5_padded_barrier_ok(block, i))
-                  return false;
-               break;
             case nir_intrinsic_store_per_vertex_output: {
                if (!nir_src_is_const(i->src[2]))
                   return false;
@@ -1223,7 +1240,8 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
             entry_barrier = true;
          }
       }
-      m5_mask_padded_body(entry, threads);
+      if (physical_threads != threads)
+         m5_mask_padded_body(entry, threads);
       if (entry_barrier) {
          nir_builder b=nir_builder_at(nir_before_impl(entry));
          nir_mesh_payload_entry_barrier_agx(&b);
@@ -1511,6 +1529,18 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
       nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
                   .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
    }
+   if (varyings->viewport_remap_root_B) {
+      /* Last, as everything above reads or moves positions in the viewport of
+       * the application. */
+      const int lv = layout.viewport_plane >= 0
+         ? (int)(layout.position + layout.plane_stride * varyings->lv_first)
+         : -1;
+      agx_nir_remap_mesh_viewport(&b, varyings->viewport_remap_root_B, v,
+         layout.export_vertices,
+         layout.position +
+            layout.plane_stride * first_plane(varyings, VARYING_SLOT_POS),
+         layout.plane_stride, lv);
+   }
    nir_def *primitive_words=nir_udiv_imm(&b,
       nir_iadd_imm(&b,nir_imul_imm(&b,nir_u2u32(&b,p),prim_vertices(s)),3),4);
    for (unsigned word=0;word<DIV_ROUND_UP(prim_vertices(s)*s->info.mesh.max_primitives_out,4);word+=32) {
@@ -1778,12 +1808,6 @@ agx_nir_lower_m5_task(nir_shader *s, unsigned max_payload_B, bool grid_record)
                   return false;
                payload_access = true;
                break;
-            case nir_intrinsic_barrier:
-               /* As for padded mesh workgroups. */
-               if (physical_threads != threads &&
-                   !m5_padded_barrier_ok(block, i))
-                  return false;
-               break;
             default:
                break;
             }
@@ -1815,8 +1839,12 @@ agx_nir_lower_m5_task(nir_shader *s, unsigned max_payload_B, bool grid_record)
             }
          }
       }
-      if (halts)
+      if (halts) {
+         /* Lowering a return inside a loop repairs SSA. */
+         agx_nir_rematerialize_handles_in_use_blocks(
+            nir_shader_get_entrypoint(s));
          NIR_PASS(_, s, nir_lower_returns);
+      }
    }
    /* A payload-free object publishes the grid of invocation 0 from
     * registers, like Apple's mesh-only passthrough object: no threadgroup

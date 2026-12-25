@@ -85,6 +85,10 @@ static const uint32_t hploc_shuffle_spv[] = {
 #include "bvh/hploc_internal_shuffle.spv.h"
 };
 
+static const uint32_t hploc_short_spv[] = {
+#include "bvh/hploc_internal_short.spv.h"
+};
+
 void
 vk_bvh_build_barrier_compute_to_compute(VkCommandBuffer commandBuffer, bool indirect_dst)
 {
@@ -272,6 +276,12 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
       if (leaf_count <= VK_PACKED64_MORTON17_MAX_LEAVES)
          state->config.build_flags |= VK_BUILD_FLAG_PACKED_64BIT_MORTON17;
    }
+   if (state->config.uniform_morton)
+      state->config.build_flags |= VK_BUILD_FLAG_UNIFORM_MORTON;
+   if (state->config.hploc_merge_credit)
+      state->config.build_flags |= VK_BUILD_FLAG_HPLOC_MERGE_CREDIT;
+   if (state->config.finite_instance_bounds)
+      state->config.build_flags |= VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS;
    if (state->config.late_pair_compression)
       state->config.build_flags |= VK_BUILD_FLAG_HAS_QUADS;
 
@@ -724,6 +734,9 @@ build_leaves(VkCommandBuffer commandBuffer, struct vk_device *device,
          .bvh = scratch_addr + states[i].scratch.ir_offset,
          .header = scratch_addr + states[i].scratch.header_offset,
          .ids = scratch_addr + states[i].scratch.sort_buffer_offset[0],
+         .leaf_count = device->as_build_ops->dense_indirect_leaves
+                          ? vk_dense_indirect_leaf_count(&states[i]) : 0,
+         .indirect_stride = states[i].indirect_stride,
       };
 
       for (unsigned j = 0; j < build_info->geometryCount; ++j) {
@@ -832,8 +845,16 @@ leaf_morton_generate(VkCommandBuffer commandBuffer, struct vk_device *device,
    VkPipeline pipeline;
    VkPipelineLayout layout;
 
+   const uint32_t *spirv = leaf_morton32_spv;
+   size_t spirv_size = sizeof(leaf_morton32_spv);
+
+   if (device->as_build_ops->leaf_morton_spirv_override) {
+      spirv = device->as_build_ops->leaf_morton_spirv_override;
+      spirv_size = device->as_build_ops->leaf_morton_spirv_override_size;
+   }
+
    VkResult result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_LEAF_MORTON,
-                                                   leaf_morton32_spv, sizeof(leaf_morton32_spv),
+                                                   spirv, spirv_size,
                                                    sizeof(struct leaf_morton_args), args,
                                                    build_flags, &pipeline,
                                                    false /* unaligned_dispatch */);
@@ -1384,6 +1405,28 @@ ploc_build_internal(VkCommandBuffer commandBuffer, struct vk_device *device,
    return VK_SUCCESS;
 }
 
+enum hploc_search {
+   HPLOC_SEARCH_ATOMIC,
+   HPLOC_SEARCH_SHUFFLE,
+   HPLOC_SEARCH_SHORT,
+   HPLOC_SEARCH_COUNT,
+};
+
+/* Builds of at most args->hploc_shuffle_max_leaves leaves use the shuffle
+ * neighbour search, which builds the same tree. */
+static enum hploc_search
+hploc_select_search(const struct vk_acceleration_structure_build_args *args,
+                    const struct vk_acceleration_structure_build_state *state)
+{
+   if (args->hploc_shuffle_max_leaves &&
+       state->leaf_node_count <= args->hploc_shuffle_max_leaves)
+      return HPLOC_SEARCH_SHUFFLE;
+   if (args->hploc_short_search_tlas &&
+       vk_get_as_geometry_type(state->build_info) == VK_GEOMETRY_TYPE_INSTANCES_KHR)
+      return HPLOC_SEARCH_SHORT;
+   return HPLOC_SEARCH_ATOMIC;
+}
+
 static VkResult
 hploc_build_internal(VkCommandBuffer commandBuffer, struct vk_device *device,
                      struct vk_meta_device *meta,
@@ -1391,36 +1434,36 @@ hploc_build_internal(VkCommandBuffer commandBuffer, struct vk_device *device,
                      struct vk_acceleration_structure_build_state *states,
                      uint32_t build_count, uint32_t build_flags)
 {
-   VkPipeline pipeline;
+   static const struct {
+      enum vk_meta_object_key_type key;
+      const uint32_t *spv;
+      size_t size;
+   } searches[HPLOC_SEARCH_COUNT] = {
+      [HPLOC_SEARCH_ATOMIC] = {VK_META_OBJECT_KEY_HPLOC, hploc_spv, sizeof(hploc_spv)},
+      [HPLOC_SEARCH_SHUFFLE] = {VK_META_OBJECT_KEY_HPLOC_SHUFFLE, hploc_shuffle_spv, sizeof(hploc_shuffle_spv)},
+      [HPLOC_SEARCH_SHORT] = {VK_META_OBJECT_KEY_HPLOC_SHORT, hploc_short_spv, sizeof(hploc_short_spv)},
+   };
+   VkPipeline pipelines[HPLOC_SEARCH_COUNT] = {VK_NULL_HANDLE};
    VkPipelineLayout layout;
 
-   VkResult result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_HPLOC, hploc_spv,
-                                                   sizeof(hploc_spv), sizeof(struct hploc_args),
-                                                   args, build_flags, &pipeline,
-                                                   false /* unaligned_dispatch */);
-   if (result != VK_SUCCESS)
-      return result;
-
-   result = vk_get_bvh_build_pipeline_layout(device, meta, sizeof(struct hploc_args), &layout);
-   if (result != VK_SUCCESS)
-      return result;
-
-   /* Builds of at most args->hploc_shuffle_max_leaves leaves use the
-    * shuffle neighbour search, which builds the same tree. */
-   VkPipeline shuffle_pipeline = VK_NULL_HANDLE;
-   for (uint32_t i = 0; i < build_count && args->hploc_shuffle_max_leaves; ++i) {
+   for (uint32_t i = 0; i < build_count; ++i) {
       if (states[i].config.internal_type != VK_INTERNAL_BUILD_TYPE_HPLOC ||
-          (states[i].config.build_flags & VK_HPLOC_BUILD_FLAGS) != build_flags ||
-          states[i].leaf_node_count > args->hploc_shuffle_max_leaves)
+          (states[i].config.build_flags & VK_HPLOC_BUILD_FLAGS) != build_flags)
          continue;
-      result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_HPLOC_SHUFFLE,
-                                             hploc_shuffle_spv, sizeof(hploc_shuffle_spv),
-                                             sizeof(struct hploc_args), args, build_flags,
-                                             &shuffle_pipeline, false /* unaligned_dispatch */);
+      const enum hploc_search search = hploc_select_search(args, &states[i]);
+      if (pipelines[search] != VK_NULL_HANDLE)
+         continue;
+      VkResult result = vk_get_bvh_build_pipeline_spv(device, meta, searches[search].key, searches[search].spv,
+                                                      searches[search].size, sizeof(struct hploc_args), args,
+                                                      build_flags, &pipelines[search],
+                                                      false /* unaligned_dispatch */);
       if (result != VK_SUCCESS)
          return result;
-      break;
    }
+
+   VkResult result = vk_get_bvh_build_pipeline_layout(device, meta, sizeof(struct hploc_args), &layout);
+   if (result != VK_SUCCESS)
+      return result;
 
    if (args->emit_markers) {
       struct vk_acceleration_structure_build_marker marker = {
@@ -1430,9 +1473,7 @@ hploc_build_internal(VkCommandBuffer commandBuffer, struct vk_device *device,
    }
 
    const struct vk_device_dispatch_table *disp = &device->dispatch_table;
-   disp->CmdBindPipeline(
-      commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-   VkPipeline bound = pipeline;
+   VkPipeline bound = VK_NULL_HANDLE;
 
    for (uint32_t i = 0; i < build_count; ++i) {
       if (states[i].config.internal_type != VK_INTERNAL_BUILD_TYPE_HPLOC)
@@ -1442,9 +1483,7 @@ hploc_build_internal(VkCommandBuffer commandBuffer, struct vk_device *device,
 
       assert(args->subgroup_size <= 64);
 
-      VkPipeline want = shuffle_pipeline != VK_NULL_HANDLE &&
-                        states[i].leaf_node_count <= args->hploc_shuffle_max_leaves
-                        ? shuffle_pipeline : pipeline;
+      VkPipeline want = pipelines[hploc_select_search(args, &states[i])];
       if (want != bound) {
          disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, want);
          bound = want;
@@ -1727,14 +1766,6 @@ vk_cmd_build_acceleration_structures_indirect(VkCommandBuffer commandBuffer,
       }
 
       vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
-
-      const char *stop_after = getenv("AURORA_G17P_AS_STOP_AFTER");
-      if (!stop_after)
-         stop_after = getenv("ASAHI_G17P_AS_STOP_AFTER");
-      if (args->emit_markers && stop_after && strcmp(stop_after, "morton") == 0) {
-         free(states);
-         return;
-      }
 
       if (batch_state.any_late_pair_compression) {
          vk_build_stage(pair_triangles, commandBuffer, device, meta, args, states, infoCount, VK_PAIR_TRIANGLES_BUILD_FLAGS, false);

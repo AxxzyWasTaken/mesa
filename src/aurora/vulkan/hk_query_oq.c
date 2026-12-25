@@ -364,7 +364,7 @@ hk_oq_joins(struct hk_cmd_buffer *cmd, struct hk_cs *post, struct hk_cs *into)
 static bool
 hk_oq_dep_covers(const struct hk_sync_dep *have, const struct hk_sync_dep *need)
 {
-   if (need->prior & ~have->prior)
+   if (need->prior & ~hk_sync_prior_cover(have->prior))
       return false;
    if (!need->cut)
       return true;

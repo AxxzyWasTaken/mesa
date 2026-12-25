@@ -54,23 +54,43 @@ extern "C" {
  * budgets, in order: 144 halves (704 threads), 128 halves (832 threads),
  * 112 halves (896 threads), and 104 halves (1024 threads).
  * It keeps each step that adds threads within the same allocator-only spill
- * bound, and stops at the first step that does not.
+ * bound, and stops at the first step that does not. The step from 144 to
+ * MISS_BUDGET passes over the 768 threads of MID_BUDGET, so a kernel that
+ * cannot hold the former tries the latter before it stops.
  */
 #define AGX_M5_RT_STEP_UP_BUDGETS {144u, 128u, 112u, 104u}
+#define AGX_M5_RT_STEP_UP_MISS_BUDGET 128u
+#define AGX_M5_RT_STEP_UP_MID_BUDGET  136u
 
-/* An M5 RT kernel that cannot hold the 640-thread tier within that bound may
- * still run at 832 threads if fewer than LOOP_OPS of its allocator spills are
- * in loops. Straight-line spills run at most once per thread, while the extra
+/* An RT kernel that ends at 640 threads or fewer, because every tighter budget
+ * spills more than that bound, may still run at 832 threads if fewer than
+ * LOOP_OPS of its allocator spills are in loops.
+ * Straight-line spills run at most once per thread, while the extra
  * threads hide traversal and texture latency for the whole program. On M5 Max a
  * reflection kernel ran 15 % faster this way than at 576 threads with almost no
  * spills. Such kernels still have 8 or 9 spill ops in a traversal loop at this
  * point, which later rematerialization removes, so do not apply
  * INNER_LOOP_SPILL_OPS here. A kernel that spilled throughout its bounce loop
  * ran slower at each step down.
+ *
+ * With other registers the packer also waits for loads in other places. Do not
+ * refuse the threads for a wait or two more in the loops of a large kernel:
+ * allow one for each NATIVE_PER_LOOP_WAIT native instructions. A short kernel,
+ * in which a loop can be most of the work, may add none.
  */
 #define AGX_M5_RT_STRAIGHT_SPILL_BUDGET    128u
+#define AGX_M5_RT_STRAIGHT_SPILL_BUDGETS   {128u, 136u, 144u, 160u}
 #define AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS  16u
 #define AGX_M5_RT_STRAIGHT_SPILL_SCRATCH_B 192u
+#define AGX_M5_RT_STRAIGHT_SPILL_NATIVE_PER_LOOP_WAIT 4096u
+
+/* An RT kernel of more than INSTRS instructions that still has SPILL_OPS
+ * allocator spills with the largest budget keeps that budget. A smaller budget
+ * spills more and so hardly ever wins, and each budget is a whole back end run
+ * of ten seconds or more for a kernel of this size.
+ */
+#define AGX_RT_HOPELESS_INSTRS    65536u
+#define AGX_RT_HOPELESS_SPILL_OPS 256u
 
 struct agx_shader_info;
 bool agx_m5_compute_retry_needed(bool rt, unsigned tier,
@@ -80,8 +100,16 @@ bool agx_m5_compute_retry_worthwhile(bool rt, unsigned tier,
                                      const struct agx_shader_info *trial);
 bool agx_m5_rt_step_up_worthwhile(const struct agx_shader_info *current,
                                   const struct agx_shader_info *trial);
-bool agx_m5_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
-                                         const struct agx_shader_info *trial);
+unsigned agx_m5_rt_next_step_up_budget(unsigned budget, bool kept);
+bool agx_rt_budget_hopeless(const struct agx_shader_info *info);
+bool agx_rt_straight_spill_needed_for_budget(
+   const struct agx_shader_info *current, unsigned budget);
+bool agx_rt_straight_spill_worthwhile_for_budget(
+   const struct agx_shader_info *current, const struct agx_shader_info *trial,
+   unsigned budget);
+bool agx_rt_straight_spill_needed(const struct agx_shader_info *current);
+bool agx_rt_straight_spill_worthwhile(const struct agx_shader_info *current,
+                                      const struct agx_shader_info *trial);
 bool agx_m5_sample_batch_worthwhile(const struct agx_shader_info *current,
                                     const struct agx_shader_info *trial);
 bool agx_post_nir_rt_step_up_worthwhile(const struct agx_shader_info *current,
@@ -629,7 +657,19 @@ typedef struct {
    /* Second IADD of a clamped 32-bit index << 5 with no unsigned wrap. */
    bool bounded_stride : 1;
 
+   /* AGX3 image write with independent scalar data and/or coordinates.
+    * imgwci reads both from its staging bank, and one COPY per component
+    * fills that bank, so neither needs a contiguous register vector. With
+    * agx3_split_write_data, src[0] is red and src[5..7] are green, blue and
+    * alpha. With agx3_split_write_coords, src[1] is x, src[8] is y and src[9]
+    * is z or the layer (null for a 2D write). Either flag gives the write
+    * AGX3_SPLIT_WRITE_SRCS sources; the ones it does not use are null. */
+   bool agx3_split_write_data : 1;
+   bool agx3_split_write_coords : 1;
+
 } agx_instr;
+
+#define AGX3_SPLIT_WRITE_SRCS 10
 
 static inline uint32_t
 agx_texture_resource(const agx_instr *I)
@@ -646,10 +686,35 @@ agx_is_texture_publication(const agx_instr *I)
 }
 
 static inline bool
-agx_is_zero_layer_array_publication(const agx_instr *I)
+agx_is_array_publication(const agx_instr *I)
 {
    return I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
           I->dim == AGX_DIM_2D_ARRAY;
+}
+
+static inline bool
+agx_is_zero_layer_array_publication(const agx_instr *I)
+{
+   return agx_is_array_publication(I) && I->nr_srcs == 3;
+}
+
+static inline bool
+agx_is_reg_layer_array_publication(const agx_instr *I)
+{
+   return agx_is_array_publication(I) && I->nr_srcs == 4;
+}
+
+/* Whether an AGX3B 2D sample, plain or of layer 0, takes its level or bias
+ * from the finished word at bank + 6 (AGX_TEXTURE_FLAG_LEVEL_WORD), or a
+ * publication's third source is that word. The publication has the shape of a
+ * 2D array's in both cases. */
+static inline bool
+agx3b_has_level_word(const agx_instr *I)
+{
+   return (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+           I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3) &&
+          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY) &&
+          I->memory_is_packed;
 }
 
 static inline uint32_t
@@ -776,6 +841,8 @@ bool agx_vs_preserves_loads(const struct agx_vs_schedule *base,
 unsigned agx3c_vertex_remat_target(const struct agx_shader_info *info);
 bool agx3c_vertex_remat_better(const struct agx_shader_info *base,
                                const struct agx_shader_info *trial);
+bool agx_ray_trial_better(const struct agx_shader_info *base,
+                          const struct agx_shader_info *trial);
 
 /* How the AGX3 packer lets a loop's breaks leave it (agx3_slot_core.h). */
 enum agx3_break_joins {
@@ -894,8 +961,15 @@ typedef struct {
    unsigned m5_rt_register_budget;
    unsigned ra_file_alignment;
 
-   /* Beginning of stack allocation used for parallel copy lowering */
+   /* The program has spill slots. On AGX2 (and on AGX3 retries after a failed
+    * allocation), RA also reserves a register prefix for memory parallel
+    * copies (agx_has_spill_pcopy_prefix()). */
    bool has_spill_pcopy_reserved;
+
+   /* Restore the reserved spill parallel-copy prefix on AGX3 retries so an
+    * edge with no free aligned 32-bit pair falls back to the full budget with
+    * the prefix before cutting the register budget. */
+   bool force_spill_pcopy_prefix;
 
    /* M5 CEM owns halves 8..15, beyond CF/shuffle/parallel-copy scratch. */
    bool agx3_cem_low_scratch;
@@ -904,9 +978,16 @@ typedef struct {
     * near-tier AGX3C rematerialization retries. */
    unsigned occupancy_remat_cap;
    bool compute_split_remat;
+   /* Set by agx_pressure_schedule() when it left a compute block above the
+    * targeted occupancy tier because the block has texture reads and no buffer
+    * loads. */
+   bool skipped_texture_cliff;
    enum agx_m5_sample_sched_mode {
       AGX_M5_SAMPLE_SCHED_DEFAULT = 0,
       AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
+      /* Pressure-first, and also retry occupancy cliffs on the texture blocks
+       * that the other modes skip. */
+      AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES,
    } sample_sched_mode;
 
    /* Run agx_hoist_loads on this M5 vertex, fragment, or compute program with
@@ -938,7 +1019,6 @@ typedef struct {
     * backstop for memory values that other paths create; when set, register
     * allocation finishes with real spilling under the full budget. */
    bool remat_fallback_spilled;
-   unsigned spill_pcopy_base;
 
    /* Stats for shader-db */
    unsigned loop_count;
@@ -982,6 +1062,11 @@ typedef struct {
    uint8_t agx3_break_joins;
    unsigned agx3_joined_breaks;
    unsigned agx3_refused_breaks;
+   /* For tests: pack every attempt from its first instruction instead of
+    * copying what earlier ones emitted, and how many instructions all
+    * attempts emitted themselves (agx3_pack_program()). */
+   bool agx3_pack_unshared;
+   unsigned agx3_packed_instrs;
    unsigned agx3_g18g_read_staging_end;
    unsigned agx3_g18g_output_staging_span;
    bool agx3_staging_known;
@@ -1087,19 +1172,6 @@ static inline agx_index
 agx_src_index(nir_src *src)
 {
    return agx_def_index(src->ssa);
-}
-
-static inline agx_index
-agx_vec_for_def(agx_context *ctx, nir_def *def)
-{
-   return agx_vec_temp(ctx, agx_size_for_bits(def->bit_size),
-                       def->num_components);
-}
-
-static inline agx_index
-agx_vec_for_intr(agx_context *ctx, nir_intrinsic_instr *instr)
-{
-   return agx_vec_for_def(ctx, &instr->def);
 }
 
 static inline unsigned
@@ -1523,6 +1595,59 @@ agx3_tex_coord(const agx_instr *I, unsigned c)
    return coord;
 }
 
+static inline bool
+agx3_is_split_image_write(const agx_instr *I)
+{
+   return I->agx3_split_write_data || I->agx3_split_write_coords;
+}
+
+/* Source holding data component c of an image write. */
+static inline unsigned
+agx3_image_write_data_src(const agx_instr *I, unsigned c)
+{
+   return I->agx3_split_write_data && c ? 4 + c : 0;
+}
+
+/* Source holding coordinate c of an image write. */
+static inline unsigned
+agx3_image_write_coord_src(const agx_instr *I, unsigned c)
+{
+   return I->agx3_split_write_coords && c ? 7 + c : 1;
+}
+
+/* Data component c of an image write: that word of its data vector, or its
+ * own scalar source. */
+static inline agx_index
+agx3_image_write_data(const agx_instr *I, unsigned c)
+{
+   agx_index data = I->src[agx3_image_write_data_src(I, c)];
+   if (!I->agx3_split_write_data) {
+      data.value += 2 * c;
+      data.channels_m1 = 0;
+   }
+   return data;
+}
+
+/* Coordinate c of an image write, likewise. */
+static inline agx_index
+agx3_image_write_coord(const agx_instr *I, unsigned c)
+{
+   agx_index coord = I->src[agx3_image_write_coord_src(I, c)];
+   if (!I->agx3_split_write_coords) {
+      coord.value += 2 * c;
+      coord.channels_m1 = 0;
+   }
+   return coord;
+}
+
+/* Whether source s of an AGX3 image write names a register that its staging
+ * COPYs or its descriptor index read through a seven-bit field. */
+static inline bool
+agx3_image_write_low_source(unsigned s)
+{
+   return s != 2 && s != 3;
+}
+
 /* A standalone layer occupies a whole sampler word. A register level,
  * minimum or dynamic offset needs its own bits of the same word.
  */
@@ -1538,6 +1663,23 @@ agx3_standalone_layer(const agx_instr *I)
             I->src[1].type == AGX_INDEX_IMMEDIATE));
 }
 
+/* An AGX3C 2D or 3D sample that reads its level or bias as an unpacked half.
+ * This form discards that source (agx3_pack_binary.c), so the value must die at
+ * the sample: do not merge or hoist what defines it, unless the value is packed
+ * first. M5's packer refuses a sample that keeps the value, M6's does not.
+ */
+static inline bool
+agx3c_unpacked_scalar_lod(const agx_context *ctx, const agx_instr *I)
+{
+   return ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+          I->op == AGX_OPCODE_TEXTURE_SAMPLE && !I->memory_is_packed &&
+          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_3D) &&
+          (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+           I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
+          I->src[1].type == AGX_INDEX_NORMAL &&
+          I->src[1].size == AGX_SIZE_16;
+}
+
 static inline bool
 agx3_tex_zero_layer(const agx_instr *I)
 {
@@ -1548,12 +1690,13 @@ agx3_tex_zero_layer(const agx_instr *I)
           !layer.memory && !layer.abs && !layer.neg && agx3_standalone_layer(I);
 }
 
-bool agx3_tex_uniform_pair_unwitnessed(const agx_context *ctx,
+bool agx3_tex_uniform_pair_unsupported(const agx_context *ctx,
                                        const agx_instr *I, agx_index texture,
                                        agx_index sampler);
-/* Whether an M5 main-program FADD/FMUL/FFMA is a native uniform-operand form
- * (agx3_uniform_float_encode). */
-bool agx3c_float_native_uniform(const agx_context *ctx, const agx_instr *I);
+/* Whether a main-program float add, multiply or FMA is a native
+ * uniform-operand form: at 32 bits on AGX3B and AGX3C
+ * (agx3_uniform_float_encode), at 16 bits on AGX3B only
+ * (agx3_uniform_half_encode). */
 bool agx3_float_native_uniform(const agx_context *ctx, const agx_instr *I);
 
 /* Whether replacing source s of an M5 main-program FADD/FMUL/FFMA with
@@ -1612,7 +1755,7 @@ void agx3_split_vector_stack_access(agx_context *ctx);
 bool agx3_lower_texture_publications(agx_context *ctx);
 const agx_instr *agx3_m5_next_fetch(const agx_block *block,
                                     const agx_instr *fetch, bool allow_samples,
-                                    bool same_op_only, bool allow_array);
+                                    bool same_op_only);
 const agx_instr *agx3_m5_next_array_sample(const agx_block *block,
                                            const agx_instr *sample,
                                            bool allow_interleaved);
@@ -1631,6 +1774,7 @@ bool agx3_hoist_pixel_independent(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_cube_coordinates(agx_context *ctx);
 bool agx3_split_texture_coordinates(agx_context *ctx);
+bool agx3_split_image_writes(agx_context *ctx);
 bool agx3_fold_m5_zero_layers(agx_context *ctx);
 bool agx3_reserve_cube_scratch(agx_context *ctx);
 void agx_lower_uniform_sources(agx_context *ctx);
@@ -1654,6 +1798,7 @@ bool agx_opt_cse_bounded_cap(agx_context *ctx, unsigned max_demand);
 bool agx_can_rematerialize_uniform(const agx_context *ctx, const agx_instr *I);
 bool agx_has_uniform_store(const agx_context *ctx);
 void agx_opt_compact_constants(agx_context *ctx);
+bool agx3_opt_pair_mov_imm16(agx_context *ctx, unsigned demand_cap);
 void agx_opt_promote_constants(agx_context *ctx);
 void agx_opt_promote_m5_float_constants(agx_context *ctx);
 void agx_dce(agx_context *ctx, bool partial);
@@ -1675,6 +1820,13 @@ bool agx3b_in_register_cliff_band(unsigned nr_gprs);
 bool agx3b_should_try_cliff_rescue(const struct agx_shader_info *base);
 bool agx3b_cliff_unhoist_better(const struct agx_shader_info *base,
                                 const struct agx_shader_info *cand);
+bool agx3b_should_retry_texture_cliffs(const struct agx_shader_info *best,
+                                       unsigned base_threads,
+                                       bool skipped_texture_cliff);
+bool agx3b_texture_cliff_retry_better(const struct agx_shader_info *base,
+                                      const struct agx_shader_info *cand);
+bool agx3b_compute_occ_preserves_sample_overlap(
+   const struct agx_shader_info *base, const struct agx_shader_info *cand);
 bool agx3b_should_try_gfx_split_remat(const struct agx_shader_info *base);
 bool agx3b_gfx_split_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
@@ -1706,6 +1858,8 @@ void agx_measure_sample_overlaps(const agx_context *ctx,
                                  struct agx_sample_overlap_stats *out);
 bool agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
                                       const struct agx_shader_info *cand);
+bool agx3_image_write_split_better(const struct agx_shader_info *base,
+                                   const struct agx_shader_info *cand);
 uint32_t agx_count_pure_load_stream_overlaps(const agx_context *ctx);
 int agx_occupancy_growth_cap(int program_peak);
 int agx_ilp_m5_device_load_cap(int program_peak);
@@ -1760,6 +1914,23 @@ bool agx3_analyze_preamble_uniform_inputs(agx_context *ctx, bool *has_inputs);
 #define AGX3C_CEM_LOW_SCRATCH_AXIS1_OFF 4u
 #define AGX3C_CEM_LOW_SCRATCH_AXIS2_OFF 6u
 
+/* Halves AGX2 keeps free at the bottom of the file in a program that spills,
+ * as the scratch registers of memory parallel copies. */
+#define AGX2_SPILL_PCOPY_PREFIX 8u
+
+/* Only a phi edge copies memory to memory, or writes a constant to memory, so
+ * only there does a spilled program need scratch registers. RA does not split
+ * the live ranges of spill slots. On AGX3, agx_insert_parallel_copies() finds
+ * registers that are free on each edge instead of keeping a prefix of the file
+ * free through the whole program, where it would force more values to spill.
+ */
+static inline bool
+agx_has_spill_pcopy_prefix(const agx_context *ctx)
+{
+   return !ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding) ||
+          ctx->ra_budget_cut || ctx->force_spill_pcopy_prefix;
+}
+
 /* Number of 16-bit registers RA keeps reserved at the bottom of the register
  * file for the whole shader.
  */
@@ -1768,8 +1939,8 @@ agx_reserved_registers(const agx_context *ctx)
 {
    if (ctx->agx3_cem_low_scratch)
       return AGX3C_CEM_LOW_SCRATCH_END;
-   else if (ctx->has_spill_pcopy_reserved)
-      return 8;
+   else if (ctx->has_spill_pcopy_reserved && agx_has_spill_pcopy_prefix(ctx))
+      return AGX2_SPILL_PCOPY_PREFIX;
    else if (ctx->any_quad_divergent_shuffle)
       return ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 ? 2 : 4;
    else if (ctx->any_cf)
@@ -1783,20 +1954,31 @@ agx_reserved_registers(const agx_context *ctx)
  * fails if a lane's physical constraints prevent coalescing.
  */
 static inline bool
-agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
+agx_trial_coalesces_killed_split(const agx_context *ctx)
 {
    return ((ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT) ||
            (ctx->occupancy_remat_cap && ctx->compute_split_remat &&
             ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
-            !ctx->key->is_helper && !ctx->key->dev.emit_agx3d &&
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) ||
+            !ctx->key->is_helper && !ctx->key->dev.emit_agx3d) ||
            (ctx->compute_split_remat && ctx->stage == MESA_SHADER_COMPUTE)) &&
-          agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          agx_isa_is_agx3(ctx->key->dev.encoding);
+}
+
+static inline bool
+agx_trial_coalesces_split(const agx_context *ctx, const agx_instr *I)
+{
+   return agx_trial_coalesces_killed_split(ctx) &&
           I->op == AGX_OPCODE_SPLIT && I->src[0].kill;
 }
 
 bool agx_remat_high_pressure_chains(agx_context *ctx);
+unsigned agx_spill_saving_wait_slack(const struct agx_shader_info *base,
+                                     const struct agx_shader_info *cand);
 bool agx_m5_sampled_sched_better(const struct agx_shader_info *base,
+                                 const struct agx_shader_info *cand);
+bool agx_frag_sink_retry_better(const struct agx_shader_info *base,
+                                const struct agx_shader_info *cand);
+bool agx_same_spills_but_shorter(const struct agx_shader_info *base,
                                  const struct agx_shader_info *cand);
 bool agx_m5_fragment_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
@@ -1836,6 +2018,33 @@ bool agx_ra_find_regs_simple(const BITSET_WORD *used, unsigned count,
                              unsigned align, unsigned minimum, unsigned limit,
                              unsigned *out);
 bool agx3_is_async(const agx_instr *I);
+
+/* Register demand in 16-bit registers before an instruction, and with its
+ * destinations live. The latter still counts the sources that it is the last to
+ * read, except for a split that register allocation coalesces. */
+struct agx_instr_demand {
+   unsigned before, after;
+};
+
+/* What register demand needs to know about each SSA value. Moving or removing
+ * instructions keeps it valid; adding or resizing a definition does not. */
+struct agx_demand_info {
+   bool remat;
+   /* In 16-bit registers, 0 for a value in memory */
+   uint8_t *widths;
+   uint8_t stack_widths[1024];
+   /* Values with a reader, gathered once an instruction asks. */
+   BITSET_WORD *read;
+   /* If set after agx_demand_info_init(), agx_calc_block_register_demand() also
+    * stores the demand of each instruction of the block here, in order. */
+   struct agx_instr_demand *instrs;
+};
+
+void agx_demand_info_init(struct agx_demand_info *info, agx_context *ctx,
+                          bool remat);
+void agx_demand_info_fini(struct agx_demand_info *info);
+unsigned agx_calc_block_register_demand(agx_context *ctx, agx_block *block,
+                                        struct agx_demand_info *info);
 unsigned agx_calc_register_demand(agx_context *ctx, bool remat);
 unsigned agx_calc_register_demand_per_block(agx_context *ctx, bool remat,
                                             unsigned *block_demand,
@@ -2073,16 +2282,32 @@ struct agx_copy {
 void agx_emit_parallel_copies(agx_builder *b, struct agx_copy *copies,
                               unsigned n);
 
-/* As above, with an optional free 32-bit GPR (two aligned halves that no
- * copy reads or writes and that holds no live value at this point).  Register
- * cycles are then broken with one move through it instead of a three-XOR
- * swap per element.  Pass agx_null() when no such register is known. */
-void agx_emit_parallel_copies_temp(agx_builder *b, struct agx_copy *copies,
-                                   unsigned num_copies, agx_index temp);
+/* Free 32-bit GPRs (two aligned halves that no copy reads or writes and that
+ * hold no live value at this point). Each is agx_null() when none is known.
+ */
+struct agx_pcopy_temps {
+   /* Register cycles are broken with one move through this register instead of
+    * a three-XOR swap per element. */
+   agx_index gpr;
+
+   /* Scratch for copies to memory whose source is not a GPR. The second is
+    * used only to swap memory. Without them the copies use fixed registers
+    * from the prefix RA reserves. The first may be the same register as gpr,
+    * since copies to registers and to memory do not interleave. */
+   agx_index mem[2];
+};
+
+/* How many agx_pcopy_temps::mem registers a parallel copy may use */
+unsigned agx_parallel_copies_mem_temps(const struct agx_copy *copies,
+                                       unsigned num_copies);
+
+void agx_emit_parallel_copies_temps(agx_builder *b, struct agx_copy *copies,
+                                    unsigned num_copies,
+                                    const struct agx_pcopy_temps *temps);
 
 void agx_compute_liveness(agx_context *ctx);
+void agx_update_block_kills(agx_context *ctx, agx_block *block);
 size_t agx_liveness_tls_slab_bytes(void);
-void agx_liveness_ins_update(struct u_sparse_bitset *live, agx_instr *I);
 
 bool agx_nir_opt_preamble(nir_shader *s, unsigned *sizes, bool g17p,
                           bool agx3c,
@@ -2136,6 +2361,10 @@ agx_block *agx_reconverged_mrt_tail(agx_context *ctx);
 agx_context *agx_clone_pre_ilp_ctx(const agx_context *src, nir_shader *nir,
                                    struct agx_shader_key *key,
                                    struct agx_shader_info *out);
+
+/* The part of a compile trial that ignores its load hoisting parameters, so
+ * trials can share the result (agx_compile.c). Exposed for tests. */
+void agx_schedule_before_hoist(agx_context *ctx);
 bool agx_nir_opt_bitmask_to_ubfe(nir_shader *shader);
 bool agx_nir_lower_load_mask(nir_shader *shader);
 bool agx_nir_lower_ubo(nir_shader *shader);
@@ -2147,6 +2376,7 @@ bool agx_opt_agx3_fsel_immediates(agx_context *ctx);
 void agx_opt_agx3_normflt_byte_pairs(agx_context *ctx);
 void agx_materialize_agx3_alu_constants(agx_context *ctx);
 void agx_lower_agx3_mixed_width_unary(agx_context *ctx);
+void agx_lower_m5_sign_moves(agx_context *ctx);
 void agx_lower_m5_alu_operands(agx_context *ctx);
 bool agx_lower_agx3c_unsupported_operands(agx_context *ctx);
 bool agx_lower_agx3_g18g_half_icmpsel(agx_context *ctx);

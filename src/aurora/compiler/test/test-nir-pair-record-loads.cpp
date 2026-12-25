@@ -246,6 +246,114 @@ TEST(PairRecordLoads, RejectUnalignedVec3OrVec4)
    ralloc_free(b.shader);
 }
 
+static nir_def *
+half_field(nir_builder *b, nir_def *base, nir_def *index, unsigned width,
+           int offset)
+{
+   return nir_load_agx(b, width, 16, base, index,
+                       .access = (enum gl_access_qualifier)access_flags,
+                       .base = (int)(AGX_NIR_MEMORY_INDEX_BYTES |
+                                     ((uint32_t)(uint16_t)offset
+                                      << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT)),
+                       .format = PIPE_FORMAT_R16_UINT);
+}
+
+TEST(PairRecordLoads, JoinHalfwordFieldsWithWords)
+{
+   const struct {
+      unsigned half_n, word_n;
+      bool half_first; /* in memory */
+   } cases[] = {
+      {4, 2, true}, {4, 2, false}, {4, 1, true}, {4, 1, false},
+      {2, 1, true}, {2, 1, false}, {2, 2, true}, {2, 3, true},
+      {2, 3, false},
+   };
+
+   for (const auto &c : cases) {
+      for (bool reverse : {false, true}) {
+         for (int start : {-16, 0, 16}) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "halfword fields");
+            nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+            nir_def *index =
+               nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+            const int half_off = start + (c.half_first ? 0 : 4 * (int)c.word_n);
+            const int word_off = start + (c.half_first ? 2 * (int)c.half_n : 0);
+            nir_loop *loop = nir_push_loop(&b);
+            nir_def *half = NULL, *word = NULL;
+            if (reverse)
+               word = field(&b, base, index, c.word_n, word_off);
+            half = half_field(&b, base, index, c.half_n, half_off);
+            if (!reverse)
+               word = field(&b, base, index, c.word_n, word_off);
+            nir_intrinsic_instr *half_st = nir_store_global(
+               &b, half, nir_imm_int64(&b, 0x1000), .align_mul = 4);
+            nir_intrinsic_instr *word_st = nir_store_global(
+               &b, word, nir_imm_int64(&b, 0x2000), .align_mul = 4);
+            nir_jump(&b, nir_jump_break);
+            nir_pop_loop(&b, loop);
+
+            nir_validate_shader(b.shader, "before halfword pairing");
+            ASSERT_TRUE(agx_nir_pair_record_loads(b.shader));
+            nir_validate_shader(b.shader, "after halfword pairing");
+
+            nir_scalar w0 = nir_scalar_resolved(word_st->src[0].ssa, 0);
+            nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(w0.def);
+            ASSERT_NE(load, nullptr);
+            ASSERT_EQ(load->intrinsic, nir_intrinsic_load_agx);
+            EXPECT_EQ(load->def.bit_size, 32u);
+            EXPECT_EQ(load->def.num_components, c.half_n / 2 + c.word_n);
+            EXPECT_EQ(nir_intrinsic_format(load), PIPE_FORMAT_R32_UINT);
+            EXPECT_EQ((int16_t)(nir_intrinsic_base(load) >>
+                                AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
+                      start);
+            for (unsigned i = 0; i < c.word_n; ++i) {
+               nir_scalar lane = nir_scalar_resolved(word_st->src[0].ssa, i);
+               EXPECT_EQ(lane.def, &load->def);
+               EXPECT_EQ(lane.comp, (word_off - start) / 4 + i);
+            }
+            for (unsigned i = 0; i < c.half_n; ++i) {
+               nir_scalar lane = nir_scalar_resolved(half_st->src[0].ssa, i);
+               ASSERT_TRUE(nir_scalar_is_alu(lane));
+               EXPECT_EQ(nir_scalar_alu_op(lane),
+                         i & 1 ? nir_op_unpack_32_2x16_split_y
+                               : nir_op_unpack_32_2x16_split_x);
+               nir_scalar src = nir_scalar_chase_alu_src(lane, 0);
+               EXPECT_EQ(src.def, &load->def);
+               EXPECT_EQ(src.comp, (half_off - start) / 4 + i / 2);
+            }
+            EXPECT_FALSE(agx_nir_pair_record_loads(b.shader));
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
+TEST(PairRecordLoads, RejectHalfwordsWithoutWholeAlignedWords)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "unpaired halfwords");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *index = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_loop *loop = nir_push_loop(&b);
+   /* Without a 32-bit field the record may only be aligned to halfwords. */
+   half_field(&b, base, index, 4, 0);
+   half_field(&b, base, index, 4, 8);
+   /* Halfwords that end inside a word, which the next field also reads */
+   half_field(&b, base, index, 1, 32);
+   field(&b, base, index, 1, 32);
+   half_field(&b, base, index, 3, 48);
+   field(&b, base, index, 1, 52);
+   /* Vec4 at an offset that is not a multiple of 16 */
+   half_field(&b, base, index, 4, 72);
+   field(&b, base, index, 2, 80);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, loop);
+
+   EXPECT_FALSE(agx_nir_pair_record_loads(b.shader));
+   ralloc_free(b.shader);
+}
+
 TEST(PairRecordLoads, CompileAGX3BRecordLoadsShrinksBinary)
 {
    auto build_shader = []() {

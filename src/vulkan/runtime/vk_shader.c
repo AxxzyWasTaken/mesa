@@ -873,6 +873,17 @@ vk_common_CmdBindShadersEXT(VkCommandBuffer commandBuffer,
                     MESA_VK_DYNAMIC_RP_ATTACHMENTS);
          dyn->generation++;
       }
+
+      /* A pipeline bound before may have left a smaller count. */
+      if (!BITSET_TEST(dyn->set, MESA_VK_DYNAMIC_DR_RECTANGLE_COUNT) ||
+          dyn->dr.rectangle_count != MESA_VK_MAX_DISCARD_RECTANGLES) {
+         dyn->dr.rectangle_count = MESA_VK_MAX_DISCARD_RECTANGLES;
+         BITSET_SET(dyn->set, MESA_VK_DYNAMIC_DR_RECTANGLE_COUNT);
+         BITSET_SET(dyn->dirty, MESA_VK_DYNAMIC_DR_RECTANGLE_COUNT);
+         BITSET_SET(dyn->changed_since_pipeline_bind,
+                    MESA_VK_DYNAMIC_DR_RECTANGLE_COUNT);
+         dyn->generation++;
+      }
    }
 
    ops->cmd_bind_shaders(cmd_buffer, stageCount, stages, shaders);

@@ -13,15 +13,16 @@
 KERNEL(32)
 libagx_copy_query(global uint32_t *availability, global uint64_t *results,
                   global uint16_t *oq_index, uint64_t dst_addr,
-                  uint64_t dst_stride, uint32_t first_query,
-                  VkQueryResultFlagBits flags, uint16_t reports_per_query,
-                  uint16_t availability_shift, uint layout__5)
+                  uint64_t dst_stride, global uint64_t *redirect,
+                  uint32_t first_query, VkQueryResultFlagBits flags,
+                  uint16_t reports_per_query, uint16_t availability_shift,
+                  uint layout__5)
 {
    uint i = cl_global_id.x;
    if (layout__5 != LIBAGX_QUERY_LAYOUT_GENERAL) {
       libagx_copy_single_query(availability, results, oq_index, dst_addr,
                                dst_stride, first_query, flags, i, false,
-                               layout__5);
+                               layout__5, redirect);
       return;
    }
 
@@ -54,14 +55,15 @@ libagx_copy_query(global uint32_t *availability, global uint64_t *results,
 KERNEL(32)
 libagx_copy_query_g17p(global uint32_t *availability, global uint64_t *results,
                        global uint16_t *oq_index, uint64_t dst_addr,
-                       uint64_t dst_stride, uint32_t first_query,
-                       VkQueryResultFlagBits flags, uint16_t reports_per_query,
-                       uint16_t availability_shift, uint layout__5)
+                       uint64_t dst_stride, global uint64_t *redirect,
+                       uint32_t first_query, VkQueryResultFlagBits flags,
+                       uint16_t reports_per_query, uint16_t availability_shift,
+                       uint layout__5)
 {
    if (layout__5 != LIBAGX_QUERY_LAYOUT_GENERAL) {
       libagx_copy_single_query(availability, results, oq_index, dst_addr,
                                dst_stride, first_query, flags, cl_global_id.x,
-                               true, layout__5);
+                               true, layout__5, redirect);
       return;
    }
 
@@ -149,6 +151,13 @@ libagx_increment_statistic(global uint32_t *statistic, uint32_t delta)
    *statistic += delta;
 }
 
+/* Tell the host that a reset of an event has run (hk_event_count_reset()). */
+KERNEL(1)
+libagx_count_event_reset(global uint32_t *resets)
+{
+   atomic_add(resets, 1);
+}
+
 KERNEL(1)
 libagx_increment_cs_invocations(global uint *grid, global uint32_t *statistic,
                                 uint32_t local_size_threads)
@@ -182,16 +191,23 @@ libagx_apply_imm_write(constant struct libagx_imm_write *entry)
    global uint32_t *address = entry->address;
    if (entry->kind == LIBAGX_IMM_WRITE_HEAP_RESET) {
       global struct poly_heap *heap = (global struct poly_heap *)address;
-      if (heap->bottom > heap->size / POLY_HEAP_UNIT_B) {
-         /* Report the size of the slot that overflowed, in MiB (at least 1),
-          * so the driver can grow the slots past it
-          * (hk_device_grow_geometry_heap()). */
+      uint report = 0;
+      if (heap->bottom > heap->size / POLY_HEAP_UNIT_B ||
+          (heap->refused & POLY_HEAP_REFUSED_ROOM)) {
+         /* Report the size of the slot that overflowed, in MiB, so the driver
+          * can grow the slots past it (hk_device_grow_geometry_heap()). */
+         report = max(heap->size >> 20, LIBAGX_HEAP_REPORT_SIZE + 1u);
+      } else if (heap->refused) {
+         report = LIBAGX_HEAP_REPORT_SIZE;
+      }
+      if (report) {
          volatile global atomic_uint *status =
             (volatile global atomic_uint *)((global uchar *)address + entry->value);
-         atomic_fetch_max(status, max(heap->size >> 20, 1u));
+         atomic_fetch_max(status, report);
       }
       heap->bottom = 0;
       heap->large_demand = 0;
+      heap->refused = 0;
    } else {
       *address = entry->value;
    }

@@ -14,6 +14,7 @@
 #include "vk_device_memory.h"
 
 #include "util/list.h"
+#include "util/rb_tree.h"
 #include "util/simple_mtx.h"
 
 struct hk_buffer;
@@ -85,6 +86,31 @@ hk_cover_shadow_unref(struct hk_cover_shadow *shadow)
       free(shadow);
    }
 }
+
+/* The byte range [lo, hi) as a key of the bind interval trees, in 16 byte
+ * units. This only selects candidates: a unit can be shared by neighbours and
+ * ranges past 32 GiB saturate, so compare the exact bytes afterwards. */
+static inline struct uinterval
+hk_va_bind_units(uint64_t lo, uint64_t hi)
+{
+   return (struct uinterval){
+      .start = MIN2(lo >> 4, INT32_MAX),
+      .end = MIN2((hi - 1) >> 4, INT32_MAX),
+   };
+}
+
+/* GPU addresses whose bytes can have another GPU address in this device: a
+ * buffer with an address of its own (hk_buffer::va: sparse, or capture/replay),
+ * or memory that is imported or can be exported. Comparing addresses finds
+ * every overlap only between memory outside these ranges, as
+ * hk_copy_buffer_has_one_address() says of a buffer. For commands that name
+ * memory by address alone. What a sparse buffer is bound to does not matter,
+ * so a bind after recording changes nothing. */
+struct hk_alias_range {
+   struct rb_node node;
+   uint64_t start;
+   uint64_t end; /* 0 while not in hk_device::alias_ranges */
+};
 
 struct hk_device_memory {
    struct vk_device_memory vk;
@@ -164,12 +190,13 @@ struct hk_device_memory {
    bool has_qcopy_dst_binding;
 
    /* Live non-disjoint optimal images and non-sparse buffers bound to this
-    * memory object, linked via hk_image::va_bind_link and
-    * hk_buffer::va_bind_link and guarded by hk_device::image_va_binds_lock.
+    * memory object, as interval trees of hk_image::va_bind_node and
+    * hk_buffer::va_bind_node (see hk_va_bind_units()), guarded by
+    * hk_device::image_va_binds_lock.
     * has_image_va_binds / has_buffer_va_binds are set atomically on first
     * tracked bind so untracked memory objects skip the lock in hk_FreeMemory(). */
-   struct list_head image_va_binds;
-   struct list_head buffer_va_binds;
+   struct rb_tree image_va_binds;
+   struct rb_tree buffer_va_binds;
    bool has_image_va_binds;
    bool has_buffer_va_binds;
    bool image_va_binds_all_aliased;
@@ -187,6 +214,8 @@ struct hk_device_memory {
    struct list_head linear_alias_images;
 
    struct hk_memory_shader_reach shader_reach;
+
+   struct hk_alias_range alias_range;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_device_memory, vk.base, VkDeviceMemory,
@@ -212,6 +241,14 @@ hk_device_memory_promote_alias_fd(struct hk_device *dev,
    if (first)
       hk_device_alias_began(dev, HK_ALIAS_CAUSE_FD);
 }
+
+void hk_alias_range_add(struct hk_device *dev, struct hk_alias_range *range,
+                        uint64_t start, uint64_t size);
+void hk_alias_range_remove(struct hk_device *dev, struct hk_alias_range *range);
+/* Whether [start, end) reaches such a range. Call with
+ * hk_device::alias_ranges.lock held. */
+bool hk_alias_ranges_overlap_locked(struct hk_device *dev, uint64_t start,
+                                    uint64_t end);
 
 /* The device address of the start of the memory object */
 static inline uint64_t

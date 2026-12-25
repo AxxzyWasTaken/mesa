@@ -107,6 +107,7 @@ struct agx_swtnl_render {
 
    uint64_t written[PIPE_MAX_VERTEX_STREAMS];
    uint64_t generated[PIPE_MAX_VERTEX_STREAMS];
+   struct pipe_query_data_pipeline_statistics statistics;
 };
 
 static struct agx_swtnl_render *
@@ -213,6 +214,14 @@ swtnl_set_stream_output_info(struct vbuf_render *render, unsigned stream,
 }
 
 static void
+swtnl_pipeline_statistics(
+   struct vbuf_render *render,
+   const struct pipe_query_data_pipeline_statistics *statistics)
+{
+   agx_swtnl_render(render)->statistics = *statistics;
+}
+
+static void
 swtnl_destroy(struct vbuf_render *render)
 {
    struct agx_swtnl_render *r = agx_swtnl_render(render);
@@ -225,7 +234,8 @@ swtnl_destroy(struct vbuf_render *render)
 
 /* The vertex shader that hands the CPU's output vertices to the fragment
  * shader: attribute 0 is the position, then one vec4 per varying slot, then
- * the point size. */
+ * the point size. The primitive ID and fog coordinate are 1-component
+ * varyings carried in a vec4 attribute, and one component is passed on. */
 static void *
 agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
 {
@@ -264,21 +274,25 @@ agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
 
    for (unsigned attrib = 0; attrib < nr; ++attrib) {
       const gl_varying_slot slot = order[attrib];
-      const bool scalar = slot == VARYING_SLOT_PSIZ;
-      const struct glsl_type *type =
-         scalar ? glsl_float_type() : glsl_vec4_type();
+      const unsigned in_comps = slot == VARYING_SLOT_PSIZ ? 1 : 4;
+      const unsigned out_comps =
+         (slot == VARYING_SLOT_PRIMITIVE_ID || slot == VARYING_SLOT_FOGC)
+            ? 1
+            : in_comps;
 
-      nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in, type,
-                                             "in");
+      nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in,
+                                             glsl_vec_type(in_comps), "in");
       in->data.location = VERT_ATTRIB_POS + attrib;
       in->data.driver_location = attrib;
 
       nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
-                                              type, "out");
+                                              glsl_vec_type(out_comps), "out");
       out->data.location = slot;
       out->data.driver_location = attrib;
 
-      nir_store_var(&b, out, nir_load_var(&b, in), scalar ? 0x1 : 0xf);
+      nir_store_var(&b, out,
+                    nir_trim_vector(&b, nir_load_var(&b, in), out_comps),
+                    nir_component_mask(out_comps));
    }
 
    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
@@ -1400,6 +1414,7 @@ agx_swtnl_init(struct agx_context *ctx)
    r->base.draw_arrays = swtnl_draw_arrays;
    r->base.release_vertices = swtnl_release_vertices;
    r->base.set_stream_output_info = swtnl_set_stream_output_info;
+   r->base.pipeline_statistics = swtnl_pipeline_statistics;
    r->base.destroy = swtnl_destroy;
 
    struct draw_stage *stage = draw_vbuf_stage(draw, &r->base);
@@ -2362,15 +2377,34 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       draw_set_tess_state(draw, ctx->default_outer_level,
                           ctx->default_inner_level);
 
-   /* What the fragment shader reads, from the last stage's outputs. */
+   /* What the fragment shader reads, from the last stage's outputs. Include
+    * the legacy fixed-function varyings (colours, fog, texture coordinates,
+    * back colours, clip distances) alongside the generic slots, except any
+    * texture coordinates that point sprites replace on the rasterizer. */
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
    agx_shader_wait_ready(fs);
-   const uint64_t slots =
-      (fs ? fs->info.inputs_read : 0) & BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32);
    const bool points =
       agx_swtnl_output_prim(ctx, info->mode) == MESA_PRIM_POINTS;
+   const uint8_t sprite_coord_enable =
+      points ? ctx->rast->base.sprite_coord_enable : 0;
+   const uint64_t user_slots =
+      BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32) |
+      BITFIELD64_RANGE(VARYING_SLOT_COL0,
+                       VARYING_SLOT_TEX7 - VARYING_SLOT_COL0 + 1) |
+      VARYING_BIT_BFC0 | VARYING_BIT_BFC1 |
+      VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1;
+   uint64_t slots = (fs ? fs->info.inputs_read : 0) & user_slots &
+                    ~((uint64_t)sprite_coord_enable << VARYING_SLOT_TEX0);
 
    draw_prepare_shader_outputs(draw);
+   if (fs && (fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID) && (tes || gs)) {
+      /* The GPU would count the primitives these stages output. A geometry
+       * shader writes the ID itself; after tessellation it is the index of the
+       * patch, which the draw module adds on request. */
+      if (!gs)
+         draw_alloc_extra_vertex_attrib(draw, TGSI_SEMANTIC_PRIMID, 0);
+      slots |= VARYING_BIT_PRIMITIVE_ID;
+   }
    memset(&r->vinfo, 0, sizeof(r->vinfo));
    int pos = draw_find_shader_output(draw, TGSI_SEMANTIC_POSITION, 0);
    draw_emit_vertex_attr(&r->vinfo, EMIT_4F, MAX2(pos, 0));
@@ -2604,9 +2638,11 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    draw_set_mapped_so_targets(draw, last->has_xfb_info ? num_targets : 0,
                               target_ptrs);
    draw_collect_primitives_generated(draw, true);
+   draw_collect_pipeline_statistics(draw, ctx->active_queries);
 
    memset(r->written, 0, sizeof(r->written));
    memset(r->generated, 0, sizeof(r->generated));
+   memset(&r->statistics, 0, sizeof(r->statistics));
 
    util_dynarray_clear(&r->acc_vertices);
    util_dynarray_clear(&r->acc_indices);
@@ -2709,12 +2745,31 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       agx_swtnl_flush(r);
 
    if (mapped && ctx->active_queries) {
-      agx_query_increment_cpu(ctx, ctx->prims_generated[0], r->generated[0]);
       for (unsigned s = 0; s < ARRAY_SIZE(ctx->tf_prims_generated); ++s) {
+         agx_query_increment_cpu(ctx, ctx->prims_generated[s], r->generated[s]);
          agx_query_increment_cpu(ctx, ctx->tf_prims_generated[s], r->written[s]);
-         if (r->written[s] < r->generated[s] && last->has_xfb_info) {
+         /* Without a target nothing is captured, and nothing overflows. */
+         if (r->written[s] < r->generated[s] && last->has_xfb_info &&
+             num_targets) {
             agx_query_increment_cpu(ctx, ctx->tf_overflow[s], 1);
             agx_query_increment_cpu(ctx, ctx->tf_any_overflow, 1);
+         }
+      }
+
+      /* The draw module leaves out the clipper's output. The GPU path counts
+       * it like the input, too. */
+      r->statistics.c_primitives = r->statistics.c_invocations;
+
+      /* The application does not know of the driver's geometry shaders. */
+      if (gs && gs->is_passthrough_gs)
+         r->statistics.gs_invocations = r->statistics.gs_primitives = 0;
+
+      /* The fragment shader counts its invocations on the GPU: do not wait for
+       * that to add nothing. */
+      for (unsigned i = 0; i < ARRAY_SIZE(ctx->pipeline_statistics); ++i) {
+         if (r->statistics.counters[i]) {
+            agx_query_increment_cpu(ctx, ctx->pipeline_statistics[i],
+                                    r->statistics.counters[i]);
          }
       }
    }

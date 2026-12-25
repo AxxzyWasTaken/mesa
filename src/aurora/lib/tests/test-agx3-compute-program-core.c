@@ -29,54 +29,6 @@ static const enum agx_chip targets[] = {
 };
 
 static bool
-is_hal300(enum agx_chip chip)
-{
-   return chip == AGX_CHIP_G17G || chip == AGX_CHIP_G17S ||
-          chip == AGX_CHIP_G17C ||
-          chip == AGX_CHIP_G17D;
-}
-
-static struct agx3_compute_program_desc
-make_desc(enum agx_chip chip)
-{
-   static const uint8_t nop[] = {0x06, 0x00};
-   struct agx3_compute_program_desc desc = {
-      .chip = chip,
-      .program_va = UINT64_C(0x123456789a80),
-      .body = nop,
-      .body_size = sizeof(nop),
-      .profile =
-         {
-            .chip = chip,
-            .payload0 = is_hal300(chip) ? UINT16_C(0x8098) : UINT16_C(0x0555),
-            .payload1 = is_hal300(chip) ? UINT16_C(0xa400) : 0,
-         },
-      .preshader.external_va = AGX_IOTO_PRESHADER_NO_VA,
-      .launch_sources =
-         {
-            .ti_spill_bytes = 0x345,
-            .ti_largest_ipr_bytes = 0x124,
-            .ray_traversal_depth_nonzero = true,
-         },
-   };
-
-   desc.tail.type = AGX_IOTO_STATE_TAIL_TYPE0;
-   desc.tail.ldshdr.f[0] = UINT64_C(0x123456789ac0);
-   if (is_hal300(chip)) {
-      desc.tail.speclm.f[0] = 3;
-      desc.tail.speclm.f[1] = 165;
-      desc.tail.ldshdr.f[5] = 3;
-      desc.tail.ldshdr.f[6] = 107;
-      desc.tail.spectpr.f[0] = 3;
-      desc.tail.spectpr.f[1] = 166;
-   } else {
-      desc.tail.ldshdr.f[23] = 1;
-   }
-
-   return desc;
-}
-
-static bool
 bytes_are(const void *data, size_t size, uint8_t value)
 {
    const uint8_t *bytes = data;
@@ -87,81 +39,108 @@ bytes_are(const void *data, size_t size, uint8_t value)
    return true;
 }
 
+/* The stream decoder checks every direct launch with
+ * agx3_cdm_direct_launch_unpack(). Read back what the matching packer wrote. */
+static struct agx3_cdm_direct_launch_info
+make_launch(enum agx_chip chip)
+{
+   struct agx3_cdm_direct_launch_info launch = {
+      .chip = chip,
+      .pipeline = UINT64_C(0x123456789a80),
+      .dimensions = 3,
+      .global_size = {28, 40, 54},
+      .local_size = {4, 5, 6},
+   };
+   const struct agx3_cdm_direct_template_sources sources = {
+      .ti_spill_bytes = 0x345,
+      .ti_largest_ipr_bytes = 0x124,
+      .ray_traversal_depth_nonzero = true,
+   };
+   agx3_cdm_direct_template_build_from_sources(&sources,
+                                               &launch.template_words);
+   return launch;
+}
+
 static bool
-test_prepare_and_launch(void)
+test_direct_launch_round_trip(void)
 {
    for (size_t i = 0; i < ARRAY_SIZE(targets); ++i) {
-      struct agx3_compute_program_desc desc = make_desc(targets[i]);
-      uint8_t state[96];
-      memset(state, 0xa5, sizeof(state));
-      size_t written = SIZE_MAX;
-      struct agx3_compute_program program;
-      memset(&program, 0xa5, sizeof(program));
-      CHECK(agx3_compute_program_prepare(&desc, state, sizeof(state), &written,
-                                         &program));
-      CHECK(program.chip == desc.chip);
-      CHECK(program.program_va == desc.program_va);
-      CHECK(written > desc.body_size && written < sizeof(state));
-      CHECK(state[written] == 0xa5);
-
-      struct agx3_cdm_direct_template expected;
-      CHECK(agx3_cdm_direct_template_build_from_sources(&desc.launch_sources,
-                                                        &expected));
-      CHECK(memcmp(&program.launch_template, &expected, sizeof(expected)) == 0);
-
-      const struct agx3_compute_direct_grid grid = {
-         .source = AGX3_CDM_DIRECT_GRID_THREADGROUP_COUNTS,
-         .size = {7, 8, 9},
-         .local_size = {4, 5, 6},
-         .dimensions = 3,
-      };
-      uint8_t launch[AGX3_CDM_DIRECT_LAUNCH_SIZE];
-      CHECK(agx3_compute_program_pack_direct_launch(&program, &grid, launch));
+      const struct agx3_cdm_direct_launch_info launch = make_launch(targets[i]);
+      CHECK(launch.template_words.word1 != 0);
+      uint8_t packed[AGX3_CDM_DIRECT_LAUNCH_SIZE];
+      CHECK(agx3_cdm_direct_launch_pack(&launch, packed));
 
       struct agx3_cdm_direct_launch_info decoded;
-      CHECK(agx3_cdm_direct_launch_unpack(desc.chip, launch, sizeof(launch),
+      CHECK(agx3_cdm_direct_launch_unpack(targets[i], packed, sizeof(packed),
                                           &decoded));
-      CHECK(decoded.pipeline == desc.program_va);
+      CHECK(decoded.pipeline == launch.pipeline);
       CHECK(decoded.global_size[0] == 28 && decoded.global_size[1] == 40 &&
             decoded.global_size[2] == 54);
       CHECK(decoded.local_size[0] == 4 && decoded.local_size[1] == 5 &&
             decoded.local_size[2] == 6);
       CHECK(decoded.dimensions == 3);
-      CHECK(memcmp(&decoded.template_words, &expected, sizeof(expected)) == 0);
+      CHECK(memcmp(&decoded.template_words, &launch.template_words,
+                   sizeof(launch.template_words)) == 0);
    }
 
    return true;
 }
 
 static bool
-test_a18_pro_one_dimensional_launch(void)
+test_direct_launch_one_dimension(void)
 {
-   struct agx3_compute_program_desc desc = make_desc(AGX_CHIP_G17P);
-   uint8_t state[96];
-   size_t written;
-   struct agx3_compute_program program;
-   CHECK(agx3_compute_program_prepare(&desc, state, sizeof(state), &written,
-                                      &program));
-
-   const struct agx3_compute_direct_grid grid = {
-      .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
-      .size = {257, 1, 1},
-      .local_size = {32, 1, 1},
-      .dimensions = 1,
-   };
-   uint8_t launch[AGX3_CDM_DIRECT_LAUNCH_SIZE];
-   CHECK(agx3_compute_program_pack_direct_launch(&program, &grid, launch));
+   struct agx3_cdm_direct_launch_info launch = make_launch(AGX_CHIP_G17P);
+   launch.dimensions = 1;
+   launch.global_size[0] = 257;
+   launch.global_size[1] = launch.global_size[2] = 1;
+   launch.local_size[0] = 32;
+   launch.local_size[1] = launch.local_size[2] = 1;
+   uint8_t packed[AGX3_CDM_DIRECT_LAUNCH_SIZE];
+   CHECK(agx3_cdm_direct_launch_pack(&launch, packed));
 
    struct agx3_cdm_direct_launch_info decoded;
-   CHECK(agx3_cdm_direct_launch_unpack(AGX_CHIP_G17P, launch, sizeof(launch),
+   CHECK(agx3_cdm_direct_launch_unpack(AGX_CHIP_G17P, packed, sizeof(packed),
                                        &decoded));
    struct agx3_cdm_direct_template_fields fields;
    CHECK(agx3_cdm_direct_template_decode(&decoded.template_words, &fields));
    CHECK(!fields.subkernel_x_target_workitems);
    CHECK(fields.ray_traversal_depth_nonzero);
-   CHECK(decoded.pipeline == desc.program_va);
+   CHECK(decoded.pipeline == launch.pipeline);
    CHECK(decoded.global_size[0] == 257 && decoded.global_size[1] == 1 &&
          decoded.global_size[2] == 1);
+   return true;
+}
+
+static bool
+direct_launch_fails_cleared(const struct agx3_cdm_direct_launch_info *launch)
+{
+   uint8_t packed[AGX3_CDM_DIRECT_LAUNCH_SIZE];
+   memset(packed, 0xa5, sizeof(packed));
+   CHECK(!agx3_cdm_direct_launch_pack(launch, packed));
+   CHECK(bytes_are(packed, sizeof(packed), 0));
+   return true;
+}
+
+static bool
+test_direct_launch_fail_closed(void)
+{
+   struct agx3_cdm_direct_launch_info launch = make_launch(AGX_CHIP_G17P);
+   CHECK(!agx3_cdm_direct_launch_pack(&launch, NULL));
+   CHECK(direct_launch_fails_cleared(NULL));
+
+   launch.local_size[0] = 0x800;
+   CHECK(direct_launch_fails_cleared(&launch));
+
+   launch = make_launch(AGX_CHIP_G17P);
+   launch.g15x_has_multiple_agcs = true;
+   CHECK(direct_launch_fails_cleared(&launch));
+
+   launch = make_launch(AGX_CHIP_G17P);
+   launch.pipeline |= 1;
+   CHECK(direct_launch_fails_cleared(&launch));
+
+   launch = make_launch(AGX_CHIP_G14X);
+   CHECK(direct_launch_fails_cleared(&launch));
    return true;
 }
 
@@ -639,87 +618,23 @@ test_g17p_native_compute_join(void)
       &program, &invalid_grid, &failed));
    CHECK(failed.length == 0 &&
          memcmp(dispatch, before, sizeof(dispatch)) == 0);
+   /* 0x7ff is the largest local size. */
+   invalid_grid.local_size[0] = 0x800;
+   CHECK(!agx3_g17p_native_compute_dispatch_append(
+      &program, &invalid_grid, &failed));
+   CHECK(failed.length == 0 &&
+         memcmp(dispatch, before, sizeof(dispatch)) == 0);
 
    const struct agx3_compute_program program_before = program;
    struct agx3_g17p_native_compute_program_desc invalid_desc = desc;
    invalid_desc.program_va |= 1;
    CHECK(!agx3_g17p_native_compute_program_bind(&invalid_desc, &program));
    CHECK(memcmp(&program, &program_before, sizeof(program)) == 0);
-   return true;
-}
-
-static bool
-prepare_fails_unchanged(struct agx3_compute_program_desc *desc, size_t capacity)
-{
-   uint8_t state[96], before[sizeof(state)];
-   memset(state, 0x5a, sizeof(state));
-   memcpy(before, state, sizeof(state));
-   size_t written = 37;
-   struct agx3_compute_program program, program_before;
-   memset(&program, 0xa5, sizeof(program));
-   program_before = program;
-   CHECK(
-      !agx3_compute_program_prepare(desc, state, capacity, &written, &program));
-   CHECK(memcmp(state, before, sizeof(state)) == 0);
-   CHECK(written == 37);
+   /* More IPR bytes than the launch template can hold. */
+   invalid_desc = desc;
+   invalid_desc.launch_sources.ti_largest_ipr_bytes = UINT32_MAX;
+   CHECK(!agx3_g17p_native_compute_program_bind(&invalid_desc, &program));
    CHECK(memcmp(&program, &program_before, sizeof(program)) == 0);
-   return true;
-}
-
-static bool
-test_fail_closed(void)
-{
-   struct agx3_compute_program_desc desc = make_desc(AGX_CHIP_G17P);
-   CHECK(prepare_fails_unchanged(NULL, sizeof((uint8_t[96]){0})));
-
-   desc.profile.chip = AGX_CHIP_G17G;
-   CHECK(prepare_fails_unchanged(&desc, 96));
-   desc.profile.chip = desc.chip;
-   desc.program_va |= 1;
-   CHECK(prepare_fails_unchanged(&desc, 96));
-   desc.program_va &= ~UINT64_C(63);
-   desc.launch_sources.ti_largest_ipr_bytes = UINT32_MAX;
-   CHECK(prepare_fails_unchanged(&desc, 96));
-   desc = make_desc(AGX_CHIP_G17P);
-   CHECK(prepare_fails_unchanged(&desc, 1));
-   desc = make_desc(AGX_CHIP_G14X);
-   CHECK(prepare_fails_unchanged(&desc, 96));
-
-   desc = make_desc(AGX_CHIP_G17P);
-   uint8_t state[96];
-   size_t written;
-   struct agx3_compute_program program;
-   CHECK(agx3_compute_program_prepare(&desc, state, sizeof(state), &written,
-                                      &program));
-   struct agx3_compute_direct_grid grid = {
-      .source = AGX3_CDM_DIRECT_GRID_GLOBAL_THREADS,
-      .size = {1, 1, 1},
-      .local_size = {1, 1, 1},
-      .dimensions = 1,
-   };
-   uint8_t launch[AGX3_CDM_DIRECT_LAUNCH_SIZE];
-   memset(launch, 0xa5, sizeof(launch));
-   CHECK(!agx3_compute_program_pack_direct_launch(NULL, &grid, launch));
-   CHECK(bytes_are(launch, sizeof(launch), 0));
-   memset(launch, 0xa5, sizeof(launch));
-   CHECK(!agx3_compute_program_pack_direct_launch(&program, NULL, launch));
-   CHECK(bytes_are(launch, sizeof(launch), 0));
-
-   grid.local_size[0] = 0x800;
-   memset(launch, 0xa5, sizeof(launch));
-   CHECK(!agx3_compute_program_pack_direct_launch(&program, &grid, launch));
-   CHECK(bytes_are(launch, sizeof(launch), 0));
-   grid.local_size[0] = 1;
-   grid.g15x_has_multiple_agcs = true;
-   memset(launch, 0xa5, sizeof(launch));
-   CHECK(!agx3_compute_program_pack_direct_launch(&program, &grid, launch));
-   CHECK(bytes_are(launch, sizeof(launch), 0));
-
-   program.program_va |= 1;
-   memset(launch, 0xa5, sizeof(launch));
-   CHECK(!agx3_compute_program_pack_direct_launch(&program, &grid, launch));
-   CHECK(bytes_are(launch, sizeof(launch), 0));
-   CHECK(!agx3_compute_program_pack_direct_launch(&program, &grid, NULL));
    return true;
 }
 
@@ -1181,84 +1096,171 @@ test_indirect_helper_chip_mismatch(void)
 }
 
 static bool
-test_prepare_aliasing_rejected(void)
+test_g17p_native_indirect_groups_launch(void)
 {
-   union {
-      struct agx3_compute_program_desc desc;
-      uint8_t bytes[sizeof(struct agx3_compute_program_desc) + 96];
-   } alias_desc;
-   alias_desc.desc = make_desc(AGX_CHIP_G17P);
-   struct agx3_compute_program_desc saved_desc = alias_desc.desc;
-   struct agx3_compute_program program, saved_program;
-   memset(&program, 0xa5, sizeof(program));
-   saved_program = program;
-   size_t written = 73;
+   static const struct {
+      enum agx_chip chip;
+      bool g15_hal200_launch;
+      uint32_t expected_strong_barrier;
+   } ok_cases[] = {
+      {AGX_CHIP_G16G, false, UINT32_C(0x60001560)},
+      {AGX_CHIP_G17P, false, UINT32_C(0x60001560)},
+      {AGX_CHIP_G15G, true, UINT32_C(0x600215fe)},
+      {AGX_CHIP_G15S, true, UINT32_C(0x600215fe)},
+      {AGX_CHIP_G15C, true, UINT32_C(0x600215fe)},
+   };
 
-   /* Negative control: output aliases desc. */
-   CHECK(!agx3_compute_program_prepare(
-      &alias_desc.desc, alias_desc.bytes, 96, &written, &program));
-   CHECK(memcmp(&alias_desc.desc, &saved_desc, sizeof(saved_desc)) == 0);
-   CHECK(written == 73 &&
-         memcmp(&program, &saved_program, sizeof(program)) == 0);
+   struct agx3_cdm_direct_template_sources sources;
+   CHECK(agx3_cdm_direct_template_sources_compute(false, false, false, &sources));
+   const uint32_t local_size[3] = {32, 4, 2};
+   const uint64_t groups_va = UINT64_C(0x11fffc1234);
+   const uint64_t program_va = UINT64_C(0x11ffff8000);
+   const uint64_t shader_va = UINT64_C(0x11ffff0000);
 
-   /* Negative control: output aliases program or written. */
-   union {
+   for (unsigned i = 0; i < ARRAY_SIZE(ok_cases); ++i) {
+      const struct agx3_g17p_native_compute_program_desc desc = {
+         .chip = ok_cases[i].chip,
+         .program_va = program_va,
+         .shader_va = shader_va,
+         .launch_sources = sources,
+      };
       struct agx3_compute_program program;
-      uint8_t bytes[96 + sizeof(struct agx3_compute_program)];
-   } alias_prog;
-   memset(&alias_prog, 0xa5, sizeof(alias_prog));
-   uint8_t saved_prog_bytes[sizeof(alias_prog.bytes)];
-   memcpy(saved_prog_bytes, alias_prog.bytes, sizeof(saved_prog_bytes));
-   CHECK(!agx3_compute_program_prepare(
-      &saved_desc, alias_prog.bytes, 96, &written, &alias_prog.program));
-   CHECK(memcmp(alias_prog.bytes, saved_prog_bytes, sizeof(saved_prog_bytes)) == 0);
-   CHECK(written == 73);
+      CHECK(agx3_g17p_native_compute_program_bind(&desc, &program));
+      program.g15_hal200_launch = ok_cases[i].g15_hal200_launch;
 
-   union {
-      size_t written;
-      uint8_t bytes[96];
-   } alias_written;
-   memset(alias_written.bytes, 0x5a, sizeof(alias_written.bytes));
-   uint8_t saved_written_bytes[sizeof(alias_written.bytes)];
-   memcpy(saved_written_bytes, alias_written.bytes, sizeof(saved_written_bytes));
-   CHECK(!agx3_compute_program_prepare(
-      &saved_desc, alias_written.bytes, sizeof(alias_written.bytes),
-      &alias_written.written, &program));
-   CHECK(memcmp(alias_written.bytes, saved_written_bytes,
-                sizeof(saved_written_bytes)) == 0);
-   CHECK(memcmp(&program, &saved_program, sizeof(program)) == 0);
+      uint8_t bytes[AGX3_G17P_NATIVE_INDIRECT_GROUPS_MAIN_SIZE + 2];
+      memset(bytes, 0x5a, sizeof(bytes));
+      struct agx3_compute_dispatch_sink sink = {
+         .data = bytes,
+         .capacity = sizeof(bytes),
+         .length = 1,
+      };
+      CHECK(agx3_g17p_native_indirect_groups_compute_launch_append(
+         &program, groups_va, local_size, 0, &sink));
+      CHECK(sink.length == 1 + AGX3_G17P_NATIVE_INDIRECT_GROUPS_MAIN_SIZE);
+      CHECK(bytes[0] == 0x5a && bytes[sink.length] == 0x5a);
 
-   /* Positive control: adjacent (non-overlapping) output and program succeed. */
-   struct {
-      uint8_t output[96];
-      struct agx3_compute_program program;
-      size_t written;
-   } adjacent;
-   memset(&adjacent, 0xa5, sizeof(adjacent));
-   CHECK(agx3_compute_program_prepare(
-      &saved_desc, adjacent.output, sizeof(adjacent.output),
-      &adjacent.written, &adjacent.program));
-   CHECK(adjacent.written > 0 && adjacent.written < sizeof(adjacent.output));
-   CHECK(adjacent.program.chip == AGX_CHIP_G17P &&
-         adjacent.program.program_va == saved_desc.program_va);
+      const uint8_t *rec = bytes + 1;
+      CHECK(load_le32(rec + 0) ==
+            (program.launch_template.word0 |
+             AGX3_G17P_NATIVE_INDIRECT_GROUPS_MODE));
+      CHECK((load_le32(rec + 4) >> 22) == (uint32_t)(program_va >> 38));
+      CHECK(load_le32(rec + 8) == (uint32_t)(program_va >> 6));
+      CHECK(load_le32(rec + 12) ==
+            (UINT32_C(0x40000000) | (uint32_t)((program_va >> 40) & 0xff)));
+      CHECK(load_le32(rec + 16) == (uint32_t)(groups_va >> 32));
+      CHECK(load_le32(rec + 20) == (uint32_t)groups_va);
+      CHECK(load_le32(rec + 24) == local_size[0]);
+      CHECK(load_le32(rec + 28) == local_size[1]);
+      CHECK(load_le32(rec + 32) == local_size[2]);
+      CHECK(load_le32(rec + 36) == UINT32_C(0x60000160));
+
+      /* Round-trip through the AGX3 CDM indirect-36 unpacker. */
+      struct agx3_cdm_indirect_launch_36_info decoded;
+      CHECK(agx3_cdm_indirect_launch_36_unpack(
+         ok_cases[i].chip, rec, AGX3_G17P_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE,
+         &decoded));
+      CHECK((decoded.word0_payload >> 27) == 1);
+      CHECK(decoded.pipeline == program_va);
+      CHECK(decoded.indirect_parameters == groups_va);
+      CHECK(decoded.trailing_words[0] == local_size[0]);
+      CHECK(decoded.trailing_words[1] == local_size[1]);
+      CHECK(decoded.trailing_words[2] == local_size[2]);
+
+      /* Strong barrier flag (5) selects wide visibility on G15 and plain
+       * strong flush on HAL200. */
+      uint8_t strong[AGX3_G17P_NATIVE_INDIRECT_GROUPS_MAIN_SIZE];
+      struct agx3_compute_dispatch_sink strong_sink = {
+         .data = strong, .capacity = sizeof(strong),
+      };
+      CHECK(agx3_g17p_native_indirect_groups_compute_launch_append(
+         &program, groups_va, local_size, 5, &strong_sink));
+      CHECK(strong_sink.length == AGX3_G17P_NATIVE_INDIRECT_GROUPS_MAIN_SIZE);
+      CHECK(memcmp(strong, rec, AGX3_G17P_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE) ==
+            0);
+      CHECK(load_le32(strong + AGX3_G17P_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE) ==
+            ok_cases[i].expected_strong_barrier);
+   }
+
+   /* Exact 48-bit top boundary (2^48 - 12) succeeds; crossing 2^48 fails. */
+   const struct agx3_g17p_native_compute_program_desc g17p_desc = {
+      .chip = AGX_CHIP_G17P,
+      .program_va = program_va,
+      .shader_va = shader_va,
+      .launch_sources = sources,
+   };
+   struct agx3_compute_program g17p;
+   CHECK(agx3_g17p_native_compute_program_bind(&g17p_desc, &g17p));
+
+   const uint64_t limit = UINT64_C(1) << 48;
+   uint8_t buf[AGX3_G17P_NATIVE_INDIRECT_GROUPS_MAIN_SIZE];
+   struct agx3_compute_dispatch_sink ok_sink = {
+      .data = buf, .capacity = sizeof(buf),
+   };
+   CHECK(agx3_g17p_native_indirect_groups_compute_launch_append(
+      &g17p, limit - 12u, local_size, 0, &ok_sink));
+   CHECK(ok_sink.length == AGX3_G17P_NATIVE_INDIRECT_GROUPS_MAIN_SIZE);
+
+   /* Fail-closed rejections: legacy G15 without HAL200 launch, bad groups_va,
+    * out-of-range local_size, and undersized sink must leave sink untouched. */
+   struct agx3_g17p_native_compute_program_desc g15_desc = g17p_desc;
+   g15_desc.chip = AGX_CHIP_G15S;
+   struct agx3_compute_program g15;
+   CHECK(agx3_g17p_native_compute_program_bind(&g15_desc, &g15));
+   memset(buf, 0x3c, sizeof(buf));
+   struct agx3_compute_dispatch_sink fail_sink = {
+      .data = buf, .capacity = sizeof(buf),
+   };
+   CHECK(!agx3_g17p_native_indirect_groups_compute_launch_append(
+      &g15, groups_va, local_size, 0, &fail_sink));
+   CHECK(fail_sink.length == 0 && bytes_are(buf, sizeof(buf), 0x3c));
+
+   static const uint64_t bad_vas[] = {
+      0, groups_va + 2, limit - 8u, limit - 4u, limit,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(bad_vas); ++i) {
+      CHECK(!agx3_g17p_native_indirect_groups_compute_launch_append(
+         &g17p, bad_vas[i], local_size, 0, &fail_sink));
+      CHECK(fail_sink.length == 0 && bytes_are(buf, sizeof(buf), 0x3c));
+   }
+
+   static const uint32_t bad_locals[][3] = {
+      {0, 1, 1}, {1, 0, 1}, {1, 1, 0},
+      {0x800, 1, 1}, {1, 0x800, 1}, {1, 1, 0x800},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(bad_locals); ++i) {
+      CHECK(!agx3_g17p_native_indirect_groups_compute_launch_append(
+         &g17p, groups_va, bad_locals[i], 0, &fail_sink));
+      CHECK(fail_sink.length == 0 && bytes_are(buf, sizeof(buf), 0x3c));
+   }
+
+   uint8_t tight[AGX3_G17P_NATIVE_INDIRECT_GROUPS_MAIN_SIZE - 1];
+   memset(tight, 0x3c, sizeof(tight));
+   struct agx3_compute_dispatch_sink tight_sink = {
+      .data = tight, .capacity = sizeof(tight),
+   };
+   CHECK(!agx3_g17p_native_indirect_groups_compute_launch_append(
+      &g17p, groups_va, local_size, 0, &tight_sink));
+   CHECK(tight_sink.length == 0 && bytes_are(tight, sizeof(tight), 0x3c));
    return true;
 }
 
 int
 main(void)
 {
-   if (!test_prepare_and_launch() || !test_a18_pro_one_dimensional_launch() ||
+   if (!test_direct_launch_round_trip() ||
+       !test_direct_launch_one_dimension() ||
+       !test_direct_launch_fail_closed() ||
        !test_g15_hal200_launch() ||
        !test_g15_hal200_single_kick_launch() ||
        !test_g17p_native_compute_join() ||
        !test_g17p_prepared_indirect_template_matches_encoder() ||
        !test_g17g_native_compute_join() ||
        !test_g17p_usc_window_va_is_encoded_without_constants() ||
-       !test_fail_closed() ||
        !test_direct_launch_mode_bits_rejected() ||
        !test_indirect_grid_va_span_bounds() ||
        !test_indirect_helper_chip_mismatch() ||
-       !test_prepare_aliasing_rejected())
+       !test_g17p_native_indirect_groups_launch())
       return 1;
 
    printf("agx3_compute_program_core: %u checks passed\n", checks);

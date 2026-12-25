@@ -219,7 +219,7 @@ _mesa_glthread_init(struct gl_context *ctx)
       return;
 
    if (!util_queue_init(&glthread->queue, "gl", MARSHAL_MAX_BATCHES - 2,
-                        1, UTIL_QUEUE_INIT_PREFER_BIG_CPUS |
+                        1, UTIL_QUEUE_INIT_PREFER_BIG_CPUS_HIGH_FLOOR |
                            UTIL_QUEUE_INIT_WAKE_AT_HALF_EMPTY, NULL)) {
       return;
    }
@@ -258,6 +258,18 @@ _mesa_glthread_init(struct gl_context *ctx)
                       glthread_thread_initialization, NULL, 0);
    util_queue_fence_wait(&fence);
    util_queue_fence_destroy(&fence);
+
+   /* Keep the higher big_cpu_capacity floor on the gallium driver worker
+    * thread (gdrv0) too when glthread is active, since both driver threads
+    * sit directly on the latency critical path.
+    */
+   const struct util_cpu_caps_t *cpu_caps = util_get_cpu_caps();
+   if (cpu_caps->big_cpu_capacity > cpu_caps->big_cpu_min_clamp &&
+       ctx->pipe && ctx->pipe->set_context_param) {
+      ctx->pipe->set_context_param(ctx->pipe,
+                                   PIPE_CONTEXT_PARAM_RAISE_THREAD_UTIL_CLAMP,
+                                   cpu_caps->big_cpu_capacity);
+   }
 
    glthread->thread_sched_enabled = ctx->pipe->set_context_param &&
                                     util_thread_scheduler_enabled();

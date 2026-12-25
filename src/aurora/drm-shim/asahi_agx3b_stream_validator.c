@@ -601,6 +601,40 @@ validate_compact_compute_launch(
    return true;
 }
 
+static bool
+validate_indirect_groups_compute_launch(
+   const struct asahi_g17p_stream_memory *memory, uint64_t address,
+   const struct agx3_cdm_decoded_record *record)
+{
+   const uint32_t mode = record->data.indirect_launch.word0_payload >> 27;
+   const uint64_t pipeline = record->data.indirect_launch.pipeline;
+   const uint64_t parameters = record->data.indirect_launch.parameters;
+
+   if (record->length != AGX3_CDM_INDIRECT_LAUNCH_36_SIZE || mode != 1 ||
+       record->data.indirect_launch.word4_payload != 0 || !pipeline ||
+       (pipeline & 63) ||
+       record->data.indirect_launch.opaque_word3 !=
+          (UINT32_C(0x40000000) | ((pipeline >> 40) & 0xff)) ||
+       !parameters || (parameters & 3) ||
+       !memory->owned(memory->data, parameters, 3 * 4))
+      return fail_at(address, "invalid indirect-groups compute launch");
+
+   for (unsigned axis = 0; axis < 3; ++axis) {
+      const uint32_t local =
+         record->data.indirect_launch.trailing_words[axis];
+      if (!local || local > 0x7ff)
+         return fail_at(address,
+                        "indirect-groups compute launch has invalid local size");
+   }
+
+   struct asahi_g17p_stream_stats shader_stats = {0};
+   if (!validate_ioto_program(memory, pipeline, false, true, &shader_stats))
+      return fail_at(address,
+                     "indirect-groups compute launch Ioto program is invalid");
+
+   return true;
+}
+
 bool
 asahi_g17p_compute_validate(
    const struct asahi_g17p_stream_memory *memory,
@@ -609,11 +643,18 @@ asahi_g17p_compute_validate(
 {
    struct asahi_g17p_compute_stats local = {0};
    bool need_barrier = false;
-   /* need_barrier was set by a direct launch. Honeykrisp's batched
-    * tessellation stages (hk_tess_batch.h) put the direct launches of one
-    * stage back to back; anything else after a launch still needs a barrier
-    * first. */
+   /* need_barrier was set by a direct launch. Batched tessellation stages
+    * (hk_tess_batch.h) and overlapping application dispatches put direct and
+    * Mode-1 indirect-groups launches back to back; anything else after a
+    * launch still needs a barrier first. */
    bool direct_tail = false;
+   /* need_barrier was set by a Mode-1 indirect-groups launch. Like a direct
+    * launch, it may overlap adjacent direct or Mode-1 launches. */
+   bool groups_tail = false;
+   /* need_barrier was set by a compact Mode-2 launch.
+    * hk_flush_pending_indirect() puts the indirect launches of a batch that
+    * may overlap back to back: their grids were written before the batch. */
+   bool indirect_tail = false;
    bool followed_link = false;
 
    if (stats)
@@ -661,14 +702,18 @@ asahi_g17p_compute_validate(
       const uint32_t header = agx3_cmdstream_load_le32(bytes);
       if ((header >> 29) == AGX_CDM_BLOCK_TYPE_LAUNCH &&
           ((header >> 27) & 3) == 2) {
-         if (need_barrier || available < AGX3_CDM_INDIRECT_LAUNCH_SIZE ||
+         if ((need_barrier && !indirect_tail) ||
+             available < AGX3_CDM_INDIRECT_LAUNCH_SIZE ||
              !validate_compact_compute_launch(memory, cursor, bytes))
             return fail_at(cursor, "invalid compact compute launch ordering");
 
          local.launches++;
          local.indirect_launches++;
+         local.unbarriered_launches += need_barrier;
          need_barrier = true;
          direct_tail = false;
+         groups_tail = false;
+         indirect_tail = true;
          cursor += AGX3_CDM_INDIRECT_LAUNCH_SIZE;
          continue;
       }
@@ -680,7 +725,7 @@ asahi_g17p_compute_validate(
 
       switch (record.kind) {
       case AGX3_CDM_RECORD_LAUNCH: {
-         if ((need_barrier && !direct_tail) ||
+         if ((need_barrier && !direct_tail && !groups_tail) ||
              (record.data.launch.word0_payload >> 27) != 0 ||
              (record.data.launch.pipeline & 63) ||
              !record.data.launch.pipeline ||
@@ -708,6 +753,24 @@ asahi_g17p_compute_validate(
             record.data.launch.global_size[2] == 1;
          need_barrier = true;
          direct_tail = true;
+         groups_tail = false;
+         indirect_tail = false;
+         break;
+      }
+
+      case AGX3_CDM_RECORD_INDIRECT_LAUNCH_36: {
+         if ((need_barrier && !direct_tail && !groups_tail) ||
+             !validate_indirect_groups_compute_launch(memory, cursor, &record))
+            return fail_at(cursor,
+                           "invalid indirect-groups compute launch ordering");
+
+         local.launches++;
+         local.indirect_launches++;
+         local.unbarriered_launches += need_barrier;
+         need_barrier = true;
+         direct_tail = false;
+         groups_tail = true;
+         indirect_tail = false;
          break;
       }
 
@@ -735,6 +798,9 @@ asahi_g17p_compute_validate(
          local.indirect_strong_barriers +=
             !direct_tail && record.data.barrier.flags == 0x5;
          need_barrier = false;
+         direct_tail = false;
+         groups_tail = false;
+         indirect_tail = false;
          break;
 
       case AGX3_CDM_RECORD_SSTT_FLUSH_INVALIDATE:
@@ -768,7 +834,10 @@ asahi_g17p_compute_validate(
 
       case AGX3_CDM_RECORD_STREAM_LINK: {
          const uint64_t target = record.data.stream_link.target;
-         if (need_barrier || record.data.stream_link.with_return || (target & 3) ||
+         /* g16/gate.rs refuses it: agx_dev_cdm_returning_link(). */
+         if (record.data.stream_link.with_return)
+            return fail_at(cursor, "compute stream link returns");
+         if (need_barrier || (target & 3) ||
              !memory->owned(memory->data, target, 4))
             return fail_at(cursor, "compute stream link is invalid");
 
@@ -1094,6 +1163,8 @@ validate_bind_tail(const struct asahi_g17p_stream_memory *memory,
    uint8_t primary_record[AGX_PPP_HAL200_PRIMARY_FACE_LENGTH];
    uint8_t secondary_record[AGX_PPP_HAL200_SECONDARY_FACE_LENGTH];
    uint8_t cull_record[AGX_PPP_HAL200_CULL_LENGTH];
+   uint8_t cull2_record[AGX_PPP_W_CLAMP_CULL2_CORE_LENGTH];
+   struct agx_ppp_w_clamp_cull2_fields cull2;
    if (!read_owned(memory, compact_address(decoded[2].context_offset),
                    output_record, sizeof(output_record)) ||
        !read_owned(memory, compact_address(decoded[3].context_offset),
@@ -1111,14 +1182,25 @@ validate_bind_tail(const struct asahi_g17p_stream_memory *memory,
 
    /* SECONDARY bit 21 is tag-write-disable. Rasterizer discard also sets it,
     * but a depth/stencil-only fragment pass legitimately disables colour tag
-    * writes without discarding rasterization. CULL bit 17 is the definitive
-    * discard control; when it is set the companion tag-write bit is required. */
+    * writes without discarding rasterization. CULL bit 17 says that the draw
+    * is discarded; when it is set the companion tag-write bit is required.
+    * Neither drops the draw, AGX_PPP_CULL2_RASTERIZER_DISCARD does. Without it
+    * a discarded draw still writes depth, and a draw that is not discarded
+    * vanishes with it. */
    const bool tag_write_disable =
       (load_le32(secondary_record + 4) & (UINT32_C(1) << 21)) != 0;
    const bool rasterizer_discard =
       (load_le32(cull_record + 4) & (UINT32_C(1) << 17)) != 0;
    if (rasterizer_discard && !tag_write_disable)
       return fail_at(address, "rasterizer discard leaves tag writes enabled");
+   if (!read_owned(memory, compact_address(decoded[6].context_offset),
+                   cull2_record, sizeof(cull2_record)) ||
+       !agx_ppp_w_clamp_cull2_core_unpack(AGX_CHIP_G17P, cull2_record,
+                                          sizeof(cull2_record), &cull2))
+      return fail_at(address, "invalid Cull 2 slot");
+   if (rasterizer_discard !=
+       !!(cull2.cull2_raw & AGX_PPP_CULL2_RASTERIZER_DISCARD))
+      return fail_at(address, "CULL and Cull 2 disagree on rasterizer discard");
 
    /* OUTPUT bits 19 and 20 are the paired viewport/layer UVS selector.  A
     * multiview stream is not complete merely because it exposes two image
@@ -1333,6 +1415,20 @@ asahi_g17p_stream_validate(const struct asahi_g17p_stream_memory *memory,
                               "standalone FS PPP update has invalid/unaligned pointer");
             const uint64_t fs_addr = compact_address((uint32_t)ptr);
             uint8_t fs_bytes[AGX_PPP_HAL200_FS_LENGTH];
+            /* A change of stencil reference, stencil masks or depth bias
+             * enable alone republishes the primary-face record, which has the
+             * same length. */
+            static_assert(
+               AGX_PPP_HAL200_PRIMARY_FACE_LENGTH == AGX_PPP_HAL200_FS_LENGTH,
+               "the two are told apart by their headers");
+            if (read_owned(memory, fs_addr, fs_bytes, sizeof(fs_bytes)) &&
+                load_le32(fs_bytes) == AGX_PPP_HAL200_PRIMARY_FACE_HEADER) {
+               if (!validate_slot(memory, 3, fs_addr,
+                                  AGX_PPP_HAL200_PRIMARY_FACE_LENGTH, &local))
+                  return false;
+               cursor += record.length;
+               break;
+            }
             if (!validate_slot(memory, 1, fs_addr, AGX_PPP_HAL200_FS_LENGTH,
                                &local) ||
                 !read_owned(memory, fs_addr, fs_bytes, sizeof(fs_bytes)))
@@ -1458,7 +1554,7 @@ asahi_g17p_stream_validate(const struct asahi_g17p_stream_memory *memory,
                /* Eliding the bind tail is only legal when a bind tail is
                 * latched in this chunk and every non-pipeline VDM state word
                 * (vertex outputs, template, provoking/primitive flags) matches
-                * the latched vertex state. */
+                * the latched vertex state, of this chunk or an earlier one. */
                if (!have_latched_vs ||
                    record.data.state_update.raw_vertex_shader_word0 !=
                       latched_vs.raw_vertex_shader_word0 ||
@@ -1531,8 +1627,9 @@ asahi_g17p_stream_validate(const struct asahi_g17p_stream_memory *memory,
          cursor = target;
          local.links++;
          restart_held = false;
+         /* The vertex state carries over: a chunk may start with a bind tail
+          * alone and change the vertex program later. */
          bind_tail_latched = false;
-         have_latched_vs = false;
          break;
       }
 

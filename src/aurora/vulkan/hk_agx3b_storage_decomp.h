@@ -11,6 +11,7 @@
 
 #include "aurora/layout/layout.h"
 #include "aurora/lib/agx_chip.h"
+#include "hk_storage_batch.h"
 #include "util/simple_mtx.h"
 #include "util/u_dynarray.h"
 #include "vk_queue.h"
@@ -39,6 +40,26 @@ struct hk_g17p_storage_dirty_entry {
    bool reset_only;
    bool covered_by_intra_cb;
    bool skip_restore;
+   /* The range is in a layout that no storage descriptor can name, so no
+    * storage shader needs it decompressed until a barrier moves it to another
+    * layout (hk_g17p_storage_cmd_note_barrier()). Only trusted while nothing
+    * else shares the memory. */
+   bool layout_hidden;
+};
+
+/* What a command buffer does with a demoted image, for the policy that demotes
+ * and promotes (update_demotion()). */
+struct hk_g17p_storage_use {
+   struct hk_image *image;
+   /* Tile loads and stores of render passes that wrote it uncompressed. */
+   uint32_t sweeps;
+   /* Decompresses the command buffer would have needed with it compressed. */
+   uint32_t exposures;
+   /* Rendered since the last of those, and a storage shader could see that. */
+   bool rendered;
+   bool exposed;
+   /* Another barrier would not have needed another decompress. */
+   bool clean;
 };
 
 struct hk_g17p_storage_intra_cb_entry {
@@ -66,6 +87,7 @@ struct hk_g17p_storage_stats {
    uint64_t admitted;
    uint64_t storage_views;
    uint64_t demoted;
+   uint64_t promoted;
    uint64_t zero_overhead_renders;
    uint64_t decompresses;
    uint64_t resets;
@@ -115,7 +137,7 @@ struct hk_g17p_storage_dev_state {
    uint32_t inflight_count;        /* atomic count of inflight prep entries */
    uint32_t created_queue_count;   /* atomic count of created non-kick queues */
    uint32_t storage_view_gen;      /* atomic generation incremented on first STORAGE view */
-   uint32_t demote_threshold;      /* real decompresses before adaptive demotion (0 = off) */
+   uint32_t demote_threshold;      /* decompresses before adaptive demotion (0 = off) */
    struct hk_g17p_storage_stats stats;
    bool stats_enabled;
    bool enabled;
@@ -131,6 +153,12 @@ struct hk_g17p_storage_cmd_state {
    struct util_dynarray clean;                    /* hk_g17p_storage_dirty_entry */
    struct util_dynarray clean_before_storage;     /* hk_g17p_storage_dirty_entry */
    struct util_dynarray clean_after;              /* hk_g17p_storage_dirty_entry */
+   /* Ranges that barriers moved to a layout that storage shaders can reach.
+    * They start out in `exposing`, which a decompress at the barrier removes
+    * them from, and the next storage shader moves the rest to `exposed`. */
+   struct util_dynarray exposing;                 /* hk_g17p_storage_dirty_entry */
+   struct util_dynarray exposed;                  /* hk_g17p_storage_dirty_entry */
+   struct util_dynarray uses;                     /* hk_g17p_storage_use */
    struct util_dynarray evict_vas_before_storage; /* hk_g17p_storage_va_range */
    struct util_dynarray evict_vas_after;          /* hk_g17p_storage_va_range */
    struct util_dynarray barrier_ops;              /* uint8_t (enum hk_g17p_storage_barrier_op) */
@@ -140,6 +168,7 @@ struct hk_g17p_storage_cmd_state {
    bool uses_storage_shader;
    bool writes_buffer_mem;
    bool barrier_buf_alias_flush;
+   bool any_use_exposed; /* any uses[].exposed */
 };
 
 struct hk_g17p_storage_prep_slot {
@@ -203,6 +232,8 @@ bool hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
                                                uint32_t base_layer,
                                                uint32_t layer_count);
 bool hk_g17p_storage_cmd_has_pending_dirty(struct hk_cmd_buffer *cmd);
+/* Whether a storage shader must take hk_g17p_storage_flush_dirty_compute(). */
+bool hk_g17p_storage_cmd_needs_flush(const struct hk_g17p_storage_cmd_state *st);
 
 void hk_g17p_storage_dev_forget_image(struct hk_device *dev,
                                       struct hk_image *image);
@@ -242,10 +273,34 @@ hk_g17p_storage_cmd_forget_cs(struct hk_g17p_storage_cmd_state *st,
 void hk_g17p_storage_queue_mark_internal(struct hk_device *dev,
                                          struct hk_queue *queue);
 
+/* Storage descriptors name an image in GENERAL, RENDERING_LOCAL_READ or
+ * SHARED_PRESENT (VUID-VkWriteDescriptorSet-descriptorType-04152). */
+static inline bool
+hk_g17p_storage_layout_hides_storage(VkImageLayout layout)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+   case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+      return true;
+   default:
+      return false;
+   }
+}
+
 void hk_g17p_storage_cmd_mark_dirty(struct hk_cmd_buffer *cmd,
                                     struct hk_image *image,
                                     uint32_t base_mip, uint32_t mip_count,
                                     uint32_t base_layer, uint32_t layer_count);
+void hk_g17p_storage_cmd_mark_dirty_ex(struct hk_cmd_buffer *cmd,
+                                       struct hk_image *image,
+                                       uint32_t base_mip, uint32_t mip_count,
+                                       uint32_t base_layer,
+                                       uint32_t layer_count,
+                                       bool layout_hidden);
 void hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
                                        const struct hk_rendering_state *render,
                                        bool mid_pass_split);
@@ -262,6 +317,12 @@ void hk_g17p_storage_cmd_evict_alias_va(struct hk_cmd_buffer *cmd,
                                         const struct hk_image *keep_image);
 void hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
                                       const VkDependencyInfo *info);
+void hk_g17p_storage_cmd_note_initial_transition(struct hk_cmd_buffer *cmd,
+                                                 struct hk_image *image,
+                                                 uint32_t base_mip,
+                                                 uint32_t base_layer,
+                                                 uint32_t layer_count,
+                                                 VkImageLayout new_layout);
 
 enum hk_g17p_storage_barrier_op hk_g17p_storage_classify_barrier(
    const struct hk_g17p_storage_cmd_state *st, const struct hk_image *image,
@@ -271,16 +332,26 @@ void hk_g17p_storage_cmd_note_skipped_undef(
    struct hk_cmd_buffer *cmd, struct hk_image *image,
    const VkImageSubresourceRange *range);
 
+bool hk_g17p_storage_image_may_alias_buffer(const struct hk_image *image);
 bool hk_g17p_storage_dep_needs_buf_alias_flush(const struct hk_cmd_buffer *cmd,
                                                const VkDependencyInfo *info);
 
+/* Emits into the general compute stream. The launches of a batch may overlap:
+ * end it before other work that depends on them. */
 bool hk_g17p_storage_emit_image_range(struct hk_cmd_buffer *cmd,
+                                      struct hk_storage_batch *batch,
                                       struct hk_image *image,
                                       const VkImageSubresourceRange *range,
-                                      bool reset_only, unsigned barrier);
+                                      bool reset_only);
 
 void hk_g17p_storage_flush_buf_alias_dirty(struct hk_cmd_buffer *cmd,
+                                           struct hk_storage_batch *batch,
                                            const VkDependencyInfo *info);
+
+/* Flushes behind the launches of a batch in the general compute stream. */
+void hk_g17p_storage_batch_end(struct hk_cmd_buffer *cmd,
+                               struct hk_storage_batch *batch);
+
 void hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd);
 void hk_g17p_storage_flush_dirty_gfx(struct hk_cmd_buffer *cmd);
 

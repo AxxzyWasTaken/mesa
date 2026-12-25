@@ -7,12 +7,17 @@
  * a D3D12 placed resource is after an aliasing barrier.
  *
  * Every image gets a transition from UNDEFINED and a render pass that loads
- * and stores it with a small clear inside, so the background program
- * (colour) or ZLS (depth/stencil) decodes every tile with whatever metadata
- * the memory held. A copy to a buffer then reads it through the texture
- * unit, and a second identical pass and copy must give the same bytes: once
- * stored, the image must decode as it was written. The cleared rectangle
- * must hold the clear value whatever the memory held.
+ * and stores it with a small clear inside. A copy to a buffer then reads it
+ * through the texture unit, and a second identical pass and copy must give the
+ * same bytes: once stored, the image must decode as it was written. The
+ * cleared rectangle must hold the clear value whatever the memory held.
+ *
+ * Each round does so twice. With the transition in a command buffer of its
+ * own, the background program (colour) or ZLS (depth/stencil) of the first
+ * pass decodes every tile with whatever metadata the memory held. With the
+ * transition in the command buffer of the pass, the driver does not load what
+ * it discarded (hk_undef_contents.h), and the first pass has to store every
+ * tile and its metadata without having read them.
  *
  * The memory is filled with each of the 256 byte values in turn (so every
  * subtile mode appears in every tile) and then with pseudo-random bytes.
@@ -44,6 +49,7 @@
 #define W 256
 #define H 256
 #define RANDOM_ROUNDS 16
+#define ROUNDS        (256 + RANDOM_ROUNDS)
 
 static VkPhysicalDevice pdev;
 static VkDevice dev;
@@ -199,10 +205,11 @@ image_barrier(VkCommandBuffer cmd, VkImage image, VkImageAspectFlags aspects,
 static const VkRect2D clear_rect = {{40, 24}, {64, 48}};
 
 /* One load/store pass with a clear inside it, then a copy of the image to
- * buf (depth or colour first, stencil after it). */
+ * buf (depth or colour first, stencil after it). The image is in layout from
+ * before, or holds nothing if that is VK_IMAGE_LAYOUT_UNDEFINED. */
 static void
 pass_and_copy(VkCommandBuffer cmd, const struct test_format *f, VkImage image,
-              VkImageView view, VkBuffer buf, VkImageLayout from)
+              VkImageView view, VkImageLayout from, VkBuffer buf)
 {
    const bool zs = f->aspects != VK_IMAGE_ASPECT_COLOR_BIT;
    const VkImageLayout layout =
@@ -352,29 +359,43 @@ run_format(const struct test_format *f, bool execute)
 
    uint8_t *reference = calloc(1, copy_B);
    bool have_reference = false;
-   unsigned unstable_rounds = 0, rect_rounds = 0;
-   for (unsigned round = 0; round < 256 + RANDOM_ROUNDS; ++round) {
+   static const char *const variants[] = {"loaded", "discarded"};
+   unsigned unstable_rounds[2] = {0}, rect_rounds[2] = {0};
+   for (unsigned n = 0; n < ROUNDS * 2; ++n) {
+      const unsigned round = n / 2, variant = n % 2;
+      const bool discarded = variant == 1;
       fill(memory_map, req.size, round);
       memset(maps[0], 0xcc, copy_B);
       memset(maps[1], 0x33, copy_B);
 
-      VkCommandBuffer cmd = begin();
-      pass_and_copy(cmd, f, image, view, bufs[0], VK_IMAGE_LAYOUT_UNDEFINED);
-      pass_and_copy(cmd, f, image, view, bufs[1],
-                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+      VkCommandBuffer cmd;
+      if (!discarded) {
+         cmd = begin();
+         image_barrier(cmd, image, f->aspects, VK_IMAGE_LAYOUT_UNDEFINED,
+                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+         submit(cmd);
+      }
+
+      cmd = begin();
+      pass_and_copy(cmd, f, image, view,
+                    discarded ? VK_IMAGE_LAYOUT_UNDEFINED
+                              : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    bufs[0]);
+      pass_and_copy(cmd, f, image, view, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    bufs[1]);
       submit(cmd);
       if (!execute)
          continue;
 
       /* What the first copy read must be what the second one read. */
       if (memcmp(maps[0], maps[1], copy_B)) {
-         unsigned n = 0;
+         unsigned differ = 0;
          for (VkDeviceSize i = 0; i < copy_B; ++i)
-            n += maps[0][i] != maps[1][i];
-         if (f->exact || unstable_rounds < 4)
-            fprintf(stderr, "%s round %u: %u bytes differ between reads\n",
-                    f->names[0], round, n);
-         unstable_rounds++;
+            differ += maps[0][i] != maps[1][i];
+         if (f->exact || unstable_rounds[variant] < 4)
+            fprintf(stderr, "%s round %u, %s: %u bytes differ between reads\n",
+                    f->names[0], round, variants[variant], differ);
+         unstable_rounds[variant]++;
       }
 
       /* The cleared rectangle holds the clear value in every round. */
@@ -396,17 +417,17 @@ run_format(const struct test_format *f, bool execute)
       }
       have_reference = true;
       if (!rect_ok) {
-         fprintf(stderr, "%s round %u: cleared rectangle wrong\n",
-                 f->names[0], round);
-         rect_rounds++;
+         fprintf(stderr, "%s round %u, %s: cleared rectangle wrong\n",
+                 f->names[0], round, variants[variant]);
+         rect_rounds[variant]++;
       }
    }
 
-   if (execute) {
-      const bool fail = rect_rounds || (f->exact && unstable_rounds);
-      printf("%-20s %u rounds: %u unstable, %u wrong clear%s\n", f->names[0],
-             256 + RANDOM_ROUNDS, unstable_rounds, rect_rounds,
-             fail ? " FAIL" : "");
+   for (unsigned i = 0; execute && i < 2; ++i) {
+      const bool fail = rect_rounds[i] || (f->exact && unstable_rounds[i]);
+      printf("%-20s %-9s %u rounds: %u unstable, %u wrong clear%s\n",
+             f->names[0], variants[i], ROUNDS, unstable_rounds[i],
+             rect_rounds[i], fail ? " FAIL" : "");
       failures += fail;
    }
 

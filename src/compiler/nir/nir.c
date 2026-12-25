@@ -689,6 +689,7 @@ nir_function_impl_create_bare(nir_shader *shader)
    impl->ssa_alloc = 0;
    impl->num_blocks = 0;
    impl->valid_metadata = nir_metadata_none;
+   impl->live_defs_allocated = false;
    impl->structured = true;
    range_minimum_query_table_init(&impl->dom_lca_info.table);
    impl->dom_lca_info.block_from_idx = NULL;

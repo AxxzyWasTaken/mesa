@@ -457,7 +457,7 @@ main(void)
    assert(agx_chip_sampler_heap_element_size(modern_chip) == 32);
    assert(agx_chip_isa_encoding(modern_chip) ==
           agx_chip_isa_encoding(agx_chip_from_params(&g15g)));
-   assert(agx_chip_cdm_wide_visibility(modern_chip));
+   assert(agx_chip_cdm_memory_scope_wide_vis(modern_chip));
    assert(!agx_chip_sampler_has_lod_bias(modern_chip));
    modern.core_masks[0] = 0x3cf;
    assert(agx_params_driver_supported(&modern));

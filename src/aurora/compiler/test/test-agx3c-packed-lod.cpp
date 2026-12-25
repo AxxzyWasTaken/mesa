@@ -10,6 +10,7 @@
 #include "agx_test.h"
 extern "C" {
 #include "agx3_compose/agx3_decode.h"
+#include "agx3_transcode.h"
 #include "aurora/isa/disasm.h"
 }
 
@@ -428,5 +429,214 @@ TEST(M5PackedLOD, FragmentLevelZeroPacksAsTheImmediateLevel)
             ralloc_free(mem);
          }
       }
+   }
+}
+
+TEST(M5PackedLOD, G18GSharedPackedLod2DAnd3DTranscodeAndSkipRelay)
+{
+   for (bool is_3d : {false, true}) {
+      for (bool bias : {false, true}) {
+         for (bool binding_desc : {false, true}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "3d=" << is_3d << " bias=" << bias
+                         << " binding_desc=" << binding_desc);
+            void *mem = ralloc_context(NULL);
+            agx_builder *b = agx_test_builder(mem);
+            agx_shader_key key = {};
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+            key.dev.chip = AGX_CHIP_G18G;
+            key.dev.emit_agx3d = true;
+            key.fs.ignore_tib_dependencies = true;
+            b->shader->key = &key;
+            b->shader->stage = MESA_SHADER_FRAGMENT;
+
+            agx_index input = agx_register(6, AGX_SIZE_16);
+            input.discard = true;
+            agx_pack_sampler_lod_agx3_to(b, agx_register(0, AGX_SIZE_32), input);
+
+            for (unsigned i = 0; i < 2; ++i) {
+               agx_index word = agx_register(0, AGX_SIZE_32);
+               word.discard = (i == 1);
+               agx_index coords = agx_register(8 + i * 8, AGX_SIZE_32);
+               coords.channels_m1 = is_3d ? 2 : 1;
+               coords.discard = true;
+               agx_index result = agx_register(24 + i * 8, AGX_SIZE_32);
+               result.channels_m1 = 3;
+               agx_index tex = binding_desc ? agx_uniform(4, AGX_SIZE_64)
+                                            : agx_immediate(i);
+               agx_index smp = binding_desc ? agx_uniform(8, AGX_SIZE_64)
+                                            : agx_zero();
+               agx_instr *I = agx_texture_sample_to(
+                  b, result, coords, word, agx_zero(), tex, smp, agx_null(),
+                  is_3d ? AGX_DIM_3D : AGX_DIM_2D,
+                  bias ? AGX_LOD_MODE_AUTO_LOD_BIAS : AGX_LOD_MODE_LOD_MIN,
+                  0, false, false, false, AGX_GATHER_NONE, false);
+               I->memory_is_packed = true;
+               I->mask = 15;
+            }
+            agx_stop(b);
+
+            util_dynarray bin;
+            util_dynarray_init(&bin, mem);
+            ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+               << agx3_last_pack_refusal();
+            const char *why = NULL;
+            unsigned fail_off = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+               << (why ? why : "?") << " at " << fail_off;
+
+            /* One shared pack_smpir and two SMPs, with rotated blocks at
+             * slot 1 (bank 0 -> level word at 4) and slot 2 (bank 8 -> 12).
+             * No g17g_lod_relay register should be reserved above r19 (39). */
+            EXPECT_LE(b->shader->max_reg, 39u);
+            const uint8_t *code = (const uint8_t *)bin.data;
+            unsigned packs = 0, samples = 0, lod_copies = 0;
+            bool saw_bank4_cache = false, saw_bank12_discard = false;
+            for (size_t off = 0; off < bin.size;) {
+               const char *display = NULL;
+               const signed len =
+                  agx3d_instr_length(code + off, bin.size - off, &display);
+               ASSERT_GT(len, 0);
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if (agx3_decode(&agx3d_table, code + off, (unsigned)len,
+                               AGX3_MN_pack_smpir, f) >= 0) {
+                  packs++;
+               } else if (agx3_decode(&agx3d_table, code + off, (unsigned)len,
+                                      AGX3_MN_smp, f) >= 0) {
+                  samples++;
+               } else if (agx3_decode(&agx3d_table, code + off, (unsigned)len,
+                                      AGX3_MN_copy, f) >= 0 &&
+                          f[9] == 5 && f[16] == 0) {
+                  lod_copies++;
+                  if (f[5] == 4 && f[25] == 1 && f[27] == 0)
+                     saw_bank4_cache = true;
+                  if (f[5] == 12 && f[25] == 0 && f[27] == 1)
+                     saw_bank12_discard = true;
+               }
+               off += (unsigned)len;
+            }
+            EXPECT_EQ(packs, 1u);
+            EXPECT_EQ(samples, 2u);
+            EXPECT_EQ(lod_copies, 2u);
+            EXPECT_TRUE(saw_bank4_cache);
+            EXPECT_TRUE(saw_bank12_discard);
+            util_dynarray_fini(&bin);
+            ralloc_free(mem);
+         }
+      }
+   }
+}
+
+TEST(M5PackedLOD, G18GLoopInvariantAndPostCseScalarLodPacks)
+{
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.dev.chip = AGX_CHIP_G18G;
+   key.dev.emit_agx3d = true;
+
+   /* Loop-invariant single-use scalar LOD packs on G18G. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->any_cf = true;
+
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *body = agx_test_block(b->shader);
+      agx_block *exit = agx_test_block(b->shader);
+      body->loop_header = true;
+      agx_block_add_successor(entry, body);
+      agx_block_add_successor(body, body);
+      agx_block_add_successor(body, exit);
+
+      b->cursor = agx_after_block(entry);
+      agx_index lod = agx_temp(b->shader, AGX_SIZE_16);
+      agx_preload_to(b, lod, agx_register(6, AGX_SIZE_16));
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_preload_to(b, coords, agx_register(8, AGX_SIZE_32));
+
+      b->cursor = agx_after_block(body);
+      agx_index result = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *sample = agx_texture_sample_to(
+         b, result, coords, lod, agx_zero(), agx_immediate(0), agx_zero(),
+         agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false, false, false,
+         AGX_GATHER_NONE, false);
+      sample->mask = 15;
+      agx_unit_test(b, result);
+
+      agx_lower_uniform_sources(b->shader);
+
+      unsigned packs = 0;
+      agx_foreach_instr_global(b->shader, I)
+         packs += I->op == AGX_OPCODE_PACK_SAMPLER_LOD_AGX3;
+      EXPECT_EQ(packs, 1u);
+      EXPECT_TRUE(sample->memory_is_packed);
+      EXPECT_EQ(sample->src[1].size, AGX_SIZE_32);
+      ralloc_free(mem);
+   }
+
+   /* Straight-line killed single-use scalar LOD stays unpacked on G18G. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_index lod = agx_temp(b->shader, AGX_SIZE_16);
+      agx_preload_to(b, lod, agx_register(6, AGX_SIZE_16));
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_preload_to(b, coords, agx_register(8, AGX_SIZE_32));
+      agx_index result = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *sample = agx_texture_sample_to(
+         b, result, coords, lod, agx_zero(), agx_immediate(0), agx_zero(),
+         agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false, false, false,
+         AGX_GATHER_NONE, false);
+      sample->mask = 15;
+      agx_unit_test(b, result);
+
+      agx_lower_uniform_sources(b->shader);
+
+      unsigned packs = 0;
+      agx_foreach_instr_global(b->shader, I)
+         packs += I->op == AGX_OPCODE_PACK_SAMPLER_LOD_AGX3;
+      EXPECT_EQ(packs, 0u);
+      EXPECT_FALSE(sample->memory_is_packed);
+      EXPECT_EQ(sample->src[1].size, AGX_SIZE_16);
+      ralloc_free(mem);
+   }
+
+   /* Post-CSE merged scalar LOD packs once and shares across samples on G18G. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_preload_to(b, coords, agx_register(8, AGX_SIZE_32));
+
+      agx_instr *samples[2];
+      for (unsigned i = 0; i < 2; ++i) {
+         agx_index lod = agx_mov(b, agx_uniform(14, AGX_SIZE_16));
+         agx_index result = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         samples[i] = agx_texture_sample_to(
+            b, result, coords, lod, agx_zero(), agx_immediate(i), agx_zero(),
+            agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false, false,
+            false, AGX_GATHER_NONE, false);
+         samples[i]->mask = 15;
+         agx_unit_test(b, result);
+      }
+
+      agx_opt_cse(b->shader);
+      agx3_lower_m5_live_scalar_lods(b->shader);
+
+      unsigned packs = 0;
+      agx_foreach_instr_global(b->shader, I)
+         packs += I->op == AGX_OPCODE_PACK_SAMPLER_LOD_AGX3;
+      EXPECT_EQ(packs, 1u);
+      EXPECT_TRUE(samples[0]->memory_is_packed);
+      EXPECT_TRUE(samples[1]->memory_is_packed);
+      EXPECT_TRUE(agx_is_equiv(samples[0]->src[1], samples[1]->src[1]));
+      ralloc_free(mem);
    }
 }

@@ -41,6 +41,12 @@ struct hk_device;
 VkResult hk_texel_windows_init(struct hk_device *dev);
 void hk_texel_windows_finish(struct hk_device *dev);
 
+/* Call when writing a descriptor for a view past 2^28 texels, whose metadata has
+ * an AGX_G17P_BUFFER_TEXTURE_RAW_LONG_* kind. The view itself does not say
+ * whether it will be a uniform or a storage texel buffer. */
+void hk_note_long_texel_descriptor(struct hk_physical_device *pdev,
+                                   bool storage);
+
 /* Write the AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE bytes of a texel buffer
  * descriptor for vkGetDescriptorEXT() into zeroed memory; a null or
  * unrepresentable buffer gets the null descriptor. */

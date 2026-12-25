@@ -4514,6 +4514,8 @@ static void handle_set_depth_clip_enable(struct vk_cmd_queue_entry *cmd,
                                          struct rendering_state *state)
 {
    state->rs_dirty |= state->rs_state.depth_clip_far != !!cmd->u.set_depth_clip_enable_ext.depth_clip_enable;
+   /* The clamp no longer decides, even if the last pipeline left it to it. */
+   state->depth_clamp_sets_clip = false;
    state->rs_state.depth_clip_near = state->rs_state.depth_clip_far = !!cmd->u.set_depth_clip_enable_ext.depth_clip_enable;
 }
 
@@ -6361,6 +6363,8 @@ VkResult lvp_execute_cmds(struct lvp_device *device,
    state->rs_state.line_width = 1.0;
    state->rs_state.flatshade_first = true;
    state->rs_state.clip_halfz = true;
+   state->rs_state.depth_clip_near = state->rs_state.depth_clip_far = true;
+   state->depth_clamp_sets_clip = true;
    state->rs_state.front_ccw = true;
    state->rs_state.point_size_per_vertex = true;
    state->rs_state.point_quad_rasterization = true;

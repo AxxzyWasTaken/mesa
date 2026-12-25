@@ -204,6 +204,9 @@ test_g17p_vertex_program_info(void)
    CHECK(m5.template_info.raw_vs_output_count_0 == 5);
    CHECK(!m5.template_info.pre_hal300_flag_group_nonzero);
    m5_psiz.clip_off = m5_psiz.uvs_size = 6;
+   CHECK(hk_agx3_g17g_vertex_program_info(AGX_CHIP_G17G, &m5_psiz, &m5));
+   CHECK(m5.template_info.raw_vs_output_count_0 == 6);
+   m5_psiz.clip_off = m5_psiz.uvs_size = 7;
    CHECK(!hk_agx3_g17g_vertex_program_info(AGX_CHIP_G17G, &m5_psiz, &m5));
    CHECK(program_info_is_cleared(&m5));
    struct hk_agx3_g17p_vertex_compile_info m5_invalid = compiler_info;
@@ -218,8 +221,8 @@ test_g17p_vertex_program_info(void)
    CHECK(program_info_is_cleared(&m5));
 
    /* Native M5 m5_color_vertex and m5_color_point_vertex metadata:
-    * root.field1.field3 = 8/9, field4 absent (all outputs are f32).
-    * Keep extra varyings, packed layer/viewport, and preambles rejected. */
+    * root.field1.field3 = 8/9, field4 absent (all outputs are f32). Packed
+    * layer/viewport and further varyings follow the same footprint rule. */
    struct hk_agx3_g17p_vertex_compile_info m5_color = compiler_info;
    m5_color.uvs_written = BITFIELD64_BIT(VARYING_SLOT_VAR0);
    m5_color.user_size = 4;
@@ -235,10 +238,13 @@ test_g17p_vertex_program_info(void)
    CHECK(m5.template_info.raw_vs_output_count_2 == 0);
    CHECK(!m5.template_info.pre_hal300_flag_group_nonzero);
    m5_color.clip_off = m5_color.uvs_size = 10;
-   CHECK(!hk_agx3_g17g_vertex_program_info(AGX_CHIP_G17G, &m5_color, &m5));
-   CHECK(program_info_is_cleared(&m5));
+   CHECK(hk_agx3_g17g_vertex_program_info(AGX_CHIP_G17G, &m5_color, &m5));
+   CHECK(m5.template_info.raw_vs_output_count_0 == 10);
    m5_color.clip_off = m5_color.uvs_size = 9;
    m5_color.uvs_written |= BITFIELD64_BIT(VARYING_SLOT_VAR1);
+   CHECK(hk_agx3_g17g_vertex_program_info(AGX_CHIP_G17G, &m5_color, &m5));
+   CHECK(m5.template_info.raw_vs_output_count_0 == 9);
+   m5_color.uvs_written |= BITFIELD64_MASK(5) << VARYING_SLOT_VAR0;
    CHECK(!hk_agx3_g17g_vertex_program_info(AGX_CHIP_G17G, &m5_color, &m5));
    CHECK(program_info_is_cleared(&m5));
 

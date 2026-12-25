@@ -261,8 +261,16 @@ TEST(M5RuntimeLoops, BarrierRefused)
 /* for (i = 0; i < n; i++) acc += op, with op what the M5 subgroup lowering
  * leaves of subgroupElect() (active-lane index == 0), of
  * subgroupBallotBitCount(subgroupBallot(true)) (the active-lane count), or of
- * subgroupQuadAny() (a quad ballot), or, as a control, a plain compare. */
-enum lane_op { LANE_NONE, LANE_ELECT, LANE_BALLOT_COUNT, LANE_QUAD_VOTE };
+ * subgroupQuadAny() (a quad ballot), or, as a control, a plain compare. Or
+ * start or resume an AGX3B ray traversal in each iteration. */
+enum lane_op {
+   LANE_NONE,
+   LANE_ELECT,
+   LANE_BALLOT_COUNT,
+   LANE_QUAD_VOTE,
+   LANE_INTERSECT_RAY_GEN1,
+   LANE_CONTINUE_RAY_GEN1,
+};
 
 static nir_shader *
 lane_state_loop(lane_op op)
@@ -293,6 +301,16 @@ lane_state_loop(lane_op op)
       case LANE_QUAD_VOTE:
          v = nir_b2i32(&b, nir_ine_imm(&b, nir_quad_ballot_agx(&b, 16, cond), 0));
          break;
+      case LANE_INTERSECT_RAY_GEN1:
+         nir_intersect_ray_gen1_agx(&b, nir_imm_int64(&b, 0x100),
+                                    nir_imm_int64(&b, 0x200), lane_id,
+                                    nir_imm_int(&b, 0));
+         v = nir_b2i32(&b, cond);
+         break;
+      case LANE_CONTINUE_RAY_GEN1:
+         nir_continue_ray_gen1_agx(&b, lane_id);
+         v = nir_b2i32(&b, cond);
+         break;
       }
       nir_store_var(&b, acc, nir_iadd(&b, nir_load_var(&b, acc), v), 1);
       nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
@@ -309,7 +327,8 @@ lane_state_loop(lane_op op)
 /* These intrinsics carry no subgroup flag, but their result depends on which
  * invocations run them together: a main loop and a remainder run by
  * different lanes at once would elect once in each, or count and vote over
- * only part of the lanes. The loop is left alone; the control unrolls. */
+ * only part of the lanes. A ray traversal acts for the whole SIMD-group. The
+ * loop is left alone; the control unrolls. */
 TEST(M5RuntimeLoops, LaneStateRefused)
 {
    nir_shader *s = lane_state_loop(LANE_NONE);
@@ -318,7 +337,8 @@ TEST(M5RuntimeLoops, LaneStateRefused)
    EXPECT_EQ(count_loops(s), 2u);
    ralloc_free(s);
 
-   for (lane_op op : {LANE_ELECT, LANE_BALLOT_COUNT, LANE_QUAD_VOTE}) {
+   for (lane_op op : {LANE_ELECT, LANE_BALLOT_COUNT, LANE_QUAD_VOTE,
+                      LANE_INTERSECT_RAY_GEN1, LANE_CONTINUE_RAY_GEN1}) {
       s = lane_state_loop(op);
       EXPECT_FALSE(agx_nir_unroll_runtime_loops(s, 4, 256, NULL)) << "op " << op;
       EXPECT_EQ(count_loops(s), 1u) << "op " << op;
@@ -3315,9 +3335,7 @@ TEST(M5RuntimeLoops, G18GUnrollsRuntimeLoopByEight)
    NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
    agx_preprocess_nir_native(b.shader, AGX_CHIP_G18G);
    struct agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.reserved_preamble = 16;
    key.no_preamble = true;
 
@@ -3387,9 +3405,7 @@ TEST(M5RuntimeLoops, G18GComputeOptsUnrollAndJamNestedLoop)
    NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
    agx_preprocess_nir_native(b.shader, AGX_CHIP_G18G);
    struct agx_shader_key key = {};
-   key.dev.chip = AGX_CHIP_G18G;
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.reserved_preamble = 24;
    key.no_preamble = true;
 

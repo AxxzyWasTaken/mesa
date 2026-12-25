@@ -885,8 +885,18 @@ main(void)
    const uint64_t mix_renders = test_render_cmds;
    pctx->set_framebuffer_state(pctx, &mixed_fb);
    CHECK(agx_resource(z1)->layout.compressed == expect_spill);
+   /* Write depth: a plane that no draw uses isn't attached. */
+   struct pipe_depth_stencil_alpha_state z_write = {0};
+   z_write.depth_enabled = true;
+   z_write.depth_writemask = true;
+   z_write.depth_func = PIPE_FUNC_ALWAYS;
+   void *z_write_cso = pctx->create_depth_stencil_alpha_state(pctx, &z_write);
+   CHECK(z_write_cso);
+   pctx->bind_depth_stencil_alpha_state(pctx, z_write_cso);
    pctx->draw_vbo(pctx, &dinfo, 0, NULL, &dsc, 1);
    pctx->flush(pctx, NULL, 0);
+   pctx->bind_depth_stencil_alpha_state(pctx, depth_cso);
+   pctx->delete_depth_stencil_alpha_state(pctx, z_write_cso);
    CHECK(test_submits_ok > mix_submits && test_submits_err == mix_errors);
    CHECK(test_render_cmds > mix_renders && test_last_render_layers == 2);
    CHECK((test_last_render_depth_comp != 0) == expect_spill);

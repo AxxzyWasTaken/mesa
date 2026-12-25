@@ -7,10 +7,12 @@
  * execution. Inspect barriers and fence placement at the ioctl boundary. */
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <unistd.h>
 #include "drm-uapi/dma-buf.h"
 #include "util/driconf.h"
+#include "util/libsync.h"
 #include "util/u_inlines.h"
 #include "util/xmlconfig.h"
 #include "agx_fence.h"
@@ -39,17 +41,39 @@ static struct {
 static uint32_t expected_anchor;
 static int shared_fd = -1;
 static int shared_ro_fd = -1;
+static int shared_extra_fds[24];
+static unsigned shared_extra_fd_count;
 static uint64_t shared_export_flags, shared_import_flags;
 static uint64_t shared_ro_export_flags, shared_ro_import_flags;
+static unsigned shared_export_count, shared_import_count;
+static unsigned shared_ro_export_count, shared_ro_import_count;
 static uint64_t shared_sync_start_flags, shared_sync_end_flags;
 static unsigned shared_sync_count;
+static bool shared_sync_info_mock;
+static int shared_sync_info_status;
 static bool released;
+static unsigned poll_calls;
+int __real_poll(struct pollfd *fds, nfds_t nfds, int timeout);
+int __wrap_poll(struct pollfd *fds, nfds_t nfds, int timeout);
+
+int
+__wrap_poll(struct pollfd *fds, nfds_t nfds, int timeout)
+{
+   poll_calls++;
+   return __real_poll(fds, nfds, timeout);
+}
+
 int __real_drmIoctl(int fd, unsigned long request, void *arg);
 int __wrap_drmIoctl(int fd, unsigned long request, void *arg);
 
 int
 __wrap_drmIoctl(int fd, unsigned long request, void *arg)
 {
+   if (request == SYNC_IOC_FILE_INFO && shared_sync_info_mock) {
+      struct sync_file_info *info = arg;
+      info->status = shared_sync_info_status;
+      return 0;
+   }
    if (shared_fd >= 0 && fd == shared_fd) {
       if (request == DMA_BUF_IOCTL_SYNC) {
          struct dma_buf_sync *sync = arg;
@@ -63,6 +87,7 @@ __wrap_drmIoctl(int fd, unsigned long request, void *arg)
       if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE) {
          struct dma_buf_export_sync_file *sync = arg;
          shared_export_flags = sync->flags;
+         shared_export_count++;
          sync->fd = dup(fd);
          CHECK(sync->fd >= 0);
          return 0;
@@ -71,6 +96,7 @@ __wrap_drmIoctl(int fd, unsigned long request, void *arg)
       struct dma_buf_import_sync_file *sync = arg;
       CHECK(sync->fd >= 0);
       shared_import_flags = sync->flags;
+      shared_import_count++;
       released = true;
       return 0;
    }
@@ -78,6 +104,7 @@ __wrap_drmIoctl(int fd, unsigned long request, void *arg)
       if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE) {
          struct dma_buf_export_sync_file *sync = arg;
          shared_ro_export_flags = sync->flags;
+         shared_ro_export_count++;
          sync->fd = dup(fd);
          CHECK(sync->fd >= 0);
          return 0;
@@ -86,10 +113,49 @@ __wrap_drmIoctl(int fd, unsigned long request, void *arg)
       struct dma_buf_import_sync_file *sync = arg;
       CHECK(sync->fd >= 0);
       shared_ro_import_flags = sync->flags;
+      shared_ro_import_count++;
       return 0;
+   }
+   for (unsigned i = 0; i < shared_extra_fd_count; ++i) {
+      if (shared_extra_fds[i] >= 0 && fd == shared_extra_fds[i]) {
+         if (request == DMA_BUF_IOCTL_EXPORT_SYNC_FILE) {
+            struct dma_buf_export_sync_file *sync = arg;
+            sync->fd = dup(fd);
+            CHECK(sync->fd >= 0);
+            return 0;
+         }
+         CHECK(request == DMA_BUF_IOCTL_IMPORT_SYNC_FILE);
+         struct dma_buf_import_sync_file *sync = arg;
+         CHECK(sync->fd >= 0);
+         return 0;
+      }
    }
    return __real_drmIoctl(fd, request, arg);
 }
+
+struct g18_indirect_wait_step {
+   uint32_t *dst;
+   uint32_t values[6];
+   unsigned count;
+};
+
+static struct {
+   bool active;
+   bool fail_next_wait;
+   uint32_t pending_syncobj;
+   unsigned wait_calls;
+   unsigned submit_calls;
+   struct {
+      unsigned in_sync_count;
+      unsigned out_sync_count;
+      size_t cmdbuf_size;
+      unsigned computes;
+      unsigned renders;
+   } submits[16];
+   struct g18_indirect_wait_step steps[8];
+   unsigned step_count;
+   unsigned step_next;
+} g18_indirect_state;
 
 int __real_drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
                          int64_t timeout, unsigned flags, uint32_t *first);
@@ -100,6 +166,22 @@ int
 __wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned count,
                      int64_t timeout, unsigned flags, uint32_t *first)
 {
+   if (g18_indirect_state.active && timeout != 0 && count == 1 &&
+       handles[0] && handles[0] == g18_indirect_state.pending_syncobj) {
+      g18_indirect_state.wait_calls++;
+      g18_indirect_state.pending_syncobj = 0;
+      if (g18_indirect_state.fail_next_wait) {
+         g18_indirect_state.fail_next_wait = false;
+         errno = EIO;
+         return -EIO;
+      }
+      if (g18_indirect_state.step_next < g18_indirect_state.step_count) {
+         struct g18_indirect_wait_step *st =
+            &g18_indirect_state.steps[g18_indirect_state.step_next++];
+         if (st->dst && st->count)
+            memcpy(st->dst, st->values, st->count * sizeof(uint32_t));
+      }
+   }
    /* Keep submitted batches in flight for the driver's retirement poll. */
    if (timeout == 0 && (hold_submitted || (hold_retirement && first)))
       return -ETIME;
@@ -274,6 +356,7 @@ struct coalesced_record {
    unsigned out_sync_count;
    unsigned renders;
    unsigned computes;
+   unsigned virt_extres_count;
    unsigned att_sets;
    unsigned att_clears;
    uint16_t render_vdm_barriers[32];
@@ -290,6 +373,7 @@ static struct coalesced_record coalesced_log[16];
 static unsigned coalesced_calls;
 static bool coalesced_fail;
 static int exported_acquire_fd = -1;
+static uint32_t last_exported_syncobj;
 struct late_pub_hook_state {
    bool armed;
    bool ran;
@@ -308,6 +392,7 @@ int
 drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
 {
    CHECK(handle);
+   last_exported_syncobj = handle;
    int dup_fd = exported_acquire_fd >= 0
       ? fcntl(exported_acquire_fd, F_DUPFD_CLOEXEC, 0)
       : open("/dev/null", O_RDONLY | O_CLOEXEC);
@@ -375,6 +460,7 @@ inspect_coalesced_submit(struct agx_device *dev, struct drm_asahi_submit *submit
    struct coalesced_record *rec = &coalesced_log[coalesced_calls++];
    memset(rec, 0, sizeof(*rec));
    rec->in_sync_count = submit->in_sync_count;
+   rec->virt_extres_count = virt ? virt->extres_count : 0;
    const struct drm_asahi_sync *syncs = (void *)(uintptr_t)submit->syncs;
    for (unsigned i = 0; i < submit->in_sync_count; ++i) {
       if (syncs[i].sync_type == DRM_ASAHI_SYNC_SYNCOBJ) {
@@ -844,9 +930,10 @@ run_unanchored_checks(struct pipe_screen *screen)
    agx_batch_queue_or_submit(ctx, b, &c, NULL);
    CHECK(coalesced_calls == 0);
 
-   /* The last shared pass must not put a sync on these six commands. */
-   shared_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
-   CHECK(shared_fd >= 0);
+   /* An unsignaled shared pass must not put a sync on these six commands. */
+   int unsignaled_shared[2];
+   CHECK(pipe(unsignaled_shared) == 0);
+   shared_fd = unsignaled_shared[0];
    released = false;
    bos[2].prime_fd = shared_fd;
    bos[2].flags = AGX_BO_SHARED;
@@ -889,8 +976,10 @@ run_unanchored_checks(struct pipe_screen *screen)
    CHECK(log[3].ta_vdm[0] == 0 && log[3].ta_cdm[0] == 0);
    hold_submitted = false;
    agx_sync_all(ctx, "shared submit");
-   close(shared_fd);
+   close(unsignaled_shared[0]);
+   close(unsignaled_shared[1]);
    shared_fd = -1;
+   bos[2].prime_fd = -1;
    bos[2].flags = 0;
 
    /* Timestamp publication is a retirement side effect. Only global
@@ -3209,6 +3298,262 @@ run_clear_absorption_checks(struct pipe_screen *screen)
    }
 }
 
+static int
+g18_indirect_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
+                    struct agx_submit_virt *virt)
+{
+   CHECK(g18_indirect_state.submit_calls <
+         ARRAY_SIZE(g18_indirect_state.submits));
+   unsigned idx = g18_indirect_state.submit_calls++;
+   unsigned c_cnt = 0, r_cnt = 0;
+   const uint8_t *data = (const uint8_t *)(uintptr_t)submit->cmdbuf;
+   size_t cursor = 0;
+   while (cursor < submit->cmdbuf_size) {
+      const struct drm_asahi_cmd_header *h = (const void *)(data + cursor);
+      if (h->cmd_type == DRM_ASAHI_CMD_COMPUTE)
+         c_cnt++;
+      else if (h->cmd_type == DRM_ASAHI_CMD_RENDER)
+         r_cnt++;
+      cursor += sizeof(*h) + h->size;
+   }
+   g18_indirect_state.submits[idx].in_sync_count = submit->in_sync_count;
+   g18_indirect_state.submits[idx].out_sync_count = submit->out_sync_count;
+   g18_indirect_state.submits[idx].cmdbuf_size = submit->cmdbuf_size;
+   g18_indirect_state.submits[idx].computes = c_cnt;
+   g18_indirect_state.submits[idx].renders = r_cnt;
+
+   /* Simulate asynchronous drm/aurora submission: do not publish GPU-written
+    * indirect counts here; only publish them when the driver waits on the
+    * explicit output syncobj via drmSyncobjWait(). */
+   if (submit->out_sync_count == 1) {
+      const struct drm_asahi_sync *syncs = (const void *)(uintptr_t)submit->syncs;
+      CHECK(syncs[submit->in_sync_count].sync_type == DRM_ASAHI_SYNC_SYNCOBJ);
+      g18_indirect_state.pending_syncobj = syncs[submit->in_sync_count].handle;
+      CHECK(g18_indirect_state.pending_syncobj != 0);
+   }
+   return 0;
+}
+
+static void
+run_g18_indirect_sync(struct pipe_screen *screen)
+{
+   struct agx_device *dev = agx_device(screen);
+   CHECK(dev->chip == AGX_CHIP_G18G);
+   dev->ops.submit = g18_indirect_submit;
+
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   current_ctx = ctx;
+
+   /* 1. Direct -> Direct -> Indirect (local) -> Indirect (local) + Render
+    * (models tessellation + geometry shader prepass on G18G). Indirect grids
+    * start zeroed and are populated only when the driver waits on an explicit
+    * out_sync_count == 1 syncobj. Direct -> Direct keeps out_sync_count == 0. */
+   {
+      memset(&g18_indirect_state, 0, sizeof(g18_indirect_state));
+      g18_indirect_state.active = true;
+
+      struct agx_batch *batch = agx_get_batch(ctx);
+      batch->cdm = agx_encoder_allocate(batch, dev);
+      struct agx_ptr ind2 = agx_pool_alloc_aligned(&batch->pool, 24, 16);
+      struct agx_ptr ind3 = agx_pool_alloc_aligned(&batch->pool, 24, 16);
+      uint32_t zero_local[6] = {0, 0, 1, 64, 1, 1};
+      memcpy(ind2.cpu, zero_local, sizeof(zero_local));
+      memcpy(ind3.cpu, zero_local, sizeof(zero_local));
+
+      g18_indirect_state.steps[0] = (struct g18_indirect_wait_step){
+         .dst = ind2.cpu, .values = {1, 1, 1, 64, 1, 1}, .count = 6,
+      };
+      g18_indirect_state.steps[1] = (struct g18_indirect_wait_step){
+         .dst = ind3.cpu, .values = {2, 1, 1, 64, 1, 1}, .count = 6,
+      };
+      g18_indirect_state.step_count = 2;
+
+      struct agx_cdm_dispatch d[4] = {
+         {.start = 0, .end = 32, .trace_mode = AGX_CDM_MODE_DIRECT},
+         {.start = 32, .end = 64, .trace_mode = AGX_CDM_MODE_DIRECT},
+         {.start = 64, .end = 96, .trace_mode = AGX_CDM_MODE_INDIRECT_LOCAL,
+          .trace_indirect = ind2.gpu},
+         {.start = 96, .end = 128, .trace_mode = AGX_CDM_MODE_INDIRECT_LOCAL,
+          .trace_indirect = ind3.gpu},
+      };
+      for (unsigned i = 0; i < 4; ++i)
+         util_dynarray_append(&batch->cdm_dispatch, d[i]);
+      ctx->batch = NULL;
+
+      struct drm_asahi_cmd_compute c = {0};
+      struct drm_asahi_cmd_render r = {0};
+      agx_batch_submit(ctx, batch, &c, &r);
+
+      CHECK(!ctx->any_faults);
+      CHECK(g18_indirect_state.wait_calls == 2);
+      CHECK(g18_indirect_state.submit_calls == 5);
+      /* Direct -> Direct: async, zero extra wait. */
+      CHECK(g18_indirect_state.submits[0].computes == 1 &&
+            g18_indirect_state.submits[0].out_sync_count == 0);
+      /* Direct -> Indirect: explicit out_sync wait before reading ind2. */
+      CHECK(g18_indirect_state.submits[1].computes == 1 &&
+            g18_indirect_state.submits[1].out_sync_count == 1);
+      /* Indirect -> Indirect: non-empty after wait, explicit wait before ind3. */
+      CHECK(g18_indirect_state.submits[2].computes == 1 &&
+            g18_indirect_state.submits[2].out_sync_count == 1);
+      /* Indirect -> Render: non-empty after wait, no extra wait needed. */
+      CHECK(g18_indirect_state.submits[3].computes == 1 &&
+            g18_indirect_state.submits[3].out_sync_count == 0);
+      /* Final render tail carries batch output syncs. */
+      CHECK(g18_indirect_state.submits[4].renders == 1 &&
+            g18_indirect_state.submits[4].out_sync_count >= 3);
+
+      g18_indirect_state.active = false;
+      agx_sync_all(ctx, "g18 indirect tess+gs retirement");
+   }
+
+   /* 2. Indirect-first pure-compute batch (cdm_dispatch[0] is INDIRECT_GLOBAL):
+    * must submit a 0-cmd fence wait with out_sync_count == 1 and wait before
+    * reading the indirect grid, so the non-empty dispatch is submitted. */
+   {
+      memset(&g18_indirect_state, 0, sizeof(g18_indirect_state));
+      g18_indirect_state.active = true;
+
+      struct agx_batch *batch = agx_get_compute_batch(ctx);
+      struct agx_ptr ind0 = agx_pool_alloc_aligned(&batch->pool, 12, 16);
+      uint32_t zero_global[3] = {0, 0, 0};
+      memcpy(ind0.cpu, zero_global, sizeof(zero_global));
+
+      g18_indirect_state.steps[0] = (struct g18_indirect_wait_step){
+         .dst = ind0.cpu, .values = {4, 1, 1, 0, 0, 0}, .count = 3,
+      };
+      g18_indirect_state.step_count = 1;
+
+      struct agx_cdm_dispatch d0 = {
+         .start = 0, .end = 32,
+         .trace_mode = AGX_CDM_MODE_INDIRECT_GLOBAL,
+         .trace_indirect = ind0.gpu,
+      };
+      util_dynarray_append(&batch->cdm_dispatch, d0);
+      ctx->batch = NULL;
+
+      struct drm_asahi_cmd_compute c = {0};
+      agx_batch_submit(ctx, batch, &c, NULL);
+
+      CHECK(!ctx->any_faults);
+      CHECK(g18_indirect_state.wait_calls == 1);
+      CHECK(g18_indirect_state.submit_calls == 2);
+      /* 0-cmd fence wait */
+      CHECK(g18_indirect_state.submits[0].cmdbuf_size == 0 &&
+            g18_indirect_state.submits[0].computes == 0 &&
+            g18_indirect_state.submits[0].out_sync_count == 1);
+      /* Non-empty indirect compute tail */
+      CHECK(g18_indirect_state.submits[1].computes == 1 &&
+            g18_indirect_state.submits[1].out_sync_count >= 3);
+
+      g18_indirect_state.active = false;
+      agx_sync_all(ctx, "g18 indirect-first retirement");
+   }
+
+   /* 3. Truly empty indirect dispatch still skipped after waiting. */
+   {
+      memset(&g18_indirect_state, 0, sizeof(g18_indirect_state));
+      g18_indirect_state.active = true;
+
+      struct agx_batch *batch = agx_get_compute_batch(ctx);
+      struct agx_ptr ind0 = agx_pool_alloc_aligned(&batch->pool, 24, 16);
+      uint32_t zero_local[6] = {0, 0, 1, 64, 1, 1};
+      memcpy(ind0.cpu, zero_local, sizeof(zero_local));
+
+      struct agx_cdm_dispatch d0 = {
+         .start = 0, .end = 32,
+         .trace_mode = AGX_CDM_MODE_INDIRECT_LOCAL,
+         .trace_indirect = ind0.gpu,
+      };
+      util_dynarray_append(&batch->cdm_dispatch, d0);
+      ctx->batch = NULL;
+
+      struct drm_asahi_cmd_compute c = {0};
+      agx_batch_submit(ctx, batch, &c, NULL);
+
+      CHECK(!ctx->any_faults);
+      CHECK(g18_indirect_state.wait_calls == 1);
+      CHECK(g18_indirect_state.submit_calls == 2);
+      CHECK(g18_indirect_state.submits[0].cmdbuf_size == 0 &&
+            g18_indirect_state.submits[0].out_sync_count == 1);
+      /* Empty indirect dispatch skipped; tail still publishes output syncs. */
+      CHECK(g18_indirect_state.submits[1].computes == 0 &&
+            g18_indirect_state.submits[1].out_sync_count >= 3);
+
+      g18_indirect_state.active = false;
+      agx_sync_all(ctx, "g18 empty indirect retirement");
+   }
+
+   /* 4. Contrasting all-direct fast path: zero extra waits or out_sync_count == 1. */
+   {
+      memset(&g18_indirect_state, 0, sizeof(g18_indirect_state));
+      g18_indirect_state.active = true;
+
+      struct agx_batch *batch = agx_get_compute_batch(ctx);
+      for (unsigned i = 0; i < 3; ++i) {
+         struct agx_cdm_dispatch d = {
+            .start = i * 32, .end = (i + 1) * 32,
+            .trace_mode = AGX_CDM_MODE_DIRECT,
+         };
+         util_dynarray_append(&batch->cdm_dispatch, d);
+      }
+      ctx->batch = NULL;
+
+      struct drm_asahi_cmd_compute c = {0};
+      agx_batch_submit(ctx, batch, &c, NULL);
+
+      CHECK(!ctx->any_faults);
+      CHECK(g18_indirect_state.wait_calls == 0);
+      CHECK(g18_indirect_state.submit_calls == 3);
+      CHECK(g18_indirect_state.submits[0].out_sync_count == 0);
+      CHECK(g18_indirect_state.submits[1].out_sync_count == 0);
+      CHECK(g18_indirect_state.submits[2].out_sync_count >= 3);
+
+      g18_indirect_state.active = false;
+      agx_sync_all(ctx, "g18 direct fast-path retirement");
+   }
+
+   /* 5. Wait failure after an accepted prepass submit hands the output syncobj
+    * to agx_retire_failed_submit() and faults the context cleanly without
+    * submitting subsequent dispatches. */
+   {
+      memset(&g18_indirect_state, 0, sizeof(g18_indirect_state));
+      g18_indirect_state.active = true;
+      g18_indirect_state.fail_next_wait = true;
+
+      struct agx_batch *batch = agx_get_compute_batch(ctx);
+      struct agx_ptr ind1 = agx_pool_alloc_aligned(&batch->pool, 24, 16);
+      uint32_t nonzero_local[6] = {1, 1, 1, 64, 1, 1};
+      memcpy(ind1.cpu, nonzero_local, sizeof(nonzero_local));
+
+      struct agx_cdm_dispatch d[2] = {
+         {.start = 0, .end = 32, .trace_mode = AGX_CDM_MODE_DIRECT},
+         {.start = 32, .end = 64, .trace_mode = AGX_CDM_MODE_INDIRECT_LOCAL,
+          .trace_indirect = ind1.gpu},
+      };
+      util_dynarray_append(&batch->cdm_dispatch, d[0]);
+      util_dynarray_append(&batch->cdm_dispatch, d[1]);
+      ctx->batch = NULL;
+      ctx->any_faults = false;
+
+      struct drm_asahi_cmd_compute c = {0};
+      agx_batch_submit(ctx, batch, &c, NULL);
+
+      CHECK(ctx->any_faults);
+      CHECK(g18_indirect_state.wait_calls == 1);
+      CHECK(g18_indirect_state.submit_calls == 1);
+      CHECK(g18_indirect_state.submits[0].out_sync_count == 1);
+
+      g18_indirect_state.active = false;
+      ctx->any_faults = false;
+      agx_sync_all(ctx, "g18 indirect wait-failure retirement");
+   }
+
+   pctx->destroy(pctx);
+}
+
 static void
 run_zls_depth_only_checks(struct pipe_screen *screen)
 {
@@ -3273,12 +3618,12 @@ run_zls_depth_only_checks(struct pipe_screen *screen)
       CHECK(!!(coalesced_log[0].render_zls_ctrl[0] & 1ull) == chip_eligible);
    }
 
-   /* 2. Negative: missing DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY clears bit 0 on gated AGX3B. */
+   /* 2. Without the feature, only the existing G17 paths keep bit 0. */
    dev->params.features = saved_features & ~DRM_ASAHI_FEATURE_ZLS_DEPTH_ONLY;
-   {
+   for (unsigned i = 0; i < ARRAY_SIZE(depths); ++i) {
       struct pipe_framebuffer_state fb = {
          .width = 64, .height = 64, .layers = 1, .nr_cbufs = 0,
-         .zsbuf = {.texture = z32, .format = z32->format},
+         .zsbuf = {.texture = depths[i], .format = depths[i]->format},
       };
       pctx->set_framebuffer_state(pctx, &fb);
       coalesced_calls = 0;
@@ -3287,7 +3632,7 @@ run_zls_depth_only_checks(struct pipe_screen *screen)
       pctx->flush(pctx, NULL, 0);
       CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1);
       const bool expect_without_feat =
-         chip_eligible &&
+         chip_eligible && !agx_chip_is_agx3d(dev->chip) &&
          agx_chip_submission_model(dev->chip) != AGX_SUBMISSION_MODEL_CLASSIC;
       CHECK(!!(coalesced_log[0].render_zls_ctrl[0] & 1ull) == expect_without_feat);
    }
@@ -3372,6 +3717,738 @@ run_zls_depth_only_checks(struct pipe_screen *screen)
    pctx->destroy(pctx);
 }
 
+static void
+run_shared_coalesce_checks(struct pipe_screen *screen)
+{
+   struct agx_device *dev = agx_device(screen);
+   struct agx_screen *agx_scr = agx_screen(screen);
+   const uint64_t saved_features = dev->params.features;
+   int (*saved_submit)(struct agx_device *, struct drm_asahi_submit *,
+                       struct agx_submit_virt *) = dev->ops.submit;
+   const bool agx3 =
+      agx_chip_native_agx3(dev->chip) || agx_m5_render_resources(dev);
+   const bool stage_pfx =
+      agx_chip_agx3bc_path(dev->chip) && !agx_chip_g17_m5(dev->chip);
+   const uint16_t none = agx3 ? DRM_ASAHI_BARRIER_NONE : 0;
+
+   dev->ops.submit = inspect_coalesced_submit;
+   dev->params.max_commands_per_submission = 64;
+   if (stage_pfx)
+      dev->params.features |= DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   struct agx_context *ctx = agx_context(pctx);
+   current_ctx = ctx;
+   p_atomic_set(&agx_scr->flush_wait_seqid, 0);
+   ctx->flush_my_seqid = 0;
+   ctx->flush_other_seqid = 0;
+
+   int ready_rw_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+   int ready_ro_fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+   int unsignaled_pipe[2];
+   int ro_ready_rw_busy_pipe[2];
+   CHECK(ready_rw_fd >= 0 && ready_ro_fd >= 0);
+   CHECK(pipe(unsignaled_pipe) == 0);
+   CHECK(pipe(ro_ready_rw_busy_pipe) == 0);
+   /* A non-empty pipe read end reports POLLIN (no pending writer) while
+    * reporting !POLLOUT (pending reader), mirroring a dma-buf with active
+    * foreign readers. */
+   CHECK(write(ro_ready_rw_busy_pipe[1], "r", 1) == 1);
+
+   struct agx_va va = {.addr = 0x20000};
+   struct agx_bo bo_priv0 = {.handle = 401, .refcnt = 1, .va = &va};
+   struct agx_bo bo_priv1 = {.handle = 402, .refcnt = 1, .va = &va};
+   struct agx_bo bo_shared_ro = {
+      .handle = 403, .refcnt = 1, .va = &va, .flags = AGX_BO_SHARED,
+      .prime_fd = ready_ro_fd,
+   };
+   struct agx_bo bo_shared_rw = {
+      .handle = 404, .refcnt = 1, .va = &va, .flags = AGX_BO_SHARED,
+      .prime_fd = ready_rw_fd,
+   };
+   struct agx_resource res_priv0 = {0}, res_priv1 = {0};
+   struct agx_resource res_ro = {0}, res_rw = {0};
+   res_priv0.base.b.screen = screen;
+   res_priv0.base.b.target = PIPE_BUFFER;
+   res_priv0.bo = &bo_priv0;
+   res_priv1.base.b.screen = screen;
+   res_priv1.base.b.target = PIPE_BUFFER;
+   res_priv1.bo = &bo_priv1;
+   res_ro.base.b.screen = screen;
+   res_ro.base.b.target = PIPE_BUFFER;
+   res_ro.bo = &bo_shared_ro;
+   res_rw.base.b.screen = screen;
+   res_rw.base.b.target = PIPE_BUFFER;
+   res_rw.bo = &bo_shared_rw;
+
+   struct drm_asahi_cmd_render r = {0};
+   struct drm_asahi_cmd_compute c = {0};
+
+   /* 1. Private -> ready shared (cleanly signaled sync_file): coalesces into
+    * one ioctl with zero redundant in_syncs, preserving RAW barrier and stage
+    * prefixes, while immediately closing the group and exporting the release
+    * fence to the shared BO. */
+   shared_fd = ready_rw_fd;
+   shared_ro_fd = ready_ro_fd;
+   shared_sync_info_mock = true;
+   shared_sync_info_status = 1;
+   coalesced_calls = 0;
+   shared_export_count = shared_import_count = 0;
+   shared_export_flags = shared_import_flags = 0;
+   last_exported_syncobj = 0;
+   released = false;
+
+   struct agx_batch *b0 = agx_get_batch(ctx);
+   b0->initialized = true;
+   agx_batch_writes(b0, &res_priv0, 0);
+   agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+   CHECK(coalesced_calls == 0 && agx_batch_is_queued(b0));
+
+   struct agx_batch *b1 = agx_get_batch(ctx);
+   b1->initialized = true;
+   uint32_t b1_syncobj = b1->syncobj;
+   agx_batch_reads_stage(b1, &res_priv0, MESA_SHADER_FRAGMENT);
+   agx_batch_writes(b1, &res_rw, 0);
+   agx_batch_queue_or_submit(ctx, b1, NULL, &r);
+   CHECK(coalesced_calls == 1 && !ctx->pending.batches.size);
+   CHECK(coalesced_log[0].renders == 2 && coalesced_log[0].in_sync_count == 0);
+   CHECK(coalesced_log[0].render_vdm_barriers[1] == 1);
+   if (stage_pfx) {
+      CHECK(coalesced_log[0].render_flags[1] & DRM_ASAHI_RENDER_STAGE_PREFIXES);
+      CHECK(coalesced_log[0].ta_vdm[1] == DRM_ASAHI_BARRIER_NONE);
+   }
+   CHECK(released && shared_export_count == 1 && shared_import_count == 1);
+   CHECK(last_exported_syncobj == b1_syncobj);
+   CHECK(shared_export_flags == DMA_BUF_SYNC_RW);
+   CHECK(shared_import_flags == DMA_BUF_SYNC_WRITE);
+   agx_sync_all(ctx, "shared coalesce 1");
+
+   /* 2. Compositor pattern: shared RO -> private -> shared RO + shared RW.
+    * The first standalone shared RO pass submits immediately (releasing the
+    * client buffer right away with 0 poll() calls), while the subsequent
+    * private pass coalesces into the final shared RO + shared RW composite
+    * pass and flushes immediately. */
+   coalesced_calls = 0;
+   poll_calls = 0;
+   shared_export_count = shared_import_count = 0;
+   shared_ro_export_count = shared_ro_import_count = 0;
+   shared_export_flags = shared_import_flags = 0;
+   shared_ro_export_flags = shared_ro_import_flags = 0;
+   released = false;
+
+   b0 = agx_get_batch(ctx);
+   b0->initialized = true;
+   agx_batch_reads(b0, &res_ro);
+   agx_batch_writes(b0, &res_priv0, 0);
+   agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+   CHECK(coalesced_calls == 1 && !ctx->pending.batches.size && poll_calls == 0);
+   CHECK(coalesced_log[0].renders == 1 && coalesced_log[0].in_sync_count == 0);
+   CHECK(shared_ro_export_count == 1 && shared_ro_import_count == 1);
+
+   b1 = agx_get_batch(ctx);
+   b1->initialized = true;
+   agx_batch_reads(b1, &res_priv0);
+   agx_batch_writes(b1, &res_priv1, 0);
+   agx_batch_queue_or_submit(ctx, b1, NULL, &r);
+   CHECK(coalesced_calls == 1 && agx_batch_is_queued(b1));
+
+   struct agx_batch *b2 = agx_get_batch(ctx);
+   b2->initialized = true;
+   agx_batch_reads(b2, &res_ro);
+   agx_batch_reads(b2, &res_priv1);
+   agx_batch_writes(b2, &res_rw, 0);
+   agx_batch_queue_or_submit(ctx, b2, NULL, &r);
+   CHECK(coalesced_calls == 2 && !ctx->pending.batches.size);
+   CHECK(coalesced_log[1].renders == 2 && coalesced_log[1].in_sync_count == 0);
+   CHECK(coalesced_log[1].render_vdm_barriers[1] == 1);
+   CHECK(shared_ro_export_count == 2 && shared_ro_import_count == 2);
+   CHECK(shared_ro_export_flags == DMA_BUF_SYNC_READ);
+   CHECK(shared_ro_import_flags == DMA_BUF_SYNC_READ);
+   CHECK(released && shared_export_count == 1 && shared_import_count == 1);
+   CHECK(shared_export_flags == DMA_BUF_SYNC_RW);
+   CHECK(shared_import_flags == DMA_BUF_SYNC_WRITE);
+   agx_sync_all(ctx, "shared coalesce 2");
+
+   /* 2b. Contrasting release-fence latency checks: a shared-BO write or read
+    * (whether 1st in a group or after queued private passes) MUST close its
+    * submission immediately so trailing private passes never join it and delay
+    * the shared BO's dma-buf release fence. */
+   for (unsigned variant = 0; variant < 4; ++variant) {
+      const bool leading_priv = variant >= 2;
+      const bool is_write = (variant & 1) == 0;
+      coalesced_calls = 0;
+      poll_calls = 0;
+      shared_export_count = shared_import_count = 0;
+      shared_ro_export_count = shared_ro_import_count = 0;
+      last_exported_syncobj = 0;
+
+      if (leading_priv) {
+         for (unsigned p = 0; p < 2; ++p) {
+            struct agx_batch *bp = agx_get_batch(ctx);
+            bp->initialized = true;
+            agx_batch_writes(bp, &res_priv0, 0);
+            agx_batch_queue_or_submit(ctx, bp, NULL, &r);
+         }
+         CHECK(coalesced_calls == 0 && poll_calls == 0);
+      }
+
+      struct agx_batch *bs = agx_get_batch(ctx);
+      bs->initialized = true;
+      uint32_t shared_syncobj = bs->syncobj;
+      if (is_write)
+         agx_batch_writes(bs, &res_rw, 0);
+      else
+         agx_batch_reads(bs, &res_ro);
+      agx_batch_queue_or_submit(ctx, bs, NULL, &r);
+
+      /* Shared batch must have flushed immediately with its own syncobj. */
+      CHECK(coalesced_calls == 1 && !ctx->pending.batches.size);
+      CHECK(coalesced_log[0].renders == (leading_priv ? 3 : 1));
+      CHECK(coalesced_log[0].in_sync_count == 0);
+      CHECK(poll_calls == (leading_priv ? 1 : 0));
+      CHECK(last_exported_syncobj == shared_syncobj);
+      if (is_write)
+         CHECK(shared_import_count == 1 && shared_ro_import_count == 0);
+      else
+         CHECK(shared_ro_import_count == 1 && shared_import_count == 0);
+
+      /* 6 trailing private passes queue separately and submit in submit #2
+       * without re-importing or delaying the shared BO's release fence. */
+      for (unsigned p = 0; p < 6; ++p) {
+         struct agx_batch *bt = agx_get_batch(ctx);
+         bt->initialized = true;
+         agx_batch_writes(bt, &res_priv1, 0);
+         agx_batch_queue_or_submit(ctx, bt, NULL, &r);
+      }
+      CHECK(coalesced_calls == 1);
+      agx_submit_pending(ctx);
+      CHECK(coalesced_calls == 2 && coalesced_log[1].renders == 6);
+      CHECK(coalesced_log[1].in_sync_count == 0);
+      CHECK(last_exported_syncobj == shared_syncobj);
+      if (is_write)
+         CHECK(shared_import_count == 1 && shared_ro_import_count == 0);
+      else
+         CHECK(shared_ro_import_count == 1 && shared_import_count == 0);
+      agx_sync_all(ctx, "shared coalesce 2b");
+   }
+
+   /* 2c. Direct-path agx_batch_submit() with agx_collect_shared_bo_in_sync():
+    * a cleanly signaled shared BO drops the redundant input syncobj on both
+    * render and storage-only compute submits, while unsignaled (0) and errored
+    * (-ECANCELED) fences stay as explicit binary input syncs. */
+   {
+      shared_sync_info_status = 1;
+      coalesced_calls = 0;
+      shared_export_count = shared_import_count = 0;
+      released = false;
+      struct agx_batch *bd = agx_get_batch(ctx);
+      bd->initialized = true;
+      agx_batch_writes(bd, &res_rw, 0);
+      agx_batch_submit(ctx, bd, NULL, &r);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1);
+      CHECK(coalesced_log[0].in_sync_count == 0);
+      CHECK(released && shared_export_count == 1 && shared_import_count == 1);
+      agx_sync_all(ctx, "shared direct render clean");
+
+      coalesced_calls = 0;
+      shared_export_count = shared_import_count = 0;
+      released = false;
+      bd = agx_get_compute_batch(ctx);
+      bd->initialized = true;
+      agx_batch_writes(bd, &res_rw, 0);
+      agx_batch_submit(ctx, bd, &c, NULL);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].computes == 1);
+      CHECK(coalesced_log[0].in_sync_count == 0);
+      CHECK(released && shared_export_count == 1 && shared_import_count == 1);
+      agx_sync_all(ctx, "shared direct compute clean");
+
+      const int direct_keep_statuses[] = {0, -ECANCELED};
+      for (unsigned s = 0; s < ARRAY_SIZE(direct_keep_statuses); ++s) {
+         shared_sync_info_status = direct_keep_statuses[s];
+         coalesced_calls = 0;
+         bd = agx_get_batch(ctx);
+         bd->initialized = true;
+         agx_batch_writes(bd, &res_rw, 0);
+         agx_batch_submit(ctx, bd, NULL, &r);
+         CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1);
+         CHECK(coalesced_log[0].in_binary_sync_count == 1);
+         agx_sync_all(ctx, "shared direct keep");
+      }
+      shared_sync_info_status = 1;
+   }
+
+   /* 3. Multi-pass offscreen render+compute (6 passes) + ready clean shared
+    * swapchain pass: coalesces all 7 into 1 ioctl and flushes immediately on
+    * the shared pass while preserving exact intra-submission BARRIER_NONE and
+    * STAGE_PREFIXES on the offscreen passes. */
+   coalesced_calls = 0;
+   b0 = agx_get_batch(ctx);
+   b0->initialized = true;
+   agx_batch_writes(b0, &res_priv0, 0);
+   agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+   b0 = agx_get_batch(ctx);
+   agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+   b0 = agx_get_compute_batch(ctx);
+   b0->initialized = true;
+   agx_batch_writes(b0, &res_priv1, 0);
+   agx_batch_queue_or_submit(ctx, b0, &c, NULL);
+   b0 = agx_get_compute_batch(ctx);
+   agx_batch_reads(b0, &res_priv0);
+   agx_batch_queue_or_submit(ctx, b0, &c, NULL);
+   b0 = agx_get_batch(ctx);
+   b0->initialized = true;
+   agx_batch_writes(b0, &res_priv0, 0);
+   agx_batch_reads(b0, &res_priv1);
+   agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+   b0 = agx_get_compute_batch(ctx);
+   b0->initialized = true;
+   agx_batch_writes(b0, &res_priv1, 0);
+   agx_batch_queue_or_submit(ctx, b0, &c, NULL);
+   CHECK(coalesced_calls == 0);
+   b0 = agx_get_batch(ctx);
+   b0->initialized = true;
+   agx_batch_writes(b0, &res_rw, 0);
+   agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+   CHECK(coalesced_calls == 1 && !ctx->pending.batches.size &&
+         !coalesced_log[0].in_sync_count);
+   CHECK(coalesced_log[0].renders == 4 && coalesced_log[0].computes == 3);
+   if (agx3) {
+      CHECK(coalesced_log[0].compute_vdm_barriers[0] == none &&
+            coalesced_log[0].compute_cdm_barriers[0] == none);
+      CHECK(coalesced_log[0].compute_vdm_barriers[1] == 1 &&
+            coalesced_log[0].compute_cdm_barriers[1] == none);
+      CHECK(coalesced_log[0].render_vdm_barriers[2] == 1 &&
+            coalesced_log[0].render_cdm_barriers[2] == 2);
+      CHECK(coalesced_log[0].compute_vdm_barriers[2] == 3 &&
+            coalesced_log[0].compute_cdm_barriers[2] == 1);
+      CHECK(coalesced_log[0].render_vdm_barriers[3] == none &&
+            coalesced_log[0].render_cdm_barriers[3] == none);
+   }
+   if (stage_pfx) {
+      CHECK(coalesced_log[0].render_flags[2] & DRM_ASAHI_RENDER_STAGE_PREFIXES);
+      CHECK(coalesced_log[0].ta_vdm[2] == none &&
+            coalesced_log[0].ta_cdm[2] == none);
+   }
+   agx_sync_all(ctx, "shared coalesce 3");
+
+   /* 4. Contrasting worst-case: unsignaled foreign producer fence (POLLIN==0)
+    * must NOT delay an already-queued private batch. Once signaled, the next
+    * private + shared pair coalesces into 1 ioctl. */
+   bo_shared_ro.prime_fd = unsignaled_pipe[0];
+   shared_ro_fd = unsignaled_pipe[0];
+   shared_sync_info_status = 0;
+   coalesced_calls = 0;
+   shared_ro_export_flags = shared_ro_import_flags = 0;
+
+   b0 = agx_get_batch(ctx);
+   b0->initialized = true;
+   agx_batch_writes(b0, &res_priv0, 0);
+   agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+   CHECK(coalesced_calls == 0);
+
+   b1 = agx_get_batch(ctx);
+   b1->initialized = true;
+   agx_batch_reads(b1, &res_ro);
+   agx_batch_queue_or_submit(ctx, b1, NULL, &r);
+   /* Private b0 flushed first without in_sync; waiting b1 submitted alone. */
+   CHECK(coalesced_calls == 2);
+   CHECK(coalesced_log[0].renders == 1 && coalesced_log[0].in_sync_count == 0);
+   CHECK(coalesced_log[1].renders == 1 &&
+         coalesced_log[1].in_binary_sync_count == 1);
+   CHECK(shared_ro_export_flags == DMA_BUF_SYNC_READ);
+   CHECK(shared_ro_import_flags == DMA_BUF_SYNC_READ);
+   agx_sync_all(ctx, "shared coalesce 4a");
+
+   /* Signal the foreign producer fence -> POLLIN becomes ready -> coalesces. */
+   CHECK(write(unsignaled_pipe[1], "s", 1) == 1);
+   shared_sync_info_status = 1;
+   coalesced_calls = 0;
+   b0 = agx_get_batch(ctx);
+   b0->initialized = true;
+   agx_batch_writes(b0, &res_priv0, 0);
+   agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+   b1 = agx_get_batch(ctx);
+   b1->initialized = true;
+   agx_batch_reads(b1, &res_ro);
+   agx_batch_queue_or_submit(ctx, b1, NULL, &r);
+   CHECK(coalesced_calls == 1 && !ctx->pending.batches.size &&
+         coalesced_log[0].renders == 2 && coalesced_log[0].in_sync_count == 0);
+   agx_sync_all(ctx, "shared coalesce 4b");
+
+   /* 5. Contrasting worst-case: foreign reader active (POLLIN==1, POLLOUT==0).
+    * Shared READ coalesces with a queued private batch and flushes immediately,
+    * while shared WRITE drains the private batch first so it does not stall on
+    * foreign readers. */
+   bo_shared_rw.prime_fd = ro_ready_rw_busy_pipe[0];
+   shared_fd = ro_ready_rw_busy_pipe[0];
+   shared_sync_info_status = 1;
+   coalesced_calls = 0;
+
+   b0 = agx_get_batch(ctx);
+   b0->initialized = true;
+   agx_batch_writes(b0, &res_priv0, 0);
+   agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+   b1 = agx_get_batch(ctx);
+   b1->initialized = true;
+   agx_batch_reads(b1, &res_rw);
+   agx_batch_queue_or_submit(ctx, b1, NULL, &r);
+   CHECK(coalesced_calls == 1 && !ctx->pending.batches.size &&
+         coalesced_log[0].renders == 2);
+   agx_sync_all(ctx, "shared coalesce 5a");
+
+   shared_sync_info_status = 0;
+   coalesced_calls = 0;
+   shared_export_flags = shared_import_flags = 0;
+   b0 = agx_get_batch(ctx);
+   b0->initialized = true;
+   agx_batch_writes(b0, &res_priv0, 0);
+   agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+   b1 = agx_get_batch(ctx);
+   b1->initialized = true;
+   agx_batch_writes(b1, &res_rw, 0);
+   agx_batch_queue_or_submit(ctx, b1, NULL, &r);
+   CHECK(coalesced_calls == 2);
+   CHECK(coalesced_log[0].renders == 1 && coalesced_log[0].in_sync_count == 0);
+   CHECK(coalesced_log[1].renders == 1 &&
+         coalesced_log[1].in_binary_sync_count == 1);
+   CHECK(shared_export_flags == DMA_BUF_SYNC_RW);
+   CHECK(shared_import_flags == DMA_BUF_SYNC_WRITE);
+   agx_sync_all(ctx, "shared coalesce 5b");
+
+   /* Restore ready fds. */
+   bo_shared_ro.prime_fd = ready_ro_fd;
+   bo_shared_rw.prime_fd = ready_rw_fd;
+   shared_ro_fd = ready_ro_fd;
+   shared_fd = ready_rw_fd;
+
+   /* 6. Contrasting worst-case: signaled-with-error fence (status == -ECANCELED)
+    * and raced unsignaled fence (status == 0) must NEVER be dropped, and must
+    * trigger conservative barriers without stage prefixes. */
+   const int non_clean_statuses[] = {-ECANCELED, 0};
+   for (unsigned s = 0; s < ARRAY_SIZE(non_clean_statuses); ++s) {
+      shared_sync_info_status = non_clean_statuses[s];
+      coalesced_calls = 0;
+      b0 = agx_get_batch(ctx);
+      b0->initialized = true;
+      agx_batch_writes(b0, &res_priv0, 0);
+      agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+      b1 = agx_get_batch(ctx);
+      b1->initialized = true;
+      agx_batch_writes(b1, &res_rw, 0);
+      agx_batch_queue_or_submit(ctx, b1, NULL, &r);
+      CHECK(coalesced_calls == 1 && !ctx->pending.batches.size &&
+            coalesced_log[0].renders == 2);
+      CHECK(coalesced_log[0].in_binary_sync_count == 1);
+      CHECK(coalesced_log[0].render_vdm_barriers[1] == 1);
+      CHECK(!(coalesced_log[0].render_flags[1] &
+              DRM_ASAHI_RENDER_STAGE_PREFIXES));
+      agx_sync_all(ctx, "shared coalesce 6");
+   }
+
+   /* 7. WAR -> RAW -> WAW ordering across 3 private passes coalesced into a
+    * final shared write, plus 4 consecutive standalone shared passes flushing
+    * promptly with 0 poll() calls. */
+   shared_sync_info_status = 1;
+   coalesced_calls = 0;
+   shared_export_count = shared_import_count = 0;
+   shared_export_flags = shared_import_flags = 0;
+
+   b0 = agx_get_batch(ctx);
+   b0->initialized = true;
+   agx_batch_reads(b0, &res_priv0);
+   agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+   b1 = agx_get_batch(ctx);
+   b1->initialized = true;
+   agx_batch_writes(b1, &res_priv0, 0);
+   agx_batch_queue_or_submit(ctx, b1, NULL, &r);
+   b2 = agx_get_batch(ctx);
+   b2->initialized = true;
+   agx_batch_reads(b2, &res_priv0);
+   agx_batch_writes(b2, &res_priv1, 0);
+   agx_batch_queue_or_submit(ctx, b2, NULL, &r);
+   CHECK(coalesced_calls == 0);
+   struct agx_batch *b3 = agx_get_batch(ctx);
+   b3->initialized = true;
+   agx_batch_reads(b3, &res_priv1);
+   agx_batch_writes(b3, &res_rw, 0);
+   agx_batch_queue_or_submit(ctx, b3, NULL, &r);
+   CHECK(coalesced_calls == 1 && !ctx->pending.batches.size &&
+         coalesced_log[0].renders == 4);
+   CHECK(coalesced_log[0].in_sync_count == 0);
+   CHECK(coalesced_log[0].render_vdm_barriers[1] == 1);
+   CHECK(coalesced_log[0].render_vdm_barriers[2] == 2);
+   CHECK(coalesced_log[0].render_vdm_barriers[3] == 3);
+   CHECK(shared_export_count == 1 && shared_import_count == 1);
+   CHECK(shared_export_flags == DMA_BUF_SYNC_RW);
+   CHECK(shared_import_flags == DMA_BUF_SYNC_WRITE);
+   agx_sync_all(ctx, "shared coalesce 7");
+
+   /* 8. Contrasting 0 -> 1 -> 0 oscillation, repeated standalone shared
+    * passes, and pure-private zero-overhead check. */
+   coalesced_calls = 0;
+   shared_export_count = shared_import_count = 0;
+   for (unsigned i = 0; i < 8; ++i) {
+      b0 = agx_get_batch(ctx);
+      b0->initialized = true;
+      agx_batch_writes(b0, &res_priv0, 0);
+      agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+      CHECK(coalesced_calls == i && agx_batch_is_queued(b0));
+
+      b1 = agx_get_batch(ctx);
+      b1->initialized = true;
+      agx_batch_writes(b1, &res_rw, 0);
+      agx_batch_queue_or_submit(ctx, b1, NULL, &r);
+      CHECK(coalesced_calls == i + 1 && !ctx->pending.batches.size);
+      CHECK(coalesced_log[i].renders == 2 &&
+            coalesced_log[i].in_sync_count == 0);
+   }
+   CHECK(shared_export_count == 8 && shared_import_count == 8);
+   agx_sync_all(ctx, "shared coalesce 8a");
+
+   /* Alternating private -> unsignaled shared: private batches never inherit
+    * the foreign in_sync. */
+   int osc_pipe[2];
+   CHECK(pipe(osc_pipe) == 0);
+   bo_shared_rw.prime_fd = osc_pipe[0];
+   shared_fd = osc_pipe[0];
+   shared_sync_info_status = 0;
+   coalesced_calls = 0;
+   for (unsigned i = 0; i < 4; ++i) {
+      b0 = agx_get_batch(ctx);
+      b0->initialized = true;
+      agx_batch_writes(b0, &res_priv0, 0);
+      agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+
+      b1 = agx_get_batch(ctx);
+      b1->initialized = true;
+      agx_batch_writes(b1, &res_rw, 0);
+      agx_batch_queue_or_submit(ctx, b1, NULL, &r);
+   }
+   CHECK(coalesced_calls == 8);
+   for (unsigned i = 0; i < 4; ++i) {
+      CHECK(coalesced_log[2 * i].renders == 1 &&
+            coalesced_log[2 * i].in_sync_count == 0);
+      CHECK(coalesced_log[2 * i + 1].renders == 1 &&
+            coalesced_log[2 * i + 1].in_binary_sync_count == 1);
+   }
+   agx_sync_all(ctx, "shared coalesce 8b");
+   close(osc_pipe[0]);
+   close(osc_pipe[1]);
+
+   /* Repeated standalone ready shared batches submit directly with 0 poll()
+    * calls and 0 redundant input syncs. */
+   bo_shared_rw.prime_fd = ready_rw_fd;
+   shared_fd = ready_rw_fd;
+   shared_sync_info_status = 1;
+   poll_calls = 0;
+   shared_export_count = shared_import_count = 0;
+   for (unsigned i = 0; i < 16; ++i) {
+      coalesced_calls = 0;
+      b0 = agx_get_batch(ctx);
+      b0->initialized = true;
+      agx_batch_writes(b0, &res_rw, 0);
+      agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1 &&
+            coalesced_log[0].in_sync_count == 0);
+   }
+   CHECK(poll_calls == 0);
+   CHECK(shared_export_count == 16 && shared_import_count == 16);
+   agx_sync_all(ctx, "shared coalesce 8c");
+
+   /* Pure-private streak touches zero shared sync paths and zero poll(). */
+   coalesced_calls = 0;
+   poll_calls = 0;
+   shared_export_count = shared_import_count = 0;
+   shared_ro_export_count = shared_ro_import_count = 0;
+   for (unsigned i = 0; i < 48; ++i) {
+      b0 = agx_get_batch(ctx);
+      b0->initialized = true;
+      agx_batch_writes(b0, &res_priv0, 0);
+      agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+   }
+   agx_submit_pending(ctx);
+   CHECK(coalesced_calls == 2 && coalesced_log[0].renders == 24 &&
+         coalesced_log[1].renders == 24);
+   CHECK(poll_calls == 0);
+   CHECK(shared_export_count == 0 && shared_import_count == 0 &&
+         shared_ro_export_count == 0 && shared_ro_import_count == 0);
+   agx_sync_all(ctx, "shared coalesce 8d");
+
+   /* 9. Batched poll() crossing the 16-fd stack chunk (20 shared BOs). */
+   struct agx_bo extra_bos[20];
+   struct agx_resource extra_res[20];
+   memset(extra_bos, 0, sizeof(extra_bos));
+   memset(extra_res, 0, sizeof(extra_res));
+   shared_extra_fd_count = ARRAY_SIZE(extra_bos);
+   for (unsigned i = 0; i < ARRAY_SIZE(extra_bos); ++i) {
+      shared_extra_fds[i] = open("/dev/null", O_RDWR | O_CLOEXEC);
+      CHECK(shared_extra_fds[i] >= 0);
+      extra_bos[i] = (struct agx_bo){
+         .handle = 500 + i, .refcnt = 1, .va = &va, .flags = AGX_BO_SHARED,
+         .prime_fd = shared_extra_fds[i],
+      };
+      extra_res[i].base.b.screen = screen;
+      extra_res[i].base.b.target = PIPE_BUFFER;
+      extra_res[i].bo = &extra_bos[i];
+   }
+
+   /* 9a. All 20 shared BOs ready -> coalesces with prior private batch in
+    * 2 chunked poll() calls (16 + 4), with 0 poll() calls for the private pass. */
+   shared_sync_info_status = 1;
+   coalesced_calls = 0;
+   poll_calls = 0;
+   b0 = agx_get_batch(ctx);
+   b0->initialized = true;
+   agx_batch_writes(b0, &res_priv0, 0);
+   agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+   CHECK(poll_calls == 0);
+   b1 = agx_get_batch(ctx);
+   b1->initialized = true;
+   for (unsigned i = 0; i < ARRAY_SIZE(extra_res); ++i)
+      agx_batch_reads(b1, &extra_res[i]);
+   agx_batch_queue_or_submit(ctx, b1, NULL, &r);
+   CHECK(coalesced_calls == 1 && !ctx->pending.batches.size &&
+         coalesced_log[0].renders == 2 &&
+         coalesced_log[0].in_sync_count == 0 && poll_calls == 2);
+   agx_sync_all(ctx, "shared coalesce 9a");
+
+   /* 9b. Unsignaled shared BO at index 18 (second poll chunk) -> rejects
+    * coalescing and flushes prior private batch without stall. */
+   int chunk2_pipe[2];
+   CHECK(pipe(chunk2_pipe) == 0);
+   int saved_extra_18 = shared_extra_fds[18];
+   shared_extra_fds[18] = chunk2_pipe[0];
+   extra_bos[18].prime_fd = chunk2_pipe[0];
+   shared_sync_info_status = 0;
+   coalesced_calls = 0;
+   poll_calls = 0;
+   b0 = agx_get_batch(ctx);
+   b0->initialized = true;
+   agx_batch_writes(b0, &res_priv0, 0);
+   agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+   b1 = agx_get_batch(ctx);
+   b1->initialized = true;
+   for (unsigned i = 0; i < ARRAY_SIZE(extra_res); ++i)
+      agx_batch_reads(b1, &extra_res[i]);
+   agx_batch_queue_or_submit(ctx, b1, NULL, &r);
+   CHECK(coalesced_calls == 2 && poll_calls == 2);
+   CHECK(coalesced_log[0].renders == 1 && coalesced_log[0].in_sync_count == 0);
+   CHECK(coalesced_log[1].renders == 1 &&
+         coalesced_log[1].in_binary_sync_count >= 1);
+   agx_sync_all(ctx, "shared coalesce 9b");
+
+   shared_extra_fds[18] = saved_extra_18;
+   extra_bos[18].prime_fd = saved_extra_18;
+   close(chunk2_pipe[0]);
+   close(chunk2_pipe[1]);
+   for (unsigned i = 0; i < ARRAY_SIZE(extra_bos); ++i) {
+      close(shared_extra_fds[i]);
+      shared_extra_fds[i] = -1;
+   }
+   shared_extra_fd_count = 0;
+
+   /* 9c. Invalid prime_fd (< 0) on a shared BO must flush prior private batch
+    * instead of queueing (tested on an isolated context since direct submit
+    * intentionally fails on invalid prime_fd). */
+   {
+      struct pipe_context *bad_pctx = screen->context_create(screen, NULL, 0);
+      CHECK(bad_pctx);
+      struct agx_context *bad_ctx = agx_context(bad_pctx);
+      struct agx_bo bad_bo = {
+         .handle = 599, .refcnt = 1, .va = &va, .flags = AGX_BO_SHARED,
+         .prime_fd = -1,
+      };
+      struct agx_resource bad_res = {0};
+      bad_res.base.b.screen = screen;
+      bad_res.base.b.target = PIPE_BUFFER;
+      bad_res.bo = &bad_bo;
+
+      coalesced_calls = 0;
+      struct agx_batch *pb0 = agx_get_batch(bad_ctx);
+      pb0->initialized = true;
+      agx_batch_writes(pb0, &res_priv0, 0);
+      agx_batch_queue_or_submit(bad_ctx, pb0, NULL, &r);
+      CHECK(coalesced_calls == 0 && agx_batch_is_queued(pb0));
+
+      struct agx_batch *pb1 = agx_get_batch(bad_ctx);
+      pb1->initialized = true;
+      agx_batch_reads(pb1, &bad_res);
+      agx_batch_queue_or_submit(bad_ctx, pb1, NULL, &r);
+      /* Prior private batch flushed cleanly; invalid shared batch failed
+       * directly without entering ctx->pending.batches. */
+      CHECK(coalesced_calls == 1 && coalesced_log[0].renders == 1 &&
+            coalesced_log[0].in_sync_count == 0);
+      CHECK(bad_ctx->any_faults && !bad_ctx->pending.batches.size);
+      bad_pctx->destroy(bad_pctx);
+   }
+
+   /* 10. Virtio: guest poll() cannot observe host-side fences carried via
+    * virt.extres, so shared BOs (both write and read) must never coalesce with
+    * earlier private batches even when guest prime_fd polls ready. */
+   {
+      const bool saved_is_virtio = dev->is_virtio;
+      dev->is_virtio = true;
+      shared_sync_info_status = 1;
+
+      /* 10a. Private -> shared write on virtio: flushed separately. */
+      coalesced_calls = 0;
+      poll_calls = 0;
+      b0 = agx_get_batch(ctx);
+      b0->initialized = true;
+      agx_batch_writes(b0, &res_priv0, 0);
+      agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+      CHECK(coalesced_calls == 0 && agx_batch_is_queued(b0));
+
+      b1 = agx_get_batch(ctx);
+      b1->initialized = true;
+      agx_batch_writes(b1, &res_rw, 0);
+      agx_batch_queue_or_submit(ctx, b1, NULL, &r);
+      CHECK(coalesced_calls == 2 && poll_calls == 0);
+      CHECK(coalesced_log[0].renders == 1 &&
+            coalesced_log[0].virt_extres_count == 0);
+      CHECK(coalesced_log[1].renders == 1 &&
+            coalesced_log[1].virt_extres_count == 1);
+      agx_sync_all(ctx, "shared coalesce 10a");
+
+      /* 10b. Private -> shared read on virtio: also flushed separately. */
+      coalesced_calls = 0;
+      poll_calls = 0;
+      b0 = agx_get_batch(ctx);
+      b0->initialized = true;
+      agx_batch_writes(b0, &res_priv0, 0);
+      agx_batch_queue_or_submit(ctx, b0, NULL, &r);
+      CHECK(coalesced_calls == 0 && agx_batch_is_queued(b0));
+
+      b1 = agx_get_batch(ctx);
+      b1->initialized = true;
+      agx_batch_reads(b1, &res_ro);
+      agx_batch_queue_or_submit(ctx, b1, NULL, &r);
+      CHECK(coalesced_calls == 2 && poll_calls == 0);
+      CHECK(coalesced_log[0].renders == 1 &&
+            coalesced_log[0].virt_extres_count == 0);
+      CHECK(coalesced_log[1].renders == 1 &&
+            coalesced_log[1].virt_extres_count == 1);
+      agx_sync_all(ctx, "shared coalesce 10b");
+
+      dev->is_virtio = saved_is_virtio;
+   }
+
+   shared_sync_info_mock = false;
+   shared_sync_info_status = 0;
+   shared_fd = -1;
+   shared_ro_fd = -1;
+   close(ready_rw_fd);
+   close(ready_ro_fd);
+   close(unsignaled_pipe[0]);
+   close(unsignaled_pipe[1]);
+   close(ro_ready_rw_busy_pipe[0]);
+   close(ro_ready_rw_busy_pipe[1]);
+   dev->ops.submit = saved_submit;
+   dev->params.features = saved_features;
+   pctx->destroy(pctx);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -3406,6 +4483,10 @@ main(int argc, char **argv)
    }
    if (argc == 2 && !strcmp(argv[1], "g18-compute-resources")) {
       run_g18_compute_resources(screen);
+      goto done;
+   }
+   if (argc == 2 && !strcmp(argv[1], "g18-indirect-sync")) {
+      run_g18_indirect_sync(screen);
       goto done;
    }
    if (argc == 2 && !strcmp(argv[1], "zls-depth-only")) {
@@ -3513,17 +4594,33 @@ main(int argc, char **argv)
       CHECK(shared_import_flags == DMA_BUF_SYNC_WRITE);
       CHECK(agx_scr->submit_syncobjs.ready + agx_scr->submit_syncobjs.returned >= 2);
 
-      /* 2. Pending agx_submit_pending() coalesced path. */
+      /* 2. Pending agx_submit_pending() coalesced path: queue a private batch
+       * first so the subsequent shared batch coalesces into ctx->pending and
+       * immediately submits the 2-batch group via agx_submit_pending(). */
+      struct agx_bo bo_priv = {.handle = 303, .refcnt = 1, .va = &va};
+      struct agx_resource res_priv = {0};
+      res_priv.base.b.screen = screen;
+      res_priv.base.b.target = PIPE_BUFFER;
+      res_priv.bo = &bo_priv;
+
       coalesced_calls = 0;
       shared_export_flags = shared_import_flags = 0;
       shared_ro_export_flags = shared_ro_import_flags = 0;
       released = false;
       b = agx_get_batch(ctx);
       b->initialized = true;
+      agx_batch_writes(b, &res_priv, 0);
+      agx_batch_queue_or_submit(ctx, b, NULL, &r);
+      CHECK(coalesced_calls == 0 && agx_batch_is_queued(b));
+
+      b = agx_get_batch(ctx);
+      b->initialized = true;
       agx_batch_reads(b, &res_ro);
       agx_batch_writes(b, &res_rw, 0);
       agx_batch_queue_or_submit(ctx, b, NULL, &r);
-      CHECK(coalesced_calls == 1 && coalesced_log[0].in_binary_sync_count == 2);
+      CHECK(coalesced_calls == 1 && !ctx->pending.batches.size &&
+            coalesced_log[0].renders == 2 &&
+            coalesced_log[0].in_binary_sync_count == 2);
       CHECK(released);
       CHECK(shared_ro_export_flags == DMA_BUF_SYNC_READ);
       CHECK(shared_ro_import_flags == DMA_BUF_SYNC_READ);
@@ -3651,6 +4748,7 @@ main(int argc, char **argv)
       shared_ro_fd = -1;
       pctx->destroy(pctx);
    }
+   run_shared_coalesce_checks(screen);
 done:
    screen->destroy(screen);
    driDestroyOptionInfo(&info);

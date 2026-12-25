@@ -8,12 +8,15 @@
 #undef NDEBUG
 #include "hk_acceleration_structure.h"
 #include "hk_cmd_buffer.h"
+#include "hk_query_pool.h"
 #include "hk_device.h"
 #include "hk_buffer.h"
 #include "hk_entrypoints.h"
 #include "hk_physical_device.h"
 #include "hk_gen1_rt_indirect_contract.h"
+#include "aurora/lib/agx_device_aurora.h"
 #include "aurora/libagx/gen1_as.h"
+#include "aurora/libagx/query.h"
 #include "vk_acceleration_structure.h"
 #include "vk_alloc.h"
 #include "vk_instance.h"
@@ -29,6 +32,7 @@ static struct vk_instance instance;
 static bool fail_insert;
 static unsigned fail_page;
 static unsigned pages;
+static struct agx_aurora_v2_state aurora;
 
 struct agx_bo *__wrap_agx_bo_create(struct agx_device *, size_t, unsigned,
                                     enum agx_bo_flags, const char *);
@@ -41,6 +45,7 @@ __wrap_agx_bo_create(struct agx_device *d, size_t size, unsigned align,
    struct agx_bo *bo = calloc(1, sizeof(*bo));
    assert(bo);
    bo->size = size;
+   bo->flags = flags;
    bo->_map = calloc(1, size);
    bo->_map_size = size;
    assert(bo->_map);
@@ -49,7 +54,11 @@ __wrap_agx_bo_create(struct agx_device *d, size_t size, unsigned align,
 __typeof__(agx_bo_bind) __wrap_agx_bo_bind;
 int __wrap_agx_bo_bind(struct agx_device *d, struct agx_bo *b, uint64_t addr,
                       size_t size, uint64_t offset, uint32_t flags)
-{ return 0; }
+{
+   /* The CPU edits every page bound here while the GPU may read it. */
+   assert(!(flags & AGX_BIND_CACHED));
+   return 0;
+}
 static uint64_t next_va = 0x1000000000;
 struct agx_va *__wrap_agx_va_alloc(struct agx_device *, uint64_t, uint64_t,
                                    enum agx_va_flags, uint64_t);
@@ -204,6 +213,7 @@ static void windows(void)
    enum { COUNT = 300, PAGE = 16384 };
    const uint64_t buffer = 0x2000000000, first_window = next_va;
    VkAccelerationStructureKHR handles[COUNT];
+   dev.dev.aurora_v2 = &aurora;
    for (unsigned i = 0; i < COUNT; ++i) {
       const uint64_t offset = 256 + (uint64_t)i * 512;
       assert(create_at(&handles[i], buffer, offset) == VK_SUCCESS);
@@ -222,6 +232,10 @@ static void windows(void)
    }
    assert(util_dynarray_num_elements(&dev.gen1_as_windows,
                                      struct hk_gen1_as_window) == 2);
+   dev.dev.aurora_v2 = NULL;
+   assert(!agx_aurora_cache_mapping(dev.gen1_as_window_roots->flags));
+   util_dynarray_foreach(&dev.gen1_as_windows, struct hk_gen1_as_window, win)
+      assert(!agx_aurora_cache_mapping(win->trampolines->flags));
    /* An aligned structure is its own base; one below every window has none. */
    VkAccelerationStructureKHR aligned, below;
    assert(create_at(&aligned, buffer, 3 * PAGE) == VK_SUCCESS);
@@ -241,6 +255,274 @@ static void windows(void)
    assert(table_entry(id(handles[0])) % (256 * PAGE) == first_window % (256 * PAGE));
    destroy(handles[0]);
    printf("PASS: %u windowed structures over 2 windows, forwarding chain, reuse\n", COUNT);
+}
+/* The launches of a copy and of a property batch, and the record each ends
+ * in. */
+static struct {
+   enum libagx_program idx;
+   enum agx_barrier barrier;
+   bool xfer_global_store;
+   bool mem_flush_before;
+} launches[8];
+static unsigned launch_count, published_launches;
+static bool published_xfer_global_store;
+void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                                enum agx_barrier barrier,
+                                enum libagx_program idx, void *data,
+                                size_t data_size);
+void
+__wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
+                           enum agx_barrier barrier, enum libagx_program idx,
+                           void *data, size_t data_size)
+{
+   assert(launch_count < ARRAY_SIZE(launches));
+   launches[launch_count].idx = idx;
+   launches[launch_count].barrier = barrier;
+   launches[launch_count].xfer_global_store =
+      cmd->state.xfer_global_store_recording;
+   struct hk_cs *cs = cmd->current_cs.cs;
+   if (cs) {
+      /* Nothing before the first launch may run beside it on native AGX3. */
+      assert(launch_count || !agx_chip_native_agx3(dev.dev.chip) ||
+             cs->current == cs->strong_flush_end);
+      launches[launch_count].mem_flush_before =
+         cs->current == cs->memory_flush_end;
+      cs->current = (uint32_t *)cs->current + 1;
+      cs->weak_barrier_end = cs->current;
+      cs->overlap_precomp_end = cs->current;
+      cs->stats.cmds++;
+   }
+   launch_count++;
+}
+void __wrap_hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd,
+                                   struct hk_cs **target, uint64_t address,
+                                   uint64_t size, uint32_t value);
+void
+__wrap_hk_g17p_meta_fill_addr(struct hk_cmd_buffer *cmd, struct hk_cs **target,
+                              uint64_t address, uint64_t size, uint32_t value)
+{
+   /* Availability follows a strong flush behind every report. */
+   assert((*target)->current == (*target)->strong_flush_end);
+   published_launches = launch_count;
+   published_xfer_global_store = cmd->state.xfer_global_store_recording;
+}
+static void check_copy(VkAccelerationStructureKHR src,
+                       VkAccelerationStructureKHR dst, enum agx_barrier chain)
+{
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(cmd);
+   vk_object_base_init(&dev.vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   const VkCopyAccelerationStructureInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
+      .src = src, .dst = dst, .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR,
+   };
+   launch_count = 0;
+   dev.cover_physical_writes = false;
+   hk_CmdCopyAccelerationStructureKHR(hk_cmd_buffer_to_handle(cmd), &info);
+   assert(!vk_command_buffer_has_error(&cmd->vk));
+   /* The copy may write a buffer that a coverage proof reads. */
+   assert(dev.cover_physical_writes);
+   assert(launch_count == 3);
+   assert(launches[0].idx == LIBAGX_GEN1_AS_COPY && launches[0].barrier == chain);
+   assert(launches[1].idx == LIBAGX_GEN1_AS_REBASE && launches[1].barrier == chain);
+   /* Whatever uses the copy relies on the flush of its last launch. */
+   assert(launches[2].idx == LIBAGX_GEN1_AS_RESTORE_RECORDS &&
+          launches[2].barrier == AGX_BARRIER_ALL);
+   /* Without a rebase, that is the copy itself. */
+   const VkCopyAccelerationStructureInfoKHR same = {
+      .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR,
+      .src = src, .dst = src, .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR,
+   };
+   launch_count = 0;
+   hk_CmdCopyAccelerationStructureKHR(hk_cmd_buffer_to_handle(cmd), &same);
+   assert(!vk_command_buffer_has_error(&cmd->vk));
+   assert(launch_count == 1);
+   assert(launches[0].idx == LIBAGX_GEN1_AS_COPY &&
+          launches[0].barrier == AGX_BARRIER_ALL);
+   /* So may a deserialization. Its mode is wrong here, to record nothing. */
+   const VkCopyMemoryToAccelerationStructureInfoKHR load = {
+      .sType = VK_STRUCTURE_TYPE_COPY_MEMORY_TO_ACCELERATION_STRUCTURE_INFO_KHR,
+      .dst = dst, .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR,
+   };
+   dev.cover_physical_writes = false;
+   hk_CmdCopyMemoryToAccelerationStructureKHR(hk_cmd_buffer_to_handle(cmd),
+                                              &load);
+   assert(dev.cover_physical_writes);
+   assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
+   vk_object_base_finish(&cmd->vk.base);
+   free(cmd);
+}
+static void check_properties(const VkAccelerationStructureKHR *as, unsigned count)
+{
+   static uint32_t stream[0x1000];
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(cmd);
+   vk_object_base_init(&dev.vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   struct hk_cs cs = {
+      .cmd = cmd, .type = HK_CS_CDM, .start = stream, .current = stream,
+      .end = stream + ARRAY_SIZE(stream),
+   };
+   list_inithead(&cmd->control_streams);
+   cmd->current_cs.cs = &cs;
+   cs.sync.kind = hk_sync_general_cs_kind(cmd);
+   struct agx_va va = {.addr = 0x4000000000};
+   struct agx_bo bo = {.va = &va};
+   struct hk_query_pool pool = {.bo = &bo, .query_start = 64, .query_stride = 8};
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_QUERY_POOL);
+   pool.vk.query_type = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+   pool.vk.query_count = 4;
+   struct hk_as_pending_prop_write writes[4];
+   assert(count <= ARRAY_SIZE(writes));
+   for (unsigned i = 0; i < count; ++i) {
+      writes[i] = (struct hk_as_pending_prop_write){
+         .as = as[i], .query_type = pool.vk.query_type, .pool = &pool, .query = i,
+      };
+   }
+   launch_count = published_launches = 0;
+   published_xfer_global_store = false;
+   hk_cmd_write_as_properties_batch(cmd, writes, count);
+   assert(!vk_command_buffer_has_error(&cmd->vk));
+   assert(launch_count == count && published_launches == count);
+   assert(launches[0].mem_flush_before ==
+          (hk_va_tagged_caches(dev.dev.chip) && dev.may_alias_memory));
+   assert(published_xfer_global_store);
+   assert(!cmd->state.xfer_global_store_recording);
+   assert(!cmd->state.cs.cdm_stream_has_images);
+   for (unsigned i = 0; i < count; ++i) {
+      assert(launches[i].idx == LIBAGX_GEN1_AS_PROPERTY &&
+             launches[i].barrier == AGX_BARRIER_OVERLAP &&
+             launches[i].xfer_global_store);
+   }
+   vk_object_base_finish(&pool.vk.base);
+   vk_object_base_finish(&cmd->vk.base);
+   free(cmd);
+}
+static void check_qcopy_batch(void)
+{
+   static uint32_t stream[0x1000];
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   assert(cmd);
+   vk_object_base_init(&dev.vk, &cmd->vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   struct hk_cs cs = {
+      .cmd = cmd, .type = HK_CS_CDM, .start = stream, .current = stream,
+      .end = stream + ARRAY_SIZE(stream),
+   };
+   list_inithead(&cmd->control_streams);
+   cmd->current_cs.cs = &cs;
+   cs.sync.kind = HK_SYNC_ALL;
+
+   struct agx_va va0 = {.addr = 0x4100000000}, va1 = {.addr = 0x4200000000};
+   struct agx_bo bo0 = {.va = &va0}, bo1 = {.va = &va1};
+   struct hk_query_pool qp0 = {
+      .bo = &bo0, .query_start = 64, .query_stride = 8,
+   };
+   struct hk_query_pool qp1 = {
+      .bo = &bo1, .query_start = 64, .query_stride = 8,
+   };
+   vk_object_base_init(&dev.vk, &qp0.vk.base, VK_OBJECT_TYPE_QUERY_POOL);
+   vk_object_base_init(&dev.vk, &qp1.vk.base, VK_OBJECT_TYPE_QUERY_POOL);
+   qp0.vk.query_type = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+   qp0.vk.query_count = 8;
+   qp1.vk.query_type = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SIZE_KHR;
+   qp1.vk.query_count = 8;
+
+   struct hk_buffer dst = {0};
+   vk_object_base_init(&dev.vk, &dst.vk.base, VK_OBJECT_TYPE_BUFFER);
+   dst.vk.device_address = 0x4300000000ULL;
+   dst.vk.size = 0x1000ULL;
+
+   const struct hk_as_pending_qcopy qcopies[3] = {
+      {
+         .pool = &qp0, .first_query = 0, .query_count = 2,
+         .dst_buffer = &dst, .dst_offset = 0, .stride = 8,
+         .flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+         .dst_start = dst.vk.device_address,
+         .dst_end = dst.vk.device_address + 16,
+      },
+      {
+         .pool = &qp0, .first_query = 4, .query_count = 1,
+         .dst_buffer = &dst, .dst_offset = 64, .stride = 8,
+         .flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+         .dst_start = dst.vk.device_address + 64,
+         .dst_end = dst.vk.device_address + 72,
+      },
+      {
+         .pool = &qp1, .first_query = 1, .query_count = 3,
+         .dst_buffer = &dst, .dst_offset = 128, .stride = 8,
+         .flags = VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT,
+         .dst_start = dst.vk.device_address + 128,
+         .dst_end = dst.vk.device_address + 152,
+      },
+   };
+
+   launch_count = 0;
+   hk_cmd_copy_query_pool_results_batch(cmd, qcopies, ARRAY_SIZE(qcopies));
+   assert(!vk_command_buffer_has_error(&cmd->vk));
+   assert(launch_count == ARRAY_SIZE(qcopies));
+   assert(cs.stats.query_copy_dispatches == 3);
+   assert(cs.stats.query_copy_queries == 6);
+   assert(!cmd->state.xfer_global_store_recording);
+   assert(!cmd->state.cs.cdm_stream_has_images);
+   const unsigned layout = libagx_query_layout_variant(1, true, false, 0);
+   if (agx_chip_native_agx3(dev.dev.chip)) {
+      assert(cs.stats.flushes == 1);
+      assert(launches[0].mem_flush_before ==
+             (hk_va_tagged_caches(dev.dev.chip) && dev.may_alias_memory));
+      assert(cs.overlap_precomp_end == NULL);
+      assert(cs.compute_attachments.count == 3);
+      const unsigned expected_idx = LIBAGX_COPY_QUERY_G17P(layout);
+      for (unsigned i = 0; i < ARRAY_SIZE(qcopies); ++i) {
+         assert(launches[i].idx == expected_idx &&
+                launches[i].barrier == AGX_BARRIER_OVERLAP &&
+                launches[i].xfer_global_store);
+      }
+   } else {
+      const unsigned expected_idx = LIBAGX_COPY_QUERY(layout);
+      for (unsigned i = 0; i < ARRAY_SIZE(qcopies); ++i) {
+         assert(launches[i].idx == expected_idx &&
+                launches[i].barrier == AGX_BARRIER_ALL);
+      }
+   }
+
+   vk_object_base_finish(&dst.vk.base);
+   vk_object_base_finish(&qp1.vk.base);
+   vk_object_base_finish(&qp0.vk.base);
+   vk_object_base_finish(&cmd->vk.base);
+   free(cmd);
+}
+static void meta_launches(void)
+{
+   const enum agx_chip saved_chip = dev.dev.chip;
+   /* Structures with traversal bases of their own, which a copy rebases. */
+   VkAccelerationStructureKHR as[3];
+   for (unsigned i = 0; i < ARRAY_SIZE(as); ++i)
+      assert(create_at(&as[i], 0x2000000000, 256 + i * 512) == VK_SUCCESS);
+   dev.gen1_as_lock_ready = true;
+   const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P};
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+      dev.dev.chip = chips[i];
+      check_copy(as[0], as[1], AGX_BARRIER_NONE);
+      dev.perftest = HK_PERF_FULLCDMBARRIER;
+      check_copy(as[0], as[1], AGX_BARRIER_ALL);
+      dev.perftest = 0;
+      /* Memory with a second address needs the flushes where the caches are
+       * tagged by address. */
+      dev.may_alias_memory = true;
+      check_copy(as[0], as[1], hk_va_tagged_caches(chips[i]) ? AGX_BARRIER_ALL
+                                                             : AGX_BARRIER_NONE);
+      check_properties(as, ARRAY_SIZE(as));
+      check_qcopy_batch();
+      dev.may_alias_memory = false;
+      check_properties(as, ARRAY_SIZE(as));
+      check_qcopy_batch();
+   }
+   dev.dev.chip = AGX_CHIP_G17G;
+   check_qcopy_batch();
+   dev.dev.chip = saved_chip;
+   dev.gen1_as_lock_ready = false;
+   for (unsigned i = 0; i < ARRAY_SIZE(as); ++i)
+      destroy(as[i]);
+   printf("PASS: records between the launches of copies and property batches\n");
 }
 static void free_fake_bo(struct agx_bo *bo)
 {
@@ -397,6 +679,7 @@ int main(void)
       }
    }
    windows();
+   meta_launches();
    m5_capture_replay();
    util_dynarray_foreach(&dev.gen1_as_windows, struct hk_gen1_as_window, win) {
       free_fake_bo(win->trampolines);

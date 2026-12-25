@@ -189,8 +189,7 @@ TEST(M5ByteToFloat, RewritesKeepEveryValue)
  * bytes of the half signed and the low one unsigned, and bytes 0, 1 and 2 of
  * the word signed and 0 and 2 unsigned. */
 static unsigned
-compile_bytes(agx_isa_encoding encoding, agx_chip chip, bool emit_agx3d,
-              bool *ok)
+compile_bytes(agx_chip chip, bool *ok)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                   &agx_nir_options, "bytes");
@@ -215,9 +214,7 @@ compile_bytes(agx_isa_encoding encoding, agx_chip chip, bool emit_agx3d,
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
    agx_shader_key key = {};
-   key.dev.encoding = encoding;
-   key.dev.chip = chip;
-   key.dev.emit_agx3d = emit_agx3d;
+   agx_device_key_set_target(&key.dev, chip);
    key.no_preamble = true;
    key.reserved_preamble = 16;
    agx_preprocess_nir(b.shader);
@@ -232,19 +229,15 @@ compile_bytes(agx_isa_encoding encoding, agx_chip chip, bool emit_agx3d,
 TEST(M5ByteToFloat, CompilesOnEachTarget)
 {
    bool ok;
-   const unsigned m5 =
-      compile_bytes(AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false, &ok);
+   const unsigned m5 = compile_bytes(AGX_CHIP_G17C, &ok);
    EXPECT_TRUE(ok);
-   const unsigned g18 =
-      compile_bytes(AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true, &ok);
+   const unsigned g18 = compile_bytes(AGX_CHIP_G18G, &ok);
    EXPECT_TRUE(ok);
-   const unsigned g17p =
-      compile_bytes(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, &ok);
+   const unsigned g17p = compile_bytes(AGX_CHIP_G17P, &ok);
    EXPECT_TRUE(ok);
-   const unsigned g16g =
-      compile_bytes(AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false, &ok);
+   const unsigned g16g = compile_bytes(AGX_CHIP_G16G, &ok);
    EXPECT_TRUE(ok);
-   compile_bytes(AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false, &ok);
+   compile_bytes(AGX_CHIP_G13G, &ok);
    EXPECT_TRUE(ok);
    /* G18G now converts signed bytes natively via int2flt while keeping
     * bitfield_u2f for packed unsigned word extracts (matching AGX3B / G16G /
@@ -297,9 +290,7 @@ TEST(M5ByteToFloat, G18GNativeByteToFloatEmitInt2flt)
       b.shader->info.workgroup_size[2] = 1;
 
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.no_preamble = true;
       key.reserved_preamble = 16;
       agx_preprocess_nir(b.shader);
@@ -327,9 +318,7 @@ TEST(M5ByteToFloat, G18GNativeByteToFloatEmitInt2flt)
       b.shader->info.workgroup_size[2] = 1;
 
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       key.no_preamble = true;
       key.reserved_preamble = 16;
       agx_preprocess_nir(b.shader);
@@ -347,16 +336,7 @@ TEST(M5ByteToFloat, G18GNativeByteToFloatEmitInt2flt)
  * stores or uniforms. */
 TEST(M5ByteToFloat, AGX3NormfltBytePairsCompile)
 {
-   const struct {
-      agx_isa_encoding encoding;
-      agx_chip chip;
-      bool emit_agx3d;
-   } targets[] = {
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
-   };
-   for (auto t : targets) {
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17C, AGX_CHIP_G18G}) {
       for (bool fma_consumer : {false, true}) {
          nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                         &agx_nir_options,
@@ -386,15 +366,13 @@ TEST(M5ByteToFloat, AGX3NormfltBytePairsCompile)
          b.shader->info.workgroup_size[2] = 1;
 
          agx_shader_key key = {};
-         key.dev.encoding = t.encoding;
-         key.dev.chip = t.chip;
-         key.dev.emit_agx3d = t.emit_agx3d;
+         agx_device_key_set_target(&key.dev, chip);
          key.no_preamble = true;
          key.reserved_preamble = 16;
          agx_preprocess_nir(b.shader);
          agx_shader_part part = {};
          EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
-            << "chip=" << t.chip << " fma_consumer=" << fma_consumer;
+            << "chip=" << chip << " fma_consumer=" << fma_consumer;
          EXPECT_GT(part.info.stats.instrs, 0u);
          free(part.binary);
          ralloc_free(b.shader);
@@ -409,14 +387,12 @@ TEST(M5ByteToFloat, AGX3NormfltBytePairsCompile)
 TEST(M5ByteToFloat, AGX3NormfltBytePairsSelectPath)
 {
    const struct {
-      agx_isa_encoding encoding;
       agx_chip chip;
-      bool emit_agx3d;
       bool allow_f16;
    } targets[] = {
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, true},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false, true},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true,  false},
+      {AGX_CHIP_G17P, true},
+      {AGX_CHIP_G17C, true},
+      {AGX_CHIP_G18G, false},
    };
    for (auto t : targets) {
       for (bool fma_consumer : {false, true}) {
@@ -425,9 +401,7 @@ TEST(M5ByteToFloat, AGX3NormfltBytePairsSelectPath)
          void *mem = ralloc_context(NULL);
          agx_builder *b = agx_test_builder(mem);
          agx_shader_key key = {};
-         key.dev.encoding = t.encoding;
-         key.dev.chip = t.chip;
-         key.dev.emit_agx3d = t.emit_agx3d;
+         agx_device_key_set_target(&key.dev, t.chip);
          b->shader->key = &key;
 
          agx_index half = agx_preload(b, agx_register(0, AGX_SIZE_16));
@@ -498,23 +472,19 @@ TEST(M5ByteToFloat, AGX3NormfltHalfBitopAndDedupScale)
     * (the unpack emitted for packed r8_uint vector loads) across AGX3B and
     * AGX3C, and emit at most one 255.0h scale immediate per block. */
    const struct {
-      agx_isa_encoding encoding;
       agx_chip chip;
-      bool emit_agx3d;
       bool allow_f16;
    } targets[] = {
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, true},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false, true},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true,  false},
+      {AGX_CHIP_G17P, true},
+      {AGX_CHIP_G17C, true},
+      {AGX_CHIP_G18G, false},
    };
    for (auto t : targets) {
       SCOPED_TRACE(t.chip);
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
-      key.dev.encoding = t.encoding;
-      key.dev.chip = t.chip;
-      key.dev.emit_agx3d = t.emit_agx3d;
+      agx_device_key_set_target(&key.dev, t.chip);
       b->shader->key = &key;
 
       agx_index h0 = agx_preload(b, agx_register(0, AGX_SIZE_16));
@@ -683,15 +653,14 @@ TEST(M5ByteToFloat, AGX3BNormfltLoopKeepsScaleInGpr)
 TEST(M5ByteToFloat, MaterializeHaddMinifloatOnM5)
 {
    const struct {
-      agx_isa_encoding encoding;
       agx_chip chip;
       bool uniform_src;
       bool expect_imm_kept;
    } cases[] = {
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false, true},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, true, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, false, true},
+      {AGX_CHIP_G17P, false, false},
+      {AGX_CHIP_G17C, false, true},
+      {AGX_CHIP_G17C, true, false},
+      {AGX_CHIP_G18G, false, true},
    };
 
    for (auto c : cases) {
@@ -700,9 +669,7 @@ TEST(M5ByteToFloat, MaterializeHaddMinifloatOnM5)
       void *mem = ralloc_context(NULL);
       agx_builder *b = agx_test_builder(mem);
       agx_shader_key key = {};
-      key.dev.encoding = c.encoding;
-      key.dev.chip = c.chip;
-      key.dev.emit_agx3d = (c.chip == AGX_CHIP_G18G);
+      agx_device_key_set_target(&key.dev, c.chip);
       b->shader->key = &key;
       b->shader->out = rzalloc(mem, struct agx_shader_info);
 
@@ -868,18 +835,8 @@ TEST(M5ByteToFloat, NarrowDequantF16Chain)
 /* End-to-end AGX3C/G18G binary encoding check for HADD minifloat + HMUL chain. */
 TEST(M5ByteToFloat, EncodeNarrowDequantF16Chain)
 {
-   const struct {
-      agx_isa_encoding encoding;
-      agx_chip chip;
-      bool emit_agx3d;
-   } targets[] = {
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
-   };
-
-   for (auto t : targets) {
-      SCOPED_TRACE(t.chip);
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                      &agx_nir_options,
                                                      "dequant-q4-f16");
@@ -897,9 +854,7 @@ TEST(M5ByteToFloat, EncodeNarrowDequantF16Chain)
       b.shader->info.workgroup_size[2] = 1;
 
       agx_shader_key key = {};
-      key.dev.encoding = t.encoding;
-      key.dev.chip = t.chip;
-      key.dev.emit_agx3d = t.emit_agx3d;
+      agx_device_key_set_target(&key.dev, chip);
       key.no_preamble = true;
       key.reserved_preamble = 16;
       agx_preprocess_nir(b.shader);
@@ -918,19 +873,9 @@ TEST(M5ByteToFloat, EncodeNarrowDequantF16Chain)
  * shifts, and every target (AGX3B, G17C, G18G) must compile cleanly. */
 TEST(M5ByteToFloat, Unpack8WordToFloat)
 {
-   const struct {
-      agx_isa_encoding encoding;
-      agx_chip chip;
-      bool emit_agx3d;
-   } targets[] = {
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
-   };
-
-   for (auto t : targets) {
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17C, AGX_CHIP_G18G}) {
       for (bool is_signed_conv : {false, true}) {
-         SCOPED_TRACE(t.chip);
+         SCOPED_TRACE(chip);
          SCOPED_TRACE(is_signed_conv);
          nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                         &agx_nir_options,
@@ -962,9 +907,7 @@ TEST(M5ByteToFloat, Unpack8WordToFloat)
          b.shader->info.workgroup_size[2] = 1;
 
          agx_shader_key key = {};
-         key.dev.encoding = t.encoding;
-         key.dev.chip = t.chip;
-         key.dev.emit_agx3d = t.emit_agx3d;
+         agx_device_key_set_target(&key.dev, chip);
          key.no_preamble = true;
          key.reserved_preamble = 16;
          agx_preprocess_nir(b.shader);
@@ -983,7 +926,7 @@ TEST(M5ByteToFloat, Unpack8WordNoMaskOnM5)
     * 32-bit word through u2u8 + u2f32/i2f32 (the GLSL unpack8() lowering)
     * without 0xff masks or 32-bit shifts, matching the compact native
     * int2flt instruction count (<= 10 instructions for load + unpack + store). */
-   auto compile_for = [](agx_chip chip, bool emit_agx3d, bool is_signed_conv) {
+   auto compile_for = [](agx_chip chip, bool is_signed_conv) {
       nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
                                                      &agx_nir_options,
                                                      "unpack8-m5-count");
@@ -1004,9 +947,7 @@ TEST(M5ByteToFloat, Unpack8WordNoMaskOnM5)
       b.shader->info.workgroup_size[2] = 1;
 
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = chip;
-      key.dev.emit_agx3d = emit_agx3d;
+      agx_device_key_set_target(&key.dev, chip);
       key.no_preamble = true;
       key.reserved_preamble = 16;
       agx_preprocess_nir(b.shader);
@@ -1019,8 +960,8 @@ TEST(M5ByteToFloat, Unpack8WordNoMaskOnM5)
    };
 
    for (bool is_signed_conv : {false, true}) {
-      unsigned m5 = compile_for(AGX_CHIP_G17C, false, is_signed_conv);
-      unsigned g18 = compile_for(AGX_CHIP_G18G, true, is_signed_conv);
+      unsigned m5 = compile_for(AGX_CHIP_G17C, is_signed_conv);
+      unsigned g18 = compile_for(AGX_CHIP_G18G, is_signed_conv);
       EXPECT_LE(m5, 10u) << "is_signed_conv=" << is_signed_conv;
       EXPECT_LE(g18, m5) << "is_signed_conv=" << is_signed_conv;
    }

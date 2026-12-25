@@ -487,6 +487,13 @@ op("persp_mul_agx3", None, srcs = 2, imms = [IMM], is_float = True)
 # Projective RCP also carries the RHW coefficient; preserve it independently.
 op("persp_rcp_agx3", None, srcs = 1, imms = [IMM], is_float = True)
 
+# 1/w at the pixel centre: rhw_interp_agx3 followed by persp_rcp_agx3 of the
+# coefficient register `imm`. The packer refuses a program where anything but
+# that reciprocal reads the RHW, or reads it from another register, so register
+# allocation must not get between the two. The spiller emits them as one
+# instruction, and agx_ra() expands it once the destination has its register.
+op("center_rcp_w_agx3", None, srcs = 0, imms = [IMM], is_float = True)
+
 
 # Sources are the coeffient register for the varying, the coefficient register
 # for W, and the sample index (if applicable)

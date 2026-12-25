@@ -306,6 +306,25 @@ check_drirc_option(const char *app_name, bool expect_clamp)
    };
    hk_parse_dri_options(&instance.drirc, &params);
    CHECK(instance.drirc.misc.clamp_unorm16_unit_z_sqrt == expect_clamp);
+   /* The same application rule sets all of them. */
+   CHECK(instance.drirc.misc.identity_depth_bounds == expect_clamp);
+   CHECK(instance.drirc.misc.force_nan_preserve_min_max == expect_clamp);
+   CHECK(instance.drirc.performance.assume_lod_bias == expect_clamp);
+   driDestroyOptionCache(&instance.drirc.options);
+   driDestroyOptionInfo(&instance.drirc.available_options);
+}
+
+static void
+check_assume_options(const char *app_name, bool lod_bias, bool border)
+{
+   struct hk_instance instance = {0};
+   const driConfigFileParseParams params = {
+      .driverName = "hk",
+      .applicationName = app_name,
+   };
+   hk_parse_dri_options(&instance.drirc, &params);
+   CHECK(instance.drirc.performance.assume_lod_bias == lod_bias);
+   CHECK(instance.drirc.performance.assume_border_emulation == border);
    driDestroyOptionCache(&instance.drirc.options);
    driDestroyOptionInfo(&instance.drirc.available_options);
 }
@@ -326,6 +345,10 @@ main(void)
    check_drirc_option("DOOMTheDarkAges", true);
    check_drirc_option("other", false);
    check_drirc_option(NULL, false);
+
+   check_assume_options("yuzu Emulator", true, true);
+   check_assume_options("DOOMTheDarkAges", true, false);
+   check_assume_options("other", false, false);
 
    printf("hk_clamp_unorm16_unit_z: OK\n");
    return 0;

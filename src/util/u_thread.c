@@ -73,6 +73,7 @@ struct util_sched_attr {
 #define UTIL_SCHED_FLAG_KEEP_POLICY    0x08
 #define UTIL_SCHED_FLAG_KEEP_PARAMS    0x10
 #define UTIL_SCHED_FLAG_UTIL_CLAMP_MIN 0x20
+#define UTIL_SCHED_FLAG_UTIL_CLAMP_MAX 0x40
 
 /* Whether the calling thread is known to run without a seccomp filter.
  *
@@ -103,6 +104,44 @@ util_thread_has_no_seccomp(void)
    fclose(f);
    return none;
 }
+
+/* Read the calling thread's scheduler attributes, unless it runs under a
+ * seccomp filter.
+ */
+static bool
+util_thread_get_sched_attr(struct util_sched_attr *attr)
+{
+   /* Chromium's GPU process sends sched_getattr and sched_setattr to SIGSYS
+    * even for the calling thread, and a queue can create a thread after the
+    * sandbox is up.
+    */
+   if (!util_thread_has_no_seccomp())
+      return false;
+
+   memset(attr, 0, sizeof(*attr));
+   return syscall(SYS_sched_getattr, 0, attr, sizeof(*attr), 0) == 0;
+}
+
+/* Set the clamps selected by clamp_flags on the calling thread.
+ *
+ * attr comes from util_thread_get_sched_attr(): the policy and its parameters
+ * are kept (the ones just read, so that an RT or deadline thread passes the
+ * parameter checks too). With KEEP_POLICY the kernel also keeps the thread's
+ * reset-on-fork setting, so threads it creates later inherit what they did
+ * before.
+ */
+static bool
+util_thread_set_util_clamps(struct util_sched_attr *attr, uint64_t clamp_flags)
+{
+   attr->size = sizeof(*attr);
+   attr->sched_flags = (attr->sched_flags & UTIL_SCHED_FLAG_RESET_ON_FORK) |
+                       UTIL_SCHED_FLAG_KEEP_POLICY |
+                       UTIL_SCHED_FLAG_KEEP_PARAMS |
+                       clamp_flags;
+
+   /* Kernels without CONFIG_UCLAMP_TASK return EOPNOTSUPP. */
+   return syscall(SYS_sched_setattr, 0, attr, 0) == 0;
+}
 #endif
 
 bool
@@ -112,37 +151,43 @@ util_thread_raise_min_util_clamp(unsigned util_min)
       return true;
 
 #if DETECT_OS_LINUX && defined(SYS_sched_getattr) && defined(SYS_sched_setattr)
-   /* Chromium's GPU process sends sched_getattr and sched_setattr to SIGSYS
-    * even for the calling thread, and a queue can create a thread after the
-    * sandbox is up.
-    */
-   if (!util_thread_has_no_seccomp())
-      return false;
-
    struct util_sched_attr attr;
-   memset(&attr, 0, sizeof(attr));
-   if (syscall(SYS_sched_getattr, 0, &attr, sizeof(attr), 0) != 0)
+   if (!util_thread_get_sched_attr(&attr))
       return false;
 
    if (attr.sched_util_min >= util_min)
       return true;
 
-   /* Keep the policy and its parameters (the ones just read, so that an RT
-    * or deadline thread passes the parameter checks too) and only change the
-    * minimum clamp. With KEEP_POLICY the kernel also keeps the thread's
-    * reset-on-fork setting, so threads it creates later inherit what they
-    * did before. The kernel rejects a minimum above the thread's maximum
-    * clamp, which is then kept as well.
+   /* The kernel rejects a minimum above the thread's maximum clamp, which is
+    * then kept as well.
     */
-   attr.size = sizeof(attr);
-   attr.sched_flags = (attr.sched_flags & UTIL_SCHED_FLAG_RESET_ON_FORK) |
-                      UTIL_SCHED_FLAG_KEEP_POLICY |
-                      UTIL_SCHED_FLAG_KEEP_PARAMS |
-                      UTIL_SCHED_FLAG_UTIL_CLAMP_MIN;
    attr.sched_util_min = util_min;
+   return util_thread_set_util_clamps(&attr, UTIL_SCHED_FLAG_UTIL_CLAMP_MIN);
+#else
+   return false;
+#endif
+}
 
-   /* Kernels without CONFIG_UCLAMP_TASK return EOPNOTSUPP. */
-   return syscall(SYS_sched_setattr, 0, &attr, 0) == 0;
+bool
+util_thread_lower_max_util_clamp(unsigned util_max)
+{
+   if (!util_max)
+      return true;
+
+#if DETECT_OS_LINUX && defined(SYS_sched_getattr) && defined(SYS_sched_setattr)
+   struct util_sched_attr attr;
+   if (!util_thread_get_sched_attr(&attr))
+      return false;
+
+   /* Clear a minimum clamp inherited from the creating thread in the same
+    * call. The kernel rejects a maximum below it, and a minimum equal to the
+    * maximum would not fit a small CPU whose frequency is limited. Lowering
+    * either clamp needs no privilege.
+    */
+   attr.sched_util_max = MIN2(attr.sched_util_max, util_max);
+   attr.sched_util_min = 0;
+   return util_thread_set_util_clamps(&attr, UTIL_SCHED_FLAG_UTIL_CLAMP_MIN |
+                                             UTIL_SCHED_FLAG_UTIL_CLAMP_MAX);
 #else
    return false;
 #endif

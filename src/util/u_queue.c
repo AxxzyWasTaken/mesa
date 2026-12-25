@@ -270,22 +270,38 @@ util_queue_thread_func(void *input)
 
       /* The nice() function can only set a maximum of 19. */
       setpriority(PRIO_PROCESS, syscall(SYS_gettid), 19);
+
+      /* The nice value sets the thread's share of a CPU, not which CPU
+       * energy-aware scheduling picks: a busy worker does not fit a small CPU
+       * and is moved to a big one, where it competes with the application's
+       * threads. The scheduler lets a thread fit every CPU whose capacity is
+       * at least the thread's maximum clamp, however busy the thread is, so
+       * clamp it to the smallest CPU's capacity. A lower clamp would only slow
+       * the small CPUs down.
+       *
+       * The clamp also limits the CPU frequency, so min_cpu_capacity is zero
+       * (no clamp) when all CPUs have the same capacity.
+       */
+      util_thread_lower_max_util_clamp(util_get_cpu_caps()->min_cpu_capacity);
    }
 
 #endif
 
    /* Ask the scheduler to keep this thread on the big CPUs: a minimum
-    * utilisation clamp of the big CPU capacity makes the small CPUs a misfit
-    * for it. Energy-aware scheduling places a task on the smallest CPU its
-    * utilisation fits, and a driver thread that the application thread waits
-    * on can fit a small CPU exactly because it waits for the application
-    * thread part of the time, and then the application thread waits for the
-    * small CPU. Unlike an affinity mask it is a hint: the load balancer still
-    * moves the thread when the big CPUs are busy, and the clamp only raises
-    * the CPU frequency while the thread is runnable.
+    * utilisation clamp just above the largest small-CPU capacity makes the
+    * small CPUs a misfit for it. Energy-aware scheduling places a task on
+    * the smallest CPU its utilisation fits, and a driver thread that the
+    * application thread waits on can fit a small CPU exactly because it
+    * waits for the application thread part of the time, and then the
+    * application thread waits for the small CPU. Unlike an affinity mask it
+    * is a hint: the load balancer still moves the thread when the big CPUs
+    * are busy, and the clamp only raises the CPU frequency while the thread
+    * is runnable.
     */
-   if (queue->flags & UTIL_QUEUE_INIT_PREFER_BIG_CPUS)
+   if (queue->flags & UTIL_QUEUE_INIT_PREFER_BIG_CPUS_HIGH_FLOOR)
       util_thread_raise_min_util_clamp(util_get_cpu_caps()->big_cpu_capacity);
+   else if (queue->flags & UTIL_QUEUE_INIT_PREFER_BIG_CPUS)
+      util_thread_raise_min_util_clamp(util_get_cpu_caps()->big_cpu_min_clamp);
 
    if (strlen(queue->name) > 0) {
       char name[16];

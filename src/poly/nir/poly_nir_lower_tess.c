@@ -99,10 +99,20 @@ lower_tes_load(nir_builder *b, nir_intrinsic_instr *intr)
 static nir_def *
 tcs_load_input(nir_builder *b, nir_intrinsic_instr *intr)
 {
-   nir_def *base = nir_imul(
-      b, tcs_unrolled_id(b),
+   nir_def *wg_id = nir_load_workgroup_id(b);
+
+   /* The vertex shader stores every vertex of an instance, also those at the
+    * end that do not fill a patch (poly_nir_lower_vs_before_gs()). The next
+    * instance starts after them.
+    */
+   nir_def *instance_base =
+      nir_imul(b, nir_channel(b, wg_id, 1),
+               poly_input_vertices(b, nir_load_vertex_param_buffer_poly(b)));
+   nir_def *patch_base = nir_imul(
+      b, nir_channel(b, wg_id, 0),
       poly_tcs_patch_vertices_in(b, nir_load_tess_param_buffer_poly(b)));
-   nir_def *vertex = nir_iadd(b, base, intr->src[0].ssa);
+   nir_def *vertex = nir_iadd(b, nir_iadd(b, instance_base, patch_base),
+                              intr->src[0].ssa);
 
    return poly_load_per_vertex_input(b, intr, vertex);
 }
@@ -322,24 +332,42 @@ lower_tes_indexing(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* Write the index of the patch with each vertex, unless the shader does so
+ * already. That is what gl_PrimitiveID is after tessellation, in a geometry
+ * shader (gs_api_primitive_id()) and in a fragment shader. The tessellated
+ * primitives are all that the hardware can count.
+ */
+bool
+poly_nir_write_tes_patch_id(nir_shader *tes)
+{
+   /* Aurora marks it as a vertex shader before it lowers it. */
+   assert(tes->info.stage == MESA_SHADER_TESS_EVAL ||
+          (tes->info.stage == MESA_SHADER_VERTEX && tes->info.vs.tes_poly));
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(tes);
+   if (tes->info.outputs_written & VARYING_BIT_PRIMITIVE_ID)
+      return nir_no_progress(impl);
+
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+   nir_store_output(&b, nir_load_primitive_id(&b), nir_imm_int(&b, 0),
+                    .write_mask = 1, .src_type = nir_type_uint32,
+                    .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
+                    .io_semantics.num_slots = 1);
+   tes->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
+   BITSET_SET(tes->info.system_values_read, SYSTEM_VALUE_PRIMITIVE_ID);
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 bool
 poly_nir_lower_tes(nir_shader *tes, bool to_hw_vs)
 {
    nir_lower_tess_coord_z(
       tes, tes->info.tess._primitive_mode == TESS_PRIMITIVE_TRIANGLES);
 
-   /* A geometry shader after tessellation reads the patch's primitive ID, not
-    * the index of the tessellated primitive. Hand it the patch ID with each
-    * vertex; see gs_api_primitive_id(). */
-   if (!to_hw_vs) {
-      nir_function_impl *impl = nir_shader_get_entrypoint(tes);
-      nir_builder b = nir_builder_at(nir_after_impl(impl));
-      nir_store_output(&b, nir_load_primitive_id(&b), nir_imm_int(&b, 0),
-                       .write_mask = 1, .src_type = nir_type_uint32,
-                       .io_semantics.location = VARYING_SLOT_PRIMITIVE_ID,
-                       .io_semantics.num_slots = 1);
-      tes->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
-   }
+   /* A geometry shader can always ask for it. For a hardware vertex shader the
+    * driver decides, as it takes a word of every vertex. */
+   if (!to_hw_vs)
+      poly_nir_write_tes_patch_id(tes);
 
    nir_shader_intrinsics_pass(tes, lower_tes, nir_metadata_control_flow, NULL);
 

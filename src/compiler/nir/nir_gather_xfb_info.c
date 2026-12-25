@@ -261,6 +261,20 @@ nir_gather_xfb_info_with_varyings(nir_shader *shader,
       }
    }
 
+   /* An output can have a buffer but no offset, and is then not captured. If
+    * none is, the shader has no transform feedback.
+    */
+   if (xfb->output_count == 0) {
+      ralloc_free(xfb);
+      ralloc_free(shader->xfb_info);
+      shader->xfb_info = NULL;
+      if (varyings_info_out != NULL) {
+         ralloc_free(varyings_info);
+         *varyings_info_out = NULL;
+      }
+      return;
+   }
+
    /* Everything is easier in the state setup code if outputs and varyings are
     * sorted in order of output offset (and buffer for varyings).
     */

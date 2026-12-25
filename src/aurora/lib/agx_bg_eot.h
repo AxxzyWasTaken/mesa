@@ -69,8 +69,6 @@ struct agx_bg_eot_key {
    unsigned reserved_preamble;
    /* Replicate a single-sample WSI colour into every multisample tile lane. */
    bool single_sample_reload;
-   /* Partial direct resolve: retain destination pixels outside its area. */
-   bool preserve_resolve_outside;
    /* Store the multisample tile unresolved into a multisample target rather
     * than resolving it through a single-sample one. Only meaningful when
     * tib.nr_samples > 1; the caller decides, because storeOp = STORE is the
@@ -83,6 +81,9 @@ struct agx_bg_eot_key {
     * Kept separate from the G17P store_and_resolve path above; the two
     * selectors drive different EOT programs. */
    bool m5_store_and_resolve;
+   /* Store single-sample non-layered RT0 (at tilebuffer offset 0) to two
+    * independent PBE destinations (PBE0 and PBE1) in one end-of-tile pass. */
+   bool dual_store_rt0;
    /* The framebuffer is an AGX_G17P_MRT_MIXED layout. The tile layout keeps
     * only the targets this program touches, at their framebuffer offsets. */
    bool mixed_mrt;

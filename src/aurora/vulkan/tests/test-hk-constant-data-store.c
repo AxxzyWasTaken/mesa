@@ -5,6 +5,7 @@
  * OpSpecConstantDataKHR + OpCopyLogical + whole-array OpStore) and
  * multi-block backend compilation scaling on AGX2 (G13G) and AGX3 (G17P).
  */
+#include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "aurora/compiler/agx_compile.h"
@@ -535,9 +536,14 @@ test_spirv_options_gating(void)
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(chips); i++) {
+      struct hk_instance instance = {0};
       struct hk_physical_device pdev = {
+         .vk.instance = &instance.vk,
          .dev.chip = chips[i],
       };
+      instance.drirc.misc.force_nan_preserve_min_max = i & 1;
+      CHECK(hk_get_spirv_options(&pdev.vk, MESA_SHADER_COMPUTE, &rs)
+               .workarounds.force_nan_preserve_min_max == (i & 1));
       CHECK(hk_get_spirv_options(&pdev.vk, MESA_SHADER_COMPUTE, &rs)
                .large_constant_store_threshold_bytes == AGX_SCRATCH_ARRAY_THRESHOLD_B);
       CHECK(hk_get_spirv_options(&pdev.vk, MESA_SHADER_VERTEX, &rs)

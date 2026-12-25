@@ -207,8 +207,9 @@ setup_render_state(struct gl_context *ctx,
    cso_save_state(cso, CSO_BIT_STREAM_OUTPUTS);
 
 
-   /* rasterizer state: just scissor */
+   /* rasterizer state: just scissor and multisampling */
    st->bitmap.rasterizer.scissor = scissor_enabled;
+   st->bitmap.rasterizer.multisample = _mesa_is_multisample_enabled(ctx);
    cso_set_rasterizer(cso, &st->bitmap.rasterizer);
 
    /* fragment shader state: TEX lookup program */

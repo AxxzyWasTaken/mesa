@@ -113,6 +113,7 @@ main(void)
 
    ds_bounds = ds_ro;
    ds_bounds.depth.bounds_test.enable = true;
+   ds_bounds.depth.bounds_test.max = 0.5f;
 
    st_ro = st_wr;
    st_ro.ds = &ds_ro;

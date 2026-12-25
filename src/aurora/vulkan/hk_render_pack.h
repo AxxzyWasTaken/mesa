@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "aurora/lib/agx_chip.h"
+#include "util/bitscan.h"
 #include "util/u_dynarray.h"
 #include "vulkan/vulkan_core.h"
 #include "hk_pass_merge.h"
@@ -131,6 +132,44 @@ struct hk_render_pack_pass {
    bool layout_proof;
 };
 
+/* What a sequence of barriers orders. FRAGMENT -> COMPUTE and a later
+ * COMPUTE -> FRAGMENT order graphics work after graphics work, though neither
+ * does alone. Indexed by, and masks of, HK_SYNC_GFX, HK_SYNC_COMPUTE and
+ * HK_SYNC_XFER. */
+struct hk_render_pack_order {
+   /* The work that comes after each kind of work before the sequence. */
+   uint8_t to[3];
+   /* The kinds before the sequence that graphics work comes after beyond
+    * attachment operations (HK_M5_MERGE_DEP_ORDERED), and those it comes after
+    * at all, but for attachment stages (hk_m5_pass_merge_non_local_src()). */
+   uint8_t ordered, non_local_src;
+};
+
+/* The work that comes after work of the kinds `from`, itself included. */
+static inline uint8_t
+hk_render_pack_order_after(const struct hk_render_pack_order *o, uint8_t from)
+{
+   uint8_t after = from;
+   u_foreach_bit(k, from)
+      after |= o->to[k];
+   return after;
+}
+
+/* Appends the sequence `next` to `o`. */
+static inline void
+hk_render_pack_order_append(struct hk_render_pack_order *o,
+                            const struct hk_render_pack_order *next)
+{
+   for (unsigned k = 0; k < ARRAY_SIZE(o->to); ++k) {
+      const uint8_t via = BITFIELD_BIT(k) | o->to[k];
+      if (via & next->ordered)
+         o->ordered |= BITFIELD_BIT(k);
+      if (via & next->non_local_src)
+         o->non_local_src |= BITFIELD_BIT(k);
+      o->to[k] = hk_render_pack_order_after(next, via);
+   }
+}
+
 /* Per command buffer (hk_cmd_buffer::render_pack). */
 struct hk_render_pack_edges {
    /* Head, while recording: nothing but pipeline barriers since
@@ -167,11 +206,18 @@ struct hk_render_pack_edges {
    bool head_ended;
    /* The head render pass has a pre-graphics or leading compute CDM stream. */
    bool head_has_pregfx;
+   /* True only when the head pre-graphics stream is a pure buffer-only driver
+    * draw-prep stream (hk_render_pack_pre_is_g17p_storage_safe()), touching
+    * zero images or storage descriptors. */
+   bool head_pregfx_g17p_storage_safe;
+   /* The head render pass resumes a suspended one, and a barrier that ends a
+    * render came before its first draw (hk_split_pass_at_barrier()). */
+   bool head_split;
    const struct hk_cs *head_stream;
    uint32_t head_seq;
 
    /* Tail, while recording: the last render pass instance ended as a
-    * continuation candidate (hk_m5_pass_merge_candidate()) in tail_stream,
+    * continuation candidate (hk_m5_pass_merge_refusal()) in tail_stream,
     * which then ended at tail_current in the chunk ending at tail_end, and
     * nothing but pipeline barriers of class tail_dep followed, as of
     * tail_next_seq and sync epoch tail_epoch. */
@@ -182,6 +228,9 @@ struct hk_render_pack_edges {
    bool tail_att_available;
    bool tail_att_not_visible;
    uint8_t tail_dep;
+   /* The attachments that the passes in tail_stream cleared or drew, a mask of
+    * HK_RENDER_PACK_SLOTS. */
+   uint16_t tail_written_atts;
    uint32_t tail_epoch, tail_next_seq, tail_seq;
    VkPipelineStageFlags2 tail_att_local_avail_stages;
    const struct hk_cs *tail_stream;
@@ -190,6 +239,11 @@ struct hk_render_pack_edges {
    /* The last instance ended the only stream with nothing but those
     * barriers after it: tail_pass is how it ended. */
    bool tail;
+
+   /* What the barriers before the last instance in the head's stream order, and
+    * those after the first one in the tail's, also together with the barriers
+    * of other members of a run. */
+   struct hk_render_pack_order head_order, tail_order;
 
    /* Empty suspend/resume fixup command buffer: no control streams, barriers,
     * events, timestamps, or queries, holding only an empty RESUMING (closing)
@@ -316,6 +370,19 @@ hk_render_pack_reset(struct hk_render_pack_edges *e)
    hk_pass_merge_chain_reset(&e->tail_chain);
 }
 
+/* A render pass instance ended in the stream of the one before it
+ * (`continues`), which may be the command buffer's first (`head`), or in a
+ * stream of its own. */
+static inline void
+hk_render_pack_order_instance(struct hk_render_pack_edges *e, bool continues,
+                              bool head)
+{
+   if (!continues)
+      e->tail_order = (struct hk_render_pack_order){0};
+   else if (head)
+      hk_render_pack_order_append(&e->head_order, &e->tail_order);
+}
+
 static inline void
 hk_render_pack_head_chain_add(struct hk_render_pack_edges *e,
                               VkPipelineStageFlags2 src,
@@ -394,6 +461,12 @@ struct hk_render_pack_run_state {
    /* An ordered dependency in the run makes attachment writes visible to
     * later shaders (requires attachment-only layouts and non-aliasable images). */
    bool att_visible;
+   /* The work that comes after graphics work of the run (HK_SYNC_GFX,
+    * HK_SYNC_COMPUTE, HK_SYNC_XFER; struct hk_render_pack_order). */
+   uint8_t after;
+   /* A member resumed a suspended pass and had a barrier that ends a render
+    * before its first draw (hk_render_pack_edges::head_split). */
+   bool split;
    /* A member's shaders write memory other than its attachments. */
    bool writes_memory;
    /* A member draws with a stage that runs ahead of the tile pass
@@ -405,8 +478,14 @@ struct hk_render_pack_run_state {
     * barriers ahead of intervening timestamp-only CBs. */
    bool tail_applied;
    /* An earlier member stored a compressed g17p_storage_decomp colour
-    * attachment (forbids packing with a later storage shader or pre_gfx). */
+    * attachment (forbids packing with a later storage shader or unsafe pre_gfx). */
    bool has_g17p_storage_dirty;
+   /* An earlier dirty compressed g17p_storage_decomp colour attachment may
+    * alias buffer memory (forbids hoisting even pure buffer-only pre_gfx). */
+   bool has_g17p_storage_buf_alias;
+   /* The attachments that the members cleared or drew, a mask of
+    * HK_RENDER_PACK_SLOTS. The packed render stores them at its end. */
+   uint16_t written_atts;
 };
 
 /* The run of one member, `cmd` (stream `cs`). */
@@ -441,6 +520,12 @@ bool hk_render_pack_post_is_heap_reset(const struct hk_cs *post);
  * pure post-graphics geometry-heap reset stream. */
 bool hk_render_pack_tail_cs_alive(const struct hk_cmd_buffer *cmd,
                                   const struct hk_cs *cs);
+
+/* Whether `pre` is a pure buffer-only driver draw-prep CDM stream
+ * (robust-index repair or indirect-VDM build with zero API compute dispatches
+ * and zero image/storage/layout/meta work) that may hoist past a dirty
+ * non-buffer-aliased compressed g17p_storage_decomp colour attachment. */
+bool hk_render_pack_pre_is_g17p_storage_safe(const struct hk_cs *pre);
 
 /* Whether a later member's leading CDM stream `bs_pre` may be hoisted ahead of
  * earlier members already in `state`. Returns NULL if safe, or a refusal reason. */
@@ -681,6 +766,7 @@ struct hk_device;
 struct hk_rpack_pre_group {
    unsigned first;
    unsigned count;
+   /* Of the stream, behind the flush in front of it (hk_cs::host_write_flush). */
    size_t offset;
    size_t bytes;
 };
@@ -763,3 +849,48 @@ bool hk_render_pack_pass_aliases_va_ranges_ex(
  * disabled or when any attachment/target image has unknown/external/sparse VA. */
 bool hk_render_pack_pass_aliases_image(const struct hk_render_pack_pass *pass,
                                        const struct vk_image *image);
+
+/* Maximum number of mutually independent intervening render passes B_1..B_k
+ * hoisted ahead of A in order to link A with a continuing pass C inside a
+ * primary command buffer at vkEndCommandBuffer(). */
+#define HK_VDM_HOIST_MAX_INTERVENING 4u
+
+/* Per-VDM snapshot captured for intra-command-buffer independent pass hoisting
+ * and continuation packing (guarded by hk_cs::intra_pack_has_first /
+ * hk_cs::intra_pack_valid in Section 3 of struct hk_cs). */
+struct hk_vdm_intra_pack {
+   struct hk_render_pack_pass first_pass;
+   struct hk_render_pack_pass last_pass;
+   uint64_t color_att_bloom;
+   uint64_t depth_att_bloom;
+   uint64_t stencil_att_bloom;
+   uint16_t written_atts;
+   uint8_t zls_modified;
+   bool has_g17p_storage_dirty;
+   bool all_atts_non_aliased;
+   /* Current end-of-stream VDM terminate record and its chunk end while
+    * chaining streams in hk_render_pack_reorder_vdm(). */
+   void *vdm_tail_terminate;
+   void *vdm_tail_end;
+};
+
+/* Command-buffer hooks used by hk_render_pack_reorder_vdm() so the pass itself
+ * remains testable in CPU-only unit tests without linking hk_cmd_buffer.c. */
+struct hk_vdm_hoist_ops {
+   void (*mark_linked)(struct hk_cmd_buffer *cmd, const void *ptr);
+   uint64_t (*link_target)(struct hk_cmd_buffer *cmd, uint64_t addr);
+   uint64_t (*upload_table)(struct hk_cmd_buffer *cmd, const void *data,
+                            size_t size, size_t align, bool usc);
+   void (*recycle_cs)(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+};
+
+/* Intra-command-buffer pass hoisting and continuation packing: for sequences
+ * A -> B_1..B_k -> C (0 <= k <= HK_VDM_HOIST_MAX_INTERVENING) of primary,
+ * non-meta, non-aliasing VDM streams with no memory writes, queries, events,
+ * or intervening compute/transfer streams, where every B_j is data-disjoint
+ * from A (zero WAW/RAW/WAR overlap) and C continues A's tile pass, hoists
+ * B_1..B_k ahead of A and links C onto A's VDM stream.
+ *
+ * Returns the number of VDM streams merged into predecessors. */
+unsigned hk_render_pack_reorder_vdm(struct hk_cmd_buffer *cmd,
+                                    const struct hk_vdm_hoist_ops *ops);

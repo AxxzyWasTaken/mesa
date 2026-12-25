@@ -131,7 +131,7 @@ Rules
    resuming instance continues the tiles whatever its load operation says. A
    must not have resolved. Where the checks allow it, a final B may drop a
    store or end the pass with a colour resolve
-   (``hk_m5_attachment_continues()``, ``hk_render_pack_continues()``,
+   (``hk_pass_merge_slot_continues()``, ``hk_render_pack_continues()``,
    ``hk_render_pack_streams_match()``).
 4. **A new attachment view that B adds as an input would be loaded when the
    merged pass starts**, which is earlier than B alone would have loaded it. No

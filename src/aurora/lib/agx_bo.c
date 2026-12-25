@@ -13,7 +13,6 @@
 #include "util/ralloc.h"
 #include "util/u_math.h"
 #include "agx_device.h"
-#include "agx_device_aurora.h"
 #include "decode.h"
 #include "layout.h"
 
@@ -986,46 +985,13 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
       agx_bo_cache_wake_idle(dev);
 }
 
-int
-agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo)
-{
-   assert(bo != NULL && bo->va != NULL &&
-          !(bo->va->flags & (AGX_VA_USC | AGX_VA_EXTRA)));
-
-   if (likely(p_atomic_read(&bo->ro_shadow_bound)))
-      return 0;
-
-   /* Private BOs (freshly allocated or fetched from the cache) are exclusively
-    * owned until the caller publishes them. Shared/shareable BOs may be
-    * concurrently imported by multiple threads, so serialize their first
-    * read-only shadow bind under bo_map_lock (matching agx_bo_import()). */
-   const bool shared = bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE);
-   if (shared)
-      simple_mtx_lock(&dev->bo_map_lock);
-
-   int ret = 0;
-   if (!p_atomic_read(&bo->ro_shadow_bound)) {
-      const uint32_t bind_flags =
-         DRM_ASAHI_BIND_READ | agx_aurora_bind_cache_flags(dev, bo);
-      ret = agx_bo_bind_with_guard(dev, bo, bo->va,
-                                   agx_rw_addr_to_ro(dev, bo->va->addr),
-                                   bo->size, 0, bind_flags, true);
-      if (!ret)
-         p_atomic_set(&bo->ro_shadow_bound, true);
-   }
-
-   if (shared)
-      simple_mtx_unlock(&dev->bo_map_lock);
-
-   return ret;
-}
-
 /* Hands out a freshly allocated or reused BO. */
 static struct agx_bo *
 agx_bo_publish(struct agx_device *dev, struct agx_bo *bo, const char *label,
                bool count_live)
 {
    bo->label = label;
+   p_atomic_set(&bo->user, 0);
    p_atomic_set(&bo->refcnt, 1);
 
    if (count_live && dev->live_bo_size_counter) {
@@ -1135,6 +1101,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
    }
 
    if (!bo) {
+      const int saved_errno = errno;
       /* Three unrelated failures reach here -- GEM_CREATE, the userspace VA
        * heap, and a kernel VM_BIND rejection -- and every caller turns all
        * three into one VK_ERROR_OUT_OF_DEVICE_MEMORY. Print what is left in
@@ -1163,6 +1130,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
       }
 
       fputc('\n', stderr);
+      errno = saved_errno;
       return NULL;
    }
 
@@ -1180,7 +1148,7 @@ agx_bo_create_checked(struct agx_device *dev, size_t size, unsigned align,
       }
       memset(map, 0, bo->size);
       if ((flags & AGX_BO_WRITEBACK) && util_has_cache_ops())
-         util_flush_range(map, bo->size);
+         util_flush_inval_range(map, bo->size);
    }
 
    agx_bo_trace(dev,

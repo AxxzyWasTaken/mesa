@@ -221,10 +221,10 @@ g17g_program_body_generate(
    struct agx_ioto_load_cache_entry cache[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
    body->relocation_count = 0;
    const struct agx3_ioto_uniform_program_desc load_desc = {
-      .program_va = desc->program_va,
       .ranges = desc->uniform_ranges,
       .range_count = desc->uniform_range_count,
       .patchable = desc->patchable,
+      .patchable_mask = desc->patchable_mask,
       .cprog_inputs = desc->cprog_inputs,
    };
    body->first_copy = 0;
@@ -251,7 +251,8 @@ g17g_program_body_generate(
    body->tail = tail;
    /* Only native mesh uploads supply an entry. Cache the uniform body
     * alone, keeping all state packing and USC composition per draw. */
-   if (entry && !desc->patchable && load_desc.range_count &&
+   if (entry && !desc->patchable && !desc->patchable_mask &&
+       load_desc.range_count &&
        load_desc.range_count <= ARRAY_SIZE(entry->ranges) &&
        input_chunks <= ARRAY_SIZE(entry->relocations) &&
        mesh_body_independent(&load_desc)) {
@@ -383,7 +384,7 @@ agx3_g17g_mesh_program_upload(
     * before the composer can publish any bytes. */
    const uintptr_t start = (uintptr_t)dst, len = (uintptr_t)written;
    if (!desc || desc->cprog_inputs || desc->constant_program.code_size ||
-       desc->preshader || !dst || !written || capacity > UINTPTR_MAX - start ||
+       !dst || !written || capacity > UINTPTR_MAX - start ||
        len % _Alignof(size_t) || len > UINTPTR_MAX - sizeof(*written) ||
        (start < len + sizeof(*written) && len < start + capacity))
       return false;
@@ -532,7 +533,7 @@ agx3_g17g_vertex_inline_imm_program_generate(
        dword_count == 0 || dword_count > AGX3_INLINE_IMM_MAX_DWORDS ||
        desc->fragment || desc->writes_sample_mask || desc->colour_classes ||
        desc->preloaded_root || desc->constant_program.code_size ||
-       desc->preshader || desc->threadgroup_memory_size_B ||
+       desc->threadgroup_memory_size_B ||
        !desc->shader_binary_size || !desc->nr_gprs || desc->nr_gprs > 256 ||
        (is_agx3d ? desc->scratch_size != 0
                  : desc->scratch_size > UINT16_MAX * 4u) ||

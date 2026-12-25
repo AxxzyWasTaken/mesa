@@ -19,19 +19,6 @@
 extern "C" {
 #endif
 
-struct agx3_compute_program_desc {
-   enum agx_chip chip;
-   uint64_t program_va;
-
-   const void *body;
-   size_t body_size;
-   struct agx_ioto_state_tail tail;
-   struct agx_ioto_profile_control profile;
-   struct agx_ioto_preshader_desc preshader;
-
-   struct agx3_cdm_direct_template_sources launch_sources;
-};
-
 /* Runtime-built G17P Ioto program joined to the native A18 Pro CDM pointer
  * form.  The Ioto bytes remain frontend-owned; this object binds their exact
  * allocation to the launch metadata used below. */
@@ -80,6 +67,12 @@ struct agx3_compute_program_upload {
    (AGX3_CDM_DIRECT_LAUNCH_SIZE + 4u)
 #define AGX3_G17G_NATIVE_COMPUTE_DISPATCH_SIZE \
    (AGX3_CDM_DIRECT_LAUNCH_SIZE + 4u)
+/* Mode 1 consumes three threadgroup counts from memory and carries the local
+ * workgroup size inline in words 6..8 (9 words = 36 bytes). */
+#define AGX3_G17P_NATIVE_INDIRECT_GROUPS_MODE UINT32_C(0x08000000)
+#define AGX3_G17P_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE 36u
+#define AGX3_G17P_NATIVE_INDIRECT_GROUPS_MAIN_SIZE \
+   (AGX3_G17P_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE + 4u)
 /* Mode 2 consumes both global and local sizes from six indirect u32 words. */
 #define AGX3_G17P_NATIVE_INDIRECT_MODE UINT32_C(0x10000000)
 /* Six words where the direct record has ten: mode 2 replaces the three global
@@ -127,17 +120,6 @@ struct agx3_g17p_native_indirect_dispatch {
    const struct agx3_compute_program *helper_program;
    uint64_t geometry_va;
 };
-
-/*
- * Compose the Ioto program and prepare its native launch state as one
- * transaction.  output, *written and *program are unchanged on every
- * failure.  This does not infer either ShaderInfo value from legacy Mesa USC
- * counts, allocate GPU memory, submit work, or admit an AGX3 device.
- */
-bool agx3_compute_program_prepare(const struct agx3_compute_program_desc *desc,
-                                  void *output, size_t capacity,
-                                  size_t *written,
-                                  struct agx3_compute_program *program);
 
 /* The captured M5 direct CDM record uses the same native program-pointer
  * descriptor. Firmware must still deliver this stream through M5 SKSM. */
@@ -206,6 +188,16 @@ bool agx3_g17p_native_compute_dispatch_append_with_barrier(
    const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
    struct agx3_compute_dispatch_sink *sink);
 
+/* Append one standalone 36-byte mode-1 indirect-groups launch and its
+ * canonical trailing barrier. `groups_va` addresses three u32 workgroup counts
+ * read directly by CDM, and `local_size` supplies the workgroup dimensions in
+ * words 6..8. Admitted on HAL200 (G16G/G17P) and G15 with the HAL200-layout
+ * spill-carrying compute launch (`program->g15_hal200_launch`). */
+bool agx3_g17p_native_indirect_groups_compute_launch_append(
+   const struct agx3_compute_program *program, uint64_t groups_va,
+   const uint32_t local_size[3], uint8_t barrier_flags,
+   struct agx3_compute_dispatch_sink *sink);
+
 /* Append one standalone 24-byte indirect launch and its barrier.  `geometry_va`
  * addresses six u32 the GPU reads for itself: three global THREAD counts then
  * three local sizes.  Use this when the producer of that grid is already its
@@ -230,16 +222,6 @@ bool agx3_g17p_native_indirect_compute_dispatch_append(
    const struct agx3_compute_program *program,
    const struct agx3_g17p_native_indirect_dispatch *dispatch,
    struct agx3_compute_dispatch_sink *sink);
-
-/*
- * Encode a canonical 40-byte direct launch whose 48-bit pipeline pointer and
- * template are taken exclusively from a prepared program.  packed is cleared
- * on every failure.
- */
-bool agx3_compute_program_pack_direct_launch(
-   const struct agx3_compute_program *program,
-   const struct agx3_compute_direct_grid *grid,
-   uint8_t packed[AGX3_CDM_DIRECT_LAUNCH_SIZE]);
 
 #ifdef __cplusplus
 }

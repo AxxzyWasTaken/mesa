@@ -95,6 +95,9 @@ enum hk_cmd_slab_class {
    HK_CMD_SLAB_COUNT,
 };
 
+#define HK_CMD_SLAB_GPU_FIRST HK_CMD_SLAB_VDM_GPU
+#define HK_CMD_SLAB_GPU_COUNT (HK_CMD_SLAB_COUNT - HK_CMD_SLAB_GPU_FIRST)
+
 enum hk_cmd_bo_type {
    HK_CMD_BO_MAIN,
    HK_CMD_BO_USC,
@@ -132,16 +135,6 @@ static inline bool
 hk_chip_clears_spilled_attachments_by_draw(enum agx_chip chip)
 {
    return agx_chip_agx3_path(chip);
-}
-
-/* A wait polls the event word on the GPU, so a later host vkSetEvent is
- * honoured. A poll whose set never comes hangs the queue, which only G17P
- * recovers from; elsewhere the wait is a plain barrier and sparse bind submits
- * can wait for prior GPU work to complete before updating host mappings. */
-static inline bool
-hk_chip_event_wait_polls(enum agx_chip chip)
-{
-   return agx_chip_event_wait_polls(chip);
 }
 
 /* Whether the device exposes VK_EXT_mesh_shader on the GEN1 native mesh path
@@ -298,3 +291,15 @@ hk_dev_has_g18_partial_depth_store(const struct agx_device *dev)
    return agx_chip_is_agx3d(dev->chip) &&
           (dev->params.features & DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE) != 0;
 }
+
+/* Bitmask classifying samplers that require software custom-border emulation
+ * inside a descriptor set, layout, or descriptor buffer:
+ * - HK_BORDER_SAMPLER_CUSTOM: unconditional custom border (non-native RGBA,
+ *   unfolded custom border, scaled int border, or combined RGBA4 view +
+ *   deferred FLOAT_OPAQUE_BLACK).
+ * - HK_BORDER_SAMPLER_DEFERRED_RGBA4: standalone deferred FLOAT_OPAQUE_BLACK
+ *   sampler (or descriptor-buffer layout with one); requires emulation only
+ *   when has_rgba4_image is also nonzero. */
+#define HK_BORDER_SAMPLER_CUSTOM         (1u << 0)
+#define HK_BORDER_SAMPLER_DEFERRED_RGBA4 (1u << 1)
+#define HK_BORDER_SAMPLER_ALL            (HK_BORDER_SAMPLER_CUSTOM | HK_BORDER_SAMPLER_DEFERRED_RGBA4)

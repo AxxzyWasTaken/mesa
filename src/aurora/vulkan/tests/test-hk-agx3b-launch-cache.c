@@ -435,6 +435,21 @@ test_xfer_draw_early_exit(void)
    printf("PASS test_xfer_draw_early_exit\n");
 }
 
+/* The dispatch must not take the fast path. The slow path skips the empty
+ * shader, but it has written the dispatch to the root, so it must also disarm
+ * the fast path. Arm it again for the next check. */
+static void
+check_fast_dispatch_declines(struct hk_cmd_buffer *cmd, uint32_t base_x,
+                             uint32_t groups_x, uint32_t groups_y)
+{
+   const void *current = cmd->current_cs.cs->current;
+   hk_CmdDispatchBase(hk_cmd_buffer_to_handle(cmd), base_x, 0, 0, groups_x,
+                      groups_y, 1);
+   assert(cmd->current_cs.cs->current == current);
+   assert(!cmd->g17p_cs_fast.valid);
+   cmd->g17p_cs_fast.valid = true;
+}
+
 /* 4. Verify native AGX3 steady-state direct-dispatch fast path:
  *    - Exact reuse overwrites trailing 4 B weak barrier with 40 B launch + 4 B
  *      weak barrier (+40 B net) with zero uploader/Ioto traffic.
@@ -587,9 +602,7 @@ test_g17p_fast_direct_dispatch(void)
 
    /* 4d. Varying grid with no_group_count = false declines fast path. */
    fast->no_group_count = false;
-   const uint8_t *cur_ngc = cs.current;
-   hk_CmdDispatchBase(cb, 0, 0, 0, 7, 1, 1);
-   assert(cs.current == cur_ngc);
+   check_fast_dispatch_declines(cmd, 0, 7, 1);
    fast->no_group_count = true;
 
    /* 4e. Push-constant slice bypass uploads 16 B to main uploader, patches Ioto
@@ -639,9 +652,7 @@ test_g17p_fast_direct_dispatch(void)
    cmd->ioto.cursor = cmd->ioto.capacity;
    desc->generation++;
    const uint32_t up_before = cmd->uploader.main.offset;
-   const uint8_t *cur3 = cs.current;
-   hk_CmdDispatchBase(cb, 0, 0, 0, 5, 3, 1);
-   assert(cs.current == cur3);
+   check_fast_dispatch_declines(cmd, 0, 5, 3);
    assert(cmd->uploader.main.offset == up_before);
    assert(cmd->ioto.cursor == cmd->ioto.capacity);
    assert(fast->root_generation != desc->generation);
@@ -679,33 +690,26 @@ test_g17p_fast_direct_dispatch(void)
    /* 4h. Preconditions: nonzero baseGroup, cleared weak_barrier_end,
     *     deferred_clear_count, cdm_barrier_pending, imm_writes, timestamp.end
     *     must all decline cleanly. */
-   const uint8_t *cur_pre = cs.current;
-   hk_CmdDispatchBase(cb, 1, 0, 0, 5, 3, 1);
-   assert(cs.current == cur_pre);
+   check_fast_dispatch_declines(cmd, 1, 5, 3);
 
    cs.weak_barrier_end = NULL;
-   hk_CmdDispatchBase(cb, 0, 0, 0, 5, 3, 1);
-   assert(cs.current == cur_pre);
+   check_fast_dispatch_declines(cmd, 0, 5, 3);
    cs.weak_barrier_end = cs.current;
 
    cmd->state.deferred_clear_count = 1;
-   hk_CmdDispatchBase(cb, 0, 0, 0, 5, 3, 1);
-   assert(cs.current == cur_pre);
+   check_fast_dispatch_declines(cmd, 0, 5, 3);
    cmd->state.deferred_clear_count = 0;
 
    cmd->state.cs.cdm_barrier_pending = true;
-   hk_CmdDispatchBase(cb, 0, 0, 0, 5, 3, 1);
-   assert(cs.current == cur_pre);
+   check_fast_dispatch_declines(cmd, 0, 5, 3);
    cmd->state.cs.cdm_barrier_pending = false;
 
    cs.imm_writes.size = 16;
-   hk_CmdDispatchBase(cb, 0, 0, 0, 5, 3, 1);
-   assert(cs.current == cur_pre);
+   check_fast_dispatch_declines(cmd, 0, 5, 3);
    cs.imm_writes.size = 0;
 
    cs.timestamp.end.handle = 1;
-   hk_CmdDispatchBase(cb, 0, 0, 0, 5, 3, 1);
-   assert(cs.current == cur_pre);
+   check_fast_dispatch_declines(cmd, 0, 5, 3);
    cs.timestamp.end.handle = 0;
 
    /* 4i. Command-buffer reset clears g17p_cs_fast and g17p_cs_tex_cache. */

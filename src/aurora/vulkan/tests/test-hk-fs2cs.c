@@ -6,6 +6,8 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
 #include "aurora/compiler/agx3_ioto_uniform_program.h"
 #include "aurora/compiler/agx_compile.h"
@@ -1852,6 +1854,8 @@ check_cs_coalesceable_guards(void)
    cs.sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM;
    CHECK(hk_fs2cs_cs_coalesceable(&cs));
    cs.sync.kind = HK_SYNC_GFX | HK_SYNC_COMPUTE | HK_SYNC_GFX_MEM;
+   CHECK(hk_fs2cs_cs_coalesceable(&cs));
+   cs.sync.kind = HK_SYNC_COMPUTE | HK_SYNC_GFX_INDIRECT | HK_SYNC_GFX_MEM;
    CHECK(hk_fs2cs_cs_coalesceable(&cs));
 
    /* Non-CDM or non-GFX/COMPUTE kinds must not coalesce. */
@@ -3920,6 +3924,175 @@ check_agx3b_block_store_rmw_draw_shape(void)
    CHECK(hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0));
    CHECK(cmd->state.fs2cs.pending);
 
+   /* A draw covers the pixels that have their center in the viewport, from the
+    * lower edge to before the upper edge. */
+   static const struct {
+      float start, size;
+      bool draws;
+   } edges[] = {
+      {10.4f, 0.2f, true},   {10.6f, 0.8f, false},   {11.4f, -0.8f, false},
+      {10.5f, 0.25f, true},  {10.25f, 0.25f, false}, {10.5f, -0.25f, false},
+      {59.6f, 10.0f, false}, {59.4f, 10.0f, true},
+   };
+   for (unsigned i = 0; i < 2 * ARRAY_SIZE(edges); ++i) {
+      const float start = edges[i / 2].start, size = edges[i / 2].size;
+      dyn->vp.viewports[0] =
+         i & 1 ? (VkViewport){0.0f, start, 60.0f, size, 0.0f, 1.0f}
+               : (VkViewport){start, 0.0f, size, 60.0f, 0.0f, 1.0f};
+      cmd->state.fs2cs.pending = false;
+      CHECK(hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0) ==
+            edges[i / 2].draws);
+      CHECK(cmd->state.fs2cs.pending == edges[i / 2].draws);
+   }
+
+   /* Classic and HAL200 command streams admit 1024x640 and reject 1024x641;
+    * HAL300 command streams keep the tighter 600k pixel cap. */
+   const enum agx_chip wide_cap_chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G15S,
+      AGX_CHIP_G16G,
+   };
+   const enum agx_chip hal300_cap_chips[] = {
+      AGX_CHIP_G17G,
+   };
+   imgs[0]->planes[0].layout.compressed = false;
+   iviews[0]->vk.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+   render->color_att_count = 1;
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   for (unsigned c = 0; c < ARRAY_SIZE(wide_cap_chips); ++c) {
+      dev->dev.chip = wide_cap_chips[c];
+      for (uint32_t h = 640; h <= 641; ++h) {
+         imgs[0]->vk.extent = (VkExtent3D){1024, h, 1};
+         render->area = (VkRect2D){{0, 0}, {1024, h}};
+         dyn->vp.scissors[0] = render->area;
+         dyn->vp.viewports[0] =
+            (VkViewport){0.0f, 0.0f, 1024.0f, (float)h, 0.0f, 1.0f};
+         cmd->state.fs2cs.pending = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
+               (h == 640));
+         CHECK(cmd->state.fs2cs.pending == (h == 640));
+      }
+   }
+   for (unsigned c = 0; c < ARRAY_SIZE(hal300_cap_chips); ++c) {
+      dev->dev.chip = hal300_cap_chips[c];
+      const struct {
+         uint32_t w, h;
+         bool expect;
+      } cases[] = {
+         {1000, 600, true},
+         {1024, 640, false},
+      };
+      for (unsigned k = 0; k < ARRAY_SIZE(cases); ++k) {
+         imgs[0]->vk.extent = (VkExtent3D){cases[k].w, cases[k].h, 1};
+         render->area = (VkRect2D){{0, 0}, {cases[k].w, cases[k].h}};
+         dyn->vp.scissors[0] = render->area;
+         dyn->vp.viewports[0] = (VkViewport){
+            0.0f, 0.0f, (float)cases[k].w, (float)cases[k].h, 0.0f, 1.0f};
+         cmd->state.fs2cs.pending = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
+               cases[k].expect);
+         CHECK(cmd->state.fs2cs.pending == cases[k].expect);
+      }
+   }
+
+   /* M6 (G18G / AGX3D) uses a tighter standalone cap (32k px) and a larger
+    * coalesced cap (256k px) once a compute stream is open or a preceding
+    * standalone pass fell in the coalesced window. */
+   dev->dev.chip = AGX_CHIP_G18G;
+   cmd->current_cs.cs = NULL;
+   cmd->state.fs2cs.prev_refused_standalone = false;
+   const struct {
+      uint32_t w, h;
+      bool expect;
+      bool expect_prev_refused;
+   } g18_standalone_cases[] = {
+      {128, 256, true, false},  /* 32768 == standalone cap */
+      {192, 192, false, true},  /* 36864 > standalone, <= coalesced */
+      {512, 512, false, true},  /* 262144 == coalesced */
+      {512, 513, false, false}, /* 262656 > coalesced */
+   };
+   for (unsigned k = 0; k < ARRAY_SIZE(g18_standalone_cases); ++k) {
+      imgs[0]->vk.extent =
+         (VkExtent3D){g18_standalone_cases[k].w, g18_standalone_cases[k].h, 1};
+      render->area =
+         (VkRect2D){{0, 0},
+                    {g18_standalone_cases[k].w, g18_standalone_cases[k].h}};
+      dyn->vp.scissors[0] = render->area;
+      dyn->vp.viewports[0] = (VkViewport){0.0f,
+                                          0.0f,
+                                          (float)g18_standalone_cases[k].w,
+                                          (float)g18_standalone_cases[k].h,
+                                          0.0f,
+                                          1.0f};
+      cmd->state.fs2cs.pending = false;
+      cmd->state.fs2cs.prev_refused_standalone = false;
+      CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
+            g18_standalone_cases[k].expect);
+      CHECK(cmd->state.fs2cs.pending == g18_standalone_cases[k].expect);
+      CHECK(cmd->state.fs2cs.prev_refused_standalone ==
+            g18_standalone_cases[k].expect_prev_refused);
+   }
+
+   /* Second consecutive distinct-target pass in the coalesced window opens a
+    * compute stream, while a merged same-target pass (m5_continued_pass) clears
+    * the one-pass hint so a later standalone pass stays on the render path. */
+   imgs[0]->vk.extent = (VkExtent3D){256, 256, 1};
+   render->area = (VkRect2D){{0, 0}, {256, 256}};
+   dyn->vp.scissors[0] = render->area;
+   dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f};
+   cmd->state.fs2cs.pending = false;
+   cmd->state.fs2cs.prev_refused_standalone = false;
+   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(cmd->state.fs2cs.prev_refused_standalone);
+   CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(cmd->state.fs2cs.pending);
+   CHECK(!cmd->state.fs2cs.prev_refused_standalone);
+
+   cmd->state.fs2cs.pending = false;
+   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(cmd->state.fs2cs.prev_refused_standalone);
+   vdm_cs->m5_continued_pass = true;
+   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(!cmd->state.fs2cs.prev_refused_standalone);
+   vdm_cs->m5_continued_pass = false;
+   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+
+   /* With an open coalesceable compute stream, G18G admits up to 262144 px and
+    * refuses 262656 px. */
+   struct hk_cs *open_cs = calloc(1, sizeof(*open_cs));
+   open_cs->type = HK_CS_CDM;
+   open_cs->sync.kind = HK_SYNC_GFX;
+   cmd->current_cs.cs = open_cs;
+   const struct {
+      uint32_t w, h;
+      bool expect;
+   } g18_coalesced_cases[] = {
+      {512, 512, true},  /* 262144 == coalesced cap */
+      {512, 513, false}, /* 262656 > coalesced cap */
+   };
+   for (unsigned k = 0; k < ARRAY_SIZE(g18_coalesced_cases); ++k) {
+      imgs[0]->vk.extent =
+         (VkExtent3D){g18_coalesced_cases[k].w, g18_coalesced_cases[k].h, 1};
+      render->area =
+         (VkRect2D){{0, 0},
+                    {g18_coalesced_cases[k].w, g18_coalesced_cases[k].h}};
+      dyn->vp.scissors[0] = render->area;
+      dyn->vp.viewports[0] = (VkViewport){0.0f,
+                                          0.0f,
+                                          (float)g18_coalesced_cases[k].w,
+                                          (float)g18_coalesced_cases[k].h,
+                                          0.0f,
+                                          1.0f};
+      cmd->state.fs2cs.pending = false;
+      cmd->state.fs2cs.prev_refused_standalone = false;
+      CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
+            g18_coalesced_cases[k].expect);
+      CHECK(cmd->state.fs2cs.pending == g18_coalesced_cases[k].expect);
+      CHECK(!cmd->state.fs2cs.prev_refused_standalone);
+   }
+   cmd->current_cs.cs = NULL;
+   free(open_cs);
+
    for (unsigned i = 0; i < 3; ++i) {
       free(iviews[i]);
       free(imgs[i]);
@@ -3934,9 +4107,218 @@ check_agx3b_block_store_rmw_draw_shape(void)
    ralloc_free(vb.shader);
 }
 
+/* A program whose draws are all refused writes its statistics while it runs, as
+ * one with hits does. */
+static void
+check_stats_of_refusals(const char *path)
+{
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   CHECK(pdev && dev && cmd);
+   dev->dev.chip = AGX_CHIP_G17P;
+   dev->vk.physical = &pdev->vk;
+   cmd->vk.base.device = &dev->vk;
+   CHECK(hk_fs2cs_stats_enabled());
+   CHECK(truncate(path, 0) == 0);
+
+   /* No render pass is open. */
+   for (unsigned i = 0; i < 16384; ++i)
+      CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(dev->fs2cs.stats.hits == 0);
+
+   char line[512] = "";
+   FILE *file = fopen(path, "r");
+   CHECK(file);
+   CHECK(fgets(line, sizeof(line), file));
+   CHECK(strstr(line, "[HK_FS2CS periodic] hits=0 "));
+   CHECK(strstr(line, " not_first_draw="));
+   CHECK(!fgets(line, sizeof(line), file));
+   fclose(file);
+
+   free(cmd);
+   free(dev);
+   free(pdev);
+}
+
+/* FS2CS compiles application VS+FS shaders, so the fused compute NIR must not
+ * carry nir_builder_init_simple_shader()'s info.internal flag (which triggers
+ * software IEEE flog2/fdiv/frcp expansion in agx_nir_lower_math). In AGX3B
+ * block-store mode, single-triangle draws keep the fallback !full_cover
+ * quadrant loop rolled while leaving the full_cover fast loop unrollable;
+ * two-triangle draws leave both loops unrollable so M3 (no compute CProg
+ * preamble) stays within HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS. */
+static void
+check_app_shader_internal_and_slow_loop_unroll(void)
+{
+   nir_shader *vs = make_fullscreen_vs();
+   nir_shader *fs = make_test_fs(TEST_FS_AFFINE_TEX);
+   struct agx_robustness vbo_rs = {0};
+
+   /* 1-triangle block-store draw: !info.internal, fast loop unrollable,
+    * fallback !full_cover loop marked dont_unroll. */
+   struct hk_fs2cs_key key1 = {
+      .vs_id = 910,
+      .fs_id = 911,
+      .num_verts = 3,
+      .topology = HK_FS2CS_TOPO_TRI_LIST,
+      .rt_count = 1,
+      .block_fmt = HK_FS2CS_BLOCK_F16_4,
+      .pbe_set = 2,
+      .rts = {{.base_type = HK_FS2CS_RT_FLOAT,
+               .clamp_mode = HK_FS2CS_CLAMP_NONE,
+               .write_mask = 0xf,
+               .fs_loc = 0}},
+   };
+   nir_shader *cs1 = hk_nir_build_fs2cs(vs, fs, &key1, vbo_rs, NULL);
+   CHECK(cs1 != NULL);
+   CHECK(cs1->info.internal);
+   CHECK(cs1->info.app_math_agx);
+
+   nir_function_impl *impl1 = nir_shader_get_entrypoint(cs1);
+   unsigned fast_loops = 0, slow_loops = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl1->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(nir_cf_node, tn, node, &nif->then_list) {
+         if (tn->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(tn)->control == nir_loop_control_none);
+            fast_loops++;
+         }
+      }
+      foreach_list_typed(nir_cf_node, en, node, &nif->else_list) {
+         if (en->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(en)->control ==
+                  nir_loop_control_dont_unroll);
+            slow_loops++;
+         }
+      }
+   }
+   CHECK(fast_loops == 1 && slow_loops == 1);
+   ralloc_free(cs1);
+
+   /* 1-triangle block-store draw without compute CProg preamble (G15):
+    * both loops stay unrollable so setup stays under MAX_CS_GPRS. */
+   struct hk_fs2cs_key key1_nocprog = key1;
+   key1_nocprog.no_compute_cprog = 1;
+   nir_shader *cs1_nc = hk_nir_build_fs2cs(vs, fs, &key1_nocprog, vbo_rs, NULL);
+   CHECK(cs1_nc != NULL);
+   CHECK(cs1_nc->info.internal);
+   CHECK(cs1_nc->info.app_math_agx);
+   nir_function_impl *impl1_nc = nir_shader_get_entrypoint(cs1_nc);
+   fast_loops = 0;
+   slow_loops = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl1_nc->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(nir_cf_node, tn, node, &nif->then_list) {
+         if (tn->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(tn)->control == nir_loop_control_none);
+            fast_loops++;
+         }
+      }
+      foreach_list_typed(nir_cf_node, en, node, &nif->else_list) {
+         if (en->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(en)->control == nir_loop_control_none);
+            slow_loops++;
+         }
+      }
+   }
+   CHECK(fast_loops == 1 && slow_loops == 1);
+   ralloc_free(cs1_nc);
+
+   /* 2-triangle strip block-store draw: info.internal + app_math_agx, both loops unrollable. */
+   struct hk_fs2cs_key key2 = key1;
+   key2.num_verts = 4;
+   key2.topology = HK_FS2CS_TOPO_TRI_STRIP;
+   nir_shader *cs2 = hk_nir_build_fs2cs(vs, fs, &key2, vbo_rs, NULL);
+   CHECK(cs2 != NULL);
+   CHECK(cs2->info.internal);
+   CHECK(cs2->info.app_math_agx);
+
+   nir_function_impl *impl2 = nir_shader_get_entrypoint(cs2);
+   fast_loops = 0;
+   slow_loops = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl2->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(nir_cf_node, tn, node, &nif->then_list) {
+         if (tn->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(tn)->control == nir_loop_control_none);
+            fast_loops++;
+         }
+      }
+      foreach_list_typed(nir_cf_node, en, node, &nif->else_list) {
+         if (en->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(en)->control == nir_loop_control_none);
+            slow_loops++;
+         }
+      }
+   }
+   CHECK(fast_loops == 1 && slow_loops == 1);
+   ralloc_free(cs2);
+
+   /* 5-tap texelFetch block-store FS2CS draw: imageblock occupies threadgroup
+    * memory, so workgroup_tex_tile must skip it (keeping shared_size == 0)
+    * rather than adding shared memory that AGX3B compute launches reject. */
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "txf5_fs");
+   nir_def *fc = nir_f2i32(&fb, nir_trim_vector(&fb, nir_load_frag_coord(&fb), 2));
+   nir_def *px = nir_channel(&fb, fc, 0);
+   nir_def *py = nir_channel(&fb, fc, 1);
+   nir_def *tex_off = nir_load_preamble(&fb, 1, 16, .base = 32);
+   static const int offs[5][2] = {{0, 0}, {-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+   nir_def *sum = nir_imm_vec4(&fb, 0, 0, 0, 0);
+   for (unsigned i = 0; i < 5; ++i) {
+      nir_tex_instr *txf = nir_tex_instr_create(fb.shader, 3);
+      txf->op = nir_texop_txf;
+      txf->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      txf->dest_type = nir_type_float32;
+      txf->coord_components = 2;
+      txf->src[0] = nir_tex_src_for_ssa(
+         nir_tex_src_coord,
+         nir_vec2(&fb, nir_iadd_imm(&fb, px, offs[i][0]),
+                  nir_iadd_imm(&fb, py, offs[i][1])));
+      txf->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&fb, 0));
+      txf->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_offset, tex_off);
+      nir_def_init(&txf->instr, &txf->def, 4, 32);
+      nir_builder_instr_insert(&fb, &txf->instr);
+      sum = nir_fadd(&fb, sum, &txf->def);
+   }
+   nir_io_semantics out_sem = {.location = FRAG_RESULT_DATA0, .num_slots = 1};
+   nir_store_output(&fb, sum, nir_imm_int(&fb, 0), .io_semantics = out_sem,
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(fb.shader, fb.impl);
+
+   nir_shader *cs_txf = hk_nir_build_fs2cs(vs, fb.shader, &key1, vbo_rs, NULL);
+   CHECK(cs_txf != NULL);
+   CHECK(cs_txf->info.internal);
+   CHECK(cs_txf->info.app_math_agx);
+   CHECK(cs_txf->info.cs.image_block_size_per_thread_agx != 0);
+   CHECK(cs_txf->info.shared_size == 0);
+   CHECK(!agx_nir_opt_workgroup_tex_tile(cs_txf));
+   CHECK(cs_txf->info.shared_size == 0);
+   ralloc_free(cs_txf);
+   ralloc_free(fb.shader);
+
+   ralloc_free(vs);
+   ralloc_free(fs);
+}
+
 int
 main(void)
 {
+   /* The driver reads these once. */
+   char stats_path[] = "/tmp/hk-fs2cs-stats-XXXXXX";
+   const int stats_fd = mkstemp(stats_path);
+   CHECK(stats_fd >= 0);
+   close(stats_fd);
+   setenv("HK_FS2CS_STATS", "true", 1);
+   setenv("HK_FS2CS_STATS_FILE", stats_path, 1);
+
    glsl_type_singleton_init_or_ref();
 
    check_vs_eligibility();
@@ -3969,7 +4351,10 @@ main(void)
    check_fs2cs_read_img_scope();
    check_fs2cs_buffer_active_cdm_ro_paired();
    check_agx3b_block_store_rmw_draw_shape();
+   check_app_shader_internal_and_slow_loop_unroll();
+   check_stats_of_refusals(stats_path);
 
+   unlink(stats_path);
    glsl_type_singleton_decref();
    return 0;
 }

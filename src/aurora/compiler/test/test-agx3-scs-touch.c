@@ -123,7 +123,9 @@ check_tables(void)
           ordinary);
 }
 
-/* The leaf programs' instance: base r0 at its final use, two words. */
+/* The instance the AABB and clique leaf programs end with: base r0 at its
+ * final use, two words. The triangle leaf ends on base r42 at byte offset
+ * 0xc0 instead. */
 static const struct agx3_scs_touch_desc leaf = {
    .base_register = 0, .component_mask = 3, .base_kill = true,
 };

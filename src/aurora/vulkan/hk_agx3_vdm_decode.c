@@ -135,41 +135,11 @@ hk_agx3_g17g_vertex_program_info(
    const struct hk_agx3_g17p_vertex_compile_info *compiler_info,
    struct agx_vdm_state_update_program_info *program)
 {
-   const bool position = compiler_info && compiler_info->uvs_size == 4 &&
-                         compiler_info->uvs_written == 0;
-   /* Dynamic-topology pipelines retain the default point-size output even
-    * for triangle draws. Use the shared UVS footprint encoding for that
-    * fifth word; layer/viewport output remains a separate profile.
-    */
-   const bool position_psiz = compiler_info &&
-      compiler_info->uvs_size == 5 && compiler_info->psiz_off == 4 &&
-      compiler_info->layer_viewport_off == 5 && compiler_info->clip_off == 5 &&
-      compiler_info->uvs_written == 0;
-   /* Admitted G17G vertex profiles (covered in test-hk-agx3-vdm-decode.c):
-    * position (4 words), position_psiz (5 words), and all-f32 color
-    * (m5_color_vertex: layer_viewport_off == 8; m5_color_point_vertex: 9,
-    * with pre-HAL300 flags absent). Fragment coefficient state is validated
-    * independently before draw submission.
-    */
-   const bool color = compiler_info &&
-      compiler_info->user_size == 4 &&
-      compiler_info->uvs_written == BITFIELD64_BIT(VARYING_SLOT_VAR0) &&
-      compiler_info->psiz_off == 8 &&
-      (compiler_info->layer_viewport_off == 8 ||
-       compiler_info->layer_viewport_off == 9) &&
-      compiler_info->clip_off == compiler_info->layer_viewport_off;
-   if (!agx_chip_hal300_records(chip) || !compiler_info ||
-       (agx_chip_hal300_witness_profile_only(chip) &&
-        (!color && ((!position && !position_psiz) ||
-                    compiler_info->user_size != 0)))) {
+   if (!agx_chip_hal300_records(chip)) {
       if (program)
          memset(program, 0, sizeof(*program));
       return false;
    }
-   /* G18G: the M5 GL path builds the draw record from the shader's actual
-    * UVS footprint for general layouts, so admit every layout that passes
-    * the shared invariant-checked builder; the profile restriction above is
-    * the G17G witness set. */
    return hk_agx3_g17p_vertex_program_info(chip, compiler_info, program);
 }
 

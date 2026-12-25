@@ -112,6 +112,45 @@ nir_def *hk_safe_inv_dir(nir_builder *b, nir_def *dir);
 nir_def *hk_build_ray_traversal(nir_builder *b,
                                 const struct hk_ray_traversal_args *args);
 
+/* The number of ray queries in a variable. An array of arrays counts as one
+ * flat array. */
+static inline unsigned
+hk_rq_array_size(const nir_variable *var)
+{
+   return glsl_type_is_array(var->type) ? glsl_get_aoa_size(var->type) : 1;
+}
+
+/* The variable of a ray query, and the index of the query in that flat array,
+ * or NULL if the variable is a single query. */
+static inline nir_variable *
+hk_rq_flatten_deref(nir_builder *b, nir_deref_instr *deref, nir_def **out_index)
+{
+   nir_def *index = NULL;
+   unsigned stride = 1;
+
+   while (deref->deref_type == nir_deref_type_array) {
+      nir_deref_instr *parent = nir_deref_instr_parent(deref);
+      nir_def *arr_index = deref->arr.index.ssa;
+
+      if (!index) {
+         index = arr_index;
+      } else {
+         if (arr_index->bit_size != index->bit_size)
+            arr_index = nir_u2uN(b, arr_index, index->bit_size);
+         nir_def *scaled =
+            stride == 1 ? arr_index : nir_imul_imm(b, arr_index, stride);
+         index = nir_iadd(b, index, scaled);
+      }
+
+      stride *= glsl_get_length(parent->type);
+      deref = parent;
+   }
+
+   assert(deref->deref_type == nir_deref_type_var);
+   *out_index = index;
+   return deref->var;
+}
+
 bool hk_nir_lower_ray_queries(struct nir_shader *shader);
 
 /* Device-provided M5 hardware intersector geometry for compute ray queries.
@@ -149,5 +188,12 @@ bool hk_nir_lower_small_readonly_temp_arrays(struct nir_shader *shader,
  * dynamic, unaligned, or sub-word scratch access to function_temp SSA vars
  * (hk_nir_rt_scratch.c). */
 bool hk_nir_promote_disjoint_scratch(struct nir_shader *shader);
+
+/*
+ * The same, but bytes [keep_start, keep_end) stay in scratch even if every
+ * access to them has a constant offset, and the frame ends with them if nothing
+ * above them is left. */
+bool hk_nir_promote_scratch_except(struct nir_shader *shader,
+                                   uint32_t keep_start, uint32_t keep_end);
 
 #endif /* HK_NIR_RAY_TRACING_H */

@@ -14,6 +14,7 @@
 extern "C" {
 #include "aurora/isa/disasm.h"
 #include "compiler/nir/nir_builder.h"
+#include "agx3_matrix_core.h"
 #include "agx_nir.h"
 }
 
@@ -1078,6 +1079,292 @@ TEST(AGX2Cmat, SoftwareMulAddSaturateEdgeCases)
          true, 1, (uint64_t)INT64_MIN, 2, 100);
       EXPECT_EQ((int64_t)s64_neg, INT64_MIN);
    }
+
+   glsl_type_singleton_decref();
+}
+
+namespace {
+
+static nir_def *
+cmat16_var(nir_builder *b, enum glsl_base_type type, enum glsl_cmat_use use)
+{
+   struct glsl_cmat_description desc = {};
+   desc.rows = 16;
+   desc.cols = 16;
+   desc.element_type = type;
+   desc.scope = SCOPE_SUBGROUP;
+   desc.use = use;
+   return &nir_build_deref_var(
+              b, nir_local_variable_create(b->impl, glsl_cmat_type(&desc), "m"))
+              ->def;
+}
+
+/* Loads A (row-major) and B, and stores their product. Returns A. */
+static nir_def *
+build_cmat16_product(nir_builder *b, enum glsl_base_type ab,
+                     enum glsl_base_type c, enum glsl_matrix_layout b_layout,
+                     bool saturate, unsigned offset)
+{
+   nir_def *addr = nir_iadd_imm(
+      b, nir_pack_64_2x32(b, nir_load_preamble(b, 2, 32)), offset);
+   auto pointer = [&](enum glsl_base_type type, unsigned offs) {
+      return &nir_build_deref_cast(b, nir_iadd_imm(b, addr, offs),
+                                   nir_var_mem_global, glsl_scalar_type(type),
+                                   glsl_base_type_bit_size(type) / 8)
+                 ->def;
+   };
+   nir_def *ma = cmat16_var(b, ab, GLSL_CMAT_USE_A);
+   nir_def *mb = cmat16_var(b, ab, GLSL_CMAT_USE_B);
+   nir_def *mc = cmat16_var(b, c, GLSL_CMAT_USE_ACCUMULATOR);
+   nir_def *stride = nir_imm_int(b, 16);
+
+   nir_cmat_load(b, ma, pointer(ab, 0), stride, GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   nir_cmat_load(b, mb, pointer(ab, 1024), stride, b_layout);
+   nir_cmat_construct(b, mc, nir_imm_int(b, 0));
+   nir_cmat_muladd(b, mc, ma, mb, mc, .saturate = saturate,
+                   .cmat_signed_mask = (nir_cmat_signed)(
+                      ab == GLSL_TYPE_INT8 ? 0xf : 0));
+   nir_cmat_store(b, pointer(c, 2048), mc, stride,
+                  GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   return ma;
+}
+
+static nir_builder
+cmat16_builder()
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx3_cmat16_test");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   return b;
+}
+
+} /* namespace */
+
+/* The INT8 operands of a 16x16 GEMM are loaded as the 32-bit words the
+ * instruction takes, with no byte moved, in both layouts of B. */
+TEST(AGX3Cmat, Int8Gemm16OperandsAreLoadedWords)
+{
+   glsl_type_singleton_init_or_ref();
+
+   for (unsigned i = 0; i < 4; ++i) {
+      const bool col = i & 1, saturate = i & 2;
+      nir_builder b = cmat16_builder();
+      build_cmat16_product(&b, GLSL_TYPE_INT8, GLSL_TYPE_INT,
+                           col ? GLSL_MATRIX_LAYOUT_COLUMN_MAJOR
+                               : GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+                           saturate, 0);
+      nir_shader *nir = b.shader;
+      ASSERT_TRUE(agx_nir_lower_cmat(nir, true, false, true, false));
+      nir_validate_shader(nir, "after agx_nir_lower_cmat int8");
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_algebraic);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+
+      unsigned muladds = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_cmat_muladd_agx)
+               continue;
+            ++muladds;
+            EXPECT_EQ(nir_intrinsic_saturate(intr),
+                      (saturate ? 1u : 0u) |
+                      (col ? AGX3_CMAT_MULADD_TRANSPOSE_B : 0u));
+            for (unsigned s = 0; s < 2; ++s) {
+               for (unsigned c = 0; c < 2; ++c) {
+                  nir_scalar word = nir_scalar_chase_movs(
+                     nir_get_scalar(intr->src[s].ssa, c));
+                  ASSERT_TRUE(nir_scalar_is_intrinsic(word));
+                  EXPECT_EQ(nir_scalar_intrinsic_op(word),
+                            nir_intrinsic_load_deref);
+                  EXPECT_EQ(word.def->bit_size, 32u);
+               }
+            }
+         }
+      }
+      EXPECT_EQ(muladds, 1u);
+      ralloc_free(nir);
+   }
+
+   glsl_type_singleton_decref();
+}
+
+/* An INT8 matrix that needs the usual layout does not take the relabelled one
+ * from the 16-bit matrices of the shader. */
+TEST(AGX3Cmat, Int8ElementAccessKeepsF16Relabelled)
+{
+   glsl_type_singleton_init_or_ref();
+
+   nir_builder b = cmat16_builder();
+   build_cmat16_product(&b, GLSL_TYPE_FLOAT16, GLSL_TYPE_FLOAT,
+                        GLSL_MATRIX_LAYOUT_COLUMN_MAJOR, false, 0);
+   nir_def *a = build_cmat16_product(&b, GLSL_TYPE_INT8, GLSL_TYPE_INT,
+                                     GLSL_MATRIX_LAYOUT_COLUMN_MAJOR, false,
+                                     8192);
+   nir_cmat_insert(&b, a, nir_imm_intN_t(&b, 1, 8), a, nir_imm_int(&b, 0));
+   ASSERT_TRUE(agx_nir_lower_cmat(b.shader, true, false, true, false));
+   nir_validate_shader(b.shader, "after agx_nir_lower_cmat mixed sizes");
+
+   unsigned muladds = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_cmat_muladd_agx)
+            continue;
+         ++muladds;
+         const bool f16 = nir_intrinsic_src_type(intr) == nir_type_float16;
+         EXPECT_EQ(nir_intrinsic_saturate(intr),
+                   f16 ? AGX3_CMAT_MULADD_TRANSPOSE_B : 0u);
+      }
+   }
+   EXPECT_EQ(muladds, 2u);
+   ralloc_free(b.shader);
+
+   glsl_type_singleton_decref();
+}
+
+namespace {
+
+/* Lowers a 16x16 row-major load of an A operand from shared memory, through
+ * the pointer `point` builds from a variable of the type, and expects two
+ * loads of `bits` with exactly the alignment `align`. */
+template <typename F>
+static void
+expect_shared_loads(const char *name, const struct glsl_type *type,
+                    enum glsl_base_type element, unsigned stride,
+                    unsigned bits, unsigned align, F point)
+{
+   SCOPED_TRACE(name);
+   nir_builder b = cmat16_builder();
+   nir_variable *var =
+      nir_variable_create(b.shader, nir_var_mem_shared, type, "shared");
+   nir_deref_instr *ptr = point(&b, nir_build_deref_var(&b, var));
+   nir_cmat_load(&b, cmat16_var(&b, element, GLSL_CMAT_USE_A), &ptr->def,
+                 nir_imm_int(&b, stride), GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+   ASSERT_TRUE(agx_nir_lower_cmat(b.shader, true, false, true, false));
+   nir_validate_shader(b.shader, "after agx_nir_lower_cmat shared");
+
+   unsigned loads = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_deref)
+            continue;
+         nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+         if (!nir_deref_mode_is(deref, nir_var_mem_shared))
+            continue;
+         ++loads;
+         EXPECT_EQ(intr->def.bit_size, bits);
+         ASSERT_EQ(deref->deref_type, nir_deref_type_cast);
+         EXPECT_EQ(deref->cast.align_mul, align);
+         EXPECT_EQ(deref->cast.align_offset, 0u);
+      }
+   }
+   EXPECT_EQ(loads, 2u);
+   /* The variable is aligned to what the loads take, and only then. */
+   const unsigned element_bytes = glsl_base_type_bit_size(element) / 8;
+   EXPECT_EQ(var->data.alignment, align > element_bytes ? align : 0u);
+   ralloc_free(b.shader);
+}
+
+} /* namespace */
+
+/* Where a shared array starts is up to the driver, so one that matrices are
+ * loaded from in words is aligned to them. That needs every step from the
+ * variable to the matrix to be a multiple of a word; else the loads are of
+ * elements and claim no more than their alignment. */
+TEST(AGX3Cmat, SharedLoadsClaimOnlyKnownAlignment)
+{
+   glsl_type_singleton_init_or_ref();
+
+   const struct glsl_type *i8 = glsl_int8_t_type(), *u8 = glsl_uint8_t_type();
+   auto at = [](nir_builder *b, nir_deref_instr *d, unsigned i) {
+      return nir_build_deref_array_imm(b, d, i);
+   };
+   auto tile = [&](unsigned i, unsigned j) {
+      return [=](nir_builder *b, nir_deref_instr *d) {
+         return at(b, at(b, d, i), j);
+      };
+   };
+   /* An index no pass knows, times a factor. */
+   auto dynamic = [](nir_builder *b, unsigned factor) {
+      return nir_imul_imm(b, nir_load_local_invocation_index(b), factor);
+   };
+
+   expect_shared_loads("array", glsl_array_type(i8, 256, 0), GLSL_TYPE_INT8,
+                       16, 32, 4, [&](nir_builder *b, nir_deref_instr *d) {
+                          return at(b, d, 0);
+                       });
+   expect_shared_loads("array, offset 1", glsl_array_type(i8, 257, 0),
+                       GLSL_TYPE_INT8, 16, 8, 1,
+                       [&](nir_builder *b, nir_deref_instr *d) {
+                          return at(b, d, 1);
+                       });
+   expect_shared_loads("array, stride 17", glsl_array_type(i8, 272, 0),
+                       GLSL_TYPE_INT8, 17, 8, 1,
+                       [&](nir_builder *b, nir_deref_instr *d) {
+                          return at(b, d, 0);
+                       });
+   for (unsigned factor = 1; factor <= 16; factor *= 16) {
+      const bool known = factor == 16;
+      expect_shared_loads(known ? "array[16 * x]" : "array[x]",
+                          glsl_array_type(i8, 1024, 0), GLSL_TYPE_INT8, 16,
+                          known ? 32 : 8, known ? 4 : 1,
+                          [&](nir_builder *b, nir_deref_instr *d) {
+                             return nir_build_deref_array(
+                                b, d, dynamic(b, factor));
+                          });
+   }
+
+   /* uint8_t tiles[2][257]: tiles[1] starts at byte 257. */
+   const struct glsl_type *odd =
+      glsl_array_type(glsl_array_type(u8, 257, 0), 2, 0);
+   expect_shared_loads("tiles[1][0] of [2][257]", odd, GLSL_TYPE_UINT8, 16, 8,
+                       1, tile(1, 0));
+   expect_shared_loads("tiles[0][0] of [2][257]", odd, GLSL_TYPE_UINT8, 16, 32,
+                       4, tile(0, 0));
+   expect_shared_loads("tiles[x][0] of [2][257]", odd, GLSL_TYPE_UINT8, 16, 8,
+                       1, [&](nir_builder *b, nir_deref_instr *d) {
+                          return at(b, nir_build_deref_array(b, d, dynamic(b, 1)),
+                                    0);
+                       });
+   expect_shared_loads("tiles[x][0] of [2][260]",
+                       glsl_array_type(glsl_array_type(u8, 260, 0), 2, 0),
+                       GLSL_TYPE_UINT8, 16, 32, 4,
+                       [&](nir_builder *b, nir_deref_instr *d) {
+                          return at(b, nir_build_deref_array(b, d, dynamic(b, 1)),
+                                    0);
+                       });
+
+   /* A member of a structure, behind a byte. */
+   struct glsl_struct_field fields[2] = {
+      glsl_struct_field(i8, "pad"),
+      glsl_struct_field(glsl_array_type(i8, 256, 0), "data"),
+   };
+   expect_shared_loads("struct member", glsl_struct_type(fields, 2, "s", false),
+                       GLSL_TYPE_INT8, 16, 8, 1,
+                       [&](nir_builder *b, nir_deref_instr *d) {
+                          return at(b, nir_build_deref_struct(b, d, 1), 0);
+                       });
+
+   /* The other element types do not claim more than is known either. */
+   const struct glsl_type *f16_tiles =
+      glsl_array_type(glsl_array_type(glsl_float16_t_type(), 257, 0), 2, 0);
+   expect_shared_loads("float16_t tiles[1][0]", f16_tiles, GLSL_TYPE_FLOAT16,
+                       16, 16, 2, tile(1, 0));
+   expect_shared_loads("float16_t tiles[0][0]", f16_tiles, GLSL_TYPE_FLOAT16,
+                       16, 16, 4, tile(0, 0));
 
    glsl_type_singleton_decref();
 }

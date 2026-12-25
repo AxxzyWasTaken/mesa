@@ -187,7 +187,8 @@ TEST_F(Optimizer, AGX3ShuffleKeepsConstantDataInARegister)
                agx_builder *expected = agx_test_builder(mem_ctx);
                struct agx_shader_key key = {};
                key.dev.encoding = encoding;
-               key.dev.emit_agx3d = agx3d;
+               if (agx3d)
+                  agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
                actual->shader->key = &key;
                expected->shader->key = &key;
 
@@ -348,33 +349,64 @@ TEST_F(Optimizer, AGX3PreservesImmediateValueOperandsBeforeExtract)
    }
 }
 
-TEST_F(Optimizer, G17PPreservesHalfWidenBeforeFltnorm)
+TEST_F(Optimizer, AGX3FoldsHalfWidenIntoNormalizedPack)
 {
-   agx_builder *actual = agx_test_builder(mem_ctx);
-   agx_builder *expected = agx_test_builder(mem_ctx);
-   struct agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-   actual->shader->key = &key;
-   expected->shader->key = &key;
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      struct agx_shader_key key = {};
+      key.dev.encoding = enc;
 
-   agx_index lo = agx_temp(actual->shader, AGX_SIZE_32);
-   agx_index hi = agx_temp(actual->shader, AGX_SIZE_32);
-   agx_fmov_to(actual, lo, hx);
-   agx_fmov_to(actual, hi, hy);
-   agx_index packed = agx_temp(actual->shader, AGX_SIZE_16);
-   agx_fltnorm_agx3_to(actual, packed, lo, hi, AGX_FORMAT_U8NORM);
-   agx_unit_test(actual, packed);
+      /* An 8-bit pack reads each half directly, modifiers included, and a
+       * word lane beside it stays a word. A 16-bit pack keeps the widening. */
+      for (enum agx_format format : {AGX_FORMAT_U8NORM, AGX_FORMAT_S8NORM,
+                                     AGX_FORMAT_U16NORM, AGX_FORMAT_S16NORM}) {
+         SCOPED_TRACE(format);
+         const bool folds =
+            format == AGX_FORMAT_U8NORM || format == AGX_FORMAT_S8NORM;
+         agx_builder *actual = agx_test_builder(mem_ctx);
+         agx_builder *expected = agx_test_builder(mem_ctx);
+         for (agx_builder *b : {actual, expected}) {
+            b->shader->key = &key;
+            const auto channel = [&](agx_index half) {
+               /* Allocated on both sides so later values number the same. */
+               agx_index wide = agx_temp(b->shader, AGX_SIZE_32);
+               if (b == expected && folds)
+                  return half;
+               agx_fmov_to(b, wide, half);
+               return wide;
+            };
+            agx_index red = channel(hx);
+            agx_index green = channel(agx_neg(hy));
+            agx_index blue = channel(agx_abs(hz));
+            agx_index rg = agx_temp(b->shader, AGX_SIZE_16);
+            agx_index ba = agx_temp(b->shader, AGX_SIZE_16);
+            rg.channels_m1 = ba.channels_m1 = folds ? 0 : 1;
+            agx_fltnorm_agx3_to(b, rg, red, green, format);
+            agx_fltnorm_agx3_to(b, ba, blue, wz, format);
+            agx_unit_test(b, rg);
+            agx_unit_test(b, ba);
+         }
+         agx_optimize_and_dce(actual->shader);
+         ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+      }
 
-   lo = agx_temp(expected->shader, AGX_SIZE_32);
-   hi = agx_temp(expected->shader, AGX_SIZE_32);
-   agx_fmov_to(expected, lo, hx);
-   agx_fmov_to(expected, hi, hy);
-   packed = agx_temp(expected->shader, AGX_SIZE_16);
-   agx_fltnorm_agx3_to(expected, packed, lo, hi, AGX_FORMAT_U8NORM);
-   agx_unit_test(expected, packed);
-
-   agx_optimize_and_dce(actual->shader);
-   ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+      /* Neither a half uniform nor RGB10A2 has a half form. */
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      for (agx_builder *b : {actual, expected}) {
+         b->shader->key = &key;
+         agx_index uniform = agx_temp(b->shader, AGX_SIZE_32);
+         agx_fmov_to(b, uniform, agx_uniform(8, AGX_SIZE_16));
+         agx_index packed = agx_temp(b->shader, AGX_SIZE_16);
+         agx_fltnorm_agx3_to(b, packed, uniform, wx, AGX_FORMAT_U8NORM);
+         agx_unit_test(b, packed);
+         agx_index half = agx_temp(b->shader, AGX_SIZE_32);
+         agx_fmov_to(b, half, hx);
+         agx_unit_test(b, agx_pack_rgb10a2_agx3(b, half, wx, wy, wz));
+      }
+      agx_optimize_and_dce(actual->shader);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+   }
 }
 
 TEST_F(Optimizer, G18GPreservesEpilogConversions)
@@ -386,8 +418,7 @@ TEST_F(Optimizer, G18GPreservesEpilogConversions)
    agx_builder *actual = agx_test_builder(mem_ctx);
    agx_builder *expected = agx_test_builder(mem_ctx);
    struct agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    for (agx_builder *b : {actual, expected}) {
       b->shader->key = &key;
       agx_index wide = agx_temp(b->shader, AGX_SIZE_32);
@@ -428,7 +459,8 @@ TEST_F(Optimizer, AGX3KeepsMovesAfterProjectiveMultiply)
          agx_builder *expected = agx_test_builder(mem_ctx);
          struct agx_shader_key key = {};
          key.dev.encoding = target.encoding;
-         key.dev.emit_agx3d = target.emit_agx3d;
+         if (target.emit_agx3d)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
          for (agx_builder *b : {actual, expected}) {
             b->shader->key = &key;
             agx_index rcp = agx_persp_rcp_agx3(b, wx, 3);
@@ -930,7 +962,8 @@ TEST_F(Optimizer, Agx3bFoldsSaturateIntoFfmaFaddAndFmul)
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
       key.dev.encoding = c.enc;
-      key.dev.emit_agx3d = c.emit_agx3d;
+      if (c.emit_agx3d)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
 
       agx_index x = agx_preload(b, wx), y = agx_preload(b, wy),
@@ -979,8 +1012,7 @@ TEST_F(Optimizer, G18gFoldsSaturateAndNarrowIntoFaddFmulFfma)
    for (const Case &c : cases) {
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
 
       agx_index x = agx_preload(b, wx), y = agx_preload(b, wy),
@@ -1018,8 +1050,7 @@ TEST_F(Optimizer, G18gFoldsSaturateAndNarrowIntoFaddFmulFfma)
    for (bool narrow : {false, true}) {
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
 
       agx_index x = agx_preload(b, wx), y = agx_preload(b, wy);
@@ -1594,9 +1625,8 @@ TEST_F(Optimizer, AGX3CMirrorTwoNegatedMoves)
          SCOPED_TRACE(testing::Message() << agx3d << absolute);
          agx_builder *b = agx_test_builder(mem_ctx);
          agx_shader_key key = {};
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-         key.dev.chip = agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17S;
-         key.dev.emit_agx3d = agx3d;
+         agx_device_key_set_target(&key.dev,
+                                   agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17S);
          b->shader->key = &key;
 
          agx_index x = agx_temp(b->shader, AGX_SIZE_32);
@@ -2562,22 +2592,12 @@ TEST_F(Optimizer, G17PSelectGuardImmediateBoundary)
 
 TEST_F(Optimizer, AGX3CSelectGuardFoldsAndPacksToBinary)
 {
-   const struct {
-      enum agx_chip chip;
-      bool emit_agx3d;
-   } targets[] = {
-      {AGX_CHIP_G17S, false},
-      {AGX_CHIP_G18G, true},
-   };
-
-   for (const auto &t : targets) {
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
       for (unsigned guard : {3u, 5u}) {
          agx_builder *b = agx_test_builder(mem_ctx);
          struct agx_shader_key key = {};
          struct agx_shader_info info = {};
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-         key.dev.chip = t.chip;
-         key.dev.emit_agx3d = t.emit_agx3d;
+         agx_device_key_set_target(&key.dev, chip);
          b->shader->key = &key;
          b->shader->out = &info;
          b->shader->stage = MESA_SHADER_COMPUTE;
@@ -2628,25 +2648,13 @@ TEST_F(Optimizer, AGX3CSelectGuardFoldsAndPacksToBinary)
  * on M5 Max. */
 TEST_F(Optimizer, AGX3FoldedCompareFeedingIaddPacksToBinary)
 {
-   const struct {
-      enum agx_isa_encoding encoding;
-      enum agx_chip chip;
-      bool emit_agx3d;
-   } targets[] = {
-      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
-   };
-
-   for (const auto &t : targets) {
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
       for (bool via_select : {false, true}) {
          for (unsigned lhs : {1u, 5u}) {
             agx_builder *b = agx_test_builder(mem_ctx);
             struct agx_shader_key key = {};
             struct agx_shader_info info = {};
-            key.dev.encoding = t.encoding;
-            key.dev.chip = t.chip;
-            key.dev.emit_agx3d = t.emit_agx3d;
+            agx_device_key_set_target(&key.dev, chip);
             b->shader->key = &key;
             b->shader->out = &info;
             b->shader->stage = MESA_SHADER_COMPUTE;
@@ -2680,7 +2688,7 @@ TEST_F(Optimizer, AGX3FoldedCompareFeedingIaddPacksToBinary)
                   iadds++;
                   EXPECT_FALSE(I->src[0].type == AGX_INDEX_IMMEDIATE &&
                                I->src[1].type == AGX_INDEX_IMMEDIATE)
-                     << "chip " << t.chip << " select " << via_select;
+                     << "chip " << chip << " select " << via_select;
                }
             }
             EXPECT_EQ(compares, 0u);
@@ -2693,7 +2701,7 @@ TEST_F(Optimizer, AGX3FoldedCompareFeedingIaddPacksToBinary)
             struct util_dynarray binary;
             util_dynarray_init(&binary, mem_ctx);
             EXPECT_TRUE(agx3_pack_binary(b->shader, &binary))
-               << "chip " << t.chip << " select " << via_select << " lhs "
+               << "chip " << chip << " select " << via_select << " lhs "
                << lhs;
             EXPECT_GT(binary.size, 0u);
          }
@@ -2791,7 +2799,8 @@ TEST_F(Optimizer, Agx3bFoldsUnmodifiedHalfGprIntoFfma)
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
       key.dev.encoding = c.enc;
-      key.dev.emit_agx3d = c.emit_agx3d;
+      if (c.emit_agx3d)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
 
       agx_index half = agx_preload(b, hx);
@@ -2901,7 +2910,8 @@ TEST_F(Optimizer, Agx3bFoldsUnmodifiedHalfGprIntoFadd)
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
       key.dev.encoding = c.enc;
-      key.dev.emit_agx3d = c.emit_agx3d;
+      if (c.emit_agx3d)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
 
       agx_index half0 = agx_preload(b, hx);
@@ -3024,7 +3034,8 @@ TEST_F(Optimizer, Agx3bFoldsZeroExtendedHalfIntoIadd)
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
       key.dev.encoding = c.enc;
-      key.dev.emit_agx3d = c.emit_agx3d;
+      if (c.emit_agx3d)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
 
       agx_index h0 = agx_preload(b, hx);
@@ -3084,8 +3095,7 @@ TEST_F(Optimizer, G18gWideningIntIaddPreservesAndLegalizes)
    for (const Case &c : cases) {
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
 
       agx_index h = agx_preload(b, hx);
@@ -4072,9 +4082,7 @@ TEST_F(Optimizer, Agx3bFoldHalfGprIntoFmulAndFfma)
 
    {
       struct agx_shader_key key = {};
-      key.dev.chip = AGX_CHIP_G18G;
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
 
       for (unsigned shape = 0; shape < 3; ++shape) {
          agx_builder *b = agx_test_builder(mem_ctx);
@@ -4173,7 +4181,8 @@ TEST_F(Optimizer, ConvertU8MaskFoldAGX3C)
       agx_builder *expected = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
       key.dev.encoding = c.encoding;
-      key.dev.emit_agx3d = c.emit_agx3d;
+      if (c.emit_agx3d)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
 
       for (agx_builder *b : {actual, expected}) {
          b->shader->key = &key;
@@ -4320,7 +4329,8 @@ TEST_F(Optimizer, Agx3FusedBf16Narrow)
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
       key.dev.encoding = c.enc;
-      key.dev.emit_agx3d = c.emit_agx3d;
+      if (c.emit_agx3d)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       b->shader->key = &key;
 
       agx_index a = agx_preload(b, wx);
@@ -4558,7 +4568,8 @@ TEST_F(Optimizer, Agx3SrsqrtGuardsModifierImmediateSaturateAndNarrow)
       SCOPED_TRACE(t.name);
       struct agx_shader_key key = {};
       key.dev.encoding = t.enc;
-      key.dev.emit_agx3d = t.emit_agx3d;
+      if (t.emit_agx3d)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
 
       /* 1. Modified half source (from f16 or widened f32) must not fold into
        * SRSQRT because agx3_alu_sqrt_step_half only encodes plain halves. */

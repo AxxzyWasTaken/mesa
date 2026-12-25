@@ -22,11 +22,15 @@ enum libagx_imm_write_kind {
    /* *address = value. */
    LIBAGX_IMM_WRITE_STORE = 0,
 
-   /* Reset a poly_heap descriptor at address. On exhaustion, first raise the
-    * device status word at the byte offset in value relative to address to
-    * the exhausted slot's size in MiB (atomic max, at least 1). */
+   /* Reset a poly_heap descriptor at address. If a request got nothing, first
+    * raise the device status word at the byte offset in value relative to
+    * address (atomic max): to the slot's size in MiB if a larger slot may help,
+    * else to LIBAGX_HEAP_REPORT_SIZE. */
    LIBAGX_IMM_WRITE_HEAP_RESET = 1,
 };
+
+/* Less than the size of any slot in MiB */
+#define LIBAGX_HEAP_REPORT_SIZE 1u
 
 struct libagx_imm_write {
    DEVICE(uint32_t) address;

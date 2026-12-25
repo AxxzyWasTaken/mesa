@@ -337,21 +337,8 @@ hk_nir_tex_needs_lod_bias(const nir_tex_instr *tex)
    return true;
 }
 
-bool
-hk_nir_has_lod_bias_ops(const nir_shader *nir)
-{
-   nir_foreach_function_impl(impl, nir) {
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_tex &&
-                hk_nir_tex_needs_lod_bias(nir_instr_as_tex(instr)))
-               return true;
-         }
-      }
-   }
-   return false;
-}
-
+/* The load may be a wider one: the clamp-to-0 index follows the sampler index,
+ * and the two are vectorized where a shader needs both. */
 static bool
 can_resolve_clamp0_lod_bias_addr(nir_scalar s)
 {
@@ -362,7 +349,7 @@ can_resolve_clamp0_lod_bias_addr(nir_scalar s)
    nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
    return (load->intrinsic == nir_intrinsic_load_global_constant ||
            load->intrinsic == nir_intrinsic_load_global_constant_offset) &&
-          load->def.bit_size == 16 && load->def.num_components == 1;
+          load->def.bit_size == 16;
 }
 
 static nir_def *
@@ -374,11 +361,13 @@ resolve_clamp0_lod_bias_addr(nir_builder *b, nir_scalar s,
    if (instr->type != nir_instr_type_intrinsic)
       return NULL;
    nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
-   if (load->intrinsic == nir_intrinsic_load_global_constant &&
-       load->def.bit_size == 16 && load->def.num_components == 1) {
+   if (load->def.bit_size != 16)
+      return NULL;
+   /* From the start of the load. */
+   clamp0_delta_B += 2 * s.comp;
+   if (load->intrinsic == nir_intrinsic_load_global_constant) {
       return nir_iadd_imm(b, load->src[0].ssa, clamp0_delta_B);
-   } else if (load->intrinsic == nir_intrinsic_load_global_constant_offset &&
-              load->def.bit_size == 16 && load->def.num_components == 1) {
+   } else if (load->intrinsic == nir_intrinsic_load_global_constant_offset) {
       if (clamp0_delta_B > 0) {
          nir_def *offset =
             nir_iadd_imm(b, load->src[1].ssa, (uint32_t)clamp0_delta_B);
@@ -570,13 +559,120 @@ lower_gen9_post_desc_biased_lod_query(
    nir_def_rewrite_uses_after(&tex->def, result);
 }
 
+/* Add a Gen4 sampler's LOD bias to a sample's operands, as nir_lower_tex's
+ * lower_sampler_lod_bias() does. */
+static void
+add_sampler_lod_bias(nir_builder *b, nir_tex_instr *tex, nir_def *bias)
+{
+   if (tex->op == nir_texop_txd) {
+      nir_def *ddx = nir_f2f32(b, nir_steal_tex_src(tex, nir_tex_src_ddx));
+      nir_def *ddy = nir_f2f32(b, nir_steal_tex_src(tex, nir_tex_src_ddy));
+      nir_def *scale = nir_fexp2(b, nir_f2f32(b, bias));
+
+      nir_tex_instr_add_src(tex, nir_tex_src_ddx, nir_fmul(b, ddx, scale));
+      nir_tex_instr_add_src(tex, nir_tex_src_ddy, nir_fmul(b, ddy, scale));
+   } else if (tex->op == nir_texop_tex) {
+      tex->op = nir_texop_txb;
+      nir_tex_instr_add_src(tex, nir_tex_src_bias, bias);
+   } else {
+      nir_tex_src_type src =
+         tex->op == nir_texop_txl ? nir_tex_src_lod : nir_tex_src_bias;
+
+      nir_def *orig = nir_steal_tex_src(tex, src);
+      if (orig)
+         bias = nir_fadd(b, bias, nir_f2f16(b, orig));
+
+      nir_tex_instr_add_src(tex, src, bias);
+   }
+}
+
+/* Whether a Gen4 sampler's LOD bias is applied to this sample at compile time,
+ * and the bias to add. */
+static bool
+known_lod_bias(const nir_tex_instr *tex,
+               const struct hk_sampler_bias_lookup *lookup, float *bias)
+{
+   struct hk_known_sampler_bias known;
+   if (!lookup || !lookup->known(tex, lookup->state, &known))
+      return false;
+
+   /* See hk_lower_g17p_sampler_bias() for why +1/64 does nothing here. */
+   const bool noop =
+      known.nearest_mip_adjustment_only && hk_tex_level_is_zero(tex);
+   *bias = noop ? 0.0f : known.bias;
+   const bool cube_shadow =
+      tex->is_shadow && tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE;
+   if (*bias == 0.0f) {
+      /* On AGX3B, g17p_sample_shape() rejects an immediate level or bias on a
+       * cube comparison; a loaded zero bias keeps it in a register instead of
+       * leaving the application's constant as an immediate. Keep folding
+       * implicit level, explicit level 0, and per-lane level or bias. */
+      if (lookup->immediate_level && cube_shadow) {
+         if (tex->op == nir_texop_txl && !hk_tex_level_is_zero(tex)) {
+            const int lod = nir_tex_instr_src_index(tex, nir_tex_src_lod);
+            if (lod >= 0 && nir_src_is_const(tex->src[lod].src))
+               return false;
+         } else if (tex->op == nir_texop_txb) {
+            const int b = nir_tex_instr_src_index(tex, nir_tex_src_bias);
+            if (b >= 0 && nir_src_is_const(tex->src[b].src))
+               return false;
+         }
+      }
+      return true;
+   }
+
+   /* AGX2 reads the level from a uniform, which the preamble fills from the
+    * descriptor, while a constant would take a register. AGX3B has an
+    * immediate, but g17p_sample_shape() takes a cube comparison's level or bias
+    * only in a register and otherwise refuses the whole shader. Load the bias
+    * in both cases. */
+   return lookup->immediate_level && !cube_shadow;
+}
+
+static bool
+fold_known_lod_bias_tex(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   float bias;
+   if (!hk_nir_tex_needs_lod_bias(tex) ||
+       (tex->backend_flags & AGX_TEXTURE_FLAG_LOD_BIAS_APPLIED) ||
+       !known_lod_bias(tex, data, &bias))
+      return false;
+
+   tex->backend_flags |= AGX_TEXTURE_FLAG_LOD_BIAS_APPLIED;
+   if (bias == 0.0f)
+      return true;
+
+   /* The descriptor holds the bias as fp16 (hk_sampled_image_descriptor), so
+    * the constant rounds like the loaded value does. */
+   b->cursor = nir_before_instr(&tex->instr);
+   add_sampler_lod_bias(b, tex, nir_imm_float16(b, bias));
+   return true;
+}
+
+/* A Gen4 sampler word has no LOD-bias field, so shaders load each sampler's
+ * bias from its descriptor and add it to every sample. Do that at compile time
+ * where the pipeline layout fixes the sampler. A sample whose sampler has no
+ * bias then stays as it is: it needs no load, an implicit LOD needs no bias
+ * operand, and a constant level stays an immediate.
+ *
+ * This marks the samples it handles for the lowerings of the other samplers:
+ * agx_nir_lower_*texture_early() and hk_nir_lower_lod_bias_post_desc(). */
+bool
+hk_nir_fold_known_lod_bias(nir_shader *nir,
+                           const struct hk_sampler_bias_lookup *lookup)
+{
+   return nir_shader_tex_pass(nir, fold_known_lod_bias_tex,
+                              nir_metadata_control_flow, (void *)lookup);
+}
+
 static bool
 lower_lod_bias_post_desc_tex(
    nir_builder *b, nir_tex_instr *tex, unsigned descriptor_generation,
    const struct hk_sampled_image_descriptor_layout *native, unsigned delta_B,
    unsigned clamp0_delta_B, struct util_dynarray *cache)
 {
-   if (!hk_nir_tex_needs_lod_bias(tex))
+   if (!hk_nir_tex_needs_lod_bias(tex) ||
+       (tex->backend_flags & AGX_TEXTURE_FLAG_LOD_BIAS_APPLIED))
       return false;
 
    const int handle_idx =
@@ -619,25 +715,8 @@ lower_lod_bias_post_desc_tex(
    if (tex->op == nir_texop_lod && descriptor_generation == 9 &&
        nir_tex_instr_src_index(tex, nir_tex_src_texture_handle) >= 0) {
       lower_gen9_post_desc_biased_lod_query(b, tex, bias, bias_addr, native);
-   } else if (tex->op == nir_texop_txd) {
-      nir_def *ddx = nir_f2f32(b, nir_steal_tex_src(tex, nir_tex_src_ddx));
-      nir_def *ddy = nir_f2f32(b, nir_steal_tex_src(tex, nir_tex_src_ddy));
-      nir_def *scale = nir_fexp2(b, nir_f2f32(b, bias));
-
-      nir_tex_instr_add_src(tex, nir_tex_src_ddx, nir_fmul(b, ddx, scale));
-      nir_tex_instr_add_src(tex, nir_tex_src_ddy, nir_fmul(b, ddy, scale));
-   } else if (tex->op == nir_texop_tex) {
-      tex->op = nir_texop_txb;
-      nir_tex_instr_add_src(tex, nir_tex_src_bias, bias);
    } else {
-      nir_tex_src_type src =
-         tex->op == nir_texop_txl ? nir_tex_src_lod : nir_tex_src_bias;
-
-      nir_def *orig = nir_steal_tex_src(tex, src);
-      if (orig)
-         bias = nir_fadd(b, bias, nir_f2f16(b, orig));
-
-      nir_tex_instr_add_src(tex, src, bias);
+      add_sampler_lod_bias(b, tex, bias);
    }
 
    return true;
@@ -680,6 +759,36 @@ hk_nir_lower_lod_bias_post_desc(nir_shader *nir, unsigned descriptor_generation)
    }
 
    return progress;
+}
+
+uint8_t
+hk_nir_gen4_lod_bias_trigger_mask(const nir_shader *nir,
+                                  const struct hk_sampler_bias_lookup *lookup)
+{
+   uint8_t mask = 0;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            const nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (!hk_nir_tex_needs_lod_bias(tex))
+               continue;
+            float bias;
+            if (known_lod_bias(tex, lookup, &bias))
+               continue;
+
+            mask |= HK_LOD_BIAS_EMU_ALL;
+            if (!hk_tex_level_is_zero(tex))
+               mask |= HK_LOD_BIAS_EMU_NONZERO_ONLY;
+            if (mask == HK_LOD_BIAS_EMU_MASK)
+               return mask;
+         }
+      }
+   }
+
+   return mask;
 }
 
 uint8_t
@@ -775,8 +884,15 @@ rewrite_g17p_unbiased_handle(nir_builder *b, nir_scalar s,
    }
 
    nir_alu_instr *alu = nir_instr_as_alu(instr);
-   if (alu->op == nir_op_iand)
-      return unbiased_idx;
+   if (alu->op == nir_op_iand) {
+      /* Keep the mask, by which hk_is_border_emulation_if() knows the probes of
+       * the custom-border emulation. */
+      const unsigned mask =
+         can_resolve_clamp0_lod_bias_addr(nir_scalar_chase_alu_src(s, 0)) ? 1
+                                                                          : 0;
+      return nir_iand(b, unbiased_idx,
+                      nir_mov_scalar(b, nir_scalar_chase_alu_src(s, mask)));
+   }
 
    assert(alu->op == nir_op_bcsel);
    nir_def *cond = nir_mov_scalar(b, nir_scalar_chase_alu_src(s, 0));
@@ -947,8 +1063,9 @@ hk_nir_clear_combined_bias_flags(nir_shader *nir)
             if (instr->type != nir_instr_type_tex)
                continue;
             nir_tex_instr *tex = nir_instr_as_tex(instr);
-            const unsigned clear =
-               HK_TEXTURE_FLAG_COMBINED_BIAS | HK_TEXTURE_FLAG_CLAMP_TO_1_ALT;
+            const unsigned clear = HK_TEXTURE_FLAG_COMBINED_BIAS |
+                                   HK_TEXTURE_FLAG_CLAMP_TO_1_ALT |
+                                   AGX_TEXTURE_FLAG_LOD_BIAS_APPLIED;
             if (tex->backend_flags & clear) {
                tex->backend_flags &= ~clear;
                impl_progress = true;

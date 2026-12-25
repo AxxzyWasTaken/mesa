@@ -181,6 +181,11 @@ struct spill_block {
    uint32_t cycles;
    bool in_loop;
 
+   /* Loop headers: values read in the loop, and the loop's own peak pressure.
+    * Set by the first loop_room_for_live_through() call. */
+   BITSET_WORD *loop_used;
+   unsigned loop_peak;
+
    /* Next-use maps at the start/end of the block */
    struct next_uses next_use_in;
    struct next_uses next_use_out;
@@ -242,8 +247,8 @@ struct spill_ctx {
     */
    agx_instr **remat;
 
-   /* AGX3 instructions the spiller may repeat to reload a value (see
-    * can_repeat_alu and can_remat_load), indexed by the node holding their
+   /* Instructions the spiller may repeat to reload a value (see can_repeat_alu,
+    * can_repeat_interp and can_remat_load), indexed by the node holding their
     * result or one component of it, and that component. NULL for other nodes.
     */
    agx_instr **repeat;
@@ -627,6 +632,98 @@ can_repeat_alu(const agx_context *ctx, const agx_instr *I)
    }
 
    return true;
+}
+
+/*
+ * Interpolating a varying again gives the same value anywhere in the program,
+ * needs no registers and reads no memory, so it beats a fill. Fragment shaders
+ * that sample many textures read their varyings from the first block to the
+ * last, and arithmetic on a varying could not be repeated either as long as the
+ * varying itself could not.
+ *
+ * AGX3 divides by w in software: persp_mul_agx3 scales interp_agx3 by 1/w. That
+ * 1/w is itself repeated as center_rcp_w_agx3 (see record_center_rcp_w()).
+ * Interpolation at a sample or the centroid reads an itrcoords_agx3 token,
+ * which the packer traces to its producer, so the token must not be renamed or
+ * reloaded: leave those alone.
+ */
+static bool
+can_repeat_interp(const agx_context *ctx, const agx_instr *I)
+{
+   switch (I->op) {
+   case AGX_OPCODE_ITER:
+   case AGX_OPCODE_ITERPROJ:
+      break;
+   case AGX_OPCODE_INTERP_AGX3:
+      if (I->src[1].type != AGX_INDEX_IMMEDIATE)
+         return false;
+      break;
+   case AGX_OPCODE_PERSP_MUL_AGX3:
+      break;
+   default:
+      return false;
+   }
+
+   if (ctx->stage != MESA_SHADER_FRAGMENT || !ctx->key || ctx->is_preamble ||
+       I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].memory || I->agx3_tex_coord_stage ||
+       I->agx3_tex_coord_component || I->agx3_tex_coord_start)
+      return false;
+
+   agx_foreach_src(I, s) {
+      if (I->src[s].type != AGX_INDEX_IMMEDIATE &&
+          (I->src[s].type != AGX_INDEX_NORMAL || I->src[s].memory))
+         return false;
+   }
+
+   return true;
+}
+
+/*
+ * An AGX3 fragment shader without implicit derivatives marks its first
+ * interpolation as the start of its input. Repeating can leave the original
+ * one dead and move the mark into a branch, so require a sample or derivative,
+ * after which agx3_pack_binary() leaves the mark out.
+ */
+static bool
+may_repeat_interp(agx_context *ctx)
+{
+   if (ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble || !ctx->key)
+      return false;
+
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding))
+      return true;
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE || I->op == AGX_OPCODE_DFDX ||
+          I->op == AGX_OPCODE_DFDY)
+         return true;
+   }
+
+   return false;
+}
+
+/* Let 1/w be repeated from its coefficient register. */
+static void
+record_center_rcp_w(agx_context *ctx, void *memctx, const agx_instr *rhw,
+                    const agx_instr *rcp, agx_instr **repeat)
+{
+   if (!rhw || rcp->src[0].type != AGX_INDEX_NORMAL ||
+       rhw->dest[0].value != rcp->src[0].value ||
+       rhw->interpolation != AGX_INTERPOLATION_CENTER ||
+       rhw->src[0].type != AGX_INDEX_IMMEDIATE ||
+       rhw->src[1].type != AGX_INDEX_IMMEDIATE ||
+       rhw->src[0].value != rcp->imm || rcp->dest[0].type != AGX_INDEX_NORMAL ||
+       rcp->dest[0].memory)
+      return;
+
+   /* Keep the recipe outside the original instruction stream. */
+   agx_builder b = {.shader = ctx};
+   agx_instr *I = agx_alloc_instr(&b, AGX_OPCODE_CENTER_RCP_W_AGX3, 1, 0);
+   ralloc_steal(memctx, I);
+   I->dest[0] = rcp->dest[0];
+   I->imm = rcp->imm;
+   repeat[rcp->dest[0].value] = I;
 }
 
 static bool
@@ -1102,6 +1199,7 @@ can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
     * reloads. */
    if (L->op != AGX_OPCODE_DEVICE_LOAD && L->op != AGX_OPCODE_COLLECT &&
        plan_remat_alu_tree(ctx, node, room, plan->tree, &plan->tree_len)) {
+      bool has_rcp_w = false;
       for (unsigned t = 0; t < plan->tree_len; ++t) {
          const agx_instr *T = ctx->repeat[plan->tree[t]];
          uint32_t mask = 0;
@@ -1112,7 +1210,15 @@ can_reload_by_repeat(struct spill_ctx *ctx, unsigned node,
             }
          }
          plan->tree_remat_mask[t] = mask;
+         has_rcp_w |= T->op == AGX_OPCODE_CENTER_RCP_W_AGX3;
       }
+
+      /* Varyings share 1/w. Do not divide again while it is in a register. */
+      struct repeat_plan shared = {0};
+      if (has_rcp_w &&
+          plan_repeat_dag(ctx, node, regs, room, in_loop, &shared) &&
+          shared.tree_len < plan->tree_len)
+         *plan = shared;
       return true;
    }
 
@@ -1164,6 +1270,13 @@ repeat_to(agx_builder *b, const agx_instr *L, agx_index dst, unsigned comp)
    I->src = src;
    I->nr_dests = 1;
    memcpy(src, L->src, sizeof(*src) * L->nr_srcs);
+
+   /* Interpolate just the component that is reloaded */
+   if ((L->op == AGX_OPCODE_ITER || L->op == AGX_OPCODE_ITERPROJ) &&
+       agx_channels(dst) < L->channels) {
+      src[0].value += comp;
+      I->channels = agx_channels(dst);
+   }
 
    /* Sources are renamed to their reaching copies by SSA repair */
    dest[0] = dst;
@@ -2192,7 +2305,7 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
    }
 
    agx_foreach_phi_in_block(succ, I) {
-      if (!I->dest[0].memory)
+      if (!I->dest[0].memory || I->src[s].type == AGX_INDEX_UNDEF)
          continue;
 
       agx_builder b =
@@ -2426,7 +2539,8 @@ insert_coupling_code(struct spill_ctx *ctx, agx_block *pred, agx_block *succ)
              */
             if (I->src[s].type != AGX_INDEX_NORMAL) {
                assert(I->src[s].type == AGX_INDEX_IMMEDIATE ||
-                      I->src[s].type == AGX_INDEX_UNIFORM);
+                      I->src[s].type == AGX_INDEX_UNIFORM ||
+                      I->src[s].type == AGX_INDEX_UNDEF);
 
                continue;
             }
@@ -2695,7 +2809,9 @@ agx_spill_hoist_st_tile(const agx_context *ctx, const agx_instr *I)
     * instructions to remain contiguous right before STOP, with no intervening
     * spills, reloads, or rematerialized ALU. */
    return ctx->agx3_mrt_tile_ops_ordered && I->op == AGX_OPCODE_ST_TILE &&
-          ctx->key->fs.nr_samples <= 1 && !ctx->key->g17p_emrt;
+          ctx->key->fs.nr_samples <= 1 && !ctx->key->g17p_emrt &&
+          !(agx_is_g18g(&ctx->key->dev) && ctx->any_interlock &&
+            list_length(&ctx->blocks) > 1);
 }
 
 static agx_cursor
@@ -3284,6 +3400,10 @@ min_algorithm(struct spill_ctx *ctx)
  * the loop's own peak pressure leaves for the others, which are live through
  * the loop. Rematerializable values are evicted first, so they count only
  * where an instruction reads or writes them.
+ *
+ * Every enclosing loop dry-runs this loop's blocks before the real pass gets to
+ * them. Until then the real pass has only changed blocks before the header, and
+ * nothing read here depends on those, so one walk serves every call.
  */
 
 static bool
@@ -3308,9 +3428,17 @@ is_evictable_post_loop_repeat(const struct spill_ctx *ctx, unsigned v,
 }
 
 static unsigned
-loop_room_for_live_through(struct spill_ctx *ctx, BITSET_WORD *used)
+loop_room_for_live_through(struct spill_ctx *ctx, const BITSET_WORD **out_used)
 {
    agx_block *header = ctx->block;
+   struct spill_block *hsb = spill_block(ctx, header);
+   if (hsb->loop_used) {
+      *out_used = hsb->loop_used;
+      return ctx->k > hsb->loop_peak ? ctx->k - hsb->loop_peak : 0;
+   }
+
+   BITSET_WORD *used =
+      rzalloc_array(ctx->memctx, BITSET_WORD, BITSET_WORDS(ctx->n));
    unsigned last = header->index;
    agx_foreach_predecessor(header, pred) {
       last = MAX2(last, (*pred)->index);
@@ -3414,6 +3542,9 @@ loop_room_for_live_through(struct spill_ctx *ctx, BITSET_WORD *used)
    util_dynarray_fini(&touched);
    free(live);
    free(through);
+   hsb->loop_used = used;
+   hsb->loop_peak = peak;
+   *out_used = used;
    return ctx->k > peak ? ctx->k - peak : 0;
 }
 
@@ -3448,12 +3579,11 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
    /* Sort by next-use distance */
    util_qsort_r(candidates, j, sizeof(struct candidate), cmp_dist, ctx);
 
-   BITSET_WORD *used = NULL;
+   const BITSET_WORD *used = NULL;
    BITSET_WORD *pre_W = NULL;
    unsigned room = 0;
    if (!ctx->remat_only) {
-      used = BITSET_CALLOC(ctx->n);
-      room = loop_room_for_live_through(ctx, used);
+      room = loop_room_for_live_through(ctx, &used);
       /* Carry a value not read inside the loop only if it is already resident
        * on entry from a forward predecessor; filling an already-spilled
        * live-through value on the preheader edge wastes a fill and ties up
@@ -3518,7 +3648,6 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
    assert(ctx->nW <= ctx->k ||
           (ctx->remat_only && ctx->nW <= AGX_NUM_REGS));
    free(pre_W);
-   free(used);
 }
 
 /*
@@ -3622,6 +3751,9 @@ compute_w_entry(struct spill_ctx *ctx)
          bool found = false;
 
          agx_index src = I->src[agx_predecessor_index(ctx->block, *pred)];
+         if (src.type == AGX_INDEX_UNDEF)
+            continue;
+
          if (src.type != AGX_INDEX_NORMAL) {
             n_needs_store++;
             continue;
@@ -5122,6 +5254,18 @@ instr_min_spill_k(const agx_context *ctx, const agx_instr *I,
    return src_size + dest_size;
 }
 
+/* Registers RA will keep out of the spiller's reach in a program that spills.
+ * AGX2 keeps scratch registers for memory parallel copies. AGX3 finds them on
+ * each phi edge, so only the ordinary prefix is lost. */
+static unsigned
+spill_reserved_registers(const agx_context *ctx)
+{
+   const unsigned reserved = agx_reserved_registers(ctx);
+   return agx_has_spill_pcopy_prefix(ctx)
+             ? MAX2(reserved, AGX2_SPILL_PCOPY_PREFIX)
+             : reserved;
+}
+
 unsigned
 agx_spill_min_registers(const agx_context *ctx)
 {
@@ -5147,7 +5291,7 @@ agx_spill_min_registers(const agx_context *ctx)
    if (widths != stack_widths)
       free(widths);
 
-   return max_k + MAX2(agx_reserved_registers(ctx), 8);
+   return max_k + spill_reserved_registers(ctx);
 }
 
 /* Fragment material shaders carry sets of x*c +/- x and (x+a)*c + b
@@ -5422,15 +5566,14 @@ join_repeat_halves(agx_context *ctx, unsigned k, unsigned n,
 void
 agx_spill(agx_context *ctx, unsigned k, bool remat_only)
 {
-   /* Spilling needs extra registers for memory-memory swaps, plus enough
-    * register budget to hold every instruction's simultaneous late-kill
-    * sources and destinations without evicting an operand of the current
-    * instruction. Rematerializing inserts no swaps, but must still leave room
-    * for the registers RA reserves at the bottom of the file, which is four
-    * for an AGX3 divergent shuffle.
+   /* Spilling needs the registers RA reserves, plus enough register budget to
+    * hold every instruction's simultaneous late-kill sources and destinations
+    * without evicting an operand of the current instruction. Rematerializing
+    * inserts no swaps, but must still leave room for the registers RA reserves
+    * at the bottom of the file, which is four for an AGX3 divergent shuffle.
     */
    const unsigned reserved = remat_only ? MAX2(agx_reserved_registers(ctx), 2)
-                                        : MAX2(agx_reserved_registers(ctx), 8);
+                                        : spill_reserved_registers(ctx);
    if (!remat_only && k < agx_spill_min_registers(ctx)) {
       ctx->ra_failed = true;
       return;
@@ -5470,11 +5613,19 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    uint32_t *last_use_blk = rzalloc_array(memctx, uint32_t, ctx->alloc);
    uint32_t *def_blk = ralloc_array(memctx, uint32_t, ctx->alloc);
    memset(def_blk, 0xff, ctx->alloc * sizeof(*def_blk));
+
+   /* Preloads that could sit in the prefix memory parallel copies overwrite.
+    * Without a prefix there are none. */
+   const bool pcopy_prefix = agx_has_spill_pcopy_prefix(ctx);
    BITSET_WORD *preloaded =
       rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->alloc));
 
+   const bool repeat_interp = may_repeat_interp(ctx);
+   const agx_instr *last_rhw = NULL;
+
    agx_foreach_instr_global(ctx, I) {
-      if (I->op == AGX_OPCODE_PRELOAD && I->dest[0].type == AGX_INDEX_NORMAL) {
+      if (pcopy_prefix && I->op == AGX_OPCODE_PRELOAD &&
+          I->dest[0].type == AGX_INDEX_NORMAL) {
          BITSET_SET(preloaded, I->dest[0].value);
       } else if (I->op == AGX_OPCODE_SPLIT &&
                  I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
@@ -5512,15 +5663,24 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       /* Definitions precede uses in block order, so a split of a load sees
        * the load first.
        */
-      if (can_remat_load(ctx, I) || can_repeat_alu(ctx, I) || can_repeat_collect(ctx, I)) {
+      if (can_remat_load(ctx, I) || can_repeat_alu(ctx, I) ||
+          can_repeat_collect(ctx, I) ||
+          (repeat_interp && can_repeat_interp(ctx, I))) {
          repeat[I->dest[0].value] = I;
+      } else if (repeat_interp && I->op == AGX_OPCODE_RHW_INTERP_AGX3) {
+         last_rhw = I;
+      } else if (repeat_interp && I->op == AGX_OPCODE_PERSP_RCP_AGX3) {
+         record_center_rcp_w(ctx, memctx, last_rhw, I, repeat);
       } else if (can_repeat_split(ctx, I)) {
-         const bool is_load_split =
-            repeat[I->src[0].value] &&
-            repeat[I->src[0].value]->op == AGX_OPCODE_DEVICE_LOAD &&
-            repeat[I->src[0].value]->dest[0].value == I->src[0].value;
+         /* One component of a load or iterator vector is read on its own */
+         const agx_instr *vec = repeat[I->src[0].value];
+         const bool is_vec_split =
+            vec && vec->dest[0].value == I->src[0].value &&
+            (vec->op == AGX_OPCODE_DEVICE_LOAD ||
+             ((vec->op == AGX_OPCODE_ITER || vec->op == AGX_OPCODE_ITERPROJ) &&
+              vec->src[0].type == AGX_INDEX_IMMEDIATE));
          agx_foreach_ssa_dest(I, d) {
-            if (is_load_split && I->dest[d].size == I->src[0].size &&
+            if (is_vec_split && I->dest[d].size == I->src[0].size &&
                 agx_channels(I->dest[d]) == 1) {
                repeat[I->dest[d].value] = repeat[I->src[0].value];
                repeat_comp[I->dest[d].value] = d;
@@ -5713,7 +5873,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       !remat_only && has_loop && ctx->sampled_cap_applied &&
       ctx->sampled_cap_fast_reject &&
       ctx->sampled_cap_applied_level <= AGX_SAMPLED_CAP_LOOSE &&
-      ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+      ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
       !ctx->key->dev.emit_agx3d;
 
    /* Exact early-abort liveness proof for reject_loop_reload: a non-remat,

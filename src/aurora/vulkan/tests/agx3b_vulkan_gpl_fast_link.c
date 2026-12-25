@@ -10,11 +10,15 @@
  * fragment shader stalled the frame (Call of Duty: Advanced Warfare spent
  * minutes of its first level load on them).
  *
- * The test records a blended draw with the fast-linked pipeline and with one
- * linked from the same libraries with link-time optimization, counting the
- * shaders compiled while recording (vulkan_compile_count.h). Both counts must
- * be zero: the fast link uses the split epilog, and the optimized pipeline
- * built its inline-blend program when it was created. Nothing is submitted.
+ * With the disk cache off, the test links the libraries as they are and with
+ * link-time optimization, and records a blended draw with each pipeline,
+ * counting the shaders this thread compiles (vulkan_compile_count.h). The
+ * shader libraries compile their one shader each. The fast link compiles
+ * nothing. The optimized link compiles both shaders again, once each: a third
+ * compile would be the inline-blend program, which is left to the first draw.
+ * Neither draw may compile anything: both link the split epilog, and the
+ * optimized pipeline's one queues the inline-blend program for a driver
+ * thread, where the test waits up to 10 s for it. Nothing is submitted.
  *
  * Usage: g17p-vulkan-gpl-fast-link   Exit status 0 = pass.
  */
@@ -97,7 +101,7 @@ static VkPipeline link_libraries(const VkPipeline *libs, VkPipelineCreateFlags f
 }
 
 /* Records one blended draw with the pipeline and returns the number of
- * shaders compiled while recording. */
+ * shaders compiled by this thread while recording. */
 static unsigned record(VkCommandPool pool, VkImageView view, VkPipeline p) {
   VkCommandBuffer cmd;
   CHECK(vkAllocateCommandBuffers(dev, &(VkCommandBufferAllocateInfo){
@@ -121,16 +125,19 @@ static unsigned record(VkCommandPool pool, VkImageView view, VkPipeline p) {
   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
   vkCmdSetViewport(cmd, 0, 1, &(VkViewport){0, 0, W, H, 0, 1});
   vkCmdSetScissor(cmd, 0, 1, &(VkRect2D){{0, 0}, {W, H}});
-  vkCmdDraw(cmd, 3, 1, 0, 0);
+  vkCmdDraw(cmd, COMPILE_COUNT_DRAW_VERTICES, 1, 0, 0);
   vkCmdEndRendering(cmd);
   CHECK(vkEndCommandBuffer(cmd));
-  unsigned n = compile_count_end(&count);
+  unsigned n = compile_count_own(&count);
   vkFreeCommandBuffers(dev, pool, 1, &cmd);
   return n;
 }
 
 int main(void) {
-  /* Before the first instance: the flag is part of the cache identity. */
+  /* Every run must compile: a cached program would skip what is tested. */
+  setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
+  /* Reports each inline-blend program as compiled or refused. */
+  setenv("AURORA_MESA_DEBUG", "perf", 1);
   compile_count_enable();
 
   VkInstance inst;
@@ -145,6 +152,10 @@ int main(void) {
     fprintf(stderr, "no Vulkan device\n");
     return 2;
   }
+  VkPhysicalDeviceProperties props;
+  vkGetPhysicalDeviceProperties(pdev, &props);
+  /* AGX2 builds no inline-blend program for this shader. */
+  const unsigned expect_inlined = !compile_count_agx2(props.deviceName);
   CHECK(vkCreateDevice(pdev, &(VkDeviceCreateInfo){
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &(VkPhysicalDeviceVulkan13Features){
@@ -189,6 +200,8 @@ int main(void) {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
       .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
 
+  struct compile_count count;
+  compile_count_begin(&count);
   VkPipeline libs[4];
   libs[0] = library(VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT,
                     (VkGraphicsPipelineCreateInfo){
@@ -238,17 +251,34 @@ int main(void) {
               .dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
               .alphaBlendOp = VK_BLEND_OP_ADD, .colorWriteMask = 0xf}}});
 
+  const unsigned library_compiles = compile_count_own(&count);
+
+  compile_count_begin(&count);
   VkPipeline fast = link_libraries(libs, 0);
+  const unsigned fast_link_compiles = compile_count_own(&count);
+
+  compile_count_begin(&count);
   VkPipeline optimized =
       link_libraries(libs, VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT);
+  const unsigned optimized_link_compiles = compile_count_own(&count);
 
   VkCommandPool pool;
   CHECK(vkCreateCommandPool(dev, &(VkCommandPoolCreateInfo){
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}, NULL, &pool));
   const unsigned fast_compiles = record(pool, view, fast);
+  compile_count_begin(&count);
   const unsigned optimized_compiles = record(pool, view, optimized);
+  if (expect_inlined)
+    compile_count_wait_inline_blend(&count, 10.0);
+  const unsigned inlined = compile_count_inline_blend(&count);
+  const unsigned background = compile_count_background(&count);
+  printf("shaders compiled by this thread: libraries %u, fast link %u, "
+         "optimized link %u\n", library_compiles, fast_link_compiles,
+         optimized_link_compiles);
   printf("shaders compiled while recording: fast link %u, optimized link %u\n",
          fast_compiles, optimized_compiles);
+  printf("optimized link in the background: %u shaders, %u inline-blend "
+         "programs\n", background, inlined);
 
   vkDestroyCommandPool(dev, pool, NULL);
   vkDestroyPipeline(dev, fast, NULL);
@@ -264,10 +294,26 @@ int main(void) {
   vkDestroyDevice(dev, NULL);
   vkDestroyInstance(inst, NULL);
 
+  bool ok = true;
+  if (library_compiles != COMPILE_COUNT_VS_FS || fast_link_compiles ||
+      optimized_link_compiles != COMPILE_COUNT_VS_FS) {
+    fprintf(stderr, "FAIL: expected %u shaders compiled for the libraries, 0 "
+            "for the fast link and %u for the optimized link\n",
+            COMPILE_COUNT_VS_FS, COMPILE_COUNT_VS_FS);
+    ok = false;
+  }
   if (fast_compiles || optimized_compiles) {
     fprintf(stderr, "FAIL: a draw compiled a shader while recording\n");
-    return 1;
+    ok = false;
   }
+  if (background != expect_inlined || inlined != expect_inlined) {
+    fprintf(stderr, "FAIL: the first draw with the optimized pipeline did not "
+            "have %u inline-blend programs compiled in the background\n",
+            expect_inlined);
+    ok = false;
+  }
+  if (!ok)
+    return 1;
   printf("PASS\n");
   return 0;
 }

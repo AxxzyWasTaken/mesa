@@ -664,9 +664,29 @@ check_rebind_duplicate_offset(void)
    nir_builder_instr_insert(&b, &tex->instr);
    nir_store_global(&b, &tex->def, nir_imm_int64(&b, 0x70000), .align_mul = 16);
 
-   agx_nir_rebind_g17p_texture_crawls(b.shader);
+   const bool progress = agx_nir_rebind_g17p_texture_crawls(b.shader);
    nir_validate_shader(b.shader, "after rebind with pre-existing texture_offset");
+
+   unsigned offset_srcs = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *t = nir_instr_as_tex(instr);
+            for (unsigned i = 0; i < t->num_srcs; ++i) {
+               if (t->src[i].src_type == nir_tex_src_texture_offset)
+                  offset_srcs++;
+            }
+         }
+      }
+   }
    ralloc_free(b.shader);
+   if (!progress || offset_srcs != 1) {
+      fprintf(stderr, "rebind: progress %d, %u texture_offset srcs, want 1\n",
+              progress, offset_srcs);
+      return false;
+   }
    return true;
 }
 

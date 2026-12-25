@@ -243,6 +243,22 @@ hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 }
 
 void
+hk_flush_dgc_patch_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_vdm_truncate_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
 hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    (void)cmd;
@@ -864,9 +880,9 @@ test_flush_lists(void)
 }
 
 /* Host-availability flush gating by chip: G17P, M5, and G18G take deferred
- * host flushes; G16G keeps hk_cdm_memory_scope_form() for intra-stream
- * VA-alias flushes but must not submit standalone shader-less host-flush
- * streams. */
+ * host flushes; G15S and G16G keep hk_cdm_memory_scope_form() for intra-stream
+ * VA-alias flushes (0x600215fe) but must not submit standalone shader-less
+ * host-flush streams. */
 static void
 test_chip_gating(void)
 {
@@ -876,7 +892,7 @@ test_chip_gating(void)
       bool host_flush;
    } cases[] = {
       {AGX_CHIP_G13G, false, false},
-      {AGX_CHIP_G15S, false, false},
+      {AGX_CHIP_G15S, true, false},
       {AGX_CHIP_G16G, true, false},
       {AGX_CHIP_G17A, false, false},
       {AGX_CHIP_G17P, true, true},

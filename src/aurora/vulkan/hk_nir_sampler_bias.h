@@ -30,6 +30,9 @@ struct hk_sampler_bias_lookup {
    /* When true, only fold samplers resolved by `known` (immutable samplers)
     * and leave dynamic samplers unlowered for lazy post-desc promotion. */
    bool immutable_only;
+   /* For hk_nir_fold_known_lod_bias(): the sample instruction encodes a
+    * constant level or bias (AGX3B). */
+   bool immediate_level;
 };
 
 static inline bool

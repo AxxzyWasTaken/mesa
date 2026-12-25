@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 #include "agx_test.h"
+#include "agx_test_spill.h"
 
 /*
  * Phis whose incoming value is spilled on one edge.
@@ -93,12 +94,11 @@ class SpillPhiSources : public testing::Test {
       return phi;
    }
 
-   /* 16 halves: 24 less the 8 kept for memory swaps. els holds x and eight
-    * 32-bit values, two halves over. */
+   /* els holds x and eight 32-bit values, two halves over. */
    void spill()
    {
       agx_compute_liveness(b->shader);
-      agx_spill(b->shader, 24, false);
+      agx_test_spill(b->shader, 16);
    }
 
    agx_instr *phi_in(agx_block *block)
@@ -167,6 +167,37 @@ TEST_F(SpillPhiSources, SpilledPhiKeepsImmediateSource)
    EXPECT_EQ(phi->src[0].type, AGX_INDEX_IMMEDIATE);
    EXPECT_EQ(phi->src[0].value, 9u);
    EXPECT_EQ(memory_writes(entry), 0u);
+}
+
+/* An edge that gives the phi no value writes nothing, whether the phi is
+ * spilled or stays in registers.
+ */
+TEST_F(SpillPhiSources, SpilledPhiKeepsUndefSource)
+{
+   agx_instr *phi = build(agx_undef(AGX_SIZE_32), false);
+   spill();
+
+   phi = phi_in(merge);
+   ASSERT_NE(phi, nullptr);
+   EXPECT_TRUE(phi->dest[0].memory);
+   EXPECT_EQ(phi->src[0].type, AGX_INDEX_UNDEF);
+   EXPECT_TRUE(phi->src[1].memory);
+   EXPECT_EQ(memory_writes(entry), 0u);
+   EXPECT_EQ(memory_writes(then), 0u);
+}
+
+TEST_F(SpillPhiSources, PhiInRegistersKeepsUndefSource)
+{
+   agx_instr *phi = build(agx_undef(AGX_SIZE_32), true);
+   spill();
+
+   phi = phi_in(merge);
+   ASSERT_NE(phi, nullptr);
+   EXPECT_FALSE(phi->dest[0].memory);
+   EXPECT_EQ(phi->src[0].type, AGX_INDEX_UNDEF);
+   EXPECT_FALSE(phi->src[1].memory);
+   EXPECT_EQ(fills(then), 0u);
+   EXPECT_EQ(memory_writes(then), 0u);
 }
 
 /* A uniform the program writes is read where the phi's value is defined, at
@@ -446,7 +477,7 @@ TEST_F(SpillPhiSources, HoistsAnticipatedSpillsAcrossNestedBranches)
    agx_unit_test(sb, y);
 
    agx_compute_liveness(sh);
-   agx_spill(sh, 24, false);
+   agx_test_spill(sh, 16);
 
    EXPECT_EQ(memory_writes(b_entry), 1u);
    EXPECT_EQ(memory_writes(b_othen), 0u);
@@ -496,7 +527,7 @@ TEST_F(SpillPhiSources, HoistsAnticipatedSpillsToUniqueLoopPreheader)
    agx_unit_test(sb, y);
 
    agx_compute_liveness(sh);
-   agx_spill(sh, 24, false);
+   agx_test_spill(sh, 16);
    agx_compute_liveness(sh);
 
    EXPECT_LE(agx_calc_register_demand(sh, false), 24u);

@@ -20,7 +20,9 @@ struct test_provider {
    uint64_t payload_time;
    uint64_t loss_time;
    uint64_t probe_delay_ns;
+   uint64_t deadline;
    unsigned waits;
+   unsigned late_waits;
 };
 
 static void
@@ -77,6 +79,20 @@ pending_wait(struct util_sync_provider *base, uint32_t *handles,
 
    const uint64_t now = os_time_get_nano();
 
+   /* These checks do not depend on the speed of the machine. At most two
+    * calls can start after the deadline: one that was decided on just before
+    * it, and the last one. A device loss does not wake the kernel, so the
+    * driver blocks for at most 100 ms at a time.
+    */
+   require(!vk_device_is_lost_no_report(p->device),
+           "wait went on after the device was lost");
+   require((uint64_t)timeout <= p->deadline,
+           "kernel wait would run past the caller's deadline");
+   require((uint64_t)timeout <= now + 100000000,
+           "kernel wait is too long to notice a lost device");
+   if (now >= p->deadline)
+      require(++p->late_waits <= 2, "wait went on after its deadline");
+
    /* A loss whose wall time has passed is visible to every call, including
     * zero-timeout poll probes. */
    if (p->loss_time && now >= p->loss_time) {
@@ -126,6 +142,7 @@ run(const char *name, uint64_t payload_delay, uint64_t loss_delay,
    device._lost.reported = true;
    device._lost.lost = already_lost;
    const uint64_t start = os_time_get_nano();
+   const uint64_t deadline = timeout_delay ? start + timeout_delay : INT64_MAX;
    struct test_provider provider = {
       .base = {
          .create = create,
@@ -136,6 +153,7 @@ run(const char *name, uint64_t payload_delay, uint64_t loss_delay,
       .device = &device,
       .payload_time = payload_delay ? start + payload_delay : 0,
       .loss_time = loss_delay ? start + loss_delay : 0,
+      .deadline = deadline,
    };
    device.sync = &provider.base;
    struct vk_sync_type type =
@@ -145,7 +163,6 @@ run(const char *name, uint64_t payload_delay, uint64_t loss_delay,
       .syncobj = 1,
    };
    const struct vk_sync_wait wait = {.sync = &sync.base, .wait_value = 0};
-   const uint64_t deadline = timeout_delay ? start + timeout_delay : INT64_MAX;
    VkResult result = type.wait_many(&device, 1, &wait,
                                     VK_SYNC_WAIT_PENDING, deadline);
    require(result == expected, name);
@@ -163,12 +180,13 @@ run(const char *name, uint64_t payload_delay, uint64_t loss_delay,
 static void
 run_poll(const char *name, uint64_t payload_delay, uint64_t loss_delay,
          uint64_t timeout_delay, uint32_t poll_us, uint64_t probe_delay_ns,
-         VkResult expected, uint64_t max_elapsed, uint32_t min_misses)
+         VkResult expected, uint32_t min_misses)
 {
    struct vk_device device = {0};
    device._lost.reported = true;
    device.sync_wait_poll_us = poll_us;
    const uint64_t start = os_time_get_nano();
+   const uint64_t deadline = timeout_delay ? start + timeout_delay : INT64_MAX;
    struct test_provider provider = {
       .base = {
          .create = create,
@@ -180,6 +198,7 @@ run_poll(const char *name, uint64_t payload_delay, uint64_t loss_delay,
       .payload_time = payload_delay ? start + payload_delay : 0,
       .loss_time = loss_delay ? start + loss_delay : 0,
       .probe_delay_ns = probe_delay_ns,
+      .deadline = deadline,
    };
    device.sync = &provider.base;
    struct vk_sync_type type =
@@ -189,19 +208,19 @@ run_poll(const char *name, uint64_t payload_delay, uint64_t loss_delay,
       .syncobj = 1,
    };
    const struct vk_sync_wait wait = {.sync = &sync.base, .wait_value = 0};
-   const uint64_t deadline = timeout_delay ? start + timeout_delay : INT64_MAX;
    VkResult result = type.wait_many(&device, 1, &wait,
                                     VK_SYNC_WAIT_PENDING, deadline);
    const uint64_t elapsed = os_time_get_nano() - start;
    require(result == expected, name);
-   if (max_elapsed)
-      require(elapsed < max_elapsed, "wait ran past its bound");
    if (expected == VK_TIMEOUT)
       require(elapsed + 5000000 >= deadline - start,
               "wait timed out before its deadline");
    if (min_misses)
       require((uint32_t)p_atomic_read(&device.sync_poll_misses) >= min_misses,
               "blocking fallback cleared the poll backoff");
+   else
+      require(elapsed < (uint64_t)poll_us * 1000,
+              "wait lasted for the whole poll budget");
    printf("%s: PASS\n", name);
 }
 
@@ -214,18 +233,23 @@ main(void)
    run("payload after multiple wait intervals", 250000000, 0, 1000000000,
        false, VK_SUCCESS);
    run("finite deadline without a payload", 0, 0, 250000000, false, VK_TIMEOUT);
+   /* Where the wait must end before the poll budget does, the budget is 5 s:
+    * only a broken wait uses it up, a slow machine does not.
+    */
    /* A deadline that already passed must not spin the poll budget. */
    run_poll("poll: elapsed deadline returns at once", 0, 0, 1,
-            200000 /* us */, 0, VK_TIMEOUT, 100000000, 0);
+            5000000 /* us */, 0, VK_TIMEOUT, 0);
    /* A deadline shorter than the poll budget is still honoured. */
    run_poll("poll: short deadline is honoured", 0, 0, 20000000,
-            200000, 0, VK_TIMEOUT, 150000000, 0);
+            5000000, 0, VK_TIMEOUT, 0);
    /* A hit on the blocking fallback must keep the recorded poll miss.
-    * 8 ms probes guarantee one straddles the 20 ms poll deadline. */
-   run_poll("poll: backoff survives blocking fallback", 60000000, 0,
-            500000000, 20000, 8000000, VK_SUCCESS, 0, 1);
+    * The 400 ms probe always ends after the 200 ms poll budget. It also ends
+    * after the payload, so a poll that ignores its budget hits it and clears
+    * the miss. */
+   run_poll("poll: backoff survives blocking fallback", 350000000, 0,
+            1000000000, 200000, 400000000, VK_SUCCESS, 1);
    /* Device loss is reported during the poll, not after the budget. */
    run_poll("poll: device loss during polling", 0, 50000000, 0,
-            500000, 0, VK_ERROR_DEVICE_LOST, 300000000, 0);
+            5000000, 0, VK_ERROR_DEVICE_LOST, 0);
    return EXIT_SUCCESS;
 }

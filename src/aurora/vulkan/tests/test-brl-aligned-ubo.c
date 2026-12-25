@@ -217,21 +217,34 @@ main(void)
          CASE_WRAP_IOR_IADD,
          CASE_STRIDE6_PAIR,
          CASE_NONDISJOINT_IOR,
+         CASE_STRIDE24_RECORD,
+         CASE_SHIFT12_OFFSETS,
       };
       const struct {
          enum record_case kind;
          unsigned num_loads;
          unsigned expected_checks;
+         unsigned expected_masks;
+         unsigned expected_limits;
       } cases[] = {
-         {CASE_SHIFT3_OR, 4, 1},
-         {CASE_WRAP_IOR_IADD, 4, 1},
-         {CASE_STRIDE6_PAIR, 6, 3},
-         {CASE_NONDISJOINT_IOR, 1, 1},
+         {CASE_SHIFT3_OR, 4, 1, 1, 1},
+         {CASE_WRAP_IOR_IADD, 4, 1, 1, 0},
+         {CASE_STRIDE6_PAIR, 6, 3, 3, 0},
+         {CASE_NONDISJOINT_IOR, 1, 1, 1, 0},
+         /* x * 24 has three zero bits: + 4 cannot carry and shares the masked
+          * index of + 0, but + 8 can wrap to the start of the buffer. */
+         {CASE_STRIDE24_RECORD, 5, 3, 2, 1},
+         /* Offsets past a load's signed 16-bit byte offset stay in the index. */
+         {CASE_SHIFT12_OFFSETS, 4, 4, 4, 1},
       };
 
       const uint32_t test_bounds[] = {0, 1, 64, 65, 128, 4160, 65536, 131072};
       const uint32_t test_xs[] = {0u, 1u, 2u, 3u, 511u, 512u, 0x1fffffffu,
-                                  0x2aaaaaaau, 0x3fffffffu, 0xffffffffu};
+                                  0x2aaaaaaau, 0x3fffffffu, 0xffffffffu,
+                                  /* x * 24 + 8 is 4088, 4096 and 0 (wrapped) */
+                                  170u, 0x0aaaaaaau, 0x15555555u,
+                                  /* x << 12 is 0 and x << 12 wraps */
+                                  0x00100000u, 0x000fffffu};
 
       for (unsigned ci = 0; ci < ARRAY_SIZE(cases); ci++) {
          static const nir_shader_compiler_options options = {0};
@@ -285,6 +298,23 @@ main(void)
             idxs[0] = nir_ior_imm(&b, nir_ishl_imm(&b, x, 2), 5);
             break;
          }
+         case CASE_STRIDE24_RECORD: {
+            nir_def *s = nir_imul_imm(&b, x, 24);
+            idxs[0] = s;
+            idxs[1] = nir_iadd_imm(&b, s, 3);
+            idxs[2] = nir_iadd_imm(&b, s, 4);
+            idxs[3] = nir_iadd_imm(&b, s, 7);
+            idxs[4] = nir_iadd_imm(&b, s, 8);
+            break;
+         }
+         case CASE_SHIFT12_OFFSETS: {
+            nir_def *s = nir_ishl_imm(&b, x, 12);
+            idxs[0] = nir_iadd_imm(&b, s, 2047);
+            idxs[1] = nir_iadd_imm(&b, s, 2048);
+            idxs[2] = nir_iadd_imm(&b, s, 4095);
+            idxs[3] = nir_iadd_imm(&b, s, 4096);
+            break;
+         }
          }
 
          for (unsigned k = 0; k < cases[ci].num_loads; k++) {
@@ -305,7 +335,7 @@ main(void)
             NIR_PASS(cse_progress, b.shader, nir_opt_dce);
          } while (cse_progress);
 
-         unsigned ults = 0, masks = 0;
+         unsigned ults = 0, masks = 0, limits = 0;
          nir_foreach_function_impl(impl, b.shader) {
             nir_foreach_block(bb, impl) {
                nir_foreach_instr(instr, bb) {
@@ -314,6 +344,8 @@ main(void)
                   nir_alu_instr *alu = nir_instr_as_alu(instr);
                   if (alu->op == nir_op_ult)
                      ults++;
+                  if (alu->op == nir_op_usub_sat)
+                     limits++;
                   if (alu->op == nir_op_iand) {
                      for (unsigned s = 0; s < 2; s++) {
                         if (nir_src_is_const(alu->src[s].src) &&
@@ -326,7 +358,8 @@ main(void)
             }
          }
          CHECK(ults == cases[ci].expected_checks);
-         CHECK(masks == cases[ci].expected_checks);
+         CHECK(masks == cases[ci].expected_masks);
+         CHECK(limits == cases[ci].expected_limits);
 
          for (unsigned bi = 0; bi < ARRAY_SIZE(test_bounds); bi++) {
             const uint32_t bound = test_bounds[bi];
@@ -378,6 +411,19 @@ main(void)
                   break;
                case CASE_NONDISJOINT_IOR:
                   expected_idxs[0] = (xv << 2) | 5u;
+                  break;
+               case CASE_STRIDE24_RECORD:
+                  expected_idxs[0] = xv * 24u;
+                  expected_idxs[1] = xv * 24u + 3u;
+                  expected_idxs[2] = xv * 24u + 4u;
+                  expected_idxs[3] = xv * 24u + 7u;
+                  expected_idxs[4] = xv * 24u + 8u;
+                  break;
+               case CASE_SHIFT12_OFFSETS:
+                  expected_idxs[0] = (xv << 12) + 2047u;
+                  expected_idxs[1] = (xv << 12) + 2048u;
+                  expected_idxs[2] = (xv << 12) + 4095u;
+                  expected_idxs[3] = (xv << 12) + 4096u;
                   break;
                }
 

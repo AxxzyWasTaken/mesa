@@ -530,7 +530,7 @@ agx_compile_background_shader(const struct agx_device *dev,
 
       if (agx_chip_agx3_path(dev->chip) && key->op[rt] == AGX_BG_LOAD &&
           (key->raw32_load_mask & BITFIELD_BIT(rt)) && !msaa &&
-          !key->tib.spilled[rt] && !key->preserve_resolve_outside &&
+          !key->tib.spilled[rt] &&
           (agx_tilebuffer_offset_B(&key->tib, rt) & 3) == 0) {
          nir_def *raw = build_background_op(
             &b, AGX_BG_LOAD, rt, 1, false, layered, true, clear_base,
@@ -553,18 +553,17 @@ agx_compile_background_shader(const struct agx_device *dev,
          key->op[rt] == AGX_BG_LOAD &&
          (key->raw16_load_mask & BITFIELD_BIT(rt)) &&
          (!agx_chip_g17_m5(dev->chip) || !msaa) &&
-         !key->tib.spilled[rt] && !key->preserve_resolve_outside &&
+         !key->tib.spilled[rt] &&
          phys == PIPE_FORMAT_R16_FLOAT &&
          agx_raw_f16_uint_format(key->tib.logical_format[rt]) != PIPE_FORMAT_NONE;
       /* Keep multisample reloads on W32: W16 on 8x MSAA MRT reloads can
        * overflow the AGX3c tile-store payload bank. On native AGX3 (AGX3b),
-       * fltnorm has no f16 register source operand, so restrict W16 reloads to
-       * F16 tile formats (which store directly without fltnorm) and keep 8-bit
-       * normalized W16 reloads M5 (AGX3c)-only. */
+       * restrict W16 reloads to F16 tile formats (which store directly without
+       * fltnorm): 8-bit normalized W16 reloads are only qualified on M5. */
       const bool load_f16 =
          !raw16_load && agx_chip_agx3bc_path(dev->chip) &&
          key->op[rt] == AGX_BG_LOAD &&
-         !msaa && !key->tib.spilled[rt] && !key->preserve_resolve_outside &&
+         !msaa && !key->tib.spilled[rt] &&
          (phys == PIPE_FORMAT_R16_FLOAT ||
           (agx_chip_g17_m5(dev->chip) &&
            (phys == (enum pipe_format)AIL_ISA_FORMAT_U8NORM ||
@@ -576,17 +575,6 @@ agx_compile_background_shader(const struct agx_device *dev,
       nir_def *color = build_background_op(
          &b, key->op[rt], rt, nr, source_msaa, layered,
          agx_chip_agx3_path(dev->chip), clear_base, op_type);
-      if (key->preserve_resolve_outside) {
-         assert(rt == 0 && key->op[rt] == AGX_BG_LOAD);
-         nir_def *xy = nir_u2u32(&b, nir_load_pixel_coord(&b));
-         nir_def *rect = nir_load_preamble(&b, 4, 32, 8);
-         nir_def *inside = nir_iand(&b,
-            nir_ball(&b, nir_uge(&b, xy, nir_channels(&b, rect, 0x3))),
-            nir_ball(&b, nir_ult(&b, xy, nir_channels(&b, rect, 0xc))));
-         nir_def *saved = build_background_op(
-            &b, AGX_BG_LOAD, 1, nr, false, layered, true, clear_base, op_type);
-         color = nir_bcsel(&b, inside, color, saved);
-      }
 
       nir_alu_type store_type = op_type;
       if (raw16_load) {
@@ -687,7 +675,20 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
    const bool g18_msaa = agx_g18_msaa4_tib(cache->dev, &key->tib);
    const bool g18_resolve =
       g18_msaa && !key->multisample_store;
-   if (g18g && !key->mixed_mrt) {
+   if (key->dual_store_rt0) {
+      if (key->op[0] != AGX_EOT_STORE ||
+          key->tib.nr_samples != 1 || key->tib.layered ||
+          key->tib.spilled[0] ||
+          agx_tilebuffer_offset_B(&key->tib, 0) != 0 ||
+          key->store_and_resolve || key->m5_store_and_resolve ||
+          key->multisample_store || key->resolve_mask)
+         return NULL;
+      for (unsigned rt = 1; rt < ARRAY_SIZE(key->op); ++rt) {
+         if (key->op[rt] != AGX_BG_EOT_NONE)
+            return NULL;
+      }
+   }
+   if (g18g && !key->mixed_mrt && !key->dual_store_rt0) {
       /* The compiler substitutes Apple's 78-byte native text for the G17G RT0
        * store, and it has that text for a U8NORM imageblock only, so the gate
        * is the block store's physical format rather than a list of logical
@@ -728,10 +729,13 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
       m5_stores += key->op[rt] == AGX_EOT_STORE;
    const bool m5_layered_pair = agx_chip_hal300_path(cache->dev->chip) &&
       key->tib.layered && key->m5_store_and_resolve;
+   const bool m5_dual_store = agx_chip_hal300_path(cache->dev->chip) &&
+      key->dual_store_rt0;
    if ((agx_chip_g17_m5(cache->dev->chip) ||
-        (g18g && (key->mixed_mrt || m5_layered_pair))) &&
+        (g18g && (key->mixed_mrt || m5_layered_pair || m5_dual_store))) &&
        m5_stores &&
-       (m5_stores > 1 || key->op[0] != AGX_EOT_STORE || m5_layered_pair)) {
+       (m5_stores > 1 || key->op[0] != AGX_EOT_STORE ||
+        m5_layered_pair || m5_dual_store)) {
       if (agx_tilebuffer_spills(&key->tib))
          return NULL;
       uint8_t selectors[8];
@@ -750,6 +754,11 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
       size_t size;
       if (m5_layered_pair) {
          if (m5_stores != 1 || !key->multisample_store)
+            return NULL;
+         selectors[1] = selectors[0];
+         m5_stores = 2;
+      } else if (m5_dual_store) {
+         if (m5_stores != 1)
             return NULL;
          selectors[1] = selectors[0];
          m5_stores = 2;
@@ -802,7 +811,8 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
 
    const unsigned rgba8_mask = agx_g17p_rgba8_mrt_mask(&key->tib);
    const unsigned active_count = util_bitcount(rgba8_mask);
-   if (agx_chip_native_agx3(cache->dev->chip) && rgba8_mask) {
+   if (agx_chip_native_agx3(cache->dev->chip) && rgba8_mask &&
+       !key->dual_store_rt0) {
       /* EOT partitions are physical offset/sample-stride quotients, not
        * fragment synchronization classes. All these compact offsets stay
        * in partition zero; native PBEs and offset arguments use active order. */
@@ -913,18 +923,17 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
          agx_tilebuffer_physical_format(&key->tib, rt);
       if (key->tib.logical_format[rt] == PIPE_FORMAT_R11G11B10_FLOAT &&
           agx_rg11b10_tile_is_packed_float(cache->dev->chip)) {
-         /* M5 reads the packed word as the packed-float tile format and
-          * converts it to the R11G11B10 PBE (agx_rt0_pbe_format). */
+         /* M5 and G18G read the packed word as the packed-float tile format and
+          * convert it to the R11G11B10 PBE (agx_rt0_pbe_format). */
          physical = (enum pipe_format)AIL_ISA_FORMAT_RG11B10F;
       } else if (agx_chip_agx3_path(cache->dev->chip) &&
                  (key->tib.logical_format[rt] == PIPE_FORMAT_R11G11B10_FLOAT ||
                   key->tib.logical_format[rt] == PIPE_FORMAT_R9G9B9E5_FLOAT)) {
          /* G17P keeps packed-float tiles as one raw 32-bit word. The matching
           * PBE descriptor also uses R32_UINT to preserve those exact bits.
-          * G17G stores RG11B10Float and RGB9E5Float tiles the same way: one
-          * 32-bit lane (port/fbwit lstcol/lldcol W32 mask1). G18G packs
-          * R11G11B10 explicitly into one raw word as well; texture views
-          * retain the original decoding format. */
+          * G17G stores RGB9E5Float tiles the same way: one 32-bit lane
+          * (port/fbwit lstcol/lldcol W32 mask1). Texture views retain the
+          * original decoding format. */
          physical = PIPE_FORMAT_R32_UINT;
       } else if ((agx_chip_agx3bc_path(cache->dev->chip) || g18g) &&
           util_format_is_srgb(key->tib.logical_format[rt])) {
@@ -947,14 +956,14 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
          .image_array = key->tib.layered,
          .explicit_coord = explicit);
 
-      if (key->store_and_resolve) {
-         /* Resolving is non-destructive: first preserve the source samples,
-          * then resolve the same imageblock through a different PBE. The
-          * compiler key supplies each output's native dimension class. */
+      if (key->store_and_resolve || key->dual_store_rt0) {
+         /* Either store-and-resolve (MSAA) or dual-store copy (1x) emits a
+          * second non-destructive store from the same imageblock offset
+          * through PBE1. */
          nir_image_store_block_agx(
             &b, nir_imm_intN_t(&b, 1, 16), nir_imm_int(&b, offset_B), coords,
             .format = physical, .image_dim = GLSL_SAMPLER_DIM_2D,
-            .image_array = false, .explicit_coord = true);
+            .image_array = false, .explicit_coord = explicit);
       }
    }
 
@@ -997,7 +1006,21 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
          compiler_key.g17p_mrt_eot_resolve_mask = BITFIELD_BIT(1);
          compiler_key.g17p_mrt_eot_selectors[0] =
             compiler_key.g17p_mrt_eot_selectors[1] =
-               agx_g17p_mrt_eot_selector(key->tib.logical_format[0]);
+               agx_mrt_eot_selector(cache->dev->chip,
+                                    key->tib.logical_format[0]);
+      } else if (key->dual_store_rt0) {
+         assert(stores == 1);
+         const uint8_t sel =
+            agx_mrt_eot_selector(cache->dev->chip,
+                                 key->tib.logical_format[0]);
+         if (sel != 0x15 && sel != 0x35 && sel != 0x55 &&
+             sel != 0x75 && sel != 0x95) {
+            ralloc_free(b.shader);
+            return NULL;
+         }
+         compiler_key.g17p_mrt_eot_count = 2;
+         compiler_key.g17p_mrt_eot_selectors[0] = sel;
+         compiler_key.g17p_mrt_eot_selectors[1] = sel;
       } else if (stores > 1 &&
                  stores <= ARRAY_SIZE(compiler_key.g17p_mrt_eot_selectors)) {
          /* Native1130 (run 1139): Apple's mixed-format end of tile stores
@@ -1016,14 +1039,14 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
                compiler_key.g17p_mrt_eot_selectors
                   [compiler_key.g17p_mrt_eot_count++] =
                   class >= 0 ? class_selector[class]
-                             : agx_g17p_mrt_eot_selector(format);
+                             : agx_mrt_eot_selector(cache->dev->chip, format);
             }
          }
       }
    }
 
    compiler_key.g17p_r11g11b10_mrt_eot =
-      agx_chip_native_agx3(cache->dev->chip) &&
+      agx_chip_native_agx3(cache->dev->chip) && !key->dual_store_rt0 &&
       agx_g17p_classify_mrt(&key->tib) == AGX_G17P_MRT_R11G11B10;
 
    return agx_compile_bg_eot_shader(cache, b.shader, &compiler_key, NULL, error);

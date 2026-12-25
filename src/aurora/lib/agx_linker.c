@@ -51,11 +51,16 @@ agx_fs_epilog_apply_device_policy(enum agx_chip chip,
     * Preserve the previous tile value while executing the other side effects.
     */
    key->preserve_zero_mask = g17p || agx_chip_hal300_path(chip);
-   key->sample_loop_mrt = agx_chip_is_agx3d(chip) && key->nr_samples > 1;
+   /* A tile load returns one value however many samples its mask names, so a
+    * preserving load/store pair for the whole pixel gives every covered sample
+    * the colour of one. Go sample by sample wherever a colour is preserved,
+    * unless one covered sample of one target is enough
+    * (agx_nir_lower_tilebuffer.c). */
+   key->sample_loop_mrt = key->preserve_zero_mask && key->nr_samples > 1;
    /* G18G: both AGX3 tile interfaces move packed bytes. The RGB transfer
     * function belongs around blending; alpha remains linear. R11G11B10 is
-    * explicitly packed into one raw tile word, with a matching R32_UINT store
-    * PBE. */
+    * explicitly packed into one raw tile word, and the end-of-tile PBE stores
+    * that word in the format's own class (agx_rt0_pbe_format()). */
    key->lower_srgb = agx_chip_is_agx3d(chip);
    key->lower_r11g11b10 = agx_chip_is_agx3d(chip);
    key->ms_whole_sample = agx_chip_is_agx3d(chip);
@@ -475,6 +480,7 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    unsigned nr_gprs = 0, scratch_size = 0, agx3_spectpr_scratch_size = 0;
    unsigned staging_halfs = 0;
    unsigned colour_classes = 0;
+   bool interlock = false;
    bool staging_known = true;
    bool reads_tib = false, writes_sample_mask = false,
         disable_tri_merging = false, tag_write_disable = true;
@@ -516,7 +522,15 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
           ~BITFIELD_MASK(AGX3_G17P_MAX_COLOUR_PARTITIONS))
          return false;
       colour_classes |= part->info.agx3_colour_link.colour_classes;
+      interlock |= part->info.agx3_colour_link.interlock;
    }
+
+   /* The state loader releases every class pair the program does not name
+    * before the program starts. An interlock waits for pair 0, which would no
+    * longer hold back later fragments, so name it beside the colour
+    * partitions. Zero (no colour store) already keeps pair 0. */
+   if (interlock && colour_classes)
+      colour_classes |= BITFIELD_BIT(0);
 
    if (colour_fused)
       size = sizeof(fused_colour);
@@ -799,9 +813,6 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
 
          linked->cf.nr_bindings += prolog_vary->nr_bindings;
       }
-
-      linked->cf.reads_barycentrics &=
-         agx_chip_clipped_barycentrics(dev->chip);
    }
 
    agx_pack(&linked->shader, USC_SHADER, cfg) {

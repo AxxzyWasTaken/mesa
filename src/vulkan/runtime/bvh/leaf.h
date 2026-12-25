@@ -145,16 +145,55 @@ calculate_instance_node_bounds(vk_aabb blas_aabb, mat3x4 otw_matrix)
    vk_aabb aabb;
 
    /* https://zeux.io/2010/10/17/aabb-from-obb-with-component-wise-abs */
-   vec3 blas_aabb_center = (blas_aabb.min + blas_aabb.max) * 0.5;
-   vec3 blas_aabb_extent = (blas_aabb.max - blas_aabb.min) * 0.5;
-
-   vec3 new_center = vec4(blas_aabb_center, 1.0) * otw_matrix;
-   vec3 new_extent = blas_aabb_extent * mat_abs(mat3(otw_matrix));
+   vec3 new_center = vec4(aabb_center(blas_aabb), 1.0) * otw_matrix;
+   vec3 new_extent = aabb_half_extent(blas_aabb) * mat_abs(mat3(otw_matrix));
 
    aabb.min = new_center - new_extent;
    aabb.max = new_center + new_extent;
 
+   /* Rounding can move a face close to FLT_MAX to infinity. Do not use min() and
+    * max() here: they would make the NaN bounds of an empty BLAS finite. */
+   const float flt_max = uintBitsToFloat(0x7f7fffffu);
+   for (uint32_t i = 0; i < 3; i++) {
+      if (isinf(new_center[i]) || isinf(new_extent[i]))
+         continue;
+      if (isinf(aabb.min[i]))
+         aabb.min[i] = -flt_max;
+      if (isinf(aabb.max[i]))
+         aabb.max[i] = flt_max;
+   }
+
    return aabb;
+}
+
+/* One side of a transformed box, along the axis of a row of the transform. The
+ * terms can leave the float32 range although their sum does not, so add them up
+ * scaled down. This has to be precise, as NIR otherwise scales them after it
+ * multiplies them. */
+float
+transform_box_side(vec3 corner, vec4 row)
+{
+   precise vec3 terms = (corner * (1.0 / 4294967296.0)) * row.xyz;
+   precise float sum = terms.x + terms.y + terms.z + row.w * (1.0 / 4294967296.0);
+   precise float side = sum * 4294967296.0;
+   return side;
+}
+
+/* The center or the size of a transformed box can overflow although one of its
+ * sides is in range, or both. Take the sides from the corners on such an axis,
+ * so that only a side which is out of range itself becomes infinite. */
+void
+fix_overflowed_node_bounds(inout vk_aabb bounds, vk_aabb blas_aabb, mat3x4 otw_matrix)
+{
+   for (uint32_t i = 0; i < 3; i++) {
+      if (!isnan(bounds.min[i]) && !isinf(bounds.min[i]))
+         continue;
+
+      vec4 row = otw_matrix[i];
+      bvec3 mirrored = lessThan(row.xyz, vec3(0.0));
+      bounds.min[i] = transform_box_side(mix(blas_aabb.min, blas_aabb.max, mirrored), row);
+      bounds.max[i] = transform_box_side(mix(blas_aabb.max, blas_aabb.min, mirrored), row);
+   }
 }
 
 bool
@@ -190,6 +229,13 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
 
    bounds = calculate_instance_node_bounds(blas_aabb, mat3x4(transform));
 
+   /* The lower side is the center minus half the size, so it is finite only if
+    * both are. An empty BLAS has no sides to take the bounds from: they stay NaN.
+    */
+   bool overflowed = any(isnan(bounds.min)) || any(isinf(bounds.min));
+   if (overflowed && all(lessThanEqual(blas_aabb.min, blas_aabb.max)))
+      fix_overflowed_node_bounds(bounds, blas_aabb, mat3x4(transform));
+
 #ifdef CALCULATE_FINE_INSTANCE_NODE_BOUNDS
    vec3 blas_aabb_extent = blas_aabb.max - blas_aabb.min;
    float blas_aabb_volume = blas_aabb_extent.x * blas_aabb_extent.y * blas_aabb_extent.z;
@@ -201,13 +247,19 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
    /* Only try calculating finer-grained instance node bounds if the volume of the transformed
     * instance AABB is significantly higher than the volume of the BLAS without transformations
     * applied. Otherwise, the finer-grained bounds won't be much smaller and the additional overhead
-    * wouldn't be worth it.
+    * wouldn't be worth it. Skip them if the bounds overflowed, as they would as well.
     */
-   if (bounds_volume > 1.4f * blas_aabb_volume)
+   if (!overflowed && bounds_volume > 1.4f * blas_aabb_volume)
       bounds = CALCULATE_FINE_INSTANCE_NODE_BOUNDS(blas, mat3x4(transform));
 #endif
 
-   if (any(isnan(bounds.min)) || any(isnan(bounds.max))) {
+   /* Infinite bounds are not empty: rays can hit an instance that reaches from
+    * -inf to inf. Only leave it out where it would cost the whole structure.
+    */
+   bool out_of_range = VK_TEST_BUILD_FLAG_FINITE_INSTANCE_BOUNDS &&
+                       (any(isinf(bounds.min)) || any(isinf(bounds.max)));
+
+   if (out_of_range || any(isnan(bounds.min)) || any(isnan(bounds.max))) {
       if (!VK_TEST_BUILD_FLAG_ALWAYS_ACTIVE)
          return false;
 
@@ -215,6 +267,17 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
        * its origin so an update can replace it with a non-empty BLAS.
        */
       bounds.min = vec4(0.0, 0.0, 0.0, 1.0) * mat3x4(transform);
+
+      /* The origin of an instance that is out of range can be far enough out to
+       * make the scene too wide, and that of an invalid transform may not be
+       * finite. Keep the leaf at zero, and rays out of it with an empty mask,
+       * until an update brings the instance back.
+       */
+      if (VK_TEST_BUILD_FLAG_FINITE_INSTANCE_BOUNDS &&
+          (out_of_range || any(isnan(bounds.min)) || any(isinf(bounds.min)))) {
+         bounds.min = vec3(0.0);
+         instance.custom_instance_and_mask &= 0xffffffu;
+      }
       bounds.max = bounds.min;
    }
 
@@ -239,6 +302,39 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
 }
 
 #ifndef VK_LEAF_HELPERS_ONLY
+/* The leaf place of a primitive of an indirect build.
+ *
+ * geom_data.first_id adds up the most primitives the geometries before this one
+ * can have. Only the real counts are the same in a build and its updates, so
+ * an updateable structure needs a numbering that depends on nothing else: its
+ * primitives take the first places in order, whatever the counts could have
+ * been. The places left over are at the end, and every invocation past the real
+ * count of its geometry clears one of them.
+ */
+uint32_t
+dense_leaf_id(uint32_t global_id, uint32_t primitive_count)
+{
+   uint32_t geometry_index = args.geom_data.geometry_id & ~VK_GEOMETRY_OPAQUE;
+
+   /* The invocations of a subgroup are all in one geometry: share the sum. */
+   uvec4 lanes = subgroupBallot(true);
+   uint32_t lane_count = subgroupBallotBitCount(lanes);
+   uint32_t first = 0;
+   for (uint32_t i = subgroupBallotExclusiveBitCount(lanes) + 1; i <= geometry_index;
+        i += lane_count) {
+      REF(vk_build_range_info) range = REF(vk_build_range_info)(
+         uint64_t(args.indirect) - uint64_t(i) * uint64_t(args.indirect_stride));
+      first += DEREF(range).primitive_count;
+   }
+   first = min(subgroupAdd(first), args.geom_data.first_id);
+
+   if (global_id < primitive_count)
+      return first + global_id;
+
+   uint32_t unused_before = args.geom_data.first_id - first;
+   return args.leaf_count - 1 - unused_before - (global_id - primitive_count);
+}
+
 void
 main(void)
 {
@@ -250,6 +346,8 @@ main(void)
    if (uint64_t(args.indirect) != 0) {
       vk_build_range_info range = DEREF(args.indirect);
       in_range = global_id < range.primitive_count;
+      if (args.leaf_count != 0)
+         primitive_id = dense_leaf_id(global_id, range.primitive_count);
       if (geom_data.geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
          geom_data.data = OFFSET(geom_data.data, range.first_vertex * geom_data.stride);
          if (geom_data.index_format == VK_INDEX_TYPE_NONE_KHR)

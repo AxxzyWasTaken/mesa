@@ -496,7 +496,8 @@ compile_zero_accum_case(enum agx_isa_encoding encoding, bool emit_agx3d,
 
    struct agx_shader_key key = {0};
    key.dev.encoding = encoding;
-   key.dev.emit_agx3d = emit_agx3d;
+   if (emit_agx3d)
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.no_preamble = emit_agx3d;
    struct agx_shader_part part = {0};
    if (!agx_compile_shader_nir(b.shader, &key, &part)) {

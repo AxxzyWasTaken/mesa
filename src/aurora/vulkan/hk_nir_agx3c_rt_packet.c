@@ -279,6 +279,28 @@ hk_m5_rt_trace_ray_query_flags(nir_builder *b, nir_def *flags,
    return query_flags;
 }
 
+nir_def *
+hk_m5_rt_any_hit_query_flags(nir_builder *b, nir_def *flags,
+                             nir_def *query_flags, bool no_closest_hit)
+{
+   const uint32_t first = SpvRayFlagsTerminateOnFirstHitKHRMask;
+   const uint32_t skip = SpvRayFlagsSkipClosestHitShaderKHRMask;
+   const struct hk_m5_rt_flag_bits bits =
+      hk_m5_rt_analyze_flags(nir_get_scalar(flags, 0));
+
+   if (bits.ones & first)
+      return query_flags;
+   if (no_closest_hit || (bits.ones & skip))
+      return nir_ior_imm(b, query_flags, first);
+   if (bits.zeros & skip)
+      return query_flags;
+
+   STATIC_ASSERT(SpvRayFlagsSkipClosestHitShaderKHRMask ==
+                 SpvRayFlagsTerminateOnFirstHitKHRMask << 1);
+   return nir_ior(b, query_flags,
+                  nir_ushr_imm(b, nir_iand_imm(b, flags, skip), 1));
+}
+
 static nir_def *
 flag_test_known(nir_builder *b, nir_def *flags,
                 const struct hk_m5_rt_flag_bits *known, uint32_t mask)

@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <time.h>
 #include "util/list.h"
+#include "util/u_atomic.h"
 
 struct agx_device;
 
@@ -61,7 +62,8 @@ enum agx_bo_flags {
    AGX_BO_SHADER_HEAP = 1 << 10,
 
    /* GPU-private (non-HOST_VISIBLE) allocation eligible for GPU L2 + SLC
-    * write-back caching (DRM_AURORA_VM_PROT_CACHED) on drm/aurora. Must never
+    * write-back caching (DRM_AURORA_VM_PROT_CACHED) on drm/aurora,
+    * and on drm/asahi where the kernel takes DRM_ASAHI_BIND_CACHED. Must never
     * be CPU-mapped while bound. */
    AGX_BO_GPU_CACHED = 1 << 11,
 };
@@ -130,12 +132,6 @@ struct agx_bo {
    int64_t cached_ns;
    bool purgeable;
 
-   /* True once the read-only sparse-resident shadow mapping at
-    * agx_rw_addr_to_ro(dev, va->addr) has been bound in the GPU VM. The
-    * mapping lives with the GEM handle and its VA across BO-cache reuse;
-    * cleared when agx_bo_free() zeroes the slot. */
-   bool ro_shadow_bound;
-
    /* True once mmap_offset holds the kernel's immutable GEM mmap offset. */
    bool has_mmap_offset;
 
@@ -182,6 +178,10 @@ struct agx_bo {
    /* Current writer, if any (queue in upper 32 bits, syncobj in lower 32 bits) */
    uint64_t writer;
 
+   /* The Gallium context whose batches used this BO since it was allocated: 0
+    * for none, AGX_BO_SEVERAL_USERS if more than one did. */
+   uint64_t user;
+
    /* Update atomically */
    int32_t refcnt;
 
@@ -207,6 +207,28 @@ agx_bo_writer(uint32_t queue, uint32_t syncobj)
    return (((uint64_t)queue) << 32) | syncobj;
 }
 
+#define AGX_BO_SEVERAL_USERS UINT64_MAX
+
+/* Several contexts may do this at the same time. */
+static inline void
+agx_bo_add_user(struct agx_bo *bo, uint64_t user)
+{
+   const uint64_t known = p_atomic_read_relaxed(&bo->user);
+   if (known == user || known == AGX_BO_SEVERAL_USERS)
+      return;
+
+   const uint64_t prev = p_atomic_cmpxchg(&bo->user, 0, user);
+   if (prev && prev != user)
+      p_atomic_set(&bo->user, AGX_BO_SEVERAL_USERS);
+}
+
+static inline bool
+agx_bo_has_other_user(struct agx_bo *bo, uint64_t user)
+{
+   const uint64_t known = p_atomic_read(&bo->user);
+   return known && known != user;
+}
+
 typedef bool (*agx_bo_alloc_check_fn)(size_t size, void *data);
 
 struct agx_bo *agx_bo_create_checked(struct agx_device *dev, size_t size,
@@ -221,8 +243,6 @@ struct agx_bo *agx_bo_create(struct agx_device *dev, size_t size,
 struct agx_bo *agx_bo_create_at(struct agx_device *dev, size_t size,
                                 enum agx_bo_flags flags, struct agx_va *va,
                                 const char *label);
-
-int agx_bo_ensure_ro_shadow(struct agx_device *dev, struct agx_bo *bo);
 
 void agx_bo_reference(struct agx_bo *bo);
 void agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo);

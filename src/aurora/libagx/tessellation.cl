@@ -21,11 +21,6 @@ libagx_tess_setup_indirect(
    uint count = indirect[0], instance_count = indirect[1];
    unsigned in_patches = count / p->input_patch_size;
 
-   /* TCS invocation counter increments once per-patch */
-   if (tcs_statistic) {
-      *tcs_statistic += in_patches;
-   }
-
    uint64_t patches = (uint64_t)in_patches * instance_count;
    uint64_t vertices = (uint64_t)count * instance_count;
    uint64_t tcs_words = min(patches, (uint64_t)UINT32_MAX + 1) * p->tcs_stride_el;
@@ -43,6 +38,12 @@ libagx_tess_setup_indirect(
    }
 
    unsigned unrolled_patches = patches;
+
+   /* TCS invocation counter increments once per-patch, in every instance */
+   if (tcs_statistic) {
+      *tcs_statistic += unrolled_patches;
+   }
+
    uint tcs_out_offs = 0;
    uint patch_coord_offs = patches * p->tcs_stride_el * 4;
    uint count_offs = patch_coord_offs + patches * 4;
@@ -113,6 +114,7 @@ libagx_tess_setup_indirect(
     * initializing the indirect records that follow this dispatch. */
    if (!allocated) {
       p->out_draws[0] = 0;
-      abort();
+      if (!p->no_abort_on_overflow)
+         abort();
    }
 }

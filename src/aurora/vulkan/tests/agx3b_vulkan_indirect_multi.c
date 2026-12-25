@@ -12,16 +12,26 @@
  *   - Non-standard strides, empty draws (empty_draw_jump), edge counts 0..3,
  *     and 2048-draw loops that cross multiple 64 KiB VDM chunks and trigger
  *     Ioto arena growth.
+ *   - vkCmdDrawMultiEXT / vkCmdDrawMultiIndexedEXT, alone and mixed with
+ *     vkCmdDraw, with every vertex shader above, a shared vertex offset, empty
+ *     draws and index ranges past the end of the binding. --direct-only runs
+ *     just these.
+ *   - more records than the USC window has room for programs, and counted draws
+ *     with a maxDrawCount above what the driver builds in one go, both also
+ *     inside pipeline statistics and primitives generated queries. --many runs
+ *     just these.
  *
  * Pass --shim under asahi_noop_drm_shim to validate command streams without
  * GPU readback; omit --shim on hardware to verify every rendered pixel.
  */
 
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #include "agx3b_vulkan_indirect_multi_shaders.h"
@@ -208,10 +218,9 @@ submit_and_wait(VkQueue queue, VkCommandBuffer cmd)
 }
 
 static void
-begin_pass_and_submit(VkQueue queue, VkCommandBuffer cmd,
-                      VkRenderPass rp, VkFramebuffer fb, VkImage img,
-                      VkBuffer readback,
-                      void (*record)(VkCommandBuffer, void *), void *ctx)
+record_pass(VkCommandBuffer cmd, VkRenderPass rp, VkFramebuffer fb, VkImage img,
+            VkBuffer readback, void (*record)(VkCommandBuffer, void *),
+            void *ctx)
 {
    VkCommandBufferBeginInfo bi = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -270,7 +279,15 @@ begin_pass_and_submit(VkQueue queue, VkCommandBuffer cmd,
                         NULL);
 
    CHECK(vkEndCommandBuffer(cmd));
+}
 
+static void
+begin_pass_and_submit(VkQueue queue, VkCommandBuffer cmd,
+                      VkRenderPass rp, VkFramebuffer fb, VkImage img,
+                      VkBuffer readback,
+                      void (*record)(VkCommandBuffer, void *), void *ctx)
+{
+   record_pass(cmd, rp, fb, img, readback, record, ctx);
    submit_and_wait(queue, cmd);
 }
 
@@ -281,6 +298,7 @@ struct draw_ctx {
    VkBuffer count_buf;
    uint32_t draw_count;
    uint32_t stride;
+   uint32_t extra_calls; /* of vkCmdDrawIndirect */
    bool indexed;
    bool halfword_offset;
    bool use_count;
@@ -320,7 +338,191 @@ record_draws(VkCommandBuffer cmd, void *opaque)
       vkCmdDrawIndexedIndirect(cmd, c->indirect_buf, 0, c->draw_count,
                                c->stride);
    } else {
-      vkCmdDrawIndirect(cmd, c->indirect_buf, 0, c->draw_count, c->stride);
+      for (uint32_t i = 0; i <= c->extra_calls; ++i)
+         vkCmdDrawIndirect(cmd, c->indirect_buf, 0, c->draw_count, c->stride);
+   }
+}
+
+/* Draws whose per-record vertex programs do not fit in the 4 GiB USC window
+ * when each has memory of its own: MANY_RECORDINGS command buffers hold
+ * MANY_CALLS calls of 65535 records, or MANY_COUNTED_CALLS calls of up to
+ * MANY_MAX_DRAW_COUNT. */
+#define MANY_RECORDINGS 3u
+#define MANY_CALLS 64u
+#define MANY_COUNTED_CALLS 32u /* have more records each */
+#define MANY_DRAWS_PER_CALL (DRAW_COUNT / MANY_COUNTED_CALLS)
+
+/* maxDrawCount only bounds the count read from the buffer, so applications
+ * pass the size of their record buffer (GravityMark: one record per asteroid),
+ * whatever maxDrawIndirectCount is. More than the 131072 records that the
+ * driver builds in one go. */
+#define MANY_MAX_DRAW_COUNT 200000u
+#define MANY_PART_DRAWS 131072u
+
+/* All calls use this record size, so one buffer serves both command types. */
+#define MANY_STRIDE ((uint32_t)sizeof(VkDrawIndexedIndirectCommand))
+
+struct many_ctx {
+   VkPipeline pipe;
+   VkBuffer index_buf; /* or the draws are not indexed */
+   VkBuffer indirect_buf;
+   VkBuffer count_buf; /* or every call has the same draws */
+   uint32_t calls;
+   uint32_t max_draw_count;
+   VkQueryPool stats_pool; /* or no query is active */
+   VkQueryPool prims_pool; /* optional */
+   uint32_t query;
+};
+
+/* What the driver counts for each draw itself; results come in bit order. */
+#define MANY_STATS_COUNT 5u
+#define MANY_STATS                                                             \
+   (VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_VERTICES_BIT |                  \
+    VK_QUERY_PIPELINE_STATISTIC_INPUT_ASSEMBLY_PRIMITIVES_BIT |                \
+    VK_QUERY_PIPELINE_STATISTIC_VERTEX_SHADER_INVOCATIONS_BIT |                \
+    VK_QUERY_PIPELINE_STATISTIC_CLIPPING_INVOCATIONS_BIT |                     \
+    VK_QUERY_PIPELINE_STATISTIC_CLIPPING_PRIMITIVES_BIT)
+
+static void
+record_many_draws(VkCommandBuffer cmd, void *opaque)
+{
+   const struct many_ctx *c = opaque;
+
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c->pipe);
+   if (c->index_buf)
+      vkCmdBindIndexBuffer(cmd, c->index_buf, 0, VK_INDEX_TYPE_UINT32);
+   if (c->stats_pool)
+      vkCmdBeginQuery(cmd, c->stats_pool, c->query, 0);
+   if (c->prims_pool)
+      vkCmdBeginQuery(cmd, c->prims_pool, c->query, 0);
+
+   for (uint32_t i = 0; i < c->calls; ++i) {
+      const VkDeviceSize offset =
+         (VkDeviceSize)i * MANY_DRAWS_PER_CALL * MANY_STRIDE;
+
+      if (!c->count_buf) {
+         vkCmdDrawIndirect(cmd, c->indirect_buf, 0, c->max_draw_count,
+                           MANY_STRIDE);
+      } else if (c->index_buf) {
+         vkCmdDrawIndexedIndirectCount(cmd, c->indirect_buf, offset,
+                                       c->count_buf, 0, c->max_draw_count,
+                                       MANY_STRIDE);
+      } else {
+         vkCmdDrawIndirectCount(cmd, c->indirect_buf, offset, c->count_buf, 0,
+                                c->max_draw_count, MANY_STRIDE);
+      }
+   }
+
+   if (c->prims_pool)
+      vkCmdEndQuery(cmd, c->prims_pool, c->query);
+   if (c->stats_pool)
+      vkCmdEndQuery(cmd, c->stats_pool, c->query);
+}
+
+/* Every draw is one triangle. An implementation may count the pieces that
+ * clipping leaves of it, the last statistic, one by one. */
+static void
+verify_many_queries(VkDevice dev, const char *label,
+                    const struct many_ctx *c, uint32_t draws)
+{
+   uint64_t got[MANY_STATS_COUNT] = {0};
+   const uint64_t exp[MANY_STATS_COUNT] = {3ull * draws, draws, 3ull * draws,
+                                           draws, draws};
+   const VkQueryResultFlags flags =
+      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT;
+
+   if (c->stats_pool) {
+      CHECK(vkGetQueryPoolResults(dev, c->stats_pool, c->query, 1, sizeof(got),
+                                  got, sizeof(got), flags));
+      for (uint32_t i = 0; i < MANY_STATS_COUNT; ++i) {
+         const bool pieces = i == MANY_STATS_COUNT - 1;
+         if (pieces ? got[i] < exp[i] : got[i] != exp[i]) {
+            fprintf(stderr, "FAIL %s statistic %u: got=%llu exp=%llu\n", label,
+                    i, (unsigned long long)got[i], (unsigned long long)exp[i]);
+            exit(1);
+         }
+      }
+   }
+   if (c->prims_pool) {
+      CHECK(vkGetQueryPoolResults(dev, c->prims_pool, c->query, 1,
+                                  sizeof(got[0]), got, sizeof(got[0]), flags));
+      if (got[0] != draws) {
+         fprintf(stderr, "FAIL %s primitives generated: got=%llu exp=%u\n",
+                 label, (unsigned long long)got[0], draws);
+         exit(1);
+      }
+   }
+}
+
+/* Records first..first + DRAW_COUNT - 1 draw pixels 0..DRAW_COUNT - 1; all
+ * others are empty. */
+static void
+fill_many_draws(void *map, VkDeviceSize size, uint32_t first, bool indexed,
+                uint32_t vtx_mod, uint32_t inst_base)
+{
+   memset(map, 0, size);
+   for (uint32_t d = 0; d < DRAW_COUNT; ++d) {
+      void *record = (uint8_t *)map + (size_t)(first + d) * MANY_STRIDE;
+      if (indexed) {
+         *(VkDrawIndexedIndirectCommand *)record =
+            (VkDrawIndexedIndirectCommand){
+               .indexCount = 3,
+               .instanceCount = 1,
+               .vertexOffset = (int32_t)(3u * (d % vtx_mod)),
+               .firstInstance = inst_base + d,
+            };
+      } else {
+         *(VkDrawIndirectCommand *)record = (VkDrawIndirectCommand){
+            .vertexCount = 3,
+            .instanceCount = 1,
+            .firstVertex = 3u * (d % vtx_mod),
+            .firstInstance = inst_base + d,
+         };
+      }
+   }
+}
+
+struct direct_ctx {
+   VkPipeline pipe;
+   VkBuffer index_buf;
+   /* VkMultiDrawInfoEXT is a prefix of VkMultiDrawIndexedInfoEXT. */
+   const VkMultiDrawIndexedInfoEXT *info;
+   uint32_t draw_count;
+   uint32_t draws_per_call;
+   uint32_t first_instance; /* of the first call, one more for each later one */
+   const int32_t *vertex_offset;
+   unsigned repeat;
+   bool indexed;
+   bool mixed; /* the last draw of a call is a vkCmdDraw */
+   PFN_vkCmdDrawMultiEXT draw_multi;
+   PFN_vkCmdDrawMultiIndexedEXT draw_multi_indexed;
+};
+
+static void
+record_direct(VkCommandBuffer cmd, void *opaque)
+{
+   const struct direct_ctx *c = opaque;
+   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, c->pipe);
+   if (c->indexed)
+      vkCmdBindIndexBuffer(cmd, c->index_buf, 0, VK_INDEX_TYPE_UINT32);
+
+   for (unsigned r = 0; r < c->repeat; ++r) {
+      uint32_t instance = c->first_instance;
+      for (uint32_t d = 0; d < c->draw_count; d += c->draws_per_call) {
+         const VkMultiDrawIndexedInfoEXT *info = &c->info[d];
+         const uint32_t n = c->draws_per_call - (c->mixed ? 1 : 0);
+         if (c->indexed) {
+            c->draw_multi_indexed(cmd, n, info, 1, instance, sizeof(*info),
+                                  c->vertex_offset);
+         } else {
+            c->draw_multi(cmd, n, (const VkMultiDrawInfoEXT *)info, 1,
+                          instance, sizeof(*info));
+         }
+         if (c->mixed)
+            vkCmdDraw(cmd, info[n].indexCount, 1, info[n].firstIndex,
+                      instance);
+         instance++;
+      }
    }
 }
 
@@ -338,9 +540,10 @@ verify_plain_center(const char *label, const uint32_t *px, bool drawn)
 }
 
 static void
-verify_pixels(const char *label, const uint32_t *px, uint32_t active_draws,
-              uint32_t inst_base, uint32_t vtx_mod, uint32_t empty_mod,
-              uint32_t tag)
+verify_pixels_step(const char *label, const uint32_t *px,
+                   uint32_t active_draws, uint32_t inst_base,
+                   uint32_t inst_step, uint32_t vtx_mod, uint32_t empty_mod,
+                   uint32_t tag)
 {
    for (uint32_t d = 0; d < IMG_W * IMG_H; ++d) {
       const uint32_t *got = px + 4 * d;
@@ -348,7 +551,7 @@ verify_pixels(const char *label, const uint32_t *px, uint32_t active_draws,
       uint32_t exp[4] = {0, 0, 0, 0};
       if (drawn) {
          exp[0] = d;
-         exp[1] = inst_base + d;
+         exp[1] = inst_base + d * inst_step;
          exp[2] = d % vtx_mod;
          exp[3] = tag;
       }
@@ -361,6 +564,15 @@ verify_pixels(const char *label, const uint32_t *px, uint32_t active_draws,
          exit(1);
       }
    }
+}
+
+static void
+verify_pixels(const char *label, const uint32_t *px, uint32_t active_draws,
+              uint32_t inst_base, uint32_t vtx_mod, uint32_t empty_mod,
+              uint32_t tag)
+{
+   verify_pixels_step(label, px, active_draws, inst_base, 1, vtx_mod,
+                      empty_mod, tag);
 }
 
 /* Reuse the same recording while the GPU-visible count moves across chunk
@@ -383,13 +595,29 @@ verify_count_replay(VkQueue queue, VkCommandBuffer cmd, uint32_t *count,
    *count = INDIRECT_COUNT_ACTUAL;
 }
 
+static bool
+has_extension(VkPhysicalDevice pdev, const char *name)
+{
+   uint32_t count = 0;
+   CHECK(vkEnumerateDeviceExtensionProperties(pdev, NULL, &count, NULL));
+   VkExtensionProperties *props = calloc(count, sizeof(*props));
+   CHECK(vkEnumerateDeviceExtensionProperties(pdev, NULL, &count, props));
+   bool found = false;
+   for (uint32_t i = 0; i < count; ++i)
+      found |= !strcmp(props[i].extensionName, name);
+   free(props);
+   return found;
+}
+
 static void
 run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
-          bool shim, bool non_indexed_only)
+          bool shim, bool non_indexed_only, bool direct_only,
+          bool many_only)
 {
    /* The static stream check follows VDM links, but the no-op shim cannot
     * execute the compute kernel that fills their targets for GPU-built
-    * indirect sub-streams (count draws and large coalesced multi-draws).
+    * indirect sub-streams (count draws, large coalesced multi-draws, and
+    * those of 1024 records or more that each need a vertex program).
     */
    const bool test_non_indexed_count = !(shim && non_indexed_only);
    const uint32_t coalesce_safe_draw_count =
@@ -401,9 +629,25 @@ run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
       .queueCount = 1,
       .pQueuePriorities = &prio,
    };
+   VkPhysicalDeviceMultiDrawFeaturesEXT multi_draw = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT,
+      .multiDraw = VK_TRUE,
+   };
+   const bool test_many = !shim || many_only;
+   const bool test_prims_query =
+      test_many &&
+      has_extension(pdev, VK_EXT_PRIMITIVES_GENERATED_QUERY_EXTENSION_NAME);
+   VkPhysicalDevicePrimitivesGeneratedQueryFeaturesEXT prims_query = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVES_GENERATED_QUERY_FEATURES_EXT,
+      .pNext = &multi_draw,
+      .primitivesGeneratedQuery = VK_TRUE,
+   };
    VkPhysicalDeviceVulkan12Features vk12 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .pNext = test_prims_query ? (void *)&prims_query : (void *)&multi_draw,
       .drawIndirectCount = VK_TRUE,
+      .hostQueryReset = test_many,
    };
    VkPhysicalDeviceVulkan11Features vk11 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
@@ -414,6 +658,7 @@ run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
       .largePoints = VK_TRUE,
       .multiDrawIndirect = VK_TRUE,
       .drawIndirectFirstInstance = VK_TRUE,
+      .pipelineStatisticsQuery = test_many,
       .robustBufferAccess = robust_buffer_access ? VK_TRUE : VK_FALSE,
    };
    VkDeviceCreateInfo dci = {
@@ -421,6 +666,10 @@ run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
       .pNext = &vk11,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &qci,
+      .enabledExtensionCount = test_prims_query ? 2 : 1,
+      .ppEnabledExtensionNames =
+         (const char *[]){VK_EXT_MULTI_DRAW_EXTENSION_NAME,
+                          VK_EXT_PRIMITIVES_GENERATED_QUERY_EXTENSION_NAME},
       .pEnabledFeatures = &feats,
    };
    VkDevice dev = VK_NULL_HANDLE;
@@ -521,6 +770,8 @@ run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
       make_shader(dev, vs_plain_spv, sizeof(vs_plain_spv));
    VkShaderModule sm_base =
       make_shader(dev, vs_base_param_spv, sizeof(vs_base_param_spv));
+   VkShaderModule sm_vertex_index =
+      make_shader(dev, vs_vertex_index_spv, sizeof(vs_vertex_index_spv));
    VkShaderModule sm_draw_id =
       make_shader(dev, vs_draw_id_spv, sizeof(vs_draw_id_spv));
    VkShaderModule sm_fs =
@@ -530,6 +781,9 @@ run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
                                          VK_PRIMITIVE_TOPOLOGY_POINT_LIST);
    VkPipeline pipe_base = make_pipeline(dev, rp, pl, sm_base, sm_fs,
                                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+   VkPipeline pipe_vertex_index =
+      make_pipeline(dev, rp, pl, sm_vertex_index, sm_fs,
+                    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
    VkPipeline pipe_draw_id = make_pipeline(dev, rp, pl, sm_draw_id, sm_fs,
                                            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 
@@ -567,10 +821,126 @@ run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
                       VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
    *(uint32_t *)count_buf.map = INDIRECT_COUNT_ACTUAL;
 
-   /* Allocate one indirect buffer large enough for stride=36 * DRAW_COUNT. */
+   /* One indirect buffer large enough for stride=36 * DRAW_COUNT. */
    struct host_buf ind_buf =
       create_host_buf(dev, &mp, (VkDeviceSize)DRAW_COUNT * 40,
                       VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+
+   if (many_only)
+      goto many;
+
+   /* 0. Direct multi-draws. The vertex index picks the pixel, except where
+    *    the shader needs the draw index or the base instance for it. */
+   {
+      struct host_buf ramp_buf =
+         create_host_buf(dev, &mp, 3 * DRAW_COUNT * sizeof(uint32_t),
+                         VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+      uint32_t *ramp = ramp_buf.map;
+      for (uint32_t i = 0; i < 3 * DRAW_COUNT; ++i)
+         ramp[i] = i + 3;
+
+      VkMultiDrawIndexedInfoEXT *info =
+         calloc(2 * DRAW_COUNT, sizeof(*info));
+      struct direct_ctx ctx = {
+         .pipe = pipe_vertex_index,
+         .index_buf = idx_buf.buf,
+         .info = info,
+         .draw_count = DRAW_COUNT,
+         .draws_per_call = DRAW_COUNT,
+         .repeat = 3, /* past the end of a 64 KiB VDM chunk */
+         .draw_multi = (PFN_vkCmdDrawMultiEXT)vkGetDeviceProcAddr(
+            dev, "vkCmdDrawMultiEXT"),
+         .draw_multi_indexed =
+            (PFN_vkCmdDrawMultiIndexedEXT)vkGetDeviceProcAddr(
+               dev, "vkCmdDrawMultiIndexedEXT"),
+      };
+
+      for (uint32_t d = 0; d < DRAW_COUNT; ++d) {
+         info[d] = (VkMultiDrawIndexedInfoEXT){
+            .firstIndex = 3 * d, .indexCount = d % 37u ? 3 : 0};
+      }
+      begin_pass_and_submit(queue, cmd, rp, fb, img, readback.buf,
+                            record_direct, &ctx);
+      if (!shim)
+         verify_pixels("multi", readback.map, DRAW_COUNT, 300u, 7u, 37u, 4u);
+
+      ctx.draws_per_call = 4;
+      ctx.mixed = true;
+      begin_pass_and_submit(queue, cmd, rp, fb, img, readback.buf,
+                            record_direct, &ctx);
+      if (!shim)
+         verify_pixels("multi and draw", readback.map, DRAW_COUNT, 300u, 7u,
+                       37u, 4u);
+      ctx.draws_per_call = DRAW_COUNT;
+      ctx.mixed = false;
+
+      /* Robust access reads the three indices past the end of the buffer as
+       * zero, so they add a degenerate triangle. */
+      const bool overread = robust_buffer_access && !direct_only;
+      ctx.indexed = true;
+      for (uint32_t d = 0; d < DRAW_COUNT; ++d) {
+         info[d] = (VkMultiDrawIndexedInfoEXT){
+            .indexCount = d % 31u == 0 ? 0 : overread && d % 97u == 0 ? 6 : 3,
+            .vertexOffset = (int32_t)(3 * d),
+         };
+      }
+      begin_pass_and_submit(queue, cmd, rp, fb, img, readback.buf,
+                            record_direct, &ctx);
+      if (!shim)
+         verify_pixels("multi indexed", readback.map, DRAW_COUNT, 300u, 7u,
+                       31u, 4u);
+
+      const int32_t shared_offset = -3;
+      ctx.index_buf = ramp_buf.buf;
+      ctx.vertex_offset = &shared_offset;
+      for (uint32_t d = 0; d < DRAW_COUNT; ++d) {
+         info[d] = (VkMultiDrawIndexedInfoEXT){
+            .firstIndex = 3 * d, .indexCount = 3, .vertexOffset = 1 << 20};
+      }
+      begin_pass_and_submit(queue, cmd, rp, fb, img, readback.buf,
+                            record_direct, &ctx);
+      if (!shim)
+         verify_pixels("multi indexed shared offset", readback.map, DRAW_COUNT,
+                       300u, 7u, 0u, 4u);
+      ctx.indexed = false;
+
+      /* Both draws of a call cover the same pixel with other draw parameters:
+       * the second one has to win. */
+      ctx.pipe = pipe_base;
+      ctx.repeat = 1;
+      ctx.draw_count = 2 * DRAW_COUNT;
+      ctx.draws_per_call = 2;
+      ctx.first_instance = 100;
+      for (uint32_t d = 0; d < 2 * DRAW_COUNT; ++d) {
+         info[d] = (VkMultiDrawIndexedInfoEXT){
+            .firstIndex = 3 * (d & 1 ? d / 2 % 11u : 12u), .indexCount = 3};
+      }
+      begin_pass_and_submit(queue, cmd, rp, fb, img, readback.buf,
+                            record_direct, &ctx);
+      if (!shim)
+         verify_pixels("multi base_param", readback.map, DRAW_COUNT, 100u, 11u,
+                       0u, 2u);
+
+      ctx.pipe = pipe_draw_id;
+      ctx.draw_count = DRAW_COUNT;
+      ctx.draws_per_call = DRAW_COUNT;
+      ctx.first_instance = 200;
+      for (uint32_t d = 0; d < DRAW_COUNT; ++d) {
+         info[d] = (VkMultiDrawIndexedInfoEXT){
+            .firstIndex = 3 * (d % 5u), .indexCount = 3};
+      }
+      begin_pass_and_submit(queue, cmd, rp, fb, img, readback.buf,
+                            record_direct, &ctx);
+      if (!shim)
+         verify_pixels_step("multi draw_id", readback.map, DRAW_COUNT, 200u, 0,
+                            5u, 0u, 3u);
+
+      free(info);
+      destroy_host_buf(dev, &ramp_buf);
+   }
+
+   if (direct_only)
+      goto out;
 
    /* 1. Plain VS (no base params, no draw_id -> fixed loader reuse):
     *    non-indexed + indexed with non-standard strides. */
@@ -719,8 +1089,9 @@ run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
          .pipe = pipe_draw_id,
          .index_buf = idx_buf.buf,
          .indirect_buf = ind_buf.buf,
-         .draw_count = DRAW_COUNT,
+         .draw_count = coalesce_safe_draw_count,
          .stride = stride,
+         .extra_calls = test_non_indexed_count ? 0 : 199,
          .indexed = false,
       };
       begin_pass_and_submit(queue, cmd, rp, fb, img, readback.buf,
@@ -798,16 +1169,137 @@ run_suite(VkPhysicalDevice pdev, uint32_t qf, bool robust_buffer_access,
                        3u);
    }
 
+   /* 7. More per-record programs than the USC window holds. All recordings are
+    *    alive at once; the calls of a counted one draw disjoint pixels, so a
+    *    program overwritten too early shows. A kernel that cannot invalidate
+    *    the USC instruction cache leaves the programs to the CPU, which has no
+    *    such bound: only --many runs this under the shim. */
+many:
+   if (test_many) {
+      VkPhysicalDeviceProperties props;
+      vkGetPhysicalDeviceProperties(pdev, &props);
+      const uint32_t max_plain_draws =
+         props.limits.maxDrawIndirectCount < 65535u
+            ? props.limits.maxDrawIndirectCount
+            : 65535u;
+      const uint32_t straddle_first = MANY_PART_DRAWS - DRAW_COUNT / 2;
+      const uint32_t straddle_draws = DRAW_COUNT - 100u;
+
+      const struct {
+         const char *name;
+         bool counted, indexed;
+         uint32_t calls, max_draw_count, count, first, active;
+         uint32_t draws; /* that are not empty, in all calls */
+      } cases[] = {
+         {"many draws", false, false, MANY_CALLS, max_plain_draws, 0, 0,
+          DRAW_COUNT, MANY_CALLS * DRAW_COUNT},
+         {"many counted draws", true, false, MANY_COUNTED_CALLS,
+          MANY_MAX_DRAW_COUNT, MANY_DRAWS_PER_CALL, 0, DRAW_COUNT, DRAW_COUNT},
+         {"many counted indexed draws", true, true, MANY_COUNTED_CALLS,
+          MANY_MAX_DRAW_COUNT, MANY_DRAWS_PER_CALL, 0, DRAW_COUNT, DRAW_COUNT},
+         /* Draws on both sides of a part boundary, and the end of the count
+          * past it. The count is above maxDrawIndirectCount, but nothing in
+          * the driver depends on that limit. */
+         {"counted draws in parts", true, false, 1, MANY_MAX_DRAW_COUNT,
+          straddle_first + straddle_draws, straddle_first, straddle_draws,
+          straddle_draws},
+         {"counted indexed draws in parts", true, true, 1, MANY_MAX_DRAW_COUNT,
+          straddle_first + straddle_draws, straddle_first, straddle_draws,
+          straddle_draws},
+      };
+
+      struct host_buf many_buf = create_host_buf(
+         dev, &mp,
+         (VkDeviceSize)(MANY_MAX_DRAW_COUNT + DRAW_COUNT) * MANY_STRIDE,
+         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+      struct host_buf many_count =
+         create_host_buf(dev, &mp, sizeof(uint32_t),
+                         VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT);
+
+      VkCommandBuffer many[MANY_RECORDINGS];
+      VkCommandBufferAllocateInfo many_ai = cbai;
+      many_ai.commandBufferCount = MANY_RECORDINGS;
+      CHECK(vkAllocateCommandBuffers(dev, &many_ai, many));
+
+      VkQueryPool stats_pool = VK_NULL_HANDLE;
+      VkQueryPool prims_pool = VK_NULL_HANDLE;
+      VkQueryPoolCreateInfo qpci = {
+         .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+         .queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS,
+         .queryCount = MANY_RECORDINGS,
+         .pipelineStatistics = MANY_STATS,
+      };
+      CHECK(vkCreateQueryPool(dev, &qpci, NULL, &stats_pool));
+      if (test_prims_query) {
+         qpci.queryType = VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT;
+         qpci.pipelineStatistics = 0;
+         CHECK(vkCreateQueryPool(dev, &qpci, NULL, &prims_pool));
+      }
+
+      /* Each case without queries, then with: the driver counts the draws for
+       * them, which must not take a dispatch for each record either. */
+      const unsigned case_count = sizeof(cases) / sizeof(cases[0]);
+      for (unsigned run = 0; run < 2 * case_count; ++run) {
+         const unsigned k = run / 2;
+         const bool queries = run & 1;
+         const uint32_t inst_base = cases[k].counted ? 100u : 200u;
+         const uint32_t vtx_mod = cases[k].counted ? 7u : 5u;
+         fill_many_draws(many_buf.map, many_buf.size, cases[k].first,
+                         cases[k].indexed, vtx_mod, inst_base);
+         *(uint32_t *)many_count.map = cases[k].count;
+
+         struct many_ctx ctx = {
+            .pipe = cases[k].counted ? pipe_base : pipe_draw_id,
+            .index_buf = cases[k].indexed ? idx_buf.buf : VK_NULL_HANDLE,
+            .indirect_buf = many_buf.buf,
+            .count_buf = cases[k].counted ? many_count.buf : VK_NULL_HANDLE,
+            .calls = cases[k].calls,
+            .max_draw_count = cases[k].max_draw_count,
+            .stats_pool = queries ? stats_pool : VK_NULL_HANDLE,
+            .prims_pool = queries ? prims_pool : VK_NULL_HANDLE,
+         };
+         for (uint32_t i = 0; i < MANY_RECORDINGS; ++i) {
+            ctx.query = i;
+            record_pass(many[i], rp, fb, img, readback.buf, record_many_draws,
+                        &ctx);
+         }
+         if (ctx.stats_pool)
+            vkResetQueryPool(dev, ctx.stats_pool, 0, MANY_RECORDINGS);
+         if (ctx.prims_pool)
+            vkResetQueryPool(dev, ctx.prims_pool, 0, MANY_RECORDINGS);
+         for (uint32_t i = 0; i < MANY_RECORDINGS; ++i) {
+            memset(readback.map, 0, readback.size);
+            submit_and_wait(queue, many[i]);
+            if (!shim) {
+               verify_pixels(cases[k].name, readback.map, cases[k].active,
+                             inst_base, vtx_mod, 0u,
+                             cases[k].counted ? 2u : 3u);
+               ctx.query = i;
+               verify_many_queries(dev, cases[k].name, &ctx, cases[k].draws);
+            }
+         }
+      }
+
+      vkDestroyQueryPool(dev, prims_pool, NULL);
+      vkDestroyQueryPool(dev, stats_pool, NULL);
+      vkFreeCommandBuffers(dev, pool, MANY_RECORDINGS, many);
+      destroy_host_buf(dev, &many_count);
+      destroy_host_buf(dev, &many_buf);
+   }
+
+out:
    destroy_host_buf(dev, &ind_buf);
    destroy_host_buf(dev, &count_buf);
    destroy_host_buf(dev, &readback);
    destroy_host_buf(dev, &idx_buf);
    vkDestroyCommandPool(dev, pool, NULL);
    vkDestroyPipeline(dev, pipe_draw_id, NULL);
+   vkDestroyPipeline(dev, pipe_vertex_index, NULL);
    vkDestroyPipeline(dev, pipe_base, NULL);
    vkDestroyPipeline(dev, pipe_plain, NULL);
    vkDestroyShaderModule(dev, sm_fs, NULL);
    vkDestroyShaderModule(dev, sm_draw_id, NULL);
+   vkDestroyShaderModule(dev, sm_vertex_index, NULL);
    vkDestroyShaderModule(dev, sm_base, NULL);
    vkDestroyShaderModule(dev, sm_plain, NULL);
    vkDestroyPipelineLayout(dev, pl, NULL);
@@ -824,11 +1316,17 @@ main(int argc, char **argv)
 {
    bool shim = false;
    bool non_indexed_only = false;
+   bool direct_only = false;
+   bool many_only = false;
    for (int i = 1; i < argc; ++i) {
       if (!strcmp(argv[i], "--shim"))
          shim = true;
       else if (!strcmp(argv[i], "--non-indexed-only"))
          non_indexed_only = true;
+      else if (!strcmp(argv[i], "--direct-only"))
+         direct_only = true;
+      else if (!strcmp(argv[i], "--many"))
+         many_only = true;
    }
 
    VkApplicationInfo app = {
@@ -871,8 +1369,17 @@ main(int argc, char **argv)
       return 1;
    }
 
-   run_suite(pdev, qf, true, shim, non_indexed_only);
-   run_suite(pdev, qf, false, shim, non_indexed_only);
+   run_suite(pdev, qf, true, shim, non_indexed_only, direct_only,
+             many_only);
+
+   /* Take the fd number that the first device had, so the second one gets
+    * another: the memory of the first has to be free either way. */
+   const int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+
+   run_suite(pdev, qf, false, shim, non_indexed_only, direct_only,
+             many_only);
+   if (fd >= 0)
+      close(fd);
 
    vkDestroyInstance(inst, NULL);
    printf("PASS g17p_vulkan_indirect_multi (%s)\n", shim ? "shim" : "hw");

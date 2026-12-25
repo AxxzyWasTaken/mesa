@@ -114,10 +114,16 @@ struct poly_heap {
    uint32_t bottom; /* in POLY_HEAP_UNIT_B units */
    uint32_t size;   /* in bytes */
    uint32_t large_demand;
-   uint32_t pad[3];
+   uint32_t refused; /* POLY_HEAP_REFUSED_*: requests that left bottom alone */
+   uint32_t pad[2];
 } PACKED;
 static_assert(sizeof(struct poly_heap) == 8 * 4,
               "struct poly_heap must be 8 words");
+
+/* A larger heap may hold it. */
+#define POLY_HEAP_REFUSED_ROOM (1u << 0)
+/* The user of the heap makes do with less, however large the heap is. */
+#define POLY_HEAP_REFUSED_SIZE (1u << 1)
 
 #ifdef __OPENCL_VERSION__
 /* A lane between the admission check and its add is still resident. AGX
@@ -153,6 +159,12 @@ poly_heap_large_admission_open(global struct poly_heap *heap)
           heap->size / POLY_HEAP_UNIT_B / POLY_HEAP_LARGE_QUANTUM;
 }
 
+static inline void
+poly_heap_refuse(global struct poly_heap *heap, uint32_t why)
+{
+   atomic_fetch_or((volatile global atomic_uint *)&heap->refused, why);
+}
+
 static inline bool
 poly_heap_try_alloc_offs(global struct poly_heap *heap, uint64_t size_B,
                          uint *offs_out)
@@ -166,7 +178,9 @@ poly_heap_try_alloc_offs(global struct poly_heap *heap, uint64_t size_B,
 
    uint units;
    if (!poly_heap_size_units(size_B, capacity, &units)) {
-      atomic_fetch_max(cursor, capacity + 1);
+      /* Larger than the whole heap. Leave the cursor alone, so that the other
+       * users of the heap still get their memory. */
+      poly_heap_refuse(heap, POLY_HEAP_REFUSED_ROOM);
       return false;
    }
 
@@ -398,10 +412,12 @@ struct poly_geometry_params {
     */
    uint32_t input_topology;
 
-   /* For PerVertexKHR fragment inputs: bytes of per_vertex_buffer each input
-    * primitive takes (0: none), set by the CPU. The rasterization variant
-    * stores the per_vertex_outputs of each vertex it shades there, laid out
-    * as the vertex output buffer (poly_tcs_in_offs_el()) with output vertex
+   /* Bytes of per_vertex_buffer each input primitive takes (0: none), set by
+    * the CPU. For PerVertexKHR fragment inputs, the rasterization variant
+    * stores the per_vertex_outputs of each vertex it shades there. For a
+    * geometry shader whose side effects the outputs depend on, the main kernel
+    * stores all outputs there and the rasterization variant loads them. Laid
+    * out as the vertex output buffer (poly_tcs_in_offs_el()) with output vertex
     * (unrolled primitive * vertices_out + output vertex). Allocated by the
     * CPU for a direct draw, by the GS indirect setup kernel for an indirect
     * one. per_vertex_buffer and per_vertex_outputs follow each other as
@@ -415,9 +431,18 @@ struct poly_geometry_params {
     * VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT. */
    float conservative_ndc_half_x;
    float conservative_ndc_half_y;
+
+   /* The framebuffer in NDC with a pixel around it: min x, min y, max x, max y.
+    * The dilated triangle is cut there. */
+   float conservative_ndc_bounds[4];
+
+   /* Those are for the first viewport. If the geometry shader that dilates
+    * passes gl_ViewportIndex on, this is the address of the same six values for
+    * every viewport. */
+   uint64_t conservative_ndc_half;
 } PACKED;
-static_assert(sizeof(struct poly_geometry_params) == 94 * 4,
-              "struct poly_geometry_params must be 94 words");
+static_assert(sizeof(struct poly_geometry_params) == 100 * 4,
+              "struct poly_geometry_params must be 100 words");
 
 static inline void
 poly_geometry_params_init(struct poly_geometry_params *p,
@@ -810,8 +835,7 @@ poly_gs_setup_indirect_inner(uint64_t index_buffer, uint vertex_count,
 
    if (p->per_vertex_stride_B) {
       uint64_t size_B = (uint64_t)p->input_primitives * p->per_vertex_stride_B;
-      allocated &= size_B <= UINT32_MAX &&
-                   poly_heap_try_alloc_offs(heap, size_B, &per_vertex_offs);
+      allocated &= poly_heap_try_alloc_offs(heap, size_B, &per_vertex_offs);
    }
 
    if (!allocated) {

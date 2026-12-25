@@ -35,8 +35,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <unistd.h>
 #include <vulkan/vulkan.h>
 
 #include "brl_vulkan_inline_blend_mrt_effects_shaders.h"
@@ -167,9 +165,8 @@ static void barrier(VkCommandBuffer cmd, VkImage img, VkImageAspectFlags aspect,
 }
 
 /* Clears everything, records one draw and reads everything back. Returns the
- * shaders compiled by the draw; counts on into background after it. */
-static unsigned draw(VkCommandPool pool, VkPipeline p, struct result *out,
-                     struct compile_count *background) {
+ * shaders compiled by this thread in the draw. */
+static unsigned draw(VkCommandPool pool, VkPipeline p, struct result *out) {
   VkCommandBuffer cmd;
   CHECK(vkAllocateCommandBuffers(dev, &(VkCommandBufferAllocateInfo){
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -230,9 +227,7 @@ static unsigned draw(VkCommandPool pool, VkPipeline p, struct result *out,
   struct compile_count count;
   compile_count_begin(&count);
   vkCmdDraw(cmd, 3, 1, 0, 0);
-  const unsigned n = compile_count_end(&count);
-  if (background)
-    compile_count_begin(background);
+  const unsigned n = compile_count_own(&count);
   vkCmdEndRendering(cmd);
 
   for (unsigned i = 0; i < 2; i++)
@@ -269,12 +264,6 @@ static unsigned draw(VkCommandPool pool, VkPipeline p, struct result *out,
   CHECK(vkQueueWaitIdle(queue));
   vkFreeCommandBuffers(dev, pool, 1, &cmd);
   return n;
-}
-
-static double now(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return ts.tv_sec + ts.tv_nsec * 1e-9;
 }
 
 static uint8_t unorm8(float x) {
@@ -462,27 +451,21 @@ int main(int argc, char **argv) {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO}, NULL, &pool));
 
   /* 1. The split program. */
-  struct compile_count bg;
-  const unsigned first = draw(pool, p, &result[0], &bg);
+  struct compile_count count;
+  compile_count_begin(&count);
+  const unsigned first = draw(pool, p, &result[0]);
   hits[0] = *(uint32_t *)counter.map;
 
   /* 2. The merged program, compiled in the background. A refusal would
    * leave the next draw on the split program, testing nothing. */
-  static const char *const outcome[2] = {"inline-blend program compiled",
-                                         "inline-blend program refused"};
-  unsigned seen[2] = {0, 0};
-  unsigned background = compile_count_end_find(&bg, outcome, seen, 2);
-  const double t0 = now();
-  while (!seen[0] && !seen[1] && now() - t0 < 10.0) {
-    compile_count_begin(&bg);
-    usleep(20000);
-    background += compile_count_end_find(&bg, outcome, seen, 2);
-  }
-  const unsigned compiled = seen[0], refused = seen[1];
+  compile_count_wait_inline_blend(&count, 10.0);
+  const unsigned background = compile_count_background(&count);
+  const unsigned compiled = compile_count_inline_blend(&count);
+  const unsigned refused = compile_count_inline_blend_refused(&count);
   const unsigned expected_hits = discard ? 0 : W * H / 2;
 
   /* 3. The merged program. */
-  const unsigned second = draw(pool, p, &result[1], NULL);
+  const unsigned second = draw(pool, p, &result[1]);
   hits[1] = *(uint32_t *)counter.map;
 
   /* 4. Compare. Colour c0 = (x, y, acc / 4, 1/2) / 2 and

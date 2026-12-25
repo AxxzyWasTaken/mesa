@@ -132,11 +132,24 @@ hk_texel_raw_mode(enum pipe_format format, uint32_t sparse)
 {
    if (hk_texel_rgb32(format))
       return AGX_G17P_BUFFER_TEXTURE_RAW_RGB32;
-   if (!sparse &&
-       (format == PIPE_FORMAT_R32G32B32A32_UINT ||
-        format == PIPE_FORMAT_R32G32B32A32_SINT ||
-        format == PIPE_FORMAT_R32G32B32A32_FLOAT))
-      return AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32;
+   if (!sparse) {
+      switch (format) {
+      case PIPE_FORMAT_R32_UINT:
+      case PIPE_FORMAT_R32_SINT:
+      case PIPE_FORMAT_R32_FLOAT:
+         return AGX_G17P_BUFFER_TEXTURE_RAW_R32;
+      case PIPE_FORMAT_R32G32_UINT:
+      case PIPE_FORMAT_R32G32_SINT:
+      case PIPE_FORMAT_R32G32_FLOAT:
+         return AGX_G17P_BUFFER_TEXTURE_RAW_RG32;
+      case PIPE_FORMAT_R32G32B32A32_UINT:
+      case PIPE_FORMAT_R32G32B32A32_SINT:
+      case PIPE_FORMAT_R32G32B32A32_FLOAT:
+         return AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32;
+      default:
+         break;
+      }
+   }
    return AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
 }
 
@@ -148,6 +161,19 @@ hk_texel_view_fits(uint64_t elements, bool raw, uint32_t offset_el)
 {
    return elements <=
           (raw ? UINT32_MAX : AGX_TEXTURE_BUFFER_MAX_SIZE - offset_el);
+}
+
+void
+hk_note_long_texel_descriptor(struct hk_physical_device *pdev, bool storage)
+{
+   const uint32_t bit = storage ? HK_LONG_TEXEL_STORAGE : HK_LONG_TEXEL_SAMPLED;
+   if (p_atomic_read(&pdev->long_texel_buffer) & bit)
+      return;
+
+   const uint32_t old =
+      __atomic_fetch_or(&pdev->long_texel_buffer, bit, __ATOMIC_ACQ_REL);
+   if (!(old & bit))
+      hk_long_texel_buffer_remember(pdev);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -251,12 +277,6 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
       vk_buffer_view_destroy(&device->vk, pAllocator, &view->vk);
       return vk_error(device, VK_ERROR_FORMAT_NOT_SUPPORTED);
    }
-   if (raw_kind) {
-      struct hk_physical_device *pdev = hk_device_physical(device);
-      if (!p_atomic_read(&pdev->long_texel_buffer) &&
-          p_atomic_cmpxchg(&pdev->long_texel_buffer, 0, 1) == 0)
-         hk_long_texel_buffer_remember(pdev);
-   }
    /* A raw view's texture only stands in for the hardware descriptor. */
    const uint32_t height =
       MIN2(MAX2(DIV_ROUND_UP(view->vk.elements + tail_offset_el,
@@ -310,7 +330,7 @@ hk_CreateBufferView(VkDevice _device, const VkBufferViewCreateInfo *pCreateInfo,
          .elements = view->vk.elements,
          .offset_el = tail_offset_el,
          .address = metadata_base,
-         .rgb32 = raw_kind ? raw_kind : hk_texel_raw_mode(format, sparse),
+         .rgb32 = raw_kind ? raw_kind : hk_texel_raw_mode(raw_format, sparse),
          .sparse = sparse,
       };
       /* Gen9 has no AGX2 software tail fields. The shader consumes the
@@ -941,12 +961,8 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
       return;
    }
 
-   if (raw_kind) {
-      struct hk_physical_device *pdev = hk_device_physical(dev);
-      if (!p_atomic_read(&pdev->long_texel_buffer) &&
-          p_atomic_cmpxchg(&pdev->long_texel_buffer, 0, 1) == 0)
-         hk_long_texel_buffer_remember(pdev);
-   }
+   if (raw_kind)
+      hk_note_long_texel_descriptor(hk_device_physical(dev), storage);
 
    if (storage && !hk_texel_rgb32(format)) {
       /* A raw view stores as memory; its PBE only has to be valid. */
@@ -971,8 +987,10 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
       .offset_el = offset_el,
       .address = info->address,
       .rgb32 = raw_kind  ? raw_kind
-               : storage ? (uint32_t)hk_texel_rgb32(format)
-                         : hk_texel_raw_mode(format, sparse),
+               : storage ? (hk_texel_rgb32(format)
+                               ? AGX_G17P_BUFFER_TEXTURE_RAW_RGB32
+                               : AGX_G17P_BUFFER_TEXTURE_RAW_NONE)
+                         : hk_texel_raw_mode(raw_format, sparse),
       .sparse = sparse,
    };
    static_assert(sizeof(metadata) == 24, "texel-buffer software descriptor ABI");

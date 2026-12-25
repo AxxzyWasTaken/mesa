@@ -36,11 +36,11 @@
  * texture and UBO bases, the UBO size, two 16-bit root sysvals, and for some
  * variants promoted constants -- and a budget of seven refused every one of
  * them ("no G17P vertex program could be built for this draw"), leaving GPU
- * WebRender black. Thirty-two covers the GL collector's realistic worst case
- * (every root and stage-table field a vertex shader can read, each split by
- * element size) with room to spare; the chunk and body bounds below remain
- * the real limits and are still enforced per program. */
-#define AGX3_G17P_GRAPHICS_MAX_RANGES 32u
+ * WebRender black. Sixty-four covers both the GL collector's worst case and a
+ * full set of graphics launch uniform DMA spans (8 fixed vertex ranges + 56
+ * DMA ranges, matching the driver's 64-bit range masks); the chunk (128) and
+ * body bounds below remain the real limits and are still enforced per program. */
+#define AGX3_G17P_GRAPHICS_MAX_RANGES 64u
 #define AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS 128u
 #define AGX3_G17P_GRAPHICS_ROOT_BASE_HALF 0u
 #define AGX3_G17P_GRAPHICS_ROOT_GPR_DWORDS 2u
@@ -78,6 +78,10 @@ struct agx3_g17p_graphics_program_desc {
     * recorded relocations can be patched for other addresses. */
    bool patchable;
 
+   /* Per-range address-independent mask
+    * (agx3_ioto_uniform_program_desc::patchable_mask). */
+   uint64_t patchable_mask;
+
    /* Executed after resource publication and the terminal state protocol.
     * program_va must name the actual first byte for relative external
     * branches; absolute G17P branches can be copied unchanged to another
@@ -85,8 +89,6 @@ struct agx3_g17p_graphics_program_desc {
     * resource accounting; a zero extent preserves the absent END suffix. */
    struct agx_ioto_constant_program constant_program;
    const struct agx3_cprog_inputs *cprog_inputs;
-
-   const struct agx_ioto_preshader_desc *preshader;
 
    /* M5: the cluster count the USC window's code-container lead was built
     * for, the kernel's num_clusters_total (agx3_build_m5_container_lead()).
@@ -251,8 +253,6 @@ struct agx3_g17p_rt0_bg_program_desc {
    uint64_t clear_value_va;
    uint64_t texture_pointer_va;
    uint64_t sampler_pointer_va;
-   /* Optional x0,y0,x1,y1 at uniform halves8..15 for partial resolves. */
-   uint64_t resolve_bounds_va;
    uint32_t shader_binary_size;
    uint32_t scratch_size;
    uint16_t nr_gprs;
@@ -309,11 +309,6 @@ bool agx3_g17p_rt0_eot_program_generate(
 bool agx3_g17p_graphics_program_bound(
    enum agx_chip chip, const struct agx3_ioto_uniform_range *ranges,
    size_t range_count, size_t *size);
-
-bool agx3_g17p_graphics_program_bound_with_preshader(
-   enum agx_chip chip, const struct agx3_ioto_uniform_range *ranges,
-   size_t range_count, const struct agx_ioto_preshader_desc *preshader,
-   size_t *size);
 
 bool agx3_g17p_graphics_program_generate(
    enum agx_chip chip, const struct agx3_g17p_graphics_program_desc *desc,

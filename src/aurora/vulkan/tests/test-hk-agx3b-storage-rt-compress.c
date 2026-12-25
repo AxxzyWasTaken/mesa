@@ -17,6 +17,7 @@
 #include "agx_pack.h"
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
+#include "hk_cmd_pool.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
@@ -1466,8 +1467,8 @@ test_failed_decompress_preserves_dirty_and_sets_error(void)
       .baseArrayLayer = 0,
       .layerCount = 1,
    };
-   assert(!hk_g17p_storage_emit_image_range(&cmd, img, &range, false,
-                                            AGX_BARRIER_ALL));
+   struct hk_storage_batch batch = {0};
+   assert(!hk_g17p_storage_emit_image_range(&cmd, &batch, img, &range, false));
    assert(vk_command_buffer_has_error(&cmd.vk));
    assert(!hk_g17p_storage_cmd_is_clean(&cmd.g17p_storage, img, 0, 1, 0, 1));
    assert(cmd.g17p_storage.dirty.size != 0);
@@ -1587,6 +1588,7 @@ test_mid_pass_end_graphics_marks_dirty(void)
    hk_g17p_storage_cmd_init(&cmd.g17p_storage);
    cmd.state.gfx.render.layer_count = 1;
    cmd.state.gfx.render.color_att_count = 1;
+   cmd.state.gfx.render.active_color_mask = BITFIELD_BIT(0);
    cmd.state.gfx.render.color_att[0].iview = &iview;
    cmd.state.gfx.render.color_att[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
 
@@ -2016,7 +2018,7 @@ test_adaptive_uav_hot_demotion(void)
    assert(p_atomic_read(&img->g17p_storage_demoted) == 0);
    assert(!hk_g17p_storage_should_write_uncompressed(&cmd, img, 0, 1, 0, 1));
 
-   /* 2nd decompress: count=2 >= threshold=2 -> permanently DEMOTED! */
+   /* 2nd decompress: count=2 >= threshold=2 -> DEMOTED! */
    hk_g17p_storage_note_decompress(m.dev, img, 0, 1, 0, 1);
    assert(p_atomic_read(&img->g17p_storage_decompress_count) == 2);
    assert(p_atomic_read(&img->g17p_storage_demoted) == 1);
@@ -4234,6 +4236,7 @@ test_multipass_hdr_retention_and_non_storage_general_barriers(void)
    struct hk_rendering_state render = {0};
    render.layer_count = 1;
    render.color_att_count = 1;
+   render.active_color_mask = BITFIELD_BIT(0);
    render.color_att[0].iview = &hdr_view;
    render.color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
    render.color_att[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
@@ -4424,6 +4427,1833 @@ test_demoted_alias_general_barrier_and_uncomp_write_safety(void)
    mock_device_finish(&m);
 }
 
+struct layout_fixture {
+   struct mock_device m;
+   VkDevice device;
+   struct hk_g17p_storage_dev_state *dev_st;
+   VkImage img_h;
+   struct hk_image *img;
+   struct hk_image_view view;
+   struct hk_rendering_state render;
+   struct util_dynarray prep;
+};
+
+static void
+layout_fixture_init(struct layout_fixture *f, const VkImageCreateInfo *ci)
+{
+   memset(f, 0, sizeof(*f));
+   mock_device_init(&f->m, AGX_CHIP_G16G);
+   f->device = hk_device_to_handle(f->m.dev);
+   f->dev_st = &f->m.dev->g17p_storage_decomp;
+   assert(hk_CreateImage(f->device, ci, NULL, &f->img_h) == VK_SUCCESS);
+   f->img = hk_image_from_handle(f->img_h);
+   f->img->planes[0].addr = UINT64_C(0x9e00000000);
+   assert(f->img->g17p_storage_decomp);
+   hk_g17p_storage_note_storage_view(f->m.dev, f->img);
+
+   f->view.vk.image = &f->img->vk;
+   f->view.vk.level_count = 1;
+   f->view.vk.layer_count = 1;
+   f->render.layer_count = 1;
+   f->render.color_att_count = 1;
+   f->render.active_color_mask = BITFIELD_BIT(0);
+   f->render.color_att[0].iview = &f->view;
+   f->render.color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+   f->render.color_att[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+   f->prep = UTIL_DYNARRAY_INIT;
+}
+
+static void
+layout_fixture_finish(struct layout_fixture *f)
+{
+   util_dynarray_fini(&f->prep);
+   hk_DestroyImage(f->device, f->img_h, NULL);
+   mock_device_finish(&f->m);
+}
+
+static void
+layout_cb_init(struct layout_fixture *f, struct hk_cmd_buffer *cb)
+{
+   memset(cb, 0, sizeof(*cb));
+   cb->vk.base.device = &f->m.dev->vk;
+   hk_g17p_storage_cmd_init(&cb->g17p_storage);
+}
+
+/* One render pass, which picks compressed or uncompressed as
+ * hk_CmdBeginRendering() does. Returns whether it wrote uncompressed. */
+static bool
+layout_render(struct layout_fixture *f, struct hk_cmd_buffer *cb,
+              VkImageLayout layout)
+{
+   struct hk_attachment *att = &f->render.color_att[0];
+   att->layout = layout;
+   att->g17p_uncompressed_eot = hk_g17p_storage_should_write_uncompressed(
+      cb, f->img, f->view.vk.base_mip_level, 1, f->view.vk.base_array_layer, 1);
+   hk_g17p_storage_mark_render_dirty(cb, &f->render, false);
+   return att->g17p_uncompressed_eot;
+}
+
+/* vkCmdPipelineBarrier2() with one image barrier. A decompress there is only
+ * tracked, because the mock device cannot record one. */
+static enum hk_g17p_storage_barrier_op
+layout_barrier(struct layout_fixture *f, struct hk_cmd_buffer *cb,
+               VkImageLayout old_layout, VkImageLayout new_layout,
+               VkAccessFlags2 dst_access)
+{
+   const VkImageMemoryBarrier2 bar =
+      make_img_barrier(f->img_h, old_layout, new_layout, dst_access);
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &bar,
+   };
+   bool acquire;
+   hk_g17p_storage_cmd_note_barrier(cb, &dep);
+   const enum hk_g17p_storage_barrier_op op = hk_g17p_storage_classify_barrier(
+      &cb->g17p_storage, f->img, &bar, 0, &acquire);
+   if (op == HK_G17P_STORAGE_BAR_NONE) {
+      if (old_layout == VK_IMAGE_LAYOUT_UNDEFINED)
+         hk_g17p_storage_cmd_note_skipped_undef(cb, f->img,
+                                                &bar.subresourceRange);
+      return op;
+   }
+
+   if (op == HK_G17P_STORAGE_BAR_DECOMPRESS) {
+      const struct hk_g17p_storage_dirty_entry dec = {
+         .image = f->img,
+         .mip_count = f->img->vk.mip_levels,
+         .layer_count = f->img->vk.array_layers,
+      };
+      util_dynarray_append_typed(&cb->g17p_storage.decompresses,
+                                 struct hk_g17p_storage_dirty_entry, dec);
+   }
+   hk_g17p_storage_cmd_mark_clean(cb, f->img, 0, f->img->vk.mip_levels, 0,
+                                  f->img->vk.array_layers);
+   return op;
+}
+
+/* Submit, and return how many decompresses go in front of the CB. */
+static unsigned
+layout_submit(struct layout_fixture *f, struct hk_cmd_buffer *cb)
+{
+   util_dynarray_clear(&f->prep);
+   hk_g17p_storage_dev_apply_cmd_state(f->dev_st, &cb->g17p_storage, &f->prep);
+   unsigned count = 0;
+   util_dynarray_foreach(&f->prep, struct hk_g17p_storage_dirty_entry, e) {
+      if (!e->reset_only) {
+         hk_g17p_storage_note_decompress(f->m.dev, e->image, e->base_mip,
+                                         e->mip_count, e->base_layer,
+                                         e->layer_count);
+         count++;
+      }
+   }
+   hk_g17p_storage_cmd_fini(&cb->g17p_storage);
+   return count;
+}
+
+#define LAYOUT_COLOR   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+#define LAYOUT_SRV     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+#define LAYOUT_GENERAL VK_IMAGE_LAYOUT_GENERAL
+#define ACCESS_SAMPLED VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+#define ACCESS_STORAGE VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+
+/* A storage shader that uses other images must not decompress a render target
+ * whose layout no storage descriptor can name, in its own CB or a later one.
+ * Every way for a storage shader to reach the target must. */
+static void
+test_storage_shader_keeps_layout_hidden_targets(void)
+{
+   const VkImageCreateInfo ci =
+      base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   struct layout_fixture f;
+   layout_fixture_init(&f, &ci);
+   struct hk_cmd_buffer cb;
+
+   /* Passes with unrelated storage dispatches between them, and sampled reads
+    * of the target: nothing is decompressed, and the fast dispatch path stays
+    * open. */
+   for (unsigned frame = 0; frame < 3; ++frame) {
+      layout_cb_init(&f, &cb);
+      for (unsigned pass = 0; pass < 5; ++pass) {
+         assert(!layout_render(&f, &cb, LAYOUT_COLOR));
+         assert(!hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+         assert(!hk_g17p_storage_cmd_has_pending_dirty(&cb));
+         assert(layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_SRV,
+                               ACCESS_SAMPLED) == HK_G17P_STORAGE_BAR_NONE);
+         hk_g17p_storage_flush_dirty_compute(&cb);
+         hk_g17p_storage_flush_dirty_gfx(&cb);
+         assert(!vk_command_buffer_has_error(&cb.vk));
+         assert(cb.g17p_storage.decompresses.size == 0);
+         assert(layout_barrier(&f, &cb, LAYOUT_SRV, LAYOUT_COLOR,
+                               VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT) ==
+                HK_G17P_STORAGE_BAR_NONE);
+      }
+      assert(util_dynarray_num_elements(&cb.g17p_storage.dirty,
+                                        struct hk_g17p_storage_dirty_entry) ==
+             1);
+      assert(layout_submit(&f, &cb) == 0);
+      assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+   }
+   assert(p_atomic_read(&f.img->g17p_storage_demoted) == 0);
+
+   /* An explicit transition for storage use in a later CB decompresses there,
+    * and only there: the storage shader before it does not add one in front of
+    * the CB. */
+   layout_cb_init(&f, &cb);
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   assert(layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL,
+                         ACCESS_STORAGE) == HK_G17P_STORAGE_BAR_DECOMPRESS);
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   assert(layout_submit(&f, &cb) == 0);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+
+   /* A transition to GENERAL for sampling stays compressed, but a storage
+    * shader after it in the same CB may use the image. */
+   layout_cb_init(&f, &cb);
+   layout_render(&f, &cb, LAYOUT_COLOR);
+   assert(layout_submit(&f, &cb) == 0);
+   layout_cb_init(&f, &cb);
+   assert(layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL,
+                         ACCESS_SAMPLED) == HK_G17P_STORAGE_BAR_NONE);
+   assert(hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   assert(!hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+   /* An explicit decompress after that shader comes too late for it. */
+   assert(layout_barrier(&f, &cb, LAYOUT_GENERAL, LAYOUT_GENERAL,
+                         ACCESS_STORAGE) == HK_G17P_STORAGE_BAR_DECOMPRESS);
+   assert(layout_submit(&f, &cb) == 1);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+
+   /* The same with the storage shader in the next CB. */
+   layout_cb_init(&f, &cb);
+   layout_render(&f, &cb, LAYOUT_COLOR);
+   assert(layout_submit(&f, &cb) == 0);
+   layout_cb_init(&f, &cb);
+   layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+   assert(layout_submit(&f, &cb) == 0);
+   layout_cb_init(&f, &cb);
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   assert(layout_submit(&f, &cb) == 1);
+
+   /* A new render in an attachment layout hides it again. */
+   layout_cb_init(&f, &cb);
+   layout_render(&f, &cb, LAYOUT_GENERAL);
+   assert(layout_submit(&f, &cb) == 0);
+   layout_cb_init(&f, &cb);
+   layout_render(&f, &cb, LAYOUT_COLOR);
+   assert(layout_submit(&f, &cb) == 0);
+   layout_cb_init(&f, &cb);
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   assert(layout_submit(&f, &cb) == 0);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+
+   /* Also in the CB that sampled it in GENERAL in between. */
+   layout_cb_init(&f, &cb);
+   layout_render(&f, &cb, LAYOUT_COLOR);
+   layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+   assert(hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+   layout_barrier(&f, &cb, LAYOUT_GENERAL, LAYOUT_COLOR,
+                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+   layout_render(&f, &cb, LAYOUT_COLOR);
+   assert(!hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+   assert(layout_submit(&f, &cb) == 0);
+   layout_cb_init(&f, &cb);
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   assert(layout_submit(&f, &cb) == 0);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+
+   /* Layouts that storage descriptors can name, layouts nobody vouches for and
+    * the driver's own passes decompress for the next storage shader. */
+   const VkImageLayout exposed[] = {
+      VK_IMAGE_LAYOUT_GENERAL,
+      VK_IMAGE_LAYOUT_RENDERING_LOCAL_READ,
+      VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT,
+      VK_IMAGE_LAYOUT_UNDEFINED,
+      LAYOUT_COLOR,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(exposed); ++i) {
+      layout_cb_init(&f, &cb);
+      cb.in_meta = exposed[i] == LAYOUT_COLOR;
+      layout_render(&f, &cb, exposed[i]);
+      assert(hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+      assert(layout_submit(&f, &cb) == 0);
+      layout_cb_init(&f, &cb);
+      hk_g17p_storage_flush_dirty_compute(&cb);
+      assert(layout_submit(&f, &cb) == 1);
+      /* Not what this test is about. */
+      p_atomic_set(&f.img->g17p_storage_demoted, 0);
+      p_atomic_set(&f.img->g17p_storage_decompress_count, 0);
+   }
+
+   /* So does memory that something else shares, even if it only came to share
+    * it after the render. */
+   struct hk_device_memory mem = {0};
+   f.img->planes[0].mem = &mem;
+   layout_cb_init(&f, &cb);
+   layout_render(&f, &cb, LAYOUT_COLOR);
+   assert(!hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+   p_atomic_set(&mem.has_buffer_binding, 1);
+   assert(hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+   p_atomic_set(&mem.has_buffer_binding, 0);
+   p_atomic_set(&f.img->g17p_storage_has_va_alias, 1);
+   assert(hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+   assert(layout_submit(&f, &cb) == 0);
+   layout_cb_init(&f, &cb);
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   assert(layout_submit(&f, &cb) == 1);
+   f.img->planes[0].mem = NULL;
+   /* vkTransitionImageLayout() exposes nothing, so an image that allows it must
+    * not be compressed. */
+   VkImageCreateInfo ci_host = ci;
+   ci_host.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
+   VkImage host_h;
+   assert(hk_CreateImage(f.device, &ci_host, NULL, &host_h) == VK_SUCCESS);
+   assert(!hk_image_from_handle(host_h)->g17p_storage_decomp);
+   hk_DestroyImage(f.device, host_h, NULL);
+   layout_fixture_finish(&f);
+
+   /* Per layer: a storage shader after layer 1 moved to GENERAL decompresses
+    * layer 1 alone. */
+   VkImageCreateInfo ci_layers = ci;
+   ci_layers.arrayLayers = 3;
+   layout_fixture_init(&f, &ci_layers);
+   layout_cb_init(&f, &cb);
+   for (unsigned layer = 0; layer < 3; ++layer) {
+      f.view.vk.base_array_layer = layer;
+      layout_render(&f, &cb, LAYOUT_COLOR);
+   }
+   assert(util_dynarray_num_elements(&cb.g17p_storage.dirty,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   assert(layout_submit(&f, &cb) == 0);
+   layout_cb_init(&f, &cb);
+   VkImageMemoryBarrier2 bar =
+      make_img_barrier(f.img_h, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+   bar.subresourceRange.baseArrayLayer = 1;
+   bar.subresourceRange.layerCount = 1;
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &bar,
+   };
+   hk_g17p_storage_cmd_note_barrier(&cb, &dep);
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   assert(layout_submit(&f, &cb) == 1);
+   const struct hk_g17p_storage_dirty_entry *e = f.prep.data;
+   assert(e->base_layer == 1 && e->layer_count == 1);
+   uint32_t left = 0;
+   util_dynarray_foreach(&f.dev_st->dirty, struct hk_g17p_storage_dirty_entry,
+                         d) {
+      assert(d->layout_hidden && d->layer_count == 1);
+      left |= BITFIELD_BIT(d->base_layer);
+   }
+   assert(left == 0x5);
+   layout_fixture_finish(&f);
+}
+
+/* With more than one queue, a submit that signals decompresses what it leaves
+ * dirty for the others. A hidden target does not need that, because the other
+ * queue has to expose it first, and the exposure works across queues. */
+static void
+test_cross_queue_layout_hidden_targets(void)
+{
+   const VkImageCreateInfo ci =
+      base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   struct layout_fixture f;
+   layout_fixture_init(&f, &ci);
+   struct hk_queue q0 = {0}, q1 = {0};
+   hk_g17p_storage_queue_init(f.m.dev, &q0, false);
+   hk_g17p_storage_queue_init(f.m.dev, &q1, false);
+
+   const struct vk_sync_type mock_syncobj_type = {
+      .finish = vk_drm_syncobj_finish,
+   };
+   struct vk_sync sem = {.type = &mock_syncobj_type};
+   struct vk_sync_signal signal = {.sync = &sem};
+   struct vk_sync_wait wait = {.sync = &sem};
+
+   struct hk_cmd_buffer cb;
+   layout_cb_init(&f, &cb);
+   layout_render(&f, &cb, LAYOUT_COLOR);
+   struct vk_command_buffer *cbs[1] = {&cb.vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+      .signal_count = 1,
+      .signals = &signal,
+   };
+   struct hk_g17p_storage_submit_ctx ctx;
+   struct vk_queue_submit *effective = NULL;
+   assert(hk_g17p_storage_submit_prepare(f.m.dev, &q0, &submit, &ctx,
+                                         &effective) == VK_SUCCESS);
+   assert(effective == &submit);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+   hk_g17p_storage_submit_retire(f.m.dev, &q0, &ctx, VK_SUCCESS, 10);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* The other queue, after a wait: unrelated storage work leaves it alone. */
+   struct vk_queue_submit after = {.wait_count = 1, .waits = &wait};
+   layout_cb_init(&f, &cb);
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &q1, 50, &after,
+                                            &cb.g17p_storage, &f.prep, NULL);
+   assert(f.prep.size == 0);
+
+   /* A storage shader behind a barrier that exposes it does not. */
+   layout_barrier(&f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &q1, 51, &after,
+                                            &cb.g17p_storage, &f.prep, NULL);
+   assert(util_dynarray_num_elements(&f.prep,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* The drain for an external signal takes hidden targets too. */
+   util_dynarray_clear(&f.prep);
+   layout_cb_init(&f, &cb);
+   layout_render(&f, &cb, LAYOUT_COLOR);
+   hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &q0, 52, NULL,
+                                            &cb.g17p_storage, &f.prep, NULL);
+   assert(f.prep.size == 0);
+   hk_g17p_storage_dev_drain_queue_dirty(f.dev_st, &q0, &f.prep);
+   assert(util_dynarray_num_elements(&f.prep,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   hk_g17p_storage_queue_finish(f.m.dev, &q1);
+   hk_g17p_storage_queue_finish(f.m.dev, &q0);
+   layout_fixture_finish(&f);
+}
+
+/* A frame of a menu: cleared once, then used as a storage image. */
+static void
+layout_menu_frame(struct layout_fixture *f)
+{
+   struct hk_cmd_buffer cb;
+   layout_cb_init(f, &cb);
+   f->render.color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+   layout_render(f, &cb, LAYOUT_COLOR);
+   f->render.color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+   layout_barrier(f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_STORAGE);
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   layout_barrier(f, &cb, LAYOUT_GENERAL, LAYOUT_COLOR,
+                  VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+   layout_submit(f, &cb);
+}
+
+/* A frame of a game: five passes over HDR colour in CBs of their own, storage
+ * work on other images between them, and `storage_uses` of the target itself.
+ * Returns how many of the passes wrote uncompressed. */
+static unsigned
+layout_game_frame(struct layout_fixture *f, unsigned storage_uses)
+{
+   struct hk_cmd_buffer cb;
+   unsigned uncompressed = 0;
+   for (unsigned pass = 0; pass < 5; ++pass) {
+      layout_cb_init(f, &cb);
+      uncompressed += layout_render(f, &cb, LAYOUT_COLOR);
+      layout_submit(f, &cb);
+
+      layout_cb_init(f, &cb);
+      hk_g17p_storage_flush_dirty_compute(&cb);
+      if (pass < storage_uses) {
+         layout_barrier(f, &cb, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_STORAGE);
+         hk_g17p_storage_flush_dirty_compute(&cb);
+         layout_barrier(f, &cb, LAYOUT_GENERAL, LAYOUT_COLOR,
+                        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+      }
+      assert(layout_submit(f, &cb) == 0);
+   }
+   return uncompressed;
+}
+
+/* Demotion follows how the image is used now, not how it was used once. */
+static void
+test_demotion_follows_recent_use(void)
+{
+   const VkImageCreateInfo ci =
+      base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   struct layout_fixture f;
+   struct hk_cmd_buffer cb;
+
+   /* A long menu demotes HDR colour. The game's passes get it compressed again
+    * within a few frames, whether or not it is also a storage image once per
+    * frame, and it stays so. */
+   for (unsigned storage_uses = 0; storage_uses < 2; ++storage_uses) {
+      layout_fixture_init(&f, &ci);
+      for (unsigned i = 0; i < 200; ++i)
+         layout_menu_frame(&f);
+      assert(p_atomic_read(&f.img->g17p_storage_demoted) == 1);
+      assert(f.dev_st->stats.demoted == 1 && f.dev_st->stats.promoted == 0);
+      assert(layout_game_frame(&f, storage_uses) == 5);
+
+      for (unsigned i = 0; i < 20; ++i)
+         layout_game_frame(&f, storage_uses);
+      for (unsigned i = 0; i < 200; ++i)
+         assert(layout_game_frame(&f, storage_uses) == 0);
+      assert(f.dev_st->stats.demoted == 1 && f.dev_st->stats.promoted == 1);
+
+      /* Back in the menu it is demoted again, soon rather than after as many
+       * frames as the game had. */
+      for (unsigned i = 0; i < 50; ++i)
+         layout_menu_frame(&f);
+      assert(p_atomic_read(&f.img->g17p_storage_demoted) == 1);
+      assert(f.dev_st->stats.demoted == 2 && f.dev_st->stats.promoted == 1);
+      layout_fixture_finish(&f);
+   }
+
+   /* Targets that go back and forth between one pass and storage use are
+    * demoted once and never alternate, however the application orders it:
+    * 0: a transition for storage use in the same CB
+    * 1: the same in a later CB
+    * 2: GENERAL throughout, with a storage barrier
+    * 3: GENERAL throughout, storage shader in a later CB, no image barrier
+    * 4: a transition to GENERAL that names only sampled reads */
+   for (unsigned kind = 0; kind < 5; ++kind) {
+      layout_fixture_init(&f, &ci);
+      const VkImageLayout layout =
+         kind == 2 || kind == 3 ? LAYOUT_GENERAL : LAYOUT_COLOR;
+      for (unsigned i = 0; i < 300; ++i) {
+         layout_cb_init(&f, &cb);
+         layout_render(&f, &cb, layout);
+         if (kind == 1 || kind == 3) {
+            layout_submit(&f, &cb);
+            layout_cb_init(&f, &cb);
+         }
+         if (kind != 3) {
+            layout_barrier(&f, &cb, layout, LAYOUT_GENERAL,
+                           kind == 4 ? ACCESS_SAMPLED : ACCESS_STORAGE);
+         }
+         if (kind == 4) {
+            layout_submit(&f, &cb);
+            layout_cb_init(&f, &cb);
+         }
+         hk_g17p_storage_flush_dirty_compute(&cb);
+         layout_submit(&f, &cb);
+      }
+      assert(p_atomic_read(&f.img->g17p_storage_demoted) == 1);
+      assert(f.dev_st->stats.demoted == 1 && f.dev_st->stats.promoted == 0);
+      layout_fixture_finish(&f);
+   }
+
+   /* A CB that already wrote the image uncompressed keeps doing so when a
+    * submit promotes the image meanwhile; the next CB does not. */
+   layout_fixture_init(&f, &ci);
+   for (unsigned i = 0; i < 20; ++i)
+      layout_menu_frame(&f);
+   layout_cb_init(&f, &cb);
+   assert(layout_render(&f, &cb, LAYOUT_COLOR));
+   p_atomic_set(&f.img->g17p_storage_demoted, 0);
+   assert(layout_render(&f, &cb, LAYOUT_COLOR));
+   assert(cb.g17p_storage.dirty.size == 0);
+   layout_submit(&f, &cb);
+   layout_cb_init(&f, &cb);
+   assert(!layout_render(&f, &cb, LAYOUT_COLOR));
+   layout_submit(&f, &cb);
+
+   /* What a CB recorded before the promotion skipped is still made good when a
+    * compressed render is submitted in front of it. */
+   layout_fixture_finish(&f);
+   layout_fixture_init(&f, &ci);
+   for (unsigned i = 0; i < 20; ++i)
+      layout_menu_frame(&f);
+   struct hk_cmd_buffer stale;
+   layout_cb_init(&f, &stale);
+   assert(layout_barrier(&f, &stale, LAYOUT_COLOR, LAYOUT_GENERAL,
+                         ACCESS_STORAGE) == HK_G17P_STORAGE_BAR_NONE);
+   hk_g17p_storage_flush_dirty_compute(&stale);
+   p_atomic_set(&f.img->g17p_storage_demoted, 0);
+   layout_cb_init(&f, &cb);
+   assert(!layout_render(&f, &cb, LAYOUT_COLOR));
+   assert(layout_submit(&f, &cb) == 0);
+   assert(layout_submit(&f, &stale) == 1);
+   layout_fixture_finish(&f);
+}
+
+/* Regression tests for aurora-silicon/mesa#3940:
+ *  1a. Merged pass where an active colour attachment moves to GENERAL across a
+ *      colour-attachment-only barrier must adopt the new imageLayout and expose
+ *      the attachment for subsequent storage shaders.
+ *  1b. Subset-merged pass where an inactive resident attachment from Pass 1 was
+ *      moved to GENERAL by a barrier must not re-hide that attachment on Pass 2
+ *      end (including after a mid-pass split or on a demoted image).
+ *  2.  Legacy render pass loadOp=CLEAR + storeOp=DONT_CARE moving an attachment
+ *      into GENERAL via VkRenderingAttachmentInitialLayoutInfoMESA (no image
+ *      barrier) must clear the hidden mark in the current and later CBs.
+ *  3.  Contrasting #3928 fast-path controls: images staying in (or returning to)
+ *      COLOR_ATTACHMENT_OPTIMAL across merged passes or initial_transition must
+ *      stay hidden with zero decompresses on unrelated storage shaders. */
+static void
+test_merged_pass_and_initial_transition_general_decomp(void)
+{
+   const VkImageCreateInfo ci =
+      base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G16G);
+   VkDevice device = hk_device_to_handle(m.dev);
+   struct hk_g17p_storage_dev_state *dev_st = &m.dev->g17p_storage_decomp;
+
+   VkImage img_x_h = VK_NULL_HANDLE, img_y_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &img_x_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &ci, NULL, &img_y_h) == VK_SUCCESS);
+   struct hk_image *img_x = hk_image_from_handle(img_x_h);
+   struct hk_image *img_y = hk_image_from_handle(img_y_h);
+   img_x->planes[0].addr = UINT64_C(0x9e00000000);
+   img_y->planes[0].addr = UINT64_C(0x9e01000000);
+   assert(img_x->g17p_storage_decomp && img_y->g17p_storage_decomp);
+   hk_g17p_storage_note_storage_view(m.dev, img_x);
+   hk_g17p_storage_note_storage_view(m.dev, img_y);
+
+   struct hk_image_view view_x = {0}, view_y = {0};
+   vk_object_base_init(&m.dev->vk, &view_x.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   vk_object_base_init(&m.dev->vk, &view_y.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   view_x.vk.image = &img_x->vk;
+   view_x.vk.format = ci.format;
+   view_x.vk.level_count = 1;
+   view_x.vk.layer_count = 1;
+   view_y.vk.image = &img_y->vk;
+   view_y.vk.format = ci.format;
+   view_y.vk.level_count = 1;
+   view_y.vk.layer_count = 1;
+
+   struct hk_cmd_pool pool = {0};
+   pool.vk.base.type = VK_OBJECT_TYPE_COMMAND_POOL;
+   pool.vk.base.device = &m.dev->vk;
+
+   uint8_t cs_buf[256] = {0};
+   struct hk_cs cs = {0};
+   cs.type = HK_CS_VDM;
+   cs.current = cs_buf;
+   cs.end = cs_buf + sizeof(cs_buf);
+   cs.uploaded_scissor = 1;
+   cs.uploaded_zbias = 1;
+   cs.sync.seq = 2;
+   cs.sync.kind = HK_SYNC_GFX;
+   cs.stats.cmds = 1;
+   cs.cr.width = 256;
+   cs.cr.height = 256;
+   cs.tib.nr_samples = 1;
+
+   struct util_dynarray prep = UTIL_DYNARRAY_INIT;
+
+   /* --- Case 1a: X rendered in COLOR_ATTACHMENT_OPTIMAL, barrier with only
+    * colour attachment access moves X -> GENERAL, Pass 2 loads & renders X in
+    * GENERAL and merges. Next storage shader must decompress X. --- */
+   {
+      struct hk_cmd_buffer cb = {0};
+      vk_object_base_init(&m.dev->vk, &cb.vk.base,
+                          VK_OBJECT_TYPE_COMMAND_BUFFER);
+      cb.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      cb.vk.pool = &pool.vk;
+      cb.used_gfx = true;
+      cb.sync.next_seq = 3;
+      list_inithead(&cb.control_streams);
+      list_addtail(&cs.node, &cb.control_streams);
+      hk_g17p_storage_cmd_init(&cb.g17p_storage);
+
+      cs.current = cs_buf;
+      setup_g17p_merge_candidate(&cb, &cs, &view_x, false, false);
+      cb.pass_merge.render.active_color_mask = BITFIELD_BIT(0);
+      hk_g17p_storage_mark_render_dirty(&cb, &cb.pass_merge.render, false);
+      assert(!hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+
+      const VkImageMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .oldLayout = LAYOUT_COLOR,
+         .newLayout = LAYOUT_GENERAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = img_x_h,
+         .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .levelCount = 1,
+            .layerCount = 1,
+         },
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar,
+      };
+      hk_m5_pass_merge_barrier(&cb, &dep);
+      assert(cb.pass_merge.valid);
+      hk_g17p_storage_cmd_note_barrier(&cb, &dep);
+      bool acq = false;
+      assert(hk_g17p_storage_classify_barrier(&cb.g17p_storage, img_x, &bar, 0,
+                                              &acq) == HK_G17P_STORAGE_BAR_NONE);
+      assert(hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+
+      const VkRenderingAttachmentInfo att2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&view_x),
+         .imageLayout = LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {256, 256}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att2,
+      };
+      assert(hk_m5_pass_merge_begin_ex(&cb, &rp2, false));
+      assert(cb.state.gfx.render.color_att[0].layout == LAYOUT_GENERAL);
+      hk_g17p_storage_mark_render_dirty(&cb, &cb.state.gfx.render, false);
+      assert(hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+
+      util_dynarray_clear(&prep);
+      hk_g17p_storage_dev_apply_cmd_state(dev_st, &cb.g17p_storage, &prep);
+      assert(prep.size == 0);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      /* Next CB: global barrier + storage dispatch must decompress X. */
+      struct hk_cmd_buffer cb2 = {0};
+      cb2.vk.base.device = &m.dev->vk;
+      hk_g17p_storage_cmd_init(&cb2.g17p_storage);
+      hk_g17p_storage_flush_dirty_compute(&cb2);
+      util_dynarray_clear(&prep);
+      hk_g17p_storage_dev_apply_cmd_state(dev_st, &cb2.g17p_storage, &prep);
+      assert(util_dynarray_num_elements(
+                &prep, struct hk_g17p_storage_dirty_entry) == 1);
+      assert(((struct hk_g17p_storage_dirty_entry *)prep.data)->image == img_x);
+      assert(p_atomic_read(&dev_st->dirty_count) == 0);
+      hk_g17p_storage_cmd_fini(&cb2.g17p_storage);
+   }
+
+   /* --- Case 1b: X + Y rendered in COLOR_ATTACHMENT_OPTIMAL, barrier moves Y
+    * -> GENERAL for sampled compute read, Pass 2 renders only X and merges.
+    * Next storage shader must decompress Y while keeping X hidden. --- */
+   {
+      struct hk_cmd_buffer cb = {0};
+      vk_object_base_init(&m.dev->vk, &cb.vk.base,
+                          VK_OBJECT_TYPE_COMMAND_BUFFER);
+      cb.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      cb.vk.pool = &pool.vk;
+      cb.used_gfx = true;
+      cb.sync.next_seq = 3;
+      list_inithead(&cb.control_streams);
+      list_addtail(&cs.node, &cb.control_streams);
+      hk_g17p_storage_cmd_init(&cb.g17p_storage);
+
+      cs.current = cs_buf;
+      setup_g17p_merge_candidate(&cb, &cs, &view_x, false, false);
+      cb.pass_merge.render.color_att_count = 2;
+      cb.pass_merge.render.active_color_mask = BITFIELD_BIT(0) | BITFIELD_BIT(1);
+      cb.pass_merge.render.color_att[1] = cb.pass_merge.render.color_att[0];
+      cb.pass_merge.render.color_att[1].iview = &view_y;
+      hk_g17p_storage_mark_render_dirty(&cb, &cb.pass_merge.render, false);
+      assert(!hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+
+      const VkImageMemoryBarrier2 bar_y = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = ACCESS_SAMPLED,
+         .oldLayout = LAYOUT_COLOR,
+         .newLayout = LAYOUT_GENERAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = img_y_h,
+         .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .levelCount = 1,
+            .layerCount = 1,
+         },
+      };
+      const VkDependencyInfo dep_y = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_y,
+      };
+      hk_m5_pass_merge_barrier(&cb, &dep_y);
+      assert(cb.pass_merge.valid);
+      hk_g17p_storage_cmd_note_barrier(&cb, &dep_y);
+      bool acq = false;
+      assert(hk_g17p_storage_classify_barrier(&cb.g17p_storage, img_y, &bar_y,
+                                              0, &acq) ==
+             HK_G17P_STORAGE_BAR_NONE);
+
+      /* Pass 2 renders only X in COLOR_ATTACHMENT_OPTIMAL (Y inactive). */
+      const VkRenderingAttachmentInfo att2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&view_x),
+         .imageLayout = LAYOUT_COLOR,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {256, 256}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att2,
+      };
+      assert(hk_m5_pass_merge_begin_ex(&cb, &rp2, false));
+      assert(cb.state.gfx.render.active_color_mask == BITFIELD_BIT(0));
+      hk_g17p_storage_mark_render_dirty(&cb, &cb.state.gfx.render, false);
+      assert(hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+
+      util_dynarray_clear(&prep);
+      hk_g17p_storage_dev_apply_cmd_state(dev_st, &cb.g17p_storage, &prep);
+      assert(prep.size == 0);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      /* Next CB storage shader must decompress Y alone; X stays hidden. */
+      struct hk_cmd_buffer cb2 = {0};
+      cb2.vk.base.device = &m.dev->vk;
+      hk_g17p_storage_cmd_init(&cb2.g17p_storage);
+      hk_g17p_storage_flush_dirty_compute(&cb2);
+      util_dynarray_clear(&prep);
+      hk_g17p_storage_dev_apply_cmd_state(dev_st, &cb2.g17p_storage, &prep);
+      assert(util_dynarray_num_elements(
+                &prep, struct hk_g17p_storage_dirty_entry) == 1);
+      assert(((struct hk_g17p_storage_dirty_entry *)prep.data)->image == img_y);
+      assert(p_atomic_read(&dev_st->dirty_count) == 1);
+      const struct hk_g17p_storage_dirty_entry *left = dev_st->dirty.data;
+      assert(left->image == img_x && left->layout_hidden);
+      hk_g17p_storage_cmd_fini(&cb2.g17p_storage);
+      /* Drain X so later subcases start clean. */
+      hk_g17p_storage_dev_drain_queue_dirty(dev_st, NULL, &prep);
+      assert(p_atomic_read(&dev_st->dirty_count) == 0);
+   }
+
+   /* --- Case 1b-split: Same subset merge, PLUS a mid-pass split + storage
+    * shader flush inside Pass 2; Pass 2 final end re-compresses inactive Y via
+    * EOT and must keep Y exposed (not re-hidden). --- */
+   {
+      struct hk_cmd_buffer cb = {0};
+      vk_object_base_init(&m.dev->vk, &cb.vk.base,
+                          VK_OBJECT_TYPE_COMMAND_BUFFER);
+      cb.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      cb.vk.pool = &pool.vk;
+      cb.used_gfx = true;
+      cb.sync.next_seq = 3;
+      list_inithead(&cb.control_streams);
+      list_addtail(&cs.node, &cb.control_streams);
+      hk_g17p_storage_cmd_init(&cb.g17p_storage);
+
+      cs.current = cs_buf;
+      setup_g17p_merge_candidate(&cb, &cs, &view_x, false, false);
+      cb.pass_merge.render.color_att_count = 2;
+      cb.pass_merge.render.active_color_mask = BITFIELD_BIT(0) | BITFIELD_BIT(1);
+      cb.pass_merge.render.color_att[1] = cb.pass_merge.render.color_att[0];
+      cb.pass_merge.render.color_att[1].iview = &view_y;
+      hk_g17p_storage_mark_render_dirty(&cb, &cb.pass_merge.render, false);
+
+      const VkImageMemoryBarrier2 bar_y =
+         make_img_barrier(img_y_h, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+      const VkDependencyInfo dep_y = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_y,
+      };
+      hk_g17p_storage_cmd_note_barrier(&cb, &dep_y);
+
+      const VkRenderingAttachmentInfo att2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&view_x),
+         .imageLayout = LAYOUT_COLOR,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {256, 256}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att2,
+      };
+      assert(hk_m5_pass_merge_begin_ex(&cb, &rp2, false));
+      /* Mid-pass split marks resident attachments dirty; Y must stay exposed. */
+      hk_g17p_storage_mark_render_dirty(&cb, &cb.state.gfx.render, true);
+      assert(hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+      /* Simulate in-pass storage flush clearing Y from dirty & moving
+       * exposing -> exposed, then final EOT re-marking Y dirty. */
+      hk_g17p_storage_cmd_mark_clean(&cb, img_y, 0, 1, 0, 1);
+      struct hk_g17p_storage_dirty_entry exp_y = {
+         .image = img_y,
+         .mip_count = 1,
+         .layer_count = 1,
+      };
+      util_dynarray_append_typed(&cb.g17p_storage.exposed,
+                                 struct hk_g17p_storage_dirty_entry, exp_y);
+      hk_g17p_storage_mark_render_dirty(&cb, &cb.state.gfx.render, false);
+      assert(hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+   }
+
+   /* --- Case 1b-demoted: Demoted inactive Y exposed to GENERAL before subset
+    * merge must keep u->exposed set after Pass 2 ends. --- */
+   {
+      struct hk_cmd_buffer cb = {0};
+      vk_object_base_init(&m.dev->vk, &cb.vk.base,
+                          VK_OBJECT_TYPE_COMMAND_BUFFER);
+      cb.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      cb.vk.pool = &pool.vk;
+      cb.used_gfx = true;
+      cb.sync.next_seq = 3;
+      list_inithead(&cb.control_streams);
+      list_addtail(&cs.node, &cb.control_streams);
+      hk_g17p_storage_cmd_init(&cb.g17p_storage);
+
+      cs.current = cs_buf;
+      setup_g17p_merge_candidate(&cb, &cs, &view_x, false, false);
+      cb.pass_merge.render.color_att_count = 2;
+      cb.pass_merge.render.active_color_mask = BITFIELD_BIT(0) | BITFIELD_BIT(1);
+      cb.pass_merge.render.color_att[1] = cb.pass_merge.render.color_att[0];
+      cb.pass_merge.render.color_att[1].iview = &view_y;
+      cb.pass_merge.render.color_att[1].g17p_uncompressed_eot = true;
+      hk_g17p_storage_mark_render_dirty(&cb, &cb.pass_merge.render, false);
+      assert(!cb.g17p_storage.any_use_exposed);
+
+      const VkImageMemoryBarrier2 bar_y =
+         make_img_barrier(img_y_h, LAYOUT_COLOR, LAYOUT_GENERAL, ACCESS_SAMPLED);
+      const VkDependencyInfo dep_y = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_y,
+      };
+      hk_g17p_storage_cmd_note_barrier(&cb, &dep_y);
+      assert(cb.g17p_storage.any_use_exposed);
+
+      const VkRenderingAttachmentInfo att2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&view_x),
+         .imageLayout = LAYOUT_COLOR,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {256, 256}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att2,
+      };
+      assert(hk_m5_pass_merge_begin_ex(&cb, &rp2, false));
+      hk_g17p_storage_mark_render_dirty(&cb, &cb.state.gfx.render, false);
+      assert(cb.g17p_storage.any_use_exposed);
+      assert(util_dynarray_num_elements(&cb.g17p_storage.uses,
+                                        struct hk_g17p_storage_use) == 1);
+      const struct hk_g17p_storage_use *u = cb.g17p_storage.uses.data;
+      assert(u->image == img_y && u->exposed);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+   }
+
+   /* --- Case 2: Legacy render pass CLEAR + DONT_CARE moving X from
+    * COLOR_ATTACHMENT_OPTIMAL -> GENERAL via initial_transition (no image
+    * barrier). Both same-CB and cross-CB storage shaders must decompress X. --- */
+   for (unsigned cross_cb = 0; cross_cb < 2; ++cross_cb) {
+      struct hk_cmd_buffer cb = {0};
+      vk_object_base_init(&m.dev->vk, &cb.vk.base,
+                          VK_OBJECT_TYPE_COMMAND_BUFFER);
+      cb.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      cb.vk.pool = &pool.vk;
+      cb.used_gfx = true;
+      list_inithead(&cb.control_streams);
+      util_dynarray_init(&cb.sync_pass_records, NULL);
+      util_dynarray_init(&cb.sparse_sites, NULL);
+      hk_g17p_storage_cmd_init(&cb.g17p_storage);
+
+      /* Prior pass rendered X in COLOR_ATTACHMENT_OPTIMAL (STORE) -> hidden. */
+      struct hk_rendering_state prev_r = {
+         .layer_count = 1,
+         .color_att_count = 1,
+         .active_color_mask = BITFIELD_BIT(0),
+         .color_att[0] = {
+            .iview = &view_x,
+            .layout = LAYOUT_COLOR,
+            .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         },
+      };
+      hk_g17p_storage_mark_render_dirty(&cb, &prev_r, false);
+      assert(!hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+      if (cross_cb) {
+         util_dynarray_clear(&prep);
+         hk_g17p_storage_dev_apply_cmd_state(dev_st, &cb.g17p_storage, &prep);
+         assert(prep.size == 0);
+         assert(p_atomic_read(&dev_st->dirty_count) == 1);
+         hk_g17p_storage_cmd_reset(&cb.g17p_storage);
+      }
+
+      /* Legacy CLEAR + DONT_CARE pass with initialLayout transition -> GENERAL. */
+      const VkRenderingAttachmentInitialLayoutInfoMESA init_layout = {
+         .sType =
+            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INITIAL_LAYOUT_INFO_MESA,
+         .initialLayout = LAYOUT_COLOR,
+      };
+      const VkRenderingAttachmentInfo clear_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .pNext = &init_layout,
+         .imageView = hk_image_view_to_handle(&view_x),
+         .imageLayout = LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      };
+      const VkRenderingInfo clear_rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_RESUMING_BIT,
+         .renderArea = {{0, 0}, {256, 256}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &clear_att,
+      };
+      /* Seed synthetic BG/EOT cache entry so real hk_CmdBeginRendering() runs
+       * hk_attachment_init() + hk_note_initial_transition() without shader
+       * compilation or BO allocation. */
+      const enum pipe_format fmts[1] = {PIPE_FORMAT_R16G16B16A16_FLOAT};
+      cb.state.gfx.render.flags = clear_rp.flags;
+      cb.state.gfx.render.tilebuffer =
+         agx_build_tilebuffer_layout_with_limits_resident(
+            fmts, 1, 1, false, AGX_G17P_MAX_BYTES_PER_SAMPLE,
+            AGX_NATIVE_TILE_BUFFER_BYTES, 2048, BITFIELD_BIT(0));
+      cb.state.gfx.render.cr.layers = 1;
+      cb.state.gfx.render.cr.whole_attachments = true;
+      struct hk_g17p_bg_eot_cache_entry *cached =
+         hk_g17p_bg_eot_cache_get(&cb, &clear_rp, false);
+      assert(cached);
+      cached->valid_variants = 0xf;
+
+      hk_CmdBeginRendering(hk_cmd_buffer_to_handle(&cb), &clear_rp);
+      assert(cb.state.gfx.render.color_att[0].initial_transition);
+      /* storeOp=DONT_CARE -> mark_render_dirty is a no-op; initial_transition
+       * alone must have cleared the hidden mark / added to exposing. */
+      hk_g17p_storage_mark_render_dirty(&cb, &cb.state.gfx.render, false);
+      assert(hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+
+      util_dynarray_clear(&prep);
+      hk_g17p_storage_dev_apply_cmd_state(dev_st, &cb.g17p_storage, &prep);
+      assert(prep.size == 0);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+      util_dynarray_fini(&cb.sparse_sites);
+      util_dynarray_fini(&cb.sync_pass_records);
+
+      /* Next CB storage shader must decompress X. */
+      struct hk_cmd_buffer cb2 = {0};
+      cb2.vk.base.device = &m.dev->vk;
+      hk_g17p_storage_cmd_init(&cb2.g17p_storage);
+      hk_g17p_storage_flush_dirty_compute(&cb2);
+      util_dynarray_clear(&prep);
+      hk_g17p_storage_dev_apply_cmd_state(dev_st, &cb2.g17p_storage, &prep);
+      assert(util_dynarray_num_elements(
+                &prep, struct hk_g17p_storage_dirty_entry) == 1);
+      assert(((struct hk_g17p_storage_dirty_entry *)prep.data)->image == img_x);
+      assert(p_atomic_read(&dev_st->dirty_count) == 0);
+      hk_g17p_storage_cmd_fini(&cb2.g17p_storage);
+   }
+
+   /* --- Contrasting #3928 fast-path controls --- */
+   /* Control A: Subset-merged pass where Y stays in COLOR_ATTACHMENT_OPTIMAL
+    * (or moves to SHADER_READ_ONLY_OPTIMAL) must keep BOTH X and Y hidden with
+    * zero decompresses on unrelated storage shaders. */
+   {
+      struct hk_cmd_buffer cb = {0};
+      vk_object_base_init(&m.dev->vk, &cb.vk.base,
+                          VK_OBJECT_TYPE_COMMAND_BUFFER);
+      cb.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      cb.vk.pool = &pool.vk;
+      cb.used_gfx = true;
+      cb.sync.next_seq = 3;
+      list_inithead(&cb.control_streams);
+      list_addtail(&cs.node, &cb.control_streams);
+      hk_g17p_storage_cmd_init(&cb.g17p_storage);
+
+      cs.current = cs_buf;
+      setup_g17p_merge_candidate(&cb, &cs, &view_x, false, false);
+      cb.pass_merge.render.color_att_count = 2;
+      cb.pass_merge.render.active_color_mask = BITFIELD_BIT(0) | BITFIELD_BIT(1);
+      cb.pass_merge.render.color_att[1] = cb.pass_merge.render.color_att[0];
+      cb.pass_merge.render.color_att[1].iview = &view_y;
+      hk_g17p_storage_mark_render_dirty(&cb, &cb.pass_merge.render, false);
+
+      /* Barrier moves Y -> SHADER_READ_ONLY_OPTIMAL (still hides storage). */
+      const VkImageMemoryBarrier2 bar_srv =
+         make_img_barrier(img_y_h, LAYOUT_COLOR, LAYOUT_SRV, ACCESS_SAMPLED);
+      const VkDependencyInfo dep_srv = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_srv,
+      };
+      hk_g17p_storage_cmd_note_barrier(&cb, &dep_srv);
+
+      const VkRenderingAttachmentInfo att2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&view_x),
+         .imageLayout = LAYOUT_COLOR,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {256, 256}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att2,
+      };
+      assert(hk_m5_pass_merge_begin_ex(&cb, &rp2, false));
+      assert(cb.state.gfx.render.active_color_mask == BITFIELD_BIT(0));
+      hk_g17p_storage_mark_render_dirty(&cb, &cb.state.gfx.render, false);
+      assert(!hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+
+      util_dynarray_clear(&prep);
+      hk_g17p_storage_dev_apply_cmd_state(dev_st, &cb.g17p_storage, &prep);
+      assert(prep.size == 0);
+      assert(p_atomic_read(&dev_st->dirty_count) == 2);
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+      /* Unrelated storage shader in next CB must incur ZERO decompresses. */
+      struct hk_cmd_buffer cb2 = {0};
+      cb2.vk.base.device = &m.dev->vk;
+      hk_g17p_storage_cmd_init(&cb2.g17p_storage);
+      hk_g17p_storage_flush_dirty_compute(&cb2);
+      util_dynarray_clear(&prep);
+      hk_g17p_storage_dev_apply_cmd_state(dev_st, &cb2.g17p_storage, &prep);
+      assert(prep.size == 0);
+      assert(p_atomic_read(&dev_st->dirty_count) == 2);
+      hk_g17p_storage_cmd_fini(&cb2.g17p_storage);
+      hk_g17p_storage_dev_drain_queue_dirty(dev_st, NULL, &prep);
+      assert(p_atomic_read(&dev_st->dirty_count) == 0);
+   }
+
+   /* Control B: Reverse merge (GENERAL -> barrier -> COLOR_ATTACHMENT_OPTIMAL
+    * merged pass) adopts COLOR_ATTACHMENT_OPTIMAL and re-hides X (0 decomps). */
+   {
+      struct hk_cmd_buffer cb = {0};
+      vk_object_base_init(&m.dev->vk, &cb.vk.base,
+                          VK_OBJECT_TYPE_COMMAND_BUFFER);
+      cb.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      cb.vk.pool = &pool.vk;
+      cb.used_gfx = true;
+      cb.sync.next_seq = 3;
+      list_inithead(&cb.control_streams);
+      list_addtail(&cs.node, &cb.control_streams);
+      hk_g17p_storage_cmd_init(&cb.g17p_storage);
+
+      cs.current = cs_buf;
+      setup_g17p_merge_candidate(&cb, &cs, &view_x, false, false);
+      cb.pass_merge.render.active_color_mask = BITFIELD_BIT(0);
+      cb.pass_merge.render.color_att[0].layout = LAYOUT_GENERAL;
+      hk_g17p_storage_mark_render_dirty(&cb, &cb.pass_merge.render, false);
+      assert(hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+
+      const VkImageMemoryBarrier2 bar_back = make_img_barrier(
+         img_x_h, LAYOUT_GENERAL, LAYOUT_COLOR,
+         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+      const VkDependencyInfo dep_back = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar_back,
+      };
+      hk_g17p_storage_cmd_note_barrier(&cb, &dep_back);
+
+      const VkRenderingAttachmentInfo att2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(&view_x),
+         .imageLayout = LAYOUT_COLOR,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {{0, 0}, {256, 256}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att2,
+      };
+      assert(hk_m5_pass_merge_begin_ex(&cb, &rp2, false));
+      assert(cb.state.gfx.render.color_att[0].layout == LAYOUT_COLOR);
+      hk_g17p_storage_mark_render_dirty(&cb, &cb.state.gfx.render, false);
+      assert(!hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+   }
+
+   /* Control C: initial_transition into COLOR_ATTACHMENT_OPTIMAL (hidden
+    * layout) keeps X hidden with zero decompresses. */
+   {
+      struct hk_cmd_buffer cb = {0};
+      vk_object_base_init(&m.dev->vk, &cb.vk.base,
+                          VK_OBJECT_TYPE_COMMAND_BUFFER);
+      cb.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      cb.vk.pool = &pool.vk;
+      cb.used_gfx = true;
+      list_inithead(&cb.control_streams);
+      util_dynarray_init(&cb.sync_pass_records, NULL);
+      util_dynarray_init(&cb.sparse_sites, NULL);
+      hk_g17p_storage_cmd_init(&cb.g17p_storage);
+
+      struct hk_rendering_state prev_r = {
+         .layer_count = 1,
+         .color_att_count = 1,
+         .active_color_mask = BITFIELD_BIT(0),
+         .color_att[0] = {
+            .iview = &view_x,
+            .layout = LAYOUT_COLOR,
+            .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         },
+      };
+      hk_g17p_storage_mark_render_dirty(&cb, &prev_r, false);
+      assert(!hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+
+      const VkRenderingAttachmentInitialLayoutInfoMESA init_layout = {
+         .sType =
+            VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INITIAL_LAYOUT_INFO_MESA,
+         .initialLayout = LAYOUT_SRV,
+      };
+      const VkRenderingAttachmentInfo clear_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .pNext = &init_layout,
+         .imageView = hk_image_view_to_handle(&view_x),
+         .imageLayout = LAYOUT_COLOR,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      };
+      const VkRenderingInfo clear_rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .flags = VK_RENDERING_RESUMING_BIT,
+         .renderArea = {{0, 0}, {256, 256}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &clear_att,
+      };
+      const enum pipe_format fmts[1] = {PIPE_FORMAT_R16G16B16A16_FLOAT};
+      cb.state.gfx.render.flags = clear_rp.flags;
+      cb.state.gfx.render.tilebuffer =
+         agx_build_tilebuffer_layout_with_limits_resident(
+            fmts, 1, 1, false, AGX_G17P_MAX_BYTES_PER_SAMPLE,
+            AGX_NATIVE_TILE_BUFFER_BYTES, 2048, BITFIELD_BIT(0));
+      cb.state.gfx.render.cr.layers = 1;
+      cb.state.gfx.render.cr.whole_attachments = true;
+      struct hk_g17p_bg_eot_cache_entry *cached =
+         hk_g17p_bg_eot_cache_get(&cb, &clear_rp, false);
+      assert(cached);
+      cached->valid_variants = 0xf;
+
+      hk_CmdBeginRendering(hk_cmd_buffer_to_handle(&cb), &clear_rp);
+      assert(cb.state.gfx.render.color_att[0].initial_transition);
+      hk_g17p_storage_mark_render_dirty(&cb, &cb.state.gfx.render, false);
+      assert(!hk_g17p_storage_cmd_needs_flush(&cb.g17p_storage));
+      hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+      util_dynarray_fini(&cb.sparse_sites);
+      util_dynarray_fini(&cb.sync_pass_records);
+   }
+
+   util_dynarray_fini(&prep);
+   hk_DestroyImage(device, img_y_h, NULL);
+   hk_DestroyImage(device, img_x_h, NULL);
+   mock_device_finish(&m);
+}
+
+/* Clearing a compressed storage-capable RT in a storage-hidden layout
+ * (COLOR_ATTACHMENT_OPTIMAL / TRANSFER_DST_OPTIMAL) preserves layout_hidden
+ * across deferred clear recording and flush, while GENERAL clears, barriers
+ * to GENERAL (including combined VkMemoryBarrier2 + VkImageMemoryBarrier2),
+ * in_meta clears, already-exposed ranges, and external signals still expose
+ * and decompress cleanly. */
+static void
+test_clear_preserve_layout_hidden(void)
+{
+   const VkImageCreateInfo ci =
+      base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   struct layout_fixture f;
+   layout_fixture_init(&f, &ci);
+   struct hk_queue q0 = {0}, q1 = {0};
+   hk_g17p_storage_queue_init(f.m.dev, &q0, false);
+   hk_g17p_storage_queue_init(f.m.dev, &q1, false);
+
+   const struct vk_sync_type mock_syncobj_type = {
+      .finish = vk_drm_syncobj_finish,
+   };
+   struct vk_sync sem = {.type = &mock_syncobj_type};
+   struct vk_sync_signal signal = {.sync = &sem};
+   struct vk_sync_wait wait = {.sync = &sem};
+   struct vk_sync ext_sem = {
+      .type = &mock_syncobj_type,
+      .flags = VK_SYNC_IS_SHAREABLE,
+   };
+   struct vk_sync_signal ext_signal = {.sync = &ext_sem};
+
+   /* 1. Intended win: mark_dirty_ex(layout_hidden=true) on a hidden-layout
+    * clear keeps layout_hidden=true across multi-queue internal signal with
+    * zero trailing decompresses. */
+   struct hk_cmd_buffer cb;
+   layout_cb_init(&f, &cb);
+   assert(hk_g17p_storage_layout_hides_storage(
+      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+   assert(hk_g17p_storage_layout_hides_storage(
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
+   assert(!hk_g17p_storage_layout_hides_storage(VK_IMAGE_LAYOUT_GENERAL));
+   hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 1, 0, 1, true);
+   assert(util_dynarray_num_elements(&cb.g17p_storage.dirty,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   const struct hk_g17p_storage_dirty_entry *d = cb.g17p_storage.dirty.data;
+   assert(d->image == f.img && d->layout_hidden);
+
+   struct vk_command_buffer *cbs[1] = {&cb.vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+      .signal_count = 1,
+      .signals = &signal,
+   };
+   struct hk_g17p_storage_submit_ctx ctx;
+   struct vk_queue_submit *effective = NULL;
+   assert(hk_g17p_storage_submit_prepare(f.m.dev, &q0, &submit, &ctx,
+                                         &effective) == VK_SUCCESS);
+   assert(effective == &submit);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+   hk_g17p_storage_submit_retire(f.m.dev, &q0, &ctx, VK_SUCCESS, 10);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* Another queue waiting on `sem` that exposes the cleared image to GENERAL
+    * before running a storage shader still gets a prep decompress. */
+   struct vk_queue_submit after = {.wait_count = 1, .waits = &wait};
+   layout_cb_init(&f, &cb);
+   layout_barrier(&f, &cb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, LAYOUT_GENERAL,
+                  ACCESS_SAMPLED);
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   util_dynarray_clear(&f.prep);
+   hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &q1, 20, &after,
+                                            &cb.g17p_storage, &f.prep, NULL);
+   assert(util_dynarray_num_elements(&f.prep,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* 2. Contrasting workload 1: GENERAL clear (layout_hidden=false) stays
+    * exposed and is drained on multi-queue signal / same-queue storage read. */
+   layout_cb_init(&f, &cb);
+   hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 1, 0, 1, false);
+   d = cb.g17p_storage.dirty.data;
+   assert(!d->layout_hidden);
+   util_dynarray_clear(&f.prep);
+   hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &q0, 21, NULL,
+                                            &cb.g17p_storage, &f.prep, NULL);
+   assert(f.prep.size == 0);
+   hk_g17p_storage_dev_drain_queue_dirty(f.dev_st, &q0, &f.prep);
+   assert(util_dynarray_num_elements(&f.prep,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* 3. Contrasting workload 2: in_meta=true or already-exposed range forces
+    * layout_hidden=false even when caller requests layout_hidden=true. */
+   layout_cb_init(&f, &cb);
+   cb.in_meta = true;
+   hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 1, 0, 1, true);
+   d = cb.g17p_storage.dirty.data;
+   assert(!d->layout_hidden);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   layout_cb_init(&f, &cb);
+   layout_barrier(&f, &cb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, LAYOUT_GENERAL,
+                  ACCESS_SAMPLED);
+   hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 1, 0, 1, true);
+   d = cb.g17p_storage.dirty.data;
+   assert(!d->layout_hidden);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* 4. Contrasting workload 3: deferred clear barrier tracking preserves
+    * layout_hidden across non-exposing barriers (SHADER_READ_ONLY_OPTIMAL,
+    * unrelated VkMemoryBarrier2) and clears it on GENERAL transitions even
+    * when combined with a VkMemoryBarrier2 in the same VkDependencyInfo. */
+   f.m.pdev.queue_family_count = 1;
+   f.m.pdev.queue_families[0].queue_flags = VK_QUEUE_GRAPHICS_BIT;
+   layout_cb_init(&f, &cb);
+   cb.vk.pool = &(struct vk_command_pool){.queue_family_index = 0};
+   const VkClearValue zero_clear = {.color.uint32 = {0, 0, 0, 0}};
+   const VkImageSubresourceRange full_range = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .baseMipLevel = 0,
+      .levelCount = 1,
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+   };
+   assert(hk_defer_clear_ex(&cb, f.img, VK_IMAGE_ASPECT_COLOR_BIT, &zero_clear,
+                            1, &full_range, true));
+   assert(cb.state.deferred_clear_count == 1);
+   assert(cb.state.deferred_clear[0].layout_hidden);
+
+   /* Unrelated VkMemoryBarrier2 + SRV transition keep layout_hidden=true. */
+   const VkMemoryBarrier2 mem_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkImageMemoryBarrier2 srv_bar = make_img_barrier(
+      f.img_h, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, ACCESS_SAMPLED);
+   const VkDependencyInfo srv_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mem_bar,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &srv_bar,
+   };
+   assert(hk_deferred_clear_note_barrier(&cb, &srv_dep));
+   assert(cb.state.deferred_clear[0].non_att_visible);
+   assert(cb.state.deferred_clear[0].layout_hidden);
+
+   /* Combined VkMemoryBarrier2 + GENERAL image transition clears
+    * layout_hidden=false (no early return skipping the image barrier loop). */
+   const VkImageMemoryBarrier2 gen_bar =
+      make_img_barrier(f.img_h, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       LAYOUT_GENERAL, ACCESS_SAMPLED);
+   const VkDependencyInfo gen_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mem_bar,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &gen_bar,
+   };
+   assert(hk_deferred_clear_note_barrier(&cb, &gen_dep));
+   assert(!cb.state.deferred_clear[0].layout_hidden);
+
+   /* Replacement clear in both directions updates layout_hidden cleanly:
+    * GENERAL (false) -> TRANSFER_DST (true) -> GENERAL (false). */
+   assert(hk_defer_clear_ex(&cb, f.img, VK_IMAGE_ASPECT_COLOR_BIT, &zero_clear,
+                            1, &full_range, true));
+   assert(cb.state.deferred_clear_count == 1);
+   assert(cb.state.deferred_clear[0].layout_hidden);
+   assert(hk_defer_clear_ex(&cb, f.img, VK_IMAGE_ASPECT_COLOR_BIT, &zero_clear,
+                            1, &full_range, false));
+   assert(cb.state.deferred_clear_count == 1);
+   assert(!cb.state.deferred_clear[0].layout_hidden);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* 4b. Multi-mip image: barrier transitioning mip 1 to GENERAL must NOT
+    * un-hide a deferred clear on mip 0; barrier on mip 0 MUST un-hide it. */
+   VkImageCreateInfo mip_ci = ci;
+   mip_ci.mipLevels = 2;
+   VkImage mip_img_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(f.device, &mip_ci, NULL, &mip_img_h) == VK_SUCCESS);
+   struct hk_image *mip_img = hk_image_from_handle(mip_img_h);
+   mip_img->planes[0].addr = UINT64_C(0x9f00000000);
+   hk_g17p_storage_note_storage_view(f.m.dev, mip_img);
+   layout_cb_init(&f, &cb);
+   cb.vk.pool = &(struct vk_command_pool){.queue_family_index = 0};
+   cb.state.deferred_clear_count = 1;
+   cb.state.deferred_clear[0] = (struct hk_deferred_clear){
+      .image = mip_img,
+      .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      .base_mip_level = 0,
+      .base_array_layer = 0,
+      .layout_hidden = true,
+   };
+   VkImageMemoryBarrier2 mip1_bar =
+      make_img_barrier(mip_img_h, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       LAYOUT_GENERAL, ACCESS_SAMPLED);
+   mip1_bar.subresourceRange.baseMipLevel = 1;
+   mip1_bar.subresourceRange.levelCount = 1;
+   const VkDependencyInfo mip1_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &mip1_bar,
+   };
+   assert(hk_deferred_clear_note_barrier(&cb, &mip1_dep));
+   assert(cb.state.deferred_clear[0].layout_hidden);
+
+   VkImageMemoryBarrier2 mip0_bar = mip1_bar;
+   mip0_bar.subresourceRange.baseMipLevel = 0;
+   const VkDependencyInfo mip0_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &mip0_bar,
+   };
+   assert(hk_deferred_clear_note_barrier(&cb, &mip0_dep));
+   assert(!cb.state.deferred_clear[0].layout_hidden);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+   hk_DestroyImage(f.device, mip_img_h, NULL);
+
+   /* 5. External signal still drains layout_hidden=true entries. */
+   layout_cb_init(&f, &cb);
+   hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 1, 0, 1, true);
+   util_dynarray_clear(&f.prep);
+   hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &q0, 22, NULL,
+                                            &cb.g17p_storage, &f.prep, NULL);
+   assert(hk_g17p_storage_submit_has_external_signal(&(struct vk_queue_submit){
+      .signal_count = 1,
+      .signals = &ext_signal,
+   }));
+   hk_g17p_storage_dev_drain_queue_dirty(f.dev_st, &q0, &f.prep);
+   assert(util_dynarray_num_elements(&f.prep,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   hk_g17p_storage_queue_finish(f.m.dev, &q1);
+   hk_g17p_storage_queue_finish(f.m.dev, &q0);
+   layout_fixture_finish(&f);
+}
+
+static void
+test_render_pack_pure_buffer_pregfx_and_contrasting(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17P);
+   VkDevice device = hk_device_to_handle(m.dev);
+
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   VkImage img_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+   struct hk_image *img = hk_image_from_handle(img_h);
+   assert(img->g17p_storage_decomp);
+
+   struct hk_device_memory mem = {0};
+   img->planes[0].mem = &mem;
+   img->planes[0].addr = 0x10000000ULL;
+
+   struct hk_image_view iview = {0};
+   vk_object_base_init(&m.dev->vk, &iview.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   iview.vk.image = &img->vk;
+   iview.vk.base_mip_level = 0;
+   iview.vk.level_count = 1;
+   iview.vk.base_array_layer = 0;
+   iview.vk.layer_count = 1;
+
+   struct hk_render_pack_pass base_pass = {
+      .area = {.offset = {0, 0}, .extent = {256, 256}},
+      .layer_count = 1,
+      .color_count = 1,
+      .layout_proof = true,
+      .att[0] = {
+         .iview = &iview,
+         .image = &img->vk,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .samples = 1,
+         .whole_attachment = true,
+         .g17p_storage_decomp = true,
+         .g17p_uncompressed_eot = false,
+      },
+   };
+
+   struct hk_cmd_buffer cb1 = {0}, cb2 = {0}, cb3 = {0};
+   struct hk_cs cs1 = {0}, cs2 = {0}, cs3 = {0};
+   uint8_t link_buf1[64] = {0}, link_buf2[64] = {0};
+   cs1.type = cs2.type = cs3.type = HK_CS_VDM;
+   cs1.stats.cmds = cs2.stats.cmds = cs3.stats.cmds = 1;
+   cs1.cr.width = cs2.cr.width = cs3.cr.width = 256;
+   cs1.cr.height = cs2.cr.height = cs3.cr.height = 256;
+   cs1.cr.whole_attachments = cs2.cr.whole_attachments =
+      cs3.cr.whole_attachments = true;
+   cs1.tib.nr_samples = cs2.tib.nr_samples = cs3.tib.nr_samples = 1;
+   cs1.sync.kind = cs2.sync.kind = cs3.sync.kind = HK_SYNC_GFX;
+
+   cb1.vk.base.device = cb2.vk.base.device = cb3.vk.base.device = &m.dev->vk;
+   cb1.vk.level = cb2.vk.level = cb3.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cb1.render_pack.tail = true;
+   cb1.render_pack.tail_has_g17p_storage_dirty = true;
+   cb1.render_pack.terminate = link_buf1;
+   cb1.render_pack.tail_pass = base_pass;
+
+   cb2.render_pack.head = true;
+   cb2.render_pack.head_ended = true;
+   cb2.render_pack.head_stream = &cs2;
+   cb2.render_pack.tail = true;
+   cb2.render_pack.tail_has_g17p_storage_dirty = true;
+   cb2.render_pack.terminate = link_buf2;
+   cb2.render_pack.head_pass = base_pass;
+   cb2.render_pack.tail_pass = base_pass;
+
+   cb3.render_pack.head = true;
+   cb3.render_pack.head_pass = base_pass;
+
+   /* Pure robust-index pre-graphics stream (pre=89, LIBAGX_DRAW_ROBUST_INDEX_JOBS_*):
+    * zero API dispatches, pure buffer-only draw prep. */
+   struct hk_cs bs_pre = {
+      .type = HK_CS_CDM,
+      .robust_index_only = true,
+      .stats.cmds = 1,
+      .stats.calls = 0,
+      .sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+      .sync.robust_index_pre_gfx = true,
+   };
+   assert(hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+
+   /* Verify hk_render_pack_end_cmd() classifies pure robust-index head_pre as safe. */
+   list_inithead(&cb2.control_streams);
+   list_addtail(&bs_pre.node, &cb2.control_streams);
+   list_addtail(&cs2.node, &cb2.control_streams);
+   hk_render_pack_end_cmd(&cb2);
+   assert(cb2.render_pack.head);
+   assert(cb2.render_pack.head_has_pregfx);
+   assert(cb2.render_pack.head_pregfx_g17p_storage_safe);
+   /* Restore tail flag cleared by hk_render_pack_end_cmd() (no terminate bytes). */
+   cb2.render_pack.tail = true;
+   cb2.render_pack.tail_has_g17p_storage_dirty = true;
+   cb2.render_pack.terminate = link_buf2;
+
+   uint16_t tail_req[HK_SYNC_NUM_KINDS] = {0};
+   struct hk_render_pack_run_state run;
+
+   /* 1. Intended win (no FS memory writes): CB1 (compressed STORAGE_BIT RT) +
+    * CB2 (pure robust-index pre_gfx) PACK into one combined render pass. */
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_dirty && !run.has_g17p_storage_buf_alias);
+   assert(hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1) == NULL);
+   assert(hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                        cs1.sync.kind, tail_req, NULL) == NULL);
+
+   /* Same for pure indirect-VDM draw-prep pre_gfx. */
+   struct hk_cs bs_ind = {
+      .type = HK_CS_CDM,
+      .stats.cmds = 1,
+      .stats.calls = 0,
+      .sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+      .sync.indirect_vdm_pre_gfx = true,
+   };
+   assert(hk_render_pack_pre_is_g17p_storage_safe(&bs_ind));
+   assert(hk_render_pack_pre_cs_refusal(&run, &bs_ind, 0, 0, true,
+                                        cs1.sync.kind, tail_req, NULL) == NULL);
+
+   /* 2. Intended win (unordered FS SSBO / VT-feedback buffer write + optional
+    * framebuffer-local attachment barrier): CB1 writes memory without ordering
+    * against CB2's INDEX_INPUT/DRAW_INDIRECT -> STILL PACKS. */
+   cs1.m5_shader_writes_memory = true;
+   cs1.sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   tail_req[util_logbase2(HK_SYNC_GFX_FRAG)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.writes_memory && !run.ordered);
+   assert(hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1) == NULL);
+   assert(hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                        cs1.sync.kind, tail_req, NULL) == NULL);
+   assert(hk_render_pack_pre_cs_refusal(&run, &bs_ind, 0, 0, true,
+                                        cs1.sync.kind, tail_req, NULL) == NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_FRAG)] = 0;
+
+   /* 3. Contrasting workload 1: API compute dispatch or non-buffer / image /
+    * decomp pre-graphics -> STAYS REFUSED at both boundary and pre_cs check. */
+   struct hk_cs api_pre = bs_pre;
+   api_pre.stats.calls = 1;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&api_pre));
+   assert(hk_render_pack_pre_cs_refusal(&run, &api_pre, 0, 0, true,
+                                        cs1.sync.kind, tail_req, NULL) != NULL);
+
+   struct hk_cs img_pre = {
+      .type = HK_CS_CDM,
+      .stats.cmds = 1,
+      .stats.calls = 0,
+      .sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+   };
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&img_pre));
+   const char *why = hk_render_pack_pre_cs_refusal(&run, &img_pre, 0, 0, true,
+                                                   cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+
+   /* hk_render_pack_end_cmd() on promoted/non-buffer pre_gfx clears safe bit. */
+   bs_pre.sync.robust_index_pre_gfx = false;
+   cb2.render_pack.head = true;
+   cb2.render_pack.head_ended = true;
+   cb2.render_pack.head_stream = &cs2;
+   hk_render_pack_end_cmd(&cb2);
+   assert(cb2.render_pack.head_has_pregfx &&
+          !cb2.render_pack.head_pregfx_g17p_storage_safe);
+   why = hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+
+   /* g17p_storage_no_merge / brl_transition / as_build / calls_stream /
+    * gen1_native_* also disqualify pre_gfx. */
+   bs_pre.sync.robust_index_pre_gfx = true;
+   bs_pre.g17p_storage_no_merge = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.g17p_storage_no_merge = false;
+   bs_pre.sync.brl_transition = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.sync.brl_transition = false;
+   bs_pre.as_build = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.as_build = false;
+   bs_pre.calls_stream = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.calls_stream = false;
+   bs_pre.gen1_native_rq = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.gen1_native_rq = false;
+   bs_pre.gen1_native_fragment_rq = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.gen1_native_fragment_rq = false;
+   bs_pre.gen1_native_vertex_rq = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.gen1_native_vertex_rq = false;
+   assert(hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+
+   /* Merging a non-pure side CDM stream clears robust_index/indirect_vdm flags. */
+   {
+      struct hk_cs dst_cdm = {
+         .cmd = &cb2,
+         .type = HK_CS_CDM,
+         .robust_index_only = true,
+         .sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+         .sync.robust_index_pre_gfx = true,
+         .sync.indirect_vdm_pre_gfx = true,
+      };
+      struct hk_cs side_cdm = {
+         .cmd = &cb2,
+         .type = HK_CS_CDM,
+      };
+      uint8_t dst_buf[64] = {0}, side_buf[64] = {0};
+      dst_cdm.start = dst_cdm.current = dst_buf;
+      dst_cdm.end = dst_buf + sizeof(dst_buf);
+      side_cdm.start = side_cdm.current = side_buf;
+      side_cdm.end = side_buf + sizeof(side_buf);
+      assert(hk_cs_merge_cdm(&dst_cdm, &side_cdm));
+      assert(!dst_cdm.robust_index_only && !dst_cdm.sync.robust_index_pre_gfx &&
+             !dst_cdm.sync.indirect_vdm_pre_gfx);
+      assert(!hk_render_pack_pre_is_g17p_storage_safe(&dst_cdm));
+   }
+
+   /* Re-classify CB2 via hk_render_pack_end_cmd() after restoring safe flag. */
+   cb2.render_pack.head = true;
+   cb2.render_pack.head_ended = true;
+   cb2.render_pack.head_stream = &cs2;
+   hk_render_pack_end_cmd(&cb2);
+   assert(cb2.render_pack.head_has_pregfx &&
+          cb2.render_pack.head_pregfx_g17p_storage_safe);
+   cb2.render_pack.tail = true;
+   cb2.render_pack.tail_has_g17p_storage_dirty = true;
+   cb2.render_pack.terminate = link_buf2;
+
+   /* 4. Contrasting workload 2: compressed STORAGE_BIT RT aliases buffer memory
+    * (including late vkBindBufferMemory after CB1 recording) -> STAYS REFUSED. */
+   p_atomic_set(&mem.has_buffer_binding, 1);
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_dirty && run.has_g17p_storage_buf_alias);
+   why = hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+
+   /* Also refused on alias_import, alias_fd, export_handle_types, and sparse. */
+   p_atomic_set(&mem.has_buffer_binding, 0);
+   mem.alias_import = true;
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_buf_alias);
+   why = hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+   mem.alias_import = false;
+
+   mem.alias_fd = true;
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_buf_alias);
+   mem.alias_fd = false;
+
+   mem.vk.export_handle_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_buf_alias);
+   mem.vk.export_handle_types = 0;
+
+   img->planes[0].mem = NULL;
+   img->vk.create_flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+   assert(hk_g17p_storage_image_may_alias_buffer(img));
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_buf_alias);
+   img->vk.create_flags &= ~VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+   img->planes[0].mem = &mem;
+
+   /* Also refused when a buffer-aliased image sits only in cmd->g17p_storage.dirty
+    * or dormant_dirty (not in tail_pass). */
+   {
+      struct hk_device_memory alias_mem = {0};
+      p_atomic_set(&alias_mem.has_buffer_binding, 1);
+      struct hk_image other_img = {0};
+      other_img.planes[0].mem = &alias_mem;
+      struct hk_g17p_storage_dirty_entry de = {.image = &other_img};
+
+      hk_g17p_storage_cmd_init(&cb1.g17p_storage);
+      util_dynarray_append_typed(&cb1.g17p_storage.dirty,
+                                 struct hk_g17p_storage_dirty_entry, de);
+      hk_render_pack_run_start(&run, &cb1, &cs1);
+      assert(run.has_g17p_storage_buf_alias);
+      util_dynarray_clear(&cb1.g17p_storage.dirty);
+
+      util_dynarray_append_typed(&cb1.g17p_storage.dormant_dirty,
+                                 struct hk_g17p_storage_dirty_entry, de);
+      hk_render_pack_run_start(&run, &cb1, &cs1);
+      assert(run.has_g17p_storage_buf_alias);
+      hk_g17p_storage_cmd_fini(&cb1.g17p_storage);
+   }
+
+   /* Clean CB1 -> CB2 join propagates buf_alias live check into CB3
+    * (with CB3 classified via hk_render_pack_end_cmd(), not hand-set). */
+   struct hk_cs bs_pre3 = bs_pre;
+   list_inithead(&cb3.control_streams);
+   list_addtail(&bs_pre3.node, &cb3.control_streams);
+   list_addtail(&cs3.node, &cb3.control_streams);
+   cb3.render_pack.head = true;
+   cb3.render_pack.head_ended = true;
+   cb3.render_pack.head_stream = &cs3;
+   hk_render_pack_end_cmd(&cb3);
+   assert(cb3.render_pack.head && cb3.render_pack.head_has_pregfx &&
+          cb3.render_pack.head_pregfx_g17p_storage_safe);
+
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(!run.has_g17p_storage_buf_alias);
+   p_atomic_set(&mem.has_buffer_binding, 1);
+   hk_render_pack_run_join(&run, &cb1, &cb2, &cs2);
+   assert(run.has_g17p_storage_buf_alias);
+   why = hk_render_pack_boundary(&run, &cb2, &cb3, &cs3, &cs1);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+   p_atomic_set(&mem.has_buffer_binding, 0);
+
+   /* 5. Contrasting workload 3: GPU-generated index / indirect buffer with
+    * barrier FRAGMENT_SHADER/SHADER_WRITE -> INDEX_INPUT | DRAW_INDIRECT. */
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.writes_memory && !run.has_g17p_storage_buf_alias);
+
+   /* (a) Narrowed INDEX_INPUT/INDEX_READ tail barrier (HK_SYNC_GFX_VTX_VB). */
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_VB)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "pre-graphics ordered after render") == 0);
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_VB)] = 0;
+
+   /* (b) DRAW_INDIRECT tail barrier (HK_SYNC_GFX). */
+   tail_req[util_logbase2(HK_SYNC_GFX)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "pre-graphics ordered after render") == 0);
+   tail_req[util_logbase2(HK_SYNC_GFX)] = 0;
+
+   /* (c) Head barrier on CB2 recording VDM prior dep (SHADER_WRITE -> INDEX_INPUT
+    * and execution-only FRAGMENT_SHADER -> INDEX_INPUT). */
+   bs_pre.sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX_MEM;
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "pre-graphics depends on render") == 0);
+   bs_pre.sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "pre-graphics depends on render") == 0);
+   bs_pre.sync.dep[HK_SYNC_VDM].prior = 0;
+
+   /* (d) Ordered boundary (tail_dep / head_dep = HK_M5_MERGE_DEP_ORDERED) with
+    * writes_memory refuses both boundary and pre_cs check. */
+   cb1.render_pack.tail_dep = HK_M5_MERGE_DEP_ORDERED;
+   why = hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1);
+   assert(why && strcmp(why, "ordered, writes memory") == 0);
+   cb1.render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+   run.ordered = true;
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "pre-graphics after memory write") == 0);
+
+   img->planes[0].mem = NULL;
+   hk_DestroyImage(device, img_h, NULL);
+   mock_device_finish(&m);
+}
+
 int
 main(void)
 {
@@ -4459,5 +6289,11 @@ main(void)
    test_failed_submit_drain_uncomp_mips_and_cb_intra_cleanup();
    test_multipass_hdr_retention_and_non_storage_general_barriers();
    test_demoted_alias_general_barrier_and_uncomp_write_safety();
+   test_storage_shader_keeps_layout_hidden_targets();
+   test_cross_queue_layout_hidden_targets();
+   test_demotion_follows_recent_use();
+   test_merged_pass_and_initial_transition_general_decomp();
+   test_clear_preserve_layout_hidden();
+   test_render_pack_pure_buffer_pregfx_and_contrasting();
    return 0;
 }

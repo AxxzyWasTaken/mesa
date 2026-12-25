@@ -12,10 +12,25 @@ extern "C" {
 #define BUFFER_READ \
    ((gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER))
 
+/* Whether `cond`, a comparison of a buffer's bound size with a constant, holds
+ * for `bound`. */
+static bool
+guard_passes(nir_def *cond, uint32_t bound)
+{
+   nir_alu_instr *alu = nir_def_as_alu(cond);
+   if (nir_src_is_const(alu->src[0].src)) {
+      EXPECT_EQ(alu->op, nir_op_ult);
+      return nir_alu_src_as_uint(alu->src[0]) < bound;
+   }
+   EXPECT_EQ(alu->op, nir_op_uge);
+   return bound >= nir_alu_src_as_uint(alu->src[1]);
+}
+
 struct speculative_result {
    unsigned main_loads, preamble_loads;
-   /* Reads through a selected base, and the size each compares with */
-   unsigned guarded, end;
+   /* Reads through a selected base, and the smallest bound size for which the
+    * base is the buffer and not the zero page */
+   unsigned guarded, min_bound;
    bool main_speculatable;
 };
 
@@ -54,10 +69,6 @@ run_speculative(gl_access_qualifier desc_access, unsigned index,
    nir_foreach_function_impl(impl, b.shader) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_alu &&
-                nir_instr_as_alu(instr)->op == nir_op_uge)
-               r.end = nir_alu_src_as_uint(nir_instr_as_alu(instr)->src[1]);
-
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *I = nir_instr_as_intrinsic(instr);
@@ -68,9 +79,13 @@ run_speculative(gl_access_qualifier desc_access, unsigned index,
             if (impl->function->is_preamble) {
                nir_alu_instr *base = nir_src_as_alu(I->src[0]);
                r.preamble_loads++;
-               r.guarded += base && base->op == nir_op_bcsel &&
-                            nir_alu_src_as_uint(base->src[2]) ==
-                               AGX_ZERO_PAGE_ADDRESS;
+               if (base && base->op == nir_op_bcsel &&
+                   nir_alu_src_as_uint(base->src[2]) == AGX_ZERO_PAGE_ADDRESS) {
+                  r.guarded++;
+                  while (r.min_bound <= AGX_ZERO_PAGE_SIZE &&
+                         !guard_passes(base->src[0].src.ssa, r.min_bound))
+                     r.min_bound++;
+               }
             } else {
                r.main_loads++;
                r.main_speculatable |=
@@ -92,8 +107,9 @@ TEST(PreambleSpeculativeBuffer, MovesGuardedByTheBoundSize)
    EXPECT_EQ(r.main_loads, 0u);
    EXPECT_EQ(r.preamble_loads, 1u);
    EXPECT_EQ(r.guarded, 1u);
-   /* Four vec4s: the read ends 64 bytes in. */
-   EXPECT_EQ(r.end, 64u);
+   /* The fourth vec4 is bytes 48 to 64. Any part of it may be in range: the
+    * shader reads the rest only on a path it does not take. */
+   EXPECT_EQ(r.min_bound, 49u);
 }
 
 TEST(PreambleSpeculativeBuffer, UnknownDescriptorStays)
@@ -507,8 +523,7 @@ TEST(PreambleSpeculativeBuffer, WidenedRobustLoadSoftFaultGuardsOnStart)
 }
 
 /* On non-soft-fault targets, widened robust loads feeding bounds_agx or
- * descriptor-bound bcsels must not be promoted into a whole-vector
- * `bound >= end` guard that zeroes strictly in-bounds low words. */
+ * descriptor-bound bcsels stay in the main shader. */
 TEST(PreambleSpeculativeBuffer, WidenedRobustLoadHardFaultNotPromoted)
 {
    for (bool use_bcsel : {false, true}) {
@@ -596,23 +611,23 @@ TEST(PreambleSpeculativeBuffer, DecodesMemoryBaseBitfieldsAndByteOffset)
       bool sign_extend;
       bool soft_fault;
       bool expect_hoist;
-      unsigned expected_bound_imm;
+      unsigned expected_start;
    } cases[] = {
       /* base = 0x40000 (byte_off=4, shift=0): index=1 -> start=8, end=16. */
       {"byte_off_4_hard", 2, 1u, (4u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
-       false, false, true, 16u},
+       false, false, true, 8u},
       {"byte_off_4_soft", 2, 1u, (4u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
        false, true, true, 8u},
       /* base = 0x80002 (byte_off=8, shift=2): index=3 -> start=56, end=64. */
       {"byte_off_8_shift2_hard", 2, 3u,
-       2u | (8u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), false, false, true, 64u},
+       2u | (8u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), false, false, true, 56u},
       {"byte_off_8_shift2_soft", 2, 3u,
        2u | (8u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), false, true, true, 56u},
       /* Exact AGX_ZERO_PAGE_SIZE boundary with byte index + byte offset:
        * index = 65516, byte_off = 12, 2x32 => [65528, 65536] -> accepted. */
       {"zero_page_exact_end", 2, AGX_ZERO_PAGE_SIZE - 20u,
        AGX_NIR_MEMORY_INDEX_BYTES | (12u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT),
-       false, false, true, AGX_ZERO_PAGE_SIZE},
+       false, false, true, AGX_ZERO_PAGE_SIZE - 8u},
       /* Straddling AGX_ZERO_PAGE_SIZE because of byte offset:
        * index = 65520, byte_off = 12, 2x32 => [65532, 65540] -> rejected. */
       {"zero_page_straddle_byte_off", 2, AGX_ZERO_PAGE_SIZE - 16u,
@@ -625,7 +640,7 @@ TEST(PreambleSpeculativeBuffer, DecodesMemoryBaseBitfieldsAndByteOffset)
       /* Negative sign-extended index cancelled by positive byte offset:
        * index = -1 (scaled by 4 => -4), byte_off = 8 => [4, 8] -> accepted. */
       {"sext_neg_index_with_byte_off", 1, UINT32_MAX,
-       (8u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), true, false, true, 8u},
+       (8u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT), true, false, true, 4u},
       /* Packed count flag -> rejected. */
       {"packed_count_rejected", 1, 0u,
        (2u << AGX_NIR_MEMORY_PACKED_COUNT_SHIFT), false, false, false, 0u},
@@ -669,7 +684,7 @@ TEST(PreambleSpeculativeBuffer, DecodesMemoryBaseBitfieldsAndByteOffset)
       nir_validate_shader(b.shader, "after byte-offset speculative preamble");
 
       unsigned main_loads = 0, preamble_loads = 0, guarded = 0;
-      unsigned guard_imm = ~0u;
+      nir_def *guard = NULL;
       nir_foreach_function_impl(impl, b.shader) {
          nir_foreach_block(block, impl) {
             nir_foreach_instr(instr, block) {
@@ -686,15 +701,7 @@ TEST(PreambleSpeculativeBuffer, DecodesMemoryBaseBitfieldsAndByteOffset)
                       nir_alu_src_as_uint(sel->src[2]) ==
                          AGX_ZERO_PAGE_ADDRESS) {
                      guarded++;
-                     nir_alu_instr *cond = nir_src_as_alu(sel->src[0].src);
-                     ASSERT_NE(cond, nullptr);
-                     if (c.soft_fault) {
-                        EXPECT_EQ(cond->op, nir_op_ult);
-                        guard_imm = nir_alu_src_as_uint(cond->src[0]);
-                     } else {
-                        EXPECT_EQ(cond->op, nir_op_uge);
-                        guard_imm = nir_alu_src_as_uint(cond->src[1]);
-                     }
+                     guard = sel->src[0].src.ssa;
                   }
                } else {
                   main_loads++;
@@ -706,8 +713,10 @@ TEST(PreambleSpeculativeBuffer, DecodesMemoryBaseBitfieldsAndByteOffset)
       if (c.expect_hoist) {
          EXPECT_EQ(main_loads, 0u);
          EXPECT_EQ(preamble_loads, 1u);
-         EXPECT_EQ(guarded, 1u);
-         EXPECT_EQ(guard_imm, c.expected_bound_imm);
+         ASSERT_EQ(guarded, 1u);
+         EXPECT_FALSE(guard_passes(guard, 0));
+         EXPECT_FALSE(guard_passes(guard, c.expected_start));
+         EXPECT_TRUE(guard_passes(guard, c.expected_start + 1));
       } else {
          EXPECT_EQ(main_loads, 1u);
          EXPECT_EQ(preamble_loads, 0u);

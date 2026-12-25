@@ -206,6 +206,70 @@ test_fltnorm(void)
    }
 }
 
+/* Half-float register sources. The words are the f32 vectors above with each
+ * half lane's width selector (f24, f41) at 1 instead of 2: nothing else moves,
+ * except that f16/f33 may then name an odd half. */
+static const struct fn_half_v {
+   const char *n, *hex;
+   uint16_t dest, v0, v1;
+   bool two, half0, half1, snorm;
+   uint8_t srgb;
+   bool abs, neg;
+} fn_half_vs[] = {
+   {"half h0 h8",      "97045400020020a845c2", 0, 0, 8, true, true, true},
+   {"half h1 h2",      "97045400020208a845c2", 0, 1, 2, true, true, true},
+   {"half h191 h190",  "97045400027ef9aa45c2", 0, 191, 190, true, true, true},
+   {"half, word",      "97045400020610c845c2", 0, 3, 4, true, true, false},
+   {"word, half",      "97045400020014b045c2", 0, 0, 5, true, false, true},
+   {"half one lane",   "970454000200008844c0", 0, 0, 0, false, true, false},
+   {"half snorm",      "97045400020020a84562", 0, 0, 8, true, true, true, true},
+   {"half srgb",       "97045400020020a84522", 0, 0, 8, true, true, true, false,
+    AGX3_FLTNORM_SRGB_BOTH},
+   {"half srgb+alpha", "97045401020410a845a2", 1, 2, 4, true, true, true, false,
+    AGX3_FLTNORM_SRGB_LANE0},
+   {"half nabs",       "97045400020008a8c5d7", 0, 0, 2, true, true, true, false,
+    0, true, true},
+};
+
+static void
+test_fltnorm_half(void)
+{
+   uint8_t o[AGX3_FLTNORM_MAX_LENGTH];
+   uint8_t l;
+   for (unsigned i = 0; i < sizeof(fn_half_vs) / sizeof(*fn_half_vs); ++i) {
+      const struct fn_half_v *v = &fn_half_vs[i];
+      struct agx3_fltnorm_desc d = {
+         .dest = v->dest,
+         .src = {{AGX3_FLTNORM_SRC_REGISTER, v->v0, true, v->abs, v->neg,
+                  v->half0}},
+         .two_lanes = v->two,
+         .snorm = v->snorm,
+         .srgb = v->srgb,
+      };
+      if (v->two)
+         d.src[1] = (struct agx3_fltnorm_src){
+            AGX3_FLTNORM_SRC_REGISTER, v->v1, true, v->abs, v->neg, v->half1};
+      bool ok = agx3_fltnorm_encode(B, &d, o, &l);
+      check(v->n, v->hex, o, l, ok);
+
+      /* Only registers have a half form, and only halves 0..191 encode. */
+      static const struct agx3_fltnorm_src bad[] = {
+         {.kind = AGX3_FLTNORM_SRC_REGISTER, .value = 192, .is_f16 = true},
+         {.kind = AGX3_FLTNORM_SRC_IMMEDIATE, .value = 48, .is_f16 = true},
+         {.kind = AGX3_FLTNORM_SRC_UNIFORM, .value = 16, .is_f16 = true},
+      };
+      for (unsigned j = 0; j < sizeof(bad) / sizeof(*bad); ++j) {
+         struct agx3_fltnorm_desc r = d;
+         r.src[0] = bad[j];
+         checks++;
+         if (agx3_fltnorm_encode(B, &r, o, &l)) {
+            fprintf(stderr, "%s: bad half source %u accepted\n", v->n, j);
+            failures++;
+         }
+      }
+   }
+}
+
 /* --------------------------------------------------------- perspective */
 struct pm_v {
    const char *n, *hex;
@@ -648,6 +712,7 @@ main(void)
    test_stage();
    test_fltnorm();
    test_fltnorm_modifiers();
+   test_fltnorm_half();
    test_persp();
    test_writeout();
    test_subgroup();

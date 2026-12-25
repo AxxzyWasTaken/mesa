@@ -1114,6 +1114,7 @@ TEST_F(AGX3UniformComparands, FragmentConstantsLeaveRoomForSpillingEpilog)
    agx_unit_test(b, r);
 
    agx_opt_promote_constants(ctx);
+   agx_opt_promote_m5_float_constants(ctx);
    agx_lower_uniform_sources(ctx);
    ASSERT_EQ(ctx->out->rodata.base_uniform, 252u);
    ASSERT_EQ(ctx->out->rodata.size_16, 248u);
@@ -1136,6 +1137,26 @@ TEST_F(AGX3UniformComparands, FragmentConstantsLeaveRoomForSpillingEpilog)
       ++n;
    }
    EXPECT_EQ(n, 125u);
+   EXPECT_EQ(uniform_copies(ctx), 0u);
+}
+
+TEST_F(AGX3UniformComparands, FragmentConstantsLeaveRoomForSpillingEpilogAGX3C)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   key.dev.chip = AGX_CHIP_G17C;
+   agx_context *ctx = b->shader;
+   ctx->out->push_count = 496;
+   agx_index r = agx_temp(ctx, AGX_SIZE_32);
+
+   for (unsigned i = 0; i < 4; ++i)
+      r = agx_fadd(b, r, agx_mov_imm(b, 32, 0x3f800001u + i));
+   agx_unit_test(b, r);
+
+   agx_opt_promote_constants(ctx);
+   agx_opt_promote_m5_float_constants(ctx);
+   agx_lower_uniform_sources(ctx);
+   EXPECT_LE(ctx->out->push_count, 500u);
+   EXPECT_LE(ctx->out->rodata.base_uniform + ctx->out->rodata.size_16, 500u);
    EXPECT_EQ(uniform_copies(ctx), 0u);
 }
 
@@ -2006,7 +2027,7 @@ TEST_F(AGX3UniformComparands, M5WidenHalfFloatSelectChain)
          mode == 1 ? AGX_ISA_ENCODING_AGX3B : AGX_ISA_ENCODING_AGX3C;
       agx_builder *b = builder(enc, MESA_SHADER_COMPUTE);
       if (mode == 2)
-         key.dev.emit_agx3d = true;
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       if (mode == 3)
          b->shader->is_preamble = true;
       agx_index cnt = agx_temp(b->shader, AGX_SIZE_32);

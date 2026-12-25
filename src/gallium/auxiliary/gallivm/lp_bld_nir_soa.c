@@ -461,6 +461,58 @@ static LLVMValueRef first_active_invocation(struct lp_build_nir_soa_context *bld
    return LLVMBuildSelect(builder, any_active, first_active, lp_build_const_int32(gallivm, 0), "first_active_or_0");
 }
 
+/**
+ * Branch over the following code if no invocation is active.
+ *
+ * An address that is the same for all invocations is only known to be valid
+ * while one of them is active, and gallivm doesn't generally jump when
+ * exec_mask is 0 (see first_active_invocation()).  So a load that doesn't mask
+ * its invocations has to be skipped.
+ *
+ * Returns false, without a branch, if an invocation is known to be active.
+ */
+static bool
+begin_if_any_active(struct lp_build_nir_soa_context *bld,
+                    struct lp_build_if_state *ifthen)
+{
+   if (mask_vec_is_nz(bld))
+      return false;
+
+   struct gallivm_state *gallivm = bld->base.gallivm;
+   LLVMBuilderRef builder = gallivm->builder;
+
+   LLVMValueRef bitmask = LLVMBuildICmp(builder, LLVMIntNE, mask_vec_with_helpers(bld), bld->uint_bld.zero, "");
+   bitmask = LLVMBuildBitCast(builder, bitmask, LLVMIntTypeInContext(gallivm->context, bld->uint_bld.type.length), "");
+
+   lp_build_if(ifthen, gallivm, LLVMBuildICmp(builder, LLVMIntNE, bitmask, LLVMConstNull(LLVMTypeOf(bitmask)), "any_active"));
+   return true;
+}
+
+/**
+ * End the branch of begin_if_any_active().  The values that were loaded in it
+ * become 0 if it was skipped.
+ */
+static void
+end_if_any_active(struct lp_build_nir_soa_context *bld,
+                  struct lp_build_if_state *ifthen,
+                  LLVMValueRef values[NIR_MAX_VEC_COMPONENTS])
+{
+   LLVMBuilderRef builder = bld->base.gallivm->builder;
+   LLVMBasicBlockRef blocks[] = { LLVMGetInsertBlock(builder), ifthen->entry_block };
+
+   lp_build_endif(ifthen);
+
+   for (unsigned i = 0; i < NIR_MAX_VEC_COMPONENTS; i++) {
+      if (!values[i])
+         continue;
+
+      LLVMTypeRef type = LLVMTypeOf(values[i]);
+      LLVMValueRef incoming[] = { values[i], LLVMConstNull(type) };
+      values[i] = LLVMBuildPhi(builder, type, "");
+      LLVMAddIncoming(values[i], incoming, blocks, ARRAY_SIZE(blocks));
+   }
+}
+
 static LLVMValueRef
 lp_build_zero_bits(struct gallivm_state *gallivm, int bit_size, bool is_float)
 {
@@ -1417,6 +1469,10 @@ static void emit_load_mem(struct lp_build_nir_soa_context *bld,
       LLVMValueRef mem_ptr = mem_access_base_pointer(bld, load_bld, bit_size, payload, index,
                                                      NULL, in_bounds ? NULL : &ssbo_limit);
 
+      /* Nothing else checks the offset if there are no bounds. */
+      struct lp_build_if_state ifthen;
+      bool skip_inactive = !ssbo_limit && begin_if_any_active(bld, &ifthen);
+
       for (unsigned c = 0; c < nc; c++) {
          LLVMValueRef chan_offset = LLVMBuildAdd(builder, offset, lp_build_const_int32(gallivm, c), "");
 
@@ -1435,6 +1491,9 @@ static void emit_load_mem(struct lp_build_nir_soa_context *bld,
 
          outval[c] = scalar;
       }
+
+      if (skip_inactive)
+         end_if_any_active(bld, &ifthen, outval);
       return;
    }
 
@@ -1753,10 +1812,16 @@ static void emit_image_size(struct lp_build_nir_soa_context *bld,
    params->resources_type = bld->resources_type;
    params->resources_ptr = bld->resources_ptr;
 
+   /* The resource is the address of a descriptor. */
+   struct lp_build_if_state ifthen;
+   bool skip_inactive = params->resource && begin_if_any_active(bld, &ifthen);
+
    bld->image->emit_size_query(bld->image,
                                bld->base.gallivm,
                                params);
 
+   if (skip_inactive)
+      end_if_any_active(bld, &ifthen, params->sizes_out);
 }
 
 static void init_var_slots(struct lp_build_nir_soa_context *bld,
@@ -4157,6 +4222,10 @@ visit_load_ubo(struct lp_build_nir_soa_context *bld,
    struct lp_build_context *uint_bld = get_int_bld(bld, true, 32, lp_value_is_divergent(offset));
    struct lp_build_context *bld_broad = get_int_bld(bld, true, instr->def.bit_size, lp_value_is_divergent(offset));
 
+   /* A 64-bit index is the address of a descriptor.  Others are clamped. */
+   struct lp_build_if_state ifthen;
+   bool skip_inactive = nir_src_bit_size(instr->src[0]) == 64 && begin_if_any_active(bld, &ifthen);
+
    LLVMValueRef consts_ptr = lp_llvm_buffer_base(gallivm, bld->consts_ptr, index, LP_MAX_TGSI_CONST_BUFFERS);
    LLVMValueRef num_consts = in_bounds ? NULL : lp_llvm_buffer_num_elements(gallivm, bld->consts_ptr, index, LP_MAX_TGSI_CONST_BUFFERS);
 
@@ -4220,6 +4289,9 @@ visit_load_ubo(struct lp_build_nir_soa_context *bld,
          result[c] = build_gather(bld, bld_broad, bld_broad->elem_type, consts_ptr, this_offset, overflow_mask, NULL);
       }
    }
+
+   if (skip_inactive)
+      end_if_any_active(bld, &ifthen, result);
 }
 
 static void
@@ -4748,10 +4820,16 @@ visit_load_global(struct lp_build_nir_soa_context *bld,
    if (!lp_value_is_divergent(addr)) {
       addr = global_addr_to_ptr(gallivm, addr, instr->def.bit_size);
 
+      struct lp_build_if_state ifthen;
+      bool skip_inactive = begin_if_any_active(bld, &ifthen);
+
       for (unsigned c = 0; c < instr->def.num_components; c++) {
          result[c] = lp_build_pointer_get2(builder, res_bld->elem_type,
                                            addr, lp_build_const_int32(gallivm, c));
       }
+
+      if (skip_inactive)
+         end_if_any_active(bld, &ifthen, result);
       return;
    }
 

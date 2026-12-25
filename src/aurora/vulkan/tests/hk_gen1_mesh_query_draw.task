@@ -1,0 +1,15 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 1) in;
+#ifdef PAYLOAD
+struct Payload { vec4 unused; float shade[4]; };
+taskPayloadSharedEXT Payload payload;
+#endif
+void main() {
+#ifdef PAYLOAD
+   payload.unused = vec4(0);
+   for (uint i = 0u; i < 4u; ++i)
+      payload.shade[i] = 0.5 + 0.125 * float(i);
+#endif
+   EmitMeshTasksEXT(1, 1, 1);
+}

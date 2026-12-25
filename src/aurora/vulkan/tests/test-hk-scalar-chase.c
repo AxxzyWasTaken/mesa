@@ -368,8 +368,10 @@ test_local_read_input_attachment_intrinsics(void)
 
       struct hk_local_read_info info = {0};
       bool has_any = false;
-      CHECK(hk_nir_scan_input_attachments(b.shader, &info, &has_any));
+      uint8_t ia_mask = 0;
+      CHECK(hk_nir_scan_input_attachments(b.shader, &info, &has_any, &ia_mask));
       CHECK(has_any);
+      CHECK(ia_mask == BITFIELD_BIT(1));
       CHECK(info.ia_mask == BITFIELD_BIT(1));
       CHECK(info.binding_count == 1);
       CHECK(info.bindings[0].ia_idx == 1);
@@ -426,8 +428,10 @@ test_local_read_input_attachment_intrinsics(void)
 
       struct hk_local_read_info info = {0};
       bool has_any = false;
-      CHECK(hk_nir_scan_input_attachments(b.shader, &info, &has_any));
+      uint8_t ia_mask = 0;
+      CHECK(hk_nir_scan_input_attachments(b.shader, &info, &has_any, &ia_mask));
       CHECK(has_any);
+      CHECK(ia_mask == BITFIELD_BIT(3));
       CHECK(info.ia_mask == BITFIELD_BIT(3));
       CHECK(info.binding_count == 1);
       CHECK(info.bindings[0].ia_idx == 3);
@@ -468,8 +472,88 @@ test_local_read_input_attachment_intrinsics(void)
 
       struct hk_local_read_info info = {0};
       bool has_any = false;
-      CHECK(!hk_nir_scan_input_attachments(b.shader, &info, &has_any));
+      uint8_t ia_mask = 0xff;
+      CHECK(!hk_nir_scan_input_attachments(b.shader, &info, &has_any, &ia_mask));
       CHECK(has_any);
+      CHECK(ia_mask == 0);
+      CHECK(info.ia_mask == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* Non-zero offset rejects tile-memory local_read, but the read input
+    * attachment index mask is still known and preserved. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "ia-nonzero-offset");
+      const struct glsl_type *subpass_t =
+         glsl_image_type(GLSL_SAMPLER_DIM_SUBPASS, false, GLSL_TYPE_FLOAT);
+      nir_variable *var =
+         nir_variable_create(b.shader, nir_var_image, subpass_t, "ia_off");
+      var->data.index = 1;
+      var->data.descriptor_set = 0;
+      var->data.binding = 2;
+
+      nir_deref_instr *deref = nir_build_deref_var(&b, var);
+      nir_def *val = nir_image_deref_input_attachment_load(
+         &b, 4, 32, &deref->def, nir_imm_ivec2(&b, 1, 0), nir_imm_int(&b, 0),
+         nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_SUBPASS,
+         .dest_type = nir_type_float32, .base = 1, .range = 1);
+      nir_store_output(&b, val, nir_imm_int(&b, 0), .write_mask = 0xf,
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+      nir_validate_shader(b.shader, "ia-nonzero-offset setup");
+
+      struct hk_local_read_info info = {0};
+      bool has_any = false;
+      uint8_t ia_mask = 0;
+      CHECK(!hk_nir_scan_input_attachments(b.shader, &info, &has_any, &ia_mask));
+      CHECK(has_any);
+      CHECK(ia_mask == BITFIELD_BIT(1));
+      CHECK(info.ia_mask == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* A dynamic or out-of-range (>= HK_MAX_RTS) input attachment index mixed
+    * with a known index must conservatively clear ia_mask to 0. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "ia-unknown-mask");
+      const struct glsl_type *subpass_t =
+         glsl_image_type(GLSL_SAMPLER_DIM_SUBPASS, false, GLSL_TYPE_FLOAT);
+      nir_variable *v0 =
+         nir_variable_create(b.shader, nir_var_image, subpass_t, "ia0");
+      v0->data.index = 1;
+      v0->data.descriptor_set = 0;
+      v0->data.binding = 0;
+      nir_variable *v1 =
+         nir_variable_create(b.shader, nir_var_image, subpass_t, "ia1");
+      v1->data.index = mode == 0 ? 2 : HK_MAX_RTS;
+      v1->data.descriptor_set = 0;
+      v1->data.binding = 1;
+
+      nir_deref_instr *d0 = nir_build_deref_var(&b, v0);
+      nir_def *val0 = nir_image_deref_input_attachment_load(
+         &b, 4, 32, &d0->def, nir_imm_ivec2(&b, 0, 0), nir_imm_int(&b, 0),
+         nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_SUBPASS,
+         .dest_type = nir_type_float32, .base = 1, .range = 1);
+      nir_deref_instr *d1 = nir_build_deref_var(&b, v1);
+      nir_def *idx1 = mode == 0 ? nir_f2u32(&b, nir_channel(&b, val0, 0))
+                                : nir_imm_int(&b, 0);
+      nir_def *val1 = nir_image_deref_input_attachment_load(
+         &b, 4, 32, &d1->def, nir_imm_ivec2(&b, 0, 0), nir_imm_int(&b, 0),
+         idx1, .image_dim = GLSL_SAMPLER_DIM_SUBPASS,
+         .dest_type = nir_type_float32,
+         .base = mode == 0 ? 2 : HK_MAX_RTS, .range = 1);
+      nir_store_output(&b, nir_fadd(&b, val0, val1), nir_imm_int(&b, 0),
+                       .write_mask = 0xf,
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+      nir_validate_shader(b.shader, "ia-unknown-mask setup");
+
+      struct hk_local_read_info info = {0};
+      bool has_any = false;
+      uint8_t ia_mask = 0xff;
+      CHECK(!hk_nir_scan_input_attachments(b.shader, &info, &has_any, &ia_mask));
+      CHECK(has_any);
+      CHECK(ia_mask == 0);
       CHECK(info.ia_mask == 0);
       ralloc_free(b.shader);
    }

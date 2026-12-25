@@ -922,9 +922,148 @@ agx_g17p_stencil_plane_blit_shape(const struct pipe_blit_info *info)
    const struct util_format_description *dst =
       util_format_description(info->dst.format);
 
+   /* glCopyImageSubData() asks for depth and stencil even if the images only
+    * have stencil. As in u_blitter, depth only counts if the destination has it.
+    */
    return util_format_has_stencil(src) && util_format_has_stencil(dst) &&
-          (!(info->mask & PIPE_MASK_Z) ||
-           (util_format_has_depth(src) && util_format_has_depth(dst)));
+          (!(info->mask & PIPE_MASK_Z) || !util_format_has_depth(dst) ||
+           util_format_has_depth(src));
+}
+
+/* AGX2 can average a 4x colour tile while storing it: the end-of-tile program
+ * writes the tile through a single-sample PBE (Borealis does the same, see
+ * hk_agx2_color_resolve_mask()). That program then does not store the samples,
+ * but GL keeps them valid after glBlitFramebuffer() until the application
+ * discards them. So agx_blit() only records a resolve of this shape, and the
+ * next call decides:
+ *
+ *  - invalidate_resource() of the source gives up the samples, so the batch
+ *    that drew them resolves at the end of the tile
+ *    (agx_late_resolve_invalidate()).
+ *  - anything that could observe the difference first runs the recorded blit
+ *    as if it had never been deferred (agx_finish_late_resolve()).
+ *
+ * The recorded blit is thus only ever reordered with state setting, buffer
+ * maps and invalidation of unrelated resources. If the source batch is flushed
+ * in the meantime it stores its samples as usual and the blit reads them.
+ *
+ * Returns the open batch that can resolve @info at the end of the tile.
+ */
+static struct agx_batch *
+agx_late_resolve_batch(struct agx_context *ctx,
+                       const struct pipe_blit_info *info)
+{
+   const enum agx_chip chip = agx_device(ctx->base.screen)->chip;
+   if (!agx_chip_is_agx2(chip) || !agx_chip_is_agx2_isa(chip) ||
+       !agx_g17p_direct_resolve_blit_shape(info, true))
+      return NULL;
+
+   struct agx_resource *src = agx_resource(info->src.resource);
+   struct agx_resource *dst = agx_resource(info->dst.resource);
+   const enum pipe_format format = info->src.format;
+
+   /* The same formats Borealis resolves this way */
+   if ((format != PIPE_FORMAT_R8G8B8A8_UNORM &&
+        format != PIPE_FORMAT_R16G16B16A16_FLOAT) ||
+       info->window_rectangle_include || info->dst_sample ||
+       util_res_sample_count(&src->base.b) != 4 ||
+       src->base.b.array_size != 1 || src->base.b.depth0 != 1 ||
+       src->base.b.last_level != 0 || dst->base.b.target != PIPE_TEXTURE_2D ||
+       !src->bo || !dst->bo || src->bo == dst->bo ||
+       agx_resource_is_shared(src) || agx_resource_is_shared(dst) ||
+       (dst->layout.tiling != AIL_TILING_GPU &&
+        dst->layout.tiling != AIL_TILING_TWIDDLED) ||
+       !ail_is_view_compatible(&dst->layout, format))
+      return NULL;
+
+   struct agx_batch *batch = agx_writer_get(ctx, src->bo->handle);
+   if (!batch || !agx_batch_is_active(batch) || !batch->initialized ||
+       agx_batch_is_compute(batch) || ctx->zs_merge)
+      return NULL;
+
+   const struct pipe_framebuffer_state *key = &batch->key;
+   const struct pipe_surface *surf = &key->cbufs[0];
+   const struct agx_tilebuffer_layout *tib = &batch->tilebuffer_layout;
+   const bool defined =
+      batch->rt0_covered ||
+      ((batch->load | batch->clear | batch->elided_load_mask) &
+       PIPE_CLEAR_COLOR0);
+
+   /* The batch must have drawn exactly this image, with every pixel defined
+    * and stored, and must not use the destination itself. */
+   if (key->nr_cbufs != 1 || surf->texture != &src->base.b ||
+       surf->format != format || surf->level || surf->first_layer ||
+       surf->last_layer || key->width != src->base.b.width0 ||
+       key->height != src->base.b.height0 || key->resolve || key->viewmask ||
+       key->pls_enabled || tib->nr_samples != 4 || tib->layered ||
+       agx_tilebuffer_spills(tib) || !batch->draws || batch->draws_refused ||
+       batch->native_rejected || batch->feedback ||
+       !(batch->resolve & PIPE_CLEAR_COLOR0) || !defined ||
+       agx_batch_uses_bo(batch, dst->bo))
+      return NULL;
+
+   return batch;
+}
+
+static bool
+agx_defer_resolve(struct agx_context *ctx, const struct pipe_blit_info *info)
+{
+   if (!agx_late_resolve_batch(ctx, info))
+      return false;
+
+   struct pipe_blit_info *late = &ctx->late_resolve;
+   assert(!late->src.resource && !late->dst.resource);
+
+   *late = *info;
+   late->render_condition_enable = false;
+   late->src.resource = late->dst.resource = NULL;
+   pipe_resource_reference(&late->src.resource, info->src.resource);
+   pipe_resource_reference(&late->dst.resource, info->dst.resource);
+   return true;
+}
+
+void
+agx_run_late_resolve(struct agx_context *ctx)
+{
+   /* Take the blit first: running it calls back into the entry points */
+   struct pipe_blit_info info = ctx->late_resolve;
+   memset(&ctx->late_resolve, 0, sizeof(ctx->late_resolve));
+
+   agx_blit_render(&ctx->base, &info);
+
+   pipe_resource_reference(&info.src.resource, NULL);
+   pipe_resource_reference(&info.dst.resource, NULL);
+}
+
+/* Called before @resource is invalidated */
+void
+agx_late_resolve_invalidate(struct agx_context *ctx,
+                            struct pipe_resource *resource)
+{
+   struct pipe_blit_info *late = &ctx->late_resolve;
+   if (likely(!late->src.resource) ||
+       (resource != late->src.resource && resource != late->dst.resource))
+      return;
+
+   struct agx_batch *batch =
+      resource == late->src.resource ? agx_late_resolve_batch(ctx, late) : NULL;
+   if (!batch) {
+      agx_run_late_resolve(ctx);
+      return;
+   }
+
+   /* The batch now writes the destination, so the usual hazard tracking orders
+    * every later access after it. Detach it: a draw to the same framebuffer
+    * starts a new batch, because key.resolve no longer matches. */
+   agx_batch_writes(batch, agx_resource(late->dst.resource), 0);
+   assert(agx_batch_is_active(batch));
+   batch->key.resolve = late->dst.resource; /* takes over the reference */
+   batch->agx2_late_resolve = true;
+   if (ctx->batch == batch)
+      ctx->batch = NULL;
+
+   pipe_resource_reference(&late->src.resource, NULL);
+   memset(late, 0, sizeof(*late));
 }
 
 void
@@ -936,6 +1075,7 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       return;
 
    struct agx_context *ctx = agx_context(pipe);
+   agx_finish_late_resolve(ctx);
 
    /* G17P does not have a grounded fragment ABI for exporting stencil. That
     * is not a hardware-resource limitation: standalone stencil is native S8,
@@ -962,7 +1102,7 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
          util_format_description(info->dst.format));
       if ((!src_has_depth || src->separate_stencil) &&
           (!dst_has_depth || dst->separate_stencil)) {
-         if (info->mask & PIPE_MASK_Z) {
+         if ((info->mask & PIPE_MASK_Z) && dst_has_depth) {
             struct pipe_blit_info depth = *info;
             depth.src.format = src->layout.format;
             depth.dst.format = dst->layout.format;
@@ -1050,6 +1190,9 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
                                    info->dst.level, 0, 0))
       return;
 
+   if (agx_defer_resolve(ctx, info))
+      return;
+
    agx_blit_render(pipe, info);
 }
 
@@ -1092,7 +1235,6 @@ agx_blit_elide_reload(struct agx_context *ctx,
 
    if (info->scissor_enable || info->alpha_blend ||
        info->num_window_rectangles || info->window_rectangle_include ||
-       (info->render_condition_enable && ctx->cond_query) ||
        info->sample0_only || info->dst_sample || info->swizzle_enable ||
        dst->nr_samples > 1 || info->src.resource->nr_samples > 1 ||
        agx_blit_aliases_bo(info))
@@ -1187,6 +1329,7 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
       return;
 
    struct agx_context *ctx = agx_context(pipe);
+   agx_finish_late_resolve(ctx);
 
    if (info->src.box.width == 0 || info->src.box.height == 0 ||
        info->src.box.depth == 0 || info->dst.box.width == 0 ||
@@ -1196,8 +1339,9 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
    /* Legalize compression /before/ calling into u_blitter to avoid recursion.
     * u_blitter bans recursive usage.
     */
-   agx_legalize_compression(ctx, agx_resource(info->dst.resource),
-                            info->dst.format);
+   agx_legalize_render_compression(ctx, agx_resource(info->dst.resource),
+                                   info->dst.format, info->dst.level,
+                                   info->dst.box.z);
 
    agx_legalize_compression(ctx, agx_resource(info->src.resource),
                             info->src.format);
@@ -1353,11 +1497,8 @@ try_copy_via_blit(struct pipe_context *pctx, struct pipe_resource *dst,
    };
 
    /* snorm formats don't round trip, so don't use them for copies */
-   if (util_format_is_snorm(info.dst.format))
-      info.dst.format = util_format_snorm_to_sint(info.dst.format);
-
-   if (util_format_is_snorm(info.src.format))
-      info.src.format = util_format_snorm_to_sint(info.src.format);
+   info.dst.format = agx_snorm_copy_format(info.dst.format);
+   info.src.format = agx_snorm_copy_format(info.src.format);
 
    if (util_blitter_is_blit_supported(ctx->blitter, &info) &&
        info.dst.format == info.src.format) {
@@ -1439,12 +1580,16 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
    if (!pctx || !pctx->screen || !dst || !src || !src_box)
       return;
 
-   if (agx_chip_g17_m5(agx_device(pctx->screen)->chip)) {
-      /* Copy through transfer maps, which synchronize with the GPU: G17G
-       * has no precompiled copy kernels (agx_launch_precomp refuses the
-       * batch), and a copy blit's render target is mostly outside the
-       * native PBE profile (mip levels, layers, most formats), so its batch
-       * would be dropped while the blit reported success. */
+   agx_finish_late_resolve(agx_context(pctx));
+
+   if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
+       util_res_sample_count(src) <= 1) {
+      /* M5 copies buffers and single-sample images through transfer maps,
+       * which synchronize with the GPU. The kernels that copy buffers on the
+       * other chips are refused there (agx_launch_precomp). Maps cannot copy a
+       * multisampled image: its map is a resolved image with one sample per
+       * pixel, so all samples of a pixel would come out equal. The blit below
+       * copies each sample. */
       util_resource_copy_region(pctx, dst, dst_level, dstx, dsty, dstz, src,
                                 src_level, src_box);
       return;
@@ -2092,28 +2237,6 @@ agx_g17p_block_mip_compute_shader(struct pipe_context *pctx)
       util_format_get_blocksize(PIPE_FORMAT_R8G8B8A8_UNORM);
 
    return pipe_shader_from_nir(pctx, b->shader);
-}
-
-/* Private 2D UNORM8x4 mip chains that the compute path below generates. Like
- * Borealis on images that are not attachments, keep chains whose top level
- * is below the size where a compressed level pays for its render-pass upload
- * plain (hk_mip_level_through_pbe()); GL cannot tell which textures will be
- * rendered to. */
-bool
-agx_g17p_compressed_mip_chain_allowed(const struct agx_device *dev,
-                                      const struct pipe_resource *templ)
-{
-   if (!dev || !templ)
-      return false;
-
-   return agx_chip_gen9_color_compression(dev->chip) &&
-          templ->target == PIPE_TEXTURE_2D && templ->depth0 == 1 &&
-          templ->array_size <= 1 && templ->nr_samples <= 1 &&
-          templ->last_level > 0 &&
-          agx_agx3_mipmap_format_supported(templ->format) &&
-          templ->width0 <= UINT16_MAX + 1u &&
-          templ->height0 <= UINT16_MAX + 1u &&
-          hk_mip_level_through_pbe(dev->chip, templ->width0, templ->height0);
 }
 
 struct agx_g17p_mip_level_plan {
@@ -2871,6 +2994,8 @@ agx_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *prsc,
        first_layer > last_layer ||
        (prsc->target != PIPE_TEXTURE_3D && last_layer >= prsc->array_size))
       return false;
+
+   agx_finish_late_resolve(agx_context(pctx));
 
    const enum agx_chip chip = agx_device(pctx->screen)->chip;
    if (agx_generate_mipmap_sampled(pctx, agx_resource(prsc), format, base_level,
@@ -3677,6 +3802,8 @@ agx_image_copy_buffer(struct pipe_context *pctx, struct pipe_resource *dst,
    if (!pctx || !dst || !src || !box || box->x < 0 || box->y < 0 || box->z < 0 ||
        box->width <= 0 || box->height <= 0 || box->depth <= 0)
       return;
+
+   agx_finish_late_resolve(agx_context(pctx));
 
    if ((dst->target == PIPE_BUFFER) == (src->target == PIPE_BUFFER))
       return;

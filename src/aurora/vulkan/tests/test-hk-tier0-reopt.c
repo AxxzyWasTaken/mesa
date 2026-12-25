@@ -2,7 +2,7 @@
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * Host tests for cross-chip HK_TIER0_REOPT eligibility and fast_compile
+ * Host tests for cross-chip Tier 0 eligibility and fast_compile
  * backend compilation across AGX2 (G13/G14), AGX3B (G15/G16/G17P), AGX3C
  * (M5), and AGX3D (G18G).
  */
@@ -46,7 +46,6 @@ test_tier0_reopt_policy(void)
       "Fossilize-Replay",
    };
 
-   unsetenv("HK_TIER0_REOPT");
    CHECK(hk_device_tier0_reopt_requested(&game, "game.exe"));
    CHECK(hk_device_tier0_reopt_requested(&unnamed, NULL));
    CHECK(hk_device_tier0_reopt_requested(&game, "fossilize-replay-helper"));
@@ -58,14 +57,6 @@ test_tier0_reopt_policy(void)
       CHECK(!hk_device_tier0_reopt_requested(&app, NULL));
       CHECK(!hk_device_tier0_reopt_requested(&engine, "wrapper"));
    }
-
-   setenv("HK_TIER0_REOPT", "1", 1);
-   CHECK(hk_device_tier0_reopt_requested(&game, "fossilize_replay"));
-   CHECK(hk_device_tier0_reopt_requested(&game, "game.exe"));
-   setenv("HK_TIER0_REOPT", "0", 1);
-   CHECK(!hk_device_tier0_reopt_requested(&game, "fossilize_replay"));
-   CHECK(!hk_device_tier0_reopt_requested(&game, "game.exe"));
-   unsetenv("HK_TIER0_REOPT");
 }
 
 static void
@@ -233,6 +224,21 @@ test_reopt_budget_reservation(void)
 }
 
 static void
+test_reopt_byte_limit(void)
+{
+   const uint64_t MiB = 1024 * 1024, GiB = 1024 * MiB;
+
+   /* Unknown or small memory keeps the least, large memory stays well below
+    * the 256 MiB of jobs at which util_queue makes the caller wait. */
+   CHECK(hk_reopt_max_pending_bytes(0) == 32 * MiB);
+   CHECK(hk_reopt_max_pending_bytes(2 * GiB) == 32 * MiB);
+   CHECK(hk_reopt_max_pending_bytes(8 * GiB) == 64 * MiB);
+   CHECK(hk_reopt_max_pending_bytes(16 * GiB) == 128 * MiB);
+   CHECK(hk_reopt_max_pending_bytes(24 * GiB) == 192 * MiB);
+   CHECK(hk_reopt_max_pending_bytes(512 * GiB) == 192 * MiB);
+}
+
+static void
 test_reopt_nested_nir_options_roundtrip(void)
 {
    nir_shader_compiler_options custom_opts = agx_nir_options;
@@ -267,6 +273,7 @@ main(void)
    test_fast_compile_cross_chip();
    test_texture_loop();
    test_reopt_budget_reservation();
+   test_reopt_byte_limit();
    test_reopt_nested_nir_options_roundtrip();
    glsl_type_singleton_decref();
    puts("PASS hk_tier0_reopt");

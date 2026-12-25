@@ -7,6 +7,8 @@
 
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/compiler/agx_nir.h"
+#include "aurora/compiler/agx_nir_agx3c_mesh.h"
+#include "aurora/lib/agx_uvs.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/os_time.h"
@@ -964,8 +966,8 @@ test_full_ops_and_compile(const nir_shader *lib, const struct target_spec *t,
 
 /* Verify that hk_nir_outline_softfloat64() actually wrapped the region in
  * its dont_unroll state-machine loop dispatched via subgroup-minimum PC. */
-static bool
-has_outlined_sm_loop(nir_shader *nir)
+static nir_loop *
+find_outlined_sm_loop(nir_shader *nir)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    nir_foreach_block(block, impl) {
@@ -979,12 +981,18 @@ has_outlined_sm_loop(nir_shader *nir)
             for (const nir_cf_node *n = &block->cf_node; n; n = n->parent) {
                if (n->type == nir_cf_node_loop &&
                    nir_cf_node_as_loop(n)->control == nir_loop_control_dont_unroll)
-                  return true;
+                  return nir_cf_node_as_loop(n);
             }
          }
       }
    }
-   return false;
+   return NULL;
+}
+
+static bool
+has_outlined_sm_loop(nir_shader *nir)
+{
+   return find_outlined_sm_loop(nir) != NULL;
 }
 
 static nir_def *
@@ -1386,7 +1394,7 @@ test_outline_fragment_barycentric_handles(const nir_shader *lib,
       }
       CHECK(interp_ops == 4);
 
-      agx_nir_lower_interpolation(b.shader, false, t->enc != AGX_ISA_ENCODING_AGX2);
+      agx_nir_lower_interpolation(b.shader, false);
       nir_validate_shader(b.shader, "fp64_outline_barycentric_post_interp");
 
       struct agx_shader_key key = {0};
@@ -1440,6 +1448,635 @@ test_outline_midstate_deref(const nir_shader *lib)
    ralloc_free(b.shader);
 }
 
+/* Whether the shader's only @op is at the top level of main. The outliner moves
+ * the whole body into its state-machine loop. */
+static bool
+intrinsic_at_top_level(nir_function_impl *impl, nir_intrinsic_op op)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == op)
+            return block->cf_node.parent->type == nir_cf_node_function;
+      }
+   }
+   CHECK(!"intrinsic not found");
+   return false;
+}
+
+/* Barriers inside control flow that wait for the whole workgroup. Lanes that
+ * pad a small workgroup never reach them. */
+static unsigned
+count_nested_workgroup_waits(nir_function_impl *impl)
+{
+   unsigned n = 0;
+   nir_foreach_block(block, impl) {
+      if (block->cf_node.parent->type == nir_cf_node_function)
+         continue;
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_barrier &&
+             nir_intrinsic_execution_scope(nir_instr_as_intrinsic(instr)) >=
+                SCOPE_WORKGROUP)
+            n++;
+      }
+   }
+   return n;
+}
+
+/* Every chip that a driver runs on. */
+#define foreach_driven_chip(chip)                                              \
+   for (enum agx_chip chip = 0; chip < AGX_CHIP_UNKNOWN; ++chip)               \
+      if (agx_chip_info(chip)->path != AGX_CHIP_PATH_NONE)
+
+static void
+compile_for_chip(nir_shader *nir, enum agx_chip chip)
+{
+   struct agx_shader_key key = {0};
+   agx_device_key_set_target(&key.dev, chip);
+   const struct target_spec t = {
+      agx_chip_info(chip)->name, chip, key.dev.encoding
+   };
+   preprocess_for_target(nir, &t);
+
+   struct agx_shader_part out = {0};
+   if (!agx_compile_shader_nir(nir, &key, &out)) {
+      fprintf(stderr, "%s does not compile for %s\n", nir->info.name, t.name);
+      abort();
+   }
+   CHECK(out.info.binary_size > 0);
+   free(out.binary);
+}
+
+/* The M5 mesh lowering reads the shape of the API body, so a mesh shader with
+ * enough FP64 math to outline must still lower. */
+
+/* An empty point mesh, which is what dEQP-VK.subgroups.*.mesh.*double* draws. */
+static void
+test_outline_m5_empty_mesh(const nir_shader *lib)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_MESH, &agx_nir_options, "outline_m5_empty_mesh");
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.mesh.primitive_type = MESA_PRIM_POINTS;
+   b.shader->info.mesh.max_vertices_out = 1;
+   b.shader->info.mesh.max_primitives_out = 1;
+   b.shader->info.io_lowered = true;
+
+   nir_def *base = nir_imm_int64(&b, 0x2000000);
+   nir_def *x = nir_load_global(&b, 1, 64, base);
+   for (unsigned i = 1; i < 7; ++i)
+      x = nir_fadd(&b, x, nir_load_global(&b, 1, 64, nir_iadd_imm(&b, base, 8 * i)));
+   nir_store_global(&b, x, nir_iadd_imm(&b, base, 64), .write_mask = 1);
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 0),
+                                      nir_imm_int(&b, 0), nir_undef(&b, 1, 32));
+
+   CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
+   CHECK(!intrinsic_at_top_level(
+      b.impl, nir_intrinsic_set_vertex_and_primitive_count));
+   CHECK(agx_nir_m5_canonicalize_empty_mesh(b.shader));
+   CHECK(agx_nir_lower_m5_mesh_triangle_probe(b.shader));
+   nir_validate_shader(b.shader, "outline_m5_empty_mesh lowered");
+   ralloc_free(b.shader);
+}
+
+static void
+store_m5_test_triangle(nir_builder *b, nir_def *lane, nir_def *depth)
+{
+   nir_def *pos = nir_vec4(b, nir_u2f32(b, lane), nir_imm_float(b, 1), depth,
+                           nir_imm_float(b, 1));
+   nir_store_per_vertex_output(b, pos, lane, nir_imm_int(b, 0),
+      .write_mask = 0xf, .src_type = nir_type_float32,
+      .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1});
+   nir_store_per_primitive_output(b, nir_imm_ivec3(b, 0, 1, 2),
+      nir_imm_int(b, 0), nir_imm_int(b, 0), .write_mask = 0x7,
+      .src_type = nir_type_uint32,
+      .io_semantics = {.location = VARYING_SLOT_PRIMITIVE_INDICES, .num_slots = 1});
+}
+
+/* A triangle written on both sides of a top-level barrier. The outliner moves
+ * the barrier into its loop whatever the workgroup size. Both mesh lowerings
+ * pad a workgroup smaller than its vertex count, at most 32, with lanes that
+ * skip the loop, so there the barrier must not wait for them. */
+static void
+test_outline_mesh_barrier(const nir_shader *lib, unsigned threads,
+                          unsigned vertices)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_MESH, &agx_nir_options, "outline_mesh_barrier %u/%u", threads,
+      vertices);
+   b.shader->info.workgroup_size[0] = threads;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.mesh.primitive_type = MESA_PRIM_TRIANGLES;
+   b.shader->info.mesh.max_vertices_out = vertices;
+   b.shader->info.mesh.max_primitives_out = 1;
+   b.shader->info.outputs_written = VARYING_BIT_POS | VARYING_BIT_PRIMITIVE_INDICES;
+   b.shader->info.per_primitive_outputs = VARYING_BIT_PRIMITIVE_INDICES;
+   b.shader->info.io_lowered = true;
+
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *vertex = nir_umod_imm(&b, lane, 3);
+   nir_def *base = nir_imm_int64(&b, 0x2000000);
+   nir_set_vertex_and_primitive_count(&b, nir_imm_int(&b, 3),
+                                      nir_imm_int(&b, 1), nir_undef(&b, 1, 32));
+   nir_def *x = nir_load_global(&b, 1, 64, base);
+   for (unsigned i = 1; i < 7; ++i) {
+      x = nir_fadd(&b, x, nir_load_global(&b, 1, 64, nir_iadd_imm(&b, base, 8 * i)));
+      if (i == 3) {
+         store_m5_test_triangle(&b, vertex, nir_f2f32(&b, x));
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+      }
+   }
+   store_m5_test_triangle(&b, vertex, nir_f2f32(&b, x));
+
+   CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
+   CHECK(has_outlined_sm_loop(b.shader));
+   CHECK(count_nested_workgroup_waits(b.impl) == 1);
+
+   foreach_driven_chip(chip) {
+      const bool m5 = agx_chip_info(chip)->path == AGX_CHIP_PATH_HAL300;
+      if (!m5 && !agx_chip_gen1_mesh(chip))
+         continue;
+
+      nir_shader *nir = nir_shader_clone(NULL, b.shader);
+      if (m5) {
+         CHECK(agx_nir_lower_m5_mesh_triangle_probe(nir));
+      } else {
+         struct agx_m5_mesh_varyings varyings;
+         CHECK(agx_gen1_mesh_gather_varyings(nir, &varyings, 0));
+         CHECK(agx_nir_lower_gen1_mesh(nir, &varyings));
+      }
+      CHECK(count_nested_workgroup_waits(nir_shader_get_entrypoint(nir)) ==
+            (threads < vertices ? 0 : 1));
+      nir_validate_shader(nir, "outline_mesh_barrier lowered");
+      compile_for_chip(nir, chip);
+      ralloc_free(nir);
+   }
+   ralloc_free(b.shader);
+}
+
+/* Turn a task into a compute kernel, as chips without a native task stage run
+ * it (hk_g17p_lower_task_kernel()). */
+static bool
+lower_task_to_kernel(nir_builder *b, nir_intrinsic_instr *intr,
+                     UNUSED void *data)
+{
+   const uint64_t entry = 0x3000000;
+   b->cursor = nir_before_instr(&intr->instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_barrier:
+      nir_intrinsic_set_memory_modes(intr, nir_var_mem_global);
+      return true;
+   case nir_intrinsic_store_task_payload:
+      nir_store_global(b, intr->src[0].ssa,
+                       nir_iadd_imm(b, nir_u2u64(b, intr->src[1].ssa), entry),
+                       .write_mask = 1, .align_mul = 4);
+      break;
+   case nir_intrinsic_launch_mesh_workgroups:
+      nir_store_global(b, intr->src[0].ssa, nir_imm_int64(b, entry + 16),
+                       .write_mask = 0x7, .align_mul = 16);
+      break;
+   default:
+      return false;
+   }
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+/* A task that writes its payload on both sides of a top-level barrier. The
+ * outliner moves the barrier into its loop whatever the workgroup size. The M5
+ * object lowering pads a workgroup smaller than three lanes with lanes that
+ * skip the loop, so there the barrier must not wait for them. */
+static void
+test_outline_task_barrier(const nir_shader *lib, unsigned threads)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_TASK, &agx_nir_options, "outline_task_barrier %u", threads);
+   b.shader->info.workgroup_size[0] = threads;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.task_payload_size = 16;
+   b.shader->info.io_lowered = true;
+
+   nir_def *base = nir_imm_int64(&b, 0x2000000);
+   nir_def *x = nir_load_global(&b, 1, 64, base);
+   for (unsigned i = 1; i < 7; ++i) {
+      x = nir_fadd(&b, x, nir_load_global(&b, 1, 64, nir_iadd_imm(&b, base, 8 * i)));
+      if (i == 3) {
+         nir_store_task_payload(&b, nir_f2f32(&b, x), nir_imm_int(&b, 0),
+                                .base = 0, .write_mask = 1, .align_mul = 4);
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_task_payload);
+      }
+   }
+   nir_store_task_payload(&b, nir_f2f32(&b, x), nir_imm_int(&b, 4),
+                          .base = 0, .write_mask = 1, .align_mul = 4);
+   nir_launch_mesh_workgroups(&b, nir_imm_ivec3(&b, 1, 1, 1),
+                              .base = 0, .range = 16);
+
+   CHECK(hk_nir_lower_softfloat64_with_lib(b.shader, lib));
+   CHECK(has_outlined_sm_loop(b.shader));
+   CHECK(count_nested_workgroup_waits(b.impl) == 1);
+
+   foreach_driven_chip(chip) {
+      nir_shader *nir = nir_shader_clone(NULL, b.shader);
+      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+      if (agx_chip_info(chip)->path == AGX_CHIP_PATH_HAL300) {
+         CHECK(agx_nir_lower_m5_task(nir, 16384, false));
+         CHECK(count_nested_workgroup_waits(impl) == (threads < 3 ? 0 : 1));
+      } else {
+         nir_shader_intrinsics_pass(nir, lower_task_to_kernel,
+                                    nir_metadata_control_flow, NULL);
+         nir->info.stage = MESA_SHADER_COMPUTE;
+         memset(&nir->info.cs, 0, sizeof(nir->info.cs));
+      }
+      nir_validate_shader(nir, "outline_task_barrier lowered");
+      compile_for_chip(nir, chip);
+      ralloc_free(nir);
+   }
+   ralloc_free(b.shader);
+}
+
+static unsigned
+count_output_stores(nir_block *block)
+{
+   unsigned n = 0;
+   nir_foreach_instr(instr, block) {
+      n += instr->type == nir_instr_type_intrinsic &&
+           nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_store_output;
+   }
+   return n;
+}
+
+static bool
+drop_user_output(UNUSED nir_builder *b, nir_intrinsic_instr *intr,
+                 UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_store_output ||
+       nir_intrinsic_io_semantics(intr).location == VARYING_SLOT_POS)
+      return false;
+   nir_instr_remove(&intr->instr);
+   return true;
+}
+
+static bool
+lower_uvs_index_to_preamble(nir_builder *b, nir_intrinsic_instr *intr,
+                            UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_uvs_index_agx)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_load_preamble(b, 1, 16,
+      .base = 32 + nir_intrinsic_io_semantics(intr).location));
+   return true;
+}
+
+/* Each output value of build_vertex_outputs() depends on a preamble word of its
+ * own, its tag. A value that both sides of a branch compute has two. The four
+ * inputs of that branch have tags as well, and so has the word that the write
+ * mask of a store leaves out. */
+enum output_tag {
+   TAG_POS = 0,
+   TAG_WORD = 3,
+   TAG_THEN = 5,
+   TAG_ELSE = 6,
+   TAG_DOUBLE = 7,
+   TAG_INPUT = 15,
+   TAG_UNWRITTEN = 19,
+   TAG_COUNT = 20,
+};
+#define TAG_PREAMBLE_BASE 16
+#define NUM_USER_OUTPUTS 6
+
+static nir_def *
+add_tag(nir_builder *b, nir_def *value, unsigned tag)
+{
+   nir_def *word =
+      nir_load_preamble(b, 1, 32, .base = TAG_PREAMBLE_BASE + 2 * tag);
+   return nir_iadd(b, value, nir_u2u64(b, word));
+}
+
+static nir_def *
+load_tagged(nir_builder *b, nir_def *addr, unsigned bit_size, unsigned tag)
+{
+   return nir_load_global(b, 1, bit_size, add_tag(b, addr, tag),
+                          .align_mul = bit_size / 8);
+}
+
+/* The BITFIELD_BIT()s of the tags of a component, with the numbers of
+ * build_vertex_outputs(). The last one of the position is a constant. */
+static unsigned
+output_tags(unsigned slot, unsigned c)
+{
+   switch (slot) {
+   case VARYING_SLOT_POS:
+      return c < 3 ? BITFIELD_BIT(TAG_POS + c) : 0;
+   case VARYING_SLOT_VAR0:
+      return BITFIELD_BIT(TAG_WORD + c / 2);
+   case VARYING_SLOT_VAR1:
+      return BITFIELD_BIT(TAG_THEN) | BITFIELD_BIT(TAG_ELSE);
+   default:
+      return BITFIELD_BIT(TAG_DOUBLE + 2 * (slot - VARYING_SLOT_VAR2) + c / 2);
+   }
+}
+
+/* Store value as nir_lower_io() does, which splits a double at the store. Every
+ * second slot has the other two instructions that split one. */
+static nir_intrinsic_instr *
+store_vertex_output(nir_builder *b, unsigned slot, nir_def *value)
+{
+   const bool is_pos = slot == VARYING_SLOT_POS;
+   if (value->bit_size == 64 && (slot & 1)) {
+      const unsigned num_halves = 2 * value->num_components;
+      nir_def *halves[4];
+      for (unsigned c = 0; c < num_halves; ++c) {
+         nir_def *whole = nir_channel(b, value, c / 2);
+         halves[c] = c & 1 ? nir_unpack_64_2x32_split_y(b, whole)
+                           : nir_unpack_64_2x32_split_x(b, whole);
+      }
+      value = nir_vec(b, halves, num_halves);
+   } else {
+      value = nir_bitcast_vector(b, value, 32);
+   }
+   return nir_store_output(b, value,
+      nir_imm_int(b, is_pos ? 0 : slot - VARYING_SLOT_VAR0),
+      .write_mask = nir_component_mask(value->num_components),
+      .src_type = is_pos ? nir_type_float32 : nir_type_uint32,
+      .io_semantics = {.location = is_pos ? slot : VARYING_SLOT_VAR0,
+                       .num_slots = is_pos ? 1 : NUM_USER_OUTPUTS});
+}
+
+/* A shader that writes its position, two words that it loads before the 64-bit
+ * math, a double that both sides of a branch compute, and two dvec4. The math
+ * reads every double but the last one again. */
+static nir_shader *
+build_vertex_outputs(mesa_shader_stage stage, bool nested_store)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      stage, &agx_nir_options, "outline_vertex_outputs");
+   b.shader->info.io_lowered = true;
+   b.shader->info.outputs_written =
+      VARYING_BIT_POS | BITFIELD64_RANGE(VARYING_SLOT_VAR0, NUM_USER_OUTPUTS);
+
+   nir_def *vertex = nir_load_vertex_id(&b);
+   nir_def *addr = nir_iadd(&b, nir_load_preamble(&b, 1, 64, .base = 8),
+                            nir_u2u64(&b, nir_ishl_imm(&b, vertex, 6)));
+   nir_def *words[TAG_THEN];
+   for (unsigned tag = 0; tag < ARRAY_SIZE(words); ++tag)
+      words[tag] = load_tagged(&b, addr, 32, tag);
+   nir_def *unwritten = load_tagged(&b, addr, 32, TAG_UNWRITTEN);
+   nir_def *in = nir_load_global(&b, 1, 64, addr, .align_mul = 8);
+
+   b.fp_math_ctrl = nir_fp_exact;
+   nir_if *nif = nir_push_if(&b, nir_ieq_imm(&b, vertex, 1));
+   nir_def *lhs = load_tagged(&b, addr, 64, TAG_INPUT);
+   nir_def *rhs = load_tagged(&b, addr, 64, TAG_INPUT + 1);
+   nir_def *sum = add_tag(&b, nir_fadd(&b, lhs, rhs), TAG_THEN);
+   nir_push_else(&b, nif);
+   lhs = load_tagged(&b, addr, 64, TAG_INPUT + 2);
+   rhs = load_tagged(&b, addr, 64, TAG_INPUT + 3);
+   nir_def *product = add_tag(&b, nir_fmul(&b, lhs, rhs), TAG_ELSE);
+   nir_pop_if(&b, nif);
+   nir_def *branch = nir_if_phi(&b, sum, product);
+
+   nir_def *doubles[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(doubles); ++i) {
+      nir_def *prev = i ? doubles[i - 1] : branch;
+      doubles[i] = add_tag(&b, nir_fadd(&b, prev, nir_fmul(&b, prev, in)),
+                           TAG_DOUBLE + i);
+   }
+
+   store_vertex_output(&b, VARYING_SLOT_POS,
+      nir_vec4(&b, words[TAG_POS], words[TAG_POS + 1], words[TAG_POS + 2],
+               nir_imm_float(&b, 1.0f)));
+   nir_intrinsic_instr *store = store_vertex_output(&b, VARYING_SLOT_VAR0,
+      nir_vec3(&b, words[TAG_WORD], unwritten, words[TAG_WORD + 1]));
+   nir_intrinsic_set_write_mask(store, 0x5);
+   store_vertex_output(&b, VARYING_SLOT_VAR1, branch);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *pair = nir_vec(&b, &doubles[2 * i], 2);
+      nif = NULL;
+      if (nested_store && i == 3)
+         nif = nir_push_if(&b, nir_ieq_imm(&b, vertex, 0));
+      store_vertex_output(&b, VARYING_SLOT_VAR2 + i, pair);
+      if (nif)
+         nir_pop_if(&b, nif);
+   }
+   return b.shader;
+}
+
+/* The tags that src is made from, up to the next phi. */
+static bool
+gather_src_tags(nir_src *src, void *data)
+{
+   unsigned *tags = data;
+   nir_instr *instr = nir_def_instr(src->ssa);
+   if (instr->type == nir_instr_type_phi)
+      return true;
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_load_preamble) {
+         const int offset = nir_intrinsic_base(intr) - TAG_PREAMBLE_BASE;
+         if (offset >= 0)
+            *tags |= BITFIELD_BIT(offset / 2);
+      }
+   }
+   return nir_foreach_src(instr, gather_src_tags, tags);
+}
+
+static void
+gather_tags(nir_scalar s, unsigned *tags)
+{
+   s = nir_scalar_chase_movs(s);
+   nir_instr *instr = nir_def_instr(s.def);
+   if (instr->type != nir_instr_type_phi) {
+      nir_foreach_src(instr, gather_src_tags, tags);
+      return;
+   }
+   if (instr->pass_flags & BITFIELD_BIT(s.comp))
+      return;
+   instr->pass_flags |= BITFIELD_BIT(s.comp);
+   nir_foreach_phi_src(src, nir_instr_as_phi(instr))
+      gather_tags(nir_get_scalar(src->src.ssa, s.comp), tags);
+}
+
+/* The tags of the values that s can have. Look through the phis that take a
+ * value out of the loop, but not into the 64-bit math, which all the values
+ * share. */
+static unsigned
+value_tags(nir_shader *nir, nir_scalar s)
+{
+   unsigned tags = 0;
+   nir_shader_clear_pass_flags(nir);
+   gather_tags(s, &tags);
+   return tags;
+}
+
+/* Each output of build_vertex_outputs() is stored once, with its own value. */
+static void
+check_output_values(nir_shader *nir)
+{
+   unsigned seen = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output)
+            continue;
+
+         CHECK(nir_src_is_const(intr->src[1]));
+         const unsigned slot = nir_intrinsic_io_semantics(intr).location +
+                               nir_src_as_uint(intr->src[1]);
+         const bool is_pos = slot == VARYING_SLOT_POS;
+         const unsigned n =
+            is_pos ? NUM_USER_OUTPUTS : slot - VARYING_SLOT_VAR0;
+         CHECK(is_pos || n < NUM_USER_OUTPUTS);
+         u_foreach_bit(i, nir_intrinsic_write_mask(intr)) {
+            const unsigned c = nir_intrinsic_component(intr) + i;
+            nir_scalar s = nir_scalar_resolved(intr->src[0].ssa, i);
+            CHECK(!(seen & BITFIELD_BIT(4 * n + c)));
+            seen |= BITFIELD_BIT(4 * n + c);
+            CHECK(!is_pos || c != 3 ||
+                  (nir_scalar_is_const(s) && nir_scalar_as_float(s) == 1.0));
+            /* Only a double is an ALU result: it is split at its store. */
+            const bool is_double = !is_pos && n > 0;
+            CHECK(nir_scalar_is_alu(s) == is_double);
+            if (is_double) {
+               const nir_op op = nir_scalar_alu_op(s);
+               CHECK(op == (c & 1 ? nir_op_unpack_64_2x32_split_y
+                                  : nir_op_unpack_64_2x32_split_x) ||
+                     (op == nir_op_unpack_64_2x32 && s.comp == (c & 1)));
+               s = nir_scalar_chase_alu_src(s, 0);
+            }
+            CHECK(value_tags(nir, s) == output_tags(slot, c));
+         }
+      }
+   }
+   CHECK(seen == 0xfffff35);
+}
+
+/* A register of the loop is a phi of its first block. Each output value has to
+ * be in one word of them, or in two if it is a double: not a second time for
+ * the halves that are stored, nor for the place where main stored it. The word
+ * that is not written has to be in none. */
+static void
+check_held_outputs(nir_shader *nir, nir_loop *loop)
+{
+   unsigned held[TAG_COUNT] = {0};
+   nir_foreach_phi(phi, nir_loop_first_block(loop)) {
+      for (unsigned c = 0; c < phi->def.num_components; ++c) {
+         const unsigned tags = value_tags(nir, nir_get_scalar(&phi->def, c));
+         /* The two operands of the 64-bit math are such phis too. Each has the
+          * tag of an input from both sides of the branch, whatever else it
+          * can be, so it never counts as an output. */
+         if (util_is_power_of_two_nonzero(tags) ||
+             tags == output_tags(VARYING_SLOT_VAR1, 0))
+            held[ffs(tags) - 1] += phi->def.bit_size / 32;
+      }
+   }
+   for (unsigned tag = 0; tag < TAG_COUNT; ++tag) {
+      const bool is_double = tag == TAG_THEN ||
+                             (tag >= TAG_DOUBLE && tag < TAG_INPUT);
+      CHECK(held[tag] == (tag < TAG_THEN ? 1 : is_double ? 2 : 0));
+   }
+}
+
+/* Compile what test_outline_vertex_outputs() lowered as hk_lower_hw_vs() does,
+ * with the interpolation of the fragment shader known (linked) or not. Without
+ * user_outputs only the position is left, as in front of a geometry shader. */
+static void
+compile_vertex_outputs(const nir_shader *lowered, enum agx_chip chip,
+                       bool linked, bool user_outputs)
+{
+   struct agx_shader_key key = {.has_scratch = true, .max_scratch_B = 8192};
+   agx_device_key_set_target(&key.dev, chip);
+   nir_shader *nir = nir_shader_clone(NULL, lowered);
+
+   if (!user_outputs) {
+      nir_shader_intrinsics_pass(nir, drop_user_output,
+                                 nir_metadata_control_flow, NULL);
+      nir->info.outputs_written = VARYING_BIT_POS;
+   }
+   nir->info.stage = MESA_SHADER_VERTEX;
+   memset(&nir->info.vs, 0, sizeof(nir->info.vs));
+   nir->info.known_interpolation_qualifiers = linked;
+   agx_nir_lower_default_layer(nir);
+   struct agx_unlinked_uvs_layout uvs = {0};
+   agx_nir_lower_uvs(nir, &uvs, true, agx_chip_relocatable_uvs(chip), -1);
+   nir_shader_intrinsics_pass(nir, lower_uvs_index_to_preamble,
+                              nir_metadata_control_flow, NULL);
+   nir_validate_shader(nir, "outline_vertex_outputs lowered");
+
+   if (uvs.relocatable) {
+      key.g17p_uvs_reloc_base = uvs.group_offs[UVS_VARYINGS];
+      key.g17p_uvs_reloc_size = uvs.user_size;
+   }
+   struct agx_shader_part out = {0};
+   if (!agx_compile_shader_nir(nir, &key, &out)) {
+      fprintf(stderr, "%s linked=%u user=%u does not compile for %s\n",
+              nir->info.name, linked, user_outputs, agx_chip_info(chip)->name);
+      abort();
+   }
+   CHECK(out.info.binary_size > 0);
+   free(out.binary);
+   ralloc_free(nir);
+}
+
+/* The outliner moves main into its loop, but the outputs have to stay behind
+ * it: chips with the AGX3B encoding refuse a vertex program that writes them
+ * anywhere else (mesa#3829). */
+static void
+test_outline_vertex_outputs(const nir_shader *lib, enum agx_chip chip,
+                            mesa_shader_stage stage)
+{
+   const struct target_spec t = {
+      agx_chip_info(chip)->name, chip, AGX_ISA_ENCODING_AGX3B
+   };
+   nir_shader *nir = build_vertex_outputs(stage, false);
+   preprocess_for_target(nir, &t);
+   CHECK(hk_nir_lower_softfloat64_with_lib(nir, lib));
+   nir_validate_shader(nir, "outline_vertex_outputs");
+   nir_loop *loop = find_outlined_sm_loop(nir);
+   CHECK(loop != NULL);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_foreach_block(block, impl) {
+      CHECK(block == nir_impl_last_block(impl) ||
+            count_output_stores(block) == 0);
+   }
+   check_output_values(nir);
+   check_held_outputs(nir, loop);
+
+   /* Both stages are the same vertex program from here on. */
+   if (stage == MESA_SHADER_TESS_EVAL) {
+      compile_vertex_outputs(nir, chip, false, true);
+      compile_vertex_outputs(nir, chip, true, true);
+      compile_vertex_outputs(nir, chip, false, false);
+   }
+   ralloc_free(nir);
+}
+
+/* A store inside a branch cannot go behind the loop. Then all of them stay in
+ * main, in their order. */
+static void
+test_outline_nested_output(const nir_shader *lib)
+{
+   nir_shader *nir = build_vertex_outputs(MESA_SHADER_VERTEX, true);
+   CHECK(hk_nir_lower_softfloat64_with_lib(nir, lib));
+   nir_validate_shader(nir, "outline_nested_output");
+   CHECK(has_outlined_sm_loop(nir));
+   CHECK(count_output_stores(
+            nir_impl_last_block(nir_shader_get_entrypoint(nir))) == 0);
+   check_output_values(nir);
+   ralloc_free(nir);
+}
+
 int
 main(void)
 {
@@ -1468,6 +2105,25 @@ main(void)
    test_outline_nested_border_sampler_and_handle_addr(lib);
    test_outline_fragment_barycentric_handles(lib, targets, ARRAY_SIZE(targets));
    test_outline_midstate_deref(lib);
+   test_outline_m5_empty_mesh(lib);
+   test_outline_mesh_barrier(lib, 1, 3);
+   test_outline_mesh_barrier(lib, 2, 3);
+   test_outline_mesh_barrier(lib, 4, 3);
+   test_outline_mesh_barrier(lib, 16, 32);
+   test_outline_mesh_barrier(lib, 31, 32);
+   test_outline_mesh_barrier(lib, 32, 32);
+   test_outline_task_barrier(lib, 1);
+   test_outline_task_barrier(lib, 2);
+   test_outline_task_barrier(lib, 3);
+   test_outline_task_barrier(lib, 16);
+   /* Unlinked, M3 and M4 look up the place of an output at run time. A18 Pro,
+    * M4 Pro and M4 Max have a constant that linking changes. */
+   static const enum agx_chip agx3b_chips[] = {AGX_CHIP_G16G, AGX_CHIP_G17P};
+   for (unsigned i = 0; i < ARRAY_SIZE(agx3b_chips); ++i) {
+      test_outline_vertex_outputs(lib, agx3b_chips[i], MESA_SHADER_TESS_EVAL);
+      test_outline_vertex_outputs(lib, agx3b_chips[i], MESA_SHADER_VERTEX);
+   }
+   test_outline_nested_output(lib);
 
    for (unsigned i = 0; i < ARRAY_SIZE(targets); ++i)
       test_full_ops_and_compile(lib, &targets[i], targets[i].chip == AGX_CHIP_G17P);

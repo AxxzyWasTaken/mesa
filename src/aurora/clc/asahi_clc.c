@@ -379,6 +379,8 @@ target_supports_program(const char *target, const nir_function *func)
       return !strcmp(target, "g17g");
    if (!strcmp(func->name, "libagx_agx3_decompress"))
       return target_has_spill_decompress(target);
+   if (!strcmp(func->name, "libagx_agx3_reset_compression_metadata"))
+      return agx_chip_raw_metadata_writes_stale(target_chip(target));
 
    if (!strcmp(target, "g17g") &&
        !strncmp(func->name, "libagx_d3d12_", strlen("libagx_d3d12_")))
@@ -431,33 +433,28 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_predicate_indirect") ||
           !strcmp(func->name, "libagx_build_indirect_vdm") ||
           !strcmp(func->name, "libagx_build_indirect_vdm_coalesce") ||
-          /* Runtime VDM stream truncation for drawIndirectCount: one
-           * invocation, binary search over constant spans, save/restore of one
-           * 8-byte VDM record header with a pre-packed VDM_STREAM_LINK. */
+          /* Runtime VDM stream truncation for drawIndirectCount and counted
+           * generated draw sequences: binary search over constant spans and
+           * save/restore of one 8-byte VDM record header with a pre-packed
+           * VDM_STREAM_LINK, either single-job or batched across calls. */
           !strcmp(func->name, "libagx_patch_vdm_indirect_count") ||
+          !strcmp(func->name, "libagx_patch_vdm_indirect_count_batch") ||
           /* VK_KHR_ray_tracing_pipeline's indirect trace-rays setup.  One
-           * invocation, three constant loads, three global stores and a shift
-           * -- no atomics, no barriers, no printf, no scratch.  Its ARITHMETIC
-           * has a host oracle (test-hk-ray-tracing-core's launch
-           * decomposition, which the direct path uses for the same numbers);
-           * its MACHINE CODE has never executed, exactly like the rest of the
-           * ray-tracing-pipeline path it serves, which is why that whole path
-           * is behind HK_G17P_UNVERIFIED_FEATURES.  Do not read this entry as
-           * a claim that it runs. */
+           * invocation, three constant loads, global stores and shifts
+           * -- no atomics, no barriers, no printf, no scratch. */
           !strcmp(func->name, "libagx_trace_rays_indirect_setup") ||
           /* Its per-raygen-kernel sibling: the same one-invocation shape
            * (constant loads of the record, the raygen handle and the launch
            * dimensions; one VkDispatchIndirectCommand store per kernel; the
-           * same shift/compare arithmetic, with hk_rt_launch_group_count as
-           * the host oracle).  No atomics, barriers, printf or scratch.
-           * Qualifying its compilation here is not an execution claim; the
-           * hardware test of the per-raygen dispatch covers it. */
+           * same shift/compare arithmetic).  No atomics, barriers, printf or
+           * scratch. */
           !strcmp(func->name, "libagx_trace_rays_select_setup") ||
-          /* Its single-kick sibling (opt-in): same reads, plus 11 global
+          /* Its single-kick sibling: same reads, plus 11 global
            * stores of a launch template into a stream slot. */
           !strcmp(func->name, "libagx_trace_rays_select_launch") ||
           !strcmp(func->name, "libagx_draw_indirect_byte_count") ||
           !strcmp(func->name, "libagx_conditional_render") ||
+          !strcmp(func->name, "libagx_conditional_render_multi") ||
           /* M5 task draws with a GPU-side grid, count or predicate: one
            * invocation of constant loads, compares and four global stores
            * into the mesh dispatch record and the draw's execute word. */
@@ -499,12 +496,18 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_increment_ia") ||
           !strcmp(func->name, "libagx_increment_ia_restart") ||
           !strcmp(func->name, "libagx_increment_ia_restart_nonnull") ||
+          /* Its loads are libagx_increment_ia's, its subgroup scan is
+           * libagx_build_indirect_vdm_coalesce's, and its global 32-bit atomic
+           * add is the one the geometry heap allocates with. */
+          !strcmp(func->name, "libagx_increment_ia_multi") ||
           !strcmp(func->name, "libagx_copy_query") ||
           !strcmp(func->name, "libagx_copy_query_gl") ||
           !strcmp(func->name, "libagx_increment_cs_invocations") ||
           !strcmp(func->name, "libagx_setup_indirect_dispatch") ||
           !strcmp(func->name, "libagx_copy_timestamps") ||
           !strcmp(func->name, "libagx_increment_statistic") ||
+          /* One global atomic add, as libagx_write_u32s has a global maximum. */
+          !strcmp(func->name, "libagx_count_event_reset") ||
           /* One invocation of uniform loads, global loads and stores. */
           !strcmp(func->name, "libagx_merge_occlusion") ||
           /* Software tessellation */
@@ -529,7 +532,15 @@ target_supports_program(const char *target, const nir_function *func)
            * heap allocation and one barrier -- both already qualified here by
            * libagx_unroll_restart, which allocates from the same heap with the
            * same printf-free poly_heap_try_alloc_offs(). */
-          !strcmp(func->name, "libagx_write_adj_indices_indirect");
+          !strcmp(func->name, "libagx_write_adj_indices_indirect") ||
+          /* Generated commands. Patching root tables and selecting arguments
+           * are loops of global loads and 32-bit stores. Widening indices is
+           * the shape of libagx_write_adj_indices_indirect: a heap allocation,
+           * one barrier, then an index load and a 32-bit store each. */
+          !strcmp(func->name, "libagx_dgc_patch_roots") ||
+          !strcmp(func->name, "libagx_dgc_patch_roots_batch") ||
+          !strcmp(func->name, "libagx_dgc_select_actions") ||
+          !strcmp(func->name, "libagx_dgc_widen_indices");
 }
 
 /* AGX3 has no grounded INTL instruction encoding. Expand the 16-bit Morton
@@ -754,7 +765,8 @@ compile_variant(FILE *fp_c, const nir_shader *kernel,
       }
 
       if (!strcmp(libfunc->name, "libagx_m5_decompress_rgba16f") ||
-          !strcmp(libfunc->name, "libagx_agx3_decompress")) {
+          !strcmp(libfunc->name, "libagx_agx3_decompress") ||
+          !strcmp(libfunc->name, "libagx_agx3_reset_compression_metadata")) {
          key.g17p_texture_uniform_base = AGX_ABI_AGX3_PRECOMP_ARG_HALFS;
          NIR_PASS(_, clone, nir_shader_intrinsics_pass,
                   lower_m5_decompress_load, nir_metadata_none, NULL);

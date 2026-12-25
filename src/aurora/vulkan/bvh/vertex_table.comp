@@ -13,6 +13,9 @@ layout(buffer_reference, buffer_reference_align = 4, scalar) buffer u32_ref {
    uint32_t value;
 };
 
+/* offsetof(struct vk_ir_header, active_leaf_count) */
+#define ACTIVE_LEAF_COUNT_OFFSET 24ul
+
 layout(push_constant) uniform CONSTS {
    uint64_t leaves;
    uint64_t table;
@@ -20,6 +23,11 @@ layout(push_constant) uniform CONSTS {
    uint32_t geometry_count;
    uint32_t vertices_offset;
    uint32_t leaf_stride;
+   /* The vk_ir_header of the build. */
+   uint64_t header;
+   /* Whether its leaves have the first places (dense_leaf_id() in leaf.h). */
+   uint32_t dense;
+   uint32_t pad;
 } args;
 
 uint32_t
@@ -40,6 +48,12 @@ main()
    uint i = gl_GlobalInvocationID.x;
    if (i >= args.leaf_count)
       return;
+   /* A place without a leaf has whatever the scratch memory held before: it
+    * can look like a leaf and would replace the vertices of a real one. Dense
+    * leaves have all such places behind them. */
+   if (args.dense != 0u &&
+       i >= load32(args.header + ACTIVE_LEAF_COUNT_OFFSET))
+      return;
    uint64_t node = args.leaves + uint64_t(i) * uint64_t(args.leaf_stride);
    uint32_t primitive = load32(node + 60ul);
    uint32_t geometry = load32(node + 64ul) & 0xffffffu;
@@ -48,6 +62,13 @@ main()
    uint32_t base = load32(args.table + 16ul + uint64_t(geometry) * 4ul);
    uint32_t index = base + primitive;
    if (index >= args.leaf_count)
+      return;
+   /* If the leaves are not dense, places without one are anywhere: behind the
+    * triangles of a geometry that has fewer than it could have, and where a
+    * triangle is inactive. But then the place of a leaf is its index, and a
+    * place that only writes its own entry cannot replace the vertices of a
+    * triangle that has a leaf. */
+   if (args.dense == 0u && index != i)
       return;
    uint64_t dst = args.table + uint64_t(args.vertices_offset) + uint64_t(index) * 36ul;
    for (uint k = 0; k < 9; ++k)

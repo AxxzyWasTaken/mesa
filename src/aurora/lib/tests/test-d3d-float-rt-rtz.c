@@ -113,8 +113,8 @@ main(void)
 
    /* 1. R16G16B16A16_FLOAT (32-bit, blended and unblended): emits f2f16_rtz
     * when d3d_clamp_float_rt=1 and compiles cleanly across all generations.
-    * On AGX3B/AGX3C (native f2f16_rtz), the RTZ narrowing replaces the RTNE
-    * narrowing at zero extra instructions. */
+    * On AGX3B/AGX3C/G18G (native f2f16_rtz), the RTZ narrowing replaces the
+    * RTNE narrowing at zero extra instructions. */
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       const enum agx_chip chip = chips[i];
       for (unsigned blend = 0; blend < 2; ++blend) {
@@ -133,7 +133,8 @@ main(void)
          CHECK(compile_epilog(s_on, chip, 1, &instrs_on));
          ralloc_free(s_on);
 
-         if (chip == AGX_CHIP_G16G || chip == AGX_CHIP_G17G) {
+         if (chip == AGX_CHIP_G16G || chip == AGX_CHIP_G17G ||
+             chip == AGX_CHIP_G18G) {
             /* Unblended replaces the RTNE narrowing 1:1 (0 extra instrs);
              * blended keeps f2f16_rtz separate from fadd (<= +4 instrs for
              * 4 channels, vs software step-back/clamping). */

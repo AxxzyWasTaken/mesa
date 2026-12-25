@@ -483,12 +483,10 @@ encode_gpu1(const struct agx3_isel_desc *d,
       ov[n++] = (struct agx3_field_kv)KV(74 + i, (d->wait_mask >> i) & 1);
    const unsigned first = d->dest_16 ? 6 + (d->dest & 1) : 3;
    const unsigned last = d->dest_16 ? 8 : 4;
-   for (unsigned ep = first; ep <= last; ++ep)
-      if (compose_staged(AGX_ISA_ENCODING_AGX3C,
-                         d->dest_16 ? AGX3_MN_iseli16 : AGX3_MN_iseli32, ep,
-                         base, sizeof(base) / sizeof(base[0]), ov, n, out, len))
-         return true;
-   return false;
+   return agx3_bind_compose_ep_range(
+      AGX_ISA_ENCODING_AGX3C, d->dest_16 ? AGX3_MN_iseli16 : AGX3_MN_iseli32,
+      first, last, -1, AGX3_ISEL_MAX_LENGTH + 1, false, base,
+      sizeof(base) / sizeof(base[0]), ov, n, out, len);
 }
 
 static bool
@@ -557,12 +555,9 @@ encode_agx3c(const struct agx3_isel_desc *d,
       ov[n++] = (struct agx3_field_kv)KV(74 + i, (d->wait_mask >> i) & 1);
 
    enum agx3_mnemonic mnemonic = d->dest_16 ? AGX3_MN_iseli16 : AGX3_MN_iseli32;
-   for (unsigned ep = 0; ep < 16; ++ep) {
-      if (compose_staged(AGX_ISA_ENCODING_AGX3C, mnemonic, ep, base,
-                         sizeof(base) / sizeof(base[0]), ov, n, out, len))
-         return true;
-   }
-   return false;
+   return agx3_bind_compose_ep_range(
+      AGX_ISA_ENCODING_AGX3C, mnemonic, 0, 15, -1, AGX3_ISEL_MAX_LENGTH + 1,
+      false, base, sizeof(base) / sizeof(base[0]), ov, n, out, len);
 }
 bool
 agx3_isel_encode(enum agx_isa_encoding encoding,

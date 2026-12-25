@@ -1,0 +1,91 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+/* Compares the samples of an image with what the pass has to leave in them.
+ * Built three times: for images with one sample, with several (MULTISAMPLE),
+ * and for the stencil of the latter (STENCIL). */
+#if defined(STENCIL)
+#define IMAGE utexture2DMSArray
+#elif defined(MULTISAMPLE)
+#define IMAGE texture2DMSArray
+#else
+#define IMAGE texture2DArray
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+/* Where a pixel is. hk_vulkan_hardware_split.c has the names. */
+#define DRAWN      0
+#define DRAWN_LATE 1
+#define OTHER_LATE 2
+#define NOT_DRAWN  3
+#define OUTSIDE    4
+
+layout(push_constant) uniform Push {
+   vec4 want[5];
+   uvec2 size;
+   uvec2 area; /* of the pass, from (0, 0) */
+   float per_layer;
+   float scale;
+   uint samples;
+   uint components;
+   uint check;
+   uint late_layer;   /* the one that is empty before the late draws */
+   uint only_outside; /* compare only what is outside of the area */
+} p;
+
+layout(set = 0, binding = 0) uniform IMAGE image;
+
+struct Result {
+   uint wrong[5];
+   uint checked;
+   uint first;
+   uint pad;
+   vec4 got;
+};
+layout(set = 0, binding = 1, std430) buffer Results { Result r[]; };
+
+void
+main()
+{
+   const uvec3 at = gl_GlobalInvocationID;
+   const uint band = at.y / (p.size.y / 4);
+   uint where = NOT_DRAWN;
+   if (any(greaterThanEqual(at.xy, p.area))) {
+      where = OUTSIDE;
+   } else if (p.only_outside != 0) {
+      return;
+   } else if (at.x < p.size.x / 2) {
+      where = at.z == p.late_layer ? OTHER_LATE : DRAWN;
+   } else if (band == 1) {
+      where = DRAWN_LATE;
+   } else if (band == 2) {
+      /* The small triangles, x + y < 3.9 in every 16x16 pixels. Those on the
+       * edge are covered in part. */
+      const uint diagonal = at.x % 16 + at.y % 16;
+      if (diagonal == 2 || diagonal == 3)
+         return;
+      if (diagonal < 2)
+         where = OTHER_LATE;
+   }
+
+   vec4 want = p.want[where];
+   if (where <= OTHER_LATE)
+      want += p.per_layer * float(at.z);
+
+   for (uint s = 0; s < p.samples; ++s) {
+      vec4 got = vec4(texelFetch(image, ivec3(at), int(s)));
+      got = mix(vec4(0), got, lessThan(uvec4(0, 1, 2, 3), uvec4(p.components)));
+      /* Colors with 8 bits a channel */
+      if (p.scale != 1.0)
+         got = round(got * p.scale);
+      if (got == want)
+         continue;
+
+      atomicAdd(r[p.check].wrong[where], 1);
+      const uint index =
+         ((at.z * p.size.y + at.y) * p.size.x + at.x) * p.samples + s;
+      if (atomicMin(r[p.check].first, index) > index)
+         r[p.check].got = got;
+   }
+   atomicAdd(r[p.check].checked, p.samples);
+}

@@ -14,7 +14,7 @@
  * delivered in uniform halves [0, 2 * n_out) from the root's g16_host_unif.
  * With no constant program to take it, every pixel would otherwise
  * recompute these values. Only exact IEEE fp32 operations are taken: fused
- * multiply-add stays on the GPU (agx_chip_exact_fma32()). */
+ * multiply-add stays on the GPU, whose fp32 FFMA rounds exactly. */
 #define HK_G16_HOST_MAX_OPS 24
 #define HK_G16_HOST_MAX_OUT 6
 

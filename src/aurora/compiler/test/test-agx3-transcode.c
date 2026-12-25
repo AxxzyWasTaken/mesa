@@ -538,6 +538,78 @@ check_ioto_classify_ldimm(void)
    return failures;
 }
 
+/* A saturated |x| or -|x| plus a minifloat. Apple's G17G and G18G compilers
+ * both emit |h| + -0.0 and -|h| + -0.0; the saturate is a field of its own in
+ * both tables, so those texts with it set must still re-encode to each other,
+ * for a half and for a whole register and with a wait on any slot. */
+static unsigned
+check_saturated_abs_add(void)
+{
+   static const struct {
+      uint8_t g17g[12], g18g[8];
+   } apple[] = {
+      {{0x21, 0x02, 0x04, 0x1a, 0x22, 0x20, 0xa4, 0x0a, 0x84, 0x86, 0x40, 0x00},
+       {0x65, 0x05, 0x06, 0x81, 0x01, 0x12, 0x40, 0x00}},
+      {{0x31, 0x03, 0x04, 0x1a, 0x22, 0x20, 0xa4, 0x0a, 0x84, 0x86, 0x40, 0x04},
+       {0x65, 0x07, 0x06, 0x81, 0x21, 0x12, 0x60, 0x00}},
+   };
+   unsigned failures = 0;
+
+   for (unsigned v = 0; v < ARRAY_SIZE(apple); ++v) {
+      uint64_t c[AGX3_MAX_FIELDS], d[AGX3_MAX_FIELDS];
+      if (agx3_decode(&agx3c_table, apple[v].g17g, sizeof(apple[v].g17g),
+                      AGX3_MN_f32add, c) < 0 ||
+          agx3_decode(&agx3d_table, apple[v].g18g, sizeof(apple[v].g18g),
+                      AGX3_MN_f32add, d) < 0 ||
+          memcmp(c, d, sizeof(c)) || !d[30] || d[31] != v || d[14]) {
+         fprintf(stderr, "saturated_abs_add: Apple vector %u differs\n", v);
+         failures++;
+         continue;
+      }
+
+      for (unsigned i = 0; i < 2 * 9; ++i) {
+         const bool whole = i & 1;
+         const unsigned slot = i / 2;
+         uint64_t want[AGX3_MAX_FIELDS], got[AGX3_MAX_FIELDS];
+         memcpy(want, c, sizeof(want));
+         want[14] = 1;
+         if (whole) {
+            want[18] = 8;
+            want[26] = 2;
+         }
+         if (slot)
+            want[51 + slot] = 1;
+
+         uint8_t in[32], out[64];
+         unsigned len = 0;
+         const char *why = NULL;
+         const int32_t form =
+            agx3_compose_apple_order(&agx3c_table, AGX3_MN_f32add, want, in);
+         if (form < 0 ||
+             !transcode(in, agx3c_table.forms[form].size, NULL, out, &len,
+                        &why) ||
+             agx3_decode(&agx3d_table, out, len, AGX3_MN_f32add, got) < 0 ||
+             memcmp(want, got, sizeof(want))) {
+            fprintf(stderr, "saturated_abs_add: vector %u, %s, slot %u: %s\n",
+                    v, whole ? "f32" : "f16", slot,
+                    why ? why : "different fields");
+            failures++;
+         } else if (!whole && !slot) {
+            /* Only the saturate bit differs from Apple's bytes. */
+            uint8_t bits[sizeof(apple[v].g18g)];
+            memcpy(bits, apple[v].g18g, sizeof(bits));
+            bits[7] |= 0x08;
+            if (len != sizeof(bits) || memcmp(out, bits, len)) {
+               fprintf(stderr, "saturated_abs_add: vector %u: other bytes\n",
+                       v);
+               failures++;
+            }
+         }
+      }
+   }
+   return failures;
+}
+
 int
 main(void)
 {
@@ -762,6 +834,7 @@ main(void)
    failures += check_ioto_find_ldimm_u32();
    failures += check_ioto_range_patch();
    failures += check_smp_wait_slots();
+   failures += check_saturated_abs_add();
    failures += check_ioto_classify_ldimm();
 
    printf("agx3_transcode: %u Apple vectors, %u branches in %u programs, "

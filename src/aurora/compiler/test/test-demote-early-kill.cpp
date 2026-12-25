@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <gtest/gtest.h>
+#include "agx_debug.h"
 #include "agx_test.h"
 extern "C" {
 #include "compiler/nir/nir_builder.h"
@@ -853,6 +854,64 @@ TEST_F(DemoteEarlyKill, M5UpdatesEarlyAfterLastDemote)
    }
 }
 
+/* The rest of an if whose discard gets the update behind it moves to a second
+ * if, away from a descriptor handle made ahead of the discard. What it reads
+ * through that descriptor still has to name it. */
+TEST_F(DemoteEarlyKill, SplitIfKeepsDescriptorHandles)
+{
+   for (bool m5 : {false, true}) {
+      SCOPED_TRACE(m5);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options, "handles");
+      b.shader->info.fs.uses_discard = true;
+      b.shader->info.fs.needs_coarse_quad_helper_invocations = true;
+      nir_def *xy = nir_load_frag_coord(&b);
+      nir_def *x = nir_channel(&b, xy, 0), *y = nir_channel(&b, xy, 1);
+
+      nir_if *nif = nir_push_if(&b, nir_flt(&b, x, y));
+      nir_def *offset = nir_iadd_imm(&b, nir_f2i32(&b, x), 64);
+      nir_def *image = agx_test_bindless_image_agx(&b, offset, 2);
+      nir_def *sampler = nir_bindless_sampler_agx(&b, offset,
+                                                  nir_imm_intN_t(&b, 5, 16));
+      auto sample = [&](nir_def *at) {
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+         tex->op = nir_texop_txl;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->coord_components = 2;
+         tex->dest_type = nir_type_float32;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                           nir_vec2(&b, at, y));
+         tex->src[1] =
+            nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, image);
+         tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, sampler);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         return nir_channel(&b, &tex->def, 0);
+      };
+      nir_def *v = sample(x);
+      nir_demote_if(&b, nir_flt_imm(&b, v, 0.5));
+      v = nir_ddx(&b, sample(lighting(&b, v)));
+      nir_pop_if(&b, nif);
+      nir_def *merged = nir_if_phi(&b, v, y);
+      agx_test_store_output(&b, merged, nir_imm_int(&b, 0),
+                            nir_type_float32, FRAG_RESULT_DATA0);
+
+      agx_nir_lower_discard_zs_emit(b.shader);
+      if (m5)
+         agx_nir_lower_sample_mask_deferred_m5(b.shader, true);
+      else
+         agx_nir_lower_sample_mask_deferred_g17p(b.shader, NULL);
+      nir_validate_shader(b.shader, "split if with descriptor handles");
+
+      const struct agx_test_handles n = agx_test_count_handles(b.shader);
+      EXPECT_EQ(n.phi_srcs, 0u);
+      /* Both samples kept a texture and a sampler of their own. */
+      EXPECT_EQ(n.count, 4u);
+      ralloc_free(b.shader);
+   }
+}
+
 TEST_F(DemoteEarlyKill, M5KeepsUpdateLateWhereObservable)
 {
    EXPECT_FALSE(lower_m5(SUBGROUP_AFTER));
@@ -1052,4 +1111,140 @@ TEST_F(DemoteEarlyKill, DeferredDemoteVectorConstBcselMask)
       EXPECT_EQ(kill_is_early(b.shader), false_arm_is_zero);
       ralloc_free(b.shader);
    }
+}
+
+static bool
+lower_tests_zs_to_uniform(nir_builder *b, nir_intrinsic_instr *intr,
+                          UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_shader_part_tests_zs_agx)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_load_preamble(b, 1, 16, .base = 0));
+   return true;
+}
+
+/* Compile a fragment shader that discards the way the OpenGL driver does for a
+ * multisampled target on M6, and expect these forms of coverage updates. */
+static void
+expect_m6_multisampled_discard(bool in_branch, unsigned forms)
+{
+   for (unsigned samples : {2u, 4u}) {
+      SCOPED_TRACE(samples);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "multisampled discard");
+      nir_def *x = nir_channel(&b, nir_load_pixel_coord(&b), 0);
+      nir_def *color = nir_imm_float(&b, 1.0);
+      if (in_branch) {
+         /* The load keeps the branch. */
+         nir_if *nif = nir_push_if(&b, nir_ult_imm(&b, x, 64));
+         nir_def *value =
+            nir_load_global(&b, 1, 32, nir_load_preamble(&b, 1, 64, .base = 4));
+         nir_demote_if(&b, nir_flt_imm(&b, value, 0.5));
+         nir_pop_if(&b, nif);
+         color = nir_if_phi(&b, value, color);
+      } else {
+         nir_demote_if(&b, nir_ult_imm(&b, x, 8));
+      }
+      nir_export_agx(&b, color, .base = 8);
+      b.shader->info.fs.uses_discard = true;
+
+      agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G18G);
+      NIR_PASS(_, b.shader, agx_nir_lower_discard_zs_emit);
+      NIR_PASS(_, b.shader, agx_nir_lower_sample_mask);
+      EXPECT_TRUE(agx_nir_mark_g18_sample_mask_tests(b.shader));
+      NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
+               lower_tests_zs_to_uniform, nir_metadata_control_flow, NULL);
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.no_preamble = true;
+      key.fs.nr_samples = samples;
+
+      agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_EQ(part.info.g18_sample_mask_forms, forms);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* M6 refused this: splitting the coverage update into branches dropped its
+ * mark, and M6 can only encode the marked one. */
+TEST_F(DemoteEarlyKill, M6CompilesMultisampledDiscard)
+{
+   expect_m6_multisampled_discard(false, AGX_G18_SAMPLE_MASK_FULL);
+}
+
+/* The branch only kills. The depth and stencil tests come after it, in an
+ * update that needs a mark of its own. */
+TEST_F(DemoteEarlyKill, M6CompilesMultisampledDiscardInBranch)
+{
+   expect_m6_multisampled_discard(
+      true, AGX_G18_SAMPLE_MASK_FULL | AGX_G18_SAMPLE_MASK_KILL);
+}
+
+/* Per-sample discard by gl_SampleID alone or inside a branch mixes kill-only
+ * updates (AGX_G18_SAMPLE_MASK_KILL) with single-sample test-only updates
+ * sample_mask(testing & bit, 0xff) (AGX_G18_SAMPLE_MASK_SAMPLE). */
+static void
+expect_m6_per_sample_discard(bool in_branch)
+{
+   for (unsigned samples : {2u, 4u}) {
+      SCOPED_TRACE(samples);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "m6 per-sample discard");
+      nir_def *testing = nir_load_shader_part_tests_zs_agx(&b);
+      nir_def *x = nir_channel(&b, nir_load_pixel_coord(&b), 0);
+
+      for (unsigned s = 0; s < samples; ++s) {
+         nir_def *bit = nir_imm_intN_t(&b, 1u << s, 16);
+         if (in_branch) {
+            nir_if *nif = nir_push_if(&b, nir_ult_imm(&b, x, 32));
+            nir_sample_mask_agx(&b, bit, nir_imm_intN_t(&b, 0, 16));
+            nir_pop_if(&b, nif);
+            nir_sample_mask_agx(&b, nir_iand(&b, testing, bit),
+                                nir_imm_intN_t(&b, 0xff, 16));
+         } else if (s & 1u) {
+            nir_sample_mask_agx(&b, bit, nir_imm_intN_t(&b, 0, 16));
+         } else {
+            nir_sample_mask_agx(&b, nir_iand(&b, testing, bit),
+                                nir_imm_intN_t(&b, 0xff, 16));
+         }
+      }
+      nir_export_agx(&b, nir_imm_float(&b, 1.0), .base = 8);
+      b.shader->info.fs.uses_discard = true;
+
+      agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G18G);
+      EXPECT_TRUE(agx_nir_mark_g18_sample_mask_tests(b.shader));
+      NIR_PASS(_, b.shader, nir_shader_intrinsics_pass,
+               lower_tests_zs_to_uniform, nir_metadata_control_flow, NULL);
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.no_preamble = true;
+      key.fs.nr_samples = samples;
+
+      agx_shader_part part = {};
+      EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_EQ(part.info.g18_sample_mask_forms,
+                AGX_G18_SAMPLE_MASK_SAMPLE | AGX_G18_SAMPLE_MASK_KILL);
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(DemoteEarlyKill, M6CompilesPerSampleDiscardBySampleId)
+{
+   expect_m6_per_sample_discard(false);
+}
+
+TEST_F(DemoteEarlyKill, M6CompilesPerSampleDiscardInBranch)
+{
+   expect_m6_per_sample_discard(true);
 }

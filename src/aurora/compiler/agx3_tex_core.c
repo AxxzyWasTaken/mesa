@@ -1153,11 +1153,14 @@ agx3_tex_encode_image_write_2d(
       d->image_kind ? d->image_kind : AGX3_TEX_OPERAND_IMMEDIATE;
    const bool immediate = kind == AGX3_TEX_OPERAND_IMMEDIATE;
    const bool reg = kind == AGX3_TEX_OPERAND_REGISTER;
+   const bool uniform = kind == AGX3_TEX_OPERAND_UNIFORM;
    if (enc != AGX_ISA_ENCODING_AGX3B ||
        (uniform_base & 3) || uniform_base > 508 ||
        staging_slot < 1 || staging_slot > 6 ||
        (d->wait_mask & ~UINT16_C(0x3f)) != 0 ||
-       (!immediate && !reg) ||
+       (!immediate && !reg && !uniform) ||
+       (uniform && (d->image_kill || (d->image_value & 1) ||
+                    d->image_value > 254)) ||
        (immediate && (d->image_kill ||
           !((d->image_value == 0 && !d->normalized) ||
             d->image_value == 1))) ||
@@ -1226,6 +1229,10 @@ agx3_tex_encode_image_write_2d(
       fields[n++] = (struct agx3_field_kv)KV(91, d->image_value);
       fields[n++] = (struct agx3_field_kv)KV(99, 1);
       fields[n++] = (struct agx3_field_kv)KV(100, 1);
+   } else if (uniform) {
+      fields[n++] = (struct agx3_field_kv)KV(93, d->image_value);
+      fields[n++] = (struct agx3_field_kv)KV(99, 3);
+      fields[n++] = (struct agx3_field_kv)KV(100, 2);
    } else if (d->image_kill) {
       fields[n++] = (struct agx3_field_kv)KV(92, d->image_value);
       fields[n++] = (struct agx3_field_kv)KV(99, 2);
@@ -1930,16 +1937,6 @@ agx3_tex_stage_array_layer_g18g_at(uint16_t bank, uint16_t src, uint8_t slot,
                             11, ov, n, out, len);
 }
 
-bool
-agx3_tex_stage_array_layer_g18g(uint16_t src, uint8_t slot,
-                                uint16_t wait_mask, bool src_cache,
-                                bool src_discard,
-                                uint8_t out[AGX3_TEX_MAX_LENGTH], uint8_t *len)
-{
-   return agx3_tex_stage_array_layer_g18g_at(0, src, slot, wait_mask,
-                                             src_cache, src_discard, out, len);
-}
-
 /* metal-nt applegpu_g17g / applegpu_g18g, texture2d_array
  * sample(s, v.xy, uint(v.z), level(v.x)) and bias(v.x), layer and level
  * per-lane (m6-fetch-array-varying-layer):
@@ -1957,18 +1954,6 @@ agx3_tex_stage_array_lod_g18g_at(uint16_t bank, uint16_t layer, uint16_t lod,
 {
    return agx3_tex_stage_array_typed_lod_g18g_at(
       bank, layer, lod, AGX3_TEX_LEVEL_FLOAT, slot, wait_mask, layer_cache,
-      layer_discard, lod_cache, lod_discard, out, len);
-}
-
-bool
-agx3_tex_stage_array_lod_g18g(uint16_t layer, uint16_t lod, uint8_t slot,
-                              uint16_t wait_mask, bool layer_cache,
-                              bool layer_discard, bool lod_cache,
-                              bool lod_discard,
-                              uint8_t out[AGX3_TEX_MAX_LENGTH], uint8_t *len)
-{
-   return agx3_tex_stage_array_typed_lod_g18g_at(
-      0, layer, lod, AGX3_TEX_LEVEL_FLOAT, slot, wait_mask, layer_cache,
       layer_discard, lod_cache, lod_discard, out, len);
 }
 
@@ -2012,20 +1997,6 @@ agx3_tex_stage_array_typed_lod_g18g_at(uint16_t bank, uint16_t layer,
          ov[n++] = (struct agx3_field_kv)KV(58 + i, 1);
    return agx3_bind_compose(AGX_ISA_ENCODING_AGX3C, AGX3_MN_pack_smpir, 0, base,
                             14, ov, n, out, len);
-}
-
-bool
-agx3_tex_stage_array_typed_lod_g18g(uint16_t layer, uint16_t lod,
-                                    enum agx3_tex_level_kind kind,
-                                    uint8_t slot, uint16_t wait_mask,
-                                    bool layer_cache, bool layer_discard,
-                                    bool lod_cache, bool lod_discard,
-                                    uint8_t out[AGX3_TEX_MAX_LENGTH],
-                                    uint8_t *len)
-{
-   return agx3_tex_stage_array_typed_lod_g18g_at(
-      0, layer, lod, kind, slot, wait_mask, layer_cache, layer_discard,
-      lod_cache, lod_discard, out, len);
 }
 
 /* metal-nt -arch applegpu_g17p (AIR-NT 32023.917) stages a texture2d_array

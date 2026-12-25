@@ -64,6 +64,7 @@ gl_nir_link_assign_xfb_resources(const struct gl_constants *consts,
    for (unsigned i = 0; i < prog->TransformFeedback.NumVarying; i++)
       free(prog->TransformFeedback.VaryingNames[i]);
    free(prog->TransformFeedback.VaryingNames);
+   prog->TransformFeedback.VaryingNames = NULL;
 
    nir_xfb_info *xfb_info = NULL;
    nir_xfb_varyings_info *varyings_info = NULL;

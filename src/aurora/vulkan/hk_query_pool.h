@@ -37,12 +37,22 @@ struct hk_query_pool {
    unsigned oq_queries;
    bool oq_any_allocated;
 
-   /* Occlusion queries: the queue and timeline point of the latest
-    * submission that ended each query, point 0 if none since the last host
-    * reset. */
+   /* Queries that renders count (hk_query_counted_by_render()): the queue and
+    * timeline point of the latest submission that ended each query, point 0
+    * if none since the last host reset. Read them through
+    * hk_oq_latest_submit(). */
    struct hk_oq_submit {
       struct hk_queue *queue;
       uint64_t point;
+      /* The submission before that one, which hk_query_forget_submit() goes
+       * back to. Only submitting threads use it. */
+      struct hk_queue *prev_queue;
+      uint64_t prev_point;
+      /* Odd while queue and point change. */
+      uint32_t seq;
+      /* How many submissions were forgotten, for a read that looked one up:
+       * its queue uses the point again for other work. */
+      uint32_t forgotten;
    } *oq_submit;
 };
 
@@ -95,7 +105,7 @@ enum hk_host_qreset_conflict {
 /* Record the queue timeline point that the submission of cmd signals. */
 void hk_query_note_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
                           uint64_t point);
-/* Forget it again when the kernel refused that submission. */
+/* Go back to the submission before it when the kernel did not get that one. */
 void hk_query_forget_submit(struct hk_cmd_buffer *cmd, struct hk_queue *queue,
                             uint64_t point);
 
@@ -128,6 +138,7 @@ void hk_host_reset_timestamp_queries(const struct hk_ts_query_reset *resets,
                                      unsigned count);
 
 struct hk_as_pending_prop_write;
+struct hk_as_pending_qcopy;
 struct hk_buffer;
 void hk_cmd_write_as_properties_batch(
    struct hk_cmd_buffer *cmd, const struct hk_as_pending_prop_write *writes,
@@ -136,6 +147,9 @@ void hk_cmd_copy_query_pool_results_immediate(
    struct hk_cmd_buffer *cmd, struct hk_query_pool *pool, uint32_t firstQuery,
    uint32_t queryCount, struct hk_buffer *dst_buffer, VkDeviceSize dstOffset,
    VkDeviceSize stride, VkQueryResultFlags flags);
+void hk_cmd_copy_query_pool_results_batch(
+   struct hk_cmd_buffer *cmd, const struct hk_as_pending_qcopy *qcopies,
+   uint32_t count);
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_query_pool, vk.base, VkQueryPool,
                                VK_OBJECT_TYPE_QUERY_POOL)

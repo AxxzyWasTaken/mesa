@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <array>
 #include <vector>
 #include "agx_test.h"
 extern "C" {
@@ -866,6 +867,559 @@ TEST_F(Agx3bComputeOccupancySchedule, OccupancyCliffPressureSchedulePromotesTier
 
    EXPECT_LE(after_peak, 100);
    EXPECT_LT(after_peak, before_peak);
+}
+
+/* 16 samples of one bindless texture, all held for a sum at the end: a block
+ * of texture reads without a buffer load, above the 1024-thread tier in program
+ * order. */
+static agx_block *
+build_texture_cliff(agx_builder *b)
+{
+   agx_context *ctx = b->shader;
+   agx_block *blk = agx_start_block(ctx);
+
+   agx_index tex_lo = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index tex_hi = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index tex_h = agx_temp(ctx, AGX_SIZE_64);
+   agx_instr *tc = agx_collect_to(b, tex_h, 2);
+   tc->src[0] = tex_lo;
+   tc->src[1] = tex_hi;
+   agx_index smp_h = agx_mov(b, agx_uniform(20, AGX_SIZE_64));
+
+   agx_index xs[4], ys[4];
+   for (unsigned i = 0; i < 4; ++i) {
+      xs[i] = agx_fadd(b, agx_uniform(2 * i, AGX_SIZE_32),
+                       agx_immediate_f(1.0f));
+      ys[i] = agx_fadd(b, agx_uniform(8 + 2 * i, AGX_SIZE_32),
+                       agx_immediate_f(2.0f));
+   }
+
+   agx_index samples[16];
+   for (unsigned i = 0; i < ARRAY_SIZE(samples); ++i) {
+      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = xs[i & 3];
+      col->src[1] = ys[i >> 2];
+      samples[i] = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, samples[i], coord, agx_immediate(0),
+                            agx_immediate(0), tex_h, smp_h, agx_null(),
+                            AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0xf, false,
+                            false, false, AGX_GATHER_NONE, false);
+   }
+
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < ARRAY_SIZE(samples); ++i) {
+      agx_instr *sp = agx_split(b, 4, samples[i]);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = agx_fadd(b, acc, sp->dest[c]);
+   }
+   agx_unit_test(b, acc);
+   return blk;
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, TextureCliffRetryNeedsItsOwnMode)
+{
+   /* Default and pressure-first trials report a texture block above the tier
+    * and keep it there. Only the mode for the last trials schedules it into the
+    * tier. */
+   for (auto mode :
+        {agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT,
+         agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
+         agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES}) {
+      SCOPED_TRACE(testing::Message() << "mode " << mode);
+      struct agx_shader_key key;
+      agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                           AGX_CHIP_G15S, 64);
+      agx_context *ctx = b->shader;
+      agx_block *blk = build_texture_cliff(b);
+      ctx->sample_sched_mode = mode;
+      ctx->occupancy_remat_cap = 104;
+      ctx->compute_split_remat = true;
+      ASSERT_GT(block_peak_halves(ctx, blk), 104);
+
+      agx_pressure_schedule(ctx);
+      agx_validate(ctx, "after texture cliff pressure schedule");
+
+      const bool retried =
+         mode == agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES;
+      EXPECT_EQ(ctx->skipped_texture_cliff, !retried);
+      if (retried)
+         EXPECT_LE(block_peak_halves(ctx, blk), 104);
+      else
+         EXPECT_GT(block_peak_halves(ctx, blk), 104);
+   }
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, TextureCliffRetryOnlyWithoutTierLift)
+{
+   const unsigned base_threads =
+      agx_occupancy_for_register_count(144).max_threads;
+
+   /* The other trials skipped a texture block and stayed in the tier. */
+   struct agx_shader_info best = {};
+   best.nr_gprs = 144;
+   EXPECT_TRUE(agx3b_should_retry_texture_cliffs(&best, base_threads, true));
+
+   /* One of them reached the next tier. Its schedule keeps the overlap that the
+    * sample-batching trial restores. */
+   best.nr_gprs = 136;
+   ASSERT_GT(agx_occupancy_for_register_count(136).max_threads, base_threads);
+   EXPECT_FALSE(agx3b_should_retry_texture_cliffs(&best, base_threads, true));
+
+   /* No texture block was skipped, so the retry would repeat a trial. */
+   best.nr_gprs = 144;
+   EXPECT_FALSE(agx3b_should_retry_texture_cliffs(&best, base_threads, false));
+   EXPECT_FALSE(agx3b_should_retry_texture_cliffs(NULL, base_threads, true));
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, TextureCliffRetryKeepsLoopOverlap)
+{
+   struct agx_shader_info base = {}, cand = {};
+   base.loop_sample_overlaps = 12;
+   cand.loop_sample_overlaps = 0;
+   EXPECT_FALSE(agx3b_texture_cliff_retry_better(&base, &cand));
+
+   cand.loop_sample_overlaps = 12;
+   EXPECT_TRUE(agx3b_texture_cliff_retry_better(&base, &cand));
+
+   /* Outside loops, reaching the 104-half (1,024-thread) tier can trade
+    * non-loop overlap, while steps that remain above 104 halves must preserve
+    * multi-tap sample batching. */
+   base = cand = {};
+   base.nonloop_sample_overlaps = 6;
+   EXPECT_TRUE(agx3b_texture_cliff_retry_better(&base, &cand));
+
+   base.has_dense_sample_block = true;
+   base.stats.texture_operations = 49;
+   base.nr_gprs = 134;
+   base.nonloop_sample_overlaps = 230;
+   cand.nr_gprs = 128;
+   cand.nonloop_sample_overlaps = 153;
+   EXPECT_FALSE(agx3b_texture_cliff_retry_better(&base, &cand));
+   EXPECT_FALSE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
+
+   /* Few-texture ALU shaders are unaffected so they can still step down. */
+   base.stats.texture_operations = 2;
+   EXPECT_TRUE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
+   base.stats.texture_operations = 49;
+
+   cand.nonloop_sample_overlaps = 230;
+   EXPECT_TRUE(agx3b_texture_cliff_retry_better(&base, &cand));
+   EXPECT_TRUE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
+
+   cand.nr_gprs = 104;
+   cand.nonloop_sample_overlaps = 153;
+   EXPECT_TRUE(agx3b_texture_cliff_retry_better(&base, &cand));
+   EXPECT_TRUE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
+}
+
+/* Multi-output texture reduction mirroring LSFG-style 3x3 conv compute blocks:
+ * `nr_tex` 2D texture samples (4 channels each) reduced into `nr_outputs`
+ * independent reduction chains (4 outputs per IMAGE_WRITE). In FP16 mode, each
+ * sample narrows to 4 fp16 channels so 36 samples hold 144 halves if all
+ * samples are dragged live before the first store completes; in FP32 mode, 36
+ * samples exceed the 192-half AGX3B register file and spill without slicing. */
+static agx_block *
+build_multi_output_tex_reduction(agx_builder *b, unsigned nr_tex,
+                                 unsigned nr_outputs, bool fp16,
+                                 agx_block *blk = NULL)
+{
+   assert(nr_outputs >= 4 && nr_outputs % 4 == 0);
+   agx_context *ctx = b->shader;
+   if (!blk)
+      blk = agx_start_block(ctx);
+   else
+      b->cursor = agx_after_block(blk);
+
+   agx_index tex_h = agx_temp(ctx, AGX_SIZE_64);
+   if (blk == agx_start_block(ctx)) {
+      agx_index tex_lo = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index tex_hi = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_instr *tc = agx_collect_to(b, tex_h, 2);
+      tc->src[0] = tex_lo;
+      tc->src[1] = tex_hi;
+   } else {
+      /* Only the first block can preload registers. */
+      agx_mov_to(b, tex_h, agx_uniform(28, AGX_SIZE_64));
+   }
+   agx_index smp_h = agx_mov(b, agx_uniform(20, AGX_SIZE_64));
+   agx_index img_h = agx_mov(b, agx_uniform(24, AGX_SIZE_64));
+
+   agx_index base_x = agx_fadd(b, agx_uniform(0, AGX_SIZE_32),
+                               agx_immediate_f(0.5f));
+   agx_index base_y = agx_fadd(b, agx_uniform(2, AGX_SIZE_32),
+                               agx_immediate_f(0.5f));
+   agx_index wr_coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+   agx_instr *wc = agx_collect_to(b, wr_coord, 2);
+   wc->src[0] = agx_uniform(4, AGX_SIZE_32);
+   wc->src[1] = agx_uniform(6, AGX_SIZE_32);
+
+   std::vector<std::array<agx_index, 4>> tap_ch(nr_tex);
+   for (unsigned t = 0; t < nr_tex; ++t) {
+      agx_index cx = agx_fadd(b, base_x, agx_uniform(8, AGX_SIZE_32));
+      agx_index cy = agx_fadd(b, base_y, agx_uniform(10, AGX_SIZE_32));
+      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = cx;
+      col->src[1] = cy;
+
+      agx_index sample = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_texture_sample_to(b, sample, coord, agx_immediate(0),
+                            agx_immediate(0), tex_h, smp_h, agx_null(),
+                            AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0xf, false,
+                            false, false, AGX_GATHER_NONE, false);
+      agx_instr *sp = agx_split(b, 4, sample);
+      for (unsigned c = 0; c < 4; ++c) {
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+         if (fp16) {
+            agx_index h = agx_temp(ctx, AGX_SIZE_16);
+            agx_fadd_to(b, h, sp->dest[c], agx_immediate_f(-0.0f));
+            tap_ch[t][c] = h;
+         } else {
+            tap_ch[t][c] = sp->dest[c];
+         }
+      }
+   }
+
+   std::vector<agx_index> acc(nr_outputs);
+   for (unsigned o = 0; o < nr_outputs; ++o) {
+      acc[o] = agx_mov_imm(b, fp16 ? 16 : 32, 0);
+      for (unsigned t = 0; t < nr_tex; ++t) {
+         agx_index w = agx_uniform(12 + (o & 3) * (fp16 ? 1 : 2),
+                                   fp16 ? AGX_SIZE_16 : AGX_SIZE_32);
+         for (unsigned c = 0; c < 4; ++c)
+            acc[o] = agx_ffma(b, w, tap_ch[t][c], acc[o]);
+      }
+   }
+
+   for (unsigned g = 0; g < nr_outputs; g += 4) {
+      agx_index vals[4];
+      for (unsigned c = 0; c < 4; ++c) {
+         if (fp16) {
+            vals[c] = agx_temp(ctx, AGX_SIZE_32);
+            agx_fadd_to(b, vals[c], acc[g + c], agx_immediate_f(0.0f));
+         } else {
+            vals[c] = acc[g + c];
+         }
+      }
+      agx_index out_vec = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_instr *col = agx_collect_to(b, out_vec, 4);
+      for (unsigned c = 0; c < 4; ++c)
+         col->src[c] = vals[c];
+      agx_instr *wr = agx_image_write(b, out_vec, wr_coord, agx_immediate(0),
+                                      img_h, agx_immediate(g / 4), AGX_DIM_2D,
+                                      false);
+      wr->format = AGX_FORMAT_I32;
+   }
+
+   return blk;
+}
+
+/* Positive test: 36-texture multi-output FP16 compute reduction drops from
+ * ~184 halves (576 threads) to <= 104 halves (1024 threads) with 0 spills
+ * under AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES while preserving
+ * agx_ilp_schedule() multi-sample overlap inside the 1024-thread tier. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       TextureSliceMultiOutputComputeRecovers1024Threads)
+{
+   /* Default mode preserves the texture-cliff bail-out so non-retry compiles
+    * do not perturb texture-sample-only compute blocks unasked. */
+   {
+      struct agx_shader_key key;
+      agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                           AGX_CHIP_G17P, 64);
+      agx_context *ctx = b->shader;
+      agx_block *blk = build_multi_output_tex_reduction(b, 40, 16, true);
+      ctx->sample_sched_mode = agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT;
+      agx_pressure_schedule(ctx);
+      agx_validate(ctx, "after default 40-tex pressure schedule");
+      EXPECT_TRUE(ctx->skipped_texture_cliff);
+      EXPECT_GT(block_peak_halves(ctx, blk), 160);
+      agx_ra(ctx);
+      EXPECT_FALSE(ctx->ra_failed);
+      EXPECT_EQ(agx_occupancy_for_register_count(ctx->max_reg + 1).max_threads,
+                576u);
+   }
+
+   /* Pressure-first textures retry recovers the 576 -> 1024-thread cliff
+    * cleanly with zero spills post-RA and still pipelines multiple texture
+    * samples inside the 104-half budget. */
+   struct agx_shader_key key;
+   agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                        AGX_CHIP_G17P, 64);
+   agx_context *ctx = b->shader;
+   agx_block *blk = build_multi_output_tex_reduction(b, 40, 16, true);
+   ctx->sample_sched_mode =
+      agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES;
+   ctx->occupancy_remat_cap = 160;
+   ctx->compute_split_remat = true;
+
+   agx_pressure_schedule(ctx);
+   agx_validate(ctx, "after texture-slice 36-tex pressure schedule");
+   EXPECT_FALSE(ctx->skipped_texture_cliff);
+   EXPECT_LE(block_peak_halves(ctx, blk), 104);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after texture-slice 36-tex ilp schedule");
+   EXPECT_LE(block_peak_halves(ctx, blk), 104);
+
+   unsigned samples_before_first_ffma = 0;
+   agx_foreach_instr_in_block(blk, I) {
+      if (I->op == AGX_OPCODE_FFMA)
+         break;
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE)
+         samples_before_first_ffma++;
+   }
+   EXPECT_GE(samples_before_first_ffma, 2u);
+
+   agx_ra(ctx);
+   EXPECT_FALSE(ctx->ra_failed);
+   EXPECT_EQ(ctx->out->stats.spills, 0u);
+   EXPECT_EQ(ctx->out->stats.fills, 0u);
+   const unsigned gprs = ctx->max_reg + 1;
+   EXPECT_LE(gprs, 104u);
+   EXPECT_EQ(agx_occupancy_for_register_count(gprs).max_threads, 1024u);
+}
+
+/* Positive test (spill path): 36-texture multi-output FP32 compute reduction
+ * exceeds the 192-half AGX3B register file (~296+ halves) under greedy
+ * scheduling and recovers to <= 104 halves (1024 threads, 0 spills) via
+ * texture-slice spill recovery even in default mode. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       TextureSliceSpillingMultiOutputComputeEliminatesSpills)
+{
+   struct agx_shader_key key;
+   agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                        AGX_CHIP_G17P, 64);
+   agx_context *ctx = b->shader;
+   agx_block *blk = build_multi_output_tex_reduction(b, 36, 16, false);
+   ctx->sample_sched_mode = agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT;
+   ASSERT_GT(block_peak_halves(ctx, blk), 192);
+
+   agx_pressure_schedule(ctx);
+   agx_validate(ctx, "after texture-slice 36-tex fp32 pressure schedule");
+   EXPECT_LE(block_peak_halves(ctx, blk), 104);
+
+   agx_ra(ctx);
+   EXPECT_FALSE(ctx->ra_failed);
+   EXPECT_EQ(ctx->out->stats.spills, 0u);
+   EXPECT_EQ(ctx->out->stats.fills, 0u);
+   const unsigned gprs = ctx->max_reg + 1;
+   EXPECT_LE(gprs, 104u);
+   EXPECT_EQ(agx_occupancy_for_register_count(gprs).max_threads, 1024u);
+}
+
+/* Contrasting control A: texture-heavy compute shader that already fits at
+ * <= 104 halves (1024 threads) does not trigger occupancy-cliff rescheduling
+ * and preserves full latency-hiding texture batching in agx_ilp_schedule(). */
+TEST_F(Agx3bComputeOccupancySchedule,
+       TextureHeavyAlreadyAt1024ThreadsKeepsLatencyBatching)
+{
+   struct agx_shader_key key;
+   agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                        AGX_CHIP_G17P, 64);
+   agx_context *ctx = b->shader;
+   agx_block *blk = build_multi_output_tex_reduction(b, 12, 8, true);
+   ctx->sample_sched_mode = agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT;
+
+   agx_pressure_schedule(ctx);
+   agx_validate(ctx, "after 12-tex sub-104 pressure schedule");
+   EXPECT_FALSE(ctx->skipped_texture_cliff);
+   EXPECT_LE(block_peak_halves(ctx, blk), 104);
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after 12-tex sub-104 ilp schedule");
+
+   unsigned samples_before_first_ffma = 0;
+   agx_foreach_instr_in_block(blk, I) {
+      if (I->op == AGX_OPCODE_FFMA)
+         break;
+      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE)
+         samples_before_first_ffma++;
+   }
+   EXPECT_GE(samples_before_first_ffma, 4u);
+
+   agx_ra(ctx);
+   EXPECT_FALSE(ctx->ra_failed);
+   EXPECT_EQ(ctx->out->stats.spills, 0u);
+   EXPECT_EQ(ctx->out->stats.fills, 0u);
+   EXPECT_LE(ctx->max_reg + 1, 104u);
+}
+
+/* A texture reduction in a middle block, with f32 values that stay live across
+ * it. `nr_pinned` of them come from a value that is dead by the last block, so
+ * nothing can recompute them there. `nr_cheap` come from `seed`, which the last
+ * block still reads, so agx_remat_high_pressure_chains() can move them past the
+ * reduction. */
+static agx_block *
+build_tex_reduction_under_held_values(agx_builder *b, unsigned nr_tex,
+                                      unsigned nr_outputs, bool fp16,
+                                      unsigned nr_pinned, unsigned nr_cheap)
+{
+   agx_context *ctx = b->shader;
+   agx_block *entry = agx_start_block(ctx);
+   agx_block *body = agx_test_block(ctx);
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, body);
+   agx_block_add_successor(body, exit);
+
+   b->cursor = agx_after_block(entry);
+   agx_index seed = agx_preload(b, agx_register(4, AGX_SIZE_32));
+   agx_index dead = agx_preload(b, agx_register(6, AGX_SIZE_32));
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < nr_pinned + nr_cheap; ++i) {
+      held.push_back(agx_fadd(b, i < nr_pinned ? dead : seed,
+                              agx_uniform(32 + 2 * i, AGX_SIZE_32)));
+   }
+
+   build_multi_output_tex_reduction(b, nr_tex, nr_outputs, fp16, body);
+
+   b->cursor = agx_after_block(exit);
+   agx_index sum = seed;
+   for (agx_index value : held)
+      sum = agx_fadd(b, sum, value);
+   agx_unit_test(b, sum);
+   return body;
+}
+
+/* Contrasting control B: when unavoidable live-across accumulator pressure
+ * prevents crossing up into target_tier (144 halves / 704 threads from the
+ * 160-half / 640-thread tier), neither texture slicing nor any later pass can
+ * reach the tier. The retry may lower the pressure of the block, but the
+ * program still does not fit, so agx_compile.c keeps the program it had. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       TextureSliceDeclinesWhenLiveAccumulatorsCannotLiftTier)
+{
+   auto run_mode = [&](enum agx_context::agx_m5_sample_sched_mode mode,
+                       int *peak_out) {
+      struct agx_shader_key key;
+      agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                           AGX_CHIP_G17P, 64);
+      agx_context *ctx = b->shader;
+
+      /* 62 live-across f32 values (61 and the seed) = 124 halves live in and
+       * out of the reduction, plus 8 fp16 outputs + texture/coord temporaries
+       * (~24+ halves) -> irreducible peak > 144 halves even with slicing,
+       * while sitting inside the 160-half (640-thread) or 184-half (576-thread)
+       * tier with target_tier = 144. */
+      agx_block *body =
+         build_tex_reduction_under_held_values(b, 6, 8, true, 61, 0);
+      ctx->sample_sched_mode = mode;
+      ctx->occupancy_remat_cap = 144;
+      ctx->compute_split_remat = true;
+
+      agx_schedule_before_hoist(ctx);
+      agx_validate(ctx, "after unavoidable-accumulator schedule");
+      *peak_out = block_peak_halves(ctx, body);
+
+      agx_ra(ctx);
+      return !ctx->ra_failed && ctx->max_reg + 1 <= 144;
+   };
+
+   int default_peak = 0, retry_peak = 0;
+   EXPECT_FALSE(
+      run_mode(agx_context::AGX_M5_SAMPLE_SCHED_DEFAULT, &default_peak));
+   EXPECT_FALSE(run_mode(
+      agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES, &retry_peak));
+
+   ASSERT_GT(default_peak, 144);
+   ASSERT_LE(default_peak, 192);
+   EXPECT_GT(retry_peak, 144);
+   EXPECT_LE(retry_peak, default_peak);
+}
+
+/* The texture retry keeps a block order that lowers the pressure without
+ * reaching target_tier (104 halves / 1024 threads) by itself. Splitting the
+ * cheap held values frees the rest afterwards. From the original order the same
+ * split is not enough, which is why the pressure-first trial, which skips the
+ * texture block, does not fit. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       TextureCliffRetryKeepsOrderThatLaterPassesFinish)
+{
+   const int cap = 104;
+   auto build = [&](struct agx_shader_key *key, enum agx_chip chip,
+                    enum agx_context::agx_m5_sample_sched_mode mode,
+                    agx_block **body) {
+      agx_builder *b =
+         make_compute_shader(key, AGX_ISA_ENCODING_AGX3B, chip, 64);
+      agx_context *ctx = b->shader;
+      *body = build_tex_reduction_under_held_values(b, 8, 4, false, 28, 12);
+      ctx->sample_sched_mode = mode;
+      ctx->occupancy_remat_cap = cap;
+      ctx->compute_split_remat = true;
+      return ctx;
+   };
+
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      SCOPED_TRACE(testing::Message() << "chip " << chip);
+      struct agx_shader_key key;
+      agx_block *body;
+
+      agx_context *ctx = build(
+         &key, chip, agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST, &body);
+      agx_pressure_schedule(ctx);
+      EXPECT_TRUE(ctx->skipped_texture_cliff);
+      const int skipped_peak = block_peak_halves(ctx, body);
+
+      ctx = build(&key, chip, agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST,
+                  &body);
+      agx_schedule_before_hoist(ctx);
+      agx_validate(ctx, "after pressure-first schedule");
+      EXPECT_GT(block_peak_halves(ctx, body), cap);
+
+      ctx =
+         build(&key, chip,
+               agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES, &body);
+      agx_pressure_schedule(ctx);
+      agx_validate(ctx, "after texture retry pressure schedule");
+      const int retry_peak = block_peak_halves(ctx, body);
+      EXPECT_LT(retry_peak, skipped_peak);
+      EXPECT_GT(retry_peak, cap);
+
+      ctx =
+         build(&key, chip,
+               agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES, &body);
+      agx_schedule_before_hoist(ctx);
+      agx_validate(ctx, "after texture retry schedule");
+      EXPECT_LE(block_peak_halves(ctx, body), cap);
+
+      agx_ra(ctx);
+      EXPECT_FALSE(ctx->ra_failed);
+      EXPECT_EQ(ctx->out->stats.spills, 0u);
+      EXPECT_EQ(ctx->out->stats.fills, 0u);
+      EXPECT_LE(ctx->max_reg + 1, (unsigned)cap);
+      EXPECT_EQ(agx_occupancy_for_register_count(ctx->max_reg + 1).max_threads,
+                1024u);
+   }
+}
+
+/* Contrasting control C: a shader with many independent outputs (48 f32
+ * channels = 96 halves) and few textures (6 samples = 24 fp16 halves) fits
+ * well under 104 halves in output-by-output order, whereas texture-slicing
+ * would inflate live accumulators past 104 halves; verify it stays <= 104
+ * halves (1024 threads) with zero spills. */
+TEST_F(Agx3bComputeOccupancySchedule,
+       TextureSliceManyOutputsFewTexturesNeverRegresses)
+{
+   struct agx_shader_key key;
+   agx_builder *b = make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B,
+                                        AGX_CHIP_G17P, 64);
+   agx_context *ctx = b->shader;
+   agx_block *blk = build_multi_output_tex_reduction(b, 6, 48, false);
+   ctx->sample_sched_mode =
+      agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST_TEXTURES;
+
+   agx_pressure_schedule(ctx);
+   agx_validate(ctx, "after many-outputs few-textures pressure schedule");
+   EXPECT_LE(block_peak_halves(ctx, blk), 104);
+
+   agx_ra(ctx);
+   EXPECT_FALSE(ctx->ra_failed);
+   EXPECT_EQ(ctx->out->stats.spills, 0u);
+   EXPECT_EQ(ctx->out->stats.fills, 0u);
+   EXPECT_LE(ctx->max_reg + 1, 104u);
 }
 
 TEST_F(Agx3bComputeOccupancySchedule, StraightLineLoadHoistRespectsRaStepClamp)
@@ -2078,6 +2632,65 @@ TEST_F(Agx3bComputeOccupancySchedule, Agx3bFlatVertexOverlapsWithinOccupancyStep
    EXPECT_EQ(run_vertex(90, &peak_hi), 1u);
 }
 
+/* A trial may add a control-flow drain outside loops for every four stack
+ * accesses it saves, and one for any smaller saving. A drain in a loop is never
+ * worth it.
+ */
+TEST_F(Agx3bComputeOccupancySchedule, SpillSavingsPayForStraightLineDrains)
+{
+   struct agx_shader_info base = {};
+   base.nr_gprs = 192;
+   base.stats.instrs = base.stats.native = 3700;
+   base.stats.spills = 20;
+   base.stats.fills = 23;
+   base.scratch_size = 80;
+
+   struct agx_shader_info cand = base;
+   cand.stats.spills = 15;
+   cand.stats.fills = 14;
+   cand.scratch_size = 60;
+   cand.stats.cf_drains = 3;
+   EXPECT_TRUE(agx_m5_sampled_sched_better(&base, &cand));
+
+   cand.stats.cf_drains = 4;
+   EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &cand));
+
+   cand.stats.cf_drains = 1;
+   cand.stats.loop_cf_drains = 1;
+   EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &cand));
+
+   cand.stats.loop_cf_drains = 0;
+   cand.stats.spills = 20;
+   cand.stats.fills = 22;
+   EXPECT_TRUE(agx_m5_sampled_sched_better(&base, &cand));
+   cand.stats.cf_drains = 2;
+   EXPECT_FALSE(agx_m5_sampled_sched_better(&base, &cand));
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, SpillSavingWaitSlack)
+{
+   struct agx_shader_info base = {};
+   base.stats.spills = 21;
+   base.stats.fills = 25;
+   base.scratch_size = 80;
+
+   struct agx_shader_info cand = base;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 0u);
+
+   cand.scratch_size = 76;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 1u);
+   cand.stats.fills = 24;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 1u);
+   cand.stats.spills = cand.stats.fills = 1;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 11u);
+   cand.stats.spills = cand.stats.fills = 0;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 11u);
+
+   /* More stack accesses never buy a wait, whatever the frame size. */
+   cand.stats.fills = 47;
+   EXPECT_EQ(agx_spill_saving_wait_slack(&base, &cand), 0u);
+}
+
 /* AGX3B occupancy lifting steps beyond 2 tiers while each trial remains clean,
  * and allows bounded scoreboard wait-carrier slack (1 per 512 native
  * instructions, clamped to [2, 32]) only when spills, scratch, loop drains and
@@ -2301,6 +2914,57 @@ TEST_F(Agx3bComputeOccupancySchedule, PureLocalLoadBlockStaysInOccupancyStep)
    }
 }
 
+/* The same block when more is live than any occupancy step holds, in a program
+ * that will spill. There is no step to stay in, but it must still schedule.
+ */
+TEST_F(Agx3bComputeOccupancySchedule, PureLocalLoadBlockPastTheFile)
+{
+   struct agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, 64);
+   agx_context *ctx = b->shader;
+   agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+   agx_block *body = agx_test_block(ctx);
+   body->loop_header = true;
+   agx_block *exit = agx_test_block(ctx);
+   agx_block_add_successor(entry, body);
+   agx_block_add_successor(body, body);
+   agx_block_add_successor(body, exit);
+
+   b->cursor = agx_after_block(entry);
+   std::vector<agx_index> held;
+   for (unsigned i = 0; i < 160; ++i)
+      held.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+
+   b->cursor = agx_after_block(body);
+   agx_index acc = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_index v = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+      agx_local_load_to(b, v, agx_immediate(i * 16), agx_immediate(0),
+                        AGX_FORMAT_I32, 0xf);
+      agx_instr *sp = agx_split(b, 4, v);
+      for (unsigned c = 0; c < 4; ++c)
+         sp->dest[c] = agx_temp(ctx, AGX_SIZE_32);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = agx_fadd(b, acc, sp->dest[c]);
+   }
+   agx_unit_test(b, acc);
+   agx_jmp_exec_any(b, body);
+
+   b->cursor = agx_after_block(exit);
+   agx_index out = acc;
+   for (agx_index v : held)
+      out = agx_fadd(b, out, v);
+   agx_unit_test(b, out);
+   agx_stop(b);
+
+   const int before = block_peak_halves(ctx, body);
+   ASSERT_GT(before, (int)agx_max_registers_for_occupancy(1));
+
+   agx_ilp_schedule(ctx);
+   agx_validate(ctx, "after scheduling past the file");
+}
+
 /* A single tap plus a buffer read misses both multi-read thresholds.
  * Keep them in flight together and fill their latency with independent ALU.
  */
@@ -2368,7 +3032,7 @@ TEST_F(Agx3bComputeOccupancySchedule, G18gLoadLoopUsesWideFlatWindowWithinStepCa
       agx_shader_key key;
       agx_builder *b =
          make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, wg_x);
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       agx_context *ctx = b->shader;
       agx_block *body = build_device_load_loop(b, held_f32, num_loads);
 
@@ -2418,7 +3082,7 @@ TEST_F(Agx3bComputeOccupancySchedule, G18gLoadLoopWideWindowRespectsModeledRaTie
    agx_shader_key key;
    agx_builder *b =
       make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 128);
-   key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    agx_context *ctx = b->shader;
    agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
    agx_block *body = agx_test_block(ctx);
@@ -2519,7 +3183,7 @@ TEST_F(Agx3bComputeOccupancySchedule, G18gLoadLoopWideWindowRespectsModeledRaTie
    agx_shader_key high_key;
    agx_builder *hb =
       make_compute_shader(&high_key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 128);
-   high_key.dev.emit_agx3d = true;
+   agx_device_key_set_target(&high_key.dev, AGX_CHIP_G18G);
    agx_context *hctx = hb->shader;
    agx_block *hbody = build_device_load_loop(hb, 88, 8);
    agx_validate(hctx, "before g18g 208-tier load loop");

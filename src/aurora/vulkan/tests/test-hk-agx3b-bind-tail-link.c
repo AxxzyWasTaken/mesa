@@ -291,8 +291,16 @@ check_indirect_multi_rollover(size_t stream_size, size_t stream_used,
    const uint64_t buffer = (UINT64_C(1) << 32) - (before_link + start) * stride;
    const uint8_t *first = f.cs.current;
    struct agx_draw draw = agx_draw_indirect(buffer);
-   const uint32_t next = hk_agx3_emit_indirect_multi(
-      &f.cmd, &draw, buffer, stride, start, start + count, NULL);
+   const uint64_t first_addr = hk_cs_current_addr(&f.cs);
+   /* Room for one run only, so the list also has to move to the heap. */
+   struct libagx_vdm_draw_span stack_spans[1];
+   struct hk_vdm_span_list spans = {
+      .spans = stack_spans,
+      .stack_spans = stack_spans,
+      .cap = ARRAY_SIZE(stack_spans),
+   };
+   const uint32_t next = hk_agx3_emit_indirect_multi_spans(
+      &f.cmd, &draw, buffer, stride, start, start + count, NULL, &spans);
 
    CHECK(!vk_command_buffer_has_error(&f.cmd.vk));
    CHECK(next == start + count);
@@ -330,6 +338,26 @@ check_indirect_multi_rollover(size_t stream_size, size_t stream_used,
       CHECK(decoded.primitive == AGX_PRIMITIVE_TRIANGLES);
       CHECK(decoded.indirect_buffer == buffer + (start + i) * stride);
    }
+
+   /* Every record starts where the list says, and the one after the link
+    * includes the bind tail. */
+   CHECK(spans.count > 1 && spans.spans != stack_spans);
+   uint32_t noted = 0;
+   for (uint32_t s = 0; s < spans.count; ++s) {
+      const struct libagx_vdm_draw_span *span = &spans.spans[s];
+      CHECK(span->first == start + noted);
+      for (uint32_t i = 0; i < span->count; ++i, ++noted) {
+         const uint64_t expected =
+            noted < before_link    ? first_addr + noted * body_size
+            : noted == before_link ? f.cs.chunk.gpu
+                                   : f.cs.chunk.gpu + (second - new_chunk) +
+                                        (noted - before_link) * body_size;
+         CHECK(span->base_addr + (uint64_t)i * span->stride == expected);
+      }
+   }
+   CHECK(noted == count);
+   if (spans.spans != stack_spans)
+      free(spans.spans);
 
    fixture_fini(&f);
 }

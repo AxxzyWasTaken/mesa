@@ -23,6 +23,7 @@
 #include "agx_linker.h"
 #include "agx_nir.h"
 #include "agx_nir_lower_vbo.h"
+#include "agx_viewport.h"
 #include "hk_native_descriptor_pack.h"
 #include "nir.h"
 #include "util/hash_table.h"
@@ -45,7 +46,36 @@ enum hk_fs2cs_topology {
 };
 
 #define HK_FS2CS_MAX_COALESCED_BATCH 512u
-#define HK_FS2CS_MAX_PIXELS 600000u
+#define HK_FS2CS_MAX_PIXELS_HAL300 600000u
+/* Classic and HAL200 command streams (AGX2, G15, HAL200) benefit from folding
+ * a 1024x640 top bloom level into the same compute stream. HAL300 typed kicks
+ * have lower per-kick overhead and cross the tile-vs-compute store breakeven
+ * earlier, so keep the tighter 600k cap there. */
+/* On M6 (G18G / AGX3D), hardware 3D tile kicks are much cheaper than earlier
+ * generations, so a standalone full-screen compute pass loses above ~160x160
+ * (32k px) and breaks hardware pass merging on larger same-target sequences,
+ * while passes that coalesce into an open compute stream stay faster through
+ * 512x512 (262k px) without splitting chains into extra VDM/CDM handoffs. */
+#define HK_FS2CS_MAX_PIXELS_AGX3D_STANDALONE 32768u
+#define HK_FS2CS_MAX_PIXELS_AGX3D_COALESCED  262144u
+#define HK_FS2CS_MAX_PIXELS (1024u * 640u)
+
+static inline uint64_t
+hk_fs2cs_max_pixels_for_stream(enum agx_chip chip, bool coalescing)
+{
+   if (agx_chip_is_agx3d(chip))
+      return coalescing ? HK_FS2CS_MAX_PIXELS_AGX3D_COALESCED
+                        : HK_FS2CS_MAX_PIXELS_AGX3D_STANDALONE;
+   if (agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_HAL300)
+      return HK_FS2CS_MAX_PIXELS_HAL300;
+   return HK_FS2CS_MAX_PIXELS;
+}
+
+static inline uint64_t
+hk_fs2cs_max_pixels(enum agx_chip chip)
+{
+   return hk_fs2cs_max_pixels_for_stream(chip, true);
+}
 
 #define HK_FS2CS_MAX_RTS 4
 
@@ -82,6 +112,7 @@ struct hk_fs2cs_params {
    float vp_scale_x, vp_scale_y, vp_trans_x, vp_trans_y;
    float vp_z_scale, vp_z_bias;
    float vp_min_z, vp_max_z;
+   /* In whole pixels: hk_fs2cs_viewport_pixel_range(). */
    float vp_min_x, vp_max_x;
    float vp_min_y, vp_max_y;
 
@@ -105,6 +136,21 @@ struct hk_fs2cs_params {
    uint32_t index_size_B;
    int32_t mip_w, mip_h;
 };
+
+/* The rows or columns that a viewport shows, from *min to *max - 1. These draws
+ * are filled triangles with one sample per pixel, in its center, so this is the
+ * scissor that the same draw gets in a render (hk_viewport_pixel_inset()). The
+ * shader compares pixel centers with it, which are never on an edge.
+ */
+static inline void
+hk_fs2cs_viewport_pixel_range(float start, float size, unsigned limit,
+                              unsigned *min, unsigned *max)
+{
+   const struct agx_pixel_inset center = agx_pixel_inset_samples(0x88, 1);
+
+   agx_viewport_pixel_range(start, start + size, center.left, center.right,
+                            limit, min, max);
+}
 
 /* AGX3B compressed 32x32 compute imageblock + block-store (IMGWBLK) mode.
  * HK_FS2CS_BLOCK_NONE uses scalar bindless_image_store (M5 Gen10 compressed
@@ -167,6 +213,7 @@ struct hk_fs2cs_key {
    uint8_t rt_count;            /* 1..HK_FS2CS_MAX_RTS */
    uint8_t pbe_set;             /* descriptor set slot carrying RT PBEs (+ texs) */
    uint8_t block_fmt;           /* enum hk_fs2cs_block_fmt (0 = scalar PBE) */
+   uint8_t no_compute_cprog;    /* 1 when compute lacks CProg preambles (G15) */
    struct hk_fs2cs_rt_key rts[HK_FS2CS_MAX_RTS];
 };
 
@@ -207,9 +254,13 @@ struct hk_fs2cs_cache {
    struct hk_fs2cs_stats stats;
 };
 
-/* Deferred 1st draw state embedded in struct hk_graphics_state. */
+/* Deferred 1st draw state embedded in struct hk_cmd_buffer. */
 struct hk_fs2cs_pending {
    bool pending;
+   /* The draw came from a secondary command buffer and outlived its
+    * vkCmdExecuteCommands(). The graphics state is what the secondary left
+    * bound, and is invalidated as soon as the draw is recorded. */
+   bool holds_secondary_state;
    bool indexed;
    uint32_t count;
    uint32_t first;
@@ -219,6 +270,10 @@ struct hk_fs2cs_pending {
    struct vk_dynamic_graphics_state saved_dyn;
    struct vk_vertex_input_state saved_vi;
    bool has_saved_vi;
+   /* Set on AGX3D when a standalone pass was refused only by the standalone
+    * pixel budget (<= coalesced budget), so an immediately following eligible
+    * distinct-target pass can open a coalesced FS2CS compute stream. */
+   bool prev_refused_standalone;
 };
 
 /* Chips supported by HK_FS2CS: AGX2 (M1/M2), AGX3B (Gen9), and HAL300 (M5/G18G). */
@@ -347,11 +402,19 @@ bool hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed,
                              uint32_t first_instance);
 void hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
 bool hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd);
+bool hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd,
+                              const struct hk_cs *vdm_cs,
+                              struct hk_cs *open_cs, bool overlaps_open_cs);
 void hk_fs2cs_read_img_scope(const struct hk_cmd_buffer *cmd,
                              const struct hk_shader *vs,
                              const struct hk_shader *fs,
                              uint64_t *read_bloom_out,
                              uint8_t *cdm_ro_stages_out);
+/* Add the images the bound descriptors let a pass of these shaders read to
+ * cs->fs2cs_reads, after its dispatch was recorded in cs. */
+void hk_fs2cs_note_reads(const struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                         const struct hk_shader *vs,
+                         const struct hk_shader *fs);
 
 /* Implemented in hk_cmd_draw.c for fallback replay and VBO root refresh. */
 void hk_fs2cs_replay_draw(struct hk_cmd_buffer *cmd, bool indexed,

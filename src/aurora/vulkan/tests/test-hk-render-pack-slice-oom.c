@@ -7,7 +7,9 @@
  * suffix, or trailing suffix slice fails to grow slice->sync_pass_records,
  * and where the members' timestamps land: a stamp that overflows the
  * packet's stamp slots is carried only on chips that complete a barrier-only
- * compute command, and a lone stamp always takes the packet's slot.
+ * compute command, and a lone stamp always takes the packet's slot. A barrier
+ * that chains to one of an earlier member ends a run only if the packed render
+ * could lose a wait.
  */
 
 #undef NDEBUG
@@ -30,7 +32,7 @@ void *__real_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
                                            unsigned growbytes);
 void *__wrap_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
                                            unsigned growbytes);
-void __wrap_util_flush_range_no_fence(const void *start, size_t size);
+void __wrap_util_flush_inval_range_no_fence(const void *start, size_t size);
 void __wrap_util_post_flush_fence(void);
 
 static struct hk_queue *active_queue;
@@ -53,7 +55,7 @@ __wrap_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
 }
 
 void
-__wrap_util_flush_range_no_fence(const void *start, size_t size)
+__wrap_util_flush_inval_range_no_fence(const void *start, size_t size)
 {
    (void)start;
    (void)size;
@@ -561,7 +563,8 @@ check_cond(bool cond, const char *expr, int line)
 
 /* End-to-end submit-time lead_ts detachment across hk_render_pack_runs() and
  * hk_lead_ts_detach_submit(), including preserve_pack_load, pre_gfx ordering,
- * SIMULTANEOUS_USE immutability, and HK_LEAD_TS_DETACH=0 escape hatch. */
+ * SIMULTANEOUS_USE immutability, and kernels without
+ * DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS. */
 static void
 test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
 {
@@ -579,9 +582,7 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
    };
 
    const uint64_t saved_features = dev->dev.params.features;
-   const bool saved_detach = dev->lead_ts_detach_enabled;
    dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
-   dev->lead_ts_detach_enabled = true;
 
    const uint16_t lead_mask = HK_SYNC_ALL | HK_SYNC_STAMP | HK_SYNC_QRESET;
    const struct agx_timestamp_req lead_req = {
@@ -686,8 +687,8 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
       CHECK(v0->timestamp.vtx_end.handle == lead_req.handle &&
             v0->sync.lead_ts_defer);
 
-      /* Escape hatch (HK_LEAD_TS_DETACH=0): packs without detaching lead_ts. */
-      dev->lead_ts_detach_enabled = false;
+      /* Without COMPUTE_NO_QUERY_ACCESS: packs without detaching lead_ts. */
+      dev->dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
       struct vk_queue_submit eff_off = {0};
       CHECK(hk_render_pack_runs(dev, &q, &submit, &eff_off));
       CHECK(eff_off.command_buffer_count == 2);
@@ -698,7 +699,7 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
          list_first_entry(&pkt_off->control_streams, struct hk_cs, node);
       CHECK(pcs_off->timestamp.vtx_end.handle == lead_req.handle &&
             (pcs_off->sync.dep_ta[HK_SYNC_VDM].prior & HK_SYNC_GFX) != 0);
-      dev->lead_ts_detach_enabled = true;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
 
       cleanup_queue_rpack(&q);
       hk_queue_lead_ts_detach_free(&q);
@@ -812,8 +813,7 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
    }
 
    /* 2. Unpacked standalone / SIMULTANEOUS_USE heavy CBs via
-    *    hk_lead_ts_detach_submit(), submitted twice in one submit +
-    *    HK_LEAD_TS_DETACH=0 escape hatch. */
+    *    hk_lead_ts_detach_submit(), submitted twice in one submit. */
    {
       struct hk_cmd_buffer *cb_sim = new_cb(dev);
       cb_sim->usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
@@ -847,12 +847,12 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
       q.sync.exact_prior = true;
       q.ts_carrier_bo = &carrier;
 
-      /* Escape hatch: HK_LEAD_TS_DETACH=0 refuses detach. */
-      dev->lead_ts_detach_enabled = false;
+      /* A kernel without COMPUTE_NO_QUERY_ACCESS refuses detach. */
+      dev->dev.params.features &= ~DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
       CHECK(!hk_lead_ts_detach_submit(dev, &q, &submit, &eff));
-      dev->lead_ts_detach_enabled = true;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
 
-      /* Enabled: both occurrences of SIMULTANEOUS_USE CB detach independently
+      /* Supported: both occurrences of SIMULTANEOUS_USE CB detach independently
        * without mutating cb_sim. */
       CHECK(hk_lead_ts_detach_submit(dev, &q, &submit, &eff));
       CHECK(eff.command_buffer_count == 2);
@@ -965,7 +965,6 @@ test_lead_ts_detach_submit_and_render_pack(struct hk_device *dev)
    }
 
    dev->dev.params.features = saved_features;
-   dev->lead_ts_detach_enabled = saved_detach;
 }
 
 static struct hk_cmd_buffer *
@@ -1487,6 +1486,108 @@ test_scissor_dbias_table_merge(enum agx_chip chip)
    fini_mock_bo_dev(&dev);
 }
 
+/* A render in each of two command buffers. The first command buffer makes later
+ * transfer work wait for `carried` on subqueue `sq`, and the second render
+ * waits for `prior` there. */
+struct chain {
+   unsigned sq;
+   uint16_t carried, prior;
+   /* The first command buffer has another render, which transfer work waits
+    * for, before the one that is packed, or post-graphics work after it. */
+   bool prefix, post;
+};
+
+/* Whether the renders form one, and what that one waits for on `sq`. */
+static bool
+packs_after_barriers(struct hk_device *dev, const struct chain *c,
+                     uint16_t *waits)
+{
+   struct hk_cmd_buffer *cb0, *cb1 = make_single_split(dev, 5, NULL);
+   struct hk_sync_dep carried = {.prior = c->carried};
+   if (c->prefix) {
+      cb0 = new_cb(dev);
+      struct hk_cs *prefix = add_vdm(cb0, dev->dev.chip, 2, NULL, false);
+      add_vdm(cb0, dev->dev.chip, 3, NULL, true);
+      cb0->render_pack.tail = true;
+      cb0->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+      init_pass(&cb0->render_pack.tail_pass);
+      if (c->carried && c->sq == HK_SYNC_VDM)
+         carried.cut = prefix;
+   } else {
+      cb0 = make_single_split(dev, 3, NULL);
+   }
+   if (c->post) {
+      struct hk_cs *render =
+         list_last_entry(&cb0->control_streams, struct hk_cs, node);
+      struct hk_cs *post = talloc(sizeof(*post));
+      post->cmd = cb0;
+      post->type = HK_CS_CDM;
+      post->stats.cmds = 1;
+      post->sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+      post->sync.seq = render->sync.seq + 1;
+      post->sync.heap_slot = render->sync.heap_slot = 1;
+      list_addtail(&post->node, &cb0->control_streams);
+   }
+   cb0->sync.req[util_logbase2(HK_SYNC_XFER)][c->sq] = carried;
+   struct hk_cs *render =
+      list_first_entry(&cb1->control_streams, struct hk_cs, node);
+   render->sync.dep[c->sq].prior = c->prior;
+
+   struct vk_command_buffer *cbs[] = {&cb0->vk, &cb1->vk};
+   struct vk_queue_submit submit = {
+      .command_buffers = cbs,
+      .command_buffer_count = 2,
+   };
+   struct vk_queue_submit eff = {0};
+   struct hk_queue q = {0};
+   const bool packs = hk_render_pack_runs(dev, &q, &submit, &eff);
+   *waits = 0;
+   if (packs) {
+      const struct hk_cmd_buffer *packet =
+         container_of(eff.command_buffers[eff.command_buffer_count - 1],
+                      struct hk_cmd_buffer, vk);
+      const struct hk_cs *packed = hk_render_pack_find_vdm(packet, NULL, NULL);
+      assert(packed && packed->render_pack_members == 2);
+      *waits = packed->sync.dep[c->sq].prior;
+   }
+   cleanup_queue_rpack(&q);
+   return packs;
+}
+
+/* FRAGMENT -> COPY in one command buffer, COPY -> COLOR_ATTACHMENT in the next.
+ * The packed render waits for what the second barrier chains to, so the chain
+ * does not split it. It does if it can lead to work that the packed render
+ * cannot wait for. */
+static void
+test_barrier_chain(struct hk_device *dev)
+{
+   const uint16_t from_gfx = HK_SYNC_GFX, from_copy = HK_SYNC_XFER;
+   uint16_t waits;
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      struct chain c = {.sq = sq};
+      assert(packs_after_barriers(dev, &c, &waits) && !waits);
+      c = (struct chain){.sq = sq, .carried = from_gfx};
+      assert(packs_after_barriers(dev, &c, &waits) && !waits);
+      c = (struct chain){.sq = sq, .prior = from_copy};
+      assert(packs_after_barriers(dev, &c, &waits) && waits == from_copy);
+      c.carried = from_gfx;
+      assert(packs_after_barriers(dev, &c, &waits) &&
+             waits == (from_gfx | from_copy));
+
+      /* An earlier render of the first command buffer is not in the packet. */
+      c = (struct chain){.sq = sq, .prior = from_copy, .prefix = true};
+      assert(packs_after_barriers(dev, &c, &waits));
+      c.carried = from_gfx;
+      assert(!packs_after_barriers(dev, &c, &waits));
+
+      /* Post-graphics work is compute work behind the packed render. */
+      c = (struct chain){.sq = sq, .prior = from_copy, .post = true};
+      assert(packs_after_barriers(dev, &c, &waits));
+      c.carried = from_gfx;
+      assert(packs_after_barriers(dev, &c, &waits) == (sq == HK_SYNC_VDM));
+   }
+}
+
 int
 main(void)
 {
@@ -1510,6 +1611,7 @@ main(void)
       test_last_member_stamp_has_slot(&dev);
       test_lead_ts_detach_submit_and_render_pack(&dev);
       test_timestamp_only_cb_intervening_pack(&dev);
+      test_barrier_chain(&dev);
       test_scissor_dbias_table_merge(chips[i]);
    }
    test_scissor_dbias_table_merge(AGX_CHIP_G13G);

@@ -14,6 +14,10 @@
  *  - 6 varying components (<= 8), 4 flat read + 2 unused (counts_32 = 0x402),
  *  - 6 varying components (<= 8), 2 linear read + 4 unused (counts_32 = 0x20004).
  *
+ * Also draws with a fragment shader that reads only flat inputs into a render
+ * without colour (depth and stencil, or no attachment at all), and with three
+ * flat inputs beside a colour.
+ *
  * Under g17s-kernel with ASAHI_SHIM_M5_EXPECT_VALID=1, every flushed batch
  * also passes the M5 kernel admission checks.
  */
@@ -123,6 +127,25 @@ build_fs_flat_two(const char *name, gl_varying_slot slot0,
                                 .io_semantics.location = slot1,
                                 .io_semantics.num_slots = 1);
    nir_def *c = nir_fadd(&b, c0, c1);
+   nir_store_output(&b, c, nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
+                    .io_semantics.location = FRAG_RESULT_DATA0,
+                    .io_semantics.num_slots = 1);
+   nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+   return b.shader;
+}
+
+static nir_shader *
+build_fs_flat_three(const char *name)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options, "%s", name);
+   nir_def *c = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f);
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *in = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0), .base = i,
+                                   .io_semantics.location = VARYING_SLOT_VAR0 + i,
+                                   .io_semantics.num_slots = 1);
+      c = nir_fadd(&b, c, nir_replicate(&b, in, 4));
+   }
    nir_store_output(&b, c, nir_imm_int(&b, 0), .base = 0, .write_mask = 0xf,
                     .io_semantics.location = FRAG_RESULT_DATA0,
                     .io_semantics.num_slots = 1);
@@ -291,6 +314,36 @@ main(void)
             build_vs("vs_6comp_linear", 4, 2, 0),
             build_fs_linear_var1("fs_linear_var1"),
             (2u << 16) | 4u);
+
+   /* Case 5: three flat inputs of one component each */
+   run_case(pipe, "three-flat-inputs-fs",
+            build_vs("vs_3comp_flat", 1, 1, 1),
+            build_fs_flat_three("fs_flat_three"),
+            3u << 8);
+
+   /* Case 6: a render without colour. Only flat inputs, at most eight
+    * components: once with depth and stencil attached, once with nothing. */
+   struct pipe_resource zs_templ = templ;
+   zs_templ.format = PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+   zs_templ.bind = PIPE_BIND_DEPTH_STENCIL;
+   struct pipe_resource *zs = screen->resource_create(screen, &zs_templ);
+   CHECK(zs);
+   for (unsigned attached = 0; attached < 2; ++attached) {
+      struct pipe_framebuffer_state no_colour = {
+         .width = 64, .height = 64, .layers = 1, .samples = 1,
+      };
+      if (attached) {
+         no_colour.zsbuf.texture = zs;
+         no_colour.zsbuf.format = zs->format;
+      }
+      pipe->set_framebuffer_state(pipe, &no_colour);
+      run_case(pipe, attached ? "no-colour-zs-flat-fs" : "no-attachment-flat-fs",
+               build_vs("vs_4comp_flat", 4, 0, 0),
+               build_fs_flat_one("fs_flat_var0", VARYING_SLOT_VAR0),
+               4u << 8);
+   }
+   pipe->set_framebuffer_state(pipe, &fb);
+   pipe_resource_reference(&zs, NULL);
 
    pipe->bind_rasterizer_state(pipe, NULL);
    pipe->bind_blend_state(pipe, NULL);

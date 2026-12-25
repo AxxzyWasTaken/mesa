@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "util/bitscan.h"
+#include "util/u_math.h"
 #include "util/u_atomic.h"
 #include "util/macros.h"
 #include "hk_cmd_buffer.h"
@@ -30,18 +31,15 @@
  *   HK_PACK_MAX_STATIC_WORK, and at most one looping-shader stream per packet;
  *   see hk_pack.h) while hk_pack_attachment_limit() enforces the kernel's
  *   max_attachments UAPI limit whenever reported.
- * - G15 streams end with an ordering barrier or wide-visibility strong flush
- *   (agx_chip_cdm_wide_visibility()) and AGX3's 4-byte terminate; boundaries
- *   upgrade the trailing barrier in place, subject to the same planner work
- *   and max_attachments caps.
- * - G16, G17P (HAL200), and non-M5 HAL300 (G18G) streams pack where the
- *   caches are qualified (!hk_cdm_caches_pending()). On G17P, whose caches
- *   are tagged by virtual address, hk_pack_runs() passes hk_cdm_alias_scope(dev)
- *   to the boundary and tail flushes so aliased mappings get the memory-scoped
- *   form. G18G launches each end in an inline flags=5 strong flush and
- *   hk_pack_runs() caps runs at HK_G18_BATCH_LAUNCHES while combining
- *   g18_compute_resources. G17A, whose caches are still pending
- *   (hk_cdm_caches_pending()), keeps no boundary.
+ * - G15 streams end with an ordering barrier or a strong flush and AGX3's
+ *   4-byte terminate; boundaries upgrade the trailing barrier in place, subject
+ *   to the same planner work and max_attachments caps.
+ * - G16, G17P (HAL200), and non-M5 HAL300 (G18G) streams pack. On G17P, whose
+ *   caches are tagged by virtual address, hk_pack_runs() passes
+ *   hk_cdm_alias_scope(dev) to the boundary and tail flushes so aliased
+ *   mappings get the memory-scoped form. G18G launches each end in an inline
+ *   flags=5 strong flush and hk_pack_runs() caps runs at HK_G18_BATCH_LAUNCHES
+ *   while combining g18_compute_resources.
  */
 static size_t
 hk_pack_cdm_terminate_size(enum agx_chip chip)
@@ -112,11 +110,9 @@ hk_pack_boundary(const struct hk_device *dev)
    switch (agx_chip_command_stream_generation(chip)) {
    case AGX_CS_GENERATION_AGX2:
    case AGX_CS_GENERATION_G15:
-      return HK_PACK_BOUNDARY_STRONG_FLUSH;
    case AGX_CS_GENERATION_HAL200:
    case AGX_CS_GENERATION_HAL300:
-      return !hk_cdm_caches_pending(dev) ? HK_PACK_BOUNDARY_STRONG_FLUSH
-                                         : HK_PACK_BOUNDARY_NONE;
+      return HK_PACK_BOUNDARY_STRONG_FLUSH;
    default:
       return HK_PACK_BOUNDARY_NONE;
    }
@@ -135,7 +131,8 @@ hk_compute_pair_stream_eligible(const struct hk_cs *cs)
     * (hk_cdm_note_alias_site()), so on a single-dispatch stream every alias
     * site is on the trailing barrier.  When hk_pack_runs() fuses a pair it
     * holds host_alias.patch_lock, discards both original tails, and emits a
-    * fresh fused dispatch + hk_cdm_visibility_flush(..., hk_cdm_alias_scope()). */
+    * fresh fused dispatch, whose boundary decides its memory scope as it does
+    * for a copied stream. */
    return cs && cs->type == HK_CS_CDM && cs->compute_pair &&
           cs->stats.cmds == 1 && cs->stats.calls == 1 &&
           cs->pack_dispatches == 1 && !cs->stream_linked &&
@@ -181,16 +178,60 @@ hk_pack_member_static_work(const struct hk_cs *cs, bool query_reset)
 }
 
 bool
-hk_pack_stream_copy_eligible(const struct hk_cs *cs, bool alias_scope)
+hk_pack_stream_copy_eligible(const struct hk_cs *cs)
 {
    if (!cs->alias_sites)
       return true;
 
-   /* A packet's copy cannot be patched on a later alias activation. Also
-    * check the recording owner: alias_live can rise before the patcher has
-    * acquired the exclusive lock and strengthened this stream. */
+   /* Nothing patches a packet once it is built, so its copy of every site has
+    * to be written with it (hk_pack_scope_alias_sites()). That takes each site
+    * the stream counts to be in the recording's list and inside the bytes that
+    * are copied. */
    const struct hk_cmd_buffer *owner = cs->stream_owner ?: cs->cmd;
-   return alias_scope && owner && p_atomic_read(&owner->alias_patched);
+   if (!owner || cs->stream_linked)
+      return false;
+
+   const uint8_t *start = cs->start, *end = cs->current;
+   uint32_t found = 0;
+   util_dynarray_foreach(&owner->alias_sites, const struct hk_alias_site, site) {
+      const uint8_t *word = (const uint8_t *)site->word;
+      found += word >= start && word < end;
+   }
+   return found == cs->alias_sites;
+}
+
+void
+hk_pack_scope_alias_sites(struct hk_cs *packet, void *copy,
+                          const struct hk_cs *item, const void *item_end)
+{
+   if (!item->alias_sites)
+      return;
+
+   const struct hk_cmd_buffer *owner = item->stream_owner ?: item->cmd;
+   const uint8_t *start = item->start, *end = item_end;
+   uint8_t *dst = copy;
+
+   /* The merge folds an opening barrier into the record before the copy. */
+   const size_t copied = (uint8_t *)packet->current - dst;
+   const size_t skip = (size_t)(end - start) - copied;
+   assert(skip == 0 || skip == AGX3_CDM_BARRIER_SIZE);
+   const uint8_t *tail = (uint8_t *)packet->current - AGX3_CDM_BARRIER_SIZE;
+
+   util_dynarray_foreach(&owner->alias_sites, const struct hk_alias_site, site) {
+      const uint8_t *word = (const uint8_t *)site->word;
+      if (word < start || word >= end)
+         continue;
+
+      const size_t offset = word - start;
+      uint8_t *to = offset < skip ? dst - AGX3_CDM_BARRIER_SIZE
+                                  : dst + (offset - skip);
+      if (to != tail)
+         agx3_cmdstream_store_le32(to, site->value);
+   }
+
+   /* The packet has no site left that a patch would have to reach. */
+   assert(packet->alias_sites >= item->alias_sites);
+   packet->alias_sites -= item->alias_sites;
 }
 
 const struct hk_cs *
@@ -214,13 +255,6 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
 
    const struct hk_cs *cs =
       list_first_entry(&cmd->control_streams, struct hk_cs, node);
-   /* Compute pair fusion can replace a whole dispatch and its trailing
-    * barrier without copying either. The emission path checks again if
-    * fusion does not take place. */
-   if (!hk_pack_stream_copy_eligible(cs, hk_cdm_alias_scope(dev)) &&
-       !hk_compute_pair_stream_eligible(cs))
-      return NULL;
-
    const bool query_reset = hk_pack_is_query_reset_stream(cs);
    const unsigned kinds = cs->sync.kind & ~HK_SYNC_GFX_MEM;
    if (cs->type != HK_CS_CDM || !kinds ||
@@ -249,6 +283,7 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
        (cs->g17p_timestamp_query && !query_reset) ||
        cs->gen1_native_rq || cs->as_build || cs->imm_writes.size ||
        cs->pending_indirect.size ||
+       (agx_chip_indirect_geometry_flush(dev->dev.chip) && cs->has_indirect_groups) ||
        cs->g18_dispatch_sealed || cs->cdm_barrier_split)
       return NULL;
 
@@ -295,6 +330,22 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
       }
    }
 
+   /* Leave unpatched recordings with many alias patch sites unpacked so
+    * packing does not trade one saved command for dozens of memory-wide
+    * flushes. Once patched, its barriers are already strong so skip the cap. */
+   if (cs->alias_sites > HK_PACK_MAX_UNPATCHED_ALIAS_SITES) {
+      const struct hk_cmd_buffer *owner = cs->stream_owner ?: cs->cmd;
+      if (!owner || !p_atomic_read(&owner->alias_patched))
+         return NULL;
+   }
+
+   /* Last, since it reads the recording's patch sites. Compute pair fusion can
+    * replace a whole dispatch and its trailing barrier without copying either.
+    * The emission path checks again if fusion does not take place. */
+   if (!hk_pack_stream_copy_eligible(cs) &&
+       !hk_compute_pair_stream_eligible(cs))
+      return NULL;
+
    return cs;
 }
 
@@ -338,19 +389,64 @@ hk_pack_cacheable_cmd(const struct hk_cmd_buffer *cmd)
    return !cs->pack_loops;
 }
 
+/* The classes whose carried render requirement goes beyond the one compute and
+ * transfer streams both take (hk_sync_queue_carried()) after cmd, given the
+ * classes and the render kinds before it. */
+static uint16_t
+hk_pack_cmd_carried(const struct hk_cmd_buffer *cmd, uint16_t render_kinds,
+                    uint16_t carried)
+{
+   struct {
+      const struct hk_cs *cut;
+      uint16_t prior, chain;
+   } tail[HK_SYNC_NUM_KINDS];
+   for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+      const struct hk_sync_dep *req = &cmd->sync.req[k][HK_SYNC_VDM];
+      tail[k].cut = req->cut;
+      tail[k].prior = req->prior & render_kinds;
+      tail[k].chain = hk_sync_chain_kinds_any(req->prior) & carried;
+   }
+
+   uint16_t raised = 0;
+   for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+      if (!tail[k].cut && !tail[k].prior && !tail[k].chain)
+         continue;
+      bool every = true;
+      u_foreach_bit(c, HK_SYNC_COMPUTE | HK_SYNC_XFER) {
+         every &= tail[k].cut == tail[c].cut &&
+                  tail[k].prior == tail[c].prior &&
+                  tail[k].chain == tail[c].chain;
+      }
+      if (!every)
+         raised |= BITFIELD_BIT(k);
+   }
+   /* Barriers the resolver adds to these classes (hk_sync_resolve_submit()). */
+   if (cmd->sync.att_barrier_vdm)
+      raised |= HK_SYNC_GFX_FRAG;
+   if (cmd->sync.frag_img_barrier_vtx_max_vdm)
+      raised |= HK_SYNC_GFX_IMG;
+   /* What both classes chain with, every such stream takes from here on. */
+   const uint16_t settled = tail[util_logbase2(HK_SYNC_COMPUTE)].chain &
+                            tail[util_logbase2(HK_SYNC_XFER)].chain;
+   return (carried & ~settled) | raised;
+}
+
 static void
 hk_pack_describe(struct hk_pack_member *member, const struct hk_cmd_buffer *cmd,
                  const struct hk_cs *cs, uint16_t render_kinds,
-                 size_t terminate_size, bool empty_bridge)
+                 uint16_t carried, size_t terminate_size, bool empty_bridge)
 {
    memset(member, 0, sizeof(*member));
    if (!cs) {
       if (!empty_bridge)
          return;
       member->empty = true;
-      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k)
-         member->render_tail[k] =
-            cmd->sync.req[k][HK_SYNC_VDM].prior & render_kinds;
+      for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+         const uint16_t prior = cmd->sync.req[k][HK_SYNC_VDM].prior;
+         member->render_tail[k] = prior & render_kinds;
+         member->chain_tail[k] = hk_sync_chain_kinds_any(prior);
+      }
+      member->carried = carried;
       member->render_ran = render_kinds != 0;
       return;
    }
@@ -364,9 +460,14 @@ hk_pack_describe(struct hk_pack_member *member, const struct hk_cmd_buffer *cmd,
       (const uint8_t *)cs->current - (const uint8_t *)cs->start - terminate_size;
    member->kinds = cs->sync.kind;
    member->render_waits = cs->sync.dep[HK_SYNC_VDM].prior & render_kinds;
-   for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k)
-      member->render_tail[k] =
-         cmd->sync.req[k][HK_SYNC_VDM].prior & render_kinds;
+   member->chain_waits =
+      hk_sync_chain_kinds_any(cs->sync.dep[HK_SYNC_VDM].prior);
+   for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+      const uint16_t prior = cmd->sync.req[k][HK_SYNC_VDM].prior;
+      member->render_tail[k] = prior & render_kinds;
+      member->chain_tail[k] = hk_sync_chain_kinds_any(prior);
+   }
+   member->carried = carried;
    member->render_ran = render_kinds != 0;
    member->query_reset = hk_pack_is_query_reset_stream(cs);
 }
@@ -388,31 +489,84 @@ hk_pack_describe_submit(struct hk_pack_member *members,
    const enum hk_pack_boundary boundary = hk_pack_boundary(dev);
    const size_t terminate_size = hk_pack_cdm_terminate_size(dev->dev.chip);
    uint16_t render_kinds = hk_sync_queue_kinds(sync, HK_SYNC_VDM);
+   uint16_t carried = hk_sync_queue_carried(sync, HK_SYNC_VDM);
    for (unsigned i = 0; i < n; ++i) {
       const struct hk_cs *cs =
          cmds[i] ? hk_pack_run_member(dev, cmds[i], terminate, atomics) : NULL;
       const bool empty_bridge = !cs && boundary != HK_PACK_BOUNDARY_NONE &&
                                 cmds[i] && hk_pack_is_empty_bridge(cmds[i]);
-      hk_pack_describe(&members[i], cmds[i], cs, render_kinds, terminate_size,
-                       empty_bridge);
-      if (cmds[i])
+      hk_pack_describe(&members[i], cmds[i], cs, render_kinds, carried,
+                       terminate_size, empty_bridge);
+      if (cmds[i]) {
+         carried = hk_pack_cmd_carried(cmds[i], render_kinds, carried);
          render_kinds |= hk_sync_cmd_kinds(cmds[i], HK_SYNC_VDM);
+      }
       eligible += cs != NULL;
    }
    return eligible;
 }
 
-/* The render kinds the tails `tails` make a packet of kinds `kinds` wait
- * for: hk_pack_fold_member() folds a member's tail of each destination class
- * the packet's stream belongs to, as the resolver applies carried
- * requirements (hk_sync_full_kinds()). */
-static uint16_t
-hk_pack_tail(const uint16_t tails[HK_SYNC_NUM_KINDS], uint16_t kinds)
+/* What a dependency waits for on the render subqueue: kinds of renders, and
+ * classes whose requirement comes from before the run. */
+struct hk_pack_waits {
+   uint16_t render, carried;
+};
+
+/* The tails of a run's members, per destination class. */
+struct hk_pack_tails {
+   struct hk_pack_waits tail[HK_SYNC_NUM_KINDS];
+   /* The classes with a tail, and those carried in from before the run. */
+   uint16_t any, carried;
+};
+
+static bool
+hk_pack_waits_within(struct hk_pack_waits w, struct hk_pack_waits limit)
 {
-   uint16_t tail = 0;
-   u_foreach_bit(k, hk_sync_full_kinds(kinds))
-      tail |= tails[k];
-   return tail;
+   return !(w.render & ~limit.render) && !(w.carried & ~limit.carried);
+}
+
+/* The waits of a dependency on the render kinds `render` that chains with the
+ * classes `chain`, after the run's members so far. */
+static struct hk_pack_waits
+hk_pack_chained(const struct hk_pack_tails *tails, uint16_t render,
+                uint16_t chain)
+{
+   struct hk_pack_waits w = {render, chain & tails->carried};
+   u_foreach_bit(k, chain & tails->any) {
+      w.render |= tails->tail[k].render;
+      w.carried |= tails->tail[k].carried;
+   }
+   return w;
+}
+
+static void
+hk_pack_add_tails(struct hk_pack_tails *tails, const struct hk_pack_member *m)
+{
+   /* The barriers of one member are already chained with each other. */
+   const struct hk_pack_tails before = *tails;
+   for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+      const struct hk_pack_waits w =
+         hk_pack_chained(&before, m->render_tail[k], m->chain_tail[k]);
+      tails->tail[k].render |= w.render;
+      tails->tail[k].carried |= w.carried;
+      if (w.render || w.carried)
+         tails->any |= BITFIELD_BIT(k);
+   }
+}
+
+/* What the tails make a packet of kinds `kinds` wait for:
+ * hk_pack_fold_member() folds a member's tail of each destination class the
+ * packet's stream belongs to, as the resolver applies carried requirements
+ * (hk_sync_full_kinds()). */
+static struct hk_pack_waits
+hk_pack_tail(const struct hk_pack_tails *tails, uint16_t kinds)
+{
+   struct hk_pack_waits w = {0};
+   u_foreach_bit(k, hk_sync_full_kinds(kinds) & tails->any) {
+      w.render |= tails->tail[k].render;
+      w.carried |= tails->tail[k].carried;
+   }
+   return w;
 }
 
 /* Whether `m` may start a run on its own. */
@@ -444,11 +598,12 @@ hk_pack_within_bounds(const struct hk_pack_member *m,
  * must wait for no render kind beyond those the first member waits for,
  * counting the tails of the members before it for the packet's kinds, which
  * the packet waits for as the separate commands would
- * (hk_pack_fold_member()). Once the render subqueue ran work, a member must
- * not add synchronization kinds either: the packet would take on the
- * requirements carried in for them from earlier command buffers. Otherwise
- * the member starts a new packet. This changes only how much is packed, never
- * which waits are kept.
+ * (hk_pack_fold_member()). The same holds for the classes whose carried
+ * requirements those dependencies chain with. Once the render subqueue ran
+ * work, a member must not add synchronization kinds either: the packet would
+ * take on the requirements carried in for them from earlier command buffers.
+ * Otherwise the member starts a new packet. This changes only how much is
+ * packed, never which waits are kept.
  */
 unsigned
 hk_pack_plan(const struct hk_pack_member *members, unsigned n,
@@ -474,7 +629,9 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
                              : HK_PACK_MAX_DISPATCHES;
    size_t resources = 0;
    uint32_t attachments = 0;
-   uint16_t kinds = 0, waits = 0, tails[HK_SYNC_NUM_KINDS] = {0};
+   uint16_t kinds = 0;
+   struct hk_pack_waits waits = {0};
+   struct hk_pack_tails tails = {0};
    bool unbounded_loops = false;
    bool run_query_reset = false;
    bool run_intersector = false;
@@ -495,8 +652,9 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
          m->query_reset == run_query_reset &&
          (!m->query_reset || ((m->kinds ^ kinds) & ~HK_SYNC_GFX_MEM) == 0) &&
          !(m->render_ran && (m->kinds & ~kinds)) &&
-         !((m->render_waits | hk_pack_tail(tails, kinds | m->kinds)) &
-           ~waits) &&
+         hk_pack_waits_within(
+            hk_pack_chained(&tails, m->render_waits, m->chain_waits), waits) &&
+         hk_pack_waits_within(hk_pack_tail(&tails, kinds | m->kinds), waits) &&
          !(unbounded_loops && cs->pack_loops) &&
          !(m_unbounded && obs_ns > 0) &&
          m_obs <= HK_PACK_MAX_OBS_NS - obs_ns &&
@@ -524,8 +682,7 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
          resources += cs->compute_resources.size;
          attachments += cs->compute_attachments.count;
          kinds |= m->kinds;
-         for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k)
-            tails[k] |= m->render_tail[k];
+         hk_pack_add_tails(&tails, m);
          unbounded_loops |= m_unbounded;
          run_intersector |= cs->m5_native_rq;
          run_max_workgroup =
@@ -538,13 +695,14 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
        * packet when its tail adds no render wait for the run's kinds beyond
        * what the packet already waits on. Trailing bridges are trimmed on
        * close so every run begins and ends on a real compute stream. */
-      const bool bridge = !cs && m && m->empty && run.count &&
-                          !(hk_pack_tail(m->render_tail, kinds) & ~waits);
-      if (bridge) {
-         run.count++;
-         for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k)
-            tails[k] |= m->render_tail[k];
-         continue;
+      if (!cs && m && m->empty && run.count) {
+         struct hk_pack_tails bridged = tails;
+         hk_pack_add_tails(&bridged, m);
+         if (hk_pack_waits_within(hk_pack_tail(&bridged, kinds), waits)) {
+            run.count++;
+            tails = bridged;
+            continue;
+         }
       }
 
       /* Close the open run; a single real member stays an ordinary command,
@@ -585,8 +743,11 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
          resources = cs->compute_resources.size;
          attachments = cs->compute_attachments.count;
          kinds = m->kinds;
-         waits = m->render_waits;
-         memcpy(tails, m->render_tail, sizeof(tails));
+         /* It takes the carried requirements of its own classes too. */
+         tails = (struct hk_pack_tails){.carried = m->carried};
+         waits = hk_pack_chained(&tails, m->render_waits,
+                                 m->chain_waits | hk_sync_full_kinds(kinds));
+         hk_pack_add_tails(&tails, m);
          unbounded_loops = m_unbounded;
          run_query_reset = m->query_reset;
          run_intersector = cs->m5_native_rq;
@@ -639,9 +800,53 @@ hk_pack_init_packet(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->end = start + bytes;
    cs->addr = addr;
    cs->root_size = bytes;
+   hk_cs_put_host_write_flush(dev, cs);
    cs->sync.seq = 1;
    cs->visible_completion = visible_completion;
    hk_drm_attachment_set_init(&cs->compute_attachments);
+}
+
+/* What the members folded so far leave for later work on one subqueue: per
+ * class the kinds before the packet, and the classes that wait for the packet
+ * itself. A dependency of the next member chains with it, as the resolver
+ * chains separate command buffers (hk_sync_chain_kinds()). */
+struct hk_pack_left {
+   uint16_t prior[HK_SYNC_NUM_KINDS];
+   uint16_t any, cut;
+};
+
+static struct hk_pack_left
+hk_pack_left(const struct hk_cmd_buffer *packet, unsigned sq)
+{
+   struct hk_pack_left left = {0};
+   for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
+      left.prior[k] = packet->sync.req[k][sq].prior;
+      if (left.prior[k])
+         left.any |= BITFIELD_BIT(k);
+      if (packet->sync.req[k][sq].cut)
+         left.cut |= BITFIELD_BIT(k);
+   }
+   return left;
+}
+
+static uint16_t
+hk_pack_chain(const struct hk_pack_left *left, uint16_t prior)
+{
+   uint16_t kinds = prior;
+   u_foreach_bit(k, hk_sync_chain_kinds(prior) & left->any)
+      kinds |= left->prior[k];
+   /* Of the renders transfer work waits for, a dependency narrowed to memory
+    * writers takes over those, as the resolver does (chain_writers()). */
+   if ((prior & HK_SYNC_XFER_MEM) &&
+       (left->prior[util_logbase2(HK_SYNC_XFER)] &
+        (HK_SYNC_GFX | HK_SYNC_COMPUTE)))
+      kinds |= HK_SYNC_GFX_MEM;
+   /* The same for a vertex half and what the compute stages wait for. */
+   if (prior & HK_SYNC_CHAIN_COMPUTE_MEM) {
+      u_foreach_bit(k, (HK_SYNC_COMPUTE | HK_SYNC_CHAIN_COMPUTE) & left->any)
+         kinds |= hk_sync_vertex_prior(left->prior[k]);
+   }
+   return kinds;
 }
 
 void
@@ -654,20 +859,23 @@ hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       return;
 
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
-      cs->sync.dep[sq].prior |= item->sync.dep[sq].prior;
+      const struct hk_pack_left left = hk_pack_left(packet, sq);
+      cs->sync.dep[sq].prior |= hk_pack_chain(&left, item->sync.dep[sq].prior);
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          const struct hk_sync_dep *req = &source->sync.req[k][sq];
-         packet->sync.req[k][sq].prior |= req->prior;
-         /* A prior-only tail can name work already in this packet;
-          * later command buffers then wait for the packet. */
-         if (req->cut ||
+         const uint16_t prior = hk_pack_chain(&left, req->prior);
+         packet->sync.req[k][sq].prior |= prior;
+         /* A prior-only tail can name work already in this packet, or chain
+          * with one that does; later command buffers then wait for the
+          * packet. */
+         if (req->cut || (hk_sync_chain_kinds(req->prior) & left.cut) ||
              (sq == HK_SYNC_CDM && (req->prior & *preceding_kinds)))
             packet->sync.req[k][sq].cut = cs;
          /* The members after this one wait for its tail, as separate
           * command buffers would: the resolver applies a carried
           * requirement to each destination class of a stream. */
          if (!last && (hk_sync_full_kinds(cs->sync.kind) & BITFIELD_BIT(k)))
-            cs->sync.dep[sq].prior |= req->prior;
+            cs->sync.dep[sq].prior |= prior;
       }
    }
    packet->sync.has_gpu_query_reset |= source->sync.has_gpu_query_reset;
@@ -707,13 +915,16 @@ hk_pack_fold_empty_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       return;
 
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      const struct hk_pack_left left = hk_pack_left(packet, sq);
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          const struct hk_sync_dep *req = &source->sync.req[k][sq];
-         packet->sync.req[k][sq].prior |= req->prior;
-         if (sq == HK_SYNC_CDM && (req->prior & *preceding_kinds))
+         const uint16_t prior = hk_pack_chain(&left, req->prior);
+         packet->sync.req[k][sq].prior |= prior;
+         if ((hk_sync_chain_kinds(req->prior) & left.cut) ||
+             (sq == HK_SYNC_CDM && (req->prior & *preceding_kinds)))
             packet->sync.req[k][sq].cut = cs;
          if (hk_sync_full_kinds(cs->sync.kind) & BITFIELD_BIT(k))
-            cs->sync.dep[sq].prior |= req->prior;
+            cs->sync.dep[sq].prior |= prior;
       }
    }
 }

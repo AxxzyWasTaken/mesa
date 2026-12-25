@@ -375,3 +375,104 @@ TEST_F(nir_loop_unroll_test, partial_unroll_oob_load_zero_init)
    EXPECT_EQ(4, count_used_instr(nir_op_flt));
    EXPECT_EQ(1, count_unused_instr(nir_op_flt));
 }
+
+/* loop { before; if (i >= trips) break; after; i++; }, with `before` and
+ * `after` multiplications.
+ */
+static nir_loop *
+build_counted_loop(nir_builder *b, unsigned trips, unsigned before,
+                   unsigned after)
+{
+   nir_def *x = nir_load_ubo(b, 1, 32, nir_imm_int(b, 0), nir_imm_int(b, 0),
+                             (gl_access_qualifier)0, 0, 0, 0, 16);
+   nir_def *init = nir_imm_int(b, 0);
+   nir_loop *loop = nir_push_loop(b);
+   nir_block *top = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+   nir_block *head = nir_loop_first_block(loop);
+
+   nir_phi_instr *i = nir_phi_instr_create(b->shader);
+   nir_def_init(&i->instr, &i->def, 1, 32);
+   nir_phi_instr_add_src(i, top, init);
+
+   for (unsigned n = 0; n < before; n++)
+      x = nir_fmul(b, x, x);
+
+   nir_break_if(b, nir_ige(b, &i->def, nir_imm_int(b, trips)));
+
+   for (unsigned n = 0; n < after; n++)
+      x = nir_fmul(b, x, x);
+
+   nir_def *next = nir_iadd_imm(b, &i->def, 1);
+   nir_phi_instr_add_src(i, nir_cursor_current_block(b->cursor), next);
+   nir_pop_loop(b, loop);
+
+   b->cursor = nir_after_phis(head);
+   nir_builder_instr_insert(b, &i->instr);
+   nir_validate_shader(b->shader, NULL);
+   return loop;
+}
+
+/* More than the unroller accepts for any trip count. */
+static const int large_body = 2000;
+
+TEST_F(nir_loop_unroll_test, large_body_runs_once)
+{
+   build_counted_loop(&bld, 1, 0, large_body);
+
+   ASSERT_TRUE(nir_opt_loop_unroll(bld.shader));
+   nir_validate_shader(bld.shader, NULL);
+   EXPECT_EQ(0, count_loops());
+   EXPECT_EQ(large_body, count_instr(nir_op_fmul));
+}
+
+TEST_F(nir_loop_unroll_test, hinted_body_runs_once)
+{
+   nir_loop *loop = build_counted_loop(&bld, 1, 0, 8);
+   loop->control = nir_loop_control_dont_unroll;
+
+   ASSERT_TRUE(nir_opt_loop_unroll(bld.shader));
+   nir_validate_shader(bld.shader, NULL);
+   EXPECT_EQ(0, count_loops());
+   EXPECT_EQ(8, count_instr(nir_op_fmul));
+}
+
+TEST_F(nir_loop_unroll_test, hinted_body_before_exit_runs_once)
+{
+   nir_loop *loop = build_counted_loop(&bld, 0, large_body, 8);
+   loop->control = nir_loop_control_dont_unroll;
+
+   ASSERT_TRUE(nir_opt_loop_unroll(bld.shader));
+   nir_opt_dead_cf(bld.shader);
+   nir_opt_dce(bld.shader);
+   nir_validate_shader(bld.shader, NULL);
+   EXPECT_EQ(0, count_loops());
+}
+
+/* Both parts of the body run, so there would be two copies of the first. */
+TEST_F(nir_loop_unroll_test, hinted_header_runs_twice)
+{
+   nir_loop *loop = build_counted_loop(&bld, 1, 8, 8);
+   loop->control = nir_loop_control_dont_unroll;
+
+   EXPECT_FALSE(nir_opt_loop_unroll(bld.shader));
+   EXPECT_EQ(1, count_loops());
+   EXPECT_EQ(16, count_instr(nir_op_fmul));
+}
+
+TEST_F(nir_loop_unroll_test, large_header_runs_twice)
+{
+   build_counted_loop(&bld, 1, large_body, 8);
+
+   EXPECT_FALSE(nir_opt_loop_unroll(bld.shader));
+   EXPECT_EQ(1, count_loops());
+}
+
+TEST_F(nir_loop_unroll_test, hinted_body_runs_twice)
+{
+   nir_loop *loop = build_counted_loop(&bld, 2, 0, 8);
+   loop->control = nir_loop_control_dont_unroll;
+
+   EXPECT_FALSE(nir_opt_loop_unroll(bld.shader));
+   EXPECT_EQ(1, count_loops());
+   EXPECT_EQ(8, count_instr(nir_op_fmul));
+}

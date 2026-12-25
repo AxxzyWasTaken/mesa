@@ -42,16 +42,10 @@ jobs:
           'ubicloud-standard-30-arm' ||
           github.repository == 'aurora-silicon/mesa' &&
           'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
-    # fc44 reuses the asahi.yml CI image (build deps preinstalled).
-    container: ${{ inputs.fedora == '45' && 'registry.fedoraproject.org/fedora:45' || 'ghcr.io/aurora-silicon/mesa-ci:fedora44' }}
+    # The images of ci-image.yml, with the build dependencies installed.
+    container: ghcr.io/aurora-silicon/mesa-ci:fedora${{ inputs.fedora }}
     timeout-minutes: 90
     steps:
-      - name: Install build dependencies
-        if: inputs.fedora == '45'
-        run: |
-          dnf -y install dnf-plugins-core git ccache clang libglvnd-egl zstd tar
-          dnf -y builddep mesa
-
       - name: Check out
         uses: actions/checkout@v4
         with:
@@ -59,6 +53,34 @@ jobs:
           path: src
           fetch-depth: 1
           persist-credentials: false
+
+      # Builds of all commits share this cache. Only commits of the source
+      # repository add to it.
+      - name: Check that the commit is on a branch of the source repository
+        id: origin
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ github.repository }}
+          TRUNK: aurora-wip
+        run: |
+          set -euo pipefail
+          commit=$(git -c safe.directory='*' -C src rev-parse HEAD) python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
+          import json, os, sys, urllib.request
+          def api(path):
+              request = urllib.request.Request(
+                  f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['SOURCE']}/{path}",
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
+              with urllib.request.urlopen(request, timeout=30) as reply:
+                  return json.load(reply)
+          commit, own = os.environ["commit"], False
+          try:
+              own = bool(api(f"commits/{commit}/branches-where-head")) or api(
+                  f"compare/{os.environ['TRUNK']}...{commit}?per_page=1")["status"] in ("behind", "identical")
+          except (OSError, ValueError, KeyError) as error:
+              print(f"Not saving the compiler cache: {error}", file=sys.stderr)
+          print("own=" + str(own).lower())
+          PY
 
       - name: Restore the compiler cache
         id: objects
@@ -134,7 +156,7 @@ jobs:
             END { print "save-cache=" (miss * 20 > hit + miss ? "true" : "false") }' | tee -a "$GITHUB_OUTPUT"
 
       - name: Save the compiler cache if over 5 % of it is new
-        if: steps.build.outputs.save-cache == 'true'
+        if: steps.origin.outputs.own == 'true' && steps.build.outputs.save-cache == 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cache/ccache

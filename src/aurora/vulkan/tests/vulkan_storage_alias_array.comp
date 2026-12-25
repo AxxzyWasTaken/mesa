@@ -1,0 +1,22 @@
+/* Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+#version 450
+// vulkan_storage_alias_store.comp for every layer of an array view; the seed differs per layer.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform writeonly image2DArray img;
+layout(push_constant) uniform PC { uint seed; uint mode; uint w; uint h; } pc;
+void main()
+{
+   uvec3 p = gl_GlobalInvocationID;
+   if (p.x >= pc.w || p.y >= pc.h)
+      return;
+   uint hsh = (p.x * 73856093u) ^ (p.y * 19349663u) ^ ((pc.seed + p.z) * 83492791u);
+   if (pc.mode == 1u && (hsh % 7u) != 0u)
+      return;
+   if (pc.mode >= 2u && ((p.x + p.y) & 1u) != pc.mode - 2u)
+      return;
+   vec4 v = vec4(float((hsh >> 0) & 4u) * 0.25, float((hsh >> 3) & 3u) * 0.25,
+                 float((hsh >> 6) & 3u) * 0.25, float((hsh >> 9) & 1u));
+   imageStore(img, ivec3(p), v);
+}

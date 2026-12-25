@@ -2,6 +2,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include <gtest/gtest.h>
+#include <vector>
 #include "agx_builder.h"
 #include "agx_test.h"
 extern "C" {
@@ -16,7 +17,8 @@ cap_for(enum agx_isa_encoding encoding, bool emit_agx3d = false)
 {
    agx_device_key dev = {};
    dev.encoding = encoding;
-   dev.emit_agx3d = emit_agx3d;
+   if (emit_agx3d)
+      agx_device_key_set_target(&dev, AGX_CHIP_G18G);
    return agx_sampled_compute_register_cap(&dev);
 }
 
@@ -25,7 +27,8 @@ tight_cap_for(enum agx_isa_encoding encoding, bool emit_agx3d = false)
 {
    agx_device_key dev = {};
    dev.encoding = encoding;
-   dev.emit_agx3d = emit_agx3d;
+   if (emit_agx3d)
+      agx_device_key_set_target(&dev, AGX_CHIP_G18G);
    return agx_sampled_compute_register_cap_tight(&dev);
 }
 
@@ -51,7 +54,6 @@ TEST(SampledComputeRegisterCap, DerivedFromFileAndOccupancy)
    /* AGX3D also has static TPS and a 252-half file; launches without
     * optional_spills keep the cap off. */
    EXPECT_EQ(cap_for(AGX_ISA_ENCODING_AGX3C, true), 160u);
-   EXPECT_EQ(cap_for(AGX_ISA_ENCODING_AGX3D), 160u);
 
    /* No register file, no cap. */
    EXPECT_EQ(cap_for(AGX_ISA_ENCODING_UNKNOWN), 0u);
@@ -60,7 +62,6 @@ TEST(SampledComputeRegisterCap, DerivedFromFileAndOccupancy)
    EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_AGX3C), 144u);
    EXPECT_EQ(agx_occupancy_for_register_count(144).max_threads, 704u);
    EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_AGX3C, true), 144u);
-   EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_AGX3D), 144u);
    EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_AGX2), 0u);
    EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_AGX3B), 0u);
    EXPECT_EQ(tight_cap_for(AGX_ISA_ENCODING_UNKNOWN), 0u);
@@ -72,16 +73,13 @@ TEST(SampledComputeRegisterCap, DerivedFromFileAndOccupancy)
  * launch without optional_spills works from the whole file. */
 static void
 build_sampled_compute_air(void *mem, agx_builder **b_out, agx_shader_key *key,
-                          enum agx_isa_encoding encoding, enum agx_chip chip,
-                          bool emit_agx3d, unsigned ra_budget_cut,
+                          enum agx_chip chip, unsigned ra_budget_cut,
                           unsigned sampled_cap_level, bool optional_spills,
                           unsigned tex_loads, unsigned live_vals)
 {
    agx_builder *b = agx_test_builder(mem);
    *key = {};
-   key->dev.encoding = encoding;
-   key->dev.chip = chip;
-   key->dev.emit_agx3d = emit_agx3d;
+   agx_device_key_set_target(&key->dev, chip);
    key->has_scratch = true;
    key->optional_spills = optional_spills;
    b->shader->key = key;
@@ -132,17 +130,15 @@ build_sampled_compute_air(void *mem, agx_builder **b_out, agx_shader_key *key,
 }
 
 static void
-allocate_sampled_compute(enum agx_isa_encoding encoding, enum agx_chip chip,
-                         unsigned ra_budget_cut, unsigned *max_reg,
-                         unsigned *scratch_B, bool optional_spills = true,
-                         unsigned tex_loads = 4, bool emit_agx3d = false)
+allocate_sampled_compute(enum agx_chip chip, unsigned ra_budget_cut,
+                         unsigned *max_reg, unsigned *scratch_B,
+                         bool optional_spills = true, unsigned tex_loads = 4)
 {
    void *mem = ralloc_context(NULL);
    agx_builder *b = NULL;
    agx_shader_key key = {};
-   build_sampled_compute_air(mem, &b, &key, encoding, chip, emit_agx3d,
-                             ra_budget_cut, false, optional_spills, tex_loads,
-                             84);
+   build_sampled_compute_air(mem, &b, &key, chip, ra_budget_cut, false,
+                             optional_spills, tex_loads, 84);
 
    agx_ra(b->shader);
    ASSERT_FALSE(b->shader->ra_failed);
@@ -156,12 +152,12 @@ TEST(SampledComputeRegisterCap, RetryAfterFailedAllocationUsesWholeFile)
    unsigned max_reg, scratch_B;
 
    ASSERT_NO_FATAL_FAILURE(allocate_sampled_compute(
-      AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, 0, &max_reg, &scratch_B));
+      AGX_CHIP_G17C, 0, &max_reg, &scratch_B));
    EXPECT_LT(max_reg, 160u);
    EXPECT_GT(scratch_B, 0u);
 
    ASSERT_NO_FATAL_FAILURE(allocate_sampled_compute(
-      AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, 16, &max_reg, &scratch_B));
+      AGX_CHIP_G17C, 16, &max_reg, &scratch_B));
    EXPECT_GE(max_reg, 160u);
    EXPECT_EQ(scratch_B, 0u);
 }
@@ -169,21 +165,12 @@ TEST(SampledComputeRegisterCap, RetryAfterFailedAllocationUsesWholeFile)
 /* A launch that cannot take the cap's spills keeps the whole file. */
 TEST(SampledComputeRegisterCap, NoCapWithoutOptionalSpills)
 {
-   struct {
-      enum agx_isa_encoding encoding;
-      enum agx_chip chip;
-      bool emit_agx3d;
-   } targets[] = {
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, false},
-      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
-   };
-
-   for (const auto &t : targets) {
-      SCOPED_TRACE(t.chip);
+   for (enum agx_chip chip : {AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
       unsigned max_reg, scratch_B;
 
       ASSERT_NO_FATAL_FAILURE(allocate_sampled_compute(
-         t.encoding, t.chip, 0, &max_reg, &scratch_B, false, 4, t.emit_agx3d));
+         chip, 0, &max_reg, &scratch_B, false));
       EXPECT_GE(max_reg, 160u);
       EXPECT_EQ(scratch_B, 0u);
    }
@@ -197,8 +184,7 @@ TEST(SampledComputeRegisterCap, NoCapBelowTextureThreshold)
       unsigned max_reg, scratch_B;
 
       ASSERT_NO_FATAL_FAILURE(allocate_sampled_compute(
-         AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, 0, &max_reg, &scratch_B, true,
-         tex_loads));
+         AGX_CHIP_G17C, 0, &max_reg, &scratch_B, true, tex_loads));
       EXPECT_GE(max_reg, 160u);
       EXPECT_EQ(scratch_B, 0u);
    }
@@ -302,8 +288,8 @@ TEST(SampledComputeRegisterCap, RetryOnSpillExhaustionUsesWholeFile)
       void *mem = ralloc_context(NULL);
       agx_builder *b = NULL;
       agx_shader_key key = {};
-      build_sampled_compute_air(mem, &b, &key, AGX_ISA_ENCODING_AGX3C,
-                                AGX_CHIP_G17C, false, 0, false, true, 4, 1115);
+      build_sampled_compute_air(mem, &b, &key, AGX_CHIP_G17C, 0, false, true, 4,
+                                1115);
       key.max_scratch_B = 4096;
       agx_ra(b->shader);
       EXPECT_TRUE(b->shader->ra_failed);
@@ -312,9 +298,8 @@ TEST(SampledComputeRegisterCap, RetryOnSpillExhaustionUsesWholeFile)
       ralloc_free(mem);
 
       mem = ralloc_context(NULL);
-      build_sampled_compute_air(mem, &b, &key, AGX_ISA_ENCODING_AGX3C,
-                                AGX_CHIP_G17C, false, 0, AGX_SAMPLED_CAP_OFF,
-                                true, 4, 1115);
+      build_sampled_compute_air(mem, &b, &key, AGX_CHIP_G17C, 0,
+                                AGX_SAMPLED_CAP_OFF, true, 4, 1115);
       key.max_scratch_B = 4096;
       agx_ra(b->shader);
       EXPECT_FALSE(b->shader->ra_failed);
@@ -535,14 +520,14 @@ TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
                          AGX_FORMAT_I32, 0x1);
       }
       EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
-      key.dev.emit_agx3d = false;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17C);
       ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_LOOSE;
       EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
-      key.dev.emit_agx3d = true;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
       EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
-      key.dev.emit_agx3d = false;
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17C);
       ralloc_free(mem);
    }
 }
@@ -552,9 +537,9 @@ TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
  * threads rather than dropping to 384-448. */
 TEST(SampledComputeRegisterCap, ExcessiveTightSpillsRetryAtLooseCap)
 {
-   /* 4 texture loads and 86 live 32-bit values (~172 halves): at 144 halves
+   /* 4 texture loads and 90 live 32-bit values (~180 halves): at 144 halves
     * the spill traffic exceeds the per-sample budget, at 160 it fits. */
-   nir_shader *nir = build_agx3c_sampled_compute_nir(4, 86);
+   nir_shader *nir = build_agx3c_sampled_compute_nir(4, 90);
    ASSERT_NE(nir, nullptr);
 
    agx_shader_key key = {};
@@ -699,9 +684,8 @@ TEST(SampledComputeRegisterCap, DenseCapSkips136When16HalfAlignmentRequired)
       void *g18_mem = ralloc_context(NULL);
       agx_builder *gb = NULL;
       agx_shader_key gkey = {};
-      build_sampled_compute_air(g18_mem, &gb, &gkey, AGX_ISA_ENCODING_AGX3C,
-                                AGX_CHIP_G18G, true, 0, AGX_SAMPLED_CAP_DENSE,
-                                true, 4, 80);
+      build_sampled_compute_air(g18_mem, &gb, &gkey, AGX_CHIP_G18G, 0,
+                                AGX_SAMPLED_CAP_DENSE, true, 4, 80);
       unsigned lvl = AGX_SAMPLED_CAP_DENSE;
       EXPECT_EQ(agx_sampled_compute_cap_for_ctx(gb->shader, &lvl), 144u);
       EXPECT_EQ(lvl, AGX_SAMPLED_CAP_TIGHT);
@@ -1477,38 +1461,283 @@ TEST(M5ComputeRegisterRetry, StraightLineSpillsMayBuyRTOccupancy)
    narrow.ra_spill_bytes = 120;
    narrow.device_loads = 820;
    narrow.stats.native = 13660;
-   EXPECT_TRUE(agx_m5_rt_straight_spill_worthwhile(&wide, &narrow));
+   EXPECT_TRUE(agx_rt_straight_spill_worthwhile(&wide, &narrow));
 
    agx_shader_info bad = narrow;
    bad.loop_ra_spill_ops = AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS;
-   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&wide, &bad));
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&wide, &bad));
 
    /* A few loop spills are fine: later rematerialization can remove them. */
    agx_shader_info few = narrow;
    few.loop_ra_spill_ops = few.innermost_loop_ra_spill_ops = 9;
-   EXPECT_TRUE(agx_m5_rt_straight_spill_worthwhile(&wide, &few));
+   EXPECT_TRUE(agx_rt_straight_spill_worthwhile(&wide, &few));
 
    bad = narrow;
    bad.ra_spill_bytes = AGX_M5_RT_STRAIGHT_SPILL_SCRATCH_B + 4;
-   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&wide, &bad));
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&wide, &bad));
 
    bad = narrow;
    bad.ra_spill_ops = bad.stats.instrs / 64 + 1;
-   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&wide, &bad));
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&wide, &bad));
 
    bad = narrow;
    bad.device_loads = 900;
-   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&wide, &bad));
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&wide, &bad));
 
    /* 176 and 184 halves admit the same threads. */
    bad = narrow;
    bad.nr_gprs = 176;
-   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&wide, &bad));
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&wide, &bad));
 
-   /* A kernel already at the default budget keeps its schedule. */
-   agx_shader_info fits = wide;
-   fits.nr_gprs = 160;
-   EXPECT_FALSE(agx_m5_rt_straight_spill_worthwhile(&fits, &narrow));
+   /* A large kernel may wait in its loops a few times more, */
+   wide.stats.loop_cf_drains = 6;
+   agx_shader_info waits = narrow;
+   waits.stats.loop_cf_drains = 6 + 13200 / 4096;
+   EXPECT_TRUE(agx_rt_straight_spill_worthwhile(&wide, &waits));
+   waits.stats.loop_cf_drains++;
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&wide, &waits));
+
+   /* and a short one not at all. */
+   agx_shader_info short_wide = wide, short_narrow = narrow;
+   short_wide.stats.native = short_narrow.stats.native = 4095;
+   short_narrow.stats.loop_cf_drains = 6;
+   EXPECT_TRUE(agx_rt_straight_spill_worthwhile(&short_wide, &short_narrow));
+   short_narrow.stats.loop_cf_drains = 7;
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&short_wide, &short_narrow));
+   wide.stats.loop_cf_drains = 0;
+
+   /* A kernel that fits the default budget may spill for 30 % more threads. */
+   for (unsigned gprs : {152u, 160u}) {
+      agx_shader_info fits = wide;
+      fits.nr_gprs = gprs;
+      EXPECT_TRUE(agx_rt_straight_spill_needed(&fits));
+      EXPECT_TRUE(agx_rt_straight_spill_worthwhile(&fits, &narrow));
+   }
+
+   /* From 704 threads on, 832 are too few more to pay for the spills. */
+   for (unsigned gprs : {144u, 136u, 128u}) {
+      agx_shader_info fits = wide;
+      fits.nr_gprs = gprs;
+      EXPECT_FALSE(agx_rt_straight_spill_needed(&fits));
+      EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&fits, &narrow));
+   }
+
+   /* A kernel that spills in loops with a larger budget is not tried. */
+   agx_shader_info loops = wide;
+   loops.loop_ra_spill_ops = AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS;
+   EXPECT_FALSE(agx_rt_straight_spill_needed(&loops));
+}
+
+TEST(M5ComputeRegisterRetry, StraightLineSpillMultiTierLadder)
+{
+   agx_shader_info base = {};
+   base.nr_gprs = 184; /* 576 threads */
+   base.ra_spill_ops = 4;
+   base.ra_spill_bytes = 8;
+   base.device_loads = 800;
+   base.stats.instrs = 5000;
+   base.stats.native = 5200;
+   base.stats.texture_operations = 32;
+
+   /* From 576 threads (184h): 128 (832t, +44%), 136 (768t, +33%), and
+    * 144 (704t, +22%) all clear the +20% bar; 160 (640t, +11%) does not. */
+   EXPECT_TRUE(agx_rt_straight_spill_needed_for_budget(&base, 128));
+   EXPECT_TRUE(agx_rt_straight_spill_needed_for_budget(&base, 136));
+   EXPECT_TRUE(agx_rt_straight_spill_needed_for_budget(&base, 144));
+   EXPECT_FALSE(agx_rt_straight_spill_needed_for_budget(&base, 160));
+
+   for (unsigned tier : {128u, 136u, 144u}) {
+      agx_shader_info cand = base;
+      cand.nr_gprs = tier;
+      cand.ra_spill_ops = 48;
+      cand.ra_spill_bytes = 96;
+      cand.loop_ra_spill_ops = 4;
+      cand.stats.native = 5400;
+      EXPECT_TRUE(
+         agx_rt_straight_spill_worthwhile_for_budget(&base, &cand, tier));
+   }
+
+   /* Even if budget=128 was requested, a trial that only lands at 160h (640t)
+    * from 184h (576t) must be rejected because achieved gain is < 20%. */
+   agx_shader_info weak_trial = base;
+   weak_trial.nr_gprs = 160;
+   weak_trial.ra_spill_ops = 20;
+   weak_trial.ra_spill_bytes = 32;
+   EXPECT_FALSE(
+      agx_rt_straight_spill_worthwhile_for_budget(&base, &weak_trial, 128));
+   EXPECT_FALSE(
+      agx_rt_straight_spill_worthwhile_for_budget(&base, &weak_trial, 160));
+
+   /* From 512 threads (208h): 160h (640t, +25%) clears the +20% bar too. */
+   agx_shader_info base208 = base;
+   base208.nr_gprs = 208;
+   EXPECT_TRUE(agx_rt_straight_spill_needed_for_budget(&base208, 160));
+   EXPECT_TRUE(
+      agx_rt_straight_spill_worthwhile_for_budget(&base208, &weak_trial, 160));
+
+   /* From 640 threads (160h): 128 (832t, +30%) and 136 (768t, +20%) pass;
+    * 144 (704t, +10%) does not. */
+   agx_shader_info base160 = base;
+   base160.nr_gprs = 160;
+   EXPECT_TRUE(agx_rt_straight_spill_needed_for_budget(&base160, 128));
+   EXPECT_TRUE(agx_rt_straight_spill_needed_for_budget(&base160, 136));
+   EXPECT_FALSE(agx_rt_straight_spill_needed_for_budget(&base160, 144));
+
+   agx_shader_info cand136 = base160;
+   cand136.nr_gprs = 136;
+   cand136.ra_spill_ops = 40;
+   cand136.ra_spill_bytes = 64;
+   EXPECT_TRUE(
+      agx_rt_straight_spill_worthwhile_for_budget(&base160, &cand136, 136));
+
+   /* From 704 threads (144h): even 128 (832t, +18%) is rejected. */
+   agx_shader_info base144 = base;
+   base144.nr_gprs = 144;
+   EXPECT_FALSE(agx_rt_straight_spill_needed_for_budget(&base144, 128));
+   EXPECT_FALSE(agx_rt_straight_spill_needed_for_budget(&base144, 136));
+}
+
+/* End-to-end compile check: a high-pressure RT compute kernel with straight-line
+ * live values across a traversal loop compiles cleanly on G17C (reclaiming
+ * high occupancy through the straight-spill ladder), G18G, and G16G. */
+TEST(M5ComputeRegisterRetry, StraightLineSpillCompileSafetyAcrossTargets)
+{
+   glsl_type_singleton_init_or_ref();
+
+   const struct {
+      enum agx_chip chip;
+      unsigned max_regs;
+      bool gen1_rt;
+   } targets[] = {
+      {AGX_CHIP_G17C, AGX3C_NUM_REGS, false},
+      {AGX_CHIP_G18G, AGX3D_NUM_REGS, false},
+      {AGX_CHIP_G16G, AGX3B_NUM_REGS, true},
+   };
+
+   for (const auto &t : targets) {
+      SCOPED_TRACE(t.chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "rt_straight_spill_e2e");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_iadd_imm(&b, nir_u2u64(&b, nir_ishl_imm(&b, gid, 8)),
+                                   0x200000000ull);
+      nir_def *trip = nir_load_global(&b, 1, 32, base, .align_mul = 4);
+
+      /* Many straight-line values live across a ray-traversal block, plus
+       * reorderable buffer loads that LCA sinking can pull closer to use. */
+      nir_def *live[84];
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i) {
+         nir_def *v = nir_load_global(&b, 1, 32,
+                                      nir_iadd_imm(&b, base, 4 + i * 4),
+                                      .access = (enum gl_access_qualifier)(
+                                         ACCESS_NON_WRITEABLE |
+                                         ACCESS_CAN_REORDER),
+                                      .align_mul = 4);
+         live[i] = nir_iadd_imm(&b, nir_imul_imm(&b, v, 3 + (i & 7)), i);
+      }
+
+      nir_variable *acc_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, acc_var, nir_imm_int(&b, 0), 1);
+      nir_variable *it_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "it");
+      nir_store_var(&b, it_var, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *it = nir_load_var(&b, it_var);
+         nir_push_if(&b, nir_uge(&b, it, trip));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         if (t.gen1_rt) {
+            nir_intersect_ray_gen1_agx(&b, nir_imm_int64(&b, 1),
+                                       nir_load_preamble(&b, 1, 64, .base = 12),
+                                       nir_iadd_imm(&b, gid, 0x210000),
+                                       nir_imm_int(&b, 0), .base = 123);
+         } else {
+            nir_intersect_ray_agx(&b, nir_imm_int64(&b, 0x100),
+                                  nir_imm_int64(&b, 0x200),
+                                  nir_imm_int(&b, AGX3_RT_M5_QUERY_HEADER_INSTANCE),
+                                  nir_imm_int(&b, 0), gid);
+         }
+         nir_store_var(&b, acc_var,
+                       nir_iadd(&b, nir_load_var(&b, acc_var), it), 1);
+         nir_store_var(&b, it_var, nir_iadd_imm(&b, it, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *sum = nir_load_var(&b, acc_var);
+      for (int i = (int)ARRAY_SIZE(live) - 1; i >= 0; --i)
+         sum = nir_ixor(&b, nir_iadd(&b, sum, live[i]),
+                        nir_ishl_imm(&b, live[i], 1));
+      nir_store_global(&b, sum, base, .write_mask = 1, .align_mul = 4);
+
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, t.chip);
+      key.has_scratch = true;
+      key.optional_spills = true;
+      key.max_scratch_B = 4096;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_TRUE(part.info.uses_ray_traversal);
+      EXPECT_LE(part.info.nr_gprs, t.max_regs);
+      if (t.chip == AGX_CHIP_G17C) {
+         EXPECT_LE(part.info.nr_gprs, 160u);
+      }
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}
+
+TEST(M5ComputeRegisterRetry, StepUpFallsBackTo768Threads)
+{
+   EXPECT_EQ(
+      agx_occupancy_for_register_count(AGX_M5_RT_STEP_UP_MID_BUDGET).max_threads,
+      768u);
+
+   /* Every step is kept */
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(160, true), 144u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(144, true), 128u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(128, true), 112u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(112, true), 104u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(104, true), 0u);
+
+   /* A miss ends the steps, except that 136 comes after 128 */
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(144, false), 0u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(128, false), 136u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(136, true), 0u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(136, false), 0u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(112, false), 0u);
+   EXPECT_EQ(agx_m5_rt_next_step_up_budget(104, false), 0u);
+}
+
+TEST(M5ComputeRegisterRetry, OnlyGiantSpillingKernelsSkipBudgets)
+{
+   agx_shader_info info = {};
+   info.stats.instrs = AGX_RT_HOPELESS_INSTRS + 1;
+   info.ra_spill_ops = AGX_RT_HOPELESS_SPILL_OPS;
+   EXPECT_TRUE(agx_rt_budget_hopeless(&info));
+
+   info.ra_spill_ops = AGX_RT_HOPELESS_SPILL_OPS - 1;
+   EXPECT_FALSE(agx_rt_budget_hopeless(&info));
+
+   info.ra_spill_ops = 100000;
+   info.stats.instrs = AGX_RT_HOPELESS_INSTRS;
+   EXPECT_FALSE(agx_rt_budget_hopeless(&info));
 }
 
 TEST(M5ComputeRegisterRetry, SampleBatchMustRemoveScratch)
@@ -1752,45 +1981,56 @@ TEST(M5ComputeRegisterRetry, RtFixedFrameRematAcceptance)
    EXPECT_FALSE(agx_m5_rt_fixed_frame_remat_fits(&base, &bad, 184));
 }
 
-/* End-to-end M5 RT compute shader with a nonzero fixed NIR payload scratch
- * frame plus rematerializable constants live across traversal: remat_cap lifts
- * the shader into a higher occupancy tier while keeping the fixed scratch base
- * identical and register-allocator spills at zero. */
-TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtRematTierLift)
+/* An M5 ray tracing compute shader with a fixed 512 B scratch frame that needs
+ * its registers. nr_loaded values are loaded from memory before the ray query
+ * loop and used in it, so they have to stay in registers or be spilled.
+ * nr_packed words are each unpacked into two fields that are stored before the
+ * loop and again after it. Carrying the word across the loop and unpacking it
+ * again takes half the registers of carrying the fields. */
+static nir_shader *
+build_fixed_scratch_rt(unsigned nr_loaded, unsigned nr_packed)
 {
-   glsl_type_singleton_init_or_ref();
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "m5 rt fixed scratch remat lift");
+      MESA_SHADER_COMPUTE, &agx_nir_options, "m5 rt fixed scratch");
    b.shader->info.workgroup_size[0] = 32;
-   b.shader->info.workgroup_size[1] = 1;
-   b.shader->info.workgroup_size[2] = 1;
    b.shader->scratch_size = 512;
 
    nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
-   nir_def *base = nir_iadd_imm(&b, nir_u2u64(&b, nir_ishl_imm(&b, gid, 6)),
+   nir_def *base = nir_iadd_imm(&b, nir_u2u64(&b, nir_ishl_imm(&b, gid, 12)),
                                 0x100000ull);
-   nir_def *cond = nir_ieq_imm(
-      &b, nir_load_global(&b, 1, 32, base, .align_mul = 4), 0);
-   nir_def *trip = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 4),
-                                   .align_mul = 4);
+   auto load = [&](unsigned offset_B) {
+      return nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, offset_B),
+                             .align_mul = 4);
+   };
+   nir_def *trip = load(4);
 
-   /* Mandatory fixed 512 B dynamically-indexed NIR scratch frame. */
+   /* The frame is indexed dynamically, so it has to stay in memory. */
    nir_def *dyn_idx = nir_ishl_imm(&b, nir_iand_imm(&b, gid, 0x7f), 2);
+   auto scratch_offset = [&](unsigned i) {
+      return nir_iand_imm(&b, nir_iadd_imm(&b, dyn_idx, i * 4), 508);
+   };
    for (unsigned i = 0; i < 8; ++i) {
-      nir_def *v = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 8 + i * 4),
-                                   .align_mul = 4);
-      nir_def *off = nir_iand_imm(&b, nir_iadd_imm(&b, dyn_idx, i * 4), 508);
-      nir_store_scratch(&b, v, off, .align_mul = 4, .write_mask = 1);
+      nir_store_scratch(&b, load(8 + i * 4), scratch_offset(i), .align_mul = 4,
+                        .write_mask = 1);
    }
 
-   /* 12 rematerializable pre-loop uniform selects carried across the traversal
-    * loop; rematerializing them past the loop saves 24 halves. */
-   nir_def *sels[12];
-   for (unsigned i = 0; i < 12; ++i) {
-      nir_def *u_a = nir_load_preamble(&b, 1, 32, .base = (int)(16 + 2 * i));
-      nir_def *u_b = nir_load_preamble(&b, 1, 32, .base = (int)(48 + 2 * i));
-      sels[i] = nir_bcsel(&b, cond, u_a, u_b);
+   /* The stores are 16 B apart, so that they are not merged. */
+   std::vector<nir_def *> lo, hi;
+   auto store_fields = [&](unsigned i, unsigned offset_B) {
+      nir_store_global(&b, nir_vec2(&b, lo[i], hi[i]),
+                       nir_iadd_imm(&b, base, offset_B + i * 16),
+                       .write_mask = 3, .align_mul = 4);
+   };
+   for (unsigned i = 0; i < nr_packed; ++i) {
+      nir_def *word = load(64 + i * 4);
+      lo.push_back(nir_iand_imm(&b, nir_ushr_imm(&b, word, 4), 0xfff));
+      hi.push_back(nir_iand_imm(&b, nir_ushr_imm(&b, word, 18), 0xfff));
+      store_fields(i, 1024);
    }
+
+   std::vector<nir_def *> loaded;
+   for (unsigned i = 0; i < nr_loaded; ++i)
+      loaded.push_back(load(512 + i * 4));
 
    nir_variable *acc_var =
       nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
@@ -1802,22 +2042,7 @@ TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtRematTierLift)
    nir_push_loop(&b);
    {
       nir_def *iv = nir_load_var(&b, i_var);
-      nir_push_if(&b, nir_uge(&b, iv, trip));
-      nir_jump(&b, nir_jump_break);
-      nir_pop_if(&b, NULL);
-
-      /* 68 non-rematerializable 32-bit values (136 halves) live across
-       * traversal + 12 selects (24 halves) + loop/query state push raw demand
-       * into (160, 184] halves (576 threads) unless sels are rematerialized
-       * outside the loop to reach <= 160 halves (640 threads) with 0 RA
-       * spills. */
-      nir_def *live[68];
-      nir_def *x = nir_iadd(&b, nir_load_var(&b, acc_var), iv);
-      for (unsigned k = 0; k < ARRAY_SIZE(live); ++k) {
-         x = nir_ixor(&b, nir_imul_imm(&b, x, 0x9e3779b1u + 2u * k),
-                      nir_imm_int(&b, 0x10001u + k));
-         live[k] = x;
-      }
+      nir_break_if(&b, nir_uge(&b, iv, trip));
 
       nir_enter_query_agx(&b);
       nir_intersect_ray_agx(&b, nir_imm_int64(&b, 0x100),
@@ -1825,26 +2050,33 @@ TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtRematTierLift)
                             nir_imm_int(&b, AGX3_RT_M5_QUERY_HEADER_INSTANCE),
                             nir_imm_int(&b, 0), iv);
 
-      nir_def *s = nir_load_var(&b, acc_var);
-      for (unsigned k = 0; k < ARRAY_SIZE(live); ++k)
-         s = nir_iadd(&b, s, live[k]);
-      nir_store_var(&b, acc_var, s, 1);
+      nir_def *acc = nir_load_var(&b, acc_var);
+      for (nir_def *value : loaded)
+         acc = nir_iadd(&b, nir_imul_imm(&b, acc, 3), value);
+      nir_store_var(&b, acc_var, acc, 1);
       nir_store_var(&b, i_var, nir_iadd_imm(&b, iv, 1), 1);
    }
    nir_pop_loop(&b, NULL);
 
    nir_def *sum = nir_load_var(&b, acc_var);
-   for (unsigned i = 0; i < 12; ++i)
-      sum = nir_iadd(&b, nir_imul_imm(&b, sum, 3), sels[i]);
    for (unsigned i = 0; i < 8; ++i) {
-      nir_def *off = nir_iand_imm(&b, nir_iadd_imm(&b, dyn_idx, i * 4), 508);
-      sum = nir_iadd(&b, sum, nir_load_scratch(&b, 1, 32, off, .align_mul = 4));
+      sum = nir_iadd(&b, sum,
+                     nir_load_scratch(&b, 1, 32, scratch_offset(i),
+                                      .align_mul = 4));
    }
-   sum = nir_bcsel(&b, cond, sum, nir_inot(&b, sum));
+   for (unsigned i = 0; i < nr_packed; ++i)
+      store_fields(i, 2048);
    nir_store_global(&b, sum, base, .write_mask = 1, .align_mul = 4);
 
    agx_preprocess_nir(b.shader);
+   return b.shader;
+}
 
+/* Compile it with the retries, or with only the first attempt. */
+static void
+compile_fixed_scratch_rt(unsigned nr_loaded, unsigned nr_packed, bool retries,
+                         struct agx_shader_info *info)
+{
    struct agx_shader_key key = {};
    key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
    key.dev.chip = AGX_CHIP_G17C;
@@ -1852,35 +2084,71 @@ TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtRematTierLift)
    key.max_scratch_B = 4096;
    key.no_preamble = true;
    key.reserved_preamble = 16;
+   key.fast_compile = !retries;
 
-   /* Pin RT budget at 184h (disabling step_up) so only retry_remat can lift
-    * the fixed-frame RT shader from the 184h (576t) tier to <= 160h (640t). */
-   const char *prev_env = getenv("HK_M5_RT_REG_BUDGET");
-   std::string saved_env = prev_env ? prev_env : "";
-   setenv("HK_M5_RT_REG_BUDGET", "184", 1);
-
+   nir_shader *nir = build_fixed_scratch_rt(nr_loaded, nr_packed);
    struct agx_shader_part part = {};
-   bool ok = agx_compile_shader_nir(b.shader, &key, &part);
-
-   if (prev_env)
-      setenv("HK_M5_RT_REG_BUDGET", saved_env.c_str(), 1);
-   else
-      unsetenv("HK_M5_RT_REG_BUDGET");
-
-   ASSERT_TRUE(ok) << agx_last_compile_refusal();
-   EXPECT_TRUE(part.info.uses_ray_traversal);
-   EXPECT_EQ(part.info.spill_base_B, 512u);
-   EXPECT_EQ(part.info.ra_spill_ops, 0u);
-   EXPECT_EQ(part.info.ra_spill_bytes, 0u);
-   EXPECT_LE(part.info.nr_gprs, 160u);
-   EXPECT_GE(agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
-             640u);
-
+   ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+      << agx_last_compile_refusal();
+   *info = part.info;
+   EXPECT_TRUE(info->uses_ray_traversal);
+   EXPECT_EQ(info->spill_base_B, 512u);
    free(part.binary);
-   ralloc_free(b.shader);
+   ralloc_free(nir);
+}
+
+/* Rematerialization lifts a shader with a fixed scratch frame into a higher
+ * occupancy tier, and leaves the register allocator nothing to spill.
+ *
+ * With 16 packed words a larger budget is not worth its lost threads, and only
+ * the occupancy loop gets rid of the spills. With 20 the budget first climbs to
+ * 184 halves (576 threads), and the late budget steps or the occupancy loop
+ * bring it back down. */
+TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtRematTierLift)
+{
+   glsl_type_singleton_init_or_ref();
+   for (unsigned nr_packed : {16u, 20u}) {
+      SCOPED_TRACE(::testing::Message() << "packed=" << nr_packed);
+      struct agx_shader_info first = {}, retried = {};
+      ASSERT_NO_FATAL_FAILURE(
+         compile_fixed_scratch_rt(40, nr_packed, false, &first));
+      ASSERT_NO_FATAL_FAILURE(
+         compile_fixed_scratch_rt(40, nr_packed, true, &retried));
+
+      /* Without spills here, the retries have nothing to do and the shader
+       * needs new sizes. */
+      ASSERT_GT(first.ra_spill_ops, 0u);
+      ASSERT_GT(first.nr_gprs, 144u);
+
+      EXPECT_EQ(retried.ra_spill_ops, 0u);
+      EXPECT_EQ(retried.ra_spill_bytes, 0u);
+      EXPECT_LE(retried.nr_gprs, 144u);
+      EXPECT_GE(agx_occupancy_for_register_count(retried.nr_gprs).max_threads,
+                704u);
+   }
    glsl_type_singleton_decref();
 }
 
+/* With nothing to rematerialize, a larger budget is what avoids the spills. */
+TEST(M5ComputeRegisterRetry, EndToEndFixedScratchRtBudgetClimb)
+{
+   glsl_type_singleton_init_or_ref();
+   struct agx_shader_info first = {}, retried = {};
+   ASSERT_NO_FATAL_FAILURE(compile_fixed_scratch_rt(80, 0, false, &first));
+   ASSERT_NO_FATAL_FAILURE(compile_fixed_scratch_rt(80, 0, true, &retried));
+
+   /* A few spills are cheaper than the threads a larger budget loses, and do
+    * not start the climb. If this fails, the shader needs a new size. */
+   ASSERT_GT(first.ra_spill_ops, 0u);
+   ASSERT_LE(first.nr_gprs, 160u);
+   ASSERT_TRUE(agx_m5_compute_retry_needed(true, 176, &first));
+
+   EXPECT_EQ(retried.ra_spill_ops, 0u);
+   EXPECT_EQ(retried.ra_spill_bytes, 0u);
+   EXPECT_GT(retried.nr_gprs, 160u);
+   EXPECT_LE(retried.nr_gprs, 208u);
+   glsl_type_singleton_decref();
+}
 
 TEST(M5ComputeRegisterRetry, CrossArchAgx3bAgx3cAgx3dRtBudgetAndGen1Depth)
 {
@@ -1943,11 +2211,10 @@ TEST(M5ComputeRegisterRetry, CrossArchAgx3bAgx3cAgx3dRtBudgetAndGen1Depth)
     *    through RT register-budget retries within their register ceilings. */
    const struct {
       enum agx_chip chip;
-      bool emit_agx3d;
       unsigned max_regs;
    } m5_m6[] = {
-      {AGX_CHIP_G17C, false, AGX3C_NUM_REGS},
-      {AGX_CHIP_G18G, true, AGX3D_NUM_REGS},
+      {AGX_CHIP_G17C, AGX3C_NUM_REGS},
+      {AGX_CHIP_G18G, AGX3D_NUM_REGS},
    };
    for (unsigned c = 0; c < ARRAY_SIZE(m5_m6); ++c) {
       nir_builder b = nir_builder_init_simple_shader(
@@ -1976,9 +2243,7 @@ TEST(M5ComputeRegisterRetry, CrossArchAgx3bAgx3cAgx3dRtBudgetAndGen1Depth)
       agx_preprocess_nir(b.shader);
 
       struct agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = m5_m6[c].chip;
-      key.dev.emit_agx3d = m5_m6[c].emit_agx3d;
+      agx_device_key_set_target(&key.dev, m5_m6[c].chip);
       key.has_scratch = true;
       key.max_scratch_B = 4096;
       key.no_preamble = true;
@@ -2123,9 +2388,8 @@ TEST(SampledComputeRegisterCap, LooseSampledComputeRematGatesOnAgx3C)
       nir_shader *nir = build_loose_nir(with_tex);
       ASSERT_NE(nir, nullptr);
       agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17C;
-      key.dev.emit_agx3d = emit_agx3d;
+      agx_device_key_set_target(&key.dev,
+                                emit_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17C);
       key.has_scratch = true;
       key.optional_spills = opt_spills;
       key.max_scratch_B = 4096;

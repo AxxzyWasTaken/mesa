@@ -49,9 +49,11 @@ struct poly_gs_info {
    /* Static topology used if shape = POLY_GS_SHAPE_STATIC_INDEXED */
    uint8_t topology[64];
 
-   /* The outputs the rasterization variant stores for PerVertexKHR fragment
-    * inputs, and the bytes they take per input primitive
-    * (poly_geometry_params::per_vertex_stride_B). Zero unless requested. */
+   /* Bytes per input primitive of the outputs stored for each vertex
+    * (poly_geometry_params::per_vertex_stride_B), and the outputs that the
+    * rasterization variant stores for PerVertexKHR fragment inputs. The latter
+    * is zero if the main kernel stores them for the rasterization variant
+    * (POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT). */
    uint32_t per_vertex_stride_B;
    uint64_t per_vertex_outputs;
 };
@@ -74,8 +76,10 @@ enum poly_gs_side_effects {
    /* Use POLY_GS_SIDE_EFFECTS_MAIN only when the shader has no unlowered ray
     * queries, replay drops every API side effect, and replay retains no
     * application memory/UBO/image/texture loads, barriers, subgroup/quadgroup
-    * ops, or shader clocks; otherwise fall back to
-    * POLY_GS_SIDE_EFFECTS_REPLAY. */
+    * ops, or shader clocks. Otherwise the main kernel performs them too, and
+    * stores the outputs of each vertex for the raster variant to load. Shaders
+    * with ray queries, transform feedback, several streams or per_vertex fall
+    * back to POLY_GS_SIDE_EFFECTS_REPLAY. */
    POLY_GS_SIDE_EFFECTS_MAIN_IF_INDEPENDENT,
 };
 
@@ -94,6 +98,12 @@ bool poly_nir_lower_gs_with_options(struct nir_shader *gs,
                                     poly_nir_remove_dead_fn remove_dead,
                                     bool per_vertex);
 
+bool poly_nir_lower_gs_rast_inputs(struct nir_shader *rast,
+                                   enum mesa_prim input_primitive,
+                                   unsigned vertices_out,
+                                   bool write_vertex_indices,
+                                   unsigned vertex_step);
+
 bool poly_nir_lower_tcs(struct nir_shader *tcs,
                         bool can_ignore_shader_out_barriers);
 
@@ -101,6 +111,8 @@ bool poly_nir_lower_tcs(struct nir_shader *tcs,
 bool poly_nir_lower_tcs_with_options(struct nir_shader *tcs,
                                      bool can_ignore_shader_out_barriers,
                                      bool compact_levels);
+
+bool poly_nir_write_tes_patch_id(struct nir_shader *tes);
 
 bool poly_nir_lower_tes(struct nir_shader *tes, bool to_hw_vs);
 
@@ -130,6 +142,11 @@ struct poly_passthrough_gs_key {
    /* Also write POLY_BARYCENTRIC_SLOT (bit 0) and/or
     * POLY_BARYCENTRIC_NOPERSPECTIVE_SLOT (bit 1) */
    uint8_t barycentrics;
+
+   /* Also write gl_PrimitiveID, which the VS/TES does not: the index of the
+    * input primitive. For draws that rasterize several primitives for each of
+    * these, which the hardware would number instead. */
+   bool primitive_id;
 
    /* Transform feedback buffer strides */
    uint8_t xfb_stride[MAX_XFB_BUFFERS];

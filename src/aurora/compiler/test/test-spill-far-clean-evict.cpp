@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include <gtest/gtest.h>
 #include "agx_test.h"
+#include "agx_test_spill.h"
 
 /*
  * Outside loops, a value already spilled to scratch whose next use is much
@@ -100,11 +101,11 @@ class SpillFarClean : public testing::Test {
       agx_stop(b);
    }
 
-   /* Spill to 16 halves: k = 24 less the 8 kept for memory swaps */
+   /* Spill to 16 halves of values */
    void spill()
    {
       agx_compute_liveness(b->shader);
-      agx_spill(b->shader, 24, false);
+      agx_test_spill(b->shader, 16);
       agx_compute_liveness(b->shader);
       EXPECT_LE(agx_calc_register_demand(b->shader, false), 24u);
    }

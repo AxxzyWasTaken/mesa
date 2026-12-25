@@ -28,6 +28,19 @@
  * consumes this before backend2 can represent offsets for a native 2D fetch. */
 #define AGX_TEXTURE_FLAG_BUFFER_METADATA (1 << 5)
 
+/* The level, bias or gradients already hold the sampler's LOD bias, so no
+ * software LOD-bias lowering may add it again. The driver clears the flag once
+ * it has lowered the bias of every other sample. Bits 6 and 7 are private to
+ * HK (hk_nir_sampler_bias.h). */
+#define AGX_TEXTURE_FLAG_LOD_BIAS_APPLIED (1 << 8)
+
+/* A texel-buffer fetch whose unbound pages already read zero */
+#define AGX_TEXTURE_FLAG_BUFFER_RESIDENT (1 << 9)
+
+/* The level or bias of this 2D sample, plain or of layer 0, is the 32-bit word
+ * the sampler reads it from, layer included (agx_nir_pack_uniform_levels). */
+#define AGX_TEXTURE_FLAG_LEVEL_WORD (1 << 10)
+
 /* Texel buffers lowered to (at most) 16384x16384 2D textures */
 #define AGX_TEXTURE_BUFFER_WIDTH      16384
 #define AGX_TEXTURE_BUFFER_MAX_HEIGHT 16384

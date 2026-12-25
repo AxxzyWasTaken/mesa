@@ -76,6 +76,17 @@ bool agx3_bind_compose_ep_range(enum agx_isa_encoding encoding,
                                 unsigned noverrides, uint8_t *out,
                                 uint8_t *len);
 
+/* The shortest encoding among points `first_ep..last_ep` (inclusive), the
+ * lowest point breaking ties. */
+bool agx3_bind_compose_shortest(enum agx_isa_encoding encoding,
+                                enum agx3_mnemonic mnemonic,
+                                unsigned first_ep, unsigned last_ep,
+                                const struct agx3_field_kv *baseline,
+                                unsigned nbaseline,
+                                const struct agx3_field_kv *overrides,
+                                unsigned noverrides, uint8_t *out,
+                                uint8_t *len);
+
 /*
  * The encoding point a core encoder that has grounded its field vector for
  * G18G passes: its own agx3b/agx3c `ep` unchanged, Apple's order for AGX3D.

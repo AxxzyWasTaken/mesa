@@ -209,8 +209,12 @@ stage_mul_fma_full_agx3b(enum agx_isa_encoding enc, bool fma, uint16_t dest,
                          bool saturate, uint16_t wait_mask, uint8_t out[16],
                          uint8_t *len)
 {
-   if (enc != AGX_ISA_ENCODING_AGX3B || !src || !out || !len || dest >= 256 ||
-       (dest & 1) || slot < 1 || slot > 6 || (wait_mask & ~UINT16_C(0x3f)))
+   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   const unsigned slots = m5 ? 8u : 6u;
+   const uint16_t wait_limit = m5 ? UINT16_C(0xff) : UINT16_C(0x3f);
+   if ((!m5 && enc != AGX_ISA_ENCODING_AGX3B) || !src || !out || !len ||
+       dest >= 256 || (dest & 1) || slot < 1 || slot > slots ||
+       (wait_mask & ~wait_limit))
       return false;
 
    const unsigned count = fma ? 3 : 2;
@@ -224,8 +228,9 @@ stage_mul_fma_full_agx3b(enum agx_isa_encoding enc, bool fma, uint16_t dest,
          regs++;
          break;
       case AGX3_STAGE_FMA_UNIFORM:
-         /* AGX3B encodes 9-bit aligned 32-bit uniforms (0..510) with native
-          * .abs/.neg modifiers; liveness hints are never admitted on uniforms. */
+         /* AGX3B/AGX3C encode 9-bit aligned 32-bit uniforms (0..510) with
+          * native .abs/.neg modifiers; liveness hints are never admitted on
+          * uniforms. */
          if (src[i].value >= 512 || (src[i].value & 1) || src[i].live ||
              src[i].discard)
             return false;
@@ -248,22 +253,28 @@ stage_mul_fma_full_agx3b(enum agx_isa_encoding enc, bool fma, uint16_t dest,
         src[1].kind != AGX3_STAGE_FMA_REGISTER))
       return false;
 
-   const struct agx3_field_kv mul_base[] = {
-      KV(9, 5), KV(10, 2), KV(26, 2), KV(43, 2), KV(60, 2), KV(74, 2),
+   struct agx3_field_kv base[9] = {
+      KV(9, 5), KV(10, 2), KV(26, 2), KV(43, 2), KV(60, 2),
+      KV(fma ? 77 : 74, 2),
    };
-   const struct agx3_field_kv fma_base[] = {
-      KV(9, 5), KV(10, 2), KV(26, 2), KV(43, 2), KV(60, 2), KV(77, 2),
-      KV(91, 2),
-   };
-   const struct agx3_field_kv *base = fma ? fma_base : mul_base;
-   const unsigned nbase = fma ? 7 : 6;
+   unsigned nbase = 6;
+   if (fma)
+      base[nbase++] = (struct agx3_field_kv)KV(91, 2);
+   if (m5) {
+      base[nbase++] = (struct agx3_field_kv)KV(fma ? 95 : 78, 1);
+      base[nbase++] = (struct agx3_field_kv)KV(fma ? 96 : 79, fma ? 55 : 62);
+   }
    const enum agx3_mnemonic mn = fma ? AGX3_MN_f32fma : AGX3_MN_f32mul;
    const unsigned wait_base = fma ? 97 : 80;
    /* Compact f32mul.ep1 (g375) and f32fma.ep3 (g280) carry 3-bit wait codes;
-    * multiple wait bits must escalate to ep2/ep4's independent 6-bit fields. */
-   const unsigned first_ep = fma ? ((wait_mask & (wait_mask - 1)) ? 4 : 3)
-                                 : ((wait_mask & (wait_mask - 1)) ? 2 : 1);
-   const unsigned last_ep = fma ? 5 : 3;
+    * multiple wait bits must escalate to ep2/ep4's independent wait fields.
+    * On AGX3C, endpoints are not ordered by length and all 8 wait bits are
+    * passed explicitly so compact wait groups only match exact rows. */
+   const unsigned first_ep = m5
+      ? (fma ? 3u : 1u)
+      : (fma ? ((wait_mask & (wait_mask - 1)) ? 4u : 3u)
+             : ((wait_mask & (wait_mask - 1)) ? 2u : 1u));
+   const unsigned last_ep = m5 ? (fma ? 7u : 5u) : (fma ? 5u : 3u);
 
    uint8_t best[16], best_len = 0;
    for (unsigned swap = 0; swap < 2; ++swap) {
@@ -281,7 +292,7 @@ stage_mul_fma_full_agx3b(enum agx_isa_encoding enc, bool fma, uint16_t dest,
       const uint16_t val_A = sA->kind == AGX3_STAGE_FMA_IMMEDIATE ? 17
                              : sA->kind == AGX3_STAGE_FMA_UNIFORM ? 19
                                                                   : 18;
-      struct agx3_field_kv fields[34] = {
+      struct agx3_field_kv fields[40] = {
          KV(5, dest), KV(12, slot), KV(13, 0),
          KV(42, kind_B), KV(val_B, sB->value),
          KV(25, kind_A), KV(val_A, sA->value),
@@ -324,9 +335,10 @@ stage_mul_fma_full_agx3b(enum agx_isa_encoding enc, bool fma, uint16_t dest,
          if (sC->neg)
             fields[n++] = (struct agx3_field_kv)KV(65, 1);
       }
-      for (unsigned s = 0; s < 6; ++s) {
-         if (wait_mask & (1u << s))
-            fields[n++] = (struct agx3_field_kv)KV(wait_base + s, 1);
+      for (unsigned s = 0; s < slots; ++s) {
+         if (m5 || (wait_mask & (1u << s)))
+            fields[n++] = (struct agx3_field_kv)KV(wait_base + s,
+                                                   (wait_mask >> s) & 1);
       }
       for (unsigned ep = first_ep; ep <= last_ep; ++ep) {
          uint8_t bytes[16], size = 0;
@@ -336,7 +348,8 @@ stage_mul_fma_full_agx3b(enum agx_isa_encoding enc, bool fma, uint16_t dest,
                memcpy(best, bytes, size);
                best_len = size;
             }
-            break;
+            if (!m5)
+               break;
          }
       }
    }
@@ -430,25 +443,33 @@ agx3_stage_copy_uniform(enum agx_isa_encoding enc, uint16_t dest,
                         uint16_t uniform_half, uint8_t slot, uint16_t wait_mask,
                         uint8_t out[AGX3_STAGE_MAX_LENGTH], uint8_t *len)
 {
-   if (!out || !len || enc != AGX_ISA_ENCODING_AGX3B || (dest & 1) ||
+   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   const unsigned slots = m5 ? 8u : 6u;
+   const uint16_t wait_limit = m5 ? UINT16_C(0xff) : UINT16_C(0x3f);
+   if (!out || !len || (!m5 && enc != AGX_ISA_ENCODING_AGX3B) || (dest & 1) ||
        dest >= 256 || (uniform_half & 1) || uniform_half >= 512 || slot < 1 ||
-       slot > 6 || (wait_mask & ~UINT16_C(0x3f)))
+       slot > slots || (wait_mask & ~wait_limit))
       return false;
 
-   const struct agx3_field_kv base[] = {
+   struct agx3_field_kv base[6] = {
       KV(9, 5), KV(10, 2), KV(23, 3), KV(24, 2),
    };
-   struct agx3_field_kv ov[11] = {
+   unsigned nb = 4;
+   if (m5) {
+      base[nb++] = (struct agx3_field_kv)KV(28, 1);
+      base[nb++] = (struct agx3_field_kv)KV(29, 35);
+   }
+   struct agx3_field_kv ov[16] = {
       KV(5, dest), KV(17, uniform_half), KV(12, slot), KV(13, 0),
    };
    unsigned n = 4;
-   for (unsigned i = 0; i < 6; ++i) {
-      if (wait_mask & (1u << i))
-         ov[n++] = (struct agx3_field_kv)KV(30 + i, 1);
+   for (unsigned i = 0; i < slots; ++i) {
+      if (m5 || (wait_mask & (1u << i)))
+         ov[n++] = (struct agx3_field_kv)KV(30 + i, (wait_mask >> i) & 1);
    }
 
    for (int ep = 0; ep <= 1; ++ep) {
-      if (agx3_bind_compose(enc, AGX3_MN_copy, ep, base, 4, ov, n, out, len)) {
+      if (agx3_bind_compose(enc, AGX3_MN_copy, ep, base, nb, ov, n, out, len)) {
          agx3_native_stats.staging_copies++;
          return true;
       }
@@ -466,24 +487,32 @@ agx3_stage_clr(enum agx_isa_encoding enc, uint16_t dest, bool kill,
    memset(out, 0, AGX3_STAGE_MAX_LENGTH);
    *len = 0;
 
-   if (enc != AGX_ISA_ENCODING_AGX3B || (dest & 1) || dest >= 8192 ||
-       slot > 6 || (wait_mask & ~UINT16_C(0x3f)))
+   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   const unsigned slots = m5 ? 8u : 6u;
+   const uint16_t wait_limit = m5 ? UINT16_C(0xff) : UINT16_C(0x3f);
+   if ((!m5 && enc != AGX_ISA_ENCODING_AGX3B) || (dest & 1) || dest >= 8192 ||
+       slot > slots || (m5 && slot == 0) || (wait_mask & ~wait_limit))
       return false;
 
-   const struct agx3_field_kv base[] = {
+   struct agx3_field_kv base[4] = {
       KV(9, 5), KV(10, 2),
    };
-   struct agx3_field_kv ov[9] = {
+   unsigned nb = 2;
+   if (m5) {
+      base[nb++] = (struct agx3_field_kv)KV(14, 1);
+      base[nb++] = (struct agx3_field_kv)KV(15, 25);
+   }
+   struct agx3_field_kv ov[14] = {
       KV(5, dest), KV(12, slot), KV(13, kill ? 1 : 0),
    };
    unsigned n = 3;
-   for (unsigned i = 0; i < 6; ++i) {
-      if (wait_mask & (1u << i))
-         ov[n++] = (struct agx3_field_kv)KV(16 + i, 1);
+   for (unsigned i = 0; i < slots; ++i) {
+      if (m5 || (wait_mask & (1u << i)))
+         ov[n++] = (struct agx3_field_kv)KV(16 + i, (wait_mask >> i) & 1);
    }
 
    for (int ep = 0; ep <= 1; ++ep) {
-      if (agx3_bind_compose(enc, AGX3_MN_clr, ep, base, 2, ov, n, out, len))
+      if (agx3_bind_compose(enc, AGX3_MN_clr, ep, base, nb, ov, n, out, len))
          return true;
    }
    memset(out, 0, AGX3_STAGE_MAX_LENGTH);
@@ -501,23 +530,32 @@ agx3_stage_ldimm(enum agx_isa_encoding enc, uint16_t dest, uint32_t value,
    memset(out, 0, AGX3_STAGE_MAX_LENGTH);
    *len = 0;
 
-   if (enc != AGX_ISA_ENCODING_AGX3B || (dest & 1) || dest >= 8192 ||
-       slot > 6 || (wait_mask & ~UINT16_C(0x3f)))
+   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   const unsigned slots = m5 ? 8u : 6u;
+   const uint16_t wait_limit = m5 ? UINT16_C(0xff) : UINT16_C(0x3f);
+   if ((!m5 && enc != AGX_ISA_ENCODING_AGX3B) || (dest & 1) || dest >= 8192 ||
+       slot > slots || (m5 && slot == 0) || (wait_mask & ~wait_limit))
       return false;
 
-   const struct agx3_field_kv base[] = {
+   struct agx3_field_kv base[4] = {
       KV(9, 5), KV(10, 2),
    };
-   struct agx3_field_kv ov[10] = {
+   unsigned nb = 2;
+   if (m5) {
+      base[nb++] = (struct agx3_field_kv)KV(15, 1);
+      base[nb++] = (struct agx3_field_kv)KV(16, 105);
+   }
+   struct agx3_field_kv ov[14] = {
       KV(5, dest), KV(12, slot), KV(13, kill ? 1 : 0), KV(14, value),
    };
    unsigned n = 4;
-   for (unsigned i = 0; i < 6; ++i) {
-      if (wait_mask & (1u << i))
-         ov[n++] = (struct agx3_field_kv)KV(17 + i, 1);
+   for (unsigned i = 0; i < slots; ++i) {
+      if (m5 || (wait_mask & (1u << i)))
+         ov[n++] = (struct agx3_field_kv)KV(17 + i, (wait_mask >> i) & 1);
    }
 
-   if (agx3_bind_compose(enc, AGX3_MN_ldimm, 2, base, 2, ov, n, out, len))
+   if (agx3_bind_compose(enc, AGX3_MN_ldimm, m5 ? 3 : 2, base, nb, ov, n, out,
+                         len))
       return true;
 
    memset(out, 0, AGX3_STAGE_MAX_LENGTH);

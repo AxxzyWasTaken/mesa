@@ -117,10 +117,12 @@ agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc)
                agx_validate_assert(src.size == I->dest[0].size &&
                                    src.size == AGX_SIZE_32);
             }
-         } else if (enc == AGX_ISA_ENCODING_AGX3B &&
-                    ((I->op == AGX_OPCODE_ST_VARY && s == 1) ||
+         } else if ((enc == AGX_ISA_ENCODING_AGX3B &&
+                     I->op == AGX_OPCODE_ST_VARY && s == 1) ||
+                    ((enc == AGX_ISA_ENCODING_AGX3B ||
+                      enc == AGX_ISA_ENCODING_AGX3C) &&
                      I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3)) {
-            /* AGX3B direct immediate staging (`clr` / `ldimm.ep2`) carries an
+            /* AGX3B/AGX3C direct immediate staging (`clr` / `ldimm`) carries an
              * arbitrary 32-bit raw bit pattern in `src.value`. */
             agx_validate_assert(src.size == AGX_SIZE_32 && !src.abs &&
                                 !src.neg && !src.memory &&
@@ -495,9 +497,15 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
       return (I->zs & 1) ? 4 : 2;
 
    case AGX_OPCODE_IMAGE_WRITE:
-      if (s == 0)
+      if (agx3_is_split_image_write(I)) {
+         assert((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
+                 ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+                I->nr_srcs == AGX3_SPLIT_WRITE_SRCS);
+      }
+
+      if (s == 0 && !I->agx3_split_write_data)
          return 4 * size /* data */;
-      else if (s == 1)
+      else if (s == 1 && !I->agx3_split_write_coords)
          return agx_coordinate_registers(I, I->src[1].size);
       else
          return size;
@@ -510,7 +518,8 @@ agx_read_registers(const agx_context *ctx, const agx_instr *I, unsigned s)
       } else if (s == 1) {
          /* LOD */
          if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->memory_is_packed &&
-             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+             (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
+              ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B)) {
             assert(I->src[s].size == AGX_SIZE_32 &&
                    agx_channels(I->src[s]) == 1);
             return 2;

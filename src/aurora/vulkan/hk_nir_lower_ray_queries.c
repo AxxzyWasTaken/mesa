@@ -219,9 +219,7 @@ lower_ray_query(nir_shader *shader, nir_variable *ray_query, struct hash_table *
 {
    struct ray_query_vars *vars = ralloc(ht, struct ray_query_vars);
 
-   unsigned array_length = 1;
-   if (glsl_type_is_array(ray_query->type))
-      array_length = glsl_get_length(ray_query->type);
+   unsigned array_length = hk_rq_array_size(ray_query);
 
    init_ray_query_vars(shader, array_length, vars, ray_query->name == NULL ? "" : ray_query->name);
 
@@ -607,22 +605,17 @@ hk_nir_lower_ray_queries(struct nir_shader *shader)
             if (!nir_intrinsic_is_ray_query(intrinsic->intrinsic))
                continue;
 
+            builder.cursor = nir_before_instr(instr);
+
             nir_deref_instr *ray_query_deref =
                nir_def_as_deref(intrinsic->src[0].ssa);
             nir_def *index = NULL;
-
-            if (ray_query_deref->deref_type == nir_deref_type_array) {
-               index = ray_query_deref->arr.index.ssa;
-               ray_query_deref = nir_def_as_deref(ray_query_deref->parent.ssa);
-            }
-
-            assert(ray_query_deref->deref_type == nir_deref_type_var);
+            nir_variable *ray_query_var =
+               hk_rq_flatten_deref(&builder, ray_query_deref, &index);
 
             struct ray_query_vars *vars =
-               (struct ray_query_vars *)_mesa_hash_table_search(query_ht, ray_query_deref->var)
+               (struct ray_query_vars *)_mesa_hash_table_search(query_ht, ray_query_var)
                   ->data;
-
-            builder.cursor = nir_before_instr(instr);
 
             nir_def *new_dest = NULL;
 

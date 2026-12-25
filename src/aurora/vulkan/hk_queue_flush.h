@@ -19,6 +19,7 @@
 #include "drm-uapi/asahi_drm.h"
 #include "util/u_dynarray.h"
 #include "hk_cs_root_size.h"
+#include "hk_drm_render_core.h"
 
 /* Layout inside the AIL_PAGESIZE (16 KiB) AGX_BO_EXEC | AGX_BO_LOW_VA BO for
  * a launch-backed queue timestamp carrier (G16G):
@@ -56,6 +57,20 @@ hk_ts_carrier_supported(enum agx_chip chip)
 {
    return agx_chip_has_record(chip, AGX_RECORD_CDM_BARRIER_ONLY_COMMAND) ||
           hk_ts_carrier_uses_launch(chip);
+}
+
+/* Whether the GPU completes a compute stream with these contents. A flush or a
+ * timestamp is enough only where the chip completes a barrier-only stream: the
+ * others need a launch (hk_ts_carrier_uses_launch()). `carrier` is set for a
+ * stream that runs queue->ts_carrier_bo, whose launch no counter shows. */
+static inline bool
+hk_cdm_stream_completes(enum agx_chip chip, unsigned launches,
+                        unsigned flushes, bool timestamp, bool carrier)
+{
+   if (launches || carrier)
+      return true;
+
+   return !hk_ts_carrier_uses_launch(chip) && (flushes || timestamp);
 }
 
 /* Byte length of the CDM control stream written at offset 0 of
@@ -122,4 +137,40 @@ hk_queue_append_flush_lists(enum agx_chip chip, uint64_t features,
       attachments.cmd_type = DRM_ASAHI_SET_COMPUTE_ATTACHMENTS;
       util_dynarray_append(payload, attachments);
    }
+}
+
+/* What a compute command that launches nothing asks of the G18 private-memory
+ * pool: the least the kernel accepts as a description, one thread of a program
+ * with one register. The kernel keeps the pool that earlier commands sized. It
+ * compares a description with that pool and grows the pool when needed, but it
+ * refuses a command without one (ENOTSUPP) when the pool is smaller than the
+ * profile it assumes for such commands. */
+static const struct drm_asahi_g18_compute_resources
+   hk_queue_no_launch_g18_resources = {
+      .version = 2,
+      .flags = 1u, /* main staging known */
+      .registers_16 = 1,
+      .local_size = {1, 1, 1},
+};
+
+/* Appends a shader-less compute command. `describe` is
+ * hk_queue_g18_describes_no_launch(). */
+static inline void
+hk_queue_append_flush_command(uint64_t features, bool describe,
+                              struct drm_asahi_cmd_header header,
+                              const struct drm_asahi_cmd_compute_with_prior *cmd,
+                              struct util_dynarray *payload)
+{
+   struct drm_asahi_cmd_compute_g18 g18;
+   if (describe &&
+       hk_drm_compute_command_g18_pack_priors(
+          features, &cmd->legacy, cmd->prior_vdm, cmd->prior_cdm,
+          &hk_queue_no_launch_g18_resources, &g18, &header.size)) {
+      util_dynarray_append(payload, header);
+      util_dynarray_append_array(payload, uint8_t, &g18, header.size);
+      return;
+   }
+
+   util_dynarray_append(payload, header);
+   util_dynarray_append_array(payload, uint8_t, cmd, header.size);
 }

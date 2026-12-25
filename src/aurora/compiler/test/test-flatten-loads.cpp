@@ -1278,6 +1278,101 @@ TEST_F(FlattenLoadsKeeps, DivergentBurstLeavesMixedSpeculatableConstGlobalGuarde
    ralloc_free(b.shader);
 }
 
+/* Taps of a tile filter: each if reads two vectors of threadgroup memory,
+ * still as separate components, and accumulates them. The weight the if tests
+ * is itself read between the taps. */
+TEST_F(FlattenLoadsKeeps, DivergentBurstOfThreadgroupFilterTaps)
+{
+   enum variant {
+      PLAIN,
+      CONST_GLOBAL,     /* a speculatable constant buffer read in each tap */
+      NOT_SPECULATABLE, /* taps whose loads would need a redirect */
+      GLOBAL_LOAD,      /* a tap that also reads device memory */
+      LONG_TAP,         /* more arithmetic than the branch is worth */
+      VOLATILE_WEIGHT,
+   };
+
+   auto run_taps = [](unsigned count, enum variant variant) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "burst_taps");
+      b.shader->info.shared_size = 4096;
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = SLOT_BASE);
+      nir_def *out = nir_load_preamble(&b, 1, 64, .base = SLOT_J);
+      nir_def *index = nir_iand_imm(&b, gid, 63);
+      const enum gl_access_qualifier access =
+         variant == NOT_SPECULATABLE ? (enum gl_access_qualifier)0
+                                     : ACCESS_CAN_SPECULATE;
+
+      nir_def *acc = nir_imm_float(&b, 0.0f);
+      for (unsigned k = 0; k < count; ++k) {
+         nir_def *weight = nir_load_shared(
+            &b, 1, 32, index, .base = (int)(k * 256),
+            .access = variant == VOLATILE_WEIGHT ? ACCESS_VOLATILE : access,
+            .align_mul = 4);
+         nir_if *nif = nir_push_if(&b, nir_flt_imm(&b, weight, 1.0));
+         nir_def *sum = acc;
+         for (unsigned c = 0; c < 6; ++c) {
+            nir_def *v = nir_load_shared(&b, 1, 32, index,
+                                         .base = (int)(k * 256 + 4 + c * 4),
+                                         .access = access, .align_mul = 4);
+            sum = nir_ffma(&b, v, weight, sum);
+         }
+         if (variant == CONST_GLOBAL) {
+            sum = nir_fadd(
+               &b, sum,
+               nir_load_global_constant(
+                  &b, 1, 32, nir_iadd_imm(&b, base, 16),
+                  .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                                       ACCESS_CAN_REORDER |
+                                                       ACCESS_CAN_SPECULATE),
+                  .align_mul = 4));
+         } else if (variant == GLOBAL_LOAD) {
+            sum = nir_fadd(&b, sum,
+                           nir_load_global(&b, 1, 32, base, .access = access,
+                                           .align_mul = 4));
+         } else if (variant == LONG_TAP) {
+            for (unsigned i = 0; i < 48; ++i)
+               sum = nir_fmul(&b, sum, nir_fadd_imm(&b, weight, i));
+         }
+         nir_pop_if(&b, nif);
+         acc = nir_if_phi(&b, sum, acc);
+      }
+      nir_store_global(&b, acc, out, .align_mul = 4);
+      nir_validate_shader(b.shader, "burst_taps before");
+
+      const bool changed = agx_nir_opt_flatten_loads(b.shader, 64, 4);
+      nir_validate_shader(b.shader, "burst_taps");
+      const unsigned left = count_ifs(b.shader);
+
+      /* Every load runs at the address it was written with. */
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_shared)
+                  EXPECT_EQ(intr->src[0].ssa, index);
+               else if (intr->intrinsic == nir_intrinsic_load_global_constant)
+                  EXPECT_EQ(nir_src_as_alu(intr->src[0])->op, nir_op_iadd);
+            }
+         }
+      }
+      ralloc_free(b.shader);
+      EXPECT_EQ(changed, left != count);
+      return left;
+   };
+
+   EXPECT_EQ(run_taps(3, PLAIN), 3u);
+   EXPECT_EQ(run_taps(4, PLAIN), 0u);
+   EXPECT_EQ(run_taps(8, CONST_GLOBAL), 0u);
+   EXPECT_EQ(run_taps(8, NOT_SPECULATABLE), 8u);
+   EXPECT_EQ(run_taps(8, GLOBAL_LOAD), 8u);
+   EXPECT_EQ(run_taps(8, LONG_TAP), 8u);
+   EXPECT_EQ(run_taps(8, VOLATILE_WEIGHT), 8u);
+}
+
 TEST_F(FlattenLoadsKeeps, RefusesNonSpeculatableDivModAlu)
 {
    /* Guarded integer division/modulo must not be speculated out of an if arm

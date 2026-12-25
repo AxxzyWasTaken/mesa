@@ -289,6 +289,8 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
       return load_sysval_root(b, 1, 16, &u->sprite_mask);
    case nir_intrinsic_load_shader_part_tests_zs_agx:
       return load_sysval_root(b, 1, 16, &u->no_epilog_discard);
+   case nir_intrinsic_load_root_agx:
+      return load_sysval_root(b, 1, 64, &u->tables[AGX_SYSVAL_TABLE_ROOT]);
    case nir_intrinsic_load_clip_z_coeff:
       return nir_f2f32(b, load_sysval_root(b, 1, 16, &u->clip_z_coeff));
    case nir_intrinsic_load_rasterization_stream:
@@ -304,8 +306,6 @@ lower_intrinsic(nir_builder *b, nir_intrinsic_instr *intr,
    }
    case nir_intrinsic_load_is_first_fan_agx:
       return nir_ieq_imm(b, load_provoking_vtx(b), 1);
-   case nir_intrinsic_load_is_point_agx:
-      return nir_imm_false(b);
    case nir_intrinsic_load_provoking_last:
       return nir_b2b32(b, nir_ieq_imm(b, load_provoking_vtx(b), 2));
    default:

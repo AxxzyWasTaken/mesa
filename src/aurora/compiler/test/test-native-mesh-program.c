@@ -92,10 +92,6 @@ check_uploads(enum agx_chip chip, struct agx3_g17p_graphics_program_desc d,
    d.cprog_inputs = &inputs;
    check_refused(chip, &d, object, cap);
    d.cprog_inputs = NULL;
-   const struct agx_ioto_preshader_desc preshader = {0};
-   d.preshader = &preshader;
-   check_refused(chip, &d, object, cap);
-   d.preshader = NULL;
    d.compiler_d_valid = false;
    check_refused(chip, &d, object, cap);
    d.compiler_d_valid = true;

@@ -93,3 +93,24 @@ TEST(DivergenceLoadAgx, LoadIsFirstFanUniform)
    EXPECT_FALSE(fan->divergent);
    ralloc_free(b.shader);
 }
+
+/* What agx_nir_lower_sample_intrinsics() makes of gl_SampleMaskIn and
+ * gl_SamplePosition. The API sets both for a whole draw. */
+TEST(DivergenceLoadAgx, ApiSampleMaskAndPositionsUniform)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "sample state of the API");
+   nir_def *mask = nir_load_api_sample_mask_agx(&b);
+   nir_def *positions = nir_load_sample_positions_agx(&b);
+   nir_def *positions_hi = nir_load_sample_positions_hi_agx(&b);
+   nir_def *covered = nir_iand(&b, nir_load_sample_mask_in(&b),
+                               nir_u2u32(&b, mask));
+   nir_export_agx(&b, nir_vec3(&b, covered, positions, positions_hi));
+
+   nir_divergence_analysis(b.shader);
+   EXPECT_FALSE(mask->divergent);
+   EXPECT_FALSE(positions->divergent);
+   EXPECT_FALSE(positions_hi->divergent);
+   EXPECT_TRUE(covered->divergent);
+   ralloc_free(b.shader);
+}

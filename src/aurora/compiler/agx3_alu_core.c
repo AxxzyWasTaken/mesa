@@ -569,18 +569,6 @@ agx3_alu_sqrt_step_half(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
 }
 
 bool
-agx3_alu_fmul_minifloat_mod(
-   enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
-   uint16_t immediate, bool dest_cache, bool src_abs,
-   enum agx3_alu_hint hint, uint16_t wait_mask,
-   uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
-{
-   return agx3_alu_fmul_minifloat_narrow(enc, dest, src, immediate,
-                                         dest_cache, src_abs, false, false, hint,
-                                         wait_mask, out, len);
-}
-
-bool
 agx3_alu_fmul_minifloat_narrow(
    enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
    uint16_t immediate, bool dest_cache, bool src_abs, bool dest_half,
@@ -595,7 +583,7 @@ agx3_alu_fmul_minifloat_narrow(
        immediate > 0xff ||
        (unsigned)hint > AGX3_ALU_HINT_CACHE ||
        (wait_mask & ~(gpu1 ? UINT16_C(0xff) : UINT16_C(0x3f))) ||
-       (!gpu1 && ((src_abs && !saturate) || (dest_half && saturate))))
+       (!gpu1 && dest_half && (src_abs || saturate)))
       return false;
 
    /* f10 is the DESTINATION width and f26 the source's; they are independent,
@@ -616,10 +604,10 @@ agx3_alu_fmul_minifloat_narrow(
     *   o[i] = half(a[i] * 0.5f)  (half  o)  11 a1 15 03 80 c0   f10 = 1
     *   o[i] = half(a[i] * 2.0f)             11 c1 15 03 80 c0   f17 = 64
     *
-    * The recovered six-byte endpoint fixes bits 32:33. There is no grounded
-    * fused ABS form on G17P: hardware testing showed that mutating bit 33
-    * executes incorrectly. G17G instead carries ABS in field47 of the longer
-    * form, retaining its source lifetime and dependency wait. */
+    * The recovered six-byte endpoint fixes bits 32:33: hardware testing on
+    * G17P showed that mutating bit 33 executes incorrectly, and the composer
+    * never selects it for ABS. ABS is field47 of the longest form (ep3) on
+    * both encodings, retaining its source lifetime and dependency wait. */
 
    /* Fresh Apple mul_scale: 0983150180c0 is loaded f32 * minifloat0x02
     * (1/32), wait6. mul_reuse: 0983050380c0 retains its half2 source.
@@ -648,10 +636,10 @@ agx3_alu_fmul_minifloat_narrow(
 
    uint8_t encoded[AGX3_ALU_MAX_LENGTH], encoded_len = 0;
    bool composed = false;
-   /* Unsaturated AGX3B stays on ep1; saturated AGX3B uses ep2 (8B) for plain
-    * sources and ep3 (12B) for f47 abs, carrying all six wait bits natively.
-    * Native G17G scale kernels use ep1..ep3. */
-   for (unsigned ep = 1; ep <= ((gpu1 || saturate) ? 3 : 1); ++ep) {
+   /* ep1 (6B) carries a plain source and no wait, one slot, or slots 1 and 2.
+    * ep2 (8B) adds saturation and an independent bit for each slot, and ep3
+    * (12B) adds f47 abs. */
+   for (unsigned ep = 1; ep <= 3; ++ep) {
       if (agx3_bind_compose(enc, AGX3_MN_f32mul, ep, base, gpu1 ? 10 : 8,
                              fields, n, encoded, &encoded_len)) {
          composed = true;
@@ -760,10 +748,12 @@ agx3_alu_fadd_minifloat(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
       if (wait_mask & (1u << slot))
          fields[n++] = (struct agx3_field_kv){52 + slot, 1};
 
-   /* This encoding point rejects unsupported wait combinations. Do not
-    * silently clear waits or switch to an unwitnessed long-form variant.
-    */
-   return agx3_bind_compose(enc, AGX3_MN_f32add, 1, base, 6, fields, n, out, len);
+   /* The six-byte ep1 names no wait, one slot, or slots 1 and 2. Any other
+    * combination takes the eight-byte ep2, which has the same operand routing
+    * and a bit for each slot. Apple's saturating adds use it (sat_add in
+    * agx3_alu_fadd_minifloat_mod()). */
+   return agx3_bind_compose_ep_range(enc, AGX3_MN_f32add, 1, 2, -1, 0, false,
+                                     base, 6, fields, n, out, len);
 }
 
 /* G18G (M6), which compiles as agx3c: also the compact agx3c
@@ -849,8 +839,10 @@ agx3_alu_fadd_minifloat_mod(enum agx_isa_encoding enc, uint16_t dest,
       if (wait_mask & (1u << slot))
          fields[n++] = (struct agx3_field_kv){52 + slot, 1};
 
-   return agx3_bind_compose(enc, AGX3_MN_f32add, saturate ? 2 : 1,
-                            base, 6, fields, n, out, len);
+   /* ep2 also carries the wait combinations that ep1 cannot name. */
+   return agx3_bind_compose_ep_range(enc, AGX3_MN_f32add, saturate ? 2 : 1, 2,
+                                     -1, 0, false, base, 6, fields, n, out,
+                                     len);
 }
 
 /* G18G (M6), which compiles as agx3c: also the agx3c modified
@@ -1063,26 +1055,20 @@ agx3_alu_float_reg(enum agx_isa_encoding enc, enum agx3_alu_op op,
          ov[n++] = (struct agx3_field_kv){f->wait[i], 1};
 
    if (enc == AGX_ISA_ENCODING_AGX3C) {
-      static const uint8_t add_eps[] = {0, 1, 2, 3};
-      static const uint8_t mul_eps[] = {0, 1, 2, 4, 5, 3};
-      static const uint8_t fma_eps[] = {0, 1, 2, 3, 4, 5, 6, 7};
-      const uint8_t *eps = op == AGX3_ALU_FMA ? fma_eps
-                           : op == AGX3_ALU_FMUL ? mul_eps : add_eps;
-      const unsigned count_eps = op == AGX3_ALU_FMA ? 8
-                                 : op == AGX3_ALU_FMUL ? 6 : 4;
-      for (unsigned i = 0; i < count_eps; ++i)
-         if (agx3_bind_compose(enc, f->mnemonic, eps[i], base, nb, ov, n,
-                               out, len))
-            return true;
-      return false;
+      /* FMUL tries its longest encoding, point 3, last. */
+      const bool mul = op == AGX3_ALU_FMUL;
+      const unsigned last = op == AGX3_ALU_FMA ? 7 : mul ? 5 : 3;
+      return agx3_bind_compose_ep_range(enc, f->mnemonic, 0, last,
+                                        mul ? 3 : -1, 0, false, base, nb, ov,
+                                        n, out, len) ||
+             (mul && agx3_bind_compose(enc, f->mnemonic, 3, base, nb, ov, n,
+                                       out, len));
    }
 
    const unsigned first = op == AGX3_ALU_FMA ? 2 : 0;
    const unsigned last = op == AGX3_ALU_FMA ? 3 : 1;
-   for (unsigned ep = first; ep <= last; ++ep)
-      if (agx3_bind_compose(enc, f->mnemonic, ep, base, nb, ov, n, out, len))
-         return true;
-   return false;
+   return agx3_bind_compose_ep_range(enc, f->mnemonic, first, last, -1, 0,
+                                     false, base, nb, ov, n, out, len);
 }
 
 bool
@@ -1149,9 +1135,12 @@ agx3_alu_fadd_stage_full_sat(enum agx_isa_encoding enc, uint16_t staging_dest,
                              bool saturate, uint16_t wait_mask,
                              uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
-   if (enc != AGX_ISA_ENCODING_AGX3B || !src || !out || !len ||
+   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   const unsigned slots = m5 ? 8u : 6u;
+   const uint16_t wait_limit = m5 ? UINT16_C(0xff) : UINT16_C(0x3f);
+   if ((!m5 && enc != AGX_ISA_ENCODING_AGX3B) || !src || !out || !len ||
        (staging_dest & 1) || staging_dest >= 256 || staging_slot < 1 ||
-       staging_slot > 6 || (wait_mask & ~UINT16_C(0x3f)))
+       staging_slot > slots || (wait_mask & ~wait_limit))
       return false;
 
    unsigned regs = 0, uniforms = 0, imms = 0;
@@ -1182,12 +1171,18 @@ agx3_alu_fadd_stage_full_sat(enum agx_isa_encoding enc, uint16_t staging_dest,
    if (regs == 0 || uniforms > 1 || imms > 1)
       return false;
 
-   const struct agx3_field_kv base[] = {
+   struct agx3_field_kv base[6] = {
       {9, 5}, {10, 2}, {26, 2}, {43, 2},
    };
-   /* Compact f32add.ep1 carries a 3-bit wait code (g238); multiple wait bits
-    * must escalate to ep2/ep3's independent 6-bit wait fields (f52..f57). */
-   const unsigned first_ep = (wait_mask & (wait_mask - 1)) ? 2 : 1;
+   unsigned nbase = 4;
+   if (m5) {
+      base[nbase++] = (struct agx3_field_kv){50, 1};
+      base[nbase++] = (struct agx3_field_kv){51, 48};
+   }
+   /* Compact f32add.ep1 carries a 3-bit wait code; on AGX3B multiple wait
+    * bits escalate to ep2/ep3's independent wait fields. On AGX3C all 8 wait
+    * bits are passed explicitly so compact wait groups only match exact rows. */
+   const unsigned first_ep = m5 ? 1u : ((wait_mask & (wait_mask - 1)) ? 2u : 1u);
    uint8_t best[AGX3_ALU_MAX_LENGTH], best_len = 0;
    for (unsigned swap = 0; swap < 2; ++swap) {
       const struct agx3_stage_fadd_src *sB = &src[swap];
@@ -1204,7 +1199,7 @@ agx3_alu_fadd_stage_full_sat(enum agx_isa_encoding enc, uint16_t staging_dest,
       const uint16_t val_A = sA->kind == AGX3_STAGE_FADD_IMMEDIATE ? 17
                              : sA->kind == AGX3_STAGE_FADD_UNIFORM ? 19
                                                                    : 18;
-      struct agx3_field_kv fields[26] = {
+      struct agx3_field_kv fields[32] = {
          {5, staging_dest}, {12, staging_slot}, {13, 0},
          {42, kind_B}, {val_B, sB->value},
          {25, kind_A}, {val_A, sA->value},
@@ -1228,19 +1223,21 @@ agx3_alu_fadd_stage_full_sat(enum agx_isa_encoding enc, uint16_t staging_dest,
          fields[n++] = (struct agx3_field_kv){30, 1};
       if (sA->neg)
          fields[n++] = (struct agx3_field_kv){31, 1};
-      for (unsigned slot = 0; slot < 6; ++slot) {
-         if (wait_mask & (1u << slot))
-            fields[n++] = (struct agx3_field_kv){(uint16_t)(52 + slot), 1};
+      for (unsigned slot = 0; slot < slots; ++slot) {
+         if (m5 || (wait_mask & (1u << slot)))
+            fields[n++] = (struct agx3_field_kv){(uint16_t)(52 + slot),
+                                                 (wait_mask >> slot) & 1};
       }
       for (unsigned ep = first_ep; ep <= 3; ++ep) {
          uint8_t bytes[AGX3_ALU_MAX_LENGTH], size = 0;
-         if (agx3_bind_compose(enc, AGX3_MN_f32add, ep, base, 4, fields, n,
+         if (agx3_bind_compose(enc, AGX3_MN_f32add, ep, base, nbase, fields, n,
                                bytes, &size)) {
             if (!best_len || size < best_len) {
                memcpy(best, bytes, size);
                best_len = size;
             }
-            break;
+            if (!m5)
+               break;
          }
       }
    }
@@ -1290,7 +1287,7 @@ agx3_alu_fma_minifloat_mod(enum agx_isa_encoding enc, uint16_t dest,
       return false;
    const struct agx3_field_kv base[] = {
       {9,2},{10,2},{25,2},{26,2},{42,1},{43,2},{59,2},{60,2},{77,2},{91,2},
-      {102,1}, {95,3}, {96,55},
+      {95,3}, {96,55},
    };
    struct agx3_field_kv fields[19] = {
       {2,dest},{11,dest_cache},{18,src},{34,immediate},{52,addend},
@@ -1301,14 +1298,14 @@ agx3_alu_fma_minifloat_mod(enum agx_isa_encoding enc, uint16_t dest,
    unsigned n=11;
    /* Native G17G fma(x, 0.5, y), its two live-input variants and fma(x,
     * 0.5, -y) preserve these operand fields. The long endpoint needs its
-    * own opcode fields and all eight dependency slots. Override f102 too:
-    * G17P's negative-addend template must not introduce a G17G slot-6 wait. */
+    * own opcode fields and all eight dependency slots. f97 + slot are the
+    * only waits: the slot-6 wait of Apple's negated-addend and saturating
+    * specimens belongs to the load they consume, not to the form. */
    for (unsigned slot = 0; slot < (gpu1 ? 8 : 6); slot++)
-      if (gpu1 || (wait_mask & (1u << slot)))
-         fields[n++] = (struct agx3_field_kv){97 + slot,
-                                             !!(wait_mask & (1u << slot))};
+      if (wait_mask & (1u << slot))
+         fields[n++] = (struct agx3_field_kv){97 + slot, 1};
    for (unsigned ep = 2; ep <= (gpu1 ? 7 : 4); ep++)
-      if(agx3_bind_compose(enc,AGX3_MN_f32fma,ep,base,gpu1 ? 13 : ((negate_addend || saturate) ? 11 : 10),
+      if(agx3_bind_compose(enc,AGX3_MN_f32fma,ep,base,gpu1 ? 12 : 10,
                            fields,n,out,len))
          return true;
    return false;
@@ -2150,8 +2147,12 @@ agx3_alu_bit_reg_native(enum agx_isa_encoding enc, enum agx3_alu_op op,
  * reconvergence.terminate_invocation.terminate_helpers keeps its
  * helper-invocation predicate in r0h across the retire in front of its first
  * branch, and fails in whole quads. G17P therefore takes the explicit-hint
- * form with no lifetime hint on either operand. The specimen's own slot-6
- * wait (f49) stays with the carrier, so the slots it retires are unchanged.
+ * form with no lifetime hint on either operand.
+ *
+ * The specimen's slot-6 wait (f49) belongs to the shader it came from, too:
+ * the wait bits are independent, and a carrier with it stalls on whatever
+ * tile read, atomic or vertex load holds slot 6. Wait for the caller's slots
+ * alone.
  */
 bool
 agx3_alu_band_identity_wait(enum agx_isa_encoding enc, uint16_t reg,
@@ -2164,12 +2165,11 @@ agx3_alu_band_identity_wait(enum agx_isa_encoding enc, uint16_t reg,
    const uint16_t src[] = {reg, reg};
    const enum agx3_alu_hint hints[] = {AGX3_ALU_HINT_NONE, AGX3_ALU_HINT_NONE};
 
-   /* The witnessed carriers wait slot6 on G17P and slot8 on G17S. Neither
-    * operand is dead: r0 may hold an independent live half-register value.
-    * The raw form table includes its specimen's f27 discard and must not
-    * be used for this identity operation. */
-   const uint16_t extra = UINT16_C(1) <<
-      (enc == AGX_ISA_ENCODING_AGX3C ? 7 : 5);
+   /* The witnessed G17S carrier waits slot 8. Neither operand is dead: r0
+    * may hold an independent live half-register value. The raw form table
+    * includes its specimen's f27 discard and must not be used for this
+    * identity operation. */
+   const uint16_t extra = enc == AGX_ISA_ENCODING_AGX3C ? UINT16_C(1) << 7 : 0;
    return agx3_alu_bit_reg(enc, AGX3_ALU_BAND, reg, src, hints,
                            wait_mask | extra, out, len);
 }
@@ -2364,18 +2364,19 @@ agx3_alu_bit_not_m5(uint16_t dest, uint16_t src, bool word,
 }
 
 bool
-agx3_alu_bit_not_reg16(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
-                       enum agx3_alu_hint hint, bool dest_cache,
-                       uint16_t wait_mask,
-                       uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
+agx3_alu_bit_not(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
+                 bool word, enum agx3_alu_hint hint, bool dest_cache,
+                 uint16_t wait_mask, uint8_t out[AGX3_ALU_MAX_LENGTH],
+                 uint8_t *len)
 {
    if (enc != AGX_ISA_ENCODING_AGX3B || !out || !len || dest >= 256 ||
-       src >= 256 || (unsigned)hint > AGX3_ALU_HINT_CACHE ||
-       (wait_mask & ~UINT16_C(0x3f)))
+       src >= 256 || (word && ((dest | src) & 1)) ||
+       (unsigned)hint > AGX3_ALU_HINT_CACHE || (wait_mask & ~UINT16_C(0x3f)))
       return false;
 
+   const uint16_t width = word ? 2 : 1;
    const struct agx3_field_kv base[] = {
-      {9, 2}, {10, 1}, {23, 2}, {24, 1},
+      {9, 2}, {10, width}, {23, 2}, {24, width},
    };
    struct agx3_field_kv fields[11] = {
       {2, dest}, {11, dest_cache}, {16, src},
@@ -6710,16 +6711,6 @@ agx3_alu_f32_to_s16(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
 }
 
 bool
-agx3_alu_fmul_minifloat(enum agx_isa_encoding enc, uint16_t dest,
-                        uint16_t src, uint16_t immediate,
-                        enum agx3_alu_hint hint, uint16_t wait_mask,
-                        uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
-{
-   return agx3_alu_fmul_minifloat_mod(
-      enc, dest, src, immediate, false, false, hint, wait_mask, out, len);
-}
-
-bool
 agx3_alu_hrcp(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
               enum agx3_alu_hint hint, bool dest_cache, uint16_t wait_mask,
               uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
@@ -6987,22 +6978,9 @@ agx3_alu_fcmp_select32_gpu1(const struct agx3_fsel32_gpu1_desc *d,
                       src[0] == src[2] && src[1] == src[3] &&
                       (d->condition == 1 || d->condition == 2);
    if (uniforms || clamp) {
-      uint8_t best[AGX3_ALU_MAX_LENGTH], best_len = 0;
-      for (unsigned ep = 0; ep < 8; ++ep) {
-         uint8_t bytes[AGX3_ALU_MAX_LENGTH], size;
-         if (agx3_bind_compose(AGX_ISA_ENCODING_AGX3C,
-                               fself ? AGX3_MN_fself32 : AGX3_MN_fseli32, ep,
-                               base, 12, fields, n, bytes, &size) &&
-             (!best_len || size < best_len)) {
-            memcpy(best, bytes, size);
-            best_len = size;
-         }
-      }
-      if (!best_len)
-         return false;
-      memcpy(out, best, best_len);
-      *len = best_len;
-      return true;
+      return agx3_bind_compose_shortest(
+         AGX_ISA_ENCODING_AGX3C, fself ? AGX3_MN_fself32 : AGX3_MN_fseli32, 0,
+         7, base, 12, fields, n, out, len);
    }
    return agx3_bind_compose(AGX_ISA_ENCODING_AGX3C,
                             fself ? AGX3_MN_fself32 : AGX3_MN_fseli32, 4, base, 12,
@@ -7273,11 +7251,9 @@ agx3_alu_fcmp_select16_gpu1(const struct agx3_fsel32_gpu1_desc *d,
    }
    for (unsigned i = 0; i < 8; ++i)
       fields[n++] = (struct agx3_field_kv){78 + i, !!(d->wait_mask & (1u << i))};
-   for (unsigned ep = 0; ep < 16; ++ep)
-      if (agx3_bind_compose(AGX_ISA_ENCODING_AGX3C, AGX3_MN_fseli16, ep, base,
-                             sizeof(base) / sizeof(base[0]), fields, n, out, len))
-         return true;
-   return false;
+   return agx3_bind_compose_ep_range(
+      AGX_ISA_ENCODING_AGX3C, AGX3_MN_fseli16, 0, 15, -1, 0, false, base,
+      sizeof(base) / sizeof(base[0]), fields, n, out, len);
 }
 
 bool

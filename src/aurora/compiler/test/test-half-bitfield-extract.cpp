@@ -106,10 +106,7 @@ TEST(HalfBitfieldExtract, CompilesCleanlyAcrossAGX3)
 
       agx_preprocess_nir_native(b.shader, chip);
       struct agx_shader_key key = {};
-      key.dev.chip = chip;
-      key.dev.encoding = (chip == AGX_CHIP_G18G) ? AGX_ISA_ENCODING_AGX3C
-                                                 : agx_chip_isa_encoding(chip);
-      key.dev.emit_agx3d = (chip == AGX_CHIP_G18G);
+      agx_device_key_set_target(&key.dev, chip);
       key.reserved_preamble = 4;
       key.no_preamble = true;
 

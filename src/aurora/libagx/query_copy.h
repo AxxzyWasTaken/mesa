@@ -105,14 +105,20 @@ libagx_copy_query_g17p_result(GLOBAL volatile uint32_t *availability,
 }
 
 /* The recorder knows the memory layout for single-counter pools. Poll only
- * on the launch path that orders the producer before the waiting consumer. */
+ * on the launch path that orders the producer before the waiting consumer.
+ *
+ * redirect, for timestamp pools only, has one entry per invocation. A nonzero
+ * entry is the address of an equal timestamp in another query: submission
+ * dropped the command that would have written this query and left the value to
+ * this copy, which also stores it in the query for every later reader. */
 static inline void
 libagx_copy_single_query(GLOBAL volatile uint32_t *availability,
                          GLOBAL volatile uint64_t *results,
                          GLOBAL uint16_t *oq_index, uint64_t dst_addr,
                          uint64_t dst_stride, uint32_t first_query,
                          uint32_t flags, uint32_t invocation, bool poll,
-                         enum libagx_query_layout layout)
+                         enum libagx_query_layout layout,
+                         GLOBAL uint64_t *redirect)
 {
    const uint32_t query = first_query + invocation;
    const uint64_t dst = dst_addr + (uint64_t)invocation * dst_stride;
@@ -120,10 +126,16 @@ libagx_copy_single_query(GLOBAL volatile uint32_t *availability,
    bool available;
 
    if (layout == LIBAGX_QUERY_LAYOUT_SENTINEL) {
+      const uint64_t source = redirect ? redirect[invocation] : 0;
+      GLOBAL volatile uint64_t *stamp =
+         source ? (GLOBAL volatile uint64_t *)source : &results[query];
       do {
-         value = libagx_load_query_u64(&results[query]);
+         value = libagx_load_query_u64(stamp);
          available = value != LIBAGX_QUERY_UNAVAILABLE;
       } while (poll && !available && (flags & VK_QUERY_RESULT_WAIT_BIT));
+
+      if (source && available)
+         results[query] = value;
    } else {
       do {
          available = libagx_query_available(

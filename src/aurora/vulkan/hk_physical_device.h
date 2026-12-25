@@ -122,13 +122,25 @@ struct hk_physical_device {
    bool scaled_sampling;
    bool scaled_storage;
 
-   /* Set once a device of this GPU creates a sampler whose border colour G17P
-    * shaders must emulate (hk_CreateSampler). Shaders compiled before then
-    * leave the emulation out and are replaced by emulating twins when bound
-    * (hk_border_twin); hk_deserialize_api_shader_impl() eagerly promotes
-    * deferred-twin entries (reusing promoted twins from disk_cache) and rejects
-    * demotions while shaders without border-eligible sampling stay cached. */
+   /* Set once a device of this GPU creates a sampler whose border colour
+    * shaders must emulate (hk_CreateSampler), or an RGBA4 image view pairs
+    * with a deferred FLOAT_OPAQUE_BLACK sampler. Acts as a fast-path guard:
+    * when zero, no draw or dispatch can bind an emulated border sampler; once
+    * set, draws and dispatches promote to hk_border_twin() only when a bound
+    * descriptor set intersecting the shader's border_set_mask carries an
+    * active emulated border sampler (or assume_border_emulation is enabled). */
    uint32_t border_emulation;
+
+   /* Atomic bitmask (HK_BORDER_SAMPLER_*) of emulated border sampler classes
+    * serialized into a VK_EXT_descriptor_buffer via vkGetDescriptorEXT() or a
+    * non-embedded descriptor-buffer set layout's immutable sampler. */
+   uint32_t border_desc_buffer_used;
+
+   /* Monotonic generation bumped whenever any pool descriptor set gains a new
+    * border_sampler_flags bit, border_desc_buffer_used gains a bit, or
+    * has_rgba4_image transitions from 0 to 1, so repeated submits can skip
+    * rescanning lazy-twin sites in O(1) when unchanged. */
+   uint32_t border_desc_update_gen;
 
    /* Set once a device of this GPU creates an RGBA4 UNORM image view
     * (hk_image_view_init) or a G17P CLAMP_TO_BORDER FLOAT_OPAQUE_BLACK
@@ -174,13 +186,11 @@ struct hk_physical_device {
    uint32_t minmax_desc_update_gen;
 
    /* Bitmask of active lazy LOD-bias emulation classes (hk_CreateSampler):
-    * - HK_LOD_BIAS_EMU_ALL: any non-zero mipLodBias on Gen4, or any non-zero
-    *   sampler bias on AGX3 hardware-bias parts that is not a d3d_nearest_mip
-    *   no-op at explicit level 0.
+    * - HK_LOD_BIAS_EMU_ALL: any non-zero sampler bias that is not a
+    *   d3d_nearest_mip no-op at explicit level 0.
     * - HK_LOD_BIAS_EMU_NONZERO_ONLY: a d3d_nearest_mip sampler whose +1/64
-    *   adjustment is a no-op at explicit level 0 on AGX3 hardware-bias parts;
-    *   shaders whose only eligible ops are txl(0.0) stay bias-free until
-    *   HK_LOD_BIAS_EMU_ALL is set.
+    *   adjustment is a no-op at explicit level 0; shaders whose only eligible
+    *   ops are txl(0.0) stay bias-free until HK_LOD_BIAS_EMU_ALL is set.
     * Shaders compiled before their trigger bit is set switch to a biased twin
     * when bound or drawn/dispatched (hk_lod_bias_twin). */
 #define HK_LOD_BIAS_EMU_ALL          (1u << 0)
@@ -188,15 +198,28 @@ struct hk_physical_device {
 #define HK_LOD_BIAS_EMU_MASK    (HK_LOD_BIAS_EMU_ALL | HK_LOD_BIAS_EMU_NONZERO_ONLY)
    uint32_t lod_bias_emulation;
 
-   /* Set once a device of this GPU creates a texel buffer view past 2^28
-    * elements (hk_CreateBufferView or hk_texel_buffer_descriptor when
-    * raw_kind != 0). AGX3 shaders compiled before then omit the raw-memory
-    * fallback for integer texel buffers and switch to a long-texel twin when
-    * bound or drawn/dispatched (hk_long_texel_twin);
-    * hk_deserialize_api_shader_impl() eagerly promotes deferred-twin entries
-    * (reusing promoted twins from disk_cache) and refuses demotions while
-    * shaders without integer texel-buffer ops stay cached. */
+   /* Bitmask of the descriptor types a device of this GPU has written for a
+    * texel buffer view past 2^28 elements (hk_note_long_texel_descriptor).
+    * AGX3 shaders compiled before then omit the raw-memory fallback for texel
+    * buffers and switch to a long-texel twin when bound or drawn/dispatched
+    * (hk_long_texel_twin), but only once a bit for an access they make is set:
+    * a long storage view leaves shaders that just fetch from uniform texel
+    * buffers alone. hk_deserialize_api_shader_impl() eagerly promotes
+    * deferred-twin entries (reusing promoted twins from disk_cache) and refuses
+    * demotions while shaders without such accesses stay cached. */
+#define HK_LONG_TEXEL_SAMPLED (1u << 0)
+#define HK_LONG_TEXEL_STORAGE (1u << 1)
+#define HK_LONG_TEXEL_MASK    (HK_LONG_TEXEL_SAMPLED | HK_LONG_TEXEL_STORAGE)
+/* Never set here, only in hk_api_shader::long_texel_trigger_mask: one of the
+ * shader's accesses is an integer one. */
+#define HK_LONG_TEXEL_INTEGER (1u << 2)
    uint32_t long_texel_buffer;
+
+   /* Which of min_lod_emulation_mask, sparse_bda_residency,
+    * lod_bias_emulation and long_texel_buffer earlier runs of this program set.
+    * Unlike vk.disk_cache, it does not depend on the driver build. NULL without
+    * a disk cache. */
+   struct disk_cache *hints_disk_cache;
 };
 
 VK_DEFINE_HANDLE_CASTS(hk_physical_device, vk.base, VkPhysicalDevice,
@@ -234,8 +257,6 @@ hk_physical_device_min_lod_mask(const struct hk_physical_device *pdev)
    return __atomic_load_n(&pdev->min_lod_emulation_mask, __ATOMIC_ACQUIRE);
 }
 
-void hk_border_emulation_recall(struct hk_physical_device *pdev);
-void hk_border_emulation_remember(struct hk_physical_device *pdev);
 void hk_min_lod_emulation_recall(struct hk_physical_device *pdev);
 struct hk_instance;
 bool hk_image_view_min_lod_supported(const struct hk_instance *instance,

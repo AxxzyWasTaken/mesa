@@ -16,8 +16,8 @@
 
 #define AGX_AURORA_V2_MAX_QUEUES 128
 
-/* Matches DRM_ASAHI_BIND_CACHED (1 << 5) in kernel UAPI; only emitted on
- * drm/aurora v2 (dev->aurora_v2 != NULL) for AGX_BO_GPU_CACHED BOs. */
+/* DRM_ASAHI_BIND_CACHED of the kernel UAPI. Bind ops of both kernel drivers
+ * carry it: agx_aurora_v2_bo_bind() translates it for drm/aurora. */
 #define AGX_BIND_CACHED (1u << 5)
 
 struct agx_aurora_v2_queue {
@@ -38,8 +38,6 @@ struct agx_aurora_v2_state {
    const struct drm_aurora_vm_status_page *vm_status;
    size_t vm_status_size;
    uint32_t vm_status_vm_id;
-   bool gpu_cached;
-   bool private_cached;
    simple_mtx_t queues_lock;
    struct agx_aurora_v2_queue queues[AGX_AURORA_V2_MAX_QUEUES];
    /* Optional ioctl override for host unit tests (NULL uses drmIoctl). */
@@ -49,33 +47,33 @@ struct agx_aurora_v2_state {
 
 /* GPU-private allocations (pure DEVICE_LOCAL Vulkan memory tagged with
  * AGX_BO_GPU_CACHED, and private USC shader code heaps) are mapped with
- * DRM_AURORA_VM_PROT_CACHED by default for full GPU L2 + SLC write-back
- * caching. Shared, shareable, and host-pointer BOs always stay uncached.
- * AURORA_GPU_CACHED=0 or AURORA_GPU_UNCACHED=1 disables default caching;
- * AURORA_GPU_CACHED=1 forces caching on all private BOs. */
+ * DRM_AURORA_VM_PROT_CACHED for full GPU L2 + SLC write-back caching. Shared,
+ * shareable, and host-pointer BOs always stay uncached. A cached mapping needs
+ * a downgrade and TLB invalidation on replacement, so initial and later
+ * bindings of a BO use the same attribute. */
 static inline bool
-agx_aurora_cache_mapping(const struct agx_aurora_v2_state *st,
-                         enum agx_bo_flags flags)
+agx_aurora_cache_mapping(enum agx_bo_flags flags)
 {
    if (flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR))
       return false;
 
    const unsigned code = AGX_BO_SHADER_HEAP | AGX_BO_EXEC | AGX_BO_LOW_VA;
-   return st->gpu_cached ||
-          (st->private_cached &&
-           ((flags & AGX_BO_GPU_CACHED) || (flags & code) == code));
+   return (flags & AGX_BO_GPU_CACHED) || (flags & code) == code;
 }
 
 static inline uint32_t
 agx_aurora_bind_cache_flags(const struct agx_device *dev,
                             const struct agx_bo *bo)
 {
-   if (!dev->aurora_v2 || !bo)
+   if (!agx_has_gpu_cached_binds(dev) || !bo)
       return 0;
 
-   return agx_aurora_cache_mapping(dev->aurora_v2, bo->flags)
-             ? AGX_BIND_CACHED
-             : 0;
+   /* The CPU writes shader code heaps while they are bound, which drm/asahi's
+    * UAPI does not allow for a cached mapping. */
+   if (!dev->aurora_v2 && !(bo->flags & AGX_BO_GPU_CACHED))
+      return 0;
+
+   return agx_aurora_cache_mapping(bo->flags) ? AGX_BIND_CACHED : 0;
 }
 
 /* Aurora uses the fragment spans to order overlapping renders on M5.
@@ -88,13 +86,37 @@ agx_uses_fragment_attachments(const struct agx_device *dev)
            (dev->aurora_v2->info.feat_compat & DRM_AURORA_FEAT_RENDER_ATTACHMENTS));
 }
 
-/* Only Aurora devices with multiple render pairs can skip a later render. */
+/* Whether a render can skip a later one it does not depend on: where the kernel
+ * takes exact prefixes (two render pairs, and Classic, whose tiling can then
+ * overlap the fragment work it skips) and reports attachment lists. */
 static inline bool
 agx_aurora_v2_narrows_render_prior(uint64_t feat_compat)
 {
    const uint64_t required = DRM_AURORA_FEAT_EXACT_RENDER_PRIOR |
                              DRM_AURORA_FEAT_RENDER_ATTACHMENTS;
    return (feat_compat & required) == required;
+}
+
+/* Whether the kernel drives the GPU with HAL300 firmware's command set (stock's
+ * m5_commands): M5 and later, and the A18 Pro on 27.2, which keeps its HAL200
+ * silicon and hal_generation. */
+static inline bool
+agx_aurora_v2_m5_commands(const struct drm_aurora_device_info *info)
+{
+   return info->hal_generation >= 300 ||
+          info->sched_tier >= DRM_AURORA_TIER_SKSM_HAL300;
+}
+
+/* Whether tiling that names any earlier render starts after every earlier
+ * render of its queue. Classic and HAL200 kernels hold such tiling for the
+ * later of the renders its two stages name, because a partial render runs
+ * fragment work while the render tiles, and agx_aurora_v2_submit() names the
+ * previous render for the fragment stage unless it narrows render prefixes. */
+static inline bool
+agx_aurora_v2_tiling_waits_previous(const struct drm_aurora_device_info *info)
+{
+   return !agx_aurora_v2_m5_commands(info) &&
+          !agx_aurora_v2_narrows_render_prior(info->feat_compat);
 }
 
 static inline bool

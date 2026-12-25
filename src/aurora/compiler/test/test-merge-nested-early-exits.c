@@ -894,7 +894,7 @@ test_fastouts_skip_metadata_when_inapplicable(void)
    CHECK(b.impl->valid_metadata == nir_metadata_none);
 
    b.impl->valid_metadata = nir_metadata_none;
-   CHECK(!agx_nir_lower_bitfield_u2f(b.shader, false));
+   CHECK(!agx_nir_lower_bitfield_u2f(b.shader, AGX_KEEP_U8_NONE));
    CHECK(b.impl->valid_metadata == nir_metadata_none);
 
    b.impl->valid_metadata = nir_metadata_none;

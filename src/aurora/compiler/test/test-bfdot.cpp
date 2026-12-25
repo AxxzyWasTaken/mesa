@@ -3,6 +3,8 @@
 #include "agx_test.h"
 #include "compiler/nir/nir_builder.h"
 extern "C" {
+#include "agx3_compose/agx3_decode.h"
+#include "aurora/isa/disasm.h"
 #include "agx_compile.h"
 #include "agx_nir.h"
 }
@@ -23,8 +25,38 @@ count_alu(nir_shader *s, nir_op op)
    return n;
 }
 
+/* Count the f32 adds, multiplies and FMAs that write a bf16 destination. */
+static unsigned
+count_native_bf16(const struct agx_shader_part *part,
+                  enum agx_isa_encoding encoding)
+{
+   const bool m5 = encoding == AGX_ISA_ENCODING_AGX3C;
+   const agx3_table *table = m5 ? &agx3c_table : &agx3b_table;
+   const uint8_t *code = (const uint8_t *)part->binary + part->info.main_offset;
+   const unsigned size = part->info.main_size;
+   unsigned n = 0;
+
+   for (unsigned off = 0; off < size;) {
+      const int len = m5 ? agx3c_instr_length(code + off, size - off, NULL)
+                         : agx3b_instr_length(code + off, size - off, NULL);
+      if (len <= 0) {
+         ADD_FAILURE() << "undecodable instruction at " << off;
+         return 0;
+      }
+      for (enum agx3_mnemonic mn :
+           {AGX3_MN_f32add, AGX3_MN_f32mul, AGX3_MN_f32fma}) {
+         uint64_t f[AGX3_MAX_FIELDS] = {};
+         if (agx3_decode(table, code + off, len, mn, f) >= 0 && f[10] == 4)
+            n++;
+      }
+      off += len;
+   }
+   return n;
+}
+
 static void
-expect_bfdot_compiles(enum agx_chip chip, enum agx_isa_encoding encoding)
+expect_bfdot_compiles(enum agx_chip chip, enum agx_isa_encoding encoding,
+                      bool preserve_denorms = false)
 {
    for (unsigned comps : {2u, 3u, 4u}) {
       nir_builder b = nir_builder_init_simple_shader(
@@ -32,6 +64,9 @@ expect_bfdot_compiles(enum agx_chip chip, enum agx_isa_encoding encoding)
       b.shader->info.workgroup_size[0] = 32;
       b.shader->info.workgroup_size[1] = 1;
       b.shader->info.workgroup_size[2] = 1;
+      if (preserve_denorms)
+         b.shader->info.float_controls_execution_mode |=
+            FLOAT_CONTROLS_DENORM_PRESERVE_FP32;
       nir_def *idx = nir_u2u64(&b, nir_load_local_invocation_index(&b));
       nir_def *src_a = nir_iadd(&b, nir_load_preamble(&b, 1, 64, .base = 0),
                                 nir_imul_imm(&b, idx, comps * 2));
@@ -58,6 +93,10 @@ expect_bfdot_compiles(enum agx_chip chip, enum agx_isa_encoding encoding)
       ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
       EXPECT_NE(part.binary, nullptr);
       EXPECT_GT(part.info.binary_size, 0u);
+      if (encoding != AGX_ISA_ENCODING_AGX2) {
+         EXPECT_EQ(count_native_bf16(&part, encoding),
+                   preserve_denorms ? 0u : comps);
+      }
       free(part.binary);
       ralloc_free(b.shader);
    }
@@ -100,10 +139,19 @@ TEST(BFloat16Dot, CompileAgx2)
 
 TEST(BFloat16Dot, CompileAgx3B)
 {
-   expect_bfdot_compiles(AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B);
+   for (enum agx_chip chip : {AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P})
+      expect_bfdot_compiles(chip, AGX_ISA_ENCODING_AGX3B);
 }
 
 TEST(BFloat16Dot, CompileAgx3C)
 {
    expect_bfdot_compiles(AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C);
+}
+
+/* The hardware flushes FP32 denormal inputs, so DenormPreserve narrows in
+ * software. */
+TEST(BFloat16Dot, DenormPreserveNarrowsInSoftware)
+{
+   expect_bfdot_compiles(AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B, true);
+   expect_bfdot_compiles(AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, true);
 }

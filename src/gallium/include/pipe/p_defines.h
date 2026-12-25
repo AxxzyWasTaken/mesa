@@ -1293,6 +1293,13 @@ enum pipe_context_param
     * default to c = 0.
     */
    PIPE_CONTEXT_PARAM_MAG_SWITCHOVER_HALF,
+
+   /* Raise the driver worker thread's minimum utilisation clamp (uclamp.min)
+    * to at least value, executed on the worker thread itself. Used when
+    * glthread is enabled so both gl0 and gdrv0 keep the higher
+    * big_cpu_capacity floor.
+    */
+   PIPE_CONTEXT_PARAM_RAISE_THREAD_UTIL_CLAMP,
 };
 
 /**

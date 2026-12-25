@@ -1,0 +1,36 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+layout(local_size_x = 1) in;
+layout(triangles, max_vertices = 40, max_primitives = 3) out;
+
+layout(push_constant) uniform Push
+{
+   vec4 corner[3];
+   vec4 viewport;
+   float point_size;
+};
+
+layout(location = 0) out vec2 at[];
+
+/* The corners are the last vertices of more than 32, behind the ones that only
+ * fill up. */
+void
+main()
+{
+   SetMeshOutputsEXT(40, 3);
+   for (uint i = 0; i < 40; ++i) {
+      vec4 c = corner[i % 3];
+      vec2 ndc = (c.xy - viewport.xy) / viewport.zw * 2.0 - 1.0;
+
+      gl_MeshVerticesEXT[i].gl_Position =
+         vec4(ndc, 0.5 + c.x * 1e-6, 1.0) * c.z;
+      at[i] = c.xy;
+   }
+   gl_PrimitiveTriangleIndicesEXT[0] = uvec3(0, 1, 2);
+   gl_PrimitiveTriangleIndicesEXT[1] = uvec3(30, 31, 32);
+   gl_PrimitiveTriangleIndicesEXT[2] = uvec3(36, 37, 38);
+#ifdef INDEX
+   for (uint i = 0; i < 3; ++i)
+      gl_MeshPrimitivesEXT[i].gl_ViewportIndex = 2;
+#endif
+}

@@ -1,10 +1,9 @@
 /* Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * Verify batched cache-clean publication and byte-for-byte descriptor parity
- * for descriptor array updates, templates, push descriptors, immutable sampler
- * allocation, mutable bindings, and vkGetDescriptorEXT across AGX2, Gen9, and
- * Gen10.
+ * Verify byte-for-byte descriptor parity, zero cache ops for uncached pools /
+ * push descriptors / vkGetDescriptorEXT, and exact dc civac publication for
+ * CPU-cached (AGX_BO_WRITEBACK) descriptor pools across AGX2, Gen9, and Gen10.
  */
 #undef NDEBUG
 #include "agx_nir.h"
@@ -29,59 +28,44 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_FLUSH_RECORDS 128
+#define MAX_FLUSHES 32
 
-struct flush_record {
-   void *start;
+struct flush_rec {
+   const void *start;
    size_t size;
-   /* update_seq of the seq_sets[] entry the clean starts in, else UINT32_MAX */
-   uint32_t seq;
 };
 
-struct fence_record {
-   unsigned flushes_seen;
-   uint32_t seq[2];
-};
-
-static struct flush_record flushes[MAX_FLUSH_RECORDS];
+static struct flush_rec flushes[MAX_FLUSHES];
 static unsigned flush_count;
-static struct fence_record fences[MAX_FLUSH_RECORDS];
 static unsigned fence_count;
-static struct hk_descriptor_set *seq_sets[2];
 
-static uint32_t
-seq_at(const void *start)
-{
-   for (unsigned i = 0; i < ARRAY_SIZE(seq_sets); ++i) {
-      const struct hk_descriptor_set *set = seq_sets[i];
-      if (set && (const uint8_t *)start >= (const uint8_t *)set->mapped_ptr &&
-          (const uint8_t *)start < (const uint8_t *)set->mapped_ptr + set->size)
-         return set->update_seq;
-   }
-   return UINT32_MAX;
-}
-
-void __wrap_util_flush_range_no_fence(void *start, size_t size);
+void __wrap_util_flush_inval_range_no_fence(void *start, size_t size);
 void
-__wrap_util_flush_range_no_fence(void *start, size_t size)
+__wrap_util_flush_inval_range_no_fence(void *start, size_t size)
 {
-   if (flush_count < MAX_FLUSH_RECORDS) {
+   if (flush_count < MAX_FLUSHES) {
       flushes[flush_count].start = start;
       flushes[flush_count].size = size;
-      flushes[flush_count].seq = seq_at(start);
    }
    flush_count++;
+}
+
+void __wrap_util_flush_inval_range(void *start, size_t size);
+void
+__wrap_util_flush_inval_range(void *start, size_t size)
+{
+   if (flush_count < MAX_FLUSHES) {
+      flushes[flush_count].start = start;
+      flushes[flush_count].size = size;
+   }
+   flush_count++;
+   fence_count++;
 }
 
 void __wrap_util_post_flush_fence(void);
 void
 __wrap_util_post_flush_fence(void)
 {
-   if (fence_count < MAX_FLUSH_RECORDS) {
-      fences[fence_count].flushes_seen = flush_count;
-      for (unsigned i = 0; i < ARRAY_SIZE(seq_sets); ++i)
-         fences[fence_count].seq[i] = seq_sets[i] ? seq_sets[i]->update_seq : UINT32_MAX;
-   }
    fence_count++;
 }
 
@@ -91,7 +75,40 @@ reset_flushes(void)
    flush_count = 0;
    fence_count = 0;
    memset(flushes, 0, sizeof(flushes));
-   memset(fences, 0, sizeof(fences));
+}
+
+static bool
+flushes_cover(const void *base, size_t len)
+{
+   uintptr_t lo = (uintptr_t)base;
+   const uintptr_t hi = lo + len;
+   bool advanced = true;
+   while (lo < hi && advanced) {
+      advanced = false;
+      for (unsigned i = 0; i < flush_count && i < MAX_FLUSHES; ++i) {
+         const uintptr_t s = (uintptr_t)flushes[i].start;
+         const uintptr_t e = s + flushes[i].size;
+         if (s <= lo && lo < e) {
+            lo = e;
+            advanced = true;
+         }
+      }
+   }
+   return lo >= hi;
+}
+
+/* Bytes that a write must leave alone are filled with this first. */
+#define UNWRITTEN 0xdd
+
+/* Check that only the first written_B bytes of each slot were written. */
+static void
+assert_slot_gaps_unwritten(const uint8_t *slots, unsigned count,
+                           uint32_t stride, uint32_t written_B)
+{
+   for (unsigned i = 0; i < count; ++i) {
+      for (uint32_t b = written_B; b < stride; ++b)
+         assert(slots[(size_t)i * stride + b] == UNWRITTEN);
+   }
 }
 
 struct test_env {
@@ -266,14 +283,13 @@ create_layout(struct test_env *e, VkDescriptorSetLayoutCreateFlags flags,
 
 static void
 init_set(struct hk_descriptor_set *set, struct hk_descriptor_set_layout *layout,
-         uint8_t *buf, uint32_t size, bool cpu_cached)
+         uint8_t *buf, uint32_t size)
 {
    memset(set, 0, sizeof(*set));
    vk_object_base_init(NULL, &set->base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
    set->layout = layout;
    set->mapped_ptr = buf;
    set->size = size;
-   set->cpu_cached = cpu_cached;
 }
 
 static void
@@ -316,9 +332,9 @@ test_copy_strided_buffer_array(enum agx_chip chip, bool m5_native_as)
    assert(strided_layout->binding[0].offset == 0);
 
    struct hk_descriptor_set dense, strided_set;
-   init_set(&dense, packed_layout, packed, sizeof(packed), true);
+   init_set(&dense, packed_layout, packed, sizeof(packed));
    init_set(&strided_set, strided_layout, strided,
-            (2 * strided_stride) + packed_stride, true);
+            (2 * strided_stride) + packed_stride);
 
    e->buffers[0].storage_backing_handle = 42;
    e->buffers[0].storage_backing_offset = 4096;
@@ -356,8 +372,7 @@ test_copy_strided_buffer_array(enum agx_chip chip, bool m5_native_as)
    };
    reset_flushes();
    hk_UpdateDescriptorSets(dev, 0, NULL, 1, &copy);
-   assert(flush_count == 1 && flushes[0].start == packed + packed_stride &&
-          flushes[0].size == 2 * packed_stride);
+   assert(flush_count == 0 && fence_count == 0);
    assert(packed[0] == 0x6a);
    for (unsigned i = 1; i < 3; i++)
       assert(!memcmp(packed + i * packed_stride, strided + i * strided_stride,
@@ -379,17 +394,10 @@ test_copy_strided_buffer_array(enum agx_chip chip, bool m5_native_as)
    copy.dstArrayElement = 1;
    reset_flushes();
    hk_UpdateDescriptorSets(dev, 0, NULL, 1, &copy);
-   assert(flush_count > 0 && flush_count <= 2);
+   assert(flush_count == 0 && fence_count == 0);
    for (unsigned i = 1; i < 3; i++) {
-      uint8_t *record = strided + i * strided_stride;
-      bool published = false;
-      for (unsigned j = 0; j < flush_count; j++) {
-         uint8_t *start = flushes[j].start;
-         published |= start <= record &&
-                      start + flushes[j].size >= record + packed_stride;
-      }
-      assert(published);
-      assert(!memcmp(packed + i * packed_stride, record, packed_stride));
+      assert(!memcmp(packed + i * packed_stride, strided + i * strided_stride,
+                     packed_stride));
       for (unsigned j = packed_stride; j < strided_stride; j++)
          assert(strided[i * strided_stride + j] == 0xc5);
    }
@@ -438,9 +446,9 @@ test_contiguous_array_types(enum agx_chip chip, bool m5_native_as)
    memset(buf_tmpl + set_size, 0xa5, 64);
 
    struct hk_descriptor_set set_batch, set_single, set_tmpl;
-   init_set(&set_batch, layout, buf_batch, set_size, true);
-   init_set(&set_single, layout, buf_single, set_size, true);
-   init_set(&set_tmpl, layout, buf_tmpl, set_size, true);
+   init_set(&set_batch, layout, buf_batch, set_size);
+   init_set(&set_single, layout, buf_single, set_size);
+   init_set(&set_tmpl, layout, buf_tmpl, set_size);
 
    VkDescriptorImageInfo img_infos[4];
    VkDescriptorBufferInfo buf_infos[4];
@@ -490,9 +498,7 @@ test_contiguous_array_types(enum agx_chip chip, bool m5_native_as)
 
       reset_flushes();
       hk_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
-      assert(flush_count == 1);
-      assert(flushes[0].start == buf_batch + layout->binding[b].offset);
-      assert(flushes[0].size == (size_t)4 * layout->binding[b].stride);
+      assert(flush_count == 0 && fence_count == 0);
 
       /* Compare byte-for-byte with four individual single-element updates. */
       for (unsigned j = 0; j < 4; ++j) {
@@ -518,7 +524,7 @@ test_contiguous_array_types(enum agx_chip chip, bool m5_native_as)
          hk_UpdateDescriptorSets(dev, 1, &single, 0, NULL);
       }
 
-      /* Also verify template update produces 1 flush and identical bytes. */
+      /* Also verify that a template update produces identical bytes. */
       struct vk_descriptor_update_template *tmpl =
          calloc(1, sizeof(*tmpl) + sizeof(tmpl->entries[0]));
       assert(tmpl);
@@ -556,9 +562,7 @@ test_contiguous_array_types(enum agx_chip chip, bool m5_native_as)
       hk_UpdateDescriptorSetWithTemplate(
          dev, hk_descriptor_set_to_handle(&set_tmpl),
          vk_descriptor_update_template_to_handle(tmpl), tmpl_data);
-      assert(flush_count == 1);
-      assert(flushes[0].start == buf_tmpl + layout->binding[b].offset);
-      assert(flushes[0].size == (size_t)4 * layout->binding[b].stride);
+      assert(flush_count == 0 && fence_count == 0);
       vk_object_base_finish(&tmpl->base);
       free(tmpl);
    }
@@ -626,6 +630,26 @@ test_contiguous_array_types(enum agx_chip chip, bool m5_native_as)
    destroy_env(e);
 }
 
+/* Check that a write sets every byte in [slots, slots + size_B), whatever was
+ * there, and does not touch the byte at next. */
+static void
+assert_fills_slots(VkDevice dev, const VkWriteDescriptorSet *w, uint8_t *slots,
+                   size_t size_B, uint8_t *next)
+{
+   uint8_t *first = malloc(size_B);
+   assert(first);
+   if (next)
+      *next = UNWRITTEN;
+   memset(slots, 0x00, size_B);
+   hk_UpdateDescriptorSets(dev, 1, w, 0, NULL);
+   memcpy(first, slots, size_B);
+   memset(slots, 0xff, size_B);
+   hk_UpdateDescriptorSets(dev, 1, w, 0, NULL);
+   assert(memcmp(first, slots, size_B) == 0);
+   assert(!next || *next == UNWRITTEN);
+   free(first);
+}
+
 static void
 test_mutable_and_ycbcr_gap_safety(void)
 {
@@ -671,7 +695,7 @@ test_mutable_and_ycbcr_gap_safety(void)
    assert(buf);
    memset(buf, 0, align64(set_size, 64));
    struct hk_descriptor_set set;
-   init_set(&set, layout, buf, set_size, true);
+   init_set(&set, layout, buf, set_size);
 
    VkDescriptorImageInfo img_1p[4], img_3p[4];
    VkDescriptorBufferInfo buf_infos[4], null_buf_infos[4];
@@ -698,9 +722,10 @@ test_mutable_and_ycbcr_gap_safety(void)
       accels[i] = vk_acceleration_structure_to_handle(&e->accels[i]);
    }
 
-   /* Mutable SAMPLED_IMAGE (72B in 96B stride): adjacent 96B elements share a
-    * 64B cache line (ALIGN_POT(72, 64) == 128 >= 96), so all 4 coalesce into
-    * one flush covering [0, 3 * 96 + 72). */
+   uint8_t *const mutable_slots = buf + layout->binding[0].offset;
+   uint8_t *const ycbcr_slots = buf + layout->binding[1].offset;
+
+   /* Mutable SAMPLED_IMAGE writes 72B of the 96B slot. */
    VkWriteDescriptorSet w = {
       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
       .dstSet = hk_descriptor_set_to_handle(&set),
@@ -710,33 +735,29 @@ test_mutable_and_ycbcr_gap_safety(void)
       .pImageInfo = img_1p,
    };
    reset_flushes();
+   memset(buf, UNWRITTEN, set_size);
    hk_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
-   assert(flush_count == 1);
-   assert(flushes[0].start == buf + layout->binding[0].offset);
-   assert(flushes[0].size == 3 * 96 + 72);
+   assert_slot_gaps_unwritten(mutable_slots, 4, 96, 72);
 
-   /* Mutable non-null UNIFORM_BUFFER (16B in 96B stride): 4 separate 16B flushes. */
+   /* Mutable non-null UNIFORM_BUFFER writes 16B of the 96B slot. */
    w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
    w.pImageInfo = NULL;
    w.pBufferInfo = buf_infos;
-   reset_flushes();
+   memset(buf, UNWRITTEN, set_size);
    hk_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
-   assert(flush_count == 4);
+   assert_slot_gaps_unwritten(mutable_slots, 4, 96,
+                              sizeof(struct hk_buffer_address));
+
+   /* Mutable null UNIFORM_BUFFER on G17P zeroes the rest of the 96B slot. */
+   memset(buf, UNWRITTEN, set_size);
+   w.pBufferInfo = null_buf_infos;
+   hk_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
    for (unsigned i = 0; i < 4; ++i) {
-      assert(flushes[i].start == buf + layout->binding[0].offset + i * 96);
-      assert(flushes[i].size == sizeof(struct hk_buffer_address));
+      for (unsigned b = sizeof(struct hk_buffer_address); b < 96; ++b)
+         assert(mutable_slots[i * 96 + b] == 0);
    }
 
-   /* Mutable null UNIFORM_BUFFER on G17P zeroes full 96B slot: 1 contiguous flush. */
-   memset(buf, 0xdd, set_size);
-   w.pBufferInfo = null_buf_infos;
-   reset_flushes();
-   hk_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
-   assert(flush_count == 1);
-   assert(flushes[0].start == buf + layout->binding[0].offset);
-   assert(flushes[0].size == 4 * 96);
-
-   /* Mutable ACCELERATION_STRUCTURE_KHR (8B in 96B stride): 4 separate 8B flushes. */
+   /* Mutable ACCELERATION_STRUCTURE_KHR writes 8B of the 96B slot. */
    VkWriteDescriptorSetAccelerationStructureKHR accel_ext = {
       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
       .accelerationStructureCount = 4,
@@ -745,55 +766,38 @@ test_mutable_and_ycbcr_gap_safety(void)
    w.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
    w.pBufferInfo = NULL;
    w.pNext = &accel_ext;
-   reset_flushes();
+   memset(buf, UNWRITTEN, set_size);
    hk_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
-   assert(flush_count == 4);
-   for (unsigned i = 0; i < 4; ++i) {
-      assert(flushes[i].start == buf + layout->binding[0].offset + i * 96);
-      assert(flushes[i].size == sizeof(uint64_t));
-   }
+   assert_slot_gaps_unwritten(mutable_slots, 4, 96, sizeof(uint64_t));
 
-   /* Mutable STORAGE_IMAGE writes full 96B stride: 1 contiguous flush. */
+   /* Mutable STORAGE_IMAGE and UNIFORM_TEXEL_BUFFER fill the 96B slot: the
+    * bytes do not depend on what was there, and the next binding is left
+    * alone. */
    w.pNext = NULL;
    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
    w.pImageInfo = img_1p;
-   reset_flushes();
-   hk_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
-   assert(flush_count == 1);
-   assert(flushes[0].start == buf + layout->binding[0].offset);
-   assert(flushes[0].size == 4 * 96);
+   assert_fills_slots(dev, &w, mutable_slots, 4 * 96, ycbcr_slots);
 
-   /* Mutable UNIFORM_TEXEL_BUFFER writes full 96B stride: 1 contiguous flush. */
    w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
    w.pImageInfo = NULL;
    w.pTexelBufferView = bviews;
-   reset_flushes();
-   hk_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
-   assert(flush_count == 1);
-   assert(flushes[0].start == buf + layout->binding[0].offset);
-   assert(flushes[0].size == 4 * 96);
+   assert_fills_slots(dev, &w, mutable_slots, 4 * 96, ycbcr_slots);
 
-   /* 3-plane YCbCr binding with 1-plane views (72B in 216B stride): 4 flushes. */
+   /* 3-plane YCbCr binding with 1-plane views writes one plane of three. */
    w.dstBinding = 1;
    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
    w.pTexelBufferView = NULL;
    w.pImageInfo = img_1p;
-   reset_flushes();
+   memset(buf, UNWRITTEN, set_size);
    hk_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
-   assert(flush_count == 4);
-   for (unsigned i = 0; i < 4; ++i) {
-      assert(flushes[i].start ==
-             buf + layout->binding[1].offset + i * 3 * sampled_native);
-      assert(flushes[i].size == sampled_native);
-   }
+   assert_slot_gaps_unwritten(ycbcr_slots, 4, 3 * sampled_native,
+                              sampled_native);
 
-   /* 3-plane YCbCr binding with 3-plane views (216B in 216B stride): 1 flush. */
+   /* 3-plane YCbCr binding with 3-plane views writes all of it. */
    w.pImageInfo = img_3p;
-   reset_flushes();
-   hk_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
-   assert(flush_count == 1);
-   assert(flushes[0].start == buf + layout->binding[1].offset);
-   assert(flushes[0].size == (size_t)4 * 3 * sampled_native);
+   assert_fills_slots(dev, &w, ycbcr_slots, (size_t)4 * 3 * sampled_native,
+                      NULL);
+   assert(flush_count == 0 && fence_count == 0);
 
    vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
    free(buf);
@@ -801,7 +805,7 @@ test_mutable_and_ycbcr_gap_safety(void)
 }
 
 static void
-test_allocate_immutable_samplers_single_flush(void)
+test_allocate_immutable_samplers(void)
 {
    struct test_env *e = create_env(AGX_CHIP_G17P, false);
    VkDevice dev = hk_device_to_handle(&e->dev);
@@ -829,7 +833,6 @@ test_allocate_immutable_samplers_single_flush(void)
    list_inithead(&pool.sets);
    pool.bo = &bo;
    pool.mapped_ptr = pool_mem;
-   pool.cpu_cached = true;
    util_vma_heap_init(&pool.heap, va.addr, bo.size);
 
    VkDescriptorSetLayout layout_handle = hk_descriptor_set_layout_to_handle(layout);
@@ -845,15 +848,6 @@ test_allocate_immutable_samplers_single_flush(void)
    assert(hk_AllocateDescriptorSets(dev, &alloc_info, &set_handle) == VK_SUCCESS);
    struct hk_descriptor_set *set = hk_descriptor_set_from_handle(set_handle);
 
-   /* Zeroing + 16 immutable samplers must publish in one whole-set clean
-    * followed by a single post-flush fence. */
-   assert(flush_count == 1);
-   assert(fence_count == 1);
-   assert(fences[0].flushes_seen == 1);
-   assert(flushes[0].start == set->mapped_ptr);
-   assert(flushes[0].size == set->size);
-
-   /* Allocating multiple sets in one call cleans each set and fences once. */
    VkDescriptorSetLayout two_layouts[2] = {layout_handle, layout_handle};
    const VkDescriptorSetAllocateInfo two_alloc_info = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
@@ -862,26 +856,11 @@ test_allocate_immutable_samplers_single_flush(void)
       .pSetLayouts = two_layouts,
    };
    VkDescriptorSet two_handles[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
-   reset_flushes();
    assert(hk_AllocateDescriptorSets(dev, &two_alloc_info, two_handles) ==
           VK_SUCCESS);
-   assert(flush_count == 2);
-   assert(fence_count == 1);
-   assert(fences[0].flushes_seen == 2);
    hk_FreeDescriptorSets(dev, hk_descriptor_pool_to_handle(&pool), 2,
                          two_handles);
-
-   /* An uncached pool issues neither cleans nor fences on allocation. */
-   pool.cpu_cached = false;
-   VkDescriptorSet uncached_handle = VK_NULL_HANDLE;
-   reset_flushes();
-   assert(hk_AllocateDescriptorSets(dev, &alloc_info, &uncached_handle) ==
-          VK_SUCCESS);
-   assert(flush_count == 0);
-   assert(fence_count == 0);
-   hk_FreeDescriptorSets(dev, hk_descriptor_pool_to_handle(&pool), 1,
-                         &uncached_handle);
-   pool.cpu_cached = true;
+   assert(flush_count == 0 && fence_count == 0);
 
    /* Verify the initialized sampler bytes match a direct SAMPLER write. */
    const uint32_t stride = layout->binding[0].stride;
@@ -1165,7 +1144,7 @@ test_base_encoder_parity_vs_8e288e5db(enum agx_chip chip, bool m5_native_as)
    assert(buf_new && buf_ref);
 
    struct hk_descriptor_set set_new;
-   init_set(&set_new, layout, buf_new, set_size, true);
+   init_set(&set_new, layout, buf_new, set_size);
 
    VkDescriptorImageInfo img_infos[4], stor_infos[4];
    VkDescriptorBufferInfo buf_infos[4];
@@ -1277,7 +1256,6 @@ test_base_encoder_parity_vs_8e288e5db(enum agx_chip chip, bool m5_native_as)
    list_inithead(&pool.sets);
    pool.bo = &bo;
    pool.mapped_ptr = pool_mem;
-   pool.cpu_cached = true;
    util_vma_heap_init(&pool.heap, va.addr, bo.size);
 
    VkDescriptorSetLayout lh = hk_descriptor_set_layout_to_handle(layout);
@@ -1316,11 +1294,10 @@ test_base_encoder_parity_vs_8e288e5db(enum agx_chip chip, bool m5_native_as)
    destroy_env(e);
 }
 
-/* A set's update_seq moves only after its writes are cleaned: on a switch to
- * another set mid-call, at the end of the call, and when the copy that
- * switches sets cleans nothing itself (a dynamic buffer). */
+/* A set's update_seq moves on a switch to another set mid-call and at the end
+ * of the call, for writes, copies (a dynamic buffer too) and templates. */
 static void
-test_update_seq_after_publish(void)
+test_update_seq(void)
 {
    struct test_env *e = create_env(AGX_CHIP_G17P, false);
    VkDevice dev = hk_device_to_handle(&e->dev);
@@ -1340,10 +1317,8 @@ test_update_seq_after_publish(void)
       sets[i] = calloc(1, sizeof(*sets[i]) + sizeof(struct hk_buffer_address));
       bufs[i] = calloc(1, set_size);
       assert(sets[i] && bufs[i]);
-      init_set(sets[i], layout, bufs[i], set_size, true);
+      init_set(sets[i], layout, bufs[i], set_size);
    }
-   seq_sets[0] = sets[0];
-   seq_sets[1] = sets[1];
 
    const VkDescriptorBufferInfo info = {
       .buffer = hk_buffer_to_handle(&e->buffers[0]),
@@ -1364,12 +1339,6 @@ test_update_seq_after_publish(void)
 
    reset_flushes();
    hk_UpdateDescriptorSets(dev, 2, w, 0, NULL);
-   assert(flush_count == 2);
-   assert(fence_count == 1);
-   for (unsigned i = 0; i < flush_count; ++i)
-      assert(flushes[i].seq == 0);
-   assert(fences[0].flushes_seen == 2 && fences[0].seq[0] == 0 &&
-          fences[0].seq[1] == 0);
    assert(sets[0]->update_seq == 1 && sets[1]->update_seq == 1);
 
    /* sets[2] is the copy source. */
@@ -1391,16 +1360,9 @@ test_update_seq_after_publish(void)
          .descriptorCount = 1,
       },
    };
-   reset_flushes();
    hk_UpdateDescriptorSets(dev, 0, NULL, 2, c);
-   assert(flush_count == 1 &&
-          flushes[0].start == bufs[0] + layout->binding[0].offset);
-   assert(flushes[0].seq == 1);
-   assert(fence_count == 1);
-   assert(fences[0].flushes_seen == 1 && fences[0].seq[0] == 1);
    assert(sets[0]->update_seq == 2 && sets[1]->update_seq == 2);
 
-   /* Dynamic-buffer-only and uncached updates issue zero cleans and zero fences. */
    VkWriteDescriptorSet w_dyn = {
       .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
       .dstSet = hk_descriptor_set_to_handle(sets[0]),
@@ -1409,19 +1371,12 @@ test_update_seq_after_publish(void)
       .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
       .pBufferInfo = &info,
    };
-   reset_flushes();
    hk_UpdateDescriptorSets(dev, 1, &w_dyn, 0, NULL);
-   assert(flush_count == 0 && fence_count == 0);
    assert(sets[0]->update_seq == 3);
 
-   sets[0]->cpu_cached = false;
-   reset_flushes();
    hk_UpdateDescriptorSets(dev, 1, &w[0], 0, NULL);
-   assert(flush_count == 0 && fence_count == 0);
    assert(sets[0]->update_seq == 4);
-   sets[0]->cpu_cached = true;
 
-   /* Template update cleans and fences before bumping update_seq. */
    struct vk_descriptor_update_template *tmpl =
       calloc(1, sizeof(*tmpl) + sizeof(tmpl->entries[0]));
    assert(tmpl);
@@ -1436,18 +1391,14 @@ test_update_seq_after_publish(void)
       .offset = 0,
       .stride = sizeof(info),
    };
-   reset_flushes();
    hk_UpdateDescriptorSetWithTemplate(dev, hk_descriptor_set_to_handle(sets[0]),
                                       vk_descriptor_update_template_to_handle(tmpl),
                                       &info);
-   assert(flush_count == 1 && flushes[0].seq == 4);
-   assert(fence_count == 1 && fences[0].flushes_seen == 1 &&
-          fences[0].seq[0] == 4);
    assert(sets[0]->update_seq == 5);
+   assert(flush_count == 0 && fence_count == 0);
    vk_object_base_finish(&tmpl->base);
    free(tmpl);
 
-   seq_sets[0] = seq_sets[1] = NULL;
    for (unsigned i = 0; i < 3; ++i) {
       vk_object_base_finish(&sets[i]->base);
       free(sets[i]);
@@ -1688,7 +1639,7 @@ test_gen10_mutable_and_null_descriptors(enum agx_chip chip, bool m5_native_as)
    assert(buf);
    memset(buf, 0, align64(set_size, 64));
    struct hk_descriptor_set set;
-   init_set(&set, layout, buf, set_size, true);
+   init_set(&set, layout, buf, set_size);
 
    /* 1. Null UBO / SSBO written into a reused Gen10 mutable slot must zero
     *    bytes [16..96) so prior storage heap index / metadata / store window
@@ -1721,9 +1672,7 @@ test_gen10_mutable_and_null_descriptors(enum agx_chip chip, bool m5_native_as)
    w.pBufferInfo = null_bufs;
    reset_flushes();
    hk_UpdateDescriptorSets(dev, 1, &w, 0, NULL);
-   assert(flush_count == 1);
-   assert(flushes[0].start == buf + layout->binding[0].offset);
-   assert(flushes[0].size == 4 * HK_MAX_DESCRIPTOR_SIZE);
+   assert(flush_count == 0 && fence_count == 0);
 
    const struct hk_buffer_address expected_null_buf = {
       .base_addr = AGX_ZERO_PAGE_ADDRESS,
@@ -2011,6 +1960,35 @@ test_mutable_descriptor_stride_sizing(enum agx_chip chip)
       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
       VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
    };
+   const VkDescriptorType texel_only[] = {
+      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+   };
+   const VkDescriptorType texel_ssbo[] = {
+      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+   };
+   /* An AGX3 texel buffer descriptor is its 96-byte record, which leaves room
+    * for a storage buffer descriptor in a 128-byte mutable element. The
+    * 48-byte AGX2 record leaves none in 64 bytes, so it is padded. */
+   const uint32_t texel_packed = agx2 ? 48 : 96;
+   const uint32_t texel_db = agx2 ? 64 : 96;
+   for (unsigned t = 0; t < ARRAY_SIZE(texel_only); ++t)
+      assert(hk_descriptor_buffer_size(&pdev->dev, texel_only[t]) == texel_db);
+   assert(hk_descriptor_buffer_size(&pdev->dev,
+                                    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) ==
+          util_next_power_of_two(texel_packed));
+
+   /* Sets may start at any multiple of the largest binding alignment. */
+   const uint32_t set_align = hk_descriptor_buffer_offset_alignment(&pdev->dev);
+   assert(set_align == (agx2 ? 64 : 32));
+   for (unsigned t = 0; t <= VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT; ++t) {
+      uint32_t stride = 0, align_val = 0;
+      if (hk_descriptor_stride_align_for_type(pdev, t, NULL, &stride,
+                                              &align_val) &&
+          align_val)
+         assert(set_align % align_val == 0);
+   }
 
    const struct {
       const VkDescriptorType *types;
@@ -2031,6 +2009,10 @@ test_mutable_descriptor_stride_sizing(enum agx_chip chip)
        agx2 ? sampled_stride : 16, sampled_db_stride},
       {vkd3d_typed, ARRAY_SIZE(vkd3d_typed), max_packed,
        agx2 ? sampled_stride : HK_G17P_STORAGE_ALIGNMENT, max_db},
+      {texel_only, ARRAY_SIZE(texel_only), texel_packed,
+       agx2 ? 8 : HK_G17P_STORAGE_ALIGNMENT, texel_db},
+      {texel_ssbo, ARRAY_SIZE(texel_ssbo), align(texel_packed, 32), 32,
+       texel_db},
       {NULL, 0, max_packed,
        agx2 ? sampled_stride : HK_G17P_STORAGE_ALIGNMENT, max_db},
    };
@@ -2065,9 +2047,11 @@ test_mutable_descriptor_stride_sizing(enum agx_chip chip)
          pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
          VK_DESCRIPTOR_TYPE_MUTABLE_EXT, list_ptr, &db_stride, &db_align));
       assert(db_stride == cases[c].expected_db);
-      assert(util_is_power_of_two_nonzero(db_stride));
-      assert(db_stride == 8 || db_stride == 16 || db_stride == 32 ||
-             db_stride == 64 || db_stride == 128);
+      assert(db_stride % db_align == 0);
+      if (cases[c].types != texel_only && cases[c].types != texel_ssbo) {
+         assert(db_stride == 8 || db_stride == 16 || db_stride == 32 ||
+                db_stride == 64 || db_stride == 128);
+      }
    }
 
    /* End-to-end layout check: DESCRIPTOR_BUFFER_BIT_EXT | PUSH_DESCRIPTOR_BIT
@@ -2532,7 +2516,7 @@ test_desc_set_buffer_range_and_accel_guards(void)
    struct hk_descriptor_set_layout *layout = create_layout(e, 0, &b, 1, NULL);
    uint8_t buf[128] = {0};
    struct hk_descriptor_set set;
-   init_set(&set, layout, buf, sizeof(buf), false);
+   init_set(&set, layout, buf, sizeof(buf));
 
    struct hk_buffer large_buf = e->buffers[0];
    large_buf.vk.size = UINT64_C(1) << 33;
@@ -2584,7 +2568,7 @@ test_desc_set_buffer_range_and_accel_guards(void)
    struct hk_descriptor_set_layout *layout1 = create_layout(e, 0, &b1, 1, NULL);
    uint8_t buf1[64] = {0};
    struct hk_descriptor_set set1;
-   init_set(&set1, layout1, buf1, sizeof(buf1), false);
+   init_set(&set1, layout1, buf1, sizeof(buf1));
    set1.storage_backings = calloc(1, sizeof(*set1.storage_backings));
    assert(set1.storage_backings);
    struct hk_buffer backed_buf = e->buffers[0];
@@ -2651,8 +2635,8 @@ test_desc_set_copy_transactional_backing(void)
    uint8_t dst_buf[128] = {0};
    uint8_t src_buf[4] = {0}; /* Intentionally too small for a 16B buffer descriptor */
    struct hk_descriptor_set dst, src;
-   init_set(&dst, layout, dst_buf, sizeof(dst_buf), false);
-   init_set(&src, layout, src_buf, sizeof(src_buf), false);
+   init_set(&dst, layout, dst_buf, sizeof(dst_buf));
+   init_set(&src, layout, src_buf, sizeof(src_buf));
    dst.storage_backings = calloc(layout->binding_count, sizeof(*dst.storage_backings));
    assert(dst.storage_backings);
 
@@ -2841,123 +2825,78 @@ test_desc_set_null_and_pool_guards(void)
    destroy_env(e);
 }
 
+/* Several writes to one set in any order touch only their own elements. */
 static void
-test_cacheline_coalescing(void)
+test_scattered_writes(void)
 {
    struct test_env *e = create_env(AGX_CHIP_G17P, false);
    VkDevice dev = hk_device_to_handle(&e->dev);
 
-   /* Array of 16 UBO descriptors (16B stride each -> 4 per 64B cache line). */
+   enum { N_ELEMS = 16 };
    const VkDescriptorSetLayoutBinding binding = {
       .binding = 0,
       .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-      .descriptorCount = 16,
+      .descriptorCount = N_ELEMS,
       .stageFlags = VK_SHADER_STAGE_ALL,
    };
    struct hk_descriptor_set_layout *layout =
       create_layout(e, 0, &binding, 1, NULL);
-   assert(layout->binding[0].stride == 16);
+   const uint32_t stride = layout->binding[0].stride;
+   assert(stride == sizeof(struct hk_buffer_address));
 
    const uint32_t set_size =
       align64(layout->non_variable_descriptor_buffer_size, 64);
    uint8_t *buf = aligned_alloc(64, set_size);
    assert(buf);
-   memset(buf, 0, set_size);
 
    struct hk_descriptor_set set;
-   init_set(&set, layout, buf, set_size, true);
+   init_set(&set, layout, buf, set_size);
 
-   VkDescriptorBufferInfo buf_info = {
-      .buffer = hk_buffer_to_handle(&e->buffers[0]),
-      .offset = 0,
-      .range = 256,
+   static const struct {
+      uint32_t count;
+      uint32_t elems[3];
+   } orders[] = {
+      {3, {0, 2, 4}}, {2, {0, 5}}, {2, {2, 0}}, {3, {4, 2, 0}}, {2, {5, 0}},
    };
 
-   /* 1. Same 64B cache line (elem 0 at +0, elem 2 at +32) + immediately
-    *    adjacent cache line start (elem 4 at +64 == ALIGN_POT(48, 64))
-    *    all coalesce into 1 flush [0, 80). */
-   VkWriteDescriptorSet same_and_adj[3] = {
-      {
-         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-         .dstSet = hk_descriptor_set_to_handle(&set),
-         .dstBinding = 0,
-         .dstArrayElement = 0,
-         .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-         .pBufferInfo = &buf_info,
-      },
-      {
-         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-         .dstSet = hk_descriptor_set_to_handle(&set),
-         .dstBinding = 0,
-         .dstArrayElement = 2,
-         .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-         .pBufferInfo = &buf_info,
-      },
-      {
-         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-         .dstSet = hk_descriptor_set_to_handle(&set),
-         .dstBinding = 0,
-         .dstArrayElement = 4,
-         .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-         .pBufferInfo = &buf_info,
-      },
-   };
    reset_flushes();
-   hk_UpdateDescriptorSets(dev, 3, same_and_adj, 0, NULL);
-   assert(flush_count == 1);
-   assert(fence_count == 1);
-   assert(flushes[0].start == buf + layout->binding[0].offset);
-   assert(flushes[0].size == 80);
+   for (unsigned o = 0; o < ARRAY_SIZE(orders); ++o) {
+      VkDescriptorBufferInfo infos[3];
+      VkWriteDescriptorSet writes[3];
+      uint32_t written = 0;
+      for (unsigned i = 0; i < orders[o].count; ++i) {
+         infos[i] = (VkDescriptorBufferInfo){
+            .buffer = hk_buffer_to_handle(&e->buffers[i]),
+            .offset = 64 * i,
+            .range = 256,
+         };
+         writes[i] = (VkWriteDescriptorSet){
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = hk_descriptor_set_to_handle(&set),
+            .dstArrayElement = orders[o].elems[i],
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .pBufferInfo = &infos[i],
+         };
+         written |= BITFIELD_BIT(orders[o].elems[i]);
+      }
 
-   /* 2. Disjoint gap past ALIGN_POT(end, 64): elem 0 [0, 16) -> ALIGN_POT=64,
-    *    elem 5 [80, 96) -> 80 > 64 -> 2 separate flushes. */
-   VkWriteDescriptorSet wide_gap[2] = { same_and_adj[0], same_and_adj[0] };
-   wide_gap[1].dstArrayElement = 5;
-   reset_flushes();
-   hk_UpdateDescriptorSets(dev, 2, wide_gap, 0, NULL);
-   assert(flush_count == 2);
-   assert(fence_count == 1);
-   assert(flushes[0].start == buf + layout->binding[0].offset);
-   assert(flushes[0].size == 16);
-   assert(flushes[1].start == buf + layout->binding[0].offset + 80);
-   assert(flushes[1].size == 16);
+      memset(buf, UNWRITTEN, set_size);
+      hk_UpdateDescriptorSets(dev, orders[o].count, writes, 0, NULL);
 
-   /* 3. Reverse-order writes on same cache line (elem 2 [32, 48) then elem 0
-    *    [0, 16)) coalesce cleanly into [0, 48) without underflowing size. */
-   VkWriteDescriptorSet reverse[2] = { same_and_adj[1], same_and_adj[0] };
-   reset_flushes();
-   hk_UpdateDescriptorSets(dev, 2, reverse, 0, NULL);
-   assert(flush_count == 1);
-   assert(fence_count == 1);
-   assert(flushes[0].start == buf + layout->binding[0].offset);
-   assert(flushes[0].size == 48);
-
-   /* 4. Descending across adjacent cache line (elem 4 [64, 80) -> elem 2
-    *    [32, 48) -> elem 0 [0, 16)) coalesces into one [0, 80) flush. */
-   VkWriteDescriptorSet reverse_adj[3] = {
-      same_and_adj[2], same_and_adj[1], same_and_adj[0],
-   };
-   reset_flushes();
-   hk_UpdateDescriptorSets(dev, 3, reverse_adj, 0, NULL);
-   assert(flush_count == 1);
-   assert(fence_count == 1);
-   assert(flushes[0].start == buf + layout->binding[0].offset);
-   assert(flushes[0].size == 80);
-
-   /* 5. Descending disjoint gap (elem 5 [80, 96) then elem 0 [0, 16)):
-    *    cur_start (80) > ALIGN_POT(16, 64) (64) -> 2 separate flushes. */
-   VkWriteDescriptorSet reverse_gap[2] = { wide_gap[1], wide_gap[0] };
-   reset_flushes();
-   hk_UpdateDescriptorSets(dev, 2, reverse_gap, 0, NULL);
-   assert(flush_count == 2);
-   assert(fence_count == 1);
-   assert(flushes[0].start == buf + layout->binding[0].offset + 80);
-   assert(flushes[0].size == 16);
-   assert(flushes[1].start == buf + layout->binding[0].offset);
-   assert(flushes[1].size == 16);
+      const uint8_t *slots = buf + layout->binding[0].offset;
+      for (unsigned i = 0; i < orders[o].count; ++i) {
+         struct hk_buffer_address addr;
+         memcpy(&addr, slots + orders[o].elems[i] * stride, sizeof(addr));
+         assert(addr.base_addr ==
+                e->buffers[i].vk.device_address + infos[i].offset);
+      }
+      for (unsigned i = 0; i < N_ELEMS; ++i) {
+         if (!(written & BITFIELD_BIT(i)))
+            assert_slot_gaps_unwritten(slots + i * stride, 1, stride, 0);
+      }
+   }
+   assert(flush_count == 0 && fence_count == 0);
 
    vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
    free(buf);
@@ -3084,28 +3023,35 @@ test_linear_descriptor_pool_and_freelist(void)
    assert(linear_pool->linear_offset == pool_bytes);
    assert(s0->storage_backings != NULL);
    assert(s1->storage_backings == NULL);
+   /* The pool, and not each set, holds the layouts until it is reset. */
+   assert(p_atomic_read(&cs_layout->vk.ref_cnt) == 2);
+   assert(p_atomic_read(&fs_layout->vk.ref_cnt) == 2);
    s0->update_seq = 7;
    s0->vs_img_bloom = 0x1234;
    s1->update_seq = 9;
    s1->vs_img_bloom = 0x5678;
 
-   /* Native AGX3 linear pools zero + flush [0, linear_offset) once in bulk on
-    * vkResetDescriptorPool() and issue 0 flushes/fences on subsequent
-    * vkAllocateDescriptorSets() calls without immutable samplers. */
+   /* Native AGX3 linear pools zero [0, linear_offset) once in bulk on
+    * vkResetDescriptorPool(). */
    e->dev.dev.chip = AGX_CHIP_G17P;
-   linear_pool->cpu_cached = true;
    memset(pool_mem, 0x5a, pool_bytes);
    reset_flushes();
 
    /* Resetting returns linear_offset to 0 and moves both sets to free_sets. */
    assert(hk_ResetDescriptorPool(dev, linear_pool_h, 0) == VK_SUCCESS);
-   assert(flush_count == 1 && fence_count == 1);
-   assert(flushes[0].start == pool_mem && flushes[0].size == pool_bytes);
+   assert(flush_count == 0 && fence_count == 0);
    for (uint32_t b = 0; b < pool_bytes; ++b)
       assert(pool_mem[b] == 0);
    assert(linear_pool->linear_offset == 0);
    assert(list_is_empty(&linear_pool->sets));
-   assert(!list_is_empty(&linear_pool->free_sets));
+   assert(list_length(&linear_pool->free_sets) == 2);
+   assert(p_atomic_read(&cs_layout->vk.ref_cnt) == 1);
+   assert(p_atomic_read(&fs_layout->vk.ref_cnt) == 1);
+
+   /* An empty pool can be reset too. */
+   assert(hk_ResetDescriptorPool(dev, linear_pool_h, 0) == VK_SUCCESS);
+   assert(list_is_empty(&linear_pool->sets));
+   assert(list_length(&linear_pool->free_sets) == 2);
 
    /* Re-allocating reuses recycled set objects and zeroes stale metadata
     * without per-set flushes or fences. */
@@ -3120,7 +3066,6 @@ test_linear_descriptor_pool_and_freelist(void)
    };
    assert(hk_AllocateDescriptorSets(dev, &alloc_one, &reused_h) == VK_SUCCESS);
    assert(flush_count == 0 && fence_count == 0);
-   linear_pool->cpu_cached = false;
    e->dev.dev.chip = AGX_CHIP_G17C;
    struct hk_descriptor_set *reused = hk_descriptor_set_from_handle(reused_h);
    assert(reused == s0 || reused == s1);
@@ -3143,6 +3088,7 @@ test_linear_descriptor_pool_and_freelist(void)
    VkDescriptorSet second_h = VK_NULL_HANDLE;
    assert(hk_AllocateDescriptorSets(dev, &alloc_one, &second_h) == VK_SUCCESS);
    assert(hk_descriptor_set_from_handle(second_h)->addr == va.addr + set_stride);
+   assert(p_atomic_read(&cs_layout->vk.ref_cnt) == 2);
 
    /* Dynamic-descriptor sets bypass free_sets recycling on reset. */
    VkDescriptorSetLayout one_dyn = hk_descriptor_set_layout_to_handle(dyn_layout);
@@ -3162,9 +3108,15 @@ test_linear_descriptor_pool_and_freelist(void)
       free_count++;
    assert(free_count == 2);
 
+   assert(p_atomic_read(&dyn_layout->vk.ref_cnt) == 1);
+
+   /* Destroying a pool with sets drops its layouts. */
+   assert(hk_AllocateDescriptorSets(dev, &alloc_two, sets) == VK_SUCCESS);
    linear_pool->bo = NULL;
    linear_pool->mapped_ptr = NULL;
    hk_DestroyDescriptorPool(dev, linear_pool_h, NULL);
+   assert(p_atomic_read(&cs_layout->vk.ref_cnt) == 1);
+   assert(p_atomic_read(&fs_layout->vk.ref_cnt) == 1);
 
    /* Non-linear pool (FREE_DESCRIPTOR_SET_BIT): uses VMA heap for BO space and
     * recycles zero-dynamic set structs across vkFreeDescriptorSets. */
@@ -3256,13 +3208,24 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
    struct test_env *e = create_env(chip, false);
    VkDevice dev = hk_device_to_handle(&e->dev);
 
-   e->bviews[0].buffer_metadata.rgb32 = AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32;
-   e->bviews[1].buffer_metadata.rgb32 = AGX_G17P_BUFFER_TEXTURE_RAW_RGB32;
-   e->bviews[2].buffer_metadata.rgb32 = AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
+   const uint32_t mode_batches[2][4] = {
+      {
+         AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_R32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RGB32,
+      },
+      {
+         AGX_G17P_BUFFER_TEXTURE_RAW_NONE,
+         AGX_G17P_BUFFER_TEXTURE_RAW_R32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
+         AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
+      },
+   };
 
    const VkDescriptorSetLayoutBinding bindings[] = {
-      {0, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 3, VK_SHADER_STAGE_ALL, NULL},
-      {1, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 3, VK_SHADER_STAGE_ALL, NULL},
+      {0, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 4, VK_SHADER_STAGE_ALL, NULL},
+      {1, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 4, VK_SHADER_STAGE_ALL, NULL},
    };
    struct hk_descriptor_set_layout *layout =
       create_layout(e, 0, bindings, ARRAY_SIZE(bindings), NULL);
@@ -3273,12 +3236,13 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
    assert(buf);
 
    struct hk_descriptor_set set;
-   init_set(&set, layout, buf, set_size, true);
+   init_set(&set, layout, buf, set_size);
 
-   VkBufferView views[3] = {
+   VkBufferView views[4] = {
       hk_buffer_view_to_handle(&e->bviews[0]),
       hk_buffer_view_to_handle(&e->bviews[1]),
       hk_buffer_view_to_handle(&e->bviews[2]),
+      hk_buffer_view_to_handle(&e->bviews[3]),
    };
    const VkWriteDescriptorSet writes[2] = {
       {
@@ -3286,7 +3250,7 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
          .dstSet = hk_descriptor_set_to_handle(&set),
          .dstBinding = 0,
          .dstArrayElement = 0,
-         .descriptorCount = 3,
+         .descriptorCount = 4,
          .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
          .pTexelBufferView = views,
       },
@@ -3295,37 +3259,44 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
          .dstSet = hk_descriptor_set_to_handle(&set),
          .dstBinding = 1,
          .dstArrayElement = 0,
-         .descriptorCount = 3,
+         .descriptorCount = 4,
          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
          .pTexelBufferView = views,
       },
    };
-   hk_UpdateDescriptorSets(dev, 2, writes, 0, NULL);
 
-   for (unsigned i = 0; i < 3; ++i) {
-      struct hk_g17p_buffer_texture_metadata meta_u, meta_s;
-      const uint8_t *u_slot =
-         buf + layout->binding[0].offset + i * layout->binding[0].stride;
-      const uint8_t *s_slot =
-         buf + layout->binding[1].offset + i * layout->binding[1].stride;
-      memcpy(&meta_u, u_slot + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
-             sizeof(meta_u));
-      memcpy(&meta_s, s_slot + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
-             sizeof(meta_s));
+   for (unsigned b = 0; b < ARRAY_SIZE(mode_batches); ++b) {
+      for (unsigned i = 0; i < 4; ++i)
+         e->bviews[i].buffer_metadata.rgb32 = mode_batches[b][i];
 
-      assert(meta_u.elements == e->bviews[i].buffer_metadata.elements);
-      assert(meta_u.offset_el == e->bviews[i].buffer_metadata.offset_el);
-      assert(meta_u.address == e->bviews[i].buffer_metadata.address);
-      assert(meta_u.rgb32 == e->bviews[i].buffer_metadata.rgb32);
+      hk_UpdateDescriptorSets(dev, 2, writes, 0, NULL);
 
-      assert(meta_s.elements == e->bviews[i].buffer_metadata.elements);
-      assert(meta_s.offset_el == e->bviews[i].buffer_metadata.offset_el);
-      assert(meta_s.address == e->bviews[i].buffer_metadata.address);
-      const uint32_t expected_storage_mode =
-         e->bviews[i].buffer_metadata.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32
-            ? AGX_G17P_BUFFER_TEXTURE_RAW_NONE
-            : e->bviews[i].buffer_metadata.rgb32;
-      assert(meta_s.rgb32 == expected_storage_mode);
+      for (unsigned i = 0; i < 4; ++i) {
+         struct hk_g17p_buffer_texture_metadata meta_u, meta_s;
+         const uint8_t *u_slot =
+            buf + layout->binding[0].offset + i * layout->binding[0].stride;
+         const uint8_t *s_slot =
+            buf + layout->binding[1].offset + i * layout->binding[1].stride;
+         memcpy(&meta_u, u_slot + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
+                sizeof(meta_u));
+         memcpy(&meta_s, s_slot + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
+                sizeof(meta_s));
+
+         assert(meta_u.elements == e->bviews[i].buffer_metadata.elements);
+         assert(meta_u.offset_el == e->bviews[i].buffer_metadata.offset_el);
+         assert(meta_u.address == e->bviews[i].buffer_metadata.address);
+         assert(meta_u.rgb32 == e->bviews[i].buffer_metadata.rgb32);
+
+         assert(meta_s.elements == e->bviews[i].buffer_metadata.elements);
+         assert(meta_s.offset_el == e->bviews[i].buffer_metadata.offset_el);
+         assert(meta_s.address == e->bviews[i].buffer_metadata.address);
+         const uint32_t expected_storage_mode =
+            AGX_G17P_BUFFER_TEXTURE_RAW_IS_UNIFORM_ONLY(
+               e->bviews[i].buffer_metadata.rgb32)
+               ? AGX_G17P_BUFFER_TEXTURE_RAW_NONE
+               : e->bviews[i].buffer_metadata.rgb32;
+         assert(meta_s.rgb32 == expected_storage_mode);
+      }
    }
 
    free(buf);
@@ -3357,8 +3328,8 @@ test_copy_dynamic_storage_buffer_sizes(void)
    assert(src && dst);
 
    uint8_t dummy_buf[64] = {0};
-   init_set(src, layout, dummy_buf, sizeof(dummy_buf), true);
-   init_set(dst, layout, dummy_buf, sizeof(dummy_buf), true);
+   init_set(src, layout, dummy_buf, sizeof(dummy_buf));
+   init_set(dst, layout, dummy_buf, sizeof(dummy_buf));
    src->dynamic_buffer_sizes =
       (uint64_t *)&src->dynamic_buffers[layout->vk.dynamic_descriptor_count];
    dst->dynamic_buffer_sizes =
@@ -3413,11 +3384,10 @@ test_copy_dynamic_storage_buffer_sizes(void)
    destroy_env(e);
 }
 
-/* Verify that multi-set vkUpdateDescriptorSets batches writes and copies
- * behind a single post-flush fence (up to HK_DESC_UPDATE_SEQ_BATCH_CAP sets),
- * deduplicates repeated sets, and overflows cleanly past 32 distinct sets. */
+/* Verify that one vkUpdateDescriptorSets advances update_seq of every set that
+ * its writes and copies touch, for few and for many sets. */
 static void
-test_multiset_single_fence_and_overflow(void)
+test_multiset_update_seq(void)
 {
    struct test_env *e = create_env(AGX_CHIP_G17P, false);
    VkDevice dev = hk_device_to_handle(&e->dev);
@@ -3437,7 +3407,7 @@ test_multiset_single_fence_and_overflow(void)
       sets[i] = calloc(1, sizeof(*sets[i]));
       bufs[i] = calloc(1, set_size);
       assert(sets[i] && bufs[i]);
-      init_set(sets[i], layout, bufs[i], set_size, true);
+      init_set(sets[i], layout, bufs[i], set_size);
    }
 
    const VkDescriptorBufferInfo info = {
@@ -3446,7 +3416,7 @@ test_multiset_single_fence_and_overflow(void)
       .range = 256,
    };
 
-   /* 16 distinct writes + 16 distinct copies in one call -> 32 flushes, 1 fence. */
+   /* 16 distinct writes + 16 distinct copies in one call. */
    VkWriteDescriptorSet writes16[16];
    VkCopyDescriptorSet copies16[16];
    for (unsigned i = 0; i < 16; ++i) {
@@ -3470,33 +3440,21 @@ test_multiset_single_fence_and_overflow(void)
          .descriptorCount = 1,
       };
    }
-   seq_sets[0] = sets[0];
-   seq_sets[1] = sets[31];
    reset_flushes();
    hk_UpdateDescriptorSets(dev, 16, writes16, 16, copies16);
-   assert(flush_count == 32);
-   assert(fence_count == 1);
-   assert(fences[0].flushes_seen == 32);
-   assert(fences[0].seq[0] == 0 && fences[0].seq[1] == 0);
    for (unsigned i = 0; i < 32; ++i)
       assert(sets[i]->update_seq == 1);
 
-   /* Interleaved write + copy touching sets[0], sets[1], sets[0] shares one
-    * post-flush fence and advances every touched set's update_seq after it. */
+   /* Interleaved writes and a copy that touch sets[0], sets[1], sets[0]. */
    VkWriteDescriptorSet w_interleaved[2] = { writes16[0], writes16[1] };
    VkCopyDescriptorSet c_interleaved = copies16[0];
    c_interleaved.dstSet = hk_descriptor_set_to_handle(sets[0]);
    c_interleaved.dstArrayElement = 1;
-   seq_sets[0] = sets[0];
-   seq_sets[1] = sets[1];
-   reset_flushes();
    hk_UpdateDescriptorSets(dev, 2, w_interleaved, 1, &c_interleaved);
-   assert(fence_count == 1);
-   assert(fences[0].seq[0] == 1 && fences[0].seq[1] == 1);
    assert(sets[0]->update_seq > 1);
    assert(sets[1]->update_seq == 2);
 
-   /* 40 distinct sets exceed the 32-entry seq batch -> 2 fences, all 40 bumped. */
+   /* 40 distinct sets in one call. */
    VkWriteDescriptorSet writes40[N_SETS];
    uint32_t prev_seq[N_SETS];
    for (unsigned i = 0; i < N_SETS; ++i) {
@@ -3511,26 +3469,264 @@ test_multiset_single_fence_and_overflow(void)
          .pBufferInfo = &info,
       };
    }
-   seq_sets[0] = sets[0];
-   seq_sets[1] = sets[39];
-   reset_flushes();
    hk_UpdateDescriptorSets(dev, N_SETS, writes40, 0, NULL);
-   assert(flush_count == N_SETS);
-   assert(fence_count == 2);
-   assert(fences[0].seq[0] == prev_seq[0]);
-   assert(fences[1].flushes_seen == N_SETS);
-   assert(fences[1].seq[0] == prev_seq[0] + 1);
-   assert(fences[1].seq[1] == prev_seq[39]);
+   assert(flush_count == 0 && fence_count == 0);
    for (unsigned i = 0; i < N_SETS; ++i)
       assert(sets[i]->update_seq == prev_seq[i] + 1);
 
-   seq_sets[0] = NULL;
-   seq_sets[1] = NULL;
    vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
    for (unsigned i = 0; i <= N_SETS; ++i) {
       free(bufs[i]);
       free(sets[i]);
    }
+   destroy_env(e);
+}
+
+/* Verify that CPU-cached (AGX_BO_WRITEBACK) descriptor pools clean and
+ * invalidate (dc civac) written/zeroed ranges across allocation, coalesced and
+ * disjoint updates, copies (both dst and src), templates, and linear pool
+ * reset, while dynamic-only updates emit zero flushes. */
+static void
+test_cached_descriptor_pool_dc_civac(void)
+{
+   struct test_env *e = create_env(AGX_CHIP_G16G, false);
+   VkDevice dev = hk_device_to_handle(&e->dev);
+
+   VkSampler imm_sampler = hk_sampler_to_handle(&e->samplers_1p[0]);
+   const VkDescriptorSetLayoutBinding bindings[] = {
+      {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2, VK_SHADER_STAGE_ALL, NULL},
+      {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2, VK_SHADER_STAGE_ALL, NULL},
+      {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 16, VK_SHADER_STAGE_ALL, NULL},
+      {3, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_ALL, &imm_sampler},
+      {4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_ALL, NULL},
+   };
+   struct hk_descriptor_set_layout *layout =
+      create_layout(e, 0, bindings, ARRAY_SIZE(bindings), NULL);
+
+   /* 1. Non-linear WB pool: allocate zeroes set + writes immutable sampler and
+    *    flushes whole set once behind 1 fence. */
+   const size_t pool_size = 8192;
+   uint8_t *pool_mem = calloc(1, pool_size);
+   assert(pool_mem);
+   struct agx_va va = {.addr = UINT64_C(0x70000000), .size_B = pool_size};
+   struct agx_bo bo = {
+      .va = &va,
+      .size = pool_size,
+      .flags = AGX_BO_WRITEBACK,
+   };
+   struct hk_descriptor_pool pool;
+   memset(&pool, 0, sizeof(pool));
+   vk_object_base_init(&e->dev.vk, &pool.base, VK_OBJECT_TYPE_DESCRIPTOR_POOL);
+   list_inithead(&pool.sets);
+   pool.bo = &bo;
+   pool.mapped_ptr = pool_mem;
+   util_vma_heap_init(&pool.heap, va.addr, bo.size);
+
+   VkDescriptorSetLayout layout_h[2] = {
+      hk_descriptor_set_layout_to_handle(layout),
+      hk_descriptor_set_layout_to_handle(layout),
+   };
+   VkDescriptorSet set_h[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+   const VkDescriptorSetAllocateInfo alloc_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = hk_descriptor_pool_to_handle(&pool),
+      .descriptorSetCount = 2,
+      .pSetLayouts = layout_h,
+   };
+   reset_flushes();
+   assert(hk_AllocateDescriptorSets(dev, &alloc_info, set_h) == VK_SUCCESS);
+   struct hk_descriptor_set *s0 = hk_descriptor_set_from_handle(set_h[0]);
+   struct hk_descriptor_set *s1 = hk_descriptor_set_from_handle(set_h[1]);
+   assert(s0->cpu_cached && s1->cpu_cached);
+   assert(fence_count == 1);
+   assert(flush_count == 2);
+   assert(flushes_cover(s0->mapped_ptr, s0->size));
+   assert(flushes_cover(s1->mapped_ptr, s1->size));
+
+   /* 2. Adjacent bindings 0 & 1 coalesce into one dc civac + one fence. */
+   const VkDescriptorBufferInfo buf_info[2] = {
+      {.buffer = hk_buffer_to_handle(&e->buffers[0]), .offset = 0, .range = 256},
+      {.buffer = hk_buffer_to_handle(&e->buffers[1]), .offset = 64, .range = 512},
+   };
+   const VkWriteDescriptorSet adj_writes[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = set_h[0],
+         .dstBinding = 0,
+         .dstArrayElement = 0,
+         .descriptorCount = 2,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .pBufferInfo = buf_info,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = set_h[0],
+         .dstBinding = 1,
+         .dstArrayElement = 0,
+         .descriptorCount = 2,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+         .pBufferInfo = buf_info,
+      },
+   };
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 2, adj_writes, 0, NULL);
+   assert(flush_count == 1);
+   assert(fence_count == 1);
+   assert(flushes_cover((uint8_t *)s0->mapped_ptr + layout->binding[0].offset,
+                        2 * layout->binding[0].stride));
+   assert(flushes_cover((uint8_t *)s0->mapped_ptr + layout->binding[1].offset,
+                        2 * layout->binding[1].stride));
+
+   /* 3. Disjoint writes (> 128 B apart in binding 2) emit 2 flushes + 1 fence. */
+   const VkDescriptorImageInfo img_info = {
+      .imageView = hk_image_view_to_handle(&e->views_1p[0]),
+      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+   };
+   const VkWriteDescriptorSet split_writes[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = set_h[0],
+         .dstBinding = 2,
+         .dstArrayElement = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &img_info,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = set_h[0],
+         .dstBinding = 2,
+         .dstArrayElement = 15,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &img_info,
+      },
+   };
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 2, split_writes, 0, NULL);
+   assert(flush_count == 2);
+   assert(fence_count == 1);
+   assert(flushes_cover((uint8_t *)s0->mapped_ptr + layout->binding[2].offset,
+                        layout->binding[2].stride));
+   assert(flushes_cover((uint8_t *)s0->mapped_ptr + layout->binding[2].offset +
+                           15 * layout->binding[2].stride,
+                        layout->binding[2].stride));
+
+   /* 4. Dynamic buffer write lives in CPU-side struct only -> 0 flushes. */
+   const VkWriteDescriptorSet dyn_write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = set_h[0],
+      .dstBinding = 4,
+      .dstArrayElement = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+      .pBufferInfo = &buf_info[0],
+   };
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 1, &dyn_write, 0, NULL);
+   assert(flush_count == 0 && fence_count == 0);
+
+   /* 5. Copy flushes both dst (written) and src (CPU-read into L2) behind 1 fence. */
+   const VkCopyDescriptorSet copy = {
+      .sType = VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET,
+      .srcSet = set_h[0],
+      .srcBinding = 0,
+      .srcArrayElement = 0,
+      .dstSet = set_h[1],
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 2,
+   };
+   reset_flushes();
+   hk_UpdateDescriptorSets(dev, 0, NULL, 1, &copy);
+   assert(flush_count == 2);
+   assert(fence_count == 1);
+   assert(flushes_cover((uint8_t *)s1->mapped_ptr + layout->binding[0].offset,
+                        2 * layout->binding[0].stride));
+   assert(flushes_cover((uint8_t *)s0->mapped_ptr + layout->binding[0].offset,
+                        2 * layout->binding[0].stride));
+
+   /* 6. Template update flushes written range behind 1 fence. */
+   struct vk_descriptor_update_template *tmpl =
+      calloc(1, sizeof(*tmpl) + sizeof(tmpl->entries[0]));
+   assert(tmpl);
+   vk_object_base_init(&e->dev.vk, &tmpl->base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_UPDATE_TEMPLATE);
+   tmpl->entry_count = 1;
+   tmpl->entries[0] = (struct vk_descriptor_template_entry){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      .binding = 0,
+      .array_element = 0,
+      .array_count = 2,
+      .offset = 0,
+      .stride = sizeof(VkDescriptorBufferInfo),
+   };
+   reset_flushes();
+   hk_UpdateDescriptorSetWithTemplate(
+      dev, set_h[1], vk_descriptor_update_template_to_handle(tmpl), buf_info);
+   assert(flush_count == 1);
+   assert(fence_count == 1);
+   assert(flushes_cover((uint8_t *)s1->mapped_ptr + layout->binding[0].offset,
+                        2 * layout->binding[0].stride));
+   vk_object_base_finish(&tmpl->base);
+   free(tmpl);
+
+   hk_FreeDescriptorSets(dev, hk_descriptor_pool_to_handle(&pool), 2, set_h);
+   util_vma_heap_finish(&pool.heap);
+   vk_object_base_finish(&pool.base);
+   free(pool_mem);
+
+   /* 7. Linear WB pool: allocate flushes only immutable sampler binding;
+    *    vkResetDescriptorPool flushes the bulk-zeroed [0, linear_offset). */
+   const VkDescriptorPoolCreateInfo lin_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .flags = 0,
+      .maxSets = 0,
+   };
+   VkDescriptorPool lin_pool_h = VK_NULL_HANDLE;
+   assert(hk_CreateDescriptorPool(dev, &lin_ci, NULL, &lin_pool_h) ==
+          VK_SUCCESS);
+   struct hk_descriptor_pool *lin_pool =
+      hk_descriptor_pool_from_handle(lin_pool_h);
+   uint8_t *lin_mem = calloc(1, pool_size);
+   assert(lin_mem);
+   struct agx_va lin_va = {.addr = UINT64_C(0x71000000), .size_B = pool_size};
+   struct agx_bo lin_bo = {
+      .va = &lin_va,
+      .size = pool_size,
+      .flags = AGX_BO_WRITEBACK,
+   };
+   lin_pool->bo = &lin_bo;
+   lin_pool->mapped_ptr = lin_mem;
+
+   VkDescriptorSet lin_set_h = VK_NULL_HANDLE;
+   const VkDescriptorSetAllocateInfo lin_alloc = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = lin_pool_h,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &layout_h[0],
+   };
+   reset_flushes();
+   assert(hk_AllocateDescriptorSets(dev, &lin_alloc, &lin_set_h) == VK_SUCCESS);
+   struct hk_descriptor_set *ls = hk_descriptor_set_from_handle(lin_set_h);
+   assert(ls->cpu_cached);
+   assert(flush_count == 1 && fence_count == 1);
+   assert(flushes_cover((uint8_t *)ls->mapped_ptr + layout->binding[3].offset,
+                        layout->binding[3].stride));
+   const size_t used_before_reset = lin_pool->linear_offset;
+   assert(used_before_reset > 0);
+
+   reset_flushes();
+   assert(hk_ResetDescriptorPool(dev, lin_pool_h, 0) == VK_SUCCESS);
+   assert(flush_count == 1 && fence_count == 1);
+   assert(flushes_cover(lin_mem, used_before_reset));
+
+   lin_pool->bo = NULL;
+   lin_pool->mapped_ptr = NULL;
+   hk_DestroyDescriptorPool(dev, lin_pool_h, NULL);
+   free(lin_mem);
+
+   vk_descriptor_set_layout_unref(&e->dev.vk, &layout->vk);
    destroy_env(e);
 }
 
@@ -3600,11 +3796,11 @@ main(int argc, char **argv)
    test_get_descriptor_ext_parity_and_tail_zeroing(AGX_CHIP_G17S, true);
    test_get_descriptor_ext_parity_and_tail_zeroing(AGX_CHIP_G18G, false);
    test_mutable_and_ycbcr_gap_safety();
-   test_cacheline_coalescing();
+   test_scattered_writes();
    test_gen10_mutable_and_null_descriptors(AGX_CHIP_G17S, true);
    test_gen10_mutable_and_null_descriptors(AGX_CHIP_G18G, false);
-   test_allocate_immutable_samplers_single_flush();
-   test_update_seq_after_publish();
+   test_allocate_immutable_samplers();
+   test_update_seq();
    test_mutable_missing_type_lists(AGX_CHIP_G13G);
    test_mutable_missing_type_lists(AGX_CHIP_G17P);
    test_mutable_descriptor_stride_sizing(AGX_CHIP_G13G);
@@ -3622,7 +3818,8 @@ main(int argc, char **argv)
    test_storage_texel_buffer_clears_raw_rgba32(AGX_CHIP_G17P);
    test_storage_texel_buffer_clears_raw_rgba32(AGX_CHIP_G17S);
    test_copy_dynamic_storage_buffer_sizes();
-   test_multiset_single_fence_and_overflow();
-   printf("PASS: batched descriptor array publication, vkGetDescriptorEXT, and 8e288e5db parity across AGX2, Gen9, and Gen10\n");
+   test_multiset_update_seq();
+   test_cached_descriptor_pool_dc_civac();
+   printf("PASS: descriptor array writes, cached pool dc civac, vkGetDescriptorEXT, and 8e288e5db parity across AGX2, Gen9, and Gen10\n");
    return 0;
 }

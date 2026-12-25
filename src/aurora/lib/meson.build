@@ -26,7 +26,6 @@ libasahi_lib_files = files(
   'agx_ioto_state_core.c',
   'agx_ioto_state_core.h',
   'agx3b_draw_state_upload.h',
-  'agx_rt_result.h',
   'agx_scs_layout.c',
   'agx_scs_layout.h',
   'agx_bo.c',
@@ -221,6 +220,9 @@ if with_tests
       ],
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
       c_args : [c_msvc_compat_args, '-UNDEBUG'],
+      # LTO would resolve the calls before the linker applies the wrap.
+      link_args : [cc.get_supported_link_arguments('-fno-lto'),
+                   '-Wl,--wrap=drmIoctl'],
       gnu_symbol_visibility : 'hidden',
     ),
     suite : ['asahi'],
@@ -500,6 +502,7 @@ if with_tests
       link_with : [libasahi_lib, libasahi_compiler, libasahi_layout],
     ),
     suite : ['asahi'],
+    timeout : 120,
   )
 
   test(
@@ -786,6 +789,17 @@ if with_tests
       ),
       include_directories : [inc_include, inc_src, inc_asahi],
       dependencies : [idep_agx_pack, idep_mesautil],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'asahi-viewport',
+    executable(
+      'asahi-viewport',
+      files('tests/test-viewport.c'),
+      include_directories : [inc_include, inc_src, inc_asahi],
+      dependencies : [dep_m],
     ),
     suite : ['asahi'],
   )

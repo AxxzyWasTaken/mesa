@@ -507,6 +507,7 @@ if with_tests
     'tests/u_atomic_test.cpp',
     'tests/u_shader_variant_cache_test.cpp',
     'tests/u_call_once_test.cpp',
+    'tests/u_cpu_detect_test.cpp',
     'tests/u_debug_stack_test.cpp',
     'tests/u_debug_test.cpp',
     'tests/u_dl_test.cpp',

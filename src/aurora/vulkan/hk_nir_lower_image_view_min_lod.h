@@ -53,7 +53,10 @@ bool hk_nir_lower_image_view_min_lod_post_desc(nir_shader *nir,
 struct hk_sampler_bias_lookup;
 
 bool hk_nir_tex_needs_lod_bias(const nir_tex_instr *tex);
-bool hk_nir_has_lod_bias_ops(const nir_shader *nir);
+bool hk_nir_fold_known_lod_bias(nir_shader *nir,
+                                const struct hk_sampler_bias_lookup *lookup);
+uint8_t hk_nir_gen4_lod_bias_trigger_mask(
+   const nir_shader *nir, const struct hk_sampler_bias_lookup *lookup);
 uint8_t hk_nir_g17p_lod_bias_trigger_mask(
    const nir_shader *nir, const struct hk_sampler_bias_lookup *lookup);
 bool hk_nir_lower_lod_bias_post_desc(nir_shader *nir,

@@ -10,18 +10,24 @@
  * start and draws without building twins.
  *
  * The test starts from an empty cache directory and runs the same sequence
- * from two Vulkan instances in turn: create the pipeline, then a three-level
+ * from three Vulkan instances in turn: create the pipeline, then a three-level
  * texture whose levels are cleared to different colours and a view of all
  * three levels with minLod 1.0, then record a draw that samples the texture,
  * counting the shaders compiled while recording (vulkan_compile_count.h) and
  * reading back the image. The draw magnifies the texture, so without the
- * view's minLod it would read level 0. Both runs must read level 1 only; the
- * first recording must build a twin, and the second must compile nothing.
+ * view's minLod it would read level 0. All runs must read level 1 only. The
+ * first must compile the pipeline's two shaders once each when it creates it,
+ * and exactly the twin when it records. The other two must compile nothing,
+ * with one exception: the twin a draw builds also emulates border colours, so
+ * where those have a twin of their own, creating the pipeline in the second
+ * run compiles the fragment shader once more, with the minLod emulation alone.
  *
  * The extension is only exposed with the hk_image_view_min_lod option, which
  * the test sets for itself.
  *
- * Usage: vulkan-min-lod-emulation-cache   Exit status 0 = pass, 77 = skip.
+ * Usage: vulkan-min-lod-emulation-cache [--shim]
+ * --shim: nothing is executed, check only the counts, not the image.
+ * Exit status 0 = pass, 77 = skip.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <stdbool.h>
@@ -48,6 +54,7 @@
 #define W 256
 #define H 256
 #define LEVELS 3
+#define RUNS 3
 
 static const float level_colour[LEVELS][3] = {
   {0.2f, 0.6f, 0.3f},
@@ -130,10 +137,12 @@ static bool has_extension(const char *name) {
 
 /* One instance: pipeline first, then the minLod view, then the draw. Returns
  * false if the device does not expose the extension; otherwise the recording
- * time, the number of shaders compiled while recording, a hash of the image
- * and the centre and corner pixels. */
+ * time, the number of shaders this thread compiled while recording, for a
+ * non-sampling pipeline and for the sampling pipeline, a hash of the image and
+ * the centre and corner pixels. */
 static bool run(double *record_ms, unsigned *compiles, unsigned *nosamp_compiles,
-                uint64_t *hash, uint32_t *centre, uint32_t *corner) {
+                unsigned *pipe_compiles, uint64_t *hash, uint32_t *centre,
+                uint32_t *corner) {
   VkInstance inst;
   CHECK(vkCreateInstance(&(VkInstanceCreateInfo){
       .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -180,6 +189,8 @@ static bool run(double *record_ms, unsigned *compiles, unsigned *nosamp_compiles
   VkShaderModule fs = module(border_emulation_cache_frag,
                              sizeof(border_emulation_cache_frag));
   const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+  struct compile_count pipe_count;
+  compile_count_begin(&pipe_count);
   VkPipeline pipe;
   CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &(VkGraphicsPipelineCreateInfo){
       .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
@@ -213,6 +224,7 @@ static bool run(double *record_ms, unsigned *compiles, unsigned *nosamp_compiles
           .pAttachments = &(VkPipelineColorBlendAttachmentState){
               .colorWriteMask = 0xf}},
       .layout = pl}, NULL, &pipe));
+  *pipe_compiles = compile_count_own(&pipe_count);
 
   /* A pipeline whose stages do not sample any texture: its binary does not
    * depend on min_lod_emulation and must stay cached across the 0 -> 1 flip. */
@@ -237,7 +249,7 @@ static bool run(double *record_ms, unsigned *compiles, unsigned *nosamp_compiles
           .rasterizerDiscardEnable = VK_TRUE,
           .lineWidth = 1},
       .layout = pl}, NULL, &nosamp_pipe));
-  *nosamp_compiles = compile_count_end(&nosamp_count);
+  *nosamp_compiles = compile_count_own(&nosamp_count);
   vkDestroyPipeline(dev, nosamp_pipe, NULL);
 
   VkSampler sampler;
@@ -363,7 +375,7 @@ static bool run(double *record_ms, unsigned *compiles, unsigned *nosamp_compiles
                              .imageExtent = {W, H, 1}});
   CHECK(vkEndCommandBuffer(cb));
   clock_gettime(CLOCK_MONOTONIC, &t1);
-  *compiles = compile_count_end(&count);
+  *compiles = compile_count_own(&count);
   *record_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
 
   VkFence fence;
@@ -418,7 +430,8 @@ static bool near(uint32_t px, const float c[3]) {
   return true;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  const bool shim = argc > 1 && !strcmp(argv[1], "--shim");
   char dir[] = "/tmp/hk-min-lod-emulation-cache-XXXXXX";
   if (!mkdtemp(dir)) {
     perror("mkdtemp");
@@ -429,15 +442,16 @@ int main(void) {
   setenv("hk_image_view_min_lod", "true", 1);
   compile_count_enable();
 
-  double first, second;
-  unsigned first_compiles, second_compiles;
-  unsigned first_nosamp, second_nosamp;
-  uint64_t h0, h1;
-  uint32_t centre0, corner0, centre1, corner1;
-  const bool supported =
-      run(&first, &first_compiles, &first_nosamp, &h0, &centre0, &corner0);
-  if (supported)
-    run(&second, &second_compiles, &second_nosamp, &h1, &centre1, &corner1);
+  struct {
+    double ms;
+    unsigned compiles, nosamp, pipe;
+    uint64_t hash;
+    uint32_t centre, corner;
+  } r[RUNS];
+  bool supported = true;
+  for (unsigned i = 0; i < RUNS && supported; i++)
+    supported = run(&r[i].ms, &r[i].compiles, &r[i].nosamp, &r[i].pipe,
+                    &r[i].hash, &r[i].centre, &r[i].corner);
 
   char cmd[96];
   snprintf(cmd, sizeof(cmd), "rm -rf %s", dir);
@@ -448,45 +462,46 @@ int main(void) {
     printf("SKIP: no %s\n", VK_EXT_IMAGE_VIEW_MIN_LOD_EXTENSION_NAME);
     return 77;
   }
-  printf("recording with the emulating twin built: %u compiles, %.2f ms; "
-         "emulating from the start: %u compiles, %.2f ms\n",
-         first_compiles, first, second_compiles, second);
+  bool ok = true;
+  for (unsigned i = 0; i < RUNS; i++) {
+    printf("run %u: %u compiles creating the pipeline, %u creating the "
+           "non-sampling one, %u recording (%.2f ms)\n", i + 1, r[i].pipe,
+           r[i].nosamp, r[i].compiles, r[i].ms);
 
-  const uint32_t px[4] = {centre0, corner0, centre1, corner1};
-  for (unsigned i = 0; i < 4; i++) {
-    if (!near(px[i], level_colour[1])) {
-      fprintf(stderr, "FAIL: run %u %s pixel %08x is not level 1 (%s)\n",
-              i / 2 + 1, i % 2 ? "corner" : "centre", px[i],
-              near(px[i], level_colour[0]) ? "level 0: minLod ignored"
-                                           : "neither level");
-      return 1;
+    const uint32_t px[2] = {r[i].centre, r[i].corner};
+    for (unsigned j = 0; j < 2 && !shim; j++) {
+      if (!near(px[j], level_colour[1])) {
+        fprintf(stderr, "FAIL: run %u %s pixel %08x is not level 1 (%s)\n",
+                i + 1, j ? "corner" : "centre", px[j],
+                near(px[j], level_colour[0]) ? "level 0: minLod ignored"
+                                             : "neither level");
+        ok = false;
+      }
+    }
+    if (!shim && r[i].hash != r[0].hash) {
+      fprintf(stderr, "FAIL: run %u renders differently\n", i + 1);
+      ok = false;
+    }
+
+    /* Run 2 may compile the fragment shader again, see above. */
+    const unsigned min_pipe = i == 0 ? COMPILE_COUNT_VS_FS : 0;
+    const unsigned max_pipe = i == 1 ? 1 : min_pipe;
+    if (r[i].pipe < min_pipe || r[i].pipe > max_pipe) {
+      fprintf(stderr, "FAIL: run %u compiled %u shaders creating the pipeline, "
+              "not %u to %u\n", i + 1, r[i].pipe, min_pipe, max_pipe);
+      ok = false;
+    }
+    /* The twin, and the vertex shader. */
+    const unsigned expect = i == 0;
+    if (r[i].compiles != expect || r[i].nosamp != expect) {
+      fprintf(stderr, "FAIL: run %u compiled %u shaders recording and %u "
+              "creating the non-sampling pipeline, not %u each\n", i + 1,
+              r[i].compiles, r[i].nosamp, expect);
+      ok = false;
     }
   }
-  if (h0 != h1) {
-    fprintf(stderr, "FAIL: the second run renders differently\n");
+  if (!ok)
     return 1;
-  }
-  if (first_compiles == 0) {
-    fprintf(stderr, "FAIL: the first recording compiled nothing, so the draw "
-            "no longer builds a twin and this test checks nothing\n");
-    return 1;
-  }
-  if (second_compiles != 0) {
-    fprintf(stderr, "FAIL: the second recording compiled %u shaders: it "
-            "built an emulating twin again\n", second_compiles);
-    return 1;
-  }
-  if (first_nosamp == 0) {
-    fprintf(stderr, "FAIL: the first run compiled nothing for the non-sampling "
-            "pipeline\n");
-    return 1;
-  }
-  if (second_nosamp != 0) {
-    fprintf(stderr, "FAIL: the second run recompiled %u shaders for the "
-            "non-sampling pipeline across the min_lod_emulation flip\n",
-            second_nosamp);
-    return 1;
-  }
   printf("PASS\n");
   return 0;
 }

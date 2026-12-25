@@ -97,6 +97,10 @@ static bool
 propagate_across_edge(nir_block *pred, nir_block *succ,
                       struct live_defs_state *state)
 {
+   /* Only phi sources and destinations need an edge-specific copy. */
+   if (!nir_first_phi_in_block(succ))
+      return u_sparse_bitset_merge(&pred->live_out, &succ->live_in);
+
    struct u_sparse_bitset *live = &state->tmp_live;
    u_sparse_bitset_dup(live, &succ->live_in);
 
@@ -118,9 +122,26 @@ propagate_across_edge(nir_block *pred, nir_block *succ,
    return progress;
 }
 
+/** Frees the live sets of all blocks, whether or not they are still valid */
+void
+nir_free_live_defs_impl(nir_function_impl *impl)
+{
+   if (!impl->live_defs_allocated)
+      return;
+
+   nir_foreach_block_unstructured(block, impl) {
+      u_sparse_bitset_free(&block->live_in);
+      u_sparse_bitset_free(&block->live_out);
+   }
+
+   impl->live_defs_allocated = false;
+}
+
 void
 nir_live_defs_impl(nir_function_impl *impl)
 {
+   nir_free_live_defs_impl(impl);
+
    struct live_defs_state state = {
       .num_bits = impl->ssa_alloc,
       .mem_ctx = impl,
@@ -134,6 +155,7 @@ nir_live_defs_impl(nir_function_impl *impl)
    nir_foreach_block(block, impl) {
       init_liveness_block(block, &state);
    }
+   impl->live_defs_allocated = true;
 
    /* We're now ready to work through the worklist and update the liveness
     * sets of each of the blocks.  By the time we get to this point, every
@@ -148,7 +170,12 @@ nir_live_defs_impl(nir_function_impl *impl)
        */
       nir_block *block = nir_block_worklist_pop_head(&state.worklist);
 
-      u_sparse_bitset_dup(&block->live_in, &block->live_out);
+      /* Dup initializes a fresh set. A back edge can queue a block again
+       * while its previous live_in still owns nodes under the impl.
+       */
+      u_sparse_bitset_free(&block->live_in);
+      u_sparse_bitset_dup_with_ctx(&block->live_in, &block->live_out,
+                                  state.mem_ctx);
 
       nir_if *following_if = nir_block_get_following_if(block);
       if (following_if)

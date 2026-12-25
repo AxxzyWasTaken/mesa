@@ -7,15 +7,24 @@
 #version 460
 
 #ifdef MORTON_SORT_PACKED64
-#define VK_USED_BUILD_FLAGS VK_PACKED_64BIT_BUILD_FLAGS
+#define VK_USED_BUILD_FLAGS (VK_PACKED_64BIT_BUILD_FLAGS | VK_BUILD_FLAG_UNIFORM_MORTON)
 #else
-#define VK_USED_BUILD_FLAGS VK_BUILD_FLAG_64BIT_KEYS
+#define VK_USED_BUILD_FLAGS (VK_BUILD_FLAG_64BIT_KEYS | VK_BUILD_FLAG_UNIFORM_MORTON)
 #endif
 #include "vk_bvh_helpers.h"
 
 layout(local_size_x_id = MORTON_SORT_WORKGROUP_SIZE_ID, local_size_y = 1, local_size_z = 1) in;
 
 #define KEYVALS_PER_WG (MORTON_SORT_WORKGROUP_SIZE * MORTON_SORT_KVS_PER_THREAD)
+
+/* The number of the last Morton cell on an axis. */
+#if defined(MORTON_SORT_PACKED64)
+#define LAST_CELL (VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17 ? 131071.0 : 65535.0)
+#elif defined(MORTON_SORT_KEY64)
+#define LAST_CELL 2097151.0
+#else
+#define LAST_CELL 255.0
+#endif
 
 uint32_t
 morton_component(uint32_t x)
@@ -53,14 +62,18 @@ morton_code64(uint64_t x, uint64_t y, uint64_t z)
 uint32_t
 lbvh_key(float x01, float y01, float z01)
 {
+   /* Precise, or the compiler scales before it divides by the size of the scene,
+    * which overflows in a large one. */
+   precise vec3 cell = vec3(x01, y01, z01) * 255.0;
    /* To sort all valid nodes before invalid ones, we do min(0xfffffffe). */
-   return min(morton_code(uint32_t(x01 * 255.0), uint32_t(y01 * 255.0), uint32_t(z01 * 255.0)) << 8, 0xfffffffeu);
+   return min(morton_code(uint32_t(cell.x), uint32_t(cell.y), uint32_t(cell.z)) << 8, 0xfffffffeu);
 }
 
 uint64_t
 lbvh_key64(float x01, float y01, float z01)
 {
-   return morton_code64(uint64_t(x01 * float(0x1fffff)), uint64_t(y01 * float(0x1fffff)), uint64_t(z01 * float(0x1fffff)));
+   precise vec3 cell = vec3(x01, y01, z01) * float(0x1fffff); /* as in lbvh_key() */
+   return morton_code64(uint64_t(cell.x), uint64_t(cell.y), uint64_t(cell.z));
 }
 
 vec3
@@ -68,7 +81,7 @@ calculate_normalized_center(VOID_REF bvh, uint32_t id, vec3 bvh_min, vec3 bvh_in
 {
    uint32_t offset = (id == VK_BVH_INVALID_NODE) ? 0 : ir_id_to_offset(id);
    vk_aabb bounds = DEREF(REF(vk_ir_node)OFFSET(bvh, offset)).aabb;
-   vec3 center = (bounds.min + bounds.max) * 0.5;
+   vec3 center = aabb_center(bounds);
    return (center - bvh_min) * bvh_inv_extent;
 }
 
@@ -151,10 +164,9 @@ get_key_packed64(VOID_REF bvh, uint32_t id, uint32_t leaf_index, vec3 bvh_min, v
    vec3 normalized_center = calculate_normalized_center(bvh, id, bvh_min, bvh_inv_extent);
    normalized_center = mix(clamp(normalized_center, vec3(0.0), vec3(1.0)),
                            vec3(0.0), isnan(normalized_center));
-   float scale = VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17 ? 131071.0 : 65535.0;
-   uint32_t qx = uint32_t(normalized_center.x * scale);
-   uint32_t qy = uint32_t(normalized_center.y * scale);
-   uint32_t qz = uint32_t(normalized_center.z * scale);
+   uint32_t qx = uint32_t(normalized_center.x * LAST_CELL);
+   uint32_t qy = uint32_t(normalized_center.y * LAST_CELL);
+   uint32_t qz = uint32_t(normalized_center.z * LAST_CELL);
    uint32_t extra = 0;
    if (VK_TEST_BUILD_FLAG_PACKED_64BIT_MORTON17) {
       /* A 13-bit index leaves one more bit per Morton axis. */
@@ -623,7 +635,7 @@ main()
       vec3 bvh_max = vec3(from_emulated_float(DEREF(args.header).max_bounds[0]),
                           from_emulated_float(DEREF(args.header).max_bounds[1]),
                           from_emulated_float(DEREF(args.header).max_bounds[2]));
-      vec3 bvh_inv_extent = vec3(1.0) / (bvh_max - bvh_min);
+      vec3 bvh_inv_extent = vec3(1.0) / morton_extent(bvh_max - bvh_min, LAST_CELL);
 
       KEY_T local_kvs[MORTON_SORT_KVS_PER_THREAD];
       uint32_t wg_base = cur_wg_id * KEYVALS_PER_WG;

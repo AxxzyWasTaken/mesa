@@ -7,6 +7,7 @@
 #include "agx3_compose/agx3_decode.h"
 #include "agx3_graphics_program.h"
 #include "agx3_pixel_core.h"
+#include "agx_abi.h"
 #include "agx_bg_eot_key.h"
 #include "agx_linker.h"
 #include "agx_nir.h"
@@ -14,7 +15,10 @@
 #include "agx_tilebuffer.h"
 #include "aurora/isa/disasm.h"
 #include "nir_builder.h"
+#include "nir_serialize.h"
+#include "util/blob.h"
 #include "util/format/u_formats.h"
+#include "util/set.h"
 #include "../../compiler/test/probes/g17p-sparse-mrt.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -105,6 +109,16 @@ test_bgrx8_mrt_eot_selectors(void)
          return false;
       }
    }
+
+   /* HAL300 (M5 and G18G) keeps R11G11B10F in packed-float tiles (0x75) and
+    * stores through its own R11G11B10F PBE; HAL200 (G17P) uses raw 32-bit. */
+   if (agx_mrt_eot_selector(AGX_CHIP_G17P, PIPE_FORMAT_R11G11B10_FLOAT) != 0x35 ||
+       agx_mrt_eot_selector(AGX_CHIP_G17G, PIPE_FORMAT_R11G11B10_FLOAT) != 0x75 ||
+       agx_mrt_eot_selector(AGX_CHIP_G18G, PIPE_FORMAT_R11G11B10_FLOAT) != 0x75 ||
+       agx_rt0_pbe_format(AGX_CHIP_G17P, PIPE_FORMAT_R11G11B10_FLOAT) != PIPE_FORMAT_R32_UINT ||
+       agx_rt0_pbe_format(AGX_CHIP_G17G, PIPE_FORMAT_R11G11B10_FLOAT) != PIPE_FORMAT_R11G11B10_FLOAT ||
+       agx_rt0_pbe_format(AGX_CHIP_G18G, PIPE_FORMAT_R11G11B10_FLOAT) != PIPE_FORMAT_R11G11B10_FLOAT)
+      return false;
 
    /* Unsupported formats must still fail closed. */
    if (agx_g17p_mrt_eot_selector(PIPE_FORMAT_NONE) != 0 ||
@@ -457,8 +471,6 @@ test_agx3_spilled_mrt_16bit_epilog(void)
    };
    static const struct {
       enum agx_chip chip;
-      enum agx_isa_encoding encoding;
-      bool emit_agx3d;
       bool native_spills;
       unsigned native_spill_generation;
       unsigned emrt_heap_base;
@@ -466,13 +478,13 @@ test_agx3_spilled_mrt_16bit_epilog(void)
    } configs[] = {
       /* Gen9 native_spills=true (pins the path whose widening was moved out
        * of lower_native_emrt_uniforms() into agx_nir_lower_texture). */
-      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B, false, true, 0, 8, "G17P-native"},
+      {AGX_CHIP_G17P, true, 0, 8, "G17P-native"},
       /* M5 Gallium one-pass MRT (rt0_resident=true, native_spills=false). */
-      {AGX_CHIP_G17G, AGX_ISA_ENCODING_AGX3C, false, false, 0, 0, "G17G-rt0"},
-      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, false, false, 0, 0, "G17S-rt0"},
-      {AGX_CHIP_G17C, AGX_ISA_ENCODING_AGX3C, false, false, 0, 0, "G17C-rt0"},
+      {AGX_CHIP_G17G, false, 0, 0, "G17G-rt0"},
+      {AGX_CHIP_G17S, false, 0, 0, "G17S-rt0"},
+      {AGX_CHIP_G17C, false, 0, 0, "G17C-rt0"},
       /* G18G native_spills=true (Gen10 descriptors, AGX3D encoding). */
-      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C, true, true, 10, 0, "G18G-native"},
+      {AGX_CHIP_G18G, true, 10, 0, "G18G-native"},
    };
 
    for (unsigned c = 0; c < ARRAY_SIZE(configs); ++c) {
@@ -534,11 +546,9 @@ test_agx3_spilled_mrt_16bit_epilog(void)
 
          agx_preprocess_nir(b.shader);
          struct agx_shader_key backend = {
-            .dev.encoding = configs[c].encoding,
-            .dev.emit_agx3d = configs[c].emit_agx3d,
-            .dev.chip = configs[c].chip,
             .secondary = true,
          };
+         agx_device_key_set_target(&backend.dev, configs[c].chip);
          struct agx_shader_part part = {0};
          bool compiled =
             agx_compile_shader_nir(b.shader, &backend, &part) && part.binary;
@@ -736,12 +746,10 @@ test_g18g_rgb565_msaa_epilogs(void)
       agx_preprocess_nir(b.shader);
 
       struct agx_shader_key backend = {
-         .dev.encoding = AGX_ISA_ENCODING_AGX3C,
-         .dev.emit_agx3d = true,
-         .dev.chip = AGX_CHIP_G18G,
          .secondary = true,
          .fs.nr_samples = cases[i].samples,
       };
+      agx_device_key_set_target(&backend.dev, AGX_CHIP_G18G);
       struct agx_shader_part part = {0};
       bool compiled =
          agx_compile_shader_nir(b.shader, &backend, &part) && part.binary;
@@ -816,10 +824,12 @@ test_g18g_rgb565_msaa_epilogs(void)
       }
       free(part.binary);
 
+      /* A draw that writes no colour puts one covered sample back. */
+      const bool one_sample = !cases[i].colormask && !cases[i].sample_shading;
       const unsigned expected_loads =
-         cases[i].expect_loads ? cases[i].samples : 0;
+         !cases[i].expect_loads ? 0 : one_sample ? 1 : cases[i].samples;
       const unsigned expected_stores =
-         (cases[i].expect_loads || cases[i].sample_shading)
+         !one_sample && (cases[i].expect_loads || cases[i].sample_shading)
             ? cases[i].samples
             : 1;
       const bool classes_ok =
@@ -835,6 +845,119 @@ test_g18g_rgb565_msaa_epilogs(void)
                  "waits=%u(0x%x) rels=%u(0x%x))\n",
                  cases[i].name, loads, expected_loads, stores, expected_stores,
                  pixwaits, wait_classes, pixrels, rel_classes);
+         return false;
+      }
+   }
+
+   return true;
+}
+
+/* A multisampled M6 draw that writes none of its targets loads and stores one
+ * of them once, between one wait for its pixel classes and the final release. */
+static bool
+test_g18g_kept_targets(void)
+{
+   static const struct {
+      enum pipe_format formats[3];
+      /* The target that is put back. */
+      unsigned target;
+   } cases[] = {
+      {{PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM}, 0},
+      {{PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R16G16_FLOAT}, 1},
+      {{PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R8G8B8A8_UNORM,
+        PIPE_FORMAT_R32_FLOAT}, 2},
+      {{PIPE_FORMAT_R11G11B10_FLOAT, PIPE_FORMAT_R8G8B8A8_SRGB,
+        PIPE_FORMAT_R16G16B16A16_FLOAT}, 0},
+   };
+
+   for (unsigned i = 0; i < 2 * ARRAY_SIZE(cases); ++i) {
+      const unsigned c = i / 2, samples = i & 1 ? 4 : 2;
+      struct agx_fs_epilog_key key = {
+         .nr_samples = samples,
+         .max_sample_size_B = 48,
+      };
+      agx_fs_epilog_apply_device_policy(AGX_CHIP_G18G, &key);
+      memset(key.remap, -1, sizeof(key.remap));
+      for (unsigned rt = 0; rt < ARRAY_SIZE(cases[c].formats) &&
+                            cases[c].formats[rt] != PIPE_FORMAT_NONE; ++rt) {
+         key.remap[rt] = rt;
+         key.rt_formats[rt] = cases[c].formats[rt];
+         key.blend.rt[rt].mode = blend_mode(false);
+         key.link.loc_written |= BITFIELD_BIT(rt);
+         key.link.size_32 |= BITFIELD_BIT(rt);
+         key.link.colour_comps |= 0xfu << (4 * rt);
+      }
+      const struct agx_tilebuffer_layout tib =
+         agx_fs_epilog_tilebuffer_layout(&key);
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "G18G kept targets");
+      agx_nir_fs_epilog(&b, &key);
+      agx_nir_lower_g18_tile_samples(b.shader, samples);
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key backend = {
+         .secondary = true,
+         .fs.nr_samples = samples,
+      };
+      agx_device_key_set_target(&backend.dev, AGX_CHIP_G18G);
+      for (unsigned rt = 0; rt < ARRAY_SIZE(tib.logical_format); ++rt) {
+         if (tib.logical_format[rt] != PIPE_FORMAT_NONE)
+            BITSET_SET(backend.g17p_tile_partitions, tib._offset_B[rt]);
+      }
+      struct agx_shader_part part = {0};
+      const bool compiled =
+         agx_compile_shader_nir(b.shader, &backend, &part) && part.binary;
+      ralloc_free(b.shader);
+
+      char ops[256] = "";
+      size_t used = 0;
+      unsigned accesses = 0;
+      bool decoded = compiled;
+      const uint8_t *code = (const uint8_t *)part.binary + part.info.main_offset;
+      for (unsigned at = 0; decoded && at < part.info.main_size;) {
+         const unsigned left = part.info.main_size - at;
+         const signed length = agx3d_instr_length(code + at, left, NULL);
+         uint64_t fields[AGX3_MAX_FIELDS] = {0};
+         const int32_t form =
+            length <= 0 ? -1
+                        : agx3_decode(&agx3d_table, code + at, length,
+                                      AGX3_MN_NONE, fields);
+         decoded = form >= 0;
+         if (!decoded)
+            break;
+         const enum agx3_mnemonic mn = agx3d_table.forms[form].mnemonic;
+         const char op = mn == AGX3_MN_pixwait  ? 'W'
+                         : mn == AGX3_MN_pixrel ? 'R'
+                         : mn == AGX3_MN_lldcol ? 'L'
+                         : mn == AGX3_MN_lstcol ? 'S'
+                                                : 0;
+         const bool access = op == 'L' || op == 'S';
+         accesses += access;
+         if (op && used < sizeof(ops)) {
+            const unsigned value = fields[access ? 57 : 14];
+            used += snprintf(ops + used, sizeof(ops) - used, " %c%u", op, value);
+         }
+         at += length;
+      }
+      free(part.binary);
+
+      /* The first three places in the tile have pixel classes of their own. */
+      const unsigned offset = tib._offset_B[cases[c].target];
+      unsigned place = 0;
+      for (unsigned rt = 0; rt < ARRAY_SIZE(tib.logical_format); ++rt)
+         place += tib.logical_format[rt] != PIPE_FORMAT_NONE &&
+                  tib._offset_B[rt] < offset;
+      const unsigned classes = 12 << (2 * place);
+      char wanted[64];
+      const size_t length = snprintf(wanted, sizeof(wanted), " W%u L%u S%u R%u",
+                                     classes, offset, offset, classes | 512);
+      if (!decoded || agx_tilebuffer_spills(&tib) || accesses != 2 ||
+          used < length || used >= sizeof(ops) ||
+          strcmp(ops + used - length, wanted)) {
+         fprintf(stderr, "G18G %ux kept targets, case %u:%s instead of%s%s%s\n",
+                 samples, c, ops, wanted, compiled ? "" : ", refused: ",
+                 compiled ? "" : agx_last_compile_refusal());
          return false;
       }
    }
@@ -997,12 +1120,10 @@ test_g18g_msaa_native_spills(void)
       agx_preprocess_nir(b.shader);
 
       struct agx_shader_key backend = {
-         .dev.encoding = AGX_ISA_ENCODING_AGX3C,
-         .dev.emit_agx3d = true,
-         .dev.chip = AGX_CHIP_G18G,
          .fs.nr_samples = samples,
          .secondary = true,
       };
+      agx_device_key_set_target(&backend.dev, AGX_CHIP_G18G);
       BITSET_SET(backend.g17p_tile_partitions, 0);
       BITSET_SET(backend.g17p_tile_partitions, 16);
       BITSET_SET(backend.g17p_tile_partitions, 32);
@@ -1244,10 +1365,1312 @@ test_agx3_16bit_tilebuffer_lowering(void)
    return true;
 }
 
+static unsigned
+count_intrinsics(nir_shader *s, nir_intrinsic_op op)
+{
+   unsigned count = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            count += instr->type == nir_instr_type_intrinsic &&
+                     nir_instr_as_intrinsic(instr)->intrinsic == op;
+      }
+   }
+   return count;
+}
+
+/* The samples that a mask can name. A part that is not known names them all.
+ * "live" tells whether the coverage register is part of it. */
+static unsigned
+named_samples(nir_scalar mask, bool *live)
+{
+   mask = nir_scalar_resolved(mask.def, mask.comp);
+   if (nir_scalar_is_const(mask))
+      return nir_scalar_as_uint(mask);
+   if (nir_scalar_is_intrinsic(mask))
+      *live |= nir_scalar_intrinsic_op(mask) == nir_intrinsic_load_sample_mask;
+   if (nir_scalar_is_alu(mask)) {
+      const nir_op op = nir_scalar_alu_op(mask);
+      if (op == nir_op_u2u16 || op == nir_op_u2u32)
+         return named_samples(nir_scalar_chase_alu_src(mask, 0), live);
+      if (op == nir_op_iand)
+         return named_samples(nir_scalar_chase_alu_src(mask, 0), live) &
+                named_samples(nir_scalar_chase_alu_src(mask, 1), live);
+   }
+   return ~0u;
+}
+
+enum late_mask { LATE_NONE, LATE_API, LATE_SHADER };
+#define LATE_API_MASK 0xa5
+
+/* What a draw does with one of its colours. The last two keep the target. */
+enum colour_use { STORED, BLENDED, MASK_NONE, WRITE_OFF };
+
+/* The samples that a mask names in a pixel with the given coverage, or -1 if
+ * that is not known. A mask that reads the coverage has to do so behind all of
+ * its "updates": pass_flags numbers those ahead of each read. */
+static int
+masked_samples(nir_scalar mask, unsigned coverage, unsigned updates)
+{
+   mask = nir_scalar_resolved(mask.def, mask.comp);
+   if (nir_scalar_is_const(mask))
+      return nir_scalar_as_uint(mask) & 0xffff;
+   if (nir_scalar_is_intrinsic(mask) &&
+       nir_scalar_intrinsic_op(mask) == nir_intrinsic_load_sample_mask &&
+       nir_def_instr(mask.def)->pass_flags == updates)
+      return coverage;
+   if (!nir_scalar_is_alu(mask))
+      return -1;
+
+   const nir_op op = nir_scalar_alu_op(mask);
+   if (op != nir_op_u2u16 && op != nir_op_u2u32 && op != nir_op_ineg &&
+       op != nir_op_iand)
+      return -1;
+   const int a =
+      masked_samples(nir_scalar_chase_alu_src(mask, 0), coverage, updates);
+   const int b =
+      op != nir_op_iand
+         ? a
+         : masked_samples(nir_scalar_chase_alu_src(mask, 1), coverage, updates);
+   return a < 0 || b < 0 ? -1 : op == nir_op_ineg ? -a & 0xffff : a & b;
+}
+
+/* A draw whose fragment shader runs once for each pixel. */
+struct kept_draw {
+   enum agx_chip chip;
+   unsigned samples;
+   enum pipe_format formats[AGX_MAX_RENDER_TARGETS];
+   enum colour_use use[AGX_MAX_RENDER_TARGETS];
+   /* The colours that the shader does not write. */
+   uint8_t no_output;
+   bool a2c;
+   /* Blending is on also for the targets with a write mask of 0. */
+   bool blend_kept;
+   /* The logic op NO_OP. */
+   bool no_op;
+   /* A pass whose wide targets go to memory (hk's g17p_wide_ms_to_memory). */
+   bool narrow_tile;
+   /* The target that takes the fewest registers to put back, then the fewest
+    * bytes in the tile. */
+   unsigned cheapest;
+   /* The shader has run the depth/stencil tests. */
+   bool early;
+   /* 1 for depth, 2 for stencil. */
+   unsigned zs;
+   enum late_mask late;
+};
+
+static void
+print_kept_draw(const struct kept_draw *d)
+{
+   static const char *const uses[] = {"stored", "blended", "write mask 0",
+                                      "write off"};
+   fprintf(stderr, "%s %ux,", agx_chip_name(d->chip), d->samples);
+   for (unsigned rt = 0;
+        rt < ARRAY_SIZE(d->formats) && d->formats[rt] != PIPE_FORMAT_NONE; ++rt)
+      fprintf(stderr, " %s %s%s,", util_format_short_name(d->formats[rt]),
+              uses[d->use[rt]],
+              d->no_output & BITFIELD_BIT(rt) ? " without an output" : "");
+   fprintf(stderr, "%s%s%s%s depth/stencil write %u, %s",
+           d->early ? " early tests," : "",
+           d->a2c ? " alpha to coverage," : "",
+           d->no_op ? " logic op NO_OP," : "",
+           d->narrow_tile ? " narrow tile," : "", d->zs,
+           d->late == LATE_NONE  ? "no late mask"
+           : d->late == LATE_API ? "API mask 0xa5"
+                                 : "mask from the shader");
+}
+
+/* Logic ops do not apply to float and sRGB targets. */
+static bool
+no_op_keeps(const struct kept_draw *d, unsigned rt)
+{
+   return d->no_op && !util_format_is_float(d->formats[rt]) &&
+          !util_format_is_srgb(d->formats[rt]);
+}
+
+static bool
+draw_keeps(const struct kept_draw *d, unsigned rt)
+{
+   return d->use[rt] >= MASK_NONE || (d->no_output & BITFIELD_BIT(rt)) ||
+          no_op_keeps(d, rt);
+}
+
+/* Whether the draw keeps all of its targets, and has them in the tile. */
+static bool
+draw_keeps_all(const struct kept_draw *d, const struct agx_fs_epilog_key *key)
+{
+   bool keeps = !key->native_spills;
+   for (unsigned rt = 0; rt < ARRAY_SIZE(d->formats); ++rt)
+      keeps &= d->formats[rt] == PIPE_FORMAT_NONE || draw_keeps(d, rt);
+   return keeps;
+}
+
+/* The key that hk_fs_link_key_build() makes, with the tile limits of
+ * hk_tilebuffer_layout(). */
+static struct agx_fs_epilog_key
+kept_draw_key(const struct kept_draw *d)
+{
+   const bool m5 = agx_chip_g17_m5(d->chip);
+   struct agx_fs_epilog_key key = {
+      .nr_samples = d->samples,
+      .native_imageblock = m5,
+      .max_sample_size_B = m5 ? AGX_MAX_RENDER_TARGETS * 16
+                           : d->narrow_tile
+                              ? AGX_G17P_MAX_UNCOVERED_TILE_BYTES_PER_SAMPLE
+                              : AGX_G17P_MAX_BYTES_PER_SAMPLE,
+      .max_bytes_per_tile = m5 ? 65536 : AGX_NATIVE_TILE_BUFFER_BYTES,
+      .max_samples_per_tile = 2048,
+      .blend.alpha_to_coverage = d->a2c,
+      .blend.logicop_enable = d->no_op,
+      .blend.logicop_func = d->no_op ? PIPE_LOGICOP_NOOP : 0,
+      .defer_api_sample_mask = d->late == LATE_API,
+      .api_sample_mask =
+         d->late == LATE_API ? LATE_API_MASK & BITFIELD_MASK(d->samples) : 0,
+      .link.sample_mask_after_force_early = d->late == LATE_SHADER,
+      .link.already_ran_zs = d->early,
+      .link.write_z = d->zs & 1,
+      .link.write_s = d->zs >> 1,
+   };
+   agx_fs_epilog_apply_device_policy(d->chip, &key);
+
+   memset(key.remap, -1, sizeof(key.remap));
+   for (unsigned rt = 0;
+        rt < ARRAY_SIZE(d->formats) && d->formats[rt] != PIPE_FORMAT_NONE;
+        ++rt) {
+      key.remap[rt] = rt;
+      key.rt_formats[rt] = d->formats[rt];
+      key.preserve_rt |= d->use[rt] == WRITE_OFF ? BITFIELD_BIT(rt) : 0;
+      key.blend.rt[rt].mode = blend_mode(
+         d->use[rt] == BLENDED || (d->blend_kept && d->use[rt] == MASK_NONE));
+      key.blend.rt[rt].colormask = d->use[rt] == MASK_NONE ? 0 : 0xf;
+      if (!(d->no_output & BITFIELD_BIT(rt))) {
+         key.link.loc_written |= BITFIELD_BIT(rt);
+         key.link.size_32 |= BITFIELD_BIT(rt);
+         key.link.colour_comps |= 0xfu << (4 * rt);
+      }
+   }
+
+   const struct agx_tilebuffer_layout tib =
+      agx_fs_epilog_tilebuffer_layout(&key);
+   key.native_spills = agx_tilebuffer_spills(&tib);
+   if (key.native_spills) {
+      key.emrt_heap_base = 16;
+      key.blend_constant_base = 20;
+   }
+   return key;
+}
+
+/* Which of the driver's two builders the epilog takes. */
+static bool
+kept_draw_g17p_builder(const struct kept_draw *d,
+                       const struct agx_fs_epilog_key *key)
+{
+   return !agx_chip_g17_m5(d->chip) || key->native_spills ||
+          key->link.sample_shading;
+}
+
+/* As hk_get_prolog_epilog_locked() builds the epilog of a draw.
+ * Only one of its builders joins several depth/stencil writes or coverage
+ * updates. */
+static nir_shader *
+build_kept_epilog(const struct kept_draw *d,
+                  const struct agx_fs_epilog_key *key,
+                  struct agx_fs_epilog_result *result)
+{
+   const bool g17p = kept_draw_g17p_builder(d, key);
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "kept samples");
+   if (g17p)
+      agx_nir_fs_epilog_g17p_ex(&b, key, result);
+   else
+      agx_nir_fs_epilog_ex(&b, key, result);
+   agx_preprocess_nir(b.shader);
+   if (g17p && !key->link.sample_shading &&
+       (count_intrinsics(b.shader, nir_intrinsic_store_zs_agx) > 1 ||
+        count_intrinsics(b.shader, nir_intrinsic_sample_mask_agx) > 1))
+      agx_nir_hoist_g17p_zs_writes(b.shader);
+   agx_nir_lower_g17p_tile_samples(b.shader, d->samples);
+   return b.shader;
+}
+
+static bool
+compile_kept_epilog(const struct kept_draw *d,
+                    const struct agx_fs_epilog_key *key,
+                    const struct agx_tilebuffer_layout *tib, nir_shader *s,
+                    BITSET_WORD *partitions, struct agx_shader_part *part)
+{
+   struct agx_shader_key backend = {
+      .dev.encoding = agx_chip_isa_encoding(d->chip),
+      .dev.chip = d->chip,
+      .secondary = true,
+      .no_preamble = true,
+      .fs.nr_samples = d->samples,
+      .fs.generated_blend = kept_draw_g17p_builder(d, key),
+      .g17p_emrt = key->native_spills,
+   };
+
+   /* As hk_fs_tile_partitions(). */
+   for (unsigned rt = 0; rt < ARRAY_SIZE(tib->logical_format); ++rt) {
+      if (tib->logical_format[rt] != PIPE_FORMAT_NONE && !tib->spilled[rt])
+         BITSET_SET(backend.g17p_tile_partitions, tib->_offset_B[rt]);
+   }
+   if (BITSET_COUNT(backend.g17p_tile_partitions) < 2)
+      BITSET_ZERO(backend.g17p_tile_partitions);
+   memcpy(partitions, backend.g17p_tile_partitions,
+          sizeof(backend.g17p_tile_partitions));
+
+   if (backend.g17p_emrt) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_metadata_require(impl, nir_metadata_dominance);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const nir_intrinsic_op op =
+               nir_instr_as_intrinsic(instr)->intrinsic;
+            if ((op == nir_intrinsic_store_local_pixel_agx ||
+                 op == nir_intrinsic_load_local_pixel_agx) &&
+                !nir_block_dominates(block, nir_impl_last_block(impl)))
+               backend.g17p_emrt = false;
+         }
+      }
+   }
+   return agx_compile_shader_nir(s, &backend, part);
+}
+
+/* Where a value comes from. */
+struct origin {
+   struct set *seen;
+   /* The shader's colours, by location. */
+   uint8_t colours;
+   /* The targets that the tile was read for, and the samples of those reads. */
+   uint8_t targets, samples;
+};
+
+static bool
+trace_src(nir_src *src, void *data)
+{
+   struct origin *o = data;
+   nir_instr *instr = nir_def_instr(src->ssa);
+   bool seen = false;
+   _mesa_set_search_or_add(o->seen, instr, &seen);
+   if (seen)
+      return true;
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_load_local_pixel_agx) {
+         bool live = false;
+         o->targets |= BITFIELD_BIT(nir_intrinsic_target(intr));
+         o->samples |=
+            named_samples(nir_get_scalar(intr->src[0].ssa, 0), &live);
+         return true;
+      }
+      const unsigned colours = AGX_ABI_FOUT_COLOUR(0);
+      if (intr->intrinsic == nir_intrinsic_load_exported_agx &&
+          nir_intrinsic_base(intr) >= colours)
+         o->colours |= BITFIELD_BIT((nir_intrinsic_base(intr) - colours) /
+                                    (AGX_ABI_FOUT_COLOUR(1) - colours));
+   }
+   return nir_foreach_src(instr, trace_src, o);
+}
+
+static struct origin
+trace_origin(nir_def *def)
+{
+   struct origin o = {.seen = _mesa_pointer_set_create(NULL)};
+   nir_src src = nir_src_for_ssa(def);
+   trace_src(&src, &o);
+   _mesa_set_destroy(o.seen, NULL);
+   o.seen = NULL;
+   return o;
+}
+
+/* The target of an image write to a target in memory. */
+static unsigned
+image_store_target(nir_intrinsic_instr *intr)
+{
+   nir_intrinsic_instr *handle = nir_src_as_intrinsic(intr->src[0]);
+   if (!handle || handle->intrinsic != nir_intrinsic_bindless_image_agx ||
+       !nir_src_is_const(handle->src[0]))
+      return ~0u;
+   return nir_src_as_uint(handle->src[0]) * 32 / AGX_G17P_EMRT_DESCRIPTOR_SIZE;
+}
+
+/* What is wrong with the way a finished epilog treats a target, if anything.
+ * The samples of a pixel differ wherever an edge was drawn, and a tile load
+ * returns one value, so a target that is read has to be read and stored sample
+ * by sample. A target that the draw keeps gets each sample back from the same
+ * sample, or is left alone beside another one that the draw stores. In memory
+ * it is left alone. */
+static const char *
+target_fault(nir_shader *s, const struct kept_draw *d,
+             const struct agx_tilebuffer_layout *tib, unsigned rt,
+             unsigned wanted, bool beside_store)
+{
+   const unsigned bit = BITFIELD_BIT(rt);
+   const bool keeps = draw_keeps(d, rt);
+   const bool reads = keeps || d->use[rt] == BLENDED;
+   unsigned loaded = 0, stored = 0, images = 0;
+
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_bindless_image_store) {
+               const unsigned target = image_store_target(intr);
+               if (target >= AGX_MAX_RENDER_TARGETS)
+                  return "an image write to an unknown target";
+               images += target == rt;
+               continue;
+            }
+
+            const bool load =
+               intr->intrinsic == nir_intrinsic_load_local_pixel_agx;
+            if ((!load &&
+                 intr->intrinsic != nir_intrinsic_store_local_pixel_agx) ||
+                nir_intrinsic_target(intr) != rt)
+               continue;
+            if (tib->spilled[rt] ||
+                nir_intrinsic_base(intr) != tib->_offset_B[rt])
+               return "a tile access in the wrong place";
+
+            bool live = false;
+            const unsigned named =
+               named_samples(nir_get_scalar(intr->src[load ? 0 : 1].ssa, 0),
+                             &live) &
+               BITFIELD_MASK(d->samples);
+            if (!live)
+               return "a tile access without the coverage";
+            if (load) {
+               if (!util_is_power_of_two_nonzero(named))
+                  return "samples loaded together";
+               loaded |= named;
+               continue;
+            }
+
+            if (!named || (named & stored))
+               return "a sample stored twice, or none";
+            stored |= named;
+            const struct origin o = trace_origin(intr->src[0].ssa);
+            if (o.colours != (keeps ? 0 : bit) ||
+                o.targets != (reads ? bit : 0) ||
+                (reads && (o.samples & BITFIELD_MASK(d->samples)) != named))
+               return "a wrong value stored";
+         }
+      }
+   }
+
+   if (tib->spilled[rt])
+      return keeps == (images == 0) ? NULL
+             : keeps               ? "kept, but written to memory"
+                                   : "not written to memory";
+   if (stored == wanted || (keeps && beside_store && !stored && !loaded))
+      return NULL;
+   return "samples missing, or not covered";
+}
+
+/* What is wrong with the way a finished epilog keeps all targets, if anything.
+ *
+ * A pixel that is covered, but that nothing is stored in, loses the tile's clear
+ * or load. Storing one sample keeps the pixel. It has to be one that is covered
+ * behind the last coverage update and depth/stencil write, or nothing is stored
+ * at the edge of a triangle. So the epilog reads the lowest covered sample of
+ * the cheapest target and stores it back, once and without control flow. */
+static const char *
+all_kept_fault(nir_shader *s, const struct kept_draw *d,
+               const struct agx_tilebuffer_layout *tib)
+{
+   nir_intrinsic_instr *load = NULL, *store = NULL;
+   unsigned updates = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_bindless_image_store:
+               return "written to memory";
+            case nir_intrinsic_sample_mask_agx:
+            case nir_intrinsic_store_zs_agx:
+               updates++;
+               break;
+            case nir_intrinsic_load_sample_mask:
+               instr->pass_flags = updates;
+               break;
+            case nir_intrinsic_load_local_pixel_agx:
+            case nir_intrinsic_store_local_pixel_agx: {
+               const bool first =
+                  intr->intrinsic == nir_intrinsic_load_local_pixel_agx;
+               if (first ? load || store : !load || store)
+                  return "more than one sample or target put back";
+               if (block->cf_node.parent != &impl->cf_node)
+                  return "a sample put back in control flow";
+               *(first ? &load : &store) = intr;
+               break;
+            }
+            default:
+               break;
+            }
+         }
+      }
+   }
+   if (!store)
+      return "nothing stored";
+   if (nir_intrinsic_target(load) != d->cheapest ||
+       nir_intrinsic_target(store) != d->cheapest ||
+       nir_intrinsic_base(load) != tib->_offset_B[d->cheapest] ||
+       nir_intrinsic_base(store) != tib->_offset_B[d->cheapest])
+      return "another target put back than the cheapest";
+
+   const struct origin o = trace_origin(store->src[0].ssa);
+   if (o.colours || o.targets != BITFIELD_BIT(d->cheapest))
+      return "a wrong value stored";
+
+   for (unsigned coverage = 0; coverage <= BITFIELD_MASK(d->samples);
+        ++coverage) {
+      const int lowest = coverage & -coverage;
+      if (masked_samples(nir_get_scalar(load->src[0].ssa, 0), coverage,
+                         updates) != lowest ||
+          masked_samples(nir_get_scalar(store->src[1].ssa, 0), coverage,
+                         updates) != lowest)
+         return "not the lowest covered sample";
+   }
+   return NULL;
+}
+
+/* Alpha to coverage takes the alpha of the shader's colour 0, also where the
+ * draw keeps target 0. Its coverage reaches the depth/stencil write and the
+ * colours: through the one coverage update, or on M5 beside a depth/stencil
+ * write through the masks of both. A sample that is only put back needs none. */
+static const char *
+coverage_fault(nir_shader *s, const struct kept_draw *d, bool keeps_all)
+{
+   const unsigned alpha = d->a2c && !(d->no_output & 1);
+   const bool in_masks = alpha && agx_chip_g17_m5(d->chip) && d->zs;
+   unsigned colours = 0;
+
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            const bool update =
+               intr->intrinsic == nir_intrinsic_sample_mask_agx;
+            if (update || intr->intrinsic == nir_intrinsic_store_zs_agx) {
+               for (unsigned i = 0; i < (update ? 2 : 1); ++i) {
+                  const struct origin o = trace_origin(intr->src[i].ssa);
+                  if (o.targets)
+                     return "coverage from the tile";
+                  colours |= o.colours;
+               }
+            } else if (in_masks && !keeps_all &&
+                       intr->intrinsic == nir_intrinsic_store_local_pixel_agx &&
+                       trace_origin(intr->src[1].ssa).colours != 1) {
+               return "a colour store without alpha to coverage";
+            }
+         }
+      }
+   }
+   return colours == alpha ? NULL : "coverage from the wrong colour";
+}
+
+/* Each sample's depth or stencil is written once, ahead of the tile accesses.
+ * M3, M4 and A18 Pro may write depth alone sample by sample, each ahead of its
+ * own sample's tile accesses (agx_nir_hoist_g17p_zs_writes()). Alpha to
+ * coverage and a late sample mask update the coverage once, if no depth or
+ * stencil write carries them. */
+static const char *
+zs_fault(nir_shader *s, const struct kept_draw *d, unsigned wanted, bool spills)
+{
+   const bool m5 = agx_chip_g17_m5(d->chip);
+   const bool in_turn = !m5 && d->zs == 1;
+   unsigned zs_samples = 0, updates = 0, tile_samples = 0;
+   bool zs_once = true, zs_first = true, updates_first = true;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_store_zs_agx: {
+               bool live = false;
+               const unsigned named =
+                  named_samples(nir_get_scalar(intr->src[0].ssa, 0), &live) &
+                  BITFIELD_MASK(d->samples);
+               zs_once &= named && !(named & zs_samples);
+               zs_samples |= named;
+               zs_first &= !(tile_samples & (in_turn ? named : ~0u));
+               break;
+            }
+            case nir_intrinsic_sample_mask_agx:
+               updates++;
+               updates_first &= !tile_samples;
+               break;
+            case nir_intrinsic_load_local_pixel_agx:
+            case nir_intrinsic_store_local_pixel_agx: {
+               const bool load =
+                  intr->intrinsic == nir_intrinsic_load_local_pixel_agx;
+               bool live = false;
+               tile_samples |=
+                  named_samples(nir_get_scalar(intr->src[load ? 0 : 1].ssa, 0),
+                                &live) &
+                  BITFIELD_MASK(d->samples);
+               break;
+            }
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   if (!zs_once || zs_samples != (d->zs ? wanted : 0))
+      return "depth/stencil of the wrong samples";
+   /* Image writes put control flow around the samples. */
+   if (spills)
+      return NULL;
+   if (!updates_first || !zs_first)
+      return "depth/stencil or coverage behind the tile";
+   /* The alpha of a colour that the shader does not write is not specified. */
+   if (d->a2c && (d->no_output & 1))
+      return NULL;
+   /* A second update would run the depth/stencil tests again. */
+   if (d->early)
+      return updates ? "a coverage update behind early tests" : NULL;
+   return updates == (d->zs ? d->a2c && !m5 : d->a2c || d->late != LATE_NONE)
+             ? NULL : "a wrong number of coverage updates";
+}
+
+/* Pixel classes keep the tile accesses of overlapping fragments in order. A
+ * target's place in the tile picks its pair: 48 for the second, 192 for the
+ * third and 12 for all others, each with a read half (8, 32, 128) and a write
+ * half. A fragment waits for a half once, and releases a pair once, after its
+ * last access to any target with that pair: from then on the fragment behind it
+ * may read the tile, also the samples that this one has yet to store.
+ *
+ * A class that is never released, or that two fragments wait for in a different
+ * order, can hang the GPU. So depth and coverage are waited for ahead of the
+ * colours, and the last of all is the one final release, which gives up every
+ * class that is still held. M6, which this test leaves out, repeats it.
+ *
+ * Lists the finished program's waits, releases, loads and stores in "ops". */
+static const char *
+class_fault(const struct kept_draw *d, const BITSET_WORD *partitions,
+            const struct agx_shader_part *part, char *ops, size_t size)
+{
+   static const struct {
+      const char *name;
+      enum agx3_mnemonic mnemonic;
+   } kinds[] = {
+      {"pixwait", AGX3_MN_pixwait},
+      {"pixrel", AGX3_MN_pixrel},
+      {"lldcol", AGX3_MN_lldcol},
+      {"lstcol", AGX3_MN_lstcol},
+   };
+   const bool agx3b = agx_chip_isa_encoding(d->chip) == AGX_ISA_ENCODING_AGX3B;
+   const uint8_t *code = (const uint8_t *)part->binary + part->info.main_offset;
+   unsigned held = 0, released = 0;
+   bool closed = false;
+   const char *fault = NULL;
+   size_t used = 0;
+   ops[0] = 0;
+
+   for (unsigned at = 0; at < part->info.main_size;) {
+      const char *name = NULL;
+      const unsigned left = part->info.main_size - at;
+      const signed length = agx3b ? agx3b_instr_length(code + at, left, &name)
+                                  : agx3c_instr_length(code + at, left, &name);
+      if (length <= 0)
+         return "an unknown instruction";
+
+      unsigned kind = 0;
+      while (kind < ARRAY_SIZE(kinds) &&
+             (!name ||
+              strncmp(name, kinds[kind].name, strlen(kinds[kind].name))))
+         kind++;
+      if (kind < ARRAY_SIZE(kinds)) {
+         uint64_t fields[AGX3_MAX_FIELDS] = {0};
+         if (agx3_decode(agx3b ? &agx3b_table : &agx3c_table, code + at, length,
+                         kinds[kind].mnemonic, fields) < 0)
+            return "a tile access that does not decode";
+
+         const bool access = kind >= 2;
+         const unsigned value = fields[access ? 57 : 14];
+         if (used < size)
+            used += snprintf(ops + used, size - used, "%s%c%u",
+                             used ? " " : "", "WRLS"[kind], value);
+         if (closed)
+            fault = "something behind the final release";
+         if (!access) {
+            /* 1 is the class of depth and coverage, 512 opens and closes the
+             * colours. */
+            const unsigned classes = value & 0xfd;
+            if (kind == 0) {
+               if (classes & 0xfc & (held | released))
+                  fault = "a pixel class waited for again";
+               if ((classes & 1) && ((held & ~released) & 0xfc))
+                  fault = "depth or coverage waited for behind a colour";
+               released &= ~(classes & 1);
+               held |= classes;
+            } else {
+               if (classes & ~held)
+                  fault = "a pixel class released that is not held";
+               released |= classes;
+               closed = value & 512;
+            }
+         } else {
+            unsigned place = 0;
+            for (unsigned i = 0; i < value; ++i)
+               place += BITSET_TEST(partitions, i) ? 1 : 0;
+            const unsigned pair = place < 3 ? place : 0;
+            const unsigned half = (kind == 2 ? 8 : 4) << (2 * pair);
+            if (released & half)
+               fault = "a tile access behind the release of its pixel class";
+            else if (!(held & half))
+               fault = "a tile access without its pixel class";
+         }
+      }
+      at += length;
+   }
+   if (!fault && !closed)
+      fault = "no final release";
+   return fault;
+}
+
+/* The faults found so far, by kind, chip and sample count. */
+static struct fault_count {
+   const char *fault;
+   enum agx_chip chip;
+   unsigned samples, count;
+} fault_counts[128];
+
+static unsigned
+count_fault(const char *fault, const struct kept_draw *d)
+{
+   unsigned i = 0;
+   while (i < ARRAY_SIZE(fault_counts) - 1 && fault_counts[i].fault &&
+          (fault_counts[i].fault != fault || fault_counts[i].chip != d->chip ||
+           fault_counts[i].samples != d->samples))
+      i++;
+   fault_counts[i].fault = fault;
+   fault_counts[i].chip = d->chip;
+   fault_counts[i].samples = d->samples;
+   return ++fault_counts[i].count;
+}
+
+/* An epilog, as built and as compiled. */
+struct kept_epilog {
+   struct agx_fs_epilog_result result;
+   struct blob nir;
+   struct agx_shader_part part;
+   /* The draw may not hide what is behind it. */
+   bool translucent;
+};
+
+static void
+free_kept_epilog(struct kept_epilog *epilog)
+{
+   blob_finish(&epilog->nir);
+   free(epilog->part.binary);
+}
+
+static bool
+same_epilog(const struct kept_epilog *a, const struct kept_epilog *b)
+{
+   return a->nir.size == b->nir.size &&
+          !memcmp(a->nir.data, b->nir.data, a->nir.size) &&
+          a->result.translucent_only_for_unwritten_rts ==
+             b->result.translucent_only_for_unwritten_rts &&
+          a->result.color_rts_written == b->result.color_rts_written;
+}
+
+/* Builds and checks the epilog of a draw. It is not compiled again if it is the
+ * same as "other". */
+static bool
+check_kept_draw(const struct kept_draw *d, const struct kept_epilog *other,
+                struct kept_epilog *epilog)
+{
+   const struct agx_fs_epilog_key key = kept_draw_key(d);
+   const struct agx_tilebuffer_layout tib =
+      agx_fs_epilog_tilebuffer_layout(&key);
+   const unsigned wanted = BITFIELD_MASK(d->samples) &
+                           (d->late == LATE_API ? LATE_API_MASK : 0xff);
+
+   /* The targets in the tile that the draw stores. With NO_OP a target that is
+    * put back is enough beside the ones that the logic op leaves alone. A target
+    * with its write off is put back also if the shader does not write it. */
+   uint8_t tile_stores = 0;
+   for (unsigned rt = 0; rt < ARRAY_SIZE(tib.logical_format); ++rt) {
+      if (tib.logical_format[rt] != PIPE_FORMAT_NONE && !tib.spilled[rt] &&
+          (d->no_op ? !no_op_keeps(d, rt) &&
+                         (d->use[rt] == WRITE_OFF ||
+                          !(d->no_output & BITFIELD_BIT(rt)))
+                    : !draw_keeps(d, rt)))
+         tile_stores |= BITFIELD_BIT(rt);
+   }
+
+   *epilog = (struct kept_epilog){{0}};
+   struct agx_shader_part *part = &epilog->part;
+   nir_shader *s = build_kept_epilog(d, &key, &epilog->result);
+   blob_init(&epilog->nir);
+   nir_serialize(&epilog->nir, s, true);
+   epilog->translucent = s->info.fs.uses_fbfetch_output;
+   if (!count_intrinsics(s, nir_intrinsic_store_local_pixel_agx))
+      tile_stores = 0;
+   const bool keeps_all = draw_keeps_all(d, &key);
+   const char *fault = keeps_all ? all_kept_fault(s, d, &tib) : NULL;
+   int target = -1;
+   for (unsigned rt = 0;
+        !keeps_all && !fault && rt < ARRAY_SIZE(tib.logical_format); ++rt) {
+      if (tib.logical_format[rt] == PIPE_FORMAT_NONE)
+         continue;
+      /* An epilog with targets in memory stores every one in the tile. */
+      fault = target_fault(s, d, &tib, rt, wanted,
+                           tile_stores && !key.native_spills);
+      target = fault ? (int)rt : -1;
+   }
+   /* Behind early tests nothing is left for the coverage to change: a draw
+    * that writes no colour may drop it. */
+   if (!fault && !d->early)
+      fault = coverage_fault(s, d, keeps_all);
+   if (!fault)
+      fault = zs_fault(s, d, wanted, key.native_spills);
+
+   char ops[1024] = "";
+   BITSET_DECLARE(partitions, AGX_G17P_MAX_BYTES_PER_SAMPLE);
+   if (!other || !same_epilog(epilog, other)) {
+      if (!compile_kept_epilog(d, &key, &tib, s, partitions, part))
+         fault = fault ? fault : "refused by the compiler";
+      else if (!fault)
+         fault = class_fault(d, partitions, part, ops, sizeof(ops));
+   }
+   ralloc_free(s);
+   if (!fault)
+      return true;
+
+   if (count_fault(fault, d) <= 2) {
+      print_kept_draw(d);
+      if (target >= 0)
+         fprintf(stderr, ": target %d", target);
+      fprintf(stderr, ": %s", fault);
+      if (!strcmp(fault, "refused by the compiler"))
+         fprintf(stderr, " (%s)", agx_last_compile_refusal());
+      fprintf(stderr, "%s%s\n", ops[0] ? ": " : "", ops);
+   }
+   return false;
+}
+
+struct kept_count {
+   unsigned wrong, total;
+   /* Draws that leave their kept targets alone. */
+   unsigned bare;
+   /* Epilogs that put one sample back for all targets. */
+   unsigned one;
+};
+
+/* Whether the draw stores a target in the tile, reads none, and has none in
+ * memory. It then leaves the targets that it keeps alone. */
+static bool
+draw_only_stores(const struct kept_draw *d)
+{
+   const struct agx_fs_epilog_key key = kept_draw_key(d);
+   bool stores = false;
+   /* Lowering a logic op reads the targets. */
+   if (d->no_op)
+      return false;
+   for (unsigned rt = 0; rt < ARRAY_SIZE(d->formats); ++rt) {
+      if (d->formats[rt] == PIPE_FORMAT_NONE)
+         continue;
+      if (d->use[rt] == BLENDED)
+         return false;
+      stores |= d->use[rt] == STORED;
+   }
+   return stores && !key.native_spills;
+}
+
+/* What is wrong with an epilog that should be the same as "bare", that of the
+ * shader without outputs for the kept targets, if anything. That one has no
+ * instruction for them. */
+static const char *
+bare_fault(const struct kept_draw *d, const struct kept_epilog *epilog,
+           const struct kept_epilog *bare)
+{
+   if (!epilog->translucent ||
+       epilog->result.translucent_only_for_unwritten_rts)
+      return "it may hide the colours behind it";
+   /* Alpha to coverage needs the shader's first colour. */
+   if (d->a2c && draw_keeps(d, 0))
+      return NULL;
+   const struct agx_shader_info *a = &epilog->part.info, *b = &bare->part.info;
+   return a->binary_size == b->binary_size && a->main_size == b->main_size &&
+                !memcmp(epilog->part.binary, bare->part.binary, a->binary_size)
+             ? NULL : "it does more than without the kept outputs";
+}
+
+/* Checks a draw with each way to keep the colours that it marks MASK_NONE. A
+ * colour with its write off has to give the very same epilog as one with a
+ * write mask of 0, if the shader writes it. */
+static void
+check_kept_draws(struct kept_draw d, struct kept_count *count)
+{
+   uint8_t kept = 0;
+   for (unsigned rt = 0; rt < ARRAY_SIZE(d.formats); ++rt)
+      kept |= d.use[rt] == MASK_NONE && d.formats[rt] != PIPE_FORMAT_NONE
+                 ? BITFIELD_BIT(rt) : 0;
+
+   struct kept_epilog ways[2][2];
+   for (unsigned output = 0; output < (kept ? 2 : 1); ++output) {
+      struct kept_epilog *epilogs = ways[output];
+      d.no_output = output ? 0 : kept;
+      for (unsigned off = 0; off < (kept ? 2 : 1); ++off) {
+         u_foreach_bit(rt, kept)
+            d.use[rt] = off ? WRITE_OFF : MASK_NONE;
+         const struct agx_fs_epilog_key key = kept_draw_key(&d);
+         count->one += draw_keeps_all(&d, &key);
+         count->wrong += !check_kept_draw(
+            &d, off && output ? &epilogs[0] : NULL, &epilogs[off]);
+         count->total++;
+      }
+      if (kept && output && !same_epilog(&epilogs[0], &epilogs[1])) {
+         print_kept_draw(&d);
+         fprintf(stderr, ": another epilog than with a write mask of 0\n");
+         count->wrong++;
+      }
+   }
+
+   if (kept && draw_only_stores(&d)) {
+      const char *fault = bare_fault(&d, &ways[1][0], &ways[0][0]);
+      if (fault) {
+         print_kept_draw(&d);
+         fprintf(stderr, ": %s\n", fault);
+         count->wrong++;
+      }
+      count->bare++;
+   }
+
+   for (unsigned output = 0; output < (kept ? 2 : 1); ++output) {
+      for (unsigned off = 0; off < (kept ? 2 : 1); ++off)
+         free_kept_epilog(&ways[output][off]);
+   }
+}
+
+/* A pass with the given targets on each chip and sample count, and each draw
+ * that "uses" lists: s stores a colour, b blends it, k keeps it. */
+struct kept_pass {
+   enum pipe_format formats[AGX_MAX_RENDER_TARGETS];
+   const char *uses[20];
+   bool narrow_tile;
+   bool no_op;
+   unsigned cheapest;
+};
+
+static void
+check_kept_pass(const struct kept_pass *pass, enum agx_chip chip,
+                unsigned samples, struct kept_count *count)
+{
+   /* The epilogs of M4 and A18 Pro go the way of M3's: a third of them. */
+   const unsigned step = chip == AGX_CHIP_G16G || chip == AGX_CHIP_G17P ? 3 : 1;
+   for (unsigned u = chip == AGX_CHIP_G17P ? step / 2 : 0;
+        u < ARRAY_SIZE(pass->uses) && pass->uses[u]; u += step) {
+      const unsigned targets = strlen(pass->uses[u]);
+      /* Alpha to coverage, depth/stencil write and late mask: all of them
+       * together with one or two targets, and some with more. */
+      for (unsigned side = 0; side < 2 * 4 * 3; ++side) {
+         const bool a2c = side & 1;
+         const unsigned zs = (side >> 1) & 3;
+         const enum late_mask late = side >> 3;
+         const bool some = (zs == 0 && late != LATE_SHADER) ||
+                           (zs == 1 && late == LATE_SHADER && !a2c) ||
+                           (zs == 3 && late == LATE_NONE && a2c);
+         if (!some && (targets > 2 || pass->narrow_tile))
+            continue;
+         /* These epilogs are long, and the API mask only leaves samples out. */
+         if (pass->narrow_tile && late == LATE_API)
+            continue;
+
+         struct kept_draw d = {
+            .chip = chip,
+            .samples = samples,
+            .a2c = a2c,
+            .no_op = pass->no_op,
+            .narrow_tile = pass->narrow_tile,
+            .cheapest = pass->cheapest,
+            .zs = zs,
+            .late = late,
+         };
+         memcpy(d.formats, pass->formats, sizeof(d.formats));
+         for (unsigned rt = 0; rt < targets; ++rt)
+            d.use[rt] = pass->uses[u][rt] == 's'   ? STORED
+                        : pass->uses[u][rt] == 'b' ? BLENDED
+                                                   : MASK_NONE;
+         check_kept_draws(d, count);
+      }
+   }
+}
+
+/* Whether two draws get the same epilog, as built. */
+static bool
+same_built(const struct kept_draw *a, const struct kept_draw *b)
+{
+   const struct kept_draw *const draws[] = {a, b};
+   struct kept_epilog epilogs[2] = {{{0}}};
+   for (unsigned i = 0; i < 2; ++i) {
+      const struct agx_fs_epilog_key key = kept_draw_key(draws[i]);
+      nir_shader *s = build_kept_epilog(draws[i], &key, &epilogs[i].result);
+      blob_init(&epilogs[i].nir);
+      nir_serialize(&epilogs[i].nir, s, true);
+      ralloc_free(s);
+   }
+   const bool same = same_epilog(&epilogs[0], &epilogs[1]);
+   for (unsigned i = 0; i < 2; ++i)
+      free_kept_epilog(&epilogs[i]);
+   return same;
+}
+
+/* With targets in memory, a target that a draw leaves alone costs nothing but
+ * its loads and stores, whatever the draw's other state:
+ *
+ * - The logic op NO_OP gives the epilog of empty write masks.
+ * - Blending has no effect on a target without an output.
+ * - Neither has alpha to coverage on the draw, if that is target 0. */
+static bool
+test_kept_beside_memory(void)
+{
+   static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
+                                         AGX_CHIP_G17P, AGX_CHIP_G17S};
+   static const struct kept_pass passes[] = {
+      {{PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R16G16B16A16_FLOAT,
+        PIPE_FORMAT_R11G11B10_FLOAT},
+       {"sss", "kss", "ssk", "ksb", "kbs", "bsk", "kbb", "kks"}, true},
+      {{PIPE_FORMAT_R16G16_FLOAT, PIPE_FORMAT_R8G8B8A8_UNORM,
+        PIPE_FORMAT_R8G8B8A8_UNORM},
+       {"sss", "kss", "sks", "ssk", "kbs", "bks", "bkk"}, true},
+   };
+   static const struct kept_pass passes_m5[] = {
+      {{PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R10G10B10A2_UNORM,
+        PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT,
+        PIPE_FORMAT_R32G32B32A32_FLOAT},
+       {"sssss", "kssss", "sksss", "kbsss", "bksks"}},
+      {{PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R10G10B10A2_UNORM,
+        PIPE_FORMAT_R32G32B32A32_FLOAT},
+       {"sss", "kss", "sks", "kbs", "bks"}},
+   };
+
+   unsigned total = 0, wrong = 0;
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const bool m5 = agx_chip_g17_m5(chips[c]);
+      for (unsigned i = 0; i < ARRAY_SIZE(passes); ++i) {
+         const struct kept_pass *pass = m5 ? &passes_m5[i] : &passes[i];
+         for (unsigned samples = m5 ? 4 << i : 2; samples <= (m5 ? 4 << i : 4);
+              samples *= 2) {
+            for (unsigned side = 0; side < ARRAY_SIZE(pass->uses) * 4 * 3;
+                 ++side) {
+               const char *uses = pass->uses[side / 12];
+               if (!uses)
+                  break;
+               struct kept_draw d = {
+                  .chip = chips[c],
+                  .samples = samples,
+                  .narrow_tile = pass->narrow_tile,
+                  .zs = side & 3,
+                  .late = (side >> 2) % 3,
+               };
+               memcpy(d.formats, pass->formats, sizeof(d.formats));
+               for (unsigned rt = 0; uses[rt]; ++rt) {
+                  d.use[rt] = uses[rt] == 's' ? STORED
+                              : uses[rt] == 'b' ? BLENDED : MASK_NONE;
+                  if (uses[rt] == 'k')
+                     d.no_output |= BITFIELD_BIT(rt);
+               }
+
+               struct kept_draw masked = d, no_op = d;
+               no_op.no_op = true;
+               for (unsigned rt = 0; uses[rt]; ++rt) {
+                  if (no_op_keeps(&no_op, rt))
+                     masked.use[rt] = MASK_NONE;
+                  else if (d.use[rt] == BLENDED)
+                     masked.use[rt] = STORED;
+               }
+               total++;
+               if (!same_built(&no_op, &masked) && wrong++ < 10) {
+                  print_kept_draw(&no_op);
+                  fprintf(stderr, ": not the epilog of empty write masks\n");
+               }
+               if (!d.no_output)
+                  continue;
+
+               struct kept_draw blended = d;
+               blended.blend_kept = true;
+               total++;
+               if (!same_built(&blended, &d) && wrong++ < 10) {
+                  print_kept_draw(&d);
+                  fprintf(stderr, ": another epilog if blending is left on\n");
+               }
+               struct kept_draw a2c = d;
+               a2c.a2c = true;
+               total += d.no_output & 1;
+               if ((d.no_output & 1) && !same_built(&a2c, &d) && wrong++ < 10) {
+                  print_kept_draw(&a2c);
+                  fprintf(stderr, ": another epilog than without it\n");
+               }
+            }
+         }
+      }
+   }
+   printf("kept beside memory: %u pairs of epilogs that should be the same "
+          "(%u not)\n", total, wrong);
+   return !wrong;
+}
+
+/* A covered draw that leaves a multisampled colour alone keeps every sample of
+ * it, whatever it does with the other targets, its coverage and its depth or
+ * stencil. */
+static bool
+test_kept_samples(void)
+{
+   static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
+                                         AGX_CHIP_G17P, AGX_CHIP_G17S};
+   static const struct kept_pass one_or_two[] = {
+      {{PIPE_FORMAT_R8G8B8A8_UNORM}, {"k", "b"}},
+      {{PIPE_FORMAT_R16G16B16A16_FLOAT}, {"k", "b"}},
+      {{PIPE_FORMAT_R8G8B8A8_SRGB, PIPE_FORMAT_R16G16_FLOAT},
+       {"kk", "sk", "bk", "bb"}, .cheapest = 1},
+      {{PIPE_FORMAT_R11G11B10_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT},
+       {"kk", "ks", "sk", "kb", "bk", "bb"}},
+   };
+   static const struct kept_pass more[] = {
+      {{PIPE_FORMAT_R11G11B10_FLOAT, PIPE_FORMAT_R8G8B8A8_SRGB,
+        PIPE_FORMAT_R16G16B16A16_FLOAT},
+       {"kkk", "skk", "ksk", "kks", "kss", "sks", "ssk", "bkk", "kbk", "kkb",
+        "kbb", "bkb", "bbk", "skb", "sbk", "bsk", "bks", "ksb", "kbs"}},
+      {{PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT,
+        PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT},
+       {"kkkk", "skkk", "kkks", "sksk", "ksss", "kkkb", "kbbb", "skbk"}},
+      {{PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+        PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+        PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+        PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM},
+       {"skkkkkkk", "kkkkkkks", "ssksssss", "kkkbkkkk", "bkbkbkbk",
+        "skbkskbk"}},
+   };
+   /* M3, M4 and A18 Pro keep eight bytes of each sample in the tile. */
+   static const struct kept_pass memory[] = {
+      {{PIPE_FORMAT_R16G16B16A16_FLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT},
+       {"kk", "ks", "sk", "kb", "bk"}, true},
+      {{PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R16G16B16A16_FLOAT,
+        PIPE_FORMAT_R11G11B10_FLOAT},
+       {"kkk", "skk", "ksk", "kks", "kss", "sks", "ssk", "bkk", "kbk", "kkb",
+        "kbb", "bkb", "bbk", "skb", "sbk", "bsk", "bks", "ksb", "kbs"}, true},
+   };
+   /* M5 has 64 bytes for each of four samples, and 32 for each of eight. */
+   static const struct kept_pass memory_m5[] = {
+      {{PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT,
+        PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT,
+        PIPE_FORMAT_R32G32B32A32_FLOAT},
+       {"kkkkk", "skkkk", "kkkks", "bkkkb", "kssss", "kbkbk"}},
+      {{PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT,
+        PIPE_FORMAT_R32G32B32A32_FLOAT},
+       {"kkk", "skk", "kks", "kss", "sks", "ssk", "bkk", "kkb", "kbb", "skb",
+        "bks"}},
+   };
+   /* The logic op NO_OP keeps the UNORM targets, also one in memory. */
+   static const struct kept_pass no_op = {
+      {PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R16G16B16A16_FLOAT,
+       PIPE_FORMAT_R10G10B10A2_UNORM},
+      {"sss", "sks", "kss", "ssk", "skk"}, .no_op = true, .cheapest = 1};
+   static const struct kept_pass no_op_memory[] = {
+      {{PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R16G16B16A16_FLOAT,
+        PIPE_FORMAT_R11G11B10_FLOAT},
+       {"sss", "ssk", "sks", "kss", "kks", "skk"}, true, true},
+      {{PIPE_FORMAT_R16G16_FLOAT, PIPE_FORMAT_R8G8B8A8_UNORM,
+        PIPE_FORMAT_R8G8B8A8_UNORM},
+       {"sss", "ssk", "kss", "sks", "kks"}, true, true},
+   };
+   static const struct kept_pass no_op_memory_m5[] = {
+      {{PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R10G10B10A2_UNORM,
+        PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R32G32B32A32_FLOAT,
+        PIPE_FORMAT_R32G32B32A32_FLOAT},
+       {"sssss", "ksssk", "sskks", "sksss"}, .no_op = true},
+      {{PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R10G10B10A2_UNORM,
+        PIPE_FORMAT_R32G32B32A32_FLOAT},
+       {"sss", "kss", "sks", "ssk"}, .no_op = true},
+   };
+
+   struct kept_count few = {0}, many = {0}, spilled = {0};
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const bool m5 = agx_chip_g17_m5(chips[c]);
+      for (unsigned samples = 2; samples <= (m5 ? 8 : 4); samples *= 2) {
+         for (unsigned i = 0; i < ARRAY_SIZE(one_or_two); ++i)
+            check_kept_pass(&one_or_two[i], chips[c], samples, &few);
+         for (unsigned i = 0; i < ARRAY_SIZE(more); ++i) {
+            check_kept_pass(&more[i], chips[c], samples, &many);
+         }
+         check_kept_pass(&no_op, chips[c], samples, &many);
+         for (unsigned i = 0; !m5 && i < ARRAY_SIZE(memory); ++i)
+            check_kept_pass(&memory[i], chips[c], samples, &spilled);
+         for (unsigned i = 0; !m5 && i < ARRAY_SIZE(no_op_memory); ++i)
+            check_kept_pass(&no_op_memory[i], chips[c], samples, &spilled);
+      }
+      if (m5) {
+         check_kept_pass(&memory_m5[0], chips[c], 4, &spilled);
+         check_kept_pass(&memory_m5[1], chips[c], 8, &spilled);
+         check_kept_pass(&no_op_memory_m5[0], chips[c], 4, &spilled);
+         check_kept_pass(&no_op_memory_m5[1], chips[c], 8, &spilled);
+      }
+   }
+   for (unsigned i = 0;
+        i < ARRAY_SIZE(fault_counts) && fault_counts[i].fault; ++i)
+      fprintf(stderr, "%s %ux: %u times %s\n",
+              agx_chip_name(fault_counts[i].chip), fault_counts[i].samples,
+              fault_counts[i].count, fault_counts[i].fault);
+   printf("kept samples: %u epilogs of one or two targets (%u wrong), %u of "
+          "three to eight (%u wrong), %u with targets in memory (%u wrong); "
+          "%u draws leave their kept targets alone, and %u epilogs put one "
+          "sample back for all targets\n",
+          few.total, few.wrong, many.total, many.wrong, spilled.total,
+          spilled.wrong, few.bare + many.bare + spilled.bare,
+          few.one + many.one + spilled.one);
+   return !few.wrong && !many.wrong && !spilled.wrong;
+}
+
+/* Draws that write no colour, as a depth prepass with alpha testing. */
+static bool
+test_all_kept(void)
+{
+   static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
+                                         AGX_CHIP_G17P, AGX_CHIP_G17S};
+   static const struct {
+      enum pipe_format formats[AGX_MAX_RENDER_TARGETS];
+      unsigned cheapest;
+   } passes[] = {
+      {{PIPE_FORMAT_R8G8B8A8_UNORM}, 0},
+      {{PIPE_FORMAT_R32G32B32A32_FLOAT, PIPE_FORMAT_R8G8B8A8_UNORM}, 1},
+      {{PIPE_FORMAT_R32G32B32A32_UINT, PIPE_FORMAT_R16G16B16A16_FLOAT,
+        PIPE_FORMAT_R32_UINT}, 2},
+      {{PIPE_FORMAT_R16G16B16A16_UNORM, PIPE_FORMAT_R10G10B10A2_UNORM,
+        PIPE_FORMAT_R8G8_SNORM, PIPE_FORMAT_R8_UINT}, 3},
+   };
+
+   unsigned total = 0, wrong = 0;
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const unsigned most = agx_chip_g17_m5(chips[c]) ? 8 : 4;
+      for (unsigned samples = 2; samples <= most; samples *= 2) {
+         for (unsigned side = 0; side < ARRAY_SIZE(passes) * 2 * 2 * 3;
+              ++side) {
+            struct kept_draw d = {
+               .chip = chips[c],
+               .samples = samples,
+               .cheapest = passes[side / 12].cheapest,
+               .a2c = side & 1,
+               .early = side & 2,
+               .late = (side >> 2) % 3,
+            };
+            memcpy(d.formats, passes[side / 12].formats, sizeof(d.formats));
+            for (unsigned rt = 0; rt < ARRAY_SIZE(d.use); ++rt)
+               d.use[rt] = MASK_NONE;
+
+            struct kept_epilog epilog;
+            total++;
+            wrong += !check_kept_draw(&d, NULL, &epilog);
+            free_kept_epilog(&epilog);
+
+            /* Blending and the logic op NO_OP change nothing. */
+            struct kept_draw blended = d, no_op = d;
+            blended.blend_kept = true;
+            no_op.no_op = true;
+            total += 2;
+            if (!same_built(&blended, &d) || !same_built(&no_op, &d)) {
+               print_kept_draw(&d);
+               fprintf(stderr, ": another epilog with blending or NO_OP\n");
+               wrong++;
+            }
+         }
+      }
+   }
+   printf("all targets kept: %u epilogs (%u wrong)\n", total, wrong);
+   return !wrong;
+}
+
+/* A shader that runs for each sample exports the colours of all of them, and
+ * its epilog stores every target sample by sample, also one that it does not
+ * blend. The pixel classes of a draw that leaves targets alone follow the same
+ * rule there. A draw that keeps all targets puts one back, each sample its
+ * own. */
+static bool
+test_sample_shaded_classes(void)
+{
+   static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
+                                         AGX_CHIP_G17P, AGX_CHIP_G17S};
+   unsigned total = 0, wrong = 0;
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const unsigned most = agx_chip_g17_m5(chips[c]) ? 8 : 4;
+      for (unsigned samples = 2; samples <= most; samples *= 2) {
+         /* Each target is stored, blended or left alone. */
+         for (unsigned mix = 0; mix < 3 * 3 * 3; ++mix) {
+            struct kept_draw d = {
+               .chip = chips[c],
+               .samples = samples,
+               .formats = {PIPE_FORMAT_R8G8B8A8_UNORM,
+                           PIPE_FORMAT_R16G16_FLOAT,
+                           PIPE_FORMAT_R11G11B10_FLOAT},
+            };
+            unsigned left = mix;
+            for (unsigned rt = 0; rt < 3; ++rt, left /= 3) {
+               d.use[rt] = left % 3 == 0   ? MASK_NONE
+                           : left % 3 == 1 ? STORED
+                                           : BLENDED;
+               d.no_output |= left % 3 ? 0 : BITFIELD_BIT(rt);
+            }
+
+            struct agx_fs_epilog_key key = kept_draw_key(&d);
+            key.link.sample_shading = true;
+            key.link.size_32 = 0;
+            const struct agx_tilebuffer_layout tib =
+               agx_fs_epilog_tilebuffer_layout(&key);
+            struct agx_fs_epilog_result result;
+            struct agx_shader_part part = {0};
+            BITSET_DECLARE(partitions, AGX_G17P_MAX_BYTES_PER_SAMPLE);
+            char ops[1024] = "";
+            nir_shader *s = build_kept_epilog(&d, &key, &result);
+            const bool each_once =
+               count_intrinsics(s, nir_intrinsic_load_local_pixel_agx) ==
+                  samples &&
+               count_intrinsics(s, nir_intrinsic_store_local_pixel_agx) ==
+                  samples;
+            const char *fault =
+               !compile_kept_epilog(&d, &key, &tib, s, partitions, &part)
+                  ? agx_last_compile_refusal()
+               : !mix && !each_once
+                  ? "not one target put back, each sample once"
+                  : class_fault(&d, partitions, &part, ops, sizeof(ops));
+            ralloc_free(s);
+            free(part.binary);
+            total++;
+            if (fault && wrong++ < 20) {
+               print_kept_draw(&d);
+               fprintf(stderr, ", sample shading: %s: %s\n", fault, ops);
+            }
+         }
+      }
+   }
+   printf("sample shading: %u epilogs of three targets (%u wrong)\n", total,
+          wrong);
+   return !wrong;
+}
+
 int
 main(void)
 {
-   if (!test_agx3_16bit_tilebuffer_lowering())
+   if (!test_agx3_16bit_tilebuffer_lowering() || !test_kept_beside_memory() ||
+       !test_kept_samples() || !test_all_kept() ||
+       !test_sample_shaded_classes())
       return 1;
 
    if (!test_r11g11b10_mrt_layout())
@@ -1257,6 +2680,9 @@ main(void)
       return 1;
 
    if (!test_g18g_rgb565_msaa_epilogs())
+      return 1;
+
+   if (!test_g18g_kept_targets())
       return 1;
 
    if (!test_g18g_mrt_epilog_tile_budget())

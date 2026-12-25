@@ -17,6 +17,7 @@
 #include "aurora/lib/agx_device.h"
 #include "aurora/lib/agx_nir_lower_vbo.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
+#include "util/bitscan.h"
 #include "util/disk_cache.h"
 #include "util/hex.h"
 #include "util/mesa-blake3.h"
@@ -32,6 +33,7 @@
 #include "hk_memory_budget.h"
 #include "hk_sampler.h"
 #include "hk_entrypoints.h"
+#include "hk_generated_commands_core.h"
 #include "hk_image.h"
 #include "hk_instance.h"
 #include "hk_agx3_as_format.h"
@@ -124,7 +126,7 @@ hk_cache_identity(const uint8_t compiler_id[32], const struct agx_device *dev,
    blake3_hasher blake3_ctx;
    _mesa_blake3_init(&blake3_ctx);
 
-   static_assert(BLAKE3_KEY_LEN == 32);
+   STATIC_ASSERT(BLAKE3_KEY_LEN == 32);
    _mesa_blake3_update(&blake3_ctx, compiler_id, BLAKE3_KEY_LEN);
    hk_hash_device_generation_contract(&blake3_ctx, dev);
    _mesa_blake3_update(&blake3_ctx, &compiler_flags, sizeof(compiler_flags));
@@ -160,7 +162,7 @@ hk_cache_identity(const uint8_t compiler_id[32], const struct agx_device *dev,
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
 
-   static_assert(BLAKE3_KEY_LEN >= VK_UUID_SIZE);
+   STATIC_ASSERT(BLAKE3_KEY_LEN >= VK_UUID_SIZE);
    memcpy(uuid, blake3, VK_UUID_SIZE);
 
    /* The disk cache follows the same identity as pipelineCacheUUID: the
@@ -175,13 +177,6 @@ hk_get_device_extensions(const struct agx_device *dev,
                          const struct hk_instance *instance,
                          struct vk_device_extension_table *ext)
 {
-   /* Keep the upstream AGX2 extension profile until the newly added common
-    * implementations have been qualified there. Every chip on the native
-    * graphics path (G15, G16G, G17P) and M5 takes the extended profile.
-    */
-   const bool native_agx3 =
-      agx_chip_native_agx3(dev->chip) || agx_chip_g17_m5(dev->chip);
-
    /*
     * VK_KHR_ray_query and everything it depends on, through the software
     * traversal (hk_nir_lower_ray_queries.c) and the software BVH builder
@@ -333,11 +328,13 @@ hk_get_device_extensions(const struct agx_device *dev,
        * AGX2, native AGX3, M5 (G17G/G17S/G17C/G17D), and AGX3D (G18G). */
       .EXT_depth_clip_control = agx_chip_has_depth_clip_control(dev->chip),
       .EXT_depth_clip_enable = true,
-      /* Descriptor buffers use AGX_CAP_DESCRIPTOR_BUFFER (agx_chip_caps.h);
-       * G18G additionally requires DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH for
+      /* Every admitted chip (agx_chip_has_descriptor_buffer()); G18G
+       * additionally requires DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH for
        * spilling graphics shaders (agx_has_descriptor_buffer). */
       .EXT_descriptor_buffer = agx_has_descriptor_buffer(dev),
       .EXT_descriptor_indexing = true,
+      .EXT_device_generated_commands = true,
+      .EXT_discard_rectangles = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = false,
 #endif
@@ -429,9 +426,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_vertex_input_dynamic_state = true,
       /* Multi-plane 2-plane 4:4:4 formats (8/10/12/16-bit) and 2D array YCbCr
        * views reuse the existing multi-plane descriptor, is_array lowering,
-       * and 10/12-bit plane UNORM range restoration paths (native AGX3, M5,
-       * G18G, and hardware-verified G13G); other AGX2 parts stay off until
-       * qualified on their hardware. */
+       * and 10/12-bit plane UNORM range restoration paths. */
       .EXT_ycbcr_2plane_444_formats = agx_chip_has_ycbcr_2plane_444(dev->chip),
       .EXT_ycbcr_image_arrays = agx_chip_has_ycbcr_image_arrays(dev->chip),
       .EXT_zero_initialize_device_memory = true,
@@ -455,6 +450,9 @@ hk_get_device_features(
    struct vk_features *features)
 {
    const bool sparse = agx_chip_has_sparse_binding(dev->chip);
+
+   /* hk_depth_bounds_test_active() relies on stored depth being in [0, 1]. */
+   assert(!supported_extensions->EXT_depth_range_unrestricted);
 
    *features = (struct vk_features){
       /* Vulkan 1.0 */
@@ -486,7 +484,7 @@ hk_get_device_features(
       .depthClamp = true,
       .depthBiasClamp = true,
       .fillModeNonSolid = true,
-      .depthBounds = false,
+      .depthBounds = instance->drirc.misc.identity_depth_bounds,
       .wideLines = true,
       .largePoints = true,
       .alphaToOne = true,
@@ -503,10 +501,7 @@ hk_get_device_features(
       .shaderImageGatherExtended = true,
       .shaderStorageImageExtendedFormats = true,
       /* Multisampled storage images use the native multisampled texture for
-       * reads and a linear 2D buffer PBE with Gen9 tile-geometry sideband for
-       * writes on native AGX3 (G15/G16/G17P). AGX2 keeps its existing gate
-       * (vertex shader CTS timeout) and HAL300 chips (M5, G18G) stay off until
-       * qualified on their hardware. */
+       * reads and a linear 2D buffer PBE for writes. */
       .shaderStorageImageMultisample =
          agx_chip_has_storage_image_multisample(dev->chip),
       .shaderStorageImageReadWithoutFormat = true,
@@ -632,11 +627,10 @@ hk_get_device_features(
       .bufferDeviceAddressCaptureReplay = true,
 
       /* VK_KHR_acceleration_structure / VK_KHR_ray_query, gated with the
-       * extensions above.  Host-side builds stay off: they are unimplemented
-       * and a conformant application therefore never reaches them. */
+       * extensions above. */
       .accelerationStructure = supported_extensions->KHR_acceleration_structure,
-      /* Capture/replay exists for native GEN1 and M5 structures; host builds
-       * remain GEN1-only, and the software format (M1-M4) has neither. */
+      /* Capture/replay and host commands exist for native GEN1 and M5
+       * structures. The software format has neither. */
       .accelerationStructureCaptureReplay =
          (hk_gen1_as_enabled(dev) ||
           hk_agx3_as_format_for_chip(dev->chip) == HK_AGX3_AS_FORMAT_M5) &&
@@ -848,8 +842,13 @@ hk_get_device_features(
       /* Pixel ordering covers only the samples a fragment covers, so two
        * pixel-rate fragments splitting one MSAA pixel overlap
        * (fragment_shader_interlock.basic.*.pixel_*.4xaa.no_sample_shading).
+       * At one sample per pixel both interlocks are the same. vkd3d-proton
+       * needs both for rasterizer ordered views, and with them for feature
+       * level 12_1, so it is told of both.
        */
-      .fragmentShaderPixelInterlock = false,
+      .fragmentShaderPixelInterlock =
+         supported_extensions->EXT_fragment_shader_interlock &&
+         instance->drirc.misc.pixel_interlock_by_sample,
       .fragmentShaderShadingRateInterlock = false,
 
       /* VK_EXT_custom_border_color */
@@ -881,6 +880,10 @@ hk_get_device_features(
          supported_extensions->EXT_descriptor_buffer,
       .descriptorBufferPushDescriptors =
          supported_extensions->EXT_descriptor_buffer,
+
+      /* VK_EXT_device_generated_commands */
+      .deviceGeneratedCommands = true,
+      .dynamicGeneratedPipelineLayout = true,
 
       /* VK_EXT_dynamic_rendering_unused_attachments */
       .dynamicRenderingUnusedAttachments = true,
@@ -1036,9 +1039,6 @@ hk_get_device_features(
          agx_chip_has_shared_float64_atomics(dev->chip),
       .shaderImageFloat32Atomics = supported_extensions->EXT_shader_atomic_float,
       .shaderImageFloat32AtomicAdd = supported_extensions->EXT_shader_atomic_float,
-      /* Sparse R32_SFLOAT image atomics are qualified on native AGX3, M5,
-       * G13G (M1), and G18G (M6); other AGX2 parts stay off until verified on
-       * hardware. */
       .sparseImageFloat32Atomics =
          supported_extensions->EXT_shader_atomic_float && sparse &&
          agx_chip_has_sparse_image_float32_atomics(dev->chip),
@@ -1266,6 +1266,23 @@ hk_supported_shader_stages(const struct vk_features *features)
    return stages;
 }
 
+/* Stages of the shaders that generated commands can run: every draw and
+ * dispatch goes through the ordinary indirect paths. Both mesh stages come
+ * together, as a mesh draw token launches whichever of them are bound, and a
+ * device without task shaders has none to bind. */
+static VkShaderStageFlags
+hk_generated_commands_stages(const struct vk_features *features)
+{
+   VkShaderStageFlags stages =
+      hk_supported_shader_stages(features) &
+      (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT);
+
+   if (features->meshShader)
+      stages |= VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
+
+   return stages;
+}
+
 /* VK_EXT_image_view_min_lod is emulated, at the cost of every texture
  * operation of a shader that has the emulation. Native AGX3, M5, and G18G
  * keep it out of every shader until the process creates a view that needs it
@@ -1353,10 +1370,8 @@ hk_get_device_properties(const struct agx_device *dev,
    uint64_t os_page_size = 16384;
    os_get_page_size(&os_page_size);
 
-   const struct agx_device_key compiler_key = {
-      .chip = dev->chip,
-      .encoding = agx_chip_isa_encoding(dev->chip),
-   };
+   struct agx_device_key compiler_key = {0};
+   agx_device_key_set_target(&compiler_key, dev->chip);
 
    /* The hardware limit is 128. However, we need to set a lower limit to
     * account for duplicated system values: clip/cull and viewport targets.
@@ -1804,10 +1819,13 @@ hk_get_device_properties(const struct agx_device *dev,
       /* VK_EXT_custom_border_color */
       .maxCustomBorderColorSamplers = 1 << 20,
 
+      /* VK_EXT_discard_rectangles */
+      .maxDiscardRectangles = MESA_VK_MAX_DISCARD_RECTANGLES,
+
       /* VK_EXT_descriptor_buffer. A descriptor-buffer set is the same memory
        * a descriptor pool hands out, so every size is the binding stride of
-       * that type, and set offsets keep the 64-byte inline-uniform and
-       * 32-byte storage PBE record alignment pool sets have. Push descriptors
+       * that type, and set offsets keep every record as aligned as pool sets
+       * do (hk_descriptor_buffer_offset_alignment()). Push descriptors
        * keep their own command-buffer storage and do not require a bound push
        * descriptor buffer. Embedded samplers and samplers share the device
        * sampler heap.
@@ -1815,7 +1833,8 @@ hk_get_device_properties(const struct agx_device *dev,
       .combinedImageSamplerDescriptorSingleArray = true,
       .bufferlessPushDescriptors = true,
       .allowSamplerImageViewPostSubmitCreation = false,
-      .descriptorBufferOffsetAlignment = HK_MIN_UBO_ALIGNMENT,
+      .descriptorBufferOffsetAlignment =
+         hk_descriptor_buffer_offset_alignment(dev),
       .maxDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
       .maxResourceDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
       .maxSamplerDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
@@ -1869,6 +1888,23 @@ hk_get_device_properties(const struct agx_device *dev,
          dev->main_heap_size + dev->extra_heap_size,
       .descriptorBufferAddressSpaceSize =
          dev->main_heap_size + dev->extra_heap_size,
+
+      /* VK_EXT_device_generated_commands */
+      .maxIndirectPipelineCount = 4096,
+      .maxIndirectShaderObjectCount = 0,
+      .maxIndirectSequenceCount = HK_DGC_MAX_SEQUENCES,
+      .maxIndirectCommandsTokenCount = HK_DGC_MAX_TOKENS,
+      .maxIndirectCommandsTokenOffset = HK_DGC_MAX_TOKEN_OFFSET,
+      .maxIndirectCommandsIndirectStride = HK_DGC_MAX_STRIDE,
+      .supportedIndirectCommandsInputModes =
+         VK_INDIRECT_COMMANDS_INPUT_MODE_VULKAN_INDEX_BUFFER_EXT |
+         VK_INDIRECT_COMMANDS_INPUT_MODE_DXGI_INDEX_BUFFER_EXT,
+      .supportedIndirectCommandsShaderStages =
+         hk_generated_commands_stages(features),
+      .supportedIndirectCommandsShaderStagesPipelineBinding = 0,
+      .supportedIndirectCommandsShaderStagesShaderBinding = 0,
+      .deviceGeneratedCommandsTransformFeedback = false,
+      .deviceGeneratedCommandsMultiDrawIndirectCount = false,
 
       /* VK_EXT_extended_dynamic_state3 */
       .dynamicPrimitiveTopologyUnrestricted = true,
@@ -1985,9 +2021,8 @@ hk_get_device_properties(const struct agx_device *dev,
       .sampleLocationCoordinateRange[0] = 0.0f,
       .sampleLocationCoordinateRange[1] = 0.9375f,
       .sampleLocationSubPixelBits = 4,
-      /* Qualified on native AGX3, M5, G13G (AGX2), and G18G kernels
-       * advertising DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS; other AGX2 parts
-       * stay off until qualified on hardware. */
+      /* On G18G only with a kernel that advertises
+       * DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS. */
       .variableSampleLocations = hk_dev_has_variable_sample_locations(dev),
 
       /* VK_EXT_shader_object */
@@ -2058,7 +2093,7 @@ hk_get_device_properties(const struct agx_device *dev,
             instance->drirc.debug.force_vk_devicename : dev->name);
 
    /* VK_EXT_shader_module_identifier */
-   static_assert(sizeof(vk_shaderModuleIdentifierAlgorithmUUID) ==
+   STATIC_ASSERT(sizeof(vk_shaderModuleIdentifierAlgorithmUUID) ==
                  sizeof(properties->shaderModuleIdentifierAlgorithmUUID));
    memcpy(properties->shaderModuleIdentifierAlgorithmUUID,
           vk_shaderModuleIdentifierAlgorithmUUID,
@@ -2066,9 +2101,9 @@ hk_get_device_properties(const struct agx_device *dev,
 
    uint8_t dev_uuid[VK_UUID_SIZE];
    agx_get_device_uuid(dev, &dev_uuid);
-   static_assert(sizeof(dev_uuid) == VK_UUID_SIZE);
+   STATIC_ASSERT(sizeof(dev_uuid) == VK_UUID_SIZE);
    memcpy(properties->deviceUUID, &dev_uuid, VK_UUID_SIZE);
-   static_assert(sizeof(instance->driver_build_sha) >= VK_UUID_SIZE);
+   STATIC_ASSERT(sizeof(instance->driver_build_sha) >= VK_UUID_SIZE);
    memcpy(properties->driverUUID, instance->driver_build_sha, VK_UUID_SIZE);
 
    strncpy(properties->driverName, HK_DRIVER_NAME, VK_MAX_DRIVER_NAME_SIZE);
@@ -2112,7 +2147,7 @@ hk_get_device_properties(const struct agx_device *dev,
     * can always be CPU-mapped; identicalMemoryTypeRequirements only holds when
     * every advertised memory type is HOST_VISIBLE. */
    properties->identicalMemoryTypeRequirements =
-      !(dev->aurora_v2 != NULL ||
+      !(agx_has_gpu_cached_binds(dev) ||
         instance->drirc.misc.device_local_only_memory_type);
 
    hk_layout_identity(dev, properties->optimalTilingLayoutUUID);
@@ -2149,10 +2184,6 @@ hk_codegen_env_hash(void)
       /* Offline prelinking only requests additional normal link keys. */
       if (name_len == strlen("BRL_PRELINK") && !strncmp(*e, "BRL_PRELINK", name_len))
          continue;
-      /* Worker count changes scheduling only, including serial replay. */
-      if (name_len == strlen("HK_RT_COMPILE_THREADS") &&
-          !strncmp(*e, "HK_RT_COMPILE_THREADS", name_len))
-         continue;
       bool skip = false;
       for (unsigned i = 0; i < ARRAY_SIZE(runtime_only) && !skip; ++i) {
          const size_t l = strlen(runtime_only[i]);
@@ -2185,296 +2216,168 @@ hk_codegen_env_hash(void)
    return h;
 }
 
-/* Whether a program's shaders emulate custom border colours is decided at
- * the first sampler that needs it (hk_sampler.c), which lands at a different
- * point among the shaders compiled on worker threads each time the program
- * runs. Shaders compiled before it leave the emulation out and need an
- * emulating twin, built on the draw that binds them, and the shader cache key
- * carries the setting, so a run that met the sampler at another point missed
- * the cache. Remember in the disk cache that this program needed it, so its
- * next run emulates from the start. The emulation is a branch on the bound
- * sampler, correct with or without a custom border. */
-static bool
-hk_border_emulation_key(struct hk_physical_device *pdev, cache_key key)
-{
+/* Shaders leave some emulation out until the program creates an object that
+ * needs it: a custom border colour, a view with a minLod, a sparse buffer, a
+ * LOD bias, a texel buffer past 2^28 elements. Programs often do that after
+ * compiling pipelines, at another point among their worker threads each time
+ * they run. Shaders compiled before it need an emulating twin, built on the
+ * draw that binds them, and the shader cache key carries the setting, so a run
+ * that met the object at another point missed the cache. Remember that this
+ * program needed it, so that its next run emulates from the start. The
+ * emulation is correct without such an object, so a stale hint only costs
+ * speed.
+ *
+ * A hint describes the program, not the compiler. It is kept in
+ * hints_disk_cache, which outlives driver updates, under the program's name.
+ */
 #ifdef ENABLE_SHADER_CACHE
-   if (!pdev->vk.disk_cache)
-      return false;
-   /* v3: hints recorded before A4R4G4B4/A4B4G4R4 views stopped enabling RGBA4
-    * (and with it all border) emulation.
-    * Existing Gen10 hints recorded under v3 include ordinary opaque-black
-    * samplers before deferred RGBA4 border selection was enabled. */
-   static const char tag[] = "hk border emulation v3";
-   static const char gen10_tag[] = "hk border emulation gen10 deferred v1";
+static bool
+hk_hint_key(struct hk_physical_device *pdev, const char *hint, uint32_t bit,
+            cache_key key)
+{
+   /* Programs without a name would share their hints. They keep none. */
    const char *process = util_get_process_name();
+   if (!pdev->hints_disk_cache || !process || !process[0])
+      return false;
+
    struct mesa_blake3 ctx;
    blake3_hash hash;
    _mesa_blake3_init(&ctx);
-   if (agx_chip_gen10_deferred_border_sampler(pdev->dev.chip))
-      _mesa_blake3_update(&ctx, gen10_tag, sizeof(gen10_tag));
-   else
-      _mesa_blake3_update(&ctx, tag, sizeof(tag));
-   if (process)
-      _mesa_blake3_update(&ctx, process, strlen(process));
+   _mesa_blake3_update(&ctx, hint, strlen(hint) + 1);
+   _mesa_blake3_update(&ctx, &bit, sizeof(bit));
+   _mesa_blake3_update(&ctx, process, strlen(process));
    _mesa_blake3_final(&ctx, hash);
-   disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
+   disk_cache_compute_key(pdev->hints_disk_cache, hash, sizeof(hash), key);
    return true;
-#else
-   return false;
-#endif
 }
+#endif
 
-void
-hk_border_emulation_recall(struct hk_physical_device *pdev)
+/* Return the bits of mask that earlier runs of this program remembered. */
+static uint32_t
+hk_hint_recall(struct hk_physical_device *pdev, const char *hint, uint32_t mask)
 {
+   uint32_t seen = 0;
 #ifdef ENABLE_SHADER_CACHE
-   cache_key key;
-   size_t size;
-   if (!hk_border_emulation_key(pdev, key))
-      return;
-   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
-   if (seen)
-      p_atomic_set(&pdev->border_emulation, 1);
-   free(seen);
+   u_foreach_bit(bit, mask) {
+      cache_key key;
+      if (!hk_hint_key(pdev, hint, bit, key))
+         break;
+      void *entry = disk_cache_get(pdev->hints_disk_cache, key, NULL);
+      if (entry)
+         seen |= BITFIELD_BIT(bit);
+      free(entry);
+   }
 #endif
+   return seen;
 }
 
-void
-hk_border_emulation_remember(struct hk_physical_device *pdev)
+/* The disk cache never replaces an entry, so a stored mask could not gain bits
+ * later. Store an entry for each bit instead. */
+static void
+hk_hint_remember(struct hk_physical_device *pdev, const char *hint,
+                 uint32_t mask)
 {
 #ifdef ENABLE_SHADER_CACHE
    static const uint8_t seen = 1;
-   cache_key key;
-   if (hk_border_emulation_key(pdev, key))
-      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
+   u_foreach_bit(bit, mask) {
+      cache_key key;
+      if (!hk_hint_key(pdev, hint, bit, key))
+         break;
+      disk_cache_put(pdev->hints_disk_cache, key, &seen, sizeof(seen), NULL);
+   }
 #endif
 }
 
-static bool
-hk_min_lod_emulation_key(struct hk_physical_device *pdev, cache_key key)
-{
-#ifdef ENABLE_SHADER_CACHE
-   if (!pdev->vk.disk_cache)
-      return false;
-   static const char tag[] = "hk min_lod emulation v2";
-   const char *process = util_get_process_name();
-   struct mesa_blake3 ctx;
-   blake3_hash hash;
-   _mesa_blake3_init(&ctx);
-   _mesa_blake3_update(&ctx, tag, sizeof(tag));
-   if (process)
-      _mesa_blake3_update(&ctx, process, strlen(process));
-   _mesa_blake3_final(&ctx, hash);
-   disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
-   return true;
-#else
-   return false;
-#endif
-}
+/* Entries stay valid across driver builds. Rename a hint when the bits of its
+ * mask change meaning or when it used to be recorded too eagerly. */
+static const char hk_min_lod_hint[] = "min_lod";
+static const char hk_sparse_bda_hint[] = "sparse_bda";
+static const char hk_lod_bias_hint[] = "lod_bias";
+/* Was "long_texel", whose bit 0 stood for a long view of any type. */
+static const char hk_long_texel_hint[] = "long_texel_types";
 
 void
 hk_min_lod_emulation_recall(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   cache_key key;
-   size_t size;
-   if (!hk_min_lod_emulation_key(pdev, key))
-      return;
-   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
-   if (seen && size == sizeof(uint32_t)) {
-      uint32_t mask = 0;
-      memcpy(&mask, seen, sizeof(mask));
-      mask &= HK_MIN_LOD_ALL_MASK;
-      if (mask)
-         __atomic_fetch_or(&pdev->min_lod_emulation_mask, mask,
-                           __ATOMIC_RELEASE);
-   }
-   free(seen);
-#endif
+   const uint32_t mask =
+      hk_hint_recall(pdev, hk_min_lod_hint, HK_MIN_LOD_ALL_MASK);
+   if (mask)
+      __atomic_fetch_or(&pdev->min_lod_emulation_mask, mask, __ATOMIC_RELEASE);
 }
 
 void
 hk_min_lod_emulation_remember(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   cache_key key;
-   if (hk_min_lod_emulation_key(pdev, key)) {
-      const uint32_t mask =
-         hk_physical_device_min_lod_mask(pdev) & HK_MIN_LOD_ALL_MASK;
-      if (mask)
-         disk_cache_put(pdev->vk.disk_cache, key, &mask, sizeof(mask), NULL);
-   }
-#endif
-}
-
-/* Like the border emulation above: a program that creates its first
- * sparse-residency buffer after compiling pipelines needs guarded twins and
- * misses the cache next run unless the guards start on. */
-static bool
-hk_sparse_bda_residency_key(struct hk_physical_device *pdev, cache_key key)
-{
-#ifdef ENABLE_SHADER_CACHE
-   if (!pdev->vk.disk_cache)
-      return false;
-   static const char tag[] = "hk sparse bda residency";
-   const char *process = util_get_process_name();
-   struct mesa_blake3 ctx;
-   blake3_hash hash;
-   _mesa_blake3_init(&ctx);
-   _mesa_blake3_update(&ctx, tag, sizeof(tag));
-   if (process)
-      _mesa_blake3_update(&ctx, process, strlen(process));
-   _mesa_blake3_final(&ctx, hash);
-   disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
-   return true;
-#else
-   return false;
-#endif
+   hk_hint_remember(pdev, hk_min_lod_hint,
+                    hk_physical_device_min_lod_mask(pdev) & HK_MIN_LOD_ALL_MASK);
 }
 
 void
 hk_sparse_bda_residency_recall(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   cache_key key;
-   size_t size;
-   if (!hk_sparse_bda_residency_key(pdev, key))
-      return;
-   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
-   if (seen)
+   if (hk_hint_recall(pdev, hk_sparse_bda_hint, 1))
       p_atomic_set(&pdev->sparse_bda_residency, 1);
-   free(seen);
-#endif
 }
 
 void
 hk_sparse_bda_residency_remember(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   static const uint8_t seen = 1;
-   cache_key key;
-   if (hk_sparse_bda_residency_key(pdev, key))
-      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
-#endif
-}
-
-/* Like border emulation above: a Gen4-sampler program that creates its first
- * non-zero mipLodBias sampler after compiling pipelines switches to biased
- * twins and recalls the flag on the next run so pipelines compile biased
- * immediately. */
-static bool
-hk_lod_bias_emulation_key(struct hk_physical_device *pdev, cache_key key)
-{
-#ifdef ENABLE_SHADER_CACHE
-   if (!pdev->vk.disk_cache)
-      return false;
-   static const char tag[] = "hk lod bias emulation";
-   struct mesa_blake3 ctx;
-   blake3_hash hash;
-   _mesa_blake3_init(&ctx);
-   _mesa_blake3_update(&ctx, tag, sizeof(tag));
-   _mesa_blake3_final(&ctx, hash);
-   disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
-   return true;
-#else
-   return false;
-#endif
+   hk_hint_remember(pdev, hk_sparse_bda_hint, 1);
 }
 
 void
 hk_lod_bias_emulation_recall(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   cache_key key;
-   size_t size;
-   if (!hk_lod_bias_emulation_key(pdev, key))
-      return;
-   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
-   if (seen) {
-      uint32_t mask =
-         size >= sizeof(uint8_t) ? (*(const uint8_t *)seen & HK_LOD_BIAS_EMU_MASK)
-                                 : HK_LOD_BIAS_EMU_ALL;
-      if (!mask)
-         mask = HK_LOD_BIAS_EMU_ALL;
+   const uint32_t mask =
+      hk_hint_recall(pdev, hk_lod_bias_hint, HK_LOD_BIAS_EMU_MASK);
+   if (mask)
       __atomic_fetch_or(&pdev->lod_bias_emulation, mask, __ATOMIC_RELEASE);
-   }
-   free(seen);
-#endif
 }
 
 void
 hk_lod_bias_emulation_remember(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   const uint8_t seen =
-      (uint8_t)(p_atomic_read(&pdev->lod_bias_emulation) & HK_LOD_BIAS_EMU_MASK);
-   if (!seen)
-      return;
-   cache_key key;
-   if (hk_lod_bias_emulation_key(pdev, key))
-      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
-#endif
-}
-
-/* Like border emulation above: an AGX3 program that creates its first texel
- * buffer view past 2^28 elements after compiling pipelines switches to
- * long-texel twins and recalls the flag on the next run so pipelines compile
- * with long-texel support immediately. */
-static bool
-hk_long_texel_buffer_key(struct hk_physical_device *pdev, cache_key key)
-{
-#ifdef ENABLE_SHADER_CACHE
-   if (!pdev->vk.disk_cache)
-      return false;
-   static const char tag[] = "hk long texel buffer";
-   struct mesa_blake3 ctx;
-   blake3_hash hash;
-   _mesa_blake3_init(&ctx);
-   _mesa_blake3_update(&ctx, tag, sizeof(tag));
-   _mesa_blake3_final(&ctx, hash);
-   disk_cache_compute_key(pdev->vk.disk_cache, hash, sizeof(hash), key);
-   return true;
-#else
-   return false;
-#endif
+   hk_hint_remember(pdev, hk_lod_bias_hint,
+                    p_atomic_read(&pdev->lod_bias_emulation) &
+                       HK_LOD_BIAS_EMU_MASK);
 }
 
 void
 hk_long_texel_buffer_recall(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   cache_key key;
-   size_t size;
-   if (!hk_long_texel_buffer_key(pdev, key))
-      return;
-   void *seen = disk_cache_get(pdev->vk.disk_cache, key, &size);
-   if (seen)
-      p_atomic_set(&pdev->long_texel_buffer, 1);
-   free(seen);
-#endif
+   const uint32_t mask =
+      hk_hint_recall(pdev, hk_long_texel_hint, HK_LONG_TEXEL_MASK);
+   if (mask)
+      __atomic_fetch_or(&pdev->long_texel_buffer, mask, __ATOMIC_RELEASE);
 }
 
 void
 hk_long_texel_buffer_remember(struct hk_physical_device *pdev)
 {
-#ifdef ENABLE_SHADER_CACHE
-   static const uint8_t seen = 1;
-   cache_key key;
-   if (hk_long_texel_buffer_key(pdev, key))
-      disk_cache_put(pdev->vk.disk_cache, key, &seen, sizeof(seen), NULL);
-#endif
+   hk_hint_remember(pdev, hk_long_texel_hint,
+                    p_atomic_read(&pdev->long_texel_buffer) &
+                       HK_LONG_TEXEL_MASK);
 }
 
 static void
 hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
 {
    uint64_t disk_cache_id;
+   const uint64_t env_hash = hk_codegen_env_hash();
    hk_cache_identity(hk_compiler_id, &pdev->dev,
-                     hk_physical_device_compiler_flags(pdev),
-                     hk_codegen_env_hash(),
+                     hk_physical_device_compiler_flags(pdev), env_hash,
                      pdev->vk.properties.pipelineCacheUUID, &disk_cache_id);
    memcpy(pdev->vk.properties.shaderBinaryUUID,
           pdev->vk.properties.pipelineCacheUUID, VK_UUID_SIZE);
+
+   /* The application is known to create a biased sampler, but only after its
+    * pipelines. Compile them biased the first time. */
+   const struct hk_instance *instance = hk_physical_device_instance(pdev);
+   if (instance->drirc.performance.assume_border_emulation)
+      p_atomic_set(&pdev->border_emulation, 1);
+   if (instance->drirc.performance.assume_lod_bias)
+      __atomic_fetch_or(&pdev->lod_bias_emulation, HK_LOD_BIAS_EMU_ALL,
+                        __ATOMIC_RELEASE);
 
 #ifdef ENABLE_SHADER_CACHE
    char renderer[10];
@@ -2491,19 +2394,27 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
    char driver_id[2 * 20 + 1];
    mesa_bytes_to_hex(driver_id, hk_compiler_id, 20);
    /* A single game's compiled variants can exceed the 1 GiB default. */
+   const uint64_t max_size = UINT64_C(4) << 30;
    pdev->vk.disk_cache = disk_cache_create_with_default_size(
-      renderer, driver_id, disk_cache_id, UINT64_C(4) << 30);
+      renderer, driver_id, disk_cache_id, max_size);
    if (pdev->vk.disk_cache != NULL) {
-      hk_border_emulation_recall(pdev);
-      hk_min_lod_emulation_recall(pdev);
-      hk_sparse_bda_residency_recall(pdev);
-      hk_lod_bias_emulation_recall(pdev);
-      hk_long_texel_buffer_recall(pdev);
       pdev->vk.properties.pipelineBinaryInternalCache = true;
       pdev->vk.properties.pipelineBinaryInternalCacheControl = true;
       pdev->vk.properties.pipelineBinaryPrefersInternalCache = true;
       pdev->vk.properties.pipelineBinaryPrecompiledInternalCache = true;
    }
+
+   /* Nothing here may depend on the driver build, or an update would drop the
+    * hints. The environment can turn emulation off (BRL_PERFTEST=noborder), so
+    * it separates hints as it separates shaders. Both caches can share a
+    * directory and its size counter: with a smaller limit, storing a hint would
+    * evict shaders. */
+   pdev->hints_disk_cache = disk_cache_create_with_default_size(
+      renderer, "hk-hints-v1", env_hash, max_size);
+   hk_min_lod_emulation_recall(pdev);
+   hk_sparse_bda_residency_recall(pdev);
+   hk_lod_bias_emulation_recall(pdev);
+   hk_long_texel_buffer_recall(pdev);
 #endif
 }
 
@@ -2515,8 +2426,13 @@ hk_physical_device_free_disk_cache(struct hk_physical_device *pdev)
       disk_cache_destroy(pdev->vk.disk_cache);
       pdev->vk.disk_cache = NULL;
    }
+   if (pdev->hints_disk_cache) {
+      disk_cache_destroy(pdev->hints_disk_cache);
+      pdev->hints_disk_cache = NULL;
+   }
 #else
    assert(pdev->vk.disk_cache == NULL);
+   assert(pdev->hints_disk_cache == NULL);
 #endif
 }
 
@@ -2627,54 +2543,38 @@ hk_init_memory_types(struct hk_physical_device *pdev, uint32_t sysmem_heap_idx)
 {
    const struct hk_instance *instance = hk_physical_device_instance(pdev);
 
-   if (pdev->dev.aurora_v2 != NULL) {
-      /* On drm/aurora, expose pure DEVICE_LOCAL (non-HOST_VISIBLE) first so
-       * applications, DXVK, and vkd3d-proton selecting DEVICE_LOCAL without
-       * HOST_VISIBLE get GPU-cached private memory (PTE_ATTR_CACHED: full GPU
-       * L2 + SLC write-back), while HOST_VISIBLE requests select the coherent
-       * uncached WC/WB types below in strict-subset order. */
+   /* Vulkan requires a memory type to come before every type whose property
+    * flags are a strict superset of its own, and applications such as
+    * vkd3d-proton take the first type that has the flags they need. In this
+    * order a plain HOST_VISIBLE request is write-combined, and only a
+    * request that names HOST_CACHED gets CPU-cached memory.
+    *
+    * Where the kernel can map memory GPU-cached, pure DEVICE_LOCAL
+    * (non-HOST_VISIBLE) memory is GPU-cached private memory (full GPU L2 +
+    * SLC write-back), so it is always exposed there. Elsewhere only the
+    * applications that need such a type get one. */
+   if (agx_has_gpu_cached_binds(&pdev->dev) ||
+       instance->drirc.misc.device_local_only_memory_type) {
       pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
          .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
          .heapIndex = sysmem_heap_idx,
       };
-
-      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-         .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-         .heapIndex = sysmem_heap_idx,
-      };
-
-      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-         .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
-                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-         .heapIndex = sysmem_heap_idx,
-      };
-   } else {
-      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-         .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                          VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
-                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-         .heapIndex = sysmem_heap_idx,
-      };
-
-      pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-         .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-                          VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-         .heapIndex = sysmem_heap_idx,
-      };
-
-      if (instance->drirc.misc.device_local_only_memory_type) {
-         pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
-            .propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-            .heapIndex = sysmem_heap_idx,
-         };
-      }
    }
+
+   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+      .heapIndex = sysmem_heap_idx,
+   };
+
+   pdev->mem_types[pdev->mem_type_count++] = (VkMemoryType){
+      .propertyFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                       VK_MEMORY_PROPERTY_HOST_CACHED_BIT |
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+      .heapIndex = sysmem_heap_idx,
+   };
 
    assert(pdev->mem_type_count <= ARRAY_SIZE(pdev->mem_types));
 }
