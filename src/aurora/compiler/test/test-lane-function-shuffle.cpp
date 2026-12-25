@@ -245,7 +245,7 @@ compile_across_all_isas(nir_shader *(*build)(void))
 
 } // namespace
 
-TEST(LaneFunctionShuffle, ClusteredReduce2_8_16AcrossAllTargets)
+TEST(LaneFunctionShuffle, ClusteredReduce2AndQuadFloatMinMaxAcrossAllTargets)
 {
    for (enum sg_target t : {SG_AGX2, SG_G17P, SG_M5, SG_G18G}) {
       SCOPED_TRACE(t);
@@ -271,75 +271,49 @@ TEST(LaneFunctionShuffle, ClusteredReduce2_8_16AcrossAllTargets)
          }
       }
 
-      /* cluster_size == 8 and 16: 1 native quad_reduce + 1 or 2 read_invocations,
-       * zero branches, across both 16-bit and 32-bit. */
-      for (unsigned cluster : {8u, 16u}) {
-         for (unsigned bits : {16u, 32u}) {
-            for (nir_op op : {nir_op_iadd, nir_op_fadd, nir_op_imax}) {
-               nir_builder b = nir_builder_init_simple_shader(
-                  MESA_SHADER_COMPUTE, &agx_nir_options, "cluster8_16");
-               nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
-               nir_def *x = nir_load_global(&b, 1, bits, addr);
-               nir_def *r =
-                  nir_reduce(&b, x, .reduction_op = op, .cluster_size = cluster);
-               nir_store_global(&b, r, addr);
-
-               lower_for_sg_target(b.shader, t);
-               EXPECT_EQ(count_reduce_cluster(b.shader, 4), 1u);
-               EXPECT_EQ(count_reduce_cluster(b.shader, cluster), 0u);
-               EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation),
-                         cluster == 8u ? 1u : 2u);
-               EXPECT_EQ(count_ifs_in_list(
-                            &nir_shader_get_entrypoint(b.shader)->body),
-                         0u);
-               ralloc_free(b.shader);
-            }
-         }
-      }
-
-      /* cluster_size == 8 float min/max respects target capability and
-       * DenormPreserve(32) constraints. */
+      /* cluster_size == 4 float min/max respects target capability and
+       * DenormPreserve(32) constraints (native qRedfmin/qRedfmax on G17P/M5/G18G). */
       for (bool preserve32 : {false, true}) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_COMPUTE, &agx_nir_options, "cluster8_fmin");
+            MESA_SHADER_COMPUTE, &agx_nir_options, "cluster4_fmin");
          if (preserve32)
             b.shader->info.float_controls_execution_mode =
                FLOAT_CONTROLS_DENORM_PRESERVE_FP32;
          nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
          nir_def *x = nir_load_global(&b, 1, 32, addr);
          nir_def *r =
-            nir_reduce(&b, x, .reduction_op = nir_op_fmin, .cluster_size = 8);
+            nir_reduce(&b, x, .reduction_op = nir_op_fmin, .cluster_size = 4);
          nir_store_global(&b, r, addr);
 
          lower_for_sg_target(b.shader, t);
          const bool expect_native_qred = (t != SG_AGX2) && !preserve32;
          EXPECT_EQ(count_reduce_cluster(b.shader, 4),
                    expect_native_qred ? 1u : 0u);
-         EXPECT_EQ(count_reduce_cluster(b.shader, 8), 0u);
          ralloc_free(b.shader);
       }
 
-      /* cluster_size == 8 FP32 fadd lowers away native quad_reduce under
-       * DenormPreserve(32) on pre-G18G, keeps it on G18G. */
-      {
+      /* cluster_size == 8/16 must remain divergent across clusters under
+       * nir_divergence_analysis (never emit a bare non-subgroup-uniform
+       * nir_read_invocation that falsely marks cluster values uniform). */
+      for (unsigned cluster : {8u, 16u}) {
          nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_COMPUTE, &agx_nir_options, "cluster8_fadd_preserve");
-         b.shader->info.float_controls_execution_mode =
-            FLOAT_CONTROLS_DENORM_PRESERVE_FP32;
+            MESA_SHADER_COMPUTE, &agx_nir_options, "cluster8_16_safe");
          nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
-         nir_def *x = nir_load_global(&b, 1, 32, addr);
+         nir_def *l = nir_load_subgroup_invocation(&b);
+         nir_def *x = nir_iadd(&b, nir_load_global(&b, 1, 32, addr), l);
          nir_def *r =
-            nir_reduce(&b, x, .reduction_op = nir_op_fadd, .cluster_size = 8);
-         nir_store_global(&b, r, addr);
+            nir_reduce(&b, x, .reduction_op = nir_op_iadd, .cluster_size = cluster);
+         nir_intrinsic_instr *store = nir_store_global(&b, r, addr);
 
          lower_for_sg_target(b.shader, t);
-         EXPECT_EQ(count_reduce_cluster(b.shader, 4),
-                   t == SG_G18G ? 1u : 0u);
+         EXPECT_EQ(count_reduce_cluster(b.shader, cluster), 0u);
+         nir_divergence_analysis(b.shader);
+         EXPECT_TRUE(nir_src_is_divergent(store->src[0]));
          ralloc_free(b.shader);
       }
    }
 
-   /* End-to-end compile of cluster 2, 8, and 16 reductions across all 4 ISAs. */
+   /* End-to-end compile of cluster 2, 4 (fmin), 8, and 16 reductions across all 4 ISAs. */
    compile_across_all_isas([]() {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "e2e_clustered_reduce");
@@ -348,8 +322,10 @@ TEST(LaneFunctionShuffle, ClusteredReduce2_8_16AcrossAllTargets)
       nir_def *x = nir_load_global(&b, 1, 32, addr);
       nir_def *r2 =
          nir_reduce(&b, x, .reduction_op = nir_op_iadd, .cluster_size = 2);
+      nir_def *r4 =
+         nir_reduce(&b, r2, .reduction_op = nir_op_fmin, .cluster_size = 4);
       nir_def *r8 =
-         nir_reduce(&b, r2, .reduction_op = nir_op_iadd, .cluster_size = 8);
+         nir_reduce(&b, r4, .reduction_op = nir_op_iadd, .cluster_size = 8);
       nir_def *r16 =
          nir_reduce(&b, r8, .reduction_op = nir_op_fadd, .cluster_size = 16);
       nir_store_global(&b, r16, addr);
@@ -519,18 +495,33 @@ TEST(LaneFunctionShuffle, ExtendedLaneFunctions16And32Bit)
          ralloc_free(b.shader);
       }
 
-      /* Quad-uniform lane function ((l & ~3) ^ 4) | 1 -> 1 read_invocation (not 4). */
+      /* Non-subgroup-uniform quad-uniform lane functions (such as the BVH
+       * direct-refit pattern `l & ~7u` or `((l & ~3) ^ 4) | 1`) must NOT be
+       * collapsed to a single bare nir_read_invocation, whose result NIR
+       * divergence analysis unconditionally marks subgroup-uniform. */
       for (enum sg_target tgt : {SG_AGX2, SG_G17P, SG_M5, SG_G18G}) {
-         nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_COMPUTE, &agx_nir_options, "quad_uniform_fn");
-         nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
-         nir_def *x = nir_load_global(&b, 1, bits, addr);
-         nir_def *l = nir_load_subgroup_invocation(&b);
-         nir_def *t = nir_ior_imm(&b, nir_ixor(&b, nir_iand_imm(&b, l, ~3u), nir_imm_int(&b, 4)), 1);
-         nir_store_global(&b, nir_shuffle(&b, x, t), addr);
-         lower_for_sg_target(b.shader, tgt);
-         EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation), 1u);
-         ralloc_free(b.shader);
+         for (bool is_group8 : {true, false}) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "quad_uniform_non_sg_uniform");
+            nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
+            nir_def *l = nir_load_subgroup_invocation(&b);
+            nir_def *l_sized = bits == 16 ? nir_u2u16(&b, l) : l;
+            nir_def *x = nir_iadd(&b, nir_load_global(&b, 1, bits, addr), l_sized);
+            nir_def *t =
+               is_group8
+                  ? nir_iand_imm(&b, l, ~7u)
+                  : nir_ior_imm(
+                       &b, nir_ixor(&b, nir_iand_imm(&b, l, ~3u), nir_imm_int(&b, 4)),
+                       1);
+            nir_intrinsic_instr *store =
+               nir_store_global(&b, nir_shuffle(&b, x, t), addr);
+            lower_for_sg_target(b.shader, tgt);
+            EXPECT_EQ(count(b.shader, nir_intrinsic_shuffle), 0u);
+            EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation), 4u);
+            nir_divergence_analysis(b.shader);
+            EXPECT_TRUE(nir_src_is_divergent(store->src[0]));
+            ralloc_free(b.shader);
+         }
       }
    }
 }

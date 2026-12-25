@@ -1008,8 +1008,8 @@ emit_const_rotate_scalar(nir_builder *b, nir_def *val, unsigned cluster,
 }
 
 /* A shuffle whose index is a fixed function of the invocation: a quad swap,
- * quad broadcast, 2-XOR within-quad permutation, constant lane broadcast,
- * native XOR/rotate shuffle, or quad-uniform low-2-bit single read_invocation.
+ * quad broadcast, 2-XOR within-quad permutation, constant lane broadcast, or
+ * native XOR/rotate shuffle.
  */
 static nir_def *
 lower_lane_function_shuffle(nir_builder *b, nir_def *data, nir_def *target,
@@ -1136,18 +1136,10 @@ lower_lane_function_shuffle(nir_builder *b, nir_def *data, nir_def *target,
       }
    }
 
-   /* If the low 2 bits of t[l] are uniform within every quad (and all targets
-    * are in 0..31), a single read_invocation suffices instead of four. */
-   bool quad_uniform_low2 = true;
-   for (unsigned l = 0; l < 32; ++l) {
-      if (t[l] >= 32 || (t[l] & 3u) != (t[l & ~3u] & 3u)) {
-         quad_uniform_low2 = false;
-         break;
-      }
-   }
-   if (quad_uniform_low2)
-      return nir_read_invocation(b, data, target);
-
+   /* Note: do NOT lower non-subgroup-uniform (e.g. quad-uniform) lane targets
+    * to nir_read_invocation(). NIR divergence analysis marks read_invocation
+    * subgroup-uniform and AGX lowers it to simdbcast, which requires a
+    * subgroup-uniform lane index. */
    return NULL;
 }
 
@@ -1660,65 +1652,7 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
    }
 }
 
-static nir_def *
-emit_msb_u4(nir_builder *b, nir_def *mask, bool emulates_ufind_msb)
-{
-   if (!emulates_ufind_msb)
-      return nir_ufind_msb(b, nir_ior_imm(b, mask, 1));
-
-   nir_def *b3 = nir_uge_imm(b, mask, 8);
-   nir_def *b2 = nir_uge_imm(b, mask, 4);
-   nir_def *b1 = nir_ushr_imm(b, mask, 1);
-   return nir_bcsel(b, b3, nir_imm_int(b, 3),
-                    nir_bcsel(b, b2, nir_imm_int(b, 2), b1));
-}
-
-static nir_def *
-emit_msb_u8(nir_builder *b, nir_def *mask, bool emulates_ufind_msb)
-{
-   if (!emulates_ufind_msb)
-      return nir_ufind_msb(b, nir_ior_imm(b, mask, 1));
-
-   nir_def *hi = nir_ushr_imm(b, mask, 4);
-   nir_def *has_hi = nir_ine_imm(b, hi, 0);
-   nir_def *nib = nir_bcsel(b, has_hi, hi, mask);
-   nir_def *idx = emit_msb_u4(b, nib, true);
-   return nir_bcsel(b, has_hi, nir_ior_imm(b, idx, 4), idx);
-}
-
-/* Whether hardware supports a native 1-instruction quad_reduce (cluster 4)
- * for `(red_op, bit_size)` under `agx_options`. Mirrors lower_subgroup_filter. */
-static bool
-supports_native_quad_reduce(nir_op red_op, unsigned bit_size,
-                            const struct agx_subgroup_lower_options *agx_options)
-{
-   if (bit_size != 16 && bit_size != 32)
-      return false;
-
-   switch (red_op) {
-   case nir_op_iadd:
-   case nir_op_iand:
-   case nir_op_ior:
-   case nir_op_ixor:
-   case nir_op_imin:
-   case nir_op_imax:
-   case nir_op_umin:
-   case nir_op_umax:
-      return true;
-   case nir_op_fmin:
-   case nir_op_fmax:
-      return agx_options->g17p_clustered_float && bit_size == 32;
-   case nir_op_fadd:
-   case nir_op_fmul:
-      return !(((agx_options->ftz16 || agx_options->rtz16) && bit_size == 16) ||
-               ((agx_options->rtz32 || agx_options->preserve32_arith) &&
-                bit_size == 32));
-   default:
-      return false;
-   }
-}
-
-/* Pre-lower clustered reductions (cluster_size == 2, 8, 16) and constant-delta
+/* Pre-lower clustered reductions (cluster_size == 2) and constant-delta
  * rotates to native quad/shuffle primitives before nir_lower_subgroups()
  * expands them into branchy 4x-simdbcast software loops. */
 static bool
@@ -1754,56 +1688,6 @@ lower_agx_clustered_and_rotate(nir_builder *b, nir_intrinsic_instr *intr,
             nir_def *other = nir_quad_swap_horizontal(b, val);
             nir_def *comb = nir_build_alu2(b, red_op, val, other);
             res[c] = nir_bcsel(b, partner_active, comb, val);
-         }
-         nir_def_replace(&intr->def,
-                         comps == 1 ? res[0] : nir_vec(b, res, comps));
-         return true;
-      }
-
-      if ((cluster == 8 || cluster == 16) &&
-          supports_native_quad_reduce(red_op, bit_size, agx_options)) {
-         nir_def *lane = nir_load_subgroup_invocation(b);
-         nir_def *active = nir_ballot(b, 1, 32, nir_imm_true(b));
-
-         /* Step 1: partner quad index (quad-uniform -> 1 read_invocation). */
-         nir_def *other4_base =
-            nir_ixor(b, nir_iand_imm(b, lane, 0x1cu), nir_imm_int(b, 4));
-         nir_def *other4_mask =
-            nir_iand_imm(b, nir_ushr(b, active, other4_base), 0xfu);
-         nir_def *other4_lane = nir_ior(
-            b, other4_base,
-            emit_msb_u4(b, other4_mask, agx_options->emulates_ufind_msb));
-         nir_def *has_other4 = nir_ine_imm(b, other4_mask, 0);
-
-         nir_def *other8_lane = NULL;
-         nir_def *has_other8 = NULL;
-         if (cluster == 16) {
-            /* Step 2: partner 8-lane half-cluster (quad-uniform -> 1 read_invocation). */
-            nir_def *other8_base =
-               nir_ixor(b, nir_iand_imm(b, lane, 0x18u), nir_imm_int(b, 8));
-            nir_def *other8_mask =
-               nir_iand_imm(b, nir_ushr(b, active, other8_base), 0xffu);
-            other8_lane = nir_ior(
-               b, other8_base,
-               emit_msb_u8(b, other8_mask, agx_options->emulates_ufind_msb));
-            has_other8 = nir_ine_imm(b, other8_mask, 0);
-         }
-
-         nir_def *res[NIR_MAX_VEC_COMPONENTS];
-         for (unsigned c = 0; c < comps; ++c) {
-            nir_def *val = nir_channel(b, intr->src[0].ssa, c);
-            nir_def *q =
-               nir_reduce(b, val, .reduction_op = red_op, .cluster_size = 4);
-            nir_def *other4 = nir_read_invocation(b, q, other4_lane);
-            nir_def *r8 =
-               nir_bcsel(b, has_other4, nir_build_alu2(b, red_op, q, other4), q);
-            if (cluster == 16) {
-               nir_def *other8 = nir_read_invocation(b, r8, other8_lane);
-               res[c] = nir_bcsel(b, has_other8,
-                                  nir_build_alu2(b, red_op, r8, other8), r8);
-            } else {
-               res[c] = r8;
-            }
          }
          nir_def_replace(&intr->def,
                          comps == 1 ? res[0] : nir_vec(b, res, comps));
@@ -1868,7 +1752,7 @@ agx_nir_lower_subgroups_internal(nir_shader *s,
 
    bool progress = agx_nir_flush_subgroup_minmax(s);
 
-   /* Lower cluster_size == 2/8/16 reductions and constant-delta rotates to
+   /* Lower cluster_size == 2 reductions and constant-delta rotates to
     * native quad/shuffle primitives before nir_lower_subgroups() expands them
     * to branchy 4x-simdbcast software loops. */
    progress |= nir_shader_intrinsics_pass(
