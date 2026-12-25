@@ -150,6 +150,13 @@ agx_gallium_vdm_compact(struct agx_batch *batch, uint64_t gpu,
 
    const uint64_t alias =
       agx_batch_get_g17p_vdm_alias(batch, payload_bo, gpu);
+
+   /* Mapping the alias can fail like a BO. */
+   if (!alias) {
+      batch->pool.failed = true;
+      return false;
+   }
+
    if (!agx_g17p_vdm_payload_compact(alias, compact))
       return false;
 
@@ -173,21 +180,24 @@ agx_gallium_ppp_fini(struct agx_batch *batch, uint8_t **out,
       return false;
 
    struct agx_device *dev = agx_device(batch->ctx->base.screen);
-   if (agx_chip_hal300_path(dev->chip)) {
-      struct agx_ppp_update compact = *ppp;
-      if (!agx_m5_vdm_compact(ppp->gpu_base, &compact.gpu_base))
+   struct agx_ppp_update compact = *ppp;
+   bool compacted = true;
+   if (agx_chip_hal300_path(dev->chip))
+      compacted = agx_m5_vdm_compact(ppp->gpu_base, &compact.gpu_base);
+   else if (agx_chip_native_agx3(dev->chip))
+      compacted =
+         agx_gallium_vdm_compact(batch, ppp->gpu_base, &compact.gpu_base);
+
+   if (!compacted) {
+      if (!agx_batch_alloc_failed(batch))
          return false;
-      return agx_ppp_fini(dev->chip, out, &compact);
+
+      /* Out of GPU memory the update has no address. Go on recording, as with
+       * the pool's host memory: the batch is dropped at flush. */
+      compact.gpu_base = 0;
    }
-   if (!agx_chip_native_agx3(dev->chip))
-      return agx_ppp_fini(dev->chip, out, ppp);
 
-   struct agx_ppp_update compact_ppp = *ppp;
-   if (!agx_gallium_vdm_compact(batch, ppp->gpu_base,
-                                &compact_ppp.gpu_base))
-      return false;
-
-   return agx_ppp_fini(dev->chip, out, &compact_ppp);
+   return agx_ppp_fini(dev->chip, out, &compact);
 }
 void
 agx_legalize_compression(struct agx_context *ctx, struct agx_resource *rsrc,

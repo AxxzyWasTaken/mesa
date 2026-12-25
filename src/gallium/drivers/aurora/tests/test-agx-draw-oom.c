@@ -142,9 +142,10 @@ create_gs(struct pipe_context *pctx)
    b.shader->info.gs.invocations = 1;
    b.shader->info.gs.active_stream_mask = 1;
 
-   nir_variable *in = nir_create_variable_with_location(
-      b.shader, nir_var_shader_in, VARYING_SLOT_VAR0,
-      glsl_array_type(glsl_vec4_type(), 3, 0));
+   nir_variable *in =
+      nir_variable_create(b.shader, nir_var_shader_in,
+                          glsl_array_type(glsl_vec4_type(), 3, 0), "in");
+   in->data.location = VARYING_SLOT_VAR0;
    nir_variable *pos = nir_create_variable_with_location(
       b.shader, nir_var_shader_out, VARYING_SLOT_POS, glsl_vec4_type());
    nir_variable *var = nir_create_variable_with_location(
