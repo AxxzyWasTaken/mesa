@@ -1501,6 +1501,21 @@ hk_queue_select_fused_copy_vdms(
             continue;
          if (alias_gen != fc->alias_gen)
             continue;
+         if (fc->check_uab_sampler_gen &&
+             (__atomic_load_n(&dev->uab_sampler_writers, __ATOMIC_SEQ_CST) !=
+                 0 ||
+              __atomic_load_n(&dev->uab_sampler_update_gen, __ATOMIC_SEQ_CST) !=
+                 fc->uab_sampler_gen))
+            continue;
+         if (fc->check_uab_resource_gen &&
+             (__atomic_load_n(&dev->uab_resource_writers, __ATOMIC_SEQ_CST) !=
+                 0 ||
+              __atomic_load_n(&dev->uab_resource_update_gen,
+                              __ATOMIC_SEQ_CST) != fc->uab_resource_gen))
+            continue;
+         if (fc->has_sampler_raw_idx &&
+             !hk_sampler_heap_is_copy_1to1_safe(dev, fc->sampler_raw_idx))
+            continue;
 
          if (fc->has_cover_draw || fc->has_affine_ubo) {
             if (!queue->cover_inputs_ready)
