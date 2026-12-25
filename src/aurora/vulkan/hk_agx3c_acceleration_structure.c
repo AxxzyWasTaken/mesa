@@ -43,8 +43,12 @@
 
 #include "util/u_math.h"
 
-static const uint32_t agx3_batch_build_leaf_spv[] = {
-#include "bvh/hk_agx3_batch_build_leaf.spv.h"
+static const uint32_t agx3_range_batch_build_leaf_spv[] = {
+#include "bvh/hk_agx3_range_batch_build_leaf.spv.h"
+};
+
+static const uint32_t agx3c_leaf_morton_spv[] = {
+#include "bvh/hk_agx3c_leaf_morton.spv.h"
 };
 
 static const uint32_t encode_spv[] = {
@@ -1407,18 +1411,19 @@ hk_m5_native_build_config(VkDevice device,
    if (state->build_info->mode ==
        VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR)
       state->config.internal_type = VK_INTERNAL_BUILD_TYPE_UPDATE;
-   /* Top-level builds sort instances by 64-bit Morton keys instead of 8 bits
-    * per axis: instances placed across a world-sized box share cells at 8 bits
-    * per axis, and the sort leaves those in arbitrary order. Updates do not
-    * sort. Every M5 build generates its leaves in hk_build_leaves_batched(),
-    * so no build here takes the fused leaf+Morton path that 64-bit keys rule
-    * out. When the leaf count fits in 16-bit indices (<= 65534, reserving
+   /* Top-level builds too large for the fused leaf and Morton pass sort
+    * instances by 64-bit Morton keys instead of 8 bits per axis: instances
+    * placed across a world-sized box share cells at 8 bits per axis, and the
+    * sort leaves those in arbitrary order. A build small enough for the fused
+    * leaf and Morton pass (32-bit keys only) has few to share. Updates do not
+    * sort. When the leaf count fits in 16-bit indices (<= 65534, reserving
     * 0xFFFF for VK_BVH_INVALID_NODE), pack the Morton code and leaf index
     * into 8 bytes. This keeps workgroup sort storage at 16 KiB. The runtime
     * can use an extra Morton bit per axis when the leaf index fits in 13 bits.
     * Larger TLAS builds use the 12-byte 21-bit/axis key64_id_pair path. */
    if (state->build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
-       state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE) {
+       state->config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE &&
+       state->leaf_node_count > LEAF_MORTON_WORKGROUP_SIZE) {
       if (state->leaf_node_count <= VK_PACKED64_MAX_LEAVES)
          state->config.packed_u64_keys = true;
       else
@@ -1736,19 +1741,23 @@ hk_m5_prepare_direct_triangles(VkCommandBuffer commandBuffer,
       const uint64_t scratch = info->scratchData.deviceAddress;
       const uint64_t encode = scratch + state->scratch.header_offset +
                               sizeof(struct vk_ir_header);
+      /* Size the upper bound to cover every leaf job in one pass without
+       * clamping H-PLOC trees that average fewer than four triangles per leaf;
+       * agx3c_legacy_direct_refit_grid.comp launches the exact workgroup count. */
       const uint32_t groups = MAX2(1u, DIV_ROUND_UP(state->leaf_node_count,
-                                                    4u * HK_AGX3_NODE_JOBS_PER_GROUP));
+                                                    HK_AGX3_NODE_JOBS_PER_GROUP));
       if (total_groups > UINT32_MAX - groups) {
          free(tasks);
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return false;
       }
-      /* The grid pass adds what the structure keeps. */
+      /* The grid pass adds what the structure keeps. Nothing reads per-node
+       * status after a direct refit, so pass zero to skip those stores. */
       tasks[u] = (struct hk_m5_direct_refit_task){
          .structure = vk_acceleration_structure_get_va(dst),
          .intermediate_bvh = scratch + state->scratch.ir_offset,
          .output_bvh = hk_as_native_va(dst),
-         .node_status = encode + layout.node_status,
+         .node_status = 0,
          .envelope_status = encode + layout.envelope_status,
          .geometries = geom_table.gpu,
          .root_offset = state->leaf_node_count * sizeof(struct vk_ir_triangle_node),
@@ -2237,10 +2246,17 @@ hk_encode_dispatch(VkCommandBuffer commandBuffer, struct vk_device *device,
    }
 }
 
-struct hk_leaf_task {
+struct hk_leaf_geom_task {
    struct leaf_args leaf;
-   uint32_t first;
    uint32_t count;
+   uint32_t pad;
+};
+
+struct hk_leaf_range_batch_consts {
+   uint64_t tasks;
+   uint64_t group_ends;
+   uint32_t task_count;
+   uint32_t base_group;
 };
 
 static VkResult
@@ -2251,50 +2267,75 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
                         uint32_t build_count, uint32_t build_flags)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   static_assert(sizeof(struct hk_leaf_task) == 96, "leaf task shader ABI");
-   static_assert(offsetof(struct hk_leaf_task, first) == 88, "leaf task first ABI");
+   static_assert(sizeof(struct hk_leaf_geom_task) == 96, "leaf geom task shader ABI");
+   static_assert(offsetof(struct hk_leaf_geom_task, count) == 88, "leaf geom task count ABI");
+   static_assert(sizeof(struct hk_leaf_range_batch_consts) == 24, "leaf range batch consts ABI");
    assert(args->subgroup_size == 32);
+
    uint64_t task_count = 0;
+   uint64_t total_groups = 0;
+   uint32_t single_prims = 0;
    for (unsigned i = 0; i < build_count; ++i) {
       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
+          states[i].fused_leaf_morton ||
           (states[i].config.build_flags & VK_LEAF_BUILD_FLAGS) != build_flags)
          continue;
       for (unsigned j = 0; j < states[i].build_info->geometryCount; ++j) {
          uint32_t count = states[i].build_range_infos[j].primitiveCount;
-         task_count += DIV_ROUND_UP((uint64_t)count, 32);
+         if (!count)
+            continue;
+         task_count++;
+         single_prims = count;
+         total_groups += DIV_ROUND_UP((uint64_t)count, 32);
       }
    }
    if (!task_count)
       return VK_SUCCESS;
-   if (task_count > SIZE_MAX / sizeof(struct hk_leaf_task))
+   if (task_count > SIZE_MAX / sizeof(struct hk_leaf_geom_task))
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   if (task_count > UINT32_MAX / sizeof(struct hk_leaf_task))
+   if (task_count > UINT32_MAX / sizeof(struct hk_leaf_geom_task) ||
+       total_groups > UINT32_MAX)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
    VkPipeline pipeline;
    VkPipelineLayout layout;
    /* This callback replaces every leaf launch on this device, so the common
     * leaf key remains unique, including all original build-flag variants. */
-   VkResult result = vk_get_bvh_build_pipeline_spv(device, meta,
-      VK_META_OBJECT_KEY_LEAF, agx3_batch_build_leaf_spv,
-      sizeof(agx3_batch_build_leaf_spv), sizeof(uint64_t), args, build_flags,
+   VkResult result = vk_get_bvh_build_pipeline_spv(
+      device, meta, VK_META_OBJECT_KEY_LEAF,
+      agx3_range_batch_build_leaf_spv, sizeof(agx3_range_batch_build_leaf_spv),
+      sizeof(struct hk_leaf_range_batch_consts), args, build_flags,
       &pipeline, false);
    if (result != VK_SUCCESS)
       return result;
-   result = vk_get_bvh_build_pipeline_layout(device, meta, sizeof(uint64_t), &layout);
+   result = vk_get_bvh_build_pipeline_layout(
+      device, meta, sizeof(struct hk_leaf_range_batch_consts), &layout);
    if (result != VK_SUCCESS)
       return result;
 
-   /* Fill the mapped command-pool allocation directly. An AS build can
-    * generate thousands of these tasks before a single dispatch. */
+   /* One descriptor per non-empty geometry instead of one per 32 primitives. */
    struct agx_ptr upload =
-      hk_pool_alloc(cmd, task_count * sizeof(struct hk_leaf_task), 8);
+      hk_pool_alloc(cmd, (uint32_t)task_count * sizeof(struct hk_leaf_geom_task), 8);
    if (!upload.cpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   struct hk_leaf_task *tasks = upload.cpu;
-   uint64_t next = 0;
+   struct hk_leaf_geom_task *tasks = upload.cpu;
+
+   uint32_t *group_ends = NULL;
+   uint64_t group_ends_gpu = 0;
+   if (task_count > 1) {
+      struct agx_ptr ends =
+         hk_pool_alloc(cmd, (uint32_t)task_count * sizeof(uint32_t), 4);
+      if (!ends.cpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      group_ends = ends.cpu;
+      group_ends_gpu = ends.gpu;
+   }
+
+   uint32_t next = 0;
+   uint32_t running_groups = 0;
    for (unsigned i = 0; i < build_count; ++i) {
       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
+          states[i].fused_leaf_morton ||
           (states[i].config.build_flags & VK_LEAF_BUILD_FLAGS) != build_flags)
          continue;
       states[i].leaf_node_count = 0;
@@ -2318,25 +2359,47 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
          leaf.indirect = states[i].indirect_addr
             ? states[i].indirect_addr + (uint64_t)j * states[i].indirect_stride
             : 0;
-         for (uint64_t first = 0; first < range->primitiveCount; first += 32)
-            tasks[next++] = (struct hk_leaf_task) {
-               .leaf = leaf, .first = first,
-               .count = MIN2(32, range->primitiveCount - first),
-            };
+         tasks[next] = (struct hk_leaf_geom_task){
+            .leaf = leaf,
+            .count = range->primitiveCount,
+         };
+         running_groups += (uint32_t)DIV_ROUND_UP((uint64_t)range->primitiveCount, 32);
+         if (group_ends)
+            group_ends[next] = running_groups;
+         next++;
          states[i].leaf_node_count += range->primitiveCount;
       }
    }
    assert(next == task_count);
+   assert(running_groups == total_groups);
+
    device->dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-   uint32_t limit = MIN2(device->physical->properties.maxComputeWorkGroupCount[0],
-                         UINT32_MAX / 32);
-   for (uint64_t first = 0; first < task_count;) {
-      uint32_t count = MIN2(task_count - first, limit);
-      uint64_t address = upload.gpu + first * sizeof(struct hk_leaf_task);
+   const uint32_t limit = MIN2(device->physical->properties.maxComputeWorkGroupCount[0],
+                               UINT32_MAX / 32);
+   if (task_count == 1 && total_groups <= limit) {
+      const struct hk_leaf_range_batch_consts push = {
+         .tasks = upload.gpu,
+         .group_ends = 0,
+         .task_count = 1,
+         .base_group = 0,
+      };
       device->dispatch_table.CmdPushConstants(commandBuffer, layout,
-         VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(address), &address);
+         VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+      device->cmd_dispatch_unaligned(commandBuffer, single_prims, 1, 1);
+      return VK_SUCCESS;
+   }
+   for (uint32_t base = 0; base < total_groups;) {
+      const uint32_t count = MIN2((uint32_t)total_groups - base, limit);
+      const struct hk_leaf_range_batch_consts push = {
+         .tasks = upload.gpu,
+         .group_ends = group_ends_gpu,
+         .task_count = (uint32_t)task_count,
+         .base_group = base,
+      };
+      device->dispatch_table.CmdPushConstants(commandBuffer, layout,
+         VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
       device->cmd_dispatch_unaligned(commandBuffer, count * 32, 1, 1);
-      first += count;
+      base += count;
    }
    return VK_SUCCESS;
 }
@@ -2349,7 +2412,10 @@ static const struct vk_acceleration_structure_build_ops hk_native_batched_leaf_b
    .init_update_scratch = hk_init_update_scratch,
    .encode = hk_encode_dispatch,
    .build_leaves = hk_build_leaves_batched,
+   .allow_fused_leaf_morton = true,
    .dense_indirect_leaves = true,
+   .leaf_morton_spirv_override = agx3c_leaf_morton_spv,
+   .leaf_morton_spirv_override_size = sizeof(agx3c_leaf_morton_spv),
 };
 
 static const struct vk_acceleration_structure_build_ops hk_as_build_ops = {
@@ -2444,15 +2510,15 @@ hk_m5_backend_device_init_accel_struct_state(struct hk_device *dev)
       /* Borealis's BVH node formats do not store propagated cull flags. */
       .root_flags_offset = 0,
       .morton_sort_workgroup_size = 512,
-      .morton_sort_kvs_per_thread = dev->m5_native_as ? 4 : 2,
+      .morton_sort_kvs_per_thread = 4,
       .propagate_cull_flags = false,
       /* The native builder refits updates (hk_update_batched). Without
        * this, the common code reports the build scratch size for updates,
        * and the refit's arrival counters land past the application's
        * update scratch. */
       .has_update = dev->m5_native_as,
-      .hploc_shuffle_max_leaves = dev->m5_native_as ? 4096 : 0,
-      .hploc_short_search_tlas = dev->m5_native_as,
+      .hploc_shuffle_max_leaves = 4096,
+      .hploc_short_search_tlas = true,
       /* Sort Morton keys one dispatch per pass, matching GEN1, so later
        * workgroups never spin on earlier ones without forward-progress
        * guarantees. */

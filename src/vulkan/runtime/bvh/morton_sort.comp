@@ -683,6 +683,15 @@ main()
       }
       store_keyvals_to_global(local_kvs, KEY_REF(args.ids_odd), wg_base, kv_count - wg_base);
 
+      if (args.hploc_ranges != 0ul) {
+         uint32_t range_count = kv_count > 1u ? kv_count - 1u : 0u;
+         for (uint32_t i = 0; i < MORTON_SORT_KVS_PER_THREAD; ++i) {
+            uint32_t idx = wg_base + gl_LocalInvocationID.x + i * MORTON_SORT_WORKGROUP_SIZE;
+            if (idx < range_count)
+               DEREF(INDEX(uint32_t, args.hploc_ranges, idx)) = 0xffffffffu;
+         }
+      }
+
       if (!phase_dispatch)
          barrier();
       ++num_wgs_done;

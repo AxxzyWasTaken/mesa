@@ -115,8 +115,12 @@ static const uint32_t agx3_envelope_batched_spv[] = {
 #include "bvh/hk_agx3_gen1_envelope_batched.spv.h"
 };
 
-static const uint32_t agx3_gen1_batch_build_leaf_spv[] = {
-#include "bvh/hk_agx3_gen1_batch_build_leaf.spv.h"
+static const uint32_t agx3_gen1_range_batch_build_leaf_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf.spv.h"
+};
+
+static const uint32_t soft_range_batch_build_leaf_spv[] = {
+#include "bvh/hk_soft_range_batch_build_leaf.spv.h"
 };
 
 static const uint32_t agx3_gen1_leaf_morton_spv[] = {
@@ -3902,33 +3906,36 @@ hk_init_update_scratch(VkCommandBuffer commandBuffer,
    return initialized;
 }
 
-struct hk_gen1_leaf_task {
+struct hk_leaf_geom_task {
    struct leaf_args leaf;
-   uint32_t first;
    uint32_t count;
-};
-
-struct hk_gen1_leaf_batch_consts {
-   uint64_t tasks;
-   uint32_t single_geom;
    uint32_t pad;
 };
 
+struct hk_leaf_range_batch_consts {
+   uint64_t tasks;
+   uint64_t group_ends;
+   uint32_t task_count;
+   uint32_t base_group;
+};
+
 static VkResult
-hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
-                             struct vk_meta_device *meta,
-                             const struct vk_acceleration_structure_build_args *args,
-                             struct vk_acceleration_structure_build_state *states,
-                             uint32_t build_count, uint32_t build_flags)
+hk_build_leaves_range_batched(VkCommandBuffer commandBuffer,
+                              struct vk_device *device,
+                              struct vk_meta_device *meta,
+                              const struct vk_acceleration_structure_build_args *args,
+                              struct vk_acceleration_structure_build_state *states,
+                              uint32_t build_count, uint32_t build_flags,
+                              const uint32_t *spv, size_t spv_size)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   static_assert(sizeof(struct hk_gen1_leaf_task) == 96, "leaf task shader ABI");
-   static_assert(offsetof(struct hk_gen1_leaf_task, first) == 88, "leaf task first ABI");
-   static_assert(sizeof(struct hk_gen1_leaf_batch_consts) == 16, "leaf batch consts ABI");
+   static_assert(sizeof(struct hk_leaf_geom_task) == 96, "leaf geom task shader ABI");
+   static_assert(offsetof(struct hk_leaf_geom_task, count) == 88, "leaf geom task count ABI");
+   static_assert(sizeof(struct hk_leaf_range_batch_consts) == 24, "leaf range batch consts ABI");
    assert(args->subgroup_size == 32);
 
    uint64_t task_count = 0;
-   uint32_t non_empty_geoms = 0;
+   uint64_t total_groups = 0;
    uint32_t single_prims = 0;
    for (unsigned i = 0; i < build_count; ++i) {
       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
@@ -3939,43 +3946,51 @@ hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
          uint32_t count = states[i].build_range_infos[j].primitiveCount;
          if (!count)
             continue;
-         non_empty_geoms++;
+         task_count++;
          single_prims = count;
-         task_count += DIV_ROUND_UP((uint64_t)count, 32);
+         total_groups += DIV_ROUND_UP((uint64_t)count, 32);
       }
    }
    if (!task_count)
       return VK_SUCCESS;
-
-   const uint32_t limit = MIN2(device->physical->properties.maxComputeWorkGroupCount[0],
-                               UINT32_MAX / 32);
-   const bool single_geom = non_empty_geoms == 1 && task_count <= limit;
-   const uint64_t upload_tasks = single_geom ? 1 : task_count;
-   if (upload_tasks > SIZE_MAX / sizeof(struct hk_gen1_leaf_task))
+   if (task_count > SIZE_MAX / sizeof(struct hk_leaf_geom_task))
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   if (upload_tasks > UINT32_MAX / sizeof(struct hk_gen1_leaf_task))
+   if (task_count > UINT32_MAX / sizeof(struct hk_leaf_geom_task) ||
+       total_groups > UINT32_MAX)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
    VkPipeline pipeline;
    VkPipelineLayout layout;
    VkResult result = vk_get_bvh_build_pipeline_spv(
       device, meta, VK_META_OBJECT_KEY_LEAF,
-      agx3_gen1_batch_build_leaf_spv, sizeof(agx3_gen1_batch_build_leaf_spv),
-      sizeof(struct hk_gen1_leaf_batch_consts), args, build_flags,
-      &pipeline, false);
+      spv, spv_size, sizeof(struct hk_leaf_range_batch_consts),
+      args, build_flags, &pipeline, false);
    if (result != VK_SUCCESS)
       return result;
    result = vk_get_bvh_build_pipeline_layout(
-      device, meta, sizeof(struct hk_gen1_leaf_batch_consts), &layout);
+      device, meta, sizeof(struct hk_leaf_range_batch_consts), &layout);
    if (result != VK_SUCCESS)
       return result;
 
    struct agx_ptr upload =
-      hk_pool_alloc(cmd, upload_tasks * sizeof(struct hk_gen1_leaf_task), 8);
+      hk_pool_alloc(cmd, (uint32_t)task_count * sizeof(struct hk_leaf_geom_task), 8);
    if (!upload.cpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   struct hk_gen1_leaf_task *tasks = upload.cpu;
-   uint64_t next = 0;
+   struct hk_leaf_geom_task *tasks = upload.cpu;
+
+   uint32_t *group_ends = NULL;
+   uint64_t group_ends_gpu = 0;
+   if (task_count > 1) {
+      struct agx_ptr ends =
+         hk_pool_alloc(cmd, (uint32_t)task_count * sizeof(uint32_t), 4);
+      if (!ends.cpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      group_ends = ends.cpu;
+      group_ends_gpu = ends.gpu;
+   }
+
+   uint32_t next = 0;
+   uint32_t running_groups = 0;
    for (unsigned i = 0; i < build_count; ++i) {
       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
           states[i].fused_leaf_morton ||
@@ -4001,44 +4016,75 @@ hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
                                                 j, geom, range);
          leaf.indirect = states[i].indirect_addr
             ? states[i].indirect_addr + (uint64_t)j * states[i].indirect_stride : 0;
-         if (single_geom) {
-            tasks[next++] = (struct hk_gen1_leaf_task){
-               .leaf = leaf, .first = 0, .count = range->primitiveCount,
-            };
-         } else {
-            for (uint64_t first = 0; first < range->primitiveCount; first += 32)
-               tasks[next++] = (struct hk_gen1_leaf_task){
-                  .leaf = leaf, .first = (uint32_t)first,
-                  .count = (uint32_t)MIN2(32, range->primitiveCount - first),
-               };
-         }
+         tasks[next] = (struct hk_leaf_geom_task){
+            .leaf = leaf,
+            .count = range->primitiveCount,
+         };
+         running_groups += (uint32_t)DIV_ROUND_UP((uint64_t)range->primitiveCount, 32);
+         if (group_ends)
+            group_ends[next] = running_groups;
+         next++;
          states[i].leaf_node_count += range->primitiveCount;
       }
    }
-   assert(next == upload_tasks);
+   assert(next == task_count);
+   assert(running_groups == total_groups);
+
    device->dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-   if (single_geom) {
-      const struct hk_gen1_leaf_batch_consts push = {
+   const uint32_t limit = MIN2(device->physical->properties.maxComputeWorkGroupCount[0],
+                               UINT32_MAX / 32);
+   if (task_count == 1 && total_groups <= limit) {
+      const struct hk_leaf_range_batch_consts push = {
          .tasks = upload.gpu,
-         .single_geom = 1,
+         .group_ends = 0,
+         .task_count = 1,
+         .base_group = 0,
       };
       device->dispatch_table.CmdPushConstants(commandBuffer, layout,
          VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
       device->cmd_dispatch_unaligned(commandBuffer, single_prims, 1, 1);
       return VK_SUCCESS;
    }
-   for (uint64_t first = 0; first < task_count;) {
-      uint32_t count = (uint32_t)MIN2(task_count - first, limit);
-      const struct hk_gen1_leaf_batch_consts push = {
-         .tasks = upload.gpu + first * sizeof(struct hk_gen1_leaf_task),
-         .single_geom = 0,
+   for (uint32_t base = 0; base < total_groups;) {
+      const uint32_t count = MIN2((uint32_t)total_groups - base, limit);
+      const struct hk_leaf_range_batch_consts push = {
+         .tasks = upload.gpu,
+         .group_ends = group_ends_gpu,
+         .task_count = (uint32_t)task_count,
+         .base_group = base,
       };
       device->dispatch_table.CmdPushConstants(commandBuffer, layout,
          VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
       device->cmd_dispatch_unaligned(commandBuffer, count * 32, 1, 1);
-      first += count;
+      base += count;
    }
    return VK_SUCCESS;
+}
+
+static VkResult
+hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
+                             struct vk_meta_device *meta,
+                             const struct vk_acceleration_structure_build_args *args,
+                             struct vk_acceleration_structure_build_state *states,
+                             uint32_t build_count, uint32_t build_flags)
+{
+   return hk_build_leaves_range_batched(commandBuffer, device, meta, args,
+                                        states, build_count, build_flags,
+                                        agx3_gen1_range_batch_build_leaf_spv,
+                                        sizeof(agx3_gen1_range_batch_build_leaf_spv));
+}
+
+static VkResult
+hk_soft_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
+                             struct vk_meta_device *meta,
+                             const struct vk_acceleration_structure_build_args *args,
+                             struct vk_acceleration_structure_build_state *states,
+                             uint32_t build_count, uint32_t build_flags)
+{
+   return hk_build_leaves_range_batched(commandBuffer, device, meta, args,
+                                        states, build_count, build_flags,
+                                        soft_range_batch_build_leaf_spv,
+                                        sizeof(soft_range_batch_build_leaf_spv));
 }
 
 static const struct vk_acceleration_structure_build_ops hk_native_as_build_ops = {
@@ -4091,6 +4137,8 @@ static const struct vk_acceleration_structure_build_ops hk_as_build_ops = {
    .get_update_scratch_size = hk_soft_update_scratch_size,
    .init_update_scratch = hk_soft_init_update_scratch,
    .encode = hk_encode,
+   .build_leaves = hk_soft_build_leaves_batched,
+   .allow_fused_leaf_morton = true,
    .dense_indirect_leaves = true,
 };
 
@@ -4527,8 +4575,9 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       .root_flags_offset = 0,
       .morton_sort_workgroup_size = 512,
       /* Workgroups that sort more keys leave fewer passes over all of them.
-       * The largest keys, 12 bytes, then take 24 KiB of threadgroup memory. */
-      .morton_sort_kvs_per_thread = dev->g17p_native_as ? 4 : 2,
+       * The largest keys, 12 bytes, then take 24 KiB of threadgroup memory,
+       * within HK_MAX_SHARED_SIZE (32 KiB) across every Apple GPU family. */
+      .morton_sort_kvs_per_thread = 4,
       .propagate_cull_flags = false,
       .has_update = true,
       /* One dispatch per sort pass. The single-dispatch sort has later
@@ -4536,10 +4585,11 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
        * guarantee a waiting workgroup lets an earlier one run: from about
        * 16K leaves the build never finished on the M2 (software builder). */
       .morton_phase_dispatch = true,
-      /* On G17P the shuffle search is faster up to 4K leaves and slower
-       * from 16K (gpubench rt.asbuild on the Neo). */
-      .hploc_shuffle_max_leaves = dev->g17p_native_as ? 4096 : 0,
-      .hploc_short_search_tlas = dev->g17p_native_as,
+      /* Subgroup-shuffle H-PLOC neighbour search is faster up to 4K leaves
+       * and slower from 16K; use the same threshold and short TLAS search
+       * across both native and software builders. */
+      .hploc_shuffle_max_leaves = 4096,
+      .hploc_short_search_tlas = true,
    };
 
    dev->vk.as_build_ops = dev->g17p_native_as ? &hk_native_as_build_ops : &hk_as_build_ops;

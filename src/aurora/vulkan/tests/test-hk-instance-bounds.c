@@ -45,11 +45,23 @@ static const uint32_t leaf_morton_spv[] = {
 static const uint32_t gen1_leaf_morton_spv[] = {
 #include "bvh/hk_agx3_gen1_leaf_morton.spv.h"
 };
+static const uint32_t m5_leaf_morton_spv[] = {
+#include "bvh/hk_agx3c_leaf_morton.spv.h"
+};
 static const uint32_t gen1_leaf_spv[] = {
 #include "bvh/hk_agx3_gen1_batch_build_leaf.spv.h"
 };
 static const uint32_t m5_leaf_spv[] = {
 #include "bvh/hk_agx3_batch_build_leaf.spv.h"
+};
+static const uint32_t gen1_range_leaf_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf.spv.h"
+};
+static const uint32_t m5_range_leaf_spv[] = {
+#include "bvh/hk_agx3_range_batch_build_leaf.spv.h"
+};
+static const uint32_t soft_range_leaf_spv[] = {
+#include "bvh/hk_soft_range_batch_build_leaf.spv.h"
 };
 static const uint32_t sort_32_spv[] = {
 #include "vulkan/runtime/bvh/morton_sort_32.spv.h"
@@ -62,17 +74,26 @@ static const uint32_t sort_packed64_spv[] = {
 };
 
 enum pipe {
-   LEAF, LEAF_MORTON, GEN1_LEAF_MORTON, GEN1_LEAF, M5_LEAF,
+   LEAF, LEAF_MORTON, GEN1_LEAF_MORTON, M5_LEAF_MORTON,
+   GEN1_LEAF, M5_LEAF, GEN1_RANGE_LEAF, M5_RANGE_LEAF, SOFT_RANGE_LEAF,
    SORT_32, SORT_64, SORT_PACKED64,
    PIPE_COUNT,
 };
-#define LEAF_PIPE_COUNT (M5_LEAF + 1)
+#define LEAF_PIPE_COUNT (SOFT_RANGE_LEAF + 1)
 
 /* Whether a shader generates leaves and sorts them in one workgroup. */
 static bool
 is_fused(enum pipe pipe)
 {
-   return pipe == LEAF_MORTON || pipe == GEN1_LEAF_MORTON;
+   return pipe == LEAF_MORTON || pipe == GEN1_LEAF_MORTON ||
+          pipe == M5_LEAF_MORTON;
+}
+
+static bool
+is_range_batch(enum pipe pipe)
+{
+   return pipe == GEN1_RANGE_LEAF || pipe == M5_RANGE_LEAF ||
+          pipe == SOFT_RANGE_LEAF;
 }
 
 static const struct {
@@ -84,8 +105,16 @@ static const struct {
    [LEAF_MORTON] = {"fused leaf and sort", leaf_morton_spv, sizeof(leaf_morton_spv)},
    [GEN1_LEAF_MORTON] = {"Gen1 fused leaf and sort", gen1_leaf_morton_spv,
                          sizeof(gen1_leaf_morton_spv)},
+   [M5_LEAF_MORTON] = {"M5 fused leaf and sort", m5_leaf_morton_spv,
+                       sizeof(m5_leaf_morton_spv)},
    [GEN1_LEAF] = {"Gen1 batched leaf", gen1_leaf_spv, sizeof(gen1_leaf_spv)},
    [M5_LEAF] = {"M5 batched leaf", m5_leaf_spv, sizeof(m5_leaf_spv)},
+   [GEN1_RANGE_LEAF] = {"Gen1 range batched leaf", gen1_range_leaf_spv,
+                        sizeof(gen1_range_leaf_spv)},
+   [M5_RANGE_LEAF] = {"M5 range batched leaf", m5_range_leaf_spv,
+                      sizeof(m5_range_leaf_spv)},
+   [SOFT_RANGE_LEAF] = {"software range batched leaf", soft_range_leaf_spv,
+                        sizeof(soft_range_leaf_spv)},
    [SORT_32] = {"32-bit sort", sort_32_spv, sizeof(sort_32_spv)},
    [SORT_64] = {"64-bit sort", sort_64_spv, sizeof(sort_64_spv)},
    [SORT_PACKED64] = {"packed sort", sort_packed64_spv, sizeof(sort_packed64_spv)},
@@ -103,6 +132,18 @@ struct leaf_task { /* hk_leaf_task */
    uint32_t first, count;
 };
 static_assert(sizeof(struct leaf_task) == 96, "leaf task ABI");
+
+struct leaf_geom_task { /* hk_leaf_geom_task */
+   struct leaf_args leaf;
+   uint32_t count, pad;
+};
+static_assert(sizeof(struct leaf_geom_task) == 96, "leaf geom task ABI");
+
+struct leaf_range_batch_consts {
+   uint64_t tasks, group_ends;
+   uint32_t task_count, base_group;
+};
+static_assert(sizeof(struct leaf_range_batch_consts) == 24, "leaf range batch ABI");
 
 struct context {
    VkInstance instance;
@@ -386,6 +427,30 @@ build_leaves(struct context *ctx, enum pipe pipe, uint32_t build_flags,
          .leaf_count = LEAVES,
       };
       run(ctx, pipe, build_flags, &args, sizeof(args), 1);
+   } else if (is_range_batch(pipe)) {
+      const uint32_t half_groups = groups / 2;
+      const uint32_t task_count = half_groups > 0 ? 2 : 1;
+      uint64_t tasks_gpu, ends_gpu = 0;
+      struct leaf_geom_task *tasks =
+         alloc_arena(ctx, task_count * sizeof(*tasks), 8, &tasks_gpu);
+      if (task_count == 1) {
+         tasks[0] = (struct leaf_geom_task){leaf, LEAVES, 0};
+      } else {
+         const uint32_t first_count = half_groups * ctx->lanes;
+         struct leaf_args leaf2 = leaf;
+         leaf2.geom_data.first_id += first_count;
+         leaf2.geom_data.data += (uint64_t)first_count * leaf.geom_data.stride;
+         tasks[0] = (struct leaf_geom_task){leaf, first_count, 0};
+         tasks[1] = (struct leaf_geom_task){leaf2, LEAVES - first_count, 0};
+         uint32_t *ends = alloc_arena(ctx, 2 * sizeof(*ends), 4, &ends_gpu);
+         ends[0] = half_groups;
+         ends[1] = groups;
+      }
+      const struct leaf_range_batch_consts push = {
+         .tasks = tasks_gpu, .group_ends = ends_gpu,
+         .task_count = task_count, .base_group = 0,
+      };
+      run(ctx, pipe, build_flags, &push, sizeof(push), groups);
    } else {
       uint64_t tasks_gpu;
       struct leaf_task *tasks = alloc_arena(ctx, groups * sizeof(*tasks), 8, &tasks_gpu);
@@ -761,11 +826,24 @@ test_sort(struct context *ctx, enum pipe pipe, const char *name, float first, fl
       };
       build_leaves(ctx, pipe, 0, &geom, ir_gpu, header_gpu, sorted_gpu);
    } else {
+      uint64_t ranges_gpu;
+      uint32_t *ranges = alloc_arena(ctx, LEAVES * sizeof(*ranges), 4, &ranges_gpu);
+      for (uint32_t i = 0; i < LEAVES; ++i)
+         ranges[i] = 0x12345678u;
       const struct morton_sort_args args = {
          .bvh = ir_gpu, .header = header_gpu, .ids_even = ids_gpu, .ids_odd = sorted_gpu,
-         .counts = counts_gpu, .leaf_count = LEAVES,
+         .counts = counts_gpu, .hploc_ranges = ranges_gpu, .leaf_count = LEAVES,
       };
       run(ctx, pipe, pipe == SORT_64 ? VK_BUILD_FLAG_64BIT_KEYS : 0, &args, sizeof(args), 1);
+      for (uint32_t i = 0; i < LEAVES - 1; ++i) {
+         check(ranges[i] == 0xffffffffu, "%s: %s hploc_ranges[%u] is %#x, not 0xffffffff",
+               shaders[pipe].name, name, i, ranges[i]);
+         if (ranges[i] != 0xffffffffu)
+            break;
+      }
+      check(ranges[LEAVES - 1] == 0x12345678u,
+            "%s: %s hploc_ranges sentinel overwritten (%#x)",
+            shaders[pipe].name, name, ranges[LEAVES - 1]);
    }
 
    const uint32_t words = pipe == SORT_64 ? 3 : 2;
@@ -811,7 +889,9 @@ main(void)
                                  0, FAR / 2, 8);
          }
       }
-      if (pipe == GEN1_LEAF_MORTON || pipe == GEN1_LEAF || pipe == M5_LEAF) {
+      if (pipe == GEN1_LEAF_MORTON || pipe == M5_LEAF_MORTON ||
+          pipe == GEN1_LEAF || pipe == M5_LEAF ||
+          pipe == GEN1_RANGE_LEAF || pipe == M5_RANGE_LEAF) {
          test_turned_children(&ctx, pipe, 1);
          test_turned_children(&ctx, pipe, 2);
       }
