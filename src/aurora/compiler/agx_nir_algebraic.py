@@ -14,7 +14,13 @@ d = 'd'
 e = 'e'
 f = 'f'
 
-lower_sm5_shift = []
+lower_sm5_shift = [
+    # Codegen depends on this trivial case being optimized out: a bfeil mask of 0
+    # means no mask. The first rule that matches wins, so this has to come before
+    # the rules below that take any constant number of bits.
+    (('ubitfield_extract', 'value', 'offset', 0), 0),
+    (('ibitfield_extract', 'value', 'offset', 0), 0),
+]
 
 # Our shifts differ from SM5 for the upper bits. Mask to match the NIR
 # behaviour. Because this happens as a late lowering, NIR won't optimize the
@@ -150,10 +156,6 @@ lower_pack = [
     # bounds checking optimization which needs to run relatively late.
     (('unpack_64_2x32_split_x', ('pack_64_2x32_split', a, b)), a),
     (('unpack_64_2x32_split_y', ('pack_64_2x32_split', a, b)), b),
-
-    # Codegen depends on this trivial case being optimized out.
-    (('ubitfield_extract', 'value', 'offset', 0), 0),
-    (('ibitfield_extract', 'value', 'offset', 0), 0),
 ]
 
 # Vulkan leaves the rounding of a float to bfloat16 conversion to the
