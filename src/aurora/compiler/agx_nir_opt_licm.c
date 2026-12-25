@@ -5409,9 +5409,6 @@ agx_nir_opt_sink_past_loops_ex(nir_shader *shader,
       }
    }
 
-   if (sink_loads)
-      progress |= sink_split_hot_readonly_loads(shader, encoding);
-
    return progress;
 }
 
