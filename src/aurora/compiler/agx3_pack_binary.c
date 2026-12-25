@@ -5223,6 +5223,25 @@ agx3_publication_half(const agx_instr *I, unsigned c)
    return c == 2 && agx3b_has_level_word(I) ? AGX3_TEX_G17G_LEVEL_WORD : 2 * c;
 }
 
+static bool
+agx3_sample_has_level_word(enum agx_isa_encoding enc, bool g18g,
+                           const agx_instr *I)
+{
+   if (!agx3b_has_level_word(I))
+      return false;
+   if (enc == AGX_ISA_ENCODING_AGX3B)
+      return true;
+   if (enc != AGX_ISA_ENCODING_AGX3C || g18g)
+      return false;
+   /* On AGX3C, memory_is_packed on a 2D_ARRAY with a register layer can be a
+    * PACK_SAMPLER_LOD_AGX3 GPR paired with a non-zero layer via PACK_SMPIR.
+    * Only treat a 2D_ARRAY as a finished layer-0 level word when published,
+    * staged directly from a uniform/immediate, or split with layer 0. */
+   return I->dim != AGX_DIM_2D_ARRAY || agx_texture_resource(I) != 0 ||
+          agx3_stage_direct_src_ok(I->src[1]) ||
+          (I->agx3_split_coords && agx3_tex_zero_layer(I));
+}
+
 /* The layer and per-lane LOD share the word at bank + 6. Descriptors
  * are SMP operands and do not participate in this publication.
  */
@@ -5259,8 +5278,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
    const bool bias_min = I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN;
    const bool gradient_min = I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN;
    const bool min_lod = bias_min || gradient_min;
-   const bool level_word = enc == AGX_ISA_ENCODING_AGX3B &&
-      agx3b_has_level_word(I);
+   const bool level_word = agx3_sample_has_level_word(enc, g18g, I);
    /* An implicit-LOD sample with a constant bias: the same 12-bit x64
     * immediate operand as an explicit level, selected by f139 = 1 instead
     * of 2, and keeping the implicit-LOD marker.
@@ -5845,8 +5863,10 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                                        &len)
                : agx3_tex_stage_copy_hints(
                     enc, bank_base + AGX3_TEX_G17G_LEVEL_WORD, I->src[1].value,
-                    stage_slot, wait_mask, I->src[1].cache, I->src[1].discard,
-                    bytes, &len))
+                    stage_slot, wait_mask,
+                    enc == AGX_ISA_ENCODING_AGX3C ? !I->src[1].discard
+                                                  : I->src[1].cache,
+                    I->src[1].discard, bytes, &len))
          : agx3_tex_stage_array_lod_at(
               enc, bank_base, c2.value, I->src[1].value, stage_slot,
               wait_mask,
@@ -5867,8 +5887,9 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
          : packed_lod_reg
             ? agx3_tex_stage_copy_hints(enc, bank_base + 6, I->src[1].value,
                                         stage_slot, wait_mask,
-                                        level_word ? I->src[1].cache
-                                                   : !I->src[1].discard,
+                                        enc == AGX_ISA_ENCODING_AGX3C
+                                           ? !I->src[1].discard
+                                           : I->src[1].cache,
                                         I->src[1].discard, bytes, &len)
             : agx3_tex_stage_typed_lod_at(enc, bank_base, I->src[1].value,
                                          stage_slot, wait_mask,
@@ -19046,9 +19067,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                          C->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
                          C->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
                          C->lod_mode == AGX_LOD_MODE_LOD_MIN);
-                     const bool c_level_word =
-                        enc == AGX_ISA_ENCODING_AGX3B &&
-                        agx3b_has_level_word(C);
+                     const bool c_level_word = agx3_sample_has_level_word(
+                        enc, ctx->key->dev.emit_agx3d, C);
                      const bool c_staged_scalar =
                         c_level_word ||
                         (C->lod_mode == AGX_LOD_MODE_LOD_MIN &&
@@ -20147,7 +20167,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
                !vertex_explicit_lod && agx3_m5_banked_2d_grad(I);
             const bool sample_level_word =
-               enc == AGX_ISA_ENCODING_AGX3B && agx3b_has_level_word(I);
+               agx3_sample_has_level_word(enc, ctx->key->dev.emit_agx3d, I);
             const bool relocatable_coordinates =
                (enc == AGX_ISA_ENCODING_AGX3B ||
                 enc == AGX_ISA_ENCODING_AGX3C) && slot != 0 &&

@@ -730,10 +730,20 @@ agx_is_reg_layer_array_publication(const agx_instr *I)
    return agx_is_array_publication(I) && I->nr_srcs == 4;
 }
 
-/* Whether an AGX3B 2D/3D sample, plain or of layer 0, takes its level or bias
- * from the finished word at bank + 6 (AGX_TEXTURE_FLAG_LEVEL_WORD), or a
- * publication's third source is that word. The publication has the shape of a
- * 2D array's in both cases. */
+/* Whether the target supports prepacked 32-bit sampler level/bias words
+ * (AGX_TEXTURE_FLAG_LEVEL_WORD) staged directly at bank + 6 via
+ * copy_uniform/clr/ldimm/copy. G18G (emit_agx3d) keeps its own sampler layout. */
+static inline bool
+agx3_supports_level_word(const struct agx_device_key *dev)
+{
+   return dev->encoding == AGX_ISA_ENCODING_AGX3B ||
+          (dev->encoding == AGX_ISA_ENCODING_AGX3C && !dev->emit_agx3d);
+}
+
+/* Whether an AGX3B / non-G18G AGX3C 2D/3D sample, plain or of layer 0, takes
+ * its level or bias from the finished word at bank + 6
+ * (AGX_TEXTURE_FLAG_LEVEL_WORD), or a publication's third source is that word.
+ * The publication has the shape of a 2D array's in both cases. */
 static inline bool
 agx3b_has_level_word(const agx_instr *I)
 {
@@ -1687,7 +1697,7 @@ agx3_image_write_low_source(unsigned s)
 }
 
 /* A standalone layer occupies a whole sampler word, or is already folded into
- * an AGX3B packed level word (layer 0). A register level, minimum or dynamic
+ * a packed AGX3 level word (layer 0). A register level, minimum or dynamic
  * offset needs its own bits of the same word.
  */
 static inline bool

@@ -133,8 +133,7 @@ agx_validate_sources(agx_instr *I, enum agx_isa_encoding enc)
                          (s == 0 || s == 6 ||
                           (s == 7 && I->dim == AGX_DIM_3D &&
                            src.size == AGX_SIZE_32))) ||
-                        (enc == AGX_ISA_ENCODING_AGX3B && s == 1 &&
-                         agx3b_has_level_word(I))))))) {
+                        (s == 1 && agx3b_has_level_word(I))))))) {
             /* AGX3B/AGX3C direct immediate staging (`clr` / `ldimm`) carries an
              * arbitrary 32-bit raw bit pattern in `src.value`. */
             agx_validate_assert(src.size == AGX_SIZE_32 && !src.abs &&

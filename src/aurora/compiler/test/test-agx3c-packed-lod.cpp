@@ -720,3 +720,158 @@ TEST(M5PackedLOD, G18GLoopInvariantAndPostCseScalarLodPacks)
       ralloc_free(mem);
    }
 }
+
+/* Non-G18G AGX3C folds exact constant LODs/biases directly into SMP f29 across
+ * compute (2D, 2D_ARRAY, 3D), fragment 2D_ARRAY, and immediate-offset samples,
+ * while keeping non-exact values, runtime offsets, shadows, and G18G
+ * (emit_agx3d) fail-closed. */
+TEST(M5PackedLOD, FoldConstantLodsAcrossComputeArrayAndImmediateOffset)
+{
+   struct fold_case {
+      const char *name;
+      mesa_shader_stage stage;
+      enum agx_dim dim;
+      enum agx_lod_mode mode;
+      uint16_t half_bits;
+      bool shadow;
+      bool offset;
+      uint16_t offset_xyz;
+      bool pre_packed;
+      bool g18g;
+      bool expect_fold;
+      uint64_t expect_f139;
+      uint64_t expect_f29;
+   };
+   const fold_case cases[] = {
+      {"compute 2D txl 2.0", MESA_SHADER_COMPUTE, AGX_DIM_2D,
+       AGX_LOD_MODE_LOD_MIN, 0x4000, false, false, 0, false, false, true, 2,
+       128},
+      {"compute 3D txl 1.5 (pre-packed)", MESA_SHADER_COMPUTE, AGX_DIM_3D,
+       AGX_LOD_MODE_LOD_MIN, 0x3e00, false, false, 0, true, false, true, 2, 96},
+      {"compute 2D_ARRAY txl 2.0", MESA_SHADER_COMPUTE, AGX_DIM_2D_ARRAY,
+       AGX_LOD_MODE_LOD_MIN, 0x4000, false, false, 0, false, false, true, 2,
+       128},
+      {"fragment 2D_ARRAY txb -0.5", MESA_SHADER_FRAGMENT, AGX_DIM_2D_ARRAY,
+       AGX_LOD_MODE_AUTO_LOD_BIAS, 0xb800, false, false, 0, false, false, true,
+       1, (uint64_t)(-32 & 0xfff)},
+      {"compute 2D txl 1.0 + imm offset", MESA_SHADER_COMPUTE, AGX_DIM_2D,
+       AGX_LOD_MODE_LOD_MIN, 0x3c00, false, true, 0x11, false, false, true, 2,
+       64},
+      {"fragment 2D txb 1.0 + imm offset", MESA_SHADER_FRAGMENT, AGX_DIM_2D,
+       AGX_LOD_MODE_AUTO_LOD_BIAS, 0x3c00, false, true, 0x11, false, false,
+       true, 1, 64},
+      /* Negative / fail-closed cases */
+      {"non-exact 0.3 stays unpacked", MESA_SHADER_COMPUTE, AGX_DIM_2D,
+       AGX_LOD_MODE_LOD_MIN, 0x34cd, false, false, 0, false, false, false, 0,
+       0},
+      {"runtime offset does not fold", MESA_SHADER_COMPUTE, AGX_DIM_2D,
+       AGX_LOD_MODE_LOD_MIN, 0x4000, false, true, 0, false, false, false, 0, 0},
+      {"shadow does not fold", MESA_SHADER_FRAGMENT, AGX_DIM_2D,
+       AGX_LOD_MODE_LOD_MIN, 0x4000, true, false, 0, false, false, false, 0, 0},
+      {"G18G compute 2D fails closed", MESA_SHADER_COMPUTE, AGX_DIM_2D,
+       AGX_LOD_MODE_LOD_MIN, 0x4000, false, false, 0, false, true, false, 0, 0},
+      {"G18G compute 3D fails closed", MESA_SHADER_COMPUTE, AGX_DIM_3D,
+       AGX_LOD_MODE_LOD_MIN, 0x3e00, false, false, 0, false, true, false, 0, 0},
+      {"G18G fragment 2D_ARRAY fails closed", MESA_SHADER_FRAGMENT,
+       AGX_DIM_2D_ARRAY, AGX_LOD_MODE_AUTO_LOD_BIAS, 0xb800, false, false, 0,
+       false, true, false, 0, 0},
+      {"G18G fragment imm offset fails closed", MESA_SHADER_FRAGMENT,
+       AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x3c00, false, true, 0x11, false, true,
+       false, 0, 0},
+   };
+
+   for (const fold_case &c : cases) {
+      SCOPED_TRACE(c.name);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = c.g18g ? AGX_CHIP_G18G : AGX_CHIP_G17S;
+      key.dev.emit_agx3d = c.g18g;
+      key.fs.ignore_tib_dependencies = true;
+      b->shader->key = &key;
+      b->shader->stage = c.stage;
+      b->shader->nir = nir_shader_create(mem, c.stage, &agx_nir_options);
+
+      const unsigned ncoords =
+         (c.dim == AGX_DIM_2D_ARRAY || c.dim == AGX_DIM_3D) ? 3 : 2;
+      agx_index coord_ch[3];
+      for (unsigned i = 0; i < ncoords; ++i)
+         coord_ch[i] = agx_preload(b, agx_register(8 + 2 * i, AGX_SIZE_32));
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, ncoords);
+      agx_instr *collect = agx_collect_to(b, coords, ncoords);
+      for (unsigned i = 0; i < ncoords; ++i)
+         collect->src[i] = coord_ch[i];
+      agx_index lod = agx_mov_imm(b, 16, c.half_bits);
+      if (c.pre_packed) {
+         agx_index packed = agx_temp(b->shader, AGX_SIZE_32);
+         agx_pack_sampler_lod_agx3_to(b, packed, lod);
+         lod = packed;
+      }
+      agx_index cmp_off = agx_null();
+      if (c.shadow) {
+         cmp_off = agx_temp(b->shader, AGX_SIZE_32);
+         agx_preload_to(b, cmp_off, agx_register(16, AGX_SIZE_32));
+      } else if (c.offset) {
+         cmp_off = c.offset_xyz ? agx_immediate32(c.offset_xyz)
+                                : agx_preload(b, agx_register(16, AGX_SIZE_32));
+      }
+
+      agx_index res = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *I = agx_texture_sample_to(
+         b, res, coords, lod, agx_zero(), agx_immediate(0), agx_immediate(0),
+         cmp_off, c.dim, c.mode, c.shadow ? 1 : 15, c.offset, c.shadow, false,
+         AGX_GATHER_NONE, false);
+      I->offset_xyz = c.offset_xyz;
+      I->memory_is_packed = c.pre_packed;
+      agx_device_store(b, res, agx_uniform(0, AGX_SIZE_64), agx_zero(),
+                       AGX_FORMAT_I32, c.shadow ? 1 : 15, 0, false);
+      agx_stop(b);
+
+      agx_lower_uniform_sources(b->shader);
+      agx_dce(b->shader, true);
+
+      if (c.expect_fold) {
+         ASSERT_EQ(I->src[1].type, AGX_INDEX_IMMEDIATE);
+         EXPECT_FALSE(I->memory_is_packed);
+         unsigned packs = 0;
+         agx_foreach_instr_global(b->shader, J)
+            packs += J->op == AGX_OPCODE_PACK_SAMPLER_LOD_AGX3;
+         EXPECT_EQ(packs, 0u);
+
+         /* Pack and verify decoded AGX3C SMP immediate-LOD fields. */
+         agx_validate(b->shader, "agx3c folded constant lod");
+         agx_ra(b->shader);
+         ASSERT_FALSE(b->shader->ra_failed);
+         agx_lower_pseudo(b->shader);
+         util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         const uint8_t *code = (const uint8_t *)bin.data;
+         unsigned smps = 0;
+         for (size_t off = 0; off < bin.size;) {
+            const signed len = agx3c_instr_length(code + off, bin.size - off,
+                                                  NULL);
+            ASSERT_GT(len, 0);
+            uint64_t f[AGX3_MAX_FIELDS] = {0};
+            if (agx3_decode(&agx3c_table, code + off, len, AGX3_MN_smp, f) >=
+                0) {
+               EXPECT_EQ(f[139], c.expect_f139);
+               EXPECT_EQ(f[29], c.expect_f29);
+               if (c.offset_xyz) {
+                  EXPECT_EQ(f[51], 1u);
+                  EXPECT_EQ(f[43], c.offset_xyz);
+               }
+               smps++;
+            }
+            off += len;
+         }
+         EXPECT_EQ(smps, 1u);
+         util_dynarray_fini(&bin);
+      } else {
+         EXPECT_EQ(I->src[1].type, AGX_INDEX_NORMAL);
+      }
+
+      ralloc_free(mem);
+   }
+}

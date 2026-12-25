@@ -12413,7 +12413,7 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    const bool level_word = instr->backend_flags & AGX_TEXTURE_FLAG_LEVEL_WORD;
    assert(!level_word ||
           (lod.size == AGX_SIZE_32 &&
-           b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B));
+           agx3_supports_level_word(&b->shader->key->dev)));
 
    agx_index dst = agx_def_index(&instr->def);
 
@@ -17954,8 +17954,8 @@ pre_preamble:
          NIR_PASS(_, nir, nir_opt_dce);
       }
 
-      if (agx3b)
-         NIR_PASS(pre_fuse_dirty, nir, agx_nir_pack_uniform_levels);
+      if (agx3b || (m5 && !g18_scans))
+         NIR_PASS(pre_fuse_dirty, nir, agx_nir_pack_uniform_levels_ex, m5);
 
       if (ts_count && state_promotion)
          *ts_count = sizes[1];

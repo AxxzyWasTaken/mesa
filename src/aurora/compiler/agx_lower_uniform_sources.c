@@ -655,18 +655,37 @@ agx3c_exact_lod_immediate(float value, bool explicit_lod, uint8_t *immediate)
    return true;
 }
 
-/* A 2D or 3D sample without extras, whose level or bias is a value, packed or
- * not. */
+/* A sample whose constant level or bias can be folded into SMP's immediate
+ * x64 operand on AGX3C. G18G keeps its fragment-only plain 2D/3D gate; non-G18G
+ * AGX3C also encodes immediate explicit levels in compute and across 2D_ARRAY
+ * and immediate-offset samples (driver ABI stages array layers in bank + 6,
+ * leaving f29 for immediate LOD/bias and f43 for immediate offsets). */
 static bool
-is_plain_lod_sample(const agx_instr *I)
+agx3c_foldable_lod_sample(const agx_instr *I, enum mesa_shader_stage stage,
+                          bool g18g)
 {
-   return I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->nr_srcs == 6 &&
-          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_3D) &&
-          !I->shadow && !I->offset && !I->sparse && !I->query_lod &&
-          I->gather == AGX_GATHER_NONE &&
+   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->nr_srcs != 6 || I->shadow ||
+       I->sparse || I->query_lod || I->gather != AGX_GATHER_NONE ||
+       I->src[1].type != AGX_INDEX_NORMAL)
+      return false;
+
+   if (g18g) {
+      return stage == MESA_SHADER_FRAGMENT &&
+             (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_3D) && !I->offset &&
+             (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+              I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS);
+   }
+
+   if (I->dim != AGX_DIM_2D && I->dim != AGX_DIM_2D_ARRAY &&
+       I->dim != AGX_DIM_3D)
+      return false;
+   if (I->offset && I->offset_xyz == 0)
+      return false;
+   if (stage == MESA_SHADER_COMPUTE)
+      return I->lod_mode == AGX_LOD_MODE_LOD_MIN;
+   return stage == MESA_SHADER_FRAGMENT &&
           (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
-           I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
-          I->src[1].type == AGX_INDEX_NORMAL;
+           I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS);
 }
 
 /* Recover an exactly representable immediate before live-parameter
@@ -674,13 +693,15 @@ is_plain_lod_sample(const agx_instr *I)
 static void
 agx3c_fold_constant_lods(agx_context *ctx)
 {
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->stage != MESA_SHADER_FRAGMENT || !ctx->alloc)
+   const bool g18g = ctx->key->dev.emit_agx3d;
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C || !ctx->alloc ||
+       (ctx->stage != MESA_SHADER_FRAGMENT &&
+        (g18g || ctx->stage != MESA_SHADER_COMPUTE)))
       return;
 
    bool has_candidate = false;
    agx_foreach_instr_global(ctx, I) {
-      if (is_plain_lod_sample(I)) {
+      if (agx3c_foldable_lod_sample(I, ctx->stage, g18g)) {
          has_candidate = true;
          break;
       }
@@ -702,7 +723,7 @@ agx3c_fold_constant_lods(agx_context *ctx)
    }
 
    agx_foreach_instr_global(ctx, I) {
-      if (!is_plain_lod_sample(I))
+      if (!agx3c_foldable_lod_sample(I, ctx->stage, g18g))
          continue;
 
       agx_index lod = I->src[1];
@@ -2662,12 +2683,13 @@ agx_lower_uniform_sources(agx_context *ctx)
             I->src[s].size == AGX_SIZE_32 && !(I->src[s].value & 1) &&
             I->src[s].value < 512 && !I->src[s].abs && !I->src[s].neg &&
             !I->src[s].memory;
-         /* AGX3B stages a packed level/bias word (AGX_TEXTURE_FLAG_LEVEL_WORD)
-          * at bank + 6 directly from the uniform file via copy_uniform without
-          * materializing a GPR copy. Kept out of agx_instr_accepts_uniform()
-          * so constant promotion never redirects ordinary LOD operands. */
-         const bool keep_agx3b_level_word_uniform =
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+         /* AGX3B and non-G18G AGX3C stage a packed level/bias word
+          * (AGX_TEXTURE_FLAG_LEVEL_WORD) at bank + 6 directly from the uniform
+          * file via copy_uniform without materializing a GPR copy. Kept out of
+          * agx_instr_accepts_uniform() so constant promotion never redirects
+          * ordinary LOD operands. */
+         const bool keep_agx3_level_word_uniform =
+            agx3_supports_level_word(&ctx->key->dev) &&
             !ctx->is_preamble && s == 1 && agx3b_has_level_word(I) &&
             I->src[1].type == AGX_INDEX_UNIFORM &&
             I->src[1].size == AGX_SIZE_32 && agx_channels(I->src[1]) == 1 &&
@@ -2675,7 +2697,7 @@ agx_lower_uniform_sources(agx_context *ctx)
             !I->src[1].abs && !I->src[1].neg && !I->src[1].memory;
          if (I->src[s].type == AGX_INDEX_UNIFORM && !select_uniform_flag &&
              !select_uniform_comparand && !select_uniform_alternative &&
-             !keep_agx3_collect_uniform && !keep_agx3b_level_word_uniform &&
+             !keep_agx3_collect_uniform && !keep_agx3_level_word_uniform &&
              (s == first_uniform ||
               copy_minmax || copy_float_uniforms || copy_float_modifier ||
               copy_compare_uniform || copy_tex || copy_st_vary_uniform ||

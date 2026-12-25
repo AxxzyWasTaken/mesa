@@ -291,6 +291,8 @@ bool agx_nir_lower_g17p_texture_early(struct nir_shader *s,
 /* For a driver that describes every sampled 2D view as a 2D array (hk): 2D
  * operations sample layer 0 of one. */
 bool agx_nir_lower_g17p_2d_to_array(struct nir_shader *s);
+bool agx_nir_pack_uniform_levels_ex(struct nir_shader *s,
+                                    bool allow_half_stores);
 bool agx_nir_pack_uniform_levels(struct nir_shader *s);
 bool agx_nir_lower_agx3d_texture_early(struct nir_shader *s,
                                       bool support_lod_bias,

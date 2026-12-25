@@ -173,7 +173,7 @@ m5_xy_sample(enum agx_isa_encoding enc, const agx_instr *I, bool producer,
           !level.neg && level.size == AGX_SIZE_32 && agx_channels(level) == 1 &&
           !(level.value & 1) && level.value < packed_limit)
          return true;
-      if (allow_unpacked_level && m5_direct_stage_src(level))
+      if (m5_direct_stage_src(level))
          return true;
    }
    const unsigned unpacked_limit = enc == AGX_ISA_ENCODING_AGX3B ? 192u : 128u;
@@ -707,6 +707,51 @@ agx3b_scalar_publication_source(agx_index src, bool immutable_uniforms)
           (immutable_uniforms && agx3b_scalar_pub_uniform(src));
 }
 
+/* Peel split(collect(v0, v1, ...)).c back to v_c in SSA. On AGX3C,
+ * agx3c_private_tex_coords() wraps shared coordinate vectors in split+collect
+ * before scalar publication lowering; peeling lets shared-UV samples
+ * deduplicate into one scalar publication and resolve direct uniform/immediate
+ * components symmetrically. */
+static agx_index
+agx3_peel_split_collect(agx_index src, agx_instr *const *defs,
+                        bool immutable_uniforms)
+{
+   for (unsigned depth = 0; depth < 4; ++depth) {
+      if (src.type != AGX_INDEX_NORMAL || src.memory || src.abs || src.neg ||
+          src.size != AGX_SIZE_32 || agx_channels(src) != 1)
+         break;
+
+      agx_instr *def = defs[src.value];
+      if (!def || def->op != AGX_OPCODE_SPLIT ||
+          def->src[0].type != AGX_INDEX_NORMAL)
+         break;
+
+      agx_instr *vec = defs[def->src[0].value];
+      if (!vec || vec->op != AGX_OPCODE_COLLECT)
+         break;
+
+      bool peeled = false;
+      agx_foreach_dest(def, d) {
+         if (def->dest[d].type == AGX_INDEX_NORMAL &&
+             def->dest[d].value == src.value && d < vec->nr_srcs) {
+            agx_index elem = vec->src[d];
+            if ((elem.type == AGX_INDEX_NORMAL &&
+                 scalar_publication_source(elem)) ||
+                agx3b_scalar_pub_imm(elem) ||
+                (immutable_uniforms && agx3b_scalar_pub_uniform(elem))) {
+               elem.kill = elem.cache = elem.discard = false;
+               src = elem;
+               peeled = true;
+            }
+            break;
+         }
+      }
+      if (!peeled)
+         break;
+   }
+   return src;
+}
+
 static agx_index
 agx3b_resolve_scalar_pub_source(agx_index src, agx_instr *const *defs,
                                 bool immutable_uniforms)
@@ -715,7 +760,11 @@ agx3b_resolve_scalar_pub_source(agx_index src, agx_instr *const *defs,
        src.size != AGX_SIZE_32 || agx_channels(src) != 1)
       return src;
 
-   agx_instr *def = defs[src.value];
+   agx_index peeled = agx3_peel_split_collect(src, defs, immutable_uniforms);
+   if (peeled.type != AGX_INDEX_NORMAL)
+      return peeled;
+
+   agx_instr *def = defs[peeled.value];
    if (!def || def->nr_dests != 1 || def->dest[0].size != AGX_SIZE_32 ||
        agx_channels(def->dest[0]) != 1)
       return src;
@@ -940,14 +989,14 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
    if (!ctx->alloc)
       return false;
 
-   const bool is_agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+   const bool allow_level_word = agx3_supports_level_word(&ctx->key->dev);
    bool has_candidate = false;
    agx_foreach_instr_global(ctx, I) {
       if ((split_coords_candidate(I) &&
            (!is_g18g || g18g_split_coords_candidate(I)) &&
            (!zero_only || agx3_standalone_layer(I))) ||
           (!zero_only && I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
-           ((is_agx3b && agx3b_has_level_word(I) &&
+           ((allow_level_word && agx3b_has_level_word(I) &&
              I->src[1].type == AGX_INDEX_NORMAL) ||
             (!is_g18g && I->agx3_split_coords &&
              (I->src[0].type == AGX_INDEX_NORMAL ||
@@ -1006,7 +1055,7 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
    bool progress = false;
    agx_foreach_instr_global_safe(ctx, I) {
       if (!zero_only && I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
-         if (is_agx3b && agx3b_has_level_word(I) &&
+         if (allow_level_word && agx3b_has_level_word(I) &&
              I->src[1].type == AGX_INDEX_NORMAL) {
             agx_index level = agx3b_resolve_scalar_pub_source(
                I->src[1], defs, immutable_uniforms);
@@ -1388,8 +1437,8 @@ scalar_publication_lod_ok(const agx_instr *I, bool m5, bool compute)
 {
    assert(I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
           I->nr_srcs == (I->agx3_split_coords ? 8 : 6));
-   /* The word replaces the layer's, whatever wrote it. */
-   if (!m5 && agx3b_has_level_word(I))
+   /* The word replaces bank + 6; a 3D publication already uses src[2] for Z. */
+   if (I->dim != AGX_DIM_3D && agx3b_has_level_word(I))
       return !I->shadow;
 
    if (compute) {
@@ -1531,7 +1580,7 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
          bool eligible = scalar_texture_publication_candidate(I, m5, compute);
          const bool array = eligible && I->dim == AGX_DIM_2D_ARRAY;
          const bool three_d = eligible && m5 && I->dim == AGX_DIM_3D;
-         const bool level_word = eligible && !m5 && agx3b_has_level_word(I);
+         const bool level_word = eligible && !three_d && agx3b_has_level_word(I);
          /* The sampler also reads the word at bank + 6. */
          const bool whole_bank = array || level_word;
          bool reg_layer_array = false;
@@ -1539,14 +1588,23 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
          agx_index layer = agx_null();
          if (eligible) {
             if (array && I->agx3_split_coords) {
-               raw_x = I->src[0];
-               raw_y = I->src[6];
+               raw_x = agx3_peel_split_collect(I->src[0], defs,
+                                               immutable_uniforms);
+               raw_y = agx3_peel_split_collect(I->src[6], defs,
+                                               immutable_uniforms);
                if (agx3_tex_zero_layer(I)) {
                   layer = agx_zero();
                } else if (!level_word && scalar_publication_source(I->src[7])) {
-                  reg_layer_array = true;
-                  layer = I->src[7];
-                  layer.kill = layer.cache = layer.discard = false;
+                  agx_index peeled_layer =
+                     agx3_peel_split_collect(I->src[7], defs, false);
+                  if (peeled_layer.type == AGX_INDEX_NORMAL &&
+                      scalar_publication_source(peeled_layer)) {
+                     reg_layer_array = true;
+                     layer = peeled_layer;
+                     layer.kill = layer.cache = layer.discard = false;
+                  } else {
+                     eligible = false;
+                  }
                } else {
                   eligible = false;
                }
@@ -1556,18 +1614,24 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
                eligible &= collect && collect->op == AGX_OPCODE_COLLECT &&
                            collect->nr_srcs == want_srcs;
                if (eligible) {
-                  raw_x = collect->src[0];
-                  raw_y = collect->src[1];
+                  raw_x = agx3_peel_split_collect(collect->src[0], defs,
+                                                  immutable_uniforms);
+                  raw_y = agx3_peel_split_collect(collect->src[1], defs,
+                                                  immutable_uniforms);
                   if (three_d) {
-                     raw_z = collect->src[2];
+                     raw_z = agx3_peel_split_collect(collect->src[2], defs,
+                                                     immutable_uniforms);
                   } else if (array) {
-                     const agx_index raw_layer = collect->src[2];
+                     const agx_index raw_layer =
+                        agx3_peel_split_collect(collect->src[2], defs, false);
                      const agx_instr *layer_def =
                         raw_layer.type == AGX_INDEX_NORMAL
                            ? defs[raw_layer.value]
                            : NULL;
-                     if (layer_def && layer_def->op == AGX_OPCODE_MOV_IMM &&
-                         layer_def->imm == 0) {
+                     if ((raw_layer.type == AGX_INDEX_IMMEDIATE &&
+                          raw_layer.value == 0) ||
+                         (layer_def && layer_def->op == AGX_OPCODE_MOV_IMM &&
+                          layer_def->imm == 0)) {
                         layer = agx_zero();
                      } else if (!level_word &&
                                 raw_layer.type == AGX_INDEX_NORMAL &&
@@ -1894,7 +1958,7 @@ fma_staging_producer(const agx_instr *I, enum agx_isa_encoding enc,
 }
 
 static bool
-cleanup_single_use_texture_publications(agx_context *ctx, bool include_agx3b)
+cleanup_single_use_texture_publications(agx_context *ctx, bool include_direct)
 {
    const enum agx_isa_encoding enc = ctx->key->dev.encoding;
    if ((enc != AGX_ISA_ENCODING_AGX3B &&
@@ -1964,7 +2028,7 @@ cleanup_single_use_texture_publications(agx_context *ctx, bool include_agx3b)
             const bool cleanup_ok =
                (enc == AGX_ISA_ENCODING_AGX3C &&
                 !agx_is_g18g(&ctx->key->dev)) ||
-               (include_agx3b && enc == AGX_ISA_ENCODING_AGX3B) ||
+               (include_direct && enc == AGX_ISA_ENCODING_AGX3B) ||
                agx_is_reg_layer_array_publication(pub);
             if (!cleanup_ok)
                continue;
@@ -1976,13 +2040,14 @@ cleanup_single_use_texture_publications(agx_context *ctx, bool include_agx3b)
                  sample->dim != AGX_DIM_3D))
                continue;
             const bool pub_level_word =
-               enc == AGX_ISA_ENCODING_AGX3B && agx3b_has_level_word(pub);
+               agx3_supports_level_word(&ctx->key->dev) &&
+               agx3b_has_level_word(pub);
             if (pub_level_word &&
                 (sample->shadow || !agx_is_null(sample->src[1]) ||
                  pub->nr_srcs != 3))
                continue;
             const bool allow_direct =
-               include_agx3b && enc == AGX_ISA_ENCODING_AGX3B;
+               include_direct && agx3_supports_level_word(&ctx->key->dev);
             agx_index c0 = pub->src[0];
             agx_index c1 = pub->src[1];
             agx_index c2 = sample->dim == AGX_DIM_2D_ARRAY
@@ -1991,10 +2056,11 @@ cleanup_single_use_texture_publications(agx_context *ctx, bool include_agx3b)
             agx_index ref = sample->shadow ? pub->src[2] : agx_null();
             agx_index level = pub_level_word ? pub->src[2] : sample->src[1];
             if (allow_direct) {
-               /* Split AGX3B samples accept plain SSA registers, aligned
-                * 32-bit uniforms, and 32-bit immediates for x, y, 3D z, and
-                * packed level words. Non-published shadow comparators and
-                * register array layers still require plain SSA registers. */
+               /* Split AGX3B / non-G18G AGX3C samples accept plain SSA
+                * registers, aligned 32-bit uniforms, and 32-bit immediates for
+                * x, y, 3D z, and packed level words. Non-published shadow
+                * comparators and register array layers still require plain SSA
+                * registers. */
                if (!agx3b_scalar_publication_source(c0, true) ||
                    !agx3b_scalar_publication_source(c1, true) ||
                    (sample->dim == AGX_DIM_3D &&
@@ -2073,7 +2139,7 @@ cleanup_single_use_texture_publications(agx_context *ctx, bool include_agx3b)
 bool
 agx3_cleanup_single_use_texture_publications(agx_context *ctx)
 {
-   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
+   if (!agx3_supports_level_word(&ctx->key->dev))
       return false;
    return cleanup_single_use_texture_publications(ctx, true);
 }

@@ -4552,15 +4552,21 @@ level_uniform_load(nir_intrinsic_instr *load, bool preamble)
    return kind;
 }
 
-/* AGX3B's sampler reads a register level or bias, and the layer of an array,
- * from one staged word (pack_g17p_lod_field). A level that is the same for the
- * whole draw, such as the sampler bias D3D adds to every SampleLevel(), would
- * be moved to a register and packed by every invocation. Let the constant
- * program store the finished word, which publications and direct-staged
- * samples copy straight from the uniform file.
+/* AGX3B and non-G18G AGX3C samplers read a register level or bias, and the
+ * layer of an array, from one staged word at bank + 6 (pack_g17p_lod_field).
+ * A level that is the same for the whole draw, such as the sampler bias D3D
+ * adds to every SampleLevel(), would otherwise be moved to a register and
+ * packed by every invocation. Let the constant program store the finished word,
+ * which publications and direct-staged samples copy straight from the uniform
+ * file.
+ *
+ * When `allow_half_stores` is set (non-G18G AGX3C, where def_size_agx3()
+ * reserves an aligned 2-half slot [h, h+1] for scalar 16-bit general exports
+ * without widening them to 32-bit stores), aligned even-base 16x1 stores whose
+ * upper half h+1 is neither read nor written are also eligible.
  */
 bool
-agx_nir_pack_uniform_levels(nir_shader *s)
+agx_nir_pack_uniform_levels_ex(nir_shader *s, bool allow_half_stores)
 {
    if (s->info.stage != MESA_SHADER_FRAGMENT &&
        s->info.stage != MESA_SHADER_COMPUTE)
@@ -4607,7 +4613,9 @@ agx_nir_pack_uniform_levels(nir_shader *s)
       return false;
 
    /* The word needs both halves of an aligned general uniform, with every
-    * preamble write overlapping [h, h+1] being an aligned 32x1 store to h. */
+    * preamble write overlapping [h, h+1] being an aligned 32x1 or 16x1 store
+    * to h (def_size_agx3 reserves the aligned pair [h, h+1] for scalar 16-bit
+    * exports, leaving h+1 unused on AGX3C where half exports are not widened). */
    bool has_store[AGX_NUM_UNIFORMS] = {false};
    bool bad_store[AGX_NUM_UNIFORMS] = {false};
    nir_foreach_block(block, preamble) {
@@ -4623,9 +4631,11 @@ agx_nir_pack_uniform_levels(nir_shader *s)
          const nir_def *value = store->src[0].ssa;
          const unsigned halves =
             MAX2(value->bit_size / 16, 1) * value->num_components;
-         const bool word = value->bit_size == 32 &&
-                           value->num_components == 1 && !(base & 1) &&
-                           base + 1 < AGX_NUM_UNIFORMS;
+         const bool word =
+            (value->bit_size == 32 ||
+             (allow_half_stores && value->bit_size == 16)) &&
+            value->num_components == 1 && !(base & 1) &&
+            base + 1 < AGX_NUM_UNIFORMS;
          if (word) {
             has_store[base] = true;
          } else {
@@ -4677,7 +4687,7 @@ agx_nir_pack_uniform_levels(nir_shader *s)
          last_val[base >> 1] = orig;
 
          b.cursor = nir_before_instr(instr);
-         nir_def *level = nir_u2u16(&b, orig);
+         nir_def *level = orig->bit_size == 16 ? orig : nir_u2u16(&b, orig);
          nir_src_rewrite(
             &store->src[0],
             pack_g17p_lod_field(
@@ -4717,6 +4727,12 @@ agx_nir_pack_uniform_levels(nir_shader *s)
       nir_progress(true, impl, nir_metadata_control_flow);
    }
    return true;
+}
+
+bool
+agx_nir_pack_uniform_levels(nir_shader *s)
+{
+   return agx_nir_pack_uniform_levels_ex(s, false);
 }
 
 bool

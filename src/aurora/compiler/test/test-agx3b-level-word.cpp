@@ -328,10 +328,13 @@ struct native {
    agx_builder *b;
    std::vector<agx_index> colors;
 
-   native(mesa_shader_stage stage = MESA_SHADER_FRAGMENT)
+   native(mesa_shader_stage stage = MESA_SHADER_FRAGMENT,
+          enum agx_isa_encoding enc = AGX_ISA_ENCODING_AGX3B,
+          enum agx_chip chip = AGX_CHIP_G17P, bool emit_agx3d = false)
    {
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-      key.dev.chip = AGX_CHIP_G17P;
+      key.dev.encoding = enc;
+      key.dev.chip = chip;
+      key.dev.emit_agx3d = emit_agx3d;
       key.fs.ignore_tib_dependencies = true;
       b = agx_test_builder(mem);
       b->shader->key = &key;
@@ -385,13 +388,15 @@ struct native {
       return out;
    }
 
-   std::vector<uint8_t> pack()
+   std::vector<uint8_t> pack(bool reg_cache = false)
    {
       agx_validate(b->shader, "level word");
       agx_ra(b->shader);
       if (b->shader->ra_failed)
          return {};
       agx_lower_pseudo(b->shader);
+      if (reg_cache)
+         agx_opt_register_cache(b->shader);
       util_dynarray bin = UTIL_DYNARRAY_INIT;
       std::vector<uint8_t> code;
       if (agx3_pack_binary(b->shader, &bin))
@@ -1169,4 +1174,435 @@ TEST_F(AGX3BLevelWord, WideStagingPreservesStageCacheReuse)
    EXPECT_EQ(pack_smpir, 1u);
    util_dynarray_fini(&bin);
    ralloc_free(mem);
+}
+
+/* On non-G18G AGX3C, def_size_agx3() reserves an aligned 2-half slot [h, h+1]
+ * for scalar 16-bit preamble exports without widening them. Verify that
+ * agx_nir_pack_uniform_levels_ex(..., true) packs aligned even-base 16-bit
+ * stores across 2D, layer-0 2D_ARRAY, shadow, and 3D samples while still
+ * refusing odd bases and any conflict on the upper half h+1. */
+TEST_F(AGX3BLevelWord, AGX3CHalfStoreUniformLevels)
+{
+   struct {
+      mesa_shader_stage stage;
+      nir_texop op;
+      glsl_sampler_dim dim;
+      bool array;
+      bool shadow;
+      float level;
+      uint32_t word;
+   } cases[] = {
+      {MESA_SHADER_FRAGMENT, nir_texop_txl, GLSL_SAMPLER_DIM_2D, false, false,
+       2.5f, 160u << 16},
+      {MESA_SHADER_FRAGMENT, nir_texop_txb, GLSL_SAMPLER_DIM_2D, false, false,
+       -1.0f, (uint32_t)(-64 & 0xfff) << 16},
+      {MESA_SHADER_COMPUTE, nir_texop_txl, GLSL_SAMPLER_DIM_2D, false, false,
+       1.5f, 96u << 16},
+      {MESA_SHADER_FRAGMENT, nir_texop_txl, GLSL_SAMPLER_DIM_2D, true, false,
+       2.0f, 128u << 16},
+      {MESA_SHADER_FRAGMENT, nir_texop_txl, GLSL_SAMPLER_DIM_2D, false, true,
+       1.0f, 64u << 16},
+      {MESA_SHADER_FRAGMENT, nir_texop_txl, GLSL_SAMPLER_DIM_2D, true, true,
+       1.0f, 64u << 16},
+      {MESA_SHADER_COMPUTE, nir_texop_txl, GLSL_SAMPLER_DIM_3D, false, false,
+       3.0f, 192u << 16},
+      {MESA_SHADER_FRAGMENT, nir_texop_txb, GLSL_SAMPLER_DIM_3D, false, false,
+       0.5f, 32u << 16},
+   };
+
+   for (const auto &c : cases) {
+      program p = begin(c.stage);
+      sample s;
+      s.op = c.op;
+      s.dim = c.dim;
+      s.array = c.array;
+      s.shadow = c.shadow;
+      add_sample(p, s);
+      nir_builder *pb = &p.preamble;
+      nir_store_preamble(pb, nir_imm_floatN_t(pb, c.level, 16),
+                         .base = LEVEL_BASE);
+
+      /* Default (allow_half_stores = false) stays fail-closed. */
+      EXPECT_FALSE(agx_nir_pack_uniform_levels(p.nir));
+
+      ASSERT_TRUE(agx_nir_pack_uniform_levels_ex(p.nir, true));
+      nir_validate_shader(p.nir, "agx3c half store level word");
+      EXPECT_EQ(stored_word(p.nir), c.word);
+      EXPECT_TRUE(p.tex[0]->backend_flags & AGX_TEXTURE_FLAG_LEVEL_WORD);
+      EXPECT_EQ(level_of(p.tex[0])->bit_size, 32u);
+      /* Idempotent: already-widened word is not repacked. */
+      EXPECT_FALSE(agx_nir_pack_uniform_levels_ex(p.nir, true));
+      ralloc_free(p.nir);
+   }
+
+   /* Negative boundaries for allow_half_stores = true. */
+   auto refuses_half = [](const char *what,
+                          const std::function<void(program &)> &fill) {
+      program p = begin(MESA_SHADER_FRAGMENT);
+      fill(p);
+      EXPECT_FALSE(agx_nir_pack_uniform_levels_ex(p.nir, true)) << what;
+      nir_validate_shader(p.nir, what);
+      for (nir_tex_instr *tex : p.tex) {
+         EXPECT_FALSE(tex->backend_flags & AGX_TEXTURE_FLAG_LEVEL_WORD) << what;
+         EXPECT_EQ(level_of(tex)->bit_size, 16u) << what;
+      }
+      ralloc_free(p.nir);
+   };
+
+   refuses_half("odd half base", [](program &p) {
+      sample s;
+      s.base = LEVEL_BASE + 1;
+      add_sample(p, s);
+      nir_store_preamble(&p.preamble, nir_imm_floatN_t(&p.preamble, 2.0f, 16),
+                         .base = LEVEL_BASE + 1);
+   });
+   refuses_half("upper half read", [](program &p) {
+      add_sample(p, {});
+      nir_def *other =
+         nir_load_preamble(&p.main, 1, 16, .base = LEVEL_BASE + 1);
+      nir_fadd_imm(&p.main, other, 1.0);
+      nir_store_preamble(&p.preamble, nir_imm_floatN_t(&p.preamble, 2.0f, 16),
+                         .base = LEVEL_BASE);
+   });
+   refuses_half("upper half written", [](program &p) {
+      add_sample(p, {});
+      nir_store_preamble(&p.preamble, nir_imm_floatN_t(&p.preamble, 2.0f, 16),
+                         .base = LEVEL_BASE);
+      nir_store_preamble(&p.preamble, nir_imm_floatN_t(&p.preamble, 1.0f, 16),
+                         .base = LEVEL_BASE + 1);
+   });
+   refuses_half("conflicting wide store", [](program &p) {
+      add_sample(p, {});
+      nir_store_preamble(&p.preamble, nir_imm_floatN_t(&p.preamble, 2.0f, 16),
+                         .base = LEVEL_BASE);
+      nir_store_preamble(&p.preamble, nir_imm_int64(&p.preamble, 0),
+                         .base = LEVEL_BASE);
+   });
+}
+
+/* Non-G18G AGX3C supports packed level-word publications (2D/2D_ARRAY), direct
+ * split-coord bank+6 staging via copy_uniform/clr/ldimm/copy_hints (including
+ * shadow and 3D without colliding with 3D Z), single-use publication cleanup,
+ * and keeps G18G (emit_agx3d) fail-closed. */
+TEST_F(AGX3BLevelWord, AGX3CPublicationsDirectStagingAndG18GFailClosed)
+{
+   auto decode_agx3c_smp_fields = [](const std::vector<uint8_t> &code,
+                                     uint64_t out[AGX3_MAX_FIELDS],
+                                     unsigned *pack_smpirs) -> unsigned {
+      unsigned smps = 0;
+      *pack_smpirs = 0;
+      for (size_t at = 0; at < code.size();) {
+         const signed len =
+            agx3c_instr_length(code.data() + at, code.size() - at, NULL);
+         EXPECT_GT(len, 0);
+         if (len <= 0)
+            return 0;
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form = agx3_decode(&agx3c_table, code.data() + at, len,
+                                          AGX3_MN_NONE, f);
+         if (form >= 0) {
+            if (agx3c_table.forms[form].mnemonic == AGX3_MN_smp) {
+               memcpy(out, f, sizeof(f));
+               smps++;
+            } else if (agx3c_table.forms[form].mnemonic ==
+                       AGX3_MN_pack_smpir) {
+               (*pack_smpirs)++;
+            }
+         }
+         at += len;
+      }
+      return smps;
+   };
+
+   /* 1. Shared publications on AGX3C stage the level word at half 6 via
+    * copy_uniform and match a register-level reference SMP encoding. */
+   for (const shape &c : shapes) {
+      native n(c.stage, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S);
+      agx_index x = agx_preload(n.b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(n.b, agx_register(2, AGX_SIZE_32));
+      n.sample(x, y, agx_uniform(40, AGX_SIZE_32), true, c.mode, c.dim);
+      n.sample(x, y, agx_uniform(40, AGX_SIZE_32), true, c.mode, c.dim);
+      n.finish();
+
+      ASSERT_TRUE(agx3_lower_scalar_texture_publications(n.b->shader));
+      EXPECT_EQ(n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3).size(), 1u);
+      agx_dce(n.b->shader, true);
+      const std::vector<uint8_t> code = n.pack();
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+      unsigned copies = 0, clears = 0;
+      for (unsigned slot = 1; slot <= 8; ++slot) {
+         uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
+         if (agx3_stage_copy_uniform(AGX_ISA_ENCODING_AGX3C, 6, 40, slot, 0,
+                                     bytes, &len))
+            copies += count_bytes(code, bytes, len);
+         if (agx3_stage_clr(AGX_ISA_ENCODING_AGX3C, 6, false, slot, 0, bytes,
+                            &len))
+            clears += count_bytes(code, bytes, len);
+      }
+      EXPECT_EQ(copies, 1u);
+      EXPECT_EQ(clears, 0u);
+      EXPECT_EQ(n.b->shader->agx3_staging_halfs, 8u);
+
+      uint64_t f_word[AGX3_MAX_FIELDS] = {0}, f_ref[AGX3_MAX_FIELDS] = {0};
+      unsigned word_packs = 0, ref_packs = 0;
+      EXPECT_EQ(decode_agx3c_smp_fields(code, f_word, &word_packs), 2u);
+      EXPECT_EQ(word_packs, 0u);
+
+      native half(c.stage, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S);
+      x = agx_preload(half.b, agx_register(0, AGX_SIZE_32));
+      y = agx_preload(half.b, agx_register(2, AGX_SIZE_32));
+      half.sample(x, y, agx_mov(half.b, agx_uniform(40, AGX_SIZE_16)), false,
+                  c.mode, c.dim);
+      half.finish();
+      const std::vector<uint8_t> ref_code = half.pack(true);
+      ASSERT_FALSE(ref_code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(decode_agx3c_smp_fields(ref_code, f_ref, &ref_packs), 1u);
+      EXPECT_EQ(f_word[139], f_ref[139]);
+      EXPECT_EQ(f_word[77], f_ref[77]);
+      EXPECT_EQ(f_word[143], f_ref[143]);
+   }
+
+   /* 2. Unpublished split-coord AGX3C samples (2D, 2D_ARRAY, 2D shadow,
+    * 2D_ARRAY shadow, and 3D) stage uniform level words directly at bank + 6
+    * via copy_uniform with zero pack_smpir; 3D level-word samples stay out of
+    * 3-src publications so Z and level_word never collide. */
+   struct {
+      mesa_shader_stage stage;
+      enum agx_lod_mode mode;
+      enum agx_dim dim;
+      bool shadow;
+   } direct_cases[] = {
+      {MESA_SHADER_FRAGMENT, AGX_LOD_MODE_LOD_MIN, AGX_DIM_2D, false},
+      {MESA_SHADER_FRAGMENT, AGX_LOD_MODE_AUTO_LOD_BIAS, AGX_DIM_2D, false},
+      {MESA_SHADER_COMPUTE, AGX_LOD_MODE_LOD_MIN, AGX_DIM_2D_ARRAY, false},
+      {MESA_SHADER_FRAGMENT, AGX_LOD_MODE_LOD_MIN, AGX_DIM_2D, true},
+      {MESA_SHADER_FRAGMENT, AGX_LOD_MODE_AUTO_LOD_BIAS, AGX_DIM_2D, true},
+      {MESA_SHADER_FRAGMENT, AGX_LOD_MODE_LOD_MIN, AGX_DIM_2D_ARRAY, true},
+      {MESA_SHADER_FRAGMENT, AGX_LOD_MODE_AUTO_LOD_BIAS, AGX_DIM_2D_ARRAY, true},
+      {MESA_SHADER_FRAGMENT, AGX_LOD_MODE_LOD_MIN, AGX_DIM_3D, false},
+      {MESA_SHADER_FRAGMENT, AGX_LOD_MODE_AUTO_LOD_BIAS, AGX_DIM_3D, false},
+      {MESA_SHADER_COMPUTE, AGX_LOD_MODE_LOD_MIN, AGX_DIM_3D, false},
+   };
+   for (const auto &c : direct_cases) {
+      native n(c.stage, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S);
+      agx_index x = agx_preload(n.b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(n.b, agx_register(2, AGX_SIZE_32));
+      agx_index z = c.dim == AGX_DIM_3D
+                       ? agx_preload(n.b, agx_register(4, AGX_SIZE_32))
+                       : agx_null();
+      agx_index ref = c.shadow ? agx_preload(n.b, agx_register(6, AGX_SIZE_32))
+                               : agx_null();
+      n.sample(x, y, agx_uniform(40, AGX_SIZE_32), true, c.mode, c.dim,
+               c.shadow, z, ref);
+      n.finish();
+
+      agx_lower_uniform_sources(n.b->shader);
+      agx3_fold_m5_zero_layers(n.b->shader);
+      if (c.dim == AGX_DIM_3D) {
+         EXPECT_FALSE(agx3_lower_scalar_texture_publications(n.b->shader));
+      }
+      agx3_split_texture_coordinates(n.b->shader);
+      agx_dce(n.b->shader, true);
+
+      auto samples = n.find(AGX_OPCODE_TEXTURE_SAMPLE);
+      ASSERT_EQ(samples.size(), 1u);
+      EXPECT_EQ(samples[0]->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(samples[0]->src[1].value, 40u);
+
+      const std::vector<uint8_t> code = n.pack();
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+      unsigned copies = 0;
+      for (unsigned slot = 1; slot <= 8; ++slot) {
+         uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
+         if (agx3_stage_copy_uniform(AGX_ISA_ENCODING_AGX3C, 6, 40, slot, 0,
+                                     bytes, &len))
+            copies += count_bytes(code, bytes, len);
+      }
+      uint64_t f_word[AGX3_MAX_FIELDS] = {0};
+      unsigned pack_smpirs = 0;
+      EXPECT_EQ(decode_agx3c_smp_fields(code, f_word, &pack_smpirs), 1u);
+      EXPECT_EQ(copies, 1u);
+      EXPECT_EQ(pack_smpirs, 0u);
+      EXPECT_EQ(n.b->shader->agx3_staging_halfs, 8u);
+   }
+
+   /* 3. Unpublished GPR level_word on AGX3C stages via copy_hints with AGX3C's
+    * cache = !discard lifetime invariant on both 2D and layer-0 2D_ARRAY. */
+   for (enum agx_dim dim : {AGX_DIM_2D, AGX_DIM_2D_ARRAY}) {
+      native n(MESA_SHADER_COMPUTE, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S);
+      agx_index x = agx_preload(n.b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(n.b, agx_register(2, AGX_SIZE_32));
+      agx_index word = agx_preload(n.b, agx_register(4, AGX_SIZE_32));
+      n.sample(x, y, word, true, AGX_LOD_MODE_LOD_MIN, dim);
+      n.finish();
+      if (dim == AGX_DIM_2D_ARRAY) {
+         ASSERT_TRUE(agx3_fold_m5_zero_layers(n.b->shader));
+      }
+      const std::vector<uint8_t> code = n.pack();
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      unsigned pack_smpirs = 0;
+      for (size_t off = 0; off < code.size();) {
+         const signed len =
+            agx3c_instr_length(code.data() + off, code.size() - off, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form = agx3_decode(&agx3c_table, code.data() + off, len,
+                                          AGX3_MN_NONE, f);
+         if (form >= 0 && agx3c_table.forms[form].mnemonic == AGX3_MN_pack_smpir)
+            pack_smpirs++;
+         off += len;
+      }
+      EXPECT_EQ(pack_smpirs, 0u);
+   }
+
+   /* 4. Single-use AGX3C publication cleanup reverts direct uniform/level_word
+    * publications back to split-coord samples and packs cleanly. */
+   {
+      native n(MESA_SHADER_FRAGMENT, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S);
+      agx_index x = agx_preload(n.b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(n.b, agx_register(2, AGX_SIZE_32));
+      agx_index ux = agx_mov(n.b, agx_uniform(20, AGX_SIZE_32));
+      agx_index uy = agx_mov(n.b, agx_uniform(22, AGX_SIZE_32));
+      n.sample(x, y, agx_uniform(40, AGX_SIZE_32), true, AGX_LOD_MODE_LOD_MIN,
+               AGX_DIM_2D);
+      n.sample(ux, uy, agx_uniform(42, AGX_SIZE_32), true,
+               AGX_LOD_MODE_AUTO_LOD_BIAS, AGX_DIM_2D_ARRAY);
+      n.finish();
+
+      ASSERT_TRUE(agx3_lower_scalar_texture_publications(n.b->shader));
+      ASSERT_EQ(n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3).size(), 2u);
+      ASSERT_TRUE(agx3_cleanup_single_use_texture_publications(n.b->shader));
+      EXPECT_EQ(n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3).size(), 0u);
+      auto samples = n.find(AGX_OPCODE_TEXTURE_SAMPLE);
+      ASSERT_EQ(samples.size(), 2u);
+      EXPECT_TRUE(samples[0]->agx3_split_coords);
+      EXPECT_EQ(samples[0]->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_TRUE(samples[1]->agx3_split_coords);
+      EXPECT_EQ(samples[1]->src[0].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(samples[1]->src[6].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(samples[1]->src[1].type, AGX_INDEX_UNIFORM);
+
+      agx_dce(n.b->shader, true);
+      EXPECT_FALSE(n.pack().empty()) << agx3_last_pack_refusal();
+   }
+
+   /* 5. Fail-closed G18G (AGX3C + emit_agx3d): no level-word support and no
+    * standalone single-use publication cleanup. */
+   {
+      agx_device_key g18g = {};
+      g18g.encoding = AGX_ISA_ENCODING_AGX3C;
+      g18g.chip = AGX_CHIP_G18G;
+      g18g.emit_agx3d = true;
+      EXPECT_FALSE(agx3_supports_level_word(&g18g));
+
+      native n(MESA_SHADER_FRAGMENT, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G,
+               true);
+      agx_index x = agx_preload(n.b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(n.b, agx_register(2, AGX_SIZE_32));
+      n.sample(x, y, agx_uniform(40, AGX_SIZE_32), true, AGX_LOD_MODE_LOD_MIN,
+               AGX_DIM_2D);
+      n.finish();
+      EXPECT_FALSE(agx3_lower_scalar_texture_publications(n.b->shader));
+      EXPECT_FALSE(agx3_cleanup_single_use_texture_publications(n.b->shader));
+   }
+}
+
+/* End-to-end AGX3C compute compilation with a uniform 16-bit buffer-loaded LOD
+ * hoisted into @preamble: verifies the CProg packs the finished level word via
+ * pack_g17p_lod_field() and main stages it directly from the uniform file with
+ * zero PACK_SMPIR instructions, while G18G keeps its existing path cleanly. */
+TEST_F(AGX3BLevelWord, AGX3CEndToEndCompileWithPreambleLevelWord)
+{
+   for (bool g18g : {false, true}) {
+      SCOPED_TRACE(g18g ? "G18G" : "G17S");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3c e2e uniform lod");
+      b.shader->info.io_lowered = true;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *buf = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *lod = nir_load_global_constant(&b, 1, 16, buf, .align_mul = 2);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *u = nir_fmul_imm(&b, nir_u2f32(&b, tid), 0.03125f);
+      nir_def *v = nir_imm_float(&b, 0.5f);
+      nir_def *coord = nir_vec2(&b, u, v);
+
+      nir_def *sum = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+      for (unsigned i = 0; i < 2; ++i) {
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+         tex->op = nir_texop_txl;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->coord_components = 2;
+         tex->dest_type = nir_type_float32;
+         tex->texture_index = i;
+         tex->sampler_index = 0;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         sum = nir_fadd(&b, sum, &tex->def);
+      }
+
+      nir_def *out_addr =
+         nir_iadd(&b, nir_iadd_imm(&b, buf, 16),
+                  nir_u2u64(&b, nir_ishl_imm(&b, tid, 4)));
+      nir_store_global(&b, sum, out_addr, .align_mul = 16);
+
+      agx_nir_lower_texture_early(b.shader, false);
+      agx_nir_lower_texture_for_generation(
+         b.shader, 10u | (g18g ? AGX_NIR_TEXTURE_GENERATION_G18G : 0u));
+      if (g18g)
+         agx_preprocess_nir_g18g(b.shader);
+      else
+         agx_preprocess_nir_native(b.shader, AGX_CHIP_G17S);
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev,
+                                g18g ? AGX_CHIP_G18G : AGX_CHIP_G17S);
+      key.agx3_native_cprog = true;
+      key.g17p_native_uniforms = true;
+      key.reserved_preamble = 16;
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx3_last_pack_refusal();
+      ASSERT_TRUE(part.info.has_preamble);
+      EXPECT_GT(part.info.preamble_size, 0u);
+      EXPECT_GT(part.info.main_size, 0u);
+
+      if (!g18g) {
+         const uint8_t *main =
+            (const uint8_t *)part.binary + part.info.main_offset;
+         unsigned smps = 0, pack_smpirs = 0, uniform_stage_copies = 0;
+         for (size_t off = 0; off < part.info.main_size;) {
+            const signed len =
+               agx3c_instr_length(main + off, part.info.main_size - off, NULL);
+            ASSERT_GT(len, 0);
+            uint64_t f[AGX3_MAX_FIELDS] = {0};
+            const int32_t form = agx3_decode(&agx3c_table, main + off, len,
+                                             AGX3_MN_NONE, f);
+            if (form >= 0) {
+               const uint16_t mn = agx3c_table.forms[form].mnemonic;
+               if (mn == AGX3_MN_smp)
+                  smps++;
+               else if (mn == AGX3_MN_pack_smpir)
+                  pack_smpirs++;
+               else if (mn == AGX3_MN_copy && f[9] == 5 && f[23] == 3 &&
+                        (f[5] & 7u) == 6u)
+                  uniform_stage_copies++;
+            }
+            off += len;
+         }
+         EXPECT_EQ(smps, 2u);
+         EXPECT_EQ(pack_smpirs, 0u);
+         EXPECT_EQ(uniform_stage_copies, 1u);
+      }
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
 }
