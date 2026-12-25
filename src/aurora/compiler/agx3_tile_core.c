@@ -472,6 +472,7 @@ agx3_block_store_compute(enum agx_isa_encoding enc,
    if (!is_b(enc) || desc.lane_class < 0 || desc.lane_class > 3 ||
        desc.x >= 192 || desc.y >= 192 || (desc.x & 1) || (desc.y & 1) ||
        (desc.base_uniform & 3) || desc.base_uniform >= 512 ||
+       desc.tile_offset > UINT8_MAX || (desc.tile_offset & 3u) != 0 ||
        (desc.index_kill &&
         desc.index_kind != AGX3_BLOCK_STORE_INDEX_REGISTER) ||
        (desc.index_kind == AGX3_BLOCK_STORE_INDEX_UNIFORM &&
@@ -483,11 +484,11 @@ agx3_block_store_compute(enum agx_isa_encoding enc,
    uint8_t staged[AGX3_BLOCK_STORE_MAX_LENGTH] = {0};
    size_t staged_len = 0;
 
-   /* Staging halves 4..5: the imageblock byte offset and the layer, both the
-    * immediate zero of a single-layer tile at the imageblock's start. */
+   /* Staging halves 4..5: the imageblock byte offset (8-bit immediate f15)
+    * and the layer (immediate zero) of a single-layer 2D tile. */
    const struct agx3_field_kv pack[] = {
-      KV(5, 4),  KV(9, 5),  KV(10, 2), KV(12, 1), KV(23, 1),
-      KV(24, 1), KV(37, 1), KV(38, 1), KV(51, 1), KV(52, 2),
+      KV(5, 4),  KV(9, 5),  KV(10, 2), KV(12, 1), KV(15, desc.tile_offset),
+      KV(23, 1), KV(24, 1), KV(37, 1), KV(38, 1), KV(51, 1), KV(52, 2),
       KV(74, 8), KV(75, 16), KV(76, 7), KV(77, 24),
    };
    if (!block_store_append(staged, &staged_len, AGX3_MN_pack_imgwir, pack,

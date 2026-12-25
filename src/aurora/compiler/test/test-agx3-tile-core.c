@@ -131,6 +131,36 @@ test_positive_controls(void)
          assert(len == 32);
          checks++;
       }
+
+      /* Non-zero 4-byte-aligned imageblock offsets encode into pack_imgwir. */
+      uint8_t base_out[AGX3_BLOCK_STORE_MAX_LENGTH] = {0};
+      size_t base_len = 0;
+      const struct agx3_block_store_desc d0 = {
+         .x = 8,
+         .y = 10,
+         .lane_class = 1,
+         .base_uniform = 12,
+         .index_kind = AGX3_BLOCK_STORE_INDEX_IMMEDIATE,
+         .index = 1,
+         .tile_offset = 0,
+      };
+      assert(agx3_block_store_compute(AGX_ISA_ENCODING_AGX3B, &d0, base_out,
+                                      &base_len));
+      assert(base_len == 32);
+      const uint16_t offsets[] = {4, 8, 12, 16, 252};
+      for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); ++i) {
+         struct agx3_block_store_desc di = d0;
+         di.tile_offset = offsets[i];
+         uint8_t out[AGX3_BLOCK_STORE_MAX_LENGTH] = {0};
+         size_t len = 0;
+         assert(agx3_block_store_compute(AGX_ISA_ENCODING_AGX3B, &di, out,
+                                         &len));
+         assert(len == 32);
+         /* Only the 12-byte pack_imgwir prefix changes; copies and imgwblk match. */
+         assert(memcmp(out, base_out, 12) != 0);
+         assert(memcmp(out + 12, base_out + 12, 20) == 0);
+         checks++;
+      }
    }
 
    /* M5 MRT EOT generator across 1..8 targets. */
@@ -245,6 +275,24 @@ test_block_store_aliasing_and_validation(void)
                                        &len));
       assert(len == 77 && all_bytes_eq(out, sizeof(out), 0x5a));
       checks++;
+   }
+
+   /* Negative control 4b: unaligned or out-of-range tile_offset must fail
+    * transactionally without partially writing out or mutating len. */
+   {
+      const uint16_t bad_offs[] = {1, 2, 3, 256, 512};
+      for (unsigned i = 0; i < sizeof(bad_offs) / sizeof(bad_offs[0]); ++i) {
+         struct agx3_block_store_desc bad = valid;
+         bad.tile_offset = bad_offs[i];
+
+         uint8_t out[AGX3_BLOCK_STORE_MAX_LENGTH];
+         memset(out, 0x5a, sizeof(out));
+         size_t len = 88;
+         assert(!agx3_block_store_compute(AGX_ISA_ENCODING_AGX3B, &bad, out,
+                                          &len));
+         assert(len == 88 && all_bytes_eq(out, sizeof(out), 0x5a));
+         checks++;
+      }
    }
 
    /* NULL guards. */

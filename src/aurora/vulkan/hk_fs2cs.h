@@ -192,20 +192,21 @@ enum hk_fs2cs_block_fmt {
 };
 
 struct hk_fs2cs_rt_key {
-   uint8_t base_type : 2;    /* enum hk_fs2cs_rt_base_type */
-   uint8_t clamp_mode : 2;   /* enum hk_fs2cs_rt_clamp */
-   uint8_t write_mask : 4;   /* 4-bit mask (0xf when all format channels written) */
-   uint8_t fs_loc : 2;       /* mapped FS output location (0..HK_FS2CS_MAX_RTS-1) */
+   uint8_t base_type : 2;      /* enum hk_fs2cs_rt_base_type */
+   uint8_t clamp_mode : 2;     /* enum hk_fs2cs_rt_clamp */
+   uint8_t write_mask : 4;     /* 4-bit mask (0xf when all format channels written) */
+   uint8_t fs_loc : 2;         /* mapped FS output location (0..HK_FS2CS_MAX_RTS-1) */
    uint8_t blend_enable : 1;
-   uint8_t float_rtz : 2;    /* enum hk_fs2cs_float_rtz */
-   uint8_t _pad0 : 3;
-   uint8_t color_op : 4;     /* VkBlendOp (0..4) */
-   uint8_t alpha_op : 4;     /* VkBlendOp (0..4) */
+   uint8_t float_rtz : 2;      /* enum hk_fs2cs_float_rtz */
+   uint8_t block_dst_read : 1; /* 1 when this block-store RT reads dst (LOAD/unaligned) */
+   uint8_t _pad0 : 2;
+   uint8_t color_op : 4;       /* VkBlendOp (0..4) */
+   uint8_t alpha_op : 4;       /* VkBlendOp (0..4) */
    uint8_t _pad1;
-   uint8_t src_color;        /* VkBlendFactor (0..14) */
-   uint8_t dst_color;        /* VkBlendFactor (0..14) */
-   uint8_t src_alpha;        /* VkBlendFactor (0..14) */
-   uint8_t dst_alpha;        /* VkBlendFactor (0..14) */
+   uint8_t src_color;          /* VkBlendFactor (0..14) */
+   uint8_t dst_color;          /* VkBlendFactor (0..14) */
+   uint8_t src_alpha;          /* VkBlendFactor (0..14) */
+   uint8_t dst_alpha;          /* VkBlendFactor (0..14) */
 };
 
 /* Compile-time cache key for a fused VS+FS->CS compute kernel. */
@@ -225,7 +226,8 @@ struct hk_fs2cs_key {
    uint8_t vbo_robustness : 2;  /* enum agx_robustness_level */
    uint8_t rt_count;            /* 1..HK_FS2CS_MAX_RTS */
    uint8_t pbe_set;             /* descriptor set slot carrying RT PBEs (+ texs) */
-   uint8_t block_fmt;           /* enum hk_fs2cs_block_fmt (0 = scalar PBE) */
+   uint8_t block_fmt;           /* RT0 enum hk_fs2cs_block_fmt (0 = scalar PBE) */
+   uint8_t block_fmt1;          /* RT1 enum hk_fs2cs_block_fmt (0 = scalar PBE) */
    uint8_t no_compute_cprog;    /* 1 when compute lacks CProg preambles (G15) */
    struct hk_fs2cs_rt_key rts[HK_FS2CS_MAX_RTS];
 };
@@ -259,7 +261,8 @@ hk_fs2cs_pack_canonical_key(const struct hk_fs2cs_key *key, uint8_t *out,
                             key->dynamic_strides != 0, key->raw_tex_desc != 0,
                             key->legacy_vbo != 0, key->no_tex_extent_spare != 0,
                             key->vbo_robustness, key->rt_count, key->pbe_set,
-                            key->block_fmt, key->no_compute_cprog != 0);
+                            key->block_fmt, key->block_fmt1,
+                            key->no_compute_cprog != 0);
    p += HK_FS2CS_PREFUSION_HEADER_BYTES;
 
    if (key->attribs_read != 0) {
@@ -277,8 +280,9 @@ hk_fs2cs_pack_canonical_key(const struct hk_fs2cs_key *key, uint8_t *out,
       const struct hk_fs2cs_rt_key *r = &key->rts[i];
       hk_fs2cs_pack_rt_fields(p, r->base_type, r->clamp_mode, r->write_mask,
                               r->fs_loc, r->blend_enable != 0, r->float_rtz,
-                              r->color_op, r->alpha_op, r->src_color,
-                              r->dst_color, r->src_alpha, r->dst_alpha);
+                              r->block_dst_read != 0, r->color_op, r->alpha_op,
+                              r->src_color, r->dst_color, r->src_alpha,
+                              r->dst_alpha);
       p += HK_FS2CS_PREFUSION_RT_BYTES;
    }
 
@@ -384,20 +388,99 @@ unsigned hk_fs2cs_pbe_set(const struct hk_shader *vs,
 bool hk_fs2cs_stats_enabled(void);
 
 /* AGX3B compressed block-store format mapping helpers. */
+#define HK_FS2CS_BLOCK_STORE_MAX_RTS      2u
+#define HK_FS2CS_BLOCK_STORE_MAX_STRIDE_B 16u
+
+static inline unsigned
+hk_fs2cs_block_store_max_rts(enum agx_chip chip)
+{
+   /* Two-RT block-store holds outputs across 4 quadrants and needs compute
+    * CProg preambles to keep per-thread GPRs within the 1024-thread tier.
+    * G15 lacks compute CProg preambles, so keep it at 1 RT to avoid wasted
+    * cold compiles that would fail the 104-GPR gate. */
+   return agx_chip_native_g15(chip) ? 1u : HK_FS2CS_BLOCK_STORE_MAX_RTS;
+}
+
 enum hk_fs2cs_block_fmt hk_fs2cs_block_fmt_for_pipe(enum pipe_format fmt);
 unsigned hk_fs2cs_block_fmt_stride_B(enum hk_fs2cs_block_fmt fmt);
+
+static inline enum hk_fs2cs_block_fmt
+hk_fs2cs_key_rt_block_fmt(const struct hk_fs2cs_key *key, unsigned rt)
+{
+   if (rt == 0)
+      return (enum hk_fs2cs_block_fmt)key->block_fmt;
+   if (rt == 1)
+      return (enum hk_fs2cs_block_fmt)key->block_fmt1;
+   return HK_FS2CS_BLOCK_NONE;
+}
+
+static inline bool
+hk_fs2cs_key_uses_block_store(const struct hk_fs2cs_key *key)
+{
+   return key->block_fmt != HK_FS2CS_BLOCK_NONE ||
+          key->block_fmt1 != HK_FS2CS_BLOCK_NONE;
+}
+
+/* Compute per-RT byte offsets within a 32x32 AGX3B compute imageblock tile
+ * and total per-pixel imageblock stride (<= HK_FS2CS_BLOCK_STORE_MAX_STRIDE_B
+ * so 4 concurrent workgroups fit within the 64 KiB core SRAM budget). */
+static inline bool
+hk_fs2cs_block_layout(const struct hk_fs2cs_key *key,
+                      uint8_t tile_off_out[HK_FS2CS_BLOCK_STORE_MAX_RTS],
+                      uint8_t *stride_out)
+{
+   if (!key || !hk_fs2cs_key_uses_block_store(key) ||
+       key->rt_count < 1 || key->rt_count > HK_FS2CS_BLOCK_STORE_MAX_RTS ||
+       (key->rt_count < 2 && key->block_fmt1 != HK_FS2CS_BLOCK_NONE))
+      return false;
+
+   unsigned off = 0;
+   for (unsigned rt = 0; rt < HK_FS2CS_BLOCK_STORE_MAX_RTS; ++rt) {
+      if (tile_off_out)
+         tile_off_out[rt] = 0;
+      if (rt >= key->rt_count)
+         continue;
+      const enum hk_fs2cs_block_fmt bfmt = hk_fs2cs_key_rt_block_fmt(key, rt);
+      if (bfmt == HK_FS2CS_BLOCK_NONE)
+         continue;
+      const unsigned s = hk_fs2cs_block_fmt_stride_B(bfmt);
+      if (s == 0)
+         return false;
+      const unsigned align = MIN2(s, 8u);
+      off = ALIGN_POT(off, align);
+      if (off > UINT8_MAX || s > HK_FS2CS_BLOCK_STORE_MAX_STRIDE_B - off)
+         return false;
+      if (tile_off_out)
+         tile_off_out[rt] = (uint8_t)off;
+      off += s;
+   }
+   if (off == 0)
+      return false;
+   if (stride_out)
+      *stride_out = (uint8_t)off;
+   return true;
+}
 
 /* AGX3B 32x32 block-store FS2CS evaluates four 16x16 quadrants per thread
  * with all four outputs live across a barrier before IMGWBLK. Heavy fragment
  * shaders lose occupancy or spill in that wrapper and run faster on the native
- * hardware 3D tile path. */
-#define HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS 48u
-#define HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS 104u
+ * hardware 3D tile path. Two-RT block-store passes hold outputs for both RTs
+ * across quadrants, so keep a tighter pre-compile FS GPR cap while preserving
+ * the same 104-GPR full-occupancy, zero-spill post-compile gate. */
+#define HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS      48u
+#define HK_FS2CS_BLOCK_STORE_2MRT_MAX_FS_GPRS 32u
+#define HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS      104u
 
 static inline bool
 hk_fs2cs_block_store_fs_ok(unsigned nr_gprs)
 {
    return nr_gprs <= HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS;
+}
+
+static inline bool
+hk_fs2cs_block_store_2mrt_fs_ok(unsigned nr_gprs)
+{
+   return nr_gprs <= HK_FS2CS_BLOCK_STORE_2MRT_MAX_FS_GPRS;
 }
 
 static inline bool

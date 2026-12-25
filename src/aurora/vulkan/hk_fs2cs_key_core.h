@@ -56,7 +56,7 @@ hk_fs2cs_pack_key_header(uint8_t out[HK_FS2CS_PREFUSION_HEADER_BYTES],
                          bool legacy_vbo, bool no_tex_extent_spare,
                          uint8_t vbo_robustness, uint8_t rt_count,
                          uint8_t pbe_set, uint8_t block_fmt,
-                         bool no_compute_cprog)
+                         uint8_t block_fmt1, bool no_compute_cprog)
 {
    hk_fs2cs_put_le32(out + 0, attribs_read);
    out[4] = num_verts;
@@ -72,7 +72,7 @@ hk_fs2cs_pack_key_header(uint8_t out[HK_FS2CS_PREFUSION_HEADER_BYTES],
    out[8] = pbe_set;
    out[9] = block_fmt;
    out[10] = no_compute_cprog ? 1u : 0u;
-   out[11] = 0u;
+   out[11] = block_fmt1;
 }
 
 /* Pack one agx_velem_key into 11 deterministic bytes, stripping _pad0/_pad1. */
@@ -101,16 +101,18 @@ static inline void
 hk_fs2cs_pack_rt_fields(uint8_t out[HK_FS2CS_PREFUSION_RT_BYTES],
                         uint8_t base_type, uint8_t clamp_mode,
                         uint8_t write_mask, uint8_t fs_loc, bool blend_enable,
-                        uint8_t float_rtz, uint8_t color_op, uint8_t alpha_op,
-                        uint8_t src_color, uint8_t dst_color,
-                        uint8_t src_alpha, uint8_t dst_alpha)
+                        uint8_t float_rtz, bool block_dst_read,
+                        uint8_t color_op, uint8_t alpha_op, uint8_t src_color,
+                        uint8_t dst_color, uint8_t src_alpha,
+                        uint8_t dst_alpha)
 {
    out[0] = (uint8_t)(((uint32_t)base_type & 0x3u) |
                       (((uint32_t)clamp_mode & 0x3u) << 2) |
                       (((uint32_t)write_mask & 0xfu) << 4));
    out[1] = (uint8_t)(((uint32_t)fs_loc & 0x3u) |
                       (blend_enable ? (1u << 2) : 0u) |
-                      (((uint32_t)float_rtz & 0x3u) << 3));
+                      (((uint32_t)float_rtz & 0x3u) << 3) |
+                      (block_dst_read ? (1u << 5) : 0u));
    if (blend_enable) {
       out[2] = (uint8_t)(((uint32_t)color_op & 0xfu) |
                          (((uint32_t)alpha_op & 0xfu) << 4));

@@ -20416,6 +20416,7 @@ hk_g17p_layout_shader_create(struct hk_device *dev, const struct hk_shader *api,
    s->fs2cs_nir = NULL;
    s->fs2cs_nir_size = 0;
    s->fs2cs_id = 0;
+   memset(s->fs2cs_block_reject_sig, 0, sizeof(s->fs2cs_block_reject_sig));
 
    if (s->b.info.has_preamble || s->b.info.rodata.size_16) {
       const size_t size = s->b.info.binary_size;
@@ -20543,6 +20544,7 @@ hk_shader_destroy(struct hk_device *dev, struct hk_shader *s,
    free(s->fs2cs_nir);
    s->fs2cs_nir = NULL;
    s->fs2cs_nir_size = 0;
+   memset(s->fs2cs_block_reject_sig, 0, sizeof(s->fs2cs_block_reject_sig));
 
    if (s->only_linked)
       hk_destroy_linked_shader(dev, s->only_linked);
@@ -32725,6 +32727,8 @@ hk_shader_binary_cache_clone(struct hk_device *dev,
       dst->fs2cs_nir = NULL;
       dst->fs2cs_nir_size = 0;
       dst->fs2cs_id = 0;
+      memset(dst->fs2cs_block_reject_sig, 0,
+             sizeof(dst->fs2cs_block_reject_sig));
       if (src->fs2cs_nir && src->fs2cs_nir_size) {
          dst->fs2cs_nir = malloc(src->fs2cs_nir_size);
          if (dst->fs2cs_nir) {
