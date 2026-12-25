@@ -116,13 +116,17 @@ struct hk_sampler_heap {
 
 /* Executable memory for shader binaries and launch setups, bump-allocated
  * from progressively grown chunks. A chunk lives while anything allocated
- * from it does. */
+ * from it does (or until the next slow-path sweep after its last user drops
+ * its reference). Identical immutable uploads are deduplicated via dedup_ht. */
 struct hk_code_heap {
    simple_mtx_t lock;
    struct agx_bo *chunk;
    uint32_t offset;
    uint32_t next_chunk_size;
    uint32_t max_chunk_size;
+   struct hash_table *dedup_ht;
+   struct hash_table *dedup_bo_ht;
+   struct list_head dedup_bos;
 };
 
 struct hk_gen1_sparse_table {
@@ -1320,6 +1324,8 @@ void hk_queue_async_fence_end(struct hk_device *dev, struct hk_queue *queue,
 uint32_t hk_code_heap_max_chunk_size(uint64_t sysmem_B);
 void hk_code_heap_init(struct hk_code_heap *heap, uint64_t sysmem_B);
 void hk_code_heap_finish(struct hk_device *dev);
+struct agx_bo *hk_code_upload(struct hk_device *dev, const void *data,
+                              size_t size, uint32_t *offset);
 
 static inline bool
 hk_is_fossilize_name(const char *name)

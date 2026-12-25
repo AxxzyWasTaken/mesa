@@ -782,35 +782,47 @@ agx_fast_link(struct agx_linked_shader *linked, struct agx_device *dev,
    }
 
    uint32_t code_offset = 0;
-   linked->bo = dev->code_alloc
-                   ? dev->code_alloc(dev, alloc_size, &code_offset)
-                   : agx_bo_create(dev, alloc_size, 0,
-                                   AGX_BO_EXEC | AGX_BO_LOW_VA,
-                                   "Linked executable");
    linked->size = size;
-   linked->entry_offset = code_offset + entry_rel;
-   if (!linked->bo) {
-      fprintf(stderr,
-              "agx_fast_link: executable low-VA allocation of %zu bytes "
-              "failed (shader base 0x%" PRIx64 ")\n",
-              size, dev->shader_base);
-      goto fail_cleanup;
-   }
+   if (dev->code_upload) {
+      linked->bo = dev->code_upload(dev, staged, alloc_size, &code_offset);
+      linked->entry_offset = code_offset + entry_rel;
+      if (!linked->bo) {
+         fprintf(stderr,
+                 "agx_fast_link: executable low-VA upload of %zu bytes "
+                 "failed (shader base 0x%" PRIx64 ")\n",
+                 size, dev->shader_base);
+         goto fail_cleanup;
+      }
+   } else {
+      linked->bo = dev->code_alloc
+                      ? dev->code_alloc(dev, alloc_size, &code_offset)
+                      : agx_bo_create(dev, alloc_size, 0,
+                                      AGX_BO_EXEC | AGX_BO_LOW_VA,
+                                      "Linked executable");
+      linked->entry_offset = code_offset + entry_rel;
+      if (!linked->bo) {
+         fprintf(stderr,
+                 "agx_fast_link: executable low-VA allocation of %zu bytes "
+                 "failed (shader base 0x%" PRIx64 ")\n",
+                 size, dev->shader_base);
+         goto fail_cleanup;
+      }
 
-   uint8_t *container_map = agx_bo_map(linked->bo);
-   if (!container_map) {
-      fprintf(stderr,
-              "agx_fast_link: executable BO mapping failed (size %zu, "
-              "VA 0x%" PRIx64 ", handle %u)\n",
-              size, linked->bo->va ? linked->bo->va->addr : 0,
-              (unsigned)linked->bo->handle);
-      agx_bo_unreference(dev, linked->bo);
-      linked->bo = NULL;
-      goto fail_cleanup;
-   }
+      uint8_t *container_map = agx_bo_map(linked->bo);
+      if (!container_map) {
+         fprintf(stderr,
+                 "agx_fast_link: executable BO mapping failed (size %zu, "
+                 "VA 0x%" PRIx64 ", handle %u)\n",
+                 size, linked->bo->va ? linked->bo->va->addr : 0,
+                 (unsigned)linked->bo->handle);
+         agx_bo_unreference(dev, linked->bo);
+         linked->bo = NULL;
+         goto fail_cleanup;
+      }
 
-   agx_bo_assert_range(linked->bo, code_offset, alloc_size);
-   memcpy(container_map + code_offset, staged, alloc_size);
+      agx_bo_assert_range(linked->bo, code_offset, alloc_size);
+      memcpy(container_map + code_offset, staged, alloc_size);
+   }
 
    linked->scratch_size = scratch_size;
    linked->agx3_spectpr_scratch_size = agx3_spectpr_scratch_size;
