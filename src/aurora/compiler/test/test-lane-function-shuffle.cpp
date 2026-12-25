@@ -526,7 +526,7 @@ TEST(LaneFunctionShuffle, ExtendedLaneFunctions16And32Bit)
          nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
          nir_def *x = nir_load_global(&b, 1, bits, addr);
          nir_def *l = nir_load_subgroup_invocation(&b);
-         nir_def *t = nir_ior_imm(&b, nir_ixor(&b, nir_iand_imm(&b, nir_imm_int(&b, l, ~3u)), 4), 1);
+         nir_def *t = nir_ior_imm(&b, nir_ixor(&b, nir_iand_imm(&b, l, ~3u), nir_imm_int(&b, 4)), 1);
          nir_store_global(&b, nir_shuffle(&b, x, t), addr);
          lower_for_sg_target(b.shader, tgt);
          EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation), 1u);

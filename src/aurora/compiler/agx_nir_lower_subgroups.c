@@ -1767,7 +1767,7 @@ lower_agx_clustered_and_rotate(nir_builder *b, nir_intrinsic_instr *intr,
 
          /* Step 1: partner quad index (quad-uniform -> 1 read_invocation). */
          nir_def *other4_base =
-            nir_ixor(b, nir_iand_imm(b, nir_imm_int(b, lane, 0x1cu)), 4);
+            nir_ixor(b, nir_iand_imm(b, lane, 0x1cu), nir_imm_int(b, 4));
          nir_def *other4_mask =
             nir_iand_imm(b, nir_ushr(b, active, other4_base), 0xfu);
          nir_def *other4_lane = nir_ior(
@@ -1780,7 +1780,7 @@ lower_agx_clustered_and_rotate(nir_builder *b, nir_intrinsic_instr *intr,
          if (cluster == 16) {
             /* Step 2: partner 8-lane half-cluster (quad-uniform -> 1 read_invocation). */
             nir_def *other8_base =
-               nir_ixor(b, nir_iand_imm(b, nir_imm_int(b, lane, 0x18u)), 8);
+               nir_ixor(b, nir_iand_imm(b, lane, 0x18u), nir_imm_int(b, 8));
             nir_def *other8_mask =
                nir_iand_imm(b, nir_ushr(b, active, other8_base), 0xffu);
             other8_lane = nir_ior(
