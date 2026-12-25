@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <string.h>
 #include <poll.h>
@@ -1687,6 +1688,44 @@ wsi_wl_dev_matches_drm_info(const struct wsi_device *wsi, dev_t dev)
            minor(dev) == wsi->drm_info.primaryMinor);
 }
 
+static bool
+wsi_wl_dev_can_present(const struct wsi_device *wsi, dev_t dev)
+{
+   if (wsi_wl_dev_matches_drm_info(wsi, dev))
+      return true;
+
+   if (wsi->can_present_on_device_id)
+      return wsi->can_present_on_device_id(wsi->pdevice, (uint64_t)dev);
+
+#ifdef HAVE_LIBDRM
+   if (!wsi->can_present_on_device)
+      return false;
+
+   drmDevicePtr drm_dev = NULL;
+   if (drmGetDeviceFromDevId(dev, 0, &drm_dev) != 0)
+      return false;
+
+   bool match = false;
+   static const int node_types[] = { DRM_NODE_RENDER, DRM_NODE_PRIMARY };
+   for (unsigned i = 0; i < ARRAY_SIZE(node_types); i++) {
+      int nt = node_types[i];
+      if (!(drm_dev->available_nodes & (1 << nt)) || !drm_dev->nodes[nt])
+         continue;
+      int fd = open(drm_dev->nodes[nt], O_RDONLY | O_CLOEXEC);
+      if (fd < 0)
+         continue;
+      match = wsi->can_present_on_device(wsi->pdevice, fd);
+      close(fd);
+      break;
+   }
+
+   drmFreeDevice(&drm_dev);
+   return match;
+#else
+   return false;
+#endif
+}
+
 static VkResult
 wsi_wl_display_init(struct wsi_wayland *wsi_wl,
                     struct wsi_wl_display *display,
@@ -1767,28 +1806,44 @@ wsi_wl_display_init(struct wsi_wayland *wsi_wl,
             {
                /*
                   For dmabuf v6 we don't get a main device, so we use the first one the compositor can sample from
-                  as default and then try to figure out, if we can use our gpu directly.
+                  as default and then try to figure out if we can use our gpu directly. Prefer an exact drm_info
+                  match first, falling back to a driver-compatible presentation device (e.g. split display/render
+                  platform SoCs) so we don't fall back to linear PRIME blits unnecessarily.
                */
+               dev_t compatible_dev = 0;
+               bool found_exact = false;
+               bool found_compatible = false;
                util_dynarray_foreach(&display->dmabuf_feedback.tranches,
                                      struct dmabuf_feedback_tranche, tranche) {
-                  if ((tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING) != 0
-                      && !display->display_device_dev) {
-                     display->same_gpu = false; // if this actually is the same_gpu, we'll figure out in the next loop
+                  if ((tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING) == 0)
+                     continue;
+
+                  if (!display->display_device_dev) {
+                     display->same_gpu = false; // if this actually is the same_gpu, we'll figure out below
                      display->display_device_dev = tranche->target_device;
                   }
 
-                  if ((tranche->flags & ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SAMPLING) != 0 &&
-                      wsi_wl_dev_matches_drm_info(wsi_wl->wsi, tranche->target_device))
-                  {
+                  if (wsi_wl_dev_matches_drm_info(wsi_wl->wsi, tranche->target_device)) {
                      display->display_device_dev = tranche->target_device;
                      display->same_gpu = true;
+                     found_exact = true;
                      break;
                   }
+
+                  if (!found_compatible &&
+                      wsi_wl_dev_can_present(wsi_wl->wsi, tranche->target_device)) {
+                     compatible_dev = tranche->target_device;
+                     found_compatible = true;
+                  }
+               }
+               if (!found_exact && found_compatible) {
+                  display->display_device_dev = compatible_dev;
+                  display->same_gpu = true;
                }
             } else {
                display->same_gpu =
-                  wsi_wl_dev_matches_drm_info(wsi_wl->wsi,
-                                              display->dmabuf_feedback.main_device);
+                  wsi_wl_dev_can_present(wsi_wl->wsi,
+                                         display->dmabuf_feedback.main_device);
                display->display_device_dev = display->dmabuf_feedback.main_device;
             }
          }
@@ -4322,11 +4377,12 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
    }
 
    /* Uncapped presentation: enough images that the compositor's two never
-    * hold the application to twice the display rate. */
+    * hold the application to twice the display rate. Apply this even when
+    * VK_KHR_swapchain_maintenance1 supplies a present-mode group so DXVK and
+    * vkd3d-proton uncapped swapchains aren't capped to 2x display refresh. */
    {
       const VkPresentModeKHR mode = wsi_swapchain_get_present_mode(wsi_device, pCreateInfo);
-      if (!uses_present_mode_group &&
-          (mode == VK_PRESENT_MODE_IMMEDIATE_KHR || mode == VK_PRESENT_MODE_MAILBOX_KHR))
+      if (mode == VK_PRESENT_MODE_IMMEDIATE_KHR || mode == VK_PRESENT_MODE_MAILBOX_KHR)
          num_images = MAX2(num_images, WSI_WL_UNCAPPED_NUM_IMAGES);
    }
 
