@@ -637,17 +637,19 @@ prune_unused_barrier_modes(nir_shader *shader, bool single_subgroup)
 
                      const bool write_after =
                         (after_ops & (OPS_DEV_WRITE | OPS_TEX_WRITE)) != 0;
-                     const bool mut_read_after =
-                        (after_ops & (OPS_DEV_MUT_READ | OPS_TEX_MUT_READ)) !=
-                        0;
                      const bool any_after =
                         (after_ops & (OPS_DEV_WRITE | OPS_DEV_MUT_READ |
                                       OPS_TEX_WRITE | OPS_TEX_READ)) != 0;
 
+                     /* Keep the requested device-scope barrier for cross-WG
+                      * acquires ahead of OPS_TEX_READ (e.g.
+                      * memoryBarrierBuffer() + barrier() before
+                      * texelFetch(samplerBuffer)) without dropping all memory
+                      * modes or collapsing single-subgroup workgroups to
+                      * SCOPE_SUBGROUP. */
                      const bool needs_cross_wg =
                         mem_scope >= SCOPE_QUEUE_FAMILY &&
-                        (write_before ||
-                         (mut_read_before && (mut_read_after || write_after)));
+                        (write_before || (mut_read_before && any_after));
                      const bool needs_wg_dev =
                         (write_before && any_after) ||
                         ((mut_read_before || tex_read_before) && write_after);
