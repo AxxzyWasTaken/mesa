@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <float.h>
 #include <math.h>
+#include "agx_nir_format_helpers.h"
 #include "gallium/include/pipe/p_defines.h"
 #include "poly/cl/libpoly.h"
 #include "poly/nir/poly_nir.h"
@@ -208,8 +210,6 @@ agx_nir_clamp_d3d_float_rt_outputs(nir_shader *s,
    return nir_shader_intrinsics_pass(s, clamp_d3d_float_rt_output,
                                      nir_metadata_control_flow, &ctx);
 }
-
-static bool drop_unit_range_source_clamps(nir_shader *s);
 
 /* Mesa's "every sample" spelling, shared with agx_nir_lower_tilebuffer. */
 #define ALL_SAMPLES 0xFF
@@ -1622,7 +1622,7 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
 
    NIR_PASS(_, b->shader, nir_lower_blend, &opts);
    if (key->colour_unit_range)
-      NIR_PASS(_, b->shader, drop_unit_range_source_clamps);
+      NIR_PASS(_, b->shader, agx_nir_drop_unit_range_source_clamps);
    nir_shader_intrinsics_pass(b->shader, convert_scaled_output,
                               nir_metadata_control_flow, (void *)key);
    nir_shader_intrinsics_pass(b->shader, pad_blended_output,
@@ -1840,29 +1840,234 @@ agx_nir_fs_epilog(nir_builder *b, const void *key_)
 /*
  * AGX_G17P_UNIT_RANGE_BLEND.
  *
- * Apple's inline blend for the throughput fragment shader has no source
- * clamp: its compiler knows float(v & 63) / 255 lies in [0, 1]
- * (native fragment 0x106..0x1b4). Honeykrisp's split epilog cannot see the
- * main shader's values, so nir_lower_blend clamps every UNORM blend source
- * (four f32add.sat per RGBA8 pixel). The main shader proves the bound here;
- * the epilog key carries it; the epilog then drops fsat of the exported
- * colour. Only fsat whose operand is the exported colour itself is removed.
+ * Honeykrisp's split epilog cannot see the main shader's values, so
+ * nir_lower_blend clamps every UNORM blend source (four f32add.sat per RGBA8
+ * pixel). The main shader proves that every colour output channel lies in
+ * [0, 1] using exact IEEE-754 interval arithmetic enclosing RTNE, RTZ, FTZ,
+ * and backend fmul+fadd -> ffma fusion; the epilog key carries the proof bit;
+ * both native (AGX3) and legacy (AGX2) epilogs then drop fsat of the exported
+ * colour.
  */
+struct unit_interval {
+   double lo;
+   double hi;
+   /* Unrounded product endpoints (equal to [lo, hi] everywhere except
+    * fmul/fmulz and sign/abs transforms over them) so downstream fadd/fsub
+    * soundly encloses backend fmul+fadd -> ffma fusion. Always satisfies
+    * real_lo <= lo <= hi <= real_hi. */
+   double real_lo;
+   double real_hi;
+};
+
+static inline void
+unit_interval_set_exact(struct unit_interval *out, double lo, double hi)
+{
+   out->lo = lo;
+   out->hi = hi;
+   out->real_lo = lo;
+   out->real_hi = hi;
+}
+
+static inline bool
+unit_interval_is_finite(const struct unit_interval *x)
+{
+   return isfinite(x->lo) && isfinite(x->hi) && isfinite(x->real_lo) &&
+          isfinite(x->real_hi);
+}
+
+static inline void
+unit_interval_abs(double lo, double hi, double *out_lo, double *out_hi)
+{
+   if (hi <= 0.0) {
+      *out_lo = -hi;
+      *out_hi = -lo;
+   } else if (lo >= 0.0) {
+      *out_lo = lo;
+      *out_hi = hi;
+   } else {
+      *out_lo = 0.0;
+      *out_hi = MAX2(-lo, hi);
+   }
+}
+
+/* Error-free Knuth TwoSum: s + *err == x + y exactly for finite doubles. */
+static inline double
+unit_two_sum(double x, double y, double *err)
+{
+   const double s = x + y;
+   const double v = s - x;
+   *err = (x - (s - v)) + (y - v);
+   return s;
+}
+
+/* Sound downward rounding to a `bs`-bit float (enclosing FTZ on subnormals). */
+static double
+unit_round_down_f(double x, unsigned bs)
+{
+   if (isnan(x))
+      return -INFINITY;
+   if (isinf(x))
+      return x;
+
+   if (bs == 32) {
+      if (x >= 0.0 && x < (double)FLT_MIN)
+         return 0.0;
+      if (x > (double)FLT_MAX)
+         return (double)FLT_MAX;
+      if (x < -(double)FLT_MAX)
+         return -INFINITY;
+      float f = (float)x;
+      if ((double)f > x)
+         f = nextafterf(f, -INFINITY);
+      if (f > 0.0f && f < FLT_MIN)
+         return 0.0;
+      return (double)f;
+   }
+
+   assert(bs == 16);
+   const double fp16_min_normal = 0x1p-14;
+   if (x >= 0.0 && x < fp16_min_normal)
+      return 0.0;
+   if (x > FP16_MAX_F)
+      return FP16_MAX_F;
+   if (x < -FP16_MAX_F)
+      return -INFINITY;
+   uint16_t h = _mesa_float_to_half((float)x);
+   double hd = (double)_mesa_half_to_float(h);
+   if (hd > x) {
+      if ((h & 0x7fffu) == 0u)
+         h = 0x8001u;
+      else if (h & 0x8000u)
+         h++;
+      else
+         h--;
+      hd = (double)_mesa_half_to_float(h);
+   }
+   if (hd > 0.0 && hd < fp16_min_normal)
+      return 0.0;
+   return hd;
+}
+
+/* Sound upward rounding to a `bs`-bit float (enclosing FTZ on subnormals). */
+static double
+unit_round_up_f(double x, unsigned bs)
+{
+   if (isnan(x))
+      return INFINITY;
+   if (isinf(x))
+      return x;
+
+   if (bs == 32) {
+      if (x < 0.0 && x > -(double)FLT_MIN)
+         return 0.0;
+      if (x > (double)FLT_MAX)
+         return INFINITY;
+      if (x < -(double)FLT_MAX)
+         return -(double)FLT_MAX;
+      float f = (float)x;
+      if ((double)f < x)
+         f = nextafterf(f, INFINITY);
+      if (f < 0.0f && f > -FLT_MIN)
+         return 0.0;
+      return (double)f;
+   }
+
+   assert(bs == 16);
+   const double fp16_min_normal = 0x1p-14;
+   if (x < 0.0 && x > -fp16_min_normal)
+      return 0.0;
+   if (x > FP16_MAX_F)
+      return INFINITY;
+   if (x < -FP16_MAX_F)
+      return -FP16_MAX_F;
+   uint16_t h = _mesa_float_to_half((float)x);
+   double hd = (double)_mesa_half_to_float(h);
+   if (hd < x) {
+      if ((h & 0x7fffu) == 0u)
+         h = 0x0001u;
+      else if (h & 0x8000u)
+         h--;
+      else
+         h++;
+      hd = (double)_mesa_half_to_float(h);
+   }
+   if (hd < 0.0 && hd > -fp16_min_normal)
+      return 0.0;
+   return hd;
+}
+
+/* Sound lower bound on hardware rounding (RTNE, RTZ, FTZ) of exact `s + err`. */
+static double
+unit_hw_round_lo(double s, double err, unsigned bs)
+{
+   if (isnan(s) || isnan(err))
+      return -INFINITY;
+   const double s_lo = err < 0.0 ? nextafter(s, -INFINITY) : s;
+   if (isinf(s_lo))
+      return s_lo;
+   if (s_lo > 0.0)
+      return unit_round_down_f(s_lo, bs);
+
+   if (bs == 32) {
+      if (s_lo < -(double)FLT_MAX)
+         return -INFINITY;
+      return (double)(float)s_lo;
+   }
+
+   assert(bs == 16);
+   if (s_lo < -FP16_MAX_F)
+      return -INFINITY;
+   float f = (float)s_lo;
+   if ((double)f == s_lo)
+      return (double)_mesa_half_to_float(_mesa_float_to_half(f));
+   return unit_round_down_f(s_lo, 16);
+}
+
+/* Sound upper bound on hardware rounding (RTNE, RTZ, FTZ) of exact `s + err`. */
+static double
+unit_hw_round_hi(double s, double err, unsigned bs)
+{
+   if (isnan(s) || isnan(err))
+      return INFINITY;
+   const double s_hi = err > 0.0 ? nextafter(s, INFINITY) : s;
+   if (isinf(s_hi))
+      return s_hi;
+   if (s_hi < 0.0)
+      return unit_round_up_f(s_hi, bs);
+
+   if (bs == 32) {
+      if (s_hi > (double)FLT_MAX)
+         return INFINITY;
+      return (double)(float)s_hi;
+   }
+
+   assert(bs == 16);
+   if (s_hi > FP16_MAX_F)
+      return INFINITY;
+   float f = (float)s_hi;
+   if ((double)f == s_hi)
+      return (double)_mesa_half_to_float(_mesa_float_to_half(f));
+   return unit_round_up_f(s_hi, 16);
+}
+
 static bool
-unit_bound(nir_shader *s, struct hash_table *ht, nir_scalar v, double *lo,
-           double *hi, unsigned depth)
+unit_bound(nir_shader *s, struct hash_table *ht, nir_scalar v,
+           struct unit_interval *out, unsigned depth)
 {
    if (depth > 24)
       return false;
 
    v = nir_scalar_chase_movs(v);
+   const unsigned bs = v.def->bit_size;
+   if (bs != 16 && bs != 32)
+      return false;
+
    if (nir_scalar_is_const(v)) {
-      if (v.def->bit_size != 16 && v.def->bit_size != 32)
-         return false;
       const double c = nir_scalar_as_float(v);
-      if (isnan(c) || isinf(c))
+      if (!isfinite(c))
          return false;
-      *lo = *hi = c;
+      unit_interval_set_exact(out, unit_round_down_f(c, bs),
+                              unit_round_up_f(c, bs));
       return true;
    }
 
@@ -1870,85 +2075,195 @@ unit_bound(nir_shader *s, struct hash_table *ht, nir_scalar v, double *lo,
       return false;
 
    const nir_op op = nir_scalar_alu_op(v);
-   double a0, a1, b0, b1, c0, c1;
    switch (op) {
    case nir_op_fsat:
-      *lo = 0.0;
-      *hi = 1.0;
+   case nir_op_b2f16:
+   case nir_op_b2f32:
+      unit_interval_set_exact(out, 0.0, 1.0);
       return true;
 
    case nir_op_u2f32:
    case nir_op_u2f16: {
-      const uint32_t ub = nir_unsigned_upper_bound(
-         s, ht, nir_scalar_chase_alu_src(v, 0));
-      /* Keep the conversion exact so the bound is not rounded up. */
-      if (ub > (op == nir_op_u2f16 ? 2048u : (1u << 24)))
+      const uint32_t ub =
+         nir_unsigned_upper_bound(s, ht, nir_scalar_chase_alu_src(v, 0));
+      const double hi = unit_hw_round_hi((double)ub, 0.0, bs);
+      if (!isfinite(hi))
          return false;
-      *lo = 0.0;
-      *hi = ub;
+      unit_interval_set_exact(out, 0.0, hi);
       return true;
    }
 
-   case nir_op_f2f32:
+   case nir_op_f2f32: {
+      nir_scalar src = nir_scalar_chase_alu_src(v, 0);
+      if (src.def->bit_size != 16 && src.def->bit_size != 32)
+         return false;
+      struct unit_interval a = {0};
+      if (!unit_bound(s, ht, src, &a, depth + 1))
+         return false;
+      *out = a;
+      return true;
+   }
+
    case nir_op_f2f16:
-      return unit_bound(s, ht, nir_scalar_chase_alu_src(v, 0), lo, hi,
-                        depth + 1);
+   case nir_op_f2f16_rtne:
+   case nir_op_f2f16_rtz: {
+      nir_scalar src = nir_scalar_chase_alu_src(v, 0);
+      if (src.def->bit_size != 16 && src.def->bit_size != 32)
+         return false;
+      struct unit_interval a = {0};
+      if (!unit_bound(s, ht, src, &a, depth + 1) ||
+          !unit_interval_is_finite(&a))
+         return false;
+      const double lo = unit_hw_round_lo(a.lo, 0.0, 16);
+      const double hi = unit_hw_round_hi(a.hi, 0.0, 16);
+      if (!isfinite(lo) || !isfinite(hi))
+         return false;
+      unit_interval_set_exact(out, lo, hi);
+      return true;
+   }
+
+   case nir_op_fneg: {
+      struct unit_interval a = {0};
+      if (!unit_bound(s, ht, nir_scalar_chase_alu_src(v, 0), &a, depth + 1))
+         return false;
+      out->lo = -a.hi;
+      out->hi = -a.lo;
+      out->real_lo = -a.real_hi;
+      out->real_hi = -a.real_lo;
+      return true;
+   }
+
+   case nir_op_fabs: {
+      struct unit_interval a = {0};
+      if (!unit_bound(s, ht, nir_scalar_chase_alu_src(v, 0), &a, depth + 1))
+         return false;
+      unit_interval_abs(a.lo, a.hi, &out->lo, &out->hi);
+      unit_interval_abs(a.real_lo, a.real_hi, &out->real_lo, &out->real_hi);
+      return true;
+   }
+
+   case nir_op_ffract: {
+      struct unit_interval a = {0};
+      if (!unit_bound(s, ht, nir_scalar_chase_alu_src(v, 0), &a, depth + 1) ||
+          !unit_interval_is_finite(&a))
+         return false;
+      unit_interval_set_exact(out, 0.0, 1.0);
+      return true;
+   }
+
+   case nir_op_fadd:
+   case nir_op_fsub: {
+      struct unit_interval a = {0}, b = {0};
+      if (!unit_bound(s, ht, nir_scalar_chase_alu_src(v, 0), &a, depth + 1) ||
+          !unit_bound(s, ht, nir_scalar_chase_alu_src(v, 1), &b, depth + 1) ||
+          !unit_interval_is_finite(&a) || !unit_interval_is_finite(&b))
+         return false;
+      const double b_lo = op == nir_op_fsub ? -b.real_hi : b.real_lo;
+      const double b_hi = op == nir_op_fsub ? -b.real_lo : b.real_hi;
+      double err_lo = 0.0, err_hi = 0.0;
+      const double s_lo = unit_two_sum(a.real_lo, b_lo, &err_lo);
+      const double s_hi = unit_two_sum(a.real_hi, b_hi, &err_hi);
+      const double lo = unit_hw_round_lo(s_lo, err_lo, bs);
+      const double hi = unit_hw_round_hi(s_hi, err_hi, bs);
+      if (!isfinite(lo) || !isfinite(hi))
+         return false;
+      unit_interval_set_exact(out, lo, hi);
+      return true;
+   }
 
    case nir_op_fmul:
    case nir_op_fmulz:
    case nir_op_ffma:
    case nir_op_ffmaz: {
-      if (!unit_bound(s, ht, nir_scalar_chase_alu_src(v, 0), &a0, &a1,
-                      depth + 1) ||
-          !unit_bound(s, ht, nir_scalar_chase_alu_src(v, 1), &b0, &b1,
-                      depth + 1))
+      struct unit_interval a = {0}, b = {0};
+      if (!unit_bound(s, ht, nir_scalar_chase_alu_src(v, 0), &a, depth + 1) ||
+          !unit_bound(s, ht, nir_scalar_chase_alu_src(v, 1), &b, depth + 1) ||
+          !unit_interval_is_finite(&a) || !unit_interval_is_finite(&b))
          return false;
-      /* Only non-negative factors: the product bound is then its corners
-       * and no sign or zero-times-infinity case arises. */
-      if (a0 < 0.0 || b0 < 0.0)
-         return false;
-      *lo = a0 * b0;
-      *hi = a1 * b1;
+
+      /* Finite f16/f32 endpoints have <= 24 significand bits, so all four
+       * corner products are exact in double (<= 48 <= 53 bits). */
+      const double p0 = a.lo * b.lo;
+      const double p1 = a.lo * b.hi;
+      const double p2 = a.hi * b.lo;
+      const double p3 = a.hi * b.hi;
+      const double r_lo = MIN2(MIN2(p0, p1), MIN2(p2, p3));
+      const double r_hi = MAX2(MAX2(p0, p1), MAX2(p2, p3));
+
       if (op == nir_op_ffma || op == nir_op_ffmaz) {
-         if (!unit_bound(s, ht, nir_scalar_chase_alu_src(v, 2), &c0, &c1,
-                         depth + 1))
+         struct unit_interval c = {0};
+         if (!unit_bound(s, ht, nir_scalar_chase_alu_src(v, 2), &c,
+                         depth + 1) ||
+             !unit_interval_is_finite(&c))
             return false;
-         *lo += c0;
-         *hi += c1;
+         double err_lo = 0.0, err_hi = 0.0;
+         const double s_lo = unit_two_sum(r_lo, c.lo, &err_lo);
+         const double s_hi = unit_two_sum(r_hi, c.hi, &err_hi);
+         const double lo = unit_hw_round_lo(s_lo, err_lo, bs);
+         const double hi = unit_hw_round_hi(s_hi, err_hi, bs);
+         if (!isfinite(lo) || !isfinite(hi))
+            return false;
+         unit_interval_set_exact(out, lo, hi);
+         return true;
       }
+
+      const double lo = unit_hw_round_lo(r_lo, 0.0, bs);
+      const double hi = unit_hw_round_hi(r_hi, 0.0, bs);
+      if (!isfinite(lo) || !isfinite(hi))
+         return false;
+      out->lo = lo;
+      out->hi = hi;
+      out->real_lo = MIN2(lo, r_lo);
+      out->real_hi = MAX2(hi, r_hi);
       return true;
    }
 
-   case nir_op_fadd:
-      if (!unit_bound(s, ht, nir_scalar_chase_alu_src(v, 0), &a0, &a1,
-                      depth + 1) ||
-          !unit_bound(s, ht, nir_scalar_chase_alu_src(v, 1), &b0, &b1,
-                      depth + 1))
-         return false;
-      *lo = a0 + b0;
-      *hi = a1 + b1;
-      return true;
-
    case nir_op_fmin:
    case nir_op_fmax:
-      if (!unit_bound(s, ht, nir_scalar_chase_alu_src(v, 0), &a0, &a1,
-                      depth + 1) ||
-          !unit_bound(s, ht, nir_scalar_chase_alu_src(v, 1), &b0, &b1,
-                      depth + 1))
+   case nir_op_fmin_agx:
+   case nir_op_fmax_agx: {
+      const bool is_min = (op == nir_op_fmin || op == nir_op_fmin_agx);
+      struct unit_interval a = {0}, b = {0};
+      const bool has_a =
+         unit_bound(s, ht, nir_scalar_chase_alu_src(v, 0), &a, depth + 1);
+      const bool has_b =
+         unit_bound(s, ht, nir_scalar_chase_alu_src(v, 1), &b, depth + 1);
+      if (!has_a && !has_b)
          return false;
-      *lo = op == nir_op_fmin ? MIN2(a0, b0) : MAX2(a0, b0);
-      *hi = op == nir_op_fmin ? MIN2(a1, b1) : MAX2(a1, b1);
-      return true;
 
-   case nir_op_bcsel:
-      if (!unit_bound(s, ht, nir_scalar_chase_alu_src(v, 1), &a0, &a1,
-                      depth + 1) ||
-          !unit_bound(s, ht, nir_scalar_chase_alu_src(v, 2), &b0, &b1,
-                      depth + 1))
-         return false;
-      *lo = MIN2(a0, b0);
-      *hi = MAX2(a1, b1);
+      /* AGX fmin/fmax/fmin_agx/fmax_agx implement IEEE minNum/maxNum, so a
+       * single non-NaN bounded operand bounds that side even when the other
+       * operand is unknown (including NaN or infinity). */
+      double lo, hi;
+      if (has_a && has_b) {
+         lo = is_min ? MIN2(a.lo, b.lo) : MAX2(a.lo, b.lo);
+         hi = is_min ? MIN2(a.hi, b.hi) : MAX2(a.hi, b.hi);
+      } else {
+         const struct unit_interval *k = has_a ? &a : &b;
+         if (is_min) {
+            if (!isfinite(k->hi))
+               return false;
+            lo = -INFINITY;
+            hi = k->hi;
+         } else {
+            if (!isfinite(k->lo))
+               return false;
+            lo = k->lo;
+            hi = INFINITY;
+         }
+      }
+      unit_interval_set_exact(out, lo, hi);
       return true;
+   }
+
+   case nir_op_bcsel: {
+      struct unit_interval a = {0}, b = {0};
+      if (!unit_bound(s, ht, nir_scalar_chase_alu_src(v, 1), &a, depth + 1) ||
+          !unit_bound(s, ht, nir_scalar_chase_alu_src(v, 2), &b, depth + 1))
+         return false;
+      unit_interval_set_exact(out, MIN2(a.lo, b.lo), MAX2(a.hi, b.hi));
+      return true;
+   }
 
    default:
       return false;
@@ -1982,18 +2297,52 @@ agx_nir_fs_colour_outputs_unit_range(nir_shader *s)
                continue;
             }
             u_foreach_bit(c, nir_intrinsic_write_mask(intr)) {
-               double lo, hi;
+               struct unit_interval iv = {0};
                any = true;
-               /* Margin covers f16/f32 rounding of each bounded step. */
-               if (!unit_bound(s, ht, nir_get_scalar(vec, c), &lo, &hi, 0) ||
-                   lo < 0.0 || hi > 0.99)
+               if (!unit_bound(s, ht, nir_get_scalar(vec, c), &iv, 0) ||
+                   !(iv.lo >= 0.0 && iv.hi <= 1.0)) {
                   all = false;
+                  break;
+               }
             }
          }
       }
    }
    _mesa_hash_table_destroy(ht, NULL);
    return any && all;
+}
+
+static bool
+is_unit_range_exported_colour(nir_scalar src)
+{
+   src = nir_scalar_chase_movs(src);
+
+   if (nir_scalar_is_alu(src)) {
+      switch (nir_scalar_alu_op(src)) {
+      case nir_op_f2f32:
+      case nir_op_f2f16:
+      case nir_op_f2f16_rtne:
+      case nir_op_f2f16_rtz:
+         src = nir_scalar_chase_movs(nir_scalar_chase_alu_src(src, 0));
+         break;
+      default:
+         return false;
+      }
+   }
+
+   if (nir_scalar_is_const(src)) {
+      if (src.def->bit_size != 16 && src.def->bit_size != 32)
+         return false;
+      const double c = nir_scalar_as_float(src);
+      return isfinite(c) && c >= 0.0 && c <= 1.0;
+   }
+
+   if (!nir_def_is_intrinsic(src.def) ||
+       nir_scalar_intrinsic_op(src) != nir_intrinsic_load_exported_agx)
+      return false;
+
+   nir_intrinsic_instr *intr = nir_instr_as_intrinsic(nir_def_instr(src.def));
+   return nir_intrinsic_base(intr) >= AGX_ABI_FOUT_COLOUR(0);
 }
 
 static bool
@@ -2004,10 +2353,9 @@ drop_unit_range_source_clamp(nir_builder *b, nir_alu_instr *alu,
       return false;
 
    for (unsigned c = 0; c < alu->def.num_components; ++c) {
-      nir_scalar src = nir_scalar_chase_movs(
-         nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[c]));
-      if (!nir_def_is_intrinsic(src.def) ||
-          nir_scalar_intrinsic_op(src) != nir_intrinsic_load_exported_agx)
+      nir_scalar src =
+         nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[c]);
+      if (!is_unit_range_exported_colour(src))
          return false;
    }
 
@@ -2017,8 +2365,8 @@ drop_unit_range_source_clamp(nir_builder *b, nir_alu_instr *alu,
    return true;
 }
 
-static bool
-drop_unit_range_source_clamps(nir_shader *s)
+bool
+agx_nir_drop_unit_range_source_clamps(nir_shader *s)
 {
    return nir_shader_alu_pass(s, drop_unit_range_source_clamp,
                               nir_metadata_control_flow, NULL);

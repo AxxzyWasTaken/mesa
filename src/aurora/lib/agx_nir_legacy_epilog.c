@@ -11,6 +11,7 @@
 #include "agx_abi.h"
 #include "agx_linker.h"
 #include "agx_nir.h"
+#include "agx_nir_format_helpers.h"
 #include "agx_nir_lower_vbo.h"
 #include "agx_pack.h"
 #include "agx_tilebuffer.h"
@@ -292,6 +293,8 @@ agx_nir_fs_epilog_agx2(nir_builder *b, const void *key_)
                &opts);
 
    NIR_PASS(_, b->shader, nir_lower_blend, &opts);
+   if (key->colour_unit_range)
+      NIR_PASS(_, b->shader, agx_nir_drop_unit_range_source_clamps);
    if (key->d3d_clamp_float_rt)
       NIR_PASS(_, b->shader, agx_nir_clamp_d3d_float_rt_outputs, key, &tib,
                false);
