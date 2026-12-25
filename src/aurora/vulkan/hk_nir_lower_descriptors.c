@@ -68,10 +68,11 @@ struct lower_descriptors_ctx {
    bool gen5_shadow_gather_border;
    bool gen10_alt_border;
    bool defer_g17p_lod_bias;
-   /* Hardware soft faults turn unmapped loads into zero, so uniform
-    * EXT_descriptor_buffer buffer descriptors (without
-    * UPDATE_UNUSED_WHILE_PENDING) can carry ACCESS_BUFFER_DESCRIPTOR_AGX for
-    * speculative preamble hoisting guarded by guard_speculative_load(). */
+   /* Hardware soft faults turn unmapped loads into zero, so uniform buffer
+    * descriptors (standard, push, dynamic, mutable, and EXT_descriptor_buffer,
+    * without UPDATE_UNUSED_WHILE_PENDING) can carry
+    * ACCESS_BUFFER_DESCRIPTOR_AGX for speculative preamble hoisting guarded by
+    * guard_speculative_load(). */
    bool soft_fault;
    mesa_shader_stage stage;
 };
@@ -280,12 +281,17 @@ def_is_const_expr_rec(nir_scalar s, unsigned depth)
    case nir_op_iadd:
    case nir_op_isub:
    case nir_op_imul:
+   case nir_op_amul:
+   case nir_op_imad:
    case nir_op_ishl:
    case nir_op_ushr:
    case nir_op_ishr:
    case nir_op_iand:
    case nir_op_ior:
    case nir_op_ixor:
+   case nir_op_umin:
+   case nir_op_umax:
+   case nir_op_u2u16:
    case nir_op_u2u32:
    case nir_op_u2u64:
    case nir_op_i2i32:
@@ -313,6 +319,8 @@ static nir_def *
 clamp_desc_array_index(nir_builder *b, nir_def *index, uint32_t array_size)
 {
    const uint32_t max_idx = array_size > 0 ? array_size - 1 : 0;
+   if (max_idx == 0)
+      return nir_imm_int(b, 0);
    if (nir_def_is_const(index)) {
       return nir_imm_int(b, MIN2(nir_src_as_uint(nir_src_for_ssa(index)),
                                  max_idx));
@@ -430,7 +438,15 @@ is_uniform_desc_index(nir_scalar s, unsigned depth)
          return is_uniform_desc_index(nir_get_scalar(intr->src[0].ssa, 0),
                                       depth - 1);
       if (intr->intrinsic == nir_intrinsic_load_preamble ||
-          intr->intrinsic == nir_intrinsic_load_root_agx)
+          intr->intrinsic == nir_intrinsic_load_root_agx ||
+          intr->intrinsic == nir_intrinsic_load_descriptor_set_agx ||
+          intr->intrinsic == nir_intrinsic_load_draw_id ||
+          intr->intrinsic == nir_intrinsic_load_base_vertex ||
+          intr->intrinsic == nir_intrinsic_load_first_vertex ||
+          intr->intrinsic == nir_intrinsic_load_base_instance ||
+          intr->intrinsic == nir_intrinsic_load_view_index ||
+          intr->intrinsic == nir_intrinsic_load_num_workgroups ||
+          intr->intrinsic == nir_intrinsic_load_base_workgroup_id)
          return true;
       if (intr->intrinsic == nir_intrinsic_load_global_constant) {
          return (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE) &&
@@ -439,7 +455,10 @@ is_uniform_desc_index(nir_scalar s, unsigned depth)
       }
       if (intr->intrinsic == nir_intrinsic_load_global_constant_offset) {
          nir_intrinsic_instr *base = nir_src_as_intrinsic(intr->src[0]);
-         if (base && base->intrinsic == nir_intrinsic_load_root_agx)
+         if ((base && base->intrinsic == nir_intrinsic_load_root_agx) ||
+             ((nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE) &&
+              is_uniform_desc_index(nir_get_scalar(intr->src[0].ssa, 0),
+                                    depth - 1)))
             return is_uniform_desc_index(nir_get_scalar(intr->src[1].ssa, 0),
                                          depth - 1);
       }
@@ -456,20 +475,29 @@ is_uniform_desc_index(nir_scalar s, unsigned depth)
    case nir_op_isub:
    case nir_op_imul:
    case nir_op_amul:
+   case nir_op_imad:
    case nir_op_ishl:
    case nir_op_ushr:
    case nir_op_ishr:
    case nir_op_iand:
    case nir_op_ior:
    case nir_op_ixor:
+   case nir_op_inot:
    case nir_op_umin:
    case nir_op_umax:
    case nir_op_imin:
    case nir_op_imax:
+   case nir_op_u2u8:
+   case nir_op_u2u16:
    case nir_op_u2u32:
    case nir_op_u2u64:
-   case nir_op_u2u16:
+   case nir_op_i2i8:
+   case nir_op_i2i16:
    case nir_op_i2i32:
+   case nir_op_i2i64:
+   case nir_op_pack_64_2x32_split:
+   case nir_op_unpack_64_2x32_split_x:
+   case nir_op_unpack_64_2x32_split_y:
    case nir_op_bcsel:
    case nir_op_ieq:
    case nir_op_ine:
@@ -529,14 +557,25 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
       /* Statically indexed non-partially-bound dynamic descriptors are valid
        * (or null with size == 0) on every path, matching static buffers below.
+       * On soft-fault Gen9/Gen10 GPUs, uniformly indexed dynamic descriptors
+       * (without UPDATE_UNUSED_WHILE_PENDING) are also safe to speculate
+       * through onto AGX_ZERO_PAGE_ADDRESS.
        */
+      const bool static_dyn_valid =
+         binding_layout->array_size > 0 && nir_def_is_const(index) &&
+         !(binding_layout->flags &
+           (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+            VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT |
+            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT));
+      const bool soft_fault_dyn_valid =
+         ctx->soft_fault && binding_layout->array_size > 0 &&
+         !(binding_layout->flags &
+           VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT) &&
+         is_uniform_desc_index(nir_get_scalar(index, 0), 8);
       const bool always_valid =
          (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 ||
           ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_10) &&
-         nir_def_is_const(index) &&
-         !(binding_layout->flags &
-           (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
-            VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT));
+         (static_dyn_valid || soft_fault_dyn_valid);
 
       /* Get the index in the root descriptor table dynamic_buffers array. */
       nir_def *dynamic_buffer_start = load_dynamic_buffer_start(b, set, ctx);
@@ -641,12 +680,13 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
        *
        * On descriptor-generation 9/10 GPUs with agx_has_soft_fault()
        * (not strictly G17P-only), speculating a constant-offset load
-       * through a uniform EXT_descriptor_buffer descriptor (without
-       * UPDATE_UNUSED_WHILE_PENDING) cannot fault: guard_speculative_load()
-       * redirects bound <= offset (including null descriptors) to
-       * AGX_ZERO_PAGE_ADDRESS, and soft-fault hardware turns any unmapped VA
-       * from an uninitialized untaken slot (or OOB tail words of a widened
-       * robust load) into zero without side effects.
+       * through any uniformly indexed buffer descriptor (standard, push,
+       * mutable, or EXT_descriptor_buffer, without UPDATE_UNUSED_WHILE_PENDING)
+       * cannot fault: guard_speculative_load() redirects bound <= offset
+       * (including null descriptors) to AGX_ZERO_PAGE_ADDRESS, and soft-fault
+       * hardware turns any unmapped VA from an uninitialized untaken slot (or
+       * OOB tail words of a widened robust load) into zero without side
+       * effects.
        */
       const bool desc_buf_only =
          (ctx->set_layouts[set]->vk.flags &
@@ -661,20 +701,21 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
          (binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
           buffer_binding);
       const bool static_set_valid =
-         !desc_buf_only && nir_def_is_const(index) && is_std_buf_desc &&
+         !desc_buf_only && binding_layout->array_size > 0 &&
+         nir_def_is_const(index) && is_std_buf_desc &&
          !(binding_layout->flags &
            (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT |
             VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT));
-      const bool soft_fault_db_valid =
-         ctx->soft_fault && desc_buf_only && is_buf_desc &&
+      const bool soft_fault_valid =
+         ctx->soft_fault && binding_layout->array_size > 0 && is_buf_desc &&
          !(binding_layout->flags &
            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT) &&
          is_uniform_desc_index(nir_get_scalar(index, 0), 8);
       const bool always_valid =
          (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 ||
           ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_10) &&
-         (static_set_valid || soft_fault_db_valid);
+         (static_set_valid || soft_fault_valid);
 
       const enum gl_access_qualifier desc_access =
          (can_speculate ? ACCESS_CAN_SPECULATE : 0) |
