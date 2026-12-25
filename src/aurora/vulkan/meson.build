@@ -4531,6 +4531,18 @@ if with_tests
       '-Wl,--wrap=vk_meta_clear_attachments']),
     timeout : 30, suite : ['asahi'])
 
+  test('hk_clear_attachments_fold', executable('hk_clear_attachments_fold_test',
+    files('tests/test-hk-clear-attachments-fold.c'),
+    hk_entrypoints[0],
+    include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
+      inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=vk_meta_clear_attachments', '-Wl,--wrap=agx_bo_create',
+      '-Wl,--wrap=hk_code_alloc',
+      '-Wl,--wrap=hk_fs2cs_flush_pending_slow']),
+    timeout : 30, suite : ['asahi'])
+
   test('hk_resolve_fold_resume', executable('hk_resolve_fold_resume_test',
     files('tests/test-hk-resolve-fold-resume.c'),
     hk_entrypoints[0],

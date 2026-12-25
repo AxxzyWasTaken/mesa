@@ -14849,6 +14849,204 @@ hk_try_fold_image_copy(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+/* Fold a full-renderArea colour vkCmdClearAttachments() issued at the start of
+ * a fresh single-layer, single-sample render pass (before any draw or clear)
+ * into VK_ATTACHMENT_LOAD_OP_CLEAR on the pass's initial background program.
+ *
+ * This eliminates the vk-meta-clear fullscreen quad draw and any redundant
+ * LOAD_OP_LOAD tile fetch, restores AGX3 epilog clear-fill metadata, and keeps
+ * cs->stats.cmds == 0 so a following single-draw pass can still lower through
+ * FS2CS without a 32x32 block-store RMW load or a VDM kick. */
+bool
+hk_try_fold_clear_attachments(struct hk_cmd_buffer *cmd,
+                              uint32_t filtered_count,
+                              const VkClearAttachment *filtered,
+                              uint32_t rect_count, const VkClearRect *rects)
+{
+   if (cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || cmd->in_meta ||
+       cmd->in_begin_rendering_clear || !cmd->used_gfx || !cmd->sync.in_pass ||
+       cmd->state.fs2cs.pending ||
+       hk_conditional_render_is_active(&cmd->state.conditional, false, true) ||
+       cmd->state.oq_pending_render || cmd->sync.in_pass_marker_cs ||
+       cmd->current_cs.post_gfx || vk_command_buffer_has_error(&cmd->vk) ||
+       !filtered_count || !filtered || !rect_count || !rects)
+      return false;
+
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   struct hk_cs *cs = cmd->current_cs.gfx;
+   if (!cs || cs != cmd->sync.pass_vdm || cs != render->zls_first_cs ||
+       cs->stats.cmds != 0 || !cs->g17p_pass_begins || cs->m5_continued_pass ||
+       render->resumed_in_cb || render->color_written ||
+       render->color_tib_touched || render->color_read ||
+       render->deferred_color_mask || render->color_remapped ||
+       !render->cr.whole_attachments ||
+       agx_tilebuffer_spills(&render->tilebuffer) ||
+       render->view_mask != 0 || render->layer_count != 1 ||
+       render->cr.layers != 1 || render->tilebuffer.nr_samples != 1 ||
+       render->g17p_direct_color_resolve || render->agx2_resolve_mask ||
+       (render->flags & (VK_RENDERING_RESUMING_BIT |
+                         VK_RENDERING_SUSPENDING_BIT |
+                         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) ||
+       render->color_att_count == 0 || render->color_att_count > HK_MAX_RTS ||
+       render->cr.width == 0 || render->cr.height == 0 ||
+       render->area.offset.x != 0 || render->area.offset.y != 0 ||
+       render->area.extent.width != render->cr.width ||
+       render->area.extent.height != render->cr.height)
+      return false;
+
+   const int64_t ra_x0 = render->area.offset.x;
+   const int64_t ra_y0 = render->area.offset.y;
+   const int64_t ra_x1 = ra_x0 + (int64_t)render->area.extent.width;
+   const int64_t ra_y1 = ra_y0 + (int64_t)render->area.extent.height;
+   bool covers_full_area = false;
+   for (uint32_t r = 0; r < rect_count; ++r) {
+      if (rects[r].baseArrayLayer != 0 || rects[r].layerCount < 1)
+         continue;
+      const int64_t rx0 = rects[r].rect.offset.x;
+      const int64_t ry0 = rects[r].rect.offset.y;
+      const int64_t rx1 = rx0 + (int64_t)rects[r].rect.extent.width;
+      const int64_t ry1 = ry0 + (int64_t)rects[r].rect.extent.height;
+      if (rx0 <= ra_x0 && ry0 <= ra_y0 && rx1 >= ra_x1 && ry1 >= ra_y1) {
+         covers_full_area = true;
+         break;
+      }
+   }
+   if (!covers_full_area)
+      return false;
+
+   for (uint32_t i = 0; i < render->color_att_count; ++i) {
+      const struct hk_attachment *att = &render->color_att[i];
+      if (att->flags || att->resolve_mode != VK_RESOLVE_MODE_NONE)
+         return false;
+   }
+
+   uint32_t clear_mask = 0;
+   for (uint32_t k = 0; k < filtered_count; ++k) {
+      if (filtered[k].aspectMask != VK_IMAGE_ASPECT_COLOR_BIT)
+         return false;
+      const uint32_t slot = filtered[k].colorAttachment;
+      if (slot >= render->color_att_count)
+         return false;
+      const struct hk_attachment *att = &render->color_att[slot];
+      if (!att->iview || att->store_op == VK_ATTACHMENT_STORE_OP_NONE)
+         return false;
+      clear_mask |= BITFIELD_BIT(slot);
+   }
+   if (!clear_mask)
+      return false;
+
+   VkRenderingAttachmentInfo orig_atts[HK_MAX_RTS];
+   VkRenderingAttachmentInfo bg_atts[HK_MAX_RTS];
+   for (uint32_t i = 0; i < render->color_att_count; ++i) {
+      const struct hk_attachment *att = &render->color_att[i];
+      orig_atts[i] = (VkRenderingAttachmentInfo){
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = hk_image_view_to_handle(att->iview),
+         .imageLayout = att->layout,
+         .resolveMode = att->resolve_mode,
+         .resolveImageView = hk_image_view_to_handle(att->resolve_iview),
+         .loadOp = att->load_op,
+         .storeOp = att->store_op,
+      };
+      if (att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+         memcpy(&orig_atts[i].clearValue, att->clear_colour,
+                sizeof(att->clear_colour));
+      }
+      bg_atts[i] = orig_atts[i];
+   }
+   for (uint32_t k = 0; k < filtered_count; ++k) {
+      const uint32_t slot = filtered[k].colorAttachment;
+      bg_atts[slot].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      bg_atts[slot].clearValue = filtered[k].clearValue;
+   }
+
+   const VkRenderingInfo bg_info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .flags = render->flags,
+      .renderArea = render->area,
+      .layerCount = render->layer_count,
+      .viewMask = render->view_mask,
+      .colorAttachmentCount = render->color_att_count,
+      .pColorAttachments = bg_atts,
+   };
+
+   struct hk_g17p_bg_eot_cache_entry *bg_cache =
+      hk_g17p_bg_eot_cache_get(cmd, &bg_info, false);
+   struct hk_bg_eot bg_main =
+      hk_build_bg_eot(cmd, &bg_info, false, false, false, bg_cache);
+   if (vk_command_buffer_has_error(&cmd->vk) || !bg_main.usc)
+      return false;
+   hk_bg_note_api_ops(cmd, &bg_main, orig_atts, clear_mask);
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool allow_clear_fill = agx_chip_isa(dev->dev.chip) == AGX_ISA_AGX3;
+
+   for (uint32_t k = 0; k < filtered_count; ++k) {
+      const uint32_t slot = filtered[k].colorAttachment;
+      struct hk_attachment *att = &render->color_att[slot];
+      att->load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+      att->clear = true;
+      att->undef_load = false;
+      STATIC_ASSERT(sizeof(att->clear_colour) == sizeof(filtered[k].clearValue));
+      memcpy(att->clear_colour, &filtered[k].clearValue,
+             sizeof(att->clear_colour));
+
+      render->bg_live_mask |= BITFIELD_BIT(slot);
+      render->bg_clear_fill_rt &= ~(uint16_t)(3u << (slot * 2));
+      if (allow_clear_fill) {
+         const enum pipe_format logical =
+            hk_format_to_pipe_format(att->vk_format);
+         const enum pipe_format padded = hk_padded_image_format(logical);
+         if (padded == logical &&
+             hk_scaled_texture_format(padded) == PIPE_FORMAT_NONE) {
+            uint32_t clear_u32[4];
+            memcpy(clear_u32, &filtered[k].clearValue.color, sizeof(clear_u32));
+            const enum agx_epilog_clear_fill cf =
+               hk_partial_mrt_classify_clear_value(logical, clear_u32);
+            render->bg_clear_fill_rt |= (uint16_t)((uint32_t)cf << (slot * 2));
+         }
+      }
+
+      render->tile_clears |= VK_IMAGE_ASPECT_COLOR_BIT;
+      if (att->store_op == VK_ATTACHMENT_STORE_OP_STORE) {
+         render->empty_tiles_other = true;
+         cs->cr.process_empty_tiles = true;
+      } else {
+         render->unstored_clears |= VK_IMAGE_ASPECT_COLOR_BIT;
+      }
+
+      if (cs->intra_pack_has_first &&
+          slot < cs->intra_pack.first_pass.color_count)
+         cs->intra_pack.first_pass.att[slot].load_op =
+            VK_ATTACHMENT_LOAD_OP_CLEAR;
+      if (cmd->render_pack.head && !cmd->render_pack.head_ended &&
+          slot < cmd->render_pack.head_pass.color_count)
+         cmd->render_pack.head_pass.att[slot].load_op =
+            VK_ATTACHMENT_LOAD_OP_CLEAR;
+   }
+
+   render->cr.bg.main = bg_main;
+   cs->cr.bg.main = bg_main;
+   cs->bg_live_mask = render->bg_live_mask;
+   cs->bg_clear_fill_rt = render->bg_clear_fill_rt;
+   cs->stale_atts = hk_render_cleared_atts(render);
+   cs->cclear = NULL;
+   if (agx_chip_g17_m5(dev->dev.chip)) {
+      cs->tile_resources.primary_bytes =
+         MAX2(cs->tile_resources.primary_bytes, bg_main.primary_storage_B);
+      cs->tile_resources.secondary_bytes =
+         MAX2(cs->tile_resources.secondary_bytes, bg_main.staging_storage_B);
+   }
+   render->copy_1to1.valid = false;
+   cmd->state.gfx.direct_draw_fast.valid = false;
+   if (unlikely(cmd->m5_superset.tracking))
+      hk_m5_superset_clear(cmd);
+
+   perf_debug(cmd, "Folded vkCmdClearAttachments (mask 0x%x) into LOAD_OP_CLEAR",
+              clear_mask);
+   return true;
+}
+
 static bool
 hk_pending_zs_att_overwrites(const VkRenderingAttachmentInfo *att,
                              const struct hk_image *image)
