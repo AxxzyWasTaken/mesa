@@ -8,6 +8,10 @@
 #include "agx3_select_core.h"
 #include "agx_compiler.h"
 #include "agx_test.h"
+extern "C" {
+#include "compiler/nir/nir_builder.h"
+#include "agx_compile.h"
+}
 
 #include <vector>
 #include "util/u_debug.h"
@@ -5159,5 +5163,192 @@ TEST_F(Optimizer, FactorSharedFaddCompare)
             fadd_count++;
       }
       EXPECT_EQ(fadd_count, 3u);
+   }
+}
+
+TEST_F(Optimizer, AGX3HalfSaturateFusionAndGuards)
+{
+   struct Target {
+      const char *name;
+      enum agx_chip chip;
+   } targets[] = {
+      {"agx3b", AGX_CHIP_G17P},
+      {"g18g", AGX_CHIP_G18G},
+   };
+
+   for (const Target &t : targets) {
+      const bool agx3b = t.chip == AGX_CHIP_G17P;
+      const bool g18g = t.chip == AGX_CHIP_G18G;
+      SCOPED_TRACE(t.name);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, t.chip);
+
+      /* 1. Backward saturate fusion into HADD / HMUL / HFMA respects each
+       * encoding's supported source modifiers. */
+      for (enum agx_opcode op :
+           {AGX_OPCODE_HADD, AGX_OPCODE_HMUL, AGX_OPCODE_HFMA}) {
+         for (unsigned mod = 0; mod < 3; ++mod) {
+            /* mod: 0 = plain, 1 = .abs, 2 = .neg */
+            SCOPED_TRACE(testing::Message() << "op=" << op << " mod=" << mod);
+            agx_builder *b = agx_test_builder(mem_ctx);
+            b->shader->key = &key;
+
+            agx_index a = agx_preload(b, hx);
+            agx_index c = agx_preload(b, hy);
+            agx_index d = agx_preload(b, hz);
+            if (mod == 1)
+               a = agx_abs(a);
+            else if (mod == 2)
+               a = agx_neg(a);
+
+            agx_index prod = agx_temp(b->shader, AGX_SIZE_16);
+            agx_instr *I;
+            if (op == AGX_OPCODE_HADD)
+               I = agx_hadd_to(b, prod, a, c);
+            else if (op == AGX_OPCODE_HMUL)
+               I = agx_hmul_to(b, prod, a, c);
+            else
+               I = agx_hfma_to(b, prod, a, c, d);
+
+            agx_index sat = agx_temp(b->shader, AGX_SIZE_16);
+            agx_fmov_to(b, sat, prod)->saturate = true;
+            agx_unit_test(b, sat);
+
+            agx_optimize_and_dce(b->shader);
+
+            const bool expect_fuse =
+               agx3b
+                  ? ((op == AGX_OPCODE_HADD && mod == 0) ||
+                     (op == AGX_OPCODE_HMUL && mod != 2))
+                  : ((op == AGX_OPCODE_HADD && mod != 1) ||
+                     (op == AGX_OPCODE_HMUL && mod == 0) ||
+                     (op == AGX_OPCODE_HFMA && mod != 1));
+            EXPECT_EQ(I->saturate, expect_fuse);
+
+            unsigned fmov_sat_count = 0;
+            agx_foreach_instr_global(b->shader, ins) {
+               const bool is_fmov =
+                  (ins->op == AGX_OPCODE_FADD || ins->op == AGX_OPCODE_HADD) &&
+                  agx_is_equiv(ins->src[1], agx_negzero());
+               if (is_fmov && ins->saturate)
+                  fmov_sat_count++;
+            }
+            EXPECT_EQ(fmov_sat_count, expect_fuse ? 0u : 1u);
+         }
+      }
+
+      /* 2. Forward inline-immediate must NOT inline minifloats into saturating
+       * HADD/HMUL (AGX3B) or HADD/HMUL/HFMA (G18G). */
+      for (enum agx_opcode op :
+           {AGX_OPCODE_HADD, AGX_OPCODE_HMUL, AGX_OPCODE_HFMA}) {
+         if (agx3b && op == AGX_OPCODE_HFMA)
+            continue;
+         SCOPED_TRACE(testing::Message() << "imm op=" << op);
+         agx_builder *b = agx_test_builder(mem_ctx);
+         b->shader->key = &key;
+
+         agx_index a = agx_preload(b, hx);
+         agx_index c = agx_preload(b, hy);
+         agx_index half_k = agx_mov_imm(b, 16, 0x3800 /* 0.5h */);
+         agx_index out = agx_temp(b->shader, AGX_SIZE_16);
+         agx_instr *I;
+         if (op == AGX_OPCODE_HADD)
+            I = agx_hadd_to(b, out, a, half_k);
+         else if (op == AGX_OPCODE_HMUL)
+            I = agx_hmul_to(b, out, a, half_k);
+         else
+            I = agx_hfma_to(b, out, a, c, half_k);
+         I->saturate = true;
+         agx_unit_test(b, out);
+
+         agx_optimize_and_dce(b->shader);
+         agx_foreach_src(I, s) {
+            EXPECT_NE(I->src[s].type, AGX_INDEX_IMMEDIATE);
+         }
+      }
+
+      /* 3. Forward fmov modifier folding must keep unsupported .abs/.neg out
+       * of saturating HADD/HMUL/HFMA while still folding supported ones. */
+      for (enum agx_opcode op :
+           {AGX_OPCODE_HADD, AGX_OPCODE_HMUL, AGX_OPCODE_HFMA}) {
+         if (agx3b && op == AGX_OPCODE_HFMA)
+            continue;
+         for (bool use_abs : {true, false}) {
+            SCOPED_TRACE(testing::Message()
+                         << "fwd op=" << op << " abs=" << use_abs);
+            agx_builder *b = agx_test_builder(mem_ctx);
+            b->shader->key = &key;
+
+            agx_index a = agx_preload(b, hx);
+            agx_index c = agx_preload(b, hy);
+            agx_index d = agx_preload(b, hz);
+            agx_index mod_a = agx_temp(b->shader, AGX_SIZE_16);
+            agx_fmov_to(b, mod_a, use_abs ? agx_abs(a) : agx_neg(a));
+
+            agx_index out = agx_temp(b->shader, AGX_SIZE_16);
+            agx_instr *I;
+            if (op == AGX_OPCODE_HADD)
+               I = agx_hadd_to(b, out, mod_a, c);
+            else if (op == AGX_OPCODE_HMUL)
+               I = agx_hmul_to(b, out, mod_a, c);
+            else
+               I = agx_hfma_to(b, out, mod_a, c, d);
+            I->saturate = true;
+            agx_unit_test(b, out);
+
+            agx_optimize_and_dce(b->shader);
+
+            const bool expect_fold =
+               (agx3b && op == AGX_OPCODE_HMUL && use_abs) ||
+               (g18g && !use_abs &&
+                (op == AGX_OPCODE_HADD || op == AGX_OPCODE_HFMA));
+            EXPECT_EQ(use_abs ? I->src[0].abs : I->src[0].neg, expect_fold);
+         }
+      }
+   }
+
+   /* 4. End-to-end compile & binary pack across AGX2, AGX3B, M5, and G18G for
+    * an FSR3-style FP16 RCAS kernel exercising fsat(hadd/hmul/hfma/sub/abs). */
+   for (enum agx_chip chip :
+        {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "e2e_fp16_rcas_sat");
+      b.shader->info.workgroup_size[0] = 32;
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *a = nir_load_global(&b, 4, 16, addr);
+      nir_def *c = nir_load_global(&b, 4, 16, nir_iadd_imm(&b, addr, 8));
+      nir_def *d = nir_load_global(&b, 4, 16, nir_iadd_imm(&b, addr, 16));
+
+      nir_def *s_add = nir_fsat(&b, nir_fadd(&b, a, c));
+      nir_def *s_mul = nir_fsat(&b, nir_fmul(&b, s_add, d));
+      nir_def *s_abs_mul = nir_fsat(&b, nir_fmul(&b, nir_fabs(&b, a), c));
+      nir_def *s_sub = nir_fsat(&b, nir_fsub(&b, s_mul, s_abs_mul));
+      nir_def *s_fma = nir_fsat(&b, nir_ffma(&b, s_sub, d, c));
+      nir_def *s_scale =
+         nir_fsat(&b, nir_fmul(&b, s_fma, nir_imm_float16(&b, 0.5f)));
+      nir_store_global(&b, s_scale, addr);
+
+      const enum agx_isa_encoding isa = agx_chip_isa_encoding(chip);
+      if (isa == AGX_ISA_ENCODING_AGX2)
+         agx_preprocess_nir(b.shader);
+      else if (isa == AGX_ISA_ENCODING_AGX3B)
+         agx_preprocess_nir_native(b.shader, chip);
+      else if (isa == AGX_ISA_ENCODING_AGX3C)
+         agx_preprocess_nir_m5_chip(b.shader, chip);
+      else
+         agx_preprocess_nir_g18g(b.shader);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.reserved_preamble = 16;
+      key.no_preamble = true;
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_GT(part.info.main_size, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
    }
 }
