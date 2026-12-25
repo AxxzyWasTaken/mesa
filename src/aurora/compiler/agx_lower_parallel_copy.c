@@ -93,14 +93,69 @@ agx_parallel_copies_mem_temps(const struct agx_copy *copies,
                               unsigned num_copies)
 {
    unsigned temps = 0;
+   unsigned mem_idx[64];
+   unsigned n_mem = 0;
+   bool overflow = false;
+
    for (unsigned i = 0; i < num_copies; ++i) {
       if (!copy_uses_scratch(&copies[i]))
          continue;
 
       temps = MAX2(temps, 1);
 
-      /* A cycle needs every slot in it to be both read and written */
-      if (copies[i].src.type != AGX_INDEX_REGISTER ||
+      if (copies[i].src.type != AGX_INDEX_REGISTER || !copies[i].src.memory ||
+          (copies[i].src.value == copies[i].dest && !copies[i].src.abs &&
+           !copies[i].src.neg))
+         continue;
+
+      if (n_mem < ARRAY_SIZE(mem_idx))
+         mem_idx[n_mem++] = i;
+      else
+         overflow = true;
+   }
+
+   if (temps == 0 || n_mem < 2)
+      return temps;
+
+   if (!overflow) {
+      /* Iteratively peel unblocked memory->memory copies (whose destination is
+       * disjoint from every remaining active copy's source). Acyclic chains
+       * such as spilled loop-carried shift registers peel completely and only
+       * need a single scratch register, avoiding extra GPR allocation or
+       * save/restore traffic in RA. */
+      uint64_t active = BITFIELD64_MASK(n_mem);
+      bool changed = true;
+      while (active && changed) {
+         changed = false;
+         for (unsigned a = 0; a < n_mem; ++a) {
+            if (!(active & BITFIELD64_BIT(a)))
+               continue;
+            const struct agx_copy *ca = &copies[mem_idx[a]];
+            const unsigned dw = agx_size_align_16(ca->src.size);
+            bool blocked = false;
+            for (unsigned b = 0; b < n_mem; ++b) {
+               if (b == a || !(active & BITFIELD64_BIT(b)))
+                  continue;
+               const struct agx_copy *cb = &copies[mem_idx[b]];
+               const unsigned sw = agx_size_align_16(cb->src.size);
+               if (cb->src.value < ca->dest + dw &&
+                   ca->dest < cb->src.value + sw) {
+                  blocked = true;
+                  break;
+               }
+            }
+            if (!blocked) {
+               active &= ~BITFIELD64_BIT(a);
+               changed = true;
+            }
+         }
+      }
+      return active ? 2 : 1;
+   }
+
+   for (unsigned i = 0; i < num_copies; ++i) {
+      if (!copy_uses_scratch(&copies[i]) ||
+          copies[i].src.type != AGX_INDEX_REGISTER || !copies[i].src.memory ||
           copies[i].src.value == copies[i].dest)
          continue;
 
@@ -275,6 +330,84 @@ split_32bit_copy(struct copy_ctx *ctx, struct agx_copy *entry)
    entry->src.size = AGX_SIZE_16;
    new_entry->src.size = AGX_SIZE_16;
    ctx->physreg_dest[entry->dest + 1] = new_entry;
+}
+
+/* Try to emit a pure closed memory-to-memory cycle of length k >= 3 using
+ * temp1/temp2 in 2*k stack ops (k loads + k stores) instead of 4*(k - 1) via
+ * k - 1 swaps. Leaves k == 2 to do_swap() (same 4 ops with dual-load ILP).
+ */
+static void
+try_emit_mem_cycle(agx_builder *b, struct copy_ctx *ctx,
+                   struct agx_copy *start,
+                   const struct agx_pcopy_temps *temps)
+{
+   assert(start->dest_mem && is_real(start));
+   if (start->src.abs || start->src.neg)
+      return;
+
+   const enum agx_size size = start->src.size;
+   const unsigned width = agx_size_align_16(size);
+   unsigned k = 0;
+   struct agx_copy *cur = start;
+
+   /* Pass 1: verify that `start` lies on a pure closed cycle of identical-width
+    * memory copies where every slot has exact alignment and single reader
+    * (physreg_use_count == 1). */
+   do {
+      if (cur->done || !is_real(cur) || cur->src.size != size ||
+          cur->src.abs || cur->src.neg || cur->dest == cur->src.value)
+         return;
+
+      for (unsigned j = 0; j < width; ++j) {
+         if (ctx->physreg_dest[cur->dest + j] != cur ||
+             ctx->physreg_use_count[cur->dest + j] != 1)
+            return;
+      }
+
+      if (cur->src.value + width > ctx->reg_count)
+         return;
+
+      struct agx_copy *next = ctx->physreg_dest[cur->src.value];
+      if (!next || next->dest != cur->src.value)
+         return;
+
+      cur = next;
+      k++;
+      if (k > ctx->entry_count)
+         return;
+   } while (cur != start);
+
+   if (k < 3)
+      return;
+
+   /* Pass 2: break the cycle in 2*k moves using the exact same two scratch
+    * GPRs that do_swap() reserves for memory-memory cycles. */
+   const bool given = temps && !agx_is_null(temps->mem[1]);
+   agx_index temp1 = given ? mem_temp(b, temps, 0, size)
+                           : agx_register(4, size);
+   agx_index temp2 = mem_temp(b, given ? temps : NULL, 1, size);
+
+   agx_mov_to(b, temp2, agx_memory_register(start->dest, size));
+
+   cur = start;
+   for (unsigned step = 0; step < k; ++step) {
+      struct agx_copy *next =
+         (step + 1 < k) ? ctx->physreg_dest[cur->src.value] : NULL;
+      agx_index dst = agx_memory_register(cur->dest, size);
+      if (step + 1 < k) {
+         agx_mov_to(b, temp1, cur->src);
+         agx_mov_to(b, dst, temp1);
+      } else {
+         assert(cur->src.value == start->dest);
+         agx_mov_to(b, dst, temp2);
+      }
+      cur->done = true;
+      for (unsigned j = 0; j < width; ++j) {
+         ctx->physreg_dest[cur->dest + j] = NULL;
+         ctx->physreg_use_count[cur->dest + j] = 0;
+      }
+      cur = next;
+   }
 }
 
 static void
@@ -873,7 +1006,22 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
       }
    }
 
-   /* Step 3: resolve cycles through swapping. */
+   /* Step 3: resolve remaining cycles. For memory copies, first emit any pure
+    * closed cycle of length k >= 3 in 2*k ops (saving 2*(k - 2) stack ops over
+    * pairwise swaps) while physreg_dest/physreg_use_count are exact. */
+   if (cls) {
+      const unsigned scan_count =
+         use_fast_queue ? active_count : ctx->entry_count;
+      for (unsigned a = 0; a < scan_count; a++) {
+         struct agx_copy *entry =
+            &ctx->entries[use_fast_queue ? active[a] : a];
+         if (entry->done || !is_real(entry) || entry->dest == entry->src.value)
+            continue;
+         try_emit_mem_cycle(b, ctx, entry, temps);
+      }
+   }
+
+   /* Resolve remaining cycles through swapping. */
    if (use_fast_queue) {
       for (unsigned ai = 0; ai < active_count; ai++) {
          struct agx_copy *entry = &ctx->entries[active[ai]];

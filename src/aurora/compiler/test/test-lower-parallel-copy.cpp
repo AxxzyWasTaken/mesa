@@ -368,6 +368,152 @@ TEST_F(LowerParallelCopy, CountsMemoryTemps)
    EXPECT_EQ(agx_parallel_copies_mem_temps(cycle, ARRAY_SIZE(cycle)), 2u);
 }
 
+TEST_F(LowerParallelCopy, CountsMemoryTempsAcyclicChainVsCycle)
+{
+   const agx_index m0 = agx_memory_register(0, AGX_SIZE_32);
+   const agx_index m2 = agx_memory_register(2, AGX_SIZE_32);
+   const agx_index m4 = agx_memory_register(4, AGX_SIZE_32);
+   const agx_index m6 = agx_memory_register(6, AGX_SIZE_32);
+   agx_index imm = agx_immediate(3);
+   imm.size = AGX_SIZE_32;
+
+   /* Acyclic shift chains peel completely and only need 1 scratch register. */
+   const struct agx_copy shift_fwd[] = {
+      {.dest = 0, .dest_mem = true, .src = m2},
+      {.dest = 2, .dest_mem = true, .src = m4},
+      {.dest = 4, .dest_mem = true, .src = m6},
+   };
+   EXPECT_EQ(agx_parallel_copies_mem_temps(shift_fwd, ARRAY_SIZE(shift_fwd)),
+             1u);
+
+   const struct agx_copy shift_rev_with_imm[] = {
+      {.dest = 2, .dest_mem = true, .src = m0},
+      {.dest = 4, .dest_mem = true, .src = m2},
+      {.dest = 6, .dest_mem = true, .src = m4},
+      {.dest = 8, .dest_mem = true, .src = imm},
+   };
+   EXPECT_EQ(agx_parallel_copies_mem_temps(shift_rev_with_imm,
+                                           ARRAY_SIZE(shift_rev_with_imm)),
+             1u);
+
+   /* Pure 3-cycle needs 2 temps. */
+   const struct agx_copy cycle3[] = {
+      {.dest = 0, .dest_mem = true, .src = m2},
+      {.dest = 2, .dest_mem = true, .src = m4},
+      {.dest = 4, .dest_mem = true, .src = m0},
+   };
+   EXPECT_EQ(agx_parallel_copies_mem_temps(cycle3, ARRAY_SIZE(cycle3)), 2u);
+
+   /* Cycle plus acyclic tail peels the tail and still needs 2 temps. */
+   const struct agx_copy cycle_with_tail[] = {
+      {.dest = 8, .dest_mem = true, .src = m0},
+      {.dest = 0, .dest_mem = true, .src = m2},
+      {.dest = 2, .dest_mem = true, .src = m0},
+   };
+   EXPECT_EQ(agx_parallel_copies_mem_temps(cycle_with_tail,
+                                           ARRAY_SIZE(cycle_with_tail)),
+             2u);
+
+   /* Mixed 64-bit/32-bit overlapping cycle conservatively reports 2 temps. */
+   const struct agx_copy mixed_cycle[] = {
+      {.dest = 0, .dest_mem = true, .src = agx_memory_register(4, AGX_SIZE_64)},
+      {.dest = 4, .dest_mem = true, .src = agx_memory_register(2, AGX_SIZE_32)},
+      {.dest = 6, .dest_mem = true, .src = agx_memory_register(0, AGX_SIZE_32)},
+   };
+   EXPECT_EQ(
+      agx_parallel_copies_mem_temps(mixed_cycle, ARRAY_SIZE(mixed_cycle)), 2u);
+}
+
+TEST_F(LowerParallelCopy, MemoryCycle3And4Optimal2K)
+{
+   /* Pure 3-cycle lowers in 6 stack ops (2*k) instead of 8 (2 swaps). */
+   struct agx_copy cycle3[] = {
+      {.dest = 0, .dest_mem = true, .src = agx_memory_register(2, AGX_SIZE_32)},
+      {.dest = 2, .dest_mem = true, .src = agx_memory_register(4, AGX_SIZE_32)},
+      {.dest = 4, .dest_mem = true, .src = agx_memory_register(0, AGX_SIZE_32)},
+   };
+
+   CASE(cycle3, {
+      agx_index t1 = agx_register(4, AGX_SIZE_32);
+      agx_index t2 = agx_register(6, AGX_SIZE_32);
+      agx_mov_to(b, t2, agx_memory_register(0, AGX_SIZE_32));
+      agx_mov_to(b, t1, agx_memory_register(2, AGX_SIZE_32));
+      agx_mov_to(b, agx_memory_register(0, AGX_SIZE_32), t1);
+      agx_mov_to(b, t1, agx_memory_register(4, AGX_SIZE_32));
+      agx_mov_to(b, agx_memory_register(2, AGX_SIZE_32), t1);
+      agx_mov_to(b, agx_memory_register(4, AGX_SIZE_32), t2);
+   });
+
+   /* Pure 4-cycle with explicit RA temps lowers in 8 stack ops (2*k) instead
+    * of 12 (3 swaps). */
+   struct agx_copy cycle4[] = {
+      {.dest = 0, .dest_mem = true, .src = agx_memory_register(2, AGX_SIZE_32)},
+      {.dest = 2, .dest_mem = true, .src = agx_memory_register(4, AGX_SIZE_32)},
+      {.dest = 4, .dest_mem = true, .src = agx_memory_register(6, AGX_SIZE_32)},
+      {.dest = 6, .dest_mem = true, .src = agx_memory_register(0, AGX_SIZE_32)},
+   };
+   const struct agx_pcopy_temps temps = {
+      .gpr = agx_null(),
+      .mem = {agx_register(10, AGX_SIZE_32), agx_register(12, AGX_SIZE_32)},
+   };
+
+   {
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      agx_emit_parallel_copies_temps(actual, cycle4, ARRAY_SIZE(cycle4),
+                                     &temps);
+      agx_mov_to(expected, temps.mem[1], agx_memory_register(0, AGX_SIZE_32));
+      agx_mov_to(expected, temps.mem[0], agx_memory_register(2, AGX_SIZE_32));
+      agx_mov_to(expected, agx_memory_register(0, AGX_SIZE_32), temps.mem[0]);
+      agx_mov_to(expected, temps.mem[0], agx_memory_register(4, AGX_SIZE_32));
+      agx_mov_to(expected, agx_memory_register(2, AGX_SIZE_32), temps.mem[0]);
+      agx_mov_to(expected, temps.mem[0], agx_memory_register(6, AGX_SIZE_32));
+      agx_mov_to(expected, agx_memory_register(4, AGX_SIZE_32), temps.mem[0]);
+      agx_mov_to(expected, agx_memory_register(6, AGX_SIZE_32), temps.mem[1]);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+   }
+
+   /* Pure 16-bit 3-cycle lowers in 6 half-word stack ops. */
+   struct agx_copy cycle3_16[] = {
+      {.dest = 1, .dest_mem = true, .src = agx_memory_register(3, AGX_SIZE_16)},
+      {.dest = 3, .dest_mem = true, .src = agx_memory_register(5, AGX_SIZE_16)},
+      {.dest = 5, .dest_mem = true, .src = agx_memory_register(1, AGX_SIZE_16)},
+   };
+
+   CASE(cycle3_16, {
+      agx_index t1 = agx_register(4, AGX_SIZE_16);
+      agx_index t2 = agx_register(6, AGX_SIZE_16);
+      agx_mov_to(b, t2, agx_memory_register(1, AGX_SIZE_16));
+      agx_mov_to(b, t1, agx_memory_register(3, AGX_SIZE_16));
+      agx_mov_to(b, agx_memory_register(1, AGX_SIZE_16), t1);
+      agx_mov_to(b, t1, agx_memory_register(5, AGX_SIZE_16));
+      agx_mov_to(b, agx_memory_register(3, AGX_SIZE_16), t1);
+      agx_mov_to(b, agx_memory_register(5, AGX_SIZE_16), t2);
+   });
+
+   /* Negative control: mixed-width cycle falls back cleanly to swap lowering. */
+   struct agx_copy mixed[] = {
+      {.dest = 0, .dest_mem = true, .src = agx_memory_register(2, AGX_SIZE_32)},
+      {.dest = 2, .dest_mem = true, .src = agx_memory_register(1, AGX_SIZE_16)},
+      {.dest = 3, .dest_mem = true, .src = agx_memory_register(0, AGX_SIZE_16)},
+   };
+   CASE(mixed, {
+      agx_index t1 = agx_register(4, AGX_SIZE_32);
+      agx_index t2 = agx_register(6, AGX_SIZE_32);
+      agx_mov_to(b, t1, agx_memory_register(0, AGX_SIZE_32));
+      agx_mov_to(b, t2, agx_memory_register(2, AGX_SIZE_32));
+      agx_mov_to(b, agx_memory_register(2, AGX_SIZE_32), t1);
+      agx_mov_to(b, agx_memory_register(0, AGX_SIZE_32), t2);
+
+      agx_index h1 = agx_register(4, AGX_SIZE_16);
+      agx_index h2 = agx_register(6, AGX_SIZE_16);
+      agx_mov_to(b, h1, agx_memory_register(2, AGX_SIZE_16));
+      agx_mov_to(b, h2, agx_memory_register(3, AGX_SIZE_16));
+      agx_mov_to(b, agx_memory_register(3, AGX_SIZE_16), h1);
+      agx_mov_to(b, agx_memory_register(2, AGX_SIZE_16), h2);
+   });
+}
+
 #if 0
 TEST_F(LowerParallelCopy, LooksLikeASwap) {
    struct agx_copy test[] = {

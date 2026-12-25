@@ -28,12 +28,25 @@
 
 #define MAX_CF_DEPTH 32
 
+enum agx_sink_mem_domain {
+   /* Device/global, SSBO, AGX buffer, storage image, and texture reads.
+    * Grouped together conservatively so buffer/image aliasing stays ordered. */
+   AGX_SINK_MEM_GLOBAL_TEX,
+   /* Workgroup threadgroup/shared memory (architecturally disjoint from global
+    * and per-invocation scratch memory). */
+   AGX_SINK_MEM_SHARED,
+   /* Per-invocation private scratch / function_temp memory. */
+   AGX_SINK_MEM_SCRATCH,
+};
+
 static bool
 is_sinkable_load(nir_instr *instr, bool *can_reorder_out,
-                 bool *preserve_uniform_preamble_out)
+                 bool *preserve_uniform_preamble_out,
+                 enum agx_sink_mem_domain *domain_out)
 {
    *can_reorder_out = false;
    *preserve_uniform_preamble_out = false;
+   *domain_out = AGX_SINK_MEM_GLOBAL_TEX;
 
    if (instr->type == nir_instr_type_tex) {
       const nir_tex_instr *tex = nir_instr_as_tex(instr);
@@ -63,10 +76,16 @@ is_sinkable_load(nir_instr *instr, bool *can_reorder_out,
    switch (intr->intrinsic) {
    case nir_intrinsic_load_deref: {
       nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
-      if (!deref ||
-          !nir_deref_mode_is_one_of(deref, nir_var_mem_ssbo |
-                                            nir_var_mem_global |
-                                            nir_var_mem_shared))
+      if (!deref)
+         return false;
+      if (nir_deref_mode_must_be(deref, nir_var_mem_shared))
+         *domain_out = AGX_SINK_MEM_SHARED;
+      else if (nir_deref_mode_must_be(deref, nir_var_function_temp))
+         *domain_out = AGX_SINK_MEM_SCRATCH;
+      else if (nir_deref_mode_must_be(deref,
+                                      nir_var_mem_ssbo | nir_var_mem_global))
+         *domain_out = AGX_SINK_MEM_GLOBAL_TEX;
+      else
          return false;
       break;
    }
@@ -74,13 +93,24 @@ is_sinkable_load(nir_instr *instr, bool *can_reorder_out,
    case nir_intrinsic_load_global:
    case nir_intrinsic_load_global_constant:
    case nir_intrinsic_load_global_bounded:
+   case nir_intrinsic_load_global_constant_bounded:
+   case nir_intrinsic_load_global_offset:
+   case nir_intrinsic_load_global_constant_offset:
    case nir_intrinsic_load_agx:
-   case nir_intrinsic_load_shared:
    case nir_intrinsic_image_load:
    case nir_intrinsic_bindless_image_load:
    case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_heap_load:
+      *domain_out = AGX_SINK_MEM_GLOBAL_TEX;
+      break;
+   case nir_intrinsic_load_shared:
+      *domain_out = AGX_SINK_MEM_SHARED;
+      break;
+   case nir_intrinsic_load_scratch:
+      *domain_out = AGX_SINK_MEM_SCRATCH;
       break;
    case nir_intrinsic_load_constant_agx:
+      *domain_out = AGX_SINK_MEM_GLOBAL_TEX;
       *preserve_uniform_preamble_out = true;
       break;
    default:
@@ -179,19 +209,24 @@ def_is_known_divergent(nir_def *def, unsigned depth)
       case nir_intrinsic_load_barycentric_at_offset:
       case nir_intrinsic_load_input:
       case nir_intrinsic_load_coefficients_agx:
+      case nir_intrinsic_load_scratch:
          return true;
 
       case nir_intrinsic_load_shared:
       case nir_intrinsic_load_global:
       case nir_intrinsic_load_global_constant:
       case nir_intrinsic_load_global_bounded:
+      case nir_intrinsic_load_global_constant_bounded:
+      case nir_intrinsic_load_global_offset:
+      case nir_intrinsic_load_global_constant_offset:
       case nir_intrinsic_load_ssbo:
       case nir_intrinsic_load_agx:
       case nir_intrinsic_load_constant_agx:
       case nir_intrinsic_load_ubo:
       case nir_intrinsic_image_load:
       case nir_intrinsic_bindless_image_load:
-      case nir_intrinsic_image_deref_load: {
+      case nir_intrinsic_image_deref_load:
+      case nir_intrinsic_image_heap_load: {
          unsigned num_srcs = nir_intrinsic_infos[intr->intrinsic].num_srcs;
          for (unsigned i = 0; i < num_srcs; i++) {
             if (def_is_known_divergent(intr->src[i].ssa, depth + 1))
@@ -211,7 +246,7 @@ def_is_known_divergent(nir_def *def, unsigned depth)
 }
 
 static bool
-instr_may_interfere(const nir_instr *instr)
+instr_may_interfere(const nir_instr *instr, enum agx_sink_mem_domain domain)
 {
    if (instr->type == nir_instr_type_call ||
        instr->type == nir_instr_type_cmat_call)
@@ -221,24 +256,70 @@ instr_may_interfere(const nir_instr *instr)
       return false;
 
    const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-   if (!(nir_intrinsic_infos[intr->intrinsic].flags &
-         NIR_INTRINSIC_CAN_ELIMINATE))
-      return true;
-
    if (nir_intrinsic_has_access(intr) &&
        (nir_intrinsic_access(intr) &
         (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
       return true;
 
-   return false;
+   if (nir_intrinsic_infos[intr->intrinsic].flags &
+       NIR_INTRINSIC_CAN_ELIMINATE)
+      return false;
+
+   /* Non-volatile, non-coherent, non-atomic stores in provably disjoint
+    * memory spaces cannot alias the load being sunk. All barriers, atomics,
+    * discards/demotes/sample_mask, tilebuffer/depth ops, and unknown
+    * intrinsics fall through and conservatively interfere. */
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output:
+   case nir_intrinsic_export_agx:
+   case nir_intrinsic_store_uvs_agx:
+   case nir_intrinsic_store_preamble:
+      return false;
+
+   case nir_intrinsic_store_shared:
+      return domain == AGX_SINK_MEM_SHARED;
+
+   case nir_intrinsic_store_scratch:
+      return domain == AGX_SINK_MEM_SCRATCH;
+
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_bounded:
+   case nir_intrinsic_store_global_offset:
+   case nir_intrinsic_store_agx:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_heap_store:
+      return domain == AGX_SINK_MEM_GLOBAL_TEX;
+
+   case nir_intrinsic_store_deref: {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      if (!deref)
+         return true;
+      if (nir_deref_mode_must_be(deref, nir_var_shader_out))
+         return false;
+      if (nir_deref_mode_must_be(deref, nir_var_mem_shared))
+         return domain == AGX_SINK_MEM_SHARED;
+      if (nir_deref_mode_must_be(deref, nir_var_function_temp))
+         return domain == AGX_SINK_MEM_SCRATCH;
+      if (nir_deref_mode_must_be(deref, nir_var_mem_ssbo | nir_var_mem_global))
+         return domain == AGX_SINK_MEM_GLOBAL_TEX;
+      return true;
+   }
+
+   default:
+      return true;
+   }
 }
 
 static bool
-cf_node_may_interfere(nir_cf_node *node)
+cf_node_may_interfere(nir_cf_node *node, enum agx_sink_mem_domain domain)
 {
    nir_foreach_block_in_cf_node(block, node) {
       nir_foreach_instr(instr, block) {
-         if (instr_may_interfere(instr))
+         if (instr_may_interfere(instr, domain))
             return true;
       }
    }
@@ -257,7 +338,8 @@ innermost_loop(nir_cf_node *node)
 
 static bool
 path_is_safe(nir_instr *load, nir_block *def_block, nir_block *target,
-             bool can_reorder, bool has_div, bool forbid_divergent_if)
+             bool can_reorder, bool has_div, bool forbid_divergent_if,
+             enum agx_sink_mem_domain domain)
 {
    nir_cf_node *parent = def_block->cf_node.parent;
    nir_cf_node *chain[MAX_CF_DEPTH];
@@ -288,7 +370,7 @@ path_is_safe(nir_instr *load, nir_block *def_block, nir_block *target,
    /* 1. Remaining instructions in def_block after load. */
    for (struct exec_node *n = load->node.next; !exec_node_is_tail_sentinel(n);
         n = n->next) {
-      if (instr_may_interfere(exec_node_data(nir_instr, n, node)))
+      if (instr_may_interfere(exec_node_data(nir_instr, n, node), domain))
          return false;
    }
 
@@ -302,7 +384,7 @@ path_is_safe(nir_instr *load, nir_block *def_block, nir_block *target,
          reached = true;
          break;
       }
-      if (cf_node_may_interfere(s))
+      if (cf_node_may_interfere(s, domain))
          return false;
    }
    if (!reached)
@@ -313,7 +395,7 @@ path_is_safe(nir_instr *load, nir_block *def_block, nir_block *target,
    for (unsigned d = depth - 1; d-- > 0;) {
       for (nir_cf_node *s = nir_cf_node_prev(chain[d]); s != NULL;
            s = nir_cf_node_prev(s)) {
-         if (cf_node_may_interfere(s))
+         if (cf_node_may_interfere(s, domain))
             return false;
       }
    }
@@ -323,7 +405,8 @@ path_is_safe(nir_instr *load, nir_block *def_block, nir_block *target,
 
 static nir_block *
 find_sink_target(nir_instr *load, bool can_reorder,
-                 bool preserve_uniform_preamble, bool has_div)
+                 bool preserve_uniform_preamble, bool has_div,
+                 enum agx_sink_mem_domain domain)
 {
    nir_def *def = nir_instr_def(load);
    if (!def)
@@ -368,7 +451,7 @@ find_sink_target(nir_instr *load, bool can_reorder,
       if (target->cf_node.parent == def_block->cf_node.parent)
          break;
       if (path_is_safe(load, def_block, target, can_reorder, has_div,
-                       forbid_divergent_if))
+                       forbid_divergent_if, domain))
          return target;
    }
 
@@ -394,7 +477,9 @@ impl_has_cross_block_sinkable_load(nir_function_impl *impl)
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          bool can_reorder, preserve_uniform_preamble;
-         if (!is_sinkable_load(instr, &can_reorder, &preserve_uniform_preamble))
+         enum agx_sink_mem_domain domain;
+         if (!is_sinkable_load(instr, &can_reorder, &preserve_uniform_preamble,
+                               &domain))
             continue;
          nir_def *def = nir_instr_def(instr);
          if (!def)
@@ -455,13 +540,14 @@ agx_nir_opt_sink_conditional_loads(nir_shader *shader)
                continue;
 
             bool can_reorder, preserve_uniform_preamble;
+            enum agx_sink_mem_domain domain;
             if (!is_sinkable_load(instr, &can_reorder,
-                                  &preserve_uniform_preamble))
+                                  &preserve_uniform_preamble, &domain))
                continue;
 
             nir_block *target =
                find_sink_target(instr, can_reorder, preserve_uniform_preamble,
-                                has_div);
+                                has_div, domain);
             if (!target)
                continue;
 

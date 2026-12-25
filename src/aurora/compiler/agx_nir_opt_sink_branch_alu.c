@@ -12,7 +12,7 @@
  * Only duplicate substantial expressions and bound total code growth.
  */
 #define MAX_OPS       128
-#define MAX_EXTRA     4
+#define MAX_EXTRA     8
 #define MIN_CLONE_OPS 8
 #define CLONE_BUDGET  256
 
@@ -20,7 +20,7 @@ struct cone {
    nir_block *from, *to[2];
    nir_alu_instr *ops[MAX_OPS];
    nir_def *extra[MAX_EXTRA];
-   unsigned count, extra_count, extra_halves, root_halves;
+   unsigned count, extra_count;
 };
 
 /* An empty else arm paired with a non-empty then arm can be elided by
@@ -191,9 +191,9 @@ can_absorb(const struct cone *c, nir_def *start)
 static bool
 add_extra(struct cone *c, nir_def *def)
 {
-   /* Allow a dominating non-cross-lane value to stay in place as an input
-    * when its total size does not exceed the sunk root (zero net live
-    * pressure increase across intervening blocks).
+   /* Allow a dominating non-cross-lane value to stay in place as an input;
+    * exact net live-pressure growth against all sunk cone outputs is checked
+    * after cone closure in collect().
     */
    nir_instr *instr = nir_def_instr(def);
    if (!nir_block_dominates(instr->block, c->from))
@@ -212,12 +212,10 @@ add_extra(struct cone *c, nir_def *def)
          return true;
    }
 
-   unsigned h = halves(def);
-   if (c->extra_count == MAX_EXTRA || c->extra_halves + h > c->root_halves)
+   if (c->extra_count == MAX_EXTRA)
       return false;
 
    c->extra[c->extra_count++] = def;
-   c->extra_halves += h;
    return true;
 }
 
@@ -284,7 +282,6 @@ pick_destinations(struct cone *c, nir_def *root)
 static bool
 collect(struct cone *c, nir_def *root)
 {
-   c->root_halves = halves(root);
    if (!pick_destinations(c, root) || !add_op(c, root))
       return false;
 
@@ -321,6 +318,43 @@ collect(struct cone *c, nir_def *root)
                return false;
          }
       }
+   }
+
+   /* Require zero net live-register growth across c->from's exit and into each
+    * destination, accounting for all live-out outputs absorbed into the cone
+    * (e.g. scalarized normalize/unpack/transform outputs sharing intermediates).
+    */
+   if (c->extra_count > 0) {
+      unsigned removed_from_out = 0;
+      unsigned sunk_dest[2] = {0, 0};
+      for (unsigned i = 0; i < c->count; i++) {
+         nir_def *def = &c->ops[i]->def;
+         unsigned h = halves(def);
+         if (u_sparse_bitset_test(&c->from->live_out, def->index))
+            removed_from_out += h;
+         if (u_sparse_bitset_test(&c->to[0]->live_in, def->index))
+            sunk_dest[0] += h;
+         if (c->to[1] && u_sparse_bitset_test(&c->to[1]->live_in, def->index))
+            sunk_dest[1] += h;
+      }
+
+      unsigned new_from_out = 0;
+      unsigned extra_dest[2] = {0, 0};
+      for (unsigned e = 0; e < c->extra_count; e++) {
+         nir_def *def = c->extra[e];
+         unsigned h = halves(def);
+         if (!u_sparse_bitset_test(&c->from->live_out, def->index))
+            new_from_out += h;
+         if (!u_sparse_bitset_test(&c->to[0]->live_in, def->index))
+            extra_dest[0] += h;
+         if (c->to[1] && !u_sparse_bitset_test(&c->to[1]->live_in, def->index))
+            extra_dest[1] += h;
+      }
+
+      if (new_from_out > removed_from_out ||
+          extra_dest[0] > sunk_dest[0] ||
+          (c->to[1] && extra_dest[1] > sunk_dest[1]))
+         return false;
    }
 
    qsort(c->ops, c->count, sizeof(c->ops[0]), compare_order);

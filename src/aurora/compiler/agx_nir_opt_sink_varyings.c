@@ -62,11 +62,13 @@ is_sinkable_varying_intr(const nir_intrinsic_instr *intr)
       return false;
    if (intr->def.bit_size != 16 && intr->def.bit_size != 32)
       return false;
-   if (!nir_src_is_const(intr->src[1]) || nir_src_as_uint(intr->src[1]) != 0)
+   if (!nir_src_is_const(intr->src[1]))
       return false;
 
    nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
    if (sem.location == VARYING_SLOT_POS)
+      return false;
+   if (nir_src_as_uint(intr->src[1]) != 0 && sem.location < VARYING_SLOT_VAR0)
       return false;
 
    nir_instr *bary_instr = nir_def_instr(intr->src[0].ssa);
@@ -75,6 +77,7 @@ is_sinkable_varying_intr(const nir_intrinsic_instr *intr)
    nir_intrinsic_op bary_op = nir_instr_as_intrinsic(bary_instr)->intrinsic;
    return bary_op == nir_intrinsic_load_barycentric_pixel ||
           bary_op == nir_intrinsic_load_barycentric_centroid ||
+          bary_op == nir_intrinsic_load_barycentric_sample ||
           bary_op == nir_intrinsic_load_barycentric_at_sample;
 }
 
@@ -99,6 +102,7 @@ intrinsic_is_per_lane_safe(nir_intrinsic_op op)
    switch (op) {
    case nir_intrinsic_load_interpolated_input:
    case nir_intrinsic_load_input:
+   case nir_intrinsic_load_coefficients_agx:
    case nir_intrinsic_load_barycentric_pixel:
    case nir_intrinsic_load_barycentric_centroid:
    case nir_intrinsic_load_barycentric_at_sample:
@@ -110,26 +114,118 @@ intrinsic_is_per_lane_safe(nir_intrinsic_op op)
    case nir_intrinsic_load_agx:
    case nir_intrinsic_load_global:
    case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_global_bounded:
+   case nir_intrinsic_load_global_constant_bounded:
+   case nir_intrinsic_load_global_offset:
+   case nir_intrinsic_load_global_constant_offset:
+   case nir_intrinsic_load_global_predicated_agx:
    case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_ubo_vec4:
+   case nir_intrinsic_load_push_constant:
    case nir_intrinsic_load_ssbo:
+   case nir_intrinsic_get_ssbo_size:
+   case nir_intrinsic_get_ubo_size:
+   case nir_intrinsic_load_scratch:
+   case nir_intrinsic_store_scratch:
+   case nir_intrinsic_load_deref:
+   case nir_intrinsic_store_deref:
+   case nir_intrinsic_image_load:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_image_sparse_load:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_image_size:
+   case nir_intrinsic_image_levels:
+   case nir_intrinsic_image_samples:
+   case nir_intrinsic_image_samples_identical:
+   case nir_intrinsic_bindless_image_load:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_bindless_image_sparse_load:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_bindless_image_size:
+   case nir_intrinsic_bindless_image_levels:
+   case nir_intrinsic_bindless_image_samples:
+   case nir_intrinsic_bindless_image_samples_identical:
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_sparse_load:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_levels:
+   case nir_intrinsic_image_deref_samples:
+   case nir_intrinsic_image_deref_samples_identical:
+   case nir_intrinsic_image_heap_load:
+   case nir_intrinsic_image_heap_store:
+   case nir_intrinsic_image_heap_sparse_load:
+   case nir_intrinsic_image_heap_atomic:
+   case nir_intrinsic_image_heap_atomic_swap:
+   case nir_intrinsic_image_heap_size:
+   case nir_intrinsic_image_heap_levels:
+   case nir_intrinsic_image_heap_samples:
+   case nir_intrinsic_image_heap_samples_identical:
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_global_atomic_agx:
+   case nir_intrinsic_global_atomic_swap_agx:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_deref_atomic:
+   case nir_intrinsic_deref_atomic_swap:
    case nir_intrinsic_load_pixel_coord:
    case nir_intrinsic_load_frag_coord:
+   case nir_intrinsic_load_point_coord:
    case nir_intrinsic_load_front_face:
+   case nir_intrinsic_load_back_face_agx:
    case nir_intrinsic_load_sample_id:
+   case nir_intrinsic_load_sample_pos:
+   case nir_intrinsic_load_sample_pos_or_center:
    case nir_intrinsic_load_sample_mask_in:
+   case nir_intrinsic_load_frag_shading_rate:
    case nir_intrinsic_load_layer_id:
    case nir_intrinsic_load_primitive_id:
    case nir_intrinsic_load_helper_invocation:
    case nir_intrinsic_is_helper_invocation:
+   case nir_intrinsic_load_sysval_agx:
+   case nir_intrinsic_load_root_agx:
+   case nir_intrinsic_load_descriptor_set_agx:
+   case nir_intrinsic_load_texture_handle_agx:
+   case nir_intrinsic_load_sampler_handle_agx:
+   case nir_intrinsic_load_from_texture_handle_agx:
+   case nir_intrinsic_load_texture_descriptor_word_agx:
+   case nir_intrinsic_load_image_descriptor_word_agx:
+   case nir_intrinsic_load_image_block_size_agx:
+   case nir_intrinsic_bindless_image_agx:
+   case nir_intrinsic_bindless_sampler_agx:
+   case nir_intrinsic_hk_border_sampler_agx:
+   case nir_intrinsic_unpack_local_pixel_agx:
+   case nir_intrinsic_unpack_format_agx:
+   case nir_intrinsic_load_sample_groups_agx:
+   case nir_intrinsic_load_polygon_stipple_agx:
+   case nir_intrinsic_load_api_sample_mask_agx:
+   case nir_intrinsic_load_alpha_to_coverage_agx:
+   case nir_intrinsic_load_active_samples_agx:
+   case nir_intrinsic_load_sample_positions_agx:
+   case nir_intrinsic_load_sample_positions_hi_agx:
+   case nir_intrinsic_load_samples_log2_agx:
+   case nir_intrinsic_load_tex_sprite_mask_agx:
+   case nir_intrinsic_load_exported_agx:
    case nir_intrinsic_export_agx:
    case nir_intrinsic_store_output:
+   case nir_intrinsic_store_zs_agx:
    case nir_intrinsic_store_local_pixel_agx:
    case nir_intrinsic_load_local_pixel_agx:
    case nir_intrinsic_sample_mask_agx:
+   case nir_intrinsic_demote:
    case nir_intrinsic_demote_if:
+   case nir_intrinsic_demote_samples:
+   case nir_intrinsic_terminate:
    case nir_intrinsic_terminate_if:
    case nir_intrinsic_store_agx:
    case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_bounded:
+   case nir_intrinsic_store_global_offset:
    case nir_intrinsic_store_ssbo:
    case nir_intrinsic_as_uniform:
    case nir_intrinsic_convert_alu_types:
@@ -140,13 +236,17 @@ intrinsic_is_per_lane_safe(nir_intrinsic_op op)
 }
 
 static bool
-tex_is_per_lane_safe(nir_texop op)
+tex_is_per_lane_safe(const nir_tex_instr *tex)
 {
-   switch (op) {
+   if (nir_tex_instr_has_implicit_derivative(tex))
+      return false;
+
+   switch (tex->op) {
    case nir_texop_txl:
    case nir_texop_txd:
    case nir_texop_txf:
    case nir_texop_txf_ms:
+   case nir_texop_tg4:
    case nir_texop_txs:
    case nir_texop_query_levels:
    case nir_texop_texture_samples:
@@ -213,7 +313,7 @@ compute_cross_lane_info(nir_function_impl *impl, struct cross_lane_info *info,
             is_cross_lane = !intrinsic_is_per_lane_safe(intr->intrinsic);
          } else if (instr->type == nir_instr_type_tex) {
             nir_tex_instr *tex = nir_instr_as_tex(instr);
-            is_cross_lane = !tex_is_per_lane_safe(tex->op);
+            is_cross_lane = !tex_is_per_lane_safe(tex);
          } else if (instr->type == nir_instr_type_call ||
                     instr->type == nir_instr_type_cmat_call) {
             is_cross_lane = true;
@@ -547,44 +647,69 @@ sink_alu_past_sample_mask(nir_function_impl *impl,
       if (!last_sm || block_has_local_pixel_load(block))
          continue;
 
+      /* Forward pass before last_sm: mark non-cross-lane sinkable varyings and
+       * scalar non-cross-lane ALU chains fed by them (without introducing > 1
+       * non-varying divergent operand or widening operand bit-size) so multi-op
+       * varying chains sink in reverse order and expose the varying itself. */
+      nir_foreach_instr(instr, block)
+         instr->pass_flags = 0;
+
+      nir_foreach_instr(scan, block) {
+         if (scan == &last_sm->instr)
+            break;
+
+         if (scan->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(scan);
+            if (is_sinkable_varying_intr(intr) &&
+                !cl->var_comp_mask[intr->def.index])
+               scan->pass_flags = 1u;
+         } else if (scan->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(scan);
+            if (alu->def.num_components != 1 ||
+                BITSET_TEST(cl->defs, alu->def.index))
+               continue;
+
+            bool has_var_chain_src = false;
+            unsigned non_var_div_srcs = 0;
+            bool wide_div_src = false;
+            unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
+            nir_def *seen_div = NULL;
+            for (unsigned s = 0; s < num_srcs; ++s) {
+               nir_def *sdef = alu->src[s].src.ssa;
+               nir_instr *si = nir_def_instr(sdef);
+               if (instr_is_varying_def(sdef)) {
+                  if (!cl->var_comp_mask[sdef->index] &&
+                      is_sinkable_varying_intr(nir_instr_as_intrinsic(si))) {
+                     has_var_chain_src = true;
+                     continue;
+                  }
+               } else if (si->block == block && si->pass_flags) {
+                  has_var_chain_src = true;
+               }
+               if (!sdef->divergent)
+                  continue;
+               if (nir_ssa_alu_instr_src_components(alu, s) != 1 ||
+                   sdef->bit_size > alu->def.bit_size)
+                  wide_div_src = true;
+               if (sdef != seen_div) {
+                  seen_div = sdef;
+                  non_var_div_srcs++;
+               }
+            }
+            if (has_var_chain_src && non_var_div_srcs <= 1 && !wide_div_src)
+               scan->pass_flags = 1u;
+         }
+      }
+
       const unsigned sm_idx = last_sm->instr.index;
       nir_instr *cursor_prev = nir_instr_prev(&last_sm->instr);
       while (cursor_prev) {
          nir_instr *instr = cursor_prev;
          cursor_prev = nir_instr_prev(instr);
 
-         if (instr->type != nir_instr_type_alu)
+         if (instr->type != nir_instr_type_alu || !instr->pass_flags)
             continue;
          nir_alu_instr *alu = nir_instr_as_alu(instr);
-         if (alu->def.num_components != 1 ||
-             BITSET_TEST(cl->defs, alu->def.index))
-            continue;
-
-         /* Only sink ALU ops that consume a varying (or an already-sunk ALU
-          * op) and at most one other divergent operand so we never increase
-          * register pressure across sample_mask_agx. */
-         bool has_varying_or_sunk_src = false;
-         unsigned non_var_div_srcs = 0;
-         unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
-         nir_def *seen_div = NULL;
-         for (unsigned s = 0; s < num_srcs; ++s) {
-            nir_def *sdef = alu->src[s].src.ssa;
-            if (instr_is_varying_def(sdef)) {
-               if (!cl->var_comp_mask[sdef->index])
-                  has_varying_or_sunk_src = true;
-               else
-                  non_var_div_srcs++;
-               continue;
-            }
-            if (!sdef->divergent)
-               continue;
-            if (sdef != seen_div) {
-               seen_div = sdef;
-               non_var_div_srcs++;
-            }
-         }
-         if (!has_varying_or_sunk_src || non_var_div_srcs > 1)
-            continue;
 
          /* Verify every use is strictly after last_sm. */
          bool all_after_sm = true;
