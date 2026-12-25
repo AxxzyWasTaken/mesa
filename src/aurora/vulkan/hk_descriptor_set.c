@@ -2681,6 +2681,8 @@ hk_push_write_span(const struct hk_descriptor_set_layout *layout,
       return false;
    const struct hk_descriptor_set_binding_layout *bl =
       &layout->binding[binding_idx];
+   if (bl->type != type && bl->type != VK_DESCRIPTOR_TYPE_MUTABLE_EXT)
+      return false;
    uint64_t off, len;
    if (type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
       off = (uint64_t)bl->offset + elem;
@@ -2752,17 +2754,21 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
          continue;
 
       uint32_t span_off = 0, span_len = 0;
-      uint8_t prev[256];
-      const bool track_span =
-         !push_set->data_dirty &&
-         hk_push_write_span(layout, write->dstBinding, write->dstArrayElement,
-                            write->descriptorCount, write->descriptorType,
-                            &span_off, &span_len) &&
-         span_len <= sizeof(prev);
-      if (track_span)
-         memcpy(prev, push_set->data + span_off, span_len);
-      else
-         push_set->data_dirty = true;
+      uint8_t prev[512];
+      bool track_span = false;
+      if (!push_set->data_dirty) {
+         if (hk_push_write_span(layout, write->dstBinding,
+                                write->dstArrayElement, write->descriptorCount,
+                                write->descriptorType, &span_off, &span_len) &&
+             span_len <= sizeof(prev)) {
+            if (span_len > 0) {
+               memcpy(prev, push_set->data + span_off, span_len);
+               track_span = true;
+            }
+         } else {
+            push_set->data_dirty = true;
+         }
+      }
 
       switch (write->descriptorType) {
       case VK_DESCRIPTOR_TYPE_SAMPLER:
@@ -3566,7 +3572,7 @@ static bool
 hk_descriptor_set_write_template(
    struct hk_descriptor_set *set,
    const struct vk_descriptor_update_template *template, const void *data,
-   bool is_push, struct hk_desc_flush_batch *flush_batch)
+   bool is_push, struct hk_desc_flush_batch *flush_batch, bool *push_dirty)
 {
    if (!set || !set->layout || !template || !data)
       return false;
@@ -3579,6 +3585,30 @@ hk_descriptor_set_write_template(
       if (entry->array_count == 0 ||
           entry->binding >= set->layout->binding_count)
          continue;
+
+      uint32_t span_off = 0, span_len = 0;
+      uint8_t prev[512];
+      bool track_span = false;
+      const bool skip_push_entry =
+         is_push &&
+         (entry->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+          entry->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+          (entry->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK &&
+           set->layout->binding[entry->binding].stride != 1));
+      if (push_dirty && !*push_dirty && !skip_push_entry) {
+         if (hk_push_write_span(set->layout, entry->binding,
+                                entry->array_element, entry->array_count,
+                                entry->type, &span_off, &span_len) &&
+             span_len <= sizeof(prev)) {
+            if (span_len > 0) {
+               memcpy(prev, (const uint8_t *)set->mapped_ptr + span_off,
+                      span_len);
+               track_span = true;
+            }
+         } else {
+            *push_dirty = true;
+         }
+      }
 
       if (set->storage_backings &&
           entry->type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
@@ -3695,6 +3725,11 @@ hk_descriptor_set_write_template(
          break;
       }
 
+      if (track_span &&
+          memcmp(prev, (const uint8_t *)set->mapped_ptr + span_off,
+                 span_len) != 0)
+         *push_dirty = true;
+
       if (did_entry)
          updated = true;
    }
@@ -3717,7 +3752,7 @@ hk_UpdateDescriptorSetWithTemplate(
 
    struct hk_desc_flush_batch flush_batch = {0};
    if (hk_descriptor_set_write_template(set, template, pData, false,
-                                        &flush_batch)) {
+                                        &flush_batch, NULL)) {
       hk_desc_flush_finish(&flush_batch);
       p_atomic_inc(&set->update_seq);
    }
@@ -3739,17 +3774,8 @@ hk_push_descriptor_set_update_template(
                                      cov))
       return false;
 
-   uint8_t prev[512];
-   const bool track_whole =
-      !push_set->data_dirty && push_set->size <= sizeof(prev);
-   if (track_whole)
-      memcpy(prev, push_set->data, push_set->size);
-   else
-      push_set->data_dirty = true;
-
-   hk_descriptor_set_write_template(&tmp_set, template, data, true, NULL);
-   if (track_whole && memcmp(prev, push_set->data, push_set->size) != 0)
-      push_set->data_dirty = true;
+   hk_descriptor_set_write_template(&tmp_set, template, data, true, NULL,
+                                    &push_set->data_dirty);
    hk_push_descriptor_set_commit(push_set, &tmp_set);
    return true;
 }

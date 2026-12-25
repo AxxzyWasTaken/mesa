@@ -1949,6 +1949,190 @@ check_push_coverage_pruning(enum agx_chip chip)
    finish_minimal_device(instance, pdev, dev);
 }
 
+static void
+check_push_template_per_entry_dirty_tracking(enum agx_chip chip)
+{
+   struct hk_instance *instance;
+   struct hk_physical_device *pdev;
+   struct hk_device *dev;
+   init_minimal_device(chip, &instance, &pdev, &dev);
+
+   struct hk_image img_a = {0}, img_b = {0};
+   vk_object_base_init(&dev->vk, &img_a.vk.base, VK_OBJECT_TYPE_IMAGE);
+   img_a.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   img_a.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   img_a.vk.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+   img_a.plane_count = 1;
+   img_a.planes[0].addr = UINT64_C(0x10000000);
+
+   vk_object_base_init(&dev->vk, &img_b.vk.base, VK_OBJECT_TYPE_IMAGE);
+   img_b.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   img_b.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   img_b.vk.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+   img_b.plane_count = 1;
+   img_b.planes[0].addr = UINT64_C(0x20000000);
+
+   struct hk_image_view view_a = {0}, view_b = {0};
+   vk_object_base_init(&dev->vk, &view_a.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   view_a.vk.image = &img_a.vk;
+   view_a.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   view_a.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   view_a.plane_count = 1;
+   memset(&view_a.planes[0].sampled, 0x11, sizeof(view_a.planes[0].sampled));
+   view_a.planes[0].sampled_heap_index = 1;
+
+   vk_object_base_init(&dev->vk, &view_b.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   view_b.vk.image = &img_b.vk;
+   view_b.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   view_b.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   view_b.plane_count = 1;
+   memset(&view_b.planes[0].sampled, 0x22, sizeof(view_b.planes[0].sampled));
+   view_b.planes[0].sampled_heap_index = 2;
+
+   /* Positive: > 512 B push layout (16 separate SAMPLED_IMAGE bindings)
+    * deduplicates identical template pushes via per-entry span tracking and
+    * catches a single change in the final binding well past byte 512. */
+   VkDescriptorSetLayoutBinding many_bindings[16];
+   for (uint32_t b = 0; b < ARRAY_SIZE(many_bindings); ++b) {
+      many_bindings[b] = (VkDescriptorSetLayoutBinding){
+         .binding = b,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .descriptorCount = 1,
+         .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      };
+   }
+   struct hk_descriptor_set_layout *large_layout =
+      create_layout(dev, many_bindings, ARRAY_SIZE(many_bindings));
+   assert(large_layout->non_variable_descriptor_buffer_size > 512);
+
+   struct {
+      struct vk_descriptor_update_template tmpl;
+      struct vk_descriptor_template_entry entries[16];
+   } many_tmpl = {0};
+   many_tmpl.tmpl.entry_count = 16;
+   VkDescriptorImageInfo imgs[16];
+   for (uint32_t b = 0; b < 16; ++b) {
+      imgs[b] = (VkDescriptorImageInfo){
+         .imageView = hk_image_view_to_handle(&view_a),
+      };
+      many_tmpl.entries[b] = (struct vk_descriptor_template_entry){
+         .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .binding = b,
+         .array_element = 0,
+         .array_count = 1,
+         .offset = b * sizeof(VkDescriptorImageInfo),
+         .stride = sizeof(VkDescriptorImageInfo),
+      };
+   }
+
+   struct canaried_push_set *push = calloc(1, sizeof(*push));
+   assert(push);
+   memset(push->after, CANARY, sizeof(push->after));
+
+   assert(hk_push_descriptor_set_update_template(&push->set, large_layout,
+                                                 &many_tmpl.tmpl, imgs));
+   assert(push->set.size > 512);
+   assert(push->set.data_dirty);
+
+   /* Identical re-push on > 512 B layout must leave data_dirty false. */
+   push->set.data_dirty = false;
+   assert(hk_push_descriptor_set_update_template(&push->set, large_layout,
+                                                 &many_tmpl.tmpl, imgs));
+   assert(!push->set.data_dirty);
+
+   /* Mutating only binding 15 (past byte 512) must flip data_dirty true. */
+   imgs[15].imageView = hk_image_view_to_handle(&view_b);
+   assert(hk_push_descriptor_set_update_template(&push->set, large_layout,
+                                                 &many_tmpl.tmpl, imgs));
+   assert(push->set.data_dirty);
+
+   /* Re-pushing the updated data stays clean again. */
+   push->set.data_dirty = false;
+   assert(hk_push_descriptor_set_update_template(&push->set, large_layout,
+                                                 &many_tmpl.tmpl, imgs));
+   assert(!push->set.data_dirty);
+
+   /* Negative 1: an ignored dynamic buffer entry in a template leaves a clean
+    * push set undirtied and does not touch bytes past push->set. */
+   struct {
+      struct vk_descriptor_update_template tmpl;
+      struct vk_descriptor_template_entry entries[1];
+   } dyn_tmpl = {0};
+   dyn_tmpl.tmpl.entry_count = 1;
+   dyn_tmpl.entries[0] = (struct vk_descriptor_template_entry){
+      .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+      .binding = 0,
+      .array_element = 0,
+      .array_count = 1,
+      .offset = 0,
+      .stride = sizeof(VkDescriptorBufferInfo),
+   };
+   const VkDescriptorBufferInfo dummy_buf = {0};
+   assert(hk_push_descriptor_set_update_template(&push->set, large_layout,
+                                                 &dyn_tmpl.tmpl, &dummy_buf));
+   assert(!push->set.data_dirty);
+   for (unsigned i = 0; i < sizeof(push->after); ++i)
+      assert(push->after[i] == CANARY);
+
+   /* Negative 2: a single template entry whose span exceeds 512 B falls back
+    * conservatively to data_dirty = true without overflowing stack or push
+    * storage. */
+   const VkDescriptorSetLayoutBinding big_array_binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .descriptorCount = 16,
+      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+   };
+   struct hk_descriptor_set_layout *arr_layout =
+      create_layout(dev, &big_array_binding, 1);
+   assert(arr_layout->non_variable_descriptor_buffer_size > 512);
+
+   struct {
+      struct vk_descriptor_update_template tmpl;
+      struct vk_descriptor_template_entry entries[1];
+   } big_entry_tmpl = {0};
+   big_entry_tmpl.tmpl.entry_count = 1;
+   big_entry_tmpl.entries[0] = (struct vk_descriptor_template_entry){
+      .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .binding = 0,
+      .array_element = 0,
+      .array_count = 16,
+      .offset = 0,
+      .stride = sizeof(VkDescriptorImageInfo),
+   };
+   assert(hk_push_descriptor_set_update_template(&push->set, arr_layout,
+                                                 &big_entry_tmpl.tmpl, imgs));
+   push->set.data_dirty = false;
+   assert(hk_push_descriptor_set_update_template(&push->set, arr_layout,
+                                                 &big_entry_tmpl.tmpl, imgs));
+   assert(push->set.data_dirty);
+   for (unsigned i = 0; i < sizeof(push->after); ++i)
+      assert(push->after[i] == CANARY);
+
+   /* Positive 2: direct push write of a 4-element sampled-image array (256..288 B,
+    * > old 256 B cap on AGX3 and <= 512 B) deduplicates on identical re-push. */
+   const VkWriteDescriptorSet w4 = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = 4,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      .pImageInfo = imgs,
+   };
+   push->set.data_dirty = false;
+   assert(hk_push_descriptor_set_update(&push->set, arr_layout, 1, &w4));
+   assert(!push->set.data_dirty);
+
+   free(push);
+   vk_descriptor_set_layout_unref(&dev->vk, &arr_layout->vk);
+   vk_descriptor_set_layout_unref(&dev->vk, &large_layout->vk);
+   vk_object_base_finish(&view_b.vk.base);
+   vk_object_base_finish(&view_a.vk.base);
+   vk_object_base_finish(&img_b.vk.base);
+   vk_object_base_finish(&img_a.vk.base);
+   finish_minimal_device(instance, pdev, dev);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2001,6 +2185,8 @@ main(int argc, char **argv)
          check_push_descriptor_image_tracking(chips[i]);
       if (!only || strcmp(only, "push-coverage-pruning") == 0)
          check_push_coverage_pruning(chips[i]);
+      if (!only || strcmp(only, "push-template-dedup") == 0)
+         check_push_template_per_entry_dirty_tracking(chips[i]);
    }
 
    printf("PASS: push descriptor size/inline/offset-wrap and descriptor set "
