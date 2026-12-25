@@ -159,7 +159,7 @@ stage_batch_flush(struct hk_cmd_buffer *cmd, struct hk_cs **stages,
    /* Flush deferred DGC root-table patches accumulated across batched draws
     * before materializing any visibility flush and splicing stage 0, so all
     * patched root tables are visible to every SW VS/TCS/GS/setup stage. */
-   if (cs && last_nonempty >= 0 && unlikely(cs->dgc_patch_pending.count)) {
+   if (cs && last_nonempty >= 0 && unlikely(hk_cs_has_dgc_pending(cs))) {
       const uint8_t saved_cls = cmd->state.pre_gfx_overlap_class;
       cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
       hk_flush_dgc_patch_pending(cmd, cs);

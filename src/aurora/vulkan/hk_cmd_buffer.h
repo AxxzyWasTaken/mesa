@@ -4025,6 +4025,19 @@ struct hk_cs {
       uint32_t desc_capacity;
    } dgc_patch_pending;
 
+   /* Pre-graphics stream: GPU-built AGX3+ graphics generated-command VDM jobs
+    * queued across consecutive vkCmdExecuteGeneratedCommandsEXT() calls. One
+    * libagx_build_dgc_vdm_batch launch builds them all before other
+    * pre-graphics work or stream end. */
+   struct {
+      struct agx_ptr descs;
+      struct agx_ptr wgs;
+      uint32_t desc_count;
+      uint32_t desc_capacity;
+      uint32_t wg_count;
+      uint32_t wg_capacity;
+   } dgc_vdm_pending;
+
    /* Pre-graphics stream: runtime VDM stream-link truncation jobs queued
     * across consecutive DrawIndirectCount and counted graphics DGC calls.
     * One libagx_patch_vdm_indirect_count_batch launch patches them all before
@@ -5457,6 +5470,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
    assert(!b->robust_index_pending.count);
    assert(!b->g17p_mesh_skip_pending.count);
    assert(!b->dgc_patch_pending.count);
+   assert(!b->dgc_vdm_pending.wg_count);
    assert(!b->vdm_truncate_pending.count);
 
    /* Frame anatomy: the merged command runs b's programs too. Without them
@@ -6117,6 +6131,11 @@ hk_as_build_va_intervals_conflict(const struct hk_as_build_va_interval *a,
  */
 struct hk_generated_commands_state {
    bool active;
+   /* True while hk_agx3_dgc_gpu_build() flushes graphics state once for a
+    * GPU-built DGC sub-stream: push/VB tokens still disable CPU-only
+    * shortcuts (g16_host, inline push), while the base root upload and lazy
+    * twin registration do not reserve per-sequence CPU root-patch slots. */
+   bool gpu_build;
    VkPipelineBindPoint bind_point;
    /* The sequence being recorded. */
    uint32_t sequence;
@@ -7355,6 +7374,9 @@ enum hk_lazy_twin_site_kind {
    HK_LAZY_TWIN_SITE_HAL200_PPP_FS,
    HK_LAZY_TWIN_SITE_HAL300_PPP_FS,
    HK_LAZY_TWIN_SITE_LEGACY_PPP_FS,
+   /* GPU-built AGX3+ DGC fragment descriptor pointer (8-byte atomic patch to
+    * libagx_dgc_vdm_desc::fs_desc). */
+   HK_LAZY_TWIN_SITE_AGX3_DGC_FS,
 };
 
 static inline bool
@@ -7460,6 +7482,16 @@ struct hk_lazy_twin_site {
          struct agx_ppp_hal200_fragment_fields hal200_fields;
          /* The site drew the first-provoking-fan form (gfx->first_fan). */
          bool first_fan;
+         /* HK_LAZY_TWIN_SITE_AGX3_DGC_FS metadata (immutable CB-lifetime
+          * pointers to the recorded DGC descriptors and layout flags). */
+         const struct libagx_dgc_desc *dgc_desc_cpu;
+         const struct libagx_dgc_vdm_desc *dgc_vdm_desc_cpu;
+         const struct libagx_dgc_fs_desc *dgc_orig_fs_desc_cpu;
+         uint64_t dgc_push_dwords;
+         uint32_t dgc_set_sizes[HK_MAX_SETS];
+         bool dgc_has_vb;
+         bool dgc_has_seq_index;
+         bool dgc_is_hal200;
       } fs;
       struct {
          struct hk_lazy_twin_ref *vs_ref;
@@ -7663,6 +7695,12 @@ bool hk_lazy_twin_dma_ranges(const struct hk_root_descriptor_table *root_cpu,
                              const struct hk_shader *s, uint64_t root_ptr,
                              struct agx3_ioto_uniform_range *ranges,
                              size_t max_ranges, size_t *count_io);
+bool hk_lazy_twin_dma_ranges_ex(const struct hk_root_descriptor_table *root_cpu,
+                                const uint32_t *set_sizes,
+                                const struct hk_shader *s, uint64_t root_ptr,
+                                struct agx3_ioto_uniform_range *ranges,
+                                size_t max_ranges, size_t *count_io,
+                                uint8_t *sources);
 
 /* Depth layers that hold one value (struct hk_zclear_state). */
 struct hk_image;
@@ -8724,7 +8762,16 @@ void hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd,
                                    struct hk_cs *cs);
 void hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd,
                                      struct hk_cs *cs);
+static inline bool
+hk_cs_has_dgc_pending(const struct hk_cs *cs)
+{
+   return cs && (cs->dgc_patch_pending.count != 0 ||
+                 cs->dgc_vdm_pending.wg_count != 0);
+}
+
 void hk_flush_dgc_patch_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+bool hk_queue_dgc_vdm(struct hk_cmd_buffer *cmd, uint64_t desc_gpu,
+                      uint32_t max_count, bool recycled_ioto_block);
 void hk_flush_vdm_truncate_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
 
 /* Record the first command-buffer recording failure and its site without
@@ -9012,7 +9059,7 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       if (vk_command_buffer_has_error(&cmd->vk))
          return NULL;
    }
-   if (compute && *ptr && unlikely((*ptr)->dgc_patch_pending.count) &&
+   if (compute && *ptr && unlikely(hk_cs_has_dgc_pending(*ptr)) &&
        !cmd->state.dgc_patch_recording && !cmd->state.vdm_truncate_recording &&
        !cmd->tess_batch.recording && !cmd->gs_batch.recording &&
        !cmd->mesh_cons_batch.recording) {
@@ -9038,7 +9085,7 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 
    if (*ptr && (*ptr)->g18_dispatch_sealed) {
       cmd->state.pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
-      if (unlikely((*ptr)->dgc_patch_pending.count))
+      if (unlikely(hk_cs_has_dgc_pending(*ptr)))
          hk_flush_dgc_patch_pending(cmd, *ptr);
       if (*ptr && unlikely((*ptr)->vdm_truncate_pending.count))
          hk_flush_vdm_truncate_pending(cmd, *ptr);
@@ -10124,7 +10171,7 @@ hk_cmd_buffer_end_compute_internal(struct hk_cmd_buffer *cmd,
             return;
          }
       }
-      if (unlikely(cs->dgc_patch_pending.count)) {
+      if (unlikely(hk_cs_has_dgc_pending(cs))) {
          hk_flush_dgc_patch_pending(cmd, cs);
          if (*ptr != cs) {
             hk_cmd_buffer_end_compute_internal(cmd, ptr);
@@ -10482,7 +10529,7 @@ hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
        unlikely(cmd->current_cs.pre_gfx->g17p_mesh_skip_pending.count))
       hk_flush_g17p_mesh_skip_pending(cmd, cmd->current_cs.pre_gfx);
    if (cmd->current_cs.pre_gfx &&
-       unlikely(cmd->current_cs.pre_gfx->dgc_patch_pending.count))
+       unlikely(hk_cs_has_dgc_pending(cmd->current_cs.pre_gfx)))
       hk_flush_dgc_patch_pending(cmd, cmd->current_cs.pre_gfx);
    if (cmd->current_cs.pre_gfx &&
        unlikely(cmd->current_cs.pre_gfx->vdm_truncate_pending.count))
@@ -10810,6 +10857,12 @@ bool hk_agx3_try_fast_direct_dispatch(struct hk_cmd_buffer *cmd,
                                       uint32_t groupCountZ);
 
 struct libagx_indirect_ioto_reloc;
+struct libagx_dgc_desc;
+struct libagx_dgc_fs_desc;
+struct libagx_dgc_ioto_reloc;
+struct libagx_dgc_vdm_desc;
+struct hk_generated_action_info;
+struct vk_indirect_command_layout;
 
 /* Prepare a GPU-patchable Ioto vertex-program template and its varying
  * relocations (draw parameters / draw ID) for a multi-draw indirect VDM
@@ -10822,6 +10875,76 @@ bool hk_agx3_indirect_ioto_prepare(
    uint64_t *ioto_template_gpu, uint32_t *ioto_copy_dwords,
    uint32_t *ioto_stride_B, struct libagx_indirect_ioto_reloc *relocs,
    uint32_t *reloc_count);
+
+struct hk_agx3_dgc_ioto_stage_in {
+   const struct libagx_dgc_desc *dgc_desc;
+   uint64_t push_dwords;
+   bool has_vb;
+   bool has_seq_index;
+   uint64_t in_buffer;
+   uint32_t in_stride_B;
+   uint32_t action_offset_B;
+   uint32_t param_offset_B;
+   uint32_t max_count;
+   uint32_t seq_offset;
+   uint64_t base_root;
+   uint32_t base_root_size_B;
+   /* 0 for direct-push mode; non-zero for GPU-local per-sequence root copies. */
+   uint64_t roots_out;
+   uint32_t root_stride_B;
+};
+
+struct hk_agx3_dgc_ioto_stage_out {
+   uint64_t ioto_template_gpu;
+   uint32_t ioto_copy_dwords;
+   uint32_t ioto_stride_B;
+   uint32_t reloc_count;
+   bool has_dynamic;
+   bool needs_roots;
+   /* Matches LIBAGX_DGC_IOTO_MAX_RELOCS. */
+   struct libagx_dgc_ioto_reloc *relocs;
+};
+
+bool hk_agx3_dgc_stage_probe(struct hk_cmd_buffer *cmd, struct hk_shader *s,
+                             struct hk_linked_shader *linked,
+                             const struct hk_agx3_dgc_ioto_stage_in *in,
+                             bool *has_dynamic_out, bool *needs_roots_out);
+
+bool hk_agx3_dgc_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
+                              struct hk_linked_shader *linked,
+                              const struct hk_agx3_dgc_ioto_stage_in *in,
+                              struct hk_agx3_dgc_ioto_stage_out *out);
+
+bool hk_lazy_twin_dgc_fs_ioto_prepare(
+   struct hk_device *dev, struct hk_lazy_twin_patch_alloc *alloc,
+   struct hk_shader *s, struct hk_linked_shader *linked,
+   const struct hk_lazy_twin_site *site, uint64_t twin_base_root,
+   const struct hk_root_descriptor_table *twin_root_cpu,
+   uint32_t twin_root_size_B, struct libagx_dgc_fs_desc *fs_desc_out);
+
+/* Graphics state saved/restored across a generated-commands sequence. */
+struct hk_generated_saved_state {
+   struct hk_index_buffer_state index;
+   uint32_t restart_index;
+   struct hk_addr_range vb[AGX_MAX_VBUFS];
+   uint64_t fs_root;
+   bool full_dirty;
+};
+
+void hk_generated_begin_gfx_tokens(
+   struct hk_cmd_buffer *cmd, const struct vk_indirect_command_layout *layout,
+   uint64_t push_dwords, struct hk_generated_saved_state *saved);
+
+void hk_generated_end_gfx_tokens(struct hk_cmd_buffer *cmd,
+                                 const struct vk_indirect_command_layout *layout,
+                                 const struct hk_generated_saved_state *saved,
+                                 bool keep_uploaded_root);
+
+bool hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
+                           const struct vk_indirect_command_layout *layout,
+                           const struct hk_generated_action_info *action,
+                           const VkGeneratedCommandsInfoEXT *info,
+                           uint32_t count);
 
 /* Dispatch a 1-thread PREGFX compute kernel to materialize a hoisted AGX3
  * vertex preamble from root_ptr into out_ptr before the render pass runs. */

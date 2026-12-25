@@ -42,6 +42,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
    struct hk_root_descriptor_table *root = &desc->root;
    const bool verify = unlikely(dev->dev.debug & AGX_DBG_VERIFY);
    const bool generated = hk_cmd_generates_roots(cmd, bind_point);
+   const bool generated_cpu = generated && !cmd->state.generated.gpu_build;
 
    /* A compute shader's measured root prefix (hk_compile_nir()), or an
     * AGX2/AGX3 graphics pipeline's measured prefix; zero for an unmeasured
@@ -107,7 +108,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
     * compares directly only against CPU write-back (AGX_BO_WRITEBACK) roots.
     * Generated commands need a table per sequence: the GPU makes equal ones
     * differ. */
-   if (!generated && desc->uploaded_root_cpu_cached && desc->uploaded_root.gpu &&
+   if (!generated_cpu && desc->uploaded_root_cpu_cached && desc->uploaded_root.gpu &&
        desc->uploaded_root_size >= root_size &&
        desc->generation == desc->uploaded_root_generation &&
        desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end) {
@@ -173,7 +174,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
        cmd->state.gfx.root && root_ptr.gpu != cmd->state.gfx.root)
       cmd->state.gfx.g17p_bind_tail.valid = false;
    root->root_desc_addr = root_ptr.gpu;
-   if (generated && !hk_cmd_note_generated_root(cmd, root_ptr.gpu, root_size))
+   if (generated_cpu && !hk_cmd_note_generated_root(cmd, root_ptr.gpu, root_size))
       return 0;
    /* Capture a shadow snapshot only when the GPU-mapped root is uncached (or
     * AGX_DBG_VERIFY validates shadow parity). CPU write-back roots compare

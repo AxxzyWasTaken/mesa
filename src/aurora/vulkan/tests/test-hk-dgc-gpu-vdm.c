@@ -1,0 +1,1693 @@
+/*
+ * Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ *
+ * GPU-built AGX3+ graphics Device Generated Commands (libagx_build_dgc_vdm_batch)
+ * tests:
+ *  A. Host-simulated kernel coverage: count=0/1/<max/==max/>max/multi-WG,
+ *     conditional rendering predicate (pred x inverted), heterogeneous 4-job
+ *     batch (direct-push, GPU-local root copy + VB + SEQUENCE_INDEX, HAL200
+ *     7-dw & HAL300 6-dw FS PPP, lazy-twin own_roots_out, AGX3D RAW32 relocs,
+ *     and multi-slice seq_offset > 0).
+ *  B. End-to-end HK_LAZY_TWIN_SITE_AGX3_DGC_FS submit-time atomic 8-byte
+ *     fs_desc patching under the no-op DRM shim across G16G (M4), G17P
+ *     (A18 Pro), G17S (M5), and G18G (M6): zero dead libagx_dgc_root entries,
+ *     no-op before custom-border flip, atomic swap after flip, shared-roots
+ *     reuse + direct-push/own-roots upgrade, post-patch VDM+PPP verification,
+ *     and simultaneous-use idempotency.
+ *  C. BeamNG-scale 995-call / ~77,610-sequence recording test exercising
+ *     HK_DGC_VDM_BATCH_DESCS auto-flush and verifying O(1) CPU-mapped upload
+ *     memory per call.
+ */
+
+#undef NDEBUG
+#include <assert.h>
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "aurora/lib/agx_abi.h"
+#include "aurora/lib/agx_ioto_load_core.h"
+#include "aurora/lib/agx_ppp_hal200_graphics_core.h"
+#include "aurora/lib/agx_ppp_hal300_graphics_core.h"
+#include "aurora/lib/agx_vdm_barrier_core.h"
+#include "aurora/lib/agx_vdm_decode_core.h"
+#include "aurora/lib/agx_vdm_index_list_core.h"
+#include "aurora/lib/agx_vdm_state_core.h"
+#include "aurora/lib/agx_vdm_state_update_core.h"
+#include "hk_cmd_buffer.h"
+#include "hk_device.h"
+#include "hk_generated_commands_shaders.h"
+#include "hk_physical_device.h"
+#include "hk_shader.h"
+#include "libagx/generated_commands.h"
+#include "util/os_time.h"
+
+#define CHECK(cond)                                                            \
+   do {                                                                        \
+      if (!(cond)) {                                                           \
+         fprintf(stderr, "FAIL %s:%d: %s: %s\n", __FILE__, __LINE__,           \
+                 test_name, #cond);                                            \
+         exit(1);                                                              \
+      }                                                                        \
+   } while (0)
+
+static const char *test_name = "setup";
+
+/*
+ * #version 450
+ * layout(set = 0, binding = 0) uniform texture2D tex0;
+ * layout(set = 0, binding = 1) uniform sampler samp0;
+ * layout(location = 0) in vec4 color;
+ * layout(push_constant) uniform Push {
+ *    vec4 scale;
+ *    uint sequence;
+ *    uint pad0;
+ *    uint pad1;
+ *    uint pad2;
+ *    vec4 tint;
+ * } push;
+ * layout(location = 0) out vec4 out_color;
+ * void main()
+ * {
+ *    out_color = texture(sampler2D(tex0, samp0), color.xy) * push.tint;
+ * }
+ */
+static const uint32_t sampled_tint_fragment_code[] = {
+   0x07230203, 0x00010600, 0x0008000b, 0x00000024, 0x00000000, 0x00020011,
+   0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
+   0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x000a000f, 0x00000004,
+   0x00000004, 0x6e69616d, 0x00000000, 0x00000009, 0x0000000c, 0x00000010,
+   0x00000015, 0x0000001d, 0x00030010, 0x00000004, 0x00000007, 0x00040047,
+   0x00000009, 0x0000001e, 0x00000000, 0x00040047, 0x0000000c, 0x00000021,
+   0x00000000, 0x00040047, 0x0000000c, 0x00000022, 0x00000000, 0x00040047,
+   0x00000010, 0x00000021, 0x00000001, 0x00040047, 0x00000010, 0x00000022,
+   0x00000000, 0x00040047, 0x00000015, 0x0000001e, 0x00000000, 0x00030047,
+   0x0000001b, 0x00000002, 0x00050048, 0x0000001b, 0x00000000, 0x00000023,
+   0x00000000, 0x00050048, 0x0000001b, 0x00000001, 0x00000023, 0x00000010,
+   0x00050048, 0x0000001b, 0x00000002, 0x00000023, 0x00000014, 0x00050048,
+   0x0000001b, 0x00000003, 0x00000023, 0x00000018, 0x00050048, 0x0000001b,
+   0x00000004, 0x00000023, 0x0000001c, 0x00050048, 0x0000001b, 0x00000005,
+   0x00000023, 0x00000020, 0x00020013, 0x00000002, 0x00030021, 0x00000003,
+   0x00000002, 0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007,
+   0x00000006, 0x00000004, 0x00040020, 0x00000008, 0x00000003, 0x00000007,
+   0x0004003b, 0x00000008, 0x00000009, 0x00000003, 0x00090019, 0x0000000a,
+   0x00000006, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001,
+   0x00000000, 0x00040020, 0x0000000b, 0x00000000, 0x0000000a, 0x0004003b,
+   0x0000000b, 0x0000000c, 0x00000000, 0x0002001a, 0x0000000e, 0x00040020,
+   0x0000000f, 0x00000000, 0x0000000e, 0x0004003b, 0x0000000f, 0x00000010,
+   0x00000000, 0x0003001b, 0x00000012, 0x0000000a, 0x00040020, 0x00000014,
+   0x00000001, 0x00000007, 0x0004003b, 0x00000014, 0x00000015, 0x00000001,
+   0x00040017, 0x00000016, 0x00000006, 0x00000002, 0x00040015, 0x0000001a,
+   0x00000020, 0x00000000, 0x0008001e, 0x0000001b, 0x00000007, 0x0000001a,
+   0x0000001a, 0x0000001a, 0x0000001a, 0x00000007, 0x00040020, 0x0000001c,
+   0x00000009, 0x0000001b, 0x0004003b, 0x0000001c, 0x0000001d, 0x00000009,
+   0x00040015, 0x0000001e, 0x00000020, 0x00000001, 0x0004002b, 0x0000001e,
+   0x0000001f, 0x00000005, 0x00040020, 0x00000020, 0x00000009, 0x00000007,
+   0x00050036, 0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8,
+   0x00000005, 0x0004003d, 0x0000000a, 0x0000000d, 0x0000000c, 0x0004003d,
+   0x0000000e, 0x00000011, 0x00000010, 0x00050056, 0x00000012, 0x00000013,
+   0x0000000d, 0x00000011, 0x0004003d, 0x00000007, 0x00000017, 0x00000015,
+   0x0007004f, 0x00000016, 0x00000018, 0x00000017, 0x00000017, 0x00000000,
+   0x00000001, 0x00050057, 0x00000007, 0x00000019, 0x00000013, 0x00000018,
+   0x00050041, 0x00000020, 0x00000021, 0x0000001d, 0x0000001f, 0x0004003d,
+   0x00000007, 0x00000022, 0x00000021, 0x00050085, 0x00000007, 0x00000023,
+   0x00000019, 0x00000022, 0x0003003e, 0x00000009, 0x00000023, 0x000100fd,
+   0x00010038,
+};
+
+static void *
+alloc_aligned_zero(size_t align, size_t size)
+{
+   void *p = NULL;
+   const size_t alloc_size = size ? ALIGN_POT(size, align) : align;
+   CHECK(posix_memalign(&p, align, alloc_size) == 0 && p != NULL);
+   memset(p, 0, alloc_size);
+   return p;
+}
+
+static uint64_t
+decode_ldimm_long_pair(const uint8_t *code, uint32_t offset, uint64_t dest_lo,
+                       uint64_t dest_hi)
+{
+   uint64_t w0 = 0, w1 = 0;
+   memcpy(&w0, code + offset, 8);
+   memcpy(&w1, code + offset + 8, 8);
+   const uint64_t mask = agx_ioto_load_ldimm_long_immediate(~0u);
+   CHECK((w0 & ~mask) == dest_lo);
+   CHECK((w1 & ~mask) == dest_hi);
+
+   uint32_t lo = 0, hi = 0;
+   for (unsigned b = 0; b < 32; ++b) {
+      if ((w0 & agx_ioto_load_ldimm_long_immediate(1u << b)) != 0)
+         lo |= 1u << b;
+      if ((w1 & agx_ioto_load_ldimm_long_immediate(1u << b)) != 0)
+         hi |= 1u << b;
+   }
+   return (uint64_t)lo | ((uint64_t)hi << 32);
+}
+
+static void
+run_wgs(const uint64_t *descs, const struct libagx_dgc_vdm_wg *wgs,
+        uint32_t wg_count)
+{
+   for (uint32_t wg = 0; wg < wg_count; ++wg) {
+      for (uint32_t lid = 0; lid < LIBAGX_DGC_VDM_WG_SIZE; ++lid)
+         libagx_build_dgc_vdm_lane(descs, wgs, wg_count, wg, lid);
+   }
+}
+
+struct host_seq {
+   uint32_t scale[4];
+   uint32_t pad0;
+   uint32_t tint[4];
+   VkBindVertexBufferIndirectCommandEXT vb;
+   VkDrawIndirectCommand draw;
+   VkDrawIndexedIndirectCommand draw_indexed;
+};
+
+static void
+build_host_vdm_template(enum agx_chip chip, bool with_vs, bool with_fs,
+                        bool indexed, uint32_t *tmpl_out,
+                        uint32_t *record_dwords_out, uint32_t *vs_off_out,
+                        uint32_t *vs_raw_tmpl_out, uint32_t *fs_ppp_off_out,
+                        uint32_t *ind_off_out)
+{
+   uint8_t *dst = (uint8_t *)tmpl_out;
+   uint32_t pos = 0;
+   *vs_off_out = UINT32_MAX;
+   *vs_raw_tmpl_out = 0;
+   *fs_ppp_off_out = UINT32_MAX;
+
+   if (with_vs) {
+      struct agx_vdm_state_update upd;
+      const struct agx_vdm_state_update_template_info tinfo = {
+         .pipeline = 0x40,
+         .raw_state_load_count_12 = 1,
+         .raw_state_load_count_18 = 2,
+         .raw_vs_output_count_0 = 1,
+         .raw_vs_output_count_2 = 1,
+         .variant = AGX_VDM_STATE_UPDATE_TEMPLATE_00,
+         .raw_active_context_selector = UINT32_MAX,
+      };
+      CHECK(agx_vdm_state_update_template_pack(chip, &tinfo, &upd));
+      *vs_off_out = pos / 4u + 2u;
+      *vs_raw_tmpl_out = tinfo.raw_state_load_count_18 << 3;
+      memcpy(dst + pos, upd.bytes, upd.length);
+      pos += upd.length;
+   }
+
+   if (with_fs) {
+      *fs_ppp_off_out = pos / 4u;
+      memset(dst + pos, 0, AGX_VDM_PPP_STATE_CORE_LENGTH);
+      pos += AGX_VDM_PPP_STATE_CORE_LENGTH;
+   }
+
+   const enum agx_chip draw_chip = agx_vdm_index_list_record_chip(chip);
+   const uint32_t body_off = pos;
+   if (indexed) {
+      struct agx_vdm_index_list_indirect_indexed enc;
+      const struct agx_vdm_index_list_indirect_indexed_info info = {
+         .primitive = 0x6, /* triangles */
+         .restart_enable = false,
+         .index_size = AGX_VDM_INDEX_LIST_INDEX_SIZE_U16,
+         .index_buffer = 0x100000000ull,
+         .indirect_buffer = 0x123400000ull,
+         .restart_index = 0xffff,
+         .index_buffer_size_word = 63,
+      };
+      CHECK(agx_vdm_index_list_indirect_indexed_pack(draw_chip, &info, &enc));
+      memcpy(dst + pos, enc.bytes, enc.length);
+      pos += enc.length;
+      *ind_off_out = body_off / 4u + 4u;
+   } else {
+      struct agx_vdm_index_list_indirect_nonindexed enc;
+      const struct agx_vdm_index_list_indirect_nonindexed_info info = {
+         .primitive = 0x6,
+         .indirect_buffer = 0x123400000ull,
+      };
+      CHECK(agx_vdm_index_list_indirect_nonindexed_pack(draw_chip, &info, &enc));
+      memcpy(dst + pos, enc.bytes, enc.length);
+      pos += enc.length;
+      *ind_off_out = body_off / 4u + 1u;
+   }
+
+   CHECK((pos % 4u) == 0);
+   *record_dwords_out = pos / 4u;
+}
+
+static void
+test_host_counts_and_conditional(void)
+{
+   test_name = "host: counts, multi-WG, conditional rendering";
+
+   const uint32_t max_counts[] = {5, 5, 5, 5, 64, 65, 256, 300};
+   const uint32_t raw_counts[] = {0, 1, 3, 15, 64, 65, 256, 300};
+
+   for (unsigned tc = 0; tc < ARRAY_SIZE(max_counts); ++tc) {
+      const uint32_t max_c = max_counts[tc];
+      const uint32_t raw_c = raw_counts[tc];
+      const uint32_t eff_c = MIN2(max_c, raw_c);
+
+      struct host_seq *seqs = calloc(max_c, sizeof(*seqs));
+      CHECK(seqs != NULL);
+      for (uint32_t i = 0; i < max_c; ++i)
+         seqs[i].scale[0] = 0x1000u + i;
+
+      uint32_t vdm_tmpl[40] = {0};
+      uint32_t rec_dw = 0, vs_off = 0, vs_raw = 0, fs_off = 0, ind_off = 0;
+      build_host_vdm_template(AGX_CHIP_G16G, true, false, false, vdm_tmpl,
+                              &rec_dw, &vs_off, &vs_raw, &fs_off, &ind_off);
+
+      uint8_t vs_tmpl[64];
+      memset(vs_tmpl, 0xaa, sizeof(vs_tmpl));
+      uint8_t *vs_out = alloc_aligned_zero(64, (size_t)max_c * 64u);
+      uint32_t *sub_vdm =
+         calloc((size_t)max_c * rec_dw + 2u, sizeof(uint32_t));
+      CHECK(sub_vdm != NULL);
+      memset(sub_vdm, 0x55, ((size_t)max_c * rec_dw + 2u) * 4u);
+
+      const uint64_t dest_lo = agx_ioto_load_ldimm_long_dest(4);
+      const uint64_t dest_hi = agx_ioto_load_ldimm_long_dest(6);
+      uint32_t count_val = raw_c;
+      const uint64_t return_compact = 0x0000001234567890ull;
+
+      struct libagx_dgc_vdm_desc desc = {
+         .in_buffer = (uintptr_t)seqs,
+         .count_buffer = (uintptr_t)&count_val,
+         .vdm_template = (uintptr_t)vdm_tmpl,
+         .sub_vdm = (uintptr_t)sub_vdm,
+         .return_link_compact = return_compact,
+         .vs_ioto_template = (uintptr_t)vs_tmpl,
+         .vs_ioto_out = (uintptr_t)vs_out,
+         .in_stride_B = sizeof(*seqs),
+         .action_offset_B = offsetof(struct host_seq, draw),
+         .param_offset_B = offsetof(VkDrawIndirectCommand, firstVertex),
+         .max_count = max_c,
+         .vdm_record_dwords = rec_dw,
+         .vdm_vs_pipe_word_off = vs_off,
+         .vdm_vs_pipe_raw_tmpl = vs_raw,
+         .vdm_fs_ppp_word_off = UINT32_MAX,
+         .vdm_indirect_word_off = ind_off,
+         .vs_ioto_copy_dwords = sizeof(vs_tmpl) / 4u,
+         .vs_ioto_stride_B = 64u,
+         .vs_reloc_count = 2u,
+         .vs_relocs =
+            {
+               {
+                  .dest_lo = dest_lo,
+                  .dest_hi = dest_hi,
+                  .delta = offsetof(struct host_seq, scale),
+                  .offset = 8,
+                  .kind = LIBAGX_DGC_IOTO_RELOC_DIRECT_PUSH,
+               },
+               {
+                  .dest_lo = dest_lo,
+                  .dest_hi = dest_hi,
+                  .delta = 0,
+                  .offset = 24,
+                  .kind = LIBAGX_DGC_IOTO_RELOC_DRAW_PARAMS,
+               },
+            },
+      };
+
+      const uint32_t total_wgs =
+         DIV_ROUND_UP(max_c + 1u, LIBAGX_DGC_VDM_SEQS_PER_WG);
+      struct libagx_dgc_vdm_wg wgs[16];
+      CHECK(total_wgs <= ARRAY_SIZE(wgs));
+      for (uint32_t w = 0; w < total_wgs; ++w)
+         wgs[w] = (struct libagx_dgc_vdm_wg){
+            .job_idx = 0, .seq_base = w * LIBAGX_DGC_VDM_SEQS_PER_WG};
+
+      const uint64_t descs[1] = {(uintptr_t)&desc};
+      run_wgs(descs, wgs, total_wgs);
+
+      for (uint32_t i = 0; i < eff_c; ++i) {
+         const uint8_t *prog = vs_out + (size_t)i * 64u;
+         CHECK(decode_ldimm_long_pair(prog, 8, dest_lo, dest_hi) ==
+               (uintptr_t)&seqs[i].scale[0]);
+         CHECK(decode_ldimm_long_pair(prog, 24, dest_lo, dest_hi) ==
+               (uintptr_t)&seqs[i].draw.firstVertex);
+
+         const uint8_t *vdm = (const uint8_t *)(sub_vdm + (size_t)i * rec_dw);
+         struct agx_vdm_decoded_record r0, r1;
+         CHECK(agx_vdm_decode_one(AGX_CHIP_G16G, vdm, rec_dw * 4u, &r0));
+         CHECK(r0.kind == AGX_VDM_RECORD_STATE_UPDATE);
+         CHECK(r0.data.state_update.pipeline == (uintptr_t)prog);
+         CHECK(agx_vdm_decode_one(AGX_CHIP_G16G, vdm + r0.length,
+                                  rec_dw * 4u - r0.length, &r1));
+         CHECK(r1.kind == AGX_VDM_RECORD_INDEX_LIST_INDIRECT_NONINDEXED);
+         CHECK(r1.data.index_list_indirect_nonindexed.indirect_buffer ==
+               (uintptr_t)&seqs[i].draw);
+      }
+
+      struct agx_vdm_decoded_record link;
+      CHECK(agx_vdm_decode_one(
+         AGX_CHIP_G16G, (const uint8_t *)(sub_vdm + (size_t)eff_c * rec_dw), 8u,
+         &link));
+      CHECK(link.kind == AGX_VDM_RECORD_STREAM_LINK);
+      CHECK(link.data.stream_link.target == return_compact);
+
+      /* Conditional rendering matrix (pred = 0/1 x inverted = 0/1) on small case. */
+      if (tc == 2) {
+         for (uint32_t pred = 0; pred <= 1; ++pred) {
+            for (uint32_t inv = 0; inv <= 1; ++inv) {
+               const bool active = (pred != 0) != (inv != 0);
+               memset(sub_vdm, 0x55, ((size_t)max_c * rec_dw + 2u) * 4u);
+               memset(vs_out, 0x33, (size_t)max_c * 64u);
+               uint32_t pred_val = pred;
+               desc.predicate_buffer = (uintptr_t)&pred_val;
+               desc.predicate_inverted = inv;
+               run_wgs(descs, wgs, total_wgs);
+
+               const uint32_t expect_c = active ? eff_c : 0u;
+               CHECK(agx_vdm_decode_one(
+                  AGX_CHIP_G16G,
+                  (const uint8_t *)(sub_vdm + (size_t)expect_c * rec_dw), 8u,
+                  &link));
+               CHECK(link.kind == AGX_VDM_RECORD_STREAM_LINK);
+               CHECK(link.data.stream_link.target == return_compact);
+               if (!active) {
+                  /* Inactive predicate must not touch VS Ioto output. */
+                  CHECK(vs_out[0] == 0x33);
+               }
+            }
+         }
+      }
+
+      free(sub_vdm);
+      free(vs_out);
+      free(seqs);
+   }
+   printf("ok   %s\n", test_name);
+}
+
+static void
+test_host_heterogeneous_batch(void)
+{
+   test_name = "host: heterogeneous 4-job batch (root/VB/HAL200/HAL300/RAW32/slice)";
+
+   enum { MAX_SEQS = 32 };
+   struct host_seq seqs[MAX_SEQS];
+   memset(seqs, 0, sizeof(seqs));
+   for (uint32_t i = 0; i < MAX_SEQS; ++i) {
+      for (unsigned j = 0; j < 4; ++j) {
+         seqs[i].scale[j] = 0x100u * i + j;
+         seqs[i].tint[j] = 0x200u * i + j;
+      }
+      seqs[i].vb = (VkBindVertexBufferIndirectCommandEXT){
+         .bufferAddress = 0x20000000ull + i * 0x100ull,
+         .size = 256u + 16u * i,
+         .stride = 32u + 4u * (i & 3u),
+      };
+   }
+
+   struct hk_root_descriptor_table base_root;
+   memset(&base_root, 0, sizeof(base_root));
+   base_root.root_desc_addr = 0xdeadbeef00000000ull;
+   for (unsigned i = 0; i < 16; ++i) {
+      const uint32_t v = 0x99990000u | i;
+      memcpy(base_root.push + i * 4u, &v, 4);
+   }
+   const uint32_t root_size = sizeof(base_root);
+   const uint32_t root_stride = ALIGN_POT(root_size, 16u);
+
+   struct libagx_dgc_desc dgc_desc = {
+      .sequences = (uintptr_t)seqs,
+      .zero_page = 0x40000000ull,
+      .stride_B = sizeof(seqs[0]),
+      .push_offset_B = hk_root_descriptor_offset(push),
+      .attrib_base_offset_B = hk_root_descriptor_offset(draw.attrib_base),
+      .attrib_clamp_offset_B = hk_root_descriptor_offset(draw.attrib_clamps),
+      .attrib_stride_offset_B = hk_root_descriptor_offset(draw.attrib_strides),
+      .push_count = 9,
+      .attrib_count = 1,
+      .stride_in_base = 1,
+      .attribs =
+         {
+            {
+               .src_dw = offsetof(struct host_seq, vb) / 4u,
+               .slot = 0,
+               .elsize_B = 16,
+               .offset_B = 8,
+            },
+         },
+   };
+   for (uint32_t j = 0; j < 4; ++j) {
+      dgc_desc.push[j] = (struct libagx_dgc_push){
+         .src_dw = offsetof(struct host_seq, scale) / 4u + j,
+         .dst_dw = j,
+      };
+      dgc_desc.push[5 + j] = (struct libagx_dgc_push){
+         .src_dw = offsetof(struct host_seq, tint) / 4u + j,
+         .dst_dw = 8 + j,
+      };
+   }
+   dgc_desc.push[4] = (struct libagx_dgc_push){
+      .src_dw = LIBAGX_DGC_SEQUENCE_INDEX,
+      .dst_dw = 4,
+   };
+
+   const uint64_t dest_lo = agx_ioto_load_ldimm_long_dest(4);
+   const uint64_t dest_hi = agx_ioto_load_ldimm_long_dest(6);
+   uint8_t ioto_tmpl[64];
+   memset(ioto_tmpl, 0x11, sizeof(ioto_tmpl));
+
+   /* Job 0: HAL200 direct-push VS-only. */
+   uint32_t vdm_t0[40], rec_dw0, vs_off0, vs_raw0, fs_off0, ind_off0;
+   build_host_vdm_template(AGX_CHIP_G16G, true, false, false, vdm_t0, &rec_dw0,
+                           &vs_off0, &vs_raw0, &fs_off0, &ind_off0);
+   uint32_t *sub0 = calloc(6u * rec_dw0 + 2u, 4);
+   uint8_t *vs0 = alloc_aligned_zero(64, 6u * 64u);
+
+   /* Job 1: HAL200 GPU-local roots + VB + seq_index + 7-dw FS PPP. */
+   uint32_t vdm_t1[40], rec_dw1, vs_off1, vs_raw1, fs_off1, ind_off1;
+   build_host_vdm_template(AGX_CHIP_G16G, true, true, true, vdm_t1, &rec_dw1,
+                           &vs_off1, &vs_raw1, &fs_off1, &ind_off1);
+   uint32_t *sub1 = calloc(5u * rec_dw1 + 2u, 4);
+   uint8_t *roots1 = alloc_aligned_zero(64, 5u * root_stride);
+   uint8_t *vs1 = alloc_aligned_zero(64, 5u * 64u);
+   uint8_t *fs1_ioto = alloc_aligned_zero(64, 5u * 64u);
+   uint32_t *fs1_ppp = alloc_aligned_zero(64, 5u * 32u);
+   struct libagx_dgc_fs_desc fs1_desc = {
+      .ioto_template = (uintptr_t)ioto_tmpl,
+      .ioto_out = (uintptr_t)fs1_ioto,
+      .ioto_copy_dwords = 16,
+      .ioto_stride_B = 64,
+      .ppp_dwords = 7,
+      .ppp_pipe_raw_tmpl = 0x18u,
+      .ppp_words = {0xaaaa0001u, 0xaaaa0002u, 0xaaaa0003u, 0xaaaa0004u, 0, 0,
+                    0xaaaa0007u},
+      .reloc_count = 1,
+      .relocs = {{.dest_lo = dest_lo,
+                  .dest_hi = dest_hi,
+                  .delta = hk_root_descriptor_offset(push) + 32u,
+                  .offset = 16,
+                  .kind = LIBAGX_DGC_IOTO_RELOC_SEQ_ROOT}},
+   };
+
+   /* Job 2: HAL300 G17G 6-dw FS PPP + independent own_roots_out (lazy-twin style). */
+   uint32_t vdm_t2[40], rec_dw2, vs_off2, vs_raw2, fs_off2, ind_off2;
+   build_host_vdm_template(AGX_CHIP_G17G, false, true, false, vdm_t2, &rec_dw2,
+                           &vs_off2, &vs_raw2, &fs_off2, &ind_off2);
+   uint32_t *sub2 = calloc(4u * rec_dw2 + 2u, 4);
+   uint8_t *own_roots2 = alloc_aligned_zero(64, 4u * root_stride);
+   uint8_t *fs2_ioto = alloc_aligned_zero(64, 4u * 64u);
+   uint32_t *fs2_ppp = alloc_aligned_zero(64, 4u * 32u);
+   struct libagx_dgc_fs_desc fs2_desc = {
+      .ioto_template = (uintptr_t)ioto_tmpl,
+      .ioto_out = (uintptr_t)fs2_ioto,
+      .own_base_root = (uintptr_t)&base_root,
+      .own_roots_out = (uintptr_t)own_roots2,
+      .own_root_size_B = root_size,
+      .own_root_stride_B = root_stride,
+      .ioto_copy_dwords = 16,
+      .ioto_stride_B = 64,
+      .ppp_dwords = 6,
+      .ppp_pipe_raw_tmpl = 0x20u,
+      .ppp_words = {0xbbbb0001u, 0xbbbb0002u, 0xbbbb0003u, 0xbbbb0004u, 0, 0, 0},
+      .reloc_count = 1,
+      .relocs = {{.dest_lo = dest_lo,
+                  .dest_hi = dest_hi,
+                  .delta = hk_root_descriptor_offset(push) + 32u,
+                  .offset = 16,
+                  .kind = LIBAGX_DGC_IOTO_RELOC_SEQ_ROOT}},
+   };
+
+   /* Job 3: AGX3D G18G RAW32 reloc + seq_offset=17 slice. */
+   uint32_t vdm_t3[40], rec_dw3, vs_off3, vs_raw3, fs_off3, ind_off3;
+   build_host_vdm_template(AGX_CHIP_G18G, true, false, false, vdm_t3, &rec_dw3,
+                           &vs_off3, &vs_raw3, &fs_off3, &ind_off3);
+   uint32_t *sub3 = calloc(5u * rec_dw3 + 2u, 4);
+   uint8_t *vs3 = alloc_aligned_zero(64, 5u * 64u);
+   uint32_t count3 = 20; /* seq_offset=17 => effective count = 3 */
+
+   struct libagx_dgc_vdm_desc job_descs[4] = {
+      {
+         .in_buffer = (uintptr_t)seqs,
+         .vdm_template = (uintptr_t)vdm_t0,
+         .sub_vdm = (uintptr_t)sub0,
+         .return_link_compact = 0x10000100ull,
+         .vs_ioto_template = (uintptr_t)ioto_tmpl,
+         .vs_ioto_out = (uintptr_t)vs0,
+         .in_stride_B = sizeof(seqs[0]),
+         .action_offset_B = offsetof(struct host_seq, draw),
+         .param_offset_B = offsetof(VkDrawIndirectCommand, firstVertex),
+         .max_count = 6,
+         .vdm_record_dwords = rec_dw0,
+         .vdm_vs_pipe_word_off = vs_off0,
+         .vdm_vs_pipe_raw_tmpl = vs_raw0,
+         .vdm_fs_ppp_word_off = UINT32_MAX,
+         .vdm_indirect_word_off = ind_off0,
+         .vs_ioto_copy_dwords = 16,
+         .vs_ioto_stride_B = 64,
+         .vs_reloc_count = 1,
+         .vs_relocs = {{.dest_lo = dest_lo,
+                        .dest_hi = dest_hi,
+                        .delta = offsetof(struct host_seq, scale),
+                        .offset = 8,
+                        .kind = LIBAGX_DGC_IOTO_RELOC_DIRECT_PUSH}},
+      },
+      {
+         .in_buffer = (uintptr_t)seqs,
+         .dgc_desc = (uintptr_t)&dgc_desc,
+         .base_root = (uintptr_t)&base_root,
+         .roots_out = (uintptr_t)roots1,
+         .vdm_template = (uintptr_t)vdm_t1,
+         .sub_vdm = (uintptr_t)sub1,
+         .return_link_compact = 0x10000200ull,
+         .vs_ioto_template = (uintptr_t)ioto_tmpl,
+         .vs_ioto_out = (uintptr_t)vs1,
+         .fs_desc = (uintptr_t)&fs1_desc,
+         .fs_ppp_out = (uintptr_t)fs1_ppp,
+         .fs_ppp_compact = 0x0000000200001000ull,
+         .in_stride_B = sizeof(seqs[0]),
+         .action_offset_B = offsetof(struct host_seq, draw_indexed),
+         .param_offset_B = offsetof(VkDrawIndexedIndirectCommand, vertexOffset),
+         .max_count = 5,
+         .base_root_size_B = root_size,
+         .root_stride_B = root_stride,
+         .vdm_record_dwords = rec_dw1,
+         .vdm_vs_pipe_word_off = vs_off1,
+         .vdm_vs_pipe_raw_tmpl = vs_raw1,
+         .vdm_fs_ppp_word_off = fs_off1,
+         .vdm_indirect_word_off = ind_off1,
+         .vs_ioto_copy_dwords = 16,
+         .vs_ioto_stride_B = 64,
+         .fs_ppp_stride_B = 32,
+         .vs_reloc_count = 1,
+         .vs_relocs = {{.dest_lo = dest_lo,
+                        .dest_hi = dest_hi,
+                        .delta = hk_root_descriptor_offset(push),
+                        .offset = 8,
+                        .kind = LIBAGX_DGC_IOTO_RELOC_SEQ_ROOT}},
+      },
+      {
+         .in_buffer = (uintptr_t)seqs,
+         .dgc_desc = (uintptr_t)&dgc_desc,
+         .vdm_template = (uintptr_t)vdm_t2,
+         .sub_vdm = (uintptr_t)sub2,
+         .return_link_compact = 0x10000300ull,
+         .fs_desc = (uintptr_t)&fs2_desc,
+         .fs_ppp_out = (uintptr_t)fs2_ppp,
+         .fs_ppp_compact = 0x0000000300002000ull,
+         .in_stride_B = sizeof(seqs[0]),
+         .action_offset_B = offsetof(struct host_seq, draw),
+         .param_offset_B = offsetof(VkDrawIndirectCommand, firstVertex),
+         .max_count = 4,
+         .vdm_record_dwords = rec_dw2,
+         .vdm_vs_pipe_word_off = UINT32_MAX,
+         .vdm_fs_ppp_word_off = fs_off2,
+         .vdm_indirect_word_off = ind_off2,
+         .fs_ppp_stride_B = 32,
+      },
+      {
+         .in_buffer = (uintptr_t)seqs,
+         .count_buffer = (uintptr_t)&count3,
+         .vdm_template = (uintptr_t)vdm_t3,
+         .sub_vdm = (uintptr_t)sub3,
+         .return_link_compact = 0x10000400ull,
+         .vs_ioto_template = (uintptr_t)ioto_tmpl,
+         .vs_ioto_out = (uintptr_t)vs3,
+         .in_stride_B = sizeof(seqs[0]),
+         .action_offset_B = offsetof(struct host_seq, draw),
+         .param_offset_B = offsetof(VkDrawIndirectCommand, firstVertex),
+         .max_count = 5,
+         .seq_offset = 17,
+         .vdm_record_dwords = rec_dw3,
+         .vdm_vs_pipe_word_off = vs_off3,
+         .vdm_vs_pipe_raw_tmpl = vs_raw3,
+         .vdm_fs_ppp_word_off = UINT32_MAX,
+         .vdm_indirect_word_off = ind_off3,
+         .vs_ioto_copy_dwords = 16,
+         .vs_ioto_stride_B = 64,
+         .vs_reloc_count = 1,
+         .vs_relocs = {{.delta = offsetof(struct host_seq, scale),
+                        .offset = 10, /* deliberately unaligned mod 4! */
+                        .kind = LIBAGX_DGC_IOTO_RELOC_DIRECT_PUSH,
+                        .short_mask = LIBAGX_DGC_IOTO_RELOC_RAW32}},
+      },
+   };
+
+   const uint64_t descs[4] = {
+      (uintptr_t)&job_descs[0],
+      (uintptr_t)&job_descs[1],
+      (uintptr_t)&job_descs[2],
+      (uintptr_t)&job_descs[3],
+   };
+   const struct libagx_dgc_vdm_wg wgs[4] = {
+      {.job_idx = 0, .seq_base = 0},
+      {.job_idx = 1, .seq_base = 0},
+      {.job_idx = 2, .seq_base = 0},
+      {.job_idx = 3, .seq_base = 0},
+   };
+   run_wgs(descs, wgs, 4);
+
+   /* Verify Job 1 (HAL200 roots + VB + seq_index + 7-dw FS PPP). */
+   for (uint32_t i = 0; i < 5; ++i) {
+      const struct hk_root_descriptor_table *r =
+         (const struct hk_root_descriptor_table *)(roots1 + (size_t)i * root_stride);
+      CHECK(r->root_desc_addr == (uintptr_t)r);
+      uint32_t push_dw[16];
+      memcpy(push_dw, r->push, sizeof(push_dw));
+      for (unsigned j = 0; j < 4; ++j) {
+         CHECK(push_dw[j] == seqs[i].scale[j]);
+         CHECK(push_dw[8 + j] == seqs[i].tint[j]);
+      }
+      CHECK(push_dw[4] == i);
+      CHECK(r->draw.attrib_strides[0] == seqs[i].vb.stride);
+      const uint64_t expected_base =
+         (seqs[i].vb.bufferAddress + 8u) |
+         ((uint64_t)seqs[i].vb.stride << AGX_ABI_VBO_BASE_STRIDE_SHIFT);
+      CHECK(r->draw.attrib_base[0] == expected_base);
+
+      CHECK(decode_ldimm_long_pair(vs1 + (size_t)i * 64u, 8, dest_lo,
+                                   dest_hi) ==
+            (uintptr_t)r + hk_root_descriptor_offset(push));
+      CHECK(decode_ldimm_long_pair(fs1_ioto + (size_t)i * 64u, 16, dest_lo,
+                                   dest_hi) ==
+            (uintptr_t)r + hk_root_descriptor_offset(push) + 32u);
+
+      const uint32_t *ppp = fs1_ppp + (size_t)i * 8u;
+      CHECK(ppp[0] == 0xaaaa0001u && ppp[6] == 0xaaaa0007u);
+      uint64_t fs_va = 0;
+      uint32_t fs_tmpl = 0;
+      CHECK(agx_vdm_state_vertex_pipeline_pair_unpack(AGX_CHIP_G16G, &ppp[4],
+                                                      8u, &fs_va, &fs_tmpl));
+      CHECK(fs_va == (uintptr_t)(fs1_ioto + (size_t)i * 64u));
+      CHECK(fs_tmpl == 0x18u);
+   }
+
+   /* Verify Job 2 (HAL300 6-dw FS PPP + independent own_roots_out). */
+   for (uint32_t i = 0; i < 4; ++i) {
+      const struct hk_root_descriptor_table *r =
+         (const struct hk_root_descriptor_table *)(own_roots2 +
+                                                   (size_t)i * root_stride);
+      CHECK(r->root_desc_addr == (uintptr_t)r);
+      uint32_t push_dw[16];
+      memcpy(push_dw, r->push, sizeof(push_dw));
+      CHECK(push_dw[8] == seqs[i].tint[0] && push_dw[4] == i);
+      CHECK(decode_ldimm_long_pair(fs2_ioto + (size_t)i * 64u, 16, dest_lo,
+                                   dest_hi) ==
+            (uintptr_t)r + hk_root_descriptor_offset(push) + 32u);
+
+      const uint32_t *ppp = fs2_ppp + (size_t)i * 8u;
+      CHECK(ppp[0] == 0xbbbb0001u && ppp[3] == 0xbbbb0004u);
+      uint64_t fs_va = 0;
+      uint32_t fs_tmpl = 0;
+      CHECK(agx_vdm_state_vertex_pipeline_pair_unpack(AGX_CHIP_G17G, &ppp[4],
+                                                      8u, &fs_va, &fs_tmpl));
+      CHECK(fs_va == (uintptr_t)(fs2_ioto + (size_t)i * 64u));
+      CHECK(fs_tmpl == 0x20u);
+
+      struct agx_vdm_decoded_record r0;
+      CHECK(agx_vdm_decode_one(
+         AGX_CHIP_G17G, (const uint8_t *)(sub2 + (size_t)i * rec_dw2),
+         rec_dw2 * 4u, &r0));
+      CHECK(r0.kind == AGX_VDM_RECORD_PPP_STATE_UPDATE);
+      CHECK(r0.data.ppp_state_update.size_words == 6);
+      CHECK(r0.data.ppp_state_update.pointer ==
+            0x0000000300002000ull + (uint64_t)i * 32u);
+   }
+
+   /* Verify Job 3 (AGX3D unaligned RAW32 reloc + seq_offset=17 slice, count=3). */
+   for (uint32_t i = 0; i < 3; ++i) {
+      const uint32_t gseq = 17u + i;
+      uint32_t raw32 = 0;
+      memcpy(&raw32, vs3 + (size_t)i * 64u + 10u, 4);
+      CHECK(raw32 == (uint32_t)(uintptr_t)&seqs[gseq].scale[0]);
+
+      struct agx_vdm_decoded_record r0, r1;
+      const uint8_t *vdm = (const uint8_t *)(sub3 + (size_t)i * rec_dw3);
+      CHECK(agx_vdm_decode_one(AGX_CHIP_G18G, vdm, rec_dw3 * 4u, &r0));
+      CHECK(agx_vdm_decode_one(AGX_CHIP_G18G, vdm + r0.length,
+                               rec_dw3 * 4u - r0.length, &r1));
+      CHECK(r1.kind == AGX_VDM_RECORD_INDEX_LIST_INDIRECT_NONINDEXED);
+      CHECK(r1.data.index_list_indirect_nonindexed.indirect_buffer ==
+            (uintptr_t)&seqs[gseq].draw);
+   }
+   struct agx_vdm_decoded_record link3;
+   CHECK(agx_vdm_decode_one(AGX_CHIP_G18G,
+                            (const uint8_t *)(sub3 + 3u * rec_dw3), 8u,
+                            &link3));
+   CHECK(link3.kind == AGX_VDM_RECORD_STREAM_LINK);
+   CHECK(link3.data.stream_link.target == 0x10000400ull);
+
+   free(vs3);
+   free(sub3);
+   free(fs2_ppp);
+   free(fs2_ioto);
+   free(own_roots2);
+   free(sub2);
+   free(fs1_ppp);
+   free(fs1_ioto);
+   free(vs1);
+   free(roots1);
+   free(sub1);
+   free(vs0);
+   free(sub0);
+   printf("ok   %s\n", test_name);
+}
+
+/* ==========================================================================
+ * Part B & C: Real Vulkan device tests under libasahi_noop_drm_shim
+ * ========================================================================== */
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
+
+static struct hk_device *g_dev;
+static VkDevice g_device;
+static PFN_vkGetDeviceProcAddr g_gdpa;
+
+static PFN_vkVoidFunction
+proc(const char *cmd_name)
+{
+   PFN_vkVoidFunction p = g_gdpa(g_device, cmd_name);
+   if (!p) {
+      fprintf(stderr, "FAIL no %s\n", cmd_name);
+      exit(1);
+   }
+   return p;
+}
+#define PROC(name) ((PFN_vk##name)proc("vk" #name))
+
+static const void *
+cpu_address_cmd(struct hk_cmd_buffer *cmd, uint64_t gpu, uint32_t size)
+{
+   struct hk_uploader *const uploaders[] = {
+      &cmd->uploader.main,
+      &cmd->uploader.root,
+      &cmd->uploader.usc,
+   };
+   for (unsigned u = 0; u < ARRAY_SIZE(uploaders); ++u) {
+      if (!uploaders[u]->bos.next)
+         continue;
+      list_for_each_entry(struct hk_cmd_bo, bo, &uploaders[u]->bos, link) {
+         if (gpu >= bo->addr && gpu + size <= bo->addr + bo->size)
+            return (const uint8_t *)bo->map + (gpu - bo->addr);
+      }
+   }
+   util_dynarray_foreach(&cmd->lazy_twin_bos, struct agx_bo *, it) {
+      struct agx_bo *bo = *it;
+      if (bo && bo->va && gpu >= bo->va->addr &&
+          gpu + size <= bo->va->addr + bo->size) {
+         const uint8_t *map = agx_bo_map(bo);
+         CHECK(map != NULL);
+         return map + (gpu - bo->va->addr);
+      }
+   }
+   CHECK(!"GPU address not found in command buffer upload/lazy-twin BOs");
+   return NULL;
+}
+
+static uint64_t
+cpu_mapped_upload_bytes(struct hk_cmd_buffer *cmd)
+{
+   const struct hk_uploader *uploaders[] = {
+      &cmd->uploader.main,
+      &cmd->uploader.usc,
+      &cmd->uploader.root,
+      &cmd->uploader.streams,
+   };
+   uint64_t total = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(uploaders); ++i) {
+      if (!uploaders[i]->bos.next)
+         continue;
+      list_for_each_entry(struct hk_cmd_bo, bo, &uploaders[i]->bos, link)
+         total += bo->size;
+   }
+   return total;
+}
+
+struct dev_seq {
+   float scale[4];
+   uint32_t index;
+   uint32_t pad[3];
+   float tint[4];
+   VkDrawIndirectCommand draw;
+   VkDrawIndexedIndirectCommand draw_indexed;
+};
+
+static VkPipelineShaderStageCreateInfo
+make_stage(VkShaderStageFlagBits stage, const uint32_t *code, size_t size)
+{
+   const VkShaderModuleCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = size,
+      .pCode = code,
+   };
+   VkShaderModule mod;
+   CHECK(PROC(CreateShaderModule)(g_device, &info, NULL, &mod) == VK_SUCCESS);
+   return (VkPipelineShaderStageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+      .stage = stage,
+      .module = mod,
+      .pName = "main",
+   };
+}
+
+static VkPipeline
+make_gfx_pipeline(VkPipelineLayout pl, const uint32_t *fs_code, size_t fs_size)
+{
+   static const VkVertexInputBindingDescription binds[] = {
+      {1, 16, VK_VERTEX_INPUT_RATE_VERTEX},
+      {4, 16, VK_VERTEX_INPUT_RATE_VERTEX},
+   };
+   static const VkVertexInputAttributeDescription attrs[] = {
+      {0, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+      {2, 4, VK_FORMAT_R16G16_SFLOAT, 8},
+   };
+   const VkPipelineCreateFlags2CreateInfo flags = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO,
+      .flags = VK_PIPELINE_CREATE_2_INDIRECT_BINDABLE_BIT_EXT,
+   };
+   const VkPipelineShaderStageCreateInfo stages[2] = {
+      make_stage(VK_SHADER_STAGE_VERTEX_BIT, vertex_code, sizeof(vertex_code)),
+      make_stage(VK_SHADER_STAGE_FRAGMENT_BIT, fs_code, fs_size),
+   };
+   const VkPipelineVertexInputStateCreateInfo vi = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+      .vertexBindingDescriptionCount = ARRAY_SIZE(binds),
+      .pVertexBindingDescriptions = binds,
+      .vertexAttributeDescriptionCount = ARRAY_SIZE(attrs),
+      .pVertexAttributeDescriptions = attrs,
+   };
+   const VkPipelineInputAssemblyStateCreateInfo ia = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+   };
+   const VkViewport vp_rect = {.width = 64, .height = 64, .maxDepth = 1};
+   const VkRect2D scissor = {.extent = {64, 64}};
+   const VkPipelineViewportStateCreateInfo vp = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1,
+      .pViewports = &vp_rect,
+      .scissorCount = 1,
+      .pScissors = &scissor,
+   };
+   const VkPipelineRasterizationStateCreateInfo rs = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .polygonMode = VK_POLYGON_MODE_FILL,
+      .cullMode = VK_CULL_MODE_NONE,
+      .lineWidth = 1,
+   };
+   const VkPipelineMultisampleStateCreateInfo ms = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   const VkPipelineColorBlendAttachmentState att = {.colorWriteMask = 0xf};
+   const VkPipelineColorBlendStateCreateInfo cb = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = 1,
+      .pAttachments = &att,
+   };
+   static const VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+   const VkPipelineRenderingCreateInfo rend = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .pNext = &flags,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &fmt,
+   };
+   const VkGraphicsPipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &rend,
+      .stageCount = 2,
+      .pStages = stages,
+      .pVertexInputState = &vi,
+      .pInputAssemblyState = &ia,
+      .pViewportState = &vp,
+      .pRasterizationState = &rs,
+      .pMultisampleState = &ms,
+      .pColorBlendState = &cb,
+      .layout = pl,
+   };
+   VkPipeline pipe;
+   CHECK(PROC(CreateGraphicsPipelines)(g_device, VK_NULL_HANDLE, 1, &info, NULL,
+                                       &pipe) == VK_SUCCESS);
+   PROC(DestroyShaderModule)(g_device, stages[0].module, NULL);
+   PROC(DestroyShaderModule)(g_device, stages[1].module, NULL);
+   return pipe;
+}
+
+static void
+simulate_and_verify_patched_desc(struct hk_cmd_buffer *cmd,
+                                 const struct libagx_dgc_vdm_desc *orig,
+                                 uint8_t *buf_map, uint64_t buf_gpu,
+                                 bool indexed, uint32_t expected_count)
+{
+   struct libagx_dgc_vdm_desc sim = *orig;
+   sim.in_buffer = (uintptr_t)(buf_map + (orig->in_buffer - buf_gpu));
+   sim.count_buffer =
+      orig->count_buffer
+         ? (uintptr_t)(buf_map + (orig->count_buffer - buf_gpu))
+         : 0;
+   sim.vdm_template = (uintptr_t)cpu_address_cmd(cmd, orig->vdm_template,
+                                                 orig->vdm_record_dwords * 4u);
+
+   const size_t vdm_words =
+      (size_t)orig->max_count * orig->vdm_record_dwords + 2u;
+   uint32_t *sub_vdm = calloc(vdm_words, sizeof(uint32_t));
+   CHECK(sub_vdm != NULL);
+   sim.sub_vdm = (uintptr_t)sub_vdm;
+
+   struct libagx_dgc_desc dgc_copy = {0};
+   uint8_t *roots_host = NULL;
+   if (orig->dgc_desc) {
+      memcpy(&dgc_copy, cpu_address_cmd(cmd, orig->dgc_desc, sizeof(dgc_copy)),
+             sizeof(dgc_copy));
+      dgc_copy.sequences = (uintptr_t)(buf_map + (dgc_copy.sequences - buf_gpu));
+      dgc_copy.count =
+         dgc_copy.count ? (uintptr_t)(buf_map + (dgc_copy.count - buf_gpu)) : 0;
+      sim.dgc_desc = (uintptr_t)&dgc_copy;
+   }
+   if (orig->roots_out) {
+      sim.base_root = (uintptr_t)cpu_address_cmd(cmd, orig->base_root,
+                                                 orig->base_root_size_B);
+      roots_host =
+         alloc_aligned_zero(64, (size_t)orig->max_count * orig->root_stride_B);
+      sim.roots_out = (uintptr_t)roots_host;
+   }
+
+   uint8_t *vs_host = NULL;
+   if (orig->vs_ioto_out) {
+      sim.vs_ioto_template = (uintptr_t)cpu_address_cmd(
+         cmd, orig->vs_ioto_template, orig->vs_ioto_copy_dwords * 4u);
+      vs_host =
+         alloc_aligned_zero(64, (size_t)orig->max_count * orig->vs_ioto_stride_B);
+      sim.vs_ioto_out = (uintptr_t)vs_host;
+   }
+
+   struct libagx_dgc_fs_desc fs_orig = {0}, fs_sim = {0};
+   uint8_t *fs_ioto_host = NULL;
+   uint8_t *fs_ppp_host = NULL;
+   uint8_t *own_roots_host = NULL;
+   CHECK(orig->fs_desc != 0);
+   memcpy(&fs_orig, cpu_address_cmd(cmd, orig->fs_desc, sizeof(fs_orig)),
+          sizeof(fs_orig));
+   fs_sim = fs_orig;
+   fs_sim.ioto_template = (uintptr_t)cpu_address_cmd(
+      cmd, fs_orig.ioto_template, fs_orig.ioto_copy_dwords * 4u);
+   fs_ioto_host =
+      alloc_aligned_zero(64, (size_t)orig->max_count * fs_orig.ioto_stride_B);
+   fs_ppp_host =
+      alloc_aligned_zero(64, (size_t)orig->max_count * orig->fs_ppp_stride_B);
+   fs_sim.ioto_out = (uintptr_t)fs_ioto_host;
+   sim.fs_ppp_out = (uintptr_t)fs_ppp_host;
+   if (fs_orig.own_roots_out) {
+      fs_sim.own_base_root = (uintptr_t)cpu_address_cmd(
+         cmd, fs_orig.own_base_root, fs_orig.own_root_size_B);
+      own_roots_host = alloc_aligned_zero(
+         64, (size_t)orig->max_count * fs_orig.own_root_stride_B);
+      fs_sim.own_roots_out = (uintptr_t)own_roots_host;
+   }
+   sim.fs_desc = (uintptr_t)&fs_sim;
+
+   const uint64_t descs[1] = {(uintptr_t)&sim};
+   const struct libagx_dgc_vdm_wg wg = {.job_idx = 0, .seq_base = 0};
+   run_wgs(descs, &wg, 1);
+
+   const enum agx_chip chip = g_dev->dev.chip;
+   for (uint32_t i = 0; i < expected_count; ++i) {
+      const uint8_t *seq_vdm =
+         (const uint8_t *)(sub_vdm + (size_t)i * orig->vdm_record_dwords);
+      size_t pos = 0;
+      const size_t seq_B = (size_t)orig->vdm_record_dwords * 4u;
+
+      if (orig->vdm_vs_pipe_word_off != UINT32_MAX) {
+         struct agx_vdm_decoded_record r;
+         CHECK(agx_vdm_decode_one(chip, seq_vdm + pos, seq_B - pos, &r));
+         CHECK(r.kind == AGX_VDM_RECORD_STATE_UPDATE);
+         CHECK(r.data.state_update.pipeline ==
+               (uintptr_t)vs_host + (uint64_t)i * orig->vs_ioto_stride_B);
+         pos += r.length;
+      }
+
+      struct agx_vdm_decoded_record pr;
+      CHECK(agx_vdm_decode_one(chip, seq_vdm + pos, seq_B - pos, &pr));
+      CHECK(pr.kind == AGX_VDM_RECORD_PPP_STATE_UPDATE);
+      CHECK(pr.data.ppp_state_update.pointer ==
+            orig->fs_ppp_compact + (uint64_t)i * orig->fs_ppp_stride_B);
+      CHECK(pr.data.ppp_state_update.size_words == fs_orig.ppp_dwords);
+      pos += pr.length;
+
+      const uint32_t *ppp_w =
+         (const uint32_t *)(fs_ppp_host + (size_t)i * orig->fs_ppp_stride_B);
+      uint64_t fs_pipe_va = 0;
+      uint32_t fs_pipe_tmpl = 0;
+      CHECK(agx_vdm_state_vertex_pipeline_pair_unpack(
+         chip, &ppp_w[4], 8u, &fs_pipe_va, &fs_pipe_tmpl));
+      CHECK(fs_pipe_va ==
+            (uintptr_t)fs_ioto_host + (uint64_t)i * fs_orig.ioto_stride_B);
+      CHECK(fs_pipe_tmpl == fs_orig.ppp_pipe_raw_tmpl);
+
+      struct agx_vdm_decoded_record dr;
+      CHECK(agx_vdm_decode_one(chip, seq_vdm + pos, seq_B - pos, &dr));
+      CHECK(dr.kind == (indexed ? AGX_VDM_RECORD_INDEX_LIST_INDIRECT_INDEXED
+                                : AGX_VDM_RECORD_INDEX_LIST_INDIRECT_NONINDEXED));
+      pos += dr.length;
+      CHECK(pos == seq_B);
+
+      if (own_roots_host) {
+         const struct hk_root_descriptor_table *r =
+            (const struct hk_root_descriptor_table *)(own_roots_host +
+                                                      (size_t)i *
+                                                         fs_orig.own_root_stride_B);
+         CHECK(r->root_desc_addr == (uintptr_t)r);
+      }
+   }
+
+   struct agx_vdm_decoded_record lr;
+   CHECK(agx_vdm_decode_one(
+      chip,
+      (const uint8_t *)(sub_vdm +
+                        (size_t)expected_count * orig->vdm_record_dwords),
+      8u, &lr));
+   CHECK(lr.kind == AGX_VDM_RECORD_STREAM_LINK);
+   CHECK(lr.data.stream_link.target == orig->return_link_compact);
+
+   free(own_roots_host);
+   free(fs_ppp_host);
+   free(fs_ioto_host);
+   free(vs_host);
+   free(roots_host);
+   free(sub_vdm);
+}
+
+static void
+test_device_lazy_twin_and_beamng_scale(void)
+{
+   test_name = "device: setup";
+   PFN_vkGetInstanceProcAddr gipa = vk_icdGetInstanceProcAddr;
+   PFN_vkCreateInstance create_instance =
+      (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance");
+   const VkApplicationInfo app = {
+      .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+      .apiVersion = VK_API_VERSION_1_4,
+   };
+   const VkInstanceCreateInfo inst_info = {
+      .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+      .pApplicationInfo = &app,
+   };
+   VkInstance instance;
+   CHECK(create_instance(&inst_info, NULL, &instance) == VK_SUCCESS);
+#define IPROC(name) ((PFN_vk##name)gipa(instance, "vk" #name))
+   uint32_t pdev_count = 1;
+   VkPhysicalDevice pdev;
+   CHECK(IPROC(EnumeratePhysicalDevices)(instance, &pdev_count, &pdev) >=
+            VK_SUCCESS &&
+         pdev_count == 1);
+
+   const float prio = 1.0f;
+   const VkDeviceQueueCreateInfo qinfo = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+      .queueCount = 1,
+      .pQueuePriorities = &prio,
+   };
+   VkPhysicalDeviceCustomBorderColorFeaturesEXT border_f = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT,
+      .customBorderColors = VK_TRUE,
+      .customBorderColorWithoutFormat = VK_TRUE,
+   };
+   VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT dgc_f = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEVICE_GENERATED_COMMANDS_FEATURES_EXT,
+      .pNext = &border_f,
+      .deviceGeneratedCommands = VK_TRUE,
+   };
+   VkPhysicalDeviceVulkan14Features f14 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
+      .pNext = &dgc_f,
+      .maintenance5 = VK_TRUE,
+   };
+   VkPhysicalDeviceVulkan13Features f13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = &f14,
+      .synchronization2 = VK_TRUE,
+      .dynamicRendering = VK_TRUE,
+   };
+   VkPhysicalDeviceVulkan12Features f12 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .pNext = &f13,
+      .bufferDeviceAddress = VK_TRUE,
+      .descriptorIndexing = VK_TRUE,
+      .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE,
+      .descriptorBindingPartiallyBound = VK_TRUE,
+   };
+   const VkPhysicalDeviceFeatures2 f2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+      .pNext = &f12,
+      .features.multiDrawIndirect = VK_TRUE,
+   };
+   static const char *const exts[] = {
+      VK_EXT_DEVICE_GENERATED_COMMANDS_EXTENSION_NAME,
+      VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME,
+   };
+   const VkDeviceCreateInfo dinfo = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+      .pNext = &f2,
+      .queueCreateInfoCount = 1,
+      .pQueueCreateInfos = &qinfo,
+      .enabledExtensionCount = ARRAY_SIZE(exts),
+      .ppEnabledExtensionNames = exts,
+   };
+   CHECK(IPROC(CreateDevice)(pdev, &dinfo, NULL, &g_device) == VK_SUCCESS);
+   g_gdpa = IPROC(GetDeviceProcAddr);
+   g_dev = hk_device_from_handle(g_device);
+   printf("%s\n", agx_chip_name(g_dev->dev.chip));
+
+   /* Shared buffer (sequences + count + dummy VB/IB). */
+   const VkDeviceSize buf_size = 256u * 1024u;
+   VkBuffer buf;
+   VkDeviceMemory buf_mem;
+   const VkBufferCreateInfo binfo = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = buf_size,
+      .usage = VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+               VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+   };
+   CHECK(PROC(CreateBuffer)(g_device, &binfo, NULL, &buf) == VK_SUCCESS);
+   VkMemoryRequirements breq;
+   PROC(GetBufferMemoryRequirements)(g_device, buf, &breq);
+   const VkMemoryAllocateFlagsInfo bflags = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+      .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+   };
+   const VkMemoryAllocateInfo balloc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .pNext = &bflags,
+      .allocationSize = breq.size,
+      .memoryTypeIndex = ffs(breq.memoryTypeBits) - 1,
+   };
+   CHECK(PROC(AllocateMemory)(g_device, &balloc, NULL, &buf_mem) == VK_SUCCESS);
+   CHECK(PROC(BindBufferMemory)(g_device, buf, buf_mem, 0) == VK_SUCCESS);
+   uint8_t *buf_map = NULL;
+   CHECK(PROC(MapMemory)(g_device, buf_mem, 0, VK_WHOLE_SIZE, 0,
+                         (void **)&buf_map) == VK_SUCCESS);
+   memset(buf_map, 0, buf_size);
+   const VkBufferDeviceAddressInfo bda_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+      .buffer = buf,
+   };
+   const uint64_t buf_gpu = PROC(GetBufferDeviceAddress)(g_device, &bda_info);
+
+   struct dev_seq *seqs = (struct dev_seq *)buf_map;
+   for (unsigned i = 0; i < 128; ++i) {
+      for (unsigned j = 0; j < 4; ++j) {
+         seqs[i].scale[j] = 1.0f + i + 0.1f * j;
+         seqs[i].tint[j] = 0.25f * (j + 1) + i;
+      }
+      seqs[i].draw = (VkDrawIndirectCommand){3, 1, i, 0};
+      seqs[i].draw_indexed = (VkDrawIndexedIndirectCommand){3, 1, 0, i, 0};
+   }
+   const uint32_t count_off = 128u * 1024u;
+   *(uint32_t *)(buf_map + count_off) = 4u;
+
+   /* Color attachment + sampled texture image. */
+   VkImage img;
+   VkDeviceMemory img_mem;
+   VkImageView img_view;
+   const VkImageCreateInfo iinfo = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = {64, 64, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   CHECK(PROC(CreateImage)(g_device, &iinfo, NULL, &img) == VK_SUCCESS);
+   VkMemoryRequirements ireq;
+   PROC(GetImageMemoryRequirements)(g_device, img, &ireq);
+   const VkMemoryAllocateInfo ialloc = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = ireq.size,
+      .memoryTypeIndex = ffs(ireq.memoryTypeBits) - 1,
+   };
+   CHECK(PROC(AllocateMemory)(g_device, &ialloc, NULL, &img_mem) == VK_SUCCESS);
+   CHECK(PROC(BindImageMemory)(g_device, img, img_mem, 0) == VK_SUCCESS);
+   const VkImageViewCreateInfo ivinfo = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = img,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+   };
+   CHECK(PROC(CreateImageView)(g_device, &ivinfo, NULL, &img_view) == VK_SUCCESS);
+
+   /* UPDATE_AFTER_BIND descriptor set (tex0 + samp0) -> real late_desc_lazy_twin FS! */
+   const VkDescriptorSetLayoutBinding dsl_binds[2] = {
+      {0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+      {1, VK_DESCRIPTOR_TYPE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, NULL},
+   };
+   const VkDescriptorBindingFlags bind_flags[2] = {
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+      VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+   };
+   const VkDescriptorSetLayoutBindingFlagsCreateInfo bf_info = {
+      .sType =
+         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+      .bindingCount = 2,
+      .pBindingFlags = bind_flags,
+   };
+   const VkDescriptorSetLayoutCreateInfo dsl_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .pNext = &bf_info,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      .bindingCount = 2,
+      .pBindings = dsl_binds,
+   };
+   VkDescriptorSetLayout dsl;
+   CHECK(PROC(CreateDescriptorSetLayout)(g_device, &dsl_info, NULL, &dsl) ==
+         VK_SUCCESS);
+
+   const VkDescriptorPoolSize dp_sizes[2] = {
+      {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1},
+      {VK_DESCRIPTOR_TYPE_SAMPLER, 1},
+   };
+   const VkDescriptorPoolCreateInfo dp_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+      .maxSets = 1,
+      .poolSizeCount = 2,
+      .pPoolSizes = dp_sizes,
+   };
+   VkDescriptorPool dpool;
+   CHECK(PROC(CreateDescriptorPool)(g_device, &dp_info, NULL, &dpool) ==
+         VK_SUCCESS);
+   VkDescriptorSet dset;
+   const VkDescriptorSetAllocateInfo dsa = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = dpool,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &dsl,
+   };
+   CHECK(PROC(AllocateDescriptorSets)(g_device, &dsa, &dset) == VK_SUCCESS);
+
+   const VkSamplerCreateInfo norm_samp_info = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+   };
+   VkSampler norm_samp;
+   CHECK(PROC(CreateSampler)(g_device, &norm_samp_info, NULL, &norm_samp) ==
+         VK_SUCCESS);
+
+   const VkDescriptorImageInfo tex_di = {
+      .imageView = img_view,
+      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+   };
+   const VkDescriptorImageInfo samp_di = {.sampler = norm_samp};
+   const VkWriteDescriptorSet writes[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = dset,
+         .dstBinding = 0,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .pImageInfo = &tex_di,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+         .dstSet = dset,
+         .dstBinding = 1,
+         .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+         .pImageInfo = &samp_di,
+      },
+   };
+   PROC(UpdateDescriptorSets)(g_device, 2, writes, 0, NULL);
+
+   const VkPushConstantRange pcr = {VK_SHADER_STAGE_ALL_GRAPHICS, 0, 64};
+   const VkPipelineLayoutCreateInfo pl_info = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1,
+      .pSetLayouts = &dsl,
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges = &pcr,
+   };
+   VkPipelineLayout pl;
+   CHECK(PROC(CreatePipelineLayout)(g_device, &pl_info, NULL, &pl) == VK_SUCCESS);
+
+   VkCommandPool cpool;
+   const VkCommandPoolCreateInfo cp_info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+   };
+   CHECK(PROC(CreateCommandPool)(g_device, &cp_info, NULL, &cpool) == VK_SUCCESS);
+
+   /* ---- Part B: HK_LAZY_TWIN_SITE_AGX3_DGC_FS submit-time patching ---- */
+   test_name = "device: HK_LAZY_TWIN_SITE_AGX3_DGC_FS submit-time patching";
+   struct hk_physical_device *hk_pdev = hk_device_physical(g_dev);
+   CHECK(!p_atomic_read(&hk_pdev->border_emulation));
+   VkPipeline lazy_pipe = make_gfx_pipeline(
+      pl, sampled_tint_fragment_code, sizeof(sampled_tint_fragment_code));
+
+   const VkIndirectCommandsPushConstantTokenEXT scale_tok = {
+      .updateRange = {VK_SHADER_STAGE_ALL_GRAPHICS, 0, 16}};
+   const VkIndirectCommandsPushConstantTokenEXT idx_tok = {
+      .updateRange = {VK_SHADER_STAGE_ALL_GRAPHICS, 16, 4}};
+   const VkIndirectCommandsPushConstantTokenEXT tint_tok = {
+      .updateRange = {VK_SHADER_STAGE_ALL_GRAPHICS, 32, 16}};
+
+   /* Layout B1: push + seq_index + tint + indexed draw (shared roots_out != 0). */
+   const VkIndirectCommandsLayoutTokenEXT b1_toks[4] = {
+      {.sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT,
+       .type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT,
+       .offset = offsetof(struct dev_seq, scale),
+       .data.pPushConstant = &scale_tok},
+      {.sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT,
+       .type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_SEQUENCE_INDEX_EXT,
+       .offset = offsetof(struct dev_seq, index),
+       .data.pPushConstant = &idx_tok},
+      {.sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT,
+       .type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_PUSH_CONSTANT_EXT,
+       .offset = offsetof(struct dev_seq, tint),
+       .data.pPushConstant = &tint_tok},
+      {.sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT,
+       .type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_INDEXED_EXT,
+       .offset = offsetof(struct dev_seq, draw_indexed)},
+   };
+   const VkIndirectCommandsLayoutCreateInfoEXT b1_linfo = {
+      .sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT,
+      .shaderStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      .indirectStride = sizeof(struct dev_seq),
+      .pipelineLayout = pl,
+      .tokenCount = ARRAY_SIZE(b1_toks),
+      .pTokens = b1_toks,
+   };
+   VkIndirectCommandsLayoutEXT b1_layout;
+   CHECK(PROC(CreateIndirectCommandsLayoutEXT)(g_device, &b1_linfo, NULL,
+                                               &b1_layout) == VK_SUCCESS);
+
+   /* Layout B2: push + tint + draw (direct-push, roots_out == 0). */
+   const VkIndirectCommandsLayoutTokenEXT b2_toks[3] = {
+      b1_toks[0],
+      b1_toks[2],
+      {.sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_TOKEN_EXT,
+       .type = VK_INDIRECT_COMMANDS_TOKEN_TYPE_DRAW_EXT,
+       .offset = offsetof(struct dev_seq, draw)},
+   };
+   const VkIndirectCommandsLayoutCreateInfoEXT b2_linfo = {
+      .sType = VK_STRUCTURE_TYPE_INDIRECT_COMMANDS_LAYOUT_CREATE_INFO_EXT,
+      .shaderStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      .indirectStride = sizeof(struct dev_seq),
+      .pipelineLayout = pl,
+      .tokenCount = ARRAY_SIZE(b2_toks),
+      .pTokens = b2_toks,
+   };
+   VkIndirectCommandsLayoutEXT b2_layout;
+   CHECK(PROC(CreateIndirectCommandsLayoutEXT)(g_device, &b2_linfo, NULL,
+                                               &b2_layout) == VK_SUCCESS);
+
+   VkCommandBuffer cbs[3];
+   const VkCommandBufferAllocateInfo cb_ai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = cpool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = ARRAY_SIZE(cbs),
+   };
+   CHECK(PROC(AllocateCommandBuffers)(g_device, &cb_ai, cbs) == VK_SUCCESS);
+
+   uint64_t orig_fs_desc_gpu[3] = {0, 0, 0};
+   uint64_t vdm_desc_gpu[3] = {0, 0, 0};
+   uint64_t eager_fs_desc_gpu = 0;
+   for (unsigned c = 0; c < ARRAY_SIZE(cbs); ++c) {
+      const bool simultaneous = (c == 2);
+      const VkCommandBufferBeginInfo bi = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+         .flags = simultaneous ? VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT
+                               : 0,
+      };
+      CHECK(PROC(BeginCommandBuffer)(cbs[c], &bi) == VK_SUCCESS);
+      const VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = img_view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rinfo = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea.extent = {64, 64},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att,
+      };
+      PROC(CmdBeginRendering)(cbs[c], &rinfo);
+      PROC(CmdBindPipeline)(cbs[c], VK_PIPELINE_BIND_POINT_GRAPHICS, lazy_pipe);
+      PROC(CmdBindDescriptorSets)(cbs[c], VK_PIPELINE_BIND_POINT_GRAPHICS, pl,
+                                  0, 1, &dset, 0, NULL);
+      uint32_t zeros[16] = {0};
+      PROC(CmdPushConstants)(cbs[c], pl, VK_SHADER_STAGE_ALL_GRAPHICS, 0, 64,
+                             zeros);
+      const VkBuffer vbs[4] = {buf, buf, buf, buf};
+      const VkDeviceSize vbo[4] = {163840, 167936, 172032, 176128};
+      PROC(CmdBindVertexBuffers)(cbs[c], 1, 4, vbs, vbo);
+      PROC(CmdBindIndexBuffer)(cbs[c], buf, 180224, VK_INDEX_TYPE_UINT16);
+
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cbs[c]);
+      CHECK(cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT]->late_desc_lazy_twin);
+
+      const VkGeneratedCommandsPipelineInfoEXT gp = {
+         .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT,
+         .pipeline = lazy_pipe,
+      };
+      const VkGeneratedCommandsInfoEXT ginfo = {
+         .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
+         .pNext = &gp,
+         .shaderStages = VK_SHADER_STAGE_ALL_GRAPHICS,
+         .indirectCommandsLayout = c == 1 ? b2_layout : b1_layout,
+         .indirectAddress = buf_gpu,
+         .indirectAddressSize = sizeof(struct dev_seq) * 5u,
+         .maxSequenceCount = 5u,
+         .sequenceCountAddress = buf_gpu + count_off,
+      };
+      PROC(CmdExecuteGeneratedCommandsEXT)(cbs[c], false, &ginfo);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+
+      struct hk_cs *pre = cmd->current_cs.pre_gfx;
+      CHECK(pre != NULL);
+      CHECK(pre->dgc_vdm_pending.desc_count == 1);
+      CHECK(pre->dgc_vdm_pending.wg_count == 1);
+      CHECK(pre->dgc_patch_pending.count == 0);
+      CHECK(pre->vdm_truncate_pending.count == 0);
+
+      vdm_desc_gpu[c] = ((const uint64_t *)pre->dgc_vdm_pending.descs.cpu)[0];
+      const struct libagx_dgc_vdm_desc *vdesc =
+         cpu_address_cmd(cmd, vdm_desc_gpu[c], sizeof(*vdesc));
+      CHECK(vdesc->fs_desc != 0);
+      if (c != 1)
+         CHECK(vdesc->roots_out != 0);
+      orig_fs_desc_gpu[c] = vdesc->fs_desc;
+
+      unsigned dgc_fs_sites = 0;
+      util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site, s) {
+         /* Zero dead libagx_dgc_root reservations anywhere in GPU-built DGC! */
+         CHECK(s->generated_root == NULL);
+         if (s->kind == HK_LAZY_TWIN_SITE_AGX3_DGC_FS)
+            dgc_fs_sites++;
+      }
+      CHECK(dgc_fs_sites == 1);
+
+      PROC(CmdEndRendering)(cbs[c]);
+      CHECK(PROC(EndCommandBuffer)(cbs[c]) == VK_SUCCESS);
+
+      if (simultaneous) {
+         /* SIMULTANEOUS_USE_BIT command buffers are eagerly patched at
+          * vkEndCommandBuffer so concurrent submits never mutate them. */
+         CHECK(vdesc->fs_desc != 0 && vdesc->fs_desc != orig_fs_desc_gpu[c]);
+         eager_fs_desc_gpu = vdesc->fs_desc;
+         simulate_and_verify_patched_desc(cmd, vdesc, buf_map, buf_gpu, true,
+                                          4u);
+      } else {
+         /* Before custom-border flip, submit-time patch must be a clean no-op. */
+         CHECK(hk_cmd_buffer_patch_lazy_twin_sites(cmd, false) == VK_SUCCESS);
+         CHECK(vdesc->fs_desc == orig_fs_desc_gpu[c]);
+      }
+   }
+
+   /* Now trigger real custom-border emulation via Vulkan API. */
+   const VkSamplerCustomBorderColorCreateInfoEXT custom_bc = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
+      .customBorderColor.float32 = {1.0f, 0.0f, 0.5f, 1.0f},
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+   };
+   const VkSamplerCreateInfo custom_samp_info = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .pNext = &custom_bc,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+   };
+   VkSampler custom_samp;
+   CHECK(PROC(CreateSampler)(g_device, &custom_samp_info, NULL, &custom_samp) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&hk_pdev->border_emulation));
+
+   /* Update the UPDATE_AFTER_BIND descriptor set with the custom-border
+    * sampler so scoped border tracking triggers submit-time patching. */
+   const VkDescriptorImageInfo custom_samp_di = {.sampler = custom_samp};
+   const VkWriteDescriptorSet custom_write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = dset,
+      .dstBinding = 1,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER,
+      .pImageInfo = &custom_samp_di,
+   };
+   PROC(UpdateDescriptorSets)(g_device, 1, &custom_write, 0, NULL);
+
+   for (unsigned c = 0; c < 2; ++c) {
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cbs[c]);
+      CHECK(hk_cmd_buffer_patch_lazy_twin_sites(cmd, false) == VK_SUCCESS);
+
+      const struct libagx_dgc_vdm_desc *vdesc =
+         cpu_address_cmd(cmd, vdm_desc_gpu[c], sizeof(*vdesc));
+      const uint64_t patched_fs_desc = vdesc->fs_desc;
+      CHECK(patched_fs_desc != 0 && patched_fs_desc != orig_fs_desc_gpu[c]);
+
+      const struct libagx_dgc_fs_desc *fdesc =
+         cpu_address_cmd(cmd, patched_fs_desc, sizeof(*fdesc));
+      if (c == 0)
+         CHECK(fdesc->own_roots_out == 0); /* reused shared roots_out */
+
+      /* Simulate the patched GPU-built DGC job and decode all outputs. */
+      simulate_and_verify_patched_desc(cmd, vdesc, buf_map, buf_gpu, c == 0, 4u);
+
+      /* Repeated submit must be idempotent. */
+      CHECK(hk_cmd_buffer_patch_lazy_twin_sites(cmd, false) == VK_SUCCESS);
+      CHECK(vdesc->fs_desc == patched_fs_desc);
+   }
+
+   /* Simultaneous-use CB already patched at EndCommandBuffer must stay immutable. */
+   {
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cbs[2]);
+      CHECK(hk_cmd_buffer_patch_lazy_twin_sites(cmd, false) == VK_SUCCESS);
+      const struct libagx_dgc_vdm_desc *vdesc =
+         cpu_address_cmd(cmd, vdm_desc_gpu[2], sizeof(*vdesc));
+      CHECK(vdesc->fs_desc == eager_fs_desc_gpu);
+   }
+   printf("ok   %s\n", test_name);
+
+   PROC(FreeCommandBuffers)(g_device, cpool, ARRAY_SIZE(cbs), cbs);
+   PROC(DestroySampler)(g_device, custom_samp, NULL);
+   PROC(DestroyPipeline)(g_device, lazy_pipe, NULL);
+
+   /* ---- Part C: BeamNG-scale 995-call / ~77,610-sequence stress test ---- */
+   test_name = "device: BeamNG-scale 995-call / 77,610-seq recording";
+   VkPipeline plain_pipe =
+      make_gfx_pipeline(pl, plain_fragment_code, sizeof(plain_fragment_code));
+
+   for (unsigned variant = 0; variant < 2; ++variant) {
+      const bool direct_push = (variant == 1);
+      VkCommandBuffer cb;
+      const VkCommandBufferAllocateInfo one_ai = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = cpool,
+         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = 1,
+      };
+      CHECK(PROC(AllocateCommandBuffers)(g_device, &one_ai, &cb) == VK_SUCCESS);
+      const VkCommandBufferBeginInfo bi = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      };
+      CHECK(PROC(BeginCommandBuffer)(cb, &bi) == VK_SUCCESS);
+      const VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = img_view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rinfo = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea.extent = {64, 64},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att,
+      };
+      PROC(CmdBeginRendering)(cb, &rinfo);
+      PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, plain_pipe);
+      uint32_t zeros[16] = {0};
+      PROC(CmdPushConstants)(cb, pl, VK_SHADER_STAGE_ALL_GRAPHICS, 0, 64,
+                             zeros);
+      const VkBuffer vbs[4] = {buf, buf, buf, buf};
+      const VkDeviceSize vbo[4] = {163840, 167936, 172032, 176128};
+      PROC(CmdBindVertexBuffers)(cb, 1, 4, vbs, vbo);
+      PROC(CmdBindIndexBuffer)(cb, buf, 180224, VK_INDEX_TYPE_UINT16);
+
+      const VkGeneratedCommandsPipelineInfoEXT gp = {
+         .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_PIPELINE_INFO_EXT,
+         .pipeline = plain_pipe,
+      };
+      const VkGeneratedCommandsInfoEXT ginfo = {
+         .sType = VK_STRUCTURE_TYPE_GENERATED_COMMANDS_INFO_EXT,
+         .pNext = &gp,
+         .shaderStages = VK_SHADER_STAGE_ALL_GRAPHICS,
+         .indirectCommandsLayout = direct_push ? b2_layout : b1_layout,
+         .indirectAddress = buf_gpu,
+         .indirectAddressSize = sizeof(struct dev_seq) * 78u,
+         .maxSequenceCount = 78u,
+         .sequenceCountAddress = buf_gpu + count_off,
+      };
+
+      const int64_t t0 = os_time_get_nano();
+      for (unsigned call = 0; call < 995u; ++call)
+         PROC(CmdExecuteGeneratedCommandsEXT)(cb, false, &ginfo);
+      const int64_t t1 = os_time_get_nano();
+
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      struct hk_cs *pre = cmd->current_cs.pre_gfx;
+      CHECK(pre != NULL);
+      /* 995 > HK_DGC_VDM_BATCH_DESCS (512): auto-flush (and any ioto-block
+       * render-split retry) keeps pending descriptors bounded cleanly. */
+      CHECK(pre->dgc_vdm_pending.desc_count > 0 &&
+            pre->dgc_vdm_pending.desc_count <= 512u);
+      CHECK(pre->dgc_patch_pending.count == 0);
+      CHECK(pre->vdm_truncate_pending.count == 0);
+
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      CHECK(pre->dgc_vdm_pending.wg_count == 0);
+
+      const uint64_t cpu_bytes = cpu_mapped_upload_bytes(cmd);
+      CHECK(cpu_bytes < 8ull * 1024ull * 1024ull);
+      printf("ok   %s (%s): 995 calls / 77610 seqs in %.2f ms, %" PRIu64
+             " KiB CPU-mapped upload\n",
+             test_name, direct_push ? "direct-push" : "gpu-roots",
+             (double)(t1 - t0) / 1e6, cpu_bytes / 1024u);
+
+      PROC(FreeCommandBuffers)(g_device, cpool, 1, &cb);
+   }
+
+   PROC(DestroyPipeline)(g_device, plain_pipe, NULL);
+   PROC(DestroyIndirectCommandsLayoutEXT)(g_device, b2_layout, NULL);
+   PROC(DestroyIndirectCommandsLayoutEXT)(g_device, b1_layout, NULL);
+   PROC(DestroyCommandPool)(g_device, cpool, NULL);
+   PROC(DestroyPipelineLayout)(g_device, pl, NULL);
+   PROC(DestroySampler)(g_device, norm_samp, NULL);
+   PROC(DestroyDescriptorPool)(g_device, dpool, NULL);
+   PROC(DestroyDescriptorSetLayout)(g_device, dsl, NULL);
+   PROC(DestroyImageView)(g_device, img_view, NULL);
+   PROC(DestroyImage)(g_device, img, NULL);
+   PROC(FreeMemory)(g_device, img_mem, NULL);
+   PROC(DestroyBuffer)(g_device, buf, NULL);
+   PROC(FreeMemory)(g_device, buf_mem, NULL);
+   IPROC(DestroyDevice)(g_device, NULL);
+   IPROC(DestroyInstance)(instance, NULL);
+}
+
+int
+main(void)
+{
+   setvbuf(stdout, NULL, _IOLBF, 0);
+   test_host_counts_and_conditional();
+   test_host_heterogeneous_batch();
+   test_device_lazy_twin_and_beamng_scale();
+   return 0;
+}

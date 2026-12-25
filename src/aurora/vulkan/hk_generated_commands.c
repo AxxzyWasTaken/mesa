@@ -45,6 +45,10 @@
 /* Distinct generated-command descriptors referenced by one batched launch. */
 #define HK_DGC_BATCH_DESCS 512
 
+/* GPU-built AGX3+ graphics DGC VDM batches queued on pre_gfx. */
+#define HK_DGC_VDM_BATCH_DESCS    512u
+#define HK_DGC_VDM_WGS_PER_LAUNCH 4096u
+
 static_assert(HK_DGC_ROOTS_PER_LAUNCH * sizeof(struct libagx_dgc_root) <=
                  HK_CMD_BO_SIZE,
               "the entries of a launch fit in one upload buffer");
@@ -54,6 +58,11 @@ static_assert(HK_DGC_BATCH_DESCS * sizeof(uint64_t) <= HK_CMD_BO_SIZE,
               "the descriptor addresses of a launch fit in one upload buffer");
 static_assert(HK_DGC_BATCH_DESCS <= UINT16_MAX + 1,
               "descriptor indices fit in uint16_t");
+static_assert(HK_DGC_VDM_BATCH_DESCS * sizeof(uint64_t) <= HK_CMD_BO_SIZE,
+              "DGC VDM descriptor addresses fit in one upload buffer");
+static_assert(HK_DGC_VDM_WGS_PER_LAUNCH * sizeof(struct libagx_dgc_vdm_wg) <=
+                 HK_CMD_BO_SIZE,
+              "DGC VDM workgroup table fits in one upload buffer");
 static_assert(HK_MAX_PUSH_SIZE == LIBAGX_DGC_PUSH_DWORDS * 4,
               "every push constant can be a token");
 static_assert(AGX_MAX_ATTRIBS <= LIBAGX_DGC_MAX_ATTRIBS,
@@ -180,48 +189,80 @@ hk_flush_dgc_patch_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    const uint32_t count = cs->dgc_patch_pending.count;
    const uint32_t desc_count = cs->dgc_patch_pending.desc_count;
-   if (!count) {
+   const uint32_t vdm_wg_count = cs->dgc_vdm_pending.wg_count;
+   const uint32_t vdm_desc_count = cs->dgc_vdm_pending.desc_count;
+
+   uint64_t roots_gpu = 0;
+   uint64_t desc_indices_gpu = 0;
+   uint64_t descs_gpu = 0;
+   if (count) {
+      roots_gpu = cs->dgc_patch_pending.roots.gpu;
+      desc_indices_gpu = cs->dgc_patch_pending.desc_indices.gpu;
+      descs_gpu = cs->dgc_patch_pending.descs.gpu;
+
+      /* Advance slab pointers while preserving 16-byte alignment for roots and
+       * 4-byte alignment for desc_indices. */
+      const uint32_t advance =
+         MIN2(cs->dgc_patch_pending.capacity, ALIGN_POT(count, 2));
+      cs->dgc_patch_pending.roots.cpu =
+         (struct libagx_dgc_root *)cs->dgc_patch_pending.roots.cpu + advance;
+      cs->dgc_patch_pending.roots.gpu +=
+         (uint64_t)advance * sizeof(struct libagx_dgc_root);
+      cs->dgc_patch_pending.desc_indices.cpu =
+         (uint16_t *)cs->dgc_patch_pending.desc_indices.cpu + advance;
+      cs->dgc_patch_pending.desc_indices.gpu +=
+         (uint64_t)advance * sizeof(uint16_t);
+      cs->dgc_patch_pending.capacity -= advance;
+      cs->dgc_patch_pending.count = 0;
+
+      cs->dgc_patch_pending.descs.cpu =
+         (uint64_t *)cs->dgc_patch_pending.descs.cpu + desc_count;
+      cs->dgc_patch_pending.descs.gpu +=
+         (uint64_t)desc_count * sizeof(uint64_t);
+      cs->dgc_patch_pending.desc_capacity -= desc_count;
       cs->dgc_patch_pending.desc_count = 0;
+
+      if (cmd->state.generated.active && cmd->state.generated.batch_cs == cs) {
+         cmd->state.generated.batch_cs = NULL;
+         cmd->state.generated.roots = NULL;
+         cmd->state.generated.root_count = 0;
+         cmd->state.generated.root_capacity = 0;
+      }
+   } else {
+      cs->dgc_patch_pending.desc_count = 0;
+   }
+
+   uint64_t vdm_descs_gpu = 0;
+   uint64_t vdm_wgs_gpu = 0;
+   if (vdm_wg_count) {
+      vdm_descs_gpu = cs->dgc_vdm_pending.descs.gpu;
+      vdm_wgs_gpu = cs->dgc_vdm_pending.wgs.gpu;
+
+      cs->dgc_vdm_pending.descs.cpu =
+         (uint64_t *)cs->dgc_vdm_pending.descs.cpu + vdm_desc_count;
+      cs->dgc_vdm_pending.descs.gpu +=
+         (uint64_t)vdm_desc_count * sizeof(uint64_t);
+      cs->dgc_vdm_pending.desc_capacity -= vdm_desc_count;
+      cs->dgc_vdm_pending.desc_count = 0;
+
+      cs->dgc_vdm_pending.wgs.cpu =
+         (struct libagx_dgc_vdm_wg *)cs->dgc_vdm_pending.wgs.cpu + vdm_wg_count;
+      cs->dgc_vdm_pending.wgs.gpu +=
+         (uint64_t)vdm_wg_count * sizeof(struct libagx_dgc_vdm_wg);
+      cs->dgc_vdm_pending.wg_capacity -= vdm_wg_count;
+      cs->dgc_vdm_pending.wg_count = 0;
+   } else {
+      cs->dgc_vdm_pending.desc_count = 0;
+   }
+
+   if (!count && !vdm_wg_count)
       return;
-   }
-
-   const uint64_t roots_gpu = cs->dgc_patch_pending.roots.gpu;
-   const uint64_t desc_indices_gpu = cs->dgc_patch_pending.desc_indices.gpu;
-   const uint64_t descs_gpu = cs->dgc_patch_pending.descs.gpu;
-
-   /* Advance slab pointers while preserving 16-byte alignment for roots and
-    * 4-byte alignment for desc_indices. */
-   const uint32_t advance =
-      MIN2(cs->dgc_patch_pending.capacity, ALIGN_POT(count, 2));
-   cs->dgc_patch_pending.roots.cpu =
-      (struct libagx_dgc_root *)cs->dgc_patch_pending.roots.cpu + advance;
-   cs->dgc_patch_pending.roots.gpu +=
-      (uint64_t)advance * sizeof(struct libagx_dgc_root);
-   cs->dgc_patch_pending.desc_indices.cpu =
-      (uint16_t *)cs->dgc_patch_pending.desc_indices.cpu + advance;
-   cs->dgc_patch_pending.desc_indices.gpu +=
-      (uint64_t)advance * sizeof(uint16_t);
-   cs->dgc_patch_pending.capacity -= advance;
-   cs->dgc_patch_pending.count = 0;
-
-   cs->dgc_patch_pending.descs.cpu =
-      (uint64_t *)cs->dgc_patch_pending.descs.cpu + desc_count;
-   cs->dgc_patch_pending.descs.gpu += (uint64_t)desc_count * sizeof(uint64_t);
-   cs->dgc_patch_pending.desc_capacity -= desc_count;
-   cs->dgc_patch_pending.desc_count = 0;
-
-   if (cmd->state.generated.active && cmd->state.generated.batch_cs == cs) {
-      cmd->state.generated.batch_cs = NULL;
-      cmd->state.generated.roots = NULL;
-      cmd->state.generated.root_count = 0;
-      cmd->state.generated.root_capacity = 0;
-   }
 
    if (vk_command_buffer_has_error(&cmd->vk))
       return;
 
    if (cmd->current_cs.pre_gfx != cs) {
-      assert(!"DGC patch roots pending outside the pre-graphics slot");
+      assert(!"DGC pre-graphics work pending outside the pre-graphics slot");
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
       return;
    }
@@ -235,14 +276,123 @@ hk_flush_dgc_patch_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    cmd->state.dgc_patch_recording = true;
    cmd->state.dgc_prep_recording = true;
    hk_zclear_internal_begin(cmd);
-   libagx_dgc_patch_roots_batch(cmd, agx_1d(count), barrier, descs_gpu,
-                                desc_indices_gpu, roots_gpu, count);
+   if (count) {
+      libagx_dgc_patch_roots_batch(cmd, agx_1d(count), barrier, descs_gpu,
+                                   desc_indices_gpu, roots_gpu, count);
+   }
+   if (vdm_wg_count && !vk_command_buffer_has_error(&cmd->vk)) {
+      libagx_build_dgc_vdm_batch(
+         cmd, agx_1d(vdm_wg_count * LIBAGX_DGC_VDM_WG_SIZE), barrier,
+         vdm_descs_gpu, vdm_wgs_gpu, vdm_wg_count);
+   }
    hk_zclear_internal_end(cmd);
    cmd->state.dgc_prep_recording = saved_dgc_prep;
    cmd->state.dgc_patch_recording = prev_recording;
    if (overlap && !vk_command_buffer_has_error(&cmd->vk) &&
        cmd->current_cs.pre_gfx)
       cmd->current_cs.pre_gfx->pending_dgc_prep_flush = true;
+}
+
+bool
+hk_queue_dgc_vdm(struct hk_cmd_buffer *cmd, uint64_t desc_gpu,
+                 uint32_t max_count, bool recycled_ioto_block)
+{
+   assert(desc_gpu != 0);
+   const uint32_t total_wgs =
+      DIV_ROUND_UP(max_count + 1u, LIBAGX_DGC_VDM_SEQS_PER_WG);
+   uint32_t wg_done = 0;
+
+   while (wg_done < total_wgs) {
+      struct hk_cs *pre = NULL;
+      for (;;) {
+         const bool prev_recording = cmd->state.dgc_patch_recording;
+         cmd->state.dgc_patch_recording = true;
+         hk_zclear_internal_begin(cmd);
+         pre = hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
+         hk_zclear_internal_end(cmd);
+         cmd->state.dgc_patch_recording = prev_recording;
+         if (!pre)
+            return false;
+
+         const bool descs_full =
+            pre->dgc_vdm_pending.desc_count > 0 &&
+            pre->dgc_vdm_pending.desc_count >=
+               pre->dgc_vdm_pending.desc_capacity &&
+            ((const uint64_t *)pre->dgc_vdm_pending.descs.cpu)
+                  [pre->dgc_vdm_pending.desc_count - 1u] != desc_gpu;
+         const bool wgs_full =
+            pre->dgc_vdm_pending.wg_count > 0 &&
+            pre->dgc_vdm_pending.wg_count >= pre->dgc_vdm_pending.wg_capacity;
+
+         if (!descs_full && !wgs_full)
+            break;
+
+         hk_flush_dgc_patch_pending(cmd, pre);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return false;
+      }
+
+      if (!pre->dgc_vdm_pending.desc_capacity) {
+         struct agx_ptr descs =
+            hk_pool_alloc(cmd, HK_DGC_VDM_BATCH_DESCS * sizeof(uint64_t), 8);
+         if (!descs.cpu)
+            return false;
+         pre->dgc_vdm_pending.descs = descs;
+         pre->dgc_vdm_pending.desc_capacity = HK_DGC_VDM_BATCH_DESCS;
+         pre->dgc_vdm_pending.desc_count = 0;
+      }
+
+      if (!pre->dgc_vdm_pending.wg_capacity) {
+         struct agx_ptr wgs = hk_pool_alloc(
+            cmd, HK_DGC_VDM_WGS_PER_LAUNCH * sizeof(struct libagx_dgc_vdm_wg),
+            8);
+         if (!wgs.cpu)
+            return false;
+         pre->dgc_vdm_pending.wgs = wgs;
+         pre->dgc_vdm_pending.wg_capacity = HK_DGC_VDM_WGS_PER_LAUNCH;
+         pre->dgc_vdm_pending.wg_count = 0;
+      }
+
+      if (recycled_ioto_block && !pre->uses_indirect_ioto_block) {
+         hk_sync_pre_gfx_overwrites_programs(cmd, pre);
+         pre->uses_indirect_ioto_block = true;
+      }
+
+      uint64_t *descs = pre->dgc_vdm_pending.descs.cpu;
+      uint32_t dc = pre->dgc_vdm_pending.desc_count;
+      uint32_t job_idx;
+      if (dc > 0 && descs[dc - 1u] == desc_gpu) {
+         job_idx = dc - 1u;
+      } else {
+         assert(dc < pre->dgc_vdm_pending.desc_capacity);
+         descs[dc] = desc_gpu;
+         job_idx = dc;
+         pre->dgc_vdm_pending.desc_count = dc + 1u;
+      }
+
+      const uint32_t space =
+         pre->dgc_vdm_pending.wg_capacity - pre->dgc_vdm_pending.wg_count;
+      const uint32_t chunk = MIN2(total_wgs - wg_done, space);
+      struct libagx_dgc_vdm_wg *wgs =
+         (struct libagx_dgc_vdm_wg *)pre->dgc_vdm_pending.wgs.cpu +
+         pre->dgc_vdm_pending.wg_count;
+      for (uint32_t k = 0; k < chunk; ++k) {
+         wgs[k] = (struct libagx_dgc_vdm_wg){
+            .job_idx = job_idx,
+            .seq_base = (wg_done + k) * LIBAGX_DGC_VDM_SEQS_PER_WG,
+         };
+      }
+      pre->dgc_vdm_pending.wg_count += chunk;
+      wg_done += chunk;
+
+      if (wg_done < total_wgs) {
+         hk_flush_dgc_patch_pending(cmd, pre);
+         if (vk_command_buffer_has_error(&cmd->vk))
+            return false;
+      }
+   }
+
+   return true;
 }
 
 struct libagx_dgc_root *
@@ -424,16 +574,7 @@ hk_generated_reserve_roots(struct hk_cmd_buffer *cmd, uint32_t views,
    return true;
 }
 
-/* The state that tokens replace. */
-struct hk_generated_saved_state {
-   struct hk_index_buffer_state index;
-   uint32_t restart_index;
-   struct hk_addr_range vb[AGX_MAX_VBUFS];
-   uint64_t fs_root;
-   bool full_dirty;
-};
-
-static void
+void
 hk_generated_begin_gfx_tokens(struct hk_cmd_buffer *cmd,
                               const struct vk_indirect_command_layout *layout,
                               uint64_t push_dwords,
@@ -464,6 +605,7 @@ hk_generated_begin_gfx_tokens(struct hk_cmd_buffer *cmd,
          hk_cmd_bind_vertex_buffer(cmd, b, (struct hk_addr_range){0});
       }
 
+      hk_gfx_invalidate_fs_root(gfx);
       hk_cmd_buffer_dirty_all(cmd);
       return;
    }
@@ -496,10 +638,11 @@ hk_generated_begin_gfx_tokens(struct hk_cmd_buffer *cmd,
    }
 }
 
-static void
+void
 hk_generated_end_gfx_tokens(struct hk_cmd_buffer *cmd,
                             const struct vk_indirect_command_layout *layout,
-                            const struct hk_generated_saved_state *saved)
+                            const struct hk_generated_saved_state *saved,
+                            bool keep_uploaded_root)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
 
@@ -522,10 +665,13 @@ hk_generated_end_gfx_tokens(struct hk_cmd_buffer *cmd,
       return;
    }
 
-   /* No later draw may take a GPU-patched root table for the CPU state or a
-    * fragment shader linked with generated_push=true. */
-   gfx->descriptors.uploaded_root = (struct agx_ptr){0};
-   gfx->descriptors.uploaded_root_size = 0;
+   /* On the CPU-expanded path, no later draw may take a GPU-patched root table
+    * for the CPU state. GPU-built AGX3+ DGC leaves the base root immutable. */
+   if (!keep_uploaded_root) {
+      gfx->descriptors.uploaded_root = (struct agx_ptr){0};
+      gfx->descriptors.uploaded_root_size = 0;
+      hk_root_mark_dirty(&gfx->descriptors);
+   }
    hk_agx3_direct_draw_fast_drop(gfx);
    gfx->direct_draw_fast.unsupported_linked_vs = NULL;
 
@@ -538,7 +684,6 @@ hk_generated_end_gfx_tokens(struct hk_cmd_buffer *cmd,
       gfx->fast_link_fs.valid = false;
       gfx->linked_dirty |= BITFIELD_BIT(MESA_SHADER_FRAGMENT);
    }
-   hk_root_mark_dirty(&gfx->descriptors);
 }
 
 static void
@@ -677,7 +822,7 @@ hk_generated_token_sequences(struct hk_cmd_buffer *cmd,
    }
 
    if (graphics) {
-      hk_generated_end_gfx_tokens(cmd, layout, &saved);
+      hk_generated_end_gfx_tokens(cmd, layout, &saved, false);
       if (trunc && trunc->active)
          hk_cmd_dgc_vdm_truncate_end(cmd, trunc, info->sequenceCountAddress,
                                      count, recorded_all);
@@ -736,6 +881,13 @@ hk_CmdExecuteGeneratedCommandsEXT(
           cmd, args, args_size_B, args_stride_B, count,
           info->sequenceCountAddress,
           action.action == HK_GENERATED_DRAW_INDEXED))
+      return;
+
+   if (graphics && !action.only &&
+       (action.action == HK_GENERATED_DRAW ||
+        action.action == HK_GENERATED_DRAW_INDEXED) &&
+       !(layout->dgc_info & BITFIELD_BIT(MESA_VK_DGC_IB)) &&
+       hk_agx3_dgc_gpu_build(cmd, layout, &action, info, count))
       return;
 
    /* Counted graphics generated draws: when eligible, truncate the VDM stream

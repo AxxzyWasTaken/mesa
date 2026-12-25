@@ -784,11 +784,12 @@ hk_lazy_twin_patch_build_root(
 }
 
 bool
-hk_lazy_twin_dma_ranges(const struct hk_root_descriptor_table *root_cpu,
-                        const uint32_t *set_sizes,
-                        const struct hk_shader *s, uint64_t root_ptr,
-                        struct agx3_ioto_uniform_range *ranges,
-                        size_t max_ranges, size_t *count_io)
+hk_lazy_twin_dma_ranges_ex(const struct hk_root_descriptor_table *root_cpu,
+                           const uint32_t *set_sizes,
+                           const struct hk_shader *s, uint64_t root_ptr,
+                           struct agx3_ioto_uniform_range *ranges,
+                           size_t max_ranges, size_t *count_io,
+                           uint8_t *sources)
 {
    const unsigned root_uniform = s->info.agx3_root_uniform;
    for (unsigned i = 0; i < s->b.info.agx3_uniform_dma_count; ++i) {
@@ -822,6 +823,11 @@ hk_lazy_twin_dma_ranges(const struct hk_root_descriptor_table *root_cpu,
             const uint64_t address = buffer.base_addr + span->offset_B;
             if (address & 3)
                return false;
+            if (sources) {
+               sources[*count_io] = buffer_halfs == span->halfs
+                                       ? HK_G17P_RANGE_SOURCE_BUFFER
+                                       : HK_G17P_RANGE_SOURCE_BUFFER_PREFIX;
+            }
             ranges[(*count_io)++] = (struct agx3_ioto_uniform_range){
                .start_halfs = span->dest,
                .size_halfs = buffer_halfs,
@@ -831,6 +837,11 @@ hk_lazy_twin_dma_ranges(const struct hk_root_descriptor_table *root_cpu,
          if (buffer_halfs < span->halfs) {
             if (*count_io >= max_ranges)
                return false;
+            if (sources) {
+               sources[*count_io] = buffer_halfs
+                                       ? HK_G17P_RANGE_SOURCE_CONSTANT
+                                       : HK_G17P_RANGE_SOURCE_BUFFER_ZERO;
+            }
             ranges[(*count_io)++] = (struct agx3_ioto_uniform_range){
                .start_halfs = span->dest + buffer_halfs,
                .size_halfs = span->halfs - buffer_halfs,
@@ -848,6 +859,8 @@ hk_lazy_twin_dma_ranges(const struct hk_root_descriptor_table *root_cpu,
             span, root_cpu->sets[set], set_sizes[set], root_cpu->push);
          if (address & 3)
             return false;
+         if (sources)
+            sources[*count_io] = HK_G17P_RANGE_SOURCE_INDEXED;
          ranges[(*count_io)++] = (struct agx3_ioto_uniform_range){
             .start_halfs = span->dest,
             .size_halfs = span->halfs,
@@ -873,6 +886,19 @@ hk_lazy_twin_dma_ranges(const struct hk_root_descriptor_table *root_cpu,
          base ? base + span->offset_B : AGX_ZERO_PAGE_ADDRESS;
       if (address & 3)
          return false;
+      if (sources) {
+         if (set < 0) {
+            const size_t push_lo = hk_root_descriptor_offset(push);
+            const size_t push_hi = push_lo + HK_MAX_PUSH_SIZE;
+            const bool in_push =
+               span->offset_B >= push_lo && span->offset_B <= push_hi &&
+               2u * span->halfs <= push_hi - span->offset_B;
+            sources[*count_io] = in_push ? HK_G17P_RANGE_SOURCE_PUSH
+                                         : HK_G17P_RANGE_SOURCE_ROOT;
+         } else {
+            sources[*count_io] = HK_G17P_RANGE_SOURCE_SET;
+         }
+      }
       ranges[(*count_io)++] = (struct agx3_ioto_uniform_range){
          .start_halfs = span->dest,
          .size_halfs = span->halfs,
@@ -880,6 +906,17 @@ hk_lazy_twin_dma_ranges(const struct hk_root_descriptor_table *root_cpu,
       };
    }
    return true;
+}
+
+bool
+hk_lazy_twin_dma_ranges(const struct hk_root_descriptor_table *root_cpu,
+                        const uint32_t *set_sizes,
+                        const struct hk_shader *s, uint64_t root_ptr,
+                        struct agx3_ioto_uniform_range *ranges,
+                        size_t max_ranges, size_t *count_io)
+{
+   return hk_lazy_twin_dma_ranges_ex(root_cpu, set_sizes, s, root_ptr, ranges,
+                                     max_ranges, count_io, NULL);
 }
 
 void
@@ -1029,7 +1066,8 @@ hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
       return 0;
    }
    *dst = *site;
-   if (unlikely(cmd->state.generated.active) && !cmd->in_meta) {
+   if (unlikely(cmd->state.generated.active) && !cmd->state.generated.gpu_build &&
+       !cmd->in_meta) {
       dst->generated_root = hk_cmd_reserve_generated_root(cmd);
       if (!dst->generated_root) {
          (void)util_dynarray_pop(&cmd->lazy_twin_sites,
@@ -1283,11 +1321,17 @@ hk_atomic_store_patch_span(uint8_t *dst, const uint8_t *src, size_t size,
                            bool cached)
 {
    assert(((uintptr_t)dst & 3u) == 0 && (size & 3u) == 0);
-   uint32_t *w = (uint32_t *)dst;
-   for (size_t off = 0; off < size; off += 4) {
-      uint32_t val;
-      memcpy(&val, src + off, sizeof(val));
-      __atomic_store_n(w + (off / 4), val, __ATOMIC_RELAXED);
+   if (size == 8 && ((uintptr_t)dst & 7u) == 0) {
+      uint64_t val64;
+      memcpy(&val64, src, sizeof(val64));
+      __atomic_store_n((uint64_t *)dst, val64, __ATOMIC_RELAXED);
+   } else {
+      uint32_t *w = (uint32_t *)dst;
+      for (size_t off = 0; off < size; off += 4) {
+         uint32_t val;
+         memcpy(&val, src + off, sizeof(val));
+         __atomic_store_n(w + (off / 4), val, __ATOMIC_RELAXED);
+      }
    }
    if (cached)
       util_flush_inval_range_no_fence(dst, size);
@@ -12008,6 +12052,860 @@ hk_agx3d_indirect_ioto_prepare(
    *ioto_copy_dwords = copy_B / 4u;
    *ioto_stride_B = ALIGN_POT(ce->len, AGX_IOTO_PROGRAM_ALIGNMENT);
    *reloc_count = nrelocs;
+   return true;
+}
+
+struct hk_agx3_dgc_range_plan {
+   struct agx3_ioto_uniform_range first[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   struct agx3_ioto_uniform_range last[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t kind[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint32_t base_delta[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint64_t dyn_mask;
+   size_t count;
+   bool has_dynamic;
+   bool needs_roots;
+};
+
+static bool
+hk_agx3_dgc_classify_ranges(
+   const struct hk_shader *s, const struct hk_linked_shader *linked,
+   const struct agx3_ioto_uniform_range *ranges, const uint8_t *sources,
+   size_t range_count, const struct hk_agx3_dgc_ioto_stage_in *in,
+   struct hk_agx3_dgc_range_plan *plan)
+{
+   memset(plan, 0, sizeof(*plan));
+   if (!in->max_count || range_count > HK_AGX3_G17P_GRAPHICS_MAX_RANGES)
+      return false;
+   if (linked->g16_host.n_out && in->push_dwords)
+      return false;
+
+   /* Reject any AGX3_UNIFORM_DMA_INDEXED span whose index comes from a push
+    * constant modified by a DGC token (its target descriptor address varies
+    * unpredictably with the runtime push value). */
+   const uint64_t push_off = hk_root_descriptor_offset(push);
+   const uint64_t push_end = push_off + HK_MAX_PUSH_SIZE;
+   for (unsigned i = 0; i < s->b.info.agx3_uniform_dma_count; ++i) {
+      const struct agx3_uniform_dma_span *span = &s->b.info.agx3_uniform_dma[i];
+      if (span->source != AGX3_UNIFORM_DMA_INDEXED)
+         continue;
+      if (span->descriptor_B < push_off || span->descriptor_B + 4u > push_end ||
+          (span->descriptor_B & 3u) != 0)
+         return false;
+      const uint32_t push_dw = (uint32_t)((span->descriptor_B - push_off) >> 2);
+      if (in->push_dwords & BITFIELD64_BIT(push_dw))
+         return false;
+   }
+
+   /* Map each push-constant dword to its latest DGC source dword (or -1). */
+   int32_t dst_to_src[LIBAGX_DGC_PUSH_DWORDS];
+   for (unsigned d = 0; d < LIBAGX_DGC_PUSH_DWORDS; ++d)
+      dst_to_src[d] = -1;
+   if (in->dgc_desc) {
+      for (uint32_t i = 0; i < in->dgc_desc->push_count; ++i) {
+         const uint16_t dst_dw = in->dgc_desc->push[i].dst_dw;
+         const uint16_t src_dw = in->dgc_desc->push[i].src_dw;
+         if (dst_dw < LIBAGX_DGC_PUSH_DWORDS)
+            dst_to_src[dst_dw] =
+               src_dw == LIBAGX_DGC_SEQUENCE_INDEX ? -2 : (int32_t)src_dw;
+      }
+   }
+
+   memcpy(plan->first, ranges, range_count * sizeof(ranges[0]));
+   memcpy(plan->last, ranges, range_count * sizeof(ranges[0]));
+   plan->count = range_count;
+
+   const uint64_t last_idx = in->max_count - 1u;
+   const uint64_t seq0_va =
+      in->in_buffer + (uint64_t)in->seq_offset * in->in_stride_B;
+   const bool root_ptr_sees_push =
+      in->push_dwords != 0 &&
+      (linked->g17p_unrecorded_reads ||
+       (s->info.agx3_root_reads & HK_ROOT_READS_ADDRESS) ||
+       ((s->info.agx3_root_reads & HK_ROOT_READS_PUSH) &&
+        (!s->info.agx3_push_read_dwords ||
+         (s->info.agx3_push_read_dwords & in->push_dwords))));
+
+   for (size_t r = 0; r < range_count; ++r) {
+      const uint8_t src = sources[r];
+      switch (src) {
+      case HK_G17P_RANGE_SOURCE_PREAMBLE_OUT:
+         return false;
+
+      case HK_G17P_RANGE_SOURCE_DRAW_PARAMS: {
+         const uint64_t a0 = seq0_va + in->action_offset_B + in->param_offset_B;
+         const uint64_t a1 = a0 + last_idx * in->in_stride_B;
+         if (a1 < a0)
+            return false;
+         plan->first[r].address = a0;
+         plan->last[r].address = a1;
+         plan->kind[r] = LIBAGX_DGC_IOTO_RELOC_DRAW_PARAMS;
+         plan->base_delta[r] = 0u;
+         plan->dyn_mask |= BITFIELD64_BIT(r);
+         plan->has_dynamic = true;
+         break;
+      }
+
+      case HK_G17P_RANGE_SOURCE_PUSH: {
+         if (ranges[r].address < in->base_root)
+            return false;
+         const uint64_t off = ranges[r].address - in->base_root;
+         const uint64_t len_B = 2u * (uint64_t)ranges[r].size_halfs;
+         if (off < push_off || off > push_end || len_B > push_end - off ||
+             ((off - push_off) & 3u) != 0 || (len_B & 3u) != 0)
+            return false;
+
+         const uint32_t first_dw = (uint32_t)((off - push_off) >> 2);
+         const uint32_t ndw = (uint32_t)(len_B >> 2);
+         if (first_dw + ndw > LIBAGX_DGC_PUSH_DWORDS)
+            return false;
+
+         uint64_t span_mask = 0;
+         for (uint32_t d = 0; d < ndw; ++d)
+            span_mask |= BITFIELD64_BIT(first_dw + d);
+         if ((span_mask & in->push_dwords) == 0)
+            break; /* Static push constants unaffected by DGC tokens. */
+
+         plan->has_dynamic = true;
+         plan->dyn_mask |= BITFIELD64_BIT(r);
+
+         bool direct_ok = !in->has_vb &&
+                          in->dgc_desc != NULL && ndw > 0 &&
+                          dst_to_src[first_dw] >= 0;
+         const int32_t base_src_dw = direct_ok ? dst_to_src[first_dw] : -1;
+         for (uint32_t d = 0; direct_ok && d < ndw; ++d) {
+            if (dst_to_src[first_dw + d] != base_src_dw + (int32_t)d)
+               direct_ok = false;
+         }
+
+         if (direct_ok && !in->roots_out) {
+            const uint32_t src_off_B = (uint32_t)base_src_dw * 4u;
+            const uint64_t a0 = seq0_va + src_off_B;
+            const uint64_t a1 = a0 + last_idx * in->in_stride_B;
+            if (a1 < a0)
+               return false;
+            plan->first[r].address = a0;
+            plan->last[r].address = a1;
+            plan->kind[r] = LIBAGX_DGC_IOTO_RELOC_DIRECT_PUSH;
+            plan->base_delta[r] = src_off_B;
+         } else {
+            if (!direct_ok)
+               plan->needs_roots = true;
+            if (in->roots_out) {
+               if (off + len_B > in->base_root_size_B)
+                  return false;
+               const uint64_t a0 = in->roots_out + off;
+               const uint64_t a1 = a0 + last_idx * in->root_stride_B;
+               if (a1 < a0)
+                  return false;
+               plan->first[r].address = a0;
+               plan->last[r].address = a1;
+               plan->kind[r] = LIBAGX_DGC_IOTO_RELOC_SEQ_ROOT;
+               plan->base_delta[r] = (uint32_t)off;
+            }
+         }
+         break;
+      }
+
+      case HK_G17P_RANGE_SOURCE_ROOT: {
+         if (ranges[r].address < in->base_root)
+            return false;
+         const uint64_t off = ranges[r].address - in->base_root;
+         const uint64_t len_B = 2u * (uint64_t)ranges[r].size_halfs;
+         const uint64_t end = off + len_B;
+         if (end > in->base_root_size_B)
+            return false;
+
+         const bool reads_root_ptr =
+            off == 0 &&
+            (!s->b.info.agx3_root_uniform_usage_valid ||
+             s->b.info.agx3_main_uses_root_uniform ||
+             (s->b.info.has_preamble &&
+              s->b.info.agx3_preamble_uses_root_uniform) ||
+             linked->g17p_prolog_uses_root || linked->g17p_unrecorded_reads);
+         const bool overlaps_push =
+            in->push_dwords != 0 && off < push_end && end > push_off;
+         const bool root_affected =
+            in->has_vb || overlaps_push ||
+            (reads_root_ptr && root_ptr_sees_push);
+         if (!root_affected)
+            break;
+
+         plan->has_dynamic = true;
+         plan->needs_roots = true;
+         plan->dyn_mask |= BITFIELD64_BIT(r);
+         if (in->roots_out) {
+            const uint64_t a0 = in->roots_out + off;
+            const uint64_t a1 = a0 + last_idx * in->root_stride_B;
+            if (a1 < a0)
+               return false;
+            plan->first[r].address = a0;
+            plan->last[r].address = a1;
+            plan->kind[r] = LIBAGX_DGC_IOTO_RELOC_SEQ_ROOT;
+            plan->base_delta[r] = (uint32_t)off;
+         }
+         break;
+      }
+
+      case HK_G17P_RANGE_SOURCE_ATTRIB_BASE:
+      case HK_G17P_RANGE_SOURCE_ATTRIB_CLAMP: {
+         if (!in->has_vb)
+            break;
+         if (ranges[r].address < in->base_root)
+            return false;
+         const uint64_t off = ranges[r].address - in->base_root;
+         const uint64_t len_B = 2u * (uint64_t)ranges[r].size_halfs;
+         if (off + len_B > in->base_root_size_B)
+            return false;
+
+         plan->has_dynamic = true;
+         plan->needs_roots = true;
+         plan->dyn_mask |= BITFIELD64_BIT(r);
+         if (in->roots_out) {
+            const uint64_t a0 = in->roots_out + off;
+            const uint64_t a1 = a0 + last_idx * in->root_stride_B;
+            if (a1 < a0)
+               return false;
+            plan->first[r].address = a0;
+            plan->last[r].address = a1;
+            plan->kind[r] = LIBAGX_DGC_IOTO_RELOC_SEQ_ROOT;
+            plan->base_delta[r] = (uint32_t)off;
+         }
+         break;
+      }
+
+      default:
+         break;
+      }
+   }
+
+   return true;
+}
+
+static bool
+hk_agx3_dgc_loader_fits(const struct hk_g17p_gfx_loader *l,
+                        const struct hk_agx3_dgc_range_plan *plan)
+{
+   if (!l || l->length == 0 || l->length > AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE)
+      return false;
+
+   if (!hk_g17p_gfx_loader_fits(l, plan->first) ||
+       !hk_g17p_gfx_loader_fits(l, plan->last))
+      return false;
+
+   /* Dynamic ranges must never share a base register with another range (even
+    * when max_count == 1). */
+   if (l->shared && plan->dyn_mask) {
+      const uint8_t *leaders = hk_g17p_gfx_loader_leaders(l);
+      for (size_t i = 0; i < plan->count; ++i) {
+         if (plan->dyn_mask & BITFIELD64_BIT(i)) {
+            if (leaders[i] != i)
+               return false;
+         } else if (plan->dyn_mask & BITFIELD64_BIT(leaders[i])) {
+            return false;
+         }
+      }
+   }
+
+   const struct hk_g17p_patch_reloc *relocs = hk_g17p_gfx_loader_relocs(l);
+   unsigned varying = 0;
+   for (unsigned r = 0; r < l->reloc_count; ++r) {
+      const struct hk_g17p_patch_reloc *rel = &relocs[r];
+      if (!(plan->dyn_mask & BITFIELD64_BIT(rel->range)))
+         continue;
+
+      if ((rel->offset & 1u) != 0)
+         return false;
+
+      const uint64_t base_first = plan->first[rel->range].address + rel->delta;
+      const uint64_t base_last = plan->last[rel->range].address + rel->delta;
+      if (base_last < base_first)
+         return false;
+
+      if ((rel->short_mask & 1u) && (base_first >> 32) != (base_last >> 32))
+         return false;
+
+      if (plan->base_delta[rel->range] > UINT32_MAX - rel->delta)
+         return false;
+
+      if (++varying > LIBAGX_DGC_IOTO_MAX_RELOCS)
+         return false;
+   }
+
+   return true;
+}
+
+static bool
+hk_agx3_dgc_build_ioto_template(
+   struct hk_device *dev, struct hk_cmd_buffer *cmd,
+   struct hk_lazy_twin_patch_alloc *alloc, struct hk_shader *s,
+   struct hk_linked_shader *linked,
+   const struct hk_agx3_g17p_graphics_program_desc *desc_in,
+   const struct hk_agx3_dgc_range_plan *plan,
+   struct hk_agx3_dgc_ioto_stage_out *out)
+{
+   struct hk_agx3_g17p_graphics_program_desc desc = *desc_in;
+   desc.uniform_ranges = plan->first;
+   desc.uniform_range_count = plan->count;
+
+   if (agx_chip_is_agx3d(dev->dev.chip)) {
+      if (plan->count > AGX3D_IOTO_PATCH_MAX_RANGES || desc.cprog_inputs ||
+          desc.constant_program.code_size != 0 || desc.scratch_size != 0 ||
+          !agx_va_in_usc_window(&dev->dev, desc.shader_va))
+         return false;
+
+      uint64_t first_addrs[AGX3D_IOTO_PATCH_MAX_RANGES];
+      uint64_t last_addrs[AGX3D_IOTO_PATCH_MAX_RANGES];
+      uint16_t range_sizes[AGX3D_IOTO_PATCH_MAX_RANGES];
+      for (size_t r = 0; r < plan->count; ++r) {
+         const uint64_t a0 = plan->first[r].address;
+         const uint64_t a1 = plan->last[r].address;
+         if (a1 < a0 || (a0 >> 32) != (a1 >> 32))
+            return false;
+         first_addrs[r] = a0;
+         last_addrs[r] = a1;
+         range_sizes[r] = plan->first[r].size_halfs;
+      }
+
+      if (!agx3d_ioto_ranges_patch_eligible(first_addrs, range_sizes,
+                                            plan->count) ||
+          !agx3d_ioto_ranges_patch_eligible(last_addrs, range_sizes,
+                                            plan->count))
+         return false;
+
+      size_t capacity = 0;
+      if (!hk_agx3_g17g_graphics_program_bound(AGX_CHIP_G17G, plan->first,
+                                               plan->count, &capacity))
+         return false;
+      desc.program_va =
+         desc.shader_va & ~(uint64_t)(AGX_IOTO_PROGRAM_ALIGNMENT - 1);
+      const size_t reserve_capacity = 2 * capacity;
+
+      struct g18_gfx_cache *cache = hk_g18_gfx_cache_get(sizeof(*cache));
+      if (!cache)
+         return false;
+
+      const uint8_t gkey_flags = hk_g18_gfx_key_flags(&desc);
+      int slot = hk_g18_gfx_cache_find(
+         cache, &desc, plan->first, first_addrs, range_sizes, plan->count,
+         gkey_flags, MIN2(reserve_capacity, sizeof(cache->bytes[0])));
+      if (slot >= 0 && !cache->entries[slot].patch.reloc_mode)
+         slot = -1;
+
+      if (slot < 0) {
+         struct agx3_g17p_graphics_program_template *g18_tmpl =
+            malloc(sizeof(*g18_tmpl));
+         if (!g18_tmpl)
+            return false;
+         struct hk_agx3_g17p_graphics_program_desc tmpl_desc = desc;
+         tmpl_desc.patchable = true;
+         const bool generated =
+            hk_agx3_g18g_graphics_program_template_generate(&tmpl_desc,
+                                                            g18_tmpl);
+         if (!generated || g18_tmpl->program.length > capacity ||
+             g18_tmpl->relocation_count > AGX3D_IOTO_PATCH_MAX_SITES) {
+            free(g18_tmpl);
+            return false;
+         }
+
+         unsigned reloc_offsets[AGX3D_IOTO_PATCH_MAX_SITES];
+         for (unsigned k = 0; k < g18_tmpl->relocation_count; ++k)
+            reloc_offsets[k] = (unsigned)g18_tmpl->relocations[k].offset;
+
+         struct util_dynarray code;
+         util_dynarray_init(&code, NULL);
+         memcpy(util_dynarray_grow_bytes(&code, 1, g18_tmpl->program.length),
+                g18_tmpl->program.bytes, g18_tmpl->program.length);
+         const struct agx3_transcode_ioto ioto = {
+            .api_program = true,
+            .shader_gprs = desc.nr_gprs,
+         };
+         const bool transcoded = agx3_transcode_agx3d_ioto_with_offsets(
+            &code, 0, &ioto, reloc_offsets, g18_tmpl->relocation_count, NULL,
+            NULL);
+         struct agx3d_ioto_range_patch patch;
+         const bool ok =
+            transcoded && code.size <= reserve_capacity &&
+            code.size <= sizeof(cache->bytes[0]) &&
+            agx3d_ioto_build_reloc_patch(
+               code.data, code.size, reloc_offsets, g18_tmpl->relocations,
+               g18_tmpl->relocation_count, first_addrs, range_sizes,
+               plan->count, &patch) &&
+            patch.reloc_mode;
+         free(g18_tmpl);
+         if (!ok) {
+            util_dynarray_fini(&code);
+            return false;
+         }
+         slot = (int)hk_g18_gfx_cache_store(
+            cache, &desc, plan->first, first_addrs, range_sizes, plan->count,
+            gkey_flags, code.data, code.size, &patch);
+         util_dynarray_fini(&code);
+      }
+
+      const struct g18_gfx_cache_entry *ce = &cache->entries[slot];
+      if (!agx3d_ioto_ranges_match_patch(&ce->patch, first_addrs, plan->count) ||
+          !agx3d_ioto_ranges_match_patch(&ce->patch, last_addrs, plan->count))
+         return false;
+
+      uint32_t nrelocs = 0;
+      for (unsigned k = 0; k < ce->patch.site_count; ++k) {
+         const struct agx3d_ioto_patch_site *ps = &ce->patch.sites[k];
+         if (ps->range >= plan->count || (uint32_t)ps->lo_off + 4u > ce->len)
+            return false;
+         if (!(plan->dyn_mask & BITFIELD64_BIT(ps->range)))
+            continue;
+         if (plan->base_delta[ps->range] > UINT32_MAX - ps->delta_B ||
+             nrelocs >= LIBAGX_DGC_IOTO_MAX_RELOCS)
+            return false;
+         out->relocs[nrelocs++] = (struct libagx_dgc_ioto_reloc){
+            .delta = plan->base_delta[ps->range] + ps->delta_B,
+            .offset = ps->lo_off,
+            .kind = plan->kind[ps->range],
+            .short_mask = LIBAGX_DGC_IOTO_RELOC_RAW32,
+         };
+      }
+      if (plan->has_dynamic && nrelocs == 0)
+         return false;
+
+      const uint32_t copy_B = ALIGN_POT(ce->len, 16);
+      struct agx_ptr tmpl = alloc
+                               ? hk_lazy_twin_patch_alloc_bytes(alloc, copy_B, 16)
+                               : hk_pool_alloc(cmd, copy_B, 16);
+      if (!tmpl.cpu)
+         return false;
+
+      if (copy_B > ce->len)
+         memset((uint8_t *)tmpl.cpu + ce->len, 0, copy_B - ce->len);
+      memcpy(tmpl.cpu, cache->bytes[slot], ce->len);
+      agx3d_ioto_apply_range_patch((uint8_t *)tmpl.cpu, &ce->patch,
+                                   first_addrs);
+
+      out->ioto_template_gpu = tmpl.gpu;
+      out->ioto_copy_dwords = copy_B / 4u;
+      out->ioto_stride_B = ALIGN_POT(ce->len, AGX_IOTO_PROGRAM_ALIGNMENT);
+      out->reloc_count = nrelocs;
+      out->has_dynamic = plan->has_dynamic;
+      out->needs_roots = plan->needs_roots;
+      return true;
+   }
+
+   /* HAL200 / M5 (non-AGX3D) loader lookup or creation. */
+   const bool has_constant_program = desc.constant_program.code_size != 0;
+   const struct hk_g17p_gfx_loader *l = NULL;
+   unsigned shapes = 0;
+   for (struct hk_g17p_gfx_loader *it = p_atomic_read(&linked->g17p_gfx_loaders);
+        it; it = it->next) {
+      if (!hk_g17p_gfx_loader_matches(it, s, &desc.imageblock, plan->first,
+                                      plan->count, has_constant_program, 0))
+         continue;
+      if (hk_agx3_dgc_loader_fits(it, plan)) {
+         l = it;
+         break;
+      }
+      ++shapes;
+   }
+
+   if (!l) {
+      uint64_t ind_mask =
+         shapes >= HK_G17P_GFX_LOADER_MAX_SHAPES ? ~UINT64_C(0) : plan->dyn_mask;
+      if (!ind_mask)
+         ind_mask = ~UINT64_C(0);
+      struct hk_g17p_gfx_loader *created =
+         hk_g17p_gfx_loader_create(dev, s, &desc, ind_mask);
+      if (!created)
+         return false;
+
+      while (true) {
+         struct hk_g17p_gfx_loader *head =
+            p_atomic_read(&linked->g17p_gfx_loaders);
+         created->next = head;
+         if (p_atomic_cmpxchg_ptr(&linked->g17p_gfx_loaders, head, created) ==
+             head)
+            break;
+      }
+
+      if (!hk_agx3_dgc_loader_fits(created, plan))
+         return false;
+      l = created;
+   }
+
+   const uint32_t copy_B = ALIGN_POT(l->length, 16);
+   struct agx_ptr tmpl = alloc
+                            ? hk_lazy_twin_patch_alloc_bytes(alloc, copy_B, 16)
+                            : hk_pool_alloc(cmd, copy_B, 16);
+   if (!tmpl.cpu)
+      return false;
+
+   if (copy_B > l->length)
+      memset((uint8_t *)tmpl.cpu + l->length, 0, copy_B - l->length);
+   memcpy(tmpl.cpu, hk_g17p_gfx_loader_bytes(l), l->length);
+   hk_g17p_gfx_loader_apply(l, plan->first, tmpl.cpu);
+
+   const struct hk_g17p_patch_reloc *plan_relocs = hk_g17p_gfx_loader_relocs(l);
+   uint32_t nrelocs = 0;
+   for (unsigned r = 0; r < l->reloc_count; ++r) {
+      const struct hk_g17p_patch_reloc *rel = &plan_relocs[r];
+      if (!(plan->dyn_mask & BITFIELD64_BIT(rel->range)))
+         continue;
+      assert(nrelocs < LIBAGX_DGC_IOTO_MAX_RELOCS);
+      out->relocs[nrelocs++] = (struct libagx_dgc_ioto_reloc){
+         .dest_lo = rel->dest[0],
+         .dest_hi = rel->dest[1],
+         .delta = plan->base_delta[rel->range] + rel->delta,
+         .offset = rel->offset,
+         .kind = plan->kind[rel->range],
+         .short_mask = rel->short_mask,
+      };
+   }
+
+   out->ioto_template_gpu = tmpl.gpu;
+   out->ioto_copy_dwords = copy_B / 4u;
+   out->ioto_stride_B = ALIGN_POT(l->length, AGX_IOTO_PROGRAM_ALIGNMENT);
+   out->reloc_count = nrelocs;
+   out->has_dynamic = plan->has_dynamic;
+   out->needs_roots = plan->needs_roots;
+   return true;
+}
+
+bool
+hk_agx3_dgc_stage_probe(struct hk_cmd_buffer *cmd, struct hk_shader *s,
+                        struct hk_linked_shader *linked,
+                        const struct hk_agx3_dgc_ioto_stage_in *in,
+                        bool *has_dynamic_out, bool *needs_roots_out)
+{
+   if (linked && linked->g17p_layout)
+      s = linked->g17p_layout;
+   s = hk_linked_shader_source(s, linked);
+
+   if (!s || !linked || s->info.agx3_gen1_fragment_rq ||
+       !hk_g17p_basic_graphics_program_supported(cmd, s, linked))
+      return false;
+
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   size_t range_count = 0;
+   if (!hk_g17p_graphics_uniform_ranges(cmd, s, linked, in->base_root, ranges,
+                                        &range_count, sources))
+      return false;
+
+   struct hk_agx3_dgc_range_plan plan;
+   if (!hk_agx3_dgc_classify_ranges(s, linked, ranges, sources, range_count, in,
+                                    &plan))
+      return false;
+
+   *has_dynamic_out = plan.has_dynamic;
+   *needs_roots_out = plan.needs_roots;
+   return true;
+}
+
+bool
+hk_agx3_dgc_ioto_prepare(struct hk_cmd_buffer *cmd, struct hk_shader *s,
+                         struct hk_linked_shader *linked,
+                         const struct hk_agx3_dgc_ioto_stage_in *in,
+                         struct hk_agx3_dgc_ioto_stage_out *out)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (linked && linked->g17p_layout)
+      s = linked->g17p_layout;
+   s = hk_linked_shader_source(s, linked);
+
+   if (!s || !linked || s->info.agx3_gen1_fragment_rq ||
+       !hk_g17p_basic_graphics_program_supported(cmd, s, linked))
+      return false;
+
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   size_t range_count = 0;
+   if (!hk_g17p_graphics_uniform_ranges(cmd, s, linked, in->base_root, ranges,
+                                        &range_count, sources))
+      return false;
+
+   struct hk_agx3_dgc_range_plan plan;
+   if (!hk_agx3_dgc_classify_ranges(s, linked, ranges, sources, range_count, in,
+                                    &plan))
+      return false;
+
+   if (plan.needs_roots && !in->roots_out)
+      return false;
+
+   struct hk_agx3_g17p_graphics_program_desc desc;
+   if (!hk_g17p_graphics_program_desc_init(cmd, s, linked, plan.first,
+                                           plan.count, &desc))
+      return false;
+
+   return hk_agx3_dgc_build_ioto_template(dev, cmd, NULL, s, linked, &desc,
+                                          &plan, out);
+}
+
+bool
+hk_lazy_twin_dgc_fs_ioto_prepare(
+   struct hk_device *dev, struct hk_lazy_twin_patch_alloc *alloc,
+   struct hk_shader *s, struct hk_linked_shader *linked,
+   const struct hk_lazy_twin_site *site, uint64_t twin_base_root,
+   const struct hk_root_descriptor_table *twin_root_cpu,
+   uint32_t twin_root_size_B, struct libagx_dgc_fs_desc *fs_desc_out)
+{
+   if (linked && linked->g17p_layout)
+      s = linked->g17p_layout;
+   s = hk_linked_shader_source(s, linked);
+   if (!s || !linked || s->info.stage != MESA_SHADER_FRAGMENT ||
+       s->info.agx3_combined_sampler_valid || s->info.agx3_gen1_fragment_rq)
+      return false;
+
+   const struct libagx_dgc_vdm_desc *vdm_desc = site->fs.dgc_vdm_desc_cpu;
+   const struct libagx_dgc_fs_desc *orig_fs_desc =
+      site->fs.dgc_orig_fs_desc_cpu;
+   if (!vdm_desc || !orig_fs_desc || !site->fs.dgc_desc_cpu ||
+       !vdm_desc->max_count)
+      return false;
+
+   const bool native_spills = agx_tilebuffer_spills(&site->fs.tilebuffer);
+   const unsigned root_uniform = s->info.agx3_root_uniform;
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   memset(sources, HK_G17P_RANGE_SOURCE_UPLOADED, sizeof(sources));
+   size_t count = 0;
+
+   if (native_spills) {
+      if (!site->fs.spilled_rt_descs_gpu || !linked->g17p_emrt_heap_base)
+         return false;
+      sources[count] = HK_G17P_RANGE_SOURCE_SPILLED_RTS;
+      ranges[count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = linked->g17p_emrt_heap_base,
+         .size_halfs = 4,
+         .address = site->fs.spilled_rt_descs_gpu,
+      };
+   }
+   if (linked->g16_host.n_out) {
+      if (native_spills || !twin_base_root || site->fs.dgc_push_dwords)
+         return false;
+      sources[count] = HK_G17P_RANGE_SOURCE_ROOT;
+      ranges[count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = 0,
+         .size_halfs = 2 * linked->g16_host.n_out,
+         .address = twin_base_root + hk_root_descriptor_offset(g16_host_unif),
+      };
+   } else if (site->fs.uses_blend_constant) {
+      const uint16_t blend_base = linked->g17p_blend_constant_base
+                                     ? linked->g17p_blend_constant_base
+                                     : AGX_ABI_FUNI_BLEND_R;
+      if (!twin_base_root ||
+          !hk_agx3_g17p_fragment_blend_constants_range(
+             blend_base,
+             twin_base_root + hk_root_descriptor_offset(draw.blend_constant),
+             &ranges[count]))
+         return false;
+      sources[count++] = HK_G17P_RANGE_SOURCE_BLEND_CONST;
+   }
+
+   if (s->info.agx3_indexed_sampler_valid || native_spills) {
+      if (!dev->sampled_images.base_va || !dev->samplers.table.bo ||
+          !dev->rodata.indexed_heap_pointers ||
+          count >= HK_AGX3_G17P_GRAPHICS_MAX_RANGES)
+         return false;
+      sources[count] = HK_G17P_RANGE_SOURCE_CONSTANT;
+      ranges[count++] = (struct agx3_ioto_uniform_range){
+         .start_halfs = 0,
+         .size_halfs = 8,
+         .address = dev->rodata.indexed_heap_pointers,
+      };
+   }
+
+   bool effective_uses_root = s->info.agx3_uses_root;
+   uint8_t live_set_count = s->info.set_count;
+   if (!linked->g17p_unrecorded_reads) {
+      if (s->b.info.agx3_root_uniform_usage_valid) {
+         effective_uses_root = s->b.info.agx3_main_uses_root_uniform ||
+                               (s->b.info.has_preamble &&
+                                s->b.info.agx3_preamble_uses_root_uniform);
+      }
+      live_set_count = hk_agx3_g17p_graphics_live_set_count(
+         s->b.info.agx3_uniform_halfs, ARRAY_SIZE(s->b.info.agx3_uniform_halfs),
+         s->b.info.agx3_uniform_halfs_valid, root_uniform, s->info.set_count);
+   }
+   if (hk_agx3_g17p_graphics_needs_root(
+          effective_uses_root, linked->g17p_prolog_uses_root, live_set_count)) {
+      if (!twin_base_root || count >= HK_AGX3_G17P_GRAPHICS_MAX_RANGES ||
+          !hk_agx3_g17p_root_range(root_uniform, live_set_count, twin_base_root,
+                                   hk_shader_root_size(s), &ranges[count]))
+         return false;
+      sources[count++] = HK_G17P_RANGE_SOURCE_ROOT;
+   }
+
+   if (s->b.info.rodata.size_16 != 0) {
+      const struct agx_rodata *rodata = &s->b.info.rodata;
+      if (count >= HK_AGX3_G17P_GRAPHICS_MAX_RANGES || !s->bo || !s->bo->va ||
+          !hk_agx3_g17p_rodata_range(
+             rodata->base_uniform, rodata->size_16, hk_shader_rodata_base_va(s),
+             hk_shader_rodata_offset(s), hk_shader_rodata_alloc_size(s),
+             &ranges[count]))
+         return false;
+      sources[count++] = HK_G17P_RANGE_SOURCE_CONSTANT;
+   }
+
+   if (!hk_lazy_twin_dma_ranges_ex(twin_root_cpu, site->fs.dgc_set_sizes, s,
+                                   twin_base_root, ranges,
+                                   HK_AGX3_G17P_GRAPHICS_MAX_RANGES, &count,
+                                   sources))
+      return false;
+
+   /* Probe whether the twin FS can use direct-push or requires per-sequence
+    * roots. */
+   struct hk_agx3_dgc_ioto_stage_in in = {
+      .dgc_desc = site->fs.dgc_desc_cpu,
+      .push_dwords = site->fs.dgc_push_dwords,
+      .has_vb = site->fs.dgc_has_vb,
+      .has_seq_index = site->fs.dgc_has_seq_index,
+      .in_buffer = vdm_desc->in_buffer,
+      .in_stride_B = vdm_desc->in_stride_B,
+      .action_offset_B = vdm_desc->action_offset_B,
+      .param_offset_B = vdm_desc->param_offset_B,
+      .max_count = vdm_desc->max_count,
+      .seq_offset = vdm_desc->seq_offset,
+      .base_root = twin_base_root,
+      .base_root_size_B = twin_root_size_B,
+      .roots_out = 0,
+      .root_stride_B = 0,
+   };
+
+   struct hk_agx3_dgc_range_plan plan;
+   if (!hk_agx3_dgc_classify_ranges(s, linked, ranges, sources, count, &in,
+                                    &plan))
+      return false;
+
+   struct agx_bo *own_roots_bo = NULL;
+   uint64_t own_base_root = 0;
+   uint64_t own_roots_out = 0;
+   uint32_t own_root_size_B = 0;
+   uint32_t own_root_stride_B = 0;
+
+   if (plan.needs_roots) {
+      if (vdm_desc->roots_out && twin_base_root == site->root_gpu &&
+          twin_root_size_B <= vdm_desc->base_root_size_B) {
+         /* Shared per-sequence roots already cover this twin root. */
+         in.roots_out = vdm_desc->roots_out;
+         in.root_stride_B = vdm_desc->root_stride_B;
+      } else {
+         own_root_size_B = twin_root_size_B;
+         own_root_stride_B = ALIGN_POT(own_root_size_B, 16u);
+         const size_t own_roots_B =
+            (size_t)vdm_desc->max_count * own_root_stride_B;
+         own_roots_bo = agx_bo_create(&dev->dev, own_roots_B, 64, 0,
+                                      "DGC lazy twin FS roots");
+         if (!own_roots_bo || !own_roots_bo->va) {
+            if (own_roots_bo)
+               agx_bo_unreference(&dev->dev, own_roots_bo);
+            return false;
+         }
+         own_base_root = twin_base_root;
+         own_roots_out = own_roots_bo->va->addr;
+         in.roots_out = own_roots_out;
+         in.root_stride_B = own_root_stride_B;
+      }
+      if (!hk_agx3_dgc_classify_ranges(s, linked, ranges, sources, count, &in,
+                                       &plan)) {
+         if (own_roots_bo)
+            agx_bo_unreference(&dev->dev, own_roots_bo);
+         return false;
+      }
+   }
+
+   const uint32_t pass_type = linked->b.fragment_control.opaque[0] >> 29;
+   struct hk_agx3_g17p_graphics_program_desc desc = {
+      .usc_clusters = dev->dev.params.num_clusters_total,
+      .shader_va = linked->b.bo->va->addr + linked->b.entry_offset,
+      .uniform_ranges = plan.first,
+      .uniform_range_count = plan.count,
+      .shader_binary_size = linked->b.size,
+      .scratch_size =
+         MAX2(linked->b.scratch_size, linked->b.agx3_spectpr_scratch_size),
+      .nr_gprs = linked->b.nr_gprs,
+      .compiler_d_valid = linked->b.g17p_compiler_d_valid,
+      .compiler_d = linked->b.g17p_compiler_d,
+      .fragment = true,
+      .writes_sample_mask =
+         pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
+         pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH,
+      .colour_classes = linked->b.g17p_colour_classes,
+      .imageblock = {
+         .sample_size_B =
+            hk_agx3_fs_speclm_sample_size_B(dev, &site->fs.tilebuffer),
+         .nr_samples = site->fs.tilebuffer.nr_samples,
+         .tile_size_px = site->fs.tilebuffer.tile_size,
+      },
+   };
+   if (agx_chip_hal300_path(dev->dev.chip) && desc.imageblock.nr_samples == 0 &&
+       desc.imageblock.sample_size_B == 0)
+      desc.imageblock.nr_samples = 1;
+   if (s->b.info.has_preamble) {
+      if (!s->bo || !s->bo->va || s->code_size != s->b.info.binary_size ||
+          !hk_shader_constant_program(s, &desc.constant_program)) {
+         if (own_roots_bo)
+            agx_bo_unreference(&dev->dev, own_roots_bo);
+         return false;
+      }
+      desc.constant_program.request_prelude =
+         s->b.info.agx3_preamble_uniform_inputs;
+      if (s->b.info.agx3_preamble_tps_inputs) {
+         if (s->b.info.preamble_scratch_size <
+             s->b.info.agx3_preamble_inputs.storage_bytes) {
+            if (own_roots_bo)
+               agx_bo_unreference(&dev->dev, own_roots_bo);
+            return false;
+         }
+         desc.cprog_inputs = &s->b.info.agx3_preamble_inputs;
+      }
+   }
+
+   struct hk_agx3_dgc_ioto_stage_out stage_out = {
+      .relocs = fs_desc_out->relocs,
+   };
+   if (!hk_agx3_dgc_build_ioto_template(dev, NULL, alloc, s, linked, &desc,
+                                        &plan, &stage_out)) {
+      if (own_roots_bo)
+         agx_bo_unreference(&dev->dev, own_roots_bo);
+      return false;
+   }
+
+   uint64_t fs_ioto_out = orig_fs_desc->ioto_out;
+   struct agx_bo *twin_ioto_bo = NULL;
+   if (stage_out.ioto_stride_B > orig_fs_desc->ioto_stride_B) {
+      const size_t twin_ioto_B =
+         (size_t)vdm_desc->max_count * stage_out.ioto_stride_B;
+      twin_ioto_bo = agx_bo_create(&dev->dev, twin_ioto_B,
+                                   AGX_IOTO_PROGRAM_ALIGNMENT,
+                                   AGX_BO_EXEC | AGX_BO_LOW_VA,
+                                   "DGC lazy twin FS Ioto");
+      if (!twin_ioto_bo || !twin_ioto_bo->va ||
+          (twin_ioto_bo->va->addr & 0x3fu) != 0 ||
+          twin_ioto_bo->va->addr >= (UINT64_C(1) << 48) ||
+          twin_ioto_B > (UINT64_C(1) << 48) - twin_ioto_bo->va->addr) {
+         if (twin_ioto_bo)
+            agx_bo_unreference(&dev->dev, twin_ioto_bo);
+         if (own_roots_bo)
+            agx_bo_unreference(&dev->dev, own_roots_bo);
+         return false;
+      }
+      fs_ioto_out = twin_ioto_bo->va->addr;
+   }
+
+   if (own_roots_bo)
+      util_dynarray_append(&alloc->cmd->lazy_twin_bos, own_roots_bo);
+   if (twin_ioto_bo)
+      util_dynarray_append(&alloc->cmd->lazy_twin_bos, twin_ioto_bo);
+   hk_lazy_twin_patch_retain_bo(alloc, linked->b.bo);
+   if (s->b.info.rodata.size_16 || s->b.info.has_preamble)
+      hk_lazy_twin_patch_retain_bo(alloc, s->bo);
+
+   fs_desc_out->ioto_out = fs_ioto_out;
+   fs_desc_out->ioto_template = stage_out.ioto_template_gpu;
+   fs_desc_out->own_base_root = own_base_root;
+   fs_desc_out->own_roots_out = own_roots_out;
+   fs_desc_out->own_root_size_B = own_root_size_B;
+   fs_desc_out->own_root_stride_B = own_root_stride_B;
+   fs_desc_out->ioto_copy_dwords = stage_out.ioto_copy_dwords;
+   fs_desc_out->ioto_stride_B = stage_out.ioto_stride_B;
+   fs_desc_out->reloc_count = stage_out.reloc_count;
    return true;
 }
 

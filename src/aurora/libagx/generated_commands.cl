@@ -34,6 +34,22 @@ libagx_dgc_patch_roots_batch(constant uint64_t *descs,
 }
 
 /*
+ * Batched GPU builder for AGX3+ graphics generated commands: expands active
+ * sequences (0 <= seq < *sequenceCount) into GPU-local root tables (when
+ * direct-push is ineligible), per-sequence VS/FS Ioto programs, FS PPP
+ * records, and VDM sub-stream draw records terminated by a returning
+ * VDM Stream Link at seq == count.
+ */
+KERNEL(LIBAGX_DGC_VDM_WG_SIZE)
+libagx_build_dgc_vdm_batch(constant uint64_t *descs,
+                           constant struct libagx_dgc_vdm_wg *wgs,
+                           uint32_t wg_count)
+{
+   libagx_build_dgc_vdm_lane(descs, wgs, wg_count, cl_group_id.x,
+                             cl_local_id.x);
+}
+
+/*
  * Copy the indirect arguments of every sequence, zeroing those at or past the
  * sequence count. A zero record draws or dispatches nothing.
  */

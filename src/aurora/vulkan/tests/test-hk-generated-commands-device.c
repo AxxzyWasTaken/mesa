@@ -15,6 +15,10 @@
  */
 #include "aurora/lib/agx_abi.h"
 #include "aurora/lib/agx_ioto_load_core.h"
+#include "aurora/lib/agx_vdm_barrier_core.h"
+#include "aurora/lib/agx_vdm_decode_core.h"
+#include "aurora/lib/agx_vdm_state_core.h"
+#include "aurora/lib/agx_vdm_stream_link_core.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_physical_device.h"
@@ -170,8 +174,9 @@ note_upload(struct hk_cmd_buffer *cmd, VkPipelineBindPoint bind_point,
    if (gen->active && graphics && cmd->state.gfx.shaders[MESA_SHADER_VERTEX])
       check_prolog(cmd);
 
-   /* The kernel is told of the table. */
-   if (gen->active) {
+   /* The kernel is told of the table (CPU-expanded path only; GPU-built DGC
+    * leaves base_root immutable and copies/patches per-sequence roots on GPU). */
+   if (gen->active && !gen->gpu_build) {
       CHECK(gen->bind_point == bind_point);
       CHECK(gen->root_count > 0 && gen->root_count <= gen->root_capacity);
       const struct libagx_dgc_root *root = &gen->roots[gen->root_count - 1];
@@ -926,6 +931,231 @@ record_bound(const struct test *t, uint32_t i, uint32_t seed, unsigned views,
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
 }
 
+static bool
+gpu_dgc_expected(const struct test *t)
+{
+   const enum agx_chip chip = dev->dev.chip;
+   const bool admits_inval =
+      (dev->dev.params.features & DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE) != 0;
+   const bool chip_ok =
+      agx_vdm_stream_link_core_supported(chip) &&
+      (agx_chip_native_agx3(chip) || agx_chip_hal300_path(chip)) &&
+      (agx_vdm_barrier_core_word(chip, admits_inval) &
+       AGX_VDM_BARRIER_CORE_USC_INVAL);
+   return chip_ok && (t->kind == DRAW || t->kind == DRAW_INDEXED) && !t->only &&
+          !t->ib && !t->view_mask;
+}
+
+static void *
+alloc_aligned_zero(size_t align, size_t size)
+{
+   void *p = NULL;
+   const size_t alloc_size = size ? ALIGN_POT(size, align) : align;
+   CHECK(posix_memalign(&p, align, alloc_size) == 0 && p != NULL);
+   memset(p, 0, alloc_size);
+   return p;
+}
+
+static void
+verify_gpu_vdm_batch(const struct test *t, struct hk_cmd_buffer *cmd,
+                     struct hk_cs *pre, const struct bound *bound,
+                     uint32_t count, bool warm)
+{
+   CHECK(pre != NULL);
+   CHECK(pre->dgc_vdm_pending.desc_count == 1);
+   CHECK(pre->dgc_vdm_pending.wg_count == 1);
+   CHECK(pre->dgc_patch_pending.count == 0);
+   CHECK(pre->vdm_truncate_pending.count == 0);
+
+   const uint64_t *descs_arr = pre->dgc_vdm_pending.descs.cpu;
+   const struct libagx_dgc_vdm_wg *wgs_arr = pre->dgc_vdm_pending.wgs.cpu;
+   CHECK(descs_arr != NULL && wgs_arr != NULL);
+   CHECK(descs_arr[0] != 0);
+   CHECK(wgs_arr[0].job_idx == 0 && wgs_arr[0].seq_base == 0);
+
+   struct libagx_dgc_vdm_desc orig;
+   memcpy(&orig, cpu_address(cmd, descs_arr[0], sizeof(orig)), sizeof(orig));
+   CHECK(orig.in_buffer == address + SEQUENCES_B);
+   CHECK(orig.count_buffer == (t->counted ? address + COUNT_B : 0));
+   CHECK(orig.in_stride_B == sizeof(struct sequence));
+   CHECK(orig.max_count == SEQUENCES);
+   CHECK(orig.vdm_template != 0 && orig.sub_vdm != 0 &&
+         orig.vdm_record_dwords > 0);
+   CHECK(orig.return_link_compact != 0);
+
+   struct libagx_dgc_vdm_desc sim = orig;
+   sim.in_buffer = (uintptr_t)(map + SEQUENCES_B);
+   sim.count_buffer = t->counted ? (uintptr_t)(map + COUNT_B) : 0;
+   sim.vdm_template = (uintptr_t)cpu_address(cmd, orig.vdm_template,
+                                             orig.vdm_record_dwords * 4u);
+
+   const size_t vdm_words = (size_t)orig.max_count * orig.vdm_record_dwords + 2u;
+   uint32_t *sub_vdm = calloc(vdm_words, sizeof(uint32_t));
+   CHECK(sub_vdm != NULL);
+   sim.sub_vdm = (uintptr_t)sub_vdm;
+
+   uint8_t *roots_host = NULL;
+   struct libagx_dgc_desc dgc_copy = {0};
+   if (orig.roots_out) {
+      CHECK(orig.base_root == uploads[0].gpu);
+      CHECK(orig.base_root_size_B == uploads[0].size);
+      CHECK(orig.root_stride_B >= orig.base_root_size_B);
+      CHECK(orig.dgc_desc != 0);
+
+      /* The CPU cannot compute from what it does not know. */
+      static const uint32_t none[ARRAY_SIZE(bound[0].table[0].g16_host_unif)];
+      if (t->math && !warm) {
+         const struct hk_root_descriptor_table *base = uploads[0].cpu;
+         CHECK(!memcmp(base->g16_host_unif, none, sizeof(none)));
+      }
+
+      memcpy(&dgc_copy, cpu_address(cmd, orig.dgc_desc, sizeof(dgc_copy)),
+             sizeof(dgc_copy));
+      CHECK(dgc_copy.sequences == address + SEQUENCES_B);
+      CHECK(dgc_copy.count == (t->counted ? address + COUNT_B : 0));
+      dgc_copy.sequences = (uintptr_t)(map + SEQUENCES_B);
+      dgc_copy.count = t->counted ? (uintptr_t)(map + COUNT_B) : 0;
+
+      roots_host =
+         alloc_aligned_zero(64, (size_t)orig.max_count * orig.root_stride_B);
+      sim.base_root = (uintptr_t)uploads[0].cpu;
+      sim.roots_out = (uintptr_t)roots_host;
+      sim.dgc_desc = (uintptr_t)&dgc_copy;
+   }
+
+   uint8_t *vs_ioto_host = NULL;
+   if (orig.vs_ioto_out) {
+      CHECK(orig.vs_ioto_template != 0 && orig.vs_ioto_copy_dwords > 0 &&
+            orig.vs_ioto_stride_B > 0 && (orig.vs_ioto_stride_B & 0x3fu) == 0);
+      sim.vs_ioto_template = (uintptr_t)cpu_address(
+         cmd, orig.vs_ioto_template, orig.vs_ioto_copy_dwords * 4u);
+      vs_ioto_host =
+         alloc_aligned_zero(64, (size_t)orig.max_count * orig.vs_ioto_stride_B);
+      sim.vs_ioto_out = (uintptr_t)vs_ioto_host;
+   }
+
+   struct libagx_dgc_fs_desc fs_orig = {0}, fs_sim = {0};
+   uint8_t *fs_ioto_host = NULL;
+   uint8_t *fs_ppp_host = NULL;
+   if (orig.fs_desc) {
+      memcpy(&fs_orig, cpu_address(cmd, orig.fs_desc, sizeof(fs_orig)),
+             sizeof(fs_orig));
+      fs_sim = fs_orig;
+      CHECK(fs_orig.ioto_template != 0 && fs_orig.ioto_out != 0 &&
+            orig.fs_ppp_out != 0 && orig.fs_ppp_compact != 0 &&
+            orig.fs_ppp_stride_B > 0 && (fs_orig.ioto_stride_B & 0x3fu) == 0);
+      fs_sim.ioto_template = (uintptr_t)cpu_address(
+         cmd, fs_orig.ioto_template, fs_orig.ioto_copy_dwords * 4u);
+      fs_ioto_host =
+         alloc_aligned_zero(64, (size_t)orig.max_count * fs_orig.ioto_stride_B);
+      fs_ppp_host =
+         alloc_aligned_zero(64, (size_t)orig.max_count * orig.fs_ppp_stride_B);
+      fs_sim.ioto_out = (uintptr_t)fs_ioto_host;
+      sim.fs_ppp_out = (uintptr_t)fs_ppp_host;
+      sim.fs_desc = (uintptr_t)&fs_sim;
+   }
+
+   const uint64_t descs_host[1] = {(uint64_t)(uintptr_t)&sim};
+   const struct libagx_dgc_vdm_wg wg = {.job_idx = 0, .seq_base = 0};
+   for (uint32_t lid = 0; lid < LIBAGX_DGC_VDM_WG_SIZE; ++lid)
+      libagx_build_dgc_vdm_lane(descs_host, &wg, 1, 0, lid);
+
+   const uint32_t expected_action_off =
+      t->kind == DRAW_INDEXED ? (uint32_t)offsetof(struct sequence, draw_indexed)
+                              : (uint32_t)offsetof(struct sequence, draw);
+   const enum agx_chip chip = dev->dev.chip;
+
+   for (uint32_t i = 0; i < count; ++i) {
+      if (roots_host) {
+         struct hk_root_descriptor_table table = {0};
+         CHECK(orig.base_root_size_B == bound[i].size[0]);
+         memcpy(&table, roots_host + (size_t)i * orig.root_stride_B,
+                orig.base_root_size_B);
+         if (t->dynamic_vi)
+            take_strides(&table);
+         compare(t, (const uint8_t *)&table,
+                 (const uint8_t *)&bound[i].table[0], orig.base_root_size_B, i);
+      } else {
+         /* Direct-push fast path: verify every DIRECT_PUSH reloc addresses
+          * valid sequence push constant bytes inside struct sequence. */
+         for (uint32_t r = 0; r < orig.vs_reloc_count; ++r) {
+            if (orig.vs_relocs[r].kind == LIBAGX_DGC_IOTO_RELOC_DIRECT_PUSH) {
+               const uint32_t delta = orig.vs_relocs[r].delta;
+               CHECK(delta + 4u <= sizeof(struct sequence));
+            }
+         }
+      }
+
+      /* Decode all VDM records emitted for sequence i. */
+      const uint8_t *seq_vdm =
+         (const uint8_t *)(sub_vdm + (size_t)i * orig.vdm_record_dwords);
+      size_t pos = 0;
+      const size_t seq_B = (size_t)orig.vdm_record_dwords * 4u;
+
+      if (orig.vdm_vs_pipe_word_off != UINT32_MAX) {
+         struct agx_vdm_decoded_record rec;
+         CHECK(agx_vdm_decode_one(chip, seq_vdm + pos, seq_B - pos, &rec));
+         CHECK(rec.kind == AGX_VDM_RECORD_STATE_UPDATE);
+         const uint64_t expected_pipe =
+            (uintptr_t)vs_ioto_host + (uint64_t)i * orig.vs_ioto_stride_B;
+         CHECK(rec.data.state_update.pipeline == expected_pipe);
+         pos += rec.length;
+      }
+
+      if (orig.vdm_fs_ppp_word_off != UINT32_MAX) {
+         struct agx_vdm_decoded_record rec;
+         CHECK(agx_vdm_decode_one(chip, seq_vdm + pos, seq_B - pos, &rec));
+         CHECK(rec.kind == AGX_VDM_RECORD_PPP_STATE_UPDATE);
+         CHECK(rec.data.ppp_state_update.pointer ==
+               orig.fs_ppp_compact + (uint64_t)i * orig.fs_ppp_stride_B);
+         CHECK(rec.data.ppp_state_update.size_words == fs_orig.ppp_dwords);
+         pos += rec.length;
+
+         const uint32_t *ppp_w =
+            (const uint32_t *)(fs_ppp_host + (size_t)i * orig.fs_ppp_stride_B);
+         uint64_t fs_pipe_va = 0;
+         uint32_t fs_pipe_tmpl = 0;
+         CHECK(agx_vdm_state_vertex_pipeline_pair_unpack(
+            chip, &ppp_w[4], 8u, &fs_pipe_va, &fs_pipe_tmpl));
+         CHECK(fs_pipe_va ==
+               (uintptr_t)fs_ioto_host + (uint64_t)i * fs_orig.ioto_stride_B);
+         CHECK(fs_pipe_tmpl == fs_orig.ppp_pipe_raw_tmpl);
+      }
+
+      struct agx_vdm_decoded_record draw_rec;
+      CHECK(agx_vdm_decode_one(chip, seq_vdm + pos, seq_B - pos, &draw_rec));
+      const uint64_t expected_ind =
+         sim.in_buffer + (uint64_t)i * sizeof(struct sequence) +
+         expected_action_off;
+      if (t->kind == DRAW_INDEXED) {
+         CHECK(draw_rec.kind == AGX_VDM_RECORD_INDEX_LIST_INDIRECT_INDEXED);
+         CHECK(draw_rec.data.index_list_indirect_indexed.indirect_buffer ==
+               expected_ind);
+      } else {
+         CHECK(draw_rec.kind == AGX_VDM_RECORD_INDEX_LIST_INDIRECT_NONINDEXED);
+         CHECK(draw_rec.data.index_list_indirect_nonindexed.indirect_buffer ==
+               expected_ind);
+      }
+      pos += draw_rec.length;
+      CHECK(pos == seq_B);
+   }
+
+   /* The stream terminates cleanly at sequence == count via VDM_STREAM_LINK. */
+   struct agx_vdm_decoded_record link_rec;
+   CHECK(agx_vdm_decode_one(
+      chip,
+      (const uint8_t *)(sub_vdm + (size_t)count * orig.vdm_record_dwords), 8u,
+      &link_rec));
+   CHECK(link_rec.kind == AGX_VDM_RECORD_STREAM_LINK);
+   CHECK(link_rec.data.stream_link.target == orig.return_link_compact);
+
+   free(fs_ppp_host);
+   free(fs_ioto_host);
+   free(vs_ioto_host);
+   free(roots_host);
+   free(sub_vdm);
+}
+
 /* warm: after a draw or dispatch with the same shaders, whose programs the
  * generated ones could take over. */
 static void
@@ -948,11 +1178,20 @@ check_generated(const struct test *t, VkIndirectCommandsLayoutEXT commands,
    desc_address = 0;
    prologs_checked = 0;
    execute(t, cb, commands);
-   CHECK(prologs_checked == (t->dynamic_vi ? SEQUENCES * views : 0));
+   struct hk_cs *pre = cmd->current_cs.pre_gfx;
+   const bool gpu_built = !t->only && pre && pre->dgc_vdm_pending.wg_count > 0;
+   CHECK(gpu_built == gpu_dgc_expected(t));
+   CHECK(prologs_checked ==
+         (t->dynamic_vi ? (gpu_built ? 1u : SEQUENCES * views) : 0u));
    CHECK(!cmd->state.generated.active);
    CHECK(!vk_command_buffer_has_error(&cmd->vk));
    const unsigned generated = upload_count;
    check_no_stale_push(t, cmd, seed);
+
+   if (gpu_built) {
+      CHECK(generated == 1);
+      verify_gpu_vdm_batch(t, cmd, pre, bound, count, warm);
+   }
 
    /* The state is what it was: the root of a draw behind them is. */
    action(t, cb, 0);
@@ -962,8 +1201,10 @@ check_generated(const struct test *t, VkIndirectCommandsLayoutEXT commands,
             cmd->state.gfx.index.buffer.addr == address + INDEX_B + 2048 &&
             cmd->vk.dynamic_graphics_state.ia.primitive_restart_index == 0xffff);
    end(t, cb);
+   if (gpu_built)
+      CHECK(pre->dgc_vdm_pending.wg_count == 0);
 
-   if (!t->only) {
+   if (!t->only && !gpu_built) {
       CHECK(generated == SEQUENCES * views);
       struct libagx_dgc_desc desc;
       memcpy(&desc, cpu_address(cmd, desc_address, sizeof(desc)), sizeof(desc));
@@ -1013,11 +1254,16 @@ check_generated(const struct test *t, VkIndirectCommandsLayoutEXT commands,
    /* The uploads of the draw behind them. */
    struct upload behind[MAX_VIEWS];
    const unsigned behind_count = all - generated;
-   CHECK(behind_count == views || (t->only && !behind_count));
+   CHECK(behind_count == views || ((t->only || (gpu_built && !t->vb)) && !behind_count));
    memcpy(behind, &uploads[generated], behind_count * sizeof(behind[0]));
 
    static struct bound before;
    record_bound(t, SEQUENCES, seed, views, &before);
+   if (gpu_built && !behind_count) {
+      CHECK(uploads[0].size == before.size[0]);
+      compare(t, uploads[0].cpu, (uint8_t *)&before.table[0], uploads[0].size,
+              SEQUENCES);
+   }
    for (unsigned v = 0; v < behind_count; ++v) {
       CHECK(!behind[v].generated && behind[v].size == before.size[v]);
       compare(t, behind[v].cpu, (uint8_t *)&before.table[v], behind[v].size,
@@ -1150,39 +1396,52 @@ check_batched_gfx(void)
 
       CHECK(!cmd->state.generated.active);
       CHECK(!vk_command_buffer_has_error(&cmd->vk));
-      CHECK(upload_count == CALLS * SEQUENCES);
       if (agx_chip_native_agx3(dev->dev.chip))
          CHECK(cmd->state.gfx.fast_link_vs.valid);
 
       struct hk_cs *pre = cmd->current_cs.pre_gfx;
       CHECK(pre != NULL);
-      CHECK(pre->dgc_patch_pending.count == CALLS * SEQUENCES);
-      CHECK(pre->dgc_patch_pending.desc_count == CALLS);
+      const bool gpu_built = pre->dgc_vdm_pending.wg_count > 0;
+      CHECK(gpu_built == gpu_dgc_expected(t));
 
-      const uint64_t *batched_descs = pre->dgc_patch_pending.descs.cpu;
-      const uint16_t *desc_indices = pre->dgc_patch_pending.desc_indices.cpu;
-      const struct libagx_dgc_root *batched_roots =
-         pre->dgc_patch_pending.roots.cpu;
-      for (unsigned call = 0; call < CALLS; ++call) {
-         CHECK(batched_descs[call] != 0);
-         for (unsigned s = 0; s < SEQUENCES; ++s) {
-            const unsigned u = call * SEQUENCES + s;
-            CHECK(desc_indices[u] == call);
-            CHECK(batched_roots[u].address == uploads[u].gpu);
-            CHECK(batched_roots[u].size_B == uploads[u].size);
-            CHECK(batched_roots[u].sequence == s);
-         }
-      }
-
-      if (agx_chip_vdm_stream_link_supported(dev->dev.chip)) {
-         CHECK(pre->vdm_truncate_pending.count == CALLS);
+      if (gpu_built) {
+         CHECK(upload_count == 1);
+         CHECK(pre->dgc_vdm_pending.desc_count == CALLS);
+         CHECK(pre->dgc_vdm_pending.wg_count == CALLS);
+         CHECK(pre->dgc_patch_pending.count == 0);
+         CHECK(pre->vdm_truncate_pending.count == 0);
          CHECK(pre->stats.cmds == 0);
+      } else {
+         CHECK(upload_count == CALLS * SEQUENCES);
+         CHECK(pre->dgc_patch_pending.count == CALLS * SEQUENCES);
+         CHECK(pre->dgc_patch_pending.desc_count == CALLS);
+
+         const uint64_t *batched_descs = pre->dgc_patch_pending.descs.cpu;
+         const uint16_t *desc_indices = pre->dgc_patch_pending.desc_indices.cpu;
+         const struct libagx_dgc_root *batched_roots =
+            pre->dgc_patch_pending.roots.cpu;
+         for (unsigned call = 0; call < CALLS; ++call) {
+            CHECK(batched_descs[call] != 0);
+            for (unsigned s = 0; s < SEQUENCES; ++s) {
+               const unsigned u = call * SEQUENCES + s;
+               CHECK(desc_indices[u] == call);
+               CHECK(batched_roots[u].address == uploads[u].gpu);
+               CHECK(batched_roots[u].size_B == uploads[u].size);
+               CHECK(batched_roots[u].sequence == s);
+            }
+         }
+
+         if (agx_chip_vdm_stream_link_supported(dev->dev.chip)) {
+            CHECK(pre->vdm_truncate_pending.count == CALLS);
+            CHECK(pre->stats.cmds == 0);
+         }
       }
 
       check_no_stale_push(t, cmd, seed);
 
       end(t, cb);
       CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(pre->dgc_vdm_pending.wg_count == 0);
       CHECK(pre->dgc_patch_pending.count == 0);
       CHECK(pre->vdm_truncate_pending.count == 0);
 
