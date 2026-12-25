@@ -3945,153 +3945,41 @@ check_agx3b_block_store_rmw_draw_shape(void)
       CHECK(cmd->state.fs2cs.pending == edges[i / 2].draws);
    }
 
-   /* Classic and HAL200 command streams admit 1024x640 and reject 1024x641;
-    * HAL300 command streams keep the tighter 600k pixel cap. */
-   const enum agx_chip wide_cap_chips[] = {
-      AGX_CHIP_G13G,
-      AGX_CHIP_G15S,
-      AGX_CHIP_G16G,
-   };
-   const enum agx_chip hal300_cap_chips[] = {
-      AGX_CHIP_G17G,
+   /* A draw may cover as many pixels as a dispatch may in a stream with other
+    * work. hk_fs2cs_execute_pending() knows whether there is one. */
+   static const struct {
+      enum agx_chip chip;
+      uint32_t w, h;
+      bool draws;
+   } sizes[] = {
+      {AGX_CHIP_G13G, 1024, 640, true},
+      {AGX_CHIP_G13G, 1024, 641, false},
+      {AGX_CHIP_G15S, 1024, 640, true},
+      {AGX_CHIP_G15S, 1024, 641, false},
+      {AGX_CHIP_G16G, 1024, 640, true},
+      {AGX_CHIP_G16G, 1024, 641, false},
+      {AGX_CHIP_G17G, 1000, 600, true},
+      {AGX_CHIP_G17G, 1000, 601, false},
+      {AGX_CHIP_G18G, 512, 512, true},
+      {AGX_CHIP_G18G, 512, 513, false},
    };
    imgs[0]->planes[0].layout.compressed = false;
    iviews[0]->vk.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
    render->color_att_count = 1;
    dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-   for (unsigned c = 0; c < ARRAY_SIZE(wide_cap_chips); ++c) {
-      dev->dev.chip = wide_cap_chips[c];
-      for (uint32_t h = 640; h <= 641; ++h) {
-         imgs[0]->vk.extent = (VkExtent3D){1024, h, 1};
-         render->area = (VkRect2D){{0, 0}, {1024, h}};
-         dyn->vp.scissors[0] = render->area;
-         dyn->vp.viewports[0] =
-            (VkViewport){0.0f, 0.0f, 1024.0f, (float)h, 0.0f, 1.0f};
-         cmd->state.fs2cs.pending = false;
-         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
-               (h == 640));
-         CHECK(cmd->state.fs2cs.pending == (h == 640));
-      }
-   }
-   for (unsigned c = 0; c < ARRAY_SIZE(hal300_cap_chips); ++c) {
-      dev->dev.chip = hal300_cap_chips[c];
-      const struct {
-         uint32_t w, h;
-         bool expect;
-      } cases[] = {
-         {1000, 600, true},
-         {1024, 640, false},
-      };
-      for (unsigned k = 0; k < ARRAY_SIZE(cases); ++k) {
-         imgs[0]->vk.extent = (VkExtent3D){cases[k].w, cases[k].h, 1};
-         render->area = (VkRect2D){{0, 0}, {cases[k].w, cases[k].h}};
-         dyn->vp.scissors[0] = render->area;
-         dyn->vp.viewports[0] = (VkViewport){
-            0.0f, 0.0f, (float)cases[k].w, (float)cases[k].h, 0.0f, 1.0f};
-         cmd->state.fs2cs.pending = false;
-         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
-               cases[k].expect);
-         CHECK(cmd->state.fs2cs.pending == cases[k].expect);
-      }
-   }
-
-   /* M6 (G18G / AGX3D) uses a tighter standalone cap (32k px) and a larger
-    * coalesced cap (256k px) once a compute stream is open or a preceding
-    * standalone pass fell in the coalesced window. */
-   dev->dev.chip = AGX_CHIP_G18G;
-   cmd->current_cs.cs = NULL;
-   cmd->state.fs2cs.prev_refused_standalone = false;
-   const struct {
-      uint32_t w, h;
-      bool expect;
-      bool expect_prev_refused;
-   } g18_standalone_cases[] = {
-      {128, 256, true, false},  /* 32768 == standalone cap */
-      {192, 192, false, true},  /* 36864 > standalone, <= coalesced */
-      {512, 512, false, true},  /* 262144 == coalesced */
-      {512, 513, false, false}, /* 262656 > coalesced */
-   };
-   for (unsigned k = 0; k < ARRAY_SIZE(g18_standalone_cases); ++k) {
-      imgs[0]->vk.extent =
-         (VkExtent3D){g18_standalone_cases[k].w, g18_standalone_cases[k].h, 1};
-      render->area =
-         (VkRect2D){{0, 0},
-                    {g18_standalone_cases[k].w, g18_standalone_cases[k].h}};
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
+      const uint32_t w = sizes[i].w, h = sizes[i].h;
+      dev->dev.chip = sizes[i].chip;
+      imgs[0]->vk.extent = (VkExtent3D){w, h, 1};
+      render->area = (VkRect2D){{0, 0}, {w, h}};
       dyn->vp.scissors[0] = render->area;
-      dyn->vp.viewports[0] = (VkViewport){0.0f,
-                                          0.0f,
-                                          (float)g18_standalone_cases[k].w,
-                                          (float)g18_standalone_cases[k].h,
-                                          0.0f,
-                                          1.0f};
+      dyn->vp.viewports[0] =
+         (VkViewport){0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f};
       cmd->state.fs2cs.pending = false;
-      cmd->state.fs2cs.prev_refused_standalone = false;
       CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
-            g18_standalone_cases[k].expect);
-      CHECK(cmd->state.fs2cs.pending == g18_standalone_cases[k].expect);
-      CHECK(cmd->state.fs2cs.prev_refused_standalone ==
-            g18_standalone_cases[k].expect_prev_refused);
+            sizes[i].draws);
+      CHECK(cmd->state.fs2cs.pending == sizes[i].draws);
    }
-
-   /* Second consecutive distinct-target pass in the coalesced window opens a
-    * compute stream, while a merged same-target pass (m5_continued_pass) clears
-    * the one-pass hint so a later standalone pass stays on the render path. */
-   imgs[0]->vk.extent = (VkExtent3D){256, 256, 1};
-   render->area = (VkRect2D){{0, 0}, {256, 256}};
-   dyn->vp.scissors[0] = render->area;
-   dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f};
-   cmd->state.fs2cs.pending = false;
-   cmd->state.fs2cs.prev_refused_standalone = false;
-   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
-   CHECK(cmd->state.fs2cs.prev_refused_standalone);
-   CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
-   CHECK(cmd->state.fs2cs.pending);
-   CHECK(!cmd->state.fs2cs.prev_refused_standalone);
-
-   cmd->state.fs2cs.pending = false;
-   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
-   CHECK(cmd->state.fs2cs.prev_refused_standalone);
-   vdm_cs->m5_continued_pass = true;
-   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
-   CHECK(!cmd->state.fs2cs.prev_refused_standalone);
-   vdm_cs->m5_continued_pass = false;
-   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
-
-   /* With an open coalesceable compute stream, G18G admits up to 262144 px and
-    * refuses 262656 px. */
-   struct hk_cs *open_cs = calloc(1, sizeof(*open_cs));
-   open_cs->type = HK_CS_CDM;
-   open_cs->sync.kind = HK_SYNC_GFX;
-   cmd->current_cs.cs = open_cs;
-   const struct {
-      uint32_t w, h;
-      bool expect;
-   } g18_coalesced_cases[] = {
-      {512, 512, true},  /* 262144 == coalesced cap */
-      {512, 513, false}, /* 262656 > coalesced cap */
-   };
-   for (unsigned k = 0; k < ARRAY_SIZE(g18_coalesced_cases); ++k) {
-      imgs[0]->vk.extent =
-         (VkExtent3D){g18_coalesced_cases[k].w, g18_coalesced_cases[k].h, 1};
-      render->area =
-         (VkRect2D){{0, 0},
-                    {g18_coalesced_cases[k].w, g18_coalesced_cases[k].h}};
-      dyn->vp.scissors[0] = render->area;
-      dyn->vp.viewports[0] = (VkViewport){0.0f,
-                                          0.0f,
-                                          (float)g18_coalesced_cases[k].w,
-                                          (float)g18_coalesced_cases[k].h,
-                                          0.0f,
-                                          1.0f};
-      cmd->state.fs2cs.pending = false;
-      cmd->state.fs2cs.prev_refused_standalone = false;
-      CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
-            g18_coalesced_cases[k].expect);
-      CHECK(cmd->state.fs2cs.pending == g18_coalesced_cases[k].expect);
-      CHECK(!cmd->state.fs2cs.prev_refused_standalone);
-   }
-   cmd->current_cs.cs = NULL;
-   free(open_cs);
 
    for (unsigned i = 0; i < 3; ++i) {
       free(iviews[i]);
@@ -4139,6 +4027,39 @@ check_stats_of_refusals(const char *path)
    free(cmd);
    free(dev);
    free(pdev);
+}
+
+/* A pass on its own has a lower limit than one in a stream with other
+ * dispatches where a render is cheap to start. */
+static void
+check_limits(void)
+{
+   static const struct {
+      enum agx_chip chip;
+      uint32_t w, h;
+      bool standalone, in_stream;
+   } passes[] = {
+      {AGX_CHIP_G13G, 1024, 640, true, true},
+      {AGX_CHIP_G13G, 1024, 641, false, false},
+      {AGX_CHIP_G15S, 1024, 640, true, true},
+      {AGX_CHIP_G16G, 1024, 640, true, true},
+      {AGX_CHIP_G17S, 1000, 600, true, true},
+      {AGX_CHIP_G17S, 1000, 601, false, false},
+      {AGX_CHIP_G18G, 128, 256, true, true},
+      {AGX_CHIP_G18G, 192, 192, false, true},
+      {AGX_CHIP_G18G, 512, 512, false, true},
+      {AGX_CHIP_G18G, 512, 513, false, false},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(passes); ++i) {
+      const enum agx_chip chip = passes[i].chip;
+      const uint64_t pixels = passes[i].w * passes[i].h;
+      CHECK((pixels <= hk_fs2cs_max_pixels_for_stream(chip, false)) ==
+            passes[i].standalone);
+      CHECK((pixels <= hk_fs2cs_max_pixels_for_stream(chip, true)) ==
+            passes[i].in_stream);
+      /* What a draw may cover to wait for the end of its pass. */
+      CHECK((pixels <= hk_fs2cs_max_pixels(chip)) == passes[i].in_stream);
+   }
 }
 
 /* FS2CS compiles application VS+FS shaders, so the fused compute NIR must not
@@ -4353,6 +4274,7 @@ main(void)
    check_agx3b_block_store_rmw_draw_shape();
    check_app_shader_internal_and_slow_loop_unroll();
    check_stats_of_refusals(stats_path);
+   check_limits();
 
    unlink(stats_path);
    glsl_type_singleton_decref();

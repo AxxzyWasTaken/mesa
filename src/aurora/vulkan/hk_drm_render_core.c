@@ -300,24 +300,58 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
       return false;
    }
 
-   struct hk_drm_attachment_set staged = {0};
-   hk_drm_attachment_set_copy(&staged, set);
-
    uint64_t start = pointer;
    uint64_t end = pointer + size;
+   const uint32_t count = set->count;
 
-   /* Coalesce duplicate, overlapping, and adjacent image spans. Vulkan may
-    * bind depth/stencil planes or several image views into the same memory
-    * allocation, and the UAPI has a finite attachment count. */
-   for (uint32_t i = 0; i < staged.count;) {
-      const uint64_t current_start = staged.list[i].pointer;
-      const uint64_t current_size = staged.list[i].size;
+   /* Validate every existing span before mutating set->list so a corrupted
+    * later entry fails atomically, and locate the first overlapping or
+    * adjacent range in the same read-only pass. */
+   uint32_t first_hit = count;
+   for (uint32_t i = 0; i < count; ++i) {
+      const uint64_t current_start = set->list[i].pointer;
+      const uint64_t current_size = set->list[i].size;
       if (!hk_drm_attachment_span_valid(current_start, current_size)) {
          set->complete = false;
          return false;
       }
 
-      const uint64_t current_end = current_start + current_size;
+      if (first_hit == count) {
+         const uint64_t current_end = current_start + current_size;
+         if (!(end < current_start || current_end < start))
+            first_hit = i;
+      }
+   }
+
+   /* Fast path: disjoint span appends directly in-place without staging. */
+   if (first_hit == count) {
+      if (count >= HK_DRM_MAX_FRAGMENT_ATTACHMENTS) {
+         set->complete = false;
+         return false;
+      }
+
+      set->list[count] = (struct drm_asahi_attachment){
+         .pointer = start,
+         .size = size,
+      };
+      set->count = count + 1;
+      return true;
+   }
+
+   /* Coalesce duplicate, overlapping, and adjacent spans in-place. All
+    * existing entries were validated above, so updating set->list cannot
+    * fail mid-merge. */
+   {
+      const uint64_t hit_start = set->list[first_hit].pointer;
+      const uint64_t hit_end = hit_start + set->list[first_hit].size;
+      start = start < hit_start ? start : hit_start;
+      end = end > hit_end ? end : hit_end;
+   }
+
+   uint32_t new_count = count;
+   for (uint32_t i = first_hit + 1; i < new_count;) {
+      const uint64_t current_start = set->list[i].pointer;
+      const uint64_t current_end = current_start + set->list[i].size;
       if (end < current_start || current_end < start) {
          i++;
          continue;
@@ -325,19 +359,14 @@ hk_drm_attachment_set_add(struct hk_drm_attachment_set *set,
 
       start = start < current_start ? start : current_start;
       end = end > current_end ? end : current_end;
-      staged.list[i] = staged.list[--staged.count];
+      set->list[i] = set->list[--new_count];
    }
 
-   if (staged.count >= HK_DRM_MAX_FRAGMENT_ATTACHMENTS) {
-      set->complete = false;
-      return false;
-   }
-
-   staged.list[staged.count++] = (struct drm_asahi_attachment){
+   set->list[first_hit] = (struct drm_asahi_attachment){
       .pointer = start,
       .size = end - start,
    };
-   hk_drm_attachment_set_copy(set, &staged);
+   set->count = new_count;
    return true;
 }
 
@@ -392,8 +421,20 @@ hk_drm_attachment_set_can_add(const struct hk_drm_attachment_set *set,
        (count && !attachments))
       return false;
 
-   struct hk_drm_attachment_set trial = {0};
-   hk_drm_attachment_set_copy(&trial, set);
+   if (!count) {
+      for (uint32_t i = 0; i < set->count; ++i) {
+         if (!hk_drm_attachment_span_valid(set->list[i].pointer,
+                                           set->list[i].size))
+            return false;
+      }
+      return set->count <= limit;
+   }
+
+   struct hk_drm_attachment_set trial;
+   trial.count = set->count;
+   trial.complete = set->complete;
+   if (trial.count)
+      memcpy(trial.list, set->list, (size_t)trial.count * sizeof(trial.list[0]));
    for (uint32_t i = 0; i < trial.count; ++i) {
       if (!hk_drm_attachment_span_valid(trial.list[i].pointer,
                                         trial.list[i].size))

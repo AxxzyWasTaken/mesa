@@ -354,6 +354,27 @@ libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
    }
 }
 
+/* Batched software-tessellation prefix sum + index allocation across N draws
+ * without pipeline/clipper statistics counters. One 1024-thread workgroup per
+ * draw executes poly_prefix_sum() and atomic poly_heap_try_alloc_offs() in
+ * parallel so a tessellation batch emits one launch instead of N launches. */
+KERNEL(1024)
+libagx_prefix_sum_tess_batch(constant uint64_t *params, uint32_t count)
+{
+   local uint scratch[32];
+   uint draw = cl_group_id.x;
+   if (draw >= count)
+      return;
+
+   global struct poly_tess_params *p =
+      (global struct poly_tess_params *)(uintptr_t)params[draw];
+   uint64_t total = poly_prefix_sum(scratch, p->counts, p->nr_patches,
+                                    1 /* words */, 0 /* word */, 1024);
+
+   if (cl_local_id.x == 0)
+      tess_write_draw(p, total);
+}
+
 static inline bool
 line_stipple_clip_plane(float a, float b, float *t0, float *t1)
 {

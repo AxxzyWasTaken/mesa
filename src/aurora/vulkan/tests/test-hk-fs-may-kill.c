@@ -329,8 +329,10 @@ check_vs_prolog_mask(struct hk_device *dev)
       }
    }
 
-   /* Non-robust Vulkan vertex inputs populate binding/offset metadata for raw
-    * VBO coalescing only when the binding base is guaranteed 4-byte aligned. */
+   /* Vulkan vertex inputs populate binding/offset metadata for raw VBO
+    * coalescing and arm runtime bounds/alignment guards whenever robustness,
+    * missing soft faults, legacyVertexAttributes, or narrow-only bindings
+    * prevent proving those invariants statically. */
    {
       struct vk_vertex_input_state vi3 = {
          .bindings_valid = 1,
@@ -344,6 +346,11 @@ check_vs_prolog_mask(struct hk_device *dev)
       struct hk_shader vs3 = vs;
       vs3.info.vs.use_prolog = true;
       vs3.info.vs.attribs_read = 0x7;
+      BITSET_ZERO(vs3.info.vs.attrib_components_read);
+      BITSET_SET_RANGE(vs3.info.vs.attrib_components_read, 0, 11);
+
+      const uint64_t orig_features = dev->dev.params.features;
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
 
       struct hk_fast_link_key_vs key;
       hk_vs_link_key_build(
@@ -354,32 +361,82 @@ check_vs_prolog_mask(struct hk_device *dev)
          CHECK(key.prolog.attribs[slot].has_binding);
          CHECK(key.prolog.attribs[slot].binding == 0);
          CHECK(key.prolog.attribs[slot].has_offset);
+         CHECK(!key.prolog.attribs[slot].coalesce_runtime_bounds);
+         CHECK(!key.prolog.attribs[slot].coalesce_runtime_align);
       }
       CHECK(key.prolog.attribs[0].offset == 0);
       CHECK(key.prolog.attribs[1].offset == 12);
       CHECK(key.prolog.attribs[2].offset == 16);
 
-      /* Robust vertex inputs must disable coalescing. */
+      /* Without soft faults, non-robust inputs still arm runtime bounds. */
+      dev->dev.params.features &= ~DRM_ASAHI_FEATURE_SOFT_FAULTS;
+      hk_vs_link_key_build(
+         dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
+         false, &vi3, s20, NULL,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+      for (unsigned slot = 0; slot < 3; ++slot) {
+         CHECK(key.prolog.attribs[slot].has_offset);
+         CHECK(key.prolog.attribs[slot].coalesce_runtime_bounds);
+         CHECK(!key.prolog.attribs[slot].coalesce_runtime_align);
+      }
+      dev->dev.params.features |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
+
+      /* Robust vertex inputs keep has_offset and arm runtime bounds. */
       dev->vk.enabled_features.robustBufferAccess = true;
       hk_vs_link_key_build(
          dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
          false, &vi3, s20, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
       dev->vk.enabled_features.robustBufferAccess = false;
-      for (unsigned slot = 0; slot < 3; ++slot)
-         CHECK(!key.prolog.attribs[slot].has_offset);
+      for (unsigned slot = 0; slot < 3; ++slot) {
+         CHECK(key.prolog.attribs[slot].has_offset);
+         CHECK(key.prolog.attribs[slot].coalesce_runtime_bounds);
+         CHECK(!key.prolog.attribs[slot].coalesce_runtime_align);
+      }
+      {
+         struct agx_shader_part part = {0};
+         compile_vs_prolog(dev, &key.prolog, &part);
+         CHECK(part.info.binary_size > 0);
+         free(part.binary);
+      }
 
-      /* legacyVertexAttributes must disable coalescing even on 32-bit bindings. */
+      /* legacyVertexAttributes keeps has_offset and arms runtime alignment. */
       dev->vk.enabled_features.legacyVertexAttributes = true;
       hk_vs_link_key_build(
          dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
          false, &vi3, s20, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
       dev->vk.enabled_features.legacyVertexAttributes = false;
-      for (unsigned slot = 0; slot < 3; ++slot)
-         CHECK(!key.prolog.attribs[slot].has_offset);
+      for (unsigned slot = 0; slot < 3; ++slot) {
+         CHECK(key.prolog.attribs[slot].has_offset);
+         CHECK(!key.prolog.attribs[slot].coalesce_runtime_bounds);
+         CHECK(key.prolog.attribs[slot].coalesce_runtime_align);
+      }
+      {
+         struct agx_shader_part part = {0};
+         compile_vs_prolog(dev, &key.prolog, &part);
+         CHECK(part.info.binary_size > 0);
+         free(part.binary);
+      }
 
-      /* 16-bit-only binding cannot assume 4-byte base alignment under Vulkan spec. */
+      /* Generated vertex buffers clear coalescing metadata and runtime flags. */
+      dev->vk.enabled_features.robustBufferAccess = true;
+      dev->vk.enabled_features.legacyVertexAttributes = true;
+      hk_vs_link_key_build(
+         dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
+         false, &vi3, s20, NULL,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
+      dev->vk.enabled_features.robustBufferAccess = false;
+      dev->vk.enabled_features.legacyVertexAttributes = false;
+      hk_vs_link_key_generated_vb(&vs3, &vi3, BITFIELD_BIT(0), true, &key);
+      for (unsigned slot = 0; slot < 3; ++slot) {
+         CHECK(key.prolog.attribs[slot].stride_in_base);
+         CHECK(!key.prolog.attribs[slot].has_offset);
+         CHECK(!key.prolog.attribs[slot].coalesce_runtime_bounds);
+         CHECK(!key.prolog.attribs[slot].coalesce_runtime_align);
+      }
+
+      /* 16-bit-only binding keeps has_offset and arms runtime alignment. */
       struct vk_vertex_input_state vi16 = {
          .bindings_valid = 1,
          .attributes_valid = 0x3,
@@ -389,12 +446,25 @@ check_vs_prolog_mask(struct hk_device *dev)
       };
       const uint16_t s8[MESA_VK_MAX_VERTEX_BINDINGS] = {8};
       vs3.info.vs.attribs_read = 0x3;
+      BITSET_ZERO(vs3.info.vs.attrib_components_read);
+      BITSET_SET_RANGE(vs3.info.vs.attrib_components_read, 0, 7);
       hk_vs_link_key_build(
          dev, &vs3, true, MESA_PRIM_TRIANGLES, true, false, AGX_INDEX_SIZE_U32,
          false, &vi16, s8, NULL,
          VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT, &key);
-      CHECK(!key.prolog.attribs[0].has_offset);
-      CHECK(!key.prolog.attribs[1].has_offset);
+      for (unsigned slot = 0; slot < 2; ++slot) {
+         CHECK(key.prolog.attribs[slot].has_offset);
+         CHECK(!key.prolog.attribs[slot].coalesce_runtime_bounds);
+         CHECK(key.prolog.attribs[slot].coalesce_runtime_align);
+      }
+      {
+         struct agx_shader_part part = {0};
+         compile_vs_prolog(dev, &key.prolog, &part);
+         CHECK(part.info.binary_size > 0);
+         free(part.binary);
+      }
+
+      dev->dev.params.features = orig_features;
    }
 
    /* A prolog remapping a triangle strip with adjacency orders odd triangles

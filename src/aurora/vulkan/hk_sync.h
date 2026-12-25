@@ -794,6 +794,8 @@ struct hk_sync_vdm_att {
    uint64_t read_img_bloom;
    /* The render's written_atts are complete (atts_exact, no memory writes). */
    bool atts_exact;
+   /* The render was of kind HK_SYNC_GFX_MEM when it was submitted. */
+   bool writes_memory;
    struct hk_sync_att_list written_atts;
 };
 
@@ -1847,6 +1849,9 @@ void hk_sync_replace_tail_vdms(struct hk_cmd_buffer *cmd,
 void hk_sync_hoist_vdm_before(struct hk_cmd_buffer *cmd, struct hk_cs *a,
                               struct hk_cs *const *hoisted, unsigned count,
                               struct hk_cs *c);
+void hk_sync_hoist_cdm_before_vdm(struct hk_cmd_buffer *cmd,
+                                  struct hk_cs *vdm_cs,
+                                  struct hk_cs *cdm_cs);
 
 /* M5: merging compute stream from into the adjacent stream into would make
  * the work into already holds wait for a render it does not wait for. */

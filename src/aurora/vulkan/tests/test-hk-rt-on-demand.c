@@ -181,7 +181,6 @@ rt_state_absent(const struct hk_device *dev)
    return !dev->g17p_native_as && !dev->gen1_native_rq &&
           !dev->gen1_rq_code && !dev->gen1_rq_ift && !dev->gen1_rq_state &&
           !dev->gen1_rq_compact_state &&
-          !dev->gen1_vertex_directory &&
           !dev->gen1_as_lock_ready;
 }
 
@@ -193,7 +192,7 @@ rt_resources_released(const struct hk_device *dev)
           !dev->gen1_rq_state && !dev->gen1_rq_compact_state &&
           !dev->gen1_rq_code_alias &&
           !dev->gen1_rq_maps && !dev->gen1_rq_bound_maps &&
-          !dev->gen1_vertex_directory && !dev->gen1_as_metadata &&
+          !dev->gen1_as_metadata &&
           !dev->gen1_as_addresses && !dev->gen1_as_lock_ready &&
           !dev->gen1_as_ids &&
           bo_live == 0 && va_live == 0;
@@ -292,14 +291,15 @@ test_device_without_rt(const char *name, enum agx_chip chip, uint64_t kernel,
    T(what, va_allocs == 0 && bo_creates == 0 && binds == 0);
    snprintf(what, sizeof(what), "%s: queue reserves no render SCS", name);
    T(what, !dev->gen1_native_rq);
-   /* The software layout, with the Morton sort one dispatch per pass as on
-    * every device (hk_acceleration_structure.c). */
+   /* The software layout shares the 4-key Morton sort and H-PLOC tuning with
+    * the native builders (hk_acceleration_structure.c). */
    snprintf(what, sizeof(what), "%s: software AS layout", name);
    T(what, dev->accel_struct_args.bvh_bounds_offset != 0x50 &&
               dev->accel_struct_args.has_update &&
               dev->accel_struct_args.morton_phase_dispatch &&
-              dev->accel_struct_args.morton_sort_kvs_per_thread == 2 &&
-              !dev->accel_struct_args.hploc_short_search_tlas);
+              dev->accel_struct_args.morton_sort_kvs_per_thread == 4 &&
+              dev->accel_struct_args.hploc_shuffle_max_leaves == 4096 &&
+              dev->accel_struct_args.hploc_short_search_tlas);
    hk_device_finish_accel_struct_state(dev);
    snprintf(what, sizeof(what), "%s: finish touches nothing", name);
    T(what, unbinds == 0 && rt_resources_released(dev) &&
@@ -400,7 +400,7 @@ test_device_with_rt(const char *name, const struct vk_features *features)
    snprintf(what, sizeof(what), "%s: user image and AS tables", name);
    T(what, dev->gen1_rq_ift && dev->gen1_rq_state && dev->gen1_rq_compact_state &&
               dev->gen1_as_lock_ready &&
-              dev->gen1_vertex_directory && dev->gen1_as_metadata &&
+              dev->gen1_as_metadata &&
               dev->gen1_as_addresses);
    snprintf(what, sizeof(what), "%s: native AS layout", name);
    T(what, dev->accel_struct_args.bvh_bounds_offset == 0x50 &&

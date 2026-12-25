@@ -83,6 +83,7 @@ vk_command_buffer_reset(struct vk_command_buffer *command_buffer)
    command_buffer->record_result_line = 0;
    command_buffer->last_graphics_pipeline = NULL;
    vk_command_buffer_reset_render_pass(command_buffer);
+   command_buffer->defer_cmd = NULL;
    if (command_buffer->cmd_queue.ctx)
       vk_cmd_queue_reset(&command_buffer->cmd_queue);
    vk_meta_object_list_reset(command_buffer->base.device,

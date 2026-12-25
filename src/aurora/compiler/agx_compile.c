@@ -1564,16 +1564,6 @@ agx_emit_local_store_pixel(agx_builder *b, nir_intrinsic_instr *instr)
    bool explicit = nir_intrinsic_explicit_coord(instr);
    const bool hold_colour = agx_background_holds_colour(b->shader);
 
-   /* TODO: Reverse-engineer interactions with MRT */
-   if (hold_colour) {
-      if (!(b->shader->already_pixel_waited & 0xC)) {
-         agx_wait_pix(b, 0xC);
-         b->shader->already_pixel_waited |= 0xC;
-      }
-   } else if (b->shader->stage == MESA_SHADER_FRAGMENT) {
-      agx_wait_pixel_mask(b, 0xC);
-   }
-
    enum agx_format format = agx_format_for_pipe(nir_intrinsic_format(instr));
 
    agx_index packed[4] = {agx_null()};
@@ -1648,6 +1638,18 @@ agx_emit_local_store_pixel(agx_builder *b, nir_intrinsic_instr *instr)
        !nir_src_is_const(instr->src[1]) &&
        agx_store_mask_already_applied(instr))
       sample = agx_immediate(0xff);
+
+   /* Emit the colour-write pixel wait right before ST_TILE so pure-ALU format
+    * packing (fltnorm, pack_rgb10a2, f32->f16, integer byte packing) executes
+    * outside the pixel-ordering lock. */
+   if (hold_colour) {
+      if (!(b->shader->already_pixel_waited & 0xC)) {
+         agx_wait_pix(b, 0xC);
+         b->shader->already_pixel_waited |= 0xC;
+      }
+   } else if (b->shader->stage == MESA_SHADER_FRAGMENT) {
+      agx_wait_pixel_mask(b, 0xC);
+   }
 
    agx_instr *st = agx_st_tile(b, collected, sample,
                                coords, format,
@@ -2325,6 +2327,59 @@ agx_emit_unpack_local_pixel(agx_builder *b, agx_index dest,
    agx_index word = agx_src_index(&instr->src[0]);
    agx_index halves[4] = {agx_null()};
    for (unsigned i = 0; i < DIV_ROUND_UP(nr_comps, 2); ++i) {
+      halves[i] = agx_temp(b->shader, AGX_SIZE_16);
+      agx_subdivide_to(b, halves[i], word, i);
+   }
+
+   agx_unpack_normalized_halves_agx3(b, dest, halves, format, nr_comps,
+                                     nir_def_components_read(&instr->def));
+}
+
+/*
+ * Decode one raw 32-bit word into normalized or packed float lanes using
+ * AGX3's native `normflt` or `unpack` instructions. Used by coalesced raw
+ * VBO loads so native-converted vertex formats keep both fewer device loads
+ * and 0-ULP hardware conversion.
+ */
+static void
+agx_emit_unpack_format(agx_builder *b, agx_index dest,
+                       nir_intrinsic_instr *instr)
+{
+   const unsigned nr_comps = instr->def.num_components;
+   const enum agx_format format =
+      agx_format_for_pipe(nir_intrinsic_format(instr));
+
+   assert(agx_isa_is_agx3(b->shader->key->dev.encoding));
+   assert(dest.size == AGX_SIZE_32);
+   assert(instr->src[0].ssa->num_components == 1 &&
+          instr->src[0].ssa->bit_size == 32);
+
+   agx_index word = agx_src_index(&instr->src[0]);
+
+   if (format == AGX_FORMAT_RGB10A2 || format == AGX_FORMAT_RG11B10F) {
+      const unsigned lanes = format == AGX_FORMAT_RG11B10F ? 3 : 4;
+      assert(nr_comps >= 1 && nr_comps <= lanes);
+      if (nr_comps == lanes) {
+         agx_unpack_rgb10a2_agx3_to(b, dest, word)->format = format;
+         agx_emit_cached_split(b, dest, lanes);
+      } else {
+         agx_index tmp = agx_vec_temp(b->shader, AGX_SIZE_32, lanes);
+         agx_unpack_rgb10a2_agx3_to(b, tmp, word)->format = format;
+         agx_index channels[4] = {agx_null()};
+         agx_emit_split(b, channels, tmp, lanes);
+         agx_emit_collect_to(b, dest, nr_comps, channels);
+      }
+      return;
+   }
+
+   const bool norm16 =
+      format == AGX_FORMAT_U16NORM || format == AGX_FORMAT_S16NORM;
+   assert(norm16 || format == AGX_FORMAT_U8NORM || format == AGX_FORMAT_S8NORM);
+   assert(nr_comps >= 1 && nr_comps <= (norm16 ? 2u : 4u));
+
+   const unsigned nr_halves = norm16 ? nr_comps : DIV_ROUND_UP(nr_comps, 2u);
+   agx_index halves[4] = {agx_null()};
+   for (unsigned i = 0; i < nr_halves; ++i) {
       halves[i] = agx_temp(b->shader, AGX_SIZE_16);
       agx_subdivide_to(b, halves[i], word, i);
    }
@@ -4327,6 +4382,10 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_unpack_local_pixel_agx:
       agx_emit_unpack_local_pixel(b, dst, instr);
+      return NULL;
+
+   case nir_intrinsic_unpack_format_agx:
+      agx_emit_unpack_format(b, dst, instr);
       return NULL;
 
    case nir_intrinsic_load_sample_groups_agx: {
@@ -24152,6 +24211,7 @@ after_schedule:
 
    AGX_PASS(ctx, agx3_sink_vertex_outputs);
    AGX_PASS(ctx, agx3_fuse_vertex_output_alu);
+   AGX_PASS(ctx, agx3_shrink_pixel_locks);
    AGX_PASS(ctx, agx3_order_g17p_mrt_tile_ops);
    AGX_PASS(ctx, agx3_bank_scalar_tile_store_inputs);
    AGX_PASS(ctx, agx3_mark_implicit_tex_coord_staging);

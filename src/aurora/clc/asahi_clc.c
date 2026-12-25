@@ -512,10 +512,12 @@ target_supports_program(const char *target, const nir_function *func)
           !strcmp(func->name, "libagx_merge_occlusion") ||
           /* Software tessellation */
           !strcmp(func->name, "libagx_tess_setup_indirect") ||
+          !strcmp(func->name, "libagx_tess_setup_indirect_batch") ||
           !strcmp(func->name, "libagx_tess_isoline") ||
           !strcmp(func->name, "libagx_tess_tri") ||
           !strcmp(func->name, "libagx_tess_quad") ||
           !strcmp(func->name, "libagx_prefix_sum_tess") ||
+          !strcmp(func->name, "libagx_prefix_sum_tess_batch") ||
           !strcmp(func->name, "libagx_draw_without_adj") ||
           /* Materialises an adjacency decomposition as an index buffer, which
            * is the only remap a G17P hardware vertex shader observes: it reads

@@ -28,7 +28,6 @@
 #include "util/cache_ops.h"
 #include "hk_agx3_as_layout.h"
 #include "util/hash_table.h"
-#include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "hk_gen1_rt_indirect_contract.h"
 #include "aurora/lib/agx3b_grid_helper_core.h"
 #include "aurora/lib/agx_device_aurora.h"
@@ -72,29 +71,6 @@ static const uint32_t soft_refit_ir_spv[] = {
 #include "bvh/hk_bvh_soft_refit_ir.spv.h"
 };
 
-
-static const uint32_t vertex_table_spv[] = {
-#include "bvh/hk_vertex_table.spv.h"
-};
-
-static const uint32_t vertex_table_geometry_spv[] = {
-#include "bvh/hk_vertex_table_geometry.spv.h"
-};
-
-struct hk_vertex_table_layout {
-   uint64_t offset, bytes;
-   uint32_t geometry_count, primitives, vertices_offset;
-};
-
-struct hk_vertex_table_args {
-   uint64_t leaves, table;
-   uint32_t leaf_count, geometry_count, vertices_offset, leaf_stride;
-   uint64_t header;
-   uint32_t dense, pad;
-};
-static_assert(offsetof(struct vk_ir_header, active_leaf_count) == 24,
-              "vertex_table.comp reads the active leaf count");
-
 static const uint32_t agx3_node_spv[] = {
 #include "bvh/hk_agx3_gen1_leaf.spv.h"
 };
@@ -115,8 +91,12 @@ static const uint32_t agx3_envelope_batched_spv[] = {
 #include "bvh/hk_agx3_gen1_envelope_batched.spv.h"
 };
 
-static const uint32_t agx3_gen1_batch_build_leaf_spv[] = {
-#include "bvh/hk_agx3_gen1_batch_build_leaf.spv.h"
+static const uint32_t agx3_gen1_range_batch_build_leaf_spv[] = {
+#include "bvh/hk_agx3_gen1_range_batch_build_leaf.spv.h"
+};
+
+static const uint32_t soft_range_batch_build_leaf_spv[] = {
+#include "bvh/hk_soft_range_batch_build_leaf.spv.h"
 };
 
 static const uint32_t agx3_gen1_leaf_morton_spv[] = {
@@ -1641,28 +1621,6 @@ hk_agx3_retained_offset(const struct vk_acceleration_structure_build_state *stat
           ? (uint64_t)state->leaf_node_count * 80 : 0), 8);
 }
 
-/* Whether any structure of the device can have a vertex table. */
-static bool
-hk_vertex_tables_enabled(const struct hk_device *dev)
-{
-   return dev->g17p_native_as && dev->gen1_vertex_directory &&
-          dev->vk.enabled_features.rayTracingPositionFetch;
-}
-
-static bool
-hk_vertex_table_wanted(const struct hk_device *dev,
-                       const struct vk_acceleration_structure_build_state *state)
-{
-   return hk_vertex_tables_enabled(dev) &&
-          vk_get_as_geometry_type(state->build_info) == VK_GEOMETRY_TYPE_TRIANGLES_KHR &&
-          /* Hit-object position fetch is part of invocation reorder and does
-           * not require the position-fetch AS build flag. Retain the same
-           * native vertex table for that feature as for explicit data access. */
-          ((state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_KHR) ||
-           dev->vk.enabled_features.rayTracingInvocationReorder) &&
-          state->build_info->geometryCount > 0;
-}
-
 static VkDeviceSize
 hk_get_native_as_size(const struct vk_acceleration_structure_build_state *state)
 {
@@ -1679,35 +1637,13 @@ hk_get_native_as_size(const struct vk_acceleration_structure_build_state *state)
           ? (uint64_t)state->leaf_node_count * 80 : 0);
 }
 
-static bool
-hk_vertex_table_layout(const struct hk_device *dev,
-                       const struct vk_acceleration_structure_build_state *state,
-                       struct hk_vertex_table_layout *out)
-{
-   if (!hk_vertex_table_wanted(dev, state))
-      return false;
-   const uint64_t base = hk_get_native_as_size(state);
-   if (!base)
-      return false;
-   out->offset = ALIGN_POT(base, UINT64_C(16));
-   out->geometry_count = state->build_info->geometryCount;
-   out->primitives = state->leaf_node_count;
-   out->vertices_offset = ALIGN_POT(16 + 4 * out->geometry_count, 16);
-   out->bytes = (uint64_t)out->vertices_offset + (uint64_t)out->primitives * 36;
-   return true;
-}
-
 static VkDeviceSize
 hk_get_as_size(VkDevice _device,
                const struct vk_acceleration_structure_build_state *state)
 {
    VK_FROM_HANDLE(hk_device, dev, _device);
-   if (dev->g17p_native_as) {
-      struct hk_vertex_table_layout table;
-      if (hk_vertex_table_layout(dev, state, &table))
-         return table.offset + table.bytes;
+   if (dev->g17p_native_as)
       return hk_get_native_as_size(state);
-   }
    return hk_as_size(vk_get_as_geometry_type(state->build_info),
                      state->leaf_node_count, hk_soft_as_updateable(state));
 }
@@ -1785,8 +1721,6 @@ hk_encode_as(VkCommandBuffer commandBuffer,
                              internal_bound + state->leaf_node_count, 1, 1);
 }
 
-static void hk_write_buffer_cp(VkCommandBuffer commandBuffer, VkDeviceAddress addr,
-                               void *data, uint32_t size);
 static void hk_soft_as_dispatch(VkCommandBuffer commandBuffer,
                                 const struct hk_soft_copy_args *args,
                                 uint32_t threads);
@@ -2071,250 +2005,6 @@ hk_encode_soft_batch(VkCommandBuffer commandBuffer, struct vk_device *device,
          vk_command_buffer_set_error(&cmd->vk, result);
    }
 }
-static void hk_agx3_dispatch_batched_groups(VkCommandBuffer, struct vk_device *,
-                                            VkPipeline, VkPipelineLayout, uint64_t,
-                                            uint64_t, uint32_t, uint32_t, uint32_t);
-
-static uint64_t
-hk_vertex_table_directory(struct hk_cmd_buffer *cmd, struct vk_acceleration_structure *as)
-{
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const uint32_t id = hk_gen1_as_id(dev, as);
-   if (!id) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-      return 0;
-   }
-
-   simple_mtx_lock(&dev->gen1_as_lock);
-   void *entry = hk_gen1_sparse_entry(dev, &dev->gen1_vertex_directory_pages, id);
-   simple_mtx_unlock(&dev->gen1_as_lock);
-   if (!entry) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
-      return 0;
-   }
-
-   hk_cmd_buffer_retain_bo(cmd, dev->gen1_vertex_directory);
-   return AGX_GEN1_VERTEX_DIRECTORY_VA + (uint64_t)id * 16;
-}
-
-bool
-hk_vertex_table_entry(struct hk_cmd_buffer *cmd, struct vk_acceleration_structure *as,
-                      uint64_t *address)
-{
-   if (!hk_vertex_tables_enabled(hk_cmd_buffer_device(cmd))) {
-      *address = 0;
-      return true;
-   }
-
-   *address = hk_vertex_table_directory(cmd, as);
-   return *address != 0;
-}
-
-static void
-hk_vertex_table_publish(VkCommandBuffer commandBuffer,
-                        struct vk_acceleration_structure *as,
-                        const struct hk_vertex_table_layout *table)
-{
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   const uint64_t directory = hk_vertex_table_directory(cmd, as);
-   if (!directory)
-      return;
-   const uint64_t table_va = hk_as_native_va(as) + table->offset;
-   uint32_t entry[4] = {(uint32_t)table_va, (uint32_t)(table_va >> 32),
-                        table->geometry_count, table->primitives};
-   hk_write_buffer_cp(commandBuffer, directory, entry, sizeof(entry));
-}
-
-/* The vertex table of a state of a batch whose update-ness matches `updates`. */
-static bool
-hk_vertex_table_of(const struct hk_device *dev,
-                   const struct vk_acceleration_structure_build_state *state,
-                   bool updates, struct hk_vertex_table_layout *table)
-{
-   if ((state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE) != updates ||
-       !hk_vertex_table_layout(dev, state, table))
-      return false;
-
-   /* The retained jobs of a structure updated in place are where its build put
-    * them. With smaller counts than those of the build, the table would be on
-    * top of them: put it at the end instead, where the build has its own. */
-   VK_FROM_HANDLE(vk_acceleration_structure, dst,
-                  state->build_info->dstAccelerationStructure);
-   if (updates && state->build_info->srcAccelerationStructure ==
-                     state->build_info->dstAccelerationStructure &&
-       table->offset + table->bytes <= dst->size)
-      table->offset = ROUND_DOWN_TO(dst->size - table->bytes, UINT64_C(16));
-   return true;
-}
-
-/* Fill the vertex tables of every non-indirect state of a batch straight from
- * their geometries in one launch: positions, bases, headers and directory
- * entries. It reads only the application's build inputs and writes only the
- * tables and the directory, so it needs no barrier against the build. */
-static void
-hk_vertex_tables_from_geometry(VkCommandBuffer commandBuffer,
-                               const struct vk_acceleration_structure_build_state *states,
-                               uint32_t build_count, bool updates,
-                               uint32_t task_count, uint64_t total_groups)
-{
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const uint64_t tasks_bytes =
-      (uint64_t)task_count * sizeof(struct hk_vertex_table_geometry_args);
-   if (total_groups > UINT32_MAX || tasks_bytes + task_count * 4ull > UINT32_MAX) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
-   VkPipeline pipeline;
-   VkPipelineLayout layout;
-   VkResult result = get_pipeline_spv(dev, "hk-vertex-table-geometry",
-                                      vertex_table_geometry_spv,
-                                      sizeof(vertex_table_geometry_spv),
-                                      sizeof(struct hk_vertex_table_geometry_batch_args),
-                                      &pipeline, &layout);
-   if (result != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd->vk, result);
-      return;
-   }
-   struct agx_ptr upload = hk_pool_alloc(cmd, tasks_bytes + task_count * 4ull, 8);
-   if (!upload.cpu) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
-   struct hk_vertex_table_geometry_args *tasks = upload.cpu;
-   uint32_t *group_ends = (uint32_t *)((uint8_t *)upload.cpu + tasks_bytes);
-   uint32_t t = 0, cursor = 0;
-   for (uint32_t i = 0; i < build_count; ++i) {
-      const struct vk_acceleration_structure_build_state *state = &states[i];
-      struct hk_vertex_table_layout table;
-      if (!hk_vertex_table_of(dev, state, updates, &table) || state->indirect_addr)
-         continue;
-      VK_FROM_HANDLE(vk_acceleration_structure, dst,
-                     state->build_info->dstAccelerationStructure);
-      const uint64_t directory = hk_vertex_table_directory(cmd, dst);
-      if (!directory)
-         return;
-      const VkAccelerationStructureBuildGeometryInfoKHR *info = state->build_info;
-      uint32_t first = 0;
-      for (uint32_t g = 0; g < info->geometryCount; ++g) {
-         const VkAccelerationStructureBuildRangeInfoKHR *range = &state->build_range_infos[g];
-         tasks[t] = (struct hk_vertex_table_geometry_args){
-            .geometry = vk_fill_geometry_data(info->type, first, g,
-               info->pGeometries ? &info->pGeometries[g] : info->ppGeometries[g], range),
-            .table = hk_as_native_va(dst) + table.offset,
-            .directory = g == 0 ? directory : 0,
-            .header = {LIBAGX_GEN1_VERTEX_TABLE_MAGIC, table.geometry_count,
-                       table.vertices_offset, table.primitives},
-            .primitive_count = range->primitiveCount,
-         };
-         /* Every geometry gets a group, so that empty ones store their base. */
-         cursor += MAX2(DIV_ROUND_UP(range->primitiveCount, 64u), 1u);
-         group_ends[t++] = cursor;
-         first += range->primitiveCount;
-      }
-   }
-   assert(t == task_count && cursor == total_groups);
-   hk_agx3_dispatch_batched_groups(commandBuffer, &dev->vk, pipeline, layout, upload.gpu,
-                                   upload.gpu + tasks_bytes, task_count, cursor, 64u);
-}
-
-/* Build the vertex tables of every state of a batch whose update-ness matches
- * `updates`. Tables of structures whose ranges are on the host come from their
- * geometries in one launch. Indirect builds know their ranges only on the
- * device, so theirs come from the IR leaves: all header writes, one barrier
- * (the leaves are visible already; the fills read the bases), then every fill
- * and directory entry. A directory entry does not read its table: both are
- * build writes that the application's dependency on the build covers. */
-static void
-hk_vertex_tables_build(VkCommandBuffer commandBuffer,
-                       const struct vk_acceleration_structure_build_state *states,
-                       uint32_t build_count, bool updates)
-{
-   VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   bool any_indirect = false;
-   uint32_t task_count = 0;
-   uint64_t total_groups = 0;
-   for (uint32_t i = 0; i < build_count; ++i) {
-      const struct vk_acceleration_structure_build_state *state = &states[i];
-      VK_FROM_HANDLE(vk_acceleration_structure, dst,
-                     state->build_info->dstAccelerationStructure);
-      struct hk_vertex_table_layout table;
-      if (!hk_vertex_table_of(dev, state, updates, &table))
-         continue;
-      if (table.offset + table.bytes > dst->size) {
-         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-         return;
-      }
-      if (!state->indirect_addr) {
-         task_count += table.geometry_count;
-         for (uint32_t g = 0; g < table.geometry_count; ++g)
-            total_groups += MAX2(DIV_ROUND_UP(state->build_range_infos[g].primitiveCount, 64u), 1u);
-         continue;
-      }
-      /* The header and the per-geometry primitive bases are contiguous, so
-       * the first write carries the header and the first 24 bases. */
-      uint64_t va = hk_as_native_va(dst) + table.offset;
-      uint32_t words[28] = {LIBAGX_GEN1_VERTEX_TABLE_MAGIC, table.geometry_count,
-                            table.vertices_offset, table.primitives};
-      uint32_t n = 4, running = 0;
-      for (uint32_t g = 0; g < table.geometry_count; ++g) {
-         words[n++] = running;
-         running += state->build_range_infos[g].primitiveCount;
-         if (n == ARRAY_SIZE(words) || g + 1 == table.geometry_count) {
-            hk_write_buffer_cp(commandBuffer, va, words, n * 4);
-            va += n * 4;
-            n = 0;
-         }
-      }
-      any_indirect = true;
-   }
-   if (task_count) {
-      hk_vertex_tables_from_geometry(commandBuffer, states, build_count, updates,
-                                     task_count, total_groups);
-      if (vk_command_buffer_has_error(&cmd->vk))
-         return;
-   }
-   if (!any_indirect)
-      return;
-
-   VkPipeline pipeline;
-   VkPipelineLayout layout;
-   VkResult result = get_pipeline_spv(dev, "hk-vertex-table", vertex_table_spv,
-                                      sizeof(vertex_table_spv),
-                                      sizeof(struct hk_vertex_table_args),
-                                      &pipeline, &layout);
-   if (result != VK_SUCCESS) {
-      vk_command_buffer_set_error(&cmd->vk, result);
-      return;
-   }
-   vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
-   for (uint32_t i = 0; i < build_count; ++i) {
-      const struct vk_acceleration_structure_build_state *state = &states[i];
-      VK_FROM_HANDLE(vk_acceleration_structure, dst,
-                     state->build_info->dstAccelerationStructure);
-      struct hk_vertex_table_layout table;
-      if (!hk_vertex_table_of(dev, state, updates, &table) || !state->indirect_addr)
-         continue;
-      const struct hk_vertex_table_args args = {
-         .leaves = state->build_info->scratchData.deviceAddress + state->scratch.ir_offset,
-         .table = hk_as_native_va(dst) + table.offset,
-         .leaf_count = table.primitives,
-         .geometry_count = table.geometry_count,
-         .vertices_offset = table.vertices_offset,
-         .leaf_stride = sizeof(struct vk_ir_triangle_node),
-         .header = state->build_info->scratchData.deviceAddress +
-                   state->scratch.header_offset,
-         .dense = vk_dense_indirect_leaf_count(state) != 0,
-      };
-      /* Publishes in between are write dispatches with their own pipeline. */
-      vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-      vk_common_CmdPushConstants(commandBuffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                 sizeof(args), &args);
-      hk_cmd_dispatch_unaligned(commandBuffer, table.primitives, 1, 1);
-      hk_vertex_table_publish(commandBuffer, dst, &table);
-   }
-}
 
 static void
 hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
@@ -2470,7 +2160,6 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
          /* Keep the jobs of any full builds that can be updated, step by step
           * together across the batch. */
          hk_agx3_refit_save_batch(commandBuffer, states, build_count);
-         hk_vertex_tables_build(commandBuffer, states, build_count, false);
       } else if (items != stack_items) {
          free(items);
       }
@@ -2483,7 +2172,7 @@ hk_encode(VkCommandBuffer commandBuffer, struct vk_device *device,
 
 /* A triangle update runs its own leaf pass (agx3_refit_leaf.comp) instead of
  * generating IR leaves: not for indirect builds, whose ranges are on the
- * device. A vertex table then comes from the geometries as well. */
+ * device. */
 static bool
 hk_agx3_refit_skips_leaves(const struct hk_device *dev,
                            const struct vk_acceleration_structure_build_state *state)
@@ -2660,9 +2349,7 @@ hk_agx3_dispatch_batched_phase(VkCommandBuffer commandBuffer,
                  sizeof(struct hk_agx3_refit_prepare_batch_args) ==
                     sizeof(struct hk_agx3_refit_encode_batch_args) &&
                  sizeof(struct hk_agx3_refit_prepare_batch_args) ==
-                    sizeof(struct hk_agx3_refit_direct_batch_args) &&
-                 sizeof(struct hk_agx3_refit_prepare_batch_args) ==
-                    sizeof(struct hk_vertex_table_geometry_batch_args),
+                    sizeof(struct hk_agx3_refit_direct_batch_args),
                  "GEN1 batch push layout");
    assert(push_size <= sizeof(push));
    vk_common_CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
@@ -3804,7 +3491,6 @@ hk_cmd_refit_agx3(VkCommandBuffer commandBuffer, struct vk_device *device,
       }
    }
 
-   hk_vertex_tables_build(commandBuffer, states, build_count, true);
    result = VK_SUCCESS;
 out:
    if (items != stack_items)
@@ -3902,33 +3588,36 @@ hk_init_update_scratch(VkCommandBuffer commandBuffer,
    return initialized;
 }
 
-struct hk_gen1_leaf_task {
+struct hk_leaf_geom_task {
    struct leaf_args leaf;
-   uint32_t first;
    uint32_t count;
-};
-
-struct hk_gen1_leaf_batch_consts {
-   uint64_t tasks;
-   uint32_t single_geom;
    uint32_t pad;
 };
 
+struct hk_leaf_range_batch_consts {
+   uint64_t tasks;
+   uint64_t group_ends;
+   uint32_t task_count;
+   uint32_t base_group;
+};
+
 static VkResult
-hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
-                             struct vk_meta_device *meta,
-                             const struct vk_acceleration_structure_build_args *args,
-                             struct vk_acceleration_structure_build_state *states,
-                             uint32_t build_count, uint32_t build_flags)
+hk_build_leaves_range_batched(VkCommandBuffer commandBuffer,
+                              struct vk_device *device,
+                              struct vk_meta_device *meta,
+                              const struct vk_acceleration_structure_build_args *args,
+                              struct vk_acceleration_structure_build_state *states,
+                              uint32_t build_count, uint32_t build_flags,
+                              const uint32_t *spv, size_t spv_size)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   static_assert(sizeof(struct hk_gen1_leaf_task) == 96, "leaf task shader ABI");
-   static_assert(offsetof(struct hk_gen1_leaf_task, first) == 88, "leaf task first ABI");
-   static_assert(sizeof(struct hk_gen1_leaf_batch_consts) == 16, "leaf batch consts ABI");
+   static_assert(sizeof(struct hk_leaf_geom_task) == 96, "leaf geom task shader ABI");
+   static_assert(offsetof(struct hk_leaf_geom_task, count) == 88, "leaf geom task count ABI");
+   static_assert(sizeof(struct hk_leaf_range_batch_consts) == 24, "leaf range batch consts ABI");
    assert(args->subgroup_size == 32);
 
    uint64_t task_count = 0;
-   uint32_t non_empty_geoms = 0;
+   uint64_t total_groups = 0;
    uint32_t single_prims = 0;
    for (unsigned i = 0; i < build_count; ++i) {
       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
@@ -3939,43 +3628,51 @@ hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
          uint32_t count = states[i].build_range_infos[j].primitiveCount;
          if (!count)
             continue;
-         non_empty_geoms++;
+         task_count++;
          single_prims = count;
-         task_count += DIV_ROUND_UP((uint64_t)count, 32);
+         total_groups += DIV_ROUND_UP((uint64_t)count, 32);
       }
    }
    if (!task_count)
       return VK_SUCCESS;
-
-   const uint32_t limit = MIN2(device->physical->properties.maxComputeWorkGroupCount[0],
-                               UINT32_MAX / 32);
-   const bool single_geom = non_empty_geoms == 1 && task_count <= limit;
-   const uint64_t upload_tasks = single_geom ? 1 : task_count;
-   if (upload_tasks > SIZE_MAX / sizeof(struct hk_gen1_leaf_task))
+   if (task_count > SIZE_MAX / sizeof(struct hk_leaf_geom_task))
       return VK_ERROR_OUT_OF_HOST_MEMORY;
-   if (upload_tasks > UINT32_MAX / sizeof(struct hk_gen1_leaf_task))
+   if (task_count > UINT32_MAX / sizeof(struct hk_leaf_geom_task) ||
+       total_groups > UINT32_MAX)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
    VkPipeline pipeline;
    VkPipelineLayout layout;
    VkResult result = vk_get_bvh_build_pipeline_spv(
       device, meta, VK_META_OBJECT_KEY_LEAF,
-      agx3_gen1_batch_build_leaf_spv, sizeof(agx3_gen1_batch_build_leaf_spv),
-      sizeof(struct hk_gen1_leaf_batch_consts), args, build_flags,
-      &pipeline, false);
+      spv, spv_size, sizeof(struct hk_leaf_range_batch_consts),
+      args, build_flags, &pipeline, false);
    if (result != VK_SUCCESS)
       return result;
    result = vk_get_bvh_build_pipeline_layout(
-      device, meta, sizeof(struct hk_gen1_leaf_batch_consts), &layout);
+      device, meta, sizeof(struct hk_leaf_range_batch_consts), &layout);
    if (result != VK_SUCCESS)
       return result;
 
    struct agx_ptr upload =
-      hk_pool_alloc(cmd, upload_tasks * sizeof(struct hk_gen1_leaf_task), 8);
+      hk_pool_alloc(cmd, (uint32_t)task_count * sizeof(struct hk_leaf_geom_task), 8);
    if (!upload.cpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   struct hk_gen1_leaf_task *tasks = upload.cpu;
-   uint64_t next = 0;
+   struct hk_leaf_geom_task *tasks = upload.cpu;
+
+   uint32_t *group_ends = NULL;
+   uint64_t group_ends_gpu = 0;
+   if (task_count > 1) {
+      struct agx_ptr ends =
+         hk_pool_alloc(cmd, (uint32_t)task_count * sizeof(uint32_t), 4);
+      if (!ends.cpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      group_ends = ends.cpu;
+      group_ends_gpu = ends.gpu;
+   }
+
+   uint32_t next = 0;
+   uint32_t running_groups = 0;
    for (unsigned i = 0; i < build_count; ++i) {
       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
           states[i].fused_leaf_morton ||
@@ -4001,44 +3698,75 @@ hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *de
                                                 j, geom, range);
          leaf.indirect = states[i].indirect_addr
             ? states[i].indirect_addr + (uint64_t)j * states[i].indirect_stride : 0;
-         if (single_geom) {
-            tasks[next++] = (struct hk_gen1_leaf_task){
-               .leaf = leaf, .first = 0, .count = range->primitiveCount,
-            };
-         } else {
-            for (uint64_t first = 0; first < range->primitiveCount; first += 32)
-               tasks[next++] = (struct hk_gen1_leaf_task){
-                  .leaf = leaf, .first = (uint32_t)first,
-                  .count = (uint32_t)MIN2(32, range->primitiveCount - first),
-               };
-         }
+         tasks[next] = (struct hk_leaf_geom_task){
+            .leaf = leaf,
+            .count = range->primitiveCount,
+         };
+         running_groups += (uint32_t)DIV_ROUND_UP((uint64_t)range->primitiveCount, 32);
+         if (group_ends)
+            group_ends[next] = running_groups;
+         next++;
          states[i].leaf_node_count += range->primitiveCount;
       }
    }
-   assert(next == upload_tasks);
+   assert(next == task_count);
+   assert(running_groups == total_groups);
+
    device->dispatch_table.CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-   if (single_geom) {
-      const struct hk_gen1_leaf_batch_consts push = {
+   const uint32_t limit = MIN2(device->physical->properties.maxComputeWorkGroupCount[0],
+                               UINT32_MAX / 32);
+   if (task_count == 1 && total_groups <= limit) {
+      const struct hk_leaf_range_batch_consts push = {
          .tasks = upload.gpu,
-         .single_geom = 1,
+         .group_ends = 0,
+         .task_count = 1,
+         .base_group = 0,
       };
       device->dispatch_table.CmdPushConstants(commandBuffer, layout,
          VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
       device->cmd_dispatch_unaligned(commandBuffer, single_prims, 1, 1);
       return VK_SUCCESS;
    }
-   for (uint64_t first = 0; first < task_count;) {
-      uint32_t count = (uint32_t)MIN2(task_count - first, limit);
-      const struct hk_gen1_leaf_batch_consts push = {
-         .tasks = upload.gpu + first * sizeof(struct hk_gen1_leaf_task),
-         .single_geom = 0,
+   for (uint32_t base = 0; base < total_groups;) {
+      const uint32_t count = MIN2((uint32_t)total_groups - base, limit);
+      const struct hk_leaf_range_batch_consts push = {
+         .tasks = upload.gpu,
+         .group_ends = group_ends_gpu,
+         .task_count = (uint32_t)task_count,
+         .base_group = base,
       };
       device->dispatch_table.CmdPushConstants(commandBuffer, layout,
          VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
       device->cmd_dispatch_unaligned(commandBuffer, count * 32, 1, 1);
-      first += count;
+      base += count;
    }
    return VK_SUCCESS;
+}
+
+static VkResult
+hk_gen1_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
+                             struct vk_meta_device *meta,
+                             const struct vk_acceleration_structure_build_args *args,
+                             struct vk_acceleration_structure_build_state *states,
+                             uint32_t build_count, uint32_t build_flags)
+{
+   return hk_build_leaves_range_batched(commandBuffer, device, meta, args,
+                                        states, build_count, build_flags,
+                                        agx3_gen1_range_batch_build_leaf_spv,
+                                        sizeof(agx3_gen1_range_batch_build_leaf_spv));
+}
+
+static VkResult
+hk_soft_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
+                             struct vk_meta_device *meta,
+                             const struct vk_acceleration_structure_build_args *args,
+                             struct vk_acceleration_structure_build_state *states,
+                             uint32_t build_count, uint32_t build_flags)
+{
+   return hk_build_leaves_range_batched(commandBuffer, device, meta, args,
+                                        states, build_count, build_flags,
+                                        soft_range_batch_build_leaf_spv,
+                                        sizeof(soft_range_batch_build_leaf_spv));
 }
 
 static const struct vk_acceleration_structure_build_ops hk_native_as_build_ops = {
@@ -4091,6 +3819,8 @@ static const struct vk_acceleration_structure_build_ops hk_as_build_ops = {
    .get_update_scratch_size = hk_soft_update_scratch_size,
    .init_update_scratch = hk_soft_init_update_scratch,
    .encode = hk_encode,
+   .build_leaves = hk_soft_build_leaves_batched,
+   .allow_fused_leaf_morton = true,
    .dense_indirect_leaves = true,
 };
 
@@ -4182,8 +3912,6 @@ hk_gen1_rq_finish(struct hk_device *dev)
    dev->gen1_rq_code=NULL;dev->gen1_rq_ift=NULL;
    dev->gen1_rq_code_alias=NULL;dev->gen1_rq_bound_maps=0;
    dev->gen1_native_rq=false;
-   dev->gen1_vertex_directory = NULL;
-   hk_gen1_sparse_finish(dev, &dev->gen1_vertex_directory_pages);
    hk_host_as_device_finish(dev);
    if (dev->gen1_as_lock_ready) {
       util_dynarray_fini(&dev->gen1_ases);
@@ -4474,19 +4202,6 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       dev->gen1_as_free_head = UINT32_MAX;
       dev->gen1_as_lock_ready=true;
       dev->gen1_as_ids = _mesa_pointer_hash_table_create(NULL);
-      if (hk_gen1_sparse_init(dev, &dev->gen1_vertex_directory_pages, 16,
-                              AGX_GEN1_VERTEX_DIRECTORY_VA, 0,
-                              DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
-                              "Gen1 vertex table directory") &&
-          hk_gen1_sparse_entry(dev, &dev->gen1_vertex_directory_pages,
-                               HK_GEN1_AS_TABLE_ENTRIES - 1)) {
-         dev->gen1_vertex_directory = *util_dynarray_element(
-            &dev->gen1_vertex_directory_pages.pages, struct agx_bo *, 0);
-      } else {
-         mesa_loge("Gen1 vertex table directory unavailable");
-         hk_gen1_sparse_finish(dev, &dev->gen1_vertex_directory_pages);
-         dev->gen1_vertex_directory = NULL;
-      }
       /* GPU-only live metadata: builds/copies initialize all64 bytes. */
       const bool tables_ok =
          hk_gen1_sparse_init(dev, &dev->gen1_as_metadata_pages,
@@ -4527,8 +4242,9 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
       .root_flags_offset = 0,
       .morton_sort_workgroup_size = 512,
       /* Workgroups that sort more keys leave fewer passes over all of them.
-       * The largest keys, 12 bytes, then take 24 KiB of threadgroup memory. */
-      .morton_sort_kvs_per_thread = dev->g17p_native_as ? 4 : 2,
+       * The largest keys, 12 bytes, then take 24 KiB of threadgroup memory,
+       * within HK_MAX_SHARED_SIZE (32 KiB) across every Apple GPU family. */
+      .morton_sort_kvs_per_thread = 4,
       .propagate_cull_flags = false,
       .has_update = true,
       /* One dispatch per sort pass. The single-dispatch sort has later
@@ -4536,10 +4252,11 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
        * guarantee a waiting workgroup lets an earlier one run: from about
        * 16K leaves the build never finished on the M2 (software builder). */
       .morton_phase_dispatch = true,
-      /* On G17P the shuffle search is faster up to 4K leaves and slower
-       * from 16K (gpubench rt.asbuild on the Neo). */
-      .hploc_shuffle_max_leaves = dev->g17p_native_as ? 4096 : 0,
-      .hploc_short_search_tlas = dev->g17p_native_as,
+      /* Subgroup-shuffle H-PLOC neighbour search is faster up to 4K leaves
+       * and slower from 16K; use the same threshold and short TLAS search
+       * across both native and software builders. */
+      .hploc_shuffle_max_leaves = 4096,
+      .hploc_short_search_tlas = true,
    };
 
    dev->vk.as_build_ops = dev->g17p_native_as ? &hk_native_as_build_ops : &hk_as_build_ops;
@@ -4834,6 +4551,8 @@ hk_CmdBuildAccelerationStructuresIndirectKHR(
    const uint32_t *const *ppMaxPrimitiveCounts)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   /* vk_command_buffer::defer_cmd is not called for this command. */
+   hk_fs2cs_release_end(cmd);
    hk_copy_pending_drain(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    /* Scratch is a raw device address with no explicit byte extent. */
@@ -5084,10 +4803,6 @@ hk_CmdCopyAccelerationStructureKHR(
    uint64_t src_metadata = hk_gen1_as_metadata_addr(cmd, src);
    if (!dst_metadata || !src_metadata)
       return;
-   uint64_t dst_entry, src_entry;
-   if (!hk_vertex_table_entry(cmd, dst, &dst_entry) ||
-       !hk_vertex_table_entry(cmd, src, &src_entry))
-      return;
    const uint32_t delta =
       hk_gen1_as_slot_bias(dev, dst) - hk_gen1_as_slot_bias(dev, src);
    const uint32_t threads =
@@ -5099,7 +4814,7 @@ hk_CmdCopyAccelerationStructureKHR(
                       hk_as_native_va(dst),
                       hk_as_native_va(src), dst_metadata, src_metadata, dst_id,
                       info->mode == VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR,
-                      dst_entry, src_entry, dst->size, src->size, threads);
+                      0, 0, dst->size, src->size, threads);
    hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, src->size, delta,
                      hk_as_native_va(src), false, src_metadata);
    cmd->state.xfer_global_store_recording = was_xfer;

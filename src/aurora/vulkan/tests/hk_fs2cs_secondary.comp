@@ -1,0 +1,9 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+layout(buffer_reference, std430) buffer Word { uint value; };
+void main()
+{
+   /* The driver skips a dispatch that stores nothing. */
+   Word(uvec2(0x10000 + 4 * gl_WorkGroupID.x, 0)).value = 1;
+}

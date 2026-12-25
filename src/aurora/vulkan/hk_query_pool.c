@@ -360,8 +360,7 @@ hk_cmd_write_as_properties_batch(
          VK_FROM_HANDLE(vk_acceleration_structure, as, w->as);
          if (dev->g17p_native_as) {
             uint64_t metadata = hk_gen1_as_metadata_addr(cmd, as);
-            uint64_t entry;
-            if (!metadata || !hk_vertex_table_entry(cmd, as, &entry)) {
+            if (!metadata) {
                cmd->state.xfer_global_store_recording = was_global_store;
                return;
             }
@@ -391,7 +390,7 @@ hk_cmd_write_as_properties_batch(
                      VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR
                   ? 2
                   : 3,
-               entry, as->size);
+               0, as->size);
          } else {
             uint32_t kind = 0;
             hk_as_property_kind(w->query_type, &kind);
@@ -3548,6 +3547,10 @@ void
 hk_host_reset_timestamp_queries(const struct hk_ts_query_reset *resets,
                                 unsigned count)
 {
+   /* Bracket relaxed atomic 64-bit stores with release fences instead of
+    * emitting a per-slot stlr barrier on ARM64 while preserving full release
+    * ordering for concurrent host readers and subsequent submits. */
+   __atomic_thread_fence(__ATOMIC_RELEASE);
    for (unsigned i = 0; i < count; ++i) {
       const struct hk_ts_query_reset *r = &resets[i];
       if (!r->pool || !r->query_count ||
@@ -3562,7 +3565,8 @@ hk_host_reset_timestamp_queries(const struct hk_ts_query_reset *resets,
       uint64_t *slots =
          (uint64_t *)(pool_map + hk_query_offset(r->pool, r->first_query));
       for (uint32_t q = 0; q < r->query_count; ++q)
-         __atomic_store_n(&slots[q], LIBAGX_QUERY_UNAVAILABLE, __ATOMIC_RELEASE);
+         __atomic_store_n(&slots[q], LIBAGX_QUERY_UNAVAILABLE,
+                          __ATOMIC_RELAXED);
    }
    __atomic_thread_fence(__ATOMIC_RELEASE);
 }

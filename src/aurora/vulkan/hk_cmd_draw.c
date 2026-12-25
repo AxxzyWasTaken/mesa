@@ -5362,6 +5362,14 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
       return false;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool note = out != NULL && unlikely(dev->cover_notes);
+#define DUAL_STORE_MISS(why)                      \
+   do {                                           \
+      if (note)                                   \
+         hk_frame_anatomy_note(dev, "dual-store match miss: " why); \
+      return false;                               \
+   } while (0)
+
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_rendering_state *render = &gfx->render;
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
@@ -5376,7 +5384,7 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
        gfx->occlusion.active_count != 0 ||
        gfx->descriptors.root.draw.pipeline_stats != 0 ||
        gfx->descriptors.root.draw.pipeline_stats_flags != 0)
-      return false;
+      DUAL_STORE_MISS("shader_or_query_state");
 
    if (render->active_color_mask != 1u || !render->color_att[0].iview ||
        render->tilebuffer.nr_samples != 1 ||
@@ -5388,17 +5396,18 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
        render->cr.width != p->cs->cr.width ||
        render->cr.height != p->cs->cr.height ||
        render->cr.width == 0 || render->cr.height == 0)
-      return false;
+      DUAL_STORE_MISS("render_area_or_tib");
 
    const struct hk_image_view *dst_iview = render->color_att[0].iview;
    if (dst_iview->vk.format != p->src_format)
-      return false;
+      DUAL_STORE_MISS("format_mismatch");
 
    const struct hk_image *dst_image =
       container_of(dst_iview->vk.image, struct hk_image, vk);
-   if (!hk_dual_store_image_eligible(dst_image) ||
-       !hk_dual_store_war_safe(cmd, p, dst_image))
-      return false;
+   if (!hk_dual_store_image_eligible(dst_image))
+      DUAL_STORE_MISS("dst_ineligible");
+   if (!hk_dual_store_war_safe(cmd, p, dst_image))
+      DUAL_STORE_MISS("war_unsafe");
 
    const enum pipe_format pfmt = vk_format_to_pipe_format(p->src_format);
    const struct util_format_description *fdesc = util_format_description(pfmt);
@@ -5408,25 +5417,25 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
          max_chan = ch + 1;
    }
    if (!max_chan || c->identity_components < max_chan)
-      return false;
+      DUAL_STORE_MISS("identity_components");
 
    if (!(dyn->cb.color_write_enables & 1u) ||
        dyn->cb.attachments[0].blend_enable ||
        (dyn->cb.attachments[0].write_mask & BITFIELD_MASK(max_chan)) !=
           BITFIELD_MASK(max_chan))
-      return false;
+      DUAL_STORE_MISS("blend_or_write_mask");
 
    const enum hk_fs_copy_output_type want_type =
       util_format_is_pure_uint(pfmt) ? HK_FS_COPY_OUT_UINT
       : util_format_is_pure_sint(pfmt) ? HK_FS_COPY_OUT_SINT
                                        : HK_FS_COPY_OUT_FLOAT;
    if (c->output_type != want_type)
-      return false;
+      DUAL_STORE_MISS("output_type");
 
    const unsigned gen = agx_chip_descriptor_generation(dev->dev.chip);
    const unsigned tex_size = hk_texture_descriptor_size(gen);
    if (!tex_size)
-      return false;
+      DUAL_STORE_MISS("tex_size");
 
    const struct hk_descriptor_state *desc = &gfx->descriptors;
    struct hk_sampled_image_descriptor tex_desc;
@@ -5438,11 +5447,11 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
           c->tex_push_off, 0, c->tex_push_native_sampler_idx, false, &tex_desc,
           &tex_native_idx, &tex_uab_samp, &tex_uab_samp_gen, &tex_uab_res,
           &tex_uab_res_gen))
-      return false;
+      DUAL_STORE_MISS("read_tex_desc");
 
    if ((tex_desc.sw.scaled_conversion & ~HK_SAMPLER_REDUCTION_MODE_MASK) != 0 ||
        tex_desc.sw.min_lod_uint16 != 0 || tex_desc.sw.min_lod_fp16 != 0)
-      return false;
+      DUAL_STORE_MISS("tex_sw_lod");
 
    struct hk_native_texture_descriptor expected_tex;
    bool tex_match =
@@ -5459,7 +5468,7 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
          memcmp(&tex_desc.tex, &expected_tex, tex_size) == 0;
    }
    if (!tex_match)
-      return false;
+      DUAL_STORE_MISS("tex_desc_mismatch");
 
    struct hk_render_copy_1to1 res = {
       .valid = true,
@@ -5472,11 +5481,11 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
    if (c->kind == HK_FS_COPY_AFFINE_UV) {
       if (render->cr.width > HK_FS_COPY_MAX_DIM ||
           render->cr.height > HK_FS_COPY_MAX_DIM)
-         return false;
+         DUAL_STORE_MISS("max_dim");
 
       uint32_t samp_array_idx = 0;
       if (!hk_dual_store_resolve_push_samp_idx(desc, c, &samp_array_idx))
-         return false;
+         DUAL_STORE_MISS("push_samp_idx");
 
       struct hk_sampled_image_descriptor samp_desc;
       bool samp_native_idx = false;
@@ -5494,7 +5503,7 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
                     c->samp_push_array_size, c->samp_push_native_sampler_idx,
                     true, &samp_desc, &samp_native_idx, &samp_uab,
                     &samp_uab_gen, NULL, NULL)) {
-         return false;
+         DUAL_STORE_MISS("read_samp_desc");
       }
 
       const bool standalone_deferred =
@@ -5519,16 +5528,16 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
       if ((samp_desc.sw.scaled_conversion & HK_SAMPLER_REDUCTION_MODE_MASK) !=
              0 ||
           !bias_fp16_ok || !g17p_bias_ok)
-         return false;
+         DUAL_STORE_MISS("samp_bias_or_reduction");
 
       uint16_t raw_idx = samp_desc.sw.sampler_index;
       if (!samp_native_idx) {
          if (raw_idx < 28)
-            return false;
+            DUAL_STORE_MISS("samp_raw_idx_underflow");
          raw_idx -= 28;
       }
       if (!hk_sampler_heap_is_copy_1to1_safe(dev, raw_idx))
-         return false;
+         DUAL_STORE_MISS("samp_not_1to1_safe");
 
       res.has_sampler_raw_idx = true;
       res.sampler_raw_idx = raw_idx;
@@ -5540,7 +5549,7 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
          res.bias[a] = c->bias[a];
          if (!hk_dual_store_resolve_push_scalar(desc, &res.scale[a]) ||
              !hk_dual_store_resolve_push_scalar(desc, &res.bias[a]))
-            return false;
+            DUAL_STORE_MISS("push_scalar");
       }
 
       if (c->ubo_bytes > 0) {
@@ -5550,11 +5559,11 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
             uint64_t ubo_uab_res_gen = 0;
             if (!hk_dual_store_bind_ubo(dev, desc, c, &res.ubo_input,
                                         &ubo_uab_res, &ubo_uab_res_gen))
-               return false;
+               DUAL_STORE_MISS("bind_ubo");
             if (ubo_uab_res) {
                if (res.check_uab_resource_gen &&
                    res.uab_resource_gen != ubo_uab_res_gen)
-                  return false;
+                  DUAL_STORE_MISS("uab_res_gen_mismatch");
                res.check_uab_resource_gen = true;
                res.uab_resource_gen = ubo_uab_res_gen;
             }
@@ -5565,10 +5574,11 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
          if (!hk_fs_copy_eval_affine_1to1(res.scale, res.bias,
                                           res.pixel_origin_int, 0, NULL, 0,
                                           render->cr.width, render->cr.height))
-            return false;
+            DUAL_STORE_MISS("eval_affine_const");
       }
    }
 
+#undef DUAL_STORE_MISS
    if (out)
       *out = res;
    return true;
@@ -7337,16 +7347,16 @@ static inline void
 hk_m5_ordered_att_img_add(const struct vk_image **imgs, uint8_t *count,
                           const struct vk_image *img)
 {
-   if (!img || *count > HK_MAX_RTS + 2)
+   if (!img || *count > HK_M5_ORDERED_ATT_IMGS_MAX)
       return;
    for (uint8_t i = 0; i < *count; ++i) {
       if (imgs[i] == img)
          return;
    }
-   if (*count < HK_MAX_RTS + 2)
+   if (*count < HK_M5_ORDERED_ATT_IMGS_MAX)
       imgs[(*count)++] = img;
    else
-      *count = HK_MAX_RTS + 3;
+      *count = HK_M5_ORDERED_ATT_IMGS_MAX + 1;
 }
 
 static uint64_t
@@ -7466,6 +7476,78 @@ hk_m5_ordered_refusal(struct hk_cmd_buffer *cmd,
    }
 
    return NULL;
+}
+
+/* Whether `next` is expected to continue the tile pass of the open pass, once
+ * that has ended as a render with its only draw. `between` holds the commands
+ * recorded since the application ended it.
+ *
+ * This asks what hk_end_rendering(), hk_m5_pass_merge_barrier() and
+ * hk_m5_pass_merge_begin_ex() are about to decide on. It may be wrong: the sets
+ * bound in between can change the answer for an ordered continuation. Then the
+ * passes are two renders, or a dispatch and a render, which is as correct. */
+bool
+hk_pass_merge_expected(struct hk_cmd_buffer *cmd,
+                       const struct vk_cmd_queue *between,
+                       const VkRenderingInfo *next)
+{
+   const enum agx_chip chip = hk_cmd_buffer_device(cmd)->dev.chip;
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   const struct hk_cs *cs = cmd->current_cs.gfx;
+   if (!hk_pass_merge_supported(chip) || !cs || cmd->uses_heap ||
+       agx_tilebuffer_spills(&render->tilebuffer))
+      return false;
+
+   struct hk_pass_merge_pass_desc prev_desc, next_desc;
+   struct hk_pass_merge_subset_result subset;
+   hk_m5_pass_desc_from_render(&prev_desc, render);
+   prev_desc.descriptor_reachable = cs->m5_att_descriptor_reachable;
+   hk_m5_pass_desc_from_info(&next_desc, next);
+   if (hk_pass_merge_eval_subset(chip, &prev_desc, &next_desc, &subset))
+      return false;
+
+   /* No candidate is in use while a pass is open. Let the barriers change one
+    * as they are about to. */
+   struct hk_pass_merge_candidate *m = &cmd->pass_merge;
+   m->cs = cmd->current_cs.gfx;
+   m->ordered = false;
+   m->non_local_src = false;
+   m->att_available = false;
+   m->any_image_transition = false;
+   m->att_descriptor_reachable = false;
+   m->color_att_src = false;
+   m->att_local_avail_stages = cs->m5_att_local_avail_stages;
+   hk_pass_merge_chain_reset(&m->chain);
+   m->order = cs->m5_order;
+   m->render = *render;
+   m->valid = true;
+   list_for_each_entry(struct vk_cmd_queue_entry, entry, &between->cmds,
+                       cmd_link) {
+      if (entry->type == VK_CMD_PIPELINE_BARRIER2)
+         hk_m5_pass_merge_barrier(
+            cmd, entry->u.pipeline_barrier2.dependency_info);
+   }
+   const bool open = m->valid;
+   m->valid = false;
+   if (!open)
+      return false;
+
+   if (subset.any_resolve)
+      return !m->ordered && !m->non_local_src;
+   if (!m->ordered)
+      return true;
+
+   prev_desc.descriptor_reachable |= m->att_descriptor_reachable;
+   uint64_t alias_gen;
+   const struct vk_image *imgs[HK_MAX_RTS + 2] = {0};
+   uint8_t img_count = 0;
+   const uint64_t bloom = hk_m5_ordered_att_bloom(
+      cmd, render, next, &subset, &alias_gen, imgs, &img_count);
+   bool layout_proof =
+      hk_pass_merge_resident_excludes_descriptors(chip, &prev_desc);
+   return !hk_m5_ordered_refusal(cmd, &prev_desc, &next_desc, &subset, render,
+                                 m->att_available, imgs, img_count, bloom,
+                                 &layout_proof);
 }
 
 static void hk_begin_rendering(VkCommandBuffer commandBuffer,
@@ -8308,12 +8390,12 @@ retry_eval:
    const bool att_available = m->att_available || cs->m5_att_available;
    uint64_t ordered_alias_gen = 0;
    uint64_t ordered_att_bloom = 0;
-   const struct vk_image *ordered_att_imgs[HK_MAX_RTS + 2] = {0};
+   const struct vk_image *ordered_att_imgs[HK_M5_ORDERED_ATT_IMGS_MAX] = {0};
    uint8_t ordered_att_img_count = 0;
    if (ordered || color_added || superset_upgrade) {
       if (cs->m5_ordered) {
          ordered_att_img_count = cs->m5_ordered_att_img_count;
-         if (ordered_att_img_count <= HK_MAX_RTS + 2) {
+         if (ordered_att_img_count <= HK_M5_ORDERED_ATT_IMGS_MAX) {
             memcpy(ordered_att_imgs, cs->m5_ordered_att_imgs,
                    ordered_att_img_count * sizeof(ordered_att_imgs[0]));
          }
@@ -9002,7 +9084,7 @@ retry_eval:
    cs->m5_ordered_att_bloom = ordered_att_bloom;
    cs->m5_ordered_alias_gen = ordered_alias_gen;
    cs->m5_ordered_att_img_count = ordered_att_img_count;
-   if (ordered_att_img_count <= HK_MAX_RTS + 2) {
+   if (ordered_att_img_count <= HK_M5_ORDERED_ATT_IMGS_MAX) {
       memcpy(cs->m5_ordered_att_imgs, ordered_att_imgs,
              ordered_att_img_count * sizeof(ordered_att_imgs[0]));
    }
@@ -11518,6 +11600,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_rendering_state *render = &cmd->state.gfx.render;
+   assert(!cmd->state.fs2cs.end_held);
    cmd->state.fs2cs.pending = false;
    cmd->state.fs2cs.holds_secondary_state = false;
 
@@ -12803,6 +12886,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (unlikely(cmd->state.fs2cs.end_held))
+      hk_fs2cs_release_end_slow(cmd, pRenderingInfo, false);
    hk_copy_pending_drain_keep_markers(cmd);
    if (unlikely(cmd->marker_pending.count))
       hk_marker_pending_before_pass(cmd, pRenderingInfo);
@@ -12971,6 +13056,15 @@ hk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
                        const VkRenderingEndInfoKHR *pRenderingEndInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   if (unlikely(cmd->state.fs2cs.pending) && hk_fs2cs_hold_end(cmd))
+      return;
+
+   hk_end_rendering(cmd);
+}
+
+void
+hk_end_rendering(struct hk_cmd_buffer *cmd)
+{
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    render->deferred_color_mask = 0;
 
@@ -16223,28 +16317,32 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       draw = hk_draw_without_restart(cmd, draw, 1);
 
    /* Setup grids */
-   if (agx_is_indirect(draw.b)) {
+   struct libagx_tess_setup_indirect_args tsi = {0};
+   const bool is_indirect = agx_is_indirect(draw.b);
+   if (is_indirect) {
       perf_debug(cmd, "Indirect tessellation");
 
-      struct libagx_tess_setup_indirect_args args = {
+      tsi = (struct libagx_tess_setup_indirect_args){
          .p = state,
          .grids = gfx->tess.grids,
          .indirect = draw.b.ptr,
          .vp = gfx->descriptors.root.draw.vertex_params,
          .vertex_outputs = vs->b.info.outputs,
-         .tcs_statistic = hk_pipeline_stat_addr(
-            cmd,
-            VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT),
+         .tcs_statistic = tcs_stat,
       };
 
       if (draw.indexed) {
-         args.in_index_buffer = draw.index_buffer;
-         args.in_index_size_B = agx_index_size_to_B(draw.index_size);
-         args.in_index_buffer_range_el = agx_draw_index_range_el(draw);
+         tsi.in_index_buffer = draw.index_buffer;
+         tsi.in_index_size_B = agx_index_size_to_B(draw.index_size);
+         tsi.in_index_buffer_range_el = agx_draw_index_range_el(draw);
       }
 
-      libagx_tess_setup_indirect_struct(cmd, agx_1d(1),
-                                        AGX_BARRIER_ALL | AGX_PREGFX, args);
+      if (!batch) {
+         libagx_tess_setup_indirect_struct(cmd, agx_1d(1),
+                                           AGX_BARRIER_ALL | AGX_PREGFX, tsi);
+      } else {
+         assert(!hk_stat_enabled(tcs_stat));
+      }
 
       uint32_t grid_stride = sizeof(uint32_t) * 6;
       grid_vs = agx_grid_indirect_local(gfx->tess.grids + 0 * grid_stride);
@@ -16267,8 +16365,8 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    if (batch) {
-      hk_launch_tess_batched(cmd, vs, tcs, grid_vs, grid_tcs, grid_tess, info,
-                             state);
+      hk_launch_tess_batched(cmd, is_indirect ? &tsi : NULL, vs, tcs, grid_vs,
+                             grid_tcs, grid_tess, info, state);
    } else if (agx_chip_agx3_path(dev->dev.chip)) {
       cs = hk_refresh_pre_gfx_cs(cmd, cs);
       if (!cs)
@@ -24406,14 +24504,17 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
                     "32-bit attribute/binding masks");
       const uint64_t attribs_read = sw_vs->info.vs.attribs_read;
       /* Coalescing reads 32-bit-aligned chunks across adjacent attributes in
-       * one binding: require non-robust vertex inputs (matching Vulkan OOB
-       * rules without runtime per-attribute clamp equality), disabled
-       * legacyVertexAttributes (so dynamic VB rebinds cannot drop 4-byte
-       * alignment without invalidating the fast-link key), and a binding
-       * guaranteed 4-byte aligned by Vulkan format alignment rules. */
-      const bool check_align4 =
-         key->prolog.robustness.level == AGX_ROBUSTNESS_DISABLED &&
-         !dev->vk.enabled_features.legacyVertexAttributes;
+       * one binding. When robustness is enabled (or !soft_fault, which
+       * lower_vbo() promotes to AGX_ROBUSTNESS_GL so coalesce_runtime_bounds
+       * takes effect), legacyVertexAttributes is enabled, or the binding lacks
+       * a spec-proven 4-byte-aligned >=4-byte attribute, arm the corresponding
+       * runtime fast/slow check in agx_nir_lower_vbo_raw() rather than
+       * disabling coalescing. */
+      const bool legacy_va = dev->vk.enabled_features.legacyVertexAttributes;
+      const bool check_align4 = !legacy_va;
+      const bool runtime_bounds =
+         key->prolog.robustness.level != AGX_ROBUSTNESS_DISABLED ||
+         !key->prolog.robustness.soft_fault;
       uint32_t binding_align4_mask = 0;
       uint32_t has_offset_slots = 0;
       uint32_t used_bindings_mask = 0;
@@ -24467,7 +24568,7 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
          }
 
          const bool has_offset =
-            check_align4 && attr.binding < 32 && attr.offset <= UINT16_MAX;
+            attr.binding < 32 && attr.offset <= UINT16_MAX;
          key->prolog.attribs[slot] = (struct agx_velem_key){
             .format = pfmt,
             .stride = vi_binding_strides[attr.binding],
@@ -24477,6 +24578,8 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
             .has_binding = attr.binding < 32,
             .offset = attr.offset,
             .has_offset = has_offset,
+            .coalesce_runtime_bounds = has_offset && runtime_bounds,
+            .coalesce_runtime_align = has_offset && legacy_va,
             .unaligned = unaligned,
          };
          if (has_offset) {
@@ -24485,11 +24588,12 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
          }
       }
 
-      if (unlikely((used_bindings_mask & ~binding_align4_mask) != 0)) {
+      if (unlikely(check_align4 &&
+                   (used_bindings_mask & ~binding_align4_mask) != 0)) {
          u_foreach_bit(slot, has_offset_slots) {
             const unsigned b = key->prolog.attribs[slot].binding;
             if (!(binding_align4_mask & BITFIELD_BIT(b)))
-               key->prolog.attribs[slot].has_offset = false;
+               key->prolog.attribs[slot].coalesce_runtime_align = true;
          }
       }
    }
@@ -24519,6 +24623,8 @@ hk_vs_link_key_generated_vb(const struct hk_shader *sw_vs,
       attrib->stride = 0;
       attrib->stride_in_base = true;
       attrib->has_offset = false;
+      attrib->coalesce_runtime_bounds = false;
+      attrib->coalesce_runtime_align = false;
       attrib->unaligned = legacy && ifmt != PIPE_FORMAT_NONE &&
                           util_format_get_blocksize(ifmt) > 1;
    }
@@ -34365,13 +34471,337 @@ hk_agx3_fast_direct_draw_note_primitives(struct hk_cmd_buffer *cmd,
    }
 }
 
+static bool
+hk_pass_merge_buf_reads_add(struct hk_cs *cs, uint64_t lo, uint64_t hi)
+{
+   if (cs->pass_merge_buf_reads_unsafe)
+      return false;
+   if (lo >= hi)
+      return true;
+
+   unsigned dst = 0;
+   for (unsigned i = 0; i < cs->pass_merge_buf_read_count; ++i) {
+      const uint64_t rlo = cs->pass_merge_buf_reads[i].lo;
+      const uint64_t rhi = cs->pass_merge_buf_reads[i].hi;
+      if (lo <= rhi && rlo <= hi) {
+         lo = MIN2(lo, rlo);
+         hi = MAX2(hi, rhi);
+      } else {
+         if (dst != i)
+            cs->pass_merge_buf_reads[dst] = cs->pass_merge_buf_reads[i];
+         dst++;
+      }
+   }
+   if (dst >= HK_PASS_MERGE_BUF_READS_MAX) {
+      cs->pass_merge_buf_reads_unsafe = true;
+      return false;
+   }
+   cs->pass_merge_buf_reads[dst].lo = lo;
+   cs->pass_merge_buf_reads[dst].hi = hi;
+   cs->pass_merge_buf_read_count = (uint8_t)(dst + 1);
+   return true;
+}
+
+static bool
+hk_pass_merge_buf_reads_add_range(struct hk_cs *cs, uint64_t addr,
+                                  uint64_t size)
+{
+   if (!size || addr == AGX_ZERO_PAGE_ADDRESS)
+      return true;
+   uint64_t hi;
+   if (!addr || __builtin_add_overflow(addr, size, &hi)) {
+      cs->pass_merge_buf_reads_unsafe = true;
+      return false;
+   }
+   return hk_pass_merge_buf_reads_add(cs, addr, hi);
+}
+
+static inline bool
+hk_shader_buf_reads_unsafe(const struct hk_shader *s)
+{
+   return s->info.reads_global_memory ||
+          s->info.writes_external_memory ||
+          s->info.reads_texel_buffers;
+}
+
+static bool
+hk_pass_merge_shader_buf_reads_unsafe(struct hk_api_shader *api,
+                                      const struct hk_shader *bound)
+{
+   if (bound && hk_shader_buf_reads_unsafe(bound))
+      return true;
+   if (!api)
+      return false;
+   if (api->variant_flags_valid)
+      return p_atomic_read_relaxed(&api->any_variant_buf_reads_unsafe);
+   if (p_atomic_read_relaxed(&api->any_variant_writes_external_memory))
+      return true;
+   hk_foreach_variant(api, var) {
+      if (hk_shader_buf_reads_unsafe(var))
+         return true;
+   }
+   return false;
+}
+
+static void
+hk_note_pass_merge_buf_reads_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                                  bool indexed)
+{
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+
+   struct hk_api_shader *vs_api = gfx->shaders[MESA_SHADER_VERTEX];
+   struct hk_api_shader *fs_api =
+      gfx->fbl_fs ? gfx->fbl_fs
+      : (gfx->mesh_fs ? gfx->mesh_fs : gfx->shaders[MESA_SHADER_FRAGMENT]);
+
+   const bool memo = cs->pass_merge_buf_memo_valid;
+   const bool need_vs = !memo || cs->pass_merge_buf_memo_vs != vs_api;
+   const bool need_fs = !memo || cs->pass_merge_buf_memo_fs != fs_api;
+   const bool need_vb =
+      !memo || cs->pass_merge_buf_memo_vb_gen != gfx->vertex_buffer_generation;
+   const bool need_ib =
+      indexed &&
+      (!memo || !cs->pass_merge_buf_memo_indexed ||
+       cs->pass_merge_buf_memo_ib_addr != gfx->index.buffer.addr ||
+       cs->pass_merge_buf_memo_ib_range != gfx->index.buffer.range);
+   const bool need_desc =
+      !memo || cs->pass_merge_buf_memo_desc_gen != desc->non_push_generation;
+
+   if ((need_vs &&
+        hk_pass_merge_shader_buf_reads_unsafe(vs_api, hk_bound_hw_vs(gfx))) ||
+       (need_fs &&
+        hk_pass_merge_shader_buf_reads_unsafe(fs_api, hk_bound_fs(cmd)))) {
+      cs->pass_merge_buf_reads_unsafe = true;
+      return;
+   }
+
+   if (need_vb) {
+      u_foreach_bit(i, gfx->bound_vb_mask) {
+         if (!hk_pass_merge_buf_reads_add_range(cs, gfx->vb[i].addr,
+                                                gfx->vb[i].range))
+            return;
+      }
+   }
+
+   if (need_ib) {
+      if (!hk_pass_merge_buf_reads_add_range(cs, gfx->index.buffer.addr,
+                                             gfx->index.buffer.range))
+         return;
+   }
+
+   if (desc->push_active || desc->buffer_active) {
+      cs->pass_merge_buf_reads_unsafe = true;
+      return;
+   }
+
+   if (need_desc) {
+      unsigned budget = HK_XFER_MAX_DESCRIPTORS;
+      u_foreach_bit(s, desc->bound_sets_mask) {
+         const struct hk_descriptor_set *set = desc->sets[s];
+         if (!set || !set->layout) {
+            cs->pass_merge_buf_reads_unsafe = true;
+            return;
+         }
+         const struct hk_descriptor_set_layout *layout = set->layout;
+         if (!hk_descriptor_generation_is_agx3(layout->descriptor_generation)) {
+            cs->pass_merge_buf_reads_unsafe = true;
+            return;
+         }
+
+         for (unsigned b = 0; b < layout->binding_count; ++b) {
+            const struct hk_descriptor_set_binding_layout *bl =
+               &layout->binding[b];
+            if (!(bl->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS))
+               continue;
+
+            switch (bl->type) {
+            case VK_DESCRIPTOR_TYPE_SAMPLER:
+            case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+            case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+            case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+            case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+            case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+               continue;
+
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: {
+               if ((bl->flags &
+                    (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                     VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+                     VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)) ||
+                   !set->mapped_ptr || bl->array_size > budget) {
+                  cs->pass_merge_buf_reads_unsafe = true;
+                  return;
+               }
+               budget -= bl->array_size;
+               if (!bl->array_size)
+                  continue;
+               const bool is_ssbo_64 =
+                  bl->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
+                  bl->stride >= sizeof(struct hk_storage_buffer_address);
+               const size_t elem_sz = is_ssbo_64
+                                         ? sizeof(struct hk_storage_buffer_address)
+                                         : sizeof(struct hk_buffer_address);
+               if (bl->stride < elem_sz || bl->offset > set->size ||
+                   (uint64_t)(bl->array_size - 1) * bl->stride + elem_sz >
+                      set->size - bl->offset) {
+                  cs->pass_merge_buf_reads_unsafe = true;
+                  return;
+               }
+               const uint8_t *base = (const uint8_t *)set->mapped_ptr + bl->offset;
+               for (uint32_t e = 0; e < bl->array_size; ++e) {
+                  const uint8_t *d = base + (size_t)e * bl->stride;
+                  uint64_t base_addr, size;
+                  if (is_ssbo_64) {
+                     struct hk_storage_buffer_address saddr;
+                     memcpy(&saddr, d, sizeof(saddr));
+                     if (saddr.base.sparse_map_page) {
+                        cs->pass_merge_buf_reads_unsafe = true;
+                        return;
+                     }
+                     base_addr = saddr.base.base_addr;
+                     size = MAX2((uint64_t)saddr.base.size, saddr.size64);
+                  } else {
+                     struct hk_buffer_address addr;
+                     memcpy(&addr, d, sizeof(addr));
+                     if (addr.sparse_map_page) {
+                        cs->pass_merge_buf_reads_unsafe = true;
+                        return;
+                     }
+                     base_addr = addr.base_addr;
+                     size = addr.size;
+                  }
+                  if (!hk_pass_merge_buf_reads_add_range(cs, base_addr, size))
+                     return;
+               }
+               break;
+            }
+
+            case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+            case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
+               if ((bl->flags &
+                    (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                     VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+                     VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT)) ||
+                   !(desc->dynbuf_valid_mask & BITFIELD_BIT(s)) ||
+                   bl->array_size > budget) {
+                  cs->pass_merge_buf_reads_unsafe = true;
+                  return;
+               }
+               budget -= bl->array_size;
+               const unsigned dyn_start = desc->root.set_dynamic_buffer_start[s];
+               for (uint32_t e = 0; e < bl->array_size; ++e) {
+                  const unsigned slot = dyn_start + bl->dynamic_buffer_index + e;
+                  if (slot >= HK_MAX_DYNAMIC_BUFFERS ||
+                      slot >= desc->dynamic_buffer_end) {
+                     cs->pass_merge_buf_reads_unsafe = true;
+                     return;
+                  }
+                  const struct hk_buffer_address *addr =
+                     &desc->root.dynamic_buffers[slot];
+                  if (addr->sparse_map_page) {
+                     cs->pass_merge_buf_reads_unsafe = true;
+                     return;
+                  }
+                  const uint64_t size =
+                     MAX2((uint64_t)addr->size,
+                          desc->root.dynamic_buffer_sizes[slot]);
+                  if (!hk_pass_merge_buf_reads_add_range(cs, addr->base_addr, size))
+                     return;
+               }
+               break;
+            }
+
+            default:
+               cs->pass_merge_buf_reads_unsafe = true;
+               return;
+            }
+         }
+      }
+   }
+
+   cs->pass_merge_buf_memo_valid = true;
+   if (need_desc)
+      cs->pass_merge_buf_memo_desc_gen = desc->non_push_generation;
+   if (need_vb)
+      cs->pass_merge_buf_memo_vb_gen = gfx->vertex_buffer_generation;
+   if (need_vs)
+      cs->pass_merge_buf_memo_vs = vs_api;
+   if (need_fs)
+      cs->pass_merge_buf_memo_fs = fs_api;
+   if (need_ib) {
+      cs->pass_merge_buf_memo_indexed = true;
+      cs->pass_merge_buf_memo_ib_addr = gfx->index.buffer.addr;
+      cs->pass_merge_buf_memo_ib_range = gfx->index.buffer.range;
+   } else if (!memo) {
+      cs->pass_merge_buf_memo_indexed = false;
+   }
+}
+
+static ALWAYS_INLINE void
+hk_note_pass_merge_buf_reads(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             bool indexed, uint64_t extra_lo,
+                             uint64_t extra_hi, uint32_t draws)
+{
+   cs->pass_merge_buf_tracked_cmds += draws;
+   if (unlikely(cmd->in_begin_rendering_clear))
+      return;
+   if (unlikely(cs->pass_merge_buf_reads_unsafe))
+      return;
+   if (unlikely(cmd->in_meta ||
+                !agx_chip_agx3_path(hk_cmd_buffer_device(cmd)->dev.chip))) {
+      cs->pass_merge_buf_reads_unsafe = true;
+      return;
+   }
+   if (unlikely(extra_lo > extra_hi)) {
+      cs->pass_merge_buf_reads_unsafe = true;
+      return;
+   }
+   if (unlikely(extra_lo < extra_hi) &&
+       !hk_pass_merge_buf_reads_add(cs, extra_lo, extra_hi))
+      return;
+
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+   if (unlikely(desc->push_active || desc->buffer_active ||
+                gfx->shaders[MESA_SHADER_TESS_CTRL] ||
+                gfx->shaders[MESA_SHADER_TESS_EVAL] ||
+                gfx->shaders[MESA_SHADER_GEOMETRY] ||
+                gfx->shaders[MESA_SHADER_TASK] ||
+                gfx->shaders[MESA_SHADER_MESH] || gfx->xfb_enabled ||
+                cmd->state.conditional.active ||
+                hk_cmd_late_lazy_vs_api(cmd) != NULL)) {
+      cs->pass_merge_buf_reads_unsafe = true;
+      return;
+   }
+
+   const struct hk_api_shader *vs_api = gfx->shaders[MESA_SHADER_VERTEX];
+   const struct hk_api_shader *fs_api =
+      gfx->fbl_fs ? gfx->fbl_fs
+      : (gfx->mesh_fs ? gfx->mesh_fs : gfx->shaders[MESA_SHADER_FRAGMENT]);
+   if (likely(cs->pass_merge_buf_memo_valid &&
+              cs->pass_merge_buf_memo_desc_gen == desc->non_push_generation &&
+              cs->pass_merge_buf_memo_vb_gen == gfx->vertex_buffer_generation &&
+              cs->pass_merge_buf_memo_vs == vs_api &&
+              cs->pass_merge_buf_memo_fs == fs_api &&
+              (!indexed ||
+               (cs->pass_merge_buf_memo_indexed &&
+                cs->pass_merge_buf_memo_ib_addr == gfx->index.buffer.addr &&
+                cs->pass_merge_buf_memo_ib_range == gfx->index.buffer.range))))
+      return;
+
+   hk_note_pass_merge_buf_reads_slow(cmd, cs, indexed);
+}
+
 static ALWAYS_INLINE void
 hk_agx3_fast_direct_draw_finish(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
-                                uint8_t *out, uint32_t draws)
+                                uint8_t *out, uint32_t draws, bool indexed)
 {
    cs->current = out;
    cs->stats.calls += draws;
    cs->stats.cmds += draws;
+   hk_note_pass_merge_buf_reads(cmd, cs, indexed, 0, 0, draws);
    if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
       hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
    cmd->state.gfx.direct_draw_fast.arm_state = HK_AGX3_ARM_USED;
@@ -34472,7 +34902,7 @@ hk_agx3_try_fast_direct_draw(struct hk_cmd_buffer *cmd, uint32_t vertexCount,
       vertexCount, instanceCount, firstVertex);
    hk_agx3_fast_direct_draw_note_primitives(cmd, fast->cs, vertexCount,
                                             instanceCount);
-   hk_agx3_fast_direct_draw_finish(cmd, fast->cs, out, 1);
+   hk_agx3_fast_direct_draw_finish(cmd, fast->cs, out, 1, false);
    return true;
 }
 
@@ -34584,7 +35014,7 @@ hk_agx3_try_fast_direct_draw_indexed(struct hk_cmd_buffer *cmd,
       emit_restart, out, indexCount, instanceCount, firstIndex, vertexOffset);
    hk_agx3_fast_direct_draw_note_primitives(cmd, cs, indexCount,
                                             instanceCount);
-   hk_agx3_fast_direct_draw_finish(cmd, cs, out, 1);
+   hk_agx3_fast_direct_draw_finish(cmd, cs, out, 1, true);
    return true;
 }
 
@@ -34629,7 +35059,7 @@ hk_agx3_fast_multi_draw_rest(struct hk_cmd_buffer *cmd, const uint8_t *info,
    }
 
    if (draws)
-      hk_agx3_fast_direct_draw_finish(cmd, cs, out, draws);
+      hk_agx3_fast_direct_draw_finish(cmd, cs, out, draws, false);
    return i;
 }
 
@@ -34675,7 +35105,7 @@ hk_agx3_fast_multi_draw_indexed_rest(struct hk_cmd_buffer *cmd,
    }
 
    if (draws)
-      hk_agx3_fast_direct_draw_finish(cmd, cs, out, draws);
+      hk_agx3_fast_direct_draw_finish(cmd, cs, out, draws, true);
    return i;
 }
 
@@ -35255,6 +35685,22 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
          hk_frame_anatomy_note_m5_fragment(cs);
       }
       cs->stats.cmds++;
+      {
+         uint64_t indirect_lo = 0, indirect_hi = 0;
+         if (agx_is_indirect(draw.b)) {
+            const uint64_t sz = draw.indexed
+                                   ? sizeof(VkDrawIndexedIndirectCommand)
+                                   : sizeof(VkDrawIndirectCommand);
+            indirect_lo = draw.b.ptr;
+            if (!indirect_lo ||
+                __builtin_add_overflow(indirect_lo, sz, &indirect_hi)) {
+               indirect_lo = 1;
+               indirect_hi = 0;
+            }
+         }
+         hk_note_pass_merge_buf_reads(cmd, cs, draw.indexed, indirect_lo,
+                                      indirect_hi, 1);
+      }
       hk_m5_superset_note_draw(cmd, cs);
 
       /* Any element of a multi-draw may arm: a vertex shader that reads the
@@ -35391,6 +35837,8 @@ hk_record_mesh_launch_continuation(
       hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
    hk_note_attachmentless_draws(cmd, cs, 1);
    cs->stats.cmds++;
+   cs->pass_merge_buf_tracked_cmds++;
+   cs->pass_merge_buf_reads_unsafe = true;
    if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs))
       hk_m5_superset_clear(cmd);
    return true;
@@ -35482,6 +35930,8 @@ hk_record_mesh_launch(struct hk_cmd_buffer *cmd, uint32_t draw_id)
    hk_note_pre_raster_images(cmd, cs);
    hk_m5_note_render_resources(cmd, cs);
    cs->stats.cmds++;
+   cs->pass_merge_buf_tracked_cmds++;
+   cs->pass_merge_buf_reads_unsafe = true;
    if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs))
       hk_m5_superset_clear(cmd);
    vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
@@ -36195,6 +36645,8 @@ hk_draw_mesh_conservative(struct hk_cmd_buffer *cmd, uint64_t grid,
    hk_note_attachmentless_draws(cmd, cs, 1);
    hk_note_pre_raster_images_ex(cmd, cs, true);
    cs->stats.cmds++;
+   cs->pass_merge_buf_tracked_cmds++;
+   cs->pass_merge_buf_reads_unsafe = true;
    if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs))
       hk_m5_superset_clear(cmd);
    vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
@@ -36434,6 +36886,8 @@ hk_draw_mesh_native(struct hk_cmd_buffer *cmd, uint64_t grid,
    hk_note_attachmentless_draws(cmd, cs, 1);
    hk_note_pre_raster_images(cmd, cs);
    cs->stats.cmds++;
+   cs->pass_merge_buf_tracked_cmds++;
+   cs->pass_merge_buf_reads_unsafe = true;
    if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs))
       hk_m5_superset_clear(cmd);
    vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
@@ -37055,6 +37509,18 @@ hk_g17p_emit_indirect_record(struct hk_cmd_buffer *cmd, uint16_t draw_id,
       hk_frame_anatomy_note_m5_fragment(cs);
    }
    cs->stats.cmds++;
+   {
+      const uint64_t sz = draw.indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                                       : sizeof(VkDrawIndirectCommand);
+      uint64_t indirect_lo = draw.b.ptr, indirect_hi = 0;
+      if (!indirect_lo ||
+          __builtin_add_overflow(indirect_lo, sz, &indirect_hi)) {
+         indirect_lo = 1;
+         indirect_hi = 0;
+      }
+      hk_note_pass_merge_buf_reads(cmd, cs, draw.indexed, indirect_lo,
+                                   indirect_hi, 1);
+   }
    hk_m5_superset_note_draw(cmd, cs);
 }
 
@@ -37644,6 +38110,23 @@ hk_agx3_emit_indirect_multi_spans(struct hk_cmd_buffer *cmd,
 
       cs->stats.calls += emitted;
       cs->stats.cmds += emitted;
+      {
+         const uint64_t sz = template_draw->indexed
+                                ? sizeof(VkDrawIndexedIndirectCommand)
+                                : sizeof(VkDrawIndirectCommand);
+         uint64_t indirect_lo = 0, indirect_hi = 0;
+         if (!buffer ||
+             __builtin_add_overflow(buffer, (uint64_t)stride * start,
+                                    &indirect_lo) ||
+             __builtin_add_overflow(
+                indirect_lo, (uint64_t)stride * (emitted - 1) + sz,
+                &indirect_hi)) {
+            indirect_lo = 1;
+            indirect_hi = 0;
+         }
+         hk_note_pass_merge_buf_reads(cmd, cs, template_draw->indexed,
+                                      indirect_lo, indirect_hi, emitted);
+      }
       hk_m5_superset_note_draw(cmd, cs);
       hk_upload_stat(cmd, draws, emitted);
       if (unlikely(hk_attachmentless_render(cs)))
@@ -38472,6 +38955,8 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
    if (unlikely(!cmd->in_meta && cmd->state.gfx.physical_access_stages))
       hk_cs_note_bda_access(cmd, cs, cmd->state.gfx.physical_write_stages != 0);
    cs->stats.cmds++;
+   cs->pass_merge_buf_tracked_cmds++;
+   cs->pass_merge_buf_reads_unsafe = true;
    if (unlikely(cmd->m5_superset.tracking && cmd->m5_superset.cs == cs))
       hk_m5_superset_clear(cmd);
    hk_upload_stat(cmd, draws, max_draw_count);
@@ -39049,6 +39534,7 @@ hk_agx2_emit_indirect_count_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    struct hk_linked_shader *linked = gfx->linked[MESA_SHADER_VERTEX];
    const enum agx_chip records = agx_vdm_index_list_record_chip(dev->dev.chip);
    const uint32_t restart = hk_draw_restart_index(cmd, draw);
+   const uint64_t indirect_start = draw.b.ptr;
    uint8_t *out = cs->current;
 
    /* Pre-pack the AGX2 VDM indirect draw record once; only the 8-byte
@@ -39235,6 +39721,20 @@ hk_agx2_emit_indirect_count_chunk(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->current = out;
    cs->stats.calls += count;
    cs->stats.cmds += count;
+   {
+      const uint64_t sz = draw.indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                                       : sizeof(VkDrawIndirectCommand);
+      uint64_t indirect_lo = indirect_start, indirect_hi = 0;
+      if (!indirect_lo ||
+          __builtin_add_overflow(indirect_lo,
+                                 (uint64_t)stride * (count - 1) + sz,
+                                 &indirect_hi)) {
+         indirect_lo = 1;
+         indirect_hi = 0;
+      }
+      hk_note_pass_merge_buf_reads(cmd, cs, draw.indexed, indirect_lo,
+                                   indirect_hi, count);
+   }
    hk_m5_superset_note_draw(cmd, cs);
    hk_upload_stat(cmd, draws, count);
    return true;
@@ -39555,6 +40055,8 @@ hk_draw_indirect_count_vdm_truncate(struct hk_cmd_buffer *cmd, uint64_t in,
             hk_frame_anatomy_note_m5_fragment(cs);
          }
          cs->stats.cmds += remaining;
+         cs->pass_merge_buf_tracked_cmds += remaining;
+         cs->pass_merge_buf_reads_unsafe = true;
          hk_m5_superset_note_draw(cmd, cs);
 
          const size_t reserve = AGX_VDM_STREAM_LINK_LENGTH + HK_CS_SPACE_PADDING;

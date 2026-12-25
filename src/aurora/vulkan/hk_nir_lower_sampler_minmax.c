@@ -487,20 +487,46 @@ unproject_cube_dir(nir_builder *b, nir_def *s, nir_def *t,
    return nir_bcsel(b, major_x, dir_x, nir_bcsel(b, major_y, dir_y, dir_z));
 }
 
-/* Reduce the texels that one mip level contributes.
- *
- * Nearest filtering shares the taps of linear filtering. All of them then use
- * the original coordinate, so the hardware picks the same single texel for each
- * and the reduction returns it. The offset stays a source of the taps, as a
- * constant offset may only be encodable as an immediate. */
+/* Minify a level-0 extent to `level_i`, preserving zero for null descriptors. */
 static nir_def *
-sample_level_minmax(nir_builder *b, const struct minmax_tap_ctx *ctx,
-                    nir_def *spatial_coord, nir_def *offset_src,
-                    nir_def *level_i, nir_def *use_linear)
+minify_extent(nir_builder *b, nir_def *size0_i, nir_def *level_i,
+              unsigned comps)
+{
+   nir_def *res[3];
+   for (unsigned i = 0; i < comps; ++i) {
+      nir_def *s = nir_channel(b, size0_i, i);
+      nir_def *m = nir_umax_imm(b, nir_ushr(b, s, level_i), 1);
+      res[i] = nir_bcsel(b, nir_ieq_imm(b, s, 0), nir_imm_int(b, 0), m);
+   }
+   return nir_vec(b, res, comps);
+}
+
+/* Reduce the texels of a linear footprint that one mip level contributes.
+ *
+ * The offset stays a source of the taps, as a constant offset may only be
+ * encodable as an immediate. */
+static nir_def *
+sample_level_minmax_linear(nir_builder *b, const struct minmax_tap_ctx *ctx,
+                           nir_def *spatial_coord, nir_def *offset_src,
+                           nir_def *level_i, nir_def *size0_i)
 {
    nir_def *level_f = nir_i2f32(b, level_i);
-   nir_def *size_i = build_txs(b, ctx->orig, ctx->tex_handle, level_i);
-   nir_def *size_f = nir_i2f32(b, size_i);
+
+   nir_def *size_f = NULL;
+   if (ctx->orig->sampler_dim != GLSL_SAMPLER_DIM_RECT) {
+      nir_def *size_i;
+      if (size0_i) {
+         const unsigned size_comps =
+            ctx->orig->sampler_dim == GLSL_SAMPLER_DIM_CUBE
+               ? 1
+               : spatial_coord->num_components;
+         size_i = minify_extent(b, size0_i, level_i, size_comps);
+      } else {
+         size_i = build_txs(b, ctx->orig, ctx->tex_handle, level_i);
+      }
+      size_f = nir_i2f32(b, size_i);
+   }
+
    nir_def *taps[8];
    unsigned num_taps;
 
@@ -551,19 +577,18 @@ sample_level_minmax(nir_builder *b, const struct minmax_tap_ctx *ctx,
 
       num_taps = 4;
       for (unsigned i = 0; i < num_taps; ++i) {
-         nir_def *dir = unproject_cube_dir(b, sc_c[i & 1], tc_c[i >> 1],
-                                           major_x, major_y, ma_neg);
-         taps[i] = nir_bcsel(b, use_linear, dir, spatial_coord);
+         taps[i] = unproject_cube_dir(b, sc_c[i & 1], tc_c[i >> 1],
+                                      major_x, major_y, ma_neg);
       }
    } else {
       const unsigned comps = spatial_coord->num_components;
       nir_def *c[2][3];
       for (unsigned i = 0; i < comps; ++i) {
          nir_def *coord = nir_channel(b, spatial_coord, i);
-         linear_axis_centers(b, coord, nir_channel(b, size_f, i),
-                             ctx->pixel_coords, &c[0][i], &c[1][i]);
-         c[0][i] = nir_bcsel(b, use_linear, c[0][i], coord);
-         c[1][i] = nir_bcsel(b, use_linear, c[1][i], coord);
+         nir_def *axis_size =
+            size_f ? nir_channel(b, size_f, i) : nir_imm_float(b, 1.0f);
+         linear_axis_centers(b, coord, axis_size, ctx->pixel_coords, &c[0][i],
+                             &c[1][i]);
       }
 
       num_taps = 1u << comps;
@@ -737,7 +762,8 @@ maybe_swizzle_separate_border(nir_builder *b, const nir_tex_instr *tex,
 
 static nir_def *
 emit_minmax_sample(nir_builder *b, const nir_tex_instr *tex, enum agx_chip chip,
-                   bool border_active, nir_def *tex_handle,
+                   bool border_active, bool sampler_uniform, bool tex_uniform,
+                   bool need_implicit_deriv, nir_def *tex_handle,
                    unsigned sampler_set, nir_def *sampler_desc_offs_B,
                    nir_def *sw_addr, nir_def *red_mode,
                    nir_def *coord_src, nir_def *offset_src, nir_def *lod_src,
@@ -811,14 +837,34 @@ emit_minmax_sample(nir_builder *b, const nir_tex_instr *tex, enum agx_chip chip,
 
    nir_def *custom_border = NULL;
    if (border_active) {
-      custom_border = nir_load_global_constant(
-         b, 4, 32,
-         nir_iadd_imm(b, sw_addr,
-                      offsetof(struct hk_sampled_image_descriptor_sw, border)),
-         .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
-      custom_border = maybe_swizzle_separate_border(
-         b, tex, chip, tex_handle, sampler_set, sampler_desc_offs_B,
-         custom_border);
+      /* Keep speculative border loads branchless when both handles are
+       * subgroup-uniform so agx_nir_opt_preamble hoists them into uniform
+       * registers at zero GPR cost. When either handle is divergent, guard
+       * behind has_custom_border to skip the loads and swizzle on lanes using
+       * non-custom-border samplers. */
+      if (!sampler_uniform || !tex_uniform) {
+         nir_if *cb_if = nir_push_if(b, has_custom_border);
+         nir_def *loaded = nir_load_global_constant(
+            b, 4, 32,
+            nir_iadd_imm(b, sw_addr,
+                         offsetof(struct hk_sampled_image_descriptor_sw,
+                                  border)),
+            .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
+         loaded = maybe_swizzle_separate_border(
+            b, tex, chip, tex_handle, sampler_set, sampler_desc_offs_B, loaded);
+         nir_pop_if(b, cb_if);
+         custom_border = nir_if_phi(b, loaded, nir_undef(b, 4, 32));
+      } else {
+         custom_border = nir_load_global_constant(
+            b, 4, 32,
+            nir_iadd_imm(b, sw_addr,
+                         offsetof(struct hk_sampled_image_descriptor_sw,
+                                  border)),
+            .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
+         custom_border = maybe_swizzle_separate_border(
+            b, tex, chip, tex_handle, sampler_set, sampler_desc_offs_B,
+            custom_border);
+      }
    }
 
    nir_def *w0 = nir_channel(b, hw_word, 0);
@@ -829,9 +875,9 @@ emit_minmax_sample(nir_builder *b, const nir_tex_instr *tex, enum agx_chip chip,
    nir_def *max_lod = nir_fmul_imm(
       b, nir_u2f32(b, nir_iand_imm(b, nir_ushr_imm(b, w0, 10), 0x3ff)),
       1.0f / 64.0f);
-   nir_def *mag_linear = nir_ieq_imm(
+   nir_def *mag_nearest = nir_ine_imm(
       b, nir_iand_imm(b, nir_ushr_imm(b, w0, 23), 3), AGX_FILTER_LINEAR);
-   nir_def *min_linear = nir_ieq_imm(
+   nir_def *min_nearest = nir_ine_imm(
       b, nir_iand_imm(b, nir_ushr_imm(b, w0, 25), 3), AGX_FILTER_LINEAR);
    nir_def *mip_filter = nir_iand_imm(b, nir_ushr_imm(b, w0, 27), 3);
 
@@ -849,30 +895,37 @@ emit_minmax_sample(nir_builder *b, const nir_tex_instr *tex, enum agx_chip chip,
                         1.0f / 64.0f)
          : NULL;
 
+   nir_def *coord_f32 =
+      coord_src->bit_size == 32 ? coord_src : nir_f2f32(b, coord_src);
    const unsigned spatial_comps = spatial_coord_components(tex);
-   nir_def *spatial_coord = nir_trim_vector(b, coord_src, spatial_comps);
+   nir_def *spatial_coord = nir_trim_vector(b, coord_f32, spatial_comps);
    nir_def *array_layer =
-      tex->is_array ? nir_channel(b, coord_src, spatial_comps) : NULL;
+      tex->is_array ? nir_channel(b, coord_f32, spatial_comps) : NULL;
 
+   if (need_implicit_deriv) {
+      ddx_src = nir_ddx(b, spatial_coord);
+      ddy_src = nir_ddy(b, spatial_coord);
+   }
+
+   nir_def *size0_i = NULL;
    nir_def *lambda;
    if (tex->sampler_dim == GLSL_SAMPLER_DIM_RECT) {
       lambda = nir_imm_float(b, 0.0f);
    } else if (tex->op == nir_texop_txl) {
       lambda = nir_f2f32(b, lod_src);
    } else if (tex->op == nir_texop_txd) {
-      nir_def *size0_f =
-         nir_i2f32(b, build_txs(b, tex, tex_handle, nir_imm_int(b, 0)));
+      size0_i = build_txs(b, tex, tex_handle, nir_imm_int(b, 0));
       lambda = compute_lambda_from_grad(b, tex, spatial_coord,
                                         nir_f2f32(b, ddx_src),
-                                        nir_f2f32(b, ddy_src), size0_f);
+                                        nir_f2f32(b, ddy_src),
+                                        nir_i2f32(b, size0_i));
       if (gen4_hal200)
          lambda = nir_fadd(b, lambda, hw_lod_bias);
    } else {
       if (ddx_src && ddy_src) {
-         nir_def *size0_f =
-            nir_i2f32(b, build_txs(b, tex, tex_handle, nir_imm_int(b, 0)));
+         size0_i = build_txs(b, tex, tex_handle, nir_imm_int(b, 0));
          lambda = compute_lambda_from_grad(b, tex, spatial_coord, ddx_src,
-                                           ddy_src, size0_f);
+                                           ddy_src, nir_i2f32(b, size0_i));
       } else {
          lambda = nir_imm_float(b, 0.0f);
       }
@@ -888,7 +941,7 @@ emit_minmax_sample(nir_builder *b, const nir_tex_instr *tex, enum agx_chip chip,
       clamped = nir_fmax(b, clamped, nir_f2f32(b, min_lod_src));
 
    nir_def *is_mag = nir_fle_imm(b, clamped, 0.0f);
-   nir_def *use_linear = nir_bcsel(b, is_mag, mag_linear, min_linear);
+   nir_def *use_nearest = nir_bcsel(b, is_mag, mag_nearest, min_nearest);
 
    nir_def *levels = build_query_levels(b, tex, tex_handle);
    nir_def *max_level_i =
@@ -918,33 +971,59 @@ emit_minmax_sample(nir_builder *b, const nir_tex_instr *tex, enum agx_chip chip,
       .array_layer = array_layer,
    };
 
-   /* Every mipmap mode reads at least one level. Sample that one here and
-    * branch only for the second level of a linear mipmap filter. */
+   /* Every mipmap mode reads at least one level. VK_EXT_sampler_filter_minmax
+    * excludes levels of zero weight, so the next level takes part only if dl
+    * has a fraction (and rectangle textures have no other level).
+    *
+    * Put the 1-tap nearest fast path in the `then` branch and the multi-tap
+    * linear path in `else`: nearest skips txs, cube unprojection, linear
+    * center math, and 50%-87.5% of taps, while placing linear last lets its
+    * inputs die before level 1's peak tap reduction without increasing SIMT
+    * register pressure. */
    nir_def *floor_f = nir_ffloor(b, dl);
    nir_def *nearest_f =
       nir_fadd_imm(b, nir_fceil(b, nir_fadd_imm(b, dl, 0.5f)), -1.0f);
    nir_def *level_i = nir_iclamp(
       b, nir_f2i32(b, nir_bcsel(b, is_mip_linear, floor_f, nearest_f)),
       nir_imm_int(b, 0), max_level_i);
-   nir_def *res = sample_level_minmax(b, &ctx, spatial_coord, offset_src,
-                                      level_i, use_linear);
+   nir_def *need_next_level =
+      tex->sampler_dim == GLSL_SAMPLER_DIM_RECT
+         ? NULL
+         : nir_iand(b, is_mip_linear, nir_fneu(b, dl, floor_f));
 
-   /* A rectangle texture has no other level. */
-   if (tex->sampler_dim == GLSL_SAMPLER_DIM_RECT)
-      return res;
+   nir_if *near_if = nir_push_if(b, use_nearest);
+   nir_def *level_f = nir_i2f32(b, level_i);
+   nir_def *near_res =
+      emit_point_tap(b, &ctx, spatial_coord, level_f, offset_src);
+   if (need_next_level) {
+      nir_if *mip_if = nir_push_if(b, need_next_level);
+      nir_def *next = emit_point_tap(b, &ctx, spatial_coord,
+                                     nir_fadd_imm(b, level_f, 1.0f),
+                                     offset_src);
+      nir_def *both = reduce_pair(b, near_res, next, ctx.is_max, tex->dest_type,
+                                  tex->is_sparse);
+      nir_pop_if(b, mip_if);
+      near_res = nir_if_phi(b, both, near_res);
+   }
 
-   /* VK_EXT_sampler_filter_minmax excludes levels of zero weight, so the next
-    * level takes part only if dl has a fraction. That level exists, because dl
-    * is at most the last level. */
-   nir_if *mip_if =
-      nir_push_if(b, nir_iand(b, is_mip_linear, nir_fneu(b, dl, floor_f)));
-   nir_def *next = sample_level_minmax(b, &ctx, spatial_coord, offset_src,
-                                       nir_iadd_imm(b, level_i, 1), use_linear);
-   nir_def *both =
-      reduce_pair(b, res, next, ctx.is_max, tex->dest_type, tex->is_sparse);
-   nir_pop_if(b, mip_if);
+   nir_push_else(b, near_if);
+   /* Reuse size0_i on the primary level when already queried for lambda,
+    * avoiding a second descriptor decode without extending live ranges across
+    * level-0 taps. */
+   nir_def *lin_res = sample_level_minmax_linear(
+      b, &ctx, spatial_coord, offset_src, level_i, size0_i);
+   if (need_next_level) {
+      nir_if *mip_if = nir_push_if(b, need_next_level);
+      nir_def *next = sample_level_minmax_linear(
+         b, &ctx, spatial_coord, offset_src, nir_iadd_imm(b, level_i, 1), NULL);
+      nir_def *both = reduce_pair(b, lin_res, next, ctx.is_max, tex->dest_type,
+                                  tex->is_sparse);
+      nir_pop_if(b, mip_if);
+      lin_res = nir_if_phi(b, both, lin_res);
+   }
+   nir_pop_if(b, near_if);
 
-   return nir_if_phi(b, both, res);
+   return nir_if_phi(b, near_res, lin_res);
 }
 
 static bool
@@ -1065,6 +1144,12 @@ guard_outer_border_if(nir_builder *b, nir_tex_instr *tex, nir_def *tex_handle,
    }
 }
 
+struct minmax_candidate {
+   nir_tex_instr *tex;
+   bool sampler_uniform;
+   bool tex_uniform;
+};
+
 bool
 hk_nir_lower_sampler_minmax(nir_shader *nir, enum agx_chip chip,
                             bool border_active)
@@ -1082,8 +1167,12 @@ hk_nir_lower_sampler_minmax(nir_shader *nir, enum agx_chip chip,
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type == nir_instr_type_tex &&
-                hk_nir_tex_is_minmax_op(nir_instr_as_tex(instr)))
-               util_dynarray_append(&candidates, nir_instr_as_tex(instr));
+                hk_nir_tex_is_minmax_op(nir_instr_as_tex(instr))) {
+               struct minmax_candidate cand = {
+                  .tex = nir_instr_as_tex(instr),
+               };
+               util_dynarray_append(&candidates, cand);
+            }
          }
       }
 
@@ -1092,12 +1181,33 @@ hk_nir_lower_sampler_minmax(nir_shader *nir, enum agx_chip chip,
          continue;
       }
 
+      nir_metadata_require(impl, nir_metadata_divergence);
+      util_dynarray_foreach(&candidates, struct minmax_candidate, cand) {
+         nir_tex_instr *tex = cand->tex;
+         const int samp_idx =
+            nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+         const int tex_idx =
+            nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+         if (samp_idx >= 0) {
+            nir_intrinsic_instr *bindless =
+               find_bindless_sampler(tex->src[samp_idx].src.ssa);
+            if (bindless) {
+               cand->sampler_uniform = !tex->sampler_non_uniform &&
+                                       !bindless->src[0].ssa->divergent;
+            }
+         }
+         if (tex_idx >= 0) {
+            cand->tex_uniform = !tex->texture_non_uniform &&
+                                !tex->src[tex_idx].src.ssa->divergent;
+         }
+      }
+
       nir_builder b = nir_builder_create(impl);
       struct util_dynarray guarded_ifs = UTIL_DYNARRAY_INIT;
       bool impl_progress = false;
 
-      util_dynarray_foreach(&candidates, nir_tex_instr *, texp) {
-         nir_tex_instr *tex = *texp;
+      util_dynarray_foreach(&candidates, struct minmax_candidate, cand) {
+         nir_tex_instr *tex = cand->tex;
          const int samp_idx =
             nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
          const int tex_idx =
@@ -1155,15 +1265,20 @@ hk_nir_lower_sampler_minmax(nir_shader *nir, enum agx_chip chip,
             nir_ushr_imm(&b, sc_pair, 16 + HK_SAMPLER_REDUCTION_MODE_SHIFT), 3);
          nir_def *is_minmax = nir_ine_imm(&b, red_mode, 0);
 
-         /* Emulated min/max coordinate and derivative arithmetic runs in fp32
-          * (matching txs/size_f and 1.0f constants); widen fp16 coordinates
-          * without altering the original sample in the weighted-average arm. */
-         nir_def *coord_f32 =
-            coord_src->bit_size == 32 ? coord_src : nir_f2f32(&b, coord_src);
+         const bool implicit_deriv =
+            (tex->op == nir_texop_tex || tex->op == nir_texop_txb) &&
+            tex->sampler_dim != GLSL_SAMPLER_DIM_RECT && can_implicit_deriv;
 
-         /* Compute implicit quad derivatives outside the divergent branch. */
-         if ((tex->op == nir_texop_tex || tex->op == nir_texop_txb) &&
-             tex->sampler_dim != GLSL_SAMPLER_DIM_RECT && can_implicit_deriv) {
+         /* When the sampler handle is subgroup-uniform, is_minmax is uniform
+          * across every quad so implicit derivatives stay inside if (is_minmax)
+          * and ordinary weighted-average samples pay zero derivative cost.
+          * Only compute derivatives outside the branch when the sampler itself
+          * may diverge across lanes of a quad. */
+         const bool defer_implicit_deriv =
+            implicit_deriv && cand->sampler_uniform;
+         if (implicit_deriv && !defer_implicit_deriv) {
+            nir_def *coord_f32 =
+               coord_src->bit_size == 32 ? coord_src : nir_f2f32(&b, coord_src);
             nir_def *spatial =
                nir_trim_vector(&b, coord_f32, spatial_coord_components(tex));
             ddx_src = nir_ddx(&b, spatial);
@@ -1180,8 +1295,9 @@ hk_nir_lower_sampler_minmax(nir_shader *nir, enum agx_chip chip,
          b.cursor = nir_before_instr(&tex->instr);
          nir_if *nif = nir_push_if(&b, is_minmax);
          nir_def *minmax_res = emit_minmax_sample(
-            &b, tex, chip, border_active, tex_handle, sampler_set,
-            sampler_desc_offs_B, sw_addr, red_mode, coord_f32, offset_src,
+            &b, tex, chip, border_active, cand->sampler_uniform,
+            cand->tex_uniform, defer_implicit_deriv, tex_handle, sampler_set,
+            sampler_desc_offs_B, sw_addr, red_mode, coord_src, offset_src,
             lod_src, bias_src, ddx_src, ddy_src, min_lod_src);
          nir_push_else(&b, nif);
          nir_instr_remove(&tex->instr);

@@ -1346,7 +1346,12 @@ test_g17p_divergent_quad_loop(void)
     *
     * The loop body is divergent, so five of its register sources carry
     * last-use hints from physical liveness (agx_opt_register_cache), one bit
-    * each; without divergent last uses the bytes are the earlier pin. */
+    * each; without divergent last uses the bytes are the earlier pin.
+    *
+    * Local pixel stores now emit WAIT_PIX(12) after pure format packing
+    * (fltnorm), shrinking the colour-write pixel lock in multi-block and
+    * partial-mask fragment epilogs so both fltnorm instructions run ahead of
+    * pixwait(512) + pixwait(12) (same 232 bytes). */
    static const uint8_t expected[] = {
       0x2f,0x05,0x54,0x02,0x03,0x00,0x04,0x02,0x10,0x00,
       0xaf,0x00,0x54,0x02,0x03,0x04,0x00,0x48,0x20,0x01,
@@ -1365,10 +1370,10 @@ test_g17p_divergent_quad_loop(void)
       0x0f,0x00,0x54,0xc6,0xff,0xff,0xff,0xff,0xff,0x00,
       0x0f,0x06,0x04,0x02,0x00,0x00,0x0f,0x06,0x04,0x01,
       0x00,0x00,0xa7,0x07,0x54,0x02,0x02,0x14,0xac,0x20,
-      0xa7,0x07,0x54,0x04,0x02,0x0c,0xac,0x20,0x87,0x02,
+      0xa7,0x07,0x54,0x04,0x02,0x0c,0xac,0x20,0x97,0x04,
+      0x54,0x02,0x02,0x04,0x22,0x54,0x44,0xc2,0x97,0x04,
+      0x54,0x03,0x02,0x08,0xc2,0x50,0x44,0xc8,0x87,0x02,
       0x54,0x00,0x06,0x00,0x87,0x02,0x54,0x0c,0x08,0x00,
-      0x97,0x04,0x54,0x02,0x02,0x04,0x22,0x54,0x44,0xc2,
-      0x97,0x04,0x54,0x03,0x02,0x08,0xc2,0x50,0x44,0xc8,
       0xe7,0x06,0x54,0x02,0x00,0x00,0x01,0x4e,0x00,0x00,
       0x00,0x00,0x07,0x02,0x54,0x0c,0x02,0x00,0x0e,0x00,
       0x00,0x00,
@@ -12169,6 +12174,187 @@ test_g18g_raw_vbo_packed_loads(void)
    return true;
 }
 
+static bool
+test_agx3_coalesced_vbo_unpack_format(void)
+{
+   /* Compile coalesced R32_UINT VBO loads unpacked via nir_unpack_format_agx
+    * across AGX3B (G17P), AGX3C (G17S), and AGX3D (G18G) for every supported
+    * normflt/unpack format, component count, constant, and uniform source. */
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+   const struct {
+      enum pipe_format fmt;
+      unsigned comps;
+   } single_cases[] = {
+      {PIPE_FORMAT_R8_UNORM, 1},
+      {PIPE_FORMAT_R8_UNORM, 2},
+      {PIPE_FORMAT_R8_UNORM, 3},
+      {PIPE_FORMAT_R8_UNORM, 4},
+      {PIPE_FORMAT_R8_SNORM, 4},
+      {PIPE_FORMAT_R16_UNORM, 1},
+      {PIPE_FORMAT_R16_UNORM, 2},
+      {PIPE_FORMAT_R16_SNORM, 2},
+      {PIPE_FORMAT_R10G10B10A2_UNORM, 4},
+      {PIPE_FORMAT_R10G10B10A2_UNORM, 2},
+      {PIPE_FORMAT_R11G11B10_FLOAT, 3},
+      {PIPE_FORMAT_R11G11B10_FLOAT, 2},
+   };
+
+   for (unsigned ti = 0; ti < ARRAY_SIZE(chips); ++ti) {
+      for (unsigned ci = 0; ci < ARRAY_SIZE(single_cases); ++ci) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, &agx_nir_options, "agx3-vbo-unpack-format");
+         b.shader->info.io_lowered = true;
+         b.shader->info.outputs_written = VARYING_BIT_POS;
+
+         nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *vid = nir_load_vertex_id(&b);
+         nir_def *raw = nir_load_constant_agx(&b, 2, 32, base, vid,
+                                              .format = PIPE_FORMAT_R32_UINT,
+                                              .base = 1);
+         nir_def *unpacked = nir_unpack_format_agx(
+            &b, single_cases[ci].comps, nir_channel(&b, raw, 0),
+            .format = single_cases[ci].fmt);
+         nir_def *extra = nir_channel(&b, raw, 1);
+
+         for (unsigned c = 0; c < 4; ++c) {
+            nir_def *ch = c < single_cases[ci].comps
+                             ? nir_channel(&b, unpacked, c)
+                             : nir_imm_float(&b, 1.0f);
+            if (c == 0)
+               ch = nir_fadd(&b, ch, extra);
+            nir_store_uvs_agx(&b, ch, nir_imm_intN_t(&b, c, 16));
+         }
+         agx_preprocess_nir(b.shader);
+
+         struct agx_shader_key key = {0};
+         agx_device_key_set_target(&key.dev, chips[ti]);
+         key.reserved_preamble = 8;
+         key.agx3_native_cprog = true;
+         key.g17p_native_uniforms = true;
+
+         struct agx_shader_part part = {0};
+         bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+         ralloc_free(b.shader);
+         if (!ok || part.info.binary_size == 0 || part.info.device_loads != 1) {
+            fprintf(stderr,
+                    "agx3 unpack_format chip=%u case=%u failed (ok=%d sz=%u loads=%u)\n",
+                    ti, ci, ok, part.info.binary_size, part.info.device_loads);
+            free(part.binary);
+            return false;
+         }
+         free(part.binary);
+      }
+
+      /* Multi-format 4-word coalesced load -> 1 LDDEV + native normflt/unpack. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, &agx_nir_options, "agx3-vbo-unpack-multi");
+         b.shader->info.io_lowered = true;
+         b.shader->info.outputs_written = VARYING_BIT_POS;
+
+         nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *vid = nir_load_vertex_id(&b);
+         nir_def *raw = nir_load_constant_agx(&b, 4, 32, base, vid,
+                                              .format = PIPE_FORMAT_R32_UINT,
+                                              .base = 2);
+         nir_def *u8 = nir_unpack_format_agx(&b, 4, nir_channel(&b, raw, 0),
+                                             .format = PIPE_FORMAT_R8_UNORM);
+         nir_def *u16 = nir_unpack_format_agx(&b, 2, nir_channel(&b, raw, 1),
+                                              .format = PIPE_FORMAT_R16_UNORM);
+         nir_def *s16 = nir_unpack_format_agx(&b, 2, nir_channel(&b, raw, 2),
+                                              .format = PIPE_FORMAT_R16_SNORM);
+         nir_def *rgb10 = nir_unpack_format_agx(
+            &b, 4, nir_channel(&b, raw, 3),
+            .format = PIPE_FORMAT_R10G10B10A2_UNORM);
+         nir_def *comb = nir_vec4(&b, nir_channel(&b, u16, 0),
+                                  nir_channel(&b, u16, 1),
+                                  nir_channel(&b, s16, 0),
+                                  nir_channel(&b, s16, 1));
+         nir_def *sum = nir_fadd(&b, nir_fadd(&b, u8, comb), rgb10);
+         for (unsigned c = 0; c < 4; ++c)
+            nir_store_uvs_agx(&b, nir_channel(&b, sum, c),
+                              nir_imm_intN_t(&b, c, 16));
+         agx_preprocess_nir(b.shader);
+
+         struct agx_shader_key key = {0};
+         agx_device_key_set_target(&key.dev, chips[ti]);
+         key.reserved_preamble = 8;
+         key.agx3_native_cprog = true;
+         key.g17p_native_uniforms = true;
+
+         struct agx_shader_part part = {0};
+         bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+         ralloc_free(b.shader);
+         if (!ok || part.info.binary_size == 0 || part.info.device_loads != 1) {
+            fprintf(stderr,
+                    "agx3 unpack_format multi chip=%u failed (ok=%d sz=%u loads=%u)\n",
+                    ti, ok, part.info.binary_size, part.info.device_loads);
+            free(part.binary);
+            return false;
+         }
+         free(part.binary);
+      }
+
+      /* Constant and preamble-uniform sources must stay in GPRs for normflt /
+       * unpack without failing binary encoding. */
+      const struct {
+         enum pipe_format fmt;
+         unsigned comps;
+      } src_cases[] = {
+         {PIPE_FORMAT_R8_UNORM, 4},
+         {PIPE_FORMAT_R16_SNORM, 2},
+         {PIPE_FORMAT_R10G10B10A2_UNORM, 4},
+         {PIPE_FORMAT_R11G11B10_FLOAT, 3},
+      };
+      for (unsigned is_uniform = 0; is_uniform < 2; ++is_uniform) {
+         for (unsigned ci = 0; ci < ARRAY_SIZE(src_cases); ++ci) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_VERTEX, &agx_nir_options,
+               "agx3-vbo-unpack-const-unif");
+            b.shader->info.io_lowered = true;
+            b.shader->info.outputs_written = VARYING_BIT_POS;
+
+            nir_def *src = is_uniform
+                              ? nir_load_preamble(&b, 1, 32, .base = 6)
+                              : nir_imm_int(&b, 0);
+            nir_def *unpacked = nir_unpack_format_agx(
+               &b, src_cases[ci].comps, src, .format = src_cases[ci].fmt);
+            for (unsigned c = 0; c < 4; ++c) {
+               nir_def *ch = c < src_cases[ci].comps
+                                ? nir_channel(&b, unpacked, c)
+                                : nir_imm_float(&b, 1.0f);
+               nir_store_uvs_agx(&b, ch, nir_imm_intN_t(&b, c, 16));
+            }
+            agx_preprocess_nir(b.shader);
+
+            struct agx_shader_key key = {0};
+            agx_device_key_set_target(&key.dev, chips[ti]);
+            key.reserved_preamble = 8;
+            key.agx3_native_cprog = true;
+            key.g17p_native_uniforms = true;
+
+            struct agx_shader_part part = {0};
+            bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+            ralloc_free(b.shader);
+            if (!ok || part.info.binary_size == 0) {
+               fprintf(stderr,
+                       "agx3 unpack_format src chip=%u unif=%u case=%u failed\n",
+                       ti, is_uniform, ci);
+               free(part.binary);
+               return false;
+            }
+            free(part.binary);
+         }
+      }
+   }
+
+   return true;
+}
+
 /* GLES mediump lowering can supply 16-bit texture coordinates, comparators,
  * offsets, and gradients. agx_nir_lower_texture() must widen them to 32-bit
  * before invoking libagx_lower_txf_robustness* (whose layer and x parameters
@@ -12855,6 +13041,7 @@ main(int argc, char **argv)
    RUN(test_g18g_multisample_a2c_sample_mask);
    RUN(test_g18g_storage_images_entry_limit);
    RUN(test_g18g_raw_vbo_packed_loads);
+   RUN(test_agx3_coalesced_vbo_unpack_format);
    RUN(test_g17p_barycentric_coords);
    RUN(test_mixed_distance_bindings);
    RUN(test_point_coord_binding);

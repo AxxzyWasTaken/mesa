@@ -3,7 +3,7 @@
 #include "vk_bvh_defines.h"
 #define VK_USED_BUILD_FLAGS VK_LEAF_BUILD_FLAGS
 #define VK_BATCH_LEAVES 1
-#ifndef HK_GEN1_BATCH_LEAVES
+#if !defined(HK_GEN1_BATCH_LEAVES) && !defined(HK_SOFT_BATCH_LEAVES)
 /* An M5 image starts at the reference rounded up to its 1 KiB alignment
  * (hk_as_native_va()): the reference itself is the structure's buffer
  * address, which may be 256-byte aligned. The IR keeps the reference for
@@ -11,7 +11,9 @@
 #include "../../libagx/agx3c_as_metadata.h"
 #define VK_BVH_AS_ADDRESS(reference) LIBAGX_M5_AS_IMAGE_ADDRESS(reference)
 #endif
+#ifndef HK_SOFT_BATCH_LEAVES
 #include "agx3_instance_bounds.h"
+#endif
 uvec3 batch_global_id;
 #define gl_GlobalInvocationID batch_global_id
 #define main build_leaf_body
@@ -19,6 +21,51 @@ uvec3 batch_global_id;
 #undef main
 #undef gl_GlobalInvocationID
 
+#ifdef HK_LEAF_RANGE_BATCH
+/* One entry per non-empty geometry across the batch. Workgroups cover each
+ * geometry's primitives in contiguous chunks of gl_WorkGroupSize.x (32), so
+ * task upload and GPU descriptor reads scale with geometries rather than
+ * primitive count. */
+struct hk_leaf_geom_task {
+   leaf_args leaf;
+   uint count;
+   uint pad;
+};
+TYPE(hk_leaf_geom_task, 8);
+layout(push_constant) uniform BATCH_CONSTS {
+   REF(hk_leaf_geom_task) tasks;
+   REF(uint32_t) group_ends;
+   uint task_count;
+   uint base_group;
+};
+void main()
+{
+   uint global_group = base_group + gl_WorkGroupID.x;
+   uint task_idx = 0u;
+   uint local_group = global_group;
+   if (task_count > 1u) {
+      uint lo = 0u, hi = task_count - 1u;
+      while (lo < hi) {
+         uint mid = (lo + hi) >> 1;
+         if (global_group < DEREF(INDEX(uint32_t, group_ends, mid)))
+            hi = mid;
+         else
+            lo = mid + 1u;
+      }
+      task_idx = lo;
+      uint start = lo == 0u ? 0u : DEREF(INDEX(uint32_t, group_ends, lo - 1u));
+      local_group = global_group - start;
+   }
+   REF(hk_leaf_geom_task) task = INDEX(hk_leaf_geom_task, tasks, task_idx);
+   uint idx = local_group * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+   if (idx >= DEREF(task).count)
+      return;
+
+   args = DEREF(task).leaf;
+   batch_global_id = uvec3(idx, 0, 0);
+   build_leaf_body();
+}
+#else
 /* One subgroup handles a chunk of one geometry. Retain the original geometry
  * base and primitive IDs; only argument transport and launch grouping change. */
 struct hk_leaf_task {
@@ -56,3 +103,4 @@ void main()
    batch_global_id = uvec3(DEREF(task).first + gl_LocalInvocationID.x, 0, 0);
    build_leaf_body();
 }
+#endif

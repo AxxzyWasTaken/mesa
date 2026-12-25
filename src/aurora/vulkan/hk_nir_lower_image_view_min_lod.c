@@ -907,7 +907,10 @@ struct g17p_lod_bias_cache_entry {
    nir_def *key;
    nir_block *block;
    nir_def *sw_addr;
+   nir_def *unbiased_pair;
    nir_def *bias;
+   nir_block *alt_block;
+   nir_def *unbiased_alt;
 };
 
 static bool
@@ -938,66 +941,93 @@ lower_g17p_sampler_bias_post_desc_tex(
       return false;
    }
 
-   nir_def *sw_addr = NULL;
-   nir_def *bias = NULL;
+   struct g17p_lod_bias_cache_entry *cached = NULL;
    if (cache && !nir_block_is_unreachable(tex->instr.block)) {
       util_dynarray_foreach(cache, struct g17p_lod_bias_cache_entry, e) {
          if (e->key == key && !nir_block_is_unreachable(e->block) &&
              nir_block_dominates(e->block, tex->instr.block)) {
-            sw_addr = e->sw_addr;
-            bias = e->bias;
+            cached = e;
             break;
          }
       }
    }
 
    b->cursor = nir_before_instr(&tex->instr);
-   if (!bias) {
+   nir_def *sw_addr;
+   nir_def *unbiased_pair;
+   nir_def *bias;
+   if (cached) {
+      sw_addr = cached->sw_addr;
+      unbiased_pair = cached->unbiased_pair;
+      bias = cached->bias;
+   } else {
       sw_addr = resolve_lod_bias_addr(b, s, 0, clamp0_delta_B);
-      bias = nir_load_global_constant(
-         b, 1, 32,
-         nir_iadd_imm(b, sw_addr,
-                      offsetof(struct hk_sampled_image_descriptor_sw,
-                               g17p.lod_bias)),
-         .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
+
+      /* Load unbiased_sampler_index (bits 0..15), unbiased_clamp_0_sampler_index
+       * (bits 16..31), and lod_bias (word 1) via one 8-byte aligned 2x32 load:
+       * avoids narrow 16-bit descriptor loads and halves global constant traffic
+       * (and caches both words across repeated samples with the same handle). */
+      static_assert(
+         offsetof(struct hk_sampled_image_descriptor_sw,
+                  g17p.unbiased_sampler_index) == 0 &&
+            offsetof(struct hk_sampled_image_descriptor_sw,
+                     g17p.unbiased_clamp_0_sampler_index) == 2 &&
+            offsetof(struct hk_sampled_image_descriptor_sw, g17p.lod_bias) == 4,
+         "g17p unbiased indices and lod_bias must occupy the first 8 bytes");
+      nir_def *words = nir_load_global_constant(
+         b, 2, 32, sw_addr, .align_mul = 8, .access = ACCESS_CAN_SPECULATE);
+      unbiased_pair = nir_channel(b, words, 0);
+      bias = nir_channel(b, words, 1);
 
       if (cache && !nir_block_is_unreachable(tex->instr.block)) {
          struct g17p_lod_bias_cache_entry entry = {
             .key = key,
             .block = tex->instr.block,
             .sw_addr = sw_addr,
+            .unbiased_pair = unbiased_pair,
             .bias = bias,
          };
          util_dynarray_append(cache, entry);
+         cached = util_dynarray_top_ptr(cache, struct g17p_lod_bias_cache_entry);
       }
    }
 
    const bool clamp_to_0 = tex->backend_flags & AGX_TEXTURE_FLAG_CLAMP_TO_0;
    const bool marked = tex->backend_flags & HK_TEXTURE_FLAG_CLAMP_TO_1_ALT;
    const bool clamp_to_1_alt = marked && !gen10_alt_border;
+   const bool need_white_alt =
+      gen10_alt_border && marked && handle_uses_gen10_border_sampler(s, 0);
 
-   unsigned idx_off;
-   if (clamp_to_1_alt) {
-      idx_off = native->min_lod - native->sampler;
-   } else if (clamp_to_0) {
-      idx_off = offsetof(struct hk_sampled_image_descriptor_sw,
-                         g17p.unbiased_clamp_0_sampler_index);
-   } else {
-      idx_off = offsetof(struct hk_sampled_image_descriptor_sw,
-                         g17p.unbiased_sampler_index);
+   nir_def *unbiased_alt = NULL;
+   if (clamp_to_1_alt || need_white_alt) {
+      if (cached && cached->unbiased_alt &&
+          !nir_block_is_unreachable(cached->alt_block) &&
+          nir_block_dominates(cached->alt_block, tex->instr.block)) {
+         unbiased_alt = cached->unbiased_alt;
+      } else {
+         const unsigned alt_off = native->min_lod - native->sampler;
+         assert(((alt_off - 2) & 3u) == 0);
+         nir_def *alt_word = nir_load_global_constant(
+            b, 1, 32, nir_iadd_imm(b, sw_addr, alt_off - 2), .align_mul = 4,
+            .access = ACCESS_CAN_SPECULATE);
+         unbiased_alt = nir_unpack_32_2x16_split_y(b, alt_word);
+         if (cached && !cached->unbiased_alt &&
+             !nir_block_is_unreachable(tex->instr.block)) {
+            cached->alt_block = tex->instr.block;
+            cached->unbiased_alt = unbiased_alt;
+         }
+      }
    }
 
-   nir_def *unbiased_idx = nir_load_global_constant(
-      b, 1, 16, idx_off ? nir_iadd_imm(b, sw_addr, idx_off) : sw_addr,
-      .align_mul = 2, .access = ACCESS_CAN_SPECULATE);
+   nir_def *unbiased_idx;
+   if (clamp_to_1_alt)
+      unbiased_idx = unbiased_alt;
+   else if (clamp_to_0)
+      unbiased_idx = nir_unpack_32_2x16_split_y(b, unbiased_pair);
+   else
+      unbiased_idx = nir_unpack_32_2x16_split_x(b, unbiased_pair);
 
-   nir_def *unbiased_white = NULL;
-   if (gen10_alt_border && marked && handle_uses_gen10_border_sampler(s, 0)) {
-      const unsigned white_off = native->min_lod - native->sampler;
-      unbiased_white = nir_load_global_constant(
-         b, 1, 16, nir_iadd_imm(b, sw_addr, white_off),
-         .align_mul = 2, .access = ACCESS_CAN_SPECULATE);
-   }
+   nir_def *unbiased_white = need_white_alt ? unbiased_alt : NULL;
 
    nir_def *new_handle =
       rewrite_g17p_unbiased_handle(b, s, unbiased_idx, unbiased_white);

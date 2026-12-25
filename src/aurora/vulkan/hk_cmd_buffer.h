@@ -3536,6 +3536,14 @@ struct hk_cs {
     * Cleared on a wide-visibility flush or at stream close (stream merges
     * into an indirect-groups successor upgrade via has_indirect_groups). */
    bool pending_indirect_geom_flush;
+   /* G15 CDM: when pending_indirect_geom_flush was armed while cs->current ==
+    * cs->strong_flush_end in the active uncleaned chunk, points to that
+    * recorded strong flush word (0x60001560) so a later Mode-1 GROUPS_MODE
+    * launch with no intervening pending work can upgrade it in place to
+    * wide-visibility 0x600215fe instead of emitting a second flush. Cleared on
+    * chunk switch (hk_ensure_cs_has_space()), wide flush, stream close, or
+    * merge. */
+   uint32_t *pending_indirect_geom_word;
    /* AGX3 CDM: this stream emits a direct-CDM indirect launch (Mode-1
     * GROUPS_MODE or Mode-2 INDIRECT_LOCAL). On G15, merging a predecessor CDM
     * stream ahead of it must separate them with wide-visibility 0x600215fe. */
@@ -3610,6 +3618,13 @@ struct hk_cs {
    /* Bloom of color attachments written by FS2CS dispatches in this CDM stream
     * since the last strong visibility flush (cleared on strong flush). */
    uint64_t fs2cs_dirty_att_bloom;
+   /* True after a strong visibility flush drained all prior FS2CS /
+    * graphics-kind writes in this CDM stream; cleared whenever new
+    * HK_SYNC_GFX work is appended to the stream. Keeps cs->sync.kind's
+    * HK_SYNC_GFX bit intact for cross-stream queue sync while letting
+    * subsequent pure-compute barriers and stream close stop treating the
+    * stream as holding unflushed FS2CS writes. */
+   bool fs2cs_flushed;
    /* What those dispatches read since then. */
    struct hk_fs2cs_reads fs2cs_reads;
 
@@ -3763,12 +3778,15 @@ struct hk_cs {
    /* M5: a barrier between continued instances moved a resident attachment
     * (or an aliasing image) to a layout that descriptors may name. */
    bool m5_att_descriptor_reachable;
+#define HK_PASS_MERGE_BUF_READS_MAX 64u
+#define HK_M5_ORDERED_ATT_IMGS_MAX (HK_MAX_RTS + 2 + 16)
+
    /* Attachment plane-VA bloom (or UINT64_MAX if any resident/added attachment
     * is aliasable or unhashed) checked against non-UAB graphics descriptor sets
     * during an ordered continuation when !m5_layout_proof. */
    uint64_t m5_ordered_att_bloom;
    uint64_t m5_ordered_alias_gen;
-   const struct vk_image *m5_ordered_att_imgs[HK_MAX_RTS + 2];
+   const struct vk_image *m5_ordered_att_imgs[HK_M5_ORDERED_ATT_IMGS_MAX];
    uint8_t m5_ordered_att_img_count;
    /* Plane-VA bloom of VkImageView descriptors read by graphics shaders in
     * this render pass (excludes VkBufferView texel buffers; tracks per-aspect
@@ -4253,6 +4271,23 @@ struct hk_cs {
     * after its work: a later one can continue a chain across a pass. */
    struct hk_pass_merge_order m5_order;
 
+   /* Exact GPU byte subranges read by graphics draws in this VDM stream, used
+    * to prove whether a subsequent buffer copy/update may be hoisted ahead of
+    * this stream without creating a WAR hazard. Guarded by
+    * pass_merge_buf_read_count / pass_merge_buf_reads_unsafe; payload array
+    * sits in Section 3 below. */
+   uint32_t pass_merge_buf_tracked_cmds;
+   uint8_t pass_merge_buf_read_count;
+   bool pass_merge_buf_reads_unsafe;
+   bool pass_merge_buf_memo_valid;
+   bool pass_merge_buf_memo_indexed;
+   uint64_t pass_merge_buf_memo_desc_gen;
+   uint64_t pass_merge_buf_memo_vb_gen;
+   uint64_t pass_merge_buf_memo_ib_addr;
+   uint64_t pass_merge_buf_memo_ib_range;
+   const struct hk_api_shader *pass_merge_buf_memo_vs;
+   const struct hk_api_shader *pass_merge_buf_memo_fs;
+
    /* ---- Section 3: guarded tail payloads, never bulk-zeroed on create ---- */
    /* Fields of the M5 HAL300 graphics core this stream last emitted, and the
     * records they packed to. Guarded by m5_ppp_emitted_valid above. */
@@ -4299,6 +4334,12 @@ struct hk_cs {
     * state may change before queue submission, so the synthetic fragment
     * attachment command must travel with the control stream it describes. */
    struct hk_drm_attachment_set fragment_attachments;
+
+   /* Exact GPU byte subranges [lo, hi) read by graphics draws in this VDM
+    * stream; guarded by pass_merge_buf_read_count above. */
+   struct {
+      uint64_t lo, hi;
+   } pass_merge_buf_reads[HK_PASS_MERGE_BUF_READS_MAX];
 
    /* Writable destinations known while recording meta compute dispatches. */
    struct hk_drm_attachment_set compute_attachments;
@@ -5100,6 +5141,13 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
+      a->pending_indirect_geom_word = NULL;
+      if (a->current == a->strong_flush_end)
+         a->fs2cs_flushed = true;
+      else if (b->sync.kind & HK_SYNC_GFX)
+         a->fs2cs_flushed =
+            ((a->sync.kind & HK_SYNC_GFX) ? a->fs2cs_flushed : true) &&
+            b->fs2cs_flushed;
       a->has_unflushed_xfer_write = false;
       a->has_unflushed_tiled_upload = false;
       a->has_unflushed_xfer_image_write = false;
@@ -5142,6 +5190,13 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->pending_indirect_geom_flush =
          a->current != a->memory_flush_end &&
          (a->pending_indirect_geom_flush || b->pending_indirect_geom_flush);
+      a->pending_indirect_geom_word = NULL;
+      if (a->current == a->strong_flush_end)
+         a->fs2cs_flushed = true;
+      else if (b->sync.kind & HK_SYNC_GFX)
+         a->fs2cs_flushed =
+            ((a->sync.kind & HK_SYNC_GFX) ? a->fs2cs_flushed : true) &&
+            b->fs2cs_flushed;
       a->has_unflushed_xfer_write = false;
       a->has_unflushed_tiled_upload = false;
       a->has_unflushed_xfer_image_write = false;
@@ -5621,6 +5676,9 @@ struct hk_ioto_arena {
 };
 
 #define HK_MAX_DEFERRED_CLEARS 16
+static_assert(HK_M5_ORDERED_ATT_IMGS_MAX >=
+              HK_MAX_RTS + 2 + HK_MAX_DEFERRED_CLEARS,
+              "HK_M5_ORDERED_ATT_IMGS_MAX must fit RTs + Z/S + deferred clears");
 
 /* Buffer copy regions dispatched together (hk_cmd_meta.c). The regions
  * live in hk_cmd_buffer::copy_regions and are uploaded as one table when the
@@ -5672,6 +5730,7 @@ struct hk_copy_pending {
    struct hk_copy_batch batch;
    bool device_address;
    bool crossed_barrier;
+   bool hoist_unsafe;
    struct hk_qcopy_dst_write qcopy_dst_writes[HK_COPY_PENDING_QCOPY_WRITES_MAX];
    uint8_t qcopy_dst_count;
    bool qcopy_dst_untracked;
@@ -6498,7 +6557,7 @@ struct hk_cmd_buffer {
       uint64_t saved_m5_ordered_att_bloom;
       uint64_t saved_m5_ordered_alias_gen;
       uint8_t saved_m5_ordered_att_img_count;
-      const struct vk_image *saved_m5_ordered_att_imgs[HK_MAX_RTS + 2];
+      const struct vk_image *saved_m5_ordered_att_imgs[HK_M5_ORDERED_ATT_IMGS_MAX];
       bool saved_m5_ordered_needs_att_split;
       bool saved_g17p_bind_tail_valid;
       uint32_t saved_ts_start;
@@ -7110,6 +7169,13 @@ bool hk_g17p_indirect_needs_ssbo_flush(const struct hk_device *dev,
                                        const struct hk_cs *cs,
                                        uint64_t sparse_map_addr,
                                        enum agx_cdm_mode mode);
+void hk_g17p_ensure_indirect_groups_flush(struct hk_cmd_buffer *cmd,
+                                          struct hk_cs *cs,
+                                          bool force_if_cmds);
+bool hk_fs2cs_needs_ssbo_flush(struct hk_cmd_buffer *cmd,
+                               const struct hk_cs *cs,
+                               const struct hk_shader *s,
+                               const struct hk_linked_shader *linked);
 
 /* Whether an indirect compute launch of this mode may join
  * hk_cs::pending_indirect. An acceleration-structure build orders every launch
@@ -8649,7 +8715,9 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          return NULL;
    }
    if (compute && *ptr && unlikely((*ptr)->dgc_patch_pending.count) &&
-       !cmd->state.dgc_patch_recording && !cmd->state.vdm_truncate_recording) {
+       !cmd->state.dgc_patch_recording && !cmd->state.vdm_truncate_recording &&
+       !cmd->tess_batch.recording && !cmd->gs_batch.recording &&
+       !cmd->mesh_cons_batch.recording) {
       hk_flush_dgc_patch_pending(cmd, *ptr);
       if (vk_command_buffer_has_error(&cmd->vk))
          return NULL;
@@ -9886,7 +9954,6 @@ hk_cmd_reserve_compute_attachment(struct hk_cmd_buffer *cmd,
 static void
 hk_cmd_buffer_end_compute(struct hk_cmd_buffer *cmd)
 {
-   cmd->state.fs2cs.prev_refused_standalone = false;
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.cs);
 }
 
@@ -9984,6 +10051,10 @@ const char *hk_m5_ordered_draw_hazard(struct hk_cmd_buffer *cmd);
 bool hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *info,
                                bool allow_owned_deferred_clear);
+bool hk_pass_merge_expected(struct hk_cmd_buffer *cmd,
+                            const struct vk_cmd_queue *between,
+                            const VkRenderingInfo *next);
+void hk_end_rendering(struct hk_cmd_buffer *cmd);
 bool hk_m5_g17p_storage_split_before_draw(struct hk_cmd_buffer *cmd);
 uint64_t hk_superset_upload_fs_program(
    struct hk_cmd_buffer *cmd, struct hk_device *dev, struct hk_shader *s,
@@ -10015,6 +10086,14 @@ hk_fs2cs_flush_pending(struct hk_cmd_buffer *cmd)
       hk_fs2cs_flush_pending_slow(cmd);
 }
 
+/* Ends the pass whose end is held, if any, and records the commands after it. */
+static inline void
+hk_fs2cs_release_end(struct hk_cmd_buffer *cmd)
+{
+   if (unlikely(cmd->state.fs2cs.end_held))
+      hk_fs2cs_release_end_slow(cmd, NULL, false);
+}
+
 /* Whether an open CDM control stream may coalesce a following FS2CS render
  * pass (either an existing FS2CS batch or a plain compute stream). Excludes
  * transfers, queries, end/vertex timestamps, AS builds, ray queries, immediate
@@ -10043,6 +10122,13 @@ hk_fs2cs_cs_coalesceable(const struct hk_cs *cs)
           !cs->has_host_flush && !cs->sync.heap_slot &&
           !cs->timestamp.end.handle && !cs->timestamp.vtx_end.handle &&
           !cs->timestamp.end.event;
+}
+
+static inline bool
+hk_cs_has_unflushed_fs2cs(const struct hk_device *dev, const struct hk_cs *cs)
+{
+   return cs && hk_fs2cs_supported_chip(dev->dev.chip) &&
+          (cs->sync.kind & HK_SYNC_GFX) && !cs->fs2cs_flushed;
 }
 
 static inline void
@@ -10261,7 +10347,8 @@ hk_m5_descriptor_set_may_read_atts(const struct hk_descriptor_set *set,
    if ((vb & att_bloom) == 0)
       return false;
    const uint8_t sn = __atomic_load_n(&set->gfx_att_img_count, __ATOMIC_ACQUIRE);
-   if (sn > ARRAY_SIZE(set->gfx_att_imgs) || att_img_count > HK_MAX_RTS + 2)
+   if (sn > ARRAY_SIZE(set->gfx_att_imgs) ||
+       att_img_count > HK_M5_ORDERED_ATT_IMGS_MAX)
       return true;
    for (uint8_t i = 0; i < sn; ++i) {
       const struct vk_image *img = set->gfx_att_imgs[i];
@@ -11294,11 +11381,16 @@ hk_cdm_note_g17p_inline_strong_tail(struct hk_cmd_buffer *cmd,
    cs->anatomy_strong_tails++;
    cs->strong_flush_end = cs->current;
    cs->weak_barrier_end = NULL;
+   cs->pending_ssbo_barrier_end = NULL;
+   cs->pending_ssbo_image_flush = false;
+   cs->pending_indirect_arg_flush = false;
+   cs->pending_memory_read_flush = false;
    cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
    if (cmd->vk.base.device &&
        agx_chip_indirect_geometry_flush(hk_cmd_buffer_device(cmd)->dev.chip)) {
       cs->memory_flush_end = cs->current;
       cs->pending_indirect_geom_flush = false;
+      cs->pending_indirect_geom_word = NULL;
    }
    if (cs == cmd->current_cs.cs) {
       cmd->state.cs.cdm_stream_has_images = false;

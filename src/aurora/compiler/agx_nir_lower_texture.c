@@ -4090,10 +4090,9 @@ lower_agx3d_implicit_min_lod(nir_builder *b, nir_tex_instr *tex,
             b, nir_i2f32(b, nir_get_texture_size(b, tex)), component_mask);
          nir_def *scaled_dx = nir_fmul(b, dPdx, size);
          nir_def *scaled_dy = nir_fmul(b, dPdy, size);
-         nir_def *rho = nir_fmax(
-            b, nir_fsqrt(b, nir_fdot(b, scaled_dx, scaled_dx)),
-            nir_fsqrt(b, nir_fdot(b, scaled_dy, scaled_dy)));
-         lod = nir_flog2(b, rho);
+         nir_def *rho2 = nir_fmax(b, nir_fdot(b, scaled_dx, scaled_dx),
+                                  nir_fdot(b, scaled_dy, scaled_dy));
+         lod = nir_fmul_imm(b, nir_flog2(b, rho2), 0.5f);
       }
    }
 
