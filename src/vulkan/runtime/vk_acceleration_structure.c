@@ -996,6 +996,11 @@ morton_generate(VkCommandBuffer commandBuffer, struct vk_device *device,
                .ids_even = scratch_addr + states[i].scratch.sort_buffer_offset[0],
                .ids_odd = scratch_addr + states[i].scratch.sort_buffer_offset[1],
                .counts = scratch_addr + states[i].scratch.sort_internal_offset,
+               .hploc_ranges = (pass == 0 &&
+                                states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC &&
+                                states[i].leaf_node_count > 1)
+                                  ? (scratch_addr + states[i].scratch.hploc_ranges_offset)
+                                  : 0,
                .leaf_count = states[i].leaf_node_count,
                .pass = pass,
             };
@@ -1026,6 +1031,10 @@ morton_generate(VkCommandBuffer commandBuffer, struct vk_device *device,
             .ids_even = scratch_addr + states[i].scratch.sort_buffer_offset[0],
             .ids_odd = scratch_addr + states[i].scratch.sort_buffer_offset[1],
             .counts = scratch_addr + states[i].scratch.sort_internal_offset,
+            .hploc_ranges = (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC &&
+                             states[i].leaf_node_count > 1)
+                               ? (scratch_addr + states[i].scratch.hploc_ranges_offset)
+                               : 0,
             .leaf_count = states[i].leaf_node_count,
             .pass = UINT32_MAX,
          };
@@ -1712,13 +1721,6 @@ vk_cmd_build_acceleration_structures_indirect(VkCommandBuffer commandBuffer,
             if (!args->morton_phase_dispatch && states[i].morton_sort_dispatch_size > 1) {
                device->cmd_fill_buffer_addr(commandBuffer, pInfos[i].scratchData.deviceAddress + states[i].scratch.sort_internal_offset,
                                             sizeof(struct morton_ready_count) * states[i].morton_sort_passes, 0x0);
-               any_fill = true;
-            }
-
-            if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC &&
-                states[i].leaf_node_count > 1) {
-               device->cmd_fill_buffer_addr(commandBuffer, pInfos[i].scratchData.deviceAddress + states[i].scratch.hploc_ranges_offset,
-                                            ALIGN_POT(sizeof(uint32_t) * states[i].internal_node_count, 16), 0xffffffff);
                any_fill = true;
             }
          }
