@@ -13919,12 +13919,13 @@ agx_optimize_loop_nir_ex(nir_shader *nir, bool fold_d3d,
       OPT_ALGEBRAIC = 8,
       OPT_CONSTANT_FOLDING = 9,
       OPT_UNDEF = 10,
-      OPT_LOOP_UNROLL = 11,
-      OPT_SELECT_TO_PHI = 12,
-      NUM_PASSES = 13,
+      OPT_UUB = 11,
+      OPT_LOOP_UNROLL = 12,
+      OPT_SELECT_TO_PHI = 13,
+      NUM_PASSES = 14,
    };
 
-   uint32_t active = (1u << NUM_PASSES) - 1u;
+   uint32_t active = ((1u << NUM_PASSES) - 1u) & ~(1u << OPT_UUB);
    if (!fold_d3d)
       active &= ~(1u << OPT_FOLD_D3D);
    if (!has_loops || fast_compile)
@@ -14005,7 +14006,12 @@ agx_optimize_loop_nir_ex(nir_shader *nir, bool fold_d3d,
          if (agx_nir_has_loop(nir)) {
             agx_nir_limit_heavy_branch_unroll(nir);
             NIR_PASS(progress, nir, nir_opt_loop_unroll);
+            if (progress)
+               wake |= (1u << OPT_UUB);
          }
+         break;
+      case OPT_UUB:
+         NIR_PASS(progress, nir, nir_opt_uub, &(nir_opt_uub_options){0});
          break;
       }
 
