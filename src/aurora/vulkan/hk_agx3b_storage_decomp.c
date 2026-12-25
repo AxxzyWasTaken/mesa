@@ -3893,6 +3893,8 @@ record_prep_cb(struct hk_device *dev, VkCommandBuffer vk_cb,
       return res;
 
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, vk_cb);
+   /* Begun inside hk_queue_submit(), after its loss check. */
+   cmd->recorded_while_lost = false;
    hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_COMPUTE);
 
    /* Always execute full decompresses (!reset_only) before metadata-only

@@ -1508,12 +1508,14 @@ hk_cmd_pending_end(struct hk_device *dev, struct hk_cmd_pending *p,
 
 /* Transfer recording ownership to the device if Vulkan or the kernel reports
  * loss. Jobs may still read these bytes while the application resets or frees
- * its recordings. Use the existing list links so loss cleanup cannot fail
- * while the system is out of memory. */
+ * its recordings, unless recording began after loss (when hk_queue_submit()
+ * guarantees the kernel will never see it). Use the existing list links so
+ * loss cleanup cannot fail while the system is out of memory. */
 void
 hk_cmd_pending_retain_lost(struct hk_device *dev, struct hk_cmd_buffer *cmd)
 {
-   if (!dev->cmd_pending_ready || !hk_device_lost_or_vm_error(dev))
+   if (!dev->cmd_pending_ready || !hk_device_lost_or_vm_error(dev) ||
+       cmd->recorded_while_lost)
       return;
 
    struct list_head *lists[] = {

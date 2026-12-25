@@ -1712,6 +1712,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    if (!already_reaped)
       hk_cmd_pending_reap(dev);
    hk_cmd_pending_retain_lost(dev, cmd);
+   cmd->recorded_while_lost = false;
    hk_cmd_buffer_reset_lazy_twin_sites(cmd);
    hk_cmd_release_heap_slots(cmd);
 
@@ -2797,6 +2798,8 @@ hk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
       hk_reset_cmd_buffer(&cmd->vk, 0);
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
    cmd->g17p_pristine = false;
+   cmd->recorded_while_lost =
+      hk_device_lost_or_vm_error(hk_cmd_buffer_device(cmd));
    if (!list_is_linked(&cmd->dirty_link))
       list_addtail(&cmd->dirty_link, &hk_cmd_buffer_pool(cmd)->dirty_cmds);
    cmd->usage_flags = pBeginInfo->flags;

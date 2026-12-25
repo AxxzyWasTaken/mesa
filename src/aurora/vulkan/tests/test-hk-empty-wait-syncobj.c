@@ -1075,6 +1075,38 @@ test_host_write_flush_streams(enum agx_chip chip)
           agx_chip_name(chip));
 }
 
+static void
+test_vm_status_mirror_rejects_submit(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17C, DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS);
+
+   int32_t vm_error = -EIO;
+   f.dev.vm_status_mirror.word = &vm_error;
+
+   struct vk_command_pool pool = {.queue_family_index = 0};
+   struct hk_cmd_buffer cmd;
+   struct hk_cs cs;
+   init_vdm_cmd(&f.dev, &pool, &cmd, &cs, false, false);
+   struct vk_command_buffer *cmds[1] = {&cmd.vk};
+   struct vk_queue_submit rec = {
+      .command_buffer_count = 1,
+      .command_buffers = cmds,
+   };
+
+   recorded_count = 0;
+   recorded_transfer_count = 0;
+   CHECK(!vk_device_is_lost_no_report(&f.dev.vk));
+   CHECK(f.queue->vk.driver_submit(&f.queue->vk, &rec) == VK_ERROR_DEVICE_LOST);
+   CHECK(vk_device_is_lost_no_report(&f.dev.vk));
+   CHECK(recorded_count == 0);
+   CHECK(recorded_transfer_count == 0);
+
+   vk_object_base_finish(&cmd.vk.base);
+   fixture_finish(&f);
+   printf("vm_status_mirror rejects submit: PASS\n");
+}
+
 int
 main(void)
 {
@@ -1088,6 +1120,7 @@ main(void)
    test_host_write_flush_reads_progress();
    test_host_write_flush_streams(AGX_CHIP_G16G);
    test_host_write_flush_streams(AGX_CHIP_G17P);
+   test_vm_status_mirror_rejects_submit();
    printf("test-hk-empty-wait-syncobj: ALL PASS\n");
    return 0;
 }

@@ -6173,6 +6173,10 @@ struct hk_cmd_buffer {
    struct list_head dirty_link;
    /* Set by hk_reset_cmd_buffer, cleared by vkBeginCommandBuffer. */
    bool g17p_pristine;
+   /* Recording began after the device was already lost or its VM errored, so
+    * hk_queue_submit() will reject it and its memory needs no lost-device
+    * quarantine on reset or destroy. */
+   bool recorded_while_lost;
 
    /* Frame anatomy profiler only: API pipeline barriers recorded since the
     * last stream was created (see hk_cs::anatomy_api_barriers). */

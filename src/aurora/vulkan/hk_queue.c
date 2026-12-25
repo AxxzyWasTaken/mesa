@@ -19014,6 +19014,12 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
    if (vk_device_is_lost_no_report(&dev->vk))
       return VK_ERROR_DEVICE_LOST;
+   if (unlikely(hk_device_lost_or_vm_error(dev))) {
+      VkResult status = hk_check_status(&dev->vk);
+      if (status != VK_SUCCESS)
+         return status;
+      return vk_device_set_lost(&dev->vk, "GPU VM error observed");
+   }
 
    /* Submitting a command buffer whose recording failed is invalid usage,
     * and its control streams may stop short of their end. The GPU must never
