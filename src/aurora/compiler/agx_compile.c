@@ -23491,10 +23491,7 @@ agx_schedule_before_hoist(agx_context *ctx)
       ctx->m5_dense_sample_cap > 0 &&
       (ctx->stage == MESA_SHADER_COMPUTE ||
        ctx->stage == MESA_SHADER_FRAGMENT) &&
-      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-        !ctx->key->dev.emit_agx3d)) &&
-      !ctx->is_preamble;
+      agx_isa_is_agx3(ctx->key->dev.encoding) && !ctx->is_preamble;
    if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
        !ctx->key->fast_compile &&
        (ctx->is_preamble ||
@@ -24166,9 +24163,7 @@ after_schedule:
    if (!ctx->is_preamble &&
        (ctx->stage == MESA_SHADER_COMPUTE ||
         ctx->stage == MESA_SHADER_FRAGMENT) &&
-       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-         !ctx->key->dev.emit_agx3d)) &&
+       agx_isa_is_agx3(ctx->key->dev.encoding) &&
        (ctx->stage == MESA_SHADER_FRAGMENT ||
         ctx->nir->info.ray_queries == 0) &&
        ctx->alloc <= 32768) {
@@ -34072,7 +34067,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       m5_compute && agx3b_main && out->stats.texture_operations >= 4u &&
       out->nr_gprs <= AGX3B_NUM_REGS;
    const bool m5_dense_eligible =
-      m5_compute && !agx3b_main && !g18g_main &&
+      m5_compute && !agx3b_main &&
       out->stats.texture_operations >= 4u &&
       out->nr_gprs <= AGX3C_NUM_REGS;
    if ((agx3b_dense_eligible || m5_dense_eligible) &&
@@ -34132,12 +34127,12 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
    }
 
    /* Trial-selected post-occupancy-lift RA-capped hoist recovery and bounded
-    * dense-sample / multi-load scheduling for spill-free AGX3B and non-G18G
-    * AGX3C fragment shaders: recover overlapping memory and texture batches
+    * dense-sample / multi-load scheduling for spill-free AGX3 (AGX3B, M5, and
+    * G18G) fragment shaders: recover overlapping memory and texture batches
     * strictly inside the shader's current register granule/occupancy tier with
     * zero spills, zero extra CF/loop CF drains, and bounded wait carriers. */
    const bool agx3_frag_recovery_eligible =
-      (agx3b_main || (m5_main && !g18g_main)) && m5_fragment && retry_remat &&
+      agx3_main && m5_fragment && retry_remat &&
       m5_hoist && !out->uses_ray_traversal && out->nr_gprs > 0 &&
       out->nr_gprs <= (agx3b_main ? AGX3B_NUM_REGS : AGX3C_NUM_REGS) &&
       out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
