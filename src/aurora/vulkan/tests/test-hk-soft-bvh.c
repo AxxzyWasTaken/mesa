@@ -14,8 +14,13 @@
  * Copies of every kind must also leave alone what is behind the end of their
  * source and destination, neither of which has to be a multiple of 16 bytes.
  *
- * H-PLOC also builds trees over primitives that all have the same box. A ray
- * must reach every one of them with the stack that the traversal has.
+ * Rays then go through the structures, in the NIR that a shader gets for a ray
+ * query, and must find every active primitive once. Some of the trees are deeper
+ * than the stack of the traversal, like those over boxes nested in each other,
+ * and all others are for a traversal with a very short stack.
+ *
+ * H-PLOC also builds trees over primitives that all have the same box, which must
+ * not get that deep.
  */
 
 #undef NDEBUG
@@ -28,6 +33,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
+
+#include "compiler/nir/nir_builder.h"
+#include "hk_nir_eval_test.h"
+#include "hk_nir_ray_tracing.h"
 
 #include "bvh/hk_build_interface.h"
 #include "util/macros.h"
@@ -528,6 +537,320 @@ check_node(const struct build *b, const uint8_t *image, uint32_t reference,
    return box;
 }
 
+/* A ray, the two levels of structures it goes through, and what it finds. */
+static struct ray {
+   struct {
+      float origin[3], tmin;
+      float direction[3], tmax;
+      uint32_t structure[2];
+      /* The shortened traversal can commit triangles, so that only closer ones
+       * count from then on. */
+      uint32_t commit;
+   } args;
+   struct {
+      const uint8_t *image;
+      uint32_t bytes;
+   } levels[2];
+   /* By instance and primitive. */
+   uint8_t visits[MAX_LEAVES][MAX_LEAVES];
+   float distance;
+   uint32_t scratch[256];
+} ray;
+
+/* A ray query, and the traversal alone with the shortest stack it can have, so
+ * that it is full in nearly every structure. */
+static nir_shader *query, *short_traversal;
+#define SHORT_STACK 5
+
+static bool
+ray_intrinsic(struct hk_eval_env *env, nir_intrinsic_instr *intr)
+{
+   uint8_t *memory = NULL;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_global: {
+      const uint64_t address = hk_eval_read_ssa(env, intr->src[0].ssa, 0);
+      const uint32_t bytes = intr->def.num_components * sizeof(uint32_t);
+      for (unsigned i = 0; i < ARRAY_SIZE(ray.levels); ++i) {
+         const uint64_t offset = address - (uintptr_t)ray.levels[i].image;
+         if (offset >= ray.levels[i].bytes)
+            continue;
+         assert(offset + bytes <= ray.levels[i].bytes &&
+                offset % nir_intrinsic_align_mul(intr) == 0);
+         memory = (uint8_t *)ray.levels[i].image + offset;
+      }
+      break;
+   }
+   case nir_intrinsic_load_scratch:
+   case nir_intrinsic_store_scratch: {
+      const bool load = intr->intrinsic == nir_intrinsic_load_scratch;
+      const nir_def *value = load ? &intr->def : intr->src[0].ssa;
+      const uint32_t offset = hk_eval_read_ssa(env, intr->src[!load].ssa, 0);
+      assert(value->num_components == 1 && value->bit_size == 32 &&
+             offset < sizeof(ray.scratch) && offset % 4 == 0);
+      memory = (uint8_t *)&ray.scratch[offset / 4];
+      if (!load) {
+         ray.scratch[offset / 4] = hk_eval_read_ssa(env, intr->src[0].ssa, 0);
+         return true;
+      }
+      break;
+   }
+   case nir_intrinsic_store_global: {
+      const uint32_t first = hk_eval_read_ssa(env, intr->src[0].ssa, 0);
+      if (nir_src_num_components(intr->src[0]) == 1) {
+         ray.distance = hk_eval_u2f(first);
+      } else {
+         const uint32_t second = hk_eval_read_ssa(env, intr->src[0].ssa, 1);
+         assert(first < MAX_LEAVES && second < MAX_LEAVES);
+         uint8_t *visits = &ray.visits[first][second];
+         *visits = MIN2(*visits + 1, 2);
+      }
+      return true;
+   }
+   default:
+      return false;
+   }
+   assert(memory && intr->def.bit_size == 32);
+   for (unsigned c = 0; c < intr->def.num_components; ++c)
+      env->ssa[intr->def.index][c] = ((const uint32_t *)memory)[c];
+   return true;
+}
+
+static void
+trace(const nir_shader *shader, const void *top, uint32_t top_bytes,
+      const void *bottom, uint32_t bottom_bytes)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   ray.levels[0].image = top;
+   ray.levels[0].bytes = top_bytes;
+   ray.levels[1].image = bottom;
+   ray.levels[1].bytes = bottom_bytes;
+   ray.args.structure[0] = (uintptr_t)top;
+   ray.args.structure[1] = (uint64_t)(uintptr_t)top >> 32;
+   memset(ray.visits, 0, sizeof(ray.visits));
+   memset(ray.scratch, 0xa5, sizeof(ray.scratch));
+
+   struct hk_eval_env env = {
+      .push = &ray.args,
+      .push_size = sizeof(ray.args),
+      .ssa = calloc(impl->ssa_alloc, sizeof(uint64_t[4])),
+      .num_ssa = impl->ssa_alloc,
+      .intrinsic = ray_intrinsic,
+   };
+   assert(env.ssa);
+   nir_block *previous = NULL;
+   hk_eval_cf_list(&env, &impl->body, &previous);
+   free(env.ssa);
+}
+
+/* Traces the ray through one instance of the structure at image. */
+static void
+trace_instance(const nir_shader *shader, const uint8_t *image, uint32_t bytes)
+{
+   static struct {
+      struct hk_bvh_header header;
+      struct hk_bvh_box_node root;
+      struct hk_bvh_instance_node instance;
+   } top;
+   const vec3 none = {NAN, NAN, NAN};
+   const mat3x4 identity = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
+   top.root = (struct hk_bvh_box_node){
+      .bounds = {{{-1e6f, -1e6f, -1e6f}, {1e6f, 1e6f, 1e6f}}, {none, none}},
+      .children = {((uint8_t *)&top.instance - (uint8_t *)&top) |
+                      hk_bvh_node_instance,
+                   HK_BVH_INVALID_NODE},
+   };
+   top.instance = (struct hk_bvh_instance_node){
+      .bvh_ptr = (uintptr_t)image,
+      .custom_instance_and_mask = 0xff000000u,
+      .sbt_offset_and_flags = HK_INSTANCE_NO_FORCE_NOT_OPAQUE,
+      .wto_matrix = identity,
+      .otw_matrix = identity,
+   };
+   trace(shader, &top, sizeof(top), image, bytes);
+}
+
+#define LOAD_RAY(b, components, member)                                        \
+   nir_load_push_constant(b, components, 32, nir_imm_int(b, 0),                \
+                          .base = offsetof(struct ray, args.member) -          \
+                                  offsetof(struct ray, args),                  \
+                          .range = 4 * (components))
+
+static nir_def *
+load_structure(nir_builder *b)
+{
+   nir_def *words = LOAD_RAY(b, 2, structure);
+   return nir_pack_64_2x32_split(b, nir_channel(b, words, 0),
+                                 nir_channel(b, words, 1));
+}
+
+static void
+store_visit(nir_builder *b, nir_def *instance, nir_def *primitive)
+{
+   nir_store_global(b, nir_vec2(b, instance, primitive), nir_imm_int64(b, 0),
+                    .align_mul = 4);
+}
+
+/* The stack stays in memory, everything else is in registers. */
+static nir_shader *
+finish_shader(nir_shader *nir)
+{
+   NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+   NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_function_temp,
+            glsl_get_natural_size_align_bytes);
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_function_temp,
+            nir_address_format_32bit_offset);
+   NIR_PASS(_, nir, nir_opt_dce);
+   assert(nir->scratch_size && nir->scratch_size <= sizeof(ray.scratch));
+   nir_index_ssa_defs(nir_shader_get_entrypoint(nir));
+   return nir;
+}
+
+static const nir_shader_compiler_options nir_options = {0};
+
+/* A shader that looks at all candidates and commits none. */
+static nir_shader *
+build_query(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &nir_options, "query");
+   nir_variable *var =
+      nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+   var->data.ray_query = true;
+   nir_def *q = &nir_build_deref_var(&b, var)->def;
+   nir_rq_initialize(&b, q, load_structure(&b), nir_imm_int(&b, 0),
+                     nir_imm_int(&b, 0xff), LOAD_RAY(&b, 3, origin),
+                     LOAD_RAY(&b, 1, tmin), LOAD_RAY(&b, 3, direction),
+                     LOAD_RAY(&b, 1, tmax));
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q)));
+      nir_def *instance = nir_rq_load(
+         &b, 1, 32, q, .ray_query_value = nir_ray_query_value_intersection_instance_id);
+      nir_def *primitive = nir_rq_load(
+         &b, 1, 32, q, .ray_query_value = nir_ray_query_value_intersection_primitive_index);
+      store_visit(&b, instance, primitive);
+   }
+   nir_pop_loop(&b, loop);
+   assert(hk_nir_lower_ray_queries(b.shader));
+   return finish_shader(b.shader);
+}
+
+static void
+visit(nir_builder *b, const struct hk_ray_traversal_args *args,
+      nir_def *primitive)
+{
+   nir_def *id = nir_iadd_imm(b, nir_load_deref(b, args->vars.instance_addr),
+                              offsetof(struct hk_bvh_instance_node, instance_id));
+   store_visit(b, nir_load_global(b, 1, 32, id, .align_mul = 4), primitive);
+}
+
+static void
+visit_aabb(nir_builder *b, struct hk_leaf_intersection *leaf,
+           const struct hk_ray_traversal_args *args,
+           const struct hk_ray_flags *flags)
+{
+   visit(b, args, leaf->primitive_id);
+}
+
+static void
+visit_triangle(nir_builder *b, struct hk_triangle_intersection *hit,
+               const struct hk_ray_traversal_args *args,
+               const struct hk_ray_flags *flags)
+{
+   visit(b, args, hit->base.primitive_id);
+   nir_push_if(b, nir_ine_imm(b, LOAD_RAY(b, 1, commit), 0));
+   nir_store_deref(b, args->vars.tmax, hit->t, 0x1);
+   nir_pop_if(b, NULL);
+}
+
+static nir_deref_instr *
+new_variable(nir_builder *b, const struct glsl_type *type, nir_def *value)
+{
+   nir_variable *var = nir_local_variable_create(b->impl, type, "traversal");
+   if (value)
+      nir_store_var(b, var, value, nir_component_mask(value->num_components));
+   return nir_build_deref_var(b, var);
+}
+
+/* The traversal of a ray tracing pipeline, which goes on after each hit. */
+static nir_shader *
+build_traversal(unsigned entries)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &nir_options, "traversal");
+   const struct glsl_type *uint_type = glsl_uint_type();
+   const struct glsl_type *vec3_type = glsl_vec_type(3);
+   nir_def *origin = LOAD_RAY(&b, 3, origin);
+   nir_def *direction = LOAD_RAY(&b, 3, direction);
+   nir_def *structure = load_structure(&b);
+   const struct hk_ray_traversal_args args = {
+      .root_bvh_base = structure,
+      .flags = nir_imm_int(&b, 0),
+      .cull_mask = nir_imm_int(&b, (int)0xff000000u),
+      .origin = origin,
+      .tmin = LOAD_RAY(&b, 1, tmin),
+      .dir = direction,
+      .vars = {
+         .tmax = new_variable(&b, glsl_float_type(), LOAD_RAY(&b, 1, tmax)),
+         .origin = new_variable(&b, vec3_type, origin),
+         .dir = new_variable(&b, vec3_type, direction),
+         .inv_dir = new_variable(&b, vec3_type, hk_safe_inv_dir(&b, direction)),
+         .bvh_base = new_variable(&b, glsl_uint64_t_type(), structure),
+         .current_node = new_variable(&b, uint_type,
+                                      nir_imm_int(&b, HK_BVH_ROOT_NODE)),
+         .stack_base = new_variable(&b, uint_type, nir_imm_int(&b, -1)),
+         .stack_ptr = new_variable(&b, uint_type, nir_imm_int(&b, 0)),
+         .stack = new_variable(&b, glsl_array_type(uint_type, entries, 0), NULL),
+         .instance_addr = new_variable(&b, glsl_uint64_t_type(), NULL),
+         .sbt_offset_and_flags = new_variable(&b, uint_type, NULL),
+      },
+      .aabb_cb = visit_aabb,
+      .triangle_cb = visit_triangle,
+   };
+   hk_build_ray_traversal(&b, &args);
+   nir_store_global(&b, nir_load_deref(&b, args.vars.tmax), nir_imm_int64(&b, 0),
+                    .align_mul = 4);
+
+   NIR_PASS(_, b.shader, nir_lower_continue_constructs);
+   NIR_PASS(_, b.shader, nir_lower_global_vars_to_local);
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   return finish_shader(b.shader);
+}
+
+/* A ray through the leaves of all active primitives, one after the other. */
+static void
+check_traversal(const struct build *b, const uint8_t *image, float shift)
+{
+   ray.args.origin[0] = -1.0f;
+   ray.args.origin[1] = shift + 0.25f;
+   ray.args.origin[2] = 0.0f;
+   ray.args.direction[0] = 1.0f;
+   ray.args.direction[1] = ray.args.direction[2] = 0.0f;
+   ray.args.tmax = 1e6f;
+   ray.args.commit = false;
+   trace_instance(short_traversal, image, b->size);
+   for (uint32_t i = 0; i < b->leaves; ++i) {
+      if (ray.visits[0][i] == b->active[i])
+         continue;
+      fprintf(stderr, "a ray finds primitive %u of %u (%u active) %u times\n", i,
+              b->leaves, b->active_count, ray.visits[0][i]);
+      abort();
+   }
+
+   /* The hits come in no order, and the closest one has to be the last. */
+   if (b->type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
+      ray.args.commit = true;
+      trace_instance(short_traversal, image, b->size);
+      float closest = ray.args.tmax;
+      for (uint32_t i = b->leaves; i-- > 0;) {
+         if (b->active[i])
+            closest = 2.0f * i + shift + 1.5f;
+      }
+      assert(fabsf(ray.distance - closest) < 1e-2f);
+   }
+}
+
 static void
 check_structure(const struct context *ctx, const struct build *b,
                 const uint8_t *image, float shift, bool moved)
@@ -543,6 +866,8 @@ check_structure(const struct context *ctx, const struct build *b,
           (b->type == VK_GEOMETRY_TYPE_INSTANCES_KHR ? b->active_count : 0));
    for (unsigned i = 0; i < GUARD_BYTES; ++i)
       assert(image[b->size + i] == ctx->fill);
+   if (b->type != VK_GEOMETRY_TYPE_INSTANCES_KHR)
+      check_traversal(b, image, shift);
 }
 
 static void
@@ -810,15 +1135,157 @@ test_other_counts(struct context *ctx, VkGeometryTypeKHR type, uint32_t count,
    }
 }
 
-/* Visits the structure at image like hk_build_ray_traversal() does for a ray
- * that hits every box at the same distance: the first child next, the second
- * one from the stack later, or never if the stack is full. Returns how many
- * entries of the stack it used. */
+/* Boxes around the origin, each one in the next. */
+static vk_aabb
+nested_box(uint32_t i)
+{
+   const float size = 1.0f + 0.01f * i;
+   return (vk_aabb){.min = {-size, -size, -size}, .max = {size, size, size}};
+}
+
+/* Encodes the IR over primitives that are all active. Returns the size. */
 static uint32_t
-visit_all(const uint8_t *image, uint32_t leaves, bool *seen)
+encode_active(struct context *ctx, VkGeometryTypeKHR type, uint32_t ir_stride,
+              uint32_t out_stride, uint32_t leaves)
+{
+   const uint32_t internal = MAX2(leaves, 2) - 1;
+   const uint32_t size = sizeof(struct hk_bvh_header) +
+                         internal * sizeof(struct hk_bvh_box_node) +
+                         leaves * out_stride;
+   assert(size <= IMAGE_BYTES);
+   const struct hk_encode_args encode = {
+      .intermediate_bvh = ctx->address + IR,
+      .output_bvh = ctx->address + IMAGE,
+      .header = ctx->address + HEADER,
+      .root_offset = leaves * ir_stride,
+      .internal_node_bound = internal,
+      .leaf_node_bound = leaves,
+      .geometry_type = type,
+      .as_size = size,
+   };
+   run(ctx, ctx->encode, &encode, sizeof(encode), internal + leaves);
+   return size;
+}
+
+/* The smallest pair of nested boxes is always the innermost one. A builder that
+ * merges it first makes a chain: every node has the leaf of one box, and all of
+ * those in it below the other child. */
+enum chain {
+   /* H-PLOC does this. A ray from inside enters both children at once and visits
+    * the first one next, so it leaves a leaf on the stack at every node. */
+   CHAIN_FIRST,
+   LEAF_FIRST,
+   ANY_FIRST,
+};
+static const char *const chain_names[] = {"chain first", "leaf first", "any first"};
+
+/* Builds a chain over nested boxes, or over instances of the structure at bottom
+ * with such boxes. Returns its size. */
+static uint32_t
+build_chain(struct context *ctx, const uint8_t *bottom, uint32_t leaves,
+            enum chain chain)
+{
+   const uint32_t ir_stride = bottom ? sizeof(struct vk_ir_instance_node)
+                                     : sizeof(struct vk_ir_aabb_node);
+   const uint32_t type = bottom ? vk_ir_node_instance : vk_ir_node_aabb;
+   const uint32_t internal = MAX2(leaves, 2) - 1;
+   memset(ctx->map, 0xcd, IMAGE + IMAGE_BYTES);
+   *(struct vk_ir_header *)(ctx->map + HEADER) = (struct vk_ir_header){
+      .active_leaf_count = leaves,
+      .ir_internal_node_count = internal,
+   };
+   uint32_t below = VK_BVH_INVALID_NODE;
+   for (uint32_t i = 0; i < leaves; ++i) {
+      uint8_t *leaf = ctx->map + IR + i * ir_stride;
+      if (bottom) {
+         *(struct vk_ir_instance_node *)leaf = (struct vk_ir_instance_node){
+            .base.aabb = nested_box(i),
+            .base_ptr = (uintptr_t)bottom,
+            .custom_instance_and_mask = 0xff000000u,
+            .otw_matrix.values = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}},
+            .instance_id = i,
+         };
+      } else {
+         *(struct vk_ir_aabb_node *)leaf = (struct vk_ir_aabb_node){
+            .base.aabb = nested_box(i),
+            .primitive_id = i,
+         };
+      }
+      const uint32_t id = (i * ir_stride) | type;
+      if (i == 0 && leaves > 1) {
+         below = id;
+         continue;
+      }
+      const bool swap = chain == ANY_FIRST ? rand() & 1 : chain == LEAF_FIRST;
+      const uint32_t offset = leaves * ir_stride +
+                              (MAX2(i, 1) - 1) * sizeof(struct vk_ir_box_node);
+      *(struct vk_ir_box_node *)(ctx->map + IR + offset) = (struct vk_ir_box_node){
+         .base.aabb = nested_box(i),
+         .children = {swap ? id : below, swap ? below : id},
+      };
+      below = offset | vk_ir_node_internal;
+   }
+   return encode_active(ctx, bottom ? VK_GEOMETRY_TYPE_INSTANCES_KHR
+                                    : VK_GEOMETRY_TYPE_AABBS_KHR,
+                        ir_stride, bottom ? sizeof(struct hk_bvh_instance_node)
+                                          : sizeof(struct hk_bvh_aabb_node),
+                        leaves);
+}
+
+/* A ray that starts inside of all boxes, and how many of them it found once. */
+static void
+aim_from_inside(void)
+{
+   memset(&ray.args, 0, sizeof(ray.args));
+   ray.args.origin[0] = 0.25f;
+   ray.args.origin[1] = 0.5f;
+   ray.args.origin[2] = -0.125f;
+   ray.args.direction[2] = 1.0f;
+   ray.args.tmax = 100.0f;
+}
+
+static uint32_t
+count_found(uint32_t instances, uint32_t boxes)
+{
+   uint32_t found = 0;
+   for (uint32_t i = 0; i < instances; ++i) {
+      for (uint32_t j = 0; j < boxes; ++j)
+         found += ray.visits[i][j] == 1;
+   }
+   return found;
+}
+
+/* The application of issue #3816: it counts the candidates of a ray query and
+ * gets too few if the traversal cannot keep track of all it has to visit. */
+static bool
+test_nested_boxes(struct context *ctx, uint32_t instances, uint32_t boxes)
+{
+   static uint8_t bottom[IMAGE_BYTES];
+   bool right = true;
+   for (enum chain chain = CHAIN_FIRST; chain <= ANY_FIRST; ++chain) {
+      const uint32_t bottom_bytes = build_chain(ctx, NULL, boxes, chain);
+      memcpy(bottom, ctx->map + IMAGE, bottom_bytes);
+      const uint32_t top_bytes = build_chain(ctx, bottom, instances, chain);
+      aim_from_inside();
+      trace(query, ctx->map + IMAGE, top_bytes, bottom, bottom_bytes);
+      const uint32_t found = count_found(instances, boxes);
+      if (found == instances * boxes)
+         continue;
+      fprintf(stderr, "%u nested instances of %u nested boxes, %s: "
+                      "a ray query from inside finds %u of %u\n",
+              instances, boxes, chain_names[chain], found, instances * boxes);
+      right = false;
+   }
+   return right;
+}
+
+/* How many entries of a stack a traversal needs that hits every box at the same
+ * distance: it visits the first child next and the second one later. */
+static uint32_t
+stack_depth(const uint8_t *image, uint32_t leaves)
 {
    const struct hk_bvh_header *header = (const void *)image;
-   uint32_t stack[HK_MAX_TLAS_DEPTH + HK_MAX_BLAS_DEPTH];
+   uint32_t stack[MAX_LEAVES];
    uint32_t used = 0, most = 0, reference = HK_BVH_ROOT_NODE;
    while (true) {
       const uint8_t *node = image + (reference & ~3u);
@@ -827,46 +1294,39 @@ visit_all(const uint8_t *image, uint32_t leaves, bool *seen)
                 image + header->leaf_nodes_offset);
          const uint32_t *children = ((const struct hk_bvh_box_node *)node)->children;
          assert(children[0] != HK_BVH_INVALID_NODE &&
-                children[1] != HK_BVH_INVALID_NODE);
-         if (used < ARRAY_SIZE(stack))
-            stack[used++] = children[1];
+                children[1] != HK_BVH_INVALID_NODE && used < leaves);
+         stack[used++] = children[1];
          most = MAX2(most, used);
          reference = children[0];
          continue;
       }
       assert((reference & 3u) == hk_bvh_node_aabb);
-      const uint32_t i = ((const struct hk_bvh_aabb_node *)node)->primitive_id;
-      assert(i < leaves && !seen[i]);
-      seen[i] = true;
       if (!used)
          return most;
       reference = stack[--used];
    }
 }
 
-/* All primitives have the same box, so all merges cost the same. Each step has
+/* If all primitives have the same box, all merges cost the same. Each step has
  * to merge as many pairs as it can. With one pair per step the tree is a chain
- * instead, and with the 32 lanes of a GPU 150 primitives are already too many
- * for the stack. The CPU has fewer lanes and shorter chains, so check for the
- * depth of a balanced tree. */
+ * instead. The CPU has fewer lanes than a GPU and shorter chains, so check for
+ * the depth of a balanced tree. That is also why the ray through nested boxes,
+ * where a chain is right, has the short stack. */
 static void
-test_same_box(struct context *ctx, VkPipeline hploc, uint32_t leaves)
+test_hploc_build(struct context *ctx, VkPipeline hploc, uint32_t leaves,
+                 bool nested)
 {
    const uint32_t internal = leaves - 1;
    const uint32_t root_offset = leaves * sizeof(struct vk_ir_aabb_node);
-   const uint32_t size = sizeof(struct hk_bvh_header) +
-                         internal * sizeof(struct hk_bvh_box_node) +
-                         leaves * sizeof(struct hk_bvh_aabb_node);
-   assert(size <= IMAGE_BYTES);
    assert(root_offset + internal * sizeof(struct vk_ir_box_node) <= IMAGE - IR);
    assert(leaves * sizeof(struct key32_id_pair) <= COUNTERS - IDS);
 
-   memset(ctx->map, 0xcd, IMAGE + size);
+   memset(ctx->map, 0xcd, IMAGE + IMAGE_BYTES);
    struct vk_ir_aabb_node *ir = (void *)(ctx->map + IR);
    struct key32_id_pair *ids = (void *)(ctx->map + IDS);
    for (uint32_t i = 0; i < leaves; ++i) {
       ir[i] = (struct vk_ir_aabb_node){
-         .base.aabb = leaf_box(0, 0.0f),
+         .base.aabb = nested_box(nested ? i : 0),
          .primitive_id = i,
       };
       ids[i] = (struct key32_id_pair){
@@ -889,31 +1349,22 @@ test_same_box(struct context *ctx, VkPipeline hploc, uint32_t leaves)
               DIV_ROUND_UP(leaves, ctx->hploc_lanes));
    assert(ir_header->ir_internal_node_count == internal);
 
-   const struct hk_encode_args encode = {
-      .intermediate_bvh = ctx->address + IR,
-      .output_bvh = ctx->address + IMAGE,
-      .header = ctx->address + HEADER,
-      .root_offset = root_offset,
-      .internal_node_bound = internal,
-      .leaf_node_bound = leaves,
-      .geometry_type = VK_GEOMETRY_TYPE_AABBS_KHR,
-      .as_size = size,
-   };
-   run(ctx, ctx->encode, &encode, sizeof(encode), internal + leaves);
-
-   bool seen[MAX_LEAVES] = {0};
-   const uint32_t used = visit_all(ctx->map + IMAGE, leaves, seen);
-   for (uint32_t i = 0; i < leaves; ++i)
-      assert(seen[i]);
-   if (used > util_logbase2_ceil(leaves)) {
-      fprintf(stderr, "%u primitives with the same box take %u stack entries\n",
-              leaves, used);
+   const uint32_t size =
+      encode_active(ctx, VK_GEOMETRY_TYPE_AABBS_KHR, sizeof(*ir),
+                    sizeof(struct hk_bvh_aabb_node), leaves);
+   aim_from_inside();
+   trace_instance(short_traversal, ctx->map + IMAGE, size);
+   const uint32_t found = count_found(1, leaves);
+   const uint32_t depth = stack_depth(ctx->map + IMAGE, leaves);
+   if (found != leaves || (!nested && depth > util_logbase2_ceil(leaves))) {
+      fprintf(stderr, "%u %s boxes: %u stack entries for all, a ray finds %u\n",
+              leaves, nested ? "nested" : "equal", depth, found);
       abort();
    }
 }
 
 static void
-test_same_boxes(struct context *ctx)
+test_hploc(struct context *ctx)
 {
    static const struct {
       const uint32_t *spv;
@@ -936,12 +1387,14 @@ test_same_boxes(struct context *ctx)
    for (unsigned s = 0; s < ARRAY_SIZE(searches); ++s) {
       VkPipeline hploc = make_special_pipeline(ctx, searches[s].spv,
                                                searches[s].bytes, &special);
-      for (uint32_t leaves = 2; leaves <= MAX_LEAVES; ++leaves)
-         test_same_box(ctx, hploc, leaves);
+      for (uint32_t leaves = 2; leaves <= MAX_LEAVES; ++leaves) {
+         test_hploc_build(ctx, hploc, leaves, false);
+         test_hploc_build(ctx, hploc, leaves, true);
+      }
       vkDestroyPipeline(ctx->device, hploc, NULL);
    }
-   printf("H-PLOC with %u lanes: balanced trees over equal boxes\n",
-          ctx->hploc_lanes);
+   printf("H-PLOC with %u lanes: balanced trees over equal boxes, complete ones "
+          "over nested boxes\n", ctx->hploc_lanes);
 }
 
 int
@@ -952,6 +1405,25 @@ main(void)
       printf("Skipping: no Vulkan CPU device with the required features\n");
       return 77;
    }
+   glsl_type_singleton_init_or_ref();
+   query = build_query();
+   short_traversal = build_traversal(SHORT_STACK);
+
+   /* The stack of a ray query has HK_MAX_TLAS_DEPTH + HK_MAX_BLAS_DEPTH = 72
+    * entries. Go past its end in either level and in both. */
+   bool right = true;
+   for (uint32_t count = 1; count <= 80; ++count) {
+      right &= test_nested_boxes(&ctx, 1, count);
+      right &= test_nested_boxes(&ctx, count, 1);
+   }
+   static const uint32_t nested[][2] = {
+      {1, 100}, {1, 150}, {1, 200}, {200, 1}, {80, 3}, {3, 80}, {80, 80},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(nested); ++i)
+      right &= test_nested_boxes(&ctx, nested[i][0], nested[i][1]);
+   if (!right)
+      abort();
+   printf("Ray queries find all of up to %u nested boxes\n", MAX_LEAVES);
 
    static const struct {
       VkGeometryTypeKHR type;
@@ -1016,9 +1488,12 @@ main(void)
    }
    printf("hk_soft_bvh: %u builds right\n", builds);
    if (ctx.hploc_lanes)
-      test_same_boxes(&ctx);
+      test_hploc(&ctx);
    else
       printf("Skipping H-PLOC: the device lacks subgroup operations\n");
+   ralloc_free(query);
+   ralloc_free(short_traversal);
+   glsl_type_singleton_decref();
    fini(&ctx);
    return 0;
 }

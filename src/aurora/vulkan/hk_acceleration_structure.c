@@ -4595,7 +4595,7 @@ hk_CmdBuildAccelerationStructuresIndirectKHR(
 
 /* Software-format (hk_bvh.h) copies and properties: see soft_copy.comp. */
 static const uint8_t hk_soft_as_format_uuid[VK_UUID_SIZE] = {
-   'b', 'o', 'r', 'e', 'a', 'l', 'i', 's', '-', 's', 'o', 'f', 't', 'b', 'v', '1',
+   'b', 'o', 'r', 'e', 'a', 'l', 'i', 's', '-', 's', 'o', 'f', 't', 'b', 'v', '2',
 };
 
 static void
