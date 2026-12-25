@@ -2420,32 +2420,65 @@ hk_push_binding_needs_sampler_coverage(
 }
 
 static struct hk_push_update_coverage
+hk_push_needed_coverage(const struct hk_push_descriptor_set *push_set,
+                        const struct hk_descriptor_set_layout *layout,
+                        bool *hash_changed_out)
+{
+   if (!push_set || !layout) {
+      *hash_changed_out = false;
+      return (struct hk_push_update_coverage){0};
+   }
+
+   const bool hash_changed =
+      memcmp(push_set->layout_hash, layout->vk.blake3,
+             sizeof(push_set->layout_hash)) != 0;
+   *hash_changed_out = hash_changed;
+   if (hash_changed)
+      return (struct hk_push_update_coverage){0};
+
+   return (struct hk_push_update_coverage){
+      .vs_images = push_set->vs_img_bloom != 0 ||
+                   push_set->vs_img_alias_state != HK_VS_IMG_ALIAS_NONE ||
+                   push_set->vs_img_unsafe,
+      .gfx_images = push_set->gfx_img_bloom != 0 ||
+                    push_set->gfx_img_view_bloom != 0 ||
+                    push_set->gfx_att_img_count != 0 ||
+                    push_set->gfx_img_unsafe ||
+                    push_set->gfx_img_view_unsafe,
+      .samplers = (push_set->has_minmax_sampler &&
+                   !layout->has_minmax_immutable_sampler) ||
+                  (push_set->border_sampler_flags &
+                   ~layout->immutable_border_sampler_flags) != 0,
+   };
+}
+
+static struct hk_push_update_coverage
 hk_push_writes_coverage(const struct hk_descriptor_set_layout *layout,
+                        struct hk_push_update_coverage want,
                         uint32_t write_count,
                         const VkWriteDescriptorSet *writes)
 {
-   struct hk_push_update_coverage cov = {
-      .vs_images = true,
-      .gfx_images = true,
-      .samplers = true,
-   };
-   if (!layout)
+   if (!layout || (!want.vs_images && !want.gfx_images && !want.samplers))
       return (struct hk_push_update_coverage){0};
    if (!writes)
       write_count = 0;
 
+   struct hk_push_update_coverage cov = want;
    for (uint32_t b = 0; b < layout->binding_count; ++b) {
       const struct hk_descriptor_set_binding_layout *bl = &layout->binding[b];
       if (bl->array_size == 0)
          continue;
-      const bool is_img = hk_push_binding_is_img_or_texel(bl->type);
-      const bool need_vs = is_img &&
+      const bool is_img = (cov.vs_images || cov.gfx_images) &&
+                          hk_push_binding_is_img_or_texel(bl->type);
+      const bool need_vs = cov.vs_images && is_img &&
                            (bl->stage_flags & VK_SHADER_STAGE_VERTEX_BIT) != 0 &&
                            !layout->has_uab_vs_images;
       const bool need_gfx =
-         is_img && (bl->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS) != 0 &&
+         cov.gfx_images && is_img &&
+         (bl->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS) != 0 &&
          !layout->has_uab_gfx_images;
-      const bool need_samp = hk_push_binding_needs_sampler_coverage(bl);
+      const bool need_samp =
+         cov.samplers && hk_push_binding_needs_sampler_coverage(bl);
       if (!need_vs && !need_gfx && !need_samp)
          continue;
 
@@ -2496,29 +2529,30 @@ hk_push_writes_coverage(const struct hk_descriptor_set_layout *layout,
 
 static struct hk_push_update_coverage
 hk_push_template_coverage(const struct hk_descriptor_set_layout *layout,
+                          struct hk_push_update_coverage want,
                           const struct vk_descriptor_update_template *template,
                           const void *data)
 {
-   struct hk_push_update_coverage cov = {
-      .vs_images = true,
-      .gfx_images = true,
-      .samplers = true,
-   };
-   if (!layout || !template || !data)
+   if (!layout || !template || !data ||
+       (!want.vs_images && !want.gfx_images && !want.samplers))
       return (struct hk_push_update_coverage){0};
 
+   struct hk_push_update_coverage cov = want;
    for (uint32_t b = 0; b < layout->binding_count; ++b) {
       const struct hk_descriptor_set_binding_layout *bl = &layout->binding[b];
       if (bl->array_size == 0)
          continue;
-      const bool is_img = hk_push_binding_is_img_or_texel(bl->type);
-      const bool need_vs = is_img &&
+      const bool is_img = (cov.vs_images || cov.gfx_images) &&
+                          hk_push_binding_is_img_or_texel(bl->type);
+      const bool need_vs = cov.vs_images && is_img &&
                            (bl->stage_flags & VK_SHADER_STAGE_VERTEX_BIT) != 0 &&
                            !layout->has_uab_vs_images;
       const bool need_gfx =
-         is_img && (bl->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS) != 0 &&
+         cov.gfx_images && is_img &&
+         (bl->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS) != 0 &&
          !layout->has_uab_gfx_images;
-      const bool need_samp = hk_push_binding_needs_sampler_coverage(bl);
+      const bool need_samp =
+         cov.samplers && hk_push_binding_needs_sampler_coverage(bl);
       if (!need_vs && !need_gfx && !need_samp)
          continue;
 
@@ -2563,14 +2597,12 @@ static bool
 hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
                              struct hk_descriptor_set_layout *layout,
                              struct hk_descriptor_set *set,
+                             bool hash_changed,
                              struct hk_push_update_coverage cov)
 {
    if (!push_set || !layout || !set)
       return false;
 
-   const bool hash_changed =
-      memcmp(push_set->layout_hash, layout->vk.blake3,
-             sizeof(push_set->layout_hash)) != 0;
    if (hash_changed || cov.vs_images) {
       push_set->vs_img_bloom = 0;
       push_set->vs_img_alias_state = HK_VS_IMG_ALIAS_NONE;
@@ -2702,9 +2734,12 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
                               const VkWriteDescriptorSet *writes)
 {
    struct hk_descriptor_set set;
+   bool hash_changed = false;
+   const struct hk_push_update_coverage want =
+      hk_push_needed_coverage(push_set, layout, &hash_changed);
    const struct hk_push_update_coverage cov =
-      hk_push_writes_coverage(layout, write_count, writes);
-   if (!hk_push_descriptor_set_begin(push_set, layout, &set, cov))
+      hk_push_writes_coverage(layout, want, write_count, writes);
+   if (!hk_push_descriptor_set_begin(push_set, layout, &set, hash_changed, cov))
       return false;
 
    if (!writes)
@@ -3695,9 +3730,13 @@ hk_push_descriptor_set_update_template(
    const struct vk_descriptor_update_template *template, const void *data)
 {
    struct hk_descriptor_set tmp_set;
+   bool hash_changed = false;
+   const struct hk_push_update_coverage want =
+      hk_push_needed_coverage(push_set, layout, &hash_changed);
    const struct hk_push_update_coverage cov =
-      hk_push_template_coverage(layout, template, data);
-   if (!hk_push_descriptor_set_begin(push_set, layout, &tmp_set, cov))
+      hk_push_template_coverage(layout, want, template, data);
+   if (!hk_push_descriptor_set_begin(push_set, layout, &tmp_set, hash_changed,
+                                     cov))
       return false;
 
    uint8_t prev[512];
