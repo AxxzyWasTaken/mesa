@@ -13998,6 +13998,183 @@ test_agx2_reads_only_and_deferred_vis_flushes(void)
    }
 }
 
+static void
+test_agx2_copy_pending_and_hoist(void)
+{
+   struct fixture f;
+   struct hk_physical_device pdev = {0};
+   fixture_init(&f, AGX_CHIP_G13G, 13, 0);
+   pdev.vk.properties.maxComputeWorkGroupCount[0] = 65535;
+   f.dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
+   f.dev.vk.physical = &pdev.vk;
+   for (unsigned i = 0; i < ARRAY_SIZE(f.dev.meta.buffer_access.optimal_wg_size);
+        ++i)
+      f.dev.meta.buffer_access.optimal_wg_size[i] = 64;
+   f.cmd.vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   simple_mtx_init(&f.dev.image_va_binds_lock, mtx_plain);
+   list_inithead(&f.cmd.control_streams);
+
+   struct hk_device_memory mem = {0};
+   simple_mtx_init(&mem.shader_reach.lock, mtx_plain);
+   rb_tree_init(&mem.image_va_binds);
+
+   struct hk_buffer src_buf = {0};
+   src_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   src_buf.vk.size = 0x10000;
+   src_buf.vk.device_address = UINT64_C(0x10000000);
+   src_buf.storage_backing_handle = 1;
+   src_buf.va_bind_tracked = true;
+   src_buf.va_bind_mem = &mem;
+   src_buf.va_bind_lo = src_buf.vk.device_address;
+   src_buf.va_bind_hi = src_buf.vk.device_address + src_buf.vk.size;
+
+   struct hk_buffer dst_buf = {0};
+   dst_buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   dst_buf.vk.size = 0x10000;
+   dst_buf.vk.device_address = UINT64_C(0x20000000);
+   dst_buf.storage_backing_handle = 2;
+   dst_buf.va_bind_tracked = true;
+   dst_buf.va_bind_mem = &mem;
+   dst_buf.va_bind_lo = dst_buf.vk.device_address;
+   dst_buf.va_bind_hi = dst_buf.vk.device_address + dst_buf.vk.size;
+
+   /* Set up a pass-merge candidate VDM stream that read [0x30000000, 0x30001000). */
+   struct hk_cs vdm_cs = {0};
+   vdm_cs.type = HK_CS_VDM;
+   vdm_cs.stats.cmds = 1;
+   vdm_cs.pass_merge_buf_tracked_cmds = 1;
+   vdm_cs.pass_merge_buf_read_count = 1;
+   vdm_cs.pass_merge_buf_reads[0].lo = UINT64_C(0x30000000);
+   vdm_cs.pass_merge_buf_reads[0].hi = UINT64_C(0x30001000);
+   list_addtail(&vdm_cs.node, &f.cmd.control_streams);
+
+   f.cmd.current_cs.cs = NULL;
+   f.cmd.pass_merge.valid = true;
+   f.cmd.pass_merge.cs = &vdm_cs;
+   f.cmd.pass_merge.next_seq = f.cmd.sync.next_seq;
+   f.cmd.pass_merge.sync_epoch = f.cmd.sync.epoch;
+
+   /* 1. Disjoint small buffer copy on AGX2 queues into copy_pending with
+    *    hoist_unsafe == false (admitted for pass-merge copy_hoist). */
+   const VkBufferCopy2 reg0 = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+      .srcOffset = 0,
+      .dstOffset = 0,
+      .size = 256,
+   };
+   const VkCopyBufferInfo2 copy0 = {
+      .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+      .srcBuffer = hk_buffer_to_handle(&src_buf),
+      .dstBuffer = hk_buffer_to_handle(&dst_buf),
+      .regionCount = 1,
+      .pRegions = &reg0,
+   };
+   hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(&f.cmd), &copy0);
+   assert(f.cmd.copy_pending.batch.count == 1);
+   assert(!f.cmd.copy_pending.hoist_unsafe);
+   assert(!f.cmd.copy_pending.crossed_barrier);
+
+   /* 2. A COPY -> COPY barrier keeps the queued batch open and marks
+    *    crossed_barrier, and a second disjoint small copy joins the batch. */
+   const VkMemoryBarrier2 copy_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+   };
+   const VkDependencyInfo copy_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &copy_mb,
+   };
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f.cmd), &copy_dep);
+   assert(f.cmd.copy_pending.batch.count == 1);
+   assert(f.cmd.copy_pending.crossed_barrier);
+
+   const VkBufferCopy2 reg1 = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_COPY_2,
+      .srcOffset = 1024,
+      .dstOffset = 1024,
+      .size = 256,
+   };
+   const VkCopyBufferInfo2 copy1 = {
+      .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2,
+      .srcBuffer = hk_buffer_to_handle(&src_buf),
+      .dstBuffer = hk_buffer_to_handle(&dst_buf),
+      .regionCount = 1,
+      .pRegions = &reg1,
+   };
+   hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(&f.cmd), &copy1);
+   assert(f.cmd.copy_pending.batch.count == 2);
+   assert(!f.cmd.copy_pending.hoist_unsafe);
+   assert(f.cmd.copy_pending.crossed_barrier);
+
+   /* 3. Overlapping a tracked VDM buffer read fails closed (hoist_unsafe=true). */
+   memset(&f.cmd.copy_pending, 0, sizeof(f.cmd.copy_pending));
+   vdm_cs.pass_merge_buf_reads[0].lo = dst_buf.vk.device_address;
+   vdm_cs.pass_merge_buf_reads[0].hi = dst_buf.vk.device_address + 512;
+   hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(&f.cmd), &copy0);
+   assert(f.cmd.copy_pending.batch.count == 1);
+   assert(f.cmd.copy_pending.hoist_unsafe);
+
+   /* 4. Untracked VDM draw (pass_merge_buf_reads_unsafe or tracked != cmds)
+    *    fails closed (hoist_unsafe=true). */
+   memset(&f.cmd.copy_pending, 0, sizeof(f.cmd.copy_pending));
+   vdm_cs.pass_merge_buf_reads[0].lo = UINT64_C(0x30000000);
+   vdm_cs.pass_merge_buf_reads[0].hi = UINT64_C(0x30001000);
+   vdm_cs.pass_merge_buf_reads_unsafe = true;
+   hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(&f.cmd), &copy0);
+   assert(f.cmd.copy_pending.batch.count == 1);
+   assert(f.cmd.copy_pending.hoist_unsafe);
+
+   memset(&f.cmd.copy_pending, 0, sizeof(f.cmd.copy_pending));
+   vdm_cs.pass_merge_buf_reads_unsafe = false;
+   vdm_cs.pass_merge_buf_tracked_cmds = 0;
+   hk_CmdCopyBuffer2(hk_cmd_buffer_to_handle(&f.cmd), &copy0);
+   assert(f.cmd.copy_pending.batch.count == 1);
+   assert(f.cmd.copy_pending.hoist_unsafe);
+
+   /* 5. Verify the synthetic crossed_barrier dependency sets AGX2's
+    *    cdm_barrier_pending + cdm_barrier_full_needed on an open CDM stream
+    *    (cannot be deferred or downgraded to 0x170). */
+   memset(&f.cmd.copy_pending, 0, sizeof(f.cmd.copy_pending));
+   f.cmd.current_cs.cs = &f.cs;
+   struct agx_shader_info pure = make_compute_shader_info(false);
+   f.cmd.state.xfer_upload_recording = true;
+   f.cmd.sync.xfer_depth = 1;
+   emit_launch(&f, &pure);
+   f.cmd.state.xfer_upload_recording = false;
+   f.cmd.sync.xfer_depth = 0;
+   void *after_copy = f.cs.current;
+
+   const VkMemoryBarrier2 synth_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+      .dstAccessMask =
+         VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+   };
+   const VkDependencyInfo synth_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &synth_mb,
+   };
+   assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &synth_dep));
+   assert(f.cmd.state.cs.cdm_barrier_pending);
+   assert(f.cmd.state.cs.cdm_barrier_full_needed);
+   assert(!f.cs.pending_xfer_visibility_flush);
+   emit_launch(&f, &pure);
+   assert(*(uint32_t *)after_copy == barrier_record(0x1ffu));
+
+   free(f.cmd.copy_regions);
+   f.cmd.copy_regions = NULL;
+   simple_mtx_destroy(&mem.shader_reach.lock);
+   simple_mtx_destroy(&f.dev.image_va_binds_lock);
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
@@ -14080,6 +14257,7 @@ main(void)
    test_agx3_compute_to_xfer_weak_and_precomp_global_mem();
    test_fs2cs_preserves_optimal_images_only();
    test_agx2_reads_only_and_deferred_vis_flushes();
+   test_agx2_copy_pending_and_hoist();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

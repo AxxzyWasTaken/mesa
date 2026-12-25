@@ -5540,14 +5540,15 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 bool
 hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                        struct hk_shader *s, uint64_t root_gpu,
-                       uint32_t tiles_x, uint32_t tiles_y, uint32_t wg_sz)
+                       uint32_t tiles_x, uint32_t tiles_y, uint32_t wg_sz,
+                       void **record_out)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_linked_shader *linked = s ? s->only_linked : NULL;
    if (!agx_chip_is_agx2(dev->dev.chip) || !cs || !s || !linked ||
        !linked->b.bo || !linked->b.bo->va || !linked->b.size ||
-       !linked->usc.size || !root_gpu || !tiles_x || !tiles_y ||
-       (wg_sz != 8u && wg_sz != 16u))
+       !linked->usc.size || s->data_size != 0 || !root_gpu || !tiles_x ||
+       !tiles_y || (wg_sz != 8u && wg_sz != 16u))
       return false;
 
    /* Single USC uniform loads 4 * (1 + set_count) halfs (max 64 halfs). */
@@ -5595,6 +5596,8 @@ hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       agx_3d(tiles_x * wg_sz, tiles_y * wg_sz, 1u);
    const struct agx_workgroup wg = agx_workgroup(wg_sz, wg_sz, 1u);
    hk_dispatch_with_usc_launch(dev, cs, launch, usc, grid, wg, true);
+   if (record_out)
+      *record_out = cs->last_agx2_cdm_launch;
 
    if (cs == cmd->current_cs.cs && cs->current != cs->strong_flush_end)
       hk_cdm_note_image_write(cmd, cs, true);
@@ -12504,23 +12507,34 @@ hk_patch_fs2cs_lazy_twin_site(struct hk_device *dev,
    if (!vs_s || !fs_s || !vs_s->fs2cs_nir || !fs_s->fs2cs_nir)
       return false;
 
+   const bool agx2 = agx_chip_is_agx2(dev->dev.chip);
    struct hk_fs2cs_key twin_key = site->fs2cs.key;
    twin_key.vs_id = vs_s->fs2cs_id;
    twin_key.fs_id = fs_s->fs2cs_id;
+   if (agx2 && twin_key.needs_dst_read && !twin_key.raw_tex_desc)
+      return false;
+
    struct hk_shader *s =
       hk_fs2cs_get_or_compile(dev, vs_s, fs_s, &twin_key, NULL);
    struct hk_linked_shader *linked = s ? s->only_linked : NULL;
    if (!s || !linked || !linked->b.bo || !linked->b.bo->va ||
-       (twin_key.needs_dst_read && !s->info.agx3_indexed_sampler_valid))
+       s->data_size != 0)
       return false;
 
-   const uint32_t max_spill_B = agx_chip_native_agx3(dev->dev.chip)
-                                   ? AGX3_G17P_MAX_COMPUTE_SPILL_B
-                                   : (1u << 16);
-   if (!hk_g17p_compute_shader_supported(&dev->dev, s, linked, max_spill_B) ||
-       ((s->b.info.scratch_size || linked->b.scratch_size) &&
-        !hk_compute_launch_takes_scratch(&dev->dev)))
-      return false;
+   if (agx2) {
+      if (!linked->b.size || !linked->usc.size || s->info.set_count + 1 > 16)
+         return false;
+   } else {
+      if (twin_key.needs_dst_read && !s->info.agx3_indexed_sampler_valid)
+         return false;
+      const uint32_t max_spill_B = agx_chip_native_agx3(dev->dev.chip)
+                                      ? AGX3_G17P_MAX_COMPUTE_SPILL_B
+                                      : (1u << 16);
+      if (!hk_g17p_compute_shader_supported(&dev->dev, s, linked, max_spill_B) ||
+          ((s->b.info.scratch_size || linked->b.scratch_size) &&
+           !hk_compute_launch_takes_scratch(&dev->dev)))
+         return false;
+   }
 
    const struct hk_root_descriptor_table *root_cpu =
       (const struct hk_root_descriptor_table *)site->root_cpu;
@@ -12570,6 +12584,53 @@ hk_patch_fs2cs_lazy_twin_site(struct hk_device *dev,
    out->offset = 0;
    out->extra_size = 0;
    out->hw_stage = MESA_SHADER_COMPUTE;
+
+   if (agx2) {
+      const size_t usc_size = AGX_USC_UNIFORM_LENGTH + linked->usc.size;
+      struct agx_ptr t = hk_lazy_twin_patch_alloc_bytes(alloc, usc_size, 64);
+      if (!t.cpu || !agx_va_in_usc_window(&dev->dev, t.gpu))
+         return false;
+
+      struct agx_usc_builder b = agx_usc_builder(t.cpu, usc_size);
+      agx_usc_uniform(&b, 0, 4 * (1 + s->info.set_count), root_ptr);
+      agx_usc_push_blob(&b, linked->usc.data, linked->usc.size);
+      const uint32_t usc = agx_usc_addr(&dev->dev, t.gpu);
+      hk_lazy_twin_patch_retain_bo(alloc, linked->b.bo);
+      if (s->b.info.rodata.size_16 || s->b.info.has_preamble)
+         hk_lazy_twin_patch_retain_bo(alloc, s->bo);
+
+      struct agx_cdm_launch_word_0_packed launch;
+      agx_pack(&launch, CDM_LAUNCH_WORD_0, cfg) {
+         cfg.texture_state_register_count = s->b.info.texture_state_count;
+         cfg.sampler_state_register_count = agx_translate_sampler_state_count(
+            s->b.info.sampler_state_count, false);
+         cfg.uniform_register_count = s->b.info.push_count;
+         cfg.preshader_register_count = s->b.info.nr_preamble_gprs;
+      }
+
+      const struct agx_grid grid = agx_3d(site->fs2cs.global_size[0],
+                                          site->fs2cs.global_size[1],
+                                          site->fs2cs.global_size[2]);
+      const struct agx_workgroup wg = agx_workgroup(site->fs2cs.local_size[0],
+                                                    site->fs2cs.local_size[1],
+                                                    site->fs2cs.local_size[2]);
+      uint32_t words[10] = {0};
+      uint32_t *end =
+         agx_cdm_launch(words, dev->dev.chip, grid, wg, launch, usc);
+      const size_t nbytes = (size_t)((uint8_t *)end - (uint8_t *)words);
+      assert(nbytes <= sizeof(out->bytes));
+      memcpy(out->bytes, words, nbytes);
+      out->size = (uint8_t)nbytes;
+
+      out->uses_sampler_heap = s->b.info.uses_sampler_heap;
+      out->has_scratch =
+         s->b.info.scratch_size > 0 || linked->b.scratch_size > 0;
+      out->has_preamble_scratch = s->b.info.preamble_scratch_size > 0;
+      out->max_scratch_size = MAX3(s->b.info.scratch_size,
+                                   linked->b.scratch_size,
+                                   s->b.info.preamble_scratch_size);
+      return true;
+   }
 
    const uint32_t local_size[3] = {
       site->fs2cs.local_size[0],

@@ -469,11 +469,11 @@ bool
 __wrap_hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                               struct hk_shader *s, uint64_t root_gpu,
                               uint32_t tiles_x, uint32_t tiles_y,
-                              uint32_t wg_sz)
+                              uint32_t wg_sz, void **record_out)
 {
    return note_dispatch(cmd, s, root_gpu) &&
           __real_hk_fs2cs_dispatch_agx2(cmd, cs, s, root_gpu, tiles_x, tiles_y,
-                                        wg_sz);
+                                        wg_sz, record_out);
 }
 
 void

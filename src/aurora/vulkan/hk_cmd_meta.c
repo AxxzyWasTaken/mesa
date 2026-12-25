@@ -27,6 +27,7 @@
 #include "hk_agx3b_meta_copy_core.h"
 #include "hk_image.h"
 #include "hk_image_view.h"
+#include "hk_pass_merge.h"
 #include "hk_physical_device.h"
 
 #include "layout.h"
@@ -6442,6 +6443,10 @@ hk_xfer_copy_addresses(struct hk_cmd_buffer *cmd, uint64_t src, uint64_t dst,
                        uint64_t size, bool overlap)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (agx_chip_is_agx2(dev->dev.chip) && overlap) {
+      hk_cmd_copy(cmd, dst, src, size);
+      return;
+   }
    const bool was_global_store = cmd->state.xfer_global_store_recording;
    bool was_overlap = false;
 
@@ -6903,10 +6908,12 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
+   VK_FROM_HANDLE(hk_buffer, dst_buffer, info->dstBuffer);
 
-   if (agx_chip_agx3_path(dev->dev.chip)) {
-      VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
-      VK_FROM_HANDLE(hk_buffer, dst_buffer, info->dstBuffer);
+   if (agx_chip_agx3_path(dev->dev.chip) ||
+       (agx_chip_is_agx2(dev->dev.chip) && !src_buffer->sparse_map &&
+        info->regionCount > 1)) {
       const bool was_xfer_upload = cmd->state.xfer_upload_recording;
       if (!src_buffer->sparse_map)
          cmd->state.xfer_upload_recording = true;
@@ -6955,8 +6962,6 @@ hk_xfer_copybuffer2(VkCommandBuffer commandBuffer, const VkCopyBufferInfo2 *info
       return;
    }
 
-   VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
-   VK_FROM_HANDLE(hk_buffer, dst_buffer, info->dstBuffer);
    for (unsigned i = 0; i < info->regionCount; ) {
       VkBufferCopy2 region = info->pRegions[i++];
       if (!region.size)
@@ -13388,7 +13393,8 @@ hk_copy_hoist_candidate_ok(const struct hk_cmd_buffer *cmd,
 {
    struct hk_device *dev = hk_cmd_buffer_device((struct hk_cmd_buffer *)cmd);
    const struct hk_pass_merge_candidate *m = &cmd->pass_merge;
-   if (!agx_chip_agx3_path(dev->dev.chip) || !m->valid || !a || a != m->cs ||
+   if (!hk_pass_merge_supported(dev->dev.chip) || !m->valid || !a ||
+       a != m->cs ||
        a->type != HK_CS_VDM || cmd->in_meta || cmd->sync.in_pass ||
        cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
        cmd->current_cs.post_gfx || cmd->state.oq_pending_render ||
@@ -13658,14 +13664,23 @@ hk_copy_pending_flush(struct hk_cmd_buffer *cmd)
       if (cmd->current_cs.cs && cmd->current_cs.cs->type == HK_CS_CDM) {
          struct hk_cs *cdm = cmd->current_cs.cs;
          struct hk_device *dev = hk_cmd_buffer_device(cmd);
-         const bool alias_scope = hk_cmd_alias_scope(cmd);
-         if (hk_cdm_visibility_flush_needed(dev, cdm, alias_scope)) {
-            hk_ensure_cs_has_space(cmd, cdm, AGX3_CDM_BARRIER_SIZE);
-            if (!vk_command_buffer_has_error(&cmd->vk))
-               hk_cdm_visibility_flush(dev, cdm, alias_scope);
+         if (agx_chip_command_stream_generation(dev->dev.chip) ==
+             AGX_CS_GENERATION_AGX2) {
+            if (cdm->stats.cmds > 0 && cdm->current != cdm->strong_flush_end) {
+               hk_ensure_cs_has_space(cmd, cdm, AGX_CDM_BARRIER_LENGTH);
+               if (!vk_command_buffer_has_error(&cmd->vk))
+                  hk_cdm_cache_flush(dev, cdm);
+            }
+         } else {
+            const bool alias_scope = hk_cmd_alias_scope(cmd);
+            if (hk_cdm_visibility_flush_needed(dev, cdm, alias_scope)) {
+               hk_ensure_cs_has_space(cmd, cdm, AGX3_CDM_BARRIER_SIZE);
+               if (!vk_command_buffer_has_error(&cmd->vk))
+                  hk_cdm_visibility_flush(dev, cdm, alias_scope);
+            }
+            if (!alias_scope && !vk_command_buffer_has_error(&cmd->vk))
+               hk_cdm_note_alias_site(cmd, cdm);
          }
-         if (!alias_scope && !vk_command_buffer_has_error(&cmd->vk))
-            hk_cdm_note_alias_site(cmd, cdm);
          hk_cmd_buffer_end_compute(cmd);
       }
 
@@ -13809,7 +13824,7 @@ hk_copy_buffer_queue(struct hk_cmd_buffer *cmd, const VkCopyBufferInfo2 *info,
    VK_FROM_HANDLE(hk_buffer, src_buffer, info->srcBuffer);
    VK_FROM_HANDLE(hk_buffer, dst_buffer, info->dstBuffer);
 
-   if (!agx_chip_agx3_path(dev->dev.chip) || cmd->in_meta ||
+   if (!hk_pass_merge_supported(dev->dev.chip) || cmd->in_meta ||
        (!hoist_ok && (cmd->state.deferred_clear_count ||
                       info->regionCount != 1)) ||
        !hk_buffer_has_one_address(src_buffer) ||

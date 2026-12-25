@@ -3779,11 +3779,13 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(
    struct hk_api_shader *fs_api =
       compile_stage(&f->dev, MESA_SHADER_FRAGMENT,
                     build_fs2cs_sampled_and_tbuf_fs(two_rt), 1, layouts);
+   const bool agx2 = agx_chip_is_agx2(chip);
    CHECK(!vs_api->late_desc_lazy_twin && vs_api->lazy_twin_ref == NULL);
    CHECK(fs_api->late_desc_lazy_twin && fs_api->lazy_twin_ref != NULL);
    CHECK(fs_api->border_source != NULL);
    CHECK(fs_api->min_lod_source != NULL);
-   CHECK(fs_api->long_texel_source != NULL);
+   if (!agx2)
+      CHECK(fs_api->long_texel_source != NULL);
    CHECK(vs_api->variants[HK_VS_VARIANT_HW].fs2cs_nir != NULL);
    CHECK(fs_api->variants[0].fs2cs_nir != NULL);
 
@@ -3848,7 +3850,11 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(
    void *record = NULL;
    const uint32_t tiles_x = 8, tiles_y = 8;
    const uint32_t wg_sz = block_fmt != HK_FS2CS_BLOCK_NONE ? 16 : 8;
-   if (agx_chip_hal300_path(chip)) {
+   if (agx2) {
+      CHECK(hk_fs2cs_dispatch_agx2(&f->cmd, &f->cs, fs2cs_cs, root_alloc.gpu,
+                                   tiles_x, tiles_y, wg_sz, &record));
+      CHECK(record != NULL && record == f->cs.last_agx2_cdm_launch);
+   } else if (agx_chip_hal300_path(chip)) {
       CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
                                  root_alloc.gpu, tiles_x, tiles_y, wg_sz,
                                  &record));
@@ -3896,12 +3902,16 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(
                                     struct hk_lazy_twin_site) == 1);
    CHECK(f->cs.lazy_twin_sites == 1);
    CHECK(f->cmd.lazy_twin_needs_border);
-   CHECK(f->cmd.lazy_twin_long_texel_mask == HK_LONG_TEXEL_SAMPLED);
+   if (!agx2)
+      CHECK(f->cmd.lazy_twin_long_texel_mask == HK_LONG_TEXEL_SAMPLED);
    CHECK((f->cmd.lazy_twin_min_lod_mask & min_lod_mask) == min_lod_mask);
 
+   const size_t rec_sz = agx2 ? 32u : AGX3_CDM_DIRECT_LAUNCH_SIZE;
    uint8_t before[AGX3_CDM_DIRECT_LAUNCH_SIZE];
-   memcpy(before, record, sizeof(before));
-   const uint64_t va_before = decode_agx3_cdm_program_va(before);
+   memcpy(before, record, rec_sz);
+   const uint64_t va_before =
+      agx2 ? (uint64_t)((const uint32_t *)before)[1]
+           : decode_agx3_cdm_program_va(before);
    CHECK(va_before != 0);
 
    /* 1. Fast path: submitting before any emulation flag activates is a no-op. */
@@ -3911,38 +3921,43 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(
          VK_SUCCESS);
    CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0);
    CHECK(f->cmd.lazy_twin_bos.size == 0);
-   CHECK(memcmp(before, record, sizeof(before)) == 0);
+   CHECK(memcmp(before, record, rec_sz) == 0);
 
-   /* 2. A long storage view AFTER vkEndCommandBuffer() does not concern the
-    * fragment shader's fetch. A long sampled one patches the FS2CS CDM dispatch
-    * to the long-texel promoted twin cleanly. */
-   p_atomic_set(&f->pdev.long_texel_buffer, HK_LONG_TEXEL_STORAGE);
-   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
-         VK_SUCCESS);
-   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0);
-   CHECK(memcmp(before, record, sizeof(before)) == 0);
-   p_atomic_set(&f->pdev.long_texel_buffer, HK_LONG_TEXEL_MASK);
-   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
-         VK_SUCCESS);
-   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_long_texel_mask) ==
-         HK_LONG_TEXEL_SAMPLED);
-   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 0);
-   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
-   CHECK(f->cmd.lazy_twin_bos.size > 0);
-   uint8_t after_long[AGX3_CDM_DIRECT_LAUNCH_SIZE];
-   memcpy(after_long, record, sizeof(after_long));
-   const uint64_t va_long = decode_agx3_cdm_program_va(after_long);
-   CHECK(va_long != 0 && va_long != va_before);
+   /* 2. On AGX3, a long storage view AFTER vkEndCommandBuffer() does not
+    * concern the fragment shader's fetch, while a long sampled view patches
+    * the FS2CS CDM dispatch to the long-texel promoted twin cleanly. */
+   uint64_t va_long = va_before;
+   uint32_t expected_gen = gen0;
+   if (!agx2) {
+      p_atomic_set(&f->pdev.long_texel_buffer, HK_LONG_TEXEL_STORAGE);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0);
+      CHECK(memcmp(before, record, rec_sz) == 0);
+      p_atomic_set(&f->pdev.long_texel_buffer, HK_LONG_TEXEL_MASK);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_long_texel_mask) ==
+            HK_LONG_TEXEL_SAMPLED);
+      CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 0);
+      expected_gen = gen0 + 1;
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == expected_gen);
+      CHECK(f->cmd.lazy_twin_bos.size > 0);
+      uint8_t after_long[AGX3_CDM_DIRECT_LAUNCH_SIZE];
+      memcpy(after_long, record, rec_sz);
+      va_long = decode_agx3_cdm_program_va(after_long);
+      CHECK(va_long != 0 && va_long != va_before);
 
-   /* Idempotent repeat submit. */
-   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
-         VK_SUCCESS);
-   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
-   CHECK(memcmp(after_long, record, sizeof(after_long)) == 0);
+      /* Idempotent repeat submit. */
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == expected_gen);
+      CHECK(memcmp(after_long, record, rec_sz) == 0);
+   }
 
    /* 3. Flip border_emulation + min_lod_emulation_mask later: upgrades the
-    * already-patched FS2CS site (exercising nir_tex_src_lod_bias_min_agx
-    * lowering in hk_nir_fs2cs.c end-to-end!). */
+    * FS2CS site (exercising nir_tex_src_lod_bias_min_agx lowering in
+    * hk_nir_fs2cs.c end-to-end on both AGX2 and AGX3!). */
    p_atomic_set(&f->pdev.border_emulation, 1);
    p_atomic_set(&f->pdev.min_lod_emulation_mask, min_lod_mask);
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
@@ -3950,15 +3965,43 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(
    CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 1);
    CHECK((p_atomic_read(&f->cmd.lazy_twin_patched_min_lod_mask) &
           min_lod_mask) == min_lod_mask);
-   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 2);
-   const uint64_t va_full = decode_agx3_cdm_program_va(record);
-   CHECK(va_full != 0 && va_full != va_long && va_full != va_before);
+   expected_gen++;
+   CHECK(p_atomic_read(&f->cmd.pack_gen) == expected_gen);
+   CHECK(f->cmd.lazy_twin_bos.size > 0);
+   uint8_t after_full[AGX3_CDM_DIRECT_LAUNCH_SIZE];
+   memcpy(after_full, record, rec_sz);
+   const uint64_t va_full =
+      agx2 ? (uint64_t)((const uint32_t *)after_full)[1]
+           : decode_agx3_cdm_program_va(after_full);
+   CHECK(va_full != 0 && va_full != va_before &&
+         (agx2 || va_full != va_long));
+
+   /* Idempotent repeat submit after full patch. */
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.pack_gen) == expected_gen);
+   CHECK(memcmp(after_full, record, rec_sz) == 0);
+
+   if (agx2) {
+      /* Negative guard: AGX2 FS2CS dst_read without raw_tex_desc must fail
+       * closed in hk_patch_fs2cs_lazy_twin_site(). */
+      struct hk_lazy_twin_site bad_site = site;
+      bad_site.fs2cs.key.needs_dst_read = 1;
+      bad_site.fs2cs.key.raw_tex_desc = 0;
+      struct hk_lazy_twin_patch_alloc bad_alloc = {
+         .dev = &f->dev,
+         .cmd = &f->cmd,
+      };
+      struct hk_lazy_twin_staged_patch bad_out = {0};
+      CHECK(!hk_patch_fs2cs_lazy_twin_site(&f->dev, &bad_alloc, &bad_site,
+                                           vs_api, fs_api, &bad_out));
+   }
 
    /* 4. Stream move/retarget helper updates HK_LAZY_TWIN_SITE_FS2CS too. */
    uint8_t moved_buf[256] = {0};
    struct hk_cs dst_cs = {0};
    const size_t rec_off = (uint8_t *)record - (uint8_t *)f->cs.start;
-   memcpy(moved_buf, (uint8_t *)f->cs.start + rec_off, sizeof(before));
+   memcpy(moved_buf, (uint8_t *)f->cs.start + rec_off, rec_sz);
    hk_cmd_buffer_move_lazy_twin_sites(&f->cmd, &f->cs, &dst_cs,
                                       f->cs.start, f->cs.current,
                                       moved_buf, rec_off);
@@ -6511,6 +6554,10 @@ main(int argc, char **argv)
    test_agx3_root_bypass_fs_with_late_lazy(AGX_CHIP_G17P);
    test_agx3_root_bypass_fs_with_late_lazy(AGX_CHIP_G17S);
    test_fbl_and_mesh_fs_twins_preserve_layout_on_late_lazy();
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G13G,
+                                                 HK_FS2CS_BLOCK_NONE);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G14G,
+                                                 HK_FS2CS_BLOCK_NONE);
    test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17S,
                                                  HK_FS2CS_BLOCK_NONE);
    test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G18G,

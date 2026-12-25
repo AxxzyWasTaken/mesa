@@ -2829,7 +2829,7 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       fs2cs_shader_has_late_lazy_source(p->fs_api);
    struct hk_lazy_twin_ref *vs_ref = NULL, *fs_ref = NULL;
    if (unlikely(needs_lazy_site)) {
-      if (agx2 || agx_chip_is_agx3d(dev->dev.chip)) {
+      if (agx_chip_is_agx3d(dev->dev.chip)) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_SHADERS);
          goto out;
       }
@@ -2985,7 +2985,8 @@ fs2cs_dispatch_prepared(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (agx2) {
       return hk_fs2cs_dispatch_agx2(cmd, cs, p->fs2cs_cs, p->root_alloc.gpu,
-                                    p->tiles_x, p->tiles_y, p->wg_sz);
+                                    p->tiles_x, p->tiles_y, p->wg_sz,
+                                    dispatch_record_out);
    }
    if (agx_chip_hal300_path(dev->dev.chip)) {
       return hk_fs2cs_dispatch_m5(cmd, cs, p->fs2cs_cs, &p->root_copy,

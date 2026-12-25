@@ -703,7 +703,8 @@ bool hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             void **record_out);
 bool hk_fs2cs_dispatch_agx2(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             struct hk_shader *s, uint64_t root_gpu,
-                            uint32_t tiles_x, uint32_t tiles_y, uint32_t wg_sz);
+                            uint32_t tiles_x, uint32_t tiles_y, uint32_t wg_sz,
+                            void **record_out);
 bool hk_fs2cs_dispatch_precomp_agx2(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs, uint32_t grid_x,
                                     uint32_t grid_y, uint32_t grid_z,
