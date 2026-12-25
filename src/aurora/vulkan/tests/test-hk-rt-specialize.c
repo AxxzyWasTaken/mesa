@@ -132,6 +132,28 @@ static struct test {
 
 static uint32_t ahit_side_effect;
 static uint32_t test_instance_record[48] __attribute__((aligned(64)));
+
+#define MC_MAX_GROUPS   40
+#define MC_CUSTOM_INDEX 0x0013579bu
+#define MC_INSTANCE_ID  0x002468acu
+
+enum mc_kind {
+   MC_NULL,
+   MC_STUB,
+   MC_CLUSTER_A,
+   MC_CLUSTER_B,
+   MC_CLUSTER_C,
+   MC_CLUSTER_D,
+   MC_CONT_STUB,
+   MC_CONT_FULL,
+};
+
+static struct {
+   bool active;
+   uint32_t group_count;
+   enum mc_kind kinds[MC_MAX_GROUPS];
+   VkPipelineCreateFlags flags;
+} mc;
 static const uint32_t test_wto_words[12] = {
    0x3f800000u, 0xbf000000u, 0x3e800000u,
    0x3f400000u, 0x40000000u, 0xbe800000u,
@@ -622,6 +644,9 @@ VkResult __wrap_vk_pipeline_shader_stage_to_nir(
    const struct spirv_to_nir_options *spirv_options,
    const nir_shader_compiler_options *nir_options, void *ctx, nir_shader **out);
 
+static void emit_mc_stage(nir_builder *b, mesa_shader_stage stage,
+                          unsigned which);
+
 VkResult
 __wrap_vk_pipeline_shader_stage_to_nir(
    struct vk_device *vk_dev, VkPipelineCreateFlags2KHR flags,
@@ -631,12 +656,15 @@ __wrap_vk_pipeline_shader_stage_to_nir(
 {
    const mesa_shader_stage stage = vk_to_mesa_shader_stage(info->stage);
    nir_builder b = nir_builder_init_simple_shader(stage, nir_options, "stage");
-   if (stage == MESA_SHADER_RAYGEN)
+   if (mc.active) {
+      emit_mc_stage(&b, stage, (unsigned)strtoul(info->pName, NULL, 10));
+   } else if (stage == MESA_SHADER_RAYGEN) {
       emit_raygen(&b);
-   else if (stage == MESA_SHADER_CALLABLE)
+   } else if (stage == MESA_SHADER_CALLABLE) {
       emit_callable(&b, info->pName[0] - '0');
-   else
+   } else {
       emit_callee(&b, stage, info->pName[0] - '0');
+   }
    nir_validate_shader(b.shader, "specialize fixture");
    ralloc_steal(ctx, b.shader);
    *out = b.shader;
@@ -652,6 +680,7 @@ static nir_shader *kernel;
 /* What the kernel did. */
 struct counts {
    unsigned instrs, iterations, scratch_words, candidates, first_hits, rays;
+   unsigned committed_prim_loads, committed_bary_loads, committed_geo_loads;
 };
 
 struct interp {
@@ -669,6 +698,8 @@ struct interp {
    uint32_t origin, flags;
    unsigned candidate, candidates, committed;
    uint32_t committed_primitive;
+   uint32_t mc_geo, mc_bary_u, mc_bary_v, mc_tmax;
+   bool mc_front;
    bool box;
 };
 
@@ -707,6 +738,19 @@ run_ray_query(struct interp *s, nir_intrinsic_instr *intr, nir_const_value *dest
       s->box = as_uint(s, intr->src[3]) == 0x7f;
       s->counts.rays++;
       s->counts.first_hits += !!(s->flags & TERMINATE);
+
+      if (mc.active) {
+         s->candidate = UINT32_MAX;
+         s->candidates = 0;
+         s->committed = 1;
+         s->mc_geo = s->origin;
+         s->committed_primitive = mix(s->origin + 17) & 0xffffu;
+         s->mc_bary_u = 0x3e800000u + (s->origin & 0xffu) * 0x100u;
+         s->mc_bary_v = 0x3e000000u + ((s->origin * 3u) & 0xffu) * 0x100u;
+         s->mc_tmax = 0x40000000u + (s->origin & 0x7fu) * 0x200u;
+         s->mc_front = (s->origin & 1u) == 0;
+         break;
+      }
 
       unsigned count = s->box ? 1 : triangles(s->origin);
       if (s->flags & (s->box ? SpvRayFlagsSkipAABBsKHRMask
@@ -749,11 +793,38 @@ run_ray_query(struct interp *s, nir_intrinsic_instr *intr, nir_const_value *dest
          dest[0].u32 = committed ? s->committed : s->box;
          break;
       case nir_ray_query_value_intersection_primitive_index:
+         if (committed)
+            s->counts.committed_prim_loads++;
          dest[0].u32 = committed ? s->committed_primitive
                                  : primitive(s->origin, s->candidate);
          break;
+      case nir_ray_query_value_intersection_geometry_index:
+         if (committed)
+            s->counts.committed_geo_loads++;
+         dest[0].u32 = mc.active ? s->mc_geo : 0;
+         break;
+      case nir_ray_query_value_intersection_barycentrics:
+         if (committed)
+            s->counts.committed_bary_loads++;
+         if (mc.active) {
+            dest[0].u32 = s->mc_bary_u;
+            dest[1].u32 = s->mc_bary_v;
+         }
+         break;
+      case nir_ray_query_value_intersection_front_face:
+         dest[0].b = mc.active ? s->mc_front : false;
+         break;
+      case nir_ray_query_value_intersection_instance_custom_index:
+         dest[0].u32 = mc.active ? MC_CUSTOM_INDEX : 0;
+         break;
+      case nir_ray_query_value_intersection_instance_id:
+         dest[0].u32 = mc.active ? MC_INSTANCE_ID : 0;
+         break;
       case nir_ray_query_value_intersection_t:
-         dest[0].f32 = committed && !s->committed ? 100.0f : 1.0f;
+         if (mc.active)
+            dest[0].u32 = s->mc_tmax;
+         else
+            dest[0].f32 = committed && !s->committed ? 100.0f : 1.0f;
          break;
       case nir_ray_query_value_intersection_instance_address:
          dest[0].u64 = (uintptr_t)test_instance_record;
@@ -1780,6 +1851,715 @@ check_payloads(void)
    check_payload(false, true, false, false, 0x3ff, 0xff);
 }
 
+/* ------------------------------------------------------------------------ */
+/* Multi-CHIT clustering, LUT remapping, and subtree hit-field hoisting      */
+/* ------------------------------------------------------------------------ */
+
+static uint32_t
+mc_material_tag(unsigned sbt_idx)
+{
+   return 0x51000000u + sbt_idx * 0x101u;
+}
+
+static uint32_t
+mc_reference(unsigned launch_x, unsigned sbt_idx, enum mc_kind kind,
+             unsigned arm_idx)
+{
+   uint32_t x = 0x10203040u ^ (launch_x * 37u);
+   if (kind == MC_NULL)
+      return x;
+   if (kind == MC_STUB)
+      return (x ^ MC_CUSTOM_INDEX) + (0x100u + arm_idx * 17u);
+
+   const uint32_t tag = mc_material_tag(sbt_idx);
+   const uint32_t prim = mix(launch_x + 17) & 0xffffu;
+   const uint32_t geo = launch_x;
+   const uint32_t bu = 0x3e800000u + (launch_x & 0xffu) * 0x100u;
+   const uint32_t bv = 0x3e000000u + ((launch_x * 3u) & 0xffu) * 0x100u;
+   const uint32_t tmax = 0x40000000u + (launch_x & 0x7fu) * 0x200u;
+   const uint32_t hk = (launch_x & 1u) == 0 ? 0xfeu : 0xffu;
+
+   switch (kind) {
+   case MC_CLUSTER_A: {
+      uint32_t a = (x + tag) * 5u;
+      a = (a ^ prim) + (geo << 3);
+      a = (a + bu) ^ (bv * 3u);
+      a = (a * 7u) + tmax + hk;
+      for (unsigned c = 0; c < 3; ++c) {
+         for (unsigned r = 0; r < 3; ++r)
+            a = a * 11u + test_wto_words[c * 3 + r];
+      }
+      a ^= (0x110000u + arm_idx * 97u);
+      a = ((a << 2) ^ (a >> 5)) + 0x9e3779b9u;
+      return a * 13u + 7u;
+   }
+   case MC_CLUSTER_B: {
+      uint32_t a = (geo ^ x) - (prim >> 1);
+      a = (a | (bu & 0xffffu)) + (bv >> 4);
+      a = (a - tag) ^ (hk << 4) ^ tmax;
+      for (unsigned c = 0; c < 2; ++c) {
+         for (unsigned r = 0; r < 3; ++r)
+            a = (a ^ test_wto_words[c * 3 + r]) - 3u;
+      }
+      a += (0x220000u + arm_idx * 131u);
+      return ((a >> 3) + (a & 0xfffu)) ^ 0x517cc1b7u;
+   }
+   case MC_CLUSTER_C: {
+      uint32_t a = (tmax - x) ^ (hk * 19u);
+      a = (a - bu) + (bv ^ prim) + (geo * 9u);
+      a = (a ^ tag) * 17u;
+      for (unsigned r = 0; r < 3; ++r)
+         a = (a + test_wto_words[2 * 3 + r]) ^ 0x1357u;
+      a -= (0x330000u + arm_idx * 157u);
+      return (a * 23u) - (a >> 7);
+   }
+   case MC_CLUSTER_D: {
+      uint32_t a = (hk + x) + (tmax << 1);
+      a = (a & 0x7fffffffu) + (tag ^ prim) + (geo >> 1);
+      a = (a + (bu ^ bv)) * 29u;
+      for (unsigned r = 0; r < 3; ++r)
+         a = a + (test_wto_words[3 * 3 + r] & 0xffffu);
+      a ^= (0x440000u + arm_idx * 193u);
+      return (a + 0x2468ace1u) * 31u;
+   }
+   default:
+      UNREACHABLE("invalid cluster");
+   }
+}
+
+static void
+emit_mc_stage(nir_builder *b, mesa_shader_stage stage, unsigned which)
+{
+   if (stage == MESA_SHADER_RAYGEN) {
+      nir_variable *p = nir_variable_create(b->shader,
+                                            nir_var_shader_call_data_out,
+                                            glsl_uint_type(), "mc_payload");
+      nir_def *lx = nir_channel(b, nir_load_ray_launch_id(b), 0);
+      nir_def *init = nir_ixor(b, nir_imm_int(b, 0x10203040u),
+                               nir_imul_imm(b, lx, 37u));
+      nir_store_var(b, p, init, 1);
+      nir_trace_ray(b, nir_imm_int64(b, 0x100000000ull), nir_imm_int(b, OPAQUE),
+                    nir_imm_int(b, 0xff), nir_imm_int(b, 0), nir_imm_int(b, 1),
+                    nir_imm_int(b, 0),
+                    nir_vec3(b, lx, nir_imm_int(b, 0), nir_imm_int(b, 0)),
+                    nir_imm_float(b, 0.001f), nir_imm_vec3(b, 0.f, 0.f, 1.f),
+                    nir_imm_float(b, 100.f), &nir_build_deref_var(b, p)->def);
+      nir_store_global(b, nir_load_var(b, p),
+                       nir_imm_int64(b, (uintptr_t)&result), .align_mul = 4);
+      return;
+   }
+
+   if (stage == MESA_SHADER_MISS)
+      return;
+
+   CHECK(stage == MESA_SHADER_CLOSEST_HIT && which < mc.group_count);
+   const enum mc_kind kind = mc.kinds[which];
+   CHECK(kind != MC_NULL);
+
+   nir_variable *p = nir_variable_create(b->shader,
+                                         nir_var_shader_call_data_in,
+                                         glsl_uint_type(), "mc_payload");
+   nir_def *x = nir_load_var(b, p);
+   if (kind == MC_STUB) {
+      nir_def *custom = nir_load_ray_instance_custom_index(b);
+      nir_def *out =
+         nir_iadd_imm(b, nir_ixor(b, x, custom), 0x100u + which * 17u);
+      nir_store_var(b, p, out, 1);
+      return;
+   }
+   if (kind == MC_CONT_STUB) {
+      nir_variable *sub = nir_variable_create(b->shader,
+                                              nir_var_shader_call_data_out,
+                                              glsl_uint_type(), "mc_sub");
+      nir_store_var(b, sub, nir_ior_imm(b, x, 1u), 1);
+      nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, x, 1u), 0u));
+      nir_trace_ray(b, nir_imm_int64(b, 0x100000000ull),
+                    nir_imm_int(b, OPAQUE), nir_imm_int(b, 0xff),
+                    nir_imm_int(b, 0), nir_imm_int(b, 1), nir_imm_int(b, 0),
+                    nir_vec3(b, nir_imm_int(b, 1), nir_imm_int(b, 1),
+                             nir_imm_int(b, 0)),
+                    nir_imm_float(b, 0.001f), nir_imm_vec3(b, 0.f, 0.f, 1.f),
+                    nir_imm_float(b, 100.f), &nir_build_deref_var(b, sub)->def);
+      nir_pop_if(b, NULL);
+      nir_store_var(b, p,
+                    nir_iadd_imm(b, nir_ixor(b, nir_load_var(b, sub),
+                                             nir_imm_int(b, 0x55aau)),
+                                 which),
+                    1);
+      return;
+   }
+   if (kind == MC_CONT_FULL) {
+      nir_def *geo = nir_load_ray_geometry_index(b);
+      nir_def *inst_id = nir_load_instance_id(b);
+      nir_def *custom = nir_load_ray_instance_custom_index(b);
+      nir_variable *sub = nir_variable_create(b->shader,
+                                              nir_var_shader_call_data_out,
+                                              glsl_uint_type(), "mc_sub");
+      nir_store_var(b, sub, nir_ior_imm(b, x, 1u), 1);
+      nir_push_if(b, nir_ieq_imm(b, nir_iand_imm(b, x, 1u), 0u));
+      nir_trace_ray(b, nir_imm_int64(b, 0x100000000ull),
+                    nir_imm_int(b, OPAQUE), nir_imm_int(b, 0xff),
+                    nir_imm_int(b, 0), nir_imm_int(b, 1), nir_imm_int(b, 0),
+                    nir_vec3(b, nir_imm_int(b, 1), nir_imm_int(b, 1),
+                             nir_imm_int(b, 0)),
+                    nir_imm_float(b, 0.001f), nir_imm_vec3(b, 0.f, 0.f, 1.f),
+                    nir_imm_float(b, 100.f), &nir_build_deref_var(b, sub)->def);
+      nir_pop_if(b, NULL);
+      nir_def *acc = nir_iadd(b, nir_iadd(b, nir_load_var(b, sub), geo),
+                              inst_id);
+      nir_store_var(b, p, nir_ixor(b, acc, custom), 1);
+      return;
+   }
+
+   nir_variable *bary_var = nir_variable_create(
+      b->shader, nir_var_ray_hit_attrib, glsl_vec2_type(), "bary");
+   nir_def *out = NULL;
+   switch (kind) {
+   case MC_CLUSTER_A: {
+      nir_def *tag =
+         nir_load_global(b, 1, 32, nir_load_shader_record_ptr(b), .align_mul = 4);
+      nir_def *prim = nir_load_primitive_id(b);
+      nir_def *geo = nir_load_ray_geometry_index(b);
+      nir_def *bary = nir_load_var(b, bary_var);
+      nir_def *bu = nir_channel(b, bary, 0);
+      nir_def *bv = nir_channel(b, bary, 1);
+      nir_def *tmax = nir_load_ray_t_max(b);
+      nir_def *hk = nir_load_ray_hit_kind(b);
+      nir_def *a = nir_imul_imm(b, nir_iadd(b, x, tag), 5u);
+      a = nir_iadd(b, nir_ixor(b, a, prim), nir_ishl_imm(b, geo, 3));
+      a = nir_ixor(b, nir_iadd(b, a, bu), nir_imul_imm(b, bv, 3u));
+      a = nir_iadd(b, nir_iadd(b, nir_imul_imm(b, a, 7u), tmax), hk);
+      for (unsigned c = 0; c < 3; ++c) {
+         nir_def *col = nir_load_ray_world_to_object(b, .column = c);
+         for (unsigned r = 0; r < 3; ++r)
+            a = nir_iadd(b, nir_imul_imm(b, a, 11u), nir_channel(b, col, r));
+      }
+      a = nir_ixor(b, a, nir_imm_int(b, 0x110000u + which * 97u));
+      a = nir_iadd_imm(b, nir_ixor(b, nir_ishl_imm(b, a, 2), nir_ushr_imm(b, a, 5)),
+                       0x9e3779b9u);
+      out = nir_iadd_imm(b, nir_imul_imm(b, a, 13u), 7u);
+      break;
+   }
+   case MC_CLUSTER_B: {
+      nir_def *geo = nir_load_ray_geometry_index(b);
+      nir_def *prim = nir_load_primitive_id(b);
+      nir_def *bary = nir_load_var(b, bary_var);
+      nir_def *bu = nir_channel(b, bary, 0);
+      nir_def *bv = nir_channel(b, bary, 1);
+      nir_def *tag =
+         nir_load_global(b, 1, 32, nir_load_shader_record_ptr(b), .align_mul = 4);
+      nir_def *hk = nir_load_ray_hit_kind(b);
+      nir_def *tmax = nir_load_ray_t_max(b);
+      nir_def *a = nir_isub(b, nir_ixor(b, geo, x), nir_ushr_imm(b, prim, 1));
+      a = nir_iadd(b, nir_ior(b, a, nir_iand_imm(b, bu, 0xffffu)),
+                   nir_ushr_imm(b, bv, 4));
+      a = nir_ixor(b, nir_ixor(b, nir_isub(b, a, tag), nir_ishl_imm(b, hk, 4)),
+                   tmax);
+      for (unsigned c = 0; c < 2; ++c) {
+         nir_def *col = nir_load_ray_world_to_object(b, .column = c);
+         for (unsigned r = 0; r < 3; ++r)
+            a = nir_iadd_imm(b, nir_ixor(b, a, nir_channel(b, col, r)), -3);
+      }
+      a = nir_iadd_imm(b, a, 0x220000u + which * 131u);
+      out = nir_ixor(b,
+                     nir_iadd(b, nir_ushr_imm(b, a, 3), nir_iand_imm(b, a, 0xfffu)),
+                     nir_imm_int(b, 0x517cc1b7u));
+      break;
+   }
+   case MC_CLUSTER_C: {
+      nir_def *tmax = nir_load_ray_t_max(b);
+      nir_def *hk = nir_load_ray_hit_kind(b);
+      nir_def *bary = nir_load_var(b, bary_var);
+      nir_def *bu = nir_channel(b, bary, 0);
+      nir_def *bv = nir_channel(b, bary, 1);
+      nir_def *prim = nir_load_primitive_id(b);
+      nir_def *geo = nir_load_ray_geometry_index(b);
+      nir_def *tag =
+         nir_load_global(b, 1, 32, nir_load_shader_record_ptr(b), .align_mul = 4);
+      nir_def *a = nir_ixor(b, nir_isub(b, tmax, x), nir_imul_imm(b, hk, 19u));
+      a = nir_iadd(b, nir_iadd(b, nir_isub(b, a, bu), nir_ixor(b, bv, prim)),
+                   nir_imul_imm(b, geo, 9u));
+      a = nir_imul_imm(b, nir_ixor(b, a, tag), 17u);
+      nir_def *col = nir_load_ray_world_to_object(b, .column = 2);
+      for (unsigned r = 0; r < 3; ++r)
+         a = nir_ixor(b, nir_iadd(b, a, nir_channel(b, col, r)),
+                      nir_imm_int(b, 0x1357u));
+      a = nir_isub(b, a, nir_imm_int(b, 0x330000u + which * 157u));
+      out = nir_isub(b, nir_imul_imm(b, a, 23u), nir_ushr_imm(b, a, 7));
+      break;
+   }
+   case MC_CLUSTER_D: {
+      nir_def *hk = nir_load_ray_hit_kind(b);
+      nir_def *tmax = nir_load_ray_t_max(b);
+      nir_def *tag =
+         nir_load_global(b, 1, 32, nir_load_shader_record_ptr(b), .align_mul = 4);
+      nir_def *prim = nir_load_primitive_id(b);
+      nir_def *geo = nir_load_ray_geometry_index(b);
+      nir_def *bary = nir_load_var(b, bary_var);
+      nir_def *bu = nir_channel(b, bary, 0);
+      nir_def *bv = nir_channel(b, bary, 1);
+      nir_def *a = nir_iadd(b, nir_iadd(b, hk, x), nir_ishl_imm(b, tmax, 1));
+      a = nir_iadd(b, nir_iadd(b, nir_iand_imm(b, a, 0x7fffffffu),
+                               nir_ixor(b, tag, prim)),
+                   nir_ushr_imm(b, geo, 1));
+      a = nir_imul_imm(b, nir_iadd(b, a, nir_ixor(b, bu, bv)), 29u);
+      nir_def *col = nir_load_ray_world_to_object(b, .column = 3);
+      for (unsigned r = 0; r < 3; ++r)
+         a = nir_iadd(b, a, nir_iand_imm(b, nir_channel(b, col, r), 0xffffu));
+      a = nir_ixor(b, a, nir_imm_int(b, 0x440000u + which * 193u));
+      out = nir_imul_imm(b, nir_iadd_imm(b, a, 0x2468ace1u), 31u);
+      break;
+   }
+   default:
+      UNREACHABLE("invalid cluster");
+   }
+   nir_store_var(b, p, out, 1);
+}
+
+static void
+run_mc_launch(struct interp *s, nir_function_impl *impl,
+              const VkTraceRaysIndirectCommand2KHR *command, unsigned x)
+{
+   memset(s->scratch, 0xa5, sizeof(s->scratch));
+   memset(s->vals, 0xa5, impl->ssa_alloc * sizeof(*s->vals));
+   memset(&s->counts, 0, sizeof(s->counts));
+   s->root.cs.trace_rays_addr = (uintptr_t)command;
+   s->workgroup[0] = x / 8;
+   s->local_index = x % 8;
+   s->jumping = false;
+   result = 0;
+   run_list(s, &impl->body);
+}
+
+static void
+run_mc_case(const char *name, const enum mc_kind *kinds, uint32_t group_count,
+            VkPipelineCreateFlags flags, unsigned expect_prim_loads,
+            unsigned expect_bary_loads, unsigned max_geo_loads)
+{
+   static const uint32_t code[5] = {SpvMagicNumber, 0x00010400, 0, 1, 0};
+   CHECK(group_count > 0 && group_count <= MC_MAX_GROUPS);
+
+   memset(&mc, 0, sizeof(mc));
+   mc.active = true;
+   mc.group_count = group_count;
+   mc.flags = flags;
+   memcpy(mc.kinds, kinds, group_count * sizeof(*kinds));
+
+   VkShaderModule module;
+   const VkShaderModuleCreateInfo module_info = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(code), .pCode = code,
+   };
+   CHECK(vk_common_CreateShaderModule(hk_device_to_handle(&dev), &module_info,
+                                      NULL, &module) == VK_SUCCESS);
+
+   const uint32_t none = VK_SHADER_UNUSED_KHR;
+   VkPipelineShaderStageCreateInfo stages[2 + MC_MAX_GROUPS];
+   VkRayTracingShaderGroupCreateInfoKHR groups[2 + MC_MAX_GROUPS];
+   char names[MC_MAX_GROUPS][8];
+   unsigned stage_count = 0, group_count_all = 0;
+
+   stages[stage_count++] = (VkPipelineShaderStageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+      .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR, .module = module, .pName = "0",
+   };
+   stages[stage_count++] = (VkPipelineShaderStageCreateInfo){
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+      .stage = VK_SHADER_STAGE_MISS_BIT_KHR, .module = module, .pName = "0",
+   };
+   groups[group_count_all++] = (VkRayTracingShaderGroupCreateInfoKHR){
+      .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+      .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+      .generalShader = 0, .closestHitShader = none,
+      .anyHitShader = none, .intersectionShader = none,
+   };
+   groups[group_count_all++] = (VkRayTracingShaderGroupCreateInfoKHR){
+      .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+      .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+      .generalShader = 1, .closestHitShader = none,
+      .anyHitShader = none, .intersectionShader = none,
+   };
+
+   for (uint32_t i = 0; i < group_count; ++i) {
+      uint32_t chit = none;
+      if (kinds[i] != MC_NULL) {
+         snprintf(names[i], sizeof(names[i]), "%u", i);
+         chit = stage_count;
+         stages[stage_count++] = (VkPipelineShaderStageCreateInfo){
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR,
+            .module = module, .pName = names[i],
+         };
+      }
+      groups[group_count_all++] = (VkRayTracingShaderGroupCreateInfoKHR){
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+         .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR,
+         .generalShader = none, .closestHitShader = chit,
+         .anyHitShader = none, .intersectionShader = none,
+      };
+   }
+
+   kernel = NULL;
+   const VkRayTracingPipelineCreateInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
+      .flags = flags,
+      .stageCount = stage_count, .pStages = stages,
+      .groupCount = group_count_all, .pGroups = groups,
+      .maxPipelineRayRecursionDepth = 1,
+      .layout = vk_pipeline_layout_to_handle(layout),
+   };
+   const VkPipeline handle = create(&info);
+   CHECK(kernel);
+   nir_validate_shader(kernel, "multi-chit kernel");
+
+   unsigned static_prim = 0, static_bary = 0, static_geo = 0, static_size = 0;
+   nir_function_impl *impl = nir_shader_get_entrypoint(kernel);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         static_size += instr->type == nir_instr_type_alu ||
+                        instr->type == nir_instr_type_intrinsic;
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_rq_load &&
+             nir_intrinsic_committed(intr)) {
+            switch (nir_intrinsic_ray_query_value(intr)) {
+            case nir_ray_query_value_intersection_primitive_index:
+               static_prim++;
+               break;
+            case nir_ray_query_value_intersection_barycentrics:
+               static_bary++;
+               break;
+            case nir_ray_query_value_intersection_geometry_index:
+               static_geo++;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+
+   printf("multi-chit %-24s (gen1=%u): size %5u | static rq_load prim=%u bary=%u geo=%u\n",
+          name, dev.gen1_native_rq, static_size, static_prim, static_bary, static_geo);
+   CHECK(static_prim == expect_prim_loads);
+   CHECK(static_bary == expect_bary_loads);
+   CHECK(static_geo <= max_geo_loads);
+
+   const struct hk_ray_tracing_pipeline *pipeline =
+      hk_ray_tracing_pipeline_from_handle(handle);
+   uint8_t rg_rec[64] = {0}, miss_rec[64] = {0};
+   uint8_t hit_recs[MC_MAX_GROUPS + 6][64] = {0};
+   memcpy(rg_rec, &pipeline->groups[0].handle, sizeof(pipeline->groups[0].handle));
+   memcpy(miss_rec, &pipeline->groups[1].handle, sizeof(pipeline->groups[1].handle));
+
+   uint32_t max_handle = 0;
+   for (uint32_t i = 0; i < group_count; ++i) {
+      memcpy(hit_recs[i], &pipeline->groups[2 + i].handle,
+             sizeof(pipeline->groups[2 + i].handle));
+      const uint32_t tag = mc_material_tag(i);
+      memcpy(hit_recs[i] + 32, &tag, sizeof(tag));
+      if (pipeline->groups[2 + i].handle.index > max_handle)
+         max_handle = pipeline->groups[2 + i].handle.index;
+   }
+
+   const bool allow_oob = !(flags & NO_NULL(CLOSEST_HIT));
+   const uint32_t oob_handles[5] = {
+      0u, 1u, max_handle + 1u, max_handle + 33u, 0xffffffffu,
+   };
+   const uint32_t total_probes = group_count + (allow_oob ? 5u : 0u);
+   if (allow_oob) {
+      for (uint32_t p = 0; p < 5; ++p) {
+         memcpy(hit_recs[group_count + p], &oob_handles[p], sizeof(oob_handles[p]));
+         const uint32_t tag = mc_material_tag(group_count + p);
+         memcpy(hit_recs[group_count + p] + 32, &tag, sizeof(tag));
+      }
+   }
+
+   nir_index_ssa_defs(impl);
+   struct interp *s = calloc(1, sizeof(*s));
+   CHECK(s);
+   s->vals = calloc(impl->ssa_alloc, sizeof(*s->vals));
+   CHECK(s->vals);
+
+   /* 1. Dynamic SBT table (single_hit == false) covering all handles + OOB. */
+   const VkTraceRaysIndirectCommand2KHR dyn_cmd = {
+      .raygenShaderRecordAddress = (uintptr_t)rg_rec,
+      .raygenShaderRecordSize = 64,
+      .missShaderBindingTableAddress = (uintptr_t)miss_rec,
+      .missShaderBindingTableSize = 64, .missShaderBindingTableStride = 64,
+      .hitShaderBindingTableAddress = (uintptr_t)hit_recs,
+      .hitShaderBindingTableSize = total_probes * 64u,
+      .hitShaderBindingTableStride = 64,
+      .width = 1024, .height = 4, .depth = 1,
+   };
+   for (uint32_t i = 0; i < total_probes; ++i) {
+      run_mc_launch(s, impl, &dyn_cmd, i);
+      const enum mc_kind k = i < group_count ? kinds[i] : MC_NULL;
+      const uint32_t expected = mc_reference(i, i, k, i);
+      if (result != expected) {
+         fprintf(stderr, "multi-chit %s dyn probe %u (kind %u): %08x != %08x\n",
+                 name, i, k, result, expected);
+         abort();
+      }
+      if (k == MC_STUB || k == MC_NULL) {
+         CHECK(s->counts.committed_prim_loads == 0);
+         CHECK(s->counts.committed_bary_loads == 0);
+      } else {
+         CHECK(s->counts.committed_prim_loads == 1);
+         CHECK(s->counts.committed_bary_loads == 1);
+      }
+   }
+
+   /* 2. single_hit fast path (hitShaderBindingTableSize == 64): verify exact
+    * output AND zero speculative geometry/prim/bary loads on stub/null/OOB. */
+   bool tested_kind[6] = {false};
+   for (uint32_t i = 0; i < total_probes; ++i) {
+      const enum mc_kind k = i < group_count ? kinds[i] : MC_NULL;
+      const bool is_oob = i >= group_count;
+      if (!is_oob && tested_kind[k])
+         continue;
+      if (is_oob && i != group_count + 4)
+         continue;
+      tested_kind[k] = true;
+
+      const VkTraceRaysIndirectCommand2KHR single_cmd = {
+         .raygenShaderRecordAddress = (uintptr_t)rg_rec,
+         .raygenShaderRecordSize = 64,
+         .missShaderBindingTableAddress = (uintptr_t)miss_rec,
+         .missShaderBindingTableSize = 64, .missShaderBindingTableStride = 64,
+         .hitShaderBindingTableAddress = (uintptr_t)hit_recs[i],
+         .hitShaderBindingTableSize = 64, .hitShaderBindingTableStride = 64,
+         .width = 1024, .height = 4, .depth = 1,
+      };
+      const unsigned launch_x = 13 + i;
+      run_mc_launch(s, impl, &single_cmd, launch_x);
+      const uint32_t expected = mc_reference(launch_x, i, k, i);
+      if (result != expected) {
+         fprintf(stderr, "multi-chit %s single_hit probe %u (kind %u): %08x != %08x\n",
+                 name, i, k, result, expected);
+         abort();
+      }
+      if (k == MC_STUB || k == MC_NULL) {
+         CHECK(s->counts.committed_prim_loads == 0);
+         CHECK(s->counts.committed_bary_loads == 0);
+         CHECK(s->counts.committed_geo_loads == 0);
+      } else {
+         CHECK(s->counts.committed_prim_loads == 1);
+         CHECK(s->counts.committed_bary_loads == 1);
+         CHECK(s->counts.committed_geo_loads == 1);
+      }
+   }
+
+   free(s->vals);
+   free(s);
+   ralloc_free(kernel);
+   kernel = NULL;
+   destroy(handle);
+   vk_common_DestroyShaderModule(hk_device_to_handle(&dev), module, NULL);
+   mc.active = false;
+}
+
+static void
+check_multi_chit_clustering(void)
+{
+   /* 1. 19-CHIT scattered switch + arm 0 stub (4 disconnected Cluster A islands
+    * plus scattered B/C/D clusters), both with and without NO_NULL. */
+   static const enum mc_kind cp19[19] = {
+      MC_STUB,
+      MC_CLUSTER_B, MC_CLUSTER_A, MC_CLUSTER_A,
+      MC_CLUSTER_B, MC_CLUSTER_B,
+      MC_CLUSTER_A, MC_CLUSTER_A, MC_CLUSTER_A,
+      MC_CLUSTER_D, MC_CLUSTER_C,
+      MC_CLUSTER_A, MC_CLUSTER_A, MC_CLUSTER_A,
+      MC_CLUSTER_C, MC_CLUSTER_D,
+      MC_CLUSTER_A, MC_CLUSTER_A, MC_CLUSTER_A,
+   };
+   run_mc_case("cp19_no_null", cp19, ARRAY_SIZE(cp19), NO_NULL(CLOSEST_HIT),
+               1, 1, 2);
+   run_mc_case("cp19_nullable", cp19, ARRAY_SIZE(cp19), 0, 1, 1, 2);
+
+   /* 2. Fail-closed internal null gaps (handles 1, 4, 6, 8 have no CHIT). */
+   static const enum mc_kind gaps12[12] = {
+      MC_STUB, MC_NULL, MC_CLUSTER_A, MC_CLUSTER_B,
+      MC_NULL, MC_CLUSTER_A, MC_NULL, MC_CLUSTER_B,
+      MC_NULL, MC_CLUSTER_A, MC_CLUSTER_B, MC_CLUSTER_A,
+   };
+   run_mc_case("gaps12_fail_closed", gaps12, ARRAY_SIZE(gaps12), 0, 1, 1, 2);
+
+   /* 3. Stub arm in the middle of handle order: clustering isolates it to the
+    * edge so the remaining 8 rich arms share a single hoisted hit-field load. */
+   static const enum mc_kind mid9[9] = {
+      MC_CLUSTER_A, MC_CLUSTER_B, MC_CLUSTER_A, MC_CLUSTER_B,
+      MC_STUB,
+      MC_CLUSTER_A, MC_CLUSTER_B, MC_CLUSTER_A, MC_CLUSTER_B,
+   };
+   run_mc_case("mid9_stub_center", mid9, ARRAY_SIZE(mid9), 0, 1, 1, 2);
+
+   /* 4a. 4-bit LUT upper boundary: 15 active stages + 2 internal null gaps. */
+   static const enum mc_kind lut15[17] = {
+      MC_CLUSTER_A, MC_CLUSTER_B, MC_STUB, MC_NULL,
+      MC_CLUSTER_C, MC_CLUSTER_A, MC_CLUSTER_B, MC_CLUSTER_A,
+      MC_CLUSTER_D, MC_NULL, MC_CLUSTER_A, MC_CLUSTER_C,
+      MC_CLUSTER_B, MC_CLUSTER_A, MC_CLUSTER_D, MC_CLUSTER_A,
+      MC_CLUSTER_B,
+   };
+   run_mc_case("lut4bit_15stages", lut15, ARRAY_SIZE(lut15), 0, 1, 1, 2);
+
+   /* 4b. 8-bit LUT lower boundary: 16 active stages + 2 internal null gaps. */
+   static const enum mc_kind lut16[18] = {
+      MC_CLUSTER_A, MC_CLUSTER_B, MC_STUB, MC_NULL,
+      MC_CLUSTER_C, MC_CLUSTER_A, MC_CLUSTER_B, MC_CLUSTER_A,
+      MC_CLUSTER_D, MC_NULL, MC_CLUSTER_A, MC_CLUSTER_C,
+      MC_CLUSTER_B, MC_CLUSTER_A, MC_CLUSTER_D, MC_CLUSTER_A,
+      MC_CLUSTER_B, MC_CLUSTER_A,
+   };
+   run_mc_case("lut8bit_16stages", lut16, ARRAY_SIZE(lut16), 0, 1, 1, 2);
+
+   /* 4c. Span > 32 fallback to hk_rt_select_target (34 stages + 2 gaps = 36). */
+   enum mc_kind span36[36];
+   for (unsigned i = 0; i < 36; ++i) {
+      if (i == 0)
+         span36[i] = MC_STUB;
+      else if (i == 10 || i == 25)
+         span36[i] = MC_NULL;
+      else
+         span36[i] = MC_CLUSTER_A + (i % 4);
+   }
+   run_mc_case("span36_fallback", span36, ARRAY_SIZE(span36), 0, 1, 1, 2);
+
+   /* 5. 3-arm chain peel_last: stub at index 2 is peeled first so indices 0
+    * and 1 share a single hoisted primitive_id / barycentrics load. */
+   static const enum mc_kind peel3[3] = {
+      MC_CLUSTER_A, MC_CLUSTER_A, MC_STUB,
+   };
+   run_mc_case("peel3_stub_last", peel3, ARRAY_SIZE(peel3),
+               NO_NULL(CLOSEST_HIT), 1, 1, 2);
+
+   /* 6. Continuation mode (HK_NATIVE_COMMIT_ENTER_CHIT) with mixed non-leaf
+    * CHITs on single_hit: the stub non-leaf reads no hit fields while the
+    * sibling non-leaf reads geometry_index and instance state. Verify
+    * single_hit never passes an undef preloaded instance/geometry pointer into
+    * hk_rt_cont_enter()'s union other_fields load. */
+   for (unsigned no_null = 0; no_null < 2; ++no_null) {
+      static const uint32_t code[5] = {SpvMagicNumber, 0x00010400, 0, 1, 0};
+      static const enum mc_kind cont_kinds[2] = {MC_CONT_STUB, MC_CONT_FULL};
+      memset(&mc, 0, sizeof(mc));
+      mc.active = true;
+      mc.group_count = 2;
+      mc.flags = no_null ? NO_NULL(CLOSEST_HIT) : 0;
+      memcpy(mc.kinds, cont_kinds, sizeof(cont_kinds));
+
+      VkShaderModule module;
+      const VkShaderModuleCreateInfo module_info = {
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = sizeof(code), .pCode = code,
+      };
+      CHECK(vk_common_CreateShaderModule(hk_device_to_handle(&dev),
+                                         &module_info, NULL, &module) ==
+            VK_SUCCESS);
+
+      const uint32_t none = VK_SHADER_UNUSED_KHR;
+      const VkPipelineShaderStageCreateInfo stages[4] = {
+         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+          .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR, .module = module, .pName = "0"},
+         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+          .stage = VK_SHADER_STAGE_MISS_BIT_KHR, .module = module, .pName = "0"},
+         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+          .stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, .module = module, .pName = "0"},
+         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+          .stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR, .module = module, .pName = "1"},
+      };
+      const VkRayTracingShaderGroupCreateInfoKHR groups[4] = {
+         {.sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+          .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+          .generalShader = 0, .closestHitShader = none,
+          .anyHitShader = none, .intersectionShader = none},
+         {.sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+          .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+          .generalShader = 1, .closestHitShader = none,
+          .anyHitShader = none, .intersectionShader = none},
+         {.sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+          .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR,
+          .generalShader = none, .closestHitShader = 2,
+          .anyHitShader = none, .intersectionShader = none},
+         {.sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+          .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR,
+          .generalShader = none, .closestHitShader = 3,
+          .anyHitShader = none, .intersectionShader = none},
+      };
+      kernel = NULL;
+      const VkRayTracingPipelineCreateInfoKHR info = {
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR,
+         .flags = mc.flags,
+         .stageCount = ARRAY_SIZE(stages), .pStages = stages,
+         .groupCount = ARRAY_SIZE(groups), .pGroups = groups,
+         .maxPipelineRayRecursionDepth = 4,
+         .layout = vk_pipeline_layout_to_handle(layout),
+      };
+      const VkPipeline handle = create(&info);
+      CHECK(kernel);
+      nir_validate_shader(kernel, "cont mixed nonleaf kernel");
+
+      const struct hk_ray_tracing_pipeline *pipeline =
+         hk_ray_tracing_pipeline_from_handle(handle);
+      uint8_t rg_rec[64] = {0}, miss_rec[64] = {0}, hit_recs[2][64] = {0};
+      memcpy(rg_rec, &pipeline->groups[0].handle,
+             sizeof(pipeline->groups[0].handle));
+      memcpy(miss_rec, &pipeline->groups[1].handle,
+             sizeof(pipeline->groups[1].handle));
+      memcpy(hit_recs[0], &pipeline->groups[2].handle,
+             sizeof(pipeline->groups[2].handle));
+      memcpy(hit_recs[1], &pipeline->groups[3].handle,
+             sizeof(pipeline->groups[3].handle));
+
+      nir_function_impl *impl = nir_shader_get_entrypoint(kernel);
+      nir_index_ssa_defs(impl);
+      struct interp *s = calloc(1, sizeof(*s));
+      CHECK(s);
+      s->vals = calloc(impl->ssa_alloc, sizeof(*s->vals));
+      CHECK(s->vals);
+
+      for (unsigned g = 0; g < 2; ++g) {
+         const VkTraceRaysIndirectCommand2KHR single_cmd = {
+            .raygenShaderRecordAddress = (uintptr_t)rg_rec,
+            .raygenShaderRecordSize = 64,
+            .missShaderBindingTableAddress = (uintptr_t)miss_rec,
+            .missShaderBindingTableSize = 64, .missShaderBindingTableStride = 64,
+            .hitShaderBindingTableAddress = (uintptr_t)hit_recs[g],
+            .hitShaderBindingTableSize = 64, .hitShaderBindingTableStride = 64,
+            .width = 1024, .height = 4, .depth = 1,
+         };
+         const unsigned lx = g == 0 ? 0u : 2u;
+         run_mc_launch(s, impl, &single_cmd, lx);
+         const uint32_t x = 0x10203040u ^ (lx * 37u);
+         const uint32_t sub = x | 1u;
+         uint32_t expected;
+         if (g == 0) {
+            const uint32_t inner = sub ^ 0x55aau;
+            expected = inner ^ 0x55aau;
+         } else {
+            const uint32_t inner = (sub + 1u + MC_INSTANCE_ID) ^ MC_CUSTOM_INDEX;
+            expected = (inner + lx + MC_INSTANCE_ID) ^ MC_CUSTOM_INDEX;
+         }
+         if (result != expected) {
+            fprintf(stderr,
+                    "cont mixed nonleaf (no_null=%u g=%u): %08x != %08x\n",
+                    no_null, g, result, expected);
+            abort();
+         }
+      }
+
+      free(s->vals);
+      free(s);
+      ralloc_free(kernel);
+      kernel = NULL;
+      destroy(handle);
+      vk_common_DestroyShaderModule(hk_device_to_handle(&dev), module, NULL);
+      mc.active = false;
+   }
+}
+
 static void VKAPI_CALL
 get_properties(VkPhysicalDevice physical, VkPhysicalDeviceProperties *props)
 {
@@ -1825,6 +2605,8 @@ main(void)
    memset(test_instance_record, 0, sizeof(test_instance_record));
    memcpy((uint8_t *)test_instance_record + 16, test_wto_words,
           sizeof(test_wto_words));
+   test_instance_record[24] = MC_CUSTOM_INDEX;
+   test_instance_record[25] = MC_INSTANCE_ID;
    const uint64_t otw_rel = 128;
    memcpy((uint8_t *)test_instance_record + 104, &otw_rel, sizeof(otw_rel));
    memcpy((uint8_t *)test_instance_record + 128, test_otw_words,
@@ -1845,6 +2627,7 @@ main(void)
       check_libraries(4);
       check_random(gen1 ? 100 : 400);
       destroy_callers();
+      check_multi_chit_clustering();
    }
 
    puts("PASS: specialized kernels compute the same with less work");
