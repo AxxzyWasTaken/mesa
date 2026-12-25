@@ -23,8 +23,6 @@
  * not get that deep.
  */
 
-#undef NDEBUG
-#include <assert.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -41,6 +39,12 @@
 #include "bvh/hk_build_interface.h"
 #include "util/macros.h"
 #include "util/u_math.h"
+
+/* Keep this test's assert()s in NDEBUG builds. The headers above must see the
+ * build's NDEBUG: NIR_PASS() would otherwise call validation functions that a
+ * release libnir does not have. */
+#undef NDEBUG
+#include <assert.h>
 
 #define VK_OK(expr) do { \
    VkResult status = (expr); \
