@@ -2052,15 +2052,19 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
 
       nir_pop_if(&b, sg0_if);
 
+      nir_def *phi_defs[MAX_REDUCE_ARRAYS][4] = {{NULL}};
+      for (unsigned k = 0; k < m->num_arrays; k++) {
+         struct red_array *a = &m->arrays[k];
+         for (unsigned c = 0; c < a->num_components; c++)
+            phi_defs[k][c] = nir_if_phi(&b, reduced_comps[k][c], u32);
+      }
+
       nir_def *exported_vals[MAX_REDUCE_ARRAYS] = {NULL};
       for (unsigned k = 0; k < m->num_arrays; k++) {
          struct red_array *a = &m->arrays[k];
-         nir_def *phi_defs[4] = {NULL};
-         for (unsigned c = 0; c < a->num_components; c++)
-            phi_defs[c] = nir_if_phi(&b, reduced_comps[k][c], u32);
          exported_vals[k] = a->num_components == 1
-                               ? phi_defs[0]
-                               : nir_vec(&b, phi_defs, a->num_components);
+                               ? phi_defs[k][0]
+                               : nir_vec(&b, phi_defs[k], a->num_components);
       }
 
       if (any_slot0_store) {
@@ -2260,23 +2264,27 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
       nir_block *merge_blk = nir_cf_node_as_block(nir_cf_node_next(&m->prod_if->cf_node));
 
       nir_builder b_else = nir_builder_at(nir_after_block(else_blk));
-      nir_builder b_merge = nir_builder_at(nir_after_phis(merge_blk));
 
+      nir_def *phi_defs[MAX_REDUCE_ARRAYS][4] = {{NULL}};
       for (unsigned k = 0; k < m->num_arrays; k++) {
          struct red_array *a = &m->arrays[k];
-         nir_def *phi_defs[4] = {NULL};
          for (unsigned c = 0; c < a->num_components; c++) {
             nir_phi_instr *phi = nir_phi_instr_create(shader);
             nir_def_init(&phi->instr, &phi->def, 1, 32);
             nir_phi_instr_add_src(phi, then_blk, reduced_comps[k][c]);
             nir_phi_instr_add_src(phi, else_blk, nir_undef(&b_else, 1, 32));
             nir_instr_insert(nir_before_block(merge_blk), &phi->instr);
-            phi_defs[c] = &phi->def;
+            phi_defs[k][c] = &phi->def;
          }
+      }
+
+      nir_builder b_merge = nir_builder_at(nir_after_phis(merge_blk));
+      for (unsigned k = 0; k < m->num_arrays; k++) {
+         struct red_array *a = &m->arrays[k];
          if (a->num_components == 1)
-            exported_vals[k] = phi_defs[0];
+            exported_vals[k] = phi_defs[k][0];
          else
-            exported_vals[k] = nir_vec(&b_merge, phi_defs, a->num_components);
+            exported_vals[k] = nir_vec(&b_merge, phi_defs[k], a->num_components);
       }
    } else {
       for (unsigned k = 0; k < m->num_arrays; k++)
