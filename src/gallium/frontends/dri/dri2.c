@@ -1056,14 +1056,14 @@ dri_create_image(struct dri_screen *screen,
    enum pipe_format pipe_format;
    unsigned tex_usage = 0;
    unsigned count = _count;
-   bool lowered_yuv = false;
 
-   if (!map) {
+   if (!map)
       map = dri2_get_planar_yuv_mapping_by_pipe_format(format);
-      lowered_yuv = map != NULL;
-   }
    if (!map)
       return NULL;
+
+   const bool lowered_yuv =
+      map->nplanes > 1 && util_format_is_yuv(map->pipe_format);
 
    if (modifiers && count > 0) {
       bool has_valid_modifier = false;
