@@ -1906,31 +1906,116 @@ test_post_desc_vectorized_clamp0(enum clamp0_address address)
    }
    nir_opt_constant_folding(b.shader);
 
-   unsigned biases = 0, samplers = 0;
+   unsigned g17p_vec2 = 0, narrow16 = 0;
    nir_foreach_function_impl(impl, b.shader) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
-            if (load->intrinsic != nir_intrinsic_load_global_constant ||
-                load->def.num_components != 1)
+            if (load->intrinsic != nir_intrinsic_load_global_constant)
                continue;
-            CHECK(nir_src_is_const(load->src[0]));
-            const uint64_t at = nir_src_as_uint(load->src[0]) - sw;
-            if (load->def.bit_size == 32) {
-               CHECK(at == offsetof(struct hk_sampled_image_descriptor_sw,
-                                    g17p.lod_bias));
-               biases++;
-            } else {
-               CHECK(at == offsetof(struct hk_sampled_image_descriptor_sw,
-                                    g17p.unbiased_clamp_0_sampler_index));
-               samplers++;
+            if (load->def.bit_size == 16 && load->def.num_components == 1) {
+               narrow16++;
+               continue;
+            }
+            if (load->def.bit_size == 32 && load->def.num_components == 2) {
+               CHECK(nir_src_is_const(load->src[0]));
+               CHECK(nir_src_as_uint(load->src[0]) == sw);
+               CHECK(nir_intrinsic_align_mul(load) >= 8);
+               g17p_vec2++;
             }
          }
       }
    }
-   CHECK(biases == 1 && samplers == 1);
+   CHECK(g17p_vec2 == 1 && narrow16 == 0);
+   ralloc_free(b.shader);
+}
+
+static void
+test_post_desc_multi_sample_cache(unsigned desc_gen, bool gen10_alt_border)
+{
+   static const nir_shader_compiler_options opts = {0};
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &opts, "g17p_lod_bias_multi_sample_cache");
+
+   nir_def *idx16 = nir_imm_intN_t(&b, 1, 16);
+   if (gen10_alt_border) {
+      idx16 = nir_hk_border_sampler_agx(&b, idx16,
+                                        nir_imm_intN_t(&b, HK_BORDER_CLAMP_1_ALT_BIT, 16),
+                                        nir_imm_intN_t(&b, 2, 16));
+   }
+   nir_def *samp =
+      nir_bindless_sampler_agx(&b, nir_imm_int(&b, 32), idx16, .desc_set = 0);
+   nir_def *tex_h =
+      nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+
+   const struct {
+      nir_texop op;
+      unsigned flags;
+   } specs[4] = {
+      {nir_texop_txl, gen10_alt_border ? HK_TEXTURE_FLAG_CLAMP_TO_1_ALT : 0},
+      {nir_texop_txb, gen10_alt_border ? HK_TEXTURE_FLAG_CLAMP_TO_1_ALT
+                                       : AGX_TEXTURE_FLAG_CLAMP_TO_0},
+      {nir_texop_txl, HK_TEXTURE_FLAG_CLAMP_TO_1_ALT},
+      {nir_texop_txb, HK_TEXTURE_FLAG_CLAMP_TO_1_ALT},
+   };
+
+   nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+   for (unsigned i = 0; i < ARRAY_SIZE(specs); ++i) {
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = specs[i].op;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->backend_flags = specs[i].flags;
+      tex->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.25f, 0.5f));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp);
+      tex->src[3] = nir_tex_src_for_ssa(
+         specs[i].op == nir_texop_txl ? nir_tex_src_lod : nir_tex_src_bias,
+         nir_imm_float(&b, (float)i));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      acc = nir_fadd(&b, acc, &tex->def);
+   }
+   nir_store_output(&b, acc, nir_imm_int(&b, 0),
+                    .io_semantics.location = FRAG_RESULT_DATA0);
+
+   nir_validate_shader(b.shader, "before multi-sample cache");
+   CHECK(hk_nir_lower_g17p_sampler_bias_post_desc(b.shader, desc_gen,
+                                                  gen10_alt_border));
+   nir_validate_shader(b.shader, "after multi-sample cache");
+
+   unsigned vec2_32 = 0, scalar_32 = 0, narrow16 = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+            if (load->intrinsic != nir_intrinsic_load_global_constant)
+               continue;
+            if (load->def.bit_size == 16) {
+               narrow16++;
+            } else if (load->def.bit_size == 32 &&
+                       load->def.num_components == 2) {
+               CHECK(nir_intrinsic_align_mul(load) >= 8);
+               vec2_32++;
+            } else if (load->def.bit_size == 32 &&
+                       load->def.num_components == 1) {
+               CHECK(nir_intrinsic_align_mul(load) >= 4);
+               scalar_32++;
+            }
+         }
+      }
+   }
+   /* 1 cached 2x32 load for (unbiased, unbiased_clamp0, lod_bias) shared by
+    * all 4 samples, plus 1 cached 1x32 aligned load for unbiased_alt shared by
+    * the two CLAMP_TO_1_ALT samples, and zero narrow 16-bit loads. */
+   CHECK(vec2_32 == 1 && scalar_32 == 1 && narrow16 == 0);
+   CHECK(count_global_const_loads(b.shader) == 2);
    ralloc_free(b.shader);
 }
 
@@ -2426,11 +2511,14 @@ main(void)
    test_post_desc_vectorized_clamp0(CLAMP0_CONSTANT_OFFSET);
    test_post_desc_vectorized_clamp0(CLAMP0_IN_SET);
    test_post_desc_vectorized_clamp0(CLAMP0_IN_ARRAY);
+   test_post_desc_multi_sample_cache(9, false);
+   test_post_desc_multi_sample_cache(10, false);
+   test_post_desc_multi_sample_cache(10, true);
    test_gen4_fold_known_bias_nir();
 
-   /* Verify post-desc AGX3 hw-bias bcsel emits exactly 2 global loads (bias +
-    * unbiased sampler index) without speculative untaken-arm loads and clears
-    * private COMBINED_BIAS / CLAMP_TO_1_ALT flags cleanly. */
+   /* Verify post-desc AGX3 hw-bias bcsel emits a single vectorized 2x32 global
+    * load (unbiased sampler indices + bias) without speculative untaken-arm
+    * loads and clears private COMBINED_BIAS / CLAMP_TO_1_ALT flags cleanly. */
    {
       static const nir_shader_compiler_options opts = {0};
       nir_builder b = nir_builder_init_simple_shader(
@@ -2461,7 +2549,7 @@ main(void)
       nir_validate_shader(b.shader, "before g17p bcsel");
       CHECK(hk_nir_lower_g17p_sampler_bias_post_desc(b.shader, 9, false));
       nir_validate_shader(b.shader, "after g17p bcsel");
-      CHECK(count_global_const_loads(b.shader) == 2);
+      CHECK(count_global_const_loads(b.shader) == 1);
       CHECK((tex->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS) != 0);
       CHECK(hk_nir_clear_combined_bias_flags(b.shader));
       CHECK((tex->backend_flags &

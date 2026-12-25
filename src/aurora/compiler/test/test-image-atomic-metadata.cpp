@@ -619,6 +619,22 @@ TEST(EarlyTextureLowering, Widens16BitCoordsInAgx3EarlyPasses)
       EXPECT_TRUE(agx_nir_lower_agx3d_min_lod(b.shader));
       nir_validate_shader(b.shader, "agx3d_min_lod_fp16");
       EXPECT_EQ(tex->op, nir_texop_txl);
+
+      /* Implicit LOD uses 0.5 * log2(max(dx^2, dy^2)) with zero fsqrt ops. */
+      unsigned fsqrt_count = 0, flog2_count = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_op op = nir_instr_as_alu(instr)->op;
+               fsqrt_count += op == nir_op_fsqrt;
+               flog2_count += op == nir_op_flog2;
+            }
+         }
+      }
+      EXPECT_EQ(fsqrt_count, 0u);
+      EXPECT_EQ(flog2_count, 1u);
       ralloc_free(b.shader);
    }
 

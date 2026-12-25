@@ -42,7 +42,6 @@
 #include "hk_rt_dedup.h"
 #include "hk_rt_inlining.h"
 #include "hk_rt_payload.h"
-#include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "aurora/lib/agx_bo.h"
 
 #include "hk_buffer.h"
@@ -483,9 +482,8 @@ struct hk_rt_compiler {
    struct hk_ray_tracing_pipeline *pipeline;
    VkPipelineCreateFlags2KHR flags;
    bool position_fetch;
-   bool invocation_reorder;
+   bool uses_tri_pos;
    bool native_agx;
-   bool m5_rt;
    bool callable_dispatch;
    bool has_hit_object_frame;
    bool global_stack;
@@ -593,19 +591,17 @@ hk_ray_tracing_state_init(nir_shader *nir, struct hk_rt_compiler *compiler)
    VAR(terminate, glsl_bool_type(), "terminate");
    VAR(opaque, glsl_bool_type(), "opaque");
 
-   if (compiler->m5_rt) {
-      if (compiler->position_fetch || compiler->invocation_reorder) {
+   if (compiler->native_agx) {
+      if (compiler->uses_tri_pos) {
          const struct glsl_type *vec3 = glsl_vector_type(GLSL_TYPE_FLOAT, 3);
          VAR(tri_pos[0], vec3, "tri_pos0");
          VAR(tri_pos[1], vec3, "tri_pos1");
          VAR(tri_pos[2], vec3, "tri_pos2");
       }
-   } else if (compiler->position_fetch) {
-      VAR(primitive_addr, glsl_uint64_t_type(), "primitive_addr");
-   }
-   if (compiler->native_agx) {
       VAR(instance_id, glsl_uint_type(), "instance_id");
       VAR(instance_custom_index, glsl_uint_type(), "instance_custom_index");
+   } else if (compiler->position_fetch) {
+      VAR(primitive_addr, glsl_uint64_t_type(), "primitive_addr");
    }
 
    VAR(single_hit, glsl_bool_type(), "rt.single_hit");
@@ -682,6 +678,34 @@ hk_rt_stage_hit_fields(const struct hk_rt_stage_nir *stage)
    return stage->used_hit_fields_valid
              ? stage->used_hit_fields
              : hk_rt_stage_scan_hit_fields(stage->nir, false);
+}
+
+static bool
+hk_rt_pipeline_uses_tri_pos(const struct hk_ray_tracing_pipeline *pipeline)
+{
+   for (uint32_t i = 0; i < pipeline->stage_count; ++i) {
+      const struct hk_rt_stage_nir *stage = pipeline->stages[i];
+      if (!stage)
+         continue;
+      if (hk_rt_stage_hit_fields(stage) & HK_RT_HIT_FIELD_TRI_POS)
+         return true;
+      if (!stage->nir)
+         continue;
+      nir_foreach_function_impl(impl, stage->nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_hit_object_load &&
+                   nir_intrinsic_hit_object_value(intr) ==
+                      nir_hit_object_value_triangle_vertex_positions)
+                  return true;
+            }
+         }
+      }
+   }
+   return false;
 }
 
 static struct hk_sbt_entry
@@ -2511,20 +2535,17 @@ hk_rt_native_load_hit_fields(nir_builder *b, struct hk_rt_compiler *compiler,
                              uint32_t preloaded_fields)
 {
    struct hk_rt_shader_state *state = &compiler->state;
-   const bool need_gen1_pos_addr =
-      state->primitive_addr && (used_fields & HK_RT_HIT_FIELD_TRI_POS);
 
    nir_def *instance =
       (preloaded_fields & HK_RT_HIT_FIELD_INSTANCE_ADDR)
          ? nir_load_var(b, state->instance_addr)
          : preloaded_instance;
-   if ((used_fields & HK_RT_HIT_FIELD_INSTANCE_ADDR) || need_gen1_pos_addr) {
+   if (used_fields & HK_RT_HIT_FIELD_INSTANCE_ADDR) {
       if (!instance) {
          instance = nir_rq_load(b, 1, 64, q, .committed = committed,
             .ray_query_value = nir_ray_query_value_intersection_instance_address);
       }
-      if ((used_fields & HK_RT_HIT_FIELD_INSTANCE_ADDR) ||
-          !(preloaded_fields & HK_RT_HIT_FIELD_INSTANCE_ADDR))
+      if (!(preloaded_fields & HK_RT_HIT_FIELD_INSTANCE_ADDR))
          nir_store_var(b, state->instance_addr, instance, 1);
    }
    if (used_fields & (HK_RT_HIT_FIELD_INSTANCE_ID |
@@ -2570,13 +2591,12 @@ hk_rt_native_load_hit_fields(nir_builder *b, struct hk_rt_compiler *compiler,
       (preloaded_fields & HK_RT_HIT_FIELD_PRIMITIVE_ID)
          ? nir_load_var(b, state->primitive_id)
          : NULL;
-   if ((used_fields & HK_RT_HIT_FIELD_PRIMITIVE_ID) || need_gen1_pos_addr) {
+   if (used_fields & HK_RT_HIT_FIELD_PRIMITIVE_ID) {
       if (!primitive) {
          primitive = nir_rq_load(b, 1, 32, q, .committed = committed,
             .ray_query_value = nir_ray_query_value_intersection_primitive_index);
       }
-      if ((used_fields & HK_RT_HIT_FIELD_PRIMITIVE_ID) ||
-          !(preloaded_fields & HK_RT_HIT_FIELD_PRIMITIVE_ID))
+      if (!(preloaded_fields & HK_RT_HIT_FIELD_PRIMITIVE_ID))
          nir_store_var(b, state->primitive_id, primitive, 1);
    }
    nir_def *geometry =
@@ -2584,18 +2604,13 @@ hk_rt_native_load_hit_fields(nir_builder *b, struct hk_rt_compiler *compiler,
       : (preloaded_fields & HK_RT_HIT_FIELD_GEOMETRY_INDEX)
            ? nir_load_var(b, state->geometry_id_and_flags)
            : NULL;
-   if ((used_fields & HK_RT_HIT_FIELD_GEOMETRY_INDEX) || need_gen1_pos_addr) {
+   if (used_fields & HK_RT_HIT_FIELD_GEOMETRY_INDEX) {
       if (!geometry) {
          geometry = nir_rq_load(b, 1, 32, q, .committed = committed,
             .ray_query_value = nir_ray_query_value_intersection_geometry_index);
       }
-      if ((used_fields & HK_RT_HIT_FIELD_GEOMETRY_INDEX) ||
-          !(preloaded_fields & HK_RT_HIT_FIELD_GEOMETRY_INDEX))
+      if (!(preloaded_fields & HK_RT_HIT_FIELD_GEOMETRY_INDEX))
          nir_store_var(b, state->geometry_id_and_flags, geometry, 1);
-   }
-   if (need_gen1_pos_addr) {
-      nir_store_var(b, state->primitive_addr,
-         agx_nir_gen1_vertex_position_address(b, instance, geometry, primitive), 1);
    }
    if (used_fields & HK_RT_HIT_FIELD_TMAX) {
       nir_def *distance = nir_rq_load(b, 1, 32, q, .committed = committed,
@@ -2956,8 +2971,12 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
                .type = type, .has_isec = has_isec,
             });
       } else {
+         /* hk_hit_object_trace() loads HK_HOBJ_TRI_POS_* straight from the
+          * query inside if (hit && type == 1), so skip populating state->tri_pos
+          * here. */
          hk_rt_native_load_hit_state(b, compiler, q, true, !has_isec,
-                                     HK_RT_HIT_FIELD_ALL);
+                                     HK_RT_HIT_FIELD_ALL &
+                                        ~HK_RT_HIT_FIELD_TRI_POS);
          if (has_isec) {
             nir_push_if(b, nir_ieq_imm(b, type, 2));
             nir_store_var(b, state->hit_kind,
@@ -3323,7 +3342,7 @@ enum hk_hit_object_field {
    HK_HOBJ_TRI_POS_0 = HK_HOBJ_FIELDS,
    HK_HOBJ_TRI_POS_1,
    HK_HOBJ_TRI_POS_2,
-   HK_HOBJ_M5_FIELDS,
+   HK_HOBJ_NATIVE_FIELDS,
 };
 
 #define HK_HOBJ_EMPTY 0
@@ -3332,9 +3351,9 @@ enum hk_hit_object_field {
 #define HK_HOBJ_ATTRIBUTE_WORDS (HK_RAY_HIT_ATTRIBS_SIZE / 4)
 
 static const struct glsl_type *
-hk_hit_object_type(bool m5_rt)
+hk_hit_object_type(bool native_agx)
 {
-   const struct glsl_struct_field fields[HK_HOBJ_M5_FIELDS] = {
+   const struct glsl_struct_field fields[HK_HOBJ_NATIVE_FIELDS] = {
       [HK_HOBJ_KIND] = {.type = glsl_uint_type(), .name = "kind"},
       [HK_HOBJ_FLAGS] = {.type = glsl_uint_type(), .name = "flags"},
       [HK_HOBJ_CULL_MASK] = {.type = glsl_uint_type(), .name = "cull_mask"},
@@ -3357,16 +3376,18 @@ hk_hit_object_type(bool m5_rt)
       [HK_HOBJ_TRI_POS_1] = {.type = glsl_vector_type(GLSL_TYPE_FLOAT, 3), .name = "tri_pos1"},
       [HK_HOBJ_TRI_POS_2] = {.type = glsl_vector_type(GLSL_TYPE_FLOAT, 3), .name = "tri_pos2"},
    };
-   return glsl_struct_type(fields, m5_rt ? HK_HOBJ_M5_FIELDS : HK_HOBJ_FIELDS,
-                           m5_rt ? "hk_hit_object_m5" : "hk_hit_object", false);
+   return glsl_struct_type(fields,
+                           native_agx ? HK_HOBJ_NATIVE_FIELDS : HK_HOBJ_FIELDS,
+                           native_agx ? "hk_hit_object_native" : "hk_hit_object",
+                           false);
 }
 
 static void
-hk_retype_hit_objects(nir_shader *nir, bool m5_rt)
+hk_retype_hit_objects(nir_shader *nir, bool native_agx)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    bool any = false;
-   const struct glsl_type *hobj_type = hk_hit_object_type(m5_rt);
+   const struct glsl_type *hobj_type = hk_hit_object_type(native_agx);
    nir_foreach_variable_in_shader(var, nir) {
       if (var->data.hit_object) {
          var->type = glsl_type_wrap_in_arrays(hobj_type, var->type);
@@ -3438,7 +3459,7 @@ hk_hobj_clear(nir_builder *b, const struct hk_rt_compiler *compiler,
    hk_hobj_store(b, hobj, HK_HOBJ_HIT_KIND, nir_imm_int(b, 0));
    hk_hobj_store(b, hobj, HK_HOBJ_BVH_BASE, nir_imm_int64(b, 0));
    hk_hobj_store(b, hobj, HK_HOBJ_PRIMITIVE_ADDR, nir_imm_int64(b, 0));
-   if (compiler->m5_rt) {
+   if (compiler->native_agx) {
       for (unsigned col = 0; col < 3; ++col)
          hk_hobj_store(b, hobj, HK_HOBJ_TRI_POS_0 + col, nir_imm_zero(b, 3, 32));
    }
@@ -3590,7 +3611,7 @@ hk_hit_object_trace(nir_builder *b, struct hk_rt_compiler *compiler,
       for (unsigned i = 0; i < 2; ++i)
          nir_store_deref(b, hk_hobj_attribute(b, hobj, i),
                          nir_channel(b, bary, i), 0x1);
-      if (compiler->m5_rt) {
+      if (compiler->uses_tri_pos) {
          for (unsigned col = 0; col < 3; ++col) {
             nir_def *pos = nir_rq_load(b, 3, 32, q, .committed = true,
                .ray_query_value = nir_ray_query_value_intersection_triangle_vertex_positions,
@@ -3718,9 +3739,6 @@ hk_hit_object_record_from_query(nir_builder *b, struct hk_rt_compiler *compiler,
       hk_hobj_store(b, hobj, HK_HOBJ_INSTANCE_ADDR, instance);
       hk_hobj_store(b, hobj, HK_HOBJ_PRIMITIVE_ID, primitive);
       hk_hobj_store(b, hobj, HK_HOBJ_GEOMETRY_ID_AND_FLAGS, geometry);
-      if (compiler->native_agx && !compiler->m5_rt)
-         hk_hobj_store(b, hobj, HK_HOBJ_PRIMITIVE_ADDR,
-            agx_nir_gen1_vertex_position_address(b, instance, geometry, primitive));
       /* The application's hit kind and attributes describe a generated hit.
        * A triangle already has its own. */
       nir_push_if(b, nir_ieq_imm(b, type, 1));
@@ -3734,7 +3752,7 @@ hk_hit_object_record_from_query(nir_builder *b, struct hk_rt_compiler *compiler,
          for (unsigned i = 0; i < 2; ++i)
             nir_store_deref(b, hk_hobj_attribute(b, hobj, i),
                             nir_channel(b, bary, i), 0x1);
-         if (compiler->m5_rt) {
+         if (compiler->native_agx && compiler->uses_tri_pos) {
             for (unsigned col = 0; col < 3; ++col) {
                nir_def *pos = nir_rq_load(b, 3, 32, q, .committed = true,
                   .ray_query_value = nir_ray_query_value_intersection_triangle_vertex_positions,
@@ -3850,7 +3868,7 @@ hk_hit_object_load(nir_builder *b, struct hk_rt_compiler *compiler,
    case nir_hit_object_value_shader_record_buffer_handle:
       return nir_unpack_64_2x32(b, hk_hit_object_record_ptr(b, hobj));
    case nir_hit_object_value_triangle_vertex_positions:
-      if (compiler->m5_rt)
+      if (compiler->native_agx)
          return hk_hobj_load(b, hobj, HK_HOBJ_TRI_POS_0 + column);
       return hk_load_vertex_position(b, hk_hobj_load(b, hobj, HK_HOBJ_PRIMITIVE_ADDR),
                                      column);
@@ -3881,10 +3899,10 @@ hk_hit_object_load(nir_builder *b, struct hk_rt_compiler *compiler,
  * the caller.  Builtins a stage reads are hoisted to its entry so a resumed
  * part takes them from its spills, not from state a callee overwrote, and the
  * record need not hold them.  The instance loads they imply are valid in any
- * closest-hit; on non-M5 targets vertex positions are not (an AABB hit has
- * none), so the record carries their address, whereas on M5 they read the
- * pre-fetched tri_pos locals without dereferencing memory and can be hoisted
- * safely.
+ * closest-hit; on software-BVH targets vertex positions are not (an AABB hit
+ * has none), so the record carries their address, whereas on native AGX RT
+ * targets (Gen1 and M5) they read the pre-fetched tri_pos locals without
+ * dereferencing memory and can be hoisted safely.
  */
 #define HK_RT_CONT_PC_DONE       0 /* what hk_rt_entry_pc() returns for no entry */
 #define HK_RT_CONT_PC_TRAVERSE   1
@@ -3901,10 +3919,10 @@ hk_hit_object_load(nir_builder *b, struct hk_rt_compiler *compiler,
 static bool
 hk_rt_cont_hoist_builtin(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   const bool m5_rt = *(const bool *)data;
+   const bool native_agx = *(const bool *)data;
    switch (intr->intrinsic) {
    case nir_intrinsic_load_ray_triangle_vertex_positions:
-      if (!m5_rt)
+      if (!native_agx)
          return false;
       nir_instr_move(nir_before_impl(b->impl), &intr->instr);
       return true;
@@ -4095,7 +4113,7 @@ hk_rt_cont_split(struct hk_rt_compiler *compiler, void *mem_ctx,
       if (hk_rt_payload_remove_dead_stores(entry, payloads))
          NIR_PASS(_, entry, nir_opt_dce);
       NIR_PASS(_, entry, nir_shader_intrinsics_pass, hk_rt_cont_hoist_builtin,
-               nir_metadata_control_flow, &compiler->m5_rt);
+               nir_metadata_control_flow, &compiler->native_agx);
       nir_foreach_function_temp_variable(var, nir_shader_get_entrypoint(entry)) {
          if (var->data.ray_query || var->data.hit_object)
             var->name = ralloc_asprintf(entry, "hk.cont.object%u", object++);
@@ -4762,7 +4780,7 @@ hk_rt_share_trace_sites(struct hk_rt_compiler *compiler, void *mem_ctx,
 
    nir_shader *entry = nir_shader_clone(ctx, raygen);
    NIR_PASS(_, entry, nir_shader_intrinsics_pass, hk_rt_cont_hoist_builtin,
-            nir_metadata_control_flow, &compiler->m5_rt);
+            nir_metadata_control_flow, &compiler->native_agx);
    unsigned object = 0;
    nir_foreach_function_temp_variable(var, nir_shader_get_entrypoint(entry)) {
       if (var->data.ray_query || var->data.hit_object)
@@ -5864,7 +5882,7 @@ hk_compile_ray_tracing_stages(
                nir_address_format_64bit_global);
 
       hk_park_ray_query_vars(nir, false);
-      hk_retype_hit_objects(nir, dev->m5_native_as);
+      hk_retype_hit_objects(nir, dev->m5_native_as || dev->gen1_native_rq);
 
       NIR_PASS(_, nir, nir_shader_intrinsics_pass,
                hk_move_ray_tracing_intrinsic, nir_metadata_control_flow, NULL);
@@ -6460,9 +6478,8 @@ hk_compile_rt_kernel_as(
       .pipeline = pipeline,
       .flags = vk_rt_pipeline_create_flags(create_info),
       .position_fetch = dev->vk.enabled_features.rayTracingPositionFetch,
-      .invocation_reorder = dev->vk.enabled_features.rayTracingInvocationReorder,
+      .uses_tri_pos = hk_rt_pipeline_uses_tri_pos(pipeline),
       .native_agx = dev->m5_native_as || dev->gen1_native_rq,
-      .m5_rt = dev->m5_native_as,
       .callable_dispatch = hk_callable_dispatch_needed(pipeline),
       .has_chit = hk_rt_pipeline_runs(pipeline, HK_RT_GROUP_RECURSIVE,
                                       MESA_SHADER_CLOSEST_HIT),

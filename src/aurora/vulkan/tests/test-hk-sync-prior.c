@@ -6203,9 +6203,9 @@ test_vertex_half_chains(void)
    }
 
    /* The vertex half waits for the latest render in the chain that wrote
-    * memory, not for renders after it. One that wrote memory after the chain
-    * ends hides which render that is: the wait then stops where the chain
-    * does. */
+    * memory, not for renders after it. Without exact priors, one that wrote
+    * memory after the chain ends hides which render that is: the wait then
+    * stops where the chain does. */
    for (unsigned i = 0; i < 8; ++i) {
       const bool unrelated = i & 1, exact = i & 2, separate = exact && (i & 4);
       struct hk_queue *q = new_queue(exact);
@@ -6226,7 +6226,7 @@ test_vertex_half_chains(void)
       T("the fragment half waits as far as the chain goes",
         vdm_wait(later, false) == 2);
       T("the vertex half waits for the last memory write in the chain",
-        vdm_wait(later, true) == (unrelated ? 2 : 1));
+        vdm_wait(later, true) == (unrelated && !exact ? 2 : 1));
    }
 
    /* The chain may go through a copy before it gets to the compute stage. */
@@ -16459,6 +16459,918 @@ test_g18g_native_barrier_narrowing(void)
      r2->sync.dep[HK_SYNC_VDM].cut == r1);
 }
 
+/* How a program is divided: into one command buffer, into several of one
+ * submission, or into several with a submission each. */
+enum split_mode { SPLIT_NONE, SPLIT_CMDS, SPLIT_SUBMITS, SPLIT_MODES };
+static const char *const split_name[SPLIT_MODES] = {
+   "one command buffer", "one submission", "separate submissions"};
+
+#define SPLIT_IMAGES 12
+
+/* Images with a bloom bit each. */
+static void
+split_images(struct hk_image img[SPLIT_IMAGES])
+{
+   uint64_t addr = 0x50000000ULL, seen = 0;
+   memset(img, 0, SPLIT_IMAGES * sizeof(img[0]));
+   for (unsigned i = 0; i < SPLIT_IMAGES; ++i) {
+      img[i].vk.base.type = VK_OBJECT_TYPE_IMAGE;
+      img[i].plane_count = 1;
+      do {
+         addr += 0x10000;
+      } while (hk_sync_image_bloom(addr) & seen);
+      img[i].planes[0].addr = addr;
+      seen |= hk_sync_image_bloom(addr);
+   }
+}
+
+static struct hk_device *
+split_device(enum agx_chip chip)
+{
+   struct hk_device *dev = test_alloc(sizeof(*dev));
+   dev->dev.chip = chip;
+   dev->dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+   dev->load_hazard_frag = true;
+   return dev;
+}
+
+static struct hk_cmd_buffer *
+split_cmd(struct hk_device *dev)
+{
+   struct hk_cmd_buffer *cmd = test_alloc(sizeof(*cmd));
+   cmd->vk.base.device = &dev->vk;
+   list_inithead(&cmd->control_streams);
+   util_dynarray_init(&cmd->sync_pass_records, cmd);
+   return cmd;
+}
+
+/* What vkEndCommandBuffer() leaves for later command buffers. */
+static void
+split_end(struct hk_cmd_buffer *cmd)
+{
+   hk_sync_fold_att_barrier(cmd);
+   hk_sync_fold_barrier_skip(cmd);
+   hk_sync_fold_cdm_ro_img_barriers(cmd);
+}
+
+/* The programs below are many: each has its fixtures in a context of its own,
+ * freed with it. */
+static void *
+split_begin(void)
+{
+   void *outer = test_context;
+   test_context = ralloc_context(outer);
+   return outer;
+}
+
+static void
+split_finish(void *outer)
+{
+   ralloc_free(test_context);
+   test_context = outer;
+}
+
+static struct hk_queue *
+split_queue(void)
+{
+   struct hk_queue *q = new_queue(true);
+   q->sync.precise_tile_evictions = true;
+   q->sync.load_hazard_frag = true;
+   return q;
+}
+
+/* Submit count command buffers. base[i] is how many commands each subqueue had
+ * before the submission of command buffer i. */
+static bool
+split_submit(struct hk_queue *q, struct hk_cmd_buffer **cmds, unsigned count,
+             enum split_mode mode, uint64_t (*base)[HK_SYNC_NUM_SQ])
+{
+   const unsigned step = mode == SPLIT_SUBMITS ? 1 : count;
+   for (unsigned i = 0; i < count; ++i)
+      split_end(cmds[i]);
+   for (unsigned i = 0; i < count; i += step) {
+      for (unsigned c = i; c < i + step; ++c) {
+         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+            base[c][sq] = q->sync.submitted[sq];
+      }
+      q->drm.timeline_value++;
+      if (!hk_sync_resolve_submit(q, &cmds[i], step, false, false, 0, NULL))
+         return false;
+   }
+   return true;
+}
+
+/* The ordinal of the last command on subqueue sq a half of cs waits for. */
+static uint64_t
+split_wait(const struct hk_cs *cs, bool vertex, unsigned sq,
+           const uint64_t base[HK_SYNC_NUM_SQ])
+{
+   const struct hk_sync_resolved *r = &cs->sync.resolved;
+   const uint16_t barrier = vertex ? r->barrier_ta[sq] : r->barrier[sq];
+   if (barrier != DRM_ASAHI_BARRIER_NONE)
+      return base[sq] + barrier;
+   return vertex ? r->prior_ta[sq] : r->prior[sq];
+}
+
+/* A barrier on an image between accesses its stages make, without a layout
+ * transition. */
+static void
+split_image_barrier(struct hk_cmd_buffer *cmd, const struct hk_image *img,
+                    VkPipelineStageFlags2 src, VkPipelineStageFlags2 dst)
+{
+   const VkPipelineStageFlags2 color =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   const VkPipelineStageFlags2 copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+   const VkPipelineStageFlags2 shaders =
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkImageMemoryBarrier2 bar = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = src,
+      .srcAccessMask = src == color  ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                       : src == copy ? VK_ACCESS_2_TRANSFER_WRITE_BIT
+                       : !(src & ~shaders)
+                          ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+                          : VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = dst,
+      .dstAccessMask = dst == color  ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                       : dst == copy ? VK_ACCESS_2_TRANSFER_READ_BIT
+                       : !(dst & ~shaders)
+                          ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+                          : VK_ACCESS_2_MEMORY_READ_BIT |
+                               VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .image = hk_image_to_handle((struct hk_image *)img),
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &bar,
+   };
+   hk_sync_pipeline_barrier_info(cmd, &dep, true);
+}
+
+/* What the vertex shader of a render does. */
+enum split_vs { VS_PLAIN, VS_READS, VS_READS_ANY, VS_WRITES, VS_KINDS };
+
+/* A render to att. Its vertex shader may read the image read, its fragment
+ * shader may write memory. */
+static struct hk_cs *
+split_render(struct hk_cmd_buffer *cmd, const struct hk_image *att,
+             enum split_vs vs, const struct hk_image *read, bool writes)
+{
+   struct hk_cs *cs = exec_scope_pass(cmd, att, NULL);
+   if (writes)
+      hk_sync_note_memory_write(cmd, cs);
+   if (vs == VS_READS)
+      hk_sync_vertex_images_bloom(cmd, cs, hk_image_att_bloom(&read->vk));
+   else if (vs == VS_READS_ANY)
+      hk_sync_vertex_images(cmd, cs);
+   else if (vs == VS_WRITES)
+      hk_sync_vertex_exec(cmd, cs);
+   hk_sync_end_rendering(cmd, false);
+   return cs;
+}
+
+/* A copy done by a render to att. It may write memory too. */
+static struct hk_cs *
+split_blit(struct hk_cmd_buffer *cmd, const struct hk_image *att, bool writes)
+{
+   cmd->sync.kind_override = HK_SYNC_XFER;
+   struct hk_cs *cs = split_render(cmd, att, VS_PLAIN, NULL, writes);
+   cmd->sync.kind_override = 0;
+   return cs;
+}
+
+static const enum agx_chip split_chips[] = {
+   AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+   AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G18G,
+};
+
+/* Renders with a barrier between any two of them, each in a command buffer of
+ * its own or not. Vertex work waits for no render that has attachments alone,
+ * and always for those that hand it something: memory they wrote, an attachment
+ * it reads, or a tile it shares with them. */
+static void
+test_split_render_chain(void)
+{
+   enum { RENDERS = 8 };
+   const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkPipelineStageFlags2 gfx = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+   enum { ATTACHMENTS, MEMORY, SAMPLED, SHARED_TILE, CASES };
+   static const char *const name[CASES] = {
+      "vertex work waits for no render that has attachments alone",
+      "vertex work waits for the latest render that wrote memory",
+      "vertex work waits for the render whose attachment it reads",
+      "vertex work waits for a render that shares a tile with it",
+   };
+   static struct hk_image img[SPLIT_IMAGES];
+   split_images(img);
+   unsigned bad[CASES] = {0}, bad_frag = 0;
+
+   for (unsigned i = 0; i < CASES * ARRAY_SIZE(split_chips) * SPLIT_MODES * 4;
+        ++i) {
+      const unsigned what = i % CASES;
+      const enum agx_chip chip =
+         split_chips[i / CASES % ARRAY_SIZE(split_chips)];
+      const enum split_mode mode =
+         i / (CASES * ARRAY_SIZE(split_chips)) % SPLIT_MODES;
+      const unsigned variant =
+         i / (CASES * ARRAY_SIZE(split_chips) * SPLIT_MODES);
+      /* A barrier may come before each render too, and name the graphics stages
+       * alone. */
+      const bool lead = variant & 1;
+      const VkPipelineStageFlags2 stages = (variant & 2) ? gfx : all;
+
+      for (unsigned special = 0; special < RENDERS; ++special) {
+         void *outer = split_begin();
+         struct hk_device *dev = split_device(chip);
+         struct hk_cmd_buffer *cmds[RENDERS];
+         struct hk_cs *cs[RENDERS];
+         uint64_t base[RENDERS][HK_SYNC_NUM_SQ];
+         for (unsigned r = 0; r < RENDERS; ++r) {
+            cmds[r] = r && mode == SPLIT_NONE ? cmds[0] : split_cmd(dev);
+            if (lead)
+               stage_barrier(cmds[r], false, stages, stages);
+            const bool last = r == RENDERS - 1;
+            if (what == SHARED_TILE && (r == special || last)) {
+               cs[r] = load_pass(cmds[r], &img[special], true,
+                                 (VkRect2D){{0, 0}, {40, 40}});
+               cmds[r]->current_cs.gfx = NULL;
+            } else if (what == SAMPLED && last) {
+               cs[r] = split_render(cmds[r], &img[r], VS_READS, &img[special],
+                                    false);
+            } else {
+               cs[r] = split_render(cmds[r], &img[r], VS_PLAIN, NULL,
+                                    what == MEMORY && r == special);
+            }
+            stage_barrier(cmds[r], false, stages, stages);
+         }
+         const bool ok =
+            split_submit(split_queue(), cmds, mode == SPLIT_NONE ? 1 : RENDERS,
+                         mode, base);
+         for (unsigned r = 0; r < RENDERS; ++r) {
+            const uint64_t *b = base[mode == SPLIT_NONE ? 0 : r];
+            const uint64_t vertex = split_wait(cs[r], true, HK_SYNC_VDM, b);
+            const uint64_t whole = split_wait(cs[r], false, HK_SYNC_VDM, b);
+            const bool needs = r > special && (what == MEMORY ||
+                                               (what != ATTACHMENTS &&
+                                                r == RENDERS - 1));
+            /* A shared tile holds for all of an earlier submission. */
+            const uint64_t most =
+               what == SHARED_TILE && mode == SPLIT_SUBMITS ? r : special + 1;
+            const bool vertex_ok =
+               ok && (needs ? vertex > special && vertex <= most : !vertex);
+            const bool frag_ok = ok && whole == r;
+            if (!vertex_ok || !frag_ok) {
+               if (bad[what] + bad_frag < 16)
+                  printf("%s, %s, barriers %u, special render %u: render %u "
+                         "waits for %u and %u\n",
+                         agx_chip_name(chip), split_name[mode], variant,
+                         special + 1, r + 1, (unsigned)vertex, (unsigned)whole);
+               bad[what] += !vertex_ok;
+               bad_frag += !frag_ok;
+            }
+         }
+         split_finish(outer);
+      }
+   }
+   for (unsigned c = 0; c < CASES; ++c)
+      T(name[c], !bad[c]);
+   T("each fragment half waits for the render before it", !bad_frag);
+}
+
+/* A dispatch, a barrier that takes one image to the fragment stage, and one
+ * that continues it to vertex shaders for another image. Vertex shaders wait
+ * for the dispatch if they read an image a barrier takes to them, and not for
+ * the others, in one command buffer or in three. */
+static void
+test_split_compute_image_chain(void)
+{
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 vert = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+   const VkPipelineStageFlags2 frag = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   const VkPipelineStageFlags2 color =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   static struct hk_image img[SPLIT_IMAGES];
+   split_images(img);
+   enum { A, B, X, TARGET };
+
+   const struct {
+      const char *name;
+      enum split_vs vs;
+      /* The image of the second barrier, or -1 for a barrier on all memory. */
+      int second;
+      VkPipelineStageFlags2 src;
+      unsigned read;
+      bool waits;
+   } cases[] = {
+      {"does not wait if it reads no image", VS_PLAIN, B, color, 0, false},
+      {"does not wait for an image no barrier takes to it", VS_READS, B, color,
+       X, false},
+      {"waits for the image a barrier takes to it", VS_READS, B, color, B,
+       true},
+      {"waits for an image the whole chain takes to it", VS_READS, A, frag, A,
+       true},
+      {"waits if its images are not known", VS_READS_ANY, B, color, 0, true},
+      {"waits if it writes memory", VS_WRITES, B, color, 0, true},
+      {"waits after a barrier on all memory", VS_PLAIN, -1, color, 0, true},
+      {"waits for any image after a barrier on all memory", VS_READS, -1, color,
+       X, true},
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+      unsigned bad = 0, bad_frag = 0;
+      for (unsigned i = 0; i < ARRAY_SIZE(split_chips) * SPLIT_MODES * 2; ++i) {
+         const enum agx_chip chip = split_chips[i % ARRAY_SIZE(split_chips)];
+         const enum split_mode mode = i / ARRAY_SIZE(split_chips) % SPLIT_MODES;
+         /* B may have been rendered to. */
+         const bool drawn = i / (ARRAY_SIZE(split_chips) * SPLIT_MODES);
+         void *outer = split_begin();
+         struct hk_device *dev = split_device(chip);
+         struct hk_cmd_buffer *cmds[3];
+         uint64_t base[3][HK_SYNC_NUM_SQ];
+         for (unsigned b = 0; b < 3; ++b)
+            cmds[b] = b && mode == SPLIT_NONE ? cmds[0] : split_cmd(dev);
+
+         add(cmds[0], true);
+         if (drawn)
+            split_render(cmds[0], &img[B], VS_PLAIN, NULL, false);
+         split_image_barrier(cmds[0], &img[A], comp, frag);
+         if (cases[c].second < 0) {
+            stage_barrier(cmds[1], false, cases[c].src, vert | frag);
+         } else {
+            split_image_barrier(cmds[1], &img[cases[c].second], cases[c].src,
+                                vert | frag);
+         }
+         struct hk_cs *later = split_render(cmds[2], &img[TARGET], cases[c].vs,
+                                            &img[cases[c].read], false);
+         const bool ok = split_submit(
+            split_queue(), cmds, mode == SPLIT_NONE ? 1 : 3, mode, base);
+         const uint64_t *b = base[mode == SPLIT_NONE ? 0 : 2];
+         const uint64_t vertex = split_wait(later, true, HK_SYNC_CDM, b);
+         const uint64_t whole = split_wait(later, false, HK_SYNC_CDM, b);
+         if (!ok || vertex != cases[c].waits || whole != 1) {
+            printf("vertex work %s: %s, %s%s: waits for %u and %u\n",
+                   cases[c].name, agx_chip_name(chip), split_name[mode],
+                   drawn ? ", after a render" : "", (unsigned)vertex,
+                   (unsigned)whole);
+         }
+         bad += !ok || vertex != cases[c].waits;
+         bad_frag += !ok || whole != 1;
+         split_finish(outer);
+      }
+      char name[160];
+      snprintf(name, sizeof(name), "after a dispatch, vertex work %s",
+               cases[c].name);
+      T(name, !bad);
+      snprintf(name, sizeof(name),
+               "after a dispatch, fragment work waits if vertex work %s",
+               cases[c].name);
+      T(name, !bad_frag);
+   }
+}
+
+/* A chain through the compute stage ends before later renders that write
+ * memory. How far the vertex half goes for the writers inside it does not
+ * depend on them, as long as the queue remembers the renders in the chain. If
+ * it does not, the wait still covers the writer, and goes no further than the
+ * chain. */
+static void
+test_split_chain_writer(void)
+{
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   static struct hk_image img[SPLIT_IMAGES];
+   split_images(img);
+   const unsigned later_writers[] = {0,
+                                     1,
+                                     HK_SYNC_RECENT_VDM_ATT - 3,
+                                     HK_SYNC_RECENT_VDM_ATT - 2,
+                                     HK_SYNC_RECENT_VDM_ATT - 1,
+                                     HK_SYNC_RECENT_VDM_ATT,
+                                     2 * HK_SYNC_RECENT_VDM_ATT};
+   unsigned bad = 0, bad_frag = 0, bad_forgotten = 0, bad_retired = 0;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(later_writers) * 8; ++i) {
+      const unsigned count = later_writers[i % ARRAY_SIZE(later_writers)];
+      const unsigned variant = i / ARRAY_SIZE(later_writers);
+      const bool separate = variant & 1, writer = variant & 2;
+      const bool retire = (variant & 4) && separate;
+      void *outer = split_begin();
+      struct hk_device *dev = split_device(AGX_CHIP_G17C);
+      struct hk_queue *q = split_queue();
+      struct hk_cmd_buffer *cmds[3];
+      uint64_t base[3][HK_SYNC_NUM_SQ];
+      for (unsigned b = 0; b < 3; ++b)
+         cmds[b] = split_cmd(dev);
+      /* 1: may write memory; 2, 3: have attachments alone. The chain ends after
+       * them. */
+      split_render(cmds[0], &img[0], VS_PLAIN, NULL, writer);
+      split_render(cmds[0], &img[1], VS_PLAIN, NULL, false);
+      split_render(cmds[0], &img[2], VS_PLAIN, NULL, false);
+      stage_barrier(cmds[0], false, all, comp);
+      for (unsigned r = 0; r < count; ++r)
+         split_render(cmds[1], &img[3], VS_PLAIN, NULL, true);
+      stage_barrier(cmds[2], false, comp, all);
+      struct hk_cs *later = split_render(cmds[2], &img[4], VS_PLAIN, NULL,
+                                         false);
+      bool ok;
+      if (retire) {
+         ok = split_submit(q, cmds, 2, SPLIT_SUBMITS, base);
+         split_end(cmds[2]);
+         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+            base[2][sq] = q->sync.submitted[sq];
+         q->drm.timeline_value++;
+         ok &= hk_sync_resolve_submit(q, &cmds[2], 1, false, false, 1, NULL);
+      } else {
+         ok = split_submit(q, cmds, 3, separate ? SPLIT_SUBMITS : SPLIT_CMDS,
+                           base);
+      }
+      const uint64_t vertex = split_wait(later, true, HK_SYNC_VDM, base[2]);
+      const uint64_t whole = split_wait(later, false, HK_SYNC_VDM, base[2]);
+      const bool forgotten = 3 + count > HK_SYNC_RECENT_VDM_ATT;
+      if (retire) {
+         bad_retired += !ok || vertex || whole;
+      } else if (!forgotten) {
+         bad += !ok || vertex != writer;
+         bad_frag += !ok || whole != 3;
+      } else {
+         bad_forgotten += !ok || vertex < writer || vertex > 3;
+         bad_frag += !ok || whole != 3;
+      }
+      if (!ok || (!forgotten && !retire && vertex != writer))
+         printf("%u later writers, %s, first render %s: waits for %u and %u\n",
+                count, separate ? "separate submissions" : "one submission",
+                writer ? "writes memory" : "has attachments alone",
+                (unsigned)vertex, (unsigned)whole);
+      split_finish(outer);
+   }
+   T("vertex work waits for the last memory write in a chain that later writes "
+     "follow",
+     !bad);
+   T("vertex work waits for a forgotten write, and no further than the chain",
+     !bad_forgotten);
+   T("no work waits for a chain that has completed", !bad_retired);
+   T("fragment work waits as far as the chain goes", !bad_frag);
+}
+
+/* The same for a chain that goes through a copy before it gets to the compute
+ * stage, wherever the command buffers end. */
+static void
+test_split_copy_compute_chain(void)
+{
+   const VkPipelineStageFlags2 copy = VK_PIPELINE_STAGE_2_COPY_BIT;
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+   const VkPipelineStageFlags2 all = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+   const VkPipelineStageFlags2 shaders =
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   static struct hk_image img[SPLIT_IMAGES];
+   split_images(img);
+   unsigned bad_frag = 0, bad[2] = {0};
+
+   for (unsigned i = 0; i < ARRAY_SIZE(split_chips) * 8 * 2 * 2 * 3; ++i) {
+      const enum agx_chip chip = split_chips[i % ARRAY_SIZE(split_chips)];
+      unsigned v = i / ARRAY_SIZE(split_chips);
+      /* A command buffer ends before the second barrier, the third, the last
+       * render, or any of them. */
+      const unsigned cuts = v % 8;
+      v /= 8;
+      const enum split_mode mode = v % 2 ? SPLIT_SUBMITS : SPLIT_CMDS;
+      v /= 2;
+      const bool blit = v % 2;
+      /* The first render writes memory, or the last one's vertex shader reads
+       * its attachment, or neither. */
+      const unsigned what = v / 2;
+
+      void *outer = split_begin();
+      struct hk_device *dev = split_device(chip);
+      struct hk_cmd_buffer *cmds[4] = {split_cmd(dev)};
+      uint64_t base[4][HK_SYNC_NUM_SQ];
+      unsigned n = 1;
+      if (blit)
+         split_blit(cmds[0], &img[0], what == 1);
+      else
+         split_render(cmds[0], &img[0], VS_PLAIN, NULL, what == 1);
+      split_render(cmds[0], &img[1], VS_PLAIN, NULL, false);
+      stage_barrier(cmds[0], false, all, copy);
+      if (cuts & 1)
+         cmds[n++] = split_cmd(dev);
+      stage_barrier(cmds[n - 1], false, copy, comp);
+      if (cuts & 2)
+         cmds[n++] = split_cmd(dev);
+      stage_barrier(cmds[n - 1], false, comp, shaders);
+      if (cuts & 4)
+         cmds[n++] = split_cmd(dev);
+      struct hk_cs *later = split_render(
+         cmds[n - 1], &img[2], what == 2 ? VS_READS : VS_PLAIN, &img[0], false);
+      const bool ok = split_submit(split_queue(), cmds, n, mode, base);
+      const uint64_t vertex = split_wait(later, true, HK_SYNC_VDM, base[n - 1]);
+      const uint64_t whole = split_wait(later, false, HK_SYNC_VDM, base[n - 1]);
+      if (!ok || vertex != (what != 0) || whole != 2)
+         printf("%s, %s, command buffers end at %x, first a %s, case %u: waits "
+                "for %u and %u\n",
+                agx_chip_name(chip), split_name[mode], cuts,
+                blit ? "copy" : "draw", what, (unsigned)vertex,
+                (unsigned)whole);
+      bad[what != 0] += !ok || vertex != (what != 0);
+      bad_frag += !ok || whole != 2;
+      split_finish(outer);
+   }
+   T("vertex work does not wait for attachments through a copy and compute",
+     !bad[0]);
+   T("vertex work waits for what it reads through a copy and compute", !bad[1]);
+   T("fragment work waits through a copy and compute", !bad_frag);
+}
+
+/* A random program for the comparison below. */
+#define SPLIT_OPS 12
+enum split_op_type { OP_RENDER, OP_DISPATCH, OP_COPY, OP_BARRIER };
+/* The stages it uses. A barrier's masks have those they imply too. */
+enum {
+   ST_COPY = 1,
+   ST_COMP = 2,
+   ST_VERT = 4,
+   ST_FRAG = 8,
+   ST_COLOR = 16,
+   ST_GFX = ST_VERT | ST_FRAG | ST_COLOR,
+};
+#define SPLIT_STAGES 5
+struct split_op {
+   enum split_op_type type;
+   /* An image, or -1: what a render draws to, what a dispatch or copy writes
+    * (-1: a buffer), what a barrier names (-1: all memory). */
+   int image;
+   /* The image the vertex shader reads. */
+   int read;
+   enum split_vs vs;
+   bool writes;
+   /* The copy is done by a render. */
+   bool blit;
+   /* Indices into split_stages. */
+   unsigned src, dst;
+   /* A command buffer begins with this. */
+   bool cut;
+};
+static const struct {
+   const char *name;
+   VkPipelineStageFlags2 vk;
+   unsigned stages;
+} split_stages[] = {
+   {"COPY", VK_PIPELINE_STAGE_2_COPY_BIT, ST_COPY},
+   {"COMPUTE", VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, ST_COMP},
+   {"VERTEX", VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, ST_VERT},
+   {"FRAGMENT", VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, ST_FRAG},
+   {"COLOR", VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, ST_COLOR},
+   {"VERTEX|FRAGMENT",
+    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+    ST_VERT | ST_FRAG},
+   {"ALL_GRAPHICS", VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, ST_GFX},
+   {"ALL", VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, ST_COPY | ST_COMP | ST_GFX},
+};
+
+static unsigned
+split_rand(uint32_t *state, unsigned n)
+{
+   *state ^= *state << 13;
+   *state ^= *state >> 17;
+   *state ^= *state << 5;
+   return (*state >> 8) % n;
+}
+
+/* The programs: their renders draw to an image each and their barriers are on
+ * all memory, some with copies done by renders, or they have four images that
+ * barriers may name and vertex shaders read. */
+enum split_class { SPLIT_MEMORY, SPLIT_COPIES, SPLIT_NAMED, SPLIT_CLASSES };
+
+static unsigned
+split_program(uint32_t *seed, enum split_class class,
+              struct split_op ops[SPLIT_OPS])
+{
+   const bool images = class == SPLIT_NAMED;
+   const unsigned count = 4 + split_rand(seed, SPLIT_OPS - 3);
+   for (unsigned i = 0; i < count; ++i) {
+      struct split_op *op = &ops[i];
+      const unsigned r = split_rand(seed, 16);
+      *op = (struct split_op){.image = -1, .read = -1};
+      op->cut = i && split_rand(seed, 2);
+      if (i == count - 1 || r < 6) {
+         op->type = OP_RENDER;
+         op->image = images ? split_rand(seed, 4) : i % SPLIT_IMAGES;
+         op->writes = split_rand(seed, 4) == 0;
+         const unsigned v = split_rand(seed, 16);
+         if (images)
+            op->vs = v < 5    ? VS_PLAIN
+                     : v < 12 ? VS_READS
+                     : v < 14 ? VS_READS_ANY
+                              : VS_WRITES;
+         else
+            op->vs = v < 14 ? VS_PLAIN : VS_WRITES;
+         if (op->vs == VS_READS)
+            op->read = split_rand(seed, 4);
+      } else if (r < 9) {
+         op->type = r < 7 ? OP_DISPATCH : OP_COPY;
+         op->blit = class != SPLIT_MEMORY && op->type == OP_COPY &&
+                    split_rand(seed, 2);
+         if (op->blit) {
+            op->image = images ? split_rand(seed, 4) : i % SPLIT_IMAGES;
+            op->writes = split_rand(seed, 2);
+         } else if (images) {
+            op->image = (int)split_rand(seed, 5) - 1;
+         }
+      } else {
+         op->type = OP_BARRIER;
+         op->src = split_rand(seed, ARRAY_SIZE(split_stages));
+         op->dst = split_rand(seed, ARRAY_SIZE(split_stages));
+         if (images && split_rand(seed, 4))
+            op->image = split_rand(seed, 4);
+      }
+   }
+   return count;
+}
+
+static void
+split_print(const struct split_op *ops, unsigned count)
+{
+   static const char *const vs[VS_KINDS] = {"", " vs reads", " vs reads any",
+                                            " vs writes"};
+   for (unsigned i = 0; i < count; ++i) {
+      const struct split_op *op = &ops[i];
+      printf("   %s%2u ", op->cut ? "-- " : "   ", i);
+      if (op->type == OP_RENDER)
+         printf("render to %d%s%s", op->image,
+                op->writes ? " writes memory" : "", vs[op->vs]);
+      else if (op->type == OP_BARRIER)
+         printf("barrier %s -> %s on %d", split_stages[op->src].name,
+                split_stages[op->dst].name, op->image);
+      else
+         printf("%s writes %d%s",
+                op->blit              ? "copy by a render"
+                : op->type == OP_COPY ? "copy"
+                                      : "dispatch",
+                op->image, op->writes ? " and memory" : "");
+      if (op->vs == VS_READS)
+         printf(" %d", op->read);
+      printf("\n");
+   }
+}
+
+/* The earlier commands that each half of each command of a program follows, as
+ * masks: directly, or also through what those follow. */
+struct split_order {
+   uint32_t direct[SPLIT_OPS][2], all[SPLIT_OPS][2];
+};
+enum { WHOLE, VERTEX };
+
+static bool
+split_run(struct hk_device *dev, const struct hk_image *img,
+          const struct split_op *ops, unsigned count, enum split_mode mode,
+          struct split_order *order)
+{
+   struct hk_cmd_buffer *cmds[SPLIT_OPS];
+   struct hk_cs *cs[SPLIT_OPS] = {0};
+   unsigned cmd_of[SPLIT_OPS], n = 0;
+   uint64_t base[SPLIT_OPS][HK_SYNC_NUM_SQ];
+   memset(order, 0, sizeof(*order));
+
+   for (unsigned i = 0; i < count; ++i) {
+      const struct split_op *op = &ops[i];
+      if (!i || (op->cut && mode != SPLIT_NONE))
+         cmds[n++] = split_cmd(dev);
+      struct hk_cmd_buffer *cmd = cmds[n - 1];
+      cmd_of[i] = n - 1;
+      if (op->type == OP_RENDER) {
+         cs[i] = split_render(cmd, &img[op->image], op->vs,
+                              op->read < 0 ? NULL : &img[op->read], op->writes);
+      } else if (op->type == OP_DISPATCH) {
+         cs[i] = add(cmd, true);
+      } else if (op->type == OP_COPY) {
+         cs[i] = op->blit ? split_blit(cmd, &img[op->image], op->writes)
+                          : add_copy(cmd);
+      } else if (op->image < 0) {
+         stage_barrier(cmd, false, split_stages[op->src].vk,
+                       split_stages[op->dst].vk);
+      } else {
+         split_image_barrier(cmd, &img[op->image], split_stages[op->src].vk,
+                             split_stages[op->dst].vk);
+      }
+   }
+   if (!split_submit(split_queue(), cmds, n, mode, base))
+      return false;
+
+   for (unsigned i = 0; i < count; ++i) {
+      if (!cs[i])
+         continue;
+      for (unsigned h = 0; h < 2; ++h) {
+         if (h == VERTEX && ops[i].type != OP_RENDER)
+            continue;
+         for (unsigned j = 0; j < i; ++j) {
+            if (!cs[j])
+               continue;
+            const unsigned sq = hk_sync_sq(cs[j]);
+            const uint64_t ordinal =
+               base[cmd_of[j]][sq] + cs[j]->sync.resolved.index;
+            if (ordinal <= split_wait(cs[i], h == VERTEX, sq, base[cmd_of[i]]))
+               order->direct[i][h] |= 1u << j;
+         }
+      }
+      /* A render starts with its vertex half. */
+      order->direct[i][WHOLE] |= order->direct[i][VERTEX];
+      for (unsigned h = 0; h < 2; ++h) {
+         order->all[i][h] = order->direct[i][h];
+         u_foreach_bit(j, order->direct[i][h])
+            order->all[i][h] |= order->all[j][WHOLE];
+      }
+   }
+   return true;
+}
+
+/* The first scope of a barrier has the graphics stages before its own too, the
+ * second scope those after. */
+static unsigned
+with_earlier(unsigned stages)
+{
+   if (stages & ST_COLOR)
+      return stages | ST_GFX;
+   return stages & ST_FRAG ? stages | ST_VERT : stages;
+}
+
+static unsigned
+with_later(unsigned stages)
+{
+   if (stages & ST_VERT)
+      return stages | ST_GFX;
+   return stages & ST_FRAG ? stages | ST_COLOR : stages;
+}
+
+/* What Vulkan requires the halves to follow. A command follows a write that
+ * barriers make available and then visible to a stage of it that may read what
+ * was written; the driver does not know what fragment, compute and copy work
+ * reads. Work that writes memory follows everything that a chain of barriers
+ * takes to the stage that writes. */
+static void
+split_required(const struct split_op *ops, unsigned count,
+               uint32_t need[SPLIT_OPS][2])
+{
+   memset(need, 0, SPLIT_OPS * sizeof(need[0]));
+   for (unsigned j = 0; j < count; ++j) {
+      if (ops[j].type == OP_BARRIER)
+         continue;
+      /* Two writes at most: a render's attachment and its memory. -1 is memory
+       * that no image barrier names. */
+      const bool render = ops[j].type == OP_RENDER || ops[j].blit;
+      for (unsigned w = 0; w < 2; ++w) {
+         const bool memory = w == 1;
+         const int written = memory ? -1 : ops[j].image;
+         const unsigned stage = ops[j].type == OP_COPY       ? ST_COPY
+                                : ops[j].type == OP_DISPATCH ? ST_COMP
+                                : memory                     ? ST_FRAG
+                                                             : ST_COLOR;
+         /* For the last stage of the work, whether or not it wrote. */
+         const bool wrote = render ? (!memory || ops[j].writes) : !memory;
+         /* The stages that follow the write, and those that may read it. */
+         unsigned follows = 0, sees = 0;
+         uint32_t chain = 0, available = 0;
+         for (unsigned i = j + 1; i < count; ++i) {
+            const struct split_op *op = &ops[i];
+            if (op->type == OP_BARRIER) {
+               const unsigned src = split_stages[op->src].stages;
+               const unsigned scope = with_earlier(src);
+               const bool covers = op->image < 0 || op->image == written;
+               bool after = scope & stage;
+               bool avail = (src & stage) && covers;
+               u_foreach_bit(b, chain) {
+                  if (with_later(split_stages[ops[b].dst].stages) & scope) {
+                     after = true;
+                     avail |= (available >> b) & 1;
+                  }
+               }
+               if (after) {
+                  chain |= 1u << i;
+                  follows |= with_later(split_stages[op->dst].stages);
+               }
+               if (avail) {
+                  available |= 1u << i;
+                  if (covers)
+                     sees |= split_stages[op->dst].stages;
+               }
+               continue;
+            }
+            const uint32_t bit = 1u << j;
+            if (op->type != OP_RENDER) {
+               const unsigned at = op->type == OP_COPY ? ST_COPY : ST_COMP;
+               if ((wrote && (sees & at)) || (follows & at))
+                  need[i][WHOLE] |= bit;
+               continue;
+            }
+            if (wrote && (sees & ST_VERT) &&
+                (written < 0 || op->vs == VS_READS_ANY ||
+                 (op->vs == VS_READS && op->read == written)))
+               need[i][VERTEX] |= bit;
+            if (op->vs == VS_WRITES && (follows & ST_VERT))
+               need[i][VERTEX] |= bit;
+            if ((wrote && written < 0 && (sees & (ST_FRAG | ST_COLOR))) ||
+                (op->writes && (follows & ST_FRAG)))
+               need[i][WHOLE] |= bit;
+         }
+      }
+   }
+   for (unsigned i = 0; i < count; ++i)
+      need[i][WHOLE] |= need[i][VERTEX];
+}
+
+/* Random programs always wait for what Vulkan requires. Those with barriers on
+ * all memory wait for the same work however they are divided into command
+ * buffers and submissions. Not so with copies done by renders: in one command
+ * buffer, vertex work after such a copy waits for the memory writers before it
+ * too, whether or not the barrier names their stages. With barriers on images,
+ * dividing a program makes no vertex shader wait for more compute work. It may
+ * add waits for renders of images that a barrier does not name, as a command
+ * buffer does not leave the names behind for them. */
+static void
+test_split_random(void)
+{
+   enum { PROGRAMS = 2000 };
+   static const char *const name[SPLIT_CLASSES] = {
+      "barriers on all memory", "copies done by renders",
+      "barriers on images"};
+   static struct hk_image img[SPLIT_IMAGES];
+   split_images(img);
+   for (unsigned class = 0; class < SPLIT_CLASSES; ++class) {
+      unsigned unresolved = 0, missing = 0, lost = 0, extra = 0, shown = 0;
+      unsigned required[2] = {0};
+      uint32_t seed = 0x3729u + class;
+      for (unsigned p = 0; p < PROGRAMS; ++p) {
+         struct split_op ops[SPLIT_OPS];
+         const unsigned count = split_program(&seed, class, ops);
+         uint32_t need[SPLIT_OPS][2], compute = 0;
+         split_required(ops, count, need);
+         for (unsigned i = 0; i < count; ++i) {
+            if (ops[i].type == OP_DISPATCH ||
+                (ops[i].type == OP_COPY && !ops[i].blit))
+               compute |= 1u << i;
+         }
+
+         void *outer = split_begin();
+         struct hk_device *dev =
+            split_device(split_chips[p % ARRAY_SIZE(split_chips)]);
+         struct split_order order[SPLIT_MODES];
+         for (unsigned m = 0; m < SPLIT_MODES; ++m) {
+            if (!split_run(dev, img, ops, count, m, &order[m])) {
+               unresolved++;
+               continue;
+            }
+            for (unsigned i = 0; i < 2 * count; ++i) {
+               const unsigned op = i / 2, h = i % 2;
+               const uint32_t have = order[m].all[op][h];
+               const uint32_t one = order[SPLIT_NONE].all[op][h];
+               const bool is_missing = need[op][h] & ~have;
+               const bool is_lost = class == SPLIT_MEMORY && (one & ~have);
+               const bool is_extra =
+                  class == SPLIT_MEMORY ? (have & ~one) != 0
+                  : class == SPLIT_NAMED
+                     ? h == VERTEX &&
+                          (order[m].direct[op][h] & compute & ~one)
+                     : false;
+               if (m == SPLIT_NONE)
+                  required[h] += util_bitcount(need[op][h]);
+               missing += is_missing;
+               lost += is_lost;
+               extra += is_extra;
+               if ((is_missing || is_lost || is_extra) && shown++ < 8) {
+                  printf("program %u, %s, %s: %s half of %u follows %x, in one "
+                         "command buffer %x, must follow %x\n",
+                         p, agx_chip_name(dev->dev.chip), split_name[m],
+                         h == VERTEX ? "vertex" : "whole", op, have, one,
+                         need[op][h]);
+                  split_print(ops, count);
+               }
+            }
+         }
+         split_finish(outer);
+      }
+      printf("%u random programs, %s: %u whole and %u vertex orders required, "
+             "%u missing, %u lost, %u extra\n",
+             PROGRAMS, name[class], required[WHOLE], required[VERTEX], missing,
+             lost, extra);
+      char text[160];
+#define N(s) (snprintf(text, sizeof(text), "%s: " s, name[class]), text)
+      T(N("random programs resolve"), !unresolved);
+      T(N("random programs require orders"),
+        required[WHOLE] > PROGRAMS / 2 && required[VERTEX] > PROGRAMS / 4);
+      T(N("random programs have the order Vulkan requires"), !missing);
+      if (class == SPLIT_MEMORY)
+         T(N("dividing a random program loses no order"), !lost);
+      if (class != SPLIT_COPIES)
+         T(N("dividing a random program adds no wait"), !extra);
+#undef N
+   }
+}
+
 static void
 test_split_plane_tile_hazard(void)
 {
@@ -19037,6 +19949,11 @@ main(void)
    test_g18g_native_barrier_narrowing();
    test_split_plane_tile_hazard();
    test_vtx_img_mem_barrier_narrowing();
+   test_split_render_chain();
+   test_split_compute_image_chain();
+   test_split_chain_writer();
+   test_split_copy_compute_chain();
+   test_split_random();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

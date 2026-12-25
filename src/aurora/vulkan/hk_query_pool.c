@@ -360,8 +360,7 @@ hk_cmd_write_as_properties_batch(
          VK_FROM_HANDLE(vk_acceleration_structure, as, w->as);
          if (dev->g17p_native_as) {
             uint64_t metadata = hk_gen1_as_metadata_addr(cmd, as);
-            uint64_t entry;
-            if (!metadata || !hk_vertex_table_entry(cmd, as, &entry)) {
+            if (!metadata) {
                cmd->state.xfer_global_store_recording = was_global_store;
                return;
             }
@@ -391,7 +390,7 @@ hk_cmd_write_as_properties_batch(
                      VK_QUERY_TYPE_ACCELERATION_STRUCTURE_SERIALIZATION_SIZE_KHR
                   ? 2
                   : 3,
-               entry, as->size);
+               0, as->size);
          } else {
             uint32_t kind = 0;
             hk_as_property_kind(w->query_type, &kind);

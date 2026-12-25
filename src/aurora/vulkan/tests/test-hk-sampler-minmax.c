@@ -192,6 +192,8 @@ struct sim {
    uint32_t result[4];
    void (*tex)(struct hk_eval_env *env, nir_tex_instr *tex);
    unsigned border_shift; /* of the border colour in a sampler word */
+   unsigned tap_count;
+   unsigned txs_count;
    uint64_t uniforms[512];
    uint64_t bound_samplers[16];
 };
@@ -865,7 +867,7 @@ nearest_level(float lod)
 static void
 sim_mip_tex(struct hk_eval_env *env, nir_tex_instr *tex)
 {
-   const struct sim *sim = env->data;
+   struct sim *sim = env->data;
    const enum glsl_sampler_dim dim = mip.sample.dim;
    const bool cube = dim == GLSL_SAMPLER_DIM_CUBE;
    const unsigned comps = spatial_comps(dim);
@@ -878,6 +880,7 @@ sim_mip_tex(struct hk_eval_env *env, nir_tex_instr *tex)
       return;
    }
    if (tex->op == nir_texop_txs) {
+      sim->txs_count++;
       const unsigned level = src[nir_tex_src_lod][0],
                      size_comps = cube ? 2 : comps;
       assert(level < LEVELS);
@@ -888,6 +891,7 @@ sim_mip_tex(struct hk_eval_env *env, nir_tex_instr *tex)
 
    /* One texel per tap, whatever the application's filters are. */
    assert(tex->op == nir_texop_txl && "every tap names its level");
+   sim->tap_count++;
    const uint64_t state = sampler_state(sim, tex, src);
    assert(((state >> 23) & 3) == AGX_FILTER_NEAREST);
    assert(((state >> 25) & 3) == AGX_FILTER_NEAREST);
@@ -1077,8 +1081,8 @@ check_filter(struct hk_device *dev, enum agx_chip chip, nir_shader **nir,
    VkResult result =
       hk_CreateSampler(hk_device_to_handle(dev), &info, NULL, &vk_samp);
    assert(result == VK_SUCCESS);
-   const unsigned sampler_offs_B =
-      publish_sampler(chip, hk_sampler_from_handle(vk_samp));
+   const struct hk_sampler *sampler = hk_sampler_from_handle(vk_samp);
+   const unsigned sampler_offs_B = publish_sampler(chip, sampler);
    if (!*nir)
       *nir = build_minmax_shader(chip, sample, sampler_offs_B);
    struct sim sim = sim_init(chip, sim_mip_tex);
@@ -1132,8 +1136,42 @@ check_filter(struct hk_device *dev, enum agx_chip chip, nir_shader **nir,
       if (!expect(&info, mode == VK_SAMPLER_REDUCTION_MODE_MAX, at, layer, lod,
                   border.uint32, want, cov))
          continue;
+      sim.tap_count = 0;
+      sim.txs_count = 0;
       sim_run(&sim, nir_shader_get_entrypoint(*nir));
       *wrong += memcmp(sim.result, want, sizeof(want)) != 0;
+
+      /* Verify dynamic tap/txs counts: nearest-filtered levels execute a single
+       * point tap (skipping txs and linear taps), while rectangle textures
+       * never query txs and implicit/grad LOD reuses level-0 size. */
+      const bool emulated = sampler->minmax_flags != 0;
+      const bool linear =
+         (lod <= 0 ? info.magFilter : info.minFilter) == VK_FILTER_LINEAR;
+      const float d = sample->unnormalized ? 0.0f : CLAMP(lod, 0.0f, LEVELS - 1);
+      const unsigned levels_hit =
+         (emulated && !sample->unnormalized &&
+          info.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR && d != floorf(d))
+            ? 2u
+            : 1u;
+      const unsigned custom_mul =
+         (emulated && sample->border && sampler->has_border) ? 2u : 1u;
+      if (!emulated) {
+         assert(sim.tap_count == 1 && sim.txs_count == 0);
+      } else if (!linear) {
+         assert(sim.tap_count == levels_hit * custom_mul);
+         assert(sim.txs_count <=
+                (sample->op == nir_texop_txl ||
+                 sample->dim == GLSL_SAMPLER_DIM_RECT
+                    ? 0u
+                    : 1u));
+      } else {
+         const unsigned linear_taps = cube ? 4u : (1u << comps);
+         assert(sim.tap_count == levels_hit * linear_taps * custom_mul);
+         if (sample->dim == GLSL_SAMPLER_DIM_RECT)
+            assert(sim.txs_count == 0);
+         else
+            assert(sim.txs_count <= levels_hit);
+      }
    }
    hk_DestroySampler(hk_device_to_handle(dev), vk_samp, NULL);
 }
@@ -1313,13 +1351,16 @@ check_cost(enum agx_chip chip)
          }
       }
       const unsigned want =
-         1 + dims[i / 2].levels * dims[i / 2].taps * (sample.border ? 2 : 1);
+         1 + dims[i / 2].levels * (dims[i / 2].taps + 1) *
+                (sample.border ? 2 : 1);
+      const unsigned max_sizes =
+         dims[i / 2].dim == GLSL_SAMPLER_DIM_RECT ? 0 : dims[i / 2].levels;
       printf("%s %s%s: %u samples, %u size queries, %u NIR instructions\n",
              agx_chip_name(chip), dims[i / 2].name,
              sample.border ? " border" : "", samples, sizes, instrs);
-      if (samples != want || sizes > dims[i / 2].levels) {
+      if (samples != want || sizes > max_sizes) {
          printf("expected %u samples and at most %u size queries\n", want,
-                dims[i / 2].levels);
+                max_sizes);
          failures++;
       }
       ralloc_free(nir);
@@ -1427,6 +1468,112 @@ check_occupancy(enum agx_chip chip)
    }
 }
 
+static unsigned
+instr_if_depth(const nir_instr *instr)
+{
+   unsigned depth = 0;
+   for (const nir_cf_node *n = instr->block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_if)
+         depth++;
+   }
+   return depth;
+}
+
+/* Verify that uniform samplers defer implicit derivatives inside if (is_minmax)
+ * and keep custom-border loads branchless for preamble hoisting, while
+ * divergent or non-uniform samplers compute derivatives outside the branch and
+ * guard custom-border loads behind has_custom_border; also verify implicit LOD
+ * reuses level-0 size instead of issuing a third txs. */
+static void
+check_uniform_deriv_and_divergent_border(enum agx_chip chip)
+{
+   static const nir_shader_compiler_options opts = {0};
+   const struct {
+      bool divergent_sampler;
+      bool sampler_non_uniform;
+      bool border_active;
+   } cases[] = {
+      {false, false, false},
+      {false, false, true},
+      {true, false, true},
+      {false, true, false},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &opts, "minmax_uniform_deriv");
+      nir_def *tex_h =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+      nir_def *samp_off =
+         cases[i].divergent_sampler
+            ? nir_imul_imm(&b, nir_load_subgroup_invocation(&b), 64)
+            : nir_imm_int(&b, 64);
+      nir_def *samp_h = nir_bindless_sampler_agx(
+         &b, samp_off, nir_imm_intN_t(&b, 1, 16), .desc_set = 0);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->sampler_non_uniform = cases[i].sampler_non_uniform;
+      tex->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.25f, 0.75f));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp_h);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_DATA0);
+
+      assert(hk_nir_lower_sampler_minmax(b.shader, chip,
+                                         cases[i].border_active));
+      nir_validate_shader(b.shader, "after uniform deriv / border check");
+
+      unsigned top_derivs = 0, nested_derivs = 0, txs_count = 0;
+      unsigned border_load_depth = 0, border_loads = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               const unsigned depth = instr_if_depth(instr);
+               if (instr->type == nir_instr_type_tex) {
+                  if (nir_instr_as_tex(instr)->op == nir_texop_txs)
+                     txs_count++;
+               } else if (instr->type == nir_instr_type_intrinsic) {
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic == nir_intrinsic_ddx ||
+                      intr->intrinsic == nir_intrinsic_ddy) {
+                     if (depth == 0)
+                        top_derivs++;
+                     else
+                        nested_derivs++;
+                  } else if (intr->intrinsic ==
+                                nir_intrinsic_load_global_constant &&
+                             intr->def.num_components == 4 &&
+                             intr->def.bit_size == 32) {
+                     border_loads++;
+                     border_load_depth = depth;
+                  }
+               }
+            }
+         }
+      }
+
+      const bool expect_deferred =
+         !cases[i].divergent_sampler && !cases[i].sampler_non_uniform;
+      assert(top_derivs == (expect_deferred ? 0u : 2u));
+      assert(nested_derivs == (expect_deferred ? 2u : 0u));
+      assert(txs_count == 2u);
+      if (cases[i].border_active) {
+         assert(border_loads == 1u);
+         assert(border_load_depth == (cases[i].divergent_sampler ? 2u : 1u));
+      } else {
+         assert(border_loads == 0u);
+      }
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -1472,6 +1619,7 @@ main(void)
       check_filters(&dev, gen4_chips[i]);
       check_cost(gen4_chips[i]);
       check_occupancy(gen4_chips[i]);
+      check_uniform_deriv_and_divergent_border(gen4_chips[i]);
    }
 
    for (unsigned i = 0; i < ARRAY_SIZE(gen5_chips); ++i) {

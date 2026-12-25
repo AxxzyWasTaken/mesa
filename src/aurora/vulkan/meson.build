@@ -2605,11 +2605,6 @@ if with_tests and ld_args_gc_sections.length() > 0
         args : [format], env : ['LP_NATIVE_VECTOR_WIDTH=256'],
         suite : ['asahi', 'lavapipe'], timeout : 120)
     endforeach
-    test('hk_vertex_table', executable('hk_vertex_table_test',
-      files('tests/test-hk-vertex-table.c'), hk_bvh_spv,
-      include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
-      dependencies : [idep_mesautil, idep_vulkan_runtime_headers, vulkan_loader]),
-      suite : ['asahi', 'lavapipe'], timeout : 120)
     test('hk_gen1_plan_fused', executable('hk_gen1_plan_fused_test',
       files('tests/test-hk-gen1-plan-fused.c'), hk_bvh_spv,
       include_directories : [include_directories('.'), inc_include, inc_src, inc_asahi],
