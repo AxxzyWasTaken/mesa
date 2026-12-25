@@ -18178,6 +18178,13 @@ pre_preamble:
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_dce);
       }
+      bool fomm_opt = false;
+      NIR_PASS(fomm_opt, nir, agx_nir_opt_factor_offset_minmax);
+      if (fomm_opt) {
+         late_progress = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
       bool shared_red = false;
       NIR_PASS(shared_red, nir, agx_nir_opt_shared_reductions);
       if (shared_red) {
