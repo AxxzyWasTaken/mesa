@@ -5864,6 +5864,7 @@ enum hk_cmd_submit_flag {
    HK_CMD_SUBMIT_HAS_CDM_ATOMICS    = BITFIELD_BIT(3),
    HK_CMD_SUBMIT_HAS_ALIAS_SITES    = BITFIELD_BIT(4),
    HK_CMD_SUBMIT_HAS_SPARSE_SITES   = BITFIELD_BIT(5),
+   HK_CMD_SUBMIT_HAS_SIM_SPARSE_SITES = BITFIELD_BIT(6),
    HK_CMD_SUBMIT_HAS_ZCLEAR         = BITFIELD_BIT(7),
    HK_CMD_SUBMIT_HAS_LEAD_TS        = BITFIELD_BIT(8),
    HK_CMD_SUBMIT_HAS_PURE_TS_QRESET  = BITFIELD_BIT(9),
@@ -5878,8 +5879,8 @@ enum hk_cmd_submit_flag {
 #define HK_CMD_SUBMIT_ALL_SLOW_MASK                                            \
    (HK_CMD_SUBMIT_HAS_VDM | HK_CMD_SUBMIT_HAS_COMPUTE |                        \
     HK_CMD_SUBMIT_HAS_CDM_ATOMICS | HK_CMD_SUBMIT_HAS_ALIAS_SITES |            \
-    HK_CMD_SUBMIT_HAS_SPARSE_SITES | HK_CMD_SUBMIT_HAS_ZCLEAR |                \
-    HK_CMD_SUBMIT_HAS_LEAD_TS |                                                \
+    HK_CMD_SUBMIT_HAS_SPARSE_SITES | HK_CMD_SUBMIT_HAS_SIM_SPARSE_SITES |      \
+    HK_CMD_SUBMIT_HAS_ZCLEAR | HK_CMD_SUBMIT_HAS_LEAD_TS |                     \
     HK_CMD_SUBMIT_HAS_PURE_TS_QRESET | HK_CMD_SUBMIT_HAS_UNORDERED_TS |        \
     HK_CMD_SUBMIT_HAS_COVER_COPIES | HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT |       \
     HK_CMD_SUBMIT_HAS_RT_REPLAY | HK_CMD_SUBMIT_HAS_CCLEAR |                   \
@@ -6929,10 +6930,13 @@ struct hk_cmd_buffer {
       uint8_t heap_slots;
    } submit_summary;
 
-   /* AGX2 reduced-word CDM barrier records emitted while no sparse resource
-    * existed (struct hk_sparse_site), upgraded to the full word at submit
-    * when dev->sparse_used is set (hk_submit_patch_sparse_sites()). */
+   /* AGX2 reduced-word CDM barrier records emitted while no sparse or live
+    * VA-aliasing resource existed (struct hk_sparse_site), upgraded to the
+    * full word at submit when hk_agx2_cdm_alias_active(dev) holds
+    * (hk_submit_patch_sparse_sites()). sparse_patched (atomic) is set once
+    * written so repeated submissions neither re-lock nor bump pack_gen. */
    struct util_dynarray sparse_sites;
+   uint32_t sparse_patched;
 
    /* Gen9/G17P lazy-decompressed COLOR_ATTACHMENT | STORAGE tracking. */
    struct hk_g17p_storage_cmd_state g17p_storage;
@@ -7033,9 +7037,9 @@ hk_cmd_buffer_drop_alias_sites(struct hk_cmd_buffer *cmd, const void *from,
 }
 
 /* A patch site: the stream word of an AGX2 barrier record emitted with the
- * reduced flag word while the device held no sparse resource. `value` is
- * the full-word record, written at submit when a sparse resource exists by
- * then (hk_submit_patch_sparse_sites()). */
+ * reduced flag word while hk_agx2_cdm_alias_active(dev) was false. `value` is
+ * the full-word record, written at end/submit when a sparse or VA-aliasing
+ * resource exists by then (hk_submit_patch_sparse_sites()). */
 struct hk_sparse_site {
    uint32_t *word;
    uint32_t value;
@@ -7290,11 +7294,27 @@ void hk_cdm_note_sparse_site(struct hk_cs *cs, uint32_t *word);
 
 void hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd);
 
-/* Writes each submitted command buffer's sparse patch sites, once
- * dev->sparse_used is set: an upgrade only strengthens the record. */
+/* Writes each submitted command buffer's AGX2 reduced-word patch sites once
+ * hk_agx2_cdm_alias_active(dev) holds: an upgrade only strengthens the
+ * record. */
 void hk_submit_patch_sparse_sites(struct hk_device *dev,
                                   struct vk_command_buffer *const *cmds,
                                   unsigned count);
+
+/* Upgrades the trailing AGX2 barrier word of a just-emitted fused compute
+ * dispatch to 0xfffff when the submit-pack snapshot requires full barriers
+ * (unresolved wait or 1 -> 0 va_alias_resources drop mid-pack). */
+static inline void
+hk_pack_apply_forced_agx2_barrier(struct hk_cs *cs,
+                                  bool force_full_agx2_barriers)
+{
+   if (unlikely(force_full_agx2_barriers)) {
+      uint32_t *tail_w = (uint32_t *)cs->current - 1;
+      assert((*tail_w >> 29) == AGX_CDM_BLOCK_TYPE_BARRIER);
+      *tail_w = AGX_CDM_BARRIER_FULL_WORD |
+                (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
+   }
+}
 
 enum hk_lazy_twin_site_kind {
    HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,

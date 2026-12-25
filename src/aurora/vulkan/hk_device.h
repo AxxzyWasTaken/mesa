@@ -850,8 +850,10 @@ struct hk_device {
       simple_mtx_t lock;
    } scratch;
 
-   /* Set once the device creates a sparse buffer or image; the CDM barrier
-    * then keeps the full word (hk_cdm_cache_flush). */
+   /* Set once the device creates a sparse buffer or image; sparse residency
+    * fast-clear opt-outs (hk_cclear, hk_zclear) check this directly, while
+    * AGX2 CDM barriers check hk_agx2_cdm_alias_active() so non-sparse
+    * second-VA resources also take the full barrier word. */
    uint32_t sparse_used;
 
    uint32_t perftest;
@@ -945,6 +947,34 @@ hk_cdm_alias_scope(const struct hk_device *dev)
    return hk_va_tagged_caches(dev->dev.chip) &&
           (agx_cdm_ordering_memory_scope(&dev->dev) ||
            dev->may_alias_memory || p_atomic_read(&dev->alias_live));
+}
+
+/* On AGX2 (M1/M2), CDM barrier records upgrade to the full word (0xfffff)
+ * once a sparse resource has been used or while any resource with a second
+ * GPU virtual address is live (capture-and-replay buffers, imported
+ * fd/dma-buf memory, or aliasing host imports in va_alias_resources).
+ *
+ * Unlike sparse_used (sticky for sparse residency), va_alias_resources is a
+ * live refcount so newly recorded streams return to reduced 0x170/0x1ff
+ * barriers once transient aliasing resources are destroyed (command buffers
+ * already patched in place keep 0xfffff until reset). */
+static inline bool
+hk_agx2_cdm_alias_active(const struct hk_device *dev)
+{
+   return p_atomic_read(&dev->sparse_used) != 0 ||
+          p_atomic_read(&dev->va_alias_resources) != 0;
+}
+
+/* Single AGX2 snapshot shared by the submit-pack cache key and any fused AGX2
+ * dispatch emitted by hk_pack_runs(). Always false on non-AGX2 chips so
+ * transient VA-aliasing resources never split AGX3 pack-cache keys. */
+static inline bool
+hk_pack_agx2_full_barrier_snapshot(const struct hk_device *dev,
+                                   const struct hk_queue *queue)
+{
+   return agx_chip_command_stream_generation(dev->dev.chip) ==
+             AGX_CS_GENERATION_AGX2 &&
+          (hk_agx2_cdm_alias_active(dev) || queue->force_full_agx2_barriers);
 }
 
 /* Whether the CDM strong flush has a memory-scoped form, which memory

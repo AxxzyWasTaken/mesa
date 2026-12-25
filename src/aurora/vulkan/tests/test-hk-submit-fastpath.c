@@ -78,6 +78,18 @@ test_submit_flags(void)
    assert(feat_cb.submit_flags ==
           (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_SPARSE_SITES));
 
+   /* Simultaneous-use CB with unpatched sparse_sites sets SIM_SPARSE_SITES
+    * too so submit packing synchronizes with concurrent patching; already-
+    * patched CBs clear both bits. */
+   feat_cb.usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_SPARSE_SITES |
+           HK_CMD_SUBMIT_HAS_SIM_SPARSE_SITES));
+   p_atomic_set(&feat_cb.sparse_patched, 1);
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags == HK_CMD_SUBMIT_FLAGS_VALID);
+
    init_cmd(&feat_cb, &dev);
    feat_cb.zclear.has_passes = true;
    hk_cmd_buffer_finalize_submit_flags(&feat_cb);

@@ -953,8 +953,9 @@ agx_chip_is_agx3_single_die(enum agx_chip chip)
  * (unk_0..8, PBE/texture-cache maintenance included) applies to every
  * admitted AGX2 command-stream chip (G13/G14); non-AGX2 chips keep the full
  * word. The word alone does not decide when a barrier is emitted, and a
- * device that created a sparse resource upgrades to the full word at emit or
- * submit (hk_cdm_flush(), hk_submit_patch_sparse_sites()). */
+ * device that holds a sparse or live VA-aliasing resource upgrades to the
+ * full word at emit or submit (hk_cdm_flush(),
+ * hk_submit_patch_sparse_sites()). */
 static inline uint32_t
 agx2_cdm_barrier_default_word(enum agx_chip chip)
 {
@@ -976,8 +977,8 @@ agx2_cdm_barrier_ssbo_word(uint32_t default_word)
 }
 
 /* The word emitted at a tracked compute dependency (hk_cdm_flush()): the
- * full word once the device holds a sparse resource or under
- * fullcdmbarrier, the caller-selected chip word otherwise. */
+ * full word while the device holds a sparse or live VA-aliasing resource or
+ * under fullcdmbarrier, the caller-selected chip word otherwise. */
 static inline uint32_t
 agx2_cdm_barrier_emit_word(uint32_t default_word, bool sparse_used,
                            bool force_full)

@@ -1086,6 +1086,77 @@ test_cover_consumers_gates_unsignalled_wait_scan(void)
    fixture_finish(&f);
 }
 
+static void
+test_agx2_sparse_sites_unmaterialized_wait(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   f.pdev.dev.chip = AGX_CHIP_G13G;
+   f.dev.dev.chip = AGX_CHIP_G13G;
+   u_rwlock_init(&f.dev.host_alias.patch_lock);
+
+   const uint32_t weak_word =
+      AGX_CDM_BARRIER_SSBO_WORD | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
+   const uint32_t full_word =
+      AGX_CDM_BARRIER_FULL_WORD | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
+
+   uint32_t stream_word = weak_word;
+   struct hk_sparse_site site = {
+      .word = &stream_word,
+      .value = full_word,
+   };
+   struct recording r;
+   init_recording(&f, &r);
+   r.cs.type = HK_CS_CDM;
+   r.cs.sync.kind = HK_SYNC_COMPUTE;
+   r.cmd.sparse_sites.data = &site;
+   r.cmd.sparse_sites.size = sizeof(site);
+   r.cmd.sparse_sites.capacity = sizeof(site);
+   hk_cmd_buffer_finalize_submit_flags(&r.cmd);
+   EXPECT((r.cmd.submit_flags & HK_CMD_SUBMIT_HAS_SPARSE_SITES) != 0);
+
+   /* 1. Materialized external wait with may_alias_memory=true must NOT force
+    *    an eager full-word upgrade while va_alias_resources == 0. */
+   f.dev.may_alias_memory = true;
+   struct vk_drm_syncobj mat;
+   struct vk_sync_wait mat_wait =
+      init_wait(&mat, VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE, 3);
+   publish_point(mat.syncobj, 3);
+   CHECK(submit_recording(&f, &r, 1, &mat_wait) == VK_SUCCESS);
+   EXPECT(stream_word == weak_word);
+   EXPECT(p_atomic_read(&r.cmd.sparse_patched) == 0);
+   signal_point(mat.syncobj, 3);
+   retire_queue(&f);
+
+   /* 2. Unmaterialized wait with may_alias_memory=false must NOT upgrade. */
+   f.dev.may_alias_memory = false;
+   struct vk_drm_syncobj unmat_no_alias;
+   struct vk_sync_wait unmat_wait0 =
+      init_wait(&unmat_no_alias, VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE, 4);
+   CHECK(submit_recording(&f, &r, 1, &unmat_wait0) == VK_SUCCESS);
+   EXPECT(stream_word == weak_word);
+   EXPECT(p_atomic_read(&r.cmd.sparse_patched) == 0);
+   publish_point(unmat_no_alias.syncobj, 4);
+   signal_point(unmat_no_alias.syncobj, 4);
+   retire_queue(&f);
+
+   /* 3. Unmaterialized wait with may_alias_memory=true MUST patch sparse_sites
+    *    to 0xfffff so a VA-aliasing resource created before host signal sees
+    *    full barriers. */
+   f.dev.may_alias_memory = true;
+   struct vk_drm_syncobj unmat_alias;
+   struct vk_sync_wait unmat_wait1 =
+      init_wait(&unmat_alias, VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE, 5);
+   CHECK(submit_recording(&f, &r, 1, &unmat_wait1) == VK_SUCCESS);
+   EXPECT(stream_word == full_word);
+   EXPECT(p_atomic_read(&r.cmd.sparse_patched) == 1);
+   EXPECT(!f.queue->force_full_agx2_barriers);
+
+   u_rwlock_destroy(&f.dev.host_alias.patch_lock);
+   vk_object_base_finish(&r.cmd.vk.base);
+   fixture_finish(&f);
+}
+
 int
 main(void)
 {
@@ -1106,6 +1177,8 @@ main(void)
        test_submit_wait_classification_single_pass_and_cache},
       {"cover consumers gate unsignalled wait scan",
        test_cover_consumers_gates_unsignalled_wait_scan},
+      {"agx2 sparse_sites unmaterialized wait",
+       test_agx2_sparse_sites_unmaterialized_wait},
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(tests); i++) {
