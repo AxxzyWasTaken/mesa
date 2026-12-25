@@ -31706,23 +31706,85 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
           nir->info.stage == MESA_SHADER_FRAGMENT ||
           nir->info.stage == MESA_SHADER_VERTEX) &&
          !(agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL));
+      const bool agx2_gfx_hoist =
+         agx2_main &&
+         (nir->info.stage == MESA_SHADER_VERTEX ||
+          nir->info.stage == MESA_SHADER_FRAGMENT) &&
+         !(agx_compiler_debug & AGX_DBG_NOSCHED) &&
+         !(nir->info.stage == MESA_SHADER_VERTEX &&
+           agx_shader_profile(nir)->skin_shadow);
+      const unsigned agx2_hoist_window = agx2_gfx_hoist ? AGX_HOIST_WINDOW : 0;
+      const unsigned agx2_hoist_ra_cap =
+         agx2_gfx_hoist ? AGX_HOIST_RA_CAP_TIER_SAFE : 0;
       const struct agx_shader_info saved_out = *out;
       const struct agx_shader_key saved_key = *key;
       const unsigned prefix = binary->size;
-      struct agx_pre_ilp_snapshot snap = {0};
+      struct agx_pre_ilp_snapshot snap = {.keep_schedules = agx2_gfx_hoist};
       enum agx_m5_sample_sched_mode agx2_sched_mode =
          AGX_M5_SAMPLE_SCHED_DEFAULT;
+      unsigned agx2_hoist_max_dist = 0;
       bool r = agx_compile_function_nir_ex(
          nir, impl, key, binary, out, offset_out, 0, AGX_SAMPLED_CAP_DENSE,
          rt_budget, opt_select_shifted_half, did_select_shifted_half, 0, false,
-         AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0, NULL, NULL,
-         (agx2_cs_spill_retry || agx2_occ_remat) ? &snap : NULL, NULL);
+         AGX_M5_SAMPLE_SCHED_DEFAULT, agx2_hoist_window, agx2_hoist_ra_cap, 0,
+         0, 0, agx2_gfx_hoist ? &agx2_hoist_max_dist : NULL, NULL,
+         (agx2_cs_spill_retry || agx2_occ_remat || agx2_gfx_hoist) ? &snap
+                                                                   : NULL,
+         NULL);
       const unsigned agx2_max_threads =
          agx_occupancy_for_register_count(0).max_threads;
       const unsigned agx2_cur_threads =
          (r && out->nr_gprs)
             ? agx_occupancy_for_register_count(out->nr_gprs).max_threads
             : agx2_max_threads;
+      /* Guard AGX2 VS/FS load hoisting against any refusal, new spill, or
+       * static occupancy-tier drop using the cached post-schedule snapshot. */
+      if (agx2_gfx_hoist &&
+          (!r || (agx2_hoist_max_dist > 0 &&
+                  (agx_spill_ops(&out->stats) > 0 ||
+                   agx2_cur_threads < agx2_max_threads) &&
+                  out->stats.instrs <= AGX_MAX_TRIAL_INSTRS))) {
+         struct util_dynarray trial = {0};
+         char refusal[AGX_REFUSAL_SIZE];
+         bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
+         struct agx_shader_info info = saved_out;
+         struct agx_shader_key trial_key = saved_key;
+         unsigned offset = 0;
+         bool shifted = false;
+         ok = ok && agx_compile_function_nir_ex(
+            nir, impl, &trial_key, &trial, &info, &offset, 0,
+            AGX_SAMPLED_CAP_DENSE, rt_budget, opt_select_shifted_half, &shifted,
+            0, false, AGX_M5_SAMPLE_SCHED_DEFAULT, 0, 0, 0, 0, 0, NULL, NULL,
+            &snap, NULL);
+         bool take_unhoisted = !r && ok;
+         if (r && ok) {
+            const unsigned cur_spills = agx_spill_ops(&out->stats);
+            const unsigned trial_spills = agx_spill_ops(&info.stats);
+            const unsigned trial_threads =
+               info.nr_gprs
+                  ? agx_occupancy_for_register_count(info.nr_gprs).max_threads
+                  : agx2_max_threads;
+            const bool spill_fix =
+               trial_spills < cur_spills && trial_threads >= agx2_cur_threads &&
+               info.scratch_size <= out->scratch_size;
+            const bool occ_fix =
+               trial_spills <= cur_spills && trial_threads > agx2_cur_threads &&
+               info.scratch_size <= out->scratch_size;
+            take_unhoisted = spill_fix || occ_fix;
+         }
+         if (take_unhoisted) {
+            util_dynarray_fini(binary);
+            *binary = trial;
+            *key = trial_key;
+            *out = info;
+            *offset_out = offset;
+            if (did_select_shifted_half)
+               *did_select_shifted_half = shifted;
+            r = true;
+         } else {
+            agx_drop_trial(&trial, refusal);
+         }
+      }
       /* Pressure-first scheduling (agx_pressure_schedule + agx_ilp_schedule,
        * without agx_hoist_loads) for spilling AGX2 compute shaders or
        * non-spilling shaders below max occupancy where occupancy improves

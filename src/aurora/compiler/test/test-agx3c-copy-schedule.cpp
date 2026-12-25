@@ -983,18 +983,160 @@ TEST(M5CopySchedule, AGX3BFragmentNonRelocatableSamplesStayInOrder)
 
 TEST(M5CopySchedule, AGX2FragmentHoistsWithinFullOccupancy)
 {
-   for (unsigned live : {0u, 64u}) {
+   /* AGX2 fragment sample ILP hoists both shadow and non-shadow samples within
+    * the shader's static occupancy tier (104h full occupancy when live==0, and
+    * sub-peak batching below step_top - 16 when live==64), while refusing to
+    * grow near the 256-half spill ceiling (live==120 -> >232 halves). */
+   for (bool shadow : {true, false}) {
       EXPECT_EQ(emit_frag_samples_and_count(
                    AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13X, AGX_DIM_2D_ARRAY,
                    FRAG_SAMPLE_TEX, FRAG_DESC_IMM, AGX_LOD_MODE_AUTO_LOD,
-                   false, false, live, true),
-                live ? 1u : 5u);
+                   false, false, 0, shadow),
+                5u);
+      EXPECT_EQ(emit_frag_samples_and_count(
+                   AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13X, AGX_DIM_2D_ARRAY,
+                   FRAG_SAMPLE_TEX, FRAG_DESC_IMM, AGX_LOD_MODE_AUTO_LOD,
+                   false, false, 64, shadow),
+                5u);
+      EXPECT_EQ(emit_frag_samples_and_count(
+                   AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13X, AGX_DIM_2D_ARRAY,
+                   FRAG_SAMPLE_TEX, FRAG_DESC_IMM, AGX_LOD_MODE_AUTO_LOD,
+                   false, false, 96, shadow),
+                5u);
    }
-   EXPECT_EQ(emit_frag_samples_and_count(
-                AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13X, AGX_DIM_2D_ARRAY,
-                FRAG_SAMPLE_TEX, FRAG_DESC_IMM, AGX_LOD_MODE_AUTO_LOD,
-                false, false, 0),
-             1u);
+}
+
+TEST(M5CopySchedule, AGX2VertexAndFragmentLoadSampleIlpAndSafety)
+{
+   /* 1. AGX2 vertex loop with 4 independent device loads batches loads ahead
+    *    of consumers within the 104-half static occupancy tier. */
+   {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_VERTEX, true);
+      s.key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+      s.key.dev.chip = AGX_CHIP_G13G;
+
+      agx_builder *b = s.b;
+      b->cursor = agx_after_block(s.body);
+      agx_index base = agx_preload(b, agx_register(2, AGX_SIZE_64));
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index v = agx_temp(b->shader, AGX_SIZE_32);
+         agx_device_load_to(b, v, base, agx_immediate(i), AGX_FORMAT_I32, 1, 2,
+                            false);
+         acc = agx_fadd(b, acc, v);
+      }
+      agx_unit_test(b, acc);
+
+      agx_ilp_schedule(b->shader);
+      unsigned loads_before_fadd = 0;
+      agx_foreach_instr_in_block(s.body, I) {
+         if (I->op == AGX_OPCODE_FADD)
+            break;
+         loads_before_fadd += (I->op == AGX_OPCODE_DEVICE_LOAD);
+      }
+      EXPECT_GE(loads_before_fadd, 2u);
+      ralloc_free(s.mem);
+   }
+
+   /* 2. AGX2 fragment shader with 3 independent samples batches them when safe,
+    *    but preserves pressure order when discard/sample_mask, WAIT_PIX, or
+    *    any_interlock is present. */
+   enum Guard { NONE, DISCARD, WAIT_PIX, INTERLOCK };
+   for (Guard guard : {NONE, DISCARD, WAIT_PIX, INTERLOCK}) {
+      SCOPED_TRACE(guard);
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_FRAGMENT, false);
+      s.key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+      s.key.dev.chip = AGX_CHIP_G13G;
+      if (guard == INTERLOCK)
+         s.b->shader->any_interlock = true;
+
+      agx_builder *b = s.b;
+      b->cursor = agx_after_block(s.body);
+      agx_index uv = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      if (guard == WAIT_PIX)
+         agx_wait_pix(b, 0xC);
+      if (guard == DISCARD)
+         agx_sample_mask(b, agx_immediate(0xff), agx_mov_imm(b, 16, 1));
+      for (unsigned i = 0; i < 3; ++i) {
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = uv;
+         col->src[1] = agx_mov_imm(b, 32, i + 1);
+         agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_texture_sample_to(b, texel, coords, agx_immediate(0),
+                               agx_immediate(0), agx_immediate(i),
+                               agx_immediate(0), agx_null(), AGX_DIM_2D,
+                               AGX_LOD_MODE_AUTO_LOD, 0xf, false, false, false,
+                               AGX_GATHER_NONE, false);
+         agx_instr *sp = agx_split(b, 4, texel);
+         for (unsigned k = 0; k < 4; ++k) {
+            sp->dest[k] = agx_temp(b->shader, AGX_SIZE_32);
+            acc = agx_fadd(b, acc, sp->dest[k]);
+         }
+      }
+      agx_unit_test(b, acc);
+
+      agx_ilp_schedule(b->shader);
+      unsigned samples_before_fadd = 0;
+      agx_foreach_instr_in_block(s.body, I) {
+         if (I->op == AGX_OPCODE_FADD)
+            break;
+         samples_before_fadd += (I->op == AGX_OPCODE_TEXTURE_SAMPLE);
+      }
+      if (guard == NONE)
+         EXPECT_EQ(samples_before_fadd, 3u);
+      else
+         EXPECT_EQ(samples_before_fadd, 1u);
+      ralloc_free(s.mem);
+   }
+
+   /* 3. AGX2 9-tap shadow-compare filter (3x3 PCF) issues all 9 shadow
+    *    compares back-to-back ahead of the first accumulation FADD inside the
+    *    104-half static occupancy tier rather than truncating at 6. */
+   {
+      copy_shader s;
+      copy_shader_init(&s, MESA_SHADER_FRAGMENT, false);
+      s.key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+      s.key.dev.chip = AGX_CHIP_G13G;
+
+      agx_builder *b = s.b;
+      b->cursor = agx_after_block(s.body);
+      agx_index u = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index v = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index base_coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, base_coords, 2);
+      col->src[0] = u;
+      col->src[1] = v;
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 9; ++i) {
+         agx_index texel = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_texture_sample_to(
+            b, texel, base_coords, agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_immediate(0), agx_uniform(0, AGX_SIZE_32),
+            AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 0x1, false, true, false,
+            AGX_GATHER_NONE, false);
+         agx_instr *sp = agx_split(b, 4, texel);
+         for (unsigned k = 0; k < 4; ++k)
+            sp->dest[k] = agx_temp(b->shader, AGX_SIZE_32);
+         acc = agx_fadd(b, acc, sp->dest[0]);
+      }
+      agx_unit_test(b, acc);
+      agx_validate(b->shader, "agx2 9-tap shadow before");
+
+      agx_ilp_schedule(b->shader);
+      agx_validate(b->shader, "agx2 9-tap shadow after");
+      unsigned samples_before_fadd = 0;
+      agx_foreach_instr_in_block(s.body, I) {
+         if (I->op == AGX_OPCODE_FADD)
+            break;
+         samples_before_fadd += (I->op == AGX_OPCODE_TEXTURE_SAMPLE);
+      }
+      EXPECT_EQ(samples_before_fadd, 9u);
+      ralloc_free(s.mem);
+   }
 }
 
 /* AGX3B fragment occupancy cap stops at 184 halves (highest step in the
@@ -1785,10 +1927,10 @@ block_peak_halves(agx_context *ctx, agx_block *block)
    return peak;
 }
 
-/* AGX3B straight-line fragment blocks with >= 2 relocatable samples and >= 3
- * SFU ops hoist texture samples ahead of independent pre-sample ALU and
- * interleave independent SFU chains across channels inside the occupancy step;
- * AGX2 (G13G) stays unchanged. */
+/* AGX3B and AGX2 straight-line fragment blocks with >= 2 relocatable samples
+ * and >= 3 SFU ops hoist texture samples ahead of independent pre-sample ALU
+ * and interleave independent SFU chains across channels inside the occupancy
+ * step. */
 TEST(M5CopySchedule, Agx3bFragmentTwoSamplesSfuHoistAndInterleave)
 {
    for (unsigned enc_idx = 0; enc_idx < 2; ++enc_idx) {
@@ -1858,13 +2000,8 @@ TEST(M5CopySchedule, Agx3bFragmentTwoSamplesSfuHoistAndInterleave)
             break;
          rcps_before_first_log2 += I->op == AGX_OPCODE_RCP;
       }
-      if (enc_idx == 0) {
-         EXPECT_EQ(samples_before_first_fmul, 2u);
-         EXPECT_EQ(rcps_before_first_log2, 3u);
-      } else {
-         EXPECT_EQ(samples_before_first_fmul, 0u);
-         EXPECT_EQ(rcps_before_first_log2, 1u);
-      }
+      EXPECT_EQ(samples_before_first_fmul, 2u);
+      EXPECT_EQ(rcps_before_first_log2, 3u);
       ralloc_free(s.mem);
    }
 }
@@ -2686,7 +2823,8 @@ TEST(M5CopySchedule, AGX3BFragmentMultiSampleInterleavesPostSampleSfu)
    const cfg cases[] = {
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false, true},
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, true, false},
-      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false, false},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, false, true},
+      {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G, true, false},
    };
 
    for (const cfg &c : cases) {
@@ -2700,8 +2838,12 @@ TEST(M5CopySchedule, AGX3BFragmentMultiSampleInterleavesPostSampleSfu)
 
       agx_index c2d = make_2d_coords(b, 2, 4);
 
-      if (c.with_discard)
-         agx_sample_mask_agx3(b, agx_immediate(0xff), agx_immediate(1), 0);
+      if (c.with_discard) {
+         if (c.enc == AGX_ISA_ENCODING_AGX2)
+            agx_sample_mask(b, agx_immediate(0xff), agx_mov_imm(b, 16, 1));
+         else
+            agx_sample_mask_agx3(b, agx_immediate(0xff), agx_immediate(1), 0);
+      }
 
       agx_index acc = agx_mov_imm(b, 32, 0);
       for (unsigned i = 0; i < 4; ++i) {
@@ -2751,11 +2893,7 @@ TEST(M5CopySchedule, AGX3BFragmentMultiSampleInterleavesPostSampleSfu)
             st_pos = pos;
          pos++;
       }
-      if (c.enc == AGX_ISA_ENCODING_AGX3B) {
-         EXPECT_EQ(samples_before_first_sfu, 4u);
-      } else {
-         EXPECT_EQ(samples_before_first_sfu, 1u);
-      }
+      EXPECT_EQ(samples_before_first_sfu, 4u);
       EXPECT_LT(blend_wait_pos, ld_blend_pos);
       EXPECT_LT(ld_blend_pos, trail_wait_pos);
       EXPECT_LT(trail_wait_pos, st_pos);
