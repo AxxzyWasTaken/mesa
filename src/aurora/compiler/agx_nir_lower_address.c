@@ -142,11 +142,13 @@ iand_offset_feeds_const_reassoc(nir_def *off_def, unsigned format_shift,
    return false;
 }
 
+static unsigned known_trailing_zeros(nir_scalar s, unsigned depth);
+
 static void
 peel_scaled_u32(nir_builder *b, const struct lower_address_options *options,
-                nir_scalar *offset, uint8_t *shift, unsigned max_shift,
-                bool sign_extend, bool allow_byte_index, bool access_in_bounds,
-                bool allow_iand_peel)
+                nir_scalar *offset, uint8_t *shift, unsigned min_shift,
+                unsigned max_shift, bool sign_extend, bool allow_byte_index,
+                bool access_in_bounds, bool allow_iand_peel)
 {
    nir_scalar value = nir_scalar_chase_movs(*offset);
    if (!nir_scalar_is_alu(value))
@@ -201,24 +203,87 @@ peel_scaled_u32(nir_builder *b, const struct lower_address_options *options,
       return;
    }
 
-   if (op != nir_op_imul)
-      return;
+   if (op == nir_op_imul) {
+      for (unsigned i = 0; i < 2; i++) {
+         nir_scalar factor = nir_scalar_chase_alu_src(value, i);
+         if (!nir_scalar_is_const(factor))
+            continue;
 
-   for (unsigned i = 0; i < 2; i++) {
-      nir_scalar factor = nir_scalar_chase_alu_src(value, i);
-      if (!nir_scalar_is_const(factor))
-         continue;
+         const uint64_t raw = nir_scalar_as_uint(factor);
+         if (util_is_power_of_two_nonzero(raw)) {
+            const unsigned amount = util_logbase2(raw);
+            if (amount <= max_shift) {
+               take_scaled(b, options, value,
+                           nir_scalar_chase_alu_src(value, 1 - i), amount,
+                           sign_extend, allow_byte_index, access_in_bounds,
+                           offset, shift);
+               return;
+            }
+         }
 
-      const uint64_t raw = nir_scalar_as_uint(factor);
-      if (!util_is_power_of_two_nonzero(raw))
-         continue;
+         /* Factor out trailing zero bits from an aligned 32-bit stride (e.g.
+          * vec3 stride 12 = 3 * 4 or checked-offset struct stride 24/48/64)
+          * when hardware scaling is required (AGX2, M5, signed LEAs, and
+          * global atomics) and the product provably cannot wrap. */
+         if (min_shift > 0 && (!allow_byte_index || sign_extend) &&
+             value.def->bit_size == 32 && list_is_singular(&value.def->uses)) {
+            const uint32_t raw32 = (uint32_t)raw;
+            if (raw32 != 0 &&
+                (!sign_extend || raw32 <= (uint32_t)INT32_MAX)) {
+               const unsigned tz = (unsigned)__builtin_ctz(raw32);
+               const unsigned amount = MIN2(tz, max_shift);
+               if (amount >= min_shift && amount < 32u) {
+                  nir_scalar x = nir_scalar_chase_alu_src(value, 1 - i);
+                  const bool checked =
+                     options->checked_offsets && !access_in_bounds;
+                  nir_alu_instr *alu = nir_def_as_alu(value.def);
+                  const bool flag_ok =
+                     !checked &&
+                     (sign_extend ? alu->no_signed_wrap : alu->no_unsigned_wrap);
+                  const uint32_t limit =
+                     (sign_extend ? (uint32_t)INT32_MAX : UINT32_MAX) / raw32;
+                  const bool exact =
+                     flag_ok ||
+                     nir_unsigned_upper_bound(options->shader,
+                                              lower_address_ranges(options),
+                                              x) <= limit;
+                  if (exact) {
+                     const uint32_t m = raw32 >> amount;
+                     nir_def *xd = nir_channel(b, x.def, x.comp);
+                     nir_def *scaled =
+                        util_is_power_of_two_nonzero(m)
+                           ? nir_ishl_imm(b, xd, util_logbase2(m))
+                           : nir_imul_imm(b, xd, m);
+                     *offset = nir_get_scalar(scaled, 0);
+                     *shift = amount;
+                     return;
+                  }
+               }
+            }
+         }
+         break;
+      }
+   }
 
-      const unsigned amount = util_logbase2(raw);
-      if (amount <= max_shift)
-         take_scaled(b, options, value, nir_scalar_chase_alu_src(value, 1 - i),
-                     amount, sign_extend, allow_byte_index, access_in_bounds,
-                     offset, shift);
-      return;
+   /* General aligned 32-bit offset peeling for targets/ops without unscaled
+    * byte indices (AGX2, M5, signed LEAs, and global atomics on all GPUs):
+    * any aligned 32-bit expression (e.g. wrapping x * 12, (x << 4) | 4,
+    * (x << 4) + 8) satisfies ext(v) == ext(v >> amount) << amount bit-for-bit
+    * across all 2^32 inputs. */
+   if (min_shift > 0 && allow_iand_peel && (!allow_byte_index || sign_extend) &&
+       value.def->bit_size == 32 &&
+       (op == nir_op_imul || op == nir_op_iadd || op == nir_op_isub ||
+        op == nir_op_ior || op == nir_op_ixor || op == nir_op_uadd_sat ||
+        op == nir_op_imadshl_agx || op == nir_op_bcsel)) {
+      const unsigned tz = known_trailing_zeros(value, 6);
+      const unsigned amount = MIN2(tz, max_shift);
+      if (amount >= min_shift && amount < 32u) {
+         nir_def *v = nir_channel(b, value.def, value.comp);
+         *offset = nir_get_scalar(
+            sign_extend ? nir_ishr_imm(b, v, amount) : nir_ushr_imm(b, v, amount),
+            0);
+         *shift = amount;
+      }
    }
 }
 
@@ -257,7 +322,7 @@ peel_u2u64_index(nir_builder *b, const struct lower_address_options *options,
    const bool allow_iand_peel =
       options->byte_offsets ||
       !iand_offset_feeds_const_reassoc(wide.def, format_shift, max_shift);
-   peel_scaled_u32(b, options, narrow, shift, max_shift, false,
+   peel_scaled_u32(b, options, narrow, shift, format_shift, max_shift, false,
                    allow_byte_index, access_in_bounds, allow_iand_peel);
    return true;
 }
@@ -1073,13 +1138,32 @@ build_split_carry_offset(nir_builder *b, const struct split_carry_match *sc)
 /* Match `bcsel(uge(N, K), iadd(N, -M), 0)` or `bcsel(ult(N, K), 0, iadd(N, -M))`
  * with `0 < M <= K`: when N >= K, N - M does not underflow and is at most
  * UINT32_MAX - M; when N < K, the result is 0. */
-static bool u32_limit_upper_bound_rec(nir_scalar limit, unsigned depth,
+static bool u32_limit_upper_bound_rec(const struct lower_address_options *options,
+                                      nir_scalar limit, unsigned depth,
                                       uint32_t *max_out);
 
 static bool
-u32_limit_upper_bound(nir_scalar limit, uint32_t *max_out)
+u32_limit_upper_bound(const struct lower_address_options *options,
+                      nir_scalar limit, uint32_t *max_out)
 {
-   return u32_limit_upper_bound_rec(limit, 8, max_out);
+   limit = nir_scalar_chase_movs(limit);
+   if (limit.def->bit_size != 32)
+      return false;
+
+   uint32_t custom_ub = UINT32_MAX;
+   const bool have_custom =
+      u32_limit_upper_bound_rec(options, limit, 8, &custom_ub);
+   const uint32_t nir_ub = nir_unsigned_upper_bound(
+      options->shader, lower_address_ranges(options), limit);
+   if (have_custom) {
+      *max_out = MIN2(custom_ub, nir_ub);
+      return true;
+   }
+   if (nir_ub < UINT32_MAX) {
+      *max_out = nir_ub;
+      return true;
+   }
+   return false;
 }
 
 static bool
@@ -1093,7 +1177,8 @@ block_is_loop_header(const nir_block *block)
 }
 
 static bool
-u32_limit_upper_bound_rec(nir_scalar limit, unsigned depth, uint32_t *max_out)
+u32_limit_upper_bound_rec(const struct lower_address_options *options,
+                          nir_scalar limit, unsigned depth, uint32_t *max_out)
 {
    limit = nir_scalar_chase_movs(limit);
    if (limit.def->bit_size != 32)
@@ -1104,32 +1189,59 @@ u32_limit_upper_bound_rec(nir_scalar limit, unsigned depth, uint32_t *max_out)
       return true;
    }
 
-   if (!depth)
+   if (!depth) {
+      const uint32_t nir_ub = nir_unsigned_upper_bound(
+         options->shader, lower_address_ranges(options), limit);
+      if (nir_ub < UINT32_MAX) {
+         *max_out = nir_ub;
+         return true;
+      }
       return false;
+   }
 
    /* Acyclic merge phis (non-loop-header, e.g. if/else chains selecting small
     * constants like cascade indices 0..3): upper bound is max over all arms. */
    nir_instr *def_instr = nir_def_instr(limit.def);
    if (def_instr->type == nir_instr_type_phi) {
       nir_phi_instr *phi = nir_instr_as_phi(def_instr);
-      if (block_is_loop_header(def_instr->block) ||
-          exec_list_is_empty(&phi->srcs) ||
-          exec_list_length(&phi->srcs) > 8)
-         return false;
-      uint32_t best = 0;
-      nir_foreach_phi_src(ps, phi) {
-         uint32_t arm_ub = 0;
-         if (!u32_limit_upper_bound_rec(
-                nir_get_scalar(ps->src.ssa, limit.comp), depth - 1, &arm_ub))
-            return false;
-         best = MAX2(best, arm_ub);
+      if (!block_is_loop_header(def_instr->block) &&
+          !exec_list_is_empty(&phi->srcs) &&
+          exec_list_length(&phi->srcs) <= 8) {
+         uint32_t best = 0;
+         bool all_ok = true;
+         nir_foreach_phi_src(ps, phi) {
+            uint32_t arm_ub = 0;
+            if (!u32_limit_upper_bound_rec(
+                   options, nir_get_scalar(ps->src.ssa, limit.comp), depth - 1,
+                   &arm_ub)) {
+               all_ok = false;
+               break;
+            }
+            best = MAX2(best, arm_ub);
+         }
+         if (all_ok) {
+            *max_out = best;
+            return true;
+         }
       }
-      *max_out = best;
-      return true;
+      const uint32_t nir_ub = nir_unsigned_upper_bound(
+         options->shader, lower_address_ranges(options), limit);
+      if (nir_ub < UINT32_MAX) {
+         *max_out = nir_ub;
+         return true;
+      }
+      return false;
    }
 
-   if (!nir_scalar_is_alu(limit))
+   if (!nir_scalar_is_alu(limit)) {
+      const uint32_t nir_ub = nir_unsigned_upper_bound(
+         options->shader, lower_address_ranges(options), limit);
+      if (nir_ub < UINT32_MAX) {
+         *max_out = nir_ub;
+         return true;
+      }
       return false;
+   }
 
    const nir_op op = nir_scalar_alu_op(limit);
    if (op == nir_op_iand) {
@@ -1140,15 +1252,21 @@ u32_limit_upper_bound_rec(nir_scalar limit, unsigned depth, uint32_t *max_out)
             return true;
          }
       }
+      const uint32_t nir_ub = nir_unsigned_upper_bound(
+         options->shader, lower_address_ranges(options), limit);
+      if (nir_ub < UINT32_MAX) {
+         *max_out = nir_ub;
+         return true;
+      }
       return false;
    }
 
    if (op == nir_op_umin) {
       uint32_t ub0 = UINT32_MAX, ub1 = UINT32_MAX;
-      bool ok0 = u32_limit_upper_bound_rec(nir_scalar_chase_alu_src(limit, 0),
-                                           depth - 1, &ub0);
-      bool ok1 = u32_limit_upper_bound_rec(nir_scalar_chase_alu_src(limit, 1),
-                                           depth - 1, &ub1);
+      bool ok0 = u32_limit_upper_bound_rec(
+         options, nir_scalar_chase_alu_src(limit, 0), depth - 1, &ub0);
+      bool ok1 = u32_limit_upper_bound_rec(
+         options, nir_scalar_chase_alu_src(limit, 1), depth - 1, &ub1);
       if (ok0 || ok1) {
          *max_out = MIN2(ub0, ub1);
          return true;
@@ -1158,9 +1276,9 @@ u32_limit_upper_bound_rec(nir_scalar limit, unsigned depth, uint32_t *max_out)
 
    if (op == nir_op_imul) {
       uint32_t ub0, ub1;
-      if (u32_limit_upper_bound_rec(nir_scalar_chase_alu_src(limit, 0),
+      if (u32_limit_upper_bound_rec(options, nir_scalar_chase_alu_src(limit, 0),
                                     depth - 1, &ub0) &&
-          u32_limit_upper_bound_rec(nir_scalar_chase_alu_src(limit, 1),
+          u32_limit_upper_bound_rec(options, nir_scalar_chase_alu_src(limit, 1),
                                     depth - 1, &ub1)) {
          uint64_t prod = (uint64_t)ub0 * (uint64_t)ub1;
          if (prod <= UINT32_MAX) {
@@ -1175,7 +1293,7 @@ u32_limit_upper_bound_rec(nir_scalar limit, unsigned depth, uint32_t *max_out)
       nir_scalar sh = nir_scalar_chase_alu_src(limit, 1);
       uint32_t ub0;
       if (nir_scalar_is_const(sh) &&
-          u32_limit_upper_bound_rec(nir_scalar_chase_alu_src(limit, 0),
+          u32_limit_upper_bound_rec(options, nir_scalar_chase_alu_src(limit, 0),
                                     depth - 1, &ub0)) {
          unsigned k = (unsigned)nir_scalar_as_uint(sh) & 31u;
          if (ub0 <= (UINT32_MAX >> k)) {
@@ -1200,7 +1318,11 @@ u32_limit_upper_bound_rec(nir_scalar limit, unsigned depth, uint32_t *max_out)
       if (nir_scalar_is_const(s)) {
          unsigned sh = (unsigned)nir_scalar_as_uint(s) & 31u;
          if (sh > 0) {
-            *max_out = UINT32_MAX >> sh;
+            uint32_t ub0 = UINT32_MAX;
+            u32_limit_upper_bound_rec(options,
+                                      nir_scalar_chase_alu_src(limit, 0),
+                                      depth - 1, &ub0);
+            *max_out = ub0 >> sh;
             return true;
          }
       }
@@ -1209,9 +1331,9 @@ u32_limit_upper_bound_rec(nir_scalar limit, unsigned depth, uint32_t *max_out)
 
    if (op == nir_op_iadd) {
       uint32_t ub0, ub1;
-      if (u32_limit_upper_bound_rec(nir_scalar_chase_alu_src(limit, 0),
+      if (u32_limit_upper_bound_rec(options, nir_scalar_chase_alu_src(limit, 0),
                                     depth - 1, &ub0) &&
-          u32_limit_upper_bound_rec(nir_scalar_chase_alu_src(limit, 1),
+          u32_limit_upper_bound_rec(options, nir_scalar_chase_alu_src(limit, 1),
                                     depth - 1, &ub1)) {
          uint64_t sum = (uint64_t)ub0 + (uint64_t)ub1;
          if (sum <= UINT32_MAX) {
@@ -1224,9 +1346,9 @@ u32_limit_upper_bound_rec(nir_scalar limit, unsigned depth, uint32_t *max_out)
 
    if (op == nir_op_ior) {
       uint32_t ub0, ub1;
-      if (u32_limit_upper_bound_rec(nir_scalar_chase_alu_src(limit, 0),
+      if (u32_limit_upper_bound_rec(options, nir_scalar_chase_alu_src(limit, 0),
                                     depth - 1, &ub0) &&
-          u32_limit_upper_bound_rec(nir_scalar_chase_alu_src(limit, 1),
+          u32_limit_upper_bound_rec(options, nir_scalar_chase_alu_src(limit, 1),
                                     depth - 1, &ub1)) {
          uint32_t m = ub0 | ub1;
          uint32_t mask = m ? (UINT32_MAX >> __builtin_clz(m)) : 0u;
@@ -1241,11 +1363,11 @@ u32_limit_upper_bound_rec(nir_scalar limit, unsigned depth, uint32_t *max_out)
       nir_scalar sh = nir_scalar_chase_alu_src(limit, 3);
       uint32_t ub0, ub1, ub2;
       if (nir_scalar_is_const(sh) &&
-          u32_limit_upper_bound_rec(nir_scalar_chase_alu_src(limit, 0),
+          u32_limit_upper_bound_rec(options, nir_scalar_chase_alu_src(limit, 0),
                                     depth - 1, &ub0) &&
-          u32_limit_upper_bound_rec(nir_scalar_chase_alu_src(limit, 1),
+          u32_limit_upper_bound_rec(options, nir_scalar_chase_alu_src(limit, 1),
                                     depth - 1, &ub1) &&
-          u32_limit_upper_bound_rec(nir_scalar_chase_alu_src(limit, 2),
+          u32_limit_upper_bound_rec(options, nir_scalar_chase_alu_src(limit, 2),
                                     depth - 1, &ub2)) {
          unsigned k = (unsigned)nir_scalar_as_uint(sh) & 31u;
          if (ub2 <= (UINT32_MAX >> k)) {
@@ -1269,15 +1391,22 @@ u32_limit_upper_bound_rec(nir_scalar limit, unsigned depth, uint32_t *max_out)
       return false;
    }
 
-   if (op != nir_op_bcsel)
+   if (op != nir_op_bcsel) {
+      const uint32_t nir_ub = nir_unsigned_upper_bound(
+         options->shader, lower_address_ranges(options), limit);
+      if (nir_ub < UINT32_MAX) {
+         *max_out = nir_ub;
+         return true;
+      }
       return false;
+   }
 
    nir_scalar cond = nir_scalar_chase_movs(nir_scalar_chase_alu_src(limit, 0));
    nir_scalar tval = nir_scalar_chase_movs(nir_scalar_chase_alu_src(limit, 1));
    nir_scalar fval = nir_scalar_chase_movs(nir_scalar_chase_alu_src(limit, 2));
    uint32_t ubt, ubf;
-   if (u32_limit_upper_bound_rec(tval, depth - 1, &ubt) &&
-       u32_limit_upper_bound_rec(fval, depth - 1, &ubf)) {
+   if (u32_limit_upper_bound_rec(options, tval, depth - 1, &ubt) &&
+       u32_limit_upper_bound_rec(options, fval, depth - 1, &ubf)) {
       *max_out = MAX2(ubt, ubf);
       return true;
    }
@@ -1453,8 +1582,6 @@ loop_iv_nonneg_step(nir_loop *loop, nir_scalar rest, uint32_t *step_out)
    return false;
 }
 
-static unsigned known_trailing_zeros(nir_scalar s, unsigned depth);
-
 static unsigned
 src_trailing_zeros(nir_scalar s, unsigned i, unsigned depth)
 {
@@ -1568,7 +1695,8 @@ u32_add_no_wrap(const struct lower_address_options *options,
       return true;
 
    uint32_t max_rest = 0;
-   if (u32_limit_upper_bound(rest, &max_rest) && max_rest <= UINT32_MAX - uc)
+   if (u32_limit_upper_bound(options, rest, &max_rest) &&
+       max_rest <= UINT32_MAX - uc)
       return true;
 
    /* Narrow unsigned extensions (u8/u16 -> u32) cannot wrap when adding small c. */
@@ -1650,7 +1778,7 @@ u32_add_no_wrap(const struct lower_address_options *options,
                     (!continue_on_true && cop == nir_op_uge);
       if (is_ult && scalars_equal(lhs, rest)) {
          uint32_t max_limit = 0;
-         if (u32_limit_upper_bound(rhs, &max_limit)) {
+         if (u32_limit_upper_bound(options, rhs, &max_limit)) {
             if (max_limit == 0 || uc <= UINT32_MAX - (max_limit - 1u))
                return true;
          }
@@ -1746,6 +1874,34 @@ strip_redundant_low_mask(nir_scalar s)
    return s;
 }
 
+/* Prove that `rest | uc == rest + uc` with no 32-bit unsigned wrap: either
+ * every set bit of `uc` lies below `rest`'s known trailing zero bits, or
+ * range analysis proves no possibly-set bit of `rest` overlaps `uc` and
+ * `ub_rest + uc <= UINT32_MAX`. */
+static bool
+u32_ior_no_overlap(const struct lower_address_options *options,
+                   nir_scalar rest, uint32_t uc)
+{
+   if (uc == 0)
+      return true;
+
+   const unsigned tz = known_trailing_zeros(rest, 6);
+   if (tz >= 32u || (tz > 0 && uc < (1u << tz)))
+      return true;
+
+   uint32_t ub_rest = 0;
+   if (u32_limit_upper_bound(options, rest, &ub_rest)) {
+      const uint32_t high_mask =
+         ub_rest ? (UINT32_MAX >> __builtin_clz(ub_rest)) : 0u;
+      const uint32_t low_zero = tz >= 32u ? UINT32_MAX : ((1u << tz) - 1u);
+      const uint32_t possible_ones = high_mask & ~low_zero;
+      if ((possible_ones & uc) == 0 &&
+          (uint64_t)ub_rest + (uint64_t)uc <= UINT32_MAX)
+         return true;
+   }
+   return false;
+}
+
 static void
 fold_byte_offset(nir_builder *b, const struct lower_address_options *options,
                  nir_intrinsic_instr *access, struct match *match,
@@ -1758,21 +1914,24 @@ fold_byte_offset(nir_builder *b, const struct lower_address_options *options,
    const unsigned scale = bytes ? 0 : format_shift + match->shift;
    bool sign_extend = match->sign_extend;
    nir_scalar offset = nir_scalar_chase_movs(match->offset);
-   if (!sign_extend)
-      offset = strip_redundant_low_mask(offset);
    int64_t byte_offset = 0;
-
-   if (offset.def->bit_size != 32 || !nir_scalar_is_alu(offset))
-      return;
 
    const bool access_in_bounds =
       (nir_intrinsic_access(access) & ACCESS_IN_BOUNDS) != 0;
    const bool checked = options->checked_offsets && !access_in_bounds;
 
-   if (nir_scalar_alu_op(offset) == nir_op_iadd ||
-       nir_scalar_alu_op(offset) == nir_op_uadd_sat ||
-       nir_scalar_alu_op(offset) == nir_op_ior) {
+   for (unsigned step = 0; step < 4u; ++step) {
+      if (!sign_extend)
+         offset = strip_redundant_low_mask(offset);
+      if (offset.def->bit_size != 32 || !nir_scalar_is_alu(offset))
+         break;
+
       const nir_op add_op = nir_scalar_alu_op(offset);
+      if (add_op != nir_op_iadd && add_op != nir_op_uadd_sat &&
+          add_op != nir_op_ior)
+         break;
+
+      bool stepped = false;
       for (unsigned i = 0; i < 2; ++i) {
          nir_scalar k = nir_scalar_chase_alu_src(offset, i);
          nir_scalar rest = nir_scalar_chase_alu_src(offset, 1 - i);
@@ -1781,34 +1940,39 @@ fold_byte_offset(nir_builder *b, const struct lower_address_options *options,
 
          const int64_t c = nir_scalar_as_int(k);
          if (add_op == nir_op_ior) {
-            /* rest | uc == rest + uc (with no 32-bit wrap) when every set bit
-             * of uc falls inside rest's known-zero low bits. */
-            if (sign_extend || c < 0)
-               return;
-            const uint32_t uc = (uint32_t)c;
-            const unsigned tz = known_trailing_zeros(rest, 6);
-            if (!(tz >= 32u || (tz > 0 && uc < (1u << tz))))
-               return;
+            if (sign_extend || c < 0 ||
+                !u32_ior_no_overlap(options, rest, (uint32_t)c))
+               break;
          } else if (add_op == nir_op_uadd_sat) {
             /* uadd_sat(rest, uc) == rest + uc (no saturation or wrap) when
              * u32_add_no_wrap proves rest + uc <= UINT32_MAX. */
             if (sign_extend || c < 0 ||
                 !u32_add_no_wrap(options, access, offset, rest, (uint32_t)c))
-               return;
+               break;
          } else if (sign_extend) {
             if (!s32_add_no_wrap(options, offset, rest, c, access_in_bounds))
-               return;
+               break;
          } else if (c < 0 ||
                     ((!checked ? !is_amul_sum(rest, 0) : true) &&
                      !u32_add_no_wrap(options, access, offset, rest,
                                       (uint32_t)c))) {
-            return;
+            break;
          }
 
-         byte_offset = c * (INT64_C(1) << scale);
+         if (scale >= 32u)
+            break;
+         const int64_t next_byte_offset =
+            byte_offset + c * (INT64_C(1) << scale);
+         if (next_byte_offset < INT16_MIN || next_byte_offset > INT16_MAX)
+            break;
+
+         byte_offset = next_byte_offset;
          offset = nir_scalar_chase_movs(rest);
+         stepped = true;
          break;
       }
+      if (!stepped)
+         break;
    }
 
    /* amul(i + c, stride) or amul(i, stride) */
@@ -1827,7 +1991,7 @@ fold_byte_offset(nir_builder *b, const struct lower_address_options *options,
    }
 
    bool index_folded = false;
-   if (stride && nir_scalar_is_alu(index) &&
+   if (stride && scale < 32u && nir_scalar_is_alu(index) &&
        nir_scalar_alu_op(index) == nir_op_iadd) {
       for (unsigned i = 0; i < 2; ++i) {
          nir_scalar k = nir_scalar_chase_alu_src(index, i);
@@ -1852,7 +2016,12 @@ fold_byte_offset(nir_builder *b, const struct lower_address_options *options,
              !u32_add_no_wrap(options, access, index, rest, (uint32_t)c))
             break;
 
-         byte_offset += c * (int64_t)stride * (INT64_C(1) << scale);
+         const int64_t next_byte_offset =
+            byte_offset + c * (int64_t)stride * (INT64_C(1) << scale);
+         if (next_byte_offset < INT16_MIN || next_byte_offset > INT16_MAX)
+            break;
+
+         byte_offset = next_byte_offset;
          index = nir_scalar_chase_movs(rest);
          if (!zext)
             sign_extend = true;
@@ -2111,6 +2280,7 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
             continue;
          const nir_op inner_op = nir_scalar_alu_op(inner);
          if (inner_op != nir_op_iadd && inner_op != nir_op_ulea_agx &&
+             inner_op != nir_op_ilea_agx &&
              inner_op != nir_op_pack_64_2x32_split)
             continue;
          const int64_t c = nir_scalar_as_int(k);
@@ -2141,7 +2311,9 @@ match_base:
                   options->byte_offsets ||
                   !iand_offset_feeds_const_reassoc(offset.def, format_shift,
                                                    max_shift);
-               peel_scaled_u32(b, options, &offset, &extra_shift,
+               const unsigned min_shift =
+                  format_shift > shift ? format_shift - shift : 0;
+               peel_scaled_u32(b, options, &offset, &extra_shift, min_shift,
                                max_shift - shift, op == nir_op_ilea_agx,
                                allow_byte, access_in_bounds, allow_iand_peel);
             }
@@ -2173,8 +2345,9 @@ match_base:
             nir_scalar narrow = raw_narrow;
             uint8_t shift = 0;
             const bool allow_iand_peel = options->byte_offsets;
-            peel_scaled_u32(b, options, &narrow, &shift, max_shift, false,
-                            allow_byte, access_in_bounds, allow_iand_peel);
+            peel_scaled_u32(b, options, &narrow, &shift, format_shift,
+                            max_shift, false, allow_byte, access_in_bounds,
+                            allow_iand_peel);
             if (options->byte_offsets && !shift_must_match && !allow_byte &&
                 shift == 0) {
                unsigned wide = shift;
@@ -2760,15 +2933,18 @@ fold_agx_byte_offset_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
       (int16_t)(mem_base >> AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
    bool changed = false;
 
+   const bool access_in_bounds =
+      (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS) != 0;
+
    /* Fold manual 32-bit split-carry pointer adds into the AGX3 hardware
     * base + zero-extended 32-bit byte index (+ inline byte offset when the
     * existing index is a small constant). */
    if (base_src->ssa->bit_size == 64 && base_src->ssa->num_components == 1 &&
        nir_scalar_is_const(off)) {
-      const bool cur_se = nir_intrinsic_sign_extend(intr);
+      const bool init_se = nir_intrinsic_sign_extend(intr);
       const uint32_t k_u32 = (uint32_t)nir_scalar_as_uint(off);
       const int64_t ext_k =
-         cur_se ? (int64_t)(int32_t)k_u32 : (int64_t)(uint64_t)k_u32;
+         init_se ? (int64_t)(int32_t)k_u32 : (int64_t)(uint64_t)k_u32;
       const int64_t scaled_k = (int64_t)((uint64_t)ext_k << scale);
       const int64_t next_byte_offset = cur_byte_offset + scaled_k;
       struct split_carry_match sc;
@@ -2779,11 +2955,10 @@ fold_agx_byte_offset_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
          nir_scalar new_base = build_split_carry_base64(b, &sc);
          nir_scalar raw_narrow = build_split_carry_offset(b, &sc);
          nir_scalar narrow = raw_narrow;
-         const bool access_in_bounds =
-            (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS) != 0;
          uint8_t peel_shift = 0;
-         peel_scaled_u32(b, options, &narrow, &peel_shift, format_shift + 2,
-                         false, true, access_in_bounds, false);
+         peel_scaled_u32(b, options, &narrow, &peel_shift, format_shift,
+                         format_shift + 2, false, true, access_in_bounds,
+                         false);
 
          nir_src_rewrite(base_src, nir_channel(b, new_base.def, new_base.comp));
          nir_intrinsic_set_sign_extend(intr, false);
@@ -2804,10 +2979,9 @@ fold_agx_byte_offset_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
       }
    }
 
-   if (!changed && nir_intrinsic_sign_extend(intr))
-      return false;
+   const bool cur_se = nir_intrinsic_sign_extend(intr);
 
-   if (!changed && options->fold_record_offsets &&
+   if (!cur_se && !changed && options->fold_record_offsets &&
        intr->intrinsic == nir_intrinsic_load_agx &&
        nir_intrinsic_format(intr) == PIPE_FORMAT_R32_UINT &&
        options->shader->info.stage == MESA_SHADER_COMPUTE &&
@@ -2819,7 +2993,7 @@ fold_agx_byte_offset_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
     * of scale, but only if moving them past zero extension cannot turn
     * a wrapping byte offset into an out-of-range access.
     */
-   if (!changed && options->fold_record_offsets &&
+   if (!cur_se && !changed && options->fold_record_offsets &&
        options->shader->info.stage == MESA_SHADER_FRAGMENT &&
        intr->intrinsic == nir_intrinsic_load_constant_agx &&
        flags == AGX_NIR_MEMORY_INDEX_BYTES && format_shift == 2 &&
@@ -2844,7 +3018,7 @@ fold_agx_byte_offset_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
       }
    }
 
-   if (!bytes && scale > 0 && scale < 32 && nir_scalar_is_alu(off) &&
+   if (!cur_se && !bytes && scale > 0 && scale < 32 && nir_scalar_is_alu(off) &&
        nir_scalar_alu_op(off) == nir_op_ushr) {
       nir_scalar sh = nir_scalar_chase_alu_src(off, 1);
       if (nir_scalar_is_const(sh) &&
@@ -2891,14 +3065,19 @@ fold_agx_byte_offset_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
    }
 
    for (unsigned step = 0; step < 4u; ++step) {
-      off = strip_redundant_low_mask(off);
+      if (!cur_se)
+         off = strip_redundant_low_mask(off);
       if (off.def->bit_size != 32 || !nir_scalar_is_alu(off))
          break;
 
       const nir_op add_op = nir_scalar_alu_op(off);
-      if (add_op != nir_op_iadd && add_op != nir_op_uadd_sat &&
-          add_op != nir_op_ior)
+      if (cur_se) {
+         if (add_op != nir_op_iadd)
+            break;
+      } else if (add_op != nir_op_iadd && add_op != nir_op_uadd_sat &&
+                 add_op != nir_op_ior) {
          break;
+      }
 
       bool stepped = false;
       for (unsigned i = 0; i < 2; ++i) {
@@ -2909,29 +3088,19 @@ fold_agx_byte_offset_instr(struct nir_builder *b, nir_intrinsic_instr *intr,
             continue;
 
          const int64_t c = nir_scalar_as_int(k);
-         if (c <= 0)
+         if (cur_se ? (c == 0) : (c <= 0))
             break;
 
          bool no_wrap = false;
-         if (add_op == nir_op_ior) {
-            const unsigned tz = known_trailing_zeros(rest, 6);
-            no_wrap = tz >= 32u || (tz > 0 && (uint32_t)c < (1u << tz));
-            if (!no_wrap) {
-               uint32_t ub_rest = 0;
-               if (u32_limit_upper_bound(rest, &ub_rest)) {
-                  uint32_t high_mask =
-                     ub_rest ? (UINT32_MAX >> __builtin_clz(ub_rest)) : 0u;
-                  uint32_t low_zero =
-                     tz >= 32u ? UINT32_MAX : ((1u << tz) - 1u);
-                  uint32_t possible_ones = high_mask & ~low_zero;
-                  no_wrap = ((possible_ones & (uint32_t)c) == 0) &&
-                            ((uint64_t)ub_rest + (uint32_t)c <= UINT32_MAX);
-               }
-            }
+         if (cur_se) {
+            no_wrap =
+               s32_add_no_wrap(options, off, rest, c, access_in_bounds);
+         } else if (add_op == nir_op_ior) {
+            no_wrap = u32_ior_no_overlap(options, rest, (uint32_t)c);
          } else {
             no_wrap = u32_add_no_wrap(options, intr, off, rest, (uint32_t)c);
          }
-         if (!no_wrap)
+         if (!no_wrap || scale >= 32u)
             break;
 
          const int64_t next_byte_offset =

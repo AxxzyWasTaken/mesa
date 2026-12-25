@@ -764,7 +764,78 @@ agx_nir_narrow_single_subgroup_barriers(nir_shader *shader)
 
 struct sg0 {
    uint32_t wg[3];
+   uint64_t max_tid;
+   bool quad_derivatives;
 };
+
+struct sg0_bounds {
+   uint64_t max_axis[3];
+   bool sg0;
+};
+
+static nir_scalar
+strip_int_casts(nir_scalar s, unsigned *min_u_bits, unsigned *min_s_bits)
+{
+   s = nir_scalar_chase_movs(s);
+   *min_u_bits = s.def->bit_size;
+   *min_s_bits = 64;
+   while (nir_scalar_is_alu(s)) {
+      const nir_op op = nir_scalar_alu_op(s);
+      if (op != nir_op_u2u32 && op != nir_op_u2u16 &&
+          op != nir_op_i2i32 && op != nir_op_i2i16)
+         break;
+      nir_scalar src = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      if (src.def->bit_size < 16)
+         break;
+      *min_u_bits = MIN2(*min_u_bits, MIN2(s.def->bit_size, src.def->bit_size));
+      if ((op == nir_op_i2i32 || op == nir_op_i2i16) &&
+          s.def->bit_size > src.def->bit_size)
+         *min_s_bits = MIN2(*min_s_bits, src.def->bit_size);
+      s = src;
+   }
+   return s;
+}
+
+static bool
+val_fits_casts(uint64_t max_val, unsigned min_u_bits, unsigned min_s_bits,
+               unsigned cmp_bits, bool is_signed)
+{
+   const uint64_t u_mask =
+      min_u_bits >= 64 ? UINT64_MAX : BITFIELD64_MASK(min_u_bits);
+   if (max_val > u_mask)
+      return false;
+   if (min_s_bits < 64 && max_val > BITFIELD64_MASK(min_s_bits - 1))
+      return false;
+   if (is_signed && max_val > BITFIELD64_MASK(cmp_bits - 1))
+      return false;
+   return true;
+}
+
+static bool
+coeffs_max_val(const struct sg0 *t, const uint64_t coeff[3], uint64_t *out)
+{
+   uint64_t total = 0;
+   for (unsigned i = 0; i < 3; ++i) {
+      if (coeff[i] && t->wg[i] > 1) {
+         const uint64_t m = (uint64_t)(t->wg[i] - 1);
+         if (coeff[i] > UINT64_MAX / m)
+            return false;
+         const uint64_t term = coeff[i] * m;
+         if (total > UINT64_MAX - term)
+            return false;
+         total += term;
+      }
+   }
+   *out = total;
+   return true;
+}
+
+static bool
+is_subgroup_id_scalar(nir_scalar s)
+{
+   return nir_scalar_is_intrinsic(s) &&
+          nir_scalar_intrinsic_op(s) == nir_intrinsic_load_subgroup_id;
+}
 
 /* Express a non-overflowing linear combination of local_invocation_id.{x,y,z}
  * as coeff[0]*x + coeff[1]*y + coeff[2]*z. Handles load_local_invocation_index
@@ -775,18 +846,12 @@ eval_local_id_coeffs(const struct sg0 *t, nir_scalar s, uint64_t coeff[3],
                      unsigned depth)
 {
    s = nir_scalar_chase_movs(s);
-   if (s.def->bit_size < 16)
+   const unsigned orig_bits = s.def->bit_size;
+   if (orig_bits < 16 || orig_bits > 64)
       return false;
 
-   while (nir_scalar_is_alu(s) && (nir_scalar_alu_op(s) == nir_op_u2u32 ||
-                                   nir_scalar_alu_op(s) == nir_op_u2u16 ||
-                                   nir_scalar_alu_op(s) == nir_op_i2i32 ||
-                                   nir_scalar_alu_op(s) == nir_op_i2i16)) {
-      nir_scalar src = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
-      if (src.def->bit_size < 16)
-         return false;
-      s = src;
-   }
+   unsigned min_u_bits = 64, min_s_bits = 64;
+   s = strip_int_casts(s, &min_u_bits, &min_s_bits);
 
    coeff[0] = coeff[1] = coeff[2] = 0;
 
@@ -796,13 +861,14 @@ eval_local_id_coeffs(const struct sg0 *t, nir_scalar s, uint64_t coeff[3],
          coeff[0] = 1;
          coeff[1] = t->wg[0];
          coeff[2] = (uint64_t)t->wg[0] * t->wg[1];
-         return true;
-      }
-      if (op == nir_intrinsic_load_local_invocation_id && s.comp < 3) {
+      } else if (op == nir_intrinsic_load_local_invocation_id && s.comp < 3) {
          coeff[s.comp] = 1;
-         return true;
+      } else {
+         return false;
       }
-      return false;
+      uint64_t max_val = 0;
+      return coeffs_max_val(t, coeff, &max_val) &&
+             val_fits_casts(max_val, min_u_bits, min_s_bits, orig_bits, false);
    }
 
    if (!depth || !nir_scalar_is_alu(s))
@@ -822,19 +888,19 @@ eval_local_id_coeffs(const struct sg0 *t, nir_scalar s, uint64_t coeff[3],
          /* Bitwise OR equals addition only when every bit that can be set by
           * one operand is guaranteed zero in the other. */
          uint64_t max_a = 0, max_b = 0;
+         if (!coeffs_max_val(t, ca, &max_a) || !coeffs_max_val(t, cb, &max_b))
+            return false;
          unsigned tz_a = 64, tz_b = 64;
          for (unsigned i = 0; i < 3; ++i) {
-            if (ca[i] && t->wg[i] > 1) {
-               max_a += ca[i] * (uint64_t)(t->wg[i] - 1);
+            if (ca[i] && t->wg[i] > 1)
                tz_a = MIN2(tz_a, (unsigned)__builtin_ctzll(ca[i]));
-            }
-            if (cb[i] && t->wg[i] > 1) {
-               max_b += cb[i] * (uint64_t)(t->wg[i] - 1);
+            if (cb[i] && t->wg[i] > 1)
                tz_b = MIN2(tz_b, (unsigned)__builtin_ctzll(cb[i]));
-            }
          }
-         const bool a_below_b = max_a == 0 || (tz_b < 64 && max_a < (1ull << tz_b));
-         const bool b_below_a = max_b == 0 || (tz_a < 64 && max_b < (1ull << tz_a));
+         const bool a_below_b =
+            max_a == 0 || (tz_b < 64 && max_a < (1ull << tz_b));
+         const bool b_below_a =
+            max_b == 0 || (tz_a < 64 && max_b < (1ull << tz_a));
          if (!a_below_b && !b_below_a)
             return false;
       }
@@ -843,7 +909,7 @@ eval_local_id_coeffs(const struct sg0 *t, nir_scalar s, uint64_t coeff[3],
             return false;
          coeff[i] = ca[i] + cb[i];
       }
-      return true;
+      break;
    }
    case nir_op_imul: {
       nir_scalar a = nir_scalar_chase_alu_src(s, 0);
@@ -860,7 +926,7 @@ eval_local_id_coeffs(const struct sg0 *t, nir_scalar s, uint64_t coeff[3],
             return false;
          coeff[i] *= k;
       }
-      return true;
+      break;
    }
    case nir_op_ishl: {
       nir_scalar a = nir_scalar_chase_alu_src(s, 0);
@@ -875,7 +941,7 @@ eval_local_id_coeffs(const struct sg0 *t, nir_scalar s, uint64_t coeff[3],
             return false;
          coeff[i] <<= shift;
       }
-      return true;
+      break;
    }
    case nir_op_imadshl_agx: {
       /* (src0 * src1) + (src2 << src3) */
@@ -900,11 +966,15 @@ eval_local_id_coeffs(const struct sg0 *t, nir_scalar s, uint64_t coeff[3],
             return false;
          coeff[i] = ca[i] * k + (cb[i] << shift);
       }
-      return true;
+      break;
    }
    default:
       return false;
    }
+
+   uint64_t max_val = 0;
+   return coeffs_max_val(t, coeff, &max_val) &&
+          val_fits_casts(max_val, min_u_bits, min_s_bits, orig_bits, false);
 }
 
 static bool
@@ -922,75 +992,300 @@ is_tid(const struct sg0 *t, nir_scalar s)
    return true;
 }
 
-/* Whether cond being `value` implies local index < 32. */
+/* If `(cond == value)` implies `lhs <= ub` (with `*is_signed_out` indicating
+ * a signed comparison, requiring the caller to prove `lhs` is non-negative in
+ * its bit width), return true with `*lhs_out` and `*ub_out`. */
 static bool
-implies_subgroup0(const struct sg0 *t, nir_scalar cond, bool value,
-                  unsigned depth)
+match_upper_bound_cmp(nir_scalar cond, bool value, nir_scalar *lhs_out,
+                      uint64_t *ub_out, bool *is_signed_out)
 {
-   cond = nir_scalar_chase_movs(cond);
-   if (!depth || !nir_scalar_is_alu(cond))
-      return false;
-   nir_op op = nir_scalar_alu_op(cond);
-   if (op == nir_op_inot)
-      return implies_subgroup0(t, nir_scalar_chase_alu_src(cond, 0), !value,
-                               depth - 1);
-   if (((op == nir_op_iand && value) || (op == nir_op_ior && !value)) &&
-       nir_op_infos[op].num_inputs == 2) {
-      /* Both hold (or both fail): either one implying it suffices. */
-      return implies_subgroup0(t, nir_scalar_chase_alu_src(cond, 0), value,
-                               depth - 1) ||
-             implies_subgroup0(t, nir_scalar_chase_alu_src(cond, 1), value,
-                               depth - 1);
-   }
+   const nir_op op = nir_scalar_alu_op(cond);
 
-   /* Only binary comparisons from here (b2b1 and other unary ops have no
-    * second source). */
+   /* Only binary scalar comparisons (b2b1 and vector comparisons are ignored). */
    if (nir_op_infos[op].num_inputs != 2 ||
        nir_op_infos[op].input_sizes[0] > 1 ||
        nir_op_infos[op].input_sizes[1] > 1)
       return false;
+
    nir_scalar a = nir_scalar_chase_alu_src(cond, 0);
    nir_scalar b = nir_scalar_chase_alu_src(cond, 1);
-   const bool tid_a = is_tid(t, a), tid_b = is_tid(t, b);
-   if ((!tid_a || !nir_scalar_is_const(b)) &&
-       (!tid_b || !nir_scalar_is_const(a)))
+   const bool const_a = nir_scalar_is_const(a);
+   const bool const_b = nir_scalar_is_const(b);
+   if (const_a == const_b)
       return false;
 
-   /* Normalize to tid OP c. */
-   nir_scalar cs = tid_a ? b : a;
+   const bool lhs_is_a = const_b;
+   nir_scalar lhs = lhs_is_a ? a : b;
+   nir_scalar cs = lhs_is_a ? b : a;
+   if (lhs.def->bit_size < 8 || lhs.def->bit_size > 64)
+      return false;
+
    const uint64_t c = nir_scalar_as_uint(cs);
+   const int64_t sc = nir_scalar_as_int(cs);
+
    switch (op) {
    case nir_op_ieq:
-      return value && c < 32;
+      if (!value)
+         return false;
+      *lhs_out = lhs;
+      *ub_out = c;
+      *is_signed_out = false;
+      return true;
    case nir_op_ine:
-      return !value && c < 32;
-   case nir_op_ilt:
-      if (nir_scalar_as_int(cs) < 0)
+      if (value)
          return false;
-      FALLTHROUGH;
+      *lhs_out = lhs;
+      *ub_out = c;
+      *is_signed_out = false;
+      return true;
    case nir_op_ult:
-      /* tid < c true, or c < tid false (tid <= c). The index is nonnegative
-       * and <= 1023, so the signed compare matches for nonnegative c. */
-      if (c > INT32_MAX)
-         return false;
-      return tid_a ? (value && c <= 32) : (!value && c < 32);
-   case nir_op_ige:
-      if (nir_scalar_as_int(cs) < 0)
-         return false;
-      FALLTHROUGH;
+      if (lhs_is_a) {
+         if (!value || c == 0)
+            return false;
+         *ub_out = c - 1;
+      } else {
+         if (value)
+            return false;
+         *ub_out = c;
+      }
+      *lhs_out = lhs;
+      *is_signed_out = false;
+      return true;
    case nir_op_uge:
-      /* tid >= c false (tid < c), or c >= tid true (tid <= c). */
-      if (c > INT32_MAX)
+      if (lhs_is_a) {
+         if (value || c == 0)
+            return false;
+         *ub_out = c - 1;
+      } else {
+         if (!value)
+            return false;
+         *ub_out = c;
+      }
+      *lhs_out = lhs;
+      *is_signed_out = false;
+      return true;
+   case nir_op_ilt:
+      if (sc < 0)
          return false;
-      return tid_a ? (!value && c <= 32) : (value && c < 32);
+      if (lhs_is_a) {
+         if (!value || sc == 0)
+            return false;
+         *ub_out = (uint64_t)(sc - 1);
+      } else {
+         if (value)
+            return false;
+         *ub_out = (uint64_t)sc;
+      }
+      *lhs_out = lhs;
+      *is_signed_out = true;
+      return true;
+   case nir_op_ige:
+      if (sc < 0)
+         return false;
+      if (lhs_is_a) {
+         if (value || sc == 0)
+            return false;
+         *ub_out = (uint64_t)(sc - 1);
+      } else {
+         if (!value)
+            return false;
+         *ub_out = (uint64_t)sc;
+      }
+      *lhs_out = lhs;
+      *is_signed_out = true;
+      return true;
    default:
       return false;
    }
 }
 
+/* Refine `bounds` given that `lhs <= ub` holds (signed if `is_signed`). */
+static void
+refine_upper_bound(const struct sg0 *t, nir_scalar lhs, uint64_t ub,
+                   bool is_signed, struct sg0_bounds *bounds, unsigned depth)
+{
+   if (bounds->sg0 || !depth)
+      return;
+
+   lhs = nir_scalar_chase_movs(lhs);
+   const unsigned cmp_bits = lhs.def->bit_size;
+   if (cmp_bits < 8 || cmp_bits > 64)
+      return;
+
+   /* Unsigned `(a | b) == 0` holds iff both `a == 0` and `b == 0`. */
+   if (!is_signed && ub == 0 && nir_scalar_is_alu(lhs) &&
+       nir_scalar_alu_op(lhs) == nir_op_ior) {
+      refine_upper_bound(t, nir_scalar_chase_alu_src(lhs, 0), 0, false, bounds,
+                         depth - 1);
+      refine_upper_bound(t, nir_scalar_chase_alu_src(lhs, 1), 0, false, bounds,
+                         depth - 1);
+      return;
+   }
+
+   unsigned min_u_bits = 64, min_s_bits = 64;
+   nir_scalar s = strip_int_casts(lhs, &min_u_bits, &min_s_bits);
+
+   /* Hardware subgroup_id == 0 always identifies hardware subgroup 0, even
+    * when quad derivative groups swizzle local_invocation_id. */
+   if (is_subgroup_id_scalar(s)) {
+      if (ub == 0 &&
+          val_fits_casts(t->max_tid / 32, min_u_bits, min_s_bits, cmp_bits,
+                         is_signed))
+         bounds->sg0 = true;
+      return;
+   }
+
+   /* Under DERIVATIVE_GROUP_QUADS, local_invocation_id is swizzled in 2x2
+    * quads rather than linear subgroup order, so linear tid / axis bounds do
+    * not identify hardware subgroup 0. */
+   if (t->quad_derivatives)
+      return;
+
+   if (is_tid(t, lhs)) {
+      if (ub < 32 &&
+          val_fits_casts(t->max_tid, cmp_bits, 64, cmp_bits, is_signed))
+         bounds->sg0 = true;
+      return;
+   }
+
+   /* Linear combination of local_invocation_id.{x,y,z} with nonnegative
+    * coefficients bounds each participating axis: coeff[i] * lid[i] <= ub. */
+   uint64_t coeff[3];
+   if (eval_local_id_coeffs(t, lhs, coeff, 6)) {
+      uint64_t max_lhs = 0;
+      if (coeffs_max_val(t, coeff, &max_lhs) &&
+          val_fits_casts(max_lhs, cmp_bits, 64, cmp_bits, is_signed)) {
+         for (unsigned i = 0; i < 3; ++i) {
+            if (coeff[i] > 0)
+               bounds->max_axis[i] = MIN2(bounds->max_axis[i], ub / coeff[i]);
+         }
+      }
+      return;
+   }
+
+   /* Shifted, divided, or high-bit-masked linear thread ID:
+    *   (tid >> k) <= ub  with (ub + 1) << k <= 32
+    *   (tid / d)  <= ub  with (ub + 1) * d <= 32
+    *   (tid & m)  <= ub  with ub < 32 and m preserving all tid bits >= 5. */
+   if (!nir_scalar_is_alu(s) || ub >= 32)
+      return;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_ushr || op == nir_op_ishr) {
+      nir_scalar v = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar ks = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(ks) || !is_tid(t, v))
+         return;
+      if (op == nir_op_ishr &&
+          !val_fits_casts(t->max_tid, v.def->bit_size, 64, v.def->bit_size,
+                          true))
+         return;
+      const unsigned k =
+         (unsigned)(nir_scalar_as_uint(ks) & (v.def->bit_size - 1));
+      if (k <= 5 && ((ub + 1) << k) <= 32 &&
+          val_fits_casts(t->max_tid >> k, min_u_bits, min_s_bits, cmp_bits,
+                         is_signed))
+         bounds->sg0 = true;
+      return;
+   }
+
+   if (op == nir_op_udiv) {
+      nir_scalar v = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar ds = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(ds) || !is_tid(t, v))
+         return;
+      const uint64_t d = nir_scalar_as_uint(ds);
+      if (d > 0 && d <= 32 && (ub + 1) * d <= 32 &&
+          val_fits_casts(t->max_tid / d, min_u_bits, min_s_bits, cmp_bits,
+                         is_signed))
+         bounds->sg0 = true;
+      return;
+   }
+
+   if (op == nir_op_iand) {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar ms;
+      if (nir_scalar_is_const(b) && is_tid(t, a)) {
+         ms = b;
+      } else if (nir_scalar_is_const(a) && is_tid(t, b)) {
+         ms = a;
+      } else {
+         return;
+      }
+      const uint64_t m = nir_scalar_as_uint(ms);
+      const uint64_t tid_mask =
+         t->max_tid ? (UINT64_MAX >> __builtin_clzll(t->max_tid)) : 0ull;
+      const uint64_t high_bits = tid_mask & ~31ull;
+      if ((m & high_bits) == high_bits &&
+          val_fits_casts(tid_mask & m, min_u_bits, min_s_bits, cmp_bits,
+                         is_signed))
+         bounds->sg0 = true;
+   }
+}
+
+/* Refine `bounds` given that `cond == value` holds. */
+static void
+refine_subgroup0_bounds(const struct sg0 *t, nir_scalar cond, bool value,
+                        struct sg0_bounds *bounds, unsigned depth)
+{
+   if (bounds->sg0 || !depth)
+      return;
+   cond = nir_scalar_chase_movs(cond);
+   if (!nir_scalar_is_alu(cond))
+      return;
+   const nir_op op = nir_scalar_alu_op(cond);
+   if (op == nir_op_inot) {
+      refine_subgroup0_bounds(t, nir_scalar_chase_alu_src(cond, 0), !value,
+                              bounds, depth - 1);
+      return;
+   }
+   if (((op == nir_op_iand && value) || (op == nir_op_ior && !value)) &&
+       nir_op_infos[op].num_inputs == 2) {
+      /* Both hold (or both fail): intersect bounds from both conjuncts. */
+      refine_subgroup0_bounds(t, nir_scalar_chase_alu_src(cond, 0), value,
+                              bounds, depth - 1);
+      refine_subgroup0_bounds(t, nir_scalar_chase_alu_src(cond, 1), value,
+                              bounds, depth - 1);
+      return;
+   }
+
+   nir_scalar lhs;
+   uint64_t ub = 0;
+   bool is_signed = false;
+   if (match_upper_bound_cmp(cond, value, &lhs, &ub, &is_signed))
+      refine_upper_bound(t, lhs, ub, is_signed, bounds, depth);
+}
+
+static bool
+bounds_imply_subgroup0(const struct sg0 *t, const struct sg0_bounds *bounds)
+{
+   if (bounds->sg0)
+      return true;
+   if (t->quad_derivatives || bounds->max_axis[0] >= 32)
+      return false;
+   const uint64_t rem1 = 31 - bounds->max_axis[0];
+   if (bounds->max_axis[1] > 0 &&
+       (t->wg[0] > rem1 || bounds->max_axis[1] > rem1 / t->wg[0]))
+      return false;
+   const uint64_t lin01 =
+      bounds->max_axis[0] + (uint64_t)t->wg[0] * bounds->max_axis[1];
+   const uint64_t rem2 = 31 - lin01;
+   if (bounds->max_axis[2] > 0) {
+      const uint64_t stride_z = (uint64_t)t->wg[0] * (uint64_t)t->wg[1];
+      if (stride_z > rem2 || bounds->max_axis[2] > rem2 / stride_z)
+         return false;
+   }
+   return true;
+}
+
 static bool
 guarded_subgroup0(const struct sg0 *t, nir_instr *instr)
 {
+   struct sg0_bounds bounds = {
+      .max_axis = {t->wg[0] - 1, t->wg[1] - 1, t->wg[2] - 1},
+      .sg0 = false,
+   };
    nir_cf_node *child = &instr->block->cf_node;
    for (nir_cf_node *node = child->parent; node;
         child = node, node = node->parent) {
@@ -1000,8 +1295,9 @@ guarded_subgroup0(const struct sg0 *t, nir_instr *instr)
       bool in_then = false;
       foreach_list_typed(nir_cf_node, n, node, &nif->then_list)
          in_then |= n == child;
-      if (implies_subgroup0(t, nir_get_scalar(nif->condition.ssa, 0), in_then,
-                            6))
+      refine_subgroup0_bounds(t, nir_get_scalar(nif->condition.ssa, 0), in_then,
+                              &bounds, 6);
+      if (bounds_imply_subgroup0(t, &bounds))
          return true;
    }
    return false;
@@ -1146,9 +1442,15 @@ agx_nir_narrow_subgroup0_barriers(nir_shader *shader)
    util_dynarray_init(&barriers, NULL);
    const struct exec_list *list = NULL;
    bool usable = true;
+   const uint64_t invocations = (uint64_t)shader->info.workgroup_size[0] *
+                                (uint64_t)shader->info.workgroup_size[1] *
+                                (uint64_t)shader->info.workgroup_size[2];
    const struct sg0 t = {
       .wg = {shader->info.workgroup_size[0], shader->info.workgroup_size[1],
              shader->info.workgroup_size[2]},
+      .max_tid = invocations - 1,
+      .quad_derivatives =
+         shader->info.derivative_group == DERIVATIVE_GROUP_QUADS,
    };
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {

@@ -22,6 +22,7 @@
 #include "nir_intrinsics_indices.h"
 #include "shader_enums.h"
 #include "util/format/u_format.h"
+#include "util/hash_table.h"
 
 struct agx_texture_lower_options {
    enum agx_descriptor_generation descriptor_generation;
@@ -62,7 +63,130 @@ struct agx_texture_lower_options {
 
    /* Omit the raw-memory fallback for > 2^28-element integer texel buffers. */
    bool no_long_buffer;
+
+   /* Per-function-impl nir_unsigned_upper_bound() cache, owned by the pass
+    * wrapper around each per-impl invocation. */
+   struct hash_table **ranges;
 };
+
+static struct hash_table *
+texture_ensure_ranges(struct hash_table **ranges)
+{
+   if (!*ranges)
+      *ranges = _mesa_pointer_hash_table_create(NULL);
+   return *ranges;
+}
+
+static bool
+scalar_fits_u16(nir_shader *s, struct hash_table **ranges, nir_scalar val)
+{
+   if (val.def->bit_size <= 16)
+      return true;
+   if (val.def->bit_size > 32)
+      return false;
+   if (nir_scalar_is_const(val))
+      return nir_scalar_as_uint(val) <= UINT16_MAX;
+   if (!ranges)
+      return false;
+   return nir_unsigned_upper_bound(s, texture_ensure_ranges(ranges), val) <=
+          UINT16_MAX;
+}
+
+/* Lower a sampled array layer converted directly from an integer or boolean
+ * (float(u), float(i), float(b)) back to an unsigned 32-bit layer without the
+ * float round-trip (fround_even + fmax(0) + fmin(65535) + f2u32).
+ *
+ * When skip_layer_clamp is true (Gen9/Gen10), the float path saturates
+ * negative values to 0 and values >= 65536 to 65535, which matches integer
+ * clamping bit-for-bit for all 8/16/32-bit inputs because IEEE-754 float32
+ * conversion is monotonic and exact on [0, 65535] (every integer >= 65536
+ * converts to >= 65536.0f and every negative integer converts to <= -1.0f).
+ *
+ * When skip_layer_clamp is false (AGX2), the result feeds a 32-bit umin
+ * against (nr_layers - 1), so only inputs represented exactly in float32
+ * (unsigned <= 2^24, or signed in [-32768, 32767] / [0, 2^24]) bypass the
+ * float conversion.
+ */
+static nir_def *
+try_lower_int_array_layer(nir_builder *b, nir_scalar layer_scalar,
+                          bool skip_layer_clamp, struct hash_table **ranges)
+{
+   if (nir_scalar_is_alu(layer_scalar)) {
+      const nir_op r_op = nir_scalar_alu_op(layer_scalar);
+      if (r_op == nir_op_fround_even || r_op == nir_op_ffloor ||
+          r_op == nir_op_ftrunc || r_op == nir_op_fceil) {
+         layer_scalar =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(layer_scalar, 0));
+      }
+   }
+
+   if (!nir_scalar_is_alu(layer_scalar))
+      return NULL;
+
+   const nir_op op = nir_scalar_alu_op(layer_scalar);
+   if (op == nir_op_b2f32) {
+      nir_scalar src =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(layer_scalar, 0));
+      if (src.def->bit_size != 1)
+         return NULL;
+      return nir_b2i32(b, nir_channel(b, src.def, src.comp));
+   }
+
+   if (op != nir_op_u2f32 && op != nir_op_i2f32)
+      return NULL;
+
+   nir_scalar src =
+      nir_scalar_chase_movs(nir_scalar_chase_alu_src(layer_scalar, 0));
+   const unsigned bits = src.def->bit_size;
+   if (bits < 8 || bits > 32)
+      return NULL;
+
+   uint32_t ub;
+   if (nir_scalar_is_const(src)) {
+      ub = (uint32_t)nir_scalar_as_uint(src);
+   } else if (ranges) {
+      ub = nir_unsigned_upper_bound(b->shader, texture_ensure_ranges(ranges),
+                                    src);
+   } else {
+      ub = bits == 32 ? UINT32_MAX : (1u << bits) - 1u;
+   }
+
+   if (op == nir_op_u2f32) {
+      if (bits <= 16 || ub <= UINT16_MAX)
+         return nir_u2uN(b, nir_channel(b, src.def, src.comp), 32);
+      if (skip_layer_clamp)
+         return nir_umin_imm(b, nir_channel(b, src.def, src.comp), UINT16_MAX);
+      if (ub <= (1u << 24))
+         return nir_u2uN(b, nir_channel(b, src.def, src.comp), 32);
+      return NULL;
+   }
+
+   /* op == nir_op_i2f32 */
+   const uint32_t smax = (1u << (bits - 1)) - 1u;
+   if (ub <= smax) {
+      /* Provably non-negative: signed value equals unsigned value. */
+      if (bits <= 16 || ub <= UINT16_MAX)
+         return nir_u2uN(b, nir_channel(b, src.def, src.comp), 32);
+      if (skip_layer_clamp)
+         return nir_umin_imm(b, nir_channel(b, src.def, src.comp), UINT16_MAX);
+      if (ub <= (1u << 24))
+         return nir_u2uN(b, nir_channel(b, src.def, src.comp), 32);
+      return NULL;
+   }
+
+   /* May be negative: clamp negatives to 0, and saturate > 65535 when needed. */
+   if (bits <= 16) {
+      nir_def *val32 = nir_i2iN(b, nir_channel(b, src.def, src.comp), 32);
+      return nir_imax_imm(b, val32, 0);
+   }
+
+   if (skip_layer_clamp) {
+      nir_def *val32 = nir_channel(b, src.def, src.comp);
+      return nir_umin_imm(b, nir_imax_imm(b, val32, 0), UINT16_MAX);
+   }
+
+   return NULL;
+}
 
 static_assert(AGX_G17P_BUFFER_TEXTURE_PBE_OFFSET ==
                  AGX_NATIVE_DESCRIPTOR_AGX3_SIZE,
@@ -2362,8 +2486,9 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
 
    if (tex->is_array && tex->op != nir_texop_lod) {
       unsigned lidx = coord->num_components - 1;
-      nir_def *unclamped_layer = nir_channel(b, coord, lidx);
-      coord = nir_trim_vector(b, coord, lidx);
+      nir_scalar layer_scalar =
+         nir_scalar_chase_movs(nir_scalar_resolved(coord, lidx));
+      nir_def *unclamped_layer = NULL;
 
       /* G17P and G17G clamp the 16-bit hardware layer to the view in
        * hardware, so the software clamp to the layer count is dead weight
@@ -2386,20 +2511,32 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
 
       /* Round layer to nearest even */
       if (!is_txf) {
-         unclamped_layer = nir_fround_even(b, unclamped_layer);
+         unclamped_layer = try_lower_int_array_layer(
+            b, layer_scalar, skip_layer_clamp,
+            options ? options->ranges : NULL);
 
-         /* Explicitly round negative to avoid undefined behaviour when constant
-          * folding. This is load bearing on x86 builds.
-          */
-         unclamped_layer = nir_fmax(b, unclamped_layer, nir_imm_float(b, 0.0f));
+         if (!unclamped_layer) {
+            unclamped_layer = nir_channel(b, coord, lidx);
+            unclamped_layer = nir_fround_even(b, unclamped_layer);
 
-         if (skip_layer_clamp) {
+            /* Explicitly round negative to avoid undefined behaviour when
+             * constant folding. This is load bearing on x86 builds.
+             */
             unclamped_layer =
-               nir_fmin(b, unclamped_layer, nir_imm_float(b, 65535.0f));
-         }
+               nir_fmax(b, unclamped_layer, nir_imm_float(b, 0.0f));
 
-         unclamped_layer = nir_f2u32(b, unclamped_layer);
+            if (skip_layer_clamp) {
+               unclamped_layer =
+                  nir_fmin(b, unclamped_layer, nir_imm_float(b, 65535.0f));
+            }
+
+            unclamped_layer = nir_f2u32(b, unclamped_layer);
+         }
+      } else {
+         unclamped_layer = nir_channel(b, coord, lidx);
       }
+
+      coord = nir_trim_vector(b, coord, lidx);
 
       /* For a cube array, the layer is zero-indexed component 3 of the
        * coordinate but the number of layers is component 2 of the txs result.
@@ -2423,7 +2560,9 @@ lower_regular_texture(nir_builder *b, nir_instr *instr, void *data)
          layer = nir_umin(b, unclamped_layer, max_layer);
       } else if (is_txf && hw_txf_bounds &&
                  unclamped_layer->bit_size > 16 &&
-                 !(tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP)) {
+                 !(tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP) &&
+                 !scalar_fits_u16(b->shader, options ? options->ranges : NULL,
+                                  layer_scalar)) {
          /* The hardware texture unit bounds 16-bit layers to the view, but
           * wider layers >= 65536 would truncate and wrap into range. Saturate
           * unsigned layers to 65535 before truncating to 16 bits so any
@@ -3277,6 +3416,9 @@ lower_image_load_robustness(nir_builder *b, nir_intrinsic_instr *intr,
                          nir_vector_insert_imm(b, coord, sat, lidx));
          return true;
       }
+
+      if (scalar_fits_u16(b->shader, options->ranges, layer_scalar))
+         return false;
 
       nir_def *layer = nir_channel(b, coord, lidx);
       nir_def *sat =
@@ -4345,7 +4487,8 @@ lower_lod_clamp(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
 }
 
 static bool
-saturate_hw_txf_srcs(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+saturate_hw_txf_srcs(nir_builder *b, nir_tex_instr *tex,
+                     struct hash_table **ranges)
 {
    if (tex->backend_flags & AGX_TEXTURE_FLAG_NO_CLAMP)
       return false;
@@ -4363,7 +4506,8 @@ saturate_hw_txf_srcs(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
       return false;
 
    nir_def *val = tex->src[idx].src.ssa;
-   if (val->bit_size <= 16)
+   if (scalar_fits_u16(b->shader, ranges,
+                       nir_scalar_chase_movs(nir_scalar_resolved(val, 0))))
       return false;
 
    /* Unsigned saturation to 0xFFFF preserves every valid level/sample while
@@ -4373,6 +4517,62 @@ saturate_hw_txf_srcs(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
    nir_src_rewrite(&tex->src[idx].src,
                    nir_umin(b, val, nir_imm_intN_t(b, 65535, val->bit_size)));
    return true;
+}
+
+static bool
+saturate_hw_txf_srcs_instr(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_tex)
+      return false;
+
+   return saturate_hw_txf_srcs(b, nir_instr_as_tex(instr), data);
+}
+
+static bool
+saturate_hw_txf_srcs_pass(nir_shader *s)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, s) {
+      struct hash_table *ranges = NULL;
+      progress |= nir_function_instructions_pass(
+         impl, saturate_hw_txf_srcs_instr, nir_metadata_control_flow, &ranges);
+      if (ranges)
+         _mesa_hash_table_destroy(ranges, NULL);
+   }
+   return progress;
+}
+
+static bool
+lower_images_pass(nir_shader *s, struct agx_texture_lower_options *options)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, s) {
+      struct hash_table *ranges = NULL;
+      options->ranges = &ranges;
+      progress |= nir_function_intrinsics_pass(
+         impl, lower_images, nir_metadata_none, (void *)options);
+      options->ranges = NULL;
+      if (ranges)
+         _mesa_hash_table_destroy(ranges, NULL);
+   }
+   return progress;
+}
+
+static bool
+lower_regular_texture_pass(nir_shader *s,
+                           struct agx_texture_lower_options *options)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, s) {
+      struct hash_table *ranges = NULL;
+      options->ranges = &ranges;
+      progress |= nir_function_instructions_pass(
+         impl, lower_regular_texture, nir_metadata_none, (void *)options);
+      options->ranges = NULL;
+      if (ranges)
+         _mesa_hash_table_destroy(ranges, NULL);
+   }
+   return progress;
 }
 
 static bool
@@ -4449,8 +4649,7 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
 
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, legalize_image_lod,
             nir_metadata_control_flow, NULL);
-   NIR_PASS(progress, s, nir_shader_intrinsics_pass, lower_images,
-            nir_metadata_none, (void *)&options);
+   NIR_PASS(progress, s, lower_images_pass, &options);
    /* Widen 16-bit texture coordinates, comparators, offsets, and gradients
     * (e.g. from GLES mediump lowering) to 32-bit before any texture pass
     * compares them against 32-bit sizes, packs bank-6 offsets, or calls
@@ -4477,8 +4676,7 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
    NIR_PASS(progress, s, nir_shader_tex_pass, lower_lod_clamp,
             nir_metadata_control_flow, NULL);
    if (hw_txf_bounds) {
-      NIR_PASS(progress, s, nir_shader_tex_pass, saturate_hw_txf_srcs,
-               nir_metadata_control_flow, NULL);
+      NIR_PASS(progress, s, saturate_hw_txf_srcs_pass);
    }
    NIR_PASS(progress, s, nir_legalize_16bit_sampler_srcs, tex_constraints);
 
@@ -4503,8 +4701,7 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
    if (gen9 && robust_texel_fetch && !hw_txf_bounds) {
       NIR_PASS(progress, s, agx_nir_opt_txf_bounds);
    }
-   NIR_PASS(progress, s, nir_shader_instructions_pass, lower_regular_texture,
-            nir_metadata_none, (void *)&options);
+   NIR_PASS(progress, s, lower_regular_texture_pass, &options);
    if (options.fused_txf_oob)
       NIR_PASS(_, s, nir_opt_dce);
    NIR_PASS(progress, s, nir_shader_instructions_pass, lower_tex_crawl,

@@ -632,70 +632,208 @@ image_write_source_can_be_immediate(agx_instr *I, unsigned s)
  * bits of their 16-bit source register. When an unpacked byte lane masks with
  * 0xff before converting to float, drop the mask and convert directly from the
  * raw packed half register. */
-/* Fold nested immediate bit-ANDs: (x & m1) & m2 -> x & (m1 & m2), or alias
- * the inner AND directly when m1 is already a subset of m2 (e.g. a 32-bit
- * shift-count mask & 31 following an explicit & 15). */
-static void
-agx_optimizer_bitop_and(agx_context *ctx, agx_instr **defs, agx_instr *I)
+/* The constant operand of a bitwise operation, as an immediate or through
+ * the mov_imm that materialized it. */
+static bool
+agx_bitop_constant(agx_instr **defs, agx_index src, uint64_t *value)
 {
-   if (!ctx->key || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
-       I->op != AGX_OPCODE_BITOP || I->truth_table != UTIL_LUT2(a & b) ||
-       I->saturate || I->nr_dests != 1 || I->nr_srcs != 2 ||
-       I->dest[0].size != AGX_SIZE_32 || I->dest[0].memory ||
-       agx_channels(I->dest[0]) != 1)
-      return;
-
-   unsigned imm_idx;
-   if (I->src[0].type == AGX_INDEX_IMMEDIATE &&
-       I->src[1].type == AGX_INDEX_NORMAL)
-      imm_idx = 0;
-   else if (I->src[1].type == AGX_INDEX_IMMEDIATE &&
-            I->src[0].type == AGX_INDEX_NORMAL)
-      imm_idx = 1;
-   else
-      return;
-
-   const agx_index m2 = I->src[imm_idx];
-   const agx_index v = I->src[1 - imm_idx];
-   if (m2.abs || m2.neg || v.abs || v.neg || v.memory ||
-       v.size != I->dest[0].size || agx_channels(v) != 1)
-      return;
-
-   agx_instr *def = defs[v.value];
-   if (!def || def->op != AGX_OPCODE_BITOP ||
-       def->truth_table != UTIL_LUT2(a & b) || def->saturate ||
-       def->nr_dests != 1 || def->nr_srcs != 2 ||
-       def->dest[0].size != v.size)
-      return;
-
-   unsigned inner_imm_idx;
-   if (def->src[0].type == AGX_INDEX_IMMEDIATE &&
-       (def->src[1].type == AGX_INDEX_NORMAL ||
-        def->src[1].type == AGX_INDEX_REGISTER))
-      inner_imm_idx = 0;
-   else if (def->src[1].type == AGX_INDEX_IMMEDIATE &&
-            (def->src[0].type == AGX_INDEX_NORMAL ||
-             def->src[0].type == AGX_INDEX_REGISTER))
-      inner_imm_idx = 1;
-   else
-      return;
-
-   const agx_index m1 = def->src[inner_imm_idx];
-   const agx_index inner = def->src[1 - inner_imm_idx];
-   if (m1.abs || m1.neg || inner.abs || inner.neg || inner.memory ||
-       inner.size != v.size || agx_channels(inner) != 1)
-      return;
-
-   const uint32_t combined = m1.value & m2.value;
-   if (combined == m1.value) {
-      I->op = AGX_OPCODE_MOV;
-      I->nr_srcs = 1;
-      I->src[0] = v;
-      I->truth_table = 0;
-   } else {
-      I->src[1 - imm_idx] = inner;
-      I->src[imm_idx] = agx_immediate(combined);
+   if (src.abs || src.neg || src.memory)
+      return false;
+   if (src.type == AGX_INDEX_IMMEDIATE) {
+      *value = src.value;
+      return true;
    }
+   if (src.type != AGX_INDEX_NORMAL)
+      return false;
+   const agx_instr *def = defs[src.value];
+   if (!def || def->op != AGX_OPCODE_MOV_IMM)
+      return false;
+   const unsigned bits =
+      agx_size_align_16(MIN2(def->dest[0].size, src.size)) * 16;
+   *value = bits >= 64 ? def->imm : (def->imm & BITFIELD64_MASK(bits));
+   return true;
+}
+
+static bool
+agx_bitop_plain_reg(agx_index idx, enum agx_size size)
+{
+   return (idx.type == AGX_INDEX_NORMAL || idx.type == AGX_INDEX_REGISTER) &&
+          !idx.abs && !idx.neg && !idx.memory && idx.size == size &&
+          agx_channels(idx) == 1;
+}
+
+/* Fold constant-operand and nested constant bitwise ops (AND/OR/XOR) across
+ * all encodings (AGX2, AGX3B, AGX3C, AGX3D) for 16-bit and 32-bit widths:
+ *   - Identities: x & 0 -> 0, x & ~0 -> x, x | 0 -> x, x | ~0 -> ~0, x ^ 0 -> x
+ *   - Nested AND: (x & m1) & m2 -> 0 / (x & m1) / (x & (m1 & m2))
+ *   - Nested OR:  (x | m1) | m2 -> ~0 / (x | m1) / (x | (m1 | m2))
+ *   - Nested XOR: (x ^ m1) ^ m2 -> x / (x ^ (m1 ^ m2))
+ * Returns the replacement instruction (MOV / MOV_IMM) if I was replaced and
+ * removed, or NULL if I was updated in place or left unchanged. */
+static agx_instr *
+agx_optimizer_bitop_const(agx_context *ctx, agx_instr **defs, agx_instr *I)
+{
+   if (I->op != AGX_OPCODE_BITOP || I->saturate || I->nr_dests != 1 ||
+       I->nr_srcs != 2 || I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].memory || agx_channels(I->dest[0]) != 1)
+      return NULL;
+
+   const unsigned tt = I->truth_table;
+   if (tt != UTIL_LUT2(a & b) && tt != UTIL_LUT2(a | b) &&
+       tt != UTIL_LUT2(a ^ b))
+      return NULL;
+
+   const enum agx_size size = I->dest[0].size;
+   if (size != AGX_SIZE_16 && size != AGX_SIZE_32)
+      return NULL;
+
+   const uint64_t width_mask = size == AGX_SIZE_16 ? 0xffffull : 0xffffffffull;
+
+   unsigned const_idx = 2;
+   uint64_t m2_raw = 0;
+   for (unsigned s = 0; s < 2; ++s) {
+      if (agx_bitop_constant(defs, I->src[s], &m2_raw)) {
+         const_idx = s;
+         break;
+      }
+   }
+   if (const_idx == 2)
+      return NULL;
+
+   const agx_index v = I->src[1 - const_idx];
+   if (v.abs || v.neg || v.memory || agx_channels(v) != 1)
+      return NULL;
+
+   const uint64_t m2 = m2_raw & width_mask;
+
+   /* Constant-constant fold. */
+   uint64_t v_const = 0;
+   if (agx_bitop_constant(defs, v, &v_const)) {
+      const uint64_t lhs = v_const & width_mask;
+      const uint64_t res =
+         tt == UTIL_LUT2(a & b)   ? (lhs & m2)
+         : tt == UTIL_LUT2(a | b) ? (lhs | m2)
+                                  : (lhs ^ m2);
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      agx_instr *mov = agx_mov_imm_to(&b, I->dest[0], res);
+      agx_remove_instruction(I);
+      return mov;
+   }
+
+   /* Single-instruction constant identities. */
+   if (tt == UTIL_LUT2(a & b) && m2 == 0) {
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      agx_instr *mov = agx_mov_imm_to(&b, I->dest[0], 0);
+      agx_remove_instruction(I);
+      return mov;
+   }
+
+   if (tt == UTIL_LUT2(a | b) && m2 == width_mask) {
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      agx_instr *mov = agx_mov_imm_to(&b, I->dest[0], width_mask);
+      agx_remove_instruction(I);
+      return mov;
+   }
+
+   if (((tt == UTIL_LUT2(a & b) && m2 == width_mask) ||
+        ((tt == UTIL_LUT2(a | b) || tt == UTIL_LUT2(a ^ b)) && m2 == 0)) &&
+       agx_bitop_plain_reg(v, size)) {
+      agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+      agx_instr *mov = agx_mov_to(&b, I->dest[0], v);
+      agx_remove_instruction(I);
+      return mov;
+   }
+
+   /* Nested constant bitwise op: (inner op m1) op m2. */
+   if (v.type != AGX_INDEX_NORMAL || v.size != size)
+      return NULL;
+
+   const agx_instr *def = defs[v.value];
+   if (!def || def->op != AGX_OPCODE_BITOP || def->truth_table != tt ||
+       def->saturate || def->nr_dests != 1 || def->nr_srcs != 2 ||
+       def->dest[0].size != size)
+      return NULL;
+
+   unsigned inner_const_idx = 2;
+   uint64_t m1_raw = 0;
+   for (unsigned s = 0; s < 2; ++s) {
+      if (agx_bitop_constant(defs, def->src[s], &m1_raw)) {
+         inner_const_idx = s;
+         break;
+      }
+   }
+   if (inner_const_idx == 2)
+      return NULL;
+
+   const agx_index inner = def->src[1 - inner_const_idx];
+   const uint64_t m1 = m1_raw & width_mask;
+
+   if (tt == UTIL_LUT2(a & b)) {
+      const uint64_t combined = m1 & m2;
+      if (combined == 0) {
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_instr *mov = agx_mov_imm_to(&b, I->dest[0], 0);
+         agx_remove_instruction(I);
+         return mov;
+      }
+      if (combined == m1) {
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_instr *mov = agx_mov_to(&b, I->dest[0], v);
+         agx_remove_instruction(I);
+         return mov;
+      }
+      if (agx_bitop_plain_reg(inner, size)) {
+         if (combined <= 0xff) {
+            I->src[0] = inner;
+            I->src[1] = agx_immediate(combined);
+         } else if (combined == m2) {
+            I->src[1 - const_idx] = inner;
+         }
+      }
+      return NULL;
+   }
+
+   if (tt == UTIL_LUT2(a | b)) {
+      const uint64_t combined = (m1 | m2) & width_mask;
+      if (combined == width_mask) {
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_instr *mov = agx_mov_imm_to(&b, I->dest[0], width_mask);
+         agx_remove_instruction(I);
+         return mov;
+      }
+      if (combined == m1) {
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_instr *mov = agx_mov_to(&b, I->dest[0], v);
+         agx_remove_instruction(I);
+         return mov;
+      }
+      if (agx_bitop_plain_reg(inner, size)) {
+         if (combined <= 0xff) {
+            I->src[0] = inner;
+            I->src[1] = agx_immediate(combined);
+         } else if (combined == m2) {
+            I->src[1 - const_idx] = inner;
+         }
+      }
+      return NULL;
+   }
+
+   /* tt == UTIL_LUT2(a ^ b) */
+   const uint64_t combined = (m1 ^ m2) & width_mask;
+   if (combined == 0) {
+      if (agx_bitop_plain_reg(inner, size)) {
+         agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
+         agx_instr *mov = agx_mov_to(&b, I->dest[0], inner);
+         agx_remove_instruction(I);
+         return mov;
+      }
+      return NULL;
+   }
+   if (combined <= 0xff && agx_bitop_plain_reg(inner, size)) {
+      I->src[0] = inner;
+      I->src[1] = agx_immediate(combined);
+   }
+   return NULL;
 }
 
 static void
@@ -935,7 +1073,8 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
        I->op == AGX_OPCODE_SIMD_MATRIX_FMADD32 ||
        I->op == AGX_OPCODE_SIMD_MATRIX_FMADD16 ||
        I->op == AGX_OPCODE_NORMFLT_AGX3 ||
-       I->op == AGX_OPCODE_UNPACK_RGB10A2_AGX3)
+       I->op == AGX_OPCODE_UNPACK_RGB10A2_AGX3 ||
+       I->op == AGX_OPCODE_SAMPLE_MASK_AGX3)
       return;
    /* 64-bit moves are lowered post-RA by agx_lower_64bit_postra(), which
     * expects register/uniform sources on AGX_OPCODE_MOV and immediate values
@@ -2909,72 +3048,6 @@ agx_optimizer_bitop(agx_context *ctx, agx_instr **defs, agx_instr *I)
    }
 }
 
-/* The constant operand of a bitwise operation, as an immediate or through
- * the mov_imm that materialized it. */
-static bool
-agx_bitop_constant(agx_instr **defs, agx_index src, uint64_t *value)
-{
-   if (src.abs || src.neg || src.memory)
-      return false;
-   if (src.type == AGX_INDEX_IMMEDIATE) {
-      *value = src.value;
-      return true;
-   }
-   if (src.type != AGX_INDEX_NORMAL)
-      return false;
-   const agx_instr *def = defs[src.value];
-   if (!def || def->op != AGX_OPCODE_MOV_IMM)
-      return false;
-   *value = def->imm;
-   return true;
-}
-
-/* x & c2 where x = y & c1 is x itself when c1 sets no bit that c2 clears.
- * AGX3B meets it whenever a byte that u2u8 has already masked is masked
- * again, as agx_pack_integer_8_agx3 does for each even channel of a packed
- * 8-bit store. Returns the move that replaces I, or NULL. */
-static agx_instr *
-agx_optimizer_redundant_and(agx_context *ctx, agx_instr **defs, agx_instr *I)
-{
-   if (!ctx->key || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
-       I->op != AGX_OPCODE_BITOP || I->truth_table != UTIL_LUT2(a & b) ||
-       I->nr_dests != 1 || I->nr_srcs != 2 || I->saturate ||
-       I->dest[0].type != AGX_INDEX_NORMAL || agx_channels(I->dest[0]) != 1)
-      return NULL;
-
-   const unsigned bits = agx_size_align_16(I->dest[0].size) * 16;
-   const uint64_t width = bits >= 64 ? UINT64_MAX : BITFIELD64_MASK(bits);
-
-   for (unsigned s = 0; s < 2; ++s) {
-      const agx_index val = I->src[s];
-      uint64_t c2;
-      if (val.type != AGX_INDEX_NORMAL || val.abs || val.neg || val.memory ||
-          val.size != I->dest[0].size || agx_channels(val) != 1 ||
-          !agx_bitop_constant(defs, I->src[1 - s], &c2))
-         continue;
-
-      const agx_instr *def = defs[val.value];
-      if (!def || def->op != AGX_OPCODE_BITOP ||
-          def->truth_table != UTIL_LUT2(a & b) || def->nr_dests != 1 ||
-          def->nr_srcs != 2 || def->saturate ||
-          def->dest[0].size != val.size)
-         continue;
-
-      for (unsigned t = 0; t < 2; ++t) {
-         uint64_t c1;
-         if (agx_bitop_constant(defs, def->src[t], &c1) &&
-             (c1 & ~c2 & width) == 0) {
-            agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
-            agx_instr *mov = agx_mov_to(&b, I->dest[0], val);
-            agx_remove_instruction(I);
-            return mov;
-         }
-      }
-   }
-
-   return NULL;
-}
-
 /*
  * Fuse sign-extends into addition-like instructions.
  */
@@ -3297,7 +3370,11 @@ agx_optimizer_forward(agx_context *ctx)
           I->op != AGX_OPCODE_UNIFORM_STORE && I->op != AGX_OPCODE_EXPORT)
          agx_optimizer_inline_imm(ctx, defs, I);
 
-      agx_optimizer_bitop_and(ctx, defs, I);
+      agx_instr *bitop_repl = agx_optimizer_bitop_const(ctx, defs, I);
+      if (bitop_repl) {
+         defs[bitop_repl->dest[0].value] = bitop_repl;
+         continue;
+      }
       agx_optimizer_convert_u8(ctx, defs, I);
       agx_optimizer_minifloat_select(ctx, defs, I);
 
@@ -3349,9 +3426,9 @@ agx_optimizer_forward(agx_context *ctx)
          agx_optimizer_ballot(ctx, defs, I);
       } else if (I->op == AGX_OPCODE_BITOP) {
          agx_optimizer_bitop(ctx, defs, I);
-         agx_instr *mov = agx_optimizer_redundant_and(ctx, defs, I);
-         if (mov)
-            defs[mov->dest[0].value] = mov;
+         agx_instr *repl = agx_optimizer_bitop_const(ctx, defs, I);
+         if (repl)
+            defs[repl->dest[0].value] = repl;
       } else if (I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_IMAD) {
          agx_optimizer_signext(ctx, defs, I);
       }

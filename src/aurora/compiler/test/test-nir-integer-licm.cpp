@@ -1041,17 +1041,18 @@ build_agx3b_mid_high_occ_compute(bool add_blocking_barrier)
       txls[t] = &tex->def;
    }
 
-   /* Build a side-effect-free hot diamond where 48 32-bit values (96 halves)
+   /* Build a side-effect-free hot diamond where 54 32-bit values (108 halves)
     * are live across an inner branch point, preventing local scheduling from
     * collapsing live ranges while leaving the region barrier-free unless
-    * add_blocking_barrier is set. */
+    * add_blocking_barrier is set. Omit ACCESS_NON_WRITEABLE so split-remat
+    * does not rematerialize these loads across cond2 after byte-offset folding
+    * collapses their address expressions. */
    nir_push_if(&b, cond);
-   nir_def *vals[48];
+   nir_def *vals[54];
    for (unsigned i = 0; i < ARRAY_SIZE(vals); ++i) {
       nir_def *off = nir_iadd_imm(&b, x, i * 4);
       vals[i] = nir_load_agx(&b, 1, 32, ptr, off,
-                             .access = (enum gl_access_qualifier)(
-                                ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+                             .access = ACCESS_CAN_REORDER,
                              .base = 2, .format = PIPE_FORMAT_R32_UINT);
    }
    if (add_blocking_barrier) {

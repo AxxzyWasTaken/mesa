@@ -2141,3 +2141,139 @@ TEST(LowerAddressCheckedOffsets, FoldChainedAndDisjointOrByteOffsets)
 
    ralloc_free(b.shader);
 }
+
+TEST(LowerAddressCheckedOffsets, RangeAwareBoundsAndMultiStepFold)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "range_aware_byte_offsets");
+   b.shader->info.workgroup_size[0] = 64;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *tid = nir_load_local_invocation_index(&b);
+
+   /* 1. imadshl_agx over load_local_invocation_index (bounded <= 63) + 16 */
+   nir_def *stride = nir_imadshl_agx(&b, tid, nir_imm_int(&b, 96),
+                                     nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+   nir_def *addr_imad =
+      nir_iadd(&b, ptr, nir_u2u64(&b, nir_iadd_imm(&b, stride, 16)));
+   nir_def *v0 = nir_load_global(&b, 1, 32, addr_imad, .align_mul = 4);
+
+   /* 2. Disjoint ior(tid, 64) proven via NIR range analysis (tid <= 63). */
+   nir_def *addr_or =
+      nir_iadd(&b, ptr, nir_u2u64(&b, nir_ior_imm(&b, tid, 64)));
+   nir_def *v1 = nir_load_global(&b, 1, 32, addr_or, .align_mul = 4);
+
+   /* 3. Multi-step ((tid << 4) | 4) + 8 folds +12 in fold_byte_offset(). */
+   nir_def *sh4 = nir_ishl_imm(&b, tid, 4);
+   nir_def *chain = nir_iadd_imm(&b, nir_ior_imm(&b, sh4, 4), 8);
+   nir_def *addr_chain = nir_iadd(&b, ptr, nir_u2u64(&b, chain));
+   nir_def *v2 = nir_load_global(&b, 1, 32, addr_chain, .align_mul = 4);
+
+   /* 4. ubfe(x, 4, 8) + 12 (bounded <= 255) folds +12 under checked_offsets. */
+   nir_def *field =
+      nir_ubfe(&b, x, nir_imm_int(&b, 4), nir_imm_int(&b, 8));
+   nir_def *addr_bfe =
+      nir_iadd(&b, ptr, nir_u2u64(&b, nir_iadd_imm(&b, field, 12)));
+   nir_def *v3 = nir_load_global(&b, 1, 32, addr_bfe, .align_mul = 4);
+
+   /* 5. Outer constant outside ilea_agx(ptr, tid, 2) + 20 folds +20. */
+   nir_def *addr_ilea =
+      nir_iadd_imm(&b, nir_ilea_agx(&b, ptr, tid, nir_imm_int(&b, 2)), 20);
+   nir_def *v4 = nir_load_global(&b, 1, 32, addr_ilea, .align_mul = 4);
+
+   /* 6. Negative control: overlapping ior(tid, 32) must NOT fold (tid <= 63). */
+   nir_def *addr_bad_or =
+      nir_iadd(&b, ptr, nir_u2u64(&b, nir_ior_imm(&b, tid, 32)));
+   nir_def *v5 = nir_load_global(&b, 1, 32, addr_bad_or, .align_mul = 4);
+
+   nir_def *sum = nir_iadd(&b, nir_iadd(&b, v0, v1),
+                           nir_iadd(&b, nir_iadd(&b, v2, v3),
+                                    nir_iadd(&b, v4, v5)));
+   nir_store_global(&b, sum, nir_load_preamble(&b, 1, 64, .base = 8),
+                    .align_mul = 4);
+
+   ASSERT_TRUE(agx_nir_lower_address_ex(b.shader, true, true, true, true));
+   nir_validate_shader(b.shader, "range_aware_byte_offsets");
+
+   std::vector<int16_t> boffs;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_agx)
+            continue;
+         boffs.push_back((int16_t)(nir_intrinsic_base(intr) >>
+                                   AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT));
+      }
+   }
+   ASSERT_EQ(boffs.size(), 6u);
+   EXPECT_EQ(boffs[0], 16);
+   EXPECT_EQ(boffs[1], 64);
+   EXPECT_EQ(boffs[2], 12);
+   EXPECT_EQ(boffs[3], 12);
+   EXPECT_EQ(boffs[4], 20);
+   EXPECT_EQ(boffs[5], 0);
+
+   ralloc_free(b.shader);
+}
+
+TEST(LowerAddressCheckedOffsets, LateFoldSignExtendedByteOffsets)
+{
+   for (bool checked : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "late_fold_sext");
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      /* 1. Bounded non-negative +16 (word scale -> +64 bytes): always folds. */
+      nir_def *ld_pos = nir_load_agx(&b, 1, 32, ptr, nir_iadd_imm(&b, tid, 16),
+                                     .base = 0, .format = PIPE_FORMAT_R32_UINT,
+                                     .sign_extend = 1);
+
+      /* 2. Bounded non-negative -8 (word scale -> -32 bytes): always folds. */
+      nir_def *ld_neg = nir_load_agx(&b, 1, 32, ptr, nir_iadd_imm(&b, tid, -8),
+                                     .base = 0, .format = PIPE_FORMAT_R32_UINT,
+                                     .sign_extend = 1);
+
+      /* 3. Unbounded +4 with nsw: folds only when !checked. */
+      nir_def *nsw_add = nir_iadd_imm(&b, x, 4);
+      nir_def_as_alu(nsw_add)->no_signed_wrap = true;
+      nir_def *ld_nsw = nir_load_agx(&b, 1, 32, ptr, nsw_add, .base = 0,
+                                     .format = PIPE_FORMAT_R32_UINT,
+                                     .sign_extend = 1);
+
+      /* 4. Unbounded +4 without nsw: never folds. */
+      nir_def *ld_wrap = nir_load_agx(&b, 1, 32, ptr, nir_iadd_imm(&b, x, 4),
+                                      .base = 0, .format = PIPE_FORMAT_R32_UINT,
+                                      .sign_extend = 1);
+
+      nir_store_global(&b, nir_vec4(&b, ld_pos, ld_neg, ld_nsw, ld_wrap),
+                       nir_load_preamble(&b, 1, 64, .base = 8),
+                       .write_mask = 15);
+
+      ASSERT_TRUE(agx_nir_fold_agx_byte_offsets(b.shader, checked, true));
+      nir_validate_shader(b.shader, "late_fold_sext");
+
+      auto byte_off = [](nir_def *d) -> int16_t {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(nir_def_instr(d));
+         return (int16_t)(nir_intrinsic_base(intr) >>
+                          AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
+      };
+
+      EXPECT_EQ(byte_off(ld_pos), 64) << "checked=" << checked;
+      EXPECT_EQ(byte_off(ld_neg), -32) << "checked=" << checked;
+      EXPECT_EQ(byte_off(ld_nsw), checked ? 0 : 16) << "checked=" << checked;
+      EXPECT_EQ(byte_off(ld_wrap), 0) << "checked=" << checked;
+
+      ralloc_free(b.shader);
+   }
+}
