@@ -11,6 +11,7 @@
 #include "aurora/genxml/agx3_cmdstream.h"
 #include "aurora/lib/agx_vdm_stream_link_core.h"
 #include "aurora/lib/agx_vdm_stream_terminate_core.h"
+#include "hk_cclear.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
@@ -6301,6 +6302,92 @@ test_zs_store_drop(void)
    }
 }
 
+static void
+test_zclear_cclear_render_pack(void)
+{
+   struct hk_cmd_buffer *a = split(10), *b = split(20);
+   struct hk_cs *sa = first_cs(a), *sb = first_cs(b);
+   struct hk_bg_eot chosen_bg = {.usc = bg + 0x100};
+   struct hk_cclear_pass cclear = {
+      .base_usc = sa->cr.bg.main.usc,
+      .count = 1,
+      .chosen = &chosen_bg,
+      .chosen_rts = 1,
+   };
+
+   sa->cclear = &cclear;
+   sa->tile_resources.primary_bytes = 64;
+   sa->tile_resources.secondary_bytes = 32;
+   sb->tile_resources.primary_bytes = 16;
+   sb->tile_resources.secondary_bytes = 8;
+   T("cclear tile_resources primary/secondary delta matches",
+     !hk_render_pack_streams_match(sa, sb));
+   sb->tile_resources.imageblock_bytes = 128;
+   T("cclear tile_resources imageblock mismatch refuses",
+     hk_render_pack_streams_match(sa, sb) != NULL);
+   sb->tile_resources.imageblock_bytes = 0;
+
+   sa->cr.depth.meta = UINT64_C(0x3800000);
+   sb->cr.depth.meta = UINT64_C(0x3800000);
+   sa->cr.stencil.buffer = UINT64_C(0x4000000);
+   sb->cr.stencil.buffer = UINT64_C(0x4000000);
+   sa->zclear.depth = (struct hk_zclear_aspect){
+      .use = HK_ZCLEAR_USE_ENTRY,
+      .start_from_value = true,
+      .value = fui(0.5f),
+      .layer =
+         {
+            .data = {sa->cr.depth.buffer, sa->cr.depth.buffer + 0x10000},
+            .meta = {sa->cr.depth.meta, sa->cr.depth.meta + 0x1000},
+            .compressed = true,
+         },
+   };
+   sa->zclear.stencil = (struct hk_zclear_aspect){
+      .use = HK_ZCLEAR_USE_ENTRY,
+      .start_from_value = true,
+      .value = 0x42,
+      .layer =
+         {
+            .data = {sa->cr.stencil.buffer, sa->cr.stencil.buffer + 0x10000},
+            .compressed = false,
+         },
+   };
+
+   struct hk_cmd_buffer *cmds[] = {a, b};
+   struct hk_cs *pkt = NULL;
+   pack(cmds, 2, &pkt);
+   T("packed xcb stream starts depth, stencil, and preserves cclear",
+     pkt->m5_continued_pass && pkt->render_pack_members == 2 &&
+        pkt->tile_resources.primary_bytes == 64 &&
+        pkt->tile_resources.secondary_bytes == 32 &&
+        hk_zclear_stream_starts_depth(pkt) &&
+        hk_zclear_stream_starts_stencil(pkt) &&
+        pkt->cclear == &cclear &&
+        pkt->cclear->base_usc == pkt->cr.bg.main.usc &&
+        !pkt->m5_shader_writes_memory);
+
+   /* If member B's shaders write memory, the packed packet sets
+    * m5_shader_writes_memory, causing zclear and cclear to fall back to
+    * loading. */
+   sb->m5_shader_writes_memory = true;
+   pkt = NULL;
+   pack(cmds, 2, &pkt);
+   T("packed xcb stream with memory-writing member falls back to load",
+     pkt->m5_shader_writes_memory && !hk_zclear_stream_starts_depth(pkt) &&
+        !hk_zclear_stream_starts_stencil(pkt));
+   sb->m5_shader_writes_memory = false;
+
+   /* If the first member was already an in-CB continued pass, packing must not
+    * re-enable zclear via render_pack_members > 0. */
+   sa->m5_continued_pass = true;
+   pkt = NULL;
+   pack(cmds, 2, &pkt);
+   T("pre-existing in-CB continued first member does not re-enable zclear",
+     !hk_zclear_pass_has_use(&pkt->zclear) &&
+        !hk_zclear_stream_starts_depth(pkt) &&
+        !hk_zclear_stream_starts_stencil(pkt));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6373,8 +6460,9 @@ main(int argc, char **argv)
       test_robust_index_unshatter_pack();
       test_robust_index_pre_cs_coalesce();
       test_timestamp_only_cb_pack();
-   test_empty_bridge_cb_pack();
+      test_empty_bridge_cb_pack();
       test_zs_store_drop();
+      test_zclear_cclear_render_pack();
    }
 
    ralloc_free(test_context);

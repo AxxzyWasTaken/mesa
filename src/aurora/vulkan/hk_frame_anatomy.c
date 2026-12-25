@@ -941,12 +941,14 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                    cs->cr.depth.meta ? 'c' : 'u');
       /* The load above is recorded; the tiles start from a value the layer
        * holds instead (struct hk_zclear_state). */
-      if (z_load && hk_zclear_stream_starts(cs))
-         HK_FA_APPEND(" zstart=0x%x", cs->zclear.value);
+      if (z_load && hk_zclear_stream_starts_depth(cs))
+         HK_FA_APPEND(" zstart=0x%x", cs->zclear.depth.value);
    }
    if (cs->cr.stencil.buffer) {
       HK_FA_APPEND(" s=s8:%c%c:%c", zls.s_load ? 'L' : '-',
                    zls.s_store ? 'S' : '-', cs->cr.stencil.meta ? 'c' : 'u');
+      if (zls.s_load && hk_zclear_stream_starts_stencil(cs))
+         HK_FA_APPEND(" sstart=0x%x", cs->zclear.stencil.value);
    }
    if (cs->cr.depth.buffer || cs->cr.stencil.buffer)
       HK_FA_APPEND(" zls=%ux%u", cs->cr.zls_width, cs->cr.zls_height);

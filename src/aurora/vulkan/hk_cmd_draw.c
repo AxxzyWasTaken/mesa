@@ -12031,7 +12031,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       (undef.zs_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
    /* Nor do the tiles start from the value a filled layer holds. */
    if (render->depth_att.undef_load)
-      cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
+      cmd->zclear.pending.depth.use = HK_ZCLEAR_USE_NONE;
+   if (render->stencil_att.undef_load)
+      cmd->zclear.pending.stencil.use = HK_ZCLEAR_USE_NONE;
    render->active_depth = render->depth_att.iview != NULL;
    render->active_stencil = render->stencil_att.iview != NULL;
 
@@ -12698,7 +12700,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       cs->intra_pack_valid = false;
    }
    cs->stale_atts = hk_render_cleared_atts(render);
-   if (unlikely(cmd->zclear.pending.use)) {
+   if (unlikely(hk_zclear_pass_has_use(&cmd->zclear.pending)) &&
+       !incomplete_render_area && render->cr.whole_attachments) {
       cs->zclear = cmd->zclear.pending;
       cmd->zclear.has_passes = true;
    }
@@ -13291,7 +13294,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       }
       if (!cmd->state.coalescing_clear_vdm) {
          cmd->cclear.pending_count = 0;
-         cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
+         cmd->zclear.pending = (struct hk_zclear_pass){0};
       }
       cmd->undef_contents.count = 0;
       return;
@@ -13321,7 +13324,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          hk_zclear_begin_rendering(cmd, pRenderingInfo);
          hk_arm_carried_z_store(cmd, &carried_z);
          cmd->cclear.pending_count = 0;
-         cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
+         cmd->zclear.pending = (struct hk_zclear_pass){0};
          cmd->undef_contents.count = 0;
          return;
       }
@@ -13383,7 +13386,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       cmd->state.pending_dual_store.copy_pass_active = false;
    }
    cmd->cclear.pending_count = 0;
-   cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
+   cmd->zclear.pending = (struct hk_zclear_pass){0};
    cmd->undef_contents.count = 0;
 }
 
@@ -14156,6 +14159,81 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    const bool superset_same_cs =
       cs && cs == render->zls_first_cs && cmd->m5_superset.cs == cs;
 
+   /* Snapshot cleared+stored attachments of an empty whole-attachment render
+    * pass before zeroing `render`, so non-deferred empty clear passes also
+    * feed downstream zclear/cclear load elision. */
+   struct empty_color_clear {
+      struct hk_image *image;
+      enum pipe_format format;
+      VkClearColorValue value;
+   } empty_color_clears[HK_MAX_RTS];
+   unsigned empty_color_clear_count = 0;
+   struct empty_zs_clear {
+      struct hk_image *image;
+      VkImageAspectFlags aspect;
+      uint32_t layer;
+      VkClearDepthStencilValue value;
+   } empty_zs_clears[2];
+   unsigned empty_zs_clear_count = 0;
+   if (cmd->zclear.enabled && cs && cs->stats.cmds == 0 &&
+       cs->g17p_pass_begins && cs->g17p_pass_ends && !cs->m5_continued_pass &&
+       !cmd->in_meta && !cmd->state.conditional.active &&
+       !cmd->state.coalescing_clear_vdm && !need_resolve && !had_aux_cs &&
+       render->cr.whole_attachments && render->cr.layers == 1 &&
+       !render->view_mask && render->tilebuffer.nr_samples == 1 &&
+       !(render->flags &
+         (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) &&
+       !vk_command_buffer_has_error(&cmd->vk)) {
+      for (unsigned i = 0; i < render->color_att_count; ++i) {
+         const struct hk_attachment *att = &render->color_att[i];
+         if (!att->clear || !att->iview ||
+             att->store_op != VK_ATTACHMENT_STORE_OP_STORE ||
+             att->resolve_mode != VK_RESOLVE_MODE_NONE ||
+             att->iview->vk.base_mip_level != 0 ||
+             att->iview->vk.base_array_layer != 0 ||
+             att->iview->vk.layer_count != 1)
+            continue;
+         struct hk_image *img =
+            container_of(att->iview->vk.image, struct hk_image, vk);
+         VkClearColorValue cv;
+         memcpy(cv.uint32, att->clear_colour, sizeof(cv.uint32));
+         empty_color_clears[empty_color_clear_count++] =
+            (struct empty_color_clear){
+               .image = img,
+               .format = hk_format_to_pipe_format(att->vk_format),
+               .value = cv,
+            };
+      }
+      if (render->depth_att.clear && render->depth_att.iview &&
+          render->depth_att.store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+          render->depth_att.resolve_mode == VK_RESOLVE_MODE_NONE &&
+          render->depth_att.iview->vk.base_mip_level == 0 &&
+          render->depth_att.iview->vk.layer_count == 1) {
+         struct hk_image *img = container_of(render->depth_att.iview->vk.image,
+                                             struct hk_image, vk);
+         empty_zs_clears[empty_zs_clear_count++] = (struct empty_zs_clear){
+            .image = img,
+            .aspect = VK_IMAGE_ASPECT_DEPTH_BIT,
+            .layer = render->depth_att.iview->vk.base_array_layer,
+            .value.depth = uif(render->depth_att.clear_colour[0]),
+         };
+      }
+      if (render->stencil_att.clear && render->stencil_att.iview &&
+          render->stencil_att.store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+          render->stencil_att.resolve_mode == VK_RESOLVE_MODE_NONE &&
+          render->stencil_att.iview->vk.base_mip_level == 0 &&
+          render->stencil_att.iview->vk.layer_count == 1) {
+         struct hk_image *img = container_of(
+            render->stencil_att.iview->vk.image, struct hk_image, vk);
+         empty_zs_clears[empty_zs_clear_count++] = (struct empty_zs_clear){
+            .image = img,
+            .aspect = VK_IMAGE_ASPECT_STENCIL_BIT,
+            .layer = render->stencil_att.iview->vk.base_array_layer,
+            .value.stencil = render->stencil_att.clear_colour[1],
+         };
+      }
+   }
+
    /* color_att[] sits at the tail of struct hk_rendering_state and active
     * entries [0..color_att_count-1] are immediately overwritten by
     * hk_attachment_init() below. */
@@ -14208,6 +14286,20 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    const bool cs_deferred = cmd->state.deferred_clear_count != 0;
    const bool cs_owns_deferred =
       cs_alive && hk_deferred_clears_owned_by_vdm(cmd, cs);
+   if (cs_alive && !cs_owns_deferred &&
+       (empty_color_clear_count || empty_zs_clear_count)) {
+      for (unsigned i = 0; i < empty_color_clear_count; ++i) {
+         hk_cclear_note_clear(cmd, empty_color_clears[i].image,
+                              empty_color_clears[i].format,
+                              &empty_color_clears[i].value, false);
+      }
+      for (unsigned i = 0; i < empty_zs_clear_count; ++i) {
+         hk_zclear_note_clear_aspect(cmd, empty_zs_clears[i].image,
+                                     empty_zs_clears[i].aspect,
+                                     empty_zs_clears[i].layer, 1,
+                                     &empty_zs_clears[i].value, false);
+      }
+   }
    const bool cs_kept_deferred =
       cs_alive && cs->stats.cmds > 0 && hk_deferred_clears_all_kept_vdms(cmd);
    if (continuable && !need_resolve && cs_alive &&
