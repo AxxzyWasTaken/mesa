@@ -9,10 +9,12 @@
 
 #include "agx_compiler.h"
 #include "compiler/nir/nir_builder.h"
+#include "util/u_dynarray.h"
 
 extern "C" {
 #include "agx3_compose/agx3_decode.h"
 #include "agx3_tex_core.h"
+#include "agx3_transcode.h"
 #include "agx_compile.h"
 #include "aurora/isa/disasm.h"
 #include "aurora/lib/agx_chip.h"
@@ -214,13 +216,14 @@ compile_and_decode(nir_shader *s, enum agx_chip chip, struct agx_shader_info *in
 /*
  * Positive end-to-end test: float32 texture samples and immediate fetches whose
  * only consumers are non-exact f2f16 narrowings emit AGX3_TEX_W16 with zero
- * narrowing f16add conversions across AGX3B (G15S/G16G/G17P) and AGX3C
- * (G17S/G17G).
+ * narrowing f16add conversions across AGX3B (G15S/G16G/G17P), AGX3C
+ * (G17S/G17G), and AGX3D (G18G).
  */
 TEST(Agx3Tex16BitReturns, PositiveSampleAndFetchAcrossAgx3Targets)
 {
-   const std::array<enum agx_chip, 5> chips = {
-      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17G,
+   const std::array<enum agx_chip, 6> chips = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+      AGX_CHIP_G17S, AGX_CHIP_G17G, AGX_CHIP_G18G,
    };
    const struct {
       const char *name;
@@ -261,13 +264,14 @@ TEST(Agx3Tex16BitReturns, PositiveSampleAndFetchAcrossAgx3Targets)
 }
 
 /*
- * Positive fragment shader coverage: implicit-LOD tex and biased txb on both
- * AGX3B and AGX3C, plus gradient txd on AGX3B.
+ * Positive fragment shader coverage: implicit-LOD tex and biased txb across
+ * AGX3B, AGX3C, and G18G (AGX3D), plus gradient txd on AGX3B and G18G.
  */
 TEST(Agx3Tex16BitReturns, PositiveFragmentTexTxbTxd)
 {
-   const std::array<enum agx_chip, 5> chips = {
-      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17G,
+   const std::array<enum agx_chip, 6> chips = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+      AGX_CHIP_G17S, AGX_CHIP_G17G, AGX_CHIP_G18G,
    };
    const std::array<nir_texop, 3> ops = {
       nir_texop_tex, nir_texop_txb, nir_texop_txd,
@@ -277,9 +281,10 @@ TEST(Agx3Tex16BitReturns, PositiveFragmentTexTxbTxd)
       struct agx_device_key dev = {};
       agx_device_key_set_target(&dev, chip);
       const bool agx3b = dev.encoding == AGX_ISA_ENCODING_AGX3B;
+      const bool g18g = dev.emit_agx3d;
 
       for (nir_texop op : ops) {
-         if (op == nir_texop_txd && !agx3b)
+         if (op == nir_texop_txd && !agx3b && !g18g)
             continue;
 
          SCOPED_TRACE(std::string(agx_chip_name(chip)) + " op=" +
@@ -406,7 +411,7 @@ TEST(Agx3Tex16BitReturns, PositiveMultiSampleReducesRegsAndConversions)
       return b.shader;
    };
 
-   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
       SCOPED_TRACE(agx_chip_name(chip));
       nir_shader *s_w16 = make_multi(false);
       nir_shader *s_w32 = make_multi(true);
@@ -441,7 +446,7 @@ TEST(Agx3Tex16BitReturns, PositiveMultiSampleReducesRegsAndConversions)
  */
 TEST(Agx3Tex16BitReturns, PositiveShaderWithPreamblePreservesMetadata)
 {
-   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
       SCOPED_TRACE(agx_chip_name(chip));
       nir_shader *s = make_compute_tex_shader(
          "with_preamble", nir_texop_txl, nir_type_float32, 0xf, false, 0,
@@ -495,7 +500,7 @@ TEST(Agx3Tex16BitReturns, NegativePrecisionAndFloatControlsStayW32)
        FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32, true},
    };
 
-   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
       for (const auto &tc : cases) {
          SCOPED_TRACE(std::string(agx_chip_name(chip)) + "/" + tc.name);
          nir_shader *s = make_compute_tex_shader(
@@ -519,7 +524,7 @@ TEST(Agx3Tex16BitReturns, NegativePrecisionAndFloatControlsStayW32)
  */
 TEST(Agx3Tex16BitReturns, NegativeMixedConsumersIntSparseAndQueryStayW32)
 {
-   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
       SCOPED_TRACE(agx_chip_name(chip));
 
       /* Mixed consumer: .x -> f2f16, .y -> raw f32 store. */
@@ -558,8 +563,8 @@ TEST(Agx3Tex16BitReturns, NegativeMixedConsumersIntSparseAndQueryStayW32)
          ralloc_free(s);
       }
 
-      /* Sparse txl must stay W32. */
-      {
+      /* Sparse txl must stay W32 (G18G sparse residency is fail-closed). */
+      if (chip != AGX_CHIP_G18G) {
          nir_shader *s = make_compute_tex_shader(
             "sparse_txl", nir_texop_txl, nir_type_float32, 0xf, false, 0,
             nir_op_f2f16, nir_fp_fast_math, 0, false, true);
@@ -592,17 +597,15 @@ TEST(Agx3Tex16BitReturns, NegativeMixedConsumersIntSparseAndQueryStayW32)
 
 /*
  * Negative architecture controls:
- * - M5 (G17S/G17G) non-immediate txf (texture_index > 15 or handle) must stay
- *   W32 and pack cleanly (agx3_tex_encode_fetch rejects W16 on AGX3C indexed
- *   fetches).
- * - G18G (AGX3D, emit_agx3d=true) must stay W32 and pack cleanly across txl,
- *   txf, and tg4.
+ * - AGX3C / AGX3D (G17S/G17G/G18G) non-immediate txf (texture_index > 15 or
+ *   handle) must stay W32 and pack cleanly (agx3_tex_encode_fetch rejects W16
+ *   on AGX3C indexed fetches).
  * - AGX2 (G14G) is excluded and compiles cleanly without narrowing.
  */
 TEST(Agx3Tex16BitReturns, NegativeM5IndexedFetchG18GAndAgx2StayW32)
 {
-   /* M5 non-immediate txf: handle and texture_index > 15. */
-   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G17G}) {
+   /* AGX3C / G18G non-immediate txf: handle and texture_index > 15. */
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G17G, AGX_CHIP_G18G}) {
       for (bool use_handle : {true, false}) {
          SCOPED_TRACE(std::string(agx_chip_name(chip)) +
                       (use_handle ? "/handle" : "/idx20"));
@@ -618,20 +621,6 @@ TEST(Agx3Tex16BitReturns, NegativeM5IndexedFetchG18GAndAgx2StayW32)
       }
    }
 
-   /* G18G (emit_agx3d=true) must stay W32 and never refuse packing. */
-   for (nir_texop op : {nir_texop_txl, nir_texop_txf, nir_texop_tg4}) {
-      SCOPED_TRACE(std::string("g18g/op=") + std::to_string((int)op));
-      nir_shader *s = make_compute_tex_shader(
-         "g18g_tex", op, nir_type_float32, 0xf, false, 0, nir_op_f2f16,
-         nir_fp_fast_math, 0, false);
-
-      decoded_tex_stats stats = {};
-      ASSERT_TRUE(compile_and_decode(s, AGX_CHIP_G18G, NULL, &stats));
-      EXPECT_EQ(stats.smp_w16, 0u);
-      EXPECT_EQ(stats.smp_w32, 1u);
-      ralloc_free(s);
-   }
-
    /* AGX2 (G14G) stays untouched and compiles cleanly. */
    {
       nir_shader *s = make_compute_tex_shader(
@@ -642,5 +631,99 @@ TEST(Agx3Tex16BitReturns, NegativeM5IndexedFetchG18GAndAgx2StayW32)
       /* 4 f2f16 narrowing ALUs remain on AGX2 (in addition to coord setup). */
       EXPECT_GE(info.stats.alu, 4u);
       ralloc_free(s);
+   }
+}
+
+/*
+ * Direct AGX3D transcode verification for G18G AGX3_TEX_W16:
+ * - Even-half fetch dest (8) encodes via compact agx3d smp 0/1.
+ * - Odd-half 1-channel fetch dest (9) escalates cleanly to agx3d smp 2/3.
+ * - Filtered sample (even dest 8 and odd 1-channel dest 9) and gather (dest 8)
+ *   transcode cleanly to agx3d smp with f10 == AGX3_TEX_W16 and exact f2.
+ */
+TEST(Agx3Tex16BitReturns, G18GTexW16EvenAndOddDestTranscode)
+{
+   auto check_transcode = [](const uint8_t *bytes, uint8_t len, uint16_t dest,
+                             uint8_t min_ep, uint8_t max_ep) {
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      memcpy(util_dynarray_grow_bytes(&bin, 1, len), bytes, len);
+      const char *why = NULL;
+      unsigned fail_off = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+         << "agx3d transcode failed at " << fail_off << ": "
+         << (why ? why : "(unknown)");
+
+      const uint8_t *out = static_cast<const uint8_t *>(bin.data);
+      int dlen = agx3d_instr_length(out, bin.size, nullptr);
+      ASSERT_EQ(dlen, (int)bin.size);
+
+      uint64_t f[AGX3_MAX_FIELDS] = {};
+      int32_t form = agx3_decode(&agx3d_table, out, (unsigned)dlen,
+                                 AGX3_MN_smp, f);
+      ASSERT_GE(form, 0);
+      EXPECT_EQ(f[10], (uint64_t)AGX3_TEX_W16);
+      EXPECT_EQ(f[2], (uint64_t)dest);
+      EXPECT_GE(agx3d_table.forms[form].ep, min_ep);
+      EXPECT_LE(agx3d_table.forms[form].ep, max_ep);
+      util_dynarray_fini(&bin);
+   };
+
+   /* 1. Immediate fetch: even dest -> compact smp 0/1, odd dest -> smp 2/3. */
+   for (uint16_t dest : {uint16_t{8}, uint16_t{9}}) {
+      SCOPED_TRACE(std::string("fetch_dest=") + std::to_string(dest));
+      struct agx3_tex_fetch_desc fd = {};
+      fd.dest = dest;
+      fd.coord = 0;
+      fd.width = AGX3_TEX_W16;
+      fd.mask = 1;
+      fd.texture = 0;
+      fd.slot = 1;
+      uint8_t bytes[AGX3_TEX_MAX_LENGTH];
+      uint8_t len = 0;
+      ASSERT_TRUE(agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &fd, bytes,
+                                        &len));
+      check_transcode(bytes, len, dest, (dest & 1) ? 2 : 0, (dest & 1) ? 3 : 1);
+   }
+
+   /* 2. Filtered sample (even RGBA dest 8 and odd scalar dest 9). */
+   for (uint16_t dest : {uint16_t{8}, uint16_t{9}}) {
+      SCOPED_TRACE(std::string("sample_dest=") + std::to_string(dest));
+      struct agx3_tex_sample_desc sd = {};
+      sd.g18g = true;
+      sd.dest = dest;
+      sd.coord = 0;
+      sd.width = AGX3_TEX_W16;
+      sd.mask = (dest & 1) ? 1 : 15;
+      sd.texture = 0;
+      sd.sampler = 0;
+      sd.lod = AGX3_TEX_LOD_AUTO;
+      sd.sample_abi = AGX3_TEX_SAMPLE_ABI_DRIVER;
+      sd.slot = 1;
+      uint8_t bytes[AGX3_TEX_MAX_LENGTH];
+      uint8_t len = 0;
+      ASSERT_TRUE(agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3C, &sd, bytes,
+                                         &len));
+      check_transcode(bytes, len, dest, 4, 5);
+   }
+
+   /* 3. Gather with AGX3_TEX_W16. */
+   {
+      struct agx3_tex_sample_desc sd = {};
+      sd.g18g = true;
+      sd.dest = 8;
+      sd.coord = 0;
+      sd.width = AGX3_TEX_W16;
+      sd.mask = 15;
+      sd.texture = 0;
+      sd.sampler = 0;
+      sd.gather = AGX3_TEX_GATHER_R;
+      sd.lod = AGX3_TEX_LOD_AUTO;
+      sd.sample_abi = AGX3_TEX_SAMPLE_ABI_DRIVER;
+      sd.slot = 1;
+      uint8_t bytes[AGX3_TEX_MAX_LENGTH];
+      uint8_t len = 0;
+      ASSERT_TRUE(agx3_tex_encode_sample(AGX_ISA_ENCODING_AGX3C, &sd, bytes,
+                                         &len));
+      check_transcode(bytes, len, 8, 0, 5);
    }
 }

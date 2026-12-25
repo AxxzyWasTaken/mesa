@@ -493,28 +493,56 @@ TEST(RegisterCache, Agx3bRemovesRedundantPhysicalCopiesAllStages)
    EXPECT_EQ(pmoves, 2u);
 }
 
-TEST(RegisterCache, Agx3cComputeKeepsRedundantPhysicalCopies)
+TEST(RegisterCache, G18gRemovesRedundantPhysicalCopiesAllStages)
 {
-   Shader s(AGX_ISA_ENCODING_AGX3C);
-   agx_builder *b = s.b;
-   b->shader->stage = MESA_SHADER_COMPUTE;
-   agx_block *entry = agx_start_block(b->shader);
-   b->cursor = agx_after_block(entry);
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (mesa_shader_stage stage :
+           {MESA_SHADER_COMPUTE, MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
+         SCOPED_TRACE(stage);
+         Shader s(AGX_ISA_ENCODING_AGX3C);
+         agx_device_key_set_target(&s.key.dev, chip);
+         agx_builder *b = s.b;
+         b->shader->stage = stage;
+         agx_block *entry = agx_start_block(b->shader);
+         b->cursor = agx_after_block(entry);
 
-   agx_mov_imm_to(b, reg(0), 7);
-   agx_bitop_to(b, reg(4), reg(0), agx_immediate(0), UTIL_LUT2(a));
-   agx_iadd_to(b, reg(8), reg(4), reg(0), 0);
-   agx_bitop_to(b, reg(4), reg(0), agx_immediate(0), UTIL_LUT2(a));
-   agx_unit_test(b, reg(4));
+         agx_mov_imm_to(b, reg(0), 7);
+         agx_bitop_to(b, reg(4), reg(0), agx_immediate(0), UTIL_LUT2(a));
+         agx_iadd_to(b, reg(8), reg(4), reg(0), 0);
+         agx_bitop_to(b, reg(4), reg(0), agx_immediate(0), UTIL_LUT2(a));
+         agx_unit_test(b, reg(4));
 
-   agx_opt_register_cache(b->shader);
+         agx_opt_register_cache(b->shader);
 
-   unsigned movs = 0;
-   agx_foreach_instr_in_block(entry, I) {
-      if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a))
-         movs++;
+         unsigned movs = 0;
+         agx_foreach_instr_in_block(entry, I) {
+            if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a))
+               movs++;
+         }
+         const bool expected_removed =
+            chip == AGX_CHIP_G18G || stage == MESA_SHADER_FRAGMENT;
+         EXPECT_EQ(movs, expected_removed ? 1u : 2u);
+      }
+
+      /* Preambles remain skipped on AGX3C (M5 and G18G). */
+      Shader preamble(AGX_ISA_ENCODING_AGX3C);
+      agx_device_key_set_target(&preamble.key.dev, chip);
+      preamble.b->shader->is_preamble = true;
+      agx_block *pb = agx_start_block(preamble.b->shader);
+      preamble.b->cursor = agx_after_block(pb);
+      agx_mov_imm_to(preamble.b, reg(0), 9);
+      agx_bitop_to(preamble.b, reg(4), reg(0), agx_immediate(0), UTIL_LUT2(a));
+      agx_iadd_to(preamble.b, reg(8), reg(4), reg(0), 0);
+      agx_bitop_to(preamble.b, reg(4), reg(0), agx_immediate(0), UTIL_LUT2(a));
+      agx_unit_test(preamble.b, reg(4));
+      agx_opt_register_cache(preamble.b->shader);
+      unsigned pmoves = 0;
+      agx_foreach_instr_in_block(pb, I) {
+         if (I->op == AGX_OPCODE_BITOP && I->truth_table == UTIL_LUT2(a))
+            pmoves++;
+      }
+      EXPECT_EQ(pmoves, 2u);
    }
-   EXPECT_EQ(movs, 2u);
 }
 
 TEST(RegisterCache, Agx3bCubeSampleInvalidatesPhysicalCopyCache)
@@ -946,9 +974,14 @@ TEST(RegisterCache, StaticTpsPartialOverwriteAndHazardsInvalidate)
       EXPECT_TRUE(forwarded_r4);
    }
 
-   /* 4. Preambles and AGX3C compute keep static TPS ops untouched. */
-   for (bool is_preamble : {true, false}) {
+   /* 4. Preambles and non-G18G AGX3C compute keep static TPS ops untouched;
+    *    non-preamble G18G compute eliminates redundant self-loads. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      const bool is_preamble = (mode == 0);
+      const bool is_g18g = (mode == 2);
       Shader s(is_preamble ? AGX_ISA_ENCODING_AGX3B : AGX_ISA_ENCODING_AGX3C);
+      if (is_g18g)
+         agx_device_key_set_target(&s.key.dev, AGX_CHIP_G18G);
       agx_builder *b = s.b;
       b->shader->stage = MESA_SHADER_COMPUTE;
       b->shader->is_preamble = is_preamble;
@@ -968,7 +1001,7 @@ TEST(RegisterCache, StaticTpsPartialOverwriteAndHazardsInvalidate)
          if (I->op == AGX_OPCODE_STACK_LOAD)
             loads++;
       }
-      EXPECT_EQ(loads, 1u);
+      EXPECT_EQ(loads, is_g18g ? 0u : 1u);
    }
 
    /* 5. AGX2 inserts scoreboard waits before agx_opt_register_cache(). Back-to-
@@ -1335,6 +1368,8 @@ TEST(RegisterCache, StaticTpsEliminatesOverwrittenDeadStores)
       {AGX_CHIP_G17P, MESA_SHADER_COMPUTE},
       {AGX_CHIP_G17S, MESA_SHADER_FRAGMENT},
       {AGX_CHIP_G18G, MESA_SHADER_FRAGMENT},
+      {AGX_CHIP_G18G, MESA_SHADER_COMPUTE},
+      {AGX_CHIP_G18G, MESA_SHADER_VERTEX},
    };
 
    for (const auto &c : cases) {

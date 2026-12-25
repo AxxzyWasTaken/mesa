@@ -521,12 +521,12 @@ TEST(SampledComputeRegisterCap, LoopSpillsWeightedAgainstLoopTextures)
       }
       EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
       agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
-      EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
+      EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
       agx_device_key_set_target(&key.dev, AGX_CHIP_G17C);
       ctx->sampled_cap_applied_level = AGX_SAMPLED_CAP_LOOSE;
       EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
       agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
-      EXPECT_FALSE(agx_sampled_cap_spills_excessive(ctx));
+      EXPECT_TRUE(agx_sampled_cap_spills_excessive(ctx));
       agx_device_key_set_target(&key.dev, AGX_CHIP_G17C);
       ralloc_free(mem);
    }

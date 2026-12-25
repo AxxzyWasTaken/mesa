@@ -3949,7 +3949,7 @@ agx3_g17g_basic_gather(const agx_instr *I)
           I->src[3].type == AGX_INDEX_IMMEDIATE &&
           I->src[4].type == AGX_INDEX_IMMEDIATE &&
           I->lod_mode == AGX_LOD_MODE_AUTO_LOD && I->mask == 15 &&
-          I->dest[0].size == AGX_SIZE_32 &&
+          (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32) &&
           /* Native371/373 compare and immediate-offset gathers use the
            * existing ordinary 2D coordinate/reference publication. */
           (!I->offset || I->offset_xyz > 0) &&
@@ -3966,7 +3966,7 @@ agx3_g17g_array_gather(const agx_instr *I)
           I->src[3].type == AGX_INDEX_IMMEDIATE &&
           I->src[4].type == AGX_INDEX_IMMEDIATE &&
           I->lod_mode == AGX_LOD_MODE_AUTO_LOD && I->mask == 15 &&
-          I->dest[0].size == AGX_SIZE_32 &&
+          (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32) &&
           (!I->offset || I->offset_xyz > 0) &&
           !I->sparse && !I->query_lod && !I->agx3_tex_coords_staged;
 }
@@ -3981,7 +3981,7 @@ agx3_g17g_runtime_gather(const agx_instr *I)
           I->src[3].type == AGX_INDEX_IMMEDIATE &&
           I->src[4].type == AGX_INDEX_IMMEDIATE &&
           I->lod_mode == AGX_LOD_MODE_AUTO_LOD && I->mask == 15 &&
-          I->dest[0].size == AGX_SIZE_32 &&
+          (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32) &&
           !I->sparse && !I->query_lod && !I->agx3_tex_coords_staged;
 }
 
@@ -4016,7 +4016,7 @@ agx3_g18g_indirect_gather(const agx_instr *I)
           I->nr_dests == 1 && tex_ok && smp_ok && !(tex_imm && smp_imm) &&
           (!cube || !I->offset) &&
           I->lod_mode == AGX_LOD_MODE_AUTO_LOD && I->mask == 15 &&
-          I->dest[0].size == AGX_SIZE_32 &&
+          (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32) &&
           !I->sparse && !I->query_lod && !I->agx3_tex_coords_staged;
 }
 
@@ -4031,7 +4031,8 @@ agx3_g17g_cube_gather(const agx_instr *I)
           I->src[3].type == AGX_INDEX_IMMEDIATE &&
           I->src[4].type == AGX_INDEX_IMMEDIATE &&
           I->lod_mode == AGX_LOD_MODE_AUTO_LOD && I->mask == 15 &&
-          I->dest[0].size == AGX_SIZE_32 && !I->offset &&
+          (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32) &&
+          !I->offset &&
           !I->sparse && !I->query_lod && !I->agx3_tex_coords_staged;
 }
 
@@ -4141,7 +4142,7 @@ agx3_g18g_binding_sample(const agx_instr *I)
              (agx3_tex_plain_reg(I->src[1]) &&
               I->src[1].size == AGX_SIZE_16 &&
               agx_channels(I->src[1]) == 1)))) &&
-           I->dest[0].size == AGX_SIZE_32 &&
+           (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32) &&
            (I->shadow ? I->mask == 1 : cube ? I->mask == 15
                                              : (I->mask == 1 || I->mask == 15)) &&
            (!I->offset || (!cube && I->offset_xyz > 0)) &&
@@ -4169,14 +4170,8 @@ agx3_g18g_colour_sample(const agx_instr *I)
            agx3_g18g_packed_lod_reg(I) ||
            (agx3_tex_plain_reg(I->src[1]) &&
             I->src[1].size == AGX_SIZE_16 && agx_channels(I->src[1]) == 1)) &&
-          ((I->dest[0].size == AGX_SIZE_32 &&
-            (I->mask == 1 || I->mask == 15)) ||
-           /* Native917: RGBA half cube results, with a register level
-            * or fragment register bias. Keep the LOD operand half-sized. */
-           (I->dest[0].size == AGX_SIZE_16 && I->dim == AGX_DIM_CUBE &&
-            I->mask == 15 && agx3_tex_plain_reg(I->src[1]) &&
-            (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
-             I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS))) &&
+          ((I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32) &&
+           (I->mask == 1 || I->mask == 15)) &&
           !I->shadow && !I->offset && !I->sparse && !I->query_lod &&
           I->gather == AGX_GATHER_NONE && !I->agx3_tex_coords_staged &&
           !agx_texture_resource(I);
@@ -16581,7 +16576,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       ((enc == AGX_ISA_ENCODING_AGX3C &&
         (ctx->stage == MESA_SHADER_COMPUTE ||
          ctx->stage == MESA_SHADER_FRAGMENT ||
-         (!ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_VERTEX))) ||
+         ctx->stage == MESA_SHADER_VERTEX)) ||
        (enc == AGX_ISA_ENCODING_AGX3B &&
         (ctx->stage == MESA_SHADER_FRAGMENT ||
          ctx->stage == MESA_SHADER_COMPUTE ||

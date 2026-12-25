@@ -29194,7 +29194,8 @@ TEST_F(AGX3PackBinary, G18GNarrowDeviceLoadsBatchOntoSharedSlots)
       agx_stop(b);
    };
 
-   for (mesa_shader_stage stage : {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT}) {
+   for (mesa_shader_stage stage :
+        {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
       SCOPED_TRACE(stage);
       agx_builder *b = builder(enc);
       b->shader->stage = stage;
@@ -29221,14 +29222,14 @@ TEST_F(AGX3PackBinary, G18GNarrowDeviceLoadsBatchOntoSharedSlots)
       EXPECT_TRUE(shared_slot) << "10 narrow loads must share AGX3C's 8 slots";
    }
 
-   /* Vertex shaders and coherent loads remain unjoined on G18G. */
-   for (bool test_vertex : {true, false}) {
-      SCOPED_TRACE(test_vertex ? "vertex" : "coherent");
+   /* Coherent loads remain unjoined on G18G. */
+   {
+      SCOPED_TRACE("coherent");
       agx_builder *b = builder(enc);
-      b->shader->stage = test_vertex ? MESA_SHADER_VERTEX : MESA_SHADER_COMPUTE;
+      b->shader->stage = MESA_SHADER_COMPUTE;
       b->shader->nir = rzalloc(b->shader, nir_shader);
       b->shader->nir->info.stage = b->shader->stage;
-      emit_10_narrow_loads(b, !test_vertex);
+      emit_10_narrow_loads(b, true);
 
       const auto code = pack(b);
       ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();

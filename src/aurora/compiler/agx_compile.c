@@ -17915,10 +17915,9 @@ pre_preamble:
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal)
       NIR_PASS(late_progress, nir, agx_nir_clamp_unorm16_unit_z);
    NIR_PASS(late_progress, nir, nir_opt_algebraic_late);
-   if (agx3b || (m5 && !g18_scans)) {
+   if (agx3b || m5) {
       bool opt_tex16 = false;
-      NIR_PASS(opt_tex16, nir, agx_nir_opt_16bit_tex_returns, agx3b,
-               m5 && !g18_scans);
+      NIR_PASS(opt_tex16, nir, agx_nir_opt_16bit_tex_returns, agx3b, m5);
       if (opt_tex16) {
          late_progress = true;
          NIR_PASS(_, nir, nir_opt_copy_prop);
@@ -33138,7 +33137,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       const bool had_ra_spills =
          out->ra_spill_ops != 0 || out->ra_spill_bytes != 0;
       const bool m5_rt_fixed_frame =
-         (m5_main || agx3b_main) && nir->info.stage == MESA_SHADER_COMPUTE &&
+         agx3_main && nir->info.stage == MESA_SHADER_COMPUTE &&
          out->uses_ray_traversal && out->spill_base_B > 0;
       const bool m5_rt_fixed_frame_remat =
          m5_rt_fixed_frame && (step == 0 || !had_ra_spills);
@@ -33161,12 +33160,15 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
        * threads). On AGX3B, non-spilling SSBO-heavy compute shaders within 16
        * halves of the next occupancy tier also try remat_cap, accepted only
        * when higher occupancy is reached with zero scratch and zero extra
-       * device/shared memory loads. On AGX3C (non-G18G), spill-free sampled
-       * compute shaders with optional_spills (both dense and non-dense, as
-       * well as dense shaders whose step-0 retry cleared sampled_cap_dense)
-       * use the 24-half step window with no new pressure-first trial, gated on
-       * strict non-regression of loads, texture ops, pure-load stream overlaps,
-       * and scoreboard waits; G18G stays excluded pending hardware measurement.
+       * device/shared memory loads. On AGX3C (M5), spill-free sampled compute
+       * shaders with optional_spills (both dense and non-dense, as well as
+       * dense shaders whose step-0 retry cleared sampled_cap_dense) use the
+       * 24-half step window with no new pressure-first trial, gated on strict
+       * non-regression of loads, texture ops, pure-load stream overlaps, and
+       * scoreboard waits. Keep G18G excluded from loose remat because G18G
+       * never sets sampled_cap_dense and its remat trials can trade loop load
+       * hoisting / extra wait carriers for an occupancy tier (e.g. deferred
+       * lighting).
        * Ray traversal and texture-sampling compute shaders on AGX3B keep the
        * 24-half step window. */
       const bool agx3_ssbo_remat =
@@ -33561,17 +33563,18 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          break;
    }
 
-   /* On non-spilling AGX3B and AGX3C (M5) fragment shaders still below max
-    * occupancy after rematerialization, try per-block RA-demand-capped load
-    * hoisting and a narrower hoist-window ladder under default ILP scheduling
-    * (first without remat, then targeting the next occupancy tier if still
-    * within 24 halves). Accept only strict occupancy tier lifts that keep zero
-    * spills, zero scratch, identical texture operations, non-increasing wait
-    * carriers and control-flow drains, and (on M5) non-increasing device and
-    * shared loads. Keep the selected schedule/remat parameters synchronized so
-    * downstream fragment dense-sample trials start from the winning config. */
+   /* On non-spilling AGX3B and AGX3C (M5 and G18G) fragment shaders still
+    * below max occupancy after rematerialization, try per-block
+    * RA-demand-capped load hoisting and a narrower hoist-window ladder under
+    * default ILP scheduling (first without remat, then targeting the next
+    * occupancy tier if still within 24 halves). Accept only strict occupancy
+    * tier lifts that keep zero spills, zero scratch, identical texture
+    * operations, non-increasing wait carriers and control-flow drains, and
+    * (on M5/G18G) non-increasing device and shared loads. Keep the selected
+    * schedule/remat parameters synchronized so downstream fragment
+    * dense-sample trials start from the winning config. */
    if (hoist_window == AGX_HOIST_WINDOW && hoist_max_dist > 0 &&
-       (agx3b_main || m5_main) && nir->info.stage == MESA_SHADER_FRAGMENT &&
+       agx3_main && nir->info.stage == MESA_SHADER_FRAGMENT &&
        agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
        agx_occupancy_for_register_count(out->nr_gprs).max_threads <
           max_threads) {
@@ -33634,7 +33637,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             selected_budget, opt_select_shifted_half, &shifted, trial_remat_cap,
             false, AGX_M5_SAMPLE_SCHED_DEFAULT, w, cap, 0, 0, 0, &trial_max_dist,
             NULL, &snap, &gate);
-         if (ok && agx_fs_occ_trial_better(out, &info, m5_main)) {
+         if (ok && agx_fs_occ_trial_better(out, &info, m5_main || g18g_main)) {
             util_dynarray_fini(binary);
             *binary = trial;
             *key = trial_key;
@@ -33810,7 +33813,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * strictly when occupancy improves (or spills drop) with zero new spills,
     * zero extra waits/drains, zero extra loads, and zero lost independent
     * load-stream overlaps. */
-   if (m5_compute && !agx3b_main && !g18g_main && out->has_pure_load_block &&
+   if (m5_compute && !agx3b_main && out->has_pure_load_block &&
        out->nr_gprs > 0 && out->stats.instrs <= AGX_MAX_TRIAL_INSTRS) {
       static const unsigned width_budgets[] = {32u, 24u, 16u};
       for (unsigned step = 0; step < 2; ++step) {
@@ -35904,7 +35907,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (stage == MESA_SHADER_COMPUTE && !key->fast_compile && !key->is_helper &&
-       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d &&
+       agx_isa_is_agx3(key->dev.encoding) &&
        agx_profile_ray(nir) && agx_share_ray_fetches(nir)) {
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);
@@ -36450,15 +36453,14 @@ agx_compile_backend(nir_shader *nir, struct agx_shader_key *key,
                     bool *cprog_rejected)
 {
    /* Run normal baseline compile first so non-spilling fragment shaders and
-    * all other stages are completely untouched. If an AGX3 (!emit_agx3d)
-    * fragment shader with a loop still spills, retry with aggressive recursive
-    * dom-tree loop sinking (ifs + txf/txl + fragment sysvals + Pass C) and
-    * accept only what agx_frag_sink_retry_better() allows. */
+    * all other stages are completely untouched. If an AGX3 fragment shader
+    * with a loop still spills, retry with aggressive recursive dom-tree loop
+    * sinking (ifs + txf/txl + fragment sysvals + Pass C) and accept only what
+    * agx_frag_sink_retry_better() allows. */
    const bool can_retry_frag_sink =
       !key->fast_compile &&
       nir->info.stage == MESA_SHADER_FRAGMENT &&
-      agx_isa_is_agx3(key->dev.encoding) &&
-      !key->dev.emit_agx3d && agx_nir_has_loop(nir);
+      agx_isa_is_agx3(key->dev.encoding) && agx_nir_has_loop(nir);
    nir_shader *retry_nir = NULL;
    struct agx_shader_part saved_out;
    struct agx_shader_key saved_key;

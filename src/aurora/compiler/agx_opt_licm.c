@@ -3363,8 +3363,7 @@ agx_opt_sink_loop_dead_dags(agx_context *ctx, agx_block **blocks,
                             bool uniforms_written)
 {
    if (ctx->is_preamble || ctx->stage != MESA_SHADER_COMPUTE || !ctx->key ||
-       ctx->key->dev.emit_agx3d || !nr_loops ||
-       uniforms_written || !ctx->alloc)
+       !nr_loops || uniforms_written || !ctx->alloc)
       return false;
 
    const unsigned orig_alloc = ctx->alloc;

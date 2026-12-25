@@ -303,7 +303,8 @@ sample_ok(enum agx_isa_encoding enc, const struct agx3_tex_sample_desc *d)
       enc == AGX_ISA_ENCODING_AGX3C &&
       d->gather != AGX3_TEX_GATHER_NONE &&
       (!d->cube || (!d->offset && !d->offset_register)) &&
-      !d->three_d && d->width == AGX3_TEX_W32 && d->mask == 15 &&
+      !d->three_d &&
+      (d->width == AGX3_TEX_W16 || d->width == AGX3_TEX_W32) && d->mask == 15 &&
       !d->offset_staged && !d->query_lod && !d->min_lod && !d->sparse &&
       d->lod == AGX3_TEX_LOD_AUTO &&
       d->sample_abi == AGX3_TEX_SAMPLE_ABI_DRIVER &&
@@ -315,7 +316,7 @@ sample_ok(enum agx_isa_encoding enc, const struct agx3_tex_sample_desc *d)
     * and cube gathers, including their distinct array/face publications. */
    const bool g18g_gather = d->g18g && enc == AGX_ISA_ENCODING_AGX3C &&
       d->gather != AGX3_TEX_GATHER_NONE &&
-      d->width == AGX3_TEX_W32 && d->mask == 15 &&
+      (d->width == AGX3_TEX_W16 || d->width == AGX3_TEX_W32) && d->mask == 15 &&
       (!d->cube || (!d->offset && !d->offset_register)) && !d->three_d &&
       !d->offset_staged &&
       !d->query_lod && !d->min_lod &&
@@ -346,7 +347,7 @@ sample_ok(enum agx_isa_encoding enc, const struct agx3_tex_sample_desc *d)
     * owns staging and retirement. */
    const bool g18g_binding = d->g18g && enc == AGX_ISA_ENCODING_AGX3C &&
       !(d->three_d && (d->array || d->cube || d->shadow)) &&
-      d->width == AGX3_TEX_W32 &&
+      (d->width == AGX3_TEX_W16 || d->width == AGX3_TEX_W32) &&
       (d->shadow ? d->mask == 1 : d->cube ? d->mask == 15
                                           : (d->mask == 1 || d->mask == 15)) &&
       (!d->offset || (!d->cube && !d->offset_register && !d->offset_staged)) &&

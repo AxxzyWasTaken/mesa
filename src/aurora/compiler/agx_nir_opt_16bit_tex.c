@@ -19,10 +19,10 @@
  * Target constraints:
  * - AGX3B (G15/G16/G17P): supports AGX3_TEX_W16 on both immediate (ep3) and
  *   indexed/register/uniform (ep4) samples and fetches.
- * - AGX3C M5 (G17S/G17G, !emit_agx3d): supports AGX3_TEX_W16 on samples and
+ * - AGX3C / AGX3D (G17S/G17G/G18G): supports AGX3_TEX_W16 on samples and
  *   immediate-descriptor fetches; agx3_tex_encode_fetch() refuses W16 on
  *   non-immediate AGX3C fetches, so those stay 32-bit.
- * - G18G (emit_agx3d) and AGX2 are excluded by the caller.
+ * - AGX2 is excluded by the caller.
  */
 
 static bool

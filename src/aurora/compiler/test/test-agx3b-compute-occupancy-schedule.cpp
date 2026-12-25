@@ -3202,3 +3202,95 @@ TEST_F(Agx3bComputeOccupancySchedule, G18gLoadLoopWideWindowRespectsModeledRaTie
    EXPECT_LE(high_hoisted, 4u);
    EXPECT_LE(block_peak_halves(hctx, hbody), 208);
 }
+
+/* G18G compute ILP load-window scheduling:
+ * 1. Sub-peak non-loop blocks with 2-3 device loads batch strictly inside
+ *    agx3_cs_step_ra_cap (agx3_subpeak_load_mode) even when another block sits
+ *    near the static occupancy tier ceiling (load_cap == 0), never crossing
+ *    the static occupancy tier.
+ * 2. Full-budget compute loops near the static occupancy tier ceiling keep
+ *    zero-growth strict RA demand without dropping an occupancy tier. */
+TEST_F(Agx3bComputeOccupancySchedule, G18GSubpeakLoadModeAndZeroGrowthRespectStaticTiers)
+{
+   /* Case 1: sub-peak entry block (3 device loads) + peak block near 104h. */
+   {
+      agx_shader_key key;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 128);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.has_scratch = true;
+      agx_context *ctx = b->shader;
+
+      agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_block *peak_blk = agx_test_block(ctx);
+      agx_block_add_successor(entry, peak_blk);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      agx_index sum = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 3; ++i) {
+         agx_index v = agx_temp(ctx, AGX_SIZE_32);
+         agx_device_load_to(b, v, base, agx_immediate(i * 64),
+                            AGX_FORMAT_I32, 0x1, 2, false);
+         sum = agx_fadd(b, sum, v);
+      }
+
+      /* Peak block holds 45 live f32s + sum + base (~94 halves -> load_cap=0
+       * in the 104-half 1024-thread tier, while agx3_cs_step_ra_cap = 96). */
+      b->cursor = agx_after_block(peak_blk);
+      std::vector<agx_index> vals;
+      for (unsigned i = 0; i < 45; ++i)
+         vals.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+      agx_index out = sum;
+      for (unsigned i = 0; i < vals.size(); ++i)
+         out = agx_fadd(b, out, vals[i]);
+      agx_unit_test(b, out);
+
+      agx_validate(ctx, "before g18g subpeak nonloop loads");
+      const int peak_before = block_peak_halves(ctx, peak_blk);
+      ASSERT_GT(peak_before, 88);
+      ASSERT_LE(peak_before, 104);
+
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after g18g subpeak nonloop loads");
+
+      unsigned hoisted = 0;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_FADD)
+            break;
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            hoisted++;
+      }
+      EXPECT_GE(hoisted, 2u);
+      EXPECT_LE(block_peak_halves(ctx, entry), 96);
+      EXPECT_LE(block_peak_halves(ctx, peak_blk), 104);
+      EXPECT_EQ(
+         agx_occupancy_for_register_count(block_peak_halves(ctx, peak_blk))
+            .max_threads,
+         1024u);
+   }
+
+   /* Case 2: full-budget compute loop near the 104-half static tier ceiling. */
+   {
+      agx_shader_key key;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 128);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.has_scratch = true;
+      agx_context *ctx = b->shader;
+
+      agx_block *body = build_device_load_loop(b, 43, 4);
+      agx_validate(ctx, "before g18g zero-growth loop");
+      const int before = block_peak_halves(ctx, body);
+      ASSERT_GT(before, 88);
+      ASSERT_LE(before, 104);
+
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after g18g zero-growth loop");
+
+      const int after = block_peak_halves(ctx, body);
+      EXPECT_LE(after, 104);
+      EXPECT_EQ(agx_occupancy_for_register_count(after).max_threads,
+                agx_occupancy_for_register_count(before).max_threads);
+   }
+}

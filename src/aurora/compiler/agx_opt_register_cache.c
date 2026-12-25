@@ -336,7 +336,7 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
    if (ctx->is_preamble)
       return;
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       ctx->stage != MESA_SHADER_FRAGMENT)
+       !ctx->key->dev.emit_agx3d && ctx->stage != MESA_SHADER_FRAGMENT)
       return;
 
    const bool is_g18g = agx_is_g18g(&ctx->key->dev);
