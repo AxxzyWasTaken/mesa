@@ -1347,6 +1347,146 @@ test_refusals_and_sync_invariants(void)
         hk_render_pack_reorder_vdm(cmd2, &test_hoist_ops) == 0);
       scene->img.vk.create_flags = 0;
    }
+
+   /* 21. Case 1 depth/stencil STORE -> DONT_CARE and STORE -> NONE with
+    * intervening disjoint pass hoisting. */
+   {
+      struct vdm_spec zs_a = {
+         .color = scene,
+         .ds = ds4k,
+         .has_depth = true,
+         .has_stencil = true,
+         .color_load = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .color_store = VK_ATTACHMENT_STORE_OP_STORE,
+         .z_load = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .z_store = VK_ATTACHMENT_STORE_OP_STORE,
+         .s_load = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .s_store = VK_ATTACHMENT_STORE_OP_STORE,
+         .zls_modified = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+         .draws = 4,
+      };
+      struct vdm_spec zs_c_drop = zs_a;
+      zs_c_drop.color_load = VK_ATTACHMENT_LOAD_OP_LOAD;
+      zs_c_drop.z_load = VK_ATTACHMENT_LOAD_OP_LOAD;
+      zs_c_drop.z_store = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      zs_c_drop.s_load = VK_ATTACHMENT_LOAD_OP_LOAD;
+      zs_c_drop.s_store = VK_ATTACHMENT_STORE_OP_NONE;
+      zs_c_drop.zls_modified = VK_IMAGE_ASPECT_DEPTH_BIT;
+
+      struct vdm_spec disjoint_b = {
+         .color = aux,
+         .color_load = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .color_store = VK_ATTACHMENT_STORE_OP_STORE,
+         .draws = 2,
+      };
+
+      /* (a) Hoist B, merge A(STORE/STORE) + C(DONT_CARE/NONE): drops z_store,
+       * preserves s_store, preserves partial Z/S store. */
+      struct hk_cmd_buffer *cmd = new_cmd();
+      struct hk_cs *a = add_vdm(cmd, &zs_a, NULL, NULL);
+      add_vdm(cmd, &disjoint_b, NULL, NULL);
+      add_vdm(cmd, &zs_c_drop, NULL, NULL);
+      const unsigned merged = hk_render_pack_reorder_vdm(cmd, &test_hoist_ops);
+      agx_unpack(NULL, &a->cr.zls_control, ZLS_CONTROL, zc);
+      agx_unpack(NULL, &a->cr.zls_control_partial, ZLS_CONTROL, zp);
+      T("Case 1 hoist: depth STORE->DONT_CARE drops z_store, stencil STORE->NONE keeps s_store",
+        merged == 1 && !zc.z_load && !zc.z_store && !zc.s_load && zc.s_store &&
+           zp.z_store && zp.s_store);
+
+      /* (b) Subsequent STORE after DONT_CARE must not merge into A+C. */
+      struct hk_cmd_buffer *cmd2 = new_cmd();
+      struct hk_cs *a2 = add_vdm(cmd2, &zs_a, NULL, NULL);
+      add_vdm(cmd2, &zs_c_drop, NULL, NULL);
+      struct vdm_spec zs_d_store = zs_a;
+      zs_d_store.color_load = VK_ATTACHMENT_LOAD_OP_LOAD;
+      zs_d_store.z_load = VK_ATTACHMENT_LOAD_OP_LOAD;
+      zs_d_store.s_load = VK_ATTACHMENT_LOAD_OP_LOAD;
+      add_vdm(cmd2, &zs_d_store, NULL, NULL);
+      const unsigned merged2 = hk_render_pack_reorder_vdm(cmd2, &test_hoist_ops);
+      agx_unpack(NULL, &a2->cr.zls_control, ZLS_CONTROL, zc2);
+      T("Case 1 chain: STORE -> DONT_CARE -> STORE merges only first pair",
+        merged2 == 1 && !zc2.z_store && zc2.s_store);
+
+      /* (c) Negative: DONT_CARE -> STORE and NONE -> DONT_CARE refuse. */
+      struct hk_cmd_buffer *cmd3 = new_cmd();
+      add_vdm(cmd3, &zs_c_drop, NULL, NULL);
+      add_vdm(cmd3, &zs_d_store, NULL, NULL);
+      T("Case 1 negative: DONT_CARE -> STORE refuses",
+        hk_render_pack_reorder_vdm(cmd3, &test_hoist_ops) == 0);
+
+      struct hk_cmd_buffer *cmd4 = new_cmd();
+      struct vdm_spec zs_none = zs_a;
+      zs_none.z_store = VK_ATTACHMENT_STORE_OP_NONE;
+      zs_none.s_store = VK_ATTACHMENT_STORE_OP_NONE;
+      add_vdm(cmd4, &zs_none, NULL, NULL);
+      add_vdm(cmd4, &zs_c_drop, NULL, NULL);
+      T("Case 1 negative: NONE -> DONT_CARE refuses",
+        hk_render_pack_reorder_vdm(cmd4, &test_hoist_ops) == 0);
+
+      /* (d) 3-pass chains: STORE -> NONE -> NONE merges all 3 keeping store;
+       * STORE -> NONE -> DONT_CARE merges only first pair; STORE -> DONT_CARE
+       * -> DONT_CARE merges all 3 dropping store. */
+      struct vdm_spec zs_c_none = zs_a;
+      zs_c_none.color_load = VK_ATTACHMENT_LOAD_OP_LOAD;
+      zs_c_none.z_load = VK_ATTACHMENT_LOAD_OP_LOAD;
+      zs_c_none.z_store = VK_ATTACHMENT_STORE_OP_NONE;
+      zs_c_none.s_load = VK_ATTACHMENT_LOAD_OP_LOAD;
+      zs_c_none.s_store = VK_ATTACHMENT_STORE_OP_NONE;
+      zs_c_none.zls_modified = 0;
+
+      struct hk_cmd_buffer *cmd5 = new_cmd();
+      struct hk_cs *a5 = add_vdm(cmd5, &zs_a, NULL, NULL);
+      add_vdm(cmd5, &zs_c_none, NULL, NULL);
+      add_vdm(cmd5, &zs_c_none, NULL, NULL);
+      const unsigned m5 = hk_render_pack_reorder_vdm(cmd5, &test_hoist_ops);
+      agx_unpack(NULL, &a5->cr.zls_control, ZLS_CONTROL, zc5);
+      T("Case 1 3-pass: STORE -> NONE -> NONE merges all 3 keeping Z/S store",
+        m5 == 2 && zc5.z_store && zc5.s_store);
+
+      struct hk_cmd_buffer *cmd6 = new_cmd();
+      struct hk_cs *a6 = add_vdm(cmd6, &zs_a, NULL, NULL);
+      add_vdm(cmd6, &zs_c_none, NULL, NULL);
+      add_vdm(cmd6, &zs_c_drop, NULL, NULL);
+      const unsigned m6 = hk_render_pack_reorder_vdm(cmd6, &test_hoist_ops);
+      agx_unpack(NULL, &a6->cr.zls_control, ZLS_CONTROL, zc6);
+      T("Case 1 3-pass: STORE -> NONE -> DONT_CARE refuses 3rd merge and keeps store",
+        m6 == 1 && zc6.z_store && zc6.s_store);
+
+      struct hk_cmd_buffer *cmd7 = new_cmd();
+      struct hk_cs *a7 = add_vdm(cmd7, &zs_a, NULL, NULL);
+      add_vdm(cmd7, &zs_c_drop, NULL, NULL);
+      add_vdm(cmd7, &zs_c_drop, NULL, NULL);
+      const unsigned m7 = hk_render_pack_reorder_vdm(cmd7, &test_hoist_ops);
+      agx_unpack(NULL, &a7->cr.zls_control, ZLS_CONTROL, zc7);
+      T("Case 1 3-pass: STORE -> DONT_CARE -> DONT_CARE merges all 3 dropping z_store",
+        m7 == 2 && !zc7.z_store && zc7.s_store);
+
+      /* (e) Dead-store elision (render_pack_zls_elided_store) and untouched ZLS
+       * plane elision (render_pack_zls_elided_aspects) with STORE -> DONT_CARE. */
+      struct hk_cmd_buffer *cmd8 = new_cmd();
+      struct hk_cs *a8 = add_vdm(cmd8, &zs_a, NULL, NULL);
+      struct hk_cs *c8 = add_vdm(cmd8, &zs_c_drop, NULL, NULL);
+      a8->render_pack_zls_elided_store = VK_IMAGE_ASPECT_DEPTH_BIT;
+      agx_unpack(NULL, &a8->cr.zls_control, ZLS_CONTROL, za8);
+      za8.z_store = false;
+      agx_pack(&a8->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg = za8;
+      }
+      c8->render_pack_zls_elided_aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+      c8->render_pack_full_zls_control = c8->cr.zls_control;
+      c8->render_pack_full_depth = c8->cr.depth;
+      memset(&c8->cr.depth, 0, sizeof(c8->cr.depth));
+      agx_unpack(NULL, &c8->cr.zls_control, ZLS_CONTROL, zc8_raw);
+      zc8_raw.z_load = zc8_raw.z_store = false;
+      agx_pack(&c8->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg = zc8_raw;
+      }
+      const unsigned m8 = hk_render_pack_reorder_vdm(cmd8, &test_hoist_ops);
+      agx_unpack(NULL, &a8->cr.zls_control, ZLS_CONTROL, zc8);
+      T("Case 1 elision: elided_store A + elided_aspects DONT_CARE C clears elided_store and z_store",
+        m8 == 1 && !zc8.z_store && zc8.s_store &&
+           (a8->render_pack_zls_elided_store & VK_IMAGE_ASPECT_DEPTH_BIT) == 0);
+   }
 }
 
 int
