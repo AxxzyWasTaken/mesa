@@ -34,9 +34,12 @@
 #include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/u_dynarray.h"
+#include "util/u_math.h"
 
 #define MAX_REDUCE_ARRAYS 8
-#define MAX_REDUCE_STEPS  5 /* strides 16, 8, 4, 2, 1 */
+#define MAX_REDUCE_STEPS  10 /* strides 512, 256, 128, 64, 32, 16, 8, 4, 2, 1 */
+#define MAX_REDUCE_BOUND  1024
+#define MAX_EXACT_TREE_LOADS 64
 #define SINGLE_LANE_SINK_MIN_ALU 12
 
 struct tid_info {
@@ -626,7 +629,7 @@ is_int_cmp_op(nir_op op)
    }
 }
 
-/* Exact check: cond == value iff tid < bound (with 1 <= bound <= 32). */
+/* Exact check: cond == value iff tid < bound (with 1 <= bound <= MAX_REDUCE_BOUND). */
 static bool
 cond_exact_tid_lt(const struct tid_info *t, nir_scalar cond, bool value,
                   unsigned depth, uint32_t *bound_out)
@@ -651,7 +654,7 @@ cond_exact_tid_lt(const struct tid_info *t, nir_scalar cond, bool value,
       return false;
 
    uint64_t c = nir_scalar_as_uint(tid_a ? b : a);
-   if (c > 32)
+   if (c > MAX_REDUCE_BOUND)
       return false;
 
    switch (op) {
@@ -669,22 +672,22 @@ cond_exact_tid_lt(const struct tid_info *t, nir_scalar cond, bool value,
       return false;
    case nir_op_ult:
    case nir_op_ilt:
-      if (tid_a && value && c >= 1 && c <= 32) {
+      if (tid_a && value && c >= 1 && c <= MAX_REDUCE_BOUND) {
          *bound_out = (uint32_t)c;
          return true;
       }
-      if (!tid_a && !value && c < 32) {
+      if (!tid_a && !value && c < MAX_REDUCE_BOUND) {
          *bound_out = (uint32_t)(c + 1);
          return true;
       }
       return false;
    case nir_op_uge:
    case nir_op_ige:
-      if (tid_a && !value && c >= 1 && c <= 32) {
+      if (tid_a && !value && c >= 1 && c <= MAX_REDUCE_BOUND) {
          *bound_out = (uint32_t)c;
          return true;
       }
-      if (!tid_a && value && c < 32) {
+      if (!tid_a && value && c < MAX_REDUCE_BOUND) {
          *bound_out = (uint32_t)(c + 1);
          return true;
       }
@@ -936,7 +939,7 @@ struct red_array {
 struct red_match {
    nir_block *prod_block;     /* block holding prod_stores */
    nir_if *prod_if;           /* NULL if unconditional (wg == 2*S), else if (tid < 2*S) */
-   unsigned start_stride;     /* S: 1, 2, 4, 8, or 16 */
+   unsigned start_stride;     /* S: 1..16 (intra-subgroup), or 64..512 (multi-subgroup) */
    unsigned num_steps;        /* log2(S) + 1, or log2(S) if folded_final_step */
    bool folded_final_step;    /* stride == 1 folded into tid == 0 consumer */
    nir_intrinsic_instr *step_barriers[MAX_REDUCE_STEPS];
@@ -1430,6 +1433,106 @@ shrink_or_remove_folded_load(nir_shader *shader, nir_intrinsic_instr *ld,
    nir_instr_remove(&ld->instr);
 }
 
+static nir_def *
+emit_shared_slot_offset(nir_builder *b, const nir_shader *shader,
+                        const struct red_array *a, nir_def *slot_idx,
+                        unsigned addr_bits)
+{
+   const unsigned unit = shader->info.shared_element_index_agx ? 4 : 1;
+   const unsigned step = a->elem_bytes / unit;
+   const unsigned base_units = a->base_bytes / unit;
+   nir_def *scaled = (step == 1) ? slot_idx
+                     : util_is_power_of_two_nonzero(step)
+                        ? nir_ishl_imm(b, slot_idx, util_logbase2(step))
+                        : nir_imul_imm(b, slot_idx, step);
+   nir_def *off =
+      (base_units == 0) ? scaled : nir_iadd_imm(b, scaled, base_units);
+   return addr_bits == 16 ? nir_u2u16(b, off) : off;
+}
+
+static void
+emit_shared_store_slot(nir_builder *b, const nir_shader *shader,
+                       const struct tid_info *t, const struct red_array *a,
+                       nir_def *slot_idx, nir_def *val, unsigned addr_bits)
+{
+   if (t->deref_mode) {
+      nir_deref_instr *var_d = nir_build_deref_var(b, a->var);
+      const unsigned base_elems = a->base_bytes / a->elem_bytes;
+      nir_def *elem_idx = (base_elems == 0)
+                             ? slot_idx
+                             : nir_iadd_imm(b, slot_idx, base_elems);
+      elem_idx = nir_u2uN(b, elem_idx, var_d->def.bit_size);
+      nir_deref_instr *elem_d = nir_build_deref_array(b, var_d, elem_idx);
+      nir_store_deref(b, elem_d, val, BITFIELD_MASK(a->num_components));
+   } else {
+      nir_def *off = emit_shared_slot_offset(b, shader, a, slot_idx, addr_bits);
+      nir_store_shared(b, val, off, .base = 0,
+                       .write_mask = BITFIELD_MASK(a->num_components),
+                       .align_mul = (a->base_bytes % 4 == 0) ? 4 : 1);
+   }
+}
+
+static nir_def *
+emit_shared_load_slot(nir_builder *b, const nir_shader *shader,
+                      const struct tid_info *t, const struct red_array *a,
+                      nir_def *slot_idx, unsigned addr_bits)
+{
+   if (t->deref_mode) {
+      nir_deref_instr *var_d = nir_build_deref_var(b, a->var);
+      const unsigned base_elems = a->base_bytes / a->elem_bytes;
+      nir_def *elem_idx = (base_elems == 0)
+                             ? slot_idx
+                             : nir_iadd_imm(b, slot_idx, base_elems);
+      elem_idx = nir_u2uN(b, elem_idx, var_d->def.bit_size);
+      nir_deref_instr *elem_d = nir_build_deref_array(b, var_d, elem_idx);
+      return nir_load_deref(b, elem_d);
+   }
+
+   nir_def *off = emit_shared_slot_offset(b, shader, a, slot_idx, addr_bits);
+   return nir_load_shared(b, a->num_components, 32, off, .base = 0,
+                          .align_mul = (a->base_bytes % 4 == 0) ? 4 : 1);
+}
+
+/* Emit the exact cross-subgroup binary reduction tree over
+ * {slot(tid + 32*0), ..., slot(tid + 32*(K-1))} in DFS post-order so peak
+ * live values stay O(log2 K) while preserving bit-for-bit evaluation order,
+ * operand order (lhs_is_self), and float-math controls of the original
+ * halving steps (stride = N/2, N/4, ..., 32). */
+static nir_def *
+emit_exact_tree_vec(nir_builder *b, const nir_shader *shader,
+                    const struct tid_info *t, const struct red_array *a,
+                    nir_def *tid, unsigned addr_bits, bool use_init_for_sg0,
+                    unsigned sg_offset, unsigned step_sg,
+                    unsigned num_subgroups)
+{
+   if (step_sg == num_subgroups) {
+      if (sg_offset == 0 && use_init_for_sg0)
+         return a->init_val;
+      nir_def *slot = (sg_offset == 0) ? tid
+                                       : nir_iadd_imm(b, tid, sg_offset * 32);
+      return emit_shared_load_slot(b, shader, t, a, slot, addr_bits);
+   }
+
+   nir_def *lo = emit_exact_tree_vec(b, shader, t, a, tid, addr_bits,
+                                     use_init_for_sg0, sg_offset, step_sg * 2,
+                                     num_subgroups);
+   nir_def *hi = emit_exact_tree_vec(b, shader, t, a, tid, addr_bits,
+                                     use_init_for_sg0, sg_offset + step_sg,
+                                     step_sg * 2, num_subgroups);
+
+   nir_def *comps[4];
+   for (unsigned c = 0; c < a->num_components; c++) {
+      nir_def *lc = nir_channel(b, lo, c);
+      nir_def *hc = nir_channel(b, hi, c);
+      b->fp_math_ctrl = a->fp_math_ctrl[c];
+      comps[c] = nir_build_alu2(b, a->op[c],
+                                a->lhs_is_self[c] ? lc : hc,
+                                a->lhs_is_self[c] ? hc : lc);
+      b->fp_math_ctrl = 0;
+   }
+   return a->num_components == 1 ? comps[0] : nir_vec(b, comps, a->num_components);
+}
+
 static bool
 audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
                           const struct tid_info *t, struct red_match *m)
@@ -1511,6 +1614,7 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
    bool any_deleted_wg_barrier = (max_step_exec_scope == SCOPE_WORKGROUP);
    bool other_shared_before = false;
    bool other_shared_after = false;
+   bool any_external_shared_access = false;
    bool written_after_red[MAX_REDUCE_ARRAYS] = {false};
 
    nir_foreach_block(block, impl) {
@@ -1639,6 +1743,7 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
          /* In prod_block, an access is before array k's producer store iff its
           * index is strictly less than that array's prod_store index. */
          if (block->index < prod_blk_idx || block == m->prod_block) {
+            any_external_shared_access = true;
             bool contained_in_any = false;
             for (unsigned k = 0; k < m->num_arrays; k++) {
                if (t->deref_mode && other_var && other_var != m->arrays[k].var)
@@ -1680,6 +1785,7 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
                /* A later write to A_k is only allowed if it doesn't precede a
                 * reader we replace, and only after a barrier or overwrite. */
                written_after_red[k] = true;
+               any_external_shared_access = true;
                continue;
             }
 
@@ -1740,8 +1846,10 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
                if (parsed && lo_b >= a0 && hi_b <= a1)
                   contained_in_any = true;
             }
-            if (!contained_in_any)
+            if (!contained_in_any) {
                other_shared_after = true;
+               any_external_shared_access = true;
+            }
          }
       }
    }
@@ -1764,6 +1872,296 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
          if (block_in_loop(fl->load->instr.block))
             return false;
       }
+   }
+
+   const bool multi_subgroup = m->start_stride >= 64;
+
+   /* Multi-subgroup tree collapse (N = 128, 256, 512, 1024): collapse all
+    * log2(N) halving steps to a single kept workgroup barrier (step_barriers[0]).
+    * Associative-commutative integer arrays use a two-level subgroup-first
+    * reduction (K = N/32 slots); strict floating-point arrays use an exact-tree
+    * subgroup-0 collapse preserving IEEE evaluation order bit-for-bit. */
+   if (multi_subgroup) {
+      const unsigned num_subgroups = (2 * m->start_stride) / 32;
+      for (unsigned s = 0; s < m->num_steps; s++) {
+         const unsigned stride = m->start_stride >> s;
+         if (stride >= 32 &&
+             (nir_intrinsic_execution_scope(m->step_barriers[s]) < SCOPE_WORKGROUP ||
+              nir_intrinsic_memory_scope(m->step_barriers[s]) < SCOPE_WORKGROUP))
+            return false;
+      }
+
+      bool any_slot0_store = false;
+      bool all_int_assoc[MAX_REDUCE_ARRAYS] = {false};
+      unsigned addr_bits[MAX_REDUCE_ARRAYS] = {0};
+      bool has_int_array = false;
+      bool has_float_array = false;
+      unsigned exact_tree_loads = 0;
+
+      for (unsigned k = 0; k < m->num_arrays; k++) {
+         struct red_array *a = &m->arrays[k];
+         any_slot0_store |= a->needs_slot0_store;
+         if (!t->deref_mode && shader->info.shared_element_index_agx &&
+             (a->base_bytes % 4 != 0 || a->elem_bytes % 4 != 0))
+            return false;
+         addr_bits[k] = t->deref_mode
+                           ? 32
+                           : (shader->info.shared_element_index_agx
+                                 ? 16
+                                 : a->prod_store->src[1].ssa->bit_size);
+         bool int_all = true;
+         for (unsigned c = 0; c < a->num_components; c++)
+            int_all &= a->is_int_assoc[c];
+         all_int_assoc[k] = int_all;
+         if (int_all) {
+            has_int_array = true;
+         } else {
+            has_float_array = true;
+            exact_tree_loads += m->prod_if ? num_subgroups : (num_subgroups - 1);
+         }
+      }
+
+      if (exact_tree_loads > MAX_EXACT_TREE_LOADS)
+         return false;
+
+      if (any_slot0_store &&
+          (!m->trailing_barrier ||
+           nir_intrinsic_execution_scope(m->trailing_barrier) < SCOPE_WORKGROUP ||
+           nir_intrinsic_memory_scope(m->trailing_barrier) < SCOPE_WORKGROUP))
+         return false;
+
+      /* Keep step_barriers[0] as the single cross-subgroup workgroup barrier
+       * and strengthen it with the union of every deleted barrier's scope and
+       * semantics. */
+      nir_intrinsic_instr *kept_bar = m->step_barriers[0];
+      mesa_scope kept_exec = max_step_exec_scope;
+      mesa_scope kept_mem = max_step_mem_scope;
+      unsigned kept_sem = combined_step_semantics;
+      nir_variable_mode kept_modes = 0;
+      for (unsigned s = 0; s < m->num_steps; s++)
+         kept_modes |= nir_intrinsic_memory_modes(m->step_barriers[s]);
+      if (m->trailing_barrier && !any_slot0_store) {
+         kept_exec = MAX2(kept_exec, nir_intrinsic_execution_scope(m->trailing_barrier));
+         kept_mem = MAX2(kept_mem, nir_intrinsic_memory_scope(m->trailing_barrier));
+         kept_sem |= nir_intrinsic_memory_semantics(m->trailing_barrier);
+         kept_modes |= nir_intrinsic_memory_modes(m->trailing_barrier);
+      }
+      nir_intrinsic_set_execution_scope(kept_bar, kept_exec);
+      nir_intrinsic_set_memory_scope(kept_bar, kept_mem);
+      nir_intrinsic_set_memory_semantics(kept_bar, kept_sem);
+      nir_intrinsic_set_memory_modes(kept_bar, kept_modes);
+
+      /* Producer side: reduce integer arrays per subgroup and store only
+       * subgroup_id slots from lane 0 of each subgroup; keep float prod_stores
+       * intact so subgroup 0 can form the exact cross-subgroup tree. */
+      nir_builder b = nir_builder_at(nir_after_block(m->prod_block));
+      nir_def *partial_vals[MAX_REDUCE_ARRAYS] = {NULL};
+      for (unsigned k = 0; k < m->num_arrays; k++) {
+         if (!all_int_assoc[k])
+            continue;
+         struct red_array *a = &m->arrays[k];
+         b.cursor = nir_before_instr(&a->prod_store->instr);
+         nir_def *pcomps[4] = {NULL};
+         for (unsigned c = 0; c < a->num_components; c++) {
+            pcomps[c] = nir_reduce(&b, nir_channel(&b, a->init_val, c),
+                                   .reduction_op = a->op[c], .cluster_size = 0);
+         }
+         partial_vals[k] = a->num_components == 1
+                              ? pcomps[0]
+                              : nir_vec(&b, pcomps, a->num_components);
+      }
+
+      if (has_int_array) {
+         b.cursor = m->prod_if ? nir_after_block(m->prod_block)
+                               : nir_before_instr(&kept_bar->instr);
+         nir_push_if(&b, nir_ieq_imm(&b, nir_load_subgroup_invocation(&b), 0));
+         nir_def *sg_id = nir_load_subgroup_id(&b);
+         for (unsigned k = 0; k < m->num_arrays; k++) {
+            if (!all_int_assoc[k])
+               continue;
+            emit_shared_store_slot(&b, shader, t, &m->arrays[k], sg_id,
+                                   partial_vals[k], addr_bits[k]);
+         }
+         nir_pop_if(&b, NULL);
+      }
+
+      /* Post-barrier side: subgroup 0 reduces the K cross-subgroup slots and
+       * completes the intra-subgroup tail in registers. */
+      b.cursor = nir_after_instr(&kept_bar->instr);
+      nir_def *tid = emit_tid(&b, t);
+      nir_def *u32 = nir_undef(&b, 1, 32);
+      const unsigned outer_bound = has_float_array ? 32 : num_subgroups;
+      nir_if *sg0_if = nir_push_if(&b, nir_ult_imm(&b, tid, outer_bound));
+
+      nir_def *reduced_comps[MAX_REDUCE_ARRAYS][4] = {{NULL}};
+      for (unsigned k = 0; k < m->num_arrays; k++) {
+         if (all_int_assoc[k])
+            continue;
+         struct red_array *a = &m->arrays[k];
+         nir_def *tree = emit_exact_tree_vec(&b, shader, t, a, tid,
+                                             addr_bits[k], m->prod_if == NULL,
+                                             0, 1, num_subgroups);
+         for (unsigned c = 0; c < a->num_components; c++) {
+            nir_def *acc = nir_channel(&b, tree, c);
+            for (unsigned stride = 16; stride >= 1; stride >>= 1) {
+               nir_def *other = nir_shuffle_xor(&b, acc, nir_imm_int(&b, stride));
+               b.fp_math_ctrl = a->fp_math_ctrl[c];
+               acc = nir_build_alu2(&b, a->op[c],
+                                    a->lhs_is_self[c] ? acc : other,
+                                    a->lhs_is_self[c] ? other : acc);
+               b.fp_math_ctrl = 0;
+            }
+            reduced_comps[k][c] = acc;
+         }
+      }
+
+      if (has_int_array) {
+         const bool nest_k = has_float_array && num_subgroups < 32;
+         nir_if *k_if = nest_k ? nir_push_if(&b, nir_ult_imm(&b, tid, num_subgroups))
+                               : NULL;
+         nir_def *k_reduced[MAX_REDUCE_ARRAYS][4] = {{NULL}};
+         for (unsigned k = 0; k < m->num_arrays; k++) {
+            if (!all_int_assoc[k])
+               continue;
+            struct red_array *a = &m->arrays[k];
+            nir_def *loaded =
+               emit_shared_load_slot(&b, shader, t, a, tid, addr_bits[k]);
+            for (unsigned c = 0; c < a->num_components; c++) {
+               k_reduced[k][c] = nir_reduce(&b, nir_channel(&b, loaded, c),
+                                            .reduction_op = a->op[c],
+                                            .cluster_size = 0);
+            }
+         }
+         if (nest_k) {
+            nir_pop_if(&b, k_if);
+            for (unsigned k = 0; k < m->num_arrays; k++) {
+               if (!all_int_assoc[k])
+                  continue;
+               for (unsigned c = 0; c < m->arrays[k].num_components; c++)
+                  reduced_comps[k][c] = nir_if_phi(&b, k_reduced[k][c], u32);
+            }
+         } else {
+            for (unsigned k = 0; k < m->num_arrays; k++) {
+               if (!all_int_assoc[k])
+                  continue;
+               for (unsigned c = 0; c < m->arrays[k].num_components; c++)
+                  reduced_comps[k][c] = k_reduced[k][c];
+            }
+         }
+      }
+
+      nir_pop_if(&b, sg0_if);
+
+      nir_def *phi_defs[MAX_REDUCE_ARRAYS][4] = {{NULL}};
+      for (unsigned k = 0; k < m->num_arrays; k++) {
+         struct red_array *a = &m->arrays[k];
+         for (unsigned c = 0; c < a->num_components; c++)
+            phi_defs[k][c] = nir_if_phi(&b, reduced_comps[k][c], u32);
+      }
+
+      nir_def *exported_vals[MAX_REDUCE_ARRAYS] = {NULL};
+      for (unsigned k = 0; k < m->num_arrays; k++) {
+         struct red_array *a = &m->arrays[k];
+         exported_vals[k] = a->num_components == 1
+                               ? phi_defs[k][0]
+                               : nir_vec(&b, phi_defs[k], a->num_components);
+      }
+
+      if (any_slot0_store) {
+         b.cursor = nir_before_instr(&m->trailing_barrier->instr);
+         nir_def *tid_s0 = emit_tid(&b, t);
+         nir_push_if(&b, nir_ieq_imm(&b, tid_s0, 0));
+         for (unsigned k = 0; k < m->num_arrays; k++) {
+            struct red_array *a = &m->arrays[k];
+            if (!a->needs_slot0_store)
+               continue;
+            if (t->deref_mode) {
+               nir_deref_instr *var_d = nir_build_deref_var(&b, a->var);
+               nir_deref_instr *elem_d =
+                  nir_build_deref_array_imm(&b, var_d,
+                                            a->base_bytes / a->elem_bytes);
+               nir_store_deref(&b, elem_d, exported_vals[k],
+                               BITFIELD_MASK(a->num_components));
+            } else {
+               nir_def *idx = shader->info.shared_element_index_agx
+                                 ? nir_imm_intN_t(&b, a->base_bytes / 4, 16)
+                                 : (addr_bits[k] == 16
+                                       ? nir_imm_intN_t(&b, a->base_bytes, 16)
+                                       : nir_imm_int(&b, a->base_bytes));
+               nir_store_shared(&b, exported_vals[k], idx,
+                                .base = 0,
+                                .write_mask = BITFIELD_MASK(a->num_components),
+                                .align_mul = 1);
+            }
+         }
+         nir_pop_if(&b, NULL);
+      }
+
+      if (m->folded_final_step) {
+         struct util_dynarray touched_loads;
+         util_dynarray_init(&touched_loads, NULL);
+         for (unsigned k = 0; k < m->num_arrays; k++) {
+            struct red_array *a = &m->arrays[k];
+            util_dynarray_foreach(&a->folded_consumers, nir_alu_instr *, cptr) {
+               nir_alu_instr *consumer = *cptr;
+               nir_def_rewrite_uses(&consumer->def, exported_vals[k]);
+               nir_instr_remove(&consumer->instr);
+            }
+            util_dynarray_foreach(&a->folded_loads, struct folded_load, fl) {
+               bool dup = false;
+               util_dynarray_foreach(&touched_loads, struct folded_load, existing) {
+                  if (existing->load == fl->load)
+                     dup = true;
+               }
+               if (!dup)
+                  util_dynarray_append(&touched_loads, *fl);
+            }
+         }
+         util_dynarray_foreach(&touched_loads, struct folded_load, fl)
+            shrink_or_remove_folded_load(shader, fl->load, fl->base_bytes);
+         util_dynarray_fini(&touched_loads);
+      } else {
+         for (unsigned k = 0; k < m->num_arrays; k++) {
+            struct red_array *a = &m->arrays[k];
+            util_dynarray_foreach(&a->slot0_readers, nir_intrinsic_instr *, rptr) {
+               nir_intrinsic_instr *reader = *rptr;
+               nir_def_rewrite_uses(&reader->def, exported_vals[k]);
+               nir_instr_remove(&reader->instr);
+            }
+         }
+      }
+
+      for (unsigned k = 0; k < m->num_arrays; k++) {
+         if (all_int_assoc[k])
+            nir_instr_remove(&m->arrays[k].prod_store->instr);
+      }
+      for (unsigned s = 0; s < m->num_steps; s++) {
+         if (m->step_barriers[s] != kept_bar)
+            nir_instr_remove(&m->step_barriers[s]->instr);
+         nir_cf_node_remove(&m->step_ifs[s]->cf_node);
+      }
+      if (m->trailing_barrier && !any_slot0_store)
+         nir_instr_remove(&m->trailing_barrier->instr);
+
+      /* When no other shared memory traffic exists in the shader, tighten
+       * shared_size to the reduced footprint (e.g. K slots instead of N for
+       * hierarchical integer reductions) to improve threadgroup occupancy. */
+      if (!t->deref_mode && !any_external_shared_access) {
+         uint32_t max_end = 0;
+         for (unsigned k = 0; k < m->num_arrays; k++) {
+            const struct red_array *a = &m->arrays[k];
+            const unsigned slots = all_int_assoc[k] ? num_subgroups
+                                                    : (2 * m->start_stride);
+            const uint32_t end = a->base_bytes + slots * a->elem_bytes;
+            if (end > max_end)
+               max_end = end;
+         }
+         const uint32_t aligned = align(max_end, 16);
+         if (aligned < shader->info.shared_size)
+            shader->info.shared_size = aligned;
+      }
+
+      return true;
    }
 
    /* If disjoint shared accesses occur both before and after the reduction,
@@ -1866,23 +2264,27 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
       nir_block *merge_blk = nir_cf_node_as_block(nir_cf_node_next(&m->prod_if->cf_node));
 
       nir_builder b_else = nir_builder_at(nir_after_block(else_blk));
-      nir_builder b_merge = nir_builder_at(nir_after_phis(merge_blk));
 
+      nir_def *phi_defs[MAX_REDUCE_ARRAYS][4] = {{NULL}};
       for (unsigned k = 0; k < m->num_arrays; k++) {
          struct red_array *a = &m->arrays[k];
-         nir_def *phi_defs[4] = {NULL};
          for (unsigned c = 0; c < a->num_components; c++) {
             nir_phi_instr *phi = nir_phi_instr_create(shader);
             nir_def_init(&phi->instr, &phi->def, 1, 32);
             nir_phi_instr_add_src(phi, then_blk, reduced_comps[k][c]);
             nir_phi_instr_add_src(phi, else_blk, nir_undef(&b_else, 1, 32));
             nir_instr_insert(nir_before_block(merge_blk), &phi->instr);
-            phi_defs[c] = &phi->def;
+            phi_defs[k][c] = &phi->def;
          }
+      }
+
+      nir_builder b_merge = nir_builder_at(nir_after_phis(merge_blk));
+      for (unsigned k = 0; k < m->num_arrays; k++) {
+         struct red_array *a = &m->arrays[k];
          if (a->num_components == 1)
-            exported_vals[k] = phi_defs[0];
+            exported_vals[k] = phi_defs[k][0];
          else
-            exported_vals[k] = nir_vec(&b_merge, phi_defs, a->num_components);
+            exported_vals[k] = nir_vec(&b_merge, phi_defs[k], a->num_components);
       }
    } else {
       for (unsigned k = 0; k < m->num_arrays; k++)
@@ -2012,7 +2414,8 @@ try_match_in_cf_list(nir_shader *shader, nir_function_impl *impl,
          if (!cond_exact_tid_lt(t, nir_get_scalar(nif->condition.ssa, 0), true,
                                 6, &prod_bound))
             continue;
-         if (prod_bound < 2 || prod_bound > 32 ||
+         if (prod_bound < 2 || prod_bound > MAX_REDUCE_BOUND ||
+             prod_bound == 64 ||
              prod_bound > t->invocations ||
              !util_is_power_of_two_nonzero(prod_bound))
             continue;
@@ -2125,7 +2528,8 @@ try_match_in_cf_list(nir_shader *shader, nir_function_impl *impl,
                              6, &start_stride))
          goto cleanup_fail;
 
-      if (start_stride < 1 || start_stride > 16 ||
+      if (start_stride < 1 || start_stride > MAX_REDUCE_BOUND / 2 ||
+          start_stride == 32 ||
           !util_is_power_of_two_nonzero(start_stride) ||
           2 * start_stride != prod_bound)
          goto cleanup_fail;

@@ -956,13 +956,67 @@ is_subgroup_uniform(nir_scalar s, nir_block *use, unsigned *budget)
    return true;
 }
 
-/* A shuffle whose index is a fixed function of the invocation: a quad swap or
- * quad broadcast, one hardware quad shuffle instead of four. Jetsku-style DPP
- * quad_perm emulation and lowered shuffle_xor take this form. */
+/* Emit a within-quad XOR swap for immediate mask k in 0..3. */
 static nir_def *
-lower_lane_function_shuffle(nir_builder *b, nir_def *data, nir_def *target)
+emit_quad_xor_imm(nir_builder *b, nir_def *data, unsigned k)
 {
-   if (data->bit_size != 32 || target->bit_size != 32)
+   switch (k) {
+   case 0: return data;
+   case 1: return nir_quad_swap_horizontal(b, data);
+   case 2: return nir_quad_swap_vertical(b, data);
+   default: return nir_quad_swap_diagonal(b, data);
+   }
+}
+
+/* Emit a constant-delta rotate of a scalar 16- or 32-bit value within a
+ * power-of-two cluster c in {2, 4, 8, 16, 32} (0 < d < c). Returns NULL if
+ * the target lacks the native shuffle instructions for this shape. */
+static nir_def *
+emit_const_rotate_scalar(nir_builder *b, nir_def *val, unsigned cluster,
+                         unsigned delta,
+                         const struct agx_subgroup_lower_options *agx_options)
+{
+   assert(delta > 0 && delta < cluster);
+   if (cluster == 2)
+      return nir_quad_swap_horizontal(b, val);
+
+   if (cluster == 4) {
+      if (delta == 2)
+         return nir_quad_swap_vertical(b, val);
+      nir_def *lane = nir_load_subgroup_invocation(b);
+      nir_def *even = nir_ieq_imm(b, nir_iand_imm(b, lane, 1), 0);
+      nir_def *h = nir_quad_swap_horizontal(b, val);
+      nir_def *d = nir_quad_swap_diagonal(b, val);
+      return nir_bcsel(b, even, delta == 1 ? h : d, delta == 1 ? d : h);
+   }
+
+   if (!agx_options->native_shuffle_xor)
+      return NULL;
+
+   if (delta == cluster / 2)
+      return nir_shuffle_xor(b, val, nir_imm_int(b, delta));
+
+   /* Native simd_shuffle_up/down operate on 32-bit values; widen 16-bit
+    * values through 32-bit rather than falling back to 4 simdbcast ops. */
+   nir_def *v32 = val->bit_size == 16 ? nir_u2u32(b, val) : val;
+   nir_def *lo = nir_shuffle_down(b, v32, nir_imm_int(b, delta));
+   nir_def *hi = nir_shuffle_up(b, v32, nir_imm_int(b, cluster - delta));
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   nir_def *pos = cluster == 32 ? lane : nir_iand_imm(b, lane, cluster - 1);
+   nir_def *res = nir_bcsel(b, nir_ult_imm(b, pos, cluster - delta), lo, hi);
+   return val->bit_size == 16 ? nir_u2u16(b, res) : res;
+}
+
+/* A shuffle whose index is a fixed function of the invocation: a quad swap,
+ * quad broadcast, 2-XOR within-quad permutation, constant lane broadcast, or
+ * native XOR/rotate shuffle.
+ */
+static nir_def *
+lower_lane_function_shuffle(nir_builder *b, nir_def *data, nir_def *target,
+                            const struct agx_subgroup_lower_options *agx_options)
+{
+   if ((data->bit_size != 32 && data->bit_size != 16) ||
+       data->num_components != 1 || target->bit_size != 32)
       return NULL;
 
    uint32_t t[32];
@@ -974,6 +1028,16 @@ lower_lane_function_shuffle(nir_builder *b, nir_def *data, nir_def *target)
       t[l] = v;
    }
 
+   /* Constant lane across the whole subgroup: one immediate read_invocation. */
+   if (t[0] < 32) {
+      bool all_same = true;
+      for (unsigned l = 1; l < 32; ++l)
+         all_same &= (t[l] == t[0]);
+      if (all_same)
+         return nir_read_invocation(b, data, nir_imm_int(b, t[0]));
+   }
+
+   /* Single quad swap (k = 0..3) or quad broadcast. */
    for (unsigned k = 0; k < 4; ++k) {
       bool swap = true, broadcast = true;
       for (unsigned l = 0; l < 32; ++l) {
@@ -981,19 +1045,101 @@ lower_lane_function_shuffle(nir_builder *b, nir_def *data, nir_def *target)
          broadcast &= t[l] == ((l & ~3u) | k);
       }
 
-      if (swap) {
-         switch (k) {
-         case 0: return data;
-         case 1: return nir_quad_swap_horizontal(b, data);
-         case 2: return nir_quad_swap_vertical(b, data);
-         default: return nir_quad_swap_diagonal(b, data);
-         }
-      }
+      if (swap)
+         return emit_quad_xor_imm(b, data, k);
 
       if (broadcast)
          return nir_quad_broadcast(b, data, nir_imm_int(b, k));
    }
 
+   /* Cross-quad XOR (k = 4..31), e.g. (l + 16) & 31 -> shuffle_xor(16). */
+   if (agx_options->native_shuffle_xor && t[0] >= 4 && t[0] <= 31) {
+      const uint32_t k = t[0];
+      bool xor_match = true;
+      for (unsigned l = 1; l < 32; ++l)
+         xor_match &= (t[l] == (l ^ k));
+      if (xor_match)
+         return nir_shuffle_xor(b, data, nir_imm_int(b, k));
+   }
+
+   /* Periodic within-quad permutation using at most 2 distinct XOR masks
+    * (e.g. quad rotate [1,2,3,0]/[3,0,1,2], even/odd broadcast [0,0,2,2]):
+    * at most two quad swaps and one select, zero simdbcast. */
+   bool same_quad_periodic = true;
+   uint32_t qperm[4] = {t[0] & 3u, t[1] & 3u, t[2] & 3u, t[3] & 3u};
+   for (unsigned l = 0; l < 32; ++l) {
+      if (t[l] != ((l & ~3u) | qperm[l & 3u])) {
+         same_quad_periodic = false;
+         break;
+      }
+   }
+   if (same_quad_periodic) {
+      unsigned k0 = qperm[0] ^ 0u;
+      unsigned k1 = k0;
+      unsigned m0 = 0;
+      bool at_most_two = true;
+      for (unsigned j = 0; j < 4; ++j) {
+         unsigned kj = qperm[j] ^ j;
+         if (kj == k0) {
+            m0 |= 1u << j;
+         } else if (k1 == k0 || kj == k1) {
+            k1 = kj;
+         } else {
+            at_most_two = false;
+            break;
+         }
+      }
+      if (at_most_two && k1 != k0) {
+         nir_def *lane = nir_load_subgroup_invocation(b);
+         nir_def *use_k0;
+         if (m0 == 0x5u)
+            use_k0 = nir_ieq_imm(b, nir_iand_imm(b, lane, 1), 0);
+         else if (m0 == 0xau)
+            use_k0 = nir_ine_imm(b, nir_iand_imm(b, lane, 1), 0);
+         else if (m0 == 0x3u)
+            use_k0 = nir_ieq_imm(b, nir_iand_imm(b, lane, 2), 0);
+         else if (m0 == 0xcu)
+            use_k0 = nir_ine_imm(b, nir_iand_imm(b, lane, 2), 0);
+         else
+            use_k0 = nir_ine_imm(
+               b,
+               nir_iand_imm(b,
+                            nir_ushr(b, nir_imm_int(b, m0),
+                                     nir_iand_imm(b, lane, 3)),
+                            1),
+               0);
+         return nir_bcsel(b, use_k0, emit_quad_xor_imm(b, data, k0),
+                          emit_quad_xor_imm(b, data, k1));
+      }
+   }
+
+   /* Wrapped constant shift within a cluster of 8, 16, or 32 lanes
+    * (e.g. (lane + d) & 31): shuffle_down + shuffle_up + bcsel. */
+   if (agx_options->native_shuffle_xor) {
+      for (unsigned cluster = 8; cluster <= 32; cluster <<= 1) {
+         const uint32_t d = t[0];
+         if (d == 0 || d >= cluster)
+            continue;
+         bool rot_match = true;
+         for (unsigned l = 0; l < 32; ++l) {
+            uint32_t expected = (l & ~(cluster - 1)) | ((l + d) & (cluster - 1));
+            if (t[l] != expected) {
+               rot_match = false;
+               break;
+            }
+         }
+         if (rot_match) {
+            nir_def *r = emit_const_rotate_scalar(b, data, cluster, d, agx_options);
+            if (r)
+               return r;
+         }
+      }
+   }
+
+   /* Note: do NOT lower non-subgroup-uniform (e.g. quad-uniform) lane targets
+    * to nir_read_invocation(). NIR divergence analysis marks read_invocation
+    * subgroup-uniform and AGX lowers it to simdbcast, which requires a
+    * subgroup-uniform lane index. */
    return NULL;
 }
 
@@ -1046,7 +1192,7 @@ lower_shuffle_one_op(nir_builder *b, nir_def *val, nir_def *target,
    }
 
    nir_def *quad = agx_options->native_quad
-                      ? lower_lane_function_shuffle(b, val, target)
+                      ? lower_lane_function_shuffle(b, val, target, agx_options)
                       : NULL;
    if (quad)
       return quad;
@@ -1506,6 +1652,82 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
    }
 }
 
+/* Pre-lower clustered reductions (cluster_size == 2) and constant-delta
+ * rotates to native quad/shuffle primitives before nir_lower_subgroups()
+ * expands them into branchy 4x-simdbcast software loops. */
+static bool
+lower_agx_clustered_and_rotate(nir_builder *b, nir_intrinsic_instr *intr,
+                               void *data)
+{
+   const struct agx_subgroup_lower_options *agx_options = data;
+   if (!agx_options->native_quad)
+      return false;
+
+   const unsigned bit_size = intr->def.bit_size;
+   const unsigned comps = intr->def.num_components;
+   if (bit_size != 16 && bit_size != 32)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+
+   if (intr->intrinsic == nir_intrinsic_reduce) {
+      const unsigned cluster = nir_intrinsic_cluster_size(intr);
+      const nir_op red_op = nir_intrinsic_reduction_op(intr);
+
+      if (cluster == 2) {
+         nir_def *lane = nir_load_subgroup_invocation(b);
+         nir_def *active = nir_ballot(b, 1, 32, nir_imm_true(b));
+         nir_def *partner_bit =
+            nir_ishl(b, nir_imm_int(b, 1), nir_ixor(b, lane, nir_imm_int(b, 1)));
+         nir_def *partner_active =
+            nir_ine_imm(b, nir_iand(b, active, partner_bit), 0);
+
+         nir_def *res[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned c = 0; c < comps; ++c) {
+            nir_def *val = nir_channel(b, intr->src[0].ssa, c);
+            nir_def *other = nir_quad_swap_horizontal(b, val);
+            nir_def *comb = nir_build_alu2(b, red_op, val, other);
+            res[c] = nir_bcsel(b, partner_active, comb, val);
+         }
+         nir_def_replace(&intr->def,
+                         comps == 1 ? res[0] : nir_vec(b, res, comps));
+         return true;
+      }
+
+      return false;
+   }
+
+   if (intr->intrinsic == nir_intrinsic_rotate &&
+       nir_src_is_const(intr->src[1])) {
+      unsigned cluster = nir_intrinsic_cluster_size(intr);
+      if (cluster == 0 || cluster > 32)
+         cluster = 32;
+      if (!util_is_power_of_two_nonzero(cluster))
+         return false;
+
+      const unsigned delta = nir_src_as_uint(intr->src[1]) & (cluster - 1);
+      if (delta == 0) {
+         nir_def_replace(&intr->def, intr->src[0].ssa);
+         return true;
+      }
+      if (cluster > 4 && !agx_options->native_shuffle_xor)
+         return false;
+
+      nir_def *res[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned c = 0; c < comps; ++c) {
+         nir_def *val = nir_channel(b, intr->src[0].ssa, c);
+         res[c] =
+            emit_const_rotate_scalar(b, val, cluster, delta, agx_options);
+         assert(res[c] != NULL);
+      }
+      nir_def_replace(&intr->def,
+                      comps == 1 ? res[0] : nir_vec(b, res, comps));
+      return true;
+   }
+
+   return false;
+}
+
 static bool
 agx_nir_lower_subgroups_internal(nir_shader *s,
                                  struct agx_subgroup_lower_options agx_options)
@@ -1529,6 +1751,13 @@ agx_nir_lower_subgroups_internal(nir_shader *s,
    };
 
    bool progress = agx_nir_flush_subgroup_minmax(s);
+
+   /* Lower cluster_size == 2 reductions and constant-delta rotates to
+    * native quad/shuffle primitives before nir_lower_subgroups() expands them
+    * to branchy 4x-simdbcast software loops. */
+   progress |= nir_shader_intrinsics_pass(
+      s, lower_agx_clustered_and_rotate, nir_metadata_control_flow,
+      (void *)&agx_options);
 
    /* In compute shaders (no helper invocations), fold redundant subgroup
     * election in common-mask ballot bit-walk loops before nir_lower_subgroups
@@ -1830,6 +2059,7 @@ agx_nir_lower_subgroups_m5(nir_shader *s, bool native_shuffle_xor,
       agx_subgroup_options_for_target(s, false, true, false);
    agx_options.native_shuffle_xor &= native_shuffle_xor;
    agx_options.m5_float_minmax &= native_float_minmax;
+   agx_options.g17p_clustered_float &= native_float_minmax;
    return agx_nir_lower_subgroups_internal(s, agx_options);
 }
 

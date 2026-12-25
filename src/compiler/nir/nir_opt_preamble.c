@@ -656,52 +656,119 @@ calculate_can_move_for_block(opt_preamble_ctx *ctx, nir_block *block)
 }
 
 static bool
+instr_may_abort_loop_header(const nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_jump:
+   case nir_instr_type_call:
+   case nir_instr_type_cmat_call:
+      return true;
+   case nir_instr_type_intrinsic:
+      switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+      case nir_intrinsic_terminate:
+      case nir_intrinsic_terminate_if:
+      case nir_intrinsic_demote:
+      case nir_intrinsic_demote_if:
+         return true;
+      default:
+         return false;
+      }
+   default:
+      return false;
+   }
+}
+
+static bool
+calculate_can_move_for_cf_list(opt_preamble_ctx *ctx, struct exec_list *list);
+
+static bool
+calculate_can_move_for_cf_node(opt_preamble_ctx *ctx, nir_cf_node *node);
+
+static void
+calculate_can_move_for_loop(opt_preamble_ctx *ctx, nir_loop *loop)
+{
+   /* The loop header (first block, before any jump/terminate/call) executes
+    * unconditionally on iteration 0 whenever the loop is entered, so
+    * non-speculatable instructions there can move without speculating past the
+    * loop's own control flow (any enclosing uniform ifs are reconstructed by
+    * analyze_speculation_for_cf_list). An immediately nested loop header
+    * following a non-aborting header also runs unconditionally on iteration 0.
+    * Everything after the first branch or abort stays conservatively marked as
+    * non-uniform because an earlier break/continue may skip it.
+    */
+   nir_block *first = nir_loop_first_block(loop);
+   bool bumped = false;
+
+   nir_foreach_instr(instr, first) {
+      if (!bumped && instr_may_abort_loop_header(instr)) {
+         ctx->nonuniform_cf_nesting++;
+         bumped = true;
+      }
+      nir_def *def = nir_instr_def(instr);
+      if (!def)
+         continue;
+      ctx->states[def->index].can_move = can_move_instr(instr, ctx);
+   }
+
+   for (nir_cf_node *node = nir_cf_node_next(&first->cf_node); node != NULL;
+        node = nir_cf_node_next(node)) {
+      if (!bumped && node->type == nir_cf_node_loop) {
+         calculate_can_move_for_loop(ctx, nir_cf_node_as_loop(node));
+         ctx->nonuniform_cf_nesting++;
+         bumped = true;
+         continue;
+      }
+      if (!bumped) {
+         ctx->nonuniform_cf_nesting++;
+         bumped = true;
+      }
+      calculate_can_move_for_cf_node(ctx, node);
+   }
+
+   if (bumped)
+      ctx->nonuniform_cf_nesting--;
+}
+
+static bool
+calculate_can_move_for_cf_node(opt_preamble_ctx *ctx, nir_cf_node *node)
+{
+   switch (node->type) {
+   case nir_cf_node_block:
+      return calculate_can_move_for_block(ctx, nir_cf_node_as_block(node));
+
+   case nir_cf_node_if: {
+      nir_if *nif = nir_cf_node_as_if(node);
+      bool uniform = can_move_src(&nif->condition, ctx);
+
+      if (!uniform)
+         ctx->nonuniform_cf_nesting++;
+
+      bool if_can_move = uniform;
+      if_can_move &= calculate_can_move_for_cf_list(ctx, &nif->then_list);
+      if_can_move &= calculate_can_move_for_cf_list(ctx, &nif->else_list);
+
+      if (!uniform)
+         ctx->nonuniform_cf_nesting--;
+
+      return if_can_move;
+   }
+
+   case nir_cf_node_loop:
+      calculate_can_move_for_loop(ctx, nir_cf_node_as_loop(node));
+      return false;
+
+   default:
+      UNREACHABLE("Unexpected CF node type");
+   }
+}
+
+static bool
 calculate_can_move_for_cf_list(opt_preamble_ctx *ctx, struct exec_list *list)
 {
    bool all_can_move = true;
 
    foreach_list_typed(nir_cf_node, node, node, list) {
-      switch (node->type) {
-      case nir_cf_node_block:
-         all_can_move &=
-            calculate_can_move_for_block(ctx, nir_cf_node_as_block(node));
-         break;
-
-      case nir_cf_node_if: {
-         nir_if *nif = nir_cf_node_as_if(node);
-         bool uniform = can_move_src(&nif->condition, ctx);
-
-         if (!uniform)
-            ctx->nonuniform_cf_nesting++;
-
-         bool if_can_move = uniform;
-         if_can_move &= calculate_can_move_for_cf_list(ctx, &nif->then_list);
-         if_can_move &= calculate_can_move_for_cf_list(ctx, &nif->else_list);
-
-         if (!uniform)
-            ctx->nonuniform_cf_nesting--;
-
-         all_can_move &= if_can_move;
-         break;
-      }
-
-      case nir_cf_node_loop: {
-         nir_loop *loop = nir_cf_node_as_loop(node);
-
-         /* Conservatively treat loops like conditional control flow, since an
-          * instruction might be conditionally unreachabled due to an earlier
-          * break in a loop that executes only one iteration.
-          */
-         ctx->nonuniform_cf_nesting++;
-         calculate_can_move_for_cf_list(ctx, &loop->body);
-         ctx->nonuniform_cf_nesting--;
-         all_can_move = false;
-         break;
-      }
-
-      default:
-         UNREACHABLE("Unexpected CF node type");
-      }
+      all_can_move &= calculate_can_move_for_cf_node(ctx, node);
    }
 
    return all_can_move;
@@ -932,7 +999,17 @@ analyze_speculation_for_cf_list(opt_preamble_ctx *ctx, struct exec_list *list)
          break;
       }
 
-      /* We don't reconstruct loops */
+      case nir_cf_node_loop: {
+         /* We don't reconstruct loops, but non-speculatable instructions moved
+          * out of a loop header still require reconstructing any enclosing
+          * uniform ifs.
+          */
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         reconstruct_cf_list |=
+            analyze_speculation_for_cf_list(ctx, &loop->body);
+         break;
+      }
+
       default:
          break;
       }
