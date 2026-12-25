@@ -962,6 +962,10 @@ agx_get_query_result_resource_gpu(struct agx_context *ctx,
    if (is_occlusion(query) && (!ctx->oq || !ctx->oq->bo))
       return false;
 
+   /* M5 does not launch this kernel: refusing it would drop the batch */
+   if (!agx_precomp_launchable(ctx, LIBAGX_COPY_QUERY_GL))
+      return false;
+
    flush_query_writers(ctx, query, util_str_query_type(query->type, true));
 
    enum query_copy_type copy_type = classify_query_type(query->type);

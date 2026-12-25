@@ -3944,7 +3944,8 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
                    int clear_value_size)
 {
    assert(clear_value_size > 0);
-   agx_finish_late_resolve(agx_context(pipe));
+   struct agx_context *ctx = agx_context(pipe);
+   agx_finish_late_resolve(ctx);
    if (clear_value_size <= 16 && util_is_power_of_two_nonzero(clear_value_size)) {
       union pipe_color_union color;
       bool aligned_16 = util_is_aligned(offset, 16) && util_is_aligned(size, 16);
@@ -3957,8 +3958,10 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
          bytes[i] = bytes[i % clear_value_size];
       }
 
-      if (aligned_16) {
-         struct agx_batch *batch = agx_get_compute_batch(agx_context(pipe));
+      /* M5 does not launch these kernels: refusing one would drop the batch,
+       * so the CPU clears the buffer there, as it copies them. */
+      if (aligned_16 && agx_precomp_launchable(ctx, LIBAGX_FILL_UINT4)) {
+         struct agx_batch *batch = agx_get_compute_batch(ctx);
          if (unlikely(!batch))
             return;
          agx_batch_init_state(batch);
@@ -3971,8 +3974,9 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
                            count_uint4, color.ui[0], color.ui[1], color.ui[2],
                            color.ui[3]);
          return;
-      } else if (aligned_4 && clear_value_size <= 4) {
-         struct agx_batch *batch = agx_get_compute_batch(agx_context(pipe));
+      } else if (aligned_4 && clear_value_size <= 4 &&
+                 agx_precomp_launchable(ctx, LIBAGX_FILL)) {
+         struct agx_batch *batch = agx_get_compute_batch(ctx);
          if (unlikely(!batch))
             return;
          agx_batch_init_state(batch);
