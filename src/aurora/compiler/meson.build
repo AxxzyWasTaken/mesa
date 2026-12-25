@@ -1016,6 +1016,7 @@ if with_tests
          'test/test-spill-repeat-pair.cpp',
          'test/test-spill-far-clean-evict.cpp',
          'test/test-spill-repeat-varying.cpp',
+         'test/test-agx3-spill-split-occupancy.cpp',
          'test/test-coarse-ubo-bounds.cpp',
          'test/test-ubo-zero-page-and-postdom-hoist.cpp',
          'test/test-spill-edge-scratch.cpp',

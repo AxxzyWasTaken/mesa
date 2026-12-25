@@ -4133,7 +4133,7 @@ agx_ra_assign_local(struct ra_ctx *rctx)
        * path if it cannot inherit the vector's physical register. */
       bool coalesce_split = I->op == AGX_OPCODE_SPLIT && I->src[0].kill;
       if (coalesce_split &&
-          rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+          agx_isa_is_agx3(rctx->shader->key->dev.encoding)) {
          const unsigned base = ssa_to_reg[I->src[0].value];
          const unsigned width = agx_size_align_16(agx_split_width(I));
          agx_foreach_ssa_dest(I, d) {
@@ -5848,8 +5848,8 @@ agx_ra(agx_context *ctx)
        * expected to coalesce. Keep the ordinary allocation if that makes
        * the trial exceed its register budget.
        */
-      if (effective_demand > max_possible_regs && ctx->compute_split_remat &&
-          ctx->stage == MESA_SHADER_COMPUTE) {
+      if (effective_demand > max_possible_regs &&
+          agx_trial_coalesces_killed_split(ctx)) {
          ctx->ra_failed = true;
          return;
       }

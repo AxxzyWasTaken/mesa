@@ -1843,7 +1843,10 @@ agx_needs_unhoisted_trial(unsigned window, bool compiled, unsigned max_dist)
 }
 
 bool agx3b_in_register_cliff_band(unsigned nr_gprs);
+bool agx3_in_register_cliff_band(enum agx_isa_encoding enc, unsigned nr_gprs);
 bool agx3b_should_try_cliff_rescue(const struct agx_shader_info *base);
+bool agx3_should_try_cliff_rescue(enum agx_isa_encoding enc,
+                                  const struct agx_shader_info *base);
 bool agx3b_cliff_unhoist_better(const struct agx_shader_info *base,
                                 const struct agx_shader_info *cand);
 bool agx3b_should_retry_texture_cliffs(const struct agx_shader_info *best,
@@ -1992,7 +1995,8 @@ agx_reserved_registers(const agx_context *ctx)
 static inline bool
 agx_trial_coalesces_killed_split(const agx_context *ctx)
 {
-   return ((ctx->occupancy_remat_cap && ctx->stage == MESA_SHADER_FRAGMENT) ||
+   return (((ctx->occupancy_remat_cap || ctx->compute_split_remat) &&
+            ctx->stage == MESA_SHADER_FRAGMENT) ||
            (ctx->occupancy_remat_cap && ctx->compute_split_remat &&
             ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
             !ctx->key->is_helper && !ctx->key->dev.emit_agx3d) ||

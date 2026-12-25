@@ -435,16 +435,23 @@ static void
 record_uniform_split(agx_context *ctx, void *memctx, const agx_instr *split,
                      const agx_instr *mov, agx_instr **remat)
 {
+   const unsigned mov_halves =
+      agx_channels(mov->src[0]) * agx_size_align_16(mov->src[0].size);
+
    agx_foreach_ssa_dest(split, d) {
       agx_index dst = split->dest[d], src = mov->src[0];
-      unsigned align = agx_size_align_16(src.size);
+      unsigned dst_halves = agx_size_align_16(dst.size);
 
-      if (dst.memory || dst.size != src.size || agx_channels(dst) != 1 ||
-          d >= agx_channels(src) ||
-          src.value > AGX_NUM_UNIFORMS - (d + 1) * align)
+      if (dst.memory || agx_channels(dst) != 1 ||
+          (dst.size != src.size &&
+           !(src.size == AGX_SIZE_32 && agx_channels(src) == 1 &&
+             dst.size == AGX_SIZE_16 && split->nr_dests == 2)) ||
+          (d + 1) * dst_halves > mov_halves ||
+          src.value > AGX_NUM_UNIFORMS - (d + 1) * dst_halves)
          continue;
 
-      src.value += d * align;
+      src.value += d * dst_halves;
+      src.size = dst.size;
       src.channels_m1 = 0;
       agx_instr copy = {
          .op = AGX_OPCODE_MOV, .nr_dests = 1, .nr_srcs = 1,
@@ -848,6 +855,13 @@ is_agx3b(const struct spill_ctx *ctx)
 {
    return ctx->shader->key &&
           ctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
+}
+
+static bool
+is_agx3(const struct spill_ctx *ctx)
+{
+   return ctx->shader->key &&
+          agx_isa_is_agx3(ctx->shader->key->dev.encoding);
 }
 struct repeat_plan {
    /* Repeatable DAG in topological order (root last). Each node in tree[] is
@@ -2019,7 +2033,7 @@ candidate_eviction_tier(struct spill_ctx *ctx, unsigned node, dist_t dist,
       return 0;
    }
 
-   if (is_agx3b(ctx) && sb->in_loop) {
+   if (is_agx3(ctx) && sb->in_loop) {
       if (dist >= AGX_SPILL_LOOP_EXIT_PENALTY) {
          if (repeat_load == 1)
             return 4;
@@ -2094,7 +2108,7 @@ promote_far_clean_evictions(struct spill_ctx *ctx,
    const bool in_loop = spill_block(ctx, ctx->block)->in_loop;
    if (ctx->remat_only ||
        (in_loop &&
-        !(is_agx3b(ctx) && ctx->shader->stage == MESA_SHADER_FRAGMENT)))
+        !(is_agx3(ctx) && ctx->shader->stage == MESA_SHADER_FRAGMENT)))
       return;
 
    dist_t farthest_repeat = 0;
@@ -2160,7 +2174,7 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
        */
       const struct spill_block *sb = spill_block(ctx, ctx->block);
       if (!ctx->remat_only &&
-          (tier == 0 || (is_agx3b(ctx) && sb->in_loop && tier == 2)) &&
+          (tier == 0 || (is_agx3(ctx) && sb->in_loop && tier == 2)) &&
           BITSET_TEST(ctx->S, i) && raw_dist > 0 && raw_dist < DIST_INFINITY) {
          dist = MIN2(dist_sum(raw_dist, AGX_SPILL_CLEAN_EVICT_BIAS),
                      DIST_INFINITY - 1);
@@ -5481,59 +5495,257 @@ repeat_shared_ffmas(agx_context *ctx)
       agx_compute_liveness(ctx);
 }
 
-/* Loads of float3 coefficients at fixed offsets from a computed base can be
- * live at once before their first arithmetic use. Each vector reserves
- * eight halves until SPLIT, but its three scalar results need only six.
- * Transfer the lanes immediately without changing the order of the loads.
- * A four-word load with an unused channel also releases at least two
- * halves. Such loads can use a computed index instead of a computed base.
- * With a uniform base and constant offset the spiller can rematerialize
- * the entire load without any source registers. Leave those vectors intact.
+/* Return whether P is a value producer whose single-use killed SPLIT may be
+ * hoisted immediately after P without changing execution order or breaking
+ * whole-vector uniform-base load rematerialization.
+ */
+static bool
+can_hoist_split_producer(const agx_context *ctx, const agx_instr *P,
+                         const agx_instr *S)
+{
+   if (P->nr_dests != 1 || P->dest[0].type != AGX_INDEX_NORMAL ||
+       P->dest[0].memory || P->agx3_tex_coord_stage ||
+       P->agx3_tex_coord_component || P->agx3_tex_coord_start)
+      return false;
+
+   switch (P->op) {
+   case AGX_OPCODE_DEVICE_LOAD: {
+      /* With a uniform base and constant offset the spiller can rematerialize
+       * the entire load without any source registers. Leave those vectors
+       * intact. Also keep non-sparse indexed triples intact outside coalesced
+       * split trials so whole-vector indexed repeats stay grouped.
+       */
+      if (P->src[0].type == AGX_INDEX_UNIFORM &&
+          P->src[1].type == AGX_INDEX_IMMEDIATE)
+         return false;
+      if (P->src[1].type == AGX_INDEX_NORMAL && S->nr_dests == 3 &&
+          !agx_trial_coalesces_split(ctx, S)) {
+         bool sparse = false;
+         agx_foreach_dest(S, d)
+            sparse |= agx_is_null(S->dest[d]);
+         if (!sparse)
+            return false;
+      }
+      return true;
+   }
+   case AGX_OPCODE_LOCAL_LOAD:
+   case AGX_OPCODE_TEXTURE_SAMPLE:
+   case AGX_OPCODE_TEXTURE_LOAD:
+   case AGX_OPCODE_IMAGE_LOAD:
+   case AGX_OPCODE_LD_TILE:
+   case AGX_OPCODE_ITER:
+   case AGX_OPCODE_ITERPROJ:
+   case AGX_OPCODE_COLLECT:
+   case AGX_OPCODE_MOV:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Hoist single-use killed SPLIT instructions immediately after their producer.
+ *
+ * 1) Padded vectors (such as vec3 rounded from 6 to 8 halves) and sparse
+ *    vectors (with unused channels) release the wasted halves right after the
+ *    producer without reordering loads or texture fetches.
+ * 2) When actively spilling with coalesced killed-SPLIT accounting, hoisting
+ *    multi-channel vector splits breaks the vector into per-channel SSA values
+ *    immediately after the producer so Belady's spiller spills only cold
+ *    channels instead of the entire vector and never breaks split coalescing.
+ * 3) Uniform vector moves whose splits are hoisted immediately expose their
+ *    scalar components to zero-spill uniform rematerialization.
  */
 static void
-split_padded_load(agx_block *block, agx_instr *I)
+hoist_vector_splits(agx_context *ctx, unsigned k, bool remat_only)
 {
-   if (I->op != AGX_OPCODE_SPLIT || (I->nr_dests != 3 && I->nr_dests != 4) ||
-       I->src[0].type != AGX_INDEX_NORMAL || !I->src[0].kill ||
-       I->src[0].size != AGX_SIZE_32 || I->src[0].memory)
+   if (!ctx->alloc)
       return;
 
-   /* A local search suffices for load groups. Require a single use so
-    * the kill flags and the live sets at block boundaries stay valid.
-    */
-   if (I->nr_dests == 4) {
-      bool sparse = false;
-      agx_foreach_dest(I, d)
-         sparse |= agx_is_null(I->dest[d]);
-      if (!sparse)
-         return;
-   }
+   void *tmp = ralloc_context(NULL);
+   uint32_t *use_count = rzalloc_array(tmp, uint32_t, ctx->alloc);
+   agx_instr **single_split = rzalloc_array(tmp, agx_instr *, ctx->alloc);
+   agx_block **split_block = rzalloc_array(tmp, agx_block *, ctx->alloc);
+   uint8_t *widths = rzalloc_array(tmp, uint8_t, ctx->alloc);
 
-   unsigned budget = 96;
-   list_for_each_entry_from_rev(agx_instr, P, I->link.prev,
-                                &block->instructions, link) {
-      if (!budget--)
-         return;
-
-      if (P->op == AGX_OPCODE_DEVICE_LOAD &&
-          P->dest[0].type == AGX_INDEX_NORMAL &&
-          P->dest[0].value == I->src[0].value) {
-         const bool computed_base = P->src[0].type == AGX_INDEX_NORMAL &&
-                                    P->src[1].type == AGX_INDEX_IMMEDIATE;
-         const bool indexed_quad = I->nr_dests == 4 &&
-                                   P->src[1].type == AGX_INDEX_NORMAL;
-         if ((computed_base || indexed_quad) && P->link.next != &I->link) {
-            list_del(&I->link);
-            list_add(&I->link, &P->link);
+   agx_foreach_block(ctx, block) {
+      agx_foreach_instr_in_block(block, I) {
+         if (!(remat_only && (I->op == AGX_OPCODE_MOV_IMM ||
+                              agx_can_rematerialize_uniform(ctx, I)))) {
+            agx_foreach_ssa_dest(I, d) {
+               if (!I->dest[d].memory && I->dest[d].value < ctx->alloc)
+                  widths[I->dest[d].value] =
+                     util_next_power_of_two(agx_index_size_16(I->dest[d]));
+            }
          }
-         return;
-      }
 
-      agx_foreach_ssa_src(P, s) {
-         if (P->src[s].value == I->src[0].value)
-            return;
+         agx_foreach_ssa_src(I, s) {
+            if (!I->src[s].memory && I->src[s].value < ctx->alloc)
+               use_count[I->src[s].value]++;
+         }
+
+         if (I->op == AGX_OPCODE_SPLIT && I->nr_srcs == 1 &&
+             I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
+             I->src[0].kill && I->src[0].value < ctx->alloc) {
+            bool dests_ok = true;
+            agx_foreach_ssa_dest(I, d) {
+               if (I->dest[d].memory) {
+                  dests_ok = false;
+                  break;
+               }
+            }
+            if (dests_ok) {
+               single_split[I->src[0].value] = I;
+               split_block[I->src[0].value] = block;
+            }
+         }
       }
    }
+
+   bool moved_cross_block = false;
+
+   agx_foreach_block(ctx, block) {
+      /* Compute initial block demand and peak so non-coalesced remat_only
+       * hoists never raise peak demand above the target budget or original
+       * peak.
+       */
+      unsigned init_demand = 0;
+      U_SPARSE_BITSET_FOREACH_SET(&block->live_in, lv) {
+         if (lv < ctx->alloc)
+            init_demand += widths[lv];
+      }
+
+      unsigned orig_peak = init_demand;
+      if (remat_only) {
+         unsigned d = init_demand;
+         unsigned lk = 0;
+         agx_foreach_instr_in_block(block, I) {
+            if (I->op == AGX_OPCODE_PHI)
+               continue;
+            if (I->op == AGX_OPCODE_MOV_IMM ||
+                agx_can_rematerialize_uniform(ctx, I))
+               continue;
+            d -= lk;
+            lk = 0;
+            const bool split = agx_trial_coalesces_split(ctx, I);
+            agx_foreach_src(I, s) {
+               if (!I->src[s].kill || I->src[s].type != AGX_INDEX_NORMAL ||
+                   I->src[s].memory || I->src[s].value >= ctx->alloc)
+                  continue;
+               bool skip = false;
+               for (unsigned b = 0; b < s; ++b) {
+                  if (agx_is_equiv(I->src[b], I->src[s])) {
+                     skip = true;
+                     break;
+                  }
+               }
+               if (!skip) {
+                  if (split)
+                     d -= widths[I->src[s].value];
+                  else
+                     lk += widths[I->src[s].value];
+               }
+            }
+            agx_foreach_ssa_dest(I, dst) {
+               if (!I->dest[dst].memory && I->dest[dst].value < ctx->alloc)
+                  d += widths[I->dest[dst].value];
+            }
+            orig_peak = MAX2(orig_peak, d);
+         }
+      }
+
+      unsigned demand = init_demand;
+      unsigned late_kill = 0;
+      for (struct list_head *node = block->instructions.next;
+           node != &block->instructions; node = node->next) {
+         agx_instr *P = list_entry(node, agx_instr, link);
+
+         if (P->op != AGX_OPCODE_PHI &&
+             !(remat_only && (P->op == AGX_OPCODE_MOV_IMM ||
+                              agx_can_rematerialize_uniform(ctx, P)))) {
+            demand -= late_kill;
+            late_kill = 0;
+            const bool split = agx_trial_coalesces_split(ctx, P);
+            agx_foreach_src(P, s) {
+               if (!P->src[s].kill || P->src[s].type != AGX_INDEX_NORMAL ||
+                   P->src[s].memory || P->src[s].value >= ctx->alloc)
+                  continue;
+               bool skip = false;
+               for (unsigned b = 0; b < s; ++b) {
+                  if (agx_is_equiv(P->src[b], P->src[s])) {
+                     skip = true;
+                     break;
+                  }
+               }
+               if (!skip) {
+                  if (split)
+                     demand -= widths[P->src[s].value];
+                  else
+                     late_kill += widths[P->src[s].value];
+               }
+            }
+            agx_foreach_ssa_dest(P, dst) {
+               if (!P->dest[dst].memory && P->dest[dst].value < ctx->alloc)
+                  demand += widths[P->dest[dst].value];
+            }
+         }
+
+         if (P->nr_dests != 1 || P->dest[0].type != AGX_INDEX_NORMAL ||
+             P->dest[0].memory)
+            continue;
+
+         const unsigned v = P->dest[0].value;
+         if (v >= ctx->alloc || use_count[v] != 1)
+            continue;
+
+         agx_instr *S = single_split[v];
+         if (!S || P->link.next == &S->link ||
+             !can_hoist_split_producer(ctx, P, S))
+            continue;
+
+         const unsigned src_w =
+            util_next_power_of_two(agx_index_size_16(S->src[0]));
+         unsigned dst_w = 0;
+         agx_foreach_ssa_dest(S, d)
+            dst_w += util_next_power_of_two(agx_index_size_16(S->dest[d]));
+         if (dst_w > src_w)
+            continue;
+
+         const bool shrinks = dst_w < src_w;
+         const bool coalesces = agx_trial_coalesces_split(ctx, S);
+         const bool unif_vec =
+            is_uniform_mov(P) &&
+            (agx_channels(P->dest[0]) > 1 ||
+             (P->dest[0].size == AGX_SIZE_32 && S->nr_dests == 2 &&
+              agx_split_width(S) == AGX_SIZE_16));
+         const bool spill_decompose =
+            !remat_only && coalesces && agx_channels(S->src[0]) > 1;
+
+         if (!shrinks && !spill_decompose &&
+             !(unif_vec && coalesces))
+            continue;
+
+         if (!coalesces && remat_only) {
+            const unsigned demand_at_split = demand - late_kill + dst_w;
+            const unsigned cap =
+               orig_peak > k ? orig_peak - 1 : k;
+            if (demand_at_split > cap)
+               continue;
+         }
+
+         if (split_block[v] != block)
+            moved_cross_block = true;
+
+         list_del(&S->link);
+         list_add(&S->link, &P->link);
+         /* Next loop iteration visits S at P->link.next and updates running
+          * demand/late_kill accurately. */
+      }
+   }
+
+   ralloc_free(tmp);
+
+   if (moved_cross_block)
+      agx_compute_liveness(ctx);
 }
 
 /* A repeated split recreates just the requested component. When two
@@ -5640,12 +5852,8 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    if (!remat_only && !ctx->is_preamble && ctx->any_cf && opt_spill_stage)
       repeat_shared_ffmas(ctx);
 
-   if (!ctx->is_preamble && opt_spill_stage) {
-      agx_foreach_block(ctx, block) {
-         agx_foreach_instr_in_block_safe(block, I)
-            split_padded_load(block, I);
-      }
-   }
+   if (!ctx->is_preamble && opt_spill_stage)
+      hoist_vector_splits(ctx, k, remat_only);
 
    void *memctx = ralloc_context(NULL);
 
@@ -5655,7 +5863,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    agx_instr **remat = rzalloc_array(memctx, agx_instr *, ctx->alloc);
    agx_instr **uniform_vec = rzalloc_array(memctx, agx_instr *, ctx->alloc);
    struct hash_table *origins = NULL;
-   bool join_halves = ctx->stage == MESA_SHADER_COMPUTE && ctx->key &&
+   bool join_halves = spill_stage && ctx->key &&
                       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
                        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C);
    agx_instr **repeat = rzalloc_array(memctx, agx_instr *, ctx->alloc);
@@ -5703,7 +5911,8 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          remat[I->dest[0].value] = remat[I->src[0].value];
       }
 
-      if (is_uniform_mov(I) && agx_channels(I->dest[0]) > 1)
+      if (is_uniform_mov(I) &&
+          (agx_channels(I->dest[0]) > 1 || I->dest[0].size == AGX_SIZE_32))
          uniform_vec[I->dest[0].value] = I;
       else if (I->op == AGX_OPCODE_SPLIT &&
                I->src[0].type == AGX_INDEX_NORMAL && !I->src[0].memory &&
