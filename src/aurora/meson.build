@@ -319,6 +319,24 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # AGX3B 2-MRT compressed block-store FS2CS (dual-compressed, mixed, and refusals).
+  foreach chip : ['g15g', 'g16g', 'g17p', 'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-fs2cs-2mrt-blockstore',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_fs2cs_2mrt_blockstore_device_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'HK_FS2CS_STATS=true',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # A render pass object that only reads an input attachment waits for the render
   # that drew it.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',

@@ -1564,6 +1564,20 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_fs2cs_dispatch_m5', '-Wl,--wrap=hk_fs2cs_dispatch_g17p',
       '-Wl,--wrap=hk_fs2cs_dispatch_agx2', '-Wl,--wrap=hk_fs2cs_replay_draw'])
+  hk_fs2cs_2mrt_blockstore_device_test = executable(
+    'hk_fs2cs_2mrt_blockstore_device_test',
+    [files('tests/test-hk-fs2cs-2mrt-blockstore-device.c'), libagx[1],
+      libagx_shaders[0]],
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm,
+      include_directories('.', '../lib', '../libagx')],
+    dependencies : [dep_libdrm, idep_mesautil, idep_nir_headers,
+      idep_vulkan_runtime_headers, idep_vulkan_util_headers,
+      idep_vulkan_wsi_headers, idep_agx_pack],
+    link_whole : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_fs2cs_dispatch_m5', '-Wl,--wrap=hk_fs2cs_dispatch_g17p',
+      '-Wl,--wrap=hk_fs2cs_dispatch_agx2', '-Wl,--wrap=hk_fs2cs_replay_draw'])
   # Links the driver whole for the same reason as hk_gen1_mesh_query_draw_test.
   hk_input_attachment_wait_device_test = executable(
     'hk_input_attachment_wait_device_test',

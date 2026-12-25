@@ -1031,6 +1031,74 @@ hk_fs2cs_render_ds_untouched(const struct hk_rendering_state *render,
    return hk_fs2cs_ds_state_untouched(has_z, has_s, dyn);
 }
 
+static bool
+fs2cs_views_may_alias(const struct hk_image_view *va,
+                      const struct hk_image_view *vb)
+{
+   if (va->vk.image == vb->vk.image) {
+      return va->vk.base_mip_level != vb->vk.base_mip_level ||
+             va->vk.base_array_layer == vb->vk.base_array_layer;
+   }
+   const struct hk_image *a = container_of(va->vk.image, struct hk_image, vk);
+   const struct hk_image *b = container_of(vb->vk.image, struct hk_image, vk);
+   uint64_t a_lo, a_hi, b_lo, b_hi;
+   hk_image_va_range(a, &a_lo, &a_hi);
+   hk_image_va_range(b, &b_lo, &b_hi);
+   if (a_lo >= a_hi || b_lo >= b_hi)
+      return true;
+   return a_lo < b_hi && b_lo < a_hi;
+}
+
+static inline uint64_t
+fs2cs_block_reject_sig(uint64_t vs_id, unsigned rt_count,
+                       const enum hk_fs2cs_block_fmt fmts[HK_FS2CS_MAX_RTS],
+                       uint8_t dst_mask, uint8_t blend_mask, bool multi_tri)
+{
+   return (UINT64_C(1) << 63) |
+          ((uint64_t)(multi_tri ? 1u : 0u) << 62) |
+          ((uint64_t)(rt_count & 3u) << 60) |
+          ((uint64_t)(dst_mask & 3u) << 58) |
+          ((uint64_t)(blend_mask & 3u) << 56) |
+          ((uint64_t)(fmts[0] & 0xffu) << 48) |
+          ((uint64_t)((rt_count > 1 ? fmts[1] : HK_FS2CS_BLOCK_NONE) & 0xffu)
+           << 40) |
+          (vs_id & 0xffffffffu);
+}
+
+static inline bool
+fs2cs_block_reject_hit(struct hk_shader *fs, uint64_t sig)
+{
+   return p_atomic_read(&fs->fs2cs_block_reject_sig[0]) == sig ||
+          p_atomic_read(&fs->fs2cs_block_reject_sig[1]) == sig;
+}
+
+static inline void
+fs2cs_block_reject_note(struct hk_shader *fs, uint64_t sig)
+{
+   const uint64_t s0 = p_atomic_read(&fs->fs2cs_block_reject_sig[0]);
+   if (s0 == sig)
+      return;
+   if (s0 == 0 && p_atomic_cmpxchg(&fs->fs2cs_block_reject_sig[0], 0, sig) == 0)
+      return;
+   if (p_atomic_read(&fs->fs2cs_block_reject_sig[1]) == sig)
+      return;
+   p_atomic_cmpxchg(&fs->fs2cs_block_reject_sig[1], 0, sig);
+}
+
+static bool
+fs2cs_block_fmts_fit(unsigned rt_count,
+                     const enum hk_fs2cs_block_fmt fmts[HK_FS2CS_MAX_RTS])
+{
+   if (rt_count < 1 || rt_count > HK_FS2CS_BLOCK_STORE_MAX_RTS)
+      return false;
+   struct hk_fs2cs_key tmp = {
+      .rt_count = (uint8_t)rt_count,
+      .block_fmt = (uint8_t)fmts[0],
+      .block_fmt1 = (uint8_t)(rt_count > 1 ? fmts[1] : HK_FS2CS_BLOCK_NONE),
+   };
+   return hk_fs2cs_block_layout(&tmp, NULL, NULL);
+}
+
 bool
 hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
                         uint32_t instance_count, uint32_t first,
@@ -1119,10 +1187,16 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    const bool supports_compressed_pbe =
       hk_chip_supports_compressed_storage_pbe(dev->dev.chip);
    bool any_load_clear = false;
-   bool any_block_store = false;
    bool any_agx2_compressed = false;
    bool rt_agx2_compressed[HK_FS2CS_MAX_RTS] = {false};
+   bool any_compressed = false;
+   bool rt_compressed[HK_FS2CS_MAX_RTS] = {false};
+   enum hk_fs2cs_block_fmt rt_block_fmts[HK_FS2CS_MAX_RTS] = {
+      HK_FS2CS_BLOCK_NONE,
+   };
    uint32_t rt_w = UINT32_MAX, rt_h = UINT32_MAX;
+   uint32_t rt_ws[HK_FS2CS_MAX_RTS] = {0};
+   uint32_t rt_hs[HK_FS2CS_MAX_RTS] = {0};
    enum pipe_format rt_fmts[HK_FS2CS_MAX_RTS] = {PIPE_FORMAT_NONE};
    for (unsigned i = 0; i < render->color_att_count; ++i) {
       if (!(dyn->cb.color_write_enables & BITFIELD_BIT(i))) {
@@ -1151,6 +1225,8 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
          any_load_clear = true;
 
       const struct hk_image_view *iview = att->iview;
+      const struct hk_image *image =
+         container_of(iview->vk.image, struct hk_image, vk);
       for (unsigned j = 0; j < i; ++j) {
          const struct hk_image_view *prev = render->color_att[j].iview;
          if (iview->vk.image == prev->vk.image &&
@@ -1160,8 +1236,6 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
             return false;
          }
       }
-      const struct hk_image *image =
-         container_of(iview->vk.image, struct hk_image, vk);
       if (image->vk.image_type != VK_IMAGE_TYPE_2D || image->vk.samples != 1 ||
           image->plane_count != 1 || iview->plane_count != 1 ||
           (image->vk.create_flags &
@@ -1171,8 +1245,10 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
          return false;
       }
 
-      rt_w = MIN2(rt_w, u_minify(image->vk.extent.width, iview->vk.base_mip_level));
-      rt_h = MIN2(rt_h, u_minify(image->vk.extent.height, iview->vk.base_mip_level));
+      rt_ws[i] = u_minify(image->vk.extent.width, iview->vk.base_mip_level);
+      rt_hs[i] = u_minify(image->vk.extent.height, iview->vk.base_mip_level);
+      rt_w = MIN2(rt_w, rt_ws[i]);
+      rt_h = MIN2(rt_h, rt_hs[i]);
 
       const enum pipe_format rt_fmt = vk_format_to_pipe_format(iview->vk.format);
       if (rt_fmt == PIPE_FORMAT_NONE) {
@@ -1182,15 +1258,20 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       const struct ail_layout *layout = &image->planes[0].layout;
       if (agx_chip_native_agx3(dev->dev.chip)) {
          if (layout->compressed && !att->g17p_uncompressed_eot) {
-            if (render->color_att_count != 1 ||
+            const enum hk_fs2cs_block_fmt bfmt =
+               hk_fs2cs_block_fmt_for_pipe(rt_fmt);
+            if (render->color_att_count >
+                   hk_fs2cs_block_store_max_rts(dev->dev.chip) ||
                 !iview->planes[0].eot_pbe_valid ||
                 layout->tiling != AIL_TILING_GPU ||
                 layout->policy == AIL_LAYOUT_POLICY_M5 ||
-                hk_fs2cs_block_fmt_for_pipe(rt_fmt) == HK_FS2CS_BLOCK_NONE) {
+                bfmt == HK_FS2CS_BLOCK_NONE) {
                fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
                return false;
             }
-            any_block_store = true;
+            rt_compressed[i] = true;
+            rt_block_fmts[i] = bfmt;
+            any_compressed = true;
          }
       } else if (!supports_compressed_pbe &&
                  ail_is_level_logically_compressed(layout,
@@ -1206,9 +1287,10 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    }
 
    /* Draw shape: up to HK_FS2CS_MAX_TRIS total triangles across instances. */
+   uint8_t topo = 0;
    uint32_t num_tris = 0;
    if (!fs2cs_draw_shape_ok(dyn->ia.primitive_topology, count, instance_count,
-                            NULL, NULL, &num_tris) ||
+                            &topo, NULL, &num_tris) ||
        (indexed && dyn->ia.primitive_restart_enable)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
       return false;
@@ -1219,16 +1301,16 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_SHADERS);
       return false;
    }
-   if (any_block_store && !hk_fs2cs_block_store_fs_ok(fs->b.info.nr_gprs)) {
-      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
-      return false;
-   }
 
    /* Evaluate per-RT blend and write-mask state against the bound FS outputs.
     * Attachments whose mapped output location is not written by the FS must
     * stay untouched (or take LOAD_OP_CLEAR only), so treat them as write_mask 0
     * with no blending or dst RMW. */
    bool any_blend_or_mask = false;
+   bool any_block_store = false;
+   bool rt_block_store[HK_FS2CS_MAX_RTS] = {false};
+   uint8_t rt_dst_mask = 0;
+   uint8_t rt_blend_mask = 0;
    for (unsigned i = 0; i < render->color_att_count; ++i) {
       const bool rt_written =
          hk_fs2cs_rt_written(&fs->info.fs.epilog_key, dyn->cal.color_map[i]);
@@ -1240,8 +1322,48 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       const uint8_t req_mask = format_channel_mask(rt_fmts[i]);
       const uint8_t eff_mask = rt_written ? (cb->write_mask & req_mask) : 0;
       const bool partial_mask = eff_mask != req_mask;
-      if (eff_mask != 0 && (cb->blend_enable || partial_mask))
+      const bool rt_blend = rt_written && cb->blend_enable && eff_mask != 0;
+      if (rt_blend)
+         rt_blend_mask |= BITFIELD_BIT(i);
+      if (eff_mask != 0 && (rt_blend || partial_mask)) {
          any_blend_or_mask = true;
+         rt_dst_mask |= BITFIELD_BIT(i);
+      }
+
+      if (rt_compressed[i]) {
+         if (render->color_att_count == 2 && eff_mask == 0 &&
+             render->color_att[i].load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
+            rt_block_fmts[i] = HK_FS2CS_BLOCK_NONE;
+         } else {
+            rt_block_store[i] = true;
+            any_block_store = true;
+         }
+      }
+   }
+   if (any_compressed && render->color_att_count == 2 &&
+       fs2cs_views_may_alias(render->color_att[0].iview,
+                             render->color_att[1].iview)) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
+      return false;
+   }
+   if (any_block_store) {
+      if (render->color_att_count == 2 &&
+          (rt_ws[0] != rt_ws[1] || rt_hs[0] != rt_hs[1])) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
+         return false;
+      }
+      if (!fs2cs_block_fmts_fit(render->color_att_count, rt_block_fmts)) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
+         return false;
+      }
+      const bool fs_ok =
+         render->color_att_count == 1
+            ? hk_fs2cs_block_store_fs_ok(fs->b.info.nr_gprs)
+            : hk_fs2cs_block_store_2mrt_fs_ok(fs->b.info.nr_gprs);
+      if (!fs_ok) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
+         return false;
+      }
    }
    /* Early pixel-budget check before copying saved_dyn so oversized passes
     * fall straight through to the normal VDM path without mid-pass flush cost.
@@ -1265,26 +1387,43 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    }
 
    /* Keep 1-draw non-blended 4-vert strip/fan and 3-vert indexed AGX3B
-    * compressed block-store RMW passes on HW 3D so single-RT passes stay
-    * bit-exact with compressed multi-RT siblings (issue #3426). Blended /
-    * partial-mask RMW, >2-tri draws, instanced draws, and multi-draw passes
-    * execute through the ordered multi-triangle loop. */
+    * compressed block-store RMW passes on HW 3D so passes stay bit-exact
+    * with compressed siblings (issue #3426). Blended / partial-mask RMW,
+    * >2-tri draws, instanced draws, and multi-draw passes execute through
+    * the ordered multi-triangle loop. */
    if (any_block_store) {
       const bool ra_aligned = hk_g17p_block_upload_region_aligned(
          rt_w, rt_h, ra_x0, ra_y0, (uint32_t)(ra_x1 - ra_x0),
          (uint32_t)(ra_y1 - ra_y0));
-      const bool att_load =
-         draw_idx > 0 ||
-         render->color_att[0].load_op == VK_ATTACHMENT_LOAD_OP_LOAD;
-      if (draw_idx == 0 && (att_load || !ra_aligned) && !any_blend_or_mask &&
+      bool any_block_load = false;
+      for (unsigned i = 0; i < render->color_att_count; ++i) {
+         if (!rt_block_store[i])
+            continue;
+         const bool att_load =
+            draw_idx > 0 ||
+            render->color_att[i].load_op == VK_ATTACHMENT_LOAD_OP_LOAD;
+         if (att_load || !ra_aligned) {
+            any_block_load = true;
+            rt_dst_mask |= BITFIELD_BIT(i);
+         }
+      }
+      if (draw_idx == 0 && any_block_load && !any_blend_or_mask &&
           instance_count == 1 &&
           ((num_tris == 2 && !indexed && count == 4) ||
            (indexed && count == 3))) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
          return false;
       }
+      const bool multi_tri = fs2cs_needs_multi_tri(
+         topo, count, instance_count, num_tris, indexed, rt_dst_mask != 0);
+      if (fs2cs_block_reject_hit(
+             fs, fs2cs_block_reject_sig(vs->fs2cs_id, render->color_att_count,
+                                        rt_block_fmts, rt_dst_mask,
+                                        rt_blend_mask, multi_tri))) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
+         return false;
+      }
    }
-
    int32_t disp_x0, disp_y0, disp_x1, disp_y1;
    if (any_load_clear) {
       disp_x0 = ra_x0;
@@ -2211,12 +2350,20 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
    const bool supports_compressed_pbe =
       hk_chip_supports_compressed_storage_pbe(dev->dev.chip);
    uint32_t mip_w = UINT32_MAX, mip_h = UINT32_MAX;
+   uint32_t rt_ws[HK_FS2CS_MAX_RTS] = {0};
+   uint32_t rt_hs[HK_FS2CS_MAX_RTS] = {0};
    uint32_t load_clear_mask = 0;
    bool any_dst_read = false;
    bool any_blend_or_mask = false;
    bool any_agx2_compressed = false;
+   bool any_agx3_compressed = false;
    bool rt_needs_dst[HK_FS2CS_MAX_RTS] = {false};
    bool rt_agx2_compressed[HK_FS2CS_MAX_RTS] = {false};
+   bool rt_block_store[HK_FS2CS_MAX_RTS] = {false};
+   bool rt_compressed_noop[HK_FS2CS_MAX_RTS] = {false};
+   enum hk_fs2cs_block_fmt rt_block_fmts[HK_FS2CS_MAX_RTS] = {
+      HK_FS2CS_BLOCK_NONE,
+   };
    enum pipe_format rt_fmts[HK_FS2CS_MAX_RTS] = {PIPE_FORMAT_NONE};
    bool use_block_store = false;
 
@@ -2238,45 +2385,15 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
          goto out;
       }
-      const struct ail_layout *layout = &image->planes[0].layout;
-      if (agx_chip_native_agx3(dev->dev.chip)) {
-         if (layout->compressed && !att->g17p_uncompressed_eot) {
-            if (rt_count != 1 || !iview->planes[0].eot_pbe_valid ||
-                layout->tiling != AIL_TILING_GPU ||
-                layout->policy == AIL_LAYOUT_POLICY_M5) {
-               fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
-               goto out;
-            }
-            const enum hk_fs2cs_block_fmt bfmt =
-               hk_fs2cs_block_fmt_for_pipe(rt_fmt);
-            if (bfmt == HK_FS2CS_BLOCK_NONE) {
-               fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
-               goto out;
-            }
-            if (!hk_fs2cs_block_store_fs_ok(p->fs->b.info.nr_gprs)) {
-               fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
-               goto out;
-            }
-            use_block_store = true;
-            key.block_fmt = (uint8_t)bfmt;
-            key.no_compute_cprog = agx_chip_native_g15(dev->dev.chip) ? 1 : 0;
-         }
-      } else if (!supports_compressed_pbe &&
-                 ail_is_level_logically_compressed(layout,
-                                                   iview->vk.base_mip_level)) {
-         if (draw_idx > 0 || !fs2cs_agx2_compressed_rt_ok(att, image, layout)) {
-            fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
-            goto out;
-         }
-         rt_agx2_compressed[i] = true;
-         any_agx2_compressed = true;
-      }
+
       rt_fmts[i] = rt_fmt;
       const uint8_t req_mask = format_channel_mask(rt_fmt);
       const struct vk_color_blend_attachment_state cb = dyn->cb.attachments[i];
 
-      mip_w = MIN2(mip_w, u_minify(image->vk.extent.width, iview->vk.base_mip_level));
-      mip_h = MIN2(mip_h, u_minify(image->vk.extent.height, iview->vk.base_mip_level));
+      rt_ws[i] = u_minify(image->vk.extent.width, iview->vk.base_mip_level);
+      rt_hs[i] = u_minify(image->vk.extent.height, iview->vk.base_mip_level);
+      mip_w = MIN2(mip_w, rt_ws[i]);
+      mip_h = MIN2(mip_h, rt_hs[i]);
       if (draw_idx == 0 && att->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR)
          load_clear_mask |= BITFIELD_BIT(i);
 
@@ -2289,6 +2406,43 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       if (rt_needs_dst[i]) {
          any_dst_read = true;
          any_blend_or_mask = true;
+      }
+
+      const struct ail_layout *layout = &image->planes[0].layout;
+      if (agx_chip_native_agx3(dev->dev.chip)) {
+         if (layout->compressed && !att->g17p_uncompressed_eot) {
+            if (rt_count > hk_fs2cs_block_store_max_rts(dev->dev.chip) ||
+                !iview->planes[0].eot_pbe_valid ||
+                layout->tiling != AIL_TILING_GPU ||
+                layout->policy == AIL_LAYOUT_POLICY_M5) {
+               fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
+               goto out;
+            }
+            const enum hk_fs2cs_block_fmt bfmt =
+               hk_fs2cs_block_fmt_for_pipe(rt_fmt);
+            if (bfmt == HK_FS2CS_BLOCK_NONE) {
+               fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
+               goto out;
+            }
+            any_agx3_compressed = true;
+            if (rt_count == 2 && eff_mask == 0 &&
+                att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD) {
+               rt_compressed_noop[i] = true;
+            } else {
+               rt_block_store[i] = true;
+               rt_block_fmts[i] = bfmt;
+               use_block_store = true;
+            }
+         }
+      } else if (!supports_compressed_pbe &&
+                 ail_is_level_logically_compressed(layout,
+                                                   iview->vk.base_mip_level)) {
+         if (draw_idx > 0 || !fs2cs_agx2_compressed_rt_ok(att, image, layout)) {
+            fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
+            goto out;
+         }
+         rt_agx2_compressed[i] = true;
+         any_agx2_compressed = true;
       }
 
       key.rts[i] = (struct hk_fs2cs_rt_key){
@@ -2308,7 +2462,34 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
          .dst_alpha = rt_blend ? (uint8_t)cb.dst_alpha_blend_factor : 0,
       };
    }
-
+   if (any_agx3_compressed && rt_count == 2) {
+      if (fs2cs_views_may_alias(render->color_att[0].iview,
+                                render->color_att[1].iview)) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
+         goto out;
+      }
+   }
+   if (use_block_store) {
+      if (rt_count == 2 && (rt_ws[0] != rt_ws[1] || rt_hs[0] != rt_hs[1])) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_ATTACHMENT);
+         goto out;
+      }
+      key.block_fmt = (uint8_t)rt_block_fmts[0];
+      key.block_fmt1 =
+         (uint8_t)(rt_count > 1 ? rt_block_fmts[1] : HK_FS2CS_BLOCK_NONE);
+      key.no_compute_cprog = agx_chip_native_g15(dev->dev.chip) ? 1 : 0;
+      if (!hk_fs2cs_block_layout(&key, NULL, NULL)) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
+         goto out;
+      }
+      const bool fs_ok =
+         rt_count == 1 ? hk_fs2cs_block_store_fs_ok(p->fs->b.info.nr_gprs)
+                       : hk_fs2cs_block_store_2mrt_fs_ok(p->fs->b.info.nr_gprs);
+      if (!fs_ok) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
+         goto out;
+      }
+   }
    /* Compute render area, scissor, viewport, and dispatch grid BEFORE packing
     * descriptors or compiling so oversized passes skip all work and AGX3B
     * compressed block-store knows whether 32x32 tiles straddle renderArea. */
@@ -2388,18 +2569,27 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       const bool ra_aligned = hk_g17p_block_upload_region_aligned(
          mip_w, mip_h, ra_x0, ra_y0, (uint32_t)(ra_x1 - ra_x0),
          (uint32_t)(ra_y1 - ra_y0));
-      const bool att_load =
-         draw_idx > 0 ||
-         render->color_att[0].load_op == VK_ATTACHMENT_LOAD_OP_LOAD;
-      if (att_load || !ra_aligned) {
-         if (draw_idx == 0 && !any_blend_or_mask && instance_count == 1 &&
-             ((num_tris == 2 && !indexed && count == 4) ||
-              (indexed && count == 3))) {
-            fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
-            goto out;
+      bool any_block_load = false;
+      for (unsigned i = 0; i < rt_count; ++i) {
+         if (!rt_block_store[i])
+            continue;
+         const bool att_load =
+            draw_idx > 0 ||
+            render->color_att[i].load_op == VK_ATTACHMENT_LOAD_OP_LOAD;
+         if (att_load || !ra_aligned) {
+            any_block_load = true;
+            rt_needs_dst[i] = true;
+            any_dst_read = true;
+            if (rt_count > 1)
+               key.rts[i].block_dst_read = 1;
          }
-         rt_needs_dst[0] = true;
-         any_dst_read = true;
+      }
+      if (draw_idx == 0 && any_block_load && !any_blend_or_mask &&
+          instance_count == 1 &&
+          ((num_tris == 2 && !indexed && count == 4) ||
+           (indexed && count == 3))) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
+         goto out;
       }
    }
 
@@ -2424,7 +2614,7 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
     * indexed sampler/read lowering). */
    struct hk_fs2cs_desc_table descs = {0};
    for (unsigned i = 0; i < rt_count; ++i) {
-      if (use_block_store) {
+      if (rt_block_store[i] || rt_compressed_noop[i]) {
          descs.pbe[i] = render->color_att[i].iview->planes[0].eot;
       } else {
          const bool force_uncomp =
@@ -2457,13 +2647,29 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
    bool uses_txd = false;
    struct hk_shader *fs2cs_cs =
       hk_fs2cs_get_or_compile(dev, p->vs, p->fs, &key, &uses_txd);
+   const bool block_cs_failed =
+      fs2cs_cs && fs2cs_cs->only_linked && fs2cs_cs->data_size == 0 &&
+      use_block_store &&
+      !hk_fs2cs_block_store_cs_ok(fs2cs_cs->b.info.nr_gprs,
+                                  fs2cs_cs->b.info.scratch_size,
+                                  fs2cs_cs->b.info.stats.spills,
+                                  fs2cs_cs->b.info.stats.fills);
    if (!fs2cs_cs || !fs2cs_cs->only_linked || fs2cs_cs->data_size != 0 ||
        (!agx2 && any_dst_read && !fs2cs_cs->info.agx3_indexed_sampler_valid) ||
-       (use_block_store &&
-        !hk_fs2cs_block_store_cs_ok(fs2cs_cs->b.info.nr_gprs,
-                                    fs2cs_cs->b.info.scratch_size,
-                                    fs2cs_cs->b.info.stats.spills,
-                                    fs2cs_cs->b.info.stats.fills))) {
+       block_cs_failed) {
+      if (block_cs_failed) {
+         uint8_t dst_mask = 0, blend_mask = 0;
+         for (unsigned i = 0; i < rt_count; ++i) {
+            if (rt_needs_dst[i])
+               dst_mask |= BITFIELD_BIT(i);
+            if (key.rts[i].blend_enable)
+               blend_mask |= BITFIELD_BIT(i);
+         }
+         fs2cs_block_reject_note(
+            p->fs, fs2cs_block_reject_sig(p->vs->fs2cs_id, rt_count,
+                                          rt_block_fmts, dst_mask, blend_mask,
+                                          multi_tri));
+      }
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
       goto out;
    }

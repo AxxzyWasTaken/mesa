@@ -3662,7 +3662,7 @@ build_plain_fullscreen_vs(void)
 }
 
 static nir_shader *
-build_fs2cs_sampled_and_tbuf_fs(void)
+build_fs2cs_sampled_and_tbuf_fs(bool two_rt)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "fs2cs late lazy fs");
@@ -3690,6 +3690,13 @@ build_fs2cs_sampled_and_tbuf_fs(void)
    nir_variable *out =
       nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "col");
    out->data.location = FRAG_RESULT_DATA0;
+
+   nir_variable *out1 = NULL;
+   if (two_rt) {
+      out1 = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(),
+                                 "col1");
+      out1->data.location = FRAG_RESULT_DATA1;
+   }
 
    nir_def *uv = nir_load_var(&b, uv_in);
    nir_deref_instr *tex_deref = nir_build_deref_var(&b, tex);
@@ -3719,6 +3726,8 @@ build_fs2cs_sampled_and_tbuf_fs(void)
 
    nir_def *sum = nir_fadd(&b, &smp->def, nir_u2f32(&b, &txf->def));
    nir_store_var(&b, out, sum, 0xf);
+   if (out1)
+      nir_store_var(&b, out1, nir_fmul_imm(&b, sum, 0.5f), 0xf);
    nir_shader_gather_info(b.shader, b.impl);
    return b.shader;
 }
@@ -3765,9 +3774,11 @@ create_late_sampler_and_tbuf_layout(struct hk_physical_device *pdev)
 }
 
 static void
-test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
-                                              enum hk_fs2cs_block_fmt block_fmt)
+test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(
+   enum agx_chip chip, enum hk_fs2cs_block_fmt block_fmt,
+   enum hk_fs2cs_block_fmt block_fmt1)
 {
+   const bool two_rt = block_fmt1 != HK_FS2CS_BLOCK_NONE;
    struct patch_fixture *f = calloc(1, sizeof(*f));
    CHECK(f);
    fixture_init(f, chip);
@@ -3790,7 +3801,7 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
                     layouts);
    struct hk_api_shader *fs_api =
       compile_stage(&f->dev, MESA_SHADER_FRAGMENT,
-                    build_fs2cs_sampled_and_tbuf_fs(), 1, layouts);
+                    build_fs2cs_sampled_and_tbuf_fs(two_rt), 1, layouts);
    CHECK(!vs_api->late_desc_lazy_twin && vs_api->lazy_twin_ref == NULL);
    CHECK(fs_api->late_desc_lazy_twin && fs_api->lazy_twin_ref != NULL);
    CHECK(fs_api->border_source != NULL);
@@ -3814,22 +3825,38 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
    key.fs_id = fs_s->fs2cs_id;
    key.num_verts = 3;
    key.topology = HK_FS2CS_TOPO_TRI_LIST;
-   key.rt_count = 1;
+   key.rt_count = two_rt ? 2 : 1;
    key.pbe_set = 1;
    key.block_fmt = (uint8_t)block_fmt;
+   key.block_fmt1 = (uint8_t)block_fmt1;
    key.rts[0].base_type = HK_FS2CS_RT_FLOAT;
    key.rts[0].clamp_mode =
-      block_fmt == HK_FS2CS_BLOCK_F16_4 ? HK_FS2CS_CLAMP_NONE
-                                        : HK_FS2CS_CLAMP_UNORM;
+      (block_fmt == HK_FS2CS_BLOCK_F16_4 ||
+       block_fmt == HK_FS2CS_BLOCK_RG11B10F)
+         ? HK_FS2CS_CLAMP_NONE
+         : HK_FS2CS_CLAMP_UNORM;
    key.rts[0].write_mask = 0xf;
    key.rts[0].fs_loc = 0;
+   if (two_rt) {
+      key.rts[1].base_type = HK_FS2CS_RT_FLOAT;
+      key.rts[1].clamp_mode =
+         (block_fmt1 == HK_FS2CS_BLOCK_F16_4 ||
+          block_fmt1 == HK_FS2CS_BLOCK_F16_1 ||
+          block_fmt1 == HK_FS2CS_BLOCK_RG11B10F)
+            ? HK_FS2CS_CLAMP_NONE
+            : HK_FS2CS_CLAMP_UNORM;
+      key.rts[1].write_mask = 0xf;
+      key.rts[1].fs_loc = 1;
+   }
 
    struct hk_shader *fs2cs_cs =
       hk_fs2cs_get_or_compile(&f->dev, vs_s, fs_s, &key, NULL);
    CHECK(fs2cs_cs != NULL && fs2cs_cs->only_linked != NULL);
-   if (block_fmt != HK_FS2CS_BLOCK_NONE)
-      CHECK(fs2cs_cs->b.info.imageblock_stride ==
-            hk_fs2cs_block_fmt_stride_B(block_fmt));
+   if (hk_fs2cs_key_uses_block_store(&key)) {
+      uint8_t expected_stride = 0;
+      CHECK(hk_fs2cs_block_layout(&key, NULL, &expected_stride));
+      CHECK(fs2cs_cs->b.info.imageblock_stride == expected_stride);
+   }
 
    struct agx_ptr root_alloc =
       hk_pool_alloc(&f->cmd, sizeof(struct hk_root_descriptor_table), 64);
@@ -3968,6 +3995,14 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
    hk_fs2cs_cache_finish(&f->dev);
    fixture_finish(f);
    free(f);
+}
+
+static void
+test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
+                                              enum hk_fs2cs_block_fmt block_fmt)
+{
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(chip, block_fmt,
+                                                    HK_FS2CS_BLOCK_NONE);
 }
 
 /* On G18G, agx_chip_direct_compute_uniform_dma() is true, so FS2CS must skip
@@ -6353,6 +6388,10 @@ main(int argc, char **argv)
                                                  HK_FS2CS_BLOCK_U8NORM_4);
    test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17P,
                                                  HK_FS2CS_BLOCK_F16_4);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(
+      AGX_CHIP_G17P, HK_FS2CS_BLOCK_F16_4, HK_FS2CS_BLOCK_F16_1);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(
+      AGX_CHIP_G17P, HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_BLOCK_RG11B10F);
    test_g18g_fs2cs_uniform_dma_no_duplicate();
    test_g18g_fs2cs_barrier_elision();
    test_g18g_preamble_hoist_dispatch();

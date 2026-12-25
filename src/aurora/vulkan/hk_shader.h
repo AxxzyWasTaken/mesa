@@ -676,6 +676,10 @@ struct hk_shader {
    void *fs2cs_nir;
    size_t fs2cs_nir_size;
    uint64_t fs2cs_id;
+   /* Lock-free cache of block-store pass signatures whose compiled CS failed
+    * hk_fs2cs_block_store_cs_ok(), so try_defer_draw() refuses repeat passes
+    * before snapshotting state or replaying to VDM. */
+   uint64_t fs2cs_block_reject_sig[2];
 };
 
 /* Hash the CPU copy before upload can replace it with a BO mapping. Keep
