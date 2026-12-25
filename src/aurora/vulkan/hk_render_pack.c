@@ -503,7 +503,12 @@ render_pack_streams_match(const struct hk_cs *a, const struct hk_cs *b,
                                      &b->fragment_attachments)) {
       return "attachment set";
    }
-   if (eot_changes) {
+   /* When eot_changes is set or either stream carries alternate value-start
+    * background programs (which may raise tile_resources.primary_bytes /
+    * secondary_bytes on M5), hk_render_pack_add_ex() takes the maximum of
+    * primary_bytes and secondary_bytes across members; require only the fixed
+    * tilebuffer layout dimensions to match. */
+   if (eot_changes || a->cclear != NULL || b->cclear != NULL) {
       if (a->tile_resources.stage != b->tile_resources.stage ||
           a->tile_resources.imageblock_bytes !=
              b->tile_resources.imageblock_bytes ||
@@ -2336,7 +2341,13 @@ hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    cs->anatomy_nomerge = cs->anatomy_zwrite = cs->anatomy_late_z = 0;
 
    /* One tile pass of several API instances, as an in-buffer continuation
-    * makes it (hk_m5_pass_merge_begin()): no whole-pass render flags. */
+    * makes it (hk_m5_pass_merge_begin()): no whole-pass render flags. If the
+    * first member was already an in-buffer continued pass, do not let
+    * render_pack_members > 0 re-enable zclear on the packed stream. */
+   if (first->m5_continued_pass) {
+      cs->zclear.depth.use = HK_ZCLEAR_USE_NONE;
+      cs->zclear.stencil.use = HK_ZCLEAR_USE_NONE;
+   }
    cs->m5_continued_pass = true;
 
    hk_sync_reset(packet);
@@ -3963,8 +3974,8 @@ vdm_stream_base_eligible(const struct hk_cmd_buffer *cmd,
       return false;
    if (cs->calls_stream || cs->gen1_native_rq || cs->gen1_native_fragment_rq ||
        cs->gen1_native_vertex_rq || cs->alias_sites || cs->sparse_sites ||
-       cs->as_build || cs->zclear.use || cs->cclear != NULL ||
-       cs->fused_copy != NULL)
+       cs->as_build || hk_zclear_pass_has_use(&cs->zclear) ||
+       cs->cclear != NULL || cs->fused_copy != NULL)
       return false;
 
    if (!vdm_pass_atts_still_unaliased(&cs->intra_pack.first_pass) ||

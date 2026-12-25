@@ -8,6 +8,7 @@
 #include "util/macros.h"
 #include "util/u_math.h"
 #include "vulkan/vulkan_core.h"
+#include "hk_cclear.h"
 #include "hk_cmd_buffer.h"
 #include "hk_frame_anatomy.h"
 #include "layout.h"
@@ -174,16 +175,20 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                bytes[i] = bytes[i % blocksize_B];
             }
          }
-         /* The packed depth, which is also the background depth word of a
-          * pass that starts from it. */
+         /* The packed depth or stencil word, which is also the background
+          * word of a pass that starts from it. */
          const bool depth_fill =
             !compressed_only &&
             (format == PIPE_FORMAT_R16_UNORM
                 ? layout->format == PIPE_FORMAT_Z16_UNORM
                 : format == PIPE_FORMAT_R32_FLOAT &&
                      layout->format == PIPE_FORMAT_Z32_FLOAT);
-         const uint32_t depth_word =
-            format == PIPE_FORMAT_R16_UNORM ? (c[0] & 0xffff) : c[0];
+         const bool stencil_fill =
+            !compressed_only && stencil && layout->format == PIPE_FORMAT_S8_UINT;
+         const uint32_t zs_word =
+            stencil_fill                    ? (c[0] & 0xffu)
+            : format == PIPE_FORMAT_R16_UNORM ? (c[0] & 0xffffu)
+                                              : c[0];
 
          uint64_t address =
             image->planes[plane].addr +
@@ -265,10 +270,11 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                                                  base_array_layer, layer_count,
                                                  layout_hidden);
             }
-            if (depth_fill && level == 0 &&
+            if ((depth_fill || stencil_fill) && level == 0 &&
+                !cmd->state.deferred_clear_flushing &&
                 !vk_command_buffer_has_error(&cmd->vk)) {
                hk_zclear_set(cmd, image, plane, base_array_layer, layer_count,
-                             depth_word);
+                             zs_word);
             }
          } else if (size_uint4 <= UINT32_MAX &&
                     hk_stride_span_fits_u32(size_uint4, layer_stride_uint4_64,
@@ -282,6 +288,12 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                cmd, agx_2d(agx_fill_uint4_threads_x(count_uint4), layer_count),
                barrier, address, layer_stride_uint4, count_uint4, c[0], c[1],
                c[2], c[3]);
+            if ((depth_fill || stencil_fill) && level == 0 &&
+                !cmd->state.deferred_clear_flushing &&
+                !vk_command_buffer_has_error(&cmd->vk)) {
+               hk_zclear_set(cmd, image, plane, base_array_layer, layer_count,
+                             zs_word);
+            }
          } else {
             for (uint32_t layer = 0; layer < layer_count; ++layer) {
                uint64_t chunk_addr =
@@ -296,6 +308,12 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
                   chunk_addr += (uint64_t)chunk * 16;
                   remaining -= chunk;
                }
+            }
+            if ((depth_fill || stencil_fill) && level == 0 &&
+                !cmd->state.deferred_clear_flushing &&
+                !vk_command_buffer_has_error(&cmd->vk)) {
+               hk_zclear_set(cmd, image, plane, base_array_layer, layer_count,
+                             zs_word);
             }
          }
       }
@@ -572,6 +590,28 @@ hk_clear_deferred_batch_with_render(
    return new_cs;
 }
 
+static void
+hk_xfer_note_image_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                         const VkClearValue *value,
+                         const VkImageSubresourceRange *range,
+                         bool render_clear)
+{
+   if (vk_command_buffer_has_error(&cmd->vk) || range->baseMipLevel != 0)
+      return;
+
+   const uint32_t layer_count =
+      vk_image_subresource_layer_count(&image->vk, range);
+   if (range->aspectMask == VK_IMAGE_ASPECT_COLOR_BIT) {
+      if (range->baseArrayLayer == 0 && layer_count == 1)
+         hk_cclear_note_clear(cmd, image, PIPE_FORMAT_NONE, &value->color,
+                              false);
+   } else if (render_clear) {
+      hk_zclear_note_clear_aspect(cmd, image, range->aspectMask,
+                                  range->baseArrayLayer, layer_count,
+                                  &value->depthStencil, false);
+   }
+}
+
 /* vkCmdClear*Image(), if it isn't deferred */
 static void
 hk_xfer_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
@@ -596,6 +636,7 @@ hk_xfer_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
       if (!agx_chip_raw_metadata_writes_stale(dev->dev.chip)) {
          hk_clear_image_ex(cmd, image, PIPE_FORMAT_NONE, words, &range,
                            true /* whole 3D */, layout_hidden);
+         hk_xfer_note_image_clear(cmd, image, value, &range, false);
          continue;
       }
 
@@ -606,9 +647,11 @@ hk_xfer_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
          if (hk_image_clear_leaves_stale_metadata(dev, image, range.aspectMask,
                                                   range.baseMipLevel)) {
             hk_clear_image_with_render(cmd, image, value, &range);
+            hk_xfer_note_image_clear(cmd, image, value, &range, true);
          } else {
             hk_clear_image_ex(cmd, image, PIPE_FORMAT_NONE, words, &range,
                               true /* whole 3D */, layout_hidden);
+            hk_xfer_note_image_clear(cmd, image, value, &range, false);
          }
       }
    }

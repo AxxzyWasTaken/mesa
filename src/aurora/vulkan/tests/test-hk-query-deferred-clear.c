@@ -6159,7 +6159,7 @@ test_in_place_coalesce_vdm_run(void)
     * - fragment-only dep on prev stays fragment-only (dep_ta[VDM].cut == NULL)
     * - d's wait on v2 is upgraded to the coalesced VDM
     * - d2's USC-inval elision (anchored on d) stays elided
-    * - render_pack.tail_open and cclear.seq stay synchronized. */
+    * - render_pack.tail_open stays synchronized and tracked cclear layers survive. */
    struct hk_cs *prev = record_render(&cmd);
    prev->stats.cmds = 1;
    struct hk_cs *v0 = record_render(&cmd);
@@ -6193,8 +6193,6 @@ test_in_place_coalesce_vdm_run(void)
    cmd.render_pack.tail_next_seq = cmd.sync.next_seq;
    cmd.render_pack.tail_epoch = cmd.sync.epoch;
    cmd.cclear.layer_count = 1;
-   cmd.cclear.tail = d2;
-   cmd.cclear.seq = cmd.sync.next_seq;
 
    cmd.state.evicted_carry_clear_count = 3;
    for (unsigned i = 0; i < 3; ++i) {
@@ -6252,7 +6250,7 @@ test_in_place_coalesce_vdm_run(void)
    assert(cmd.render_pack.tail_open && cmd.render_pack.tail_stream == d2);
    assert(cmd.render_pack.tail_next_seq == cmd.sync.next_seq);
    assert(cmd.render_pack.tail_epoch == cmd.sync.epoch);
-   assert(cmd.cclear.seq == cmd.sync.next_seq);
+   assert(cmd.cclear.layer_count == 1);
    cmd.cclear.layer_count = 0;
 
    /* 2. OOM rollback on non-tail in-place coalescing with open compute stream:

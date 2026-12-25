@@ -3126,8 +3126,8 @@ struct hk_compute_pair_dispatch;
  */
 struct hk_device_memory;
 
-#define HK_ZCLEAR_LAYERS 8
-#define HK_ZCLEAR_RANGES 24
+#define HK_ZCLEAR_LAYERS 16
+#define HK_ZCLEAR_RANGES 64
 
 struct hk_zclear_range {
    uint64_t lo, hi;
@@ -3136,12 +3136,14 @@ struct hk_zclear_range {
 struct hk_zclear_layer {
    /* The layer's texels and its compression metadata. */
    struct hk_zclear_range data, meta;
-   /* The background depth word that equals what every texel holds. */
+   /* The background depth or stencil word that equals what every texel holds. */
    uint32_t value;
    uint32_t width_px, height_px;
    enum pipe_format format;
    /* The memory object the layer is bound to. */
    struct hk_device_memory *mem;
+   /* Whether the plane is losslessly compressed. */
+   bool compressed;
    /* A shader whose bindings are not known ran since the fill; for a pass
     * that takes the layer from an earlier command buffer, since its own
     * command buffer began. */
@@ -3158,14 +3160,27 @@ enum hk_zclear_use {
    HK_ZCLEAR_USE_ENTRY,
 };
 
-/* On the first stream of a pass that loads a layer (hk_cs::zclear). */
-struct hk_zclear_pass {
+struct hk_zclear_aspect {
    uint8_t use;
    /* The decision for the submission being built (hk_zclear_resolve()). */
    bool start_from_value;
    uint32_t value;
    struct hk_zclear_layer layer;
 };
+
+/* On the first stream of a pass that loads depth/stencil layers
+ * (hk_cs::zclear). */
+struct hk_zclear_pass {
+   struct hk_zclear_aspect depth;
+   struct hk_zclear_aspect stencil;
+};
+
+static inline bool
+hk_zclear_pass_has_use(const struct hk_zclear_pass *pass)
+{
+   return pass->depth.use != HK_ZCLEAR_USE_NONE ||
+          pass->stencil.use != HK_ZCLEAR_USE_NONE;
+}
 
 struct hk_zclear_state {
    bool enabled;
@@ -6526,6 +6541,12 @@ struct hk_cmd_buffer {
           * a post-pass CDM fill that would add a barrier on the intervening
           * pass. */
          bool carried_across_draw;
+         /* True if an overlapping write, unknown write, conditional render,
+          * meta op, or layout transition occurred at or after deferral. */
+         bool zclear_tainted;
+         /* True if an application compute shader was dispatched after this
+          * deferred clear was recorded. */
+         bool zclear_exposed;
          /* Finalized clear-only VDM stream kept alive when an empty clear
           * pass, or on M5 vkCmdClear*Image() of a compressed image, is
           * deferred on native AGX3 / M5. Dropped if every cleared
@@ -7624,6 +7645,16 @@ void hk_zclear_write_layers(struct hk_cmd_buffer *cmd,
 void hk_zclear_set(struct hk_cmd_buffer *cmd, const struct hk_image *image,
                    unsigned plane, unsigned first, unsigned count,
                    uint32_t value);
+void hk_zclear_note_clear(struct hk_cmd_buffer *cmd,
+                          const struct hk_image *image, unsigned plane,
+                          unsigned first, unsigned count, uint32_t value,
+                          bool exposed);
+void hk_zclear_note_clear_aspect(struct hk_cmd_buffer *cmd,
+                                 const struct hk_image *image,
+                                 VkImageAspectFlags aspect, unsigned first,
+                                 unsigned count,
+                                 const VkClearDepthStencilValue *value,
+                                 bool exposed);
 void hk_zclear_begin_rendering(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *info);
 void hk_zclear_resolve_mode(struct hk_device *dev,
@@ -7639,9 +7670,17 @@ hk_zclear_write_all(struct hk_cmd_buffer *cmd, enum hk_zclear_stat why)
    if (!z->enabled)
       return;
    /* Unknown pre-graphics work runs ahead of the open render pass: do not
-    * let that pass skip its depth load. */
-   if (why == HK_ZCLEAR_STAT_ALL_PRE_GFX && cmd->current_cs.gfx)
-      cmd->current_cs.gfx->zclear.use = HK_ZCLEAR_USE_NONE;
+    * let that pass skip its depth/stencil or colour load. */
+   if (why == HK_ZCLEAR_STAT_ALL_PRE_GFX && cmd->current_cs.gfx) {
+      cmd->current_cs.gfx->zclear.depth.use = HK_ZCLEAR_USE_NONE;
+      cmd->current_cs.gfx->zclear.stencil.use = HK_ZCLEAR_USE_NONE;
+      cmd->current_cs.gfx->cclear = NULL;
+   }
+   if (unlikely(cmd->state.deferred_clear_count)) {
+      for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i)
+         cmd->state.deferred_clear[i].zclear_tainted = true;
+   }
+   cmd->cclear.layer_count = 0;
    if (z->wrote_unknown && !z->layer_count)
       return;
    hk_zclear_stat_inc(why);
@@ -7662,6 +7701,12 @@ hk_zclear_write_shader(struct hk_cmd_buffer *cmd)
    z->wrote_shader = true;
    for (unsigned i = 0; i < z->layer_count; ++i)
       z->layers[i].exposed = true;
+   for (unsigned i = 0; i < cmd->cclear.layer_count; ++i)
+      cmd->cclear.layers[i].exposed = true;
+   if (unlikely(cmd->state.deferred_clear_count)) {
+      for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i)
+         cmd->state.deferred_clear[i].zclear_exposed = true;
+   }
 }
 
 /* The compute work recorded until the matching end writes only memory the
@@ -7683,15 +7728,41 @@ hk_zclear_internal_end(struct hk_cmd_buffer *cmd)
 /* Whether this render stream starts its depth tiles from the value its
  * layer holds, for the submission hk_zclear_resolve() last ran for. */
 static inline bool
+hk_zclear_stream_starts_depth(const struct hk_cs *cs)
+{
+   const struct hk_zclear_aspect *a = &cs->zclear.depth;
+   return a->use && a->start_from_value && cs->g17p_pass_begins &&
+          (!cs->m5_continued_pass || cs->render_pack_members > 0) &&
+          !cs->m5_shader_writes_memory &&
+          cs->cr.depth.buffer == a->layer.data.lo &&
+          (a->layer.compressed
+              ? (cs->cr.depth.meta != 0 &&
+                 (a->layer.meta.lo == 0 ||
+                  cs->cr.depth.meta == a->layer.meta.lo))
+              : cs->cr.depth.meta == 0);
+}
+
+/* Whether this render stream starts its stencil tiles from the value its
+ * layer holds, for the submission hk_zclear_resolve() last ran for. */
+static inline bool
+hk_zclear_stream_starts_stencil(const struct hk_cs *cs)
+{
+   const struct hk_zclear_aspect *a = &cs->zclear.stencil;
+   return a->use && a->start_from_value && cs->g17p_pass_begins &&
+          (!cs->m5_continued_pass || cs->render_pack_members > 0) &&
+          !cs->m5_shader_writes_memory &&
+          cs->cr.stencil.buffer == a->layer.data.lo &&
+          (a->layer.compressed
+              ? (cs->cr.stencil.meta != 0 &&
+                 (a->layer.meta.lo == 0 ||
+                  cs->cr.stencil.meta == a->layer.meta.lo))
+              : cs->cr.stencil.meta == 0);
+}
+
+static inline bool
 hk_zclear_stream_starts(const struct hk_cs *cs)
 {
-   return cs->zclear.use && cs->zclear.start_from_value &&
-          cs->g17p_pass_begins && !cs->m5_continued_pass &&
-          !cs->m5_shader_writes_memory &&
-          cs->cr.depth.buffer == cs->zclear.layer.data.lo &&
-          cs->cr.depth.meta != 0 &&
-          (cs->zclear.layer.meta.lo == 0 ||
-           cs->cr.depth.meta == cs->zclear.layer.meta.lo);
+   return hk_zclear_stream_starts_depth(cs);
 }
 
 /* Transfer entry points bracket their recording so the streams they create

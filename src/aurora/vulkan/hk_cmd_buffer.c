@@ -15012,9 +15012,15 @@ clear_attachment_as_image(struct hk_cmd_buffer *cmd,
                      fill_layer0, fill_layer1);
    const bool layout_hidden =
       !cmd->in_meta && hk_g17p_storage_layout_hides_storage(att->layout);
-   hk_clear_image_ex(cmd, image, vk_format_to_pipe_format(format),
-                     att->clear_colour, &range, false /* partially clear 3D */,
-                     layout_hidden);
+   const enum pipe_format clear_fmt = vk_format_to_pipe_format(format);
+   hk_clear_image_ex(cmd, image, clear_fmt, att->clear_colour, &range,
+                     false /* partially clear 3D */, layout_hidden);
+   if (!zs && skip_unstored && att->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+       range.baseMipLevel == 0 && range.baseArrayLayer == 0 &&
+       layer_count == 1 && !vk_command_buffer_has_error(&cmd->vk)) {
+      hk_cclear_note_clear(cmd, image, clear_fmt,
+                           (const VkClearColorValue *)att->clear_colour, false);
+   }
 }
 
 /* Whether hk_clear_image() of this level writes compression metadata that later
@@ -15766,8 +15772,17 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
       }
    }
 
-   /* The clear is recorded here, whenever it is emitted. */
-   hk_zclear_write_image(cmd, image);
+   /* The clear is recorded here, whenever it is emitted. On split D/S,
+    * invalidate only the cleared aspect plane so an untouched sibling plane
+    * keeps its tracked clear state. */
+   if (image->plane_count > 1 && hk_split_depth_stencil(image->vk.format)) {
+      if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT)
+         hk_zclear_write_layers(cmd, image, 0, base_array_layer, 1);
+      if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT)
+         hk_zclear_write_layers(cmd, image, 1, base_array_layer, 1);
+   } else {
+      hk_zclear_write_image(cmd, image);
+   }
    hk_undef_contents_note_write(cmd, image);
    cmd->state.pending_msaa_resolve.cs = NULL;
    cmd->state.pending_dual_store.cs = NULL;
@@ -15836,6 +15851,9 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
       .from_gfx = from_gfx,
       .layout_hidden = layout_hidden,
       .att_layout_only = att_layout_only,
+      .zclear_tainted = cmd->state.conditional.active || cmd->in_meta ||
+                        cmd->sync.brl_transition_active,
+      .zclear_exposed = false,
       .vdm_cs = vdm_cs,
    };
    if (from_gfx && gfx_dep)
@@ -15889,6 +15907,11 @@ hk_deferred_clear_record_render(struct hk_cmd_buffer *cmd,
          continue;
 
       e->vdm_cs = cs;
+      /* The clear render itself just ran (and noted its own image write via
+       * hk_sync_xfer_begin_dst_bloom above); start clean tracking from here. */
+      e->zclear_tainted = cmd->state.conditional.active || cmd->in_meta ||
+                          cmd->sync.brl_transition_active;
+      e->zclear_exposed = false;
       if (!cs) {
          memmove(e, e + 1,
                  (--cmd->state.deferred_clear_count - i) * sizeof(*e));
@@ -16953,7 +16976,6 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
    bool pass_merge_clean = false;
    bool pending_resolve_clean = false;
    bool pending_dual_clean = false;
-   bool cclear_clean = false;
    if (!is_tail) {
       saved_sync = cmd->sync;
       saved_pass_records_size = cmd->sync_pass_records.size;
@@ -16978,10 +17000,6 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
          !hk_clear_vdm_in_set(cmd->state.pending_dual_store.cs, old_vdms,
                               old_count) &&
          cmd->state.pending_dual_store.next_seq == cmd->sync.next_seq;
-      cclear_clean =
-         cmd->cclear.layer_count > 0 && cmd->cclear.tail &&
-         !hk_clear_vdm_in_set(cmd->cclear.tail, old_vdms, old_count) &&
-         cmd->cclear.seq == cmd->sync.next_seq;
       saved_open_cs = cmd->current_cs.cs;
       cmd->current_cs.cs = NULL;
    }
@@ -17097,8 +17115,6 @@ hk_coalesce_deferred_clear_vdm_run(struct hk_cmd_buffer *cmd, const char *why,
       cmd->state.pending_msaa_resolve.next_seq = cmd->sync.next_seq;
    if (pending_dual_clean && cmd->state.pending_dual_store.cs)
       cmd->state.pending_dual_store.next_seq = cmd->sync.next_seq;
-   if (cclear_clean && cmd->cclear.layer_count)
-      cmd->cclear.seq = cmd->sync.next_seq;
 
    if (unlikely(dev->frame_anatomy)) {
       hk_frame_anatomy_note(dev,
@@ -17230,8 +17246,27 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
 
    for (unsigned i = 0; i < count; ++i) {
       const struct hk_deferred_clear *e = &entries[i];
+      const enum pipe_format clear_fmt =
+         (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
+          e->format != VK_FORMAT_UNDEFINED)
+            ? vk_format_to_pipe_format(e->format)
+            : PIPE_FORMAT_NONE;
+
       if (e->vdm_cs) {
-         hk_cclear_note_fill(cmd, e->image, PIPE_FORMAT_NONE, NULL);
+         if (!e->zclear_tainted && e->base_mip_level == 0 &&
+             !vk_command_buffer_has_error(&cmd->vk)) {
+            if (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
+               hk_cclear_note_clear(cmd, e->image, clear_fmt, &e->value.color,
+                                    e->zclear_exposed);
+            } else {
+               hk_zclear_note_clear_aspect(cmd, e->image, e->aspects,
+                                           e->base_array_layer, 1,
+                                           &e->value.depthStencil,
+                                           e->zclear_exposed);
+            }
+         } else {
+            hk_cclear_note_clear(cmd, e->image, PIPE_FORMAT_NONE, NULL, false);
+         }
          if (!coalesced)
             hk_queue_evicted_deferred_clear(cmd, e);
          /* The empty clear-only render stream is already in control_streams
@@ -17267,11 +17302,6 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
          .baseArrayLayer = e->base_array_layer,
          .layerCount = 1,
       };
-      const enum pipe_format clear_fmt =
-         (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
-          e->format != VK_FORMAT_UNDEFINED)
-            ? vk_format_to_pipe_format(e->format)
-            : PIPE_FORMAT_NONE;
       uint32_t colour[4];
       if (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
          memcpy(colour, e->value.color.uint32, sizeof(colour));
@@ -17280,10 +17310,6 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
          colour[1] = e->value.depthStencil.stencil;
          colour[2] = colour[3] = 0;
       }
-
-      hk_cclear_note_fill(
-         cmd, e->image, clear_fmt,
-         e->aspects == VK_IMAGE_ASPECT_COLOR_BIT ? &e->value.color : NULL);
 
       if (e->from_gfx) {
          bool split_batch = false;
@@ -17320,6 +17346,21 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
                            e->layout_hidden);
          hk_sync_xfer_end(cmd);
          any_xfer = true;
+      }
+
+      /* Note the filled clear value AFTER emitting the fill (which called
+       * hk_zclear_write_layers() to invalidate any prior tracked state). */
+      if (!e->zclear_tainted && e->base_mip_level == 0 &&
+          !vk_command_buffer_has_error(&cmd->vk)) {
+         if (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
+            hk_cclear_note_clear(cmd, e->image, clear_fmt, &e->value.color,
+                                 e->zclear_exposed);
+         } else {
+            hk_zclear_note_clear_aspect(cmd, e->image, e->aspects,
+                                        e->base_array_layer, 1,
+                                        &e->value.depthStencil,
+                                        e->zclear_exposed);
+         }
       }
    }
 
@@ -17958,6 +17999,10 @@ hk_flush_lazy_deferred_clears(struct hk_cmd_buffer *cmd,
    struct hk_deferred_clear lazy_copy[HK_MAX_DEFERRED_CLEARS];
    assert(lazy_fill_count <= HK_MAX_DEFERRED_CLEARS);
    memcpy(lazy_copy, lazy_fills, lazy_fill_count * sizeof(lazy_copy[0]));
+   /* Lazy fills may be dropped at EndRendering if unread: never track them
+    * as committed clears for later passes. */
+   for (unsigned i = 0; i < lazy_fill_count; ++i)
+      lazy_copy[i].zclear_tainted = true;
    hk_flush_deferred_clear_entries(cmd, "render pass", lazy_copy,
                                    lazy_fill_count);
    hk_cmd_buffer_end_compute(cmd);

@@ -18,29 +18,72 @@
 #include "hk_image.h"
 #include "hk_image_view.h"
 
+static_assert(HK_CCLEAR_ATTACHMENTS <= HK_MAX_RTS,
+              "HK_CCLEAR_ATTACHMENTS must fit in HK_MAX_RTS");
+
 bool
 hk_cclear_texel_value(enum pipe_format format, const VkClearColorValue *clear,
                       VkClearColorValue *texel)
 {
+   if (format == PIPE_FORMAT_NONE)
+      return false;
+
+   /* R11G11B10_FLOAT has UTIL_FORMAT_LAYOUT_OTHER: admit finite non-negative
+    * normal or zero values that are exact in the packed format so CPU pack and
+    * GPU tile conversion match bit-for-bit without rounding ambiguity or
+    * denormal flushing. */
+   if (format == PIPE_FORMAT_R11G11B10_FLOAT) {
+      for (unsigned i = 0; i < 3; ++i) {
+         const float raw = clear->float32[i];
+         const float limit = i < 2 ? 65024.0f : 64512.0f;
+         if (!isfinite(raw) || raw < 0.0f || raw > limit)
+            return false;
+      }
+      uint32_t packed[4] = {0};
+      util_format_pack_rgba(format, packed, clear, 1);
+      util_format_unpack_rgba(format, texel, packed, 1);
+      for (unsigned i = 0; i < 3; ++i) {
+         const float v = texel->float32[i];
+         if (!isfinite(v) || (v != 0.0f && v < 0x1p-14f) ||
+             v != clear->float32[i])
+            return false;
+      }
+      return true;
+   }
+
    const struct util_format_description *desc = util_format_description(format);
    const int first = util_format_get_first_non_void_channel(format);
-   if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN || !desc->is_array ||
-       first < 0 || desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB)
+   if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN || first < 0 ||
+       (desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB &&
+        desc->colorspace != UTIL_FORMAT_COLORSPACE_SRGB))
       return false;
 
-   /* The tile takes integers as they are. It converts normalized values, and
-    * may round another way than the fill does. */
-   const bool integer = util_format_is_pure_integer(format);
+   /* Pure integer formats (array or packed, up to 32 bits per channel): the
+    * tile takes the masked integers bit-for-bit identically to a fill. */
+   if (util_format_is_pure_integer(format)) {
+      if (desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB || desc->is_mixed)
+         return false;
+      for (unsigned i = 0; i < desc->nr_channels; ++i) {
+         if (desc->channel[i].type != UTIL_FORMAT_TYPE_VOID &&
+             desc->channel[i].size > 32)
+            return false;
+      }
+      uint32_t packed[4] = {0};
+      util_format_pack_rgba(format, packed, clear, 1);
+      util_format_unpack_rgba(format, texel, packed, 1);
+      return true;
+   }
+
    const struct util_format_channel_description *chan = &desc->channel[first];
-   if (chan->size > 32 ||
-       (!integer && (chan->type != UTIL_FORMAT_TYPE_FLOAT || chan->size < 16)))
-      return false;
 
-   uint32_t packed[4] = {0};
-   util_format_pack_rgba(format, packed, clear, 1);
-   util_format_unpack_rgba(format, texel, packed, 1);
+   /* Array floating-point formats (F16 / F32). */
+   if (desc->is_array && desc->colorspace == UTIL_FORMAT_COLORSPACE_RGB &&
+       chan->type == UTIL_FORMAT_TYPE_FLOAT && chan->size >= 16 &&
+       chan->size <= 32) {
+      uint32_t packed[4] = {0};
+      util_format_pack_rgba(format, packed, clear, 1);
+      util_format_unpack_rgba(format, texel, packed, 1);
 
-   if (!integer) {
       /* Shaders may flush denormals, of the format or of a 32-bit float, and
        * change the bits of a NaN. */
       const float smallest = chan->size == 16 ? 0x1p-14f : FLT_MIN;
@@ -49,11 +92,40 @@ hk_cclear_texel_value(enum pipe_format format, const VkClearColorValue *clear,
          if (!isfinite(v) || (v != 0.0f && fabsf(v) < smallest))
             return false;
       }
+      return true;
    }
+
+   /* Normalized RGB/sRGB formats (UNORM, SNORM, SRGB; array or packed such as
+    * R10G10B10A2_UNORM): exact 0.0 and 1.0 endpoints map identically across
+    * CPU packing, texture load, and hardware tile clear (avoiding intermediate
+    * rounding differences and SNORM -1.0 bit-pattern ambiguity). */
+   if (desc->is_mixed)
+      return false;
+   for (unsigned i = 0; i < desc->nr_channels; ++i) {
+      const struct util_format_channel_description *c = &desc->channel[i];
+      if (c->type == UTIL_FORMAT_TYPE_VOID)
+         continue;
+      if (!c->normalized ||
+          (c->type != UTIL_FORMAT_TYPE_UNSIGNED &&
+           c->type != UTIL_FORMAT_TYPE_SIGNED) ||
+          c->size > 16)
+         return false;
+   }
+   for (unsigned c = 0; c < 4; ++c) {
+      if (desc->swizzle[c] >= 4)
+         continue;
+      const float v = clear->float32[c];
+      if (v != 0.0f && v != 1.0f)
+         return false;
+   }
+
+   uint32_t packed[4] = {0};
+   util_format_pack_rgba(format, packed, clear, 1);
+   util_format_unpack_rgba(format, texel, packed, 1);
    return true;
 }
 
-/* A plain two-dimensional image of one uncompressed level and layer. */
+/* A plain two-dimensional image of one level and layer (compressed or not). */
 static bool
 hk_cclear_describe(const struct hk_image *image, struct hk_cclear_layer *out)
 {
@@ -67,7 +139,7 @@ hk_cclear_describe(const struct hk_image *image, struct hk_cclear_layer *out)
        (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
                                   VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
                                   VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) ||
-       !plane->addr || !plane->mem || plane->va || layout->compressed ||
+       !plane->addr || !plane->mem || plane->va ||
        layout->sparse_residency || !layout->size_B)
       return false;
 
@@ -78,6 +150,7 @@ hk_cclear_describe(const struct hk_image *image, struct hk_cclear_layer *out)
       .width = image->vk.extent.width,
       .height = image->vk.extent.height,
       .mem = plane->mem,
+      .compressed = layout->compressed,
    };
    return true;
 }
@@ -93,7 +166,8 @@ static bool
 hk_cclear_same(const struct hk_cclear_layer *a, const struct hk_cclear_layer *b)
 {
    return a->lo == b->lo && a->hi == b->hi && a->format == b->format &&
-          a->width == b->width && a->height == b->height;
+          a->width == b->width && a->height == b->height &&
+          a->compressed == b->compressed;
 }
 
 static void
@@ -111,36 +185,25 @@ hk_cclear_drop_range(struct hk_cclear_layer *layers, uint8_t *count,
    *count = kept;
 }
 
-static const struct hk_cs *
-hk_cclear_tail(const struct hk_cmd_buffer *cmd)
+void
+hk_cclear_write(struct hk_cmd_buffer *cmd, uint64_t lo, uint64_t hi)
 {
-   return list_is_empty(&cmd->control_streams)
-             ? NULL
-             : list_last_entry(&cmd->control_streams, struct hk_cs, node);
-}
-
-/* Whether the noted fills still are the last recorded work. */
-static bool
-hk_cclear_fills_last(const struct hk_cmd_buffer *cmd)
-{
-   const struct hk_cclear_state *c = &cmd->cclear;
-   return !cmd->current_cs.gfx && cmd->sync.next_seq == c->seq &&
-          hk_cclear_tail(cmd) == c->tail && c->tail &&
-          c->tail->stats.cmds == c->tail_cmds &&
-          (!c->open || c->open->stats.cmds == c->open_cmds);
+   struct hk_cclear_state *c = &cmd->cclear;
+   if (!c->layer_count || lo >= hi)
+      return;
+   hk_cclear_drop_range(c->layers, &c->layer_count, lo, hi);
 }
 
 void
 hk_cclear_fills_begin(struct hk_cmd_buffer *cmd)
 {
-   struct hk_cclear_state *c = &cmd->cclear;
-   if (c->layer_count && !hk_cclear_fills_last(cmd))
-      c->layer_count = 0;
+   (void)cmd;
 }
 
 void
-hk_cclear_note_fill(struct hk_cmd_buffer *cmd, struct hk_image *image,
-                    enum pipe_format format, const VkClearColorValue *value)
+hk_cclear_note_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                     enum pipe_format format, const VkClearColorValue *value,
+                     bool exposed)
 {
    struct hk_cclear_state *c = &cmd->cclear;
    if (!cmd->zclear.enabled)
@@ -151,13 +214,33 @@ hk_cclear_note_fill(struct hk_cmd_buffer *cmd, struct hk_image *image,
    if (c->layer_count)
       hk_cclear_drop_range(c->layers, &c->layer_count, lo, hi);
 
+   /* A user deferred clear recorded outside meta already checked cmd->in_meta
+    * into e->zclear_tainted and may flush when a later disjoint meta transfer
+    * requests a control stream after noting its own destination write. */
+   if (!value || cmd->state.conditional.active || cmd->zclear.pass_depth ||
+       (cmd->in_meta && !cmd->state.deferred_clear_flushing) ||
+       cmd->sync.brl_transition_active)
+      return;
+
+   const struct hk_cs *open[] = {cmd->current_cs.cs, cmd->current_cs.pre_gfx,
+                                 cmd->current_cs.post_gfx};
+   for (unsigned i = 0; i < ARRAY_SIZE(open); ++i) {
+      if (open[i] && open[i]->imm_writes.size)
+         return;
+   }
+
    struct hk_cclear_layer layer;
-   if (!value || cmd->state.conditional.active ||
-       c->layer_count == HK_CCLEAR_LAYERS ||
-       !hk_cclear_describe(image, &layer) ||
+   if (!hk_cclear_describe(image, &layer) ||
        (format != PIPE_FORMAT_NONE && format != layer.format) ||
        !hk_cclear_texel_value(layer.format, value, &layer.value))
       return;
+   layer.exposed = exposed;
+
+   if (c->layer_count == HK_CCLEAR_LAYERS) {
+      memmove(&c->layers[0], &c->layers[1],
+              (HK_CCLEAR_LAYERS - 1) * sizeof(c->layers[0]));
+      c->layer_count--;
+   }
    c->layers[c->layer_count++] = layer;
 
    /* For the passes recorded from now on. A pass that reads a mix of two
@@ -168,21 +251,20 @@ hk_cclear_note_fill(struct hk_cmd_buffer *cmd, struct hk_image *image,
 }
 
 void
+hk_cclear_note_fill(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                    enum pipe_format format, const VkClearColorValue *value)
+{
+   hk_cclear_note_clear(cmd, image, format, value, false);
+}
+
+void
 hk_cclear_fills_end(struct hk_cmd_buffer *cmd)
 {
-   struct hk_cclear_state *c = &cmd->cclear;
-   if (!c->layer_count)
-      return;
-
-   c->tail = hk_cclear_tail(cmd);
-   c->tail_cmds = c->tail ? c->tail->stats.cmds : 0;
-   c->open = cmd->current_cs.cs;
-   c->open_cmds = c->open ? c->open->stats.cmds : 0;
-   c->seq = cmd->sync.next_seq;
+   (void)cmd;
 }
 
 /* A pass begins: note the attachments that may start from the value their
- * image was last filled with. Call it before hk_zclear_begin_rendering()
+ * image was last cleared to. Call it before hk_zclear_begin_rendering()
  * notes that the pass writes them. */
 void
 hk_cclear_begin_rendering(struct hk_cmd_buffer *cmd,
@@ -191,12 +273,9 @@ hk_cclear_begin_rendering(struct hk_cmd_buffer *cmd,
    struct hk_cclear_state *c = &cmd->cclear;
    const struct hk_zclear_state *z = &cmd->zclear;
 
-   c->layer_count = 0;
    c->pending_count = 0;
-   if (!z->enabled || z->wrote_unknown || z->internal_depth || cmd->in_meta ||
-       cmd->sync.xfer_depth ||
-       (info->flags &
-        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
+   if (!z->enabled || z->internal_depth || cmd->in_meta ||
+       cmd->sync.xfer_depth || (info->flags & VK_RENDERING_RESUMING_BIT) ||
        info->viewMask || info->layerCount != 1)
       return;
 
@@ -207,15 +286,13 @@ hk_cclear_begin_rendering(struct hk_cmd_buffer *cmd,
          continue;
       struct hk_image *image =
          container_of(view->vk.image, struct hk_image, vk);
-      const uint32_t passes = p_atomic_read(&image->cclear_passes);
-      if (likely(!passes))
-         continue;
 
       struct hk_cclear_layer layer;
       if (c->pending_count == HK_CCLEAR_ATTACHMENTS ||
           att->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD ||
           (att->storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
-           att->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) ||
+           att->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE &&
+           att->storeOp != VK_ATTACHMENT_STORE_OP_NONE) ||
           att->resolveMode != VK_RESOLVE_MODE_NONE ||
           !hk_cclear_describe(image, &layer) ||
           (view->vk.view_type != VK_IMAGE_VIEW_TYPE_2D &&
@@ -228,17 +305,39 @@ hk_cclear_begin_rendering(struct hk_cmd_buffer *cmd,
           info->renderArea.extent.height != layer.height)
          continue;
 
-      bool written = false;
-      for (unsigned r = 0; r < z->range_count && !written; ++r)
-         written = hk_cclear_overlaps(&layer, z->ranges[r].lo, z->ranges[r].hi);
-      if (written)
-         continue;
+      bool found_local = false;
+      for (unsigned k = 0; k < c->layer_count; ++k) {
+         if (hk_cclear_same(&c->layers[k], &layer)) {
+            layer = c->layers[k];
+            layer.local = true;
+            found_local = true;
+            break;
+         }
+      }
 
-      for (unsigned v = 0; v < ARRAY_SIZE(image->cclear_value); ++v)
-         layer.value.uint32[v] = p_atomic_read(&image->cclear_value[v]);
-      layer.exposed = z->wrote_shader;
-      /* If another thread changed it meanwhile, that is as good. */
-      p_atomic_cmpxchg(&image->cclear_passes, passes, passes - 1);
+      if (!found_local) {
+         if (z->wrote_unknown)
+            continue;
+         const uint32_t passes = p_atomic_read(&image->cclear_passes);
+         if (likely(!passes))
+            continue;
+
+         bool written = false;
+         for (unsigned r = 0; r < z->range_count && !written; ++r) {
+            written =
+               hk_cclear_overlaps(&layer, z->ranges[r].lo, z->ranges[r].hi);
+         }
+         if (written)
+            continue;
+
+         for (unsigned v = 0; v < ARRAY_SIZE(image->cclear_value); ++v)
+            layer.value.uint32[v] = p_atomic_read(&image->cclear_value[v]);
+         layer.local = false;
+         layer.exposed = z->wrote_shader;
+         /* If another thread changed it meanwhile, that is as good. */
+         p_atomic_cmpxchg(&image->cclear_passes, passes, passes - 1);
+      }
+
       c->pending_rt[c->pending_count] = i;
       c->pending[c->pending_count++] = layer;
    }
@@ -266,8 +365,8 @@ void
 hk_cclear_end_cmd(struct hk_cmd_buffer *cmd)
 {
    struct hk_cclear_state *c = &cmd->cclear;
-   if (c->layer_count &&
-       (!hk_cclear_fills_last(cmd) || vk_command_buffer_has_error(&cmd->vk)))
+   if (c->layer_count && (!cmd->zclear.enabled || cmd->current_cs.gfx ||
+                          vk_command_buffer_has_error(&cmd->vk)))
       c->layer_count = 0;
 }
 
@@ -292,13 +391,27 @@ hk_cclear_decide(struct hk_cclear_pass *pass,
    unsigned filled = 0, first = 0;
    for (unsigned i = 0; i < pass->count; ++i) {
       const struct hk_cclear_layer *want = &pass->layers[i];
+      const uint64_t base = hk_device_memory_addr(want->mem);
+
+      if (want->local) {
+         if (want->lo < base ||
+             !hk_device_memory_writes_are_recorded(want->mem, want->lo - base,
+                                                   want->hi - base,
+                                                   want->exposed)) {
+            pass->miss = "reachable";
+         } else {
+            if (!filled++)
+               first = i;
+         }
+         continue;
+      }
+
       const struct hk_cclear_layer *have = NULL;
       for (unsigned l = 0; l < live_count && !have; ++l) {
          if (hk_cclear_same(&live[l], want))
             have = &live[l];
       }
 
-      const uint64_t base = hk_device_memory_addr(want->mem);
       if (!have) {
          pass->miss = "not filled";
       } else if (memcmp(&have->value, &want->value, sizeof(want->value))) {
@@ -358,7 +471,7 @@ hk_cclear_resolve(struct hk_device *dev, struct vk_command_buffer *const *cmds,
          pass->chosen = NULL;
          pass->chosen_rts = 0;
          pass->miss = NULL;
-         if (allowed && !again)
+         if (allowed && !again && z->enabled && !cmd->state.uses_events)
             hk_cclear_decide(pass, live, live_count);
       }
 
@@ -393,8 +506,10 @@ hk_cclear_background(const struct hk_cs *cs)
    const struct hk_cclear_pass *pass = cs->cclear;
 
    /* The programs of the pass may have changed since: a load of an attachment
-    * that the pass covers or never touches was dropped. */
-   if (pass && pass->chosen && pass->base_usc == cs->cr.bg.main.usc)
+    * that the pass covers or never touches was dropped, or a draw writes
+    * memory. */
+   if (pass && pass->chosen && !cs->m5_shader_writes_memory &&
+       pass->base_usc == cs->cr.bg.main.usc)
       return pass->chosen;
    return &cs->cr.bg.main;
 }

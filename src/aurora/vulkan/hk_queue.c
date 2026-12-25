@@ -1269,32 +1269,46 @@ asahi_fill_vdm_command_ex(struct hk_device *dev, struct hk_cs *cs,
    static_assert(sizeof(c->zls_ctrl) == sizeof(cs->cr.zls_control),
                  "Queued and recorded ZLS control sizes must match");
    memcpy(&c->zls_ctrl, &cs->cr.zls_control, sizeof(cs->cr.zls_control));
-   if (unlikely(cover_elide_z_load)) {
-      /* Buffered first draw proved to cover the whole attachment and overwrite
-       * every sample's depth: drop the initial DRAM depth load at submit time
-       * without mutating the shared recording. */
+   const bool zclear_depth =
+      !cover_elide_z_load && unlikely(hk_zclear_stream_starts_depth(cs));
+   const bool zclear_stencil = unlikely(hk_zclear_stream_starts_stencil(cs));
+   if (unlikely(cover_elide_z_load || zclear_depth || zclear_stencil)) {
       struct agx_zls_control_packed word = cs->cr.zls_control;
       agx_unpack(NULL, &word, ZLS_CONTROL, control);
-      if (control.z_load) {
-         control.z_load = false;
-         agx_pack(&word, ZLS_CONTROL, cfg) {
-            cfg = control;
+      bool changed = false;
+
+      if (cover_elide_z_load) {
+         /* Buffered first draw proved to cover the whole attachment and
+          * overwrite every sample's depth: drop the initial DRAM depth load at
+          * submit time without mutating the shared recording. */
+         if (control.z_load) {
+            control.z_load = false;
+            changed = true;
          }
-         memcpy(&c->zls_ctrl, &word, sizeof(word));
+      } else if (zclear_depth && control.z_load) {
+         /* The depth layer this pass loads holds one value everywhere (struct
+          * hk_zclear_state): start the tiles from it instead of reading it
+          * back. Only the load bit and the background depth change. */
+         control.z_load = false;
+         c->isp_bgobjdepth = cs->zclear.depth.value;
+         changed = true;
       }
-   } else if (unlikely(hk_zclear_stream_starts(cs))) {
-      /* The layer this pass loads holds one value everywhere (struct
-       * hk_zclear_state): start the tiles from it instead of reading it back.
-       * Only the load bit and the background depth change. */
-      struct agx_zls_control_packed word = cs->cr.zls_control;
-      agx_unpack(NULL, &word, ZLS_CONTROL, control);
-      if (control.z_load && !control.s_load && !control.s_store) {
-         control.z_load = false;
+
+      if (zclear_stencil && control.s_load) {
+         /* The stencil layer this pass loads holds one value everywhere: drop
+          * the stencil load and populate the low byte of isp_bgobjvals while
+          * preserving its upper bits (0x300). */
+         control.s_load = false;
+         c->isp_bgobjvals = (c->isp_bgobjvals & ~0xffu) |
+                            (cs->zclear.stencil.value & 0xffu);
+         changed = true;
+      }
+
+      if (changed) {
          agx_pack(&word, ZLS_CONTROL, cfg) {
             cfg = control;
          }
          memcpy(&c->zls_ctrl, &word, sizeof(word));
-         c->isp_bgobjdepth = cs->zclear.value;
       }
    }
 
