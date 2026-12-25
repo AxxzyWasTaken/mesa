@@ -4703,13 +4703,15 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
                           : g17g_block ? base : coord_bank;
    /* A per-lane level or bias in a rotated block goes through Apple's
     * register relay (agx3_tex_pack_lod_word) into the block's +6 word; the
-    * bank-6 stager stays byte-exact for the unrotated single-sample form. */
+    * bank-6 stager stays byte-exact for the unrotated single-sample form.
+    * Without a relay register, the level is staged straight into the block,
+    * as for the binding samples. */
    const bool g17g_lod_relay =
-      g17g_block && base != 0 && agx3_g17g_register_lod(I) &&
+      g17g_block && base != 0 && lod_relay != 0 && agx3_g17g_register_lod(I) &&
       !packed_lod_reg &&
       !(g18g && agx3_g18g_rotated_binding_sample(I) &&
         !agx3_g17g_plain_2d_sample(I));
-   if (g17g_lod_relay && (lod_relay == 0 || (lod_relay & 1) || lod_relay >= 128))
+   if (g17g_lod_relay && ((lod_relay & 1) || lod_relay >= 128))
       return agx3_tex_decline(I, __LINE__);
    /* G17G marks a staged source with f27 on its last use and f25 when it is
     * read again (a later block's copies); other G17G stagers keep their
@@ -17624,23 +17626,31 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
     * rotated block is packed through Apple's register relay first: reserve
     * one transient word above every live RA operand and the other scratch,
     * reused by successive samples, only when some such sample left slot 1.
-    * The relay is a seven-bit COPY source and PACK_SMPIR destination. */
+    * The relay is a seven-bit COPY source and PACK_SMPIR destination. If none
+    * is left below half 128, the samples stage their level directly, which
+    * consumes it: a level that is read again still needs the relay. */
    uint16_t g17g_lod_relay = 0;
    if (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d) {
-      bool relay_needed = false;
-      for (unsigned i = 0; i < count; ++i)
-         relay_needed |= agx3_g17g_staged_block(ordered[i], ctx->key->dev.emit_agx3d) &&
-                         !ordered[i]->memory_is_packed &&
-                         !(agx3_g18g_rotated_binding_sample(ordered[i]) &&
-                           !agx3_g17g_plain_2d_sample(ordered[i])) &&
-                         agx3_g17g_register_lod(ordered[i]) && res[i].slot > 1;
+      bool relay_needed = false, live_lod = false;
+      for (unsigned i = 0; i < count; ++i) {
+         const bool relayed =
+            agx3_g17g_staged_block(ordered[i], ctx->key->dev.emit_agx3d) &&
+            !ordered[i]->memory_is_packed &&
+            !(agx3_g18g_rotated_binding_sample(ordered[i]) &&
+              !agx3_g17g_plain_2d_sample(ordered[i])) &&
+            agx3_g17g_register_lod(ordered[i]) && res[i].slot > 1;
+         relay_needed |= relayed;
+         live_lod |= relayed && !ordered[i]->src[1].discard;
+      }
       if (relay_needed) {
          const unsigned base =
             (MAX2(observed_max_reg, ctx->max_reg) + 2) & ~1u;
-         if (base >= 128)
+         if (base < 128) {
+            g17g_lod_relay = base;
+            ctx->max_reg = MAX2(ctx->max_reg, base + 1);
+         } else if (live_lod) {
             AGX3_PACK_FAIL();
-         g17g_lod_relay = base;
-         ctx->max_reg = MAX2(ctx->max_reg, base + 1);
+         }
       }
    }
 
