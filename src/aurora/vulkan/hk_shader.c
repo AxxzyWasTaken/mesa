@@ -1374,8 +1374,8 @@ enum hk_feature_key {
    /* Keep this proof for twins, which recompile without pipeline state. */
    HK_FEAT_STATIC_ZERO_TO_ONE = BITFIELD_BIT(12),
 
-   /* Vertex shaders with static non-robust vertex input disable 4-byte
-    * attribute coalescing when legacyVertexAttributes is enabled. */
+   /* Vertex shaders with static vertex input guard 4-byte attribute coalescing
+    * with a runtime alignment check when legacyVertexAttributes is enabled. */
    HK_FEAT_LEGACY_VERTEX_ATTRIBUTES = BITFIELD_BIT(13),
 
    /* Ray-query shaders may choose a different SCS layout when
@@ -26480,13 +26480,15 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                };
 
                /* Static vertex input compiles before vb.addr/vb.range are
-                * known: gate coalescing on non-robust vertex inputs, disabled
-                * legacyVertexAttributes, and a spec-guaranteed 4-byte-aligned
-                * binding (any attribute on that binding with a 4-byte-aligned
-                * offset and >=4-byte fetch element alignment). */
+                * known: when robust bounds or 4-byte base alignment cannot be
+                * proven statically (robustness enabled — or !soft_fault, which
+                * lower_vbo() promotes to AGX_ROBUSTNESS_GL so
+                * coalesce_runtime_bounds takes effect — legacyVertexAttributes,
+                * or a binding without a 4-byte-aligned >=4-byte attribute), arm
+                * runtime fast/slow checks in agx_nir_lower_vbo_raw() rather
+                * than disabling coalescing. */
                uint32_t binding_align4_mask = 0;
-               if (agx_rs.level == AGX_ROBUSTNESS_DISABLED &&
-                   !dev->vk.enabled_features.legacyVertexAttributes) {
+               if (!dev->vk.enabled_features.legacyVertexAttributes) {
                   for (unsigned a = 0; a < AGX_MAX_ATTRIBS; ++a) {
                      const struct agx_velem_key *k = &key->vs.attribs[a];
                      if (!k->format || !k->has_binding || !k->has_offset ||
@@ -26499,10 +26501,17 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
                         binding_align4_mask |= BITFIELD_BIT(k->binding);
                   }
                }
+               const bool runtime_bounds =
+                  agx_rs.level != AGX_ROBUSTNESS_DISABLED || !agx_rs.soft_fault;
                for (unsigned s = 0; s < AGX_MAX_ATTRIBS; ++s) {
-                  if (!attribs[s].has_binding ||
-                      !(binding_align4_mask & BITFIELD_BIT(attribs[s].binding)))
+                  if (!attribs[s].has_binding || !attribs[s].has_offset) {
                      attribs[s].has_offset = false;
+                     continue;
+                  }
+                  attribs[s].coalesce_runtime_bounds = runtime_bounds;
+                  attribs[s].coalesce_runtime_align =
+                     dev->vk.enabled_features.legacyVertexAttributes ||
+                     !(binding_align4_mask & BITFIELD_BIT(attribs[s].binding));
                }
 
                if (hk_chip_raw_vbo_fetch(dev->dev.chip))

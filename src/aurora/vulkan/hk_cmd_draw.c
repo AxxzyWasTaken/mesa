@@ -24406,14 +24406,17 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
                     "32-bit attribute/binding masks");
       const uint64_t attribs_read = sw_vs->info.vs.attribs_read;
       /* Coalescing reads 32-bit-aligned chunks across adjacent attributes in
-       * one binding: require non-robust vertex inputs (matching Vulkan OOB
-       * rules without runtime per-attribute clamp equality), disabled
-       * legacyVertexAttributes (so dynamic VB rebinds cannot drop 4-byte
-       * alignment without invalidating the fast-link key), and a binding
-       * guaranteed 4-byte aligned by Vulkan format alignment rules. */
-      const bool check_align4 =
-         key->prolog.robustness.level == AGX_ROBUSTNESS_DISABLED &&
-         !dev->vk.enabled_features.legacyVertexAttributes;
+       * one binding. When robustness is enabled (or !soft_fault, which
+       * lower_vbo() promotes to AGX_ROBUSTNESS_GL so coalesce_runtime_bounds
+       * takes effect), legacyVertexAttributes is enabled, or the binding lacks
+       * a spec-proven 4-byte-aligned >=4-byte attribute, arm the corresponding
+       * runtime fast/slow check in agx_nir_lower_vbo_raw() rather than
+       * disabling coalescing. */
+      const bool legacy_va = dev->vk.enabled_features.legacyVertexAttributes;
+      const bool check_align4 = !legacy_va;
+      const bool runtime_bounds =
+         key->prolog.robustness.level != AGX_ROBUSTNESS_DISABLED ||
+         !key->prolog.robustness.soft_fault;
       uint32_t binding_align4_mask = 0;
       uint32_t has_offset_slots = 0;
       uint32_t used_bindings_mask = 0;
@@ -24467,7 +24470,7 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
          }
 
          const bool has_offset =
-            check_align4 && attr.binding < 32 && attr.offset <= UINT16_MAX;
+            attr.binding < 32 && attr.offset <= UINT16_MAX;
          key->prolog.attribs[slot] = (struct agx_velem_key){
             .format = pfmt,
             .stride = vi_binding_strides[attr.binding],
@@ -24477,6 +24480,8 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
             .has_binding = attr.binding < 32,
             .offset = attr.offset,
             .has_offset = has_offset,
+            .coalesce_runtime_bounds = has_offset && runtime_bounds,
+            .coalesce_runtime_align = has_offset && legacy_va,
             .unaligned = unaligned,
          };
          if (has_offset) {
@@ -24485,11 +24490,12 @@ hk_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs, bool hw,
          }
       }
 
-      if (unlikely((used_bindings_mask & ~binding_align4_mask) != 0)) {
+      if (unlikely(check_align4 &&
+                   (used_bindings_mask & ~binding_align4_mask) != 0)) {
          u_foreach_bit(slot, has_offset_slots) {
             const unsigned b = key->prolog.attribs[slot].binding;
             if (!(binding_align4_mask & BITFIELD_BIT(b)))
-               key->prolog.attribs[slot].has_offset = false;
+               key->prolog.attribs[slot].coalesce_runtime_align = true;
          }
       }
    }
@@ -24519,6 +24525,8 @@ hk_vs_link_key_generated_vb(const struct hk_shader *sw_vs,
       attrib->stride = 0;
       attrib->stride_in_base = true;
       attrib->has_offset = false;
+      attrib->coalesce_runtime_bounds = false;
+      attrib->coalesce_runtime_align = false;
       attrib->unaligned = legacy && ifmt != PIPE_FORMAT_NONE &&
                           util_format_get_blocksize(ifmt) > 1;
    }

@@ -389,9 +389,12 @@ reference_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs,
             key->prolog.attribs[slot].unaligned = true;
       }
 
+      const bool legacy_va = dev->vk.enabled_features.legacyVertexAttributes;
+      const bool runtime_bounds =
+         key->prolog.robustness.level != AGX_ROBUSTNESS_DISABLED ||
+         !key->prolog.robustness.soft_fault;
       uint32_t binding_align4_mask = 0;
-      if (key->prolog.robustness.level == AGX_ROBUSTNESS_DISABLED &&
-          !dev->vk.enabled_features.legacyVertexAttributes) {
+      if (!legacy_va) {
          u_foreach_bit(a, vi->attributes_valid) {
             const struct vk_vertex_attribute_state attr = vi->attributes[a];
             if (attr.binding >= 32 || (attr.offset & 3u) != 0)
@@ -409,8 +412,13 @@ reference_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs,
          unsigned slot = util_bitcount64(sw_vs->info.vs.attribs_read &
                                          BITFIELD64_MASK(a));
          const unsigned b = vi->attributes[a].binding;
-         if (b >= 32 || !(binding_align4_mask & BITFIELD_BIT(b)))
+         if (b >= 32)
             key->prolog.attribs[slot].has_offset = false;
+         if (key->prolog.attribs[slot].has_offset) {
+            key->prolog.attribs[slot].coalesce_runtime_bounds = runtime_bounds;
+            key->prolog.attribs[slot].coalesce_runtime_align =
+               legacy_va || !(binding_align4_mask & BITFIELD_BIT(b));
+         }
       }
    }
 }
@@ -449,8 +457,8 @@ test_vs_link_key_build_equivalence(void)
 
    /* Case 1: Mixed bindings:
     *  - binding 0: 2-byte attr BEFORE 4-byte attr (align4 set later in pass)
-    *  - binding 1: ONLY 1-byte / 2-byte attrs (must clear has_offset!)
-    *  - binding 2: read 2-byte attr + UNREAD 4-byte attr (must keep has_offset!)
+    *  - binding 1: ONLY 1-byte / 2-byte attrs (keeps has_offset + runtime align)
+    *  - binding 2: read 2-byte attr + UNREAD 4-byte attr (static 4B align)
     *  - binding 3: offset > UINT16_MAX (must have has_offset=false)
     *  - binding 31: instanced with divisor=3, 4-byte aligned. */
    struct vk_vertex_input_state vi;
@@ -515,31 +523,73 @@ test_vs_link_key_build_equivalence(void)
    check_vs_key_equiv(&f.dev, &vs, false, &vi, strides, NULL,
                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT);
 
-   /* Verify specific expected has_offset decisions explicitly. */
+   /* Verify specific expected has_offset and runtime-guard decisions explicitly.
+    * Default fixture has no soft-fault feature bit, so runtime_bounds is set. */
    struct hk_fast_link_key_vs key;
    hk_vs_link_key_build(&f.dev, &vs, true, MESA_PRIM_TRIANGLES, true, false,
                         AGX_INDEX_SIZE_U32, false, &vi, strides, NULL,
                         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT,
                         &key);
    CHECK(key.prolog.attribs[0].has_offset);  /* binding 0: 2B before 4B */
+   CHECK(key.prolog.attribs[0].coalesce_runtime_bounds);
+   CHECK(!key.prolog.attribs[0].coalesce_runtime_align);
    CHECK(key.prolog.attribs[0].stride == 28);
    CHECK(key.prolog.attribs[1].has_offset);  /* binding 0: 4B */
-   CHECK(!key.prolog.attribs[2].has_offset); /* binding 1: 1B/2B only */
-   CHECK(!key.prolog.attribs[3].has_offset); /* binding 1: 1B/2B only */
+   CHECK(key.prolog.attribs[1].coalesce_runtime_bounds);
+   CHECK(!key.prolog.attribs[1].coalesce_runtime_align);
+   CHECK(key.prolog.attribs[2].has_offset);  /* binding 1: 1B/2B only */
+   CHECK(key.prolog.attribs[2].coalesce_runtime_bounds);
+   CHECK(key.prolog.attribs[2].coalesce_runtime_align);
+   CHECK(key.prolog.attribs[3].has_offset);  /* binding 1: 1B/2B only */
+   CHECK(key.prolog.attribs[3].coalesce_runtime_bounds);
+   CHECK(key.prolog.attribs[3].coalesce_runtime_align);
    CHECK(key.prolog.attribs[4].has_offset);  /* binding 2: unread 4B attr 5 */
+   CHECK(key.prolog.attribs[4].coalesce_runtime_bounds);
+   CHECK(!key.prolog.attribs[4].coalesce_runtime_align);
    CHECK(!key.prolog.attribs[5].has_offset); /* binding 3: offset > UINT16_MAX */
+   CHECK(!key.prolog.attribs[5].coalesce_runtime_bounds);
+   CHECK(!key.prolog.attribs[5].coalesce_runtime_align);
    /* Slot 6 is attr 7 (not in attributes_valid), slot 7 is attr 10 (binding 31). */
    CHECK(key.prolog.attribs[6].format == PIPE_FORMAT_NONE);
    CHECK(key.prolog.attribs[7].binding == 31);
    CHECK(key.prolog.attribs[7].has_offset);
+   CHECK(key.prolog.attribs[7].coalesce_runtime_bounds);
+   CHECK(!key.prolog.attribs[7].coalesce_runtime_align);
    CHECK(key.prolog.attribs[7].instanced);
    CHECK(key.prolog.attribs[7].divisor == 3);
    CHECK(key.prolog.attribs[7].stride == 48);
 
-   /* Robust buffer access mode. */
+   /* With soft faults available and robustness disabled, runtime_bounds stays 0. */
+   f.dev.dev.params.features |= DRM_ASAHI_FEATURE_SOFT_FAULTS;
+   check_vs_key_equiv(&f.dev, &vs, true, &vi, strides, NULL,
+                      VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT);
+   hk_vs_link_key_build(&f.dev, &vs, true, MESA_PRIM_TRIANGLES, true, false,
+                        AGX_INDEX_SIZE_U32, false, &vi, strides, NULL,
+                        VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT,
+                        &key);
+   CHECK(key.prolog.attribs[0].has_offset);
+   CHECK(!key.prolog.attribs[0].coalesce_runtime_bounds);
+   CHECK(!key.prolog.attribs[0].coalesce_runtime_align);
+   CHECK(key.prolog.attribs[2].has_offset);
+   CHECK(!key.prolog.attribs[2].coalesce_runtime_bounds);
+   CHECK(key.prolog.attribs[2].coalesce_runtime_align);
+
+   /* Robust buffer access mode keeps has_offset and sets runtime_bounds. */
    f.dev.vk.enabled_features.robustBufferAccess = true;
    check_vs_key_equiv(&f.dev, &vs, true, &vi, strides, NULL,
                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT);
+   hk_vs_link_key_build(&f.dev, &vs, true, MESA_PRIM_TRIANGLES, true, false,
+                        AGX_INDEX_SIZE_U32, false, &vi, strides, NULL,
+                        VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT,
+                        &key);
+   CHECK(key.prolog.attribs[0].has_offset);
+   CHECK(key.prolog.attribs[0].coalesce_runtime_bounds);
+   CHECK(!key.prolog.attribs[0].coalesce_runtime_align);
+   CHECK(key.prolog.attribs[2].has_offset);
+   CHECK(key.prolog.attribs[2].coalesce_runtime_bounds);
+   CHECK(key.prolog.attribs[2].coalesce_runtime_align);
+   CHECK(!key.prolog.attribs[5].has_offset);
+   CHECK(!key.prolog.attribs[5].coalesce_runtime_bounds);
    f.dev.vk.enabled_features.robustBufferAccess = false;
 
    /* Legacy vertex attributes with aligned and unaligned VBs/strides. */
@@ -555,7 +605,17 @@ test_vs_link_key_build_equivalence(void)
    f.dev.vk.enabled_features.legacyVertexAttributes = true;
    check_vs_key_equiv(&f.dev, &vs, true, &vi, strides, vb,
                       VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT);
+   hk_vs_link_key_build(&f.dev, &vs, true, MESA_PRIM_TRIANGLES, true, false,
+                        AGX_INDEX_SIZE_U32, false, &vi, strides, vb,
+                        VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DEVICE_DEFAULT_EXT,
+                        &key);
+   CHECK(key.prolog.attribs[0].has_offset);
+   CHECK(!key.prolog.attribs[0].coalesce_runtime_bounds);
+   CHECK(key.prolog.attribs[0].coalesce_runtime_align);
+   CHECK(!key.prolog.attribs[5].has_offset);
+   CHECK(!key.prolog.attribs[5].coalesce_runtime_align);
    f.dev.vk.enabled_features.legacyVertexAttributes = false;
+   f.dev.dev.params.features &= ~DRM_ASAHI_FEATURE_SOFT_FAULTS;
 
    printf("PASS test_vs_link_key_build_equivalence\n");
 }
