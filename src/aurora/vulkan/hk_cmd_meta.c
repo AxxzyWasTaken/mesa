@@ -22,6 +22,7 @@
 #include "hk_device.h"
 #include "hk_draw_coverage.h"
 #include "hk_entrypoints.h"
+#include "hk_fs2cs.h"
 #include "hk_agx3b_compression.h"
 #include "hk_agx3b_decompress.h"
 #include "hk_agx3b_meta_copy_core.h"
@@ -5389,12 +5390,26 @@ hk_1to1_rgba8_blit_region_mode(const struct hk_device *dev,
    return HK_1TO1_BLIT_MODE_RAW_GPU_TILED;
 }
 
+static inline bool
+hk_cmd_queue_has_graphics(const struct hk_cmd_buffer *cmd)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (agx_compute_only(&dev->dev) || !cmd->vk.pool)
+      return false;
+
+   const struct hk_physical_device *pdev = hk_device_physical(dev);
+   const uint32_t family = cmd->vk.pool->queue_family_index;
+   return family < pdev->queue_family_count &&
+          (pdev->queue_families[family].queue_flags & VK_QUEUE_GRAPHICS_BIT);
+}
+
 static bool
-hk_1to1_rgba8_blit_supported(const struct hk_device *dev,
+hk_1to1_rgba8_blit_supported(const struct hk_cmd_buffer *cmd,
                              const struct hk_image *src,
                              const struct hk_image *dst,
                              const VkBlitImageInfo2 *info)
 {
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const enum agx_chip chip = dev->dev.chip;
    if (!(hk_g17p_block_mip_supported(chip) || agx_chip_hal300_path(chip)) ||
        info->regionCount == 0 ||
@@ -5447,12 +5462,29 @@ hk_1to1_rgba8_blit_supported(const struct hk_device *dev,
                                   dst_base, dst_layout->size_B)))
       return false;
 
+   const bool queue_has_graphics = hk_cmd_queue_has_graphics(cmd);
+   const uint64_t max_gen10_pixels = hk_fs2cs_max_pixels(chip);
+
    for (uint32_t r = 0; r < info->regionCount; ++r) {
       const VkImageBlit2 *region = &info->pRegions[r];
       struct hk_1to1_rgba8_blit_plan plan;
-      if (hk_1to1_rgba8_blit_region_mode(dev, src, dst, region, &plan) ==
-          HK_1TO1_BLIT_MODE_UNSUPPORTED)
+      const enum hk_1to1_rgba8_blit_mode mode =
+         hk_1to1_rgba8_blit_region_mode(dev, src, dst, region, &plan);
+      if (mode == HK_1TO1_BLIT_MODE_UNSUPPORTED)
          return false;
+
+      if (mode == HK_1TO1_BLIT_MODE_GEN10 && queue_has_graphics) {
+         const uint32_t layers =
+            vk_image_subresource_layer_count(&dst->vk, &region->dstSubresource);
+         const uint64_t slice_px = (uint64_t)plan.width * plan.height;
+         const uint64_t pass_px =
+            layers && slice_px > UINT64_MAX / layers
+               ? UINT64_MAX
+               : slice_px * layers;
+         if (hk_gen10_compressed_transfer_use_tile_pass(
+                pass_px, max_gen10_pixels, true))
+            return false;
+      }
 
       if (src == dst) {
          const uint32_t dl = region->dstSubresource.mipLevel;
@@ -5853,7 +5885,7 @@ hk_xfer_blitimage2(VkCommandBuffer commandBuffer,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    perf_debug(cmd, "Blit image");
 
-   if (hk_1to1_rgba8_blit_supported(dev, src_image, dst_image,
+   if (hk_1to1_rgba8_blit_supported(cmd, src_image, dst_image,
                                     pBlitImageInfo)) {
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -10674,11 +10706,12 @@ hk_agx3_gen10_copy_image_pipeline(
 }
 
 static bool
-hk_agx3_gen10_copy_compressed_image_supported(const struct hk_device *dev,
+hk_agx3_gen10_copy_compressed_image_supported(const struct hk_cmd_buffer *cmd,
                                               const struct hk_image *src,
                                               const struct hk_image *dst,
                                               const VkCopyImageInfo2 *info)
 {
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool src_is_3d = src->vk.image_type == VK_IMAGE_TYPE_3D;
    const bool dst_is_3d = dst->vk.image_type == VK_IMAGE_TYPE_3D;
    if (!hk_agx3_compressed_buf2img_chip_supported(dev->dev.chip) ||
@@ -10760,6 +10793,10 @@ hk_agx3_gen10_copy_compressed_image_supported(const struct hk_device *dev,
       dev->vk.physical->properties.maxComputeWorkGroupCount[1];
    if (!max_gx || !max_gy)
       return false;
+
+   const bool queue_has_graphics = hk_cmd_queue_has_graphics(cmd);
+   const uint64_t max_gen10_pixels = hk_fs2cs_max_pixels(dev->dev.chip);
+   const bool array_to_volume = src_is_3d != dst_is_3d;
 
    for (uint32_t r = 0; r < info->regionCount; ++r) {
       const VkImageCopy2 *region = &info->pRegions[r];
@@ -10847,6 +10884,18 @@ hk_agx3_gen10_copy_compressed_image_supported(const struct hk_device *dev,
                                         plan.width_el, plan.height_el,
                                         max_gx, max_gy, &grid))
          return false;
+
+      if (queue_has_graphics) {
+         const uint64_t slice_px = (uint64_t)plan.width_el * plan.height_el;
+         const uint32_t pass_slices = array_to_volume ? 1u : dst_slices;
+         const uint64_t pass_px =
+            pass_slices && slice_px > UINT64_MAX / pass_slices
+               ? UINT64_MAX
+               : slice_px * pass_slices;
+         if (hk_gen10_compressed_transfer_use_tile_pass(
+                pass_px, max_gen10_pixels, true))
+            return false;
+      }
 
       if (src == dst) {
          for (uint32_t s = 0; s < info->regionCount; ++s) {
@@ -13385,7 +13434,7 @@ hk_xfer_copyimage2(VkCommandBuffer commandBuffer,
       return;
 
    if (hk_agx3_gen10_copy_compressed_image_supported(
-          dev, src_image, dst_image, pCopyImageInfo)) {
+          cmd, src_image, dst_image, pCopyImageInfo)) {
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       hk_agx3_gen10_copy_compressed_image(cmd, src_image, dst_image,
