@@ -823,6 +823,334 @@ test_no_speculative_div_or_dyn_pc(bool use_dyn_pc)
    ralloc_free(b.shader);
 }
 
+static unsigned
+count_load_agx_in_cf(nir_cf_node *root, unsigned *vec4_out)
+{
+   unsigned total = 0, vec4 = 0;
+   nir_foreach_block_in_cf_node(block, root) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_agx) {
+            total++;
+            if (intr->def.num_components == 4)
+               vec4++;
+         }
+      }
+   }
+   if (vec4_out)
+      *vec4_out = vec4;
+   return total;
+}
+
+/* 2D clamped stencil (stereo pattern): outer d += 4, inner single-block
+ * bottom-tested dy = -5..5, clamped sy/lx/rx, consecutive R8_UINT load_agx. */
+static void
+test_clamp_unswitch_2d_and_r8_merge(void)
+{
+   static const nir_shader_compiler_options opts = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &opts,
+                                                  "unswitch_clamps_2d");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *w_m1 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+   nir_def *h_m1 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4));
+   nir_def *pitch = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8));
+   nir_def *disp = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 12));
+   nir_def *left_ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 16));
+   nir_def *right_ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 24));
+   nir_def *out_ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 32));
+
+   nir_variable *acc_var = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_variable *d_var = nir_local_variable_create(b.impl, glsl_int_type(), "d");
+   nir_variable *dy_var = nir_local_variable_create(b.impl, glsl_int_type(), "dy");
+   nir_store_var(&b, acc_var, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, d_var, nir_imm_int(&b, 0), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *d = nir_load_var(&b, d_var);
+      nir_push_if(&b, nir_ige(&b, d, disp));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_store_var(&b, dy_var, nir_imm_int(&b, -5), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *dy = nir_load_var(&b, dy_var);
+         nir_def *sy = nir_imin(&b, nir_imax(&b, nir_iadd(&b, y, dy), nir_imm_int(&b, 0)), h_m1);
+         nir_def *row = nir_imul(&b, sy, pitch);
+         nir_def *sum = nir_load_var(&b, acc_var);
+         for (int dx = -2; dx <= 1; ++dx) {
+            nir_def *lx = nir_imin(&b, nir_imax(&b, nir_iadd_imm(&b, x, dx), nir_imm_int(&b, 0)), w_m1);
+            nir_def *rx = nir_imin(&b, nir_imax(&b, nir_isub(&b, nir_iadd_imm(&b, x, dx), d), nir_imm_int(&b, 0)), w_m1);
+            nir_def *lv = nir_load_agx(&b, 1, 16, left_ptr, nir_iadd(&b, row, lx),
+                                       .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_IN_BOUNDS,
+                                       .base = 0, .format = PIPE_FORMAT_R8_UINT, .sign_extend = false);
+            nir_def *rv = nir_load_agx(&b, 1, 16, right_ptr, nir_iadd(&b, row, rx),
+                                       .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_IN_BOUNDS,
+                                       .base = 0, .format = PIPE_FORMAT_R8_UINT, .sign_extend = false);
+            sum = nir_iadd(&b, sum, nir_iadd(&b, nir_u2u32(&b, lv), nir_u2u32(&b, rv)));
+         }
+         nir_store_var(&b, acc_var, sum, 1);
+
+         nir_def *dy_next = nir_iadd_imm(&b, dy, 1);
+         nir_store_var(&b, dy_var, dy_next, 1);
+         nir_push_if(&b, nir_ilt(&b, nir_imm_int(&b, 5), dy_next));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_store_var(&b, d_var, nir_iadd_imm(&b, d, 4), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_store_global(&b, nir_load_var(&b, acc_var), out_ptr);
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "before clamp_2d");
+
+   bool progress = agx_nir_opt_unswitch_affine_clamps(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after clamp_2d");
+   if (!progress) {
+      fprintf(stderr, "FAIL clamp_2d: expected transform\n");
+      exit(1);
+   }
+
+   nir_if *unsw = find_first_top_if(b.impl);
+   nir_loop *fast = unsw ? find_first_loop_in_list(&unsw->then_list) : NULL;
+   nir_loop *slow = unsw ? find_first_loop_in_list(&unsw->else_list) : NULL;
+   if (!fast || !slow) {
+      fprintf(stderr, "FAIL clamp_2d: missing fast/slow loop\n");
+      exit(1);
+   }
+   if (count_op_in_cf(&fast->cf_node, nir_op_imin) != 0 ||
+       count_op_in_cf(&fast->cf_node, nir_op_imax) != 0) {
+      fprintf(stderr, "FAIL clamp_2d: fast loop still has clamps\n");
+      exit(1);
+   }
+   unsigned fast_vec4 = 0;
+   unsigned fast_loads = count_load_agx_in_cf(&fast->cf_node, &fast_vec4);
+   if (fast_loads != 2 || fast_vec4 != 2) {
+      fprintf(stderr, "FAIL clamp_2d: expected 2 vec4 loads in fast loop, got %u (%u vec4)\n",
+              fast_loads, fast_vec4);
+      exit(1);
+   }
+   if (slow->control != nir_loop_control_dont_unroll || !slow->partially_unrolled) {
+      fprintf(stderr, "FAIL clamp_2d: slow loop must be dont_unroll + partially_unrolled\n");
+      exit(1);
+   }
+
+   /* Evaluate guard across interior, border, negative, and overflow edge cases. */
+   const struct {
+      uint32_t x_v, y_v, wm1_v, hm1_v, disp_v;
+      bool expect;
+      const char *desc;
+   } cases[] = {
+      { 33u, 5u, 449u, 374u, 32u, true, "interior_min_edge" },
+      { 448u, 369u, 449u, 374u, 32u, true, "interior_max_edge" },
+      { 32u, 5u, 449u, 374u, 32u, false, "left_border_rx_neg" },
+      { 449u, 5u, 449u, 374u, 32u, false, "right_border_x_plus_1" },
+      { 100u, 4u, 449u, 374u, 32u, false, "top_border_y_minus_5" },
+      { 100u, 370u, 449u, 374u, 32u, false, "bottom_border_y_plus_5" },
+      { 100u, 100u, 0xffffffffu, 374u, 32u, false, "negative_w_m1" },
+      { 100u, 100u, 449u, 374u, 0u, false, "zero_disp" },
+      { 100u, 100u, 0x7fffffffu, 374u, 0x7ffffffeu, false, "disp_inc_overflow" },
+      { 0x80000000u, 100u, 0x7fffffffu, 374u, 32u, false, "x_int32_min" },
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+      nir_shader *cl = nir_shader_clone(NULL, b.shader);
+      nir_function_impl *impl = nir_shader_get_entrypoint(cl);
+      nir_builder cb = nir_builder_create(impl);
+      nir_foreach_block(blk, impl) {
+         nir_foreach_instr_safe(ins, blk) {
+            if (ins->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
+            if (intr->intrinsic == nir_intrinsic_load_global_invocation_id) {
+               cb.cursor = nir_before_instr(ins);
+               nir_def_replace(&intr->def,
+                               nir_imm_ivec3(&cb, (int)cases[c].x_v, (int)cases[c].y_v, 0));
+            } else if (intr->intrinsic == nir_intrinsic_load_push_constant &&
+                       intr->def.bit_size == 32) {
+               uint32_t off = nir_src_as_uint(intr->src[0]);
+               uint32_t val = 512u;
+               if (off == 0) val = cases[c].wm1_v;
+               else if (off == 4) val = cases[c].hm1_v;
+               else if (off == 12) val = cases[c].disp_v;
+               cb.cursor = nir_before_instr(ins);
+               nir_def_replace(&intr->def, nir_imm_int(&cb, (int)val));
+            }
+         }
+      }
+      bool p2;
+      do {
+         p2 = false;
+         p2 |= nir_opt_constant_folding(cl);
+         p2 |= nir_opt_copy_prop(cl);
+         p2 |= nir_opt_dce(cl);
+      } while (p2);
+      nir_if *u = find_first_top_if(impl);
+      if (!u || !nir_src_is_const(u->condition) ||
+          nir_src_as_bool(u->condition) != cases[c].expect) {
+         fprintf(stderr, "FAIL clamp_2d guard %s: expected %d\n",
+                 cases[c].desc, cases[c].expect);
+         exit(1);
+      }
+      ralloc_free(cl);
+   }
+   ralloc_free(b.shader);
+}
+
+/* Negative tests for clamp unswitching and R8 load merging:
+ *  - mode 0: invariant-only clamps (varying_clamps == 0) must not unswitch.
+ *  - mode 1: barrier between consecutive R8_UINT loads prevents merging.
+ *  - mode 2: missing ACCESS_IN_BOUNDS on R8_UINT loads prevents merging. */
+static void
+test_clamp_negatives(unsigned mode)
+{
+   static const nir_shader_compiler_options opts = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &opts,
+                                                  "unswitch_clamps_neg");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *w_m1 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+   nir_def *n = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4));
+   nir_def *ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 16));
+
+   nir_variable *acc_var = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_variable *k_var = nir_local_variable_create(b.impl, glsl_int_type(), "k");
+   nir_store_var(&b, acc_var, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, k_var, nir_imm_int(&b, 0), 1);
+
+   enum gl_access_qualifier acc =
+      ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+      (mode == 2 ? 0 : ACCESS_IN_BOUNDS);
+
+   nir_push_loop(&b);
+   {
+      nir_def *k = nir_load_var(&b, k_var);
+      nir_push_if(&b, nir_ige(&b, k, n));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *base = mode == 0 ? x : nir_iadd(&b, x, k);
+      nir_def *c0 = nir_imin(&b, nir_imax(&b, base, nir_imm_int(&b, 0)), w_m1);
+      nir_def *c1 = nir_imin(&b, nir_imax(&b, nir_iadd_imm(&b, base, 1), nir_imm_int(&b, 0)), w_m1);
+      nir_def *v0 = nir_load_agx(&b, 1, 16, ptr, c0, .access = acc,
+                                 .base = 0, .format = PIPE_FORMAT_R8_UINT, .sign_extend = false);
+      if (mode == 1)
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_ssbo);
+      nir_def *v1 = nir_load_agx(&b, 1, 16, ptr, c1, .access = acc,
+                                 .base = 0, .format = PIPE_FORMAT_R8_UINT, .sign_extend = false);
+      nir_store_var(&b, acc_var,
+                    nir_iadd(&b, nir_load_var(&b, acc_var),
+                             nir_iadd(&b, nir_u2u32(&b, v0), nir_u2u32(&b, v1))), 1);
+      nir_store_var(&b, k_var, nir_iadd_imm(&b, k, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_store_global(&b, nir_load_var(&b, acc_var), ptr);
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "before clamp_neg");
+
+   bool progress = agx_nir_opt_unswitch_affine_clamps(b.shader);
+   nir_validate_shader(b.shader, "after clamp_neg");
+   if (mode == 0) {
+      if (progress) {
+         fprintf(stderr, "FAIL clamp_neg mode 0: invariant-only clamps should not unswitch\n");
+         exit(1);
+      }
+   } else {
+      if (mode == 1 && progress) {
+         fprintf(stderr, "FAIL clamp_neg mode 1: barrier in loop should block unswitch\n");
+         exit(1);
+      }
+      if (mode == 2 && progress) {
+         fprintf(stderr, "FAIL clamp_neg mode 2: non-in-bounds loads must not unswitch or merge\n");
+         exit(1);
+      }
+   }
+   ralloc_free(b.shader);
+}
+
+/* Regression: duplicate offsets in the same R8_UINT load group (e.g. unrolled
+ * stereo stencil (x + dx) - d across d = 0..1 producing offsets [1, 0, 1, 0]
+ * with immediate per-load uses) must preserve SSA dominance when merged. */
+static void
+test_clamp_duplicate_offset_dominance(void)
+{
+   static const nir_shader_compiler_options opts = {0};
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &opts,
+                                                  "unswitch_clamps_dup_off");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *w_m1 = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+   nir_def *disp = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4));
+   nir_def *ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 16));
+   nir_def *out_ptr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 24));
+
+   nir_variable *acc_var = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_variable *d_var = nir_local_variable_create(b.impl, glsl_int_type(), "d");
+   nir_store_var(&b, acc_var, nir_imm_int(&b, 0), 1);
+   nir_store_var(&b, d_var, nir_imm_int(&b, 0), 1);
+
+   enum gl_access_qualifier acc =
+      ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_IN_BOUNDS;
+
+   nir_push_loop(&b);
+   {
+      nir_def *d = nir_load_var(&b, d_var);
+      nir_push_if(&b, nir_ige(&b, d, disp));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      /* Offsets [1, 0, 1, 0] in program order, each immediately consumed by an
+       * ALU use before the next load (minimal reproducer for unstable sort). */
+      const int32_t offs[4] = { 1, 0, 1, 0 };
+      nir_def *sum = nir_load_var(&b, acc_var);
+      for (unsigned k = 0; k < 4; ++k) {
+         nir_def *coord = nir_isub(&b, nir_iadd_imm(&b, x, offs[k]), d);
+         nir_def *cl = nir_imin(&b, nir_imax(&b, coord, nir_imm_int(&b, 0)), w_m1);
+         nir_def *v = nir_load_agx(&b, 1, 16, ptr, cl, .access = acc,
+                                   .base = 0, .format = PIPE_FORMAT_R8_UINT,
+                                   .sign_extend = false);
+         sum = nir_iadd(&b, sum, nir_u2u32(&b, v));
+      }
+      nir_store_var(&b, acc_var, sum, 1);
+      nir_store_var(&b, d_var, nir_iadd_imm(&b, d, 2), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_store_global(&b, nir_load_var(&b, acc_var), out_ptr);
+   nir_lower_vars_to_ssa(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "before clamp_dup_off");
+
+   bool progress = agx_nir_opt_unswitch_affine_clamps(b.shader);
+   nir_validate_shader(b.shader, "after clamp_dup_off");
+   if (!progress) {
+      fprintf(stderr, "FAIL clamp_dup_off: expected transform\n");
+      exit(1);
+   }
+   nir_if *unsw = find_first_top_if(b.impl);
+   nir_loop *fast = unsw ? find_first_loop_in_list(&unsw->then_list) : NULL;
+   unsigned fast_vec4 = 0;
+   unsigned fast_loads = fast ? count_load_agx_in_cf(&fast->cf_node, &fast_vec4) : 0;
+   if (fast_loads != 1) {
+      fprintf(stderr, "FAIL clamp_dup_off: expected 1 merged vec2 load in fast loop, got %u\n",
+              fast_loads);
+      exit(1);
+   }
+   ralloc_free(b.shader);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -860,6 +1188,15 @@ main(int argc, char **argv)
       test_no_speculative_div_or_dyn_pc(false);
    if (!only || strcmp(only, "spec_dyn_pc") == 0)
       test_no_speculative_div_or_dyn_pc(true);
+   if (!only || strcmp(only, "clamp_2d") == 0)
+      test_clamp_unswitch_2d_and_r8_merge();
+   if (!only || strcmp(only, "clamp_dup_off") == 0)
+      test_clamp_duplicate_offset_dominance();
+   if (!only || strcmp(only, "clamp_neg") == 0) {
+      test_clamp_negatives(0);
+      test_clamp_negatives(1);
+      test_clamp_negatives(2);
+   }
    glsl_type_singleton_decref();
    return 0;
 }

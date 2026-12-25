@@ -97,6 +97,7 @@ bool agx_nir_unswitch_wrapped_coords(struct nir_shader *shader);
 bool agx_nir_unswitch_uniform_mode(struct nir_shader *shader);
 bool agx_nir_fuse_sum_addend(struct nir_shader *shader, bool agx3b);
 bool agx_nir_share_linear_sums(struct nir_shader *shader);
+bool agx_nir_opt_shared_reductions(struct nir_shader *shader);
 bool agx_nir_opt_factor_sums(struct nir_shader *shader);
 bool agx_nir_opt_factor_blends(struct nir_shader *shader);
 bool agx_nir_opt_finite_checks(struct nir_shader *shader);
@@ -615,6 +616,7 @@ bool agx_nir_opt_u8x4_hsum(struct nir_shader *shader);
 bool agx_nir_opt_uniform_stride_chains(struct nir_shader *shader,
                                        bool no_textures);
 bool agx_nir_opt_unswitch_affine_bounds(struct nir_shader *shader);
+bool agx_nir_opt_unswitch_affine_clamps(struct nir_shader *shader);
 bool agx_nir_shrink_memory_loads(struct nir_shader *nir, bool byte_offsets);
 
 bool agx_nir_merge_global_words(struct nir_shader *shader);

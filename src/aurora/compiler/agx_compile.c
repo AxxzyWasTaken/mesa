@@ -17513,6 +17513,20 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       }
    }
 
+   if (has_loops && !fast_compile && !nir->info.internal) {
+      bool unswitched_clamps = false;
+      NIR_PASS(unswitched_clamps, nir, agx_nir_opt_unswitch_affine_clamps);
+      if (unswitched_clamps) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_algebraic);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
    /* Only lower int64 after optimizing address arithmetic, so that u2u64/i2i64
     * conversions remain. Lower any 64-bit multiplies left over from address
     * lowering while u2u64/i2i64 are still intact so widened 32x32->64 products
@@ -18134,6 +18148,13 @@ pre_preamble:
       bool rle_opt = false;
       NIR_PASS(rle_opt, nir, agx_nir_opt_run_length_threshold);
       if (rle_opt) {
+         late_progress = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+      bool shared_red = false;
+      NIR_PASS(shared_red, nir, agx_nir_opt_shared_reductions);
+      if (shared_red) {
          late_progress = true;
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_dce);

@@ -72,9 +72,9 @@ match_bool_src(nir_scalar s, struct run_cond *out)
 
 /* Match run_0 == (c_0 ? 1 : 0). */
 static bool
-match_run_base(nir_def *def, struct run_cond *cond_out)
+match_run_base_scalar(nir_scalar s, struct run_cond *cond_out)
 {
-   nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(def, 0));
+   s = nir_scalar_chase_movs(s);
    if (!nir_scalar_is_alu(s) || s.def->num_components != 1)
       return false;
 
@@ -99,6 +99,12 @@ match_run_base(nir_def *def, struct run_cond *cond_out)
    return false;
 }
 
+static bool
+match_run_base(nir_def *def, struct run_cond *cond_out)
+{
+   return match_run_base_scalar(nir_get_scalar(def, 0), cond_out);
+}
+
 /* Match run_0 or max(0, run_0). */
 static bool
 match_max_base(nir_def *def, struct run_cond *cond_out)
@@ -117,9 +123,9 @@ match_max_base(nir_def *def, struct run_cond *cond_out)
    nir_scalar a = nir_scalar_chase_alu_src(s, 0);
    nir_scalar b = nir_scalar_chase_alu_src(s, 1);
    if (is_const_uint(a, 0))
-      return match_run_base(b.def, cond_out);
+      return match_run_base_scalar(b, cond_out);
    if (is_const_uint(b, 0))
-      return match_run_base(a.def, cond_out);
+      return match_run_base_scalar(a, cond_out);
    return false;
 }
 
