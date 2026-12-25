@@ -15129,7 +15129,7 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
    if (!defer_border_merge && !nir->info.internal &&
        agx_encoding_is_agx3(agx_chip_isa_encoding(dev->dev.chip))) {
       bool tail_merged = false;
-      NIR_PASS(tail_merged, nir, agx_nir_opt_tail_merge_if);
+      NIR_PASS(tail_merged, nir, agx_nir_opt_tail_merge_if_ex, false);
       if (tail_merged) {
          NIR_PASS(_, nir, nir_opt_dead_cf);
          NIR_PASS(_, nir, nir_opt_copy_prop);

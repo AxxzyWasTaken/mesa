@@ -17202,10 +17202,13 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    /* Sink large structurally isomorphic if/else suffixes after set_speculate
     * (so soft-fault loads carry ACCESS_CAN_SPECULATE for hoisting tiny
     * unmatched nested-block load prefixes) and before vectorization, address
-    * lowering, and preamble formation. */
+    * lowering, and preamble formation. Defer switch reconstruction and outlier
+    * arm rotation until after peephole_select, flatten_loads, and guard_chains
+    * so small sequential material checks flatten cleanly and independent loads
+    * still hoist/coalesce across sequential guards. */
    if (!single_block && !nir->info.internal) {
       bool tail_merged = false;
-      NIR_PASS(tail_merged, nir, agx_nir_opt_tail_merge_if);
+      NIR_PASS(tail_merged, nir, agx_nir_opt_tail_merge_if_ex, false);
       if (tail_merged) {
          spec_progress = true;
          NIR_PASS(_, nir, nir_opt_dead_cf);
@@ -17286,6 +17289,29 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
          NIR_PASS(_, nir, nir_opt_algebraic);
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
+
+   /* Reconstruct nested if/else switches and rotate tiny outlier arms once
+    * peephole_select, flatten_loads, and guard_chains have already flattened
+    * small sequential branches and hoisted/coalesced independent guards.
+    * Re-run suffix/DAG tail-merging only when switch normalization reshaped
+    * control flow. */
+   if (!single_block && !nir->info.internal) {
+      bool switch_norm = false;
+      NIR_PASS(switch_norm, nir, agx_nir_opt_normalize_switch_cf);
+      if (switch_norm) {
+         NIR_PASS(_, nir, agx_nir_opt_tail_merge_if_ex, false);
+         spec_progress = true;
+         NIR_PASS(_, nir, nir_opt_dead_cf);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, agx_nir_opt_trivial_bcsel_and_non_uniform);
+         nir_divergence_analysis(nir);
+         has_loops = agx_nir_has_loop(nir);
+         single_block = !has_loops && agx_nir_is_single_block(nir);
       }
    }
 
