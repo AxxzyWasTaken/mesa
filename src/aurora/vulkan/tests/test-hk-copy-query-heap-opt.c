@@ -113,13 +113,70 @@ test_copy_update_opt(void)
 
    /* Same mip level, overlapping 32x16 tile footprint: barrier required. */
    struct hk_agx3_compressed_buf2img_rect overlap = {
-      .level = 0, .tile_x0 = 32, .tile_y0 = 16, .groups_x = 1, .groups_y = 1,
+      .level = 0, .layer = 0, .tile_x0 = 32, .tile_y0 = 16, .groups_x = 1,
+      .groups_y = 1,
    };
    assert(hk_agx3_compressed_buf2img_needs_barrier(batch, batch_count, 64,
                                                    &overlap));
 
+   /* Same mip level and identical tile footprint, different layer: no barrier. */
+   struct hk_agx3_compressed_buf2img_rect other_layer = overlap;
+   other_layer.layer = 1;
+   assert(!hk_agx3_compressed_buf2img_needs_barrier(batch, batch_count, 64,
+                                                    &other_layer));
+   batch[batch_count++] = other_layer;
+   assert(hk_agx3_compressed_buf2img_needs_barrier(batch, batch_count, 64,
+                                                   &other_layer));
+
    /* Capacity cap forces a conservative barrier. */
    assert(hk_agx3_compressed_buf2img_needs_barrier(batch, 3, 3, &t0));
+
+   /* Gen10 compressed-destination 16x16 copy barrier planner: distinct
+    * (level, layer) slices and disjoint 16x16 tiles never conflict;
+    * overlapping tiles on the same (level, layer) or full batch force one. */
+   struct hk_agx3_gen10_copy_rect copy_batch[64];
+   uint32_t copy_count = 0;
+   struct hk_agx3_gen10_copy_rect c0 = {
+      .level = 0, .layer = 0, .tile_x0 = 0, .tile_y0 = 0, .groups_x = 1,
+      .groups_y = 1,
+   };
+   struct hk_agx3_gen10_copy_rect c1 = {
+      .level = 0, .layer = 0, .tile_x0 = 16, .tile_y0 = 0, .groups_x = 1,
+      .groups_y = 1,
+   };
+   struct hk_agx3_gen10_copy_rect c2 = {
+      .level = 0, .layer = 0, .tile_x0 = 0, .tile_y0 = 16, .groups_x = 2,
+      .groups_y = 1,
+   };
+   struct hk_agx3_gen10_copy_rect c_mip = {
+      .level = 1, .layer = 0, .tile_x0 = 0, .tile_y0 = 0, .groups_x = 2,
+      .groups_y = 2,
+   };
+   struct hk_agx3_gen10_copy_rect c_layer = {
+      .level = 0, .layer = 1, .tile_x0 = 0, .tile_y0 = 0, .groups_x = 2,
+      .groups_y = 2,
+   };
+   assert(!hk_agx3_gen10_copy_needs_barrier(copy_batch, copy_count, 64, &c0));
+   copy_batch[copy_count++] = c0;
+   assert(!hk_agx3_gen10_copy_needs_barrier(copy_batch, copy_count, 64, &c1));
+   copy_batch[copy_count++] = c1;
+   assert(!hk_agx3_gen10_copy_needs_barrier(copy_batch, copy_count, 64, &c2));
+   copy_batch[copy_count++] = c2;
+   assert(!hk_agx3_gen10_copy_needs_barrier(copy_batch, copy_count, 64, &c_mip));
+   copy_batch[copy_count++] = c_mip;
+   assert(!hk_agx3_gen10_copy_needs_barrier(copy_batch, copy_count, 64, &c_layer));
+   copy_batch[copy_count++] = c_layer;
+
+   struct hk_agx3_gen10_copy_rect c_overlap = {
+      .level = 0, .layer = 0, .tile_x0 = 16, .tile_y0 = 16, .groups_x = 1,
+      .groups_y = 1,
+   };
+   assert(hk_agx3_gen10_copy_needs_barrier(copy_batch, copy_count, 64,
+                                           &c_overlap));
+   assert(hk_agx3_gen10_copy_needs_barrier(copy_batch, copy_count, 64,
+                                           &c_layer));
+   assert(hk_agx3_gen10_copy_needs_barrier(copy_batch, copy_count, copy_count,
+                                           &c0));
 
    /* View cache key equality. */
    struct hk_meta_copy_view_key vk0 = {

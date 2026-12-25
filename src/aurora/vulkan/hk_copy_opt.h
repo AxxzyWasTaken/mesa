@@ -72,11 +72,13 @@ hk_copy_buffer_can_coalesce(const VkBufferCopy2 *cur, const VkBufferCopy2 *next)
 }
 
 /* Workgroup tile footprint of one AGX3 Gen10 compressed 2D buffer-to-image
- * upload region. Each workgroup writes 32x16 texels aligned to 16x16
- * compression blocks, so regions on different mip levels or with disjoint
- * 32x16 workgroup footprints touch disjoint data and compression metadata. */
+ * upload slice. Each workgroup writes 32x16 texels aligned to 16x16
+ * compression blocks, so slices on different (mip, layer) subresources or with
+ * disjoint 32x16 workgroup footprints touch disjoint data and compression
+ * metadata. */
 struct hk_agx3_compressed_buf2img_rect {
    uint32_t level;
+   uint32_t layer;
    uint32_t tile_x0;
    uint32_t tile_y0;
    uint32_t groups_x;
@@ -88,7 +90,7 @@ hk_agx3_compressed_buf2img_rects_conflict(
    const struct hk_agx3_compressed_buf2img_rect *a,
    const struct hk_agx3_compressed_buf2img_rect *b)
 {
-   if (a->level != b->level)
+   if (a->level != b->level || a->layer != b->layer)
       return false;
 
    const uint64_t a_x0 = a->tile_x0;
@@ -116,6 +118,56 @@ hk_agx3_compressed_buf2img_needs_barrier(
 
    for (uint32_t i = 0; i < batch_count; ++i) {
       if (hk_agx3_compressed_buf2img_rects_conflict(&batch[i], next))
+         return true;
+   }
+   return false;
+}
+
+/* Workgroup tile footprint of one AGX3 Gen10 compressed 2D image-copy slice.
+ * Each 16x16 workgroup aligns to 16x16 (and 16x8 for 16B) compression blocks,
+ * so slices on different (mip, layer) subresources or with disjoint 16x16
+ * workgroup footprints touch disjoint data and compression metadata. */
+struct hk_agx3_gen10_copy_rect {
+   uint32_t level;
+   uint32_t layer;
+   uint32_t tile_x0;
+   uint32_t tile_y0;
+   uint32_t groups_x;
+   uint32_t groups_y;
+};
+
+static inline bool
+hk_agx3_gen10_copy_rects_conflict(const struct hk_agx3_gen10_copy_rect *a,
+                                  const struct hk_agx3_gen10_copy_rect *b)
+{
+   if (a->level != b->level || a->layer != b->layer)
+      return false;
+
+   const uint64_t a_x0 = a->tile_x0;
+   const uint64_t a_x1 = a_x0 + (uint64_t)a->groups_x * 16u;
+   const uint64_t a_y0 = a->tile_y0;
+   const uint64_t a_y1 = a_y0 + (uint64_t)a->groups_y * 16u;
+
+   const uint64_t b_x0 = b->tile_x0;
+   const uint64_t b_x1 = b_x0 + (uint64_t)b->groups_x * 16u;
+   const uint64_t b_y0 = b->tile_y0;
+   const uint64_t b_y1 = b_y0 + (uint64_t)b->groups_y * 16u;
+
+   return a_x0 < b_x1 && b_x0 < a_x1 && a_y0 < b_y1 && b_y0 < a_y1;
+}
+
+static inline bool
+hk_agx3_gen10_copy_needs_barrier(const struct hk_agx3_gen10_copy_rect *batch,
+                                 uint32_t batch_count, uint32_t batch_cap,
+                                 const struct hk_agx3_gen10_copy_rect *next)
+{
+   if (batch_count == 0)
+      return false;
+   if (batch_count >= batch_cap)
+      return true;
+
+   for (uint32_t i = 0; i < batch_count; ++i) {
+      if (hk_agx3_gen10_copy_rects_conflict(&batch[i], next))
          return true;
    }
    return false;

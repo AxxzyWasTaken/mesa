@@ -604,10 +604,16 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
     * an UNDEFINED transition), so brl_barrier_needs_metadata_init() skips
     * discard metadata fast-clears when hk_chip_supports_compressed_storage_pbe()
     * holds. */
-   const VkImageCreateFlags allowed_flags =
+   const bool three_d = info->imageType == VK_IMAGE_TYPE_3D;
+   VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
       VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
+   if (three_d)
+      allowed_flags |= VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+                       VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT;
+   else
+      allowed_flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
 
    /* The chain may hold a format list, capture/replay descriptor data (a no-op
     * for non-sparse layout), and a zero-handle external memory structure
@@ -647,17 +653,21 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    /* Chips with agx_chip_m5_layer_operand() (G17S/G17C) keep layered storage
     * views as native 2D-array Gen10 PBE descriptors, whose mip-chain encoding
     * (agx_pbe_agx3_core.c) supports compressed levels alongside uncompressed
-    * small mip tails. Qualify B10G11R11_UFLOAT_PACK32 first; chips without a
-    * layer operand (G17G/G17D) lower layered storage to single-level
-    * compressed 3D PBE descriptors and keep mipLevels == 1. */
-   const bool native_layered_mips =
-      agx_chip_m5_layer_operand(dev->chip) &&
-      info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    * small mip tails for all qualified 1-8 byte formats. G17G/G17D lower
+    * layered storage to single-level compressed 3D PBE descriptors and
+    * (together with G18G) keep mipLevels == 1. Single-level 3D storage volumes
+    * pack directly as Gen10 compressed 3D PBE descriptors across all Gen10
+    * chips. */
+   const bool native_layered_mips = agx_chip_m5_layer_operand(dev->chip);
 
    if (!hk_chip_supports_compressed_storage_pbe(dev->chip) || plane ||
        !chain_ok ||
        (info->flags & ~allowed_flags) ||
-       info->imageType != VK_IMAGE_TYPE_2D || info->extent.depth != 1 ||
+       (info->imageType != VK_IMAGE_TYPE_2D && !three_d) ||
+       !info->extent.depth ||
+       (three_d ? (info->arrayLayers != 1 || info->mipLevels != 1 ||
+                   info->extent.depth > HK_M5_STORE_MAX_SLICES)
+                : info->extent.depth != 1) ||
        info->extent.width < 16 || info->extent.height < 16 ||
        !info->mipLevels || !info->arrayLayers ||
        ((info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
@@ -678,18 +688,25 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
                         VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)))
       return false;
 
-   /* Layered storage views on G17G/G17S pack as single-level compressed 3D
-    * PBE descriptors (agx_pbe_agx3_core.c), while G17C keeps native 2D-array
-    * PBE descriptors. Keep layered compressed storage to 1-8 byte texels whose
-    * base layer size is at least one GPU page so layers stay page-aligned
-    * (page_aligned_layers = true). */
-   if (info->arrayLayers > 1) {
+   /* Layered 2D-array storage views on G17G/G17D pack as single-level
+    * compressed 3D PBE descriptors (agx_pbe_agx3_core.c), while G17S/G17C keep
+    * native 2D-array PBE descriptors. Keep layered 2D arrays to 1-8 byte texels
+    * whose base layer size is at least one GPU page so layers stay page-aligned
+    * (page_aligned_layers = true). Single-level 3D volumes always receive
+    * page-aligned slice strides in layout.c when depth > 1; match
+    * hk_m5_color_compression_eligible() by restricting 3D to 1-8 byte formats
+    * excluding B10G11R11_UFLOAT_PACK32. */
+   if (info->arrayLayers > 1 || three_d) {
       const enum pipe_format p_format = hk_format_to_pipe_format(info->format);
       const unsigned blocksize_B =
          p_format != PIPE_FORMAT_NONE ? util_format_get_blocksize(p_format) : 0;
-      if (!blocksize_B || blocksize_B > 8 ||
+      if (!blocksize_B || blocksize_B > 8)
+         return false;
+      if (info->arrayLayers > 1 &&
           (uint64_t)info->extent.width * info->extent.height * blocksize_B <
              AIL_PAGESIZE)
+         return false;
+      if (three_d && info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32)
          return false;
    }
 
