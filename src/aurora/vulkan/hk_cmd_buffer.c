@@ -3579,9 +3579,28 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
          vk_command_buffer_set_error(&cmd->vk, patch_res);
    }
 
+   /* Deferred barriers (attachment-only, barrier-skip, and CDM read-only image
+    * barriers) were already classified by hk_render_pack_note_barrier() when
+    * recorded via vkCmdPipelineBarrier2(); folding them into cmd->sync.req at
+    * command-buffer end bumps cmd->sync.epoch for mid-recording caches but
+    * introduces no unclassified dependency for render-pack head/tail edges.
+    * Exclude command buffers using events, where hk_CmdWaitEvents2() records
+    * barriers without calling hk_render_pack_barrier_done(). */
+   const bool rpack_head_fold_clean =
+      !cmd->state.uses_events &&
+      cmd->render_pack.head_open &&
+      cmd->render_pack.head_epoch == cmd->sync.epoch;
+   const bool rpack_tail_fold_clean =
+      !cmd->state.uses_events &&
+      cmd->render_pack.tail_open &&
+      cmd->render_pack.tail_epoch == cmd->sync.epoch;
    hk_sync_fold_att_barrier(cmd);
    hk_sync_fold_barrier_skip(cmd);
    hk_sync_fold_cdm_ro_img_barriers(cmd);
+   if (rpack_head_fold_clean && cmd->render_pack.head_open)
+      cmd->render_pack.head_epoch = cmd->sync.epoch;
+   if (rpack_tail_fold_clean && cmd->render_pack.tail_open)
+      cmd->render_pack.tail_epoch = cmd->sync.epoch;
    hk_render_pack_end_cmd(cmd);
    if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
       hk_sync_assign_submit_slots(cmd);

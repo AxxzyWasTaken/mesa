@@ -6944,6 +6944,328 @@ test_deferred_clear_retain_across_compute_and_non_aliased_barriers(void)
    util_dynarray_fini(&cmd.render_pack_undef_alias_images);
 }
 
+static void
+init_rpack_fold_cmd(struct hk_device *dev, struct hk_cmd_pool *pool,
+                    struct hk_cmd_buffer *cmd)
+{
+   static uint8_t main_buf[256 * 1024];
+   static uint8_t stream_buf[256 * 1024];
+   memset(cmd, 0, sizeof(*cmd));
+   cmd->vk.base.type = VK_OBJECT_TYPE_COMMAND_BUFFER;
+   cmd->vk.base.device = &dev->vk;
+   cmd->vk.pool = &pool->vk;
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cmd->vk.state = MESA_VK_COMMAND_BUFFER_STATE_RECORDING;
+   list_inithead(&cmd->control_streams);
+   list_inithead(&cmd->vdm_allocations);
+   list_inithead(&cmd->uploader.main.bos);
+   list_inithead(&cmd->uploader.usc.bos);
+   list_inithead(&cmd->uploader.root.bos);
+   cmd->uploader.main.map = main_buf;
+   cmd->uploader.main.capacity = sizeof(main_buf);
+   cmd->uploader.streams.map = stream_buf;
+   cmd->uploader.streams.capacity = sizeof(stream_buf);
+   hk_sync_reset(cmd);
+   hk_render_pack_reset(&cmd->render_pack);
+   cmd->render_pack.head_open = true;
+   cmd->render_pack.head_epoch = cmd->sync.epoch;
+}
+
+static void
+fini_rpack_fold_cmd(struct hk_cmd_pool *pool, struct hk_cmd_buffer *cmd)
+{
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd->control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   list_for_each_entry_safe(struct hk_cs, cs, &pool->free_cs, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   util_dynarray_fini(&cmd->sync_pass_records);
+   util_dynarray_fini(&cmd->oq_ends);
+   util_dynarray_fini(&cmd->lazy_twin_sites);
+   util_dynarray_fini(&cmd->alias_sites);
+   util_dynarray_fini(&cmd->render_pack_undef_alias_va);
+   util_dynarray_fini(&cmd->render_pack_undef_alias_images);
+}
+
+static struct hk_cs *
+record_rpack_fold_tail_vdm(struct hk_cmd_buffer *cmd,
+                           struct hk_image_view *att_view,
+                           struct hk_image *att_img)
+{
+   struct hk_cs *vdm = record_render(cmd);
+   vdm->stats.cmds = 1;
+   vdm->stats.calls = 1;
+   vdm->g17p_pass_begins = true;
+   vdm->g17p_pass_ends = true;
+   vdm->sync.att_exact = true;
+   if (cmd->sync.last_non_exact_gfx_vdm == vdm)
+      cmd->sync.last_non_exact_gfx_vdm = NULL;
+   vdm->sync.att_bloom = hk_image_att_bloom(&att_img->vk);
+   cmd->current_cs.gfx = NULL;
+
+   struct hk_render_pack_edges *e = &cmd->render_pack;
+   e->head_open = false;
+   e->tail_open = true;
+   e->tail_why = NULL;
+   e->tail_dep = HK_M5_MERGE_DEP_LOCAL;
+   e->tail_stream = vdm;
+   e->tail_seq = vdm->sync.seq;
+   e->tail_current = vdm->current;
+   e->tail_end = vdm->end;
+   e->tail_next_seq = cmd->sync.next_seq;
+   e->tail_epoch = cmd->sync.epoch;
+   e->tail_pass.area = (VkRect2D){.extent = {256, 256}};
+   e->tail_pass.layer_count = 1;
+   e->tail_pass.color_count = 1;
+   e->tail_pass.att[0] = (struct hk_render_pack_att){
+      .iview = att_view,
+      .image = &att_img->vk,
+      .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+      .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .samples = 1,
+   };
+   return vdm;
+}
+
+static void
+test_render_pack_end_cmd_deferred_barrier_folds(void)
+{
+   struct hk_physical_device pdev = {0};
+   pdev.dev.chip = AGX_CHIP_G17S;
+   struct hk_device dev = {0};
+   dev.dev.chip = AGX_CHIP_G17S;
+   dev.dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                             DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+   dev.vk.physical = &pdev.vk;
+
+   struct hk_cmd_pool pool = {0};
+   list_inithead(&pool.free_cs);
+
+   struct hk_device_memory mem = {0};
+   struct hk_image att_img = make_clear_test_image(
+      &mem, 0x20000000ULL, 0x100000ULL, 256, 256, VK_FORMAT_R8G8B8A8_UNORM,
+      VK_IMAGE_ASPECT_COLOR_BIT,
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0, 1,
+      1);
+   struct hk_image other_img = make_clear_test_image(
+      &mem, 0x30000000ULL, 0x100000ULL, 256, 256, VK_FORMAT_R8G8B8A8_UNORM,
+      VK_IMAGE_ASPECT_COLOR_BIT,
+      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, 0, 1, 1);
+   while (hk_image_att_bloom(&other_img.vk) ==
+          hk_image_att_bloom(&att_img.vk)) {
+      other_img.planes[0].addr += 0x100000ULL;
+   }
+   struct hk_image_view att_view = make_clear_test_view(
+      &att_img, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+      VK_IMAGE_ASPECT_COLOR_BIT, 0, 0);
+
+   /* 1. Multi-stream CB: CDM -> deferred cdm_ro_img_barrier on unrelated image
+    *    -> tail VDM -> hk_EndCommandBuffer() folds cdm_ro_img_barriers without
+    *    rejecting render_pack.tail as "dependency". */
+   {
+      struct hk_cmd_buffer cmd;
+      init_rpack_fold_cmd(&dev, &pool, &cmd);
+
+      struct hk_cs *cdm = hk_cs_create(&cmd, true);
+      assert(cdm);
+      cdm->stats.cmds = 1;
+      cdm->stats.calls = 1;
+      list_addtail(&cdm->node, &cmd.control_streams);
+      hk_sync_stream_created(&cmd, cdm, &cmd.current_cs.cs, true);
+      cmd.current_cs.cs = NULL;
+
+      VkImageMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = hk_image_to_handle(&other_img),
+      };
+      VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&cmd), &dep);
+      assert(cmd.sync.cdm_ro_img_barrier_count == 1);
+
+      record_rpack_fold_tail_vdm(&cmd, &att_view, &att_img);
+      assert(cmd.sync.cdm_ro_img_barrier_count == 1);
+      assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(&cmd)) == VK_SUCCESS);
+      assert(cmd.sync.cdm_ro_img_barrier_count == 0);
+      assert(cmd.sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_CDM].cut ==
+             cdm);
+      assert(cmd.render_pack.tail);
+      assert(cmd.render_pack.tail_epoch == cmd.sync.epoch);
+      fini_rpack_fold_cmd(&pool, &cmd);
+   }
+
+   /* 2. Tail VDM followed by deferred attachment-only barrier (att_barrier_vdm)
+    *    keeps render_pack.tail == true across hk_EndCommandBuffer(). */
+   {
+      struct hk_cmd_buffer cmd;
+      init_rpack_fold_cmd(&dev, &pool, &cmd);
+
+      struct hk_cs *vdm = record_rpack_fold_tail_vdm(&cmd, &att_view, &att_img);
+      VkMemoryBarrier2 mbar = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      };
+      VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mbar,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&cmd), &dep);
+      assert(cmd.sync.att_barrier_vdm == vdm);
+      assert(cmd.render_pack.tail_open);
+
+      assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(&cmd)) == VK_SUCCESS);
+      assert(cmd.sync.att_barrier_vdm == NULL);
+      assert(cmd.sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut ==
+             vdm);
+      assert(cmd.render_pack.tail);
+      assert(cmd.render_pack.tail_epoch == cmd.sync.epoch);
+      fini_rpack_fold_cmd(&pool, &cmd);
+   }
+
+   /* 3. Tail VDM with deferred barrier_skip folds cleanly without rejecting
+    *    render_pack.tail. */
+   {
+      struct hk_cmd_buffer cmd;
+      init_rpack_fold_cmd(&dev, &pool, &cmd);
+
+      struct hk_cs *vdm = record_rpack_fold_tail_vdm(&cmd, &att_view, &att_img);
+      cmd.sync.barrier_skip[HK_SYNC_VDM] = vdm;
+      assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(&cmd)) == VK_SUCCESS);
+      assert(cmd.sync.barrier_skip[HK_SYNC_VDM] == NULL);
+      assert(cmd.sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_VDM].cut ==
+             vdm);
+      assert(cmd.render_pack.tail);
+      assert(cmd.render_pack.tail_epoch == cmd.sync.epoch);
+      fini_rpack_fold_cmd(&pool, &cmd);
+   }
+
+   /* 4. Empty bridge CB with clean head_epoch and pending deferred
+    *    cdm_ro_img_barriers preserves head_open and hk_render_pack_is_empty_bridge(). */
+   {
+      struct hk_cmd_buffer cmd;
+      init_rpack_fold_cmd(&dev, &pool, &cmd);
+
+      cmd.sync.cdm_ro_img_barrier_count = 1;
+      cmd.sync.cdm_ro_img_barrier_frag_count = 1;
+      cmd.sync.cdm_ro_img_barrier_frag_prior = HK_SYNC_COMPUTE;
+      cmd.sync.cdm_ro_img_barriers[0] = (struct hk_sync_cdm_ro_img_barrier){
+         .img_bloom = hk_image_att_bloom(&other_img.vk),
+         .cdm_prior = HK_SYNC_COMPUTE,
+         .pending_stages = HK_SYNC_CDM_RO_STAGE_FRAG,
+      };
+      assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(&cmd)) == VK_SUCCESS);
+      assert(cmd.sync.cdm_ro_img_barrier_count == 0);
+      assert(cmd.sync.req[util_logbase2(HK_SYNC_GFX_FRAG)][HK_SYNC_CDM].prior ==
+             HK_SYNC_COMPUTE);
+      assert(cmd.render_pack.head_open);
+      assert(cmd.render_pack.head_epoch == cmd.sync.epoch);
+      assert(hk_render_pack_is_empty_bridge(&cmd));
+      fini_rpack_fold_cmd(&pool, &cmd);
+   }
+
+   /* 5. Contrasting negative: uses_events == true (vkCmdWaitEvents2) MUST NOT
+    *    refresh head_epoch or tail_epoch across end-of-CB folds. */
+   {
+      struct hk_cmd_buffer cmd;
+      init_rpack_fold_cmd(&dev, &pool, &cmd);
+      struct hk_cs *vdm = record_rpack_fold_tail_vdm(&cmd, &att_view, &att_img);
+      cmd.sync.att_barrier_vdm = vdm;
+      cmd.state.uses_events = true;
+      assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(&cmd)) == VK_SUCCESS);
+      assert(!cmd.render_pack.tail);
+      assert(cmd.render_pack.tail_why &&
+             !strcmp(cmd.render_pack.tail_why, "dependency"));
+      fini_rpack_fold_cmd(&pool, &cmd);
+
+      init_rpack_fold_cmd(&dev, &pool, &cmd);
+      cmd.sync.cdm_ro_img_barrier_count = 1;
+      cmd.sync.cdm_ro_img_barrier_frag_count = 1;
+      cmd.sync.cdm_ro_img_barrier_frag_prior = HK_SYNC_COMPUTE;
+      cmd.state.uses_events = true;
+      assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(&cmd)) == VK_SUCCESS);
+      assert(!cmd.render_pack.head_open);
+      assert(!hk_render_pack_is_empty_bridge(&cmd));
+      fini_rpack_fold_cmd(&pool, &cmd);
+   }
+
+   /* 6. Contrasting negative: pre-existing unclassified sync.epoch bump before
+    *    hk_EndCommandBuffer() MUST remain rejected as "dependency". */
+   {
+      struct hk_cmd_buffer cmd;
+      init_rpack_fold_cmd(&dev, &pool, &cmd);
+      struct hk_cs *vdm = record_rpack_fold_tail_vdm(&cmd, &att_view, &att_img);
+      cmd.sync.att_barrier_vdm = vdm;
+      cmd.sync.epoch++;
+      assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(&cmd)) == VK_SUCCESS);
+      assert(!cmd.render_pack.tail);
+      assert(cmd.render_pack.tail_why &&
+             !strcmp(cmd.render_pack.tail_why, "dependency"));
+      fini_rpack_fold_cmd(&pool, &cmd);
+
+      init_rpack_fold_cmd(&dev, &pool, &cmd);
+      cmd.sync.cdm_ro_img_barrier_count = 1;
+      cmd.sync.cdm_ro_img_barrier_frag_count = 1;
+      cmd.sync.cdm_ro_img_barrier_frag_prior = HK_SYNC_COMPUTE;
+      cmd.sync.epoch++;
+      assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(&cmd)) == VK_SUCCESS);
+      assert(!cmd.render_pack.head_open);
+      assert(!hk_render_pack_is_empty_bridge(&cmd));
+      fini_rpack_fold_cmd(&pool, &cmd);
+   }
+
+   /* 7. Contrasting negative: incompatible trailing barrier (queue family
+    *    ownership transfer -> HK_M5_MERGE_DEP_END) closes tail_open and MUST
+    *    stay rejected even if a deferred barrier folds at hk_EndCommandBuffer(). */
+   {
+      struct hk_cmd_buffer cmd;
+      init_rpack_fold_cmd(&dev, &pool, &cmd);
+      struct hk_cs *vdm = record_rpack_fold_tail_vdm(&cmd, &att_view, &att_img);
+      VkImageMemoryBarrier2 self_bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = 0,
+         .dstQueueFamilyIndex = 1,
+         .image = hk_image_to_handle(&att_img),
+      };
+      VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &self_bar,
+      };
+      hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&cmd), &dep);
+      assert(!cmd.render_pack.tail_open);
+      cmd.sync.att_barrier_vdm = vdm;
+      assert(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(&cmd)) == VK_SUCCESS);
+      assert(!cmd.render_pack.tail);
+      fini_rpack_fold_cmd(&pool, &cmd);
+   }
+}
+
 int
 main(void)
 {
@@ -6979,5 +7301,6 @@ main(void)
    test_carry_non_att_visible_deferred_clears();
    test_in_place_coalesce_vdm_run();
    test_deferred_clear_retain_across_compute_and_non_aliased_barriers();
+   test_render_pack_end_cmd_deferred_barrier_folds();
    return 0;
 }
