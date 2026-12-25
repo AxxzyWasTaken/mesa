@@ -391,6 +391,8 @@ hk_buffer_in_physical_sparse_map(const struct hk_device *dev,
           (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT);
 }
 
+VkResult hk_bind_scratch_primary(struct hk_device *dev, struct agx_va *va,
+                                 unsigned offs_B, size_t size_B);
 VkResult hk_bind_scratch(struct hk_device *dev, struct agx_va *va,
                          unsigned offs_B, size_t size_B);
 VkResult hk_bind_unbound_sparse_buffer(struct hk_device *dev,

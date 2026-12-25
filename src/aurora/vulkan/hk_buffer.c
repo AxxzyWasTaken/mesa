@@ -352,8 +352,8 @@ hk_get_buffer_replay_addrs(const VkBufferCreateInfo *pCreateInfo,
 }
 
 VkResult
-hk_bind_scratch(struct hk_device *dev, struct agx_va *va, unsigned offset_B,
-                size_t size_B)
+hk_bind_scratch_primary(struct hk_device *dev, struct agx_va *va,
+                        unsigned offset_B, size_t size_B)
 {
    uint64_t addr = va->addr + offset_B;
    uint32_t flags = DRM_ASAHI_BIND_READ | agx_fill_bind_flags(&dev->dev);
@@ -366,9 +366,23 @@ hk_bind_scratch(struct hk_device *dev, struct agx_va *va, unsigned offset_B,
    if (ret)
       return errno == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_UNKNOWN;
 
+   return VK_SUCCESS;
+}
+
+VkResult
+hk_bind_scratch(struct hk_device *dev, struct agx_va *va, unsigned offset_B,
+                size_t size_B)
+{
+   VkResult res = hk_bind_scratch_primary(dev, va, offset_B, size_B);
+   if (res != VK_SUCCESS)
+      return res;
+
+   uint64_t addr = va->addr + offset_B;
+   uint32_t flags = DRM_ASAHI_BIND_READ | agx_fill_bind_flags(&dev->dev);
+
    /* Map read-only scratch to the secondary (top half) VA range */
-   ret = agx_bo_bind(&dev->dev, dev->dev.zero_bo,
-                     addr + dev->dev.sparse_ro_offset, size_B, 0, flags);
+   int ret = agx_bo_bind(&dev->dev, dev->dev.zero_bo,
+                         addr + dev->dev.sparse_ro_offset, size_B, 0, flags);
    if (ret)
       return errno == ENOMEM ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_UNKNOWN;
 

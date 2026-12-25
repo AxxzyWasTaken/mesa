@@ -17,14 +17,22 @@ struct hk_sparse_bo_entry;
 struct hk_sparse_va_chunk;
 
 /* Lazy 2-level 4 MiB chunked VA-to-BO page binding table for a tracked
- * single-VA sparse buffer. Unbound regions allocate zero chunks. */
+ * single-VA sparse resource (buffer or image plane). Unbound regions allocate
+ * zero chunks. */
 struct hk_sparse_va_table {
    struct hk_sparse_va_chunk **chunks;
    uint32_t num_chunks;
 };
 
-/* Device-wide exact tracker for single-VA sparse buffer page bindings
- * (binding-only buffers and lazy-RO-shadow residency buffers).
+struct hk_sparse_alias_bind_op {
+   uint64_t resource_offset;
+   uint64_t size;
+   struct hk_device_memory *mem;
+   uint64_t memory_offset;
+};
+
+/* Device-wide exact tracker for single-VA sparse buffer and sparse image page
+ * bindings.
  *
  * Lock order: buffer->ro_shadow_lock (if any) -> sparse_alias.lock.
  * sparse_alias.lock is never held across hk_device_alias_began() or
@@ -32,11 +40,11 @@ struct hk_sparse_va_table {
  */
 struct hk_sparse_alias {
    bool initialized;
-   /* Atomic count of live tracked sparse buffers; gates zero-overhead fast
-    * bypass on ordinary non-sparse direct bind paths. */
+   /* Atomic count of live tracked sparse resources (buffers + image planes);
+    * gates zero-overhead fast bypass on ordinary non-sparse direct bind paths. */
    uint32_t active_objects;
    /* Atomic mirror of bo_count; gates zero-overhead fast bypass in
-    * hk_FreeMemory() even after all tracked sparse buffers are destroyed. */
+    * hk_FreeMemory() even after all tracked sparse resources are destroyed. */
    uint32_t bo_entries_live;
    /* Atomic mirror of sparse_overflow so buffer creation and bind paths can
     * avoid deferring RO shadows once overflow has occurred. */
@@ -72,6 +80,12 @@ bool hk_sparse_alias_bind_buffer(struct hk_device *dev,
                                  struct hk_buffer *buffer,
                                  const VkSparseBufferMemoryBindInfo *bind,
                                  bool *deferred_drop);
+void hk_sparse_alias_bind_ops(struct hk_device *dev,
+                              struct hk_sparse_va_table *tbl,
+                              uint64_t va_size_B,
+                              const struct hk_sparse_alias_bind_op *ops,
+                              uint32_t op_count,
+                              bool *deferred_drop);
 void hk_sparse_alias_commit_drop(struct hk_device *dev);
 void hk_sparse_alias_mark_overflow(struct hk_device *dev, bool had_pending_txn);
 

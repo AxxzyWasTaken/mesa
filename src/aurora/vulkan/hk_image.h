@@ -12,6 +12,7 @@
 #include "aurora/lib/agx_depth_bias.h"
 #include "vulkan/vulkan_core.h"
 
+#include "hk_device.h"
 #include "hk_private.h"
 
 #include "vk_format.h"
@@ -110,6 +111,11 @@ struct hk_image_plane {
     * that replays (sparse_map_va). */
    uint64_t sparse_map_addr;
    struct agx_va *sparse_map_va;
+
+   /* Single-VA sparse image plane tracked in dev->sparse_alias instead of
+    * pinning HK_ALIAS_CAUSE_SPARSE unconditionally at creation. */
+   bool sparse_alias_tracked;
+   struct hk_sparse_va_table sparse_va_table;
 };
 
 /* VK_EXT_descriptor_buffer capture/replay data of an image: the VAs of a
@@ -215,7 +221,28 @@ struct hk_image {
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)
 
-struct hk_device;
+/* Sparse images never address +sparse_ro_offset (sampled reads use the
+ * hardware sparse page table or primary VA, and writes/atomics use the
+ * primary VA with scratch fill on unbound tiles). Under dynamic alias
+ * tracking without capture/replay, skip the unused RO shadow and track exact
+ * per-page bindings in dev->sparse_alias instead of pinning
+ * HK_ALIAS_CAUSE_SPARSE unconditionally. */
+static inline bool
+hk_image_flags_single_va_sparse(const struct hk_device *dev,
+                                VkImageCreateFlags create_flags)
+{
+   return dev->host_alias.dynamic &&
+          (create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+          !(create_flags &
+            VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT);
+}
+
+static inline bool
+hk_image_single_va_sparse(const struct hk_device *dev,
+                          const struct hk_image *image)
+{
+   return hk_image_flags_single_va_sparse(dev, image->vk.create_flags);
+}
 
 void hk_image_promote_alias_fd(struct hk_device *dev,
                                const struct hk_image *image);

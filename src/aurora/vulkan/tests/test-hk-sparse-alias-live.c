@@ -825,6 +825,273 @@ test_sparse_residency_single_va_and_lazy_ro_shadow(void)
    destroy_test_device(dev);
 }
 
+static void
+test_sparse_image_single_va_opaque_tiled_and_cross_alias(void)
+{
+   struct agx_bo fill = {.handle = 1, .uapi_handle = 1, .size = AIL_PAGESIZE};
+   struct agx_bo zero = {.handle = 2, .uapi_handle = 2, .size = AIL_PAGESIZE};
+   struct hk_device *dev = make_test_device(&fill, &zero);
+   dev->host_qcopy_enabled = true;
+
+   /* Build a 2D sparse-resident image layout (512x512 RGBA8, 1 mip). */
+   struct hk_image img = {0};
+   img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   img.vk.base.device = &dev->vk;
+   img.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   img.vk.create_flags =
+      VK_IMAGE_CREATE_SPARSE_BINDING_BIT | VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+      VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+   img.plane_count = 1;
+
+   struct ail_layout *layout = &img.planes[0].layout;
+   layout->width_px = 512;
+   layout->height_px = 512;
+   layout->depth_px = 1;
+   layout->sample_count_sa = 1;
+   layout->levels = 1;
+   layout->tiling = AIL_TILING_GPU;
+   layout->format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   layout->sparse_residency = true;
+   layout->writeable_image = true;
+   layout->renderable = true;
+   ail_make_miptree(layout);
+
+   struct agx_va img_va = {
+      .addr = UINT64_C(0x4500000000),
+      .size_B = align64(layout->size_B, 4u * AIL_PAGESIZE),
+   };
+   img.planes[0].va = &img_va;
+   img.planes[0].addr = img_va.addr;
+   img.planes[0].sparse_alias_tracked = true;
+   p_atomic_inc(&dev->sparse_alias.active_objects);
+
+   uint8_t *metadata = calloc(1, align64(layout->sparse_table_size_B, AIL_PAGESIZE));
+   assert(metadata != NULL);
+   struct agx_bo map_bo = {
+      .handle = 60,
+      .uapi_handle = 60,
+      .size = align64(layout->sparse_table_size_B, AIL_PAGESIZE),
+      ._map = metadata,
+   };
+   img.planes[0].sparse_map = &map_bo;
+
+   /* Single-VA predicate checks: dynamic sparse images qualify; capture/replay
+    * or !host_alias.dynamic fall back to dual-VA. */
+   assert(hk_image_single_va_sparse(dev, &img));
+   struct hk_image cr_img = img;
+   cr_img.vk.create_flags |=
+      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
+   assert(!hk_image_single_va_sparse(dev, &cr_img));
+   dev->host_alias.dynamic = false;
+   assert(!hk_image_single_va_sparse(dev, &img));
+   dev->host_alias.dynamic = true;
+
+   struct agx_bo tile_bo = {
+      .handle = 50,
+      .uapi_handle = 50,
+      .size = 16 * AIL_PAGESIZE,
+   };
+   struct hk_device_memory tile_mem = {.bo = &tile_bo};
+   tile_mem.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+
+   /* 1. Canonical 1:1 tiled binds of two standard tiles from a shared tile heap
+    *    skip the RO shadow (1 op per coalesced range), populate SPARSE_BLOCK
+    *    metadata cleanly (stride=1), and keep alias_live == 0 even though
+    *    hk_sparse_note_mem_alias() sets tile_mem.has_image_binding = true. */
+   struct ail_tile tile = layout->tilesize_el[0];
+   assert(tile.width_el * tile.height_el * 4 == AIL_PAGESIZE);
+   VkSparseImageMemoryBind tiles[2] = {
+      {.subresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT},
+       .offset = {0, 0, 0},
+       .extent = {2 * tile.width_el, 2 * tile.height_el, 1},
+       .memory = hk_device_memory_to_handle(&tile_mem),
+       .memoryOffset = 0},
+      {.subresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT},
+       .offset = {2 * tile.width_el, 0, 0},
+       .extent = {2 * tile.width_el, 2 * tile.height_el, 1},
+       .memory = hk_device_memory_to_handle(&tile_mem),
+       .memoryOffset = 4 * AIL_PAGESIZE},
+   };
+   VkSparseImageMemoryBindInfo img_info = {
+      .image = hk_image_to_handle(&img),
+      .bindCount = 2,
+      .pBinds = tiles,
+   };
+   assert(hk_sparse_image_bind_memory(dev, &img_info) == VK_SUCCESS);
+   assert(g_last_bind_op_count > 0);
+   for (unsigned i = 0; i < g_last_bind_op_count && i < ARRAY_SIZE(g_last_bind_addrs); ++i)
+      assert(g_last_bind_addrs[i] < img_va.addr + dev->dev.sparse_ro_offset);
+   assert(tile_mem.has_image_binding);
+   assert(!tile_mem.has_direct_image_binding);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   assert(!hk_cdm_alias_scope(dev));
+
+   /* Verify tile 0 hardware page 0 residency entry was committed at primary VA. */
+   uint64_t tile0_off = hk_sparse_image_tile_offset_B(
+      dev->dev.chip, layout, 0, 0, 0, 0);
+   uint64_t tile0_idx = ail_page_to_sparse_index_el(
+      layout, 0, tile0_off / AIL_PAGESIZE);
+   agx_unpack(stderr, (uint32_t *)metadata + tile0_idx, SPARSE_BLOCK, blk0);
+   assert(blk0.enabled && blk0.address == img_va.addr + tile0_off);
+
+   /* 2. A second sparse image (opaque bind) using disjoint pages of the SAME
+    *    tile_mem (which now has has_image_binding == true) still keeps
+    *    alias_live == 0! */
+   struct hk_image img2 = {0};
+   img2.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+   img2.vk.base.device = &dev->vk;
+   img2.vk.create_flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+   img2.plane_count = 1;
+   struct agx_va img2_va = {.addr = UINT64_C(0x4600000000), .size_B = 8 * AIL_PAGESIZE};
+   img2.planes[0].va = &img2_va;
+   img2.planes[0].addr = img2_va.addr;
+   img2.planes[0].sparse_alias_tracked = true;
+   p_atomic_inc(&dev->sparse_alias.active_objects);
+
+   VkSparseMemoryBind opaque_bind = {
+      .resourceOffset = 0,
+      .size = 4 * AIL_PAGESIZE,
+      .memory = hk_device_memory_to_handle(&tile_mem),
+      .memoryOffset = 8 * AIL_PAGESIZE,
+   };
+   VkSparseImageOpaqueMemoryBindInfo opaque_info = {
+      .image = hk_image_to_handle(&img2),
+      .bindCount = 1,
+      .pBinds = &opaque_bind,
+   };
+   assert(hk_sparse_image_opaque_bind_memory(dev, &opaque_info) == VK_SUCCESS);
+   assert(g_last_bind_op_count == 1);
+   assert(g_last_bind_addrs[0] == img2_va.addr);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+
+   /* 3. Intra-image tile alias (re-bind tile 1 onto tile 0's pages) escalates
+    *    alias_live 0 -> 1 and patches recorded command buffers; unbinding tile 1
+    *    drops alias_live 1 -> 0 and clears its SPARSE_BLOCK metadata. */
+   struct hk_cmd_buffer cmd;
+   uint32_t bar_word = 0x60000160u;
+   register_patch_cmd(dev, &cmd, &bar_word);
+
+   tiles[1].memoryOffset = 0;
+   VkSparseImageMemoryBindInfo alias_tile_info = {
+      .image = hk_image_to_handle(&img),
+      .bindCount = 1,
+      .pBinds = &tiles[1],
+   };
+   assert(hk_sparse_image_bind_memory(dev, &alias_tile_info) == VK_SUCCESS);
+   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(bar_word == dev->host_alias.flush_word);
+   cleanup_patch_cmd(dev, &cmd);
+
+   tiles[1].memory = VK_NULL_HANDLE;
+   tiles[1].memoryOffset = 0;
+   assert(hk_sparse_image_bind_memory(dev, &alias_tile_info) == VK_SUCCESS);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   uint64_t tile1_off = hk_sparse_image_tile_offset_B(
+      dev->dev.chip, layout, 0, 2 * tile.width_el, 0, 0);
+   uint64_t tile1_idx = ail_page_to_sparse_index_el(
+      layout, 0, tile1_off / AIL_PAGESIZE);
+   agx_unpack(stderr, (uint32_t *)metadata + tile1_idx, SPARSE_BLOCK, blk1);
+   assert(!blk1.enabled);
+
+   /* 4. Shared tile heap across sparse image + sparse residency buffer:
+    *    disjoint pages keep alias_live == 0 even though tile_mem has
+    *    has_image_binding == true; overlapping the same BO page escalates
+    *    alias_live 0 -> 1 and drops back to 0 on buffer destroy. */
+   struct agx_va buf_va = {.addr = UINT64_C(0x4700000000), .size_B = 4 * AIL_PAGESIZE};
+   struct hk_buffer buf = {0};
+   buf.vk.base.type = VK_OBJECT_TYPE_BUFFER;
+   buf.vk.base.device = &dev->vk;
+   buf.vk.size = buf_va.size_B;
+   buf.vk.device_address = buf_va.addr;
+   buf.vk.create_flags =
+      VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+   buf.va = &buf_va;
+   buf.sparse_alias_tracked = true;
+   p_atomic_inc(&dev->sparse_alias.active_objects);
+
+   VkSparseMemoryBind buf_disjoint = {
+      .resourceOffset = 0,
+      .size = 4 * AIL_PAGESIZE,
+      .memory = hk_device_memory_to_handle(&tile_mem),
+      .memoryOffset = 12 * AIL_PAGESIZE,
+   };
+   VkSparseBufferMemoryBindInfo buf_info = {
+      .buffer = hk_buffer_to_handle(&buf),
+      .bindCount = 1,
+      .pBinds = &buf_disjoint,
+   };
+   assert(hk_sparse_buffer_bind_memory(dev, &buf_info) == VK_SUCCESS);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+
+   VkSparseMemoryBind buf_overlap = {
+      .resourceOffset = 0,
+      .size = AIL_PAGESIZE,
+      .memory = hk_device_memory_to_handle(&tile_mem),
+      .memoryOffset = 0,
+   };
+   buf_info.pBinds = &buf_overlap;
+   assert(hk_sparse_buffer_bind_memory(dev, &buf_info) == VK_SUCCESS);
+   assert(p_atomic_read(&dev->alias_live) == 1);
+
+   hk_sparse_va_table_fini(dev, &buf.sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+
+   /* 5. Direct non-sparse image binding (has_direct_image_binding == true) on a
+    *    BO later bound to a sparse image escalates alias_live 0 -> 1. */
+   struct agx_bo direct_bo = {
+      .handle = 51,
+      .uapi_handle = 51,
+      .size = 4 * AIL_PAGESIZE,
+   };
+   struct hk_device_memory direct_mem = {
+      .bo = &direct_bo,
+      .has_image_binding = true,
+      .has_direct_image_binding = true,
+   };
+   direct_mem.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+   opaque_bind.memory = hk_device_memory_to_handle(&direct_mem);
+   opaque_bind.memoryOffset = 0;
+   assert(hk_sparse_image_opaque_bind_memory(dev, &opaque_info) == VK_SUCCESS);
+   assert(p_atomic_read(&dev->alias_live) == 1);
+
+   hk_sparse_va_table_fini(dev, &img2.planes[0].sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   assert(p_atomic_read(&dev->alias_live) == 0);
+   hk_sparse_alias_memory_free(dev, &direct_mem);
+
+   /* 6. Capture/replay sparse image keeps dual-VA (2 VM_BIND ops per range). */
+   struct hk_image cr_opaque = img2;
+   cr_opaque.vk.create_flags |=
+      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
+   cr_opaque.planes[0].sparse_alias_tracked = false;
+   opaque_bind.memory = hk_device_memory_to_handle(&tile_mem);
+   opaque_bind.memoryOffset = 8 * AIL_PAGESIZE;
+   opaque_info.image = hk_image_to_handle(&cr_opaque);
+   assert(hk_sparse_image_opaque_bind_memory(dev, &opaque_info) == VK_SUCCESS);
+   assert(g_last_bind_op_count == 2);
+   assert(g_last_bind_addrs[0] == img2_va.addr);
+   assert(g_last_bind_addrs[1] == img2_va.addr + dev->dev.sparse_ro_offset);
+
+   /* 7. Failed sparse image VM_BIND fails safe into overflow (alias_live == 1
+    *    and atomic overflowed == 1). */
+   g_fail_next_bind = true;
+   tiles[0].memory = VK_NULL_HANDLE;
+   VkSparseImageMemoryBindInfo fail_info = {
+      .image = hk_image_to_handle(&img),
+      .bindCount = 1,
+      .pBinds = &tiles[0],
+   };
+   assert(hk_sparse_image_bind_memory(dev, &fail_info) != VK_SUCCESS);
+   assert(p_atomic_read(&dev->alias_live) == 1);
+   assert(p_atomic_read(&dev->sparse_alias.overflowed) == 1);
+
+   hk_sparse_va_table_fini(dev, &img.planes[0].sparse_va_table);
+   p_atomic_dec(&dev->sparse_alias.active_objects);
+   free(metadata);
+   destroy_test_device(dev);
+}
+
 int
 main(void)
 {
@@ -833,6 +1100,7 @@ main(void)
    test_direct_mix_active_zero_cleanup_and_freed_handle_reuse();
    test_failed_vm_bind_fails_safe();
    test_sparse_residency_single_va_and_lazy_ro_shadow();
+   test_sparse_image_single_va_opaque_tiled_and_cross_alias();
    puts("PASS: hk_sparse_alias_live exact single-VA sparse alias tracking");
    return 0;
 }

@@ -310,6 +310,10 @@ hk_ax03_plane_bind(struct hk_image_plane *plane, struct hk_device_memory *mem,
    plane->mem = mem;
    plane->bo_offset_B = bo_offset_B;
    plane->rem = mem_size_B - bo_offset_B;
+   if (!p_atomic_read(&mem->has_direct_image_binding)) {
+      p_atomic_set(&mem->has_direct_image_binding, true);
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+   }
    if (!p_atomic_read(&mem->has_image_binding)) {
       p_atomic_set(&mem->has_image_binding, true);
       __atomic_thread_fence(__ATOMIC_SEQ_CST);

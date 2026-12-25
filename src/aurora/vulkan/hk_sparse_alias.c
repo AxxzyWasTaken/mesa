@@ -521,9 +521,11 @@ hk_sparse_alias_bind_buffer(struct hk_device *dev, struct hk_buffer *buffer,
          new_e->uapi_handle = mem->bo->uapi_handle;
          new_e->ro_bind_flags = agx_aurora_bind_cache_flags(&dev->dev, mem->bo);
          /* Catch direct non-sparse bindings that existed before any tracked
-          * sparse buffer was created. */
+          * sparse resource was created. Use has_direct_image_binding rather
+          * than has_image_binding so shared sparse tile heaps do not look like
+          * direct+sparse mixing. */
          if (p_atomic_read(&mem->has_buffer_binding) ||
-             p_atomic_read(&mem->has_image_binding)) {
+             p_atomic_read(&mem->has_direct_image_binding)) {
             hk_sparse_mark_direct_locked(dev, mem, new_e);
          }
       }
@@ -607,6 +609,186 @@ hk_sparse_alias_bind_buffer(struct hk_device *dev, struct hk_buffer *buffer,
    if (first)
       hk_device_alias_began(dev, HK_ALIAS_CAUSE_SPARSE);
    return ok;
+}
+
+void
+hk_sparse_alias_bind_ops(struct hk_device *dev,
+                         struct hk_sparse_va_table *tbl,
+                         uint64_t va_size_B,
+                         const struct hk_sparse_alias_bind_op *ops,
+                         uint32_t op_count,
+                         bool *deferred_drop)
+{
+   *deferred_drop = false;
+   struct hk_sparse_alias *sa = &dev->sparse_alias;
+   if (!sa->initialized || !tbl || va_size_B == 0 || op_count == 0)
+      return;
+
+   bool first = false;
+   bool had_unbind = false;
+   simple_mtx_lock(&sa->lock);
+
+   if (sa->sparse_overflow) {
+      first = hk_sparse_raise_sparse_locked(dev);
+      simple_mtx_unlock(&sa->lock);
+      if (first)
+         hk_device_alias_began(dev, HK_ALIAS_CAUSE_SPARSE);
+      return;
+   }
+
+   const uint64_t va_pages = DIV_ROUND_UP(va_size_B, AIL_PAGESIZE);
+   const uint64_t req_chunks =
+      DIV_ROUND_UP(va_pages, HK_SPARSE_ALIAS_CHUNK_PAGES);
+
+   if (!tbl->chunks) {
+      if (req_chunks > UINT32_MAX ||
+          !(tbl->chunks = calloc((size_t)req_chunks, sizeof(*tbl->chunks)))) {
+         hk_sparse_set_overflow_locked(sa);
+         first = hk_sparse_raise_sparse_locked(dev);
+         simple_mtx_unlock(&sa->lock);
+         if (first)
+            hk_device_alias_began(dev, HK_ALIAS_CAUSE_SPARSE);
+         return;
+      }
+      tbl->num_chunks = (uint32_t)req_chunks;
+   }
+
+   for (uint32_t i = 0; i < op_count && !sa->sparse_overflow; ++i) {
+      const struct hk_sparse_alias_bind_op *op = &ops[i];
+      if (op->size == 0)
+         continue;
+
+      if ((op->resource_offset % AIL_PAGESIZE) != 0 ||
+          (op->mem && (op->memory_offset % AIL_PAGESIZE) != 0)) {
+         hk_sparse_set_overflow_locked(sa);
+         break;
+      }
+
+      const uint64_t va_first = op->resource_offset / AIL_PAGESIZE;
+      const uint64_t pages = DIV_ROUND_UP(op->size, AIL_PAGESIZE);
+      if (va_first > va_pages || pages > va_pages - va_first) {
+         hk_sparse_set_overflow_locked(sa);
+         break;
+      }
+
+      struct hk_device_memory *mem = op->mem;
+      struct hk_sparse_bo_entry *new_e = NULL;
+      uint64_t bo_first = 0;
+      uint32_t new_key = 0;
+
+      if (mem) {
+         if (!mem->bo) {
+            hk_sparse_set_overflow_locked(sa);
+            break;
+         }
+         new_key = hk_sparse_bo_key(mem->bo);
+         bo_first = op->memory_offset / AIL_PAGESIZE;
+         if (!new_key) {
+            hk_sparse_set_overflow_locked(sa);
+            break;
+         }
+         new_e = hk_sparse_bo_get_or_create_locked(sa, new_key, mem->bo->size);
+         if (!new_e || bo_first > new_e->num_pages ||
+             pages > new_e->num_pages - bo_first) {
+            hk_sparse_set_overflow_locked(sa);
+            break;
+         }
+         if (!new_e->page_refs) {
+            new_e->page_refs =
+               calloc(new_e->num_pages, sizeof(*new_e->page_refs));
+            if (!new_e->page_refs) {
+               hk_sparse_set_overflow_locked(sa);
+               break;
+            }
+         }
+         new_e->bo = mem->bo;
+         new_e->uapi_handle = mem->bo->uapi_handle;
+         new_e->ro_bind_flags = agx_aurora_bind_cache_flags(&dev->dev, mem->bo);
+         /* Catch direct non-sparse bindings that existed before any tracked
+          * sparse resource was created. */
+         if (p_atomic_read(&mem->has_buffer_binding) ||
+             p_atomic_read(&mem->has_direct_image_binding)) {
+            hk_sparse_mark_direct_locked(dev, mem, new_e);
+         }
+      }
+
+      for (uint64_t p = 0; p < pages; ++p) {
+         const uint64_t vp = va_first + p;
+         const uint32_t ci = (uint32_t)(vp >> HK_SPARSE_ALIAS_CHUNK_SHIFT);
+         const uint32_t si = (uint32_t)(vp & HK_SPARSE_ALIAS_CHUNK_MASK);
+         struct hk_sparse_va_chunk *ch = tbl->chunks[ci];
+
+         if (!mem) {
+            if (!ch)
+               continue;
+            struct hk_sparse_va_slot *sl = &ch->slots[si];
+            if (!sl->bo_key)
+               continue;
+            had_unbind = true;
+            hk_sparse_unbind_slot_locked(sa, sl, NULL);
+            if (--ch->bound_count == 0) {
+               free(ch);
+               tbl->chunks[ci] = NULL;
+            }
+            continue;
+         }
+
+         const uint32_t bp = (uint32_t)(bo_first + p);
+         if (!ch) {
+            ch = calloc(1, sizeof(*ch));
+            if (!ch) {
+               hk_sparse_set_overflow_locked(sa);
+               break;
+            }
+            tbl->chunks[ci] = ch;
+         }
+
+         struct hk_sparse_va_slot *sl = &ch->slots[si];
+         if (sl->bo_key == new_key && sl->bo_epoch == new_e->epoch &&
+             sl->bo_page == bp)
+            continue;
+
+         if (sl->bo_key) {
+            had_unbind = true;
+            hk_sparse_unbind_slot_locked(sa, sl, new_e);
+            ch->bound_count--;
+         }
+
+         sl->bo_key = new_key;
+         sl->bo_page = bp;
+         sl->bo_epoch = new_e->epoch;
+         ch->bound_count++;
+
+         if (new_e->page_refs[bp] == 1u) {
+            new_e->aliased_pages++;
+            sa->alias_events++;
+         }
+         if (new_e->page_refs[bp] < UINT32_MAX)
+            new_e->page_refs[bp]++;
+         if (new_e->total_bound == 0 && new_e->direct_bind_count > 0 &&
+             !new_e->direct_alias_on) {
+            new_e->direct_alias_on = true;
+            sa->alias_events++;
+         }
+         new_e->total_bound++;
+      }
+      if (new_e)
+         hk_sparse_bo_maybe_remove_locked(sa, new_e);
+   }
+
+   if (had_unbind) {
+      /* Defer any alias_live drop across concurrent VM_BINDs until this
+       * call's kernel agx_bo_bind() has updated the page tables. */
+      sa->pending_unbind_txns++;
+      *deferred_drop = true;
+   }
+
+   if (sa->alias_events > 0 || sa->sparse_overflow)
+      first = hk_sparse_raise_sparse_locked(dev);
+
+   simple_mtx_unlock(&sa->lock);
+   if (first)
+      hk_device_alias_began(dev, HK_ALIAS_CAUSE_SPARSE);
 }
 
 void
