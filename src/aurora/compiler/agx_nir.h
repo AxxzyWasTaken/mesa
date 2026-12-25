@@ -96,6 +96,7 @@ bool agx_nir_unswitch_uniform_mode(struct nir_shader *shader);
 bool agx_nir_fuse_sum_addend(struct nir_shader *shader, bool agx3b);
 bool agx_nir_share_linear_sums(struct nir_shader *shader);
 bool agx_nir_opt_factor_sums(struct nir_shader *shader);
+bool agx_nir_opt_factor_blends(struct nir_shader *shader);
 bool agx_nir_opt_finite_checks(struct nir_shader *shader);
 bool agx_nir_opt_conditional_sums(struct nir_shader *shader);
 bool agx_nir_fold_pixel_center(struct nir_shader *shader);
