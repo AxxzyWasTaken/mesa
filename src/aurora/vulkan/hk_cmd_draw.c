@@ -11593,6 +11593,77 @@ hk_agx2_color_resolve_mask(const struct hk_device *dev,
    return mask;
 }
 
+/* Background programs that start attachments from the value their image was
+ * last filled with, for the submission to choose (hk_cclear.h). */
+static void
+hk_build_value_backgrounds(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                           const VkRenderingInfo *info)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const struct hk_rendering_state *render = &cmd->state.gfx.render;
+   struct hk_cclear_state *c = &cmd->cclear;
+
+   if (!render->cr.whole_attachments || render->cr.layers > 1 ||
+       render->tilebuffer.nr_samples != 1 ||
+       agx_tilebuffer_spills(&render->tilebuffer))
+      return;
+
+   uint8_t rt[HK_CCLEAR_ATTACHMENTS], count = 0;
+   struct hk_cclear_layer layers[HK_CCLEAR_ATTACHMENTS];
+   for (unsigned i = 0; i < c->pending_count; ++i) {
+      /* A layout transition may have discarded what the pass was to load. */
+      if (info->pColorAttachments[c->pending_rt[i]].loadOp !=
+          VK_ATTACHMENT_LOAD_OP_LOAD)
+         continue;
+      rt[count] = c->pending_rt[i];
+      layers[count++] = c->pending[i];
+   }
+   if (!count)
+      return;
+
+   const unsigned programs = count > 1 ? count + 1 : 1;
+   struct hk_cclear_pass *pass = hk_cclear_add_pass(cmd, programs);
+   if (!pass)
+      return;
+   memcpy(pass->rt, rt, sizeof(rt[0]) * count);
+   memcpy(pass->layers, layers, sizeof(layers[0]) * count);
+
+   for (unsigned p = 0; p < programs; ++p) {
+      VkRenderingAttachmentInfo atts[HK_MAX_RTS];
+      VkRenderingInfo value_info = *info;
+      memcpy(atts, info->pColorAttachments,
+             info->colorAttachmentCount * sizeof(atts[0]));
+      value_info.pColorAttachments = atts;
+      uint32_t started = 0;
+      for (unsigned i = 0; i < count; ++i) {
+         if (p != i && p != count)
+            continue;
+         started |= BITFIELD_BIT(rt[i]);
+         atts[rt[i]].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+         atts[rt[i]].clearValue.color = layers[i].value;
+      }
+
+      pass->programs[p] =
+         hk_build_bg_eot(cmd, &value_info, false, false, false, NULL);
+      if (vk_command_buffer_has_error(&cmd->vk))
+         return;
+      hk_bg_note_api_ops(cmd, &pass->programs[p], info->pColorAttachments,
+                         started);
+
+      if (agx_chip_g17_m5(dev->dev.chip)) {
+         struct drm_asahi_render_program *tile = &cs->tile_resources;
+         tile->primary_bytes =
+            MAX2(tile->primary_bytes, pass->programs[p].primary_storage_B);
+         tile->secondary_bytes =
+            MAX2(tile->secondary_bytes, pass->programs[p].staging_storage_B);
+      }
+   }
+
+   pass->base_usc = cs->cr.bg.main.usc;
+   pass->count = count;
+   cs->cclear = pass;
+}
+
 static void
 hk_begin_rendering(VkCommandBuffer commandBuffer,
                    const VkRenderingInfo *pRenderingInfo)
@@ -12396,6 +12467,8 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
       cs->zclear = cmd->zclear.pending;
       cmd->zclear.has_passes = true;
    }
+   if (unlikely(cmd->cclear.pending_count) && !incomplete_render_area)
+      hk_build_value_backgrounds(cmd, cs, pRenderingInfo);
    cs->bg_live_mask = render->bg_live_mask;
    cs->bg_clear_fill_rt = render->bg_clear_fill_rt;
    render->zls_first_cs = cs;
@@ -12934,6 +13007,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    if (likely(!cmd->state.deferred_clear_count)) {
       /* Before the pass records anything: what the pass may take from a depth
        * layer that holds one value, and what its attachments write. */
+      hk_cclear_begin_rendering(cmd, pRenderingInfo);
       hk_zclear_begin_rendering(cmd, pRenderingInfo);
       hk_begin_rendering(commandBuffer, pRenderingInfo);
       hk_arm_carried_z_store(cmd, &carried_z);
@@ -12944,6 +13018,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          cmd->state.pending_dual_store.cs = NULL;
          cmd->state.pending_dual_store.copy_pass_active = false;
       }
+      cmd->cclear.pending_count = 0;
       cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
       cmd->undef_contents.count = 0;
       return;
@@ -12990,6 +13065,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    }
    if (flushed_fill || lazy_fill_count)
       carried_z.cs = NULL;
+   hk_cclear_begin_rendering(cmd, taken);
    hk_zclear_begin_rendering(cmd, taken);
    hk_begin_rendering(commandBuffer, taken);
    if (lazy_clears.count && !vk_command_buffer_has_error(&cmd->vk) &&
@@ -13001,6 +13077,7 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       cmd->state.gfx.render.lazy_clear_pass_next_seq = cmd->sync.next_seq;
    }
    hk_arm_carried_z_store(cmd, &carried_z);
+   cmd->cclear.pending_count = 0;
    cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
    cmd->undef_contents.count = 0;
 }

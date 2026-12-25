@@ -41,6 +41,7 @@
 #include "hk_descriptor_set_layout.h"
 #include "hk_barrier.h"
 #include "hk_conditional_render_core.h"
+#include "hk_cclear.h"
 #include "hk_early_reject.h"
 #include "hk_fs2cs.h"
 #include "hk_fs_pixel_copy.h"
@@ -4170,6 +4171,9 @@ struct hk_cs {
    /* This stream begins a pass that loads a depth layer which may hold one
     * value (struct hk_zclear_pass). Render streams only. */
    struct hk_zclear_pass zclear;
+   /* This stream begins a pass whose colour attachments may start from the
+    * value their image was filled with, or NULL. Render streams only. */
+   struct hk_cclear_pass *cclear;
 
    /* Per-render-stream memo of hoisted AGX3 vertex preamble outputs already
     * computed by a PREGFX dispatch for a given (vertex shader, root VA). */
@@ -5789,6 +5793,7 @@ enum hk_cmd_submit_flag {
    HK_CMD_SUBMIT_HAS_COVER_COPIES    = BITFIELD_BIT(11),
    HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT = BITFIELD_BIT(12),
    HK_CMD_SUBMIT_HAS_RT_REPLAY       = BITFIELD_BIT(13),
+   HK_CMD_SUBMIT_HAS_CCLEAR          = BITFIELD_BIT(14),
 };
 
 #define HK_CMD_SUBMIT_ALL_SLOW_MASK                                            \
@@ -5798,7 +5803,7 @@ enum hk_cmd_submit_flag {
     HK_CMD_SUBMIT_HAS_LEAD_TS |                                                \
     HK_CMD_SUBMIT_HAS_PURE_TS_QRESET | HK_CMD_SUBMIT_HAS_UNORDERED_TS |        \
     HK_CMD_SUBMIT_HAS_COVER_COPIES | HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT |       \
-    HK_CMD_SUBMIT_HAS_RT_REPLAY)
+    HK_CMD_SUBMIT_HAS_RT_REPLAY | HK_CMD_SUBMIT_HAS_CCLEAR)
 /* Consecutive tiled CopyBufferToImage regions dispatched together
  * (hk_cmd_meta.c). The 64-byte GPU descriptor entries live in
  * hk_cmd_buffer::tiled_upload_regions and are uploaded as one table when the
@@ -6677,6 +6682,8 @@ struct hk_cmd_buffer {
 
    /* Depth layers that hold one value (struct hk_zclear_state). */
    struct hk_zclear_state zclear;
+   /* Colour images that hold one value (hk_cclear.h). */
+   struct hk_cclear_state cclear;
 
    /* What layout transitions discarded since the last recorded work. */
    struct hk_undef_contents undef_contents;
@@ -8575,6 +8582,9 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
       if (cmd->zclear.shader_depth && ptr == &cmd->current_cs.cs) {
          hk_zclear_write_shader(cmd);
       } else {
+         /* This runs ahead of the open pass and may write its attachments. */
+         if (ptr == &cmd->current_cs.pre_gfx && cmd->current_cs.gfx)
+            cmd->current_cs.gfx->cclear = NULL;
          hk_zclear_write_all(cmd, ptr == &cmd->current_cs.pre_gfx
                                      ? HK_ZCLEAR_STAT_ALL_PRE_GFX
                                   : ptr == &cmd->current_cs.post_gfx
