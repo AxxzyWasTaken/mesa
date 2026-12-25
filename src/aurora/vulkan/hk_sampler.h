@@ -41,8 +41,8 @@ struct hk_sampler {
    float mip_lod_bias;
    /* mip_lod_bias is strictly hk_d3d_nearest_mip's +1/64 over an API bias of
     * 0, and every sampler property that could distinguish LOD 0 from +1/64
-    * (mag/min filter, anisotropy, comparison, unnormalized coordinates, YCbCr,
-    * reduction mode) makes +1/64 a no-op at explicit level 0. */
+    * (mag/min filter, effective anisotropy, unnormalized coordinates, YCbCr)
+    * makes +1/64 a no-op at explicit level 0. */
    bool d3d_nearest_mip_noop_at_zero;
    /* Provably identity-safe when sampling pixel centers at mip 0 of a >= 2x2
     * 2D image (non-compare, normalized, zero API bias, weighted average, no

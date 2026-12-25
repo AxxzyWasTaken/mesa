@@ -429,7 +429,8 @@ hk_CreateSampler(VkDevice device,
    const float api_mip_lod_bias = info->mipLodBias;
    const bool d3d_nearest_mip =
       hk_physical_device_instance(pdev)->drirc.misc.d3d_nearest_mip &&
-      info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+      !info->unnormalizedCoordinates;
    const VkSamplerCustomBorderColorCreateInfoEXT *cbc_info =
       (info->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT ||
        info->borderColor == VK_BORDER_COLOR_INT_CUSTOM_EXT)
@@ -479,16 +480,16 @@ hk_CreateSampler(VkDevice device,
     * moves explicit level 0 to +1/64. Under any sampler [minLod, maxLod] and
     * view minLod clamp, both clamp either to the same value or into [0, 1/64],
     * which always selects mip level 0. When magnification and minification
-    * share one isotropic, non-comparison, normalized, weighted-average filter
-    * without YCbCr conversion, sampling at 0 and +1/64 is identical. */
+    * share one isotropic, normalized filter without YCbCr conversion
+    * (including depth comparison and MIN/MAX reduction), sampling at 0 and
+    * +1/64 is identical. */
    sampler->d3d_nearest_mip_noop_at_zero =
       d3d_nearest_mip && api_mip_lod_bias == 0.0f &&
       info->magFilter == info->minFilter &&
-      !info->anisotropyEnable &&
-      !info->compareEnable &&
+      translate_max_anisotropy(info->anisotropyEnable, info->maxAnisotropy) ==
+         1 &&
       !info->unnormalizedCoordinates &&
-      sampler->vk.ycbcr_conversion == NULL &&
-      sampler->vk.reduction_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+      sampler->vk.ycbcr_conversion == NULL;
    if (sampler->vk.ycbcr_conversion) {
       sampler->ycbcr = sampler->vk.ycbcr_conversion->state;
       /* Packed 4:2:2 views on native AGX3 and M5 are backed by plain RGBA word
@@ -585,14 +586,19 @@ hk_CreateSampler(VkDevice device,
     * (after any d3d_nearest_mip adjustment above) exists. A sampler whose bias
     * is strictly hk_d3d_nearest_mip's +1/64 no-op at explicit level 0 only sets
     * HK_LOD_BIAS_EMU_NONZERO_ONLY so shaders whose only eligible ops are
-    * txl(0.0) stay bias-free. Publish before the sampler can reach a descriptor
-    * so earlier shaders switch to biased twins on bind/draw. */
+    * txl(0.0) stay bias-free. On AGX3 hardware-bias samplers (HAL200/Gen5),
+    * depth comparison ops always use the hardware sampler's native lod_bias
+    * field (hk_lower_g17p_sampler_bias() skips tex->is_shadow), so comparison
+    * samplers never trigger software LOD-bias emulation there. Publish before
+    * the sampler can reach a descriptor so earlier shaders switch to biased
+    * twins on bind/draw. */
    if (!(info->mipLodBias == 0.0f)) {
       uint32_t lod_bias_bit = 0;
       if (agx_chip_sampler_generation(pdev->dev.chip) ==
              AGX_SAMPLER_GENERATION_GEN4 ||
           (agx_chip_agx3_path(pdev->dev.chip) &&
-           agx_chip_sampler_has_lod_bias(pdev->dev.chip))) {
+           agx_chip_sampler_has_lod_bias(pdev->dev.chip) &&
+           !info->compareEnable)) {
          lod_bias_bit = sampler->d3d_nearest_mip_noop_at_zero
                            ? HK_LOD_BIAS_EMU_NONZERO_ONLY
                            : HK_LOD_BIAS_EMU_ALL;
