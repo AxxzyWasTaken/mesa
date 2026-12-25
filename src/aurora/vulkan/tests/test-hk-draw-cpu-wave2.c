@@ -340,8 +340,7 @@ test_ioto_mru_digest_and_replay(void)
    wave2_fixture_init(f, AGX_CHIP_G17S);
 
    struct hk_api_shader *vs_api =
-      calloc(1, sizeof(*vs_api) +
-                   (HK_VS_VARIANT_HW + 1) * sizeof(vs_api->variants[0]));
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
    CHECK(vs_api != NULL);
    vs_api->vk.stage = MESA_SHADER_VERTEX;
 
@@ -548,8 +547,7 @@ test_expanded_caches_and_o1_reset(void)
    /* 3d. 64-entry g17p_smooth_memo spanning slots >= 32 + O(1) reset. */
    CHECK(HK_G17P_SMOOTH_MEMO_SLOTS == 64u);
    struct hk_api_shader *vs_api =
-      calloc(1, sizeof(*vs_api) +
-                   (HK_VS_VARIANT_HW + 1) * sizeof(vs_api->variants[0]));
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
    CHECK(vs_api != NULL);
    vs_api->vk.stage = MESA_SHADER_VERTEX;
    struct hk_shader *vs = &vs_api->variants[HK_VS_VARIANT_HW];
@@ -614,9 +612,7 @@ test_vdm_update_16_entry_cache(void)
    struct hk_linked_shader linked_vs[16];
    memset(linked_vs, 0, sizeof(linked_vs));
    for (unsigned i = 0; i < n_vs; ++i) {
-      vs_apis[i] =
-         calloc(1, sizeof(*vs_apis[i]) +
-                      (HK_VS_VARIANT_HW + 1) * sizeof(vs_apis[i]->variants[0]));
+      vs_apis[i] = calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
       CHECK(vs_apis[i] != NULL);
       vs_apis[i]->vk.stage = MESA_SHADER_VERTEX;
       struct hk_shader *hw_vs = &vs_apis[i]->variants[HK_VS_VARIANT_HW];
@@ -806,10 +802,9 @@ test_m5_fast_direct_draw_dyn_state(void)
    wave2_fixture_init(f, AGX_CHIP_G17S);
 
    struct hk_api_shader *vs_api =
-      calloc(1, sizeof(*vs_api) +
-                   (HK_VS_VARIANT_HW + 1) * sizeof(vs_api->variants[0]));
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
    struct hk_api_shader *fs_api =
-      calloc(1, sizeof(*fs_api) + sizeof(fs_api->variants[0]));
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
    CHECK(vs_api && fs_api);
    vs_api->vk.stage = MESA_SHADER_VERTEX;
    fs_api->vk.stage = MESA_SHADER_FRAGMENT;

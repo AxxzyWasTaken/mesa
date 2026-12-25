@@ -166,9 +166,7 @@ fixture_init(struct test_fixture *f)
    f->cs.restart_index = 0xffffu;
    f->cmd.current_cs.gfx = &f->cs;
 
-   f->vs_api =
-      calloc(1, sizeof(*f->vs_api) +
-                   (HK_VS_VARIANT_HW + 1) * sizeof(f->vs_api->variants[0]));
+   f->vs_api = calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
    CHECK(f->vs_api != NULL);
    f->vs_api->vk.stage = MESA_SHADER_VERTEX;
 

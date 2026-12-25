@@ -266,10 +266,8 @@ fixture_init(struct test_fixture *f, bool vs_preamble_descbuf)
    f->cs.restart_index = 0xffffu;
    f->cmd.current_cs.gfx = &f->cs;
 
-   f->vs_api =
-      calloc(1, sizeof(*f->vs_api) +
-                   (HK_VS_VARIANT_HW + 1) * sizeof(f->vs_api->variants[0]));
-   f->fs_api = calloc(1, sizeof(*f->fs_api) + sizeof(f->fs_api->variants[0]));
+   f->vs_api = calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+   f->fs_api = calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
    CHECK(f->vs_api != NULL && f->fs_api != NULL);
    f->vs_api->vk.stage = MESA_SHADER_VERTEX;
    f->fs_api->vk.stage = MESA_SHADER_FRAGMENT;
