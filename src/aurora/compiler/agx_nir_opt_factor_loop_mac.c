@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <math.h>
 #include "util/hash_table.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
@@ -1489,6 +1490,416 @@ reassoc_unrolled_abel_chain(nir_loop *loop)
 }
 
 static bool
+cf_list_has_any_loop(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop)
+         return true;
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_any_loop(&nif->then_list) ||
+             cf_list_has_any_loop(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+fp_mac_allowed_for_shader(const nir_shader *shader)
+{
+   unsigned mode = shader->info.float_controls_execution_mode;
+   return !nir_is_rounding_mode_rtz(mode, 32) &&
+          !nir_is_denorm_preserve(mode, 32) &&
+          !nir_is_denorm_flush_to_zero(mode, 32);
+}
+
+static bool
+fp_phi_only_used_by_update_join_and_outside(nir_phi_instr *phi,
+                                            nir_instr *update,
+                                            nir_phi_instr *join_phi,
+                                            nir_loop *loop,
+                                            nir_block *exit_blk)
+{
+   bool saw_update = false;
+   bool saw_join = (join_phi == NULL);
+   bool saw_outside = false;
+   nir_foreach_use_including_if(src, &phi->def) {
+      if (nir_src_is_if(src))
+         return false;
+      nir_instr *u = nir_src_use_instr(src);
+      if (u == update) {
+         if (saw_update)
+            return false;
+         saw_update = true;
+      } else if (join_phi && u == &join_phi->instr) {
+         if (saw_join)
+            return false;
+         saw_join = true;
+      } else if (block_in_loop(u->block, loop)) {
+         return false;
+      } else if (u->type == nir_instr_type_phi && u->block == exit_blk) {
+         return false;
+      } else {
+         saw_outside = true;
+      }
+   }
+   return saw_update && saw_join && saw_outside;
+}
+
+static bool
+def_is_const_pos_zero_f32(nir_def *def)
+{
+   nir_scalar s = nir_scalar_chase_movs(nir_get_scalar(def, 0));
+   return nir_scalar_is_const(s) && s.def->bit_size == 32 &&
+          (uint32_t)nir_scalar_as_uint(s) == 0u;
+}
+
+struct fp_mac_cand {
+   nir_phi_instr *phi;
+   nir_phi_instr *join_phi;
+   nir_instr *upd_instr;
+   nir_def *init;
+   nir_block *update_blk;
+   nir_block *join_blk;
+   nir_block *upd_pred;
+   nir_block *skip_blk;
+   nir_scalar inv;
+   nir_scalar val;
+   bool is_companion;
+   bool grouped;
+};
+
+static bool
+same_fp_mac_group(const struct fp_mac_cand *a, const struct fp_mac_cand *b)
+{
+   return a->update_blk == b->update_blk &&
+          a->join_blk == b->join_blk &&
+          a->upd_pred == b->upd_pred &&
+          a->skip_blk == b->skip_blk &&
+          nir_scalar_equal(a->val, b->val);
+}
+
+/* Factor fast-math FP32 loop-invariant MAC reductions sharing a loop-variant
+ * summand:
+ *   acc_k = init_k;
+ *   for (...) { [if (c)] acc_k = ffma(inv_k, val, acc_k); }
+ * ->
+ *   sum = 0.0f;  (or reuse an existing zero-init companion `sum += val`)
+ *   for (...) { [if (c)] sum += val; }
+ *   acc_k = ffma(inv_k, sum, init_k);  (or inv_k * sum when init_k == +0.0f)
+ *
+ * Strictly gated on full fast-math (nir_fp_fast_math, no RTZ/denorm modes)
+ * and >= 2 scaled MACs (or >= 1 with an existing companion sum) sharing the
+ * same (val, update_blk, join_blk, upd_pred, skip_blk) so loop phis and
+ * in-loop ALU strictly decrease. */
+static bool
+factor_fp_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
+{
+   if (!fp_mac_allowed_for_shader(shader))
+      return false;
+   if (!nir_loop_has_back_edge(loop) || nir_loop_has_continue_construct(loop) ||
+       cf_list_has_any_loop(&loop->body))
+      return false;
+
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   nir_block *hdr = nir_loop_first_block(loop);
+   nir_block *latch = nir_loop_last_block(loop);
+   nir_block *exit_blk = nir_loop_successor_block(loop);
+   if (nir_block_num_preds(hdr) != 2 ||
+       nir_block_is_unreachable(pre) || nir_block_ends_in_jump(pre) ||
+       nir_block_is_unreachable(latch) || nir_block_ends_in_jump(latch) ||
+       nir_block_is_unreachable(exit_blk))
+      return false;
+
+   struct fp_mac_cand cands[128];
+   unsigned ncands = 0;
+
+   nir_foreach_phi(phi, hdr) {
+      if (ncands >= ARRAY_SIZE(cands))
+         break;
+      if (phi->def.num_components != 1 || phi->def.bit_size != 32)
+         continue;
+
+      nir_phi_src *ps_pre = nir_phi_get_src_from_block(phi, pre);
+      nir_phi_src *ps_latch = nir_phi_get_src_from_block(phi, latch);
+      if (!ps_pre || !ps_latch)
+         continue;
+
+      nir_def *latch_def = ps_latch->src.ssa;
+      nir_instr *latch_instr = nir_def_instr(latch_def);
+      nir_phi_instr *join_phi = NULL;
+      nir_block *join_blk = NULL;
+      nir_block *upd_pred = NULL;
+      nir_block *skip_blk = NULL;
+      nir_def *upd_def = latch_def;
+
+      if (latch_instr->type == nir_instr_type_phi) {
+         join_phi = nir_instr_as_phi(latch_instr);
+         join_blk = join_phi->instr.block;
+         if (join_blk == hdr || !block_in_loop(join_blk, loop) ||
+             nir_block_num_preds(join_blk) != 2 ||
+             !def_only_used_by_phi(&join_phi->def, phi))
+            continue;
+
+         nir_phi_src *s0 = NULL, *s1 = NULL;
+         nir_foreach_phi_src(ps, join_phi) {
+            if (!s0)
+               s0 = ps;
+            else if (!s1)
+               s1 = ps;
+            else {
+               s0 = NULL;
+               break;
+            }
+         }
+         if (!s0 || !s1)
+            continue;
+
+         if (s0->src.ssa == &phi->def && s1->src.ssa != &phi->def) {
+            skip_blk = s0->pred;
+            upd_pred = s1->pred;
+            upd_def = s1->src.ssa;
+         } else if (s1->src.ssa == &phi->def && s0->src.ssa != &phi->def) {
+            skip_blk = s1->pred;
+            upd_pred = s0->pred;
+            upd_def = s0->src.ssa;
+         } else {
+            continue;
+         }
+
+         if (!def_only_used_by_phi(upd_def, join_phi))
+            continue;
+      } else {
+         if (!def_only_used_by_phi(upd_def, phi))
+            continue;
+      }
+
+      nir_instr *upd_instr = nir_def_instr(upd_def);
+      if (upd_instr->type != nir_instr_type_alu)
+         continue;
+      nir_block *update_blk = upd_instr->block;
+      if (!block_in_loop(update_blk, loop))
+         continue;
+      if (join_phi) {
+         if (!nir_block_dominates(update_blk, upd_pred))
+            continue;
+      } else {
+         if (!nir_block_dominates(update_blk, latch))
+            continue;
+      }
+
+      nir_alu_instr *alu = nir_instr_as_alu(upd_instr);
+      if (alu->def.num_components != 1 || alu->def.bit_size != 32 ||
+          alu->fp_math_ctrl != nir_fp_fast_math)
+         continue;
+
+      bool is_companion = false;
+      nir_scalar inv = {0}, val = {0};
+
+      if (alu->op == nir_op_ffma) {
+         nir_scalar s0 = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+         nir_scalar s1 = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]));
+         nir_scalar s2 = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[2].src.ssa, alu->src[2].swizzle[0]));
+         if (!scalar_is_def(s2, &phi->def))
+            continue;
+
+         bool inv0 = nir_scalar_is_const(s0) || def_dominates_block(s0.def, pre);
+         bool inv1 = nir_scalar_is_const(s1) || def_dominates_block(s1.def, pre);
+         if (inv0 == inv1)
+            continue;
+         inv = inv0 ? s0 : s1;
+         val = inv0 ? s1 : s0;
+      } else if (alu->op == nir_op_fadd) {
+         nir_scalar s0 = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+         nir_scalar s1 = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]));
+         nir_scalar term;
+         if (scalar_is_def(s0, &phi->def) && !scalar_is_def(s1, &phi->def))
+            term = s1;
+         else if (scalar_is_def(s1, &phi->def) && !scalar_is_def(s0, &phi->def))
+            term = s0;
+         else
+            continue;
+
+         if (nir_scalar_is_const(term) || def_dominates_block(term.def, pre))
+            continue;
+
+         /* Check if `term` is single-use `fmul(inv, val)` (scaled MAC) or a
+          * direct loop-variant summand (zero-init companion sum). */
+         bool matched_mul = false;
+         if (nir_scalar_is_alu(term) &&
+             nir_scalar_alu_op(term) == nir_op_fmul &&
+             term.def->num_components == 1 &&
+             list_is_singular(&term.def->uses)) {
+            nir_alu_instr *mul = nir_def_as_alu(term.def);
+            if (mul->fp_math_ctrl == nir_fp_fast_math) {
+               nir_scalar m0 = nir_scalar_chase_movs(
+                  nir_get_scalar(mul->src[0].src.ssa, mul->src[0].swizzle[0]));
+               nir_scalar m1 = nir_scalar_chase_movs(
+                  nir_get_scalar(mul->src[1].src.ssa, mul->src[1].swizzle[0]));
+               bool inv0 =
+                  nir_scalar_is_const(m0) || def_dominates_block(m0.def, pre);
+               bool inv1 =
+                  nir_scalar_is_const(m1) || def_dominates_block(m1.def, pre);
+               if (inv0 != inv1) {
+                  inv = inv0 ? m0 : m1;
+                  val = inv0 ? m1 : m0;
+                  matched_mul = true;
+               }
+            }
+         }
+         if (!matched_mul) {
+            if (!def_is_const_pos_zero_f32(ps_pre->src.ssa))
+               continue;
+            is_companion = true;
+            val = term;
+         }
+      } else {
+         continue;
+      }
+
+      if (val.def == &phi->def)
+         continue;
+      if (!is_companion) {
+         if (nir_scalar_is_const(inv) && !isfinite(nir_scalar_as_float(inv)))
+            continue;
+         if (!fp_phi_only_used_by_update_join_and_outside(phi, upd_instr,
+                                                          join_phi, loop,
+                                                          exit_blk))
+            continue;
+      }
+
+      cands[ncands++] = (struct fp_mac_cand){
+         .phi = phi,
+         .join_phi = join_phi,
+         .upd_instr = upd_instr,
+         .init = ps_pre->src.ssa,
+         .update_blk = update_blk,
+         .join_blk = join_blk,
+         .upd_pred = upd_pred,
+         .skip_blk = skip_blk,
+         .inv = inv,
+         .val = val,
+         .is_companion = is_companion,
+         .grouped = false,
+      };
+   }
+
+   if (ncands < 2)
+      return false;
+
+   bool progress = false;
+   nir_builder b_exit = nir_builder_at(nir_after_phis(exit_blk));
+
+   for (unsigned i = 0; i < ncands; ++i) {
+      if (cands[i].grouped || cands[i].is_companion)
+         continue;
+
+      unsigned members[128];
+      unsigned n_scaled = 0;
+      nir_phi_instr *companion_phi = NULL;
+
+      for (unsigned j = 0; j < ncands; ++j) {
+         if (cands[j].grouped || !same_fp_mac_group(&cands[i], &cands[j]))
+            continue;
+         if (cands[j].is_companion) {
+            if (!companion_phi)
+               companion_phi = cands[j].phi;
+         } else {
+            members[n_scaled++] = j;
+         }
+      }
+
+      if (!companion_phi && n_scaled < 2)
+         continue;
+
+      /* Ensure `val` does not depend on any scaled phi we are about to remove. */
+      bool val_ok = true;
+      for (unsigned m = 0; m < n_scaled; ++m) {
+         if (cands[members[m]].phi->def.index == cands[i].val.def->index) {
+            val_ok = false;
+            break;
+         }
+      }
+      if (!val_ok)
+         continue;
+
+      nir_phi_instr *sum_phi = companion_phi;
+      if (!sum_phi) {
+         nir_builder b_pre = nir_builder_at(nir_after_block_before_jump(pre));
+         nir_def *zero_f = nir_imm_float(&b_pre, 0.0f);
+
+         sum_phi = nir_phi_instr_create(shader);
+         nir_def_init(&sum_phi->instr, &sum_phi->def, 1, 32);
+         nir_phi_instr_add_src(sum_phi, pre, zero_f);
+         nir_instr_insert(nir_before_block(hdr), &sum_phi->instr);
+
+         nir_builder b_upd =
+            nir_builder_at(nir_after_block_before_jump(cands[i].update_blk));
+         nir_def *val_def =
+            cands[i].val.def->num_components == 1
+               ? cands[i].val.def
+               : nir_channel(&b_upd, cands[i].val.def, cands[i].val.comp);
+         nir_def *sum_upd = nir_fadd(&b_upd, &sum_phi->def, val_def);
+         nir_def_as_alu(sum_upd)->fp_math_ctrl = nir_fp_fast_math;
+
+         nir_def *sum_latch = sum_upd;
+         if (cands[i].join_blk) {
+            nir_phi_instr *sum_join = nir_phi_instr_create(shader);
+            nir_def_init(&sum_join->instr, &sum_join->def, 1, 32);
+            nir_phi_instr_add_src(sum_join, cands[i].upd_pred, sum_upd);
+            nir_phi_instr_add_src(sum_join, cands[i].skip_blk, &sum_phi->def);
+            nir_instr_insert(nir_before_block(cands[i].join_blk),
+                             &sum_join->instr);
+            sum_latch = &sum_join->def;
+         }
+         add_phi_latch_src(sum_phi, latch, sum_latch);
+      }
+
+      for (unsigned m = 0; m < n_scaled; ++m) {
+         struct fp_mac_cand *c = &cands[members[m]];
+         c->grouped = true;
+
+         nir_def *inv_def =
+            nir_scalar_is_const(c->inv)
+               ? nir_imm_float(&b_exit, nir_scalar_as_float(c->inv))
+               : (c->inv.def->num_components == 1
+                     ? c->inv.def
+                     : nir_channel(&b_exit, c->inv.def, c->inv.comp));
+         nir_def *res =
+            def_is_const_pos_zero_f32(c->init)
+               ? nir_fmul(&b_exit, inv_def, &sum_phi->def)
+               : nir_ffma(&b_exit, inv_def, &sum_phi->def, c->init);
+         if (nir_def_instr(res)->type == nir_instr_type_alu)
+            nir_def_as_alu(res)->fp_math_ctrl = nir_fp_fast_math;
+
+         nir_foreach_use_including_if_safe(src, &c->phi->def) {
+            if (!nir_src_is_if(src)) {
+               nir_instr *u = nir_src_use_instr(src);
+               if (u == c->upd_instr ||
+                   (c->join_phi && u == &c->join_phi->instr))
+                  continue;
+            }
+            nir_src_rewrite(src, res);
+         }
+
+         nir_instr_remove(&c->phi->instr);
+         if (c->join_phi)
+            nir_instr_remove(&c->join_phi->instr);
+         nir_instr_remove(c->upd_instr);
+         progress = true;
+      }
+   }
+
+   return progress;
+}
+
+static bool
 is_same_block_add_child(const nir_alu_src *src, const nir_block *blk)
 {
    if (src->swizzle[0] != 0)
@@ -1573,6 +1984,38 @@ loop_has_mac_or_add_candidate(nir_loop *loop)
       }
    }
 
+   /* 4. Candidate for factor_fp_loop_mac_reductions(): >= 2 scalar 32-bit
+    *    header phis with fast-math ffma/fadd updates (direct or via join phi). */
+   if (nir_block_num_preds(header) == 2 && !nir_block_ends_in_jump(latch) &&
+       !nir_block_ends_in_jump(pre)) {
+      unsigned fp_phis = 0;
+      nir_foreach_phi(phi, header) {
+         if (phi->def.num_components != 1 || phi->def.bit_size != 32)
+            continue;
+         nir_phi_src *bs = nir_phi_get_src_from_block(phi, latch);
+         if (!bs)
+            continue;
+         nir_instr *li = nir_def_instr(bs->src.ssa);
+         if (li->type == nir_instr_type_phi) {
+            nir_phi_instr *jp = nir_instr_as_phi(li);
+            nir_instr *upd = NULL;
+            nir_foreach_phi_src(jps, jp) {
+               if (jps->src.ssa != &phi->def)
+                  upd = nir_def_instr(jps->src.ssa);
+            }
+            li = upd;
+         }
+         if (li && li->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(li);
+            if ((alu->op == nir_op_ffma || alu->op == nir_op_fadd) &&
+                alu->fp_math_ctrl == nir_fp_fast_math) {
+               if (++fp_phis >= 2)
+                  return true;
+            }
+         }
+      }
+   }
+
    return false;
 }
 
@@ -1614,6 +2057,7 @@ process_cf_list(nir_shader *shader, struct exec_list *list)
          progress |= process_cf_list(shader, &loop->body);
          progress |= hoist_loop_invariant_iadd_terms(loop);
          progress |= factor_loop_mac_reductions(shader, loop);
+         progress |= factor_fp_loop_mac_reductions(shader, loop);
          progress |= reassoc_unrolled_abel_chain(loop);
          break;
       }
