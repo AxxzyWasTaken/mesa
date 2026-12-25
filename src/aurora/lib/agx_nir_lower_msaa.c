@@ -73,8 +73,10 @@ apply_api_mask_to_force_early(nir_builder *b, nir_intrinsic_instr *intr,
     * prolog MOVMSK followed by the main shader's forced-early MOVMSK loses the
     * surviving samples on G17P; Apple's native program performs one combined
     * update before reading the post-test coverage for fragment side effects.
-    * M5 also suppresses the separate prolog mask for forced-early shaders, so
-    * its per-pixel program must include the API mask in this update. */
+    * M5 and M6 also suppress the separate prolog mask for forced-early shaders
+    * (both per-pixel and sample-shaded), so their main shaders must include
+    * the API mask in this update before unrolling hoists it ahead of the
+    * sample copies. */
    b->cursor = nir_before_instr(&intr->instr);
    nir_def *api = nir_load_api_sample_mask_agx(b);
    nir_src_rewrite(&intr->src[1],
@@ -87,9 +89,7 @@ apply_api_mask_to_force_early(nir_builder *b, nir_intrinsic_instr *intr,
 bool
 agx_nir_apply_api_mask_to_force_early(nir_shader *shader, enum agx_chip chip)
 {
-   const bool supported = agx_chip_native_agx3(chip) ||
-      (agx_chip_hal300_path(chip) && !shader->info.fs.uses_sample_shading);
-   if (!supported || !shader->info.fs.early_fragment_tests)
+   if (!agx_chip_agx3_path(chip) || !shader->info.fs.early_fragment_tests)
       return false;
 
    bool done = false;

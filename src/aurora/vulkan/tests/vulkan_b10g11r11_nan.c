@@ -19,7 +19,7 @@
  * (imageLoad, storage image only).
  *
  * Run it with and without the driver compressing the images
- * (ASAHI_MESA_DEBUG=nocompress); AGX_MESA_DEBUG=perf shows which are.
+ * (ASAHI_MESA_DEBUG=nocompress); ASAHI_MESA_DEBUG=perf shows which are.
  *
  * Exit status 0 = every texel of every case as expected, 1 = a mismatch,
  * 2 = setup failure.

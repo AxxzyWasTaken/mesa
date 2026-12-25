@@ -905,3 +905,61 @@ TEST(OptJmpNone, UnindexedBlocksDeepNestingAndThresholdBoundary)
       ralloc_free(mem);
    }
 }
+
+/* On AGX3, INTERP_AGX3 is weighted at 8 so a lone guarded interpolation stays
+ * jump-free (8 < 10) while 1 interp + >= 2 ALU (cost >= 10) or >= 2 interps
+ * (cost >= 16) emit jmp_exec_none. */
+TEST(OptJmpNone, Agx3InterpWeighting)
+{
+   for (auto enc : {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      for (unsigned mode = 0; mode < 3; ++mode) {
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key = {};
+         key.dev.encoding = enc;
+         key.dev.chip =
+            enc == AGX_ISA_ENCODING_AGX3B ? AGX_CHIP_G17P : AGX_CHIP_G17S;
+         agx_builder *b = agx_test_builder(mem);
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+
+         agx_block *entry =
+            list_first_entry(&b->shader->blocks, agx_block, link);
+         agx_block *body = agx_test_block(b->shader);
+         agx_block *end = agx_test_block(b->shader);
+
+         agx_if_icmp(b, agx_register(0, AGX_SIZE_16), agx_zero(), 1,
+                     AGX_ICOND_UEQ, true, end);
+
+         agx_builder mb = agx_init_builder(b->shader, agx_after_block(body));
+         agx_interp_agx3_to(&mb, agx_register(4, AGX_SIZE_32), agx_immediate(0),
+                            agx_register(8, AGX_SIZE_32),
+                            AGX_INTERPOLATION_CENTER, false);
+         if (mode == 1) {
+            agx_fadd_to(&mb, agx_register(12, AGX_SIZE_32),
+                        agx_register(4, AGX_SIZE_32), agx_immediate(0));
+            agx_fadd_to(&mb, agx_register(14, AGX_SIZE_32),
+                        agx_register(12, AGX_SIZE_32), agx_immediate(0));
+         } else if (mode == 2) {
+            agx_interp_agx3_to(&mb, agx_register(6, AGX_SIZE_32),
+                               agx_immediate(1), agx_register(8, AGX_SIZE_32),
+                               AGX_INTERPOLATION_CENTER, false);
+         }
+
+         agx_builder eb = agx_init_builder(b->shader, agx_after_block(end));
+         agx_pop_exec(&eb, 1);
+         agx_stop(&eb);
+
+         agx_opt_jmp_none(b->shader);
+         agx_instr *last = agx_last_instr(entry);
+         if (mode == 0) {
+            EXPECT_NE(last->op, AGX_OPCODE_JMP_EXEC_NONE)
+               << "enc=" << enc << " lone interp should stay jump-free";
+         } else {
+            EXPECT_EQ(last->op, AGX_OPCODE_JMP_EXEC_NONE)
+               << "enc=" << enc << " mode=" << mode;
+            EXPECT_EQ(last->target, end) << "enc=" << enc << " mode=" << mode;
+         }
+         ralloc_free(mem);
+      }
+   }
+}

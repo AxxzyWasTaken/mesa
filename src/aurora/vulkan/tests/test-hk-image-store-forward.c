@@ -1046,6 +1046,484 @@ check_fragment_helper_invocation(void)
    return ok;
 }
 
+static void
+count_forward_ops(nir_shader *shader, const nir_variable *filter_var,
+                  unsigned *image_sizes, unsigned *bcsels)
+{
+   *image_sizes = 0;
+   *bcsels = 0;
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu) {
+               if (nir_instr_as_alu(instr)->op == nir_op_bcsel)
+                  (*bcsels)++;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_image_deref_size) {
+                  if (!filter_var) {
+                     (*image_sizes)++;
+                  } else {
+                     nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+                     if (deref &&
+                         nir_deref_instr_get_variable(deref) == filter_var)
+                        (*image_sizes)++;
+                  }
+               }
+            }
+         }
+      }
+   }
+}
+
+/* CFG reachability: forward an image only when an imageStore can actually
+ * reach a subsequent imageLoad of that image without crossing a nir_var_image
+ * barrier (including across loop back-edges), and emit record_store /
+ * forward_load only for stores/loads on such paths. */
+static bool
+check_cfg_reachability(void)
+{
+   static const nir_shader_compiler_options options = {0};
+   const struct glsl_type *type =
+      glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_INT);
+   bool ok = true;
+
+   /* 1. Linear load-then-store (pure RMW): must be completely skipped for both
+    *    robust=false and robust=true (no imageSize, no bcsel, !progress). */
+   for (unsigned r = 0; r < 2; ++r) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "cfg-linear-rmw");
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 1, 2, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *val = nir_image_deref_load(&b, 4, 32, d, coord, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R32_SINT,
+                                          .dest_type = nir_type_int32);
+      nir_image_deref_store(&b, d, coord, zero,
+                            nir_iadd_imm(&b, val, 1), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_validate_shader(b.shader, "before cfg-linear-rmw");
+
+      bool progress = hk_nir_forward_image_stores(b.shader, r != 0);
+      nir_validate_shader(b.shader, "after cfg-linear-rmw");
+      unsigned sizes, bcsels;
+      count_forward_ops(b.shader, NULL, &sizes, &bcsels);
+      bool case_ok = !progress && sizes == 0 && bcsels == 0;
+      printf("%s cfg_linear_rmw(robust=%u) progress=%u sizes=%u bcsels=%u\n",
+             case_ok ? "PASS" : "FAIL", r, progress, sizes, bcsels);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Loop with load-then-store: back-edge carries store to next iteration's
+    *    load -> MUST forward. With a nir_var_image barrier before the
+    *    back-edge -> MUST skip. */
+   for (unsigned with_barrier = 0; with_barrier < 2; ++with_barrier) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "cfg-loop-rmw");
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 1, 2, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *val = nir_image_deref_load(&b, 4, 32, d, coord, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R32_SINT,
+                                          .dest_type = nir_type_int32);
+      nir_image_deref_store(&b, d, coord, zero,
+                            nir_iadd_imm(&b, val, 1), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      if (with_barrier) {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_image);
+      }
+      nir_break_if(&b, nir_ieq_imm(&b, tid, 0));
+      nir_pop_loop(&b, loop);
+      nir_validate_shader(b.shader, "before cfg-loop-rmw");
+
+      bool progress = hk_nir_forward_image_stores(b.shader, true);
+      nir_validate_shader(b.shader, "after cfg-loop-rmw");
+      unsigned sizes, bcsels;
+      count_forward_ops(b.shader, NULL, &sizes, &bcsels);
+      bool expect = !with_barrier;
+      bool case_ok = (progress == expect) &&
+                     (expect ? (sizes == 1 && bcsels >= 1)
+                             : (sizes == 0 && bcsels == 0));
+      printf("%s cfg_loop_rmw(barrier=%u) progress=%u sizes=%u bcsels=%u\n",
+             case_ok ? "PASS" : "FAIL", with_barrier, progress, sizes, bcsels);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Mutually exclusive if/else (store in then, load in else): no path from
+    *    store to load -> MUST skip. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "cfg-if-else-disjoint");
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 1, 2, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *cond = nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_image_deref_store(&b, d, coord, zero,
+                            nir_imm_ivec4(&b, 456, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_push_else(&b, nif);
+      nir_def *val = nir_image_deref_load(&b, 4, 32, d, coord, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R32_SINT,
+                                          .dest_type = nir_type_int32);
+      nir_store_ssbo(&b, val, zero, zero, .align_mul = 4, .write_mask = 0xf);
+      nir_pop_if(&b, nif);
+      nir_validate_shader(b.shader, "before cfg-if-else-disjoint");
+
+      bool progress = hk_nir_forward_image_stores(b.shader, true);
+      nir_validate_shader(b.shader, "after cfg-if-else-disjoint");
+      unsigned sizes, bcsels;
+      count_forward_ops(b.shader, NULL, &sizes, &bcsels);
+      bool case_ok = !progress && sizes == 0 && bcsels == 0;
+      printf("%s cfg_if_else_disjoint progress=%u sizes=%u bcsels=%u\n",
+             case_ok ? "PASS" : "FAIL", progress, sizes, bcsels);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Conditional store before merge load: if (cond) store; load; -> MUST
+    *    forward because then-branch store reaches post-if load. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "cfg-if-store-then-load");
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 1, 2, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *cond = nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_image_deref_store(&b, d, coord, zero,
+                            nir_imm_ivec4(&b, 456, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_pop_if(&b, nif);
+      nir_def *val = nir_image_deref_load(&b, 4, 32, d, coord, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R32_SINT,
+                                          .dest_type = nir_type_int32);
+      nir_store_ssbo(&b, val, zero, zero, .align_mul = 4, .write_mask = 0xf);
+      nir_validate_shader(b.shader, "before cfg-if-store-then-load");
+
+      bool progress = hk_nir_forward_image_stores(b.shader, true);
+      nir_validate_shader(b.shader, "after cfg-if-store-then-load");
+      unsigned sizes, bcsels;
+      count_forward_ops(b.shader, NULL, &sizes, &bcsels);
+      bool case_ok = progress && sizes == 1 && bcsels >= 1;
+      printf("%s cfg_if_store_then_load progress=%u sizes=%u bcsels=%u\n",
+             case_ok ? "PASS" : "FAIL", progress, sizes, bcsels);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Nested loops: outer loop loads before inner loop, inner loop stores ->
+    *    outer back-edge carries inner store back to outer load (MUST forward).
+    *    Adding a nir_var_image barrier after inner loop kills the outer
+    *    back-edge path (MUST skip). */
+   for (unsigned with_barrier = 0; with_barrier < 2; ++with_barrier) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "cfg-nested-loops");
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 1, 2, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *tid = nir_load_local_invocation_index(&b);
+
+      nir_loop *outer = nir_push_loop(&b);
+      nir_def *val = nir_image_deref_load(&b, 4, 32, d, coord, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R32_SINT,
+                                          .dest_type = nir_type_int32);
+      nir_loop *inner = nir_push_loop(&b);
+      nir_image_deref_store(&b, d, coord, zero,
+                            nir_iadd_imm(&b, val, 1), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_break_if(&b, nir_ieq_imm(&b, tid, 1));
+      nir_pop_loop(&b, inner);
+      if (with_barrier) {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_image);
+      }
+      nir_break_if(&b, nir_ieq_imm(&b, tid, 0));
+      nir_pop_loop(&b, outer);
+      nir_validate_shader(b.shader, "before cfg-nested-loops");
+
+      bool progress = hk_nir_forward_image_stores(b.shader, true);
+      nir_validate_shader(b.shader, "after cfg-nested-loops");
+      unsigned sizes, bcsels;
+      count_forward_ops(b.shader, NULL, &sizes, &bcsels);
+      bool expect = !with_barrier;
+      bool case_ok = (progress == expect) &&
+                     (expect ? (sizes == 1 && bcsels >= 1)
+                             : (sizes == 0 && bcsels == 0));
+      printf("%s cfg_nested_loops(barrier=%u) progress=%u sizes=%u bcsels=%u\n",
+             case_ok ? "PASS" : "FAIL", with_barrier, progress, sizes, bcsels);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 6. Multiple images in one shader: image A is pure RMW (load->store,
+    *    skipped) while image B is store->load (forwarded). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "cfg-multi-image");
+      nir_variable *a = nir_variable_create(b.shader, nir_var_image, type, "a");
+      nir_variable *img_b =
+         nir_variable_create(b.shader, nir_var_image, type, "b");
+      a->data.binding = 0;
+      img_b->data.binding = 1;
+      nir_def *da = &nir_build_deref_var(&b, a)->def;
+      nir_def *db = &nir_build_deref_var(&b, img_b)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 1, 2, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_def *va = nir_image_deref_load(&b, 4, 32, da, coord, zero, zero,
+                                         .image_dim = GLSL_SAMPLER_DIM_2D,
+                                         .format = PIPE_FORMAT_R32_SINT,
+                                         .dest_type = nir_type_int32);
+      nir_image_deref_store(&b, da, coord, zero,
+                            nir_iadd_imm(&b, va, 1), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_image_deref_store(&b, db, coord, zero,
+                            nir_imm_ivec4(&b, 777, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_def *vb = nir_image_deref_load(&b, 4, 32, db, coord, zero, zero,
+                                         .image_dim = GLSL_SAMPLER_DIM_2D,
+                                         .format = PIPE_FORMAT_R32_SINT,
+                                         .dest_type = nir_type_int32);
+      nir_intrinsic_instr *out_a = nir_store_ssbo(
+         &b, va, zero, zero, .align_mul = 4, .write_mask = 0xf);
+      nir_intrinsic_instr *out_b = nir_store_ssbo(
+         &b, vb, zero, nir_imm_int(&b, 16), .align_mul = 4, .write_mask = 0xf);
+      nir_validate_shader(b.shader, "before cfg-multi-image");
+
+      bool progress = hk_nir_forward_image_stores(b.shader, true);
+      nir_validate_shader(b.shader, "after cfg-multi-image");
+      unsigned sizes_a, sizes_b, bcsels;
+      count_forward_ops(b.shader, a, &sizes_a, &bcsels);
+      count_forward_ops(b.shader, img_b, &sizes_b, &bcsels);
+
+      const int dims[4] = {4, 4, 1, 1};
+      replace_image_sizes(b.shader, 2, dims);
+      fold_shader(b.shader);
+      nir_validate_shader(b.shader, "after cfg-multi-image fold");
+
+      bool a_unforwarded = out_a->src[0].ssa == va;
+      bool b_forwarded = nir_src_is_const(out_b->src[0]) &&
+                         nir_src_comp_as_int(out_b->src[0], 0) == 777;
+      bool case_ok = progress && sizes_a == 0 && sizes_b == 1 &&
+                     a_unforwarded && b_forwarded;
+      printf("%s cfg_multi_image progress=%u sizes_a=%u sizes_b=%u "
+             "a_unfwd=%u b_fwd=%u\n",
+             case_ok ? "PASS" : "FAIL", progress, sizes_a, sizes_b,
+             a_unforwarded, b_forwarded);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 7. Per-instruction precision on a forwarded image (L0; S1; L1; S2;):
+    *    L0 has no reaching store and S2 cannot reach any load, so only S1
+    *    emits image_deref_size and only L1 forwards. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "cfg-trailing-dead-store");
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *c0 = nir_imm_ivec4(&b, 0, 0, 0, 0);
+      nir_def *c1 = nir_imm_ivec4(&b, 1, 1, 0, 0);
+      nir_def *c2 = nir_imm_ivec4(&b, 2, 2, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_def *v0 = nir_image_deref_load(&b, 4, 32, d, c0, zero, zero,
+                                         .image_dim = GLSL_SAMPLER_DIM_2D,
+                                         .format = PIPE_FORMAT_R32_SINT,
+                                         .dest_type = nir_type_int32);
+      nir_image_deref_store(&b, d, c1, zero,
+                            nir_imm_ivec4(&b, 321, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_def *v1 = nir_image_deref_load(&b, 4, 32, d, c1, zero, zero,
+                                         .image_dim = GLSL_SAMPLER_DIM_2D,
+                                         .format = PIPE_FORMAT_R32_SINT,
+                                         .dest_type = nir_type_int32);
+      nir_image_deref_store(&b, d, c2, zero,
+                            nir_imm_ivec4(&b, 654, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_intrinsic_instr *out0 = nir_store_ssbo(
+         &b, v0, zero, zero, .align_mul = 4, .write_mask = 0xf);
+      nir_intrinsic_instr *out1 = nir_store_ssbo(
+         &b, v1, zero, nir_imm_int(&b, 16), .align_mul = 4, .write_mask = 0xf);
+      nir_validate_shader(b.shader, "before cfg-trailing-dead-store");
+
+      bool progress = hk_nir_forward_image_stores(b.shader, true);
+      nir_validate_shader(b.shader, "after cfg-trailing-dead-store");
+      unsigned sizes, bcsels;
+      count_forward_ops(b.shader, NULL, &sizes, &bcsels);
+
+      const int dims[4] = {4, 4, 1, 1};
+      replace_image_sizes(b.shader, 2, dims);
+      fold_shader(b.shader);
+      nir_validate_shader(b.shader, "after cfg-trailing-dead-store fold");
+
+      bool v0_unforwarded = out0->src[0].ssa == v0;
+      bool v1_forwarded = nir_src_is_const(out1->src[0]) &&
+                          nir_src_comp_as_int(out1->src[0], 0) == 321;
+      bool case_ok = progress && sizes == 1 && v0_unforwarded && v1_forwarded;
+      printf("%s cfg_trailing_dead_store progress=%u sizes=%u v0_unfwd=%u "
+             "v1_fwd=%u\n",
+             case_ok ? "PASS" : "FAIL", progress, sizes, v0_unforwarded,
+             v1_forwarded);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 8. Barrier isolation: S1; barrier(image); S2; L1; skips record_store on
+    *    S1 (killed by barrier before reaching L1) and forwards S2 to L1. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "cfg-barrier-splits-stores");
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *coord = nir_imm_ivec4(&b, 1, 1, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_image_deref_store(&b, d, coord, zero,
+                            nir_imm_ivec4(&b, 111, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_image);
+      nir_image_deref_store(&b, d, coord, zero,
+                            nir_imm_ivec4(&b, 888, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_def *val = nir_image_deref_load(&b, 4, 32, d, coord, zero, zero,
+                                          .image_dim = GLSL_SAMPLER_DIM_2D,
+                                          .format = PIPE_FORMAT_R32_SINT,
+                                          .dest_type = nir_type_int32);
+      nir_intrinsic_instr *out = nir_store_ssbo(
+         &b, val, zero, zero, .align_mul = 4, .write_mask = 0xf);
+      nir_validate_shader(b.shader, "before cfg-barrier-splits-stores");
+
+      bool progress = hk_nir_forward_image_stores(b.shader, true);
+      nir_validate_shader(b.shader, "after cfg-barrier-splits-stores");
+      unsigned sizes, bcsels;
+      count_forward_ops(b.shader, NULL, &sizes, &bcsels);
+
+      const int dims[4] = {4, 4, 1, 1};
+      replace_image_sizes(b.shader, 2, dims);
+      fold_shader(b.shader);
+      nir_validate_shader(b.shader, "after cfg-barrier-splits-stores fold");
+
+      bool forwarded_888 = nir_src_is_const(out->src[0]) &&
+                           nir_src_comp_as_int(out->src[0], 0) == 888;
+      bool case_ok = progress && sizes == 1 && forwarded_888;
+      printf("%s cfg_barrier_splits_stores progress=%u sizes=%u fwd888=%u\n",
+             case_ok ? "PASS" : "FAIL", progress, sizes, forwarded_888);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   /* 9. Diamond with barrier on one branch + OOB second store: S0 (live via
+    *    else branch's L0) must still be invalidated at the then branch's
+    *    barrier so an OOB S2 after the barrier cannot leak S0's value to L1. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &options, "cfg-diamond-barrier-oob");
+      nir_variable *img = nir_variable_create(b.shader, nir_var_image, type, "img");
+      nir_def *d = &nir_build_deref_var(&b, img)->def;
+      nir_def *c0 = nir_imm_ivec4(&b, 1, 1, 0, 0);
+      nir_def *oob = nir_imm_ivec4(&b, -1, 0, 0, 0);
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *cond = nir_ieq_imm(&b, nir_load_local_invocation_index(&b), 0);
+
+      nir_image_deref_store(&b, d, c0, zero,
+                            nir_imm_ivec4(&b, 111, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_image);
+      nir_image_deref_store(&b, d, oob, zero,
+                            nir_imm_ivec4(&b, 222, 0, 0, 0), zero,
+                            .image_dim = GLSL_SAMPLER_DIM_2D,
+                            .format = PIPE_FORMAT_R32_SINT,
+                            .src_type = nir_type_int32);
+      nir_def *v_then = nir_image_deref_load(&b, 4, 32, d, c0, zero, zero,
+                                             .image_dim = GLSL_SAMPLER_DIM_2D,
+                                             .format = PIPE_FORMAT_R32_SINT,
+                                             .dest_type = nir_type_int32);
+      nir_intrinsic_instr *out_then = nir_store_ssbo(
+         &b, v_then, zero, zero, .align_mul = 4, .write_mask = 0xf);
+      nir_push_else(&b, nif);
+      nir_def *v_else = nir_image_deref_load(&b, 4, 32, d, c0, zero, zero,
+                                             .image_dim = GLSL_SAMPLER_DIM_2D,
+                                             .format = PIPE_FORMAT_R32_SINT,
+                                             .dest_type = nir_type_int32);
+      nir_intrinsic_instr *out_else = nir_store_ssbo(
+         &b, v_else, zero, nir_imm_int(&b, 16), .align_mul = 4, .write_mask = 0xf);
+      nir_pop_if(&b, nif);
+      nir_validate_shader(b.shader, "before cfg-diamond-barrier-oob");
+
+      bool progress = hk_nir_forward_image_stores(b.shader, true);
+      const int dims[4] = {4, 4, 1, 1};
+      replace_image_sizes(b.shader, 2, dims);
+      fold_shader(b.shader);
+      nir_validate_shader(b.shader, "after cfg-diamond-barrier-oob");
+
+      bool else_fwd_111 = nir_src_is_const(out_else->src[0]) &&
+                          nir_src_comp_as_int(out_else->src[0], 0) == 111;
+      bool then_not_fwd = !nir_src_is_const(out_then->src[0]);
+      bool case_ok = progress && else_fwd_111 && then_not_fwd;
+      printf("%s cfg_diamond_barrier_oob progress=%u else111=%u then_unfwd=%u\n",
+             case_ok ? "PASS" : "FAIL", progress, else_fwd_111, then_not_fwd);
+      ok &= case_ok;
+      ralloc_free(b.shader);
+   }
+
+   return ok;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1073,6 +1551,8 @@ main(int argc, char **argv)
          failed += !check_same_binding_alias_and_var_access();
       else if (!strcmp(argv[1], "--check-fragment-helper"))
          failed += !check_fragment_helper_invocation();
+      else if (!strcmp(argv[1], "--check-cfg-reachability"))
+         failed += !check_cfg_reachability();
       else {
          fprintf(stderr, "unknown check: %s\n", argv[1]);
          failed = 1;
@@ -1103,6 +1583,7 @@ main(int argc, char **argv)
    failed += !check_r64_forward();
    failed += !check_same_binding_alias_and_var_access();
    failed += !check_fragment_helper_invocation();
+   failed += !check_cfg_reachability();
    glsl_type_singleton_decref();
    printf("image-store forwarding: %u failures\n", failed);
    return failed != 0;

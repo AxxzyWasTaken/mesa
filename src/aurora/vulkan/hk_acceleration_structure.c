@@ -4367,8 +4367,8 @@ hk_gen1_rq_init_generated(struct hk_device *dev)
          goto fail;
    }
    if (util_has_cache_ops()) {
-      util_flush_range(code, 11108352);
-      util_flush_range(ift, 0x4000);
+      util_flush_inval_range(code, 11108352);
+      util_flush_inval_range(ift, 0x4000);
    }
    const uint32_t code_bind_flags =
       DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
@@ -4464,7 +4464,7 @@ hk_device_init_accel_struct_state(struct hk_device *dev)
          if (size > 0x60000)
             memset(state + 0x60000, 0, size - 0x60000);
          if (cached)
-            util_flush_range(state, size);
+            util_flush_inval_range(state, size);
       }
    }
    if (dev->g17p_native_as) {
@@ -4690,6 +4690,12 @@ hk_cmd_build_acceleration_structures(
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
 
    if (empty_count) {
+      const bool was_xfer = cmd->state.xfer_global_store_recording;
+      const enum agx_barrier empty_barrier =
+         hk_cdm_flush_recorded(dev) && !HK_PERF(dev, FULLCDMBARRIER)
+            ? AGX_BARRIER_OVERLAP
+            : AGX_BARRIER_ALL;
+      cmd->state.xfer_global_store_recording = true;
       uint32_t n = 0;
       for (uint32_t i = 0; i < infoCount; ++i) {
          uint64_t primitives = 0;
@@ -4702,7 +4708,7 @@ hk_cmd_build_acceleration_structures(
             uint64_t metadata = hk_gen1_as_metadata_addr_for_id(cmd, id);
             if (!metadata)
                break;
-            libagx_gen1_as_empty(cmd, agx_1d(1), AGX_BARRIER_ALL,
+            libagx_gen1_as_empty(cmd, agx_1d(1), empty_barrier,
                hk_as_native_va(dst), metadata, id, pInfos[i].flags,
                pInfos[i].geometryCount ? vk_get_as_geometry_type(&pInfos[i]) : VK_GEOMETRY_TYPE_TRIANGLES_KHR);
          } else if (nonempty_infos) {
@@ -4714,6 +4720,9 @@ hk_cmd_build_acceleration_structures(
             nonempty_ranges[n++] = ppBuildRangeInfos[i];
          }
       }
+      cmd->state.xfer_global_store_recording = was_xfer;
+      if (cmd->current_cs.cs)
+         cmd->current_cs.cs->overlap_precomp_end = NULL;
       hk_flush_buffer_write_cp(commandBuffer);
    }
    if (nonempty_count)
@@ -4971,6 +4980,8 @@ hk_gen1_as_rebase(struct hk_cmd_buffer *cmd, uint64_t image, bool serialized,
    const uint32_t records = MAX2(bytes / 128, 1);
    const uint32_t slot_threads = hk_gen1_as_copy_threads(slots);
    const uint32_t record_threads = hk_gen1_as_copy_threads(records);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    libagx_gen1_as_rebase(cmd, agx_1d(slot_threads),
                          hk_gen1_as_chain_barrier(cmd), image, serialized,
                          delta, slots, slot_threads);
@@ -4978,6 +4989,7 @@ hk_gen1_as_rebase(struct hk_cmd_buffer *cmd, uint64_t image, bool serialized,
                                   AGX_BARRIER_ALL, image, serialized, source,
                                   source_serialized, metadata, records,
                                   record_threads);
+   cmd->state.xfer_global_store_recording = was_xfer;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -5031,6 +5043,8 @@ hk_CmdCopyAccelerationStructureKHR(
       hk_gen1_as_slot_bias(dev, dst) - hk_gen1_as_slot_bias(dev, src);
    const uint32_t threads =
       hk_gen1_as_copy_threads(DIV_ROUND_UP(src->size, 16));
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    libagx_gen1_as_copy(cmd, agx_1d(threads),
                       delta ? hk_gen1_as_chain_barrier(cmd) : AGX_BARRIER_ALL,
                       hk_as_native_va(dst),
@@ -5039,6 +5053,7 @@ hk_CmdCopyAccelerationStructureKHR(
                       dst_entry, src_entry, dst->size, src->size, threads);
    hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, src->size, delta,
                      hk_as_native_va(src), false, src_metadata);
+   cmd->state.xfer_global_store_recording = was_xfer;
 }
 
 static uint64_t
@@ -5124,13 +5139,17 @@ hk_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
    uint64_t metadata = hk_gen1_as_metadata_addr(cmd, src);
    uint64_t uuid = hk_gen1_as_serial_uuid(cmd);
    if (!metadata || !uuid) return;
+   const uint32_t delta = -hk_gen1_as_slot_bias(dev, src);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    libagx_gen1_as_serialize(cmd, agx_1d(DIV_ROUND_UP(src->size, 16)),
-      AGX_BARRIER_ALL, info->dst.deviceAddress, hk_as_native_va(src),
+      delta ? hk_gen1_as_chain_barrier(cmd) : AGX_BARRIER_ALL,
+      info->dst.deviceAddress, hk_as_native_va(src),
       metadata, uuid, src->size);
    /* Serialized images are stored relative to their own first slot. */
    hk_gen1_as_rebase(cmd, info->dst.deviceAddress, true, src->size,
-                     -hk_gen1_as_slot_bias(dev, src), hk_as_native_va(src),
-                     false, metadata);
+                     delta, hk_as_native_va(src), false, metadata);
+   cmd->state.xfer_global_store_recording = was_xfer;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -5173,19 +5192,24 @@ hk_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
    uint64_t map = hk_gen1_as_address_map(cmd, &map_count);
    if (!metadata || !uuid || !map) return;
    uint32_t invocations = DIV_ROUND_UP(dst->size, 16);
-   libagx_gen1_as_deserialize(cmd, agx_1d(invocations), AGX_BARRIER_ALL,
-      hk_as_native_va(dst), info->src.deviceAddress, metadata, uuid, dst->size, id);
+   const uint32_t delta = hk_gen1_as_slot_bias(dev, dst);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
+   libagx_gen1_as_deserialize(cmd, agx_1d(invocations),
+      hk_gen1_as_chain_barrier(cmd), hk_as_native_va(dst),
+      info->src.deviceAddress, metadata, uuid, dst->size, id);
    simple_mtx_lock(&dev->gen1_as_lock);
    const uint32_t id_bound = hk_gen1_as_index_to_id(
       util_dynarray_num_elements(&dev->gen1_ases, struct hk_gen1_as_slot));
    simple_mtx_unlock(&dev->gen1_as_lock);
    libagx_gen1_as_deserialize_references(cmd,
-      agx_1d(dst->size / 128), AGX_BARRIER_ALL,
+      agx_1d(dst->size / 128),
+      delta ? hk_gen1_as_chain_barrier(cmd) : AGX_BARRIER_ALL,
       hk_as_native_va(dst), info->src.deviceAddress, map, map_count,
       dev->gen1_as_address_pages.va->addr, id_bound, uuid, dst->size);
    hk_gen1_as_rebase(cmd, hk_as_native_va(dst), false, dst->size,
-                     hk_gen1_as_slot_bias(dev, dst), info->src.deviceAddress,
-                     true, metadata);
+                     delta, info->src.deviceAddress, true, metadata);
+   cmd->state.xfer_global_store_recording = was_xfer;
 }
 
 #define HK_HOST_AS_QUEUE_INDEX 0xffffu
@@ -5504,7 +5528,7 @@ hk_CopyMemoryToAccelerationStructureKHR(
    } else {
       memcpy(blob_map, pInfo->src.hostAddress, bytes);
       if (util_has_cache_ops())
-         util_flush_range(blob_map, bytes);
+         util_flush_inval_range(blob_map, bytes);
       const VkCopyMemoryToAccelerationStructureInfoKHR info = {
          .sType = pInfo->sType,
          .src.deviceAddress = blob->va->addr,

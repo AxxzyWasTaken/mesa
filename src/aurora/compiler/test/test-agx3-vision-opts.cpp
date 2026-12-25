@@ -3355,6 +3355,84 @@ TEST(AGX3VisionOpts, FoldAlignedHighMasksAndShiftRoundtrips)
    ralloc_free(b.shader);
 }
 
+TEST(AGX3VisionOpts, FoldNestedConstShiftOverOrAndAdd)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
+                                                  "nested_const_shift_fold");
+   b.shader->info.workgroup_size[0] = 64;
+   nir_def *addr = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 0), .range = 16);
+   nir_def *lid = nir_load_local_invocation_id(&b);
+   nir_def *x = nir_channel(&b, lid, 0);
+   nir_def *y = nir_channel(&b, lid, 1);
+
+   /* Positive cases: ((x << 3) | 7) << 4, ((x << 3) | 5) << 4, and
+    * ((x << 3) + 3) << 4 all share one CSE'd (x << 7) and drop (x << 3). */
+   nir_def *x3 = nir_ishl_imm(&b, x, 3);
+   nir_def *a = nir_ishl_imm(&b, nir_ior_imm(&b, x3, 7), 4);
+   nir_def *b0 = nir_ishl_imm(&b, nir_ior_imm(&b, x3, 5), 4);
+   nir_def *c = nir_ishl_imm(&b, nir_iadd_imm(&b, x3, 3), 4);
+
+   /* Negative control 1: m + k >= 32 must NOT fold via this rule. */
+   nir_def *hi = nir_ishl_imm(&b, nir_ior_imm(&b, nir_ishl_imm(&b, y, 20), 3), 16);
+
+   /* Negative control 2: multi-use ior must NOT be duplicated. */
+   nir_def *shared_or = nir_ior_imm(&b, nir_ishl_imm(&b, y, 3), 1);
+   nir_def *multi = nir_iadd(&b, shared_or, nir_ishl_imm(&b, shared_or, 4));
+
+   nir_store_global(&b, nir_vec4(&b, nir_iadd(&b, a, b0), c, hi, multi), addr,
+                    .write_mask = 15);
+   nir_lower_vars_to_ssa(b.shader);
+
+   bool progress;
+   do {
+      progress = false;
+      NIR_PASS(progress, b.shader, agx_nir_fold_aligned_masks);
+      if (progress) {
+         NIR_PASS(_, b.shader, nir_opt_constant_folding);
+         NIR_PASS(_, b.shader, nir_opt_dce);
+         NIR_PASS(_, b.shader, nir_opt_cse);
+      }
+   } while (progress);
+
+   nir_validate_shader(b.shader, "nested_const_shift_fold");
+   /* Positive group collapsed 4 shifts (x<<3 plus 3 outer <<4) into 1 (x<<7).
+    * Remaining shifts: x<<7 (1), y<<20 + outer <<16 (2), y<<3 + outer <<4 (2) = 5. */
+   EXPECT_EQ(count_alu_op(b.shader, nir_op_ishl), 5u);
+
+   bool saw_sh7 = false, saw_or112 = false, saw_or80 = false, saw_add48 = false;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_ishl && nir_src_is_const(alu->src[1].src) &&
+             nir_src_as_uint(alu->src[1].src) == 7u)
+            saw_sh7 = true;
+         if (alu->op == nir_op_ior) {
+            for (unsigned i = 0; i < 2; i++) {
+               if (nir_src_is_const(alu->src[i].src)) {
+                  uint32_t v = (uint32_t)nir_src_as_uint(alu->src[i].src);
+                  saw_or112 |= (v == 112u);
+                  saw_or80 |= (v == 80u);
+               }
+            }
+         }
+         if (alu->op == nir_op_iadd) {
+            for (unsigned i = 0; i < 2; i++) {
+               if (nir_src_is_const(alu->src[i].src) &&
+                   nir_src_as_uint(alu->src[i].src) == 48u)
+                  saw_add48 = true;
+            }
+         }
+      }
+   }
+   EXPECT_TRUE(saw_sh7);
+   EXPECT_TRUE(saw_or112);
+   EXPECT_TRUE(saw_or80);
+   EXPECT_TRUE(saw_add48);
+   ralloc_free(b.shader);
+}
+
 /* Runtime-loop interpreter and fixture adapted from 13a65a6e86b0. */
 namespace {
 

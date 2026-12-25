@@ -138,6 +138,244 @@ fuse(nir_builder *b, nir_alu_instr *add, void *data)
    return true;
 }
 
+struct factor_term {
+   nir_scalar a;
+   nir_scalar b;
+   bool neg;
+   nir_alu_instr *fma;
+   nir_alu_instr *mul;
+};
+
+static bool
+same_fp32_scalar(nir_scalar a, nir_scalar b)
+{
+   return nir_scalar_equal(a, b) ||
+          (nir_scalar_is_const(a) && nir_scalar_is_const(b) &&
+           nir_scalar_as_uint(a) == nir_scalar_as_uint(b));
+}
+
+static nir_scalar
+strip_fp32_fneg(nir_scalar s, bool *neg, nir_block *block, bool require_single)
+{
+   while (true) {
+      nir_alu_instr *alu = fast_fp32(s.def);
+      if (!alu || alu->op != nir_op_fneg || alu->instr.block != block)
+         break;
+      if (require_single && !list_is_singular(&s.def->uses))
+         break;
+      *neg = !*neg;
+      s = nir_scalar_chase_alu_src(s, 0);
+   }
+   return s;
+}
+
+static nir_scalar
+fp32_alu_src(nir_alu_instr *alu, unsigned i)
+{
+   return nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), i);
+}
+
+/* Match a product K * a * b in a fast FP32 fma/fmul whose inner fmul is
+ * single-use and in the same block. If `want_k` is non-NULL, match that exact
+ * common factor K; otherwise populate `candidates` (up to 6).
+ */
+static unsigned
+match_factor_product(nir_alu_instr *op, nir_block *block, bool agx3b,
+                     const nir_scalar *want_k, nir_scalar candidates[6],
+                     struct factor_term *out)
+{
+   if (agx3b && multiplies_half(op))
+      return 0;
+
+   unsigned n_cand = 0;
+   for (unsigned side = 0; side < 2; ++side) {
+      bool neg_outer = false;
+      nir_scalar s_mul =
+         strip_fp32_fneg(fp32_alu_src(op, side), &neg_outer, block, true);
+      nir_scalar s_other =
+         strip_fp32_fneg(fp32_alu_src(op, 1 - side), &neg_outer, block, true);
+
+      nir_alu_instr *mul = fast_fp32(s_mul.def);
+      if (!mul || mul->op != nir_op_fmul || mul->instr.block != block ||
+          !list_is_singular(&mul->def.uses) ||
+          (agx3b && multiplies_half(mul)))
+         continue;
+
+      bool neg_inner = neg_outer;
+      nir_scalar m0 =
+         strip_fp32_fneg(fp32_alu_src(mul, 0), &neg_inner, block, true);
+      nir_scalar m1 =
+         strip_fp32_fneg(fp32_alu_src(mul, 1), &neg_inner, block, true);
+
+      /* Form 1: s_other * (m0 * m1) -> K = s_other, term = (m0, m1) */
+      if (want_k) {
+         if (same_fp32_scalar(s_other, *want_k)) {
+            *out = (struct factor_term){
+               .a = m0, .b = m1, .neg = neg_inner, .fma = op, .mul = mul,
+            };
+            return 1;
+         }
+      } else if (n_cand < 6) {
+         candidates[n_cand++] = s_other;
+      }
+
+      /* Form 2: (m0 * m1) * s_other -> K = m0 (term m1, s_other) or K = m1 */
+      for (unsigned mi = 0; mi < 2; ++mi) {
+         nir_scalar k = mi == 0 ? m0 : m1;
+         nir_scalar partner = mi == 0 ? m1 : m0;
+         if (want_k) {
+            if (same_fp32_scalar(k, *want_k)) {
+               *out = (struct factor_term){
+                  .a = partner,
+                  .b = s_other,
+                  .neg = neg_inner,
+                  .fma = op,
+                  .mul = mul,
+               };
+               return 1;
+            }
+         } else if (n_cand < 6) {
+            candidates[n_cand++] = k;
+         }
+      }
+   }
+   return n_cand;
+}
+
+/*
+ * Factor a common multiplier K out of a chain of fast-math multiply-adds
+ * whose multiplied operands are single-use products:
+ *
+ *    fma(K, a2*b2, fma(K, a1*b1, fma(K, a0*b0, c)))
+ *       -> fma(K, fma(a2, b2, fma(a1, b1, a0*b0)), c)
+ *
+ * and likewise when K is folded into each inner product:
+ *
+ *    fma(K*a2, b2, fma(K*a1, b1, fma(K*a0, b0, c)))
+ *       -> fma(K, fma(a2, b2, fma(a1, b1, a0*b0)), c)
+ *
+ * Each chain of n >= 2 terms drops from 2n FP32 operations to n + 1.
+ */
+static bool
+factor_common_fma(nir_builder *b, nir_alu_instr *root, void *data)
+{
+   if (root->op != nir_op_ffma || !fast_fp32(&root->def))
+      return false;
+
+   const bool agx3b = *(const bool *)data;
+   nir_block *block = root->instr.block;
+
+   nir_scalar candidates[6];
+   unsigned n_cand =
+      match_factor_product(root, block, agx3b, NULL, candidates, NULL);
+   if (!n_cand)
+      return false;
+
+   /* Only start at the outermost FMA of a common-factor chain so sub-chains
+    * are not prematurely broken, while still factoring a chain whose result
+    * feeds an unrelated outer FMA addend. */
+   if (list_is_singular(&root->def.uses)) {
+      nir_src *use = list_first_entry(&root->def.uses, nir_src, use_link);
+      if (!nir_src_is_if(use)) {
+         nir_instr *user = nir_src_use_instr(use);
+         if (user->block == block && user->type == nir_instr_type_alu) {
+            nir_alu_instr *ualu = nir_instr_as_alu(user);
+            if (fast_fp32(&ualu->def) && ualu->op == nir_op_ffma &&
+                fp32_alu_src(ualu, 2).def == &root->def) {
+               struct factor_term dummy;
+               for (unsigned ci = 0; ci < n_cand; ++ci) {
+                  if (match_factor_product(ualu, block, agx3b, &candidates[ci],
+                                           NULL, &dummy))
+                     return false;
+               }
+            }
+         }
+      }
+   }
+
+   struct factor_term best_terms[MAX_PRODUCTS];
+   unsigned best_n = 0;
+   nir_scalar best_k = {0};
+   nir_scalar best_addend = {0};
+   bool best_has_addend = false;
+
+   for (unsigned ci = 0; ci < n_cand; ++ci) {
+      nir_scalar k = candidates[ci];
+      struct factor_term terms[MAX_PRODUCTS];
+      unsigned n = 0;
+      nir_alu_instr *cur = root;
+      nir_scalar addend = {0};
+      bool has_addend = false;
+
+      while (n < MAX_PRODUCTS) {
+         if (!match_factor_product(cur, block, agx3b, &k, NULL, &terms[n]))
+            break;
+         n++;
+
+         if (cur->op == nir_op_fmul) {
+            has_addend = false;
+            break;
+         }
+
+         nir_scalar acc = fp32_alu_src(cur, 2);
+         addend = acc;
+         has_addend = true;
+
+         nir_alu_instr *next = fast_fp32(acc.def);
+         if (!next || next->instr.block != block ||
+             !list_is_singular(&next->def.uses) ||
+             (next->op != nir_op_ffma && next->op != nir_op_fmul))
+            break;
+         cur = next;
+      }
+
+      if (n >= 2 && n > best_n) {
+         best_n = n;
+         best_k = k;
+         best_addend = addend;
+         best_has_addend = has_addend;
+         memcpy(best_terms, terms, n * sizeof(terms[0]));
+      }
+   }
+
+   if (best_n < 2)
+      return false;
+
+   /* Avoid breaking AGX3B half-float FMA rules if we need to negate a term. */
+   if (agx3b) {
+      for (unsigned i = 0; i < best_n; ++i) {
+         if (best_terms[i].neg) {
+            for (unsigned s = 0; s < 2; ++s) {
+               nir_scalar sc = s == 0 ? best_terms[i].a : best_terms[i].b;
+               nir_alu_instr *src = nir_def_as_alu_or_null(sc.def);
+               if (src && src->op == nir_op_f2f32 &&
+                   src->src[0].src.ssa->bit_size == 16)
+                  return false;
+            }
+         }
+      }
+   }
+
+   b->cursor = nir_before_instr(&root->instr);
+   b->fp_math_ctrl = nir_fp_fast_math;
+
+   nir_def *dot = NULL;
+   for (unsigned i = best_n; i-- > 0;) {
+      nir_def *a = nir_mov_scalar(b, best_terms[i].a);
+      nir_def *bb = nir_mov_scalar(b, best_terms[i].b);
+      if (best_terms[i].neg)
+         a = nir_fneg(b, a);
+      dot = dot ? nir_ffma(b, a, bb, dot) : nir_fmul(b, a, bb);
+   }
+
+   nir_def *k_def = nir_mov_scalar(b, best_k);
+   nir_def *res = best_has_addend
+                     ? nir_ffma(b, k_def, dot, nir_mov_scalar(b, best_addend))
+                     : nir_fmul(b, k_def, dot);
+   nir_def_replace(&root->def, res);
+   return true;
+}
+
 bool
 agx_nir_fuse_sum_addend(nir_shader *nir, bool agx3b)
 {
@@ -151,5 +389,9 @@ agx_nir_fuse_sum_addend(nir_shader *nir, bool agx3b)
       nir_metadata_require(impl, nir_metadata_dominance |
                                     nir_metadata_instr_index);
    }
-   return nir_shader_alu_pass(nir, fuse, nir_metadata_control_flow, &agx3b);
+   bool progress =
+      nir_shader_alu_pass(nir, fuse, nir_metadata_control_flow, &agx3b);
+   progress |= nir_shader_alu_pass(nir, factor_common_fma,
+                                   nir_metadata_control_flow, &agx3b);
+   return progress;
 }

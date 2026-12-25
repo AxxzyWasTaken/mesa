@@ -977,11 +977,95 @@ check_rg16_depth_load(struct hk_cmd_buffer *cmd, struct agx_draw strip)
    CHECK(pass.cr.eot.main.usc == UINT64_C(0x100003000));
    agx_unpack(NULL, &pass.cr.zls_control, ZLS_CONTROL, zls);
    CHECK(zls.z_load && zls.z_store && zls.z_format == AGX_ZLS_FORMAT_32F);
+   CHECK(!pass.cover_draw.depth);
+
+   /* With whole attachments and depth write enabled, a buffered cover draw
+    * records depth coverage alongside color coverage (and keeps the recorded
+    * z_load intact until submit-time evaluation). */
+   render->active_depth = true;
+   render->cr.whole_attachments = true;
+   dyn->ds.depth.write_enable = true;
+   struct hk_cs both = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+   render->zls_first_cs = &both;
+   both.cr.zls_control = pass.cr.zls_control;
+   both.cr.bg.main.usc = pass.cr.bg.main.usc;
+   hk_g17p_note_stream_draw(cmd, &both, strip);
+   CHECK(!render->depth_covered);
+   CHECK(both.cover_draw.mask == 1 && both.cover_draw.depth);
+   hk_g17p_finish_color(cmd, &both);
+   CHECK(both.cover_draw.bg.usc && both.cover_draw.depth);
+   CHECK(hk_cover_cs_pending(&both));
+   CHECK(hk_cover_cs_applies(&both, true, &miss));
+   CHECK(!hk_cover_cs_applies(&both, false, &miss));
+   both.m5_continued_pass = true;
+   CHECK(!hk_cover_cs_applies(&both, true, &miss));
+   both.m5_continued_pass = false;
+   agx_unpack(NULL, &both.cr.zls_control, ZLS_CONTROL, both_zls);
+   CHECK(both_zls.z_load && both_zls.z_store);
+
+   /* Depth-only buffered cover draw (no color outputs, with or without FS):
+    * records cover_draw.depth even though cover_draw.mask == 0 and leaves
+    * depth intact through hk_g17p_finish_color(). */
+   render->color_att_count = 0;
+   render->active_color_mask = 0;
+   render->color_written = 0;
+   struct hk_api_shader *saved_fs = cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT];
+   for (unsigned no_fs = 0; no_fs < 2; ++no_fs) {
+      cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = no_fs ? NULL : saved_fs;
+      struct hk_cs zonly = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+      render->zls_first_cs = &zonly;
+      zonly.cr.zls_control = pass.cr.zls_control;
+      dev->cover_notes = true;
+      hk_g17p_note_stream_draw(cmd, &zonly, strip);
+      hk_g17p_finish_color(cmd, &zonly);
+      dev->cover_notes = false;
+      CHECK(!zonly.cover_draw.mask && !zonly.cover_draw.bg.usc);
+      CHECK(zonly.cover_draw.depth && !zonly.anatomy_cover_miss);
+      CHECK(hk_cover_cs_pending(&zonly));
+      CHECK(hk_cover_cs_applies(&zonly, true, &miss));
+      CHECK(!hk_cover_cs_applies(&zonly, false, &miss));
+      zonly.cover_draw.required = HK_VS_COVER_WINDING_CCW;
+      CHECK(!hk_cover_cs_applies(&zonly, true, &miss) &&
+            !strcmp(miss, "winding"));
+      zonly.cover_draw.required = 0;
+      CHECK(hk_cover_background(&zonly, true, &miss) == &zonly.cr.bg.main);
+   }
+   cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = saved_fs;
+
+   /* Negative depth-cover cases must never set cover_draw.depth. */
+   for (unsigned neg = 0; neg < 6; ++neg) {
+      struct hk_rendering_state prev = *render;
+      struct vk_dynamic_graphics_state prev_dyn = *dyn;
+      if (neg == 0)
+         dyn->ds.depth.write_enable = false;
+      else if (neg == 1)
+         dyn->ds.depth.test_enable = false;
+      else if (neg == 2)
+         dyn->ds.depth.compare_op = VK_COMPARE_OP_LESS;
+      else if (neg == 3) {
+         dyn->ds.depth.bounds_test.enable = true;
+         dyn->ds.depth.bounds_test.min = 0.25f;
+         dyn->ds.depth.bounds_test.max = 1.0f;
+      } else if (neg == 4)
+         render->cr.whole_attachments = false;
+      else
+         render->depth_att.load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+
+      struct hk_cs neg_cs = {.type = HK_CS_VDM, .g17p_pass_begins = true};
+      render->zls_first_cs = &neg_cs;
+      hk_g17p_note_stream_draw(cmd, &neg_cs, strip);
+      CHECK(!neg_cs.cover_draw.depth);
+      *render = prev;
+      *dyn = prev_dyn;
+   }
+
+   render->color_att_count = 1;
+   render->active_color_mask = 1;
    struct hk_cs reject = {.type = HK_CS_VDM};
    render->zls_first_cs = &reject;
    dyn->ds.depth.compare_op = VK_COMPARE_OP_LESS;
    hk_g17p_note_stream_draw(cmd, &reject, strip);
-   CHECK(!reject.cover_draw.mask);
+   CHECK(!reject.cover_draw.mask && !reject.cover_draw.depth);
    *render = saved;
    *dyn = saved_dyn;
 }
@@ -2364,6 +2448,147 @@ check_identity_depth_bounds(struct hk_device *dev)
 }
 
 static void
+check_stencil_depth_store_elision(struct hk_device *dev)
+{
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   struct hk_cs *cs = calloc(1, sizeof(*cs));
+   CHECK(cmd && cs);
+   cmd->vk.base.device = &dev->vk;
+   struct hk_rendering_state *r = &cmd->state.gfx.render;
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const VkImageAspectFlags z = VK_IMAGE_ASPECT_DEPTH_BIT;
+   const VkImageAspectFlags s = VK_IMAGE_ASPECT_STENCIL_BIT;
+   r->active_depth = r->active_stencil = true;
+   r->depth_att.vk_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   r->stencil_att.vk_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+   r->g17p_zls_elide_mask = z | s;
+   r->g17p_zls_elide_store_mask = z | s;
+
+   /* 1. rasterizer_discard_enable skips all depth/stencil reads and writes. */
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   dyn->rs.rasterizer_discard_enable = true;
+   dyn->ds.depth.test_enable = true;
+   dyn->ds.depth.write_enable = true;
+   dyn->ds.depth.compare_op = VK_COMPARE_OP_LESS;
+   dyn->ds.stencil.test_enable = true;
+   dyn->ds.stencil.front = (struct vk_stencil_test_face_state){
+      .op = {.fail = VK_STENCIL_OP_REPLACE, .pass = VK_STENCIL_OP_REPLACE,
+             .depth_fail = VK_STENCIL_OP_REPLACE, .compare = VK_COMPARE_OP_EQUAL},
+      .compare_mask = 0xff, .write_mask = 0xff, .reference = 1,
+   };
+   dyn->ds.stencil.back = dyn->ds.stencil.front;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_touched == 0 && r->g17p_zls_written == 0);
+   dyn->rs.rasterizer_discard_enable = false;
+
+   /* 2. Face culling applies to polygons, never to points, lines, or GS/TES/MS. */
+   dyn->ds.depth.write_enable = false;
+   dyn->ds.stencil.front = (struct vk_stencil_test_face_state){
+      .op = {.fail = VK_STENCIL_OP_KEEP, .pass = VK_STENCIL_OP_KEEP,
+             .depth_fail = VK_STENCIL_OP_KEEP, .compare = VK_COMPARE_OP_EQUAL},
+      .compare_mask = 0xff, .write_mask = 0xff, .reference = 1,
+   };
+   dyn->ds.stencil.back = (struct vk_stencil_test_face_state){
+      .op = {.fail = VK_STENCIL_OP_REPLACE, .pass = VK_STENCIL_OP_REPLACE,
+             .depth_fail = VK_STENCIL_OP_REPLACE, .compare = VK_COMPARE_OP_EQUAL},
+      .compare_mask = 0xff, .write_mask = 0xff, .reference = 2,
+   };
+   dyn->rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_touched == (z | s) && r->g17p_zls_written == 0);
+
+   /* Same cull_mode on POINT_LIST or LINE_LIST must keep back face active. */
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_written == s);
+
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_written == s);
+
+   /* Bound geometry shader disables polygon culling inference. */
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   struct hk_api_shader dummy_gs = {0};
+   cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY] = &dummy_gs;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_written == s);
+   cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY] = NULL;
+
+   /* FRONT_AND_BACK culling on triangles skips all Z/S touches and writes;
+    * on LINE_LIST it still touches and writes. */
+   dyn->rs.cull_mode = VK_CULL_MODE_FRONT_AND_BACK;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_touched == 0 && r->g17p_zls_written == 0);
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_touched == (z | s) && r->g17p_zls_written == s);
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   dyn->rs.cull_mode = VK_CULL_MODE_NONE;
+
+   /* 3. COMPARE_OP_EQUAL with REPLACE on pass/depth_fail and full compare_mask
+    *    reads stencil (keeps s_load) but does not write stencil (elides s_store). */
+   dyn->ds.stencil.front = (struct vk_stencil_test_face_state){
+      .op = {.fail = VK_STENCIL_OP_KEEP, .pass = VK_STENCIL_OP_REPLACE,
+             .depth_fail = VK_STENCIL_OP_REPLACE, .compare = VK_COMPARE_OP_EQUAL},
+      .compare_mask = 0xff, .write_mask = 0xff, .reference = 0x3,
+   };
+   dyn->ds.stencil.back = dyn->ds.stencil.front;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_touched == (z | s) && r->g17p_zls_written == 0);
+
+   list_inithead(&cmd->control_streams);
+   list_addtail(&cs->node, &cmd->control_streams);
+   r->zls_first_cs = cs;
+   cs->type = HK_CS_VDM;
+   cs->cr.depth.buffer = 0x10000;
+   cs->cr.stencil.buffer = 0x20000;
+   agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+      cfg.z_load = cfg.z_store = true;
+      cfg.s_load = cfg.s_store = true;
+   }
+   const VkImageAspectFlags elide_store =
+      r->g17p_zls_elide_store_mask & r->g17p_zls_touched & ~r->g17p_zls_written;
+   CHECK(elide_store == (z | s));
+   hk_g17p_zls_elide_store(cmd, elide_store);
+   agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zls);
+   CHECK(zls.z_load && !zls.z_store && zls.s_load && !zls.s_store);
+
+   /* 4. COMPARE_OP_NEVER for depth still touches depth (keeps z_load so the
+    *    test still rejects) but never writes depth and never reaches op.pass. */
+   dyn->ds.depth.test_enable = true;
+   dyn->ds.depth.write_enable = true;
+   dyn->ds.depth.compare_op = VK_COMPARE_OP_NEVER;
+   dyn->ds.stencil.front.op.compare = VK_COMPARE_OP_ALWAYS;
+   dyn->ds.stencil.front.op.fail = VK_STENCIL_OP_REPLACE;
+   dyn->ds.stencil.front.op.depth_fail = VK_STENCIL_OP_KEEP;
+   dyn->ds.stencil.front.op.pass = VK_STENCIL_OP_REPLACE;
+   dyn->ds.stencil.back = dyn->ds.stencil.front;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_touched == z && r->g17p_zls_written == 0);
+
+   /* With depth test disabled, op.depth_fail is unreachable. */
+   dyn->ds.depth.test_enable = false;
+   dyn->ds.stencil.front.op.depth_fail = VK_STENCIL_OP_REPLACE;
+   dyn->ds.stencil.front.op.pass = VK_STENCIL_OP_KEEP;
+   dyn->ds.stencil.back = dyn->ds.stencil.front;
+   r->g17p_zls_touched = r->g17p_zls_written = 0;
+   hk_g17p_note_depth_use(cmd);
+   CHECK(r->g17p_zls_touched == 0 && r->g17p_zls_written == 0);
+
+   free(cs);
+   free(cmd);
+}
+
+static void
 check_chip(enum agx_chip chip, unsigned clusters)
 {
    struct hk_instance *instance = calloc(1, sizeof(*instance));
@@ -2386,6 +2611,7 @@ check_chip(enum agx_chip chip, unsigned clusters)
    cmd->vk.base.device = &dev->vk;
    check_later_stream_draw(cmd);
    check_identity_depth_bounds(dev);
+   check_stencil_depth_store_elision(dev);
    if (agx_chip_agx3_path(chip)) {
       for (unsigned mode = FIXED_1X; mode <= FORCE_SAMPLE; ++mode) {
          check_depth_only_variant(dev, cmd, mode);
@@ -3598,10 +3824,9 @@ local_read_msaa_force_early_ssbo_fs(struct hk_device *dev, unsigned samples)
 
 /* Early fragment tests + buffer write + 2x/4x MSAA local_read must keep the
  * on-chip tile-read program across all-ones, partial, and zero pSampleMask on
- * M3/M4 (G15S/G16G/G17P) and M5 (G17S). On native AGX3B, pSampleMask is folded
- * into the forced-early update so all-ones, partial, and zero produce distinct
- * programs, while 0xffffffff matches BITFIELD_MASK(samples). (M5 sample-shaded
- * forced-early API mask folding is tracked separately in #3818.) */
+ * M3/M4 (G15S/G16G/G17P) and M5 (G17S). pSampleMask is folded into the
+ * forced-early update so all-ones, partial, and zero produce distinct
+ * programs, while 0xffffffff matches BITFIELD_MASK(samples). */
 static void
 check_local_read_force_early_msaa_api_mask(enum agx_chip chip)
 {
@@ -3676,11 +3901,9 @@ check_local_read_force_early_msaa_api_mask(enum agx_chip chip)
 
       /* 0xffffffff (default NULL pSampleMask) matches BITFIELD_MASK(samples). */
       CHECK(same_part(parts[0], parts[1]));
-      if (agx_chip_native_agx3(chip)) {
-         CHECK(!same_part(parts[0], parts[2]));
-         CHECK(!same_part(parts[0], parts[3]));
-         CHECK(!same_part(parts[2], parts[3]));
-      }
+      CHECK(!same_part(parts[0], parts[2]));
+      CHECK(!same_part(parts[0], parts[3]));
+      CHECK(!same_part(parts[2], parts[3]));
       for (unsigned m = 0; m < ARRAY_SIZE(masks); ++m) {
          free(parts[m]->binary);
          ralloc_free(parts[m]);
@@ -3688,6 +3911,141 @@ check_local_read_force_early_msaa_api_mask(enum agx_chip chip)
       hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
    }
 
+   hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
+   while (bo_count)
+      free(bos[--bo_count].bo._map);
+   free(dev);
+   free(pdev);
+   mtx_destroy(&instance->vk.debug_utils.callbacks_mutex);
+   free(instance);
+}
+
+static void
+check_hal300_force_early_sample_shaded(enum agx_chip chip, unsigned samples,
+                                       unsigned rt_count, bool expect_inline)
+{
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   CHECK(instance && pdev && dev);
+   list_inithead(&instance->vk.debug_utils.callbacks);
+   list_inithead(&instance->vk.debug_utils.instance_callbacks);
+   mtx_init(&instance->vk.debug_utils.callbacks_mutex, mtx_plain);
+   pdev->vk.instance = &instance->vk;
+   pdev->dev.chip = chip;
+   pdev->dev.shader_base = UINT64_C(0x100000000);
+   pdev->dev.params.num_clusters_total = 1;
+   pdev->dev.params.num_cores_per_cluster = 10;
+   dev->vk.base.device = &dev->vk;
+   dev->vk.physical = &pdev->vk;
+   dev->vk.alloc = *vk_default_allocator();
+   dev->dev = pdev->dev;
+   CHECK(hk_init_internal_shaders(&dev->prolog_epilog) == VK_SUCCESS);
+
+   const unsigned generation = agx_chip_descriptor_generation(dev->dev.chip);
+   struct hk_descriptor_set_layout *set = calloc(
+      1, sizeof(*set) + sizeof(struct hk_descriptor_set_binding_layout));
+   CHECK(set);
+   set->vk.base.type = VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT;
+   set->descriptor_generation = generation;
+   set->binding_count = 1;
+   set->binding[0] = (struct hk_descriptor_set_binding_layout){
+      .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+      .stage_flags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .array_size = 1,
+      .offset = 0,
+      .stride = sizeof(struct hk_storage_buffer_address),
+   };
+   set->non_variable_descriptor_buffer_size = set->binding[0].stride;
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "hal300 force early msaa");
+   b.shader->info.internal = false;
+   b.shader->info.fs.early_fragment_tests = true;
+
+   nir_def *sid = nir_load_sample_id(&b);
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, 2, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = 0,
+      .desc_type = nir_descriptor_type_storage_buffer);
+   nir_def *ssbo = nir_load_vulkan_descriptor(
+      &b, 2, 32, idx, .desc_type = nir_descriptor_type_storage_buffer);
+   nir_deref_instr *ssbo_deref =
+      nir_build_deref_cast(&b, ssbo, nir_var_mem_ssbo, glsl_uint_type(), 4);
+   nir_store_deref(&b, ssbo_deref, sid, 0x1);
+   b.shader->info.num_ssbos = 1;
+
+   nir_def *f = nir_u2f32(&b, sid);
+   nir_def *col = nir_vec4(&b, f, f, f, nir_imm_float(&b, 1.0f));
+   for (unsigned rt = 0; rt < rt_count; ++rt) {
+      nir_variable *out = nir_variable_create(b.shader, nir_var_shader_out,
+                                              glsl_vec4_type(), "color");
+      out->data.location = FRAG_RESULT_DATA0 + rt;
+      nir_store_var(&b, out, col, 0xf);
+   }
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct vk_multisample_state ms = {
+      .rasterization_samples = samples,
+      .sample_shading_enable = true,
+      .min_sample_shading = 1.0f,
+      .sample_mask = (uint16_t)(samples == 2 ? 0x1 : samples == 4 ? 0x5 : 0x55),
+   };
+   struct vk_graphics_pipeline_state state = {.ms = &ms};
+   struct vk_descriptor_set_layout *layouts[] = {&set->vk};
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_FRAGMENT,
+      .nir = b.shader,
+      .robustness = &vk_robustness_disabled,
+      .set_layout_count = 1,
+      .set_layouts = layouts,
+   };
+   struct hk_api_shader *api = NULL;
+   CHECK(hk_compile_shader(dev, &info, &state, &dev->vk.enabled_features,
+                           &dev->vk.alloc, &api) == VK_SUCCESS);
+   free(set);
+
+   struct hk_shader *fs = hk_fs_variant(api, samples);
+   CHECK(fs);
+   CHECK(fs->info.fs.m5_inline_sample_shading == expect_inline);
+
+   /* Verify the fast-linked shader compiles cleanly with a partial pSampleMask
+    * and suppresses the prolog API mask (since the main shader folds it). */
+   VkFormat formats[8];
+   for (unsigned rt = 0; rt < rt_count; ++rt)
+      formats[rt] = expect_inline ? VK_FORMAT_R32G32B32A32_SFLOAT
+                                  : VK_FORMAT_R8G8B8A8_UNORM;
+   const struct agx_tilebuffer_layout tib = hk_tilebuffer_layout(
+      dev, formats, sizeof(formats[0]), rt_count, samples, false, false,
+      BITFIELD_MASK(rt_count));
+   struct vk_dynamic_graphics_state dyn;
+   vk_dynamic_graphics_state_init(&dyn);
+   dyn.ms.rasterization_samples = samples;
+   dyn.ms.sample_mask = ms.sample_mask;
+   dyn.cb.attachment_count = rt_count;
+   dyn.cb.color_write_enables = BITFIELD_MASK(rt_count);
+   for (unsigned rt = 0; rt < rt_count; ++rt)
+      dyn.cb.attachments[rt] = (struct vk_color_blend_attachment_state){
+         .write_mask = 0xf,
+      };
+   const struct hk_fs_link_inputs in = {
+      .dyn = &dyn,
+      .tib = &tib,
+      .color_formats = formats,
+      .color_formats_stride = sizeof(formats[0]),
+      .color_att_count = rt_count,
+      .active_color_mask = BITFIELD_MASK(rt_count),
+      .depth_attachment = true,
+   };
+   struct hk_fast_link_key_fs key;
+   CHECK(hk_fs_link_key_build(dev, fs, &in, &key, false));
+   CHECK(key.prolog.api_sample_mask == 0xff);
+   struct hk_linked_shader *linked = hk_get_fast_linked(dev, fs, &key);
+   CHECK(linked);
+   CHECK(linked->b.bo != NULL);
+   if (!expect_inline)
+      CHECK(fs->b.info.binary_size > 0);
+
+   hk_api_shader_destroy(&dev->vk, &api->vk, &dev->vk.alloc);
    hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
    while (bo_count)
       free(bos[--bo_count].bo._map);
@@ -3718,6 +4076,12 @@ main(void)
    check_local_read_force_early_msaa_api_mask(AGX_CHIP_G16G);
    check_local_read_force_early_msaa_api_mask(AGX_CHIP_G17P);
    check_local_read_force_early_msaa_api_mask(AGX_CHIP_G17S);
+   check_hal300_force_early_sample_shaded(AGX_CHIP_G17G, 2, 1, false);
+   check_hal300_force_early_sample_shaded(AGX_CHIP_G17G, 4, 1, false);
+   check_hal300_force_early_sample_shaded(AGX_CHIP_G17G, 8, 1, false);
+   check_hal300_force_early_sample_shaded(AGX_CHIP_G17G, 8, 5, true);
+   check_hal300_force_early_sample_shaded(AGX_CHIP_G18G, 2, 1, false);
+   check_hal300_force_early_sample_shaded(AGX_CHIP_G18G, 4, 1, false);
    check_chip(AGX_CHIP_G13G, 1);
    check_chip(AGX_CHIP_G14G, 1);
    check_chip(AGX_CHIP_G15S, 2);

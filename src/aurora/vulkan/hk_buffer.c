@@ -193,6 +193,36 @@ hk_sparse_buffer_at(struct hk_device *dev, uint64_t address)
    return buffer;
 }
 
+uint64_t
+hk_descriptor_buffer_end(struct hk_device *dev, uint64_t address)
+{
+   uint64_t end = 0;
+   u_rwlock_rdlock(&dev->descriptor_buffers.lock);
+   list_for_each_entry(struct hk_buffer, buffer, &dev->descriptor_buffers.list,
+                       descriptor_buffer_link) {
+      const uint64_t start = buffer->vk.device_address;
+      if (address >= start && address - start < buffer->vk.size)
+         end = MAX2(end, start + buffer->vk.size);
+   }
+   u_rwlock_rdunlock(&dev->descriptor_buffers.lock);
+   return end;
+}
+
+/* Note a buffer that just got its address. */
+static void
+hk_descriptor_buffer_add(struct hk_device *dev, struct hk_buffer *buffer)
+{
+   if (!(buffer->vk.usage &
+         (VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+          VK_BUFFER_USAGE_2_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT)) ||
+       !buffer->vk.device_address || buffer->descriptor_buffer_link.next)
+      return;
+
+   u_rwlock_wrlock(&dev->descriptor_buffers.lock);
+   list_addtail(&buffer->descriptor_buffer_link, &dev->descriptor_buffers.list);
+   u_rwlock_wrunlock(&dev->descriptor_buffers.lock);
+}
+
 bool
 hk_sparse_address_is_sparse(struct hk_device *dev, uint64_t address)
 {
@@ -608,7 +638,7 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
          map->resource_base = buffer->va->addr;
          map->page_count = entries;
 
-         agx_bo_assert_range(buffer->sparse_map, 0, map_size_B);
+         agx_bo_sync_for_device(buffer->sparse_map, 0, map_size_B);
 
          if (desc_capture_replay) {
             if (sparse_map_fixed_addr % AIL_PAGESIZE != 0) {
@@ -700,9 +730,11 @@ hk_CreateBuffer(VkDevice device, const VkBufferCreateInfo *pCreateInfo,
       }
    }
 
-   if (buffer->va)
+   if (buffer->va) {
       hk_alias_range_add(dev, &buffer->alias_range, buffer->va->addr,
                          buffer->vk.size);
+      hk_descriptor_buffer_add(dev, buffer);
+   }
 
    if (hk_buffer_in_sparse_list(buffer)) {
       u_rwlock_wrlock(&dev->sparse_buffers.lock);
@@ -749,6 +781,12 @@ hk_DestroyBuffer(VkDevice device, VkBuffer _buffer,
 
    hk_device_quiesce_buffer_submissions(dev, _buffer);
    hk_alias_range_remove(dev, &buffer->alias_range);
+
+   if (buffer->descriptor_buffer_link.next) {
+      u_rwlock_wrlock(&dev->descriptor_buffers.lock);
+      list_del(&buffer->descriptor_buffer_link);
+      u_rwlock_wrunlock(&dev->descriptor_buffers.lock);
+   }
 
    if (hk_buffer_in_sparse_list(buffer)) {
       u_rwlock_wrlock(&dev->sparse_buffers.lock);
@@ -920,6 +958,7 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
       VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |
       VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT |
       VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+      VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT |
       VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
       VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |
       VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT |
@@ -1161,6 +1200,7 @@ hk_BindBufferMemory2(VkDevice device, uint32_t bindInfoCount,
       }
       if (dev->m5_native_as)
          hk_m5_as_buffer_bound(dev, &buffer->vk);
+      hk_descriptor_buffer_add(dev, buffer);
 
       if (status != NULL && status->pResult != NULL)
          *status->pResult = VK_SUCCESS;

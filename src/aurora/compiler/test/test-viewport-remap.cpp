@@ -178,3 +178,50 @@ TEST(ViewportRemap, NoPosition)
    EXPECT_EQ(count(b.shader, nir_intrinsic_load_global_constant), 0u);
    ralloc_free(b.shader);
 }
+
+/* Outputs computed after position stay below the remap branch so they do not
+ * remain live across the conditional block, while every store_output still
+ * lands in the final block. */
+TEST(ViewportRemap, KeepsLaterVaryingsBelowBranch)
+{
+   nir_builder b = vertex_shader();
+   nir_def *pos = agx_test_load_preamble(&b, 4, 32, 0);
+   nir_intrinsic_instr *pos_st = store(&b, VARYING_SLOT_POS, pos);
+   nir_def *later = agx_test_load_preamble(&b, 4, 32, 8);
+   nir_intrinsic_instr *var_st = store(&b, VARYING_SLOT_VAR0, later);
+
+   ASSERT_TRUE(agx_nir_lower_viewport_remap(b.shader, ROOT_B));
+   nir_validate_shader(b.shader, "viewport remap");
+
+   nir_block *last = nir_impl_last_block(nir_shader_get_entrypoint(b.shader));
+   EXPECT_EQ(nir_def_instr(later)->block, last);
+   EXPECT_EQ(pos_st->instr.block, last);
+   EXPECT_EQ(var_st->instr.block, last);
+
+   nir_scalar w = nir_get_scalar(pos, 3);
+   for (unsigned c = 0; c < 2; ++c)
+      expect_remapped(nir_get_scalar(pos_st->src[0].ssa, c),
+                      nir_get_scalar(pos, c), w, c);
+   ralloc_free(b.shader);
+}
+
+TEST(ViewportRemap, ViewportIndexKeepsLaterVaryingsBelowBranch)
+{
+   nir_builder b = vertex_shader();
+   nir_def *pos = agx_test_load_preamble(&b, 4, 32, 0);
+   nir_intrinsic_instr *pos_st = store(&b, VARYING_SLOT_POS, pos);
+   nir_def *index = agx_test_load_preamble(&b, 1, 32, 8);
+   nir_intrinsic_instr *vp_st = store(&b, VARYING_SLOT_VIEWPORT, index);
+   nir_def *later = agx_test_load_preamble(&b, 4, 32, 12);
+   nir_intrinsic_instr *var_st = store(&b, VARYING_SLOT_VAR0, later);
+
+   ASSERT_TRUE(agx_nir_lower_viewport_remap(b.shader, ROOT_B));
+   nir_validate_shader(b.shader, "viewport remap");
+
+   nir_block *last = nir_impl_last_block(nir_shader_get_entrypoint(b.shader));
+   EXPECT_EQ(nir_def_instr(later)->block, last);
+   EXPECT_EQ(pos_st->instr.block, last);
+   EXPECT_EQ(vp_st->instr.block, last);
+   EXPECT_EQ(var_st->instr.block, last);
+   ralloc_free(b.shader);
+}

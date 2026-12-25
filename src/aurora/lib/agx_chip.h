@@ -175,9 +175,9 @@ enum agx_chip_record {
    AGX_RECORD_PPP_VIEWPORT = 1 << 21,
    AGX_RECORD_PPP_W_CLAMP_CULL2 = 1 << 22,
    AGX_RECORD_VDM_STREAM_LINK_AGX2 = 1 << 23,
-   /* The CDM ordering record (flags 0) with memory scope, 0x6000017c, which
-    * agx_cdm_ordering_memory_scope() gives every M5 launch on a multi-die
-    * device. Hardware results on G17D. */
+   /* The CDM ordering record (flags 0) with bit-4 memory scope, 0x60000170,
+    * which agx_cdm_ordering_memory_scope() gives every M5 launch on a
+    * multi-die device. Hardware results on G17D. */
    AGX_RECORD_CDM_ORDERING_FLUSH_MEMORY = 1 << 24,
    /* The strong CDM flush (flags 5) as a record of its own, not only as the
     * tail of a launch (hk_cdm_flush_recorded()). */
@@ -238,7 +238,6 @@ enum agx_chip_quirk {
    AGX_QUIRK_NATIVE_RENDER_CONTEXT = 1 << 0,
    AGX_QUIRK_USC_HELPER_SLOT_PER_CORE = 1 << 1,
    AGX_QUIRK_USC_BASE_PAGE_FILL_RETURNS = 1 << 2,
-   AGX_QUIRK_EXPLICIT_ROBUST_IMAGE_BOUNDS = 1 << 3,
    AGX_QUIRK_UNCOVERED_TILE_MS_DEFECT = 1 << 4,
    AGX_QUIRK_IMAGE_LOAD_MISSES_OWN_STORE = 1 << 5,
    /* Hardware-qualified HAL200/AGX3B/GPU0 Ioto CProg + preamble (G16G, G17P);
@@ -264,9 +263,6 @@ enum agx_chip_quirk {
    /* GPU caches are VA-tagged, so cross-VA alias barriers require memory
     * scope (hk_cdm_alias_scope()). */
    AGX_QUIRK_VA_TAGGED_CACHES = 1 << 15,
-   /* Native 2D image accesses outside a Vulkan view can alias another texel in
-    * the same image, requiring NIR view-bounds robustness predicates. */
-   AGX_QUIRK_VIEW_BOUNDS_ROBUST_IMAGES = 1 << 16,
    /* Unlinked vertex shaders write varyings at constant indices relocated at
     * link time so concurrent contexts do not collide on runtime UVS loads. */
    AGX_QUIRK_RELOCATABLE_UVS = 1 << 17,
@@ -303,9 +299,8 @@ enum agx_chip_quirk {
 
 /* The native chips that are not G17P: G15G, G15S, G15C and G16G. */
 #define AGX_QUIRKS_NATIVE_PRE_G17                                              \
-   (AGX_QUIRKS_NATIVE | AGX_QUIRK_EXPLICIT_ROBUST_IMAGE_BOUNDS |               \
-    AGX_QUIRK_SPARSE_UNMAPPED_ALIAS | AGX_QUIRK_RELOAD_2X_CLEAN |              \
-    AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES)
+   (AGX_QUIRKS_NATIVE | AGX_QUIRK_SPARSE_UNMAPPED_ALIAS |                      \
+    AGX_QUIRK_RELOAD_2X_CLEAN | AGX_QUIRK_CDM_FLUSH_REACHES_RENDER_STORES)
 
 #define AGX_QUIRKS_G17P                                                        \
    (AGX_QUIRKS_NATIVE | AGX_QUIRK_NATIVE_RENDER_CONTEXT |                      \
@@ -313,8 +308,7 @@ enum agx_chip_quirk {
     AGX_QUIRK_IMAGE_LOAD_MISSES_OWN_STORE | AGX_QUIRK_NATIVE_PREAMBLE |        \
     AGX_QUIRK_UNORDERED_START_STAMPS | AGX_QUIRK_SPARSE_UNMAPPED_ALIAS |       \
     AGX_QUIRK_ALWAYS_SPARSE_MAP | AGX_QUIRK_SPARSE_STRICT_DRICONF_FALLBACK |   \
-    AGX_QUIRK_VA_TAGGED_CACHES | AGX_QUIRK_VIEW_BOUNDS_ROBUST_IMAGES |         \
-    AGX_QUIRK_RELOCATABLE_UVS |                                                \
+    AGX_QUIRK_VA_TAGGED_CACHES | AGX_QUIRK_RELOCATABLE_UVS |                   \
     AGX_QUIRK_GEN1_IMPLICIT_RT_MESH | AGX_QUIRK_RELOAD_2X_DESKTOP_ID |         \
     AGX_QUIRK_RA_PREFER_HIGH_BANK)
 
@@ -1188,6 +1182,24 @@ agx_chip_agx3bc_path(enum agx_chip chip)
           agx_isa_is_agx3(agx_chip_isa_encoding(chip));
 }
 
+/*
+ * Whether the texture units can go on using an old copy of an image's
+ * compression metadata after a shader overwrote that metadata as plain memory.
+ * Measured on G17S: once a compressed image has been sampled, a compute job
+ * that rewrites its pixels and metadata through their addresses leaves later
+ * texture reads decoding the new pixels with the old metadata, although the
+ * memory is right. No compute barrier and no kick boundary empties that copy;
+ * writes that go through a render target keep it up to date, and a compute
+ * shader that samples a tile before it writes the metadata of that tile leaves
+ * no old copy of it. The rest of the HAL300 path is treated the same without a
+ * measurement of its own.
+ */
+static inline bool
+agx_chip_raw_metadata_writes_stale(enum agx_chip chip)
+{
+   return agx_chip_hal300_path(chip);
+}
+
 static inline bool
 agx_chip_needs_compute_kick(enum agx_chip chip)
 {
@@ -1355,14 +1367,6 @@ agx_chip_host_write_flush(enum agx_chip chip)
       return AGX_HOST_WRITE_FLUSH_OTHER_KERNEL_QUEUE;
    return agx_chip_native_agx3(chip) ? AGX_HOST_WRITE_FLUSH_ANY_QUEUE
                                      : AGX_HOST_WRITE_FLUSH_NONE;
-}
-
-/* Whether native 2D image accesses outside a Vulkan view can alias another
- * texel in the same image and need NIR view-bounds robustness predicates. */
-static inline bool
-agx_chip_view_bounds_robust_images(enum agx_chip chip)
-{
-   return agx_chip_info(chip)->quirks & AGX_QUIRK_VIEW_BOUNDS_ROBUST_IMAGES;
 }
 
 /* Whether unlinked vertex shaders emit constant varying indices relocated at
@@ -1668,17 +1672,6 @@ agx_chip_texture_descriptor_spare_word(enum agx_chip chip)
    return agx_chip_descriptor_generation(chip) >= AGX_DESCRIPTOR_GENERATION_9;
 }
 
-/* Robust image accesses on native chips need explicit Vulkan view bounds:
- * native 2D accesses outside the view alias other texels of the image. G17P
- * lowers them together with its own hardware defects; G15 and G16 parts
- * bound the coordinates in NIR and take the out-of-bounds alpha from the
- * view swizzle. */
-static inline bool
-agx_chip_explicit_robust_image_bounds(enum agx_chip chip)
-{
-   return agx_chip_info(chip)->quirks & AGX_QUIRK_EXPLICIT_ROBUST_IMAGE_BOUNDS;
-}
-
 /*
  * Whether an indirect indexed VDM Index List bounds its index fetch in
  * hardware the way robustBufferAccess2 requires: indices past the record's
@@ -1760,8 +1753,8 @@ agx_chip_vdm_indirect_index_bounds(enum agx_chip chip)
  *     X/Y check on Gen9 txf_ms alongside the sample and layer checks.
  *
  * Enabled across all Gen10 descriptor parts (M5 G17G/S/C/D and M6 G18G) and
- * all Gen9 native AGX3 parts (G15, G16, G17P). Storage image accesses on
- * G15/G16 keep their software bounds via agx_chip_explicit_robust_image_bounds().
+ * all Gen9 native AGX3 parts (G15, G16, G17P). Storage image loads are the same
+ * fetch and rely on the same bounds (hk_lower_nir_ex()).
  */
 static inline bool
 agx_chip_hw_texel_fetch_bounds(enum agx_chip chip)
@@ -2194,10 +2187,12 @@ agx_chip_pbe_queued_buffer_copy(enum agx_chip chip)
    return agx_chip_is_admitted(chip);
 }
 
-/* Consecutive indirect compute dispatches within one native AGX3 CDM stream
- * batch their 1-thread grid helpers before emitting a single barrier/flush and
- * the mode-2 indirect launches (hk_flush_pending_indirect()). HAL300/M5 uses
- * hardware direct-indirect records directly without grid helpers. */
+/* Consecutive Mode-2 indirect compute dispatches within one native AGX3 CDM
+ * stream batch in cs->pending_indirect before emitting a single barrier/flush
+ * and the compact Mode-2 launches (hk_flush_pending_indirect()). HAL200 and
+ * TI-spill G15 emit non-sparse INDIRECT_GLOBAL inline via Mode-1 GROUPS_MODE
+ * without grid helpers (agx_dev_native_indirect_groups()), while HAL300/M5
+ * uses native indirect records directly without batching. */
 static inline bool
 agx_chip_cdm_batched_indirect(enum agx_chip chip)
 {
@@ -2218,10 +2213,11 @@ agx_chip_cdm_pure_ssbo_weak(enum agx_chip chip)
 
 /* Single-die AGX3B / AGX3C chips (G15G/S/C, G16G, G17P, G17G/S/C) keep
  * standalone COMPUTE -> DRAW_INDIRECT barriers weak under 0x60000160 CDM
- * ordering when no VA alias is live: M5 consumes indirect arguments coherently
- * in CDM, while AGX3B INDIRECT_GLOBAL grid helpers read indirect arguments via
- * normal compute global loads (G15 still flushes for direct CDM geometry fetch
- * via agx_chip_indirect_geometry_flush()). Dual-die G17D and G18G (without
+ * ordering when no VA alias is live: HAL200 (G16G/G17P) and M5 consume Mode-1
+ * indirect group counts coherently in CDM under 0x60000160, legacy G15 grid
+ * helpers read indirect arguments via normal compute global loads, and G15
+ * direct CDM geometry/group-count fetch flushes via
+ * agx_chip_indirect_geometry_flush(). Dual-die G17D and G18G (without
  * agx_chip_cdm_pure_ssbo_weak()) keep immediate strong flushes. */
 static inline bool
 agx_chip_cdm_indirect_arg_weak(enum agx_chip chip)

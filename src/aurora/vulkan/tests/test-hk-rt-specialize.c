@@ -118,9 +118,24 @@ static struct test {
    enum gate gate;
    /* Closest-hit shaders read the word nobody else reads. */
    bool reads_unused;
+   /* Any-hit shader only inspects candidates (no payload/global writes). */
+   bool pure_any_hit;
+   /* Any-hit shader writes to a global counter instead of the payload. */
+   bool ahit_global_store;
+   /* Bitmask of gl_ObjectToWorldEXT columns loaded in closest-hit. */
+   uint32_t otw_col_mask;
    /* Link raygen and miss shaders with hit groups from another library. */
    bool libraries;
 } test;
+
+static uint32_t ahit_side_effect;
+static uint32_t test_instance_record[48] __attribute__((aligned(64)));
+static const uint32_t test_otw_words[12] = {
+   0x3f800000u, 0x3e800000u, 0xbf000000u,
+   0x40000000u, 0x3f400000u, 0x3e000000u,
+   0xbf800000u, 0x40400000u, 0x3f000000u,
+   0x41200000u, 0xc0a00000u, 0x40e00000u,
+};
 
 static void
 print_test(void)
@@ -267,7 +282,8 @@ trace(uint32_t *p, const struct ray *ray, uint32_t origin, uint32_t level)
    for (unsigned i = 0; i < count && !terminate; ++i) {
       const uint32_t candidate = primitive(origin, i);
       if (any) {
-         p[ALL] += candidate ^ p[FOR_ANY_HIT];
+         if (!test.pure_any_hit && !test.ahit_global_store)
+            p[ALL] += candidate ^ p[FOR_ANY_HIT];
          if (candidate & 2)
             continue;
          terminate = candidate & 4;
@@ -275,6 +291,8 @@ trace(uint32_t *p, const struct ray *ray, uint32_t origin, uint32_t level)
       hit = true;
       prim = candidate;
       terminate |= !!(ray->flags & TERMINATE);
+      if (skips && (!any || test.pure_any_hit))
+         terminate = true;
    }
 
    if (!hit) {
@@ -291,6 +309,10 @@ trace(uint32_t *p, const struct ray *ray, uint32_t origin, uint32_t level)
       uint32_t x = p[ALL] * (casts ? 7 : 5) + prim;
       if (test.reads_unused)
          x ^= p[UNUSED_IN];
+      u_foreach_bit(c, test.otw_col_mask) {
+         for (unsigned r = 0; r < 3; ++r)
+            x = x * 13 + test_otw_words[c * 3 + r];
+      }
       p[RESULT] = prim >> 3;
       if (casts)
          x = recast(x, prim, level, test.casts && !test.casts_disabled);
@@ -532,7 +554,21 @@ emit_callee(nir_builder *b, mesa_shader_stage stage, unsigned which)
       if (test.any_hit == EMPTY)
          return;
       nir_def *prim = nir_load_primitive_id(b);
-      set(b, p, ALL, nir_iadd(b, x, nir_ixor(b, prim, get(b, p, FOR_ANY_HIT))));
+      if (test.pure_any_hit) {
+         /* Read payload and use a local temp without mutating payload or
+          * global memory: still pure for TerminateOnFirstHitKHR promotion. */
+         nir_variable *tmp =
+            nir_local_variable_create(b->impl, glsl_uint_type(), "tmp");
+         nir_store_var(b, tmp, nir_ixor(b, prim, get(b, p, FOR_ANY_HIT)), 1);
+         (void)nir_load_var(b, tmp);
+      } else if (test.ahit_global_store) {
+         nir_store_global(b, prim,
+                          nir_imm_int64(b, (uintptr_t)&ahit_side_effect),
+                          .align_mul = 4);
+      } else {
+         set(b, p, ALL,
+             nir_iadd(b, x, nir_ixor(b, prim, get(b, p, FOR_ANY_HIT))));
+      }
       nir_push_if(b, nir_test_mask(b, prim, 2));
       nir_ignore_ray_intersection(b);
       nir_jump(b, nir_jump_halt);
@@ -550,6 +586,11 @@ emit_callee(nir_builder *b, mesa_shader_stage stage, unsigned which)
       x = nir_iadd(b, nir_imul_imm(b, x, casts ? 7 : 5), prim);
       if (test.reads_unused)
          x = nir_ixor(b, x, get(b, p, UNUSED_IN));
+      u_foreach_bit(c, test.otw_col_mask) {
+         nir_def *col = nir_load_ray_object_to_world(b, .column = c);
+         for (unsigned r = 0; r < 3; ++r)
+            x = nir_iadd(b, nir_imul_imm(b, x, 13), nir_channel(b, col, r));
+      }
       set(b, p, RESULT, nir_ushr_imm(b, prim, 3));
       if (casts)
          x = emit_recast(b, x, prim, test.casts, test.casts_disabled);
@@ -696,6 +737,9 @@ run_ray_query(struct interp *s, nir_intrinsic_instr *intr, nir_const_value *dest
          break;
       case nir_ray_query_value_intersection_t:
          dest[0].f32 = committed && !s->committed ? 100.0f : 1.0f;
+         break;
+      case nir_ray_query_value_intersection_instance_address:
+         dest[0].u64 = (uintptr_t)test_instance_record;
          break;
       default:
          break;
@@ -922,6 +966,7 @@ struct outcome {
    struct counts counts;
    /* Static instructions of the kernel. */
    unsigned size;
+   unsigned global_vec4_loads, global_vec3_loads;
    bool stores_unused_out, stores_unused_in, stores_kept;
 };
 
@@ -984,6 +1029,17 @@ run_kernel(VkPipeline handle)
       nir_foreach_instr(instr, block) {
          outcome.size += instr->type == nir_instr_type_alu ||
                          instr->type == nir_instr_type_intrinsic;
+         if (instr->type == nir_instr_type_intrinsic) {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global &&
+                intr->def.bit_size == 32) {
+               if (intr->def.num_components == 4 &&
+                   nir_intrinsic_align_mul(intr) >= 16)
+                  outcome.global_vec4_loads++;
+               else if (intr->def.num_components == 3)
+                  outcome.global_vec3_loads++;
+            }
+         }
       }
    }
 
@@ -1223,6 +1279,80 @@ check_counts(unsigned depth)
    o = report("any-hit shader");
    check_iterations(&o);
    CHECK(o.counts.candidates && !o.counts.first_hits && o.stores_kept);
+
+   /* Impure any-hit shaders (payload or global stores) must never promote
+    * SkipClosestHitShader rays to TerminateOnFirstHitKHR. */
+   reset(depth);
+   test.any_hit = REAL;
+   set_flags(SKIP_CHIT);
+   const struct outcome impure_skip = report("impure any-hit, skip chit");
+   check_iterations(&impure_skip);
+   CHECK(!impure_skip.counts.first_hits);
+
+   reset(depth);
+   test.any_hit = REAL;
+   test.ahit_global_store = true;
+   set_flags(SKIP_CHIT);
+   o = report("global-store any-hit, skip chit");
+   check_iterations(&o);
+   CHECK(!o.counts.first_hits);
+
+   /* Pure cutout any-hit shaders (read-only + local temp + ignore/terminate)
+    * promote SkipClosestHitShader and no-CHIT rays to TerminateOnFirstHitKHR,
+    * cutting candidate visits while matching the reference exactly. */
+   reset(depth);
+   test.any_hit = REAL;
+   test.pure_any_hit = true;
+   set_flags(SKIP_CHIT);
+   o = report("pure any-hit, skip chit");
+   check_iterations(&o);
+   CHECK(o.counts.first_hits == o.counts.rays);
+   CHECK(o.counts.candidates < impure_skip.counts.candidates);
+
+   reset(depth);
+   test.any_hit = REAL;
+   test.pure_any_hit = true;
+   test.closest_hit = ABSENT;
+   o = report("pure any-hit, no closest-hit");
+   check_iterations(&o);
+   CHECK(o.counts.first_hits == o.counts.rays);
+
+   reset(depth);
+   test.any_hit = REAL;
+   test.pure_any_hit = true;
+   test.dynamic_flags = true;
+   test.rays[0].flags = SKIP_CHIT;
+   test.rays[1].flags = 0;
+   test.rays[2].flags = SKIP_CHIT;
+   o = report("pure any-hit, dynamic flags");
+   check_iterations(&o);
+   CHECK(o.counts.first_hits == reference.first_hits &&
+         o.counts.first_hits < o.counts.rays);
+
+   /* Native gl_ObjectToWorldEXT lowers to 16-byte aligned vec4 loads (3 per
+    * closest-hit stage for all four columns after CSE, 1-2 for a single
+    * column) with zero unaligned vec3 loads. The test pipeline has two
+    * closest-hit stages. */
+   reset(depth);
+   test.ray_count = 1;
+   test.rays[0] = (struct ray){.flags = OPAQUE, .sbt = GROUP_ANY_HIT, .miss = 0};
+   test.otw_col_mask = 0xf;
+   o = report("native otw full matrix");
+   check_iterations(&o);
+   CHECK(o.global_vec3_loads == 0);
+   CHECK(o.global_vec4_loads == 6);
+
+   test.otw_col_mask = 1u << 3;
+   o = report("native otw single col 3");
+   check_iterations(&o);
+   CHECK(o.global_vec3_loads == 0);
+   CHECK(o.global_vec4_loads == 2);
+
+   test.otw_col_mask = 1u << 1;
+   o = report("native otw single col 1");
+   check_iterations(&o);
+   CHECK(o.global_vec3_loads == 0);
+   CHECK(o.global_vec4_loads == 4);
 
    /* Without that, all geometry is opaque. */
    reset(depth);
@@ -1643,6 +1773,12 @@ main(void)
    CHECK(layout);
 
    check_payloads();
+
+   memset(test_instance_record, 0, sizeof(test_instance_record));
+   const uint64_t otw_rel = 128;
+   memcpy((uint8_t *)test_instance_record + 104, &otw_rel, sizeof(otw_rel));
+   memcpy((uint8_t *)test_instance_record + 128, test_otw_words,
+          sizeof(test_otw_words));
 
    /* The older format only differs in how rays are cast. */
    for (unsigned gen1 = 0; gen1 < 2; ++gen1) {

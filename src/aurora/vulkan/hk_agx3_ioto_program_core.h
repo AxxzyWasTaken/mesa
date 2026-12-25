@@ -53,6 +53,7 @@ struct hk_agx3_g17p_graphics_program_desc {
    struct agx_ioto_g17p_imageblock imageblock;
    bool preloaded_root;
    bool patchable;
+   uint64_t patchable_mask;
    struct agx_ioto_constant_program constant_program;
    const struct agx3_cprog_inputs *cprog_inputs;
    /* agx3_g17p_graphics_program_desc::usc_clusters */
@@ -67,7 +68,7 @@ struct hk_agx3_g17p_graphics_program_desc {
  * program can publish. Aliases the composer's capacity so the driver and
  * agx3_g17p_graphics_program_bound() can never disagree about it.
  *
- * The worst case is a vertex program, which can request all twenty:
+ * The worst case is a vertex program, which can request all sixty-four:
  *
  *   1. vertex attribute bases              nr_attribs != 0
  *   2. vertex attribute clamps             nr_attribs != 0
@@ -78,16 +79,15 @@ struct hk_agx3_g17p_graphics_program_desc {
  *   7. promoted constants                  rodata.size_16 != 0
  *   8. Gen1 ray query uniform block        agx3_gen1_fragment_rq
  *      or results of a hoisted preamble    g17p_hoisted_preamble_va
- *   9-20. uniform DMA spans, two each      agx3_uniform_dma_count
+ *   9-64. uniform DMA spans                agx3_uniform_dma_source_ranges()
  *
  * The combined-sampler range is not in that list: it is fragment-only, and
- * a fragment program's own worst case is seventeen, as one with ray queries
+ * a fragment program's own worst case is sixty-one, as one with ray queries
  * has neither blend constants nor a spill table. hk_cmd_buffer.c static-asserts
  * this derivation against the collector.
  */
-/* Honeykrisp has a fixed twenty-range collector and a matching cache key.
- * Gallium needs a larger budget in the shared program composer. */
-#define HK_AGX3_G17P_GRAPHICS_MAX_RANGES 20u
+/* Honeykrisp's collector is fixed-shape, with a matching cache key. */
+#define HK_AGX3_G17P_GRAPHICS_MAX_RANGES 64u
 
 struct hk_agx3_g17p_graphics_program {
    uint8_t bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
@@ -312,6 +312,12 @@ bool hk_agx3_g17p_precompiled_data_layout(size_t data_size_B,
 bool hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
    const struct agx3_compute_program *program,
    const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
+   bool g15_hal200_launch, struct agx3_compute_dispatch_sink *sink);
+
+/* Byte bridge for the standalone 36-byte mode-1 indirect-groups launch. */
+bool hk_agx3_g17p_native_indirect_groups_compute_launch_append(
+   const struct agx3_compute_program *program, uint64_t groups_va,
+   const uint32_t local_size[3], uint8_t barrier_flags,
    bool g15_hal200_launch, struct agx3_compute_dispatch_sink *sink);
 
 /* Byte bridge for the native main/grid-helper indirect record pair.  Helper

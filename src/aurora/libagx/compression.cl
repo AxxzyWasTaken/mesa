@@ -209,6 +209,61 @@ libagx_reset_compression_metadata(global uint64_t *metadata,
                           memory_order_acq_rel, memory_scope_device);
 }
 
+/*
+ * As above, for chips where fragment shaders can go on using the metadata from
+ * before such a write (agx_chip_raw_metadata_writes_stale()). They don't if
+ * compute sampled the tile before it wrote the metadata. So fetch a texel of
+ * every tile first: the one at its origin, which is always inside the level.
+ *
+ * zero must be 0. It only makes the write depend on the fetch.
+ */
+KERNEL(32)
+libagx_agx3_reset_compression_metadata(
+   global void *texture_heap, global void *sampler_heap,
+   global uint64_t *metadata, uint64_t tile_uncompressed,
+   uint32_t metadata_layer_stride_tl, uint16_t metadata_width_tl,
+   uint16_t metadata_height_tl, uint16_t tile_height_sa, uint read_index,
+   uint zero, uint samples_log2__3, uint layered__2)
+{
+   const uint samples = 1u << samples_log2__3;
+   uint3 c = cl_global_id;
+   if (c.x < metadata_width_tl && c.y < metadata_height_tl) {
+      const uint handle = nir_bindless_image_agx(read_index, 0);
+      const int4 c_sa = (int4)(c.x * 16u, c.y * (uint)tile_height_sa, c.z, 0);
+      const int4 px = samples == 1 ? c_sa : decompose_px(c_sa, samples);
+      uint4 texel;
+      if (samples == 1) {
+         if (layered__2) {
+            texel = nir_bindless_image_load(handle, px, 0, 0,
+                                            GLSL_SAMPLER_DIM_2D, true, 0,
+                                            ACCESS_IN_BOUNDS, nir_type_uint32);
+         } else {
+            texel = nir_bindless_image_load(handle, px, 0, 0,
+                                            GLSL_SAMPLER_DIM_2D, false, 0,
+                                            ACCESS_IN_BOUNDS, nir_type_uint32);
+         }
+      } else {
+         if (layered__2) {
+            texel = nir_bindless_image_load(handle, px, 0, 0,
+                                            GLSL_SAMPLER_DIM_MS, true, 0,
+                                            ACCESS_IN_BOUNDS, nir_type_uint32);
+         } else {
+            texel = nir_bindless_image_load(handle, px, 0, 0,
+                                            GLSL_SAMPLER_DIM_MS, false, 0,
+                                            ACCESS_IN_BOUNDS, nir_type_uint32);
+         }
+      }
+
+      const uint index_tl =
+         index_metadata(c, metadata_width_tl, metadata_height_tl,
+                        layered__2 ? metadata_layer_stride_tl : 0u);
+      metadata[index_tl] = tile_uncompressed ^ (uint64_t)(texel.x & zero);
+   }
+
+   atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE | CLK_IMAGE_MEM_FENCE,
+                          memory_order_acq_rel, memory_scope_device);
+}
+
 static ushort2
 stretched_sa_to_px(ushort2 px, uint samples)
 {
@@ -339,6 +394,11 @@ libagx_r11_raw_subtile_offset_B(uint64_t metadata, uint32_t x, uint32_t y)
  * across the tile, writes the raw GPU-tiled body directly, drains the global
  * stores, and marks the metadata tile uncompressed with a device-scope memory
  * and image fence.
+ *
+ * Every tile that it marks has to be fetched as a texture at least once, see
+ * libagx_agx3_reset_compression_metadata(). The first lane always does, also if
+ * it reads its texels from the body: at the edge of a level the subtiles that
+ * aren't raw can all be outside. zero must be 0, as there.
  */
 KERNEL(32)
 libagx_agx3_decompress(global void *texture_heap, global void *sampler_heap,
@@ -350,8 +410,8 @@ libagx_agx3_decompress(global void *texture_heap, global void *sampler_heap,
                        uint32_t level_height_px, uint16_t metadata_width_tl,
                        uint16_t metadata_height_tl, uint16_t tile_width_px,
                        uint16_t tile_height_px, uint16_t tile_height_sa,
-                       uint read_index, uint pack_mode, uint samples_log2__3,
-                       uint layered__2)
+                       uint read_index, uint pack_mode, uint zero,
+                       uint samples_log2__3, uint layered__2)
 {
    const uint samples = 1u << samples_log2__3;
    const uint layer = cl_group_id.z;
@@ -383,6 +443,22 @@ libagx_agx3_decompress(global void *texture_heap, global void *sampler_heap,
          convert_ushort2(origin), tile_width_px, tile_height_px,
          aligned_width_px);
       raw_subtile += (uint64_t)tile_offset_px * 4 + raw_subtile_offset_B;
+   }
+
+   uint fetched = 0;
+   if (raw_r11 && cl_local_id.x == 0) {
+      const int4 px = (int4)(origin.x, origin.y, layer, 0);
+      if (layered__2) {
+         fetched =
+            nir_bindless_image_load(handle, px, 0, 0, GLSL_SAMPLER_DIM_2D, true,
+                                    0, ACCESS_IN_BOUNDS, nir_type_uint32)
+               .x;
+      } else {
+         fetched =
+            nir_bindless_image_load(handle, px, 0, 0, GLSL_SAMPLER_DIM_2D,
+                                    false, 0, ACCESS_IN_BOUNDS, nir_type_uint32)
+               .x;
+      }
    }
 
    uint4 texels[8];
@@ -509,7 +585,7 @@ libagx_agx3_decompress(global void *texture_heap, global void *sampler_heap,
                           memory_scope_device);
 
    if (cl_local_id.x == 0)
-      metadata[index_tl] = tile_uncompressed;
+      metadata[index_tl] = tile_uncompressed ^ (uint64_t)(fetched & zero);
 
    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE | CLK_IMAGE_MEM_FENCE,
                           memory_order_acq_rel, memory_scope_device);

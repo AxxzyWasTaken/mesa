@@ -9,7 +9,6 @@
 #include "hk_instance.h"
 #include "hk_agx3b_compression.h"
 #include "hk_agx3b_storage_decomp.h"
-#include "agx_bg_eot_key.h"
 #include "hk_native_descriptor.h"
 #include "aurora/layout/layout.h"
 #include "aurora/lib/agx_chip.h"
@@ -495,11 +494,8 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
     * S8_UINT here, and zink gives its depth/stencil images feedback-loop
     * usage. */
    const bool depth_feedback =
-      allow_agx3 &&
-      ((agx_chip_native_agx3(dev->chip) &&
-        hk_agx3b_compression_depth_stencil_format(api_format)) ||
-       (agx_chip_hal300_path(dev->chip) &&
-        hk_g17p_compression_depth_format(api_format)));
+      allow_agx3 && agx_chip_agx3_path(dev->chip) &&
+      hk_agx3b_compression_depth_stencil_format(api_format);
    if ((usage & (VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
                  VK_IMAGE_USAGE_STORAGE_BIT)) ||
        ((usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) &&
@@ -538,11 +534,17 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
 
       for (unsigned i = 0; format_list && i < format_list->viewFormatCount;
            ++i) {
-         if (format_list->pViewFormats[i] == VK_FORMAT_UNDEFINED)
+         VkFormat view_vk_format = format_list->pViewFormats[i];
+         if (view_vk_format == VK_FORMAT_UNDEFINED)
             continue;
 
-         enum pipe_format view_format =
-            hk_format_to_pipe_format(format_list->pViewFormats[i]);
+         if (hk_split_depth_stencil(api_format) &&
+             hk_split_depth_stencil(view_vk_format)) {
+            view_vk_format =
+               hk_depth_stencil_plane_format(view_vk_format, plane);
+         }
+
+         enum pipe_format view_format = hk_format_to_pipe_format(view_vk_format);
 
          if (view_format == PIPE_FORMAT_R64_UINT ||
              view_format == PIPE_FORMAT_R64_SINT ||
@@ -576,18 +578,11 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
  * be a colour or input attachment and a transfer destination: end-of-tile
  * stores, shader image stores, clears and uploads all write it through
  * compressed PBE descriptors, and an input attachment reads it as a sampled
- * colour attachment does. Bits 0-10 select RGBA16F, RG16F, R16F, R32F, RG32F, RGBA32F,
- * RGBA8 UNORM, the other RGBA16 formats, the other RG16 formats, the other
- * RGBA8 formats and the other R16 formats, respectively; bit 11 selects
- * B10G11R11, whose end-of-tile store keeps its class on M5
- * (agx_rt0_pbe_format); bit 12 admits mipmapped images, whose levels
- * compress as those of colour attachments do; bit 13 selects BGRA8 UNORM and
- * the one- and two-channel 8-bit formats (vkd3d-proton's swapchain and
- * typeless R8/RG8 UAV targets); bit 14 selects the RG32 and RGBA32 integer
- * formats, which have no image atomics of their own (mutable R32G32_* images
- * listing an R64_* view format are excluded from compression by
- * hk_can_compress()). Use ASAHI_MESA_DEBUG=nocompress to disable
- * compression globally. */
+ * colour attachment does. The end-of-tile store of B10G11R11 keeps its class
+ * (agx_rt0_pbe_format). Levels of a mipmapped image compress as those of
+ * colour attachments do. Mutable R32G32_* images listing an R64_* view format
+ * are excluded from compression by hk_can_compress(). Use
+ * ASAHI_MESA_DEBUG=nocompress to disable compression globally. */
 
 static bool
 hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
@@ -665,13 +660,11 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
        info->imageType != VK_IMAGE_TYPE_2D || info->extent.depth != 1 ||
        info->extent.width < 16 || info->extent.height < 16 ||
        !info->mipLevels || !info->arrayLayers ||
-       (info->mipLevels != 1 && !(HK_M5_STORAGE_COMPRESSION_DEFAULT & 4096)) ||
        ((info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
         (info->extent.width != info->extent.height ||
          info->arrayLayers % 6)) ||
        (info->arrayLayers > 1 &&
-        (!(HK_M5_STORAGE_COMPRESSION_DEFAULT & HK_M5_STORAGE_LAYERED) ||
-         (info->mipLevels != 1 && !native_layered_mips) ||
+        ((info->mipLevels != 1 && !native_layered_mips) ||
          info->arrayLayers > HK_M5_STORE_MAX_SLICES)) ||
        info->samples != VK_SAMPLE_COUNT_1_BIT ||
        info->tiling != VK_IMAGE_TILING_OPTIMAL ||
@@ -700,30 +693,29 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
          return false;
    }
 
-   unsigned bit;
    switch (info->format) {
-   case VK_FORMAT_R16G16B16A16_SFLOAT: bit = 1; break;
-   case VK_FORMAT_R16G16_SFLOAT: bit = 2; break;
-   case VK_FORMAT_R16_SFLOAT: bit = 4; break;
+   case VK_FORMAT_R16G16B16A16_SFLOAT:
+   case VK_FORMAT_R16G16_SFLOAT:
+   case VK_FORMAT_R16_SFLOAT:
+      break;
    case VK_FORMAT_R32_SFLOAT:
       /* A mutable R32F image may list R32_UINT or R32_SINT views (the R32
        * channel layout of hk_can_compress()), which have image atomics. */
       if (float_image_atomics ||
           (info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))
          return false;
-      bit = 8;
       break;
-   case VK_FORMAT_R32G32_SFLOAT: bit = 16; break;
-   case VK_FORMAT_R32G32B32A32_SFLOAT: bit = 32; break;
-   case VK_FORMAT_R8G8B8A8_UNORM: bit = 64; break;
+   case VK_FORMAT_R32G32_SFLOAT:
+   case VK_FORMAT_R32G32B32A32_SFLOAT:
+   case VK_FORMAT_R8G8B8A8_UNORM:
    case VK_FORMAT_R16G16B16A16_UNORM:
    case VK_FORMAT_R16G16B16A16_SNORM:
    case VK_FORMAT_R16G16B16A16_UINT:
-   case VK_FORMAT_R16G16B16A16_SINT: bit = 128; break;
+   case VK_FORMAT_R16G16B16A16_SINT:
    case VK_FORMAT_R16G16_UNORM:
    case VK_FORMAT_R16G16_SNORM:
    case VK_FORMAT_R16G16_UINT:
-   case VK_FORMAT_R16G16_SINT: bit = 256; break;
+   case VK_FORMAT_R16G16_SINT:
    case VK_FORMAT_R8G8B8A8_SNORM:
    case VK_FORMAT_R8G8B8A8_UINT:
    case VK_FORMAT_R8G8B8A8_SINT:
@@ -735,13 +727,23 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
    case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
    case VK_FORMAT_A2B10G10R10_UINT_PACK32:
-   case VK_FORMAT_A2R10G10B10_UNORM_PACK32: bit = 512; break;
+   case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+   case VK_FORMAT_B8G8R8A8_UNORM:
+   case VK_FORMAT_B8G8R8A8_SRGB:
+      break;
    case VK_FORMAT_R16_UNORM:
    case VK_FORMAT_R16_SNORM:
    case VK_FORMAT_R16_UINT:
-   case VK_FORMAT_R16_SINT: bit = HK_M5_STORAGE_R16; break;
-   case VK_FORMAT_B8G8R8A8_UNORM:
-   case VK_FORMAT_B8G8R8A8_SRGB: bit = 8192; break;
+   case VK_FORMAT_R16_SINT:
+      /* A single-channel 16-bit texel saves little bandwidth compressed, while
+       * every shader store merges into a compressed tile and every read
+       * decodes one. Images of this class are typically small screen-space
+       * targets that a shader writes and a later pass samples many times per
+       * pixel (Cyberpunk 2077's screen-space reflection march point-samples a
+       * 640x400 R16_UNORM image about a hundred times per pixel), and sampling
+       * a compressed image of this class that heavily is slow on this GPU.
+       * R16F keeps compressing. */
+      return false;
    case VK_FORMAT_R8G8_UNORM:
    case VK_FORMAT_R8G8_SNORM:
    case VK_FORMAT_R8G8_UINT:
@@ -758,16 +760,12 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
        * end-of-tile stores, which write whole compressed tiles. */
       if (!(info->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
          return false;
-      bit = 8192;
       break;
    case VK_FORMAT_R32G32_UINT:
    case VK_FORMAT_R32G32_SINT:
    case VK_FORMAT_R32G32B32A32_UINT:
-   case VK_FORMAT_R32G32B32A32_SINT: bit = 16384; break;
+   case VK_FORMAT_R32G32B32A32_SINT:
    case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
-      if (!agx_rg11b10_tile_is_packed_float(dev->chip))
-         return false;
-      bit = 2048;
       break;
    default: return false;
    }
@@ -778,7 +776,7 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    if ((info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) && !format_list &&
        !hk_format_mutable_class_always_compatible(info->format))
       return false;
-   return (HK_M5_STORAGE_COMPRESSION_DEFAULT & bit) != 0;
+   return true;
 }
 
 static bool
@@ -1875,6 +1873,15 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 
       bool compressed =
          hk_map_compression(dev, &plane_info, plane, image->vk.drm_format_mod);
+      /* HAL300 multisample ZLS forbids storing compressed stencil alongside
+       * plain depth (asahi_agx3c_submit_gate.c); if plane 0 stayed plain
+       * (for example because depth usage added INPUT_ATTACHMENT_BIT while
+       * stencilUsage omitted it), keep plane 1 plain as well. */
+      if (plane == 1 && hk_split_depth_stencil(image->vk.format) &&
+          image->vk.samples > VK_SAMPLE_COUNT_1_BIT &&
+          agx_chip_hal300_path(dev->dev.chip) &&
+          !image->planes[0].layout.compressed)
+         compressed = false;
       if (plane == 0 && compressed &&
           dev->g17p_storage_decomp.enabled &&
           pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&

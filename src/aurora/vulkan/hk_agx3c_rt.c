@@ -1373,7 +1373,9 @@ hk_m5_rt_init(struct hk_device *dev)
       u[2] = dev->m5_as_table_va->addr;
    rt->split_scs = agx_chip_is_agx3d(dev->dev.chip);
    rt->table_blocks = HK_M5_RT_BLOCKS;
-   if (!hk_m5_rt_init_table(dev)) {
+   if (!hk_m5_rt_init_table(dev) ||
+       agx_bo_sync_for_device(rt->as_table_uniform, 0, 4096) ||
+       agx_bo_sync_for_device(rt->pool, 0, rt->pool_B)) {
       hk_m5_rt_finish(dev);
       return fail_result;
    }

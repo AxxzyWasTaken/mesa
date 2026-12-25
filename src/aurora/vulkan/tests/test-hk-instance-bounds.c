@@ -5,8 +5,8 @@
  * instances, and those that sort leaves by the centers of their bounds, on a
  * Vulkan CPU device. Finite bounds must survive wherever they are: neither the
  * sum of two of them nor their difference has to fit float32. An instance that
- * does not fit stays with infinite bounds, unless the encoder cannot take those:
- * then only that instance may be lost.
+ * does not fit stays with infinite bounds, on the side that does not fit only,
+ * unless the encoder cannot take those: then only that instance may be lost.
  *
  * Every row is checked before the test fails, so its output lists all of the
  * rows that a change breaks.
@@ -437,6 +437,8 @@ static const struct row {
    {"smallest normal box", {TINY, TINY, TINY}, {3 * TINY, 3 * TINY, 3 * TINY}, {IDENTITY}},
    {"smallest normal point", {TINY, TINY, TINY}, {TINY, TINY, TINY}, {IDENTITY}},
    {"empty bottom level", {NAN, NAN, NAN}, {NAN, NAN, NAN}, {MOVE(7)}, .nan = true},
+   {"inside out bottom level", {INFINITY, INFINITY, INFINITY}, {-INFINITY, -INFINITY, -INFINITY},
+    {{{1, 1, 1, 7}, {-1, 1, 1, 0}, {-1, -1, 1, 0}}}, .nan = true},
    {"infinite box", {FAR, 0, 0}, {INFINITY, 1, 1}, {MOVE(7)}, .nan = true, .infinite = true},
    /* No ray reaches these, whose near face is out of range as well. */
    {"scaled past FLT_MAX", {FAR / 2, 0, 0}, {0.75f * FAR, 1, 1}, {STRETCH(4, 3e38f)},
@@ -449,6 +451,21 @@ static const struct row {
    {"scaled past both ends", {-FAR / 2, 0, 0}, {FAR / 2, 1, 1}, {STRETCH(8, 0)}, .infinite = true},
    {"turned past both ends", {-3e38f, -3e38f, -3e38f}, {3e38f, 3e38f, 3e38f},
     {TURN(0.70710678f, 0.70710678f)}, .infinite = true},
+   /* Rays hit these from their side that is in range on. The center and the size
+    * both overflow in some, and only the center in others. */
+   {"scaled past one end", {0, 0, 0}, {FAR / 2, 1, 1}, {STRETCH(8, 0)}, .infinite = true},
+   {"mirrored past one end", {0, 0, 0}, {FAR / 2, 1, 1}, {STRETCH(-8, 0)}, .infinite = true},
+   {"scaled past one end, moved", {0, 0, 0}, {FAR / 2, 1, 1}, {STRETCH(8, -5)}, .infinite = true},
+   {"turned past one end", {0, 0, 0}, {FAR, FAR, 1}, {TURN(2, 2)}, .infinite = true},
+   {"far, scaled past one end", {FAR / 2, 0, 0}, {FLT_MAX, 1, 1}, {STRETCH(2, 0)},
+    .infinite = true},
+   {"far, mirrored past one end", {FAR / 2, 0, 0}, {FLT_MAX, 1, 1}, {STRETCH(-2, 0)},
+    .infinite = true},
+   {"far, scaled past one end, moved back", {FAR, 0, 0}, {FLT_MAX, 1, 1}, {STRETCH(2, -FAR)},
+    .infinite = true},
+   /* This is in range on every axis. Only the terms of its x are not. */
+   {"far, turned back", {FAR, FAR, 0}, {FAR_1, FAR_1, 1},
+    {{{2, -2, 0, 0}, {0, 0, 1, 0}, {0x1p-100f, 0, 0, 0}}}},
    /* These transforms are invalid, but must not cost the other instances. */
    {"infinitely large", {0, 0, 0}, {1, 1, 1}, {SCALE(INFINITY)}, .nan = true, .infinite = true},
    {"nowhere", {0, 0, 0}, {1, 1, 1}, {MOVE(NAN)}, .nan = true, .infinite = true},
@@ -657,11 +674,14 @@ test_scaled_neighbor(struct context *ctx, enum pipe pipe, uint32_t build_flags,
 }
 
 /* The Gen1 and M5 leaves bound a turned instance by the children of the root
- * node, whose boxes end at grid lines. The line above FLT_MAX is infinite. */
+ * node, whose boxes end at grid lines. The line above FLT_MAX is infinite. If the
+ * instance is scaled up too, its upper sides in x and y are out of range, but its
+ * lower ones are not. */
 static void
-test_turned_children(struct context *ctx, enum pipe pipe)
+test_turned_children(struct context *ctx, enum pipe pipe, float scale)
 {
-   const char *name = shaders[pipe].name;
+   char name[64];
+   snprintf(name, sizeof(name), "%s, scaled by %g", shaders[pipe].name, scale);
    ctx->used = 0;
    uint64_t blas_gpu, instances_gpu, ir_gpu, header_gpu, ids_gpu;
    uint8_t *blas = alloc_arena(ctx, BLAS_BYTES, BLAS_BYTES, &blas_gpu);
@@ -687,7 +707,7 @@ test_turned_children(struct context *ctx, enum pipe pipe)
    const float bounds[6] = {FAR, 0, 0, FLT_MAX, 0x1p-10f, 6 * 0x1p-10f};
    memcpy(blas + BLAS_BOUNDS, bounds, sizeof(bounds));
 
-   const float turn = 0.70710678f;
+   const float turn = 0.70710678f * scale;
    instances[0] = (VkAccelerationStructureInstanceKHR){
       .transform = {TURN(turn, turn)}, .mask = 0xff,
       .accelerationStructureReference = blas_gpu,
@@ -702,8 +722,9 @@ test_turned_children(struct context *ctx, enum pipe pipe)
          "%s: turned children: the instance is not active", name);
    const float *got = (const float *)&ir[0].base.aabb;
    for (unsigned a = 0; a < 3; ++a) {
-      const double lo = a == 2 ? 0 : 0.7071 * FAR, hi = a == 2 ? bounds[5] : 0.7071 * FLT_MAX;
-      check(isfinite(got[a]) && isfinite(got[a + 3]) && got[a] <= lo * 1.001 &&
+      const double lo = a == 2 ? 0 : 0.7071 * scale * FAR;
+      const double hi = to_float32_range(a == 2 ? bounds[5] : 0.7071 * scale * FLT_MAX);
+      check(isfinite(got[a]) && isfinite(got[a + 3]) == isfinite(hi) && got[a] <= lo * 1.001 &&
             got[a + 3] >= hi, "%s: turned children: axis %u is %a..%a, not %a..%a", name, a,
             got[a], got[a + 3], lo, hi);
    }
@@ -786,10 +807,14 @@ main(void)
                                  FAR, FAR_1, 2);
             test_scaled_neighbor(&ctx, pipe, flags[f], "beside a box scaled past both ends",
                                  -FAR / 2, FAR / 2, 8);
+            test_scaled_neighbor(&ctx, pipe, flags[f], "beside a box scaled past one end",
+                                 0, FAR / 2, 8);
          }
       }
-      if (pipe == GEN1_LEAF_MORTON || pipe == GEN1_LEAF || pipe == M5_LEAF)
-         test_turned_children(&ctx, pipe);
+      if (pipe == GEN1_LEAF_MORTON || pipe == GEN1_LEAF || pipe == M5_LEAF) {
+         test_turned_children(&ctx, pipe, 1);
+         test_turned_children(&ctx, pipe, 2);
+      }
       if (is_fused(pipe) || pipe >= LEAF_PIPE_COUNT) {
          test_sort(&ctx, pipe, "near", 0, 1);
          test_sort(&ctx, pipe, "far", FAR, 0x1p120f);

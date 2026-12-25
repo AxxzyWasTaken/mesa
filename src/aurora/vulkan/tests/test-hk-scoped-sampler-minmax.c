@@ -371,6 +371,8 @@ fixture_init(struct scoped_fixture *f, enum agx_chip chip)
    agx_scratch_init(&f->dev.dev, &f->dev.scratch.cs);
    simple_mtx_init(&f->dev.lazy_twin_patch_lock, mtx_plain);
    u_rwlock_init(&f->dev.host_alias.patch_lock);
+   u_rwlock_init(&f->dev.descriptor_buffers.lock);
+   list_inithead(&f->dev.descriptor_buffers.list);
    CHECK(hk_init_internal_shaders(&f->dev.prolog_epilog) == VK_SUCCESS);
    hk_cmd_pending_init(&f->dev);
    hk_fs2cs_cache_init(&f->dev);
@@ -411,6 +413,7 @@ fixture_init(struct scoped_fixture *f, enum agx_chip chip)
    util_dynarray_init(&f->cmd.sparse_sites, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_sites, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_bos, NULL);
+   util_dynarray_init(&f->cmd.lazy_twin_border_uab_sets, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_minmax_uab_sets, NULL);
    util_dynarray_init(&f->cmd.meta_push_saves, NULL);
 
@@ -468,6 +471,7 @@ fixture_finish(struct scoped_fixture *f)
    util_dynarray_fini(&f->cmd.lazy_twin_sites);
    util_dynarray_fini(&f->cmd.lazy_twin_refs);
    util_dynarray_fini(&f->cmd.lazy_twin_bos);
+   util_dynarray_fini(&f->cmd.lazy_twin_border_uab_sets);
    util_dynarray_fini(&f->cmd.lazy_twin_minmax_uab_sets);
    util_dynarray_fini(&f->cmd.meta_push_saves);
    for (unsigned s = 0; s < HK_MAX_SETS; ++s) {
@@ -1118,14 +1122,15 @@ test_chip_scoped_minmax(enum agx_chip chip)
       if (cs_set1->border_source != NULL) {
          p_atomic_set(&f->pdev.border_emulation, 1);
          struct hk_api_shader *cs_border_only =
-            hk_resolve_emulation_twin_ex(&f->dev, cs_set1, false, false);
+            hk_resolve_emulation_twin_ex(&f->dev, cs_set1, false, true, false);
          CHECK(cs_border_only && cs_border_only != cs_set1);
          CHECK(cs_border_only->border_emulating &&
                !cs_border_only->minmax_emulating);
          CHECK(cs_border_only->minmax_source != NULL &&
                cs_border_only->minmax_set_mask == BITFIELD_BIT(1));
          struct hk_api_shader *cs_border_mm =
-            hk_resolve_emulation_twin_ex(&f->dev, cs_border_only, false, true);
+            hk_resolve_emulation_twin_ex(&f->dev, cs_border_only, false, true,
+                                         true);
          CHECK(cs_border_mm && cs_border_mm != cs_border_only);
          CHECK(cs_border_mm->border_emulating &&
                cs_border_mm->minmax_emulating);
@@ -1170,10 +1175,35 @@ test_chip_scoped_minmax(enum agx_chip chip)
       CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
       CHECK(p_atomic_read(&f->cmd.lazy_twin_minmax_checked_gen) != checked1);
 
-      /* Flip border_emulation -> Submit #3 upgrades all 3 sites for border,
-       * keeping Site A on border+minmax (not downgrading!) while Site B stays
-       * unpatched for minmax. */
-      p_atomic_set(&f->pdev.border_emulation, 1);
+      /* Create a custom-border sampler and write it to both UAB sets ->
+       * Submit #3 upgrades Sites A & B for border, keeping Site A on
+       * border+minmax (not downgrading!) while Site B stays unpatched for
+       * minmax and ordinary Site C stays untouched. */
+      const VkSamplerCustomBorderColorCreateInfoEXT custom_border = {
+         .sType =
+            VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
+         .customBorderColor = {.float32 = {0.25f, 0.5f, 0.75f, 1.0f}},
+      };
+      const VkSamplerCreateInfo border_ci = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .pNext = &custom_border,
+         .magFilter = VK_FILTER_LINEAR,
+         .minFilter = VK_FILTER_LINEAR,
+         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+         .borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+      };
+      VkSampler border_samp = VK_NULL_HANDLE;
+      CHECK(hk_CreateSampler(vk_dev, &border_ci, NULL, &border_samp) ==
+            VK_SUCCESS);
+      write_sampler_to_set(&f->dev, uab_sets[0],
+                           VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                           border_samp);
+      write_sampler_to_set(&f->dev, uab_sets[1],
+                           VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                           border_samp);
       CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
             VK_SUCCESS);
       CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 2);
@@ -1183,6 +1213,8 @@ test_chip_scoped_minmax(enum agx_chip chip)
       const uint64_t va_a2 = decode_agx3_cdm_program_va(sites[0].record);
       const uint64_t va_b2 = decode_agx3_cdm_program_va(sites[1].record);
       CHECK(va_a2 != va_a1 && va_b2 != va_b0);
+      CHECK(decode_agx3_cdm_program_va(sites[2].record) == va_c0);
+      hk_DestroySampler(vk_dev, border_samp, NULL);
 
       /* Finally update uab_sets[1] with MIN/MAX sampler -> Submit #4 patches
        * Site B for border+minmax and sets lazy_twin_patched_minmax == 1! */

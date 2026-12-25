@@ -395,6 +395,122 @@ check_reads_dst_helpers(void)
    CHECK(hk_blend_attachment_reads_dst(&cb, 0xf, true, true, false));
 }
 
+static void
+check_stencil_face_may_write(void)
+{
+   struct vk_stencil_test_face_state face = {
+      .op = {
+         .fail = VK_STENCIL_OP_KEEP,
+         .pass = VK_STENCIL_OP_KEEP,
+         .depth_fail = VK_STENCIL_OP_KEEP,
+         .compare = VK_COMPARE_OP_ALWAYS,
+      },
+      .compare_mask = 0xff,
+      .write_mask = 0xff,
+      .reference = 0x5a,
+   };
+
+   /* Zero write_mask prevents any stencil modification. */
+   face.op.pass = VK_STENCIL_OP_REPLACE;
+   face.write_mask = 0x0;
+   CHECK(!hk_stencil_face_may_write(&face, true, true));
+   face.write_mask = 0xff;
+   CHECK(hk_stencil_face_may_write(&face, true, true));
+
+   /* COMPARE_OP_ALWAYS never reaches op.fail. */
+   face.op.fail = VK_STENCIL_OP_REPLACE;
+   face.op.pass = VK_STENCIL_OP_KEEP;
+   face.op.depth_fail = VK_STENCIL_OP_KEEP;
+   face.op.compare = VK_COMPARE_OP_ALWAYS;
+   CHECK(!hk_stencil_face_may_write(&face, true, true));
+   face.op.compare = VK_COMPARE_OP_EQUAL;
+   CHECK(hk_stencil_face_may_write(&face, true, true));
+
+   /* COMPARE_OP_NEVER never reaches op.pass or op.depth_fail. */
+   face.op.fail = VK_STENCIL_OP_KEEP;
+   face.op.pass = VK_STENCIL_OP_REPLACE;
+   face.op.depth_fail = VK_STENCIL_OP_INVERT;
+   face.op.compare = VK_COMPARE_OP_NEVER;
+   CHECK(!hk_stencil_face_may_write(&face, true, true));
+   face.op.fail = VK_STENCIL_OP_ZERO;
+   CHECK(hk_stencil_face_may_write(&face, true, true));
+
+   /* Depth reachability filters op.depth_fail and op.pass. */
+   face.op.compare = VK_COMPARE_OP_ALWAYS;
+   face.op.fail = VK_STENCIL_OP_KEEP;
+   face.op.pass = VK_STENCIL_OP_KEEP;
+   face.op.depth_fail = VK_STENCIL_OP_REPLACE;
+   CHECK(!hk_stencil_face_may_write(&face, false, true));
+   CHECK(hk_stencil_face_may_write(&face, true, true));
+
+   face.op.depth_fail = VK_STENCIL_OP_KEEP;
+   face.op.pass = VK_STENCIL_OP_REPLACE;
+   CHECK(!hk_stencil_face_may_write(&face, true, false));
+   CHECK(hk_stencil_face_may_write(&face, true, true));
+
+   /* compare_mask == 0 collapses comparison to 0 cmp 0. */
+   face.compare_mask = 0;
+   face.op.compare = VK_COMPARE_OP_EQUAL;
+   face.op.fail = VK_STENCIL_OP_REPLACE;
+   face.op.pass = VK_STENCIL_OP_KEEP;
+   face.op.depth_fail = VK_STENCIL_OP_KEEP;
+   CHECK(!hk_stencil_face_may_write(&face, true, true));
+   face.op.pass = VK_STENCIL_OP_REPLACE;
+   CHECK(hk_stencil_face_may_write(&face, true, true));
+
+   face.op.compare = VK_COMPARE_OP_NOT_EQUAL;
+   face.op.fail = VK_STENCIL_OP_KEEP;
+   face.op.pass = VK_STENCIL_OP_REPLACE;
+   face.op.depth_fail = VK_STENCIL_OP_REPLACE;
+   CHECK(!hk_stencil_face_may_write(&face, true, true));
+   face.op.fail = VK_STENCIL_OP_REPLACE;
+   CHECK(hk_stencil_face_may_write(&face, true, true));
+
+   /* Mathematical no-op writes under COMPARE_OP_EQUAL when (wm & ~cm) == 0. */
+   face.compare_mask = 0xff;
+   face.write_mask = 0xff;
+   face.reference = 0x5a;
+   face.op.compare = VK_COMPARE_OP_EQUAL;
+   face.op.fail = VK_STENCIL_OP_KEEP;
+   face.op.pass = VK_STENCIL_OP_REPLACE;
+   face.op.depth_fail = VK_STENCIL_OP_REPLACE;
+   CHECK(!hk_stencil_face_may_write(&face, true, true));
+   /* Uncompared write bit must still report a write. */
+   face.compare_mask = 0x0f;
+   CHECK(hk_stencil_face_may_write(&face, true, true));
+   face.write_mask = 0x0f;
+   CHECK(!hk_stencil_face_may_write(&face, true, true));
+   /* ZERO writes even with a dynamic reference of 0: the fragment shader may
+    * have exported the value that compared equal. */
+   face.op.pass = VK_STENCIL_OP_ZERO;
+   face.op.depth_fail = VK_STENCIL_OP_KEEP;
+   CHECK(hk_stencil_face_may_write(&face, true, true));
+   face.reference = 0x0;
+   CHECK(hk_stencil_face_may_write(&face, true, true));
+   face.op.pass = VK_STENCIL_OP_KEEP;
+   face.op.depth_fail = VK_STENCIL_OP_ZERO;
+   CHECK(hk_stencil_face_may_write(&face, true, true));
+   face.op.depth_fail = VK_STENCIL_OP_KEEP;
+   /* Non-idempotent ops still write even under EQUAL. */
+   face.op.pass = VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+   CHECK(hk_stencil_face_may_write(&face, true, true));
+
+   /* Symmetric no-op on op.fail under COMPARE_OP_NOT_EQUAL. */
+   face.compare_mask = 0xff;
+   face.write_mask = 0xff;
+   face.reference = 0x0;
+   face.op.compare = VK_COMPARE_OP_NOT_EQUAL;
+   face.op.pass = VK_STENCIL_OP_KEEP;
+   face.op.depth_fail = VK_STENCIL_OP_KEEP;
+   face.op.fail = VK_STENCIL_OP_REPLACE;
+   CHECK(!hk_stencil_face_may_write(&face, true, true));
+   face.op.fail = VK_STENCIL_OP_ZERO;
+   CHECK(hk_stencil_face_may_write(&face, true, true));
+   face.op.fail = VK_STENCIL_OP_REPLACE;
+   face.compare_mask = 0x7f;
+   CHECK(hk_stencil_face_may_write(&face, true, true));
+}
+
 int
 main(void)
 {
@@ -404,5 +520,6 @@ main(void)
    check_static_dynamic_consistency();
    check_static_tests_variant_switch();
    check_reads_dst_helpers();
+   check_stencil_face_may_write();
    return 0;
 }

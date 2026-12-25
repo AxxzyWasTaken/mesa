@@ -1489,6 +1489,23 @@ TEST(M5ComputeRegisterRetry, StraightLineSpillsMayBuyRTOccupancy)
    bad.nr_gprs = 176;
    EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&wide, &bad));
 
+   /* A large kernel may wait in its loops a few times more, */
+   wide.stats.loop_cf_drains = 6;
+   agx_shader_info waits = narrow;
+   waits.stats.loop_cf_drains = 6 + 13200 / 4096;
+   EXPECT_TRUE(agx_rt_straight_spill_worthwhile(&wide, &waits));
+   waits.stats.loop_cf_drains++;
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&wide, &waits));
+
+   /* and a short one not at all. */
+   agx_shader_info short_wide = wide, short_narrow = narrow;
+   short_wide.stats.native = short_narrow.stats.native = 4095;
+   short_narrow.stats.loop_cf_drains = 6;
+   EXPECT_TRUE(agx_rt_straight_spill_worthwhile(&short_wide, &short_narrow));
+   short_narrow.stats.loop_cf_drains = 7;
+   EXPECT_FALSE(agx_rt_straight_spill_worthwhile(&short_wide, &short_narrow));
+   wide.stats.loop_cf_drains = 0;
+
    /* A kernel that fits the default budget may spill for 30 % more threads. */
    for (unsigned gprs : {152u, 160u}) {
       agx_shader_info fits = wide;
@@ -1509,6 +1526,181 @@ TEST(M5ComputeRegisterRetry, StraightLineSpillsMayBuyRTOccupancy)
    agx_shader_info loops = wide;
    loops.loop_ra_spill_ops = AGX_M5_RT_STRAIGHT_SPILL_LOOP_OPS;
    EXPECT_FALSE(agx_rt_straight_spill_needed(&loops));
+}
+
+TEST(M5ComputeRegisterRetry, StraightLineSpillMultiTierLadder)
+{
+   agx_shader_info base = {};
+   base.nr_gprs = 184; /* 576 threads */
+   base.ra_spill_ops = 4;
+   base.ra_spill_bytes = 8;
+   base.device_loads = 800;
+   base.stats.instrs = 5000;
+   base.stats.native = 5200;
+   base.stats.texture_operations = 32;
+
+   /* From 576 threads (184h): 128 (832t, +44%), 136 (768t, +33%), and
+    * 144 (704t, +22%) all clear the +20% bar; 160 (640t, +11%) does not. */
+   EXPECT_TRUE(agx_rt_straight_spill_needed_for_budget(&base, 128));
+   EXPECT_TRUE(agx_rt_straight_spill_needed_for_budget(&base, 136));
+   EXPECT_TRUE(agx_rt_straight_spill_needed_for_budget(&base, 144));
+   EXPECT_FALSE(agx_rt_straight_spill_needed_for_budget(&base, 160));
+
+   for (unsigned tier : {128u, 136u, 144u}) {
+      agx_shader_info cand = base;
+      cand.nr_gprs = tier;
+      cand.ra_spill_ops = 48;
+      cand.ra_spill_bytes = 96;
+      cand.loop_ra_spill_ops = 4;
+      cand.stats.native = 5400;
+      EXPECT_TRUE(
+         agx_rt_straight_spill_worthwhile_for_budget(&base, &cand, tier));
+   }
+
+   /* Even if budget=128 was requested, a trial that only lands at 160h (640t)
+    * from 184h (576t) must be rejected because achieved gain is < 20%. */
+   agx_shader_info weak_trial = base;
+   weak_trial.nr_gprs = 160;
+   weak_trial.ra_spill_ops = 20;
+   weak_trial.ra_spill_bytes = 32;
+   EXPECT_FALSE(
+      agx_rt_straight_spill_worthwhile_for_budget(&base, &weak_trial, 128));
+   EXPECT_FALSE(
+      agx_rt_straight_spill_worthwhile_for_budget(&base, &weak_trial, 160));
+
+   /* From 512 threads (208h): 160h (640t, +25%) clears the +20% bar too. */
+   agx_shader_info base208 = base;
+   base208.nr_gprs = 208;
+   EXPECT_TRUE(agx_rt_straight_spill_needed_for_budget(&base208, 160));
+   EXPECT_TRUE(
+      agx_rt_straight_spill_worthwhile_for_budget(&base208, &weak_trial, 160));
+
+   /* From 640 threads (160h): 128 (832t, +30%) and 136 (768t, +20%) pass;
+    * 144 (704t, +10%) does not. */
+   agx_shader_info base160 = base;
+   base160.nr_gprs = 160;
+   EXPECT_TRUE(agx_rt_straight_spill_needed_for_budget(&base160, 128));
+   EXPECT_TRUE(agx_rt_straight_spill_needed_for_budget(&base160, 136));
+   EXPECT_FALSE(agx_rt_straight_spill_needed_for_budget(&base160, 144));
+
+   agx_shader_info cand136 = base160;
+   cand136.nr_gprs = 136;
+   cand136.ra_spill_ops = 40;
+   cand136.ra_spill_bytes = 64;
+   EXPECT_TRUE(
+      agx_rt_straight_spill_worthwhile_for_budget(&base160, &cand136, 136));
+
+   /* From 704 threads (144h): even 128 (832t, +18%) is rejected. */
+   agx_shader_info base144 = base;
+   base144.nr_gprs = 144;
+   EXPECT_FALSE(agx_rt_straight_spill_needed_for_budget(&base144, 128));
+   EXPECT_FALSE(agx_rt_straight_spill_needed_for_budget(&base144, 136));
+}
+
+/* End-to-end compile check: a high-pressure RT compute kernel with straight-line
+ * live values across a traversal loop compiles cleanly on G17C (reclaiming
+ * high occupancy through the straight-spill ladder), G18G, and G16G. */
+TEST(M5ComputeRegisterRetry, StraightLineSpillCompileSafetyAcrossTargets)
+{
+   glsl_type_singleton_init_or_ref();
+
+   const struct {
+      enum agx_chip chip;
+      unsigned max_regs;
+      bool gen1_rt;
+   } targets[] = {
+      {AGX_CHIP_G17C, AGX3C_NUM_REGS, false},
+      {AGX_CHIP_G18G, AGX3D_NUM_REGS, false},
+      {AGX_CHIP_G16G, AGX3B_NUM_REGS, true},
+   };
+
+   for (const auto &t : targets) {
+      SCOPED_TRACE(t.chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "rt_straight_spill_e2e");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = nir_iadd_imm(&b, nir_u2u64(&b, nir_ishl_imm(&b, gid, 8)),
+                                   0x200000000ull);
+      nir_def *trip = nir_load_global(&b, 1, 32, base, .align_mul = 4);
+
+      /* Many straight-line values live across a ray-traversal block, plus
+       * reorderable buffer loads that LCA sinking can pull closer to use. */
+      nir_def *live[84];
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i) {
+         nir_def *v = nir_load_global(&b, 1, 32,
+                                      nir_iadd_imm(&b, base, 4 + i * 4),
+                                      .access = (enum gl_access_qualifier)(
+                                         ACCESS_NON_WRITEABLE |
+                                         ACCESS_CAN_REORDER),
+                                      .align_mul = 4);
+         live[i] = nir_iadd_imm(&b, nir_imul_imm(&b, v, 3 + (i & 7)), i);
+      }
+
+      nir_variable *acc_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+      nir_store_var(&b, acc_var, nir_imm_int(&b, 0), 1);
+      nir_variable *it_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "it");
+      nir_store_var(&b, it_var, nir_imm_int(&b, 0), 1);
+
+      nir_push_loop(&b);
+      {
+         nir_def *it = nir_load_var(&b, it_var);
+         nir_push_if(&b, nir_uge(&b, it, trip));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         if (t.gen1_rt) {
+            nir_intersect_ray_gen1_agx(&b, nir_imm_int64(&b, 1),
+                                       nir_load_preamble(&b, 1, 64, .base = 12),
+                                       nir_iadd_imm(&b, gid, 0x210000),
+                                       nir_imm_int(&b, 0), .base = 123);
+         } else {
+            nir_intersect_ray_agx(&b, nir_imm_int64(&b, 0x100),
+                                  nir_imm_int64(&b, 0x200),
+                                  nir_imm_int(&b, AGX3_RT_M5_QUERY_HEADER_INSTANCE),
+                                  nir_imm_int(&b, 0), gid);
+         }
+         nir_store_var(&b, acc_var,
+                       nir_iadd(&b, nir_load_var(&b, acc_var), it), 1);
+         nir_store_var(&b, it_var, nir_iadd_imm(&b, it, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+
+      nir_def *sum = nir_load_var(&b, acc_var);
+      for (int i = (int)ARRAY_SIZE(live) - 1; i >= 0; --i)
+         sum = nir_ixor(&b, nir_iadd(&b, sum, live[i]),
+                        nir_ishl_imm(&b, live[i], 1));
+      nir_store_global(&b, sum, base, .write_mask = 1, .align_mul = 4);
+
+      agx_preprocess_nir(b.shader);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, t.chip);
+      key.has_scratch = true;
+      key.optional_spills = true;
+      key.max_scratch_B = 4096;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_TRUE(part.info.uses_ray_traversal);
+      EXPECT_LE(part.info.nr_gprs, t.max_regs);
+      if (t.chip == AGX_CHIP_G17C) {
+         EXPECT_LE(part.info.nr_gprs, 160u);
+      }
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
 }
 
 TEST(M5ComputeRegisterRetry, StepUpFallsBackTo768Threads)

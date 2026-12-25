@@ -215,6 +215,10 @@ struct hk_descriptor_set {
    bool gfx_img_view_unsafe;
    /* True if the pool or layout permits update-after-bind / update-while-pending. */
    bool update_after_bind;
+   /* True when backed by a CPU write-back (AGX_BO_WRITEBACK) descriptor pool
+    * BO and cache maintenance ops are available, so descriptor writes evict
+    * written lines out of CPU L2 (dc civac) before GPU consumption. */
+   bool cpu_cached;
    /* Atomic monotonic flag: true if any fd/dma-buf imported resource has been
     * written or copied into this set. */
    bool has_alias_fd;
@@ -222,6 +226,9 @@ struct hk_descriptor_set {
     * emulation (sampler->minmax_flags != 0) has been written, initialized, or
     * copied into this set. */
    bool has_minmax_sampler;
+   /* Atomic monotonic HK_BORDER_SAMPLER_* bitmask of emulated border samplers
+    * written, initialized, or copied into this set. */
+   uint8_t border_sampler_flags;
 
    /* Optional CPU provenance, for ordinary single-element storage bindings. */
    struct hk_storage_backing *storage_backings;
@@ -274,6 +281,7 @@ struct hk_push_descriptor_set {
    bool gfx_img_view_unsafe;
    bool has_alias_fd;
    bool has_minmax_sampler;
+   uint8_t border_sampler_flags;
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];
 };
 
@@ -299,4 +307,4 @@ bool hk_push_descriptor_set_update_template(
 void hk_get_descriptor(struct hk_device *dev,
                        const VkDescriptorGetInfoEXT *pDescriptorInfo,
                        size_t dataSize, void *pDescriptor,
-                       bool track_desc_buffer_minmax);
+                       bool track_desc_buffer_samplers);

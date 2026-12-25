@@ -293,65 +293,56 @@ agx_compile_bg_eot_nir(const struct agx_device *dev, nir_shader *shader,
    return true;
 }
 
-static struct agx_bg_eot_shader *
-agx_alloc_bg_eot_shader(struct agx_bg_eot_cache *cache,
-                        enum agx_bg_eot_error *error)
+struct agx_bg_eot_compiled {
+   struct agx_shader_part bin;
+   uint8_t inline_text[AGX3_M5_MRT_EOT_MAX_LENGTH * 2];
+   bool bin_owned;
+   bool agx3_direct_upload;
+};
+
+static inline void
+agx_bg_eot_compiled_fini(struct agx_bg_eot_compiled *compiled)
 {
-   struct agx_bg_eot_shader *res = rzalloc(cache->ht, struct agx_bg_eot_shader);
-   if (!res)
-      *error = AGX_BG_EOT_HOST_OOM;
-   return res;
+   if (compiled->bin_owned) {
+      free(compiled->bin.binary);
+      compiled->bin.binary = NULL;
+      compiled->bin_owned = false;
+   }
 }
 
 static struct agx_bg_eot_shader *
-agx_upload_bg_eot_part(struct agx_bg_eot_cache *cache,
-                       struct agx_shader_part *bin, bool check_rt0_eot,
-                       enum agx_bg_eot_error *error)
+agx_upload_bg_eot_compiled(struct agx_bg_eot_cache *cache,
+                           const struct agx_bg_eot_compiled *compiled,
+                           enum agx_bg_eot_error *error)
 {
-   if (check_rt0_eot && agx_chip_native_agx3(cache->dev->chip) &&
-       !agx_g17p_rt0_eot_text_supported(bin)) {
-      free(bin->binary);
+   simple_mtx_assert_locked(&cache->lock);
+
+   /* Allocate unparented and steal onto cache->ht only under ht_lock writer
+    * lock so ralloc child-list links never race with hash-table mutations. */
+   struct agx_bg_eot_shader *res = rzalloc(NULL, struct agx_bg_eot_shader);
+   if (!res) {
+      *error = AGX_BG_EOT_HOST_OOM;
       return NULL;
    }
 
-   struct agx_bg_eot_shader *res = agx_alloc_bg_eot_shader(cache, error);
-   if (!res) {
-      free(bin->binary);
-      return NULL;
-   }
-   res->info = bin->info;
-   if (agx_chip_agx3_path(cache->dev->chip)) {
-      if (!agx_g17p_upload_bg_eot(cache, bin, res, error)) {
-         free(bin->binary);
+   res->info = compiled->bin.info;
+   if (compiled->agx3_direct_upload || agx_chip_agx3_path(cache->dev->chip)) {
+      if (!agx_g17p_upload_bg_eot(cache, &compiled->bin, res, error)) {
          ralloc_free(res);
          return NULL;
       }
    } else {
       res->ptr = agx_pool_upload_aligned_with_bo(
-         &cache->pool, bin->binary, bin->info.binary_size, 128, &res->bo);
-   }
-   free(bin->binary);
-
-   /* Do not cache a failed upload. */
-   if (!res->ptr) {
-      *error = AGX_BG_EOT_DEVICE_OOM;
-      ralloc_free(res);
-      return NULL;
+         &cache->pool, compiled->bin.binary, compiled->bin.info.binary_size,
+         128, &res->bo);
+      if (!res->ptr) {
+         *error = AGX_BG_EOT_DEVICE_OOM;
+         ralloc_free(res);
+         return NULL;
+      }
    }
 
    return res;
-}
-
-static struct agx_bg_eot_shader *
-agx_compile_bg_eot_shader(struct agx_bg_eot_cache *cache, nir_shader *shader,
-                          struct agx_shader_key *key,
-                          struct agx_tilebuffer_layout *tib,
-                          enum agx_bg_eot_error *error)
-{
-   struct agx_shader_part bin = {0};
-   if (!agx_compile_bg_eot_nir(cache->dev, shader, key, tib, &bin))
-      return NULL;
-   return agx_upload_bg_eot_part(cache, &bin, tib == NULL, error);
 }
 
 static nir_def *
@@ -595,13 +586,13 @@ agx_compile_background_shader(const struct agx_device *dev,
    return agx_compile_bg_eot_nir(dev, b.shader, &compiler_key, &key->tib, out);
 }
 
-static struct agx_bg_eot_shader *
-agx_build_background_shader(struct agx_bg_eot_cache *cache,
+static bool
+agx_compile_background_part(const struct agx_device *dev,
                             struct agx_bg_eot_key *key,
-                            enum agx_bg_eot_error *error)
+                            struct agx_bg_eot_compiled *out)
 {
-   const bool g18g = agx_chip_is_agx3d(cache->dev->chip);
-   if (agx_chip_hal300_path(cache->dev->chip) && !key->tib.sample_size_B &&
+   const bool g18g = agx_chip_is_agx3d(dev->chip);
+   if (agx_chip_hal300_path(dev->chip) && !key->tib.sample_size_B &&
        key->tib.nr_samples <= 1 && !key->tib.layered &&
        !key->reserved_preamble && !agx_tilebuffer_spills(&key->tib)) {
       bool empty = true;
@@ -614,53 +605,49 @@ agx_build_background_shader(struct agx_bg_eot_cache *cache,
           * agx3_build_container_stop_program_agx3d().
           * BG and EOT loaders use the same empty executable; their release
           * policy remains in the native stage-specific Ioto program. */
-         uint8_t text[4];
          if (g18g) {
-            text[0] = 0x08;
-            text[1] = 0x04;
-            text[2] = 0x08;
-            text[3] = 0x00;
+            out->inline_text[0] = 0x08;
+            out->inline_text[1] = 0x04;
+            out->inline_text[2] = 0x08;
+            out->inline_text[3] = 0x00;
          } else {
-            text[0] = 0x0e;
-            text[1] = 0x00;
-            text[2] = 0x00;
-            text[3] = 0x00;
+            out->inline_text[0] = 0x0e;
+            out->inline_text[1] = 0x00;
+            out->inline_text[2] = 0x00;
+            out->inline_text[3] = 0x00;
          }
-         const struct agx_shader_part bin = {
-            .binary = text,
+         out->bin = (struct agx_shader_part){
+            .binary = out->inline_text,
             .info = {
                .stage = MESA_SHADER_COMPUTE,
-               .binary_size = sizeof(text),
-               .main_size = sizeof(text),
+               .binary_size = 4,
+               .main_size = 4,
                .nr_gprs = 2,
                .agx3_staging_known = true,
                .agx3_staging_halfs = 0,
             },
          };
-         struct agx_bg_eot_shader *res =
-            agx_alloc_bg_eot_shader(cache, error);
-         if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res, error)) {
-            ralloc_free(res);
-            return NULL;
-         }
-         res->info = bin.info;
-         return res;
+         out->bin_owned = false;
+         out->agx3_direct_upload = true;
+         return true;
       }
    }
 
-   struct agx_shader_part bin = {0};
-   if (!agx_compile_background_shader(cache->dev, key, &bin))
-      return NULL;
-   return agx_upload_bg_eot_part(cache, &bin, false, error);
+   out->bin = (struct agx_shader_part){0};
+   if (!agx_compile_background_shader(dev, key, &out->bin))
+      return false;
+   out->bin_owned = true;
+   out->agx3_direct_upload = false;
+   return true;
 }
 
-static struct agx_bg_eot_shader *
-agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
+static bool
+agx_compile_end_of_tile_part(const struct agx_device *dev,
                              struct agx_bg_eot_key *key,
-                             enum agx_bg_eot_error *error)
+                             struct agx_bg_eot_compiled *out)
 {
-   const bool g18g = agx_chip_is_agx3d(cache->dev->chip);
-   const unsigned g18_mrt = agx_chip_is_agx3d(cache->dev->chip)
+   const bool g18g = agx_chip_is_agx3d(dev->chip);
+   const unsigned g18_mrt = agx_chip_is_agx3d(dev->chip)
                               ? agx_g18g_word_mrt_mask(&key->tib) |
                                    agx_g18g_raw32_mrt_mask(&key->tib) |
                                    agx_g18g_ms_mrt_mask(&key->tib) |
@@ -672,10 +659,23 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
     * 0x1400 bytes) and its resolve descriptor is the plain 1x one (MSAA
     * notes s2.5). Persistent attachments and partial stores instead use the
     * native multisample IMGWBLK dimension, preserving individual samples. */
-   const bool g18_msaa = agx_g18_msaa4_tib(cache->dev, &key->tib);
+   const bool g18_msaa = agx_g18_msaa4_tib(dev, &key->tib);
    const bool g18_resolve =
       g18_msaa && !key->multisample_store;
-   if (g18g && !key->mixed_mrt) {
+   if (key->dual_store_rt0) {
+      if (key->op[0] != AGX_EOT_STORE ||
+          key->tib.nr_samples != 1 || key->tib.layered ||
+          key->tib.spilled[0] ||
+          agx_tilebuffer_offset_B(&key->tib, 0) != 0 ||
+          key->store_and_resolve || key->m5_store_and_resolve ||
+          key->multisample_store || key->resolve_mask)
+         return false;
+      for (unsigned rt = 1; rt < ARRAY_SIZE(key->op); ++rt) {
+         if (key->op[rt] != AGX_BG_EOT_NONE)
+            return false;
+      }
+   }
+   if (g18g && !key->mixed_mrt && !key->dual_store_rt0) {
       /* The compiler substitutes Apple's 78-byte native text for the G17G RT0
        * store, and it has that text for a U8NORM imageblock only, so the gate
        * is the block store's physical format rather than a list of logical
@@ -694,69 +694,78 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
        */
       if (key->op[0] != AGX_EOT_STORE ||
           (key->tib.nr_samples != 1 && !g18_msaa) ||
-          (key->tib.layered && !agx_chip_is_agx3d(cache->dev->chip)) ||
+          (key->tib.layered && !agx_chip_is_agx3d(dev->chip)) ||
           key->tib.spilled[0] ||
           agx_tilebuffer_offset_B(&key->tib, 0) != 0 ||
-          (!(agx_chip_is_agx3d(cache->dev->chip) &&
+          (!(agx_chip_is_agx3d(dev->chip) &&
              (key->tib.logical_format[0] == PIPE_FORMAT_R11G11B10_FLOAT ||
               key->tib.logical_format[0] == PIPE_FORMAT_R9G9B9E5_FLOAT)) &&
            !agx_g17g_rt0_eot_physical_format_supported(
               agx_tilebuffer_physical_format(&key->tib, 0))))
-         return NULL;
+         return false;
 
       for (unsigned rt = 1; rt < ARRAY_SIZE(key->op); ++rt) {
          if (key->op[rt] != ((g18_mrt & BITFIELD_BIT(rt)) ? AGX_EOT_STORE
                                                        : AGX_BG_EOT_NONE))
-            return NULL;
+            return false;
       }
    }
 
    unsigned m5_stores = 0;
    for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt)
       m5_stores += key->op[rt] == AGX_EOT_STORE;
-   const bool m5_layered_pair = agx_chip_hal300_path(cache->dev->chip) &&
+   const bool m5_layered_pair = agx_chip_hal300_path(dev->chip) &&
       key->tib.layered && key->m5_store_and_resolve;
-   if ((agx_chip_g17_m5(cache->dev->chip) ||
-        (g18g && (key->mixed_mrt || m5_layered_pair))) &&
+   const bool m5_dual_store = agx_chip_hal300_path(dev->chip) &&
+      key->dual_store_rt0;
+   if ((agx_chip_g17_m5(dev->chip) ||
+        (g18g && (key->mixed_mrt || m5_layered_pair || m5_dual_store))) &&
        m5_stores &&
-       (m5_stores > 1 || key->op[0] != AGX_EOT_STORE || m5_layered_pair)) {
+       (m5_stores > 1 || key->op[0] != AGX_EOT_STORE ||
+        m5_layered_pair || m5_dual_store)) {
       if (agx_tilebuffer_spills(&key->tib))
-         return NULL;
+         return false;
       uint8_t selectors[8];
       unsigned active = 0;
       for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
          if (key->op[rt] != AGX_EOT_STORE)
             continue;
          const unsigned selector =
-            agx_mrt_eot_selector(cache->dev->chip, key->tib.logical_format[rt]);
+            agx_mrt_eot_selector(dev->chip, key->tib.logical_format[rt]);
          if (selector != 0x15 && selector != 0x35 && selector != 0x55 &&
              selector != 0x75 && selector != 0x95)
-            return NULL;
+            return false;
          selectors[active++] = selector;
       }
-      uint8_t text[AGX3_M5_MRT_EOT_MAX_LENGTH * 2];
       size_t size;
       if (m5_layered_pair) {
          if (m5_stores != 1 || !key->multisample_store)
-            return NULL;
+            return false;
+         selectors[1] = selectors[0];
+         m5_stores = 2;
+      } else if (m5_dual_store) {
+         if (m5_stores != 1)
+            return false;
          selectors[1] = selectors[0];
          m5_stores = 2;
       }
       const unsigned sample_mask = m5_layered_pair ? 1 :
          key->multisample_store ? (1u << m5_stores) - 1 : 0;
-      if (!agx3_m5_mrt_eot_generate_sample_mask(m5_stores, selectors,
-             sample_mask, key->tib.layered, text, sizeof(text), &size))
-         return NULL;
+      if (!agx3_m5_mrt_eot_generate_sample_mask(
+             m5_stores, selectors, sample_mask, key->tib.layered,
+             out->inline_text, sizeof(out->inline_text), &size))
+         return false;
       if (g18g) {
          struct util_dynarray code;
          util_dynarray_init(&code, NULL);
-         memcpy(util_dynarray_grow_bytes(&code, 1, size), text, size);
+         memcpy(util_dynarray_grow_bytes(&code, 1, size), out->inline_text,
+                size);
          const char *why = NULL;
          unsigned at = 0;
          const bool ok = agx3_transcode_agx3d(&code, 0, &why, &at) &&
-                         code.size <= sizeof(text);
+                         code.size <= sizeof(out->inline_text);
          if (ok) {
-            memcpy(text, code.data, code.size);
+            memcpy(out->inline_text, code.data, code.size);
             size = code.size;
          } else {
             mesa_loge("aurora: G18G MRT EOT not re-encoded: %s at +0x%x",
@@ -764,10 +773,10 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
          }
          util_dynarray_fini(&code);
          if (!ok)
-            return NULL;
+            return false;
       }
-      const struct agx_shader_part bin = {
-         .binary = text,
+      out->bin = (struct agx_shader_part){
+         .binary = out->inline_text,
          .info = {
             .stage = MESA_SHADER_COMPUTE,
             .binary_size = size,
@@ -779,30 +788,27 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
             .agx3_staging_halfs = agx3_m5_mrt_eot_staging_halfs(m5_stores),
          },
       };
-      struct agx_bg_eot_shader *res = agx_alloc_bg_eot_shader(cache, error);
-      if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res, error)) {
-         ralloc_free(res);
-         return NULL;
-      }
-      res->info = bin.info;
-      return res;
+      out->bin_owned = false;
+      out->agx3_direct_upload = true;
+      return true;
    }
 
    const unsigned rgba8_mask = agx_g17p_rgba8_mrt_mask(&key->tib);
    const unsigned active_count = util_bitcount(rgba8_mask);
-   if (agx_chip_native_agx3(cache->dev->chip) && rgba8_mask) {
+   if (agx_chip_native_agx3(dev->chip) && rgba8_mask &&
+       !key->dual_store_rt0) {
       /* EOT partitions are physical offset/sample-stride quotients, not
        * fragment synchronization classes. All these compact offsets stay
        * in partition zero; native PBEs and offset arguments use active order. */
       for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
          if (key->op[rt] != ((rgba8_mask & BITFIELD_BIT(rt))
                               ? AGX_EOT_STORE : AGX_BG_EOT_NONE))
-            return NULL;
+            return false;
       }
       struct agx_g17p_wide_mrt_eot native;
       if (!agx_g17p_wide_mrt_eot_get(active_count, &native))
-         return NULL;
-      struct agx_shader_part bin = {
+         return false;
+      out->bin = (struct agx_shader_part){
          .binary = (void *)native.code,
          .info = {
             .stage = MESA_SHADER_COMPUTE,
@@ -813,13 +819,9 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
             .agx3_staging_halfs = native.staging_halfs,
          },
       };
-      struct agx_bg_eot_shader *res = agx_alloc_bg_eot_shader(cache, error);
-      if (!res || !agx_g17p_upload_bg_eot(cache, &bin, res, error)) {
-         ralloc_free(res);
-         return NULL;
-      }
-      res->info = bin.info;
-      return res;
+      out->bin_owned = false;
+      out->agx3_direct_upload = true;
+      return true;
    }
 
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
@@ -835,8 +837,8 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
     * 2D one -- so it is only selected when the caller asked for it and the
     * target really is multisample.
     */
-   const bool g17p = agx_chip_native_agx3(cache->dev->chip);
-   const bool native_eot = g17p || agx_chip_g17_m5(cache->dev->chip);
+   const bool g17p = agx_chip_native_agx3(dev->chip);
+   const bool native_eot = g17p || agx_chip_g17_m5(dev->chip);
    if (key->store_and_resolve) {
       /* This bounded path has two memory outputs from one physical tile. */
       assert(g17p && key->multisample_store && key->tib.nr_samples > 1 &&
@@ -881,7 +883,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
 
       bool explicit = false;
       nir_def *coords = layer;
-      if (agx_chip_agx3bc_path(cache->dev->chip) || g18g) {
+      if (agx_chip_agx3bc_path(dev->chip) || g18g) {
          /* AGX3's EOT imgwblk has no implicit pixel-coordinate form.  Apple's
           * G17P compiler reads the hardware grid X/Y SRs explicitly.  Array
           * stores append the hardware layer ID; dropping it here made every
@@ -900,21 +902,20 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
       enum pipe_format physical =
          agx_tilebuffer_physical_format(&key->tib, rt);
       if (key->tib.logical_format[rt] == PIPE_FORMAT_R11G11B10_FLOAT &&
-          agx_rg11b10_tile_is_packed_float(cache->dev->chip)) {
-         /* M5 reads the packed word as the packed-float tile format and
-          * converts it to the R11G11B10 PBE (agx_rt0_pbe_format). */
+          agx_rg11b10_tile_is_packed_float(dev->chip)) {
+         /* M5 and G18G read the packed word as the packed-float tile format and
+          * convert it to the R11G11B10 PBE (agx_rt0_pbe_format). */
          physical = (enum pipe_format)AIL_ISA_FORMAT_RG11B10F;
-      } else if (agx_chip_agx3_path(cache->dev->chip) &&
+      } else if (agx_chip_agx3_path(dev->chip) &&
                  (key->tib.logical_format[rt] == PIPE_FORMAT_R11G11B10_FLOAT ||
                   key->tib.logical_format[rt] == PIPE_FORMAT_R9G9B9E5_FLOAT)) {
          /* G17P keeps packed-float tiles as one raw 32-bit word. The matching
           * PBE descriptor also uses R32_UINT to preserve those exact bits.
-          * G17G stores RG11B10Float and RGB9E5Float tiles the same way: one
-          * 32-bit lane (port/fbwit lstcol/lldcol W32 mask1). G18G packs
-          * R11G11B10 explicitly into one raw word as well; texture views
-          * retain the original decoding format. */
+          * G17G stores RGB9E5Float tiles the same way: one 32-bit lane
+          * (port/fbwit lstcol/lldcol W32 mask1). Texture views retain the
+          * original decoding format. */
          physical = PIPE_FORMAT_R32_UINT;
-      } else if ((agx_chip_agx3bc_path(cache->dev->chip) || g18g) &&
+      } else if ((agx_chip_agx3bc_path(dev->chip) || g18g) &&
           util_format_is_srgb(key->tib.logical_format[rt])) {
          /* G17P applies the sRGB transfer in the fragment's own packs
           * (fltnorm/normflt sRGB modes), and G18G lowers it explicitly before
@@ -935,25 +936,25 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
          .image_array = key->tib.layered,
          .explicit_coord = explicit);
 
-      if (key->store_and_resolve) {
-         /* Resolving is non-destructive: first preserve the source samples,
-          * then resolve the same imageblock through a different PBE. The
-          * compiler key supplies each output's native dimension class. */
+      if (key->store_and_resolve || key->dual_store_rt0) {
+         /* Either store-and-resolve (MSAA) or dual-store copy (1x) emits a
+          * second non-destructive store from the same imageblock offset
+          * through PBE1. */
          nir_image_store_block_agx(
             &b, nir_imm_intN_t(&b, 1, 16), nir_imm_int(&b, offset_B), coords,
             .format = physical, .image_dim = GLSL_SAMPLER_DIM_2D,
-            .image_array = false, .explicit_coord = true);
+            .image_array = false, .explicit_coord = explicit);
       }
    }
 
    /* Run 1139: the compacted key of a G18 single-sample mixed-format tile. */
-   const bool g18_native_mixed = agx_chip_is_agx3d(cache->dev->chip) &&
+   const bool g18_native_mixed = agx_chip_is_agx3d(dev->chip) &&
                                  agx_g18g_native_mixed_mask(&key->tib) != 0;
    struct agx_shader_key compiler_key = {
-      .dev = agx_gather_device_key(cache->dev),
+      .dev = agx_gather_device_key(dev),
       .reserved_preamble = key->reserved_preamble,
-      .no_preamble = agx_chip_agx3bc_path(cache->dev->chip) || g18g,
-      .m5_rt0_eot = agx_chip_g17_m5(cache->dev->chip),
+      .no_preamble = agx_chip_agx3bc_path(dev->chip) || g18g,
+      .m5_rt0_eot = agx_chip_g17_m5(dev->chip),
       .m5_rt0_eot_store_and_resolve = key->m5_store_and_resolve,
       .g17g_rt0_eot = g18g,
       .g18_native_mixed = g18_native_mixed,
@@ -968,7 +969,7 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
       compiler_key.g17p_rt0_eot_multisample = store_multisample;
    }
 
-   if (agx_chip_native_agx3(cache->dev->chip) || g18g) {
+   if (agx_chip_native_agx3(dev->chip) || g18g) {
       /* A mixed layout storing several targets uses the multi-target
        * builtin, selecting each target's IMGWBLK tail by its format. A
        * single stored target keeps its format's own program. */
@@ -985,8 +986,21 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
          compiler_key.g17p_mrt_eot_resolve_mask = BITFIELD_BIT(1);
          compiler_key.g17p_mrt_eot_selectors[0] =
             compiler_key.g17p_mrt_eot_selectors[1] =
-               agx_mrt_eot_selector(cache->dev->chip,
+               agx_mrt_eot_selector(dev->chip,
                                     key->tib.logical_format[0]);
+      } else if (key->dual_store_rt0) {
+         assert(stores == 1);
+         const uint8_t sel =
+            agx_mrt_eot_selector(dev->chip,
+                                 key->tib.logical_format[0]);
+         if (sel != 0x15 && sel != 0x35 && sel != 0x55 &&
+             sel != 0x75 && sel != 0x95) {
+            ralloc_free(b.shader);
+            return false;
+         }
+         compiler_key.g17p_mrt_eot_count = 2;
+         compiler_key.g17p_mrt_eot_selectors[0] = sel;
+         compiler_key.g17p_mrt_eot_selectors[1] = sel;
       } else if (stores > 1 &&
                  stores <= ARRAY_SIZE(compiler_key.g17p_mrt_eot_selectors)) {
          /* Native1130 (run 1139): Apple's mixed-format end of tile stores
@@ -1005,54 +1019,48 @@ agx_build_end_of_tile_shader(struct agx_bg_eot_cache *cache,
                compiler_key.g17p_mrt_eot_selectors
                   [compiler_key.g17p_mrt_eot_count++] =
                   class >= 0 ? class_selector[class]
-                             : agx_mrt_eot_selector(cache->dev->chip, format);
+                             : agx_mrt_eot_selector(dev->chip, format);
             }
          }
       }
    }
 
    compiler_key.g17p_r11g11b10_mrt_eot =
-      agx_chip_native_agx3(cache->dev->chip) &&
+      agx_chip_native_agx3(dev->chip) && !key->dual_store_rt0 &&
       agx_g17p_classify_mrt(&key->tib) == AGX_G17P_MRT_R11G11B10;
 
-   return agx_compile_bg_eot_shader(cache, b.shader, &compiler_key, NULL, error);
-}
+   out->bin = (struct agx_shader_part){0};
+   if (!agx_compile_bg_eot_nir(dev, b.shader, &compiler_key, NULL, &out->bin))
+      return false;
 
-static struct agx_bg_eot_shader *
-agx_get_bg_eot_shader_locked(struct agx_bg_eot_cache *cache,
-                             struct agx_bg_eot_key *key,
-                             enum agx_bg_eot_error *error)
-{
-   struct hash_entry *ent = _mesa_hash_table_search(cache->ht, key);
-   if (ent)
-      return ent->data;
-
-   struct agx_bg_eot_shader *ret = NULL;
-   bool has_store = false;
-
-   for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
-      if (key->op[rt] == AGX_EOT_STORE) {
-         has_store = true;
-         ret = agx_build_end_of_tile_shader(cache, key, error);
-         break;
-      }
+   if (agx_chip_native_agx3(dev->chip) &&
+       !agx_g17p_rt0_eot_text_supported(&out->bin)) {
+      free(out->bin.binary);
+      out->bin.binary = NULL;
+      return false;
    }
 
-   if (!ret && !has_store)
-      ret = agx_build_background_shader(cache, key, error);
+   out->bin_owned = true;
+   out->agx3_direct_upload = false;
+   return true;
+}
 
-   if (!ret)
-      return NULL;
-
-   ret->key = *key;
-   _mesa_hash_table_insert(cache->ht, &ret->key, ret);
-   return ret;
+static void *
+agx_bg_eot_ht_lookup(void *ctx, uint32_t hash, const void *key)
+{
+   struct hash_entry *ent =
+      _mesa_hash_table_search_pre_hashed(ctx, hash, key);
+   return ent ? ent->data : NULL;
 }
 
 /* Honeykrisp shares one cache between every command buffer of a device, and
- * command buffers record on any thread: the lookup, the build (which
- * allocates from cache->ht and uploads to cache->pool) and the insert all run
- * under the lock that agx_get_precompiled() takes for the same pool.
+ * command buffers record on any thread:
+ * - Hot hits take only sync.ht_lock in shared reader mode and never stall on
+ *   background compiles or uploads.
+ * - Distinct misses compile NIR -> AGX binary completely unlocked in parallel.
+ * - Identical misses deduplicate via sync.inflight before compiling.
+ * - Only pool upload (cache->lock) and hash-table insertion (cache->lock ->
+ *   sync.ht_lock writer) serialize briefly.
  */
 struct agx_bg_eot_shader *
 agx_get_bg_eot_shader(struct agx_bg_eot_cache *cache,
@@ -1066,13 +1074,69 @@ agx_get_bg_eot_shader_checked(struct agx_bg_eot_cache *cache,
                               struct agx_bg_eot_key *key,
                               enum agx_bg_eot_error *error)
 {
-   simple_mtx_lock(&cache->lock);
    enum agx_bg_eot_error lookup_error = AGX_BG_EOT_NO_ERROR;
-   struct agx_bg_eot_shader *ret =
-      agx_get_bg_eot_shader_locked(cache, key, &lookup_error);
+   if (!cache->ht || !cache->sync.initialized) {
+      if (error)
+         *error = AGX_BG_EOT_HOST_OOM;
+      return NULL;
+   }
+
+   const uint32_t hash = cache->ht->key_hash_function(key);
+   struct agx_inflight_claim claim = {0};
+   struct agx_bg_eot_shader *ret = agx_inflight_cache_lookup_or_claim(
+      &cache->sync, hash, key, cache->ht->key_equals_function,
+      agx_bg_eot_ht_lookup, cache->ht, &claim);
+   if (ret) {
+      if (error)
+         *error = AGX_BG_EOT_NO_ERROR;
+      return ret;
+   }
+
+   bool has_store = false;
+   for (unsigned rt = 0; rt < ARRAY_SIZE(key->op); ++rt) {
+      if (key->op[rt] == AGX_EOT_STORE) {
+         has_store = true;
+         break;
+      }
+   }
+
+   struct agx_bg_eot_compiled compiled = {0};
+   const bool ok = has_store
+      ? agx_compile_end_of_tile_part(cache->dev, key, &compiled)
+      : agx_compile_background_part(cache->dev, key, &compiled);
+
+   if (ok) {
+      simple_mtx_lock(&cache->lock);
+      struct agx_bg_eot_shader *uploaded =
+         agx_upload_bg_eot_compiled(cache, &compiled, &lookup_error);
+      if (uploaded) {
+         agx_inflight_cache_wrlock(&cache->sync);
+         struct hash_entry *ent =
+            _mesa_hash_table_search_pre_hashed(cache->ht, hash, key);
+         if (ent) {
+            ret = ent->data;
+            agx_inflight_cache_wrunlock(&cache->sync);
+            ralloc_free(uploaded);
+         } else {
+            uploaded->key = *key;
+            if (_mesa_hash_table_insert_pre_hashed(cache->ht, hash,
+                                                   &uploaded->key, uploaded)) {
+               ralloc_steal(cache->ht, uploaded);
+               ret = uploaded;
+            } else {
+               lookup_error = AGX_BG_EOT_HOST_OOM;
+               ralloc_free(uploaded);
+            }
+            agx_inflight_cache_wrunlock(&cache->sync);
+         }
+      }
+      simple_mtx_unlock(&cache->lock);
+      agx_bg_eot_compiled_fini(&compiled);
+   }
+
+   agx_inflight_cache_release_claim(&cache->sync, &claim);
    if (error)
       *error = lookup_error;
-   simple_mtx_unlock(&cache->lock);
    return ret;
 }
 
@@ -1084,15 +1148,20 @@ agx_bg_eot_init(struct agx_bg_eot_cache *cache, struct agx_device *dev)
    agx_pool_init(&cache->pool, dev, "Internal programs",
                  AGX_BO_EXEC | AGX_BO_LOW_VA, true);
    simple_mtx_init(&cache->lock, mtx_plain);
-   cache->ht = agx_bg_eot_key_table_create(NULL);
+   cache->ht = NULL;
    cache->dev = dev;
+   if (!agx_inflight_cache_sync_init(&cache->sync))
+      return;
+   cache->ht = agx_bg_eot_key_table_create(NULL);
 }
 
 void
 agx_bg_eot_cleanup(struct agx_bg_eot_cache *cache)
 {
    agx_pool_cleanup(&cache->pool);
-   _mesa_hash_table_destroy(cache->ht, NULL);
+   if (cache->ht)
+      _mesa_hash_table_destroy(cache->ht, NULL);
+   agx_inflight_cache_sync_fini(&cache->sync);
    simple_mtx_destroy(&cache->lock);
    cache->ht = NULL;
    cache->dev = NULL;

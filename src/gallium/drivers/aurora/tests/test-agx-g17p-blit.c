@@ -1521,17 +1521,21 @@ check_interchange_and_shared_bo(struct pipe_context *pctx)
             ok = false;
          }
 
-         /* Gen7/Gen8 (AGX2) and Gen10 must never match the Gen9 shared guard. */
-         if (!gen9_shared_comp && agx_resource_is_gen9_shared_compressed(sh_rsrc)) {
+         /* Every shared image that got compressed here is decompressed in
+          * place. */
+         const bool in_place = agx_resource_decompresses_in_place(sh_rsrc);
+         if (in_place != sh_rsrc->layout.compressed) {
             fprintf(stderr,
-                    "agx_resource_is_gen9_shared_compressed unexpectedly true on %s\n",
+                    "agx_resource_decompresses_in_place=%d compressed=%d on %s\n",
+                    in_place, sh_rsrc->layout.compressed,
                     agx_chip_name(dev->chip));
             ok = false;
          }
 
          /* AGX2 (G13/G14) feedback-loop reload and spilled-RT descriptors must
-          * remain 100% bit-identical to normal compressed reloads (strictly
-          * untouched by Gen9 shared-compressed no_compress gating). */
+          * remain 100% bit-identical to normal compressed reloads: the
+          * metadata marks decompressed tiles, so a view compatible with the
+          * compression needs no uncompressed descriptor. */
          if (agx_gallium_descriptor_generation_is_agx2(desc_gen) &&
              sh_rsrc->modifier == DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED) {
             nir_builder agx2_fb_fs_b = nir_builder_init_simple_shader(
@@ -3165,9 +3169,15 @@ check_stencil_blit_shapes(void)
       fprintf(stderr, "mixed colour/stencil blit was accepted\n");
       return false;
    }
+   /* The depth bit means nothing if the destination has no depth. */
    info.mask = PIPE_MASK_ZS;
+   if (!agx_g17p_stencil_plane_blit_shape(&info)) {
+      fprintf(stderr, "stencil-only blit with a depth bit was rejected\n");
+      return false;
+   }
+   info.dst.format = PIPE_FORMAT_Z24_UNORM_S8_UINT;
    if (agx_g17p_stencil_plane_blit_shape(&info)) {
-      fprintf(stderr, "depth blit without depth planes was accepted\n");
+      fprintf(stderr, "depth blit without a source plane was accepted\n");
       return false;
    }
    info.src.resource = NULL;
@@ -3364,6 +3374,7 @@ check_xfb_copy_program(struct pipe_context *pctx, bool clip_distances,
    vs.shader->info.known_interpolation_qualifiers = true;
    nir_gather_xfb_info_from_intrinsics(vs.shader);
    nir_shader_gather_info(vs.shader, nir_shader_get_entrypoint(vs.shader));
+   NIR_PASS(_, vs.shader, nir_unlower_io_to_vars, false);
 vs_built:;
    struct pipe_shader_state vs_state = {
       .type = PIPE_SHADER_IR_NIR,
@@ -3429,6 +3440,7 @@ vs_built:;
       .count = mesa_vertices_per_prim(prim),
    };
    struct agx_context *ctx = agx_context(pctx);
+   unsigned clip_planes = 0;
    bool ok = true;
    for (unsigned i = 0; i < 2; ++i) {
       pctx->draw_vbo(pctx, &info, 0, NULL, &draw, 1);
@@ -3442,15 +3454,25 @@ vs_built:;
        */
       ok &= ctx->gs && ctx->gs->gs_copy &&
             ctx->gs->gs_copy->b.info.scratch_size == 0;
+
+      /* The capture must not turn the clip planes off. */
+      if (ctx->gs && ctx->gs->gs_copy) {
+         const struct agx_unlinked_uvs_layout *uvs = &ctx->gs->gs_copy->uvs;
+         clip_planes = uvs->size - uvs->group_offs[UVS_CLIP_DIST];
+      }
+      ok &= clip_planes == (clip_distances ? 2 : 0);
    }
    if (!ok)
-      fprintf(stderr, "XFB copy program%s%s%s: skipped=%u draws=%u scratch=%u\n",
+      fprintf(stderr,
+              "XFB copy program%s%s%s: skipped=%u draws=%u scratch=%u "
+              "clip planes=%u\n",
               clip_distances ? " with clip distances" : "",
               interleaved ? " with interleaved varyings" : "",
               prim == MESA_PRIM_TRIANGLES ? " from triangles" : "",
               ctx->skipped_no_program, ctx->batch ? ctx->batch->draws : 0,
               ctx->gs && ctx->gs->gs_copy ? ctx->gs->gs_copy->b.info.scratch_size
-                                          : 0);
+                                          : 0,
+              clip_planes);
    else
       printf("two transform-feedback draws%s%s%s built without a missing "
              "program or spill\n",

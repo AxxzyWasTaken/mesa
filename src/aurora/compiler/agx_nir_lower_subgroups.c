@@ -1788,7 +1788,8 @@ bool
 agx_nir_lower_subgroups_for_target(nir_shader *s, bool g17p, bool m5, bool g18g)
 {
    bool changed = false;
-   if (m5 && !g18g && s->info.stage == MESA_SHADER_COMPUTE && !s->info.internal) {
+   if ((g17p || m5) && !g18g && s->info.stage == MESA_SHADER_COMPUTE &&
+       !s->info.internal) {
       nir_function_impl *impl = nir_shader_get_entrypoint(s);
       nir_loop *only = NULL;
       nir_foreach_loop(loop, impl) {

@@ -1619,7 +1619,7 @@ main(int argc, char **argv)
 
    check_fused_m5_dispatch(AGX_CHIP_G17G, 2, 1, true, 0x60000160);
    check_fused_m5_dispatch(AGX_CHIP_G17G, 2, 2, true, 0x60000160);
-   check_fused_m5_dispatch(AGX_CHIP_G17D, 8, 2, true, 0x6000017c);
+   check_fused_m5_dispatch(AGX_CHIP_G17D, 8, 2, true, 0x60000170);
    check_fused_m5_dispatch(AGX_CHIP_G17G, 0, 1, false, 0);
    check_fused_m5_dispatch(AGX_CHIP_G17D, 0, 2, false, 0);
 

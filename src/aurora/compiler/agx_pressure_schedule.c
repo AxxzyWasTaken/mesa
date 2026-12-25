@@ -260,6 +260,9 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
    struct sched_node *coverage = NULL;
    struct sched_node *preload = NULL;
 
+   /* Last discard or depth/stencil emit */
+   struct sched_node *test = NULL;
+
    /* Last memory load/store per disjoint address space (device, threadgroup
     * local, private stack).  Global device memory, on-chip local memory, and
     * per-thread stack cannot alias each other, so a local_store must not
@@ -412,6 +415,15 @@ create_dag(agx_context *ctx, agx_block *block, void *memctx, bool native_uniform
       if (discards)
          add_dep(node, memory_store[SCHED_MEM_DEVICE]);
 
+      /* Keep texture reads below the discard or depth/stencil emit they follow:
+       * fragments that end there must not pay for them. choose_instr() hoists
+       * these above the reads, but the ILP schedule would then issue the reads
+       * early and undo that. */
+      if (discards)
+         test = node;
+      else if (is_pressure_tex_read(I))
+         add_dep(node, test);
+
       if (order_vary_stores && I->op == AGX_OPCODE_ST_VARY)
          serialize(node, &vary_store);
 
@@ -513,7 +525,7 @@ sched_apply_instr(struct sched_ctx *s, const agx_instr *I)
  */
 static struct sched_node *
 choose_instr(struct sched_ctx *s, bool lifo_collect, bool defer_live_in,
-             bool tex_slice)
+             bool tex_slice, bool defer_vary_store)
 {
    int32_t min_delta = INT32_MAX;
    struct sched_node *best = NULL;
@@ -525,6 +537,7 @@ choose_instr(struct sched_ctx *s, bool lifo_collect, bool defer_live_in,
    struct sched_node *best_neg = NULL;
    int32_t max_slice = INT32_MIN;
    struct sched_node *sample_mask_fallback = NULL;
+   struct sched_node *vary_store_fallback = NULL;
    bool have_non_deferred = false;
 
    if (defer_live_in) {
@@ -571,6 +584,16 @@ choose_instr(struct sched_ctx *s, bool lifo_collect, bool defer_live_in,
        */
       if (n->instr->op == AGX_OPCODE_WAIT_PIX)
          return n;
+
+      /* In spilling vertex-output blocks, defer opening the next ST_VARY until
+       * the ready producers of already-scheduled ST_VARYs have drained, so
+       * live output values retire per varying instead of accumulating until
+       * STOP. */
+      if (defer_vary_store && n->instr->op == AGX_OPCODE_ST_VARY) {
+         if (!vary_store_fallback)
+            vary_store_fallback = n;
+         continue;
+      }
 
       assert(n->delta == calculate_pressure_delta_dense(n->instr, s->live));
       int32_t delta = n->delta;
@@ -624,7 +647,9 @@ choose_instr(struct sched_ctx *s, bool lifo_collect, bool defer_live_in,
       return best_collect;
    if (best_load && min_delta > 0)
       return best_load;
-   return best ? best : sample_mask_fallback;
+   if (best)
+      return best;
+   return vary_store_fallback ? vary_store_fallback : sample_mask_fallback;
 }
 
 static unsigned agx_ilp_effective_register_budget(agx_context *ctx);
@@ -795,7 +820,8 @@ static enum pressure_result
 pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
                         struct util_dynarray *all_nodes, bool break_peak_ties,
                         signed spill_budget, bool lifo_collect,
-                        bool defer_live_in, bool tex_slice, signed *out_peak)
+                        bool defer_live_in, bool tex_slice,
+                        bool defer_vary_store, signed *out_peak)
 {
    const unsigned nr_dag =
       util_dynarray_num_elements(all_nodes, struct sched_node *);
@@ -1107,8 +1133,8 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    unsigned nr_ins = 0;
 
    while (!list_is_empty(&s->dag->heads)) {
-      struct sched_node *node =
-         choose_instr(s, lifo_collect, defer_live_in, tex_slice);
+      struct sched_node *node = choose_instr(s, lifo_collect, defer_live_in,
+                                             tex_slice, defer_vary_store);
       assert(node->delta == calculate_pressure_delta_dense(node->instr, s->live));
       pressure += node->delta;
       max_pressure = MAX2(pressure, max_pressure);
@@ -1391,7 +1417,8 @@ agx_pressure_schedule(agx_context *ctx)
       const bool break_peak_ties = is_agx3;
       const enum pressure_result initial =
          pressure_schedule_block(ctx, block, &sctx, &all_nodes, break_peak_ties,
-                                 spill_budget, false, false, false, &block_peak);
+                                 spill_budget, false, false, false, false,
+                                 &block_peak);
       bool same_deps = false;
       bool retry_reorder = !has_matmad;
 
@@ -1405,7 +1432,7 @@ agx_pressure_schedule(agx_context *ctx)
          if (sctx.dag) {
             const enum pressure_result lifo =
                pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                       spill_budget, true, false, false,
+                                       spill_budget, true, false, false, false,
                                        &block_peak);
 
             /* Without independent loads, the pending lists stay empty and
@@ -1427,14 +1454,14 @@ agx_pressure_schedule(agx_context *ctx)
                                &dag_state, false, true);
          if (sctx.dag)
             pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                    spill_budget, false, false, false,
+                                    spill_budget, false, false, false, false,
                                     &block_peak);
          if (block_peak > spill_budget) {
             sctx.dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
                                   &dag_state, false, true);
             if (sctx.dag)
                pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
-                                       spill_budget, true, false, false,
+                                       spill_budget, true, false, false, false,
                                        &block_peak);
          }
       }
@@ -1487,7 +1514,7 @@ agx_pressure_schedule(agx_context *ctx)
                const enum pressure_result remat =
                   pressure_schedule_block(ctx, block, &sctx, &all_nodes, true,
                                           spill_budget, false, true, false,
-                                          &tmp_peak);
+                                          false, &tmp_peak);
                const signed cand_remat =
                   ilp_block_ra_demand_live(ctx, block, remat_size16, live);
                const int64_t cand_excess =
@@ -1531,7 +1558,45 @@ agx_pressure_schedule(agx_context *ctx)
                      signed tmp_peak = 0;
                      pressure_schedule_block(ctx, block, &sctx, &all_nodes,
                                              true, spill_budget, true, false,
-                                             true, &tmp_peak);
+                                             true, false, &tmp_peak);
+                     const signed cand_remat =
+                        ilp_block_ra_demand_live(ctx, block, remat_size16, live);
+                     const int64_t cand_excess = block_remat_excess(
+                        ctx, block, remat_size16, spill_budget, live);
+                     const signed cand_ra =
+                        ilp_block_ra_demand_live(ctx, block, ra_size16, live);
+                     if (cand_remat < best_remat ||
+                         (cand_remat == best_remat &&
+                          (cand_excess < best_excess ||
+                           (cand_excess == best_excess && cand_ra < best_ra)))) {
+                        free(best_order);
+                        best_order = save_block_order(block, &best_nr);
+                        best_remat = cand_remat;
+                        best_excess = cand_excess;
+                        best_ra = cand_ra;
+                        best_peak = tmp_peak;
+                     }
+                  }
+               }
+            }
+
+            if (best_remat > spill_budget && ctx->stage == MESA_SHADER_VERTEX) {
+               unsigned nr_vary = 0;
+               agx_foreach_instr_in_block(block, I) {
+                  if (instr_after_logical_end(I))
+                     break;
+                  if (I->op == AGX_OPCODE_ST_VARY && ++nr_vary >= 16)
+                     break;
+               }
+               if (nr_vary >= 16) {
+                  restore_block_order(block, orig_order, nr_orig);
+                  sctx.dag = create_dag(ctx, block, memctx, native_uniforms,
+                                        &all_nodes, &dag_state, false, true);
+                  if (sctx.dag) {
+                     signed tmp_peak = 0;
+                     pressure_schedule_block(ctx, block, &sctx, &all_nodes,
+                                             true, spill_budget, true, false,
+                                             false, true, &tmp_peak);
                      const signed cand_remat =
                         ilp_block_ra_demand_live(ctx, block, remat_size16, live);
                      const int64_t cand_excess = block_remat_excess(
@@ -1753,7 +1818,7 @@ agx_pressure_schedule(agx_context *ctx)
                         pressure_schedule_block(
                            ctx, block, &sctx, &all_nodes, true, target_tier,
                            modes[m].lifo_collect, modes[m].defer_live_in, false,
-                           &tmp_peak);
+                           false, &tmp_peak);
                         const signed cand_ra = ilp_block_ra_demand_live(
                            ctx, block, ra_size16, live);
                         const signed cand_remat = ilp_block_ra_demand_live(
@@ -1803,7 +1868,7 @@ agx_pressure_schedule(agx_context *ctx)
                            pressure_schedule_block(ctx, block, &sctx,
                                                    &all_nodes, true,
                                                    target_tier, true, false,
-                                                   true, &tmp_peak);
+                                                   true, false, &tmp_peak);
                            const signed cand_ra = ilp_block_ra_demand_live(
                               ctx, block, ra_size16, live);
                            const signed cand_remat = ilp_block_ra_demand_live(
@@ -3456,6 +3521,44 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
       }
    }
 
+   /* Defer colour tile reads (WAIT_PIX(0x8/0xC) -> LD_TILE) and everything
+    * reachable from them until independent work in the block has issued.
+    *
+    * WAIT_PIX(0x8) acquires the per-pixel colour read interlock, stalling the
+    * warp behind any older overlapping fragment at the same pixel until that
+    * fragment completes ST_TILE. Because LD_TILE has no shading SSA inputs and
+    * WAIT_PIX has only non-data ordering edges from prior samples, with
+    * order_edges_free the list scheduler otherwise makes WAIT_PIX(0x8) and
+    * LD_TILE ready immediately after the last texture sample, pulling texture
+    * scoreboard waits and post-sample shading inside the pixel lock.
+    *
+    * Depth/stencil waits (writeout == 1), pure-store MRT blocks without
+    * LD_TILE, and pin_tile_loads are unaffected. */
+   bool *tile_read_tail = NULL;
+   if (!pin_tile_loads) {
+      bool *after_read_wait = NULL;
+      bool has_guarded_tile_read = false;
+      for (unsigned i = 0; i < n; ++i) {
+         const agx_instr *I = nodes[i]->instr;
+         if (I->op == AGX_OPCODE_WAIT_PIX && (I->writeout & 0x8)) {
+            if (!after_read_wait) {
+               after_read_wait = rzalloc_array(memctx, bool, n);
+               if (!after_read_wait)
+                  return false;
+            }
+            after_read_wait[i] = true;
+         }
+         if (after_read_wait && after_read_wait[i]) {
+            if (I->op == AGX_OPCODE_LD_TILE)
+               has_guarded_tile_read = true;
+            util_dynarray_foreach(&dependents[i], unsigned, d)
+               after_read_wait[*d] = true;
+         }
+      }
+      if (has_guarded_tile_read)
+         tile_read_tail = after_read_wait;
+   }
+
    /* Dependents always follow their dependencies in the original order, so
     * a reverse sweep computes the critical-path height. */
    for (unsigned i = n; i-- > 0;) {
@@ -3863,9 +3966,13 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
          }
          const bool fits =
             fwd_cap <= 0 || grow <= 0 || live + grow <= eff_fwd_cap;
+         const bool tail_i = tile_read_tail && tile_read_tail[i];
+         const bool tail_b = best >= 0 && tile_read_tail && tile_read_tail[best];
          bool better;
          if (best < 0)
             better = true;
+         else if (tail_i != tail_b)
+            better = !tail_i;
          else if (fits != best_fits)
             better = fits;
          else if (!fits && grow != best_grow)

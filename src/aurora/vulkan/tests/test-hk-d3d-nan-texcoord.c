@@ -535,6 +535,358 @@ test_fast_math_clamp_is_kept(void)
 }
 
 static void
+test_soft_fault_bounded_ubo_vs_ssbo(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "soft_fault_ubo_vs_ssbo");
+   nir_def *uv = load_uv(&b);
+   nir_def *root = nir_load_root_agx(&b);
+   nir_def *bound = nir_load_preamble(&b, 1, 32, .base = 0);
+   nir_def *dyn_off = nir_load_preamble(&b, 1, 32, .base = 1);
+
+   /* Soft-fault robust scalar UBO loads use bounds_agx / bounds_lt_agx around
+    * load_global_constant (plus pre-bounds load_global_constant_offset /
+    * load_global_constant_bounded). All stay finite and need 0 sanitizers. */
+   nir_def *ubo_s0 = nir_bounds_agx(
+      &b, nir_load_global_constant(&b, 1, 32, root), nir_imm_int(&b, 4), bound);
+   nir_def *ubo_s1 = nir_bounds_lt_agx(
+      &b, nir_load_global_constant(&b, 1, 32, nir_iadd_imm(&b, root, 4)),
+      dyn_off, bound);
+   nir_def *ubo_off = nir_load_global_constant_offset(
+      &b, 1, 32, root, nir_imm_int(&b, 8), .align_mul = 4);
+   nir_def *ubo_bnd = nir_load_global_constant_bounded(
+      &b, 1, 32, root, dyn_off, bound, .align_mul = 4);
+
+   nir_def *c_ubo = nir_vec2(
+      &b, nir_ffma(&b, nir_channel(&b, uv, 0), ubo_s0, ubo_off),
+      nir_ffma(&b, nir_channel(&b, uv, 1), ubo_s1, ubo_bnd));
+   nir_tex_instr *t_ubo =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false, c_ubo);
+
+   /* Contrasting SSBO loads wrapped in bounds_agx / bounds_lt_agx may still
+    * contain NaN when in bounds and MUST still be sanitized. */
+   nir_def *ssbo0 = nir_bounds_agx(
+      &b, nir_load_global(&b, 1, 32, root, .align_mul = 4), nir_imm_int(&b, 4),
+      bound);
+   nir_def *ssbo1 = nir_bounds_lt_agx(
+      &b, nir_load_global(&b, 1, 32, nir_iadd_imm(&b, root, 4), .align_mul = 4),
+      dyn_off, bound);
+   nir_tex_instr *t_ssbo =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+               nir_vec2(&b, ssbo0, ssbo1));
+
+   nir_store_output(&b, nir_fadd(&b, &t_ubo->def, &t_ssbo->def),
+                    nir_imm_int(&b, 0));
+
+   CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+   nir_validate_shader(b.shader, "after soft_fault_ubo_vs_ssbo");
+   CHECK(!coord_is_checked(t_ubo, 0) && !coord_is_checked(t_ubo, 1));
+   CHECK(coord_is_checked(t_ssbo, 0) && coord_is_checked(t_ssbo, 1));
+   CHECK(count_nan_sanitizers(b.shader) == 2u);
+   ralloc_free(b.shader);
+}
+
+static void
+test_single_sided_clamp_arithmetic(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "single_sided_arith");
+   nir_def *uv = load_uv(&b);
+   nir_def *ubo = nir_load_global_constant(&b, 1, 32, nir_load_root_agx(&b));
+   nir_def *pos0 = nir_fmax(&b, nir_flog2(&b, nir_channel(&b, uv, 0)),
+                            nir_imm_float(&b, 0.0f));
+   nir_def *pos1 = nir_fmax(&b, nir_flog2(&b, nir_channel(&b, uv, 1)),
+                            nir_imm_float(&b, 0.0f));
+
+   /* Safe: +Inf * positive_const + const, +Inf / positive_const, +Inf + +Inf,
+    * and (+Inf * negative_const) clamped below before ffract. */
+   nir_def *ok_scale = nir_fadd_imm(&b, nir_fmul_imm(&b, pos0, 0.5f), 0.25f);
+   nir_def *ok_div = nir_fdiv(&b, pos0, nir_imm_float(&b, 16.0f));
+   nir_def *ok_add = nir_fadd(&b, pos0, pos1);
+   nir_def *ok_neg_clamped =
+      nir_ffract(&b, nir_fmax(&b, nir_fmul_imm(&b, pos0, -0.5f),
+                              nir_imm_float(&b, -8.0f)));
+
+   nir_tex_instr *t_ok0 =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+               nir_vec2(&b, ok_scale, ok_div));
+   nir_tex_instr *t_ok1 =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+               nir_vec2(&b, ok_add, ok_neg_clamped));
+
+   /* Unsafe contrasts: +Inf - +Inf, +Inf * unknown (may be 0), +Inf / 0,
+    * and +Inf / +Inf. */
+   nir_def *bad_sub = nir_fsub(&b, pos0, pos1);
+   nir_def *bad_mul_ubo = nir_fmul(&b, pos0, ubo);
+   nir_def *bad_div0 = nir_fdiv(&b, pos0, nir_imm_float(&b, 0.0f));
+   nir_def *bad_div_inf =
+      nir_fdiv(&b, pos0, nir_fmax(&b, nir_flog2(&b, nir_channel(&b, uv, 1)),
+                                  nir_imm_float(&b, 1e-6f)));
+
+   nir_tex_instr *t_bad0 =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+               nir_vec2(&b, bad_sub, bad_mul_ubo));
+   nir_tex_instr *t_bad1 =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+               nir_vec2(&b, bad_div0, bad_div_inf));
+
+   nir_def *sum = nir_fadd(&b, nir_fadd(&b, &t_ok0->def, &t_ok1->def),
+                           nir_fadd(&b, &t_bad0->def, &t_bad1->def));
+   nir_store_output(&b, sum, nir_imm_int(&b, 0));
+
+   CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+   nir_validate_shader(b.shader, "after single_sided_arith");
+   CHECK(!coord_is_checked(t_ok0, 0) && !coord_is_checked(t_ok0, 1));
+   CHECK(!coord_is_checked(t_ok1, 0) && !coord_is_checked(t_ok1, 1));
+   CHECK(coord_is_checked(t_bad0, 0) && coord_is_checked(t_bad0, 1));
+   CHECK(coord_is_checked(t_bad1, 0) && coord_is_checked(t_bad1, 1));
+   CHECK(count_nan_sanitizers(b.shader) == 4u);
+   ralloc_free(b.shader);
+}
+
+static void
+test_trig_exp2_and_fp16_int_conversions(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "trig_exp2_fp16_int");
+   nir_def *uv = load_uv(&b);
+   nir_def *ubo = nir_load_global_constant(&b, 1, 32, nir_load_root_agx(&b));
+   nir_def *pid = nir_load_primitive_id(&b);
+
+   /* Finite trig and exp2 stay non-NaN. */
+   nir_def *ok_trig = nir_vec2(&b, nir_fsin(&b, nir_channel(&b, uv, 0)),
+                               nir_fcos(&b, nir_channel(&b, uv, 1)));
+   nir_def *ok_exp =
+      nir_vec2(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, nir_fexp2(&b, nir_channel(&b, uv, 0)), 0.5f), 0.25f),
+               nir_fmul(&b, nir_fmin(&b, nir_fexp2(&b, nir_channel(&b, uv, 1)),
+                                     nir_imm_float(&b, 1.0f)),
+                        ubo));
+
+   nir_tex_instr *t_ok_trig =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false, ok_trig);
+   nir_tex_instr *t_ok_exp =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false, ok_exp);
+
+   /* u2f16(u32) cannot be NaN directly; i2f16(i16) is always finite even when
+    * multiplied by 0.0. */
+   nir_def *u16_from_32 = nir_u2f16(&b, pid);
+   nir_def *i16_from_16 = nir_i2f16(&b, nir_u2u16(&b, pid));
+   nir_def *ok_fp16 =
+      nir_vec2(&b, u16_from_32,
+               nir_fmul(&b, i16_from_16, nir_imm_float16(&b, 0.0f)));
+   nir_tex_instr *t_ok_fp16 =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false, ok_fp16);
+
+   /* Unsafe contrasts: sin(+Inf), exp2(NaN), exp2(finite)*0, and overflowing
+    * u2f16(u32)*0 / i2f16(i32)*0. */
+   nir_def *pos = nir_fmax(&b, nir_flog2(&b, nir_channel(&b, uv, 0)),
+                           nir_imm_float(&b, 0.0f));
+   nir_tex_instr *t_bad0 = emit_tex(
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nir_fsin(&b, pos),
+               nir_fexp2(&b, nir_flog2(&b, nir_channel(&b, uv, 0)))));
+   nir_tex_instr *t_bad1 = emit_tex(
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nir_fmul_imm(&b, nir_fexp2(&b, nir_channel(&b, uv, 0)), 0.0f),
+               nir_channel(&b, uv, 1)));
+   nir_def *bad_fp16 = nir_vec2(
+      &b, nir_fmul(&b, u16_from_32, nir_imm_float16(&b, 0.0f)),
+      nir_fmul(&b, nir_i2f16(&b, pid), nir_imm_float16(&b, 0.0f)));
+   nir_tex_instr *t_bad_fp16 =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false, bad_fp16);
+
+   nir_def *sum = nir_fadd(&b, nir_fadd(&b, &t_ok_trig->def, &t_ok_exp->def),
+                           nir_fadd(&b, &t_ok_fp16->def,
+                                    nir_fadd(&b, &t_bad0->def,
+                                             nir_fadd(&b, &t_bad1->def,
+                                                      &t_bad_fp16->def))));
+   nir_store_output(&b, sum, nir_imm_int(&b, 0));
+
+   CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+   nir_validate_shader(b.shader, "after trig_exp2_fp16_int");
+   CHECK(!coord_is_checked(t_ok_trig, 0) && !coord_is_checked(t_ok_trig, 1));
+   CHECK(!coord_is_checked(t_ok_exp, 0) && !coord_is_checked(t_ok_exp, 1));
+   CHECK(!coord_is_checked(t_ok_fp16, 0) && !coord_is_checked(t_ok_fp16, 1));
+   CHECK(coord_is_checked(t_bad0, 0) && coord_is_checked(t_bad0, 1));
+   CHECK(coord_is_checked(t_bad1, 0) && !coord_is_checked(t_bad1, 1));
+   CHECK(coord_is_checked(t_bad_fp16, 0) && coord_is_checked(t_bad_fp16, 1));
+   CHECK(count_nan_sanitizers(b.shader) == 5u);
+   ralloc_free(b.shader);
+}
+
+static void
+test_nonneg_fsqrt_and_positive_normalize_log_div(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "nonneg_pos_ops");
+   nir_def *uv = load_uv(&b);
+   nir_def *x = nir_channel(&b, uv, 0);
+   nir_def *y = nir_channel(&b, uv, 1);
+   nir_def *ubo = nir_load_global_constant(&b, 1, 32, nir_load_root_agx(&b));
+   nir_def *hdr = nir_load_global(&b, 1, 32, nir_load_root_agx(&b), .align_mul = 4);
+   nir_def *v = nir_vec3(&b, x, y, ubo);
+
+   /* Non-negative fsqrt forms. */
+   nir_def *clamped_log = nir_fmax(&b, nir_flog2(&b, x), nir_imm_float(&b, 0.0f));
+   nir_def *sq0 = nir_fsqrt(&b, clamped_log);
+   nir_def *sq1 = nir_fsqrt(&b, nir_fsat(&b, nir_flog2(&b, y)));
+   nir_def *sq2 = nir_fsqrt(&b, nir_fabs(&b, x));
+   nir_def *sq3 = nir_fsqrt(&b, nir_fmul(&b, x, x));
+   nir_def *sq4 = nir_fsqrt(&b, nir_fdot3(&b, v, v));
+   nir_tex_instr *t_sq0 = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                   false, nir_vec2(&b, sq0, sq1));
+   nir_tex_instr *t_sq1 = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_3D,
+                                   false, nir_vec3(&b, sq2, sq3, sq4));
+
+   /* normalize(v) with positive epsilon in both fdot3 and scalarized ffma forms. */
+   nir_def *len2_dot = nir_fadd_imm(&b, nir_fdot3(&b, v, v), 1e-6f);
+   nir_def *norm_dot = nir_fmul(&b, v, nir_frsq(&b, len2_dot));
+   nir_def *len2_fma = nir_ffma(
+      &b, ubo, ubo,
+      nir_ffma(&b, y, y, nir_ffma(&b, x, x, nir_imm_float(&b, 1e-6f))));
+   nir_def *norm_fma = nir_fmul(&b, v, nir_frsq(&b, len2_fma));
+   nir_tex_instr *t_norm0 =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_CUBE, false, norm_dot);
+   nir_tex_instr *t_norm1 =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_CUBE, false, norm_fma);
+
+   /* Positive-clamped log2, division, and reciprocal. */
+   nir_def *log_pos =
+      nir_fadd_imm(&b, nir_fmul_imm(&b, nir_flog2(&b, nir_fmax(&b, hdr, nir_imm_float(&b, 1e-6f))), 0.5f), 0.25f);
+   nir_def *log_bounded = nir_fmul(
+      &b, nir_flog2(&b, nir_fmin(&b, nir_fmax(&b, hdr, nir_imm_float(&b, 1e-6f)),
+                                 nir_imm_float(&b, 65504.0f))),
+      ubo);
+   nir_def *pos_w = nir_fmax(&b, ubo, nir_imm_float(&b, 1e-6f));
+   nir_def *proj_div = nir_fdiv(&b, x, pos_w);
+   nir_def *proj_rcp = nir_fmul(&b, y, nir_frcp(&b, pos_w));
+   nir_tex_instr *t_pos0 = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                    false, nir_vec2(&b, log_pos, log_bounded));
+   nir_tex_instr *t_pos1 = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                    false, nir_vec2(&b, proj_div, proj_rcp));
+
+   /* Contrasting unsafe cases:
+    * - fsqrt(x) (may be negative), fsqrt(fabs(flog2(x))) (may be NaN)
+    * - frsq(dot(v, v)) without epsilon (may be 0)
+    * - flog2(fmax(hdr, 0.0)) (may be 0)
+    * - frcp(f2f16(1e-6f)) (fp32 normal narrows to fp16 subnormal/zero)
+    * - frcp(loop_phi) where loop halves phi *= 0.5 each iteration */
+   nir_tex_instr *t_bad_sq = emit_tex(
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nir_fsqrt(&b, x), nir_fsqrt(&b, nir_fabs(&b, nir_flog2(&b, x)))));
+   nir_tex_instr *t_bad_zero = emit_tex(
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nir_fmul(&b, x, nir_frsq(&b, nir_fdot3(&b, v, v))),
+               nir_flog2(&b, nir_fmax(&b, hdr, nir_imm_float(&b, 0.0f)))));
+   nir_def *narrow_rcp =
+      nir_frcp(&b, nir_f2f16(&b, nir_fmax(&b, ubo, nir_imm_float(&b, 1e-6f))));
+   nir_tex_instr *t_bad_narrow = emit_tex(
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, narrow_rcp, nir_imm_float16(&b, 0.5f)));
+
+   nir_def *one = nir_imm_float(&b, 1.0f);
+   nir_block *preheader = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&phi->instr, &phi->def, 1, 32);
+   nir_phi_instr_add_src(phi, preheader, one);
+   nir_tex_instr *t_bad_loop = emit_tex(
+      &b, nir_texop_txl, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nir_frcp(&b, &phi->def), y));
+   nir_break_if(&b, nir_flt_imm(&b, nir_channel(&b, &t_bad_loop->def, 0), 0.5f));
+   nir_def *halved = nir_fmul_imm(&b, &phi->def, 0.5f);
+   nir_phi_instr_add_src(phi, nir_cursor_current_block(b.cursor), halved);
+   nir_pop_loop(&b, loop);
+   b.cursor = nir_before_block(nir_loop_first_block(loop));
+   nir_builder_instr_insert(&b, &phi->instr);
+   b.cursor = nir_after_impl(b.impl);
+
+   nir_def *sum = nir_fadd(
+      &b, nir_fadd(&b, nir_fadd(&b, &t_sq0->def, &t_sq1->def),
+                   nir_fadd(&b, &t_norm0->def, &t_norm1->def)),
+      nir_fadd(&b, nir_fadd(&b, &t_pos0->def, &t_pos1->def),
+               nir_fadd(&b, nir_fadd(&b, &t_bad_sq->def, &t_bad_zero->def),
+                        &t_bad_narrow->def)));
+   nir_store_output(&b, sum, nir_imm_int(&b, 0));
+
+   CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+   nir_validate_shader(b.shader, "after nonneg_pos_ops");
+   CHECK(nir_alu_instr_is_nan_preserve(nir_def_as_alu(clamped_log)));
+   CHECK(!coord_is_checked(t_sq0, 0) && !coord_is_checked(t_sq0, 1));
+   CHECK(!coord_is_checked(t_sq1, 0) && !coord_is_checked(t_sq1, 1) &&
+         !coord_is_checked(t_sq1, 2));
+   CHECK(!coord_is_checked(t_norm0, 0) && !coord_is_checked(t_norm0, 1) &&
+         !coord_is_checked(t_norm0, 2));
+   CHECK(!coord_is_checked(t_norm1, 0) && !coord_is_checked(t_norm1, 1) &&
+         !coord_is_checked(t_norm1, 2));
+   CHECK(!coord_is_checked(t_pos0, 0) && !coord_is_checked(t_pos0, 1));
+   CHECK(!coord_is_checked(t_pos1, 0) && !coord_is_checked(t_pos1, 1));
+   CHECK(coord_is_checked(t_bad_sq, 0) && coord_is_checked(t_bad_sq, 1));
+   CHECK(coord_is_checked(t_bad_zero, 0) && coord_is_checked(t_bad_zero, 1));
+   CHECK(coord_is_checked(t_bad_narrow, 0) && !coord_is_checked(t_bad_narrow, 1));
+   CHECK(coord_is_checked(t_bad_loop, 0) && !coord_is_checked(t_bad_loop, 1));
+   CHECK(count_nan_sanitizers(b.shader) == 6u);
+   ralloc_free(b.shader);
+}
+
+static void
+test_narrowing_float_conversion_overflow(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "narrowing_float_overflow");
+   nir_def *root = nir_load_root_agx(&b);
+   nir_def *f32_ubo = nir_load_global_constant(&b, 1, 32, root);
+
+   /* Narrowing f2f16 / f2f16_rtne can overflow finite fp32 (> 65504.0f) to +Inf
+    * (or -Inf), so h * 0.0f16 can produce NaN and MUST keep its sanitizer. */
+   nir_def *h_rtne = nir_f2f16_rtne(&b, f32_ubo);
+   nir_def *h_def = nir_f2f16(&b, f32_ubo);
+   nir_def *nan_rtne = nir_fmul_imm(&b, h_rtne, 0.0);
+   nir_def *nan_def = nir_fmul_imm(&b, h_def, 0.0);
+
+   /* Narrowing f2f16_rtz clamps finite overflow to +-65504.0, so finite * 0
+    * remains finite; widening f2f32(f16) also preserves finiteness. */
+   nir_def *h_rtz = nir_f2f16_rtz(&b, f32_ubo);
+   nir_def *fin_rtz = nir_fmul_imm(&b, h_rtz, 0.0);
+   nir_def *fin_widen = nir_fmul_imm(&b, nir_f2f32(&b, h_rtz), 0.0);
+
+   /* Narrowing f2f32 from fp64 can overflow finite fp64 (> FLT_MAX) to +-Inf. */
+   nir_def *f64_ubo = nir_load_global_constant(&b, 1, 64, root);
+   nir_def *nan_f64 = nir_fmul_imm(&b, nir_f2f32(&b, f64_ubo), 0.0);
+
+   nir_tex_instr *t_rtne = emit_tex(
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nir_f2f32(&b, nan_rtne), nir_imm_float(&b, 0.5f)));
+   nir_tex_instr *t_def = emit_tex(
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nir_f2f32(&b, nan_def), nir_imm_float(&b, 0.5f)));
+   nir_tex_instr *t_rtz = emit_tex(
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nir_f2f32(&b, fin_rtz), fin_widen));
+   nir_tex_instr *t_f64 = emit_tex(
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nan_f64, nir_imm_float(&b, 0.5f)));
+
+   nir_def *sum = nir_fadd(&b, nir_fadd(&b, &t_rtne->def, &t_def->def),
+                           nir_fadd(&b, &t_rtz->def, &t_f64->def));
+   nir_store_output(&b, sum, nir_imm_int(&b, 0));
+
+   CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+   nir_validate_shader(b.shader, "after narrowing_float_overflow");
+   CHECK(coord_is_checked(t_rtne, 0) && !coord_is_checked(t_rtne, 1));
+   CHECK(coord_is_checked(t_def, 0) && !coord_is_checked(t_def, 1));
+   CHECK(!coord_is_checked(t_rtz, 0) && !coord_is_checked(t_rtz, 1));
+   CHECK(coord_is_checked(t_f64, 0) && !coord_is_checked(t_f64, 1));
+   CHECK(count_nan_sanitizers(b.shader) == 3u);
+   ralloc_free(b.shader);
+}
+
+static void
 check_drirc_option(const char *engine_name, bool expect_enabled)
 {
    struct hk_instance instance = {0};
@@ -564,6 +916,11 @@ main(void)
    test_components_tracked_apart_in_phis();
    test_negated_infinity_is_clamped();
    test_fast_math_clamp_is_kept();
+   test_soft_fault_bounded_ubo_vs_ssbo();
+   test_single_sided_clamp_arithmetic();
+   test_trig_exp2_and_fp16_int_conversions();
+   test_nonneg_fsqrt_and_positive_normalize_log_div();
+   test_narrowing_float_conversion_overflow();
    glsl_type_singleton_decref();
 
    check_drirc_option("DXVK", true);

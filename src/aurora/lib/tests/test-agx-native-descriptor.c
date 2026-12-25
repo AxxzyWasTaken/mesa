@@ -206,8 +206,7 @@ test_pbe_reconciled_profiles(void)
 {
    /* Gen10 compressed 2x/4x MSAA admits only the verified single-layer 2D MSAA
     * formats (RGBA8, R32_UINT, RGBA16 F/UI) and refuses arbitrary formats and
-    * compressed 2D MSAA arrays; G18G keeps its separate agx_pack_g18_native_pbe
-    * encoder untouched.
+    * compressed 2D MSAA arrays.
     */
    struct AGX_PBE pbe = {
       AGX_PBE_header,
@@ -231,16 +230,13 @@ test_pbe_reconciled_profiles(void)
    assert(agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &packed, &pbe));
 
    /* Unverified compressed Gen10 MSAA formats and 2D MSAA arrays remain
-    * refused on the generic Gen10 path; G18G keeps its own encoder path.
+    * refused.
     */
    struct AGX_PBE msaa_arr = pbe;
    msaa_arr.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY_MULTISAMPLED;
    msaa_arr.layers = 4;
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &packed,
                                &msaa_arr));
-   assert(agx_pack_g18_native_pbe(&packed, &msaa_arr));
-   msaa_arr.samples = AGX_SAMPLE_COUNT_8;
-   assert(!agx_pack_g18_native_pbe(&packed, &msaa_arr));
 
    struct AGX_PBE unverified_fmt = pbe;
    unverified_fmt.channels = AGX_CHANNELS_R11G11B10;
@@ -248,9 +244,8 @@ test_pbe_reconciled_profiles(void)
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &packed,
                                &unverified_fmt));
 
-   /* G18G admits single-sample 2D compressed Interchange scanout targets
-    * identically to Gen10, and rejects uncompressed/mipmapped/zero-stride
-    * Interchange shapes. */
+   /* Gen10 admits single-sample 2D compressed Interchange scanout targets, and
+    * rejects uncompressed/mipmapped/zero-stride Interchange shapes. */
    struct AGX_PBE ix = {
       AGX_PBE_header,
       .dimension = AGX_TEXTURE_DIMENSION_2D,
@@ -269,32 +264,27 @@ test_pbe_reconciled_profiles(void)
       .extended = true,
       .acceleration_buffer = UINT64_C(0x1001ec0000),
    };
-   struct agx_native_pbe_descriptor ix_gen10, ix_g18;
-   assert(agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &ix_gen10, &ix));
-   assert(agx_pack_g18_native_pbe(&ix_g18, &ix));
-   assert(memcmp(&ix_gen10, &ix_g18, sizeof(ix_g18)) == 0);
+   assert(agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &packed, &ix));
 
    struct AGX_PBE ix_10bit = ix;
    ix_10bit.channels = AGX_CHANNELS_R10G10B10A2;
-   assert(agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &ix_gen10, &ix_10bit));
-   assert(agx_pack_g18_native_pbe(&ix_g18, &ix_10bit));
-   assert(memcmp(&ix_gen10, &ix_g18, sizeof(ix_g18)) == 0);
+   assert(agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &packed, &ix_10bit));
 
    struct AGX_PBE ix_bad = ix;
    ix_bad.compressed = false;
    ix_bad.extended = false;
    ix_bad.acceleration_buffer = 0;
-   assert(!agx_pack_g18_native_pbe(&ix_g18, &ix_bad));
+   assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &packed, &ix_bad));
 
    ix_bad = ix;
    ix_bad.levels = 2;
-   assert(!agx_pack_g18_native_pbe(&ix_g18, &ix_bad));
+   assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &packed, &ix_bad));
 
    ix_bad = ix;
    ix_bad.stride = 0;
-   assert(!agx_pack_g18_native_pbe(&ix_g18, &ix_bad));
+   assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &packed, &ix_bad));
 
-      /* Gen10 admits sRGB stores and 16B-aligned uncompressed MSAA. */
+   /* Gen10 admits sRGB stores and 16B-aligned uncompressed MSAA. */
    struct AGX_PBE srgb2d = pbe;
    srgb2d.dimension = AGX_TEXTURE_DIMENSION_2D;
    srgb2d.samples = AGX_SAMPLE_COUNT_2;
@@ -870,8 +860,6 @@ test_descriptor_aliasing_rejected(void)
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &alias_pbe.out,
                                &alias_pbe.pbe));
    assert(memcmp(&alias_pbe, pbe_before, sizeof(pbe_before)) == 0);
-   assert(!agx_pack_g18_native_pbe(&alias_pbe.out, &alias_pbe.pbe));
-   assert(memcmp(&alias_pbe, pbe_before, sizeof(pbe_before)) == 0);
 
    union {
       struct agx_native_sampler_state state;
@@ -897,7 +885,7 @@ test_descriptor_aliasing_rejected(void)
    assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &adj_tex.out,
                                   &adj_tex.tex));
 
-   /* Negative + positive controls: Gen9, Gen10, and G18 PBE packers must
+   /* Negative + positive controls: Gen9 and Gen10 PBE packers must
     * reject dimensions/enums that would silently narrow into uint16_t/uint8_t. */
    const struct AGX_PBE base_pbe = {
       AGX_PBE_header,
@@ -916,44 +904,37 @@ test_descriptor_aliasing_rejected(void)
    struct agx_native_pbe_descriptor pbe_out;
    assert(agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &pbe_out, &base_pbe));
    assert(agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &pbe_out, &base_pbe));
-   assert(agx_pack_g18_native_pbe(&pbe_out, &base_pbe));
 
    struct AGX_PBE bad_pbe;
    bad_pbe = base_pbe;
    bad_pbe.width = 0x10040u;
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &pbe_out, &bad_pbe));
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &pbe_out, &bad_pbe));
-   assert(!agx_pack_g18_native_pbe(&pbe_out, &bad_pbe));
 
    bad_pbe = base_pbe;
    bad_pbe.height = 0x10040u;
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &pbe_out, &bad_pbe));
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &pbe_out, &bad_pbe));
-   assert(!agx_pack_g18_native_pbe(&pbe_out, &bad_pbe));
 
    bad_pbe = base_pbe;
    bad_pbe.channels = (enum agx_channels)0x128;
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &pbe_out, &bad_pbe));
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &pbe_out, &bad_pbe));
-   assert(!agx_pack_g18_native_pbe(&pbe_out, &bad_pbe));
 
    bad_pbe = base_pbe;
    bad_pbe.type = (enum agx_texture_type)0x100;
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &pbe_out, &bad_pbe));
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &pbe_out, &bad_pbe));
-   assert(!agx_pack_g18_native_pbe(&pbe_out, &bad_pbe));
 
    bad_pbe = base_pbe;
    bad_pbe.swizzle_r = (enum agx_channel)0x100;
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &pbe_out, &bad_pbe));
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &pbe_out, &bad_pbe));
-   assert(!agx_pack_g18_native_pbe(&pbe_out, &bad_pbe));
 
    bad_pbe = base_pbe;
    bad_pbe.swizzle_a = (enum agx_channel)0x103;
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_9, &pbe_out, &bad_pbe));
    assert(!agx_pack_native_pbe(AGX_DESCRIPTOR_GENERATION_10, &pbe_out, &bad_pbe));
-   assert(!agx_pack_g18_native_pbe(&pbe_out, &bad_pbe));
 }
 
 int

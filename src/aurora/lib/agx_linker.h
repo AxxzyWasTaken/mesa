@@ -178,7 +178,13 @@ struct agx_velem_key {
    uint8_t binding : 5;
 
    bool has_offset : 1;
-   uint8_t _pad0 : 7;
+
+   /* The stride is not known when linking. The base has it
+    * (AGX_ABI_VBO_BASE_STRIDE_SHIFT), counted in elements of the format the
+    * attribute is fetched with, or in bytes if it is unaligned.
+    */
+   bool stride_in_base : 1;
+   uint8_t _pad0 : 6;
    uint8_t _pad1;
 };
 static_assert(sizeof(struct agx_velem_key) == 12, "packed");
@@ -222,6 +228,9 @@ struct agx_vs_prolog_key {
    struct agx_robustness robustness;
 };
 
+/* A rectangle of the table that load_discard_rects_agx returns: 4 uint16_t */
+#define AGX_DISCARD_RECT_SIZE_B 8
+
 struct agx_fs_prolog_key {
    /* glSampleMask() mask */
    uint8_t api_sample_mask;
@@ -243,6 +252,12 @@ struct agx_fs_prolog_key {
 
    /* G17P rasterization samples its coverage updates are compiled for */
    uint8_t nr_samples;
+
+   /* Vulkan discard rectangles to test against, 0 without the test, and
+    * whether to discard outside of all of them instead of inside of any */
+   uint8_t discard_rects           : 4;
+   uint8_t discard_rects_inclusive : 1;
+   uint8_t pad                     : 3;
 
    /* If we emulate cull distance, the base offset for our allocated coefficient
     * registers so we don't interfere with the main shader.

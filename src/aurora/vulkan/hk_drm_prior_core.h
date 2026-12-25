@@ -258,6 +258,22 @@ hk_drm_g17p_tiling_drop_covered(uint64_t base, uint32_t vdm_before,
    return false;
 }
 
+/* Where tiling that names any render waits for the previous one
+ * (hk_sync_queue::ta_waits_previous), it waits for more than *cover records,
+ * which stops at what the render named. `waited` is the ordinal of the latest
+ * render whose tiling waited like that (0: none): every render before it had
+ * finished when its tiling kick started. A render whose whole prefix holds
+ * that render tiles after it, so its tiling need not name any of them again.
+ *
+ * Unlike a prefix under the cover, this one may only be left out of a render
+ * that cannot overflow the tiler heap. A partial render does not wait for the
+ * render its fragment half names, and named tiling is what holds it back. */
+static inline bool
+hk_drm_g17p_tiling_waited(uint64_t whole, uint64_t vertex, uint64_t waited)
+{
+   return vertex < waited && whole >= waited;
+}
+
 /* Whether a render goes as a staged render for its tiling render prefix alone
  * (vertex, narrower than whole), with the compute prefix the same for both
  * halves. DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS says that only the vertex

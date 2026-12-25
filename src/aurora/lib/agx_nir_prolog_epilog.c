@@ -311,6 +311,43 @@ agx_nir_lower_line_stipple(nir_shader *s)
    return nir_progress(true, b->impl, nir_metadata_control_flow);
 }
 
+/*
+ * Insert code into a fragment shader prolog for the discard rectangle test of
+ * VK_EXT_discard_rectangles. The rectangles come from a table in memory, so
+ * moving them does not need another prolog.
+ */
+static bool
+agx_nir_lower_discard_rects(nir_shader *s, unsigned count, bool inclusive)
+{
+   assert(s->info.stage == MESA_SHADER_FRAGMENT);
+
+   nir_builder b_ =
+      nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+   nir_builder *b = &b_;
+
+   nir_def *pixel = nir_load_pixel_coord(b);
+   nir_def *table = nir_load_discard_rects_agx(b);
+   nir_def *inside = nir_imm_false(b);
+
+   for (unsigned i = 0; i < count; ++i) {
+      nir_def *rect = nir_load_global_constant(
+         b, 4, 16, nir_iadd_imm(b, table, i * AGX_DISCARD_RECT_SIZE_B),
+         .align_mul = AGX_DISCARD_RECT_SIZE_B);
+      nir_def *in_rect =
+         nir_iand(b, nir_uge(b, pixel, nir_channels(b, rect, 0x3)),
+                  nir_ult(b, pixel, nir_channels(b, rect, 0xc)));
+
+      inside = nir_ior(b, inside,
+                       nir_iand(b, nir_channel(b, in_rect, 0),
+                                nir_channel(b, in_rect, 1)));
+   }
+
+   nir_demote_if(b, inclusive ? nir_inot(b, inside) : inside);
+   s->info.fs.uses_discard = true;
+
+   return nir_progress(true, b->impl, nir_metadata_control_flow);
+}
+
 static int
 map_vs_part_uniform(nir_intrinsic_instr *intr, unsigned nr_attribs,
                     unsigned uniform_base)
@@ -1395,12 +1432,21 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
     * one sample the write's word has no mask field at all, so there the kill
     * is the only thing that can hold the test back, as
     * fragment_operations.early_fragment.discard_no_early_fragment_tests_stencil
-    * depends on. A deferred epilog is cloned per sample after this point and
-    * coalesces its kills itself (agx_nir_hoist_g17p_zs_writes), so leave that
-    * shape alone. */
+    * depends on.
+    *
+    * A deferred epilog is cloned per sample after this point, and coalesces
+    * its kills itself (agx_nir_hoist_g17p_zs_writes). On AGX3B the coalesced
+    * kill still removes only some of the pixel's samples, and so tests the
+    * others at the interpolated depth before their depth is written. If the
+    * main shader exported its sample mask, each sample's depth/stencil word
+    * and colour stores leave out what the mask does: no kill there either.
+    * With only an API sample mask, the deferred shape stays as it is. */
+   const bool agx3b_sample_mask = key->g17p_tile_formats &&
+                                  !key->m5_coverage &&
+                                  key->link.sample_mask_after_force_early;
    const bool zs_carries_write_samples =
       (key->link.write_z || key->link.write_s) && key->nr_samples > 1 &&
-      !key->defer_monolithic_msaa;
+      (!key->defer_monolithic_msaa || agx3b_sample_mask);
 
    /* When the main shader or prolog already ran depth/stencil tests, a
     * multisampled epilog must not emit a hardware sample_mask kill: on AGX3B,
@@ -1986,6 +2032,22 @@ struct lower_epilog_ctx {
    bool preserve_alpha_one;
 };
 
+/* Does a sample-shaded shader leave its discards to the masks of the epilog's
+ * depth/stencil writes and colour stores? On AGX3B an update that kills some of
+ * a pixel's samples runs the depth/stencil tests on the others, at the
+ * interpolated depth. Killing each sample where it discards then tests the
+ * samples before the epilog writes the depth they should be tested with. */
+static bool
+sample_shaded_zs_masks_discards(const struct lower_epilog_ctx *ctx,
+                                const shader_info *info)
+{
+   const uint64_t zs = BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                       BITFIELD64_BIT(FRAG_RESULT_STENCIL);
+
+   return ctx->preserve_memory_demote && info->fs.uses_sample_shading &&
+          (info->outputs_written & zs);
+}
+
 static bool
 lower_output_to_epilog(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -2012,6 +2074,7 @@ lower_output_to_epilog(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (intr->intrinsic == nir_intrinsic_demote_samples &&
        (b->shader->info.fs.early_fragment_tests ||
         (ctx->preserve_memory_demote && b->shader->info.writes_memory) ||
+        sample_shaded_zs_masks_discards(ctx, &b->shader->info) ||
         (ctx->preserve_early_demote &&
          !b->shader->info.fs.uses_sample_shading &&
          (b->shader->info.outputs_written &
@@ -2386,6 +2449,13 @@ agx_nir_fs_prolog(nir_builder *b, const void *key_)
 
    if (key->line_stipple) {
       NIR_PASS(_, b->shader, agx_nir_lower_line_stipple);
+   }
+
+   /* Last, so that it runs first: the discard rectangle test precedes all
+    * other fragment operations, including the count of invocations. */
+   if (key->discard_rects) {
+      NIR_PASS(_, b->shader, agx_nir_lower_discard_rects, key->discard_rects,
+               key->discard_rects_inclusive);
    }
 
    /* A read-only early-reject prolog has no coverage to change: it only asks
