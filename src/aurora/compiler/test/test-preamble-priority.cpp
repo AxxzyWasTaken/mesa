@@ -1315,3 +1315,170 @@ TEST_F(PreamblePriority, Agx3cSaturatedPreambleFavorsLoopUsedLoadAndAddrPack)
    EXPECT_GT(main_loads(b.shader, 1), 0u);
    ralloc_free(b.shader);
 }
+
+/* Non-speculatable uniform loads in a loop header execute unconditionally on
+ * iteration 0 and hoist into the preamble across all GPU families (AGX2,
+ * AGX3B, AGX3C, AGX3D), while non-speculatable loads after a conditional break
+ * remain in the main shader. */
+TEST_F(PreamblePriority, LoopHeaderNonSpeculatableLoadsHoistAcrossAllTargets)
+{
+   const struct {
+      const char *name;
+      bool g17p, agx3c, agx3d;
+   } targets[] = {
+      {"AGX2", false, false, false},
+      {"AGX3B", true, false, false},
+      {"AGX3C", true, true, false},
+      {"AGX3D", true, true, true},
+   };
+
+   for (const auto &t : targets) {
+      SCOPED_TRACE(t.name);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "loop_header_hoist");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *dyn_idx = nir_load_preamble(&b, 1, 32, .base = 4);
+
+      nir_push_loop(&b);
+      /* Non-speculatable UBO load and dynamic-uniform-indexed constant load in
+       * the loop header (before any break). */
+      nir_def *hdr_ubo = ubo_load(&b, 4, 64);
+      nir_def *hdr_const = nir_load_constant_agx(
+         &b, 4, 32, root, dyn_idx,
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER),
+         .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      consume(&b, nir_iadd(&b, hdr_ubo, hdr_const));
+      nir_push_if(&b, nir_ieq_imm(&b, gid, 0));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      /* Non-speculatable UBO load AFTER a conditional break must stay in main. */
+      consume(&b, ubo_load(&b, 2, 128));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+
+      unsigned sizes[] = {8, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble_ex(b.shader, sizes, t.g17p, t.agx3c,
+                                          t.agx3d, NULL));
+      nir_validate_shader(b.shader, "loop header hoist");
+      EXPECT_EQ(main_loads(b.shader, 4), 0u);
+      EXPECT_EQ(main_const_agx_loads(b.shader, 4), 0u);
+      EXPECT_EQ(main_loads(b.shader, 2), 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Rotated loop (uniform if guarding a loop or nested loop): hoisting a
+ * non-speculatable load from the loop header reconstructs the enclosing uniform
+ * if in the preamble so no out-of-bounds speculation occurs when the uniform
+ * guard is false. */
+TEST_F(PreamblePriority, LoopHeaderInsideUniformIfReconstructsGuardInPreamble)
+{
+   for (bool nested : {false, true}) {
+      SCOPED_TRACE(nested ? "nested" : "single");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "loop_under_uniform_if");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *guard = nir_ine_imm(&b, ubo_load(&b, 1, 0), 0);
+
+      nir_push_if(&b, guard);
+      nir_push_loop(&b);
+      if (nested)
+         nir_push_loop(&b);
+      nir_def *v = ubo_load(&b, 4, 64);
+      consume(&b, v);
+      consume(&b, nir_iadd(&b, nir_channel(&b, v, 0), gid));
+      nir_push_if(&b, nir_ieq_imm(&b, gid, 0));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      if (nested) {
+         nir_pop_loop(&b, NULL);
+         /* Post-inner-loop non-speculatable load must NOT hoist. */
+         consume(&b, ubo_load(&b, 2, 128));
+         nir_jump(&b, nir_jump_break);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_pop_if(&b, NULL);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(
+         agx_nir_opt_preamble_ex(b.shader, sizes, true, true, false, NULL));
+      nir_validate_shader(b.shader, "loop under uniform if");
+      EXPECT_EQ(main_loads(b.shader, 4), 0u);
+      if (nested)
+         EXPECT_EQ(main_loads(b.shader, 2), 1u);
+      nir_function_impl *pre = nir_shader_get_preamble(b.shader);
+      EXPECT_GE(count_preamble_ifs(&pre->body), 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Negative safety checks for loop-header preamble hoisting: loads after a
+ * terminate_if in the loop header, inside a loop under a divergent if, or
+ * depending on a loop phi must NOT hoist. */
+TEST_F(PreamblePriority, LoopHeaderNegativeSafetyPostAbortAndDivergentIf)
+{
+   /* 1. Post-terminate_if load in loop header stays in main. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "loop_header_terminate");
+      nir_def *x = nir_channel(&b, nir_load_frag_coord(&b), 0);
+      nir_push_loop(&b);
+      nir_terminate_if(&b, nir_flt_imm(&b, x, 0.0f));
+      consume(&b, ubo_load(&b, 4, 64));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      agx_nir_opt_preamble(b.shader, sizes, true, false, NULL);
+      nir_validate_shader(b.shader, "post-terminate loop header");
+      EXPECT_EQ(main_loads(b.shader, 4), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Loop inside divergent if: non-speculatable header load stays in main. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "loop_in_divergent_if");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_push_if(&b, nir_ine_imm(&b, gid, 0));
+      nir_push_loop(&b);
+      consume(&b, ubo_load(&b, 4, 64));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+      nir_pop_if(&b, NULL);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      agx_nir_opt_preamble(b.shader, sizes, true, true, NULL);
+      nir_validate_shader(b.shader, "loop in divergent if");
+      EXPECT_EQ(main_loads(b.shader, 4), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Loop-phi-dependent load in loop header stays in main. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "loop_phi_header");
+      nir_variable *iv =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      nir_def *i = nir_load_var(&b, iv);
+      nir_def *v = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
+                                nir_ishl_imm(&b, i, 4), .align_mul = 4,
+                                .range = 1 << 16);
+      consume(&b, v);
+      nir_def *next = nir_iadd_imm(&b, i, 1);
+      nir_store_var(&b, iv, next, 1);
+      nir_break_if(&b, nir_uge_imm(&b, next, 4));
+      nir_pop_loop(&b, NULL);
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      agx_nir_opt_preamble(b.shader, sizes, true, true, NULL);
+      nir_validate_shader(b.shader, "loop phi header");
+      EXPECT_EQ(main_loads(b.shader, 4), 1u);
+      ralloc_free(b.shader);
+   }
+}
