@@ -388,6 +388,71 @@ TEST(FactorBlends, ArbitraryFactorMultiChannel)
    ralloc_free(b.shader);
 }
 
+/* Multiply f[0..n) as a left-associative chain or as a balanced tree. */
+static nir_def *
+emit_product(nir_builder *b, nir_def *const *f, unsigned n, bool balanced)
+{
+   if (n == 1)
+      return f[0];
+   const unsigned left = balanced ? (n + 1) / 2 : n - 1;
+   nir_def *l = emit_product(b, f, left, balanced);
+   nir_def *r = emit_product(b, f + left, n - left, balanced);
+   return nir_fmul(b, l, r);
+}
+
+/* An arm with more factors than the pass can list must keep all of them. */
+TEST(FactorBlends, LongProductKeepsEveryFactor)
+{
+   for (unsigned n = 6; n <= 9; ++n) {
+      for (unsigned shape = 0; shape < 4; ++shape) {
+         const bool balanced = shape & 1;
+         const bool second_arm = shape & 2;
+         SCOPED_TRACE(testing::Message()
+                      << n << " factors, " << (balanced ? "tree" : "chain")
+                      << ", arm " << second_arm);
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "long-product-mix");
+
+         /* The data of a channel times n - 1 weights that all channels share. */
+         std::unordered_map<unsigned, float> in = {{0, 0.375f}};
+         nir_def *t = load_f32_arg(&b, 0);
+         nir_def *f[9];
+         for (unsigned i = 1; i < n; ++i) {
+            f[i] = load_f32_arg(&b, i);
+            in[i * 4] = i & 1 ? 0.5f + 0.0625f * i : 1.5f + 0.0625f * i;
+         }
+
+         for (unsigned ch = 0; ch < 3; ++ch) {
+            f[0] = load_f32_arg(&b, 16 + ch * 2);
+            nir_def *other = load_f32_arg(&b, 17 + ch * 2);
+            in[(16 + ch * 2) * 4] = 0.75f + ch;
+            in[(17 + ch * 2) * 4] = 0.25f + ch;
+
+            nir_def *product = emit_product(&b, f, n, balanced);
+            nir_def *v0 = second_arm ? other : product;
+            nir_def *v1 = second_arm ? product : other;
+            nir_def *out =
+               nir_ffma(&b, t, nir_fadd(&b, v1, nir_fneg(&b, v0)), v0);
+            nir_store_global(&b, out, nir_imm_int64(&b, ch * 4), .align_mul = 4);
+         }
+
+         auto ref = eval_nir_stores(b.shader, in);
+         const bool progress = agx_nir_opt_factor_blends(b.shader);
+         if (n == 6) {
+            EXPECT_TRUE(progress);
+         }
+
+         auto got = eval_nir_stores(b.shader, in);
+         for (unsigned ch = 0; ch < 3; ++ch)
+            EXPECT_NEAR(got[ch * 4], ref[ch * 4], 1e-5f) << "ch=" << ch;
+
+         nir_validate_shader(b.shader, "long-product-mix");
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 TEST(FactorBlends, RespectsExactAndPrecisionFlags)
 {
    const unsigned ctrls[] = {

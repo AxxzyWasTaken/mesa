@@ -1156,8 +1156,9 @@ scalar_use_count(nir_scalar s)
 }
 
 /* Peel a closed chain of fast-math fmul instructions feeding a mix arm into
- * a list of leaf factors, plus a sign and peeled-multiply count. */
-static void
+ * a list of leaf factors, plus a sign and peeled-multiply count. Returns false
+ * if the list is too short for all of them. */
+static bool
 peel_arm_factors(nir_scalar v, bool v_dead, nir_block *block,
                  nir_scalar *factors, unsigned *n_factors,
                  unsigned *peeled_muls, bool *neg)
@@ -1174,13 +1175,17 @@ peel_arm_factors(nir_scalar v, bool v_dead, nir_block *block,
                 def_used_only_by_pair(s0.def, &alu->instr, NULL);
       bool d1 = !nir_scalar_is_const(s1) &&
                 def_used_only_by_pair(s1.def, &alu->instr, NULL);
-      peel_arm_factors(s0, d0, block, factors, n_factors, peeled_muls, neg);
-      peel_arm_factors(s1, d1, block, factors, n_factors, peeled_muls, neg);
-      return;
+      return peel_arm_factors(s0, d0, block, factors, n_factors, peeled_muls,
+                              neg) &&
+             peel_arm_factors(s1, d1, block, factors, n_factors, peeled_muls,
+                              neg);
    }
 
-   if (*n_factors < MAX_ARM_FACTORS)
-      factors[(*n_factors)++] = v;
+   if (*n_factors >= MAX_ARM_FACTORS)
+      return false;
+
+   factors[(*n_factors)++] = v;
+   return true;
 }
 
 /* Split peeled factors of one arm into a single data leaf and sorted weight
@@ -1192,8 +1197,9 @@ classify_arm(nir_scalar v, bool v_dead, nir_block *block, struct mix_arm *arm)
    unsigned n = 0;
    arm->peeled_muls = 0;
    arm->neg = false;
-   peel_arm_factors(v, v_dead, block, factors, &n, &arm->peeled_muls,
-                    &arm->neg);
+   if (!peel_arm_factors(v, v_dead, block, factors, &n, &arm->peeled_muls,
+                         &arm->neg))
+      return false;
 
    if (n == 0)
       return false;
