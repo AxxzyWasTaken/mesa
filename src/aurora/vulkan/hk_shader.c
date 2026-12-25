@@ -13154,8 +13154,8 @@ struct agx_gen1_ray_query_layout
 hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir)
 {
    const bool position_fetch =
-      dev->vk.enabled_features.rayTracingPositionFetch &&
-      dev->gen1_vertex_directory != NULL;
+      dev->vk.enabled_features.rayTracingPositionFetch ||
+      dev->vk.enabled_features.rayTracingInvocationReorder;
    /* Compute dispatches own a dedicated CDM kick whose SCS layout can be
     * selected per dispatch without sharing per-core SCS[0x600c] across
     * concurrent draws. Graphics stages stay on the 304 B/thread candidate

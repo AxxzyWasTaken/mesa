@@ -515,7 +515,6 @@ struct hk_device {
    struct hk_gen1_sparse_table gen1_as_table_pages;
    struct hk_gen1_sparse_table gen1_as_metadata_pages;
    struct hk_gen1_sparse_table gen1_as_address_pages;
-   struct hk_gen1_sparse_table gen1_vertex_directory_pages;
    struct agx_bo *gen1_as_metadata;
    struct agx_bo *gen1_as_addresses;
    struct agx_bo *gen1_as_window_roots;
@@ -527,7 +526,6 @@ struct hk_device {
    struct agx_bo *gen1_rq_state;
    struct agx_bo *gen1_rq_compact_state;
    struct agx_va *gen1_rq_code_alias;
-   struct agx_bo *gen1_vertex_directory;
    uint64_t *gen1_rq_maps;
    unsigned gen1_rq_bound_maps;
    uint8_t gen1_rq_uniforms[320];

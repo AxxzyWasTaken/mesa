@@ -438,15 +438,15 @@ check_program(const struct compact_spec *spec,
 }
 
 /* The triangle leaf leaves out its candidate-queue code: the
- * enqueue block 258..423 (op 257 branches over it), and the queue-full
- * check 440..448 with the end 457 that closes it. Ops 449..456 between
+ * enqueue block 261..426 (op 260 branches over it), and the queue-full
+ * check 443..451 with the end 460 that closes it. Ops 452..459 between
  * them stay: they pick the leaf action and update the hit word at query
  * offset 260 (mesa#2924). The instance pointers move from 8960/9152 to
  * 2432/2624. */
 static const struct op_range triangle_omit[] = {
-   {258, 423},
-   {440, 448},
-   {457, 457},
+   {261, 426},
+   {443, 451},
+   {460, 460},
 };
 static const unsigned triangle_rebase[] = {8960, 8964, 9152, 9156};
 
@@ -548,10 +548,10 @@ main(void)
       return 1;
    }
 
-   /* Compact triangle replaces op 424 (clr r19 on the non-opaque arm) with a
+   /* Compact triangle replaces op 427 (clr r19 on the non-opaque arm) with a
     * 16-bit zeroing AND carrying scoreboard wait mask 0x3f so ops 158/159
-    * (r18/r74) have completed before op 426 despite omitting ops 258..423. */
-   struct op_replace triangle_replace[1] = {{.op = 424}};
+    * (r18/r74) have completed before op 429 despite omitting ops 261..426. */
+   struct op_replace triangle_replace[1] = {{.op = 427}};
    if (!agx3_alu_bit_imm(ENC, AGX3_ALU_BAND, true, 19, 19, 0,
                          AGX3_ALU_HINT_NONE, 0x3f,
                          triangle_replace[0].bytes,
