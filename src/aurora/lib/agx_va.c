@@ -28,6 +28,18 @@ agx_vma_heap(struct agx_device *dev, enum agx_va_flags flags,
    return &dev->main_heap;
 }
 
+static uint64_t
+agx_vma_heap_alloc_range(struct util_vma_heap *heap, uint64_t size_B,
+                         uint64_t align_B, enum agx_va_flags flags)
+{
+   const bool high = heap->alloc_high;
+   if (flags & AGX_VA_LOW)
+      heap->alloc_high = false;
+   const uint64_t addr = util_vma_heap_alloc(heap, size_B, align_B);
+   heap->alloc_high = high;
+   return addr;
+}
+
 struct agx_va *
 agx_va_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
              enum agx_va_flags flags, uint64_t fixed_va)
@@ -44,6 +56,8 @@ agx_va_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
       return NULL;
    if (is_fixed && (fixed_va & (align_B - 1)) != 0)
       return NULL;
+
+   const uint64_t req_size_B = size_B;
 
    /* All allocations need a guard at the end to prevent overreads.
     *
@@ -72,6 +86,17 @@ agx_va_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
       dev->extra_heap_initialized &&
       !(flags & (AGX_VA_USC | AGX_VA_CAPTURE_REPLAY | AGX_VA_FIXED |
                  AGX_VA_LOW | AGX_VA_SPARSE_ALIAS));
+   /* Promote >= 2 MiB non-fixed user and sparse VA allocations to 2 MiB
+    * alignment so drm/aurora can coalesce 128 x 16 KiB UAT PTEs via arm64
+    * PTE_CONT (covering sparse buffers/images, DMA-BUF/FD imports, host-ptr
+    * imports, Gallium resources, and large internal slabs in addition to
+    * VkDeviceMemory). Keep fixed addresses, AGX_VA_USC (compact 2-4 GiB
+    * shader window), and AGX_VA_CAPTURE_REPLAY (16 GiB replay heap) on the
+    * caller's alignment, and fall back cleanly to align_B if 2 MiB-aligned
+    * VA space is exhausted. */
+   const bool try_huge =
+      !is_fixed && !(flags & (AGX_VA_USC | AGX_VA_CAPTURE_REPLAY)) &&
+      req_size_B >= AGX_VA_HUGE_ALIGN && align_B < AGX_VA_HUGE_ALIGN;
 
    {
       simple_mtx_lock(lock);
@@ -79,15 +104,23 @@ agx_va_alloc(struct agx_device *dev, uint64_t size_B, uint64_t align_B,
          if (util_vma_heap_alloc_addr(heap, fixed_va, size_B))
             addr = fixed_va;
       } else {
-         const bool high = heap->alloc_high;
-         if (flags & AGX_VA_LOW)
-            heap->alloc_high = false;
-         addr = util_vma_heap_alloc(heap, size_B, align_B);
-         heap->alloc_high = high;
-         if (addr == 0 && allow_extra) {
-            addr = util_vma_heap_alloc(&dev->extra_heap, size_B, align_B);
-            if (addr != 0)
-               flags |= AGX_VA_EXTRA;
+         if (try_huge) {
+            addr = agx_vma_heap_alloc_range(heap, size_B, AGX_VA_HUGE_ALIGN,
+                                            flags);
+            if (addr == 0 && allow_extra) {
+               addr = util_vma_heap_alloc(&dev->extra_heap, size_B,
+                                          AGX_VA_HUGE_ALIGN);
+               if (addr != 0)
+                  flags |= AGX_VA_EXTRA;
+            }
+         }
+         if (addr == 0) {
+            addr = agx_vma_heap_alloc_range(heap, size_B, align_B, flags);
+            if (addr == 0 && allow_extra) {
+               addr = util_vma_heap_alloc(&dev->extra_heap, size_B, align_B);
+               if (addr != 0)
+                  flags |= AGX_VA_EXTRA;
+            }
          }
       }
       simple_mtx_unlock(lock);

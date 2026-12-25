@@ -108,7 +108,7 @@ agx_virtio_bo_alloc(struct agx_device *dev, size_t size, size_t align,
 
    bo->dev = dev;
    bo->size = size;
-   bo->align = align;
+   bo->align = agx_bo_va_align(size, align, va);
    bo->flags = flags;
    bo->handle = handle;
    bo->prime_fd = -1;

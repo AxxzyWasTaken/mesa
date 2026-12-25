@@ -808,13 +808,14 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    bo->prime_fd = -1;
 
    enum agx_va_flags va_flags = flags & AGX_BO_LOW_VA ? AGX_VA_USC : 0;
-   bo->va = va ?: agx_va_alloc(dev, size, bo->align, va_flags, 0);
+   bo->va = va ?: agx_va_alloc(dev, size, align, va_flags, 0);
    if (!bo->va) {
       fprintf(stderr, "Failed to allocate BO VMA\n");
       agx_bo_free(dev, bo);
       errno = ENOSPC;
       return NULL;
    }
+   bo->align = agx_bo_va_align(size, align, bo->va);
 
    uint32_t bind = DRM_ASAHI_BIND_READ;
    if (!(flags & AGX_BO_READONLY)) {
@@ -935,12 +936,13 @@ agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
    if (dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE))
       agxdecode_track_alloc(dev->agxdecode, bo);
 
-   bo->va = agx_va_alloc(dev, size, bo->align, 0, 0);
+   bo->va = agx_va_alloc(dev, size, align, 0, 0);
    if (!bo->va) {
       agx_bo_free(dev, bo);
       errno = ENOMEM;
       return NULL;
    }
+   bo->align = agx_bo_va_align(size, align, bo->va);
 
    uint32_t bind = DRM_ASAHI_BIND_READ;
    if (!(flags & AGX_BO_READONLY))
@@ -1065,7 +1067,7 @@ agx_bo_import(struct agx_device *dev, int fd)
          goto error;
 
       p_atomic_set(&bo->refcnt, 1);
-      bo->va = agx_va_alloc(dev, bo->size, bo->align, 0, 0);
+      bo->va = agx_va_alloc(dev, bo->size, AIL_PAGESIZE, 0, 0);
 
       if (!bo->va) {
          fprintf(
@@ -1074,6 +1076,7 @@ agx_bo_import(struct agx_device *dev, int fd)
             (long long)bo->size);
          goto error;
       }
+      bo->align = agx_bo_va_align(bo->size, AIL_PAGESIZE, bo->va);
 
       if (dev->is_virtio) {
          bo->uapi_handle = vdrm_handle_to_res_id(dev->vdrm, bo->handle);

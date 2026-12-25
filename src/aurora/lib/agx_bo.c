@@ -295,6 +295,13 @@ agx_bo_cache_advise_willneed(struct agx_device *dev, struct agx_bo *bo)
    return retained;
 }
 
+static bool
+agx_bo_cache_entry_is_huge(const struct agx_bo *entry)
+{
+   return entry->align >= AGX_VA_HUGE_ALIGN ||
+          (entry->va && (entry->va->addr & (AGX_VA_HUGE_ALIGN - 1)) == 0);
+}
+
 /* Whether a cached BO can serve this request. Keep <= 2x oversize reuse for
  * sub-MiB bucketed BOs, and tighten >= 1 MiB reuse to <= 1.25x so multi-MiB
  * allocations do not waste up to 100% of their size in internal fragmentation. */
@@ -302,7 +309,11 @@ static bool
 agx_bo_cache_entry_fits(const struct agx_bo *entry, size_t size, size_t align,
                         uint32_t flags)
 {
-   if (entry->size < size || entry->flags != flags || align > entry->align)
+   if (entry->size < size || entry->flags != flags)
+      return false;
+   if (align > entry->align &&
+       (!entry->va || !util_is_power_of_two_nonzero64(align) ||
+        (entry->va->addr & (align - 1)) != 0))
       return false;
 
    const size_t max_size =
@@ -317,7 +328,7 @@ agx_bo_cache_entry_fits(const struct agx_bo *entry, size_t size, size_t align,
 
 static bool
 agx_bo_cache_entry_better(const struct agx_bo *entry,
-                          const struct agx_bo *best)
+                          const struct agx_bo *best, size_t size)
 {
    if (!best)
       return true;
@@ -327,6 +338,14 @@ agx_bo_cache_entry_better(const struct agx_bo *entry,
       return true;
    if (entry->purgeable && !best->purgeable)
       return false;
+   /* For >= 2 MiB requests, prefer 2 MiB-aligned cached BOs over fallback-
+    * aligned ones so callers requesting only page alignment keep PTE_CONT. */
+   if (size >= AGX_VA_HUGE_ALIGN) {
+      const bool entry_huge = agx_bo_cache_entry_is_huge(entry);
+      const bool best_huge = agx_bo_cache_entry_is_huge(best);
+      if (entry_huge != best_huge)
+         return entry_huge;
+   }
    /* Prefer the tightest size fit (strictly smaller keeps LIFO warmth on ties). */
    return entry->size < best->size;
 }
@@ -369,9 +388,11 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
          unsigned scanned = 0;
          list_for_each_entry(struct agx_bo, entry, bucket, bucket_link) {
             if (agx_bo_cache_entry_fits(entry, size, align, flags)) {
-               if (agx_bo_cache_entry_better(entry, candidate)) {
+               if (agx_bo_cache_entry_better(entry, candidate, size)) {
                   candidate = entry;
-                  if (entry->size == size && !entry->purgeable)
+                  if (entry->size == size && !entry->purgeable &&
+                      (size < AGX_VA_HUGE_ALIGN ||
+                       agx_bo_cache_entry_is_huge(entry)))
                      break;
                }
             }
@@ -395,6 +416,8 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
       }
 
       /* This one works, use it */
+      if (align > candidate->align)
+         candidate->align = align;
       bo = candidate;
       break;
    }

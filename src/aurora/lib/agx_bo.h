@@ -68,6 +68,11 @@ enum agx_bo_flags {
    AGX_BO_GPU_CACHED = 1 << 11,
 };
 
+/* ARM64 16 KiB PTE_CONT contiguous block size (128 x 16 KiB pages = 2 MiB).
+ * Aligning >= 2 MiB GPU VAs to 2 MiB lets drm/aurora coalesce contiguous UAT
+ * mappings into 2 MiB TLB entries. */
+#define AGX_VA_HUGE_ALIGN (UINT64_C(2) << 20)
+
 enum agx_va_flags {
    /* VA must be inside the USC region, otherwise unrestricted. */
    AGX_VA_USC = (1 << 0),
@@ -104,6 +109,20 @@ struct agx_va {
    bool guard_bound;
    bool ro_guard_bound;
 };
+
+/* Effective GPU VA alignment achieved for a BO: when agx_va_alloc() promoted a
+ * >= 2 MiB user-heap VA to AGX_VA_HUGE_ALIGN, record that alignment on the BO
+ * so BO-cache lookups for 2 MiB-aligned requests can reuse it without a miss.
+ */
+static inline size_t
+agx_bo_va_align(size_t size, size_t req_align, const struct agx_va *va)
+{
+   if (va && size >= AGX_VA_HUGE_ALIGN && req_align < AGX_VA_HUGE_ALIGN &&
+       !(va->flags & (AGX_VA_USC | AGX_VA_CAPTURE_REPLAY)) &&
+       (va->addr & (AGX_VA_HUGE_ALIGN - 1)) == 0)
+      return AGX_VA_HUGE_ALIGN;
+   return req_align;
+}
 
 struct agx_ptr {
    /* If CPU mapped, CPU address. NULL if not mapped */

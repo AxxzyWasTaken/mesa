@@ -1288,6 +1288,53 @@ main(void)
       hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
    }
 
+   /* Large (>= 2 MiB) DMA-BUF FD imports, host-pointer imports, and ordinary
+    * VkDeviceMemory allocations must stay 2 MiB VA aligned even when guard
+    * pages sit between consecutive allocations. */
+   {
+      const uint64_t saved_guard = dev->dev.guard_size;
+      const uint64_t saved_import_size = import_size;
+      dev->dev.guard_size = AIL_PAGESIZE;
+      import_size = 16 * MIB;
+
+      void *host_buf = mmap(NULL, 16 * MIB, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      assert(host_buf != MAP_FAILED);
+
+      VkDeviceMemory fd_mems[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+      VkDeviceMemory host_mems[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+      for (unsigned i = 0; i < 2; ++i) {
+         const VkImportMemoryFdInfoKHR fd_info = {
+            .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+            .fd = open("/dev/null", O_RDONLY | O_CLOEXEC),
+         };
+         assert(fd_info.fd >= 0);
+         const VkMemoryAllocateInfo fd_ai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = &fd_info,
+            .allocationSize = 16 * MIB,
+         };
+         assert(hk_AllocateMemory(hk_device_to_handle(dev), &fd_ai, &allocator,
+                                  &fd_mems[i]) == VK_SUCCESS);
+         assert((hk_device_memory_from_handle(fd_mems[i])->bo->va->addr &
+                 (AGX_VA_HUGE_ALIGN - 1)) == 0);
+
+         assert(alloc_host(dev, host_buf, 16 * MIB, &host_mems[i]) ==
+                VK_SUCCESS);
+         assert((hk_device_memory_from_handle(host_mems[i])->bo->va->addr &
+                 (AGX_VA_HUGE_ALIGN - 1)) == 0);
+      }
+
+      for (unsigned i = 0; i < 2; ++i) {
+         hk_FreeMemory(hk_device_to_handle(dev), host_mems[i], &allocator);
+         hk_FreeMemory(hk_device_to_handle(dev), fd_mems[i], &allocator);
+      }
+      munmap(host_buf, 16 * MIB);
+      import_size = saved_import_size;
+      dev->dev.guard_size = saved_guard;
+   }
+
    /* Warm BO-cache reuse across 4 KiB..64 MiB must issue zero VM_BINDs
     * (ordinary VkDeviceMemory does not bind a sparse read-only shadow),
     * isolate memory types by BO flags, and reset cleanly on cache eviction. */

@@ -466,7 +466,7 @@ create_ok:
 
    bo->dev = dev;
    bo->size = gc.size;
-   bo->align = align;
+   bo->align = agx_bo_va_align(size, align, va);
    bo->flags = flags;
    bo->handle = bo->uapi_handle = gc.handle;
    bo->prime_fd = -1;

@@ -723,7 +723,8 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
          hk_host_maps_inspect_self(host_info->pHostPointer, aligned_size,
                                    &host_maps_before_pin);
       /* D3D12 promises 64 KiB alignment for heap addresses, including heaps
-       * opened over host memory, and this costs only virtual address space. */
+       * opened over host memory, and this costs only virtual address space.
+       * agx_va_alloc() promotes >= 2 MiB allocations to 2 MiB with fallback. */
       mem->bo = agx_bo_import_host_ptr(&dev->dev, host_info->pHostPointer,
                                        pAllocateInfo->allocationSize,
                                        64 * 1024, access);
@@ -784,7 +785,7 @@ hk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
        * only virtual address space. Align large allocations to 2 MiB so UAT
        * can emit ARM64 PTE_CONT descriptors. */
       const uint32_t va_align =
-         aligned_size >= (2u << 20) ? (2u << 20) : 64 * 1024;
+         aligned_size >= AGX_VA_HUGE_ALIGN ? AGX_VA_HUGE_ALIGN : 64 * 1024;
       if (capture_replay) {
          /* Not from the cache, but as in agx_bo_create_checked(), idle cached
           * BOs must not be why it fails: evict them and ask once more. */

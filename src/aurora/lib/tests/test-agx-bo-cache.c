@@ -84,6 +84,7 @@ mock_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    if (mock.alloc_va) {
       bo->va = agx_va_alloc(dev, size, align, 0, 0);
       assert(bo->va != NULL);
+      bo->align = agx_bo_va_align(size, align, bo->va);
    }
    return bo;
 }
@@ -2745,6 +2746,338 @@ test_zero_on_reuse_cache_interop(void)
    finish_mock_device(&dev);
 }
 
+static void
+test_va_huge_align_promotion_and_fallback(void)
+{
+   /* 1. Sequential >= 2 MiB allocations interleaved with guard pages and small
+    *    allocations stay 2 MiB aligned with zero overlaps, while < 2 MiB
+    *    allocations reuse trailing gaps above guard pages. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      const uint64_t initial_free = dev.main_heap.free_size;
+
+      const struct {
+         uint64_t size;
+         uint64_t align;
+         enum agx_va_flags flags;
+      } seq[] = {
+         { 16 * MIB, AIL_PAGESIZE, 0 },
+         { 64 * 1024, AIL_PAGESIZE, 0 },
+         { 16 * MIB, 64 * 1024, 0 },
+         { AIL_PAGESIZE, AIL_PAGESIZE, 0 },
+         { 2 * MIB, AIL_PAGESIZE, 0 },
+         { MIB, AIL_PAGESIZE, 0 },
+         { 4 * MIB, AIL_PAGESIZE, AGX_VA_LOW },
+         { 16 * MIB, 64 * 1024, AGX_VA_LOW },
+         { 64 * MIB, AIL_PAGESIZE, 0 },
+         { 2 * MIB, AIL_PAGESIZE, AGX_VA_SPARSE_ALIAS },
+         { 16 * MIB, 64 * 1024, AGX_VA_SPARSE_ALIAS },
+         { AGX_VA_HUGE_ALIGN - AIL_PAGESIZE, AIL_PAGESIZE, 0 },
+      };
+
+      struct agx_va *vas[ARRAY_SIZE(seq)] = { 0 };
+      for (unsigned i = 0; i < ARRAY_SIZE(seq); ++i) {
+         vas[i] = agx_va_alloc(&dev, seq[i].size, seq[i].align, seq[i].flags, 0);
+         CHECK(vas[i] != NULL);
+         CHECK((vas[i]->addr & (seq[i].align - 1)) == 0);
+         CHECK(vas[i]->size_B == seq[i].size + dev.guard_size);
+         if (seq[i].size >= AGX_VA_HUGE_ALIGN) {
+            CHECK((vas[i]->addr & (AGX_VA_HUGE_ALIGN - 1)) == 0);
+            if (seq[i].flags & AGX_VA_SPARSE_ALIAS) {
+               const uint64_t ro = agx_rw_addr_to_ro(&dev, vas[i]->addr);
+               CHECK((ro & (AGX_VA_HUGE_ALIGN - 1)) == 0);
+            }
+         }
+         for (unsigned j = 0; j < i; ++j) {
+            CHECK(vas[i]->addr + vas[i]->size_B <= vas[j]->addr ||
+                  vas[j]->addr + vas[j]->size_B <= vas[i]->addr);
+         }
+      }
+
+      /* Free middle 16 MiB slots and reallocate: reuse stays 2 MiB aligned. */
+      agx_va_free(&dev, vas[0], false);
+      agx_va_free(&dev, vas[2], false);
+      vas[0] = agx_va_alloc(&dev, 16 * MIB, AIL_PAGESIZE, 0, 0);
+      vas[2] = agx_va_alloc(&dev, 16 * MIB, 64 * 1024, 0, 0);
+      CHECK(vas[0] != NULL && (vas[0]->addr & (AGX_VA_HUGE_ALIGN - 1)) == 0);
+      CHECK(vas[2] != NULL && (vas[2]->addr & (AGX_VA_HUGE_ALIGN - 1)) == 0);
+
+      for (unsigned i = 0; i < ARRAY_SIZE(seq); ++i)
+         agx_va_free(&dev, vas[i], false);
+      CHECK(dev.main_heap.free_size == initial_free);
+      finish_mock_device(&dev);
+   }
+
+   /* 2. Small allocations pack into the trailing (2 MiB - guard_size) gap left
+    *    above a 2 MiB BO, and (2 MiB - guard_size) is NOT promoted despite
+    *    total size_B == 2 MiB after adding guard_size. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      util_vma_heap_finish(&dev.main_heap);
+      const uint64_t base = UINT64_C(0x2000000000);
+      util_vma_heap_init(&dev.main_heap, base, 4 * MIB);
+      dev.main_heap_base = base;
+      dev.main_heap_size = 4 * MIB;
+
+      struct agx_va *big = agx_va_alloc(&dev, 2 * MIB, AIL_PAGESIZE, 0, 0);
+      CHECK(big != NULL && big->addr == base);
+      /* Remaining hole is [base + 2 MiB + guard, base + 4 MiB) = 2032 KiB. */
+      struct agx_va *tail =
+         agx_va_alloc(&dev, 2 * MIB - 2 * dev.guard_size, AIL_PAGESIZE, 0, 0);
+      CHECK(tail != NULL);
+      CHECK(tail->addr == base + 2 * MIB + dev.guard_size);
+      CHECK((tail->addr & (AGX_VA_HUGE_ALIGN - 1)) != 0);
+      CHECK(dev.main_heap.free_size == 0);
+      agx_va_free(&dev, tail, false);
+      agx_va_free(&dev, big, false);
+      CHECK(dev.main_heap.free_size == 4 * MIB);
+
+      /* Pin [base, base + 64 KiB) and [base + 2 MiB + 64 KiB, base + 4 MiB) so
+       * only an unaligned 2 MiB window remains. Allocating (2 MiB - guard)
+       * must succeed without promoting to 2 MiB alignment. */
+      struct agx_va *lo =
+         agx_va_alloc(&dev, 64 * 1024 - dev.guard_size, AIL_PAGESIZE,
+                      AGX_VA_FIXED, base);
+      struct agx_va *hi =
+         agx_va_alloc(&dev, 2 * MIB - 64 * 1024 - dev.guard_size, AIL_PAGESIZE,
+                      AGX_VA_FIXED, base + 2 * MIB + 64 * 1024);
+      CHECK(lo != NULL && hi != NULL);
+      struct agx_va *just_under =
+         agx_va_alloc(&dev, AGX_VA_HUGE_ALIGN - dev.guard_size, AIL_PAGESIZE, 0,
+                      0);
+      CHECK(just_under != NULL);
+      CHECK(just_under->addr == base + 64 * 1024);
+      CHECK(dev.main_heap.free_size == 0);
+      agx_va_free(&dev, just_under, false);
+      agx_va_free(&dev, hi, false);
+      agx_va_free(&dev, lo, false);
+      CHECK(dev.main_heap.free_size == 4 * MIB);
+      finish_mock_device(&dev);
+   }
+
+   /* 3. Clean fallback when 2 MiB-aligned VA space is exhausted, extra_heap
+    *    huge-align preference, sparse isolation, and hard-align enforcement. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      util_vma_heap_finish(&dev.main_heap);
+      const uint64_t main_base = UINT64_C(0x2000000000);
+      const uint64_t extra_base = UINT64_C(0x4000000000);
+      util_vma_heap_init(&dev.main_heap, main_base, 4 * MIB);
+      dev.main_heap_base = main_base;
+      dev.main_heap_size = 4 * MIB;
+      dev.sparse_ro_offset = UINT64_C(1) << 36;
+      util_vma_heap_init(&dev.extra_heap, extra_base, 4 * MIB);
+      dev.extra_heap_initialized = true;
+      dev.extra_heap_size = 4 * MIB;
+
+      /* Fragment main_heap to leave [main_base + 32 KiB, main_base + 3 MiB + 64 KiB):
+       * enough for a 2 MiB + 16 KiB VA at 64 KiB/16 KiB alignment, NOT at 2 MiB. */
+      struct agx_va *pin_lo =
+         agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, AGX_VA_FIXED, main_base);
+      struct agx_va *pin_hi =
+         agx_va_alloc(&dev, MIB - 64 * 1024 - dev.guard_size, AIL_PAGESIZE,
+                      AGX_VA_FIXED, main_base + 3 * MIB + 64 * 1024);
+      CHECK(pin_lo != NULL && pin_hi != NULL);
+
+      /* (a) Non-sparse prefers 2 MiB-aligned extra_heap over degraded main_heap. */
+      struct agx_va *spilled =
+         agx_va_alloc(&dev, 2 * MIB, AIL_PAGESIZE, 0, 0);
+      CHECK(spilled != NULL);
+      CHECK((spilled->flags & AGX_VA_EXTRA) != 0);
+      CHECK((spilled->addr & (AGX_VA_HUGE_ALIGN - 1)) == 0);
+
+      /* (b) Sparse-alias stays in main_heap and falls back cleanly to 64 KiB. */
+      struct agx_va *sparse_fb =
+         agx_va_alloc(&dev, 2 * MIB, 64 * 1024, AGX_VA_SPARSE_ALIAS, 0);
+      CHECK(sparse_fb != NULL);
+      CHECK((sparse_fb->flags & AGX_VA_EXTRA) == 0);
+      CHECK((sparse_fb->addr & (64 * 1024 - 1)) == 0);
+      CHECK((sparse_fb->addr & (AGX_VA_HUGE_ALIGN - 1)) != 0);
+      agx_va_free(&dev, sparse_fb, false);
+
+      /* (c) Explicit hard align_B == 2 MiB must NOT silently downgrade. */
+      CHECK(agx_va_alloc(&dev, 2 * MIB, AGX_VA_HUGE_ALIGN, AGX_VA_SPARSE_ALIAS,
+                         0) == NULL);
+
+      /* (d) With extra_heap exhausted for 2 MiB, non-sparse falls back to
+       *     caller alignment in main_heap instead of failing. */
+      struct agx_va *fb_main =
+         agx_va_alloc(&dev, 2 * MIB, AIL_PAGESIZE, 0, 0);
+      CHECK(fb_main != NULL);
+      CHECK((fb_main->flags & AGX_VA_EXTRA) == 0);
+      CHECK((fb_main->addr & (AGX_VA_HUGE_ALIGN - 1)) != 0);
+
+      agx_va_free(&dev, fb_main, false);
+      agx_va_free(&dev, spilled, false);
+      agx_va_free(&dev, pin_hi, false);
+      agx_va_free(&dev, pin_lo, false);
+      CHECK(dev.main_heap.free_size == 4 * MIB);
+      CHECK(dev.extra_heap.free_size == 4 * MIB);
+      util_vma_heap_finish(&dev.extra_heap);
+      dev.extra_heap_initialized = false;
+      finish_mock_device(&dev);
+   }
+
+   /* 4. Exclusions: AGX_VA_FIXED, AGX_VA_USC, and AGX_VA_CAPTURE_REPLAY stay
+    *    on the caller's requested alignment even for >= 2 MiB allocations. */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      const uint64_t usc_base = UINT64_C(0x100000000);
+      const uint64_t rep_base = UINT64_C(0x3000000000);
+      util_vma_heap_init(&dev.usc_heap, usc_base, 4 * MIB);
+      util_vma_heap_init(&dev.replay_heap, rep_base, 4 * MIB);
+      dev.replay_heap_initialized = true;
+
+      const uint64_t fixed_addr = UINT64_C(0x2000000000) + 64 * 1024;
+      struct agx_va *fixed_va =
+         agx_va_alloc(&dev, 2 * MIB, 64 * 1024, AGX_VA_FIXED, fixed_addr);
+      CHECK(fixed_va != NULL && fixed_va->addr == fixed_addr);
+      agx_va_free(&dev, fixed_va, false);
+
+      /* Take a small slice at the top of usc_heap; a 2 MiB AGX_VA_USC alloc
+       * must pack immediately below it rather than burning 2 MiB alignment. */
+      struct agx_va *usc_top =
+         agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE, AGX_VA_USC, 0);
+      struct agx_va *usc_big =
+         agx_va_alloc(&dev, 2 * MIB, AIL_PAGESIZE, AGX_VA_USC, 0);
+      CHECK(usc_top != NULL && usc_big != NULL);
+      CHECK(usc_big->addr + usc_big->size_B == usc_top->addr);
+      CHECK((usc_big->addr & (AGX_VA_HUGE_ALIGN - 1)) != 0);
+      agx_va_free(&dev, usc_big, false);
+      agx_va_free(&dev, usc_top, false);
+      CHECK(dev.usc_heap.free_size == 4 * MIB);
+
+      /* Same check for replay_heap: 2 MiB with 64 KiB align packs at 64 KiB. */
+      struct agx_va *rep_top = agx_va_alloc(&dev, AIL_PAGESIZE, AIL_PAGESIZE,
+                                            AGX_VA_CAPTURE_REPLAY, 0);
+      struct agx_va *rep_big = agx_va_alloc(&dev, 2 * MIB, 64 * 1024,
+                                            AGX_VA_CAPTURE_REPLAY, 0);
+      CHECK(rep_top != NULL && rep_big != NULL);
+      CHECK((rep_big->addr & (64 * 1024 - 1)) == 0);
+      CHECK((rep_big->addr & (AGX_VA_HUGE_ALIGN - 1)) != 0);
+      agx_va_free(&dev, rep_big, false);
+      agx_va_free(&dev, rep_top, false);
+      CHECK(dev.replay_heap.free_size == 4 * MIB);
+
+      util_vma_heap_finish(&dev.replay_heap);
+      dev.replay_heap_initialized = false;
+      util_vma_heap_finish(&dev.usc_heap);
+      finish_mock_device(&dev);
+   }
+}
+
+static void
+test_bo_cache_huge_align_interop_and_preference(void)
+{
+   /* 1. Real drm/asahi bo_alloc backend aligns consecutive 16 MiB BOs created
+    *    with align=0 to 2 MiB and records bo->align == AGX_VA_HUGE_ALIGN. */
+   {
+      struct agx_device dev;
+      init_asahi_device(&dev);
+      struct agx_bo *bos[4];
+      for (unsigned i = 0; i < ARRAY_SIZE(bos); ++i) {
+         bos[i] = agx_bo_create(&dev, 16 * MIB, 0, 0, "16m-align0");
+         CHECK(bos[i] != NULL && bos[i]->va != NULL);
+         CHECK((bos[i]->va->addr & (AGX_VA_HUGE_ALIGN - 1)) == 0);
+         CHECK((kernel.last_map.addr & (AGX_VA_HUGE_ALIGN - 1)) == 0);
+         CHECK(bos[i]->align == AGX_VA_HUGE_ALIGN);
+      }
+      for (unsigned i = 0; i < ARRAY_SIZE(bos); ++i)
+         agx_bo_unreference(&dev, bos[i]);
+      agx_bo_cache_evict_all(&dev);
+      kernel.active = false;
+      finish_mock_device(&dev);
+   }
+
+   /* 2. Cross-caller BO-cache reuse: align=0 BO -> cached -> reused by an
+    *    explicit 2 MiB-aligned caller (both via bo->align and via va->addr). */
+   {
+      struct agx_device dev;
+      init_mock_device(&dev);
+      mock.alloc_va = true;
+
+      struct agx_bo *b0 = agx_bo_create(&dev, 16 * MIB, 0, 0, "align0");
+      CHECK(b0 != NULL && b0->va != NULL);
+      CHECK((b0->va->addr & (AGX_VA_HUGE_ALIGN - 1)) == 0);
+      CHECK(b0->align == AGX_VA_HUGE_ALIGN);
+      const uint32_t h0 = b0->handle;
+      agx_bo_unreference(&dev, b0);
+
+      CHECK(agx_bo_cache_has(&dev, 16 * MIB, AGX_VA_HUGE_ALIGN, 0));
+      const unsigned allocs_before = mock.alloc_calls;
+      struct agx_bo *b_huge =
+         agx_bo_create(&dev, 16 * MIB, AGX_VA_HUGE_ALIGN, 0, "vk-2m");
+      CHECK(b_huge != NULL && b_huge->handle == h0);
+      CHECK(mock.alloc_calls == allocs_before);
+
+      /* Even if an entry recorded only page alignment, a 2 MiB-aligned va->addr
+       * still satisfies a 2 MiB cache lookup and raises bo->align. */
+      b_huge->align = AIL_PAGESIZE;
+      agx_bo_unreference(&dev, b_huge);
+      CHECK(agx_bo_cache_has(&dev, 16 * MIB, AGX_VA_HUGE_ALIGN, 0));
+      struct agx_bo *b_va_hit =
+         agx_bo_create(&dev, 16 * MIB, AGX_VA_HUGE_ALIGN, 0, "vk-2m-va");
+      CHECK(b_va_hit != NULL && b_va_hit->handle == h0);
+      CHECK(mock.alloc_calls == allocs_before);
+      CHECK(b_va_hit->align == AGX_VA_HUGE_ALIGN);
+      agx_bo_unreference(&dev, b_va_hit);
+      agx_bo_cache_evict_all(&dev);
+
+      /* 3. Cache preference: for >= 2 MiB requests, prefer a deeper 2 MiB-
+       *    aligned cached BO over a LIFO-head fallback-aligned BO even when the
+       *    caller only requests AIL_PAGESIZE, while still reusing the fallback
+       *    BO for a subsequent page-aligned request and refusing it for an
+       *    explicit 2 MiB request. */
+      struct agx_bo *huge_bo = agx_bo_create(&dev, 2 * MIB, 0, 0, "huge");
+      CHECK(huge_bo != NULL && huge_bo->va != NULL);
+      CHECK((huge_bo->va->addr & (AGX_VA_HUGE_ALIGN - 1)) == 0);
+      const uint32_t h_huge = huge_bo->handle;
+
+      /* Allocate a fallback-aligned 2 MiB VA via AGX_VA_FIXED at +64 KiB. */
+      const uint64_t fb_addr = UINT64_C(0x2000000000) + 64 * 1024;
+      struct agx_va *fb_va =
+         agx_va_alloc(&dev, 2 * MIB, 64 * 1024, AGX_VA_FIXED, fb_addr);
+      CHECK(fb_va != NULL);
+      dev.ops.bo_alloc = mock_bo_alloc_at;
+      struct agx_bo *fb_bo =
+         agx_bo_create_at(&dev, 2 * MIB, 0, fb_va, "fallback");
+      dev.ops.bo_alloc = mock_bo_alloc;
+      CHECK(fb_bo != NULL);
+      /* Allow fb_bo into the cache as a 64 KiB-aligned fallback BO. */
+      fb_bo->flags &= ~AGX_BO_NO_CACHE;
+      fb_bo->align = 64 * 1024;
+      const uint32_t h_fb = fb_bo->handle;
+
+      /* Put huge_bo first (deeper), then fb_bo (at LIFO head). */
+      agx_bo_unreference(&dev, huge_bo);
+      agx_bo_unreference(&dev, fb_bo);
+
+      const unsigned allocs_pref = mock.alloc_calls;
+      struct agx_bo *pick1 =
+         agx_bo_create(&dev, 2 * MIB, AIL_PAGESIZE, 0, "pick-huge");
+      CHECK(pick1 != NULL && pick1->handle == h_huge);
+      CHECK(mock.alloc_calls == allocs_pref);
+
+      /* Only fallback-aligned fb_bo remains: explicit 2 MiB must miss, while
+       * page-aligned request reuses fb_bo cleanly. */
+      CHECK(!agx_bo_cache_has(&dev, 2 * MIB, AGX_VA_HUGE_ALIGN, 0));
+      CHECK(agx_bo_cache_has(&dev, 2 * MIB, AIL_PAGESIZE, 0));
+      struct agx_bo *pick2 =
+         agx_bo_create(&dev, 2 * MIB, AIL_PAGESIZE, 0, "pick-fb");
+      CHECK(pick2 != NULL && pick2->handle == h_fb);
+      CHECK(mock.alloc_calls == allocs_pref);
+
+      agx_bo_unreference(&dev, pick1);
+      agx_bo_unreference(&dev, pick2);
+      agx_bo_cache_evict_all(&dev);
+      finish_mock_device(&dev);
+   }
+}
+
 #undef CHECK
 
 int
@@ -2823,6 +3156,8 @@ main(int argc, char **argv)
    test_asahi_cached_binds();
    test_aurora_v2_bo_madvise();
    test_zero_on_reuse_cache_interop();
+   test_va_huge_align_promotion_and_fallback();
+   test_bo_cache_huge_align_interop_and_preference();
 
    printf("agx bo cache: ok\n");
    return 0;
