@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include "util/lut.h"
 #include "util/u_dynarray.h"
+#include "agx3_pack.h"
 #include "agx_test.h"
 
 /* Register cache hints (agx_opt_register_cache). On AGX3 a last-use hint
@@ -1322,4 +1323,195 @@ TEST(RegisterCache, LoweredAgx2WhileKeepsFusedBreakExitValue)
    ASSERT_NE(whl, nullptr);
    EXPECT_EQ(whl->target, exit);
    EXPECT_FALSE(whl->src[0].discard);
+}
+
+TEST(RegisterCache, StaticTpsEliminatesOverwrittenDeadStores)
+{
+   struct Case {
+      enum agx_chip chip;
+      mesa_shader_stage stage;
+   };
+   const Case cases[] = {
+      {AGX_CHIP_G17P, MESA_SHADER_COMPUTE},
+      {AGX_CHIP_G17S, MESA_SHADER_FRAGMENT},
+      {AGX_CHIP_G18G, MESA_SHADER_FRAGMENT},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.chip);
+
+      /* 1. Direct 32-bit overwrite, forwarded-load-then-overwrite, split-half
+       *    full overwrite, and wide overwrite of two half stores all delete
+       *    their dead earlier STACK_STORE(s). */
+      {
+         Shader s;
+         agx_device_key_set_target(&s.key.dev, c.chip);
+         agx_builder *b = s.b;
+         b->shader->stage = c.stage;
+         b->shader->any_cf = false;
+         agx_block *entry = agx_start_block(b->shader);
+         b->cursor = agx_after_block(entry);
+
+         /* Direct 32-bit overwrite @32: first store dies. */
+         agx_iadd_to(b, reg(4), reg(0), reg(2), 0);
+         agx_iadd_to(b, reg(6), reg(4), reg(2), 0);
+         agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+         agx_stack_store(b, reg(6), agx_immediate(32), AGX_FORMAT_I32, 1);
+
+         /* Forwarded load does not mark store read -> later overwrite @40 kills
+          * the first store. */
+         agx_stack_store(b, reg(4), agx_immediate(40), AGX_FORMAT_I32, 1);
+         agx_stack_load_to(b, reg(8), agx_immediate(40), AGX_FORMAT_I32, 1);
+         agx_stack_store(b, reg(6), agx_immediate(40), AGX_FORMAT_I32, 1);
+
+         /* Two 16-bit stores covering both halves of @48 kill earlier 32-bit
+          * store @48. */
+         agx_stack_store(b, reg(4), agx_immediate(48), AGX_FORMAT_I32, 1);
+         agx_stack_store(b, agx_register(10, AGX_SIZE_16), agx_immediate(48),
+                         AGX_FORMAT_I16, 1);
+         agx_stack_store(b, agx_register(11, AGX_SIZE_16), agx_immediate(50),
+                         AGX_FORMAT_I16, 1);
+
+         /* One 32-bit store @56 kills both earlier 16-bit stores @56/@58. */
+         agx_stack_store(b, agx_register(12, AGX_SIZE_16), agx_immediate(56),
+                         AGX_FORMAT_I16, 1);
+         agx_stack_store(b, agx_register(13, AGX_SIZE_16), agx_immediate(58),
+                         AGX_FORMAT_I16, 1);
+         agx_stack_store(b, reg(6), agx_immediate(56), AGX_FORMAT_I32, 1);
+
+         agx_iadd_to(b, reg(14), reg(8), reg(6), 0);
+         agx_stop(b);
+
+         agx_opt_register_cache(b->shader);
+
+         unsigned stores = 0, loads = 0;
+         agx_foreach_instr_in_block(entry, I) {
+            if (I->op == AGX_OPCODE_STACK_STORE)
+               stores++;
+            else if (I->op == AGX_OPCODE_STACK_LOAD)
+               loads++;
+         }
+
+         /* Surviving stores: @32 (1), @40 (1), @48+@50 (2), @56 (1) = 5. */
+         EXPECT_EQ(stores, 5u);
+         EXPECT_EQ(loads, 0u);
+
+         struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << "AGX3 pack failed: " << agx3_last_pack_refusal();
+         EXPECT_GT(bin.size, 0u);
+         util_dynarray_fini(&bin);
+      }
+
+      /* 2. Negative cases: surviving STACK_LOAD, partial 16-bit overwrite, and
+       *    dynamic STACK_STORE hazard all preserve the earlier store. */
+      {
+         Shader s;
+         agx_device_key_set_target(&s.key.dev, c.chip);
+         agx_builder *b = s.b;
+         b->shader->stage = c.stage;
+         b->shader->any_cf = false;
+         agx_block *entry = agx_start_block(b->shader);
+         b->cursor = agx_after_block(entry);
+
+         /* Clobber r4 so STACK_LOAD @32 survives and marks first store read. */
+         agx_iadd_to(b, reg(4), reg(0), reg(2), 0);
+         agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+         agx_iadd_to(b, reg(4), reg(2), reg(2), 0);
+         agx_stack_load_to(b, reg(8), agx_immediate(32), AGX_FORMAT_I32, 1);
+         agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+
+         /* Partial 16-bit overwrite leaves low half live -> both survive. */
+         agx_stack_store(b, reg(8), agx_immediate(40), AGX_FORMAT_I32, 1);
+         agx_stack_store(b, agx_register(10, AGX_SIZE_16), agx_immediate(42),
+                         AGX_FORMAT_I16, 1);
+
+         /* Dynamic STACK_STORE resets TPS epoch -> both static stores survive. */
+         agx_stack_store(b, reg(8), agx_immediate(48), AGX_FORMAT_I32, 1);
+         agx_stack_store(b, reg(4), reg(2), AGX_FORMAT_I32, 1);
+         agx_stack_store(b, reg(4), agx_immediate(48), AGX_FORMAT_I32, 1);
+         agx_unit_test(b, reg(8));
+
+         agx_opt_register_cache(b->shader);
+
+         unsigned static_stores = 0, loads = 0;
+         agx_foreach_instr_in_block(entry, I) {
+            if (I->op == AGX_OPCODE_STACK_STORE &&
+                I->src[1].type == AGX_INDEX_IMMEDIATE)
+               static_stores++;
+            else if (I->op == AGX_OPCODE_STACK_LOAD)
+               loads++;
+         }
+         EXPECT_EQ(static_stores, 6u);
+         EXPECT_EQ(loads, 1u);
+      }
+   }
+}
+
+TEST(RegisterCache, StaticTpsPreservedAcrossDfdxAndBarriers)
+{
+   struct Case {
+      enum agx_chip chip;
+      mesa_shader_stage stage;
+   };
+   const Case cases[] = {
+      {AGX_CHIP_G17P, MESA_SHADER_COMPUTE},
+      {AGX_CHIP_G17S, MESA_SHADER_FRAGMENT},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.chip);
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, c.chip);
+      agx_builder *b = s.b;
+      b->shader->stage = c.stage;
+      b->shader->any_cf = false;
+      agx_block *entry = agx_start_block(b->shader);
+      b->cursor = agx_after_block(entry);
+
+      /* Store immediate @32, overwritten dynamic value @40, and dynamic value
+       * @48 whose GPR r16 will lose tracking across dfdx/barriers. */
+      agx_mov_imm_to(b, reg(4), 0x3f800000u);
+      agx_stack_store(b, reg(4), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_iadd_to(b, reg(6), reg(0), reg(2), 0);
+      agx_stack_store(b, reg(6), agx_immediate(40), AGX_FORMAT_I32, 1);
+      agx_iadd_to(b, reg(16), reg(0), reg(6), 0);
+      agx_stack_store(b, reg(16), agx_immediate(48), AGX_FORMAT_I32, 1);
+
+      /* Provably TPS-disjoint coverage/derivative/barrier ops preserve TPS
+       * contents while conservatively resetting GPR tracking. */
+      agx_dfdx_to(b, reg(12), reg(0));
+      agx_dfdy_to(b, reg(14), reg(2));
+      agx_threadgroup_barrier(b);
+      agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_THREADGROUP);
+
+      /* @32 forwards to MOV_IMM, @40 overwrite deletes dead earlier store,
+       * and @48 stays a STACK_LOAD because GPR epoch was reset. */
+      agx_stack_load_to(b, reg(8), agx_immediate(32), AGX_FORMAT_I32, 1);
+      agx_stack_store(b, reg(12), agx_immediate(40), AGX_FORMAT_I32, 1);
+      agx_stack_load_to(b, reg(18), agx_immediate(48), AGX_FORMAT_I32, 1);
+      agx_iadd_to(b, reg(20), reg(8), reg(18), 0);
+      agx_unit_test(b, reg(20));
+
+      agx_opt_register_cache(b->shader);
+
+      unsigned stores = 0, loads = 0;
+      bool saw_imm_forward = false;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_STACK_STORE) {
+            stores++;
+         } else if (I->op == AGX_OPCODE_STACK_LOAD) {
+            loads++;
+            EXPECT_EQ(I->dest[0].value, 18u);
+         } else if (I->op == AGX_OPCODE_MOV_IMM && I->dest[0].value == 8 &&
+                    I->imm == 0x3f800000u) {
+            saw_imm_forward = true;
+         }
+      }
+
+      /* @32 (1), surviving overwrite @40 (1), @48 (1) = 3 stores; @48 = 1 load. */
+      EXPECT_EQ(stores, 3u);
+      EXPECT_EQ(loads, 1u);
+      EXPECT_TRUE(saw_imm_forward);
+   }
 }
