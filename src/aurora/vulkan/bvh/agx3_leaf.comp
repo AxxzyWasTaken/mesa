@@ -530,6 +530,8 @@ main()
             for (uint v = 0; v < 3; ++v)
                for (uint a = 0; a < 3; ++a)
                   tri[v][a] = DEREF(src).coords[v][a];
+            my_lo = DEREF(src).base.aabb.min;
+            my_hi = DEREF(src).base.aabb.max;
          }
 #endif
          my_geometry_id = geometry_flags & ~VK_GEOMETRY_OPAQUE;
@@ -542,8 +544,17 @@ main()
                   my_bad |= HK_AGX3_LEAF_NONFINITE;
             my_vertices[v] = tri[v];
          }
+#ifdef HK_AGX3_REFIT
          my_lo = min(min(my_vertices[0], my_vertices[1]), my_vertices[2]);
          my_hi = max(max(my_vertices[0], my_vertices[1]), my_vertices[2]);
+#else
+         for (uint a = 0; a < 3; ++a) {
+            if (!finite(my_lo[a]) || !finite(my_hi[a]))
+               my_bad |= HK_AGX3_LEAF_NONFINITE;
+            if (my_lo[a] > my_hi[a])
+               my_bad |= HK_AGX3_LEAF_RANGE;
+         }
+#endif
 #else
          /* A pair names the internal node over its two triangles. */
          bool paired = (raw_off & HK_AGX3_LEAF_PAIR_OFFSET) != 0u;
@@ -585,10 +596,15 @@ main()
                   my_bad |= HK_AGX3_LEAF_NONFINITE;
             my_vertices[v] = p[v];
          }
-         my_lo = min(min(my_vertices[0], my_vertices[1]),
-                     min(my_vertices[2], my_vertices[3]));
-         my_hi = max(max(my_vertices[0], my_vertices[1]),
-                     max(my_vertices[2], my_vertices[3]));
+         REF(vk_ir_node) ir = REF(vk_ir_node)(child_ir);
+         my_lo = DEREF(ir).aabb.min;
+         my_hi = DEREF(ir).aabb.max;
+         for (uint a = 0; a < 3; ++a) {
+            if (!finite(my_lo[a]) || !finite(my_hi[a]))
+               my_bad |= HK_AGX3_LEAF_NONFINITE;
+            if (my_lo[a] > my_hi[a])
+               my_bad |= HK_AGX3_LEAF_RANGE;
+         }
 #endif
       }
    }
@@ -599,16 +615,37 @@ main()
     * in uniform control flow. */
    uint quad_bad = subgroupClusteredOr(my_bad, 4u);
    uint loaded_bad = quad_bad | subgroupShuffleXor(quad_bad, 4u);
-   vec3 block_lo = subgroupClusteredMin(my_lo, 4u);
-   vec3 block_hi = subgroupClusteredMax(my_hi, 4u);
-   vec3 node_lo = min(block_lo, subgroupShuffleXor(block_lo, 4u));
-   vec3 node_hi = max(block_hi, subgroupShuffleXor(block_hi, 4u));
    uint type0 = subgroupShuffle(my_type, gl_SubgroupInvocationID & ~7u);
 
    /* Fit the QTB header into 3 packed uint32s so block_lo/block_hi (6 floats)
     * die before root_word(), and publish refit parent bounds right after
     * fit_root() so node_lo/node_hi (6 floats) also die before root_word()
-    * (overwritten with HK_AGX3_FAILED_BOUNDS below on failure). */
+    * (overwritten with HK_AGX3_FAILED_BOUNDS below on failure).
+    * For non-refit triangle leaves, QTB covers the full record vertices while
+    * the root word uses the IR node's clipped bounds (which may be narrower
+    * after spatial pre-splitting). */
+#ifdef HK_AGX3_REFIT
+   vec3 block_lo = subgroupClusteredMin(my_lo, 4u);
+   vec3 block_hi = subgroupClusteredMax(my_hi, 4u);
+   vec3 node_lo = min(block_lo, subgroupShuffleXor(block_lo, 4u));
+   vec3 node_hi = max(block_hi, subgroupShuffleXor(block_hi, 4u));
+#else
+   vec3 v_lo = vec3(INFINITY), v_hi = vec3(-INFINITY);
+   if (mine && leaf) {
+#ifdef HK_AGX3_LEAF_PAIRS
+      v_lo = min(min(my_vertices[0], my_vertices[1]),
+                 min(my_vertices[2], my_vertices[3]));
+      v_hi = max(max(my_vertices[0], my_vertices[1]),
+                 max(my_vertices[2], my_vertices[3]));
+#else
+      v_lo = min(min(my_vertices[0], my_vertices[1]), my_vertices[2]);
+      v_hi = max(max(my_vertices[0], my_vertices[1]), my_vertices[2]);
+#endif
+   }
+   vec3 block_lo = subgroupClusteredMin(v_lo, 4u);
+   vec3 block_hi = subgroupClusteredMax(v_hi, 4u);
+#endif
+
    uvec3 qtb_hdr = uvec3(0u);
    if (live && loaded_bad == 0u && leaf && lane < count) {
       vec3 qbase;
@@ -622,6 +659,12 @@ main()
          my_bad |= HK_AGX3_LEAF_RANGE;
       }
    }
+#ifndef HK_AGX3_REFIT
+   vec3 quad_lo = subgroupClusteredMin(my_lo, 4u);
+   vec3 quad_hi = subgroupClusteredMax(my_hi, 4u);
+   vec3 node_lo = min(quad_lo, subgroupShuffleXor(quad_lo, 4u));
+   vec3 node_hi = max(quad_hi, subgroupShuffleXor(quad_hi, 4u));
+#endif
    vec3 base;
    uvec3 exponent;
    uint64_t my_root = 0ul;

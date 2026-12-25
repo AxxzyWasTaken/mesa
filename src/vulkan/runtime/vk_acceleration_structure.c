@@ -41,6 +41,14 @@ static const uint32_t leaf_spv[] = {
 #include "bvh/leaf.spv.h"
 };
 
+static const uint32_t presplit_analyze_spv[] = {
+#include "bvh/presplit_analyze.spv.h"
+};
+
+static const uint32_t presplit_triangles_spv[] = {
+#include "bvh/presplit_triangles.spv.h"
+};
+
 static const uint32_t leaf_morton32_spv[] = {
 #include "bvh/leaf_morton_32.spv.h"
 };
@@ -237,6 +245,7 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
                                            const struct vk_acceleration_structure_build_args *args)
 {
    state->build_info = build_info;
+   state->orig_leaf_node_count = leaf_count;
    state->leaf_node_count = leaf_count;
    state->internal_node_count = MAX2(leaf_count, 2) - 1;
 
@@ -260,6 +269,20 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
 
    if (device->as_build_ops->get_build_config)
       device->as_build_ops->get_build_config(vk_device_to_handle(device), state);
+
+   if (state->config.triangle_presplit) {
+      assert(!state->config.updateable);
+      assert(!state->config.late_pair_compression);
+      assert(!(state->config.build_flags & VK_BUILD_FLAG_HAS_QUADS));
+      uint32_t extra = vk_presplit_extra_leaf_count(state->orig_leaf_node_count);
+      if (extra > 0 && !(state->config.build_flags & VK_BUILD_FLAG_HAS_QUADS)) {
+         leaf_count = state->orig_leaf_node_count + extra;
+         state->leaf_node_count = leaf_count;
+         state->internal_node_count = MAX2(leaf_count, 2) - 1;
+      } else {
+         state->config.triangle_presplit = false;
+      }
+   }
 
    if (state->config.updateable)
       state->config.build_flags |= VK_BUILD_FLAG_ALWAYS_ACTIVE;
@@ -365,6 +388,7 @@ struct bvh_batch_state {
    bool any_updateable;
    bool any_non_updateable;
    bool any_late_pair_compression;
+   bool any_triangle_presplit;
    bool any_ploc;
    bool any_hploc;
    bool any_lbvh;
@@ -633,6 +657,9 @@ vk_accel_struct_cmd_begin_debug_marker(VkCommandBuffer commandBuffer,
    case VK_ACCELERATION_STRUCTURE_BUILD_STEP_BUILD_LEAVES:
       snprintf(name, sizeof(name), "build_leaves");
       break;
+   case VK_ACCELERATION_STRUCTURE_BUILD_STEP_PRESPLIT_TRIANGLES:
+      snprintf(name, sizeof(name), "presplit_triangles");
+      break;
    case VK_ACCELERATION_STRUCTURE_BUILD_STEP_MORTON_SORT:
       snprintf(name, sizeof(name), "morton_sort");
       break;
@@ -727,7 +754,7 @@ build_leaves(VkCommandBuffer commandBuffer, struct vk_device *device,
 
       const VkAccelerationStructureBuildGeometryInfoKHR *build_info = states[i].build_info;
 
-      states[i].leaf_node_count = 0;
+      uint32_t first_id = 0;
 
       uint64_t scratch_addr = build_info->scratchData.deviceAddress;
       struct leaf_args leaf_consts = {
@@ -748,7 +775,7 @@ build_leaves(VkCommandBuffer commandBuffer, struct vk_device *device,
          if (build_range_info->primitiveCount == 0)
             continue;
 
-         leaf_consts.geom_data = vk_fill_geometry_data(build_info->type, states[i].leaf_node_count, j, geom, build_range_info);
+         leaf_consts.geom_data = vk_fill_geometry_data(build_info->type, first_id, j, geom, build_range_info);
          leaf_consts.indirect = states[i].indirect_addr ?
             states[i].indirect_addr + (uint64_t)j * states[i].indirect_stride : 0;
 
@@ -756,7 +783,7 @@ build_leaves(VkCommandBuffer commandBuffer, struct vk_device *device,
                                 VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(leaf_consts), &leaf_consts);
          device->cmd_dispatch_unaligned(commandBuffer, build_range_info->primitiveCount, 1, 1);
 
-         states[i].leaf_node_count += build_range_info->primitiveCount;
+         first_id += build_range_info->primitiveCount;
       }
    }
 
@@ -800,6 +827,8 @@ vk_build_uses_fused_leaf_morton(struct vk_device *device,
                                 uint32_t *out_geom_index)
 {
    if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
+      return false;
+   if (state->config.triangle_presplit)
       return false;
    /* The fused shader initializes the whole IR header itself, which would
     * clobber the driver fields an init_scratch implementation writes.
@@ -910,6 +939,101 @@ leaf_morton_generate(VkCommandBuffer commandBuffer, struct vk_device *device,
    if (args->emit_markers) {
       struct vk_acceleration_structure_build_marker marker = {
          .step = VK_ACCELERATION_STRUCTURE_BUILD_STEP_MORTON_SORT,
+      };
+      device->as_build_ops->end_debug_marker(commandBuffer, &marker);
+   }
+
+   return VK_SUCCESS;
+}
+
+static VkResult
+presplit_triangles(VkCommandBuffer commandBuffer, struct vk_device *device,
+                   struct vk_meta_device *meta,
+                   const struct vk_acceleration_structure_build_args *args,
+                   struct vk_acceleration_structure_build_state *states,
+                   uint32_t build_count)
+{
+   VkPipeline analyze_pipeline;
+   VkPipeline split_pipeline;
+   VkPipelineLayout layout;
+
+   VkResult result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_PRESPLIT_ANALYZE,
+                                                   presplit_analyze_spv, sizeof(presplit_analyze_spv),
+                                                   sizeof(struct presplit_args), args, 0,
+                                                   &analyze_pipeline, false /* unaligned_dispatch */);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = vk_get_bvh_build_pipeline_spv(device, meta, VK_META_OBJECT_KEY_PRESPLIT_TRIANGLES,
+                                          presplit_triangles_spv, sizeof(presplit_triangles_spv),
+                                          sizeof(struct presplit_args), args, 0,
+                                          &split_pipeline, false /* unaligned_dispatch */);
+   if (result != VK_SUCCESS)
+      return result;
+
+   result = vk_get_bvh_build_pipeline_layout(device, meta, sizeof(struct presplit_args), &layout);
+   if (result != VK_SUCCESS)
+      return result;
+
+   if (args->emit_markers) {
+      struct vk_acceleration_structure_build_marker marker = {
+         .step = VK_ACCELERATION_STRUCTURE_BUILD_STEP_PRESPLIT_TRIANGLES,
+      };
+      device->as_build_ops->begin_debug_marker(commandBuffer, &marker);
+   }
+
+   const struct vk_device_dispatch_table *disp = &device->dispatch_table;
+   disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, analyze_pipeline);
+
+   for (uint32_t i = 0; i < build_count; ++i) {
+      if (!states[i].config.triangle_presplit ||
+          states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
+          !vk_as_should_run_presplit(states[i].build_info))
+         continue;
+
+      uint64_t scratch_addr = states[i].build_info->scratchData.deviceAddress;
+      const struct presplit_args consts = {
+         .bvh = scratch_addr + states[i].scratch.ir_offset,
+         .header = scratch_addr + states[i].scratch.header_offset,
+         .ids = scratch_addr + states[i].scratch.sort_buffer_offset[0],
+         .state = scratch_addr + states[i].scratch.sort_buffer_offset[1],
+         .orig_leaf_count = states[i].orig_leaf_node_count,
+         .leaf_count = states[i].leaf_node_count,
+      };
+
+      disp->CmdPushConstants(commandBuffer, layout,
+                             VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(consts), &consts);
+      disp->CmdDispatch(commandBuffer, DIV_ROUND_UP(states[i].leaf_node_count, args->subgroup_size), 1, 1);
+   }
+
+   vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+
+   disp->CmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, split_pipeline);
+
+   for (uint32_t i = 0; i < build_count; ++i) {
+      if (!states[i].config.triangle_presplit ||
+          states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE ||
+          !vk_as_should_run_presplit(states[i].build_info))
+         continue;
+
+      uint64_t scratch_addr = states[i].build_info->scratchData.deviceAddress;
+      const struct presplit_args consts = {
+         .bvh = scratch_addr + states[i].scratch.ir_offset,
+         .header = scratch_addr + states[i].scratch.header_offset,
+         .ids = scratch_addr + states[i].scratch.sort_buffer_offset[0],
+         .state = scratch_addr + states[i].scratch.sort_buffer_offset[1],
+         .orig_leaf_count = states[i].orig_leaf_node_count,
+         .leaf_count = states[i].leaf_node_count,
+      };
+
+      disp->CmdPushConstants(commandBuffer, layout,
+                             VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(consts), &consts);
+      disp->CmdDispatch(commandBuffer, DIV_ROUND_UP(states[i].orig_leaf_node_count, args->subgroup_size), 1, 1);
+   }
+
+   if (args->emit_markers) {
+      struct vk_acceleration_structure_build_marker marker = {
+         .step = VK_ACCELERATION_STRUCTURE_BUILD_STEP_PRESPLIT_TRIANGLES,
       };
       device->as_build_ops->end_debug_marker(commandBuffer, &marker);
    }
@@ -1629,6 +1753,10 @@ vk_cmd_build_acceleration_structures_indirect(VkCommandBuffer commandBuffer,
          batch_state.any_non_updateable = true;
 
       batch_state.any_late_pair_compression |= states[i].config.late_pair_compression;
+      batch_state.any_triangle_presplit |=
+         states[i].config.triangle_presplit &&
+         states[i].config.internal_type != VK_INTERNAL_BUILD_TYPE_UPDATE &&
+         vk_as_should_run_presplit(states[i].build_info);
 
       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_PLOC) {
          batch_state.any_ploc = true;
@@ -1723,6 +1851,21 @@ vk_cmd_build_acceleration_structures_indirect(VkCommandBuffer commandBuffer,
                                             sizeof(struct morton_ready_count) * states[i].morton_sort_passes, 0x0);
                any_fill = true;
             }
+            if (states[i].config.triangle_presplit) {
+               if (vk_as_should_run_presplit(states[i].build_info)) {
+                  device->cmd_fill_buffer_addr(commandBuffer, pInfos[i].scratchData.deviceAddress + states[i].scratch.sort_buffer_offset[1],
+                                               sizeof(struct vk_presplit_state), 0x0);
+                  any_fill = true;
+               } else if (states[i].leaf_node_count > states[i].orig_leaf_node_count) {
+                  uint32_t tail_count = states[i].leaf_node_count - states[i].orig_leaf_node_count;
+                  device->cmd_fill_buffer_addr(commandBuffer,
+                                               pInfos[i].scratchData.deviceAddress + states[i].scratch.sort_buffer_offset[0] +
+                                                  (uint64_t)states[i].orig_leaf_node_count * sizeof(uint32_t),
+                                               (uint64_t)tail_count * sizeof(uint32_t),
+                                               VK_BVH_INVALID_NODE);
+                  any_fill = true;
+               }
+            }
          }
 
          if (any_fill) {
@@ -1746,6 +1889,16 @@ vk_cmd_build_acceleration_structures_indirect(VkCommandBuffer commandBuffer,
             };
             device->dispatch_table.CmdPipelineBarrier2(commandBuffer, &dep);
          } else {
+            vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
+         }
+
+         if (batch_state.any_triangle_presplit) {
+            result = presplit_triangles(commandBuffer, device, meta, args, states, infoCount);
+            if (result != VK_SUCCESS) {
+               free(states);
+               vk_command_buffer_set_error(cmd_buffer, result);
+               return;
+            }
             vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
          }
 

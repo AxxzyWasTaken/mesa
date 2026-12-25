@@ -59,6 +59,15 @@ bvh_shaders = [
     'pair_triangles',
   ],
   [
+    'presplit_triangles.comp',
+    'presplit_analyze',
+    [ 'PRESPLIT_ANALYZE=1' ]
+  ],
+  [
+    'presplit_triangles.comp',
+    'presplit_triangles',
+  ],
+  [
     'ploc_internal.comp',
     'ploc_internal',
   ],

@@ -647,8 +647,11 @@ hk_m5_static_ranges(const struct vk_acceleration_structure_build_state *state,
       leaves += count;
    }
 
+   const uint32_t expected_leaves =
+      state->config.triangle_presplit ? state->orig_leaf_node_count
+                                      : state->leaf_node_count;
    struct hk_agx3_as_layout layout;
-   if (leaves != state->leaf_node_count ||
+   if (leaves != expected_leaves ||
        !hk_agx3_as_layout_init(state->leaf_node_count, &layout))
       return false;
 
@@ -656,7 +659,7 @@ hk_m5_static_ranges(const struct vk_acceleration_structure_build_state *state,
     * using its size as the end of the interval. */
    const struct vk_scratch_layout *s = &state->scratch;
    const uint64_t encode = (uint64_t)s->header_offset + sizeof(struct vk_ir_header);
-   const uint64_t internal = s->ir_offset + leaves *
+   const uint64_t internal = s->ir_offset + (uint64_t)state->leaf_node_count *
       vk_ir_node_size(VK_GEOMETRY_TYPE_TRIANGLES_KHR, state->config.build_flags);
    if ((encode & 3) || encode + layout.encode_bytes > s->ir_offset ||
        internal != s->internal_node_offset ||
@@ -1436,6 +1439,12 @@ hk_m5_native_build_config(VkDevice device,
    }
    state->config.hploc_merge_credit =
       state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
+   /* Pre-split large, loose opaque triangles in static BLASes before sorting
+    * so H-PLOC and the wide native BVH can place clipped sub-boxes tightly
+    * along diagonal geometry. */
+   state->config.triangle_presplit =
+      vk_as_can_presplit_triangles(state->build_info,
+                                   state->orig_leaf_node_count);
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
    /* agx3c_legacy_envelope.comp refuses infinite bounds. */
@@ -2338,7 +2347,7 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
           states[i].fused_leaf_morton ||
           (states[i].config.build_flags & VK_LEAF_BUILD_FLAGS) != build_flags)
          continue;
-      states[i].leaf_node_count = 0;
+      uint32_t first_id = 0;
       const VkAccelerationStructureBuildGeometryInfoKHR *info = states[i].build_info;
       uint64_t scratch = info->scratchData.deviceAddress;
       struct leaf_args leaf = {
@@ -2354,7 +2363,7 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
             continue;
          const VkAccelerationStructureGeometryKHR *geom = info->pGeometries
             ? &info->pGeometries[j] : info->ppGeometries[j];
-         leaf.geom_data = vk_fill_geometry_data(info->type, states[i].leaf_node_count,
+         leaf.geom_data = vk_fill_geometry_data(info->type, first_id,
                                                 j, geom, range);
          leaf.indirect = states[i].indirect_addr
             ? states[i].indirect_addr + (uint64_t)j * states[i].indirect_stride
@@ -2367,7 +2376,7 @@ hk_build_leaves_batched(VkCommandBuffer commandBuffer, struct vk_device *device,
          if (group_ends)
             group_ends[next] = running_groups;
          next++;
-         states[i].leaf_node_count += range->primitiveCount;
+         first_id += range->primitiveCount;
       }
    }
    assert(next == task_count);
