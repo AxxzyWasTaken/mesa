@@ -142,7 +142,7 @@ struct hk_physical_device {
     * rescanning lazy-twin sites in O(1) when unchanged. */
    uint32_t border_desc_update_gen;
 
-   /* Set once a device of this GPU creates an RGBA4 UNORM image view
+   /* Set once a device of this GPU creates an image view with is_rgba4 set
     * (hk_image_view_init) or a G17P CLAMP_TO_BORDER FLOAT_OPAQUE_BLACK
     * sampler (hk_CreateSampler). Native AGX3 only enables custom-border
     * emulation for FLOAT_OPAQUE_BLACK when both exist. */
