@@ -21,6 +21,13 @@
  * macroblocks per row (both generations treat layouts 0 and 3 the same way;
  * the Interchange stride is counted in macroblocks). */
 #define AGX_PBE_LAYOUT_INTERCHANGE 3u
+/* Linear arrays: word1 says that word2 is used, which holds the layer count
+ * minus one and the layer stride in units of 128 bytes, minus one. */
+#define AGX_PBE_EXTENDED (UINT64_C(1) << 63)
+#define AGX_PBE_LINEAR_MAX_LAYERS 2048u
+#define AGX_PBE_LINEAR_LAYER_ALIGN_B 128u
+#define AGX_PBE_LINEAR_LAYER_STRIDE_SHIFT 11u
+#define AGX_PBE_LINEAR_LAYER_STRIDE_BITS 27u
 
 static bool
 layout_is_strided(uint8_t layout)
@@ -281,6 +288,41 @@ agx_pbe_agx3_2d_array_pack(
 {
    return pack_layered(generation, fields, AGX_PBE_DIMENSION_2D_ARRAY, layers,
                        0, 1, out);
+}
+
+/* The row stride of a linear descriptor takes the place of the layer count, so
+ * a linear array has both that count and the layer stride in word2, like the
+ * Gen9 texture descriptor.
+ */
+bool
+agx_pbe_agx3_2d_linear_array_pack(
+   uint32_t generation, const struct agx_pbe_agx3_2d_fields *fields,
+   uint32_t layers, uint64_t layer_stride_B,
+   struct agx_pbe_agx3_descriptor *out)
+{
+   if (out)
+      memset(out, 0, sizeof(*out));
+
+   if (generation != AGX_PBE_AGX3_GENERATION_9 || !fields ||
+       fields->layout != AGX_PBE_LAYOUT_LINEAR || fields->compressed ||
+       !layers || layers > AGX_PBE_LINEAR_MAX_LAYERS ||
+       layer_stride_B < AGX_PBE_LINEAR_LAYER_ALIGN_B ||
+       layer_stride_B % AGX_PBE_LINEAR_LAYER_ALIGN_B)
+      return false;
+
+   const uint64_t stride = layer_stride_B / AGX_PBE_LINEAR_LAYER_ALIGN_B - 1;
+   if (stride >> AGX_PBE_LINEAR_LAYER_STRIDE_BITS ||
+       !agx_pbe_agx3_2d_pack(generation, fields, out))
+      return false;
+
+   const uint64_t word0 = agx_load_le64(&out->bytes[0]);
+   const uint64_t word1 = agx_load_le64(&out->bytes[8]);
+   agx_store_le64(&out->bytes[0],
+                  (word0 & ~UINT64_C(0xf)) | AGX_PBE_DIMENSION_2D_ARRAY);
+   agx_store_le64(&out->bytes[8], word1 | AGX_PBE_EXTENDED);
+   agx_store_le64(&out->bytes[16],
+                  (layers - 1) | (stride << AGX_PBE_LINEAR_LAYER_STRIDE_SHIFT));
+   return true;
 }
 
 bool
