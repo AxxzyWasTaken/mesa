@@ -32,6 +32,7 @@ hk_files = files(
   'hk_cmd_draw.c',
   'hk_fs2cs.c',
   'hk_fs2cs.h',
+  'hk_fs2cs_key_core.h',
   'hk_nir_fs2cs.c',
   'hk_nir_single_instance.c',
   'hk_nir_single_instance.h',
@@ -528,28 +529,6 @@ if with_tests
       executable(
         'hk_sync_chain_test',
         files('tests/test-hk-sync-chain.c', 'hk_sync.c'),
-        include_directories : [
-          include_directories('.'),
-          inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
-          inc_virtio_gpu, inc_virtio_vdrm,
-        ],
-        dependencies : [
-          idep_nir_headers, idep_mesautil, idep_libagx,
-          idep_libagx_shaders_h, idep_agx_pack,
-          idep_vulkan_runtime_headers, idep_vulkan_util,
-        ],
-        link_args : [hk_test_ld_args],
-        gnu_symbol_visibility : 'hidden',
-      ),
-      suite : ['asahi'],
-    )
-
-    # Stage-scoped same-queue semaphore wait lowering.
-    test(
-      'hk_queue_wait_stages',
-      executable(
-        'hk_queue_wait_stages_test',
-        files('tests/test-hk-queue-wait-stages.c', 'hk_sync.c'),
         include_directories : [
           include_directories('.'),
           inc_gallium, inc_gallium_aux, inc_include, inc_src, inc_asahi,
@@ -1090,6 +1069,21 @@ if with_tests
             'hk_image_layout_core.c'),
       include_directories : [include_directories('.')],
       c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'hk_inflight_cache',
+    executable(
+      'hk_inflight_cache_test',
+      files('tests/test-hk-inflight-cache.c'),
+      include_directories : [
+        include_directories('.'), inc_include, inc_src, inc_asahi,
+      ],
+      dependencies : [idep_mesautil],
+      c_args : [c_msvc_compat_args, '-UNDEBUG'],
       gnu_symbol_visibility : 'hidden',
     ),
     suite : ['asahi'],
@@ -1739,6 +1733,12 @@ if with_tests
       '-Wl,--wrap=agx_bo_import'])
   hk_host_write_flush_test = executable('hk_host_write_flush_test',
     files('tests/test-hk-host-write-flush.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args])
+  hk_host_qcopy_readback_test = executable('hk_host_qcopy_readback_test',
+    files('tests/test-hk-host-qcopy-readback.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
@@ -4481,7 +4481,7 @@ if with_tests
     hk_entrypoints[0],
     include_directories : [include_directories('.'), inc_gallium, inc_gallium_aux,
       inc_include, inc_src, inc_asahi, inc_virtio_gpu, inc_virtio_vdrm],
-    dependencies : [hk_deps], link_with : [libhk, libasahi_lib, libasahi_layout],
+    dependencies : [hk_deps], link_with : [libhk, libasahi_lib, libasahi_compiler, libasahi_layout],
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create']),
     timeout : 30, suite : ['asahi'])

@@ -460,14 +460,16 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       if ((I->nr_srcs < 32 && (I->late_src_mask >> I->nr_srcs)) ||
           (!I->is_async && !I->attach_slot_of && I->late_src_mask))
          goto out_free;
+      const uint16_t forbidden = I->transient_slots | I->avoid_slots;
       if ((I->transient_slots & ~valid_slots) ||
+          (I->avoid_slots & ~valid_slots) ||
           (I->preferred_slot &&
-           (I->transient_slots & (1u << (I->preferred_slot - 1)))) ||
+           (forbidden & (1u << (I->preferred_slot - 1)))) ||
           (I->attach_slot_of &&
            (I->transient_slots &
             (1u << (out[I->attach_slot_of - 1].slot - 1)))) ||
           (I->is_async && !I->preferred_slot &&
-           !(cap_slots & ~I->transient_slots)))
+           !(cap_slots & ~forbidden)))
          goto out_free;
       if (I->load_order.active &&
           (!I->is_async ||
@@ -674,14 +676,14 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
                      ? (uint8_t)(__builtin_ctz(producers) + 1) : 0;
                if (producer_slot && producer_slot <= cap &&
                    slot_waited[producer_slot] &&
-                   !(I->transient_slots & (1u << (producer_slot - 1))))
+                   !(forbidden & (1u << (producer_slot - 1))))
                   slot = producer_slot;
             }
             if (I->prefer_join && !slot) {
                for (unsigned t = 0; t < nslots && !slot; ++t) {
                   const uint8_t candidate = (uint8_t)((next + t) % nslots + 1);
                   if (candidate > cap ||
-                      (I->transient_slots & (1u << (candidate - 1))))
+                      (forbidden & (1u << (candidate - 1))))
                      continue;
                   if (!slot_waited[candidate] &&
                       slot_join_class[candidate] == I->join_class &&
@@ -695,7 +697,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             for (unsigned t = 0; t < nslots && !slot; ++t) {
                const uint8_t candidate = (uint8_t)((next + t) % nslots + 1);
                if (candidate > cap ||
-                   (I->transient_slots & (1u << (candidate - 1))))
+                   (forbidden & (1u << (candidate - 1))))
                   continue;
                if (slot_waited[candidate] ||
                    (slot_reg_count[candidate] == 0 &&
@@ -707,7 +709,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
                for (unsigned t = 0; t < nslots && !slot; ++t) {
                   const uint8_t candidate = (uint8_t)((next + t) % nslots + 1);
                   if (candidate > cap ||
-                      (I->transient_slots & (1u << (candidate - 1))))
+                      (forbidden & (1u << (candidate - 1))))
                      continue;
                   if ((I->reissues_live_slot && slot_reissuable[candidate]) ||
                       (I->join_class &&
@@ -720,7 +722,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
                for (unsigned t = 0; t < nslots && !slot; ++t) {
                   const uint8_t candidate = (uint8_t)((next + t) % nslots + 1);
                   if (candidate > cap ||
-                      (I->transient_slots & (1u << (candidate - 1))))
+                      (forbidden & (1u << (candidate - 1))))
                      continue;
                   slot = candidate;
                }

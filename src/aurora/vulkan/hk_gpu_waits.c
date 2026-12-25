@@ -916,35 +916,6 @@ gw_note_signal_locked(struct hk_device *dev, const struct hk_queue *queue,
       tag->submitted[sq] = queue->sync.submitted[sq];
 }
 
-/* Lock held. True when wait_value is already observed complete on this private
- * timeline: value 0 is trivially satisfied, or a recorded completion run
- * reaches at least wait_value at a queue point already reached by
- * signalled_value. */
-static bool
-gw_done_timeline_completed_locked(struct hk_gpu_waits *gw,
-                                  const struct vk_sync *sync,
-                                  uint64_t wait_value)
-{
-   if (wait_value == 0)
-      return true;
-
-   const struct hk_sync_done_tag *done = gw_done_find(gw, sync);
-   if (!done || !done->is_timeline || done->multi_queue || !done->queue)
-      return false;
-
-   const uint64_t signalled = p_atomic_read(&done->queue->drm.signalled_value);
-   for (uint8_t i = 0; i < done->hist_count; ++i) {
-      const struct hk_sync_done_entry *run = &done->hist[i];
-      if (run->last_value < wait_value)
-         continue;
-      const uint64_t target = MAX2(wait_value, run->first_value);
-      const uint64_t point = run->last_point - (run->last_value - target);
-      if (point && signalled >= point)
-         return true;
-   }
-   return false;
-}
-
 bool
 hk_gpu_waits_take(struct hk_device *dev, const struct hk_queue *queue,
                   const struct vk_sync *sync, uint64_t wait_value,
@@ -956,18 +927,12 @@ hk_gpu_waits_take(struct hk_device *dev, const struct hk_queue *queue,
       return false;
 
    bool taken = false;
-   const enum vk_sync_flags flags = vk_sync_get_flags(sync);
-   if (flags & VK_SYNC_IS_TIMELINE) {
-      /* A timeline wait consumes nothing: elide waits already observed
-       * complete (including cross-queue and wait-only submits), then fall
-       * back to same-queue ordinal lowering. */
+   if (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) {
+      /* A timeline wait consumes nothing: only a wait of a queue can take. */
+      if (!gw->enabled || !queue)
+         return false;
       simple_mtx_lock(&gw->lock);
-      if (!dev->dev.is_virtio && gw->done_enabled &&
-          !gw->done_timeline_disabled && gw_done_eligible_sync(sync, flags)) {
-         taken = gw_done_timeline_completed_locked(gw, sync, wait_value);
-      }
-      if (!taken && gw->enabled && queue && floor)
-         taken = gw_timeline_take_locked(gw, queue, sync, wait_value, floor);
+      taken = gw_timeline_take_locked(gw, queue, sync, wait_value, floor);
       simple_mtx_unlock(&gw->lock);
       return taken;
    }

@@ -21,6 +21,8 @@
       }                                                                        \
    } while (0)
 
+static bool coord_is_checked(nir_tex_instr *tex, unsigned comp);
+
 static unsigned
 count_nan_sanitizers(nir_shader *nir)
 {
@@ -178,7 +180,15 @@ test_partial_component_and_array_slice(void)
 
    CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
    nir_validate_shader(b.shader, "after partial_and_array");
-   CHECK(count_nan_sanitizers(b.shader) == 2u);
+   CHECK(!coord_is_checked(t3, 0) && !coord_is_checked(t3, 1) &&
+         coord_is_checked(t3, 2));
+   CHECK(!coord_is_checked(t_arr, 0) && !coord_is_checked(t_arr, 1) &&
+         !coord_is_checked(t_arr, 2));
+   CHECK(coord_is_checked(t_arr2, 0) && !coord_is_checked(t_arr2, 1) &&
+         !coord_is_checked(t_arr2, 2));
+   /* Both t3.z and t_arr2.x reuse the single sanitizer emitted for z. */
+   CHECK(count_nan_sanitizers(b.shader) == 1u);
+   CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
    ralloc_free(b.shader);
 }
 
@@ -887,6 +897,379 @@ test_narrowing_float_conversion_overflow(void)
 }
 
 static void
+test_fdiv_subnormal_and_small_const_divisor(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                  &agx_nir_options,
+                                                  "fdiv_subnormal_small");
+   nir_def *root = nir_load_root_agx(&b);
+   nir_def *x32 = nir_load_global_constant(&b, 1, 32, root);
+   nir_def *x16 = nir_load_global_constant(&b, 1, 16, root);
+   nir_def *x64 = nir_load_global_constant(&b, 1, 64, root);
+
+   /* 1. Subnormal constant divisors flush to 0.0 under FTZ and MUST be
+    *    sanitized even when used directly as texture coordinates. */
+   nir_def *sub32 = nir_fdiv(&b, x32, nir_imm_float(&b, 1e-40f));
+   nir_def *sub16 = nir_fdiv(&b, x16, nir_imm_float16(&b, 0x1p-15f));
+   nir_def *sub64 =
+      nir_f2f32(&b, nir_fdiv(&b, x64, nir_imm_double(&b, 0x1p-1030)));
+
+   nir_tex_instr *t_sub32 =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+               nir_vec2(&b, sub32, sub64));
+   nir_tex_instr *t_sub16 =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+               nir_vec2(&b, sub16, nir_imm_float16(&b, 0.5f)));
+
+   /* 2. Small normal constant divisors (min_normal <= |v| < 1.0) cannot
+    *    produce NaN directly, but CAN overflow finite inputs to +-Inf, so
+    *    downstream q * 0.0 and q - q MUST be sanitized. */
+   nir_def *q_small32 = nir_fdiv(&b, x32, nir_imm_float(&b, 0.25f));
+   nir_def *q_small32_neg = nir_fdiv(&b, x32, nir_imm_float(&b, -1e-20f));
+   nir_def *q_small16 = nir_fdiv(&b, x16, nir_imm_float16(&b, 0.5f));
+
+   nir_tex_instr *t_small_direct =
+      emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+               nir_vec2(&b, q_small32, q_small32_neg));
+   nir_tex_instr *t_small_nan32 = emit_tex(
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nir_fmul_imm(&b, q_small32, 0.0f),
+               nir_fsub(&b, q_small32, q_small32)));
+   nir_tex_instr *t_small_nan_neg = emit_tex(
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nir_fmul_imm(&b, q_small32_neg, 0.0f),
+               nir_imm_float(&b, 0.5f)));
+   nir_tex_instr *t_small_nan16 = emit_tex(
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nir_fmul(&b, q_small16, nir_imm_float16(&b, 0.0f)),
+               nir_imm_float16(&b, 0.5f)));
+
+   /* 3. Contrasting normal constant divisors with |v| >= 1.0 cannot overflow
+    *    finite inputs, so q * 0.0 and q - q stay finite. */
+   nir_def *q_safe32 = nir_fdiv(&b, x32, nir_imm_float(&b, 2.0f));
+   nir_def *q_safe16 = nir_fdiv(&b, x16, nir_imm_float16(&b, -2.0f));
+   nir_tex_instr *t_safe32 = emit_tex(
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nir_fmul_imm(&b, q_safe32, 0.0f),
+               nir_fsub(&b, q_safe32, q_safe32)));
+   nir_tex_instr *t_safe16 = emit_tex(
+      &b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+      nir_vec2(&b, nir_fmul(&b, q_safe16, nir_imm_float16(&b, 0.0f)),
+               nir_imm_float16(&b, 0.5f)));
+
+   nir_def *acc = nir_fadd(&b, &t_sub32->def, &t_sub16->def);
+   acc = nir_fadd(&b, acc, &t_small_direct->def);
+   acc = nir_fadd(&b, acc, &t_small_nan32->def);
+   acc = nir_fadd(&b, acc, &t_small_nan_neg->def);
+   acc = nir_fadd(&b, acc, &t_small_nan16->def);
+   acc = nir_fadd(&b, acc, &t_safe32->def);
+   acc = nir_fadd(&b, acc, &t_safe16->def);
+   nir_store_output(&b, acc, nir_imm_int(&b, 0));
+
+   CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+   nir_validate_shader(b.shader, "after fdiv_subnormal_small");
+   CHECK(coord_is_checked(t_sub32, 0) && coord_is_checked(t_sub32, 1));
+   CHECK(coord_is_checked(t_sub16, 0) && !coord_is_checked(t_sub16, 1));
+   CHECK(!coord_is_checked(t_small_direct, 0) &&
+         !coord_is_checked(t_small_direct, 1));
+   CHECK(coord_is_checked(t_small_nan32, 0) &&
+         coord_is_checked(t_small_nan32, 1));
+   CHECK(coord_is_checked(t_small_nan_neg, 0) &&
+         !coord_is_checked(t_small_nan_neg, 1));
+   CHECK(coord_is_checked(t_small_nan16, 0) &&
+         !coord_is_checked(t_small_nan16, 1));
+   CHECK(!coord_is_checked(t_safe32, 0) && !coord_is_checked(t_safe32, 1));
+   CHECK(!coord_is_checked(t_safe16, 0) && !coord_is_checked(t_safe16, 1));
+   CHECK(count_nan_sanitizers(b.shader) == 7u);
+   CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+   ralloc_free(b.shader);
+}
+
+static void
+test_existing_nan_sanitizer_idempotent(void)
+{
+   /* 1. Existing NaN-preserving bcsel(fneu/feq(x, x), ...) checks clear NF_NAN
+    *    and do not get double-sanitized. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "existing_san_ok");
+      nir_def *uv = load_uv(&b);
+      nir_def *z = nir_flog2(&b, nir_channel(&b, uv, 0));
+      b.fp_math_ctrl |= nir_fp_preserve_nan;
+      nir_def *ne_z = nir_fneu(&b, z, z);
+      nir_def *eq_z = nir_feq(&b, z, z);
+      b.fp_math_ctrl &= ~nir_fp_preserve_nan;
+      nir_def *san_fneu =
+         nir_bcsel(&b, ne_z, nir_imm_float(&b, 0.0f), z);
+      nir_def *san_feq = nir_bcsel(&b, eq_z, z, nir_imm_float(&b, 0.0f));
+
+      nir_tex_instr *tex =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, san_fneu, san_feq));
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0));
+
+      CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+      nir_validate_shader(b.shader, "after existing_san_ok");
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Contrasts: sanitized +-Inf multiplied by 0.0 and fast-math (non-NaN-
+    *    preserving) fneu(x, x) checks MUST still be sanitized. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "existing_san_unsafe");
+      nir_def *uv = load_uv(&b);
+      nir_def *z = nir_flog2(&b, nir_channel(&b, uv, 0));
+      b.fp_math_ctrl |= nir_fp_preserve_nan;
+      nir_def *nan_z = nir_fneu(&b, z, z);
+      b.fp_math_ctrl &= ~nir_fp_preserve_nan;
+      nir_def *san_mul0 = nir_fmul_imm(
+         &b, nir_bcsel(&b, nan_z, nir_imm_float(&b, 0.0f), z),
+         0.0f);
+      nir_def *san_fast =
+         nir_bcsel(&b, nir_fneu(&b, z, z), nir_imm_float(&b, 0.0f), z);
+
+      nir_tex_instr *tex =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, san_mul0, san_fast));
+      nir_store_output(&b, &tex->def, nir_imm_int(&b, 0));
+
+      CHECK(count_nan_sanitizers(b.shader) == 2u);
+      CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+      nir_validate_shader(b.shader, "after existing_san_unsafe");
+      CHECK(coord_is_checked(tex, 0) && coord_is_checked(tex, 1));
+      CHECK(count_nan_sanitizers(b.shader) == 4u);
+      CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+test_dedup_same_block_and_dominated(void)
+{
+   /* 1. Duplicated scalar within a single tex coord, reused in same block, and
+    *    reused inside a dominated child block. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "dedup_dominated");
+      nir_def *uv = load_uv(&b);
+      nir_def *u = nir_flog2(&b, nir_channel(&b, uv, 0));
+      nir_def *v = nir_flog2(&b, nir_channel(&b, uv, 1));
+
+      nir_tex_instr *t0 = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                   false, nir_vec2(&b, u, u));
+      nir_tex_instr *t1 = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                   false, nir_vec2(&b, u, v));
+      nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, uv, 0), 0.5f));
+      nir_tex_instr *t2 = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                   false, nir_vec2(&b, u, v));
+      nir_pop_if(&b, NULL);
+      nir_def *res = nir_if_phi(&b, &t2->def, &t1->def);
+      nir_store_output(&b, nir_fadd(&b, &t0->def, res), nir_imm_int(&b, 0));
+
+      CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+      nir_validate_shader(b.shader, "after dedup_dominated");
+      CHECK(coord_is_checked(t0, 0) && coord_is_checked(t0, 1));
+      CHECK(coord_is_checked(t1, 0) && coord_is_checked(t1, 1));
+      CHECK(coord_is_checked(t2, 0) && coord_is_checked(t2, 1));
+      CHECK(count_nan_sanitizers(b.shader) == 2u);
+      CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Long-span dominated reuse: tex-only u still merges (+0 live regs),
+    *    while w (also has non-tex uses) splits so an extra live register is
+    *    not stretched across >128 instructions. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "dedup_dom_long_span");
+      nir_def *uv = load_uv(&b);
+      nir_def *u = nir_flog2(&b, nir_channel(&b, uv, 0));
+      nir_def *w = nir_flog2(&b, nir_channel(&b, uv, 1));
+
+      nir_tex_instr *t0 = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                   false, nir_vec2(&b, u, w));
+      nir_def *pad = nir_channel(&b, &t0->def, 0);
+      for (unsigned i = 0; i < 200; i++)
+         pad = nir_fadd_imm(&b, pad, 1.0f);
+      nir_tex_instr *t1 = emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D,
+                                   false, nir_vec2(&b, u, w));
+
+      nir_def *out = nir_fadd(&b, nir_fadd(&b, &t0->def, &t1->def),
+                              nir_vec4(&b, w, pad, pad, pad));
+      nir_store_output(&b, out, nir_imm_int(&b, 0));
+
+      CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+      nir_validate_shader(b.shader, "after dedup_dom_long_span");
+      CHECK(coord_is_checked(t0, 0) && coord_is_checked(t0, 1));
+      CHECK(coord_is_checked(t1, 0) && coord_is_checked(t1, 1));
+      /* 1 (tex-only u) + 2 (non-tex w split across >128-instr gap) = 3. */
+      CHECK(count_nan_sanitizers(b.shader) == 3u);
+      CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+test_dedup_sibling_if_and_if_else_hoist(void)
+{
+   /* 1. Direct if/else sharing a coordinate with a large tail in the then arm:
+    *    hoisting before the if is non-speculative, does not stretch either
+    *    arm's live range, and emits 1 sanitizer shared across both arms. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "dedup_if_else");
+      nir_def *uv = load_uv(&b);
+      nir_def *u = nir_flog2(&b, nir_channel(&b, uv, 0));
+
+      nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, uv, 0), 0.5f));
+      nir_tex_instr *t_then =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, u, nir_channel(&b, uv, 1)));
+      nir_def *pad = nir_channel(&b, &t_then->def, 0);
+      for (unsigned i = 0; i < 600; i++)
+         pad = nir_fadd_imm(&b, pad, 1.0f);
+      nir_def *then_out = nir_vec4(&b, pad, pad, pad, pad);
+      nir_push_else(&b, NULL);
+      nir_tex_instr *t_else =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, u, nir_channel(&b, uv, 1)));
+      nir_tex_instr *t_else2 =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, u, nir_channel(&b, uv, 1)));
+      nir_def *else_out = nir_fadd(&b, &t_else->def, &t_else2->def);
+      nir_pop_if(&b, NULL);
+
+      nir_def *phi = nir_if_phi(&b, then_out, else_out);
+      /* Non-tex use of u keeps u live after the if/else. */
+      nir_store_output(&b, nir_fadd(&b, phi, nir_vec4(&b, u, u, u, u)),
+                       nir_imm_int(&b, 0));
+
+      CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+      nir_validate_shader(b.shader, "after dedup_if_else");
+      CHECK(coord_is_checked(t_then, 0) && !coord_is_checked(t_then, 1));
+      CHECK(coord_is_checked(t_else, 0) && !coord_is_checked(t_else, 1));
+      CHECK(coord_is_checked(t_else2, 0) && !coord_is_checked(t_else2, 1));
+      CHECK(count_nan_sanitizers(b.shader) == 1u);
+      CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Sibling if blocks:
+    *    - u (tex-only uses) merges across >600 instructions -> 1 sanitizer.
+    *    - v (non-tex use, nearby sibling ifs <=128 span) merges -> 1 sanitizer.
+    *    - w (non-tex use, >600 instructions apart) splits -> 2 sanitizers. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "dedup_sibling_ifs");
+      nir_def *uv = load_uv(&b);
+      nir_def *x = nir_channel(&b, uv, 0);
+      nir_def *y = nir_channel(&b, uv, 1);
+      nir_def *u = nir_flog2(&b, x);
+      nir_def *v = nir_flog2(&b, y);
+      nir_def *w = nir_fsqrt(&b, x);
+
+      nir_push_if(&b, nir_flt_imm(&b, x, 0.25f));
+      nir_tex_instr *tu0 =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, u, v));
+      nir_tex_instr *tw0 =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, w, y));
+      nir_def *t0_sum = nir_fadd(&b, &tu0->def, &tw0->def);
+      nir_push_else(&b, NULL);
+      nir_def *e0_zero = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+      nir_pop_if(&b, NULL);
+      nir_def *r0 = nir_if_phi(&b, t0_sum, e0_zero);
+
+      nir_push_if(&b, nir_flt_imm(&b, y, 0.5f));
+      nir_tex_instr *tv1 =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, x, v));
+      nir_pop_if(&b, NULL);
+      nir_def *r1 = nir_if_phi(&b, &tv1->def, r0);
+
+      /* Insert >128 instructions so w splits into 2 local sanitizers while
+       * tex-only u still shares a single hoisted sanitizer. */
+      nir_def *pad = nir_channel(&b, r1, 0);
+      for (unsigned i = 0; i < 600; i++)
+         pad = nir_fadd_imm(&b, pad, 1.0f);
+
+      nir_push_if(&b, nir_flt_imm(&b, x, 0.75f));
+      nir_tex_instr *tu2 =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, u, y));
+      nir_tex_instr *tw1 =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, w, y));
+      nir_def *t2_sum = nir_fadd(&b, &tu2->def, &tw1->def);
+      nir_push_else(&b, NULL);
+      nir_def *e2_pad = nir_vec4(&b, pad, pad, pad, pad);
+      nir_pop_if(&b, NULL);
+      nir_def *r2 = nir_if_phi(&b, t2_sum, e2_pad);
+
+      /* Non-tex uses of v and w (u remains tex-only). */
+      nir_def *out = nir_fadd(&b, r2, nir_vec4(&b, v, w, pad, pad));
+      nir_store_output(&b, out, nir_imm_int(&b, 0));
+
+      CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+      nir_validate_shader(b.shader, "after dedup_sibling_ifs");
+      CHECK(coord_is_checked(tu0, 0) && coord_is_checked(tu0, 1));
+      CHECK(coord_is_checked(tw0, 0) && !coord_is_checked(tw0, 1));
+      CHECK(!coord_is_checked(tv1, 0) && coord_is_checked(tv1, 1));
+      CHECK(coord_is_checked(tu2, 0) && !coord_is_checked(tu2, 1));
+      CHECK(coord_is_checked(tw1, 0) && !coord_is_checked(tw1, 1));
+      /* 1 (u) + 1 (v) + 2 (w split across 600-instr gap) = 4 sanitizers. */
+      CHECK(count_nan_sanitizers(b.shader) == 4u);
+      CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Unreachable block sharing a coordinate with a reachable block does not
+    *    crash or corrupt dominance. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT,
+                                                     &agx_nir_options,
+                                                     "dedup_unreachable");
+      nir_def *uv = load_uv(&b);
+      nir_def *u = nir_flog2(&b, nir_channel(&b, uv, 0));
+
+      nir_tex_instr *t_live =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, u, nir_channel(&b, uv, 1)));
+      nir_store_output(&b, &t_live->def, nir_imm_int(&b, 0));
+
+      nir_def *cond2 = nir_flt_imm(&b, nir_channel(&b, uv, 1), 0.5f);
+      nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, uv, 0), 0.5f));
+      nir_jump(&b, nir_jump_return);
+      nir_pop_if(&b, NULL);
+      nir_jump(&b, nir_jump_return);
+
+      /* Unreachable code after unconditional return. */
+      nir_push_if(&b, cond2);
+      nir_tex_instr *t_dead =
+         emit_tex(&b, nir_texop_tex, GLSL_SAMPLER_DIM_2D, false,
+                  nir_vec2(&b, u, nir_channel(&b, uv, 1)));
+      nir_store_output(&b, &t_dead->def, nir_imm_int(&b, 0));
+      nir_pop_if(&b, NULL);
+
+      CHECK(hk_nir_lower_d3d_nan_texcoord(b.shader));
+      nir_validate_shader(b.shader, "after dedup_unreachable");
+      CHECK(coord_is_checked(t_live, 0) && !coord_is_checked(t_live, 1));
+      CHECK(coord_is_checked(t_dead, 0) && !coord_is_checked(t_dead, 1));
+      CHECK(count_nan_sanitizers(b.shader) == 2u);
+      CHECK(!hk_nir_lower_d3d_nan_texcoord(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
+static void
 check_drirc_option(const char *engine_name, bool expect_enabled)
 {
    struct hk_instance instance = {0};
@@ -921,6 +1304,10 @@ main(void)
    test_trig_exp2_and_fp16_int_conversions();
    test_nonneg_fsqrt_and_positive_normalize_log_div();
    test_narrowing_float_conversion_overflow();
+   test_fdiv_subnormal_and_small_const_divisor();
+   test_existing_nan_sanitizer_idempotent();
+   test_dedup_same_block_and_dominated();
+   test_dedup_sibling_if_and_if_else_hoist();
    glsl_type_singleton_decref();
 
    check_drirc_option("DXVK", true);

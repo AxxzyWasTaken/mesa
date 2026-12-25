@@ -17767,6 +17767,19 @@ pre_preamble:
             NIR_PASS(_, nir, nir_opt_cse);
          }
       }
+      if (!nir->info.internal) {
+         bool zp_implication = false;
+         NIR_PASS(zp_implication, nir, agx_nir_opt_ubo_zero_page_implication,
+                  soft_fault);
+         if (zp_implication) {
+            pre_fuse_dirty = true;
+            NIR_PASS(_, nir, nir_opt_constant_folding);
+            NIR_PASS(_, nir, agx_nir_opt_trivial_bcsel_and_non_uniform);
+            NIR_PASS(_, nir, nir_opt_copy_prop);
+            NIR_PASS(_, nir, nir_opt_dce);
+            NIR_PASS(_, nir, nir_opt_cse);
+         }
+      }
    }
 
    /* Preamble formation and the selects above can turn asymmetric nested
@@ -24183,6 +24196,7 @@ after_schedule:
    }
 
    AGX_PASS(ctx, agx3_fuse_fma_texture_publications);
+   AGX_PASS(ctx, agx3_fuse_inline_staging);
 
    if (!agx3_tile_store_payloads_fit(ctx)) {
       agx_set_refusal(ctx, "tile-store payload bank overflow", __LINE__);
@@ -34860,6 +34874,19 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
                NIR_PASS(_, nir, nir_opt_dce);
             }
          }
+         nir_divergence_analysis(nir);
+      }
+
+      bool zp_clusters = false;
+      NIR_PASS(zp_clusters, nir, agx_nir_opt_ubo_zero_page_clusters);
+      if (zp_clusters) {
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+         NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+         NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
       }
 

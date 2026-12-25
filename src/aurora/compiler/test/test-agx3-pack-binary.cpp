@@ -6212,9 +6212,9 @@ TEST_F(AGX3PackBinary, ImageWriteOperandsStayLowUnderPressure)
 
       agx_index channels[4], xy[2];
       for (unsigned i = 0; i < 4; ++i)
-         channels[i] = agx_mov_imm(b, 32, i + 1);
+         channels[i] = agx_iadd(b, live[0], live[i + 1], 0);
       for (unsigned i = 0; i < 2; ++i)
-         xy[i] = agx_mov_imm(b, 32, i);
+         xy[i] = agx_iadd(b, live[0], live[i + 5], 0);
       agx_index record = agx_mov_imm(b, 32, 5);
       agx_index data = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
       agx_instr *data_collect = agx_collect_to(b, data, 4);
@@ -31089,5 +31089,211 @@ TEST_F(AGX3PackBinary, LodGradCopyForwardRejectsHazards)
          return pack(b);
       };
       EXPECT_EQ(run(true).size(), run(false).size());
+   }
+}
+
+TEST_F(AGX3PackBinary, InlineImageWriteAvoidsAllSixWaitSlotsRefusalOnAGX3B)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   agx_builder *b = builder(enc);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   /* Fill all 6 AGX3B scoreboard slots with independent coherent loads. */
+   const agx_index base = agx_uniform(0, AGX_SIZE_64);
+   for (unsigned i = 0; i < 6; ++i) {
+      agx_instr *ld = agx_device_load_to(
+         b, agx_register(2 * i, AGX_SIZE_32), base, agx_immediate(4 * i),
+         AGX_FORMAT_I32, 1, 0, false);
+      ld->coherent = true;
+   }
+
+   /* Inline-staged FADD for data[0] consumes slots 1 and 2; the split
+    * IMAGE_WRITE consumes slots 3..6, so wait_mask across [producer..write]
+    * covers all 6 slots (0x3f). Retiring a wait-only slot must pack cleanly
+    * instead of refusing. */
+   agx_instr *prod = agx_fadd_to(b, agx_register(16, AGX_SIZE_32),
+                                 agx_register(0, AGX_SIZE_32),
+                                 agx_register(2, AGX_SIZE_32));
+   prod->agx3_tex_coord_stage = true;
+   prod->agx3_tex_coord_start = true;
+   prod->agx3_tex_coord_component = 0;
+   prod->agx3_inline_stage = true;
+
+   agx_instr *write = agx_alloc_instr(b, AGX_OPCODE_IMAGE_WRITE, 0,
+                                      AGX3_SPLIT_WRITE_SRCS);
+   write->dim = AGX_DIM_2D;
+   write->format = AGX_FORMAT_I8;
+   write->agx3_split_write_data = true;
+   write->agx3_split_write_coords = true;
+   write->agx3_inline_stage = true;
+   write->src[0] = agx_null();
+   write->src[1] = agx_register(10, AGX_SIZE_32);
+   write->src[2] = agx_immediate(0);
+   write->src[3] = agx_uniform(20, AGX_SIZE_64);
+   write->src[4] = agx_uniform(24, AGX_SIZE_32);
+   write->src[5] = agx_register(4, AGX_SIZE_32);
+   write->src[6] = agx_register(6, AGX_SIZE_32);
+   write->src[7] = agx_register(8, AGX_SIZE_32);
+   write->src[8] = agx_immediate32(0);
+   write->src[9] = agx_null();
+   agx_builder_insert(&b->cursor, write);
+   agx_stop(b);
+
+   EXPECT_FALSE(pack(b).empty());
+}
+
+TEST_F(AGX3PackBinary, InlineSamplePreferredSlotKeepsInterveningAsyncOpOffSlot)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   agx_builder *b = builder(enc);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   /* One TEXTURE_SAMPLE + one IMAGE_WRITE in compute activates
+    * g17p_storage_image_protocol, pinning the sample to preferred_slot = 1.
+    * An intervening async op (e.g. an RA-inserted reload) between the inline
+    * producer and the sample must stay off slot 1 instead of refusing. */
+   agx_instr *prod = agx_fadd_to(b, agx_register(16, AGX_SIZE_32),
+                                 agx_register(18, AGX_SIZE_32),
+                                 agx_register(20, AGX_SIZE_32));
+   prod->agx3_tex_coord_stage = true;
+   prod->agx3_tex_coord_start = true;
+   prod->agx3_tex_coord_component = 0;
+   prod->agx3_inline_stage = true;
+
+   agx_instr *intervening = agx_device_load_to(
+      b, agx_register(24, AGX_SIZE_32), agx_uniform(0, AGX_SIZE_64),
+      agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+   intervening->coherent = true;
+
+   agx_index sdest = agx_register(32, AGX_SIZE_32);
+   sdest.channels_m1 = 3;
+   agx_instr *sample = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+   sample->dest[0] = sdest;
+   sample->src[0] = agx_null();
+   sample->src[1] = agx_immediate(0);
+   sample->src[2] = agx_immediate(0);
+   sample->src[3] = agx_uniform(8, AGX_SIZE_64);
+   sample->src[4] = agx_uniform(12, AGX_SIZE_64);
+   sample->src[5] = agx_null();
+   sample->src[6] = agx_register(22, AGX_SIZE_32);
+   sample->src[7] = agx_null();
+   sample->dim = AGX_DIM_2D;
+   sample->lod_mode = AGX_LOD_MODE_LOD_MIN;
+   sample->mask = 15;
+   sample->agx3_split_coords = true;
+   sample->agx3_inline_stage = true;
+   agx_builder_insert(&b->cursor, sample);
+
+   agx_index coord = agx_register(28, AGX_SIZE_32);
+   coord.channels_m1 = 1;
+   agx_image_write(b, sdest, coord, agx_immediate(0),
+                   agx_uniform(20, AGX_SIZE_64), agx_uniform(24, AGX_SIZE_32),
+                   AGX_DIM_2D, false);
+   agx_stop(b);
+
+   EXPECT_FALSE(pack(b).empty());
+}
+
+TEST_F(AGX3PackBinary, InlineSamplePartialCoordAttachesSingleWaitWithoutCarrier)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc);
+
+      /* Partial inline fusion (X inline-staged, Y unfused from an async load):
+       * the single-bit wait rides on Y's staging COPY with zero wait-carrier
+       * ALU instructions. */
+      {
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_instr *ld = agx_device_load_to(
+            b, agx_register(10, AGX_SIZE_32), agx_uniform(0, AGX_SIZE_64),
+            agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+         ld->coherent = true;
+
+         agx_instr *prod = agx_fadd_to(b, agx_register(16, AGX_SIZE_32),
+                                       agx_register(18, AGX_SIZE_32),
+                                       agx_register(20, AGX_SIZE_32));
+         prod->agx3_tex_coord_stage = true;
+         prod->agx3_tex_coord_start = true;
+         prod->agx3_tex_coord_component = 0;
+         prod->agx3_inline_stage = true;
+
+         agx_index sdest = agx_register(32, AGX_SIZE_32);
+         sdest.channels_m1 = 3;
+         agx_instr *sample =
+            agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+         sample->dest[0] = sdest;
+         sample->src[0] = agx_null();
+         sample->src[1] = agx_immediate(0);
+         sample->src[2] = agx_immediate(0);
+         sample->src[3] = agx_immediate(0);
+         sample->src[4] = agx_immediate(0);
+         sample->src[5] = agx_null();
+         sample->src[6] = agx_register(10, AGX_SIZE_32);
+         sample->src[7] = agx_null();
+         sample->dim = AGX_DIM_2D;
+         sample->lod_mode = AGX_LOD_MODE_AUTO_LOD;
+         sample->mask = 15;
+         sample->agx3_split_coords = true;
+         sample->agx3_inline_stage = true;
+         agx_builder_insert(&b->cursor, sample);
+         agx_stop(b);
+
+         agx3_native_stats.wait_carriers = 0;
+         EXPECT_FALSE(pack(b).empty());
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      }
+
+      /* Full inline fusion (both X and Y inline-staged) with a WAW wait on
+       * dest[0] still retires via wait carrier before SMP. */
+      {
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_instr *ld = agx_device_load_to(
+            b, agx_register(32, AGX_SIZE_32), agx_uniform(0, AGX_SIZE_64),
+            agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+         ld->coherent = true;
+
+         agx_instr *px = agx_fadd_to(b, agx_register(16, AGX_SIZE_32),
+                                     agx_register(18, AGX_SIZE_32),
+                                     agx_register(20, AGX_SIZE_32));
+         px->agx3_tex_coord_stage = true;
+         px->agx3_tex_coord_start = true;
+         px->agx3_tex_coord_component = 0;
+         px->agx3_inline_stage = true;
+
+         agx_instr *py = agx_fadd_to(b, agx_register(22, AGX_SIZE_32),
+                                     agx_register(18, AGX_SIZE_32),
+                                     agx_register(24, AGX_SIZE_32));
+         py->agx3_tex_coord_stage = true;
+         py->agx3_tex_coord_component = 1;
+         py->agx3_inline_stage = true;
+
+         agx_index sdest = agx_register(32, AGX_SIZE_32);
+         sdest.channels_m1 = 3;
+         agx_instr *sample =
+            agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+         sample->dest[0] = sdest;
+         sample->src[0] = agx_null();
+         sample->src[1] = agx_immediate(0);
+         sample->src[2] = agx_immediate(0);
+         sample->src[3] = agx_immediate(0);
+         sample->src[4] = agx_immediate(0);
+         sample->src[5] = agx_null();
+         sample->src[6] = agx_null();
+         sample->src[7] = agx_null();
+         sample->dim = AGX_DIM_2D;
+         sample->lod_mode = AGX_LOD_MODE_AUTO_LOD;
+         sample->mask = 15;
+         sample->agx3_split_coords = true;
+         sample->agx3_inline_stage = true;
+         agx_builder_insert(&b->cursor, sample);
+         agx_stop(b);
+
+         agx3_native_stats.wait_carriers = 0;
+         EXPECT_FALSE(pack(b).empty());
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+      }
    }
 }

@@ -4,6 +4,7 @@
  */
 
 #include <math.h>
+#include "util/u_dynarray.h"
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_builtin_builder.h"
@@ -36,6 +37,13 @@
  * normalize(v) with a positive epsilon. It tracks every vector component on
  * its own, through ALU instructions and phis, so a finite component is not
  * checked because another one of its vector may be NaN.
+ *
+ * When multiple texture instructions share the same resolved scalar coordinate
+ * component across dominating blocks or sibling branches, emit a single shared
+ * sanitizer at their dominance LCA (unbounded when the scalar has only
+ * sanitized texture-coordinate uses so zero extra live registers are added,
+ * and bounded in instruction span or to direct if/else top-of-arm pairs when
+ * it also has non-texture uses).
  *
  * Inputs and uniforms are assumed to hold finite values, and arithmetic on
  * finite values is assumed not to overflow.
@@ -265,17 +273,33 @@ fdiv_nf_state(const nir_alu_instr *alu, unsigned comp,
    if (((a | b) & NF_NAN) || (b & NF_ZERO) || ((a & NF_INF) && (b & NF_INF)))
       return NF_ALL;
 
-   if (!(a & NF_INF))
-      return (!(a & NF_NEG) && !(b & NF_NEG)) ? NF_ZERO : NF_FINITE;
+   double c = 0.0;
+   const bool b_is_const = alu_src_const_float(alu, 1, comp, &c);
+   if (b_is_const) {
+      /* Reject subnormals and zeros that flush to 0.0 under FTZ. */
+      if (isnan(c) || fabs(c) < float_min_normal(alu->def.bit_size))
+         return NF_ALL;
+   }
 
-   if (b == 0)
-      return a | NF_ZERO;
+   uint8_t out;
+   if (!(a & NF_INF)) {
+      out = (!(a & NF_NEG) && !(b & NF_NEG)) ? NF_ZERO : NF_FINITE;
+   } else if (b == 0) {
+      out = a | NF_ZERO;
+   } else if (b_is_const && !isinf(c) && c < 0.0) {
+      out = fneg_nf_state(a) | NF_ZERO;
+   } else {
+      out = NF_INF | NF_FINITE;
+   }
 
-   double c;
-   if (alu_src_const_float(alu, 1, comp, &c) && !isinf(c) && c < 0.0)
-      return fneg_nf_state(a) | NF_ZERO;
+   /* Dividing by a small constant (|c| < 1.0) can overflow finite inputs to
+    * +-Inf; conservatively propagate NF_INF (with NF_NEG to preserve the
+    * NF_NEG_INF => NF_NEG invariant) so downstream q * 0.0 or q - q cannot
+    * elide NaN sanitization. */
+   if (b_is_const && fabs(c) < 1.0)
+      out |= NF_INF | NF_NEG;
 
-   return NF_INF | NF_FINITE;
+   return out;
 }
 
 static bool
@@ -421,8 +445,39 @@ alu_nf_state(const nir_alu_instr *alu, unsigned comp,
    case nir_op_fneg:
       return fneg_nf_state(alu_src_nf_state(alu, 0, comp, state));
 
-   /* Selects propagate only from their value operands, not the condition. */
-   case nir_op_bcsel:
+   /* Selects propagate only from their value operands, not the condition.
+    * Also recognize NaN-preserving bcsel(fneu(x, x), fallback, x) and
+    * bcsel(feq(x, x), x, fallback) sanitizers, which clear NF_NAN from x
+    * while preserving +-Inf, sign, and zero/subnormal bits. */
+   case nir_op_bcsel: {
+      nir_scalar cond =
+         nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[comp]);
+      if (nir_scalar_is_alu(cond)) {
+         const nir_alu_instr *cmp = nir_scalar_as_alu(cond);
+         if (nir_alu_instr_is_nan_preserve(cmp) &&
+             (cmp->op == nir_op_fneu || cmp->op == nir_op_feq)) {
+            nir_scalar cmp0 = nir_scalar_chase_alu_src(cond, 0);
+            nir_scalar cmp1 = nir_scalar_chase_alu_src(cond, 1);
+            if (nir_scalar_equal(cmp0, cmp1)) {
+               const uint8_t ts = alu_src_nf_state(alu, 1, comp, state);
+               const uint8_t fs = alu_src_nf_state(alu, 2, comp, state);
+               if (cmp->op == nir_op_fneu) {
+                  nir_scalar fval = nir_scalar_resolved(
+                     alu->src[2].src.ssa, alu->src[2].swizzle[comp]);
+                  if (nir_scalar_equal(fval, cmp0))
+                     return ts | (fs & ~NF_NAN);
+               } else {
+                  nir_scalar tval = nir_scalar_resolved(
+                     alu->src[1].src.ssa, alu->src[1].swizzle[comp]);
+                  if (nir_scalar_equal(tval, cmp0))
+                     return (ts & ~NF_NAN) | fs;
+               }
+            }
+         }
+      }
+      return alu_srcs_nf_union(alu, comp, state, 1);
+   }
+
    case nir_op_fcsel:
    case nir_op_fcsel_gt:
    case nir_op_fcsel_ge:
@@ -668,6 +723,189 @@ tex_needs_coord_check(const nir_tex_instr *tex)
    }
 }
 
+static unsigned
+tex_spatial_coord_components(const nir_tex_instr *tex, int *coord_idx_out)
+{
+   if (!tex_needs_coord_check(tex))
+      return 0;
+
+   int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+   if (coord_idx < 0)
+      return 0;
+
+   const nir_def *coord = tex->src[coord_idx].src.ssa;
+   if (coord->bit_size != 16 && coord->bit_size != 32)
+      return 0;
+
+   /* nir_texop_lod (OpImageQueryLod) never carries an array layer component in
+    * nir_tex_src_coord; every coord component is spatial. */
+   const bool has_array_coord = tex->is_array && tex->op != nir_texop_lod;
+   unsigned spatial_comps = tex->coord_components - (has_array_coord ? 1 : 0);
+   if (!spatial_comps || spatial_comps > coord->num_components)
+      return 0;
+
+   *coord_idx_out = coord_idx;
+   return spatial_comps;
+}
+
+/* Maximum instruction-index span for sharing a sanitizer when the unsanitized
+ * scalar also has non-texture uses (so both values remain live concurrently). */
+#define SANITIZE_MAX_CLUSTER_SPAN 128u
+
+struct tex_sanitize_entry {
+   nir_tex_instr *tex;
+   int coord_idx;
+   uint32_t sanitize_mask;
+   uint32_t first_use;
+};
+
+struct coord_use {
+   nir_tex_instr *tex;
+   nir_scalar scalar;
+   uint32_t slot;
+   uint32_t next_in_slot;
+   nir_def *sanitized;
+};
+
+/* Returns true if every use of scalar def is a sanitized spatial texture
+ * coordinate component (directly or through mov/vec packing). When true,
+ * hoisting the sanitizer replaces def immediately with zero extra live
+ * registers across the cluster span. */
+static bool
+def_only_used_by_sanitized_tex(nir_def *def, const uint32_t *tex_sanitize_mask,
+                               unsigned depth)
+{
+   if (depth > 4 || def->num_components != 1)
+      return false;
+
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src))
+         return false;
+
+      nir_instr *parent = nir_src_use_instr(src);
+      if (parent->type == nir_instr_type_tex) {
+         nir_tex_instr *tex = nir_instr_as_tex(parent);
+         int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+         if (coord_idx < 0 || &tex->src[coord_idx].src != src)
+            return false;
+         if (!(tex_sanitize_mask[tex->instr.index] & BITFIELD_BIT(0)))
+            return false;
+         continue;
+      }
+
+      if (parent->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(parent);
+         if (alu->op == nir_op_mov && alu->def.num_components == 1) {
+            if (!def_only_used_by_sanitized_tex(&alu->def, tex_sanitize_mask,
+                                                depth + 1))
+               return false;
+            continue;
+         }
+
+         if (nir_op_is_vec(alu->op) || alu->op == nir_op_mov) {
+            bool ok = true;
+            nir_foreach_use_including_if(vsrc, &alu->def) {
+               if (nir_src_is_if(vsrc)) {
+                  ok = false;
+                  break;
+               }
+               nir_instr *vp = nir_src_use_instr(vsrc);
+               if (vp->type != nir_instr_type_tex) {
+                  ok = false;
+                  break;
+               }
+               nir_tex_instr *vtex = nir_instr_as_tex(vp);
+               int cidx = nir_tex_instr_src_index(vtex, nir_tex_src_coord);
+               if (cidx < 0 || &vtex->src[cidx].src != vsrc) {
+                  ok = false;
+                  break;
+               }
+               uint32_t mask = tex_sanitize_mask[vtex->instr.index];
+               if (!mask) {
+                  ok = false;
+                  break;
+               }
+               for (unsigned k = 0; k < alu->def.num_components; k++) {
+                  nir_def *src_def = (alu->op == nir_op_mov)
+                                        ? alu->src[0].src.ssa
+                                        : alu->src[k].src.ssa;
+                  if (src_def == def && !(mask & BITFIELD_BIT(k))) {
+                     ok = false;
+                     break;
+                  }
+               }
+               if (!ok)
+                  break;
+            }
+            if (!ok)
+               return false;
+            continue;
+         }
+      }
+
+      return false;
+   }
+
+   return true;
+}
+
+static bool
+blocks_are_direct_if_else_within_span(nir_block *lca, nir_block *b1,
+                                      const nir_instr *i1, nir_block *b2,
+                                      const nir_instr *i2,
+                                      const uint32_t *block_first_idx)
+{
+   if (i1->block != b1 || i2->block != b2)
+      return false;
+
+   nir_cf_node *next = nir_cf_node_next(&lca->cf_node);
+   if (!next || next->type != nir_cf_node_if)
+      return false;
+
+   nir_if *nif = nir_cf_node_as_if(next);
+   nir_block *then_b = nir_if_first_then_block(nif);
+   nir_block *else_b = nir_if_first_else_block(nif);
+
+   if (!((b1 == then_b && b2 == else_b) || (b1 == else_b && b2 == then_b)))
+      return false;
+
+   const uint32_t first1 = block_first_idx[b1->index];
+   const uint32_t first2 = block_first_idx[b2->index];
+   assert(first1 != UINT32_MAX && i1->index >= first1);
+   assert(first2 != UINT32_MAX && i2->index >= first2);
+
+   return (i1->index - first1) <= SANITIZE_MAX_CLUSTER_SPAN &&
+          (i2->index - first2) <= SANITIZE_MAX_CLUSTER_SPAN;
+}
+
+static nir_def *
+emit_scalar_sanitizer(nir_builder *b, nir_cursor cursor, nir_scalar s)
+{
+   b->cursor = cursor;
+   nir_def *c = nir_channel(b, s.def, s.comp);
+   nir_def *zero = nir_imm_floatN_t(b, 0.0, s.def->bit_size);
+   return nir_bcsel(b, nir_fisnan(b, c), zero, c);
+}
+
+static void
+sanitize_tex_local(nir_builder *b, nir_tex_instr *tex, int coord_idx,
+                   uint32_t sanitize_mask)
+{
+   nir_def *coord = tex->src[coord_idx].src.ssa;
+   b->cursor = nir_before_instr(&tex->instr);
+   nir_def *zero = nir_imm_floatN_t(b, 0.0, coord->bit_size);
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < coord->num_components; i++) {
+      nir_def *c = nir_channel(b, coord, i);
+      if (sanitize_mask & BITFIELD_BIT(i))
+         c = nir_bcsel(b, nir_fisnan(b, c), zero, c);
+      comps[i] = c;
+   }
+
+   nir_def *new_coord = nir_vec(b, comps, coord->num_components);
+   nir_src_rewrite(&tex->src[coord_idx].src, new_coord);
+}
+
 static bool
 lower_impl(nir_function_impl *impl)
 {
@@ -707,7 +945,24 @@ lower_impl(nir_function_impl *impl)
    }
    if (!state.comp) {
       free(state.first);
-      return nir_no_progress(impl);
+      nir_builder b = nir_builder_create(impl);
+      bool progress = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            int coord_idx = -1;
+            unsigned spatial_comps =
+               tex_spatial_coord_components(tex, &coord_idx);
+            if (!spatial_comps)
+               continue;
+            sanitize_tex_local(&b, tex, coord_idx,
+                               BITFIELD_MASK(spatial_comps));
+            progress = true;
+         }
+      }
+      return nir_progress(progress, impl, nir_metadata_control_flow);
    }
 
    /* States only gain bits, so this ends, loop phis included. */
@@ -733,14 +988,16 @@ lower_impl(nir_function_impl *impl)
       }
    } while (changed);
 
-   nir_builder b = nir_builder_create(impl);
+   struct util_dynarray tex_entries, uses, active_slots;
+   util_dynarray_init(&tex_entries, NULL);
+   util_dynarray_init(&uses, NULL);
+   util_dynarray_init(&active_slots, NULL);
+
    bool progress = false;
 
    nir_foreach_block(block, impl) {
-      nir_foreach_instr_safe(instr, block) {
+      nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_alu) {
-            /* The checks this loop inserts are never visited: they go before
-             * the current instruction. */
             progress |= preserve_clamped_nan(nir_instr_as_alu(instr), &state);
             continue;
          }
@@ -749,26 +1006,13 @@ lower_impl(nir_function_impl *impl)
             continue;
 
          nir_tex_instr *tex = nir_instr_as_tex(instr);
-         if (!tex_needs_coord_check(tex))
-            continue;
-
-         int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
-         if (coord_idx < 0)
+         int coord_idx = -1;
+         unsigned spatial_comps =
+            tex_spatial_coord_components(tex, &coord_idx);
+         if (!spatial_comps)
             continue;
 
          nir_def *coord = tex->src[coord_idx].src.ssa;
-         if (coord->bit_size != 16 && coord->bit_size != 32)
-            continue;
-
-         /* nir_texop_lod (OpImageQueryLod) never carries an array layer
-          * component in nir_tex_src_coord; every coord component is spatial. */
-         const bool has_array_coord =
-            tex->is_array && tex->op != nir_texop_lod;
-         unsigned spatial_comps =
-            tex->coord_components - (has_array_coord ? 1 : 0);
-         if (!spatial_comps || spatial_comps > coord->num_components)
-            continue;
-
          uint32_t sanitize_mask = 0;
          for (unsigned i = 0; i < spatial_comps; i++) {
             if (def_nf_state(&state, coord)[i] & NF_NAN)
@@ -778,22 +1022,196 @@ lower_impl(nir_function_impl *impl)
          if (!sanitize_mask)
             continue;
 
-         b.cursor = nir_before_instr(instr);
-         nir_def *zero = nir_imm_floatN_t(&b, 0.0, coord->bit_size);
-         nir_def *comps[NIR_MAX_VEC_COMPONENTS];
-         for (unsigned i = 0; i < coord->num_components; i++) {
-            nir_def *c = nir_channel(&b, coord, i);
-            if (sanitize_mask & BITFIELD_BIT(i))
-               c = nir_bcsel(&b, nir_fisnan(&b, c), zero, c);
-            comps[i] = c;
-         }
+         struct tex_sanitize_entry entry = {
+            .tex = tex,
+            .coord_idx = coord_idx,
+            .sanitize_mask = sanitize_mask,
+            .first_use = util_dynarray_num_elements(&uses, struct coord_use),
+         };
+         util_dynarray_append(&tex_entries, entry);
 
-         nir_def *new_coord = nir_vec(&b, comps, coord->num_components);
-         nir_src_rewrite(&tex->src[coord_idx].src, new_coord);
-         progress = true;
+         for (unsigned i = 0; i < spatial_comps; i++) {
+            if (!(sanitize_mask & BITFIELD_BIT(i)))
+               continue;
+            nir_scalar s = nir_scalar_resolved(coord, i);
+            struct coord_use u = {
+               .tex = tex,
+               .scalar = s,
+               .slot = state.first[s.def->index] + s.comp,
+               .next_in_slot = UINT32_MAX,
+               .sanitized = NULL,
+            };
+            util_dynarray_append(&uses, u);
+         }
       }
    }
 
+   if (util_dynarray_num_elements(&tex_entries, struct tex_sanitize_entry) == 0)
+      goto cleanup;
+
+   nir_metadata_require(impl, nir_metadata_block_index |
+                                 nir_metadata_dominance_lca);
+   unsigned num_instrs = nir_index_instrs(impl);
+
+   uint32_t *tex_sanitize_mask = calloc(num_instrs, sizeof(*tex_sanitize_mask));
+   uint32_t *block_first_idx =
+      malloc(impl->num_blocks * sizeof(*block_first_idx));
+   uint32_t *slot_head = malloc(num_comps * sizeof(*slot_head));
+   uint32_t *slot_tail = malloc(num_comps * sizeof(*slot_tail));
+   if (!tex_sanitize_mask || !block_first_idx || !slot_head || !slot_tail) {
+      free(tex_sanitize_mask);
+      free(block_first_idx);
+      free(slot_head);
+      free(slot_tail);
+
+      /* Fall back to local per-tex sanitization so allocation failure never
+       * silently drops the D3D NaN contract. */
+      nir_builder b = nir_builder_create(impl);
+      util_dynarray_foreach(&tex_entries, struct tex_sanitize_entry, entry) {
+         sanitize_tex_local(&b, entry->tex, entry->coord_idx,
+                            entry->sanitize_mask);
+         progress = true;
+      }
+      goto cleanup;
+   }
+
+   nir_foreach_block(block, impl) {
+      const nir_instr *first = nir_block_first_instr(block);
+      block_first_idx[block->index] = first ? first->index : UINT32_MAX;
+   }
+
+   memset(slot_head, 0xff, num_comps * sizeof(*slot_head));
+   memset(slot_tail, 0xff, num_comps * sizeof(*slot_tail));
+
+   util_dynarray_foreach(&tex_entries, struct tex_sanitize_entry, entry) {
+      tex_sanitize_mask[entry->tex->instr.index] = entry->sanitize_mask;
+   }
+
+   struct coord_use *use_arr = (struct coord_use *)uses.data;
+   unsigned num_uses = util_dynarray_num_elements(&uses, struct coord_use);
+   for (uint32_t idx = 0; idx < num_uses; idx++) {
+      uint32_t slot = use_arr[idx].slot;
+      if (slot_head[slot] == UINT32_MAX) {
+         slot_head[slot] = idx;
+         slot_tail[slot] = idx;
+         util_dynarray_append(&active_slots, slot);
+      } else {
+         use_arr[slot_tail[slot]].next_in_slot = idx;
+         slot_tail[slot] = idx;
+      }
+   }
+
+   nir_builder b = nir_builder_create(impl);
+
+   util_dynarray_foreach(&active_slots, uint32_t, slot_ptr) {
+      uint32_t idx = slot_head[*slot_ptr];
+      bool only_tex_checked = false;
+      bool only_tex = false;
+
+      while (idx != UINT32_MAX) {
+         struct coord_use *u_first = &use_arr[idx];
+         nir_block *first_block = u_first->tex->instr.block;
+
+         if (!nir_block_is_reachable(first_block)) {
+            u_first->sanitized = emit_scalar_sanitizer(
+               &b, nir_before_instr(&u_first->tex->instr), u_first->scalar);
+            idx = u_first->next_in_slot;
+            continue;
+         }
+
+         if (!only_tex_checked && u_first->next_in_slot != UINT32_MAX) {
+            only_tex = def_only_used_by_sanitized_tex(
+               u_first->scalar.def, tex_sanitize_mask, 0);
+            only_tex_checked = true;
+         }
+
+         uint32_t c_head = idx;
+         uint32_t c_tail = idx;
+         nir_block *cluster_lca = first_block;
+         unsigned cluster_start_idx = u_first->tex->instr.index;
+
+         uint32_t next_idx = u_first->next_in_slot;
+         while (next_idx != UINT32_MAX) {
+            struct coord_use *u_next = &use_arr[next_idx];
+            nir_block *next_block = u_next->tex->instr.block;
+            if (!nir_block_is_reachable(next_block))
+               break;
+
+            nir_block *cand_lca = nir_dominance_lca(cluster_lca, next_block);
+            bool can_merge =
+               only_tex ||
+               (u_next->tex->instr.index >= cluster_start_idx &&
+                u_next->tex->instr.index - cluster_start_idx <=
+                   SANITIZE_MAX_CLUSTER_SPAN) ||
+               blocks_are_direct_if_else_within_span(
+                  cand_lca, first_block, &u_first->tex->instr, next_block,
+                  &u_next->tex->instr, block_first_idx);
+
+            if (!can_merge)
+               break;
+
+            cluster_lca = cand_lca;
+            c_tail = next_idx;
+            next_idx = u_next->next_in_slot;
+         }
+
+         nir_tex_instr *earliest_in_lca = NULL;
+         for (uint32_t k = c_head;; k = use_arr[k].next_in_slot) {
+            nir_tex_instr *t = use_arr[k].tex;
+            if (t->instr.block == cluster_lca &&
+                (!earliest_in_lca ||
+                 t->instr.index < earliest_in_lca->instr.index)) {
+               earliest_in_lca = t;
+            }
+            if (k == c_tail)
+               break;
+         }
+
+         nir_cursor cursor = earliest_in_lca
+                                ? nir_before_instr(&earliest_in_lca->instr)
+                                : nir_after_block_before_jump(cluster_lca);
+         nir_def *san = emit_scalar_sanitizer(&b, cursor, u_first->scalar);
+
+         for (uint32_t k = c_head;; k = use_arr[k].next_in_slot) {
+            use_arr[k].sanitized = san;
+            if (k == c_tail)
+               break;
+         }
+
+         idx = next_idx;
+      }
+   }
+
+   util_dynarray_foreach(&tex_entries, struct tex_sanitize_entry, entry) {
+      nir_tex_instr *tex = entry->tex;
+      nir_def *coord = tex->src[entry->coord_idx].src.ssa;
+      b.cursor = nir_before_instr(&tex->instr);
+
+      uint32_t u_idx = entry->first_use;
+      nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+      for (unsigned i = 0; i < coord->num_components; i++) {
+         if (entry->sanitize_mask & BITFIELD_BIT(i)) {
+            comps[i] = use_arr[u_idx++].sanitized;
+         } else {
+            nir_scalar s = nir_scalar_resolved(coord, i);
+            comps[i] = nir_channel(&b, s.def, s.comp);
+         }
+      }
+
+      nir_def *new_coord = nir_vec(&b, comps, coord->num_components);
+      nir_src_rewrite(&tex->src[entry->coord_idx].src, new_coord);
+      progress = true;
+   }
+
+   free(tex_sanitize_mask);
+   free(block_first_idx);
+   free(slot_head);
+   free(slot_tail);
+
+cleanup:
+   util_dynarray_fini(&tex_entries);
+   util_dynarray_fini(&uses);
+   util_dynarray_fini(&active_slots);
    free(state.comp);
    free(state.first);
 

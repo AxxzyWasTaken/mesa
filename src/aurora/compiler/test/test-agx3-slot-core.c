@@ -817,6 +817,55 @@ check_local_store_after_stack(struct agx3_slot_result *r)
 }
 
 static void
+check_avoid_slots(void)
+{
+   struct agx3_slot_result r[8];
+
+   /* avoid_slots skips forbidden slots (including slot 1) without waiting on
+    * or clearing any live generation in those slots. */
+   {
+      struct agx3_slot_instr p0 = ld(0);
+      struct agx3_slot_instr p1 = ld(2);
+      p1.avoid_slots = 1u << 0; /* forbid slot 1 */
+      struct agx3_slot_instr p2 = ld(4);
+      p2.avoid_slots = (1u << 0) | (1u << 1); /* forbid slots 1 and 2 */
+      struct agx3_slot_instr p3 = alu(6, 0, 2);
+      struct agx3_slot_instr p[] = {p0, p1, p2, p3};
+      CHECK(agx3_slot_assign(p, 4, 6, r));
+      CHECK(r[0].slot == 1);
+      CHECK(r[1].slot == 2 && r[1].wait_mask == 0);
+      CHECK(r[2].slot == 3 && r[2].wait_mask == 0);
+      /* p0 on slot 1 was never cleared by p1/p2 avoiding slot 1. */
+      CHECK(r[3].wait_mask == ((1u << 0) | (1u << 1)));
+   }
+
+   /* Even on the first instruction (when round-robin starts at slot 1),
+    * avoiding slot 1 selects slot 2 cleanly. */
+   {
+      struct agx3_slot_instr p0 = ld(0);
+      p0.avoid_slots = 1u << 0;
+      struct agx3_slot_instr p1 = ld(2);
+      p1.preferred_slot = 1;
+      struct agx3_slot_instr p[] = {p0, p1};
+      CHECK(agx3_slot_assign(p, 2, 6, r));
+      CHECK(r[0].slot == 2 && r[0].wait_mask == 0);
+      CHECK(r[1].slot == 1 && r[1].wait_mask == 0);
+   }
+
+   /* Reject out-of-range avoid_slots or exhausting all allowed slots. */
+   {
+      struct agx3_slot_instr bad_range = ld(0);
+      bad_range.avoid_slots = 1u << 6;
+      CHECK(!agx3_slot_assign(&bad_range, 1, 6, r));
+
+      struct agx3_slot_instr exhausted = ld(0);
+      exhausted.max_slot = 1;
+      exhausted.avoid_slots = 1u << 0;
+      CHECK(!agx3_slot_assign(&exhausted, 1, 6, r));
+   }
+}
+
+static void
 check_attach_slot_war(void)
 {
    struct agx3_slot_result r[16];
@@ -2355,6 +2404,7 @@ int main(void)
    check_load_ordering();
    check_texture_read_ordering();
    check_texture_read_loops();
+   check_avoid_slots();
    check_attach_slot_war();
 
    if (failures){ fprintf(stderr,"agx3_slot_core: %u/%u failed\n",failures,checks); return 1; }

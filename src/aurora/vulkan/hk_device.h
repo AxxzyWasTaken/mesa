@@ -76,7 +76,7 @@ struct hk_internal_key {
 };
 
 struct hk_internal_shaders {
-   simple_mtx_t lock;
+   struct agx_inflight_cache_sync sync;
    struct hash_table *ht;
 };
 
@@ -235,6 +235,20 @@ struct hk_device {
     * aliasing. */
    uint64_t image_va_alias_gen;
 
+   /* Monotonic atomic counters and active-writer counts tracking updates,
+    * copies, frees, and pool resets on UPDATE_AFTER_BIND descriptor sets.
+    * Snapshotted when reading UAB descriptors at draw record time and
+    * re-checked at submit time so producer-EOT dual-store copy fusion can
+    * safely inspect bindless sampler/resource heaps while refusing fusion
+    * if any UAB descriptor changes before submit. Kept off the same cacheline
+    * as image_va_alias_gen and linear_shader_image_alias_count. */
+   uint8_t uab_cacheline_pad_before[128];
+   uint64_t uab_sampler_update_gen;
+   uint32_t uab_sampler_writers;
+   uint64_t uab_resource_update_gen;
+   uint32_t uab_resource_writers;
+   uint8_t uab_cacheline_pad_after[128];
+
    /* Atomic count of active linear-shader-image / buffer memory aliases:
     * - +1 per private VkDeviceMemory with BOTH bound_buffers > 0 AND
     *   bound_linear_shader_images > 0 (tracked under linear_alias_lock);
@@ -266,9 +280,30 @@ struct hk_device {
 
    /* Monotonic counter incremented atomically whenever a GPU-readable buffer
     * or an image aliases an hk_device_memory that also backs a
-    * TRANSFER_DST-only buffer. Checked by host-CPU async query copy so late
-    * aliasing conservatively marks the destination GPU-readable. */
+    * TRANSFER_DST-only buffer, or when a host-qcopy destination memory is
+    * demoted or newly exposed to BDA/disallowed/sparse bindings. */
    uint32_t qcopy_alias_gen;
+
+   /* Monotonic generation incremented once when a multi-usage host-coherent
+    * hk_device_memory is first registered as a host-qcopy destination
+    * (hk_device_memory_note_qcopy_dst_use()). Command buffers snapshot this
+    * generation at vkBeginCommandBuffer so any pre-existing recording that
+    * omitted range tracking for that memory is treated conservatively. */
+   simple_mtx_t qcopy_dst_bind_lock;
+   uint64_t qcopy_dst_bind_gen;
+   /* Lock-free watch list of active, non-demoted host_qcopy destination slabs
+    * plus a 64 Kbit (64 KB granule) pre-registration bloom filter so raw-address
+    * descriptor writes (vkGetDescriptorEXT) take zero locks on the fast path. */
+#define HK_QCOPY_DST_WATCH_MAX 16u
+#define HK_QCOPY_RAW_ADDR_BLOOM_WORDS 128u
+   uint32_t qcopy_dst_watch_seq;
+   uint32_t qcopy_dst_watch_count;
+   bool qcopy_dst_watch_overflow;
+   struct {
+      uint64_t lo;
+      uint64_t hi;
+   } qcopy_dst_watch[HK_QCOPY_DST_WATCH_MAX];
+   uint64_t qcopy_raw_addr_bloom[HK_QCOPY_RAW_ADDR_BLOOM_WORDS];
 
    /* Host-CPU async query copy controls and fast-path atomic counters.
     * host_qcopy_enabled is computed once at device creation from
@@ -286,6 +321,12 @@ struct hk_device {
    /* Monotonic count of queues that have ever submitted VkEvent work and may
     * still have an unresolved vkCmdWaitEvents pending. */
    uint32_t host_qcopy_event_submits;
+   /* Monotonic BDA-query sequence for host_qcopy destinations and the highest
+    * sequence that could have been written by an unflushed BDA compute stream
+    * on hk_cdm_host_flush_needed() chips. */
+   bool has_timestamp_query_pool;
+   bool has_qcopy_dst_bda;
+   uint64_t qcopy_bda_seq;
 
    /* Host-CPU timestamp query reset elision controls: leading-prefix CB
     * elision and mid-submit stream stripping. Atomic diagnostic counters are
@@ -945,6 +986,17 @@ hk_cdm_host_flush_needed(const struct hk_device *dev)
                               AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY) &&
           agx_chip_has_record(dev->dev.chip,
                               AGX_RECORD_CDM_BARRIER_ONLY_COMMAND);
+}
+
+/* Whether BDA-writing compute streams should upgrade their stream-end barrier
+ * in place to memory scope so later host_qcopy writes to BDA-queried readback
+ * slabs never race with an unflushed GPU cache line (OnTop / NoStoreLost). */
+static inline bool
+hk_device_qcopy_needs_bda_end_flush(const struct hk_device *dev)
+{
+   return dev->host_qcopy_enabled && hk_cdm_host_flush_needed(dev) &&
+          p_atomic_read_relaxed(&dev->has_timestamp_query_pool) &&
+          p_atomic_read_relaxed(&dev->has_qcopy_dst_bda);
 }
 
 /* Whether hk_cdm_flush_impl() records a flush for a dependency. Chips without

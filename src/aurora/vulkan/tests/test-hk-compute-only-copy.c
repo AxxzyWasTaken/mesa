@@ -14,6 +14,7 @@
 #include "aurora/lib/agx_device.h"
 #include "aurora/lib/agx_device_aurora.h"
 #include "agx_pack.h"
+#include "hk_agx3b_meta_copy_core.h"
 #include "hk_buffer.h"
 #include "hk_buffer_view.h"
 #include "hk_cmd_buffer.h"
@@ -52,7 +53,16 @@ static bool last_dispatch_meta_overlap;
 static uint32_t last_push_size;
 static uint8_t last_push_bytes[64];
 static uint32_t last_meta_key_size;
-static uint8_t last_meta_key_bytes[32];
+static uint8_t last_meta_key_bytes[64];
+
+static bool
+last_meta_key_equals(const char *str)
+{
+   const size_t sz = strlen(str) + 1;
+   return last_meta_key_size == sz &&
+          sz <= sizeof(last_meta_key_bytes) &&
+          memcmp(last_meta_key_bytes, str, sz) == 0;
+}
 
 struct recorded_fill_dispatch {
    struct agx_grid grid;
@@ -712,9 +722,10 @@ test_chip(enum agx_chip chip)
       hk_DestroyImage(device, hk_image_to_handle(dst_ms), NULL);
    }
 
-   /* 3. Resolve: compute-safe UNORM8x4 resolve works on native AGX3; formats
-    * or chips that would require a graphics render pass fail closed without
-    * entering VK_PIPELINE_BIND_POINT_GRAPHICS. */
+   /* 3. Resolve: compute-safe UNORM8x4 resolve works across all GPU families
+    * (AGX2, AGX3B, M5/AGX3C, M6/AGX3D) and channel-order variants
+    * (RGBA8/BGRA8/ABGR8 UNORM); sRGB and non-UNORM8x4 formats that require a
+    * graphics render pass fail closed without entering graphics. */
    struct hk_image *ms4_unorm =
       create_bound_image(dev, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT,
                          32, 32, 0x50000000ull);
@@ -750,13 +761,64 @@ test_chip(enum agx_chip chip)
    init_cmd(cmd, pool, dev);
    hk_CmdResolveImage2(hk_cmd_buffer_to_handle(cmd), &res_info);
    assert(vk_meta_resolve_calls == 0);
-   if (agx_chip_native_agx3(chip)) {
-      assert(cmd->vk.record_result == VK_SUCCESS);
-      assert(precomp_dispatches == 1);
-   } else {
-      assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
-      assert(precomp_dispatches == 0);
-   }
+   assert(cmd->vk.record_result == VK_SUCCESS);
+   assert(precomp_dispatches == 1);
+
+   /* BGRA8_UNORM (2x) and A8B8G8R8_UNORM_PACK32 (4x) share byte-order-agnostic
+    * UNORM8 averaging across all GPU families. */
+   struct hk_image *ms2_bgra =
+      create_bound_image(dev, VK_FORMAT_B8G8R8A8_UNORM, VK_SAMPLE_COUNT_2_BIT,
+                         32, 32, 0x58000000ull);
+   struct hk_image *res_bgra =
+      create_bound_image(dev, VK_FORMAT_B8G8R8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+                         32, 32, 0x5a000000ull);
+   res_info.srcImage = hk_image_to_handle(ms2_bgra);
+   res_info.dstImage = hk_image_to_handle(res_bgra);
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdResolveImage2(hk_cmd_buffer_to_handle(cmd), &res_info);
+   assert(vk_meta_resolve_calls == 0);
+   assert(cmd->vk.record_result == VK_SUCCESS);
+   assert(precomp_dispatches == 1);
+
+   struct hk_image *ms4_abgr =
+      create_bound_image(dev, VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+                         VK_SAMPLE_COUNT_4_BIT, 32, 32, 0x5c000000ull);
+   struct hk_image *res_abgr =
+      create_bound_image(dev, VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+                         VK_SAMPLE_COUNT_1_BIT, 32, 32, 0x5e000000ull);
+   res_info.srcImage = hk_image_to_handle(ms4_abgr);
+   res_info.dstImage = hk_image_to_handle(res_abgr);
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdResolveImage2(hk_cmd_buffer_to_handle(cmd), &res_info);
+   assert(vk_meta_resolve_calls == 0);
+   assert(cmd->vk.record_result == VK_SUCCESS);
+   assert(precomp_dispatches == 1);
+
+   /* sRGB resolve averages in linear space and must never take the raw UNORM8
+    * path. */
+   struct hk_image *ms4_srgb =
+      create_bound_image(dev, VK_FORMAT_R8G8B8A8_SRGB, VK_SAMPLE_COUNT_4_BIT,
+                         32, 32, 0x60000000ull);
+   struct hk_image *res_srgb =
+      create_bound_image(dev, VK_FORMAT_R8G8B8A8_SRGB, VK_SAMPLE_COUNT_1_BIT,
+                         32, 32, 0x62000000ull);
+   res_info.srcImage = hk_image_to_handle(ms4_srgb);
+   res_info.dstImage = hk_image_to_handle(res_srgb);
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdResolveImage2(hk_cmd_buffer_to_handle(cmd), &res_info);
+   assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
+   assert(precomp_dispatches == 0);
+   assert(vk_meta_resolve_calls == 0);
+
+   hk_DestroyImage(device, hk_image_to_handle(ms2_bgra), NULL);
+   hk_DestroyImage(device, hk_image_to_handle(res_bgra), NULL);
+   hk_DestroyImage(device, hk_image_to_handle(ms4_abgr), NULL);
+   hk_DestroyImage(device, hk_image_to_handle(res_abgr), NULL);
+   hk_DestroyImage(device, hk_image_to_handle(ms4_srgb), NULL);
+   hk_DestroyImage(device, hk_image_to_handle(res_srgb), NULL);
 
    /* Non-raw resolve (RGBA16F) always fails closed on compute-only. */
    struct hk_image *ms4_f16 =
@@ -851,6 +913,178 @@ test_chip(enum agx_chip chip)
    assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
    assert(vk_meta_blit_calls == 0);
 
+   /* 6. Gen10 compressed buffer-to-image compute upload (both M5/AGX3C and
+    * M6/AGX3D) and AGX3 compressed-source -> uncompressed-destination compute
+    * copy (Gen9/AGX3B, M5/AGX3C, and M6/AGX3D). */
+   pdev->vk.properties.maxComputeWorkGroupCount[1] = 65535;
+   dev->vk.dispatch_table.CmdPipelineBarrier2 = stub_cmd_pipeline_barrier2;
+
+   const enum ail_layout_policy chip_policy =
+      ail_layout_policy_for_descriptor_generation(
+         agx_chip_descriptor_generation(chip));
+   struct hk_image comp_img = {0};
+   vk_object_base_init(&dev->vk, &comp_img.vk.base, VK_OBJECT_TYPE_IMAGE);
+   comp_img.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+   comp_img.vk.image_type = VK_IMAGE_TYPE_2D;
+   comp_img.vk.extent = (VkExtent3D){ 64, 64, 1 };
+   comp_img.vk.mip_levels = 1;
+   comp_img.vk.array_layers = 1;
+   comp_img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   comp_img.vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   comp_img.vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+   comp_img.vk.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                       VK_IMAGE_USAGE_SAMPLED_BIT |
+                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   comp_img.plane_count = 1;
+   comp_img.planes[0].layout = (struct ail_layout){
+      .width_px = 64,
+      .height_px = 64,
+      .depth_px = 1,
+      .levels = 1,
+      .sample_count_sa = 1,
+      .tiling = AIL_TILING_GPU,
+      .compressed = true,
+      .renderable = true,
+      .policy = chip_policy,
+      .g18g = agx_chip_is_agx3d(chip),
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+   };
+   ail_make_miptree(&comp_img.planes[0].layout);
+   comp_img.planes[0].addr = 0x64000000ull;
+
+   /* 6a. Unaligned partial compressed buffer upload takes the Gen10 storage
+    * PBE compute path on both M5 (AGX3C) and M6 (AGX3D). */
+   VkBufferImageCopy2 comp_b2i_region = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
+      .imageSubresource = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mipLevel = 0,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      },
+      .imageOffset = { 4, 4, 0 },
+      .imageExtent = { 32, 32, 1 },
+   };
+   VkCopyBufferToImageInfo2 comp_b2i = {
+      .sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2,
+      .srcBuffer = hk_buffer_to_handle(&src_buf),
+      .dstImage = hk_image_to_handle(&comp_img),
+      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .regionCount = 1,
+      .pRegions = &comp_b2i_region,
+   };
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdCopyBufferToImage2(hk_cmd_buffer_to_handle(cmd), &comp_b2i);
+   assert(vk_meta_copy_buf2img_gfx_calls == 0);
+   if (hk_agx3_compressed_buf2img_chip_supported(chip)) {
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(agx2_compute_dispatches == 1);
+      assert(last_meta_key_equals("hk-agx3-compressed-buf2img-layout"));
+   } else {
+      assert(!last_meta_key_equals("hk-agx3-compressed-buf2img-layout"));
+   }
+
+   /* 6b. Compressed-source -> uncompressed-destination image copy takes the
+    * batched compute copy across all AGX3 families (AGX3B, M5/AGX3C, M6/AGX3D),
+    * including multi-layer 2D arrays under AIL_LAYOUT_POLICY_M5. */
+   VkImageCopy2 c2u_region = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+      .srcSubresource = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mipLevel = 0,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      },
+      .dstSubresource = {
+         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+         .mipLevel = 0,
+         .baseArrayLayer = 0,
+         .layerCount = 1,
+      },
+      .extent = { 64, 64, 1 },
+   };
+   VkCopyImageInfo2 c2u_copy = {
+      .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+      .srcImage = hk_image_to_handle(&comp_img),
+      .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+      .dstImage = hk_image_to_handle(img_1x),
+      .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .regionCount = 1,
+      .pRegions = &c2u_region,
+   };
+   reset_counters();
+   init_cmd(cmd, pool, dev);
+   hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &c2u_copy);
+   assert(cmd->vk.record_result == VK_SUCCESS);
+   assert(vk_meta_copy_image_gfx_calls == 0);
+   if (hk_agx3_comp_src_copy_chip_supported(chip)) {
+      assert(agx2_compute_dispatches == 1);
+      assert(last_meta_key_equals("hk-g17p-comp-src-copy-layout"));
+   } else {
+      assert(!last_meta_key_equals("hk-g17p-comp-src-copy-layout"));
+   }
+
+   if (hk_agx3_comp_src_copy_chip_supported(chip)) {
+      struct hk_image comp_arr = comp_img;
+      comp_arr.vk.array_layers = 3;
+      comp_arr.planes[0].layout = (struct ail_layout){
+         .width_px = 64,
+         .height_px = 64,
+         .depth_px = 3,
+         .levels = 1,
+         .sample_count_sa = 1,
+         .tiling = AIL_TILING_GPU,
+         .compressed = true,
+         .renderable = true,
+         .policy = chip_policy,
+         .g18g = agx_chip_is_agx3d(chip),
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      };
+      ail_make_miptree(&comp_arr.planes[0].layout);
+      comp_arr.planes[0].addr = 0x66000000ull;
+
+      struct hk_image plain_arr = comp_arr;
+      plain_arr.planes[0].layout = (struct ail_layout){
+         .width_px = 64,
+         .height_px = 64,
+         .depth_px = 3,
+         .levels = 1,
+         .sample_count_sa = 1,
+         .tiling = AIL_TILING_GPU,
+         .compressed = false,
+         .writeable_image = true,
+         .renderable = true,
+         .policy = chip_policy,
+         .g18g = agx_chip_is_agx3d(chip),
+         .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      };
+      ail_make_miptree(&plain_arr.planes[0].layout);
+      plain_arr.planes[0].addr = 0x68000000ull;
+
+      VkImageCopy2 arr_region = c2u_region;
+      arr_region.srcSubresource.layerCount = 3;
+      arr_region.dstSubresource.layerCount = 3;
+      VkCopyImageInfo2 arr_copy = {
+         .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+         .srcImage = hk_image_to_handle(&comp_arr),
+         .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         .dstImage = hk_image_to_handle(&plain_arr),
+         .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .regionCount = 1,
+         .pRegions = &arr_region,
+      };
+      reset_counters();
+      init_cmd(cmd, pool, dev);
+      hk_CmdCopyImage2(hk_cmd_buffer_to_handle(cmd), &arr_copy);
+      assert(cmd->vk.record_result == VK_SUCCESS);
+      assert(vk_meta_copy_image_gfx_calls == 0);
+      assert(agx2_compute_dispatches == 1);
+      assert(last_dispatch_groups[2] == 3);
+      assert(last_meta_key_equals("hk-g17p-comp-src-copy-layout"));
+   }
+
    hk_DestroyImage(device, hk_image_to_handle(img_1x), NULL);
    hk_DestroyImage(device, hk_image_to_handle(ms4_unorm), NULL);
    hk_DestroyImage(device, hk_image_to_handle(res_unorm), NULL);
@@ -933,10 +1167,7 @@ test_large_image_clears_and_host_copies(enum agx_chip chip,
       .layerCount = 1,
    };
 
-   assert(expected_clear_barrier ==
-          (agx_chip_elide_app_dispatch_barrier(dev->dev.chip)
-              ? AGX_BARRIER_OVERLAP
-              : AGX_BARRIER_ALL));
+   assert(expected_clear_barrier == AGX_BARRIER_OVERLAP);
 
    reset_counters();
    hk_clear_image(cmd, &clear_img, PIPE_FORMAT_NONE, clear_color, &range, true);
@@ -3904,7 +4135,8 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i)
       test_chip(chips[i]);
 
-   test_large_image_clears_and_host_copies(AGX_CHIP_G14G, AGX_BARRIER_ALL, false);
+   test_large_image_clears_and_host_copies(AGX_CHIP_G14G, AGX_BARRIER_OVERLAP,
+                                           false);
    test_large_image_clears_and_host_copies(AGX_CHIP_G17P, AGX_BARRIER_OVERLAP,
                                            true);
    test_large_image_clears_and_host_copies(AGX_CHIP_G17S, AGX_BARRIER_OVERLAP,

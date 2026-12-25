@@ -274,7 +274,11 @@ hk_init_internal_shaders(struct hk_internal_shaders *s)
    if (!s->ht)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   simple_mtx_init(&s->lock, mtx_plain);
+   if (!agx_inflight_cache_sync_init(&s->sync)) {
+      _mesa_hash_table_destroy(s->ht, NULL);
+      s->ht = NULL;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
    return VK_SUCCESS;
 }
 
@@ -282,22 +286,26 @@ void
 hk_destroy_internal_shaders(struct hk_device *dev,
                             struct hk_internal_shaders *s, bool part)
 {
-   hash_table_foreach(s->ht, ent) {
-      if (part) {
-         struct agx_shader_part *part = ent->data;
-         free(part->binary);
+   if (s->ht) {
+      hash_table_foreach(s->ht, ent) {
+         if (part) {
+            struct agx_shader_part *part = ent->data;
+            free(part->binary);
 
-         /* The agx_shader_part itself is ralloc'd against the hash table so
-          * will be freed.
-          */
-      } else {
-         struct hk_api_shader *obj = ent->data;
-         hk_api_shader_destroy(&dev->vk, &obj->vk, NULL);
+            /* The agx_shader_part itself is ralloc'd against the hash table so
+             * will be freed.
+             */
+         } else {
+            struct hk_api_shader *obj = ent->data;
+            hk_api_shader_destroy(&dev->vk, &obj->vk, NULL);
+         }
       }
+
+      _mesa_hash_table_destroy(s->ht, NULL);
+      s->ht = NULL;
    }
 
-   _mesa_hash_table_destroy(s->ht, NULL);
-   simple_mtx_destroy(&s->lock);
+   agx_inflight_cache_sync_fini(&s->sync);
 }
 
 DERIVE_HASH_TABLE(agx_sampler_packed);
@@ -1406,6 +1414,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
       hk_queue_ts_alias_pack_supported(&dev->dev, dev->host_qcopy_enabled);
    simple_mtx_init(&dev->async_fences.lock, mtx_plain);
    simple_mtx_init(&dev->host_seq.lock, mtx_plain);
+   simple_mtx_init(&dev->qcopy_dst_bind_lock, mtx_plain);
    list_inithead(&dev->async_fences.queues);
    hk_gpu_waits_init(dev);
    dev->vk.copy_sync_payloads = dev->gpu_waits.enabled
@@ -1800,6 +1809,7 @@ fail_dev:
    agx_close_device(&dev->dev);
    /* agx_close_device owns the DRM fd after agx_open_device succeeds. */
    hk_gpu_waits_finish(dev);
+   simple_mtx_destroy(&dev->qcopy_dst_bind_lock);
    simple_mtx_destroy(&dev->host_seq.lock);
    simple_mtx_destroy(&dev->async_fences.lock);
    goto fail_init;
@@ -1918,6 +1928,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
 
    vk_device_finish(&dev->vk);
    hk_gpu_waits_finish(dev);
+   simple_mtx_destroy(&dev->qcopy_dst_bind_lock);
    simple_mtx_destroy(&dev->host_seq.lock);
    simple_mtx_destroy(&dev->async_fences.lock);
 

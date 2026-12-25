@@ -277,11 +277,12 @@ agx_instr_accepts_uniform(enum agx_isa_encoding encoding, enum agx_opcode op,
              size == AGX_SIZE_32 && value < 512 && !(value & 1);
    case AGX_OPCODE_IMAGE_LOAD:
    case AGX_OPCODE_TEXTURE_LOAD:
-      /* AGX3B and AGX3C texel fetches read texture handles directly from
-       * aligned low-file 64-bit uniforms (SMP kind 3), without per-lane copies. */
+      /* AGX3B and AGX3C texel fetches and image loads read texture handles
+       * directly from aligned low-file 64-bit uniforms (SMP kind 3), without
+       * per-lane copies. */
       if ((encoding == AGX_ISA_ENCODING_AGX3B ||
            encoding == AGX_ISA_ENCODING_AGX3C) &&
-          op == AGX_OPCODE_TEXTURE_LOAD && src_index == 3)
+          src_index == 3)
          return !high && !(value & 3) && value <= 252 && size == AGX_SIZE_64;
       /* G17P publishes a dynamic integer LOD through PACK_SMPIR from a GPR;
        * there is no witnessed uniform-file source for that operand.  Keep
@@ -318,9 +319,8 @@ agx_instr_accepts_uniform(enum agx_isa_encoding encoding, enum agx_opcode op,
              size == AGX_SIZE_64 && !(value & 1) && value < 512;
    case AGX_OPCODE_SCS_LOAD_UNIFORM_INDEXED_AGX3:
    case AGX_OPCODE_SCS_STORE_UNIFORM_INDEXED_AGX3:
-      /* Both AGX3B (groups 585/823) and AGX3C encode the full 9-bit
-       * uniform_base field (u0..u510) natively in ldscs/stscs. */
-      return agx_isa_is_agx3(encoding) &&
+      return (encoding == AGX_ISA_ENCODING_AGX3C ||
+              (encoding == AGX_ISA_ENCODING_AGX3B && !high)) &&
              src_index == (op == AGX_OPCODE_SCS_LOAD_UNIFORM_INDEXED_AGX3 ? 0 : 1) &&
              size == AGX_SIZE_64 && !(value & 1) && value < 512;
    case AGX_OPCODE_DEVICE_LOAD:
@@ -674,7 +674,7 @@ is_plain_lod_sample(const agx_instr *I)
 static void
 agx3c_fold_constant_lods(agx_context *ctx)
 {
-   if (!agx_isa_is_agx3(ctx->key->dev.encoding) ||
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
        ctx->stage != MESA_SHADER_FRAGMENT || !ctx->alloc)
       return;
 

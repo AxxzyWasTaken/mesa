@@ -4749,6 +4749,50 @@ hk_cmd_build_acceleration_structures(
    free(nonempty_strides);
 }
 
+static void
+hk_as_note_build_addrs_qcopy(
+   struct hk_device *dev, uint32_t infoCount,
+   const VkAccelerationStructureBuildGeometryInfoKHR *pInfos,
+   const VkDeviceAddress *pIndirectDeviceAddresses)
+{
+   if (!dev->host_qcopy_enabled)
+      return;
+
+   for (uint32_t i = 0; i < infoCount; ++i) {
+      const VkAccelerationStructureBuildGeometryInfoKHR *info = &pInfos[i];
+      hk_device_memory_note_qcopy_gpu_bound_addr(
+         dev, info->scratchData.deviceAddress);
+      if (pIndirectDeviceAddresses) {
+         hk_device_memory_note_qcopy_gpu_bound_addr(
+            dev, pIndirectDeviceAddresses[i]);
+      }
+      for (uint32_t g = 0; g < info->geometryCount; ++g) {
+         const VkAccelerationStructureGeometryKHR *geom =
+            info->pGeometries ? &info->pGeometries[g] : info->ppGeometries[g];
+         switch (geom->geometryType) {
+         case VK_GEOMETRY_TYPE_TRIANGLES_KHR:
+            hk_device_memory_note_qcopy_gpu_bound_addr(
+               dev, geom->geometry.triangles.vertexData.deviceAddress);
+            hk_device_memory_note_qcopy_gpu_bound_addr(
+               dev, geom->geometry.triangles.indexData.deviceAddress);
+            hk_device_memory_note_qcopy_gpu_bound_addr(
+               dev, geom->geometry.triangles.transformData.deviceAddress);
+            break;
+         case VK_GEOMETRY_TYPE_AABBS_KHR:
+            hk_device_memory_note_qcopy_gpu_bound_addr(
+               dev, geom->geometry.aabbs.data.deviceAddress);
+            break;
+         case VK_GEOMETRY_TYPE_INSTANCES_KHR:
+            hk_device_memory_note_qcopy_gpu_bound_addr(
+               dev, geom->geometry.instances.data.deviceAddress);
+            break;
+         default:
+            break;
+         }
+      }
+   }
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_CmdBuildAccelerationStructuresKHR(
    VkCommandBuffer commandBuffer, uint32_t infoCount,
@@ -4760,8 +4804,10 @@ hk_CmdBuildAccelerationStructuresKHR(
    hk_tiled_upload_pending_drain(m5_dispatch_cmd);
    struct hk_device *m5_dispatch_dev = hk_cmd_buffer_device(m5_dispatch_cmd);
    /* Scratch is a raw device address with no explicit byte extent. */
-   if (infoCount)
+   if (infoCount) {
       p_atomic_set(&m5_dispatch_dev->cover_physical_writes, true);
+      hk_as_note_build_addrs_qcopy(m5_dispatch_dev, infoCount, pInfos, NULL);
+   }
    if (m5_dispatch_dev->g17p_storage_decomp.enabled)
       m5_dispatch_cmd->g17p_storage.writes_buffer_mem = true;
    if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
@@ -4791,8 +4837,11 @@ hk_CmdBuildAccelerationStructuresIndirectKHR(
    hk_copy_pending_drain(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    /* Scratch is a raw device address with no explicit byte extent. */
-   if (infoCount)
+   if (infoCount) {
       p_atomic_set(&dev->cover_physical_writes, true);
+      hk_as_note_build_addrs_qcopy(dev, infoCount, pInfos,
+                                   pIndirectDeviceAddresses);
+   }
    if (dev->g17p_storage_decomp.enabled)
       cmd->g17p_storage.writes_buffer_mem = true;
    if (hk_agx3_as_format_for_chip(dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
@@ -5110,6 +5159,8 @@ hk_CmdCopyAccelerationStructureToMemoryKHR(VkCommandBuffer commandBuffer,
    hk_copy_pending_drain(m5_dispatch_cmd);
    struct hk_device *m5_dispatch_dev = hk_cmd_buffer_device(m5_dispatch_cmd);
    p_atomic_set(&m5_dispatch_dev->cover_physical_writes, true);
+   hk_device_memory_note_qcopy_gpu_bound_addr(m5_dispatch_dev,
+                                              info->dst.deviceAddress);
    if (m5_dispatch_dev->g17p_storage_decomp.enabled)
       m5_dispatch_cmd->g17p_storage.writes_buffer_mem = true;
    if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {
@@ -5160,6 +5211,8 @@ hk_CmdCopyMemoryToAccelerationStructureKHR(VkCommandBuffer commandBuffer,
    hk_copy_pending_drain(m5_dispatch_cmd);
    struct hk_device *m5_dispatch_dev = hk_cmd_buffer_device(m5_dispatch_cmd);
    p_atomic_set(&m5_dispatch_dev->cover_physical_writes, true);
+   hk_device_memory_note_qcopy_gpu_bound_addr(m5_dispatch_dev,
+                                              info->src.deviceAddress);
    if (m5_dispatch_dev->g17p_storage_decomp.enabled)
       m5_dispatch_cmd->g17p_storage.writes_buffer_mem = true;
    if (hk_agx3_as_format_for_chip(m5_dispatch_dev->dev.chip) == HK_AGX3_AS_FORMAT_M5) {

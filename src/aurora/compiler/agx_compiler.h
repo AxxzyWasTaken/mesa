@@ -640,6 +640,7 @@ typedef struct {
    uint8_t agx3_tex_coord_component : 2;
    bool agx3_tex_coord_start : 1;
    bool agx3_tex_coords_staged : 1;
+   bool agx3_inline_stage : 1;
    bool agx3_cube_scalar_coords  : 1;
 
    /* M5 texel fetch or 2D sample with independent scalar coordinates:
@@ -1770,6 +1771,7 @@ const agx_instr *agx3_m5_next_grad_sample(const agx_block *block,
                                           bool allow_interleaved,
                                           bool *reuse_grad_out);
 bool agx3_fuse_fma_texture_publications(agx_context *ctx);
+bool agx3_fuse_inline_staging(agx_context *ctx);
 bool agx3_hoist_pixel_independent(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_cube_coordinates(agx_context *ctx);

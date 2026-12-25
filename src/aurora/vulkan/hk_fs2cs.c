@@ -122,6 +122,7 @@ fs2cs_stat_refuse(struct hk_device *dev, enum hk_fs2cs_refusal r)
 struct hk_fs2cs_entry {
    struct hk_fs2cs_key key;
    struct hk_shader *cs;
+   struct hk_fs2cs_entry *evict_next;
    bool failed;
    bool uses_txd;
 };
@@ -138,13 +139,22 @@ fs2cs_key_equal(const void *a, const void *b)
    return memcmp(a, b, sizeof(struct hk_fs2cs_key)) == 0;
 }
 
+static void *
+fs2cs_ht_lookup(void *ctx, uint32_t hash, const void *key)
+{
+   struct hash_entry *he = _mesa_hash_table_search_pre_hashed(ctx, hash, key);
+   return he ? he->data : NULL;
+}
+
 void
 hk_fs2cs_cache_init(struct hk_device *dev)
 {
-   simple_mtx_init(&dev->fs2cs.lock, mtx_plain);
-   dev->fs2cs.ht = _mesa_hash_table_create(NULL, fs2cs_key_hash, fs2cs_key_equal);
+   dev->fs2cs.ht = NULL;
    p_atomic_set(&dev->fs2cs.next_shader_id, 0);
    memset(&dev->fs2cs.stats, 0, sizeof(dev->fs2cs.stats));
+   if (!agx_inflight_cache_sync_init(&dev->fs2cs.sync))
+      return;
+   dev->fs2cs.ht = _mesa_hash_table_create(NULL, fs2cs_key_hash, fs2cs_key_equal);
 }
 
 void
@@ -153,42 +163,57 @@ hk_fs2cs_cache_finish(struct hk_device *dev)
    if (hk_fs2cs_stats_enabled())
       hk_fs2cs_dump_stats(&dev->fs2cs.stats, "");
 
-   simple_mtx_lock(&dev->fs2cs.lock);
-   if (dev->fs2cs.ht) {
-      hash_table_foreach(dev->fs2cs.ht, he) {
-         struct hk_fs2cs_entry *e = he->data;
-         if (e->cs) {
-            hk_fs2cs_destroy_shader(dev, e->cs);
+   if (dev->fs2cs.sync.initialized) {
+      agx_inflight_cache_wrlock(&dev->fs2cs.sync);
+      struct hash_table *ht = dev->fs2cs.ht;
+      dev->fs2cs.ht = NULL;
+      agx_inflight_cache_wrunlock(&dev->fs2cs.sync);
+
+      if (ht) {
+         hash_table_foreach(ht, he) {
+            struct hk_fs2cs_entry *e = he->data;
+            if (e->cs)
+               hk_fs2cs_destroy_shader(dev, e->cs);
+            free(e);
          }
-         free(e);
+         _mesa_hash_table_destroy(ht, NULL);
       }
+      agx_inflight_cache_sync_fini(&dev->fs2cs.sync);
+   } else if (dev->fs2cs.ht) {
       _mesa_hash_table_destroy(dev->fs2cs.ht, NULL);
       dev->fs2cs.ht = NULL;
    }
-   simple_mtx_unlock(&dev->fs2cs.lock);
-   simple_mtx_destroy(&dev->fs2cs.lock);
 }
 
 void
 hk_fs2cs_cache_evict_shader(struct hk_device *dev, uint64_t shader_id)
 {
-   if (!shader_id || !dev->fs2cs.ht)
+   if (!shader_id || !dev->fs2cs.ht || !dev->fs2cs.sync.initialized)
       return;
 
-   simple_mtx_lock(&dev->fs2cs.lock);
+   /* Unlink matching entries under the writer lock, then destroy their GPU BOs
+    * completely unlocked so hot readers never stall on shader teardown. */
+   struct hk_fs2cs_entry *evicted = NULL;
+   agx_inflight_cache_wrlock(&dev->fs2cs.sync);
    if (dev->fs2cs.ht) {
       hash_table_foreach(dev->fs2cs.ht, he) {
          struct hk_fs2cs_entry *e = he->data;
          if (e->key.vs_id == shader_id || e->key.fs_id == shader_id) {
             _mesa_hash_table_remove(dev->fs2cs.ht, he);
-            if (e->cs) {
-               hk_fs2cs_destroy_shader(dev, e->cs);
-            }
-            free(e);
+            e->evict_next = evicted;
+            evicted = e;
          }
       }
    }
-   simple_mtx_unlock(&dev->fs2cs.lock);
+   agx_inflight_cache_wrunlock(&dev->fs2cs.sync);
+
+   while (evicted) {
+      struct hk_fs2cs_entry *next = evicted->evict_next;
+      if (evicted->cs)
+         hk_fs2cs_destroy_shader(dev, evicted->cs);
+      free(evicted);
+      evicted = next;
+   }
 }
 
 struct hk_shader *
@@ -198,53 +223,63 @@ hk_fs2cs_get_or_compile(struct hk_device *dev, const struct hk_shader *vs,
 {
    if (uses_txd_out)
       *uses_txd_out = false;
-   if (!dev->fs2cs.ht)
+   if (!dev->fs2cs.ht || !dev->fs2cs.sync.initialized)
       return NULL;
 
-   uint32_t hash = fs2cs_key_hash(key);
-   simple_mtx_lock(&dev->fs2cs.lock);
-   struct hash_entry *he =
-      _mesa_hash_table_search_pre_hashed(dev->fs2cs.ht, hash, key);
-   if (he) {
-      struct hk_fs2cs_entry *e = he->data;
-      struct hk_shader *cs = e->failed ? NULL : e->cs;
+   const uint32_t hash = fs2cs_key_hash(key);
+   struct agx_inflight_claim claim = {0};
+   struct hk_fs2cs_entry *hit = agx_inflight_cache_lookup_or_claim(
+      &dev->fs2cs.sync, hash, key, fs2cs_key_equal, fs2cs_ht_lookup,
+      dev->fs2cs.ht, &claim);
+   if (hit) {
+      struct hk_shader *cs = hit->failed ? NULL : hit->cs;
       if (uses_txd_out)
-         *uses_txd_out = e->uses_txd;
-      simple_mtx_unlock(&dev->fs2cs.lock);
+         *uses_txd_out = hit->uses_txd;
       if (cs && unlikely(hk_fs2cs_stats_enabled()))
          p_atomic_inc(&dev->fs2cs.stats.cache_hits);
       return cs;
    }
-   simple_mtx_unlock(&dev->fs2cs.lock);
 
-   /* Deserialize VS and FS NIR outside the lock. */
-   nir_shader *vs_nir = hk_deserialize_nested_nir(
-      NULL, vs->fs2cs_nir, vs->fs2cs_nir_size, MESA_SHADER_VERTEX);
-   nir_shader *fs_nir = hk_deserialize_nested_nir(
-      NULL, fs->fs2cs_nir, fs->fs2cs_nir_size, MESA_SHADER_FRAGMENT);
-
-   struct hk_shader *compiled = NULL;
+   /* Fast warm-disk path: look up directly by canonicalized (vs_nir, fs_nir,
+    * key) BEFORE deserializing VS/FS NIR or running hk_nir_build_fs2cs(). */
+   cache_key pre_disk_key;
+   bool pre_cacheable = false;
    bool uses_txd = false;
-   if (vs_nir && fs_nir) {
-      STATIC_ASSERT(AGX_ROBUSTNESS_D3D <= 3);
-      struct agx_robustness vbo_rs = {
-         .soft_fault = agx_has_soft_fault(&dev->dev),
-         .level = (enum agx_robustness_level)key->vbo_robustness,
-      };
-      nir_shader *cs_nir =
-         hk_nir_build_fs2cs(vs_nir, fs_nir, key, vbo_rs, &uses_txd);
-      if (cs_nir) {
-         compiled = hk_fs2cs_compile_shader(dev, cs_nir, key->pbe_set + 1);
+   struct hk_shader *compiled = hk_fs2cs_prefusion_disk_load(
+      dev, vs, fs, key, &uses_txd, pre_disk_key, &pre_cacheable);
+
+   if (!compiled) {
+      /* Deserialize VS and FS NIR, fuse, and compile completely unlocked. */
+      nir_shader *vs_nir = hk_deserialize_nested_nir(
+         NULL, vs->fs2cs_nir, vs->fs2cs_nir_size, MESA_SHADER_VERTEX);
+      nir_shader *fs_nir = hk_deserialize_nested_nir(
+         NULL, fs->fs2cs_nir, fs->fs2cs_nir_size, MESA_SHADER_FRAGMENT);
+
+      if (vs_nir && fs_nir) {
+         STATIC_ASSERT(AGX_ROBUSTNESS_D3D <= 3);
+         struct agx_robustness vbo_rs = {
+            .soft_fault = agx_has_soft_fault(&dev->dev),
+            .level = (enum agx_robustness_level)key->vbo_robustness,
+         };
+         nir_shader *cs_nir =
+            hk_nir_build_fs2cs(vs_nir, fs_nir, key, vbo_rs, &uses_txd);
+         if (cs_nir) {
+            compiled =
+               hk_fs2cs_compile_shader_direct(dev, cs_nir, key->pbe_set + 1);
+         }
       }
+      ralloc_free(vs_nir);
+      ralloc_free(fs_nir);
+
+      if (compiled && pre_cacheable)
+         hk_fs2cs_prefusion_disk_store(dev, compiled, uses_txd, pre_disk_key);
    }
-   ralloc_free(vs_nir);
-   ralloc_free(fs_nir);
 
    struct hk_fs2cs_entry *entry = calloc(1, sizeof(*entry));
    if (!entry) {
-      if (compiled) {
+      if (compiled)
          hk_fs2cs_destroy_shader(dev, compiled);
-      }
+      agx_inflight_cache_release_claim(&dev->fs2cs.sync, &claim);
       return NULL;
    }
    entry->key = *key;
@@ -252,30 +287,41 @@ hk_fs2cs_get_or_compile(struct hk_device *dev, const struct hk_shader *vs,
    entry->failed = compiled == NULL;
    entry->uses_txd = uses_txd;
 
-   simple_mtx_lock(&dev->fs2cs.lock);
-   he = _mesa_hash_table_search_pre_hashed(dev->fs2cs.ht, hash, key);
+   struct hk_shader *result = compiled;
+   bool inserted = false;
+   agx_inflight_cache_wrlock(&dev->fs2cs.sync);
+   struct hash_entry *he =
+      _mesa_hash_table_search_pre_hashed(dev->fs2cs.ht, hash, key);
    if (he) {
-      /* Another thread raced and inserted first. */
+      /* Defensive race fallback: preserve the already-published entry. */
       struct hk_fs2cs_entry *existing = he->data;
-      struct hk_shader *res = existing->failed ? NULL : existing->cs;
-      if (uses_txd_out)
-         *uses_txd_out = existing->uses_txd;
-      simple_mtx_unlock(&dev->fs2cs.lock);
-      if (compiled) {
+      result = existing->failed ? NULL : existing->cs;
+      uses_txd = existing->uses_txd;
+      agx_inflight_cache_wrunlock(&dev->fs2cs.sync);
+      if (compiled)
          hk_fs2cs_destroy_shader(dev, compiled);
-      }
       free(entry);
-      return res;
+   } else if (_mesa_hash_table_insert_pre_hashed(dev->fs2cs.ht, hash,
+                                                 &entry->key, entry)) {
+      inserted = true;
+      agx_inflight_cache_wrunlock(&dev->fs2cs.sync);
+   } else {
+      agx_inflight_cache_wrunlock(&dev->fs2cs.sync);
+      if (compiled)
+         hk_fs2cs_destroy_shader(dev, compiled);
+      free(entry);
+      result = NULL;
+      uses_txd = false;
    }
-   _mesa_hash_table_insert_pre_hashed(dev->fs2cs.ht, hash, &entry->key, entry);
-   simple_mtx_unlock(&dev->fs2cs.lock);
+
+   agx_inflight_cache_release_claim(&dev->fs2cs.sync, &claim);
 
    if (uses_txd_out)
       *uses_txd_out = uses_txd;
-   if (compiled && unlikely(hk_fs2cs_stats_enabled()))
+   if (inserted && result && unlikely(hk_fs2cs_stats_enabled()))
       p_atomic_inc(&dev->fs2cs.stats.compiled);
 
-   return compiled;
+   return result;
 }
 
 static inline enum hk_fs2cs_rt_clamp
@@ -1873,6 +1919,13 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       hk_fs2cs_note_reads(cmd, cdm_cs, vs, fs);
       hk_sync_replace_render_ex(cmd, vdm_cs, before_fills, read_bloom,
                                 cdm_ro_stages);
+   }
+
+   if (unlikely(!cmd->in_meta &&
+                (!vs_api->no_physical_access || !fs_api->no_physical_access))) {
+      hk_cs_note_bda_access(cmd, target_cs,
+                            !vs_api->cover_no_physical_writes ||
+                               !fs_api->cover_no_physical_writes);
    }
 
    if (unlikely(needs_lazy_site && dispatch_record)) {
