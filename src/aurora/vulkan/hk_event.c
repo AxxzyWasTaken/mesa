@@ -903,18 +903,21 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
     * a subsequent reset orders after that retirement publication. */
    if (event->ts_handle)
       scope |= HK_SYNC_STAMP;
-   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
-   hk_sync_src_dep(cmd, scope, cmd->current_cs.cs, dep);
 
    cmd->sync.kind_override = HK_SYNC_ALL;
-   struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
+   struct hk_cs *cs = hk_sync_get_cs_for_scope(cmd, scope);
    if (cs && unlikely(cs->pending_indirect.size))
       hk_flush_pending_indirect(cmd, cs);
    if (cs && cs->imm_writes.size && (src_kinds & HK_SYNC_XFER)) {
+      struct hk_cs *before = cs;
       hk_dispatch_imm_writes(cmd, cs);
       cs = cmd->current_cs.cs;
-      if (!cs && !vk_command_buffer_has_error(&cmd->vk))
-         cs = hk_sync_get_cs_after(cmd, dep);
+      if (cs && cs->g18_dispatch_sealed) {
+         cmd->current_cs.cs = NULL;
+         cs = NULL;
+      }
+      if ((!cs || cs != before) && !vk_command_buffer_has_error(&cmd->vk))
+         cs = hk_sync_get_cs_for_scope(cmd, scope);
    }
    if (cs && !vk_command_buffer_has_error(&cmd->vk)) {
       struct hk_device *dev = hk_cmd_buffer_device(cmd);

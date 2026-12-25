@@ -6130,25 +6130,61 @@ hk_sync_note_marker_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    note_last(cmd, cs);
 }
 
+static struct hk_cs *
+previous_on_sq_scope(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                     uint16_t scope)
+{
+   if (scope == HK_SYNC_STREAM_KINDS)
+      return previous_on_sq(cmd, cs);
+
+   const bool check_stamp = (scope & HK_SYNC_STAMP) != 0;
+   for (struct list_head *n = cs->node.prev; n != &cmd->control_streams;
+        n = n->prev) {
+      struct hk_cs *it = list_entry(n, struct hk_cs, node);
+      if (it->type != cs->type)
+         continue;
+      if ((it->sync.kind & scope) ||
+          (check_stamp &&
+           (it->timestamp.start.handle || it->timestamp.end.handle)))
+         return it;
+   }
+   return NULL;
+}
+
 struct hk_cs *
-hk_sync_get_marker_cs(struct hk_cmd_buffer *cmd, uint16_t src_kinds)
+hk_sync_get_cs_for_scope(struct hk_cmd_buffer *cmd, uint16_t scope)
 {
    struct hk_cs *old_cs = cmd->current_cs.cs;
-   const uint16_t scope = src_kinds | HK_SYNC_XFER;
+   const uint32_t old_seq = old_cs ? old_cs->sync.seq : 0;
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    hk_sync_src_dep(cmd, scope, old_cs, dep);
+   const uint32_t prev_next_seq = cmd->sync.next_seq;
    struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
-   if (cs && cs != old_cs) {
-      /* Ending old_cs may have kept old_cs or drained its imm_writes onto a
-       * rotated helper stream (G18G), updating cmd->sync.last to the stream
-       * that actually emitted the earlier batch. Recompute the source
-       * dependency against the new stream so it waits on that carrier without
-       * touching a destroyed empty old_cs. */
+   if (cs && (old_cs ? (cs != old_cs || cs->sync.seq != old_seq)
+                     : cs->sync.seq != prev_next_seq + 1)) {
+      /* Ending old_cs, draining its imm_writes onto a rotated helper stream
+       * (G18G), or flushing a pending timestamp carrier before creating cs
+       * updates cmd->sync.last to the stream that actually emitted the earlier
+       * batch. Recompute the source dependency against the new stream using
+       * scope-filtered self exclusion so cs waits on that carrier without
+       * touching a destroyed empty old_cs or pulling in unrelated kinds. */
       struct hk_sync_dep after[HK_SYNC_NUM_SQ];
-      hk_sync_src_dep(cmd, scope, cs, after);
+      for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+         after[sq] = (struct hk_sync_dep){.prior = hk_sync_first_scope(scope)};
+         u_foreach_bit(k, scope)
+            after[sq].cut = hk_sync_later(after[sq].cut, cmd->sync.last[k][sq]);
+         if (after[sq].cut == cs)
+            after[sq].cut = previous_on_sq_scope(cmd, cs, scope);
+      }
       hk_sync_stream_wait(cs, after);
    }
    return cs;
+}
+
+struct hk_cs *
+hk_sync_get_marker_cs(struct hk_cmd_buffer *cmd, uint16_t src_kinds)
+{
+   return hk_sync_get_cs_for_scope(cmd, src_kinds | HK_SYNC_XFER);
 }
 
 void
@@ -6212,9 +6248,7 @@ query_cs(struct hk_cmd_buffer *cmd, uint16_t scope)
          return NULL;
    }
 
-   struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
-   hk_sync_src_dep(cmd, scope, cmd->current_cs.cs, dep);
-   struct hk_cs *cs = hk_sync_get_cs_after(cmd, dep);
+   struct hk_cs *cs = hk_sync_get_cs_for_scope(cmd, scope);
    if (cs && hk_ts_carrier_supported(hk_cmd_buffer_device(cmd)->dev.chip))
       cs->g17p_timestamp_query = true;
    return cs;
