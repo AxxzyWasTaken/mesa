@@ -12,6 +12,7 @@ extern "C" {
 #include "agx3_compose/agx3_decode.h"
 #include "agx_compile.h"
 #include "aurora/isa/disasm.h"
+#include "aurora/layout/layout.h"
 #include "aurora/lib/agx_chip.h"
 }
 
@@ -591,7 +592,7 @@ TEST(Agx3PixelLockShrink, EndToEndPartialMaskRgbFltnormBeforeWaitPix)
       nir_store_local_pixel_agx(&b, col, nir_imm_intN_t(&b, 0xff, 16),
                                 nir_undef(&b, 2, 16), .base = 0,
                                 .write_mask = 0x7,
-                                .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+                                .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM);
       b.shader->info.inputs_read = BITFIELD64_BIT(VARYING_SLOT_VAR0);
       b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
       agx_preprocess_nir(b.shader);
@@ -641,7 +642,7 @@ TEST(Agx3PixelLockShrink, EndToEndG18GConstantRgba8PreservesDeferredProtocol)
    nir_store_local_pixel_agx(&b, col, nir_imm_intN_t(&b, 0xff, 16),
                              nir_undef(&b, 2, 16), .base = 0,
                              .write_mask = 0xf,
-                             .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+                             .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM);
    b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
    agx_preprocess_nir(b.shader);
    lower_test_fs(b.shader);
@@ -710,7 +711,7 @@ TEST(Agx3PixelLockShrink, EndToEndDepthWriteReleasesClass1BeforeSamples)
    nir_store_local_pixel_agx(&b, sum, nir_imm_intN_t(&b, 0xff, 16),
                              nir_undef(&b, 2, 16), .base = 0,
                              .write_mask = 0xf,
-                             .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+                             .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM);
 
    b.shader->info.inputs_read =
       BITFIELD64_BIT(VARYING_SLOT_VAR0) | BITFIELD64_BIT(VARYING_SLOT_VAR1);
@@ -781,13 +782,13 @@ TEST(Agx3PixelLockShrink, EndToEndBlendedFragmentHoistsPreBlendAluAndFltnorm)
    /* Tilebuffer read + alpha-like blend. */
    nir_def *dst = nir_load_local_pixel_agx(
       &b, 4, 32, nir_imm_intN_t(&b, 0xff, 16), .base = 0,
-      .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+      .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM);
    nir_def *blended = nir_ffma(&b, dst, u1, scaled);
 
    nir_store_local_pixel_agx(&b, blended, nir_imm_intN_t(&b, 0xff, 16),
                              nir_undef(&b, 2, 16), .base = 0,
                              .write_mask = 0x7,
-                             .format = PIPE_FORMAT_R8G8B8A8_UNORM);
+                             .format = (enum pipe_format)AIL_ISA_FORMAT_U8NORM);
 
    b.shader->info.inputs_read = BITFIELD64_BIT(VARYING_SLOT_VAR0);
    b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
