@@ -852,6 +852,30 @@ licm_analysis_commit_uses(struct licm_analysis *an, const agx_index *replace,
 {
    struct licm_use *uses = (struct licm_use *)an->uses.data;
 
+   /* Splice each merged value's use list onto its representative in O(1) first
+    * so tombstones/block updates for moves whose SSA sources were also
+    * rewritten find their entries on the representative's list. */
+   util_dynarray_foreach(merged, const unsigned, vp) {
+      const unsigned m = *vp;
+      if (m >= an->alloc || an->use_head[m] == UINT32_MAX)
+         continue;
+      const agx_index rep = replace[m];
+      if (rep.type != AGX_INDEX_NORMAL || rep.value >= an->alloc)
+         continue;
+      const unsigned r = rep.value;
+      if (r == m)
+         continue;
+      if (an->use_head[r] == UINT32_MAX) {
+         an->use_head[r] = an->use_head[m];
+         an->use_tail[r] = an->use_tail[m];
+      } else {
+         uses[an->use_tail[r]].next = an->use_head[m];
+         an->use_tail[r] = an->use_tail[m];
+      }
+      an->use_head[m] = UINT32_MAX;
+      an->use_tail[m] = UINT32_MAX;
+   }
+
    /* Update use blocks for permanently hoisted instructions and tombstones for
     * permanently removed instructions that read candidate SSA values. */
    if (moves) {
@@ -873,28 +897,6 @@ licm_analysis_commit_uses(struct licm_analysis *an, const agx_index *replace,
             }
          }
       }
-   }
-
-   /* Splice each merged value's use list onto its representative in O(1). */
-   util_dynarray_foreach(merged, const unsigned, vp) {
-      const unsigned m = *vp;
-      if (m >= an->alloc || an->use_head[m] == UINT32_MAX)
-         continue;
-      const agx_index rep = replace[m];
-      if (rep.type != AGX_INDEX_NORMAL || rep.value >= an->alloc)
-         continue;
-      const unsigned r = rep.value;
-      if (r == m)
-         continue;
-      if (an->use_head[r] == UINT32_MAX) {
-         an->use_head[r] = an->use_head[m];
-         an->use_tail[r] = an->use_tail[m];
-      } else {
-         uses[an->use_tail[r]].next = an->use_head[m];
-         an->use_tail[r] = an->use_tail[m];
-      }
-      an->use_head[m] = UINT32_MAX;
-      an->use_tail[m] = UINT32_MAX;
    }
 }
 
@@ -2171,21 +2173,99 @@ out_loops:
 }
 
 static bool
-is_dom_uniform_mov(const agx_instr *I, const BITSET_WORD *pinned)
+is_thread_constant_compute_sr(enum agx_sr sr)
 {
-   return I->op == AGX_OPCODE_MOV && I->nr_dests == 1 &&
-          I->dest[0].type == AGX_INDEX_NORMAL && !I->dest[0].memory &&
-          I->nr_srcs == 1 && I->src[0].type == AGX_INDEX_UNIFORM &&
-          !I->src[0].memory && !I->src[0].abs && !I->src[0].neg &&
+   switch (sr) {
+   case AGX_SR_THREAD_POSITION_IN_GRID_X:
+   case AGX_SR_THREAD_POSITION_IN_GRID_Y:
+   case AGX_SR_THREAD_POSITION_IN_GRID_Z:
+   case AGX_SR_THREADGROUP_POSITION_IN_GRID_X:
+   case AGX_SR_THREADGROUP_POSITION_IN_GRID_Y:
+   case AGX_SR_THREADGROUP_POSITION_IN_GRID_Z:
+   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_X:
+   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_Y:
+   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_Z:
+   case AGX_SR_THREAD_INDEX_IN_THREADGROUP:
+   case AGX_SR_THREAD_INDEX_IN_SUBGROUP:
+   case AGX_SR_SUBGROUP_INDEX_IN_THREADGROUP:
+   case AGX_SR_THREADS_PER_THREADGROUP_X:
+   case AGX_SR_THREADS_PER_THREADGROUP_Y:
+   case AGX_SR_THREADS_PER_THREADGROUP_Z:
+   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_X:
+   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_Y:
+   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_Z:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+is_dom_cse_cand_shape(const agx_context *ctx, const agx_instr *I,
+                      bool allow_uniform)
+{
+   if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].memory || agx_channels(I->dest[0]) != 1 || I->saturate ||
+       I->agx3_tex_coord_stage || I->agx3_tex_coord_component ||
+       I->agx3_tex_coord_start || I->agx3_tex_coords_staged ||
+       I->agx3_inline_stage)
+      return false;
+
+   if (I->op == AGX_OPCODE_MOV) {
+      return allow_uniform && I->nr_srcs == 1 &&
+             I->src[0].type == AGX_INDEX_UNIFORM && !I->src[0].memory &&
+             !I->src[0].abs && !I->src[0].neg;
+   }
+
+   if (I->op == AGX_OPCODE_MOV_IMM) {
+      return (I->dest[0].size == AGX_SIZE_16 ||
+              I->dest[0].size == AGX_SIZE_32) &&
+             I->imm <= UINT32_MAX;
+   }
+
+   if (I->op == AGX_OPCODE_PACK_SAMPLER_LOD_AGX3) {
+      return I->nr_srcs == 1 && I->src[0].type == AGX_INDEX_NORMAL &&
+             !I->src[0].memory && !I->src[0].abs && !I->src[0].neg &&
+             agx_channels(I->src[0]) == 1;
+   }
+
+   if (I->op == AGX_OPCODE_GET_SR) {
+      return ctx->stage == MESA_SHADER_COMPUTE &&
+             (I->dest[0].size == AGX_SIZE_16 ||
+              I->dest[0].size == AGX_SIZE_32) &&
+             is_thread_constant_compute_sr(I->sr);
+   }
+
+   return false;
+}
+
+static bool
+is_dom_cse_cand(const agx_context *ctx, const agx_instr *I, bool allow_uniform,
+                const BITSET_WORD *pinned)
+{
+   return is_dom_cse_cand_shape(ctx, I, allow_uniform) &&
           !BITSET_TEST(pinned, I->dest[0].value);
 }
 
-static uint32_t
-dom_uniform_key(const agx_instr *I)
+static uint64_t
+dom_cse_key(const agx_instr *I)
 {
-   return ((uint32_t)I->dest[0].size << 24) |
-          ((uint32_t)I->src[0].size << 16) |
-          (uint32_t)I->src[0].value;
+   switch (I->op) {
+   case AGX_OPCODE_MOV:
+      return (0ull << 56) | ((uint64_t)I->dest[0].size << 40) |
+             ((uint64_t)I->src[0].size << 32) | (uint64_t)I->src[0].value;
+   case AGX_OPCODE_MOV_IMM:
+      return (1ull << 56) | ((uint64_t)I->dest[0].size << 40) |
+             (uint64_t)(uint32_t)I->imm;
+   case AGX_OPCODE_PACK_SAMPLER_LOD_AGX3:
+      return (2ull << 56) | ((uint64_t)I->dest[0].size << 40) |
+             ((uint64_t)I->src[0].size << 32) | (uint64_t)I->src[0].value;
+   case AGX_OPCODE_GET_SR:
+      return (3ull << 56) | ((uint64_t)I->dest[0].size << 40) |
+             (uint64_t)I->sr;
+   default:
+      UNREACHABLE("unexpected dom CSE opcode");
+   }
 }
 
 static unsigned
@@ -2228,7 +2308,7 @@ cmp_dom_cse_group(const void *a, const void *b)
 }
 
 struct dom_active_entry {
-   uint32_t key;
+   uint64_t key;
    agx_instr *dom;
    agx_block *block;
    int group_idx;
@@ -2252,11 +2332,12 @@ dom_crosses_loop(unsigned def_idx, unsigned use_idx,
 }
 
 static void
-dom_cse_collect(unsigned entry_idx, unsigned nr_blocks,
-                agx_block *const *blocks, const unsigned *dom_first,
-                const unsigned *dom_next, const struct licm_loop *loops,
-                unsigned nr_loops, const BITSET_WORD *pinned,
-                struct util_dynarray *active, struct util_dynarray *groups)
+dom_cse_collect(const agx_context *ctx, bool allow_uniform, unsigned entry_idx,
+                unsigned nr_blocks, agx_block *const *blocks,
+                const unsigned *dom_first, const unsigned *dom_next,
+                const struct licm_loop *loops, unsigned nr_loops,
+                const BITSET_WORD *pinned, struct util_dynarray *active,
+                struct util_dynarray *groups)
 {
    struct dom_walk_frame stack_frames[128];
    struct dom_walk_frame *stack = nr_blocks <= ARRAY_SIZE(stack_frames)
@@ -2281,10 +2362,10 @@ dom_cse_collect(unsigned entry_idx, unsigned nr_blocks,
          f->next_child = dom_first[f->bidx];
 
          agx_foreach_instr_in_block(B, I) {
-            if (!is_dom_uniform_mov(I, pinned))
+            if (!is_dom_cse_cand(ctx, I, allow_uniform, pinned))
                continue;
 
-            const uint32_t key = dom_uniform_key(I);
+            const uint64_t key = dom_cse_key(I);
             int found = -1;
             for (int idx = (int)util_dynarray_num_elements(
                                active, struct dom_active_entry) -
@@ -2384,7 +2465,7 @@ apply_dom_cse_group(const struct dom_cse_group *g, agx_index *replace,
          .prev = I->link.prev == &blk->instructions
                     ? NULL
                     : list_entry(I->link.prev, agx_instr, link),
-         .hoisted = (i == 0),
+         .hoisted = false,
       };
       util_dynarray_append(moves, m);
       agx_remove_instruction(I);
@@ -2442,6 +2523,8 @@ dom_cse_collect_dirty(struct licm_analysis *an,
          licm_add_dirty_block(an, iblk->index);
          const unsigned m = g->items[i].I->dest[0].value;
          licm_add_affected(an, m);
+         agx_foreach_ssa_src(g->items[i].I, s)
+            licm_add_affected(an, g->items[i].I->src[s].value);
 
          if (m >= an->alloc)
             continue;
@@ -2596,16 +2679,18 @@ dom_cse_fits(struct licm_analysis *an, const unsigned *block_width,
 
 /*
  * Post-scheduling, RA-budgeted cross-block CSE for read-only uniform copies
- * (mov u*). Runs in agx_ra() right after agx_opt_licm() using the exact same
- * plain_use() pinning and agx_calc_register_demand() cap so register demand
- * stays within max_demand and every block whose demand grows leaves
- * register-file room for its widest value.
+ * (mov u*), 16/32-bit immediates (mov_imm), AGX3 sampler LOD packs, and
+ * thread-constant compute special registers (get_sr). Runs in agx_ra() right
+ * after agx_opt_licm() using the exact same plain_use() pinning and
+ * agx_calc_register_demand() cap so register demand stays within max_demand
+ * and every block whose demand grows leaves register-file room for its widest
+ * value.
  */
 bool
 agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
                         unsigned file_regs)
 {
-   if (ctx->uniforms_written || !ctx->alloc)
+   if (!ctx->alloc)
       return false;
 
    unsigned nr_blocks = 0;
@@ -2614,14 +2699,18 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
    if (nr_blocks <= 1)
       return false;
 
-   /* Bail if any instruction writes a uniform destination, and skip quickly if
-    * no uniform copy key appears in at least two distinct blocks. */
+   /* Track whether any instruction writes a uniform destination (which
+    * disables uniform-copy CSE while still allowing MOV_IMM, sampler LOD pack,
+    * and thread-constant compute GET_SR CSE), and skip quickly if no candidate
+    * key appears in at least two distinct blocks. */
    struct {
-      uint32_t key;
+      uint64_t key;
       const agx_block *block;
    } seen_keys[64];
    unsigned nr_seen_keys = 0;
-   bool has_cross_block_dup = false;
+   bool uniforms_readonly = !ctx->uniforms_written;
+   bool has_uniform_dup = false;
+   bool has_other_dup = false;
    bool has_loop = false;
    unsigned max_width = 0;
    agx_foreach_block(ctx, block) {
@@ -2636,23 +2725,26 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
       agx_foreach_instr_in_block(block, I) {
          agx_foreach_dest(I, d) {
             if (I->dest[d].type == AGX_INDEX_UNIFORM)
-               return false;
+               uniforms_readonly = false;
             if (I->dest[d].type == AGX_INDEX_NORMAL) {
                max_width = MAX2(max_width, util_next_power_of_two(
                                               agx_index_size_16(I->dest[d])));
             }
          }
-         if (!has_cross_block_dup && I->op == AGX_OPCODE_MOV &&
-             I->nr_dests == 1 && I->dest[0].type == AGX_INDEX_NORMAL &&
-             !I->dest[0].memory && I->nr_srcs == 1 &&
-             I->src[0].type == AGX_INDEX_UNIFORM && !I->src[0].memory &&
-             !I->src[0].abs && !I->src[0].neg) {
-            const uint32_t key = dom_uniform_key(I);
+         if (is_dom_cse_cand_shape(ctx, I, uniforms_readonly)) {
+            const bool is_uni = I->op == AGX_OPCODE_MOV;
+            if ((is_uni && has_uniform_dup) || (!is_uni && has_other_dup))
+               continue;
+            const uint64_t key = dom_cse_key(I);
             bool found = false;
             for (unsigned k = 0; k < nr_seen_keys; ++k) {
                if (seen_keys[k].key == key) {
-                  if (seen_keys[k].block != block)
-                     has_cross_block_dup = true;
+                  if (seen_keys[k].block != block) {
+                     if (is_uni)
+                        has_uniform_dup = true;
+                     else
+                        has_other_dup = true;
+                  }
                   found = true;
                   break;
                }
@@ -2662,13 +2754,17 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
                   seen_keys[nr_seen_keys].key = key;
                   seen_keys[nr_seen_keys].block = block;
                   nr_seen_keys++;
+               } else if (is_uni) {
+                  has_uniform_dup = true;
                } else {
-                  has_cross_block_dup = true;
+                  has_other_dup = true;
                }
             }
          }
       }
    }
+   const bool has_cross_block_dup =
+      has_other_dup || (uniforms_readonly && has_uniform_dup);
    if (!has_cross_block_dup ||
        (!ctx->has_spill_pcopy_reserved && file_regs < max_width))
       return false;
@@ -2842,8 +2938,9 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
    util_dynarray_init(&rewrites, NULL);
    util_dynarray_init(&merged, NULL);
 
-   dom_cse_collect(entry_idx, nr_blocks, blocks, dom_first, dom_next, loops,
-                   nr_loops, pinned, &active, &groups);
+   dom_cse_collect(ctx, uniforms_readonly, entry_idx, nr_blocks, blocks,
+                   dom_first, dom_next, loops, nr_loops, pinned, &active,
+                   &groups);
 
    unsigned nr_groups =
       util_dynarray_num_elements(&groups, struct dom_cse_group);
@@ -2891,10 +2988,18 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
                util_dynarray_element(&groups, struct dom_cse_group, gi);
             if (g->dom->dest[0].value < ctx->alloc)
                BITSET_SET(cand_ssa, g->dom->dest[0].value);
+            agx_foreach_ssa_src(g->dom, s) {
+               if (g->dom->src[s].value < ctx->alloc)
+                  BITSET_SET(cand_ssa, g->dom->src[s].value);
+            }
             for (unsigned i = 0; i < g->nr_items; ++i) {
-               unsigned mv = g->items[i].I->dest[0].value;
-               if (mv < ctx->alloc)
-                  BITSET_SET(cand_ssa, mv);
+               agx_instr *item = g->items[i].I;
+               if (item->dest[0].value < ctx->alloc)
+                  BITSET_SET(cand_ssa, item->dest[0].value);
+               agx_foreach_ssa_src(item, s) {
+                  if (item->src[s].value < ctx->alloc)
+                     BITSET_SET(cand_ssa, item->src[s].value);
+               }
             }
          }
       }
@@ -2925,7 +3030,7 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
             util_dynarray_clear(&an.bank_saves);
             util_dynarray_clear(&an.kill_saves);
             licm_local_live_fini(&ll);
-            licm_analysis_commit_uses(&an, replace, &merged, NULL, NULL);
+            licm_analysis_commit_uses(&an, replace, &merged, &moves, NULL);
             progress = true;
             util_dynarray_foreach(&merged, unsigned, v)
                replace[*v] = agx_null();
@@ -2967,7 +3072,7 @@ agx_opt_cse_uniform_dom(agx_context *ctx, unsigned max_demand,
                   util_dynarray_clear(&an.bank_saves);
                   util_dynarray_clear(&an.kill_saves);
                   licm_local_live_fini(&gll);
-                  licm_analysis_commit_uses(&an, replace, &merged, NULL, NULL);
+                  licm_analysis_commit_uses(&an, replace, &merged, &moves, NULL);
                   progress = true;
                } else {
                   licm_bank_rollback(&an);
@@ -3045,34 +3150,6 @@ out_alloc:
  *      (depth > use_depth), such as outer-loop or cold-branch immediates
  *      defined in block0 and kept live across a hot inner loop.
  */
-static bool
-is_thread_constant_compute_sr(enum agx_sr sr)
-{
-   switch (sr) {
-   case AGX_SR_THREAD_POSITION_IN_GRID_X:
-   case AGX_SR_THREAD_POSITION_IN_GRID_Y:
-   case AGX_SR_THREAD_POSITION_IN_GRID_Z:
-   case AGX_SR_THREADGROUP_POSITION_IN_GRID_X:
-   case AGX_SR_THREADGROUP_POSITION_IN_GRID_Y:
-   case AGX_SR_THREADGROUP_POSITION_IN_GRID_Z:
-   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_X:
-   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_Y:
-   case AGX_SR_THREAD_POSITION_IN_THREADGROUP_Z:
-   case AGX_SR_THREAD_INDEX_IN_THREADGROUP:
-   case AGX_SR_THREAD_INDEX_IN_SUBGROUP:
-   case AGX_SR_SUBGROUP_INDEX_IN_THREADGROUP:
-   case AGX_SR_THREADS_PER_THREADGROUP_X:
-   case AGX_SR_THREADS_PER_THREADGROUP_Y:
-   case AGX_SR_THREADS_PER_THREADGROUP_Z:
-   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_X:
-   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_Y:
-   case AGX_SR_DISPATCH_THREADS_PER_THREADGROUP_Z:
-      return true;
-   default:
-      return false;
-   }
-}
-
 static bool
 is_remat_const_operand(agx_index src, bool uniforms_written)
 {

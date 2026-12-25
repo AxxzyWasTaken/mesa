@@ -9553,6 +9553,8 @@ check_ts_aliases:
             const struct hk_bg_eot *bg =
                (cover_hit && cs->cover_draw.bg.usc) ? &cs->cover_draw.bg
                                                     : &cs->cr.bg.main;
+            if (bg == &cs->cr.bg.main)
+               bg = hk_cclear_background(cs);
             const bool cover_elide_z_load = cover_hit && cs->cover_draw.depth;
             if (!asahi_fill_vdm_command_ex(
                    dev, cs, bg, cover_elide_z_load, eot, fuse_copy,
@@ -17928,6 +17930,10 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
     * start their depth tiles from a value their layer holds. */
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_ZCLEAR)) {
       hk_zclear_resolve(dev, submit->command_buffers,
+                        submit->command_buffer_count);
+   }
+   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_CCLEAR)) {
+      hk_cclear_resolve(dev, submit->command_buffers,
                         submit->command_buffer_count);
    }
 

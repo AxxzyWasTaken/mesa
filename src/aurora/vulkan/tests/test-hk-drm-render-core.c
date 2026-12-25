@@ -1349,6 +1349,111 @@ check_rebase_prior_overflow_and_atomicity(void)
    return 0;
 }
 
+static int
+check_attachment_inplace_coalesce_and_overflow(void)
+{
+   /* 1. Full capacity set (HK_DRM_MAX_FRAGMENT_ATTACHMENTS disjoint spans):
+    * adding a 21st disjoint span must fail atomically without mutating any
+    * existing entry, while clearing set.complete. */
+   struct hk_drm_attachment_set full;
+   hk_drm_attachment_set_init(&full);
+   for (uint32_t i = 0; i < HK_DRM_MAX_FRAGMENT_ATTACHMENTS; ++i) {
+      if (!hk_drm_attachment_set_add(&full, 0x10000 + (uint64_t)i * 0x4000,
+                                     0x1000)) {
+         fprintf(stderr, "FAIL: failed to populate attachment slot %u\n", i);
+         return 1;
+      }
+   }
+   assert(full.count == HK_DRM_MAX_FRAGMENT_ATTACHMENTS && full.complete);
+
+   const struct hk_drm_attachment_set snapshot = full;
+   struct hk_drm_attachment_set overflow = full;
+   if (hk_drm_attachment_set_add(&overflow, 0x900000, 0x1000) ||
+       overflow.complete) {
+      fprintf(stderr, "FAIL: disjoint add past capacity succeeded\n");
+      return 1;
+   }
+   if (overflow.count != snapshot.count ||
+       memcmp(overflow.list, snapshot.list,
+              snapshot.count * sizeof(snapshot.list[0])) != 0) {
+      fprintf(stderr, "FAIL: rejected overflow add mutated set->list\n");
+      return 1;
+   }
+
+   /* 2. Full capacity set: a bridging span overlapping slots 2..5 must succeed
+    * in-place, collapsing 4 entries into 1 (count drops from 20 to 17). */
+   const struct drm_asahi_attachment bridge = {
+      .pointer = 0x10000 + 2 * 0x4000 + 0x800,
+      .size = 3 * 0x4000,
+   };
+   if (!hk_drm_attachment_set_can_add(&full, &bridge, 1,
+                                      HK_DRM_MAX_FRAGMENT_ATTACHMENTS - 3) ||
+       hk_drm_attachment_set_can_add(&full, &bridge, 1,
+                                     HK_DRM_MAX_FRAGMENT_ATTACHMENTS - 4)) {
+      fprintf(stderr, "FAIL: can_add miscomputed in-place bridge collapse\n");
+      return 1;
+   }
+   if (!hk_drm_attachment_set_add(&full, bridge.pointer, bridge.size) ||
+       !full.complete || full.count != HK_DRM_MAX_FRAGMENT_ATTACHMENTS - 3) {
+      fprintf(stderr,
+              "FAIL: bridge merge at capacity failed (count=%u complete=%d)\n",
+              full.count, full.complete);
+      return 1;
+   }
+   const uint64_t expected_start = 0x10000 + 2 * 0x4000;
+   const uint64_t expected_size = 3 * 0x4000 + 0x1000;
+   bool found_merged = false;
+   for (uint32_t i = 0; i < full.count; ++i) {
+      if (full.list[i].pointer == expected_start &&
+          full.list[i].size == expected_size) {
+         found_merged = true;
+         break;
+      }
+   }
+   if (!found_merged) {
+      fprintf(stderr, "FAIL: merged span [0x%llx, +0x%llx) missing\n",
+              (unsigned long long)expected_start,
+              (unsigned long long)expected_size);
+      return 1;
+   }
+
+   /* 3. can_add(count=0) checks limit and existing entry validity without
+    * mutating or accepting corrupted entries. */
+   if (!hk_drm_attachment_set_can_add(&full, NULL, 0, full.count) ||
+       hk_drm_attachment_set_can_add(&full, NULL, 0, full.count - 1)) {
+      fprintf(stderr, "FAIL: can_add(count=0) limit check failed\n");
+      return 1;
+   }
+
+   /* 4. Overlapping list[0] with corrupted list[3] must fail atomically and
+    * leave every entry unmodified. */
+   struct hk_drm_attachment_set partial;
+   hk_drm_attachment_set_init(&partial);
+   partial.count = 4;
+   partial.list[0] = (struct drm_asahi_attachment){0x10000, 0x2000};
+   partial.list[1] = (struct drm_asahi_attachment){0x20000, 0x2000};
+   partial.list[2] = (struct drm_asahi_attachment){0x30000, 0x2000};
+   partial.list[3] = (struct drm_asahi_attachment){0, 0x1000};
+   const struct hk_drm_attachment_set partial_orig = partial;
+   if (hk_drm_attachment_set_add(&partial, 0x11000, 0x10000) ||
+       partial.complete) {
+      fprintf(stderr, "FAIL: add succeeded despite corrupted list[3]\n");
+      return 1;
+   }
+   if (partial.count != partial_orig.count ||
+       memcmp(partial.list, partial_orig.list,
+              partial_orig.count * sizeof(partial_orig.list[0])) != 0) {
+      fprintf(stderr, "FAIL: failed add mutated earlier entries before list[3]\n");
+      return 1;
+   }
+   if (hk_drm_attachment_set_can_add(&partial, NULL, 0, 16)) {
+      fprintf(stderr, "FAIL: can_add(count=0) accepted null-pointer list[3]\n");
+      return 1;
+   }
+
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1371,6 +1476,8 @@ main(int argc, char **argv)
          return check_aliasing_safety();
       if (!strcmp(argv[1], "--check-rebase-prior-overflow"))
          return check_rebase_prior_overflow_and_atomicity();
+      if (!strcmp(argv[1], "--check-attachment-inplace-coalesce"))
+         return check_attachment_inplace_coalesce_and_overflow();
       fprintf(stderr, "Unknown check: %s\n", argv[1]);
       return 2;
    }
@@ -1397,6 +1504,7 @@ main(int argc, char **argv)
    assert(check_attachment_atomic_and_va48() == 0);
    assert(check_aliasing_safety() == 0);
    assert(check_rebase_prior_overflow_and_atomicity() == 0);
+   assert(check_attachment_inplace_coalesce_and_overflow() == 0);
    puts("Borealis DRM render resource specs: all checks passed");
    return 0;
 }

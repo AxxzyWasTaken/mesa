@@ -45,76 +45,199 @@ is_op(nir_scalar s, nir_op op)
    return nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == op;
 }
 
-/* Split an address into either:
- * 1. base + u2u64(offset32) for a buffer binding (agx_lin_binding_base),
- * 2. base + u2u64(offset32) for a 64-bit BDA pointer (agx_lin_bda_base,
- *    requiring a 32-bit no-wrap proof before merging), or
- * 3. base + imm64 (or bare base) for a 64-bit BDA pointer (no 32-bit wrap). */
+/* Peel chained 64-bit constant byte offsets (up to 4 adds) from `addr`. */
 static bool
-split_address(nir_def *addr, nir_def **base, nir_scalar *offset,
-              bool *is_binding_base, bool *is_64bit_const, int32_t *const64)
+peel_const64(nir_def *addr, nir_def **inner_out, int32_t *const64_out)
 {
-   nir_scalar s = nir_scalar_resolved(addr, 0);
    if (addr->bit_size != 64 || addr->num_components != 1)
       return false;
 
-   if (is_op(s, nir_op_iadd)) {
-      for (unsigned i = 0; i < 2; i++) {
-         nir_scalar u = nir_scalar_chase_alu_src(s, i);
-         nir_scalar other = nir_scalar_chase_alu_src(s, 1 - i);
-         if (is_op(u, nir_op_u2u64) && !is_op(other, nir_op_u2u64) &&
-             other.def->num_components == 1) {
-            nir_scalar off = nir_scalar_chase_alu_src(u, 0);
-            if (off.def->bit_size == 32) {
-               if (agx_lin_binding_base(other.def)) {
-                  *base = other.def;
-                  *offset = off;
-                  *is_binding_base = true;
-                  *is_64bit_const = false;
-                  *const64 = 0;
-                  return true;
-               }
-               if (agx_lin_bda_base(other.def)) {
-                  *base = other.def;
-                  *offset = off;
-                  *is_binding_base = false;
-                  *is_64bit_const = false;
-                  *const64 = 0;
-                  return true;
-               }
-            }
-         }
-      }
+   int64_t total = 0;
+   nir_def *cur = addr;
 
+   for (unsigned depth = 0; depth < 4; depth++) {
+      if (cur->bit_size != 64 || cur->num_components != 1)
+         return false;
+      nir_scalar s = nir_scalar_resolved(cur, 0);
+      if (s.def->num_components == 1)
+         cur = s.def;
+      if (!is_op(s, nir_op_iadd))
+         break;
+
+      bool peeled = false;
       for (unsigned i = 0; i < 2; i++) {
          nir_scalar k = nir_scalar_chase_alu_src(s, i);
          nir_scalar other = nir_scalar_chase_alu_src(s, 1 - i);
          if (nir_scalar_is_const(k) && !nir_scalar_is_const(other) &&
              other.def->num_components == 1) {
             const int64_t c = nir_scalar_as_int(k);
-            if (c >= INT32_MIN && c <= INT32_MAX && agx_lin_bda_base(other.def)) {
-               *base = other.def;
-               *offset = (nir_scalar){0};
-               *is_binding_base = false;
-               *is_64bit_const = true;
-               *const64 = (int32_t)c;
+            if (c < INT32_MIN || c > INT32_MAX)
+               continue;
+            const int64_t next_total = total + c;
+            if (next_total < INT32_MIN || next_total > INT32_MAX)
+               continue;
+            total = next_total;
+            cur = other.def;
+            peeled = true;
+            break;
+         }
+      }
+      if (!peeled)
+         break;
+   }
+
+   if (cur->bit_size != 64 || cur->num_components != 1 ||
+       nir_scalar_is_const(nir_scalar_resolved(cur, 0)))
+      return false;
+
+   *inner_out = cur;
+   *const64_out = (int32_t)total;
+   return true;
+}
+
+static bool
+def_used_by_global_in_block(nir_def *def, const nir_block *block,
+                            bool for_store, unsigned depth)
+{
+   nir_foreach_use(src, def) {
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type == nir_instr_type_intrinsic && use->block == block) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(use);
+         if (for_store) {
+            if (intr->intrinsic == nir_intrinsic_store_global &&
+                intr->src[1].ssa == def)
                return true;
+         } else {
+            if ((intr->intrinsic == nir_intrinsic_load_global ||
+                 intr->intrinsic == nir_intrinsic_load_global_constant) &&
+                intr->src[0].ssa == def)
+               return true;
+         }
+      } else if (depth < 3 && use->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(use);
+         if (alu->op == nir_op_iadd && alu->def.bit_size == 64 &&
+             alu->def.num_components == 1) {
+            for (unsigned i = 0; i < 2; i++) {
+               nir_scalar k =
+                  nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), i);
+               if (nir_scalar_is_const(k)) {
+                  const int64_t c = nir_scalar_as_int(k);
+                  if (c != 0 && c >= INT32_MIN && c <= INT32_MAX &&
+                      def_used_by_global_in_block(&alu->def, block, for_store,
+                                                  depth + 1))
+                     return true;
+               }
             }
          }
       }
-      return false;
    }
+   return false;
+}
 
-   if (agx_lin_bda_base(addr)) {
-      *base = addr;
+static bool
+has_const64_sibling_in_block(nir_def *ptr, const nir_block *block,
+                             bool for_store)
+{
+   nir_foreach_use(src, ptr) {
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(use);
+      if (alu->op != nir_op_iadd || alu->def.bit_size != 64 ||
+          alu->def.num_components != 1)
+         continue;
+      for (unsigned i = 0; i < 2; i++) {
+         nir_scalar k =
+            nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), i);
+         if (nir_scalar_is_const(k)) {
+            const int64_t c = nir_scalar_as_int(k);
+            if (c != 0 && c >= INT32_MIN && c <= INT32_MAX &&
+                def_used_by_global_in_block(&alu->def, block, for_store, 1))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* Split an address into either:
+ * 1. base + u2u64(offset32) for a buffer binding (agx_lin_binding_base),
+ * 2. base + u2u64(offset32) for a 64-bit BDA pointer (or constant-offset BDA /
+ *    binding pointer), requiring a 32-bit no-wrap proof before merging, or
+ * 3. ptr + imm64 (or bare ptr with a sibling ptr + imm64 in the same block, or
+ *    bare BDA pointer) where 64-bit pointer arithmetic has no 32-bit wrap. */
+static bool
+split_address(nir_def *addr, const nir_block *block, bool for_store,
+              nir_def **base, nir_scalar *offset, bool *is_binding_base,
+              bool *is_64bit_const, int32_t *const64)
+{
+   nir_def *inner = NULL;
+   int32_t c64 = 0;
+   if (!peel_const64(addr, &inner, &c64))
+      return false;
+
+   if (c64 != 0) {
+      *base = inner;
       *offset = (nir_scalar){0};
       *is_binding_base = false;
       *is_64bit_const = true;
-      *const64 = 0;
+      *const64 = c64;
       return true;
    }
 
-   return false;
+   if (!has_const64_sibling_in_block(inner, block, for_store)) {
+      nir_scalar s = nir_scalar_resolved(inner, 0);
+      if (is_op(s, nir_op_iadd)) {
+         for (unsigned i = 0; i < 2; i++) {
+            nir_scalar u = nir_scalar_chase_alu_src(s, i);
+            nir_scalar other = nir_scalar_chase_alu_src(s, 1 - i);
+            if (is_op(u, nir_op_u2u64) && !is_op(other, nir_op_u2u64) &&
+                other.def->num_components == 1) {
+               nir_scalar off = nir_scalar_chase_alu_src(u, 0);
+               if (off.def->bit_size == 32) {
+                  if (agx_lin_binding_base(other.def)) {
+                     *base = other.def;
+                     *offset = off;
+                     *is_binding_base = true;
+                     *is_64bit_const = false;
+                     *const64 = 0;
+                     return true;
+                  }
+                  if (agx_lin_bda_base(other.def)) {
+                     *base = other.def;
+                     *offset = off;
+                     *is_binding_base = false;
+                     *is_64bit_const = false;
+                     *const64 = 0;
+                     return true;
+                  }
+                  nir_def *root = NULL;
+                  int32_t oc = 0;
+                  if (peel_const64(other.def, &root, &oc) && oc != 0 &&
+                      (agx_lin_binding_base(root) || agx_lin_bda_base(root))) {
+                     *base = other.def;
+                     *offset = off;
+                     *is_binding_base = false;
+                     *is_64bit_const = false;
+                     *const64 = 0;
+                     return true;
+                  }
+               }
+            }
+         }
+         return false;
+      }
+
+      if (!agx_lin_bda_base(inner))
+         return false;
+   }
+
+   *base = inner;
+   *offset = (nir_scalar){0};
+   *is_binding_base = false;
+   *is_64bit_const = true;
+   *const64 = 0;
+   return true;
 }
 
 static bool
@@ -373,7 +496,7 @@ merge_block(nir_shader *shader, struct hash_table **ranges, nir_block *block,
       nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
       if ((in->intrinsic != nir_intrinsic_load_global &&
            in->intrinsic != nir_intrinsic_load_global_constant) ||
-          in->num_components != 1 ||
+          in->num_components < 1 || in->num_components > 4 ||
           (in->def.bit_size != 8 && in->def.bit_size != 16 && in->def.bit_size != 32) ||
           (nir_intrinsic_access(in) &
            (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_CAN_SPECULATE)) ||
@@ -388,8 +511,9 @@ merge_block(nir_shader *shader, struct hash_table **ranges, nir_block *block,
 
       struct word_read r = {.load = in};
       int32_t const64 = 0;
-      if (!split_address(in->src[0].ssa, &r.base, &r.offset_scalar,
-                         &r.is_binding_base, &r.is_64bit_const, &const64))
+      if (!split_address(in->src[0].ssa, block, false, &r.base,
+                         &r.offset_scalar, &r.is_binding_base,
+                         &r.is_64bit_const, &const64))
          continue;
       if (load_feeds_bounds_check(in, r.offset_scalar))
          continue;
@@ -415,8 +539,8 @@ merge_block(nir_shader *shader, struct hash_table **ranges, nir_block *block,
 
    bool progress = false;
 
-   /* Deduplicate identical readonly loads at the same linear address so they
-    * neither execute redundantly nor fragment contiguous vector runs. */
+   /* Deduplicate identical or narrower readonly loads at the same linear
+    * address so they neither execute redundantly nor fragment vector runs. */
    unsigned out_n = 0;
    for (unsigned i = 0; i < n;) {
       unsigned end = i + 1;
@@ -428,48 +552,77 @@ merge_block(nir_shader *shader, struct hash_table **ranges, nir_block *block,
          i = end;
          continue;
       }
-      unsigned first = i;
-      for (unsigned j = i + 1; j < end; j++) {
-         if (r[j].load->instr.index < r[first].load->instr.index)
-            first = j;
-      }
-      r[out_n++] = r[first];
+      const unsigned group_start = out_n;
       for (unsigned j = i; j < end; j++) {
-         if (j == first)
-            continue;
-         bool reorder = nir_intrinsic_can_reorder(r[first].load) &&
-                        nir_intrinsic_can_reorder(r[j].load);
-         if (all_execute(&r[first].load->instr, &r[j].load->instr, reorder)) {
-            nir_def_replace(&r[j].load->def, &r[first].load->def);
+         bool replaced = false;
+         for (unsigned k = group_start; k < out_n; k++) {
+            if (r[k].load->num_components < r[j].load->num_components)
+               continue;
+            bool reorder = nir_intrinsic_can_reorder(r[k].load) &&
+                           nir_intrinsic_can_reorder(r[j].load);
+            if (!all_execute(&r[k].load->instr, &r[j].load->instr, reorder))
+               continue;
+            if (r[k].load->num_components == r[j].load->num_components) {
+               nir_def_replace(&r[j].load->def, &r[k].load->def);
+            } else {
+               nir_builder b =
+                  nir_builder_at(nir_after_instr(&r[k].load->instr));
+               const unsigned nc = r[j].load->num_components;
+               nir_def *sub = nc == 1
+                                 ? nir_channel(&b, &r[k].load->def, 0)
+                                 : nir_channels(&b, &r[k].load->def,
+                                                nir_component_mask(nc));
+               nir_def_replace(&r[j].load->def, sub);
+            }
             progress = true;
-         } else {
-            r[out_n++] = r[j];
+            replaced = true;
+            break;
          }
+         if (!replaced)
+            r[out_n++] = r[j];
       }
       i = end;
    }
    n = out_n;
    for (unsigned i = 0; i < n;) {
       const unsigned elem_bytes = r[i].load->def.bit_size / 8;
+      unsigned total_comps = r[i].load->num_components;
+      if (total_comps >= 4) {
+         i++;
+         continue;
+      }
       unsigned count = 1;
-      while (i + count < n && count < 4 && same_record(&r[i], &r[i + count]) &&
-             (r[i].is_64bit_const
-                 ? (int64_t)(int32_t)r[i + count - 1].offset.constant +
-                         elem_bytes ==
-                      (int64_t)(int32_t)r[i + count].offset.constant
-                 : r[i + count].offset.constant ==
-                      r[i + count - 1].offset.constant + elem_bytes))
+      while (i + count < n && same_record(&r[i], &r[i + count])) {
+         const unsigned next_comps = r[i + count].load->num_components;
+         if (total_comps + next_comps > 4)
+            break;
+         const unsigned prev_step =
+            r[i + count - 1].load->num_components * elem_bytes;
+         const bool adjacent =
+            r[i].is_64bit_const
+               ? (int64_t)(int32_t)r[i + count - 1].offset.constant +
+                       prev_step ==
+                    (int64_t)(int32_t)r[i + count].offset.constant
+               : r[i + count].offset.constant ==
+                    r[i + count - 1].offset.constant + prev_step;
+         if (!adjacent)
+            break;
+         total_comps += next_comps;
          count++;
+      }
 
       /* Raw BDA pointers with 32-bit offsets have no binding-range upper bound;
        * shrink/reject unless zero 32-bit wraparound is proven across the run. */
       if (!r[i].is_binding_base && !r[i].is_64bit_const) {
          while (count >= 2) {
-            const uint64_t span = (uint64_t)(count - 1) * elem_bytes;
+            const unsigned last_comps = r[i + count - 1].load->num_components;
+            const uint64_t span =
+               (uint64_t)(total_comps - last_comps) * elem_bytes;
             if (bda_run_cannot_wrap(shader, ranges, r[i].load,
                                     r[i].offset_scalar,
                                     r[i + count - 1].offset_scalar, span))
                break;
+            total_comps -= last_comps;
             count--;
          }
       }
@@ -494,45 +647,64 @@ merge_block(nir_shader *shader, struct hash_table **ranges, nir_block *block,
          continue;
       }
 
-      /* An earlier merge may have replaced the value an address was built
-       * from (an offset that is itself a merged read): read the base and the
-       * offset from the live address, not from the list. */
-      nir_def *live_base;
-      nir_scalar live_offset;
-      bool live_binding = false, live_64bit = false;
-      int32_t live_const64 = 0;
-      if (!split_address(r[first].load->src[0].ssa, &live_base, &live_offset,
-                         &live_binding, &live_64bit, &live_const64) ||
-          live_64bit != r[i].is_64bit_const) {
-         i++;
-         continue;
-      }
       nir_builder b = nir_builder_at(nir_before_instr(&r[first].load->instr));
       nir_def *addr;
-      if (r[i].is_64bit_const) {
-         const int64_t off64 = (int32_t)r[i].offset.constant;
-         addr = off64 ? nir_iadd_imm(&b, live_base, off64) : live_base;
+      if (r[i].is_64bit_const && first == i) {
+         addr = r[first].load->src[0].ssa;
       } else {
-         nir_def *off_val = nir_channel(&b, live_offset.def, live_offset.comp);
-         nir_def *x = nir_iadd_imm(&b, off_val,
-                                   (uint32_t)(r[i].offset.constant -
-                                              r[first].offset.constant));
-         addr = nir_iadd(&b, live_base, nir_u2u64(&b, x));
+         /* An earlier merge may have replaced the value an address was built
+          * from (an offset that is itself a merged read): read the base and the
+          * offset from the live address, not from the list. */
+         nir_def *live_base;
+         nir_scalar live_offset;
+         bool live_binding = false, live_64bit = false;
+         int32_t live_const64 = 0;
+         if (!split_address(r[first].load->src[0].ssa, block, false, &live_base,
+                            &live_offset, &live_binding, &live_64bit,
+                            &live_const64) ||
+             live_64bit != r[i].is_64bit_const) {
+            i++;
+            continue;
+         }
+         if (r[i].is_64bit_const) {
+            const int64_t off64 = (int32_t)r[i].offset.constant;
+            addr = off64 ? nir_iadd_imm(&b, live_base, off64) : live_base;
+         } else {
+            nir_def *off_val =
+               nir_channel(&b, live_offset.def, live_offset.comp);
+            nir_def *x = nir_iadd_imm(&b, off_val,
+                                      (uint32_t)(r[i].offset.constant -
+                                                 r[first].offset.constant));
+            addr = nir_iadd(&b, live_base, nir_u2u64(&b, x));
+         }
       }
       nir_intrinsic_instr *proto = r[i].load;
+      unsigned align_mul = nir_intrinsic_align_mul(proto);
+      unsigned align_offset = align_mul ? nir_intrinsic_align_offset(proto) : 0;
+      if (!align_mul)
+         align_mul = elem_bytes;
       nir_def *vec;
       if (proto->intrinsic == nir_intrinsic_load_global_constant)
-         vec = nir_load_global_constant(&b, count, proto->def.bit_size, addr,
-                                        .align_mul = elem_bytes,
+         vec = nir_load_global_constant(&b, total_comps, proto->def.bit_size,
+                                        addr, .align_mul = align_mul,
+                                        .align_offset = align_offset,
                                         .access = nir_intrinsic_access(proto));
       else
-         vec = nir_load_global(&b, count, proto->def.bit_size, addr,
-                               .align_mul = elem_bytes,
+         vec = nir_load_global(&b, total_comps, proto->def.bit_size, addr,
+                               .align_mul = align_mul,
+                               .align_offset = align_offset,
                                .access = nir_intrinsic_access(proto));
 
+      unsigned comp = 0;
       for (unsigned j = 0; j < count; j++) {
-         nir_def_replace(&r[i + j].load->def, nir_channel(&b, vec, j));
+         const unsigned nc = r[i + j].load->num_components;
+         nir_def *sub =
+            nc == 1 ? nir_channel(&b, vec, comp)
+                    : nir_channels(&b, vec, nir_component_mask(nc) << comp);
+         nir_def_replace(&r[i + j].load->def, sub);
+         comp += nc;
       }
+      assert(comp == total_comps);
       progress = true;
       i += count;
    }
@@ -545,6 +717,7 @@ struct word_store {
    nir_scalar offset_scalar;
    struct lin offset;
    unsigned elem_bits;
+   unsigned num_components;
    unsigned order;
    bool is_binding_base;
    bool is_64bit_const;
@@ -626,6 +799,17 @@ stores_can_merge(nir_instr *first, nir_instr *last,
 }
 
 static bool
+stores_overlap(const struct word_store *a, const struct word_store *b)
+{
+   if (!same_store_record(a, b))
+      return false;
+   const int64_t a_end = (int64_t)(int32_t)a->offset.constant +
+                         (int64_t)a->num_components * (a->elem_bits / 8);
+   const int64_t b_start = (int64_t)(int32_t)b->offset.constant;
+   return b_start < a_end;
+}
+
+static bool
 merge_block_stores(nir_shader *shader, struct hash_table **ranges,
                    nir_block *block, struct util_dynarray *stores,
                    bool checked_offsets)
@@ -637,9 +821,11 @@ merge_block_stores(nir_shader *shader, struct hash_table **ranges,
       if (instr->type != nir_instr_type_intrinsic)
          continue;
       nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
-      if (in->intrinsic != nir_intrinsic_store_global ||
-          nir_src_num_components(in->src[0]) != 1 ||
-          nir_intrinsic_write_mask(in) != 1)
+      if (in->intrinsic != nir_intrinsic_store_global)
+         continue;
+      const unsigned ncomp = nir_src_num_components(in->src[0]);
+      if (ncomp < 1 || ncomp > 3 ||
+          nir_intrinsic_write_mask(in) != nir_component_mask(ncomp))
          continue;
       unsigned elem_bits = nir_src_bit_size(in->src[0]);
       if ((elem_bits != 8 && elem_bits != 16 && elem_bits != 32) ||
@@ -652,11 +838,13 @@ merge_block_stores(nir_shader *shader, struct hash_table **ranges,
       struct word_store s = {
          .store = in,
          .elem_bits = elem_bits,
+         .num_components = ncomp,
          .order = order,
       };
       int32_t const64 = 0;
-      if (!split_address(in->src[1].ssa, &s.base, &s.offset_scalar,
-                         &s.is_binding_base, &s.is_64bit_const, &const64))
+      if (!split_address(in->src[1].ssa, block, true, &s.base,
+                         &s.offset_scalar, &s.is_binding_base,
+                         &s.is_64bit_const, &const64))
          continue;
       s.offset = (struct lin){.valid = true};
       if (s.is_64bit_const) {
@@ -680,43 +868,60 @@ merge_block_stores(nir_shader *shader, struct hash_table **ranges,
 
    bool progress = false;
    for (unsigned i = 0; i < n;) {
-      /* Skip duplicate stores to the same address so WAW order is untouched. */
-      if (i + 1 < n && same_store_record(&s[i], &s[i + 1]) &&
-          s[i + 1].offset.constant == s[i].offset.constant) {
-         uint32_t dup_c = s[i].offset.constant;
+      const unsigned elem_bytes = s[i].elem_bits / 8;
+
+      /* Skip duplicate or overlapping stores so WAW order is untouched. */
+      if (i + 1 < n && stores_overlap(&s[i], &s[i + 1])) {
+         int64_t max_end = (int64_t)(int32_t)s[i].offset.constant +
+                           (int64_t)s[i].num_components * elem_bytes;
          unsigned end = i + 1;
          while (end < n && same_store_record(&s[i], &s[end]) &&
-                s[end].offset.constant == dup_c)
+                (int64_t)(int32_t)s[end].offset.constant < max_end) {
+            const int64_t e = (int64_t)(int32_t)s[end].offset.constant +
+                              (int64_t)s[end].num_components * elem_bytes;
+            if (e > max_end)
+               max_end = e;
             end++;
+         }
          i = end;
          continue;
       }
 
-      const unsigned elem_bytes = s[i].elem_bits / 8;
+      unsigned total_comps = s[i].num_components;
       unsigned count = 1;
-      while (i + count < n && count < 4 &&
-             same_store_record(&s[i], &s[i + count]) &&
-             (s[i].is_64bit_const
-                 ? (int64_t)(int32_t)s[i + count - 1].offset.constant +
-                         elem_bytes ==
-                      (int64_t)(int32_t)s[i + count].offset.constant
-                 : s[i + count].offset.constant ==
-                      s[i + count - 1].offset.constant + elem_bytes)) {
-         /* Do not pull in an offset that has a duplicate later store. */
-         if (i + count + 1 < n &&
-             same_store_record(&s[i], &s[i + count + 1]) &&
-             s[i + count + 1].offset.constant == s[i + count].offset.constant)
+      while (i + count < n && same_store_record(&s[i], &s[i + count])) {
+         const unsigned next_comps = s[i + count].num_components;
+         if (total_comps + next_comps > 4)
             break;
+         const unsigned prev_step =
+            s[i + count - 1].num_components * elem_bytes;
+         const bool adjacent =
+            s[i].is_64bit_const
+               ? (int64_t)(int32_t)s[i + count - 1].offset.constant +
+                       prev_step ==
+                    (int64_t)(int32_t)s[i + count].offset.constant
+               : s[i + count].offset.constant ==
+                    s[i + count - 1].offset.constant + prev_step;
+         if (!adjacent)
+            break;
+         /* Do not pull in an offset that overlaps a later store. */
+         if (i + count + 1 < n &&
+             stores_overlap(&s[i + count], &s[i + count + 1]))
+            break;
+         total_comps += next_comps;
          count++;
       }
 
       if (!s[i].is_binding_base && !s[i].is_64bit_const) {
          while (count >= 2) {
-            const uint64_t span = (uint64_t)(count - 1) * elem_bytes;
+            const unsigned last_comps = s[i + count - 1].num_components;
+            const uint64_t span =
+               (uint64_t)(total_comps - last_comps) * elem_bytes;
             if (bda_run_cannot_wrap(shader, ranges, s[i].store,
                                     s[i].offset_scalar,
                                     s[i + count - 1].offset_scalar, span))
                break;
+            total_comps -= last_comps;
             count--;
          }
       }
@@ -734,6 +939,7 @@ merge_block_stores(nir_shader *shader, struct hash_table **ranges,
          if (stores_can_merge(&s[first].store->instr, &s[last].store->instr,
                               &s[i], count))
             break;
+         total_comps -= s[i + count - 1].num_components;
          count--;
       }
 
@@ -744,12 +950,22 @@ merge_block_stores(nir_shader *shader, struct hash_table **ranges,
 
       nir_builder b = nir_builder_at(nir_before_instr(&s[last].store->instr));
       nir_def *vals[4];
-      for (unsigned j = 0; j < count; j++)
-         vals[j] = s[i + j].store->src[0].ssa;
-      nir_def *vec = nir_vec(&b, vals, count);
+      unsigned comp = 0;
+      for (unsigned j = 0; j < count; j++) {
+         nir_def *src = s[i + j].store->src[0].ssa;
+         const unsigned nc = s[i + j].num_components;
+         if (nc == 1) {
+            vals[comp++] = src;
+         } else {
+            for (unsigned c = 0; c < nc; c++)
+               vals[comp++] = nir_channel(&b, src, c);
+         }
+      }
+      assert(comp == total_comps);
+      nir_def *vec = nir_vec(&b, vals, total_comps);
       nir_intrinsic_instr *proto = s[i].store;
       nir_store_global(&b, vec, proto->src[1].ssa,
-                       .write_mask = nir_component_mask(count),
+                       .write_mask = nir_component_mask(total_comps),
                        .align_mul = nir_intrinsic_align_mul(proto),
                        .align_offset = nir_intrinsic_align_offset(proto),
                        .access = nir_intrinsic_access(proto));
@@ -780,7 +996,7 @@ impl_find_merge_candidates(nir_function_impl *impl, bool checked_offsets,
          if (!has_reads &&
              (in->intrinsic == nir_intrinsic_load_global ||
               in->intrinsic == nir_intrinsic_load_global_constant) &&
-             in->num_components == 1 &&
+             in->num_components >= 1 && in->num_components <= 4 &&
              (in->def.bit_size == 8 || in->def.bit_size == 16 ||
               in->def.bit_size == 32) &&
              !(nir_intrinsic_access(in) &
@@ -791,18 +1007,21 @@ impl_find_merge_candidates(nir_function_impl *impl, bool checked_offsets,
             if (++block_reads >= 2)
                has_reads = true;
          } else if (!has_stores &&
-                    in->intrinsic == nir_intrinsic_store_global &&
-                    nir_src_num_components(in->src[0]) == 1 &&
-                    nir_intrinsic_write_mask(in) == 1) {
-            unsigned elem_bits = nir_src_bit_size(in->src[0]);
-            if ((elem_bits == 8 || elem_bits == 16 || elem_bits == 32) &&
-                !(nir_intrinsic_access(in) &
-                  (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_CAN_SPECULATE)) &&
-                (!checked_offsets ||
-                 (nir_intrinsic_access(in) & ACCESS_IN_BOUNDS)) &&
-                nir_intrinsic_align(in) >= elem_bits / 8) {
-               if (++block_stores >= 2)
-                  has_stores = true;
+                    in->intrinsic == nir_intrinsic_store_global) {
+            const unsigned ncomp = nir_src_num_components(in->src[0]);
+            if (ncomp >= 1 && ncomp <= 3 &&
+                nir_intrinsic_write_mask(in) == nir_component_mask(ncomp)) {
+               unsigned elem_bits = nir_src_bit_size(in->src[0]);
+               if ((elem_bits == 8 || elem_bits == 16 || elem_bits == 32) &&
+                   !(nir_intrinsic_access(in) &
+                     (ACCESS_VOLATILE | ACCESS_COHERENT |
+                      ACCESS_CAN_SPECULATE)) &&
+                   (!checked_offsets ||
+                    (nir_intrinsic_access(in) & ACCESS_IN_BOUNDS)) &&
+                   nir_intrinsic_align(in) >= elem_bits / 8) {
+                  if (++block_stores >= 2)
+                     has_stores = true;
+               }
             }
          }
          if (has_reads && has_stores)

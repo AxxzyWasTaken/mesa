@@ -477,6 +477,82 @@ test_indirect_vdm_pre_gfx_promotion(void)
    fixture_fini(f);
 }
 
+/* 3b. Pure buffer-only VDM truncate and DGC root-patch helpers mark fresh
+ *     pre_gfx streams indirect_vdm_pre_gfx and preserve it when joining an
+ *     existing indirect_vdm_pre_gfx stream, allowing cs + pre_gfx fusion
+ *     without inheriting prior fragment-only VDM waits. */
+static void
+test_vdm_truncate_and_dgc_patch_preserve_indirect_vdm_pre_gfx(void)
+{
+   static uint8_t b_gfx1[0x1000], b_cs[0x1000], b_gfx2[0x1000], b_pre2[0x1000];
+
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      struct fixture *f = &g_fixture;
+      fixture_init(f, AGX_CHIP_G16G);
+
+      struct hk_cs *gfx1 = create_stream(f, &f->cmd.current_cs.gfx, false,
+                                         b_gfx1, sizeof(b_gfx1), 1, 0x11, true);
+      f->cmd.current_cs.gfx = NULL;
+      hk_sync_barrier(&f->cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
+
+      struct hk_cs *cs = create_stream(f, &f->cmd.current_cs.cs, true, b_cs,
+                                       sizeof(b_cs), 1, 0xaa, true);
+      hk_sync_barrier(&f->cmd, HK_SYNC_COMPUTE, HK_SYNC_GFX | HK_SYNC_COMPUTE);
+      f->cmd.current_cs.cs = NULL;
+
+      hk_sync_begin_rendering(&f->cmd, false);
+      f->cmd.state.gfx.render.color_att_count = 1;
+      struct hk_cs *gfx2 = create_stream(f, &f->cmd.current_cs.gfx, false,
+                                         b_gfx2, sizeof(b_gfx2), 1, 0x22, true);
+
+      /* Fresh pre_gfx opened by vdm_truncate_recording (mode 0) or
+       * dgc_patch_recording (mode 1) must be indirect_vdm_pre_gfx with no
+       * fragment-only VDM wait on gfx1. */
+      if (mode == 0)
+         f->cmd.state.vdm_truncate_recording = true;
+      else
+         f->cmd.state.dgc_patch_recording = true;
+      struct hk_cs *pre = create_stream(f, &f->cmd.current_cs.pre_gfx, true,
+                                        b_pre2, sizeof(b_pre2), 1, 0x33, true);
+      assert(pre->sync.indirect_vdm_pre_gfx);
+      assert(pre->sync.dep[HK_SYNC_VDM].cut == NULL);
+      assert(pre->sync.dep[HK_SYNC_CDM].cut == cs);
+
+      /* Joining with the other VDM-patching helper or indirect_vdm_recording
+       * must preserve indirect_vdm_pre_gfx without promoting. */
+      f->cmd.state.vdm_truncate_recording = (mode == 1);
+      f->cmd.state.dgc_patch_recording = (mode == 0);
+      struct hk_cs *same =
+         hk_cmd_buffer_get_cs_general(&f->cmd, &f->cmd.current_cs.pre_gfx, true);
+      assert(same == pre);
+      assert(pre->sync.indirect_vdm_pre_gfx);
+      assert(pre->sync.dep[HK_SYNC_VDM].cut == NULL);
+
+      f->cmd.state.vdm_truncate_recording = false;
+      f->cmd.state.dgc_patch_recording = false;
+      f->cmd.state.indirect_vdm_recording = true;
+      same =
+         hk_cmd_buffer_get_cs_general(&f->cmd, &f->cmd.current_cs.pre_gfx, true);
+      f->cmd.state.indirect_vdm_recording = false;
+      assert(same == pre);
+      assert(pre->sync.indirect_vdm_pre_gfx);
+      assert(pre->sync.dep[HK_SYNC_VDM].cut == NULL);
+
+      hk_sync_end_rendering(&f->cmd, false);
+      f->cmd.current_cs.gfx = NULL;
+      f->cmd.current_cs.pre_gfx = NULL;
+
+      /* cs + pre_gfx fuse cleanly while gfx2 keeps its VDM wait on gfx1. */
+      hk_cmd_buffer_merge_control_streams(&f->cmd);
+      assert(list_length(&f->cmd.control_streams) == 3);
+      assert(cs->stats.cmds == 2);
+      assert(gfx2->sync.dep[HK_SYNC_VDM].cut == gfx1);
+      assert(gfx2->sync.dep[HK_SYNC_CDM].cut == cs);
+
+      fixture_fini(f);
+   }
+}
+
 /* 4. Negative guards: incompatible metadata, timestamps/events, intervening
  *    gfx, sealed G18G streams, and cross-render VDM waits MUST stay unmerged. */
 static void
@@ -675,6 +751,7 @@ main(void)
    test_positive_cs_pregfx_fusion_all_chips();
    test_multipass_cs_pregfx_fusion_all_chips();
    test_indirect_vdm_pre_gfx_promotion();
+   test_vdm_truncate_and_dgc_patch_preserve_indirect_vdm_pre_gfx();
    test_negative_guards();
    printf("test-hk-cs-pregfx-fuse: all tests passed\n");
    return 0;
