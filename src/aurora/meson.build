@@ -234,6 +234,26 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # Full-screen passes with untouched depth/stencil attachments admitted to
+  # FS2CS, refusal paths, RAW/WAR ordering, and contrasting workloads.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
+                  'g17d', 'g18g']
+    test(
+      'hk-' + chip + '-fs2cs-ds',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_fs2cs_ds_device_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'HK_FS2CS_STATS=true',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # The scissor of a draw in a viewport with an edge between two pixels.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',
                   'g18g']

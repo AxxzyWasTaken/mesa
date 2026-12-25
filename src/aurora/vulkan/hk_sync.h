@@ -562,6 +562,8 @@ struct hk_sync_footprint {
     * layouts (COLOR_ATTACHMENT_OPTIMAL, etc.) cannot legally be sampled
     * without a transition, which att_transition_bloom records. */
    bool shader_read_layout;
+   /* True for depth/stencil attachment footprints (untouched by FS2CS). */
+   bool is_zs;
    /* Identity of the written image; compared, never dereferenced. */
    const void *image;
    uint32_t level;
@@ -1939,6 +1941,14 @@ void hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
                             uint32_t level_width, uint32_t level_height,
                             VkRect2D area, bool preserve_layers,
                             bool preserve_load);
+void hk_sync_pass_footprint_va_spans_ex(
+   struct hk_cmd_buffer *cmd, const void *image, uint32_t level,
+   uint32_t layer0, uint32_t layer1, uint32_t level_width,
+   uint32_t level_height, VkRect2D area, bool preserve_layers,
+   bool preserve_load, bool va_exact, bool war_eligible,
+   bool shader_read_layout, bool is_zs, uint64_t va_start, uint64_t va_end,
+   uint64_t sub_va_start, uint64_t sub_va_end, uint64_t meta_va_start,
+   uint64_t meta_va_end);
 void hk_sync_pass_footprint_va_spans(struct hk_cmd_buffer *cmd,
                                      const void *image, uint32_t level,
                                      uint32_t layer0, uint32_t layer1,
@@ -1987,6 +1997,11 @@ void hk_sync_pass_transition(struct hk_cmd_buffer *cmd,
  * hk_sync_replace_render(). */
 void hk_sync_pass_fill(struct hk_cmd_buffer *cmd, const void *image,
                        uint32_t level, uint32_t layer0, uint32_t layer1);
+
+/* Drop untouched depth/stencil footprints from the open pass instance before
+ * FS2CS commits its compute stream, so later passes do not see the CDM stream
+ * as a depth/stencil producer. */
+void hk_sync_pass_prune_zs_footprints(struct hk_cmd_buffer *cmd);
 
 /* hk_device::load_hazard_frag, false without a device (unit fixtures). */
 bool hk_sync_load_hazard_frag(const struct hk_device *dev);

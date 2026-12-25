@@ -723,8 +723,11 @@ check_passes(const struct test *t, const struct setup *s,
                                   0, 1, &set, 0, NULL);
    }
    PROC(CmdSetLineStippleEnableEXT)(cb, false);
+   /* Draw >6 vertices (extra vertices are degenerate) so single-draw passes
+    * with untouched depth stay on the VDM render path and exercise pass merge
+    * instead of lowering to FS2CS. */
    if (!t->clear_only)
-      PROC(CmdDraw)(cb, 3, 1, 0, 0);
+      PROC(CmdDraw)(cb, 9, 1, 0, 0);
    CHECK(!vk_command_buffer_has_error(&cmd->vk));
    struct hk_cs *first = cmd->current_cs.gfx;
    CHECK(first && first->stats.cmds == !t->clear_only);
@@ -739,7 +742,7 @@ check_passes(const struct test *t, const struct setup *s,
       begin_pass(cb, t, BETWEEN, s->passes[BETWEEN], s->framebuffers[BETWEEN]);
       PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
                             s->pipelines[PLAIN]);
-      PROC(CmdDraw)(cb, 3, 1, 0, 0);
+      PROC(CmdDraw)(cb, 9, 1, 0, 0);
       end_pass(cb, s->passes[BETWEEN]);
    }
    if (two_buffers) {

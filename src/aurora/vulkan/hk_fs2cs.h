@@ -2,16 +2,19 @@
  * Copyright 2026 Aurora Silicon
  * SPDX-License-Identifier: MIT
  *
- * General 1-draw depthless fullscreen render-pass-to-compute lowering (FS2CS).
+ * General 1-draw fullscreen render-pass-to-compute lowering (FS2CS) for
+ * depthless passes and passes whose bound depth/stencil attachments are
+ * untouched.
  *
  * On M5, dependent render passes must serialize TA after the previous render's
- * 3D work. Single-draw depthless render passes (bloom, blur, downsample,
- * upsample, tone-map, post-process, composite) pay ~17-50 us of TA/3D kick and
- * handoff overhead per pass. Lowering eligible 1-draw passes into native CDM
- * compute dispatches that evaluate the vertex shader, perform exact homogeneous
- * rasterization with 2x2 quad derivatives, run the fragment shader, and store
- * through hardware PBE eliminates the TA/3D handoff and lets consecutive passes
- * coalesce into one CDM stream separated by hardware cache-flush barriers.
+ * 3D work. Single-draw fullscreen render passes with no depth/stencil access
+ * (bloom, blur, downsample, upsample, tone-map, post-process, composite) pay
+ * ~17-50 us of TA/3D kick and handoff overhead per pass. Lowering eligible
+ * 1-draw passes into native CDM compute dispatches that evaluate the vertex
+ * shader, perform exact homogeneous rasterization with 2x2 quad derivatives,
+ * run the fragment shader, and store through hardware PBE eliminates the TA/3D
+ * handoff and lets consecutive passes coalesce into one CDM stream separated
+ * by hardware cache-flush barriers.
  */
 
 #pragma once
@@ -25,6 +28,7 @@
 #include "agx_nir.h"
 #include "agx_nir_lower_vbo.h"
 #include "agx_viewport.h"
+#include "hk_early_reject.h"
 #include "hk_fs2cs_key_core.h"
 #include "hk_native_descriptor_pack.h"
 #include "nir.h"
@@ -451,6 +455,81 @@ bool hk_fs2cs_attachment_layout_ok(VkImageLayout layout,
                                    VkImageUsageFlags image_usage,
                                    bool att_feedback_loop,
                                    VkImageAspectFlags feedback_loops);
+
+/* Check whether a bound depth or stencil attachment's layout, image usage,
+ * per-attachment VkAttachmentFeedbackLoopInfoEXT, and active pipeline/dynamic
+ * feedback-loop mask permit FS2CS without deferring a feedback-loop pass. */
+static inline bool
+hk_fs2cs_ds_layout_ok(VkImageLayout layout, VkImageUsageFlags image_usage,
+                      bool att_feedback_loop,
+                      VkImageAspectFlags feedback_loops,
+                      VkImageAspectFlags aspect)
+{
+   if (layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
+       att_feedback_loop)
+      return false;
+   if (layout == VK_IMAGE_LAYOUT_GENERAL && (feedback_loops & aspect) &&
+       (image_usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT))
+      return false;
+   return true;
+}
+
+/* Whether a bound depth or stencil attachment's load/store/resolve ops leave
+ * memory unchanged when no draw reads, tests, or writes that aspect. */
+static inline bool
+hk_fs2cs_ds_attachment_untouched_ok(VkAttachmentLoadOp load_op,
+                                    VkAttachmentStoreOp store_op,
+                                    VkResolveModeFlagBits resolve_mode)
+{
+   return resolve_mode == VK_RESOLVE_MODE_NONE &&
+          (load_op == VK_ATTACHMENT_LOAD_OP_LOAD ||
+           load_op == VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
+           load_op == VK_ATTACHMENT_LOAD_OP_NONE) &&
+          (store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+           store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE ||
+           store_op == VK_ATTACHMENT_STORE_OP_NONE);
+}
+
+/* Whether the draw's dynamic depth/stencil state neither discards fragments
+ * nor reads/writes any active depth or stencil attachment. Assumes polygon
+ * fill topology (enforced by FS2CS draw-shape checks) and no FS depth/stencil
+ * export or input-attachment read (enforced by hk_fs2cs_fs_eligible()). */
+static inline bool
+hk_fs2cs_ds_state_untouched(bool has_depth, bool has_stencil,
+                            const struct vk_dynamic_graphics_state *dyn)
+{
+   if (!has_depth && !has_stencil)
+      return true;
+
+   /* Borealis VDM rejects non-identity depth bounds with
+    * VK_ERROR_FEATURE_NOT_PRESENT regardless of face culling. */
+   if (has_depth && hk_depth_bounds_test_active(&dyn->ds))
+      return false;
+
+   const bool front_active = !(dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT);
+   const bool back_active = !(dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT);
+   if (!front_active && !back_active)
+      return true;
+
+   if (has_depth && dyn->ds.depth.test_enable &&
+       (dyn->ds.depth.write_enable ||
+        dyn->ds.depth.compare_op != VK_COMPARE_OP_ALWAYS))
+      return false;
+
+   if (has_stencil && dyn->ds.stencil.test_enable) {
+      /* Depth never fails and always passes when we reach here. */
+      if (front_active &&
+          (dyn->ds.stencil.front.op.compare != VK_COMPARE_OP_ALWAYS ||
+           hk_stencil_face_may_write(&dyn->ds.stencil.front, false, true)))
+         return false;
+      if (back_active &&
+          (dyn->ds.stencil.back.op.compare != VK_COMPARE_OP_ALWAYS ||
+           hk_stencil_face_may_write(&dyn->ds.stencil.back, false, true)))
+         return false;
+   }
+
+   return true;
+}
 
 /* Whether the fragment shader writes the output mapped to an attachment's
  * fs_loc (either directly via loc_written or via gl_FragColor broadcast_rt0). */
