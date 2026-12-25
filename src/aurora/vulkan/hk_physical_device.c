@@ -2290,25 +2290,11 @@ hk_hint_remember(struct hk_physical_device *pdev, const char *hint,
 
 /* Entries stay valid across driver builds. Rename a hint when the bits of its
  * mask change meaning or when it used to be recorded too eagerly. */
-static const char hk_border_hint[] = "border";
 static const char hk_min_lod_hint[] = "min_lod";
 static const char hk_sparse_bda_hint[] = "sparse_bda";
 static const char hk_lod_bias_hint[] = "lod_bias";
 /* Was "long_texel", whose bit 0 stood for a long view of any type. */
 static const char hk_long_texel_hint[] = "long_texel_types";
-
-void
-hk_border_emulation_recall(struct hk_physical_device *pdev)
-{
-   if (hk_hint_recall(pdev, hk_border_hint, 1))
-      p_atomic_set(&pdev->border_emulation, 1);
-}
-
-void
-hk_border_emulation_remember(struct hk_physical_device *pdev)
-{
-   hk_hint_remember(pdev, hk_border_hint, 1);
-}
 
 void
 hk_min_lod_emulation_recall(struct hk_physical_device *pdev)
@@ -2425,7 +2411,6 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
     * evict shaders. */
    pdev->hints_disk_cache = disk_cache_create_with_default_size(
       renderer, "hk-hints-v1", env_hash, max_size);
-   hk_border_emulation_recall(pdev);
    hk_min_lod_emulation_recall(pdev);
    hk_sparse_bda_residency_recall(pdev);
    hk_lod_bias_emulation_recall(pdev);

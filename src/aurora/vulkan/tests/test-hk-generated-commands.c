@@ -418,6 +418,118 @@ check_patch(bool prolog, bool byte_strides)
    destroy_layout(layout);
 }
 
+/* Batched root patching selects each entry's descriptor via desc_indices[],
+ * respects each descriptor's own sequence count, and safely ignores empty or
+ * out-of-range entries. */
+static void
+check_patch_batch(void)
+{
+   struct vk_indirect_command_layout *layout = create_full_layout();
+   const struct vk_vertex_input_state vi = vertex_input();
+
+   struct sequence seq0[3], seq1[2];
+   memset(seq0, 0, sizeof(seq0));
+   memset(seq1, 0, sizeof(seq1));
+   for (unsigned i = 0; i < ARRAY_SIZE(seq0); ++i) {
+      for (unsigned j = 0; j < 5; ++j)
+         seq0[i].constants[j] = 1000 + 100 * i + j;
+      seq0[i].more[0] = 0xa100 + i;
+      seq0[i].more[1] = 0xb100 + i;
+      seq0[i].vb[0] = (VkBindVertexBufferIndirectCommandEXT){
+         .bufferAddress = 0x100000001000ull + 0x100 * i,
+         .size = 64 + 16 * i,
+         .stride = 24,
+      };
+      seq0[i].vb[1] = (VkBindVertexBufferIndirectCommandEXT){
+         .bufferAddress = 0x200000002000ull + 0x100 * i,
+         .size = 512,
+         .stride = 8,
+      };
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(seq1); ++i) {
+      for (unsigned j = 0; j < 5; ++j)
+         seq1[i].constants[j] = 2000 + 100 * i + j;
+      seq1[i].more[0] = 0xc200 + i;
+      seq1[i].more[1] = 0xd200 + i;
+      seq1[i].vb[0] = (VkBindVertexBufferIndirectCommandEXT){
+         .bufferAddress = 0x300000003000ull + 0x100 * i,
+         .size = 96 + 32 * i,
+         .stride = 32,
+      };
+      seq1[i].vb[1] = (VkBindVertexBufferIndirectCommandEXT){
+         .bufferAddress = 0x400000004000ull + 0x100 * i,
+         .size = 1024,
+         .stride = 16,
+      };
+   }
+
+   uint32_t count0 = 2;
+   struct libagx_dgc_desc desc0 = {
+      .sequences = (uintptr_t)seq0,
+      .count = (uintptr_t)&count0,
+      .zero_page = AGX_ZERO_PAGE_ADDRESS,
+      .stride_B = layout->stride,
+      .push_offset_B = offsetof(struct table, push),
+      .attrib_base_offset_B = offsetof(struct table, bases),
+      .attrib_clamp_offset_B = offsetof(struct table, clamps),
+      .attrib_stride_offset_B = offsetof(struct table, strides),
+   };
+   hk_generated_push_tokens(layout, &desc0);
+   hk_generated_attrib_tokens(layout, &vi, attribs_read, false, &desc0);
+
+   struct libagx_dgc_desc desc1 = {
+      .sequences = (uintptr_t)seq1,
+      .count = 0,
+      .zero_page = AGX_ZERO_PAGE_ADDRESS,
+      .stride_B = layout->stride,
+      .push_offset_B = offsetof(struct table, push),
+      .attrib_base_offset_B = offsetof(struct table, bases),
+      .attrib_clamp_offset_B = offsetof(struct table, clamps),
+      .attrib_stride_offset_B = offsetof(struct table, strides),
+      .stride_in_base = true,
+   };
+   hk_generated_push_tokens(layout, &desc1);
+   hk_generated_attrib_tokens(layout, &vi, attribs_read, true, &desc1);
+
+   const uint64_t descs[3] = {(uintptr_t)&desc0, (uintptr_t)&desc1, 0};
+
+   struct table initial;
+   memset(&initial, 0x5a, sizeof(initial));
+   struct table tables[6], expected[6];
+   for (unsigned k = 0; k < ARRAY_SIZE(tables); ++k)
+      tables[k] = expected[k] = initial;
+
+   const uint16_t desc_indices[6] = {0, 1, 0, 0, 1, 2};
+   const struct libagx_dgc_root roots[6] = {
+      {.address = (uintptr_t)&tables[0], .size_B = sizeof(tables[0]), .sequence = 0},
+      {.address = (uintptr_t)&tables[1], .size_B = sizeof(tables[1]), .sequence = 1},
+      {.address = (uintptr_t)&tables[2], .size_B = sizeof(tables[2]), .sequence = 2},
+      {.address = 0, .size_B = sizeof(tables[3]), .sequence = 0},
+      {.address = (uintptr_t)&tables[4], .size_B = sizeof(tables[4]), .sequence = 0},
+      {.address = (uintptr_t)&tables[5], .size_B = sizeof(tables[5]), .sequence = 0},
+   };
+
+   for (uint32_t idx = 0; idx < ARRAY_SIZE(roots) + 2; ++idx)
+      libagx_dgc_patch_root_batch_one(descs, desc_indices, roots, idx,
+                                      ARRAY_SIZE(roots));
+
+   /* Reference: single-descriptor libagx_dgc_patch_root() for active slots. */
+   const struct libagx_dgc_root ref0 = {
+      .address = (uintptr_t)&expected[0], .size_B = sizeof(expected[0]), .sequence = 0};
+   libagx_dgc_patch_root(&desc0, &ref0);
+   const struct libagx_dgc_root ref1 = {
+      .address = (uintptr_t)&expected[1], .size_B = sizeof(expected[1]), .sequence = 1};
+   libagx_dgc_patch_root(&desc1, &ref1);
+   const struct libagx_dgc_root ref4 = {
+      .address = (uintptr_t)&expected[4], .size_B = sizeof(expected[4]), .sequence = 0};
+   libagx_dgc_patch_root(&desc1, &ref4);
+
+   for (unsigned k = 0; k < ARRAY_SIZE(tables); ++k)
+      CHECK(!memcmp(&tables[k], &expected[k], sizeof(tables[k])));
+
+   destroy_layout(layout);
+}
+
 static void
 check_count(void)
 {
@@ -482,6 +594,7 @@ main(void)
    check_patch(false, false);
    check_patch(true, false);
    check_patch(true, true);
+   check_patch_batch();
    check_count();
    check_indices();
 

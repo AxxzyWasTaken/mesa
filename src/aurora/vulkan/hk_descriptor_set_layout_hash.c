@@ -55,6 +55,7 @@ hk_descriptor_set_layout_hash(struct hk_descriptor_set_layout *layout)
              * hk_nir_fold_known_lod_bias()). */
             if (sampler != NULL) {
                BLAKE3_UPDATE_VALUE(sampler->has_border);
+               BLAKE3_UPDATE_VALUE(sampler->deferred_rgba4_border);
                BLAKE3_UPDATE_VALUE(sampler->minmax_flags);
                BLAKE3_UPDATE_VALUE(sampler->mip_lod_bias);
                BLAKE3_UPDATE_VALUE(sampler->d3d_nearest_mip_noop_at_zero);

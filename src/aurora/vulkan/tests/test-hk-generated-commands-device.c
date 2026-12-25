@@ -1109,6 +1109,88 @@ check_many(void)
       PROC(DestroyIndirectCommandsLayoutEXT)(device, commands, NULL);
       PROC(DestroyPipeline)(device, pipeline, NULL);
    }
+   keep_uploads = true;
+   upload_count = 0;
+}
+
+/* Multiple consecutive counted push-only graphics DGC calls in one render pass
+ * batch into one pending pre_gfx root-patch launch and one pending VDM-truncate
+ * launch, emit zero select_actions dispatches, preserve linked VS on native
+ * AGX3, and flush cleanly on render pass end. */
+static void
+check_batched_gfx(void)
+{
+   static const struct test cases[] = {
+      {"batched counted push-only, fragment reads none", DRAW, .push = true,
+       .index = true, .plain = true, .counted = true},
+      {"batched counted push-only, fragment reads tint", DRAW, .push = true,
+       .index = true, .tint = true, .counted = true},
+   };
+   enum { CALLS = 3 };
+
+   keep_uploads = true;
+   for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+      const struct test *t = &cases[c];
+      name = t->name;
+      fill_sequences(t);
+      pipeline = create_pipeline(t);
+      VkIndirectCommandsLayoutEXT commands = create_commands_layout(t);
+
+      const uint32_t warm_seed = 41 + 2 * c;
+      const uint32_t seed = 42 + 2 * c;
+      upload_count = 0;
+      VkCommandBuffer cb = begin(t, warm_seed);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      action(t, cb, 0);
+      push_constants(t, cb, seed);
+
+      upload_count = 0;
+      for (unsigned call = 0; call < CALLS; ++call)
+         execute(t, cb, commands);
+
+      CHECK(!cmd->state.generated.active);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(upload_count == CALLS * SEQUENCES);
+      if (agx_chip_native_agx3(dev->dev.chip))
+         CHECK(cmd->state.gfx.fast_link_vs.valid);
+
+      struct hk_cs *pre = cmd->current_cs.pre_gfx;
+      CHECK(pre != NULL);
+      CHECK(pre->dgc_patch_pending.count == CALLS * SEQUENCES);
+      CHECK(pre->dgc_patch_pending.desc_count == CALLS);
+
+      const uint64_t *batched_descs = pre->dgc_patch_pending.descs.cpu;
+      const uint16_t *desc_indices = pre->dgc_patch_pending.desc_indices.cpu;
+      const struct libagx_dgc_root *batched_roots =
+         pre->dgc_patch_pending.roots.cpu;
+      for (unsigned call = 0; call < CALLS; ++call) {
+         CHECK(batched_descs[call] != 0);
+         for (unsigned s = 0; s < SEQUENCES; ++s) {
+            const unsigned u = call * SEQUENCES + s;
+            CHECK(desc_indices[u] == call);
+            CHECK(batched_roots[u].address == uploads[u].gpu);
+            CHECK(batched_roots[u].size_B == uploads[u].size);
+            CHECK(batched_roots[u].sequence == s);
+         }
+      }
+
+      if (agx_chip_vdm_stream_link_supported(dev->dev.chip)) {
+         CHECK(pre->vdm_truncate_pending.count == CALLS);
+         CHECK(pre->stats.cmds == 0);
+      }
+
+      check_no_stale_push(t, cmd, seed);
+
+      end(t, cb);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+      CHECK(pre->dgc_patch_pending.count == 0);
+      CHECK(pre->vdm_truncate_pending.count == 0);
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      PROC(DestroyIndirectCommandsLayoutEXT)(device, commands, NULL);
+      PROC(DestroyPipeline)(device, pipeline, NULL);
+      printf("ok   %s\n", t->name);
+   }
 }
 
 /* What vkd3d-proton asks for before it uses the extension, and the least the
@@ -1354,6 +1436,7 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i)
       check(&tests[i]);
    check_many();
+   check_batched_gfx();
 
    PROC(DestroyPipelineLayout)(device, layout, NULL);
    PROC(DestroyImageView)(device, color_view, NULL);

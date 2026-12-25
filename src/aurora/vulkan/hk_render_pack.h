@@ -206,6 +206,10 @@ struct hk_render_pack_edges {
    bool head_ended;
    /* The head render pass has a pre-graphics or leading compute CDM stream. */
    bool head_has_pregfx;
+   /* True only when the head pre-graphics stream is a pure buffer-only driver
+    * draw-prep stream (hk_render_pack_pre_is_g17p_storage_safe()), touching
+    * zero images or storage descriptors. */
+   bool head_pregfx_g17p_storage_safe;
    /* The head render pass resumes a suspended one, and a barrier that ends a
     * render came before its first draw (hk_split_pass_at_barrier()). */
    bool head_split;
@@ -474,8 +478,11 @@ struct hk_render_pack_run_state {
     * barriers ahead of intervening timestamp-only CBs. */
    bool tail_applied;
    /* An earlier member stored a compressed g17p_storage_decomp colour
-    * attachment (forbids packing with a later storage shader or pre_gfx). */
+    * attachment (forbids packing with a later storage shader or unsafe pre_gfx). */
    bool has_g17p_storage_dirty;
+   /* An earlier dirty compressed g17p_storage_decomp colour attachment may
+    * alias buffer memory (forbids hoisting even pure buffer-only pre_gfx). */
+   bool has_g17p_storage_buf_alias;
    /* The attachments that the members cleared or drew, a mask of
     * HK_RENDER_PACK_SLOTS. The packed render stores them at its end. */
    uint16_t written_atts;
@@ -513,6 +520,12 @@ bool hk_render_pack_post_is_heap_reset(const struct hk_cs *post);
  * pure post-graphics geometry-heap reset stream. */
 bool hk_render_pack_tail_cs_alive(const struct hk_cmd_buffer *cmd,
                                   const struct hk_cs *cs);
+
+/* Whether `pre` is a pure buffer-only driver draw-prep CDM stream
+ * (robust-index repair or indirect-VDM build with zero API compute dispatches
+ * and zero image/storage/layout/meta work) that may hoist past a dirty
+ * non-buffer-aliased compressed g17p_storage_decomp colour attachment. */
+bool hk_render_pack_pre_is_g17p_storage_safe(const struct hk_cs *pre);
 
 /* Whether a later member's leading CDM stream `bs_pre` may be hoisted ahead of
  * earlier members already in `state`. Returns NULL if safe, or a refusal reason. */

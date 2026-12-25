@@ -614,8 +614,21 @@ lower_tex_crawl(nir_builder *b, nir_instr *instr, void *data)
    const bool lod_is_zero =
       lod_idx < 0 ||
       nir_scalar_is_zero(nir_scalar_resolved(tex->src[lod_idx].src.ssa, 0));
-   nir_def *lod = lod_is_zero ? nir_imm_intN_t(b, 0, 16)
-                              : nir_u2u16(b, tex->src[lod_idx].src.ssa);
+
+   const unsigned comps_read = nir_def_components_read(&tex->def);
+   const bool extent_1d =
+      tex->sampler_dim == GLSL_SAMPLER_DIM_1D &&
+      ((!tex->is_array && nr_comps == 1) ||
+       (tex->is_array && nr_comps == 2 && !(comps_read & BITFIELD_BIT(1))));
+   const bool extent_2d_like =
+      (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+       tex->sampler_dim == GLSL_SAMPLER_DIM_MS ||
+       tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE) &&
+      ((!tex->is_array && nr_comps == 2) ||
+       (tex->is_array && nr_comps == 3 && !(comps_read & BITFIELD_BIT(2))));
+   const bool extent_3d_xy =
+      tex->sampler_dim == GLSL_SAMPLER_DIM_3D && !tex->is_array &&
+      nr_comps == 3 && !(comps_read & BITFIELD_BIT(2));
 
    nir_def *res;
    const bool gen9 = options && options->gen9;
@@ -623,18 +636,47 @@ lower_tex_crawl(nir_builder *b, nir_instr *instr, void *data)
       res = load_buffer_view_size(b, ptr, buffer_uses_sideband_metadata(options),
                                   options);
    } else if (options && options->level_zero_extent && tex->op == nir_texop_txs &&
-              tex->sampler_dim == GLSL_SAMPLER_DIM_2D && lod_is_zero &&
-              ((!tex->is_array && nr_comps == 2) ||
-               (tex->is_array && nr_comps == 3 &&
-                !(nir_def_components_read(&tex->def) & BITFIELD_BIT(2))))) {
-      /* The packed word is zero for a null image. A Vulkan 2D or 2D_ARRAY view
-       * always has two nonzero spatial dimensions, each at most 32768. */
-      nir_def *extent = load_buffer_metadata(b, ptr, AGX_GEN10_IMAGE_EXTENT_OFFSET, 32);
+              (extent_1d || extent_2d_like || extent_3d_xy)) {
+      /* Word 7 (AGX_GEN10_IMAGE_EXTENT_OFFSET) holds the view's level-zero
+       * (width, height) packed as two u16s, or zero for a null descriptor.
+       * Any valid Vulkan view has width, height in [1, 32768] and
+       * first_level + lod < 32, so minifying the packed level-zero extent
+       * matches max(width >> (first_level + lod), 1) while guarding null
+       * descriptors when lod != 0. */
+      nir_def *extent =
+         load_buffer_metadata(b, ptr, AGX_GEN10_IMAGE_EXTENT_OFFSET, 32);
       nir_def *w = nir_iand_imm(b, extent, 0xffff);
-      nir_def *h = nir_ushr_imm(b, extent, 16);
-      res = nr_comps == 3 ? nir_vec3(b, w, h, nir_undef(b, 1, 32))
-                          : nir_vec2(b, w, h);
+      nir_def *h = NULL;
+      if (!extent_1d) {
+         h = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE
+                ? w
+                : nir_ushr_imm(b, extent, 16);
+      }
+
+      if (!lod_is_zero) {
+         nir_def *lod32 = nir_u2u32(b, tex->src[lod_idx].src.ssa);
+         nir_def *is_null = nir_ieq_imm(b, extent, 0);
+         nir_def *zero = nir_imm_int(b, 0);
+         nir_def *one = nir_imm_int(b, 1);
+         w = nir_bcsel(b, is_null, zero,
+                       nir_umax(b, nir_ushr(b, w, lod32), one));
+         if (h) {
+            h = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE
+                   ? w
+                   : nir_bcsel(b, is_null, zero,
+                               nir_umax(b, nir_ushr(b, h, lod32), one));
+         }
+      }
+
+      if (extent_1d) {
+         res = nr_comps == 2 ? nir_vec2(b, w, nir_undef(b, 1, 32)) : w;
+      } else {
+         res = nr_comps == 3 ? nir_vec3(b, w, h, nir_undef(b, 1, 32))
+                             : nir_vec2(b, w, h);
+      }
    } else if (gen9 && tex->op == nir_texop_txs) {
+      nir_def *lod = lod_is_zero ? nir_imm_intN_t(b, 0, 16)
+                                 : nir_u2u16(b, tex->src[lod_idx].src.ssa);
       res = libagx_txs_gen9(b, ptr, lod, nir_imm_int(b, nr_comps),
                     nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_1D),
                     nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_2D),
@@ -645,6 +687,8 @@ lower_tex_crawl(nir_builder *b, nir_instr *instr, void *data)
    } else if (gen9 && tex->op == nir_texop_texture_samples) {
       res = libagx_texture_samples_gen9(b, ptr);
    } else if (options && options->gen10 && tex->op == nir_texop_txs) {
+      nir_def *lod = lod_is_zero ? nir_imm_intN_t(b, 0, 16)
+                                 : nir_u2u16(b, tex->src[lod_idx].src.ssa);
       res = libagx_txs_gen10(b, ptr, lod, nir_imm_int(b, nr_comps),
                            nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_1D),
                            nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_2D),
@@ -655,6 +699,8 @@ lower_tex_crawl(nir_builder *b, nir_instr *instr, void *data)
    } else if (options && options->gen10 && tex->op == nir_texop_texture_samples) {
       res = libagx_texture_samples_gen10(b, ptr);
    } else if (tex->op == nir_texop_txs) {
+      nir_def *lod = lod_is_zero ? nir_imm_intN_t(b, 0, 16)
+                                 : nir_u2u16(b, tex->src[lod_idx].src.ssa);
       res =
          libagx_txs(b, ptr, lod, nir_imm_int(b, nr_comps),
                     nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_BUF),
@@ -3171,10 +3217,26 @@ lower_1d_image(nir_builder *b, nir_intrinsic_instr *intr)
  * Just like for txf, we need special handling around layers (and LODs, but we
  * don't support mipmapped images yet) for robust image_loads. See
  * libagx_lower_txf_robustness for more info.
+ *
+ * Gen9 and Gen10 texture units bound 16-bit array layers in hardware:
+ * - Without image robustness (neither robust_texel_fetch nor hw_txf_bounds),
+ *   out-of-range layers only need memory safety (null descriptors swizzle all
+ *   channels to zero on the zero page), so no descriptor crawl or saturation
+ *   is needed on Gen9 or Gen10.
+ * - On Gen10 (M5 / M6), an out-of-range 16-bit array layer returns the
+ *   robustImageAccess2 value (zero, alpha one for alpha-less formats) in
+ *   hardware. Only 32-bit layers >= 65536 can truncate to a valid low 16-bit
+ *   layer, so saturate wider layers to 0xFFFF instead of crawling the texture
+ *   descriptor.
+ * - On Gen9 (M3 / M4 / A18 Pro), an out-of-range layer clamps to the view's
+ *   last layer instead of returning zero, so robust array loads still check
+ *   non-zero layers against the descriptor's layer count. Constant layer 0 is
+ *   always in bounds for every valid descriptor (depth >= 1) and safe on null
+ *   descriptors, so it skips the descriptor crawl.
  */
 static bool
 lower_image_load_robustness(nir_builder *b, nir_intrinsic_instr *intr,
-                            bool gen9, bool g18g)
+                            const struct agx_texture_lower_options *options)
 {
    if (nir_intrinsic_access(intr) & ACCESS_IN_BOUNDS)
       return false;
@@ -3182,6 +3244,13 @@ lower_image_load_robustness(nir_builder *b, nir_intrinsic_instr *intr,
    /* We only need to worry about array-like loads */
    enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
    if (!nir_intrinsic_image_array(intr) && dim != GLSL_SAMPLER_DIM_CUBE)
+      return false;
+
+   const bool gen9 = options->gen9;
+   const bool gen10 = options->gen10;
+   const bool robust = options->robust_texel_fetch || options->hw_txf_bounds;
+
+   if ((gen9 || gen10) && !robust)
       return false;
 
    /* Determine the coordinate component of the layer. Cubes and cube arrays
@@ -3193,15 +3262,40 @@ lower_image_load_robustness(nir_builder *b, nir_intrinsic_instr *intr,
       lidx--;
 
    nir_def *coord = intr->src[1].ssa;
+   nir_scalar layer_scalar = nir_scalar_resolved(coord, lidx);
+
+   if (gen10) {
+      if (coord->bit_size <= 16)
+         return false;
+
+      if (nir_scalar_is_const(layer_scalar)) {
+         if (nir_scalar_as_uint(layer_scalar) <= UINT16_MAX)
+            return false;
+
+         nir_def *sat = nir_imm_intN_t(b, UINT16_MAX, coord->bit_size);
+         nir_src_rewrite(&intr->src[1],
+                         nir_vector_insert_imm(b, coord, sat, lidx));
+         return true;
+      }
+
+      nir_def *layer = nir_channel(b, coord, lidx);
+      nir_def *sat =
+         nir_umin(b, layer, nir_imm_intN_t(b, UINT16_MAX, coord->bit_size));
+      nir_src_rewrite(&intr->src[1],
+                      nir_vector_insert_imm(b, coord, sat, lidx));
+      return true;
+   }
+
+   if (gen9 && nir_scalar_is_zero(layer_scalar))
+      return false;
+
    nir_def *lod = nir_undef(b, 1, 16);
    nir_def *layer = nir_channel(b, coord, lidx);
 
    /* image_load is effectively the same as txf, reuse the txf lower */
    nir_def *(*lower)(nir_builder *, nir_def *, nir_def *, nir_def *,
                       nir_def *, nir_def *, nir_def *, nir_def *, nir_def *) =
-      g18g    ? libagx_lower_txf_robustness_gen10
-      : gen9  ? libagx_lower_txf_robustness_gen9
-              : libagx_lower_txf_robustness;
+      gen9 ? libagx_lower_txf_robustness_gen9 : libagx_lower_txf_robustness;
    nir_def *replaced = lower(
       b, nir_load_from_texture_handle_agx(b, intr->src[0].ssa),
       nir_imm_bool(b, false /* lower LOD */), lod,
@@ -3238,7 +3332,6 @@ lower_images(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    const struct agx_texture_lower_options *options = data;
    assert(options != NULL);
    const bool gen9 = options->gen9;
-   const bool g18g = options->g18g;
 
    switch (intr->intrinsic) {
    case nir_intrinsic_image_load:
@@ -3339,13 +3432,8 @@ lower_images(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          }
       }
 
-      if (intr->intrinsic == nir_intrinsic_image_load ||
-          intr->intrinsic == nir_intrinsic_bindless_image_load ||
-          intr->intrinsic == nir_intrinsic_bindless_image_sparse_load) {
-         lower_image_load_robustness(b, intr,
-                                      gen9 || (options && options->gen10),
-                                      g18g);
-      }
+      if (is_load)
+         lower_image_load_robustness(b, intr, options);
 
       switch (nir_intrinsic_image_dim(intr)) {
       case GLSL_SAMPLER_DIM_1D:

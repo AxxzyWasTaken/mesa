@@ -76,7 +76,7 @@ struct hk_internal_key {
 };
 
 struct hk_internal_shaders {
-   simple_mtx_t lock;
+   struct agx_inflight_cache_sync sync;
    struct hash_table *ht;
 };
 
@@ -240,11 +240,14 @@ struct hk_device {
     * Snapshotted when reading UAB descriptors at draw record time and
     * re-checked at submit time so producer-EOT dual-store copy fusion can
     * safely inspect bindless sampler/resource heaps while refusing fusion
-    * if any UAB descriptor changes before submit. */
+    * if any UAB descriptor changes before submit. Kept off the same cacheline
+    * as image_va_alias_gen and linear_shader_image_alias_count. */
+   uint8_t uab_cacheline_pad_before[128];
    uint64_t uab_sampler_update_gen;
    uint32_t uab_sampler_writers;
    uint64_t uab_resource_update_gen;
    uint32_t uab_resource_writers;
+   uint8_t uab_cacheline_pad_after[128];
 
    /* Atomic count of active linear-shader-image / buffer memory aliases:
     * - +1 per private VkDeviceMemory with BOTH bound_buffers > 0 AND

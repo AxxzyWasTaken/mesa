@@ -1625,15 +1625,43 @@ uint16_t hk_sync_chain_dst(VkPipelineStageFlags2 stages);
  * (hk_sync_kinds_dst()). HK_SYNC_COMPUTE stands for HK_SYNC_CHAIN_COMPUTE. */
 uint16_t hk_sync_chain_classes(VkPipelineStageFlags2 stages);
 
+/* The destination classes and chain classes that a lowered same-queue
+ * semaphore wait with the given destination stage mask raises in
+ * hk_sync_queue::tail. An unspecified mask (0) fails closed to every class. */
+uint16_t hk_sync_wait_dst_kinds(VkPipelineStageFlags2 stages);
+
 /* Add the chains of all barriers of a dependency to the scopes that
  * hk_sync_dependency_kinds() returned, for hk_sync_barrier(). */
 void hk_sync_dependency_chains(const VkDependencyInfo *info, uint16_t *src,
                                uint16_t *dst);
 
+/* Whether a barrier's second scope performs a device-to-host memory domain
+ * operation: names a host access, or MEMORY_READ or MEMORY_WRITE with the
+ * host stage in its destination scope. ALL_COMMANDS does not include the host
+ * stage. A host write needs the earlier device writes written back first as
+ * much as a host read does: a line written back after it would overwrite it. */
+static inline bool
+hk_sync_barrier_has_host_access(VkPipelineStageFlags2 dst_stages,
+                                VkAccessFlags2 dst_access)
+{
+   if (dst_access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT))
+      return true;
+
+   return (dst_stages & VK_PIPELINE_STAGE_2_HOST_BIT) &&
+          (dst_access &
+           (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT));
+}
+
 /* Whether a dependency performs a device-to-host memory domain operation: a
  * barrier names a host access, or MEMORY_READ or MEMORY_WRITE with the host
  * stage in its destination scope. */
 bool hk_sync_dependency_has_host_access(const VkDependencyInfo *info);
+
+/* Whether a memory or buffer barrier of the dependency makes memory visible to
+ * compute work that may read it other than through shader loads, such as
+ * descriptor buffers. The ordering record of a launch does not stand in for the
+ * strong flush there. */
+bool hk_sync_dependency_has_cdm_fetch(const VkDependencyInfo *info);
 
 /* Whether a memory or buffer barrier of the dependency continues the chain of
  * cs, an open compute stream (hk_cs::pending_gfx_chain), to compute work that
@@ -1734,8 +1762,8 @@ void hk_sync_vertex_images_bloom(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * through descriptors the driver cannot enumerate and writes no memory: like
  * hk_sync_vertex_images(), except that the vertex half skips earlier renders
  * whose written attachments cs binds in attachment-only layouts
- * (struct hk_sync_att_list). Falls back to hk_sync_vertex_images() when that
- * proof is unavailable. */
+ * (struct hk_sync_att_list) and pre_gfx (which never runs hardware VS draws)
+ * is not upgraded with HK_SYNC_GFX_IMG even when that proof is unavailable. */
 void hk_sync_vertex_images_readonly(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs);
 void hk_sync_atts_from_info(const VkRenderingInfo *info, uint32_t layers,
@@ -1799,6 +1827,11 @@ void hk_sync_note_pass_pre_gfx_wait(struct hk_cmd_buffer *cmd,
                                     struct hk_cs *cs);
 void hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
                    struct hk_cs *from);
+void hk_sync_replace_tail_vdms(struct hk_cmd_buffer *cmd,
+                               struct hk_cs *const *old_vdms,
+                               unsigned old_count,
+                               struct hk_cs *const *new_vdms,
+                               unsigned new_count);
 void hk_sync_hoist_vdm_before(struct hk_cmd_buffer *cmd, struct hk_cs *a,
                               struct hk_cs *const *hoisted, unsigned count,
                               struct hk_cs *c);
@@ -1983,7 +2016,7 @@ hk_sync_can_reuse_fs2cs_cs(const struct hk_cmd_buffer *cmd,
 {
    return hk_sync_can_reuse_fs2cs_cs_ex(cmd, from, cs, NULL);
 }
-bool hk_sync_dependency_is_color_att_only(const VkDependencyInfo *info);
+bool hk_sync_dependency_is_att_only(const VkDependencyInfo *info);
 bool hk_sync_dependency_is_disjoint_att_only(struct hk_cmd_buffer *cmd,
                                              const VkDependencyInfo *info,
                                              uint64_t dirty_bloom);
@@ -2081,6 +2114,17 @@ uint16_t hk_sync_queue_kinds(const struct hk_sync_queue *q, unsigned sq);
  * Only through these does a chain (hk_sync_chain_kinds()) add a wait to such a
  * stream. */
 uint16_t hk_sync_queue_carried(const struct hk_sync_queue *q, unsigned sq);
+
+/* The tail watermark on subqueue sq that orders later leading top-of-pipe
+ * timestamps (minimum of compute and transfer tails). */
+uint64_t hk_sync_queue_stamp_tail(const struct hk_sync_queue *q, unsigned sq);
+
+/* Raise exact-prior queue tails for stage-scoped same-queue semaphore waits
+ * lowered before hk_sync_resolve_submit_ex(). Skips ordinals already retired
+ * and widens tail_cdm_img_bloom when covering HK_SYNC_GFX_IMG on CDM. */
+void hk_sync_apply_wait_tails(
+   struct hk_sync_queue *q,
+   const uint64_t wait_tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ]);
 
 /* What the barriers of command buffers merged into one command make each
  * destination class wait for on each subqueue. */

@@ -1074,6 +1074,197 @@ main(void)
       CHECK(!lp);
    }
 
+   /* Part A: remapped superset -> subset (e.g. 8RT + Z + S -> 2RT {rt0, rt2}
+    * + Z + S) and return to 8RT + Z + S. */
+   {
+      struct hk_pass_merge_pass_desc prev = {
+         .area = {{0, 0}, {128, 128}},
+         .layer_count = 1,
+         .color_count = 8,
+         .samples = 1,
+         .whole_attachments = true,
+         .width = 128,
+         .height = 128,
+      };
+      for (uint32_t i = 0; i < 8; ++i) {
+         prev.color[i] = (struct hk_pass_merge_att_desc){
+            .iview = (const void *)(uintptr_t)(0x100 + i),
+            .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+            .samples = 1,
+         };
+      }
+      prev.depth = (struct hk_pass_merge_att_desc){
+         .iview = (const void *)0x200,
+         .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .samples = 1,
+      };
+      prev.stencil = prev.depth;
+
+      struct hk_pass_merge_pass_desc next = prev;
+      next.color_count = 2;
+      memset(next.color, 0, sizeof(next.color));
+      next.color[0] = prev.color[0];
+      next.color[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      next.color[1] = prev.color[2];
+      next.color[1].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      next.depth.store_op = VK_ATTACHMENT_STORE_OP_NONE;
+      next.stencil = (struct hk_pass_merge_att_desc){0};
+
+      struct hk_pass_merge_subset_result res;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &next, &res) ==
+            NULL);
+      CHECK(res.color_remapped);
+      CHECK(!res.color_upgraded);
+      CHECK(res.is_subset);
+      CHECK(res.active_color_mask == ((1u << 0) | (1u << 2)));
+      CHECK(res.color_tile_to_api[0] == 0);
+      CHECK(res.color_tile_to_api[2] == 1);
+      CHECK(res.color_tile_to_api[1] == -1);
+      CHECK(res.active_depth && !res.active_stencil);
+
+      /* Ordered check over remapped subset checks prev[2] against next[1]. */
+      bool lp = false;
+      CHECK(hk_pass_merge_ordered_subset_refusal_ex(
+               AGX_CHIP_G17P, &prev, &next, &res, true, true, false, &lp) ==
+            NULL);
+      CHECK(lp);
+      next.color[1].layout = VK_IMAGE_LAYOUT_GENERAL;
+      CHECK(hk_pass_merge_ordered_subset_refusal_ex(
+               AGX_CHIP_G17P, &prev, &next, &res, true, true, false, &lp) !=
+            NULL);
+      next.color[1].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+      /* Negative: duplicate target view in remapped subset refused. */
+      struct hk_pass_merge_pass_desc bad = next;
+      bad.color[1].iview = prev.color[0].iview;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad, &res) !=
+            NULL);
+
+      /* Negative: unknown view not in prev refuses remapped subset (and
+       * upgrade when prev already has views absent from next). */
+      bad = next;
+      bad.color[1].iview = (const void *)0x999;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad, &res) !=
+            NULL);
+   }
+
+   /* Part B: remapped subset -> superset with optional Z/S add
+    * (2RT {rt0, rt2} + z:L- -> 8RT + z:L- + s:L-). */
+   {
+      struct hk_pass_merge_pass_desc prev = {
+         .area = {{0, 0}, {128, 128}},
+         .layer_count = 1,
+         .color_count = 2,
+         .samples = 1,
+         .whole_attachments = true,
+         .width = 128,
+         .height = 128,
+      };
+      prev.color[0] = (struct hk_pass_merge_att_desc){
+         .iview = (const void *)0x300,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .samples = 1,
+      };
+      prev.color[1] = (struct hk_pass_merge_att_desc){
+         .iview = (const void *)0x302,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .samples = 1,
+      };
+      prev.depth = (struct hk_pass_merge_att_desc){
+         .iview = (const void *)0x400,
+         .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_NONE,
+         .samples = 1,
+      };
+
+      struct hk_pass_merge_pass_desc next = prev;
+      next.color_count = 8;
+      for (uint32_t i = 0; i < 8; ++i) {
+         next.color[i] = (struct hk_pass_merge_att_desc){
+            .iview = (const void *)(uintptr_t)(0x300 + i),
+            .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+            .samples = 1,
+         };
+      }
+      next.stencil = (struct hk_pass_merge_att_desc){
+         .iview = (const void *)0x400,
+         .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_NONE,
+         .samples = 1,
+      };
+
+      struct hk_pass_merge_subset_result res;
+      CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &prev, &next, true,
+                                         &res) == NULL);
+      CHECK(res.color_upgraded);
+      CHECK(!res.color_remapped);
+      CHECK(res.stencil_added);
+      CHECK(!res.depth_added);
+      CHECK(res.prev_to_next_color[0] == 0);
+      CHECK(res.prev_to_next_color[1] == 2);
+      CHECK(res.added_color_mask == (uint8_t)(0xffu & ~((1u << 0) | (1u << 2))));
+      CHECK(res.active_color_mask == 0xffu);
+      CHECK(res.active_depth && res.active_stencil);
+
+      /* Ordered check over upgraded pass verifies added color & stencil slots. */
+      bool lp = false;
+      CHECK(hk_pass_merge_ordered_subset_refusal_ex(
+               AGX_CHIP_G17P, &prev, &next, &res, true, true, false, &lp) ==
+            NULL);
+      CHECK(lp);
+      next.color[5].layout = VK_IMAGE_LAYOUT_GENERAL;
+      CHECK(hk_pass_merge_ordered_subset_refusal_ex(
+               AGX_CHIP_G17P, &prev, &next, &res, true, true, false, &lp) !=
+            NULL);
+      CHECK(!lp);
+      next.color[5].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+      /* allow_upgrade=false refuses superset upgrade cleanly. */
+      CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &prev, &next, false,
+                                         &res) != NULL);
+
+      /* Pure permutation ({rt0, rt2} -> {rt2, rt0}) uses upgrade path. */
+      struct hk_pass_merge_pass_desc perm = prev;
+      perm.color[0] = prev.color[1];
+      perm.color[1] = prev.color[0];
+      CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &prev, &perm, true,
+                                         &res) == NULL);
+      CHECK(res.color_upgraded);
+      CHECK(res.prev_to_next_color[0] == 1 && res.prev_to_next_color[1] == 0);
+      CHECK(res.added_color_mask == 0);
+
+      /* Negative: MSAA refuses upgrade. */
+      struct hk_pass_merge_pass_desc bad_p = prev, bad_n = next;
+      bad_p.samples = bad_n.samples = 4;
+      CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &bad_p, &bad_n, true,
+                                         &res) != NULL);
+
+      /* Negative: added color with DONT_CARE+NONE refused. */
+      bad_n = next;
+      bad_n.color[4].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      bad_n.color[4].store_op = VK_ATTACHMENT_STORE_OP_NONE;
+      CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &prev, &bad_n, true,
+                                         &res) != NULL);
+
+      /* Negative: added stencil with feedback loop refused. */
+      bad_n = next;
+      bad_n.stencil.feedback_loop = true;
+      CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &prev, &bad_n, true,
+                                         &res) != NULL);
+   }
+
    printf("hk_pass_merge policy: %u checks passed\n", checks);
    return 0;
 }

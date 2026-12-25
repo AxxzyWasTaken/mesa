@@ -29,10 +29,13 @@
  * bit-for-bit (preserving REPEAT, MIRRORED_REPEAT, CLAMP_TO_EDGE on +-Inf,
  * and negative coordinates).
  *
- * A per-function (NaN, +Inf, -Inf) dataflow analysis skips coordinates that
- * cannot be NaN: interpolated UVs, uniforms, fsat and clamps. It tracks every
- * vector component on its own, through ALU instructions and phis, so a finite
- * component is not checked because another one of its vector may be NaN.
+ * A per-function (NaN, +Inf, -Inf, < 0, zero/subnormal) dataflow analysis
+ * skips coordinates that cannot be NaN: interpolated UVs, uniforms (including
+ * soft-fault bounded UBO loads wrapped in bounds_agx / bounds_lt_agx), fsat,
+ * clamps, and non-NaN IEEE-754 arithmetic such as sqrt(non-negative) or
+ * normalize(v) with a positive epsilon. It tracks every vector component on
+ * its own, through ALU instructions and phis, so a finite component is not
+ * checked because another one of its vector may be NaN.
  *
  * Inputs and uniforms are assumed to hold finite values, and arithmetic on
  * finite values is assumed not to overflow.
@@ -42,17 +45,43 @@ enum {
    NF_NAN = 1u << 0,
    NF_POS_INF = 1u << 1,
    NF_NEG_INF = 1u << 2,
-   NF_ALL = NF_NAN | NF_POS_INF | NF_NEG_INF,
+   NF_NEG = 1u << 3,
+   NF_ZERO = 1u << 4,
+   NF_INF = NF_POS_INF | NF_NEG_INF,
+   NF_NONFINITE = NF_NAN | NF_INF,
+   NF_FINITE = NF_NEG | NF_ZERO,
+   NF_ALL = NF_NONFINITE | NF_FINITE,
 };
 
+static double
+float_min_normal(unsigned bit_size)
+{
+   switch (bit_size) {
+   case 16:
+      return 0x1p-14;
+   case 32:
+      return 0x1p-126;
+   case 64:
+      return 0x1p-1022;
+   default:
+      return 0.0;
+   }
+}
+
 static uint8_t
-float_nf_state(double v)
+float_nf_state(double v, unsigned bit_size)
 {
    if (isnan(v))
       return NF_NAN;
    if (isinf(v))
-      return signbit(v) ? NF_NEG_INF : NF_POS_INF;
-   return 0;
+      return signbit(v) ? (NF_NEG_INF | NF_NEG) : NF_POS_INF;
+
+   uint8_t s = 0;
+   if (v < 0.0)
+      s |= NF_NEG;
+   if (fabs(v) < float_min_normal(bit_size))
+      s |= NF_ZERO;
+   return s;
 }
 
 /* What each component of each SSA def may hold. */
@@ -78,10 +107,28 @@ load_const_nf_state(const nir_load_const_instr *lc, unsigned comp)
 {
    if (lc->def.bit_size != 16 && lc->def.bit_size != 32 &&
        lc->def.bit_size != 64)
-      return 0;
+      return NF_FINITE;
 
    return float_nf_state(
-      nir_const_value_as_float(lc->value[comp], lc->def.bit_size));
+      nir_const_value_as_float(lc->value[comp], lc->def.bit_size),
+      lc->def.bit_size);
+}
+
+static bool
+alu_src_const_float(const nir_alu_instr *alu, unsigned src, unsigned comp,
+                    double *out)
+{
+   nir_scalar s = nir_scalar_resolved(alu->src[src].src.ssa,
+                                      alu->src[src].swizzle[comp]);
+   if (!nir_scalar_is_const(s))
+      return false;
+
+   const unsigned bs = s.def->bit_size;
+   if (bs != 16 && bs != 32 && bs != 64)
+      return false;
+
+   *out = nir_scalar_as_float(s);
+   return true;
 }
 
 /* The state of the source components that component comp of the result reads:
@@ -111,6 +158,17 @@ alu_srcs_nf_union(const nir_alu_instr *alu, unsigned comp,
    return s;
 }
 
+static uint8_t
+fneg_nf_state(uint8_t s)
+{
+   uint8_t out = (s & (NF_NAN | NF_ZERO)) | NF_NEG;
+   if (s & NF_POS_INF)
+      out |= NF_NEG_INF;
+   if (s & NF_NEG_INF)
+      out |= NF_POS_INF;
+   return out;
+}
+
 /* NIR fmin/fmax lower to IEEE minNum/maxNum on AGX: if either operand is
  * non-NaN, the result is never NaN, and clamping both sides with finite
  * bounds eliminates both NaN and +-Inf. NIR only promises that for an
@@ -123,6 +181,12 @@ fmax_nf_state(uint8_t a, uint8_t b)
    if (((a & NF_NEG_INF) && (b & (NF_NEG_INF | NF_NAN))) ||
        ((b & NF_NEG_INF) && (a & (NF_NEG_INF | NF_NAN))))
       out |= NF_NEG_INF;
+   if (((a & NF_NEG) && (b & (NF_NEG | NF_NAN))) ||
+       ((b & NF_NEG) && (a & (NF_NEG | NF_NAN))))
+      out |= NF_NEG;
+   const uint8_t not_pos = NF_NAN | NF_NEG_INF | NF_NEG | NF_ZERO;
+   if (((a & NF_ZERO) && (b & not_pos)) || ((b & NF_ZERO) && (a & not_pos)))
+      out |= NF_ZERO;
    return out;
 }
 
@@ -130,11 +194,103 @@ static uint8_t
 fmin_nf_state(uint8_t a, uint8_t b)
 {
    uint8_t out = (a & b) & NF_NAN;
-   out |= (a | b) & NF_NEG_INF;
+   out |= (a | b) & (NF_NEG_INF | NF_NEG | NF_ZERO);
    if (((a & NF_POS_INF) && (b & (NF_POS_INF | NF_NAN))) ||
        ((b & NF_POS_INF) && (a & (NF_POS_INF | NF_NAN))))
       out |= NF_POS_INF;
    return out;
+}
+
+static uint8_t
+fadd_nf_state(uint8_t a, uint8_t b)
+{
+   if (((a | b) & NF_NAN) ||
+       ((a & NF_POS_INF) && (b & NF_NEG_INF)) ||
+       ((a & NF_NEG_INF) && (b & NF_POS_INF)))
+      return NF_ALL;
+
+   uint8_t out = (a | b) & (NF_INF | NF_NEG);
+   if (((a | b) & NF_NEG) || ((a & b) & NF_ZERO))
+      out |= NF_ZERO;
+   return out;
+}
+
+static uint8_t
+fmul_nf_state(const nir_alu_instr *alu, unsigned src0, unsigned src1,
+              unsigned comp, const struct nf_state *state)
+{
+   const uint8_t a = alu_src_nf_state(alu, src0, comp, state);
+   const uint8_t b = alu_src_nf_state(alu, src1, comp, state);
+
+   if ((a | b) & NF_NAN)
+      return NF_ALL;
+
+   nir_scalar s0 = nir_scalar_resolved(alu->src[src0].src.ssa,
+                                       alu->src[src0].swizzle[comp]);
+   nir_scalar s1 = nir_scalar_resolved(alu->src[src1].src.ssa,
+                                       alu->src[src1].swizzle[comp]);
+   if (nir_scalar_equal(s0, s1))
+      return ((a & NF_INF) ? NF_POS_INF : 0) | NF_ZERO;
+
+   if (((a & NF_INF) && (b & NF_ZERO)) || ((b & NF_INF) && (a & NF_ZERO)))
+      return NF_ALL;
+
+   if (!((a | b) & NF_INF))
+      return (!(a & NF_NEG) && !(b & NF_NEG)) ? NF_ZERO : NF_FINITE;
+
+   if (!(a & NF_NEG) && !(b & NF_NEG))
+      return NF_POS_INF | NF_ZERO;
+
+   if (b == 0)
+      return a | NF_ZERO;
+   if (a == 0)
+      return b | NF_ZERO;
+
+   double c;
+   if (alu_src_const_float(alu, src1, comp, &c) && !isinf(c) && c < 0.0)
+      return fneg_nf_state(a) | NF_ZERO;
+   if (alu_src_const_float(alu, src0, comp, &c) && !isinf(c) && c < 0.0)
+      return fneg_nf_state(b) | NF_ZERO;
+
+   return NF_INF | NF_FINITE;
+}
+
+static uint8_t
+fdiv_nf_state(const nir_alu_instr *alu, unsigned comp,
+              const struct nf_state *state)
+{
+   const uint8_t a = alu_src_nf_state(alu, 0, comp, state);
+   const uint8_t b = alu_src_nf_state(alu, 1, comp, state);
+
+   if (((a | b) & NF_NAN) || (b & NF_ZERO) || ((a & NF_INF) && (b & NF_INF)))
+      return NF_ALL;
+
+   if (!(a & NF_INF))
+      return (!(a & NF_NEG) && !(b & NF_NEG)) ? NF_ZERO : NF_FINITE;
+
+   if (b == 0)
+      return a | NF_ZERO;
+
+   double c;
+   if (alu_src_const_float(alu, 1, comp, &c) && !isinf(c) && c < 0.0)
+      return fneg_nf_state(a) | NF_ZERO;
+
+   return NF_INF | NF_FINITE;
+}
+
+static bool
+fdot_same_sources(const nir_alu_instr *alu)
+{
+   const unsigned size = nir_op_infos[alu->op].input_sizes[0];
+   for (unsigned c = 0; c < size; c++) {
+      nir_scalar s0 = nir_scalar_resolved(alu->src[0].src.ssa,
+                                          alu->src[0].swizzle[c]);
+      nir_scalar s1 = nir_scalar_resolved(alu->src[1].src.ssa,
+                                          alu->src[1].swizzle[c]);
+      if (!nir_scalar_equal(s0, s1))
+         return false;
+   }
+   return size > 0;
 }
 
 static uint8_t
@@ -145,17 +301,27 @@ alu_nf_state(const nir_alu_instr *alu, unsigned comp,
       return src_nf_state(&alu->src[comp].src, alu->src[comp].swizzle[0], state);
 
    switch (alu->op) {
-   /* Always produces a finite float (on AGX, fsat(NaN) == 0.0 and
+   /* Always produces a non-negative finite float (on AGX, fsat(NaN) == 0.0 and
     * fsat(+-Inf) == 0.0 / 1.0). */
    case nir_op_fsat:
-   case nir_op_i2f32:
    case nir_op_u2f32:
-   case nir_op_i2f64:
    case nir_op_u2f64:
    case nir_op_b2f16:
    case nir_op_b2f32:
    case nir_op_b2f64:
-   /* Integer / boolean results. */
+      return NF_ZERO;
+
+   case nir_op_u2f16:
+      return alu->src[0].src.ssa->bit_size <= 8 ? NF_ZERO
+                                                : (NF_ZERO | NF_POS_INF);
+
+   case nir_op_i2f16:
+      return alu->src[0].src.ssa->bit_size <= 16 ? NF_FINITE
+                                                 : (NF_FINITE | NF_INF);
+
+   /* Finite signed conversions and integer / boolean results. */
+   case nir_op_i2f32:
+   case nir_op_i2f64:
    case nir_op_f2i8:
    case nir_op_f2i16:
    case nir_op_f2i32:
@@ -174,20 +340,64 @@ alu_nf_state(const nir_alu_instr *alu, unsigned comp,
    case nir_op_ige:
    case nir_op_ult:
    case nir_op_uge:
-      return 0;
+      return NF_FINITE;
 
-   /* Operations that can produce NaN or +-Inf from finite inputs. */
+   /* Soft-fault buffer bounds wrappers return src[0] when in bounds and 0
+    * (+0.0f) when out of bounds, preserving UBO finiteness without hiding
+    * possible NaNs from SSBO loads. */
+   case nir_op_bounds_agx:
+   case nir_op_bounds_lt_agx:
+      return alu_src_nf_state(alu, 0, comp, state) | NF_ZERO;
+
    case nir_op_fdiv:
-   case nir_op_frcp:
-   case nir_op_frsq:
-   case nir_op_fsqrt:
-   case nir_op_flog2:
+      return fdiv_nf_state(alu, comp, state);
+
+   case nir_op_frcp: {
+      const uint8_t s = alu_src_nf_state(alu, 0, comp, state);
+      if (s & (NF_NAN | NF_ZERO))
+         return NF_ALL;
+      return (s & NF_NEG) ? NF_FINITE : NF_ZERO;
+   }
+
+   case nir_op_frsq: {
+      const uint8_t s = alu_src_nf_state(alu, 0, comp, state);
+      if (s & (NF_NAN | NF_NEG | NF_NEG_INF | NF_ZERO))
+         return NF_ALL;
+      return NF_ZERO;
+   }
+
+   case nir_op_fsqrt: {
+      const uint8_t s = alu_src_nf_state(alu, 0, comp, state);
+      if (s & (NF_NAN | NF_NEG | NF_NEG_INF))
+         return NF_ALL;
+      return s & (NF_POS_INF | NF_ZERO);
+   }
+
+   case nir_op_flog2: {
+      const uint8_t s = alu_src_nf_state(alu, 0, comp, state);
+      if (s & (NF_NAN | NF_NEG | NF_NEG_INF | NF_ZERO))
+         return NF_ALL;
+      return (s & NF_POS_INF) | NF_FINITE;
+   }
+
    case nir_op_fexp2:
-   case nir_op_fpow:
-   case nir_op_fmod:
-   case nir_op_frem:
+      return (alu_src_nf_state(alu, 0, comp, state) & NF_NAN)
+                ? NF_ALL
+                : (NF_POS_INF | NF_ZERO);
+
+   case nir_op_fpow: {
+      const uint8_t a = alu_src_nf_state(alu, 0, comp, state);
+      const uint8_t b = alu_src_nf_state(alu, 1, comp, state);
+      return (a == 0 && !(b & NF_NONFINITE)) ? (NF_POS_INF | NF_ZERO) : NF_ALL;
+   }
+
    case nir_op_fsin:
    case nir_op_fcos:
+      return (alu_src_nf_state(alu, 0, comp, state) & NF_NONFINITE) ? NF_ALL
+                                                                    : NF_FINITE;
+
+   case nir_op_fmod:
+   case nir_op_frem:
       return NF_ALL;
 
    case nir_op_fmax:
@@ -201,18 +411,15 @@ alu_nf_state(const nir_alu_instr *alu, unsigned comp,
                            alu_src_nf_state(alu, 1, comp, state));
 
    case nir_op_fclamp_pos:
-      return fmax_nf_state(alu_src_nf_state(alu, 0, comp, state), 0);
+      return fmax_nf_state(alu_src_nf_state(alu, 0, comp, state), NF_ZERO);
 
    case nir_op_fabs: {
       const uint8_t s = alu_src_nf_state(alu, 0, comp, state);
-      return (s & NF_NAN) | ((s & (NF_POS_INF | NF_NEG_INF)) ? NF_POS_INF : 0);
+      return (s & (NF_NAN | NF_ZERO)) | ((s & NF_INF) ? NF_POS_INF : 0);
    }
 
-   case nir_op_fneg: {
-      const uint8_t s = alu_src_nf_state(alu, 0, comp, state);
-      return (s & NF_NAN) | ((s & NF_POS_INF) ? NF_NEG_INF : 0) |
-             ((s & NF_NEG_INF) ? NF_POS_INF : 0);
-   }
+   case nir_op_fneg:
+      return fneg_nf_state(alu_src_nf_state(alu, 0, comp, state));
 
    /* Selects propagate only from their value operands, not the condition. */
    case nir_op_bcsel:
@@ -221,28 +428,62 @@ alu_nf_state(const nir_alu_instr *alu, unsigned comp,
    case nir_op_fcsel_ge:
       return alu_srcs_nf_union(alu, comp, state, 1);
 
-   /* Component-wise passthrough / rounding preserves exact non-finite kinds. */
    case nir_op_mov:
+      return alu_src_nf_state(alu, 0, comp, state);
+
+   /* Rounding preserves exact non-finite kinds and sign, but can round small
+    * normal magnitudes down to zero. */
    case nir_op_ffloor:
    case nir_op_fceil:
    case nir_op_ftrunc:
    case nir_op_fround_even:
+      return alu_src_nf_state(alu, 0, comp, state) | NF_ZERO;
+
+   /* Widening conversions preserve exact value classes. Narrowing conversions
+    * can flush small normal magnitudes to subnormal/zero, and (except RTZ,
+    * which clamps finite overflow to +-MAX_FINITE) can overflow finite values
+    * to +-Inf (e.g. fp32 > 65504.0f -> fp16 +Inf). */
    case nir_op_f2f16:
    case nir_op_f2f16_rtne:
    case nir_op_f2f16_rtz:
    case nir_op_f2f32:
-   case nir_op_f2f64:
-      return alu_srcs_nf_union(alu, comp, state, 0);
+   case nir_op_f2f64: {
+      uint8_t s = alu_src_nf_state(alu, 0, comp, state);
+      if (alu->def.bit_size < alu->src[0].src.ssa->bit_size) {
+         s |= NF_ZERO;
+         if (alu->op != nir_op_f2f16_rtz) {
+            s |= NF_POS_INF;
+            if (s & NF_NEG)
+               s |= NF_NEG_INF;
+         }
+      }
+      return s;
+   }
 
-   /* Arithmetic stays finite on finite inputs (normal UV scale/bias math),
-    * but any +-Inf input can produce NaN (Inf - Inf, 0 * Inf, ffract(Inf)). */
    case nir_op_fadd:
+      return fadd_nf_state(alu_src_nf_state(alu, 0, comp, state),
+                           alu_src_nf_state(alu, 1, comp, state));
+
    case nir_op_fsub:
+      return fadd_nf_state(alu_src_nf_state(alu, 0, comp, state),
+                           fneg_nf_state(alu_src_nf_state(alu, 1, comp, state)));
+
    case nir_op_fmul:
+      return fmul_nf_state(alu, 0, 1, comp, state);
+
    case nir_op_ffma:
+      return fadd_nf_state(fmul_nf_state(alu, 0, 1, comp, state),
+                           alu_src_nf_state(alu, 2, comp, state));
+
    case nir_op_ffract:
+      return (alu_src_nf_state(alu, 0, comp, state) & NF_NONFINITE) ? NF_ALL
+                                                                    : NF_ZERO;
+
    case nir_op_fsign:
    case nir_op_flrp:
+      return (alu_srcs_nf_union(alu, comp, state, 0) & NF_NONFINITE) ? NF_ALL
+                                                                     : NF_FINITE;
+
    case nir_op_fdot2:
    case nir_op_fdot3:
    case nir_op_fdot4:
@@ -252,7 +493,9 @@ alu_nf_state(const nir_alu_instr *alu, unsigned comp,
    case nir_op_fdot2_replicated:
    case nir_op_fdot3_replicated:
    case nir_op_fdot4_replicated:
-      return alu_srcs_nf_union(alu, comp, state, 0) ? NF_ALL : 0;
+      if (alu_srcs_nf_union(alu, comp, state, 0) & NF_NONFINITE)
+         return NF_ALL;
+      return fdot_same_sources(alu) ? NF_ZERO : NF_FINITE;
 
    default:
       /* Bitcasts, unpacks, and other integer-to-bit ops may produce arbitrary
@@ -282,13 +525,18 @@ intrinsic_nf_state(const nir_intrinsic_instr *intr, unsigned comp,
    case nir_intrinsic_load_frag_coord_w:
    case nir_intrinsic_load_point_coord:
    case nir_intrinsic_load_sample_pos:
+   case nir_intrinsic_load_sample_pos_from_id:
    case nir_intrinsic_load_pixel_coord:
+   case nir_intrinsic_load_tess_coord:
+   case nir_intrinsic_load_tess_coord_xy:
    case nir_intrinsic_load_ubo:
    case nir_intrinsic_load_push_constant:
    case nir_intrinsic_load_preamble:
    case nir_intrinsic_load_constant:
    case nir_intrinsic_load_constant_agx:
    case nir_intrinsic_load_global_constant:
+   case nir_intrinsic_load_global_constant_offset:
+   case nir_intrinsic_load_global_constant_bounded:
    case nir_intrinsic_load_kernel_input:
    case nir_intrinsic_load_sysval_agx:
    case nir_intrinsic_load_root_agx:
@@ -298,7 +546,7 @@ intrinsic_nf_state(const nir_intrinsic_instr *intr, unsigned comp,
    case nir_intrinsic_load_vertex_id:
    case nir_intrinsic_load_instance_id:
    case nir_intrinsic_load_primitive_id:
-      return 0;
+      return NF_FINITE;
 
    /* Derivatives and reductions can turn +-Inf into NaN (Inf - Inf). */
    case nir_intrinsic_ddx:
@@ -310,7 +558,9 @@ intrinsic_nf_state(const nir_intrinsic_instr *intr, unsigned comp,
    case nir_intrinsic_reduce:
    case nir_intrinsic_inclusive_scan:
    case nir_intrinsic_exclusive_scan:
-      return src_nf_state(&intr->src[0], comp, state) ? NF_ALL : 0;
+      return (src_nf_state(&intr->src[0], comp, state) & NF_NONFINITE)
+                ? NF_ALL
+                : NF_FINITE;
 
    /* Pure lane moves preserve exact non-finite kinds from src[0]. */
    case nir_intrinsic_quad_broadcast:
@@ -355,7 +605,7 @@ instr_nf_state(const nir_instr *instr, unsigned comp,
    case nir_instr_type_undef:
       return NF_ALL;
    default:
-      return 0;
+      return NF_FINITE;
    }
 }
 

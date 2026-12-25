@@ -739,6 +739,69 @@ check_comp_src_copy_core(void)
           "zero size must fail closed as overlapping");
    EXPECT(hk_g17p_va_ranges_overlap(UINT64_MAX - 0x10, 0x100, 0x2000, 0x1000),
           "64-bit overflow must fail closed as overlapping");
+
+   /* Compressed-source -> uncompressed-destination compute copy applies across
+    * every admitted AGX3 family (Gen9/HAL200, M5/AGX3C, M6/AGX3D), while AGX2
+    * keeps its compute imageblock copy path and unadmitted parts fail closed. */
+   static const enum agx_chip agx3_chips[] = {
+      AGX_CHIP_G15G,
+      AGX_CHIP_G15S,
+      AGX_CHIP_G15C,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17G,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G17C,
+      AGX_CHIP_G17D,
+      AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(agx3_chips); ++i) {
+      EXPECT(hk_agx3_comp_src_copy_chip_supported(agx3_chips[i]),
+             "comp_src_copy must admit AGX3 chip index %u", i);
+   }
+   static const enum agx_chip rejected_chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G13X,
+      AGX_CHIP_G14G,
+      AGX_CHIP_G14X,
+      AGX_CHIP_G17A,
+      AGX_CHIP_UNKNOWN,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(rejected_chips); ++i) {
+      EXPECT(!hk_agx3_comp_src_copy_chip_supported(rejected_chips[i]),
+             "comp_src_copy must exclude non-AGX3/unadmitted chip index %u", i);
+   }
+}
+
+static void
+check_raw_resolve_unorm8x4_formats(void)
+{
+   static const VkFormat admitted[] = {
+      VK_FORMAT_R8G8B8A8_UNORM,
+      VK_FORMAT_B8G8R8A8_UNORM,
+      VK_FORMAT_A8B8G8R8_UNORM_PACK32,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(admitted); ++i) {
+      EXPECT(hk_raw_resolve_unorm8x4_format_supported(admitted[i]),
+             "raw_resolve_unorm8x4 must admit format index %u", i);
+   }
+
+   static const VkFormat rejected[] = {
+      VK_FORMAT_UNDEFINED,
+      VK_FORMAT_R8G8B8A8_SRGB,
+      VK_FORMAT_B8G8R8A8_SRGB,
+      VK_FORMAT_A8B8G8R8_SRGB_PACK32,
+      VK_FORMAT_R8G8B8A8_SNORM,
+      VK_FORMAT_R8G8B8A8_UINT,
+      VK_FORMAT_R8G8B8A8_SINT,
+      VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+      VK_FORMAT_R16G16B16A16_SFLOAT,
+      VK_FORMAT_R8G8_UNORM,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(rejected); ++i) {
+      EXPECT(!hk_raw_resolve_unorm8x4_format_supported(rejected[i]),
+             "raw_resolve_unorm8x4 must reject format index %u", i);
+   }
 }
 
 int
@@ -749,6 +812,7 @@ main(void)
    check_r11_422_element_plan();
    check_fp16_mip_blit_core();
    check_comp_src_copy_core();
+   check_raw_resolve_unorm8x4_formats();
    check_layered_layouts();
    check_mip_split();
    check_exact_2x2_rounding();

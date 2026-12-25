@@ -615,8 +615,9 @@ struct agx_device_key {
    /* Encoding used by the instruction packer, before any transcoding. */
    enum agx_isa_encoding encoding;
 
-   /* Does the target GPU need explicit cluster coherency for atomics?
-    * Only used on G13X.
+   /* Does the target GPU need explicit coherency between clusters or dies?
+    * Used for atomics on G13X and for fragment shader stores on multi-die
+    * AGX3C GPUs.
     */
    enum u_tristate needs_g13x_coherency;
 
@@ -924,6 +925,12 @@ struct agx_shader_key {
    const uint16_t *g17p_rodata_hint;
    uint16_t g17p_rodata_hint_base;
    uint16_t g17p_rodata_hint_size_16;
+
+   /* The coefficient registers of the split main program, when this compile of
+    * it reads only some of its varyings. The driver writes the bindings of a
+    * draw for all of the shader's programs, so each must use the same registers.
+    * NULL to assign them from the varyings read. */
+   const struct agx_varyings_fs *fs_varyings_hint;
 
    union {
       struct agx_fs_shader_key fs;

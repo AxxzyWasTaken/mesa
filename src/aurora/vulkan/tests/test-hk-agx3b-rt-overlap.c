@@ -643,13 +643,21 @@ test_multi_dispatch(enum agx_chip chip, uint64_t features)
    const unsigned per_trace =
       native_groups ? (1 + ARRAY_SIZE(kernels)) : (1 + 2 * ARRAY_SIZE(kernels));
 
+   const unsigned launch_words = AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE / 4;
+   const bool setup_needs_strong =
+      agx_chip_indirect_geometry_flush(chip) && native_groups;
+
    for (unsigned form = 0; form < 3; ++form) {
+      const uint32_t *setup_start = f.cs.current;
       if (form == 0)
          hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 640, 480, 1);
       else if (form == 1)
          hk_CmdTraceRaysIndirectKHR(cb, &sbt, &sbt, &sbt, &sbt, 0x123456000ull);
       else
          hk_CmdTraceRaysIndirect2KHR(cb, 0x234567000ull);
+      assert(setup_start[launch_words - 1] ==
+             (setup_needs_strong ? strong_word(chip) : weak_word));
+      assert(!f.cmd->state.cs.cdm_stream_has_images);
       if (native_groups)
          assert(!f.cs.pending_indirect.size);
       hk_flush_pending_indirect(f.cmd, &f.cs);
@@ -771,7 +779,9 @@ test_indirect_trace(enum agx_chip chip, uint64_t features, bool native_rq)
              AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE);
    }
 
-   /* The launch of a pipeline with a global stack has a fixed size. */
+   /* The launch of a pipeline with a global stack has a fixed size, so its
+    * setup launch only feeds global memory in the same stream and stays weak
+    * unless VA aliasing or FULLCDMBARRIER forces a strong tail. */
    struct agx_va stack_va = {.addr = 0x8000000};
    struct agx_bo stack = {.va = &stack_va, .size = 1 << 30};
    pipeline.global_stack_stride = 64;
@@ -780,9 +790,30 @@ test_indirect_trace(enum agx_chip chip, uint64_t features, bool native_rq)
    hk_CmdTraceRaysIndirect2KHR(cb, 0x345678000ull);
    assert(!vk_command_buffer_has_error(&f.cmd->vk));
    assert(f.cs.current == words + 2 * setup_words);
+   assert(words[setup_words - 1] == weak_word);
+   assert(words[2 * setup_words - 1] == weak_word);
+   assert(!f.cmd->state.cs.cdm_stream_has_images);
+   assert(!find_setup_args(&f, 0x345678000ull + HK_RT_CMD_WIDTH).out_geometry);
+
+   f.dev.may_alias_memory = true;
+   words = f.cs.current;
+   hk_CmdTraceRaysIndirect2KHR(cb, 0x456789000ull);
+   assert(!vk_command_buffer_has_error(&f.cmd->vk));
+   assert(f.cs.current == words + 2 * setup_words);
+   assert(words[setup_words - 1] ==
+          (hk_va_tagged_caches(chip) ? strong_word(chip) : weak_word));
+   assert(words[2 * setup_words - 1] == weak_word);
+   f.dev.may_alias_memory = false;
+
+   f.dev.perftest = HK_PERF_FULLCDMBARRIER;
+   words = f.cs.current;
+   hk_CmdTraceRaysIndirect2KHR(cb, 0x56789a000ull);
+   assert(!vk_command_buffer_has_error(&f.cmd->vk));
+   assert(f.cs.current == words + 2 * setup_words);
    assert(words[setup_words - 1] == strong_word(chip));
    assert(words[2 * setup_words - 1] == weak_word);
-   assert(!find_setup_args(&f, 0x345678000ull + HK_RT_CMD_WIDTH).out_geometry);
+   f.dev.perftest = 0;
+
    f.cs.rt_global_stack_bo = NULL;
 
    f.cmd->rt.pipeline = NULL;

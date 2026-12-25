@@ -24917,7 +24917,7 @@ agx_decompress_inplace(struct agx_batch *batch, struct pipe_surface *surf,
          layout->layer_stride_B, layout->compression_layer_stride_B / 8,
          align(level_width_px, tile.width_el), level_width_px, level_height_px,
          width_tl, height_tl, tile.width_el, tile.height_el,
-         ail_metadata_tile(layout).height_el, 0, pack_mode, samples_log2,
+         ail_metadata_tile(layout).height_el, 0, pack_mode, 0, samples_log2,
          layered ? 1 : 0);
       if (agx_resource_decompresses_in_place(rsrc) && batch->seq &&
           !batch->native_rejected && rsrc->base.b.last_level == 0 &&

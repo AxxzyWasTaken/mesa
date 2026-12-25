@@ -644,6 +644,70 @@ test_fs_pixel_copy_nir_analysis(void)
       ralloc_free(b.shader);
    }
 
+   /* 8. Narrowing after clamp on push-constant sampler index:
+    * - u2u8(umin(pc_u16, 10)) must be rejected because upper bits of pc_u16
+    *   can exceed 10 before narrowing (e.g. 0x0100 -> NIR 10, masked 0).
+    * - u2u8(umin(pc_u16 & 0xff, 10)) must be accepted because bits above the
+    *   narrowed width are already masked off and clamp <= 0xff. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = init_fs_copy_builder(
+         &opts, mode == 0 ? "refuse_narrow_after_clamp"
+                          : "accept_narrow_after_masked_clamp");
+      const struct glsl_type *tex_arr_type = glsl_array_type(
+         glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), 4, 0);
+      nir_variable *tex_arr =
+         nir_variable_create(b.shader, nir_var_uniform, tex_arr_type, "texs");
+      tex_arr->data.descriptor_set = 0;
+      tex_arr->data.binding = 1;
+
+      const struct glsl_type *samp_arr_type =
+         glsl_array_type(glsl_bare_sampler_type(), 16, 0);
+      nir_variable *samp_arr = nir_variable_create(
+         b.shader, nir_var_uniform, samp_arr_type, "samplers");
+      samp_arr->data.descriptor_set = 0;
+      samp_arr->data.binding = 0;
+
+      nir_def *fc = nir_trim_vector(&b, nir_load_frag_coord(&b), 2);
+      nir_def *uv = nir_fmul(&b, fc, nir_imm_vec2(&b, 1.0f / 64.0f, 1.0f / 64.0f));
+
+      nir_def *pc_u16 = nir_load_push_constant(&b, 1, 16, nir_imm_int(&b, 0),
+                                               .base = 16, .range = 2);
+      nir_def *clamped_in = mode == 0 ? pc_u16 : nir_iand_imm(&b, pc_u16, 0xff);
+      nir_def *clamped = nir_umin(&b, clamped_in, nir_imm_intN_t(&b, 10, 16));
+      nir_def *samp_idx = nir_u2u32(&b, nir_u2u8(&b, clamped));
+
+      nir_deref_instr *tex_deref =
+         nir_build_deref_array_imm(&b, nir_build_deref_var(&b, tex_arr), 0);
+      nir_deref_instr *samp_deref =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, samp_arr), samp_idx);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tex_deref->def);
+      tex->src[1] =
+         nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &samp_deref->def);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+
+      emit_color_out(&b, &tex->def, 0xf, nir_type_float32, FRAG_RESULT_DATA0);
+
+      struct hk_fs_copy_1to1 c = hk_fs_analyze_pixel_copy(b.shader);
+      if (mode == 0) {
+         CHECK(c.kind == HK_FS_COPY_NONE);
+      } else {
+         CHECK(c.kind == HK_FS_COPY_AFFINE_UV);
+         CHECK(c.samp_idx_is_push && c.samp_idx_bits == 16 &&
+               c.samp_idx_push_off == 16 && c.samp_idx_mask == 0xffu &&
+               c.samp_idx_clamp == 10u);
+      }
+      ralloc_free(b.shader);
+   }
+
    /* Refusal A: swizzled channels (tex.bgra) */
    {
       nir_builder b = init_fs_copy_builder(&opts, "refuse_swizzle");

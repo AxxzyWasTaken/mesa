@@ -949,6 +949,97 @@ write_sampled_image_view_desc_general(
    return desc_size;
 }
 
+static inline uint8_t
+hk_sampler_border_flags(const struct hk_sampler *sampler,
+                        VkDescriptorType descriptor_type,
+                        const struct hk_image_view *view)
+{
+   if (likely(!sampler || !sampler->has_border))
+      return 0;
+   if (!sampler->deferred_rgba4_border)
+      return HK_BORDER_SAMPLER_CUSTOM;
+   if (descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+      return (view && view->is_rgba4) ? HK_BORDER_SAMPLER_CUSTOM : 0;
+   return HK_BORDER_SAMPLER_DEFERRED_RGBA4;
+}
+
+static inline void
+hk_descriptor_set_mark_border(struct hk_descriptor_set *set, uint8_t flags)
+{
+   if (!flags)
+      return;
+   const uint8_t prev =
+      __atomic_fetch_or(&set->border_sampler_flags, flags, __ATOMIC_ACQ_REL);
+   if ((prev & flags) != flags && set->base.device != NULL) {
+      struct hk_device *dev =
+         container_of(set->base.device, struct hk_device, vk);
+      __atomic_fetch_add(&hk_device_physical(dev)->border_desc_update_gen, 1u,
+                         __ATOMIC_ACQ_REL);
+   }
+}
+
+static void
+hk_descriptor_set_note_border_samplers(
+   struct hk_descriptor_set *set,
+   const struct hk_descriptor_set_binding_layout *binding_layout,
+   const void *data, size_t data_stride, uint32_t first_elem, uint32_t count,
+   VkDescriptorType descriptor_type)
+{
+   if (descriptor_type != VK_DESCRIPTOR_TYPE_SAMPLER &&
+       descriptor_type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+      return;
+   if (__atomic_load_n(&set->border_sampler_flags, __ATOMIC_RELAXED) ==
+       HK_BORDER_SAMPLER_ALL)
+      return;
+
+   uint8_t flags = 0;
+   if (binding_layout->immutable_samplers) {
+      for (uint32_t i = 0; i < count; ++i) {
+         if (i > UINT32_MAX - first_elem)
+            break;
+         const uint32_t elem = first_elem + i;
+         if (elem >= binding_layout->array_size)
+            break;
+         const struct hk_sampler *sampler =
+            binding_layout->immutable_samplers[elem];
+         const struct hk_image_view *view = NULL;
+         if (descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+             data != NULL) {
+            const VkDescriptorImageInfo *info =
+               (const void *)((const uint8_t *)data + i * data_stride);
+            if (info->imageView != VK_NULL_HANDLE)
+               view = hk_image_view_from_handle(info->imageView);
+         }
+         flags |= hk_sampler_border_flags(sampler, descriptor_type, view);
+         if (flags == HK_BORDER_SAMPLER_ALL)
+            break;
+      }
+      if (unlikely(flags))
+         hk_descriptor_set_mark_border(set, flags);
+      return;
+   }
+
+   if (!data)
+      return;
+
+   for (uint32_t i = 0; i < count; ++i) {
+      const VkDescriptorImageInfo *info =
+         (const void *)((const uint8_t *)data + i * data_stride);
+      if (info->sampler == VK_NULL_HANDLE)
+         continue;
+      VK_FROM_HANDLE(hk_sampler, sampler, info->sampler);
+      const struct hk_image_view *view = NULL;
+      if (descriptor_type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+          info->imageView != VK_NULL_HANDLE)
+         view = hk_image_view_from_handle(info->imageView);
+      flags |= hk_sampler_border_flags(sampler, descriptor_type, view);
+      if (flags == HK_BORDER_SAMPLER_ALL)
+         break;
+   }
+   if (unlikely(flags))
+      hk_descriptor_set_mark_border(set, flags);
+}
+
 static inline void
 hk_descriptor_set_mark_minmax(struct hk_descriptor_set *set)
 {
@@ -1027,6 +1118,8 @@ write_sampled_image_view_desc_array(struct hk_descriptor_set *set,
    const struct hk_descriptor_set_binding_layout *binding_layout =
       &layout->binding[binding];
    hk_descriptor_set_note_minmax_samplers(set, binding_layout, data, data_stride,
+                                          first_elem, count, descriptor_type);
+   hk_descriptor_set_note_border_samplers(set, binding_layout, data, data_stride,
                                           first_elem, count, descriptor_type);
    const unsigned generation = layout->descriptor_generation;
    const struct hk_sampled_image_descriptor_layout native =
@@ -1835,10 +1928,11 @@ hk_desc_flush_finish(struct hk_desc_flush_batch *batch)
 }
 
 static ATTRIBUTE_NOINLINE void
-hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
+hk_copy_descriptor_sets(struct hk_device *dev, uint32_t descriptorCopyCount,
                         const VkCopyDescriptorSet *pDescriptorCopies,
                         struct hk_descriptor_set **last_set,
-                        struct hk_desc_flush_batch *flush_batch)
+                        struct hk_desc_flush_batch *flush_batch,
+                        bool *active_uab_samp, bool *active_uab_res)
 {
    if (descriptorCopyCount == 0 || !pDescriptorCopies)
       return;
@@ -1856,8 +1950,8 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
       const struct hk_descriptor_set_binding_layout *dst_binding_layout =
          &dst->layout->binding[copy->dstBinding];
 
-      bool uab_samp = false, uab_res = false;
       if (hk_descriptor_set_is_uab(dst)) {
+         bool uab_samp = false, uab_res = false;
          hk_uab_desc_type_gens(dst_binding_layout->type, &uab_samp, &uab_res);
          hk_uab_desc_type_gens(src_binding_layout->type, &uab_samp, &uab_res);
          if ((uint64_t)copy->dstArrayElement + copy->descriptorCount >
@@ -1865,9 +1959,13 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
             uab_samp = true;
             uab_res = true;
          }
-         if (uab_samp || uab_res)
-            hk_uab_write_begin((struct hk_device *)dst->base.device, uab_samp,
-                               uab_res);
+         const bool begin_samp = uab_samp && !*active_uab_samp;
+         const bool begin_res = uab_res && !*active_uab_res;
+         if (begin_samp || begin_res) {
+            hk_uab_write_begin(dev, begin_samp, begin_res);
+            *active_uab_samp |= begin_samp;
+            *active_uab_res |= begin_res;
+         }
       }
 
       bool updated = false;
@@ -1971,10 +2069,6 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
          }
       }
 
-      if (uab_samp || uab_res)
-         hk_uab_write_end((struct hk_device *)dst->base.device, uab_samp,
-                          uab_res);
-
       if (updated) {
          /* Only update or invalidate storage backings when the copy actually
           * wrote descriptors so refused out-of-range copies never clobber live
@@ -2024,6 +2118,10 @@ hk_copy_descriptor_sets(uint32_t descriptorCopyCount,
                                       __ATOMIC_ACQUIRE))) {
             hk_descriptor_set_mark_minmax(dst);
          }
+         const uint8_t src_border =
+            __atomic_load_n(&src->border_sampler_flags, __ATOMIC_ACQUIRE);
+         if (unlikely(src_border))
+            hk_descriptor_set_mark_border(dst, src_border);
          if ((dst_binding_layout->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS) &&
              hk_descriptor_type_is_image(dst_binding_layout->type)) {
             const bool copy_bad =
@@ -2068,6 +2166,8 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
                         uint32_t descriptorCopyCount,
                         const VkCopyDescriptorSet *pDescriptorCopies)
 {
+   VK_FROM_HANDLE(hk_device, dev, device);
+
    if (!pDescriptorWrites)
       descriptorWriteCount = 0;
    if (!pDescriptorCopies)
@@ -2075,6 +2175,7 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
 
    struct hk_descriptor_set *last_set = NULL;
    struct hk_desc_flush_batch flush_batch = {0};
+   bool active_uab_samp = false, active_uab_res = false;
 
    for (uint32_t w = 0; w < descriptorWriteCount; w++) {
       const VkWriteDescriptorSet *write = &pDescriptorWrites[w];
@@ -2093,8 +2194,8 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          hk_invalidate_storage_backings(set);
       }
 
-      bool uab_samp = false, uab_res = false;
       if (hk_descriptor_set_is_uab(set)) {
+         bool uab_samp = false, uab_res = false;
          const struct hk_descriptor_set_binding_layout *b =
             &set->layout->binding[write->dstBinding];
          hk_uab_desc_type_gens(write->descriptorType, &uab_samp, &uab_res);
@@ -2104,9 +2205,13 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
             uab_samp = true;
             uab_res = true;
          }
-         if (uab_samp || uab_res)
-            hk_uab_write_begin((struct hk_device *)set->base.device, uab_samp,
-                               uab_res);
+         const bool begin_samp = uab_samp && !active_uab_samp;
+         const bool begin_res = uab_res && !active_uab_res;
+         if (begin_samp || begin_res) {
+            hk_uab_write_begin(dev, begin_samp, begin_res);
+            active_uab_samp |= begin_samp;
+            active_uab_res |= begin_res;
+         }
       }
 
       bool did_write = true;
@@ -2222,20 +2327,20 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          break;
       }
 
-      if (uab_samp || uab_res)
-         hk_uab_write_end((struct hk_device *)set->base.device, uab_samp,
-                          uab_res);
-
       if (did_write)
          hk_desc_update_seq_mark(&last_set, set);
    }
 
    if (unlikely(descriptorCopyCount)) {
       struct hk_descriptor_set *copy_last_set = last_set;
-      hk_copy_descriptor_sets(descriptorCopyCount, pDescriptorCopies,
-                              &copy_last_set, &flush_batch);
+      hk_copy_descriptor_sets(dev, descriptorCopyCount, pDescriptorCopies,
+                              &copy_last_set, &flush_batch, &active_uab_samp,
+                              &active_uab_res);
       last_set = copy_last_set;
    }
+
+   if (active_uab_samp || active_uab_res)
+      hk_uab_write_end(dev, active_uab_samp, active_uab_res);
 
    hk_desc_flush_finish(&flush_batch);
 
@@ -2270,12 +2375,15 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       push_set->gfx_img_view_unsafe = false;
       push_set->has_alias_fd = false;
       push_set->has_minmax_sampler = false;
+      push_set->border_sampler_flags = 0;
       memcpy(push_set->layout_hash, layout->vk.blake3,
              sizeof(push_set->layout_hash));
       push_set->data_dirty = true;
    }
    if (unlikely(layout->has_minmax_immutable_sampler))
       push_set->has_minmax_sampler = true;
+   if (unlikely(layout->immutable_border_sampler_flags))
+      push_set->border_sampler_flags |= layout->immutable_border_sampler_flags;
    if (push_set->layout_flags != layout->vk.flags) {
       push_set->layout_flags = layout->vk.flags;
       push_set->data_dirty = true;
@@ -2310,6 +2418,7 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
       .gfx_img_view_unsafe = push_set->gfx_img_view_unsafe,
       .has_alias_fd = push_set->has_alias_fd,
       .has_minmax_sampler = push_set->has_minmax_sampler,
+      .border_sampler_flags = push_set->border_sampler_flags,
    };
    if (push_set->gfx_att_img_count <= ARRAY_SIZE(push_set->gfx_att_imgs)) {
       memcpy(set->gfx_att_imgs, push_set->gfx_att_imgs,
@@ -2482,6 +2591,7 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
    push_set->gfx_img_view_unsafe |= set.gfx_img_view_unsafe;
    push_set->has_alias_fd |= set.has_alias_fd;
    push_set->has_minmax_sampler |= set.has_minmax_sampler;
+   push_set->border_sampler_flags |= set.border_sampler_flags;
    hk_descriptor_set_merge_vs_img_alias(&push_set->vs_img_alias_state,
                                         &push_set->vs_img_unsafe,
                                         set.vs_img_alias_state);
@@ -2971,6 +3081,8 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
 
    if (unlikely(layout->has_minmax_immutable_sampler))
       hk_descriptor_set_mark_minmax(set);
+   if (unlikely(layout->immutable_border_sampler_flags))
+      hk_descriptor_set_mark_border(set, layout->immutable_border_sampler_flags);
 
    if (layout->has_immutable_samplers) {
       for (uint32_t b = 0; b < layout->binding_count; b++) {
@@ -3187,6 +3299,7 @@ hk_descriptor_set_write_template(
       return false;
 
    const bool set_is_uab = !is_push && hk_descriptor_set_is_uab(set);
+   bool active_uab_samp = false, active_uab_res = false;
    bool updated = false;
    for (uint32_t i = 0; i < template->entry_count; i++) {
       const struct vk_descriptor_template_entry *entry = &template->entries[i];
@@ -3203,8 +3316,8 @@ hk_descriptor_set_write_template(
          hk_invalidate_storage_backings(set);
       }
 
-      bool uab_samp = false, uab_res = false;
       if (set_is_uab) {
+         bool uab_samp = false, uab_res = false;
          const struct hk_descriptor_set_binding_layout *b =
             &set->layout->binding[entry->binding];
          hk_uab_desc_type_gens(entry->type, &uab_samp, &uab_res);
@@ -3214,9 +3327,14 @@ hk_descriptor_set_write_template(
             uab_samp = true;
             uab_res = true;
          }
-         if (uab_samp || uab_res)
-            hk_uab_write_begin((struct hk_device *)set->base.device, uab_samp,
-                               uab_res);
+         const bool begin_samp = uab_samp && !active_uab_samp;
+         const bool begin_res = uab_res && !active_uab_res;
+         if (begin_samp || begin_res) {
+            hk_uab_write_begin((struct hk_device *)set->base.device, begin_samp,
+                               begin_res);
+            active_uab_samp |= begin_samp;
+            active_uab_res |= begin_res;
+         }
       }
 
       bool did_entry = true;
@@ -3304,13 +3422,13 @@ hk_descriptor_set_write_template(
          break;
       }
 
-      if (uab_samp || uab_res)
-         hk_uab_write_end((struct hk_device *)set->base.device, uab_samp,
-                          uab_res);
-
       if (did_entry)
          updated = true;
    }
+
+   if (active_uab_samp || active_uab_res)
+      hk_uab_write_end((struct hk_device *)set->base.device, active_uab_samp,
+                       active_uab_res);
 
    return updated;
 }
@@ -3382,6 +3500,7 @@ hk_push_descriptor_set_update_template(
    push_set->gfx_img_view_unsafe |= tmp_set.gfx_img_view_unsafe;
    push_set->has_alias_fd |= tmp_set.has_alias_fd;
    push_set->has_minmax_sampler |= tmp_set.has_minmax_sampler;
+   push_set->border_sampler_flags |= tmp_set.border_sampler_flags;
    hk_descriptor_set_merge_vs_img_alias(&push_set->vs_img_alias_state,
                                         &push_set->vs_img_unsafe,
                                         tmp_set.vs_img_alias_state);
@@ -3437,7 +3556,7 @@ void
 hk_get_descriptor(struct hk_device *dev,
                   const VkDescriptorGetInfoEXT *pDescriptorInfo,
                   size_t dataSize, void *pDescriptor,
-                  bool track_desc_buffer_minmax)
+                  bool track_desc_buffer_samplers)
 {
    if (!dev || !pDescriptorInfo || !pDescriptor || dataSize == 0)
       return;
@@ -3528,7 +3647,7 @@ hk_get_descriptor(struct hk_device *dev,
          info = pDescriptorInfo->data.pInputAttachmentImage;
       }
 
-      if (track_desc_buffer_minmax &&
+      if (track_desc_buffer_samplers &&
           (type == VK_DESCRIPTOR_TYPE_SAMPLER ||
            type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) &&
           info && info->sampler != VK_NULL_HANDLE) {
@@ -3538,6 +3657,22 @@ hk_get_descriptor(struct hk_device *dev,
             if (!__atomic_exchange_n(&pdev->minmax_desc_buffer_used, 1u,
                                      __ATOMIC_ACQ_REL)) {
                __atomic_fetch_add(&pdev->minmax_desc_update_gen, 1u,
+                                  __ATOMIC_ACQ_REL);
+            }
+         }
+         const struct hk_image_view *view =
+            (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+             info->imageView != VK_NULL_HANDLE)
+               ? hk_image_view_from_handle(info->imageView)
+               : NULL;
+         const uint8_t border_flags =
+            hk_sampler_border_flags(sampler, type, view);
+         if (unlikely(border_flags)) {
+            struct hk_physical_device *pdev = hk_device_physical(dev);
+            const uint32_t prev = __atomic_fetch_or(
+               &pdev->border_desc_buffer_used, border_flags, __ATOMIC_ACQ_REL);
+            if ((prev & border_flags) != border_flags) {
+               __atomic_fetch_add(&pdev->border_desc_update_gen, 1u,
                                   __ATOMIC_ACQ_REL);
             }
          }

@@ -126,7 +126,8 @@ match_push_sampler_index(nir_scalar s, struct push_samp_idx *out,
       const unsigned dst_bits = s.def->bit_size;
       if (dst_bits < src.def->bit_size) {
          const uint32_t trunc_mask = (1u << dst_bits) - 1u;
-         if (out->clamp != UINT32_MAX && out->clamp > trunc_mask)
+         if (out->clamp != UINT32_MAX &&
+             (out->clamp > trunc_mask || (out->mask & ~trunc_mask) != 0))
             return false;
          out->mask &= trunc_mask;
       }
@@ -147,7 +148,8 @@ match_push_sampler_index(nir_scalar s, struct push_samp_idx *out,
             return false;
       } else if (dst_bits < src_bits) {
          const uint32_t trunc_mask = (1u << dst_bits) - 1u;
-         if (out->clamp != UINT32_MAX && out->clamp > trunc_mask)
+         if (out->clamp != UINT32_MAX &&
+             (out->clamp > trunc_mask || (out->mask & ~trunc_mask) != 0))
             return false;
          out->mask &= trunc_mask;
       }
