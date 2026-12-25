@@ -25,6 +25,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_factor_const_mul.c',
   'agx_nir_opt_hoist_fanin_alu.c',
   'agx_nir_opt_hoist_if_loads.c',
+  'agx_nir_opt_readonly_array_copies.c',
   'agx_nir_opt_nonneg_idiv.c',
   'agx_nir_opt_half_bitfield_extract.c',
   'agx_nir_opt_flatten_loads.c',
@@ -1708,6 +1709,21 @@ if with_tests
       gnu_symbol_visibility : 'hidden',
       include_directories : [inc_include, inc_src],
       dependencies : [idep_gtest, idep_nir, idep_vtn, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+    protocol : 'gtest',
+  )
+
+  test(
+    'agx_opt_readonly_array_copies',
+    executable(
+      'agx_opt_readonly_array_copies_test',
+      files('test/test-opt-readonly-array-copies.cpp', '../lib/agx_chip.c'),
+      cpp_args : agx_test_cpp_args,
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_gtest, idep_nir, idep_mesautil],
       link_with : [libasahi_compiler],
     ),
     suite : ['asahi'],
