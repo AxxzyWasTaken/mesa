@@ -118,6 +118,7 @@ bool agx_nir_opt_tail_merge_if_ex(struct nir_shader *shader,
                                   bool normalize_switches);
 bool agx_nir_opt_normalize_switch_cf(struct nir_shader *shader);
 bool agx_nir_opt_tail_merge_loop_pair(struct nir_shader *shader);
+bool agx_nir_opt_factor_switch(struct nir_shader *shader);
 bool agx_nir_opt_hoist_if_common_alu(struct nir_shader *shader);
 bool agx_nir_opt_hoist_if_loads(struct nir_shader *shader);
 bool agx_nir_opt_sink_phi_bcsel(struct nir_shader *shader);

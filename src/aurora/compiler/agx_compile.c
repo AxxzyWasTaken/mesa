@@ -36160,6 +36160,19 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (!nir->info.internal && !key->is_helper) {
+      /* Factor leading structured control-flow diamonds across multi-arm
+       * divergent switch trees before pairwise if-hoisting. */
+      bool factored_switch = false;
+      NIR_PASS(factored_switch, nir, agx_nir_opt_factor_switch);
+      if (factored_switch) {
+         NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
+         NIR_PASS(_, nir, nir_lower_all_phis_to_scalar);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+
       bool hoisted_if_alu = false;
       NIR_PASS(hoisted_if_alu, nir, agx_nir_opt_hoist_if_common_alu);
       /* Addresses are lowered by now, so that whole chains match. */
