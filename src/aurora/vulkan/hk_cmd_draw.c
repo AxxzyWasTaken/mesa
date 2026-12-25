@@ -7516,6 +7516,11 @@ hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
                          prev_cs ? (prev_cs->stats.cmds - dc.draws_before) : 0);
    perf_debug(cmd, "Materializing deferred colour attachments in fresh stream");
 
+   /* A timestamp written since the continuation can add waits to prev_cs that
+    * the restored sync state lacks. The handles and the alias count miss a
+    * second end stamp that became a pending copy of the first. An
+    * unsynchronized transfer that this draw is the first to read adds a wait
+    * too (hk_sync_order_xfer()), but the second pass's own stream gets it. */
    const bool can_restore_prev =
       !had_next_draws && prev_cs &&
       prev_cs->current == dc.saved_resume_current &&
@@ -7523,6 +7528,7 @@ hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
       prev_cs->timestamp.start.handle == dc.saved_ts_start &&
       prev_cs->timestamp.end.handle == dc.saved_ts_end &&
       prev_cs->timestamp.vtx_end.handle == dc.saved_ts_vtx_end &&
+      cmd->sync.timestamp_writes == dc.saved_timestamp_writes &&
       hk_cs_end_alias_count(prev_cs) == dc.saved_end_alias_count &&
       !cmd->current_cs.pre_gfx && !cmd->current_cs.post_gfx &&
       !cmd->uses_heap && !cmd->sync.in_pass_marker_cs;
@@ -8928,6 +8934,7 @@ retry_eval:
       dc->saved_ts_end = cs->timestamp.end.handle;
       dc->saved_ts_vtx_end = cs->timestamp.vtx_end.handle;
       dc->saved_end_alias_count = hk_cs_end_alias_count(cs);
+      dc->saved_timestamp_writes = cmd->sync.timestamp_writes;
       dc->saved_sync = cs->sync;
       dc->saved_last_non_exact_gfx_vdm = cmd->sync.last_non_exact_gfx_vdm;
       dc->saved_oq_begin_render_seq =
