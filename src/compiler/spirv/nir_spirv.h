@@ -80,8 +80,16 @@ struct spirv_to_nir_options {
    bool (*nir_pre_inline)(struct nir_shader *nir);
 
    /* Optional transform of the entrypoint before Invariant decorations make
-    * the math of their outputs exact. It has to turn equal expressions into
-    * equal expressions, whatever else is in the shader.
+    * the math of their outputs exact, so it is responsible for invariance:
+    *
+    *  - Position: shaders with equal expressions for it must still have equal
+    *    expressions afterwards, whatever else they compute.
+    *
+    *  - Other Invariant outputs: shaders with equal expressions for them must
+    *    still have equal expressions afterwards (either unchanged or
+    *    transformed solely from the expression itself), except for what they
+    *    have in common with Position. If they share expressions with Position,
+    *    they are only invariant among shaders that agree on Position.
     */
    bool (*nir_pre_invariant)(struct nir_shader *nir);
 

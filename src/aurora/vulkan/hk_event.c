@@ -42,6 +42,10 @@ struct hk_event_cmd {
     * can still have been made to wait for a render by an earlier command
     * buffer. */
    bool render, earlier;
+   /* A store sets the event behind some work, which compute commands may have
+    * done, and the number of its stream (hk_sync_stream::seq). */
+   bool compute;
+   uint32_t seq;
    /* A render writes the status when it retires, after its maintenance. */
    bool retired;
 };
@@ -50,8 +54,9 @@ struct hk_event_cmd {
 struct hk_event_op {
    struct hk_queue *queue;
    /* The points of the queue timeline that complete the submission, and the
-    * renders ahead of a set, 0 if there are none. */
-   uint64_t point, render;
+    * work ahead of a set whose writes the CPU may not see before that, 0 if
+    * there is none. */
+   uint64_t point, ahead;
    uint32_t value;
    bool retired;
    /* vkResetEvent may have come after the operation before this one ran. */
@@ -293,6 +298,12 @@ hk_event_read(const struct hk_event *event, uint32_t *resets)
  * kernel signals a submission only after the maintenance of all its renders.
  * Waits on the GPU go by the status alone.
  *
+ * That flush does not reach what an earlier compute command wrote either, only
+ * the writes of the command it is in (#3724). A compute command that ends with
+ * such a flush leaves nothing behind. vkEndCommandBuffer sees to that in the
+ * command buffer that sets the event. For a command that ends without it, the
+ * host waits as for a render.
+ *
  * A set of an event that is set has no effect. So of the sets back to the
  * latest reset that ran the first counts, and the others say that it ran: a
  * queue runs them in order, a store after the timestamps of earlier renders
@@ -313,7 +324,7 @@ hk_event_set_is_final(const struct hk_event *event,
          if (!cut && hk_event_reached(op->queue, op->point))
             return true;
          if (op->queue == set->queue)
-            final = op->retired || hk_event_reached(op->queue, op->render);
+            final = op->retired || hk_event_reached(op->queue, op->ahead);
       } else if (!op->value) {
          if (op->over || (event->unknown && op->queue == set->queue))
             return final;
@@ -595,6 +606,11 @@ hk_event_note_submit(struct hk_device *dev, struct hk_queue *queue,
    bool chained = !queue->sync.exact_prior ||
                   queue->sync.tail[compute][HK_SYNC_VDM];
 
+   /* The latest with a compute command that keeps its writes from the CPU. All
+    * of them count, whatever their stage: barriers can have taken any into the
+    * first scope of a set. */
+   uint64_t unpublished = queue->drm.unpublished_cdm_point;
+
    for (unsigned i = 0; i < count; ++i) {
       const struct hk_cmd_buffer *cmd =
          container_of(cmds[i], struct hk_cmd_buffer, vk);
@@ -607,9 +623,15 @@ hk_event_note_submit(struct hk_device *dev, struct hk_queue *queue,
             .retired = ec->retired,
          };
          if (ec->value) {
-            op.render = ec->render                ? point
-                        : ec->earlier || chained ? earlier
-                                                 : waited;
+            op.ahead = ec->render                ? point
+                       : ec->earlier || chained ? earlier
+                                                : waited;
+         }
+         if (ec->compute) {
+            /* The flush ahead of the store covers its own stream. */
+            const bool own = cmd->state.unpublished_cdm &&
+                             cmd->state.unpublished_cdm_seq < ec->seq;
+            op.ahead = MAX2(op.ahead, own ? point : unpublished);
          }
 
          /* A set of this command buffer that completed writes what it is about
@@ -625,6 +647,8 @@ hk_event_note_submit(struct hk_device *dev, struct hk_queue *queue,
       chained |= req->cut || req->prior;
       if (earlier != point && hk_cmd_has_render(cmd))
          earlier = point;
+      if (cmd->state.unpublished_cdm)
+         unpublished = point;
    }
 }
 
@@ -723,7 +747,9 @@ hk_ResetEvent(VkDevice device, VkEvent _event)
  * completes, so the host availability deferred to the end of the submission
  * (hk_sync_defer_host_flush()) is made here instead: the stream also follows
  * those dependencies' first scopes and flushes with memory scope before the
- * write.
+ * write. That covers what the stream itself wrote. The other compute streams of
+ * the command buffer end with the same flush (host_event), and for those of
+ * earlier command buffers see hk_event_set_is_final().
  */
 static void
 hk_event_note_stream(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
@@ -765,6 +791,7 @@ hk_event_note_set(struct hk_cmd_buffer *cmd, struct hk_event *event,
    struct hk_event_cmd set = {
       .event = event,
       .earlier = kinds & ~HK_SYNC_COMPUTE,
+      .compute = kinds != 0,
    };
    u_foreach_bit(k, hk_sync_full_kinds(kinds)) {
       const struct hk_sync_dep *req = &cmd->sync.req[k][HK_SYNC_VDM];
@@ -779,7 +806,7 @@ hk_event_note_set(struct hk_cmd_buffer *cmd, struct hk_event *event,
 }
 
 /* Note that the kernel sets the event instead, when a render or a compute
- * command retires. */
+ * command retires. The compute commands ahead of it have retired by then. */
 static void
 hk_event_note_stamp(struct hk_cmd_buffer *cmd, struct hk_event *event,
                     uint16_t kinds, bool render)
@@ -791,6 +818,7 @@ hk_event_note_stamp(struct hk_cmd_buffer *cmd, struct hk_event *event,
    struct hk_event_cmd *set =
       util_dynarray_top_ptr(&cmd->event_cmds, struct hk_event_cmd);
    set->value = HK_EVENT_STAMP;
+   set->compute = false;
    set->retired = render;
 }
 
@@ -868,6 +896,7 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
    if (src_kinds)
       hk_sync_flush_stamp_copies(cmd);
    const uint16_t host_kinds = hk_sync_take_host_flush(cmd);
+   cmd->state.host_dep |= host_kinds != 0;
    uint16_t scope = hk_sync_stamp_scope(src_kinds) | host_kinds;
    /* A stamped event may have been set by a retirement timestamp on an
     * earlier stream; include HK_SYNC_STAMP even for an empty source scope so
@@ -890,10 +919,14 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
    if (cs && !vk_command_buffer_has_error(&cmd->vk)) {
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
       uint32_t value = 0;
-      if (set)
+      if (set) {
          value = hk_event_note_set(cmd, event, src_kinds | host_kinds);
-      else
+         cmd->state.host_event |= cmd->state.host_dep &&
+                                  (src_kinds | host_kinds) &&
+                                  hk_event_tracked(cmd);
+      } else {
          hk_event_note_reset(cmd, event);
+      }
       if (host_kinds) {
          hk_ensure_cs_has_space(cmd, cs, AGX3_CDM_BARRIER_SIZE);
          hk_cdm_visibility_flush(dev, cs, true);
@@ -928,6 +961,10 @@ hk_event_write(struct hk_cmd_buffer *cmd, struct hk_event *event,
          dst = cmd->current_cs.cs ? cmd->current_cs.cs : cs;
          hk_event_note_stream(cmd, dst, src_kinds, event);
       }
+      if (set && hk_event_tracked(cmd)) {
+         util_dynarray_top_ptr(&cmd->event_cmds, struct hk_event_cmd)->seq =
+            dst->sync.seq;
+      }
       if (!set && hk_event_tracked(cmd)) {
          hk_event_count_reset(cmd, event, dst);
          if (cmd->current_cs.cs && cmd->current_cs.cs != dst)
@@ -944,6 +981,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
                 const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
 
@@ -1000,6 +1038,7 @@ hk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
 
    /* A host access in this dependency is made available before the status
     * the host polls is written (hk_event_write()). */
+   cmd->state.host_dep |= hk_sync_host_flush_kinds(pDependencyInfo) != 0;
    if (hk_cdm_host_flush_needed(dev))
       hk_sync_defer_host_flush(cmd, pDependencyInfo);
 
@@ -1030,6 +1069,7 @@ hk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
                   VkPipelineStageFlags2 stageMask)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    hk_flush_deferred_clears(cmd);
@@ -1078,6 +1118,7 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
                   const VkDependencyInfo *pDependencyInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   cmd->state.reorder_fence_epoch++;
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
    hk_sync_fold_att_barrier(cmd);
@@ -1185,6 +1226,14 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       if (cmd->current_cs.cs) {
          cmd->current_cs.cs->app_dispatch_end = NULL;
          cmd->current_cs.cs->overlap_precomp_end = NULL;
+         if (cmd->current_cs.cs->stats.cmds > 0 &&
+             agx_chip_indirect_geometry_flush(dev->dev.chip) &&
+             agx_dev_native_indirect_groups(&dev->dev) &&
+             cmd->current_cs.cs->current !=
+                cmd->current_cs.cs->memory_flush_end &&
+             hk_dependency_covers_indirect_read(&pDependencyInfos[i])) {
+            cmd->current_cs.cs->pending_indirect_geom_flush = true;
+         }
       }
       /* On AGX2 this boundary is an ordering dependency
        * like a pipeline barrier. Carry it to the next CDM launch (or to the

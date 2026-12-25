@@ -53,12 +53,14 @@ agx_fs_epilog_apply_device_policy(enum agx_chip chip,
    key->preserve_zero_mask = g17p || agx_chip_hal300_path(chip);
    /* A tile load returns one value however many samples its mask names, so a
     * preserving load/store pair for the whole pixel gives every covered sample
-    * the colour of one. Go sample by sample wherever a colour is preserved. */
+    * the colour of one. Go sample by sample wherever a colour is preserved,
+    * unless one covered sample of one target is enough
+    * (agx_nir_lower_tilebuffer.c). */
    key->sample_loop_mrt = key->preserve_zero_mask && key->nr_samples > 1;
    /* G18G: both AGX3 tile interfaces move packed bytes. The RGB transfer
     * function belongs around blending; alpha remains linear. R11G11B10 is
-    * explicitly packed into one raw tile word, with a matching R32_UINT store
-    * PBE. */
+    * explicitly packed into one raw tile word, and the end-of-tile PBE stores
+    * that word in the format's own class (agx_rt0_pbe_format()). */
    key->lower_srgb = agx_chip_is_agx3d(chip);
    key->lower_r11g11b10 = agx_chip_is_agx3d(chip);
    key->ms_whole_sample = agx_chip_is_agx3d(chip);

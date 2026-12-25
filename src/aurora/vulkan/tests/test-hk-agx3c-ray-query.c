@@ -14,6 +14,7 @@
 #include "aurora/compiler/agx_nir_gen1_ray_query.h"
 #include "aurora/compiler/agx3_graphics_program.h"
 #include "compiler/spirv/spirv.h"
+#include "hk_nir_eval_test.h"
 #include <string.h>
 #include "nir_builder.h"
 #include <stdio.h>
@@ -1421,14 +1422,9 @@ check_committed_scs(const struct hk_m5_rt_hw_config *hw, unsigned mode)
                block->cf_node.parent->type == nir_cf_node_if &&
                nir_cf_node_as_if(block->cf_node.parent)->control ==
                   nir_selection_control_dont_flatten;
-            if (mode == 0) {
-               CHECK(is_deferred);
-               eager += in_loop;
-               reads[second]++;
-            } else {
-               /* Candidate-loop queries do not emit deferred dont_flatten committed SCS reads. */
-               CHECK(!is_deferred);
-            }
+            CHECK(is_deferred);
+            eager += in_loop;
+            reads[second]++;
          }
       }
    }
@@ -1446,16 +1442,758 @@ check_committed_scs(const struct hk_m5_rt_hw_config *hw, unsigned mode)
           "reads %u/%u, writes %u/%u, eager %u, generated %u\n", mode,
           part.info.binary_size, part.info.nr_gprs, part.info.ra_spill_ops,
           reads[0], reads[1], writes[0], writes[1], eager, generated);
-   CHECK(writes[0] == 0 && writes[1] == 0 && generated == 0);
-   if (mode == 0) {
-      /* Opaque-only query keeps committed hit in Section 10 with no eager loads. */
-      CHECK(eager == 0 && reads[0] == 1 && reads[1] == 1);
+   /* Every query leaves the payload in section 10 until the shader reads it.
+    * Only a confirm copies both halves of the record, and a generate its
+    * second half: the primitive index is a scalar and t stays in a register. */
+   CHECK(eager == 0 && reads[0] == 1 && reads[1] == 1 && generated == 0);
+   CHECK(writes[0] == (mode == 1 || mode == 3));
+   CHECK(writes[1] == (mode == 1) + (mode == 2) + 2 * (mode == 3));
+   if (mode == 0)
       CHECK(part.info.nr_gprs < 72);
-   } else {
-      /* Candidate loops stay off committed_in_scs to avoid per-candidate SCS traffic. */
-      CHECK(reads[0] == 0 && reads[1] == 0);
-   }
    CHECK(part.info.ra_spill_ops == 0 && part.info.scratch_size == 0);
+   free(part.binary);
+   ralloc_free(b.shader);
+   return true;
+}
+
+/* Run the lowered shader against a model of the intersector and its callbacks
+ * (hk_agx3c_rt.c), which keep their state in the lane's section-10 record. */
+#define SIM_INPUT_VA  0x180000000ull
+#define SIM_OUTPUT_VA 0x200000000ull
+#define SIM_AS_VA     0x100000000ull
+#define SIM_LEAF_VA   0x600000000000ull
+#define SIM_TMIN      1.0f
+#define SIM_TMAX      9.0f
+#define SIM_POISON    0x7fc0deadu
+
+enum sim_out {
+   SIM_OUT_TYPE,
+   SIM_OUT_T,
+   SIM_OUT_ACC,
+   SIM_OUT_PRIM,
+   SIM_OUT_U,
+   SIM_OUT_V,
+   SIM_OUT_GEOM,
+   SIM_OUT_INST_LO,
+   SIM_OUT_INST_HI,
+   SIM_OUT_FRONT,
+   SIM_OUT_VERTEX,
+   SIM_OUT_COUNT,
+};
+
+enum sim_payload {
+   SIM_PAYLOAD_C0 = 1 << 0,
+   SIM_PAYLOAD_C1 = 1 << 1,
+};
+
+/* A primitive on the ray, in the order that traversal meets it. */
+struct sim_prim {
+   bool aabb, opaque, front;
+   bool second;  /* Triangle B of its leaf. */
+   bool pair;    /* Tested in one wave with the next primitive. */
+   bool suspend; /* The intersector suspends the ray by itself afterwards. */
+   float t, u, v;
+   uint32_t prim, geom;
+   uint64_t inst, leaf;
+};
+
+struct rq_sim {
+   const struct hk_m5_rt_hw_config *hw;
+   const struct sim_prim *prims;
+   unsigned count, next;
+   uint32_t lane, flags;
+   bool subnormal;
+   uint8_t *scs;
+   size_t scs_size;
+   uint32_t out[SIM_OUT_COUNT];
+};
+
+static uint32_t *
+sim_word(struct rq_sim *sim, uint32_t addr)
+{
+   HK_EVAL_CHECK(!(addr & 3) && addr + 4 <= sim->scs_size);
+   return (uint32_t *)(sim->scs + addr);
+}
+
+static uint32_t
+sim_s10(const struct rq_sim *sim)
+{
+   return sim->hw->stacks_end + (sim->lane & ~31u) * HK_M5_RT_S10_STRIDE_B;
+}
+
+static void
+sim_write_record(struct rq_sim *sim, uint32_t offset, const struct sim_prim *p,
+                 bool opaque)
+{
+   uint32_t *w = sim_word(sim, sim_s10(sim) + offset + (sim->lane & 31) * 32);
+   w[0] = fui(sim->subnormal ? p->t * 0x1p-64f : p->t);
+   w[1] = p->aabb ? 0 : fui(p->u);
+   w[2] = p->aabb ? 0 : fui(p->v);
+   w[3] = p->prim;
+   w[4] = p->geom;
+   w[6] = (uint32_t)p->inst;
+   w[7] = (uint32_t)(p->inst >> 32);
+   if (p->aabb) {
+      w[5] = HK_M5_RT_CAND_IS_AABB | (opaque ? HK_M5_RT_CAND_OPAQUE : 0);
+      /* The AABB callback stores this word without clearing its high half. */
+      w[7] |= 0xbeef0000u;
+   } else {
+      w[5] = (uint32_t)p->leaf | (p->front ? HK_M5_RT_CAND_FRONTFACE : 0) |
+             (p->second ? HK_M5_RT_S10_LEAF_TRI_B : 0);
+      w[7] |= (uint32_t)(p->leaf >> 32) << HK_M5_RT_S10_LEAF_HI_SHIFT;
+   }
+}
+
+static void
+sim_poison_record(struct rq_sim *sim, uint32_t offset)
+{
+   uint32_t *w = sim_word(sim, sim_s10(sim) + offset + (sim->lane & 31) * 32);
+   for (unsigned i = 0; i < 8; ++i)
+      w[i] = SIM_POISON;
+}
+
+/* Whether a flag drops the primitive, or its opacity after the overrides. */
+static bool
+sim_visible(uint32_t flags, const struct sim_prim *p, bool *opaque)
+{
+   *opaque = (flags & SpvRayFlagsOpaqueKHRMask) ||
+             (p->opaque && !(flags & SpvRayFlagsNoOpaqueKHRMask));
+   if (flags & (p->aabb ? SpvRayFlagsSkipAABBsKHRMask
+                        : SpvRayFlagsSkipTrianglesKHRMask))
+      return false;
+   return !(flags & (*opaque ? SpvRayFlagsCullOpaqueKHRMask
+                             : SpvRayFlagsCullNoOpaqueKHRMask));
+}
+
+static void
+sim_traverse(struct rq_sim *sim)
+{
+   uint32_t *hdr = sim_word(sim, sim_s10(sim) + (sim->lane & 31) * 16);
+   const float scale = sim->subnormal ? 0x1p-64f : 1.0f;
+   const uint32_t flags = hdr[HK_M5_RT_S10_FLAGS_B / 4];
+   const float tmin = uif(hdr[HK_M5_RT_S10_TMIN_B / 4]);
+   float tmax = uif(hdr[0]);
+   uint32_t status = hdr[HK_M5_RT_S10_STATUS_B / 4];
+   unsigned cands = 0;
+
+   HK_EVAL_CHECK(!(status & (HK_M5_RT_S10_CAND_MASK | HK_M5_RT_S10_SUSPENDED |
+                             HK_M5_RT_S10_NEW_COMMITTED)));
+   /* A new batch may overwrite either slot. */
+   for (unsigned i = 0; i < HK_M5_RT_S10_MAX_CANDS; ++i)
+      sim_poison_record(sim, HK_M5_RT_S10_CANDS_B + i * HK_M5_RT_S10_CAND_SLOT_B);
+
+   while (sim->next < sim->count) {
+      const struct sim_prim *p = &sim->prims[sim->next++];
+      const float t = p->t * scale;
+      bool opaque, hit = sim_visible(flags, p, &opaque);
+      if (p->aabb)
+         hit &= t <= tmax;
+      else
+         hit &= t >= tmin && (status & HK_M5_RT_S10_COMMITTED ? t < tmax : t <= tmax);
+
+      if (hit && opaque && !p->aabb) {
+         sim_write_record(sim, HK_M5_RT_S10_COMMITTED_B, p, opaque);
+         tmax = t;
+         status |= HK_M5_RT_S10_COMMITTED | HK_M5_RT_S10_NEW_COMMITTED;
+         if (flags & SpvRayFlagsTerminateOnFirstHitKHRMask) {
+            sim->next = sim->count;
+            break;
+         }
+      } else if (hit) {
+         HK_EVAL_CHECK(cands < HK_M5_RT_S10_MAX_CANDS);
+         sim_write_record(sim, HK_M5_RT_S10_CANDS_B +
+                                  cands++ * HK_M5_RT_S10_CAND_SLOT_B, p, opaque);
+      }
+      if ((cands && !p->pair) || p->suspend) {
+         status |= HK_M5_RT_S10_SUSPENDED;
+         break;
+      }
+   }
+   if (cands)
+      status |= HK_M5_RT_S10_SUSPENDED | cands;
+   hdr[0] = fui(tmax);
+   hdr[HK_M5_RT_S10_STATUS_B / 4] = status;
+}
+
+static uint32_t
+sim_leaf_word(uint64_t va)
+{
+   /* Both primitive words: no rotation. */
+   if ((va & 63) >= 56)
+      return 0;
+   return (uint32_t)((va ^ (va >> 29)) * 0x9e3779b1u);
+}
+
+static uint32_t
+sim_global(struct rq_sim *sim, uint64_t va)
+{
+   if (va >= SIM_LEAF_VA)
+      return sim_leaf_word(va);
+   switch (va) {
+   case SIM_INPUT_VA + 0:  return sim->flags;
+   case SIM_INPUT_VA + 4:  return fui(SIM_TMIN);
+   case SIM_INPUT_VA + 8:  return fui(SIM_TMAX);
+   case SIM_INPUT_VA + 16:
+   case SIM_INPUT_VA + 20: return 0;
+   case SIM_INPUT_VA + 24: return fui(sim->subnormal ? 0x1p-130f : 1.0f);
+   }
+   /* The structure's header: ready, with an ID. */
+   HK_EVAL_CHECK(va >= SIM_AS_VA && va < SIM_AS_VA + 1024);
+   return 1;
+}
+
+static bool
+sim_intrinsic(struct hk_eval_env *env, nir_intrinsic_instr *intr)
+{
+   struct rq_sim *sim = env->data;
+   const unsigned n = intr->def.num_components;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_scs_thread_index_agx:
+      env->ssa[intr->def.index][0] = sim->lane;
+      return true;
+   case nir_intrinsic_load_local_invocation_index:
+   case nir_intrinsic_load_active_subgroup_invocation_agx:
+   case nir_intrinsic_load_preamble:
+   case nir_intrinsic_enter_query_agx:
+      env->ssa[intr->def.index][0] = 0;
+      return true;
+   case nir_intrinsic_barrier:
+      return true;
+   case nir_intrinsic_load_scs_indexed_agx: {
+      const uint32_t addr =
+         hk_eval_read_ssa(env, intr->src[0].ssa, 0) + nir_intrinsic_base(intr);
+      const bool touch = nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH;
+      HK_EVAL_CHECK(touch || !hk_eval_read_ssa(env, intr->src[1].ssa, 0));
+      for (unsigned c = 0; c < n; ++c)
+         env->ssa[intr->def.index][c] = touch ? 0 : *sim_word(sim, addr + 4 * c);
+      return true;
+   }
+   case nir_intrinsic_load_scs_base_agx: {
+      const uint32_t addr =
+         hk_eval_read_ssa(env, intr->src[0].ssa, 0) + nir_intrinsic_base(intr);
+      HK_EVAL_CHECK(nir_intrinsic_format(intr) == PIPE_FORMAT_R8_UINT &&
+                    addr < sim->scs_size);
+      env->ssa[intr->def.index][0] = sim->scs[addr];
+      return true;
+   }
+   case nir_intrinsic_store_scs_indexed_agx: {
+      const uint32_t addr =
+         hk_eval_read_ssa(env, intr->src[1].ssa, 0) + nir_intrinsic_base(intr);
+      const unsigned words = nir_src_num_components(intr->src[0]);
+      const uint32_t s10 = sim_s10(sim), lane = sim->lane & 31;
+      HK_EVAL_CHECK(!hk_eval_read_ssa(env, intr->src[2].ssa, 0));
+      /* Of its clique's payload a lane may write its own two records only. */
+      if (addr >= sim->hw->stacks_end && addr < sim->hw->driver_end) {
+         const uint32_t header = s10 + lane * 16;
+         const uint32_t committed = s10 + HK_M5_RT_S10_COMMITTED_B + lane * 32;
+         HK_EVAL_CHECK((addr >= header && addr + 4 * words <= header + 16) ||
+                       (addr >= committed && addr + 4 * words <= committed + 32));
+      }
+      for (unsigned c = 0; c < words; ++c)
+         *sim_word(sim, addr + 4 * c) = hk_eval_read_ssa(env, intr->src[0].ssa, c);
+      return true;
+   }
+   case nir_intrinsic_intersect_ray_agx:
+      sim_poison_record(sim, HK_M5_RT_S10_COMMITTED_B);
+      sim->next = 0;
+      sim_traverse(sim);
+      return true;
+   case nir_intrinsic_continue_ray_agx:
+      sim_traverse(sim);
+      return true;
+   case nir_intrinsic_load_global: {
+      const uint64_t va = hk_eval_read_ssa(env, intr->src[0].ssa, 0);
+      HK_EVAL_CHECK(intr->def.bit_size == 32);
+      for (unsigned c = 0; c < n; ++c)
+         env->ssa[intr->def.index][c] = sim_global(sim, va + 4 * c);
+      return true;
+   }
+   case nir_intrinsic_store_global: {
+      const uint64_t slot =
+         (hk_eval_read_ssa(env, intr->src[1].ssa, 0) - SIM_OUTPUT_VA) / 4;
+      HK_EVAL_CHECK(slot < SIM_OUT_COUNT);
+      sim->out[slot] = hk_eval_read_ssa(env, intr->src[0].ssa, 0);
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static float
+sim_generated_t(uint32_t prim)
+{
+   return (float)((prim >> 8) & 31) * 0.25f;
+}
+
+static bool
+sim_terminates(uint32_t prim)
+{
+   return (prim & 0x1c) == 0x1c;
+}
+
+/* What the API defines for the shader that build_sim_query() makes. */
+static void
+sim_expect(const struct rq_sim *sim, unsigned payload, bool procedural,
+           uint32_t *out)
+{
+   const struct sim_prim *hit = NULL;
+   uint32_t type = 0, acc = 0;
+   float t = SIM_TMAX;
+
+   for (unsigned i = 0; i < sim->count; ++i) {
+      const struct sim_prim *p = &sim->prims[i];
+      bool opaque, commit = false;
+      if (!sim_visible(sim->flags, p, &opaque))
+         continue;
+      if (p->aabb ? p->t > t : !(p->t >= SIM_TMIN && (type ? p->t < t : p->t <= t)))
+         continue;
+
+      if (p->aabb) {
+         const float generated = sim_generated_t(p->prim);
+         if (procedural && generated >= SIM_TMIN && generated <= t) {
+            commit = true;
+            type = 2;
+            t = generated;
+         }
+      } else if (opaque || (p->prim & 1)) {
+         commit = true;
+         type = 1;
+         t = p->t;
+      }
+      if (commit)
+         hit = p;
+
+      const bool first_hit =
+         commit && (sim->flags & SpvRayFlagsTerminateOnFirstHitKHRMask);
+      if (p->aabb || !opaque) {
+         acc = acc * 33 + p->prim + p->aabb;
+         if (type) {
+            acc = acc * 33 + fui(t);
+            if (payload & SIM_PAYLOAD_C0)
+               acc = acc * 33 + hit->prim;
+            if (payload & SIM_PAYLOAD_C1)
+               acc = acc * 33 + hit->geom;
+         }
+         if (sim_terminates(p->prim))
+            break;
+      }
+      if (first_hit)
+         break;
+   }
+
+   memset(out, 0, SIM_OUT_COUNT * sizeof(*out));
+   out[SIM_OUT_TYPE] = type;
+   out[SIM_OUT_T] = fui(t);
+   out[SIM_OUT_ACC] = acc;
+   if (!type)
+      return;
+   if (payload & SIM_PAYLOAD_C0) {
+      out[SIM_OUT_PRIM] = hit->prim;
+      if (type == 1) {
+         out[SIM_OUT_U] = fui(hit->u);
+         out[SIM_OUT_V] = fui(hit->v);
+      }
+   }
+   if (payload & SIM_PAYLOAD_C1) {
+      out[SIM_OUT_GEOM] = hit->geom;
+      out[SIM_OUT_INST_LO] = (uint32_t)hit->inst;
+      out[SIM_OUT_INST_HI] = (uint32_t)(hit->inst >> 32);
+      if (type == 1) {
+         const uint64_t x = hit->leaf + (hit->second ? 2 * 4 : 0) + 4;
+         out[SIM_OUT_FRONT] = hit->front;
+         out[SIM_OUT_VERTEX] =
+            sim_leaf_word(x) + sim_leaf_word(x + 16) + sim_leaf_word(x + 32);
+      }
+   }
+}
+
+static nir_def *
+load_query(nir_builder *b, nir_def *q, bool committed, nir_ray_query_value v,
+           unsigned components, unsigned bits)
+{
+   return nir_rq_load(b, components, bits, q, .committed = committed,
+                      .ray_query_value = v);
+}
+
+static void
+sim_store(nir_builder *b, nir_def *value, enum sim_out slot)
+{
+   nir_store_global(b, value, nir_imm_int64(b, SIM_OUTPUT_VA + 4 * slot),
+                    .align_mul = 4);
+}
+
+static void
+sim_accumulate(nir_builder *b, nir_variable *acc, nir_def *value)
+{
+   nir_store_var(b, acc, nir_iadd(b, nir_imul_imm(b, nir_load_var(b, acc), 33),
+                                  value), 1);
+}
+
+/* An any-hit and, if procedural, intersection loop that reads the committed
+ * hit after every candidate as well as at the end. */
+static nir_shader *
+build_sim_query(uint32_t flags, bool dynamic_flags, bool procedural,
+                unsigned payload)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "simulated_query");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   nir_def *in = nir_imm_int64(&b, SIM_INPUT_VA);
+   nir_def *flags_def = dynamic_flags ? nir_load_global(&b, 1, 32, in, .align_mul = 4)
+                                      : nir_imm_int(&b, flags);
+   nir_def *tmin = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, in, 4), .align_mul = 4);
+   nir_def *tmax = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, in, 8), .align_mul = 4);
+   nir_def *dir = nir_load_global(&b, 3, 32, nir_iadd_imm(&b, in, 16), .align_mul = 4);
+   nir_variable *acc = nir_local_variable_create(b.impl, glsl_uint_type(), "acc");
+   nir_store_var(&b, acc, nir_imm_int(&b, 0), 1);
+
+   nir_def *q = new_query(&b, "q");
+   nir_rq_initialize(&b, q, nir_imm_int64(&b, SIM_AS_VA), flags_def,
+                     nir_imm_int(&b, 0xff), nir_imm_vec3(&b, 0, 0, 0), tmin, dir,
+                     tmax);
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q)));
+      nir_def *kind = load_query(&b, q, false,
+                                 nir_ray_query_value_intersection_type, 1, 32);
+      nir_def *prim = load_query(
+         &b, q, false, nir_ray_query_value_intersection_primitive_index, 1, 32);
+      sim_accumulate(&b, acc, nir_iadd(&b, prim, kind));
+      nir_push_if(&b, nir_ieq_imm(&b, kind, 0));
+      {
+         nir_push_if(&b, nir_test_mask(&b, prim, 1));
+         nir_rq_confirm_intersection(&b, q);
+         nir_pop_if(&b, NULL);
+      }
+      nir_push_else(&b, NULL);
+      if (procedural) {
+         nir_def *t = nir_u2f32(&b, nir_ubitfield_extract_imm(&b, prim, 8, 5));
+         nir_rq_generate_intersection(&b, q, nir_fmul_imm(&b, t, 0.25f));
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *type = load_query(&b, q, true,
+                                 nir_ray_query_value_intersection_type, 1, 32);
+      nir_push_if(&b, nir_ine_imm(&b, type, 0));
+      {
+         sim_accumulate(&b, acc, load_query(&b, q, true,
+            nir_ray_query_value_intersection_t, 1, 32));
+         if (payload & SIM_PAYLOAD_C0)
+            sim_accumulate(&b, acc, load_query(&b, q, true,
+               nir_ray_query_value_intersection_primitive_index, 1, 32));
+         if (payload & SIM_PAYLOAD_C1)
+            sim_accumulate(&b, acc, load_query(&b, q, true,
+               nir_ray_query_value_intersection_geometry_index, 1, 32));
+      }
+      nir_pop_if(&b, NULL);
+      nir_push_if(&b, nir_ieq_imm(&b, nir_iand_imm(&b, prim, 0x1c), 0x1c));
+      nir_rq_terminate(&b, q);
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_def *type = load_query(&b, q, true,
+                              nir_ray_query_value_intersection_type, 1, 32);
+   sim_store(&b, type, SIM_OUT_TYPE);
+   sim_store(&b, load_query(&b, q, true, nir_ray_query_value_intersection_t, 1, 32),
+             SIM_OUT_T);
+   sim_store(&b, nir_load_var(&b, acc), SIM_OUT_ACC);
+   nir_push_if(&b, nir_ine_imm(&b, type, 0));
+   if (payload & SIM_PAYLOAD_C0)
+      sim_store(&b, load_query(&b, q, true,
+         nir_ray_query_value_intersection_primitive_index, 1, 32), SIM_OUT_PRIM);
+   if (payload & SIM_PAYLOAD_C1) {
+      sim_store(&b, load_query(&b, q, true,
+         nir_ray_query_value_intersection_geometry_index, 1, 32), SIM_OUT_GEOM);
+      nir_def *inst = load_query(&b, q, true,
+         nir_ray_query_value_intersection_instance_address, 1, 64);
+      sim_store(&b, nir_unpack_64_2x32_split_x(&b, inst), SIM_OUT_INST_LO);
+      sim_store(&b, nir_unpack_64_2x32_split_y(&b, inst), SIM_OUT_INST_HI);
+      sim_store(&b, nir_b2i32(&b, load_query(&b, q, true,
+         nir_ray_query_value_intersection_front_face, 1, 1)), SIM_OUT_FRONT);
+      nir_def *v = load_query(&b, q, true,
+         nir_ray_query_value_intersection_triangle_vertex_positions, 3, 32);
+      sim_store(&b, nir_iadd(&b, nir_iadd(&b, nir_channel(&b, v, 0),
+                                          nir_channel(&b, v, 1)),
+                             nir_channel(&b, v, 2)), SIM_OUT_VERTEX);
+   }
+   nir_push_if(&b, nir_ieq_imm(&b, type, 1));
+   if (payload & SIM_PAYLOAD_C0) {
+      nir_def *uv = load_query(&b, q, true,
+         nir_ray_query_value_intersection_barycentrics, 2, 32);
+      sim_store(&b, nir_channel(&b, uv, 0), SIM_OUT_U);
+      sim_store(&b, nir_channel(&b, uv, 1), SIM_OUT_V);
+   }
+   nir_pop_if(&b, NULL);
+   nir_pop_if(&b, NULL);
+   return b.shader;
+}
+
+static uint32_t
+sim_random(uint32_t *state)
+{
+   *state ^= *state << 13;
+   *state ^= *state >> 17;
+   *state ^= *state << 5;
+   return *state;
+}
+
+static unsigned
+sim_random_prims(uint32_t *rng, struct sim_prim *prims, unsigned max)
+{
+   const unsigned count = sim_random(rng) % (max + 1);
+   for (unsigned i = 0; i < count; ++i) {
+      const uint32_t r = sim_random(rng);
+      prims[i] = (struct sim_prim){
+         .aabb = (r & 3) == 0,
+         .opaque = (r >> 2) & 1,
+         .front = (r >> 3) & 1,
+         .second = (r >> 4) & 1,
+         .suspend = ((r >> 5) & 7) == 0,
+         /* Few distances, so that hits tie each other and both bounds. */
+         .t = (float)((r >> 8) % 20) * 0.5f,
+         .u = (float)(sim_random(rng) & 0xffff) * 0x1p-16f,
+         .v = (float)(sim_random(rng) & 0xffff) * 0x1p-16f,
+         .prim = sim_random(rng) & 0x0fffffffu,
+         .geom = sim_random(rng) & 0xffffffu,
+         .inst = 0x9abc00000000ull | (sim_random(rng) & ~63u),
+         .leaf = SIM_LEAF_VA | ((uint64_t)(sim_random(rng) & 0xff) << 32) |
+                 (sim_random(rng) & ~63u),
+      };
+   }
+   /* Both triangles of a leaf without opacity may hit in the same wave. */
+   for (unsigned i = 0; i + 1 < count; i += 1 + prims[i].pair) {
+      prims[i].pair = !prims[i].aabb && !prims[i + 1].aabb && !prims[i].opaque &&
+                      !prims[i + 1].opaque && !prims[i].suspend &&
+                      (sim_random(rng) & 1);
+   }
+   return count;
+}
+
+/* Each committed field must be that of the hit which the shader committed
+ * last, however opaque hits, confirmed triangles and generated hits replace
+ * each other, and whichever of them the intersector has written itself. */
+static bool
+check_simulated_queries(const struct hk_m5_rt_hw_config *hw)
+{
+   static const uint32_t all_flags[] = {
+      0,
+      SpvRayFlagsNoOpaqueKHRMask,
+      SpvRayFlagsOpaqueKHRMask,
+      SpvRayFlagsTerminateOnFirstHitKHRMask,
+      SpvRayFlagsOpaqueKHRMask | SpvRayFlagsTerminateOnFirstHitKHRMask,
+      SpvRayFlagsSkipTrianglesKHRMask,
+      SpvRayFlagsSkipTrianglesKHRMask | SpvRayFlagsTerminateOnFirstHitKHRMask,
+      SpvRayFlagsCullOpaqueKHRMask,
+   };
+   struct rq_sim sim = {
+      .hw = hw,
+      .scs_size = MAX2(hw->user_start, 0x50000u),
+   };
+   sim.scs = calloc(1, sim.scs_size);
+   CHECK(sim.scs);
+   uint32_t rng = 0x2545f491;
+   unsigned rays = 0, types[3] = {0};
+
+   for (unsigned variant = 0; variant < ARRAY_SIZE(all_flags) * 16; ++variant) {
+      const bool dynamic = variant & 1, procedural = variant & 2;
+      const unsigned payload = (variant >> 2) & 3;
+      sim.flags = all_flags[variant >> 4];
+      if (!procedural)
+         sim.flags |= SpvRayFlagsSkipAABBsKHRMask;
+      nir_shader *nir = build_sim_query(sim.flags, dynamic, procedural, payload);
+      CHECK(hk_nir_lower_m5_ray_queries(nir, hw));
+      nir_validate_shader(nir, "simulated query");
+      nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+      nir_index_ssa_defs(impl);
+
+      for (unsigned ray = 0; ray < 64; ++ray) {
+         struct sim_prim prims[12];
+         uint32_t expected[SIM_OUT_COUNT];
+         sim.prims = prims;
+         sim.count = sim_random_prims(&rng, prims, ARRAY_SIZE(prims));
+         sim.lane = sim_random(&rng) % (hw->cliques * 32);
+         sim.subnormal = ray & 1;
+         memset(sim.out, 0, sizeof(sim.out));
+         sim_expect(&sim, payload, procedural, expected);
+
+         struct hk_eval_env env = {
+            .ssa = calloc(impl->ssa_alloc, sizeof(uint64_t[4])),
+            .num_ssa = impl->ssa_alloc,
+            .intrinsic = sim_intrinsic,
+            .data = &sim,
+         };
+         CHECK(env.ssa);
+         nir_block *prev = NULL;
+         hk_eval_cf_list(&env, &impl->body, &prev);
+         free(env.ssa);
+
+         for (unsigned i = 0; i < SIM_OUT_COUNT; ++i) {
+            if (sim.out[i] == expected[i])
+               continue;
+            fprintf(stderr, "simulated query: flags 0x%x%s, %s, payload %u, ray %u: "
+                    "output %u is 0x%x, not 0x%x\n", sim.flags,
+                    dynamic ? " (dynamic)" : "",
+                    procedural ? "procedural" : "triangles", payload, ray, i,
+                    sim.out[i], expected[i]);
+            return false;
+         }
+         ++types[expected[SIM_OUT_TYPE]];
+         ++rays;
+      }
+      ralloc_free(nir);
+   }
+   free(sim.scs);
+   printf("simulated queries%s: %u rays, %u misses, %u triangles, %u generated\n",
+          hw->split_scs ? " (split SCS)" : "", rays, types[0], types[1], types[2]);
+   CHECK(types[0] && types[1] && types[2]);
+   return true;
+}
+
+/* 16-bit registers in the phis of the loop that calls proceed. */
+static unsigned
+proceed_loop_phi_halves(nir_function_impl *impl)
+{
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic ||
+             nir_instr_as_intrinsic(instr)->intrinsic != nir_intrinsic_continue_ray_agx)
+            continue;
+         nir_loop *outer = NULL;
+         for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+            if (n->type == nir_cf_node_loop)
+               outer = nir_cf_node_as_loop(n);
+         }
+         if (!outer)
+            continue;
+         unsigned halves = 0;
+         nir_foreach_phi(phi, nir_loop_first_block(outer))
+            halves += phi->def.num_components * DIV_ROUND_UP(phi->def.bit_size, 16);
+         return halves;
+      }
+   }
+   return ~0u;
+}
+
+/* An alpha-tested reflection ray: `live` words of surface state cross the
+ * query, each candidate looks up its material, and the closest hit is shaded
+ * from its whole payload. */
+static bool
+check_any_hit_payload_pressure(const struct hk_m5_rt_hw_config *hw,
+                               enum agx_chip chip, unsigned live,
+                               unsigned max_gprs, unsigned max_spills)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "any_hit_payload_pressure");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+   nir_def *in = nir_imm_int64(&b, SIM_INPUT_VA);
+   nir_def *as = nir_load_global_constant(&b, 1, 64, nir_imm_int64(&b, SIM_AS_VA),
+                                          .align_mul = 8);
+   nir_def *lane = nir_load_local_invocation_index(&b);
+   nir_def *state = nir_iadd(&b, in, nir_u2u64(&b, nir_imul_imm(&b, lane, 1024)));
+   nir_def *surface[64];
+   assert(live <= ARRAY_SIZE(surface) && live % 4 == 0);
+   for (unsigned i = 0; i < live; i += 4) {
+      nir_def *v = nir_load_global(&b, 4, 32, nir_iadd_imm(&b, state, 32 + 4 * i),
+                                   .align_mul = 16);
+      for (unsigned c = 0; c < 4; ++c)
+         surface[i + c] = nir_channel(&b, v, c);
+   }
+   nir_def *origin = nir_load_global(&b, 3, 32, state, .align_mul = 16);
+   nir_def *dir = nir_load_global(&b, 3, 32, nir_iadd_imm(&b, state, 16),
+                                  .align_mul = 16);
+
+   nir_def *q = new_query(&b, "q");
+   nir_rq_initialize(&b, q, as, nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                     nir_imm_int(&b, 0xff), origin, nir_imm_float(&b, 0.001f), dir,
+                     nir_imm_float(&b, 1000.0f));
+   nir_loop *loop = nir_push_loop(&b);
+   {
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, q)));
+      nir_def *material = nir_iadd(
+         &b, load_query(&b, q, false,
+                        nir_ray_query_value_intersection_instance_custom_index, 1, 32),
+         load_query(&b, q, false, nir_ray_query_value_intersection_geometry_index,
+                    1, 32));
+      nir_def *uv = load_query(&b, q, false,
+                               nir_ray_query_value_intersection_barycentrics, 2, 32);
+      nir_def *texel = nir_load_global(
+         &b, 4, 32, nir_iadd(&b, nir_imm_int64(&b, 0x300000000ull),
+                             nir_u2u64(&b, nir_imul_imm(&b, material, 16))),
+         .align_mul = 16);
+      nir_def *alpha = nir_fadd(
+         &b, nir_ffma(&b, nir_channel(&b, uv, 0), nir_channel(&b, texel, 0),
+                      nir_channel(&b, texel, 1)),
+         nir_fmul(&b, nir_channel(&b, uv, 1), nir_channel(&b, texel, 2)));
+      nir_push_if(&b, nir_fge(&b, alpha, nir_channel(&b, texel, 3)));
+      nir_rq_confirm_intersection(&b, q);
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_loop(&b, loop);
+
+   nir_def *radiance = nir_imm_float(&b, 0.0f);
+   nir_def *miss = radiance;
+   nir_push_if(&b, nir_ieq_imm(&b, load_query(&b, q, true,
+      nir_ray_query_value_intersection_type, 1, 32), 1));
+   {
+      nir_def *index = nir_iadd(
+         &b, load_query(&b, q, true,
+                        nir_ray_query_value_intersection_instance_custom_index, 1, 32),
+         nir_imul_imm(&b, load_query(&b, q, true,
+            nir_ray_query_value_intersection_geometry_index, 1, 32), 3));
+      index = nir_iadd(&b, index, load_query(&b, q, true,
+         nir_ray_query_value_intersection_primitive_index, 1, 32));
+      nir_def *uv = load_query(&b, q, true,
+                               nir_ray_query_value_intersection_barycentrics, 2, 32);
+      nir_def *front = load_query(&b, q, true,
+                                  nir_ray_query_value_intersection_front_face, 1, 1);
+      nir_def *n = nir_load_global(
+         &b, 4, 32, nir_iadd(&b, nir_imm_int64(&b, 0x400000000ull),
+                             nir_u2u64(&b, nir_imul_imm(&b, index, 16))),
+         .align_mul = 16);
+      nir_def *shade = nir_ffma(&b, nir_channel(&b, uv, 0), nir_channel(&b, n, 0),
+                                nir_fmul(&b, nir_channel(&b, uv, 1),
+                                         nir_channel(&b, n, 1)));
+      radiance = nir_bcsel(&b, front, shade, nir_fneg(&b, nir_channel(&b, n, 2)));
+      radiance = nir_fdiv(&b, radiance, load_query(&b, q, true,
+         nir_ray_query_value_intersection_t, 1, 32));
+   }
+   nir_pop_if(&b, NULL);
+   radiance = nir_if_phi(&b, radiance, miss);
+   for (unsigned i = 0; i < live; ++i)
+      radiance = nir_ffma(&b, radiance, surface[i], surface[(i + 5) % live]);
+   nir_store_global(&b, radiance,
+                    nir_iadd(&b, nir_imm_int64(&b, SIM_OUTPUT_VA),
+                             nir_u2u64(&b, nir_imul_imm(&b, lane, 4))),
+                    .align_mul = 4);
+
+   CHECK(hk_nir_lower_m5_ray_queries(b.shader, hw));
+   nir_validate_shader(b.shader, "any-hit payload pressure");
+   const unsigned halves = proceed_loop_phi_halves(b.impl);
+
+   b.shader->info.ray_queries = 0;
+   struct agx_shader_key key = {
+      .reserved_preamble = 40, .agx3_native_cprog = true,
+      .has_scratch = true, .max_scratch_B = 1u << 16,
+   };
+   agx_device_key_set_target(&key.dev, chip);
+   agx_preprocess_nir_for_encoding(b.shader, key.dev.encoding);
+   struct agx_shader_part part = {0};
+   CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+   printf("any-hit payload, %u live words (%s): %u loop phi halves, %u bytes, "
+          "%u registers (t%u), %u spills\n", live,
+          chip == AGX_CHIP_G18G ? "g18g" : "g17s", halves, part.info.binary_size,
+          part.info.nr_gprs,
+          agx_occupancy_for_register_count(part.info.nr_gprs).max_threads,
+          part.info.ra_spill_ops);
+   /* Proceed carries active, hw_meta, and the committed kind and t. */
+   CHECK(halves <= 7);
+   CHECK(part.info.nr_gprs <= max_gprs);
+   CHECK(part.info.ra_spill_ops <= max_spills);
    free(part.binary);
    ralloc_free(b.shader);
    return true;
@@ -5347,6 +6085,13 @@ main(void)
              check_committed_result(&hw, 2) &&
              check_committed_scs(&hw, 0) && check_committed_scs(&hw, 1) &&
              check_committed_scs(&hw, 2) && check_committed_scs(&hw, 3) &&
+             check_simulated_queries(&hw) && check_simulated_queries(&hw_g18) &&
+             /* With the payload in the loop's phis these took 12 spills each, and
+              * the second one 144 registers. */
+             check_any_hit_payload_pressure(&hw, AGX_CHIP_G17S, 32, 104, 0) &&
+             check_any_hit_payload_pressure(&hw_g18, AGX_CHIP_G18G, 32, 104, 0) &&
+             check_any_hit_payload_pressure(&hw, AGX_CHIP_G17S, 52, 136, 12) &&
+             check_any_hit_payload_pressure(&hw_g18, AGX_CHIP_G18G, 52, 136, 12) &&
              check(false, NULL) && check(true, NULL) &&
              check(false, &hw) && check(true, &hw) &&
              check(false, &hw_g18) && check(true, &hw_g18) &&

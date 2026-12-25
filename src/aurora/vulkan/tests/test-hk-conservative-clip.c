@@ -9,6 +9,10 @@
  * The conservative geometry shader runs on the CPU. The strip it emits is then
  * clipped by the clip distances it leaves to the hardware and sampled at pixel
  * centres. The result is compared with the exact clipped triangle.
+ *
+ * No triangle of the strip may go on outside of the framebuffer. Those at a cut
+ * corner are about a pixel wide, and the hardware interpolates up to 4 pixels
+ * off in them if they are tens of thousands of pixels long (issue #4143).
  */
 
 #include <math.h>
@@ -39,8 +43,14 @@ static VkResult capture_meta_shader(struct hk_device *dev,
       }                                                                        \
    } while (0)
 
+/* The size of the framebuffer, and of the viewport in most tests. */
 #define VIEW     64
 #define MAX_CLIP 8
+
+static VkViewport viewport = {0, 0, VIEW, VIEW, 0, 1};
+
+/* Pixels at the limit of single precision may be drawn or not. */
+static double tolerance = 2e-3;
 
 /* A failed comparison is printed and counted, so that one run shows all. */
 static unsigned failures;
@@ -58,7 +68,7 @@ struct clip_vertex {
 
 struct clip_run {
    struct clip_vertex in[3];
-   uint64_t flat_outputs;
+   struct poly_geometry_params params;
    struct clip_vertex cur, out[HK_CONSERVATIVE_OUT_MAX_VERTS + MAX_CLIP];
    unsigned count;
 };
@@ -103,17 +113,17 @@ gs_intrinsic(struct hk_eval_env *env, nir_intrinsic_instr *intr)
    case nir_intrinsic_load_provoking_last:
       def[0] = 0;
       return true;
-   case nir_intrinsic_load_global:
-      if (hk_eval_read_ssa(env, intr->src[0].ssa, 0) ==
-          offsetof(struct poly_geometry_params, flat_outputs)) {
-         def[0] = run->flat_outputs;
-      } else {
-         CHECK(hk_eval_read_ssa(env, intr->src[0].ssa, 0) ==
-               offsetof(struct poly_geometry_params, conservative_ndc_half_x));
-         for (unsigned c = 0; c < intr->def.num_components; ++c)
-            def[c] = hk_eval_f2u(hk_conservative_ndc_half_px(VIEW));
+   case nir_intrinsic_load_global: {
+      const uint64_t offset = hk_eval_read_ssa(env, intr->src[0].ssa, 0);
+      const unsigned size_B = intr->def.bit_size / 8;
+      CHECK(offset + size_B * intr->def.num_components <= sizeof(run->params));
+      for (unsigned c = 0; c < intr->def.num_components; ++c) {
+         def[c] = 0;
+         memcpy(&def[c], (const char *)&run->params + offset + c * size_B,
+                size_B);
       }
       return true;
+   }
    case nir_intrinsic_store_output: {
       const unsigned location = nir_intrinsic_io_semantics(intr).location +
                                 hk_eval_read_ssa(env, intr->src[1].ssa, 0);
@@ -176,6 +186,19 @@ fs_intrinsic(struct hk_eval_env *env, nir_intrinsic_instr *intr)
    default:
       return false;
    }
+}
+
+/* What the driver tells the geometry shader of the viewport. */
+static void
+set_viewport_params(struct poly_geometry_params *params)
+{
+   static struct hk_cmd_buffer cmd;
+   struct vk_dynamic_graphics_state *dyn = &cmd.vk.dynamic_graphics_state;
+   dyn->vp.viewport_count = 1;
+   dyn->vp.viewports[0] = viewport;
+   cmd.state.gfx.render.cr.width = VIEW;
+   cmd.state.gfx.render.cr.height = VIEW;
+   CHECK(hk_set_conservative_half_px(&cmd, VARYING_BIT_POS, params));
 }
 
 static void
@@ -318,8 +341,10 @@ exact_visible(const struct clip_vertex in[3], unsigned clips, double slack)
       double q[3] = {0};
       for (unsigned v = 0; v < 3; ++v) {
          const double w = in[v].pos[3];
-         q[0] += p.v[i][v] * (in[v].pos[0] + w) * VIEW / 2;
-         q[1] += p.v[i][v] * (in[v].pos[1] + w) * VIEW / 2;
+         q[0] += p.v[i][v] * ((in[v].pos[0] + w) * viewport.width / 2 +
+                              viewport.x * w);
+         q[1] += p.v[i][v] * ((in[v].pos[1] + w) * viewport.height / 2 +
+                              viewport.y * w);
          q[2] += p.v[i][v] * w;
       }
       memcpy(p.v[i], q, sizeof(q));
@@ -359,6 +384,15 @@ exact_area(const struct exact *visible, unsigned x, unsigned y, double grow)
    return fabs(area) / 2;
 }
 
+/* Where a vertex is in the framebuffer, in pixels. */
+static void
+vertex_place(const struct clip_vertex *v, double place[2])
+{
+   const double w = v->pos[3];
+   place[0] = (v->pos[0] / w + 1.0) * viewport.width / 2 + viewport.x;
+   place[1] = (v->pos[1] / w + 1.0) * viewport.height / 2 + viewport.y;
+}
+
 /* The perspective-correct weights of a triangle at a pixel centre. Returns
  * whether the triangle covers it. */
 static bool
@@ -369,10 +403,9 @@ sample_triangle(const struct clip_vertex v[3], unsigned x, unsigned y,
    for (unsigned i = 0; i < 3; ++i) {
       if (!(v[i].pos[3] > 0.0f))
          return false;
-      for (unsigned c = 0; c < 2; ++c) {
-         p[i][c] = ((double)v[i].pos[c] / v[i].pos[3] + 1.0) * VIEW / 2 -
-                   ((c ? y : x) + 0.5);
-      }
+      vertex_place(&v[i], p[i]);
+      p[i][0] -= x + 0.5;
+      p[i][1] -= y + 0.5;
    }
    const double area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) -
                        (p[2][0] - p[0][0]) * (p[1][1] - p[0][1]);
@@ -431,9 +464,10 @@ draw(nir_shader *gs, nir_shader *fs, unsigned clips,
      const char *name)
 {
    struct clip_run run = {
-      .flat_outputs =
+      .params.flat_outputs =
          read ? ~(clip_slots(clips) | VARYING_BIT_VAR(0)) : UINT64_MAX,
    };
+   set_viewport_params(&run.params);
    for (unsigned v = 0; v < 3; ++v) {
       const unsigned i = (first + v) % 3;
       const float var[NUM_VAR] = {i == 0, i == 1, 3.0f * i - 2, i * i - 5.0f};
@@ -444,9 +478,16 @@ draw(nir_shader *gs, nir_shader *fs, unsigned clips,
    CHECK(run.count <= gs->info.gs.vertices_out);
    CHECK(run.count == 0 || run.count >= 3);
 
-   /* Pixels at the limit of single precision may be drawn or not. The dilation
-    * reaches 1/256 pixel further than half a pixel. */
-   const double tolerance = 2e-3;
+   /* The strip may end a pixel outside of the framebuffer. */
+   unsigned outside = 0;
+   for (unsigned v = 0; v < run.count; ++v) {
+      double place[2];
+      vertex_place(&run.out[v], place);
+      outside += !(MIN2(place[0], place[1]) >= -1.5 &&
+                   MAX2(place[0], place[1]) <= VIEW + 1.5);
+   }
+
+   /* The dilation reaches 1/256 pixel further than half a pixel. */
    const struct exact visible = exact_visible(run.in, clips, 0.0);
    const struct exact largest = exact_visible(run.in, clips, 1e-6);
    unsigned count = 0, missing = 0, extra = 0, wrong = 0;
@@ -496,8 +537,9 @@ draw(nir_shader *gs, nir_shader *fs, unsigned clips,
             const float scale =
                MAX2(MAX2(fabsf(run.in[0].dist[c]), fabsf(run.in[1].dist[c])),
                     fabsf(run.in[2].dist[c]));
-            CHECK(exact_distance(run.in, c, (x + 0.5) * 2 / VIEW - 1,
-                                 (y + 0.5) * 2 / VIEW - 1, &distance));
+            CHECK(exact_distance(
+               run.in, c, (x + 0.5 - viewport.x) * 2 / viewport.width - 1,
+               (y + 0.5 - viewport.y) * 2 / viewport.height - 1, &distance));
             wrong +=
                !(fabs(value - distance) <= 2e-3 * (scale + fabs(distance)));
          }
@@ -508,13 +550,15 @@ draw(nir_shader *gs, nir_shader *fs, unsigned clips,
       extra += drawn && exact_area(&largest, x, y, 1.0 / 256 + tolerance) < 0.0;
    }
 
-   if (missing || extra || wrong || (expected >= 0 && count != expected)) {
+   if (missing || extra || wrong || outside ||
+       (expected >= 0 && count != expected)) {
       ++failures;
       fprintf(stderr,
               "FAIL %s, %u clip distances, vertex %u first, %s: %u pixels "
-              "drawn, %u missing, %u extra, %u wrong values\n",
+              "drawn, %u missing, %u extra, %u wrong values, %u of %u vertices "
+              "far outside\n",
               name, clips, first, read ? "read" : "not read", count, missing,
-              extra, wrong);
+              extra, wrong, outside, run.count);
    }
    return count;
 }
@@ -744,6 +788,62 @@ test_random(const struct clip_shaders *s)
    }
 }
 
+/* The triangles of aurora-viewport-range, which found issue #4143: an edge
+ * through the framebuffer, and corners up to one and a half times the size of a
+ * viewport away that is much larger. Some have a corner behind the camera. */
+static void
+test_large_viewports(const struct clip_shaders *s)
+{
+   static const struct {
+      const char *name;
+      VkViewport vp;
+   } viewports[] = {
+      {"viewport of 8K, 4 times", {0, 0, 30720, 17280, 0, 1}},
+      {"viewport of 4K, 8.5 times", {-14848, -8352, 32768, 18432, 0, 1}},
+      {"viewport upside down", {0, 24576, 24576, -24576, 0, 1}},
+      {"high viewport", {-20, -20000, 420, 24000, 0, 1}},
+   };
+   const VkViewport ordinary = viewport;
+   const double ordinary_tolerance = tolerance;
+   tolerance = 0.05;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(viewports) * 16; ++i) {
+      const unsigned vp = i / 16, kind = i % 4;
+      viewport = viewports[vp].vp;
+      const float reach =
+         1.5f * MAX2(fabsf(viewport.width), fabsf(viewport.height));
+      const float x = random_float(16, 48), y = random_float(16, 48);
+      const float angle = random_float(0, 2 * (float)M_PI);
+
+      struct clip_vertex tri[3] = {0};
+      for (unsigned v = 0; v < 3; ++v) {
+         /* Two against each other, and the third at a right angle. If the
+          * first one is behind the camera, both are on the same side: the edge
+          * goes on from the second one, away from the first. */
+         const bool behind = kind == 3 && v == 0;
+         const float turn = v == 2 ? 0.5f : behind ? 1.0f : v;
+         const float a = angle + (float)M_PI * turn;
+         const float far =
+            random_float(0.3f, 1.0f) * reach * (behind ? 3.0f : 1.0f);
+         const float px = x + cosf(a) * far, py = y + sinf(a) * far;
+         const float w =
+            (kind & 1 ? random_float(1, 4) : 1.0f) * (behind ? -1 : 1);
+         tri[v].pos[0] = ((px - viewport.x) / viewport.width * 2 - 1) * w;
+         tri[v].pos[1] = ((py - viewport.y) / viewport.height * 2 - 1) * w;
+         tri[v].pos[2] = 0.25f * w;
+         tri[v].pos[3] = w;
+         tri[v].dist[0] = (px - 20.3f) * w;
+      }
+      for (unsigned clips = 0; clips < 2; ++clips) {
+         draw(s->gs[clips], s->fs[clips], clips, tri, i % 3, true, -1,
+              viewports[vp].name);
+      }
+   }
+
+   viewport = ordinary;
+   tolerance = ordinary_tolerance;
+}
+
 /* Zero of either sign is inside. A NaN hides the triangle. */
 static void
 test_special(const struct clip_shaders *s)
@@ -908,6 +1008,8 @@ main(void)
    glsl_type_singleton_init_or_ref();
 
    struct clip_shaders s = {0}, mesh = {0};
+   s.gs[0] = vertex_pipeline_gs(0);
+   s.fs[0] = clip_distance_fs(0);
    for (unsigned clips = 1; clips <= MAX_CLIP; ++clips) {
       s.gs[clips] = vertex_pipeline_gs(clips);
       s.fs[clips] = clip_distance_fs(clips);
@@ -920,8 +1022,9 @@ main(void)
    test_cases(&mesh);
    test_special(&s);
    test_random(&s);
+   test_large_viewports(&s);
 
-   for (unsigned clips = 1; clips <= MAX_CLIP; ++clips) {
+   for (unsigned clips = 0; clips <= MAX_CLIP; ++clips) {
       ralloc_free(s.gs[clips]);
       ralloc_free(s.fs[clips]);
       ralloc_free(mesh.gs[clips]);

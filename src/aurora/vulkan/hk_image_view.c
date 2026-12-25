@@ -1000,6 +1000,51 @@ hk_image_pack_eot_pbe(struct hk_device *dev, struct hk_image *image,
 }
 
 bool
+hk_image_pack_sampled_1to1_tex(struct hk_device *dev, struct hk_image *image,
+                               uint32_t mip_level, uint32_t level_count,
+                               uint32_t base_layer, VkFormat format,
+                               struct hk_native_texture_descriptor *out)
+{
+   if (!image || image->plane_count != 1 ||
+       image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       image->vk.samples != 1 ||
+       mip_level >= image->vk.mip_levels ||
+       level_count == 0 ||
+       level_count > image->vk.mip_levels - mip_level ||
+       base_layer >= image->vk.array_layers)
+      return false;
+
+   struct hk_image_view view = {
+      .vk = {
+         .image = &image->vk,
+         .view_type = VK_IMAGE_VIEW_TYPE_2D,
+         .format = format,
+         .view_format = format,
+         .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+         .swizzle = {
+            .r = VK_COMPONENT_SWIZZLE_R,
+            .g = VK_COMPONENT_SWIZZLE_G,
+            .b = VK_COMPONENT_SWIZZLE_B,
+            .a = VK_COMPONENT_SWIZZLE_A,
+         },
+         .base_mip_level = mip_level,
+         .level_count = level_count,
+         .base_array_layer = base_layer,
+         .layer_count = 1,
+         .extent = {
+            .width = u_minify(image->vk.extent.width, mip_level),
+            .height = u_minify(image->vk.extent.height, mip_level),
+            .depth = 1,
+         },
+      },
+      .planes = {
+         [0] = { .image_plane = 0 },
+      },
+   };
+   return pack_texture(dev, &view, 0, HK_DESC_USAGE_SAMPLED, out);
+}
+
+bool
 hk_image_view_pack_uncompressed_eot_pbe(struct hk_device *dev,
                                         const struct hk_image_view *view,
                                         unsigned view_plane, bool layered,
@@ -1266,12 +1311,15 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
           (agx_chip_native_agx3(dev->dev.chip) ||
            agx_chip_gen10_deferred_border_sampler(dev->dev.chip))) {
          struct hk_physical_device *pdev = hk_device_physical(dev);
-         p_atomic_xchg(&pdev->has_rgba4_image, 1);
+         if (!__atomic_exchange_n(&pdev->has_rgba4_image, 1u,
+                                  __ATOMIC_ACQ_REL)) {
+            __atomic_fetch_add(&pdev->border_desc_update_gen, 1u,
+                               __ATOMIC_ACQ_REL);
+         }
          if (p_atomic_read(&pdev->has_rgba4_border_sampler) &&
              !HK_PERF(dev, NOBORDER) &&
-             !p_atomic_read(&pdev->border_emulation) &&
-             p_atomic_cmpxchg(&pdev->border_emulation, 0, 1) == 0)
-            hk_border_emulation_remember(pdev);
+             !p_atomic_read(&pdev->border_emulation))
+            p_atomic_set(&pdev->border_emulation, 1);
       }
    }
    view->border_swizzle_word = hk_compute_border_swizzle_word(&view->vk.swizzle);

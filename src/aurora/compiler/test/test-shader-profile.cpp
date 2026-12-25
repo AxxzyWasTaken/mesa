@@ -175,6 +175,42 @@ TEST(ShaderProfile, RayUnrollHeadroom)
    EXPECT_TRUE(agx_ray_unroll_fits(&dev));
 }
 
+TEST(ShaderProfile, RayTrialMayDropDeviceLoads)
+{
+   agx_shader_info base = {};
+   base.nr_gprs = 112;
+   base.device_loads = 3;
+   base.stats.native = 887;
+   base.stats.texture_operations = 19;
+   base.stats.carriers = base.stats.cf_drains = 1;
+   EXPECT_FALSE(agx_ray_trial_better(&base, &base));
+
+   agx_shader_info win = base;
+   win.nr_gprs = AGX_RAY_TARGET_HALVES;
+   EXPECT_TRUE(agx_ray_trial_better(&base, &win));
+   win.device_loads = 1;
+   EXPECT_TRUE(agx_ray_trial_better(&base, &win));
+   win.stats.native = base.stats.native + 88;
+   EXPECT_TRUE(agx_ray_trial_better(&base, &win));
+
+   for (auto change : std::initializer_list<void (*)(agx_shader_info &)>{
+           [](agx_shader_info &i) { i.nr_gprs = 0; },
+           [](agx_shader_info &i) { i.nr_gprs++; },
+           [](agx_shader_info &i) { i.device_loads = 4; },
+           [](agx_shader_info &i) { i.scratch_size = 16; },
+           [](agx_shader_info &i) { i.stats.scratch = 16; },
+           [](agx_shader_info &i) { i.stats.native++; },
+           [](agx_shader_info &i) { i.stats.texture_operations++; },
+           [](agx_shader_info &i) { i.stats.texture_operations--; },
+           [](agx_shader_info &i) { i.stats.carriers++; },
+           [](agx_shader_info &i) { i.stats.cf_drains++; },
+        }) {
+      agx_shader_info trial = win;
+      change(trial);
+      EXPECT_FALSE(agx_ray_trial_better(&base, &trial));
+   }
+}
+
 TEST(ShaderProfile, MatchModuleAndStage)
 {
    nir_builder b = nir_builder_init_simple_shader(

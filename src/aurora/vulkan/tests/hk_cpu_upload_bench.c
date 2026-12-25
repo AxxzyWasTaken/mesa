@@ -2712,7 +2712,7 @@ check_g15_indexed_fast_draw(struct fixture *f, struct hk_cs *cs,
 
    hk_agx3_arm_direct_draw_fast(cmd, cs, draw, false, false, false, false);
    CHECK(fast->valid && fast->indexed && !fast->emit_restart_record);
-   CHECK(fast->push_bypass_ready);
+   CHECK(fast->vs_template_pending);
    const uint32_t push[5] = {1, 2, 3, 4, 5};
    hk_CmdPushConstants(cb, vk_pipeline_layout_to_handle(&f->layout),
                        VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(push), push);
@@ -2720,6 +2720,7 @@ check_g15_indexed_fast_draw(struct fixture *f, struct hk_cs *cs,
    const unsigned calls = cs->stats.calls;
    hk_CmdDrawIndexed(cb, 6, 1, 2, -3, 0);
    CHECK(cs->stats.calls == calls + 1 && fast->valid);
+   CHECK(!fast->vs_template_pending && fast->push_bypass_ready);
    CHECK(gfx->descriptors.root_change.bypass_launched);
    uint32_t header;
    memcpy(&header, start, sizeof(header));

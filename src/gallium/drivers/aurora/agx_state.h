@@ -398,6 +398,27 @@ struct agx_fast_link_key {
    unsigned nr_samples_shaded;
 };
 
+/* What a program that outputs the corners of triangles as points depends on
+ * (agx_nir_lower_corners()). */
+struct agx_corner_key {
+   /* Varyings that have the value of the provoking vertex */
+   uint64_t flat;
+
+   /* What the draw assembles, if the program is the driver's own */
+   uint8_t prim;
+
+   /* The enum pipe_face to leave out, and which way round a front face is in
+    * normalized device coordinates */
+   uint8_t cull_face;
+   bool front_ccw;
+
+   bool flatshade_first;
+   bool edge_flags;
+   bool prim_id;
+   uint8_t pad[2];
+};
+static_assert(sizeof(struct agx_corner_key) == 16, "no implicit padding");
+
 struct agx_uncompiled_shader {
    struct pipe_shader_state base;
    mesa_shader_stage type;
@@ -435,6 +456,10 @@ struct agx_uncompiled_shader {
       /* A vertex shader that writes gl_ViewportIndex or clip distances. */
       bool writes_viewport;
       bool writes_clip_distance;
+      /* A stage before the fragment shader that writes gl_PointSize. */
+      bool writes_point_size;
+      /* A fragment shader that reads gl_FrontFacing. */
+      bool reads_front_face;
       /* API output, excluding synthetic early depth/stencil mask updates. */
       bool writes_api_sample_mask;
       /* agx_nir_notices_samples */
@@ -516,6 +541,10 @@ struct agx_uncompiled_shader {
    struct agx_uncompiled_shader *passthrough_progs[MESA_PRIM_COUNT][3][2][2];
    struct agx_uncompiled_shader *passthrough_tcs[32];
 
+   /* agx_corner_key -> agx_uncompiled_shader: geometry shaders that output the
+    * corners of the triangles this shader outputs, NULL until the first one */
+   struct hash_table *corner_progs;
+
    /* agx_fast_link_key -> agx_linked_shader */
    struct hash_table *linked_shaders;
 
@@ -540,6 +569,7 @@ struct agx_uncompiled_shader {
    uint8_t g17g_mrt_inputs_valid;
 
    enum mesa_prim gs_mode;
+   unsigned gs_vertices_out;
 
    /* Whether the shader accesses indexed samplers via the bindless heap */
    bool uses_bindless_samplers;
@@ -1321,6 +1351,9 @@ struct agx_context {
 
    /* Queue handle */
    uint32_t queue_id, virt_ring_idx;
+   /* This context in agx_bo::user. Never reused on the screen, and known before
+    * the queue is. */
+   uint64_t bo_user;
    /* The queue returns from a submission with output syncs before it retires
     * (DRM_ASAHI_QUEUE_CREATE_ASYNC_SUBMIT). */
    bool async_submit;
@@ -1904,7 +1937,7 @@ struct agx_resource {
    uint64_t desc_generation;
 
    /* Per-batch sequence number (batch->seq) of the most recent full-surface
-    * in-place decompression of this Gen9 shared compressed resource. Cleared
+    * in-place decompression of this shared compressed resource. Cleared
     * whenever a compressed write targets this resource in the same batch.
     */
    uint64_t last_shared_decompress_seq;
@@ -2045,22 +2078,31 @@ agx_resource_is_shared_interchange(const struct agx_resource *rsrc)
           rsrc->layout.tiling == AIL_TILING_INTERCHANGE;
 }
 
-/* Whether the resource is a Gen9 shared/shareable GPU-tiled compressed colour
- * image. Its backing BO cannot be reallocated in agx_decompress() (which would
- * detach it from peer/display dma-buf holders); instead, writable shader-image
- * bindings, incompatible-class views, feedback loops, and spilled render
- * targets decompress it in place via libagx_agx3_decompress. Strictly gated to
- * AGX_DESCRIPTOR_GENERATION_9 so AGX2 (G13/G14) and Gen10 stay unchanged.
+/* Whether the resource is a shared/shareable GPU-tiled compressed image that
+ * is decompressed in place. Its backing BO cannot be reallocated in
+ * agx_decompress() (which would detach it from peer/display dma-buf holders);
+ * instead, writable shader-image bindings, incompatible-class views, feedback
+ * loops, and spilled render targets run agx_decompress_inplace() and use
+ * uncompressed descriptors. That also marks every tile uncompressed in the
+ * metadata, so the modifier does not change and peers keep reading the image
+ * through it.
+ *
+ * AGX2 (G13/G14) decompresses every compressed format this way, Gen9 only
+ * colour. Gen10 has no in-place decompression in Gallium.
  */
 static inline bool
-agx_resource_is_gen9_shared_compressed(const struct agx_resource *rsrc)
+agx_resource_decompresses_in_place(const struct agx_resource *rsrc)
 {
-   return agx_resource_is_shared(rsrc) && rsrc->layout.compressed &&
-          rsrc->layout.tiling == AIL_TILING_GPU &&
-          !util_format_is_depth_or_stencil(rsrc->layout.format) &&
-          agx_chip_descriptor_generation(
-             agx_device(rsrc->base.b.screen)->chip) ==
-             AGX_DESCRIPTOR_GENERATION_9;
+   if (!agx_resource_is_shared(rsrc) || !rsrc->layout.compressed ||
+       rsrc->layout.tiling != AIL_TILING_GPU)
+      return false;
+
+   const enum agx_descriptor_generation generation =
+      agx_chip_descriptor_generation(agx_device(rsrc->base.b.screen)->chip);
+
+   return agx_gallium_shared_compression_supported(generation) ||
+          (generation == AGX_DESCRIPTOR_GENERATION_9 &&
+           !util_format_is_depth_or_stencil(rsrc->layout.format));
 }
 
 static inline bool
@@ -2140,6 +2182,11 @@ void agx_legalize_compression(struct agx_context *ctx,
                               struct agx_resource *rsrc,
                               enum pipe_format format);
 
+void agx_legalize_render_compression(struct agx_context *ctx,
+                                     struct agx_resource *rsrc,
+                                     enum pipe_format format, unsigned level,
+                                     unsigned layer);
+
 struct agx_transfer {
    struct threaded_transfer base;
    void *map;
@@ -2166,6 +2213,15 @@ void agx_set_cbuf_uniforms(struct agx_batch *batch, mesa_shader_stage stage);
 void agx_set_ssbo_uniforms(struct agx_batch *batch, mesa_shader_stage stage);
 
 bool agx_nir_lower_point_size(nir_shader *nir, bool insert_write);
+
+/* The points for a strip of that many vertices: three for each triangle */
+static inline unsigned
+agx_corner_points(unsigned strip_vertices)
+{
+   return strip_vertices < 3 ? 0 : 3 * (strip_vertices - 2);
+}
+
+bool agx_nir_lower_corners(nir_shader *gs, const struct agx_corner_key *key);
 
 bool agx_nir_lower_sysvals(nir_shader *shader, mesa_shader_stage desc_stage,
                            bool lower_draw_params,
@@ -2332,6 +2388,7 @@ agx_batch_add_bo_internal(struct agx_batch *batch, struct agx_bo *bo)
    /* One reference per distinct BO, released when the batch retires. */
    util_dynarray_append(&batch->bo_list.list, bo);
    agx_bo_reference(bo);
+   agx_bo_add_user(bo, batch->ctx->bo_user);
 }
 
 static inline void
@@ -2470,6 +2527,24 @@ void agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info);
 
 void agx_blit_render(struct pipe_context *pipe,
                      const struct pipe_blit_info *info);
+
+/* SNORM does not round trip through a shader, so its bytes are copied as SINT.
+ * The formats that start with alpha or X have no SINT form in the format table.
+ * RGBA does for them too: both sides of a copy use the same format, so the
+ * order of the channels does not matter. */
+static inline enum pipe_format
+agx_snorm_copy_format(enum pipe_format format)
+{
+   if (!util_format_is_snorm(format))
+      return format;
+
+   const enum pipe_format sint = util_format_snorm_to_sint(format);
+   if (ail_is_valid_pixel_format(sint))
+      return sint;
+
+   assert(util_format_get_blocksize(format) == 4);
+   return PIPE_FORMAT_R8G8B8A8_SINT;
+}
 
 void agx_run_late_resolve(struct agx_context *ctx);
 

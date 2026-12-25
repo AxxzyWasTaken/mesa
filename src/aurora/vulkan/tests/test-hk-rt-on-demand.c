@@ -292,14 +292,15 @@ test_device_without_rt(const char *name, enum agx_chip chip, uint64_t kernel,
    T(what, va_allocs == 0 && bo_creates == 0 && binds == 0);
    snprintf(what, sizeof(what), "%s: queue reserves no render SCS", name);
    T(what, !dev->gen1_native_rq);
-   /* The software layout, with the Morton sort one dispatch per pass as on
-    * every device (hk_acceleration_structure.c). */
+   /* The software layout shares the 4-key Morton sort and H-PLOC tuning with
+    * the native builders (hk_acceleration_structure.c). */
    snprintf(what, sizeof(what), "%s: software AS layout", name);
    T(what, dev->accel_struct_args.bvh_bounds_offset != 0x50 &&
               dev->accel_struct_args.has_update &&
               dev->accel_struct_args.morton_phase_dispatch &&
-              dev->accel_struct_args.morton_sort_kvs_per_thread == 2 &&
-              !dev->accel_struct_args.hploc_short_search_tlas);
+              dev->accel_struct_args.morton_sort_kvs_per_thread == 4 &&
+              dev->accel_struct_args.hploc_shuffle_max_leaves == 4096 &&
+              dev->accel_struct_args.hploc_short_search_tlas);
    hk_device_finish_accel_struct_state(dev);
    snprintf(what, sizeof(what), "%s: finish touches nothing", name);
    T(what, unbinds == 0 && rt_resources_released(dev) &&

@@ -780,8 +780,8 @@ hk_m5_rt_build_tri_program(const struct hk_m5_rt *rt)
          nir_store_var(&b, has_op_v, has_op, 1);
          nir_store_var(&b, op_t_v, nir_bcsel(&b, has_op, op_t, old_committed_t), 1);
 
-         /* Opaque-only callers read this record after traversal ends.
-          * Preserve prior opaque hits across forced suspends unless this
+         /* Shaders read this record after traversal ends, and copy a candidate
+          * they accept into it. Preserve prior hits across suspends unless this
           * callback replaces them. Visibility rays consume only status, and
           * end here. */
          nir_def *vis_fast = nir_iand(
@@ -1373,7 +1373,9 @@ hk_m5_rt_init(struct hk_device *dev)
       u[2] = dev->m5_as_table_va->addr;
    rt->split_scs = agx_chip_is_agx3d(dev->dev.chip);
    rt->table_blocks = HK_M5_RT_BLOCKS;
-   if (!hk_m5_rt_init_table(dev)) {
+   if (!hk_m5_rt_init_table(dev) ||
+       agx_bo_sync_for_device(rt->as_table_uniform, 0, 4096) ||
+       agx_bo_sync_for_device(rt->pool, 0, rt->pool_B)) {
       hk_m5_rt_finish(dev);
       return fail_result;
    }

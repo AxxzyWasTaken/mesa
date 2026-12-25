@@ -17,6 +17,7 @@
 #include "clc/asahi_clc.h"
 #include "drm-uapi/asahi_drm.h"
 #include "util/bitscan.h"
+#include "util/cache_ops.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
 #include "util/timespec.h"
@@ -811,6 +812,7 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    if (!bo->va) {
       fprintf(stderr, "Failed to allocate BO VMA\n");
       agx_bo_free(dev, bo);
+      errno = ENOSPC;
       return NULL;
    }
 
@@ -2095,6 +2097,8 @@ agx_open_device(void *memctx, struct agx_device *dev)
        * reference this context. Mutable PPP payloads use retained uploads. */
       if (!agx_g17p_bind0_initialize(context_map, AGX_G17P_RENDER_CONTEXT_SIZE))
          goto fail;
+      if (util_has_cache_ops())
+         util_flush_inval_range(context_map, AGX_G17P_RENDER_CONTEXT_SIZE);
       agx_bo_assert_range(context, 0, AGX_G17P_RENDER_CONTEXT_SIZE);
 
       if (!agx_g17p_bind_render_context_low_slots(dev, context))
@@ -2180,6 +2184,8 @@ agx_open_device(void *memctx, struct agx_device *dev)
                                   dev->params.num_cores_per_cluster,
                                   dev->params.num_clusters_total);
       }
+      if (util_has_cache_ops())
+         util_flush_inval_range(map, usc_base_size);
       agx_bo_assert_range(usc_base, 0, usc_base_size);
 
    }

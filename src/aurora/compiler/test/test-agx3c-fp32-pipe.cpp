@@ -1122,4 +1122,74 @@ TEST_F(Fp32Pipe, PixelCenter)
    EXPECT_FALSE(agx_nir_fold_pixel_center(b.shader));
 }
 
+/* fma(K, a2*b2, fma(K, a1*b1, fma(K, a0*b0, c))) -> fma(K, dot, c) */
+TEST_F(Fp32Pipe, FactorCommonFmaOuterMultiplier)
+{
+   nir_def *k = input();
+   nir_def *c = input();
+   nir_def *acc = c;
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *prod = nir_fmul(&b, input(), input());
+      if (i == 1)
+         prod = nir_fneg(&b, prod);
+      acc = nir_ffma(&b, k, prod, acc);
+   }
+   output(acc);
+   check_fuse(true, 1e-5);
+   EXPECT_EQ(fp32(b.shader), 4u);
+   EXPECT_FALSE(fuse_sum_addend_m5(b.shader));
+   EXPECT_FALSE(fuse_sum_addend_agx3b(b.shader));
+}
+
+/* fma(K*a2, b2, fma(K*a1, b1, fma(K*a0, b0, c))) -> fma(K, dot, c) */
+TEST_F(Fp32Pipe, FactorCommonFmaInnerMultiplierAndLeafMul)
+{
+   nir_def *k = input();
+   nir_def *acc = nir_fmul(&b, nir_fmul(&b, k, input()), input());
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_def *ka = nir_fmul(&b, input(), k);
+      if (i == 0)
+         ka = nir_fneg(&b, ka);
+      acc = nir_ffma(&b, ka, input(), acc);
+   }
+   output(acc);
+   check_fuse(true, 1e-5);
+   EXPECT_EQ(fp32(b.shader), 4u);
+   EXPECT_FALSE(fuse_sum_addend_m5(b.shader));
+}
+
+/* Unrelated outer FMA using the chain as its addend must not hide the chain. */
+TEST_F(Fp32Pipe, FactorCommonFmaUnderUnrelatedOuterFma)
+{
+   nir_def *k = input();
+   nir_def *c = input();
+   nir_def *acc = nir_ffma(&b, k, nir_fmul(&b, input(), input()), c);
+   acc = nir_ffma(&b, k, nir_fmul(&b, input(), input()), acc);
+   acc = nir_ffma(&b, input(), input(), acc);
+   output(acc);
+   check_fuse(true, 1e-5);
+   EXPECT_EQ(fp32(b.shader), 4u);
+}
+
+TEST_F(Fp32Pipe, FactorCommonFmaKeepsSharedAndPrecise)
+{
+   for (unsigned trial = 0; trial < 3; ++trial) {
+      nir_def *k = input();
+      nir_def *c = input();
+      if (trial == 1)
+         b.fp_math_ctrl = nir_fp_exact;
+      nir_def *p0 = nir_fmul(&b, input(), input());
+      nir_def *p1 = nir_fmul(&b, input(), input());
+      if (trial == 2)
+         b.fp_math_ctrl = nir_fp_no_reassoc | nir_fp_no_transform;
+      nir_def *acc = nir_ffma(&b, k, p0, c);
+      acc = nir_ffma(&b, k, p1, acc);
+      output(acc);
+      b.fp_math_ctrl = nir_fp_fast_math;
+      if (trial == 0)
+         output(p0);
+   }
+   check_fuse(false, 0);
+}
+
 } // namespace

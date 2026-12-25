@@ -1711,6 +1711,15 @@ lower_uvs_index(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
                    4));
       return true;
 
+   case nir_intrinsic_load_discard_rects_agx:
+      b->cursor = nir_instr_remove(&intrin->instr);
+      nir_def_rewrite_uses(
+         &intrin->def,
+         load_root(b, 1, 64,
+                   nir_imm_int(b, hk_root_descriptor_offset(draw.discard_rects)),
+                   8));
+      return true;
+
    default:
       return false;
    }

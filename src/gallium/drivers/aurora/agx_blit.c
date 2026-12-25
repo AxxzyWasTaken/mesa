@@ -922,9 +922,12 @@ agx_g17p_stencil_plane_blit_shape(const struct pipe_blit_info *info)
    const struct util_format_description *dst =
       util_format_description(info->dst.format);
 
+   /* glCopyImageSubData() asks for depth and stencil even if the images only
+    * have stencil. As in u_blitter, depth only counts if the destination has it.
+    */
    return util_format_has_stencil(src) && util_format_has_stencil(dst) &&
-          (!(info->mask & PIPE_MASK_Z) ||
-           (util_format_has_depth(src) && util_format_has_depth(dst)));
+          (!(info->mask & PIPE_MASK_Z) || !util_format_has_depth(dst) ||
+           util_format_has_depth(src));
 }
 
 /* AGX2 can average a 4x colour tile while storing it: the end-of-tile program
@@ -1099,7 +1102,7 @@ agx_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
          util_format_description(info->dst.format));
       if ((!src_has_depth || src->separate_stencil) &&
           (!dst_has_depth || dst->separate_stencil)) {
-         if (info->mask & PIPE_MASK_Z) {
+         if ((info->mask & PIPE_MASK_Z) && dst_has_depth) {
             struct pipe_blit_info depth = *info;
             depth.src.format = src->layout.format;
             depth.dst.format = dst->layout.format;
@@ -1336,8 +1339,9 @@ agx_blit_render(struct pipe_context *pipe, const struct pipe_blit_info *info)
    /* Legalize compression /before/ calling into u_blitter to avoid recursion.
     * u_blitter bans recursive usage.
     */
-   agx_legalize_compression(ctx, agx_resource(info->dst.resource),
-                            info->dst.format);
+   agx_legalize_render_compression(ctx, agx_resource(info->dst.resource),
+                                   info->dst.format, info->dst.level,
+                                   info->dst.box.z);
 
    agx_legalize_compression(ctx, agx_resource(info->src.resource),
                             info->src.format);
@@ -1493,11 +1497,8 @@ try_copy_via_blit(struct pipe_context *pctx, struct pipe_resource *dst,
    };
 
    /* snorm formats don't round trip, so don't use them for copies */
-   if (util_format_is_snorm(info.dst.format))
-      info.dst.format = util_format_snorm_to_sint(info.dst.format);
-
-   if (util_format_is_snorm(info.src.format))
-      info.src.format = util_format_snorm_to_sint(info.src.format);
+   info.dst.format = agx_snorm_copy_format(info.dst.format);
+   info.src.format = agx_snorm_copy_format(info.src.format);
 
    if (util_blitter_is_blit_supported(ctx->blitter, &info) &&
        info.dst.format == info.src.format) {
@@ -1581,12 +1582,14 @@ agx_resource_copy_region(struct pipe_context *pctx, struct pipe_resource *dst,
 
    agx_finish_late_resolve(agx_context(pctx));
 
-   if (agx_chip_g17_m5(agx_device(pctx->screen)->chip)) {
-      /* Copy through transfer maps, which synchronize with the GPU: G17G
-       * has no precompiled copy kernels (agx_launch_precomp refuses the
-       * batch), and a copy blit's render target is mostly outside the
-       * native PBE profile (mip levels, layers, most formats), so its batch
-       * would be dropped while the blit reported success. */
+   if (agx_chip_g17_m5(agx_device(pctx->screen)->chip) &&
+       util_res_sample_count(src) <= 1) {
+      /* M5 copies buffers and single-sample images through transfer maps,
+       * which synchronize with the GPU. The kernels that copy buffers on the
+       * other chips are refused there (agx_launch_precomp). Maps cannot copy a
+       * multisampled image: its map is a resolved image with one sample per
+       * pixel, so all samples of a pixel would come out equal. The blit below
+       * copies each sample. */
       util_resource_copy_region(pctx, dst, dst_level, dstx, dsty, dstz, src,
                                 src_level, src_box);
       return;

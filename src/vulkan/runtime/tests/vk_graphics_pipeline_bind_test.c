@@ -261,9 +261,262 @@ init_cmd(struct vk_command_buffer *cmd, struct vk_device *dev,
    reset_bind_log();
 }
 
+static void
+test_dynamic_graphics_state_copy_overlap(void)
+{
+   struct vk_vertex_input_state dst_vi, src_vi;
+   struct vk_sample_locations_state dst_sl, src_sl;
+   struct vk_dynamic_graphics_state dst, src;
+
+   memset(&dst_vi, 0, sizeof(dst_vi));
+   memset(&src_vi, 0, sizeof(src_vi));
+   memset(&dst_sl, 0, sizeof(dst_sl));
+   memset(&src_sl, 0, sizeof(src_sl));
+   memset(&dst, 0, sizeof(dst));
+   memset(&src, 0, sizeof(src));
+   dst.vi = &dst_vi;
+   src.vi = &src_vi;
+   dst.ms.sample_locations = &dst_sl;
+   src.ms.sample_locations = &src_sl;
+
+   /* Populate every copyable state group in src. */
+   for (unsigned s = 0; s < MESA_VK_DYNAMIC_GRAPHICS_STATE_ENUM_MAX; s++) {
+      if (s == MESA_VK_DYNAMIC_IA_PRIMITIVE_RESTART_INDEX ||
+          s == MESA_VK_DYNAMIC_RP_MULTIVIEW_MASK)
+         continue;
+      BITSET_SET(src.set, s);
+   }
+
+   src_vi.bindings_valid = BITFIELD_BIT(0) | BITFIELD_BIT(2);
+   src_vi.bindings[0] = (struct vk_vertex_binding_state){
+      .stride = 32, .input_rate = VK_VERTEX_INPUT_RATE_VERTEX, .divisor = 1 };
+   src_vi.bindings[2] = (struct vk_vertex_binding_state){
+      .stride = 16, .input_rate = VK_VERTEX_INPUT_RATE_INSTANCE, .divisor = 4 };
+   src_vi.attributes_valid = BITFIELD_BIT(0) | BITFIELD_BIT(3);
+   src_vi.attributes[0] = (struct vk_vertex_attribute_state){
+      .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT, .offset = 0 };
+   src_vi.attributes[3] = (struct vk_vertex_attribute_state){
+      .binding = 2, .format = VK_FORMAT_R32G32_SFLOAT, .offset = 8 };
+   src.vi_bindings_valid = src_vi.bindings_valid;
+   src.vi_binding_strides[0] = 32;
+   src.vi_binding_strides[2] = 16;
+
+   src.ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   src.ia.primitive_restart_enable = true;
+   src.ts.patch_control_points = 3;
+   src.ts.domain_origin = VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
+
+   src.vp.viewport_count = 1;
+   src.vp.viewports[0] = (VkViewport){ 0, 0, 1920, 1080, 0.0f, 1.0f };
+   src.vp.scissor_count = 1;
+   src.vp.scissors[0] = (VkRect2D){ { 0, 0 }, { 1920, 1080 } };
+   src.vp.depth_clip_negative_one_to_one = true;
+   src.vp.depth_clamp_mode = VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT;
+   src.vp.depth_clamp_range = (VkDepthClampRangeEXT){ 0.1f, 0.9f };
+
+   src.dr.enable = true;
+   src.dr.mode = VK_DISCARD_RECTANGLE_MODE_EXCLUSIVE_EXT;
+   src.dr.rectangle_count = 1;
+   src.dr.rectangles[0] = (VkRect2D){ { 4, 4 }, { 16, 16 } };
+
+   src.rs.rasterizer_discard_enable = false;
+   src.rs.depth_clamp_enable = true;
+   src.rs.depth_clip_enable = true;
+   src.rs.polygon_mode = VK_POLYGON_MODE_FILL;
+   src.rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   src.rs.front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+   src.rs.conservative_mode = VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT;
+   src.rs.extra_primitive_overestimation_size = 0.25f;
+   src.rs.rasterization_order_amd = VK_RASTERIZATION_ORDER_RELAXED_AMD;
+   src.rs.provoking_vertex = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+   src.rs.rasterization_stream = 1;
+   src.rs.depth_bias.enable = true;
+   src.rs.depth_bias.constant_factor = 1.5f;
+   src.rs.depth_bias.clamp = 0.5f;
+   src.rs.depth_bias.slope_factor = 2.0f;
+   src.rs.depth_bias.representation = VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT;
+   src.rs.depth_bias.exact = true;
+   src.rs.line.width = 2.0f;
+   src.rs.line.mode = VK_LINE_RASTERIZATION_MODE_RECTANGULAR;
+   src.rs.line.stipple.enable = true;
+   src.rs.line.stipple.factor = 3;
+   src.rs.line.stipple.pattern = 0x5555;
+
+   src.fsr.fragment_size = (VkExtent2D){ 2, 2 };
+   src.fsr.combiner_ops[0] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_MAX_KHR;
+   src.fsr.combiner_ops[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+
+   src.ms.rasterization_samples = VK_SAMPLE_COUNT_4_BIT;
+   src.ms.sample_mask = 0xf;
+   src.ms.alpha_to_coverage_enable = true;
+   src.ms.alpha_to_one_enable = false;
+   src.ms.sample_locations_enable = true;
+   src_sl.per_pixel = 4;
+   src_sl.grid_size = (VkExtent2D){ 1, 1 };
+   src_sl.locations[0] = (VkSampleLocationEXT){ 0.25f, 0.25f };
+   src_sl.locations[1] = (VkSampleLocationEXT){ 0.75f, 0.25f };
+   src_sl.locations[2] = (VkSampleLocationEXT){ 0.25f, 0.75f };
+   src_sl.locations[3] = (VkSampleLocationEXT){ 0.75f, 0.75f };
+
+   src.ds.depth.test_enable = true;
+   src.ds.depth.write_enable = true;
+   src.ds.depth.compare_op = VK_COMPARE_OP_LESS_OR_EQUAL;
+   src.ds.depth.bounds_test.enable = true;
+   src.ds.depth.bounds_test.min = 0.2f;
+   src.ds.depth.bounds_test.max = 0.8f;
+   src.ds.stencil.test_enable = true;
+   src.ds.stencil.front.op.fail = VK_STENCIL_OP_KEEP;
+   src.ds.stencil.front.op.pass = VK_STENCIL_OP_REPLACE;
+   src.ds.stencil.front.op.depth_fail = VK_STENCIL_OP_INVERT;
+   src.ds.stencil.front.op.compare = VK_COMPARE_OP_EQUAL;
+   src.ds.stencil.back.op.fail = VK_STENCIL_OP_ZERO;
+   src.ds.stencil.back.op.pass = VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+   src.ds.stencil.back.op.depth_fail = VK_STENCIL_OP_DECREMENT_AND_WRAP;
+   src.ds.stencil.back.op.compare = VK_COMPARE_OP_NOT_EQUAL;
+   src.ds.stencil.front.compare_mask = 0xff;
+   src.ds.stencil.back.compare_mask = 0x0f;
+   src.ds.stencil.front.write_mask = 0x33;
+   src.ds.stencil.back.write_mask = 0xcc;
+   src.ds.stencil.front.reference = 7;
+   src.ds.stencil.back.reference = 9;
+
+   src.cb.logic_op_enable = true;
+   src.cb.logic_op = VK_LOGIC_OP_XOR;
+   src.cb.attachment_count = 2;
+   src.cb.color_write_enables = 0x3;
+   for (unsigned a = 0; a < 2; a++) {
+      src.cb.attachments[a] = (struct vk_color_blend_attachment_state){
+         .blend_enable = a == 0,
+         .src_color_blend_factor = VK_BLEND_FACTOR_SRC_ALPHA,
+         .dst_color_blend_factor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+         .color_blend_op = VK_BLEND_OP_ADD,
+         .src_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+         .dst_alpha_blend_factor = VK_BLEND_FACTOR_ZERO,
+         .alpha_blend_op = VK_BLEND_OP_ADD,
+         .write_mask = 0xf,
+         .dst_premultiplied = true,
+         .src_premultiplied = false,
+         .blend_overlap = VK_BLEND_OVERLAP_CONJOINT_EXT,
+         .clamp_results = true,
+      };
+   }
+   src.cb.blend_constants[0] = 0.1f;
+   src.cb.blend_constants[1] = 0.2f;
+   src.cb.blend_constants[2] = 0.3f;
+   src.cb.blend_constants[3] = 0.4f;
+
+   src.rp.attachments = 0x5;
+   src.ial.color_attachment_count = 2;
+   memset(src.ial.color_map, MESA_VK_ATTACHMENT_UNUSED,
+          sizeof(src.ial.color_map));
+   src.ial.color_map[0] = 1;
+   src.ial.color_map[1] = 0;
+   src.ial.depth_att = 2;
+   src.ial.stencil_att = 3;
+   memset(src.cal.color_map, MESA_VK_ATTACHMENT_UNUSED,
+          sizeof(src.cal.color_map));
+   src.cal.color_map[0] = 0;
+   src.cal.color_map[1] = 1;
+   src.feedback_loops = VK_IMAGE_ASPECT_COLOR_BIT;
+
+   /* 1. Partial overlap (new_in_dst != 0): seed just RS_CULL_MODE in dst. */
+   BITSET_SET(dst.set, MESA_VK_DYNAMIC_RS_CULL_MODE);
+   dst.rs.cull_mode = VK_CULL_MODE_BACK_BIT;
+   vk_dynamic_graphics_state_copy(&dst, &src);
+   assert(dst.generation == 1);
+   assert(!BITSET_TEST(dst.dirty, MESA_VK_DYNAMIC_RS_CULL_MODE));
+   assert(BITSET_TEST(dst.dirty, MESA_VK_DYNAMIC_VI));
+   assert(BITSET_TEST(dst.dirty, MESA_VK_DYNAMIC_DS_STENCIL_OP));
+   assert(BITSET_TEST(dst.dirty, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS));
+   assert(BITSET_TEST(dst.dirty, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED));
+   assert(BITSET_TEST(dst.dirty, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP));
+   assert(dst_vi.bindings[2].divisor == 4);
+   assert(dst.ds.stencil.back.op.compare == VK_COMPARE_OP_NOT_EQUAL);
+
+   /* 2. Full subset overlap (all_in_dst == true) no-op: nothing changes. */
+   vk_dynamic_graphics_state_clear_dirty(&dst);
+   BITSET_ZERO(dst.changed_since_pipeline_bind);
+   uint64_t gen = dst.generation;
+   vk_dynamic_graphics_state_copy(&dst, &src);
+   assert(dst.generation == gen);
+   assert(!vk_dynamic_graphics_state_any_dirty(&dst));
+   for (unsigned w = 0; w < ARRAY_SIZE(dst.changed_since_pipeline_bind); w++)
+      assert(dst.changed_since_pipeline_bind[w] == 0);
+
+   /* 3. Single-field mutations inside multi-field states under all_in_dst. */
+   src_vi.attributes[3].offset = 12;
+   vk_dynamic_graphics_state_copy(&dst, &src);
+   assert(dst.generation == gen + 1);
+   assert(BITSET_TEST(dst.dirty, MESA_VK_DYNAMIC_VI));
+   assert(BITSET_TEST(dst.changed_since_pipeline_bind, MESA_VK_DYNAMIC_VI));
+   assert(dst_vi.attributes[3].offset == 12);
+
+   vk_dynamic_graphics_state_clear_dirty(&dst);
+   BITSET_ZERO(dst.changed_since_pipeline_bind);
+   gen = dst.generation;
+   src.ds.stencil.back.op.compare = VK_COMPARE_OP_ALWAYS;
+   vk_dynamic_graphics_state_copy(&dst, &src);
+   assert(dst.generation == gen + 1);
+   assert(BITSET_TEST(dst.dirty, MESA_VK_DYNAMIC_DS_STENCIL_OP));
+   assert(dst.ds.stencil.back.op.compare == VK_COMPARE_OP_ALWAYS);
+
+   vk_dynamic_graphics_state_clear_dirty(&dst);
+   BITSET_ZERO(dst.changed_since_pipeline_bind);
+   gen = dst.generation;
+   src.ial.stencil_att = 5;
+   vk_dynamic_graphics_state_copy(&dst, &src);
+   assert(dst.generation == gen + 1);
+   assert(BITSET_TEST(dst.dirty, MESA_VK_DYNAMIC_INPUT_ATTACHMENT_MAP));
+   assert(dst.ial.stencil_att == 5);
+
+   /* 4. preserve_adv_op under all_in_dst == true: advanced blend op in dst
+    * must be preserved when src sets CB_BLEND_EQUATIONS without
+    * CB_BLEND_ADVANCED. */
+   dst.cb.attachments[0].color_blend_op = VK_BLEND_OP_MULTIPLY_EXT;
+   dst.cb.attachments[0].alpha_blend_op = VK_BLEND_OP_MULTIPLY_EXT;
+   BITSET_CLEAR(src.set, MESA_VK_DYNAMIC_CB_BLEND_ADVANCED);
+   src.cb.attachments[0].color_blend_op = VK_BLEND_OP_SUBTRACT;
+   src.cb.attachments[0].alpha_blend_op = VK_BLEND_OP_SUBTRACT;
+   vk_dynamic_graphics_state_clear_dirty(&dst);
+   BITSET_ZERO(dst.changed_since_pipeline_bind);
+   gen = dst.generation;
+   vk_dynamic_graphics_state_copy(&dst, &src);
+   assert(dst.cb.attachments[0].color_blend_op == VK_BLEND_OP_MULTIPLY_EXT);
+   assert(dst.cb.attachments[0].alpha_blend_op == VK_BLEND_OP_MULTIPLY_EXT);
+   assert(dst.generation == gen);
+   assert(!BITSET_TEST(dst.dirty, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS));
+
+   /* 5. Zero-attachment partial overlap: dirty set via src->set & ~dst_set,
+    * changed_since_pipeline_bind stays clear when loop runs 0 iterations. */
+   memset(&dst, 0, sizeof(dst));
+   memset(&src, 0, sizeof(src));
+   dst.vi = &dst_vi;
+   src.vi = &src_vi;
+   dst.ms.sample_locations = &dst_sl;
+   src.ms.sample_locations = &src_sl;
+   BITSET_SET(dst.set, MESA_VK_DYNAMIC_RS_CULL_MODE);
+   BITSET_SET(src.set, MESA_VK_DYNAMIC_RS_CULL_MODE);
+   BITSET_SET(src.set, MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT);
+   BITSET_SET(src.set, MESA_VK_DYNAMIC_CB_BLEND_ENABLES);
+   BITSET_SET(src.set, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS);
+   BITSET_SET(src.set, MESA_VK_DYNAMIC_CB_WRITE_MASKS);
+   src.cb.attachment_count = 0;
+   vk_dynamic_graphics_state_copy(&dst, &src);
+   assert(BITSET_TEST(dst.dirty, MESA_VK_DYNAMIC_CB_BLEND_ENABLES));
+   assert(BITSET_TEST(dst.dirty, MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS));
+   assert(BITSET_TEST(dst.dirty, MESA_VK_DYNAMIC_CB_WRITE_MASKS));
+   assert(!BITSET_TEST(dst.changed_since_pipeline_bind,
+                       MESA_VK_DYNAMIC_CB_BLEND_ENABLES));
+   assert(!BITSET_TEST(dst.changed_since_pipeline_bind,
+                       MESA_VK_DYNAMIC_CB_BLEND_EQUATIONS));
+   assert(!BITSET_TEST(dst.changed_since_pipeline_bind,
+                       MESA_VK_DYNAMIC_CB_WRITE_MASKS));
+}
+
 int
 main(void)
 {
+   test_dynamic_graphics_state_copy_overlap();
    struct vk_instance inst = { 0 };
    vk_object_base_init(NULL, &inst.base, VK_OBJECT_TYPE_INSTANCE);
    inst.alloc = *vk_default_allocator();

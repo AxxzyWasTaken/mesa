@@ -184,11 +184,10 @@ hk_g17p_compression_depth_format(VkFormat format)
           format == VK_FORMAT_D32_SFLOAT_S8_UINT;
 }
 
-/* Depth/stencil formats admitted on AGX3B / Gen9 (G15G/S/C, G16G, G17P).
- * Covers all single-plane and split ZLS formats: D16_UNORM, D32_SFLOAT,
- * D32_SFLOAT_S8_UINT, D16_UNORM_S8_UINT, and standalone S8_UINT. Kept separate
- * from hk_g17p_compression_depth_format() so AGX3C / Gen10 policies stay
- * unchanged. */
+/* Depth/stencil formats admitted for single-sample ZLS compression on AGX3B /
+ * Gen9 (G15G/S/C, G16G, G17P) and HAL300 / Gen10 (M5, G18G). Covers all
+ * single-plane and split ZLS formats: D16_UNORM, D32_SFLOAT,
+ * D32_SFLOAT_S8_UINT, D16_UNORM_S8_UINT, and standalone S8_UINT. */
 static inline bool
 hk_agx3b_compression_depth_stencil_format(VkFormat format)
 {
@@ -242,6 +241,34 @@ hk_format_mutable_class_always_compatible(VkFormat format)
 /* Mesa-private WSI image marker (src/vulkan/wsi/wsi_common_private.h). */
 #define HK_G17P_WSI_IMAGE_CREATE_INFO_MESA ((VkStructureType)1000001002)
 
+/* Whether a VkImageCreateInfo chain makes an image that is shared (external
+ * memory, WSI) and so keeps its plain layout contract. Read each header field
+ * by copy: the chain's structures have other types, and Mesa builds with
+ * strict aliasing (gcc -O2 dropped the stores of a stack chain). Copy pNext
+ * straight into next: through a copied VkBaseInStructure, GCC 16's points-to
+ * analysis loses the chain and drops its stores again. */
+static inline bool
+hk_image_chain_is_shared(const void *chain)
+{
+   for (const void *next = chain; next;) {
+      VkStructureType type;
+      const void *following;
+      memcpy(&type, next, sizeof(type));
+      memcpy(&following, (const char *)next + offsetof(VkBaseInStructure, pNext),
+             sizeof(following));
+      if (type == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
+         VkExternalMemoryImageCreateInfo external;
+         memcpy(&external, next, sizeof(external));
+         if (external.handleTypes)
+            return true;
+      }
+      if (type == HK_G17P_WSI_IMAGE_CREATE_INFO_MESA)
+         return true;
+      next = following;
+   }
+   return false;
+}
+
 /* Whether plane `plane` of an image created with `info` is compressed on
  * `chip`. There is no opt-out: every eligible HAL200 image takes the
  * compressed path. The generic hk_can_compress() checks (sparse,
@@ -279,27 +306,8 @@ hk_hal200_compression_eligible(enum agx_chip chip, uint32_t chip_id,
    const bool color = color_1_8b || color_16b;
    const bool depth = hk_agx3b_compression_depth_stencil_format(info->format);
 
-   /* Shared images keep their plain layout contract. Read each header field
-    * by copy: the chain's structures have other types, and Mesa builds with
-    * strict aliasing (gcc -O2 dropped the stores of a stack chain). Copy pNext
-    * straight into next: through a copied VkBaseInStructure, GCC 16's
-    * points-to analysis loses the chain and drops its stores again. */
-   for (const void *next = info->pNext; next;) {
-      VkStructureType type;
-      const void *following;
-      memcpy(&type, next, sizeof(type));
-      memcpy(&following, (const char *)next + offsetof(VkBaseInStructure, pNext),
-             sizeof(following));
-      if (type == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
-         VkExternalMemoryImageCreateInfo external;
-         memcpy(&external, next, sizeof(external));
-         if (external.handleTypes)
-            return false;
-      }
-      if (type == HK_G17P_WSI_IMAGE_CREATE_INFO_MESA)
-         return false;
-      next = following;
-   }
+   if (hk_image_chain_is_shared(info->pNext))
+      return false;
 
    VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
@@ -717,30 +725,14 @@ hk_m5_color_compression_eligible(enum agx_chip chip, unsigned plane,
    if (!agx_chip_hal300_path(chip) || plane != 0 || !info)
       return false;
 
-   /* Read the chain as hk_g17p_compression_eligible() does. */
-   for (const void *next = info->pNext; next;) {
-      VkStructureType type;
-      const void *following;
-      memcpy(&type, next, sizeof(type));
-      memcpy(&following, (const char *)next + offsetof(VkBaseInStructure, pNext),
-             sizeof(following));
-      if (type == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
-         VkExternalMemoryImageCreateInfo external;
-         memcpy(&external, next, sizeof(external));
-         if (external.handleTypes)
-            return false;
-      }
-      if (type == HK_G17P_WSI_IMAGE_CREATE_INFO_MESA)
-         return false;
-      next = following;
-   }
+   if (hk_image_chain_is_shared(info->pNext))
+      return false;
 
    /* B10G11R11_UFLOAT_PACK32 too on HAL300 (M5 and G18G): both keep the tile
     * word as a packed float and store it through the format's own class
     * (agx_rg11b10_tile_is_packed_float()), preserving NaN and infinity. */
    const bool color_1_8b = hk_g17p_compression_color_format(info->format) ||
-                           (agx_chip_hal300_path(chip) &&
-                            info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+                           info->format == VK_FORMAT_B10G11R11_UFLOAT_PACK32;
    const bool color_16b = hk_g17p_compression_color_format_16b(info->format);
    if (!color_1_8b && !color_16b)
       return false;
@@ -892,28 +884,6 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
           !(info->usage & ~allowed_usage);
 }
 
-/* Storage compression bit of the R16 UNORM, SNORM, UINT and SINT
- * storage images (hk_m5_storage_compression_eligible() in hk_image.c).
- *
- * It is clear in the default, so these images stay plain. A single-channel
- * 16-bit texel saves little bandwidth compressed, while every shader store
- * merges into a compressed tile and every read decodes one. Images of this
- * class are typically small screen-space targets that a shader writes and
- * a later pass samples many times per pixel (Cyberpunk 2077's screen-space
- * reflection march point-samples a 640x400 R16_UNORM image about a hundred
- * times per pixel), and sampling a compressed image of this class that
- * heavily is slow on this GPU. R16F (bit 2) is a separate class and keeps
- * compressing. */
-#define HK_M5_STORAGE_R16 (1u << 10)
-/* Page-aligned 2D arrays and cube maps (1-8 byte texels,
- * <= HK_M5_STORE_MAX_SLICES layers) with Gen10 compressed storage PBE
- * (single-level on 3D-lowered parts; mipmapped B10G11R11_UFLOAT_PACK32 on
- * parts with agx_chip_m5_layer_operand()). */
-#define HK_M5_STORAGE_LAYERED (1u << 15)
-
-/* Every M5 storage compression class (bits 0-15), less R16. */
-#define HK_M5_STORAGE_COMPRESSION_DEFAULT (0xffffu & ~HK_M5_STORAGE_R16)
-
 /* M5 lossless compression of depth attachments.
  *
  * The native HAL300 framebuffer setup sets ZLS control bits 2 and
@@ -925,11 +895,12 @@ hk_m5_msaa_color_compression_eligible(enum agx_chip chip, unsigned plane,
  * copy paths write it through its R16/R32_UINT colour alias with the
  * compressed PBE.
  *
- * Admitted: D16_UNORM, D32_SFLOAT and both planes of D32_SFLOAT_S8_UINT
- * (stencil is read through its R8_UINT alias and copied through the same
- * graphics path), one mip, one sample (single-layer and layered 2D arrays,
- * cube-compatible ones included), a depth attachment, and otherwise only
- * sampled, input-attachment, feedback-loop and transfer usages. A cube map
+ * Admitted: D16_UNORM, D32_SFLOAT, both planes of D32_SFLOAT_S8_UINT and
+ * D16_UNORM_S8_UINT, and standalone S8_UINT (stencil is read through its
+ * R8_UINT alias and copied through the same graphics path), one mip, one
+ * sample (single-layer and layered 2D arrays, cube-compatible ones included),
+ * a depth/stencil attachment, and otherwise only sampled, input-attachment,
+ * feedback-loop and transfer usages. A cube map
  * is a six-layer array to every writer (ZLS renders one face at a time) and
  * its cube views read through the same Gen10 texture descriptor as colour
  * cube maps, which this file's colour policy already compresses; vkd3d-proton
@@ -942,28 +913,15 @@ static inline bool
 hk_m5_depth_compression_eligible(enum agx_chip chip, unsigned plane,
                                  const VkImageCreateInfo *info)
 {
+   const bool split_ds =
+      info && (info->format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+               info->format == VK_FORMAT_D16_UNORM_S8_UINT);
    if (!agx_chip_hal300_path(chip) || !info ||
-       (plane != 0 && !(plane == 1 &&
-                        info->format == VK_FORMAT_D32_SFLOAT_S8_UINT)))
+       (plane != 0 && !(plane == 1 && split_ds)))
       return false;
 
-   /* Read the chain as hk_g17p_compression_eligible() does. */
-   for (const void *next = info->pNext; next;) {
-      VkStructureType type;
-      const void *following;
-      memcpy(&type, next, sizeof(type));
-      memcpy(&following, (const char *)next + offsetof(VkBaseInStructure, pNext),
-             sizeof(following));
-      if (type == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
-         VkExternalMemoryImageCreateInfo external;
-         memcpy(&external, next, sizeof(external));
-         if (external.handleTypes)
-            return false;
-      }
-      if (type == HK_G17P_WSI_IMAGE_CREATE_INFO_MESA)
-         return false;
-      next = following;
-   }
+   if (hk_image_chain_is_shared(info->pNext))
+      return false;
 
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
@@ -989,12 +947,17 @@ hk_m5_depth_compression_eligible(enum agx_chip chip, unsigned plane,
           (info->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
           !(info->usage & ~allowed_usage) && info->extent.width >= 16 &&
           info->extent.height >= 16 &&
-          hk_g17p_compression_depth_format(info->format);
+          hk_agx3b_compression_depth_stencil_format(info->format);
 }
 
-/* Stage-one experiment: native ZLS plus texture reads, no PBE destination.
- * The capability is advertised only by an explicitly enabled private kernel.
- * Transfer/image-copy and additional image semantics require separate gates.
+/* HAL300 2x/4x MSAA depth/stencil compression for ZLS and read-only texture
+ * paths (no TRANSFER_DST_BIT PBE write destination). Gated on kernel support
+ * via DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION (and
+ * DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION for plane 1). Admits
+ * real-world non-shared creation flags (placed ALIAS, MUTABLE_FORMAT,
+ * EXTENDED_USAGE, SAMPLE_LOCATIONS_COMPATIBLE_DEPTH, capture/replay) and
+ * transient / transfer-src / feedback-loop usages, while keeping input
+ * attachments and shared images plain.
  */
 static inline bool
 hk_m5_depth_msaa_compression_eligible(enum agx_chip chip, unsigned plane,
@@ -1002,8 +965,16 @@ hk_m5_depth_msaa_compression_eligible(enum agx_chip chip, unsigned plane,
                                      uint64_t kernel_features)
 {
    const uint64_t capability = DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION;
+   const VkImageCreateFlags allowed_flags =
+      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+      VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+      VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT |
+      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    const VkImageUsageFlags allowed_usage =
-      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+      VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+      VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
    /* The stencil plane of D32_SFLOAT_S8_UINT compresses with depth where the
     * kernel admits compressed multisample stencil. */
    const bool plane_ok =
@@ -1011,12 +982,14 @@ hk_m5_depth_msaa_compression_eligible(enum agx_chip chip, unsigned plane,
       (plane == 1 && info && info->format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
        (kernel_features & DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION));
    return (kernel_features & capability) &&
-          agx_chip_hal300_path(chip) && plane_ok && info && !info->pNext &&
+          agx_chip_hal300_path(chip) && plane_ok && info &&
+          !hk_image_chain_is_shared(info->pNext) &&
           info->imageType == VK_IMAGE_TYPE_2D && info->extent.depth == 1 &&
           info->arrayLayers == 1 && info->mipLevels == 1 &&
           (info->samples == VK_SAMPLE_COUNT_2_BIT ||
            info->samples == VK_SAMPLE_COUNT_4_BIT) &&
-          info->tiling == VK_IMAGE_TILING_OPTIMAL && info->flags == 0 &&
+          info->tiling == VK_IMAGE_TILING_OPTIMAL &&
+          !(info->flags & ~allowed_flags) &&
           (info->usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) &&
           !(info->usage & ~allowed_usage) && info->extent.width >= 16 &&
           info->extent.height >= 16 &&
@@ -1024,19 +997,37 @@ hk_m5_depth_msaa_compression_eligible(enum agx_chip chip, unsigned plane,
            info->format == VK_FORMAT_D32_SFLOAT_S8_UINT);
 }
 
-/* Private transfer qualification: preserve the stage-one shape and capability
- * checks while admitting only the complete DS/sampled/transfer usage set.
- * Stencil stays plain; its sole permitted extension excludes sampled usage.
+/* HAL300 2x/4x MSAA depth/stencil transfer-destination compression.
+ *
+ * Plane 0 (D32_SFLOAT / D32_SFLOAT_S8_UINT depth) copies through its R32_UINT
+ * alias, which agx_pbe_agx3_2d_multisample_pack() supports in Gen10 compressed
+ * MSAA mode, so any real-world usage/flag subset accepted by
+ * hk_m5_depth_msaa_compression_eligible() plus TRANSFER_DST_BIT is eligible.
+ *
+ * Plane 1 (S8_UINT stencil -> R8_UINT) is not in Gen10 compressed MSAA PBE
+ * yet, so it preserves the narrow stage-one qualification (exact DS | SAMPLED |
+ * TRANSFER_SRC | TRANSFER_DST with flags == 0 and no non-sampled separate
+ * stencil usage).
  */
 static inline bool
 hk_m5_depth_msaa_transfer_eligible(enum agx_chip chip, unsigned plane,
                                   const VkImageCreateInfo *info,
                                   uint64_t kernel_features)
 {
+   if (!info || !(info->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+      return false;
+
+   if (plane == 0) {
+      VkImageCreateInfo base = *info;
+      base.usage &= ~VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      return hk_m5_depth_msaa_compression_eligible(chip, 0, &base,
+                                                   kernel_features);
+   }
+
    const VkImageUsageFlags usage =
       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-   if (!info || info->usage != usage)
+   if (info->usage != usage || info->flags != 0)
       return false;
 
    if (info->pNext) {

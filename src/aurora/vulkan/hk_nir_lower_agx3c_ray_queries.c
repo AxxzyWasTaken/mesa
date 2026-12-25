@@ -242,7 +242,11 @@ struct m5_rq_vars {
    bool needs_sw;
    bool eager_launch;
    bool cand_in_scs;
+   /* The committed hit's payload stays in the lane's section-10 record, and
+    * committed_t_in_scs its t as well. A candidate loop tests every candidate
+    * against the committed t, so there t is closest.t instead. */
    bool committed_in_scs;
+   bool committed_t_in_scs;
 
    /* Hardware intersector state (non-NULL only when hw != NULL).
     * hw_meta packs: [7:0] cand_idx, [15:8] cand_count, [16] suspended,
@@ -1420,23 +1424,26 @@ m5_record_opaque(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
 {
    struct m5_hit_vars *cl = &vars->closest;
    rq_store(b, index, cl->kind, nir_imm_int(b, M5_HIT_TRIANGLE));
-   if (vars->committed_in_scs)
+   if (vars->committed_t_in_scs)
       return;
 
    rq_store(b, index, cl->opaque, nir_imm_true(b));
    nir_def *addr = nir_iadd_imm(b, nir_iadd(b, warp, nir_ishl_imm(b, lane, 5)),
                                 HK_M5_RT_S10_COMMITTED_B);
+   /* The callback has already written the record itself. */
+   const bool load_payload = !vars->committed_in_scs;
    if (site->committed_c0_full || site->committed_c0_t) {
-      nir_def *c0 = m5_scs_load(b, site->committed_c0_full ? 4 : 1, addr);
+      const bool full = load_payload && site->committed_c0_full;
+      nir_def *c0 = m5_scs_load(b, full ? 4 : 1, addr);
       nir_def *t = nir_channel(b, c0, 0);
       rq_store(b, index, cl->t,
                nir_bcsel(b, dir_sub, nir_fmul_imm(b, t, M5_SUBNORMAL_DIR_SCALE), t));
-      if (site->committed_c0_full) {
+      if (full) {
          rq_store(b, index, cl->barycentrics, nir_channels(b, c0, 0x6));
          rq_store(b, index, cl->primitive, nir_channel(b, c0, 3));
       }
    }
-   if (site->committed_c1) {
+   if (load_payload && site->committed_c1) {
       nir_def *c1 = m5_scs_load(b, 4, nir_iadd_imm(b, addr, 16));
       rq_store(b, index, cl->geometry, nir_channel(b, c1, 0));
       rq_store(b, index, cl->frontface,
@@ -1703,7 +1710,7 @@ m5_hw_launch(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
          {
             rq_store(b, index, vars->active, nir_imm_false(b));
             /* A first-batch final hit still needs its direction scale. */
-            if (vars->committed_in_scs)
+            if (vars->committed_t_in_scs)
                rq_store(b, index, vars->hw_meta,
                         nir_bcsel(b, dir_sub, nir_imm_int(b, M5_HW_META_DIR_SUB),
                                   nir_imm_int(b, 0)));
@@ -1782,7 +1789,7 @@ m5_committed_t(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
    nir_def *initial = rq_load(b, index, vars->closest.t);
    /* With triangles disabled and first-hit termination, the first valid
     * generate ends traversal. No live candidate can have a previous hit. */
-   if (!vars->committed_in_scs ||
+   if (!vars->committed_t_in_scs ||
        (!c0 && m5_skip_triangles(&vars->site) &&
         (vars->site.flag_bits.ones & SpvRayFlagsTerminateOnFirstHitKHRMask)))
       return initial;
@@ -2689,8 +2696,21 @@ lower_rq_confirm_intersection(nir_builder *b, nir_def *index,
                               const struct hk_m5_rt_hw_config *hw,
                               struct m5_scs_cand_cache *cache)
 {
-   assert(!vars->committed_in_scs);
-   if (vars->cand_in_scs) {
+   assert(!vars->committed_t_in_scs);
+   if (vars->committed_in_scs) {
+      /* Candidate and committed records share one layout, so the hit moves
+       * between them unchanged and only its t enters a register. */
+      struct m5_hit_vars *cl = &vars->closest;
+      nir_def *addr = m5_committed_addr(b, hw);
+      rq_store(b, index, cl->kind, nir_imm_int(b, M5_HIT_TRIANGLE));
+      nir_def *raw_t = m5_scs_cand_load_t_raw(b, index, vars, hw, cache);
+      if (site->committed_c0_full)
+         m5_scs_store(b, m5_scs_cand_load_c0_vec4(b, index, vars, hw, cache), addr);
+      if (site->committed_c1)
+         m5_scs_store(b, m5_scs_cand_load_c1_vec4(b, index, vars, hw, cache),
+                      nir_iadd_imm(b, addr, 16));
+      rq_store(b, index, cl->t, m5_scale_t_from_hw(b, raw_t, cache->meta));
+   } else if (vars->cand_in_scs) {
       struct m5_hit_vars *cl = &vars->closest;
       rq_store(b, index, cl->kind, nir_imm_int(b, M5_HIT_TRIANGLE));
       rq_store(b, index, cl->opaque, nir_imm_false(b));
@@ -2731,6 +2751,26 @@ m5_generate_from_scs(nir_builder *b, nir_def *index, struct m5_rq_vars *vars,
    struct m5_hit_vars *cl = &vars->closest;
    rq_store(b, index, cl->kind, nir_imm_int(b, M5_HIT_AABB));
    rq_store(b, index, cl->t, t);
+   if (vars->committed_in_scs) {
+      /* A generated hit has no barycentrics, and closest.t holds its t. The
+       * flags of an AABB candidate have neither the front-face bit nor a leaf
+       * address. Clear the leaf's high half too: the callback stores the
+       * instance word there whole. */
+      nir_def *addr = m5_committed_addr(b, hw);
+      if (site->committed_c0_full)
+         m5_scs_store(b, m5_scs_cand_load_prim(b, index, vars, hw, cache),
+                      nir_iadd_imm(b, addr, 12));
+      if (site->committed_c1) {
+         nir_def *c1 = m5_scs_cand_load_c1_vec4(b, index, vars, hw, cache);
+         m5_scs_store(b,
+                      nir_vec4(b, nir_channel(b, c1, 0), nir_channel(b, c1, 1),
+                               nir_channel(b, c1, 2),
+                               nir_iand_imm(b, nir_channel(b, c1, 3),
+                                            HK_M5_RT_S10_INST_HI_MASK)),
+                      nir_iadd_imm(b, addr, 16));
+      }
+      return;
+   }
    rq_store(b, index, cl->frontface, nir_imm_false(b));
    rq_store(b, index, cl->leaf_tag, nir_imm_int64(b, 0));
    if (site->committed_c0_full)
@@ -2764,7 +2804,7 @@ lower_rq_generate_intersection(nir_builder *b, nir_def *index,
       /* Loads created inside this conditional do not dominate subsequent
        * candidate reads in the original block. Reuse only incoming entries. */
       struct m5_scs_cand_cache local = *cache;
-      assert(!vars->committed_in_scs);
+      assert(!vars->committed_t_in_scs);
       if (vars->cand_in_scs) {
          m5_generate_from_scs(b, index, vars, site, hw, &local, t);
       } else {
@@ -2795,7 +2835,10 @@ lower_rq_load(nir_builder *b, nir_def *index, nir_intrinsic_instr *instr,
    nir_def *c0 = NULL, *c1 = NULL;
    uint32_t fields = m5_scs_fields_for_load(val, false);
    if (committed && vars->committed_in_scs) {
-      if (fields & M5_CAND_C0_FIELDS) {
+      uint32_t c0_fields = M5_CAND_C0_FIELDS;
+      if (!vars->committed_t_in_scs)
+         c0_fields &= ~M5_CAND_F_T;
+      if (fields & c0_fields) {
          if (!comm->c0)
             comm->c0 = m5_committed_load(b, vars, hw, 0,
                                          vars->site.committed_c0_full ? 4 : 1);
@@ -4341,12 +4384,16 @@ add_query(nir_shader *shader, nir_variable *var, struct hash_table *ht,
                      cand_in_scs, shared_sw, short_stack && needs_sw && !use_hw);
    /* Even disjoint traversals may read both results after the second launch.
     * Only coalescing proves the entire hit lifetime fits in one lane record.
-    * Restrict to opaque-only queries (no candidate loop) so Section 10 remains
-    * read-only from shader code without per-candidate SCS traffic in any-hit
-    * or procedural loops. */
+    *
+    * An any-hit or procedural loop would otherwise carry the payload in up to
+    * 17 halves across every candidate the shader runs. It writes the record
+    * only for a hit the shader accepts, with the vectors that it had to load
+    * for the copy anyway. Such a loop needs the committed t in a register for
+    * each candidate, so a query that reads no more than t has nothing to gain. */
+   const bool payload = u.uses_comm_c0_full || u.uses_comm_c1;
    vars->committed_in_scs = single_query && !needs_sw && !is_array &&
-      !site.needs_candidates &&
-      (u.uses_comm_c0_full || u.uses_comm_c1 || u.uses_comm_c0_t);
+      (payload || (u.uses_comm_c0_t && !site.needs_candidates));
+   vars->committed_t_in_scs = vars->committed_in_scs && !site.needs_candidates;
    vars->qid = ++(*next_qid);
    _mesa_hash_table_insert(ht, var, vars);
 }

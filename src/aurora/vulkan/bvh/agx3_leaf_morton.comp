@@ -2,11 +2,16 @@
  * SPDX-License-Identifier: MIT
  *
  * The common fused leaf and Morton pass, with bounds of instances from the
- * child boxes of GEN1 root nodes. A GEN1 reference is the address of the image,
- * so there is no VK_BVH_AS_ADDRESS.
+ * child boxes of native root nodes. A GEN1 reference is the address of the
+ * image; an M5 image starts at the reference rounded up to its 1 KiB alignment
+ * (hk_as_native_va()).
  */
 #version 460
 #include "vk_bvh_defines.h"
 #define VK_USED_BUILD_FLAGS VK_LEAF_MORTON_BUILD_FLAGS
+#ifdef HK_M5_LEAF_MORTON
+#include "../../libagx/agx3c_as_metadata.h"
+#define VK_BVH_AS_ADDRESS(reference) LIBAGX_M5_AS_IMAGE_ADDRESS(reference)
+#endif
 #include "agx3_instance_bounds.h"
 #include "leaf_morton.h"

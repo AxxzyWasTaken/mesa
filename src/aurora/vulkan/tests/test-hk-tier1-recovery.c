@@ -65,6 +65,8 @@ fail(int line, const char *cond)
  * for the others. */
 static __thread bool app_thread;
 static unsigned app_compiles, other_compiles;
+/* Those of app_compiles that built Tier 1 of an application's shader. */
+static unsigned app_full_compiles;
 static bool refuse_tier1;
 /* While set, no background compile of a compute shader gets any further. */
 static bool hold_compute;
@@ -73,6 +75,8 @@ static bool
 begin_compile(const nir_shader *nir, const struct agx_shader_key *key)
 {
    p_atomic_inc(app_thread ? &app_compiles : &other_compiles);
+   if (app_thread && !key->fast_compile && !nir->info.internal)
+      p_atomic_inc(&app_full_compiles);
    while (!app_thread && nir->info.stage == MESA_SHADER_COMPUTE &&
           p_atomic_read(&hold_compute))
       os_time_sleep(1000);
@@ -134,6 +138,10 @@ enum run_kind {
    NORMAL,
    REPLAY,
 };
+
+/* Few enough jobs for the tests to go past the limit. */
+#define MAX_JOBS 256u
+static bool default_limit;
 
 static void
 begin_run(enum run_kind kind, const void *cache_data, size_t cache_size)
@@ -206,6 +214,10 @@ begin_run(enum run_kind kind, const void *cache_data, size_t cache_size)
    run.gdpa = (PFN_vkGetDeviceProcAddr)gipa(run.instance, "vkGetDeviceProcAddr");
    run.dev = hk_device_from_handle(run.device);
    CHECK(run.dev->reopt.enabled == (kind != REPLAY));
+   CHECK(run.dev->reopt.max_jobs == HK_REOPT_MAX_PENDING_JOBS &&
+         run.dev->reopt.max_bytes >= hk_reopt_max_pending_bytes(0));
+   if (!default_limit)
+      run.dev->reopt.max_jobs = MAX_JOBS;
 
    run.paused = kind == INTERRUPTED;
    if (run.paused) {
@@ -261,6 +273,7 @@ begin_run(enum run_kind kind, const void *cache_data, size_t cache_size)
          VK_SUCCESS);
 
    p_atomic_set(&app_compiles, 0);
+   p_atomic_set(&app_full_compiles, 0);
    p_atomic_set(&other_compiles, 0);
 }
 
@@ -855,7 +868,7 @@ static void
 new_shaders_with_backlog(void)
 {
    step = "new shaders with a backlog";
-   enum { OLD = HK_REOPT_MAX_PENDING_JOBS, NEW = OLD * 9 / 8 };
+   enum { OLD = MAX_JOBS, NEW = OLD * 9 / 8 };
    VkPipeline p[OLD];
    VkShaderEXT objects[NEW];
    begin_run(NORMAL, NULL, 0);
@@ -870,8 +883,7 @@ new_shaders_with_backlog(void)
    const int64_t deadline = os_time_get_nano() + 30 * INT64_C(1000000000);
    unsigned full = 0;
    for (unsigned i = 0; i < NEW; i++) {
-      while (p_atomic_read(&run.dev->reopt.pending_jobs) >=
-                HK_REOPT_MAX_PENDING_JOBS &&
+      while (p_atomic_read(&run.dev->reopt.pending_jobs) >= MAX_JOBS &&
              os_time_get_nano() < deadline)
          os_time_sleep(1000);
       objects[i] =
@@ -905,7 +917,7 @@ static void
 many_shaders(void)
 {
    step = "many shaders";
-   enum { HALF = HK_REOPT_MAX_PENDING_JOBS * 5 / 8, ALL = 2 * HALF };
+   enum { HALF = MAX_JOBS * 5 / 8, ALL = 2 * HALF };
    const struct how how = {
       .flags = VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT,
    };
@@ -927,7 +939,7 @@ many_shaders(void)
       CHECK(create_compute(i, how, &p[i]) == VK_SUCCESS);
       queued += is_fast(compute_shader(p[i]), true);
    }
-   CHECK(queued == HK_REOPT_MAX_PENDING_JOBS && !app_compiles);
+   CHECK(queued == MAX_JOBS && !app_compiles);
    for (unsigned i = 0; i < ALL; i++)
       destroy(p[i]);
    end_run();
@@ -950,6 +962,34 @@ many_shaders(void)
       end_run();
    }
    CHECK(!fast);
+}
+
+/* A program creates its shaders faster than the workers compile Tier 1: here
+ * they do nothing at all. The application's thread still compiles only Tier 0,
+ * and the device can go away with all of the jobs queued. */
+static void
+cold_load(void)
+{
+   step = "cold load";
+   enum { COUNT = 3 * MAX_JOBS };
+   VkShaderEXT objects[COUNT];
+   new_cache_dir();
+   default_limit = true;
+   begin_run(INTERRUPTED, NULL, 0);
+   for (unsigned i = 0; i < COUNT; i++) {
+      objects[i] =
+         create_object(VK_SHADER_CODE_TYPE_SPIRV_EXT, hk_tier1_recovery_frag,
+                       sizeof(hk_tier1_recovery_frag), FS_SEED + 2 + i);
+      CHECK(is_fast(object_shader(objects[i]), true));
+   }
+   CHECK(p_atomic_read(&run.dev->reopt.pending_jobs) == COUNT);
+   CHECK(p_atomic_read(&run.dev->reopt.pending_bytes) <=
+         run.dev->reopt.max_bytes);
+   CHECK(!app_full_compiles && !other_compiles);
+   for (unsigned i = 0; i < COUNT; i++)
+      PROC(DestroyShaderEXT)(run.device, objects[i], NULL);
+   end_run();
+   default_limit = false;
 }
 
 /* If the compiler refuses Tier 1, Tier 0 stays, and later runs know. */
@@ -1100,6 +1140,7 @@ main(void)
    replay();
    robust_pipelines();
    many_shaders();
+   cold_load();
    refused(NORMAL);
    refused(REPLAY);
    lost_entry(false);

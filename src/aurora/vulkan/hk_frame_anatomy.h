@@ -129,7 +129,7 @@ void hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                              struct drm_asahi_cmd_render *c,
                              unsigned cmdbuf_index, unsigned command_index,
                              size_t header_offset, const struct hk_bg_eot *main_bg,
-                             const char *cover_miss,
+                             bool cover_elide_z_load, const char *cover_miss,
                              const struct hk_cover_detail *detail);
 void hk_frame_anatomy_compute(struct hk_frame_anatomy_submit *s,
                               struct hk_device *dev, const struct hk_cs *cs,

@@ -219,6 +219,11 @@ struct agx_tilebuffer_lower_info {
 
    /* Bitmask of bound render targets statically written by the shader. */
    uint8_t outputs_written;
+
+   /* True if the shader writes no colour and keeps its targets by loading and
+    * storing the lowest covered sample of one of them. That is the shader's
+    * only tile access, and it needs no loop over the samples. */
+   bool keeps_one_sample;
 };
 
 /* As agx_nir_lower_tilebuffer, plus explicit software sRGB and R11G11B10
@@ -238,7 +243,8 @@ bool agx_nir_lower_tilebuffer_with_conversions_info(
    uint8_t *colormasks, unsigned *bindless_base, struct nir_def *write_samples,
    bool *translucent, bool preserve_zero_mask, bool lower_srgb,
    bool lower_r11g11b10, bool ms_whole_sample, bool lower_g17p_formats,
-   bool x_alpha_one, struct agx_tilebuffer_lower_info *info_out);
+   bool x_alpha_one, bool keep_one_sample,
+   struct agx_tilebuffer_lower_info *info_out);
 /* Put spilled render target accesses back on immediate texture state slots
  * after descriptor crawling has run (G17G's bindful image accesses). */
 bool agx_nir_rebind_spilled_rts(struct nir_shader *shader);
@@ -460,6 +466,10 @@ unsigned
 agx_g18g_native_mixed_epilog_mask(const struct agx_tilebuffer_layout *tib);
 unsigned
 agx_g18g_native_mixed_layered_epilog_mask(
+   const struct agx_tilebuffer_layout *tib);
+
+unsigned
+agx_g18g_native_mixed_resident_epilog_mask(
    const struct agx_tilebuffer_layout *tib);
 
 /* The IMGWBLK f29 tile class Apple's end of tile uses for a witnessed format:

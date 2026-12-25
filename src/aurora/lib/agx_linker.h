@@ -178,7 +178,28 @@ struct agx_velem_key {
    uint8_t binding : 5;
 
    bool has_offset : 1;
-   uint8_t _pad0 : 7;
+
+   /* The stride is not known when linking. The base has it
+    * (AGX_ABI_VBO_BASE_STRIDE_SHIFT), counted in elements of the format the
+    * attribute is fetched with, or in bytes if it is unaligned.
+    */
+   bool stride_in_base : 1;
+
+   /* Coalesced loads must verify runtime buffer bounds (hi_base / max_idx)
+    * and fall back to per-attribute loads when effective robustness is at
+    * least AGX_ROBUSTNESS_GL (including when !soft_fault promotes
+    * AGX_ROBUSTNESS_DISABLED to AGX_ROBUSTNESS_GL in lower_vbo()) and the
+    * caller has not statically proven equal agx_calculate_vbo_clamp() counts
+    * across the binding. Has no effect below AGX_ROBUSTNESS_GL.
+    */
+   bool coalesce_runtime_bounds : 1;
+
+   /* Coalesced loads must verify runtime 4-byte alignment of the anchor base
+    * address and fall back to per-attribute loads when unaligned.
+    */
+   bool coalesce_runtime_align : 1;
+
+   uint8_t _pad0 : 4;
    uint8_t _pad1;
 };
 static_assert(sizeof(struct agx_velem_key) == 12, "packed");
@@ -222,6 +243,9 @@ struct agx_vs_prolog_key {
    struct agx_robustness robustness;
 };
 
+/* A rectangle of the table that load_discard_rects_agx returns: 4 uint16_t */
+#define AGX_DISCARD_RECT_SIZE_B 8
+
 struct agx_fs_prolog_key {
    /* glSampleMask() mask */
    uint8_t api_sample_mask;
@@ -243,6 +267,12 @@ struct agx_fs_prolog_key {
 
    /* G17P rasterization samples its coverage updates are compiled for */
    uint8_t nr_samples;
+
+   /* Vulkan discard rectangles to test against, 0 without the test, and
+    * whether to discard outside of all of them instead of inside of any */
+   uint8_t discard_rects           : 4;
+   uint8_t discard_rects_inclusive : 1;
+   uint8_t pad                     : 3;
 
    /* If we emulate cull distance, the base offset for our allocated coefficient
     * registers so we don't interfere with the main shader.
@@ -569,7 +599,7 @@ static inline struct agx_tilebuffer_layout
 agx_fs_epilog_tilebuffer_layout(const struct agx_fs_epilog_key *key)
 {
    struct agx_tilebuffer_layout tib =
-      key->g18_native_mixed
+      key->g18_native_mixed && !key->native_spills
          ? agx_build_tilebuffer_layout_g18_mixed(key->rt_formats,
                                                  ARRAY_SIZE(key->rt_formats))
       : key->rt0_resident

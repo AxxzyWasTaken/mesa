@@ -398,7 +398,7 @@ TEST_F(G17PMSAAEpilog, AlphaCoverageInMainLeavesNoUpdateInTheEpilog)
 
 TEST_F(G17PMSAAEpilog, ForceEarlyAppliesApiMaskBeforeSampleCounting)
 {
-   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
       for (unsigned samples : {2u, 4u, 8u}) {
          for (bool early : {false, true}) {
             for (bool sample_shading : {false, true}) {
@@ -417,9 +417,7 @@ TEST_F(G17PMSAAEpilog, ForceEarlyAppliesApiMaskBeforeSampleCounting)
                   nir_intrinsic_instr *last = nir_sample_mask_agx(
                      &b, nir_imm_intN_t(&b, 0xff, 16),
                      nir_imm_intN_t(&b, 0, 16));
-                  const bool changed = early &&
-                     (chip == AGX_CHIP_G17P ||
-                      (chip == AGX_CHIP_G17S && !sample_shading));
+                  const bool changed = early && agx_chip_agx3_path(chip);
                   EXPECT_EQ(agx_nir_apply_api_mask_to_force_early(b.shader, chip),
                             changed);
                   unsigned api_loads = 0;
@@ -968,8 +966,9 @@ TEST_F(G17PMSAAEpilog, BroadcastNoopPreservesBoundTargets)
          agx_nir_fs_epilog_g17p(&b, &fs);
          agx_preprocess_nir(b.shader);
          agx_nir_lower_g17p_tile_samples(b.shader, samples);
-         /* A tile load returns one value, so every sample needs its own. */
-         unsigned loads[4] = {}, stores[4] = {};
+         /* At one sample, each target is loaded and stored back. With more,
+          * the lowest covered sample of one target is enough. */
+         unsigned loads = 0, stores = 0;
          nir_foreach_function_impl(impl, b.shader) {
             nir_foreach_block(block, impl) {
                nir_foreach_instr(instr, block) {
@@ -982,30 +981,37 @@ TEST_F(G17PMSAAEpilog, BroadcastNoopPreservesBoundTargets)
                       intr->intrinsic != nir_intrinsic_store_local_pixel_agx)
                      continue;
 
-                  unsigned sample = 0;
-                  if (samples > 1) {
-                     const nir_scalar mask =
-                        nir_scalar_resolved(intr->src[load ? 0 : 1].ssa, 0);
-                     ASSERT_TRUE(nir_scalar_is_alu(mask));
-                     ASSERT_EQ(nir_scalar_alu_op(mask), nir_op_iand);
-                     unsigned bit = 0;
-                     for (unsigned i = 0; i < 2; ++i) {
-                        const nir_scalar arg = nir_scalar_chase_alu_src(mask, i);
-                        if (nir_scalar_is_const(arg))
-                           bit = nir_scalar_as_uint(arg);
-                     }
-                     ASSERT_TRUE(util_is_power_of_two_nonzero(bit));
-                     sample = ffs(bit) - 1;
-                     ASSERT_LT(sample, samples);
-                  }
-                  ++(load ? loads : stores)[sample];
+                  ++(load ? loads : stores);
+                  if (samples == 1)
+                     continue;
+
+                  /* coverage & -coverage */
+                  EXPECT_EQ(nir_intrinsic_target(intr), 0u);
+                  EXPECT_EQ(block->cf_node.parent, &impl->cf_node);
+                  const nir_scalar mask =
+                     nir_scalar_resolved(intr->src[load ? 0 : 1].ssa, 0);
+                  ASSERT_TRUE(nir_scalar_is_alu(mask));
+                  ASSERT_EQ(nir_scalar_alu_op(mask), nir_op_iand);
+                  nir_scalar covered = nir_scalar_chase_alu_src(mask, 0);
+                  nir_scalar negated = nir_scalar_chase_alu_src(mask, 1);
+                  if (nir_scalar_is_alu(covered) &&
+                      nir_scalar_alu_op(covered) == nir_op_ineg)
+                     std::swap(covered, negated);
+                  ASSERT_TRUE(nir_scalar_is_alu(negated));
+                  ASSERT_EQ(nir_scalar_alu_op(negated), nir_op_ineg);
+                  EXPECT_TRUE(nir_scalar_equal(
+                     nir_scalar_chase_alu_src(negated, 0), covered));
+                  while (nir_scalar_is_alu(covered) &&
+                         nir_scalar_alu_op(covered) == nir_op_u2u16)
+                     covered = nir_scalar_chase_alu_src(covered, 0);
+                  ASSERT_TRUE(nir_scalar_is_intrinsic(covered));
+                  EXPECT_EQ(nir_scalar_intrinsic_op(covered),
+                            nir_intrinsic_load_sample_mask);
                }
             }
          }
-         for (unsigned i = 0; i < samples; ++i) {
-            EXPECT_EQ(loads[i], targets) << "sample " << i;
-            EXPECT_EQ(stores[i], targets) << "sample " << i;
-         }
+         EXPECT_EQ(loads, samples == 1 ? targets : 1u);
+         EXPECT_EQ(stores, samples == 1 ? targets : 1u);
          EXPECT_TRUE(b.shader->info.fs.uses_fbfetch_output);
          ralloc_free(b.shader);
       }
@@ -2544,6 +2550,356 @@ TEST(G17PMsaaEpilog, LateSampleMaskStoresOnlyCoveredSamples)
    }
 }
 
+/* A sample-shaded fragment shader that discards some of a pixel's samples and
+ * writes depth, stencil or both. */
+struct sample_discard_shape {
+   enum agx_chip chip;
+   unsigned samples;
+   bool write_z, write_s;
+   bool writes_memory;
+   unsigned targets;
+};
+
+static nir_builder
+build_sample_discard_main(const sample_discard_shape &shape)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "sample discard with depth");
+   b.shader->info.io_lowered = true;
+   b.shader->info.fs.uses_sample_shading = true;
+   b.shader->info.fs.uses_discard = true;
+   b.shader->info.writes_memory = shape.writes_memory;
+
+   /* Which samples go depends on the pixel, so no mask folds to a constant. */
+   nir_def *id = nir_load_sample_id(&b);
+   nir_def *x = nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
+   nir_demote_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, nir_iadd(&b, x, id), 1),
+                                 0));
+
+   auto store = [&](nir_def *value, unsigned location, nir_alu_type type) {
+      nir_io_semantics sem = {};
+      sem.location = location;
+      sem.num_slots = 1;
+      nir_store_output(&b, value, nir_imm_int(&b, 0),
+                       .write_mask = nir_component_mask(value->num_components),
+                       .src_type = type, .io_semantics = sem);
+      b.shader->info.outputs_written |= BITFIELD64_BIT(location);
+   };
+
+   nir_def *value = nir_u2f32(&b, id);
+   for (unsigned rt = 0; rt < shape.targets; ++rt)
+      store(nir_vec4(&b, value, value, value, value), FRAG_RESULT_DATA0 + rt,
+            nir_type_float32);
+   if (shape.write_z)
+      store(nir_fmul_imm(&b, value, 0.25), FRAG_RESULT_DEPTH, nir_type_float32);
+   if (shape.write_s)
+      store(id, FRAG_RESULT_STENCIL, nir_type_uint32);
+
+   return b;
+}
+
+/* Whether `mask` can only name samples that the main shader's exported sample
+ * mask has. */
+static bool
+mask_within_exported_samples(nir_def *mask)
+{
+   nir_instr *instr = nir_def_instr(mask);
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      return intr->intrinsic == nir_intrinsic_load_exported_agx &&
+             nir_intrinsic_base(intr) == AGX_ABI_FOUT_WRITE_SAMPLES;
+   }
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op == nir_op_u2u16 || alu->op == nir_op_mov)
+      return mask_within_exported_samples(alu->src[0].src.ssa);
+   return alu->op == nir_op_iand &&
+          (mask_within_exported_samples(alu->src[0].src.ssa) ||
+           mask_within_exported_samples(alu->src[1].src.ssa));
+}
+
+static unsigned
+count_agx3b_instrs(const agx_shader_part &part, enum agx3_mnemonic mnemonic)
+{
+   const uint8_t *code = (const uint8_t *)part.binary + part.info.main_offset;
+   unsigned count = 0;
+   for (size_t off = 0; off < part.info.main_size;) {
+      const signed n =
+         agx3b_instr_length(code + off, part.info.main_size - off, NULL);
+      if (n <= 0) {
+         ADD_FAILURE() << "undecodable instruction at " << off;
+         break;
+      }
+      uint64_t f[AGX3_MAX_FIELDS];
+      count +=
+         agx3_decode(&agx3b_table, code + off, (unsigned)n, mnemonic, f) >= 0;
+      off += (size_t)n;
+   }
+   return count;
+}
+
+static agx_fs_epilog_key
+sample_discard_epilog_key(const sample_discard_shape &shape,
+                          const agx_fs_epilog_link_info &link, bool blend)
+{
+   agx_fs_epilog_key fs = {};
+   fs.nr_samples = shape.samples;
+   fs.max_sample_size_B = AGX_G17P_MAX_BYTES_PER_SAMPLE;
+   fs.max_bytes_per_tile = 32768;
+   fs.max_samples_per_tile = 2048;
+   fs.link = link;
+   agx_fs_epilog_apply_device_policy(shape.chip, &fs);
+   for (auto &r : fs.remap)
+      r = -1;
+   for (unsigned rt = 0; rt < shape.targets; ++rt) {
+      fs.remap[rt] = rt;
+      fs.rt_formats[rt] = PIPE_FORMAT_R8G8B8A8_UNORM;
+      fs.blend.rt[rt].colormask = 0xf;
+      fs.blend.rt[rt].mode = agx_pack_blend_standard(
+         PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE,
+         blend ? PIPE_BLENDFACTOR_ONE : PIPE_BLENDFACTOR_ZERO, PIPE_BLEND_ADD,
+         PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+   }
+   return fs;
+}
+
+static bool
+compile_sample_discard_epilog(nir_shader *s, const agx_fs_epilog_key &fs,
+                              const sample_discard_shape &shape,
+                              agx_shader_part *part)
+{
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, shape.chip);
+   key.no_preamble = true;
+   key.secondary = true;
+   key.fs.nr_samples = shape.samples;
+   const agx_tilebuffer_layout tib = agx_fs_epilog_tilebuffer_layout(&fs);
+   for (unsigned rt = 0; rt < shape.targets; ++rt)
+      BITSET_SET(key.g17p_tile_partitions, tib._offset_B[rt]);
+   return agx_compile_shader_nir(s, &key, part);
+}
+
+/* The main part hands its discards to the epilog and updates no coverage. */
+static void
+check_sample_discard_main(const sample_discard_shape &shape,
+                          agx_fs_epilog_link_info *link)
+{
+   nir_builder b = build_sample_discard_main(shape);
+
+   /* As both drivers order it. */
+   agx_nir_lower_discard_zs_emit(b.shader);
+   agx_nir_lower_fs_output_to_epilog_for_device(b.shader, shape.chip, link);
+   EXPECT_TRUE(link->sample_shading);
+   EXPECT_TRUE(link->sample_mask_after_force_early);
+   EXPECT_EQ(link->write_z, shape.write_z);
+   EXPECT_EQ(link->write_s, shape.write_s);
+   EXPECT_TRUE(
+      agx_nir_lower_g17p_sample_shading(b.shader, link, shape.samples));
+   nir_opt_constant_folding(b.shader);
+   nir_validate_shader(b.shader, "sample discard main");
+
+   unsigned kills = 0, masks = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         kills += intr->intrinsic == nir_intrinsic_demote_samples ||
+                  intr->intrinsic == nir_intrinsic_sample_mask_agx;
+         masks += intr->intrinsic == nir_intrinsic_export_agx &&
+                  nir_intrinsic_base(intr) == AGX_ABI_FOUT_WRITE_SAMPLES;
+      }
+   }
+   EXPECT_EQ(kills, 0u);
+   EXPECT_EQ(masks, 1u);
+
+   /* The backend takes no demote. */
+   if (!kills) {
+      agx_preprocess_nir(b.shader);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, shape.chip);
+      key.no_preamble = true;
+      key.no_stop = true;
+      key.fs.nr_samples = shape.samples;
+      agx_shader_part part = {};
+      const bool ok = agx_compile_shader_nir(b.shader, &key, &part);
+      EXPECT_TRUE(ok) << agx_last_compile_refusal();
+      if (ok) {
+         EXPECT_FALSE(part.info.writes_sample_mask);
+         EXPECT_EQ(count_agx3b_instrs(part, AGX3_MN_movmsk), 0u);
+      }
+      free(part.binary);
+   }
+   ralloc_free(b.shader);
+}
+
+/* The epilog names the kept samples in every depth/stencil word and colour
+ * store, and updates no coverage either. */
+static void
+check_sample_discard_epilog(const sample_discard_shape &shape,
+                            const agx_fs_epilog_link_info &link, bool blend,
+                            unsigned api_mask)
+{
+   const unsigned all = BITFIELD_MASK(shape.samples);
+   agx_fs_epilog_key fs = sample_discard_epilog_key(shape, link, blend);
+   fs.defer_api_sample_mask = (api_mask & all) != all;
+   fs.api_sample_mask = api_mask & all;
+
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "sample discard epilog");
+   agx_nir_fs_epilog_g17p(&b, &fs);
+   nir_validate_shader(b.shader, "sample discard epilog");
+
+   unsigned kills = 0, zs = 0, stores = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_demote_samples:
+         case nir_intrinsic_sample_mask_agx:
+            kills++;
+            break;
+         case nir_intrinsic_store_zs_agx:
+            zs++;
+            EXPECT_TRUE(mask_within_exported_samples(intr->src[0].ssa));
+            break;
+         case nir_intrinsic_store_local_pixel_agx:
+            stores++;
+            EXPECT_TRUE(mask_within_exported_samples(intr->src[1].ssa));
+            EXPECT_TRUE(mask_reaches_load_sample_mask(intr->src[1].ssa));
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   const unsigned kept = util_bitcount(api_mask & all);
+   EXPECT_EQ(kills, 0u);
+   EXPECT_EQ(zs, kept);
+   EXPECT_EQ(stores, kept * shape.targets);
+
+   agx_preprocess_nir(b.shader);
+   agx_nir_lower_g17p_tile_samples(b.shader, shape.samples);
+   agx_shader_part part = {};
+   const bool ok = compile_sample_discard_epilog(b.shader, fs, shape, &part);
+   EXPECT_TRUE(ok) << agx_last_compile_refusal();
+   if (ok) {
+      EXPECT_EQ(count_agx3b_instrs(part, AGX3_MN_movmsk), 0u);
+      EXPECT_EQ(count_agx3b_instrs(part, AGX3_MN_depthf), kept);
+      /* The pass type has to allow for the samples that the stores leave. */
+      EXPECT_TRUE(part.info.writes_sample_mask);
+      if (shape.targets) {
+         EXPECT_TRUE(part.info.reads_tib);
+      }
+   }
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+/* On AGX3B a MOVMSK that kills some of a multisampled pixel's samples runs the
+ * depth/stencil tests on the others. Ahead of a sample-shaded shader's own
+ * depth or stencil writes, that tests them with the interpolated depth, and
+ * they lose the depth and colour that the shader wrote (#4030). */
+TEST(G17PMsaaEpilog, SampleShadedDiscardWithDepthKillsNoSample)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      for (unsigned samples : {2u, 4u}) {
+         for (unsigned zs : {1u, 2u, 3u}) {
+            for (bool writes_memory : {false, true}) {
+               for (unsigned targets : {0u, 1u, 4u}) {
+                  const sample_discard_shape shape = {
+                     chip, samples, (zs & 1) != 0, (zs & 2) != 0,
+                     writes_memory, targets};
+                  SCOPED_TRACE(::testing::Message()
+                               << "chip=" << chip << " samples=" << samples
+                               << " write_z=" << shape.write_z
+                               << " write_s=" << shape.write_s
+                               << " memory=" << writes_memory
+                               << " targets=" << targets);
+                  agx_fs_epilog_link_info link = {};
+                  check_sample_discard_main(shape, &link);
+                  for (bool blend : {false, true}) {
+                     if (blend && !targets)
+                        continue;
+                     for (unsigned api_mask : {0xffu, 0x5u}) {
+                        SCOPED_TRACE(::testing::Message()
+                                     << "epilog blend=" << blend
+                                     << " api_mask=" << api_mask);
+                        check_sample_discard_epilog(shape, link, blend,
+                                                    api_mask);
+                     }
+                  }
+               }
+            }
+         }
+      }
+   }
+}
+
+/* One sample has no survivor to test twice, and its depth word has no mask: the
+ * kill has to stay. This also shows that the test above can see a MOVMSK. */
+TEST(G17PMsaaEpilog, SingleSampleDiscardWithDepthKeepsTheKill)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P}) {
+      SCOPED_TRACE(chip);
+      const sample_discard_shape shape = {chip, 1, true, false, true, 1};
+      agx_fs_epilog_link_info link = {};
+      link.loc_written = 1;
+      link.size_32 = 1;
+      link.colour_comps = 0xf;
+      link.write_z = true;
+      link.sample_mask_after_force_early = true;
+      const agx_fs_epilog_key fs =
+         sample_discard_epilog_key(shape, link, false);
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "1x discard epilog");
+      agx_nir_fs_epilog_g17p(&b, &fs);
+      agx_preprocess_nir(b.shader);
+      agx_nir_lower_g17p_tile_samples(b.shader, 1);
+      agx_shader_part part = {};
+      const bool ok = compile_sample_discard_epilog(b.shader, fs, shape, &part);
+      EXPECT_TRUE(ok) << agx_last_compile_refusal();
+      if (ok) {
+         EXPECT_EQ(count_agx3b_instrs(part, AGX3_MN_movmsk), 1u);
+         EXPECT_EQ(count_agx3b_instrs(part, AGX3_MN_depthf), 1u);
+      }
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* The other ISAs keep the discard in the main part. */
+TEST(G17PMsaaEpilog, SampleShadedDiscardWithDepthStaysInOtherMains)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (unsigned samples : {2u, 4u}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "chip=" << chip << " samples=" << samples);
+         nir_builder b = build_sample_discard_main(
+            {chip, samples, true, false, false, 1});
+         agx_nir_lower_discard_zs_emit(b.shader);
+         agx_fs_epilog_link_info link = {};
+         agx_nir_lower_fs_output_to_epilog_for_device(b.shader, chip, &link);
+         EXPECT_FALSE(link.sample_mask_after_force_early);
+
+         unsigned demotes = 0;
+         nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+            nir_foreach_instr(instr, block) {
+               demotes += instr->type == nir_instr_type_intrinsic &&
+                          nir_instr_as_intrinsic(instr)->intrinsic ==
+                             nir_intrinsic_demote_samples;
+            }
+         }
+         EXPECT_EQ(demotes, 1u);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 TEST(G17PMsaaEpilog, AlreadyRanZsMultisampleAlphaToCoverageSpilledDominance)
 {
    const enum pipe_format formats[8] = {
@@ -2678,23 +3034,25 @@ TEST(G17PMsaaEpilog, AlreadyRanZsSingleSampleKeepsKillOnlyMask)
 TEST(G17PMsaaEpilog, UnrollForceEarlyPreservesApiSampleMask)
 {
    enum mask_mode { MODE_PLAIN, MODE_SYSVAL, MODE_LOWERED_ROOT };
-   for (unsigned samples : {2u, 4u}) {
-      for (mask_mode mode : {MODE_PLAIN, MODE_SYSVAL, MODE_LOWERED_ROOT}) {
-         nir_builder b = nir_builder_init_simple_shader(
-            MESA_SHADER_FRAGMENT, &agx_nir_options, "force-early-unroll");
-         b.shader->info.fs.early_fragment_tests = true;
-         b.shader->info.fs.uses_sample_shading = true;
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (unsigned samples : {2u, 4u, 8u}) {
+         if (samples == 8u && chip != AGX_CHIP_G17S)
+            continue;
+         for (mask_mode mode : {MODE_PLAIN, MODE_SYSVAL, MODE_LOWERED_ROOT}) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_FRAGMENT, &agx_nir_options, "force-early-unroll");
+            b.shader->info.fs.early_fragment_tests = true;
+            b.shader->info.fs.uses_sample_shading = true;
 
-         nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16),
-                             nir_imm_intN_t(&b, 0xff, 16));
-         nir_def *sid = nir_u2f32(&b, nir_load_sample_id(&b));
-         nir_export_agx(&b, nir_vec4(&b, sid, sid, sid, sid),
-                        .base = AGX_ABI_FOUT_COLOUR(0));
+            nir_sample_mask_agx(&b, nir_imm_intN_t(&b, 0xff, 16),
+                                nir_imm_intN_t(&b, 0xff, 16));
+            nir_def *sid = nir_u2f32(&b, nir_load_sample_id(&b));
+            nir_export_agx(&b, nir_vec4(&b, sid, sid, sid, sid),
+                           .base = AGX_ABI_FOUT_COLOUR(0));
 
-         if (mode != MODE_PLAIN) {
-            EXPECT_TRUE(agx_nir_apply_api_mask_to_force_early(
-               b.shader, AGX_CHIP_G17P));
-         }
+            if (mode != MODE_PLAIN) {
+               EXPECT_TRUE(agx_nir_apply_api_mask_to_force_early(b.shader, chip));
+            }
          if (mode == MODE_LOWERED_ROOT) {
             /* Simulate a caller that already lowered load_api_sample_mask_agx
              * to a root-table load before unrolling. */
@@ -2719,8 +3077,10 @@ TEST(G17PMsaaEpilog, UnrollForceEarlyPreservesApiSampleMask)
          link.loc_written = 1;
          link.size_32 = 1;
          link.colour_comps = 0xf;
-         EXPECT_TRUE(agx_nir_lower_g17p_sample_shading(b.shader, &link,
-                                                       samples));
+         EXPECT_TRUE(agx_nir_lower_g17p_sample_shading_file(
+            b.shader, &link, samples,
+            agx_chip_hal300_path(chip) ? 256u : 128u,
+            agx_chip_hal300_path(chip)));
          nir_validate_shader(b.shader, "unrolled-force-early");
 
          unsigned mask_updates = 0;
@@ -2767,7 +3127,8 @@ TEST(G17PMsaaEpilog, UnrollForceEarlyPreservesApiSampleMask)
             ASSERT_TRUE(nir_src_is_const(mask_intr->src[1]));
             EXPECT_EQ(nir_src_as_uint(mask_intr->src[1]), 0x5u);
          }
-         ralloc_free(b.shader);
+            ralloc_free(b.shader);
+         }
       }
    }
 }

@@ -32,7 +32,7 @@ void *__real_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
                                            unsigned growbytes);
 void *__wrap_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
                                            unsigned growbytes);
-void __wrap_util_flush_range_no_fence(const void *start, size_t size);
+void __wrap_util_flush_inval_range_no_fence(const void *start, size_t size);
 void __wrap_util_post_flush_fence(void);
 
 static struct hk_queue *active_queue;
@@ -55,7 +55,7 @@ __wrap_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
 }
 
 void
-__wrap_util_flush_range_no_fence(const void *start, size_t size)
+__wrap_util_flush_inval_range_no_fence(const void *start, size_t size)
 {
    (void)start;
    (void)size;

@@ -790,6 +790,41 @@ find_xor_magic(nir_shader *nir, uint32_t magic, nir_alu_instr **first_out)
    return count;
 }
 
+static bool
+def_uses_def(const nir_def *def, const nir_def *used, unsigned depth)
+{
+   if (def == used)
+      return true;
+   const nir_instr *instr = nir_def_instr(def);
+   if (depth > 24 || instr->type != nir_instr_type_alu)
+      return false;
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+      if (def_uses_def(alu->src[i].src.ssa, used, depth + 1))
+         return true;
+   }
+   return false;
+}
+
+/* Whether all the tests of `handle` around the block let it run. */
+static bool
+handle_runs_block(const nir_block *block, const nir_def *handle,
+                  const struct nir_eval_env *env)
+{
+   for (const nir_cf_node *cur = &block->cf_node; cur->parent;
+        cur = cur->parent) {
+      if (cur->parent->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(cur->parent);
+      if (!def_uses_def(nif->condition.ssa, handle, 0))
+         continue;
+      const bool cond = (nir_eval_def(nif->condition.ssa, 0, env) & 1) != 0;
+      if (cond != cf_list_contains_node(&nif->then_list, cur))
+         return false;
+   }
+   return true;
+}
+
 static uint32_t
 read_handle_index(const uint8_t *handles, unsigned group)
 {
@@ -1154,46 +1189,76 @@ test_rt_pipeline_optimizations(void)
       const uint32_t h2 = rtp->groups[2].handle.index;
       CHECK(h1 != h2);
 
-      /* Walk the NIR CF tree and verify the second CHIT handle test is nested
-       * inside the else-list of the first CHIT handle test (mutually-exclusive
-       * if / else if dispatch, never sibling sequential ifs). Use the last
-       * match for h1 since group 1 also carries an any-hit shader in the
-       * candidate loop before closest-hit dispatch. */
-      nir_function_impl *impl = nir_shader_get_entrypoint(captured_nir);
-      nir_if *chit1_if = NULL, *chit2_if = NULL;
-      nir_foreach_block(block, impl) {
-         nir_cf_node *next = nir_cf_node_next(&block->cf_node);
-         if (!next || next->type != nir_cf_node_if)
-            continue;
-         nir_if *nif = nir_cf_node_as_if(next);
-         nir_scalar s = nir_get_scalar(nif->condition.ssa, 0);
-         if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_ieq)
-            continue;
-         for (unsigned src = 0; src < 2; ++src) {
-            nir_scalar c = nir_scalar_chase_alu_src(s, src);
-            if (!nir_scalar_is_const(c))
-               continue;
-            uint32_t imm = (uint32_t)nir_scalar_as_uint(c);
-            if (imm == h1)
-               chit1_if = nif;
-            else if (imm == h2)
-               chit2_if = nif;
-         }
-      }
-      CHECK(chit1_if != NULL && chit2_if != NULL);
-      /* chit2_if must live inside chit1_if->else_list (not as a sibling). */
-      bool nested_in_else = false;
-      for (nir_cf_node *cur = &chit2_if->cf_node; cur && cur->parent;
-           cur = cur->parent) {
-         if (cur->parent == &chit1_if->cf_node) {
-            foreach_list_typed(nir_cf_node, en, node, &chit1_if->else_list) {
-               if (en == cur)
-                  nested_in_else = true;
+      /* The first CHIT has no control flow of its own, so the if around it is
+       * the one that tells it from the second CHIT. */
+      nir_alu_instr *chit1_xor = NULL;
+      CHECK(find_xor_magic(captured_nir, 0x51a7c0deu, &chit1_xor) == 1);
+      nir_block *chit1 = chit1_xor->instr.block;
+      CHECK(chit1->cf_node.parent &&
+            chit1->cf_node.parent->type == nir_cf_node_if);
+      nir_if *chit1_if = nir_cf_node_as_if(chit1->cf_node.parent);
+      nir_scalar cond = nir_get_scalar(chit1_if->condition.ssa, 0);
+      CHECK(nir_scalar_is_alu(cond) && nir_scalar_alu_op(cond) == nir_op_ieq);
+      nir_scalar handle = nir_scalar_chase_alu_src(cond, 0);
+      nir_scalar index = nir_scalar_chase_alu_src(cond, 1);
+      if (nir_scalar_is_const(handle))
+         SWAP(handle, index);
+      CHECK(nir_scalar_is_const(index) && nir_scalar_as_uint(index) == h1);
+      CHECK(cf_list_contains_node(&chit1_if->then_list, &chit1->cf_node));
+
+      /* The second CHIT must be in the else-list of that if (mutually-exclusive
+       * if / else if dispatch, never sibling sequential ifs). Only it reads the
+       * custom index, which is loaded right in front of it. The traces that it
+       * makes itself come later. */
+      nir_block *chit2 = NULL;
+      foreach_list_typed(nir_cf_node, cf, node, &chit1_if->else_list) {
+         nir_foreach_block_in_cf_node(block, cf) {
+            nir_foreach_instr(instr, block) {
+               if (chit2 || instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_rq_load &&
+                   nir_intrinsic_committed(intr) &&
+                   nir_intrinsic_ray_query_value(intr) ==
+                      nir_ray_query_value_intersection_instance_custom_index)
+                  chit2 = block;
             }
-            break;
          }
       }
-      CHECK(nested_in_else);
+      CHECK(chit2 != NULL);
+
+      /* The handle of the second CHIT need not have a test of its own: one in
+       * front of both may already leave only the two. So look at which records
+       * run which CHIT. Those of other groups must run neither. */
+      enum { SBT_STRIDE = 64, SBT_RECORDS = 6 };
+      const uint32_t rec_handles[SBT_RECORDS] = {
+         h1, h2, rtp->groups[0].handle.index, rtp->groups[3].handle.index,
+         0u, MAX2(h1, h2) + 17u,
+      };
+      uint8_t sbt[SBT_RECORDS * SBT_STRIDE];
+      memset(sbt, 0, sizeof(sbt));
+      for (unsigned r = 0; r < SBT_RECORDS; ++r)
+         memcpy(sbt + r * SBT_STRIDE, &rec_handles[r], sizeof(uint32_t));
+
+      struct nir_eval_env env = {
+         .root_addr = UINT64_C(0x100000),
+         .cmd_addr = UINT64_C(0x200000),
+         .cmd = {
+            .hitShaderBindingTableAddress = UINT64_C(0x10000000),
+            .hitShaderBindingTableSize = sizeof(sbt),
+            .hitShaderBindingTableStride = SBT_STRIDE,
+            .width = 16, .height = 16, .depth = 1,
+         },
+         .hit_sbt = sbt,
+         .hit_sbt_size = sizeof(sbt),
+      };
+      for (unsigned r = 0; r < SBT_RECORDS; ++r) {
+         env.sbt_index = r;
+         CHECK((uint32_t)nir_eval_def(handle.def, handle.comp, &env) ==
+               rec_handles[r]);
+         CHECK(handle_runs_block(chit1, handle.def, &env) == (r == 0));
+         CHECK(handle_runs_block(chit2, handle.def, &env) == (r == 1));
+      }
 
       const struct agx_gen1_ray_query_layout gen1_layout = {
          .payload_uniform = 118,

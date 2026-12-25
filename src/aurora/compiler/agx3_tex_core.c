@@ -1153,11 +1153,14 @@ agx3_tex_encode_image_write_2d(
       d->image_kind ? d->image_kind : AGX3_TEX_OPERAND_IMMEDIATE;
    const bool immediate = kind == AGX3_TEX_OPERAND_IMMEDIATE;
    const bool reg = kind == AGX3_TEX_OPERAND_REGISTER;
+   const bool uniform = kind == AGX3_TEX_OPERAND_UNIFORM;
    if (enc != AGX_ISA_ENCODING_AGX3B ||
        (uniform_base & 3) || uniform_base > 508 ||
        staging_slot < 1 || staging_slot > 6 ||
        (d->wait_mask & ~UINT16_C(0x3f)) != 0 ||
-       (!immediate && !reg) ||
+       (!immediate && !reg && !uniform) ||
+       (uniform && (d->image_kill || (d->image_value & 1) ||
+                    d->image_value > 254)) ||
        (immediate && (d->image_kill ||
           !((d->image_value == 0 && !d->normalized) ||
             d->image_value == 1))) ||
@@ -1226,6 +1229,10 @@ agx3_tex_encode_image_write_2d(
       fields[n++] = (struct agx3_field_kv)KV(91, d->image_value);
       fields[n++] = (struct agx3_field_kv)KV(99, 1);
       fields[n++] = (struct agx3_field_kv)KV(100, 1);
+   } else if (uniform) {
+      fields[n++] = (struct agx3_field_kv)KV(93, d->image_value);
+      fields[n++] = (struct agx3_field_kv)KV(99, 3);
+      fields[n++] = (struct agx3_field_kv)KV(100, 2);
    } else if (d->image_kill) {
       fields[n++] = (struct agx3_field_kv)KV(92, d->image_value);
       fields[n++] = (struct agx3_field_kv)KV(99, 2);

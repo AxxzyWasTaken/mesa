@@ -519,6 +519,7 @@ struct morton_sort_args {
    VOID_REF ids_even;
    VOID_REF ids_odd;
    REF(morton_ready_count) counts;
+   VOID_REF hploc_ranges;
    uint32_t leaf_count;
    uint32_t pass;
 };

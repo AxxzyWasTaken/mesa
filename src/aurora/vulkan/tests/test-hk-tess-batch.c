@@ -147,6 +147,25 @@ hk_cdm_cache_flush(struct hk_device *dev, struct hk_cs *cs)
    cs->stats.flushes++;
 }
 
+void
+hk_agx3_prepare_cdm_launch(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                           bool needs_flush, bool writes_images,
+                           bool one_address)
+{
+   (void)needs_flush;
+   (void)writes_images;
+   (void)one_address;
+   if (cs->pending_robust_index_flush || cs->pending_indirect_vdm_flush ||
+       cs->pending_dgc_prep_flush ||
+       cs->pending_pre_gfx_overlap_class != HK_PRE_GFX_OVERLAP_NONE) {
+      hk_cdm_cache_flush(hk_cmd_buffer_device(cmd), cs);
+      cs->pending_robust_index_flush = false;
+      cs->pending_indirect_vdm_flush = false;
+      cs->pending_dgc_prep_flush = false;
+      cs->pending_pre_gfx_overlap_class = HK_PRE_GFX_OVERLAP_NONE;
+   }
+}
+
 /* A native launch: the record and its weak ordering tail. */
 static void
 launch(struct hk_cs *cs, unsigned draw, unsigned stage)
@@ -1425,6 +1444,22 @@ hk_flush_robust_index_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
 void
 hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_dgc_patch_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_vdm_truncate_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    (void)cmd;
    (void)cs;

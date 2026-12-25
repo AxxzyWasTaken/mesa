@@ -866,7 +866,8 @@ check_twin_composition(void)
    CHECK(f2 && f2->border_emulating && f2->long_texel_lowered &&
          !f2->border_source && !f2->long_texel_source);
 
-   /* Path F: deserialize multi-promote (border + minLod + long_texel) */
+   /* Path F: deserialize multi-promote (minLod + long_texel keeps border lean
+    * unless assume_border_emulation is enabled, which promotes all three). */
    struct blob blob;
    p_atomic_set(&pdev->min_lod_emulation_mask, 0);
    p_atomic_set(&pdev->long_texel_buffer, 0);
@@ -876,8 +877,19 @@ check_twin_composition(void)
    p_atomic_set(&pdev->border_emulation, 1);
    p_atomic_set(&pdev->min_lod_emulation_mask, s1->min_lod_candidate_mask);
    p_atomic_set(&pdev->long_texel_buffer, 1);
+   struct hk_api_shader *promoted_lean = NULL;
+   CHECK(deserialize_shader(dev, &blob, &promoted_lean) == VK_SUCCESS);
+   CHECK(!promoted_lean->border_emulating &&
+         promoted_lean->border_source != NULL &&
+         promoted_lean->min_lod_emulating &&
+         promoted_lean->long_texel_lowered &&
+         !promoted_lean->min_lod_source && !promoted_lean->long_texel_source);
+   hk_api_shader_destroy(&dev->vk, &promoted_lean->vk, NULL);
+
+   instance->drirc.performance.assume_border_emulation = true;
    struct hk_api_shader *promoted = NULL;
    CHECK(deserialize_shader(dev, &blob, &promoted) == VK_SUCCESS);
+   instance->drirc.performance.assume_border_emulation = false;
    CHECK(promoted->border_emulating && promoted->min_lod_emulating &&
          promoted->long_texel_lowered && !promoted->border_source &&
          !promoted->min_lod_source && !promoted->long_texel_source);

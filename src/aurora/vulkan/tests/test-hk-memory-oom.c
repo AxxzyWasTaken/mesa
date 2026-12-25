@@ -1262,6 +1262,32 @@ main(void)
    assert(alloc_capture_replay(dev, 512 * MIB, &memory) ==
           VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
+   /* Replay with a 64 KiB-aligned (non-2 MiB-aligned) opaque capture address
+    * must still succeed for allocations >= 2 MiB. */
+   set_fake_available(64 * 1024 * MIB);
+   {
+      const uint64_t fixed_addr = UINT64_C(0x1000010000);
+      const VkMemoryOpaqueCaptureAddressAllocateInfo capture_info = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO,
+         .opaqueCaptureAddress = fixed_addr,
+      };
+      const VkMemoryAllocateFlagsInfo flags = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+         .pNext = &capture_info,
+         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT |
+                  VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT,
+      };
+      const VkMemoryAllocateInfo info = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .pNext = &flags,
+         .allocationSize = 2 * MIB,
+      };
+      assert(hk_AllocateMemory(hk_device_to_handle(dev), &info, &allocator,
+                               &memory) == VK_SUCCESS);
+      assert(hk_device_memory_from_handle(memory)->bo->va->addr == fixed_addr);
+      hk_FreeMemory(hk_device_to_handle(dev), memory, &allocator);
+   }
+
    /* Warm BO-cache reuse across 4 KiB..64 MiB must issue zero VM_BINDs
     * (ordinary VkDeviceMemory does not bind a sparse read-only shadow),
     * isolate memory types by BO flags, and reset cleanly on cache eviction. */

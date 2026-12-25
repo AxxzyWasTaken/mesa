@@ -26,6 +26,7 @@
 
 #include "hk_device.h"
 #include "hk_device_memory.h"
+#include "hk_fs_pixel_copy.h"
 #include "hk_identity_copy4.h"
 #include "hk_meta_gs_cache.h"
 #include "hk_nir_root_size.h"
@@ -271,6 +272,12 @@ struct hk_shader_info {
           * triangle fan to C while the pipeline does not rule those draws out,
           * so it has a hk_shader::first_fan_variant. */
          bool needs_first_fan_variant;
+         /* Pre-lowering proof that the fragment shader is a side-effect-free
+          * 1:1 copy from one static 2D texture to FRAG_RESULT_DATA0. */
+         struct hk_fs_copy_1to1 copy_1to1;
+         /* The varying components that this main reads as flat inputs
+          * (hk_nir_flat_inputs()). */
+         uint64_t flat_inputs;
       } fs;
 
       struct {
@@ -313,6 +320,11 @@ struct hk_shader_info {
     * Only original vertex/tess/geom hardware variants qualify. False is unknown.
     */
    bool default_layer_zero;
+
+   /* The varying components that this vertex shader writes as zero in a draw of
+    * one instance (hk_nir_single_instance_zero_outputs()). Always 0 in other
+    * stages, so also in the hardware vertex programs made from them. */
+   uint64_t single_instance_zero;
 
    /* External API memory writes (stores, atomics, transform feedback). */
    bool writes_external_memory;
@@ -485,8 +497,21 @@ struct hk_fast_link_key_fs {
    struct agx_fs_prolog_key prolog;
    struct agx_fs_epilog_key epilog;
    struct hk_local_read_link_key local_read;
+   /* The flat inputs that are zero in this draw, as they come from the index of
+    * its only instance: the low and high half of a mask as in
+    * hk_shader_info::fs.flat_inputs. Only the inline-blend program uses it. */
+   uint32_t zero_flat[2];
    bool pure_noop;
+   /* The GPU writes the push constants, so the program may not have a constant
+    * program that the CPU evaluates. */
+   bool generated_push;
 };
+
+static inline uint64_t
+hk_fast_link_key_zero_flat(const struct hk_fast_link_key_fs *key)
+{
+   return key->zero_flat[0] | ((uint64_t)key->zero_flat[1] << 32);
+}
 
 /* Bounded lock-free cache of drawn immutable fast-linked variants on
  * shader->linked. Sixteen slots cover dynamic state / vertex-input prolog
@@ -924,6 +949,9 @@ struct hk_api_shader {
     * original API NIR, before lowering descriptors to global addresses.
     * Missing evidence (including native imports) is unsafe. */
    bool cover_no_physical_writes;
+   /* Nothing in the shader reads or writes through a physical pointer. Same
+    * provenance and conservative false default as cover_no_physical_writes. */
+   bool no_physical_access;
 
    /* Cached summary across all compiled variants of this API shader, set once
     * creation/deserialization finishes and updated monotonically if a late
@@ -951,6 +979,13 @@ struct hk_api_shader {
     * needing it would have left out (serialized; such a binary is refused
     * there, so a cache never hands it out unneeded). */
    bool border_emulating;
+
+   /* Bitmask of descriptor sets (0..HK_MAX_SETS-1) from which this shader may
+    * sample with a custom-border candidate op (valid whenever
+    * border_source != NULL; serialized). Draws/dispatches only promote to
+    * hk_border_twin() when a bound descriptor set in this mask carries an
+    * active emulated border sampler. */
+   uint16_t border_set_mask;
 
    /* Non-NULL for a Gen4/Gen4_HAL200 shader compiled without sampler min/max
     * emulation because the device had created no non-point MIN/MAX sampler yet:
@@ -1105,8 +1140,9 @@ struct hk_api_shader {
 
    /* Non-NULL for a vertex/TES shader that can meet a viewport which the
     * hardware cannot take: what the twin that moves the positions for it
-    * compiles from (hk_viewport_twin()). It has no NIR of its own if
-    * sw_vs_source has the same. */
+    * compiles from (hk_viewport_twin()). The twin also draws points if this
+    * shader writes no size for them. It has no NIR of its own if sw_vs_source
+    * has the same. */
    struct hk_border_source *viewport_source;
 
    /* Non-NULL for a compute shader matched as a separable 1D byte-image
@@ -1200,14 +1236,22 @@ hk_deserialize_nested_nir_with_options(
 nir_shader *hk_deserialize_nested_nir(void *mem_ctx, const void *data,
                                       size_t size, mesa_shader_stage stage);
 
-/* Bound queued Tier 1 re-optimization work well below util_queue's 512-job /
- * 256 MiB blocking watermark so bulk PSO precompile thread pools never sleep
- * on has_space_cond waiting for background reopt workers; once saturated,
- * callers compile Tier 1 directly across all available caller threads.
- * Queued jobs store compressed serialized NIR instead of live ralloc IR trees.
- */
-#define HK_REOPT_MAX_PENDING_JOBS  256u
-#define HK_REOPT_MAX_PENDING_BYTES (32u * 1024u * 1024u)
+/* How much Tier 1 work may wait for the background workers. Past either limit
+ * the application's thread compiles Tier 1 itself, which takes several times as
+ * long as Tier 0, and seconds for the largest shaders. A program that creates
+ * thousands of pipelines at once has to stay below both.
+ *
+ * A job holds compressed serialized NIR, typically 10 to 30 KiB. The bytes
+ * bound the memory. The number of jobs only bounds the queues, which have room
+ * for all of them, so adding a job never waits and never moves the others. */
+#define HK_REOPT_MAX_PENDING_JOBS 16384u
+
+static inline uint64_t
+hk_reopt_max_pending_bytes(uint64_t sysmem_B)
+{
+   const uint64_t MiB = 1024 * 1024;
+   return CLAMP(sysmem_B / 128, 32 * MiB, 192 * MiB);
+}
 
 static inline bool
 hk_reopt_try_reserve(uint32_t *pending_jobs, uint64_t *pending_bytes,
@@ -1338,6 +1382,7 @@ bool hk_late_desc_lazy_twins_enabled(const struct hk_device *dev,
 struct hk_api_shader *hk_resolve_emulation_twin_ex(struct hk_device *dev,
                                                    struct hk_api_shader *obj,
                                                    bool force_full,
+                                                   bool need_border,
                                                    bool need_minmax);
 struct hk_api_shader *hk_resolve_emulation_twin(struct hk_device *dev,
                                                 struct hk_api_shader *obj,
@@ -2359,7 +2404,7 @@ hk_can_remap_viewport(const struct hk_api_shader *last)
 }
 
 /* The twin of a vertex/TES shader with a viewport_source that draws right with
- * every viewport. NULL if there is no memory for it. */
+ * every viewport and topology. NULL if there is no memory for it. */
 struct hk_api_shader *hk_viewport_twin(struct hk_device *dev,
                                        struct hk_api_shader *obj);
 
@@ -2425,4 +2470,13 @@ static inline bool
 hk_chip_raw_vbo_fetch(enum agx_chip chip)
 {
    return agx_chip_agx3_path(chip);
+}
+
+/* Single-sample AGX3 fragment shaders share one smooth 1/W reciprocal across
+ * smooth pixel and smooth centroid interpolants because Borealis offers
+ * programmable sample locations only for multisampling. */
+static inline bool
+hk_chip_shares_center_w(enum agx_chip chip, unsigned samples)
+{
+   return agx_chip_agx3_path(chip) && samples == 1;
 }

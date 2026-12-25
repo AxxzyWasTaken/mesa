@@ -891,11 +891,11 @@ agx_gen10_msaa_compression_color_format(enum pipe_format format)
    }
 }
 
-/* Gen10 (AGX3C) private colour compression matching the hardware-verified Gen10
- * compressed PBE, texture, and AIL Gen10 shapes (AGX3D stays plain):
+/* Gen10 (AGX3C and AGX3D) private colour compression matching the
+ * hardware-verified Gen10 compressed PBE, texture, and AIL Gen10 shapes:
  *   - 1x single-layer 2D (single-level or mipmapped, up to 16 levels):
  *     <= 8-byte formats (including R11G11B10_FLOAT) and 16-byte RGBA32 formats;
- *   - 2x/4x multisample single-level, single-layer 2D:
+ *   - 2x/4x multisample single-level, single-layer 2D, on AGX3C only:
  *     agx_gen10_msaa_compression_color_format();
  *   - 1x 2D arrays, cubemaps, and cube arrays (single-level or mipmapped, up
  *     to 16 levels): <= 8-byte formats;
@@ -912,12 +912,6 @@ agx_gen10_private_compression_allowed(const struct agx_device *dev,
    if (!agx_chip_hal300_path(dev->chip) ||
        templ->width0 < 16 || templ->height0 < 16 ||
        (templ->bind & ~(PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_RENDER_TARGET)))
-      return false;
-
-   /* G18G stores R11G11B10_FLOAT through an R32_UINT EOT PBE, matching
-    * Borealis (agx_rg11b10_tile_is_packed_float()), so keep it uncompressed. */
-   if (templ->format == PIPE_FORMAT_R11G11B10_FLOAT &&
-       !agx_rg11b10_tile_is_packed_float(dev->chip))
       return false;
 
    const bool color_le8b = agx_g17p_compression_color_format(templ->format);
@@ -996,11 +990,9 @@ agx_gen10_private_depth_compression_allowed(const struct agx_device *dev,
    const bool agx3d = agx_chip_is_agx3d(dev->chip);
 
    if (templ->nr_samples <= 1) {
-      /* On G18G, keep S8_UINT plain until G18G 1x compressed PBE descriptors
-       * are supported (stencil blits write S8_UINT through a 2D PBE target). */
       const bool format_ok = templ->format == PIPE_FORMAT_Z32_FLOAT ||
                              templ->format == PIPE_FORMAT_Z16_UNORM ||
-                             (!agx3d && templ->format == PIPE_FORMAT_S8_UINT);
+                             templ->format == PIPE_FORMAT_S8_UINT;
       if (!format_ok)
          return false;
 
@@ -1520,6 +1512,58 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
    return true;
 }
 
+static bool
+agx_has_pending_server_wait(struct agx_context *ctx)
+{
+   if (ctx->in_sync_fd < 0)
+      return false;
+
+   if (!sync_wait(ctx->in_sync_fd, 0)) {
+      close(ctx->in_sync_fd);
+      ctx->in_sync_fd = -1;
+      return false;
+   }
+
+   return true;
+}
+
+/*
+ * glWaitSync only makes later GPU work wait (agx_get_in_sync). Whether a CPU
+ * write to the BO has to be ordered after the fence as well, because the work
+ * before it may still read the BO.
+ *
+ * Compositors wait for the fences of their clients in every frame, and then
+ * upload textures that no one else uses. These must not wait. Other processes
+ * and Vulkan are not recorded as users, so assume that they read a shared BO.
+ */
+static bool
+agx_cpu_write_needs_server_wait(struct agx_context *ctx, struct agx_bo *bo)
+{
+   return ctx->in_sync_fd >= 0 &&
+          ((bo->flags & AGX_BO_SHARED) ||
+           agx_bo_has_other_user(bo, ctx->bo_user)) &&
+          agx_has_pending_server_wait(ctx);
+}
+
+static void
+agx_sync_server_wait(struct agx_context *ctx, struct agx_bo *bo)
+{
+   if (!agx_cpu_write_needs_server_wait(ctx, bo))
+      return;
+
+   perf_debug_ctx(ctx, "CPU write waits for glWaitSync (%s)",
+                  bo->label ? bo->label : "unlabelled");
+
+   /* If this fails, leave the fence to the next submission. */
+   if (sync_wait(ctx->in_sync_fd, -1)) {
+      agx_msg("CPU wait on a server wait failed: %s\n", strerror(errno));
+      return;
+   }
+
+   close(ctx->in_sync_fd);
+   ctx->in_sync_fd = -1;
+}
+
 /*
  * Perform the required synchronization before a transfer_map operation can
  * complete. This may require syncing batches.
@@ -1534,7 +1578,8 @@ agx_shadow(struct agx_context *ctx, struct agx_resource *rsrc, bool needs_copy)
  * (agx_batch_submit records it for every BO a batch writes), and for the
  * implicit fences of an exported BO via DMA_BUF_IOCTL_SYNC using
  * DMA_BUF_SYNC_RW for CPU writes (waiting on both foreign writers and in-flight
- * foreign readers) and DMA_BUF_SYNC_READ for CPU reads (writers only).
+ * foreign readers) and DMA_BUF_SYNC_READ for CPU reads (writers only). With
+ * explicit sync, the fence of a server wait is all there is.
  */
 static void
 agx_sync_foreign_access(struct agx_context *ctx, struct agx_resource *rsrc,
@@ -1570,6 +1615,9 @@ agx_sync_foreign_access(struct agx_context *ctx, struct agx_resource *rsrc,
             drmIoctl(bo->prime_fd, DMA_BUF_IOCTL_SYNC, &sync);
          }
       }
+
+      if (write && (bo->flags & AGX_BO_SHARED))
+         agx_sync_server_wait(ctx, bo);
    }
 }
 
@@ -1627,6 +1675,16 @@ agx_retire_completed_readers(struct agx_context *ctx, struct agx_resource *rsrc)
    }
 
    return true;
+}
+
+/* No batch of this context uses the resource anymore. Once the readers on
+ * other contexts are done as well, the CPU may write to its BO. */
+static void
+agx_finish_reader_sync(struct agx_context *ctx, struct agx_resource *rsrc)
+{
+   agx_sync_server_wait(ctx, rsrc->bo);
+   rsrc->shadowed_bytes = 0;
+   BITSET_ZERO(rsrc->invalidated_levels);
 }
 
 static void
@@ -1716,8 +1774,7 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
     * avoid expensive shadowing paths or duplicated checks in this hapyp path.
     */
    if (!agx_any_batch_uses_resource(ctx, rsrc)) {
-      rsrc->shadowed_bytes = 0;
-      BITSET_ZERO(rsrc->invalidated_levels);
+      agx_finish_reader_sync(ctx, rsrc);
       return;
    }
 
@@ -1739,8 +1796,7 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
        !(agx_device(ctx->base.screen)->debug & AGX_DBG_NOSHADOW) &&
        !agx_resource_is_shared(rsrc) &&
        agx_retire_completed_readers(ctx, rsrc)) {
-      rsrc->shadowed_bytes = 0;
-      BITSET_ZERO(rsrc->invalidated_levels);
+      agx_finish_reader_sync(ctx, rsrc);
       return;
    }
 
@@ -1757,9 +1813,7 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
 
    /* Otherwise, we need to sync */
    agx_sync_readers(ctx, rsrc, "Unsynchronized write");
-
-   rsrc->shadowed_bytes = 0;
-   BITSET_ZERO(rsrc->invalidated_levels);
+   agx_finish_reader_sync(ctx, rsrc);
 }
 
 /*
@@ -1788,7 +1842,7 @@ agx_staging_format(enum pipe_format format)
              "no other depth/stencil formats allowed for staging");
 
       /* However, snorm does not round trip, so don't use that for staging */
-      return util_format_snorm_to_sint(format);
+      return agx_snorm_copy_format(format);
    }
 }
 
@@ -1913,6 +1967,11 @@ agx_stage_buffer_write(struct agx_context *ctx, struct agx_resource *rsrc,
        !agx_valid_buffer_range_intersects(rsrc, box->x, box->x + box->width))
       return false;
 
+   /* The copy waits for the readers on other contexts, too. Without it, the CPU
+    * would have to. */
+   if (agx_cpu_write_needs_server_wait(ctx, rsrc->bo))
+      return true;
+
    /* A whole-buffer write can rename the storage instead (when shadowing is
     * enabled; under TC, PIPE_BUFFER shadowing is disabled so stage instead).
     */
@@ -1966,21 +2025,6 @@ agx_alloc_transfer(struct agx_context *ctx, unsigned usage)
  */
 #define AGX_G17P_SMALL_UPLOAD_DECOMPRESS_THRESHOLD 24u
 #define AGX_G17P_SMALL_UPLOAD_DECOMPRESS_MAX_BYTES (256u * 1024u)
-
-static bool
-agx_has_pending_server_wait(struct agx_context *ctx)
-{
-   if (ctx->in_sync_fd < 0)
-      return false;
-
-   if (!sync_wait(ctx->in_sync_fd, 0)) {
-      close(ctx->in_sync_fd);
-      ctx->in_sync_fd = -1;
-      return false;
-   }
-
-   return true;
-}
 
 static bool
 agx_upload_needs_server_wait_staging(struct agx_context *ctx,
@@ -2575,7 +2619,7 @@ transition_resource(struct pipe_context *pctx, struct agx_resource *rsrc,
    }
    assert(!(rsrc->base.b.bind & PIPE_BIND_SHARED) &&
           !agx_resource_is_shared_interchange(rsrc) &&
-          !agx_resource_is_gen9_shared_compressed(rsrc) &&
+          !agx_resource_decompresses_in_place(rsrc) &&
           "cannot swap BOs if shared");
 
    int level;
@@ -2617,14 +2661,14 @@ void
 agx_decompress(struct agx_context *ctx, struct agx_resource *rsrc,
                const char *reason)
 {
-   /* A shared compressed Interchange or Gen9 GPU-tiled resource cannot be
+   /* A shared compressed Interchange or GPU-tiled resource cannot be
     * reallocated to a new BO: swapping rsrc->bo would detach it from the
-    * display or peer holding the dma-buf. Gen9 GPU-tiled callers decompress in
-    * place via libagx_agx3_decompress, while Interchange fails closed. Kept
-    * strictly scoped so AGX2 (G13/G14) and Gen10 keep parent behavior.
+    * display or peer holding the dma-buf. GPU-tiled images are decompressed in
+    * place by the batch that uses them, while Interchange fails closed. Gen10
+    * has neither path for a GPU-tiled import and still reallocates it.
     */
    if (agx_resource_is_shared_interchange(rsrc) ||
-       agx_resource_is_gen9_shared_compressed(rsrc)) {
+       agx_resource_decompresses_in_place(rsrc)) {
       perf_debug_ctx(
          ctx, "Refusing to reallocate shared compressed resource due to %s",
          reason);
@@ -4152,7 +4196,7 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
    agx_scratch_init(agx_device(screen), &ctx->scratch_fs);
    agx_scratch_init(agx_device(screen), &ctx->scratch_cs);
 
-   p_atomic_inc(&agx_screen(screen)->context_seq);
+   ctx->bo_user = p_atomic_inc_return(&agx_screen(screen)->context_seq);
    p_atomic_inc(&screen->num_contexts);
    ctx->last_screen_desc_gen =
       p_atomic_read(&agx_screen(screen)->desc_generation);
