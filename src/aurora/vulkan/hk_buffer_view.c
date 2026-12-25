@@ -457,6 +457,9 @@ struct hk_texel_windows {
    uint32_t format_first[PIPE_FORMAT_COUNT];
    uint32_t format_windows[PIPE_FORMAT_COUNT];
    BITSET_WORD *written;
+   /* CPU-cached copies of written window descriptors so warm lookups avoid
+    * reading back from uncached write-combining GPU heap memory. */
+   struct hk_native_texture_descriptor *descs;
    /* hk_texel_window_key -> heap index */
    struct hash_table *dedicated;
 };
@@ -598,18 +601,28 @@ hk_texel_windows_init(struct hk_device *dev)
       w->count += (uint32_t)windows;
    }
 
+   if (w->count > dev->sampled_images.max_alloc ||
+       (size_t)w->count > SIZE_MAX / sizeof(*w->descs)) {
+      vk_free(&dev->vk.alloc, w);
+      return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   }
+
    w->written = vk_zalloc(&dev->vk.alloc,
                           MAX2(BITSET_WORDS(w->count), 1u) *
                              sizeof(BITSET_WORD),
                           8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   w->descs = vk_zalloc(&dev->vk.alloc,
+                        MAX2((size_t)w->count, (size_t)1) * sizeof(*w->descs),
+                        8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
    w->dedicated = hk_texel_window_key_table_create(NULL);
-   VkResult result = (w->written && w->dedicated)
+   VkResult result = (w->written && w->descs && w->dedicated)
                         ? hk_descriptor_table_reserve_range(
                              dev, &dev->sampled_images, w->count,
                              &w->first_index)
                         : VK_ERROR_OUT_OF_HOST_MEMORY;
    if (result != VK_SUCCESS) {
       ralloc_free(w->dedicated);
+      vk_free(&dev->vk.alloc, w->descs);
       vk_free(&dev->vk.alloc, w->written);
       vk_free(&dev->vk.alloc, w);
       return vk_error(dev, result);
@@ -633,6 +646,7 @@ hk_texel_windows_finish(struct hk_device *dev)
    /* The reserved and dedicated heap entries go with the heap. */
    simple_mtx_destroy(&w->lock);
    ralloc_free(w->dedicated);
+   vk_free(&dev->vk.alloc, w->descs);
    vk_free(&dev->vk.alloc, w->written);
    vk_free(&dev->vk.alloc, w);
    dev->texel_windows = NULL;
@@ -674,21 +688,25 @@ hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
    if (first != UINT32_MAX && rgb32) {
       /* RGB32 reads 4-byte components; a raw view reads whole texels as
        * memory, up to what the 32-bit metadata element count holds. */
-      if (address % (raw ? blocksize_B : 4) != 0 ||
-          !hk_texel_view_fits(elements, raw, 0))
+      const unsigned align_B = raw ? blocksize_B : 4u;
+      const bool aligned = likely(util_is_power_of_two_nonzero(align_B))
+                              ? (address & (align_B - 1u)) == 0
+                              : (address % align_B) == 0;
+      if (!aligned || !hk_texel_view_fits(elements, raw, 0))
          return false;
 
       /* Read in bounds at the exact address, see above. */
       *base = address;
       *offset_el = 0;
       *index = w->first_index + first;
+      if (likely(hk_texel_window_is_written(w, first))) {
+         *tex = w->descs[first];
+         return true;
+      }
+
       void *entry = hk_descriptor_table_entry(&dev->sampled_images, *index);
       if (!entry)
          return false;
-      if (likely(hk_texel_window_is_written(w, first))) {
-         memcpy(tex, entry, sizeof(*tex));
-         return true;
-      }
 
       simple_mtx_lock(&w->lock);
       if (!hk_texel_window_is_written(w, first)) {
@@ -696,36 +714,56 @@ hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
                                    AGX_TEXTURE_BUFFER_MAX_HEIGHT, tex);
          if (ok) {
             memcpy(entry, tex, sizeof(*tex));
+            w->descs[first] = *tex;
             hk_texel_window_mark_written(w, first);
          }
+      } else {
+         *tex = w->descs[first];
       }
-      if (ok)
-         memcpy(tex, entry, sizeof(*tex));
       simple_mtx_unlock(&w->lock);
       return ok;
    }
 
    if (first != UINT32_MAX && address >= w->heap_base &&
        elements <= HK_TEXEL_WINDOW_STEP_EL) {
-      const uint64_t step_B = hk_texel_window_step_B(format);
-      const uint64_t window = (address - w->heap_base) / step_B;
-      const uint64_t window_base = w->heap_base + window * step_B;
-      const uint64_t offset_B = address - window_base;
+      static_assert(HK_TEXEL_WINDOW_STEP_EL == (1u << 27),
+                    "texel window step must be 2^27 elements");
+      const uint64_t rel = address - w->heap_base;
+      uint64_t window, window_base, offset_B;
+      uint32_t offset_el_val;
+      bool aligned;
+      if (likely(util_is_power_of_two_nonzero(blocksize_B))) {
+         const unsigned bs_shift = util_logbase2(blocksize_B);
+         const unsigned step_shift = 27u + bs_shift;
+         window = rel >> step_shift;
+         offset_B = rel & ((UINT64_C(1) << step_shift) - 1u);
+         window_base = address - offset_B;
+         aligned = (offset_B & (blocksize_B - 1u)) == 0;
+         offset_el_val = (uint32_t)(offset_B >> bs_shift);
+      } else {
+         const uint64_t step_B = hk_texel_window_step_B(format);
+         window = rel / step_B;
+         window_base = w->heap_base + window * step_B;
+         offset_B = address - window_base;
+         aligned = (offset_B % blocksize_B) == 0;
+         offset_el_val = (uint32_t)(offset_B / blocksize_B);
+      }
 
-      if (window < w->format_windows[format] && offset_B % blocksize_B == 0) {
-         const uint32_t slot = first + window;
+      if (window < w->format_windows[format] && aligned) {
+         const uint32_t slot = first + (uint32_t)window;
          *index = w->first_index + slot;
          *base = window_base;
-         *offset_el = offset_B / blocksize_B;
+         *offset_el = offset_el_val;
          assert(*offset_el + elements <= HK_TEXEL_WINDOW_EL);
+
+         if (likely(hk_texel_window_is_written(w, slot))) {
+            *tex = w->descs[slot];
+            return true;
+         }
 
          void *entry = hk_descriptor_table_entry(&dev->sampled_images, *index);
          if (!entry)
             return false;
-         if (likely(hk_texel_window_is_written(w, slot))) {
-            memcpy(tex, entry, sizeof(*tex));
-            return true;
-         }
 
          simple_mtx_lock(&w->lock);
          if (!hk_texel_window_is_written(w, slot)) {
@@ -733,11 +771,12 @@ hk_texel_window_get(struct hk_device *dev, enum pipe_format format,
                                       AGX_TEXTURE_BUFFER_MAX_HEIGHT, tex);
             if (ok) {
                memcpy(entry, tex, sizeof(*tex));
+               w->descs[slot] = *tex;
                hk_texel_window_mark_written(w, slot);
             }
+         } else {
+            *tex = w->descs[slot];
          }
-         if (ok)
-            memcpy(tex, entry, sizeof(*tex));
          simple_mtx_unlock(&w->lock);
          return ok;
       }
@@ -829,7 +868,10 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
             util_format_description(format);
          const unsigned blocksize_B = util_format_get_blocksize(format);
          const bool rgb32 = hk_texel_rgb32(format);
-         const uint64_t elements = info->range / blocksize_B;
+         const uint64_t elements =
+            likely(util_is_power_of_two_nonzero(blocksize_B))
+               ? (info->range >> util_logbase2(blocksize_B))
+               : (info->range / blocksize_B);
          const uint64_t rw_base = info->address & ~UINT64_C(0xf);
          const uint32_t tail_offset_B = info->address & 0xf;
          const bool aligned =
@@ -935,7 +977,9 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
    unsigned blocksize_B = 0;
    if (format != PIPE_FORMAT_NONE && dev->texel_windows) {
       blocksize_B = util_format_get_blocksize(format);
-      elements = info->range / blocksize_B;
+      elements = likely(util_is_power_of_two_nonzero(blocksize_B))
+                    ? (info->range >> util_logbase2(blocksize_B))
+                    : (info->range / blocksize_B);
       /* Past the 2^28 texels a window addresses, as in hk_CreateBufferView() */
       if (elements > AGX_TEXTURE_BUFFER_MAX_SIZE - AGX_TEXTURE_BUFFER_WIDTH)
          raw_kind = agx_texel_buffer_long_kind(format);

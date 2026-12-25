@@ -371,12 +371,165 @@ test_trimmed_dynamic_buffer_sizes_and_g16_host_unif(void)
    fixture_fini(&f);
 }
 
+static void
+test_compute_full_root_skips_draw_gap(void)
+{
+   struct root_upload_fixture f;
+   fixture_init(&f, 0xaa);
+
+   struct hk_descriptor_state *cs_desc = &f.cmd.state.cs.descriptors;
+   const size_t full_size = sizeof(struct hk_root_descriptor_table);
+   const size_t cs_end_B =
+      hk_root_descriptor_offset(cs) + sizeof(cs_desc->root.cs);
+   const size_t push_off_B = hk_root_descriptor_offset(push);
+   const size_t tail_B = hk_root_descriptor_offset(set_dynamic_buffer_start);
+   const size_t dyn_sizes_off_B =
+      hk_root_descriptor_offset(dynamic_buffer_sizes);
+   const size_t g16_off_B = hk_root_descriptor_offset(g16_host_unif);
+   CHECK(cs_end_B < push_off_B);
+   CHECK(hk_root_descriptor_offset(draw.attrib_base) >= cs_end_B &&
+         hk_root_descriptor_offset(draw.attrib_base) +
+               sizeof(cs_desc->root.draw.attrib_base[0]) <=
+            push_off_B);
+
+   cs_desc->dynamic_buffer_end = 2;
+   cs_desc->generation = 5;
+   cs_desc->root.sets[0] = UINT64_C(0x10100000);
+   cs_desc->root.cs.constant_data_addr = UINT64_C(0x20200000);
+   cs_desc->root.cs.rt_stack_addr = UINT64_C(0x30300000);
+   cs_desc->root.draw.attrib_base[0] = UINT64_C(0x40400000);
+   cs_desc->root.push[0] = 0x5a;
+   cs_desc->root.dynamic_buffers[0] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x50500000),
+      .size = 128,
+   };
+   cs_desc->root.dynamic_buffers[1] = (struct hk_buffer_address){
+      .base_addr = UINT64_C(0x60600000),
+      .size = 256,
+   };
+   cs_desc->root.set_dynamic_buffer_start[0] = 1;
+   cs_desc->root.dynamic_buffer_sizes[0] = 128;
+   cs_desc->root.dynamic_buffer_sizes[1] = 256;
+   cs_desc->root.g16_host_unif[0] = UINT32_C(0xabcdef01);
+
+   const size_t head_B = hk_root_descriptor_offset(dynamic_buffers) +
+                         cs_desc->dynamic_buffer_end *
+                            sizeof(cs_desc->root.dynamic_buffers[0]);
+   const size_t tail_head_end_B =
+      dyn_sizes_off_B + cs_desc->dynamic_buffer_end *
+                           sizeof(cs_desc->root.dynamic_buffer_sizes[0]);
+   const size_t expected_bytes = cs_end_B + (head_B - push_off_B) +
+                                 (tail_head_end_B - tail_B) +
+                                 (full_size - g16_off_B);
+
+   /* Positive: full-size compute root (> tail_B) skips [cs_end_B, push_off_B),
+    * copies cs, push, active dynamic_buffers, and tail, and reports exact
+    * root_bytes excluding the draw gap. */
+   f.cs_shader.root_descriptor_size = (uint32_t)full_size;
+   const uint64_t gpu1 =
+      hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader);
+   CHECK(gpu1 != 0);
+   const struct hk_root_descriptor_table *up1 = cs_desc->uploaded_root.cpu;
+   const uint8_t *up1_bytes = (const uint8_t *)up1;
+   CHECK(up1->sets[0] == UINT64_C(0x10100000));
+   CHECK(up1->cs.constant_data_addr == UINT64_C(0x20200000));
+   CHECK(up1->cs.rt_stack_addr == UINT64_C(0x30300000));
+   for (size_t i = cs_end_B; i < push_off_B; ++i)
+      CHECK(up1_bytes[i] == 0xaa);
+   CHECK(up1->push[0] == 0x5a);
+   CHECK(up1->dynamic_buffers[0].base_addr == UINT64_C(0x50500000));
+   CHECK(up1->dynamic_buffers[1].base_addr == UINT64_C(0x60600000));
+   for (size_t i = head_B; i < tail_B; ++i)
+      CHECK(up1_bytes[i] == 0xaa);
+   CHECK(up1->set_dynamic_buffer_start[0] == 1);
+   CHECK(up1->sampler_heap_address == f.sampler_va.addr);
+   CHECK(up1->shared_atomic64_locks == f.atomic_va.addr);
+   CHECK(up1->dynamic_buffer_sizes[0] == 128);
+   CHECK(up1->dynamic_buffer_sizes[1] == 256);
+   for (size_t i = tail_head_end_B; i < g16_off_B; ++i)
+      CHECK(up1_bytes[i] == 0xaa);
+   CHECK(up1->g16_host_unif[0] == UINT32_C(0xabcdef01));
+   CHECK(f.cmd.state.upload_stats.root_uploads == 1);
+   CHECK(f.cmd.state.upload_stats.root_bytes == expected_bytes);
+
+   /* Mutating the graphics-only draw gap does not break full or narrower
+    * compute root reuse. */
+   cs_desc->root.draw.attrib_base[0] ^= UINT64_C(0xff00ff00);
+   ((uint8_t *)cs_desc->uploaded_root.cpu)[cs_end_B] ^= 0xff;
+   CHECK(hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader) == gpu1);
+   f.cs_shader.root_descriptor_size = (uint32_t)(cs_end_B + 16u);
+   CHECK(hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader) == gpu1);
+   f.cs_shader.root_descriptor_size = (uint32_t)(tail_B + 16u);
+   CHECK(hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader) == gpu1);
+   CHECK(f.cmd.state.upload_stats.root_reuses == 3);
+   CHECK(f.cmd.state.upload_stats.root_uploads == 1);
+
+   /* Negative 1: mutating any live compute region (cs, push, active dynamic
+    * buffers, or tail) invalidates reuse and uploads fresh while still
+    * skipping the draw gap. */
+   f.cs_shader.root_descriptor_size = (uint32_t)full_size;
+   cs_desc->root.cs.rt_stack_addr = UINT64_C(0x30301000);
+   const uint64_t gpu2 =
+      hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader);
+   CHECK(gpu2 != 0 && gpu2 != gpu1);
+   const uint8_t *up2_bytes = cs_desc->uploaded_root.cpu;
+   for (size_t i = cs_end_B; i < push_off_B; ++i)
+      CHECK(up2_bytes[i] == 0xaa);
+
+   cs_desc->root.push[0] = 0xa5;
+   const uint64_t gpu3 =
+      hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader);
+   CHECK(gpu3 != 0 && gpu3 != gpu2);
+
+   cs_desc->root.dynamic_buffers[1].base_addr = UINT64_C(0x60601000);
+   const uint64_t gpu4 =
+      hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader);
+   CHECK(gpu4 != 0 && gpu4 != gpu3);
+
+   cs_desc->root.set_dynamic_buffer_start[0] = 2;
+   const uint64_t gpu5 =
+      hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader);
+   CHECK(gpu5 != 0 && gpu5 != gpu4);
+
+   cs_desc->root.dynamic_buffer_sizes[1] = 512;
+   const uint64_t gpu6 =
+      hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader);
+   CHECK(gpu6 != 0 && gpu6 != gpu5);
+
+   cs_desc->root.g16_host_unif[0] = UINT32_C(0x10203040);
+   const uint64_t gpu7 =
+      hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader);
+   CHECK(gpu7 != 0 && gpu7 != gpu6);
+
+   /* Negative 2: graphics root upload must still copy and compare union.draw
+    * fields in [cs_end_B, push_off_B). */
+   struct hk_descriptor_state *gfx_desc = &f.cmd.state.gfx.descriptors;
+   gfx_desc->generation = 9;
+   gfx_desc->root.draw.attrib_base[0] = UINT64_C(0x9988776655440000);
+   set_gfx_root_size(&f, (uint32_t)full_size);
+   const uint64_t gfx_gpu1 =
+      hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(gfx_gpu1 != 0);
+   CHECK(((const struct hk_root_descriptor_table *)gfx_desc->uploaded_root.cpu)
+            ->draw.attrib_base[0] == UINT64_C(0x9988776655440000));
+
+   gfx_desc->root.draw.attrib_base[0] = UINT64_C(0x1122334455660000);
+   const uint64_t gfx_gpu2 =
+      hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(gfx_gpu2 != 0 && gfx_gpu2 != gfx_gpu1);
+   CHECK(((const struct hk_root_descriptor_table *)gfx_desc->uploaded_root.cpu)
+            ->draw.attrib_base[0] == UINT64_C(0x1122334455660000));
+
+   fixture_fini(&f);
+}
+
 int
 main(void)
 {
    test_cold_tail_skip_and_head_dirty_range();
    test_relaxed_reuse_smaller_root_size();
    test_trimmed_dynamic_buffer_sizes_and_g16_host_unif();
+   test_compute_full_root_skips_draw_gap();
    printf("hk root upload: PASS\n");
    return 0;
 }
