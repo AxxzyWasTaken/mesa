@@ -1002,6 +1002,7 @@ check_chip(enum agx_chip chip)
 
          util_queue_finish(&f.dev->reopt.queue);
          util_queue_finish(&f.dev->reopt.recover_queue);
+         disk_cache_wait_for_idle(f.pdev->vk.disk_cache);
 
          struct hk_api_shader *twin =
             __atomic_load_n(&fs->tier1_twin, __ATOMIC_ACQUIRE);

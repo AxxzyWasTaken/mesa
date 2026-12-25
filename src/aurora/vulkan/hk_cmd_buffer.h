@@ -3754,12 +3754,15 @@ struct hk_cs {
    /* M5: a barrier between continued instances moved a resident attachment
     * (or an aliasing image) to a layout that descriptors may name. */
    bool m5_att_descriptor_reachable;
+#define HK_PASS_MERGE_BUF_READS_MAX 64u
+#define HK_M5_ORDERED_ATT_IMGS_MAX (HK_MAX_RTS + 2 + 16)
+
    /* Attachment plane-VA bloom (or UINT64_MAX if any resident/added attachment
     * is aliasable or unhashed) checked against non-UAB graphics descriptor sets
     * during an ordered continuation when !m5_layout_proof. */
    uint64_t m5_ordered_att_bloom;
    uint64_t m5_ordered_alias_gen;
-   const struct vk_image *m5_ordered_att_imgs[HK_MAX_RTS + 2];
+   const struct vk_image *m5_ordered_att_imgs[HK_M5_ORDERED_ATT_IMGS_MAX];
    uint8_t m5_ordered_att_img_count;
    /* Plane-VA bloom of VkImageView descriptors read by graphics shaders in
     * this render pass (excludes VkBufferView texel buffers; tracks per-aspect
@@ -4244,6 +4247,23 @@ struct hk_cs {
     * after its work: a later one can continue a chain across a pass. */
    struct hk_pass_merge_order m5_order;
 
+   /* Exact GPU byte subranges read by graphics draws in this VDM stream, used
+    * to prove whether a subsequent buffer copy/update may be hoisted ahead of
+    * this stream without creating a WAR hazard. Guarded by
+    * pass_merge_buf_read_count / pass_merge_buf_reads_unsafe; payload array
+    * sits in Section 3 below. */
+   uint32_t pass_merge_buf_tracked_cmds;
+   uint8_t pass_merge_buf_read_count;
+   bool pass_merge_buf_reads_unsafe;
+   bool pass_merge_buf_memo_valid;
+   bool pass_merge_buf_memo_indexed;
+   uint64_t pass_merge_buf_memo_desc_gen;
+   uint64_t pass_merge_buf_memo_vb_gen;
+   uint64_t pass_merge_buf_memo_ib_addr;
+   uint64_t pass_merge_buf_memo_ib_range;
+   const struct hk_api_shader *pass_merge_buf_memo_vs;
+   const struct hk_api_shader *pass_merge_buf_memo_fs;
+
    /* ---- Section 3: guarded tail payloads, never bulk-zeroed on create ---- */
    /* Fields of the M5 HAL300 graphics core this stream last emitted, and the
     * records they packed to. Guarded by m5_ppp_emitted_valid above. */
@@ -4290,6 +4310,12 @@ struct hk_cs {
     * state may change before queue submission, so the synthetic fragment
     * attachment command must travel with the control stream it describes. */
    struct hk_drm_attachment_set fragment_attachments;
+
+   /* Exact GPU byte subranges [lo, hi) read by graphics draws in this VDM
+    * stream; guarded by pass_merge_buf_read_count above. */
+   struct {
+      uint64_t lo, hi;
+   } pass_merge_buf_reads[HK_PASS_MERGE_BUF_READS_MAX];
 
    /* Writable destinations known while recording meta compute dispatches. */
    struct hk_drm_attachment_set compute_attachments;
@@ -5618,6 +5644,9 @@ struct hk_ioto_arena {
 };
 
 #define HK_MAX_DEFERRED_CLEARS 16
+static_assert(HK_M5_ORDERED_ATT_IMGS_MAX >=
+              HK_MAX_RTS + 2 + HK_MAX_DEFERRED_CLEARS,
+              "HK_M5_ORDERED_ATT_IMGS_MAX must fit RTs + Z/S + deferred clears");
 
 /* Buffer copy regions dispatched together (hk_cmd_meta.c). The regions
  * live in hk_cmd_buffer::copy_regions and are uploaded as one table when the
@@ -5669,6 +5698,7 @@ struct hk_copy_pending {
    struct hk_copy_batch batch;
    bool device_address;
    bool crossed_barrier;
+   bool hoist_unsafe;
    struct hk_qcopy_dst_write qcopy_dst_writes[HK_COPY_PENDING_QCOPY_WRITES_MAX];
    uint8_t qcopy_dst_count;
    bool qcopy_dst_untracked;
@@ -6495,7 +6525,7 @@ struct hk_cmd_buffer {
       uint64_t saved_m5_ordered_att_bloom;
       uint64_t saved_m5_ordered_alias_gen;
       uint8_t saved_m5_ordered_att_img_count;
-      const struct vk_image *saved_m5_ordered_att_imgs[HK_MAX_RTS + 2];
+      const struct vk_image *saved_m5_ordered_att_imgs[HK_M5_ORDERED_ATT_IMGS_MAX];
       bool saved_m5_ordered_needs_att_split;
       bool saved_g17p_bind_tail_valid;
       uint32_t saved_ts_start;
@@ -10258,7 +10288,8 @@ hk_m5_descriptor_set_may_read_atts(const struct hk_descriptor_set *set,
    if ((vb & att_bloom) == 0)
       return false;
    const uint8_t sn = __atomic_load_n(&set->gfx_att_img_count, __ATOMIC_ACQUIRE);
-   if (sn > ARRAY_SIZE(set->gfx_att_imgs) || att_img_count > HK_MAX_RTS + 2)
+   if (sn > ARRAY_SIZE(set->gfx_att_imgs) ||
+       att_img_count > HK_M5_ORDERED_ATT_IMGS_MAX)
       return true;
    for (uint8_t i = 0; i < sn; ++i) {
       const struct vk_image *img = set->gfx_att_imgs[i];
