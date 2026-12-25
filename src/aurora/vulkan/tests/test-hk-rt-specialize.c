@@ -122,14 +122,22 @@ static struct test {
    bool pure_any_hit;
    /* Any-hit shader writes to a global counter instead of the payload. */
    bool ahit_global_store;
-   /* Bitmask of gl_ObjectToWorldEXT columns loaded in closest-hit. */
+   /* Bitmask of gl_ObjectToWorldEXT / gl_WorldToObjectEXT columns loaded in
+    * closest-hit. */
    uint32_t otw_col_mask;
+   uint32_t wto_col_mask;
    /* Link raygen and miss shaders with hit groups from another library. */
    bool libraries;
 } test;
 
 static uint32_t ahit_side_effect;
 static uint32_t test_instance_record[48] __attribute__((aligned(64)));
+static const uint32_t test_wto_words[12] = {
+   0x3f800000u, 0xbf000000u, 0x3e800000u,
+   0x3f400000u, 0x40000000u, 0xbe800000u,
+   0x3f000000u, 0x3e800000u, 0x40400000u,
+   0xc0a00000u, 0x40e00000u, 0x41200000u,
+};
 static const uint32_t test_otw_words[12] = {
    0x3f800000u, 0x3e800000u, 0xbf000000u,
    0x40000000u, 0x3f400000u, 0x3e000000u,
@@ -312,6 +320,10 @@ trace(uint32_t *p, const struct ray *ray, uint32_t origin, uint32_t level)
       u_foreach_bit(c, test.otw_col_mask) {
          for (unsigned r = 0; r < 3; ++r)
             x = x * 13 + test_otw_words[c * 3 + r];
+      }
+      u_foreach_bit(c, test.wto_col_mask) {
+         for (unsigned r = 0; r < 3; ++r)
+            x = x * 17 + test_wto_words[c * 3 + r];
       }
       p[RESULT] = prim >> 3;
       if (casts)
@@ -590,6 +602,11 @@ emit_callee(nir_builder *b, mesa_shader_stage stage, unsigned which)
          nir_def *col = nir_load_ray_object_to_world(b, .column = c);
          for (unsigned r = 0; r < 3; ++r)
             x = nir_iadd(b, nir_imul_imm(b, x, 13), nir_channel(b, col, r));
+      }
+      u_foreach_bit(c, test.wto_col_mask) {
+         nir_def *col = nir_load_ray_world_to_object(b, .column = c);
+         for (unsigned r = 0; r < 3; ++r)
+            x = nir_iadd(b, nir_imul_imm(b, x, 17), nir_channel(b, col, r));
       }
       set(b, p, RESULT, nir_ushr_imm(b, prim, 3));
       if (casts)
@@ -967,6 +984,7 @@ struct outcome {
    /* Static instructions of the kernel. */
    unsigned size;
    unsigned global_vec4_loads, global_vec3_loads;
+   unsigned committed_prim_loads;
    bool stores_unused_out, stores_unused_in, stores_kept;
 };
 
@@ -1038,6 +1056,11 @@ run_kernel(VkPipeline handle)
                   outcome.global_vec4_loads++;
                else if (intr->def.num_components == 3)
                   outcome.global_vec3_loads++;
+            } else if (intr->intrinsic == nir_intrinsic_rq_load &&
+                       nir_intrinsic_committed(intr) &&
+                       nir_intrinsic_ray_query_value(intr) ==
+                          nir_ray_query_value_intersection_primitive_index) {
+               outcome.committed_prim_loads++;
             }
          }
       }
@@ -1353,6 +1376,31 @@ check_counts(unsigned depth)
    check_iterations(&o);
    CHECK(o.global_vec3_loads == 0);
    CHECK(o.global_vec4_loads == 4);
+   /* Both closest-hit stages read primitive_id: common hit-field hoisting must
+    * emit a single committed primitive_index load before the CHIT switch. */
+   CHECK(o.committed_prim_loads == 1);
+
+   /* Native gl_WorldToObjectEXT lowers to column-exact 16-byte aligned vec4
+    * loads (3 per closest-hit stage for all 4 columns, 1 for col 0 or 3). */
+   test.otw_col_mask = 0;
+   test.wto_col_mask = 0xf;
+   o = report("native wto full matrix");
+   check_iterations(&o);
+   CHECK(o.global_vec3_loads == 0);
+   CHECK(o.global_vec4_loads == 6);
+   CHECK(o.committed_prim_loads == 1);
+
+   test.wto_col_mask = 1u << 0;
+   o = report("native wto single col 0");
+   check_iterations(&o);
+   CHECK(o.global_vec3_loads == 0);
+   CHECK(o.global_vec4_loads == 2);
+
+   test.wto_col_mask = 1u << 3;
+   o = report("native wto single col 3");
+   check_iterations(&o);
+   CHECK(o.global_vec3_loads == 0);
+   CHECK(o.global_vec4_loads == 2);
 
    /* Without that, all geometry is opaque. */
    reset(depth);
@@ -1775,6 +1823,8 @@ main(void)
    check_payloads();
 
    memset(test_instance_record, 0, sizeof(test_instance_record));
+   memcpy((uint8_t *)test_instance_record + 16, test_wto_words,
+          sizeof(test_wto_words));
    const uint64_t otw_rel = 128;
    memcpy((uint8_t *)test_instance_record + 104, &otw_rel, sizeof(otw_rel));
    memcpy((uint8_t *)test_instance_record + 128, test_otw_words,
