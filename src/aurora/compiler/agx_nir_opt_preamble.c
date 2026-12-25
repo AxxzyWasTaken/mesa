@@ -821,7 +821,7 @@ g17p_span_and_use_multiplier(const nir_def *def)
 }
 
 static bool
-g17p_is_single_use_cheap_uniform_alu(const nir_alu_instr *alu)
+agx3_is_single_use_cheap_uniform_alu(const nir_alu_instr *alu)
 {
    if (alu->def.bit_size > 32)
       return false;
@@ -829,8 +829,10 @@ g17p_is_single_use_cheap_uniform_alu(const nir_alu_instr *alu)
    switch (alu->op) {
    case nir_op_fmul:
    case nir_op_fadd:
+   case nir_op_ffma:
    case nir_op_bcsel:
    case nir_op_fneg:
+   case nir_op_fabs:
       break;
    default:
       return false;
@@ -850,6 +852,129 @@ g17p_is_single_use_cheap_uniform_alu(const nir_alu_instr *alu)
    }
 
    return true;
+}
+
+static bool
+agx3_is_bindless_descriptor_instr(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_bindless_image_agx:
+   case nir_intrinsic_bindless_sampler_agx:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Return true if `def` feeds a texture/sampler/image descriptor, offset, or
+ * LOD/bias operand within a small forwarding cone. Descriptor table fetches
+ * incur memory latency, register staging, and WAR hazards if left in main, so
+ * they keep a fragment-parity execution-weight floor and elevated priority
+ * even inside nested compute control flow. */
+static bool
+agx3_def_feeds_tex_or_image_descriptor(const nir_def *def, unsigned depth,
+                                       unsigned *budget)
+{
+   if (depth == 0 || *budget == 0)
+      return false;
+   (*budget)--;
+
+   nir_foreach_use(use, def) {
+      nir_instr *parent = nir_src_use_instr(use);
+      if (parent->type == nir_instr_type_tex) {
+         nir_tex_instr *tex = nir_instr_as_tex(parent);
+         for (unsigned i = 0; i < tex->num_srcs; ++i) {
+            if (&tex->src[i].src == use) {
+               switch (tex->src[i].src_type) {
+               case nir_tex_src_texture_handle:
+               case nir_tex_src_sampler_handle:
+               case nir_tex_src_texture_offset:
+               case nir_tex_src_sampler_offset:
+               case nir_tex_src_lod:
+               case nir_tex_src_bias:
+                  return true;
+               default:
+                  break;
+               }
+            }
+         }
+         continue;
+      }
+
+      if (parent->type == nir_instr_type_intrinsic) {
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(parent);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_bindless_image_agx:
+         case nir_intrinsic_bindless_sampler_agx:
+            return true;
+         case nir_intrinsic_bindless_image_load:
+         case nir_intrinsic_bindless_image_store:
+         case nir_intrinsic_bindless_image_store_block_agx:
+         case nir_intrinsic_bindless_image_size:
+         case nir_intrinsic_bindless_image_samples:
+         case nir_intrinsic_bindless_image_atomic:
+         case nir_intrinsic_bindless_image_atomic_swap:
+            if (&intr->src[0] == use)
+               return true;
+            break;
+         default:
+            break;
+         }
+         continue;
+      }
+
+      if (parent->type == nir_instr_type_alu) {
+         nir_alu_instr *alu = nir_instr_as_alu(parent);
+         switch (alu->op) {
+         case nir_op_mov:
+         case nir_op_u2u16:
+         case nir_op_u2u32:
+         case nir_op_u2u64:
+         case nir_op_pack_64_2x32_split:
+         case nir_op_pack_64_2x32:
+         case nir_op_pack_32_2x16_split:
+         case nir_op_vec2:
+         case nir_op_vec3:
+         case nir_op_vec4:
+         case nir_op_fadd:
+         case nir_op_f2f16:
+         case nir_op_f2fmp:
+         case nir_op_fmax:
+         case nir_op_fmax_agx:
+            if (agx3_def_feeds_tex_or_image_descriptor(&alu->def, depth - 1,
+                                                       budget))
+               return true;
+            break;
+         default:
+            break;
+         }
+      }
+   }
+
+   return false;
+}
+
+static bool
+agx3_is_descriptor_load_instr(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_load_constant_agx:
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_global_constant:
+      break;
+   default:
+      return false;
+   }
+
+   unsigned budget = 16u;
+   return agx3_def_feeds_tex_or_image_descriptor(
+      &nir_instr_as_intrinsic(instr)->def, 3u, &budget);
 }
 
 static float
@@ -872,18 +997,29 @@ instr_cost_g17p(nir_instr *instr, const void *data)
    nir_def *def = nir_instr_def(instr);
    float weight = def ? def_use_execution_weight(def, data)
                       : execution_weight(instr->block, data);
+   float base = instr_cost(instr, data);
    if (instr->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_instr_as_alu(instr);
       if (alu->op == nir_op_fabs && alu->def.bit_size <= 32)
-         return weight;
+         base = 1.0f;
    }
 
-   float base = instr_cost(instr, data);
    if (def && data) {
-      if (g17p_is_span_bonus_instr(instr)) {
+      if (agx3_is_bindless_descriptor_instr(instr)) {
+         weight = MAX2(weight, 1.0f / 24.0f);
+         base = 10.0f * g17p_span_and_use_multiplier(def);
+      } else if (g17p_is_span_bonus_instr(instr)) {
          base *= g17p_span_and_use_multiplier(def);
+         if (agx3_is_descriptor_load_instr(instr)) {
+            weight = MAX2(weight, 1.0f / 24.0f);
+            base *= 2.0f;
+         } else if (instr->type == nir_instr_type_alu) {
+            unsigned budget = 16u;
+            if (agx3_def_feeds_tex_or_image_descriptor(def, 2u, &budget))
+               weight = MAX2(weight, 1.0f / 24.0f);
+         }
       } else if (instr->type == nir_instr_type_alu &&
-                 g17p_is_single_use_cheap_uniform_alu(nir_instr_as_alu(instr))) {
+                 agx3_is_single_use_cheap_uniform_alu(nir_instr_as_alu(instr))) {
          base *= 0.25f;
       }
    }
@@ -1074,26 +1210,38 @@ instr_cost_agx3c(nir_instr *instr, const void *data)
    nir_def *def = nir_instr_def(instr);
    float weight = def ? agx3c_execution_weight(def, data)
                       : execution_weight(instr->block, data);
+   float base = instr_cost(instr, data);
    if (instr->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_instr_as_alu(instr);
       if (alu->def.bit_size <= 32) {
-         if (alu->op == nir_op_fabs)
-            return weight;
-         if (alu->op == nir_op_fneg &&
-             !agx3c_fneg_all_uses_fold_uniform(&alu->def))
-            return weight;
+         if (alu->op == nir_op_fabs ||
+             (alu->op == nir_op_fneg &&
+              !agx3c_fneg_all_uses_fold_uniform(&alu->def)))
+            base = 1.0f;
       }
    }
 
-   float base = instr_cost(instr, data);
    if (def && data) {
-      if (agx3c_is_load_bonus_instr(instr)) {
+      if (agx3_is_bindless_descriptor_instr(instr)) {
+         weight = MAX2(weight, 1.0f / 24.0f);
+         base = 10.0f * agx3c_span_and_use_multiplier(def, true);
+      } else if (agx3c_is_load_bonus_instr(instr)) {
          base *= agx3c_span_and_use_multiplier(def, false);
+         if (agx3_is_descriptor_load_instr(instr)) {
+            weight = MAX2(weight, 1.0f / 24.0f);
+            base *= 2.0f;
+         }
       } else if (agx3c_is_addr_pack_instr(instr)) {
+         unsigned budget = 16u;
+         if (agx3_def_feeds_tex_or_image_descriptor(def, 2u, &budget))
+            weight = MAX2(weight, 1.0f / 24.0f);
          base = 12.0f * agx3c_span_and_use_multiplier(def, true);
       } else if (instr->type == nir_instr_type_alu &&
                  nir_instr_as_alu(instr)->op == nir_op_bounds_agx) {
          base *= agx3c_span_and_use_multiplier(def, true);
+      } else if (instr->type == nir_instr_type_alu &&
+                 agx3_is_single_use_cheap_uniform_alu(nir_instr_as_alu(instr))) {
+         base *= 0.25f;
       }
    }
    return base * weight;

@@ -1585,3 +1585,237 @@ TEST_F(PreamblePriority, BackfillsAlignmentGapsAndTailSpace)
       ralloc_free(b.shader);
    }
 }
+
+/* Under a saturated AGX3C or AGX3B preamble, multi-use cross-block
+ * load_constant_agx vectors must outbid single-use 1-cycle uniform ALU
+ * (fmul/fadd/ffma/bcsel/fneg/fabs) even when the cheap ALU sits inside a loop.
+ */
+TEST_F(PreamblePriority, SaturatedAgx3PreambleFavorsLoadsOverSingleUseCheapAlu)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sat_agx3_cheap_alu");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *u0 = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *u1 = nir_load_preamble(&b, 1, 32, .base = 10);
+      nir_def *u2 = nir_load_preamble(&b, 1, 32, .base = 12);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *div = nir_u2f32(&b, gid);
+
+      nir_def *vecs[8];
+      for (unsigned i = 0; i < 8; ++i) {
+         vecs[i] = nir_load_constant_agx(
+            &b, 4, 32, base, nir_imm_int(&b, i * 4),
+            .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                                 ACCESS_CAN_REORDER |
+                                                 ACCESS_CAN_SPECULATE),
+            .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      }
+
+      for (unsigned blk = 0; blk < 5; ++blk) {
+         nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, gid, 1u << blk), 0));
+         nir_def *acc = div;
+         for (unsigned i = 0; i < 8; ++i)
+            acc = nir_fadd(&b, acc, nir_channel(&b, vecs[i], blk & 3));
+         consume(&b, acc);
+         nir_pop_if(&b, NULL);
+      }
+
+      /* Overflow the 504-half budget with single-use cheap ALU inside a loop,
+       * mixing fmul, ffma, fneg, and fabs. */
+      nir_push_loop(&b);
+      nir_def *loop_acc = div;
+      for (unsigned i = 0; i < 200; ++i) {
+         nir_def *m =
+            nir_fmul(&b, u0, nir_imm_float(&b, (float)(i + 1) * 0.25f));
+         loop_acc = nir_fadd(&b, loop_acc, m);
+      }
+      for (unsigned i = 0; i < 60; ++i) {
+         nir_def *fma =
+            nir_ffma(&b, u0, nir_imm_float(&b, (float)(i + 1) * 0.5f), u1);
+         loop_acc = nir_fadd(&b, loop_acc, fma);
+      }
+      nir_def *neg = nir_fneg(&b, u2);
+      nir_def *ab = nir_fabs(&b, u1);
+      loop_acc = nir_fmul(&b, loop_acc, neg);
+      loop_acc = nir_fadd(&b, loop_acc, ab);
+      consume(&b, loop_acc);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+
+      unsigned sizes[] = {16, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+      EXPECT_EQ(main_const_agx_loads(b.shader, 4), 0u);
+      EXPECT_GT(main_alu_op_count(b.shader, nir_op_fmul) +
+                   main_alu_op_count(b.shader, nir_op_ffma),
+                0u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Under a saturated AGX3C or AGX3B fragment preamble, nested-if texture
+ * descriptor loads and bindless image descriptor payloads must outbid
+ * top-level single-use cheap ALU (including fneg and fabs). */
+TEST_F(PreamblePriority, SaturatedPreambleFavorsDescriptorsOverCheapAlu)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "sat_desc_vs_alu");
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *u0 = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *u1 = nir_load_preamble(&b, 1, 32, .base = 10);
+      nir_def *fc = nir_load_frag_coord(&b);
+      nir_def *x = nir_channel(&b, fc, 0);
+      nir_def *uv = nir_vec2(&b, x, nir_channel(&b, fc, 1));
+
+      /* 280 single-use top-level cheap ALU ops (> 500 halves). */
+      for (unsigned i = 0; i < 200; ++i)
+         x = nir_fadd(&b, x,
+                      nir_fmul_imm(&b, u0, 1.0f + (float)i * 0.125f));
+      for (unsigned i = 0; i < 40; ++i)
+         x = nir_fadd(&b, x,
+                      nir_ffma(&b, u0, nir_imm_float(&b, 2.0f + (float)i), u1));
+      for (unsigned i = 0; i < 40; ++i) {
+         nir_def *val = nir_fadd_imm(&b, u0, (float)(i + 1));
+         x = nir_fmul(&b, x, nir_fneg(&b, val));
+      }
+      consume(&b, x);
+
+      /* Two nested surviving branches containing texture descriptor loads and
+       * a bindless image descriptor load. */
+      nir_def *cond = nir_fge(&b, x, nir_imm_float(&b, 0.5f));
+      nir_push_if(&b, cond);
+      consume(&b, nir_imm_int(&b, 1));
+      nir_push_if(&b, nir_fge(&b, nir_channel(&b, fc, 1), nir_imm_float(&b, 0.5f)));
+      consume(&b, nir_imm_int(&b, 2));
+
+      nir_def *tex_acc = uv;
+      for (unsigned i = 0; i < 6; ++i) {
+         nir_def *samp16 = nir_load_constant_agx(
+            &b, 1, 16, base, nir_imm_int(&b, 64 + i * 4),
+            .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                                 ACCESS_CAN_REORDER |
+                                                 ACCESS_CAN_SPECULATE),
+            .base = 0, .format = PIPE_FORMAT_R16_UINT);
+         nir_def *samp64 =
+            nir_pack_64_2x32_split(&b, nir_u2u32(&b, samp16), nir_imm_int(&b, 0));
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+         tex->op = nir_texop_txl;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0));
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp64);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         tex_acc = nir_fadd(&b, tex_acc, nir_channels(&b, &tex->def, 0x3));
+      }
+      consume(&b, tex_acc);
+
+      nir_def *img_words = nir_load_constant_agx(
+         &b, 2, 32, base, nir_imm_int(&b, 128),
+         .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                              ACCESS_CAN_REORDER |
+                                              ACCESS_CAN_SPECULATE),
+         .base = 0, .format = PIPE_FORMAT_R32_UINT);
+      nir_def *img_payload = nir_pack_64_2x32(&b, img_words);
+      nir_def *img_handle = agx_test_bindless_image_agx(&b, img_payload, 32);
+      nir_def *icoords = nir_vec4(&b, nir_f2i32(&b, x), nir_imm_int(&b, 0),
+                                  nir_undef(&b, 1, 32), nir_undef(&b, 1, 32));
+      nir_def *img_val = agx_test_bindless_image_load(
+         &b, 4, 32, img_handle, icoords, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+         GLSL_SAMPLER_DIM_2D, PIPE_FORMAT_R32_UINT,
+         (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
+         nir_type_uint32);
+      consume(&b, img_val);
+
+      nir_pop_if(&b, NULL);
+      nir_pop_if(&b, NULL);
+
+      nir_validate_shader(b.shader, "before desc vs alu");
+      unsigned sizes[] = {24, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+      nir_validate_shader(b.shader, "after desc vs alu");
+      EXPECT_EQ(main_const_agx_loads(b.shader, 1), 0u);
+      EXPECT_EQ(main_const_agx_loads(b.shader, 2), 0u);
+      EXPECT_GT(main_alu_op_count(b.shader, nir_op_fmul), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* In non-RT compute shaders with a saturated preamble, repeated texture
+ * sampler descriptor and LOD-bias load chains inside deep sibling ifs must
+ * retain a fragment-parity execution-weight floor so they hoist over top-level
+ * single-use cheap ALU (without altering generic non-RT load_ubo priority). */
+TEST_F(PreamblePriority, RepeatedDeepComputeSamplerDescriptorChainHoists)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "deep_cs_sampler_chain");
+      nir_def *tbl = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *desc_tbl = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *u0 = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *div = nir_u2f32(&b, gid);
+      nir_def *uv = nir_vec2(&b, div, div);
+
+      /* Saturate the 504-half budget with top-level single-use cheap ALU. */
+      nir_def *acc = div;
+      for (unsigned i = 0; i < 260; ++i)
+         acc = nir_fadd(&b, acc,
+                        nir_fmul_imm(&b, u0, 1.0f + (float)i * 0.25f));
+      consume(&b, acc);
+
+      /* 12 sibling depth-4 ifs repeating the same sampler descriptor and LOD
+       * bias table chain feeding txl. */
+      for (unsigned site = 0; site < 12; ++site) {
+         for (unsigned depth = 0; depth < 4; ++depth) {
+            nir_push_if(&b, nir_ieq_imm(&b, gid, site * 4 + depth));
+            consume(&b, nir_imm_int(&b, site * 4 + depth));
+         }
+         nir_def *idx = nir_load_constant_agx(
+            &b, 1, 32, tbl, nir_imm_int(&b, 0xdd),
+            .access = ACCESS_CAN_SPECULATE, .base = 0,
+            .format = PIPE_FORMAT_R32_UINT);
+         nir_def *off =
+            nir_ishl_imm(&b, nir_umin(&b, nir_iadd_imm(&b, idx, 1),
+                                      nir_imm_int(&b, 2047)), 7);
+         nir_def *bias = nir_load_constant_agx(
+            &b, 1, 32, desc_tbl, off, .access = ACCESS_CAN_SPECULATE,
+            .base = 128, .format = PIPE_FORMAT_R32_UINT);
+         nir_def *lod = nir_f2f16(&b, nir_fadd(&b, div, bias));
+         nir_def *samp16 = nir_load_constant_agx(
+            &b, 1, 16, desc_tbl, off, .access = ACCESS_CAN_SPECULATE,
+            .base = 64, .format = PIPE_FORMAT_R16_UINT);
+         nir_def *samp64 =
+            nir_pack_64_2x32_split(&b, nir_u2u32(&b, samp16), nir_imm_int(&b, 0));
+
+         nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+         tex->op = nir_texop_txl;
+         tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         tex->dest_type = nir_type_float32;
+         tex->coord_components = 2;
+         tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+         tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+         tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp64);
+         nir_def_init(&tex->instr, &tex->def, 4, 32);
+         nir_builder_instr_insert(&b, &tex->instr);
+         consume(&b, &tex->def);
+
+         for (unsigned depth = 0; depth < 4; ++depth)
+            nir_pop_if(&b, NULL);
+      }
+
+      nir_validate_shader(b.shader, "before deep cs sampler chain");
+      unsigned sizes[] = {16, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+      nir_validate_shader(b.shader, "after deep cs sampler chain");
+      EXPECT_EQ(main_const_agx_loads(b.shader, 1), 0u);
+      EXPECT_GT(main_alu_op_count(b.shader, nir_op_fmul), 0u);
+      ralloc_free(b.shader);
+   }
+}
