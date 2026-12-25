@@ -21,7 +21,6 @@
 #include "aurora/isa/disasm.h"
 #include "agx3_cdm_decode_core.h"
 #include "agx3_cdm_direct_launch_semantic_core.h"
-#include "agx_ioto_core.h"
 #include "agx3c_va.h"
 #include "agx_ppp_decode_core.h"
 #include "agx_va_runtime_hole.h"
@@ -32,10 +31,26 @@
 struct libagxdecode_config lib_config;
 
 static void
-agx_disassemble(void *_code, size_t maxlen, FILE *fp)
+agx_disassemble(void *_code, size_t maxlen, FILE *fp, enum agx_chip chip)
 {
-   bool errors = agx2_disassemble(_code, maxlen, fp);
-   assert(!errors);
+   switch (agx_chip_isa_encoding(chip)) {
+   case AGX_ISA_ENCODING_AGX3B:
+      agx3b_disassemble(_code, maxlen, fp);
+      return;
+   case AGX_ISA_ENCODING_AGX3C:
+      agx3c_disassemble(_code, maxlen, fp);
+      return;
+   case AGX_ISA_ENCODING_AGX3D:
+      agx3d_disassemble(_code, maxlen, fp);
+      return;
+   case AGX_ISA_ENCODING_AGX2:
+   case AGX_ISA_ENCODING_UNKNOWN:
+   default: {
+      bool errors = agx2_disassemble(_code, maxlen, fp);
+      assert(!errors);
+      return;
+   }
+   }
 }
 
 FILE *agxdecode_dump_stream;
@@ -48,7 +63,7 @@ struct agxdecode_ctx {
 static uint64_t
 decode_usc(struct agxdecode_ctx *ctx, uint64_t addr)
 {
-   return ctx->shader_base + addr;
+   return (ctx ? ctx->shader_base : 0) + addr;
 }
 
 struct agxdecode_ctx *
@@ -355,12 +370,31 @@ agxdecode_texture_pbe(struct agxdecode_ctx *ctx, const void *map)
    }
 }
 
+static void
+agxdecode_disassemble_va(struct agxdecode_ctx *ctx, uint64_t gpu_va,
+                         enum agx_chip chip)
+{
+   if (lib_config.read_gpu_mem) {
+      uint8_t buf[4096];
+      size_t size = agxdecode_fetch_gpu_array(ctx, gpu_va, buf);
+      if (size)
+         agx_disassemble(buf, size, agxdecode_dump_stream, chip);
+      return;
+   }
+
+   void *buf;
+   size_t size = agxdecode_grab_mapped(ctx, gpu_va, &buf);
+   if (size)
+      agx_disassemble(buf, size, agxdecode_dump_stream, chip);
+}
+
 static unsigned
 agxdecode_usc(struct agxdecode_ctx *ctx, const uint8_t *map,
               UNUSED size_t available, UNUSED uint64_t *link,
               UNUSED bool verbose,
               decoder_params *params, UNUSED void *data)
 {
+   const enum agx_chip chip = agxdecode_chip_from_params(params);
    enum agx_sampler_states *sampler_states = data;
    enum agx_usc_control type = map[0];
 
@@ -385,12 +419,7 @@ agxdecode_usc(struct agxdecode_ctx *ctx, const uint8_t *map,
       agx_unpack(agxdecode_dump_stream, map, USC_PRESHADER, ctrl);
       DUMP_UNPACKED(USC_PRESHADER, ctrl, "Preshader\n");
 
-      void *buf;
-      size_t size =
-         agxdecode_grab_mapped(ctx, decode_usc(ctx, ctrl.code), &buf);
-
-      if (size)
-         agx_disassemble(buf, size, agxdecode_dump_stream);
+      agxdecode_disassemble_va(ctx, decode_usc(ctx, ctrl.code), chip);
       return STATE_DONE;
    }
 
@@ -399,12 +428,7 @@ agxdecode_usc(struct agxdecode_ctx *ctx, const uint8_t *map,
       DUMP_UNPACKED(USC_SHADER, ctrl, "Shader\n");
 
       agxdecode_log("\n");
-      void *buf;
-      size_t size =
-         agxdecode_grab_mapped(ctx, decode_usc(ctx, ctrl.code), &buf);
-
-      if (size)
-         agx_disassemble(buf, size, agxdecode_dump_stream);
+      agxdecode_disassemble_va(ctx, decode_usc(ctx, ctrl.code), chip);
       agxdecode_log("\n");
 
       return AGX_USC_SHADER_LENGTH;
@@ -605,61 +629,116 @@ agxdecode_record(struct agxdecode_ctx *ctx, uint64_t va, size_t size,
    assert(map == (base + size) && "invalid size of PPP update");
 }
 
+static signed
+agx3_decode_instr_length(enum agx_isa_encoding enc, const uint8_t *map,
+                         size_t available, const char **display)
+{
+   switch (enc) {
+   case AGX_ISA_ENCODING_AGX3B:
+      return agx3b_instr_length(map, available, display);
+   case AGX_ISA_ENCODING_AGX3C:
+      return agx3c_instr_length(map, available, display);
+   case AGX_ISA_ENCODING_AGX3D:
+      return agx3d_instr_length(map, available, display);
+   default:
+      return -1;
+   }
+}
+
+static signed
+agx3_disassemble_one(enum agx_isa_encoding enc, BITSET_WORD *instruction,
+                     FILE *fp, unsigned offset, size_t length, bool verbose)
+{
+   switch (enc) {
+   case AGX_ISA_ENCODING_AGX3B:
+      return agx3b_disassemble_instr(instruction, fp, offset, length, verbose);
+   case AGX_ISA_ENCODING_AGX3C:
+      return agx3c_disassemble_instr(instruction, fp, offset, length, verbose);
+   case AGX_ISA_ENCODING_AGX3D:
+      return agx3d_disassemble_instr(instruction, fp, offset, length, verbose);
+   default:
+      return -1;
+   }
+}
+
+static uint64_t
+agx3_ldshdr_shader_va(enum agx_isa_encoding enc, const uint8_t *map,
+                      size_t length)
+{
+   if (length < 10)
+      return 0;
+
+   const uint16_t w0 = (uint16_t)map[0] | ((uint16_t)map[1] << 8);
+   const uint16_t w1 = (uint16_t)map[2] | ((uint16_t)map[3] << 8);
+   const uint16_t w2 = (uint16_t)map[4] | ((uint16_t)map[5] << 8);
+   const uint16_t w3 = (uint16_t)map[6] | ((uint16_t)map[7] << 8);
+   const uint16_t w4 = (uint16_t)map[8] | ((uint16_t)map[9] << 8);
+
+   switch (enc) {
+   case AGX_ISA_ENCODING_AGX3B:
+      /* bit 23:64 -> w1[15:7] (va[14:6]), w2 (va[30:15]),
+       * w3 (va[46:31]), w4[0] (va[47]). */
+      return (((uint64_t)(w1 >> 7)) << 6) | (((uint64_t)w2) << 15) |
+             (((uint64_t)w3) << 31) | (((uint64_t)(w4 & 1u)) << 47);
+   case AGX_ISA_ENCODING_AGX3C:
+      /* bit 6:15 48:79 -> w0[15:6] (va[15:6]), w3 (va[31:16]),
+       * w4 (va[47:32]). */
+      return (((uint64_t)(w0 >> 6)) << 6) | (((uint64_t)w3) << 16) |
+             (((uint64_t)w4) << 32);
+   case AGX_ISA_ENCODING_AGX3D:
+      /* bit 22:63 -> w1[15:6] (va[15:6]), w2 (va[31:16]),
+       * w3 (va[47:32]). */
+      return (((uint64_t)(w1 >> 6)) << 6) | (((uint64_t)w2) << 16) |
+             (((uint64_t)w3) << 32);
+   default:
+      return 0;
+   }
+}
+
+static bool
+agx3_display_is(const char *display, const char *mnemonic)
+{
+   if (!display)
+      return false;
+   size_t len = strlen(mnemonic);
+   return !strncmp(display, mnemonic, len) &&
+          (display[len] == '\0' || display[len] == ' ');
+}
+
 static unsigned
-agxdecode_ioto(UNUSED struct agxdecode_ctx *ctx, const uint8_t *map,
+agxdecode_ioto(struct agxdecode_ctx *ctx, const uint8_t *map,
                size_t available, UNUSED uint64_t *link, bool verbose,
-               decoder_params *params, UNUSED void *data)
+               decoder_params *params, void *data)
 {
    const enum agx_chip chip = agxdecode_chip_from_params(params);
-   if (agx_chip_is_agx3d(chip)) {
-      const char *display = NULL;
-      int length = agx3d_instr_length(map, available, &display);
-      if (length <= 0) {
-         fprintf(agxdecode_dump_stream, "Unknown or truncated G18 Ioto instruction\n");
-         return STATE_ERROR;
-      }
-
-      /* ISA decoders read a padded instruction, not an unaligned byte stream. */
-      BITSET_WORD instruction[6] = {0};
-      if ((unsigned)length > sizeof(instruction))
-         return STATE_ERROR;
-      memcpy(instruction, map, length);
-      agx3d_disassemble_instr(instruction, agxdecode_dump_stream, 0, length,
-                              verbose);
-      return display && !strcmp(display, "end") ? STATE_DONE : (unsigned)length;
-   }
-
-   struct agx_ioto_program_record record;
-   size_t consumed = 0;
-
-   if (!agx_ioto_decode_program_record(chip, map, available, &record,
-                                       &consumed)) {
+   const enum agx_isa_encoding enc = agx_chip_isa_encoding(chip);
+   const char *display = NULL;
+   int length = agx3_decode_instr_length(enc, map, available, &display);
+   if (length <= 0) {
       fprintf(agxdecode_dump_stream,
-              "Unknown or non-canonical AGX3 Ioto record for %s\n",
+              "Unknown or truncated AGX3 instruction for %s\n",
               agx_chip_name(chip));
       return STATE_ERROR;
    }
 
-   switch (record.kind) {
-   case AGX_IOTO_PROGRAM_RECORD_IOTO:
-      fprintf(agxdecode_dump_stream, "AGX3 Ioto record kind %u (%zu bytes)\n",
-              (unsigned)record.ioto.kind, consumed);
-      break;
-   case AGX_IOTO_PROGRAM_RECORD_GPU0_INLINE_LDDEV:
-      fprintf(agxdecode_dump_stream,
-              "AGX3 Ioto inline device load (%zu bytes)\n", consumed);
-      break;
-   case AGX_IOTO_PROGRAM_RECORD_TERMINATE:
-      agxdecode_log("AGX3 Ioto program terminate\n");
-      return STATE_DONE;
-   case AGX_IOTO_PROGRAM_RECORD_INVALID:
-   default:
+   /* ISA decoders read a padded instruction, not an unaligned byte stream. */
+   BITSET_WORD instruction[6] = {0};
+   if ((unsigned)length > sizeof(instruction))
       return STATE_ERROR;
+   memcpy(instruction, map, length);
+   agx3_disassemble_one(enc, instruction, agxdecode_dump_stream, 0, length,
+                        verbose);
+
+   /* Follow ldshdr from an Ioto program into its target shader once. */
+   if (!data && agx3_display_is(display, "ldshdr")) {
+      uint64_t shader_va = agx3_ldshdr_shader_va(enc, map, length);
+      if (shader_va != 0 && (lib_config.read_gpu_mem || ctx)) {
+         agxdecode_stateful(ctx, shader_va, "Shader", agxdecode_ioto, verbose,
+                            params, (void *)(uintptr_t)1);
+      }
    }
 
-   if (verbose)
-      u_hexdump(agxdecode_dump_stream, record.bytes, consumed, false);
-   return (unsigned)consumed;
+   return agx3_display_is(display, "end") ? STATE_DONE : (unsigned)length;
 }
 
 static unsigned
@@ -1357,14 +1436,15 @@ agxdecode_sampler_heap(struct agxdecode_ctx *ctx, uint64_t heap, unsigned count)
 }
 
 static void
-agxdecode_helper(struct agxdecode_ctx *ctx, const char *prefix, uint64_t helper)
+agxdecode_helper(struct agxdecode_ctx *ctx, const char *prefix, uint64_t helper,
+                 const decoder_params *params)
 {
    if (helper & 1) {
       fprintf(agxdecode_dump_stream, "%s helper program:\n", prefix);
       uint8_t buf[1024];
       agx_disassemble(
          buf, agxdecode_fetch_gpu_array(ctx, decode_usc(ctx, helper & ~1), buf),
-         agxdecode_dump_stream);
+         agxdecode_dump_stream, agxdecode_chip_from_params(params));
    }
 }
 
@@ -1375,8 +1455,7 @@ agxdecode_drm_cmd_render(struct agxdecode_ctx *ctx,
 {
    const enum agx_chip chip = agxdecode_chip_from_params(params);
    decode_cmd graphics_program_decoder =
-      agx_chip_uses_indexed_sampler_path(chip) ? agxdecode_ioto
-                                                          : agxdecode_usc;
+      agx_chip_isa(chip) == AGX_ISA_AGX3 ? agxdecode_ioto : agxdecode_usc;
 
    DUMP_FIELD(c, "%x", flags);
    DUMP_FIELD(c, "0x%llx", vdm_ctrl_stream_base);
@@ -1427,8 +1506,8 @@ agxdecode_drm_cmd_render(struct agxdecode_ctx *ctx,
 
    agxdecode_sampler_heap(ctx, c->sampler_heap, c->sampler_count);
 
-   agxdecode_helper(ctx, "Vertex", c->vertex_helper.binary);
-   agxdecode_helper(ctx, "Fragment", c->fragment_helper.binary);
+   agxdecode_helper(ctx, "Vertex", c->vertex_helper.binary, params);
+   agxdecode_helper(ctx, "Fragment", c->fragment_helper.binary, params);
 }
 
 static void
@@ -1442,7 +1521,7 @@ agxdecode_drm_cmd_compute(struct agxdecode_ctx *ctx,
                       verbose, params, NULL);
 
    agxdecode_sampler_heap(ctx, c->sampler_heap, c->sampler_count);
-   agxdecode_helper(ctx, "Compute", c->helper.binary);
+   agxdecode_helper(ctx, "Compute", c->helper.binary, params);
 }
 
 static void
@@ -1516,12 +1595,101 @@ chip_id_to_params(decoder_params *params, uint32_t chip_id)
          .num_clusters_total = 1,
       };
       break;
+   case 0x8122:
+      *params = (decoder_params){
+         .gpu_generation = 15,
+         .gpu_variant = 'G',
+         .chip_id = chip_id,
+         .num_clusters_total = 1,
+         .usc_generation = AGX_ISA_AGX3,
+      };
+      break;
+   case 0x6030 ... 0x6032:
+      *params = (decoder_params){
+         .gpu_generation = 15,
+         .gpu_variant = "SCD"[chip_id & 15],
+         .chip_id = chip_id,
+         .num_clusters_total = 2 << (chip_id & 15),
+         .usc_generation = AGX_ISA_AGX3,
+      };
+      break;
+   case 0x6034:
+      *params = (decoder_params){
+         .gpu_generation = 15,
+         .gpu_variant = 'C',
+         .chip_id = chip_id,
+         .num_clusters_total = 4,
+         .usc_generation = AGX_ISA_AGX3,
+      };
+      break;
+   case 0x8132:
+      *params = (decoder_params){
+         .gpu_generation = 16,
+         .gpu_variant = 'G',
+         .chip_id = chip_id,
+         .num_clusters_total = 1,
+         .usc_generation = AGX_ISA_AGX3,
+         .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,
+      };
+      break;
+   case AGX_CHIP_ID_M4_PRO:
+      *params = (decoder_params){
+         .gpu_generation = 16,
+         .gpu_variant = 'S',
+         .chip_id = chip_id,
+         .num_clusters_total = 2,
+         .usc_generation = AGX_ISA_AGX3,
+         .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,
+      };
+      break;
+   case AGX_CHIP_ID_M4_MAX:
+      *params = (decoder_params){
+         .gpu_generation = 16,
+         .gpu_variant = 'C',
+         .chip_id = chip_id,
+         .num_clusters_total = 4,
+         .usc_generation = AGX_ISA_AGX3,
+         .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,
+      };
+      break;
+   case AGX_CHIP_ID_A18_PRO:
+      *params = (decoder_params){
+         .gpu_generation = 17,
+         .gpu_variant = 'P',
+         .chip_id = chip_id,
+         .num_clusters_total = 1,
+         .usc_generation = AGX_ISA_AGX3,
+         .gpu_hal_generation = DRM_ASAHI_GPU_HAL_200,
+      };
+      break;
+   case 0x8142:
+      *params = (decoder_params){
+         .gpu_generation = 17,
+         .gpu_variant = 'G',
+         .chip_id = chip_id,
+         .num_clusters_total = 1,
+         .usc_generation = AGX_ISA_AGX3,
+         .gpu_hal_generation = DRM_ASAHI_GPU_HAL_300,
+      };
+      break;
+   case 0x6050 ... 0x6052:
+      *params = (decoder_params){
+         .gpu_generation = 17,
+         .gpu_variant = "SCD"[chip_id & 15],
+         .chip_id = chip_id,
+         .num_clusters_total = 2 << (chip_id & 15),
+         .usc_generation = AGX_ISA_AGX3,
+         .gpu_hal_generation = DRM_ASAHI_GPU_HAL_300,
+      };
+      break;
    case 0x8152:
       *params = (decoder_params){
          .gpu_generation = 18,
          .gpu_variant = 'G',
          .chip_id = chip_id,
          .num_clusters_total = 2,
+         .usc_generation = AGX_ISA_AGX3,
+         .gpu_hal_generation = DRM_ASAHI_GPU_HAL_300,
       };
       break;
    case 0x8103:
@@ -1684,8 +1852,10 @@ void
 libagxdecode_usc(struct agxdecode_ctx *ctx, uint64_t addr, const char *label,
                  bool verbose)
 {
-   agxdecode_stateful(ctx, addr, label, agxdecode_usc, verbose, &lib_params,
-                      NULL);
+   const enum agx_chip chip = agxdecode_chip_from_params(&lib_params);
+   decode_cmd decoder =
+      agx_chip_isa(chip) == AGX_ISA_AGX3 ? agxdecode_ioto : agxdecode_usc;
+   agxdecode_stateful(ctx, addr, label, decoder, verbose, &lib_params, NULL);
 }
 void
 libagxdecode_shutdown(void)
