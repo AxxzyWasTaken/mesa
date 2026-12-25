@@ -24,6 +24,7 @@
 
 #undef NDEBUG
 #include <assert.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
@@ -861,6 +862,285 @@ allocate(const VkMemoryRequirements *req, bool address)
    return memory;
 }
 
+struct agx2_patch_race_arg {
+   struct hk_device *dev;
+   struct vk_command_buffer *cmds[2];
+   uint32_t *go;
+};
+
+static void *
+agx2_patch_race_worker(void *arg)
+{
+   struct agx2_patch_race_arg *a = arg;
+   while (!__atomic_load_n(a->go, __ATOMIC_ACQUIRE))
+      ;
+   hk_submit_patch_sparse_sites(a->dev, a->cmds, 2);
+   return NULL;
+}
+
+/* End-to-end AGX2 check: pure-SSBO compute-to-compute barriers emit 0x170/0x1ff
+ * when no VA-aliasing resource lives, upgrade to 0xfffff while a capture-and-
+ * replay buffer lives (even though sparse_used == 0), upgrade pre-recorded CBs
+ * at submit time with sparse_patched idempotence, eagerly upgrade host-event
+ * wait CBs at vkEndCommandBuffer, stay safe across 1 -> 0 -> 1 pack-cache
+ * transitions and concurrent simultaneous-use patch-vs-pack races, and return
+ * new CBs to 0x170/0x1ff once the aliasing buffer is destroyed (0 -> 1 -> 0). */
+static void
+check_agx2_dispatch_alias_barriers(void)
+{
+   if (agx_chip_command_stream_generation(dev->dev.chip) !=
+       AGX_CS_GENERATION_AGX2)
+      return;
+
+   context = "agx2 dispatch va_alias barriers";
+   const uint32_t weak_word =
+      AGX_CDM_BARRIER_SSBO_WORD | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
+   const uint32_t strong_word = 0x1ffu | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
+   const uint32_t full_word =
+      AGX_CDM_BARRIER_FULL_WORD | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
+   const struct dep ssbo = {MEMORY, COMPUTE, STORE, COMPUTE, LOAD | STORE};
+
+   CHECK(p_atomic_read(&dev->sparse_used) == 0);
+   CHECK(p_atomic_read(&dev->va_alias_resources) == 0);
+
+   /* 1. Baseline without VA alias: pure-SSBO barrier emits 0x170, tail 0x1ff. */
+   VkCommandBuffer cb_pre = begin();
+   dispatch(cb_pre);
+   depend(cb_pre, &ssbo, BARRIER);
+   dispatch(cb_pre);
+   CHECK(PROC(EndCommandBuffer)(cb_pre) == VK_SUCCESS);
+
+   struct hk_cmd_buffer *cmd_pre = hk_cmd_buffer_from_handle(cb_pre);
+   CHECK(cmd_pre->sparse_sites.size >= 2 * sizeof(struct hk_sparse_site));
+   CHECK(p_atomic_read(&cmd_pre->sparse_patched) == 0);
+   CHECK((cmd_pre->submit_flags & HK_CMD_SUBMIT_HAS_SPARSE_SITES) != 0);
+   CHECK((cmd_pre->submit_flags & HK_CMD_SUBMIT_HAS_SIM_SPARSE_SITES) == 0);
+   bool saw_weak = false, saw_strong = false;
+   util_dynarray_foreach(&cmd_pre->sparse_sites, struct hk_sparse_site, s) {
+      saw_weak |= *s->word == weak_word;
+      saw_strong |= *s->word == strong_word;
+      CHECK(*s->word == weak_word || *s->word == strong_word);
+   }
+   CHECK(saw_weak && saw_strong);
+
+   /* 1b. Simultaneous-use CB recorded without VA alias keeps reduced 0x170 /
+    *     0x1ff barriers (no eager downgrade) and sets HAS_SIM_SPARSE_SITES so
+    *     multi-queue submit packing synchronizes with concurrent patching. */
+   VkCommandBuffer cb_sim;
+   const VkCommandBufferAllocateInfo sim_alloc = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   CHECK(PROC(AllocateCommandBuffers)(device, &sim_alloc, &cb_sim) ==
+         VK_SUCCESS);
+   const VkCommandBufferBeginInfo sim_begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT,
+   };
+   CHECK(PROC(BeginCommandBuffer)(cb_sim, &sim_begin) == VK_SUCCESS);
+   dispatch(cb_sim);
+   depend(cb_sim, &ssbo, BARRIER);
+   dispatch(cb_sim);
+   CHECK(PROC(EndCommandBuffer)(cb_sim) == VK_SUCCESS);
+   struct hk_cmd_buffer *cmd_sim = hk_cmd_buffer_from_handle(cb_sim);
+   CHECK(cmd_sim->sparse_sites.size >= 2 * sizeof(struct hk_sparse_site));
+   CHECK(p_atomic_read(&cmd_sim->sparse_patched) == 0);
+   CHECK((cmd_sim->submit_flags & HK_CMD_SUBMIT_HAS_SPARSE_SITES) != 0);
+   CHECK((cmd_sim->submit_flags & HK_CMD_SUBMIT_HAS_SIM_SPARSE_SITES) != 0);
+   saw_weak = false;
+   saw_strong = false;
+   util_dynarray_foreach(&cmd_sim->sparse_sites, struct hk_sparse_site, s) {
+      saw_weak |= *s->word == weak_word;
+      saw_strong |= *s->word == strong_word;
+      CHECK(*s->word == weak_word || *s->word == strong_word);
+   }
+   CHECK(saw_weak && saw_strong);
+
+   /* 2. Host-event wait CB recorded while va_alias_resources == 0 eagerly
+    *    upgrades sparse_sites at vkEndCommandBuffer because dev->may_alias_memory
+    *    is true (capture-and-replay enabled on this device). */
+   VkEvent host_ev;
+   const VkEventCreateInfo host_ev_info = {
+      .sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO,
+   };
+   CHECK(PROC(CreateEvent)(device, &host_ev_info, NULL, &host_ev) ==
+         VK_SUCCESS);
+   VkCommandBuffer cb_host = begin();
+   const VkMemoryBarrier2 host_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = HOST,
+      .srcAccessMask = VK_ACCESS_2_HOST_WRITE_BIT,
+      .dstStageMask = COMPUTE,
+      .dstAccessMask = LOAD,
+   };
+   const VkDependencyInfo host_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &host_mb,
+   };
+   PROC(CmdWaitEvents2)(cb_host, 1, &host_ev, &host_dep);
+   dispatch(cb_host);
+   depend(cb_host, &ssbo, BARRIER);
+   dispatch(cb_host);
+   CHECK(PROC(EndCommandBuffer)(cb_host) == VK_SUCCESS);
+   struct hk_cmd_buffer *cmd_host = hk_cmd_buffer_from_handle(cb_host);
+   CHECK(cmd_host->state.alias_host_wait);
+   CHECK(p_atomic_read(&cmd_host->sparse_patched) == 1);
+   CHECK(!(cmd_host->submit_flags &
+           (HK_CMD_SUBMIT_HAS_SPARSE_SITES |
+            HK_CMD_SUBMIT_HAS_SIM_SPARSE_SITES)));
+   util_dynarray_foreach(&cmd_host->sparse_sites, struct hk_sparse_site, s)
+      CHECK(*s->word == full_word);
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb_host);
+   PROC(DestroyEvent)(device, host_ev, NULL);
+
+   /* 3. Create real capture-and-replay buffer -> va_alias_resources == 1,
+    *    sparse_used still 0. */
+   set_alias(true);
+   CHECK(p_atomic_read(&dev->sparse_used) == 0);
+   CHECK(p_atomic_read(&dev->va_alias_resources) == 1);
+
+   /* 3a. Newly recorded CB emits 0xfffff directly with zero sparse_sites. */
+   VkCommandBuffer cb_alias = begin();
+   dispatch(cb_alias);
+   depend(cb_alias, &ssbo, BARRIER);
+   dispatch(cb_alias);
+   CHECK(PROC(EndCommandBuffer)(cb_alias) == VK_SUCCESS);
+   struct hk_cmd_buffer *cmd_alias = hk_cmd_buffer_from_handle(cb_alias);
+   CHECK(cmd_alias->sparse_sites.size == 0);
+   unsigned found_full = 0;
+   list_for_each_entry(struct hk_cs, cs, &cmd_alias->control_streams, node) {
+      if (cs->type != HK_CS_CDM)
+         continue;
+      const uint32_t *p = cs->start;
+      const uint32_t *end = cs->current;
+      for (; p < end; ++p) {
+         CHECK(*p != weak_word);
+         CHECK(*p != strong_word);
+         if (*p == full_word)
+            found_full++;
+      }
+   }
+   CHECK(found_full >= 2);
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb_alias);
+
+   /* 3b. Pre-recorded CBs (including simultaneous-use, multi-CB packed submit)
+    *     submitted now are patched in place to 0xfffff, a second submission
+    *     leaves pack_gen unchanged, and submitting them again across a
+    *     1 -> 0 -> 1 alias cycle keeps every site patched without pack_gen
+    *     churn. */
+   VkQueue q;
+   PROC(GetDeviceQueue)(device, 0, 0, &q);
+   VkCommandBuffer pre_pair[2] = {cb_pre, cb_sim};
+   const VkSubmitInfo sub = {
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 2,
+      .pCommandBuffers = pre_pair,
+   };
+   CHECK(PROC(QueueSubmit)(q, 1, &sub, VK_NULL_HANDLE) == VK_SUCCESS);
+   CHECK(PROC(QueueWaitIdle)(q) == VK_SUCCESS);
+   util_dynarray_foreach(&cmd_pre->sparse_sites, struct hk_sparse_site, s)
+      CHECK(*s->word == full_word);
+   util_dynarray_foreach(&cmd_sim->sparse_sites, struct hk_sparse_site, s)
+      CHECK(*s->word == full_word);
+   CHECK(p_atomic_read(&cmd_pre->sparse_patched) == 1);
+   CHECK(p_atomic_read(&cmd_sim->sparse_patched) == 1);
+   const uint64_t gen_after_patch = p_atomic_read(&cmd_pre->pack_gen);
+   const uint64_t sim_gen_after_patch = p_atomic_read(&cmd_sim->pack_gen);
+   CHECK(PROC(QueueSubmit)(q, 1, &sub, VK_NULL_HANDLE) == VK_SUCCESS);
+   CHECK(PROC(QueueWaitIdle)(q) == VK_SUCCESS);
+   CHECK(p_atomic_read(&cmd_pre->pack_gen) == gen_after_patch);
+   CHECK(p_atomic_read(&cmd_sim->pack_gen) == sim_gen_after_patch);
+
+   /* 1 -> 0 -> 1 pack-cache transition with already-patched CBs. */
+   set_alias(false);
+   CHECK(PROC(QueueSubmit)(q, 1, &sub, VK_NULL_HANDLE) == VK_SUCCESS);
+   CHECK(PROC(QueueWaitIdle)(q) == VK_SUCCESS);
+   set_alias(true);
+   CHECK(PROC(QueueSubmit)(q, 1, &sub, VK_NULL_HANDLE) == VK_SUCCESS);
+   CHECK(PROC(QueueWaitIdle)(q) == VK_SUCCESS);
+   CHECK(p_atomic_read(&cmd_pre->pack_gen) == gen_after_patch);
+   CHECK(p_atomic_read(&cmd_sim->pack_gen) == sim_gen_after_patch);
+   util_dynarray_foreach(&cmd_pre->sparse_sites, struct hk_sparse_site, s)
+      CHECK(*s->word == full_word);
+   util_dynarray_foreach(&cmd_sim->sparse_sites, struct hk_sparse_site, s)
+      CHECK(*s->word == full_word);
+   PROC(FreeCommandBuffers)(device, pool, 2, pre_pair);
+
+   /* 4. Contrasting negative control (0 -> 1 -> 0): destroy capture-and-replay
+    *    buffer; sparse_used stays 0 and new CBs return to 0x170 / 0x1ff. */
+   set_alias(false);
+   CHECK(p_atomic_read(&dev->sparse_used) == 0);
+   CHECK(p_atomic_read(&dev->va_alias_resources) == 0);
+
+   VkCommandBuffer cb_after = begin();
+   dispatch(cb_after);
+   depend(cb_after, &ssbo, BARRIER);
+   dispatch(cb_after);
+   CHECK(PROC(EndCommandBuffer)(cb_after) == VK_SUCCESS);
+   struct hk_cmd_buffer *cmd_after = hk_cmd_buffer_from_handle(cb_after);
+   CHECK(cmd_after->sparse_sites.size >= 2 * sizeof(struct hk_sparse_site));
+   saw_weak = false;
+   saw_strong = false;
+   util_dynarray_foreach(&cmd_after->sparse_sites, struct hk_sparse_site, s) {
+      saw_weak |= *s->word == weak_word;
+      saw_strong |= *s->word == strong_word;
+      CHECK(*s->word == weak_word || *s->word == strong_word);
+   }
+   CHECK(saw_weak && saw_strong);
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb_after);
+
+   /* 5. Concurrent patch-vs-pack stress smoke test on simultaneous-use CB pairs
+    *    (exercises the concurrent u_rwlock_wrlock/u_rwlock_rdlock submit path;
+    *    race detection requires TSAN). */
+   for (unsigned round = 0; round < 16; ++round) {
+      VkCommandBuffer pair[2];
+      const VkCommandBufferAllocateInfo pair_alloc = {
+         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+         .commandPool = pool,
+         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+         .commandBufferCount = 2,
+      };
+      CHECK(PROC(AllocateCommandBuffers)(device, &pair_alloc, pair) ==
+            VK_SUCCESS);
+      for (unsigned k = 0; k < 2; ++k) {
+         CHECK(PROC(BeginCommandBuffer)(pair[k], &sim_begin) == VK_SUCCESS);
+         dispatch(pair[k]);
+         depend(pair[k], &ssbo, BARRIER);
+         dispatch(pair[k]);
+         CHECK(PROC(EndCommandBuffer)(pair[k]) == VK_SUCCESS);
+      }
+      struct hk_cmd_buffer *c0 = hk_cmd_buffer_from_handle(pair[0]);
+      struct hk_cmd_buffer *c1 = hk_cmd_buffer_from_handle(pair[1]);
+      uint32_t go = 0;
+      struct agx2_patch_race_arg rarg = {
+         .dev = dev,
+         .cmds = {&c0->vk, &c1->vk},
+         .go = &go,
+      };
+      pthread_t tid;
+      CHECK(pthread_create(&tid, NULL, agx2_patch_race_worker, &rarg) == 0);
+      const VkSubmitInfo rsub = {
+         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+         .commandBufferCount = 2,
+         .pCommandBuffers = pair,
+      };
+      __atomic_store_n(&go, 1, __ATOMIC_RELEASE);
+      CHECK(PROC(QueueSubmit)(q, 1, &rsub, VK_NULL_HANDLE) == VK_SUCCESS);
+      CHECK(pthread_join(tid, NULL) == 0);
+      CHECK(PROC(QueueWaitIdle)(q) == VK_SUCCESS);
+      CHECK(p_atomic_read(&c0->sparse_patched) == 1);
+      CHECK(p_atomic_read(&c1->sparse_patched) == 1);
+      util_dynarray_foreach(&c0->sparse_sites, struct hk_sparse_site, s)
+         CHECK(*s->word == full_word);
+      util_dynarray_foreach(&c1->sparse_sites, struct hk_sparse_site, s)
+         CHECK(*s->word == full_word);
+      PROC(FreeCommandBuffers)(device, pool, 2, pair);
+   }
+}
+
 int
 main(void)
 {
@@ -1068,6 +1348,7 @@ main(void)
    }
    context = "teardown";
    set_alias(false);
+   check_agx2_dispatch_alias_barriers();
 
    PROC(DestroyPipeline)(device, dispatch_pipeline, NULL);
    for (unsigned i = 0; i < NUM_DRAWS; ++i)

@@ -14628,6 +14628,349 @@ test_agx2_copy_pending_and_hoist(void)
    fixture_fini(&f);
 }
 
+/* AGX2 (M1/M2): non-sparse VA-aliasing resources (capture-and-replay buffers,
+ * imported fd/dma-buf memory, aliasing host imports) tracked in
+ * dev->va_alias_resources must upgrade AGX2 CDM barriers to the full word
+ * (0xfffff) and patch pre-recorded sparse_sites at submit without making
+ * sparse_used sticky. When va_alias_resources drops back to 0 (0 -> 1 -> 0
+ * contrasting workload), new streams must return to fast 0x170/0x1ff barriers. */
+static void
+test_agx2_va_alias_cdm_barrier_upgrade(void)
+{
+   static const struct {
+      enum agx_chip chip;
+      uint32_t gen;
+   } chips[] = {
+      {AGX_CHIP_G13G, 13},
+      {AGX_CHIP_G13X, 13},
+      {AGX_CHIP_G14G, 14},
+      {AGX_CHIP_G14X, 14},
+   };
+   struct agx_shader_info pure = make_compute_shader_info(false);
+   struct agx_shader_info img = make_compute_shader_info(true);
+   VkMemoryBarrier2 mb_ssbo;
+   VkDependencyInfo dep_ssbo = make_ssbo_dep(&mb_ssbo);
+
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+      struct fixture f;
+
+      /* 1. Positive: live va_alias_resources (sparse_used == 0) emits 0xfffff
+       *    for pure SSBO barriers and stream-end flushes, records no patch
+       *    sites, and prevents trailing-barrier narrowing to 0x170. */
+      fixture_init(&f, chips[i].chip, chips[i].gen, 0);
+      p_atomic_set(&f.dev.va_alias_resources, 1);
+      assert(p_atomic_read(&f.dev.sparse_used) == 0);
+      emit_launch(&f, &pure);
+      void *after_l1 = f.cs.current;
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
+      emit_launch(&f, &pure);
+      uint32_t *mid_w = (uint32_t *)after_l1;
+      assert(*mid_w == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+      assert(!sparse_site_recorded(&f.cmd, mid_w));
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      uint32_t *tail_w = (uint32_t *)f.cs.current - 1;
+      assert(*tail_w == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+      assert(!sparse_site_recorded(&f.cmd, tail_w));
+      assert(f.cmd.sparse_sites.size == 0);
+
+      /* Directly trigger hk_cdm_narrow_trailing_barrier() with
+       * strong_flush_end == current (bypassing hk_cdm_record_pipeline_barrier's
+       * strong_flush_end early full-needed shortcut) in three cases:
+       *  (a) va_alias_resources == 1 with 0xfffff tail -> stays 0xfffff;
+       *  (b) va_alias_resources == 0 with already-0xfffff tail (no sparse_site)
+       *      -> refuses to downgrade 0xfffff to 0x170;
+       *  (c) va_alias_resources == 0 with 0x1ff tail (has sparse_site)
+       *      -> narrows to 0x170; while va_alias_resources == 1 keeps 0x1ff. */
+      assert(f.cs.strong_flush_end == f.cs.current);
+      f.cmd.state.cs.cdm_barrier_pending = true;
+      f.cmd.state.cs.cdm_barrier_full_needed = false;
+      f.cmd.state.cs.cdm_barrier_war_only = false;
+      emit_launch(&f, &pure);
+      assert(*tail_w == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      uint32_t *full_tail = (uint32_t *)f.cs.current - 1;
+      assert(*full_tail == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+      assert(!sparse_site_recorded(&f.cmd, full_tail));
+      p_atomic_set(&f.dev.va_alias_resources, 0);
+      f.cmd.state.cs.cdm_barrier_pending = true;
+      f.cmd.state.cs.cdm_barrier_full_needed = false;
+      f.cmd.state.cs.cdm_barrier_war_only = false;
+      emit_launch(&f, &pure);
+      assert(*full_tail == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+      fixture_fini(&f);
+
+      /* (c) 0x1ff tail with sparse_site: va_alias_resources == 1 prevents
+       *     narrowing; va_alias_resources == 0 narrows to 0x170. */
+      fixture_init(&f, chips[i].chip, chips[i].gen, 0);
+      emit_launch(&f, &pure);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      uint32_t *strong_tail = (uint32_t *)f.cs.current - 1;
+      assert(*strong_tail == barrier_record(0x1ffu));
+      assert(sparse_site_recorded(&f.cmd, strong_tail));
+      p_atomic_set(&f.dev.va_alias_resources, 1);
+      f.cmd.state.cs.cdm_barrier_pending = true;
+      f.cmd.state.cs.cdm_barrier_full_needed = false;
+      f.cmd.state.cs.cdm_barrier_war_only = false;
+      emit_launch(&f, &pure);
+      assert(*strong_tail == barrier_record(0x1ffu));
+      fixture_fini(&f);
+
+      fixture_init(&f, chips[i].chip, chips[i].gen, 0);
+      emit_launch(&f, &pure);
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      strong_tail = (uint32_t *)f.cs.current - 1;
+      assert(*strong_tail == barrier_record(0x1ffu));
+      assert(sparse_site_recorded(&f.cmd, strong_tail));
+      f.cmd.state.cs.cdm_barrier_pending = true;
+      f.cmd.state.cs.cdm_barrier_full_needed = false;
+      f.cmd.state.cs.cdm_barrier_war_only = false;
+      emit_launch(&f, &pure);
+      assert(*strong_tail == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+      fixture_fini(&f);
+
+      /* 2. Positive: pre-recorded CB (va_alias_resources == 0) upgrades its
+       *    0x170 and 0x1ff sparse_sites when va_alias_resources becomes 1,
+       *    sets sparse_patched, and does not re-bump pack_gen on repeat. */
+      fixture_init(&f, chips[i].chip, chips[i].gen, 0);
+      emit_launch(&f, &pure);
+      after_l1 = f.cs.current;
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
+      emit_launch(&f, &pure);
+      mid_w = (uint32_t *)after_l1;
+      assert(*mid_w == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+      assert(sparse_site_recorded(&f.cmd, mid_w));
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      tail_w = (uint32_t *)f.cs.current - 1;
+      assert(*tail_w == barrier_record(0x1ffu));
+      assert(sparse_site_recorded(&f.cmd, tail_w));
+      p_atomic_set(&f.cmd.pack_gen, 7);
+      f.dev.next_pack_gen = 10;
+
+      p_atomic_set(&f.dev.va_alias_resources, 1);
+      assert(hk_agx2_cdm_alias_active(&f.dev));
+      struct vk_command_buffer *cmds[] = {&f.cmd.vk};
+      hk_submit_patch_sparse_sites(&f.dev, cmds, 1);
+      assert(*mid_w == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+      assert(*tail_w == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+      assert(p_atomic_read(&f.cmd.sparse_patched) == 1);
+      const uint64_t patched_gen = p_atomic_read(&f.cmd.pack_gen);
+      assert(patched_gen == 11);
+
+      /* Repeated submission must be a no-op (no pack_gen churn). */
+      hk_submit_patch_sparse_sites(&f.dev, cmds, 1);
+      assert(p_atomic_read(&f.cmd.pack_gen) == patched_gen);
+      fixture_fini(&f);
+
+      /* 3. Contrasting negative control (0 -> 1 -> 0 oscillation): destroying
+       *    transient VA-aliasing resources leaves sparse_used == 0 and lets
+       *    new streams immediately return to fast 0x170 / 0x1ff barriers. */
+      fixture_init(&f, chips[i].chip, chips[i].gen, 0);
+      p_atomic_set(&f.dev.va_alias_resources, 1);
+      assert(hk_agx2_cdm_alias_active(&f.dev));
+      p_atomic_set(&f.dev.va_alias_resources, 0);
+      assert(!hk_agx2_cdm_alias_active(&f.dev));
+      assert(p_atomic_read(&f.dev.sparse_used) == 0);
+
+      emit_launch(&f, &pure);
+      after_l1 = f.cs.current;
+      assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
+      emit_launch(&f, &pure);
+      mid_w = (uint32_t *)after_l1;
+      assert(*mid_w == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+      assert(sparse_site_recorded(&f.cmd, mid_w));
+      hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+      tail_w = (uint32_t *)f.cs.current - 1;
+      assert(*tail_w == barrier_record(0x1ffu));
+      assert(sparse_site_recorded(&f.cmd, tail_w));
+      fixture_fini(&f);
+
+      /* 4. Repeated 0 -> 1 -> 0 oscillation stress across 32 cycles:
+       *    record, patch, and emit in BOTH phases; aliased phases emit/patch
+       *    0xfffff, non-aliased phases emit 0x170/0x1ff, sparse_used stays 0. */
+      fixture_init(&f, chips[i].chip, chips[i].gen, 0);
+      f.dev.may_alias_memory = true;
+      for (unsigned cycle = 0; cycle < 32; ++cycle) {
+         /* Phase 0: non-aliased emits 0x170 / 0x1ff with sparse_sites. */
+         p_atomic_set(&f.dev.va_alias_resources, 0);
+         p_atomic_set(&f.cmd.sparse_patched, 0);
+         emit_launch(&f, &pure);
+         after_l1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
+         emit_launch(&f, &pure);
+         mid_w = (uint32_t *)after_l1;
+         assert(*mid_w == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+         tail_w = (uint32_t *)f.cs.current - 1;
+         assert(*tail_w == barrier_record(0x1ffu));
+         assert(f.cmd.sparse_sites.size > 0);
+
+         /* Phase 1: alias becomes live -> pre-recorded sites patch to 0xfffff,
+          * and a newly recorded stream emits 0xfffff directly with 0 sites. */
+         p_atomic_set(&f.dev.va_alias_resources, 1);
+         assert(hk_agx2_cdm_alias_active(&f.dev));
+         struct vk_command_buffer *osc_cmds[] = {&f.cmd.vk};
+         hk_submit_patch_sparse_sites(&f.dev, osc_cmds, 1);
+         assert(*mid_w == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+         assert(*tail_w == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+         assert(p_atomic_read(&f.cmd.sparse_patched) == 1);
+
+         f.cs.current = f.cs.start;
+         f.cs.strong_flush_end = NULL;
+         f.cs.stats.cmds = 0;
+         f.cs.sparse_sites = 0;
+         util_dynarray_clear(&f.cmd.sparse_sites);
+         p_atomic_set(&f.cmd.sparse_patched, 0);
+
+         emit_launch(&f, &pure);
+         after_l1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &dep_ssbo));
+         emit_launch(&f, &pure);
+         mid_w = (uint32_t *)after_l1;
+         assert(*mid_w == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+         hk_cdm_end_stream_flush(&f.cmd, &f.cs);
+         tail_w = (uint32_t *)f.cs.current - 1;
+         assert(*tail_w == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+         assert(f.cmd.sparse_sites.size == 0);
+
+         /* Back to Phase 0: sparse_used must still be 0. */
+         p_atomic_set(&f.dev.va_alias_resources, 0);
+         assert(!hk_agx2_cdm_alias_active(&f.dev));
+         assert(p_atomic_read(&f.dev.sparse_used) == 0);
+         f.cs.current = f.cs.start;
+         f.cs.strong_flush_end = NULL;
+         f.cs.stats.cmds = 0;
+         f.cs.sparse_sites = 0;
+         util_dynarray_clear(&f.cmd.sparse_sites);
+      }
+      fixture_fini(&f);
+
+      /* 5. Reads-only WAR downgrade and deferred gfx/xfer visibility flushes
+       *    must also emit 0xfffff when va_alias_resources != 0 and patch from
+       *    0x170/0x1ff to 0xfffff on late alias creation. */
+      {
+         struct hk_image plain_img = {0};
+         plain_img.vk.base.type = VK_OBJECT_TYPE_IMAGE;
+         plain_img.vk.usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+
+         const VkImageMemoryBarrier2 srv_to_uav = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = hk_image_to_handle(&plain_img),
+         };
+         const VkDependencyInfo srv_to_uav_dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &srv_to_uav,
+         };
+         const VkMemoryBarrier2 cs_to_frag = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+         };
+         const VkDependencyInfo cs_to_frag_dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &cs_to_frag,
+         };
+         const VkMemoryBarrier2 xfer_to_frag = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         };
+         const VkDependencyInfo xfer_to_frag_dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &xfer_to_frag,
+         };
+
+         fixture_init(&f, chips[i].chip, chips[i].gen, 0);
+         p_atomic_set(&f.dev.va_alias_resources, 1);
+         emit_launch(&f, &img);
+         after_l1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &srv_to_uav_dep));
+         emit_launch(&f, &img);
+         assert(*(uint32_t *)after_l1 ==
+                barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &cs_to_frag_dep));
+         assert(f.cs.pending_gfx_visibility_flush);
+         hk_cdm_flush_deferred_gfx_vis(&f.cmd, &f.cs);
+         tail_w = (uint32_t *)f.cs.current - 1;
+         assert(*tail_w == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+         assert(f.cmd.sparse_sites.size == 0);
+         fixture_fini(&f);
+
+         /* Deferred xfer visibility flush with live va_alias_resources == 1
+          * emits 0xfffff before the next non-upload dispatch. */
+         fixture_init(&f, chips[i].chip, chips[i].gen, 0);
+         p_atomic_set(&f.dev.va_alias_resources, 1);
+         f.cmd.state.xfer_upload_recording = true;
+         f.cmd.sync.xfer_depth = 1;
+         emit_launch(&f, &pure);
+         f.cmd.state.xfer_upload_recording = false;
+         f.cmd.sync.xfer_depth = 0;
+         after_l1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &xfer_to_frag_dep));
+         assert(f.cs.pending_xfer_visibility_flush);
+         emit_launch(&f, &pure);
+         assert(*(uint32_t *)after_l1 ==
+                barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+         assert(f.cmd.sparse_sites.size == 0);
+         fixture_fini(&f);
+
+         /* Late alias creation upgrades pre-recorded reads-only 0x170,
+          * deferred gfx-vis 0x1ff, and deferred xfer-vis 0x1ff to 0xfffff. */
+         fixture_init(&f, chips[i].chip, chips[i].gen, 0);
+         emit_launch(&f, &img);
+         after_l1 = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &srv_to_uav_dep));
+         emit_launch(&f, &img);
+         mid_w = (uint32_t *)after_l1;
+         assert(*mid_w == barrier_record(AGX_CDM_BARRIER_SSBO_WORD));
+         assert(sparse_site_recorded(&f.cmd, mid_w));
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &cs_to_frag_dep));
+         hk_cdm_flush_deferred_gfx_vis(&f.cmd, &f.cs);
+         tail_w = (uint32_t *)f.cs.current - 1;
+         assert(*tail_w == barrier_record(0x1ffu));
+         assert(sparse_site_recorded(&f.cmd, tail_w));
+
+         f.cmd.state.xfer_upload_recording = true;
+         f.cmd.sync.xfer_depth = 1;
+         emit_launch(&f, &pure);
+         f.cmd.state.xfer_upload_recording = false;
+         f.cmd.sync.xfer_depth = 0;
+         void *after_u = f.cs.current;
+         assert(!hk_cdm_record_pipeline_barrier(&f.cmd, &xfer_to_frag_dep));
+         assert(f.cs.pending_xfer_visibility_flush);
+         emit_launch(&f, &pure);
+         uint32_t *xfer_w = (uint32_t *)after_u;
+         assert(*xfer_w == barrier_record(0x1ffu));
+         assert(sparse_site_recorded(&f.cmd, xfer_w));
+
+         p_atomic_set(&f.dev.va_alias_resources, 1);
+         struct vk_command_buffer *late_cmds[] = {&f.cmd.vk};
+         hk_submit_patch_sparse_sites(&f.dev, late_cmds, 1);
+         assert(*mid_w == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+         assert(*tail_w == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+         assert(*xfer_w == barrier_record(AGX_CDM_BARRIER_FULL_WORD));
+         fixture_fini(&f);
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -14712,6 +15055,7 @@ main(void)
    test_fs2cs_preserves_optimal_images_only();
    test_agx2_reads_only_and_deferred_vis_flushes();
    test_agx2_copy_pending_and_hoist();
+   test_agx2_va_alias_cdm_barrier_upgrade();
    printf("hk_cdm_barrier_stream: all checks passed\n");
    return 0;
 }

@@ -15648,6 +15648,8 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                                                   ioto_va + ioto_off,
                                                   ioto_total - ioto_off,
                                                   &ioto_used)) {
+                  hk_pack_apply_forced_agx2_barrier(
+                     cs, queue->force_full_agx2_barriers);
                   ioto_off += ALIGN_POT(ioto_used, 64u);
                   if (needs_root)
                      root_off += root_stride;
@@ -18026,6 +18028,7 @@ static VkResult
 queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
                             struct vk_queue_submit *submit,
                             struct vk_queue_submit *original,
+                            uint32_t submit_flags,
                             struct agx_bo *const *rpack_bos,
                             unsigned rpack_bo_count,
                             bool allow_gpu_waits, bool allow_atomics,
@@ -18034,10 +18037,31 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
    struct hk_queue_done_cache done_cache = {0};
 
    /* Packing copies the command buffers' streams: no patch site may be
-    * written meanwhile (host_alias.patch_lock). The copies are the only CPU
-    * reads of stream words at submission; the GPU reads each word whole. */
-   const bool alias_dynamic = dev->host_alias.dynamic;
-   if (unlikely(alias_dynamic))
+    * written meanwhile (host_alias.patch_lock). On AGX2 only a simultaneous-
+    * use command buffer with still-unpatched sparse_sites can be patched by
+    * another queue's hk_submit_patch_sparse_sites() concurrently with packing
+    * here; non-simultaneous or already-patched recordings pay no lock cost
+    * (sparse_patched release-publishes both the words and the bumped
+    * pack_gen). The copies are the only CPU reads of stream words at
+    * submission; the GPU reads each word whole. */
+   const bool agx2 =
+      agx_chip_command_stream_generation(dev->dev.chip) ==
+      AGX_CS_GENERATION_AGX2;
+   bool take_patch_lock = dev->host_alias.dynamic;
+   if (!take_patch_lock && agx2 &&
+       unlikely(submit_flags & HK_CMD_SUBMIT_HAS_SIM_SPARSE_SITES) &&
+       (dev->may_alias_memory || hk_agx2_cdm_alias_active(dev))) {
+      for (uint32_t i = 0; i < submit->command_buffer_count; ++i) {
+         const struct hk_cmd_buffer *cb =
+            (const struct hk_cmd_buffer *)submit->command_buffers[i];
+         if (cb->sparse_sites.size &&
+             !__atomic_load_n(&cb->sparse_patched, __ATOMIC_ACQUIRE)) {
+            take_patch_lock = true;
+            break;
+         }
+      }
+   }
+   if (unlikely(take_patch_lock))
       u_rwlock_rdlock(&dev->host_alias.patch_lock);
 
    const uint32_t n = submit->command_buffer_count;
@@ -18045,7 +18069,11 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
    const bool atomics = allow_atomics &&
       hk_pack_atomics_allowed_cached(dev, queue, &done_cache, submit);
    const bool alias_scope = hk_cdm_alias_scope(dev);
-   const bool sparse_used = p_atomic_read(&dev->sparse_used) != 0;
+   /* Single AGX2 snapshot shared by the pack-cache key and any fused AGX2
+    * dispatch emitted by hk_pack_runs() below: if va_alias_resources drops
+    * 1 -> 0 mid-pack, an entry stored under sparse_used=true still carries
+    * 0xfffff barriers and cannot poison a later alias-active cache hit. */
+   const bool sparse_used = hk_pack_agx2_full_barrier_snapshot(dev, queue);
    const bool frame_anatomy = dev->frame_anatomy != NULL;
 
    uint64_t stack_gens[HK_PACK_CACHE_MAX_CMDS];
@@ -18066,8 +18094,11 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
    struct hk_packed_runs runs;
    bool have_runs = false;
    if (!cached_entry) {
+      const bool prev_force_full_agx2 = queue->force_full_agx2_barriers;
+      queue->force_full_agx2_barriers = sparse_used;
       have_runs = hk_pack_runs(dev, queue, submit, submit == original,
                                &runs, &done_cache, allow_atomics);
+      queue->force_full_agx2_barriers = prev_force_full_agx2;
       if (have_runs && cache_hash && runs.loop_count == 0 &&
           runs.packet_count > 0 &&
           runs.bo_total <= HK_PACK_CACHE_MAX_BO_BYTES &&
@@ -18084,7 +18115,7 @@ queue_submit_packed_segment(struct hk_device *dev, struct hk_queue *queue,
       }
    }
 
-   if (unlikely(alias_dynamic))
+   if (unlikely(take_patch_lock))
       u_rwlock_rdunlock(&dev->host_alias.patch_lock);
 
    if (cached_entry) {
@@ -18285,8 +18316,8 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
    const uint64_t before = queue->drm.timeline_value;
    bool packed_atomics = false;
    VkResult result = queue_submit_packed_segment(
-      dev, queue, submit, original, rpack_bo_count ? rpack_bos : NULL,
-      rpack_bo_count, allow_gpu_waits,
+      dev, queue, submit, original, submit_flags,
+      rpack_bo_count ? rpack_bos : NULL, rpack_bo_count, allow_gpu_waits,
       has_cdm_atomics && (!queue->kick.watched || guard),
       &packed_atomics, untouched);
    for (unsigned i = 0; i < rpack_bo_count; ++i)
@@ -18926,15 +18957,6 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
                                             submit->command_buffer_count);
    }
 
-   /* Command buffers recorded before the device held a sparse resource
-    * carry the reduced AGX2 barrier word at their patch sites; write the
-    * full word before the streams are packed (host_alias.patch_lock, same
-    * lifetime rule as the alias sites above). */
-   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_SPARSE_SITES) &&
-       unlikely(p_atomic_read(&dev->sparse_used)))
-      hk_submit_patch_sparse_sites(dev, submit->command_buffers,
-                                   submit->command_buffer_count);
-
    /* Command buffers recorded before a custom-border sampler or minLod > base
     * image view existed on a late-descriptor layout carry the fast twin at
     * their patch sites; switch those sites to the emulating twin before the
@@ -18951,6 +18973,21 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       dev, queue, submit, submit_flags, &submit_has_host_wait,
       &submit_has_external_wait, &submit_has_unmaterialized_wait,
       &waits_internal_mask);
+
+   /* Command buffers recorded before the device held a sparse or live
+    * VA-aliasing resource carry the reduced AGX2 barrier word at their patch
+    * sites; write the full word before the streams are packed
+    * (host_alias.patch_lock, same lifetime rule as the alias sites above).
+    * Also force full words when an unresolved host/external wait could let
+    * the application create an aliasing resource before execution begins. */
+   const bool force_full_agx2_barriers =
+      agx_chip_command_stream_generation(dev->dev.chip) ==
+         AGX_CS_GENERATION_AGX2 &&
+      dev->may_alias_memory && force_full_lazy_twins;
+   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_SPARSE_SITES) &&
+       unlikely(hk_agx2_cdm_alias_active(dev) || force_full_agx2_barriers))
+      hk_submit_patch_sparse_sites(dev, submit->command_buffers,
+                                   submit->command_buffer_count);
    struct hk_physical_device *pdev = hk_device_physical(dev);
    if (unlikely(force_full_lazy_twins ||
                 p_atomic_read(&pdev->border_emulation) ||
@@ -19015,6 +19052,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    }
    queue->cover_submit = submit;
    queue->cover_pending = pending_copies;
+   queue->force_full_agx2_barriers = force_full_agx2_barriers;
    uint64_t prev_host_wait = 0, prev_external_wait = 0;
    if (unlikely(submit_has_host_wait)) {
       prev_host_wait =
@@ -19026,6 +19064,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    }
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
+   queue->force_full_agx2_barriers = false;
    queue->cover_pending = NULL;
    queue->cover_submit = NULL;
    hk_cover_finish_copies(pending_copies, result == VK_SUCCESS);

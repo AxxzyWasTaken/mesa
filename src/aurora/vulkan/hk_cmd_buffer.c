@@ -559,13 +559,14 @@ hk_cdm_note_sparse_site(struct hk_cs *cs, uint32_t *word)
    }
 }
 
-/* Writes the stream words of the sparse patch sites. Same store discipline
- * as the alias sites: the words are stored whole, then made visible before
- * the submission that lets the GPU run them. */
+/* Writes the stream words of the AGX2 reduced-word patch sites, once. Same
+ * store discipline as the alias sites: the words are stored whole, then made
+ * visible before the submission that lets the GPU run them. */
 static void
 hk_cmd_buffer_patch_sparse_sites(struct hk_cmd_buffer *cmd)
 {
-   if (!cmd->sparse_sites.size)
+   if (__atomic_load_n(&cmd->sparse_patched, __ATOMIC_ACQUIRE) ||
+       !cmd->sparse_sites.size)
       return;
 
    const bool cpu_cached =
@@ -583,6 +584,25 @@ hk_cmd_buffer_patch_sparse_sites(struct hk_cmd_buffer *cmd)
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
       p_atomic_set(&cmd->pack_gen, p_atomic_inc_return(&dev->next_pack_gen));
    }
+   /* Publish after stream words and pack_gen so a reader that observes
+    * sparse_patched == 1 sees both without taking host_alias.patch_lock. */
+   __atomic_store_n(&cmd->sparse_patched, 1, __ATOMIC_RELEASE);
+}
+
+/* At the end of a recording: upgrade AGX2 reduced-word patch sites at once if
+ * a host-set event wait can let an aliasing resource be created after
+ * submission, or if aliasing became active while this recording ran. */
+static void
+hk_cmd_buffer_end_sparse_sites(struct hk_cmd_buffer *cmd)
+{
+   if (!cmd->sparse_sites.size ||
+       __atomic_load_n(&cmd->sparse_patched, __ATOMIC_ACQUIRE))
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (hk_agx2_cdm_alias_active(dev) ||
+       (cmd->state.alias_host_wait && dev->may_alias_memory))
+      hk_cmd_buffer_patch_sparse_sites(cmd);
 }
 
 void
@@ -593,7 +613,8 @@ hk_submit_patch_sparse_sites(struct hk_device *dev,
    bool unpatched = false;
    for (unsigned i = 0; i < count && !unpatched; ++i) {
       const struct hk_cmd_buffer *cmd = (const void *)cmds[i];
-      unpatched = cmd->sparse_sites.size != 0;
+      unpatched = cmd->sparse_sites.size != 0 &&
+                  !__atomic_load_n(&cmd->sparse_patched, __ATOMIC_ACQUIRE);
    }
    if (!unpatched)
       return;
@@ -1686,6 +1707,7 @@ hk_free_resettable_cmd_buffer(struct hk_cmd_buffer *cmd, bool already_reaped)
    cmd->submit_summary = (struct hk_cmd_submit_summary){0};
    hk_cmd_buffer_reset_alias_sites(cmd);
    util_dynarray_clear(&cmd->sparse_sites);
+   p_atomic_set(&cmd->sparse_patched, 0);
    util_dynarray_clear(&cmd->cover_copies);
    if (!already_reaped)
       hk_cmd_pending_reap(dev);
@@ -3245,8 +3267,11 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
                HK_CMD_SUBMIT_HAS_COVER_CONSUMERS;
    if (cmd->alias_sites.size != 0)
       flags |= HK_CMD_SUBMIT_HAS_ALIAS_SITES;
-   if (cmd->sparse_sites.size != 0)
+   if (cmd->sparse_sites.size != 0 && !p_atomic_read(&cmd->sparse_patched)) {
       flags |= HK_CMD_SUBMIT_HAS_SPARSE_SITES;
+      if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+         flags |= HK_CMD_SUBMIT_HAS_SIM_SPARSE_SITES;
+   }
    if (cmd->zclear.has_passes)
       flags |= HK_CMD_SUBMIT_HAS_ZCLEAR;
    if (cmd->cclear.passes)
@@ -3570,6 +3595,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    const bool fenced = hk_cmd_buffer_publish_cached_uploads(cmd);
    hk_cmd_buffer_publish_root_uploads(cmd, fenced);
    hk_cmd_buffer_end_alias_sites(cmd);
+   hk_cmd_buffer_end_sparse_sites(cmd);
    const bool eager_lazy_twin_patch =
       cmd->state.alias_host_wait ||
       (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0;

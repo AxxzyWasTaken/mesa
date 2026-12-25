@@ -436,6 +436,25 @@ test_agx2_fused_emit(enum agx_chip chip)
    CHECK(cs.stats.cmds == 1 && cs.stats.calls == 1 && cs.stats.flushes == 1);
    CHECK(cs.pack_dispatches == 1);
 
+   /* A live non-sparse VA-aliasing resource (capture-and-replay or import)
+    * upgrades to the full word, and destroying it (0 -> 1 -> 0) restores the
+    * reduced 0x1ff word. */
+   dev.va_alias_resources = 1;
+   cs.current = cs_buf;
+   CHECK(hk_emit_fused_compute_dispatch(&dev, &cs, &s, &p, ioto_buf, ioto_va,
+                                        sizeof(ioto_buf), &ioto_used));
+   memcpy(&barrier, (const uint8_t *)cs.current - 4, sizeof(barrier));
+   CHECK(barrier == (agx2_cdm_barrier_emit_word(0x1ff, true, false) |
+                     (AGX_CDM_BLOCK_TYPE_BARRIER << 29)));
+
+   dev.va_alias_resources = 0;
+   cs.current = cs_buf;
+   CHECK(hk_emit_fused_compute_dispatch(&dev, &cs, &s, &p, ioto_buf, ioto_va,
+                                        sizeof(ioto_buf), &ioto_used));
+   memcpy(&barrier, (const uint8_t *)cs.current - 4, sizeof(barrier));
+   CHECK(barrier == (agx2_cdm_barrier_emit_word(0x1ff, false, false) |
+                     (AGX_CDM_BLOCK_TYPE_BARRIER << 29)));
+
    /* A sparse resource created before the submission takes the full word. */
    dev.sparse_used = true;
    cs.current = cs_buf;
@@ -444,6 +463,42 @@ test_agx2_fused_emit(enum agx_chip chip)
    memcpy(&barrier, (const uint8_t *)cs.current - 4, sizeof(barrier));
    CHECK(barrier == (agx2_cdm_barrier_emit_word(0x1ff, true, false) |
                      (AGX_CDM_BLOCK_TYPE_BARRIER << 29)));
+
+   /* Submit-pack snapshot + forced full-barrier upgrade (covers an unresolved
+    * external/host wait or a 1 -> 0 va_alias_resources drop mid-pack): even
+    * with va_alias_resources == 0 and sparse_used == 0, force_full_agx2_barriers
+    * makes the snapshot true and upgrades the emitted 0x1ff tail to 0xfffff.
+    * Contrasting control with force_full_agx2_barriers == false keeps 0x1ff. */
+   dev.sparse_used = false;
+   dev.va_alias_resources = 0;
+   struct hk_queue q = {0};
+   q.force_full_agx2_barriers = true;
+   const bool forced_snap = hk_pack_agx2_full_barrier_snapshot(&dev, &q);
+   CHECK(forced_snap);
+   cs.current = cs_buf;
+   CHECK(hk_emit_fused_compute_dispatch(&dev, &cs, &s, &p, ioto_buf, ioto_va,
+                                        sizeof(ioto_buf), &ioto_used));
+   memcpy(&barrier, (const uint8_t *)cs.current - 4, sizeof(barrier));
+   CHECK(barrier == (agx2_cdm_barrier_emit_word(0x1ff, false, false) |
+                     (AGX_CDM_BLOCK_TYPE_BARRIER << 29)));
+   hk_pack_apply_forced_agx2_barrier(&cs, forced_snap);
+   memcpy(&barrier, (const uint8_t *)cs.current - 4, sizeof(barrier));
+   CHECK(barrier == (agx2_cdm_barrier_emit_word(0x1ff, true, false) |
+                     (AGX_CDM_BLOCK_TYPE_BARRIER << 29)));
+
+   q.force_full_agx2_barriers = false;
+   const bool unforced_snap = hk_pack_agx2_full_barrier_snapshot(&dev, &q);
+   CHECK(!unforced_snap);
+   cs.current = cs_buf;
+   CHECK(hk_emit_fused_compute_dispatch(&dev, &cs, &s, &p, ioto_buf, ioto_va,
+                                        sizeof(ioto_buf), &ioto_used));
+   hk_pack_apply_forced_agx2_barrier(&cs, unforced_snap);
+   memcpy(&barrier, (const uint8_t *)cs.current - 4, sizeof(barrier));
+   CHECK(barrier == (agx2_cdm_barrier_emit_word(0x1ff, false, false) |
+                     (AGX_CDM_BLOCK_TYPE_BARRIER << 29)));
+
+   dev.va_alias_resources = 1;
+   CHECK(hk_pack_agx2_full_barrier_snapshot(&dev, &q));
 }
 
 /* G18G: canonical G17G compute Ioto re-encoded to AGX3D, bound via the G17G
@@ -679,6 +734,14 @@ test_g18g_fused_emit(void)
    CHECK(agx3_transcode_agx3d_ioto(&exp_code3, 0, &ti3, &why3, &at3));
    CHECK(ioto_used3 == exp_code3.size);
    CHECK(memcmp(ioto_buf, exp_code3.data, ioto_used3) == 0);
+   /* On non-AGX2 (AGX3) chips the AGX2 pack-cache snapshot bit stays false even
+    * with live va_alias_resources or force_full_agx2_barriers so scoped imports
+    * never split AGX3 pack-cache keys. */
+   struct hk_queue g18_q = { .force_full_agx2_barriers = true };
+   dev.va_alias_resources = 1;
+   dev.sparse_used = 1;
+   CHECK(!hk_pack_agx2_full_barrier_snapshot(&dev, &g18_q));
+
    util_dynarray_fini(&exp_code3);
    free(exp_prog3);
 }

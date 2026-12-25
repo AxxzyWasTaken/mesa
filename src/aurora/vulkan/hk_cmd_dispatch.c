@@ -979,6 +979,9 @@ hk_cdm_host_write_flush_word(const struct hk_device *dev)
    uint8_t packed[AGX3_CDM_BARRIER_SIZE];
    switch (agx_chip_host_write_flush(dev->dev.chip)) {
    case AGX_HOST_WRITE_FLUSH_OTHER_KERNEL_QUEUE:
+      /* AGX2 stream-head invalidation after host CPU writes: the default
+       * word (0x1ff) clears stale shader-core lines for host writes and stays
+       * cached in dev->cdm_host_write_flush. */
       return dev->cdm_barrier_default_mask |
              (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
    case AGX_HOST_WRITE_FLUSH_ANY_QUEUE:
@@ -1035,14 +1038,14 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
           * SSBO dependencies inside an open stream derive 0x170 from the
           * device's measured 0x1ff default word (dropping bit 3 USC cache
           * inval and PBE/texture bits); all other barriers use the device
-          * default word. Sparse resources and fullcdmbarrier upgrade to the
-          * full word (0xfffff). */
+          * default word. Sparse resources, live VA-aliasing resources, and
+          * fullcdmbarrier upgrade to the full word (0xfffff). */
          const uint32_t base_word =
             pure_ssbo ? agx2_cdm_barrier_ssbo_word(
                            dev->cdm_barrier_default_mask)
                       : dev->cdm_barrier_default_mask;
          const uint32_t mask = agx2_cdm_barrier_emit_word(
-            base_word, p_atomic_read(&dev->sparse_used),
+            base_word, hk_agx2_cdm_alias_active(dev),
             HK_PERF(dev, FULLCDMBARRIER));
 
          uint32_t *word = cs->current;
@@ -1079,8 +1082,8 @@ hk_cdm_flush_impl(struct hk_device *dev, struct hk_cs *cs, bool memory,
             }
          }
 
-         /* A sparse resource created between recording and submission
-          * still upgrades this record at submit. */
+         /* A sparse or VA-aliasing resource created between recording and
+          * submission still upgrades this record at submit. */
          if (mask != AGX_CDM_BARRIER_FULL_WORD)
             hk_cdm_note_sparse_site(cs, word);
       }
@@ -1678,8 +1681,8 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
 
       /* Defer a TRANSFER_WRITE -> non-TRANSFER upload visibility barrier across
        * subsequent independent uploads in the same AGX2 CDM stream. Full 0x1ff
-       * (or 0xfffff when sparse_used) is materialized before any non-upload
-       * dispatch, chaining barrier, or stream close. */
+       * (or 0xfffff when sparse or VA aliasing is active) is materialized
+       * before any non-upload dispatch, chaining barrier, or stream close. */
       if (!host_barrier && !gfx_open && !any_chain &&
           !cmd->state.cs.cdm_barrier_pending && open_cs &&
           open_cs->stats.cmds > 0 && open_cs->has_unflushed_xfer_write &&
@@ -1704,7 +1707,8 @@ hk_cdm_record_pipeline_barrier(struct hk_cmd_buffer *cmd,
        * ALL_GRAPHICS carries HK_SYNC_GFX_INDIRECT and is excluded). Consecutive
        * independent compute dispatches stay overlapped in CDM until a chaining
        * barrier (COMPUTE/TRANSFER/HOST/INDIRECT), an indirect/image consumer,
-       * or stream close materializes full 0x1ff (or 0xfffff if sparse_used). */
+       * or stream close materializes full 0x1ff (or 0xfffff when sparse or
+       * VA aliasing is active). */
       if (!host_barrier && !gfx_open && !fs2cs_stream && !any_chain &&
           !cmd->state.cs.cdm_barrier_pending && open_cs &&
           open_cs->stats.cmds > 0 && !cmd->state.as_build_recording &&
@@ -1927,19 +1931,21 @@ hk_cdm_narrow_trailing_barrier(struct hk_device *dev, struct hk_cs *cs,
    const uint32_t base_word =
       agx2_cdm_barrier_ssbo_word(dev->cdm_barrier_default_mask);
    const uint32_t mask = agx2_cdm_barrier_emit_word(
-      base_word, p_atomic_read(&dev->sparse_used),
+      base_word, hk_agx2_cdm_alias_active(dev),
       HK_PERF(dev, FULLCDMBARRIER));
 
    if (cs->strong_flush_end && cs->current == cs->strong_flush_end) {
       /* Never downgrade an already-emitted full flush when narrowing a pure
-       * WAR barrier or when the stream already used images: the existing
-       * strong flush already orders execution and keeps prior flush semantics. */
+       * WAR barrier or when the stream already used images, nor downgrade an
+       * already-0xfffff barrier (which carries no sparse_site). */
       if (!preserve_strong_flush &&
           mask != dev->cdm_barrier_default_mask &&
           mask != AGX_CDM_BARRIER_FULL_WORD) {
          uint32_t *word = (uint32_t *)cs->current - 1;
-         *word = mask | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
-         cs->strong_flush_end = NULL;
+         if ((*word & 0x1fffffffu) != AGX_CDM_BARRIER_FULL_WORD) {
+            *word = mask | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
+            cs->strong_flush_end = NULL;
+         }
       }
       return;
    }
@@ -8230,10 +8236,11 @@ hk_emit_fused_compute_dispatch_agx2(struct hk_device *dev, struct hk_cs *cs,
       local, launch, agx_usc_addr(&dev->dev, ioto_va));
 
    /* hk_cdm_cache_flush() after the launch, with the device default word.
-    * The word is chosen at submit time, so the sparse upgrade a recorded
-    * word takes later (hk_cdm_note_sparse_site()) is already applied. */
+    * The word is chosen at submit time, so the sparse/VA-alias upgrade a
+    * recorded word takes later (hk_cdm_note_sparse_site()) is already
+    * applied. */
    const uint32_t mask = agx2_cdm_barrier_emit_word(
-      dev->cdm_barrier_default_mask, p_atomic_read(&dev->sparse_used),
+      dev->cdm_barrier_default_mask, hk_agx2_cdm_alias_active(dev),
       HK_PERF(dev, FULLCDMBARRIER));
    *out++ = mask | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
 
