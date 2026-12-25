@@ -131,27 +131,38 @@ main(void)
 #else
 
 /* Expand a finite float outward by 4 ULPs so clipped AABBs conservatively
- * cover interpolated triangle edge crossings across IEEE-754 rounding modes. */
+ * cover interpolated triangle edge crossings across IEEE-754 rounding modes.
+ * Never emit subnormal floats: under flush-to-zero (e.g. ARM64 llvmpipe or
+ * FTZ GPUs), a subnormal like -uintBitsToFloat(4u) compares equal to 0.0 and
+ * can bypass max(full_box.min, expand_down(bmin)) clamping. */
 float
 expand_down(float x)
 {
-   if (x == 0.0)
-      return -uintBitsToFloat(4u);
    uint32_t bits = floatBitsToUint(x);
-   if (x > 0.0)
-      return uintBitsToFloat(bits > 4u ? bits - 4u : 0u);
+   uint32_t mag = bits & 0x7fffffffu;
+   if (mag >= 0x7f800000u)
+      return x;
+   if (mag < 0x00800000u)
+      return uintBitsToFloat(0x80800000u); /* -FLT_MIN */
+   if ((bits & 0x80000000u) == 0u)
+      return bits >= 0x00800004u ? uintBitsToFloat(bits - 4u)
+                                 : uintBitsToFloat(0x80800000u);
    return uintBitsToFloat(bits < 0xff7ffffbu ? bits + 4u : 0xff7fffffu);
 }
 
 float
 expand_up(float x)
 {
-   if (x == 0.0)
-      return uintBitsToFloat(4u);
    uint32_t bits = floatBitsToUint(x);
-   if (x > 0.0)
+   uint32_t mag = bits & 0x7fffffffu;
+   if (mag >= 0x7f800000u)
+      return x;
+   if (mag < 0x00800000u)
+      return uintBitsToFloat(0x00800000u); /* +FLT_MIN */
+   if ((bits & 0x80000000u) == 0u)
       return uintBitsToFloat(bits < 0x7f7ffffbu ? bits + 4u : 0x7f7fffffu);
-   return uintBitsToFloat((bits & 0x7fffffffu) > 4u ? bits - 4u : 0u);
+   return mag >= 0x00800004u ? uintBitsToFloat(bits - 4u)
+                             : uintBitsToFloat(0x00800000u);
 }
 
 /* Clip a triangle edge against clip using scale-normalized slab intersections
