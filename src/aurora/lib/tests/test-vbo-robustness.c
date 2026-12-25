@@ -809,6 +809,29 @@ eval_vbo_shader(nir_shader *shader, const uint64_t *bases,
                   chans[i] = nir_imm_intN_t(&c, half, intr->def.bit_size);
                }
             }
+         } else if (fmt == PIPE_FORMAT_R8_UINT) {
+            CHECK(packed == 0);
+            uint64_t byte_off = (uint64_t)index << shift;
+            for (unsigned i = 0; i < intr->def.num_components; ++i) {
+               uint8_t byte = 0;
+               if (base == 0) {
+                  CHECK(allow_soft_fault);
+                  oob_faults++;
+               } else if (base == AGX_ZERO_PAGE_ADDRESS) {
+                  if (!allow_soft_fault)
+                     CHECK(byte_off + i + 1u <= AGX_ZERO_PAGE_SIZE);
+               } else {
+                  CHECK(base >= mem_base);
+                  uint64_t off = (base - mem_base) + byte_off + i;
+                  if (off + 1u <= mem_size_B) {
+                     byte = mem_bytes[off];
+                  } else {
+                     CHECK(allow_soft_fault);
+                     oob_faults++;
+                  }
+               }
+               chans[i] = nir_imm_intN_t(&c, byte, intr->def.bit_size);
+            }
          } else if (fmt == PIPE_FORMAT_R8_UNORM ||
                     fmt == PIPE_FORMAT_R8_SNORM) {
             CHECK(packed == 0);
@@ -2553,7 +2576,7 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
                      exp[0] = 1.0f; exp[1] = 2.0f; exp[2] = 3.0f;
                   }
                   for (unsigned c = 0; c < 4; ++c)
-                     CHECK(fabsf(nir_src_comp_as_float(intr->src[0], c) -
+                     CHECK(fabs(nir_src_comp_as_float(intr->src[0], c) -
                                  exp[c]) < 1e-5f);
                } else {
                   uint32_t exp_u = 0u;
@@ -2789,7 +2812,7 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
             CHECK(nir_src_is_const(intr->src[0]));
             for (unsigned c = 0; c < 4; ++c) {
                float exp = (float)(c + 1u + misalign);
-               CHECK(fabsf(nir_src_comp_as_float(intr->src[0], c) - exp) <
+               CHECK(fabs(nir_src_comp_as_float(intr->src[0], c) - exp) <
                      1e-5f);
             }
             stores++;
@@ -2940,7 +2963,7 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
                   continue;
                CHECK(nir_src_is_const(intr->src[0]));
                for (unsigned c = 0; c < 4; ++c) {
-                  CHECK(fabsf(nir_src_comp_as_float(intr->src[0], c) -
+                  CHECK(fabs(nir_src_comp_as_float(intr->src[0], c) -
                               dyn_cases[ci].exp[c]) < 1e-5f);
                }
                stores++;
@@ -3031,7 +3054,7 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
             unsigned base_idx = (dst == 0x10004000000ull) ? 8u : 12u;
             CHECK(nir_src_is_const(intr->src[0]));
             for (unsigned c = 0; c < 4; ++c) {
-               CHECK(fabsf(nir_src_comp_as_float(intr->src[0], c) -
+               CHECK(fabs(nir_src_comp_as_float(intr->src[0], c) -
                            mem_f[base_idx + c]) < 1e-5f);
             }
             stores++;
@@ -3143,7 +3166,7 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
             CHECK(nir_src_is_const(intr->src[0]));
             for (unsigned c = 0; c < ncomp; ++c) {
                float exp = oob ? 0.0f : mem_f[15u + off_w + c];
-               CHECK(fabsf(nir_src_comp_as_float(intr->src[0], c) - exp) <
+               CHECK(fabs(nir_src_comp_as_float(intr->src[0], c) - exp) <
                      1e-5f);
             }
             stores++;
@@ -3227,10 +3250,10 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
                                      oob ? 0.0f : mem_f[10],
                                      oob ? 0.0f : mem_f[14]};
                for (unsigned c = 0; c < 4; ++c)
-                  CHECK(fabsf(nir_src_comp_as_float(intr->src[0], c) - exp[c]) <
+                  CHECK(fabs(nir_src_comp_as_float(intr->src[0], c) - exp[c]) <
                         1e-5f);
             } else {
-               CHECK(fabsf(nir_src_comp_as_float(intr->src[0], 0) -
+               CHECK(fabs(nir_src_comp_as_float(intr->src[0], 0) -
                            (oob ? 0.0f : mem_f[15])) < 1e-5f);
             }
             stores++;
