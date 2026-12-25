@@ -533,6 +533,12 @@ hk_sync_load_hazard_frag(const struct hk_device *dev)
    return dev && dev->load_hazard_frag;
 }
 
+bool
+hk_sync_load_hazard_frag_cdm(const struct hk_device *dev)
+{
+   return dev && dev->load_hazard_frag_cdm;
+}
+
 static void
 sync_pass_record_append(struct hk_cmd_buffer *cmd,
                         const struct hk_sync_footprint *fp,
@@ -573,13 +579,17 @@ hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd)
    }
    if (!cmd->sync_pass_records.size || !st->pass_fp_count) {
       memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
-      st->pass_tile_wait_frag = NULL;
+      memset(st->pass_tile_wait_frag, 0, sizeof(st->pass_tile_wait_frag));
       st->pass_att_wait = att_wait;
       return;
    }
-   const bool frag_ok = hk_sync_load_hazard_frag(hk_cmd_buffer_device(cmd));
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool frag_ok[HK_SYNC_NUM_SQ] = {
+      [HK_SYNC_VDM] = hk_sync_load_hazard_frag(dev),
+      [HK_SYNC_CDM] = hk_sync_load_hazard_frag_cdm(dev),
+   };
    struct hk_cs *wait[HK_SYNC_NUM_SQ] = {0};
-   struct hk_cs *frag = NULL;
+   struct hk_cs *frag[HK_SYNC_NUM_SQ] = {0};
    const bool check_att = st->att_barrier_vdm && !att_wait;
    uint64_t pass_sr_bloom = 0;
    uint64_t pass_tr_bloom = 0;
@@ -655,12 +665,12 @@ hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd)
       if (rec->tile_bloom &&
           (pass_tile_bloom & rec->tile_bloom) != rec->tile_bloom)
          continue;
-      if (frag_ok && rec->last->type == HK_CS_VDM && frag &&
-          !hk_sync_before(frag, rec->last) &&
+      if (frag_ok[sq] && frag[sq] && !hk_sync_before(frag[sq], rec->last) &&
           !rec->fp.partial && !pass_any_partial)
          continue;
-      /* A render that shares only whole, loaded tiles with the instance
-       * needs the fragment half ordered (hk_sync_stream_created()). */
+      /* An earlier render or compute fill that shares only whole tiles with
+       * the instance needs only the fragment half ordered
+       * (hk_sync_stream_created()). */
       bool shares = false, whole = true;
       for (unsigned i = 0; i < st->pass_fp_count; ++i) {
          if (footprints_share_tile(&rec->fp, &st->pass_fp[i])) {
@@ -670,18 +680,19 @@ hk_sync_pass_footprints_done(struct hk_cmd_buffer *cmd)
       }
       if (!shares)
          continue;
-      if (frag_ok && whole && rec->last->type == HK_CS_VDM)
-         frag = hk_sync_later(frag, rec->last);
+      if (frag_ok[sq] && whole)
+         frag[sq] = hk_sync_later(frag[sq], rec->last);
       else
          wait[sq] = hk_sync_later(wait[sq], rec->last);
    }
    memcpy(st->pass_tile_wait, wait, sizeof(wait));
-   /* A wait of both halves on a later render covers it. */
-   st->pass_tile_wait_frag =
-      frag && (!wait[HK_SYNC_VDM] ||
-               frag->sync.seq > wait[HK_SYNC_VDM]->sync.seq)
-         ? frag
-         : NULL;
+   /* A wait of both halves on a later stream of the same subqueue covers it. */
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      st->pass_tile_wait_frag[sq] =
+         frag[sq] && (!wait[sq] || hk_sync_before(wait[sq], frag[sq]))
+            ? frag[sq]
+            : NULL;
+   }
    st->pass_att_wait = att_wait;
 }
 
@@ -701,7 +712,7 @@ pass_footprints_commit(struct hk_cmd_buffer *cmd)
    st->pass_fp_count = 0;
    st->pass_fp_exact = false;
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
-   st->pass_tile_wait_frag = NULL;
+   memset(st->pass_tile_wait_frag, 0, sizeof(st->pass_tile_wait_frag));
    st->pass_att_wait = NULL;
    st->pass_pre_gfx_wait = NULL;
    st->pass_tile_first = st->pass_tile_last = NULL;
@@ -740,13 +751,16 @@ records_replace_stream(struct hk_cmd_buffer *cmd, struct hk_cs *from,
       cmd->sync.pass_pre_gfx_wait = to;
    if (cmd->sync.suspended_pre_gfx_wait == from)
       cmd->sync.suspended_pre_gfx_wait = to;
-   /* A render replaced by compute is no longer a render: wait on it whole. */
-   if (cmd->sync.pass_tile_wait_frag == from) {
-      cmd->sync.pass_tile_wait_frag = NULL;
-      if (to) {
-         const unsigned sq = hk_sync_sq(to);
-         cmd->sync.pass_tile_wait[sq] =
-            hk_sync_later(cmd->sync.pass_tile_wait[sq], to);
+   /* A stream replaced during recording may no longer have the same whole-tile
+    * guarantee: fail closed and wait on its replacement whole. */
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      if (cmd->sync.pass_tile_wait_frag[sq] == from) {
+         cmd->sync.pass_tile_wait_frag[sq] = NULL;
+         if (to) {
+            const unsigned to_sq = hk_sync_sq(to);
+            cmd->sync.pass_tile_wait[to_sq] =
+               hk_sync_later(cmd->sync.pass_tile_wait[to_sq], to);
+         }
       }
    }
    if (cmd->sync.pass_att_wait == from) {
@@ -5603,12 +5617,14 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             tile[sq].cut = st->pass_tile_wait[sq];
          hk_sync_stream_wait(cs, tile);
 
-         /* Except where the instance only loads whole tiles an earlier
-          * render stored: the kernel runs this render's fragment work after
-          * that one's, partial renders included, and tiling never writes a
-          * tile back (hk_sync_queue::load_hazard_frag). */
-         const struct hk_sync_dep load[HK_SYNC_NUM_SQ] = {
-            {.cut = st->pass_tile_wait_frag}, {0}};
+         /* Except where the instance shares only whole tiles with an earlier
+          * render or compute fill whose fragment prior stays ordered across
+          * partial renders, and tiling never accesses attachment tiles
+          * (hk_sync_queue::load_hazard_frag for VDM,
+          * hk_sync_queue::load_hazard_frag_cdm for CDM). */
+         struct hk_sync_dep load[HK_SYNC_NUM_SQ] = {0};
+         for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
+            load[sq].cut = st->pass_tile_wait_frag[sq];
          stream_wait_frag(cs, load);
 
          if (st->att_barrier_vdm && st->att_barrier_vdm != cs &&
@@ -6925,10 +6941,10 @@ hk_sync_replace_render_ex(struct hk_cmd_buffer *cmd, struct hk_cs *from,
     * has on the earlier instances, whole: it has no fragment half. */
    hk_sync_pass_footprints_done(cmd);
    struct hk_sync_dep tile[HK_SYNC_NUM_SQ] = {0};
-   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
-      tile[sq].cut = st->pass_tile_wait[sq];
-   tile[HK_SYNC_VDM].cut =
-      hk_sync_later(tile[HK_SYNC_VDM].cut, st->pass_tile_wait_frag);
+   for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+      tile[sq].cut =
+         hk_sync_later(st->pass_tile_wait[sq], st->pass_tile_wait_frag[sq]);
+   }
    tile[HK_SYNC_VDM].cut =
       hk_sync_later(tile[HK_SYNC_VDM].cut, st->pass_att_wait);
    tile[HK_SYNC_VDM].cut =
@@ -9185,7 +9201,7 @@ hk_sync_begin_rendering(struct hk_cmd_buffer *cmd, bool resuming)
    st->pass_fp_count = 0;
    st->pass_fp_exact = !resuming;
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
-   st->pass_tile_wait_frag = NULL;
+   memset(st->pass_tile_wait_frag, 0, sizeof(st->pass_tile_wait_frag));
    st->pass_att_wait = NULL;
    st->pass_pre_gfx_wait = resuming ? st->suspended_pre_gfx_wait : NULL;
    st->suspended_pre_gfx_wait = NULL;
@@ -9372,7 +9388,7 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    st->pass_fp_count = 0;
    st->pass_fp_exact = false;
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
-   st->pass_tile_wait_frag = NULL;
+   memset(st->pass_tile_wait_frag, 0, sizeof(st->pass_tile_wait_frag));
    st->pass_att_wait = NULL;
    st->pass_pre_gfx_wait = NULL;
    st->suspended_pre_gfx_wait = NULL;
@@ -9397,7 +9413,7 @@ hk_sync_undo_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    st->pass_fp_count = 0;
    st->pass_fp_exact = false;
    memset(st->pass_tile_wait, 0, sizeof(st->pass_tile_wait));
-   st->pass_tile_wait_frag = NULL;
+   memset(st->pass_tile_wait_frag, 0, sizeof(st->pass_tile_wait_frag));
    st->pass_att_wait = NULL;
    st->pass_pre_gfx_wait = NULL;
    st->pass_tile_first = st->pass_tile_last = NULL;
@@ -10283,16 +10299,18 @@ sync_record_retired(struct hk_sync_queue *q, uint64_t point)
    q->retired_count = MIN2(q->retired_count + 1, HK_SYNC_RETIRED_RING);
 }
 
-/* Whether a footprint of an earlier render on the render subqueue that
- * shares a tile with fp needs only fp's fragment half ordered after it
- * (hk_sync_queue::load_hazard_frag). */
+/* Whether a footprint of an earlier render or compute fill that shares a
+ * tile with fp needs only fp's fragment half ordered after it
+ * (hk_sync_queue::load_hazard_frag for VDM,
+ * hk_sync_queue::load_hazard_frag_cdm for CDM). */
 static bool
 load_hazard_frag(const struct hk_sync_queue *q, enum hk_sync_sq sq,
                  const struct hk_sync_footprint *earlier,
                  const struct hk_sync_footprint *fp)
 {
-   return q->load_hazard_frag && sq == HK_SYNC_VDM &&
-          footprints_whole_tiles(earlier, fp);
+   const bool ok =
+      sq == HK_SYNC_VDM ? q->load_hazard_frag : q->load_hazard_frag_cdm;
+   return ok && footprints_whole_tiles(earlier, fp);
 }
 
 /* The subqueues a possibly still running earlier submission shares a tile of
@@ -10312,17 +10330,22 @@ recent_conflict(const struct hk_sync_queue *q, const struct hk_sync_footprint *f
    /* A dropped entry may still be running: assume it shares the tile.
     * When this pass is a complete write, only an evicted preserving pass
     * can conflict. A preserving pass still considers every evicted write.
-    * The dropped entries are told apart by subqueue: a dropped render
-    * footprint orders only fp's fragment half when load_hazard_frag() would
-    * have said so for every such entry, that is when fp and every dropped,
-    * possibly running render footprint cover whole tiles.
+    * The dropped entries are told apart by subqueue: a dropped render or
+    * compute footprint orders only fp's fragment half when load_hazard_frag()
+    * would have said so for every such entry, that is when fp and every
+    * dropped, possibly running footprint on that subqueue cover whole tiles.
     */
    const uint64_t evicted = q->precise_tile_evictions && !fp->preserve
       ? q->evicted_preserve : q->evicted;
    uint8_t engines = 0, whole = 0;
    if (evicted > completed) {
-      if (q->evicted_cdm > completed)
-         whole |= BITFIELD_BIT(HK_SYNC_CDM);
+      if (q->evicted_cdm > completed) {
+         if (q->load_hazard_frag_cdm && !fp->partial &&
+             q->evicted_cdm_partial <= completed)
+            engines |= BITFIELD_BIT(HK_SYNC_CDM);
+         else
+            whole |= BITFIELD_BIT(HK_SYNC_CDM);
+      }
       if (q->evicted_vdm > completed) {
          if (q->load_hazard_frag && !fp->partial &&
              q->evicted_vdm_partial <= completed)
@@ -10491,6 +10514,8 @@ recent_add(struct hk_sync_queue *q, const struct hk_sync_footprint *fp,
       q->evicted = MAX2(q->evicted, slot->point);
       if (slot->sq == HK_SYNC_CDM) {
          q->evicted_cdm = MAX2(q->evicted_cdm, slot->point);
+         if (slot->fp.partial)
+            q->evicted_cdm_partial = MAX2(q->evicted_cdm_partial, slot->point);
       } else {
          q->evicted_vdm = MAX2(q->evicted_vdm, slot->point);
          if (slot->fp.partial)
@@ -11465,20 +11490,23 @@ resolve_submit_general(struct hk_queue *queue,
        * before this submission (before this ioctl on queues without exact
        * prior ordinals). Within the command buffer the recorded
        * dependency already orders it. The vertex half waits too, as for the
-       * in-pass hazard (hk_sync_stream_created()), unless every such tile is
-       * a whole tile an earlier render stored and this one loads
-       * (load_hazard_frag()): then the fragment half alone (vf). */
+       * in-pass hazard (hk_sync_stream_created()), unless this instance is
+       * a render pass and every such tile is a whole tile an earlier render
+       * or compute fill wrote (load_hazard_frag()): then the fragment half
+       * alone (vf). */
       util_dynarray_foreach(&cmd->sync_pass_records,
                             struct hk_sync_pass_record, rec) {
          if (!rec->first || !rec->last)
             continue;
+         const bool render_consumer = rec->first->type == HK_CS_VDM;
          hk_sync_value v[HK_SYNC_NUM_SQ] = {HK_SYNC_NONE, HK_SYNC_NONE};
          hk_sync_value vf[HK_SYNC_NUM_SQ] = {HK_SYNC_NONE, HK_SYNC_NONE};
 #define SUBMITTED_CONFLICT(e)                                                  \
    do {                                                                        \
       if (footprints_share_tile(&(e)->fp, &rec->fp)) {                          \
          hk_sync_value *slot =                                                 \
-            load_hazard_frag(&queue->sync, (e)->sq, &(e)->fp, &rec->fp)         \
+            render_consumer &&                                                 \
+               load_hazard_frag(&queue->sync, (e)->sq, &(e)->fp, &rec->fp)     \
                ? &vf[(e)->sq]                                                  \
                : &v[(e)->sq];                                                  \
          *slot = value_max(*slot, (e)->index);                                 \
@@ -11510,7 +11538,8 @@ resolve_submit_general(struct hk_queue *queue,
          for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
             const bool earlier = recent & BITFIELD_BIT(sq);
             const bool earlier_ta =
-               earlier && !(recent_frag & BITFIELD_BIT(sq));
+               earlier &&
+               (!render_consumer || !(recent_frag & BITFIELD_BIT(sq)));
             /* A prefix in this submission also covers every earlier one. */
             hk_sync_value whole = value_max(v[sq], vf[sq]);
             hk_sync_value ta = v[sq];

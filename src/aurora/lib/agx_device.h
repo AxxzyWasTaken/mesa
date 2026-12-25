@@ -223,6 +223,13 @@ struct agx_device {
     * agx_has_gpu_cached_binds(). */
    bool asahi_cached_binds;
    bool compute_placement;
+   /* drm/aurora: DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS is explicitly
+    * advertised, so partial renders stay ordered behind frag_prior_compute as
+    * well as frag_prior_render. Clear on drm/asahi (whose
+    * DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS covers render priors alone) and
+    * on legacy drm/aurora kernels where the render bit is inferred from
+    * m5_commands. */
+   bool ordered_partial_renders_compute;
    /* virtio: the host's count of failed commands (asahi_shmem::async_error),
     * NULL if the host doesn't publish it. */
    const uint32_t *async_errors;
