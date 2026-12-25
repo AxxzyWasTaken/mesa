@@ -26077,6 +26077,16 @@ agx_nir_lower_indexed_temps(nir_shader *nir, bool scratch_words)
 {
    bool progress = false;
 
+   /* Eliminate scratch-sized local arrays copied from read-only memory (such
+    * as UBO arrays passed by value) before lowering them to scratch. */
+   bool ro_copy_progress = false;
+   NIR_PASS(ro_copy_progress, nir, agx_nir_opt_readonly_array_copies);
+   if (ro_copy_progress) {
+      progress = true;
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+   }
+
    /* Lower large arrays to scratch and small arrays to csel */
    NIR_PASS(progress, nir, nir_lower_vars_to_scratch,
             AGX_SCRATCH_ARRAY_THRESHOLD_B, glsl_get_natural_size_align_bytes,
