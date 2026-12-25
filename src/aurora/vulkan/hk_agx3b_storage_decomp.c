@@ -2519,8 +2519,9 @@ static bool
 cmd_has_g17p_storage_deferred_clear(const struct hk_cmd_buffer *cmd)
 {
    for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
-      const struct hk_image *img = cmd->state.deferred_clear[i].image;
-      if (img && img->g17p_storage_decomp)
+      const struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
+      if (e->image && e->image->g17p_storage_decomp &&
+          !hk_deferred_clear_can_retain_across_compute(cmd, e))
          return true;
    }
    return false;
@@ -2636,7 +2637,7 @@ hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd)
    }
 
    if (cmd->state.deferred_clear_count) {
-      hk_flush_deferred_clears(cmd);
+      hk_flush_deferred_clears_for_compute_no_carry(cmd);
       cmd_promote_dormant_if_needed(cmd);
    }
 
@@ -2646,9 +2647,23 @@ hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd)
       return;
    }
 
+   if (cmd->state.deferred_clear_count) {
+      bool overlaps_dc = false;
+      util_dynarray_foreach(&to_flush, struct hk_g17p_storage_dirty_entry, e) {
+         if (hk_deferred_clears_overlap_image(cmd, e->image)) {
+            overlaps_dc = true;
+            break;
+         }
+      }
+      if (overlaps_dc)
+         hk_flush_deferred_clears(cmd);
+   }
+
    hk_cmd_buffer_end_compute(cmd);
    hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_COMPUTE);
 
+   const bool saved_dc_retain = cmd->state.deferred_clear_compute_retain;
+   cmd->state.deferred_clear_compute_retain = true;
    struct hk_storage_batch batch = {0};
    bool emitted = false;
    for (unsigned pass = 0; pass < 2; ++pass) {
@@ -2681,6 +2696,7 @@ hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd)
          }
       }
    }
+   cmd->state.deferred_clear_compute_retain = saved_dc_retain;
    util_dynarray_fini(&to_flush);
 
    if (emitted && cmd->current_cs.cs) {

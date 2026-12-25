@@ -6348,6 +6348,13 @@ struct hk_cmd_buffer {
       bool deferred_clear_flushing_at_end;
       /* Recording a buffer-only command that does not touch their memory. */
       bool deferred_clear_hold;
+      /* Recording an application compute dispatch or disjoint layout
+       * transition that may retain non-aliased attachment-only kept-VDM
+       * deferred clears across its CDM stream. */
+      bool deferred_clear_compute_retain;
+      /* Set transiently by hk_cmd_buffer_get_cs_general() when routing a
+       * compute stream acquisition to hk_flush_deferred_clears_for_compute(). */
+      bool deferred_clear_flush_for_compute;
       /* Recording a coalesced multi-attachment empty clear render pass: keep
        * its VDM render intact in hk_optimize_empty_vdm(). */
       bool coalescing_clear_vdm;
@@ -6505,6 +6512,12 @@ struct hk_cmd_buffer {
           * TRANSFER_DST_OPTIMAL) when deferred and no subsequent barrier in
           * this command buffer exposed it to a storage-capable layout. */
          bool layout_hidden;
+         /* True while this deferred clear's subresource remains strictly in an
+          * attachment-only layout (COLOR_ATTACHMENT_OPTIMAL,
+          * DEPTH_STENCIL_ATTACHMENT_OPTIMAL, DEPTH/STENCIL_ATTACHMENT_OPTIMAL,
+          * or ATTACHMENT_OPTIMAL) with no subsequent barrier exposing it to
+          * non-attachment layouts or overlapping aliases. */
+         bool att_layout_only;
          /* True once this kept clear-only VDM has been carried across at least
           * one non-deferred render pass (drawing, FS2CS, or non-deferred empty
           * pass): leave its VDM in place on AGX3B rather than unkeeping it into
@@ -8438,8 +8451,14 @@ hk_kill_pending_z_store_aspects(struct hk_cmd_buffer *cmd,
 }
 bool hk_deferred_clear_barrier_flushes(const struct hk_cmd_buffer *cmd,
                                        const VkDependencyInfo *info);
+void hk_barrier_deferred_clears(struct hk_cmd_buffer *cmd,
+                                const VkDependencyInfo *info);
 bool hk_deferred_clear_note_barrier(struct hk_cmd_buffer *cmd,
                                     const VkDependencyInfo *info);
+bool hk_deferred_clear_can_retain_across_compute(
+   const struct hk_cmd_buffer *cmd, const struct hk_deferred_clear *e);
+void hk_flush_deferred_clears_for_compute(struct hk_cmd_buffer *cmd);
+void hk_flush_deferred_clears_for_compute_no_carry(struct hk_cmd_buffer *cmd);
 void hk_deferred_clears_hold_buffer(struct hk_cmd_buffer *cmd, uint64_t addr,
                                     uint64_t size);
 bool hk_defer_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
@@ -8796,8 +8815,16 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    /* Any recorded work may read an image with a deferred clear, or the
     * depth image of a pending store. */
    if (unlikely(cmd->state.deferred_clear_count) &&
-       !cmd->state.deferred_clear_flushing && !cmd->state.deferred_clear_hold)
-      hk_flush_deferred_clears(cmd);
+       !cmd->state.deferred_clear_flushing && !cmd->state.deferred_clear_hold) {
+      if (compute && ptr == &cmd->current_cs.cs &&
+          cmd->state.deferred_clear_compute_retain) {
+         cmd->state.deferred_clear_flush_for_compute = true;
+         hk_flush_deferred_clears(cmd);
+         cmd->state.deferred_clear_flush_for_compute = false;
+      } else {
+         hk_flush_deferred_clears(cmd);
+      }
+   }
    if (unlikely(cmd->state.pending_z_store.cs) &&
        !cmd->state.deferred_clear_hold)
       cmd->state.pending_z_store.cs = NULL;
