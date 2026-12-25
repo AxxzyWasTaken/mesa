@@ -2404,45 +2404,79 @@ test_g17p_tiling_order(void)
      hk_drm_render_prefix(10, 1, 12) == 12 &&
      hk_drm_render_prefix(10, DRM_ASAHI_BARRIER_NONE, 0) == 0);
 
-   uint64_t cover = 0;
-   /* W: no render dependency. */
+   uint64_t cover = 0, cover_at = 0;
+   /* W (ordinal 1): no render dependency. */
    T("no render prefix is never fragment-ordered",
-     !hk_drm_g17p_tiling_ordered(0, 0, 0, 0, false, &cover) && cover == 0);
-   /* P: whole 1, vertex 1. */
+     !hk_drm_g17p_tiling_ordered(1, 0, 0, false, false, &cover, &cover_at) &&
+     cover == 0 && cover_at == 0);
+   /* P (ordinal 2): whole 1, vertex 1. */
    T("vertex half naming an uncovered render keeps the prefix",
-     !hk_drm_g17p_tiling_ordered(0, 1, 1, 1, false, &cover));
-   T("a render without the flag raises the cover", cover == 1);
-   /* R: whole 2, vertex 1. */
-   uint64_t c = cover;
+     !hk_drm_g17p_tiling_ordered(2, 1, 1, false, false, &cover, &cover_at));
+   T("a render without the flag raises the cover and records cover_at",
+     cover == 1 && cover_at == 2);
+   /* R (ordinal 3): whole 2, vertex 1. */
+   uint64_t c = cover, cat = cover_at;
    T("vertex half covered by earlier tiling",
-     hk_drm_g17p_tiling_ordered(0, 2, 2, 1, false, &c) && c == 1);
+     hk_drm_g17p_tiling_ordered(3, 2, 1, false, false, &c, &cat) &&
+     c == 1 && cat == 2);
    c = cover;
+   cat = cover_at;
    T("vertex half naming the previous render keeps the prefix",
-     !hk_drm_g17p_tiling_ordered(0, 2, 2, 2, false, &c) && c == 2);
+     !hk_drm_g17p_tiling_ordered(3, 2, 2, false, false, &c, &cat) &&
+     c == 2 && cat == 3);
    c = cover;
-   T("whole prefix without the latest earlier render keeps the prefix",
-     !hk_drm_g17p_tiling_ordered(0, 2, 1, 0, false, &c) && c == 1);
+   cat = cover_at;
+   T("whole prefix without cover_at keeps non-zero vertex prefix when narrowing",
+     !hk_drm_g17p_tiling_ordered(3, 1, 1, false, false, &c, &cat) &&
+     c == 1 && cat == 2);
    c = cover;
+   cat = cover_at;
+   T("whole prefix without cover_at covers under ta_waits_previous",
+     hk_drm_g17p_tiling_ordered(3, 1, 1, true, false, &c, &cat) &&
+     c == 1 && cat == 2);
+   c = cover;
+   cat = cover_at;
+   T("narrowed whole prefix still covering cover_at takes fragment barriers",
+     hk_drm_g17p_tiling_ordered(4, 2, 1, false, false, &c, &cat) &&
+     c == 1 && cat == 2);
+   c = cover;
+   cat = cover_at;
+   T("zero vertex prefix with non-zero whole prefix is covered even narrowed",
+     hk_drm_g17p_tiling_ordered(3, 1, 0, false, false, &c, &cat) &&
+     c == 1 && cat == 2);
+   c = cover;
+   cat = cover_at;
    T("an already flagged render leaves the cover",
-     hk_drm_g17p_tiling_ordered(0, 2, 2, 2, true, &c) && c == 1);
+     hk_drm_g17p_tiling_ordered(3, 2, 2, false, true, &c, &cat) &&
+     c == 1 && cat == 2);
    c = 39;
+   cat = 40;
    T("ordinals across submissions",
-     hk_drm_g17p_tiling_ordered(40, 0, 40, 39, false, &c) && c == 39 &&
-     !hk_drm_g17p_tiling_ordered(40, 0, 40, 40, false, &c) && c == 40);
+     hk_drm_g17p_tiling_ordered(41, 40, 39, false, false, &c, &cat) &&
+     c == 39 && cat == 40 &&
+     !hk_drm_g17p_tiling_ordered(41, 40, 40, false, false, &c, &cat) &&
+     c == 40 && cat == 41);
 
    /* A staged render orders its tiling kick after its vertex prefix, raising
     * cover through that vertex prefix (but not its wider whole prefix) so a
-    * following render whose vertex half needs no more than that prefix can
-    * take DRM_ASAHI_RENDER_FRAGMENT_BARRIERS. */
+    * following render whose whole prefix covers it and whose vertex half needs
+    * no more than that prefix can take DRM_ASAHI_RENDER_FRAGMENT_BARRIERS. */
    c = 10;
-   hk_drm_g17p_tiling_cover_staged(35, &c);
-   T("staged render raises cover to vertex prefix", c == 35);
-   hk_drm_g17p_tiling_cover_staged(20, &c);
-   T("staged render with smaller vertex prefix keeps higher cover", c == 35);
+   cat = 11;
+   hk_drm_g17p_tiling_cover_staged(41, 35, &c, &cat);
+   T("staged render raises cover to vertex prefix and records cover_at",
+     c == 35 && cat == 41);
+   hk_drm_g17p_tiling_cover_staged(42, 35, &c, &cat);
+   T("equal cover keeps earliest cover_at", c == 35 && cat == 41);
+   hk_drm_g17p_tiling_cover_staged(43, 20, &c, &cat);
+   T("staged render with smaller vertex prefix keeps higher cover",
+     c == 35 && cat == 41);
    T("render after staged render uses fragment barriers when vertex <= cover",
-     hk_drm_g17p_tiling_ordered(40, 1, 41, 35, false, &c) && c == 35);
+     hk_drm_g17p_tiling_ordered(42, 41, 35, false, false, &c, &cat) &&
+     c == 35 && cat == 41);
    T("render after staged render keeps prefix when vertex > staged vertex",
-     !hk_drm_g17p_tiling_ordered(40, 1, 41, 36, false, &c) && c == 41);
+     !hk_drm_g17p_tiling_ordered(42, 41, 36, false, false, &c, &cat) &&
+     c == 41 && cat == 42);
 
    /* A render staged for its narrower compute prefix: its tiling names no
     * render under the condition that gives an unstaged one
@@ -2450,65 +2484,115 @@ test_g17p_tiling_order(void)
    uint16_t barrier = DRM_ASAHI_BARRIER_NONE;
    uint64_t prior = 35;
    c = 35;
+   cat = 41;
    T("staged render drops a covered tiling prefix",
-     hk_drm_g17p_tiling_drop_covered(40, 1, 41, 35, &barrier, &prior, &c) &&
-     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 35);
+     hk_drm_g17p_tiling_drop_covered(42, 41, 35, false, &barrier, &prior,
+                                     &c, &cat) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 35 && cat == 41);
    barrier = 1;
    prior = 0;
    c = 41;
+   cat = 42;
    T("staged render drops a covered prefix of its own submission",
-     hk_drm_g17p_tiling_drop_covered(40, 2, 42, 41, &barrier, &prior, &c) &&
-     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 41);
+     hk_drm_g17p_tiling_drop_covered(43, 42, 41, false, &barrier, &prior,
+                                     &c, &cat) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 41 && cat == 42);
    barrier = 0;
    prior = 0;
    c = 40;
+   cat = 41;
    T("staged render drops a covered prefix of earlier submissions",
-     hk_drm_g17p_tiling_drop_covered(40, 1, 41, 40, &barrier, &prior, &c) &&
-     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 40);
+     hk_drm_g17p_tiling_drop_covered(42, 41, 40, false, &barrier, &prior,
+                                     &c, &cat) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 40 && cat == 41);
    barrier = 1;
    prior = 7;
    c = 40;
+   cat = 41;
    T("staged render keeps an uncovered tiling prefix and raises the cover",
-     !hk_drm_g17p_tiling_drop_covered(40, 2, 42, 41, &barrier, &prior, &c) &&
-     barrier == 1 && prior == 7 && c == 41);
+     !hk_drm_g17p_tiling_drop_covered(43, 42, 41, false, &barrier, &prior,
+                                      &c, &cat) &&
+     barrier == 1 && prior == 7 && c == 41 && cat == 43);
    barrier = DRM_ASAHI_BARRIER_NONE;
    prior = 35;
    c = 35;
-   T("staged render without the latest earlier render keeps its prefix",
-     !hk_drm_g17p_tiling_drop_covered(40, 2, 41, 35, &barrier, &prior, &c) &&
-     barrier == DRM_ASAHI_BARRIER_NONE && prior == 35 && c == 35);
+   cat = 42;
+   T("staged render without cover_at keeps its prefix when narrowing",
+     !hk_drm_g17p_tiling_drop_covered(43, 41, 35, false, &barrier, &prior,
+                                      &c, &cat) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 35 && c == 35 && cat == 42);
+   T("staged render without cover_at drops under ta_waits_previous",
+     hk_drm_g17p_tiling_drop_covered(43, 41, 35, true, &barrier, &prior,
+                                     &c, &cat) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 35 && cat == 42);
    prior = 0;
    T("staged render that names no render stays as it is",
-     !hk_drm_g17p_tiling_drop_covered(40, 1, 41, 0, &barrier, &prior, &c) &&
-     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 35);
+     !hk_drm_g17p_tiling_drop_covered(42, 41, 0, false, &barrier, &prior,
+                                      &c, &cat) &&
+     barrier == DRM_ASAHI_BARRIER_NONE && prior == 0 && c == 35 && cat == 42);
+
+   /* Compute-mediated VDM cover: a primary-queue compute command waiting on
+    * render V lets any later render whose tiling compute prefix covers that
+    * compute command drop its redundant tiling render prefix <= V. */
+   uint64_t cdm_cover = 0, cdm_cover_at = 0;
+   T("no compute cover before any compute waits on a render",
+     !hk_drm_g17p_tiling_cdm_covered(4515, 4514, 1, cdm_cover, cdm_cover_at));
+   hk_drm_g17p_cdm_cover_note(1, 4514, &cdm_cover, &cdm_cover_at);
+   T("first compute waiting on v4514 records cdm_cover and earliest ordinal",
+     cdm_cover == 4514 && cdm_cover_at == 1);
+   hk_drm_g17p_cdm_cover_note(2, 4514, &cdm_cover, &cdm_cover_at);
+   T("second compute waiting on same v4514 keeps earliest cdm_cover_at",
+     cdm_cover == 4514 && cdm_cover_at == 1);
+   hk_drm_g17p_cdm_cover_note(3, 4500, &cdm_cover, &cdm_cover_at);
+   T("compute waiting on older render keeps higher cdm_cover",
+     cdm_cover == 4514 && cdm_cover_at == 1);
+   T("render whose ta_cdm covers cdm_cover_at drops vertex <= cdm_cover",
+     hk_drm_g17p_tiling_cdm_covered(4515, 4514, 2, cdm_cover, cdm_cover_at) &&
+     hk_drm_g17p_tiling_cdm_covered(4515, 4510, 1, cdm_cover, cdm_cover_at));
+   T("compute cover rejects zero whole/vertex, uncovered vertex, or older ta_cdm",
+     !hk_drm_g17p_tiling_cdm_covered(0, 4514, 2, cdm_cover, cdm_cover_at) &&
+     !hk_drm_g17p_tiling_cdm_covered(4515, 0, 2, cdm_cover, cdm_cover_at) &&
+     !hk_drm_g17p_tiling_cdm_covered(4515, 4515, 2, cdm_cover, cdm_cover_at) &&
+     !hk_drm_g17p_tiling_cdm_covered(4515, 4514, 0, cdm_cover, cdm_cover_at));
+   hk_drm_g17p_cdm_cover_note(5, 4520, &cdm_cover, &cdm_cover_at);
+   T("higher render wait raises cdm_cover and updates cdm_cover_at",
+     cdm_cover == 4520 && cdm_cover_at == 5 &&
+     !hk_drm_g17p_tiling_cdm_covered(4521, 4520, 4, cdm_cover, cdm_cover_at) &&
+     hk_drm_g17p_tiling_cdm_covered(4521, 4520, 5, cdm_cover, cdm_cover_at));
 
    /* Staging for the tiling render prefix alone. */
    const uint64_t v2 = DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
    const uint64_t retired = DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS;
-   T("a narrower tiling render prefix is staged",
-     hk_drm_g17p_stage_render_prefix(v2, true, 41, 40));
+   T("a narrower tiling render prefix is staged when ta does not wait prev",
+     hk_drm_g17p_stage_render_prefix(v2, false, true, 41, 40));
    T("an unsplit or equal tiling render prefix is not staged",
-     !hk_drm_g17p_stage_render_prefix(v2, false, 41, 40) &&
-     !hk_drm_g17p_stage_render_prefix(v2, true, 41, 41));
+     !hk_drm_g17p_stage_render_prefix(v2, false, false, 41, 40) &&
+     !hk_drm_g17p_stage_render_prefix(v2, false, true, 41, 41));
    T("no staged render without the feature",
-     !hk_drm_g17p_stage_render_prefix(0, true, 41, 40));
+     !hk_drm_g17p_stage_render_prefix(0, false, true, 41, 40));
    T("no staged render where only fragment barriers let tiling overlap",
-     !hk_drm_g17p_stage_render_prefix(v2 | retired, true, 41, 40));
+     !hk_drm_g17p_stage_render_prefix(v2 | retired, false, true, 41, 40));
+   T("no staged render when ta_waits_previous holds on HAL200",
+     !hk_drm_g17p_stage_render_prefix(v2, true, true, 41, 40));
 
    /* A chain of passes, each of whose fragment halves needs the previous pass
     * and vertex halves the one before that. Where staging does not help, every
     * other pass takes the flag; all staged, none would. */
    unsigned flagged = 0;
    c = 0;
+   cat = 0;
    for (uint32_t n = 2; n < 10; ++n)
-      flagged += hk_drm_g17p_tiling_ordered(0, n, n, n - 1, false, &c);
+      flagged += hk_drm_g17p_tiling_ordered(n + 1, n, n - 1, false, false,
+                                            &c, &cat);
    T("every other pass of a chain takes fragment barriers", flagged == 4);
    flagged = 0;
    c = 0;
+   cat = 0;
    for (uint32_t n = 2; n < 10; ++n) {
-      uint64_t next = c;
-      flagged += hk_drm_g17p_tiling_ordered(0, n, n, n - 1, false, &next);
-      hk_drm_g17p_tiling_cover_staged(n - 1, &c);
+      uint64_t next = c, next_at = cat;
+      flagged += hk_drm_g17p_tiling_ordered(n + 1, n, n - 1, false, false,
+                                            &next, &next_at);
+      hk_drm_g17p_tiling_cover_staged(n + 1, n - 1, &c, &cat);
    }
    T("no pass of a staged chain takes fragment barriers", flagged == 0);
 }
@@ -2518,22 +2602,27 @@ test_g17p_tiling_order(void)
 static void
 test_g17p_tiling_waited(void)
 {
-   T("nothing has waited yet", !hk_drm_g17p_tiling_waited(40, 0, 0) &&
-                                  !hk_drm_g17p_tiling_waited(0, 0, 0));
+   T("nothing has waited yet", !hk_drm_g17p_tiling_waited(40, 0, 0, false) &&
+                                  !hk_drm_g17p_tiling_waited(0, 0, 0, true));
    /* Render 41 was staged: its tiling named render 38 and waited for 40. */
    T("a render the earlier tiling waited for need not be named",
-     hk_drm_g17p_tiling_waited(41, 40, 41) &&
-        hk_drm_g17p_tiling_waited(43, 39, 41));
+     hk_drm_g17p_tiling_waited(41, 40, 41, false) &&
+        hk_drm_g17p_tiling_waited(43, 39, 41, false));
    T("the render whose tiling waited has not finished itself",
-     !hk_drm_g17p_tiling_waited(41, 41, 41));
-   T("a render that need not tile after it learns nothing from it",
-     !hk_drm_g17p_tiling_waited(40, 39, 41));
+     !hk_drm_g17p_tiling_waited(41, 41, 41, false) &&
+        !hk_drm_g17p_tiling_waited(41, 41, 41, true));
+   T("a render that need not tile after it learns nothing when narrowing",
+     !hk_drm_g17p_tiling_waited(40, 39, 41, false));
+   T("under ta_waits_previous any non-zero whole prefix tiles after waited",
+     hk_drm_g17p_tiling_waited(40, 39, 41, true) &&
+        !hk_drm_g17p_tiling_waited(0, 0, 41, true));
 
    /* Every chain of LEN renders with each choice of what the two halves need,
     * of a narrower compute prefix and of the size, through the choice in
     * hk_queue.c with and without the rule, and through what drm/aurora
     * promises: tiling that names a render starts after the previous render has
-    * finished, and tiling kicks run in the order of the whole prefixes. */
+    * finished (under ta_waits_previous) or after vertex (when narrowing), and
+    * tiling kicks run in the order of the effective whole prefixes. */
    enum { LEN = 5 };
    unsigned radix[LEN], chains = 1;
    for (unsigned n = 0; n < LEN; ++n) {
@@ -2542,71 +2631,180 @@ test_g17p_tiling_waited(void)
       chains *= radix[n];
    }
 
-   unsigned lost = 0, later = 0, earlier = 0, large_changed = 0;
-   for (unsigned id = 0; id < chains; ++id) {
-      /* What had finished when each render's tiling started, and whether the
-       * tiling named a render. */
-      uint64_t done[2][LEN + 1] = {{0}};
-      bool names[2][LEN + 1] = {{false}};
-      for (unsigned rule = 0; rule < 2; ++rule) {
-         uint64_t cover = 0, waited = 0;
-         unsigned rest = id;
-         for (unsigned n = 0; n < LEN; ++n) {
-            const unsigned pick = rest % radix[n];
-            rest /= radix[n];
-            const bool small = pick & 1, cdm = pick & 2;
-            uint64_t whole = 0, vertex = pick >> 2;
-            while (vertex > whole)
-               vertex -= ++whole;
+   /* 1. Verify that disabling render-prefix-only staging under
+    * ta_waits_previous strictly dominates staging: zero lost waits, zero
+    * chains tiling later, and strictly more overlap (including large renders). */
+   {
+      unsigned lost = 0, later = 0, earlier = 0;
+      for (unsigned id = 0; id < chains; ++id) {
+         uint64_t done[2][LEN + 1] = {{0}};
+         for (unsigned fix = 0; fix < 2; ++fix) {
+            uint64_t cover = 0, cover_at = 0;
+            unsigned rest = id;
+            for (unsigned n = 0; n < LEN; ++n) {
+               const uint64_t cur_ord = n + 1;
+               const unsigned pick = rest % radix[n];
+               rest /= radix[n];
+               const bool small = pick & 1, cdm = pick & 2;
+               uint64_t whole = 0, vertex = pick >> 2;
+               while (vertex > whole)
+                  vertex -= ++whole;
 
-            uint64_t named = vertex;
-            if (rule && small &&
-                hk_drm_g17p_tiling_waited(whole, vertex, waited)) {
-               named = 0;
-               hk_drm_g17p_tiling_cover_staged(vertex, &cover);
-            } else if (cdm) {
-               uint16_t barrier = DRM_ASAHI_BARRIER_NONE;
-               if (small) {
-                  hk_drm_g17p_tiling_drop_covered(0, n, whole, vertex, &barrier,
-                                                  &named, &cover);
+               uint64_t named = vertex;
+               if (cdm) {
+                  uint16_t barrier = DRM_ASAHI_BARRIER_NONE;
+                  if (small) {
+                     hk_drm_g17p_tiling_drop_covered(cur_ord, whole, vertex,
+                                                     true, &barrier, &named,
+                                                     &cover, &cover_at);
+                  } else {
+                     hk_drm_g17p_tiling_cover_staged(cur_ord, vertex, &cover,
+                                                     &cover_at);
+                  }
                } else {
-                  hk_drm_g17p_tiling_cover_staged(vertex, &cover);
+                  uint64_t next = cover, next_at = cover_at;
+                  if (hk_drm_g17p_tiling_ordered(cur_ord, whole, vertex, true,
+                                                 vertex == 0 && whole != 0,
+                                                 &next, &next_at)) {
+                     named = 0;
+                     cover = next;
+                     cover_at = next_at;
+                  } else if (hk_drm_g17p_stage_render_prefix(
+                                DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2,
+                                fix != 0, true, whole, vertex)) {
+                     hk_drm_g17p_tiling_cover_staged(cur_ord, vertex, &cover,
+                                                     &cover_at);
+                  } else {
+                     cover = next;
+                     cover_at = next_at;
+                  }
                }
-            } else {
-               uint64_t next = cover;
-               if (hk_drm_g17p_tiling_ordered(0, n, whole, vertex,
-                                              vertex == 0 && whole != 0,
-                                              &next)) {
-                  named = 0;
-               } else if (hk_drm_g17p_stage_render_prefix(
-                             DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2, true,
-                             whole, vertex)) {
-                  hk_drm_g17p_tiling_cover_staged(vertex, &cover);
-               } else {
-                  cover = next;
+               uint64_t ready = named ? n : 0;
+               const uint64_t eff_whole = whole != 0 ? n : 0;
+               for (unsigned p = 1; p <= eff_whole; ++p)
+                  ready = MAX2(ready, done[fix][p]);
+               done[fix][cur_ord] = ready;
+               lost += ready < vertex;
+               if (fix) {
+                  later += ready > done[0][cur_ord];
+                  earlier += ready < done[0][cur_ord];
                }
-            }
-            if (named)
-               waited = n + 1;
-
-            uint64_t ready = named ? n : 0;
-            for (unsigned p = 1; p <= whole; ++p)
-               ready = MAX2(ready, done[rule][p]);
-            done[rule][n + 1] = ready;
-            names[rule][n + 1] = named != 0;
-            lost += ready < vertex;
-            if (rule) {
-               later += ready > done[0][n + 1];
-               earlier += ready < done[0][n + 1];
-               large_changed += !small && names[0][n + 1] != names[1][n + 1];
             }
          }
       }
+      T("disabling ta_waits_previous render staging loses no vertex wait",
+        lost == 0);
+      T("disabling ta_waits_previous render staging never tiles later",
+        later == 0);
+      T("disabling ta_waits_previous render staging lets chains tile earlier",
+        earlier > 0);
    }
-   T("no chain tiles before a render its vertex half needs", lost == 0);
-   T("no chain tiles later than without the rule", later == 0);
-   T("some chains tile earlier with it", earlier > 0);
-   T("a render that may overflow names what it named", large_changed == 0);
+
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      /* mode 0: !load_hazard_frag, ta_waits_previous = true (legacy HAL200)
+       * mode 1: load_hazard_frag = true, ta_waits_previous = true (ordered PR)
+       * mode 2: load_hazard_frag = true, ta_waits_previous = false (narrow) */
+      const bool load_hazard_frag = mode > 0;
+      const bool ta_waits_prev = mode < 2;
+      unsigned lost = 0, earlier = 0, large_dropped = 0, large_earlier = 0;
+      uint64_t total_ready[2] = {0, 0};
+      for (unsigned id = 0; id < chains; ++id) {
+         /* What had finished when each render's tiling started, and whether
+          * the tiling named a render. */
+         uint64_t done[2][LEN + 1] = {{0}};
+         bool names[2][LEN + 1] = {{false}};
+         for (unsigned rule = 0; rule < 2; ++rule) {
+            uint64_t cover = 0, cover_at = 0, waited = 0;
+            unsigned rest = id;
+            for (unsigned n = 0; n < LEN; ++n) {
+               const uint64_t cur_ord = n + 1;
+               const unsigned pick = rest % radix[n];
+               rest /= radix[n];
+               const bool small = pick & 1, cdm = pick & 2;
+               const bool partial_ordered = load_hazard_frag || small;
+               uint64_t whole = 0, vertex = pick >> 2;
+               while (vertex > whole)
+                  vertex -= ++whole;
+
+               uint64_t named = vertex;
+               if (rule && ta_waits_prev && partial_ordered &&
+                   hk_drm_g17p_tiling_waited(whole, vertex, waited,
+                                             ta_waits_prev)) {
+                  named = 0;
+                  hk_drm_g17p_tiling_cover_staged(waited, vertex, &cover,
+                                                  &cover_at);
+               } else if (cdm) {
+                  uint16_t barrier = DRM_ASAHI_BARRIER_NONE;
+                  if (partial_ordered) {
+                     hk_drm_g17p_tiling_drop_covered(cur_ord, whole, vertex,
+                                                     ta_waits_prev, &barrier,
+                                                     &named, &cover,
+                                                     &cover_at);
+                  } else {
+                     hk_drm_g17p_tiling_cover_staged(cur_ord, vertex, &cover,
+                                                     &cover_at);
+                  }
+               } else {
+                  uint64_t next = cover, next_at = cover_at;
+                  if (hk_drm_g17p_tiling_ordered(cur_ord, whole, vertex,
+                                                 ta_waits_prev,
+                                                 vertex == 0 && whole != 0,
+                                                 &next, &next_at)) {
+                     named = 0;
+                     cover = next;
+                     cover_at = next_at;
+                  } else if (hk_drm_g17p_stage_render_prefix(
+                                DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2,
+                                ta_waits_prev, true, whole, vertex)) {
+                     hk_drm_g17p_tiling_cover_staged(cur_ord, vertex, &cover,
+                                                     &cover_at);
+                  } else {
+                     cover = next;
+                     cover_at = next_at;
+                  }
+               }
+               if (ta_waits_prev && named)
+                  waited = cur_ord;
+
+               /* Effective kernel waits: under ta_waits_previous, any non-zero
+                * whole prefix maps to frag_prior_render=1 (all n earlier
+                * renders) and naming any render waits for n; under narrowing,
+                * whole stops at whole and naming a render waits for named. */
+               uint64_t ready = named ? (ta_waits_prev ? n : named) : 0;
+               const uint64_t eff_whole =
+                  (ta_waits_prev && whole != 0) ? n : whole;
+               for (unsigned p = 1; p <= eff_whole; ++p)
+                  ready = MAX2(ready, done[rule][p]);
+               done[rule][cur_ord] = ready;
+               names[rule][cur_ord] = named != 0;
+               total_ready[rule] += ready;
+               lost += ready < vertex;
+               if (rule) {
+                  earlier += ready < done[0][cur_ord];
+                  large_dropped += !small && names[0][cur_ord] &&
+                                   !names[1][cur_ord];
+                  large_earlier += !small && ready < done[0][cur_ord];
+               }
+            }
+         }
+      }
+      if (mode == 0) {
+         T("legacy HAL200: no chain tiles before a render its vertex half needs",
+           lost == 0);
+         T("legacy HAL200: tiling_waited reduces total waits across all chains",
+           earlier > 0 && total_ready[1] < total_ready[0]);
+         T("legacy HAL200: a render that may overflow never drops a wait",
+           large_dropped == 0);
+      } else if (mode == 1) {
+         T("ordered PR HAL200: no chain tiles before vertex dependency",
+           lost == 0);
+         T("ordered PR HAL200: large renders tile earlier and total waits drop",
+           earlier > 0 && large_earlier > 0 &&
+              total_ready[1] < total_ready[0]);
+      } else {
+         T("narrow HAL200: cover_at keeps every chain sound", lost == 0);
+      }
+   }
 }
 
 /* Sibling kernel queues: once siblings have run compute work, the primary
@@ -4961,11 +5159,11 @@ test_all_graphics_chains(void)
                r->prior[HK_SYNC_VDM], r->barrier_ta[HK_SYNC_VDM],
                r->prior_ta[HK_SYNC_VDM]);
             const bool staged_ta = hk_drm_g17p_stage_render_prefix(
-               DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2, r->ta_split, whole,
-               vertex);
-            uint64_t cover = 0;
-            const bool tiling_ordered =
-               hk_drm_g17p_tiling_ordered(0, 1, whole, vertex, false, &cover);
+               DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2, false, r->ta_split,
+               whole, vertex);
+            uint64_t cover = 0, cover_at = 0;
+            const bool tiling_ordered = hk_drm_g17p_tiling_ordered(
+               2, whole, vertex, false, false, &cover, &cover_at);
             snprintf(name, sizeof(name), "%s: %s (%s resolved tiling prefix)",
                      chip_name, vtx_vb_cases[i].name,
                      split_mode == 0 ? "exact" : "stage_overlap");
@@ -5008,9 +5206,10 @@ test_all_graphics_chains(void)
             const uint64_t vertex = hk_drm_render_prefix(
                base, r->barrier_ta[HK_SYNC_VDM], r->prior_ta[HK_SYNC_VDM]);
             const bool expect_vtx = !img_class || mem_write;
-            uint64_t cover = 0;
+            uint64_t cover = 0, cover_at = 0;
             const bool tiling_ordered = hk_drm_g17p_tiling_ordered(
-               base, vdm_before, whole, vertex, false, &cover);
+               base + vdm_before + 1, whole, vertex, false, false, &cover,
+               &cover_at);
             snprintf(name, sizeof(name),
                      "%s: 2-CB %s ALL_GRAPHICS/COMPUTE -> VERTEX_INPUT/VB (%s)",
                      chip_name, mem_write ? "mem-write" : "att-only",
@@ -18063,6 +18262,166 @@ test_vtx_img_mem_barrier_narrowing(void)
    }
 }
 
+static void
+test_xfb_stage_barrier_narrowing(void)
+{
+   /* Exact Tomb Raider DXVK/vkd3d barrier shape: dstStageMask includes
+    * TRANSFORM_FEEDBACK_BIT_EXT (0x1000000) alongside standard shader/att/xfer
+    * stages, while dstAccessMask carries no XFB access bits. */
+   const VkPipelineStageFlags2 tr_dst_stages =
+      VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+      VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+      VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT;
+   const VkAccessFlags2 tr_dst_accesses[] = {
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+         VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+         VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+   };
+
+   for (unsigned a = 0; a < ARRAY_SIZE(tr_dst_accesses); ++a) {
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = tr_dst_stages,
+         .dstAccessMask = tr_dst_accesses[a],
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      uint16_t dk_src = 0, dk_dst = 0;
+      hk_sync_dependency_kinds(&dep, true, &dk_src, &dk_dst);
+      T("TRANSFORM_FEEDBACK_BIT_EXT without XFB access drops HK_SYNC_GFX",
+        !(dk_dst & HK_SYNC_GFX) && (dk_dst & HK_SYNC_GFX_FRAG) != 0);
+
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_note_memory_write(cmd, r1);
+      struct hk_cs *c1 = add(cmd, true);
+      hk_sync_pipeline_barrier_info(cmd, &dep, true);
+      struct hk_cs *r2 = add(cmd, false);
+
+      T("TRANSFORM_FEEDBACK_BIT_EXT without XFB access skips mem/CDM in TA",
+        r2->sync.dep_ta[HK_SYNC_VDM].cut == NULL &&
+        r2->sync.dep_ta[HK_SYNC_CDM].cut == NULL &&
+        r2->sync.dep[HK_SYNC_VDM].cut == r1 &&
+        r2->sync.dep[HK_SYNC_CDM].cut == c1 &&
+        submit(q, cmd) && r2->sync.resolved.ta_split &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        r2->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+        r2->sync.resolved.barrier[HK_SYNC_CDM] == 1);
+
+      /* Safety: an XFB draw (which invokes hk_sync_vertex_exec) after the
+       * narrowed barrier still waits on both r1 and c1 in TA. */
+      struct hk_queue *qx = new_queue(true);
+      struct hk_cmd_buffer *cmdx = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *rx1 = add(cmdx, false);
+      hk_sync_note_memory_write(cmdx, rx1);
+      struct hk_cs *cx1 = add(cmdx, true);
+      hk_sync_pipeline_barrier_info(cmdx, &dep, true);
+      struct hk_cs *rx2 = add(cmdx, false);
+      hk_sync_vertex_exec(cmdx, rx2);
+      T("XFB draw after narrowed TRANSFORM_FEEDBACK_BIT_EXT still waits in TA",
+        rx2->sync.dep_ta[HK_SYNC_VDM].cut == rx1 &&
+        rx2->sync.dep_ta[HK_SYNC_CDM].cut == cx1 &&
+        submit(qx, cmdx) && !rx2->sync.resolved.ta_split &&
+        rx2->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+        rx2->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
+   }
+
+   /* Negative: XFB access bits or execution-only (dstAccessMask == 0) MUST
+    * fail closed to HK_SYNC_GFX so TA waits on prior memory/compute work. */
+   const VkAccessFlags2 xfb_fail_closed[] = {
+      0,
+      VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT,
+      VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT,
+      VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT,
+   };
+   for (unsigned a = 0; a < ARRAY_SIZE(xfb_fail_closed); ++a) {
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = tr_dst_stages,
+         .dstAccessMask = xfb_fail_closed[a],
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      uint16_t dk_src = 0, dk_dst = 0;
+      hk_sync_dependency_kinds(&dep, true, &dk_src, &dk_dst);
+      T("XFB access bits and execution-only barriers keep HK_SYNC_GFX kind",
+        (dk_dst & HK_SYNC_GFX) != 0);
+
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_note_memory_write(cmd, r1);
+      struct hk_cs *c1 = add(cmd, true);
+      hk_sync_pipeline_barrier_info(cmd, &dep, true);
+      struct hk_cs *r2 = add(cmd, false);
+
+      T("XFB access bits and execution-only barriers keep TA waits",
+        r2->sync.dep_ta[HK_SYNC_VDM].cut == r1 &&
+        r2->sync.dep_ta[HK_SYNC_CDM].cut == c1 &&
+        submit(q, cmd) && !r2->sync.resolved.ta_split &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1);
+   }
+
+   /* Positive safety: hk_sync_vertex_exec upgrades a robust_index_pre_gfx
+    * stream so pre_gfx inherits GFX_FRAG/GFX_IMG waits as well. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cmd = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *r1 = add(cmd, false);
+      hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG | HK_SYNC_GFX_IMG);
+      hk_sync_begin_rendering(cmd, false);
+      cmd->state.gfx.render.color_att_count = 1;
+      struct hk_cs *render = add_slot(cmd, &cmd->current_cs.gfx, false);
+      cmd->state.robust_index_recording = true;
+      struct hk_cs *pre = add_slot(cmd, &cmd->current_cs.pre_gfx, true);
+      cmd->state.robust_index_recording = false;
+      T("robust_index_pre_gfx starts without frag wait",
+        pre->sync.robust_index_pre_gfx &&
+        pre->sync.dep[HK_SYNC_VDM].cut == NULL);
+      hk_sync_vertex_exec(cmd, render);
+      hk_sync_end_rendering(cmd, false);
+      T("hk_sync_vertex_exec clears robust_index_pre_gfx and restores wait",
+        !pre->sync.robust_index_pre_gfx &&
+        pre->sync.dep[HK_SYNC_VDM].cut == r1 &&
+        submit(q, cmd) && pre->sync.resolved.barrier[HK_SYNC_VDM] == 1);
+   }
+}
+
 int
 main(void)
 {
@@ -19130,7 +19489,10 @@ main(void)
         hk_sync_host_flush_prefix(&uq->sync, HK_SYNC_GFX, prior_base, sq_count,
                                   fb, fp));
       uq->sync.ta_cover = 999;
+      uq->sync.ta_cover_at = 999;
       uq->sync.ta_waited = 999;
+      uq->sync.ta_cdm_cover = 888;
+      uq->sync.ta_cdm_cover_at = 777;
 
       T("undo detached after resolve", uq->sync.undo == NULL);
       T("undo small stays inline",
@@ -19949,6 +20311,7 @@ main(void)
    test_g18g_native_barrier_narrowing();
    test_split_plane_tile_hazard();
    test_vtx_img_mem_barrier_narrowing();
+   test_xfb_stage_barrier_narrowing();
    test_split_render_chain();
    test_split_compute_image_chain();
    test_split_chain_writer();

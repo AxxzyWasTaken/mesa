@@ -11115,7 +11115,7 @@ hk_note_pre_raster_images_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool upgrade_pre_exec =
       pre_before &&
       (pre->sync.pre_gfx_no_img_sync || pre->sync.depth_only_pre_gfx ||
-       pre->sync.indirect_vdm_pre_gfx);
+       pre->sync.robust_index_pre_gfx || pre->sync.indirect_vdm_pre_gfx);
    if (cs->sync.vtx_exec && cs->sync.vtx_images_epoch == cmd->sync.epoch &&
        !upgrade_pre_exec)
       return;

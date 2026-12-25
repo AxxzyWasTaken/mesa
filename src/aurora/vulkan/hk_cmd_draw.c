@@ -41221,11 +41221,11 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
       if (!offsets.gpu)
          return;
       gfx->xfb_offsets = offsets.gpu;
+      gfx->xfb_enabled = true;
    } else if (!gfx->xfb_offsets) {
       gfx->xfb_enabled = false;
       return;
    }
-   gfx->xfb_enabled = begin;
 
    struct libagx_xfb_counter_copy params = {};
    unsigned copies = 0;
@@ -41258,11 +41258,15 @@ hk_begin_end_xfb(VkCommandBuffer commandBuffer, uint32_t firstCounterBuffer,
 
    if (copies > 0) {
       perf_debug(cmd, "XFB counter copy");
+      if (cmd->current_cs.pre_gfx)
+         hk_sync_pre_gfx_wait_all(cmd, cmd->current_cs.pre_gfx);
 
       libagx_copy_xfb_counters(cmd, agx_1d(copies),
                                AGX_BARRIER_ALL | AGX_PREGFX,
                                hk_pool_upload(cmd, &params, sizeof(params), 8));
    }
+   if (!begin)
+      gfx->xfb_enabled = false;
 }
 
 static void

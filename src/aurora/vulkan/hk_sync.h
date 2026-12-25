@@ -1421,12 +1421,18 @@ struct hk_sync_queue {
    uint64_t last_absolute[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    uint64_t tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ];
    uint64_t last_heap_slot[HK_HEAP_SLOTS][HK_SYNC_NUM_SQ];
-   /* G17P: the largest whole render prefix of a render submitted without
-    * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS (hk_drm_g17p_tiling_ordered()). */
+   /* G17P: the largest render ordinal known to have finished before the tiling
+    * kick of render `ta_cover_at` starts (hk_drm_g17p_tiling_ordered()). */
    uint64_t ta_cover;
+   uint64_t ta_cover_at;
    /* G17P, with ta_waits_previous: the ordinal of the latest render whose
     * tiling named a render (hk_drm_g17p_tiling_waited()). */
    uint64_t ta_waited;
+   /* G17P: largest render ordinal waited on by a primary-queue compute command
+    * and the earliest queue-local compute ordinal that waited on it
+    * (hk_drm_g17p_tiling_cdm_covered()). */
+   uint64_t ta_cdm_cover;
+   uint64_t ta_cdm_cover_at;
    uint64_t recent_max, evicted;
    /* The latest points of dropped render-subqueue footprints, of dropped
     * partial-tile ones among them, and of dropped compute-subqueue ones

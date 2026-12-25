@@ -1068,9 +1068,14 @@ brl_sync_mem_barrier_dst_kinds(VkPipelineStageFlags2 dst_stages,
       VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT |
       VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT |
       VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+   /* Transform feedback commands (Begin/EndTransformFeedback and XFB draws)
+    * always join HK_SYNC_GFX_FRAG on both their pre-graphics and render
+    * streams, while explicit transform-feedback accesses still fail closed to
+    * HK_SYNC_GFX below via non_pre_raster_access. */
    const VkPipelineStageFlags2 allowed_dst_stages =
       vtx_input_stages |
       pre_raster_shader_stages |
+      VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT |
       VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
       HK_SYNC_FRAG_STAGES |
       HK_SYNC_COMPUTE_STAGES |
@@ -4829,7 +4834,7 @@ hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    const bool upgrade_pre =
       pre && hk_sync_before(pre, cs) &&
       (pre->sync.pre_gfx_no_img_sync || pre->sync.depth_only_pre_gfx ||
-       pre->sync.indirect_vdm_pre_gfx);
+       pre->sync.robust_index_pre_gfx || pre->sync.indirect_vdm_pre_gfx);
    if (cs->sync.vtx_exec && cs->sync.vtx_images_epoch == cmd->sync.epoch &&
        !upgrade_pre)
       return;
@@ -4864,6 +4869,7 @@ hk_sync_vertex_exec(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       clamp_dep_before(cmd, pre, pdep, true);
       pre->sync.pre_gfx_no_img_sync = false;
       pre->sync.depth_only_pre_gfx = false;
+      pre->sync.robust_index_pre_gfx = false;
       pre->sync.indirect_vdm_pre_gfx = false;
       hk_sync_stream_wait(pre, pdep);
    }

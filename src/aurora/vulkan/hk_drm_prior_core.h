@@ -186,48 +186,71 @@ hk_drm_render_prefix(uint64_t base, uint16_t barrier, uint64_t prior)
                                             : MAX2(prior, base + barrier);
 }
 
+/* Raise (*cover, *cover_at) only when `new_cover` strictly increases `*cover`,
+ * keeping the earliest render ordinal (`cover_at`) whose tiling kick is known
+ * to start after `*cover` has finished. */
+static inline void
+hk_drm_g17p_tiling_cover_raise(uint64_t new_cover, uint64_t cur_ord,
+                               uint64_t *cover, uint64_t *cover_at)
+{
+   if (new_cover > *cover) {
+      *cover = new_cover;
+      *cover_at = cur_ord;
+   }
+}
+
 /* G17P has no render prefix of its own for a render's tiling (vertex) half:
  * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS moves the whole render prefix to the
  * fragment half. The kernel starts a render's tiling kick only after the
  * tiling kicks of the renders in its whole prefix (in order on its own
  * physical queue, through tiling dependencies on the others once that flag
  * is set), and a render without the flag starts tiling only once its whole
- * prefix has finished. So when a render's whole prefix holds the latest
- * earlier render (the render ordinal base + vdm_before), every render up to
- * cover -- the largest whole prefix of an earlier render submitted without
- * the flag -- has finished before its tiling starts, and a vertex half that
- * needs no later render may leave the whole prefix to the fragment half.
- * hk_drm_g17p_tiling_covered() is that condition. */
+ * prefix has finished.
+ *
+ * `cover` is the largest render ordinal known to have finished before the
+ * tiling kick of render `cover_at` starts. Any later render whose effective
+ * whole prefix includes `cover_at` (either `whole >= cover_at`, or any
+ * `whole != 0` when `ta_waits_previous` maps every non-zero whole prefix to
+ * the latest earlier render on the single render pair) tiles after `cover_at`,
+ * so every render through `cover` has finished before its tiling starts, and a
+ * vertex half that needs no later render may leave the whole prefix to the
+ * fragment half. hk_drm_g17p_tiling_covered() is that condition. */
 static inline bool
-hk_drm_g17p_tiling_covered(uint64_t base, uint32_t vdm_before, uint64_t whole,
-                           uint64_t vertex, uint64_t cover)
+hk_drm_g17p_tiling_covered(uint64_t whole, uint64_t vertex, uint64_t cover,
+                           uint64_t cover_at, bool ta_waits_previous)
 {
-   return whole != 0 && whole == base + vdm_before && vertex <= cover;
+   if (whole == 0 || vertex > cover)
+      return false;
+   if (vertex == 0)
+      return true;
+   return cover_at != 0 && (ta_waits_previous || whole >= cover_at);
 }
 
 /* Returns whether the render takes DRM_ASAHI_RENDER_FRAGMENT_BARRIERS
  * (flagged: it already does); a render without it raises *cover to its whole
- * prefix. */
+ * prefix at ordinal `cur_ord`. */
 static inline bool
-hk_drm_g17p_tiling_ordered(uint64_t base, uint32_t vdm_before, uint64_t whole,
-                           uint64_t vertex, bool flagged, uint64_t *cover)
+hk_drm_g17p_tiling_ordered(uint64_t cur_ord, uint64_t whole, uint64_t vertex,
+                           bool ta_waits_previous, bool flagged,
+                           uint64_t *cover, uint64_t *cover_at)
 {
-   if (flagged ||
-       hk_drm_g17p_tiling_covered(base, vdm_before, whole, vertex, *cover))
+   if (flagged || hk_drm_g17p_tiling_covered(whole, vertex, *cover, *cover_at,
+                                             ta_waits_previous))
       return true;
-   *cover = MAX2(*cover, whole);
+   hk_drm_g17p_tiling_cover_raise(whole, cur_ord, cover, cover_at);
    return false;
 }
 
 /* A staged render (DRM_ASAHI_RENDER_STAGE_PREFIXES) orders its tiling kick
  * after every render through `vertex` (its tiling render prefix). Any later
- * render whose whole prefix covers this render runs its tiling kick after this
+ * render whose whole prefix covers `cur_ord` runs its tiling kick after this
  * render's tiling kick, so every render up to `vertex` has finished before
  * that later tiling kick starts. */
 static inline void
-hk_drm_g17p_tiling_cover_staged(uint64_t vertex, uint64_t *cover)
+hk_drm_g17p_tiling_cover_staged(uint64_t cur_ord, uint64_t vertex,
+                                uint64_t *cover, uint64_t *cover_at)
 {
-   *cover = MAX2(*cover, vertex);
+   hk_drm_g17p_tiling_cover_raise(vertex, cur_ord, cover, cover_at);
 }
 
 /* A render that is staged for its narrower tiling compute prefix cannot take
@@ -240,21 +263,22 @@ hk_drm_g17p_tiling_cover_staged(uint64_t vertex, uint64_t *cover)
  *
  * Drops a covered tiling render prefix (*barrier and *prior, in the terms of
  * struct drm_asahi_render_stage_prefixes) and returns whether it did; one that
- * stays raises *cover. */
+ * stays raises *cover at `cur_ord`. */
 static inline bool
-hk_drm_g17p_tiling_drop_covered(uint64_t base, uint32_t vdm_before,
-                                uint64_t whole, uint64_t vertex,
+hk_drm_g17p_tiling_drop_covered(uint64_t cur_ord, uint64_t whole,
+                                uint64_t vertex, bool ta_waits_previous,
                                 uint16_t *barrier, uint64_t *prior,
-                                uint64_t *cover)
+                                uint64_t *cover, uint64_t *cover_at)
 {
-   if (vertex != 0 &&
-       hk_drm_g17p_tiling_covered(base, vdm_before, whole, vertex, *cover)) {
+   if (vertex != 0 && hk_drm_g17p_tiling_covered(whole, vertex, *cover,
+                                                 *cover_at,
+                                                 ta_waits_previous)) {
       *barrier = DRM_ASAHI_BARRIER_NONE;
       *prior = 0;
       return true;
    }
 
-   hk_drm_g17p_tiling_cover_staged(vertex, cover);
+   hk_drm_g17p_tiling_cover_staged(cur_ord, vertex, cover, cover_at);
    return false;
 }
 
@@ -262,33 +286,65 @@ hk_drm_g17p_tiling_drop_covered(uint64_t base, uint32_t vdm_before,
  * (hk_sync_queue::ta_waits_previous), it waits for more than *cover records,
  * which stops at what the render named. `waited` is the ordinal of the latest
  * render whose tiling waited like that (0: none): every render before it had
- * finished when its tiling kick started. A render whose whole prefix holds
- * that render tiles after it, so its tiling need not name any of them again.
+ * finished when its tiling kick started. A render whose effective whole prefix
+ * holds `waited` (any non-zero whole prefix under `ta_waits_previous`, or
+ * `whole >= waited` otherwise) tiles after it, so its tiling need not name any
+ * render before `waited` again.
  *
- * Unlike a prefix under the cover, this one may only be left out of a render
- * that cannot overflow the tiler heap. A partial render does not wait for the
- * render its fragment half names, and named tiling is what holds it back. */
+ * Without DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS, this may only be left out
+ * of a render that cannot overflow the tiler heap, because a partial render
+ * runs without waiting for `frag_prior_render`. */
 static inline bool
-hk_drm_g17p_tiling_waited(uint64_t whole, uint64_t vertex, uint64_t waited)
+hk_drm_g17p_tiling_waited(uint64_t whole, uint64_t vertex, uint64_t waited,
+                          bool ta_waits_previous)
 {
-   return vertex < waited && whole >= waited;
+   return whole != 0 && vertex < waited &&
+          (ta_waits_previous || whole >= waited);
+}
+
+/* A compute command emitted on the primary kernel queue at queue ordinal
+ * `cdm_ord` whose render prefix names `cdm_vdm` starts only once every render
+ * through `cdm_vdm` has finished. Recording the earliest `cdm_ord` that raises
+ * `*cdm_cover` lets any later render whose tiling compute prefix covers
+ * `*cdm_cover_at` (across all compute channels on that queue) know that every
+ * render through `*cdm_cover` has already finished before its tiling starts. */
+static inline void
+hk_drm_g17p_cdm_cover_note(uint64_t cdm_ord, uint64_t cdm_vdm,
+                           uint64_t *cdm_cover, uint64_t *cdm_cover_at)
+{
+   if (cdm_vdm > *cdm_cover) {
+      *cdm_cover = cdm_vdm;
+      *cdm_cover_at = cdm_ord;
+   }
+}
+
+/* Whether a render whose tiling compute prefix is `ta_cdm` already waits
+ * transitively (via a primary-queue compute command at `cdm_cover_at`) for
+ * every render through `vertex`. */
+static inline bool
+hk_drm_g17p_tiling_cdm_covered(uint64_t whole, uint64_t vertex, uint64_t ta_cdm,
+                               uint64_t cdm_cover, uint64_t cdm_cover_at)
+{
+   return whole != 0 && vertex != 0 && cdm_cover_at != 0 &&
+          vertex <= cdm_cover && ta_cdm >= cdm_cover_at;
 }
 
 /* Whether a render goes as a staged render for its tiling render prefix alone
  * (vertex, narrower than whole), with the compute prefix the same for both
- * halves. DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS says that only the vertex
- * stage of a render under DRM_ASAHI_RENDER_FRAGMENT_BARRIERS may overlap an
- * earlier render. There a staged render that names any render tiles no earlier
- * than one that names its whole prefix, but raises the cover through vertex
- * only. Sent with its whole prefix, it raises the cover through that, and a
- * following render that needs no later one can take the flag. */
+ * halves. Both DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS and
+ * hk_sync_queue::ta_waits_previous mean that tiling naming any render still
+ * waits for the previous render on the queue. There a staged render that names
+ * a render tiles no earlier than one sent unstaged with its whole prefix, loses
+ * direct publication, and only raises the cover through `vertex`. Sent unstaged
+ * with its whole prefix, it raises the cover through `whole` so following
+ * renders can take DRM_ASAHI_RENDER_FRAGMENT_BARRIERS. */
 static inline bool
-hk_drm_g17p_stage_render_prefix(uint64_t features, bool ta_split,
-                                uint64_t whole, uint64_t vertex)
+hk_drm_g17p_stage_render_prefix(uint64_t features, bool ta_waits_previous,
+                                bool ta_split, uint64_t whole, uint64_t vertex)
 {
    return (features & DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
-          !(features & DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS) && ta_split &&
-          vertex < whole;
+          !(features & DRM_ASAHI_FEATURE_RETIRED_RENDER_STAMPS) &&
+          !ta_waits_previous && ta_split && vertex < whole;
 }
 
 /* A stream's prior in the ordinals of the kernel queue it is sent to: a

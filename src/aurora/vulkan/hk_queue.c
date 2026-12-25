@@ -6662,7 +6662,8 @@ hk_queue_emit_deferred_heap_reset(
    struct hk_cmd_pending *pending,
    struct hk_queue_deferred_reset deferred[HK_HEAP_SLOTS],
    uint8_t defer_order[HK_HEAP_SLOTS], unsigned *defer_count, unsigned hs,
-   bool sib_rewrite, const uint64_t prior_base[HK_SYNC_NUM_SQ],
+   bool sib_rewrite, bool note_cdm_cover,
+   const uint64_t prior_base[HK_SYNC_NUM_SQ],
    const uint64_t kq_base[HK_SYNC_NUM_SQ], bool *sib_earlier,
    uint32_t nr_vdm, uint32_t *nr_cdm, uint32_t *flushed_cdm)
 {
@@ -6741,6 +6742,14 @@ hk_queue_emit_deferred_heap_reset(
       header.size = sizeof(cmd);
       cmd.prior_vdm = command_prior[HK_SYNC_VDM];
       cmd.prior_cdm = command_prior[HK_SYNC_CDM];
+   }
+   if (note_cdm_cover) {
+      const uint64_t cdm_vdm = hk_drm_render_prefix(
+         prior_base[HK_SYNC_VDM], dsync->barrier[HK_SYNC_VDM],
+         dsync->prior[HK_SYNC_VDM]);
+      hk_drm_g17p_cdm_cover_note(prior_base[HK_SYNC_CDM] + *nr_cdm + 1,
+                                 cdm_vdm, &queue->sync.ta_cdm_cover,
+                                 &queue->sync.ta_cdm_cover_at);
    }
    struct drm_asahi_cmd_compute_g18 g18;
    struct drm_asahi_cmd_header g18_header = header;
@@ -9250,6 +9259,15 @@ check_ts_aliases:
    bool submit_unpub_bda_cdm = false;
    uint64_t submit_flushed_cdm_ord = 0;
    const bool sib_rewrite = sib_remap || sib_target != 0;
+   const bool g17p_note_cdm_cover =
+      sib_target == 0 && agx_chip_native_agx3(dev->dev.chip) &&
+      !queue->sync.serialize && queue->sync.exact_prior;
+   if (flush_sstt && g17p_note_cdm_cover) {
+      hk_drm_g17p_cdm_cover_note(prior_base[HK_SYNC_CDM] + 1,
+                                 prior_base[HK_SYNC_VDM],
+                                 &queue->sync.ta_cdm_cover,
+                                 &queue->sync.ta_cdm_cover_at);
+   }
    uint64_t kq_base[HK_SYNC_NUM_SQ] = {prior_base[0], prior_base[1]};
    if (sib_rewrite) {
       kq_base[HK_SYNC_VDM] = queue->sib.submitted[sib_target][HK_SYNC_VDM];
@@ -9302,6 +9320,12 @@ check_ts_aliases:
       hk_query_stamps_note_req(dev, queue, queue->drm.timeline_value,
                                uts_cs->timestamp.start.handle,
                                uts_cs->timestamp.start.offset_B);
+      if (g17p_note_cdm_cover) {
+         hk_drm_g17p_cdm_cover_note(prior_base[HK_SYNC_CDM] + nr_cdm + 1,
+                                    prior_base[HK_SYNC_VDM],
+                                    &queue->sync.ta_cdm_cover,
+                                    &queue->sync.ta_cdm_cover_at);
+      }
       util_dynarray_append(payload, header);
       util_dynarray_append_array(payload, uint8_t, &cmd, header.size);
       nr_cdm++;
@@ -9332,8 +9356,8 @@ check_ts_aliases:
          while (defer_count) {
             VkResult res = hk_queue_emit_deferred_heap_reset(
                dev, queue, payload, anatomy, pending, deferred, defer_order,
-               &defer_count, defer_order[0], sib_rewrite, prior_base, kq_base,
-               &sib_earlier, nr_vdm, &nr_cdm,
+               &defer_count, defer_order[0], sib_rewrite, g17p_note_cdm_cover,
+               prior_base, kq_base, &sib_earlier, nr_vdm, &nr_cdm,
                host_writes ? &flushed_cdm : NULL);
             if (res != VK_SUCCESS) {
                if (host_job)
@@ -9378,9 +9402,9 @@ check_ts_aliases:
                if (deferred[hs].cs) {
                   VkResult res = hk_queue_emit_deferred_heap_reset(
                      dev, queue, payload, anatomy, pending, deferred,
-                     defer_order, &defer_count, hs, sib_rewrite, prior_base,
-                     kq_base, &sib_earlier, nr_vdm, &nr_cdm,
-                     host_writes ? &flushed_cdm : NULL);
+                     defer_order, &defer_count, hs, sib_rewrite,
+                     g17p_note_cdm_cover, prior_base, kq_base, &sib_earlier,
+                     nr_vdm, &nr_cdm, host_writes ? &flushed_cdm : NULL);
                   if (res != VK_SUCCESS) {
                      if (host_job)
                         hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -9398,9 +9422,9 @@ check_ts_aliases:
                    cs->sync.dep_ta[HK_SYNC_CDM].cut == deferred[hs].cs) {
                   VkResult res = hk_queue_emit_deferred_heap_reset(
                      dev, queue, payload, anatomy, pending, deferred,
-                     defer_order, &defer_count, hs, sib_rewrite, prior_base,
-                     kq_base, &sib_earlier, nr_vdm, &nr_cdm,
-                     host_writes ? &flushed_cdm : NULL);
+                     defer_order, &defer_count, hs, sib_rewrite,
+                     g17p_note_cdm_cover, prior_base, kq_base, &sib_earlier,
+                     nr_vdm, &nr_cdm, host_writes ? &flushed_cdm : NULL);
                   if (res != VK_SUCCESS) {
                      if (host_job)
                         hk_host_qcopy_cancel_unarmed(dev, queue, host_job);
@@ -9418,8 +9442,8 @@ check_ts_aliases:
             if (deferred[hs].cs) {
                VkResult res = hk_queue_emit_deferred_heap_reset(
                   dev, queue, payload, anatomy, pending, deferred, defer_order,
-                  &defer_count, hs, sib_rewrite, prior_base, kq_base,
-                  &sib_earlier, nr_vdm, &nr_cdm,
+                  &defer_count, hs, sib_rewrite, g17p_note_cdm_cover,
+                  prior_base, kq_base, &sib_earlier, nr_vdm, &nr_cdm,
                   host_writes ? &flushed_cdm : NULL);
                if (res != VK_SUCCESS) {
                   if (host_job)
@@ -9622,6 +9646,14 @@ check_ts_aliases:
                header.size = sizeof(cmd);
                cmd.prior_vdm = command_prior[HK_SYNC_VDM];
                cmd.prior_cdm = command_prior[HK_SYNC_CDM];
+            }
+            if (g17p_note_cdm_cover) {
+               const uint64_t cdm_vdm = hk_drm_render_prefix(
+                  prior_base[HK_SYNC_VDM], sync->barrier[HK_SYNC_VDM],
+                  sync->prior[HK_SYNC_VDM]);
+               hk_drm_g17p_cdm_cover_note(prior_base[HK_SYNC_CDM] + nr_cdm + 1,
+                                          cdm_vdm, &queue->sync.ta_cdm_cover,
+                                          &queue->sync.ta_cdm_cover_at);
             }
             struct drm_asahi_cmd_compute_g18 g18;
             struct drm_asahi_cmd_header g18_header = header;
@@ -9886,34 +9918,48 @@ check_ts_aliases:
              * waits on `vertex`, raising ta_cover through `vertex` for later
              * tiling kicks. One that is staged for its compute prefix names no
              * render for its tiling when that order covers `vertex`. */
-            /* A staged render drops a covered tiling render prefix only when
-             * it has a small known primitive bound and cannot overflow the
-             * tiler heap into a partial render whose fragment work could run
-             * before frag_prior. FRAGMENT_BARRIERS via ta_cover is for renders
-             * of any size. Such a small render also names no render that the
-             * tiling of one in its whole prefix is known to have waited for
-             * (hk_drm_g17p_tiling_waited()). */
+            /* Without DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS
+             * (load_hazard_frag), dropping a covered/waited/compute-mediated
+             * tiling render prefix requires a small known primitive bound so
+             * the render cannot overflow the tiler heap into a partial render
+             * before its fragment priors complete. With ordered partial
+             * renders, the kernel holds partial renders behind frag_prior, so
+             * renders of any size qualify. FRAGMENT_BARRIERS via ta_cover is
+             * for renders of any size either way. */
             const bool g17p_no_overflow =
                cs->g17p_pass_begins && cs->g17p_pass_ends &&
                !cs->g17p_mesh_output &&
                cs->g17p_primitive_bound <= HK_G17P_NO_OVERFLOW_PRIMITIVES;
+            const bool g17p_partial_ordered =
+               queue->sync.load_hazard_frag || g17p_no_overflow;
             uint16_t ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM];
             if (agx_chip_native_agx3(dev->dev.chip) &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
                 (dev->dev.params.features &
                  DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)) {
                const uint64_t base = prior_base[HK_SYNC_VDM];
+               const uint64_t cur_ord = base + nr_vdm + 1;
                const uint64_t whole = hk_drm_render_prefix(
                   base, sync->barrier[HK_SYNC_VDM],
                   sync->prior[HK_SYNC_VDM]);
                const uint64_t vertex = hk_drm_render_prefix(
                   base, sync->barrier_ta[HK_SYNC_VDM],
                   sync->prior_ta[HK_SYNC_VDM]);
+               const uint64_t ta_cdm = hk_drm_render_prefix(
+                  prior_base[HK_SYNC_CDM], sync->barrier_ta[HK_SYNC_CDM],
+                  sync->prior_ta[HK_SYNC_CDM]);
+               const bool ta_waits_prev = queue->sync.ta_waits_previous;
                const bool waited =
-                  g17p_no_overflow &&
+                  g17p_partial_ordered &&
                   hk_drm_g17p_tiling_waited(whole, vertex,
-                                            queue->sync.ta_waited);
-               if (waited) {
+                                            queue->sync.ta_waited,
+                                            ta_waits_prev);
+               const bool cdm_covered =
+                  !waited && g17p_partial_ordered &&
+                  hk_drm_g17p_tiling_cdm_covered(whole, vertex, ta_cdm,
+                                                 queue->sync.ta_cdm_cover,
+                                                 queue->sync.ta_cdm_cover_at);
+               if (waited || cdm_covered) {
                   if (g17p_staged) {
                      ta_vdm_barrier = DRM_ASAHI_BARRIER_NONE;
                      ta_command_prior[HK_SYNC_VDM] = 0;
@@ -9922,37 +9968,52 @@ check_ts_aliases:
                   }
                   /* Those renders have finished all the same, so the renders
                    * after this one keep the cover it gave them by waiting. */
-                  hk_drm_g17p_tiling_cover_staged(vertex,
-                                                  &queue->sync.ta_cover);
+                  hk_drm_g17p_tiling_cover_staged(
+                     waited ? queue->sync.ta_waited : cur_ord, vertex,
+                     &queue->sync.ta_cover, &queue->sync.ta_cover_at);
                } else if (g17p_staged) {
-                  if (g17p_no_overflow &&
+                  if (g17p_partial_ordered &&
                       hk_drm_g17p_tiling_drop_covered(
-                         base, nr_vdm, whole, vertex, &ta_vdm_barrier,
-                         &ta_command_prior[HK_SYNC_VDM],
-                         &queue->sync.ta_cover)) {
+                         cur_ord, whole, vertex, ta_waits_prev,
+                         &ta_vdm_barrier, &ta_command_prior[HK_SYNC_VDM],
+                         &queue->sync.ta_cover, &queue->sync.ta_cover_at)) {
                      perf_debug_dev(&dev->dev,
                                     "HAL200 staged render, tiling covered");
-                  } else if (!g17p_no_overflow) {
-                     hk_drm_g17p_tiling_cover_staged(vertex,
-                                                     &queue->sync.ta_cover);
+                  } else if (!g17p_partial_ordered) {
+                     hk_drm_g17p_tiling_cover_staged(cur_ord, vertex,
+                                                     &queue->sync.ta_cover,
+                                                     &queue->sync.ta_cover_at);
                   }
                } else {
                   uint64_t next_cover = queue->sync.ta_cover;
+                  uint64_t next_cover_at = queue->sync.ta_cover_at;
                   if (hk_drm_g17p_tiling_ordered(
-                         base, nr_vdm, whole, vertex,
+                         cur_ord, whole, vertex, ta_waits_prev,
                          cmd.legacy.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
-                         &next_cover)) {
+                         &next_cover, &next_cover_at)) {
                      cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
                      queue->sync.ta_cover = next_cover;
+                     queue->sync.ta_cover_at = next_cover_at;
                   } else if (hk_drm_g17p_stage_render_prefix(
-                                dev->dev.params.features, sync->ta_split,
-                                whole, vertex)) {
+                                dev->dev.params.features, ta_waits_prev,
+                                sync->ta_split, whole, vertex)) {
                      g17p_staged = true;
-                     hk_drm_g17p_tiling_cover_staged(vertex,
-                                                     &queue->sync.ta_cover);
+                     hk_drm_g17p_tiling_cover_staged(cur_ord, vertex,
+                                                     &queue->sync.ta_cover,
+                                                     &queue->sync.ta_cover_at);
                   } else {
                      queue->sync.ta_cover = next_cover;
+                     queue->sync.ta_cover_at = next_cover_at;
                   }
+               }
+
+               if (queue->sync.load_hazard_frag &&
+                   queue->sync.ta_cdm_cover_at != 0 &&
+                   ta_cdm >= queue->sync.ta_cdm_cover_at) {
+                  hk_drm_g17p_tiling_cover_staged(cur_ord,
+                                                  queue->sync.ta_cdm_cover,
+                                                  &queue->sync.ta_cover,
+                                                  &queue->sync.ta_cover_at);
                }
 
                const bool names_render =
@@ -9961,8 +10022,8 @@ check_ts_aliases:
                           ta_command_prior[HK_SYNC_VDM] != 0
                      : whole != 0 && !(cmd.legacy.flags &
                                        DRM_ASAHI_RENDER_FRAGMENT_BARRIERS);
-               if (queue->sync.ta_waits_previous && names_render)
-                  queue->sync.ta_waited = base + nr_vdm + 1;
+               if (ta_waits_prev && names_render)
+                  queue->sync.ta_waited = cur_ord;
             }
             if (g17p_staged) {
                cmd.legacy.flags |= DRM_ASAHI_RENDER_STAGE_PREFIXES;
@@ -10108,8 +10169,8 @@ check_ts_aliases:
    while (defer_count) {
       VkResult res = hk_queue_emit_deferred_heap_reset(
          dev, queue, payload, anatomy, pending, deferred, defer_order,
-         &defer_count, defer_order[0], sib_rewrite, prior_base, kq_base,
-         &sib_earlier, nr_vdm, &nr_cdm,
+         &defer_count, defer_order[0], sib_rewrite, g17p_note_cdm_cover,
+         prior_base, kq_base, &sib_earlier, nr_vdm, &nr_cdm,
          host_writes ? &flushed_cdm : NULL);
       if (res != VK_SUCCESS) {
          if (host_job)
@@ -10184,6 +10245,14 @@ check_ts_aliases:
          hk_frame_anatomy_note(dev, "host flush kinds=0x%x barrier=%u,%u",
                                host_flush_kinds, header.vdm_barrier,
                                header.cdm_barrier);
+      if (g17p_note_cdm_cover) {
+         const uint64_t cdm_vdm = hk_drm_render_prefix(
+            prior_base[HK_SYNC_VDM], flush_barrier[HK_SYNC_VDM],
+            flush_prior[HK_SYNC_VDM]);
+         hk_drm_g17p_cdm_cover_note(prior_base[HK_SYNC_CDM] + nr_cdm + 1,
+                                    cdm_vdm, &queue->sync.ta_cdm_cover,
+                                    &queue->sync.ta_cdm_cover_at);
+      }
       hk_queue_append_flush_command(dev->dev.params.features,
                                     hk_queue_g18_describes_no_launch(&dev->dev),
                                     header, &cmd, payload);
