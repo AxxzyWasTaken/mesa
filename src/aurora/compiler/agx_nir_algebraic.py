@@ -364,6 +364,15 @@ fuse_imad = [
               ('imul(is_used_once)', c, d)), e),
      imad(a, b, imad(c, d, e))),
 
+    # Cancel (a * c) + ((b + a * d) << s) == (b << s) when c + (d << s) == 0
+    # mod 2^32, e.g. 2D cooperative tile loads ((i / W) * (W << s) + (i % W) << s).
+    (('imadshl_agx@32(agx_is_cancelling_imadshl32)', 'a@32', '#c',
+      ('imadshl_agx@32', 'a@32', '#d', 'b@32', 0), 0),
+     'b'),
+    (('imadshl_agx@32(agx_is_cancelling_imadshl32)', 'a@32', '#c',
+      ('imadshl_agx@32', 'a@32', '#d', 'b@32', 0), '#s'),
+     ('ishl', 'b', 's')),
+
     # Fuse regular imad
     (('iadd', ('imul(is_used_once)', a, b), c), imad(a, b, c)),
     (('isub', ('imul(is_used_once)', a, b), c), imsub(a, b, c)),
@@ -918,6 +927,24 @@ fold_aligned_masks = [
       ('iadd(is_used_once)', ('ishl@32', 'a@32', '#m'), '#c'), '#k'),
      ('iadd', ('ishl', 'a', ('iadd', ('iand', 'm', 31), ('iand', 'k', 31))),
       ('ishl', 'c', ('iand', 'k', 31)))),
+    # Cancel (a * c) + ((b +/- a * d) << s) == b << s when c +/- (d << s) == 0
+    # mod 2^32, common in 2D cooperative tile stores tile[i / W][i % W].
+    (('iadd@32(agx_is_cancelling_mul_add32)',
+      ('imul@32', 'a@32', '#c'),
+      ('ishl@32', ('iadd@32', 'b@32', ('imul@32', 'a@32', '#d')), '#s')),
+     ('ishl', 'b', 's')),
+    (('iadd@32(agx_is_cancelling_mul_add32)',
+      ('imul@32', 'a@32', '#c'),
+      ('ishl@32', ('isub@32', 'b@32', ('imul@32', 'a@32', '#d')), '#s')),
+     ('ishl', 'b', 's')),
+    (('iadd@32(agx_is_cancelling_mul_add32)',
+      ('imul@32', 'a@32', '#c'),
+      ('iadd@32', 'b@32', ('imul@32', 'a@32', '#d'))),
+     'b'),
+    (('iadd@32(agx_is_cancelling_mul_add32)',
+      ('imul@32', 'a@32', '#c'),
+      ('isub@32', 'b@32', ('imul@32', 'a@32', '#d'))),
+     'b'),
 ]
 
 m5_narrow_to_float = [
