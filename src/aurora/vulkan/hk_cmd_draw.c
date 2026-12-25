@@ -15051,29 +15051,17 @@ hk_ht_lookup_entry(void *ctx, uint32_t hash, const void *key)
 /* On failure returns NULL and sets *result to the compile error, which can be
  * an out-of-memory error under memory pressure.
  */
-struct hk_api_shader *
-hk_meta_shader(struct hk_device *dev, enum hk_meta_gs_kind kind,
-               const struct poly_passthrough_gs_key *gs, VkResult *result)
+static struct hk_api_shader *
+hk_meta_shader_with_key(struct hk_device *dev,
+                        const struct hk_internal_key *key,
+                        const struct poly_passthrough_gs_key *gs,
+                        VkResult *result)
 {
-   static const hk_internal_builder_t builders[] = {
-      [HK_META_GS_NATIVE] = hk_nir_passthrough_gs_native,
-      [HK_META_GS_LINE_STIPPLE] = hk_nir_passthrough_gs_line_stipple,
-      [HK_META_GS_CONSERVATIVE] = hk_nir_passthrough_gs_conservative,
-   };
    *result = VK_SUCCESS;
    if (!dev->kernels.ht || !dev->kernels.sync.initialized) {
       *result = VK_ERROR_OUT_OF_HOST_MEMORY;
       return NULL;
    }
-
-   const size_t capacity =
-      1 + poly_passthrough_gs_key_size(gs->xfb_info.output_count);
-   const size_t size = sizeof(struct hk_internal_key) + capacity;
-   struct hk_internal_key *key = alloca(size);
-   memset(key, 0, size);
-   key->builder = builders[kind];
-   key->key_size = hk_meta_gs_pack_key(key->key, kind, gs);
-   assert(key->key_size <= capacity);
 
    struct hash_table *ht = dev->kernels.ht;
    const uint32_t hash = ht->key_hash_function(key);
@@ -15119,6 +15107,27 @@ hk_meta_shader(struct hk_device *dev, enum hk_meta_gs_kind kind,
 
    agx_inflight_cache_release_claim(&dev->kernels.sync, &claim);
    return published;
+}
+
+struct hk_api_shader *
+hk_meta_shader(struct hk_device *dev, enum hk_meta_gs_kind kind,
+               const struct poly_passthrough_gs_key *gs, VkResult *result)
+{
+   static const hk_internal_builder_t builders[] = {
+      [HK_META_GS_NATIVE] = hk_nir_passthrough_gs_native,
+      [HK_META_GS_LINE_STIPPLE] = hk_nir_passthrough_gs_line_stipple,
+      [HK_META_GS_CONSERVATIVE] = hk_nir_passthrough_gs_conservative,
+   };
+   const size_t capacity =
+      1 + poly_passthrough_gs_key_size(gs->xfb_info.output_count);
+   const size_t size = sizeof(struct hk_internal_key) + capacity;
+   struct hk_internal_key *key = alloca(size);
+   memset(key, 0, size);
+   key->builder = builders[kind];
+   key->key_size = hk_meta_gs_pack_key(key->key, kind, gs);
+   assert(key->key_size <= capacity);
+
+   return hk_meta_shader_with_key(dev, key, gs, result);
 }
 
 static struct agx_draw
