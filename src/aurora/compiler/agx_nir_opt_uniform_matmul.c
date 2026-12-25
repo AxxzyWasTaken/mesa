@@ -21,6 +21,11 @@
  *
  * Only transforms ops with alu->fp_math_ctrl == nir_fp_fast_math, preserving
  * exact/invariant/precise and NaN/Inf/signed-zero-preserving arithmetic.
+ *
+ * A sum is not distributed over a uniform scale that may be infinite for finite
+ * inputs, such as a reciprocal. (x - e) * rcp(0) is +/-Inf, which a saturate
+ * turns into 1 or 0, but x * Inf - e * Inf is NaN. smoothstep() with equal
+ * uniform edges (a spot light without penumbra) relies on the former.
  */
 
 #define MAX_BASIS       8
@@ -67,7 +72,8 @@ struct umm_scratch {
    int32_t *node_id;
    uint32_t node_id_cap;
 
-   /* 0 = unknown, 1 = false (also cycle-breaking pre-mark), 2 = true */
+   /* 0 = unknown, 1 = false (also cycle-breaking pre-mark), 2 = true,
+    * 3 = true and computed from an op that can turn finite inputs into Inf */
    uint8_t stack_pm[UMM_STACK_SSA];
    uint8_t *pm_state;
    uint32_t pm_cap;
@@ -218,6 +224,29 @@ umm_scratch_ensure_seen(struct umm_scratch *s, uint32_t nr_uexpr)
 }
 
 static bool
+op_can_overflow_to_inf(nir_op op)
+{
+   switch (op) {
+   case nir_op_fdiv:
+   case nir_op_frcp:
+   case nir_op_frsq:
+   case nir_op_flog2:
+   case nir_op_fexp2:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Whether a preamble-movable def may be infinite, as is_preamble_movable()
+ * recorded it. Conservative for defs outside the cache. */
+static bool
+uniform_may_be_inf(const nir_def *def, const struct umm_scratch *s)
+{
+   return def->index >= s->pm_cap || s->pm_state[def->index] == 3;
+}
+
+static bool
 is_preamble_movable(nir_def *def, struct umm_scratch *s, unsigned depth)
 {
    const uint32_t idx = def->index;
@@ -225,7 +254,7 @@ is_preamble_movable(nir_def *def, struct umm_scratch *s, unsigned depth)
    if (cacheable) {
       uint8_t st = s->pm_state[idx];
       if (st != 0)
-         return st == 2;
+         return st >= 2;
    }
 
    if (depth == 0)
@@ -235,7 +264,7 @@ is_preamble_movable(nir_def *def, struct umm_scratch *s, unsigned depth)
    if (cacheable)
       s->pm_state[idx] = 1;
 
-   bool ok = false;
+   bool ok = false, may_be_inf = false;
    nir_instr *instr = nir_def_instr(def);
    switch (instr->type) {
    case nir_instr_type_load_const:
@@ -244,11 +273,13 @@ is_preamble_movable(nir_def *def, struct umm_scratch *s, unsigned depth)
    case nir_instr_type_alu: {
       nir_alu_instr *alu = nir_instr_as_alu(instr);
       ok = true;
+      may_be_inf = op_can_overflow_to_inf(alu->op);
       for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
          if (!is_preamble_movable(alu->src[i].src.ssa, s, depth - 1)) {
             ok = false;
             break;
          }
+         may_be_inf |= uniform_may_be_inf(alu->src[i].src.ssa, s);
       }
       break;
    }
@@ -288,7 +319,7 @@ is_preamble_movable(nir_def *def, struct umm_scratch *s, unsigned depth)
    }
 
    if (cacheable)
-      s->pm_state[idx] = ok ? 2 : 1;
+      s->pm_state[idx] = !ok ? 1 : may_be_inf ? 3 : 2;
    return ok;
 }
 
@@ -552,6 +583,13 @@ aff_scale(struct umm_ctx *ctx, const struct aff_entry *in, int32_t u,
       };
       return true;
    }
+
+   /* Keep (a + b) * Inf from becoming a * Inf + b * Inf, which can be NaN. */
+   const struct uexpr *scale = &ctx->s->pool[u];
+   if (scale->kind == UEXPR_DEF &&
+       in->nbasis + (in->bias != UEXPR_ZERO) > 1 &&
+       uniform_may_be_inf(scale->def.def, ctx->s))
+      return false;
 
    *out = (struct aff_entry){
       .nbasis = 0,
