@@ -1789,20 +1789,24 @@ void agx_lower_spill(agx_context *ctx);
 void agx3_schedule_static_fills(agx_context *ctx);
 void agx3_split_vector_stack_access(agx_context *ctx);
 bool agx3_lower_texture_publications(agx_context *ctx);
-const agx_instr *agx3_m5_next_fetch(const agx_block *block,
+const agx_instr *agx3_m5_next_fetch(enum agx_isa_encoding enc,
+                                    const agx_block *block,
                                     const agx_instr *fetch, bool allow_samples,
                                     bool same_op_only);
-const agx_instr *agx3_m5_next_array_sample(const agx_block *block,
+const agx_instr *agx3_m5_next_array_sample(enum agx_isa_encoding enc,
+                                           const agx_block *block,
                                            const agx_instr *sample,
                                            bool allow_interleaved);
-const agx_instr *agx3_m5_next_sample_xy(const agx_block *block,
+const agx_instr *agx3_m5_next_sample_xy(enum agx_isa_encoding enc,
+                                        const agx_block *block,
                                         const agx_instr *sample,
                                         bool allow_interleaved,
                                         bool allow_packed_level,
                                         bool allow_unpacked_level);
 bool agx3_m5_banked_2d_grad(const agx_instr *I);
 bool agx3_m5_banked_explicit_3d(const agx_instr *I);
-const agx_instr *agx3_m5_next_grad_sample(const agx_block *block,
+const agx_instr *agx3_m5_next_grad_sample(enum agx_isa_encoding enc,
+                                          const agx_block *block,
                                           const agx_instr *sample,
                                           bool allow_interleaved,
                                           bool *reuse_grad_out);

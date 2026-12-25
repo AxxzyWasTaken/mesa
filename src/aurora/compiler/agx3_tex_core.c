@@ -1050,12 +1050,15 @@ agx3_tex_stage_copy_hints_encode(enum agx_isa_encoding enc, bool wide_source,
    if (!agx_isa_is_agx3(enc))
       return false;
 
-   /* High source registers require the extended M5 encoding. Keep the
-    * original helper's range unchanged for other publication paths.
+   /* High source registers require the extended M5 encoding on AGX3C;
+    * AGX3B's copy.ep0 and copy.ep1 both encode an eight-bit f16 source
+    * covering the full register file.
     */
+   const unsigned max_src =
+      (wide_source || enc == AGX_ISA_ENCODING_AGX3B) ? 256 : 128;
    if ((wide_source && enc != AGX_ISA_ENCODING_AGX3C) ||
        (dest & 1) || (src & 1) || dest >= 256 ||
-       src >= (wide_source ? 256 : 128))
+       src >= max_src)
       return false;
 
    const unsigned slots = agx_encoding_is_g17_class(enc) ? 8 : 6;
@@ -1183,7 +1186,7 @@ agx3_tex_encode_image_write_2d(
         *
         * the state operand moves against the immediate-state controls and f70
         * does not, and int and uint are byte-identical. */
-       (reg && ((d->image_value & 1) || d->image_value > 126)) ||
+       (reg && ((d->image_value & 1) || d->image_value > 190)) ||
        (d->staging_bank & 7) || d->staging_bank > 8176 ||
        d->result_slot > 6 ||
        d->dim > AGX3_IMAGE_WRITE_3D)
@@ -1757,7 +1760,8 @@ agx3_tex_stage_bias_min(enum agx_isa_encoding enc, uint16_t bias,
    *len = 0;
    const bool gpu1 = enc == AGX_ISA_ENCODING_AGX3C;
    const unsigned slots = gpu1 ? 8 : 6;
-   if ((enc != AGX_ISA_ENCODING_AGX3B && !gpu1) || minimum >= 128 ||
+   if ((enc != AGX_ISA_ENCODING_AGX3B && !gpu1) ||
+       minimum >= (gpu1 ? 128 : 192) ||
        bias >= (gpu1 ? 128 : 256) ||
        slot < 1 || slot > slots || (wait_mask & ~((1u << slots) - 1)) ||
        (src_cache && src_discard))
@@ -1816,7 +1820,7 @@ agx3_tex_stage_gather_offset_at(enum agx_isa_encoding enc, uint16_t dest,
    const bool g18g = m5 && dest == 2;
    if ((enc != AGX_ISA_ENCODING_AGX3B && !(m5 && (!array || g18g))) ||
        (dest != 6 && !g18g) || (src & 1) ||
-       src > 126 || slot < 1 || slot > (m5 ? 8 : 6) || (cache && discard) ||
+       src > (m5 ? 126 : 190) || slot < 1 || slot > (m5 ? 8 : 6) || (cache && discard) ||
        (array && ((packed_layer & 1) || packed_layer > (g18g ? 126 : 190))))
       return false;
 
@@ -2092,7 +2096,8 @@ agx3_tex_stage_array_typed_lod(enum agx_isa_encoding enc, uint16_t bank,
    *len = 0;
    const bool gpu1 = enc == AGX_ISA_ENCODING_AGX3C;
    const unsigned slots = gpu1 ? 8 : 6;
-   if ((enc != AGX_ISA_ENCODING_AGX3B && !gpu1) || (gpu1 ? ((bank & 7) || bank > 248) : !sampler_bank_valid(bank)) || layer >= 128 ||
+   if ((enc != AGX_ISA_ENCODING_AGX3B && !gpu1) || (gpu1 ? ((bank & 7) || bank > 248) : !sampler_bank_valid(bank)) ||
+       layer >= (gpu1 ? 128 : 192) ||
        (!gpu1 && (layer & 1)) || lod >= (gpu1 ? 128 : 256) || slot < 1 || slot > slots ||
        (wait_mask & ~((1u << slots) - 1)) ||
        (kind != AGX3_TEX_LEVEL_FLOAT && kind != AGX3_TEX_LEVEL_MINIMUM &&
@@ -2403,8 +2408,9 @@ cube_cem_calc_to(enum agx_isa_encoding enc, uint16_t x, uint16_t y,
       return false;
    memset(out, 0, AGX3_TEX_MAX_LENGTH);
    *len = 0;
+   const unsigned max_src = enc == AGX_ISA_ENCODING_AGX3B ? 192 : 128;
    if (!agx_isa_is_agx3(enc) ||
-       x >= 128 || y >= 128 || z >= 128 || (dest & 1) ||
+       x >= max_src || y >= max_src || z >= max_src || (dest & 1) ||
        dest > 190 || axis > 2 ||
        ((discard[0] || discard[1] || discard[2]) && axis != 2) ||
        (enc == AGX_ISA_ENCODING_AGX3C &&
@@ -2690,8 +2696,9 @@ agx3_tex_stage_cube_array_layer(enum agx_isa_encoding enc, uint16_t face,
    *len = 0;
    const bool gpu1 = enc == AGX_ISA_ENCODING_AGX3C;
    const unsigned slots = gpu1 ? 8 : 6;
-   if ((enc != AGX_ISA_ENCODING_AGX3B && !gpu1) || face >= 128 || (face & 1) ||
-       layer >= 128 || slot < 1 || slot > slots ||
+   const unsigned max_src = gpu1 ? 128 : 192;
+   if ((enc != AGX_ISA_ENCODING_AGX3B && !gpu1) || face >= max_src || (face & 1) ||
+       layer >= max_src || slot < 1 || slot > slots ||
        (wait_mask & ~((1u << slots) - 1)) || !one_or_zero(wait_mask) ||
        (layer_cache && layer_discard))
       return false;
@@ -2749,7 +2756,7 @@ agx3_tex_stage_cube_lod(enum agx_isa_encoding enc, uint16_t face,
    const unsigned slots = gpu1 ? 8 : 6;
    if ((enc != AGX_ISA_ENCODING_AGX3B && !gpu1) ||
        face >= (gpu1 ? 128 : 256) || (face & 1) ||
-       lod >= 128 || slot < 1 || slot > slots ||
+       lod >= (gpu1 ? 128 : 192) || slot < 1 || slot > slots ||
        (wait_mask & ~((1u << slots) - 1)) ||
        !one_or_zero(wait_mask) || (lod_cache && lod_discard))
       return false;
@@ -2835,7 +2842,8 @@ agx3_tex_stage_cube_bias_min(enum agx_isa_encoding enc, uint16_t bias,
    *len = 0;
    const bool gpu1 = enc == AGX_ISA_ENCODING_AGX3C;
    const unsigned slots = gpu1 ? 8 : 6;
-   if ((enc != AGX_ISA_ENCODING_AGX3B && !gpu1) || minimum >= 128 ||
+   if ((enc != AGX_ISA_ENCODING_AGX3B && !gpu1) ||
+       minimum >= (gpu1 ? 128 : 192) ||
        bias >= (gpu1 ? 128 : 256) ||
        packed_face > 190 || (packed_face & 1) || slot < 1 || slot > slots ||
        (wait_mask & ~((1u << slots) - 1)) || !one_or_zero(wait_mask) ||
@@ -2903,8 +2911,9 @@ agx3_tex_stage_cube_array_lod(enum agx_isa_encoding enc, uint16_t face,
    *len = 0;
    const bool gpu1 = enc == AGX_ISA_ENCODING_AGX3C;
    const unsigned slots = gpu1 ? 8 : 6;
-   if ((enc != AGX_ISA_ENCODING_AGX3B && !gpu1) || face >= 128 || (face & 1) ||
-       lod >= 128 || packed_layer > 190 || (packed_layer & 1) || slot < 1 ||
+   const unsigned max_src = gpu1 ? 128 : 192;
+   if ((enc != AGX_ISA_ENCODING_AGX3B && !gpu1) || face >= max_src || (face & 1) ||
+       lod >= max_src || packed_layer > 190 || (packed_layer & 1) || slot < 1 ||
        slot > slots || (wait_mask & ~((1u << slots) - 1)) || !one_or_zero(wait_mask) ||
        (lod_cache && lod_discard))
       return false;
@@ -2992,7 +3001,7 @@ agx3_tex_pack_minimum(enum agx_isa_encoding enc, uint16_t src, uint16_t dest,
       return false;
    memset(out, 0, AGX3_TEX_MAX_LENGTH);
    *len = 0;
-   if (enc != AGX_ISA_ENCODING_AGX3B || src >= 128 || dest > 190 ||
+   if (enc != AGX_ISA_ENCODING_AGX3B || src >= 192 || dest > 190 ||
        (dest & 1) || (cache && discard))
       return false;
    const struct agx3_field_kv fields[] = {
@@ -3050,7 +3059,8 @@ agx3_tex_pack_ms_array_layer(enum agx_isa_encoding enc, uint16_t src,
    memset(out, 0, AGX3_TEX_MAX_LENGTH);
    *len = 0;
    if (!agx_isa_is_agx3(enc) ||
-       src >= 128 || dest > (enc == AGX_ISA_ENCODING_AGX3C ? 254 : 190) ||
+       src >= (enc == AGX_ISA_ENCODING_AGX3B ? 192 : 128) ||
+       dest > (enc == AGX_ISA_ENCODING_AGX3C ? 254 : 190) ||
        (dest & 1) || (cache && discard))
       return false;
    const struct agx3_field_kv fields[] = {
@@ -3073,7 +3083,7 @@ agx3_tex_stage_ms_array_sample(enum agx_isa_encoding enc, uint16_t sample,
       return false;
    memset(out, 0, AGX3_TEX_MAX_LENGTH);
    *len = 0;
-   if (enc != AGX_ISA_ENCODING_AGX3B || sample >= 128 || (sample & 1) ||
+   if (enc != AGX_ISA_ENCODING_AGX3B || sample >= 192 || (sample & 1) ||
        packed_layer > 190 || (packed_layer & 1) || (cache && discard))
       return false;
    const struct agx3_field_kv fields[] = {
@@ -3102,7 +3112,7 @@ agx3_tex_stage_ms_array_sample_at(
    const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
    const unsigned slots = m5 ? 8 : 6;
    if ((!m5 && enc != AGX_ISA_ENCODING_AGX3B) || (bank & 7) || bank > 24 ||
-       sample >= 128 || (sample & 1) ||
+       sample >= (m5 ? 128 : 192) || (sample & 1) ||
        packed_layer > (m5 ? 254 : 190) || (packed_layer & 1) ||
        slot < 1 || slot > slots || (cache && discard))
       return false;

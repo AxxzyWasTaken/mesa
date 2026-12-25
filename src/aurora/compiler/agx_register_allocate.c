@@ -6434,14 +6434,20 @@ agx_ra(agx_context *ctx)
       /* Explicit publications own the coordinate GPR constraints even when
        * the following sample no longer exposes those operands to RA.
        */
-      if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           agx_is_texture_publication(I)) {
+         /* AGX3B COPY stages x/y/ref from the full 256-half file; an array
+          * layer in src[3] stages through PACK_SMPIR's 192-half source. */
+         if (I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
+             I->nr_srcs == 4 && I->dim == AGX_DIM_2D_ARRAY &&
+             I->src[3].type == AGX_INDEX_NORMAL)
+            BITSET_SET(log2_gpr, I->src[3].value);
+      } else if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                 agx_is_texture_publication(I)) {
          /* Scalar publications on M5 (AGX3C) use the wide scalar COPY which
           * reads the full 256-half GPR file for x/y/ref, while an array layer
           * in src[3] still uses PACK_SMPIR's 7-bit GPR source. */
-         bool wide_scalar = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            !ctx->key->dev.emit_agx3d &&
+         bool wide_scalar = !ctx->key->dev.emit_agx3d &&
             I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
             (I->nr_srcs == 3 ||
              (I->nr_srcs == 4 && I->dim == AGX_DIM_2D_ARRAY));
@@ -6491,21 +6497,66 @@ agx_ra(agx_context *ctx)
          }
       }
 
-      /* Other sampled coordinates and CEM retain their low-bank source
-       * constraints. Gradient scalars and shadow references also remain
-       * within the existing qualified range. */
-      if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+      /* AGX3B stages texture coordinates, gradients, shadow references, and
+       * prepacked level words via eight-bit COPY (full 256-half file), while
+       * PACK_SMPIR and CEM_CALC sources reach halves 0..191 (log2_gpr). Keep
+       * only unstaged task-stage direct fetches below half 128. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
            I->op == AGX_OPCODE_TEXTURE_LOAD ||
            I->op == AGX_OPCODE_IMAGE_LOAD)) {
+         const bool unstaged_fetch =
+            (I->op == AGX_OPCODE_TEXTURE_LOAD ||
+             I->op == AGX_OPCODE_IMAGE_LOAD) &&
+            ctx->stage == MESA_SHADER_TASK &&
+            I->dim != AGX_DIM_2D_MS_ARRAY && !I->agx3_split_coords;
+         const bool pack_coord_dim =
+            I->dim == AGX_DIM_2D_ARRAY || I->dim == AGX_DIM_2D_MS ||
+            I->dim == AGX_DIM_2D_MS_ARRAY || I->dim == AGX_DIM_CUBE ||
+            I->dim == AGX_DIM_CUBE_ARRAY;
+
+         if (I->src[0].type == AGX_INDEX_NORMAL) {
+            if (unstaged_fetch)
+               BITSET_SET(texture_gpr, I->src[0].value);
+            else if (I->agx3_cube_scalar_coords ||
+                     (!I->agx3_split_coords && pack_coord_dim))
+               BITSET_SET(log2_gpr, I->src[0].value);
+         }
+         if (I->agx3_cube_scalar_coords) {
+            for (unsigned s = 6; s < 8; ++s) {
+               if (I->src[s].type == AGX_INDEX_NORMAL)
+                  BITSET_SET(log2_gpr, I->src[s].value);
+            }
+         }
+         if (I->agx3_split_coords && I->dim != AGX_DIM_3D &&
+             I->src[7].type == AGX_INDEX_NORMAL)
+            BITSET_SET(log2_gpr, I->src[7].value);
+
+         if (I->src[1].type == AGX_INDEX_NORMAL) {
+            const bool copy_only_lod =
+               I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+               (I->lod_mode == AGX_LOD_MODE_LOD_GRAD ||
+                agx3b_has_level_word(I));
+            if (!copy_only_lod)
+               BITSET_SET(log2_gpr, I->src[1].value);
+         }
+
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->offset &&
+             !I->offset_xyz && I->src[5].type == AGX_INDEX_NORMAL)
+            BITSET_SET(log2_gpr, I->src[5].value);
+
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+             !I->agx3_cube_scalar_coords && I->nr_srcs == 7 &&
+             I->src[6].type == AGX_INDEX_NORMAL)
+            BITSET_SET(log2_gpr, I->src[6].value);
+      } else if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                 (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+                  I->op == AGX_OPCODE_TEXTURE_LOAD ||
+                  I->op == AGX_OPCODE_IMAGE_LOAD)) {
          /* Split M5 fetch and sample coordinates stage x and y through the
-          * wide scalar COPY, which reads the whole register file; AGX3B stages
-          * x and y through seven-bit COPY, and a sample index or layer keeps
-          * PACK_SMPIR's seven-bit source on both encodings. */
-         if (I->src[0].type == AGX_INDEX_NORMAL &&
-             (!I->agx3_split_coords ||
-              ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B))
+          * wide scalar COPY, which reads the whole register file; a sample
+          * index or layer keeps PACK_SMPIR's seven-bit source. */
+         if (I->src[0].type == AGX_INDEX_NORMAL && !I->agx3_split_coords)
             BITSET_SET(texture_gpr, I->src[0].value);
          if (I->agx3_cube_scalar_coords) {
             for (unsigned s = 6; s < 8; ++s) {
@@ -6513,10 +6564,6 @@ agx_ra(agx_context *ctx)
                   BITSET_SET(texture_gpr, I->src[s].value);
             }
          }
-         if (I->agx3_split_coords &&
-             ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-             I->src[6].type == AGX_INDEX_NORMAL)
-            BITSET_SET(texture_gpr, I->src[6].value);
          if (I->agx3_split_coords && I->src[7].type == AGX_INDEX_NORMAL)
             BITSET_SET(texture_gpr, I->src[7].value);
 
@@ -6528,11 +6575,8 @@ agx_ra(agx_context *ctx)
             BITSET_SET(texture_gpr, I->src[1].value);
 
          /* M5 PACK_SMPIR level/bias operands retain a seven-bit source,
-          * even though SMP can return into the complete register file. So does
-          * the COPY of an AGX3B level word. */
-         if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ||
-              agx3b_has_level_word(I)) &&
-             I->src[1].type == AGX_INDEX_NORMAL)
+          * even though SMP can return into the complete register file. */
+         if (I->src[1].type == AGX_INDEX_NORMAL)
             BITSET_SET(texture_gpr, I->src[1].value);
 
          if (I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->shadow &&
@@ -6547,14 +6591,12 @@ agx_ra(agx_context *ctx)
             BITSET_SET(texture_gpr, I->src[1].value);
 
          /* Own CEM scratch holds the cube face, a seven-bit PACK_SMPIR operand
-          * for cube arrays (and AGX3C cube face staging), so keep it below
-          * half 128 via texture_gpr. */
+          * for cube/cube-array staging on AGX3C, so keep it below half 128 via
+          * texture_gpr. */
          if (I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
              !I->agx3_cube_scalar_coords && I->nr_srcs == 7 &&
              I->src[6].type == AGX_INDEX_NORMAL &&
-             (I->dim == AGX_DIM_CUBE_ARRAY ||
-              (I->dim == AGX_DIM_CUBE &&
-               ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)))
+             (I->dim == AGX_DIM_CUBE_ARRAY || I->dim == AGX_DIM_CUBE))
             BITSET_SET(texture_gpr, I->src[6].value);
       }
 
@@ -6563,12 +6605,22 @@ agx_ra(agx_context *ctx)
           I->src[0].type == AGX_INDEX_NORMAL)
          BITSET_SET(texture_gpr, I->src[0].value);
 
-      /* imgwci stages its data and coordinates through the same seven-bit
-       * COPY sources and names its PBE index register in a seven-bit field.
-       */
-      if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
+      /* AGX3B imgwci stages data and coordinates through eight-bit COPY
+       * (0..255), while its PBE index register (f92) and array layer
+       * (PACK_IMGWIR f16) reach halves 0..191 (log2_gpr). AGX3C keeps its
+       * seven-bit COPY and PBE index bounds via texture_gpr. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           I->op == AGX_OPCODE_IMAGE_WRITE) {
+         if (I->src[4].type == AGX_INDEX_NORMAL)
+            BITSET_SET(log2_gpr, I->src[4].value);
+         if (I->dim == AGX_DIM_2D_ARRAY) {
+            const agx_index layer =
+               I->agx3_split_write_coords ? I->src[9] : I->src[1];
+            if (layer.type == AGX_INDEX_NORMAL)
+               BITSET_SET(log2_gpr, layer.value);
+         }
+      } else if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                 I->op == AGX_OPCODE_IMAGE_WRITE) {
          for (unsigned s = 0; s < I->nr_srcs; ++s) {
             if (agx3_image_write_low_source(s) &&
                 I->src[s].type == AGX_INDEX_NORMAL)
@@ -6621,8 +6673,9 @@ agx_ra(agx_context *ctx)
       }
 
       /* agx3_tex_stage_cube_array_lod encodes the layer register (coords + 6
-       * halves) in seven bits; keep such coordinate vectors below half 128. */
-      if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+       * halves) in seven bits on AGX3C; AGX3B reaches halves 0..191 via
+       * log2_gpr above. */
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
           I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->dim == AGX_DIM_CUBE_ARRAY &&
           I->src[0].type == AGX_INDEX_NORMAL && I->nr_srcs > 1 &&
           I->src[1].type == AGX_INDEX_NORMAL &&

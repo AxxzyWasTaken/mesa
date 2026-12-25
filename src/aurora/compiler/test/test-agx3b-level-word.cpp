@@ -926,3 +926,247 @@ TEST_F(AGX3BLevelWord, CleanupSingleUseUnfusedPublicationsOnAGX3B)
       EXPECT_FALSE(n.pack().empty()) << agx3_last_pack_refusal();
    }
 }
+
+/* Under 128 halves of low-bank SMP destinations (15 live vec4 texture loads +
+ * the final sample's own vec4 result), AGX3B COPY-staged texture coordinates
+ * and level words are forced into halves >= 128 without spilling or refusing,
+ * while every SMP destination remains below half 128. */
+TEST_F(AGX3BLevelWord, WideStagingHighBankAllocatesWithoutSpill)
+{
+   native n(MESA_SHADER_COMPUTE);
+   const agx_index base = agx_uniform(0, AGX_SIZE_64);
+   agx_index x = agx_temp(n.b->shader, AGX_SIZE_32);
+   agx_index y = agx_temp(n.b->shader, AGX_SIZE_32);
+   agx_index word = agx_temp(n.b->shader, AGX_SIZE_32);
+   agx_device_load_to(n.b, x, base, agx_immediate(64), AGX_FORMAT_I32, 0x1, 0,
+                      false);
+   agx_device_load_to(n.b, y, base, agx_immediate(65), AGX_FORMAT_I32, 0x1, 0,
+                      false);
+   agx_device_load_to(n.b, word, base, agx_immediate(66), AGX_FORMAT_I32, 0x1,
+                      0, false);
+
+   agx_index fetch_coord = agx_vec_temp(n.b->shader, AGX_SIZE_32, 2);
+   agx_instr *fc = agx_collect_to(n.b, fetch_coord, 2);
+   fc->src[0] = x;
+   fc->src[1] = y;
+   std::vector<agx_index> live;
+   for (unsigned i = 0; i < 15; ++i) {
+      agx_index v = agx_vec_temp(n.b->shader, AGX_SIZE_32, 4);
+      agx_texture_load_to(n.b, v, fetch_coord, agx_immediate(0),
+                          agx_immediate(0), agx_immediate(i), agx_immediate(0),
+                          agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf,
+                          false, false);
+      live.push_back(v);
+   }
+
+   n.sample(x, y, word, true, AGX_LOD_MODE_LOD_MIN, AGX_DIM_2D);
+
+   for (unsigned i = 0; i < live.size(); ++i) {
+      agx_device_store(n.b, live[i], base, agx_immediate(128 + i * 4),
+                       AGX_FORMAT_I32, 0xf, 0, false);
+   }
+   agx_device_store(n.b, x, base, agx_immediate(200), AGX_FORMAT_I32, 0x1, 0,
+                    false);
+   agx_device_store(n.b, y, base, agx_immediate(201), AGX_FORMAT_I32, 0x1, 0,
+                    false);
+   agx_device_store(n.b, word, base, agx_immediate(202), AGX_FORMAT_I32, 0x1, 0,
+                    false);
+   n.finish();
+
+   const std::vector<uint8_t> code = n.pack();
+   ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+   EXPECT_GE(n.b->shader->max_reg, 128u);
+   EXPECT_TRUE(n.find(AGX_OPCODE_STACK_STORE).empty());
+   EXPECT_TRUE(n.find(AGX_OPCODE_STACK_LOAD).empty());
+
+   unsigned high_stage_copies = 0, smp_count = 0;
+   for (size_t at = 0; at < code.size();) {
+      const signed len =
+         agx3b_instr_length(code.data() + at, code.size() - at, NULL);
+      ASSERT_GT(len, 0);
+      uint64_t fields[AGX3_MAX_FIELDS] = {0};
+      const int32_t form =
+         agx3_decode(&agx3b_table, code.data() + at, len, AGX3_MN_NONE, fields);
+      ASSERT_GE(form, 0);
+      const enum agx3_mnemonic mn =
+         static_cast<enum agx3_mnemonic>(agx3b_table.forms[form].mnemonic);
+      if (mn == AGX3_MN_copy && fields[9] == 5 && fields[23] == 2 &&
+          fields[16] >= 128)
+         ++high_stage_copies;
+      if (mn == AGX3_MN_smp) {
+         ++smp_count;
+         EXPECT_LT(fields[2], 128u);
+      }
+      at += len;
+   }
+   EXPECT_EQ(smp_count, 16u);
+   EXPECT_GE(high_stage_copies, 1u);
+}
+
+/* Under 128 halves of low-bank SMP destinations, AGX3B PACK_SMPIR operands
+ * (array layer + float16 register LOD) are forced into halves 128..191 via
+ * log2_gpr without spilling or refusing. */
+TEST_F(AGX3BLevelWord, WideStagingPackSmpirMidHighBankAllocatesWithoutSpill)
+{
+   native n(MESA_SHADER_COMPUTE);
+   const agx_index base = agx_uniform(0, AGX_SIZE_64);
+   agx_index x = agx_temp(n.b->shader, AGX_SIZE_32);
+   agx_index y = agx_temp(n.b->shader, AGX_SIZE_32);
+   agx_index layer = agx_temp(n.b->shader, AGX_SIZE_32);
+   agx_index lod = agx_temp(n.b->shader, AGX_SIZE_16);
+   agx_device_load_to(n.b, x, base, agx_immediate(64), AGX_FORMAT_I32, 0x1, 0,
+                      false);
+   agx_device_load_to(n.b, y, base, agx_immediate(65), AGX_FORMAT_I32, 0x1, 0,
+                      false);
+   agx_device_load_to(n.b, layer, base, agx_immediate(66), AGX_FORMAT_I32, 0x1,
+                      0, false);
+   agx_device_load_to(n.b, lod, base, agx_immediate(67), AGX_FORMAT_I16, 0x1, 0,
+                      false);
+
+   agx_index fetch_coord = agx_vec_temp(n.b->shader, AGX_SIZE_32, 2);
+   agx_instr *fc = agx_collect_to(n.b, fetch_coord, 2);
+   fc->src[0] = x;
+   fc->src[1] = y;
+   std::vector<agx_index> live;
+   for (unsigned i = 0; i < 15; ++i) {
+      agx_index v = agx_vec_temp(n.b->shader, AGX_SIZE_32, 4);
+      agx_texture_load_to(n.b, v, fetch_coord, agx_immediate(0),
+                          agx_immediate(0), agx_immediate(i), agx_immediate(0),
+                          agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0xf,
+                          false, false);
+      live.push_back(v);
+   }
+
+   agx_index coord = agx_vec_temp(n.b->shader, AGX_SIZE_32, 3);
+   agx_instr *collect = agx_collect_to(n.b, coord, 3);
+   collect->src[0] = x;
+   collect->src[1] = y;
+   collect->src[2] = layer;
+   agx_index color = agx_vec_temp(n.b->shader, AGX_SIZE_32, 4);
+   agx_texture_sample_to(n.b, color, coord, lod, agx_zero(), agx_immediate(0),
+                         agx_immediate(0), agx_null(), AGX_DIM_2D_ARRAY,
+                         AGX_LOD_MODE_LOD_MIN, 0xf, false, false, false,
+                         AGX_GATHER_NONE, false);
+   n.colors.push_back(color);
+
+   for (unsigned i = 0; i < live.size(); ++i) {
+      agx_device_store(n.b, live[i], base, agx_immediate(128 + i * 4),
+                       AGX_FORMAT_I32, 0xf, 0, false);
+   }
+   agx_device_store(n.b, x, base, agx_immediate(200), AGX_FORMAT_I32, 0x1, 0,
+                    false);
+   agx_device_store(n.b, y, base, agx_immediate(201), AGX_FORMAT_I32, 0x1, 0,
+                    false);
+   agx_device_store(n.b, layer, base, agx_immediate(202), AGX_FORMAT_I32, 0x1,
+                    0, false);
+   agx_device_store(n.b, lod, base, agx_immediate(203), AGX_FORMAT_I16, 0x1, 0,
+                    false);
+   n.finish();
+
+   const std::vector<uint8_t> code = n.pack();
+   ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+   EXPECT_GE(n.b->shader->max_reg, 128u);
+   EXPECT_TRUE(n.find(AGX_OPCODE_STACK_STORE).empty());
+   EXPECT_TRUE(n.find(AGX_OPCODE_STACK_LOAD).empty());
+
+   unsigned high_pack_smpir = 0, smp_count = 0;
+   for (size_t at = 0; at < code.size();) {
+      const signed len =
+         agx3b_instr_length(code.data() + at, code.size() - at, NULL);
+      ASSERT_GT(len, 0);
+      uint64_t fields[AGX3_MAX_FIELDS] = {0};
+      const int32_t form =
+         agx3_decode(&agx3b_table, code.data() + at, len, AGX3_MN_NONE, fields);
+      ASSERT_GE(form, 0);
+      const enum agx3_mnemonic mn =
+         static_cast<enum agx3_mnemonic>(agx3b_table.forms[form].mnemonic);
+      if (mn == AGX3_MN_pack_smpir &&
+          (fields[16] >= 128 || fields[30] >= 128)) {
+         EXPECT_LT(fields[16], 192u);
+         EXPECT_LT(fields[30], 192u);
+         ++high_pack_smpir;
+      }
+      if (mn == AGX3_MN_smp) {
+         ++smp_count;
+         EXPECT_LT(fields[2], 128u);
+      }
+      at += len;
+   }
+   EXPECT_EQ(smp_count, 16u);
+   EXPECT_GE(high_pack_smpir, 1u);
+}
+
+TEST_F(AGX3BLevelWord, WideStagingPreservesStageCacheReuse)
+{
+   void *mem = ralloc_context(NULL);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.chip = AGX_CHIP_G17P;
+   agx_builder *b = agx_test_builder(mem);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   /* Two back-to-back split 2D_ARRAY samples sharing high-bank x/y (COPY
+    * 128..254), mid-high layer (PACK_SMPIR 128..190), and mid-high 16-bit
+    * LOD (PACK_SMPIR 128..191) must reuse the staged bank on AGX3B while
+    * AGX3C keeps its 7-bit <128 bound. */
+   auto make_arr_sample = [&](unsigned dest_reg) {
+      agx_index dst = agx_register(dest_reg, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_instr *I = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+      I->dest[0] = dst;
+      I->src[0] = agx_register(200, AGX_SIZE_32);
+      I->src[1] = agx_register(157, AGX_SIZE_16);
+      I->src[2] = agx_immediate(0);
+      I->src[3] = agx_uniform(0, AGX_SIZE_64);
+      I->src[4] = agx_uniform(4, AGX_SIZE_64);
+      I->src[5] = agx_null();
+      I->src[6] = agx_register(202, AGX_SIZE_32);
+      I->src[7] = agx_register(154, AGX_SIZE_32);
+      I->dim = AGX_DIM_2D_ARRAY;
+      I->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      I->mask = 15;
+      I->agx3_split_coords = true;
+      agx_builder_insert(&b->cursor, I);
+      return I;
+   };
+   agx_instr *s0 = make_arr_sample(0);
+   agx_instr *s1 = make_arr_sample(8);
+   agx_stop(b);
+
+   agx_block *block = agx_start_block(b->shader);
+   EXPECT_EQ(agx3_m5_next_array_sample(AGX_ISA_ENCODING_AGX3B, block, s0, true),
+             s1);
+   EXPECT_EQ(agx3_m5_next_array_sample(AGX_ISA_ENCODING_AGX3C, block, s0, true),
+             nullptr);
+
+   util_dynarray bin;
+   util_dynarray_init(&bin, mem);
+   ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+   /* Second sample reuses the first sample's staged coords + layer/lod: only
+    * two COPYs and one PACK_SMPIR total across both SMPs. */
+   unsigned copies = 0, pack_smpir = 0, smps = 0;
+   const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+   for (size_t at = 0; at < bin.size;) {
+      const signed len = agx3b_instr_length(code + at, bin.size - at, NULL);
+      ASSERT_GT(len, 0);
+      uint64_t fields[AGX3_MAX_FIELDS] = {0};
+      const int32_t form =
+         agx3_decode(&agx3b_table, code + at, len, AGX3_MN_NONE, fields);
+      ASSERT_GE(form, 0);
+      const enum agx3_mnemonic mn =
+         static_cast<enum agx3_mnemonic>(agx3b_table.forms[form].mnemonic);
+      if (mn == AGX3_MN_copy)
+         ++copies;
+      else if (mn == AGX3_MN_pack_smpir)
+         ++pack_smpir;
+      else if (mn == AGX3_MN_smp)
+         ++smps;
+      at += len;
+   }
+   EXPECT_EQ(smps, 2u);
+   EXPECT_EQ(copies, 2u);
+   EXPECT_EQ(pack_smpir, 1u);
+   util_dynarray_fini(&bin);
+   ralloc_free(mem);
+}

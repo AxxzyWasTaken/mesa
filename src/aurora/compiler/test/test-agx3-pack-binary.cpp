@@ -6129,9 +6129,16 @@ TEST_F(AGX3PackBinary, TextureCoordinateCollectStaysLowUnderPressure)
    agx_ra(b->shader);
 
    ASSERT_EQ(tex->op, AGX_OPCODE_TEXTURE_LOAD);
+   ASSERT_EQ(tex->dest[0].type, AGX_INDEX_REGISTER);
+   EXPECT_LE(tex->dest[0].value + 8, 128u);
+   /* AGX3B 2D fetch coordinates stage through eight-bit COPY (0..255), so
+    * RA places the direct COLLECT in the upper bank without evicting low-bank
+    * values. */
    ASSERT_EQ(tex->src[0].type, AGX_INDEX_REGISTER);
-   EXPECT_LT(tex->src[0].value, 128u);
-   EXPECT_LE(tex->src[0].value + 4, 128u);
+   EXPECT_GE(tex->src[0].value, 128u);
+   EXPECT_LE(tex->src[0].value + 4, (unsigned)AGX3B_NUM_REGS);
+   agx_lower_pseudo(b->shader);
+   EXPECT_FALSE(pack(b).empty());
 }
 
 TEST_F(AGX3PackBinary, UniformMovesAndImageReadsStayLowUnderPressure)
@@ -6247,18 +6254,23 @@ TEST_F(AGX3PackBinary, ImageWriteOperandsStayLowUnderPressure)
 
       agx_ra(b->shader);
 
-      /* imgwci stages data and coordinates through seven-bit COPY sources and
-       * names its record index in a seven-bit field. */
-      const std::vector<unsigned> low =
-         split ? std::vector<unsigned>{0, 1, 4, 5, 6, 7, 8}
-               : std::vector<unsigned>{0, 1, 4};
-      for (unsigned s : low) {
+      /* AGX3B imgwci stages data and 2D coordinates through eight-bit COPY
+       * (0..255) and names its record index (src[4]) in f92 (0..191). */
+      const std::vector<unsigned> staged =
+         split ? std::vector<unsigned>{0, 1, 5, 6, 7, 8}
+               : std::vector<unsigned>{0, 1};
+      for (unsigned s : staged) {
          ASSERT_EQ(write->src[s].type, AGX_INDEX_REGISTER) << "src " << s;
+         EXPECT_GE(write->src[s].value, 128u) << "src " << s;
          EXPECT_LE(write->src[s].value + agx_size_align_16(write->src[s].size) *
                                             agx_channels(write->src[s]),
-                   128u)
+                   (unsigned)AGX3B_NUM_REGS)
             << "src " << s;
       }
+      ASSERT_EQ(write->src[4].type, AGX_INDEX_REGISTER);
+      EXPECT_LE(write->src[4].value + 2, 192u);
+      agx_lower_pseudo(b->shader);
+      EXPECT_FALSE(pack(b).empty());
    }
 }
 
@@ -6315,39 +6327,44 @@ TEST_F(AGX3PackBinary, ThreeJSVertexTextureCoordinatesStayLowUnderPressure)
 
    ASSERT_EQ(tex->op, AGX_OPCODE_TEXTURE_LOAD);
    ASSERT_EQ(tex->dest[0].type, AGX_INDEX_REGISTER);
+   EXPECT_LE(tex->dest[0].value + 8, 128u);
    ASSERT_EQ(tex->src[0].type, AGX_INDEX_REGISTER);
    EXPECT_EQ(tex->src[3].type, AGX_INDEX_REGISTER);
    EXPECT_EQ(tex->src[3].value, 172u);
-   EXPECT_LT(tex->src[0].value, 128u);
-   EXPECT_LE(tex->src[0].value + 4, 128u);
+   /* AGX3B 2D fetch coordinates stage through eight-bit COPY (0..255), so
+    * the coordinate COLLECT lands cleanly in the upper bank without evicting
+    * the live low bank. */
+   EXPECT_GE(tex->src[0].value, 128u);
+   EXPECT_LE(tex->src[0].value + 4, (unsigned)AGX3B_NUM_REGS);
 
    agx_lower_pseudo(b->shader);
    agx_opt_register_cache(b->shader);
    EXPECT_TRUE(tex->src[0].discard);
    EXPECT_FALSE(pack(b).empty());
 
-   /* The allocator repair must not widen TEX's seven-bit coordinate field.
-    * A precoloured reproduction of the captured bad physical instruction
-    * remains fail-closed. The independently grounded high descriptor stays
-    * legal only when the coordinate itself was allocated in the low bank. */
-   agx_builder *bad = builder(AGX_ISA_ENCODING_AGX3B);
-   bad->shader->stage = MESA_SHADER_VERTEX;
-   bad->shader->nir = rzalloc(mem_ctx, nir_shader);
-   bad->shader->nir->info.stage = MESA_SHADER_VERTEX;
-   agx_index bad_dest = agx_register(0, AGX_SIZE_32);
-   agx_index bad_coord = agx_register(140, AGX_SIZE_32);
-   bad_dest.channels_m1 = 3;
-   bad_coord.channels_m1 = 1;
-   bad_coord.discard = true;
-   agx_instr *bad_tex = agx_texture_sample_to(
-      bad, bad_dest, bad_coord, agx_immediate(0), agx_immediate(0),
-      agx_register(172, AGX_SIZE_64), agx_immediate(0), agx_null(),
-      AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false, false, false,
-      AGX_GATHER_NONE, false);
-   bad_tex->op = AGX_OPCODE_TEXTURE_LOAD;
-   bad_tex->mask = 15;
-   agx_stop(bad);
-   EXPECT_TRUE(pack(bad, false).empty());
+   /* Eight-bit COPY stages r140 directly on AGX3B; coordinates past half 255
+    * remain fail-closed. */
+   for (unsigned coord_reg : {140u, 256u}) {
+      agx_builder *phys = builder(AGX_ISA_ENCODING_AGX3B);
+      phys->shader->stage = MESA_SHADER_VERTEX;
+      phys->shader->nir = rzalloc(mem_ctx, nir_shader);
+      phys->shader->nir->info.stage = MESA_SHADER_VERTEX;
+      agx_index phys_dest = agx_register(0, AGX_SIZE_32);
+      agx_index phys_coord = agx_register(0, AGX_SIZE_32);
+      phys_coord.value = coord_reg;
+      phys_dest.channels_m1 = 3;
+      phys_coord.channels_m1 = 1;
+      phys_coord.discard = true;
+      agx_instr *phys_tex = agx_texture_sample_to(
+         phys, phys_dest, phys_coord, agx_immediate(0), agx_immediate(0),
+         agx_register(172, AGX_SIZE_64), agx_immediate(0), agx_null(),
+         AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0, false, false, false,
+         AGX_GATHER_NONE, false);
+      phys_tex->op = AGX_OPCODE_TEXTURE_LOAD;
+      phys_tex->mask = 15;
+      agx_stop(phys);
+      EXPECT_EQ(pack(phys, coord_reg < 256u).empty(), coord_reg >= 256u);
+   }
 }
 
 TEST_F(AGX3PackBinary, TextureResultShuffleKeepsHalfCopiesInLowBank)
@@ -7407,9 +7424,9 @@ TEST_F(AGX3PackBinary, Implicit2DCoordinateCopySourceBank)
 {
    const auto enc = AGX_ISA_ENCODING_AGX3B;
 
-   /* The first pair is the exact current GTK component-transfer placement;
-    * the second ends on the last two legal COPY source halves. */
-   for (const unsigned source : {84u, 124u}) {
+   /* Cover the GTK component-transfer placement, the old 7-bit edge, the
+    * first upper-bank pair, and the last legal eight-bit COPY pair (252/254). */
+   for (const unsigned source : {84u, 124u, 128u, 252u}) {
       agx_builder *b = builder(enc);
       b->shader->stage = MESA_SHADER_FRAGMENT;
       key.no_stop = true;
@@ -7457,13 +7474,13 @@ TEST_F(AGX3PackBinary, Implicit2DCoordinateCopySourceBank)
       EXPECT_EQ(pack(b), want);
    }
 
-   /* Half 128 used to be masked onto half 0 by the low-level composer. The
-    * complete post-RA instruction must now fail closed. */
+   /* Halves >= 256 exceed the eight-bit COPY source field and fail closed. */
    agx_builder *b = builder(enc);
    b->shader->stage = MESA_SHADER_FRAGMENT;
    key.no_stop = true;
    agx_index dest = agx_register(8, AGX_SIZE_32);
-   agx_index coord = agx_register(128, AGX_SIZE_32);
+   agx_index coord = agx_register(0, AGX_SIZE_32);
+   coord.value = 256;
    dest.channels_m1 = 3;
    coord.channels_m1 = 1;
    coord.discard = true;
@@ -20432,18 +20449,22 @@ TEST_F(AGX3PackBinary, ArrayDriverLayerAcceptsHighRegistersWithoutWrap)
    append(want, bytes, len);
    EXPECT_EQ(pack(b), want);
 
-   agx_builder *bad = builder(enc);
-   bad->shader->stage = MESA_SHADER_FRAGMENT;
-   agx_index wrapped = agx_register(124, AGX_SIZE_32);
-   wrapped.channels_m1 = 2;
-   I = agx_texture_sample_to(
-      bad, dest, wrapped, agx_immediate(0), agx_immediate(0),
-      agx_register(12, AGX_SIZE_64), agx_register(16, AGX_SIZE_64),
-      agx_null(), AGX_DIM_2D_ARRAY, AGX_LOD_MODE_AUTO_LOD, 0, false,
-      false, false, AGX_GATHER_NONE, false);
-   I->mask = 15;
-   agx_stop(bad);
-   EXPECT_TRUE(pack(bad, false).empty());
+   /* AGX3B reaches layer halves 128..190 through PACK_SMPIR's 192-half domain
+    * and rejects layer >= 192 (coord base 188 -> layer half 192). */
+   for (unsigned base : {124u, 184u, 188u}) {
+      agx_builder *probe = builder(enc);
+      probe->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_index wrapped = agx_register(base, AGX_SIZE_32);
+      wrapped.channels_m1 = 2;
+      I = agx_texture_sample_to(
+         probe, dest, wrapped, agx_immediate(0), agx_immediate(0),
+         agx_register(12, AGX_SIZE_64), agx_register(16, AGX_SIZE_64),
+         agx_null(), AGX_DIM_2D_ARRAY, AGX_LOD_MODE_AUTO_LOD, 0, false,
+         false, false, AGX_GATHER_NONE, false);
+      I->mask = 15;
+      agx_stop(probe);
+      EXPECT_EQ(pack(probe, base + 4 < 192u).empty(), base + 4 >= 192u);
+   }
 }
 
 TEST_F(AGX3PackBinary, StorageImageWriteMatchesNativeWithReadyOrSlot1Data)
@@ -29709,7 +29730,9 @@ TEST_F(AGX3PackBinary, StageCacheDoesNotOverlapLivePublication)
       agx_stop(b);
 
       agx_block *block = agx_start_block(b->shader);
-      EXPECT_EQ(agx3_m5_next_array_sample(block, array0, true), nullptr);
+      EXPECT_EQ(agx3_m5_next_array_sample(AGX_ISA_ENCODING_AGX3B, block, array0,
+                                          true),
+                nullptr);
       EXPECT_FALSE(pack(b).empty()) << agx3_last_pack_refusal();
    }
 

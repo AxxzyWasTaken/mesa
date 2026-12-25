@@ -292,10 +292,14 @@ split_test_registers(agx_builder *b, agx_instr *I, unsigned x, unsigned y,
    fetch->nr_srcs = 8;
    fetch->dest[0] = I->dest[0];
    memcpy(fetch->src, I->src, 6 * sizeof(agx_index));
-   fetch->src[0] = agx_register(x, AGX_SIZE_32);
-   fetch->src[6] = agx_register(y, AGX_SIZE_32);
-   fetch->src[7] = I->dim != AGX_DIM_2D ? agx_register(sample, AGX_SIZE_32)
-                                        : agx_null();
+   auto raw_reg = [](unsigned val) {
+      agx_index r = agx_register(0, AGX_SIZE_32);
+      r.value = val;
+      return r;
+   };
+   fetch->src[0] = raw_reg(x);
+   fetch->src[6] = raw_reg(y);
+   fetch->src[7] = I->dim != AGX_DIM_2D ? raw_reg(sample) : agx_null();
    fetch->agx3_split_coords = true;
    agx_cursor cursor = agx_before_instr(I);
    agx_builder_insert(&cursor, fetch);
@@ -585,14 +589,26 @@ TEST(AGX3FetchBanks, SplitCoordinatesAGX3B)
       EXPECT_NE(scattered, vector);
       EXPECT_FALSE(
          split_test_pack(dim, 40, 40, 40, false, AGX_ISA_ENCODING_AGX3B).empty());
-      /* AGX3B stages split coordinates with seven-bit COPY: >= 128 refuses. */
-      EXPECT_TRUE(
+      /* AGX3B stages split x/y with eight-bit COPY (0..254, >= 256 refuses)
+       * and 2D_MS/2D_ARRAY third coords with PACK_SMPIR (0..190, >= 192
+       * refuses). */
+      EXPECT_FALSE(
          split_test_pack(dim, 128, 20, 60, false, AGX_ISA_ENCODING_AGX3B).empty());
+      EXPECT_FALSE(
+         split_test_pack(dim, 254, 252, 60, false, AGX_ISA_ENCODING_AGX3B).empty());
       EXPECT_TRUE(
-         split_test_pack(dim, 20, 128, 60, false, AGX_ISA_ENCODING_AGX3B).empty());
+         split_test_pack(dim, 256, 20, 60, false, AGX_ISA_ENCODING_AGX3B).empty());
+      EXPECT_TRUE(
+         split_test_pack(dim, 20, 256, 60, false, AGX_ISA_ENCODING_AGX3B).empty());
       if (dim != AGX_DIM_2D) {
-         EXPECT_TRUE(
+         EXPECT_FALSE(
             split_test_pack(dim, 20, 22, 128, false, AGX_ISA_ENCODING_AGX3B)
+               .empty());
+         EXPECT_FALSE(
+            split_test_pack(dim, 20, 22, 190, false, AGX_ISA_ENCODING_AGX3B)
+               .empty());
+         EXPECT_TRUE(
+            split_test_pack(dim, 20, 22, 192, false, AGX_ISA_ENCODING_AGX3B)
                .empty());
       }
    }
@@ -700,7 +716,7 @@ TEST(AGX3FetchBanks, SplitSampleCoordinatesStageLikeVector)
     * the reference may have discarded it. */
    EXPECT_TRUE(split_test_pack_sample(30, 11, 30).empty());
 
-   /* AGX3B split 2D samples stage with seven-bit COPY and refuse >= 128. */
+   /* AGX3B split 2D samples stage with eight-bit COPY (0..254) and refuse >= 256. */
    for (int reference : {-1, 30}) {
       SCOPED_TRACE(reference);
       const std::vector<uint8_t> vector =
@@ -713,8 +729,16 @@ TEST(AGX3FetchBanks, SplitSampleCoordinatesStageLikeVector)
       EXPECT_FALSE(
          split_test_pack_sample(21, 21, reference, true, AGX_ISA_ENCODING_AGX3B)
             .empty());
-      EXPECT_TRUE(
+      EXPECT_FALSE(
          split_test_pack_sample(64, 11, reference, false, AGX_ISA_ENCODING_AGX3B)
+            .empty());
+      EXPECT_FALSE(
+         split_test_pack_sample(127, 126, reference, false,
+                                AGX_ISA_ENCODING_AGX3B)
+            .empty());
+      EXPECT_TRUE(
+         split_test_pack_sample(128, 11, reference, false,
+                                AGX_ISA_ENCODING_AGX3B)
             .empty());
    }
    EXPECT_TRUE(
@@ -884,15 +908,34 @@ TEST(AGX3FetchBanks, SplitSample3DAnd2DArrayStageLikeVector)
             EXPECT_EQ(scattered.size(), vector.size());
             EXPECT_NE(scattered, vector);
 
-            /* Third coordinate (layer / z) stays in the seven-bit GPR bank on
-             * both encodings; x and y may sit above 128 on AGX3C only. */
-            EXPECT_TRUE(split_test_pack_sample3(dim, 21, 9, 64, -1, reg_lod,
-                                                AGX_LOD_MODE_LOD_MIN, false,
-                                                enc)
-                           .empty());
+            /* Third coordinate (layer / z) stays below 128 on AGX3C; on AGX3B
+             * 3D z uses eight-bit COPY (< 256) and 2D_ARRAY layer uses
+             * PACK_SMPIR (< 192). x and y reach the upper bank on both. */
+            if (enc == AGX_ISA_ENCODING_AGX3C) {
+               EXPECT_TRUE(split_test_pack_sample3(dim, 21, 9, 64, -1, reg_lod,
+                                                   AGX_LOD_MODE_LOD_MIN, false,
+                                                   enc)
+                              .empty());
+            } else {
+               const unsigned max_z_word = dim == AGX_DIM_3D ? 127u : 95u;
+               EXPECT_FALSE(split_test_pack_sample3(dim, 21, 9, 64, -1, reg_lod,
+                                                    AGX_LOD_MODE_LOD_MIN, false,
+                                                    enc)
+                               .empty());
+               EXPECT_FALSE(split_test_pack_sample3(dim, 21, 9, max_z_word, -1,
+                                                    reg_lod,
+                                                    AGX_LOD_MODE_LOD_MIN, false,
+                                                    enc)
+                               .empty());
+               EXPECT_TRUE(split_test_pack_sample3(dim, 21, 9, max_z_word + 1,
+                                                   -1, reg_lod,
+                                                   AGX_LOD_MODE_LOD_MIN, false,
+                                                   enc)
+                              .empty());
+            }
             const std::vector<uint8_t> high_xy = split_test_pack_sample3(
                dim, 100, 75, 15, -1, reg_lod, AGX_LOD_MODE_LOD_MIN, true, enc);
-            EXPECT_EQ(high_xy.empty(), enc == AGX_ISA_ENCODING_AGX3B);
+            EXPECT_FALSE(high_xy.empty());
 
             /* Overlap between a split coordinate and register LOD refuses. */
             if (reg_lod >= 0) {
@@ -1262,10 +1305,25 @@ TEST(AGX3FetchBanks, SplitImageLoadAnd3DFetchStageLikeVector)
          ASSERT_FALSE(scat.empty());
          EXPECT_EQ(scat.size(), vec.size());
          EXPECT_NE(scat, vec);
-         EXPECT_TRUE(split_test_pack_fetch_op(AGX_OPCODE_TEXTURE_LOAD,
-                                              AGX_DIM_3D, 20, 22, 128, reg_lod,
-                                              false, enc)
-                        .empty());
+         if (enc == AGX_ISA_ENCODING_AGX3C) {
+            EXPECT_TRUE(split_test_pack_fetch_op(AGX_OPCODE_TEXTURE_LOAD,
+                                                 AGX_DIM_3D, 20, 22, 128,
+                                                 reg_lod, false, enc)
+                           .empty());
+         } else {
+            EXPECT_FALSE(split_test_pack_fetch_op(AGX_OPCODE_TEXTURE_LOAD,
+                                                  AGX_DIM_3D, 20, 22, 128,
+                                                  reg_lod, false, enc)
+                            .empty());
+            EXPECT_FALSE(split_test_pack_fetch_op(AGX_OPCODE_TEXTURE_LOAD,
+                                                  AGX_DIM_3D, 20, 22, 254,
+                                                  reg_lod, false, enc)
+                            .empty());
+            EXPECT_TRUE(split_test_pack_fetch_op(AGX_OPCODE_TEXTURE_LOAD,
+                                                 AGX_DIM_3D, 20, 22, 256,
+                                                 reg_lod, false, enc)
+                           .empty());
+         }
          if (reg_lod) {
             EXPECT_TRUE(split_test_pack_fetch_op(AGX_OPCODE_TEXTURE_LOAD,
                                                  AGX_DIM_3D, 100, 22, 24, true,
