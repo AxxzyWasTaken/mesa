@@ -316,6 +316,85 @@ test_pending_timestamp_before_query_reset(bool stamp_copy)
    util_dynarray_fini(&cmd.sync_pass_records);
 }
 
+/* A barrier after an occlusion query pass writes the query availability in a
+ * stream that only query commands wait for. A deferred clear must not be
+ * filled there: the next render pass would not wait for the fill. */
+static void
+test_oq_pending_after_clear(void)
+{
+   struct hk_device dev = {0};
+   dev.dev.chip = AGX_CHIP_G17S;
+   dev.dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                             DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+   struct hk_cmd_pool pool = {0};
+   list_inithead(&pool.free_cs);
+   struct hk_cmd_buffer cmd = {0};
+   cmd.vk.base.device = &dev.vk;
+   cmd.vk.pool = &pool.vk;
+   list_inithead(&cmd.control_streams);
+   uint8_t roots[2 * HK_G17P_VDM_ROOT_SIZE + 5 * HK_M5_CDM_ROOT_SIZE];
+   cmd.uploader.streams.map = roots;
+   cmd.uploader.streams.capacity = sizeof(roots);
+
+   struct hk_cs *query_render = record_render(&cmd);
+   query_render->oq_pending[0] = (struct hk_oq_pending){
+      .avail_addr = 0x1000,
+      .handle = 1,
+      .avail_size = 4,
+   };
+   query_render->oq_pending_count = 1;
+   cmd.state.oq_pending_render = query_render;
+
+   struct hk_image img = {0};
+   img.vk.image_type = VK_IMAGE_TYPE_2D;
+   img.vk.extent = (VkExtent3D){4, 4, 1};
+   img.vk.array_layers = img.vk.mip_levels = 1;
+   img.vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   img.plane_count = 1;
+   img.planes[0].layout = (struct ail_layout){
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .tiling = AIL_TILING_TWIDDLED,
+      .sample_count_sa = 1,
+      .layer_stride_B = 64,
+      .level_offsets_B = {0, 64},
+   };
+   cmd.state.deferred_clear[cmd.state.deferred_clear_count++] =
+      (struct hk_deferred_clear){.image = &img,
+                                 .aspects = VK_IMAGE_ASPECT_COLOR_BIT};
+
+   const VkMemoryBarrier2 bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
+   };
+   const VkDependencyInfo info = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &bar,
+   };
+   last_fill_cs = NULL;
+   hk_sync_pipeline_barrier_info(&cmd, &info, false);
+   assert(!vk_command_buffer_has_error(&cmd.vk));
+   assert(!cmd.state.oq_pending_render);
+   assert(!last_fill_cs && cmd.state.deferred_clear_count == 1);
+   assert(!cmd.state.deferred_clear_hold);
+
+   hk_flush_deferred_clears(&cmd);
+   assert(cmd.state.deferred_clear_count == 0);
+   assert(last_fill_cs && (last_fill_cs->sync.kind & HK_SYNC_XFER));
+   struct hk_cs *render = record_render(&cmd);
+   assert(render->sync.dep[HK_SYNC_CDM].cut == last_fill_cs);
+
+   list_for_each_entry_safe(struct hk_cs, cs, &cmd.control_streams, node) {
+      list_del(&cs->node);
+      hk_cs_destroy(cs);
+   }
+   assert(list_is_empty(&pool.free_cs));
+   util_dynarray_fini(&cmd.sync_pass_records);
+}
+
 static void
 test_g18g_deferred_clear_and_empty_render(void)
 {
@@ -6260,6 +6339,7 @@ main(void)
    test_query_after_clear(false, true);
    test_pending_timestamp_before_query_reset(false);
    test_pending_timestamp_before_query_reset(true);
+   test_oq_pending_after_clear();
    test_g18g_deferred_clear_and_empty_render();
    test_rphead_large_undef_alias_batch();
    test_empty_clear_pass_folding();
