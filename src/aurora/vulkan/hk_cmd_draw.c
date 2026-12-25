@@ -16038,28 +16038,32 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       draw = hk_draw_without_restart(cmd, draw, 1);
 
    /* Setup grids */
-   if (agx_is_indirect(draw.b)) {
+   struct libagx_tess_setup_indirect_args tsi = {0};
+   const bool is_indirect = agx_is_indirect(draw.b);
+   if (is_indirect) {
       perf_debug(cmd, "Indirect tessellation");
 
-      struct libagx_tess_setup_indirect_args args = {
+      tsi = (struct libagx_tess_setup_indirect_args){
          .p = state,
          .grids = gfx->tess.grids,
          .indirect = draw.b.ptr,
          .vp = gfx->descriptors.root.draw.vertex_params,
          .vertex_outputs = vs->b.info.outputs,
-         .tcs_statistic = hk_pipeline_stat_addr(
-            cmd,
-            VK_QUERY_PIPELINE_STATISTIC_TESSELLATION_CONTROL_SHADER_PATCHES_BIT),
+         .tcs_statistic = tcs_stat,
       };
 
       if (draw.indexed) {
-         args.in_index_buffer = draw.index_buffer;
-         args.in_index_size_B = agx_index_size_to_B(draw.index_size);
-         args.in_index_buffer_range_el = agx_draw_index_range_el(draw);
+         tsi.in_index_buffer = draw.index_buffer;
+         tsi.in_index_size_B = agx_index_size_to_B(draw.index_size);
+         tsi.in_index_buffer_range_el = agx_draw_index_range_el(draw);
       }
 
-      libagx_tess_setup_indirect_struct(cmd, agx_1d(1),
-                                        AGX_BARRIER_ALL | AGX_PREGFX, args);
+      if (!batch) {
+         libagx_tess_setup_indirect_struct(cmd, agx_1d(1),
+                                           AGX_BARRIER_ALL | AGX_PREGFX, tsi);
+      } else {
+         assert(!hk_stat_enabled(tcs_stat));
+      }
 
       uint32_t grid_stride = sizeof(uint32_t) * 6;
       grid_vs = agx_grid_indirect_local(gfx->tess.grids + 0 * grid_stride);
@@ -16082,8 +16086,8 @@ hk_launch_tess(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    if (batch) {
-      hk_launch_tess_batched(cmd, vs, tcs, grid_vs, grid_tcs, grid_tess, info,
-                             state);
+      hk_launch_tess_batched(cmd, is_indirect ? &tsi : NULL, vs, tcs, grid_vs,
+                             grid_tcs, grid_tess, info, state);
    } else if (agx_chip_agx3_path(dev->dev.chip)) {
       cs = hk_refresh_pre_gfx_cs(cmd, cs);
       if (!cs)

@@ -79,7 +79,10 @@ hk_g17p_prewarm_poly_kernels(struct hk_device *dev)
    PREWARM(LIBAGX_PREFIX_SUM_GEOM, libagx_prefix_sum_geom_args);
    PREWARM(LIBAGX_PREFIX_SUM_TESS_0, libagx_prefix_sum_tess_args);
    PREWARM(LIBAGX_PREFIX_SUM_TESS_1, libagx_prefix_sum_tess_args);
+   PREWARM(LIBAGX_PREFIX_SUM_TESS_BATCH, libagx_prefix_sum_tess_batch_args);
    PREWARM(LIBAGX_TESS_SETUP_INDIRECT, libagx_tess_setup_indirect_args);
+   PREWARM(LIBAGX_TESS_SETUP_INDIRECT_BATCH,
+           libagx_tess_setup_indirect_batch_args);
    PREWARM(LIBAGX_TESS_ISOLINE_0, libagx_tess_isoline_args);
    PREWARM(LIBAGX_TESS_ISOLINE_1, libagx_tess_isoline_args);
    PREWARM(LIBAGX_TESS_TRI_0, libagx_tess_tri_args);

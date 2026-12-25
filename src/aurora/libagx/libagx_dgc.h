@@ -1175,6 +1175,20 @@ struct libagx_gs_setup_indirect_job {
 static_assert(sizeof(struct libagx_gs_setup_indirect_job) == 72,
               "GS indirect setup job host/device ABI");
 
+/* Batched indirect tessellation setup job (libagx_tess_setup_indirect_batch). */
+struct libagx_tess_setup_indirect_job {
+   uint64_t p;
+   uint64_t grids;
+   uint64_t vp;
+   uint64_t indirect;
+   uint64_t in_index_buffer;
+   uint64_t vertex_outputs;
+   uint32_t in_index_buffer_range_el;
+   uint32_t in_index_size_B;
+};
+static_assert(sizeof(struct libagx_tess_setup_indirect_job) == 56,
+              "Tessellation indirect setup job host/device ABI");
+
 static inline void
 libagx_g17p_patch_mesh_skip_one(CONST struct libagx_g17p_mesh_skip_job *job)
 {

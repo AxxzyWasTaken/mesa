@@ -8475,7 +8475,9 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          return NULL;
    }
    if (compute && *ptr && unlikely((*ptr)->dgc_patch_pending.count) &&
-       !cmd->state.dgc_patch_recording && !cmd->state.vdm_truncate_recording) {
+       !cmd->state.dgc_patch_recording && !cmd->state.vdm_truncate_recording &&
+       !cmd->tess_batch.recording && !cmd->gs_batch.recording &&
+       !cmd->mesh_cons_batch.recording) {
       hk_flush_dgc_patch_pending(cmd, *ptr);
       if (vk_command_buffer_has_error(&cmd->vk))
          return NULL;
