@@ -19057,8 +19057,42 @@ test_buffer_barrier_overlap_and_va_deferral(void)
       cb_dis->state.gfx.index.buffer.addr = buf_b.vk.device_address + 0x2000;
       cb_dis->state.gfx.index.buffer.range = 0x1000;
       hk_note_pre_raster_images_ex(cb_dis, r_dis, true);
-      hk_sync_vertex_indirect_range(cb_dis, r_dis,
-                                    buf_b.vk.device_address + 0x4000, 64);
+      hk_sync_vertex_indirect_range_checked(
+         cb_dis, r_dis, buf_b.vk.device_address + 0x4000, 64);
+      T("first disjoint draw caches checked VB/IB/indirect state",
+        r_dis->sync.vtx_vb_checked &&
+        r_dis->sync.vtx_vb_checked_gen == cb_dis->state.gfx.vertex_buffer_generation &&
+        r_dis->sync.vtx_ib_checked &&
+        r_dis->sync.vtx_ib_checked_addr == cb_dis->state.gfx.index.buffer.addr &&
+        r_dis->sync.vtx_ib_checked_range == cb_dis->state.gfx.index.buffer.range &&
+        r_dis->sync.vtx_ind_checked &&
+        r_dis->sync.vtx_vb_def_gen == cb_dis->sync.def_buf_barrier_gen &&
+        r_dis->sync.vtx_ind_def_gen == cb_dis->sync.def_buf_barrier_gen &&
+        !hk_sync_vtx_vb_ranges_need_check(cb_dis, r_dis, true) &&
+        !hk_sync_vtx_vb_ranges_need_check(cb_dis, r_dis, false) &&
+        !hk_sync_vtx_ind_range_need_check(cb_dis, r_dis,
+                                          buf_b.vk.device_address + 0x4000,
+                                          64));
+      {
+         /* Probe: shifting the range without bumping def_buf_barrier_gen must
+          * not be observed by repeated unchanged draws (proves zero re-scan). */
+         const uint64_t orig_lo = cb_dis->sync.def_buf_barriers[0].lo;
+         const uint64_t orig_hi = cb_dis->sync.def_buf_barriers[0].hi;
+         cb_dis->sync.def_buf_barriers[0].lo = buf_b.vk.device_address;
+         cb_dis->sync.def_buf_barriers[0].hi = buf_b.vk.device_address + 0x5000;
+         hk_note_pre_raster_images_ex(cb_dis, r_dis, true);
+         hk_sync_vertex_vb_ranges(cb_dis, r_dis, true);
+         hk_sync_vertex_indirect_range_checked(
+            cb_dis, r_dis, buf_b.vk.device_address + 0x4000, 64);
+         hk_sync_vertex_indirect_range(
+            cb_dis, r_dis, buf_b.vk.device_address + 0x4000, 64);
+         T("repeated unchanged draws skip range scan",
+           r_dis->sync.dep_ta[HK_SYNC_CDM].cut == NULL &&
+           r_dis->sync.vtx_vb_def_mask == 0 &&
+           r_dis->sync.vtx_ind_def_mask == 0);
+         cb_dis->sync.def_buf_barriers[0].lo = orig_lo;
+         cb_dis->sync.def_buf_barriers[0].hi = orig_hi;
+      }
       struct hk_queue *q_dis = new_queue(true);
       T("disjoint VB/IB/indirect resolves", submit(q_dis, cb_dis));
       T("disjoint VB/IB/indirect stays TA-split",
@@ -19075,11 +19109,16 @@ test_buffer_barrier_overlap_and_va_deferral(void)
       cb_reb->state.gfx.bound_vb_mask = BITFIELD_BIT(0);
       cb_reb->state.gfx.vb[0].addr = buf_b.vk.device_address;
       cb_reb->state.gfx.vb[0].range = 0x1000;
+      cb_reb->state.gfx.vertex_buffer_generation++;
       hk_note_pre_raster_images_ex(cb_reb, r_reb, false);
       T("first draw with disjoint VB does not stall TA",
-        r_reb->sync.dep_ta[HK_SYNC_CDM].cut == NULL);
+        r_reb->sync.dep_ta[HK_SYNC_CDM].cut == NULL &&
+        !hk_sync_vtx_vb_ranges_need_check(cb_reb, r_reb, false));
       cb_reb->state.gfx.vb[0].addr = buf_a.vk.device_address + 0x1800;
       cb_reb->state.gfx.vb[0].range = 0x400;
+      cb_reb->state.gfx.vertex_buffer_generation++;
+      T("VB rebind invalidates cached check",
+        hk_sync_vtx_vb_ranges_need_check(cb_reb, r_reb, false));
       hk_note_pre_raster_images_ex(cb_reb, r_reb, false);
       struct hk_queue *q_reb = new_queue(true);
       T("same-epoch overlapping VB rebind resolves", submit(q_reb, cb_reb));
@@ -19203,6 +19242,189 @@ test_buffer_barrier_overlap_and_va_deferral(void)
         r_f2->sync.resolved.prior[HK_SYNC_CDM] == 1 &&
         r_f2->sync.resolved.prior_ta[HK_SYNC_CDM] == 1 &&
         !r_f2->sync.resolved.ta_split);
+
+      /* (h) Non-indexed draw checking disjoint VB leaves IB unchecked; a
+       * subsequent indexed draw with an overlapping IB must check and stall. */
+      struct hk_cmd_buffer *cb_ni = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *c_ni = add(cb_ni, true);
+      hk_sync_pipeline_barrier_info(cb_ni, &dep_a, true);
+      struct hk_cs *r_ni = add(cb_ni, false);
+      cb_ni->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_vb;
+      cb_ni->state.gfx.bound_vb_mask = BITFIELD_BIT(0);
+      cb_ni->state.gfx.vb[0].addr = buf_b.vk.device_address;
+      cb_ni->state.gfx.vb[0].range = 0x1000;
+      cb_ni->state.gfx.index.buffer.addr = buf_a.vk.device_address + 0x1800;
+      cb_ni->state.gfx.index.buffer.range = 0x400;
+      cb_ni->state.gfx.vertex_buffer_generation++;
+      hk_note_pre_raster_images_ex(cb_ni, r_ni, false);
+      T("non-indexed draw caches VB only, keeps IB needing check",
+        r_ni->sync.dep_ta[HK_SYNC_CDM].cut == NULL &&
+        r_ni->sync.vtx_vb_checked && !r_ni->sync.vtx_ib_checked &&
+        !hk_sync_vtx_vb_ranges_need_check(cb_ni, r_ni, false) &&
+        hk_sync_vtx_vb_ranges_need_check(cb_ni, r_ni, true));
+      hk_note_pre_raster_images_ex(cb_ni, r_ni, true);
+      struct hk_queue *q_ni = new_queue(true);
+      T("non-indexed->indexed overlapping IB resolves", submit(q_ni, cb_ni));
+      T("non-indexed->indexed overlapping IB stalls TA",
+        r_ni->sync.dep_ta[HK_SYNC_CDM].cut == c_ni &&
+        !r_ni->sync.resolved.ta_split);
+
+      /* (i) Same-buffer IB size growth and offset shift re-check and stall. */
+      struct hk_cmd_buffer *cb_ibs = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *c_ibs = add(cb_ibs, true);
+      hk_sync_pipeline_barrier_info(cb_ibs, &dep_a, true);
+      struct hk_cs *r_ibs = add(cb_ibs, false);
+      cb_ibs->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_vb;
+      cb_ibs->state.gfx.bound_vb_mask = BITFIELD_BIT(0);
+      cb_ibs->state.gfx.vb[0].addr = buf_b.vk.device_address;
+      cb_ibs->state.gfx.vb[0].range = 0x1000;
+      cb_ibs->state.gfx.index.buffer.addr = buf_a.vk.device_address;
+      cb_ibs->state.gfx.index.buffer.range = 0x800; /* disjoint from [0x1000,0x3000) */
+      cb_ibs->state.gfx.vertex_buffer_generation++;
+      hk_note_pre_raster_images_ex(cb_ibs, r_ibs, true);
+      T("disjoint prefix IB stays TA-split and cached",
+        r_ibs->sync.dep_ta[HK_SYNC_CDM].cut == NULL &&
+        !hk_sync_vtx_vb_ranges_need_check(cb_ibs, r_ibs, true));
+      cb_ibs->state.gfx.index.buffer.range = 0x1800; /* same addr, now overlaps */
+      T("same-addr larger IB triggers re-check",
+        hk_sync_vtx_vb_ranges_need_check(cb_ibs, r_ibs, true));
+      hk_note_pre_raster_images_ex(cb_ibs, r_ibs, true);
+      struct hk_queue *q_ibs = new_queue(true);
+      T("same-addr larger IB resolves", submit(q_ibs, cb_ibs));
+      T("same-addr larger IB stalls TA",
+        r_ibs->sync.dep_ta[HK_SYNC_CDM].cut == c_ibs &&
+        !r_ibs->sync.resolved.ta_split);
+
+      /* (j) Appending a NEW deferred buffer barrier after a non-overlapping
+       * check bumps def_buf_barrier_gen and forces re-check for unchanged
+       * VB/IB and indirect ranges. */
+      VkBufferMemoryBarrier2 bmb_b = bmb_vb_ind;
+      bmb_b.buffer = hk_buffer_to_handle(&buf_b);
+      bmb_b.offset = 0;
+      bmb_b.size = 0x5000;
+      const VkDependencyInfo dep_b = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bmb_b,
+      };
+      struct hk_cmd_buffer *cb_add = timestamp_cmd(AGX_CHIP_G17P, true);
+      add(cb_add, true);
+      hk_sync_pipeline_barrier_info(cb_add, &dep_a, true);
+      const uint32_t gen_after_a = cb_add->sync.def_buf_barrier_gen;
+      struct hk_cs *r_add = add(cb_add, false);
+      cb_add->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_vb;
+      cb_add->state.gfx.bound_vb_mask = BITFIELD_BIT(0);
+      cb_add->state.gfx.vb[0].addr = buf_b.vk.device_address;
+      cb_add->state.gfx.vb[0].range = 0x1000;
+      cb_add->state.gfx.vertex_buffer_generation++;
+      hk_note_pre_raster_images_ex(cb_add, r_add, false);
+      hk_sync_vertex_indirect_range_checked(
+         cb_add, r_add, buf_b.vk.device_address + 0x4000, 64);
+      T("before 2nd barrier: unchanged VB and indirect are cached",
+        r_add->sync.dep_ta[HK_SYNC_CDM].cut == NULL &&
+        !hk_sync_vtx_vb_ranges_need_check(cb_add, r_add, false) &&
+        !hk_sync_vtx_ind_range_need_check(cb_add, r_add,
+                                          buf_b.vk.device_address + 0x4000,
+                                          64));
+      /* Add a 2nd compute producer + deferred barrier covering buf_b. */
+      struct hk_cs *c_add2 = add(cb_add, true);
+      hk_sync_pipeline_barrier_info(cb_add, &dep_b, true);
+      T("appending 2nd deferred barrier bumps def_buf_barrier_gen",
+        cb_add->sync.def_buf_barrier_count == 2 &&
+        cb_add->sync.def_buf_barrier_gen != gen_after_a &&
+        hk_sync_vtx_vb_ranges_need_check(cb_add, r_add, false) &&
+        hk_sync_vtx_ind_range_need_check(cb_add, r_add,
+                                         buf_b.vk.device_address + 0x4000, 64));
+      /* New render stream after c_add2 with unchanged VB0 (same gen) must
+       * also check cleanly (cross-CS + new barrier). */
+      struct hk_cs *r_add2 = add(cb_add, false);
+      T("new CS starts unchecked even with unchanged vertex_buffer_generation",
+        !r_add2->sync.vtx_vb_checked &&
+        hk_sync_vtx_vb_ranges_need_check(cb_add, r_add2, false));
+      hk_note_pre_raster_images_ex(cb_add, r_add2, false);
+      struct hk_queue *q_add = new_queue(true);
+      T("2nd deferred barrier overlapping unchanged VB resolves",
+        submit(q_add, cb_add));
+      T("2nd deferred barrier stalls TA on unchanged VB",
+        r_add2->sync.dep_ta[HK_SYNC_CDM].cut == c_add2 &&
+        !r_add2->sync.resolved.ta_split);
+
+      /* Same-CS re-check after appending 2nd barrier (e.g. inside an open pass
+       * or indirect range check) also triggers and stalls TA. */
+      struct hk_cmd_buffer *cb_ind2 = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *c_ind2 = add(cb_ind2, true);
+      hk_sync_pipeline_barrier_info(cb_ind2, &dep_a, true);
+      struct hk_cs *r_ind2 = add(cb_ind2, false);
+      hk_sync_vertex_indirect_range_checked(
+         cb_ind2, r_ind2, buf_b.vk.device_address + 0x4000, 64);
+      T("indirect range cached after first disjoint check",
+        r_ind2->sync.dep_ta[HK_SYNC_CDM].cut == NULL &&
+        !hk_sync_vtx_ind_range_need_check(cb_ind2, r_ind2,
+                                          buf_b.vk.device_address + 0x4000,
+                                          64));
+      hk_sync_pipeline_barrier_info(cb_ind2, &dep_b, true);
+      T("appending 2nd barrier invalidates cached indirect range on same CS",
+        hk_sync_vtx_ind_range_need_check(cb_ind2, r_ind2,
+                                         buf_b.vk.device_address + 0x4000, 64));
+      hk_sync_vertex_indirect_range_checked(
+         cb_ind2, r_ind2, buf_b.vk.device_address + 0x4000, 64);
+      T("same-CS re-checked indirect range stalls TA",
+        r_ind2->sync.dep_ta[HK_SYNC_CDM].cut == c_ind2);
+
+      /* (k) Stream merge, pass continuation, and reset fail closed cleanly. */
+      struct hk_cmd_buffer *cb_m = timestamp_cmd(AGX_CHIP_G17P, true);
+      add(cb_m, true);
+      hk_sync_pipeline_barrier_info(cb_m, &dep_a, true);
+      struct hk_cs *r_m1 = add(cb_m, false);
+      struct hk_cs *r_m2 = add(cb_m, false);
+      cb_m->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_vb;
+      cb_m->state.gfx.bound_vb_mask = BITFIELD_BIT(0);
+      cb_m->state.gfx.vb[0].addr = buf_b.vk.device_address;
+      cb_m->state.gfx.vb[0].range = 0x1000;
+      cb_m->state.gfx.index.buffer.addr = buf_b.vk.device_address + 0x2000;
+      cb_m->state.gfx.index.buffer.range = 0x1000;
+      cb_m->state.gfx.vertex_buffer_generation++;
+      hk_note_pre_raster_images_ex(cb_m, r_m1, true);
+      hk_sync_vertex_indirect_range_checked(
+         cb_m, r_m1, buf_b.vk.device_address + 0x4000, 64);
+      T("pre-merge stream has checked flags set",
+        r_m1->sync.vtx_vb_checked && r_m1->sync.vtx_ib_checked &&
+        r_m1->sync.vtx_ind_checked);
+      hk_sync_merge(cb_m, r_m1, r_m2);
+      list_del(&r_m2->node);
+      T("hk_sync_merge clears checked flags",
+        !r_m1->sync.vtx_vb_checked && !r_m1->sync.vtx_ib_checked &&
+        !r_m1->sync.vtx_ind_checked &&
+        hk_sync_vtx_vb_ranges_need_check(cb_m, r_m1, true));
+      hk_note_pre_raster_images_ex(cb_m, r_m1, true);
+      hk_sync_merge_rendering(cb_m, r_m1);
+      T("hk_sync_merge_rendering clears checked flags",
+        !r_m1->sync.vtx_vb_checked && !r_m1->sync.vtx_ib_checked &&
+        !r_m1->sync.vtx_ind_checked);
+      hk_sync_reset(cb_m);
+      T("hk_sync_reset clears deferred buffer barriers and gen",
+        cb_m->sync.def_buf_barrier_count == 0 &&
+        cb_m->sync.def_buf_barrier_vb_mask == 0 &&
+        cb_m->sync.def_buf_barrier_ind_mask == 0 &&
+        cb_m->sync.def_buf_barrier_gen == 0);
+
+      /* (l) DGC with GPU-written VB/IB tokens fails closed to coarse sync. */
+      struct hk_cmd_buffer *cb_dgc = timestamp_cmd(AGX_CHIP_G17P, true);
+      struct hk_cs *c_dgc = add(cb_dgc, true);
+      hk_sync_pipeline_barrier_info(cb_dgc, &dep_a, true);
+      struct hk_cs *r_dgc = add(cb_dgc, false);
+      cb_dgc->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_vb;
+      cb_dgc->state.gfx.bound_vb_mask = 0;
+      cb_dgc->state.generated.active = true;
+      cb_dgc->state.generated.vertex_bindings = BITFIELD_BIT(0);
+      hk_note_pre_raster_images_ex(cb_dgc, r_dgc, false);
+      cb_dgc->state.generated.active = false;
+      cb_dgc->state.generated.vertex_bindings = 0;
+      struct hk_queue *q_dgc = new_queue(true);
+      T("DGC raw VB token resolves", submit(q_dgc, cb_dgc));
+      T("DGC raw VB token fails closed and stalls TA",
+        r_dgc->sync.dep_ta[HK_SYNC_CDM].cut == c_dgc &&
+        !r_dgc->sync.resolved.ta_split);
    }
 }
 

@@ -866,11 +866,289 @@ test_primitive_bound(enum agx_chip chip, bool indexed)
    }
 }
 
+static void
+test_fast_draw_def_buf_range_cache(void)
+{
+   /* Helper: attach a preceding CDM stream + deferred placed-buffer barrier
+    * covering [barrier_lo, barrier_lo + barrier_sz) onto the fixture. */
+   struct hk_buffer vb_buf = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_BUFFER},
+         .device_address = UINT64_C(0x60000000),
+         .size = 0x10000,
+      },
+   };
+   struct hk_buffer ib_buf = {
+      .vk = {
+         .base = {.type = VK_OBJECT_TYPE_BUFFER},
+         .device_address = UINT64_C(0x10000000),
+         .size = 0x10000,
+      },
+   };
+
+   /* 1. Unchanged non-overlapping VB/IB on the fast direct draw path:
+    * Draw 1 scans once and caches; Draw 2..N stay O(1) and skip re-entry;
+    * rebinding VB to same buffer at larger size or different offset re-checks
+    * and stalls TA. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      struct test_fixture f;
+      fixture_init(&f);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+
+      struct hk_cs c0;
+      memset(&c0, 0, sizeof(c0));
+      c0.type = HK_CS_CDM;
+      cmd->current_cs.gfx = NULL;
+      cmd->current_cs.cs = &c0;
+      list_addtail(&c0.node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, &c0, &cmd->current_cs.cs, true);
+      cmd->current_cs.cs = NULL;
+
+      const VkBufferMemoryBarrier2 bmb = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+         .dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                          VK_ACCESS_2_INDEX_READ_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .buffer = hk_buffer_to_handle(&vb_buf),
+         .offset = 0x1000,
+         .size = 0x2000,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bmb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &dep, true);
+      CHECK(cmd->sync.def_buf_barrier_count == 1 &&
+            cmd->sync.def_buf_barrier_vb_mask == BITFIELD_BIT(0));
+
+      list_addtail(&f.cs.node, &cmd->control_streams);
+      cmd->current_cs.gfx = &f.cs;
+      hk_sync_stream_created(cmd, &f.cs, &cmd->current_cs.gfx, false);
+
+      /* Bind disjoint VB0 [0x60000000, +0x400) and IB0 [0x10000000, +0x400). */
+      const struct hk_addr_range vb0 = {vb_buf.vk.device_address, 0x400};
+      const struct hk_addr_range ib0 = {ib_buf.vk.device_address, 0x400};
+      hk_cmd_bind_vertex_buffer(cmd, 0, vb0);
+      gfx->descriptors.root.draw.attrib_base[0] = vb0.addr;
+      gfx->descriptors.root.draw.attrib_base[1] = vb0.addr + 16;
+      CHECK(hk_upload_usc_words(cmd, hw_vs, &f.linked_vs) != 0);
+      memset(fast, 0, sizeof(*fast));
+      CHECK(hk_agx3_push_bypass_ioto_prepare(cmd, hw_vs, &f.linked_vs, fast));
+      fast->hw_vs = hw_vs;
+      arm_fast_for_test(&f, AGX_INDEX_SIZE_U16, ib0, true);
+      fast->hw_vs = hw_vs;
+      gfx->dirty &= ~HK_DIRTY_VB;
+      gfx->root_vertex_buffer_generation = gfx->vertex_buffer_generation;
+
+      /* Draw 1 checks VB+IB, finds no overlap, and caches checked state. */
+      CHECK(hk_sync_vtx_vb_ranges_need_check(cmd, &f.cs, true));
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(f.cs.sync.dep_ta[HK_SYNC_CDM].cut == NULL);
+      CHECK(f.cs.sync.vtx_vb_checked && f.cs.sync.vtx_ib_checked);
+      CHECK(!hk_sync_vtx_vb_ranges_need_check(cmd, &f.cs, true));
+
+      /* Draw 2 with unchanged bindings must NOT re-enter the range scan.
+       * Probe by shifting the deferred range without bumping gen. */
+      const uint64_t orig_lo = cmd->sync.def_buf_barriers[0].lo;
+      const uint64_t orig_hi = cmd->sync.def_buf_barriers[0].hi;
+      cmd->sync.def_buf_barriers[0].lo = vb0.addr;
+      cmd->sync.def_buf_barriers[0].hi = vb0.addr + vb0.range;
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(f.cs.sync.dep_ta[HK_SYNC_CDM].cut == NULL);
+      CHECK(f.cs.sync.vtx_vb_def_mask == 0);
+      cmd->sync.def_buf_barriers[0].lo = orig_lo;
+      cmd->sync.def_buf_barriers[0].hi = orig_hi;
+
+      /* Rebind VB0 to SAME buffer: mode 0 = same offset + larger size;
+       * mode 1 = different offset overlapping [0x60001000, 0x60003000). */
+      const struct hk_addr_range vb_ov =
+         mode == 0 ? (struct hk_addr_range){vb_buf.vk.device_address, 0x1800}
+                   : (struct hk_addr_range){vb_buf.vk.device_address + 0x1800,
+                                            0x400};
+      hk_cmd_bind_vertex_buffer(cmd, 0, vb_ov);
+      CHECK(hk_sync_vtx_vb_ranges_need_check(cmd, &f.cs, true));
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(f.cs.sync.dep_ta[HK_SYNC_CDM].cut == &c0);
+      CHECK(f.cs.sync.vtx_vb_def_mask == BITFIELD_BIT(0));
+      CHECK(!hk_sync_vtx_vb_ranges_need_check(cmd, &f.cs, true));
+
+      fixture_fini(&f);
+   }
+
+   /* 2. IB rebind via hk_CmdBindIndexBuffer2KHR to same buffer at different
+    * offset or larger size re-checks on fast direct draw and stalls TA. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      struct test_fixture f;
+      fixture_init(&f);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+      struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+      struct hk_shader *hw_vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+
+      struct hk_cs c0;
+      memset(&c0, 0, sizeof(c0));
+      c0.type = HK_CS_CDM;
+      cmd->current_cs.gfx = NULL;
+      cmd->current_cs.cs = &c0;
+      list_addtail(&c0.node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, &c0, &cmd->current_cs.cs, true);
+      cmd->current_cs.cs = NULL;
+
+      const VkBufferMemoryBarrier2 bmb = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+         .dstAccessMask = VK_ACCESS_2_INDEX_READ_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .buffer = hk_buffer_to_handle(&ib_buf),
+         .offset = 0x1000,
+         .size = 0x2000,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bmb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &dep, true);
+
+      list_addtail(&f.cs.node, &cmd->control_streams);
+      cmd->current_cs.gfx = &f.cs;
+      hk_sync_stream_created(cmd, &f.cs, &cmd->current_cs.gfx, false);
+
+      const struct hk_addr_range vb0 = {vb_buf.vk.device_address, 0x400};
+      const struct hk_addr_range ib0 = {ib_buf.vk.device_address, 0x400};
+      hk_cmd_bind_vertex_buffer(cmd, 0, vb0);
+      hk_CmdBindIndexBuffer2KHR(hk_cmd_buffer_to_handle(cmd),
+                                hk_buffer_to_handle(&ib_buf), 0, 0x400,
+                                VK_INDEX_TYPE_UINT16);
+      vk_dynamic_graphics_state_clear_dirty(&cmd->vk.dynamic_graphics_state);
+      arm_fast_for_test(&f, AGX_INDEX_SIZE_U16, ib0, true);
+      fast->hw_vs = hw_vs;
+      gfx->dirty &= ~HK_DIRTY_VB;
+      gfx->root_vertex_buffer_generation = gfx->vertex_buffer_generation;
+
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(f.cs.sync.dep_ta[HK_SYNC_CDM].cut == NULL);
+      CHECK(!hk_sync_vtx_vb_ranges_need_check(cmd, &f.cs, true));
+
+      hk_CmdBindIndexBuffer2KHR(hk_cmd_buffer_to_handle(cmd),
+                                hk_buffer_to_handle(&ib_buf),
+                                mode == 0 ? 0 : 0x1800,
+                                mode == 0 ? 0x1800 : 0x400,
+                                VK_INDEX_TYPE_UINT16);
+      CHECK(hk_sync_vtx_vb_ranges_need_check(cmd, &f.cs, true));
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(f.cs.sync.dep_ta[HK_SYNC_CDM].cut == &c0);
+      CHECK(f.cs.sync.vtx_vb_def_mask == BITFIELD_BIT(0));
+
+      fixture_fini(&f);
+   }
+
+   /* 3. Secondary-CB invalidation (hk_cmd_invalidate_graphics_state) resets
+    * vertex_buffer_generation to 0 and MUST clear checked state on open,
+    * pass-merge, and suspended streams so a post-secondary VB bind reaching
+    * the same generation number cannot collide and skip checking. */
+   {
+      struct test_fixture f;
+      fixture_init(&f);
+      struct hk_cmd_buffer *cmd = &f.cmd;
+      struct hk_graphics_state *gfx = &cmd->state.gfx;
+
+      struct hk_cs c0, pm_cs, susp_cs;
+      memset(&c0, 0, sizeof(c0));
+      memset(&pm_cs, 0, sizeof(pm_cs));
+      memset(&susp_cs, 0, sizeof(susp_cs));
+      c0.type = HK_CS_CDM;
+      cmd->current_cs.gfx = NULL;
+      cmd->current_cs.cs = &c0;
+      list_addtail(&c0.node, &cmd->control_streams);
+      hk_sync_stream_created(cmd, &c0, &cmd->current_cs.cs, true);
+      cmd->current_cs.cs = NULL;
+
+      const VkBufferMemoryBarrier2 bmb = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+         .dstAccessMask = VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .buffer = hk_buffer_to_handle(&vb_buf),
+         .offset = 0x1000,
+         .size = 0x2000,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .bufferMemoryBarrierCount = 1,
+         .pBufferMemoryBarriers = &bmb,
+      };
+      hk_sync_pipeline_barrier_info(cmd, &dep, true);
+
+      list_addtail(&f.cs.node, &cmd->control_streams);
+      cmd->current_cs.gfx = &f.cs;
+      hk_sync_stream_created(cmd, &f.cs, &cmd->current_cs.gfx, false);
+
+      /* Pre-secondary: bind disjoint VB0 -> vertex_buffer_generation == 1. */
+      hk_cmd_bind_vertex_buffer(
+         cmd, 0, (struct hk_addr_range){vb_buf.vk.device_address, 0x400});
+      CHECK(gfx->vertex_buffer_generation == 1);
+      hk_note_pre_raster_images_ex(cmd, &f.cs, false);
+      CHECK(f.cs.sync.dep_ta[HK_SYNC_CDM].cut == NULL);
+      CHECK(f.cs.sync.vtx_vb_checked && f.cs.sync.vtx_vb_checked_gen == 1);
+
+      pm_cs.sync.vtx_vb_checked = true;
+      pm_cs.sync.vtx_ib_checked = true;
+      pm_cs.sync.vtx_ind_checked = true;
+      cmd->pass_merge.valid = true;
+      cmd->pass_merge.cs = &pm_cs;
+      susp_cs.sync.vtx_vb_checked = true;
+      susp_cs.sync.vtx_ib_checked = true;
+      susp_cs.sync.vtx_ind_checked = true;
+      cmd->suspended_pass.valid = true;
+      cmd->suspended_pass.cs = &susp_cs;
+
+      hk_cmd_invalidate_graphics_state(cmd);
+      CHECK(gfx->vertex_buffer_generation == 0);
+      CHECK(!f.cs.sync.vtx_vb_checked && !f.cs.sync.vtx_ib_checked &&
+            !f.cs.sync.vtx_ind_checked);
+      CHECK(!pm_cs.sync.vtx_vb_checked && !pm_cs.sync.vtx_ib_checked &&
+            !pm_cs.sync.vtx_ind_checked);
+      CHECK(!susp_cs.sync.vtx_vb_checked && !susp_cs.sync.vtx_ib_checked &&
+            !susp_cs.sync.vtx_ind_checked);
+
+      /* Post-secondary: bind OVERLAPPING VB0 -> vertex_buffer_generation == 1
+       * again! Must NOT collide with pre-secondary vtx_vb_checked_gen == 1. */
+      gfx->shaders[MESA_SHADER_VERTEX] = f.vs_api;
+      hk_cmd_bind_vertex_buffer(
+         cmd, 0,
+         (struct hk_addr_range){vb_buf.vk.device_address + 0x1800, 0x400});
+      CHECK(gfx->vertex_buffer_generation == 1);
+      CHECK(hk_sync_vtx_vb_ranges_need_check(cmd, &f.cs, false));
+      hk_note_pre_raster_images_ex(cmd, &f.cs, false);
+      CHECK(f.cs.sync.dep_ta[HK_SYNC_CDM].cut == &c0);
+
+      fixture_fini(&f);
+   }
+
+   printf("PASS test_fast_draw_def_buf_range_cache\n");
+}
+
 int
 main(void)
 {
    test_ib_rebinds();
    test_vb_rebinds_and_rollback();
+   test_fast_draw_def_buf_range_cache();
 
    static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
                                          AGX_CHIP_G17P, AGX_CHIP_G17S};

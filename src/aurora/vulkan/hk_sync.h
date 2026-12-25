@@ -870,6 +870,9 @@ struct hk_sync_stream {
     * so its vertex half joins req_vtx_indirect (narrowed DRAW_INDIRECT /
     * CONDITIONAL_RENDERING barriers) as of vtx_indirect_epoch. */
    bool vtx_indirect;
+   bool vtx_vb_checked;
+   bool vtx_ib_checked;
+   bool vtx_ind_checked;
    uint16_t dep_ta_img_prior;
    uint16_t dep_ta_cdm_img_prior;
    uint16_t vtx_vb_def_mask;
@@ -881,6 +884,14 @@ struct hk_sync_stream {
    uint32_t vtx_indirect_epoch;
    uint32_t vtx_vb_def_gen;
    uint32_t vtx_ind_def_gen;
+   /* Last VB generation / IB range / indirect range already scanned against
+    * def_buf_barriers[] at vtx_vb_def_gen / vtx_ind_def_gen so unchanged
+    * non-overlapping draws skip re-entering the range scan. */
+   uint64_t vtx_vb_checked_gen;
+   uint64_t vtx_ib_checked_addr;
+   uint64_t vtx_ib_checked_range;
+   uint64_t vtx_ind_checked_addr;
+   uint64_t vtx_ind_checked_size;
    uint64_t att_bloom;
    uint64_t vtx_img_bloom;
    uint64_t xfer_img_bloom;
@@ -1003,6 +1014,14 @@ hk_sync_stream_vtx_gates(const struct hk_sync_stream *stream)
    return (stream->vtx_mem ? HK_SYNC_GFX_VTX_MEM : 0) |
           (stream->vtx_vb ? HK_SYNC_GFX_VTX_VB : 0) |
           (stream->vtx_ubo ? HK_SYNC_GFX_VTX_UBO : 0);
+}
+
+static inline void
+hk_sync_reset_vtx_range_checked(struct hk_sync_stream *stream)
+{
+   stream->vtx_vb_checked = false;
+   stream->vtx_ib_checked = false;
+   stream->vtx_ind_checked = false;
 }
 
 /* The exclusion proof (struct hk_sync_att_list) applies to a render: a
