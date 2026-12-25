@@ -7532,10 +7532,10 @@ hk_pass_merge_expected(struct hk_cmd_buffer *cmd,
    const struct vk_image *imgs[HK_MAX_RTS + 2] = {0};
    uint8_t img_count = 0;
    const uint64_t bloom = hk_m5_ordered_att_bloom(
-      cmd, render, next, subset.color_added, &alias_gen, imgs, &img_count);
+      cmd, render, next, &subset, &alias_gen, imgs, &img_count);
    bool layout_proof =
       hk_pass_merge_resident_excludes_descriptors(chip, &prev_desc);
-   return !hk_m5_ordered_refusal(cmd, &prev_desc, &next_desc, render,
+   return !hk_m5_ordered_refusal(cmd, &prev_desc, &next_desc, &subset, render,
                                  m->att_available, imgs, img_count, bloom,
                                  &layout_proof);
 }
