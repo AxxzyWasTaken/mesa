@@ -1570,7 +1570,8 @@ hk_can_compress_create_info(const struct agx_device *dev, unsigned plane,
    const bool m5_storage =
       hk_m5_storage_compression_eligible(dev, plane, info, float_image_atomics);
    const bool g17p_storage_rt =
-      hk_g17p_storage_rt_compression_eligible(dev->chip, plane, info);
+      hk_g17p_storage_rt_compression_eligible_ex(dev->chip, plane, info,
+                                                 float_image_atomics);
    const bool g17p_shared =
       hk_g17p_shared_compression_eligible(dev->chip, plane, info);
    bool allow_agx3 =

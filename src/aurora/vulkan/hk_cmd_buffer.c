@@ -4212,11 +4212,8 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
                   &cmd->g17p_storage, image, bar,
                   cmd->vk.pool->queue_family_index, &acquire);
             if (op == HK_G17P_STORAGE_BAR_NONE) {
-               if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
-                   bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
-                  hk_g17p_storage_cmd_note_skipped_undef(
-                     cmd, image, &bar->subresourceRange);
-               }
+               hk_g17p_storage_cmd_note_skipped_barrier(
+                  cmd, image, bar, cmd->vk.pool->queue_family_index);
                continue;
             }
             if (cmd->g17p_storage.barrier_ops.size <

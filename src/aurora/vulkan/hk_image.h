@@ -185,6 +185,10 @@ struct hk_image {
    /* Atomic bitmask of mip levels (0..31) whose metadata across all array
     * layers is guaranteed tile_uncompressed and not re-compressed since. */
    uint32_t g17p_storage_uncomp_mips;
+   /* Atomic bitmask of array layers (0..63) of mip 0 whose metadata is
+    * guaranteed tile_uncompressed and not re-compressed since, enabling
+    * per-layer tracking on layered 2D arrays / cubemaps (array_layers <= 64). */
+   uint64_t g17p_storage_uncomp_layers_m0;
    /* Atomic 0/1: another live image overlapped this image's BO range. */
    uint32_t g17p_storage_has_va_alias;
 

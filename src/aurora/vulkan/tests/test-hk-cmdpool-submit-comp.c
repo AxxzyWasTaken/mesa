@@ -1283,10 +1283,10 @@ test_compression_admission(void)
                   VK_IMAGE_USAGE_SAMPLED_BIT,
       };
       assert(image_compresses(AGX_CHIP_G17S, &info));
-      /* Native HAL200 (G15/G16/G17P) compresses COLOR_ATTACHMENT | STORAGE
-       * (including ALIAS_BIT placed resources) via lazy decompression, while
-       * storage-only and disjoint images stay plain. */
-      assert(image_compresses(AGX_CHIP_G17P, &info));
+      /* Native HAL200 (G15/G16/G17P) compresses non-aliased COLOR_ATTACHMENT |
+       * STORAGE via lazy decompression, while ALIAS_BIT, storage-only, and
+       * disjoint images stay plain. */
+      assert(!image_compresses(AGX_CHIP_G17P, &info));
       VkImageCreateInfo non_alias = info;
       non_alias.flags &= ~VK_IMAGE_CREATE_ALIAS_BIT;
       assert(image_compresses(AGX_CHIP_G17P, &non_alias));

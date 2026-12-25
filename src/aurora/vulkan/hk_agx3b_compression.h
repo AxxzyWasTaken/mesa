@@ -486,8 +486,9 @@ hk_g17p_compression_eligible(enum agx_chip chip, unsigned plane,
  * Kept separate from hk_hal200_compression_eligible() so the pure non-storage
  * policy contract stays untouched. */
 static inline bool
-hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
-                                        const VkImageCreateInfo *info)
+hk_g17p_storage_rt_compression_eligible_ex(enum agx_chip chip, unsigned plane,
+                                           const VkImageCreateInfo *info,
+                                           bool float_image_atomics)
 {
    if (!agx_chip_native_agx3(chip) || plane != 0 || !info)
       return false;
@@ -510,20 +511,34 @@ hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
       next = following;
    }
 
+   /* Never compress raw image-atomic formats: R32_UINT and R32_SINT always
+    * support storage image atomics, and R32_SFLOAT supports them whenever
+    * float32 image atomics are enabled or a mutable view can reinterpret it
+    * as R32_UINT/R32_SINT (matching hk_m5_storage_compression_eligible()). */
+   if (info->format == VK_FORMAT_R32_UINT ||
+       info->format == VK_FORMAT_R32_SINT ||
+       (info->format == VK_FORMAT_R32_SFLOAT &&
+        (float_image_atomics ||
+         (info->flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT))))
+      return false;
+
    if (!hk_g17p_compression_color_format(info->format) &&
        !hk_g17p_compression_color_format_16b(info->format) &&
        info->format != VK_FORMAT_B10G11R11_UFLOAT_PACK32)
       return false;
 
-   /* VK_IMAGE_CREATE_ALIAS_BIT is admitted on Gen9: hk_g17p_storage_note_image_bind()
-    * tracks live overlapping memory bindings and promotes VA-aliased images out
-    * of dormant, layout-hidden, and demoted-uncompressed states so aliased
-    * storage accesses after a no-init VkMemoryBarrier2 always flush compressed
-    * tiles first. Descriptor-buffer capture/replay does not alter non-sparse
-    * image layout. */
+   /* VK_IMAGE_CREATE_ALIAS_BIT is excluded on Gen9: transient RT+UAV resource
+    * pools (e.g. Blender EEVEE TextureFromPool and D3D12 placed RT+UAV heaps)
+    * bind overlapping images to the same VkDeviceMemory, setting
+    * g17p_storage_has_va_alias and disabling layout hiding, adaptive demotion,
+    * and clean-barrier elision, which causes severe decompress/recompress
+    * thrashing. Committed non-aliased COLOR_ATTACHMENT | STORAGE targets stay
+    * compressed, and hk_g17p_storage_note_image_bind() keeps VA-alias tracking
+    * intact for imported/exported or disjoint-reused memory.
+    * Descriptor-buffer capture/replay does not alter non-sparse image layout. */
    const VkImageCreateFlags allowed_flags =
       VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT | VK_IMAGE_CREATE_ALIAS_BIT |
+      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
       VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
    const VkImageUsageFlags required_usage =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
@@ -545,6 +560,13 @@ hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
           (info->usage & required_usage) == required_usage &&
           !(info->usage & ~allowed_usage) &&
           info->extent.width >= 16 && info->extent.height >= 16;
+}
+
+static inline bool
+hk_g17p_storage_rt_compression_eligible(enum agx_chip chip, unsigned plane,
+                                        const VkImageCreateInfo *info)
+{
+   return hk_g17p_storage_rt_compression_eligible_ex(chip, plane, info, false);
 }
 
 /* Whether an AGX3 chip shares single-level colour images compressed through
