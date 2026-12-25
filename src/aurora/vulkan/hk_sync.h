@@ -954,6 +954,9 @@ struct hk_sync_stream {
     * ordered earlier render in this command buffer already invalidated USC
     * with no intervening memory writes or compute streams. */
    bool usc_inval_elided;
+   /* The earlier render stream whose render-start USC invalidate this stream's
+    * elision relied on (NULL unless usc_inval_elided is true). */
+   struct hk_cs *usc_inval_anchor;
    /* Latest intra-CB CDM cut, GFX_MEM VDM cut, prior wait masks, and submit
     * carry-kind masks provably ordered before this VDM stream's fragment (3D)
     * completion, and before its tiling (TA) start (where bit 3 USC invalidate
@@ -1848,6 +1851,11 @@ void hk_sync_replace_tail_vdms(struct hk_cmd_buffer *cmd,
                                unsigned old_count,
                                struct hk_cs *const *new_vdms,
                                unsigned new_count);
+void hk_sync_replace_vdm_run(struct hk_cmd_buffer *cmd,
+                             struct hk_cs *const *old_vdms, unsigned old_count,
+                             struct hk_cs *const *new_vdms, unsigned new_count,
+                             const struct hk_sync_state *saved_sync,
+                             size_t saved_pass_records_size);
 void hk_sync_hoist_vdm_before(struct hk_cmd_buffer *cmd, struct hk_cs *a,
                               struct hk_cs *const *hoisted, unsigned count,
                               struct hk_cs *c);
