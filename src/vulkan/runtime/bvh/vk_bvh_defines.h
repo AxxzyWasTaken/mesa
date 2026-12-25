@@ -222,6 +222,13 @@ struct morton_ready_count {
    uint32_t done;
 };
 
+struct vk_presplit_state {
+   uint32_t sum_lo;
+   uint32_t sum_hi;
+   uint32_t orig_active_count;
+   uint32_t extra_allocated;
+};
+
 #ifdef VULKAN
 
 #define VK_FORMAT_UNDEFINED                  0
@@ -437,6 +444,7 @@ struct AccelerationStructureInstance {
 TYPE(AccelerationStructureInstance, 8);
 
 TYPE(vk_prefix_scan_partition, 4);
+TYPE(vk_presplit_state, 4);
 
 #else
 
@@ -605,6 +613,15 @@ struct id_prefix_sum_args {
    VOID_REF src_ids;
    VOID_REF dst_ids;
    REF(vk_prefix_scan_partition) prefix_scan_partitions;
+};
+
+struct presplit_args {
+   VOID_REF bvh;
+   REF(vk_ir_header) header;
+   VOID_REF ids;
+   REF(vk_presplit_state) state;
+   uint32_t orig_leaf_count;
+   uint32_t leaf_count;
 };
 
 #endif

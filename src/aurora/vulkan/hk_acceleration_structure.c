@@ -3540,6 +3540,13 @@ hk_agx3b_native_build_config(VkDevice device,
    }
    state->config.hploc_merge_credit =
       state->config.internal_type == VK_INTERNAL_BUILD_TYPE_HPLOC;
+   /* Pre-split large, loose opaque triangles in static BLASes before sorting
+    * so H-PLOC and the wide native BVH can place clipped sub-boxes tightly
+    * along diagonal geometry. */
+   state->config.triangle_presplit =
+      dev->g17p_native_as &&
+      vk_as_can_presplit_triangles(state->build_info,
+                                   state->orig_leaf_node_count);
    state->config.updateable =
       (flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) != 0;
    /* agx3_envelope.comp refuses infinite bounds. */
@@ -3678,7 +3685,7 @@ hk_build_leaves_range_batched(VkCommandBuffer commandBuffer,
           states[i].fused_leaf_morton ||
           (states[i].config.build_flags & VK_LEAF_BUILD_FLAGS) != build_flags)
          continue;
-      states[i].leaf_node_count = 0;
+      uint32_t first_id = 0;
       const VkAccelerationStructureBuildGeometryInfoKHR *info = states[i].build_info;
       uint64_t scratch = info->scratchData.deviceAddress;
       struct leaf_args leaf = {
@@ -3694,7 +3701,7 @@ hk_build_leaves_range_batched(VkCommandBuffer commandBuffer,
             continue;
          const VkAccelerationStructureGeometryKHR *geom = info->pGeometries
             ? &info->pGeometries[j] : info->ppGeometries[j];
-         leaf.geom_data = vk_fill_geometry_data(info->type, states[i].leaf_node_count,
+         leaf.geom_data = vk_fill_geometry_data(info->type, first_id,
                                                 j, geom, range);
          leaf.indirect = states[i].indirect_addr
             ? states[i].indirect_addr + (uint64_t)j * states[i].indirect_stride : 0;
@@ -3706,7 +3713,7 @@ hk_build_leaves_range_batched(VkCommandBuffer commandBuffer,
          if (group_ends)
             group_ends[next] = running_groups;
          next++;
-         states[i].leaf_node_count += range->primitiveCount;
+         first_id += range->primitiveCount;
       }
    }
    assert(next == task_count);

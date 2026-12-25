@@ -1,0 +1,495 @@
+/*
+ * Copyright © 2026 Aurora Silicon
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#version 460
+
+#define VK_USED_BUILD_FLAGS 0
+#include "vk_bvh_helpers.h"
+
+layout(local_size_x_id = SUBGROUP_SIZE_ID, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform CONSTS
+{
+   presplit_args args;
+};
+
+/* Fixed-point scale for normalized half-surface-area accumulation. With
+ * subgroup sizes up to 64, subgroupAdd(q) <= 64 * 2^24 = 2^30 fits in a
+ * 32-bit unsigned integer without overflow. */
+#define PRESPLIT_NORM_SCALE     16777216.0
+#define PRESPLIT_INV_NORM_SCALE (1.0 / 16777216.0)
+#define PRESPLIT_MIN_ACTIVE     64u
+#define PRESPLIT_SLACK_MIN      3.0
+#define PRESPLIT_AREA_MULT      3.0
+#define PRESPLIT_SCALE_DIV      2.0
+#define PRESPLIT_MAX_RATIO      0.80
+#define PRESPLIT_MAX_PIECES     8u
+
+bool
+is_finite_vec3(vec3 v)
+{
+   return !any(isnan(v)) && !any(isinf(v));
+}
+
+bool
+is_finite_float(float x)
+{
+   return !isnan(x) && !isinf(x);
+}
+
+/* Compute scale-invariant scene normalization parameters from the header bounds.
+ * Returns false if the scene bounds are empty, degenerate, or non-finite. */
+bool
+load_scene_norm(out float inv_scene_max_ext, out float inv_scene_ha_unit)
+{
+   vec3 scene_min = vec3(from_emulated_float(DEREF(args.header).min_bounds[0]),
+                         from_emulated_float(DEREF(args.header).min_bounds[1]),
+                         from_emulated_float(DEREF(args.header).min_bounds[2]));
+   vec3 scene_max = vec3(from_emulated_float(DEREF(args.header).max_bounds[0]),
+                         from_emulated_float(DEREF(args.header).max_bounds[1]),
+                         from_emulated_float(DEREF(args.header).max_bounds[2]));
+   if (!is_finite_vec3(scene_min) || !is_finite_vec3(scene_max))
+      return false;
+
+   /* Use aabb_half_extent() to avoid overflow on very wide scenes. */
+   vec3 half_ext = aabb_half_extent(vk_aabb(scene_min, scene_max));
+   if (!is_finite_vec3(half_ext) || any(lessThan(half_ext, vec3(0.0))))
+      return false;
+
+   float max_half = max(half_ext.x, max(half_ext.y, half_ext.z));
+   if (!(max_half > 0.0) || !is_finite_float(max_half))
+      return false;
+
+   inv_scene_max_ext = 1.0 / max_half;
+   vec3 se = half_ext * inv_scene_max_ext;
+   float scene_ha_unit = se.x * se.y + se.y * se.z + se.x * se.z;
+   if (!(scene_ha_unit > 0.0) || !is_finite_float(scene_ha_unit))
+      return false;
+
+   inv_scene_ha_unit = 1.0 / scene_ha_unit;
+   return true;
+}
+
+/* Compute box half-surface-area normalized to [0, 1] relative to the scene. */
+float
+normalized_half_area(vk_aabb box, float inv_scene_max_ext, float inv_scene_ha_unit)
+{
+   if (!is_finite_vec3(box.min) || !is_finite_vec3(box.max))
+      return 0.0;
+   vec3 half_ext = aabb_half_extent(box);
+   if (!is_finite_vec3(half_ext) || any(lessThan(half_ext, vec3(0.0))))
+      return 0.0;
+   vec3 te = half_ext * inv_scene_max_ext;
+   float ha_unit = te.x * te.y + te.y * te.z + te.x * te.z;
+   if (!(ha_unit > 0.0) || !is_finite_float(ha_unit))
+      return 0.0;
+   return clamp(ha_unit * inv_scene_ha_unit, 0.0, 1.0);
+}
+
+#ifdef PRESPLIT_ANALYZE
+
+void
+main(void)
+{
+   uint32_t global_id = gl_GlobalInvocationID.x;
+   if (global_id == 0u)
+      DEREF(args.state).orig_active_count = DEREF(args.header).active_leaf_count;
+
+   /* Always initialize the reserved tail of ids[] to VK_BVH_INVALID_NODE so
+    * morton_sort reads well-defined sentinels even if splitting is skipped. */
+   if (global_id >= args.orig_leaf_count && global_id < args.leaf_count)
+      DEREF(INDEX(uint32_t, args.ids, global_id)) = VK_BVH_INVALID_NODE;
+
+   float inv_scene_max_ext = 0.0;
+   float inv_scene_ha_unit = 0.0;
+   bool scene_ok = load_scene_norm(inv_scene_max_ext, inv_scene_ha_unit);
+
+   uint32_t norm_q = 0u;
+   if (scene_ok && global_id < args.orig_leaf_count) {
+      uint32_t id = DEREF(INDEX(uint32_t, args.ids, global_id));
+      if (id != VK_BVH_INVALID_NODE) {
+         REF(vk_ir_triangle_node) tri =
+            REF(vk_ir_triangle_node)(OFFSET(args.bvh, ir_id_to_offset(id)));
+         float norm_ha = normalized_half_area(DEREF(tri).base.aabb,
+                                              inv_scene_max_ext, inv_scene_ha_unit);
+         norm_q = uint32_t(norm_ha * PRESPLIT_NORM_SCALE + 0.5);
+      }
+   }
+
+   /* Uniform subgroup reduction into a 64-bit counter using 32-bit atomics. */
+   uint32_t sg_sum = subgroupAdd(norm_q);
+   if (subgroupElect() && sg_sum != 0u) {
+      uint32_t prev = atomicAdd(DEREF(args.state).sum_lo, sg_sum);
+      if (prev + sg_sum < prev)
+         atomicAdd(DEREF(args.state).sum_hi, 1u);
+   }
+}
+
+#else
+
+/* Expand a finite float outward by 4 ULPs so clipped AABBs conservatively
+ * cover interpolated triangle edge crossings across IEEE-754 rounding modes.
+ * Never emit subnormal floats: under flush-to-zero (e.g. ARM64 llvmpipe or
+ * FTZ GPUs), a subnormal like -uintBitsToFloat(4u) compares equal to 0.0 and
+ * can bypass max(full_box.min, expand_down(bmin)) clamping. */
+float
+expand_down(float x)
+{
+   uint32_t bits = floatBitsToUint(x);
+   uint32_t mag = bits & 0x7fffffffu;
+   if (mag >= 0x7f800000u)
+      return x;
+   if (mag < 0x00800000u)
+      return uintBitsToFloat(0x80800000u); /* -FLT_MIN */
+   if ((bits & 0x80000000u) == 0u)
+      return bits >= 0x00800004u ? uintBitsToFloat(bits - 4u)
+                                 : uintBitsToFloat(0x80800000u);
+   return uintBitsToFloat(bits < 0xff7ffffbu ? bits + 4u : 0xff7fffffu);
+}
+
+float
+expand_up(float x)
+{
+   uint32_t bits = floatBitsToUint(x);
+   uint32_t mag = bits & 0x7fffffffu;
+   if (mag >= 0x7f800000u)
+      return x;
+   if (mag < 0x00800000u)
+      return uintBitsToFloat(0x00800000u); /* +FLT_MIN */
+   if ((bits & 0x80000000u) == 0u)
+      return uintBitsToFloat(bits < 0x7f7ffffbu ? bits + 4u : 0x7f7fffffu);
+   return mag >= 0x00800004u ? uintBitsToFloat(bits - 4u)
+                             : uintBitsToFloat(0x00800000u);
+}
+
+/* Clip a triangle edge against clip using scale-normalized slab intersections
+ * and fold both clipped endpoints into (bmin, bmax). */
+void
+clip_edge_to_box(vec3 a, vec3 b, vk_aabb clip, float inv_scale,
+                 inout vec3 bmin, inout vec3 bmax)
+{
+   float t0 = 0.0;
+   float t1 = 1.0;
+   vec3 d = b - a;
+   for (uint32_t axis = 0u; axis < 3u; ++axis) {
+      float ds = d[axis] * inv_scale;
+      if (abs(ds) < 1e-12) {
+         if (a[axis] < clip.min[axis] || a[axis] > clip.max[axis])
+            return;
+      } else {
+         float inv_ds = 1.0 / ds;
+         float s0 = (clip.min[axis] - a[axis]) * inv_scale * inv_ds;
+         float s1 = (clip.max[axis] - a[axis]) * inv_scale * inv_ds;
+         t0 = max(t0, min(s0, s1));
+         t1 = min(t1, max(s0, s1));
+      }
+   }
+   if (t0 <= t1 + 1e-6) {
+      vec3 p0 = clamp(mix(a, b, clamp(t0, 0.0, 1.0)), clip.min, clip.max);
+      vec3 p1 = clamp(mix(a, b, clamp(t1, 0.0, 1.0)), clip.min, clip.max);
+      bmin = min(bmin, min(p0, p1));
+      bmax = max(bmax, max(p0, p1));
+   }
+}
+
+/* Compute exact conservative bounds of triangle(v0, v1, v2) intersected with
+ * axis-aligned box clip, with zero stack polygon arrays:
+ *   1. Triangle vertices contained in clip.
+ *   2. Triangle edges clipped against clip's 6 slabs.
+ *   3. Clip's 12 axis-aligned edges intersected against the triangle plane and
+ *      2D barycentric coordinates.
+ * Results are expanded outward by 4 ULPs and clamped to full_box. */
+vk_aabb
+clip_tri_to_box(vec3 v0, vec3 v1, vec3 v2, vk_aabb full_box, vk_aabb clip,
+                float inv_scale)
+{
+   vec3 bmin = vec3(INFINITY);
+   vec3 bmax = vec3(-INFINITY);
+
+   if (all(greaterThanEqual(v0, clip.min)) && all(lessThanEqual(v0, clip.max))) {
+      bmin = min(bmin, v0);
+      bmax = max(bmax, v0);
+   }
+   if (all(greaterThanEqual(v1, clip.min)) && all(lessThanEqual(v1, clip.max))) {
+      bmin = min(bmin, v1);
+      bmax = max(bmax, v1);
+   }
+   if (all(greaterThanEqual(v2, clip.min)) && all(lessThanEqual(v2, clip.max))) {
+      bmin = min(bmin, v2);
+      bmax = max(bmax, v2);
+   }
+
+   clip_edge_to_box(v0, v1, clip, inv_scale, bmin, bmax);
+   clip_edge_to_box(v1, v2, clip, inv_scale, bmin, bmax);
+   clip_edge_to_box(v2, v0, clip, inv_scale, bmin, bmax);
+
+   vec3 e1 = v1 - v0;
+   vec3 e2 = v2 - v0;
+   vec3 e1s = e1 * inv_scale;
+   vec3 e2s = e2 * inv_scale;
+
+   [[dont_unroll]]
+   for (uint32_t axis = 0u; axis < 3u; ++axis) {
+      uint32_t u = axis == 0u ? 1u : (axis == 1u ? 2u : 0u);
+      uint32_t v = axis == 0u ? 2u : (axis == 1u ? 0u : 1u);
+      float e1u = e1s[u], e1v = e1s[v];
+      float e2u = e2s[u], e2v = e2s[v];
+      float det = e1u * e2v - e1v * e2u;
+      if (abs(det) <= 1e-12)
+         continue;
+      float inv_det = 1.0 / det;
+      float cmin_a = clip.min[axis], cmax_a = clip.max[axis];
+      float tol = 1e-5 * (cmax_a - cmin_a) +
+                  1e-6 * (full_box.max[axis] - full_box.min[axis]);
+
+      for (uint32_t corner = 0u; corner < 4u; ++corner) {
+         float cu = (corner & 1u) != 0u ? clip.max[u] : clip.min[u];
+         float cv = (corner & 2u) != 0u ? clip.max[v] : clip.min[v];
+         float qu = (cu - v0[u]) * inv_scale;
+         float qv = (cv - v0[v]) * inv_scale;
+         float beta = (qu * e2v - qv * e2u) * inv_det;
+         float gamma = (e1u * qv - e1v * qu) * inv_det;
+         if (beta >= -1e-5 && gamma >= -1e-5 && beta + gamma <= 1.0 + 1e-5) {
+            float ta = v0[axis] + beta * e1[axis] + gamma * e2[axis];
+            if (ta >= cmin_a - tol && ta <= cmax_a + tol) {
+               vec3 pt;
+               pt[u] = cu;
+               pt[v] = cv;
+               pt[axis] = clamp(ta, cmin_a, cmax_a);
+               bmin = min(bmin, pt);
+               bmax = max(bmax, pt);
+            }
+         }
+      }
+   }
+
+   if (bmin.x > bmax.x)
+      return vk_aabb(vec3(INFINITY), vec3(-INFINITY));
+
+   for (uint32_t a = 0u; a < 3u; ++a) {
+      bmin[a] = max(full_box.min[a], expand_down(bmin[a]));
+      bmax[a] = min(full_box.max[a], expand_up(bmax[a]));
+   }
+   if (!is_finite_vec3(bmin) || !is_finite_vec3(bmax) ||
+       any(greaterThan(bmin, bmax)))
+      return vk_aabb(vec3(INFINITY), vec3(-INFINITY));
+   return vk_aabb(bmin, bmax);
+}
+
+float
+scaled_half_area(vk_aabb box, float inv_scale)
+{
+   vec3 d = (box.max - box.min) * inv_scale;
+   return d.x * d.y + d.y * d.z + d.x * d.z;
+}
+
+/* Try splitting cur_box at its midpoint along each axis, choosing the split
+ * that minimizes the summed half-surface-area of the two clipped children. */
+bool
+best_axis_split(vec3 v0, vec3 v1, vec3 v2, vk_aabb full_box, vk_aabb cur_box,
+                float inv_scale, out vk_aabb out_l, out vk_aabb out_r, out float out_ratio)
+{
+   float cur_a = scaled_half_area(cur_box, inv_scale);
+   if (!(cur_a > 0.0) || !is_finite_float(cur_a))
+      return false;
+
+   float best_sum = cur_a * 2.0;
+   bool found = false;
+   vec3 ext = cur_box.max - cur_box.min;
+
+   [[dont_unroll]]
+   for (uint32_t axis = 0u; axis < 3u; ++axis) {
+      if (!(ext[axis] > 0.0))
+         continue;
+      float mid = aabb_center(cur_box)[axis];
+      if (!(mid > cur_box.min[axis] && mid < cur_box.max[axis]))
+         continue;
+
+      vk_aabb lb = vk_aabb(vec3(INFINITY), vec3(-INFINITY));
+      vk_aabb rb = vk_aabb(vec3(INFINITY), vec3(-INFINITY));
+      bool ok = true;
+
+      [[dont_unroll]]
+      for (uint32_t side = 0u; side < 2u; ++side) {
+         vk_aabb cbox = cur_box;
+         if (side == 0u)
+            cbox.max[axis] = mid;
+         else
+            cbox.min[axis] = mid;
+         vk_aabb cb = clip_tri_to_box(v0, v1, v2, full_box, cbox, inv_scale);
+         if (cb.min.x > cb.max.x) {
+            ok = false;
+            break;
+         }
+         if (side == 0u)
+            lb = cb;
+         else
+            rb = cb;
+      }
+      if (!ok)
+         continue;
+
+      float sum_a = scaled_half_area(lb, inv_scale) + scaled_half_area(rb, inv_scale);
+      if (is_finite_float(sum_a) && sum_a < best_sum) {
+         best_sum = sum_a;
+         out_l = lb;
+         out_r = rb;
+         found = true;
+      }
+   }
+   if (!found)
+      return false;
+   out_ratio = best_sum / cur_a;
+   return true;
+}
+
+void
+main(void)
+{
+   uint32_t global_id = gl_GlobalInvocationID.x;
+   if (global_id >= args.orig_leaf_count)
+      return;
+
+   uint32_t max_extra = args.leaf_count > args.orig_leaf_count
+                           ? (args.leaf_count - args.orig_leaf_count)
+                           : 0u;
+   if (max_extra == 0u)
+      return;
+
+   uint32_t orig_active = DEREF(args.state).orig_active_count;
+   if (orig_active < PRESPLIT_MIN_ACTIVE)
+      return;
+
+   uint32_t sum_lo = DEREF(args.state).sum_lo;
+   uint32_t sum_hi = DEREF(args.state).sum_hi;
+   if (sum_lo == 0u && sum_hi == 0u)
+      return;
+
+   float inv_scene_max_ext = 0.0;
+   float inv_scene_ha_unit = 0.0;
+   if (!load_scene_norm(inv_scene_max_ext, inv_scene_ha_unit))
+      return;
+
+   float sum_norm_ha = (float(sum_hi) * 4294967296.0 + float(sum_lo)) * PRESPLIT_INV_NORM_SCALE;
+   float mean_norm_ha = sum_norm_ha / float(orig_active);
+   if (!(mean_norm_ha > 0.0) || !is_finite_float(mean_norm_ha))
+      return;
+
+   uint32_t id = DEREF(INDEX(uint32_t, args.ids, global_id));
+   if (id == VK_BVH_INVALID_NODE)
+      return;
+
+   REF(vk_ir_triangle_node) src =
+      REF(vk_ir_triangle_node)(OFFSET(args.bvh, ir_id_to_offset(id)));
+
+   /* Only split opaque triangles; non-opaque triangles keep single references. */
+   uint32_t geom_flags = DEREF(src).geometry_id_and_flags;
+   if ((geom_flags & VK_GEOMETRY_OPAQUE) == 0u)
+      return;
+
+   vk_aabb full_box = DEREF(src).base.aabb;
+   float norm_ha = normalized_half_area(full_box, inv_scene_max_ext, inv_scene_ha_unit);
+   if (!(norm_ha >= PRESPLIT_AREA_MULT * mean_norm_ha))
+      return;
+
+   vec3 v0 = vec3(DEREF(src).coords[0][0], DEREF(src).coords[0][1], DEREF(src).coords[0][2]);
+   vec3 v1 = vec3(DEREF(src).coords[1][0], DEREF(src).coords[1][1], DEREF(src).coords[1][2]);
+   vec3 v2 = vec3(DEREF(src).coords[2][0], DEREF(src).coords[2][1], DEREF(src).coords[2][2]);
+   if (!is_finite_vec3(v0) || !is_finite_vec3(v1) || !is_finite_vec3(v2))
+      return;
+
+   vec3 tri_ext = full_box.max - full_box.min;
+   float max_ext = max(tri_ext.x, max(tri_ext.y, tri_ext.z));
+   if (!(max_ext > 0.0) || !is_finite_float(max_ext))
+      return;
+
+   /* Scale-invariant AABB slack check: an axis-aligned right triangle has
+    * half_area / tri_area == 2.0 and is skipped; diagonal/sloped triangles
+    * with >= 3.0x AABB slack qualify for spatial splitting. */
+   float inv_scale = 1.0 / max_ext;
+   float ha_unit = scaled_half_area(full_box, inv_scale);
+   vec3 e1 = (v1 - v0) * inv_scale;
+   vec3 e2 = (v2 - v0) * inv_scale;
+   float ta_unit = 0.5 * length(cross(e1, e2));
+   if (!is_finite_float(ha_unit) || !is_finite_float(ta_unit) ||
+       !(ha_unit >= PRESPLIT_SLACK_MIN * ta_unit))
+      return;
+
+   /* Fast bailout when the extra-leaf budget is already exhausted. */
+   if (atomicLoad(DEREF(args.state).extra_allocated, gl_ScopeDevice,
+                  gl_StorageSemanticsNone, gl_SemanticsRelaxed) >= max_extra)
+      return;
+
+   float ratio_mean = norm_ha / (PRESPLIT_SCALE_DIV * mean_norm_ha);
+   uint32_t target = clamp(uint32_t(floor(1.0 + sqrt(ratio_mean))), 2u, PRESPLIT_MAX_PIECES);
+
+   vk_aabb boxes[PRESPLIT_MAX_PIECES];
+   uint32_t done_mask = 0u;
+   boxes[0] = full_box;
+   uint32_t count = 1u;
+
+   [[dont_unroll]]
+   while (count < target) {
+      int32_t best = -1;
+      float best_a = 0.0;
+      for (uint32_t k = 0u; k < count; ++k) {
+         if ((done_mask & (1u << k)) != 0u)
+            continue;
+         float a = scaled_half_area(boxes[k], inv_scale);
+         if (a > best_a) {
+            best_a = a;
+            best = int32_t(k);
+         }
+      }
+      if (best < 0)
+         break;
+
+      vk_aabb lb, rb;
+      float split_ratio = 1.0;
+      if (!best_axis_split(v0, v1, v2, full_box, boxes[best], inv_scale,
+                           lb, rb, split_ratio) ||
+          split_ratio > PRESPLIT_MAX_RATIO) {
+         done_mask |= 1u << uint32_t(best);
+         continue;
+      }
+
+      boxes[best] = lb;
+      boxes[count] = rb;
+      done_mask &= ~(1u << uint32_t(best));
+      done_mask &= ~(1u << count);
+      ++count;
+   }
+
+   if (count <= 1u)
+      return;
+
+   uint32_t need = count - 1u;
+   uint32_t base = atomicAdd(DEREF(args.state).extra_allocated, need);
+   if (base >= max_extra || need > max_extra - base)
+      return;
+
+   uint32_t tri_id = DEREF(src).triangle_id;
+   DEREF(src).base.aabb = boxes[0];
+
+   for (uint32_t k = 1u; k < count; ++k) {
+      uint32_t slot = args.orig_leaf_count + base + (k - 1u);
+      uint32_t dst_off = slot * SIZEOF(vk_ir_triangle_node);
+      REF(vk_ir_triangle_node) dst = REF(vk_ir_triangle_node)(OFFSET(args.bvh, dst_off));
+      DEREF(dst).base.aabb = boxes[k];
+      for (uint32_t c = 0u; c < 3u; ++c) {
+         DEREF(dst).coords[0][c] = v0[c];
+         DEREF(dst).coords[1][c] = v1[c];
+         DEREF(dst).coords[2][c] = v2[c];
+      }
+      DEREF(dst).triangle_id = tri_id;
+      DEREF(dst).geometry_id_and_flags = geom_flags;
+      DEREF(INDEX(uint32_t, args.ids, slot)) = pack_ir_node_id(dst_off, vk_ir_node_triangle);
+   }
+
+   atomicAdd(DEREF(args.header).active_leaf_count, need);
+}
+
+#endif
