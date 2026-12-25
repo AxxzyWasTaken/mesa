@@ -898,9 +898,132 @@ test_agx3_hw_bias_chip(enum agx_chip chip)
    CHECK(p_atomic_read(&pdev->lod_bias_emulation) == 0);
    hk_DestroySampler(hk_device_to_handle(dev), zero_sampler, NULL);
 
+   /* With d3d_nearest_mip, unnormalized-coordinate samplers have no mipmaps
+    * and must not receive +1/64 or trigger lod_bias_emulation. */
+   instance->drirc.misc.d3d_nearest_mip = true;
+   VkSampler unnorm_sampler = VK_NULL_HANDLE;
+   const VkSamplerCreateInfo unnorm_info = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_LINEAR,
+      .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .unnormalizedCoordinates = VK_TRUE,
+   };
+   CHECK(hk_CreateSampler(hk_device_to_handle(dev), &unnorm_info, NULL,
+                          &unnorm_sampler) == VK_SUCCESS);
+   {
+      VK_FROM_HANDLE(hk_sampler, hs, unnorm_sampler);
+      CHECK(hs->mip_lod_bias == 0.0f);
+      CHECK(!hs->d3d_nearest_mip_noop_at_zero);
+      CHECK(hs->planes[0].unbiased == NULL);
+   }
+   CHECK(p_atomic_read(&pdev->lod_bias_emulation) == 0);
+   hk_DestroySampler(hk_device_to_handle(dev), unnorm_sampler, NULL);
+
+   /* On AGX3 hardware-bias chips, depth comparison ops always use the hardware
+    * sampler's native lod_bias field (hk_lower_g17p_sampler_bias() skips
+    * tex->is_shadow), so comparison samplers never trigger software LOD-bias
+    * emulation, whether from d3d_nearest_mip or an explicit API bias. */
+   const VkSamplerCreateInfo compare_cases[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_LINEAR,
+         .minFilter = VK_FILTER_LINEAR,
+         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+         .compareEnable = VK_TRUE,
+         .compareOp = VK_COMPARE_OP_LESS,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_LINEAR,
+         .minFilter = VK_FILTER_NEAREST,
+         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+         .mipLodBias = -0.5f,
+         .compareEnable = VK_TRUE,
+         .compareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
+      },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(compare_cases); ++i) {
+      VkSampler cmp_samp = VK_NULL_HANDLE;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &compare_cases[i], NULL,
+                             &cmp_samp) == VK_SUCCESS);
+      CHECK(p_atomic_read(&pdev->lod_bias_emulation) == 0);
+      hk_DestroySampler(hk_device_to_handle(dev), cmp_samp, NULL);
+   }
+
+   /* With d3d_nearest_mip, MIN/MAX reduction samplers with equal isotropic
+    * filters (common for Hi-Z/HZB pyramids) and isotropic anisotropyEnable
+    * (maxAnisotropy <= 1.0) only set NONZERO_ONLY, keeping txl(0.0) fast. */
+   const VkSamplerReductionMode red_modes[] = {
+      VK_SAMPLER_REDUCTION_MODE_MIN,
+      VK_SAMPLER_REDUCTION_MODE_MAX,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(red_modes); ++i) {
+      const VkSamplerReductionModeCreateInfo red_ci = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO,
+         .reductionMode = red_modes[i],
+      };
+      VkSamplerCreateInfo mm_info = zero_info;
+      mm_info.pNext = &red_ci;
+      VkSampler mm_samp = VK_NULL_HANDLE;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &mm_info, NULL,
+                             &mm_samp) == VK_SUCCESS);
+      CHECK(p_atomic_read(&pdev->lod_bias_emulation) ==
+            HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(!hk_api_shader_needs_lod_bias_twin(pdev, txl0));
+      hk_DestroySampler(hk_device_to_handle(dev), mm_samp, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+
+      /* Contrasting negative cases: magFilter != minFilter or non-zero API
+       * bias on MIN/MAX still set HK_LOD_BIAS_EMU_ALL. */
+      mm_info.minFilter = VK_FILTER_NEAREST;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &mm_info, NULL,
+                             &mm_samp) == VK_SUCCESS);
+      CHECK((p_atomic_read(&pdev->lod_bias_emulation) & HK_LOD_BIAS_EMU_ALL) !=
+            0);
+      hk_DestroySampler(hk_device_to_handle(dev), mm_samp, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+
+      mm_info.minFilter = VK_FILTER_LINEAR;
+      mm_info.mipLodBias = -0.5f;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &mm_info, NULL,
+                             &mm_samp) == VK_SUCCESS);
+      CHECK((p_atomic_read(&pdev->lod_bias_emulation) & HK_LOD_BIAS_EMU_ALL) !=
+            0);
+      hk_DestroySampler(hk_device_to_handle(dev), mm_samp, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+   }
+   p_atomic_set(&pdev->minmax_emulation, 0);
+
+   /* anisotropyEnable with maxAnisotropy <= 1.0 is isotropic (NONZERO_ONLY);
+    * maxAnisotropy == 4.0 is truly anisotropic and sets HK_LOD_BIAS_EMU_ALL. */
+   {
+      VkSamplerCreateInfo aniso1 = zero_info;
+      aniso1.anisotropyEnable = VK_TRUE;
+      aniso1.maxAnisotropy = 1.0f;
+      VkSampler aniso_samp = VK_NULL_HANDLE;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &aniso1, NULL,
+                             &aniso_samp) == VK_SUCCESS);
+      CHECK(p_atomic_read(&pdev->lod_bias_emulation) ==
+            HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(!hk_api_shader_needs_lod_bias_twin(pdev, txl0));
+      hk_DestroySampler(hk_device_to_handle(dev), aniso_samp, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+
+      aniso1.maxAnisotropy = 4.0f;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &aniso1, NULL,
+                             &aniso_samp) == VK_SUCCESS);
+      CHECK((p_atomic_read(&pdev->lod_bias_emulation) & HK_LOD_BIAS_EMU_ALL) !=
+            0);
+      hk_DestroySampler(hk_device_to_handle(dev), aniso_samp, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+   }
+
    /* With d3d_nearest_mip, a nearest-mip equal-filter sampler sets only
     * NONZERO_ONLY: txl(0.0) stays unpromoted while dynamic txl promotes. */
-   instance->drirc.misc.d3d_nearest_mip = true;
    VkSampler d3d_noop_sampler = VK_NULL_HANDLE;
    CHECK(hk_CreateSampler(hk_device_to_handle(dev), &zero_info, NULL,
                           &d3d_noop_sampler) == VK_SUCCESS);
@@ -2340,6 +2463,88 @@ test_gen4_immutable_sampler(enum agx_chip chip)
          VK_SUCCESS);
    CHECK(p_atomic_read(&pdev->lod_bias_emulation) == 0);
 
+   /* Unnormalized coordinates never receive d3d_nearest_mip's +1/64. */
+   {
+      const VkSamplerCreateInfo unnorm = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_LINEAR,
+         .minFilter = VK_FILTER_LINEAR,
+         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .unnormalizedCoordinates = VK_TRUE,
+      };
+      VkSampler s = VK_NULL_HANDLE;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &unnorm, NULL, &s) ==
+            VK_SUCCESS);
+      VK_FROM_HANDLE(hk_sampler, hs, s);
+      CHECK(hs->mip_lod_bias == 0.0f);
+      CHECK(p_atomic_read(&pdev->lod_bias_emulation) == 0);
+      hk_DestroySampler(hk_device_to_handle(dev), s, NULL);
+   }
+
+   /* Nearest-mip equal-filter comparison, MIN/MAX reduction, and maxAnisotropy
+    * <= 1.0 samplers all treat +1/64 as a no-op at level 0 on Gen4 and set
+    * only HK_LOD_BIAS_EMU_NONZERO_ONLY. */
+   {
+      VkSamplerCreateInfo cmp_nearest = info;
+      cmp_nearest.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      cmp_nearest.compareEnable = VK_TRUE;
+      cmp_nearest.compareOp = VK_COMPARE_OP_LESS;
+      VkSampler s = VK_NULL_HANDLE;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &cmp_nearest, NULL,
+                             &s) == VK_SUCCESS);
+      CHECK(p_atomic_read(&pdev->lod_bias_emulation) ==
+            HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      hk_DestroySampler(hk_device_to_handle(dev), s, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+
+      const VkSamplerReductionModeCreateInfo min_ci = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO,
+         .reductionMode = VK_SAMPLER_REDUCTION_MODE_MIN,
+      };
+      VkSamplerCreateInfo mm_nearest = info;
+      mm_nearest.pNext = &min_ci;
+      mm_nearest.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &mm_nearest, NULL,
+                             &s) == VK_SUCCESS);
+      CHECK(p_atomic_read(&pdev->lod_bias_emulation) ==
+            HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      hk_DestroySampler(hk_device_to_handle(dev), s, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+      p_atomic_set(&pdev->minmax_emulation, 0);
+
+      VkSamplerCreateInfo aniso1 = info;
+      aniso1.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      aniso1.anisotropyEnable = VK_TRUE;
+      aniso1.maxAnisotropy = 1.0f;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &aniso1, NULL, &s) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&pdev->lod_bias_emulation) ==
+            HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      hk_DestroySampler(hk_device_to_handle(dev), s, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+
+      /* Contrasting negative cases: mismatched mag/min on comparison or true
+       * anisotropy (> 1.0) still set HK_LOD_BIAS_EMU_ALL on Gen4. */
+      cmp_nearest.minFilter = VK_FILTER_NEAREST;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &cmp_nearest, NULL,
+                             &s) == VK_SUCCESS);
+      CHECK((p_atomic_read(&pdev->lod_bias_emulation) & HK_LOD_BIAS_EMU_ALL) !=
+            0);
+      hk_DestroySampler(hk_device_to_handle(dev), s, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+
+      aniso1.maxAnisotropy = 4.0f;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &aniso1, NULL, &s) ==
+            VK_SUCCESS);
+      CHECK((p_atomic_read(&pdev->lod_bias_emulation) & HK_LOD_BIAS_EMU_ALL) !=
+            0);
+      hk_DestroySampler(hk_device_to_handle(dev), s, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+   }
+
    info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
    CHECK(hk_CreateSampler(hk_device_to_handle(dev), &info, NULL, &nearest) ==
          VK_SUCCESS);
@@ -2430,9 +2635,19 @@ test_gen4_immutable_sampler(enum agx_chip chip)
    CHECK(!same_code(fixed[0][1], fixed[0][0]));
    CHECK(!same_code(fixed[0][2], fixed[0][0]));
 
-   /* Every shape compiles with a biased immutable sampler. The +1/64 of a
-    * comparison sampler counts at level 0 too, and a cube comparison takes a
-    * level or bias only in a register, so it still loads it. */
+   /* Every shape compiles with a biased immutable sampler. With nearest_compare
+    * (+1/64 from d3d_nearest_mip), explicit level 0 folds to 0 on every shape
+    * (including cube shadows), while non-zero/implicit forms and genuinely
+    * biased comparison samplers keep their bias (loaded on AGX2 or cube shadow
+    * where AGX3B takes level/bias only in a register). */
+   VkSampler biased_compare;
+   info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+   info.mipLodBias = -1.0f;
+   info.compareEnable = VK_TRUE;
+   info.compareOp = VK_COMPARE_OP_LESS;
+   CHECK(hk_CreateSampler(hk_device_to_handle(dev), &info, NULL,
+                          &biased_compare) == VK_SUCCESS);
+
    const struct {
       nir_texop op;
       float lod_val;
@@ -2446,6 +2661,8 @@ test_gen4_immutable_sampler(enum agx_chip chip)
    for (unsigned shape = 0; shape < 8; ++shape) {
       const bool cube = shape & 1, array = shape & 2, shadow = shape & 4;
       for (unsigned f = 0; f < ARRAY_SIZE(lod_forms); ++f) {
+         const bool txl0 =
+            lod_forms[f].op == nir_texop_txl && lod_forms[f].lod_val == 0.0f;
          VK_FROM_HANDLE(hk_sampler, sampler,
                         shadow ? nearest_compare : biased);
          layout->binding[0].immutable_samplers = &sampler;
@@ -2455,10 +2672,26 @@ test_gen4_immutable_sampler(enum agx_chip chip)
                            array, shadow, lod_forms[f].op,
                            lod_forms[f].lod_val),
             layouts, 1);
-         CHECK(s->lod_bias_emulating == (!immediate_level || (cube && shadow)));
+         const bool expect_emu =
+            (shadow && txl0) ? false : (!immediate_level || (cube && shadow));
+         CHECK(s->lod_bias_emulating == expect_emu);
          destroy_shader(dev, s);
+
+         if (shadow) {
+            VK_FROM_HANDLE(hk_sampler, bcmp, biased_compare);
+            layout->binding[0].immutable_samplers = &bcmp;
+            struct hk_api_shader *bs = compile_fragment(
+               dev,
+               build_shape_fs(cube ? GLSL_SAMPLER_DIM_CUBE : GLSL_SAMPLER_DIM_2D,
+                              array, true, lod_forms[f].op,
+                              lod_forms[f].lod_val),
+               layouts, 1);
+            CHECK(bs->lod_bias_emulating == (!immediate_level || cube));
+            destroy_shader(dev, bs);
+         }
       }
    }
+   hk_DestroySampler(hk_device_to_handle(dev), biased_compare, NULL);
 
    /* Unbiased immutable comparison sampler: on AGX3B, cube/cube-array shadow
     * with a constant nonzero level or constant bias still loads the zero bias
