@@ -973,6 +973,14 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                    (cs->cr.color_compressed_mask & BITFIELD_BIT(rt)) ? 'c' : 'u',
                    cs->tib.spilled[rt] ? "/spill" : "");
    }
+   /* Attachments that the API loads and that start from the value their image
+    * was filled with instead, and why one does not (hk_cclear.h). */
+   if (cs->cclear) {
+      HK_FA_APPEND(" cstart=%x",
+                   main_bg == cs->cclear->chosen ? cs->cclear->chosen_rts : 0);
+      if (cs->cclear->miss)
+         HK_FA_APPEND(" cstart_miss=\"%s\"", cs->cclear->miss);
+   }
 
    if (fa->cover_notes && load_store && cs->stats.cmds == 1 &&
        cs->g17p_primitive_bound <= 2 && !buffered && !cs->anatomy_covered) {

@@ -281,8 +281,10 @@ check(VkCommandPool pool, const struct test *t)
    /* M1 and M2 have no such record. */
    const bool barrier_record =
       joined && !agx2 && cs->app_dispatch_end != cs->current;
-   for (unsigned i = 0; i < t->between; ++i)
+   for (unsigned i = 0; i < t->between; ++i) {
       pass(cb, Y, VK_IMAGE_LAYOUT_GENERAL, SOURCE, KNOWN);
+      hk_fs2cs_release_end(cmd);
+   }
    const uint8_t *const before_c =
       joined ? (const uint8_t *)cs->current : NULL;
    uint32_t tail_before_c = 0;

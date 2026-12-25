@@ -302,3 +302,141 @@ TEST_F(InsertWaits, MaskedSampleKeepsOccupancyAtBoundary)
 {
    check_masked_sample(mem_ctx, SampleCase::Boundary);
 }
+
+TEST_F(InsertWaits, FragmentBalancesAcrossBothScoreboardSlots)
+{
+   for (unsigned nr_loads : {16u, 17u}) {
+      SCOPED_TRACE(nr_loads);
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      struct agx_shader_key *key = rzalloc(mem_ctx, struct agx_shader_key);
+      key->dev.chip = AGX_CHIP_G14X;
+      b->shader->key = key;
+
+      agx_instr *last_ld = NULL;
+      for (unsigned i = 0; i < nr_loads; ++i)
+         last_ld = emit_reg_load(b, 2 * i);
+
+      agx_index acc = agx_register(60, AGX_SIZE_32);
+      for (unsigned i = 0; i < nr_loads; ++i) {
+         agx_iadd_to(b, acc, acc, agx_register(2 * i, AGX_SIZE_32), 0);
+      }
+
+      agx_insert_waits(b->shader);
+      agx_block *blk = agx_start_block(b->shader);
+
+      /* 16 loads fill 8 + 8 across both slots with zero mid-burst stalls;
+       * the 17th triggers exactly one overflow wait before issue. */
+      EXPECT_EQ(count_waits_before(blk, last_ld), nr_loads <= 16u ? 0u : 1u);
+
+      unsigned pending[2] = {0, 0};
+      unsigned total_by_slot[2] = {0, 0};
+      agx_foreach_instr_in_block(blk, I) {
+         if (I->op == AGX_OPCODE_WAIT) {
+            pending[I->scoreboard] = 0;
+         } else if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+            pending[I->scoreboard]++;
+            total_by_slot[I->scoreboard]++;
+            EXPECT_LE(pending[I->scoreboard], 8u);
+         }
+      }
+      if (nr_loads == 16u) {
+         EXPECT_EQ(total_by_slot[0], 8u);
+         EXPECT_EQ(total_by_slot[1], 8u);
+      }
+   }
+}
+
+TEST_F(InsertWaits, TextureAndImageLoadsThreadgroupAndMemoryBarriers)
+{
+   enum LoadKind { Sample, TexLoad, ImageReorder, ImageAlias };
+   for (bool mem_barrier : {false, true}) {
+      for (LoadKind kind : {Sample, TexLoad, ImageReorder, ImageAlias}) {
+         SCOPED_TRACE(mem_barrier);
+         SCOPED_TRACE(kind);
+         agx_builder *b = agx_test_builder(mem_ctx);
+         agx_block *blk = agx_start_block(b->shader);
+
+         agx_index coords = agx_register(0, AGX_SIZE_32);
+         coords.channels_m1 = 1;
+         agx_index dst = agx_register(8, AGX_SIZE_32);
+         agx_index sum = agx_register(16, AGX_SIZE_32);
+
+         if (kind == Sample) {
+            agx_texture_sample_to(b, dst, coords, agx_immediate(0),
+                                  agx_immediate(0), agx_immediate(0),
+                                  agx_immediate(0), agx_null(), AGX_DIM_2D,
+                                  AGX_LOD_MODE_AUTO_LOD, 0x1, false, false,
+                                  false, AGX_GATHER_NONE, false);
+         } else if (kind == TexLoad) {
+            agx_texture_load_to(b, dst, coords, agx_immediate(0),
+                                agx_immediate(0), agx_immediate(0),
+                                agx_immediate(0), agx_null(), AGX_DIM_2D,
+                                AGX_LOD_MODE_LOD_MIN, 0x1, false, false);
+         } else {
+            agx_instr *im = agx_image_load_to(
+               b, dst, coords, agx_immediate(0), agx_zero(), agx_immediate(0),
+               agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
+               0x1, false, false, false);
+            im->memory_can_reorder = (kind == ImageReorder);
+         }
+
+         agx_instr *barrier =
+            mem_barrier ? agx_memory_barrier(b) : agx_threadgroup_barrier(b);
+         agx_instr *use = agx_iadd_to(b, sum, dst, agx_immediate(1), 0);
+
+         agx_insert_waits(b->shader);
+
+         const bool expect_drain = mem_barrier || kind == ImageAlias;
+         EXPECT_EQ(count_waits_before(blk, barrier), expect_drain ? 1u : 0u);
+         EXPECT_EQ(count_waits_before(blk, use), 1u);
+      }
+   }
+}
+
+TEST_F(InsertWaits, IsolatesThreadgroupBarrierDrainingAndCrossingSlots)
+{
+   for (bool smart : {false, true}) {
+      SCOPED_TRACE(smart);
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      if (smart) {
+         struct agx_shader_key *key = rzalloc(mem_ctx, struct agx_shader_key);
+         key->dev.chip = AGX_CHIP_G14X;
+         b->shader->key = key;
+      }
+      agx_block *blk = agx_start_block(b->shader);
+
+      agx_index coords = agx_register(0, AGX_SIZE_32);
+      coords.channels_m1 = 1;
+
+      agx_instr *ro0 = emit_reg_load(b, 6);
+      ro0->memory_can_reorder = true;
+      agx_instr *rw0 = emit_reg_load(b, 8);
+      rw0->memory_can_reorder = false;
+      agx_instr *tex = agx_texture_load_to(
+         b, agx_register(12, AGX_SIZE_32), coords, agx_immediate(0),
+         agx_immediate(0), agx_immediate(0), agx_immediate(0), agx_null(),
+         AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x1, false, false);
+      agx_instr *rw1 = emit_reg_load(b, 20);
+      rw1->memory_can_reorder = false;
+
+      agx_instr *barrier = agx_threadgroup_barrier(b);
+      agx_instr *use = agx_iadd_to(b, agx_register(30, AGX_SIZE_32),
+                                   agx_register(6, AGX_SIZE_32),
+                                   agx_register(12, AGX_SIZE_32), 0);
+      agx_iadd_to(b, agx_register(32, AGX_SIZE_32),
+                  agx_register(8, AGX_SIZE_32),
+                  agx_register(20, AGX_SIZE_32), 0);
+
+      agx_insert_waits(b->shader);
+
+      EXPECT_EQ(ro0->scoreboard, tex->scoreboard);
+      EXPECT_EQ(rw0->scoreboard, rw1->scoreboard);
+      EXPECT_NE(ro0->scoreboard, rw0->scoreboard);
+      /* Only the TG-draining slot waits at THREADGROUP_BARRIER; the read-only
+       * slot stays in flight until `use` consumes r6 and r12. */
+      EXPECT_EQ(count_waits_before(blk, barrier), 1u);
+      EXPECT_EQ(count_waits_before(blk, use), 2u);
+   }
+}
