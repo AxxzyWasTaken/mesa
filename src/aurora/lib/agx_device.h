@@ -1031,6 +1031,20 @@ agx_g18_graphics_scratch(const struct agx_device *dev)
    return (dev->params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH) != 0;
 }
 
+/*
+ * Whether the kernel accepts DRM_ASAHI_RENDER_G18_RESOURCES across all valid
+ * HAL400 render envelopes (multi-MRT, 2x/4x MSAA, layered, 16x16/32x16/32x32
+ * utiles up to 128 KiB 1x / 96 KiB MSAA), rather than only the narrow
+ * single-sample, single-layer, 32x32, <= 8 B/sample envelope.
+ */
+static inline bool
+agx_g18_graphics_scratch_wide(const struct agx_device *dev)
+{
+   return agx_g18_graphics_scratch(dev) &&
+          (dev->params.features &
+           DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE) != 0;
+}
+
 /* Classic and AGX3D submission can reject ZLS bit 0 even on eligible
  * passes. The backend folds implicit support into the device features.
  *

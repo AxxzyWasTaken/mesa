@@ -64,6 +64,8 @@ test_uapi_extension_layout(void)
                  "G18 native tile samples feature ABI");
    static_assert(DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES == (1ULL << 52),
                  "G18 compute resources feature ABI");
+   static_assert(DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE == (1ULL << 60),
+                 "G18 wide graphics scratch feature ABI");
 }
 
 static void
@@ -586,11 +588,126 @@ test_g18_render_resources_feature_gate(void)
    assert(!hk_drm_render_command_g18_pack(
       DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &layered, &res, &out, &size));
 
+   struct drm_asahi_cmd_render small_utile = base;
+   small_utile.utile_width_px = 32;
+   small_utile.utile_height_px = 16;
+   assert(!hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &small_utile, &res, &out, &size));
+   small_utile.utile_width_px = 16;
+   small_utile.utile_height_px = 16;
+   assert(!hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &small_utile, &res, &out, &size));
+
+   /* WIDE alone without G18_GRAPHICS_SCRATCH is still refused. */
+   assert(!hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE, &base, &res, &out, &size));
+
    struct drm_asahi_g18_render_resources bad_tile = res;
    bad_tile.tile_registers_16[2] = 0;
    bad_tile.tile_staging_16[2] = 4;
    assert(!hk_drm_render_command_g18_pack(
       DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &base, &bad_tile, &out, &size));
+
+   /* Wide envelope: multi-MRT, 2x/4x MSAA, layered, 16x16/32x16/32x32 utiles. */
+   const uint64_t wide_feat = DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH |
+                              DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE;
+
+   /* Multi-MRT 1x 32x32 up to 128 B/sample (128 KiB). */
+   const uint8_t wide_1x_samples[] = {16, 32, 64, 128};
+   for (unsigned i = 0; i < ARRAY_SIZE(wide_1x_samples); ++i) {
+      struct drm_asahi_cmd_render c = base;
+      c.sample_size_B = wide_1x_samples[i];
+      memset(&out, 0xaa, sizeof(out));
+      assert(hk_drm_render_command_g18_pack(wide_feat, &c, &res, &out, &size));
+      assert(size == sizeof(struct drm_asahi_cmd_render_g18));
+      assert(out.legacy.legacy.legacy.sample_size_B == wide_1x_samples[i]);
+      assert(out.legacy.legacy.legacy.flags ==
+             (DRM_ASAHI_RENDER_RSRC_SPEC_HI | DRM_ASAHI_RENDER_G18_RESOURCES));
+   }
+
+   /* MSAA 2x and 4x across 32x32, 32x16, and 16x16 utiles up to 96 KiB. */
+   const struct {
+      uint8_t samples;
+      uint8_t uw, uh;
+      uint8_t sample_B;
+      uint16_t layers;
+   } valid_wide[] = {
+      {2, 32, 32, 8, 1},
+      {2, 32, 32, 48, 1},   /* 96 KiB exact */
+      {2, 32, 16, 48, 4},   /* 48 KiB layered */
+      {2, 16, 16, 48, 2},   /* 24 KiB layered */
+      {4, 32, 16, 8, 1},
+      {4, 32, 16, 48, 4},   /* 96 KiB exact, layered */
+      {4, 16, 16, 96, 1},   /* 96 KiB exact */
+      {4, 32, 32, 24, 1},   /* 96 KiB exact */
+      {1, 32, 32, 64, 4},   /* 64 KiB 1x layered multi-MRT */
+      {1, 32, 16, 128, 4},  /* 64 KiB 1x 32x16 layered */
+      {1, 16, 16, 128, 4},  /* 32 KiB 1x 16x16 layered */
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(valid_wide); ++i) {
+      struct drm_asahi_cmd_render c = base;
+      c.samples = valid_wide[i].samples;
+      c.utile_width_px = valid_wide[i].uw;
+      c.utile_height_px = valid_wide[i].uh;
+      c.sample_size_B = valid_wide[i].sample_B;
+      c.layers = valid_wide[i].layers;
+      memset(&out, 0xaa, sizeof(out));
+      assert(hk_drm_render_command_g18_pack_priors(
+         wide_feat | DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS, &c, 7, 11, &res,
+         &out, &size));
+      assert(size == sizeof(struct drm_asahi_cmd_render_g18));
+      assert(out.legacy.legacy.legacy.samples == valid_wide[i].samples);
+      assert(out.legacy.legacy.legacy.utile_width_px == valid_wide[i].uw);
+      assert(out.legacy.legacy.legacy.utile_height_px == valid_wide[i].uh);
+      assert(out.legacy.legacy.legacy.sample_size_B == valid_wide[i].sample_B);
+      assert(out.legacy.legacy.legacy.layers == valid_wide[i].layers);
+      assert(out.legacy.legacy.prior_vdm == 7 &&
+             out.legacy.legacy.prior_cdm == 11);
+   }
+
+   /* Colourless wide passes still promote sample_size_B == 0 to 8. */
+   struct drm_asahi_cmd_render wide_colourless = base;
+   wide_colourless.samples = 4;
+   wide_colourless.utile_width_px = 32;
+   wide_colourless.utile_height_px = 16;
+   wide_colourless.layers = 4;
+   wide_colourless.sample_size_B = 0;
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_render_command_g18_pack(wide_feat, &wide_colourless, &res,
+                                         &out, &size));
+   assert(out.legacy.legacy.legacy.sample_size_B == 8);
+
+   /* Invalid bounds are still rejected under wide mode. */
+   const struct {
+      uint8_t samples;
+      uint8_t uw, uh;
+      uint8_t sample_B;
+      uint16_t layers;
+   } invalid_wide[] = {
+      {0, 32, 32, 8, 1},    /* samples = 0 */
+      {3, 32, 32, 8, 1},    /* samples = 3 */
+      {8, 32, 16, 8, 1},    /* samples = 8 */
+      {1, 32, 32, 8, 0},    /* layers = 0 */
+      {1, 32, 32, 136, 1},  /* 1x > 128 KiB (136 KiB) */
+      {1, 32, 32, 144, 1},  /* 1x > 128 KiB (144 KiB) */
+      {2, 32, 32, 56, 1},   /* 2x > 96 KiB (112 KiB) */
+      {4, 32, 16, 56, 1},   /* 4x > 96 KiB (112 KiB) */
+      {4, 32, 16, 64, 1},   /* 4x > 96 KiB (128 KiB) */
+      {4, 16, 16, 104, 1},  /* 4x > 96 KiB (104 KiB) */
+      {1, 16, 32, 8, 1},    /* bad utile 16x32 */
+      {1, 64, 32, 8, 1},    /* bad utile 64x32 */
+      {1, 8, 8, 8, 1},      /* bad utile 8x8 */
+      {1, 0, 0, 8, 1},      /* bad utile 0x0 */
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(invalid_wide); ++i) {
+      struct drm_asahi_cmd_render c = base;
+      c.samples = invalid_wide[i].samples;
+      c.utile_width_px = invalid_wide[i].uw;
+      c.utile_height_px = invalid_wide[i].uh;
+      c.sample_size_B = invalid_wide[i].sample_B;
+      c.layers = invalid_wide[i].layers;
+      assert(!hk_drm_render_command_g18_pack(wide_feat, &c, &res, &out, &size));
+   }
 }
 
 static int

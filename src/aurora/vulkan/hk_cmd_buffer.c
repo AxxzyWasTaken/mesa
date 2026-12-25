@@ -11831,6 +11831,40 @@ hk_agx3d_indirect_ioto_prepare(
    return true;
 }
 
+static inline bool
+hk_g18_render_scratch_envelope_ok(const struct agx_device *dev,
+                                  const struct agx_tilebuffer_layout *tib,
+                                  unsigned layers)
+{
+   if (!agx_g18_graphics_scratch(dev))
+      return false;
+
+   /* Attachmentless renders can record nr_samples == 0 or layers == 0 before
+    * hk_queue.c clamps them to 1 at submit time. */
+   const unsigned samples = MAX2(tib->nr_samples, 1u);
+   const unsigned eff_layers = MAX2(layers, 1u);
+
+   if (!agx_g18_graphics_scratch_wide(dev)) {
+      return samples == 1u && eff_layers == 1u &&
+             tib->tile_size == 32u * 32u &&
+             (tib->sample_size_B == 0u || tib->sample_size_B == 8u);
+   }
+
+   const bool samples_ok = samples == 1u || samples == 2u || samples == 4u;
+   const bool tile_ok = tib->tile_size == 16u * 16u ||
+                        tib->tile_size == 32u * 16u ||
+                        tib->tile_size == 32u * 32u;
+   if (!samples_ok || !tile_ok)
+      return false;
+
+   const uint32_t eff_sample_size_B =
+      tib->sample_size_B ? tib->sample_size_B : 8u;
+   const uint64_t tile_bytes =
+      (uint64_t)tib->tile_size * samples * eff_sample_size_B;
+   const uint64_t max_tile_bytes = samples > 1u ? 98304u : 131072u;
+   return tile_bytes <= max_tile_bytes;
+}
+
 static ATTRIBUTE_NOINLINE uint64_t
 hk_g18g_upload_graphics_program_ranges(
    struct hk_cmd_buffer *cmd, struct hk_device *dev, struct hk_shader *s,
@@ -11876,17 +11910,19 @@ hk_g18g_upload_graphics_program_ranges(
          desc.scratch_size = ALIGN_POT(desc.scratch_size, 16u);
          const struct agx_tilebuffer_layout *tib =
             &cmd->state.gfx.render.tilebuffer;
-         /* Colour-free (0-byte) single-sample 32x32 renders share Apple's
-          * 8-byte SPECLM spelling and promote sample_size_B to 8 when packing
-          * the G18 scratch render command. */
+         const unsigned layers = cmd->state.gfx.render.cr.layers;
+         /* Colour-free (0-byte) renders share Apple's 8-byte SPECLM spelling
+          * and promote sample_size_B to 8 when packing the G18 scratch render
+          * command. */
          const bool tps_envelope_ok =
-            agx_g18_graphics_scratch(&dev->dev) &&
             desc.scratch_size <= (uint32_t)UINT16_MAX * 4u &&
-            tib->nr_samples <= 1u &&
-            cmd->state.gfx.render.cr.layers <= 1u &&
-            tib->tile_size == 32u * 32u &&
-            (tib->sample_size_B == 0u || tib->sample_size_B == 8u);
+            hk_g18_render_scratch_envelope_ok(&dev->dev, tib, layers);
          if (!tps_envelope_ok) {
+            mesa_loge("hk: G18G scratch refused: scratch=%u sample_B=%u "
+                      "tile=%u samples=%u layers=%u wide=%u",
+                      desc.scratch_size, tib->sample_size_B, tib->tile_size,
+                      tib->nr_samples, layers,
+                      agx_g18_graphics_scratch_wide(&dev->dev));
             if (set_cmd_error)
                vk_command_buffer_set_error(&cmd->vk,
                                            VK_ERROR_FEATURE_NOT_PRESENT);
@@ -13394,14 +13430,18 @@ hk_lazy_twin_upload_agx3_graphics_program(
    if (agx_chip_is_agx3d(dev->dev.chip)) {
       if (desc.scratch_size) {
          desc.scratch_size = ALIGN_POT(desc.scratch_size, 16u);
+         const bool envelope_ok =
+            fragment
+               ? hk_g18_render_scratch_envelope_ok(
+                    &dev->dev, &site->fs.tilebuffer,
+                    site->cs ? site->cs->cr.layers
+                             : (site->fs.tilebuffer.layered ? 2u : 1u))
+               : (site->cs && site->cs->tib.tile_size
+                     ? hk_g18_render_scratch_envelope_ok(
+                          &dev->dev, &site->cs->tib, site->cs->cr.layers)
+                     : agx_g18_graphics_scratch(&dev->dev));
          const bool tps_envelope_ok =
-            agx_g18_graphics_scratch(&dev->dev) &&
-            desc.scratch_size <= (uint32_t)UINT16_MAX * 4u &&
-            (!fragment ||
-             (site->fs.tilebuffer.nr_samples <= 1u &&
-              site->fs.tilebuffer.tile_size == 32u * 32u &&
-              (site->fs.tilebuffer.sample_size_B == 0u ||
-               site->fs.tilebuffer.sample_size_B == 8u)));
+            desc.scratch_size <= (uint32_t)UINT16_MAX * 4u && envelope_ok;
          if (!tps_envelope_ok)
             return 0;
       }
