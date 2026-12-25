@@ -1833,6 +1833,88 @@ test_hoist_affine_scale_negatives(unsigned mode)
    ralloc_free(b.shader);
 }
 
+/* 26. Multi-use group-owned fmul factoring in factor_fp_loop_mac_reductions():
+ *     - mode 0 (positive): duplicate accumulators share the same `fmul(w0, v)`
+ *       and `fmul(w1, v)` inside the loop; all 4 collapse to 1 `sum += v` and
+ *       both in-loop `fmul`s become dead.
+ *     - mode 1 (negative): `fmul(w0, v)` has an external non-accumulator use
+ *       (stored inside the loop), so its accumulators are excluded while the
+ *       other group-owned pair (`w1`) still factors cleanly. */
+static void
+test_fp_loop_mac_shared_fmul(bool external_use_on_m0)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "fp_loop_mac_shared_fmul");
+
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *w0 = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *w1 = nir_load_preamble(&b, 1, 32, .base = 6);
+   nir_def *zero_i = nir_imm_int(&b, 0);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *hdr = nir_cursor_current_block(b.cursor);
+   nir_phi_instr *iv_phi = make_phi(&b, pre, zero_i, 32);
+   nir_phi_instr *a0_phi = make_phi(&b, pre, zero_f, 32);
+   nir_phi_instr *a1_phi = make_phi(&b, pre, zero_f, 32);
+   nir_phi_instr *b0_phi = make_phi(&b, pre, zero_f, 32);
+   nir_phi_instr *b1_phi = make_phi(&b, pre, zero_f, 32);
+
+   nir_push_if(&b, nir_ige(&b, &iv_phi->def, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *body = nir_cursor_current_block(b.cursor);
+   nir_def *val = nir_load_global(
+      &b, 1, 32,
+      nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, &iv_phi->def, 2))),
+      .align_mul = 4);
+   nir_def *m0 = nir_fmul(&b, w0, val);
+   nir_def *m1 = nir_fmul(&b, w1, val);
+   if (external_use_on_m0)
+      nir_store_global(&b, m0, nir_iadd_imm(&b, base, 64), .write_mask = 1,
+                       .align_mul = 4);
+   nir_def *a0_upd = nir_fadd(&b, &a0_phi->def, m0);
+   nir_def *a1_upd = nir_fadd(&b, &a1_phi->def, m0);
+   nir_def *b0_upd = nir_fadd(&b, &b0_phi->def, m1);
+   nir_def *b1_upd = nir_fadd(&b, &b1_phi->def, m1);
+   nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 1);
+
+   finish_phi(iv_phi, body, iv_next);
+   finish_phi(a0_phi, body, a0_upd);
+   finish_phi(a1_phi, body, a1_upd);
+   finish_phi(b0_phi, body, b0_upd);
+   finish_phi(b1_phi, body, b1_upd);
+   nir_pop_loop(&b, loop);
+
+   nir_def *out =
+      nir_vec4(&b, &a0_phi->def, &a1_phi->def, &b0_phi->def, &b1_phi->def);
+   nir_store_global(&b, out, base, .write_mask = 15, .align_mul = 16);
+
+   nir_validate_shader(b.shader, "before fp_loop_mac_shared_fmul");
+   CHECK(agx_nir_opt_factor_loop_mac(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after fp_loop_mac_shared_fmul");
+
+   unsigned hdr_phis = 0;
+   nir_foreach_phi(p, hdr)
+      hdr_phis++;
+   if (!external_use_on_m0) {
+      /* All 4 accumulators collapse into 1 sum_phi (+ iv_phi = 2 phis) and
+       * both in-loop fmuls become dead. */
+      CHECK(hdr_phis == 2);
+      CHECK(count_alu_op_in_block(body, nir_op_fmul) == 0);
+   } else {
+      /* a0/a1 stay unfactored because m0 is stored in-loop, while b0/b1
+       * collapse to 1 sum_phi (iv + a0 + a1 + sum = 4 phis) and m1 dies. */
+      CHECK(hdr_phis == 4);
+      CHECK(count_alu_op_in_block(body, nir_op_fmul) == 1);
+   }
+   ralloc_free(b.shader);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1892,6 +1974,10 @@ main(int argc, char **argv)
    if (!only || strcmp(only, "affine_scale_neg") == 0) {
       for (unsigned m = 0; m < 7; ++m)
          test_hoist_affine_scale_negatives(m);
+   }
+   if (!only || strcmp(only, "fp_mac_shared_fmul") == 0) {
+      test_fp_loop_mac_shared_fmul(false);
+      test_fp_loop_mac_shared_fmul(true);
    }
 
    if (failures) {

@@ -1559,6 +1559,7 @@ struct fp_mac_cand {
    nir_phi_instr *phi;
    nir_phi_instr *join_phi;
    nir_instr *upd_instr;
+   nir_instr *mul_instr;
    nir_def *init;
    nir_block *update_blk;
    nir_block *join_blk;
@@ -1695,6 +1696,7 @@ factor_fp_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
          continue;
 
       bool is_companion = false;
+      nir_instr *mul_instr = NULL;
       nir_scalar inv = {0}, val = {0};
 
       if (alu->op == nir_op_ffma) {
@@ -1729,13 +1731,14 @@ factor_fp_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
          if (nir_scalar_is_const(term) || def_dominates_block(term.def, pre))
             continue;
 
-         /* Check if `term` is single-use `fmul(inv, val)` (scaled MAC) or a
-          * direct loop-variant summand (zero-init companion sum). */
+         /* Check if `term` is `fmul(inv, val)` (scaled MAC; group commit below
+          * verifies all uses of `term` belong to the factored group so the
+          * in-loop `fmul` becomes dead) or a direct loop-variant summand
+          * (zero-init companion sum). */
          bool matched_mul = false;
          if (nir_scalar_is_alu(term) &&
              nir_scalar_alu_op(term) == nir_op_fmul &&
-             term.def->num_components == 1 &&
-             list_is_singular(&term.def->uses)) {
+             term.def->num_components == 1) {
             nir_alu_instr *mul = nir_def_as_alu(term.def);
             if (mul->fp_math_ctrl == nir_fp_fast_math) {
                nir_scalar m0 = nir_scalar_chase_movs(
@@ -1749,6 +1752,7 @@ factor_fp_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
                if (inv0 != inv1) {
                   inv = inv0 ? m0 : m1;
                   val = inv0 ? m1 : m0;
+                  mul_instr = &mul->instr;
                   matched_mul = true;
                }
             }
@@ -1778,6 +1782,7 @@ factor_fp_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
          .phi = phi,
          .join_phi = join_phi,
          .upd_instr = upd_instr,
+         .mul_instr = mul_instr,
          .init = ps_pre->src.ssa,
          .update_blk = update_blk,
          .join_blk = join_blk,
@@ -1815,13 +1820,47 @@ factor_fp_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
          }
       }
 
-      if (!companion_phi && n_scaled < 2)
+      /* Drop any `fadd(phi, fmul(inv, val))` candidate whose `fmul` has uses
+       * outside this group, so every factored `fmul` is guaranteed dead in-loop. */
+      unsigned kept = 0;
+      for (unsigned m = 0; m < n_scaled; ++m) {
+         struct fp_mac_cand *cm = &cands[members[m]];
+         bool mul_dead = true;
+         if (cm->mul_instr) {
+            nir_def *mdef = &nir_instr_as_alu(cm->mul_instr)->def;
+            nir_foreach_use_including_if(usrc, mdef) {
+               if (nir_src_is_if(usrc)) {
+                  mul_dead = false;
+                  break;
+               }
+               nir_instr *ui = nir_src_use_instr(usrc);
+               bool in_grp = false;
+               for (unsigned k = 0; k < n_scaled; ++k) {
+                  if (cands[members[k]].upd_instr == ui) {
+                     in_grp = true;
+                     break;
+                  }
+               }
+               if (!in_grp) {
+                  mul_dead = false;
+                  break;
+               }
+            }
+         }
+         if (mul_dead)
+            members[kept++] = members[m];
+      }
+      n_scaled = kept;
+
+      if (n_scaled == 0 || (!companion_phi && n_scaled < 2))
          continue;
+
+      const struct fp_mac_cand *rep = &cands[members[0]];
 
       /* Ensure `val` does not depend on any scaled phi we are about to remove. */
       bool val_ok = true;
       for (unsigned m = 0; m < n_scaled; ++m) {
-         if (cands[members[m]].phi->def.index == cands[i].val.def->index) {
+         if (cands[members[m]].phi->def.index == rep->val.def->index) {
             val_ok = false;
             break;
          }
@@ -1840,21 +1879,21 @@ factor_fp_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
          nir_instr_insert(nir_before_block(hdr), &sum_phi->instr);
 
          nir_builder b_upd =
-            nir_builder_at(nir_after_block_before_jump(cands[i].update_blk));
+            nir_builder_at(nir_after_block_before_jump(rep->update_blk));
          nir_def *val_def =
-            cands[i].val.def->num_components == 1
-               ? cands[i].val.def
-               : nir_channel(&b_upd, cands[i].val.def, cands[i].val.comp);
+            rep->val.def->num_components == 1
+               ? rep->val.def
+               : nir_channel(&b_upd, rep->val.def, rep->val.comp);
          nir_def *sum_upd = nir_fadd(&b_upd, &sum_phi->def, val_def);
          nir_def_as_alu(sum_upd)->fp_math_ctrl = nir_fp_fast_math;
 
          nir_def *sum_latch = sum_upd;
-         if (cands[i].join_blk) {
+         if (rep->join_blk) {
             nir_phi_instr *sum_join = nir_phi_instr_create(shader);
             nir_def_init(&sum_join->instr, &sum_join->def, 1, 32);
-            nir_phi_instr_add_src(sum_join, cands[i].upd_pred, sum_upd);
-            nir_phi_instr_add_src(sum_join, cands[i].skip_blk, &sum_phi->def);
-            nir_instr_insert(nir_before_block(cands[i].join_blk),
+            nir_phi_instr_add_src(sum_join, rep->upd_pred, sum_upd);
+            nir_phi_instr_add_src(sum_join, rep->skip_blk, &sum_phi->def);
+            nir_instr_insert(nir_before_block(rep->join_blk),
                              &sum_join->instr);
             sum_latch = &sum_join->def;
          }
