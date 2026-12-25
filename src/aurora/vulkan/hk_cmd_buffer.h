@@ -8631,7 +8631,9 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
          if (hk_cmd_pre_gfx_overlap_class(cmd) != HK_PRE_GFX_OVERLAP_VDM)
             (*ptr)->overlap_precomp_end = NULL;
          if ((*ptr)->sync.robust_index_pre_gfx) {
-            if (cmd->state.indirect_vdm_recording) {
+            if (cmd->state.indirect_vdm_recording ||
+                cmd->state.vdm_truncate_recording ||
+                cmd->state.dgc_patch_recording) {
                (*ptr)->sync.robust_index_pre_gfx = false;
                (*ptr)->sync.indirect_vdm_pre_gfx = true;
             } else {
@@ -8642,6 +8644,8 @@ hk_cmd_buffer_get_cs_general(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
    }
    if (compute && ptr == &cmd->current_cs.pre_gfx && *ptr &&
        !cmd->state.indirect_vdm_recording &&
+       !cmd->state.vdm_truncate_recording &&
+       !cmd->state.dgc_patch_recording &&
        !cmd->state.robust_index_recording &&
        unlikely((*ptr)->sync.indirect_vdm_pre_gfx ||
                 (*ptr)->sync.robust_index_pre_gfx)) {

@@ -5378,7 +5378,9 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             cmd->state.robust_index_recording &&
             st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX);
          cs->sync.indirect_vdm_pre_gfx =
-            cmd->state.indirect_vdm_recording &&
+            (cmd->state.indirect_vdm_recording ||
+             cmd->state.vdm_truncate_recording ||
+             cmd->state.dgc_patch_recording) &&
             st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX) &&
             !agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer);
          /* A depth-only pass, a pure robust-index repair stream, or a pure GPU
