@@ -35925,7 +35925,8 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       }
 
       bool batched_guarded_txf = false;
-      NIR_PASS(batched_guarded_txf, nir, agx_nir_opt_batch_guarded_txf);
+      NIR_PASS(batched_guarded_txf, nir, agx_nir_opt_batch_guarded_txf,
+               agx_encoding_is_agx3(key->dev.encoding));
       if (batched_guarded_txf) {
          NIR_PASS(_, nir, nir_opt_cse);
          NIR_PASS(_, nir, nir_opt_dce);

@@ -240,7 +240,8 @@ bool agx_nir_opt_ubo_zero_page_implication(struct nir_shader *shader,
 bool agx_nir_opt_ubo_zero_page_clusters(struct nir_shader *shader);
 bool agx_nir_opt_ubo_zero_page(struct nir_shader *shader, bool soft_fault);
 bool agx_nir_opt_batch_raymarch_tex(struct nir_shader *s, unsigned batch_size);
-bool agx_nir_opt_batch_guarded_txf(struct nir_shader *nir);
+bool agx_nir_opt_batch_guarded_txf(struct nir_shader *nir,
+                                   bool allow_multi_self);
 bool agx_nir_opt_16bit_tex_returns(struct nir_shader *nir, bool agx3b, bool m5);
 bool agx_nir_fold_field_offsets(struct nir_shader *s);
 bool agx_nir_share_bounds(struct nir_shader *s, bool size_below_u32_max);
