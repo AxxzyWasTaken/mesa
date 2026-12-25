@@ -1861,6 +1861,14 @@ void agx_measure_sample_overlaps(const agx_context *ctx,
                                  struct agx_sample_overlap_stats *out);
 bool agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
                                       const struct agx_shader_info *cand);
+/* Highest occupancy step inside AGX3B's 192-half register file (also matching
+ * the 2D_MS_ARRAY cap in RA). */
+#define AGX_ILP_AGX3B_MAX_HALVES 184
+
+unsigned agx3b_frag_dense_tier_limit(unsigned nr_gprs);
+bool agx3b_frag_dense_sample_sched_better(const struct agx_shader_info *base,
+                                          const struct agx_shader_info *cand,
+                                          unsigned tier_limit);
 bool agx3_image_write_split_better(const struct agx_shader_info *base,
                                    const struct agx_shader_info *cand);
 uint32_t agx_count_pure_load_stream_overlaps(const agx_context *ctx);

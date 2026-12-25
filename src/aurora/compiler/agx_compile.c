@@ -23477,7 +23477,9 @@ agx_schedule_before_hoist(agx_context *ctx)
        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) &&
       !ctx->key->dev.emit_agx3d && !ctx->is_preamble;
    const bool dense_sample_trial =
-      ctx->m5_dense_sample_cap > 0 && ctx->stage == MESA_SHADER_COMPUTE &&
+      ctx->m5_dense_sample_cap > 0 &&
+      (ctx->stage == MESA_SHADER_COMPUTE ||
+       ctx->stage == MESA_SHADER_FRAGMENT) &&
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B && !ctx->is_preamble;
    if (likely(!(agx_compiler_debug & AGX_DBG_NOSCHED)) &&
        !ctx->key->fast_compile &&
@@ -24142,7 +24144,9 @@ after_schedule:
       if (agx_order_sample_consumers(ctx))
          agx_validate(ctx, "agx_order_sample_consumers");
    }
-   if (!ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE &&
+   if (!ctx->is_preamble &&
+       (ctx->stage == MESA_SHADER_COMPUTE ||
+        ctx->stage == MESA_SHADER_FRAGMENT) &&
        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        ctx->nir->info.ray_queries == 0 && ctx->alloc <= 16384) {
       struct agx_sample_overlap_stats ov = {0};
@@ -30909,6 +30913,118 @@ agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
    return better_overlap || fewer_carriers || better_threads;
 }
 
+unsigned
+agx3b_frag_dense_tier_limit(unsigned nr_gprs)
+{
+   if (!nr_gprs || nr_gprs > AGX3B_NUM_REGS)
+      return 0;
+
+   /* Preserve sub-104 AGX3B hardware register granules (48/96 halves) and
+    * finer conservative sub-steps (24/40/72 halves) as well as static
+    * occupancy steps at and above 104. */
+   if (nr_gprs <= 24u)
+      return 24u;
+   if (nr_gprs <= 40u)
+      return 40u;
+   if (nr_gprs <= 48u)
+      return 48u;
+   if (nr_gprs <= 72u)
+      return 72u;
+   if (nr_gprs <= 96u)
+      return 96u;
+   if (nr_gprs <= 104u)
+      return 104u;
+
+   const struct agx_occupancy occ = agx_occupancy_for_register_count(nr_gprs);
+   return MIN2(occ.max_registers, AGX3B_NUM_REGS);
+}
+
+bool
+agx3b_frag_dense_sample_sched_better(const struct agx_shader_info *base,
+                                     const struct agx_shader_info *cand,
+                                     unsigned tier_limit)
+{
+   if (!base || !cand || !base->nr_gprs || !cand->nr_gprs || !tier_limit)
+      return false;
+
+   if (agx_spill_ops(&base->stats) != 0 || agx_effective_scratch_B(base) != 0 ||
+       agx_spill_ops(&cand->stats) != 0 || agx_effective_scratch_B(cand) != 0)
+      return false;
+
+   const struct agx_occupancy base_occ =
+      agx_occupancy_for_register_count(base->nr_gprs);
+   const struct agx_occupancy cand_occ =
+      agx_occupancy_for_register_count(cand->nr_gprs);
+   if (cand_occ.max_threads < base_occ.max_threads ||
+       cand->nr_gprs > tier_limit || cand->nr_gprs > base_occ.max_registers)
+      return false;
+
+   if (cand->stats.texture_operations != base->stats.texture_operations ||
+       cand->device_loads > base->device_loads ||
+       cand->shared_loads > base->shared_loads ||
+       cand->stats.cf_drains > base->stats.cf_drains ||
+       cand->stats.loop_cf_drains > base->stats.loop_cf_drains)
+      return false;
+
+   if (cand->nonloop_sample_overlaps < base->nonloop_sample_overlaps ||
+       (cand->nonloop_sample_overlaps == base->nonloop_sample_overlaps &&
+        cand->nonloop_sample_issue_dist < base->nonloop_sample_issue_dist) ||
+       cand->loop_sample_overlaps < base->loop_sample_overlaps ||
+       cand->nonloop_mem_overlaps < base->nonloop_mem_overlaps)
+      return false;
+
+   const unsigned ovl_gain =
+      cand->nonloop_sample_overlaps - base->nonloop_sample_overlaps;
+   const unsigned dist_gain =
+      cand->nonloop_sample_issue_dist > base->nonloop_sample_issue_dist
+         ? cand->nonloop_sample_issue_dist - base->nonloop_sample_issue_dist
+         : 0u;
+   /* Batching long straight-line texture sequences can add a standalone
+    * non-CF wait carrier while eliminating many serialized latency stalls.
+    * Allow at most one extra carrier per 16 gained sample overlaps and 64
+    * gained issue-to-use instructions (capped at 2), keeping small overlap
+    * gains strictly carrier-neutral. */
+   const unsigned max_extra_carriers =
+      MIN2(2u, MIN2(ovl_gain / 16u, dist_gain / 64u));
+   if (cand->stats.carriers > base->stats.carriers + max_extra_carriers)
+      return false;
+
+   const unsigned carrier_drop =
+      base->stats.carriers > cand->stats.carriers
+         ? base->stats.carriers - cand->stats.carriers
+         : 0u;
+   const bool better_overlap = ovl_gain > 0 || dist_gain > 0;
+   const bool fewer_carriers = carrier_drop > 0;
+   const bool better_threads = cand_occ.max_threads > base_occ.max_threads;
+   if (!better_overlap && !fewer_carriers && !better_threads)
+      return false;
+
+   /* Keep distance-only reorders strictly register-neutral even inside the
+    * same granule/tier. */
+   if (ovl_gain == 0 && !fewer_carriers && !better_threads &&
+       cand->nr_gprs > base->nr_gprs)
+      return false;
+
+   unsigned air_slack, native_slack, staging_slack;
+   if (better_threads) {
+      air_slack = MAX2(8u, base->stats.instrs / 32u);
+      native_slack = MAX2(8u, base->stats.native / 32u);
+      staging_slack = MAX2(8u, base->stats.staging_copies / 8u);
+   } else {
+      const unsigned gain_budget = ovl_gain / 2u + 2u * carrier_drop;
+      air_slack = MIN2(gain_budget, base->stats.instrs / 64u);
+      native_slack = MIN2(gain_budget, base->stats.native / 64u);
+      staging_slack = MIN2(gain_budget / 2u + carrier_drop,
+                           MAX2(1u, base->stats.staging_copies / 16u));
+   }
+   if (cand->stats.instrs > base->stats.instrs + air_slack ||
+       cand->stats.native > base->stats.native + native_slack ||
+       cand->stats.staging_copies > base->stats.staging_copies + staging_slack)
+      return false;
+
+   return true;
+}
+
 /* Splitting image writes only removes copies, so accept nothing in return for
  * them: no register, spill, wait, load or lost overlap. */
 bool
@@ -31633,6 +31749,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             hoist_window = w;
             selected_hoist_ra_cap = cap;
             hoist_max_dist = trial_max_dist;
+            selected_remat_cap = trial_remat_cap;
+            selected_split_remat = false;
+            selected_sched_mode = AGX_M5_SAMPLE_SCHED_DEFAULT;
+            selected_sampled_cap =
+               trial_remat_cap ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE;
             if (agx_occupancy_for_register_count(out->nr_gprs).max_threads >=
                    max_threads_hoist &&
                 agx_spill_ops(&out->stats) == 0)
@@ -32965,8 +33086,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * within 24 halves). Accept only strict occupancy tier lifts that keep zero
     * spills, zero scratch, identical texture operations, non-increasing wait
     * carriers and control-flow drains, and (on M5) non-increasing device and
-    * shared loads. Note: no downstream fragment trial reads selected_remat_cap
-    * or selected_sampled_cap after this loop. */
+    * shared loads. Keep the selected schedule/remat parameters synchronized so
+    * downstream fragment dense-sample trials start from the winning config. */
    if (hoist_window == AGX_HOIST_WINDOW && hoist_max_dist > 0 &&
        (agx3b_main || m5_main) && nir->info.stage == MESA_SHADER_FRAGMENT &&
        agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0 &&
@@ -33042,6 +33163,11 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             hoist_window = w;
             selected_hoist_ra_cap = cap;
             hoist_max_dist = trial_max_dist;
+            selected_remat_cap = trial_remat_cap;
+            selected_split_remat = false;
+            selected_sched_mode = AGX_M5_SAMPLE_SCHED_DEFAULT;
+            selected_sampled_cap =
+               trial_remat_cap ? AGX_SAMPLED_CAP_OFF : AGX_SAMPLED_CAP_DENSE;
             if (agx_occupancy_for_register_count(out->nr_gprs).max_threads >=
                 max_threads)
                break;
@@ -33368,6 +33494,88 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             } else {
                agx_drop_trial(&trial, refusal);
             }
+         }
+      }
+   }
+
+   /* Trial-selected bounded dense-sample scheduling for spill-free AGX3B
+    * multi-sample fragment shaders: recover overlapping non-loop texture
+    * batches (including after pressure-first occupancy lifts and on
+    * tier-ceiling shadow/PBR blocks) strictly inside the shader's current
+    * register granule/occupancy tier with zero spills, zero extra CF/loop CF
+    * drains, and bounded non-CF wait carriers. */
+   if (agx3b_main && m5_fragment && retry_remat && m5_hoist &&
+       !out->uses_ray_traversal && out->stats.texture_operations >= 4u &&
+       out->has_dense_sample_block && out->nr_gprs > 0 &&
+       out->nr_gprs <= AGX3B_NUM_REGS &&
+       out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
+       agx_spill_ops(&out->stats) == 0 && agx_effective_scratch_B(out) == 0) {
+      const unsigned tier_limit = agx3b_frag_dense_tier_limit(out->nr_gprs);
+      if (tier_limit > 24u) {
+         const unsigned max_sched_cap = AGX_ILP_AGX3B_MAX_HALVES;
+         unsigned raw_caps[4];
+         unsigned nraw = 0;
+         if (selected_remat_cap > 0 && selected_remat_cap <= tier_limit) {
+            const unsigned remat_headroom =
+               MIN2(tier_limit + 8u, max_sched_cap);
+            if (remat_headroom > tier_limit)
+               raw_caps[nraw++] = remat_headroom;
+         }
+         raw_caps[nraw++] = MIN2(tier_limit, max_sched_cap);
+         if (tier_limit > 24u + 8u)
+            raw_caps[nraw++] = MIN2(tier_limit - 8u, max_sched_cap);
+         if (tier_limit > 24u + 16u)
+            raw_caps[nraw++] = MIN2(tier_limit - 16u, max_sched_cap);
+
+         unsigned caps[4];
+         unsigned ncaps = 0;
+         for (unsigned ri = 0; ri < nraw; ++ri) {
+            if (ncaps == 0 || raw_caps[ri] != caps[ncaps - 1])
+               caps[ncaps++] = raw_caps[ri];
+         }
+
+         unsigned fit_rejects = 0;
+         for (unsigned ci = 0; ci < ncaps; ++ci) {
+            const unsigned dense_cap = caps[ci];
+            struct util_dynarray trial = {0};
+            char refusal[AGX_REFUSAL_SIZE];
+            bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
+            struct agx_shader_info info = initial_out;
+            struct agx_shader_key trial_key = initial_key;
+            unsigned offset = 0;
+            bool shifted = false;
+            struct agx_pack_gate dense_gate = {
+               .max_gprs = tier_limit,
+               .require_zero_spills = true,
+            };
+            ok = ok && agx_compile_function_nir_ex(
+               nir, impl, &trial_key, &trial, &info, &offset, 0,
+               selected_sampled_cap, selected_budget, opt_select_shifted_half,
+               &shifted, selected_remat_cap, selected_split_remat,
+               selected_sched_mode, hoist_window, selected_hoist_ra_cap,
+               0, 0, dense_cap, NULL, NULL, &snap, &dense_gate);
+            const bool trial_fit =
+               ok && info.nr_gprs > 0 && info.nr_gprs <= tier_limit &&
+               agx_spill_ops(&info.stats) == 0 &&
+               agx_effective_scratch_B(&info) == 0;
+            if (trial_fit &&
+                agx3b_frag_dense_sample_sched_better(out, &info, tier_limit)) {
+               util_dynarray_fini(binary);
+               *binary = trial;
+               *key = trial_key;
+               *out = info;
+               *offset_out = offset;
+               if (did_select_shifted_half)
+                  *did_select_shifted_half = shifted;
+               selected_dense_cap = dense_cap;
+               break;
+            }
+            agx_drop_trial(&trial, refusal);
+            if (trial_fit &&
+                ((info.nonloop_sample_overlaps <= out->nonloop_sample_overlaps &&
+                  info.stats.carriers >= out->stats.carriers) ||
+                 ++fit_rejects >= 2u))
+               break;
          }
       }
    }
