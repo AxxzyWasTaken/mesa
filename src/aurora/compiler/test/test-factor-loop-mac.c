@@ -1504,6 +1504,181 @@ test_noop_loop_skips_dominance(void)
    ralloc_free(b.shader);
 }
 
+/* 22. Fast-math FP32 loop-invariant MAC factoring:
+ *     - Conditional if-guarded group sharing companion zero-init `sum += val`
+ *       plus two scaled `ffma(inv_k, val, acc_k)` (one zero-init, one non-zero
+ *       init) across a multi-exit loop collapses 2 scaled phis into the
+ *       existing companion sum.
+ *     - Unconditional group of 2 scaled `ffma` phis without a companion creates
+ *       1 shared zero-init sum phi and eliminates 1 loop phi + 1 in-loop ffma. */
+static void
+test_fp_loop_mac_factoring(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "fp_loop_mac_factor");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *w0 = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *w1 = nir_load_preamble(&b, 1, 32, .base = 6);
+   nir_def *init1 = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *zero_i = nir_imm_int(&b, 0);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *hdr = nir_cursor_current_block(b.cursor);
+   nir_phi_instr *iv_phi = make_phi(&b, pre, zero_i, 32);
+   nir_phi_instr *sum_phi = make_phi(&b, pre, zero_f, 32);
+   nir_phi_instr *a0_phi = make_phi(&b, pre, zero_f, 32);
+   nir_phi_instr *a1_phi = make_phi(&b, pre, init1, 32);
+   nir_phi_instr *u0_phi = make_phi(&b, pre, zero_f, 32);
+   nir_phi_instr *u1_phi = make_phi(&b, pre, zero_f, 32);
+
+   nir_push_if(&b, nir_ige(&b, &iv_phi->def, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *val = nir_load_global(&b, 1, 32,
+                                  nir_iadd(&b, base,
+                                           nir_u2u64(&b, nir_ishl_imm(&b, &iv_phi->def, 2))),
+                                  .align_mul = 4);
+   /* Second early exit before conditional update (matches deferred_light). */
+   nir_push_if(&b, nir_feq(&b, val, zero_f));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   /* Conditional group: companion sum_phi + scaled a0_phi, a1_phi. */
+   nir_if *nif = nir_push_if(&b, nir_flt(&b, zero_f, val));
+   nir_block *then_blk = nir_cursor_current_block(b.cursor);
+   nir_def *sum_upd = nir_fadd(&b, &sum_phi->def, val);
+   nir_def *a0_upd = nir_ffma(&b, w0, val, &a0_phi->def);
+   nir_def *a1_upd = nir_ffma(&b, w1, val, &a1_phi->def);
+   nir_push_else(&b, nif);
+   nir_block *else_blk = nir_cursor_current_block(b.cursor);
+   nir_pop_if(&b, nif);
+
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+   nir_phi_instr *sum_j = nir_phi_instr_create(b.shader);
+   nir_def_init(&sum_j->instr, &sum_j->def, 1, 32);
+   nir_phi_instr_add_src(sum_j, then_blk, sum_upd);
+   nir_phi_instr_add_src(sum_j, else_blk, &sum_phi->def);
+   nir_instr_insert(nir_before_block(latch), &sum_j->instr);
+
+   nir_phi_instr *a0_j = nir_phi_instr_create(b.shader);
+   nir_def_init(&a0_j->instr, &a0_j->def, 1, 32);
+   nir_phi_instr_add_src(a0_j, then_blk, a0_upd);
+   nir_phi_instr_add_src(a0_j, else_blk, &a0_phi->def);
+   nir_instr_insert(nir_before_block(latch), &a0_j->instr);
+
+   nir_phi_instr *a1_j = nir_phi_instr_create(b.shader);
+   nir_def_init(&a1_j->instr, &a1_j->def, 1, 32);
+   nir_phi_instr_add_src(a1_j, then_blk, a1_upd);
+   nir_phi_instr_add_src(a1_j, else_blk, &a1_phi->def);
+   nir_instr_insert(nir_before_block(latch), &a1_j->instr);
+
+   b.cursor = nir_after_block(latch);
+
+   /* Unconditional group (no companion): u0_phi and u1_phi share val2. */
+   nir_def *val2 = nir_fmul(&b, val, val);
+   nir_def *u0_upd = nir_ffma(&b, w0, val2, &u0_phi->def);
+   nir_def *u1_upd = nir_ffma(&b, w1, val2, &u1_phi->def);
+   nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 1);
+
+   finish_phi(iv_phi, latch, iv_next);
+   finish_phi(sum_phi, latch, &sum_j->def);
+   finish_phi(a0_phi, latch, &a0_j->def);
+   finish_phi(a1_phi, latch, &a1_j->def);
+   finish_phi(u0_phi, latch, u0_upd);
+   finish_phi(u1_phi, latch, u1_upd);
+   nir_pop_loop(&b, loop);
+
+   nir_def *out = nir_vec4(&b, &sum_phi->def, &a0_phi->def, &a1_phi->def,
+                           nir_fadd(&b, &u0_phi->def, &u1_phi->def));
+   nir_store_global(&b, out, base, .write_mask = 15, .align_mul = 16);
+
+   nir_validate_shader(b.shader, "before fp_loop_mac");
+   CHECK(agx_nir_opt_factor_loop_mac(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after fp_loop_mac");
+
+   /* Header phis: iv_phi + sum_phi (reused) + 1 new sum for u0/u1 = 3 phis
+    * (down from 6). Zero ffma remains in then_blk or latch. */
+   unsigned hdr_phis = 0;
+   nir_foreach_phi(p, hdr)
+      hdr_phis++;
+   CHECK(hdr_phis == 3);
+   CHECK(count_alu_op_in_block(then_blk, nir_op_ffma) == 0);
+   CHECK(count_alu_op_in_block(latch, nir_op_ffma) == 0);
+   ralloc_free(b.shader);
+}
+
+/* 23. Negative controls for FP32 loop-invariant MAC factoring:
+ *     - mode 0: nir_fp_exact on ffma must not factor.
+ *     - mode 1: nir_fp_preserve_signed_zero on ffma must not factor.
+ *     - mode 2: FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32 on shader must not factor.
+ *     - mode 3: singleton scaled MAC without companion sum must not factor. */
+static void
+test_fp_loop_mac_negatives(unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "fp_loop_mac_neg");
+   if (mode == 2)
+      b.shader->info.float_controls_execution_mode |=
+         FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32;
+
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *w0 = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *w1 = nir_load_preamble(&b, 1, 32, .base = 6);
+   nir_def *zero_i = nir_imm_int(&b, 0);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *iv_phi = make_phi(&b, pre, zero_i, 32);
+   nir_phi_instr *a0_phi = make_phi(&b, pre, zero_f, 32);
+   nir_phi_instr *a1_phi = (mode == 3) ? NULL : make_phi(&b, pre, zero_f, 32);
+
+   nir_push_if(&b, nir_ige(&b, &iv_phi->def, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *body = nir_cursor_current_block(b.cursor);
+   nir_def *val = nir_load_global(&b, 1, 32,
+                                  nir_iadd(&b, base,
+                                           nir_u2u64(&b, nir_ishl_imm(&b, &iv_phi->def, 2))),
+                                  .align_mul = 4);
+   nir_def *a0_upd = nir_ffma(&b, w0, val, &a0_phi->def);
+   if (mode == 0)
+      nir_def_as_alu(a0_upd)->fp_math_ctrl = nir_fp_exact;
+   else if (mode == 1)
+      nir_def_as_alu(a0_upd)->fp_math_ctrl = nir_fp_preserve_signed_zero;
+
+   nir_def *a1_upd = NULL;
+   if (a1_phi) {
+      a1_upd = nir_ffma(&b, w1, val, &a1_phi->def);
+      if (mode == 0)
+         nir_def_as_alu(a1_upd)->fp_math_ctrl = nir_fp_exact;
+      else if (mode == 1)
+         nir_def_as_alu(a1_upd)->fp_math_ctrl = nir_fp_preserve_signed_zero;
+   }
+
+   nir_def *iv_next = nir_iadd_imm(&b, &iv_phi->def, 1);
+   finish_phi(iv_phi, body, iv_next);
+   finish_phi(a0_phi, body, a0_upd);
+   if (a1_phi)
+      finish_phi(a1_phi, body, a1_upd);
+   nir_pop_loop(&b, loop);
+
+   nir_def *out = a1_phi ? nir_fadd(&b, &a0_phi->def, &a1_phi->def) : &a0_phi->def;
+   nir_store_global(&b, out, base, .write_mask = 1, .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before fp_loop_mac_neg");
+   CHECK(!agx_nir_opt_factor_loop_mac(b.shader));
+   nir_validate_shader(b.shader, "after fp_loop_mac_neg");
+   ralloc_free(b.shader);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1550,6 +1725,14 @@ main(int argc, char **argv)
       test_abel_chain_2x_16bit();
    if (!only || strcmp(only, "noop_skip_dom") == 0)
       test_noop_loop_skips_dominance();
+   if (!only || strcmp(only, "fp_mac") == 0)
+      test_fp_loop_mac_factoring();
+   if (!only || strcmp(only, "fp_mac_neg") == 0) {
+      test_fp_loop_mac_negatives(0);
+      test_fp_loop_mac_negatives(1);
+      test_fp_loop_mac_negatives(2);
+      test_fp_loop_mac_negatives(3);
+   }
 
    if (failures) {
       fprintf(stderr, "%u test failure(s)\n", failures);
