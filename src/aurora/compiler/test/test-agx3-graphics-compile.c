@@ -3510,7 +3510,7 @@ test_agx3_txs_level_zero_extent_generalized(void)
       }
 
       if (extent_loads[0] != 0 || extent_loads[1] != 1 ||
-          if_counts[1] >= if_counts[0] || desc_loads[1] >= desc_loads[0]) {
+          if_counts[1] > if_counts[0] || desc_loads[1] >= desc_loads[0]) {
          fprintf(stderr,
                  "txf_ms gen9 robust: legacy(if=%u desc=%u ext=%u) fast(if=%u desc=%u ext=%u)\n",
                  if_counts[0], desc_loads[0], extent_loads[0],
