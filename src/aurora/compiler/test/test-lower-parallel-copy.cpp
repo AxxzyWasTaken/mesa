@@ -603,3 +603,98 @@ TEST_F(LowerParallelCopy, ReusesScratchRegisterAcrossIdenticalMemorySources)
       agx_mov_to(b, agx_memory_register(24, AGX_SIZE_32), scratch);
    });
 }
+
+/* Aligned pairs of 16-bit immediate parallel copies pack into a single 32-bit
+ * mov_imm for both GPRs and spilled stack slots (also unlocking scratch-register
+ * reuse across aligned zero-filled 16-bit vector spill slots). */
+TEST_F(LowerParallelCopy, VectorizeAlignedImmediate16)
+{
+   struct agx_copy gpr[] = {
+      {.dest = 0, .src = agx_immediate(0x1234)},
+      {.dest = 1, .src = agx_immediate(0x5678)},
+   };
+
+   CASE(gpr, {
+      agx_mov_imm_to(b, agx_register(0, AGX_SIZE_32), 0x56781234u);
+   });
+
+   struct agx_copy mem[] = {
+      {.dest = 4, .dest_mem = true, .src = agx_immediate(0)},
+      {.dest = 5, .dest_mem = true, .src = agx_immediate(0)},
+      {.dest = 6, .dest_mem = true, .src = agx_immediate(0)},
+      {.dest = 7, .dest_mem = true, .src = agx_immediate(0)},
+   };
+
+   CASE(mem, {
+      agx_index scratch = agx_register(2, AGX_SIZE_32);
+      agx_mov_imm_to(b, scratch, 0);
+      agx_mov_to(b, agx_memory_register(4, AGX_SIZE_32), scratch);
+      agx_mov_to(b, agx_memory_register(6, AGX_SIZE_32), scratch);
+   });
+}
+
+/* Negative boundaries: unaligned odd destinations, out-of-range 16-bit
+ * immediates, mixed immediate/register pairs, and modified float half sources
+ * must not be vectorized into 32-bit operations. */
+TEST_F(LowerParallelCopy, Immediate16AndModifierVectorizeNegativeBoundaries)
+{
+   agx_index oob = agx_immediate(0);
+   oob.value = 0x10000u;
+
+   struct agx_copy unaligned[] = {
+      {.dest = 1, .src = agx_immediate(0x11)},
+      {.dest = 2, .src = agx_immediate(0x22)},
+      {.dest = 4, .src = oob},
+      {.dest = 5, .src = agx_immediate(0x22)},
+      {.dest = 6, .src = agx_immediate(0x33)},
+      {.dest = 7, .src = agx_register(10, AGX_SIZE_16)},
+      {.dest = 8, .src = agx_abs(agx_register(12, AGX_SIZE_16))},
+      {.dest = 9, .src = agx_register(13, AGX_SIZE_16)},
+   };
+
+   CASE(unaligned, {
+      agx_mov_imm_to(b, agx_register(1, AGX_SIZE_16), 0x11);
+      agx_mov_imm_to(b, agx_register(2, AGX_SIZE_16), 0x22);
+      agx_mov_imm_to(b, agx_register(4, AGX_SIZE_16), 0x10000u);
+      agx_mov_imm_to(b, agx_register(5, AGX_SIZE_16), 0x22);
+      agx_mov_imm_to(b, agx_register(6, AGX_SIZE_16), 0x33);
+      agx_mov_to(b, agx_register(7, AGX_SIZE_16),
+                 agx_register(10, AGX_SIZE_16));
+      agx_mov_to(b, agx_register(8, AGX_SIZE_16),
+                 agx_abs(agx_register(12, AGX_SIZE_16)));
+      agx_mov_to(b, agx_register(9, AGX_SIZE_16),
+                 agx_register(13, AGX_SIZE_16));
+   });
+}
+
+/* Post-RA 64-bit lowering elides no-op register self-moves and copies the high
+ * word before the low word when the destination overlaps the source's high
+ * half. */
+TEST_F(LowerParallelCopy, Lower64BitSelfMoveAndOverlap)
+{
+   agx_builder *actual = agx_test_builder(mem_ctx);
+   agx_builder *expected = agx_test_builder(mem_ctx);
+
+   /* Self-move: elided completely. */
+   agx_mov_to(actual, agx_register(0, AGX_SIZE_64),
+              agx_register(0, AGX_SIZE_64));
+   /* Overlapping move (dst = r2..r5, src = r0..r3): high word first. */
+   agx_mov_to(actual, agx_register(2, AGX_SIZE_64),
+              agx_register(0, AGX_SIZE_64));
+   /* Reverse overlap (dst = r0..r3, src = r2..r5): low word first. */
+   agx_mov_to(actual, agx_register(0, AGX_SIZE_64),
+              agx_register(2, AGX_SIZE_64));
+
+   agx_lower_64bit_postra(actual->shader);
+
+   agx_mov_to(expected, agx_register(4, AGX_SIZE_32),
+              agx_register(2, AGX_SIZE_32));
+   agx_mov_to(expected, agx_register(2, AGX_SIZE_32),
+              agx_register(0, AGX_SIZE_32));
+   agx_mov_to(expected, agx_register(0, AGX_SIZE_32),
+              agx_register(2, AGX_SIZE_32));
+   agx_mov_to(expected, agx_register(2, AGX_SIZE_32),
+              agx_register(4, AGX_SIZE_32));
+
+   ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+}
