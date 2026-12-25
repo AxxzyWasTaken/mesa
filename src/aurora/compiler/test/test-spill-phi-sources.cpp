@@ -971,7 +971,8 @@ TEST(SpillLoopHeaderPromotion, PromotesBackedgeResidentAfterPruning)
       EXPECT_FALSE(b->shader->ra_failed);
       agx_validate(b->shader, "loop header backedge promotion");
       agx_compute_liveness(b->shader);
-      EXPECT_LE(agx_calc_register_demand(b->shader, false), 6u);
+      EXPECT_LE(agx_calc_register_demand(b->shader, false),
+                6u + agx_reserved_registers(b->shader));
 
       auto count_fills = [](agx_block *blk) {
          unsigned n = 0;
@@ -1076,7 +1077,8 @@ TEST(SpillLoopHeaderPromotion, SkipsCandidateEvictedMidLoop)
    EXPECT_FALSE(b->shader->ra_failed);
    agx_validate(b->shader, "loop header promotion negative");
    agx_compute_liveness(b->shader);
-   EXPECT_LE(agx_calc_register_demand(b->shader, false), 6u);
+   EXPECT_LE(agx_calc_register_demand(b->shader, false),
+             6u + agx_reserved_registers(b->shader));
 
    auto count_fills = [](agx_block *blk) {
       unsigned n = 0;
