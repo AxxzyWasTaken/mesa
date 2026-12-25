@@ -25557,11 +25557,12 @@ TEST(AGX3ComputeImageblock, TileStoreFieldMap)
 static std::vector<uint8_t>
 block_store_b(uint16_t x, uint16_t y, bool kill, int lane_class,
               uint16_t base, enum agx3_block_store_index kind, uint16_t index,
-              bool index_kill)
+              bool index_kill, uint16_t tile_offset = 0)
 {
    std::vector<uint8_t> v = compose_b(AGX3_MN_pack_imgwir, {
-      {5, 4}, {9, 5}, {10, 2}, {12, 1}, {23, 1}, {24, 1}, {37, 1}, {38, 1},
-      {51, 1}, {52, 2}, {74, 8}, {75, 16}, {76, 7}, {77, 24},
+      {5, 4}, {9, 5}, {10, 2}, {12, 1}, {15, tile_offset}, {23, 1}, {24, 1},
+      {37, 1}, {38, 1}, {51, 1}, {52, 2}, {74, 8}, {75, 16}, {76, 7},
+      {77, 24},
    });
    for (unsigned xy = 0; xy < 2; ++xy) {
       const std::vector<uint8_t> copy = compose_b(AGX3_MN_copy, {
@@ -25781,6 +25782,124 @@ TEST_F(AGX3PackBinary, ComputeImageblockMultiStoreI8AndI32Packs)
       ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3B, &end));
       append(want, end.bytes, end.length);
       EXPECT_EQ(pack(b), want);
+   }
+}
+
+/* Two-RT side-by-side compute imageblock block-store: RT0 (F16, 8 B at offset
+ * 0) and RT1 (U8NORM, 4 B at offset 8) share one straight-line st_tile block
+ * (only the final store sets f41) and one imageblock barrier, then flush two
+ * IMGWBLK records (indices 0 and 1, offsets 0 and 8) with automatic slot-1
+ * retirement between them. */
+TEST_F(AGX3PackBinary, ComputeImageblockDualRtBlockStorePacks)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+   key.dev.chip = AGX_CHIP_G17P;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+
+   std::vector<uint8_t> want;
+   agx_index coords = agx_register(12, AGX_SIZE_16);
+   coords.channels_m1 = 1;
+
+   /* RT0 word 0 at offset 0, RT0 word 1 at offset 4, RT1 U8NORM at offset 8. */
+   agx_st_tile(b, agx_register(0, AGX_SIZE_32), agx_immediate(1), coords,
+               AGX_FORMAT_I32, 0x1, 0, true, 0);
+   agx_st_tile(b, agx_register(2, AGX_SIZE_32), agx_immediate(1), coords,
+               AGX_FORMAT_I32, 0x1, 4, true, 0);
+   agx_index rt1_data = agx_register(4, AGX_SIZE_16);
+   rt1_data.channels_m1 = 1;
+   agx_st_tile(b, rt1_data, agx_immediate(1), coords, AGX_FORMAT_U8NORM, 0xf,
+               8, true, 0);
+
+   uint8_t tile[AGX3_TILE_MAX_LENGTH], tile_len = 0;
+   ASSERT_TRUE(agx3_tile_store_explicit(AGX_ISA_ENCODING_AGX3B, 0,
+                                        AGX3_TILE_W32, 0x1, 0, 12, false, tile,
+                                        &tile_len));
+   append(want, tile, tile_len);
+   ASSERT_TRUE(agx3_tile_store_explicit(AGX_ISA_ENCODING_AGX3B, 2,
+                                        AGX3_TILE_W32, 0x1, 4, 12, false, tile,
+                                        &tile_len));
+   append(want, tile, tile_len);
+   ASSERT_TRUE(agx3_tile_store_explicit(AGX_ISA_ENCODING_AGX3B, 4,
+                                        AGX3_TILE_W8, 0xf, 8, 12, true, tile,
+                                        &tile_len));
+   append(want, tile, tile_len);
+
+   agx_scoped_barrier_agx3(b, AGX3_BARRIER_SCOPE_IMAGEBLOCK);
+   struct agx3_encoded_scoped_barrier barrier;
+   ASSERT_TRUE(agx3_pack_scoped_barrier(AGX_ISA_ENCODING_AGX3B,
+                                        AGX3_BARRIER_SCOPE_IMAGEBLOCK,
+                                        &barrier));
+   append(want, barrier.bytes, barrier.length);
+
+   agx_index origin = agx_register(16, AGX_SIZE_32);
+   origin.channels_m1 = 1;
+   agx_block_image_store(b, agx_uniform(12, AGX_SIZE_64), agx_immediate(0),
+                         agx_immediate(0), origin, AGX_FORMAT_F16, AGX_DIM_2D,
+                         true);
+   agx_block_image_store(b, agx_uniform(12, AGX_SIZE_64), agx_immediate(1),
+                         agx_immediate(8), origin, AGX_FORMAT_U8NORM,
+                         AGX_DIM_2D, true);
+
+   const size_t store0_off = want.size();
+   const std::vector<uint8_t> store0 = block_store_b(
+      16, 18, false, 1, 12, AGX3_BLOCK_STORE_INDEX_IMMEDIATE, 0, false, 0);
+   want.insert(want.end(), store0.begin(), store0.end());
+
+   /* Second IMGWBLK retires slot 1 before reusing staging halves 0..5. */
+   uint8_t wait1[AGX3_ALU_MAX_LENGTH], wait1_len = 0;
+   ASSERT_TRUE(agx3_alu_band_identity_wait(AGX_ISA_ENCODING_AGX3B, 0, 1, wait1,
+                                           &wait1_len));
+   append(want, wait1, wait1_len);
+
+   const size_t store1_off = want.size();
+   const std::vector<uint8_t> store1 = block_store_b(
+      16, 18, false, 3, 12, AGX3_BLOCK_STORE_INDEX_IMMEDIATE, 1, false, 8);
+   want.insert(want.end(), store1.begin(), store1.end());
+
+   agx_stop(b);
+   struct agx3_encoded_end end;
+   ASSERT_TRUE(agx3_pack_end(AGX_ISA_ENCODING_AGX3B, &end));
+   append(want, end.bytes, end.length);
+
+   const auto packed = pack(b);
+   ASSERT_EQ(packed, want);
+
+   uint64_t fields[AGX3_MAX_FIELDS];
+   ASSERT_GE(agx3_decode(&agx3b_table, packed.data() + store0_off, 12,
+                         AGX3_MN_pack_imgwir, fields),
+             0);
+   EXPECT_EQ(fields[15], 0u);
+   ASSERT_GE(agx3_decode(&agx3b_table, packed.data() + store0_off + 20, 12,
+                         AGX3_MN_imgwblk, fields),
+             0);
+   EXPECT_EQ(fields[29], 1u);
+   EXPECT_EQ(fields[51], 0u);
+
+   ASSERT_GE(agx3_decode(&agx3b_table, packed.data() + store1_off, 12,
+                         AGX3_MN_pack_imgwir, fields),
+             0);
+   EXPECT_EQ(fields[15], 8u);
+   ASSERT_GE(agx3_decode(&agx3b_table, packed.data() + store1_off + 20, 12,
+                         AGX3_MN_imgwblk, fields),
+             0);
+   EXPECT_EQ(fields[29], 3u);
+   EXPECT_EQ(fields[51], 1u);
+
+   /* Negative control: unaligned or >255 block-store imageblock offsets fail
+    * packing cleanly. */
+   for (uint16_t bad_off : {2u, 256u}) {
+      agx_builder *bad_b = builder(AGX_ISA_ENCODING_AGX3B);
+      key.dev.chip = AGX_CHIP_G17P;
+      bad_b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_index bad_origin = agx_register(16, AGX_SIZE_32);
+      bad_origin.channels_m1 = 1;
+      agx_block_image_store(bad_b, agx_uniform(12, AGX_SIZE_64),
+                            agx_immediate(0), agx_immediate(bad_off),
+                            bad_origin, AGX_FORMAT_F16, AGX_DIM_2D, true);
+      agx_stop(bad_b);
+      struct util_dynarray out = UTIL_DYNARRAY_INIT;
+      EXPECT_FALSE(agx3_pack_binary(bad_b->shader, &out));
+      util_dynarray_fini(&out);
    }
 }
 

@@ -6555,9 +6555,12 @@ agx3_emit_compute_block_store(struct util_dynarray *emission,
                               index.size == AGX_SIZE_32 &&
                               agx_channels(index) == 1 && index.value < 512 &&
                               !index.memory && !index.abs && !index.neg;
+   const bool valid_offset =
+      offset.type == AGX_INDEX_IMMEDIATE && !offset.memory && !offset.abs &&
+      !offset.neg && offset.value <= UINT8_MAX && (offset.value & 3u) == 0;
    if (lane_class < 0 || !heap ||
        (!register_index && !immediate_index && !uniform_index) ||
-       !agx3_tex_imm(offset, 0) || !agx3_tex_plain_reg(coords) ||
+       !valid_offset || !agx3_tex_plain_reg(coords) ||
        coords.size != AGX_SIZE_32 || agx_channels(coords) != 2 ||
        (coords.value & 1) || coords.value + 2 >= 192)
       return false;
@@ -6590,6 +6593,7 @@ agx3_emit_compute_block_store(struct util_dynarray *emission,
                                       AGX3_BLOCK_STORE_INDEX_UNIFORM,
       .index = index.value,
       .index_kill = register_index && (index.kill || index.discard),
+      .tile_offset = offset.value,
    };
    uint8_t bytes[AGX3_BLOCK_STORE_MAX_LENGTH];
    size_t length = 0;
