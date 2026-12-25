@@ -24,16 +24,38 @@
 #include "util/u_dynarray.h"
 
 #define MAX_BLOCK_ROWS 128
+#define MAX_IMPL_ROWS 256
 
 struct row {
    nir_alu_instr *add;    /* iadd(imul(x [+ #c], s), y_base [+ #d]) */
    nir_def *mul;          /* imul result def */
+   nir_loop *loop;        /* innermost enclosing loop (NULL if top-level) */
    nir_scalar x, s;
    nir_scalar y_raw;      /* original y operand of add */
    nir_scalar y_base;     /* y0 if y_raw == iadd(y0, #d), else y_raw */
    uint32_t c;            /* row offset (0 for bare x * s) */
    uint32_t d;            /* col offset (0 if y_raw is not iadd(y0, #d)) */
 };
+
+static nir_loop *
+enclosing_loop(nir_block *block)
+{
+   for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return nir_cf_node_as_loop(n);
+   }
+   return NULL;
+}
+
+static bool
+instr_strictly_dominates(const nir_instr *a, const nir_instr *b)
+{
+   if (a == b)
+      return false;
+   if (a->block == b->block)
+      return a->index < b->index;
+   return nir_block_dominates(a->block, b->block);
+}
 
 static unsigned
 count_def_uses(nir_def *def)
@@ -296,8 +318,8 @@ scalar_is_i32_imul(nir_scalar s)
 static bool
 impl_has_uniform_stride_candidate(nir_function_impl *impl)
 {
+   unsigned count = 0;
    nir_foreach_block(block, impl) {
-      unsigned count = 0;
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_alu)
             continue;
@@ -314,6 +336,149 @@ impl_has_uniform_stride_candidate(nir_function_impl *impl)
       }
    }
    return false;
+}
+
+/* Cross-block reuse of an already-computed base row `base = x * s + y`
+ * (c == 0, d == 0) across dominated blocks at the same loop nesting level.
+ * Never synthesizes a new base multiply; rewrites dominated shifted taps
+ * (c != 0) whose imul's uses are all covered by the dominated group, plus
+ * dominated c == 0, d != 0 taps when doing so eliminates at least one imul or
+ * drops every other use of the base imul. */
+static bool
+opt_dominating_base_groups(nir_builder *b, nir_function_impl *impl,
+                           struct util_dynarray *rows)
+{
+   util_dynarray_clear(rows);
+   nir_foreach_block(block, impl) {
+      nir_loop *loop = enclosing_loop(block);
+      nir_foreach_instr(instr, block) {
+         struct row r;
+         if (instr->type == nir_instr_type_alu &&
+             util_dynarray_num_elements(rows, struct row) < MAX_IMPL_ROWS &&
+             match_add(nir_instr_as_alu(instr), &r)) {
+            r.loop = loop;
+            util_dynarray_append(rows, r);
+         }
+      }
+   }
+
+   const unsigned n = util_dynarray_num_elements(rows, struct row);
+   if (n < 2)
+      return false;
+
+   nir_metadata_require(impl, nir_metadata_dominance | nir_metadata_instr_index);
+
+   struct row *r = rows->data;
+   bool progress = false;
+
+   for (unsigned i = 0; i < n; ++i) {
+      if (!r[i].add)
+         continue;
+      if (!match_add(r[i].add, &r[i])) {
+         r[i].add = NULL;
+         continue;
+      }
+      if (r[i].c != 0 || r[i].d != 0)
+         continue;
+
+      /* Refresh remaining rows in case an earlier rewrite replaced a def. */
+      for (unsigned j = 0; j < n; ++j) {
+         if (j != i && r[j].add && !match_add(r[j].add, &r[j]))
+            r[j].add = NULL;
+      }
+
+      bool cand[MAX_IMPL_ROWS] = {false};
+      bool has_cross_block = false;
+      unsigned cand_count = 0;
+      for (unsigned j = 0; j < n; ++j) {
+         if (j == i || !r[j].add)
+            continue;
+         if (r[j].loop != r[i].loop)
+            continue;
+         if (!same_scalar(r[i].x, r[j].x) || !same_scalar(r[i].s, r[j].s) ||
+             !same_scalar(r[i].y_base, r[j].y_base))
+            continue;
+         if (!instr_strictly_dominates(&r[i].add->instr, &r[j].add->instr))
+            continue;
+         cand[j] = true;
+         cand_count++;
+         if (r[j].add->instr.block != r[i].add->instr.block)
+            has_cross_block = true;
+      }
+
+      if (!cand_count || !has_cross_block)
+         continue;
+
+      bool in_group[MAX_IMPL_ROWS] = {false};
+      unsigned eliminated_muls = 0;
+      unsigned base_mul_uses_in_group = 1; /* r[i].add itself */
+      for (unsigned j = 0; j < n; ++j) {
+         if (!cand[j])
+            continue;
+         if (r[j].c == 0) {
+            in_group[j] = true;
+            if (r[j].mul == r[i].mul)
+               ++base_mul_uses_in_group;
+            continue;
+         }
+
+         unsigned mul_uses_in_group = 0;
+         bool first_for_mul = true;
+         for (unsigned k = 0; k < n; ++k) {
+            if (!cand[k] || r[k].mul != r[j].mul)
+               continue;
+            if (k < j)
+               first_for_mul = false;
+            ++mul_uses_in_group;
+         }
+         if (mul_uses_in_group == count_def_uses(r[j].mul)) {
+            in_group[j] = true;
+            if (first_for_mul)
+               ++eliminated_muls;
+         }
+      }
+
+      const bool kills_base_mul_other_uses =
+         base_mul_uses_in_group > 1 &&
+         base_mul_uses_in_group == count_def_uses(r[i].mul);
+      if (eliminated_muls == 0 && !kills_base_mul_other_uses)
+         continue;
+
+      nir_def *base = &r[i].add->def;
+      for (unsigned j = n; j-- > 0;) {
+         if (!in_group[j])
+            continue;
+         const uint32_t c = r[j].c;
+         const uint32_t d = r[j].d;
+         b->cursor = nir_before_instr(&r[j].add->instr);
+
+         nir_def *rep;
+         if (c == 0 && d == 0) {
+            rep = base;
+         } else if (c == 0) {
+            rep = nir_iadd_imm(b, base, d);
+            rep->divergent = true;
+         } else {
+            nir_def *s_def = nir_mov_scalar(b, r[i].s);
+            s_def->divergent = false;
+            nir_def *off =
+               c == 1u ? s_def : nir_imul(b, nir_imm_int(b, c), s_def);
+            off->divergent = false;
+            if (d != 0) {
+               off = nir_iadd_imm(b, off, d);
+               off->divergent = false;
+            }
+            rep = nir_iadd(b, base, off);
+            rep->divergent = true;
+         }
+
+         nir_def_replace(&r[j].add->def, rep);
+         r[j].add = NULL;
+      }
+      progress = true;
+   }
+
+   return progress;
 }
 
 bool
@@ -334,7 +499,7 @@ agx_nir_opt_uniform_stride(nir_shader *shader)
          nir_divergence_analysis_impl(impl, div_opts);
 
       nir_builder b = nir_builder_create(impl);
-      bool progress = false;
+      bool progress = opt_dominating_base_groups(&b, impl, &rows);
       nir_foreach_block(block, impl)
          progress |= opt_block(&b, block, &rows);
       any |= nir_progress(progress, impl, nir_metadata_control_flow);
