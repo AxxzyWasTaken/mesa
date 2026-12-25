@@ -326,6 +326,128 @@ check_mountinfo_separator(void)
 
 
 static int
+check_cgroup_hierarchy_cache(void)
+{
+   char temp[512];
+   make_temp_dir(temp, sizeof(temp));
+   char cg_path[640], mi_path[640], mnt_dir[640], leaf_dir[640], leaf2_dir[640];
+   char max_path[700], cur_path[700], max2_path[700], cur2_path[700];
+   snprintf(cg_path, sizeof(cg_path), "%s/cgroup", temp);
+   snprintf(mi_path, sizeof(mi_path), "%s/mountinfo", temp);
+   snprintf(mnt_dir, sizeof(mnt_dir), "%s/cg", temp);
+   snprintf(leaf_dir, sizeof(leaf_dir), "%s/cg/a", temp);
+   snprintf(leaf2_dir, sizeof(leaf2_dir), "%s/cg/b", temp);
+   snprintf(max_path, sizeof(max_path), "%s/memory.max", leaf_dir);
+   snprintf(cur_path, sizeof(cur_path), "%s/memory.current", leaf_dir);
+   snprintf(max2_path, sizeof(max2_path), "%s/memory.max", leaf2_dir);
+   snprintf(cur2_path, sizeof(cur2_path), "%s/memory.current", leaf2_dir);
+
+   assert(!mkdir(mnt_dir, 0700));
+   assert(!mkdir(leaf_dir, 0700));
+   assert(!mkdir(leaf2_dir, 0700));
+   write_file(cg_path, "0::/a\n");
+   char mountinfo[1024];
+   snprintf(mountinfo, sizeof(mountinfo),
+            "1 0 0:1 / %s rw - cgroup2 cgroup rw\n", mnt_dir);
+   write_file(mi_path, mountinfo);
+   write_file(max_path, "4096\n");
+   write_file(cur_path, "1024\n");
+   write_file(max2_path, "8192\n");
+   write_file(cur2_path, "512\n");
+
+   struct hk_cgroup_memory_cache *cache = calloc(1, sizeof(*cache));
+   assert(cache);
+
+   int64_t now = INT64_C(1000000000);
+   uint64_t avail = 0;
+
+   /* Initial lookup populates cache. */
+   assert(hk_get_cgroup_memory_available_cached(cache, cg_path, mi_path, now,
+                                                &avail));
+   assert(avail == 3072);
+   assert(cache->valid && !cache->overflow && cache->count == 1);
+
+   /* Within TTL, /proc files are NOT re-opened (remove them to prove it),
+    * while live memory.current updates are still reflected immediately. */
+   assert(!unlink(cg_path));
+   assert(!unlink(mi_path));
+   write_file(cur_path, "2048\n");
+   now += HK_CGROUP_HIERARCHY_CACHE_TTL_NS - 1;
+   assert(hk_get_cgroup_memory_available_cached(cache, cg_path, mi_path, now,
+                                                &avail));
+   assert(avail == 2048);
+
+   /* Unlimited hierarchy stays cached (returns false without touching proc). */
+   write_file(max_path, "max\n");
+   avail = 99;
+   assert(!hk_get_cgroup_memory_available_cached(cache, cg_path, mi_path, now,
+                                                 &avail));
+   assert(avail == 99);
+   write_file(max_path, "4096\n");
+
+   /* After TTL expires, proc files are re-parsed and pick up migration to /b. */
+   write_file(cg_path, "0::/b\n");
+   write_file(mi_path, mountinfo);
+   now += 1;
+   assert(hk_get_cgroup_memory_available_cached(cache, cg_path, mi_path, now,
+                                                &avail));
+   assert(avail == 7680);
+
+   /* If the cached leaf directory vanishes before TTL expiry, cache invalidates
+    * immediately and re-resolves from proc files. */
+   assert(!unlink(max2_path));
+   assert(!unlink(cur2_path));
+   assert(!rmdir(leaf2_dir));
+   write_file(cg_path, "0::/a\n");
+   now += 1000;
+   assert(hk_get_cgroup_memory_available_cached(cache, cg_path, mi_path, now,
+                                                &avail));
+   assert(avail == 2048);
+
+   /* Zero matching cgroup2 mounts stays cached until TTL expires. */
+   write_file(mi_path, "1 0 0:1 / /tmp rw - tmpfs tmpfs rw\n");
+   now += HK_CGROUP_HIERARCHY_CACHE_TTL_NS;
+   avail = 77;
+   assert(!hk_get_cgroup_memory_available_cached(cache, cg_path, mi_path, now,
+                                                 &avail));
+   assert(avail == 77 && cache->valid && cache->count == 0);
+   assert(!unlink(cg_path));
+   assert(!unlink(mi_path));
+   now += 1000;
+   assert(!hk_get_cgroup_memory_available_cached(cache, cg_path, mi_path, now,
+                                                 &avail));
+
+   /* More than HK_CGROUP_CACHE_MAX_MOUNTS matching mounts marks overflow and
+    * falls back to uncached reads without dropping any mount. */
+   char big_mi[4096];
+   size_t off = 0;
+   for (unsigned i = 0; i < HK_CGROUP_CACHE_MAX_MOUNTS + 1; i++) {
+      int n = snprintf(big_mi + off, sizeof(big_mi) - off,
+                       "%u 0 0:1 / %s rw - cgroup2 cgroup rw\n", i + 1,
+                       mnt_dir);
+      assert(n > 0 && (size_t)n < sizeof(big_mi) - off);
+      off += (size_t)n;
+   }
+   write_file(cg_path, "0::/a\n");
+   write_file(mi_path, big_mi);
+   now += HK_CGROUP_HIERARCHY_CACHE_TTL_NS;
+   assert(hk_get_cgroup_memory_available_cached(cache, cg_path, mi_path, now,
+                                                &avail));
+   assert(avail == 2048);
+   assert(cache->overflow && !cache->valid);
+
+   free(cache);
+   assert(!unlink(max_path));
+   assert(!unlink(cur_path));
+   assert(!unlink(cg_path));
+   assert(!unlink(mi_path));
+   assert(!rmdir(leaf_dir));
+   assert(!rmdir(mnt_dir));
+   assert(!rmdir(temp));
+   return 0;
+}
+
+static int
 check_swap_memory_budget(void)
 {
    const uint64_t mib = UINT64_C(1) << 20;
@@ -554,6 +676,7 @@ main(int argc, char **argv)
    assert(check_octal_unescape_bounds() == 0);
    assert(check_counter_truncation() == 0);
    assert(check_mountinfo_separator() == 0);
+   assert(check_cgroup_hierarchy_cache() == 0);
    assert(check_swap_memory_budget() == 0);
    puts("PASS: cgroup memory headroom, swap/zram budget math, and malformed input");
    return 0;

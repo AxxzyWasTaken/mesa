@@ -401,23 +401,64 @@ test_memory_budget_multi_pdev(void)
       hk_physical_device_to_handle(&pdev_b), &props_sysmem);
    assert(budget_sysmem.heapBudget[0] == GIB(8));
 
-   /* Give the two devices independent samples even at the same time. */
+   /* Give the two devices independent samples even at the same time.
+    * With ample headroom (avail >= 2 * reserve), samples are cached for 50 ms
+    * unless process usage jumps by >= 64 MiB. */
    unsigned reads = mem_reads;
-   sample_time += 499999;
+   sample_time += INT64_C(50) * 1000 * 1000 - 1;
    usage_b.used[0] = MIB(2);
    hk_GetPhysicalDeviceMemoryProperties2(
       hk_physical_device_to_handle(&pdev_b), &props_sysmem);
    assert(mem_reads == reads);
    assert(budget_sysmem.heapUsage[0] == MIB(2));
+
+   /* Re-sample at 50 ms with ample headroom, then verify early invalidation
+    * when usage grows by >= 64 MiB within the TTL. */
    sample_time++;
-   fake_avail_ram_B = GIB(2);
    hk_GetPhysicalDeviceMemoryProperties2(
       hk_physical_device_to_handle(&pdev_b), &props_sysmem);
    reads++;
    assert(mem_reads == reads);
-   /* Low headroom forces a fresh query even within the sample period. */
-   fake_meminfo_ok = false;
+   usage_b.used[0] = MIB(2) + MIB(63);
+   sample_time += 1000;
+   hk_GetPhysicalDeviceMemoryProperties2(
+      hk_physical_device_to_handle(&pdev_b), &props_sysmem);
+   assert(mem_reads == reads);
+   usage_b.used[0] = MIB(2) + MIB(64);
+   hk_GetPhysicalDeviceMemoryProperties2(
+      hk_physical_device_to_handle(&pdev_b), &props_sysmem);
+   reads++;
+   assert(mem_reads == reads);
+
+   /* Moderate headroom (reserve + reserve/4 <= avail < 2 * reserve, e.g.
+    * 2 GiB free on 64 GiB RAM where reserve is 1280 MiB) uses a 10 ms TTL
+    * and invalidates early on a 32 MiB usage jump. */
+   sample_time += INT64_C(50) * 1000 * 1000;
+   fake_avail_ram_B = GIB(2);
    usage_b.used[0] = MIB(2);
+   hk_GetPhysicalDeviceMemoryProperties2(
+      hk_physical_device_to_handle(&pdev_b), &props_sysmem);
+   reads++;
+   assert(mem_reads == reads);
+   sample_time += INT64_C(10) * 1000 * 1000 - 1;
+   hk_GetPhysicalDeviceMemoryProperties2(
+      hk_physical_device_to_handle(&pdev_b), &props_sysmem);
+   assert(mem_reads == reads);
+   usage_b.used[0] = MIB(2) + MIB(32);
+   hk_GetPhysicalDeviceMemoryProperties2(
+      hk_physical_device_to_handle(&pdev_b), &props_sysmem);
+   reads++;
+   assert(mem_reads == reads);
+
+   /* Tight headroom (< reserve + reserve/4) forces live reads immediately. */
+   sample_time += INT64_C(10) * 1000 * 1000;
+   fake_avail_ram_B = hk_memory_reserve_for_total(fake_total_ram_B) + MIB(128);
+   usage_b.used[0] = MIB(2);
+   hk_GetPhysicalDeviceMemoryProperties2(
+      hk_physical_device_to_handle(&pdev_b), &props_sysmem);
+   reads++;
+   assert(mem_reads == reads);
+   fake_meminfo_ok = false;
    hk_GetPhysicalDeviceMemoryProperties2(
       hk_physical_device_to_handle(&pdev_b), &props_sysmem);
    assert(budget_sysmem.heapBudget[0] == MIB(2));
@@ -508,10 +549,10 @@ query_budget(struct hk_physical_device *pdev)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
       .pNext = &budget,
    };
-   /* Advance past the 500 us budget sample cache so every query reads fresh
+   /* Advance past the 50 ms budget sample cache so every query reads fresh
     * fake_avail_ram_B.
     */
-   sample_time += 1000 * 1000;
+   sample_time += INT64_C(100) * 1000 * 1000;
    hk_GetPhysicalDeviceMemoryProperties2(hk_physical_device_to_handle(pdev),
                                          &props);
    return budget;

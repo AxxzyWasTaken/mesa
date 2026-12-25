@@ -3029,18 +3029,32 @@ hk_physical_device_destroy(struct vk_physical_device *vk_pdev)
  */
 static bool
 hk_budget_available(struct hk_physical_device *pdev, uint64_t reserve,
-                    uint64_t *available)
+                    uint64_t used, uint64_t *available)
 {
-   /* Bound staleness to half a millisecond, well below a frame even at
-    * 120 Hz. Allow a full extra reserve of headroom on the reuse path.
+   /* Tier sample reuse by remaining headroom above reserve while invalidating
+    * early whenever this process's heap usage grows significantly:
+    *  - Ample margin (>= reserve above reserve, i.e. >= 2 * reserve): 50 ms
+    *  - Moderate margin (>= reserve / 4 above reserve, e.g. 8 GiB hosts with
+    *    1.25-2 GiB free): 10 ms
+    *  - Tight / swap-backed pressure below reserve / 4 physical margin: live
     */
-   const int64_t lifetime_ns = 500 * 1000;
+   const int64_t ample_ttl_ns = INT64_C(50) * 1000 * 1000;
+   const int64_t moderate_ttl_ns = INT64_C(10) * 1000 * 1000;
+   const uint64_t ample_max_delta = UINT64_C(64) << 20;
+   const uint64_t moderate_max_delta = UINT64_C(32) << 20;
+
    simple_mtx_lock(&pdev->budget_sample.lock);
    const int64_t now = os_time_get_nano();
    const int64_t then = pdev->budget_sample.when_ns;
+   const int64_t ttl_ns = pdev->budget_sample.ttl_ns;
+   const uint64_t used_at_sample = pdev->budget_sample.used_at_sample;
+   const uint64_t invalidate_delta = pdev->budget_sample.invalidate_delta;
+   const bool usage_within_delta =
+      used <= used_at_sample || used - used_at_sample < invalidate_delta;
+
    bool ok = true;
-   if (then > 0 && now >= then && now - then < lifetime_ns &&
-       pdev->budget_sample.available / 2 > reserve) {
+   if (then > 0 && ttl_ns > 0 && now >= then && now - then < ttl_ns &&
+       usage_within_delta) {
       *available = pdev->budget_sample.available;
    } else {
       uint64_t avail_ram = 0;
@@ -3068,9 +3082,29 @@ hk_budget_available(struct hk_physical_device *pdev, uint64_t reserve,
             }
          }
       }
-      /* Only reuse cached samples when physical RAM itself has ample margin
-       * above the reserve, so swap-backed or near-floor pressure stays live. */
-      pdev->budget_sample.when_ns = (ok && avail_ram / 2 > reserve) ? now : 0;
+
+      /* Bound the reuse tier by the smaller of physical RAM margin and
+       * effective (swap/cgroup-clamped) margin so swap-backed or near-floor
+       * pressure stays live. */
+      int64_t next_ttl_ns = 0;
+      uint64_t next_delta = 0;
+      if (ok && avail_ram > reserve && *available > reserve) {
+         const uint64_t phys_margin = avail_ram - reserve;
+         const uint64_t eff_margin = *available - reserve;
+         const uint64_t min_margin = MIN2(phys_margin, eff_margin);
+         if (min_margin >= reserve) {
+            next_ttl_ns = ample_ttl_ns;
+            next_delta = MIN2(min_margin / 4, ample_max_delta);
+         } else if (min_margin >= reserve / 4) {
+            next_ttl_ns = moderate_ttl_ns;
+            next_delta = MIN2(min_margin / 4, moderate_max_delta);
+         }
+      }
+
+      pdev->budget_sample.when_ns = next_ttl_ns > 0 ? now : 0;
+      pdev->budget_sample.ttl_ns = next_ttl_ns;
+      pdev->budget_sample.used_at_sample = used;
+      pdev->budget_sample.invalidate_delta = next_delta;
       if (ok)
          pdev->budget_sample.available = *available;
    }
@@ -3132,7 +3166,7 @@ hk_GetPhysicalDeviceMemoryProperties2(
             uint64_t budget = allocated;
             const uint64_t reserve = hk_memory_reserve();
             uint64_t available;
-            if (hk_budget_available(pdev, reserve, &available)) {
+            if (hk_budget_available(pdev, reserve, used, &available)) {
                if (available < reserve) {
                   budget = used - MIN2(used, reserve - available);
                } else {

@@ -6,9 +6,12 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 #ifdef __linux__
 #include <sys/sysinfo.h>
 #endif
@@ -95,10 +98,11 @@ read_counter(const char *directory, const char *name, uint64_t *value)
 }
 
 static bool
-available_in_hierarchy(const char *mount, const char *relative,
-                       uint64_t *available)
+build_hierarchy_path(const char *mount, const char *relative,
+                     char path[PATH_MAX], size_t *root_len_out,
+                     size_t *path_len_out)
 {
-   if (!mount || !relative || !available || mount[0] != '/')
+   if (!mount || !relative || mount[0] != '/')
       return false;
 
    size_t root_len = strlen(mount);
@@ -107,18 +111,44 @@ available_in_hierarchy(const char *mount, const char *relative,
    if (root_len >= PATH_MAX)
       return false;
 
-   char path[PATH_MAX];
    const int n =
       (root_len == 1 && relative[0] == '/')
-         ? snprintf(path, sizeof(path), "%s", relative)
-         : snprintf(path, sizeof(path), "%.*s%s", (int)root_len, mount,
+         ? snprintf(path, PATH_MAX, "%s", relative)
+         : snprintf(path, PATH_MAX, "%.*s%s", (int)root_len, mount,
                     relative);
-   if (n < 0 || (size_t)n >= sizeof(path))
+   if (n < 0 || (size_t)n >= PATH_MAX)
       return false;
 
    size_t path_len = (size_t)n;
    while (path_len > root_len && path[path_len - 1] == '/')
       path[--path_len] = 0;
+
+   *root_len_out = root_len;
+   *path_len_out = path_len;
+   return true;
+}
+
+static bool
+leaf_dir_exists(const char *mount, const char *relative)
+{
+   char path[PATH_MAX];
+   size_t root_len, path_len;
+   if (!build_hierarchy_path(mount, relative, path, &root_len, &path_len))
+      return false;
+   return access(path, F_OK) == 0;
+}
+
+static bool
+available_in_hierarchy(const char *mount, const char *relative,
+                       uint64_t *available)
+{
+   if (!available)
+      return false;
+
+   char path[PATH_MAX];
+   size_t root_len, path_len;
+   if (!build_hierarchy_path(mount, relative, path, &root_len, &path_len))
+      return false;
 
    bool limited = false;
    uint64_t remaining = UINT64_MAX;
@@ -151,13 +181,63 @@ available_in_hierarchy(const char *mount, const char *relative,
    return limited;
 }
 
+static int64_t
+monotonic_time_ns(void)
+{
+   struct timespec ts;
+   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+      return 0;
+   return (int64_t)ts.tv_sec * INT64_C(1000000000) + (int64_t)ts.tv_nsec;
+}
+
 bool
-hk_get_cgroup_memory_available(const char *proc_cgroup,
-                               const char *proc_mountinfo,
-                               uint64_t *available)
+hk_get_cgroup_memory_available_cached(struct hk_cgroup_memory_cache *cache,
+                                      const char *proc_cgroup,
+                                      const char *proc_mountinfo,
+                                      int64_t now_ns,
+                                      uint64_t *available)
 {
    if (!proc_cgroup || !proc_mountinfo || !available)
       return false;
+
+   /* Fast path: reuse resolved cgroup v2 mount/relative pairs within the
+    * hierarchy TTL so callers skip re-parsing /proc/self/cgroup and
+    * /proc/self/mountinfo while still reading live memory counters. If any
+    * cached leaf directory has vanished, invalidate and re-resolve now. */
+   if (cache && cache->valid && !cache->overflow &&
+       now_ns >= cache->resolved_ns &&
+       now_ns - cache->resolved_ns < HK_CGROUP_HIERARCHY_CACHE_TTL_NS) {
+      bool stale = false;
+      bool limited = false;
+      uint64_t remaining = UINT64_MAX;
+      for (unsigned i = 0; i < cache->count; i++) {
+         if (!leaf_dir_exists(cache->entries[i].mount,
+                              cache->entries[i].relative)) {
+            stale = true;
+            break;
+         }
+         uint64_t free_bytes;
+         if (available_in_hierarchy(cache->entries[i].mount,
+                                    cache->entries[i].relative,
+                                    &free_bytes)) {
+            if (free_bytes < remaining)
+               remaining = free_bytes;
+            limited = true;
+         }
+      }
+      if (!stale) {
+         if (limited)
+            *available = remaining;
+         return limited;
+      }
+      cache->valid = false;
+   }
+
+   if (cache) {
+      cache->valid = false;
+      cache->overflow = false;
+      cache->count = 0;
+   }
 
    FILE *file = fopen(proc_cgroup, "re");
    if (!file)
@@ -241,6 +321,20 @@ hk_get_cgroup_memory_available(const char *proc_cgroup,
          continue;
       }
 
+      if (cache && !cache->overflow) {
+         const size_t mount_len = strlen(mount);
+         const size_t rel_len = strlen(relative);
+         if (cache->count < HK_CGROUP_CACHE_MAX_MOUNTS &&
+             mount_len < PATH_MAX && rel_len < PATH_MAX) {
+            struct hk_cgroup_mount_entry *entry =
+               &cache->entries[cache->count++];
+            memcpy(entry->mount, mount, mount_len + 1);
+            memcpy(entry->relative, relative, rel_len + 1);
+         } else {
+            cache->overflow = true;
+         }
+      }
+
       uint64_t free_bytes;
       if (available_in_hierarchy(mount, relative, &free_bytes)) {
          if (free_bytes < remaining)
@@ -250,9 +344,42 @@ hk_get_cgroup_memory_available(const char *proc_cgroup,
    }
    free(line);
    fclose(file);
+
+   if (cache && !cache->overflow) {
+      cache->resolved_ns = now_ns;
+      cache->valid = true;
+   }
+
    if (limited)
       *available = remaining;
    return limited;
+}
+
+bool
+hk_get_cgroup_memory_available(const char *proc_cgroup,
+                               const char *proc_mountinfo,
+                               uint64_t *available)
+{
+   if (!proc_cgroup || !proc_mountinfo || !available)
+      return false;
+
+   /* Only engage the process-wide hierarchy cache for the real procfs paths;
+    * synthetic paths used by unit tests overwrite files in place and expect
+    * stateless reads unless they opt into hk_get_cgroup_memory_available_cached. */
+   if (!strcmp(proc_cgroup, "/proc/self/cgroup") &&
+       !strcmp(proc_mountinfo, "/proc/self/mountinfo")) {
+      static pthread_mutex_t cgroup_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+      static struct hk_cgroup_memory_cache cgroup_cache;
+      const int64_t now_ns = monotonic_time_ns();
+      pthread_mutex_lock(&cgroup_cache_lock);
+      const bool ok = hk_get_cgroup_memory_available_cached(
+         &cgroup_cache, proc_cgroup, proc_mountinfo, now_ns, available);
+      pthread_mutex_unlock(&cgroup_cache_lock);
+      return ok;
+   }
+
+   return hk_get_cgroup_memory_available_cached(NULL, proc_cgroup,
+                                                proc_mountinfo, 0, available);
 }
 
 bool

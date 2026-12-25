@@ -95,7 +95,10 @@ struct hk_physical_device {
    struct {
       simple_mtx_t lock;
       int64_t when_ns;
+      int64_t ttl_ns;
       uint64_t available;
+      uint64_t used_at_sample;
+      uint64_t invalidate_delta;
    } budget_sample;
 
    struct hk_queue_family queue_families[3];

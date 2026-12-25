@@ -1274,6 +1274,7 @@ hk_GetPhysicalDeviceImageFormatProperties2(
    }
 
    const VkExternalMemoryProperties *ext_mem_props = NULL;
+   VkExternalMemoryProperties ext_mem_props_storage;
    if (external_info != NULL && external_info->handleType != 0) {
       bool tiling_has_explicit_layout;
       switch (pImageFormatInfo->tiling) {
@@ -1309,7 +1310,16 @@ hk_GetPhysicalDeviceImageFormatProperties2(
                              "requires VK_IMAGE_TILING_LINEAR or "
                              "VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT");
          }
-         ext_mem_props = ax03 ? &hk_ax03_mem_props : &hk_dma_buf_mem_props;
+         ext_mem_props_storage =
+            ax03 ? hk_ax03_mem_props : hk_dma_buf_mem_props;
+         if (!(pImageFormatInfo->flags &
+               (VK_IMAGE_CREATE_DISJOINT_BIT |
+                VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT))) {
+            ext_mem_props_storage.externalMemoryFeatures |=
+               VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
+         }
+         ext_mem_props = &ext_mem_props_storage;
          break;
 
       default:
@@ -2283,9 +2293,18 @@ hk_image_plane_add_req(struct hk_image_plane *plane, bool sparse,
  * 256 MiB, packing even large render targets one to three per chunk; the
  * Subnautica menu leaves at least 31% of those chunks unused. Prefer (never
  * require) a dedicated allocation for attachments and for large images so
- * they get exactly their size. Sparse and disjoint images cannot take one,
- * and images that may be exported or imported keep their answer. */
+ * they get exactly their size. Sparse and disjoint images cannot take one;
+ * non-sparse, non-disjoint DMA-BUF external images require (and prefer) a
+ * dedicated allocation, matching VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT. */
 #define HK_DEDICATED_IMAGE_MIN_B (4ull << 20)
+
+static bool
+hk_image_requires_dedicated(const struct hk_image *image, bool sparse)
+{
+   return !sparse && !image->disjoint &&
+          (image->vk.external_handle_types &
+           VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) != 0;
+}
 
 static bool
 hk_image_prefers_dedicated(const struct hk_image *image, bool sparse,
@@ -2349,9 +2368,12 @@ hk_get_image_memory_requirements(struct hk_device *dev, struct hk_image *image,
       switch (sType) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
          VkMemoryDedicatedRequirements *dedicated = (void *)ext;
+         const bool requires_dedicated =
+            hk_image_requires_dedicated(image, sparse);
+         dedicated->requiresDedicatedAllocation = requires_dedicated;
          dedicated->prefersDedicatedAllocation =
+            requires_dedicated ||
             hk_image_prefers_dedicated(image, sparse, size_B);
-         dedicated->requiresDedicatedAllocation = false;
          break;
       }
       default:
