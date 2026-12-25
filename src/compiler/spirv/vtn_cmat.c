@@ -108,6 +108,25 @@ desc_type_is_signed(const struct glsl_type *type)
    return false;
 }
 
+static uint32_t
+vtn_cmat_decode_stride(const struct vtn_function *fn)
+{
+   if (!fn || !fn->type || fn->type->length < 1)
+      return 0;
+
+   const struct vtn_type *ptr = fn->type->params[0];
+   if (!ptr || ptr->base_type != vtn_base_type_pointer)
+      return 0;
+
+   if (ptr->stride)
+      return ptr->stride;
+
+   if (!ptr->pointed || !ptr->pointed->type)
+      return 0;
+
+   return glsl_get_explicit_size(ptr->pointed->type, true);
+}
+
 void
 vtn_handle_cooperative_instruction(struct vtn_builder *b, SpvOp opcode,
                                    const uint32_t *w, unsigned count)
@@ -354,12 +373,16 @@ vtn_handle_cooperative_instruction(struct vtn_builder *b, SpvOp opcode,
          decode_fn = vtn_value(b, w[idx], vtn_value_type_function)->func;
          decode_fn->referenced = true;
          decode_fn->nir_func->cmat_call = true;
+         decode_fn->nir_func->cmat_decode_stride =
+            vtn_cmat_decode_stride(decode_fn);
          idx++;
       }
       if (tensor_addressing & SpvTensorAddressingOperandsDecodeVectorFuncMask) {
          decode_vec_fn = vtn_value(b, w[idx], vtn_value_type_function)->func;
          decode_vec_fn->referenced = true;
          decode_vec_fn->nir_func->cmat_call = true;
+         decode_vec_fn->nir_func->cmat_decode_stride =
+            vtn_cmat_decode_stride(decode_vec_fn);
          idx++;
       }
       assert(idx == count);

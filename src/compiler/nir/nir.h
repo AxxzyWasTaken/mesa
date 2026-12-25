@@ -4422,6 +4422,9 @@ typedef struct nir_function {
     */
    uint32_t driver_attributes;
 
+   /* Pointee byte stride for cooperative matrix tensor DecodeFunc parameter 0. */
+   uint32_t cmat_decode_stride;
+
    bool is_entrypoint;
    /* called by a cmat call */
    bool cmat_call;

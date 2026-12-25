@@ -391,3 +391,44 @@ TEST_F(nir_deserialize_malformed_test, function)
 
    blob_finish(&blob);
 }
+
+TEST_F(nir_deserialize_malformed_test, cmat_decode_stride_roundtrip)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &options, "cmat_decode");
+   nir_function *fn = nir_function_create(b.shader, "decode");
+   fn->cmat_call = true;
+   fn->cmat_decode_stride = 34;
+
+   nir_shader *cloned = nir_shader_clone(b.shader, b.shader);
+   nir_function *cloned_fn = NULL;
+   nir_foreach_function(f, cloned) {
+      if (f->name && strcmp(f->name, "decode") == 0)
+         cloned_fn = f;
+   }
+   ASSERT_NE(cloned_fn, nullptr);
+   EXPECT_TRUE(cloned_fn->cmat_call);
+   EXPECT_EQ(cloned_fn->cmat_decode_stride, 34u);
+
+   struct blob blob;
+   blob_init(&blob);
+   nir_serialize(&blob, b.shader, false);
+   ASSERT_FALSE(blob.out_of_memory);
+
+   struct blob_reader reader;
+   blob_reader_init(&reader, blob.data, blob.size);
+   nir_shader *deser = nir_deserialize(b.shader, &options, &reader);
+   blob_finish(&blob);
+   ASSERT_NE(deser, nullptr);
+
+   nir_function *deser_fn = NULL;
+   nir_foreach_function(f, deser) {
+      if (f->name && strcmp(f->name, "decode") == 0)
+         deser_fn = f;
+   }
+   ASSERT_NE(deser_fn, nullptr);
+   EXPECT_TRUE(deser_fn->cmat_call);
+   EXPECT_EQ(deser_fn->cmat_decode_stride, 34u);
+
+   ralloc_free(b.shader);
+}
