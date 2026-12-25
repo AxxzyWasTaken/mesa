@@ -76,7 +76,7 @@ struct hk_internal_key {
 };
 
 struct hk_internal_shaders {
-   simple_mtx_t lock;
+   struct agx_inflight_cache_sync sync;
    struct hash_table *ht;
 };
 
