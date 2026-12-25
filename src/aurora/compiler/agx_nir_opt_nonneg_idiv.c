@@ -36,6 +36,7 @@
 #include "agx_nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_range_analysis.h"
+#include "util/bitscan.h"
 #include "util/hash_table.h"
 
 struct nonneg_ctx {
@@ -71,7 +72,8 @@ scalar_equal(nir_scalar a, nir_scalar b)
 }
 
 static bool
-is_bounded_global_id_plus_base(const nir_shader *shader, nir_scalar s)
+bounded_global_id_plus_base_ub(const nir_shader *shader, nir_scalar s,
+                               uint64_t *ub_out)
 {
    if (s.def->bit_size != 32 || !nir_scalar_is_alu(s) ||
        nir_scalar_alu_op(s) != nir_op_iadd)
@@ -112,13 +114,27 @@ is_bounded_global_id_plus_base(const nir_shader *shader, nir_scalar s)
          ? (opt->max_workgroup_invocations ? opt->max_workgroup_invocations
                                            : UINT16_MAX)
          : shader->info.workgroup_size[a.comp];
-   return max_local > 0 && max_groups * max_local - 1 <= INT32_MAX;
+   if (max_local == 0 || max_groups > (uint64_t)INT32_MAX / max_local + 1)
+      return false;
+   const uint64_t ub = max_groups * max_local - 1;
+   if (ub > INT32_MAX)
+      return false;
+   if (ub_out)
+      *ub_out = ub;
+   return true;
 }
 
 static bool is_nonneg_at_block(struct nonneg_ctx *ctx, nir_scalar target,
                                nir_block *block);
 static bool scalar_is_nonneg_expr(struct nonneg_ctx *ctx, nir_scalar s,
                                   unsigned depth);
+static bool scalar_nonneg_upper_bound(struct nonneg_ctx *ctx, nir_scalar s,
+                                      nir_block *block, unsigned depth,
+                                      uint64_t *ub_out);
+static bool is_nonneg_loop_iv_bounded(struct nonneg_ctx *ctx, nir_scalar s,
+                                      uint64_t *ub_out);
+static bool cond_implies_nonneg(struct nonneg_ctx *ctx, nir_scalar cond,
+                                nir_scalar target, bool truth, unsigned depth);
 
 typedef bool (*cond_predicate_fn)(struct nonneg_ctx *ctx, nir_scalar cond,
                                   nir_scalar target, bool truth,
@@ -152,9 +168,12 @@ cf_list_unconditionally_jumps(struct exec_list *list, unsigned depth)
    return false;
 }
 
+typedef bool (*guard_visitor_fn)(struct nonneg_ctx *ctx, nir_scalar cond,
+                                 bool truth, void *state);
+
 static bool
-dominating_guard_implies(struct nonneg_ctx *ctx, nir_scalar target,
-                         nir_block *block, cond_predicate_fn pred)
+walk_dominating_guards(struct nonneg_ctx *ctx, nir_block *block,
+                       guard_visitor_fn visit, void *state)
 {
    for (nir_cf_node *node = &block->cf_node; node->parent; node = node->parent) {
       /* Preceding sibling early-exit ifs in the same CF list dominate node. */
@@ -171,8 +190,8 @@ dominating_guard_implies(struct nonneg_ctx *ctx, nir_scalar target,
          if (then_exits == else_exits)
             continue;
 
-         if (pred(ctx, nir_scalar_resolved(prev_if->condition.ssa, 0), target,
-                  else_exits, 0))
+         if (visit(ctx, nir_scalar_resolved(prev_if->condition.ssa, 0),
+                   else_exits, state))
             return true;
       }
 
@@ -197,17 +216,212 @@ dominating_guard_implies(struct nonneg_ctx *ctx, nir_scalar target,
          }
       }
       if ((in_then || in_else) &&
-          pred(ctx, nir_scalar_resolved(nif->condition.ssa, 0), target,
-               in_then, 0))
+          visit(ctx, nir_scalar_resolved(nif->condition.ssa, 0), in_then,
+                state))
          return true;
    }
 
    return false;
 }
 
+struct implies_guard_state {
+   nir_scalar target;
+   cond_predicate_fn pred;
+};
+
 static bool
-cond_implies_lt_smax(struct nonneg_ctx *ctx, nir_scalar cond, nir_scalar target,
-                     bool truth, unsigned depth)
+visit_guard_implies(struct nonneg_ctx *ctx, nir_scalar cond, bool truth,
+                    void *data)
+{
+   struct implies_guard_state *st = data;
+   return st->pred(ctx, cond, st->target, truth, 0);
+}
+
+static bool
+dominating_guard_implies(struct nonneg_ctx *ctx, nir_scalar target,
+                         nir_block *block, cond_predicate_fn pred)
+{
+   struct implies_guard_state st = {.target = target, .pred = pred};
+   return walk_dominating_guards(ctx, block, visit_guard_implies, &st);
+}
+
+static bool
+extract_isign_src(nir_scalar s, nir_scalar *x_out)
+{
+   s = nir_scalar_chase_movs(s);
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_isign) {
+      *x_out = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      return true;
+   }
+
+   /* nir_opt_algebraic lowers isign(x) to imin(imax(x, -1), 1) or
+    * imax(imin(x, 1), -1). */
+   if (op != nir_op_imin && op != nir_op_imax)
+      return false;
+
+   const int64_t outer_c = (op == nir_op_imin) ? 1 : -1;
+   const nir_op inner_op = (op == nir_op_imin) ? nir_op_imax : nir_op_imin;
+   const int64_t inner_c = -outer_c;
+
+   nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+   nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+   nir_scalar inner;
+   if (nir_scalar_is_const(s1) && nir_scalar_as_int(s1) == outer_c)
+      inner = s0;
+   else if (nir_scalar_is_const(s0) && nir_scalar_as_int(s0) == outer_c)
+      inner = s1;
+   else
+      return false;
+
+   if (!nir_scalar_is_alu(inner) || nir_scalar_alu_op(inner) != inner_op)
+      return false;
+
+   nir_scalar i0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 0));
+   nir_scalar i1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner, 1));
+   if (nir_scalar_is_const(i1) && nir_scalar_as_int(i1) == inner_c) {
+      *x_out = i0;
+      return true;
+   }
+   if (nir_scalar_is_const(i0) && nir_scalar_as_int(i0) == inner_c) {
+      *x_out = i1;
+      return true;
+   }
+   return false;
+}
+
+static int64_t
+signed_upper_bound(struct nonneg_ctx *ctx, nir_scalar s, unsigned depth)
+{
+   s = nir_scalar_chase_movs(s);
+   const unsigned bit_size = s.def->bit_size;
+   if (!supported_bit_size(bit_size))
+      return INT64_MAX;
+
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_int(s);
+
+   const int64_t smax = signed_max_for_bits(bit_size);
+   int64_t best = smax;
+
+   uint64_t uub = nir_unsigned_upper_bound(ctx->shader, ctx->range_ht, s);
+   if (uub <= (uint64_t)smax)
+      best = (int64_t)uub;
+
+   if (depth >= 6)
+      return best;
+
+   if (nir_def_is_phi(s.def)) {
+      uint64_t iv_ub = 0;
+      if (is_nonneg_loop_iv_bounded(ctx, s, &iv_ub))
+         best = MIN2(best, (int64_t)iv_ub);
+      return best;
+   }
+
+   if (!nir_scalar_is_alu(s))
+      return best;
+
+   switch (nir_scalar_alu_op(s)) {
+   case nir_op_idiv: {
+      nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      if (nir_scalar_is_const(b)) {
+         int64_t c = nir_scalar_as_int(b);
+         if (c >= 1) {
+            int64_t ub_a =
+               signed_upper_bound(ctx, nir_scalar_chase_alu_src(s, 0), depth + 1);
+            best = MIN2(best, ub_a / c);
+         }
+      }
+      break;
+   }
+   case nir_op_ishr: {
+      nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      if (nir_scalar_is_const(b)) {
+         uint64_t shift = nir_scalar_as_uint(b) & (bit_size - 1);
+         if (shift > 0) {
+            int64_t ub_a =
+               signed_upper_bound(ctx, nir_scalar_chase_alu_src(s, 0), depth + 1);
+            best = MIN2(best, ub_a >= 0 ? (int64_t)((uint64_t)ub_a >> shift) : -1);
+         }
+      }
+      break;
+   }
+   case nir_op_imin: {
+      int64_t u0 =
+         signed_upper_bound(ctx, nir_scalar_chase_alu_src(s, 0), depth + 1);
+      int64_t u1 =
+         signed_upper_bound(ctx, nir_scalar_chase_alu_src(s, 1), depth + 1);
+      best = MIN2(best, MIN2(u0, u1));
+      break;
+   }
+   case nir_op_imax: {
+      int64_t u0 =
+         signed_upper_bound(ctx, nir_scalar_chase_alu_src(s, 0), depth + 1);
+      int64_t u1 =
+         signed_upper_bound(ctx, nir_scalar_chase_alu_src(s, 1), depth + 1);
+      best = MIN2(best, MAX2(u0, u1));
+      break;
+   }
+   case nir_op_bcsel: {
+      int64_t u1 =
+         signed_upper_bound(ctx, nir_scalar_chase_alu_src(s, 1), depth + 1);
+      int64_t u2 =
+         signed_upper_bound(ctx, nir_scalar_chase_alu_src(s, 2), depth + 1);
+      best = MIN2(best, MAX2(u1, u2));
+      break;
+   }
+   case nir_op_imul: {
+      nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      nir_scalar sign_x, mag;
+      if (extract_isign_src(s0, &sign_x)) {
+         mag = s1;
+      } else if (extract_isign_src(s1, &sign_x)) {
+         mag = s0;
+      } else {
+         break;
+      }
+
+      /* nir_opt_algebraic lowers idiv(x, 2^k) to isign(x) * (iabs(x) >> k).
+       * For x == SMIN, isign(x) == -1 so the product is negative; otherwise
+       * |x| <= SMAX so |x| >> k <= SMAX >> k. */
+      if (nir_scalar_is_alu(mag) && nir_scalar_alu_op(mag) == nir_op_ushr) {
+         nir_scalar m0 =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(mag, 0));
+         nir_scalar m1 =
+            nir_scalar_chase_movs(nir_scalar_chase_alu_src(mag, 1));
+         if (nir_scalar_is_const(m1) && nir_scalar_is_alu(m0) &&
+             nir_scalar_alu_op(m0) == nir_op_iabs &&
+             scalar_equal(nir_scalar_chase_alu_src(m0, 0), sign_x)) {
+            uint64_t shift = nir_scalar_as_uint(m1) & (bit_size - 1);
+            if (shift > 0) {
+               best = MIN2(best, (int64_t)((uint64_t)smax >> shift));
+               break;
+            }
+         }
+      }
+
+      uint64_t mag_ub = 0;
+      if (scalar_nonneg_upper_bound(ctx, mag, NULL, depth + 1, &mag_ub))
+         best = MIN2(best, (int64_t)mag_ub);
+      break;
+   }
+   default:
+      break;
+   }
+
+   return best;
+}
+
+/* Returns true iff `cond == truth` proves `target <= *ub_out` with
+ * `*ub_out < signed_max_for_bits(target.bit_size)`. */
+static bool
+cond_implies_signed_upper_bound(struct nonneg_ctx *ctx, nir_scalar cond,
+                                nir_scalar target, bool truth, unsigned depth,
+                                int64_t *ub_out)
 {
    cond = nir_scalar_chase_movs(cond);
    if (depth >= 8 || !nir_scalar_is_alu(cond))
@@ -215,14 +429,29 @@ cond_implies_lt_smax(struct nonneg_ctx *ctx, nir_scalar cond, nir_scalar target,
 
    const nir_op op = nir_scalar_alu_op(cond);
    if (op == nir_op_inot) {
-      return cond_implies_lt_smax(ctx, nir_scalar_chase_alu_src(cond, 0),
-                                  target, !truth, depth + 1);
+      return cond_implies_signed_upper_bound(
+         ctx, nir_scalar_chase_alu_src(cond, 0), target, !truth, depth + 1,
+         ub_out);
    }
    if ((truth && op == nir_op_iand) || (!truth && op == nir_op_ior)) {
-      return cond_implies_lt_smax(ctx, nir_scalar_chase_alu_src(cond, 0),
-                                  target, truth, depth + 1) ||
-             cond_implies_lt_smax(ctx, nir_scalar_chase_alu_src(cond, 1),
-                                  target, truth, depth + 1);
+      int64_t u0 = 0, u1 = 0;
+      bool h0 = cond_implies_signed_upper_bound(
+         ctx, nir_scalar_chase_alu_src(cond, 0), target, truth, depth + 1, &u0);
+      bool h1 = cond_implies_signed_upper_bound(
+         ctx, nir_scalar_chase_alu_src(cond, 1), target, truth, depth + 1, &u1);
+      if (h0 && h1) {
+         *ub_out = MIN2(u0, u1);
+         return true;
+      }
+      if (h0) {
+         *ub_out = u0;
+         return true;
+      }
+      if (h1) {
+         *ub_out = u1;
+         return true;
+      }
+      return false;
    }
 
    if (nir_op_infos[op].num_inputs != 2 ||
@@ -244,78 +473,130 @@ cond_implies_lt_smax(struct nonneg_ctx *ctx, nir_scalar cond, nir_scalar target,
    switch (op) {
    case nir_op_ilt:
       if (truth) {
-         if (scalar_equal(s0, target))
+         if (scalar_equal(s0, target)) {
+            *ub_out = signed_upper_bound(ctx, s1, 0) - 1;
             return true;
+         }
       } else {
-         if (scalar_equal(s1, target) && nir_scalar_is_const(s0) &&
-             nir_scalar_as_int(s0) < smax)
-            return true;
+         if (scalar_equal(s1, target)) {
+            int64_t ub = signed_upper_bound(ctx, s0, 0);
+            if (ub < smax) {
+               *ub_out = ub;
+               return true;
+            }
+         }
       }
       return false;
 
    case nir_op_ige:
       if (!truth) {
-         if (scalar_equal(s0, target))
+         if (scalar_equal(s0, target)) {
+            *ub_out = signed_upper_bound(ctx, s1, 0) - 1;
             return true;
+         }
       } else {
-         if (scalar_equal(s1, target) && nir_scalar_is_const(s0) &&
-             nir_scalar_as_int(s0) < smax)
-            return true;
+         if (scalar_equal(s1, target)) {
+            int64_t ub = signed_upper_bound(ctx, s0, 0);
+            if (ub < smax) {
+               *ub_out = ub;
+               return true;
+            }
+         }
       }
       return false;
 
    case nir_op_ult:
       if (truth) {
+         uint64_t u1 = 0;
          if (scalar_equal(s0, target) &&
-             ((nir_scalar_is_const(s1) &&
-               nir_scalar_as_uint(s1) <= (uint64_t)smax) ||
-              scalar_is_nonneg_expr(ctx, s1, 0)))
+             scalar_nonneg_upper_bound(ctx, s1, NULL, 0, &u1)) {
+            *ub_out = (int64_t)u1 - 1;
             return true;
+         }
       } else {
-         if (scalar_equal(s1, target) && nir_scalar_is_const(s0) &&
-             nir_scalar_as_uint(s0) < (uint64_t)smax)
+         uint64_t u0 = 0;
+         if (scalar_equal(s1, target) &&
+             scalar_nonneg_upper_bound(ctx, s0, NULL, 0, &u0) &&
+             u0 < (uint64_t)smax) {
+            *ub_out = (int64_t)u0;
             return true;
+         }
       }
       return false;
 
    case nir_op_uge:
       if (!truth) {
+         uint64_t u1 = 0;
          if (scalar_equal(s0, target) &&
-             ((nir_scalar_is_const(s1) &&
-               nir_scalar_as_uint(s1) <= (uint64_t)smax) ||
-              scalar_is_nonneg_expr(ctx, s1, 0)))
+             scalar_nonneg_upper_bound(ctx, s1, NULL, 0, &u1)) {
+            *ub_out = (int64_t)u1 - 1;
             return true;
+         }
       } else {
-         if (scalar_equal(s1, target) && nir_scalar_is_const(s0) &&
-             nir_scalar_as_uint(s0) < (uint64_t)smax)
+         uint64_t u0 = 0;
+         if (scalar_equal(s1, target) &&
+             scalar_nonneg_upper_bound(ctx, s0, NULL, 0, &u0) &&
+             u0 < (uint64_t)smax) {
+            *ub_out = (int64_t)u0;
             return true;
+         }
       }
       return false;
 
    case nir_op_ieq:
       if (truth) {
-         return (scalar_equal(s0, target) && nir_scalar_is_const(s1) &&
-                 nir_scalar_as_int(s1) < smax) ||
-                (scalar_equal(s1, target) && nir_scalar_is_const(s0) &&
-                 nir_scalar_as_int(s0) < smax);
+         if (scalar_equal(s0, target)) {
+            int64_t ub = signed_upper_bound(ctx, s1, 0);
+            if (ub < smax) {
+               *ub_out = ub;
+               return true;
+            }
+         }
+         if (scalar_equal(s1, target)) {
+            int64_t ub = signed_upper_bound(ctx, s0, 0);
+            if (ub < smax) {
+               *ub_out = ub;
+               return true;
+            }
+         }
+         return false;
       } else {
-         return (scalar_equal(s0, target) && nir_scalar_is_const(s1) &&
-                 nir_scalar_as_int(s1) == smax) ||
-                (scalar_equal(s1, target) && nir_scalar_is_const(s0) &&
-                 nir_scalar_as_int(s0) == smax);
+         if ((scalar_equal(s0, target) && nir_scalar_is_const(s1) &&
+              nir_scalar_as_int(s1) == smax) ||
+             (scalar_equal(s1, target) && nir_scalar_is_const(s0) &&
+              nir_scalar_as_int(s0) == smax)) {
+            *ub_out = smax - 1;
+            return true;
+         }
+         return false;
       }
 
    case nir_op_ine:
       if (!truth) {
-         return (scalar_equal(s0, target) && nir_scalar_is_const(s1) &&
-                 nir_scalar_as_int(s1) < smax) ||
-                (scalar_equal(s1, target) && nir_scalar_is_const(s0) &&
-                 nir_scalar_as_int(s0) < smax);
+         if (scalar_equal(s0, target)) {
+            int64_t ub = signed_upper_bound(ctx, s1, 0);
+            if (ub < smax) {
+               *ub_out = ub;
+               return true;
+            }
+         }
+         if (scalar_equal(s1, target)) {
+            int64_t ub = signed_upper_bound(ctx, s0, 0);
+            if (ub < smax) {
+               *ub_out = ub;
+               return true;
+            }
+         }
+         return false;
       } else {
-         return (scalar_equal(s0, target) && nir_scalar_is_const(s1) &&
-                 nir_scalar_as_int(s1) == smax) ||
-                (scalar_equal(s1, target) && nir_scalar_is_const(s0) &&
-                 nir_scalar_as_int(s0) == smax);
+         if ((scalar_equal(s0, target) && nir_scalar_is_const(s1) &&
+              nir_scalar_as_int(s1) == smax) ||
+             (scalar_equal(s1, target) && nir_scalar_is_const(s0) &&
+              nir_scalar_as_int(s0) == smax)) {
+            *ub_out = smax - 1;
+            return true;
+         }
+         return false;
       }
 
    default:
@@ -323,8 +604,137 @@ cond_implies_lt_smax(struct nonneg_ctx *ctx, nir_scalar cond, nir_scalar target,
    }
 }
 
+struct bound_guard_state {
+   nir_scalar target;
+   int64_t min_c;
+   bool found;
+   int64_t best;
+};
+
 static bool
-is_nonneg_loop_iv(struct nonneg_ctx *ctx, nir_scalar s)
+visit_guard_signed_ub(struct nonneg_ctx *ctx, nir_scalar cond, bool truth,
+                      void *data)
+{
+   struct bound_guard_state *st = data;
+   int64_t ub = 0;
+   if (cond_implies_signed_upper_bound(ctx, cond, st->target, truth, 0, &ub)) {
+      st->best = st->found ? MIN2(st->best, ub) : ub;
+      st->found = true;
+   }
+   return false;
+}
+
+static bool
+dominating_guard_signed_upper_bound(struct nonneg_ctx *ctx, nir_scalar target,
+                                    nir_block *block, int64_t *ub_out)
+{
+   struct bound_guard_state st = {
+      .target = target,
+      .found = false,
+      .best = signed_max_for_bits(target.def->bit_size),
+   };
+   walk_dominating_guards(ctx, block, visit_guard_signed_ub, &st);
+   if (st.found)
+      *ub_out = st.best;
+   return st.found;
+}
+
+static bool
+cond_implies_ne_const(nir_scalar cond, nir_scalar target, bool truth,
+                      unsigned depth, int64_t min_c, int64_t *c_out)
+{
+   cond = nir_scalar_chase_movs(cond);
+   if (depth >= 8 || !nir_scalar_is_alu(cond))
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(cond);
+   if (op == nir_op_inot) {
+      return cond_implies_ne_const(nir_scalar_chase_alu_src(cond, 0), target,
+                                   !truth, depth + 1, min_c, c_out);
+   }
+   if ((truth && op == nir_op_iand) || (!truth && op == nir_op_ior)) {
+      int64_t c0 = 0, c1 = 0;
+      bool h0 = cond_implies_ne_const(nir_scalar_chase_alu_src(cond, 0), target,
+                                      truth, depth + 1, min_c, &c0);
+      bool h1 = cond_implies_ne_const(nir_scalar_chase_alu_src(cond, 1), target,
+                                      truth, depth + 1, min_c, &c1);
+      if (h0 && h1) {
+         *c_out = MIN2(c0, c1);
+         return true;
+      }
+      if (h0) {
+         *c_out = c0;
+         return true;
+      }
+      if (h1) {
+         *c_out = c1;
+         return true;
+      }
+      return false;
+   }
+
+   if ((op != nir_op_ine || !truth) && (op != nir_op_ieq || truth))
+      return false;
+   if (nir_op_infos[op].input_sizes[0] > 1 ||
+       nir_op_infos[op].input_sizes[1] > 1)
+      return false;
+
+   const unsigned bit_size = target.def->bit_size;
+   if (!supported_bit_size(bit_size))
+      return false;
+
+   nir_scalar s0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 0));
+   nir_scalar s1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(cond, 1));
+   if (s0.def->bit_size != bit_size || s1.def->bit_size != bit_size)
+      return false;
+
+   int64_t c;
+   if (scalar_equal(s0, target) && nir_scalar_is_const(s1))
+      c = nir_scalar_as_int(s1);
+   else if (scalar_equal(s1, target) && nir_scalar_is_const(s0))
+      c = nir_scalar_as_int(s0);
+   else
+      return false;
+
+   if (c >= min_c && c <= signed_max_for_bits(bit_size)) {
+      *c_out = c;
+      return true;
+   }
+   return false;
+}
+
+static bool
+visit_guard_ne_const(struct nonneg_ctx *ctx, nir_scalar cond, bool truth,
+                     void *data)
+{
+   struct bound_guard_state *st = data;
+   int64_t c = 0;
+   if (cond_implies_ne_const(cond, st->target, truth, 0, st->min_c, &c)) {
+      st->best = st->found ? MIN2(st->best, c) : c;
+      st->found = true;
+   }
+   return false;
+}
+
+static bool
+dominating_guard_ne_const(struct nonneg_ctx *ctx, nir_scalar target,
+                          nir_block *block, int64_t min_c, int64_t *c_out)
+{
+   struct bound_guard_state st = {
+      .target = target,
+      .min_c = min_c,
+      .found = false,
+      .best = signed_max_for_bits(target.def->bit_size),
+   };
+   walk_dominating_guards(ctx, block, visit_guard_ne_const, &st);
+   if (st.found)
+      *c_out = st.best;
+   return st.found;
+}
+
+static bool
+is_nonneg_loop_iv_bounded(struct nonneg_ctx *ctx, nir_scalar s,
+                          uint64_t *ub_out)
 {
    if (ctx->iv_depth >= 4 || !nir_def_is_phi(s.def) ||
        s.def->num_components != 1)
@@ -370,93 +780,339 @@ is_nonneg_loop_iv(struct nonneg_ctx *ctx, nir_scalar s)
    else
       return false;
 
+   const int64_t smax = signed_max_for_bits(s.def->bit_size);
+
    ctx->iv_depth++;
    bool ok = false;
+   uint64_t ub = (uint64_t)smax;
    nir_scalar init_s = nir_scalar_resolved(init, 0);
-   if (is_nonneg_at_block(ctx, init_s, preheader)) {
+   uint64_t init_ub = (uint64_t)smax;
+
+   if (scalar_nonneg_upper_bound(ctx, init_s, preheader, 0, &init_ub)) {
       if (add->no_signed_wrap && is_nonneg_at_block(ctx, step, latch)) {
          ok = true;
-      } else if (nir_scalar_is_const(step) && nir_scalar_as_int(step) == 1 &&
-                 dominating_guard_implies(ctx, s, latch,
-                                          cond_implies_lt_smax)) {
-         /* Starting >= 0 and stepping by +1 only when phi < X <= SMAX keeps
-          * phi within [0, SMAX] on every iteration without signed wrap. */
-         ok = true;
+         int64_t next_ub = 0;
+         if (dominating_guard_signed_upper_bound(ctx, next_s, latch, &next_ub)) {
+            uint64_t back_ub = next_ub < 0 ? 0 : (uint64_t)next_ub;
+            ub = MIN2(ub, MAX2(init_ub, back_ub));
+         }
+         int64_t guard_ub = 0;
+         if (nir_scalar_is_const(step) && nir_scalar_as_int(step) >= 0 &&
+             dominating_guard_signed_upper_bound(ctx, s, latch, &guard_ub)) {
+            if (guard_ub < 0) {
+               ub = MIN2(ub, init_ub);
+            } else {
+               int64_t back_ub =
+                  MIN2(smax, guard_ub + nir_scalar_as_int(step));
+               ub = MIN2(ub, MAX2(init_ub, (uint64_t)back_ub));
+            }
+         }
+      } else if (nir_scalar_is_const(step) && nir_scalar_as_int(step) == 1) {
+         int64_t guard_ub = 0;
+         if (dominating_guard_signed_upper_bound(ctx, s, latch, &guard_ub)) {
+            /* Top-tested unit-step loop: starting >= 0 and stepping by +1 only
+             * when phi <= guard_ub < SMAX keeps phi within
+             * [0, max(init_ub, guard_ub + 1)] without signed wrap. */
+            ok = true;
+            uint64_t back_ub = guard_ub < 0 ? 0 : (uint64_t)(guard_ub + 1);
+            ub = MIN2(ub, MAX2(init_ub, back_ub));
+         }
+
+         int64_t next_ub = 0;
+         if (init_ub < (uint64_t)smax &&
+             dominating_guard_signed_upper_bound(ctx, next_s, latch, &next_ub)) {
+            /* Bottom-tested unit-step loop (do { ... j++; } while (j < N)):
+             * starting in [0, SMAX - 1] ensures iteration 0's j + 1 does not
+             * wrap to SMIN, and branching back only when next <= next_ub < SMAX
+             * preserves 0 <= phi <= max(init_ub, next_ub) <= SMAX - 1 on every
+             * iteration by induction. */
+            ok = true;
+            uint64_t back_ub = next_ub < 1 ? 0 : (uint64_t)next_ub;
+            ub = MIN2(ub, MAX2(init_ub, back_ub));
+         }
+
+         int64_t ne_c = 0;
+         if (dominating_guard_ne_const(ctx, s, latch, (int64_t)init_ub, &ne_c)) {
+            ok = true;
+            ub = MIN2(ub, (uint64_t)ne_c);
+         }
+         if (init_ub < (uint64_t)smax &&
+             dominating_guard_ne_const(ctx, next_s, latch, (int64_t)init_ub + 1,
+                                       &ne_c)) {
+            ok = true;
+            ub = MIN2(ub, (uint64_t)(ne_c - 1));
+         }
       }
    }
    ctx->iv_depth--;
+
+   if (ok && ub_out)
+      *ub_out = ub;
    return ok;
+}
+
+static bool
+scalar_nonneg_upper_bound(struct nonneg_ctx *ctx, nir_scalar s,
+                          nir_block *block, unsigned depth, uint64_t *ub_out)
+{
+   s = nir_scalar_chase_movs(s);
+   const unsigned bit_size = s.def->bit_size;
+   if (!supported_bit_size(bit_size))
+      return false;
+
+   const uint64_t smax = (uint64_t)signed_max_for_bits(bit_size);
+   bool found = false;
+   uint64_t ub = smax;
+
+   uint64_t uub = nir_unsigned_upper_bound(ctx->shader, ctx->range_ht, s);
+   if (uub <= smax) {
+      found = true;
+      ub = uub;
+   }
+
+   uint64_t gid_ub = 0;
+   if (bounded_global_id_plus_base_ub(ctx->shader, s, &gid_ub)) {
+      found = true;
+      ub = MIN2(ub, gid_ub);
+   }
+
+   if (depth < 6) {
+      if (nir_def_is_phi(s.def)) {
+         uint64_t iv_ub = 0;
+         if (is_nonneg_loop_iv_bounded(ctx, s, &iv_ub)) {
+            found = true;
+            ub = MIN2(ub, iv_ub);
+         }
+      } else if (nir_scalar_is_alu(s)) {
+         switch (nir_scalar_alu_op(s)) {
+         case nir_op_imax: {
+            uint64_t u0 = 0, u1 = 0;
+            bool h0 = scalar_nonneg_upper_bound(
+               ctx, nir_scalar_chase_alu_src(s, 0), block, depth + 1, &u0);
+            bool h1 = scalar_nonneg_upper_bound(
+               ctx, nir_scalar_chase_alu_src(s, 1), block, depth + 1, &u1);
+            if (h0 && h1) {
+               found = true;
+               ub = MIN2(ub, MAX2(u0, u1));
+            } else if (h0 || h1) {
+               found = true;
+            }
+            break;
+         }
+         case nir_op_iand: {
+            uint64_t u0 = 0, u1 = 0;
+            bool h0 = scalar_nonneg_upper_bound(
+               ctx, nir_scalar_chase_alu_src(s, 0), block, depth + 1, &u0);
+            bool h1 = scalar_nonneg_upper_bound(
+               ctx, nir_scalar_chase_alu_src(s, 1), block, depth + 1, &u1);
+            if (h0) {
+               found = true;
+               ub = MIN2(ub, u0);
+            }
+            if (h1) {
+               found = true;
+               ub = MIN2(ub, u1);
+            }
+            break;
+         }
+         case nir_op_umod: {
+            uint64_t u0 = 0, u1 = 0;
+            bool h0 = scalar_nonneg_upper_bound(
+               ctx, nir_scalar_chase_alu_src(s, 0), block, depth + 1, &u0);
+            bool h1 = scalar_nonneg_upper_bound(
+               ctx, nir_scalar_chase_alu_src(s, 1), block, depth + 1, &u1);
+            if (h0) {
+               found = true;
+               ub = MIN2(ub, u0);
+            }
+            if (h1) {
+               found = true;
+               ub = MIN2(ub, u1 > 0 ? u1 - 1 : 0);
+            }
+            break;
+         }
+         case nir_op_imin: {
+            uint64_t u0 = 0, u1 = 0;
+            if (scalar_nonneg_upper_bound(ctx, nir_scalar_chase_alu_src(s, 0),
+                                          block, depth + 1, &u0) &&
+                scalar_nonneg_upper_bound(ctx, nir_scalar_chase_alu_src(s, 1),
+                                          block, depth + 1, &u1)) {
+               found = true;
+               ub = MIN2(ub, MIN2(u0, u1));
+            }
+            break;
+         }
+         case nir_op_ior:
+         case nir_op_ixor: {
+            uint64_t u0 = 0, u1 = 0;
+            if (scalar_nonneg_upper_bound(ctx, nir_scalar_chase_alu_src(s, 0),
+                                          block, depth + 1, &u0) &&
+                scalar_nonneg_upper_bound(ctx, nir_scalar_chase_alu_src(s, 1),
+                                          block, depth + 1, &u1)) {
+               uint64_t combined = u0 | u1;
+               uint64_t mask_ub =
+                  combined ? ((1ull << util_last_bit64(combined)) - 1) : 0;
+               found = true;
+               ub = MIN2(ub, MIN2(smax, mask_ub));
+            }
+            break;
+         }
+         case nir_op_idiv: {
+            uint64_t u0 = 0, u1 = 0;
+            nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+            if (scalar_nonneg_upper_bound(ctx, nir_scalar_chase_alu_src(s, 0),
+                                          block, depth + 1, &u0) &&
+                scalar_nonneg_upper_bound(ctx, b, block, depth + 1, &u1)) {
+               found = true;
+               if (nir_scalar_is_const(b) && nir_scalar_as_int(b) >= 1)
+                  ub = MIN2(ub, u0 / (uint64_t)nir_scalar_as_int(b));
+               else
+                  ub = MIN2(ub, u0);
+            }
+            break;
+         }
+         case nir_op_ishr:
+         case nir_op_ushr: {
+            uint64_t u0 = 0;
+            nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+            if (scalar_nonneg_upper_bound(ctx, nir_scalar_chase_alu_src(s, 0),
+                                          block, depth + 1, &u0)) {
+               found = true;
+               if (nir_scalar_is_const(b)) {
+                  uint64_t shift = nir_scalar_as_uint(b) & (bit_size - 1);
+                  ub = MIN2(ub, u0 >> shift);
+               } else {
+                  ub = MIN2(ub, u0);
+               }
+            }
+            break;
+         }
+         case nir_op_udiv: {
+            uint64_t u0 = 0;
+            nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+            if (scalar_nonneg_upper_bound(ctx, nir_scalar_chase_alu_src(s, 0),
+                                          block, depth + 1, &u0)) {
+               found = true;
+               if (nir_scalar_is_const(b) && nir_scalar_as_uint(b) >= 1)
+                  ub = MIN2(ub, u0 / nir_scalar_as_uint(b));
+               else
+                  ub = MIN2(ub, u0);
+            }
+            break;
+         }
+         case nir_op_irem: {
+            uint64_t u0 = 0;
+            if (scalar_nonneg_upper_bound(ctx, nir_scalar_chase_alu_src(s, 0),
+                                          block, depth + 1, &u0)) {
+               found = true;
+               ub = MIN2(ub, u0);
+            }
+            break;
+         }
+         case nir_op_imod: {
+            uint64_t u1 = 0;
+            if (scalar_nonneg_upper_bound(ctx, nir_scalar_chase_alu_src(s, 1),
+                                          block, depth + 1, &u1)) {
+               found = true;
+               ub = MIN2(ub, u1 > 0 ? u1 - 1 : 0);
+            }
+            break;
+         }
+         case nir_op_iadd: {
+            uint64_t u0 = 0, u1 = 0;
+            if (scalar_nonneg_upper_bound(ctx, nir_scalar_chase_alu_src(s, 0),
+                                          block, depth + 1, &u0) &&
+                scalar_nonneg_upper_bound(ctx, nir_scalar_chase_alu_src(s, 1),
+                                          block, depth + 1, &u1)) {
+               if (u0 <= smax - u1) {
+                  found = true;
+                  ub = MIN2(ub, u0 + u1);
+               } else if (nir_scalar_as_alu(s)->no_signed_wrap) {
+                  found = true;
+               }
+            }
+            break;
+         }
+         case nir_op_imul: {
+            uint64_t u0 = 0, u1 = 0;
+            if (scalar_nonneg_upper_bound(ctx, nir_scalar_chase_alu_src(s, 0),
+                                          block, depth + 1, &u0) &&
+                scalar_nonneg_upper_bound(ctx, nir_scalar_chase_alu_src(s, 1),
+                                          block, depth + 1, &u1)) {
+               if (u0 * u1 <= smax) {
+                  found = true;
+                  ub = MIN2(ub, u0 * u1);
+               } else if (nir_scalar_as_alu(s)->no_signed_wrap) {
+                  found = true;
+               }
+            }
+            break;
+         }
+         case nir_op_ishl: {
+            uint64_t u0 = 0;
+            nir_scalar b = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+            if (nir_scalar_is_const(b) &&
+                scalar_nonneg_upper_bound(ctx, nir_scalar_chase_alu_src(s, 0),
+                                          block, depth + 1, &u0)) {
+               uint64_t shift = nir_scalar_as_uint(b) & (bit_size - 1);
+               if (u0 == 0) {
+                  found = true;
+                  ub = 0;
+               } else if (shift < bit_size - 1 && u0 <= (smax >> shift)) {
+                  found = true;
+                  ub = MIN2(ub, u0 << shift);
+               }
+            }
+            break;
+         }
+         case nir_op_i2i16:
+         case nir_op_i2i32: {
+            nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+            uint64_t u0 = 0;
+            if (s0.def->bit_size < bit_size &&
+                scalar_nonneg_upper_bound(ctx, s0, block, depth + 1, &u0)) {
+               found = true;
+               ub = MIN2(ub, u0);
+            }
+            break;
+         }
+         case nir_op_bcsel: {
+            uint64_t u1 = 0, u2 = 0;
+            if (scalar_nonneg_upper_bound(ctx, nir_scalar_chase_alu_src(s, 1),
+                                          block, depth + 1, &u1) &&
+                scalar_nonneg_upper_bound(ctx, nir_scalar_chase_alu_src(s, 2),
+                                          block, depth + 1, &u2)) {
+               found = true;
+               ub = MIN2(ub, MAX2(u1, u2));
+            }
+            break;
+         }
+         default:
+            break;
+         }
+      }
+   }
+
+   if (block) {
+      if (!found && dominating_guard_implies(ctx, s, block, cond_implies_nonneg))
+         found = true;
+
+      if (found) {
+         int64_t guard_ub = 0;
+         if (dominating_guard_signed_upper_bound(ctx, s, block, &guard_ub))
+            ub = guard_ub < 0 ? 0 : MIN2(ub, (uint64_t)guard_ub);
+      }
+   }
+
+   if (found && ub_out)
+      *ub_out = ub;
+   return found;
 }
 
 static bool
 scalar_is_nonneg_expr(struct nonneg_ctx *ctx, nir_scalar s, unsigned depth)
 {
-   s = nir_scalar_chase_movs(s);
-   if (!supported_bit_size(s.def->bit_size))
-      return false;
-
-   if (nir_unsigned_upper_bound(ctx->shader, ctx->range_ht, s) <=
-       (uint64_t)signed_max_for_bits(s.def->bit_size))
-      return true;
-
-   if (is_bounded_global_id_plus_base(ctx->shader, s))
-      return true;
-
-   if (depth >= 6)
-      return false;
-
-   if (nir_def_is_phi(s.def))
-      return is_nonneg_loop_iv(ctx, s);
-
-   if (!nir_scalar_is_alu(s))
-      return false;
-
-   switch (nir_scalar_alu_op(s)) {
-   case nir_op_imax:
-   case nir_op_iand:
-   case nir_op_umod:
-      return scalar_is_nonneg_expr(ctx, nir_scalar_chase_alu_src(s, 0),
-                                   depth + 1) ||
-             scalar_is_nonneg_expr(ctx, nir_scalar_chase_alu_src(s, 1),
-                                   depth + 1);
-   case nir_op_imin:
-   case nir_op_ior:
-   case nir_op_ixor:
-   case nir_op_idiv:
-      return scalar_is_nonneg_expr(ctx, nir_scalar_chase_alu_src(s, 0),
-                                   depth + 1) &&
-             scalar_is_nonneg_expr(ctx, nir_scalar_chase_alu_src(s, 1),
-                                   depth + 1);
-   case nir_op_ishr:
-   case nir_op_ushr:
-   case nir_op_udiv:
-   case nir_op_irem:
-      return scalar_is_nonneg_expr(ctx, nir_scalar_chase_alu_src(s, 0),
-                                   depth + 1);
-   case nir_op_imod:
-      return scalar_is_nonneg_expr(ctx, nir_scalar_chase_alu_src(s, 1),
-                                   depth + 1);
-   case nir_op_iadd:
-   case nir_op_imul:
-      return nir_scalar_as_alu(s)->no_signed_wrap &&
-             scalar_is_nonneg_expr(ctx, nir_scalar_chase_alu_src(s, 0),
-                                   depth + 1) &&
-             scalar_is_nonneg_expr(ctx, nir_scalar_chase_alu_src(s, 1),
-                                   depth + 1);
-   case nir_op_i2i16:
-   case nir_op_i2i32: {
-      nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
-      return s0.def->bit_size < s.def->bit_size &&
-             scalar_is_nonneg_expr(ctx, s0, depth + 1);
-   }
-   case nir_op_bcsel:
-      return scalar_is_nonneg_expr(ctx, nir_scalar_chase_alu_src(s, 1),
-                                   depth + 1) &&
-             scalar_is_nonneg_expr(ctx, nir_scalar_chase_alu_src(s, 2),
-                                   depth + 1);
-   default:
-      return false;
-   }
+   return scalar_nonneg_upper_bound(ctx, s, NULL, depth, NULL);
 }
 
 static bool
@@ -564,11 +1220,7 @@ cond_implies_nonneg(struct nonneg_ctx *ctx, nir_scalar cond, nir_scalar target,
 static bool
 is_nonneg_at_block(struct nonneg_ctx *ctx, nir_scalar target, nir_block *block)
 {
-   target = nir_scalar_chase_movs(target);
-   if (scalar_is_nonneg_expr(ctx, target, 0))
-      return true;
-
-   return dominating_guard_implies(ctx, target, block, cond_implies_nonneg);
+   return scalar_nonneg_upper_bound(ctx, target, block, 0, NULL);
 }
 
 static bool
