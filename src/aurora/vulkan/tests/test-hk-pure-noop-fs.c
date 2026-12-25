@@ -463,6 +463,265 @@ run_for_chip(enum agx_chip chip, uint64_t features)
       hk_api_shader_destroy(&dev->vk, &color_fs->vk, &dev->vk.alloc);
    }
 
+   /* 13. Link-key canonicalization, blend-constant liveness, clear-fill over
+    * masked/write-disabled shader-written RTs, and hk_fs_color_written() for
+    * preserve_rt. */
+   {
+      /* 13a. hk_uses_blend_constant() ignores dead/masked/MIN-MAX/logicop
+       * channels while honoring live RGB/Alpha constant factors. */
+      struct vk_color_blend_state cb = {
+         .attachment_count = 1,
+         .color_write_enables = 0x1,
+         .attachments = {{
+            .blend_enable = true,
+            .write_mask = 0x7,
+            .color_blend_op = VK_BLEND_OP_ADD,
+            .src_color_blend_factor = VK_BLEND_FACTOR_ONE,
+            .dst_color_blend_factor = VK_BLEND_FACTOR_ZERO,
+            .alpha_blend_op = VK_BLEND_OP_ADD,
+            .src_alpha_blend_factor = VK_BLEND_FACTOR_CONSTANT_ALPHA,
+            .dst_alpha_blend_factor = VK_BLEND_FACTOR_ZERO,
+         }},
+      };
+      /* Alpha is masked out -> blend constant unused. */
+      CHECK(!hk_uses_blend_constant(&cb));
+      /* Enabling alpha bit activates constant alpha. */
+      cb.attachments[0].write_mask = 0xf;
+      CHECK(hk_uses_blend_constant(&cb));
+      /* Disabling colorWriteEnable or enabling logicOp disables blend constant. */
+      cb.color_write_enables = 0x0;
+      CHECK(!hk_uses_blend_constant(&cb));
+      cb.color_write_enables = 0x1;
+      cb.logic_op_enable = true;
+      CHECK(!hk_uses_blend_constant(&cb));
+      cb.logic_op_enable = false;
+      /* MIN/MAX ignore blend factors. */
+      cb.attachments[0].alpha_blend_op = VK_BLEND_OP_MIN;
+      CHECK(!hk_uses_blend_constant(&cb));
+      cb.attachments[0].alpha_blend_op = VK_BLEND_OP_ADD;
+      /* Advanced blend ignores standard blend factors. */
+      cb.attachments[0].color_blend_op = VK_BLEND_OP_MULTIPLY_EXT;
+      CHECK(!hk_uses_blend_constant(&cb));
+
+      /* 13b. Build a 2-RT fragment shader writing both RT0 and RT1. */
+      struct hk_shader hw_vs = {0};
+      nir_builder nb2 = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "two_rt_fs");
+      nir_def *c = nir_imm_vec4(&nb2, 1.0f, 0.5f, 0.25f, 1.0f);
+      for (unsigned rt = 0; rt < 2; ++rt) {
+         nir_store_output(&nb2, c, nir_imm_int(&nb2, 0),
+                          .base = rt, .range = 1, .write_mask = 0xf,
+                          .src_type = nir_type_float32,
+                          .io_semantics = {.location = FRAG_RESULT_DATA0 + rt,
+                                           .num_slots = 1});
+         nb2.shader->info.outputs_written |=
+            BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt);
+      }
+      struct hk_api_shader *two_rt_fs = compile_fs(dev, nb2.shader);
+
+      /* Canonicalization in hk_fill_fast_link_key_fs():
+       * RT0 = R11G11B10_FLOAT with write_mask=0x7 + dead alpha blend,
+       * RT1 = R32_UINT with write_mask=0x1 + blend_enable=true -> both become
+       * full 0xf opaque blend keys. */
+      {
+         const enum pipe_format fmts[2] = {PIPE_FORMAT_R11G11B10_FLOAT,
+                                           PIPE_FORMAT_R32_UINT};
+         struct hk_cmd_buffer cmd = {0};
+         cmd.vk.base.device = &dev->vk;
+         cmd.vk.dynamic_graphics_state.ms.rasterization_samples = 1;
+         cmd.vk.dynamic_graphics_state.ms.sample_mask = 0x1;
+         cmd.vk.dynamic_graphics_state.cb.attachment_count = 2;
+         cmd.vk.dynamic_graphics_state.cb.color_write_enables = 0x3;
+         cmd.vk.dynamic_graphics_state.cb.attachments[0] =
+            (struct vk_color_blend_attachment_state){
+               .blend_enable = true,
+               .write_mask = 0x7,
+               .color_blend_op = VK_BLEND_OP_ADD,
+               .src_color_blend_factor = VK_BLEND_FACTOR_ONE,
+               .dst_color_blend_factor = VK_BLEND_FACTOR_ZERO,
+               .alpha_blend_op = VK_BLEND_OP_ADD,
+               .src_alpha_blend_factor = VK_BLEND_FACTOR_SRC_ALPHA,
+               .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            };
+         cmd.vk.dynamic_graphics_state.cb.attachments[1] =
+            (struct vk_color_blend_attachment_state){
+               .blend_enable = true,
+               .write_mask = 0x1,
+               .color_blend_op = VK_BLEND_OP_ADD,
+               .src_color_blend_factor = VK_BLEND_FACTOR_SRC_ALPHA,
+               .dst_color_blend_factor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+               .alpha_blend_op = VK_BLEND_OP_ADD,
+               .src_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+               .dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE,
+            };
+         cmd.vk.dynamic_graphics_state.cal.color_map[0] = 0;
+         cmd.vk.dynamic_graphics_state.cal.color_map[1] = 1;
+         cmd.state.gfx.render.color_att_count = 2;
+         cmd.state.gfx.render.active_color_mask = 0x3;
+         cmd.state.gfx.render.color_att[0].vk_format =
+            VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+         cmd.state.gfx.render.color_att[1].vk_format = VK_FORMAT_R32_UINT;
+         cmd.state.gfx.render.tilebuffer =
+            agx_build_tilebuffer_layout(fmts, 2, 1, false);
+         cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = two_rt_fs;
+
+         struct hk_fast_link_key_fs key;
+         CHECK(hk_fill_fast_link_key_fs(&cmd, hk_fs_variant(two_rt_fs, 1),
+                                        &hw_vs, &key, false));
+         CHECK(key.epilog.blend.rt[0].colormask == 0xf);
+         CHECK(key.epilog.blend.rt[0].mode == agx_opaque_blend_mode());
+         CHECK(!key.epilog.blend.rt[0].advanced_blend);
+         CHECK(key.epilog.blend.rt[1].colormask == 0xf);
+         CHECK(key.epilog.blend.rt[1].mode == agx_opaque_blend_mode());
+         CHECK(!key.epilog.blend.rt[1].advanced_blend);
+
+         /* VK_LOGIC_OP_COPY collapses logicop_enable to false. */
+         cmd.vk.dynamic_graphics_state.cb.logic_op_enable = true;
+         cmd.vk.dynamic_graphics_state.cb.logic_op = VK_LOGIC_OP_COPY;
+         CHECK(hk_fill_fast_link_key_fs(&cmd, hk_fs_variant(two_rt_fs, 1),
+                                        &hw_vs, &key, false));
+         CHECK(!key.epilog.blend.logicop_enable);
+
+         /* All-float MRT collapses VK_LOGIC_OP_XOR; mixed UNORM+float keeps it. */
+         const enum pipe_format float_fmts[2] = {PIPE_FORMAT_R16G16B16A16_FLOAT,
+                                                 PIPE_FORMAT_R11G11B10_FLOAT};
+         cmd.state.gfx.render.color_att[0].vk_format =
+            VK_FORMAT_R16G16B16A16_SFLOAT;
+         cmd.state.gfx.render.color_att[1].vk_format =
+            VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+         cmd.state.gfx.render.tilebuffer =
+            agx_build_tilebuffer_layout(float_fmts, 2, 1, false);
+         cmd.vk.dynamic_graphics_state.cb.logic_op = VK_LOGIC_OP_XOR;
+         CHECK(hk_fill_fast_link_key_fs(&cmd, hk_fs_variant(two_rt_fs, 1),
+                                        &hw_vs, &key, false));
+         CHECK(!key.epilog.blend.logicop_enable);
+
+         const enum pipe_format mixed_fmts[2] = {PIPE_FORMAT_R8G8B8A8_UNORM,
+                                                 PIPE_FORMAT_R16G16B16A16_FLOAT};
+         cmd.state.gfx.render.color_att[0].vk_format = VK_FORMAT_R8G8B8A8_UNORM;
+         cmd.state.gfx.render.color_att[1].vk_format =
+            VK_FORMAT_R16G16B16A16_SFLOAT;
+         cmd.state.gfx.render.tilebuffer =
+            agx_build_tilebuffer_layout(mixed_fmts, 2, 1, false);
+         CHECK(hk_fill_fast_link_key_fs(&cmd, hk_fs_variant(two_rt_fs, 1),
+                                        &hw_vs, &key, false));
+         CHECK(key.epilog.blend.logicop_enable);
+      }
+
+      /* 13c. AGX3 clear_fill_rt over masked (write_mask=0) and write-disabled
+       * (!colorWriteEnable -> preserve_rt) shader-written RT1 clears
+       * preserve_rt and remap[1] = -1, while user_color_written_mask blocks it. */
+      if (agx_chip_agx3_path(chip)) {
+         for (unsigned mode = 0; mode < 2; ++mode) {
+            const enum pipe_format fmts[2] = {PIPE_FORMAT_R8G8B8A8_UNORM,
+                                              PIPE_FORMAT_R8G8B8A8_UNORM};
+            struct hk_cs cs = {
+               .bg_live_mask = 0x3,
+               .bg_clear_fill_rt =
+                  (uint16_t)(AGX_EPILOG_CLEAR_FILL_ZERO << (1 * 2)),
+               .user_color_written_mask = 0x0,
+            };
+            struct hk_cmd_buffer cmd = {0};
+            cmd.vk.base.device = &dev->vk;
+            cmd.current_cs.gfx = &cs;
+            cmd.vk.dynamic_graphics_state.ms.rasterization_samples = 1;
+            cmd.vk.dynamic_graphics_state.ms.sample_mask = 0x1;
+            cmd.vk.dynamic_graphics_state.cb.attachment_count = 2;
+            cmd.vk.dynamic_graphics_state.cb.color_write_enables =
+               mode == 0 ? 0x3 : 0x1;
+            cmd.vk.dynamic_graphics_state.cb.attachments[0].write_mask = 0xf;
+            cmd.vk.dynamic_graphics_state.cb.attachments[1].write_mask =
+               mode == 0 ? 0x0 : 0xf;
+            cmd.vk.dynamic_graphics_state.cal.color_map[0] = 0;
+            cmd.vk.dynamic_graphics_state.cal.color_map[1] = 1;
+            cmd.state.gfx.render.color_att_count = 2;
+            cmd.state.gfx.render.active_color_mask = 0x3;
+            cmd.state.gfx.render.color_att[0].vk_format =
+               VK_FORMAT_R8G8B8A8_UNORM;
+            cmd.state.gfx.render.color_att[1].vk_format =
+               VK_FORMAT_R8G8B8A8_UNORM;
+            cmd.state.gfx.render.tilebuffer =
+               agx_build_tilebuffer_layout(fmts, 2, 1, false);
+            cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = two_rt_fs;
+
+            struct hk_fast_link_key_fs key;
+            CHECK(hk_fill_fast_link_key_fs(&cmd, hk_fs_variant(two_rt_fs, 1),
+                                           &hw_vs, &key, false));
+            CHECK(key.epilog.clear_fill_rt ==
+                  (uint16_t)(AGX_EPILOG_CLEAR_FILL_ZERO << (1 * 2)));
+            CHECK(key.epilog.preserve_rt == 0);
+            CHECK(key.epilog.remap[1] == -1);
+
+            /* Prior user write to RT1 must suppress clear_fill_rt. */
+            cs.user_color_written_mask = 0x2;
+            CHECK(hk_fill_fast_link_key_fs(&cmd, hk_fs_variant(two_rt_fs, 1),
+                                           &hw_vs, &key, false));
+            CHECK(key.epilog.clear_fill_rt == 0);
+            CHECK(key.epilog.remap[1] == 1);
+            if (mode == 1 && agx_chip_agx3bc_path(chip))
+               CHECK(key.epilog.preserve_rt == BITFIELD_BIT(1));
+         }
+
+         /* An extra LOAD_OP_DONT_CARE attachment with colorWriteEnable=false
+          * (preserve_rt bit outside cf_mask on AGX3B/C) must suppress
+          * clear_fill_rt rather than leaving a dangling preserve_rt bit. */
+         if (agx_chip_agx3bc_path(chip)) {
+            const enum pipe_format fmts3[3] = {
+               PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM,
+               PIPE_FORMAT_R8G8B8A8_UNORM};
+            struct hk_cs cs = {
+               .bg_live_mask = 0x3,
+               .bg_clear_fill_rt =
+                  (uint16_t)(AGX_EPILOG_CLEAR_FILL_ZERO << (1 * 2)),
+               .user_color_written_mask = 0x0,
+            };
+            struct hk_cmd_buffer cmd = {0};
+            cmd.vk.base.device = &dev->vk;
+            cmd.current_cs.gfx = &cs;
+            cmd.vk.dynamic_graphics_state.ms.rasterization_samples = 1;
+            cmd.vk.dynamic_graphics_state.ms.sample_mask = 0x1;
+            cmd.vk.dynamic_graphics_state.cb.attachment_count = 3;
+            cmd.vk.dynamic_graphics_state.cb.color_write_enables = 0x1;
+            cmd.vk.dynamic_graphics_state.cb.attachments[0].write_mask = 0xf;
+            cmd.vk.dynamic_graphics_state.cb.attachments[1].write_mask = 0xf;
+            cmd.vk.dynamic_graphics_state.cb.attachments[2].write_mask = 0xf;
+            cmd.vk.dynamic_graphics_state.cal.color_map[0] = 0;
+            cmd.vk.dynamic_graphics_state.cal.color_map[1] = 1;
+            cmd.vk.dynamic_graphics_state.cal.color_map[2] = 2;
+            cmd.state.gfx.render.color_att_count = 3;
+            cmd.state.gfx.render.active_color_mask = 0x7;
+            cmd.state.gfx.render.color_att[0].vk_format =
+               VK_FORMAT_R8G8B8A8_UNORM;
+            cmd.state.gfx.render.color_att[1].vk_format =
+               VK_FORMAT_R8G8B8A8_UNORM;
+            cmd.state.gfx.render.color_att[2].vk_format =
+               VK_FORMAT_R8G8B8A8_UNORM;
+            cmd.state.gfx.render.tilebuffer =
+               agx_build_tilebuffer_layout(fmts3, 3, 1, false);
+            cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = two_rt_fs;
+
+            struct hk_fast_link_key_fs key;
+            CHECK(hk_fill_fast_link_key_fs(&cmd, hk_fs_variant(two_rt_fs, 1),
+                                           &hw_vs, &key, false));
+            CHECK(key.epilog.clear_fill_rt == 0);
+            CHECK(key.epilog.preserve_rt == (BITFIELD_BIT(1) | BITFIELD_BIT(2)));
+         }
+      }
+
+      /* 13d. Non-clear-fill colorWriteEnable=false on RT1 (preserve_rt) must
+       * report fs_color_written == 0x1 on non-M5 chips (fixing preserve_rt +
+       * colormask=0xf leak). */
+      {
+         struct hk_linked_shader *linked =
+            prelink_one(dev, two_rt_fs, 2, 0xf, 0x1, 1, 0x1, false);
+         CHECK(!linked->fast_key.fs.pure_noop);
+         if (!agx_chip_g17_m5(chip))
+            CHECK(linked->fs_color_written == 0x1);
+      }
+
+      hk_api_shader_destroy(&dev->vk, &two_rt_fs->vk, &dev->vk.alloc);
+   }
+
    hk_api_shader_destroy(&dev->vk, &dev->null_fs->vk, &dev->vk.alloc);
    hk_destroy_internal_shaders(dev, &dev->prolog_epilog, true);
    free_fake_bos();

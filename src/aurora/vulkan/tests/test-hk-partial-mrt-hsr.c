@@ -135,6 +135,23 @@ test_pass_type_selection(void)
 }
 
 static unsigned
+count_tile_loads(const nir_shader *s)
+{
+   unsigned count = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_local_pixel_agx)
+               count++;
+         }
+      }
+   }
+   return count;
+}
+
+static unsigned
 count_tile_stores(const nir_shader *s)
 {
    unsigned count = 0;
@@ -272,14 +289,52 @@ test_epilog_clear_fill_nir(void)
       ralloc_free(b.shader);
    }
 
-   /* Explicit preserve_rt -> not solely unwritten RTs. */
+   /* Resident 1x preserve_rt on a shader-written RT behaves like an unwritten
+    * RT: 0 tile loads, 4 stores, color_rts_written == 0x0f, eligible for
+    * partial-MRT HSR when RT4 is DONT_CARE, and stays TRANSLUCENT when RT4 is
+    * live. */
    {
       struct agx_fs_epilog_key k = base_partial;
+      k.link.loc_written = 0x1f;
+      k.link.size_32 = 0x1f;
+      k.remap[4] = 4;
       k.preserve_rt = BITFIELD_BIT(4);
       agx_fs_epilog_apply_device_policy(AGX_CHIP_G17P, &k);
       struct agx_fs_epilog_result r = {0};
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_FRAGMENT, &agx_nir_options, "epilog_preserve");
+      agx_nir_fs_epilog_ex(&b, &k, &r);
+      CHECK(b.shader->info.fs.uses_fbfetch_output == true);
+      CHECK(count_tile_loads(b.shader) == 0);
+      CHECK(count_tile_stores(b.shader) == 4);
+      CHECK(r.color_rts_written == 0x0f);
+      CHECK(r.translucent_only_for_unwritten_rts == true);
+      uint8_t opq = 0;
+      CHECK(hk_partial_mrt_hsr_select_pass_type(
+               AGX_PASS_TYPE_TRANSLUCENT, r.translucent_only_for_unwritten_rts,
+               false, false, false, false, r.color_rts_written, 0x1f, &opq) ==
+            AGX_PASS_TYPE_TRANSLUCENT);
+      CHECK(hk_partial_mrt_hsr_select_pass_type(
+               AGX_PASS_TYPE_TRANSLUCENT, r.translucent_only_for_unwritten_rts,
+               false, false, false, false, r.color_rts_written, 0x0f, &opq) ==
+            AGX_PASS_TYPE_OPAQUE);
+      ralloc_free(b.shader);
+   }
+
+   /* Spilled-eMRT preserve_rt must NOT claim translucent_only_for_unwritten_rts. */
+   {
+      struct agx_fs_epilog_key k = base_partial;
+      k.max_sample_size_B = 32;
+      for (unsigned rt = 0; rt < 5; ++rt)
+         k.rt_formats[rt] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+      k.link.loc_written = 0x1f;
+      k.link.size_32 = 0x1f;
+      k.remap[4] = 4;
+      k.preserve_rt = BITFIELD_BIT(4);
+      agx_fs_epilog_apply_device_policy(AGX_CHIP_G17P, &k);
+      struct agx_fs_epilog_result r = {0};
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "epilog_preserve_spilled");
       agx_nir_fs_epilog_ex(&b, &k, &r);
       CHECK(b.shader->info.fs.uses_fbfetch_output == true);
       CHECK(r.translucent_only_for_unwritten_rts == false);
@@ -788,6 +843,384 @@ test_cutout_tests_after_kills(void)
    }
 }
 
+static void
+test_noop_blend_and_full_sub4_mask_hsr(void)
+{
+   static const enum agx_chip chips[] = {
+      AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17G, AGX_CHIP_G18G,
+   };
+   const uint32_t opaque_blend = agx_opaque_blend_mode();
+   const uint32_t replace_rgb_blend_a = agx_pack_blend_standard(
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_SRC_ALPHA,
+      PIPE_BLENDFACTOR_INV_SRC_ALPHA);
+   const uint32_t add_alpha_only = agx_pack_blend_standard(
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ONE);
+   const uint32_t dst_alpha_rgb = agx_pack_blend_standard(
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_DST_ALPHA,
+      PIPE_BLENDFACTOR_INV_DST_ALPHA, PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE,
+      PIPE_BLENDFACTOR_ONE);
+   const uint32_t adv_multiply = agx_pack_blend_advanced(
+      PIPE_ADVANCED_BLEND_MULTIPLY, PIPE_BLEND_OVERLAP_UNCORRELATED, true, true,
+      true);
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const enum agx_chip chip = chips[c];
+      const bool agx3 = agx_chip_agx3_path(chip);
+
+      /* 1. R11G11B10_FLOAT with full RGB write mask 0x7 (1x and 4x MSAA):
+       * must NOT fall back to blend/RMW or sample shading. */
+      const unsigned samples_list[2] = {1, 4};
+      for (unsigned si = 0; si < 2; ++si) {
+         struct agx_fs_epilog_key key = {
+            .link.loc_written = 0x1,
+            .link.size_32 = 0x1,
+            .nr_samples = samples_list[si],
+            .rt_formats = {PIPE_FORMAT_R11G11B10_FLOAT},
+            .remap = {0, -1, -1, -1, -1, -1, -1, -1},
+            .blend.rt = {{.colormask = 0x7, .mode = opaque_blend}},
+         };
+         agx_fs_epilog_apply_device_policy(chip, &key);
+         struct agx_fs_epilog_result res = {0};
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "r11g11b10_rgb_mask");
+         agx_nir_fs_epilog_ex(&b, &key, &res);
+         CHECK(b.shader->info.fs.uses_fbfetch_output == false);
+         CHECK(b.shader->info.fs.uses_sample_shading == false);
+         CHECK(count_tile_loads(b.shader) == 0);
+         CHECK(count_tile_stores(b.shader) == 1);
+         ralloc_free(b.shader);
+      }
+
+      /* 2. Sub-4-channel non-alpha formats with replace RGB + blended Alpha:
+       * alpha does not exist, so blend canonicalizes to opaque. */
+      static const struct {
+         enum pipe_format fmt;
+         uint8_t mask;
+      } non_alpha_cases[] = {
+         {PIPE_FORMAT_R11G11B10_FLOAT, 0x7},
+         {PIPE_FORMAT_R16G16_FLOAT, 0x3},
+         {PIPE_FORMAT_R8_UNORM, 0x1},
+         {PIPE_FORMAT_R8G8B8X8_UNORM, 0x7},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(non_alpha_cases); ++i) {
+         struct agx_fs_epilog_key key = {
+            .link.loc_written = 0x1,
+            .link.size_32 = 0x1,
+            .nr_samples = 1,
+            .rt_formats = {non_alpha_cases[i].fmt},
+            .remap = {0, -1, -1, -1, -1, -1, -1, -1},
+            .blend.rt = {{
+               .colormask = non_alpha_cases[i].mask,
+               .mode = replace_rgb_blend_a,
+            }},
+         };
+         agx_fs_epilog_apply_device_policy(chip, &key);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "non_alpha_dead_blend");
+         agx_nir_fs_epilog_ex(&b, &key, NULL);
+         CHECK(b.shader->info.fs.uses_fbfetch_output == false);
+         CHECK(count_tile_loads(b.shader) == 0);
+         CHECK(count_tile_stores(b.shader) == 1);
+         ralloc_free(b.shader);
+      }
+
+      /* 3. DST_ALPHA / INV_DST_ALPHA on non-alpha R11G11B10_FLOAT folds to
+       * ONE / ZERO (opaque). */
+      {
+         struct agx_fs_epilog_key key = {
+            .link.loc_written = 0x1,
+            .link.size_32 = 0x1,
+            .nr_samples = 1,
+            .rt_formats = {PIPE_FORMAT_R11G11B10_FLOAT},
+            .remap = {0, -1, -1, -1, -1, -1, -1, -1},
+            .blend.rt = {{.colormask = 0xf, .mode = dst_alpha_rgb}},
+         };
+         agx_fs_epilog_apply_device_policy(chip, &key);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "dst_alpha_no_alpha");
+         agx_nir_fs_epilog_ex(&b, &key, NULL);
+         CHECK(b.shader->info.fs.uses_fbfetch_output == false);
+         CHECK(count_tile_loads(b.shader) == 0);
+         CHECK(count_tile_stores(b.shader) == 1);
+         ralloc_free(b.shader);
+      }
+
+      /* 4. Pure-integer RTs ignore standard and advanced blending. */
+      for (unsigned adv = 0; adv < 2; ++adv) {
+         struct agx_fs_epilog_key key = {
+            .link.loc_written = 0x1,
+            .link.size_32 = 0x1,
+            .nr_samples = 1,
+            .rt_formats = {adv ? PIPE_FORMAT_R8G8B8A8_SINT
+                               : PIPE_FORMAT_R32_UINT},
+            .remap = {0, -1, -1, -1, -1, -1, -1, -1},
+            .blend.rt = {{
+               .colormask = adv ? 0xf : 0x1,
+               .advanced_blend = adv != 0,
+               .mode = adv ? adv_multiply : add_alpha_only,
+            }},
+         };
+         agx_fs_epilog_apply_device_policy(chip, &key);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "pure_int_blend");
+         agx_nir_fs_epilog_ex(&b, &key, NULL);
+         CHECK(b.shader->info.fs.uses_fbfetch_output == false);
+         CHECK(count_tile_loads(b.shader) == 0);
+         CHECK(count_tile_stores(b.shader) == 1);
+         ralloc_free(b.shader);
+      }
+
+      /* 5. RGBA8 with colormask 0x7 + replace RGB + blended Alpha: alpha is
+       * masked out so no tile load is needed (hardware masked store only). */
+      {
+         struct agx_fs_epilog_key key = {
+            .link.loc_written = 0x1,
+            .link.size_32 = 0x1,
+            .nr_samples = 1,
+            .rt_formats = {PIPE_FORMAT_R8G8B8A8_UNORM},
+            .remap = {0, -1, -1, -1, -1, -1, -1, -1},
+            .blend.rt = {{.colormask = 0x7, .mode = add_alpha_only}},
+         };
+         agx_fs_epilog_apply_device_policy(chip, &key);
+         struct agx_fs_epilog_result res = {0};
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "rgba8_rgb_mask_dead_a");
+         agx_nir_fs_epilog_ex(&b, &key, &res);
+         CHECK(b.shader->info.fs.uses_fbfetch_output == true);
+         CHECK(count_tile_loads(b.shader) == 0);
+         CHECK(count_tile_stores(b.shader) == 1);
+         if (agx3)
+            CHECK(res.translucent_only_for_unwritten_rts == false);
+         ralloc_free(b.shader);
+      }
+
+      /* 6. PIPE_LOGICOP_COPY on UNORM, and PIPE_LOGICOP_XOR on all-float MRT:
+       * both are canonical no-ops and stay OPAQUE with 0 loads. */
+      {
+         struct agx_fs_epilog_key key = {
+            .link.loc_written = 0x1,
+            .link.size_32 = 0x1,
+            .nr_samples = 1,
+            .rt_formats = {PIPE_FORMAT_R8G8B8A8_UNORM},
+            .remap = {0, -1, -1, -1, -1, -1, -1, -1},
+            .blend = {
+               .logicop_enable = true,
+               .logicop_func = PIPE_LOGICOP_COPY,
+               .rt = {{.colormask = 0xf, .mode = add_alpha_only}},
+            },
+         };
+         agx_fs_epilog_apply_device_policy(chip, &key);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "logicop_copy");
+         agx_nir_fs_epilog_ex(&b, &key, NULL);
+         CHECK(b.shader->info.fs.uses_fbfetch_output == false);
+         CHECK(count_tile_loads(b.shader) == 0);
+         CHECK(count_tile_stores(b.shader) == 1);
+         ralloc_free(b.shader);
+      }
+      {
+         struct agx_fs_epilog_key key = {
+            .link.loc_written = 0x3,
+            .link.size_32 = 0x3,
+            .nr_samples = 1,
+            .rt_formats = {PIPE_FORMAT_R16G16B16A16_FLOAT,
+                           PIPE_FORMAT_R11G11B10_FLOAT},
+            .remap = {0, 1, -1, -1, -1, -1, -1, -1},
+            .blend = {
+               .logicop_enable = true,
+               .logicop_func = PIPE_LOGICOP_XOR,
+               .rt = {
+                  {.colormask = 0xf, .mode = add_alpha_only},
+                  {.colormask = 0x7, .mode = add_alpha_only},
+               },
+            },
+         };
+         agx_fs_epilog_apply_device_policy(chip, &key);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "logicop_xor_all_float");
+         agx_nir_fs_epilog_ex(&b, &key, NULL);
+         CHECK(b.shader->info.fs.uses_fbfetch_output == false);
+         CHECK(count_tile_loads(b.shader) == 0);
+         CHECK(count_tile_stores(b.shader) == 2);
+         ralloc_free(b.shader);
+      }
+
+      /* 7. Alpha-only mask 0x8 on RGB-only R11G11B10_FLOAT beside written RT0:
+       * effective mask is 0 -> kept RT, 0 loads, 1 store, partial-MRT HSR. */
+      {
+         struct agx_fs_epilog_key key = {
+            .link.loc_written = 0x3,
+            .link.size_32 = 0x3,
+            .nr_samples = 1,
+            .rt_formats = {PIPE_FORMAT_R8G8B8A8_UNORM,
+                           PIPE_FORMAT_R11G11B10_FLOAT},
+            .remap = {0, 1, -1, -1, -1, -1, -1, -1},
+            .blend.rt = {
+               {.colormask = 0xf, .mode = opaque_blend},
+               {.colormask = 0x8, .mode = add_alpha_only},
+            },
+         };
+         agx_fs_epilog_apply_device_policy(chip, &key);
+         struct agx_fs_epilog_result res = {0};
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "alpha_mask_on_rgb_rt");
+         agx_nir_fs_epilog_ex(&b, &key, &res);
+         CHECK(b.shader->info.fs.uses_fbfetch_output == true);
+         CHECK(count_tile_loads(b.shader) == 0);
+         CHECK(count_tile_stores(b.shader) == 1);
+         if (agx3) {
+            CHECK(res.color_rts_written == 0x1);
+            CHECK(res.translucent_only_for_unwritten_rts == true);
+         }
+         ralloc_free(b.shader);
+      }
+
+      /* Negative 1: R11G11B10_FLOAT partial mask 0x3 (RG only) must load dst
+       * and stay translucent. */
+      {
+         struct agx_fs_epilog_key key = {
+            .link.loc_written = 0x1,
+            .link.size_32 = 0x1,
+            .nr_samples = 1,
+            .rt_formats = {PIPE_FORMAT_R11G11B10_FLOAT},
+            .remap = {0, -1, -1, -1, -1, -1, -1, -1},
+            .blend.rt = {{.colormask = 0x3, .mode = opaque_blend}},
+         };
+         agx_fs_epilog_apply_device_policy(chip, &key);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "neg_r11g11b10_rg");
+         agx_nir_fs_epilog_ex(&b, &key, NULL);
+         CHECK(b.shader->info.fs.uses_fbfetch_output == true);
+         CHECK(count_tile_loads(b.shader) >= 1);
+         ralloc_free(b.shader);
+      }
+
+      /* Negative 2: A8_UNORM with colormask 0x8 and blended alpha must keep
+       * the alpha blend. */
+      {
+         struct agx_fs_epilog_key key = {
+            .link.loc_written = 0x1,
+            .link.size_32 = 0x1,
+            .nr_samples = 1,
+            .rt_formats = {PIPE_FORMAT_A8_UNORM},
+            .remap = {0, -1, -1, -1, -1, -1, -1, -1},
+            .blend.rt = {{.colormask = 0x8, .mode = add_alpha_only}},
+         };
+         agx_fs_epilog_apply_device_policy(chip, &key);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "neg_a8_blend");
+         agx_nir_fs_epilog_ex(&b, &key, NULL);
+         CHECK(b.shader->info.fs.uses_fbfetch_output == true);
+         CHECK(count_tile_loads(b.shader) >= 1);
+         ralloc_free(b.shader);
+      }
+
+      /* Negative 3: RGBA8 full-mask with blended alpha must keep blend. */
+      {
+         struct agx_fs_epilog_key key = {
+            .link.loc_written = 0x1,
+            .link.size_32 = 0x1,
+            .nr_samples = 1,
+            .rt_formats = {PIPE_FORMAT_R8G8B8A8_UNORM},
+            .remap = {0, -1, -1, -1, -1, -1, -1, -1},
+            .blend.rt = {{.colormask = 0xf, .mode = add_alpha_only}},
+         };
+         agx_fs_epilog_apply_device_policy(chip, &key);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "neg_rgba8_blend_a");
+         agx_nir_fs_epilog_ex(&b, &key, NULL);
+         CHECK(b.shader->info.fs.uses_fbfetch_output == true);
+         CHECK(count_tile_loads(b.shader) >= 1);
+         ralloc_free(b.shader);
+      }
+
+      /* Negative 4: RGBA8 advanced blend with partial mask 0x7 must stay
+       * blended (advanced blend mixes RGB and A jointly). */
+      {
+         struct agx_fs_epilog_key key = {
+            .link.loc_written = 0x1,
+            .link.size_32 = 0x1,
+            .nr_samples = 1,
+            .rt_formats = {PIPE_FORMAT_R8G8B8A8_UNORM},
+            .remap = {0, -1, -1, -1, -1, -1, -1, -1},
+            .blend.rt = {{
+               .colormask = 0x7,
+               .advanced_blend = true,
+               .mode = adv_multiply,
+            }},
+         };
+         agx_fs_epilog_apply_device_policy(chip, &key);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "neg_rgba8_adv");
+         agx_nir_fs_epilog_ex(&b, &key, NULL);
+         CHECK(b.shader->info.fs.uses_fbfetch_output == true);
+         CHECK(count_tile_loads(b.shader) >= 1);
+         ralloc_free(b.shader);
+      }
+
+      /* Negative 5: Mixed UNORM + float MRT with PIPE_LOGICOP_XOR must keep
+       * logicop active on the UNORM target. */
+      {
+         struct agx_fs_epilog_key key = {
+            .link.loc_written = 0x3,
+            .link.size_32 = 0x3,
+            .nr_samples = 1,
+            .rt_formats = {PIPE_FORMAT_R8G8B8A8_UNORM,
+                           PIPE_FORMAT_R16G16B16A16_FLOAT},
+            .remap = {0, 1, -1, -1, -1, -1, -1, -1},
+            .blend = {
+               .logicop_enable = true,
+               .logicop_func = PIPE_LOGICOP_XOR,
+               .rt = {
+                  {.colormask = 0xf, .mode = opaque_blend},
+                  {.colormask = 0xf, .mode = opaque_blend},
+               },
+            },
+         };
+         agx_fs_epilog_apply_device_policy(chip, &key);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "neg_mixed_logicop_xor");
+         agx_nir_fs_epilog_ex(&b, &key, NULL);
+         CHECK(b.shader->info.fs.uses_fbfetch_output == true);
+         CHECK(count_tile_loads(b.shader) >= 1);
+         ralloc_free(b.shader);
+      }
+
+      /* Negative 6: RT0 masked out (colormask=0) with alpha-to-coverage beside
+       * written RT1 on AGX3 must keep a2c discard while excluding RT0 from
+       * color_rts_written. */
+      if (agx3) {
+         struct agx_fs_epilog_key key = {
+            .link.loc_written = 0x3,
+            .link.size_32 = 0x3,
+            .nr_samples = 1,
+            .rt_formats = {PIPE_FORMAT_R8G8B8A8_UNORM,
+                           PIPE_FORMAT_R8G8B8A8_UNORM},
+            .remap = {0, 1, -1, -1, -1, -1, -1, -1},
+            .blend = {
+               .alpha_to_coverage = true,
+               .rt = {
+                  {.colormask = 0x0, .mode = opaque_blend},
+                  {.colormask = 0xf, .mode = opaque_blend},
+               },
+            },
+         };
+         agx_fs_epilog_apply_device_policy(chip, &key);
+         struct agx_fs_epilog_result res = {0};
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "neg_a2c_rt0_mask0");
+         agx_nir_fs_epilog_ex(&b, &key, &res);
+         CHECK(b.shader->info.fs.uses_discard == true);
+         CHECK(count_tile_loads(b.shader) == 0);
+         CHECK(count_tile_stores(b.shader) == 1);
+         CHECK(res.color_rts_written == 0x2);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -796,5 +1229,6 @@ main(void)
    test_epilog_clear_fill_nir();
    test_mrt_cutout_pass_type();
    test_cutout_tests_after_kills();
+   test_noop_blend_and_full_sub4_mask_hsr();
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -7874,25 +7874,40 @@ hk_cmd_buffer_pool(struct hk_cmd_buffer *cmd)
  * address), while changes in whether an epilog reads blend constants change
  * linked_fs. */
 static inline bool
-hk_uses_blend_constant(const struct vk_color_blend_state *cb)
+hk_blend_factor_uses_constant(unsigned factor)
 {
    static_assert(VK_BLEND_FACTOR_CONSTANT_COLOR + 3 ==
                     VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA,
                  "constant factors are contiguous");
+   return factor >= VK_BLEND_FACTOR_CONSTANT_COLOR &&
+          factor <= VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+}
+
+static inline bool
+hk_uses_blend_constant(const struct vk_color_blend_state *cb)
+{
+   if (cb->logic_op_enable)
+      return false;
 
    for (unsigned i = 0; i < cb->attachment_count; ++i) {
-      const unsigned factors[] = {
-         cb->attachments[i].src_color_blend_factor,
-         cb->attachments[i].src_alpha_blend_factor,
-         cb->attachments[i].dst_color_blend_factor,
-         cb->attachments[i].dst_alpha_blend_factor,
-      };
+      const struct vk_color_blend_attachment_state *att = &cb->attachments[i];
+      if (!att->blend_enable || !(cb->color_write_enables & BITFIELD_BIT(i)) ||
+          att->write_mask == 0 || att->color_blend_op >= VK_BLEND_OP_ZERO_EXT)
+         continue;
 
-      for (unsigned j = 0; j < ARRAY_SIZE(factors); ++j) {
-         if (factors[j] >= VK_BLEND_FACTOR_CONSTANT_COLOR &&
-             factors[j] <= VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA)
-            return true;
-      }
+      if ((att->write_mask & 0x7) &&
+          att->color_blend_op != VK_BLEND_OP_MIN &&
+          att->color_blend_op != VK_BLEND_OP_MAX &&
+          (hk_blend_factor_uses_constant(att->src_color_blend_factor) ||
+           hk_blend_factor_uses_constant(att->dst_color_blend_factor)))
+         return true;
+
+      if ((att->write_mask & 0x8) &&
+          att->alpha_blend_op != VK_BLEND_OP_MIN &&
+          att->alpha_blend_op != VK_BLEND_OP_MAX &&
+          (hk_blend_factor_uses_constant(att->src_alpha_blend_factor) ||
+           hk_blend_factor_uses_constant(att->dst_alpha_blend_factor)))
+         return true;
    }
 
    return false;

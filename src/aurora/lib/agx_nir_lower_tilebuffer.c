@@ -26,6 +26,7 @@ struct ctx {
    unsigned bindless_base;
    bool any_memory_stores;
    uint8_t outputs_written;
+   uint8_t preserved_rts;
    nir_def *write_samples;
    bool preserve_zero_mask;
    /* Targets that the shader keeps are left alone (keeps_without_access()). */
@@ -444,17 +445,24 @@ keeps_multisampled(const struct ctx *ctx)
           !agx_tilebuffer_spills(ctx->tib);
 }
 
-/* Whether a multisampled shader can keep a target by not touching it at all:
- * another target is stored in every covered pixel. The shader then takes the
- * form that it has without an output for the kept target: it waits for the
- * pixel classes of the stored targets only, and stores each once for all
- * samples instead of once for each.
+/* Whether a shader can keep a target by not touching it at all: another target
+ * is stored in every covered pixel, and the layout has no targets in memory.
+ * The shader then takes the form that it has without an output for the kept
+ * target: it waits for the pixel classes of the stored targets only, and at
+ * 2x/4x stores each once for all samples instead of once for each.
  *
- * Not with a target that is read. Its samples need the loop anyway. */
+ * At 2x/4x, not with a target that is read (its samples need the loop anyway).
+ * At 1x there is no sample loop, so leaving kept targets untouched beside
+ * blended targets matches Apple's native G17P form in both split epilogs and
+ * multi-block monolithic inline-blend shaders. */
 static bool
 keeps_without_access(const struct ctx *ctx, const struct colour_access *access)
 {
-   return keeps_multisampled(ctx) && access->always_writes && !access->reads;
+   if (!ctx->preserve_zero_mask || agx_tilebuffer_spills(ctx->tib) ||
+       !access->always_writes)
+      return false;
+
+   return ctx->tib->nr_samples == 1 || !access->reads;
 }
 
 /* How a load/store pair moves a target that it puts back. */
@@ -594,8 +602,6 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       if (logical_format == PIPE_FORMAT_NONE)
          return NIR_LOWER_INSTR_PROGRESS_REPLACE;
 
-      ctx->outputs_written |= BITFIELD_BIT(rt);
-
       /* Only write colours masked by the blend state */
       if (ctx->colormasks)
          write_mask &= ctx->colormasks[rt];
@@ -609,7 +615,8 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
           * a full store of the value it has just loaded. */
          assert(write_mask == 0 || agx_tilebuffer_supports_mask(tib, rt));
          *(ctx->translucent) = true;
-         ctx->translucent_other = true;
+         if (write_mask != 0)
+            ctx->translucent_other = true;
       }
 
       if (ctx->write_samples) {
@@ -630,10 +637,17 @@ pass(nir_builder *b, nir_intrinsic_instr *intr, void *data)
        * targets or not needed. */
       if (!write_mask) {
          if (ctx->preserve_zero_mask && !tib->spilled[rt] &&
-             !ctx->keep_without_access && !ctx->keep_one_target)
+             !ctx->keep_without_access && !ctx->keep_one_target) {
             preserve_target(b, ctx, rt, NULL, ctx->write_samples);
+            ctx->preserved_rts |= BITFIELD_BIT(rt);
+            if (ctx->translucent)
+               *(ctx->translucent) = true;
+            ctx->translucent_other = true;
+         }
          return true;
       }
+
+      ctx->outputs_written |= BITFIELD_BIT(rt);
 
       nir_def *value = intr->src[0].ssa;
 
@@ -804,6 +818,7 @@ agx_nir_lower_tilebuffer_with_conversions_info(
    for (unsigned i = 0; i < ARRAY_SIZE(tib->logical_format); ++i) {
       bool exists = tib->logical_format[i] != PIPE_FORMAT_NONE;
       bool written = ctx.outputs_written & BITFIELD_BIT(i);
+      bool preserved = ctx.preserved_rts & BITFIELD_BIT(i);
 
       if (exists && !written) {
          has_unwritten_rt = true;
@@ -833,9 +848,10 @@ agx_nir_lower_tilebuffer_with_conversions_info(
       const bool emrt_multisample =
          tib->nr_samples > 1 && agx_tilebuffer_spills(tib);
 
-      if (preserve_zero_mask && exists && !written && !tib->spilled[i] &&
-          !ctx.keep_one_target &&
-          (ctx.outputs_written == 0 || emrt_multisample)) {
+      if (preserve_zero_mask && exists && !written && !preserved &&
+          !tib->spilled[i] && !ctx.keep_one_target &&
+          (((ctx.outputs_written | ctx.preserved_rts) == 0) ||
+           emrt_multisample)) {
          nir_function_impl *impl = nir_shader_get_entrypoint(shader);
          nir_builder b = nir_builder_at(nir_after_impl(impl));
          preserve_target(&b, &ctx, i, NULL, write_samples);

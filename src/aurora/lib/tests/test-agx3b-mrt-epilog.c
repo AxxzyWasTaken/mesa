@@ -1542,7 +1542,9 @@ kept_draw_key(const struct kept_draw *d)
       key.rt_formats[rt] = d->formats[rt];
       key.preserve_rt |= d->use[rt] == WRITE_OFF ? BITFIELD_BIT(rt) : 0;
       key.blend.rt[rt].mode = blend_mode(
-         d->use[rt] == BLENDED || (d->blend_kept && d->use[rt] == MASK_NONE));
+         d->use[rt] == BLENDED ||
+         (d->blend_kept &&
+          (d->use[rt] == MASK_NONE || d->use[rt] == WRITE_OFF)));
       key.blend.rt[rt].colormask = d->use[rt] == MASK_NONE ? 0 : 0xf;
       if (!(d->no_output & BITFIELD_BIT(rt))) {
          key.link.loc_written |= BITFIELD_BIT(rt);
@@ -2202,12 +2204,21 @@ static const char *
 bare_fault(const struct kept_draw *d, const struct kept_epilog *epilog,
            const struct kept_epilog *bare)
 {
+   uint8_t kept = 0;
+   for (unsigned rt = 0; rt < ARRAY_SIZE(d->formats); ++rt) {
+      if (d->formats[rt] != PIPE_FORMAT_NONE && draw_keeps(d, rt))
+         kept |= BITFIELD_BIT(rt);
+   }
    if (!epilog->translucent ||
-       epilog->result.translucent_only_for_unwritten_rts)
+       (epilog->result.color_rts_written & kept) ||
+       epilog->result.color_rts_written != bare->result.color_rts_written)
       return "it may hide the colours behind it";
    /* Alpha to coverage needs the shader's first colour. */
    if (d->a2c && draw_keeps(d, 0))
       return NULL;
+   if (epilog->result.translucent_only_for_unwritten_rts !=
+       bare->result.translucent_only_for_unwritten_rts)
+      return "its partial-MRT HSR eligibility differs from without the kept outputs";
    const struct agx_shader_info *a = &epilog->part.info, *b = &bare->part.info;
    return a->binary_size == b->binary_size && a->main_size == b->main_size &&
                 !memcmp(epilog->part.binary, bare->part.binary, a->binary_size)
@@ -2665,12 +2676,196 @@ test_sample_shaded_classes(void)
    return !wrong;
 }
 
+/* Verify 1x kept-target elision (beside both stored and blended targets,
+ * including multi-block monolithic inline-blend shaders where the single-block
+ * backend pass cannot run) and 4x MSAA kept targets with stale blend enabled. */
+static bool
+test_1x_kept_and_noop_blend(void)
+{
+   static const enum agx_chip chips[] = {AGX_CHIP_G15S, AGX_CHIP_G16G,
+                                         AGX_CHIP_G17P, AGX_CHIP_G17S};
+   static const struct {
+      const char *name;
+      unsigned samples;
+      enum colour_use rt0;
+      enum colour_use rt1;
+      bool blend_kept;
+      unsigned expected_loads;
+      unsigned expected_stores;
+      bool expected_partial_hsr;
+   } cases[] = {
+      {"1x_stored_mask0_blended", 1, STORED, MASK_NONE, true, 0, 1, true},
+      {"1x_stored_writeoff_blended", 1, STORED, WRITE_OFF, true, 0, 1, true},
+      {"1x_blended_mask0_blended", 1, BLENDED, MASK_NONE, true, 1, 1, false},
+      {"1x_blended_writeoff_blended", 1, BLENDED, WRITE_OFF, true, 1, 1, false},
+      {"4x_stored_mask0_blended", 4, STORED, MASK_NONE, true, 0, 1, true},
+      {"4x_stored_writeoff_blended", 4, STORED, WRITE_OFF, true, 0, 1, true},
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         struct kept_draw d = {
+            .chip = chips[c],
+            .samples = cases[i].samples,
+            .formats = {PIPE_FORMAT_R8G8B8A8_UNORM,
+                        PIPE_FORMAT_R16G16B16A16_FLOAT},
+            .use = {cases[i].rt0, cases[i].rt1},
+            .blend_kept = cases[i].blend_kept,
+         };
+         const struct agx_fs_epilog_key key = kept_draw_key(&d);
+         const struct agx_tilebuffer_layout tib =
+            agx_fs_epilog_tilebuffer_layout(&key);
+         struct agx_fs_epilog_result result = {0};
+         nir_shader *s = build_kept_epilog(&d, &key, &result);
+         const unsigned loads =
+            count_intrinsics(s, nir_intrinsic_load_local_pixel_agx);
+         const unsigned stores =
+            count_intrinsics(s, nir_intrinsic_store_local_pixel_agx);
+
+         BITSET_DECLARE(partitions, AGX_G17P_MAX_BYTES_PER_SAMPLE);
+         struct agx_shader_part part = {0};
+         char ops[1024] = "";
+         const bool compiled =
+            compile_kept_epilog(&d, &key, &tib, s, partitions, &part);
+         const char *cf =
+            compiled ? class_fault(&d, partitions, &part, ops, sizeof(ops))
+                     : agx_last_compile_refusal();
+         const bool ok =
+            compiled && !cf && s->info.fs.uses_fbfetch_output &&
+            loads == cases[i].expected_loads &&
+            stores == cases[i].expected_stores &&
+            result.color_rts_written == 0x1 &&
+            result.translucent_only_for_unwritten_rts ==
+               cases[i].expected_partial_hsr;
+         if (!ok) {
+            fprintf(stderr,
+                    "1x/4x kept case failed (%s %s): loads=%u/%u stores=%u/%u "
+                    "written=0x%x partial_hsr=%u/%u compiled=%u fault=%s ops=%s\n",
+                    agx_chip_name(chips[c]), cases[i].name, loads,
+                    cases[i].expected_loads, stores, cases[i].expected_stores,
+                    result.color_rts_written,
+                    result.translucent_only_for_unwritten_rts,
+                    cases[i].expected_partial_hsr, compiled,
+                    cf ? cf : "(none)", ops);
+         }
+         ralloc_free(s);
+         free(part.binary);
+         if (!ok)
+            return false;
+      }
+   }
+
+   /* Multi-block 1x monolithic inline-blend shader: backend
+    * agx3_drop_unchanged_tile_stores() only runs on single-block shaders, so
+    * NIR-level keeps_without_access() must drop the kept RT1 load/store. */
+   static const enum agx_chip mono_chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17S};
+   for (unsigned c = 0; c < ARRAY_SIZE(mono_chips); ++c) {
+      enum pipe_format fmts[2] = {PIPE_FORMAT_R8G8B8A8_UNORM,
+                                  PIPE_FORMAT_R16G16B16A16_FLOAT};
+      struct agx_tilebuffer_layout tib =
+         agx_build_tilebuffer_layout(fmts, 2, 1, false);
+      uint8_t colormasks[8] = {0xf, 0x0};
+      bool translucent = false;
+      struct agx_tilebuffer_lower_info info = {0};
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "mono_1x_kept");
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *col = nir_load_preamble(&b, 4, 32, .base = 4);
+      nir_def *cond = nir_flt(&b, nir_channel(&b, col, 0), nir_imm_float(&b, 0.5f));
+      nir_push_if(&b, cond);
+      nir_def *mem = nir_load_global(&b, 4, 32, addr, .align_mul = 16);
+      nir_pop_if(&b, NULL);
+      nir_def *out_col = nir_if_phi(&b, mem, col);
+
+      for (unsigned rt = 0; rt < 2; ++rt) {
+         nir_store_output(&b, out_col, nir_imm_int(&b, 0),
+                          .base = rt, .range = 1, .write_mask = 0xf,
+                          .src_type = nir_type_float32,
+                          .io_semantics.location = FRAG_RESULT_DATA0 + rt,
+                          .io_semantics.num_slots = 1);
+         b.shader->info.outputs_written |=
+            BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt);
+      }
+      b.shader->info.io_lowered = true;
+
+      agx_nir_lower_tilebuffer_with_conversions_info(
+         b.shader, &tib, colormasks, NULL, NULL, &translucent, true, false,
+         false, false, true, true, false, &info);
+      agx_preprocess_nir(b.shader);
+      agx_nir_lower_g17p_tile_samples(b.shader, 1);
+
+      const unsigned nir_loads =
+         count_intrinsics(b.shader, nir_intrinsic_load_local_pixel_agx);
+      const unsigned nir_stores =
+         count_intrinsics(b.shader, nir_intrinsic_store_local_pixel_agx);
+      const bool multi_block =
+         exec_list_length(&nir_shader_get_entrypoint(b.shader)->body) > 1;
+
+      struct agx_shader_key backend = {
+         .dev.encoding = agx_chip_isa_encoding(mono_chips[c]),
+         .dev.chip = mono_chips[c],
+         .reserved_preamble = 12,
+         .no_preamble = true,
+         .fs.nr_samples = 1,
+      };
+      BITSET_SET(backend.g17p_tile_partitions, tib._offset_B[0]);
+      BITSET_SET(backend.g17p_tile_partitions, tib._offset_B[1]);
+
+      struct agx_shader_part part = {0};
+      const bool compiled =
+         agx_compile_shader_nir(b.shader, &backend, &part) && part.binary;
+      ralloc_free(b.shader);
+
+      unsigned bin_loads = 0, bin_stores = 0;
+      if (compiled) {
+         const bool agx3b = backend.dev.encoding == AGX_ISA_ENCODING_AGX3B;
+         const uint8_t *code =
+            (const uint8_t *)part.binary + part.info.main_offset;
+         for (unsigned at = 0; at < part.info.main_size;) {
+            const char *name = NULL;
+            const unsigned left = part.info.main_size - at;
+            const signed length = agx3b
+                                     ? agx3b_instr_length(code + at, left, &name)
+                                     : agx3c_instr_length(code + at, left, &name);
+            if (length <= 0) {
+               bin_loads = ~0u;
+               break;
+            }
+            if (name && !strncmp(name, "lldcol", 6))
+               bin_loads++;
+            else if (name && !strncmp(name, "lstcol", 6))
+               bin_stores++;
+            at += (unsigned)length;
+         }
+      }
+      free(part.binary);
+
+      if (!compiled || !multi_block || !translucent ||
+          info.outputs_written != 0x1 || !info.has_unwritten_rt ||
+          info.translucent_other || nir_loads != 0 || nir_stores != 1 ||
+          bin_loads != 0 || bin_stores != 1) {
+         fprintf(stderr,
+                 "1x multi-block kept test failed (%s): compiled=%u multi=%u "
+                 "translucent=%u written=0x%x unw=%u other=%u nir=%u/%u "
+                 "bin=%u/%u\n",
+                 agx_chip_name(mono_chips[c]), compiled, multi_block,
+                 translucent, info.outputs_written, info.has_unwritten_rt,
+                 info.translucent_other, nir_loads, nir_stores, bin_loads,
+                 bin_stores);
+         return false;
+      }
+   }
+
+   return true;
+}
+
 int
 main(void)
 {
    if (!test_agx3_16bit_tilebuffer_lowering() || !test_kept_beside_memory() ||
        !test_kept_samples() || !test_all_kept() ||
-       !test_sample_shaded_classes())
+       !test_sample_shaded_classes() || !test_1x_kept_and_noop_blend())
       return 1;
 
    if (!test_r11g11b10_mrt_layout())

@@ -5971,7 +5971,23 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                       "conservative");
    HK_COVER_REJECT_IF(dyn->ms.alpha_to_coverage_enable, "alpha_to_coverage");
    HK_COVER_REJECT_IF(hk_discard_rect_count(dyn), "discard_rects");
-   HK_COVER_REJECT_IF(dyn->cb.logic_op_enable, "logic_op");
+   if (dyn->cb.logic_op_enable && dyn->cb.logic_op != VK_LOGIC_OP_COPY) {
+      bool any_logicop_target = false;
+      for (uint32_t i = 0; i < render->color_att_count; ++i) {
+         const struct hk_attachment *att = &render->color_att[i];
+         if (!att->iview)
+            continue;
+         const VkFormat vk_fmt =
+            att->iview->vk.format != VK_FORMAT_UNDEFINED ? att->iview->vk.format
+                                                         : att->vk_format;
+         if (vk_fmt == VK_FORMAT_UNDEFINED ||
+             agx_format_supports_logicop(hk_format_to_pipe_format(vk_fmt))) {
+            any_logicop_target = true;
+            break;
+         }
+      }
+      HK_COVER_REJECT_IF(any_logicop_target, "logic_op");
+   }
    HK_COVER_REJECT_IF((dyn->ms.sample_mask & BITFIELD_MASK(samples)) !=
                       BITFIELD_MASK(samples), "msaa");
    HK_COVER_REJECT_IF(render->depth_att.iview &&
@@ -6029,21 +6045,57 @@ hk_g17p_note_first_draw(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                             : (int)i;
          if (api < 0 ||
              !(gfx->fast_link_fs.app_color_written & BITFIELD_BIT(i)) ||
-             !(dyn->cb.color_write_enables & BITFIELD_BIT(api)) ||
-             dyn->cb.attachments[api].blend_enable) {
+             !(dyn->cb.color_write_enables & BITFIELD_BIT(api))) {
             if (unlikely(dev->cover_notes) && att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
                cs->anatomy_cover_miss =
                   (api < 0 ||
                    !(gfx->fast_link_fs.app_color_written & BITFIELD_BIT(i)))
                      ? "draw_state(output)"
-                     : !(dyn->cb.color_write_enables & BITFIELD_BIT(api))
-                          ? "draw_state(write_enable)" : "draw_state(blend)";
+                     : "draw_state(write_enable)";
             continue;
          }
-         const unsigned channels = util_format_get_nr_components(
-            vk_format_to_pipe_format(att->iview->vk.format));
-         if ((dyn->cb.attachments[api].write_mask & BITFIELD_MASK(channels)) ==
-             BITFIELD_MASK(channels))
+         const VkFormat vk_fmt =
+            att->iview->vk.format != VK_FORMAT_UNDEFINED ? att->iview->vk.format
+                                                         : att->vk_format;
+         const enum pipe_format att_fmt = hk_format_to_pipe_format(vk_fmt);
+         const unsigned exist_mask =
+            att_fmt != PIPE_FORMAT_NONE
+               ? util_format_colormask(util_format_description(att_fmt))
+               : (unsigned)BITFIELD_MASK(4);
+         const struct vk_color_blend_attachment_state *cb =
+            &dyn->cb.attachments[api];
+         struct agx_blend_rt_key rt_blend = {
+            .colormask = cb->write_mask,
+            .mode = agx_opaque_blend_mode(),
+         };
+         if (!dyn->cb.logic_op_enable && cb->blend_enable) {
+            if (cb->color_blend_op >= VK_BLEND_OP_ZERO_EXT) {
+               rt_blend.advanced_blend = 1;
+               rt_blend.mode = agx_pack_blend_advanced(
+                  vk_advanced_blend_op_to_pipe(cb->color_blend_op),
+                  vk_blend_overlap_to_pipe(cb->blend_overlap),
+                  cb->src_premultiplied, cb->dst_premultiplied,
+                  cb->clamp_results);
+            } else {
+               rt_blend.mode = agx_pack_blend_standard(
+                  vk_blend_op_to_pipe(cb->color_blend_op),
+                  vk_blend_factor_to_pipe(cb->src_color_blend_factor),
+                  vk_blend_factor_to_pipe(cb->dst_color_blend_factor),
+                  vk_blend_op_to_pipe(cb->alpha_blend_op),
+                  vk_blend_factor_to_pipe(cb->src_alpha_blend_factor),
+                  vk_blend_factor_to_pipe(cb->dst_alpha_blend_factor));
+            }
+         }
+         if (att_fmt != PIPE_FORMAT_NONE)
+            rt_blend = agx_canonicalize_blend_rt(att_fmt, rt_blend,
+                                                 dyn->cb.logic_op_enable);
+         if (rt_blend.advanced_blend ||
+             rt_blend.mode != agx_opaque_blend_mode()) {
+            if (unlikely(dev->cover_notes) && att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
+               cs->anatomy_cover_miss = "draw_state(blend)";
+            continue;
+         }
+         if ((cb->write_mask & exist_mask) == exist_mask)
             covered |= BITFIELD_BIT(i);
          else if (unlikely(dev->cover_notes) && att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD)
             cs->anatomy_cover_miss = "draw_state(write_mask)";
@@ -25479,10 +25531,12 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
    key->epilog.max_samples_per_tile = in->tib->max_samples_per_tile;
    bool has_masked_rt = false;
    bool any_color_written = false;
+   bool any_logicop_target = false;
    for (uint32_t i = 0; i < in->color_att_count; i++) {
       const VkFormat format = *(const VkFormat *)(
          (const uint8_t *)in->color_formats + i * in->color_formats_stride);
-      key->epilog.rt_formats[i] = hk_format_to_pipe_format(format);
+      const enum pipe_format api_fmt = hk_format_to_pipe_format(format);
+      key->epilog.rt_formats[i] = api_fmt;
       if (agx_chip_agx3_path(dev->dev.chip)) {
          const enum pipe_format logical = key->epilog.rt_formats[i];
          key->epilog.rt_formats[i] = hk_padded_image_format(logical);
@@ -25496,6 +25550,14 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
          }
       }
 
+      const enum pipe_format logicop_fmt =
+         key->epilog.blend_formats[i] != PIPE_FORMAT_NONE
+            ? key->epilog.blend_formats[i]
+            : key->epilog.rt_formats[i];
+      if (key->epilog.rt_formats[i] != PIPE_FORMAT_NONE &&
+          agx_format_supports_logicop(logicop_fmt))
+         any_logicop_target = true;
+
       if (format != VK_FORMAT_UNDEFINED &&
           !(in->active_color_mask & BITFIELD_BIT(i))) {
          /* Resident tile slot inactive in this subset pass: keep tile format
@@ -25505,9 +25567,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
          key->epilog.blend.rt[i] = (struct agx_blend_rt_key){
             .colormask = (i == 0 && epilog_a2c_needs_rt0) ? 0
                                                           : BITFIELD_MASK(4),
-            .mode = agx_pack_blend_standard(
-               PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
-               PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO),
+            .mode = agx_opaque_blend_mode(),
          };
          continue;
       }
@@ -25516,9 +25576,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       if (api < 0 || (unsigned)api >= ARRAY_SIZE(dyn->cb.attachments)) {
          key->epilog.blend.rt[i] = (struct agx_blend_rt_key){
             .colormask = BITFIELD_MASK(4),
-            .mode = agx_pack_blend_standard(
-               PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
-               PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO),
+            .mode = agx_opaque_blend_mode(),
          };
          continue;
       }
@@ -25526,7 +25584,16 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       const struct vk_color_blend_attachment_state *cb =
          &dyn->cb.attachments[api];
       bool write_enable = dyn->cb.color_write_enables & BITFIELD_BIT(api);
-      unsigned write_mask = write_enable ? cb->write_mask : 0;
+      unsigned raw_mask = write_enable ? cb->write_mask : 0;
+      unsigned exist_mask =
+         api_fmt != PIPE_FORMAT_NONE
+            ? util_format_colormask(util_format_description(api_fmt))
+            : (unsigned)BITFIELD_MASK(4);
+      unsigned eff_mask = raw_mask & exist_mask;
+      unsigned write_mask =
+         eff_mask == 0 ? 0
+                       : (eff_mask == exist_mask ? (unsigned)BITFIELD_MASK(4)
+                                                 : eff_mask);
       if (format != VK_FORMAT_UNDEFINED && write_mask != BITFIELD_MASK(4))
          has_masked_rt = true;
       if (format != VK_FORMAT_UNDEFINED && write_mask != 0) {
@@ -25542,39 +25609,41 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
          key->epilog.preserve_rt |= BITFIELD_BIT(i);
          key->epilog.blend.rt[i] = (struct agx_blend_rt_key){
             .colormask = BITFIELD_MASK(4),
-            .mode = agx_pack_blend_standard(
-               PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
-               PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO),
-         };
-      } else if (!cb->blend_enable) {
-         key->epilog.blend.rt[i] = (struct agx_blend_rt_key){
-            .colormask = write_mask,
-            .mode = agx_pack_blend_standard(
-               PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
-               PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO),
-         };
-      } else if (cb->color_blend_op >= VK_BLEND_OP_ZERO_EXT) {
-         key->epilog.blend.rt[i] = (struct agx_blend_rt_key){
-            .colormask = write_mask,
-            .advanced_blend = 1,
-            .mode = agx_pack_blend_advanced(
-               vk_advanced_blend_op_to_pipe(cb->color_blend_op),
-               vk_blend_overlap_to_pipe(cb->blend_overlap),
-               cb->src_premultiplied, cb->dst_premultiplied,
-               cb->clamp_results),
+            .mode = agx_opaque_blend_mode(),
          };
       } else {
-         key->epilog.blend.rt[i] = (struct agx_blend_rt_key){
+         struct agx_blend_rt_key rt_blend = {
             .colormask = write_mask,
-            .mode = agx_pack_blend_standard(
-               vk_blend_op_to_pipe(cb->color_blend_op),
-               vk_blend_factor_to_pipe(cb->src_color_blend_factor),
-               vk_blend_factor_to_pipe(cb->dst_color_blend_factor),
-               vk_blend_op_to_pipe(cb->alpha_blend_op),
-               vk_blend_factor_to_pipe(cb->src_alpha_blend_factor),
-               vk_blend_factor_to_pipe(cb->dst_alpha_blend_factor)),
+            .mode = agx_opaque_blend_mode(),
          };
+         if (!dyn->cb.logic_op_enable && cb->blend_enable) {
+            if (cb->color_blend_op >= VK_BLEND_OP_ZERO_EXT) {
+               rt_blend.advanced_blend = 1;
+               rt_blend.mode = agx_pack_blend_advanced(
+                  vk_advanced_blend_op_to_pipe(cb->color_blend_op),
+                  vk_blend_overlap_to_pipe(cb->blend_overlap),
+                  cb->src_premultiplied, cb->dst_premultiplied,
+                  cb->clamp_results);
+            } else {
+               rt_blend.mode = agx_pack_blend_standard(
+                  vk_blend_op_to_pipe(cb->color_blend_op),
+                  vk_blend_factor_to_pipe(cb->src_color_blend_factor),
+                  vk_blend_factor_to_pipe(cb->dst_color_blend_factor),
+                  vk_blend_op_to_pipe(cb->alpha_blend_op),
+                  vk_blend_factor_to_pipe(cb->src_alpha_blend_factor),
+                  vk_blend_factor_to_pipe(cb->dst_alpha_blend_factor));
+            }
+         }
+         key->epilog.blend.rt[i] = agx_canonicalize_blend_rt(
+            api_fmt, rt_blend, dyn->cb.logic_op_enable);
       }
+   }
+
+   if (key->epilog.blend.logicop_enable &&
+       (key->epilog.blend.logicop_func == PIPE_LOGICOP_COPY ||
+        !any_logicop_target)) {
+      key->epilog.blend.logicop_enable = false;
+      key->epilog.blend.logicop_func = 0;
    }
 
    /* Single-sample G18 word-MRT and raw32-MRT layouts whose formats all belong
@@ -25676,16 +25745,14 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
        (key->epilog.g17p_tile_formats || key->epilog.native_epilog) && fs &&
        !fs->b.info.reads_tib && !key->local_read.enabled &&
        !key->epilog.native_spills && !key->epilog.blend.logicop_enable &&
-       !key->epilog.preserve_rt && !key->epilog.blend.alpha_to_coverage &&
+       !key->epilog.blend.alpha_to_coverage &&
        !key->epilog.blend.alpha_to_one &&
        !key->epilog.link.sample_mask_after_force_early &&
        !key->epilog.defer_api_sample_mask && !viewport_cuts &&
        !key->epilog.link.broadcast_rt0 &&
        in->cmd->current_cs.gfx->bg_clear_fill_rt != 0) {
       const struct hk_cs *cs = in->cmd->current_cs.gfx;
-      const unsigned opaque_blend = agx_pack_blend_standard(
-         PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
-         PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+      const unsigned opaque_blend = agx_opaque_blend_mode();
 
       uint8_t bound_mask = 0;
       uint8_t app_written_mask = 0;
@@ -25697,12 +25764,18 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
          const int loc = key->epilog.remap[rt];
          if (loc < 0 || !(key->epilog.link.loc_written & BITFIELD_BIT(loc)))
             continue;
-         const unsigned comps =
-            util_format_get_nr_components(key->epilog.rt_formats[rt]);
+         if (key->epilog.preserve_rt & BITFIELD_BIT(rt))
+            continue;
+         const enum pipe_format api_fmt =
+            agx_fs_epilog_api_format(&key->epilog, rt);
+         const unsigned exist_mask =
+            util_format_colormask(util_format_description(api_fmt));
+         const unsigned eff_mask = key->epilog.blend.rt[rt].colormask & exist_mask;
+         if (eff_mask == 0)
+            continue;
          if (key->epilog.blend.rt[rt].advanced_blend ||
              key->epilog.blend.rt[rt].mode != opaque_blend ||
-             (key->epilog.blend.rt[rt].colormask & BITFIELD_MASK(comps)) !=
-                BITFIELD_MASK(comps)) {
+             eff_mask != exist_mask) {
             written_opaque = false;
             break;
          }
@@ -25728,9 +25801,13 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
             candidate_cf |= (uint16_t)(cf << (rt * 2));
          }
 
-         if (all_live_covered && candidate_cf != 0) {
+         const uint8_t cf_mask = agx_fs_epilog_clear_fill_mask(candidate_cf);
+         if (all_live_covered && candidate_cf != 0 &&
+             !(key->epilog.preserve_rt & ~cf_mask)) {
             key->epilog.clear_fill_rt = candidate_cf;
-            u_foreach_bit(rt, agx_fs_epilog_clear_fill_mask(candidate_cf)) {
+            key->epilog.preserve_rt &= ~cf_mask;
+            u_foreach_bit(rt, cf_mask) {
+               key->epilog.remap[rt] = -1;
                key->epilog.blend.rt[rt] = (struct agx_blend_rt_key){
                   .colormask = BITFIELD_MASK(4),
                   .mode = opaque_blend,
@@ -25799,17 +25876,23 @@ hk_fs_color_written(const struct hk_fast_link_key_fs *key,
                     bool preserved_written)
 {
    const struct agx_fs_epilog_link_info *link = &key->epilog.link;
+   const uint8_t cf_mask =
+      agx_fs_epilog_clear_fill_mask(key->epilog.clear_fill_rt);
    uint8_t mask = 0;
    for (unsigned rt = 0; rt < ARRAY_SIZE(key->epilog.remap); ++rt) {
+      const uint8_t bit = BITFIELD_BIT(rt);
+      if (cf_mask & bit)
+         continue;
       const int loc = key->epilog.remap[rt];
       if (loc < 0)
          continue;
       const unsigned src = link->broadcast_rt0 ? 0 : loc;
-      if ((link->loc_written & BITFIELD_BIT(src)) &&
-          (key->epilog.blend.rt[rt].colormask ||
-           (preserved_written &&
-            (key->epilog.preserve_rt & BITFIELD_BIT(rt)))))
-         mask |= BITFIELD_BIT(rt);
+      if (!(link->loc_written & BITFIELD_BIT(src)))
+         continue;
+      const bool preserved = (key->epilog.preserve_rt & bit) != 0;
+      if ((!preserved && key->epilog.blend.rt[rt].colormask) ||
+          (preserved && preserved_written))
+         mask |= bit;
    }
    return mask;
 }

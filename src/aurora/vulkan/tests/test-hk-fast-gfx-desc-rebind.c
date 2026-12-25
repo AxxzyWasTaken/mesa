@@ -559,6 +559,51 @@ test_vertex_uniform_prefixes(void)
 }
 
 static void
+test_fs_live_set_trim_without_root_usage_valid(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+   struct hk_shader *fs = &f.fs_api->variants[0];
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   const uint64_t root = f.root_va.addr;
+   size_t count = 0;
+
+   /* HAL200 native-preamble FS has agx3_uniform_halfs_valid without
+    * agx3_root_uniform_usage_valid. Live set trimming must still drop dead set
+    * slots so range emission matches hk_g17p_launch_record()'s set_mask. */
+   CHECK(!fs->b.info.agx3_root_uniform_usage_valid);
+   CHECK(fs->b.info.agx3_uniform_halfs_valid);
+   CHECK(!fs->info.agx3_uses_root);
+   CHECK(fs->info.set_count == 2);
+
+   fs->b.info.agx3_uniform_halfs[0] = 0;
+   CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, fs, &f.linked_fs, root,
+                                         ranges, &count, sources));
+   CHECK(count == 0);
+
+   /* Reading only set 0 trims set 1 from the root range. */
+   fs->b.info.agx3_uniform_halfs[0] =
+      BITFIELD64_RANGE(AGX_ABI_FUNI_ROOT + 4, 4);
+   CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, fs, &f.linked_fs, root,
+                                         ranges, &count, sources));
+   CHECK(count == 1 && sources[0] == HK_G17P_RANGE_SOURCE_ROOT);
+   CHECK(ranges[0].start_halfs == AGX_ABI_FUNI_ROOT);
+   CHECK(ranges[0].size_halfs == 8);
+
+   /* Unrecorded linked reads fail closed to the full declared set_count. */
+   f.linked_fs.g17p_unrecorded_reads = true;
+   CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, fs, &f.linked_fs, root,
+                                         ranges, &count, sources));
+   CHECK(count == 1 && sources[0] == HK_G17P_RANGE_SOURCE_ROOT);
+   CHECK(ranges[0].size_halfs == 12);
+   f.linked_fs.g17p_unrecorded_reads = false;
+
+   fixture_fini(&f);
+   printf("PASS test_fs_live_set_trim_without_root_usage_valid\n");
+}
+
+static void
 test_fs_only_sets_rebind_and_zero_root_upload(void)
 {
    struct test_fixture f;
@@ -2593,6 +2638,7 @@ int
 main(void)
 {
    test_vertex_uniform_prefixes();
+   test_fs_live_set_trim_without_root_usage_valid();
    test_fs_only_sets_rebind_and_zero_root_upload();
    test_preamble_vs_descbuf_and_full_obj_rebind();
    for (unsigned i = 0; i < 4; ++i)

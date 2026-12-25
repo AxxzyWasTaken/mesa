@@ -1296,15 +1296,18 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
          /* If this render target uses dual source blending, also copy the dual
           * source colour. While the copy_colour above is needed even for
           * missing attachments to handle alpha-to-coverage, this copy is only
-          * for blending so should be suppressed for missing attachments to keep
-          * the assert from blowing up on OpenGL.
+          * for blending so should be suppressed for missing attachments or
+          * dead/masked-out blend state to keep the assert from blowing up on
+          * OpenGL and avoid dead exports.
           */
-         if (!key->blend.rt[rt].advanced_blend &&
-             blend_uses_2src(key->blend.rt[rt]) &&
-             key->rt_formats[rt] != PIPE_FORMAT_NONE) {
-
-            assert(location == 0);
-            copy_colour(b, key, rt, 1, true);
+         if (key->rt_formats[rt] != PIPE_FORMAT_NONE) {
+            const struct agx_blend_rt_key canon = agx_canonicalize_blend_rt(
+               agx_fs_epilog_api_format(key, rt), key->blend.rt[rt],
+               key->blend.logicop_enable);
+            if (!canon.advanced_blend && blend_uses_2src(canon)) {
+               assert(location == 0);
+               copy_colour(b, key, rt, 1, true);
+            }
          }
       }
    }
@@ -1333,7 +1336,16 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
 
    static_assert(ARRAY_SIZE(opts.rt) == 8, "max RTs out of sync");
 
+   bool any_logicop_target = false;
    for (unsigned i = 0; i < 8; ++i) {
+      const enum pipe_format api_fmt = agx_fs_epilog_api_format(key, i);
+      const enum pipe_format blend_fmt =
+         key->blend_formats[i] != PIPE_FORMAT_NONE ? key->blend_formats[i]
+                                                   : key->rt_formats[i];
+      if (key->rt_formats[i] != PIPE_FORMAT_NONE &&
+          agx_format_supports_logicop(blend_fmt))
+         any_logicop_target = true;
+
       if (agx_fs_epilog_clear_fill_for_rt(key, i) !=
           AGX_EPILOG_CLEAR_FILL_NONE) {
          opts.rt[i] = (nir_lower_blend_rt){
@@ -1346,49 +1358,56 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
             .alpha.func = PIPE_BLEND_ADD,
             .colormask = (uint8_t)BITFIELD_MASK(4),
          };
-      } else if (key->blend.rt[i].advanced_blend) {
-         const struct agx_blend_advanced blend =
-            agx_unpack_blend_advanced(key->blend.rt[i].mode);
-
-         opts.rt[i] = (nir_lower_blend_rt){
-            .format = key->blend_formats[i] != PIPE_FORMAT_NONE
-                         ? key->blend_formats[i]
-                         : key->rt_formats[i],
-            .advanced_blend = true,
-            .colormask = key->blend.rt[i].colormask,
-            .blend_mode = blend.op,
-            .src_premultiplied = blend.src_premultiplied,
-            .dst_premultiplied = blend.dst_premultiplied,
-            .clamp_results = blend.clamp_results,
-            .overlap = blend.overlap,
-         };
       } else {
-         const struct agx_blend_standard blend =
-            agx_unpack_blend_standard(key->blend.rt[i].mode);
+         const struct agx_blend_rt_key canon = agx_canonicalize_blend_rt(
+            api_fmt, key->blend.rt[i], key->blend.logicop_enable);
+         if (canon.advanced_blend) {
+            const struct agx_blend_advanced blend =
+               agx_unpack_blend_advanced(canon.mode);
 
-         opts.rt[i] = (nir_lower_blend_rt){
-            .format = key->blend_formats[i] != PIPE_FORMAT_NONE
-                         ? key->blend_formats[i]
-                         : key->rt_formats[i],
+            opts.rt[i] = (nir_lower_blend_rt){
+               .format = blend_fmt,
+               .advanced_blend = true,
+               .colormask = canon.colormask,
+               .blend_mode = blend.op,
+               .src_premultiplied = blend.src_premultiplied,
+               .dst_premultiplied = blend.dst_premultiplied,
+               .clamp_results = blend.clamp_results,
+               .overlap = blend.overlap,
+            };
+         } else {
+            const struct agx_blend_standard blend =
+               agx_unpack_blend_standard(canon.mode);
 
-            .rgb.src_factor = blend.rgb_src_factor,
-            .rgb.dst_factor = blend.rgb_dst_factor,
-            .rgb.func = blend.rgb_func,
+            opts.rt[i] = (nir_lower_blend_rt){
+               .format = blend_fmt,
 
-            .alpha.src_factor = blend.alpha_src_factor,
-            .alpha.dst_factor = blend.alpha_dst_factor,
-            .alpha.func = blend.alpha_func,
+               .rgb.src_factor = blend.rgb_src_factor,
+               .rgb.dst_factor = blend.rgb_dst_factor,
+               .rgb.func = blend.rgb_func,
 
-            .dst_term_first = key->blend_dst_first,
-            .colormask = key->blend.rt[i].colormask,
-         };
+               .alpha.src_factor = blend.alpha_src_factor,
+               .alpha.dst_factor = blend.alpha_dst_factor,
+               .alpha.func = blend.alpha_func,
+
+               .dst_term_first = key->blend_dst_first,
+               .colormask = canon.colormask,
+            };
+         }
       }
 
-      /* Blending would only read an unwritten target once more, and split the
-       * depth/stencil write into one for each sample. */
-      if (no_op_as_mask || (unwritten_rt & BITFIELD_BIT(i)))
+      /* Blending would only read an unwritten or preserved target once more,
+       * and split the depth/stencil write into one for each sample. */
+      if (no_op_as_mask || (unwritten_rt & BITFIELD_BIT(i)) ||
+          (preserve_zero_mask && (preserve_rt & BITFIELD_BIT(i))))
          disable_blend(&opts.rt[i]);
    }
+
+   /* COPY is a passthrough on all formats, and logic ops do not apply to
+    * float/sRGB formats (while blending has already been disabled above). */
+   if (opts.logicop_enable &&
+       (opts.logicop_func == PIPE_LOGICOP_COPY || !any_logicop_target))
+      opts.logicop_enable = false;
 
    /* It's more efficient to use masked stores (with
     * agx_nir_lower_tilebuffer) than to emulate colour masking with
@@ -1409,20 +1428,17 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       if (key->rt_formats[i] == PIPE_FORMAT_NONE)
          continue;
 
-      const enum pipe_format api_fmt =
-         key->blend_formats[i] != PIPE_FORMAT_NONE
-            ? key->blend_formats[i]
-            : key->scaled_formats[i] != PIPE_FORMAT_NONE
-                 ? key->scaled_formats[i]
-                 : key->rt_formats[i];
+      const enum pipe_format api_fmt = agx_fs_epilog_api_format(key, i);
+      const unsigned exist_mask =
+         util_format_colormask(util_format_description(api_fmt));
+      const uint8_t eff_mask = key->blend.rt[i].colormask & exist_mask;
       if (agx_fs_epilog_clear_fill_for_rt(key, i) !=
           AGX_EPILOG_CLEAR_FILL_NONE) {
          colormasks[i] = (uint8_t)BITFIELD_MASK(4);
          opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
-      } else if (key->blend.rt[i].colormask == 0 ||
+      } else if (eff_mask == 0 ||
                  (preserve_zero_mask && (preserve_rt & BITFIELD_BIT(i))) ||
-                 (no_op_as_mask && !util_format_is_float(opts.rt[i].format) &&
-                  !util_format_is_srgb(opts.rt[i].format))) {
+                 (no_op_as_mask && agx_format_supports_logicop(opts.rt[i].format))) {
          /* Writing nothing needs no masked store, so this costs nothing even
           * where the tilebuffer cannot mask -- and it must go this way. Left
           * to nir_lower_blend, a mask of zero deletes the store outright, and
@@ -1431,38 +1447,33 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
           */
          colormasks[i] = 0;
          opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
-      } else if ((!g18_ms ||
-                  util_format_colormask_full(util_format_description(api_fmt),
-                                             key->blend.rt[i].colormask)) &&
-                 agx_tilebuffer_supports_mask(&tib, i)) {
-         colormasks[i] = key->blend.rt[i].colormask;
-         unsigned api_comps = util_format_get_nr_components(api_fmt);
-         unsigned phys_comps = util_format_get_nr_components(key->rt_formats[i]);
-         if (phys_comps > api_comps &&
-             (colormasks[i] & BITFIELD_MASK(api_comps)) ==
-                BITFIELD_MASK(api_comps)) {
-            colormasks[i] |= BITFIELD_MASK(phys_comps);
-         }
+         disable_blend(&opts.rt[i]);
+      } else if (eff_mask == exist_mask) {
+         /* Every channel present in the API format is written: mark full so
+          * nir_lower_blend never emits a dead destination load on packed or
+          * sub-4-channel formats (e.g. R11G11B10F with RGB mask 0x7). */
+         colormasks[i] = (uint8_t)BITFIELD_MASK(4);
+         opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
+      } else if (!g18_ms && agx_tilebuffer_supports_mask(&tib, i)) {
+         colormasks[i] = eff_mask;
          opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
       } else {
          colormasks[i] = (uint8_t)BITFIELD_MASK(4);
+         opts.rt[i].colormask = eff_mask;
       }
 
       /* If not all bound RTs are fully written to, we need to force
        * translucent pass type. agx_nir_lower_tilebuffer will take
        * care of this for its own colormasks input.
        */
-      unsigned comps = util_format_get_nr_components(key->rt_formats[i]);
-      if ((opts.rt[i].colormask & BITFIELD_MASK(comps)) !=
-          BITFIELD_MASK(comps)) {
+      if ((opts.rt[i].colormask & exist_mask) != exist_mask) {
          force_translucent = true;
          non_unwritten_translucent = true;
       }
       const bool no_op = opts.logicop_enable &&
                          opts.logicop_func == PIPE_LOGICOP_NOOP &&
-                         !util_format_is_float(opts.rt[i].format) &&
-                         !util_format_is_srgb(opts.rt[i].format);
-      writes_colour |= !no_op && (colormasks[i] & BITFIELD_MASK(comps));
+                         agx_format_supports_logicop(opts.rt[i].format);
+      writes_colour |= !no_op && (colormasks[i] & exist_mask);
    }
 
    /* If a multisampled draw writes no target, take that as empty write masks

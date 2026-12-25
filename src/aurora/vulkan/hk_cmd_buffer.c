@@ -8010,19 +8010,22 @@ hk_g17p_graphics_uniform_ranges(
 
    bool effective_uses_root = s->info.agx3_uses_root;
    uint8_t live_set_count = s->info.set_count;
-   if ((s->info.stage == MESA_SHADER_VERTEX ||
-        (s->info.stage == MESA_SHADER_FRAGMENT &&
-         !s->info.agx3_gen1_fragment_rq &&
-         !linked->g17p_unrecorded_reads)) &&
-       s->b.info.agx3_root_uniform_usage_valid) {
-      const bool hoisted = s->info.stage == MESA_SHADER_VERTEX &&
-                           cmd->state.gfx.g17p_hoisted_preamble_va != 0;
-      effective_uses_root =
-         s->b.info.agx3_main_uses_root_uniform ||
-         (!hoisted && s->b.info.has_preamble &&
-          s->b.info.agx3_preamble_uses_root_uniform);
-      /* A shader reading all descriptors through uniform DMA (push constants,
-       * static set UBOs, dynamic UBOs) then has no root range at all. */
+   if (s->info.stage == MESA_SHADER_VERTEX ||
+       (s->info.stage == MESA_SHADER_FRAGMENT &&
+        !s->info.agx3_gen1_fragment_rq &&
+        !linked->g17p_unrecorded_reads)) {
+      if (s->b.info.agx3_root_uniform_usage_valid) {
+         const bool hoisted = s->info.stage == MESA_SHADER_VERTEX &&
+                              cmd->state.gfx.g17p_hoisted_preamble_va != 0;
+         effective_uses_root =
+            s->b.info.agx3_main_uses_root_uniform ||
+            (!hoisted && s->b.info.has_preamble &&
+             s->b.info.agx3_preamble_uses_root_uniform);
+      }
+      /* Trim dead set-pointer slots whenever agx3_uniform_halfs is valid
+       * (including HAL200 native-preamble shaders where root-pointer usage
+       * tracking is off), keeping range emission consistent with the launch
+       * record's per-set dependency mask. */
       live_set_count = hk_agx3_g17p_graphics_live_set_count(
          s->b.info.agx3_uniform_halfs,
          ARRAY_SIZE(s->b.info.agx3_uniform_halfs),
@@ -13398,11 +13401,12 @@ hk_lazy_twin_upload_agx3_graphics_program(
    uint8_t live_set_count = s->info.set_count;
    if (!native_mesh &&
        (!fragment || (!s->info.agx3_gen1_fragment_rq &&
-                      !linked->g17p_unrecorded_reads)) &&
-       s->b.info.agx3_root_uniform_usage_valid) {
-      effective_uses_root = s->b.info.agx3_main_uses_root_uniform ||
-                            (s->b.info.has_preamble &&
-                             s->b.info.agx3_preamble_uses_root_uniform);
+                      !linked->g17p_unrecorded_reads))) {
+      if (s->b.info.agx3_root_uniform_usage_valid) {
+         effective_uses_root = s->b.info.agx3_main_uses_root_uniform ||
+                               (s->b.info.has_preamble &&
+                                s->b.info.agx3_preamble_uses_root_uniform);
+      }
       live_set_count = hk_agx3_g17p_graphics_live_set_count(
          s->b.info.agx3_uniform_halfs, ARRAY_SIZE(s->b.info.agx3_uniform_halfs),
          s->b.info.agx3_uniform_halfs_valid, root_uniform, s->info.set_count);

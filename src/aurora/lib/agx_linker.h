@@ -13,6 +13,7 @@
 #include "agx_pack.h"
 #include "agx_tilebuffer.h"
 #include "nir_lower_blend.h"
+#include "util/format/u_format.h"
 #include "util/macros.h"
 
 #ifdef __cplusplus
@@ -605,6 +606,135 @@ agx_viewport_cuts_in_epilog(enum agx_chip chip, bool nontrivial_force_early)
 {
    return agx_chip_native_agx3(chip) ||
           (agx_chip_agx3_path(chip) && nontrivial_force_early);
+}
+
+static inline unsigned
+agx_opaque_blend_mode(void)
+{
+   return agx_pack_blend_standard(
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+}
+
+static inline bool
+agx_format_supports_logicop(enum pipe_format fmt)
+{
+   return fmt != PIPE_FORMAT_NONE && !util_format_is_float(fmt) &&
+          !util_format_is_srgb(fmt);
+}
+
+static inline enum pipe_blendfactor
+agx_canonicalize_blend_factor_no_alpha(enum pipe_blendfactor factor)
+{
+   switch (factor) {
+   case PIPE_BLENDFACTOR_DST_ALPHA:
+      return PIPE_BLENDFACTOR_ONE;
+   case PIPE_BLENDFACTOR_INV_DST_ALPHA:
+      return PIPE_BLENDFACTOR_ZERO;
+   default:
+      return factor;
+   }
+}
+
+static inline void
+agx_canonicalize_blend_channel(enum pipe_blend_func *func,
+                               enum pipe_blendfactor *src_factor,
+                               enum pipe_blendfactor *dst_factor,
+                               bool has_alpha)
+{
+   if (*func == PIPE_BLEND_MIN || *func == PIPE_BLEND_MAX) {
+      *src_factor = PIPE_BLENDFACTOR_ONE;
+      *dst_factor = PIPE_BLENDFACTOR_ONE;
+      return;
+   }
+
+   if (!has_alpha) {
+      *src_factor = agx_canonicalize_blend_factor_no_alpha(*src_factor);
+      *dst_factor = agx_canonicalize_blend_factor_no_alpha(*dst_factor);
+   }
+
+   if (*func == PIPE_BLEND_SUBTRACT && *dst_factor == PIPE_BLENDFACTOR_ZERO)
+      *func = PIPE_BLEND_ADD;
+}
+
+/* Canonicalize per-RT blend state against the attachment's logical API format
+ * and active channel mask so dead equations, pure-integer blend state, logic-op
+ * overrides, and unreferenced channels never trigger spurious tile loads,
+ * translucent pass types, or redundant epilog cache variants. */
+static inline struct agx_blend_rt_key
+agx_canonicalize_blend_rt(enum pipe_format api_fmt,
+                          struct agx_blend_rt_key rt,
+                          bool logicop_enable)
+{
+   const unsigned opaque_mode = agx_opaque_blend_mode();
+
+   if (api_fmt == PIPE_FORMAT_NONE) {
+      rt.advanced_blend = 0;
+      rt.mode = opaque_mode;
+      return rt;
+   }
+
+   const struct util_format_description *desc =
+      util_format_description(api_fmt);
+   const unsigned exist_mask = util_format_colormask(desc);
+   const unsigned eff_mask = rt.colormask & exist_mask;
+
+   if (eff_mask == 0)
+      rt.colormask = 0;
+   else if (eff_mask == exist_mask)
+      rt.colormask = (uint8_t)BITFIELD_MASK(4);
+   else
+      rt.colormask = (uint8_t)eff_mask;
+
+   if (logicop_enable || util_format_is_pure_integer(api_fmt) ||
+       util_format_is_scaled(api_fmt) || eff_mask == 0) {
+      rt.advanced_blend = 0;
+      rt.mode = opaque_mode;
+      return rt;
+   }
+
+   if (rt.advanced_blend)
+      return rt;
+
+   const struct agx_blend_standard b = agx_unpack_blend_standard(rt.mode);
+   enum pipe_blend_func rgb_func = b.rgb_func;
+   enum pipe_blendfactor rgb_src = b.rgb_src_factor;
+   enum pipe_blendfactor rgb_dst = b.rgb_dst_factor;
+   enum pipe_blend_func alpha_func = b.alpha_func;
+   enum pipe_blendfactor alpha_src = b.alpha_src_factor;
+   enum pipe_blendfactor alpha_dst = b.alpha_dst_factor;
+   const bool has_alpha = (exist_mask & 0x8) != 0;
+
+   if ((eff_mask & 0x7) == 0) {
+      rgb_func = PIPE_BLEND_ADD;
+      rgb_src = PIPE_BLENDFACTOR_ONE;
+      rgb_dst = PIPE_BLENDFACTOR_ZERO;
+   } else {
+      agx_canonicalize_blend_channel(&rgb_func, &rgb_src, &rgb_dst, has_alpha);
+   }
+
+   if ((eff_mask & 0x8) == 0) {
+      alpha_func = PIPE_BLEND_ADD;
+      alpha_src = PIPE_BLENDFACTOR_ONE;
+      alpha_dst = PIPE_BLENDFACTOR_ZERO;
+   } else {
+      agx_canonicalize_blend_channel(&alpha_func, &alpha_src, &alpha_dst,
+                                     has_alpha);
+   }
+
+   rt.mode = agx_pack_blend_standard(rgb_func, rgb_src, rgb_dst,
+                                     alpha_func, alpha_src, alpha_dst);
+   return rt;
+}
+
+static inline enum pipe_format
+agx_fs_epilog_api_format(const struct agx_fs_epilog_key *key, unsigned rt)
+{
+   if (key->blend_formats[rt] != PIPE_FORMAT_NONE)
+      return key->blend_formats[rt];
+   if (key->scaled_formats[rt] != PIPE_FORMAT_NONE)
+      return key->scaled_formats[rt];
+   return key->rt_formats[rt];
 }
 
 static inline enum agx_epilog_clear_fill

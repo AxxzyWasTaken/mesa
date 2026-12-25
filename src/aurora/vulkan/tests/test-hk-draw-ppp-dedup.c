@@ -1201,6 +1201,9 @@ test_g17p_primary_face_and_blend_const_dirty(void)
    };
    f->cmd.state.gfx.render.g17p_rt0_layout_supported = true;
    f->cmd.vk.dynamic_graphics_state.cb.attachment_count = 1;
+   f->cmd.vk.dynamic_graphics_state.cb.color_write_enables = 0x1;
+   f->cmd.vk.dynamic_graphics_state.cb.attachments[0].blend_enable = true;
+   f->cmd.vk.dynamic_graphics_state.cb.attachments[0].write_mask = 0xf;
    f->cmd.vk.dynamic_graphics_state.cb.attachments[0].src_color_blend_factor =
       VK_BLEND_FACTOR_CONSTANT_COLOR;
 

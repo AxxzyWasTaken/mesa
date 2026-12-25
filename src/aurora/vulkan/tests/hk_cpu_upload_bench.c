@@ -4260,6 +4260,9 @@ g17p_fast_dyn_and_blend_restore_correctness(struct fixture *f)
    dyn->ds.stencil.front.reference = 0x12;
    dyn->ds.stencil.back.reference = 0x34;
    dyn->cb.attachment_count = 1;
+   dyn->cb.color_write_enables = 0x1;
+   dyn->cb.attachments[0].blend_enable = true;
+   dyn->cb.attachments[0].write_mask = 0xf;
    dyn->cb.attachments[0].src_color_blend_factor = VK_BLEND_FACTOR_CONSTANT_COLOR;
    const float blend_a[4] = {0.2f, 0.4f, 0.6f, 0.8f};
    const float blend_b[4] = {0.9f, 0.1f, 0.3f, 0.5f};
