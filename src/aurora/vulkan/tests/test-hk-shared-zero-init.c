@@ -242,17 +242,18 @@ test_negative_cases(void)
       ralloc_free(b.shader);
    }
 
-   /* 4. Conditional store. */
+   /* 4. Runtime conditional store (single-arm dynamic if). */
    {
       nir_builder b = new_cs(64, 1, 1, 256);
       nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
       nir_def *off = nir_ishl_imm(&b, idx, 2);
-      nir_push_if(&b, nir_ult_imm(&b, idx, 64));
+      nir_push_if(&b, nir_ult_imm(&b, gid, 64));
       nir_store_shared(&b, nir_imm_int(&b, 0), off, .write_mask = 0x1,
                        .align_mul = 4);
       nir_pop_if(&b, NULL);
       emit_wg_shared_barrier(&b);
-      T("conditional store keeps zero-init",
+      T("dynamic single-arm conditional store keeps zero-init",
         !hk_nir_shared_memory_fully_initialized(b.shader));
       ralloc_free(b.shader);
    }
@@ -647,6 +648,304 @@ test_eval_dag_budget(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_conditional_and_if_init(void)
+{
+   /* 1. Shared-free dynamic if/else before unconditional full store. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 256);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_variable *val_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "val");
+      nir_push_if(&b, nir_ult_imm(&b, gid, 32));
+      nir_store_var(&b, val_var, nir_imm_int(&b, 1), 0x1);
+      nir_push_else(&b, NULL);
+      nir_store_var(&b, val_var, nir_imm_int(&b, 2), 0x1);
+      nir_pop_if(&b, NULL);
+      nir_store_shared(&b, nir_load_var(&b, val_var), nir_ishl_imm(&b, idx, 2),
+                       .write_mask = 0x1, .align_mul = 4);
+      emit_wg_shared_barrier(&b);
+      nir_lower_vars_to_ssa(b.shader);
+      nir_validate_shader(b.shader, "shared-free dynamic if");
+      T("shared-free dynamic if before unconditional store allows elision",
+        hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Workgroup-local if covering all threads. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 256);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_push_if(&b, nir_ult_imm(&b, idx, 64));
+      nir_store_shared(&b, nir_imm_int(&b, 0), nir_ishl_imm(&b, idx, 2),
+                       .write_mask = 0x1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      emit_wg_shared_barrier(&b);
+      nir_validate_shader(b.shader, "local if full");
+      T("workgroup-local always-true if covers full 256B",
+        hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Halo/apron init: unconditional core + local-guarded tail. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 320);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_store_shared(&b, nir_imm_int(&b, 1), nir_ishl_imm(&b, idx, 2),
+                       .write_mask = 0x1, .align_mul = 4);
+      nir_push_if(&b, nir_ult_imm(&b, idx, 16));
+      nir_store_shared(&b, nir_imm_int(&b, 2),
+                       nir_iadd_imm(&b, nir_ishl_imm(&b, idx, 2), 256),
+                       .write_mask = 0x1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      emit_wg_shared_barrier(&b);
+      nir_validate_shader(b.shader, "halo apron init");
+      T("unconditional store plus local-guarded apron covers full 320B",
+        hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 4. Dynamic if/else where both arms initialize the same per-thread slot. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 256);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *off = nir_ishl_imm(&b, idx, 2);
+      nir_push_if(&b, nir_ult_imm(&b, gid, 32));
+      nir_store_shared(&b, nir_imm_int(&b, 1), off, .write_mask = 0x1,
+                       .align_mul = 4);
+      nir_push_else(&b, NULL);
+      nir_store_shared(&b, nir_imm_int(&b, 2), off, .write_mask = 0x1,
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      emit_wg_shared_barrier(&b);
+      nir_validate_shader(b.shader, "dynamic if/else same slot");
+      T("dynamic if/else writing identical per-thread slot covers full 256B",
+        hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Local bounds-checked store inside a counting loop using workgroup_size. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 400);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *wgx = nir_channel(&b, nir_load_workgroup_size(&b), 0);
+      nir_variable *k_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "k");
+      nir_store_var(&b, k_var, nir_imm_int(&b, 0), 0x1);
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *k = nir_load_var(&b, k_var);
+         nir_break_if(&b, nir_uge_imm(&b, k, 2));
+         nir_def *slot = nir_iadd(&b, idx, nir_imul(&b, k, wgx));
+         nir_push_if(&b, nir_ult_imm(&b, slot, 100));
+         nir_store_shared(&b, nir_imm_int(&b, 0), nir_ishl_imm(&b, slot, 2),
+                          .write_mask = 0x1, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+         nir_store_var(&b, k_var, nir_iadd_imm(&b, k, 1), 0x1);
+      }
+      nir_pop_loop(&b, loop);
+      emit_wg_shared_barrier(&b);
+      nir_lower_vars_to_ssa(b.shader);
+      nir_validate_shader(b.shader, "local if in loop");
+      T("local bounds-checked store inside counting loop covers full 400B",
+        hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 6. Shared-free dynamic if/else inside a counting loop. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 512);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_variable *k_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "k");
+      nir_variable *v_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "v");
+      nir_store_var(&b, k_var, nir_imm_int(&b, 0), 0x1);
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *k = nir_load_var(&b, k_var);
+         nir_break_if(&b, nir_uge_imm(&b, k, 2));
+         nir_push_if(&b, nir_ult_imm(&b, gid, 32));
+         nir_store_var(&b, v_var, nir_imm_int(&b, 1), 0x1);
+         nir_push_else(&b, NULL);
+         nir_store_var(&b, v_var, nir_imm_int(&b, 2), 0x1);
+         nir_pop_if(&b, NULL);
+         nir_def *slot = nir_iadd(&b, idx, nir_ishl_imm(&b, k, 6));
+         nir_store_shared(&b, nir_load_var(&b, v_var),
+                          nir_ishl_imm(&b, slot, 2), .write_mask = 0x1,
+                          .align_mul = 4);
+         nir_store_var(&b, k_var, nir_iadd_imm(&b, k, 1), 0x1);
+      }
+      nir_pop_loop(&b, loop);
+      emit_wg_shared_barrier(&b);
+      nir_lower_vars_to_ssa(b.shader);
+      nir_validate_shader(b.shader, "dynamic value if in loop");
+      T("shared-free dynamic if/else inside counting loop covers full 512B",
+        hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 7. Negative: divergent dynamic if/else where then writes [idx] and else
+    * writes [63 - idx]. Each arm alone covers 256B across all threads, but
+    * per-thread divergence can leave half the tile uninitialized. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 256);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_push_if(&b, nir_ult_imm(&b, gid, 32));
+      nir_store_shared(&b, nir_imm_int(&b, 1), nir_ishl_imm(&b, idx, 2),
+                       .write_mask = 0x1, .align_mul = 4);
+      nir_push_else(&b, NULL);
+      nir_def *rev = nir_isub(&b, nir_imm_int(&b, 63), idx);
+      nir_store_shared(&b, nir_imm_int(&b, 2), nir_ishl_imm(&b, rev, 2),
+                       .write_mask = 0x1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      emit_wg_shared_barrier(&b);
+      nir_validate_shader(b.shader, "divergent dynamic if/else");
+      T("divergent dynamic if/else with disjoint per-thread slots keeps zero-init",
+        !hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 8. Negative: local if only covering half of shared memory. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 256);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_push_if(&b, nir_ult_imm(&b, idx, 32));
+      nir_store_shared(&b, nir_imm_int(&b, 0), nir_ishl_imm(&b, idx, 2),
+                       .write_mask = 0x1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      emit_wg_shared_barrier(&b);
+      T("partial local if leaves uncovered bytes and keeps zero-init",
+        !hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 9. Negative: load_shared inside dynamic if blocks elision. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 256);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *off = nir_ishl_imm(&b, idx, 2);
+      nir_variable *val_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "val");
+      nir_store_var(&b, val_var, nir_imm_int(&b, 0), 0x1);
+      nir_push_if(&b, nir_ult_imm(&b, gid, 32));
+      nir_store_var(&b, val_var,
+                    nir_load_shared(&b, 1, 32, off, .align_mul = 4), 0x1);
+      nir_pop_if(&b, NULL);
+      nir_store_shared(&b, nir_load_var(&b, val_var), off, .write_mask = 0x1,
+                       .align_mul = 4);
+      emit_wg_shared_barrier(&b);
+      nir_lower_vars_to_ssa(b.shader);
+      T("load_shared inside dynamic if blocks elision",
+        !hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 10. Negative: barrier inside dynamic if blocks elision. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 256);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_push_if(&b, nir_ult_imm(&b, gid, 32));
+      emit_wg_shared_barrier(&b);
+      nir_pop_if(&b, NULL);
+      nir_store_shared(&b, nir_imm_int(&b, 0), nir_ishl_imm(&b, idx, 2),
+                       .write_mask = 0x1, .align_mul = 4);
+      emit_wg_shared_barrier(&b);
+      T("workgroup barrier inside dynamic if blocks elision",
+        !hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
+static void
+test_subdword_and_unaligned_init(void)
+{
+   /* 1. 16-bit fill of non-4B-multiple shared_size (130B). */
+   {
+      nir_builder b = new_cs(65, 1, 1, 130);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_store_shared(&b, nir_imm_intN_t(&b, 0, 16), nir_ishl_imm(&b, idx, 1),
+                       .write_mask = 0x1, .align_mul = 2);
+      emit_wg_shared_barrier(&b);
+      nir_validate_shader(b.shader, "16-bit 130B init");
+      T("16-bit fill covers non-4B-multiple 130B shared memory",
+        hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative: 16-bit fill missing 1 trailing byte (131B). */
+   {
+      nir_builder b = new_cs(65, 1, 1, 131);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_store_shared(&b, nir_imm_intN_t(&b, 0, 16), nir_ishl_imm(&b, idx, 1),
+                       .write_mask = 0x1, .align_mul = 2);
+      emit_wg_shared_barrier(&b);
+      T("16-bit fill missing 1 trailing byte keeps zero-init",
+        !hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 3. 8-bit fill of 64B shared memory. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 64);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_store_shared(&b, nir_imm_intN_t(&b, 0, 8), idx, .write_mask = 0x1,
+                       .align_mul = 1);
+      emit_wg_shared_barrier(&b);
+      nir_validate_shader(b.shader, "8-bit 64B init");
+      T("8-bit byte fill covers full 64B shared memory",
+        hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 4. 64-bit fill of 512B shared memory. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 512);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_store_shared(&b, nir_imm_int64(&b, 0), nir_ishl_imm(&b, idx, 3),
+                       .write_mask = 0x1, .align_mul = 8);
+      emit_wg_shared_barrier(&b);
+      nir_validate_shader(b.shader, "64-bit 512B init");
+      T("64-bit fill covers full 512B shared memory",
+        hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 5. Non-contiguous write_mask (0x5 + 0xa) covers all 1024B. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 1024);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *off = nir_ishl_imm(&b, idx, 4);
+      nir_def *v = nir_imm_ivec4(&b, 1, 2, 3, 4);
+      nir_store_shared(&b, v, off, .write_mask = 0x5, .align_mul = 16);
+      nir_store_shared(&b, v, off, .write_mask = 0xa, .align_mul = 16);
+      emit_wg_shared_barrier(&b);
+      nir_validate_shader(b.shader, "non-contiguous write_mask");
+      T("complementary non-contiguous write masks 0x5 + 0xa cover 1024B",
+        hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 6. Negative: non-contiguous write_mask 0x5 alone leaves gaps. */
+   {
+      nir_builder b = new_cs(64, 1, 1, 1024);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+      nir_def *off = nir_ishl_imm(&b, idx, 4);
+      nir_store_shared(&b, nir_imm_ivec4(&b, 1, 2, 3, 4), off,
+                       .write_mask = 0x5, .align_mul = 16);
+      emit_wg_shared_barrier(&b);
+      T("single non-contiguous write mask 0x5 keeps zero-init",
+        !hk_nir_shared_memory_fully_initialized(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -688,6 +987,8 @@ main(int argc, char **argv)
       test_cmat_load_blocks_elision();
       test_shared_base_ptr_blocks_elision();
       test_eval_dag_budget();
+      test_conditional_and_if_init();
+      test_subdword_and_unaligned_init();
    }
    glsl_type_singleton_decref();
    printf("%u tests, %u failures\n", tests, failures);
