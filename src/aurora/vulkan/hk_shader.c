@@ -15291,11 +15291,17 @@ hk_lower_nir_ex(struct hk_device *dev, nir_shader *nir,
 
    const enum agx_isa_encoding shared_red_enc =
       agx_chip_isa_encoding(dev->dev.chip);
-   if ((shared_red_enc == AGX_ISA_ENCODING_AGX3B ||
-        shared_red_enc == AGX_ISA_ENCODING_AGX3C) &&
+   const bool shared_red_agx3 =
+      shared_red_enc == AGX_ISA_ENCODING_AGX3B ||
+      shared_red_enc == AGX_ISA_ENCODING_AGX3C ||
+      shared_red_enc == AGX_ISA_ENCODING_AGX3D;
+   if ((shared_red_agx3 || shared_red_enc == AGX_ISA_ENCODING_AGX2) &&
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal) {
       bool reduced = false;
-      NIR_PASS(reduced, nir, agx_nir_opt_shared_var_tree_reduce);
+      if (shared_red_agx3)
+         NIR_PASS(reduced, nir, agx_nir_opt_shared_var_tree_reduce);
+      else
+         NIR_PASS(reduced, nir, agx_nir_opt_shared_var_tree_reduce_int);
       if (reduced) {
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_dce);

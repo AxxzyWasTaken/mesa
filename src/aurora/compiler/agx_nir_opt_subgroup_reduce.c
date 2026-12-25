@@ -49,6 +49,10 @@ struct tid_info {
    bool subgroup_id;
    /* Match shared nir_variable derefs before nir_lower_explicit_io(). */
    bool deref_mode;
+   /* Whether nir_shuffle_xor butterfly lowering is natively available (AGX3).
+    * When false (AGX2), only full-subgroup associative integer reductions
+    * that lower exclusively to nir_intrinsic_reduce are admitted. */
+   bool allow_shuffle;
    uint16_t wg_size[3];
    unsigned invocations;
 };
@@ -70,6 +74,7 @@ make_tid_info(const nir_shader *shader, bool deref_mode)
       .one_d = active_axes <= 1,
       .one_d_axis = axis,
       .deref_mode = deref_mode,
+      .allow_shuffle = true,
       .wg_size = {wx, wy, wz},
       .invocations = (unsigned)wx * wy * wz,
    };
@@ -1921,6 +1926,9 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
          }
       }
 
+      if (!t->allow_shuffle && has_float_array)
+         return false;
+
       if (exact_tree_loads > MAX_EXACT_TREE_LOADS)
          return false;
 
@@ -2229,6 +2237,17 @@ audit_and_lower_reduction(nir_shader *shader, nir_function_impl *impl,
 
    const bool full_subgroup_active =
       (m->start_stride == 16) || (t->invocations == 2 * m->start_stride);
+
+   if (!t->allow_shuffle) {
+      if (!full_subgroup_active)
+         return false;
+      for (unsigned k = 0; k < m->num_arrays; k++) {
+         for (unsigned c = 0; c < m->arrays[k].num_components; c++) {
+            if (!m->arrays[k].is_int_assoc[c])
+               return false;
+         }
+      }
+   }
 
    for (unsigned k = 0; k < m->num_arrays; k++) {
       struct red_array *a = &m->arrays[k];
@@ -3266,13 +3285,15 @@ finish_shared_reduce(nir_shader *shader, nir_function_impl *impl,
    return nir_progress(progress, impl, nir_metadata_none);
 }
 
-bool
-agx_nir_opt_shared_tree_reduce(nir_shader *shader)
+static bool
+agx_nir_opt_shared_tree_reduce_impl(nir_shader *shader, bool deref_mode,
+                                    bool allow_shuffle)
 {
    struct tid_info t;
-   nir_function_impl *impl = begin_shared_reduce(shader, &t, false);
+   nir_function_impl *impl = begin_shared_reduce(shader, &t, deref_mode);
    if (!impl)
       return false;
+   t.allow_shuffle = allow_shuffle;
 
    bool progress = false;
    while (try_match_in_cf_list(shader, impl, &t, &impl->body)) {
@@ -3284,20 +3305,27 @@ agx_nir_opt_shared_tree_reduce(nir_shader *shader)
 }
 
 bool
+agx_nir_opt_shared_tree_reduce(nir_shader *shader)
+{
+   return agx_nir_opt_shared_tree_reduce_impl(shader, false, true);
+}
+
+bool
+agx_nir_opt_shared_tree_reduce_int(nir_shader *shader)
+{
+   return agx_nir_opt_shared_tree_reduce_impl(shader, false, false);
+}
+
+bool
 agx_nir_opt_shared_var_tree_reduce(nir_shader *shader)
 {
-   struct tid_info t;
-   nir_function_impl *impl = begin_shared_reduce(shader, &t, true);
-   if (!impl)
-      return false;
+   return agx_nir_opt_shared_tree_reduce_impl(shader, true, true);
+}
 
-   bool progress = false;
-   while (try_match_in_cf_list(shader, impl, &t, &impl->body)) {
-      progress = true;
-      nir_progress(true, impl, nir_metadata_none);
-      nir_divergence_analysis(shader);
-   }
-   return finish_shared_reduce(shader, impl, &t, progress);
+bool
+agx_nir_opt_shared_var_tree_reduce_int(nir_shader *shader)
+{
+   return agx_nir_opt_shared_tree_reduce_impl(shader, true, false);
 }
 
 bool

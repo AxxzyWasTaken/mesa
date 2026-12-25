@@ -3892,4 +3892,117 @@ TEST(Agx3cSubgroupReduce, MultiSubgroupAllLanesSlot0ProdIfDerefAndNegativeSafety
    glsl_type_singleton_decref();
 }
 
+TEST(Agx3cSubgroupReduce, Agx2IntOnlyTreeReduce)
+{
+   /* 1. AGX2 integer-only mode lowers full-subgroup integer reductions
+    *    (wg=32 and wg=256) using nir_intrinsic_reduce only (zero shuffle_xor)
+    *    and compiles cleanly end-to-end on AGX2 (G13G) and AGX3D (G18G). */
+   for (unsigned wg : {32u, 256u}) {
+      nir_builder b = build_int_only_tree_reduction(wg, false, false, wg);
+      EXPECT_TRUE(agx_nir_opt_shared_tree_reduce_int(b.shader));
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "agx2 int-only tree reduce");
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shuffle_xor), 0u);
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), wg == 32u ? 1u : 2u);
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_barrier), wg == 32u ? 0u : 1u);
+
+      for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G18G}) {
+         SCOPED_TRACE(chip);
+         nir_shader *clone = nir_shader_clone(NULL, b.shader);
+         if (chip == AGX_CHIP_G18G)
+            agx_preprocess_nir_g18g(clone);
+         else
+            agx_preprocess_nir(clone);
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.reserved_preamble = 16;
+         key.has_scratch = true;
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(clone, &key, &part));
+         ASSERT_NE(part.binary, nullptr);
+         EXPECT_EQ(part.info.ra_spill_ops, 0u);
+         free(part.binary);
+         ralloc_free(clone);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative: AGX2 integer-only mode refuses float reductions (wg=32 and
+    *    wg=128) and partial-subgroup integer reductions (wg=32 with only
+    *    tid < 16 active), never emitting nir_shuffle_xor. */
+   for (unsigned wg : {32u, 128u}) {
+      nir_builder b = build_tree_reduction(wg, false, false, false, false, false);
+      EXPECT_FALSE(agx_nir_opt_shared_tree_reduce_int(b.shader));
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shuffle_xor), 0u);
+      ralloc_free(b.shader);
+   }
+   {
+      nir_builder b = build_int_only_tree_reduction(32, false, true, 16);
+      EXPECT_FALSE(agx_nir_opt_shared_tree_reduce_int(b.shader));
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shuffle_xor), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. deref_mode integer-only mode (agx_nir_opt_shared_var_tree_reduce_int)
+    *    lowers wg=128 integer reductions with zero shuffle_xor and refuses
+    *    float reductions. */
+   glsl_type_singleton_init_or_ref();
+   for (bool is_float : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         is_float ? "agx2-shared-var-f32" : "agx2-shared-var-u32");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 128;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_variable *arr = nir_variable_create(
+         b.shader, nir_var_mem_shared,
+         glsl_array_type(is_float ? glsl_float_type() : glsl_uint_type(), 128, 0),
+         "s_val");
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+      nir_deref_instr *w0 =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, arr), tid);
+      nir_def *init = is_float ? nir_u2f32(&b, tid) : nir_iadd_imm(&b, tid, 1);
+      nir_store_deref(&b, w0, init, 0x1);
+      emit_shared_barrier(&b);
+
+      for (unsigned stride = 64; stride >= 1; stride >>= 1) {
+         nir_def *cond = (stride == 1) ? nir_ieq_imm(&b, tid, 0)
+                                       : nir_ult_imm(&b, tid, stride);
+         nir_push_if(&b, cond);
+         nir_deref_instr *v = nir_build_deref_var(&b, arr);
+         nir_deref_instr *d_lo = nir_build_deref_array(&b, v, tid);
+         nir_deref_instr *d_hi =
+            nir_build_deref_array(&b, v, nir_iadd_imm(&b, tid, stride));
+         nir_def *lo = nir_load_deref(&b, d_lo);
+         nir_def *hi = nir_load_deref(&b, d_hi);
+         nir_store_deref(&b, d_lo,
+                         is_float ? nir_fadd(&b, lo, hi) : nir_iadd(&b, lo, hi),
+                         0x1);
+         nir_pop_if(&b, NULL);
+         emit_shared_barrier(&b);
+      }
+
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+      nir_deref_instr *d0 =
+         nir_build_deref_array_imm(&b, nir_build_deref_var(&b, arr), 0);
+      nir_store_global(&b, nir_load_deref(&b, d0), out_addr, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_EQ(agx_nir_opt_shared_var_tree_reduce_int(b.shader), !is_float);
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shuffle_xor), 0u);
+      if (!is_float) {
+         NIR_PASS(_, b.shader, nir_opt_dce);
+         nir_validate_shader(b.shader, "agx2 shared var u32 wg128");
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_barrier), 1u);
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), 2u);
+      }
+      ralloc_free(b.shader);
+   }
+   glsl_type_singleton_decref();
+}
+
 } /* namespace */

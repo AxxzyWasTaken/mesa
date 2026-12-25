@@ -36062,8 +36062,12 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
        nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
        !key->secondary) {
       bool reduced = false;
-      if (agx3_compute_opt && nir->info.shared_size)
-         NIR_PASS(reduced, nir, agx_nir_opt_shared_tree_reduce);
+      if (nir->info.shared_size) {
+         if (agx3_compute_opt)
+            NIR_PASS(reduced, nir, agx_nir_opt_shared_tree_reduce);
+         else
+            NIR_PASS(reduced, nir, agx_nir_opt_shared_tree_reduce_int);
+      }
       /* Emits integer subgroup reductions only, native to every ISA. */
       if (nir->info.shared_size)
          NIR_PASS(reduced, nir, agx_nir_opt_shared_flat_reduce);
