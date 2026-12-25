@@ -7552,6 +7552,9 @@ hk_pass_merge_expected(struct hk_cmd_buffer *cmd,
 
 static void hk_begin_rendering(VkCommandBuffer commandBuffer,
                                const VkRenderingInfo *pRenderingInfo);
+static void hk_arm_carried_non_att_deferred_clears(struct hk_cmd_buffer *cmd,
+                                                   bool carried_non_att,
+                                                   uint64_t alias_gen);
 static void hk_flush_robust_index_batch(struct hk_cmd_buffer *cmd,
                                         struct hk_robust_index_batch *batch);
 
@@ -7618,6 +7621,8 @@ hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
    const VkRenderingInfo *begin_info = &dc.info;
    VkRenderingInfo taken_info;
    VkRenderingAttachmentInfo taken_color[HK_MAX_RTS], taken_depth, taken_stencil;
+   bool carried_non_att = false;
+   uint64_t carry_alias_gen = 0;
 
    if (can_restore_prev) {
       /* Nothing was recorded into prev_cs after the speculative continuation
@@ -7663,6 +7668,9 @@ hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
       cmd->current_cs.gfx = NULL;
       cmd->state.m5_g17p_storage_merged = false;
       gfx->render.kept_local_read_barrier = false;
+      gfx->render.carry_non_att_clear_active = false;
+      gfx->render.carry_non_att_clear_continued = false;
+      gfx->render.carry_non_att_clear_cs = NULL;
       hk_agx3_direct_draw_fast_drop(gfx);
       gfx->occlusion.begin_render_seq = dc.saved_oq_begin_render_seq;
 
@@ -7671,6 +7679,26 @@ hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
          memcpy(cmd->state.deferred_clear, dc.saved_deferred_clear,
                 dc.saved_deferred_clear_count *
                    sizeof(cmd->state.deferred_clear[0]));
+         if (unlikely(cmd->state.evicted_carry_clear_count)) {
+            unsigned ev_kept = 0;
+            for (unsigned i = 0; i < cmd->state.evicted_carry_clear_count;
+                 ++i) {
+               struct hk_cs *v = cmd->state.evicted_carry_clears[i].vdm_cs;
+               bool restored = false;
+               for (unsigned j = 0; v && j < cmd->state.deferred_clear_count;
+                    ++j) {
+                  if (cmd->state.deferred_clear[j].vdm_cs == v) {
+                     restored = true;
+                     break;
+                  }
+               }
+               if (!restored) {
+                  cmd->state.evicted_carry_clears[ev_kept++] =
+                     cmd->state.evicted_carry_clears[i];
+               }
+            }
+            cmd->state.evicted_carry_clear_count = ev_kept;
+         }
       }
 
       if (unlikely(cmd->state.oq_pending_render))
@@ -7681,10 +7709,15 @@ hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
       hk_m5_superset_clear(cmd);
 
       if (cmd->state.deferred_clear_count) {
+         const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+         carry_alias_gen =
+            dev ? __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST)
+                : 0;
          begin_info = hk_take_deferred_clears(
             cmd, &dc.info, &taken_info, taken_color, &taken_depth,
             &taken_stencil);
-         hk_flush_deferred_clears_for_render(cmd, begin_info);
+         hk_flush_deferred_clears_for_render_ex(cmd, begin_info,
+                                                &carried_non_att);
       }
    } else {
       if (unlikely(cmd->state.oq_pending_render))
@@ -7702,7 +7735,11 @@ hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
       cmd->vk.dynamic_graphics_state.cal;
    /* This is still the pass that kept them pending. */
    cmd->marker_pending.before_render = false;
+   if (cmd->state.evicted_carry_clear_count)
+      hk_coalesce_evicted_deferred_clears(cmd, "pass-merge rollback");
    hk_begin_rendering(hk_cmd_buffer_to_handle(cmd), begin_info);
+   hk_arm_carried_non_att_deferred_clears(cmd, carried_non_att,
+                                          carry_alias_gen);
    cmd->vk.dynamic_graphics_state.cal = saved_cal;
    gfx->linked_dirty |= BITFIELD_BIT(MESA_SHADER_FRAGMENT);
    gfx->dirty = ~0u;
@@ -8248,10 +8285,11 @@ hk_m5_superset_upgrade_head_pass(struct hk_cmd_buffer *cmd,
    return true;
 }
 
-bool
-hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
-                          const VkRenderingInfo *info,
-                          bool allow_owned_deferred_clear)
+static bool
+hk_m5_pass_merge_begin_full(struct hk_cmd_buffer *cmd,
+                            const VkRenderingInfo *info,
+                            bool allow_owned_deferred_clear,
+                            bool allow_carry_kept_vdms)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_pass_merge_candidate *m = &cmd->pass_merge;
@@ -8266,10 +8304,18 @@ hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
     * still the latest, untouched, no stream was created, the open compute
     * stream (if any) did not grow, and no dependency, timestamp or pass
     * bookkeeping changed except through hk_m5_pass_merge_barrier(). */
+   const uint64_t carry_alias_gen =
+      __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
+   const bool carry_kept_ok =
+      allow_carry_kept_vdms && cs && cs->stats.cmds > 0 &&
+      hk_deferred_clears_all_kept_vdms(cmd) &&
+      hk_deferred_clears_can_carry_non_att(cmd) &&
+      !hk_deferred_clears_overlap_rendering(cmd, info);
    const bool deferred_ok =
       !cmd->state.deferred_clear_count ||
       (allow_owned_deferred_clear &&
-       hk_deferred_clears_owned_by_vdm_unexposed(cmd, cs));
+       hk_deferred_clears_owned_by_vdm_unexposed(cmd, cs)) ||
+      carry_kept_ok;
    if (cmd->in_meta || !deferred_ok ||
        cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
        cmd->current_cs.post_gfx ||
@@ -9029,8 +9075,11 @@ retry_eval:
       }
    }
 
-   /* Commit: consume owned deferred clears now that every check passed. */
-   if (cmd->state.deferred_clear_count) {
+   /* Commit: consume owned deferred clears (when continuing an empty clear-only
+    * VDM directly). Pre-existing kept clear VDMs sitting ahead of cs stay
+    * deferred across the merge so a later consumer pass can still absorb them
+    * (with non_att_visible entries validated against cs at EndRendering). */
+   if (cmd->state.deferred_clear_count && !carry_kept_ok) {
       assert(allow_owned_deferred_clear &&
              hk_deferred_clears_owned_by_vdm(cmd, cs));
       cmd->state.deferred_clear_count = 0;
@@ -9100,6 +9149,9 @@ retry_eval:
    render->lazy_clear_pass_cs = NULL;
    render->carried_z_store.cs = NULL;
    render->carry_pending_z_cs = NULL;
+   render->carry_non_att_clear_active = false;
+   render->carry_non_att_clear_continued = false;
+   render->carry_non_att_clear_cs = NULL;
    if (deferred_color_mask) {
       VkRenderingInfo sync_info = *info;
       VkRenderingAttachmentInfo sync_colors[HK_MAX_RTS];
@@ -10147,7 +10199,47 @@ retry_eval:
       cmd->in_begin_rendering_clear = false;
    }
 
+   if (carry_kept_ok && cmd->state.deferred_clear_count) {
+      bool any_non_att = false;
+      for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i)
+         any_non_att |= cmd->state.deferred_clear[i].non_att_visible;
+      if (any_non_att) {
+         if (vk_command_buffer_has_error(&cmd->vk) ||
+             cmd->current_cs.gfx != cs ||
+             render->m5_attachments_reach_memory ||
+             render->m5_attachments_alias_image ||
+             !hk_pass_merge_supported(dev->dev.chip)) {
+            hk_commit_carried_non_att_deferred_clears(cmd);
+            if (deferred_color_mask) {
+               cmd->m5_deferred_color.saved_deferred_clear_count =
+                  cmd->state.deferred_clear_count;
+               if (cmd->state.deferred_clear_count) {
+                  memcpy(cmd->m5_deferred_color.saved_deferred_clear,
+                         cmd->state.deferred_clear,
+                         cmd->state.deferred_clear_count *
+                            sizeof(cmd->state.deferred_clear[0]));
+               }
+            }
+         } else {
+            render->carry_non_att_clear_cs = cs;
+            render->carry_non_att_clear_next_seq = cmd->sync.next_seq;
+            render->carry_non_att_clear_alias_gen = carry_alias_gen;
+            render->carry_non_att_clear_active = true;
+            render->carry_non_att_clear_continued = true;
+         }
+      }
+   }
+
    return true;
+}
+
+bool
+hk_m5_pass_merge_begin_ex(struct hk_cmd_buffer *cmd,
+                          const VkRenderingInfo *info,
+                          bool allow_owned_deferred_clear)
+{
+   return hk_m5_pass_merge_begin_full(cmd, info, allow_owned_deferred_clear,
+                                      false);
 }
 
 static bool
@@ -10248,6 +10340,9 @@ hk_agx3_resume_suspended_pass(struct hk_cmd_buffer *cmd,
    render->lazy_clear_pass_cs = NULL;
    render->carried_z_store.cs = NULL;
    render->carry_pending_z_cs = NULL;
+   render->carry_non_att_clear_active = false;
+   render->carry_non_att_clear_continued = false;
+   render->carry_non_att_clear_cs = NULL;
    hk_render_sync_atts(render, info, render->cr.layers, true);
    render->flags = hk_agx3_resumed_render_flags(prev->flags, info->flags);
    render->resumed_in_cb = true;
@@ -11675,18 +11770,20 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    cmd->state.fs2cs.pending = false;
    cmd->state.fs2cs.holds_secondary_state = false;
 
-   if (unlikely(cmd->suspended_pass.valid) &&
-       hk_agx3_resume_suspended_pass(cmd, pRenderingInfo))
-      return;
+   if (!cmd->state.coalescing_clear_vdm) {
+      if (unlikely(cmd->suspended_pass.valid) &&
+          hk_agx3_resume_suspended_pass(cmd, pRenderingInfo))
+         return;
 
-   if (unlikely(cmd->marker_pending.count) && !cmd->pass_merge.valid)
-      hk_marker_pending_new_render(cmd);
-   hk_render_pack_begin(cmd, pRenderingInfo);
+      if (unlikely(cmd->marker_pending.count) && !cmd->pass_merge.valid)
+         hk_marker_pending_new_render(cmd);
+      hk_render_pack_begin(cmd, pRenderingInfo);
+   }
 
    if (unlikely(cmd->pass_merge.valid) &&
        hk_m5_pass_merge_begin(cmd, pRenderingInfo))
       return;
-   if (unlikely(cmd->marker_pending.count))
+   if (!cmd->state.coalescing_clear_vdm && unlikely(cmd->marker_pending.count))
       hk_marker_pending_new_render(cmd);
 
    /* The pass does not continue an open one: do not load what a layout
@@ -12494,7 +12591,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
             pRenderingInfo->pColorAttachments[i].clearValue.color;
       }
       cmd->state.gfx.direct_draw_fast.valid = false;
-   } else {
+   } else if (!cmd->state.coalescing_clear_vdm) {
       hk_m5_superset_clear(cmd);
    }
 
@@ -12942,6 +13039,37 @@ hk_arm_carried_z_store(struct hk_cmd_buffer *cmd,
 }
 
 static inline void
+hk_arm_carried_non_att_deferred_clears(struct hk_cmd_buffer *cmd,
+                                       bool carried_non_att,
+                                       uint64_t alias_gen)
+{
+   if (!carried_non_att)
+      return;
+
+   bool any_non_att = false;
+   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i)
+      any_non_att |= cmd->state.deferred_clear[i].non_att_visible;
+   if (!any_non_att)
+      return;
+
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (vk_command_buffer_has_error(&cmd->vk) || !cmd->current_cs.gfx ||
+       cmd->current_cs.gfx->m5_continued_pass ||
+       cmd->state.gfx.render.m5_attachments_reach_memory ||
+       cmd->state.gfx.render.m5_attachments_alias_image || !dev ||
+       !hk_pass_merge_supported(dev->dev.chip)) {
+      hk_commit_carried_non_att_deferred_clears(cmd);
+      return;
+   }
+
+   cmd->state.gfx.render.carry_non_att_clear_cs = cmd->current_cs.gfx;
+   cmd->state.gfx.render.carry_non_att_clear_next_seq = cmd->sync.next_seq;
+   cmd->state.gfx.render.carry_non_att_clear_alias_gen = alias_gen;
+   cmd->state.gfx.render.carry_non_att_clear_active = true;
+   cmd->state.gfx.render.carry_non_att_clear_continued = false;
+}
+
+static inline void
 hk_cmd_note_alias_fd_image_view(struct hk_cmd_buffer *cmd, VkImageView _iview)
 {
    if (_iview == VK_NULL_HANDLE)
@@ -12959,11 +13087,13 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   if (unlikely(cmd->state.fs2cs.end_held))
-      hk_fs2cs_release_end_slow(cmd, pRenderingInfo, false);
-   hk_copy_pending_drain_keep_markers(cmd);
-   if (unlikely(cmd->marker_pending.count))
-      hk_marker_pending_before_pass(cmd, pRenderingInfo);
+   if (!cmd->state.coalescing_clear_vdm) {
+      if (unlikely(cmd->state.fs2cs.end_held))
+         hk_fs2cs_release_end_slow(cmd, pRenderingInfo, false);
+      hk_copy_pending_drain_keep_markers(cmd);
+      if (unlikely(cmd->marker_pending.count))
+         hk_marker_pending_before_pass(cmd, pRenderingInfo);
+   }
 
    hk_cmd_mark_gfx_used(cmd);
    for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; ++i) {
@@ -12991,7 +13121,9 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    const bool dual_store_cand =
       prev_ds.cs != NULL && !cmd->in_meta &&
       cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
-      !cmd->state.deferred_clear_count &&
+      (!cmd->state.deferred_clear_count ||
+       (hk_deferred_clears_all_kept_vdms(cmd) &&
+        !hk_deferred_clears_overlap_rendering(cmd, pRenderingInfo))) &&
       !(pRenderingInfo->flags & (VK_RENDERING_SUSPENDING_BIT |
                                  VK_RENDERING_RESUMING_BIT)) &&
       !pRenderingInfo->viewMask && pRenderingInfo->layerCount == 1 &&
@@ -13007,8 +13139,10 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    if (likely(!cmd->state.deferred_clear_count)) {
       /* Before the pass records anything: what the pass may take from a depth
        * layer that holds one value, and what its attachments write. */
-      hk_cclear_begin_rendering(cmd, pRenderingInfo);
-      hk_zclear_begin_rendering(cmd, pRenderingInfo);
+      if (!cmd->state.coalescing_clear_vdm) {
+         hk_cclear_begin_rendering(cmd, pRenderingInfo);
+         hk_zclear_begin_rendering(cmd, pRenderingInfo);
+      }
       hk_begin_rendering(commandBuffer, pRenderingInfo);
       hk_arm_carried_z_store(cmd, &carried_z);
       if (cmd->state.pending_dual_store.copy_pass_active &&
@@ -13018,8 +13152,10 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          cmd->state.pending_dual_store.cs = NULL;
          cmd->state.pending_dual_store.copy_pass_active = false;
       }
-      cmd->cclear.pending_count = 0;
-      cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
+      if (!cmd->state.coalescing_clear_vdm) {
+         cmd->cclear.pending_count = 0;
+         cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
+      }
       cmd->undef_contents.count = 0;
       return;
    }
@@ -13027,26 +13163,41 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    /* If every pending deferred clear belongs solely to the kept clear-only
     * VDM stream open in cmd->pass_merge, try continuing that stream directly
     * via pass merge before falling back to deferred-clear absorption/flush.
-    * Under VK_KHR_unified_image_layouts (VK_IMAGE_LAYOUT_GENERAL),
-    * hk_take_deferred_clears() otherwise keeps the empty VDM alongside a
-    * second full-screen render pass. */
-   if (cmd->pass_merge.valid &&
-       hk_deferred_clears_owned_by_vdm_unexposed(cmd, cmd->pass_merge.cs) &&
-       hk_m5_pass_merge_begin_ex(cmd, pRenderingInfo, true)) {
-      hk_render_pack_begin(cmd, pRenderingInfo);
-      hk_zclear_begin_rendering(cmd, pRenderingInfo);
-      hk_arm_carried_z_store(cmd, &carried_z);
-      cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
-      cmd->undef_contents.count = 0;
-      return;
+    * Likewise, if a drawing pass carried pre-existing kept clear VDMs across
+    * itself and the next pass merges into that drawing pass without touching
+    * those clears, keep those VDMs deferred across the merge (validating any
+    * non_att_visible entries against the merged pass at EndRendering) so
+    * neither pass merge nor subsequent clear absorption regresses. */
+   if (cmd->pass_merge.valid) {
+      const bool owned_merge =
+         hk_deferred_clears_owned_by_vdm_unexposed(cmd, cmd->pass_merge.cs);
+      const bool kept_vdm_merge =
+         !owned_merge && cmd->pass_merge.cs &&
+         cmd->pass_merge.cs->stats.cmds > 0 &&
+         hk_deferred_clears_all_kept_vdms(cmd) &&
+         !hk_deferred_clears_overlap_rendering(cmd, pRenderingInfo);
+      if ((owned_merge || kept_vdm_merge) &&
+          hk_m5_pass_merge_begin_full(cmd, pRenderingInfo, owned_merge,
+                                      kept_vdm_merge)) {
+         hk_render_pack_begin(cmd, pRenderingInfo);
+         hk_cclear_begin_rendering(cmd, pRenderingInfo);
+         hk_zclear_begin_rendering(cmd, pRenderingInfo);
+         hk_arm_carried_z_store(cmd, &carried_z);
+         cmd->cclear.pending_count = 0;
+         cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
+         cmd->undef_contents.count = 0;
+         return;
+      }
    }
 
    /* Attachments that take a deferred clear as their load-op clear, then
-    * flush any remaining deferred clears that conflict with this pass or
-    * became visible to non-attachment stages (disjoint kept-VDM clears stay
-    * deferred so consecutive ClearRTV passes accumulate). Non-VDM clears
-    * taken under GENERAL or non-attachment barriers are flushed into isolated
-    * CDM stream(s) so hk_CmdEndRendering2KHR() can drop them if unused. */
+    * flush any remaining deferred clears that conflict with this pass (disjoint
+    * kept-VDM clears, including non-aliasing non_att_visible clears validated
+    * against this pass's descriptor read bloom at hk_CmdEndRendering2KHR(),
+    * stay deferred so consecutive ClearRTV passes accumulate across barriers
+    * and subsequent passes). Non-VDM clears taken under GENERAL or
+    * non-attachment barriers are flushed into isolated CDM stream(s) so
+    * hk_CmdEndRendering2KHR() can drop them if unused. */
    VkRenderingInfo info;
    VkRenderingAttachmentInfo color[HK_MAX_RTS], depth, stencil;
    struct hk_lazy_clear_vdm_list lazy_clears;
@@ -13055,7 +13206,14 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    const VkRenderingInfo *taken = hk_take_deferred_clears_full(
       cmd, pRenderingInfo, &info, color, &depth, &stencil, &lazy_clears,
       lazy_fills, &lazy_fill_count);
-   const bool flushed_fill = hk_flush_deferred_clears_for_render(cmd, taken);
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const uint64_t carry_alias_gen =
+      (cmd->state.deferred_clear_count && dev)
+         ? __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST)
+         : 0;
+   bool carried_non_att = false;
+   const bool flushed_fill =
+      hk_flush_deferred_clears_for_render_ex(cmd, taken, &carried_non_att);
    if (lazy_fill_count) {
       if (unlikely(cmd->marker_pending.count) &&
           cmd->marker_pending.before_render)
@@ -13076,7 +13234,17 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       cmd->state.gfx.render.lazy_clear_pass_cs = cmd->current_cs.gfx;
       cmd->state.gfx.render.lazy_clear_pass_next_seq = cmd->sync.next_seq;
    }
+   hk_arm_carried_non_att_deferred_clears(cmd, carried_non_att,
+                                          carry_alias_gen);
    hk_arm_carried_z_store(cmd, &carried_z);
+   if (cmd->state.pending_dual_store.copy_pass_active &&
+       (flushed_fill || lazy_fill_count || !cmd->current_cs.gfx ||
+        cmd->current_cs.gfx == prev_ds.cs ||
+        cmd->current_cs.gfx->node.prev != &prev_ds.cs->node ||
+        cmd->current_cs.gfx->m5_continued_pass)) {
+      cmd->state.pending_dual_store.cs = NULL;
+      cmd->state.pending_dual_store.copy_pass_active = false;
+   }
    cmd->cclear.pending_count = 0;
    cmd->zclear.pending.use = HK_ZCLEAR_USE_NONE;
    cmd->undef_contents.count = 0;
@@ -13147,11 +13315,13 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
 
    /* Nothing more is drawn in this pass: the load-op clears of a pass that
     * ends empty may fill depth layers (struct hk_zclear_state). */
-   if (cmd->zclear.pass_depth)
+   if (!cmd->state.coalescing_clear_vdm && cmd->zclear.pass_depth)
       cmd->zclear.pass_depth--;
 
+   bool fs2cs_executed = false;
    if (unlikely(cmd->state.fs2cs.pending)) {
-      if (!hk_fs2cs_execute_pending(cmd))
+      fs2cs_executed = hk_fs2cs_execute_pending(cmd);
+      if (!fs2cs_executed)
          hk_fs2cs_flush_pending_slow(cmd);
    }
    hk_fs2cs_end_deferred_cdm(cmd);
@@ -13492,6 +13662,16 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
 
    const bool had_aux_cdm =
       cmd->current_cs.pre_gfx != NULL || cmd->current_cs.post_gfx != NULL;
+   const bool empty_carry_pass =
+      render->carry_non_att_clear_active && cs &&
+      cs == render->carry_non_att_clear_cs && cs->stats.cmds == 0 &&
+      !cs->m5_continued_pass &&
+      cmd->sync.next_seq == render->carry_non_att_clear_next_seq &&
+      !had_aux_cdm && !vk_command_buffer_has_error(&cmd->vk) &&
+      !(cs->sync.kind & HK_SYNC_GFX_MEM) && !cs->m5_shader_writes_memory &&
+      !render->barrier_shader_writes &&
+      !render->m5_attachments_reach_memory &&
+      !render->m5_attachments_alias_image;
 
    perf_debug(cmd, "End rendering");
    if (!hk_cmd_buffer_end_graphics_ex(cmd, true))
@@ -13778,6 +13958,31 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       }
    }
 
+   hk_finish_carried_non_att_deferred_clears(cmd, cs, had_aux_cdm, need_resolve,
+                                             empty_carry_pass);
+   bool pass_left_stream = fs2cs_executed;
+   if (!pass_left_stream && cs) {
+      bool cs_is_deferred_clear = false;
+      for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+         if (cmd->state.deferred_clear[i].vdm_cs == cs) {
+            cs_is_deferred_clear = true;
+            break;
+         }
+      }
+      pass_left_stream = !cs_is_deferred_clear;
+   }
+   if (pass_left_stream) {
+      for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+         struct hk_cs *vdm = cmd->state.deferred_clear[i].vdm_cs;
+         if (!vdm || !cmd->state.deferred_clear[i].non_att_visible)
+            continue;
+         for (unsigned j = 0; j < cmd->state.deferred_clear_count; ++j) {
+            if (cmd->state.deferred_clear[j].vdm_cs == vdm)
+               cmd->state.deferred_clear[j].carried_across_draw = true;
+         }
+      }
+   }
+
    if (continuable || !rpack_refusal)
       hk_copy_rendering_state(&merge->render, render);
    if (suspend_resumable)
@@ -13837,6 +14042,9 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    if (!agx_chip_agx3_path(chip))
       hk_sync_barrier(cmd, HK_SYNC_GFX, HK_SYNC_GFX_FRAG);
 
+   if (unlikely(cmd->state.evicted_carry_clear_count))
+      hk_coalesce_evicted_deferred_clears(cmd, "carried clear evict");
+
    if (suspend_resumable && cs && cs->end == end_before &&
        !vk_command_buffer_has_error(&cmd->vk)) {
       susp->cs = cs;
@@ -13863,8 +14071,10 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    const bool cs_deferred = cmd->state.deferred_clear_count != 0;
    const bool cs_owns_deferred =
       cs_alive && hk_deferred_clears_owned_by_vdm(cmd, cs);
+   const bool cs_kept_deferred =
+      cs_alive && cs->stats.cmds > 0 && hk_deferred_clears_all_kept_vdms(cmd);
    if (continuable && !need_resolve && cs_alive &&
-       (!cs_deferred || cs_owns_deferred) &&
+       (!cs_deferred || cs_owns_deferred || cs_kept_deferred) &&
        cs->end == end_before && !vk_command_buffer_has_error(&cmd->vk)) {
       merge->cs = cs;
       merge->resume_current = resume_current;
@@ -13886,28 +14096,36 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       merge->order = cs->m5_order;
       merge->valid = true;
    }
-   cmd->m5_superset.tracking = false;
-   if (!(merge->valid && superset_same_cs && !cs_deferred))
-      hk_m5_superset_clear(cmd);
-   const bool rpack_cs_alive =
-      cs_alive || hk_render_pack_tail_cs_alive(cmd, cs);
-   /* The render state is cleared by now; the candidate kept a copy. */
-   hk_render_pack_end(cmd, rpack_cs_alive ? cs : NULL, &merge->render,
-                      rpack_refusal                 ? rpack_refusal
-                      : need_resolve                ? "resolve"
-                      : !rpack_cs_alive             ? "no draws"
-                      : cs_deferred                 ? "deferred clear"
-                      : cs->end != end_before ||
-                            vk_command_buffer_has_error(&cmd->vk)
-                         ? "stream"
-                         : NULL);
-   if (empty_fixup_cand && !need_resolve &&
-       list_is_empty(&cmd->control_streams) &&
-       !cmd->state.deferred_clear_count &&
-       !vk_command_buffer_has_error(&cmd->vk)) {
-      cmd->render_pack.empty_resume = sr_flags == VK_RENDERING_RESUMING_BIT;
-      cmd->render_pack.empty_suspend = sr_flags == VK_RENDERING_SUSPENDING_BIT;
-      cmd->render_pack.empty_pass = empty_fixup_pass;
+   if (!cmd->state.coalescing_clear_vdm) {
+      cmd->m5_superset.tracking = false;
+      if (!(merge->valid && superset_same_cs &&
+            (!cs_deferred || cs_kept_deferred)))
+         hk_m5_superset_clear(cmd);
+      const bool rpack_cs_alive =
+         cs_alive || hk_render_pack_tail_cs_alive(cmd, cs);
+      const bool rpack_kept_deferred =
+         rpack_cs_alive && cs->stats.cmds > 0 &&
+         hk_deferred_clears_all_kept_vdms(cmd);
+      /* The render state is cleared by now; the candidate kept a copy. */
+      hk_render_pack_end(cmd, rpack_cs_alive ? cs : NULL, &merge->render,
+                         rpack_refusal                         ? rpack_refusal
+                         : need_resolve                        ? "resolve"
+                         : !rpack_cs_alive                     ? "no draws"
+                         : (cs_deferred && !rpack_kept_deferred)
+                            ? "deferred clear"
+                         : cs->end != end_before ||
+                               vk_command_buffer_has_error(&cmd->vk)
+                            ? "stream"
+                            : NULL);
+      if (empty_fixup_cand && !need_resolve &&
+          list_is_empty(&cmd->control_streams) &&
+          !cmd->state.deferred_clear_count &&
+          !vk_command_buffer_has_error(&cmd->vk)) {
+         cmd->render_pack.empty_resume = sr_flags == VK_RENDERING_RESUMING_BIT;
+         cmd->render_pack.empty_suspend =
+            sr_flags == VK_RENDERING_SUSPENDING_BIT;
+         cmd->render_pack.empty_pass = empty_fixup_pass;
+      }
    }
 
    if (need_resolve) {
@@ -14139,7 +14357,9 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_cs *cs = p.cs;
 
-   if (cmd->in_meta || cmd->state.deferred_clear_count ||
+   if (cmd->in_meta ||
+       (cmd->state.deferred_clear_count &&
+        !hk_deferred_clears_all_kept_vdms(cmd)) ||
        cmd->state.uses_events ||
        cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
        cmd->current_cs.post_gfx || cmd->state.oq_pending_render ||
@@ -14157,6 +14377,9 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
 
    VK_FROM_HANDLE(hk_image, src_image, info->srcImage);
    VK_FROM_HANDLE(hk_image, dst_image, info->dstImage);
+   if (cmd->state.deferred_clear_count &&
+       hk_deferred_clears_overlap_image(cmd, dst_image))
+      return false;
    const VkImageCreateFlags unsafe_flags =
       VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
@@ -14282,7 +14505,9 @@ hk_try_fold_image_copy(struct hk_cmd_buffer *cmd,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_cs *cs = p.cs;
 
-   if (cmd->in_meta || cmd->state.deferred_clear_count ||
+   if (cmd->in_meta ||
+       (cmd->state.deferred_clear_count &&
+        !hk_deferred_clears_all_kept_vdms(cmd)) ||
        cmd->state.uses_events ||
        cmd->current_cs.gfx || cmd->current_cs.pre_gfx ||
        cmd->current_cs.post_gfx || cmd->state.oq_pending_render ||
@@ -14300,6 +14525,9 @@ hk_try_fold_image_copy(struct hk_cmd_buffer *cmd,
 
    VK_FROM_HANDLE(hk_image, src_image, info->srcImage);
    VK_FROM_HANDLE(hk_image, dst_image, info->dstImage);
+   if (cmd->state.deferred_clear_count &&
+       hk_deferred_clears_overlap_image(cmd, dst_image))
+      return false;
    if (src_image != p.src_image || !hk_dual_store_image_eligible(src_image) ||
        !hk_dual_store_image_eligible(dst_image) ||
        src_image->vk.format != p.src_format ||

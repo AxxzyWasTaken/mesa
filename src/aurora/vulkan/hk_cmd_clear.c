@@ -488,8 +488,14 @@ hk_clear_deferred_batch_with_render(
 
    const unsigned saved_dc_count = cmd->state.deferred_clear_count;
    const struct hk_pending_z_store saved_pending_z = cmd->state.pending_z_store;
+   const struct hk_pending_msaa_resolve saved_pending_resolve =
+      cmd->state.pending_msaa_resolve;
+   const struct hk_pending_dual_store saved_pending_dual =
+      cmd->state.pending_dual_store;
    const struct hk_pass_merge_candidate saved_pass_merge = cmd->pass_merge;
    const uint32_t saved_undef_count = cmd->undef_contents.count;
+   const uint32_t saved_oq_begin_seq =
+      cmd->used_gfx ? cmd->state.gfx.occlusion.begin_render_seq : UINT32_MAX;
    struct list_head *const before_new = cmd->control_streams.prev;
 
    cmd->state.deferred_clear_count = 0;
@@ -540,8 +546,12 @@ hk_clear_deferred_batch_with_render(
    cmd->state.coalescing_clear_vdm = false;
    cmd->state.deferred_clear_count = saved_dc_count;
    cmd->state.pending_z_store = saved_pending_z;
+   cmd->state.pending_msaa_resolve = saved_pending_resolve;
+   cmd->state.pending_dual_store = saved_pending_dual;
    cmd->pass_merge = saved_pass_merge;
    cmd->undef_contents.count = saved_undef_count;
+   if (cmd->used_gfx)
+      cmd->state.gfx.occlusion.begin_render_seq = saved_oq_begin_seq;
 
    if (vk_command_buffer_has_error(&cmd->vk) ||
        before_new->next == &cmd->control_streams ||

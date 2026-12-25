@@ -1682,6 +1682,15 @@ struct hk_rendering_state {
    struct hk_cs *carry_pending_z_cs;
    uint32_t carry_pending_z_next_seq;
 
+   /* Non-attachment-visible kept clear-only VDMs carried across this disjoint
+    * render pass while validating at hk_CmdEndRendering2KHR() that no shader
+    * in this pass read them via descriptors. */
+   struct hk_cs *carry_non_att_clear_cs;
+   uint32_t carry_non_att_clear_next_seq;
+   uint64_t carry_non_att_clear_alias_gen;
+   bool carry_non_att_clear_active;
+   bool carry_non_att_clear_continued;
+
    struct hk_render_copy_1to1 copy_1to1;
 
    /* Keep color_att last so hk_CmdBeginRendering() can zero only the prefix
@@ -6270,6 +6279,7 @@ struct hk_cmd_buffer {
       VkSubpassContents subpass_contents;
 
       uint8_t deferred_clear_count;
+      uint8_t evicted_carry_clear_count;
       bool deferred_clear_flushing;
       /* Flushing deferred clears at vkEndCommandBuffer(), where no subsequent
        * commands can interleave writes before the emitted fast clear. */
@@ -6433,6 +6443,12 @@ struct hk_cmd_buffer {
           * TRANSFER_DST_OPTIMAL) when deferred and no subsequent barrier in
           * this command buffer exposed it to a storage-capable layout. */
          bool layout_hidden;
+         /* True once this kept clear-only VDM has been carried across at least
+          * one non-deferred render pass (drawing, FS2CS, or non-deferred empty
+          * pass): leave its VDM in place on AGX3B rather than unkeeping it into
+          * a post-pass CDM fill that would add a barrier on the intervening
+          * pass. */
+         bool carried_across_draw;
          /* Finalized clear-only VDM stream kept alive when an empty clear
           * pass, or on M5 vkCmdClear*Image() of a compressed image, is
           * deferred on native AGX3 / M5. Dropped if every cleared
@@ -6443,6 +6459,10 @@ struct hk_cmd_buffer {
          struct hk_cs *vdm_cs;
          struct hk_sync_dep gfx_dep[HK_SYNC_NUM_SQ];
       } deferred_clear[HK_MAX_DEFERRED_CLEARS];
+      /* Carried kept-VDM clears evicted during an active render pass (e.g.
+       * descriptor read/UAB/mem-write, mid-pass split, or pass-merge commit),
+       * drained through in-place VDM coalescing once the pass exits sync.in_pass. */
+      struct hk_deferred_clear evicted_carry_clears[HK_MAX_DEFERRED_CLEARS];
 
       /* AGX3: the last ended single-stream multisample render pass stored one
        * active colour attachment without resolving it. An immediately following
@@ -8266,9 +8286,27 @@ void hk_flush_deferred_clears_before_render(struct hk_cmd_buffer *cmd);
  * WAW-ordered to non-attachment stages, have no kept VDM stream, or overflow
  * the deferred-clear array; disjoint kept-VDM clears stay deferred across
  * vkCmdBeginRendering so back-to-back ClearRTV passes accumulate and absorb
- * into the following multi-RT pass (or batch into one CDM stream at EndCB). */
+ * into the following multi-RT pass (or batch into one CDM stream at EndCB).
+ * When `carried_non_att_out` is non-NULL, non-aliasing kept-VDM entries marked
+ * `non_att_visible` may also stay deferred across a disjoint primary render
+ * pass, with the caller arming end-of-pass read-bloom validation. */
+bool hk_flush_deferred_clears_for_render_ex(struct hk_cmd_buffer *cmd,
+                                            const VkRenderingInfo *info,
+                                            bool *carried_non_att_out);
 bool hk_flush_deferred_clears_for_render(struct hk_cmd_buffer *cmd,
                                          const VkRenderingInfo *info);
+bool hk_deferred_clears_overlap_rendering(const struct hk_cmd_buffer *cmd,
+                                          const VkRenderingInfo *info);
+bool hk_deferred_clears_overlap_image(const struct hk_cmd_buffer *cmd,
+                                      const struct hk_image *image);
+bool hk_deferred_clears_can_carry_non_att(struct hk_cmd_buffer *cmd);
+void hk_finish_carried_non_att_deferred_clears(struct hk_cmd_buffer *cmd,
+                                               struct hk_cs *cs,
+                                               bool had_aux_cdm,
+                                               bool need_resolve,
+                                               bool empty_carry_pass);
+void hk_coalesce_evicted_deferred_clears(struct hk_cmd_buffer *cmd,
+                                         const char *why);
 void hk_flush_lazy_deferred_clears(struct hk_cmd_buffer *cmd,
                                    const struct hk_deferred_clear *lazy_fills,
                                    unsigned lazy_fill_count,
@@ -8383,6 +8421,75 @@ hk_deferred_clears_owned_by_vdm_unexposed(const struct hk_cmd_buffer *cmd,
          return false;
    }
    return true;
+}
+
+/* Whether every pending deferred clear in `cmd` is already embodied by a
+ * finalized kept clear-only graphics VDM stream (and at least one entry is
+ * pending). */
+static inline bool
+hk_deferred_clears_all_kept_vdms(const struct hk_cmd_buffer *cmd)
+{
+   if (!cmd || !cmd->state.deferred_clear_count)
+      return false;
+   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+      if (!cmd->state.deferred_clear[i].vdm_cs ||
+          !cmd->state.deferred_clear[i].from_gfx)
+         return false;
+   }
+   return true;
+}
+
+static inline void
+hk_queue_evicted_deferred_clear(struct hk_cmd_buffer *cmd,
+                                const struct hk_deferred_clear *e)
+{
+   if (e->vdm_cs &&
+       cmd->state.evicted_carry_clear_count < HK_MAX_DEFERRED_CLEARS)
+      cmd->state.evicted_carry_clears[cmd->state.evicted_carry_clear_count++] =
+         *e;
+}
+
+/* Commit all carried non-attachment-visible deferred clears (and any sibling
+ * entries sharing their kept VDM stream) in place in control_streams by
+ * evicting them from deferred_clear[] without dropping their VDM streams, and
+ * queue them for post-pass in-place VDM coalescing. */
+static inline void
+hk_commit_carried_non_att_deferred_clears(struct hk_cmd_buffer *cmd)
+{
+   const unsigned count = cmd->state.deferred_clear_count;
+   if (!count)
+      return;
+
+   bool evict[HK_MAX_DEFERRED_CLEARS] = {false};
+   bool any = false;
+   for (unsigned i = 0; i < count; ++i) {
+      if (cmd->state.deferred_clear[i].non_att_visible) {
+         evict[i] = true;
+         any = true;
+      }
+   }
+   if (!any)
+      return;
+
+   for (unsigned i = 0; i < count; ++i) {
+      if (!evict[i] || !cmd->state.deferred_clear[i].vdm_cs)
+         continue;
+      struct hk_cs *vdm = cmd->state.deferred_clear[i].vdm_cs;
+      for (unsigned j = 0; j < count; ++j) {
+         if (cmd->state.deferred_clear[j].vdm_cs == vdm)
+            evict[j] = true;
+      }
+   }
+
+   unsigned kept = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      if (evict[i]) {
+         hk_queue_evicted_deferred_clear(cmd, &cmd->state.deferred_clear[i]);
+         continue;
+      }
+      cmd->state.deferred_clear[kept++] = cmd->state.deferred_clear[i];
+   }
+   cmd->state.deferred_clear_count = kept;
 }
 
 void hk_flush_query_resets(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
@@ -10178,6 +10285,12 @@ hk_cmd_buffer_end_graphics_ex(struct hk_cmd_buffer *cmd, bool final_end)
          cmd->state.gfx.render.lazy_clear_pass_cs = NULL;
          cmd->state.gfx.render.carried_z_store.cs = NULL;
          cmd->state.gfx.render.carry_pending_z_cs = NULL;
+         if (cmd->state.gfx.render.carry_non_att_clear_active) {
+            hk_commit_carried_non_att_deferred_clears(cmd);
+            cmd->state.gfx.render.carry_non_att_clear_active = false;
+            cmd->state.gfx.render.carry_non_att_clear_continued = false;
+            cmd->state.gfx.render.carry_non_att_clear_cs = NULL;
+         }
       }
    }
 
