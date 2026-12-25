@@ -2216,14 +2216,27 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
    const struct hk_conditional_render_state primary_conditional =
       cmd->state.conditional;
    const struct hk_pending_dual_store saved_dual_store =
-      (!cmd->state.deferred_clear_count && !primary_conditional.active &&
+      ((!cmd->state.deferred_clear_count ||
+        hk_deferred_clears_all_kept_vdms(cmd)) &&
+       !primary_conditional.active &&
        cmd->state.pending_dual_store.cs != NULL)
          ? cmd->state.pending_dual_store
          : (struct hk_pending_dual_store){0};
 
-   hk_flush_deferred_clears(cmd);
-   if (saved_dual_store.cs)
-      cmd->state.pending_dual_store = saved_dual_store;
+   /* Inside an active render pass without conditional rendering,
+    * hk_CmdBeginRendering() already flushed every conflicting or non-VDM
+    * deferred clear via hk_flush_deferred_clears_for_render_ex().  Replaying
+    * the secondary's command queue through `disp` runs
+    * hk_barrier_deferred_clears() on any in-pass barrier and updates
+    * cs->m5_read_img_view_bloom on every draw, while hk_end_rendering()
+    * validates carried non_att_visible clears against that bloom and keeps
+    * pass-merge / render-pack active via cs_kept_deferred. */
+   if (!cmd->sync.in_pass || primary_conditional.active ||
+       !hk_deferred_clears_all_kept_vdms(cmd)) {
+      hk_flush_deferred_clears(cmd);
+      if (saved_dual_store.cs)
+         cmd->state.pending_dual_store = saved_dual_store;
+   }
    if (cmd->current_cs.cs) {
       cmd->state.cs.cdm_barrier_full_needed = true;
       cmd->state.cs.cdm_barrier_war_only = false;
@@ -17242,8 +17255,7 @@ hk_flush_deferred_clears_for_render_ex(struct hk_cmd_buffer *cmd,
       cmd->state.deferred_clear_count + pass_atts > HK_MAX_DEFERRED_CLEARS;
    const bool allow_carry_non_att =
       carried_non_att_out != NULL && dev != NULL && !capacity_blocks_carry &&
-      hk_pass_merge_supported(dev->dev.chip) && hk_sync_image_class(cmd) &&
-      !(info->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+      hk_pass_merge_supported(dev->dev.chip) && hk_sync_image_class(cmd);
 
    const unsigned count = cmd->state.deferred_clear_count;
    bool flush[HK_MAX_DEFERRED_CLEARS] = {false};
@@ -17252,8 +17264,9 @@ hk_flush_deferred_clears_for_render_ex(struct hk_cmd_buffer *cmd,
       /* Only clears of render passes add up over the passes after them. One
        * that vkCmdClear*Image() made is for the pass that comes next. Kept
        * clear-only VDMs marked non_att_visible may also stay deferred across a
-       * disjoint primary render pass and be validated against its descriptor
-       * read bloom at hk_CmdEndRendering2KHR(). */
+       * disjoint primary render pass (including secondary-CB contents) and be
+       * validated against its descriptor read bloom at
+       * hk_CmdEndRendering2KHR(). */
       if (!e->vdm_cs || !e->from_gfx ||
           hk_deferred_clear_overlaps_rendering(e, info) ||
           (e->non_att_visible &&
@@ -17682,8 +17695,7 @@ hk_take_deferred_clears_full(struct hk_cmd_buffer *cmd,
       lazy_out != NULL && dev != NULL &&
       cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
       !(info->flags & (VK_RENDERING_SUSPENDING_BIT |
-                       VK_RENDERING_RESUMING_BIT |
-                       VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) &&
+                       VK_RENDERING_RESUMING_BIT)) &&
       hk_sync_image_class(cmd);
    const bool allow_lazy_fill =
       pass_lazy_ok && lazy_fills_out != NULL && lazy_fill_count_out != NULL;
