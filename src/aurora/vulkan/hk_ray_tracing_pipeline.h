@@ -60,24 +60,27 @@ struct hk_ray_tracing_pipeline {
    struct hk_rt_stage_nir **stages;
    struct hk_ray_tracing_group *groups;
 
-   /* The compiled megakernel.  NULL on G17P and M5, which compile per-raygen
-    * kernels instead, and for a pipeline library, which is never executable. */
+   /* The compiled megakernel.  NULL on admitted chips (which compile per-raygen
+    * kernels instead) and for a pipeline library, which is never executable. */
    struct hk_api_shader *shader;
 
    /*
-    * On G17P and M5, one compute kernel per ray-generation group.  Each kernel
-    * inlines only its own raygen plus every hit/miss/intersection/callable
-    * stage reachable through the shader binding table; vkCmdTraceRays selects
-    * the kernel on the GPU from the raygen record's group handle
-    * (hk_cmd_trace_rays.c), because the record's contents are only required to
-    * be valid at execution time.  Empty elsewhere and for a pipeline library,
-    * which is never executable.
+    * On admitted chips (including G17P, M5, and G18G), one compute kernel per
+    * ray-generation group.  Each kernel inlines only its own raygen plus every
+    * hit/miss/intersection/callable stage reachable through the shader binding
+    * table; vkCmdTraceRays selects the kernel on the GPU from the raygen
+    * record's group handle (hk_cmd_trace_rays.c), because the record's contents
+    * are only required to be valid at execution time.  Empty elsewhere and for
+    * a pipeline library, which is never executable.
     */
    uint32_t kernel_count;
    struct hk_rt_kernel {
       struct hk_api_shader *shader;
       /* The hk_ray_tracing_group_handle::index this kernel's raygen answers to. */
       uint32_t raygen_handle_index;
+      /* Non-zero on G18G when this kernel's RT call stack is backed by a
+       * device-global buffer (stride bytes per concurrent thread slot). */
+      uint32_t global_stack_stride;
    } *kernels;
 
    /* What the kernels reserve above their own frame (maximum over kernels),

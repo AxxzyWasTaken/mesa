@@ -1598,8 +1598,8 @@ TEST(M5ComputeRegisterRetry, StraightLineSpillMultiTierLadder)
 }
 
 /* End-to-end compile check: a high-pressure RT compute kernel with straight-line
- * live values across a traversal loop compiles cleanly on G17C (reclaiming
- * high occupancy through the straight-spill ladder), G18G, and G16G. */
+ * live values across a traversal loop compiles cleanly on G17C and G18G
+ * (reclaiming high occupancy through the straight-spill ladder) and G16G. */
 TEST(M5ComputeRegisterRetry, StraightLineSpillCompileSafetyAcrossTargets)
 {
    glsl_type_singleton_init_or_ref();
@@ -1692,12 +1692,48 @@ TEST(M5ComputeRegisterRetry, StraightLineSpillCompileSafetyAcrossTargets)
          << agx_last_compile_refusal();
       EXPECT_TRUE(part.info.uses_ray_traversal);
       EXPECT_LE(part.info.nr_gprs, t.max_regs);
-      if (t.chip == AGX_CHIP_G17C) {
+      if (t.chip == AGX_CHIP_G17C || t.chip == AGX_CHIP_G18G) {
          EXPECT_LE(part.info.nr_gprs, 160u);
       }
 
       free(part.binary);
       ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}
+
+/* End-to-end compile check: a spilling compute shader on G18G exercises the
+ * compute_spill_remat pressure-first trial safely without exceeding the
+ * AGX3D register file or scratch limits, matching M5 (G17C) behavior. */
+TEST(M5ComputeRegisterRetry, G18GSpillingComputePressureFirstParity)
+{
+   glsl_type_singleton_init_or_ref();
+
+   for (enum agx_chip chip : {AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      nir_shader *nir = build_agx3c_sampled_compute_nir(4, 90);
+      ASSERT_NE(nir, nullptr);
+
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.has_scratch = true;
+      key.optional_spills = true;
+      key.max_scratch_B = 4096;
+      key.no_preamble = true;
+      key.reserved_preamble = 16;
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(nir, &key, &part))
+         << agx_last_compile_refusal();
+      EXPECT_LE(part.info.nr_gprs,
+                chip == AGX_CHIP_G18G ? (unsigned)AGX3D_NUM_REGS
+                                      : (unsigned)AGX3C_NUM_REGS);
+      EXPECT_LE(part.info.scratch_size, key.max_scratch_B);
+      EXPECT_LE(part.info.nr_gprs, 160u);
+
+      free(part.binary);
+      ralloc_free(nir);
    }
 
    glsl_type_singleton_decref();

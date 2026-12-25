@@ -1706,7 +1706,6 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * machines. */
    if (dev->vk.enabled_extensions.KHR_ray_tracing_pipeline &&
        agx_chip_is_admitted(dev->dev.chip) &&
-       !agx_chip_is_agx3d(dev->dev.chip) &&
        dev->vk.alloc.pfnAllocation == vk_default_allocator()->pfnAllocation) {
       unsigned workers = 1;
       uint64_t total_ram_B = 0;

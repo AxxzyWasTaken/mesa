@@ -1496,6 +1496,31 @@ main(void)
       check_pipeline(16, 4);
    }
 
+   /* G18G (M6): verify per-raygen shared trace sites stay functionally
+    * identical to the C reference across payload layouts and box groups. */
+   dev.dev.chip = AGX_CHIP_G18G;
+   dev.m5_native_as = true;
+   dev.gen1_native_rq = false;
+   for (unsigned variant = 0; variant < 8; ++variant) {
+      memset(&test, 0, sizeof(test));
+      test.one_payload = variant & 1;
+      test.wide = variant & 2;
+      test.boxes = variant & 4;
+      test.reports = 1;
+
+      test.callee_length = 4;
+      check_pipeline(64, test.boxes ? 5 : 4);
+
+      test.callee_length = 4000;
+      check_pipeline(64, 1);
+   }
+   memset(&test, 0, sizeof(test));
+   test.callee_length = 4000;
+   test.raygen_length = 2000;
+   check_pipeline(16, 1);
+   test.raygen_length = 40000;
+   check_pipeline(16, 4);
+
    dev.dev.chip = AGX_CHIP_G13G;
    dev.m5_native_as = dev.gen1_native_rq = false;
    check_software_locals();

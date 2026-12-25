@@ -1705,6 +1705,52 @@ test_g17p_per_raygen_specialization(void)
       destroy(p);
    }
 
+   /* G18G (M6) also compiles one kernel per raygen group (both inlined depth 1
+    * and continuation depth 4) with warm cache restoration of all kernels. */
+   const bool saved_m5_as = dev.m5_native_as;
+   dev.dev.chip = AGX_CHIP_G18G;
+   dev.m5_native_as = true;
+   for (unsigned d = 0; d < 2; ++d) {
+      VkRayTracingPipelineCreateInfoKHR ci = info(0);
+      ci.stageCount = ARRAY_SIZE(stages);
+      ci.pStages = stages;
+      ci.groupCount = ARRAY_SIZE(groups);
+      ci.pGroups = groups;
+      ci.maxPipelineRayRecursionDepth = depths[d];
+
+      VkPipeline p;
+      unsigned b = backends;
+      CHECK(create(pch, &ci, &p) == VK_SUCCESS);
+      CHECK(backends == b + 2 && last_calls == 0);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
+      CHECK(rt(p)->kernels[0].raygen_handle_index ==
+            rt(p)->groups[0].handle.index);
+      CHECK(rt(p)->kernels[1].raygen_handle_index ==
+            rt(p)->groups[1].handle.index);
+      CHECK(rt(p)->kernels[0].raygen_handle_index !=
+            rt(p)->kernels[1].raygen_handle_index);
+      CHECK(rt(p)->global_stack_stride == 0 &&
+            rt(p)->kernels[0].global_stack_stride == 0 &&
+            rt(p)->kernels[1].global_stack_stride == 0);
+      destroy(p);
+
+      ci.flags = FAIL;
+      unsigned t = translations, r = restored;
+      b = backends;
+      CHECK(create(pch, &ci, &p) == VK_SUCCESS);
+      CHECK(translations == t && backends == b && restored == r + 2);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
+      CHECK(rt(p)->kernels[0].raygen_handle_index ==
+            rt(p)->groups[0].handle.index);
+      CHECK(rt(p)->kernels[1].raygen_handle_index ==
+            rt(p)->groups[1].handle.index);
+      CHECK(rt(p)->global_stack_stride == 0 &&
+            rt(p)->kernels[0].global_stack_stride == 0 &&
+            rt(p)->kernels[1].global_stack_stride == 0);
+      destroy(p);
+   }
+   dev.m5_native_as = saved_m5_as;
+
    dev.dev.chip = saved_chip;
    vk_pipeline_cache_destroy(pc, NULL);
    vk_common_DestroyShaderModule(device, rgen_mod, NULL);
@@ -1777,9 +1823,70 @@ test_g18g_rt_global_stack(const VkPipelineShaderStageCreateInfo *stages,
    inspect_nir = inspect_g18g_global_stack;
    CHECK(create(VK_NULL_HANDLE, &ci, &p) == VK_SUCCESS);
    inspect_nir = NULL;
+   CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 1);
    CHECK(rt(p)->global_stack_stride > HK_G18G_RT_TPS_STACK_LIMIT);
    CHECK((rt(p)->global_stack_stride & 15u) == 0);
+   CHECK(rt(p)->kernels[0].global_stack_stride == rt(p)->global_stack_stride);
    destroy(p);
+
+   /* Multi-raygen deep continuation/callable G18G pipeline: every per-raygen
+    * kernel lowers its stack to global memory, records its own stride, and
+    * restores both kernels and strides on a warm pipeline cache hit. */
+   if (stage_count <= 8 && group_count <= 8) {
+      struct vk_pipeline_cache *pc = vk_pipeline_cache_create(
+         &dev.vk,
+         &(struct vk_pipeline_cache_create_info){.force_enable = true,
+                                                 .skip_disk_cache = true},
+         NULL);
+      CHECK(pc);
+      VkPipelineCache pch = vk_pipeline_cache_to_handle(pc);
+
+      VkPipelineShaderStageCreateInfo multi_stages[9];
+      VkRayTracingShaderGroupCreateInfoKHR multi_groups[9];
+      memcpy(multi_stages, stages, stage_count * sizeof(stages[0]));
+      multi_stages[stage_count] = stages[0];
+      memcpy(multi_groups, groups, group_count * sizeof(groups[0]));
+      multi_groups[group_count] = groups[0];
+      multi_groups[group_count].generalShader = stage_count;
+
+      VkRayTracingPipelineCreateInfoKHR mci = info(0);
+      mci.stageCount = stage_count + 1;
+      mci.pStages = multi_stages;
+      mci.groupCount = group_count + 1;
+      mci.pGroups = multi_groups;
+      mci.maxPipelineRayRecursionDepth = 31;
+
+      unsigned b = backends;
+      inspect_nir = inspect_g18g_global_stack;
+      CHECK(create(pch, &mci, &p) == VK_SUCCESS);
+      inspect_nir = NULL;
+      CHECK(backends == b + 2);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
+      const uint32_t mstride = rt(p)->global_stack_stride;
+      CHECK(mstride > HK_G18G_RT_TPS_STACK_LIMIT);
+      CHECK((mstride & 15u) == 0);
+      CHECK(rt(p)->kernels[0].global_stack_stride == mstride &&
+            rt(p)->kernels[1].global_stack_stride == mstride);
+      CHECK(rt(p)->kernels[0].raygen_handle_index !=
+            rt(p)->kernels[1].raygen_handle_index);
+      const uint32_t h0 = rt(p)->kernels[0].raygen_handle_index;
+      const uint32_t h1 = rt(p)->kernels[1].raygen_handle_index;
+      destroy(p);
+
+      mci.flags = FAIL;
+      unsigned t = translations, r = restored;
+      b = backends;
+      CHECK(create(pch, &mci, &p) == VK_SUCCESS);
+      CHECK(translations == t && backends == b && restored == r + 2);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 2);
+      CHECK(rt(p)->global_stack_stride == mstride &&
+            rt(p)->kernels[0].global_stack_stride == mstride &&
+            rt(p)->kernels[1].global_stack_stride == mstride &&
+            rt(p)->kernels[0].raygen_handle_index == h0 &&
+            rt(p)->kernels[1].raygen_handle_index == h1);
+      destroy(p);
+      vk_pipeline_cache_destroy(pc, NULL);
+   }
 
    dev.dev.chip = saved_chip;
    dev.m5_native_as = saved_m5_as;
@@ -3156,8 +3263,8 @@ test_m5_rt_pipeline_cache(const VkPipelineShaderStageCreateInfo *rec_stages,
 
    test_rt_library_load_order();
 
-   /* 5. G18G (M5 AS format, single megakernel + global_stack_stride) caches
-    * and restores global_stack_stride across a warm cache hit. */
+   /* 5. G18G (M5 AS format, per-raygen kernel + global_stack_stride) caches
+    * and restores per-kernel global_stack_stride across a warm cache hit. */
    {
       dev.dev.chip = AGX_CHIP_G18G;
       dev.m5_native_as = true;
@@ -3172,10 +3279,11 @@ test_m5_rt_pipeline_cache(const VkPipelineShaderStageCreateInfo *rec_stages,
       VkPipeline p = VK_NULL_HANDLE;
       unsigned b = backends;
       CHECK(create(pch, &gci, &p) == VK_SUCCESS);
-      CHECK(backends == b + 1 && rt(p)->shader != NULL &&
-            rt(p)->kernel_count == 0);
+      CHECK(backends == b + 1 && rt(p)->shader == NULL &&
+            rt(p)->kernel_count == 1 && rt(p)->kernels[0].shader != NULL);
       const uint32_t stride = rt(p)->global_stack_stride;
       CHECK(stride > HK_G18G_RT_TPS_STACK_LIMIT);
+      CHECK(rt(p)->kernels[0].global_stack_stride == stride);
       destroy(p);
 
       gci.flags = FAIL;
@@ -3183,7 +3291,10 @@ test_m5_rt_pipeline_cache(const VkPipelineShaderStageCreateInfo *rec_stages,
       b = backends;
       CHECK(create(pch, &gci, &p) == VK_SUCCESS);
       CHECK(translations == t && backends == b && restored == r + 1);
-      CHECK(rt(p)->shader != NULL && rt(p)->global_stack_stride == stride);
+      CHECK(rt(p)->shader == NULL && rt(p)->kernel_count == 1 &&
+            rt(p)->kernels[0].shader != NULL &&
+            rt(p)->global_stack_stride == stride &&
+            rt(p)->kernels[0].global_stack_stride == stride);
       destroy(p);
    }
 

@@ -31708,7 +31708,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * threads if its allocator spills stay out of loops. Try 128 first, then
     * step out to 136/144/160 so a kernel that overflows 128 does not fall all
     * the way back to 184/208 halves. */
-   if (compiled && retry_rt_budgets && (m5_main || agx3b_main) &&
+   if (compiled && retry_rt_budgets && agx3_main &&
        out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
        agx_rt_straight_spill_needed(out)) {
       agx_try_rt_straight_spill_ladder(
@@ -32600,8 +32600,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              * agx_nir_opt_sink_to_lca_ex(..., is_spilling=true) may not beat
              * the baseline at the wide budget yet fit a tighter straight-spill
              * tier (128/136/144/160 halves) once reorderable loads are sunk. */
-            if (pi == 1 && is_spilling && retry_rt_budgets &&
-                (m5_main || agx3b_main) &&
+            if (pi == 1 && is_spilling && retry_rt_budgets && agx3_main &&
                 out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
                 agx_rt_straight_spill_needed(out)) {
                struct agx_pre_ilp_snapshot cand_snap = {.keep_schedules = true};
@@ -32749,7 +32748,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     * sinking) lowered pressure without reaching a clean post-NIR step-up, retry
     * the straight-spill ladder on the reduced NIR so spilling RT kernels stuck
     * at <= 640 threads can reclaim 704-832 thread occupancy. */
-   if (nir_pressure_improved && retry_rt_budgets && (m5_main || agx3b_main) &&
+   if (nir_pressure_improved && retry_rt_budgets && agx3_main &&
        out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
        agx_rt_straight_spill_needed(out)) {
       agx_try_rt_straight_spill_ladder(
@@ -32882,7 +32881,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          {0, true, compute_spill_remat, false, false, false, false},
          {0, true, compute_spill_remat && hoist_window != 0 && agx3_main, false, true, false, false},
          {0, true,
-          compute_spill_remat && !g18g_main &&
+          compute_spill_remat &&
              selected_sched_mode == AGX_M5_SAMPLE_SCHED_DEFAULT,
           true, false, false, false},
          {0, true, agx3_gfx_spill_remat, false, false, false, false},

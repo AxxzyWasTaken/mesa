@@ -6217,19 +6217,27 @@ hk_init_ray_tracing_groups(
 static uint32_t
 hk_rt_estimate_stack_size(const struct hk_rt_compiler *compiler,
                           const struct hk_ray_tracing_pipeline *pipeline,
+                          const struct hk_ray_tracing_group *raygen_group,
                           uint32_t recursion_depth)
 {
    if (compiler->continuation)
       return compiler->cont_stack_size;
+   if (compiler->shared_site)
+      return compiler->shared_stack_size;
 
    struct hk_rt_stack_sizes sizes = {
       .closest_hit = HK_RAY_HIT_ATTRIBS_SIZE,
    };
+   if (raygen_group && raygen_group->recursive_index != VK_SHADER_UNUSED_KHR) {
+      const nir_shader *rg = pipeline->stages[raygen_group->recursive_index]->nir;
+      sizes.raygen = rg->scratch_size;
+   }
    for (uint32_t i = 0; i < pipeline->stage_count; ++i) {
       const nir_shader *stage = pipeline->stages[i]->nir;
       switch (stage->info.stage) {
       case MESA_SHADER_RAYGEN:
-         sizes.raygen = MAX2(sizes.raygen, stage->scratch_size);
+         if (!raygen_group)
+            sizes.raygen = MAX2(sizes.raygen, stage->scratch_size);
          break;
       case MESA_SHADER_ANY_HIT:
          sizes.any_hit = MAX2(sizes.any_hit, stage->scratch_size);
@@ -6534,14 +6542,14 @@ hk_compile_rt_kernel_as(
       }
    }
 
-   if (!deep && !try_continuations && raygen_group &&
-       !agx_chip_is_agx3d(dev->dev.chip)) {
+   if (!deep && !try_continuations && raygen_group) {
       compiler.shared_site =
          hk_rt_share_trace_sites(&compiler, b->shader, raygen_group);
    }
 
    if (agx_chip_is_agx3d(dev->dev.chip) &&
-       hk_rt_estimate_stack_size(&compiler, pipeline, compiler.max_depth) >
+       hk_rt_estimate_stack_size(&compiler, pipeline, raygen_group,
+                                 compiler.max_depth) >
           HK_G18G_RT_TPS_STACK_LIMIT) {
       compiler.global_stack = true;
       compiler.state.launch_id_var = nir_variable_create(
@@ -6569,6 +6577,15 @@ hk_compile_rt_kernel_as(
    nir_variable *gs_x = NULL, *gs_y = NULL, *gs_z = NULL;
    nir_def *gs_w = NULL, *gs_h = NULL, *gs_stride = NULL;
    if (compiler.global_stack) {
+      /* On multi-raygen G18G pipelines, global-stack kernels are direct-
+       * dispatched with the bounded grid; retire non-matching raygen kernels
+       * immediately before entering the grid-stride loop or touching stack. */
+      if (raygen_group) {
+         nir_push_if(b, nir_ine_imm(b, raygen_entry.value,
+                                    raygen_group->handle.index));
+         nir_jump(b, nir_jump_return);
+         nir_pop_if(b, NULL);
+      }
       nir_def *launch_size = nir_load_ray_launch_size(b);
       gs_w = nir_channel(b, launch_size, 0);
       gs_h = nir_channel(b, launch_size, 1);
@@ -6863,6 +6880,7 @@ hk_compile_rt_kernel_as(
    if (compiler.global_stack && total_scratch > 0) {
       const uint32_t stride = ALIGN_POT(total_scratch, 16u);
       hk_rt_lower_scratch_to_global(b->shader, stride);
+      kernel->global_stack_stride = stride;
       pipeline->global_stack_stride =
          MAX2(pipeline->global_stack_stride, stride);
    }
@@ -6966,14 +6984,14 @@ hk_compile_rt_kernel(
 }
 
 /*
- * On native AGX3 (G15/G16/G17P) and M5, one kernel per ray-generation group;
- * elsewhere the pipeline is compiled as a single megakernel.
+ * On admitted chips (including G15/G16/G17P, M5, and G18G), one kernel per
+ * ray-generation group; elsewhere the pipeline is compiled as a single
+ * megakernel.
  */
 static bool
 hk_rt_per_raygen_kernels(const struct hk_device *dev)
 {
-   return agx_chip_is_admitted(dev->dev.chip) &&
-          !agx_chip_is_agx3d(dev->dev.chip);
+   return agx_chip_is_admitted(dev->dev.chip);
 }
 
 struct hk_rt_raygen_order {
@@ -7200,7 +7218,7 @@ hk_compile_ray_tracing_pipeline(
 enum hk_rt_binary_executable {
    HK_RT_BINARY_LIBRARY = 0,
    HK_RT_BINARY_MEGAKERNEL = 1,
-   HK_RT_BINARY_RAYGEN_KERNELS = 2, /* G15G, G15S, G16G, G17P, and M5 */
+   HK_RT_BINARY_RAYGEN_KERNELS = 2, /* G15G, G15S, G16G, G17P, M5, and G18G */
 };
 
 static bool
@@ -7452,8 +7470,13 @@ hk_rt_binary_serialize(struct hk_device *dev,
             return false;
       }
    }
-   if (pipeline->global_stack_stride)
+   if (pipeline->global_stack_stride) {
       blob_write_uint32(blob, pipeline->global_stack_stride);
+      if (kind == HK_RT_BINARY_RAYGEN_KERNELS) {
+         for (uint32_t i = 0; i < pipeline->kernel_count; ++i)
+            blob_write_uint32(blob, pipeline->kernels[i].global_stack_stride);
+      }
+   }
    return !blob->out_of_memory;
 }
 
@@ -7812,8 +7835,19 @@ hk_rt_binary_load(struct hk_device *dev, struct hk_ray_tracing_pipeline *pipelin
          }
       }
    }
-   if (!blob.overrun && blob.current < blob.end)
+   if (!blob.overrun && blob.current < blob.end) {
       pipeline->global_stack_stride = blob_read_uint32(&blob);
+      if (executable == HK_RT_BINARY_RAYGEN_KERNELS) {
+         for (uint32_t i = 0; i < pipeline->kernel_count; ++i) {
+            if (!blob.overrun && blob.current < blob.end)
+               pipeline->kernels[i].global_stack_stride =
+                  blob_read_uint32(&blob);
+            else
+               pipeline->kernels[i].global_stack_stride =
+                  pipeline->global_stack_stride;
+         }
+      }
+   }
    result =
       blob.overrun || blob.current != blob.end ? VK_ERROR_UNKNOWN : VK_SUCCESS;
 done:
