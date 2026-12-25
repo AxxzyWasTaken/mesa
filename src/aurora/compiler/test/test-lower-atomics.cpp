@@ -1064,3 +1064,261 @@ TEST(LowerAtomics, G18GGlobalFaddUsesNativeAndRespectsFtzAndRtz)
       ralloc_free(s_dp);
    }
 }
+
+static nir_if *
+find_first_loop_if(nir_shader *s)
+{
+   nir_foreach_function_impl(impl, s) {
+      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+         if (node->type != nir_cf_node_loop)
+            continue;
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         foreach_list_typed(nir_cf_node, lnode, node, &loop->body) {
+            if (lnode->type == nir_cf_node_if)
+               return nir_cf_node_as_if(lnode);
+         }
+      }
+   }
+   return nullptr;
+}
+
+TEST(LowerAtomics, GlobalAndShared16BitBitwiseLockFree)
+{
+   const nir_atomic_op ops[] = {
+      nir_atomic_op_iand,
+      nir_atomic_op_ior,
+      nir_atomic_op_ixor,
+   };
+   const enum agx_chip chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+
+   /* 1. Verify exact 32-bit operand encoding for low (offset 0) and high
+    *    (offset 2) halfwords, zero CAS loops, zero initial loads, and
+    *    idempotence for both global and shared memory. */
+   for (bool is_shared : {false, true}) {
+      for (nir_atomic_op op : ops) {
+         for (int half_off : {0, 2}) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "bitwise-16bit");
+            b.shader->info.shared_size = is_shared ? 6 : 0;
+            b.shader->info.shared_element_index_agx = is_shared;
+
+            nir_def *val = nir_imm_intN_t(&b, 0x1234u, 16);
+            nir_def *res;
+            if (is_shared) {
+               res = nir_shared_atomic(&b, 16, nir_imm_int(&b, 4), val,
+                                       .base = half_off, .atomic_op = op);
+            } else {
+               res = nir_global_atomic(
+                  &b, 16, nir_imm_int64(&b, 0x10000 + (uint64_t)half_off), val,
+                  .atomic_op = op);
+            }
+            nir_store_global(&b, res, nir_imm_int64(&b, 0x20000),
+                             .align_mul = 2);
+
+            ASSERT_TRUE(agx_nir_lower_atomics(b.shader, true));
+            if (is_shared) {
+               EXPECT_EQ(b.shader->info.shared_size, 8u);
+               EXPECT_EQ(count_intrinsics(b.shader, nir_intrinsic_shared_atomic,
+                                          32),
+                         1u);
+               EXPECT_EQ(count_intrinsics(b.shader,
+                                          nir_intrinsic_shared_atomic_swap, 0),
+                         0u);
+               EXPECT_EQ(
+                  count_intrinsics(b.shader, nir_intrinsic_load_shared, 0), 0u);
+            } else {
+               EXPECT_EQ(count_intrinsics(b.shader, nir_intrinsic_global_atomic,
+                                          32),
+                         1u);
+               EXPECT_EQ(count_intrinsics(b.shader,
+                                          nir_intrinsic_global_atomic_swap, 0),
+                         0u);
+               EXPECT_EQ(
+                  count_intrinsics(b.shader, nir_intrinsic_load_global, 0), 0u);
+            }
+            EXPECT_EQ(find_loop_phi(b.shader), nullptr);
+            EXPECT_TRUE(all_32bit_shifts_have_32bit_count(b.shader));
+            EXPECT_FALSE(agx_nir_lower_atomics(b.shader, true));
+            nir_validate_shader(b.shader, "bitwise-16bit");
+
+            NIR_PASS(_, b.shader, nir_opt_constant_folding);
+
+            const uint32_t expected_op32 =
+               op == nir_atomic_op_iand
+                  ? (half_off == 0 ? 0xffff1234u : 0x1234ffffu)
+                  : (half_off == 0 ? 0x00001234u : 0x12340000u);
+            const uint64_t expected_addr = is_shared ? 4u : 0x10000u;
+
+            bool checked = false;
+            nir_foreach_function_impl(impl, b.shader) {
+               nir_foreach_block(block, impl) {
+                  nir_foreach_instr(instr, block) {
+                     if (instr->type != nir_instr_type_intrinsic)
+                        continue;
+                     nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                     if (intr->intrinsic != nir_intrinsic_global_atomic &&
+                         intr->intrinsic != nir_intrinsic_shared_atomic)
+                        continue;
+                     EXPECT_EQ(nir_intrinsic_atomic_op(intr), op);
+                     if (is_shared) {
+                        EXPECT_EQ(nir_intrinsic_base(intr), 0u);
+                     }
+                     ASSERT_TRUE(nir_src_is_const(intr->src[0]));
+                     ASSERT_TRUE(nir_src_is_const(intr->src[1]));
+                     EXPECT_EQ(nir_src_as_uint(intr->src[0]), expected_addr);
+                     EXPECT_EQ(nir_src_as_uint(intr->src[1]), expected_op32);
+                     checked = true;
+                  }
+               }
+            }
+            EXPECT_TRUE(checked);
+            ralloc_free(b.shader);
+         }
+      }
+   }
+
+   /* 2. End-to-end compile across all GPU families with dynamic offsets:
+    *    verify 0 hardware loops emitted. */
+   for (enum agx_chip chip : chips) {
+      for (bool is_shared : {false, true}) {
+         for (nir_atomic_op op : ops) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "bitwise-16bit-e2e");
+            b.shader->info.shared_size = is_shared ? 64 : 0;
+            b.shader->info.workgroup_size[0] = 32;
+            b.shader->info.workgroup_size[1] = 1;
+            b.shader->info.workgroup_size[2] = 1;
+            b.shader->info.io_lowered = true;
+
+            nir_def *lane = nir_load_local_invocation_index(&b);
+            nir_def *val = nir_u2u16(&b, lane);
+            nir_def *res;
+            if (is_shared) {
+               nir_def *off = nir_ishl_imm(&b, nir_iand_imm(&b, lane, 15), 1);
+               res = nir_shared_atomic(&b, 16, off, val, .base = 2,
+                                       .atomic_op = op);
+            } else {
+               nir_def *addr =
+                  nir_iadd(&b, nir_imm_int64(&b, 0x10000),
+                           nir_u2u64(&b, nir_ishl_imm(&b, lane, 1)));
+               res = nir_global_atomic(&b, 16, addr, val, .atomic_op = op);
+            }
+            nir_store_global(&b, res, nir_imm_int64(&b, 0x20000),
+                             .align_mul = 2);
+
+            struct agx_shader_key key = {};
+            agx_device_key_set_target(&key.dev, chip);
+            key.dev.needs_g13x_coherency = U_TRISTATE_NO;
+            key.no_preamble = true;
+            struct agx_shader_part part = {};
+            ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+            ASSERT_NE(part.binary, nullptr);
+            EXPECT_EQ(part.info.stats.loops, 0u);
+            free(part.binary);
+            ralloc_free(b.shader);
+         }
+      }
+   }
+}
+
+TEST(LowerAtomics, MinMaxNoOpEarlyExitBeforeCompareSwap)
+{
+   /* 1. 32-bit float fmin/fmax bitwise no-op early-out under DenormPreserve:
+    *    verifies -0.0/+0.0, NaN, and losing/winning values. */
+   struct F32Case {
+      const char *name;
+      nir_atomic_op op;
+      uint32_t old_bits;
+      uint32_t val_bits;
+      bool expect_early_break;
+   } f32_cases[] = {
+      {"fmin_lose", nir_atomic_op_fmin, 0x3f800000u, 0x40000000u, true},
+      {"fmin_win", nir_atomic_op_fmin, 0x40000000u, 0x3f800000u, false},
+      {"fmin_neg0_pos0", nir_atomic_op_fmin, 0x80000000u, 0x00000000u, true},
+      {"fmin_pos0_neg0", nir_atomic_op_fmin, 0x00000000u, 0x80000000u, false},
+      {"fmin_val_nan", nir_atomic_op_fmin, 0x3f800000u, 0x7fc00000u, true},
+      {"fmin_old_nan", nir_atomic_op_fmin, 0x7fc00000u, 0x3f800000u, false},
+      {"fmax_lose", nir_atomic_op_fmax, 0x40000000u, 0x3f800000u, true},
+      {"fmax_win", nir_atomic_op_fmax, 0x3f800000u, 0x40000000u, false},
+      {"fmax_pos0_neg0", nir_atomic_op_fmax, 0x00000000u, 0x80000000u, true},
+      {"fmax_neg0_pos0", nir_atomic_op_fmax, 0x80000000u, 0x00000000u, false},
+   };
+
+   for (const auto &tc : f32_cases) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "%s", tc.name);
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_PRESERVE_FP32;
+
+      nir_def *res = nir_global_atomic(&b, 32, nir_imm_int64(&b, 0x10000),
+                                       nir_imm_int(&b, tc.val_bits),
+                                       .atomic_op = tc.op);
+      nir_store_global(&b, res, nir_imm_int64(&b, 0x20000), .align_mul = 4);
+
+      ASSERT_TRUE(agx_nir_lower_atomics(b.shader, true)) << tc.name;
+      nir_validate_shader(b.shader, tc.name);
+
+      nir_phi_instr *loop_phi = find_loop_phi(b.shader);
+      nir_if *first_if = find_first_loop_if(b.shader);
+      ASSERT_NE(loop_phi, nullptr) << tc.name;
+      ASSERT_NE(first_if, nullptr) << tc.name;
+
+      nir_builder b2 = nir_builder_at(nir_after_phis(loop_phi->instr.block));
+      nir_def_rewrite_uses(&loop_phi->def, nir_imm_int(&b2, tc.old_bits));
+      NIR_PASS(_, b.shader, nir_opt_constant_folding);
+
+      ASSERT_TRUE(nir_src_is_const(first_if->condition)) << tc.name;
+      EXPECT_EQ(nir_src_as_bool(first_if->condition), tc.expect_early_break)
+         << tc.name;
+      ralloc_free(b.shader);
+   }
+
+   /* 2. 16-bit integer and float min/max no-op early-out before CAS. */
+   struct U16Case {
+      const char *name;
+      nir_atomic_op op;
+      uint32_t old_word;
+      uint16_t val16;
+      unsigned half_off;
+      bool expect_early_break;
+   } u16_cases[] = {
+      {"umax16_lo_lose", nir_atomic_op_umax, 0x00010010u, 0x0008u, 0, true},
+      {"umax16_lo_win", nir_atomic_op_umax, 0x00010010u, 0x0020u, 0, false},
+      {"umin16_hi_lose", nir_atomic_op_umin, 0x0005ffffu, 0x0009u, 2, true},
+      {"umin16_hi_win", nir_atomic_op_umin, 0x0005ffffu, 0x0002u, 2, false},
+      {"imin16_lo_lose", nir_atomic_op_imin, 0x0000fff0u, 0x0001u, 0, true},
+      {"imax16_hi_win", nir_atomic_op_imax, 0xfff00000u, 0x0001u, 2, false},
+   };
+
+   for (const auto &tc : u16_cases) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "%s", tc.name);
+      nir_def *res = nir_global_atomic(&b, 16,
+                                       nir_imm_int64(&b, 0x10000 + tc.half_off),
+                                       nir_imm_intN_t(&b, tc.val16, 16),
+                                       .atomic_op = tc.op);
+      nir_store_global(&b, res, nir_imm_int64(&b, 0x20000), .align_mul = 2);
+
+      ASSERT_TRUE(agx_nir_lower_atomics(b.shader, true)) << tc.name;
+      nir_validate_shader(b.shader, tc.name);
+
+      nir_phi_instr *loop_phi = find_loop_phi(b.shader);
+      nir_if *first_if = find_first_loop_if(b.shader);
+      ASSERT_NE(loop_phi, nullptr) << tc.name;
+      ASSERT_NE(first_if, nullptr) << tc.name;
+
+      nir_builder b2 = nir_builder_at(nir_after_phis(loop_phi->instr.block));
+      nir_def_rewrite_uses(&loop_phi->def, nir_imm_int(&b2, tc.old_word));
+      NIR_PASS(_, b.shader, nir_opt_constant_folding);
+
+      ASSERT_TRUE(nir_src_is_const(first_if->condition)) << tc.name;
+      EXPECT_EQ(nir_src_as_bool(first_if->condition), tc.expect_early_break)
+         << tc.name;
+      ralloc_free(b.shader);
+   }
+}

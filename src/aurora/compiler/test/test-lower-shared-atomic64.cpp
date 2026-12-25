@@ -662,4 +662,119 @@ TEST(SharedAtomic64, VectorAtomicSharedLoadStoreIgnored)
    }
 }
 
+TEST(SharedAtomic64, UnusedXchgSkipsDeadLoadsAndWarFence)
+{
+   for (bool payload : {false, true}) {
+      nir_builder b = payload ? make_task(256, 0, 32) : make_cs(64, 32);
+      nir_def *off = nir_imm_int(&b, 0);
+      nir_def *rhs = nir_imm_int64(&b, 42);
+      if (payload) {
+         nir_task_payload_atomic(&b, 64, off, rhs, .base = 0,
+                                 .atomic_op = nir_atomic_op_xchg);
+         nir_launch_mesh_workgroups(&b, nir_imm_ivec3(&b, 1, 1, 1));
+      } else {
+         nir_shared_atomic(&b, 64, off, rhs, .base = 0,
+                           .atomic_op = nir_atomic_op_xchg);
+      }
+
+      ASSERT_TRUE(agx_nir_lower_shared_atomic64(b.shader));
+      nir_validate_shader(b.shader, "unused_xchg");
+
+      const nir_intrinsic_op ld_op =
+         payload ? nir_intrinsic_load_task_payload : nir_intrinsic_load_shared;
+      const nir_intrinsic_op st_op =
+         payload ? nir_intrinsic_store_task_payload
+                 : nir_intrinsic_store_shared;
+      EXPECT_EQ(count_intr(b.shader, ld_op, 32), 0u);
+      /* 2 words in store_value(), plus 1 lock-init store_shared when !payload. */
+      EXPECT_EQ(count_intr(b.shader, st_op, 32), payload ? 2u : 3u);
+
+      /* Only lock acquire + release memory fences (no intra-CS WAR fence). */
+      unsigned mem_fences = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_barrier &&
+                   nir_intrinsic_execution_scope(intr) == SCOPE_NONE)
+                  ++mem_fences;
+            }
+         }
+      }
+      EXPECT_EQ(mem_fences, 2u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(SharedAtomic64, MinMaxSkipsUnchangedStoreAndHighWordEarlyOut)
+{
+   static const nir_atomic_op ops[] = {
+      nir_atomic_op_umin,
+      nir_atomic_op_umax,
+      nir_atomic_op_imin,
+      nir_atomic_op_imax,
+   };
+
+   for (bool payload : {false, true}) {
+      for (nir_atomic_op op : ops) {
+         /* Unused-result 64-bit min/max emits a lock-free high-word load before
+          * the spinlock (3 loads total: 1 pre-lock hi + 2 inside lock) and
+          * guards the critical-section store behind (next != old_val). */
+         nir_builder b = payload ? make_task(256, 0, 32) : make_cs(64, 32);
+         nir_def *idx = nir_load_local_invocation_index(&b);
+         nir_def *off = nir_ishl_imm(&b, nir_iand_imm(&b, idx, 7), 3);
+         nir_def *rhs = nir_u2u64(&b, idx);
+         if (payload) {
+            nir_task_payload_atomic(&b, 64, off, rhs, .base = 0,
+                                    .atomic_op = op);
+            nir_launch_mesh_workgroups(&b, nir_imm_ivec3(&b, 1, 1, 1));
+         } else {
+            nir_shared_atomic(&b, 64, off, rhs, .base = 0, .atomic_op = op);
+         }
+
+         ASSERT_TRUE(agx_nir_lower_shared_atomic64(b.shader));
+         nir_validate_shader(b.shader, "minmax_unused");
+
+         const nir_intrinsic_op ld_op =
+            payload ? nir_intrinsic_load_task_payload
+                    : nir_intrinsic_load_shared;
+         const nir_intrinsic_op st_op =
+            payload ? nir_intrinsic_store_task_payload
+                    : nir_intrinsic_store_shared;
+         EXPECT_EQ(count_intr(b.shader, ld_op, 32), 3u);
+         /* 2 words in store_value(), plus 1 lock-init store_shared when !payload. */
+         EXPECT_EQ(count_intr(b.shader, st_op, 32), payload ? 2u : 3u);
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shared_atomic_swap, 32),
+                   1u);
+
+         /* End-to-end compile on AGX3B / AGX3C (including M5 task payload). */
+         if (payload) {
+            ASSERT_TRUE(agx_nir_lower_m5_task(b.shader, 16384, false));
+            agx_preprocess_nir_m5_chip(b.shader, AGX_CHIP_G17S);
+            struct agx_shader_key key = {};
+            key.dev.chip = AGX_CHIP_G17S;
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+            key.reserved_preamble = 16;
+            key.no_preamble = true;
+            struct agx_shader_part part = {};
+            ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+            ASSERT_NE(part.binary, nullptr);
+            free(part.binary);
+         } else {
+            struct agx_shader_key key = {};
+            key.dev.chip = AGX_CHIP_G17P;
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+            key.no_preamble = true;
+            struct agx_shader_part part = {};
+            ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+            ASSERT_NE(part.binary, nullptr);
+            free(part.binary);
+         }
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 } // namespace
