@@ -3485,7 +3485,7 @@ gen1_scs_single_exit_reuse_and_vis_confirm(void)
       ralloc_free(b.shader);
    }
 
-   /* Case 2: Single-exit-arm if (other arm jumps via continue) propagates
+   /* Case 2: Single-exit-arm if (other arm jumps via break) propagates
     * candidate SCS 1920 availability into the post-if block. */
    {
       nir_builder b = nir_builder_init_simple_shader(
@@ -3506,8 +3506,7 @@ gen1_scs_single_exit_reuse_and_vis_confirm(void)
                         nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
                         nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
                         nir_imm_float(&b, 100));
-      nir_loop *cloop = nir_push_loop(&b);
-      nir_loop_add_continue_construct(cloop);
+      nir_push_loop(&b);
       nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
       nir_def *p1 = NULL;
       nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, lane, 1), 0));
@@ -3515,7 +3514,7 @@ gen1_scs_single_exit_reuse_and_vis_confirm(void)
          .ray_query_value = nir_ray_query_value_intersection_primitive_index,
          .committed = false);
       nir_push_else(&b, NULL);
-      nir_jump(&b, nir_jump_continue);
+      nir_jump(&b, nir_jump_break);
       nir_pop_if(&b, NULL);
       nir_def *p2 = nir_rq_load(&b, 1, 32, rq,
          .ray_query_value = nir_ray_query_value_intersection_primitive_index,
@@ -3523,7 +3522,7 @@ gen1_scs_single_exit_reuse_and_vis_confirm(void)
       nir_push_if(&b, nir_ine_imm(&b, nir_iand(&b, p1, p2), 0));
       nir_rq_confirm_intersection(&b, rq);
       nir_pop_if(&b, NULL);
-      nir_pop_loop(&b, cloop);
+      nir_pop_loop(&b, NULL);
 
       nir_def *htype = nir_rq_load(&b, 1, 32, rq,
          .ray_query_value = nir_ray_query_value_intersection_type,
