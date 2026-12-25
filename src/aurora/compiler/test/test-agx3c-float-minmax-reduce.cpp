@@ -96,6 +96,7 @@ kept(struct op_case c, mesa_shader_stage stage, enum lowering l)
       break;
    }
 
+   const unsigned expected_cluster = c.cluster >= 32 ? 0 : c.cluster;
    bool found = false;
    nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
       nir_foreach_instr(instr, block) {
@@ -107,7 +108,7 @@ kept(struct op_case c, mesa_shader_stage stage, enum lowering l)
               intr->intrinsic == nir_intrinsic_exclusive_scan) &&
              nir_intrinsic_reduction_op(intr) == c.op &&
              (c.intrinsic != nir_intrinsic_reduce ||
-              nir_intrinsic_cluster_size(intr) == c.cluster))
+              nir_intrinsic_cluster_size(intr) == expected_cluster))
             found = true;
       }
    }
