@@ -5507,6 +5507,17 @@ agx_ra(agx_context *ctx)
       }
    }
 
+   /* Optional sampled-fragment register-cliff rescue budget: trade bounded
+    * straight-line static TPS spills for a higher occupancy tier when a
+    * sampled fragment shader landed above the 192-half knee.
+    */
+   if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble &&
+       !ctx->key->is_helper && ctx->key->has_scratch &&
+       ctx->key->optional_spills && ctx->frag_register_budget > 0) {
+      max_possible_regs = ROUND_DOWN_TO(
+         MIN2(max_possible_regs, ctx->frag_register_budget), file_align);
+   }
+
    /* Keep more threads resident in ordinary compute programs with several
     * texture reads. The first attempt takes the tight budget
     * (agx_sampled_compute_register_cap_tight()), a retry the loose one
@@ -5584,6 +5595,7 @@ agx_ra(agx_context *ctx)
     * shaders (preserving CS2's 177-half tier while avoiding wasted double-compiles
     * and spill storms on heavy-spilling shaders whose demand far exceeds the cap). */
    if (!force_spilling && !budget_cut && !ctx->sampled_cap_applied &&
+       ctx->stage == MESA_SHADER_COMPUTE &&
        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        sampled_cap_level < AGX_SAMPLED_CAP_OFF &&
        !ctx->is_preamble && !ctx->key->is_helper && ctx->key->has_scratch &&
@@ -5756,6 +5768,36 @@ agx_ra(agx_context *ctx)
              scalar_fills > AGX_SAMPLED_CAP_MAX_SCALAR_FILLS ||
              weighted_spill_ops >
                 weighted_samples * AGX_SAMPLED_CAP_MAX_OPS_PER_SAMPLE) {
+            ctx->ra_failed = true;
+            return;
+         }
+      }
+
+      /* Sampled-fragment cliff-rescue trials require strictly zero in-loop
+       * allocator spills; bail out before post-spill liveness and local RA if
+       * any spill or fill landed inside a loop. */
+      if (spilling && ctx->stage == MESA_SHADER_FRAGMENT &&
+          ctx->frag_register_budget > 0) {
+         unsigned ld_nr = 0;
+         uint8_t *loop_depth = agx_compute_loop_depths(ctx, &ld_nr);
+         bool loop_spill = false;
+         agx_foreach_block(ctx, blk) {
+            const unsigned depth =
+               (loop_depth && blk->index < ld_nr) ? loop_depth[blk->index] : 0;
+            if (!depth)
+               continue;
+            agx_foreach_instr_in_block(blk, I) {
+               if (I->op == AGX_OPCODE_MOV &&
+                   (I->dest[0].memory || I->src[0].memory)) {
+                  loop_spill = true;
+                  break;
+               }
+            }
+            if (loop_spill)
+               break;
+         }
+         free(loop_depth);
+         if (loop_spill) {
             ctx->ra_failed = true;
             return;
          }

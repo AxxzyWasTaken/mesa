@@ -2569,3 +2569,317 @@ TEST(SampledComputeRegisterCap, Agx3NonTextureComputeRematLiftsTierZeroLoads)
 
    glsl_type_singleton_decref();
 }
+
+static nir_shader *
+build_sampled_frag_shader(unsigned n_tex, unsigned n_live, bool in_loop)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "sampled_frag_cliff");
+   b.shader->info.io_lowered = true;
+
+   nir_def *xy = nir_load_pixel_coord(&b);
+   nir_def *x = nir_u2u32(&b, nir_channel(&b, xy, 0));
+   nir_def *y = nir_u2u32(&b, nir_channel(&b, xy, 1));
+   nir_def *addr = nir_pack_64_2x32_split(
+      &b, nir_load_preamble(&b, 1, 32, .base = 0),
+      nir_load_preamble(&b, 1, 32, .base = 2));
+   nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, x, 3));
+   nir_def *ptr = nir_iadd(&b, addr, off);
+   nir_def *base = nir_load_global(&b, 1, 32, ptr, .align_mul = 4);
+   nir_def *delta =
+      nir_load_global(&b, 1, 32, nir_iadd_imm(&b, ptr, 4), .align_mul = 4);
+
+   /* Build a non-rematerializable chain of n_live 32-bit floats whose values
+    * must remain live across the texture fetches below. */
+   std::vector<nir_def *> vals(n_live);
+   nir_def *prev = base;
+   for (unsigned i = 0; i < n_live; ++i) {
+      prev = nir_fadd(&b, prev, delta);
+      vals[i] = prev;
+   }
+
+   nir_def *tex_sum = nir_imm_float(&b, 0.0f);
+   for (unsigned i = 0; i < n_tex; ++i) {
+      nir_def *texture =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, (i % 4) * 64),
+                                .desc_set = 0);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(
+         nir_tex_src_backend1, nir_vec2(&b, nir_iadd_imm(&b, x, i), y));
+      tex->src[1] =
+         nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_intN_t(&b, 0, 16));
+      tex->src[2] =
+         nir_tex_src_for_ssa(nir_tex_src_texture_handle, texture);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      tex_sum = nir_fadd(&b, tex_sum, nir_channel(&b, &tex->def, 0));
+   }
+
+   nir_def *sum = tex_sum;
+   if (in_loop) {
+      nir_variable *acc_var =
+         nir_local_variable_create(b.impl, glsl_float_type(), "acc");
+      nir_variable *iter_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "iter");
+      nir_store_var(&b, acc_var, sum, 1);
+      nir_store_var(&b, iter_var, nir_imm_int(&b, 0), 1);
+
+      nir_def *limit = nir_load_preamble(&b, 1, 32, .base = 8);
+      nir_loop *loop = nir_push_loop(&b);
+      nir_def *i = nir_load_var(&b, iter_var);
+      nir_push_if(&b, nir_uge(&b, i, limit));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *cur = nir_load_var(&b, acc_var);
+      nir_def *fi = nir_u2f32(&b, i);
+      for (int k = (int)n_live - 1; k >= 0; --k)
+         cur = nir_fadd(&b, nir_fmul_imm(&b, cur, 1.25f),
+                        nir_fadd(&b, vals[k], fi));
+      nir_store_var(&b, acc_var, cur, 1);
+      nir_store_var(&b, iter_var, nir_iadd_imm(&b, i, 1), 1);
+      nir_pop_loop(&b, loop);
+      sum = nir_load_var(&b, acc_var);
+   } else {
+      for (int k = (int)n_live - 1; k >= 0; --k)
+         sum = nir_fadd(&b, nir_fmul_imm(&b, sum, 1.5f), vals[k]);
+   }
+
+   agx_test_store_local_pixel_agx(&b, sum, nir_imm_intN_t(&b, 0xff, 16),
+                                  nir_undef(&b, 2, 16), 0, 1,
+                                  PIPE_FORMAT_R32_UINT);
+   b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+   if (!agx_nir_lower_g17p_indexed_samplers(b.shader, true))
+      return NULL;
+   NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_test_descriptor_set,
+            nir_metadata_control_flow, NULL);
+   agx_preprocess_nir(b.shader);
+   return b.shader;
+}
+
+TEST(SampledFragCliffRescue, NeededAndWorthwhileGates)
+{
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17S);
+   key.has_scratch = true;
+   key.optional_spills = true;
+
+   agx_shader_info cur = {};
+   cur.nr_gprs = 248;
+   cur.stats.texture_operations = 32;
+   cur.stats.instrs = 4000;
+   cur.stats.native = 4200;
+   cur.device_loads = 64;
+   cur.shared_loads = 0;
+
+   EXPECT_TRUE(agx_sampled_frag_cliff_needed(&cur, &key));
+
+   /* 232 and 208 halves are also above the 192-half knee. */
+   for (unsigned g : {232u, 208u}) {
+      agx_shader_info hi = cur;
+      hi.nr_gprs = g;
+      EXPECT_TRUE(agx_sampled_frag_cliff_needed(&hi, &key));
+   }
+
+   /* <= 192 halves is already below the cliff and stays untouched. */
+   for (unsigned g : {192u, 184u, 160u}) {
+      agx_shader_info lo = cur;
+      lo.nr_gprs = g;
+      EXPECT_FALSE(agx_sampled_frag_cliff_needed(&lo, &key));
+   }
+
+   /* Below texture threshold, without optional_spills/scratch, helper, or with
+    * existing loop spills: do not trigger. */
+   agx_shader_info low_tex = cur;
+   low_tex.stats.texture_operations = AGX_SAMPLED_FRAG_CLIFF_MIN_TEX_OPS - 1;
+   EXPECT_FALSE(agx_sampled_frag_cliff_needed(&low_tex, &key));
+
+   agx_shader_info loop_spill = cur;
+   loop_spill.loop_ra_spill_ops = 1;
+   EXPECT_FALSE(agx_sampled_frag_cliff_needed(&loop_spill, &key));
+
+   agx_shader_key no_opt = key;
+   no_opt.optional_spills = false;
+   EXPECT_FALSE(agx_sampled_frag_cliff_needed(&cur, &no_opt));
+
+   agx_shader_key no_scratch = key;
+   no_scratch.has_scratch = false;
+   EXPECT_FALSE(agx_sampled_frag_cliff_needed(&cur, &no_scratch));
+
+   agx_shader_key helper = key;
+   helper.is_helper = true;
+   EXPECT_FALSE(agx_sampled_frag_cliff_needed(&cur, &helper));
+
+   /* AGX3B and AGX2 have agx_sampled_compute_register_cap() == 0. */
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G13G}) {
+      agx_shader_key other = key;
+      agx_device_key_set_target(&other.dev, chip);
+      EXPECT_FALSE(agx_sampled_frag_cliff_needed(&cur, &other));
+   }
+
+   /* Worthwhile checks across 160, 184, 192 budgets. */
+   agx_shader_info trial = cur;
+   trial.nr_gprs = 160;
+   trial.ra_spill_bytes = 176;
+   trial.ra_spill_ops = 96;
+   trial.stats.native = 4350;
+   EXPECT_TRUE(agx_sampled_frag_cliff_worthwhile(&cur, &trial, 160));
+
+   agx_shader_info trial184 = trial;
+   trial184.nr_gprs = 184;
+   EXPECT_TRUE(agx_sampled_frag_cliff_worthwhile(&cur, &trial184, 184));
+
+   agx_shader_info trial192 = trial;
+   trial192.nr_gprs = 192;
+   EXPECT_TRUE(agx_sampled_frag_cliff_worthwhile(&cur, &trial192, 192));
+
+   /* 208 -> 192 stays on the same 512-thread tier and must be rejected, while
+    * 208 -> 184 (576 threads) and 208 -> 160 (640 threads) are accepted. */
+   agx_shader_info cur208 = cur;
+   cur208.nr_gprs = 208;
+   EXPECT_FALSE(agx_sampled_frag_cliff_worthwhile(&cur208, &trial192, 192));
+   EXPECT_TRUE(agx_sampled_frag_cliff_worthwhile(&cur208, &trial184, 184));
+   EXPECT_TRUE(agx_sampled_frag_cliff_worthwhile(&cur208, &trial, 160));
+
+   /* Already-spilling deferred shaders (e.g. 164 B / 114 ops at 248 halves)
+    * can step down to 160/184 within the incremental + total spill bounds. */
+   agx_shader_info heavy = cur;
+   heavy.nr_gprs = 248;
+   heavy.ra_spill_bytes = 164;
+   heavy.ra_spill_ops = 114;
+   heavy.stats.texture_operations = 135;
+   heavy.stats.instrs = 9400;
+   heavy.stats.native = 9800;
+   agx_shader_info heavy_trial = heavy;
+   heavy_trial.nr_gprs = 160;
+   heavy_trial.ra_spill_bytes = 380;
+   heavy_trial.ra_spill_ops = 280;
+   heavy_trial.stats.native = 10100;
+   EXPECT_TRUE(agx_sampled_frag_cliff_worthwhile(&heavy, &heavy_trial, 160));
+
+   /* Reject any in-loop spill, excessive scratch/ops, or metric regression. */
+   agx_shader_info bad = trial;
+   bad.loop_ra_spill_ops = 1;
+   EXPECT_FALSE(agx_sampled_frag_cliff_worthwhile(&cur, &bad, 160));
+
+   bad = trial;
+   bad.ra_spill_bytes = AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_B + 4;
+   EXPECT_FALSE(agx_sampled_frag_cliff_worthwhile(&cur, &bad, 160));
+
+   bad = heavy_trial;
+   bad.ra_spill_bytes = AGX_SAMPLED_FRAG_CLIFF_MAX_SCRATCH_B + 4;
+   EXPECT_FALSE(agx_sampled_frag_cliff_worthwhile(&heavy, &bad, 160));
+
+   bad = trial;
+   bad.ra_spill_ops = cur.stats.texture_operations *
+                         AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_OPS_PER_TEX +
+                      1;
+   EXPECT_FALSE(agx_sampled_frag_cliff_worthwhile(&cur, &bad, 160));
+
+   bad = trial;
+   bad.stats.texture_operations = cur.stats.texture_operations + 1;
+   EXPECT_FALSE(agx_sampled_frag_cliff_worthwhile(&cur, &bad, 160));
+
+   bad = trial;
+   bad.stats.loop_cf_drains = cur.stats.loop_cf_drains + 1;
+   EXPECT_FALSE(agx_sampled_frag_cliff_worthwhile(&cur, &bad, 160));
+
+   bad = trial;
+   bad.shared_loads = cur.shared_loads + 1;
+   EXPECT_FALSE(agx_sampled_frag_cliff_worthwhile(&cur, &bad, 160));
+
+   bad = trial;
+   bad.spill_base_B = cur.spill_base_B + 4;
+   EXPECT_FALSE(agx_sampled_frag_cliff_worthwhile(&cur, &bad, 160));
+}
+
+TEST(SampledFragCliffRescue, RescuesHighRegisterStraightLineSampledFragment)
+{
+   glsl_type_singleton_init_or_ref();
+
+   auto compile_frag = [&](enum agx_chip chip, bool optional_spills,
+                           unsigned n_tex, unsigned n_live, bool in_loop,
+                           agx_shader_part *part) {
+      nir_shader *nir = build_sampled_frag_shader(n_tex, n_live, in_loop);
+      ASSERT_NE(nir, nullptr);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.has_scratch = true;
+      key.optional_spills = optional_spills;
+      key.max_scratch_B = 4096;
+      key.no_preamble = true;
+      key.no_stop = true;
+      key.reserved_preamble = 16;
+      key.fs.nr_samples = 1;
+      ASSERT_TRUE(agx_compile_shader_nir(nir, &key, part))
+         << agx_last_compile_refusal();
+      ralloc_free(nir);
+   };
+
+   /* 1) High-register non-spilling straight-line sampled fragment (> 192h on
+    *    G17S): optional_spills rescues it to <= 192h with strictly higher
+    *    occupancy and zero loop spills, while AGX3B stays untouched. */
+   agx_shader_part base = {}, opt = {}, agx3b_base = {}, agx3b_opt = {};
+   ASSERT_NO_FATAL_FAILURE(compile_frag(AGX_CHIP_G17S, false, 32, 110, false, &base));
+   ASSERT_NO_FATAL_FAILURE(compile_frag(AGX_CHIP_G17S, true, 32, 110, false, &opt));
+   ASSERT_NO_FATAL_FAILURE(compile_frag(AGX_CHIP_G17P, false, 32, 110, false, &agx3b_base));
+   ASSERT_NO_FATAL_FAILURE(compile_frag(AGX_CHIP_G17P, true, 32, 110, false, &agx3b_opt));
+
+   EXPECT_GT(base.info.nr_gprs, 192u);
+   EXPECT_LE(opt.info.nr_gprs, 192u);
+   EXPECT_GT(agx_occupancy_for_register_count(opt.info.nr_gprs).max_threads,
+             agx_occupancy_for_register_count(base.info.nr_gprs).max_threads);
+   EXPECT_EQ(opt.info.loop_ra_spill_ops, 0u);
+   EXPECT_LE(opt.info.ra_spill_bytes, AGX_SAMPLED_FRAG_CLIFF_MAX_SCRATCH_B);
+   EXPECT_EQ(agx3b_opt.info.nr_gprs, agx3b_base.info.nr_gprs);
+   EXPECT_EQ(agx3b_opt.info.scratch_size, agx3b_base.info.scratch_size);
+   free(base.binary);
+   free(opt.binary);
+   free(agx3b_base.binary);
+   free(agx3b_opt.binary);
+
+   /* 2) Already-spilling straight-line sampled fragment (> 252h demand):
+    *    optional_spills still pulls it off the 248-half (384-thread) cliff
+    *    into <= 192 halves with zero loop spills. */
+   agx_shader_part sp_base = {}, sp_opt = {};
+   ASSERT_NO_FATAL_FAILURE(compile_frag(AGX_CHIP_G17S, false, 48, 134, false, &sp_base));
+   ASSERT_NO_FATAL_FAILURE(compile_frag(AGX_CHIP_G17S, true, 48, 134, false, &sp_opt));
+   EXPECT_GT(sp_base.info.nr_gprs, 192u);
+   EXPECT_GT(sp_base.info.ra_spill_bytes, 0u);
+   EXPECT_LE(sp_opt.info.nr_gprs, 192u);
+   EXPECT_GT(agx_occupancy_for_register_count(sp_opt.info.nr_gprs).max_threads,
+             agx_occupancy_for_register_count(sp_base.info.nr_gprs).max_threads);
+   EXPECT_EQ(sp_opt.info.loop_ra_spill_ops, 0u);
+   EXPECT_LE(sp_opt.info.ra_spill_bytes, AGX_SAMPLED_FRAG_CLIFF_MAX_SCRATCH_B);
+   free(sp_base.binary);
+   free(sp_opt.binary);
+
+   /* 3) Loop-spilling sampled fragment: cliff rescue must never introduce
+    *    allocator spills inside the loop. */
+   agx_shader_part lp_base = {}, lp_opt = {};
+   ASSERT_NO_FATAL_FAILURE(compile_frag(AGX_CHIP_G17S, false, 16, 108, true, &lp_base));
+   ASSERT_NO_FATAL_FAILURE(compile_frag(AGX_CHIP_G17S, true, 16, 108, true, &lp_opt));
+   EXPECT_GT(lp_base.info.nr_gprs, 192u);
+   EXPECT_EQ(lp_opt.info.loop_ra_spill_ops, lp_base.info.loop_ra_spill_ops);
+   EXPECT_EQ(lp_opt.info.nr_gprs, lp_base.info.nr_gprs);
+   free(lp_base.binary);
+   free(lp_opt.binary);
+
+   /* 4) Low-register sampled fragment (<= 192h): untouched. */
+   agx_shader_part lo_base = {}, lo_opt = {};
+   ASSERT_NO_FATAL_FAILURE(compile_frag(AGX_CHIP_G17S, false, 16, 56, false, &lo_base));
+   ASSERT_NO_FATAL_FAILURE(compile_frag(AGX_CHIP_G17S, true, 16, 56, false, &lo_opt));
+   EXPECT_LE(lo_base.info.nr_gprs, 192u);
+   EXPECT_EQ(lo_opt.info.nr_gprs, lo_base.info.nr_gprs);
+   EXPECT_EQ(lo_opt.info.scratch_size, lo_base.info.scratch_size);
+   EXPECT_EQ(lo_opt.info.binary_size, lo_base.info.binary_size);
+   free(lo_base.binary);
+   free(lo_opt.binary);
+
+   glsl_type_singleton_decref();
+}

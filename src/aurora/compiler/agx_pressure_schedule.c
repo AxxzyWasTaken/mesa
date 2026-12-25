@@ -5224,8 +5224,16 @@ static unsigned
 agx_ilp_effective_register_budget(agx_context *ctx)
 {
    unsigned budget = agx3_register_budget(ctx);
-   if (ctx->stage != MESA_SHADER_COMPUTE || ctx->is_preamble ||
-       ctx->key->is_helper)
+   if (ctx->is_preamble || ctx->key->is_helper)
+      return budget;
+
+   if (ctx->stage == MESA_SHADER_FRAGMENT) {
+      if (ctx->frag_register_budget > 0)
+         return MIN2(budget, ctx->frag_register_budget);
+      return budget;
+   }
+
+   if (ctx->stage != MESA_SHADER_COMPUTE)
       return budget;
 
    if (ctx->out && ctx->out->uses_ray_traversal) {
@@ -5662,6 +5670,10 @@ agx_ilp_schedule(agx_context *ctx)
          }
       }
    }
+   const signed frag_ilp_limit =
+      (ctx->stage == MESA_SHADER_FRAGMENT && ctx->frag_register_budget > 0)
+         ? (signed)agx_ilp_effective_register_budget(ctx)
+         : AGX_ILP_M5_MAX_HALVES;
    if (measure_peak && !dynamic && !agx3b_fragment_ilp) {
       /* Keep the original occupancy policy for static splits and traversal.
        * For M5 fragments, stay strictly inside the shader's current occupancy
@@ -5669,13 +5681,21 @@ agx_ilp_schedule(agx_context *ctx)
        * is within AGX_ILP_M5_OCCUPANCY_MARGIN of a step boundary. */
       if (m5_fragment) {
          if (program_peak >= 0 &&
-             program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= AGX_ILP_M5_MAX_HALVES) {
-            const int step_top =
-               agx_occupancy_for_register_count(program_peak).max_registers;
+             program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= frag_ilp_limit) {
+            const int step_top = MIN2(
+               (int)agx_occupancy_for_register_count(program_peak).max_registers,
+               frag_ilp_limit);
             if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <= step_top)
                occupancy_cap = step_top - AGX_ILP_M5_OCCUPANCY_MARGIN;
          }
          load_cap = agx_ilp_m5_device_load_cap(program_peak);
+         if (ctx->frag_register_budget > 0) {
+            if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN > frag_ilp_limit)
+               load_cap = 0;
+            else
+               load_cap = MIN2(load_cap,
+                               frag_ilp_limit - AGX_ILP_M5_LOAD_HEADROOM);
+         }
       } else if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <=
                  (agx3b_compute ? AGX3B_NUM_REGS : AGX_ILP_M5_MAX_HALVES)) {
          const int max_halves =
@@ -5701,9 +5721,10 @@ agx_ilp_schedule(agx_context *ctx)
 
    signed m5_ra_cap = 0;
    if (m5_fragment && !dynamic && program_ra_peak >= 0 &&
-       program_ra_peak + 4 <= AGX_ILP_M5_MAX_HALVES) {
-      const int ra_step_top =
-         agx_occupancy_for_register_count(program_ra_peak).max_registers;
+       program_ra_peak + 4 <= frag_ilp_limit) {
+      const int ra_step_top = MIN2(
+         (int)agx_occupancy_for_register_count(program_ra_peak).max_registers,
+         frag_ilp_limit);
       if (program_ra_peak + 4 <= ra_step_top)
          m5_ra_cap = ra_step_top - 4;
    }
@@ -5720,7 +5741,10 @@ agx_ilp_schedule(agx_context *ctx)
     */
    const signed file_budget =
       (dynamic || m5_fragment_ilp || agx3b_fragment_ilp)
-         ? (signed)agx3_register_budget(ctx)
+         ? (signed)((ctx->stage == MESA_SHADER_FRAGMENT &&
+                     ctx->frag_register_budget > 0)
+                       ? agx_ilp_effective_register_budget(ctx)
+                       : agx3_register_budget(ctx))
          : 0;
    const signed agx3b_frag_max =
       agx3b_fragment_ilp ? agx_ilp_agx3b_fragment_max_halves(ctx) : 0;
@@ -5812,7 +5836,10 @@ agx_ilp_schedule(agx_context *ctx)
    const unsigned budget = dynamic ? file_budget : 0;
    const unsigned load_budget =
       dynamic ? agx_ilp_effective_register_budget(ctx) : 0;
-   signed compute_file_budget = file_budget;
+   signed compute_file_budget =
+      (ctx->stage == MESA_SHADER_FRAGMENT && ctx->frag_register_budget > 0)
+         ? 0
+         : file_budget;
    bool sampled_cap_ready = false;
    unsigned sampled_cap_cached = 0;
    unsigned sampled_cap_level_cached = 0;

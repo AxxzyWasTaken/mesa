@@ -5922,19 +5922,23 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    /* In remat-only occupancy trials, avoid evicting/reloading device_loads
     * (keep occupancy remat pure ALU/immediate/uniform only) except on AGX3B
     * where existing tests rely on repeatable-load eviction under remat_only. */
+   const bool frag_cliff_loop =
+      ctx->stage == MESA_SHADER_FRAGMENT && ctx->frag_register_budget > 0 &&
+      has_loop;
    const bool allow_repeat_load_evict =
       ctx->key &&
       (!remat_only ||
        (allow_remat_only_repeat &&
         ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B)) &&
       (ctx->stage != MESA_SHADER_VERTEX || ctx->has_preamble) &&
-      (!ctx->sampled_cap_applied || !has_loop);
+      (!ctx->sampled_cap_applied || !has_loop) && !frag_cliff_loop;
    const bool reject_loop_reload =
-      !remat_only && has_loop && ctx->sampled_cap_applied &&
-      ctx->sampled_cap_fast_reject &&
-      ctx->sampled_cap_applied_level <= AGX_SAMPLED_CAP_LOOSE &&
-      ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      !ctx->key->dev.emit_agx3d;
+      !remat_only && has_loop &&
+      ((ctx->sampled_cap_applied && ctx->sampled_cap_fast_reject &&
+        ctx->sampled_cap_applied_level <= AGX_SAMPLED_CAP_LOOSE &&
+        ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+        !ctx->key->dev.emit_agx3d) ||
+       frag_cliff_loop);
 
    /* Exact early-abort liveness proof for reject_loop_reload: a non-remat,
     * non-repeat reload emitted inside a loop before instruction I is

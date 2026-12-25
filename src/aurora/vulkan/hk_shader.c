@@ -19680,8 +19680,12 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       .has_scratch = allow_scratch,
       .max_scratch_B = max_scratch_B,
       .optional_spills =
-         !nir->info.internal && sw_stage == MESA_SHADER_COMPUTE &&
-         hk_compute_launch_takes_scratch(&dev->dev),
+         !nir->info.internal &&
+         ((sw_stage == MESA_SHADER_COMPUTE &&
+           hk_compute_launch_takes_scratch(&dev->dev)) ||
+          (nir->info.stage == MESA_SHADER_FRAGMENT &&
+           sw_stage == MESA_SHADER_FRAGMENT && allow_scratch &&
+           hk_fragment_launch_takes_optional_scratch(&dev->dev))),
       .clamp_unorm16_unit_z_sqrt =
          ((const struct hk_instance *)dev->vk.physical->instance)
             ->drirc.misc.clamp_unorm16_unit_z_sqrt &&

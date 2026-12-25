@@ -118,6 +118,27 @@ bool agx_m5_rt_fixed_frame_remat_fits(const struct agx_shader_info *base,
                                       const struct agx_shader_info *cand,
                                       unsigned target);
 
+/* On wide-file static-TPS targets (AGX3C/AGX3D), sampled fragment shaders
+ * landing above 192 halves (208/232/248 -> 512/448/384 threads/core) cross the
+ * register-occupancy dependent-load latency knee while under-hiding texture
+ * fetches. After zero-spill NIR sinking, remat, and hoist capping finish,
+ * retry tighter register budgets (160 -> 184 -> 192 halves -> 640 / 576 / 512
+ * threads/core), trading bounded straight-line static TPS spills (strictly
+ * zero in-loop spills) for a strict occupancy tier lift.
+ */
+#define AGX_SAMPLED_FRAG_CLIFF_MIN_GPRS              192u
+#define AGX_SAMPLED_FRAG_CLIFF_MIN_TEX_OPS           4u
+#define AGX_SAMPLED_FRAG_CLIFF_MAX_SCRATCH_B         512u
+#define AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_B           256u
+#define AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_OPS_PER_TEX 4u
+#define AGX_SAMPLED_FRAG_CLIFF_MIN_ADDED_OPS         96u
+
+bool agx_sampled_frag_cliff_needed(const struct agx_shader_info *current,
+                                   const struct agx_shader_key *key);
+bool agx_sampled_frag_cliff_worthwhile(const struct agx_shader_info *current,
+                                       const struct agx_shader_info *trial,
+                                       unsigned budget);
+
 /* Register budget, in halves, of AGX3B (G17P) compute kernels that use native
  * ray traversal: 144 halves admits 704 resident threads/core (vs 512 at 192
  * halves, +37.5% resident waves) to hide BVH traversal latency.
@@ -961,6 +982,7 @@ typedef struct {
     */
    unsigned spill_base_B;
    unsigned m5_rt_register_budget;
+   unsigned frag_register_budget;
    unsigned ra_file_alignment;
 
    /* The program has spill slots. On AGX2 (and on AGX3 retries after a failed

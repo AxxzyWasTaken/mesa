@@ -23108,6 +23108,7 @@ struct agx_sched_params {
    unsigned ra_budget_cut;
    unsigned sampled_cap_level;
    unsigned rt_register_budget;
+   unsigned frag_register_budget;
    unsigned occupancy_remat_cap;
    unsigned split_remat;
    unsigned sample_sched_mode;
@@ -23606,6 +23607,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
                               bool force_spill_pcopy_prefix,
                               unsigned sampled_cap_level,
                             unsigned m5_rt_budget,
+                            unsigned frag_register_budget,
                             bool opt_select_shifted_half,
                             bool *did_select_shifted_half,
                             unsigned occupancy_remat_cap,
@@ -23645,6 +23647,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       .ra_budget_cut = ra_budget_cut,
       .sampled_cap_level = sampled_cap_level,
       .rt_register_budget = m5_rt_budget,
+      .frag_register_budget = frag_register_budget,
       .occupancy_remat_cap = vs_split ? 0 : occupancy_remat_cap,
       .split_remat = !vs_split && compute_split_remat,
       .sample_sched_mode = sample_sched_mode,
@@ -23674,6 +23677,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
          ctx->sampled_cap_level = sampled_cap_level;
          ctx->sampled_cap_fast_reject = true;
          ctx->m5_rt_register_budget = m5_rt_budget;
+         ctx->frag_register_budget = frag_register_budget;
          if (sched)
             goto after_schedule;
          goto after_pre_ilp;
@@ -23682,7 +23686,8 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       *key = initial_key;
    }
 
-   if (!occupancy_remat_cap && !impl->function->is_preamble && !ra_budget_cut &&
+   if (!occupancy_remat_cap && !frag_register_budget &&
+       !impl->function->is_preamble && !ra_budget_cut &&
        !force_spill_pcopy_prefix)
       NIR_PASS(_, nir, agx_nir_fragment_output_temporaries,
                agx_isa_is_agx3(key->dev.encoding));
@@ -23713,6 +23718,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
    ctx->sampled_cap_level = sampled_cap_level;
    ctx->sampled_cap_fast_reject = true;
    ctx->m5_rt_register_budget = m5_rt_budget;
+   ctx->frag_register_budget = frag_register_budget;
    ctx->is_preamble = impl->function->is_preamble;
    if (!ctx->is_preamble) {
       nir_foreach_function(func, nir) {
@@ -24343,7 +24349,8 @@ after_schedule:
          *out = initial_out;
          return agx_compile_function_nir_impl(
             nir, impl, key, binary, out, offset_out, 0, false,
-            next_level, m5_rt_budget, opt_select_shifted_half,
+            next_level, m5_rt_budget, frag_register_budget,
+            opt_select_shifted_half,
             did_select_shifted_half, occupancy_remat_cap,
             compute_split_remat, sample_sched_mode, m5_hoist_window,
             m5_hoist_ra_cap, m5_load_width_budget, m5_load_width_target, 0,
@@ -24364,7 +24371,8 @@ after_schedule:
          *out = initial_out;
          return agx_compile_function_nir_impl(
             nir, impl, key, binary, out, offset_out, 0, true,
-            sampled_cap_level, m5_rt_budget, opt_select_shifted_half,
+            sampled_cap_level, m5_rt_budget, frag_register_budget,
+            opt_select_shifted_half,
             did_select_shifted_half, 0, compute_split_remat, sample_sched_mode,
             m5_hoist_window, m5_hoist_ra_cap, m5_load_width_budget,
             m5_load_width_target, m5_dense_sample_cap, hoist_max_dist_out,
@@ -24378,7 +24386,7 @@ after_schedule:
        * hoisting disabled before cutting the spill budget or refusing the
        * shader. Keep this trial non-destructive so shaders that still require
        * ra_budget_cut spilling fall through cleanly. */
-      if (!occupancy_remat_cap && !ra_budget_cut &&
+      if (!occupancy_remat_cap && !frag_register_budget && !ra_budget_cut &&
           sample_sched_mode == AGX_M5_SAMPLE_SCHED_DEFAULT &&
           !ctx->is_preamble && !key->fast_compile &&
           !(agx_compiler_debug & AGX_DBG_NOSCHED)) {
@@ -24395,7 +24403,7 @@ after_schedule:
          if (ok && agx_compile_function_nir_impl(
                 nir, impl, &trial_key, &trial, &trial_out, &trial_offset, 0,
                 force_spill_pcopy_prefix,
-                sampled_cap_level, m5_rt_budget, opt_select_shifted_half,
+                sampled_cap_level, m5_rt_budget, 0, opt_select_shifted_half,
                 did_select_shifted_half ? &trial_shifted : NULL, 0, false,
                 AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST, 0, 0, 0, 0, 0,
                 hoist_max_dist_out ? &trial_hoist_dist : NULL,
@@ -24428,7 +24436,8 @@ after_schedule:
        * more spill tier before refusing such a program. */
       const unsigned last_cut = agx_isa_is_agx3(key->dev.encoding) ? 96 : 64;
 
-      if (!occupancy_remat_cap && !ctx->ra_mem_exhausted &&
+      if (!occupancy_remat_cap && !frag_register_budget &&
+          !ctx->ra_mem_exhausted &&
           key->has_scratch && !key->is_helper && ra_budget_cut < last_cut) {
          ralloc_free(ctx);
          binary->size = initial_binary_size;
@@ -24438,7 +24447,7 @@ after_schedule:
             nir, impl, key, binary, out, offset_out,
             ra_budget_cut ? MIN2(ra_budget_cut * 2, last_cut) : 16,
             force_spill_pcopy_prefix,
-            sampled_cap_level, m5_rt_budget, opt_select_shifted_half,
+            sampled_cap_level, m5_rt_budget, 0, opt_select_shifted_half,
             did_select_shifted_half, 0, compute_split_remat, sample_sched_mode,
             m5_hoist_window, m5_hoist_ra_cap, m5_load_width_budget,
             m5_load_width_target, 0, hoist_max_dist_out, attempt, snap,
@@ -24462,7 +24471,8 @@ after_schedule:
       *out = initial_out;
       return agx_compile_function_nir_impl(
          nir, impl, key, binary, out, offset_out, 0, false,
-         next_level, m5_rt_budget, opt_select_shifted_half,
+         next_level, m5_rt_budget, frag_register_budget,
+         opt_select_shifted_half,
          did_select_shifted_half, occupancy_remat_cap,
          compute_split_remat, sample_sched_mode, m5_hoist_window,
          m5_hoist_ra_cap, m5_load_width_budget, m5_load_width_target, 0,
@@ -24564,7 +24574,8 @@ after_schedule:
             *out = initial_out;
             return agx_compile_function_nir_impl(
                nir, impl, key, binary, out, offset_out, 0, false,
-               next_level, m5_rt_budget, opt_select_shifted_half,
+               next_level, m5_rt_budget, frag_register_budget,
+               opt_select_shifted_half,
                did_select_shifted_half, occupancy_remat_cap,
                compute_split_remat, sample_sched_mode, m5_hoist_window,
                m5_hoist_ra_cap, m5_load_width_budget, m5_load_width_target, 0,
@@ -24931,7 +24942,7 @@ agx_compile_function_nir_ex(nir_shader *nir, nir_function_impl *impl,
 {
    return agx_compile_function_nir_impl(
       nir, impl, key, binary, out, offset_out, ra_budget_cut, false,
-      sampled_cap_level, m5_rt_budget, opt_select_shifted_half,
+      sampled_cap_level, m5_rt_budget, 0, opt_select_shifted_half,
       did_select_shifted_half, occupancy_remat_cap, compute_split_remat,
       sample_sched_mode, m5_hoist_window, m5_hoist_ra_cap,
       m5_load_width_budget, m5_load_width_target, m5_dense_sample_cap,
@@ -30345,6 +30356,175 @@ agx_try_rt_straight_spill_ladder(
 }
 
 bool
+agx_sampled_frag_cliff_needed(const struct agx_shader_info *current,
+                              const struct agx_shader_key *key)
+{
+   if (!current || !key || !key->has_scratch || !key->optional_spills ||
+       key->is_helper)
+      return false;
+
+   if (!agx_sampled_compute_register_cap(&key->dev))
+      return false;
+
+   const unsigned gprs = agx_info_gprs(current);
+   if (gprs <= AGX_SAMPLED_FRAG_CLIFF_MIN_GPRS)
+      return false;
+
+   if (current->stats.texture_operations < AGX_SAMPLED_FRAG_CLIFF_MIN_TEX_OPS)
+      return false;
+
+   return current->loop_ra_spill_ops == 0;
+}
+
+bool
+agx_sampled_frag_cliff_worthwhile(const struct agx_shader_info *current,
+                                  const struct agx_shader_info *trial,
+                                  unsigned budget)
+{
+   if (!current || !trial || !budget ||
+       budget > AGX_SAMPLED_FRAG_CLIFF_MIN_GPRS)
+      return false;
+
+   const unsigned cur_gprs = agx_info_gprs(current);
+   const unsigned trial_gprs = agx_info_gprs(trial);
+   if (cur_gprs <= AGX_SAMPLED_FRAG_CLIFF_MIN_GPRS || !trial_gprs ||
+       trial_gprs > budget || trial_gprs > AGX_SAMPLED_FRAG_CLIFF_MIN_GPRS)
+      return false;
+
+   if (current->stats.texture_operations < AGX_SAMPLED_FRAG_CLIFF_MIN_TEX_OPS ||
+       current->loop_ra_spill_ops != 0)
+      return false;
+
+   const unsigned cur_threads =
+      agx_occupancy_for_register_count(cur_gprs).max_threads;
+   const unsigned trial_threads =
+      agx_occupancy_for_register_count(trial_gprs).max_threads;
+   if (trial_threads <= cur_threads)
+      return false;
+
+   if (trial->loop_ra_spill_ops != 0 ||
+       trial->spill_base_B > current->spill_base_B)
+      return false;
+
+   if (trial->ra_spill_bytes > AGX_SAMPLED_FRAG_CLIFF_MAX_SCRATCH_B)
+      return false;
+
+   const unsigned added_bytes =
+      trial->ra_spill_bytes > current->ra_spill_bytes
+         ? trial->ra_spill_bytes - current->ra_spill_bytes
+         : 0;
+   if (added_bytes > AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_B)
+      return false;
+
+   const unsigned added_ops =
+      trial->ra_spill_ops > current->ra_spill_ops
+         ? trial->ra_spill_ops - current->ra_spill_ops
+         : 0;
+   const unsigned max_added_ops =
+      MIN2(trial->stats.texture_operations *
+              AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_OPS_PER_TEX,
+           MAX2(AGX_SAMPLED_FRAG_CLIFF_MIN_ADDED_OPS,
+                current->stats.instrs / 6u));
+   if (added_ops > max_added_ops)
+      return false;
+
+   return trial->stats.texture_operations <=
+             current->stats.texture_operations &&
+          trial->stats.loop_cf_drains <= current->stats.loop_cf_drains &&
+          trial->shared_loads <= current->shared_loads &&
+          trial->device_loads <=
+             current->device_loads + MAX2(4u, current->device_loads / 16u) &&
+          trial->stats.native <=
+             current->stats.native + added_ops +
+                MAX2(64u, current->stats.native / 8u) &&
+          trial->stats.cf_drains <=
+             current->stats.cf_drains + MAX2(4u, current->stats.cf_drains / 4u);
+}
+
+/* Try tighter register budgets (160 -> 184 -> 192 halves -> 640 / 576 / 512
+ * threads/core) for sampled fragment shaders still above the 192-half knee
+ * after zero-spill NIR sinking, remat, and hoist-capping finish. At each
+ * budget, try the default ILP + budget-capped hoist schedule first to preserve
+ * texture overlap, then fall back to pressure-first with hoisting disabled.
+ */
+static bool
+agx_try_sampled_frag_cliff_ladder(
+   nir_shader *nir, nir_function_impl *impl,
+   const struct agx_shader_key *initial_key,
+   const struct agx_shader_info *initial_out, unsigned prefix,
+   struct util_dynarray *binary, struct agx_shader_key *key,
+   struct agx_shader_info *out, unsigned *offset_out,
+   bool opt_select_shifted_half, bool *did_select_shifted_half,
+   unsigned hoist_window, unsigned *hoist_max_dist,
+   struct agx_pre_ilp_snapshot *snap)
+{
+   const unsigned cap = agx_sampled_compute_register_cap(&key->dev);
+   if (!cap)
+      return false;
+
+   const unsigned cur_gprs = agx_info_gprs(out);
+   const unsigned cur_threads =
+      agx_occupancy_for_register_count(cur_gprs).max_threads;
+   const unsigned budgets[3] = {
+      cap,
+      184u,
+      AGX_SAMPLED_FRAG_CLIFF_MIN_GPRS,
+   };
+
+   for (unsigned bi = 0; bi < ARRAY_SIZE(budgets); ++bi) {
+      const unsigned budget = budgets[bi];
+      if (budget > AGX_SAMPLED_FRAG_CLIFF_MIN_GPRS)
+         continue;
+      if (bi > 0 && budget <= budgets[bi - 1])
+         continue;
+      if (agx_occupancy_for_register_count(budget).max_threads <= cur_threads)
+         continue;
+
+      for (unsigned mode = 0; mode < 2; ++mode) {
+         if (mode == 1 && (agx_compiler_debug & AGX_DBG_NOSCHED))
+            break;
+
+         const enum agx_m5_sample_sched_mode sched =
+            mode == 0 ? AGX_M5_SAMPLE_SCHED_DEFAULT
+                      : AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+         const unsigned trial_hoist = mode == 0 ? hoist_window : 0;
+         const unsigned trial_hoist_cap = trial_hoist ? budget : 0;
+
+         struct util_dynarray trial = {0};
+         char refusal[AGX_REFUSAL_SIZE];
+         bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
+         struct agx_shader_info info = *initial_out;
+         struct agx_shader_key trial_key = *initial_key;
+         unsigned offset = 0;
+         bool shifted = false;
+         unsigned trial_hoist_dist = 0;
+         ok = ok && agx_compile_function_nir_impl(
+            nir, impl, &trial_key, &trial, &info, &offset, 0, false,
+            AGX_SAMPLED_CAP_OFF, 0, budget, opt_select_shifted_half, &shifted,
+            0, false, sched, trial_hoist, trial_hoist_cap, 0, 0, 0,
+            &trial_hoist_dist, NULL, snap, NULL);
+
+         if (ok && agx_sampled_frag_cliff_worthwhile(out, &info, budget)) {
+            util_dynarray_fini(binary);
+            *binary = trial;
+            *key = trial_key;
+            *out = info;
+            *offset_out = offset;
+            if (did_select_shifted_half)
+               *did_select_shifted_half = shifted;
+            if (hoist_max_dist)
+               *hoist_max_dist = trial_hoist_dist;
+            return true;
+         }
+
+         agx_drop_trial(&trial, refusal);
+      }
+   }
+
+   return false;
+}
+
+bool
 agx_post_nir_rt_step_up_worthwhile(const struct agx_shader_info *current,
                                    const struct agx_shader_info *trial)
 {
@@ -32400,6 +32580,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             (agx3b_main
                 ? out->nr_gprs > 104
                 : (near_occ_cliff ||
+                   (nir->info.stage == MESA_SHADER_FRAGMENT &&
+                    out->nr_gprs > AGX_SAMPLED_FRAG_CLIFF_MIN_GPRS) ||
                    (nir->info.stage == MESA_SHADER_COMPUTE &&
                     out->nr_gprs >
                        (!g18g_main && key->optional_spills &&
@@ -33381,6 +33563,20 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             agx_drop_trial(&trial, refusal);
          }
       }
+   }
+
+   /* On wide-file static-TPS targets, rescue sampled fragment shaders that
+    * remain above the 192-half register-occupancy knee (208/232/248 halves ->
+    * 512/448/384 threads/core) after zero-spill NIR sinking, remat, and
+    * hoist-capping finish, trading bounded straight-line static TPS spills
+    * (strictly zero in-loop spills) for a higher occupancy tier. */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
+       agx_sampled_frag_cliff_needed(out, key)) {
+      agx_try_sampled_frag_cliff_ladder(
+         nir, impl, &initial_key, &initial_out, prefix, binary, key, out,
+         offset_out, opt_select_shifted_half, did_select_shifted_half,
+         hoist_window, &hoist_max_dist, &snap);
    }
 
    /* Trial-selected live-width load scheduling for AGX3B compute shaders with

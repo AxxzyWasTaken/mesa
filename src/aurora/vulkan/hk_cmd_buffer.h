@@ -11540,6 +11540,23 @@ hk_compute_launch_takes_scratch(const struct agx_device *dev)
    return true;
 }
 
+/* Whether a fragment launch on this device can take optional static-TPS
+ * register-spill scratch without changing the render submission payload.
+ * On M5, hk_m5_note_render_resources() carries fragment static TPS through
+ * DRM_ASAHI_FEATURE_RENDER_RESOURCES on every render pass. On G18G, non-zero
+ * fragment scratch switches submission to the g18 render-scratch payload,
+ * which cannot carry staged render prefixes, so keep optional fragment spills
+ * off there. */
+static inline bool
+hk_fragment_launch_takes_optional_scratch(const struct agx_device *dev)
+{
+   if (agx_chip_g17_m5(dev->chip))
+      return (dev->params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES) != 0;
+   if (agx_chip_is_agx3d(dev->chip))
+      return false;
+   return true;
+}
+
 /* Record a G17P inline flags=5 strong tail: clears cdm_stream_has_images for
  * the open compute stream without advancing memory_flush_end or dropping
  * pending memory-scoped/transfer visibility flushes. On G15, the inline

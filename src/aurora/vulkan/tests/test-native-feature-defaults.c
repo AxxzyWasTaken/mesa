@@ -99,10 +99,44 @@ test_zls_depth_only(void)
    }
 }
 
+static void
+test_fragment_optional_scratch(void)
+{
+   struct agx_device dev = {0};
+
+   /* M5 takes optional fragment static TPS when the kernel carries render
+    * resources; without that feature, optional fragment spills stay off. */
+   static const enum agx_chip m5_chips[] = {
+      AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(m5_chips); ++i) {
+      dev.chip = m5_chips[i];
+      dev.params.features = 0;
+      assert(!hk_fragment_launch_takes_optional_scratch(&dev));
+      dev.params.features = DRM_ASAHI_FEATURE_RENDER_RESOURCES;
+      assert(hk_fragment_launch_takes_optional_scratch(&dev));
+   }
+
+   /* G18G keeps optional fragment spills off so staged render prefixes are not
+    * displaced by the g18 render-scratch payload. */
+   dev.chip = AGX_CHIP_G18G;
+   dev.params.features =
+      DRM_ASAHI_FEATURE_RENDER_RESOURCES | DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH;
+   assert(!hk_fragment_launch_takes_optional_scratch(&dev));
+
+   /* AGX3B and AGX2 leave the decision to agx_sampled_compute_register_cap(). */
+   dev.chip = AGX_CHIP_G17P;
+   dev.params.features = 0;
+   assert(hk_fragment_launch_takes_optional_scratch(&dev));
+   dev.chip = AGX_CHIP_G13G;
+   assert(hk_fragment_launch_takes_optional_scratch(&dev));
+}
+
 int
 main(void)
 {
    test_zls_depth_only();
+   test_fragment_optional_scratch();
 
    struct agx_device dev = {0};
    dev.chip = AGX_CHIP_G17P;
