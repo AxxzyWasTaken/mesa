@@ -1709,6 +1709,7 @@ bool agx_cpu_bind_constant_buffer(struct agx_context *ctx,
                                   struct pipe_transfer **transfer);
 
 bool agx_swtnl_lower_for_draw(nir_shader *nir);
+bool agx_swtnl_can_interpret(nir_shader *nir);
 bool agx_m5_gpu_tess(struct agx_context *ctx);
 bool agx_swtnl_applies(struct agx_context *ctx);
 void agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,

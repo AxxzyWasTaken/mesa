@@ -620,6 +620,41 @@ if with_tests and with_tools.contains('drm-shim')
     )
   endforeach
 
+  # What agx_swtnl_lower_for_draw() hands the TGSI interpreter.
+  if with_any_opengl
+    asahi_swtnl_lower_test = executable(
+      'asahi-swtnl-lower',
+      files('tests/test-agx-swtnl-lower.c', 'tests/swtnl-glsl.cpp',
+            'tests/swtnl-glsl.h'),
+      include_directories : [
+        inc_gallium_aux, inc_gallium, inc_include, inc_src, inc_asahi,
+        inc_virtio_gpu, inc_virtio_vdrm, inc_mesa, inc_glsl,
+      ],
+      dependencies : [
+        idep_nir, idep_mesautil, idep_agx_pack, dep_libdrm, idep_libagx,
+        idep_libagx_shaders_h, idep_xmlconfig,
+      ],
+      link_with : [
+        libasahi, libasahiwinsys, libasahi_compiler, libasahi_lib,
+        libasahi_layout, libasahi_decode, libgallium, libgalliumvl_stub,
+        libglsl, libglsl_standalone, libglsl_util,
+      ],
+      build_by_default : false,
+    )
+    test(
+      'asahi-g17s-swtnl-lower',
+      prog_python,
+      args : [
+        files('tests/run-shim.py'), libasahi_noop_drm_shim,
+        asahi_swtnl_lower_test,
+      ],
+      env : ['ASAHI_SHIM_CHIP=g17s', 'ASAHI_SHIM_M5_EXPECT_VALID=1',
+             'MESA_SHADER_CACHE_DISABLE=true'],
+      timeout : 300,
+      suite : ['asahi'],
+    )
+  endif
+
   asahi_m5_statistics_test = executable(
     'asahi-m5-statistics',
     files('tests/test-agx-m5-statistics.c'),

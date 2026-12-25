@@ -1486,6 +1486,8 @@ agx_swtnl_destroy(struct agx_context *ctx)
 static unsigned
 swtnl_widen_bit_size(const nir_instr *instr, void *data)
 {
+   if (instr->type == nir_instr_type_phi)
+      return nir_instr_as_phi(instr)->def.bit_size == 16 ? 32 : 0;
    if (instr->type != nir_instr_type_alu)
       return 0;
 
@@ -1504,13 +1506,12 @@ swtnl_widen_bit_size(const nir_instr *instr, void *data)
    return narrow ? 32 : 0;
 }
 
-
-/* After swtnl_widen_bit_size only conversions touch 16-bit values. gallivm
- * mistranslates those in vertex-pipeline stages (the mediump executors of
- * the geometry and tessellation builtins crashed in cast_type), so carry
- * every 16-bit value in 32 bits: floats rounded to half precision with
- * fquantize2f16, integers with their low 16 bits significant and extended
- * where they are converted back. */
+/* After swtnl_widen_bit_size only conversions, moves and packs touch 16-bit
+ * values. nir_to_tgsi has none of those at 16 bits, and gallivm mistranslates
+ * them in vertex-pipeline stages (the mediump executors of the geometry and
+ * tessellation builtins crashed in cast_type), so carry every 16-bit value in
+ * 32 bits: floats rounded to half precision with fquantize2f16, integers with
+ * their low 16 bits significant and extended where they are converted back. */
 
 /* fquantize2f16 in 32-bit arithmetic (gallivm has no fquantize2f16): round
  * the mantissa to ten bits, flush half denormals to signed zero and
@@ -1534,6 +1535,42 @@ strip16_extend(nir_builder *b, nir_def *raw, bool sign)
 {
    return sign ? nir_ishr_imm(b, nir_ishl_imm(b, raw, 16), 16)
                : nir_iand_imm(b, raw, 0xffff);
+}
+
+/* The half-float bits of a 32-bit float in 32-bit arithmetic. Round to nearest
+ * even, overflow to infinity, keep NaN; a half denormal is
+ * round(|f| * 2^24). */
+static nir_def *
+swtnl_half_bits(nir_builder *b, nir_def *f)
+{
+   nir_def *sign = nir_iand_imm(b, nir_ushr_imm(b, f, 16), 0x8000);
+   nir_def *abs = nir_iand_imm(b, f, 0x7fffffff);
+   nir_def *r = nir_iadd_imm(b, abs, -0x38000000);
+   r = nir_iadd(
+      b, r, nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, r, 13), 1), 0xfff));
+   r = nir_umin(b, nir_ushr_imm(b, r, 13), nir_imm_int(b, 0x7c00));
+   nir_def *denormal = nir_f2u32(
+      b, nir_fround_even(b, nir_fmul_imm(b, nir_fabs(b, f), 16777216.0)));
+   r = nir_bcsel(b, nir_ult(b, abs, nir_imm_int(b, 0x38800000)), denormal, r);
+   r = nir_bcsel(b, nir_ult(b, nir_imm_int(b, 0x7f800000), abs),
+                 nir_imm_int(b, 0x7e00), r);
+   return nir_ior(b, sign, r);
+}
+
+/* The 32-bit float with the half-float bits in the low half of `h`, exactly:
+ * a half denormal is mantissa * 2^-24, a normal 32-bit float. */
+static nir_def *
+swtnl_half_to_float(nir_builder *b, nir_def *h)
+{
+   nir_def *sign = nir_ishl_imm(b, nir_iand_imm(b, h, 0x8000), 16);
+   nir_def *abs = nir_iand_imm(b, h, 0x7fff);
+   nir_def *shifted = nir_ishl_imm(b, abs, 13);
+   nir_def *r = nir_iadd_imm(b, shifted, 0x38000000);
+   r = nir_bcsel(b, nir_ult(b, abs, nir_imm_int(b, 0x0400)),
+                 nir_fmul_imm(b, nir_u2f32(b, abs), 0x1p-24), r);
+   r = nir_bcsel(b, nir_uge(b, abs, nir_imm_int(b, 0x7c00)),
+                 nir_ior_imm(b, shifted, 0x7f800000), r);
+   return nir_ior(b, sign, r);
 }
 
 struct strip16_val {
@@ -1562,10 +1599,12 @@ strip16_const(nir_builder *b, nir_alu_instr *alu, unsigned i,
    return nir_build_imm(b, num_comps, 32, vals);
 }
 
+/* Source i as 32-bit floats if `type` is float, else as integers with the low
+ * 16 bits significant. A value carried the other way changes over here: 16-bit
+ * moves, packs and phis do not say which kind they hold. */
 static nir_def *
 strip16_src(nir_builder *b, nir_alu_instr *alu, unsigned i,
-            const struct strip16_val *map, unsigned map_cap,
-            bool typed_const, nir_alu_type const_type)
+            const struct strip16_val *map, unsigned map_cap, nir_alu_type type)
 {
    nir_def *src = nir_ssa_for_alu_src(b, alu, i);
    if (src->bit_size != 16)
@@ -1573,23 +1612,25 @@ strip16_src(nir_builder *b, nir_alu_instr *alu, unsigned i,
 
    const unsigned num_comps = nir_ssa_alu_instr_src_components(alu, i);
    nir_def *def = alu->src[i].src.ssa;
-   if (nir_def_instr(def)->type == nir_instr_type_load_const) {
-      if (!typed_const)
-         return NULL;
-      return strip16_const(b, alu, i, const_type);
-   }
+   if (nir_def_is_const(def))
+      return strip16_const(b, alu, i, type);
+   if (nir_def_is_undef(def))
+      return nir_undef(b, num_comps, 32);
 
    if (def->index >= map_cap)
       return NULL;
    nir_def *wide = map[def->index].def;
    if (!wide)
       return NULL;
-   if (typed_const && map[def->index].is_float != (const_type == nir_type_float))
-      return NULL;
    unsigned swizzle[NIR_MAX_VEC_COMPONENTS];
    for (unsigned c = 0; c < num_comps; ++c)
       swizzle[c] = alu->src[i].swizzle[c];
-   return nir_swizzle(b, wide, swizzle, num_comps);
+   wide = nir_swizzle(b, wide, swizzle, num_comps);
+
+   const bool is_float = type == nir_type_float;
+   if (map[def->index].is_float == is_float)
+      return wide;
+   return is_float ? swtnl_half_to_float(b, wide) : swtnl_half_bits(b, wide);
 }
 
 static bool
@@ -1616,33 +1657,19 @@ agx_swtnl_strip_16bit(nir_shader *nir)
             if ((nir_op_is_vec(alu->op) || alu->op == nir_op_mov ||
                  alu->op == nir_op_bcsel) && alu->def.bit_size == 16 &&
                 alu->def.index < map_cap) {
-               /* Infer whether the 16-bit lanes carry half-floats or integers
-                * from the mapped operands; never guess on constant-only ops or
-                * mixed float/int lanes. */
+               /* Floats if every operand is carried as floats; constants
+                * and undefined values follow the others. */
                bool have_kind = false;
-               bool is_float = false;
-               bool kind_ok = true;
+               bool is_float = true;
                for (unsigned i = 0; i < info->num_inputs; ++i) {
-                  if (alu->op == nir_op_bcsel && i == 0)
-                     continue;
                   nir_def *def = alu->src[i].src.ssa;
-                  if (def->bit_size != 16 ||
-                      nir_def_instr(def)->type == nir_instr_type_load_const)
+                  if (def->bit_size != 16 || nir_def_is_const(def) ||
+                      nir_def_is_undef(def))
                      continue;
-                  if (def->index >= map_cap || !map[def->index].def) {
-                     kind_ok = false;
-                     break;
-                  }
-                  if (!have_kind) {
-                     have_kind = true;
-                     is_float = map[def->index].is_float;
-                  } else if (is_float != map[def->index].is_float) {
-                     kind_ok = false;
-                     break;
-                  }
+                  have_kind = true;
+                  is_float &= def->index < map_cap && map[def->index].is_float;
                }
-               if (!kind_ok || !have_kind)
-                  continue;
+               is_float &= have_kind;
 
                b.cursor = nir_before_instr(instr);
                nir_def *srcs[NIR_MAX_VEC_COMPONENTS] = {0};
@@ -1654,8 +1681,7 @@ agx_swtnl_strip_16bit(nir_shader *nir)
                      srcs[0] = nir_ssa_for_alu_src(&b, alu, 0);
                      continue;
                   }
-                  srcs[i] = strip16_src(&b, alu, i, map, map_cap, true,
-                                        const_t);
+                  srcs[i] = strip16_src(&b, alu, i, map, map_cap, const_t);
                   ok = srcs[i] != NULL;
                }
                if (!ok)
@@ -1665,6 +1691,44 @@ agx_swtnl_strip_16bit(nir_shader *nir)
                   : alu->op == nir_op_mov ? srcs[0]
                                           : nir_vec(&b, srcs, info->num_inputs);
                map[alu->def.index].is_float = is_float;
+               progress = true;
+               continue;
+            }
+
+            /* The two halves of a word */
+            if (alu->op == nir_op_pack_32_2x16 ||
+                alu->op == nir_op_pack_32_2x16_split) {
+               const bool split = alu->op == nir_op_pack_32_2x16_split;
+               b.cursor = nir_before_instr(instr);
+               nir_def *x =
+                  strip16_src(&b, alu, 0, map, map_cap, nir_type_uint);
+               nir_def *y =
+                  split ? strip16_src(&b, alu, 1, map, map_cap, nir_type_uint)
+                        : x;
+               if (!x || !y)
+                  continue;
+               if (!split) {
+                  y = nir_channel(&b, x, 1);
+                  x = nir_channel(&b, x, 0);
+               }
+               nir_def_replace(&alu->def,
+                               nir_ior(&b, nir_iand_imm(&b, x, 0xffff),
+                                       nir_ishl_imm(&b, y, 16)));
+               progress = true;
+               continue;
+            }
+            if (alu->op == nir_op_unpack_32_2x16 ||
+                alu->op == nir_op_unpack_32_2x16_split_x ||
+                alu->op == nir_op_unpack_32_2x16_split_y) {
+               if (alu->def.index >= map_cap)
+                  continue;
+               b.cursor = nir_before_instr(instr);
+               nir_def *x = nir_ssa_for_alu_src(&b, alu, 0);
+               nir_def *y = nir_ushr_imm(&b, x, 16);
+               map[alu->def.index].def =
+                  alu->op == nir_op_unpack_32_2x16 ? nir_vec2(&b, x, y)
+                  : alu->op == nir_op_unpack_32_2x16_split_x ? x
+                                                             : y;
                progress = true;
                continue;
             }
@@ -1692,8 +1756,7 @@ agx_swtnl_strip_16bit(nir_shader *nir)
                continue;
 
             b.cursor = nir_before_instr(instr);
-            nir_def *src =
-               strip16_src(&b, alu, 0, map, map_cap, true, in_t);
+            nir_def *src = strip16_src(&b, alu, 0, map, map_cap, in_t);
             if (!src)
                continue;
 
@@ -1747,6 +1810,69 @@ agx_swtnl_strip_16bit(nir_shader *nir)
    return progress;
 }
 
+static const struct glsl_type *
+swtnl_widen_type(const struct glsl_type *type)
+{
+   const struct glsl_type *elem = glsl_without_array(type);
+   if (!glsl_type_is_vector_or_scalar(elem) || glsl_get_bit_size(elem) != 16)
+      return type;
+   return glsl_type_wrap_in_arrays(
+      glsl_vector_type(GLSL_TYPE_UINT, glsl_get_vector_elements(elem)), type);
+}
+
+static bool
+swtnl_widen_temp_access(nir_builder *b, nir_intrinsic_instr *intr,
+                        UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_deref &&
+       intr->intrinsic != nir_intrinsic_store_deref)
+      return false;
+
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!nir_deref_mode_is(deref, nir_var_function_temp) ||
+       !glsl_type_is_vector_or_scalar(deref->type) ||
+       glsl_get_bit_size(deref->type) != 32)
+      return false;
+
+   if (intr->intrinsic == nir_intrinsic_load_deref) {
+      if (intr->def.bit_size != 16)
+         return false;
+      intr->def.bit_size = 32;
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *narrow = nir_u2u16(b, &intr->def);
+      nir_def_rewrite_uses_after(&intr->def, narrow);
+   } else {
+      if (nir_src_bit_size(intr->src[1]) != 16)
+         return false;
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(&intr->src[1], nir_u2u32(b, intr->src[1].ssa));
+   }
+   return true;
+}
+
+/* A dynamically indexed mediump array stays in a variable: hold the 16-bit
+ * elements in 32-bit ones. */
+static bool
+swtnl_widen_temps(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_function_temp_variable(var, impl) {
+         const struct glsl_type *type = swtnl_widen_type(var->type);
+         progress |= type != var->type;
+         var->type = type;
+      }
+   }
+   if (!progress) {
+      nir_shader_preserve_all_metadata(nir);
+      return false;
+   }
+
+   nir_fixup_deref_types(nir);
+   nir_shader_intrinsics_pass(nir, swtnl_widen_temp_access,
+                              nir_metadata_control_flow, NULL);
+   return true;
+}
 
 /* The lowerings llvmpipe asks NIR for (lp_screen.c): gallivm translates
  * none of these ops. */
@@ -1804,33 +1930,21 @@ swtnl_algebraic(nir_shader *nir)
    return progress;
 }
 
-/* The state tracker finalized the shader for this driver, which can leave
- * amul in it; the draw module knows only imul. */
-/* The half-float bits of a 32-bit float in 32-bit arithmetic: the 16-bit
- * widening below carries f2f16 results as 32-bit floats, so the lowered
- * packHalf2x16 (a 16-bit pack of two f2f16) would pack float32 bits. Round
- * to nearest even, overflow to infinity, keep NaN; a half denormal is
- * round(|f| * 2^24). */
-static nir_def *
-swtnl_half_bits(nir_builder *b, nir_def *f)
-{
-   nir_def *sign = nir_iand_imm(b, nir_ushr_imm(b, f, 16), 0x8000);
-   nir_def *abs = nir_iand_imm(b, f, 0x7fffffff);
-   nir_def *r = nir_iadd_imm(b, abs, -0x38000000);
-   r = nir_iadd(b, r,
-                nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, r, 13), 1), 0xfff));
-   r = nir_umin(b, nir_ushr_imm(b, r, 13), nir_imm_int(b, 0x7c00));
-   nir_def *denormal = nir_f2u32(
-      b, nir_fround_even(b, nir_fmul_imm(b, nir_fabs(b, f), 16777216.0)));
-   r = nir_bcsel(b, nir_ult(b, abs, nir_imm_int(b, 0x38800000)), denormal, r);
-   r = nir_bcsel(b, nir_ult(b, nir_imm_int(b, 0x7f800000), abs),
-                 nir_imm_int(b, 0x7e00), r);
-   return nir_ior(b, sign, r);
-}
-
+/* packHalf2x16 and unpackHalf2x16 in 32-bit arithmetic. The scalarizer lowers
+ * them through 16-bit values, which agx_swtnl_strip_16bit carries without half
+ * denormals. */
 static bool
-swtnl_lower_pack_half(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+swtnl_lower_half_2x16(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 {
+   if (alu->op == nir_op_unpack_half_2x16) {
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def *v = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def_replace(&alu->def,
+                      nir_vec2(b, swtnl_half_to_float(b, v),
+                               swtnl_half_to_float(b, nir_ushr_imm(b, v, 16))));
+      return true;
+   }
+
    if ((alu->op != nir_op_pack_half_2x16 &&
         alu->op != nir_op_pack_half_2x16_split) ||
        alu->def.num_components != 1)
@@ -1902,7 +2016,9 @@ agx_swtnl_lower_for_draw(nir_shader *nir)
             if (instr->type != nir_instr_type_alu)
                continue;
             nir_alu_instr *alu = nir_instr_as_alu(instr);
-            /* amul, and the mediump conversions the driver would fold */
+            /* The state tracker finalized the shader for this driver, which
+             * can leave amul in it; the draw module knows only imul. Also the
+             * mediump conversions the driver would fold. */
             nir_op op = alu->op;
             switch (alu->op) {
             case nir_op_amul: op = nir_op_imul; break;
@@ -1922,16 +2038,16 @@ agx_swtnl_lower_for_draw(nir_shader *nir)
       }
    }
 
-   NIR_PASS(progress, nir, nir_shader_alu_pass, swtnl_lower_pack_half,
+   NIR_PASS(progress, nir, nir_shader_alu_pass, swtnl_lower_half_2x16,
             nir_metadata_control_flow, NULL);
 
-   /* The lowerings first: unpack_half_2x16 and friends become 16-bit
-    * conversions, which the widening below then carries in 32 bits. */
+   /* The lowerings first: the 16-bit conversions they leave are carried in 32
+    * bits by the widening below. */
    nir->options = swtnl_draw_options();
    progress |= swtnl_algebraic(nir);
-   /* The pack/unpack_half lowerings live in the scalarizer. */
    NIR_PASS(progress, nir, nir_lower_alu_to_scalar, NULL, NULL);
    progress |= swtnl_algebraic(nir);
+   NIR_PASS(progress, nir, swtnl_widen_temps);
    NIR_PASS(progress, nir, nir_lower_bit_size, swtnl_widen_bit_size, NULL);
    NIR_PASS(progress, nir, nir_opt_dce);
    NIR_PASS(progress, nir, agx_swtnl_strip_16bit);
@@ -1947,6 +2063,35 @@ agx_swtnl_lower_for_draw(nir_shader *nir)
       }
    }
    return progress;
+}
+
+static bool
+swtnl_src_interpretable(nir_src *src, UNUSED void *state)
+{
+   unsigned bits = nir_src_bit_size(*src);
+   return bits != 8 && bits != 16;
+}
+
+/* Can nir_to_tgsi translate what agx_swtnl_lower_for_draw() left? It has no
+ * 8- or 16-bit operations. Walk every instruction rather than relying on
+ * nir_shader_info, which gathers bit sizes from ALU instructions only:
+ * 16-bit constants or load/store derefs (half floats in buffers and varyings,
+ * or dynamically indexed mediump matrices/structs) can bypass ALU ops. */
+bool
+agx_swtnl_can_interpret(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            if (def && (def->bit_size == 8 || def->bit_size == 16))
+               return false;
+            if (!nir_foreach_src(instr, swtnl_src_interpretable, NULL))
+               return false;
+         }
+      }
+   }
+   return true;
 }
 
 /* The draw module's copy of a shader, created on first use. */
@@ -1974,6 +2119,11 @@ agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
       return NULL;
    }
    agx_swtnl_lower_for_draw(nir);
+   if (!ctx->swtnl_draw->llvm && !agx_swtnl_can_interpret(nir)) {
+      ralloc_free(nir);
+      so->swtnl_failed = true;
+      return NULL;
+   }
 
    struct pipe_shader_state state = {
       .type = PIPE_SHADER_IR_NIR,

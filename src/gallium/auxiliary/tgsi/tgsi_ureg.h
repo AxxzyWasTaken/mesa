@@ -62,7 +62,10 @@ struct ureg_src
    unsigned IndirectSwizzle  : 2;  /* TGSI_SWIZZLE_ */
    unsigned DimIndFile       : 4;  /* TGSI_FILE_ */
    unsigned DimIndSwizzle    : 2;  /* TGSI_SWIZZLE_ */
-   int      Index            : 16; /* SINT */
+   /* Wider than the 16 bits of a token: nir_to_tgsi numbers its temporaries
+    * here before register allocation, and a large shader has more than 32768.
+    */
+   int      Index            : 32; /* SINT */
    int      IndirectIndex    : 16; /* SINT */
    int      DimensionIndex   : 16; /* SINT */
    int      DimIndIndex      : 16; /* SINT */
@@ -83,15 +86,15 @@ struct ureg_dst
    unsigned Dimension       : 1;  /* BOOL */
    unsigned Saturate        : 1;  /* BOOL */
    unsigned Invariant       : 1;  /* BOOL */
-   int      Index           : 16; /* SINT */
    int      IndirectIndex   : 16; /* SINT */
+   int      Index           : 32; /* SINT, wider than a token, see ureg_src */
    unsigned IndirectFile    : 4;  /* TGSI_FILE_ */
    int      IndirectSwizzle : 2;  /* TGSI_SWIZZLE_ */
    unsigned DimIndFile      : 4;  /* TGSI_FILE_ */
    unsigned DimIndSwizzle   : 2;  /* TGSI_SWIZZLE_ */
+   unsigned ArrayID         : 10; /* UINT */
    int      DimensionIndex  : 16; /* SINT */
    int      DimIndIndex     : 16; /* SINT */
-   unsigned ArrayID         : 10; /* UINT */
 };
 
 struct pipe_context;

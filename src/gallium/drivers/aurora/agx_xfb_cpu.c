@@ -223,6 +223,11 @@ agx_xfb_cpu_create_vs(struct agx_context *ctx, struct agx_uncompiled_shader *so,
    };
 
    agx_swtnl_lower_for_draw(clone);
+   if (!agx_swtnl_can_interpret(clone)) {
+      ralloc_free(clone);
+      simple_mtx_unlock(&ctx->xfb_cpu_lock);
+      return;
+   }
 
    state.ir.nir = clone;
    so->xfb_cpu_vs = draw_create_vertex_shader(ctx->xfb_draw, &state);
