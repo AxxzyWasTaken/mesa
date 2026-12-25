@@ -2662,9 +2662,20 @@ agx_lower_uniform_sources(agx_context *ctx)
             I->src[s].size == AGX_SIZE_32 && !(I->src[s].value & 1) &&
             I->src[s].value < 512 && !I->src[s].abs && !I->src[s].neg &&
             !I->src[s].memory;
+         /* AGX3B stages a packed level/bias word (AGX_TEXTURE_FLAG_LEVEL_WORD)
+          * at bank + 6 directly from the uniform file via copy_uniform without
+          * materializing a GPR copy. Kept out of agx_instr_accepts_uniform()
+          * so constant promotion never redirects ordinary LOD operands. */
+         const bool keep_agx3b_level_word_uniform =
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+            !ctx->is_preamble && s == 1 && agx3b_has_level_word(I) &&
+            I->src[1].type == AGX_INDEX_UNIFORM &&
+            I->src[1].size == AGX_SIZE_32 && agx_channels(I->src[1]) == 1 &&
+            !(I->src[1].value & 1) && I->src[1].value < 512 &&
+            !I->src[1].abs && !I->src[1].neg && !I->src[1].memory;
          if (I->src[s].type == AGX_INDEX_UNIFORM && !select_uniform_flag &&
              !select_uniform_comparand && !select_uniform_alternative &&
-             !keep_agx3_collect_uniform &&
+             !keep_agx3_collect_uniform && !keep_agx3b_level_word_uniform &&
              (s == first_uniform ||
               copy_minmax || copy_float_uniforms || copy_float_modifier ||
               copy_compare_uniform || copy_tex || copy_st_vary_uniform ||

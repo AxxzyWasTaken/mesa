@@ -59,9 +59,11 @@ add_sample(program &p, const sample &s)
    nir_def *level = nir_load_preamble(b, 1, 16, .base = (int)s.base);
    nir_def *xy = nir_imm_vec2(b, 0.25f, 0.75f);
    nir_def *coord =
-      s.array ? nir_vec3(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1),
-                         nir_imm_int(b, s.layer))
-              : xy;
+      s.dim == GLSL_SAMPLER_DIM_3D
+         ? nir_imm_vec3(b, 0.25f, 0.75f, 0.5f)
+         : s.array ? nir_vec3(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1),
+                              nir_imm_int(b, s.layer))
+                   : xy;
 
    nir_tex_instr *tex =
       nir_tex_instr_create(p.nir, 2 + s.shadow + s.runtime_offset + s.min_lod);
@@ -207,14 +209,25 @@ TEST_F(AGX3BLevelWord, OtherReadersKeepTheHalfFloat)
    s.layer = 1;
    refuses("layer 1", one(s));
    s = {};
+   s.layer = 1;
    s.shadow = true;
-   refuses("comparison", one(s));
+   refuses("shadow layer 1", one(s));
    s = {};
    s.runtime_offset = true;
    refuses("runtime offset", one(s));
    s = {};
    s.min_lod = true;
    refuses("minimum level", one(s));
+   s = {};
+   s.dim = GLSL_SAMPLER_DIM_3D;
+   s.array = false;
+   s.runtime_offset = true;
+   refuses("3D runtime offset", one(s));
+   s = {};
+   s.dim = GLSL_SAMPLER_DIM_3D;
+   s.array = false;
+   s.min_lod = true;
+   refuses("3D minimum level", one(s));
    s = {};
    s.dim = GLSL_SAMPLER_DIM_CUBE;
    refuses("cube", one(s));
@@ -265,10 +278,25 @@ TEST_F(AGX3BLevelWord, OtherReadersKeepTheHalfFloat)
       nir_builder *b = &p.preamble;
       nir_store_preamble(b, nir_imm_floatN_t(b, 2.0f, 16), .base = LEVEL_BASE);
    });
-   refuses("stored twice", [](program &p) {
+   refuses("conflicting upper half store", [](program &p) {
       add_sample(p, {});
       store_level(p, 2.0f);
-      store_level(p, 3.0f);
+      nir_builder *b = &p.preamble;
+      nir_store_preamble(b, nir_imm_floatN_t(b, 1.0f, 16),
+                         .base = LEVEL_BASE + 1);
+   });
+   refuses("conflicting wide store", [](program &p) {
+      add_sample(p, {});
+      store_level(p, 2.0f);
+      nir_builder *b = &p.preamble;
+      nir_store_preamble(b, nir_imm_int64(b, 0), .base = LEVEL_BASE);
+   });
+   refuses("non-general preamble class", [](program &p) {
+      add_sample(p, {});
+      nir_builder *b = &p.preamble;
+      nir_store_preamble(b, nir_u2u32(b, nir_imm_floatN_t(b, 2.0f, 16)),
+                         .base = LEVEL_BASE,
+                         .preamble_class = nir_preamble_class_image);
    });
    refuses("stored by the driver", [](program &p) { add_sample(p, {}); });
 }
@@ -317,21 +345,23 @@ struct native {
 
    agx_instr *sample(agx_index x, agx_index y, agx_index level, bool word,
                      enum agx_lod_mode mode = AGX_LOD_MODE_LOD_MIN,
-                     enum agx_dim dim = AGX_DIM_2D_ARRAY)
+                     enum agx_dim dim = AGX_DIM_2D_ARRAY, bool shadow = false,
+                     agx_index z_or_layer = agx_null(),
+                     agx_index ref = agx_null())
    {
-      const unsigned n = dim == AGX_DIM_2D_ARRAY ? 3 : 2;
+      const unsigned n = (dim == AGX_DIM_2D_ARRAY || dim == AGX_DIM_3D) ? 3 : 2;
       agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, n);
-      agx_index zero = agx_mov_imm(b, 32, 0);
+      agx_index c2 = !agx_is_null(z_or_layer) ? z_or_layer : agx_mov_imm(b, 32, 0);
       agx_instr *collect = agx_collect_to(b, coord, n);
       collect->src[0] = x;
       collect->src[1] = y;
       if (n == 3)
-         collect->src[2] = zero;
+         collect->src[2] = c2;
       agx_index color = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
       agx_instr *I = agx_texture_sample_to(
          b, color, coord, level, agx_zero(), agx_immediate(0), agx_immediate(0),
-         agx_null(), dim, mode, 0xf, false, false, false, AGX_GATHER_NONE,
-         false);
+         shadow ? ref : agx_null(), dim, mode, shadow ? 0x1 : 0xf, false,
+         shadow, false, AGX_GATHER_NONE, false);
       I->memory_is_packed = word;
       colors.push_back(color);
       return I;
@@ -552,5 +582,347 @@ TEST_F(AGX3BLevelWord, UnpublishedSampleCopiesTheWord)
          }
       }
       EXPECT_EQ(copies, 1u);
+   }
+}
+
+TEST_F(AGX3BLevelWord, MultiStoreAndSameBlockDedup)
+{
+   program p = begin(MESA_SHADER_COMPUTE);
+   add_sample(p, {});
+
+   nir_builder *b = &p.preamble;
+   nir_def *cond = nir_ine_imm(b, nir_load_preamble(b, 1, 32, .base = 10), 0);
+   nir_if *nif = nir_push_if(b, cond);
+   nir_def *v2 = nir_u2u32(b, nir_imm_floatN_t(b, 2.0f, 16));
+   /* Duplicate identical stores to the same base in one block deduplicate. */
+   nir_store_preamble(b, v2, .base = LEVEL_BASE);
+   nir_store_preamble(b, v2, .base = LEVEL_BASE);
+   nir_store_preamble(b, v2, .base = LEVEL_BASE);
+   nir_push_else(b, nif);
+   nir_store_preamble(b, nir_u2u32(b, nir_imm_floatN_t(b, 3.0f, 16)),
+                      .base = LEVEL_BASE);
+   nir_pop_if(b, nif);
+
+   ASSERT_TRUE(agx_nir_pack_uniform_levels(p.nir));
+   nir_validate_shader(p.nir, "multi store level words");
+   nir_opt_constant_folding(p.nir);
+
+   std::vector<uint32_t> words;
+   nir_foreach_block(block, nir_shader_get_preamble(p.nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+         if (store->intrinsic == nir_intrinsic_store_preamble &&
+             (unsigned)nir_intrinsic_base(store) == LEVEL_BASE) {
+            ASSERT_TRUE(nir_src_is_const(store->src[0]));
+            words.push_back(nir_src_as_uint(store->src[0]));
+         }
+      }
+   }
+   ASSERT_EQ(words.size(), 2u);
+   EXPECT_EQ(words[0], 128u << 16);
+   EXPECT_EQ(words[1], 192u << 16);
+   EXPECT_TRUE(p.tex[0]->backend_flags & AGX_TEXTURE_FLAG_LEVEL_WORD);
+   EXPECT_EQ(level_of(p.tex[0])->bit_size, 32u);
+   ralloc_free(p.nir);
+}
+
+TEST_F(AGX3BLevelWord, ShadowAnd3DPackAndStageDirectly)
+{
+   /* 1. NIR packing accepts 2D shadow, layer-0 2D_ARRAY shadow, and 3D. */
+   struct {
+      mesa_shader_stage stage;
+      nir_texop op;
+      glsl_sampler_dim dim;
+      bool array;
+      bool shadow;
+   } nir_cases[] = {
+      {MESA_SHADER_FRAGMENT, nir_texop_txl, GLSL_SAMPLER_DIM_2D, false, true},
+      {MESA_SHADER_FRAGMENT, nir_texop_txb, GLSL_SAMPLER_DIM_2D, false, true},
+      {MESA_SHADER_COMPUTE, nir_texop_txl, GLSL_SAMPLER_DIM_2D, false, true},
+      {MESA_SHADER_FRAGMENT, nir_texop_txl, GLSL_SAMPLER_DIM_2D, true, true},
+      {MESA_SHADER_FRAGMENT, nir_texop_txb, GLSL_SAMPLER_DIM_2D, true, true},
+      {MESA_SHADER_COMPUTE, nir_texop_txl, GLSL_SAMPLER_DIM_2D, true, true},
+      {MESA_SHADER_FRAGMENT, nir_texop_txl, GLSL_SAMPLER_DIM_3D, false, false},
+      {MESA_SHADER_FRAGMENT, nir_texop_txb, GLSL_SAMPLER_DIM_3D, false, false},
+      {MESA_SHADER_COMPUTE, nir_texop_txl, GLSL_SAMPLER_DIM_3D, false, false},
+   };
+   for (const auto &c : nir_cases) {
+      program p = begin(c.stage);
+      sample s;
+      s.op = c.op;
+      s.dim = c.dim;
+      s.array = c.array;
+      s.shadow = c.shadow;
+      add_sample(p, s);
+      store_level(p, 2.5f);
+      ASSERT_TRUE(agx_nir_pack_uniform_levels(p.nir));
+      nir_validate_shader(p.nir, "shadow and 3D level words");
+      EXPECT_EQ(stored_word(p.nir), 160u << 16);
+      EXPECT_TRUE(p.tex[0]->backend_flags & AGX_TEXTURE_FLAG_LEVEL_WORD);
+      EXPECT_EQ(level_of(p.tex[0])->bit_size, 32u);
+      ralloc_free(p.nir);
+   }
+
+   /* 2. Unpublished split-coord samples stage uniform and immediate level words
+    * directly at bank + 6 via copy_uniform / clr / ldimm without GPR MOVs or
+    * pack_smpir. */
+   struct {
+      mesa_shader_stage stage;
+      enum agx_lod_mode mode;
+      enum agx_dim dim;
+      bool shadow;
+   } direct_cases[] = {
+      {MESA_SHADER_FRAGMENT, AGX_LOD_MODE_LOD_MIN, AGX_DIM_2D, false},
+      {MESA_SHADER_FRAGMENT, AGX_LOD_MODE_AUTO_LOD_BIAS, AGX_DIM_2D, false},
+      {MESA_SHADER_COMPUTE, AGX_LOD_MODE_LOD_MIN, AGX_DIM_2D_ARRAY, false},
+      {MESA_SHADER_FRAGMENT, AGX_LOD_MODE_LOD_MIN, AGX_DIM_2D, true},
+      {MESA_SHADER_FRAGMENT, AGX_LOD_MODE_AUTO_LOD_BIAS, AGX_DIM_2D, true},
+      {MESA_SHADER_FRAGMENT, AGX_LOD_MODE_LOD_MIN, AGX_DIM_2D_ARRAY, true},
+      {MESA_SHADER_FRAGMENT, AGX_LOD_MODE_AUTO_LOD_BIAS, AGX_DIM_2D_ARRAY, true},
+      {MESA_SHADER_FRAGMENT, AGX_LOD_MODE_LOD_MIN, AGX_DIM_3D, false},
+      {MESA_SHADER_FRAGMENT, AGX_LOD_MODE_AUTO_LOD_BIAS, AGX_DIM_3D, false},
+      {MESA_SHADER_COMPUTE, AGX_LOD_MODE_LOD_MIN, AGX_DIM_3D, false},
+   };
+   for (const auto &c : direct_cases) {
+      native n(c.stage);
+      agx_index x = agx_preload(n.b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(n.b, agx_register(2, AGX_SIZE_32));
+      agx_index z = c.dim == AGX_DIM_3D
+                       ? agx_preload(n.b, agx_register(4, AGX_SIZE_32))
+                       : agx_null();
+      agx_index ref = c.shadow ? agx_preload(n.b, agx_register(6, AGX_SIZE_32))
+                               : agx_null();
+      n.sample(x, y, agx_uniform(40, AGX_SIZE_32), true, c.mode, c.dim,
+               c.shadow, z, ref);
+      n.finish();
+
+      agx_lower_uniform_sources(n.b->shader);
+      agx3_fold_m5_zero_layers(n.b->shader);
+      agx3_split_texture_coordinates(n.b->shader);
+      agx_dce(n.b->shader, true);
+
+      auto samples = n.find(AGX_OPCODE_TEXTURE_SAMPLE);
+      ASSERT_EQ(samples.size(), 1u);
+      EXPECT_EQ(samples[0]->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(samples[0]->src[1].value, 40u);
+
+      const std::vector<uint8_t> code = n.pack();
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+      unsigned copies = 0, pack_smpirs = 0;
+      for (unsigned slot = 0; slot < 16; ++slot) {
+         uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
+         if (agx3_stage_copy_uniform(AGX_ISA_ENCODING_AGX3B, 6, 40, slot, 0,
+                                     bytes, &len))
+            copies += count_bytes(code, bytes, len);
+      }
+      for (size_t at = 0; at < code.size();) {
+         const signed len =
+            agx3b_instr_length(code.data() + at, code.size() - at, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t fields[AGX3_MAX_FIELDS] = {0};
+         const int32_t form = agx3_decode(&agx3b_table, code.data() + at, len,
+                                          AGX3_MN_NONE, fields);
+         if (form >= 0 && agx3b_table.forms[form].mnemonic == AGX3_MN_pack_smpir)
+            pack_smpirs++;
+         at += len;
+      }
+      EXPECT_EQ(copies, 1u);
+      EXPECT_EQ(pack_smpirs, 0u);
+      EXPECT_EQ(n.b->shader->agx3_staging_halfs, 8u);
+
+      /* Compare SMP encoding against a register-level reference. */
+      native half(c.stage);
+      x = agx_preload(half.b, agx_register(0, AGX_SIZE_32));
+      y = agx_preload(half.b, agx_register(2, AGX_SIZE_32));
+      z = c.dim == AGX_DIM_3D ? agx_preload(half.b, agx_register(4, AGX_SIZE_32))
+                              : agx_null();
+      ref = c.shadow ? agx_preload(half.b, agx_register(6, AGX_SIZE_32))
+                     : agx_null();
+      half.sample(x, y, agx_mov(half.b, agx_uniform(40, AGX_SIZE_16)), false,
+                  c.mode, c.dim, c.shadow, z, ref);
+      half.finish();
+      const std::vector<uint8_t> want = sample_bytes(half.pack());
+      ASSERT_FALSE(want.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(sample_bytes(code), want);
+   }
+
+   /* 3. Direct 32-bit immediate level_word stages via clr (0) and ldimm
+    * (non-zero) at bank + 6 and is never misclassified as an 8-bit minifloat. */
+   for (uint32_t imm : {0u, 128u << 16}) {
+      native n(MESA_SHADER_FRAGMENT);
+      agx_index x = agx_preload(n.b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(n.b, agx_register(2, AGX_SIZE_32));
+      agx_index word = agx_mov_imm(n.b, 32, imm);
+      n.sample(x, y, word, true, AGX_LOD_MODE_AUTO_LOD_BIAS, AGX_DIM_2D);
+      n.finish();
+
+      agx3_split_texture_coordinates(n.b->shader);
+      agx_dce(n.b->shader, true);
+      auto samples = n.find(AGX_OPCODE_TEXTURE_SAMPLE);
+      ASSERT_EQ(samples.size(), 1u);
+      ASSERT_EQ(samples[0]->src[1].type, AGX_INDEX_IMMEDIATE);
+      ASSERT_EQ(samples[0]->src[1].value, imm);
+
+      const std::vector<uint8_t> code = n.pack();
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+
+      unsigned staged_word = 0;
+      for (unsigned slot = 0; slot < 16; ++slot) {
+         uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
+         const bool ok =
+            imm == 0
+               ? agx3_stage_clr(AGX_ISA_ENCODING_AGX3B, 6, false, slot, 0,
+                                bytes, &len)
+               : agx3_stage_ldimm(AGX_ISA_ENCODING_AGX3B, 6, imm, false, slot,
+                                  0, bytes, &len);
+         if (ok)
+            staged_word += count_bytes(code, bytes, len);
+      }
+      EXPECT_EQ(staged_word, 1u) << "imm=0x" << std::hex << imm;
+      EXPECT_EQ(n.b->shader->agx3_staging_halfs, 8u);
+   }
+}
+
+TEST_F(AGX3BLevelWord, CleanupSingleUseUnfusedPublicationsOnAGX3B)
+{
+   /* 1. Positive: single-use unfused AGX3B publications (GPR coords, direct
+    * uniform coords, uniform level_word, 2D shadow with GPR ref) revert back
+    * to split-coord samples and pack cleanly without publication slots. */
+   {
+      native n(MESA_SHADER_FRAGMENT);
+      agx_index x = agx_preload(n.b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(n.b, agx_register(2, AGX_SIZE_32));
+      agx_index ref = agx_preload(n.b, agx_register(4, AGX_SIZE_32));
+      agx_index ux = agx_mov(n.b, agx_uniform(20, AGX_SIZE_32));
+      agx_index uy = agx_mov(n.b, agx_uniform(22, AGX_SIZE_32));
+      n.sample(x, y, agx_uniform(40, AGX_SIZE_32), true, AGX_LOD_MODE_LOD_MIN,
+               AGX_DIM_2D);
+      n.sample(ux, uy, agx_uniform(42, AGX_SIZE_32), true,
+               AGX_LOD_MODE_AUTO_LOD_BIAS, AGX_DIM_2D_ARRAY);
+      n.sample(x, y, agx_zero(), false, AGX_LOD_MODE_AUTO_LOD, AGX_DIM_2D, true,
+               agx_null(), ref);
+      n.finish();
+
+      ASSERT_TRUE(agx3_lower_scalar_texture_publications(n.b->shader));
+      ASSERT_EQ(n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3).size(), 3u);
+
+      ASSERT_TRUE(agx3_cleanup_single_use_texture_publications(n.b->shader));
+      EXPECT_EQ(n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3).size(), 0u);
+      auto samples = n.find(AGX_OPCODE_TEXTURE_SAMPLE);
+      ASSERT_EQ(samples.size(), 3u);
+      for (agx_instr *S : samples) {
+         EXPECT_TRUE(S->agx3_split_coords);
+         EXPECT_EQ(agx_texture_resource(S), 0u);
+      }
+      EXPECT_TRUE(samples[0]->memory_is_packed);
+      EXPECT_EQ(samples[0]->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(samples[0]->src[1].value, 40u);
+      EXPECT_TRUE(samples[1]->memory_is_packed);
+      EXPECT_EQ(samples[1]->src[0].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(samples[1]->src[6].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(samples[1]->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(samples[1]->src[1].value, 42u);
+      EXPECT_EQ(samples[2]->src[5].type, AGX_INDEX_NORMAL);
+
+      agx_dce(n.b->shader, true);
+      EXPECT_FALSE(n.pack().empty()) << agx3_last_pack_refusal();
+   }
+
+   /* 2. Negative: multi-use publication stays published. */
+   {
+      native n(MESA_SHADER_FRAGMENT);
+      agx_index x = agx_preload(n.b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(n.b, agx_register(2, AGX_SIZE_32));
+      n.sample(x, y, agx_uniform(40, AGX_SIZE_32), true, AGX_LOD_MODE_LOD_MIN,
+               AGX_DIM_2D);
+      n.sample(x, y, agx_uniform(40, AGX_SIZE_32), true, AGX_LOD_MODE_LOD_MIN,
+               AGX_DIM_2D);
+      n.finish();
+
+      ASSERT_TRUE(agx3_lower_scalar_texture_publications(n.b->shader));
+      ASSERT_EQ(n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3).size(), 1u);
+      EXPECT_FALSE(agx3_cleanup_single_use_texture_publications(n.b->shader));
+      EXPECT_EQ(n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3).size(), 1u);
+      EXPECT_FALSE(n.pack().empty()) << agx3_last_pack_refusal();
+   }
+
+   /* 3. Negative: FMA-fused publication stays published. */
+   {
+      native n(MESA_SHADER_FRAGMENT);
+      agx_index x = agx_preload(n.b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(n.b, agx_register(2, AGX_SIZE_32));
+      n.sample(x, y, agx_uniform(40, AGX_SIZE_32), true, AGX_LOD_MODE_LOD_MIN,
+               AGX_DIM_2D);
+      n.finish();
+
+      ASSERT_TRUE(agx3_lower_scalar_texture_publications(n.b->shader));
+      auto pubs = n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3);
+      ASSERT_EQ(pubs.size(), 1u);
+      pubs[0]->agx3_tex_coords_staged = true;
+      EXPECT_FALSE(agx3_cleanup_single_use_texture_publications(n.b->shader));
+      EXPECT_EQ(n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3).size(), 1u);
+   }
+
+   /* 4. Negative: single-use publication nested inside a live multi-use
+    * publication stays published so it cannot clobber the outer bank. */
+   {
+      native n(MESA_SHADER_FRAGMENT);
+      agx_index x0 = agx_preload(n.b, agx_register(0, AGX_SIZE_32));
+      agx_index y0 = agx_preload(n.b, agx_register(2, AGX_SIZE_32));
+      agx_index x1 = agx_preload(n.b, agx_register(4, AGX_SIZE_32));
+      agx_index y1 = agx_preload(n.b, agx_register(6, AGX_SIZE_32));
+      n.sample(x0, y0, agx_uniform(40, AGX_SIZE_32), true, AGX_LOD_MODE_LOD_MIN,
+               AGX_DIM_2D);
+      n.sample(x1, y1, agx_uniform(42, AGX_SIZE_32), true, AGX_LOD_MODE_LOD_MIN,
+               AGX_DIM_2D);
+      n.sample(x0, y0, agx_uniform(40, AGX_SIZE_32), true, AGX_LOD_MODE_LOD_MIN,
+               AGX_DIM_2D);
+      n.finish();
+
+      ASSERT_TRUE(agx3_lower_scalar_texture_publications(n.b->shader));
+      ASSERT_EQ(n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3).size(), 2u);
+      EXPECT_FALSE(agx3_cleanup_single_use_texture_publications(n.b->shader));
+      EXPECT_EQ(n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3).size(), 2u);
+      EXPECT_FALSE(n.pack().empty()) << agx3_last_pack_refusal();
+   }
+
+   /* 5. Negative: shadow publication with direct uniform ref stays published
+    * (non-published shadow samples require a GPR comparator). */
+   {
+      native n(MESA_SHADER_FRAGMENT);
+      agx_index x = agx_preload(n.b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(n.b, agx_register(2, AGX_SIZE_32));
+      agx_index uref = agx_mov(n.b, agx_uniform(30, AGX_SIZE_32));
+      n.sample(x, y, agx_zero(), false, AGX_LOD_MODE_AUTO_LOD, AGX_DIM_2D, true,
+               agx_null(), uref);
+      n.finish();
+
+      ASSERT_TRUE(agx3_lower_scalar_texture_publications(n.b->shader));
+      auto pubs = n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3);
+      ASSERT_EQ(pubs.size(), 1u);
+      ASSERT_EQ(pubs[0]->src[2].type, AGX_INDEX_UNIFORM);
+      EXPECT_FALSE(agx3_cleanup_single_use_texture_publications(n.b->shader));
+      EXPECT_EQ(n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3).size(), 1u);
+      agx_dce(n.b->shader, true);
+      EXPECT_FALSE(n.pack().empty()) << agx3_last_pack_refusal();
+   }
+
+   /* 6. Negative: aliasing coord == level_word stays published to preserve the
+    * split-coord non-aliasing invariant. */
+   {
+      native n(MESA_SHADER_FRAGMENT);
+      agx_index x = agx_preload(n.b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(n.b, agx_register(2, AGX_SIZE_32));
+      n.sample(x, y, x, true, AGX_LOD_MODE_LOD_MIN, AGX_DIM_2D);
+      n.finish();
+
+      ASSERT_TRUE(agx3_lower_scalar_texture_publications(n.b->shader));
+      ASSERT_EQ(n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3).size(), 1u);
+      EXPECT_FALSE(agx3_cleanup_single_use_texture_publications(n.b->shader));
+      EXPECT_EQ(n.find(AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3).size(), 1u);
+      EXPECT_FALSE(n.pack().empty()) << agx3_last_pack_refusal();
    }
 }
