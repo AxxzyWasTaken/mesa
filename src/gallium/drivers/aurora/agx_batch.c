@@ -636,10 +636,12 @@ agx_batch_init(struct agx_context *ctx,
     */
    batch->uniforms.tables[AGX_SYSVAL_TABLE_PARAMS] = 0;
    batch->uniforms.viewport_remap = 0;
+   batch->uniforms.viewport_cut = 0;
 
    /* We need to emit prim state at the start. Max collides with all. */
    batch->reduced_prim = MESA_PRIM_COUNT;
    batch->viewport_inset = (struct agx_pixel_inset){0};
+   batch->viewport_cuts = false;
 
    if (!batch->syncobj) {
       int ret = drmSyncobjCreate(dev->fd, 0, &batch->syncobj);

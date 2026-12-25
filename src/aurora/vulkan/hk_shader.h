@@ -1688,8 +1688,8 @@ struct hk_linked_shader {
    uint16_t g17p_blend_constant_base;
    uint16_t g17p_emrt_heap_base;
 
-   /* The pipeline-statistics fragment prolog loads its counter address from
-    * the descriptor root even when the application fragment shader does not. */
+   /* The fragment prolog or epilog loads from the descriptor root even when the
+    * application fragment shader does not (hk_fs_key_uses_root()). */
    bool g17p_prolog_uses_root;
 
    /* The fragment program is an inline-blend program on the API shader's

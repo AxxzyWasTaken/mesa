@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <assert.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -34,7 +35,8 @@ extern "C" {
  * is zero.
  *
  * With more than one sample, an edge can also be between the samples of a
- * pixel. The scissor has to show such a pixel, with all of its samples.
+ * pixel. The scissor has to show such a pixel, with all of its samples. The
+ * fragment shader hides those outside of the viewport: see agx_viewport_cut.
  */
 struct agx_pixel_inset {
    uint8_t left, right, top, bottom;
@@ -117,6 +119,74 @@ agx_viewport_pixel_range(float a, float b, uint8_t inset_low,
    const float first = inset_low / 256.0f, last = (255 - inset_high) / 256.0f;
    *min = agx_clamp_viewport_coord(ceilf(MIN2(a, b) - last), limit);
    *max = agx_clamp_viewport_coord(ceilf(MAX2(a, b) - first), limit);
+}
+
+/* The samples that the scissor shows although they are outside of the viewport.
+ *
+ * Only the first and last column and row that the viewport shows can have them:
+ * its edge is between two samples of these pixels. Each entry has the position
+ * of one of those, in framebuffer coordinates, and a mask of the samples that a
+ * filled triangle must not draw there. The fragment prolog or epilog kills them
+ * (agx_fs_prolog_key::viewport_cuts), and reads this as four 32-bit words.
+ *
+ * If the viewport shows no pixel, no position is in between the first and the
+ * last one.
+ */
+struct agx_viewport_cut {
+   struct {
+      uint16_t pixel, hidden;
+   } edge[4]; /* first column, first row, last column, last row */
+};
+static_assert(sizeof(struct agx_viewport_cut) == 16, "read by shaders");
+
+/* The viewport is from @x0 to @x1 and from @y0 to @y1, in any order, and
+ * @ppp_multisamplectl has the positions of the samples, as in
+ * agx_pixel_inset_samples(). */
+static inline struct agx_viewport_cut
+agx_viewport_cut(float x0, float x1, float y0, float y1,
+                 uint64_t ppp_multisamplectl, unsigned nr_samples,
+                 unsigned width, unsigned height)
+{
+   const struct agx_pixel_inset inset =
+      agx_pixel_inset_samples(ppp_multisamplectl, nr_samples);
+   struct agx_viewport_cut cut = {{{0, 0}, {0, 0}, {0, 0}, {0, 0}}};
+
+   for (unsigned axis = 0; axis < 2; ++axis) {
+      const float a = agx_snap_viewport_coord(axis ? y0 : x0);
+      const float b = agx_snap_viewport_coord(axis ? y1 : x1);
+      const float low = MIN2(a, b), high = MAX2(a, b);
+      unsigned min, max;
+
+      agx_viewport_pixel_range(a, b, axis ? inset.top : inset.left,
+                               axis ? inset.bottom : inset.right,
+                               axis ? height : width, &min, &max);
+      if (min >= max) {
+         cut.edge[axis].pixel = UINT16_MAX;
+         continue;
+      }
+
+      cut.edge[axis].pixel = min;
+      cut.edge[2 + axis].pixel = max - 1;
+
+      for (unsigned i = 0; i < nr_samples; ++i) {
+         const unsigned sample = ppp_multisamplectl >> (i * 8 + axis * 4);
+         const float offset = (sample & 0xf) / 16.0f;
+
+         if (min + offset < low)
+            cut.edge[axis].hidden |= 1u << i;
+         if (max - 1 + offset >= high)
+            cut.edge[2 + axis].hidden |= 1u << i;
+      }
+   }
+
+   return cut;
+}
+
+static inline bool
+agx_viewport_cut_hides(const struct agx_viewport_cut *cut)
+{
+   return cut->edge[0].hidden || cut->edge[1].hidden || cut->edge[2].hidden ||
+          cut->edge[3].hidden;
 }
 
 /* The hardware keeps window coordinates in a range that ends at

@@ -150,6 +150,11 @@ struct PACKED agx_draw_uniforms {
     * cannot take one of them, else 0 (agx_remaps_viewport()) */
    uint64_t viewport_remap;
 
+   /* Address of a struct agx_viewport_cut for the viewport. Only a fragment
+    * prolog or epilog with that in its key reads it, so it can be an old one
+    * for other draws (agx_update_viewport_cut()) */
+   uint64_t viewport_cut;
+
    /* Blend constant if any */
    float blend_constant[4];
 
@@ -875,6 +880,13 @@ struct agx_batch {
     * agx_viewport_pixel_inset().
     */
    struct agx_pixel_inset viewport_inset;
+
+   /* Whether the viewport ends between the samples of a pixel that the draw
+    * would fill, and what uniforms.viewport_cut has if it is not zero. See
+    * agx_update_viewport_cut().
+    */
+   bool viewport_cuts;
+   struct agx_viewport_cut viewport_cut;
 
    /* Whether the bound FS needs a primitive ID that is not supplied by the
     * bound hardware VS (software GS)

@@ -7861,10 +7861,100 @@ agx_fs_runs_per_sample(const struct agx_batch *batch)
                                      fs->so));
 }
 
+/*
+ * Whether filled triangles would draw samples outside of the viewport, in
+ * pixels that the scissor has to show because some of their samples are inside.
+ * If so, put these samples where the fragment prolog or epilog finds them.
+ *
+ * Without multisampling, all samples of a pixel are like its center, and the
+ * scissor is enough. It is also all there is if the last vertex stage selects
+ * the viewport: a fragment shader does not know which one it was.
+ *
+ * Return whether the answer is a new one, for agx_update_fs(). All that it
+ * depends on can change without the fragment shader, so do not rely on the
+ * dirty bits.
+ */
+static bool
+agx_update_viewport_cut(struct agx_batch *batch)
+{
+   struct agx_context *ctx = batch->ctx;
+   const struct pipe_rasterizer_state *rast = &ctx->rast->base;
+   const unsigned nr_samples = util_framebuffer_get_num_samples(&batch->key);
+   bool cuts = false;
+
+   if (unlikely(ctx->viewport_fractional) && nr_samples > 1 &&
+       rast->multisample && rast->fill_front == PIPE_POLYGON_MODE_FILL &&
+       rast->fill_back == PIPE_POLYGON_MODE_FILL &&
+       !agx_last_uncompiled_vgt(ctx)->info.writes_viewport) {
+      /* batch->reduced_prim is still the input of a geometry shader. */
+      const enum mesa_prim prim =
+         ctx->gs ? u_reduced_prim(ctx->gs->gs.mode) : batch->reduced_prim;
+
+      if (prim == MESA_PRIM_TRIANGLES) {
+         const struct pipe_viewport_state *vp = &ctx->viewport[0];
+         const float extent_x = fabsf(vp->scale[0]);
+         const float extent_y = fabsf(vp->scale[1]);
+         const struct agx_viewport_cut cut = agx_viewport_cut(
+            vp->translate[0] - extent_x, vp->translate[0] + extent_x,
+            vp->translate[1] - extent_y, vp->translate[1] + extent_y,
+            batch->uniforms.ppp_multisamplectl, nr_samples, batch->key.width,
+            batch->key.height);
+
+         cuts = agx_viewport_cut_hides(&cut);
+
+         if (cuts && (!batch->uniforms.viewport_cut ||
+                      memcmp(&cut, &batch->viewport_cut, sizeof(cut)))) {
+            batch->viewport_cut = cut;
+            batch->uniforms.viewport_cut =
+               agx_pool_upload_aligned(&batch->pool, &cut, sizeof(cut), 16);
+            ctx->dirty |= AGX_DIRTY_FS;
+         }
+      }
+   }
+
+   const bool changed = cuts != batch->viewport_cuts;
+   batch->viewport_cuts = cuts;
+   return changed;
+}
+
+/*
+ * Whether the fragment shader can do without the samples outside of the
+ * viewport.
+ *
+ * That makes a draw one with a discard. M6 only has these at 2x and 4x in the
+ * forms that agx_g18_msaa4_draw_admitted() lists, and drops others. A few
+ * samples too many are better than no draw, so ask for the same as the API
+ * sample mask needs there.
+ */
+static bool
+agx_fs_can_cut_viewport(const struct agx_batch *batch)
+{
+   const struct agx_context *ctx = batch->ctx;
+   const struct agx_compiled_shader *fs = ctx->fs;
+
+   if (!agx_chip_is_agx3d(agx_device(ctx->base.screen)->chip))
+      return true;
+
+   const uint8_t mask_forms = fs->b.info.g18_sample_mask_forms;
+
+   return fs->so && !fs->b.info.early_fragment_tests &&
+          !agx_fs_runs_per_sample(batch) && !fs->so->info.writes_memory &&
+          !fs->so->info.uses_fbfetch && !fs->b.info.reads_tib &&
+          !fs->epilog_key.sample_shading && !fs->epilog_key.write_z &&
+          !fs->epilog_key.write_s &&
+          (!fs->b.info.writes_sample_mask ||
+           ((mask_forms & AGX_G18_SAMPLE_MASK_FULL) &&
+            !(mask_forms & AGX_G18_SAMPLE_MASK_OTHER))) &&
+          (batch->key.nr_cbufs == 0 ||
+           (batch->key.nr_cbufs == 1 && !ctx->zs_merge &&
+            ctx->blend->key.rt[0].colormask != 0));
+}
+
 static bool
 agx_update_fs(struct agx_batch *batch)
 {
    struct agx_context *ctx = batch->ctx;
+   const bool viewport_cuts_changed = agx_update_viewport_cut(batch);
 
    /* Only proceed if the shader or anything the key depends on changes
     *
@@ -7873,6 +7963,7 @@ agx_update_fs(struct agx_batch *batch)
     * blend: BLEND
     * sample_mask: SAMPLE_MASK
     * reduced_prim: PRIM
+    * viewport: viewport_cuts_changed
     */
    struct agx_uncompiled_shader *so = ctx->stage[MESA_SHADER_FRAGMENT].shader;
    bool inlined_changed =
@@ -7882,7 +7973,8 @@ agx_update_fs(struct agx_batch *batch)
    if (!(ctx->dirty & (AGX_DIRTY_VS_PROG | AGX_DIRTY_FS_PROG | AGX_DIRTY_RS |
                        AGX_DIRTY_BLEND | AGX_DIRTY_SAMPLE_MASK |
                        AGX_DIRTY_PRIM | AGX_DIRTY_QUERY)) &&
-       !ctx->stage[MESA_SHADER_GEOMETRY].dirty && !inlined_changed)
+       !ctx->stage[MESA_SHADER_GEOMETRY].dirty && !inlined_changed &&
+       !viewport_cuts_changed)
       return false;
 
    struct agx_device *dev = agx_device(ctx->base.screen);
@@ -7955,6 +8047,15 @@ agx_update_fs(struct agx_batch *batch)
    const bool defer_api_sample_mask = agx_chip_native_agx3(dev->chip) && msaa &&
       sample_mask != BITFIELD_MASK(nr_samples) && !nontrivial_force_early;
 
+   const bool viewport_cuts =
+      batch->viewport_cuts && agx_fs_can_cut_viewport(batch);
+   const bool epilog_cuts =
+      viewport_cuts &&
+      agx_viewport_cuts_in_epilog(dev->chip, nontrivial_force_early);
+   const bool prolog_cuts = viewport_cuts && !epilog_cuts;
+   const unsigned viewport_cut_root_B =
+      offsetof(struct agx_draw_uniforms, viewport_cut);
+
    struct agx_fast_link_key link_key = {
       /* Queries are paused around the driver's own draws, such as a partial
        * clear. Those do not count. */
@@ -7983,6 +8084,10 @@ agx_update_fs(struct agx_batch *batch)
          agx_chip_agx3bc_path(dev->chip)
             ? nr_samples
             : 0,
+      .prolog.fs.viewport_cuts = prolog_cuts,
+      .prolog.fs.viewport_cut_root_B = prolog_cuts ? viewport_cut_root_B : 0,
+      .epilog.fs.viewport_cuts = epilog_cuts,
+      .epilog.fs.viewport_cut_root_B = epilog_cuts ? viewport_cut_root_B : 0,
       .epilog.fs.nr_samples = nr_samples,
       .epilog.fs.max_sample_size_B = batch->tilebuffer_layout.max_sample_size_B,
       .epilog.fs.max_bytes_per_tile = batch->tilebuffer_layout.max_bytes_per_tile,
@@ -8020,7 +8125,7 @@ agx_update_fs(struct agx_batch *batch)
        ctx->fs->b.info.tag_write_disable &&
        !link_key.prolog.fs.cull_distance_size &&
        !link_key.prolog.fs.polygon_stipple &&
-       link_key.prolog.fs.api_sample_mask == 0xff &&
+       link_key.prolog.fs.api_sample_mask == 0xff && !viewport_cuts &&
        !link_key.epilog.fs.defer_api_sample_mask &&
        !link_key.epilog.fs.link.write_z && !link_key.epilog.fs.link.write_s &&
        !link_key.epilog.fs.link.sample_shading &&
@@ -8141,12 +8246,12 @@ agx_update_fs(struct agx_batch *batch)
    bool epilog_discards = agx_fs_epilog_may_discard(
       &link_key.epilog.fs.link,
       link_key.epilog.fs.blend.alpha_to_coverage, nontrivial_force_early) ||
-      defer_api_sample_mask;
+      defer_api_sample_mask || (epilog_cuts && !nontrivial_force_early);
    batch->uniforms.no_epilog_discard = !epilog_discards ? ~0 : 0;
 
    bool prolog_discards = (link_key.prolog.fs.api_sample_mask != 0xff ||
                            link_key.prolog.fs.cull_distance_size ||
-                           link_key.prolog.fs.polygon_stipple);
+                           link_key.prolog.fs.polygon_stipple || prolog_cuts);
 
    /* The prolog runs tests if neither the main shader nor epilog will */
    link_key.prolog.fs.run_zs_tests = !nontrivial_force_early &&

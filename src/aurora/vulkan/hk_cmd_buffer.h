@@ -316,6 +316,11 @@ struct hk_root_descriptor_table {
           * all inside of a framebuffer (agx_nir_lower_viewport_remap()). */
          uint64_t viewport_remap;
 
+         /* A struct agx_viewport_cut for each viewport. Only valid for draws
+          * with a fragment prolog or epilog that reads it, see
+          * hk_flush_viewport_cuts(). */
+         uint64_t viewport_cut;
+
          /* Secondary poly_vertex_params pointer for chained conservative
           * rasterization (GS rast_sw or compute mesh -> conservative GS). */
          uint64_t conservative_vp;
@@ -2452,6 +2457,9 @@ struct hk_graphics_state {
     */
    struct agx_pixel_inset viewport_inset;
 
+   /* What the table at root.draw.viewport_cut has, if there is one. */
+   struct agx_viewport_cut viewport_cuts[HK_MAX_VIEWPORTS];
+
    /* Provoking vertex 0, 1, or 2. Usually 0 or 2 for FIRST/LAST. 1 can only be
     * set for tri fans.
     */
@@ -2679,6 +2687,9 @@ struct hk_graphics_state {
       uint8_t app_color_written;
       uint16_t bg_clear_fill_rt;
       bool reads_tib;
+      /* hk_viewport_cuts() of the draw. The key does not have it if the
+       * program cannot take it. */
+      uint8_t viewport_cuts;
       /* hk_cmd_zero_flat_inputs() of the draw that `key` was built for. */
       uint64_t zero_flat;
    } fast_link_fs;

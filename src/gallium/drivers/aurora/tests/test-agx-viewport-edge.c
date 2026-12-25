@@ -10,6 +10,9 @@
  * triangles, or those that go past the viewport fill it. Without GL_MULTISAMPLE,
  * only the center of the pixel counts. Lines need all pixels that the viewport
  * touches.
+ *
+ * If the viewport ends between the samples of a pixel, the scissor has to show
+ * it. The fragment prolog or epilog then has to kill the samples outside.
  */
 #include <fcntl.h>
 #include <math.h>
@@ -163,6 +166,101 @@ expected_range(float a, float b, const uint8_t *samples, unsigned count,
    }
 }
 
+/* The samples of the pixels at @p that are in the viewport from @a to @b. */
+static unsigned
+samples_inside(float a, float b, const uint8_t *samples, unsigned count,
+               unsigned p)
+{
+   const int from = MIN2(fixed(a), fixed(b)), to = MAX2(fixed(a), fixed(b));
+   unsigned mask = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      const int at = p * 256 + samples[i] * 16;
+      mask |= at >= from && at < to ? 1u << i : 0;
+   }
+   return mask;
+}
+
+/* What the fragment program of the last draw was linked from. */
+static const struct agx_fast_link_key *
+linked_key(const struct agx_context *ctx)
+{
+   hash_table_foreach(ctx->stage[MESA_SHADER_FRAGMENT].shader->linked_shaders,
+                      entry) {
+      if (entry->data == ctx->linked.fs)
+         return entry->key;
+   }
+   CHECK(!"the fragment shader owns the linked program");
+   return NULL;
+}
+
+/* Whether the fragment program of the last draw kills the samples outside of
+ * the viewport from @edges[0] to @edges[1], in x and in y. If @want, it has to
+ * if there are any. It gets the right ones. */
+static bool
+check_cut(const float edges[2][2], const uint8_t *const samples[2],
+          unsigned count, bool want, const char *name)
+{
+   const struct agx_context *ctx = agx_context(pctx);
+   struct agx_batch *batch = ctx->batch;
+   const struct agx_fast_link_key *key = linked_key(ctx);
+   const struct agx_fs_prolog_key *prolog = &key->prolog.fs;
+   const struct agx_fs_epilog_key *epilog = &key->epilog.fs;
+   const unsigned all = BITFIELD_MASK(count);
+   unsigned shown[2][2];
+   bool partial = false;
+
+   for (unsigned c = 0; c < 2; ++c) {
+      expected_range(edges[0][c], edges[1][c], samples[c], count, &shown[c][0],
+                     &shown[c][1]);
+      for (unsigned p = shown[c][0]; p < shown[c][1]; ++p)
+         partial |= samples_inside(edges[0][c], edges[1][c], samples[c], count,
+                                   p) != all;
+   }
+   want &= partial;
+
+   const bool in_epilog = agx_chip_native_agx3(chip);
+   if (prolog->viewport_cuts != (want && !in_epilog) ||
+       epilog->viewport_cuts != (want && in_epilog)) {
+      printf("FAIL %ux, %s: cut in the prolog %u, epilog %u; expected %s\n",
+             count, name, prolog->viewport_cuts, epilog->viewport_cuts,
+             !want       ? "no cut"
+             : in_epilog ? "one in the epilog"
+                         : "one in the prolog");
+      failed = true;
+      return want;
+   }
+   if (!want)
+      return false;
+
+   /* The program gets the address of the root, and that has the record. */
+   const unsigned root_B = offsetof(struct agx_draw_uniforms, viewport_cut);
+   CHECK(prolog->viewport_cut_root_B + epilog->viewport_cut_root_B == root_B);
+   uint64_t address;
+   memcpy(&address,
+          batch_data(batch,
+                     batch->uniforms.tables[AGX_SYSVAL_TABLE_ROOT] + root_B,
+                     sizeof(address)),
+          sizeof(address));
+   const struct agx_viewport_cut *cut =
+      batch_data(batch, address, sizeof(*cut));
+
+   for (unsigned c = 0; c < 2; ++c) {
+      for (unsigned p = shown[c][0]; p < shown[c][1]; ++p) {
+         const unsigned inside =
+            samples_inside(edges[0][c], edges[1][c], samples[c], count, p);
+         unsigned hidden = 0;
+         for (unsigned e = c; e < 4; e += 2)
+            hidden |= cut->edge[e].pixel == p ? cut->edge[e].hidden : 0;
+         if ((all & ~hidden) != inside) {
+            printf("FAIL %ux, %s: %s %u keeps the samples %#x, expected %#x\n",
+                   count, name, c ? "row" : "column", p, all & ~hidden, inside);
+            failed = true;
+         }
+      }
+   }
+   return true;
+}
+
 static const struct {
    const char *name;
    float x0, y0, x1, y1;
@@ -219,6 +317,23 @@ main(void)
       .rt[0].colormask = PIPE_MASK_RGBA,
    };
    void *bs = pctx->create_blend_state(pctx, &blend);
+   const struct pipe_blend_state masked = {0};
+   const struct pipe_blend_state additive = {
+      .rt[0] =
+         {
+            .blend_enable = true,
+            .rgb_func = PIPE_BLEND_ADD,
+            .rgb_src_factor = PIPE_BLENDFACTOR_ONE,
+            .rgb_dst_factor = PIPE_BLENDFACTOR_ONE,
+            .alpha_func = PIPE_BLEND_ADD,
+            .alpha_src_factor = PIPE_BLENDFACTOR_ONE,
+            .alpha_dst_factor = PIPE_BLENDFACTOR_ONE,
+            .colormask = PIPE_MASK_RGBA,
+         },
+   };
+   void *bs_masked = pctx->create_blend_state(pctx, &masked);
+   void *bs_additive = pctx->create_blend_state(pctx, &additive);
+   CHECK(bs_masked && bs_additive);
    const struct pipe_depth_stencil_alpha_state zsa = {0};
    void *zs = pctx->create_depth_stencil_alpha_state(pctx, &zsa);
    CHECK(ve && vs && fs && bs && zs);
@@ -259,6 +374,7 @@ main(void)
       {4, {6, 14, 2, 10}, {2, 6, 10, 14}},
    };
    struct pipe_resource *targets[ARRAY_SIZE(samples)];
+   unsigned cuts = 0;
 
    printf("%s\n", agx_chip_name(chip));
    for (unsigned s = 0; s < ARRAY_SIZE(samples); ++s) {
@@ -302,6 +418,8 @@ main(void)
             LINES, FILL,  FILL_PIXELS, FILL,      FILL_PIXELS,
          };
          struct rect got = {0};
+         const float edges[2][2] = {{x0, y0}, {x1, y1}};
+         const uint8_t *const positions[2] = {samples[s].x, samples[s].y};
          for (unsigned i = 0; i < ARRAY_SIZE(modes); ++i) {
             const enum mode mode = modes[i];
             pctx->bind_rasterizer_state(pctx, rasterizers[mode]);
@@ -332,8 +450,29 @@ main(void)
                       want.miny, want.maxy);
             }
             failed |= !ok;
+
+            /* Without GL_MULTISAMPLE all samples are like the center. */
+            cuts += check_cut(edges, positions, count,
+                              mode == FILL || mode == FILL_SCISSOR,
+                              viewports[v].name);
          }
+
+         /* The same viewport with other fragment programs. The M6 cannot keep
+          * a target and kill samples at once. It has to draw all of them, not
+          * refuse the draw. */
+         pctx->bind_rasterizer_state(pctx, rasterizers[FILL]);
+         pctx->bind_blend_state(pctx, bs_additive);
+         draw(MESA_PRIM_TRIANGLES, &got);
+         check_cut(edges, positions, count, true, "blended");
+         pctx->bind_blend_state(pctx, bs_masked);
+         draw(MESA_PRIM_TRIANGLES, &got);
+         check_cut(edges, positions, count, !agx_chip_is_agx3d(chip), "masked");
+         pctx->bind_blend_state(pctx, bs);
+         draw(MESA_PRIM_TRIANGLES, &got);
+         check_cut(edges, positions, count, true, "after both");
       }
+      /* One sample is always in the center, where the scissor is enough. */
+      CHECK((cuts > 0) == (count > 1));
 
       /* With whole edges the primitive makes no difference. M1 and M2 can keep
        * the scissor then, the others emit it with the rest of the state. */
@@ -361,6 +500,8 @@ main(void)
    pctx->delete_vertex_elements_state(pctx, ve);
    pctx->bind_blend_state(pctx, NULL);
    pctx->delete_blend_state(pctx, bs);
+   pctx->delete_blend_state(pctx, bs_masked);
+   pctx->delete_blend_state(pctx, bs_additive);
    pctx->bind_depth_stencil_alpha_state(pctx, NULL);
    pctx->delete_depth_stencil_alpha_state(pctx, zs);
    pctx->bind_rasterizer_state(pctx, NULL);
@@ -374,6 +515,6 @@ main(void)
    driDestroyOptionInfo(&info);
    close(fd);
    if (!failed)
-      puts("the scissors match the viewports");
+      puts("the scissors and the cuts match the viewports");
    return failed;
 }
