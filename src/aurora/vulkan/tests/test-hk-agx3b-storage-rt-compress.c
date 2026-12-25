@@ -5653,6 +5653,607 @@ test_merged_pass_and_initial_transition_general_decomp(void)
    mock_device_finish(&m);
 }
 
+/* Clearing a compressed storage-capable RT in a storage-hidden layout
+ * (COLOR_ATTACHMENT_OPTIMAL / TRANSFER_DST_OPTIMAL) preserves layout_hidden
+ * across deferred clear recording and flush, while GENERAL clears, barriers
+ * to GENERAL (including combined VkMemoryBarrier2 + VkImageMemoryBarrier2),
+ * in_meta clears, already-exposed ranges, and external signals still expose
+ * and decompress cleanly. */
+static void
+test_clear_preserve_layout_hidden(void)
+{
+   const VkImageCreateInfo ci =
+      base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   struct layout_fixture f;
+   layout_fixture_init(&f, &ci);
+   struct hk_queue q0 = {0}, q1 = {0};
+   hk_g17p_storage_queue_init(f.m.dev, &q0, false);
+   hk_g17p_storage_queue_init(f.m.dev, &q1, false);
+
+   const struct vk_sync_type mock_syncobj_type = {
+      .finish = vk_drm_syncobj_finish,
+   };
+   struct vk_sync sem = {.type = &mock_syncobj_type};
+   struct vk_sync_signal signal = {.sync = &sem};
+   struct vk_sync_wait wait = {.sync = &sem};
+   struct vk_sync ext_sem = {
+      .type = &mock_syncobj_type,
+      .flags = VK_SYNC_IS_SHAREABLE,
+   };
+   struct vk_sync_signal ext_signal = {.sync = &ext_sem};
+
+   /* 1. Intended win: mark_dirty_ex(layout_hidden=true) on a hidden-layout
+    * clear keeps layout_hidden=true across multi-queue internal signal with
+    * zero trailing decompresses. */
+   struct hk_cmd_buffer cb;
+   layout_cb_init(&f, &cb);
+   assert(hk_g17p_storage_layout_hides_storage(
+      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL));
+   assert(hk_g17p_storage_layout_hides_storage(
+      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL));
+   assert(!hk_g17p_storage_layout_hides_storage(VK_IMAGE_LAYOUT_GENERAL));
+   hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 1, 0, 1, true);
+   assert(util_dynarray_num_elements(&cb.g17p_storage.dirty,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   const struct hk_g17p_storage_dirty_entry *d = cb.g17p_storage.dirty.data;
+   assert(d->image == f.img && d->layout_hidden);
+
+   struct vk_command_buffer *cbs[1] = {&cb.vk};
+   struct vk_queue_submit submit = {
+      .command_buffer_count = 1,
+      .command_buffers = cbs,
+      .signal_count = 1,
+      .signals = &signal,
+   };
+   struct hk_g17p_storage_submit_ctx ctx;
+   struct vk_queue_submit *effective = NULL;
+   assert(hk_g17p_storage_submit_prepare(f.m.dev, &q0, &submit, &ctx,
+                                         &effective) == VK_SUCCESS);
+   assert(effective == &submit);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 1);
+   hk_g17p_storage_submit_retire(f.m.dev, &q0, &ctx, VK_SUCCESS, 10);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* Another queue waiting on `sem` that exposes the cleared image to GENERAL
+    * before running a storage shader still gets a prep decompress. */
+   struct vk_queue_submit after = {.wait_count = 1, .waits = &wait};
+   layout_cb_init(&f, &cb);
+   layout_barrier(&f, &cb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, LAYOUT_GENERAL,
+                  ACCESS_SAMPLED);
+   hk_g17p_storage_flush_dirty_compute(&cb);
+   util_dynarray_clear(&f.prep);
+   hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &q1, 20, &after,
+                                            &cb.g17p_storage, &f.prep, NULL);
+   assert(util_dynarray_num_elements(&f.prep,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   assert(p_atomic_read(&f.dev_st->dirty_count) == 0);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* 2. Contrasting workload 1: GENERAL clear (layout_hidden=false) stays
+    * exposed and is drained on multi-queue signal / same-queue storage read. */
+   layout_cb_init(&f, &cb);
+   hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 1, 0, 1, false);
+   d = cb.g17p_storage.dirty.data;
+   assert(!d->layout_hidden);
+   util_dynarray_clear(&f.prep);
+   hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &q0, 21, NULL,
+                                            &cb.g17p_storage, &f.prep, NULL);
+   assert(f.prep.size == 0);
+   hk_g17p_storage_dev_drain_queue_dirty(f.dev_st, &q0, &f.prep);
+   assert(util_dynarray_num_elements(&f.prep,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* 3. Contrasting workload 2: in_meta=true or already-exposed range forces
+    * layout_hidden=false even when caller requests layout_hidden=true. */
+   layout_cb_init(&f, &cb);
+   cb.in_meta = true;
+   hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 1, 0, 1, true);
+   d = cb.g17p_storage.dirty.data;
+   assert(!d->layout_hidden);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   layout_cb_init(&f, &cb);
+   layout_barrier(&f, &cb, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, LAYOUT_GENERAL,
+                  ACCESS_SAMPLED);
+   hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 1, 0, 1, true);
+   d = cb.g17p_storage.dirty.data;
+   assert(!d->layout_hidden);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* 4. Contrasting workload 3: deferred clear barrier tracking preserves
+    * layout_hidden across non-exposing barriers (SHADER_READ_ONLY_OPTIMAL,
+    * unrelated VkMemoryBarrier2) and clears it on GENERAL transitions even
+    * when combined with a VkMemoryBarrier2 in the same VkDependencyInfo. */
+   f.m.pdev.queue_family_count = 1;
+   f.m.pdev.queue_families[0].queue_flags = VK_QUEUE_GRAPHICS_BIT;
+   layout_cb_init(&f, &cb);
+   cb.vk.pool = &(struct vk_command_pool){.queue_family_index = 0};
+   const VkClearValue zero_clear = {.color.uint32 = {0, 0, 0, 0}};
+   const VkImageSubresourceRange full_range = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .baseMipLevel = 0,
+      .levelCount = 1,
+      .baseArrayLayer = 0,
+      .layerCount = 1,
+   };
+   assert(hk_defer_clear_ex(&cb, f.img, VK_IMAGE_ASPECT_COLOR_BIT, &zero_clear,
+                            1, &full_range, true));
+   assert(cb.state.deferred_clear_count == 1);
+   assert(cb.state.deferred_clear[0].layout_hidden);
+
+   /* Unrelated VkMemoryBarrier2 + SRV transition keep layout_hidden=true. */
+   const VkMemoryBarrier2 mem_bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkImageMemoryBarrier2 srv_bar = make_img_barrier(
+      f.img_h, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, ACCESS_SAMPLED);
+   const VkDependencyInfo srv_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mem_bar,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &srv_bar,
+   };
+   assert(hk_deferred_clear_note_barrier(&cb, &srv_dep));
+   assert(cb.state.deferred_clear[0].non_att_visible);
+   assert(cb.state.deferred_clear[0].layout_hidden);
+
+   /* Combined VkMemoryBarrier2 + GENERAL image transition clears
+    * layout_hidden=false (no early return skipping the image barrier loop). */
+   const VkImageMemoryBarrier2 gen_bar =
+      make_img_barrier(f.img_h, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       LAYOUT_GENERAL, ACCESS_SAMPLED);
+   const VkDependencyInfo gen_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mem_bar,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &gen_bar,
+   };
+   assert(hk_deferred_clear_note_barrier(&cb, &gen_dep));
+   assert(!cb.state.deferred_clear[0].layout_hidden);
+
+   /* Replacement clear in both directions updates layout_hidden cleanly:
+    * GENERAL (false) -> TRANSFER_DST (true) -> GENERAL (false). */
+   assert(hk_defer_clear_ex(&cb, f.img, VK_IMAGE_ASPECT_COLOR_BIT, &zero_clear,
+                            1, &full_range, true));
+   assert(cb.state.deferred_clear_count == 1);
+   assert(cb.state.deferred_clear[0].layout_hidden);
+   assert(hk_defer_clear_ex(&cb, f.img, VK_IMAGE_ASPECT_COLOR_BIT, &zero_clear,
+                            1, &full_range, false));
+   assert(cb.state.deferred_clear_count == 1);
+   assert(!cb.state.deferred_clear[0].layout_hidden);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   /* 4b. Multi-mip image: barrier transitioning mip 1 to GENERAL must NOT
+    * un-hide a deferred clear on mip 0; barrier on mip 0 MUST un-hide it. */
+   VkImageCreateInfo mip_ci = ci;
+   mip_ci.mipLevels = 2;
+   VkImage mip_img_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(f.device, &mip_ci, NULL, &mip_img_h) == VK_SUCCESS);
+   struct hk_image *mip_img = hk_image_from_handle(mip_img_h);
+   mip_img->planes[0].addr = UINT64_C(0x9f00000000);
+   hk_g17p_storage_note_storage_view(f.m.dev, mip_img);
+   layout_cb_init(&f, &cb);
+   cb.vk.pool = &(struct vk_command_pool){.queue_family_index = 0};
+   cb.state.deferred_clear_count = 1;
+   cb.state.deferred_clear[0] = (struct hk_deferred_clear){
+      .image = mip_img,
+      .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+      .base_mip_level = 0,
+      .base_array_layer = 0,
+      .layout_hidden = true,
+   };
+   VkImageMemoryBarrier2 mip1_bar =
+      make_img_barrier(mip_img_h, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       LAYOUT_GENERAL, ACCESS_SAMPLED);
+   mip1_bar.subresourceRange.baseMipLevel = 1;
+   mip1_bar.subresourceRange.levelCount = 1;
+   const VkDependencyInfo mip1_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &mip1_bar,
+   };
+   assert(hk_deferred_clear_note_barrier(&cb, &mip1_dep));
+   assert(cb.state.deferred_clear[0].layout_hidden);
+
+   VkImageMemoryBarrier2 mip0_bar = mip1_bar;
+   mip0_bar.subresourceRange.baseMipLevel = 0;
+   const VkDependencyInfo mip0_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &mip0_bar,
+   };
+   assert(hk_deferred_clear_note_barrier(&cb, &mip0_dep));
+   assert(!cb.state.deferred_clear[0].layout_hidden);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+   hk_DestroyImage(f.device, mip_img_h, NULL);
+
+   /* 5. External signal still drains layout_hidden=true entries. */
+   layout_cb_init(&f, &cb);
+   hk_g17p_storage_cmd_mark_dirty_ex(&cb, f.img, 0, 1, 0, 1, true);
+   util_dynarray_clear(&f.prep);
+   hk_g17p_storage_dev_apply_cmd_state_full(f.m.dev, f.dev_st, &q0, 22, NULL,
+                                            &cb.g17p_storage, &f.prep, NULL);
+   assert(hk_g17p_storage_submit_has_external_signal(&(struct vk_queue_submit){
+      .signal_count = 1,
+      .signals = &ext_signal,
+   }));
+   hk_g17p_storage_dev_drain_queue_dirty(f.dev_st, &q0, &f.prep);
+   assert(util_dynarray_num_elements(&f.prep,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   hk_g17p_storage_cmd_fini(&cb.g17p_storage);
+
+   hk_g17p_storage_queue_finish(f.m.dev, &q1);
+   hk_g17p_storage_queue_finish(f.m.dev, &q0);
+   layout_fixture_finish(&f);
+}
+
+static void
+test_render_pack_pure_buffer_pregfx_and_contrasting(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17P);
+   VkDevice device = hk_device_to_handle(m.dev);
+
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   VkImage img_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+   struct hk_image *img = hk_image_from_handle(img_h);
+   assert(img->g17p_storage_decomp);
+
+   struct hk_device_memory mem = {0};
+   img->planes[0].mem = &mem;
+   img->planes[0].addr = 0x10000000ULL;
+
+   struct hk_image_view iview = {0};
+   vk_object_base_init(&m.dev->vk, &iview.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   iview.vk.image = &img->vk;
+   iview.vk.base_mip_level = 0;
+   iview.vk.level_count = 1;
+   iview.vk.base_array_layer = 0;
+   iview.vk.layer_count = 1;
+
+   struct hk_render_pack_pass base_pass = {
+      .area = {.offset = {0, 0}, .extent = {256, 256}},
+      .layer_count = 1,
+      .color_count = 1,
+      .layout_proof = true,
+      .att[0] = {
+         .iview = &iview,
+         .image = &img->vk,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .samples = 1,
+         .whole_attachment = true,
+         .g17p_storage_decomp = true,
+         .g17p_uncompressed_eot = false,
+      },
+   };
+
+   struct hk_cmd_buffer cb1 = {0}, cb2 = {0}, cb3 = {0};
+   struct hk_cs cs1 = {0}, cs2 = {0}, cs3 = {0};
+   uint8_t link_buf1[64] = {0}, link_buf2[64] = {0};
+   cs1.type = cs2.type = cs3.type = HK_CS_VDM;
+   cs1.stats.cmds = cs2.stats.cmds = cs3.stats.cmds = 1;
+   cs1.cr.width = cs2.cr.width = cs3.cr.width = 256;
+   cs1.cr.height = cs2.cr.height = cs3.cr.height = 256;
+   cs1.cr.whole_attachments = cs2.cr.whole_attachments =
+      cs3.cr.whole_attachments = true;
+   cs1.tib.nr_samples = cs2.tib.nr_samples = cs3.tib.nr_samples = 1;
+   cs1.sync.kind = cs2.sync.kind = cs3.sync.kind = HK_SYNC_GFX;
+
+   cb1.vk.base.device = cb2.vk.base.device = cb3.vk.base.device = &m.dev->vk;
+   cb1.vk.level = cb2.vk.level = cb3.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cb1.render_pack.tail = true;
+   cb1.render_pack.tail_has_g17p_storage_dirty = true;
+   cb1.render_pack.terminate = link_buf1;
+   cb1.render_pack.tail_pass = base_pass;
+
+   cb2.render_pack.head = true;
+   cb2.render_pack.head_ended = true;
+   cb2.render_pack.head_stream = &cs2;
+   cb2.render_pack.tail = true;
+   cb2.render_pack.tail_has_g17p_storage_dirty = true;
+   cb2.render_pack.terminate = link_buf2;
+   cb2.render_pack.head_pass = base_pass;
+   cb2.render_pack.tail_pass = base_pass;
+
+   cb3.render_pack.head = true;
+   cb3.render_pack.head_pass = base_pass;
+
+   /* Pure robust-index pre-graphics stream (pre=89, LIBAGX_DRAW_ROBUST_INDEX_JOBS_*):
+    * zero API dispatches, pure buffer-only draw prep. */
+   struct hk_cs bs_pre = {
+      .type = HK_CS_CDM,
+      .robust_index_only = true,
+      .stats.cmds = 1,
+      .stats.calls = 0,
+      .sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+      .sync.robust_index_pre_gfx = true,
+   };
+   assert(hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+
+   /* Verify hk_render_pack_end_cmd() classifies pure robust-index head_pre as safe. */
+   list_inithead(&cb2.control_streams);
+   list_addtail(&bs_pre.node, &cb2.control_streams);
+   list_addtail(&cs2.node, &cb2.control_streams);
+   hk_render_pack_end_cmd(&cb2);
+   assert(cb2.render_pack.head);
+   assert(cb2.render_pack.head_has_pregfx);
+   assert(cb2.render_pack.head_pregfx_g17p_storage_safe);
+   /* Restore tail flag cleared by hk_render_pack_end_cmd() (no terminate bytes). */
+   cb2.render_pack.tail = true;
+   cb2.render_pack.tail_has_g17p_storage_dirty = true;
+   cb2.render_pack.terminate = link_buf2;
+
+   uint16_t tail_req[HK_SYNC_NUM_KINDS] = {0};
+   struct hk_render_pack_run_state run;
+
+   /* 1. Intended win (no FS memory writes): CB1 (compressed STORAGE_BIT RT) +
+    * CB2 (pure robust-index pre_gfx) PACK into one combined render pass. */
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_dirty && !run.has_g17p_storage_buf_alias);
+   assert(hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1) == NULL);
+   assert(hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                        cs1.sync.kind, tail_req, NULL) == NULL);
+
+   /* Same for pure indirect-VDM draw-prep pre_gfx. */
+   struct hk_cs bs_ind = {
+      .type = HK_CS_CDM,
+      .stats.cmds = 1,
+      .stats.calls = 0,
+      .sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+      .sync.indirect_vdm_pre_gfx = true,
+   };
+   assert(hk_render_pack_pre_is_g17p_storage_safe(&bs_ind));
+   assert(hk_render_pack_pre_cs_refusal(&run, &bs_ind, 0, 0, true,
+                                        cs1.sync.kind, tail_req, NULL) == NULL);
+
+   /* 2. Intended win (unordered FS SSBO / VT-feedback buffer write + optional
+    * framebuffer-local attachment barrier): CB1 writes memory without ordering
+    * against CB2's INDEX_INPUT/DRAW_INDIRECT -> STILL PACKS. */
+   cs1.m5_shader_writes_memory = true;
+   cs1.sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   tail_req[util_logbase2(HK_SYNC_GFX_FRAG)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.writes_memory && !run.ordered);
+   assert(hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1) == NULL);
+   assert(hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                        cs1.sync.kind, tail_req, NULL) == NULL);
+   assert(hk_render_pack_pre_cs_refusal(&run, &bs_ind, 0, 0, true,
+                                        cs1.sync.kind, tail_req, NULL) == NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_FRAG)] = 0;
+
+   /* 3. Contrasting workload 1: API compute dispatch or non-buffer / image /
+    * decomp pre-graphics -> STAYS REFUSED at both boundary and pre_cs check. */
+   struct hk_cs api_pre = bs_pre;
+   api_pre.stats.calls = 1;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&api_pre));
+   assert(hk_render_pack_pre_cs_refusal(&run, &api_pre, 0, 0, true,
+                                        cs1.sync.kind, tail_req, NULL) != NULL);
+
+   struct hk_cs img_pre = {
+      .type = HK_CS_CDM,
+      .stats.cmds = 1,
+      .stats.calls = 0,
+      .sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+   };
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&img_pre));
+   const char *why = hk_render_pack_pre_cs_refusal(&run, &img_pre, 0, 0, true,
+                                                   cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+
+   /* hk_render_pack_end_cmd() on promoted/non-buffer pre_gfx clears safe bit. */
+   bs_pre.sync.robust_index_pre_gfx = false;
+   cb2.render_pack.head = true;
+   cb2.render_pack.head_ended = true;
+   cb2.render_pack.head_stream = &cs2;
+   hk_render_pack_end_cmd(&cb2);
+   assert(cb2.render_pack.head_has_pregfx &&
+          !cb2.render_pack.head_pregfx_g17p_storage_safe);
+   why = hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+
+   /* g17p_storage_no_merge / brl_transition / as_build / calls_stream /
+    * gen1_native_* also disqualify pre_gfx. */
+   bs_pre.sync.robust_index_pre_gfx = true;
+   bs_pre.g17p_storage_no_merge = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.g17p_storage_no_merge = false;
+   bs_pre.sync.brl_transition = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.sync.brl_transition = false;
+   bs_pre.as_build = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.as_build = false;
+   bs_pre.calls_stream = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.calls_stream = false;
+   bs_pre.gen1_native_rq = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.gen1_native_rq = false;
+   bs_pre.gen1_native_fragment_rq = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.gen1_native_fragment_rq = false;
+   bs_pre.gen1_native_vertex_rq = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.gen1_native_vertex_rq = false;
+   assert(hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+
+   /* Merging a non-pure side CDM stream clears robust_index/indirect_vdm flags. */
+   {
+      struct hk_cs dst_cdm = {
+         .cmd = &cb2,
+         .type = HK_CS_CDM,
+         .robust_index_only = true,
+         .sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+         .sync.robust_index_pre_gfx = true,
+         .sync.indirect_vdm_pre_gfx = true,
+      };
+      struct hk_cs side_cdm = {
+         .cmd = &cb2,
+         .type = HK_CS_CDM,
+      };
+      uint8_t dst_buf[64] = {0}, side_buf[64] = {0};
+      dst_cdm.start = dst_cdm.current = dst_buf;
+      dst_cdm.end = dst_buf + sizeof(dst_buf);
+      side_cdm.start = side_cdm.current = side_buf;
+      side_cdm.end = side_buf + sizeof(side_buf);
+      assert(hk_cs_merge_cdm(&dst_cdm, &side_cdm));
+      assert(!dst_cdm.robust_index_only && !dst_cdm.sync.robust_index_pre_gfx &&
+             !dst_cdm.sync.indirect_vdm_pre_gfx);
+      assert(!hk_render_pack_pre_is_g17p_storage_safe(&dst_cdm));
+   }
+
+   /* Re-classify CB2 via hk_render_pack_end_cmd() after restoring safe flag. */
+   cb2.render_pack.head = true;
+   cb2.render_pack.head_ended = true;
+   cb2.render_pack.head_stream = &cs2;
+   hk_render_pack_end_cmd(&cb2);
+   assert(cb2.render_pack.head_has_pregfx &&
+          cb2.render_pack.head_pregfx_g17p_storage_safe);
+   cb2.render_pack.tail = true;
+   cb2.render_pack.tail_has_g17p_storage_dirty = true;
+   cb2.render_pack.terminate = link_buf2;
+
+   /* 4. Contrasting workload 2: compressed STORAGE_BIT RT aliases buffer memory
+    * (including late vkBindBufferMemory after CB1 recording) -> STAYS REFUSED. */
+   p_atomic_set(&mem.has_buffer_binding, 1);
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_dirty && run.has_g17p_storage_buf_alias);
+   why = hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+
+   /* Also refused on alias_import, alias_fd, export_handle_types, and sparse. */
+   p_atomic_set(&mem.has_buffer_binding, 0);
+   mem.alias_import = true;
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_buf_alias);
+   why = hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+   mem.alias_import = false;
+
+   mem.alias_fd = true;
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_buf_alias);
+   mem.alias_fd = false;
+
+   mem.vk.export_handle_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_buf_alias);
+   mem.vk.export_handle_types = 0;
+
+   img->planes[0].mem = NULL;
+   img->vk.create_flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+   assert(hk_g17p_storage_image_may_alias_buffer(img));
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_buf_alias);
+   img->vk.create_flags &= ~VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+   img->planes[0].mem = &mem;
+
+   /* Also refused when a buffer-aliased image sits only in cmd->g17p_storage.dirty
+    * or dormant_dirty (not in tail_pass). */
+   {
+      struct hk_device_memory alias_mem = {0};
+      p_atomic_set(&alias_mem.has_buffer_binding, 1);
+      struct hk_image other_img = {0};
+      other_img.planes[0].mem = &alias_mem;
+      struct hk_g17p_storage_dirty_entry de = {.image = &other_img};
+
+      hk_g17p_storage_cmd_init(&cb1.g17p_storage);
+      util_dynarray_append_typed(&cb1.g17p_storage.dirty,
+                                 struct hk_g17p_storage_dirty_entry, de);
+      hk_render_pack_run_start(&run, &cb1, &cs1);
+      assert(run.has_g17p_storage_buf_alias);
+      util_dynarray_clear(&cb1.g17p_storage.dirty);
+
+      util_dynarray_append_typed(&cb1.g17p_storage.dormant_dirty,
+                                 struct hk_g17p_storage_dirty_entry, de);
+      hk_render_pack_run_start(&run, &cb1, &cs1);
+      assert(run.has_g17p_storage_buf_alias);
+      hk_g17p_storage_cmd_fini(&cb1.g17p_storage);
+   }
+
+   /* Clean CB1 -> CB2 join propagates buf_alias live check into CB3
+    * (with CB3 classified via hk_render_pack_end_cmd(), not hand-set). */
+   struct hk_cs bs_pre3 = bs_pre;
+   list_inithead(&cb3.control_streams);
+   list_addtail(&bs_pre3.node, &cb3.control_streams);
+   list_addtail(&cs3.node, &cb3.control_streams);
+   cb3.render_pack.head = true;
+   cb3.render_pack.head_ended = true;
+   cb3.render_pack.head_stream = &cs3;
+   hk_render_pack_end_cmd(&cb3);
+   assert(cb3.render_pack.head && cb3.render_pack.head_has_pregfx &&
+          cb3.render_pack.head_pregfx_g17p_storage_safe);
+
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(!run.has_g17p_storage_buf_alias);
+   p_atomic_set(&mem.has_buffer_binding, 1);
+   hk_render_pack_run_join(&run, &cb1, &cb2, &cs2);
+   assert(run.has_g17p_storage_buf_alias);
+   why = hk_render_pack_boundary(&run, &cb2, &cb3, &cs3, &cs1);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+   p_atomic_set(&mem.has_buffer_binding, 0);
+
+   /* 5. Contrasting workload 3: GPU-generated index / indirect buffer with
+    * barrier FRAGMENT_SHADER/SHADER_WRITE -> INDEX_INPUT | DRAW_INDIRECT. */
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.writes_memory && !run.has_g17p_storage_buf_alias);
+
+   /* (a) Narrowed INDEX_INPUT/INDEX_READ tail barrier (HK_SYNC_GFX_VTX_VB). */
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_VB)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "pre-graphics ordered after render") == 0);
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_VB)] = 0;
+
+   /* (b) DRAW_INDIRECT tail barrier (HK_SYNC_GFX). */
+   tail_req[util_logbase2(HK_SYNC_GFX)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "pre-graphics ordered after render") == 0);
+   tail_req[util_logbase2(HK_SYNC_GFX)] = 0;
+
+   /* (c) Head barrier on CB2 recording VDM prior dep (SHADER_WRITE -> INDEX_INPUT
+    * and execution-only FRAGMENT_SHADER -> INDEX_INPUT). */
+   bs_pre.sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX_MEM;
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "pre-graphics depends on render") == 0);
+   bs_pre.sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "pre-graphics depends on render") == 0);
+   bs_pre.sync.dep[HK_SYNC_VDM].prior = 0;
+
+   /* (d) Ordered boundary (tail_dep / head_dep = HK_M5_MERGE_DEP_ORDERED) with
+    * writes_memory refuses both boundary and pre_cs check. */
+   cb1.render_pack.tail_dep = HK_M5_MERGE_DEP_ORDERED;
+   why = hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1);
+   assert(why && strcmp(why, "ordered, writes memory") == 0);
+   cb1.render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+   run.ordered = true;
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "pre-graphics after memory write") == 0);
+
+   img->planes[0].mem = NULL;
+   hk_DestroyImage(device, img_h, NULL);
+   mock_device_finish(&m);
+}
+
 int
 main(void)
 {
@@ -5692,5 +6293,7 @@ main(void)
    test_cross_queue_layout_hidden_targets();
    test_demotion_follows_recent_use();
    test_merged_pass_and_initial_transition_general_decomp();
+   test_clear_preserve_layout_hidden();
+   test_render_pack_pure_buffer_pregfx_and_contrasting();
    return 0;
 }

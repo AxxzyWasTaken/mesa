@@ -614,8 +614,21 @@ lower_tex_crawl(nir_builder *b, nir_instr *instr, void *data)
    const bool lod_is_zero =
       lod_idx < 0 ||
       nir_scalar_is_zero(nir_scalar_resolved(tex->src[lod_idx].src.ssa, 0));
-   nir_def *lod = lod_is_zero ? nir_imm_intN_t(b, 0, 16)
-                              : nir_u2u16(b, tex->src[lod_idx].src.ssa);
+
+   const unsigned comps_read = nir_def_components_read(&tex->def);
+   const bool extent_1d =
+      tex->sampler_dim == GLSL_SAMPLER_DIM_1D &&
+      ((!tex->is_array && nr_comps == 1) ||
+       (tex->is_array && nr_comps == 2 && !(comps_read & BITFIELD_BIT(1))));
+   const bool extent_2d_like =
+      (tex->sampler_dim == GLSL_SAMPLER_DIM_2D ||
+       tex->sampler_dim == GLSL_SAMPLER_DIM_MS ||
+       tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE) &&
+      ((!tex->is_array && nr_comps == 2) ||
+       (tex->is_array && nr_comps == 3 && !(comps_read & BITFIELD_BIT(2))));
+   const bool extent_3d_xy =
+      tex->sampler_dim == GLSL_SAMPLER_DIM_3D && !tex->is_array &&
+      nr_comps == 3 && !(comps_read & BITFIELD_BIT(2));
 
    nir_def *res;
    const bool gen9 = options && options->gen9;
@@ -623,18 +636,47 @@ lower_tex_crawl(nir_builder *b, nir_instr *instr, void *data)
       res = load_buffer_view_size(b, ptr, buffer_uses_sideband_metadata(options),
                                   options);
    } else if (options && options->level_zero_extent && tex->op == nir_texop_txs &&
-              tex->sampler_dim == GLSL_SAMPLER_DIM_2D && lod_is_zero &&
-              ((!tex->is_array && nr_comps == 2) ||
-               (tex->is_array && nr_comps == 3 &&
-                !(nir_def_components_read(&tex->def) & BITFIELD_BIT(2))))) {
-      /* The packed word is zero for a null image. A Vulkan 2D or 2D_ARRAY view
-       * always has two nonzero spatial dimensions, each at most 32768. */
-      nir_def *extent = load_buffer_metadata(b, ptr, AGX_GEN10_IMAGE_EXTENT_OFFSET, 32);
+              (extent_1d || extent_2d_like || extent_3d_xy)) {
+      /* Word 7 (AGX_GEN10_IMAGE_EXTENT_OFFSET) holds the view's level-zero
+       * (width, height) packed as two u16s, or zero for a null descriptor.
+       * Any valid Vulkan view has width, height in [1, 32768] and
+       * first_level + lod < 32, so minifying the packed level-zero extent
+       * matches max(width >> (first_level + lod), 1) while guarding null
+       * descriptors when lod != 0. */
+      nir_def *extent =
+         load_buffer_metadata(b, ptr, AGX_GEN10_IMAGE_EXTENT_OFFSET, 32);
       nir_def *w = nir_iand_imm(b, extent, 0xffff);
-      nir_def *h = nir_ushr_imm(b, extent, 16);
-      res = nr_comps == 3 ? nir_vec3(b, w, h, nir_undef(b, 1, 32))
-                          : nir_vec2(b, w, h);
+      nir_def *h = NULL;
+      if (!extent_1d) {
+         h = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE
+                ? w
+                : nir_ushr_imm(b, extent, 16);
+      }
+
+      if (!lod_is_zero) {
+         nir_def *lod32 = nir_u2u32(b, tex->src[lod_idx].src.ssa);
+         nir_def *is_null = nir_ieq_imm(b, extent, 0);
+         nir_def *zero = nir_imm_int(b, 0);
+         nir_def *one = nir_imm_int(b, 1);
+         w = nir_bcsel(b, is_null, zero,
+                       nir_umax(b, nir_ushr(b, w, lod32), one));
+         if (h) {
+            h = tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE
+                   ? w
+                   : nir_bcsel(b, is_null, zero,
+                               nir_umax(b, nir_ushr(b, h, lod32), one));
+         }
+      }
+
+      if (extent_1d) {
+         res = nr_comps == 2 ? nir_vec2(b, w, nir_undef(b, 1, 32)) : w;
+      } else {
+         res = nr_comps == 3 ? nir_vec3(b, w, h, nir_undef(b, 1, 32))
+                             : nir_vec2(b, w, h);
+      }
    } else if (gen9 && tex->op == nir_texop_txs) {
+      nir_def *lod = lod_is_zero ? nir_imm_intN_t(b, 0, 16)
+                                 : nir_u2u16(b, tex->src[lod_idx].src.ssa);
       res = libagx_txs_gen9(b, ptr, lod, nir_imm_int(b, nr_comps),
                     nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_1D),
                     nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_2D),
@@ -645,6 +687,8 @@ lower_tex_crawl(nir_builder *b, nir_instr *instr, void *data)
    } else if (gen9 && tex->op == nir_texop_texture_samples) {
       res = libagx_texture_samples_gen9(b, ptr);
    } else if (options && options->gen10 && tex->op == nir_texop_txs) {
+      nir_def *lod = lod_is_zero ? nir_imm_intN_t(b, 0, 16)
+                                 : nir_u2u16(b, tex->src[lod_idx].src.ssa);
       res = libagx_txs_gen10(b, ptr, lod, nir_imm_int(b, nr_comps),
                            nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_1D),
                            nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_2D),
@@ -655,6 +699,8 @@ lower_tex_crawl(nir_builder *b, nir_instr *instr, void *data)
    } else if (options && options->gen10 && tex->op == nir_texop_texture_samples) {
       res = libagx_texture_samples_gen10(b, ptr);
    } else if (tex->op == nir_texop_txs) {
+      nir_def *lod = lod_is_zero ? nir_imm_intN_t(b, 0, 16)
+                                 : nir_u2u16(b, tex->src[lod_idx].src.ssa);
       res =
          libagx_txs(b, ptr, lod, nir_imm_int(b, nr_comps),
                     nir_imm_bool(b, tex->sampler_dim == GLSL_SAMPLER_DIM_BUF),

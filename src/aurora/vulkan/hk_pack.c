@@ -283,6 +283,7 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
        (cs->g17p_timestamp_query && !query_reset) ||
        cs->gen1_native_rq || cs->as_build || cs->imm_writes.size ||
        cs->pending_indirect.size ||
+       (agx_chip_indirect_geometry_flush(dev->dev.chip) && cs->has_indirect_groups) ||
        cs->g18_dispatch_sealed || cs->cdm_barrier_split)
       return NULL;
 

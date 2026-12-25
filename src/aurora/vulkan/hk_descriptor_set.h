@@ -226,6 +226,9 @@ struct hk_descriptor_set {
     * emulation (sampler->minmax_flags != 0) has been written, initialized, or
     * copied into this set. */
    bool has_minmax_sampler;
+   /* Atomic monotonic HK_BORDER_SAMPLER_* bitmask of emulated border samplers
+    * written, initialized, or copied into this set. */
+   uint8_t border_sampler_flags;
 
    /* Optional CPU provenance, for ordinary single-element storage bindings. */
    struct hk_storage_backing *storage_backings;
@@ -278,6 +281,7 @@ struct hk_push_descriptor_set {
    bool gfx_img_view_unsafe;
    bool has_alias_fd;
    bool has_minmax_sampler;
+   uint8_t border_sampler_flags;
    uint8_t data[HK_PUSH_DESCRIPTOR_SET_SIZE];
 };
 
@@ -303,4 +307,4 @@ bool hk_push_descriptor_set_update_template(
 void hk_get_descriptor(struct hk_device *dev,
                        const VkDescriptorGetInfoEXT *pDescriptorInfo,
                        size_t dataSize, void *pDescriptor,
-                       bool track_desc_buffer_minmax);
+                       bool track_desc_buffer_samplers);

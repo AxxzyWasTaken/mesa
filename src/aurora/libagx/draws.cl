@@ -87,6 +87,7 @@ libagx_build_indirect_vdm_coalesce(
    constant struct libagx_indirect_vdm_coalesce_desc *desc)
 {
    local struct libagx_indirect_cmd_u32 sh_cmd[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
+   local uint16_t sh_orig_lid[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
    local uint16_t sh_run_start[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
    local uint16_t sh_run_end[LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE];
    local uint32_t sh_sg_sums[LIBAGX_INDIRECT_VDM_COALESCE_MAX_SUBGROUPS];
@@ -116,17 +117,22 @@ libagx_build_indirect_vdm_coalesce(
 
    if (num_nonempty == 0u) {
       libagx_indirect_vdm_coalesce_chunk_emit(desc, wg, lid, count, 0u, sh_cmd,
-                                              sh_run_start, sh_run_end);
+                                              sh_orig_lid, sh_run_start,
+                                              sh_run_end);
       return;
    }
 
-   if (nonempty)
+   if (nonempty) {
       sh_cmd[compact_idx] = cmd;
+      sh_orig_lid[compact_idx] = (uint16_t)lid;
+   }
    barrier(CLK_LOCAL_MEM_FENCE);
 
    uint32_t is_start = 0u, is_end = 0u;
+   /* Draws with distinct gl_DrawID cannot be merged into one instanced draw. */
    const bool allow_merge =
-      (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE) != 0u;
+      (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_ALLOW_MERGE) != 0u &&
+      desc->base.draw_ids_out == 0u;
    libagx_indirect_vdm_coalesce_chunk_classify(
       sh_cmd, lid, num_nonempty, allow_merge, &is_start, &is_end);
    uint32_t num_runs = 0u;
@@ -140,7 +146,8 @@ libagx_build_indirect_vdm_coalesce(
    barrier(CLK_LOCAL_MEM_FENCE);
 
    libagx_indirect_vdm_coalesce_chunk_emit(desc, wg, lid, count, num_runs,
-                                           sh_cmd, sh_run_start, sh_run_end);
+                                           sh_cmd, sh_orig_lid, sh_run_start,
+                                           sh_run_end);
 }
 
 /*
@@ -158,6 +165,22 @@ libagx_patch_vdm_indirect_count(
 {
    libagx_vdm_patch_indirect_count_impl(state, spans, draw_count, num_spans,
                                         max_draw_count, link_w0, link_w1);
+}
+
+/*
+ * Batched form of libagx_patch_vdm_indirect_count(): patches VDM stream-link
+ * truncation sites accumulated across consecutive DrawIndirectCount and
+ * graphics vkCmdExecuteGeneratedCommandsEXT() calls in one pre-graphics launch.
+ */
+KERNEL(64)
+libagx_patch_vdm_indirect_count_batch(
+   global struct libagx_vdm_truncate_job *jobs, uint32_t count)
+{
+   const uint32_t idx = cl_global_id.x;
+   if (idx >= count)
+      return;
+
+   libagx_vdm_patch_indirect_count_job(jobs + idx);
 }
 
 /*
@@ -542,6 +565,31 @@ libagx_conditional_render(global uint32_t *out, constant uint32_t *in,
 
    for (uint i = 0; i < words; ++i)
       out[i] = execute ? in[i] : 0;
+}
+
+/*
+ * Batched form of libagx_conditional_render() for multi-draw indirect commands
+ * on AGX2 or fallback paths where the GPU indirect VDM builder is not used:
+ * one parallel dispatch predicates all `drawCount` records in place of N
+ * serialized KERNEL(1) dispatches.
+ */
+KERNEL(32)
+libagx_conditional_render_multi(global uint32_t *out, constant uint32_t *in,
+                                constant uint32_t *predicate,
+                                uint32_t stride_el, uint32_t indexed,
+                                uint32_t inverted)
+{
+   const uint draw = cl_global_id.x;
+   const uint words = indexed ? 5u : 4u;
+   const bool execute = ((*predicate != 0u) != (inverted != 0u));
+   out += (uint64_t)draw * words;
+   in += (uint64_t)draw * stride_el;
+
+   /* Vulkan indirect strides guarantee dword alignment only. */
+   uint4 command = execute ? vload4(0, in) : (uint4)(0);
+   vstore4(command, 0, out);
+   if (indexed)
+      out[4] = execute ? in[4] : 0u;
 }
 
 /*

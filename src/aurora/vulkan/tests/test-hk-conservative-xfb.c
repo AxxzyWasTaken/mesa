@@ -2690,7 +2690,7 @@ sim_compile_app_gs(hk_internal_builder_t builder, const struct sim_stage *vs)
 
    VkResult result;
    struct hk_api_shader *s =
-      hk_build_meta_shader_locked(&sim->dev, key, &gs, &result);
+      hk_meta_shader_with_key(&sim->dev, key, &gs, &result);
    CHECK(s && result == VK_SUCCESS);
    free(key);
    s->is_passthrough = false;

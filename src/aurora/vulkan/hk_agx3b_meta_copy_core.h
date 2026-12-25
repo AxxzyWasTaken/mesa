@@ -334,7 +334,31 @@ hk_g17p_compressed_mip_level_through_pbe_format(enum agx_chip chip,
                                               width, height);
 }
 
-/* Bitwise-exact channel packing modes for HAL200/AGX3B compute copies from a
+/* Whether a chip supports the AGX3 compute copy from a losslessly compressed
+ * colour source into an uncompressed destination. The shader reads through
+ * the hardware texture unit (nir_txf) and writes raw AIL tiles/rows
+ * (nir_store_global), so it applies across every AGX3 family (Gen9/HAL200 and
+ * Gen10/HAL300, including AGX3D). AGX2 already uses compute imageblock copies
+ * in vk_meta_copy_image(). */
+static inline bool
+hk_agx3_comp_src_copy_chip_supported(enum agx_chip chip)
+{
+   return agx_chip_agx3_path(chip);
+}
+
+/* Four-channel 8-bit UNORM formats that libagx_resolve_unorm8x4 averages
+ * directly byte-by-byte without channel conversion when src and dst have the
+ * same format. sRGB formats are excluded because resolve averages in linear
+ * space. */
+static inline bool
+hk_raw_resolve_unorm8x4_format_supported(VkFormat format)
+{
+   return format == VK_FORMAT_R8G8B8A8_UNORM ||
+          format == VK_FORMAT_B8G8R8A8_UNORM ||
+          format == VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+}
+
+/* Bitwise-exact channel packing modes for AGX3 compute copies from a
  * losslessly compressed colour source into an uncompressed destination. Every
  * admitted mode uses the canonical UINT view of the source's AIL compression
  * channel class (ail_is_view_compatible()), preserving all bit patterns
@@ -396,6 +420,16 @@ struct hk_agx3_compressed_buf2img_grid {
    uint32_t groups_x;
    uint32_t groups_y;
 };
+
+/* Whether a chip supports the AGX3 Gen10 compressed buffer-to-image compute
+ * upload. Admission follows the HAL300 / Gen10 compressed storage PBE path so
+ * AGX3D (G18G) is admitted alongside AGX3C (M5). */
+static inline bool
+hk_agx3_compressed_buf2img_chip_supported(enum agx_chip chip)
+{
+   return agx_chip_hal300_path(chip) &&
+          agx_chip_descriptor_generation(chip) == AGX_DESCRIPTOR_GENERATION_10;
+}
 
 /* Whether a canonical integer storage-PBE view format is supported by the
  * AGX3 Gen10 compressed buffer-to-image compute upload. */
