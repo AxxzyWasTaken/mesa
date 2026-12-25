@@ -153,12 +153,15 @@ agx_pool_try_alloc_aligned_with_bo(struct agx_pool *pool, size_t sz,
    size_t slab_sz = 0;
    bool keep_old_slab = false;
 
+   /* A zero-sized request still needs a byte of room: at the end of a full
+    * slab its address would be one past the slab, outside any mapping.
+    */
    const bool fits_current =
       bo != NULL && bo->va != NULL &&
       (bo->va->addr & (uint64_t)align_mask) == 0 &&
       pool->transient_offset <= bo->size &&
       pad <= bo->size - pool->transient_offset &&
-      sz <= bo->size - (pool->transient_offset + pad);
+      MAX2(sz, 1) <= bo->size - (pool->transient_offset + pad);
 
    if (likely(fits_current)) {
       offset = pool->transient_offset + pad;

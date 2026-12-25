@@ -3443,11 +3443,25 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
    /* Scissor and depth bias arrays are staged to dynamic arrays on the CPU. At
     * submit time, they're done growing and are uploaded to GPU memory attached
     * to the batch.
+    *
+    * A pass without draws has empty arrays. A zero-sized pool upload returns
+    * the slab cursor, which is past the end of the slab when the slab is full,
+    * and the kernel refuses a scissor base that is not mapped. Back an empty
+    * scissor array with one zeroed record and leave an empty depth bias array
+    * unset. The hardware reads neither without draws.
     */
-   uint64_t scissor = agx_pool_upload_aligned(&batch->pool, batch->scissor.data,
-                                              batch->scissor.size, 64);
-   uint64_t zbias = agx_pool_upload_aligned(
-      &batch->pool, batch->depth_bias.data, batch->depth_bias.size, 64);
+   static const uint8_t empty_scissor[AGX_SCISSOR_LENGTH];
+   uint64_t scissor =
+      batch->scissor.size
+         ? agx_pool_upload_aligned(&batch->pool, batch->scissor.data,
+                                   batch->scissor.size, 64)
+         : agx_pool_upload_aligned(&batch->pool, empty_scissor,
+                                   sizeof(empty_scissor), 64);
+   uint64_t zbias =
+      batch->depth_bias.size
+         ? agx_pool_upload_aligned(&batch->pool, batch->depth_bias.data,
+                                   batch->depth_bias.size, 64)
+         : 0;
 
    /* BO list for a given batch consists of:
     *  - BOs for the batch's pools
