@@ -237,6 +237,11 @@ struct PACKED agx_stage_uniforms {
    /* LOD bias as float16 */
    uint16_t lod_bias[PIPE_MAX_SAMPLERS];
 
+   /* Nonzero if the reference of a depth comparison with this texture is
+    * clamped to [0, 1]: its API format is fixed-point, but Z24 is stored as
+    * Z32_FLOAT, which the hardware compares unclamped. */
+   uint16_t clamp_shadow_ref[PIPE_MAX_SAMPLERS];
+
    /* G16G/G17P shadow-gather border comparison (see
     * agx_shadow_gather_custom_border), in pipe_compare_func order. Kept
     * after the existing fields so classic shader bindings do not move. Each
@@ -2297,8 +2302,8 @@ agx_stage_uniforms_size(enum agx_chip chip)
    if (agx_chip_is_agx3d(chip))
       return sizeof(struct agx_stage_uniforms);
 
-   /* One word past lod_bias gives a lone lod_bias[31] the padding half that
-    * Ioto's dword upload reads. */
+   /* One word past clamp_shadow_ref gives a lone clamp_shadow_ref[31] the
+    * padding half that Ioto's dword upload reads. */
    return agx_shadow_gather_custom_border(chip)
              ? offsetof(struct agx_stage_uniforms, custom_border_compare)
              : offsetof(struct agx_stage_uniforms, custom_border_compare_func) +
