@@ -3456,10 +3456,11 @@ agx3_emit_storage_image_write(struct util_dynarray *emission,
     * layer, and 1D stores as 2D. G17G writes a layered image as 3D, the layer
     * staged like z: Gallium describes its PBE as 3D (agx_batch_upload_pbe), a
     * single-level 3D slice being a 2D-array layer. The G17P PACK_IMGWIR layer
-    * did not reach the G17G write (every layer landed in layer 0). G17C takes
-    * the layer operand, and its array descriptors (Honeykrisp keeps them, and
-    * Gallium does on G17C) need it: their layer count does not shrink with
-    * the selected mip level, unlike 3D depth.
+    * did not reach the G17G write (every layer landed in layer 0). G17S and
+    * G17C take the layer operand, and their array descriptors (Honeykrisp
+    * keeps them, and Gallium does when agx_chip_m5_layer_operand() is set)
+    * need it: their layer count does not shrink with the selected mip level,
+    * unlike 3D depth.
     */
    const bool layer_operand = !m5 || agx_chip_m5_layer_operand(chip);
    const bool array = I->dim == AGX_DIM_2D_ARRAY && layer_operand;

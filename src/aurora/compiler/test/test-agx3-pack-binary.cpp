@@ -20796,9 +20796,9 @@ TEST_F(AGX3PackBinary, SplitImageWriteDiscardsRepeatedRegistersOnce)
    }
 }
 
-/* Array layers stay constant across mip levels, unlike 3D depth, so G17C keeps
- * array and 3D stores distinct. G17G drops the layer operand and still writes
- * layered images as 3D. */
+/* Array layers stay constant across mip levels, unlike 3D depth, so G17S and
+ * G17C keep array and 3D stores distinct. G17G drops the layer operand and
+ * still writes layered images as 3D. */
 TEST_F(AGX3PackBinary, LayeredStorageImageWritesFollowTheChip)
 {
    const struct {
@@ -20807,6 +20807,7 @@ TEST_F(AGX3PackBinary, LayeredStorageImageWritesFollowTheChip)
       bool distinct;
    } cases[] = {
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, true},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17C, true},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17G, false},
    };

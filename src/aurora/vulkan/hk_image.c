@@ -644,11 +644,11 @@ hk_m5_storage_compression_eligible(const struct agx_device *dev, unsigned plane,
    if (agx_chip_native_agx3(dev->chip))
       return false;
 
-   /* Chips with agx_chip_m5_layer_operand() (G17C) keep layered storage views
-    * as native 2D-array Gen10 PBE descriptors, whose mip-chain encoding
+   /* Chips with agx_chip_m5_layer_operand() (G17S/G17C) keep layered storage
+    * views as native 2D-array Gen10 PBE descriptors, whose mip-chain encoding
     * (agx_pbe_agx3_core.c) supports compressed levels alongside uncompressed
     * small mip tails. Qualify B10G11R11_UFLOAT_PACK32 first; chips without a
-    * layer operand (G17G/G17S/G17D) lower layered storage to single-level
+    * layer operand (G17G/G17D) lower layered storage to single-level
     * compressed 3D PBE descriptors and keep mipLevels == 1. */
    const bool native_layered_mips =
       agx_chip_m5_layer_operand(dev->chip) &&
