@@ -2030,6 +2030,168 @@ check_texel_window_lockfree_concurrent(void)
    fixture_finish(&f);
 }
 
+static void
+check_texel_window_cpu_cache_and_shift_bounds(void)
+{
+   const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G18G};
+   const uint64_t step_el =
+      (uint64_t)AGX_TEXTURE_BUFFER_WIDTH * AGX_TEXTURE_BUFFER_MAX_HEIGHT / 2u;
+
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const enum agx_chip chip = chips[c];
+      const unsigned gen = agx_chip_descriptor_generation(chip);
+      const struct hk_storage_image_descriptor_layout layout =
+         hk_storage_image_descriptor_layout(gen);
+
+      struct test_fixture f;
+      fixture_init(&f, chip, 16384);
+      /* 4 GiB heap gives at least 2 windows for every power-of-two block size
+       * (1B..16B, max step 2 GiB). */
+      f.dev.dev.main_heap_size = UINT64_C(0x100000000);
+      assert(hk_texel_windows_init(&f.dev) == VK_SUCCESS);
+
+      /* Positive: warm lookups across window 0 and window 1 for every
+       * power-of-two block size (1, 2, 4, 8, 16 B) plus RGB32 and long raw
+       * views must serve from the CPU descriptor cache without reading back
+       * from WC heap memory, and compute exact offset_el / elements. */
+      const struct {
+         VkFormat format;
+         unsigned blocksize_B;
+         uint64_t window;
+         uint32_t offset_el;
+         uint64_t elements;
+         bool storage;
+      } cases[] = {
+         {VK_FORMAT_R8_UINT, 1, 0, 7, 128, false},
+         {VK_FORMAT_R8_UINT, 1, 1, 13, 256, true},
+         {VK_FORMAT_R16_UINT, 2, 0, 3, 64, false},
+         {VK_FORMAT_R16_UINT, 2, 1, 9, 128, true},
+         {VK_FORMAT_R32_UINT, 4, 0, 5, 1024, false},
+         {VK_FORMAT_R32_UINT, 4, 1, 11, 512, true},
+         {VK_FORMAT_R32G32_UINT, 8, 0, 2, 64, false},
+         {VK_FORMAT_R32G32_UINT, 8, 1, 6, 64, true},
+         {VK_FORMAT_R32G32B32A32_UINT, 16, 0, 1, 32, false},
+         {VK_FORMAT_R32G32B32A32_UINT, 16, 1, 5, 32, true},
+         {VK_FORMAT_R32G32B32_SFLOAT, 12, 0, 0, 64, false},
+         /* Long raw views (> 2^28 elements) take the format's first window:
+          * R32_UINT hits warm (already populated above) and R8G8_UINT populates
+          * cold on the raw path. */
+         {VK_FORMAT_R32_UINT, 4, 0, 0, (UINT64_C(1) << 28) + 64u, false},
+         {VK_FORMAT_R8G8_UINT, 2, 0, 0, (UINT64_C(1) << 28) + 64u, false},
+      };
+
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         const uint64_t step_B = step_el * cases[i].blocksize_B;
+         const uint64_t addr =
+            f.dev.dev.main_heap_base + cases[i].window * step_B +
+            (uint64_t)cases[i].offset_el * cases[i].blocksize_B +
+            (cases[i].format == VK_FORMAT_R32G32B32_SFLOAT ? 4u : 0u);
+         const VkDescriptorAddressInfoEXT info = {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+            .address = addr,
+            .range = cases[i].elements * cases[i].blocksize_B,
+            .format = cases[i].format,
+         };
+
+         uint8_t desc1[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+         memset(desc1, 0, sizeof(desc1));
+         hk_texel_buffer_descriptor(&f.dev, &info, cases[i].storage, desc1);
+
+         uint32_t idx = 0;
+         memcpy(&idx, desc1 + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET, sizeof(idx));
+         assert(idx != 0 && idx < f.dev.sampled_images.alloc);
+
+         /* Cold path must have published the exact texture descriptor to GPU
+          * heap memory, with exact shift-computed offset_el and elements. */
+         assert(memcmp(&f.heap[idx], desc1 + layout.texture,
+                       sizeof(f.heap[idx])) == 0);
+         struct hk_g17p_buffer_texture_metadata meta;
+         memcpy(&meta, desc1 + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
+                sizeof(meta));
+         assert(meta.offset_el == cases[i].offset_el);
+         assert(meta.elements == cases[i].elements);
+         assert(meta.address == addr);
+
+         /* Poison the GPU heap slot and re-query: warm hit must come from the
+          * CPU-cached descriptor array rather than reading back WC memory. */
+         struct hk_native_texture_descriptor saved = f.heap[idx];
+         memset(&f.heap[idx], 0xde, sizeof(f.heap[idx]));
+
+         uint8_t desc2[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+         memset(desc2, 0, sizeof(desc2));
+         hk_texel_buffer_descriptor(&f.dev, &info, cases[i].storage, desc2);
+         assert(memcmp(desc1, desc2, sizeof(desc1)) == 0);
+         f.heap[idx] = saved;
+      }
+
+      /* Negative 1: failed cold lookup (unmapped heap table) must emit null
+       * and leave the slot unwritten so a subsequent mapped lookup succeeds. */
+      const VkDescriptorAddressInfoEXT cold_info = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+         .address = f.dev.dev.main_heap_base + 2u * step_el + 16u,
+         .range = 64,
+         .format = VK_FORMAT_R8_UINT,
+      };
+      f.dev.sampled_images.map = NULL;
+      uint8_t null_desc[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+      memset(null_desc, 0x55, sizeof(null_desc));
+      hk_texel_buffer_descriptor(&f.dev, &cold_info, false, null_desc);
+      uint32_t null_idx = 0xdeadbeef;
+      memcpy(&null_idx, null_desc + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET,
+             sizeof(null_idx));
+      assert(null_idx == 0);
+
+      f.dev.sampled_images.map = f.heap;
+      uint8_t recovered[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+      memset(recovered, 0, sizeof(recovered));
+      hk_texel_buffer_descriptor(&f.dev, &cold_info, false, recovered);
+      uint32_t rec_idx = 0;
+      memcpy(&rec_idx, recovered + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET,
+             sizeof(rec_idx));
+      assert(rec_idx != 0);
+      assert(memcmp(&f.heap[rec_idx], recovered + layout.texture,
+                    sizeof(f.heap[rec_idx])) == 0);
+
+      /* Negative 2: misaligned addresses on windowed and RGB32 formats emit
+       * null cleanly. */
+      const VkDescriptorAddressInfoEXT misaligned[] = {
+         {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+            .address = f.dev.dev.main_heap_base + 2u,
+            .range = 64,
+            .format = VK_FORMAT_R32_UINT,
+         },
+         {
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_ADDRESS_INFO_EXT,
+            .address = f.dev.dev.main_heap_base + 2u,
+            .range = 48,
+            .format = VK_FORMAT_R32G32B32_SFLOAT,
+         },
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(misaligned); ++i) {
+         uint8_t bad[AGX_G17P_BUFFER_TEXTURE_DESCRIPTOR_SIZE];
+         memset(bad, 0x55, sizeof(bad));
+         hk_texel_buffer_descriptor(&f.dev, &misaligned[i], false, bad);
+         uint32_t bad_idx = 0xdeadbeef;
+         memcpy(&bad_idx, bad + AGX_G17P_SAMPLED_HEAP_INDEX_OFFSET,
+                sizeof(bad_idx));
+         assert(bad_idx == 0);
+      }
+
+      fixture_finish(&f);
+
+      /* Negative 3: window count exceeding sampled_images.max_alloc fails
+       * cleanly before allocating descriptor cache memory. */
+      struct test_fixture small_f;
+      fixture_init(&small_f, chip, 4);
+      small_f.dev.dev.main_heap_size = UINT64_C(0x100000000);
+      assert(hk_texel_windows_init(&small_f.dev) ==
+             VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      assert(small_f.dev.texel_windows == NULL);
+      fixture_finish(&small_f);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2080,6 +2242,7 @@ main(int argc, char **argv)
    check_buffer_view_windows_overflow_and_oom();
    check_buffer_view_null_guards();
    check_texel_window_lockfree_concurrent();
+   check_texel_window_cpu_cache_and_shift_bounds();
    puts("borealis buffer view and descriptor table checks: passed");
    return 0;
 }
