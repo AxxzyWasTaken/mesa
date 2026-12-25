@@ -1073,12 +1073,20 @@ test_flags_and_features(void)
       }
    }
    m.info.feat_compat = 0;
-   struct drm_aurora_device_info m5_info = m.info;
-   m5_info.hal_generation = 300;
-   assert(!agx_aurora_v2_tiling_waits_previous(&m5_info));
-   m5_info.hal_generation = 200;
-   m5_info.sched_tier = DRM_AURORA_TIER_SKSM_HAL300;
-   assert(!agx_aurora_v2_tiling_waits_previous(&m5_info));
+   /* HAL300/HAL400 (m5_commands) kernels without EXACT_RENDER_PRIOR only take
+    * binary ta_prior_render, so any non-zero tiling render prefix waits for
+    * the immediately previous render; with EXACT_RENDER_PRIOR, split_ta sends
+    * exact distances so tiling no longer waits for the previous render. */
+   for (unsigned k = 0; k < 2; k++) {
+      struct drm_aurora_device_info m5_info = m.info;
+      m5_info.hal_generation = k == 0 ? 300 : 200;
+      m5_info.sched_tier = k == 0 ? 0 : DRM_AURORA_TIER_SKSM_HAL300;
+      for (unsigned i = 0; i < ARRAY_SIZE(pair_feats); i++) {
+         m5_info.feat_compat = pair_feats[i];
+         assert(agx_aurora_v2_tiling_waits_previous(&m5_info) ==
+                !(pair_feats[i] & DRM_AURORA_FEAT_EXACT_RENDER_PRIOR));
+      }
+   }
 
    /* DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS unlocks ordered partial renders
     * (both render and compute priors) on Classic (G15/G16) without promoting

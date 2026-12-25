@@ -111,12 +111,16 @@ agx_aurora_v2_m5_commands(const struct drm_aurora_device_info *info)
  * render of its queue. Classic and HAL200 kernels hold such tiling for the
  * later of the renders its two stages name, because a partial render runs
  * fragment work while the render tiles, and agx_aurora_v2_submit() names the
- * previous render for the fragment stage unless it narrows render prefixes. */
+ * previous render for the fragment stage unless it narrows render prefixes.
+ * HAL300/HAL400 kernels (m5_commands) without DRM_AURORA_FEAT_EXACT_RENDER_PRIOR
+ * accept only a binary ta_prior_render, so agx_aurora_v2_submit() collapses
+ * any non-zero tiling render prefix to the immediately previous render. */
 static inline bool
 agx_aurora_v2_tiling_waits_previous(const struct drm_aurora_device_info *info)
 {
-   return !agx_aurora_v2_m5_commands(info) &&
-          !agx_aurora_v2_narrows_render_prior(info->feat_compat);
+   if (agx_aurora_v2_m5_commands(info))
+      return !(info->feat_compat & DRM_AURORA_FEAT_EXACT_RENDER_PRIOR);
+   return !agx_aurora_v2_narrows_render_prior(info->feat_compat);
 }
 
 static inline bool
