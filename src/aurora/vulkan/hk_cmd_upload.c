@@ -72,8 +72,8 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
 
    /* Dynamic buffers past the highest one ever bound are read by no bound
     * layout. Never read the uninitialized hole in an earlier upload.
-    * Likewise, trimmed compute roots that reach push constants do not read
-    * the larger graphics-only union.draw padding between cs and push, and
+    * Likewise, compute roots that reach push constants do not read the
+    * larger graphics-only union.draw padding between cs and push, and
     * dynamic_buffer_sizes[] past dynamic_buffer_end is unread too. */
    const size_t head_B = MIN2(root_size,
       hk_root_descriptor_offset(dynamic_buffers) +
@@ -96,8 +96,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
          hk_root_descriptor_offset(push),
       "compute root arm precedes push constants");
    const bool skip_draw_gap =
-      bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && tail_B >= root_size &&
-      head_B > push_off_B;
+      bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && head_B > push_off_B;
    const size_t head_copy_B =
       (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && !skip_draw_gap &&
        head_B > cs_end_B && head_B <= push_off_B)
@@ -214,9 +213,9 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
               (g16_off_B < root_size ? root_size - g16_off_B : 0)
          : 0;
    hk_upload_stat(cmd, root_bytes,
-                  skip_draw_gap
-                     ? cs_end_B + (head_B - push_off_B)
-                     : head_copy_B + tail_bytes);
+                  (skip_draw_gap ? cs_end_B + (head_B - push_off_B)
+                                 : head_copy_B) +
+                     tail_bytes);
    return root_ptr.gpu;
 }
 
