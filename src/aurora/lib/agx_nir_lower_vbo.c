@@ -434,9 +434,7 @@ pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (attrib.instanced) {
       if (attrib.divisor > 0) {
          nir_def *instance_id = nir_load_instance_id(b);
-         el = ctx->native_raw
-                 ? vbo_udiv_imm(b, instance_id, attrib.divisor)
-                 : nir_udiv_imm(b, instance_id, attrib.divisor);
+         el = vbo_udiv_imm(b, instance_id, attrib.divisor);
       } else {
          el = nir_imm_int(b, 0);
       }
@@ -792,6 +790,15 @@ vbo_attrib_coalesce_eligible(const struct ctx *ctx,
    if (desc->channel[chan].normalized && desc->channel[chan].size == 32)
       return false;
 
+   /* On AGX2 (!native_raw), keep normalized and packed formats on their
+    * fixed-function hardware vertex loads rather than emitting AGX3-only
+    * nir_unpack_format_agx intrinsics or software unpacking. */
+   if (!ctx->native_raw) {
+      const enum g17p_fetch fetch = g17p_fetch_class(desc, chan);
+      if (fetch == G17P_FETCH_NORMALIZED || fetch == G17P_FETCH_PACKED)
+         return false;
+   }
+
    unsigned size_B = util_format_get_blocksize(fmt);
    if (size_B == 0 || size_B > 16)
       return false;
@@ -846,8 +853,9 @@ vbo_item_cmp(const void *a_, const void *b_)
 static nir_def *
 unpack_coalesced_attrib(nir_builder *b, nir_intrinsic_instr *intr,
                         enum pipe_format fmt, uint32_t rel_off, uint8_t size_B,
-                        nir_def * const *sub_defs)
+                        nir_def * const *sub_defs, bool native_raw)
 {
+   (void)native_raw;
    const struct util_format_description *desc = util_format_description(fmt);
    int chan = util_format_get_first_non_void_channel(fmt);
    const bool is_int = util_format_is_pure_integer(fmt);
@@ -919,6 +927,7 @@ unpack_coalesced_attrib(nir_builder *b, nir_intrinsic_instr *intr,
          value = nir_vec(b, lanes, count);
       } else if (fetch == G17P_FETCH_NORMALIZED) {
          /* Native AGX3 `normflt` unpack with 0-ULP hardware rounding. */
+         assert(native_raw);
          const enum pipe_format load_format = agx_vbo_internal_format(fmt);
          const unsigned ch_bits = desc->channel[chan].size;
          assert(ch_bits == 8 || ch_bits == 16);
@@ -951,6 +960,7 @@ unpack_coalesced_attrib(nir_builder *b, nir_intrinsic_instr *intr,
       } else {
          /* Native AGX3 `unpack` for R10G10B10A2_UNORM / B10G10R10A2_UNORM /
           * R11G11B10_FLOAT with 0-ULP hardware rounding. */
+         assert(native_raw);
          assert(fetch == G17P_FETCH_PACKED && sub == 0);
          assert(w0 / 4u < VBO_COALESCE_MAX_SUB_LOADS && sub_defs[w0 / 4u]);
          const enum pipe_format load_format = agx_vbo_internal_format(fmt);
@@ -1250,6 +1260,14 @@ plan_same_block_vbo_chunks(const struct vbo_coalesce_item *items, unsigned n,
          covered_slots |= 1u << items[k].index;
    }
 
+   /* When a coalesced chunk already exists in this binding group,
+    * emit_coalesced_group() already emits the single D3D versioned branch;
+    * folding remaining 4-byte-aligned/sized attributes of the same binding
+    * into that fast path adds zero branches and zero extra loads while sharing
+    * the binding's base/bounds/stride check. Without an existing chunk, keep
+    * standalone native-conversion attributes and AGX2 soft-fault wide fetches
+    * (which use branchless rs_address_fixup) out of a new branch. */
+   const bool has_coalesced_chunk = num_chunks > 0;
    unsigned total_chunks = num_chunks;
    for (unsigned k = 0; k < n && total_chunks < max_chunks;) {
       if (covered[k]) {
@@ -1261,8 +1279,11 @@ plan_same_block_vbo_chunks(const struct vbo_coalesce_item *items, unsigned n,
              items[k_end + 1].index == items[k].index)
          k_end++;
 
+      const bool native_fetch = vbo_format_has_native_fetch(items[k].format);
+      const bool agx2_soft_fault_wide =
+         !ctx->native_raw && ctx->rs.soft_fault && items[k].size_B > 8u;
       if ((items[k].offset & 3u) == 0 && (items[k].size_B & 3u) == 0 &&
-          !vbo_format_has_native_fetch(items[k].format)) {
+          (has_coalesced_chunk || (!native_fetch && !agx2_soft_fault_wide))) {
          chunks[total_chunks++] = (struct vbo_coalesce_chunk){
             .start_idx = k,
             .end_idx = k_end,
@@ -1481,7 +1502,8 @@ emit_coalesced_group(nir_builder *b, const struct vbo_coalesce_item *items,
             unsigned shift = 0;
             if (!ctx->dynamic_strides && num_chunks == 1 && n_sub == 1 &&
                 sub_rel_words == 0 &&
-                (stride_words == 2u || stride_words == 4u)) {
+                (stride_words == 1u || stride_words == 2u ||
+                 stride_words == 4u)) {
                shift = util_logbase2(stride_words);
                offset_el = group_el;
             } else {
@@ -1490,7 +1512,9 @@ emit_coalesced_group(nir_builder *b, const struct vbo_coalesce_item *items,
                   group_word_idx =
                      ctx->dynamic_strides
                         ? nir_imul(b, group_el, dyn_stride_words)
-                        : nir_imul_imm(b, group_el, stride_words);
+                        : (stride_words == 1u
+                              ? group_el
+                              : nir_imul_imm(b, group_el, stride_words));
                }
                b->cursor = nir_before_instr(&first_intr->instr);
                offset_el = sub_rel_words
@@ -1508,7 +1532,8 @@ emit_coalesced_group(nir_builder *b, const struct vbo_coalesce_item *items,
             b->cursor = nir_before_instr(&items[k].intr->instr);
             nir_def *val = unpack_coalesced_attrib(
                b, items[k].intr, items[k].format,
-               items[k].offset - chunks[ci].off, items[k].size_B, sub_defs);
+               items[k].offset - chunks[ci].off, items[k].size_B, sub_defs,
+               ctx->native_raw);
             nir_def_rewrite_uses(&items[k].intr->def, val);
             nir_instr_remove(&items[k].intr->instr);
          }
@@ -1621,7 +1646,7 @@ emit_coalesced_group(nir_builder *b, const struct vbo_coalesce_item *items,
          unsigned shift = 0;
          if (!ctx->dynamic_strides && num_chunks == 1 && n_sub == 1 &&
              sub_rel_words == 0 &&
-             (stride_words == 2u || stride_words == 4u)) {
+             (stride_words == 1u || stride_words == 2u || stride_words == 4u)) {
             shift = util_logbase2(stride_words);
             offset_el = group_el;
          } else {
@@ -1629,7 +1654,9 @@ emit_coalesced_group(nir_builder *b, const struct vbo_coalesce_item *items,
                group_word_idx =
                   ctx->dynamic_strides
                      ? nir_imul(b, group_el, dyn_stride_words)
-                     : nir_imul_imm(b, group_el, stride_words);
+                     : (stride_words == 1u
+                           ? group_el
+                           : nir_imul_imm(b, group_el, stride_words));
             }
             offset_el = sub_rel_words
                            ? nir_iadd_imm(b, group_word_idx, sub_rel_words)
@@ -1644,7 +1671,8 @@ emit_coalesced_group(nir_builder *b, const struct vbo_coalesce_item *items,
       for (unsigned k = chunks[ci].start_idx; k <= chunks[ci].end_idx; ++k) {
          fast_vals[p++] = unpack_coalesced_attrib(
             b, items[k].intr, items[k].format,
-            items[k].offset - chunks[ci].off, items[k].size_B, sub_defs);
+            items[k].offset - chunks[ci].off, items[k].size_B, sub_defs,
+            ctx->native_raw);
       }
    }
 
@@ -2088,27 +2116,25 @@ lower_vbo(nir_shader *shader, const struct agx_velem_key *attribs,
    };
 
    bool progress = false;
-   if (ctx.native_raw) {
-      nir_foreach_function_impl(impl, shader) {
-         nir_foreach_block(block, impl) {
-            nir_foreach_instr(instr, block)
-               instr->pass_flags = 0;
-         }
-         if (!vbo_impl_has_coalesce_candidates(impl, &ctx))
-            continue;
-         nir_metadata_require(impl, nir_metadata_instr_index);
-         struct vbo_live_ctx live_ctx = {0};
-         nir_builder b = nir_builder_create(impl);
-         bool impl_progress = false;
-         coalesce_interleaved_vbos_in_cf_list(&b, &impl->body, &ctx, &live_ctx,
-                                              &impl_progress);
-         ralloc_free(live_ctx.mem_ctx);
-         if (impl_progress) {
-            nir_progress(true, impl,
-                         live_ctx.cf_changed ? nir_metadata_none
-                                             : nir_metadata_control_flow);
-            progress = true;
-         }
+   nir_foreach_function_impl(impl, shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block)
+            instr->pass_flags = 0;
+      }
+      if (!vbo_impl_has_coalesce_candidates(impl, &ctx))
+         continue;
+      nir_metadata_require(impl, nir_metadata_instr_index);
+      struct vbo_live_ctx live_ctx = {0};
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = false;
+      coalesce_interleaved_vbos_in_cf_list(&b, &impl->body, &ctx, &live_ctx,
+                                           &impl_progress);
+      ralloc_free(live_ctx.mem_ctx);
+      if (impl_progress) {
+         nir_progress(true, impl,
+                      live_ctx.cf_changed ? nir_metadata_none
+                                          : nir_metadata_control_flow);
+         progress = true;
       }
    }
 

@@ -809,6 +809,29 @@ eval_vbo_shader(nir_shader *shader, const uint64_t *bases,
                   chans[i] = nir_imm_intN_t(&c, half, intr->def.bit_size);
                }
             }
+         } else if (fmt == PIPE_FORMAT_R8_UINT) {
+            CHECK(packed == 0);
+            uint64_t byte_off = (uint64_t)index << shift;
+            for (unsigned i = 0; i < intr->def.num_components; ++i) {
+               uint8_t byte = 0;
+               if (base == 0) {
+                  CHECK(allow_soft_fault);
+                  oob_faults++;
+               } else if (base == AGX_ZERO_PAGE_ADDRESS) {
+                  if (!allow_soft_fault)
+                     CHECK(byte_off + i + 1u <= AGX_ZERO_PAGE_SIZE);
+               } else {
+                  CHECK(base >= mem_base);
+                  uint64_t off = (base - mem_base) + byte_off + i;
+                  if (off + 1u <= mem_size_B) {
+                     byte = mem_bytes[off];
+                  } else {
+                     CHECK(allow_soft_fault);
+                     oob_faults++;
+                  }
+               }
+               chans[i] = nir_imm_intN_t(&c, byte, intr->def.bit_size);
+            }
          } else if (fmt == PIPE_FORMAT_R8_UNORM ||
                     fmt == PIPE_FORMAT_R8_SNORM) {
             CHECK(packed == 0);
@@ -1133,11 +1156,14 @@ check_interleaved_vbo_coalescing(void)
    for (unsigned neg = 0; neg < 10; ++neg) {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_VERTEX, &agx_nir_options, "vbo_coalesce_neg");
+      const nir_alu_type dst_type =
+         neg == 5 ? nir_type_float32 : nir_type_uint32;
       nir_def *a0 = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
-                                   .base = 0, .dest_type = nir_type_uint32);
+                                   .base = 0, .dest_type = dst_type);
       nir_def *a1 = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
-                                   .base = 1, .dest_type = nir_type_uint32);
-      nir_store_global(&b, nir_iadd(&b, a0, a1),
+                                   .base = 1, .dest_type = dst_type);
+      nir_store_global(&b, neg == 5 ? nir_fadd(&b, a0, a1)
+                                    : nir_iadd(&b, a0, a1),
                        nir_imm_int64(&b, 0x10004000000ull),
                        .align_mul = 4, .write_mask = 1);
 
@@ -1171,7 +1197,13 @@ check_interleaved_vbo_coalescing(void)
          attribs[1].stride = 6;
          attribs[1].offset = 2;
          break;
-      case 5: native_raw = false; break;
+      case 5:
+         /* AGX2 keeps normalized formats on fixed-function HW loads. */
+         native_raw = false;
+         attribs[0].format = PIPE_FORMAT_R8G8_UNORM;
+         attribs[1].format = PIPE_FORMAT_R8G8_UNORM;
+         attribs[1].offset = 2;
+         break;
       case 6: attribs[1].binding = 1; break;
       case 7: attribs[1].stride = 12; break;
       case 8:
@@ -2544,7 +2576,7 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
                      exp[0] = 1.0f; exp[1] = 2.0f; exp[2] = 3.0f;
                   }
                   for (unsigned c = 0; c < 4; ++c)
-                     CHECK(fabsf(nir_src_comp_as_float(intr->src[0], c) -
+                     CHECK(fabs(nir_src_comp_as_float(intr->src[0], c) -
                                  exp[c]) < 1e-5f);
                } else {
                   uint32_t exp_u = 0u;
@@ -2780,7 +2812,7 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
             CHECK(nir_src_is_const(intr->src[0]));
             for (unsigned c = 0; c < 4; ++c) {
                float exp = (float)(c + 1u + misalign);
-               CHECK(fabsf(nir_src_comp_as_float(intr->src[0], c) - exp) <
+               CHECK(fabs(nir_src_comp_as_float(intr->src[0], c) - exp) <
                      1e-5f);
             }
             stores++;
@@ -2931,7 +2963,7 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
                   continue;
                CHECK(nir_src_is_const(intr->src[0]));
                for (unsigned c = 0; c < 4; ++c) {
-                  CHECK(fabsf(nir_src_comp_as_float(intr->src[0], c) -
+                  CHECK(fabs(nir_src_comp_as_float(intr->src[0], c) -
                               dyn_cases[ci].exp[c]) < 1e-5f);
                }
                stores++;
@@ -3022,7 +3054,7 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
             unsigned base_idx = (dst == 0x10004000000ull) ? 8u : 12u;
             CHECK(nir_src_is_const(intr->src[0]));
             for (unsigned c = 0; c < 4; ++c) {
-               CHECK(fabsf(nir_src_comp_as_float(intr->src[0], c) -
+               CHECK(fabs(nir_src_comp_as_float(intr->src[0], c) -
                            mem_f[base_idx + c]) < 1e-5f);
             }
             stores++;
@@ -3134,7 +3166,7 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
             CHECK(nir_src_is_const(intr->src[0]));
             for (unsigned c = 0; c < ncomp; ++c) {
                float exp = oob ? 0.0f : mem_f[15u + off_w + c];
-               CHECK(fabsf(nir_src_comp_as_float(intr->src[0], c) - exp) <
+               CHECK(fabs(nir_src_comp_as_float(intr->src[0], c) - exp) <
                      1e-5f);
             }
             stores++;
@@ -3218,10 +3250,10 @@ check_vbo_coalesce_robust_dynamic_cross16(void)
                                      oob ? 0.0f : mem_f[10],
                                      oob ? 0.0f : mem_f[14]};
                for (unsigned c = 0; c < 4; ++c)
-                  CHECK(fabsf(nir_src_comp_as_float(intr->src[0], c) - exp[c]) <
+                  CHECK(fabs(nir_src_comp_as_float(intr->src[0], c) - exp[c]) <
                         1e-5f);
             } else {
-               CHECK(fabsf(nir_src_comp_as_float(intr->src[0], 0) -
+               CHECK(fabs(nir_src_comp_as_float(intr->src[0], 0) -
                            (oob ? 0.0f : mem_f[15])) < 1e-5f);
             }
             stores++;
@@ -3822,6 +3854,349 @@ check_vbo_coalesce_native_agx3_unpack(void)
    }
 }
 
+static void
+check_agx2_vbo_coalescing_and_d3d_fold(void)
+{
+   const uint64_t mem_base = 0x10006000000ull;
+
+   /* 1. AGX2 interleaved coalescing (32-bit float + 16-bit half + 8-bit uint)
+    *    under both GL and D3D robustness: 1 x R32_UINTx4 fast load, zero
+    *    AGX3-only packed-count / unpack_format_agx intrinsics, exact results. */
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      const bool d3d = (mode & 1u) != 0;
+      const bool oob = (mode & 2u) != 0;
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_agx2_coalesce");
+      nir_def *a0 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .base = 0, .dest_type = nir_type_float32);
+      nir_def *a1 = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .base = 1, .dest_type = nir_type_float32);
+      nir_def *a2 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                   .base = 2, .dest_type = nir_type_uint32);
+      nir_store_global(&b, nir_vec4(&b, nir_channel(&b, a0, 0),
+                                    nir_channel(&b, a0, 1),
+                                    nir_channel(&b, a1, 0),
+                                    nir_channel(&b, a1, 1)),
+                       nir_imm_int64(&b, 0x10004000000ull),
+                       .align_mul = 4, .write_mask = 0xf);
+      nir_store_global(&b, a2, nir_imm_int64(&b, 0x10004000010ull),
+                       .align_mul = 4, .write_mask = 0xf);
+
+      struct agx_velem_key attribs[3] = {
+         {.format = PIPE_FORMAT_R32G32_FLOAT, .stride = 16,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 0},
+         {.format = PIPE_FORMAT_R16G16_FLOAT, .stride = 16,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 8},
+         {.format = PIPE_FORMAT_R8G8B8A8_UINT, .stride = 16,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 12},
+      };
+      struct agx_robustness rs = {
+         .level = d3d ? AGX_ROBUSTNESS_D3D : AGX_ROBUSTNESS_GL,
+         .soft_fault = false,
+      };
+      CHECK(agx_nir_lower_vbo(b.shader, attribs, rs, false));
+      nir_validate_shader(b.shader, "vbo_agx2_coalesce");
+
+      unsigned unpack_fmt_cnt = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_unpack_format_agx)
+               unpack_fmt_cnt++;
+            if (intr->intrinsic == nir_intrinsic_load_constant_agx) {
+               CHECK((nir_intrinsic_base(intr) &
+                      (AGX_NIR_MEMORY_PACKED_COUNT_MASK |
+                       AGX_NIR_MEMORY_INDEX_BYTES |
+                       AGX_NIR_MEMORY_BYTE_OFFSET_MASK)) == 0);
+            }
+         }
+      }
+      CHECK(unpack_fmt_cnt == 0);
+      CHECK(count_cf_ifs(&b.impl->body) == (d3d ? 1u : 0u));
+      if (!d3d)
+         CHECK(count_load_constant_agx(b.shader, NULL) == 1);
+
+      uint32_t mem[8];
+      mem[0] = fui(1.25f);
+      mem[1] = fui(-2.5f);
+      mem[2] = 0x3c00u | (0x4000u << 16u); /* f16(1.0), f16(2.0) */
+      mem[3] = 0x04030201u;
+      mem[4] = fui(3.5f);
+      mem[5] = fui(4.75f);
+      mem[6] = 0x4200u | (0xc400u << 16u); /* f16(3.0), f16(-4.0) */
+      mem[7] = 0x80402010u;
+      uint64_t bases[3];
+      uint32_t clamps[3];
+      for (unsigned i = 0; i < 3; ++i) {
+         clamps[i] = agx_calculate_vbo_clamp(mem_base, attribs[i].format,
+                                             sizeof(mem), attribs[i].stride,
+                                             attribs[i].offset, &bases[i]);
+      }
+      unsigned loads_exec = 0, oob_faults = 0;
+      eval_vbo_shader(b.shader, bases, clamps, NULL, oob ? 5u : 1u,
+                      (const uint8_t *)mem, mem_base, sizeof(mem), false,
+                      &loads_exec, &oob_faults);
+      CHECK(loads_exec == (d3d && oob ? 3u : 1u));
+      CHECK(oob_faults == 0);
+
+      unsigned stores = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_global)
+               continue;
+            CHECK(nir_src_is_const(intr->src[0]));
+            uint64_t dst = nir_src_as_uint(intr->src[1]);
+            if (dst == 0x10004000000ull) {
+               const float exp_in[4] = {3.5f, 4.75f, 3.0f, -4.0f};
+               const float exp_gl_oob[4] = {1.25f, -2.5f, 1.0f, 2.0f};
+               for (unsigned c = 0; c < 4; ++c) {
+                  float exp = !oob ? exp_in[c] : (d3d ? 0.0f : exp_gl_oob[c]);
+                  CHECK(fui(nir_src_comp_as_float(intr->src[0], c)) == fui(exp));
+               }
+            } else if (dst == 0x10004000010ull) {
+               const uint32_t exp_in[4] = {0x10u, 0x20u, 0x40u, 0x80u};
+               const uint32_t exp_gl_oob[4] = {1u, 2u, 3u, 4u};
+               for (unsigned c = 0; c < 4; ++c) {
+                  uint32_t exp = !oob ? exp_in[c] : (d3d ? 0u : exp_gl_oob[c]);
+                  CHECK(nir_src_comp_as_uint(intr->src[0], c) == exp);
+               }
+            } else {
+               CHECK(!"unexpected store");
+            }
+            stores++;
+         }
+      }
+      CHECK(stores == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. AGX2 stride == 4 (stride_words == 1) coalescing avoids imul(..., 1). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_stride4_no_imul");
+      nir_def *a0 = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                   .base = 0, .dest_type = nir_type_uint32);
+      nir_def *a1 = nir_load_input(&b, 1, 32, nir_imm_int(&b, 0),
+                                   .base = 1, .dest_type = nir_type_uint32);
+      nir_store_global(&b, nir_iadd(&b, a0, a1),
+                       nir_imm_int64(&b, 0x10004000000ull),
+                       .align_mul = 4, .write_mask = 1);
+
+      struct agx_velem_key attribs[2] = {
+         {.format = PIPE_FORMAT_R16_UINT, .stride = 4,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 0},
+         {.format = PIPE_FORMAT_R16_UINT, .stride = 4,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 2},
+      };
+      struct agx_robustness rs = {.level = AGX_ROBUSTNESS_DISABLED};
+      CHECK(agx_nir_lower_vbo(b.shader, attribs, rs, false));
+      nir_validate_shader(b.shader, "vbo_stride4_no_imul");
+      CHECK(count_load_constant_agx(b.shader, NULL) == 1);
+
+      unsigned imuls = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_imul)
+               imuls++;
+         }
+      }
+      CHECK(imuls == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. AGX2 rejects packed R10G10B10A2_UNORM coalescing and keeps native HW
+    *    format loads with zero unpack_format_agx. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_agx2_packed_neg");
+      nir_def *a0 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                   .base = 0, .dest_type = nir_type_float32);
+      nir_def *a1 = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                   .base = 1, .dest_type = nir_type_float32);
+      nir_store_global(&b, nir_fadd(&b, a0, a1),
+                       nir_imm_int64(&b, 0x10004000000ull),
+                       .align_mul = 4, .write_mask = 0xf);
+
+      struct agx_velem_key attribs[2] = {
+         {.format = PIPE_FORMAT_R10G10B10A2_UNORM, .stride = 8,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 0},
+         {.format = PIPE_FORMAT_R10G10B10A2_UNORM, .stride = 8,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 4},
+      };
+      struct agx_robustness rs = {.level = AGX_ROBUSTNESS_GL};
+      CHECK(agx_nir_lower_vbo(b.shader, attribs, rs, false));
+      nir_validate_shader(b.shader, "vbo_agx2_packed_neg");
+      CHECK(count_load_constant_agx(b.shader, NULL) == 2);
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic)
+               CHECK(nir_instr_as_intrinsic(instr)->intrinsic !=
+                     nir_intrinsic_unpack_format_agx);
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 4. AGX2 instanced divisor lowering uses vbo_udiv_imm (no udiv for 1/POT). */
+   {
+      const uint32_t divs[] = {1, 4, 3};
+      for (unsigned i = 0; i < ARRAY_SIZE(divs); ++i) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_VERTEX, &agx_nir_options, "vbo_agx2_divisor");
+         nir_def *v = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                     .base = 0, .dest_type = nir_type_uint32);
+         nir_store_global(&b, v, nir_imm_int64(&b, 0x10004000000ull),
+                          .align_mul = 4, .write_mask = 0xf);
+         struct agx_velem_key attrib = {
+            .format = PIPE_FORMAT_R32G32B32A32_UINT,
+            .stride = 16,
+            .instanced = true,
+            .divisor = divs[i],
+         };
+         struct agx_robustness rs = {.level = AGX_ROBUSTNESS_GL};
+         CHECK(agx_nir_lower_vbo(b.shader, &attrib, rs, false));
+         unsigned udivs = 0, ushrs = 0, uges = 0;
+         count_alu_ops(b.shader, &udivs, &ushrs, &uges);
+         if (divs[i] == 1)
+            CHECK(udivs == 0 && ushrs == 0);
+         else if (divs[i] == 4)
+            CHECK(udivs == 0 && ushrs == 1);
+         else
+            CHECK(udivs == 1);
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* 5. AGX3 D3D folding when a coalesced chunk already exists:
+    *    pos@0 (R32G32_FLOAT) + uv@8 (R32G32_FLOAT) form chunk 0 (0..16), so
+    *    col@16 (R8G8B8A8_UNORM) folds into the SAME D3D versioned `if` with
+    *    zero extra branches, 2 fast loads, 1 unpack_format_agx, and exact
+    *    in-bounds / OOB results. */
+   for (unsigned oob = 0; oob < 2; ++oob) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_d3d_fold_native_with_chunk");
+      nir_def *pos = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                    .base = 0, .dest_type = nir_type_float32);
+      nir_def *uv = nir_load_input(&b, 2, 32, nir_imm_int(&b, 0),
+                                   .base = 1, .dest_type = nir_type_float32);
+      nir_def *col = nir_load_input(&b, 4, 32, nir_imm_int(&b, 0),
+                                    .base = 2, .dest_type = nir_type_float32);
+      nir_store_global(&b, nir_vec4(&b, nir_channel(&b, pos, 0),
+                                    nir_channel(&b, pos, 1),
+                                    nir_channel(&b, uv, 0),
+                                    nir_channel(&b, uv, 1)),
+                       nir_imm_int64(&b, 0x10004000000ull),
+                       .align_mul = 4, .write_mask = 0xf);
+      nir_store_global(&b, col, nir_imm_int64(&b, 0x10004000010ull),
+                       .align_mul = 4, .write_mask = 0xf);
+
+      struct agx_velem_key attribs[3] = {
+         {.format = PIPE_FORMAT_R32G32_FLOAT, .stride = 24,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 0},
+         {.format = PIPE_FORMAT_R32G32_FLOAT, .stride = 24,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 8},
+         {.format = PIPE_FORMAT_R8G8B8A8_UNORM, .stride = 24,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 16},
+      };
+      struct agx_robustness rs = {
+         .level = AGX_ROBUSTNESS_D3D,
+         .soft_fault = false,
+      };
+      CHECK(agx_nir_lower_vbo_raw(b.shader, attribs, rs, false));
+      nir_validate_shader(b.shader, "vbo_d3d_fold_native_with_chunk");
+      CHECK(count_cf_ifs(&b.impl->body) == 1);
+
+      if (!oob) {
+         nir_if *nif = find_first_if(b.impl);
+         unsigned tl = 0, tb = 0, el = 0;
+         count_if_branch_loads(nif, &tl, &tb, &el);
+         CHECK(tl == 2 && tb == 0 && el == 3);
+      }
+
+      uint32_t mem[6] = {
+         fui(1.0f), fui(2.0f), fui(3.0f), fui(4.0f), 0xff804000u, 0u,
+      };
+      uint64_t bases[3];
+      uint32_t clamps[3];
+      for (unsigned i = 0; i < 3; ++i) {
+         clamps[i] = agx_calculate_vbo_clamp(mem_base, attribs[i].format,
+                                             sizeof(mem), attribs[i].stride,
+                                             attribs[i].offset, &bases[i]);
+      }
+      unsigned loads_exec = 0, oob_faults = 0;
+      eval_vbo_shader(b.shader, bases, clamps, NULL, oob ? 2u : 0u,
+                      (const uint8_t *)mem, mem_base, sizeof(mem), false,
+                      &loads_exec, &oob_faults);
+      CHECK(loads_exec == (oob ? 3u : 2u));
+      CHECK(oob_faults == 0);
+
+      unsigned stores = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_global)
+               continue;
+            CHECK(nir_src_is_const(intr->src[0]));
+            uint64_t dst = nir_src_as_uint(intr->src[1]);
+            if (dst == 0x10004000000ull) {
+               const float exp[4] = {1.0f, 2.0f, 3.0f, 4.0f};
+               for (unsigned c = 0; c < 4; ++c)
+                  CHECK(fui(nir_src_comp_as_float(intr->src[0], c)) ==
+                        fui(oob ? 0.0f : exp[c]));
+            } else if (dst == 0x10004000010ull) {
+               const float exp[4] = {0.0f, 64.0f / 255.0f, 128.0f / 255.0f, 1.0f};
+               for (unsigned c = 0; c < 4; ++c)
+                  CHECK(fui(nir_src_comp_as_float(intr->src[0], c)) ==
+                        fui(oob ? 0.0f : exp[c]));
+            } else {
+               CHECK(!"unexpected store");
+            }
+            stores++;
+         }
+      }
+      CHECK(stores == 2);
+      ralloc_free(b.shader);
+   }
+
+   /* 6. AGX2 soft_fault D3D guard: non-coalescing >8B attributes across a gap
+    *    keep branchless rs_address_fixup instead of introducing a branch. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vbo_agx2_d3d_softfault_wide");
+      nir_def *a0 = nir_load_input(&b, 3, 32, nir_imm_int(&b, 0),
+                                   .base = 0, .dest_type = nir_type_float32);
+      nir_def *a1 = nir_load_input(&b, 3, 32, nir_imm_int(&b, 0),
+                                   .base = 1, .dest_type = nir_type_float32);
+      nir_store_global(&b, nir_fadd(&b, a0, a1),
+                       nir_imm_int64(&b, 0x10004000000ull),
+                       .align_mul = 4, .write_mask = 0x7);
+
+      struct agx_velem_key attribs[2] = {
+         {.format = PIPE_FORMAT_R32G32B32_FLOAT, .stride = 36,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 0},
+         {.format = PIPE_FORMAT_R32G32B32_FLOAT, .stride = 36,
+          .has_binding = true, .binding = 0, .has_offset = true, .offset = 24},
+      };
+      struct agx_robustness rs = {
+         .level = AGX_ROBUSTNESS_D3D,
+         .soft_fault = true,
+      };
+      CHECK(agx_nir_lower_vbo(b.shader, attribs, rs, false));
+      nir_validate_shader(b.shader, "vbo_agx2_d3d_softfault_wide");
+      CHECK(count_cf_ifs(&b.impl->body) == 0);
+      CHECK(count_load_constant_agx(b.shader, NULL) == 2);
+      ralloc_free(b.shader);
+   }
+}
+
 /* The versioned fetch of a coalesced group adds a branch to the VS prolog.
  * Exports write fixed registers, so none may stand before a branch: the code
  * after it could reuse the register. Two bindings put a second branch behind
@@ -3945,6 +4320,7 @@ int main(void)
    check_cross_block_vbo_coalescing();
    check_vbo_coalesce_robust_dynamic_cross16();
    check_vbo_coalesce_native_agx3_unpack();
+   check_agx2_vbo_coalescing_and_d3d_fold();
    check_vs_prolog_exports_last();
    check_instanced_divisor_lowering();
    glsl_type_singleton_decref();

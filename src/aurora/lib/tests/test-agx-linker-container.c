@@ -219,6 +219,89 @@ check_auxiliary_block(void)
           g18[0] != 0x40 || g18[1] != 0x06 ||
           g18[AGX3_G18G_CONTAINER_LEAD_SIZE] != 0xa5)
          return fprintf(stderr, "G18G lead positive check failed\n"), 1;
+
+      /* Byte-exact check of all 0x640 bytes against scalar reference. */
+      uint8_t g18_ref[AGX3_G18G_CONTAINER_LEAD_SIZE];
+      memset(g18_ref, 0, sizeof(g18_ref));
+      g18_ref[0] = 0x40;
+      g18_ref[1] = 0x06;
+      for (size_t o = 0x40u; o < sizeof(g18_ref); o += 2u) {
+         g18_ref[o] = 0x08;
+         g18_ref[o + 1u] = 0x00;
+      }
+      static const uint8_t g18_term[8] = {
+         0x00, 0xd1, 0x22, 0x00, 0x00, 0x00, 0x00, 0x74,
+      };
+      for (unsigned table = 2u; table <= 5u; ++table) {
+         const size_t base = (size_t)table * 0x100u;
+         for (unsigned i = 0; i < 6u; ++i) {
+            uint8_t *rec = g18_ref + base + (size_t)i * 0x10u;
+            memset(rec, 0, 10u);
+            rec[1] = 0x0e;
+            rec[2] = (uint8_t)((6u - i) * 0x10u);
+         }
+         memcpy(g18_ref + base + 0x60u, g18_term, sizeof(g18_term));
+         memcpy(g18_ref + base + 0x70u, g18_term, sizeof(g18_term));
+      }
+      if (memcmp(g18, g18_ref, sizeof(g18_ref)) != 0)
+         return fprintf(stderr, "G18G lead full byte-exact mismatch\n"), 1;
+   }
+
+   /* Byte-exact check of M5 container leads across cluster counts 1, 2, 4. */
+   {
+      static const unsigned cluster_counts[] = {1u, 2u, 4u};
+      static const uint8_t m5_helpers[10][4] = {
+         {0x5e, 0x00, 0x33, 0x0e}, {0x5e, 0x40, 0x31, 0x0e},
+         {0x5e, 0x00, 0x31, 0x0e}, {0x5e, 0x40, 0x1b, 0x0e},
+         {0x5e, 0x00, 0x1b, 0x0e}, {0x5e, 0x40, 0x19, 0x0e},
+         {0x5e, 0x00, 0x19, 0x0e}, {0x5e, 0x40, 0x13, 0x0e},
+         {0x5e, 0x00, 0x13, 0x0e}, {0x5e, 0x40, 0x11, 0x0e},
+      };
+      static const uint8_t m5_term[14] = {
+         0x07, 0x00, 0x10, 0x0f, 0x00, 0x00, 0x27,
+         0x00, 0x04, 0x00, 0x20, 0x00, 0xa5, 0x0a,
+      };
+      for (size_t c = 0; c < sizeof(cluster_counts) / sizeof(cluster_counts[0]);
+           ++c) {
+         const unsigned clusters = cluster_counts[c];
+         const size_t size = (size_t)clusters * 0x300u + 0x40u;
+         uint8_t *actual = malloc(size + 1u);
+         uint8_t *ref = malloc(size);
+         if (!actual || !ref) {
+            free(actual);
+            free(ref);
+            return fprintf(stderr, "M5 byte-exact alloc failed\n"), 1;
+         }
+         memset(actual, 0xa5, size + 1u);
+         memset(ref, 0, size);
+         for (unsigned i = 0; i < 4u; ++i)
+            ref[i] = (uint8_t)(size >> (8u * i));
+         for (size_t o = 0x40u; o < size; o += 2u) {
+            ref[o] = 0x06;
+            ref[o + 1u] = 0x00;
+         }
+         const uint32_t first = agx3_m5_container_group_offset(clusters, false);
+         for (unsigned table = 0; table < 2u * clusters; ++table) {
+            const size_t base = (size_t)first + (size_t)table * 0x100u;
+            for (unsigned i = 0; i < 10u; ++i) {
+               uint8_t *rec = ref + base + (size_t)i * 0x10u;
+               memset(rec, 0, 10u);
+               memcpy(rec, m5_helpers[i], sizeof(m5_helpers[i]));
+            }
+            memcpy(ref + base + 0xa0u, m5_term, sizeof(m5_term));
+            memcpy(ref + base + 0xb0u, m5_term, sizeof(m5_term));
+         }
+         const bool ok =
+            agx3_build_m5_container_lead(actual, size, clusters) &&
+            memcmp(actual, ref, size) == 0 && actual[size] == 0xa5;
+         free(actual);
+         free(ref);
+         if (!ok)
+            return fprintf(stderr,
+                           "M5 lead byte-exact mismatch (clusters=%u)\n",
+                           clusters),
+                   1;
+      }
    }
    return 0;
 }
