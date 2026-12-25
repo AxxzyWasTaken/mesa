@@ -469,6 +469,23 @@ hk_cmd_invalidate_graphics_state(struct hk_cmd_buffer *cmd)
    gfx->occlusion = occlusion;
    gfx->occlusion.begin_render_seq = 0;
 
+   /* hk_descriptor_state_reset() resets non_dynbuf_generation to 0. Clear the
+    * per-stream descriptor-read memoization tags on any open or continuable
+    * graphics stream so draws after vkCmdExecuteCommands() cannot collide with
+    * a pre-invalidation generation and skip scanning newly bound sets. */
+   if (cmd->current_cs.gfx) {
+      cmd->current_cs.gfx->m5_read_img_view_desc_gen = 0;
+      cmd->current_cs.gfx->sync.read_img_desc_gen = 0;
+   }
+   if (cmd->pass_merge.valid && cmd->pass_merge.cs) {
+      cmd->pass_merge.cs->m5_read_img_view_desc_gen = 0;
+      cmd->pass_merge.cs->sync.read_img_desc_gen = 0;
+   }
+   if (cmd->suspended_pass.valid && cmd->suspended_pass.cs) {
+      cmd->suspended_pass.cs->m5_read_img_view_desc_gen = 0;
+      cmd->suspended_pass.cs->sync.read_img_desc_gen = 0;
+   }
+
    /* Every bound stage is gone, so vk_graphics_pipeline_cmd_bind() must not
     * elide the application's rebind of the pipeline it last saw (often the
     * one the secondary bound during replay): that left the primary drawing
@@ -8079,13 +8096,37 @@ hk_lazy_twin_site_matches_superset_kind(enum hk_lazy_twin_site_kind lt_kind,
 }
 
 static bool
+hk_m5_cs_waits_record(const struct hk_device *dev, const struct hk_cs *cs,
+                      const struct hk_sync_pass_record *rec)
+{
+   if (!cs || !rec || !rec->last || !hk_sync_before(rec->last, cs))
+      return false;
+   const unsigned sq = hk_sync_sq(rec->last);
+   /* A TA-stage prefix wait on rec->last's subqueue orders both tiling
+    * (including OOM partial renders) and 3D after rec->last on every chip,
+    * including partial-tile footprints and CDM writers. */
+   if (cs->sync.dep_ta[sq].cut &&
+       !hk_sync_before(cs->sync.dep_ta[sq].cut, rec->last))
+      return true;
+   /* On queues with ordered partial renders (load_hazard_frag), a
+    * fragment-stage prefix wait on a prior whole-tile VDM stream also orders
+    * every tile load (partial renders included) after rec->last. Superset
+    * upgrades require whole_attachments on both prev and next. */
+   if (rec->last->type == HK_CS_VDM && !rec->fp.partial &&
+       hk_sync_load_hazard_frag(dev) && cs->sync.dep[HK_SYNC_VDM].cut &&
+       !hk_sync_before(cs->sync.dep[HK_SYNC_VDM].cut, rec->last))
+      return true;
+   return false;
+}
+
+static bool
 hk_m5_superset_check_added_image_hazard(
    struct hk_cmd_buffer *cmd, const struct hk_cs *cs,
    const struct hk_rendering_state *prev, const struct hk_image_view *iview,
    VkImageLayout layout, VkAttachmentLoadOp load_op,
    VkAttachmentStoreOp store_op, const void *pNext, VkImageAspectFlagBits aspect,
    const struct hk_image_view *allow_prev_zs_iview, bool ordered,
-   bool non_local_src, bool *layout_proof)
+   bool non_local_src, bool *layout_proof, bool *waited_prior_rec)
 {
    if (!iview || !iview->vk.image)
       return false;
@@ -8180,6 +8221,7 @@ hk_m5_superset_check_added_image_hazard(
       iview->vk.base_mip_level == allow_prev_zs_iview->vk.base_mip_level &&
       iview->vk.base_array_layer == allow_prev_zs_iview->vk.base_array_layer;
    if (!prev_synced_footprint) {
+      const struct hk_device *dev = hk_cmd_buffer_device(cmd);
       const bool added_aliasable =
          hk_m5_attachment_image_aliasable(iview) || shares_memory ||
          (!hk_img->va_bind_tracked && !hk_img->swapchain_memory);
@@ -8187,17 +8229,24 @@ hk_m5_superset_check_added_image_hazard(
                             struct hk_sync_pass_record, rec) {
          if (!rec->last || rec->last == cs || !rec->fp.image)
             continue;
-         if (rec->fp.image == image)
+         bool overlaps = rec->fp.image == image;
+         if (!overlaps) {
+            const struct hk_image *rec_img = container_of(
+               (const struct vk_image *)rec->fp.image, struct hk_image, vk);
+            overlaps = (added_aliasable ||
+                        (rec_img->vk.create_flags &
+                         (VK_IMAGE_CREATE_ALIAS_BIT |
+                          VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) ||
+                        (!rec_img->va_bind_tracked &&
+                         !rec_img->swapchain_memory)) &&
+                       hk_images_va_overlap(hk_img, rec_img);
+         }
+         if (!overlaps)
+            continue;
+         if (!hk_m5_cs_waits_record(dev, cs, rec))
             return false;
-         const struct hk_image *rec_img = container_of(
-            (const struct vk_image *)rec->fp.image, struct hk_image, vk);
-         if ((added_aliasable ||
-              (rec_img->vk.create_flags &
-               (VK_IMAGE_CREATE_ALIAS_BIT |
-                VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) ||
-              (!rec_img->va_bind_tracked && !rec_img->swapchain_memory)) &&
-             hk_images_va_overlap(hk_img, rec_img))
-            return false;
+         if (waited_prior_rec)
+            *waited_prior_rec = true;
       }
    }
 
@@ -8597,6 +8646,7 @@ retry_eval:
    uint8_t upgraded_fs_count = 0;
    uint8_t upgraded_added_clear_mask = 0;
    bool upgraded_demote_pass_type = false;
+   bool superset_waited_prior_rec = false;
    uint32_t added_z_stride = 0, added_s_stride = 0;
 
    if (superset_upgrade) {
@@ -8633,7 +8683,8 @@ retry_eval:
                if (!hk_m5_superset_check_added_image_hazard(
                       cmd, cs, prev, iview, att->imageLayout, att->loadOp,
                       att->storeOp, att->pNext, VK_IMAGE_ASPECT_COLOR_BIT, NULL,
-                      ordered, non_local_src, &layout_proof)) {
+                      ordered, non_local_src, &layout_proof,
+                      &superset_waited_prior_rec)) {
                   up_fail = "superset color hazard";
                   break;
                }
@@ -8829,7 +8880,7 @@ retry_eval:
                    cmd, cs, prev, iview, att->imageLayout, att->loadOp,
                    att->storeOp, att->pNext, VK_IMAGE_ASPECT_DEPTH_BIT,
                    prev->stencil_att.iview, ordered, non_local_src,
-                   &layout_proof)) {
+                   &layout_proof, &superset_waited_prior_rec)) {
                up_fail = "superset depth hazard";
             } else {
                struct hk_image *z_img =
@@ -8862,7 +8913,7 @@ retry_eval:
                    cmd, cs, prev, iview, att->imageLayout, att->loadOp,
                    att->storeOp, att->pNext, VK_IMAGE_ASPECT_STENCIL_BIT,
                    prev->depth_att.iview, ordered, non_local_src,
-                   &layout_proof)) {
+                   &layout_proof, &superset_waited_prior_rec)) {
                up_fail = "superset stencil hazard";
             } else {
                struct hk_image *s_img =
@@ -9168,6 +9219,8 @@ retry_eval:
    cmd->state.m5_ordered_split = false;
    cmd->state.m5_g17p_storage_merged = prev_g17p_storage_dirty;
    cmd->current_cs.gfx = cs;
+   cs->m5_read_img_view_desc_gen = 0;
+   cs->sync.read_img_desc_gen = 0;
    if (cmd->used_gfx && cmd->state.gfx.occlusion.begin_render_seq == UINT32_MAX)
       cmd->state.gfx.occlusion.begin_render_seq = cs->sync.seq;
 
@@ -10100,6 +10153,8 @@ retry_eval:
    }
 
    hk_sync_merge_rendering(cmd, cs);
+   if (superset_waited_prior_rec)
+      hk_sync_restore_usc_inval(cmd, cs);
    if (color_added || subset.added_color_mask || depth_added || stencil_added) {
       const uint32_t pass_layers = render->cr.layers;
       const bool preserve_layers =
@@ -12605,8 +12660,7 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
        render->cr.layers == 1 && !render->view_mask &&
        render->cr.whole_attachments && !agx_tilebuffer_spills(&render->tilebuffer) &&
        !(render->flags & (VK_RENDERING_SUSPENDING_BIT |
-                          VK_RENDERING_RESUMING_BIT |
-                          VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT))) {
+                          VK_RENDERING_RESUMING_BIT))) {
       cmd->m5_superset.tracking = true;
       cmd->m5_superset.patchable = true;
       cmd->m5_superset.any_writes_z = false;
@@ -14744,8 +14798,7 @@ hk_take_pending_z_store(struct hk_cmd_buffer *cmd,
           cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && !info->viewMask &&
           info->layerCount == 1 &&
           !(info->flags &
-            (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT |
-             VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT))) {
+            (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT))) {
          *carried_out = *p;
          carried_out->carried = true;
       }

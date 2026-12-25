@@ -3348,7 +3348,7 @@ test_lazy_general_deferred_clear_vdm(void)
       assert(lazy.count == 1 && lazy.vdms[0] == vdm);
 
       /* 3. Negative: ALIAS_BIT, has_va_alias, untracked, feedback-loop layout,
-       * feedback flags, secondary CB, and timestamped VDM all stay DC_KEEP. */
+       * feedback flags, suspending pass, and timestamped VDM all stay DC_KEEP. */
       z_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
       s_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
       for (unsigned neg = 0; neg < 7; ++neg) {
@@ -3363,9 +3363,7 @@ test_lazy_general_deferred_clear_vdm(void)
             .flags = VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT,
          };
          z_att.pNext = (neg == 4) ? &fb_flags : NULL;
-         rp.flags =
-            (neg == 5) ? VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT
-                       : 0;
+         rp.flags = (neg == 5) ? VK_RENDERING_SUSPENDING_BIT : 0;
          vdm->timestamp.end.handle = (neg == 6) ? 1u : 0u;
 
          cmd.state.deferred_clear_count = 1;
@@ -3391,6 +3389,25 @@ test_lazy_general_deferred_clear_vdm(void)
       z_att.pNext = NULL;
       rp.flags = 0;
       vdm->timestamp.end.handle = 0;
+
+      /* 3b. Positive: secondary-CB primary passes take lazy VDM clears too. */
+      rp.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      cmd.state.deferred_clear_count = 1;
+      cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
+         .image = &zs_img,
+         .aspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+         .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+         .value = {.depthStencil = {.depth = 1.0f, .stencil = 7}},
+         .from_gfx = true,
+         .non_att_visible = true,
+         .vdm_cs = vdm,
+      };
+      taken = hk_take_deferred_clears_ex(&cmd, &rp, &copy, copy_col, &copy_z,
+                                         &copy_s, &lazy);
+      assert(taken == &copy);
+      assert(lazy.count == 1 && lazy.vdms[0] == vdm);
+      assert(cmd.state.deferred_clear_count == 0);
+      rp.flags = 0;
 
       /* 4. Negative: sibling entry sharing the same vdm_cs not absorbed by
        * Pass 2 demotes the lazy entry back to DC_KEEP. */
@@ -3939,7 +3956,7 @@ test_lazy_general_non_vdm_deferred_clear(void)
    assert(lazy.zls_store_aspects == 0);
 
    /* 3. Negative checks: pending_start_ts, ALIAS_BIT, has_va_alias, untracked,
-    * feedback-loop layout, MAY_ALIAS flag, secondary CB all stay DC_KEEP. */
+    * feedback-loop layout, MAY_ALIAS flag, suspending pass all stay DC_KEEP. */
    z_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
    z_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
    for (unsigned neg = 0; neg < 7; ++neg) {
@@ -3955,8 +3972,7 @@ test_lazy_general_non_vdm_deferred_clear(void)
          .flags = VK_ATTACHMENT_DESCRIPTION_MAY_ALIAS_BIT,
       };
       z_att.pNext = (neg == 5) ? &fb_flags : NULL;
-      rp.flags =
-         (neg == 6) ? VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT : 0;
+      rp.flags = (neg == 6) ? VK_RENDERING_SUSPENDING_BIT : 0;
 
       cmd.state.deferred_clear_count = 1;
       cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
@@ -3978,6 +3994,23 @@ test_lazy_general_non_vdm_deferred_clear(void)
    z_img.va_bind_tracked = true;
    z_att.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
    z_att.pNext = NULL;
+   rp.flags = 0;
+
+   /* 3b. Positive: secondary-CB primary passes take lazy CDM fill clears. */
+   rp.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+   cmd.state.deferred_clear_count = 1;
+   cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
+      .image = &z_img,
+      .aspects = VK_IMAGE_ASPECT_DEPTH_BIT,
+      .value = {.depthStencil = {.depth = 1.0f}},
+      .non_att_visible = true,
+   };
+   taken = hk_take_deferred_clears_full(&cmd, &rp, &copy, copy_col, &copy_z,
+                                        &copy_s, &lazy, lazy_fills,
+                                        &lazy_fill_count);
+   assert(taken == &copy);
+   assert(lazy_fill_count == 1);
+   assert(cmd.state.deferred_clear_count == 0);
    rp.flags = 0;
 
    /* 4. Forgetting a lazy CDM clear stream preserves transitive V0 -> CDM -> V1
@@ -6021,7 +6054,8 @@ test_carry_non_att_visible_deferred_clears(void)
    pass_c->m5_continued_pass = false;
    img_a.has_va_alias = 0;
 
-   /* 3. Secondary CB flag and ALIAS_BIT images must NOT be carried. */
+   /* 3. Secondary CB passes MAY carry non_att_visible kept VDMs; SUSPENDING
+    * passes and ALIAS_BIT images must NOT be carried. */
    cmd.state.deferred_clear_count = 1;
    cmd.state.deferred_clear[0] = (struct hk_deferred_clear){
       .image = &img_a,
@@ -6032,8 +6066,15 @@ test_carry_non_att_visible_deferred_clears(void)
    };
    VkRenderingInfo rp_sec = rp_c;
    rp_sec.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
-   carried = true;
+   carried = false;
    hk_flush_deferred_clears_for_render_ex(&cmd, &rp_sec, &carried);
+   assert(carried);
+   assert(cmd.state.deferred_clear_count == 1);
+
+   VkRenderingInfo rp_susp = rp_c;
+   rp_susp.flags = VK_RENDERING_SUSPENDING_BIT;
+   carried = true;
+   hk_flush_deferred_clears_for_render_ex(&cmd, &rp_susp, &carried);
    assert(!carried);
    assert(cmd.state.deferred_clear_count == 0);
 
