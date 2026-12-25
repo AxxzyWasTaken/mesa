@@ -963,3 +963,215 @@ TEST(OptJmpNone, Agx3InterpWeighting)
       }
    }
 }
+
+/* Branches marked likely_empty_exec (>= 50% of workgroup subgroups guaranteed
+ * inactive) use effective inverse_probability=1 (threshold 19 on AGX2/AGX3C)
+ * while ordinary divergent compute branches stay at COST_JMP * 2 = 38. */
+TEST(OptJmpNone, LikelyEmptyExecThresholdBoundary)
+{
+   for (auto enc : {AGX_ISA_ENCODING_AGX2, AGX_ISA_ENCODING_AGX3C}) {
+      for (bool likely_empty : {false, true}) {
+         for (unsigned alu_ops : {18u, 19u, 25u}) {
+            void *mem = ralloc_context(NULL);
+            agx_shader_key key = {};
+            key.dev.encoding = enc;
+            key.dev.chip =
+               enc == AGX_ISA_ENCODING_AGX2 ? AGX_CHIP_G13G : AGX_CHIP_G17S;
+            agx_builder *b = agx_test_builder(mem);
+            b->shader->key = &key;
+            b->shader->stage = MESA_SHADER_COMPUTE;
+
+            agx_block *entry =
+               list_first_entry(&b->shader->blocks, agx_block, link);
+            agx_block *body = agx_test_block(b->shader);
+            agx_block *end = agx_test_block(b->shader);
+
+            agx_instr *if_ = agx_if_icmp(b, agx_register(0, AGX_SIZE_16),
+                                         agx_zero(), 1, AGX_ICOND_UEQ, true,
+                                         end);
+            if_->likely_empty_exec = likely_empty;
+
+            agx_builder mb = agx_init_builder(b->shader, agx_after_block(body));
+            for (unsigned i = 0; i < alu_ops; ++i) {
+               agx_iadd_to(&mb, agx_register(4, AGX_SIZE_32),
+                           agx_register(4, AGX_SIZE_32), agx_immediate(1), 0);
+            }
+
+            agx_builder eb = agx_init_builder(b->shader, agx_after_block(end));
+            agx_pop_exec(&eb, 1);
+            agx_stop(&eb);
+
+            agx_opt_jmp_none(b->shader);
+            const bool expect_jmp = likely_empty && alu_ops >= 19u;
+            EXPECT_EQ(agx_last_instr(entry)->op == AGX_OPCODE_JMP_EXEC_NONE,
+                      expect_jmp)
+               << "enc=" << enc << " likely_empty=" << likely_empty
+               << " alu_ops=" << alu_ops;
+            ralloc_free(mem);
+         }
+      }
+   }
+}
+
+static unsigned
+count_substring(const std::string &haystack, const char *needle)
+{
+   unsigned count = 0;
+   size_t pos = 0;
+   const size_t len = strlen(needle);
+   while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+      count++;
+      pos += len;
+   }
+   return count;
+}
+
+static std::string
+disassemble_agx2_main(const agx_shader_part &part)
+{
+   char *buf = nullptr;
+   size_t len = 0;
+   FILE *fp = open_memstream(&buf, &len);
+   EXPECT_NE(fp, nullptr);
+   if (!fp)
+      return "";
+   agx2_disassemble(static_cast<uint8_t *>(part.binary) +
+                       part.info.main_offset,
+                    part.info.main_size, fp);
+   fclose(fp);
+   std::string out(buf, len);
+   free(buf);
+   return out;
+}
+
+/* End-to-end verification of:
+ * 1) Cooperative tile-load loop `for (uint i = lid; i < 324; i += 256)` in a
+ *    16x16 workgroup: post-unroll nir_opt_uub eliminates the tautological
+ *    initial `lid < 324` guard and dead 3rd iteration (`lid + 512 < 324`), and
+ *    likely_empty_exec emits jmp_none on the 2nd iteration (`lid + 256 < 324`).
+ * 2) Reduction tail `if (lid == 0)` (7/8 subgroups empty) emits jmp_none, while
+ *    contrasting `if (lid < 200)` (1/8 subgroups empty) and runtime uniform
+ *    `if (gid.x < uniform_w)` with the same shared-load + global-store body
+ *    stay jump-free on AGX2. */
+TEST(OptJmpNone, CooperativeTileLoadUnrollAndReductionTailJump)
+{
+   /* Part 1: cooperative 18x18 tile-load loop on 16x16 workgroup. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "coop_tile_load");
+      b.shader->info.workgroup_size[0] = 16;
+      b.shader->info.workgroup_size[1] = 16;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 324 * 4;
+
+      nir_def *src_base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *dst_base = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+
+      nir_variable *iv =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, iv, lid, 1);
+
+      nir_loop *loop = nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, iv);
+         nir_push_if(&b, nir_uge_imm(&b, i, 324));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+
+         nir_def *off = nir_imul_imm(&b, i, 4);
+         nir_def *val = nir_load_global(
+            &b, 1, 32, nir_iadd(&b, src_base, nir_u2u64(&b, off)),
+            .align_mul = 4);
+         nir_store_shared(&b, val, off, .align_mul = 4);
+         nir_store_var(&b, iv, nir_iadd_imm(&b, i, 256), 1);
+      }
+      nir_pop_loop(&b, loop);
+
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+      nir_def *out =
+         nir_load_shared(&b, 1, 32, nir_imul_imm(&b, lid, 4), .align_mul = 4);
+      nir_store_global(&b, out,
+                       nir_iadd(&b, dst_base,
+                                nir_u2u64(&b, nir_imul_imm(&b, lid, 4))),
+                       .align_mul = 4);
+
+      agx_preprocess_nir(b.shader);
+      agx_shader_key key = {};
+      key.dev.chip = AGX_CHIP_G13G;
+      key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+      key.reserved_preamble = 8;
+      key.no_preamble = true;
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+
+      const std::string asm_text = disassemble_agx2_main(part);
+      /* Dead 3rd iteration eliminated -> exactly 2 device loads (not 3),
+       * initial `lid < 324` eliminated -> only 1 `if`, and 2nd iteration
+       * (`lid + 256 < 324`) emits `jmp_none`. */
+      EXPECT_EQ(count_substring(asm_text, "   load "), 2u) << asm_text;
+      EXPECT_EQ(count_substring(asm_text, "   if "), 1u) << asm_text;
+      EXPECT_EQ(count_substring(asm_text, "jmp_none"), 1u) << asm_text;
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Part 2: reduction tail vs high-occupancy lid threshold vs runtime guard. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "reduction_tail_mode");
+      b.shader->info.workgroup_size[0] = 16;
+      b.shader->info.workgroup_size[1] = 16;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 1024;
+
+      nir_def *dst_base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *limit = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+
+      nir_def *cond = nullptr;
+      if (mode == 0)
+         cond = nir_ieq_imm(&b, lid, 0);          /* 7/8 subgroups empty -> jmp */
+      else if (mode == 1)
+         cond = nir_ult_imm(&b, lid, 200);        /* 1/8 subgroups empty -> no jmp */
+      else
+         cond = nir_ult(&b, gid, limit);          /* runtime uniform -> no jmp */
+
+      nir_push_if(&b, cond);
+      {
+         nir_def *v = nir_load_shared(&b, 1, 32, nir_imul_imm(&b, lid, 4),
+                                      .align_mul = 4);
+         nir_store_global(&b, nir_iadd_imm(&b, v, 1),
+                          nir_iadd(&b, dst_base,
+                                   nir_u2u64(&b, nir_imul_imm(&b, lid, 4))),
+                          .align_mul = 4);
+      }
+      nir_pop_if(&b, NULL);
+
+      agx_preprocess_nir(b.shader);
+      agx_shader_key key = {};
+      key.dev.chip = AGX_CHIP_G13G;
+      key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+      key.reserved_preamble = 8;
+      key.no_preamble = true;
+
+      agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+
+      const std::string asm_text = disassemble_agx2_main(part);
+      EXPECT_EQ(count_substring(asm_text, "jmp_none"), mode == 0 ? 1u : 0u)
+         << "mode=" << mode << "\n"
+         << asm_text;
+
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}

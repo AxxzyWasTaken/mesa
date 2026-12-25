@@ -546,6 +546,10 @@ typedef struct {
     * of the subgroup. */
    bool uniform_cond : 1;
 
+   /* if_*cmp/else_*cmp whose arm is provably empty (EXEC == 0) for at least
+    * half of the workgroup's subgroups (e.g. cooperative tile-load tail). */
+   bool likely_empty_exec : 1;
+
    /* jmp_exec_none_after targeting a loop footer's exit pop (AGX3
     * loop_exit_offset) rather than the block's final instruction. */
    bool loop_exit : 1;

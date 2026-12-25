@@ -12715,6 +12715,157 @@ emit_block(agx_context *ctx, nir_block *block)
 
 static agx_block *emit_cf_list(agx_context *ctx, struct exec_list *list);
 
+static bool
+match_local_idx_plus_const(nir_scalar s, uint64_t *off_out)
+{
+   s = nir_scalar_chase_movs(s);
+   if (nir_scalar_is_intrinsic(s) &&
+       nir_scalar_intrinsic_op(s) == nir_intrinsic_load_local_invocation_index) {
+      *off_out = 0;
+      return true;
+   }
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd) {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(a) && nir_scalar_is_intrinsic(b) &&
+          nir_scalar_intrinsic_op(b) ==
+             nir_intrinsic_load_local_invocation_index) {
+         *off_out = nir_scalar_as_uint(a);
+         return true;
+      }
+      if (nir_scalar_is_const(b) && nir_scalar_is_intrinsic(a) &&
+          nir_scalar_intrinsic_op(a) ==
+             nir_intrinsic_load_local_invocation_index) {
+         *off_out = nir_scalar_as_uint(b);
+         return true;
+      }
+   }
+   return false;
+}
+
+static bool
+eval_local_idx_cmp(nir_op op, bool const_on_lhs, uint64_t v, uint64_t uc,
+                   int64_t sc)
+{
+   switch (op) {
+   case nir_op_ult:
+      return const_on_lhs ? (uc < v) : (v < uc);
+   case nir_op_uge:
+      return const_on_lhs ? (uc >= v) : (v >= uc);
+   case nir_op_ilt:
+      return const_on_lhs ? (sc < (int64_t)v) : ((int64_t)v < sc);
+   case nir_op_ige:
+      return const_on_lhs ? (sc >= (int64_t)v) : ((int64_t)v >= sc);
+   default:
+      UNREACHABLE("unexpected cmp op");
+   }
+}
+
+/* Detect compute branches comparing load_local_invocation_index [+ const]
+ * against a constant where at least half of the workgroup's 32-lane subgroups
+ * are provably all-inactive for the then or else arm (for example cooperative
+ * tile-load tail iterations like `lid + 256 < 324` in a 256-thread workgroup,
+ * where 5 of 8 subgroups have EXEC == 0). */
+static void
+agx_local_idx_arm_empty_subgroups(const nir_shader *nir, nir_def *cond_def,
+                                  bool *then_likely_empty,
+                                  bool *else_likely_empty)
+{
+   *then_likely_empty = false;
+   *else_likely_empty = false;
+
+   if (nir->info.stage != MESA_SHADER_COMPUTE ||
+       nir->info.workgroup_size_variable)
+      return;
+
+   const uint64_t wg = (uint64_t)nir->info.workgroup_size[0] *
+                       nir->info.workgroup_size[1] *
+                       nir->info.workgroup_size[2];
+   if (wg < 64 || wg > 1024)
+      return;
+
+   bool invert = false;
+   nir_scalar c = nir_scalar_resolved(cond_def, 0);
+   while (nir_scalar_is_alu(c) && nir_scalar_alu_op(c) == nir_op_inot) {
+      invert = !invert;
+      c = nir_scalar_chase_alu_src(c, 0);
+   }
+
+   if (!nir_scalar_is_alu(c))
+      return;
+
+   const nir_op op = nir_scalar_alu_op(c);
+   if (op != nir_op_ult && op != nir_op_uge && op != nir_op_ilt &&
+       op != nir_op_ige && op != nir_op_ieq && op != nir_op_ine)
+      return;
+
+   nir_scalar s0 = nir_scalar_chase_alu_src(c, 0);
+   nir_scalar s1 = nir_scalar_chase_alu_src(c, 1);
+   const unsigned bits = s0.def->bit_size;
+   if (bits != 16 && bits != 32)
+      return;
+
+   bool const_on_lhs = false;
+   nir_scalar val_s, cmp_s;
+   if (nir_scalar_is_const(s0)) {
+      const_on_lhs = true;
+      cmp_s = s0;
+      val_s = s1;
+   } else if (nir_scalar_is_const(s1)) {
+      cmp_s = s1;
+      val_s = s0;
+   } else {
+      return;
+   }
+
+   uint64_t off = 0;
+   if (!match_local_idx_plus_const(val_s, &off))
+      return;
+
+   const bool is_signed = op == nir_op_ilt || op == nir_op_ige;
+   const uint64_t max_val =
+      is_signed ? (uint64_t)u_intN_max(bits) : (uint64_t)u_uintN_max(bits);
+   if (off > max_val || wg - 1 > max_val - off)
+      return;
+
+   const uint64_t uc = nir_scalar_as_uint(cmp_s);
+   const int64_t sc = nir_scalar_as_int(cmp_s);
+   const unsigned num_sg = (unsigned)((wg + 31u) / 32u);
+   unsigned then_empty = 0;
+   unsigned else_empty = 0;
+
+   for (unsigned sg = 0; sg < num_sg; sg++) {
+      const uint64_t v_lo = (uint64_t)sg * 32u + off;
+      const uint64_t v_hi = MIN2(wg - 1u, (uint64_t)sg * 32u + 31u) + off;
+      bool all_true, all_false;
+      if (op == nir_op_ieq) {
+         all_false = !(v_lo <= uc && uc <= v_hi);
+         all_true = (v_lo == v_hi && v_lo == uc);
+      } else if (op == nir_op_ine) {
+         all_true = !(v_lo <= uc && uc <= v_hi);
+         all_false = (v_lo == v_hi && v_lo == uc);
+      } else {
+         const bool t_lo = eval_local_idx_cmp(op, const_on_lhs, v_lo, uc, sc);
+         const bool t_hi = eval_local_idx_cmp(op, const_on_lhs, v_hi, uc, sc);
+         all_true = t_lo && t_hi;
+         all_false = !t_lo && !t_hi;
+      }
+
+      if (invert) {
+         const bool tmp = all_true;
+         all_true = all_false;
+         all_false = tmp;
+      }
+      if (all_false)
+         then_empty++;
+      if (all_true)
+         else_empty++;
+   }
+
+   *then_likely_empty = then_empty * 2 >= num_sg;
+   *else_likely_empty = else_empty * 2 >= num_sg;
+}
+
 static void
 emit_if(agx_context *ctx, nir_if *nif)
 {
@@ -12727,6 +12878,13 @@ emit_if(agx_context *ctx, nir_if *nif)
    const bool divergent = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 ||
                           nir_src_is_divergent(&nif->condition);
    if_->uniform_cond = !nir_src_is_divergent(&nif->condition);
+   bool then_likely_empty = false, else_likely_empty = false;
+   if (!if_->uniform_cond) {
+      agx_local_idx_arm_empty_subgroups(ctx->nir, nif->condition.ssa,
+                                        &then_likely_empty,
+                                        &else_likely_empty);
+   }
+   if_->likely_empty_exec = then_likely_empty;
    ctx->loop_nesting++;
    ctx->total_nesting++;
    ctx->divergent_nesting += divergent;
@@ -12752,6 +12910,7 @@ emit_if(agx_context *ctx, nir_if *nif)
    agx_instr *else_ = agx_else_fcmp(&_b, agx_zero(), agx_zero(), 1,
                                     AGX_FCOND_EQ, false, end_else);
    else_->uniform_cond = if_->uniform_cond;
+   else_->likely_empty_exec = else_likely_empty;
 
    ctx->after_block = agx_create_block(ctx);
 
@@ -13919,12 +14078,13 @@ agx_optimize_loop_nir_ex(nir_shader *nir, bool fold_d3d,
       OPT_ALGEBRAIC = 8,
       OPT_CONSTANT_FOLDING = 9,
       OPT_UNDEF = 10,
-      OPT_LOOP_UNROLL = 11,
-      OPT_SELECT_TO_PHI = 12,
-      NUM_PASSES = 13,
+      OPT_UUB = 11,
+      OPT_LOOP_UNROLL = 12,
+      OPT_SELECT_TO_PHI = 13,
+      NUM_PASSES = 14,
    };
 
-   uint32_t active = (1u << NUM_PASSES) - 1u;
+   uint32_t active = ((1u << NUM_PASSES) - 1u) & ~(1u << OPT_UUB);
    if (!fold_d3d)
       active &= ~(1u << OPT_FOLD_D3D);
    if (!has_loops || fast_compile)
@@ -14005,7 +14165,12 @@ agx_optimize_loop_nir_ex(nir_shader *nir, bool fold_d3d,
          if (agx_nir_has_loop(nir)) {
             agx_nir_limit_heavy_branch_unroll(nir);
             NIR_PASS(progress, nir, nir_opt_loop_unroll);
+            if (progress)
+               wake |= (1u << OPT_UUB);
          }
+         break;
+      case OPT_UUB:
+         NIR_PASS(progress, nir, nir_opt_uub, &(nir_opt_uub_options){0});
          break;
       }
 

@@ -584,3 +584,78 @@ TEST_F(num_lsb_zero_test, cache_matches_hash_table)
    }
    nir_num_lsb_cache_fini(&cache);
 }
+
+TEST_F(unsigned_upper_bound_test, opt_uub_cmp_signed_range_bounds)
+{
+   b->shader->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->info.workgroup_size[0] = 16;
+   b->shader->info.workgroup_size[1] = 16;
+   b->shader->info.workgroup_size[2] = 1;
+
+   nir_def *lid = nir_load_local_invocation_index(b);          /* [0, 255] */
+   nir_def *shifted = nir_iadd_imm(b, lid, 512);               /* [512, 767] */
+   nir_def *neg = nir_iadd_imm(b, lid, -300);                  /* [-300, -45] */
+
+   struct {
+      nir_def *cmp;
+      bool expect_const;
+      bool expect_val;
+      const char *name;
+   } cases[] = {
+      /* Unsigned: uub and lower-bound folding, both operand orders */
+      {nir_ult_imm(b, lid, 324), true, true, "lid <u 324"},
+      {nir_uge_imm(b, lid, 324), true, false, "lid >=u 324"},
+      {nir_ult_imm(b, shifted, 324), true, false, "lid+512 <u 324"},
+      {nir_uge_imm(b, shifted, 324), true, true, "lid+512 >=u 324"},
+      {nir_ult_imm(b, shifted, 512), true, false, "lid+512 <u 512"},
+      {nir_uge_imm(b, shifted, 512), true, true, "lid+512 >=u 512"},
+      {nir_ult(b, nir_imm_int(b, 511), shifted), true, true, "511 <u lid+512"},
+      {nir_uge(b, nir_imm_int(b, 511), shifted), true, false, "511 >=u lid+512"},
+      {nir_ult(b, nir_imm_int(b, 767), shifted), true, false, "767 <u lid+512"},
+      {nir_uge(b, nir_imm_int(b, 767), shifted), true, true, "767 >=u lid+512"},
+      /* Unsigned negative boundary cases: MUST NOT fold */
+      {nir_ult_imm(b, shifted, 513), false, false, "lid+512 <u 513"},
+      {nir_ult(b, nir_imm_int(b, 512), shifted), false, false, "512 <u lid+512"},
+      {nir_uge(b, nir_imm_int(b, 512), shifted), false, false, "512 >=u lid+512"},
+      {nir_ult_imm(b, lid, 255), false, false, "lid <u 255"},
+
+      /* Signed: negative and positive ranges, both operand orders */
+      {nir_ilt_imm(b, neg, -44), true, true, "lid-300 <s -44"},
+      {nir_ige_imm(b, neg, -44), true, false, "lid-300 >=s -44"},
+      {nir_ilt_imm(b, neg, -300), true, false, "lid-300 <s -300"},
+      {nir_ige_imm(b, neg, -300), true, true, "lid-300 >=s -300"},
+      {nir_ilt(b, nir_imm_int(b, -45), neg), true, false, "-45 <s lid-300"},
+      {nir_ige(b, nir_imm_int(b, -45), neg), true, true, "-45 >=s lid-300"},
+      {nir_ilt(b, nir_imm_int(b, -301), neg), true, true, "-301 <s lid-300"},
+      /* Signed negative boundary cases: MUST NOT fold */
+      {nir_ilt_imm(b, neg, -45), false, false, "lid-300 <s -45"},
+      {nir_ilt(b, nir_imm_int(b, -300), neg), false, false, "-300 <s lid-300"},
+
+      /* Equality/inequality out-of-range folding + boundary non-folding */
+      {nir_ieq_imm(b, shifted, 324), true, false, "lid+512 == 324"},
+      {nir_ine_imm(b, shifted, 324), true, true, "lid+512 != 324"},
+      {nir_ieq_imm(b, neg, 0), true, false, "lid-300 == 0"},
+      {nir_ieq_imm(b, shifted, 512), false, false, "lid+512 == 512"},
+   };
+
+   nir_intrinsic_instr *stores[ARRAY_SIZE(cases)];
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      stores[i] = nir_store_global(b, nir_b2i32(b, cases[i].cmp),
+                                   nir_imm_int64(b, i * 4u));
+   }
+
+   const nir_opt_uub_options uub_opts = {};
+   EXPECT_TRUE(nir_opt_uub(b->shader, &uub_opts));
+   nir_validate_shader(b->shader, "opt_uub_cmp_signed_range_bounds");
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
+      nir_alu_instr *b2i = nir_def_as_alu(stores[i]->src[0].ssa);
+      nir_src val = b2i->src[0].src;
+      if (cases[i].expect_const) {
+         ASSERT_TRUE(nir_src_is_const(val)) << cases[i].name;
+         EXPECT_EQ(nir_src_as_bool(val), cases[i].expect_val) << cases[i].name;
+      } else {
+         EXPECT_FALSE(nir_src_is_const(val)) << cases[i].name;
+      }
+   }
+}
