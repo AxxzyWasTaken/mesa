@@ -9,6 +9,7 @@
 
 #include "aurora/layout/layout.h"
 #include "aurora/lib/agx_bg_eot_key.h"
+#include "aurora/lib/agx_depth_bias.h"
 #include "vulkan/vulkan_core.h"
 
 #include "hk_private.h"
@@ -436,10 +437,10 @@ hk_depth_bias_factor(VkFormat format, bool exact,
    if (representation == VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT) {
       return 1.0f;
    } else if (hk_depth_stencil_plane_format(format, 0) == VK_FORMAT_D16_UNORM) {
-      return exact ? (1 << 16) : (1 << 15);
+      return agx_depth_bias_int_factor(16, exact);
    } else if (representation ==
               VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORCE_UNORM_EXT) {
-      return exact ? (1ull << 24) : (1ull << 23);
+      return agx_depth_bias_int_factor(24, exact);
    } else {
       return 1.0f;
    }

@@ -13,6 +13,7 @@
 #include "aurora/layout/layout.h"
 #include "aurora/genxml/agx3_cmdstream.h"
 #include "aurora/lib/agx3b_compression.h"
+#include "aurora/lib/agx_depth_bias.h"
 #include "aurora/lib/agx_zls_pixels.h"
 #include "aurora/lib/decode.h"
 #include "drm-uapi/asahi_drm.h"
@@ -2950,11 +2951,13 @@ agx_cmdbuf(struct agx_device *dev, struct drm_asahi_cmd_render *c,
             const float scale = 0xffff;
             c->isp_bgobjdepth =
                (uint16_t)(SATURATE(clear_depth) * scale + 0.5f);
-
-            c->flags |= DRM_ASAHI_RENDER_DBIAS_IS_INT;
          } else {
             c->isp_bgobjdepth = fui(clear_depth);
          }
+
+         /* The bias of the draws counts on it, see agx_batch_depth_bias(). */
+         if (agx_depth_bias_is_int(zres->layout.format))
+            c->flags |= DRM_ASAHI_RENDER_DBIAS_IS_INT;
       }
 
       if (sres) {

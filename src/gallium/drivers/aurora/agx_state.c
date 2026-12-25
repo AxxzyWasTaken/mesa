@@ -26,6 +26,7 @@
 #include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx3b_compression.h"
 #include "aurora/lib/agx3b_draw_state_upload.h"
+#include "aurora/lib/agx_depth_bias.h"
 #include "aurora/lib/agx_helpers.h"
 #include "aurora/lib/agx3c_va.h"
 #include "aurora/lib/agx_ppp.h"
@@ -1836,6 +1837,19 @@ agx_upload_viewport_scissor(struct agx_pool *pool, struct agx_batch *batch,
    (void)emitted;
 }
 
+/* The constant part of the bias depends on the depth buffer, so on the batch and
+ * not only on the rasterizer state. Switching batches dirties all state. */
+static float
+agx_batch_depth_bias(const struct agx_batch *batch,
+                     const struct pipe_rasterizer_state *rast)
+{
+   struct pipe_resource *zs = batch->key.zsbuf.texture;
+
+   return agx_depth_bias_from_units(
+      rast->offset_units,
+      zs ? agx_resource(zs)->layout.format : PIPE_FORMAT_NONE);
+}
+
 static void
 agx_upload_depth_bias(struct agx_batch *batch,
                       const struct pipe_rasterizer_state *rast)
@@ -1844,7 +1858,7 @@ agx_upload_depth_bias(struct agx_batch *batch,
       util_dynarray_grow_bytes(&batch->depth_bias, 1, AGX_DEPTH_BIAS_LENGTH);
 
    agx_pack(ptr, DEPTH_BIAS, cfg) {
-      cfg.depth_bias = rast->offset_units * 2.0f;
+      cfg.depth_bias = agx_batch_depth_bias(batch, rast);
       cfg.slope_scale = rast->offset_scale;
       cfg.clamp = rast->offset_clamp;
    }
@@ -16806,7 +16820,7 @@ agx_g17p_draw_state(struct agx_batch *batch,
    state->depth_bias_enable =
       rast->depth_bias && state->object_type == AGX_OBJECT_TYPE_TRIANGLE;
    if (state->depth_bias_enable) {
-      state->depth_bias_raw = fui(rast->base.offset_units * 2.0f);
+      state->depth_bias_raw = fui(agx_batch_depth_bias(batch, &rast->base));
       state->slope_scale_raw = fui(rast->base.offset_scale);
       state->depth_bias_clamp_raw = fui(rast->base.offset_clamp);
    }
@@ -17000,17 +17014,9 @@ agx_g17g_viewport_scissor_records(struct agx_batch *batch,
    const bool bias_active = rast->depth_bias &&
       (!agx3d || rast->base.offset_units != 0.0f ||
        rast->base.offset_scale != 0.0f);
-   float bias = bias_active ? rast->base.offset_units * 2.0f : 0.0f;
-   if (agx3d && bias_active && batch->key.zsbuf.texture &&
-       agx_resource(batch->key.zsbuf.texture)->layout.format == PIPE_FORMAT_Z16_UNORM) {
-      /* Native G18 depth bias pairs integer ISP bias with normalized Z16 depth
-       * units. */
-      const float resolution = 1.0f / 65535.0f;
-      bias = fmaf(rast->base.offset_units, resolution,
-                  copysignf(resolution, rast->base.offset_units));
-   }
    const struct agx_ppp_hal300_depth_bias_record_fields bias_fields = {
-      .depth_bias_raw = fui(bias),
+      .depth_bias_raw =
+         fui(bias_active ? agx_batch_depth_bias(batch, &rast->base) : 0.0f),
       .slope_scale_raw = fui(bias_active ? rast->base.offset_scale : 0.0f),
       .clamp_raw = fui(bias_active ? rast->base.offset_clamp : 0.0f),
    };
