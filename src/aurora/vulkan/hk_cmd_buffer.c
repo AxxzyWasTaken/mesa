@@ -1757,6 +1757,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->meta_push_saves);
    free(cmd->retained_set);
    free(cmd->copy_regions);
+   free(cmd->state.fs2cs.multidraw);
    free(cmd->tiled_upload_regions);
    free(cmd->tiled_upload_attach);
    hk_as_build_pending_fini(&cmd->as_build_pending);
@@ -1969,7 +1970,11 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->state.pending_dual_store.cs = NULL;
    cmd->state.pending_dual_store.copy_pass_active = false;
    cmd->state.fs2cs.pending = false;
+   cmd->state.fs2cs.draw_count = 0;
+   cmd->state.fs2cs.multidraw_eligible = false;
+   cmd->state.fs2cs.last_draw_captured = false;
    cmd->state.fs2cs.holds_secondary_state = false;
+   cmd->state.fs2cs.in_secondary_exec = false;
    cmd->state.fs2cs.end_held = false;
    if (cmd->used_cs) {
       static_assert(offsetof(struct hk_compute_state, descriptors) == 0,
@@ -2243,6 +2248,8 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
     */
    const bool may_defer =
       !primary_conditional.active && hk_pass_has_only_secondaries(cmd);
+   const bool prev_in_secondary = cmd->state.fs2cs.in_secondary_exec;
+   cmd->state.fs2cs.in_secondary_exec = true;
    for (uint32_t i = 0; i < commandBufferCount; ++i) {
       VK_FROM_HANDLE(hk_cmd_buffer, secondary, pCommandBuffers[i]);
 
@@ -2263,11 +2270,13 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       hk_copy_pending_drain(cmd);
       cmd->state.conditional = primary_conditional;
    }
+   cmd->state.fs2cs.in_secondary_exec = prev_in_secondary;
    hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SECONDARY);
 
-   if (cmd->state.fs2cs.pending)
+   if (cmd->state.fs2cs.pending) {
       cmd->state.fs2cs.holds_secondary_state = true;
-   else
+      cmd->state.fs2cs.multidraw_eligible = false;
+   } else
       hk_cmd_invalidate_graphics_state(cmd);
    hk_cmd_invalidate_compute_state(cmd);
 }
@@ -5861,7 +5870,7 @@ hk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
-      hk_fs2cs_flush_pending(cmd);
+      hk_fs2cs_before_state_change(cmd);
 
    if (likely(pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)) {
       hk_cmd_mark_gfx_used(cmd);
@@ -5891,10 +5900,11 @@ hk_CmdBindDescriptorSets2KHR(
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
    const VkShaderStageFlags stage_flags = pBindDescriptorSetsInfo->stageFlags;
-   if (stage_flags & (VK_SHADER_STAGE_ALL_GRAPHICS |
-                      VK_SHADER_STAGE_TASK_BIT_EXT |
+   if (stage_flags & (VK_SHADER_STAGE_TASK_BIT_EXT |
                       VK_SHADER_STAGE_MESH_BIT_EXT))
       hk_fs2cs_flush_pending(cmd);
+   else if (stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS)
+      hk_fs2cs_before_state_change(cmd);
    const VkPipelineLayout layout = pBindDescriptorSetsInfo->layout;
    const uint32_t first_set = pBindDescriptorSetsInfo->firstSet;
    const uint32_t set_count = pBindDescriptorSetsInfo->descriptorSetCount;
@@ -6048,10 +6058,11 @@ hk_CmdPushConstants(VkCommandBuffer commandBuffer, VkPipelineLayout layout,
                     uint32_t size, const void *pValues)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   if (stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
-                     VK_SHADER_STAGE_TASK_BIT_EXT |
+   if (stageFlags & (VK_SHADER_STAGE_TASK_BIT_EXT |
                      VK_SHADER_STAGE_MESH_BIT_EXT))
       hk_fs2cs_flush_pending(cmd);
+   else if (stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
+      hk_fs2cs_before_state_change(cmd);
 
    if (stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
                      VK_SHADER_STAGE_TASK_BIT_EXT |
@@ -6079,9 +6090,11 @@ hk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
                         const VkPushConstantsInfoKHR *pPushConstantsInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   if (pPushConstantsInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
-       VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT))
+   if (pPushConstantsInfo->stageFlags & (VK_SHADER_STAGE_TASK_BIT_EXT |
+                                         VK_SHADER_STAGE_MESH_BIT_EXT))
       hk_fs2cs_flush_pending(cmd);
+   else if (pPushConstantsInfo->stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
+      hk_fs2cs_before_state_change(cmd);
 
    if (pPushConstantsInfo->stageFlags & (VK_SHADER_STAGE_ALL_GRAPHICS |
        VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)) {

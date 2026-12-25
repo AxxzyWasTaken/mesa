@@ -461,7 +461,7 @@ main(void)
    /* Draw 1: rasterizerDiscardEnable = VK_FALSE. */
    PROC(CmdSetRasterizerDiscardEnable)(cb_h, VK_FALSE);
    uint8_t *vdm0 = cs->current;
-   PROC(CmdDraw)(cb_h, 9, 1, 0, 0);
+   PROC(CmdDraw)(cb_h, 27, 1, 0, 0);
    if (!vdm0)
       vdm0 = cs->start;
    CHECK(cmd->current_cs.gfx == cs && vdm0 && (uint8_t *)cs->current > vdm0);
@@ -472,7 +472,7 @@ main(void)
    /* Draw 2: toggle rasterizerDiscardEnable = VK_TRUE with unchanged varyings. */
    PROC(CmdSetRasterizerDiscardEnable)(cb_h, VK_TRUE);
    uint8_t *vdm1 = cs->current;
-   PROC(CmdDraw)(cb_h, 9, 1, 0, 0);
+   PROC(CmdDraw)(cb_h, 27, 1, 0, 0);
    CHECK(cmd->current_cs.gfx == cs && (uint8_t *)cs->current > vdm1);
    walk_agx2_vdm(cmd, vdm1, cs->current, &seen);
    CHECK(seen.has_cull && seen.cull_discard);
@@ -481,7 +481,7 @@ main(void)
    /* Draw 3: toggle rasterizerDiscardEnable = VK_FALSE with unchanged varyings. */
    PROC(CmdSetRasterizerDiscardEnable)(cb_h, VK_FALSE);
    uint8_t *vdm2 = cs->current;
-   PROC(CmdDraw)(cb_h, 9, 1, 0, 0);
+   PROC(CmdDraw)(cb_h, 27, 1, 0, 0);
    CHECK(cmd->current_cs.gfx == cs && (uint8_t *)cs->current > vdm2);
    walk_agx2_vdm(cmd, vdm2, cs->current, &seen);
    CHECK(seen.has_cull && !seen.cull_discard);

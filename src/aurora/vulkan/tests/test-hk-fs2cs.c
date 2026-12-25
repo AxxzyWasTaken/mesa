@@ -4268,6 +4268,296 @@ check_app_shader_internal_and_slow_loop_unroll(void)
 }
 
 static void
+check_multi_tri_nir_and_canonical_key(void)
+{
+   nir_builder vb = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "mt_vs");
+   nir_def *vid = nir_load_vertex_id(&vb);
+   nir_def *iid = nir_load_instance_id(&vb);
+   nir_def *fx = nir_fadd(&vb, nir_i2f32(&vb, vid), nir_i2f32(&vb, iid));
+   nir_def *pos = nir_vec4(&vb, fx, nir_imm_float(&vb, 0.0f),
+                           nir_imm_float(&vb, 0.0f), nir_imm_float(&vb, 1.0f));
+   nir_store_output(&vb, pos, nir_imm_int(&vb, 0),
+                    .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_store_output(&vb, pos, nir_imm_int(&vb, 0),
+                    .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(vb.shader, vb.impl);
+
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "mt_fs");
+   nir_def *bary = nir_load_barycentric_pixel(&fb, 32,
+                                              .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *in0 = nir_load_interpolated_input(
+      &fb, 4, 32, bary, nir_imm_int(&fb, 0),
+      .io_semantics = {.location = VARYING_SLOT_VAR0, .num_slots = 1},
+      .dest_type = nir_type_float32);
+   nir_store_output(&fb, in0, nir_imm_int(&fb, 0),
+                    .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(fb.shader, fb.impl);
+
+   const struct agx_robustness vbo_rs = {0};
+
+   /* 1. AGX3B compressed block-store multi-tri (G15: no_compute_cprog = 1). */
+   struct hk_fs2cs_key key_blk = {
+      .num_verts = HK_FS2CS_NUM_VERTS_MULTI_TRI,
+      .topology = HK_FS2CS_TOPO_TRI_LIST,
+      .indexed = 0,
+      .needs_dst_read = 1,
+      .rt_count = 1,
+      .pbe_set = 2,
+      .block_fmt = HK_FS2CS_BLOCK_SRGBA8_4,
+      .no_compute_cprog = 1,
+      .rts[0] = {
+         .base_type = HK_FS2CS_RT_FLOAT,
+         .clamp_mode = HK_FS2CS_CLAMP_UNORM,
+         .write_mask = 0xf,
+         .fs_loc = 0,
+      },
+   };
+   nir_shader *cs_blk =
+      hk_nir_build_fs2cs(vb.shader, fb.shader, &key_blk, vbo_rs, NULL);
+   CHECK(cs_blk != NULL);
+   CHECK(cs_blk->info.cs.image_block_size_per_thread_agx == 4);
+   struct fs2cs_nir_counts c_blk = analyze_cs(cs_blk, 2);
+   CHECK(c_blk.bindless_image_store_block == 1);
+   CHECK(c_blk.bindless_image_load == 1);
+   CHECK(c_blk.store_local_pixel == 4);
+   CHECK(c_blk.wg_barriers == 1);
+   CHECK(c_blk.load_vid == 0);
+   CHECK(c_blk.store_output == 0);
+   CHECK(c_blk.load_interp == 0);
+   ralloc_free(cs_blk);
+
+   /* 2. Indexed TRIANGLE_STRIP block-store multi-tri. */
+   key_blk.topology = HK_FS2CS_TOPO_TRI_STRIP;
+   key_blk.indexed = 1;
+   nir_shader *cs_idx =
+      hk_nir_build_fs2cs(vb.shader, fb.shader, &key_blk, vbo_rs, NULL);
+   CHECK(cs_idx != NULL);
+   struct fs2cs_nir_counts c_idx = analyze_cs(cs_idx, 2);
+   CHECK(c_idx.bindless_image_store_block == 1);
+   CHECK(c_idx.bindless_image_load == 1);
+   ralloc_free(cs_idx);
+
+   /* 3. Scalar PBE TRIANGLE_FAN blended multi-tri. */
+   struct hk_fs2cs_key key_pbe = {
+      .num_verts = HK_FS2CS_NUM_VERTS_MULTI_TRI,
+      .topology = HK_FS2CS_TOPO_TRI_FAN,
+      .indexed = 0,
+      .needs_dst_read = 1,
+      .rt_count = 1,
+      .pbe_set = 1,
+      .block_fmt = HK_FS2CS_BLOCK_NONE,
+      .rts[0] = {
+         .base_type = HK_FS2CS_RT_FLOAT,
+         .clamp_mode = HK_FS2CS_CLAMP_UNORM,
+         .write_mask = 0xf,
+         .fs_loc = 0,
+         .blend_enable = 1,
+         .color_op = VK_BLEND_OP_ADD,
+         .alpha_op = VK_BLEND_OP_ADD,
+         .src_color = VK_BLEND_FACTOR_SRC_ALPHA,
+         .dst_color = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+         .src_alpha = VK_BLEND_FACTOR_ONE,
+         .dst_alpha = VK_BLEND_FACTOR_ZERO,
+      },
+   };
+   nir_shader *cs_pbe =
+      hk_nir_build_fs2cs(vb.shader, fb.shader, &key_pbe, vbo_rs, NULL);
+   CHECK(cs_pbe != NULL);
+   struct fs2cs_nir_counts c_pbe = analyze_cs(cs_pbe, 1);
+   CHECK(c_pbe.bindless_image_store == 1);
+   CHECK(c_pbe.bindless_image_load == 1);
+   CHECK(c_pbe.wg_barriers == 1);
+   ralloc_free(cs_pbe);
+
+   /* 4. Canonical key distinguishes num_verts == 0 (multi_tri) from 3/4/6. */
+   uint8_t k0[HK_FS2CS_PREFUSION_KEY_MAX_BYTES];
+   uint8_t k3[HK_FS2CS_PREFUSION_KEY_MAX_BYTES];
+   struct hk_fs2cs_key key3 = key_pbe;
+   key3.num_verts = 3;
+   const size_t n0 = hk_fs2cs_pack_canonical_key(&key_pbe, k0, sizeof(k0));
+   const size_t n3 = hk_fs2cs_pack_canonical_key(&key3, k3, sizeof(k3));
+   CHECK(n0 > 0 && n0 == n3);
+   CHECK(memcmp(k0, k3, n0) != 0);
+
+   ralloc_free(fb.shader);
+   ralloc_free(vb.shader);
+}
+
+static void
+check_multidraw_and_multitri_deferral(void)
+{
+   nir_builder vb = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "md_vs");
+   nir_store_output(&vb, nir_imm_vec4(&vb, 0.0f, 0.0f, 0.0f, 1.0f),
+                    nir_imm_int(&vb, 0),
+                    .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(vb.shader, vb.impl);
+
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "md_fs");
+   nir_store_output(&fb, nir_imm_vec4(&fb, 0.0f, 1.0f, 0.0f, 1.0f),
+                    nir_imm_int(&fb, 0),
+                    .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(fb.shader, fb.impl);
+
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   struct hk_cs *vdm_cs = calloc(1, sizeof(*vdm_cs));
+   struct hk_api_shader *vs0 =
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+   struct hk_api_shader *fs0 =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
+   struct hk_api_shader *vs1 =
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+   struct hk_api_shader *fs1 =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
+   struct hk_image *img = calloc(1, sizeof(*img));
+   struct hk_image_view *iview = calloc(1, sizeof(*iview));
+   CHECK(pdev && dev && cmd && vdm_cs && vs0 && fs0 && vs1 && fs1 && img &&
+         iview);
+
+   dev->dev.chip = AGX_CHIP_G15S;
+   dev->vk.physical = &pdev->vk;
+   cmd->vk.base.device = &dev->vk;
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cmd->sync.in_pass = true;
+   cmd->sync.pass_vdm = vdm_cs;
+   cmd->current_cs.gfx = vdm_cs;
+   vdm_cs->g17p_pass_begins = true;
+
+   img->vk.image_type = VK_IMAGE_TYPE_2D;
+   img->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+   img->vk.extent = (VkExtent3D){64, 64, 1};
+   img->vk.usage =
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+   img->plane_count = 1;
+   img->planes[0].layout.compressed = true;
+   img->planes[0].layout.tiling = AIL_TILING_GPU;
+   img->planes[0].layout.policy = AIL_LAYOUT_POLICY_LEGACY;
+   iview->vk.image = &img->vk;
+   iview->vk.format = VK_FORMAT_R8G8B8A8_SRGB;
+   iview->plane_count = 1;
+   iview->planes[0].eot_pbe_valid = true;
+
+   vs0->vk.stage = MESA_SHADER_VERTEX;
+   fs0->vk.stage = MESA_SHADER_FRAGMENT;
+   vs0->variants[HK_VS_VARIANT_HW].fs2cs_nir = vb.shader;
+   fs0->variants[0].fs2cs_nir = fb.shader;
+   fs0->variants[0].b.info.nr_gprs = 17;
+   fs0->variants[0].info.fs.epilog_key.loc_written = 0x1;
+
+   vs1->vk.stage = MESA_SHADER_VERTEX;
+   fs1->vk.stage = MESA_SHADER_FRAGMENT;
+   vs1->variants[HK_VS_VARIANT_HW].fs2cs_nir = vb.shader;
+   fs1->variants[0].fs2cs_nir = fb.shader;
+   fs1->variants[0].b.info.nr_gprs = 24;
+   fs1->variants[0].info.fs.epilog_key.loc_written = 0x1;
+
+   cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = vs0;
+   cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs0;
+
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   render->layer_count = 1;
+   render->tilebuffer.nr_samples = 1;
+   render->color_att_count = 1;
+   render->area = (VkRect2D){{0, 0}, {64, 64}};
+   render->color_att[0].iview = iview;
+   render->color_att[0].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+   render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+   render->color_att[0].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   dyn->rs.polygon_mode = VK_POLYGON_MODE_FILL;
+   dyn->rs.conservative_mode =
+      VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+   dyn->vp.viewport_count = 1;
+   dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 64.0f, 64.0f, 0.0f, 1.0f};
+   dyn->vp.scissor_count = 1;
+   dyn->vp.scissors[0] = (VkRect2D){{0, 0}, {64, 64}};
+   dyn->ms.rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+   dyn->ms.sample_mask = 1;
+   dyn->cb.color_write_enables = 0x1;
+   dyn->cal.color_map[0] = 0;
+   dyn->cb.attachments[0].write_mask = 0xf;
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+   /* > HK_FS2CS_MAX_TRIS (9 tris = 27 verts) is refused. */
+   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 27, 1, 0, 0, 0));
+   CHECK(!cmd->state.fs2cs.pending);
+
+   /* Draw 0: 6-triangle compressed sRGB LOAD_OP_LOAD draw is admitted. */
+   CHECK(hk_fs2cs_try_defer_draw(cmd, false, 18, 1, 0, 0, 0));
+   CHECK(cmd->state.fs2cs.pending);
+   CHECK(cmd->state.fs2cs.draw_count == 1);
+   CHECK(cmd->state.fs2cs.multidraw_eligible);
+   CHECK(!cmd->state.fs2cs.last_draw_captured);
+
+   /* State change before Draw 1 captures Draw 0 without flushing. */
+   hk_fs2cs_before_state_change(cmd);
+   CHECK(cmd->state.fs2cs.pending);
+   CHECK(cmd->state.fs2cs.draw_count == 1);
+   CHECK(cmd->state.fs2cs.last_draw_captured);
+   CHECK(cmd->state.fs2cs.multidraw != NULL);
+
+   /* Swap to Draw 1's shaders + 4-vert strip and defer Draw 1. */
+   cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = vs1;
+   cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs1;
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+   CHECK(hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0));
+   CHECK(cmd->state.fs2cs.pending);
+   CHECK(cmd->state.fs2cs.draw_count == 2);
+   CHECK(!cmd->state.fs2cs.last_draw_captured);
+
+   /* Defer Draws 2 and 3 (instanced) up to HK_FS2CS_MAX_DRAWS (4). */
+   dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+   CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 2, 0, 0, 0));
+   CHECK(cmd->state.fs2cs.draw_count == 3);
+   CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 2, 0, 0, 0));
+   CHECK(cmd->state.fs2cs.draw_count == 4);
+
+   /* 5th draw is refused while leaving the 4 deferred draws intact. */
+   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(cmd->state.fs2cs.draw_count == 4);
+
+   /* Target > HK_FS2CS_MULTIDRAW_MAX_PIXELS (512x512) admits Draw 0 with
+    * multidraw_eligible == false and refuses Draw 1. */
+   img->planes[0].layout.compressed = false;
+   img->vk.extent = (VkExtent3D){512, 512, 1};
+   render->area = (VkRect2D){{0, 0}, {512, 512}};
+   dyn->vp.scissors[0] = render->area;
+   dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 512.0f, 512.0f, 0.0f, 1.0f};
+   cmd->state.fs2cs.pending = false;
+   cmd->state.fs2cs.draw_count = 0;
+   cmd->state.fs2cs.last_draw_captured = false;
+   CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(!cmd->state.fs2cs.multidraw_eligible);
+   CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+   CHECK(cmd->state.fs2cs.draw_count == 1);
+
+   free(cmd->state.fs2cs.multidraw);
+   free(iview);
+   free(img);
+   free(fs1);
+   free(vs1);
+   free(fs0);
+   free(vs0);
+   free(vdm_cs);
+   free(cmd);
+   free(dev);
+   free(pdev);
+   ralloc_free(fb.shader);
+   ralloc_free(vb.shader);
+}
+
+static void
 check_ds_untouched_predicates(void)
 {
    /* Attachment-level checks: only LOAD/DONT_CARE/NONE + STORE/DONT_CARE/NONE
@@ -4589,6 +4879,8 @@ main(void)
    check_fs2cs_buffer_active_cdm_ro_paired();
    check_agx3b_block_store_rmw_draw_shape();
    check_app_shader_internal_and_slow_loop_unroll();
+   check_multi_tri_nir_and_canonical_key();
+   check_multidraw_and_multitri_deferral();
    check_ds_untouched_predicates();
    check_ds_footprint_pruning_and_reuse();
    check_stats_of_refusals(stats_path);

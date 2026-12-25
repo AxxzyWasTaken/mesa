@@ -184,8 +184,9 @@ static void
 draw(VkCommandBuffer cb, enum draws what)
 {
    bind(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, draws[what]);
-   /* The driver may run a render of one plain triangle as a dispatch. */
-   PROC(CmdDraw)(cb, 3, 2, 0, 0);
+   /* The driver may run a small pass of up to HK_FS2CS_MAX_TRIS triangles as a
+    * dispatch. Nine instances keep it a render. */
+   PROC(CmdDraw)(cb, 3, 9, 0, 0);
 }
 
 static void

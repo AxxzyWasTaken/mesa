@@ -381,8 +381,8 @@ draw(VkCommandBuffer cb, VkPipeline pipeline, enum reads reads,
       PROC(CmdBindDescriptorSets)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                   binds[reads].layout, 0, 1, &set, 0, NULL);
    }
-   /* A pass of one or two triangles may run as a dispatch instead. */
-   PROC(CmdDraw)(cb, 9, 1, 0, 0);
+   /* A pass of up to HK_FS2CS_MAX_TRIS triangles may run as a dispatch instead. */
+   PROC(CmdDraw)(cb, 27, 1, 0, 0);
 }
 
 static void

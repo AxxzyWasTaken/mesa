@@ -196,8 +196,8 @@ compile_count_wait_inline_blend(const struct compile_count *c, double seconds) {
 
 /* vkCmdDraw() of this many vertices with a vertex shader whose first three
  * cover the target and whose others fall outside of it. As the only draw of
- * its pass, a single triangle or quad may become a compute dispatch
- * (hk_fs2cs_try_defer_draw()), which links no fragment program at all. */
-#define COMPILE_COUNT_DRAW_VERTICES 9
+ * its pass, a small draw up to HK_FS2CS_MAX_TRIS triangles may become a compute
+ * dispatch (hk_fs2cs_try_defer_draw()), which links no fragment program at all. */
+#define COMPILE_COUNT_DRAW_VERTICES 27
 
 #endif

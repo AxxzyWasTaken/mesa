@@ -10120,6 +10120,13 @@ hk_fs2cs_release_end(struct hk_cmd_buffer *cmd)
       hk_fs2cs_release_end_slow(cmd, NULL, false);
 }
 
+static inline void
+hk_fs2cs_before_state_change(struct hk_cmd_buffer *cmd)
+{
+   if (unlikely(cmd->state.fs2cs.pending && !cmd->state.fs2cs.end_held))
+      hk_fs2cs_before_state_change_slow(cmd);
+}
+
 /* Whether an open CDM control stream may coalesce a following FS2CS render
  * pass (either an existing FS2CS batch or a plain compute stream). Excludes
  * transfers, queries, end/vertex timestamps, AS builds, ray queries, immediate

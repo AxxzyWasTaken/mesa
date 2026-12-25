@@ -11700,6 +11700,9 @@ hk_begin_rendering(VkCommandBuffer commandBuffer,
    struct hk_rendering_state *render = &cmd->state.gfx.render;
    assert(!cmd->state.fs2cs.end_held);
    cmd->state.fs2cs.pending = false;
+   cmd->state.fs2cs.draw_count = 0;
+   cmd->state.fs2cs.multidraw_eligible = false;
+   cmd->state.fs2cs.last_draw_captured = false;
    cmd->state.fs2cs.holds_secondary_state = false;
 
    if (unlikely(cmd->suspended_pass.valid) &&
@@ -16698,7 +16701,10 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
          return;
    }
 
-   hk_fs2cs_flush_pending(cmd);
+   if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_FRAGMENT || !shader)
+      hk_fs2cs_before_state_change(cmd);
+   else
+      hk_fs2cs_flush_pending(cmd);
 
    const uint32_t stage_bit = BITFIELD_BIT(stage);
    const struct hk_api_shader *src_shader = upgraded_tier1 ? tier0_orig : shader;
@@ -31864,7 +31870,7 @@ hk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
                           VkIndexType indexType)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_fs2cs_flush_pending(cmd);
+   hk_fs2cs_before_state_change(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, _buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
    hk_buffer_note_qcopy_gpu_bound(hk_cmd_buffer_device(cmd), buffer);
@@ -31931,7 +31937,7 @@ hk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
                          const VkDeviceSize *pStrides)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_fs2cs_flush_pending(cmd);
+   hk_fs2cs_before_state_change(cmd);
 
    if (pStrides) {
       vk_cmd_set_vertex_binding_strides(&cmd->vk, firstBinding, bindingCount,
@@ -37210,7 +37216,8 @@ hk_try_defer_fs2cs(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
                    int32_t vertex_offset, uint32_t first_instance)
 {
    return unlikely(!HK_TEST_INDIRECTS &&
-                   instance_count == 1 && count >= 3 && count <= 6 &&
+                   instance_count >= 1 && instance_count <= HK_FS2CS_MAX_TRIS &&
+                   count >= 3 && count <= HK_FS2CS_MAX_TRIS * 3u + 2u &&
                    cmd->current_cs.gfx &&
                    cmd->current_cs.gfx->stats.cmds == 0 &&
                    !hk_dual_store_should_defer_fs2cs(cmd) &&
@@ -37227,6 +37234,9 @@ hk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
    if (unlikely(cmd->state.fs2cs.pending)) {
+      if (hk_try_defer_fs2cs(cmd, false, vertexCount, instanceCount,
+                             firstVertex, 0, firstInstance))
+         return;
       hk_fs2cs_flush_pending_slow(cmd);
    } else if (hk_try_defer_fs2cs(cmd, false, vertexCount, instanceCount,
                                  firstVertex, 0, firstInstance)) {
@@ -37270,7 +37280,7 @@ hk_CmdDrawMultiEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
       return;
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
-   if (drawCount == 1 && !cmd->state.fs2cs.pending &&
+   if (drawCount == 1 &&
        hk_try_defer_fs2cs(cmd, false, pVertexInfo->vertexCount, instanceCount,
                           pVertexInfo->firstVertex, 0, firstInstance))
       return;
@@ -37331,21 +37341,31 @@ hk_draw_indexed(VkCommandBuffer commandBuffer, uint16_t draw_id,
 }
 
 void
-hk_fs2cs_replay_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
-                     uint32_t first, int32_t vertex_offset,
-                     uint32_t first_instance)
+hk_fs2cs_replay_draw_instanced(struct hk_cmd_buffer *cmd, bool indexed,
+                               uint32_t count, uint32_t instance_count,
+                               uint32_t first, int32_t vertex_offset,
+                               uint32_t first_instance)
 {
    if (indexed) {
-      hk_draw_indexed(hk_cmd_buffer_to_handle(cmd), 0, count, 1, first,
-                      vertex_offset, first_instance);
+      hk_draw_indexed(hk_cmd_buffer_to_handle(cmd), 0, count, instance_count,
+                      first, vertex_offset, first_instance);
    } else {
       struct agx_draw draw = {
-         .b = agx_3d(count, 1, 1),
+         .b = agx_3d(count, instance_count, 1),
          .start = first,
          .start_instance = first_instance,
       };
       hk_draw(cmd, 0, draw);
    }
+}
+
+void
+hk_fs2cs_replay_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
+                     uint32_t first, int32_t vertex_offset,
+                     uint32_t first_instance)
+{
+   hk_fs2cs_replay_draw_instanced(cmd, indexed, count, 1, first, vertex_offset,
+                                  first_instance);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -37356,6 +37376,9 @@ hk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
    if (unlikely(cmd->state.fs2cs.pending)) {
+      if (hk_try_defer_fs2cs(cmd, true, indexCount, instanceCount,
+                             firstIndex, vertexOffset, firstInstance))
+         return;
       hk_fs2cs_flush_pending_slow(cmd);
    } else if (hk_try_defer_fs2cs(cmd, true, indexCount, instanceCount,
                                  firstIndex, vertexOffset, firstInstance)) {
@@ -37387,7 +37410,7 @@ hk_CmdDrawMultiIndexedEXT(VkCommandBuffer commandBuffer, uint32_t drawCount,
       return;
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
 
-   if (drawCount == 1 && !cmd->state.fs2cs.pending) {
+   if (drawCount == 1) {
       const int32_t vertex_offset =
          pVertexOffset != NULL ? *pVertexOffset : pIndexInfo->vertexOffset;
       if (hk_try_defer_fs2cs(cmd, true, pIndexInfo->indexCount, instanceCount,
@@ -41082,7 +41105,7 @@ hk_CmdBindIndexBuffer3KHR(VkCommandBuffer commandBuffer,
                           const VkBindIndexBuffer3InfoKHR *pInfo)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_fs2cs_flush_pending(cmd);
+   hk_fs2cs_before_state_change(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    vk_cmd_set_index_buffer_type(&cmd->vk, pInfo->indexType);
@@ -41102,7 +41125,7 @@ hk_CmdBindVertexBuffers3KHR(VkCommandBuffer commandBuffer,
                             const VkBindVertexBuffer3InfoKHR *pBindingInfos)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
-   hk_fs2cs_flush_pending(cmd);
+   hk_fs2cs_before_state_change(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    for (uint32_t i = 0; i < bindingCount; i++) {

@@ -614,8 +614,9 @@ then_inline_render(VkCommandBuffer cb)
 {
    secondary_pass(cb, X, draw_secondary(DYNAMIC));
    begin_pass(cb, Y, 0);
-   bind_and_draw(cb, DYNAMIC);
-   bind_and_draw(cb, DYNAMIC);
+   bind(cb, DYNAMIC);
+   PROC(CmdDraw)(cb, 27, 1, 0, 0);
+   PROC(CmdDraw)(cb, 27, 1, 0, 0);
    end_pass(cb);
 }
 
@@ -731,8 +732,9 @@ second_subpass(VkCommandBuffer cb)
 {
    VkCommandBuffer sec = draw_secondary(SUBPASS_1);
    begin_render_pass(cb, 1, VK_SUBPASS_CONTENTS_INLINE);
-   bind_and_draw(cb, SUBPASS_0);
-   bind_and_draw(cb, SUBPASS_0);
+   bind(cb, SUBPASS_0);
+   PROC(CmdDraw)(cb, 27, 1, 0, 0);
+   PROC(CmdDraw)(cb, 27, 1, 0, 0);
    next_subpass(cb, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
    execute(cb, sec);
    end_render_pass(cb);
@@ -908,7 +910,7 @@ two_instances(VkCommandBuffer cb)
 {
    VkCommandBuffer sec = begin_secondary(DYNAMIC);
    bind(sec, DYNAMIC);
-   PROC(CmdDraw)(sec, 3, 2, 0, 0);
+   PROC(CmdDraw)(sec, 3, 9, 0, 0);
    end(sec);
    secondary_pass(cb, X, sec);
 }
