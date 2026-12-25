@@ -435,6 +435,26 @@ hk_agx3_compressed_buf2img_chip_supported(enum agx_chip chip)
  * AGX3 Gen10 compressed buffer-to-image compute upload. */
 bool hk_agx3_compressed_buf2img_view_format_supported(VkFormat view_format);
 
+/* Dispatch grid for the AGX3 Gen10 compressed-destination image-to-image
+ * compute copy. Each 16x16 workgroup aligns to 16x16 (and 16x8 for 16B)
+ * compression blocks with each 32-lane warp writing one contiguous 8x4
+ * Morton subtile inside a single block. */
+struct hk_agx3_gen10_copy_grid {
+   uint32_t tile_x0;
+   uint32_t tile_y0;
+   uint32_t groups_x;
+   uint32_t groups_y;
+};
+
+/* Whether a canonical integer storage-PBE view format is supported by the
+ * AGX3 Gen10 compressed-destination compute image copy. */
+bool hk_agx3_gen10_copy_view_format_supported(VkFormat view_format);
+
+bool hk_agx3_gen10_copy_grid_init(uint32_t x0, uint32_t y0, uint32_t width,
+                                  uint32_t height, uint32_t max_groups_x,
+                                  uint32_t max_groups_y,
+                                  struct hk_agx3_gen10_copy_grid *grid);
+
 /* Return the canonical bitwise storage-PBE view format for a HAL200/AGX3B
  * compute imageblock upload (R8G8B8A8_UINT for 4-byte 8-bit formats,
  * R32_UINT for 4-byte 32-bit formats), or VK_FORMAT_UNDEFINED when the format
