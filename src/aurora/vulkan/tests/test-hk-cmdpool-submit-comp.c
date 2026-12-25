@@ -1283,16 +1283,21 @@ test_compression_admission(void)
                   VK_IMAGE_USAGE_SAMPLED_BIT,
       };
       assert(image_compresses(AGX_CHIP_G17S, &info));
-      /* Native HAL200 (G15/G16/G17P) compresses non-aliased COLOR_ATTACHMENT |
-       * STORAGE via lazy decompression, while ALIAS_BIT and storage-only images
-       * stay plain. */
-      assert(!image_compresses(AGX_CHIP_G17P, &info));
+      /* Native HAL200 (G15/G16/G17P) compresses COLOR_ATTACHMENT | STORAGE
+       * (including ALIAS_BIT placed resources) via lazy decompression, while
+       * storage-only and disjoint images stay plain. */
+      assert(image_compresses(AGX_CHIP_G17P, &info));
       VkImageCreateInfo non_alias = info;
       non_alias.flags &= ~VK_IMAGE_CREATE_ALIAS_BIT;
       assert(image_compresses(AGX_CHIP_G17P, &non_alias));
-      VkImageCreateInfo storage_only = non_alias;
+      VkImageCreateInfo storage_only = info;
       storage_only.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
       assert(!image_compresses(AGX_CHIP_G17P, &storage_only));
+      storage_only.flags &= ~VK_IMAGE_CREATE_ALIAS_BIT;
+      assert(!image_compresses(AGX_CHIP_G17P, &storage_only));
+      VkImageCreateInfo alias_disjoint = info;
+      alias_disjoint.flags |= VK_IMAGE_CREATE_DISJOINT_BIT;
+      assert(!image_compresses(AGX_CHIP_G17P, &alias_disjoint));
    }
 
    /* M5 mutable R8 (RT+storage) and RGBA32F (storage) without format list. */

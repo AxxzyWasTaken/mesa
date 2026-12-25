@@ -240,7 +240,61 @@ test_admission_rules(void)
       hk_DestroyImage(device, img_h, NULL);
    }
 
-   /* Flags / usage / shape exclusions (including VK_IMAGE_CREATE_ALIAS_BIT). */
+   /* ALIAS_BIT (including with MUTABLE_FORMAT_BIT + compatible view list and
+    * CUBE_COMPATIBLE_BIT) is admitted on native Gen9/AGX3B. */
+   {
+      VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+      ci.flags = VK_IMAGE_CREATE_ALIAS_BIT;
+      assert(hk_g17p_storage_rt_compression_eligible(AGX_CHIP_G15G, 0, &ci));
+      assert(hk_g17p_storage_rt_compression_eligible(AGX_CHIP_G16G, 0, &ci));
+      assert(hk_g17p_storage_rt_compression_eligible(AGX_CHIP_G17P, 0, &ci));
+      VkImage img_h = VK_NULL_HANDLE;
+      assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+      assert(hk_image_from_handle(img_h)->g17p_storage_decomp);
+      assert(hk_image_from_handle(img_h)->planes[0].layout.compressed);
+      hk_DestroyImage(device, img_h, NULL);
+
+      ci.flags = VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+      ci.mipLevels = 4;
+      ci.arrayLayers = 6;
+      assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+      assert(hk_image_from_handle(img_h)->g17p_storage_decomp);
+      assert(hk_image_from_handle(img_h)->planes[0].layout.compressed);
+      hk_DestroyImage(device, img_h, NULL);
+
+      const VkFormat compat_views[] = {
+         VK_FORMAT_R8G8B8A8_UNORM,
+         VK_FORMAT_R8G8B8A8_UINT,
+         VK_FORMAT_R8G8B8A8_SINT,
+         VK_FORMAT_R8G8B8A8_SRGB,
+      };
+      VkImageFormatListCreateInfo fl = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+         .viewFormatCount = ARRAY_SIZE(compat_views),
+         .pViewFormats = compat_views,
+      };
+      VkImageCreateInfo mut_ci = base_storage_rt_info(VK_FORMAT_R8G8B8A8_UNORM);
+      mut_ci.flags =
+         VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+      mut_ci.pNext = &fl;
+      assert(hk_CreateImage(device, &mut_ci, NULL, &img_h) == VK_SUCCESS);
+      assert(hk_image_from_handle(img_h)->g17p_storage_decomp);
+      assert(hk_image_from_handle(img_h)->planes[0].layout.compressed);
+      hk_DestroyImage(device, img_h, NULL);
+
+      /* Storage-only with ALIAS_BIT remains rejected. */
+      VkImageCreateInfo st_only = base_storage_rt_info(VK_FORMAT_R8G8B8A8_UNORM);
+      st_only.flags = VK_IMAGE_CREATE_ALIAS_BIT;
+      st_only.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      assert(!hk_g17p_storage_rt_compression_eligible(AGX_CHIP_G17P, 0, &st_only));
+      assert(hk_CreateImage(device, &st_only, NULL, &img_h) == VK_SUCCESS);
+      assert(!hk_image_from_handle(img_h)->g17p_storage_decomp);
+      assert(!hk_image_from_handle(img_h)->planes[0].layout.compressed);
+      hk_DestroyImage(device, img_h, NULL);
+   }
+
+   /* Flags / usage / shape exclusions. */
    for (unsigned k = 0; k < 10; ++k) {
       VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R8G8B8A8_UNORM);
       VkExternalMemoryImageCreateInfo ext = {
@@ -257,7 +311,9 @@ test_admission_rules(void)
       case 6: ci.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT; break;
       case 7: ci.extent.width = 8; ci.extent.height = 8; break;
       case 8: ci.tiling = VK_IMAGE_TILING_LINEAR; break;
-      case 9: ci.flags |= VK_IMAGE_CREATE_ALIAS_BIT; break;
+      case 9:
+         ci.flags |= VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_DISJOINT_BIT;
+         break;
       }
       assert(!hk_g17p_storage_rt_compression_eligible(AGX_CHIP_G17P, 0, &ci));
       if (k != 0) { /* skip sparse VMA alloc on mock device */
@@ -6370,6 +6426,252 @@ test_deferred_clear_retain_g17p_storage_and_barrier_init(void)
    mock_device_finish(&m);
 }
 
+static void
+test_alias_bit_va_alias_safety(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17P);
+   VkDevice device = hk_device_to_handle(m.dev);
+   struct hk_g17p_storage_dev_state *dev_st = &m.dev->g17p_storage_decomp;
+
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   ci.flags = VK_IMAGE_CREATE_ALIAS_BIT;
+
+   VkImage imgA_h = VK_NULL_HANDLE, imgB_h = VK_NULL_HANDLE;
+   VkImage imgC_h = VK_NULL_HANDLE, imgD_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &imgA_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &ci, NULL, &imgB_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &ci, NULL, &imgC_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &ci, NULL, &imgD_h) == VK_SUCCESS);
+   struct hk_image *imgA = hk_image_from_handle(imgA_h);
+   struct hk_image *imgB = hk_image_from_handle(imgB_h);
+   struct hk_image *imgC = hk_image_from_handle(imgC_h);
+   struct hk_image *imgD = hk_image_from_handle(imgD_h);
+   assert(imgA->g17p_storage_decomp && imgA->planes[0].layout.compressed);
+   assert(imgB->g17p_storage_decomp && imgB->planes[0].layout.compressed);
+
+   /* Give overlapping VA ranges to (imgA, imgB) and (imgC, imgD). */
+   struct hk_device_memory mem_ab = {0};
+   imgA->planes[0].addr = UINT64_C(0x5000000000);
+   imgA->planes[0].mem = &mem_ab;
+   imgB->planes[0].addr = UINT64_C(0x5000000000);
+   imgB->planes[0].mem = &mem_ab;
+
+   struct hk_device_memory mem_cd = {0};
+   imgC->planes[0].addr = UINT64_C(0x6000000000);
+   imgC->planes[0].mem = &mem_cd;
+   imgD->planes[0].addr = UINT64_C(0x6000000000);
+   imgD->planes[0].mem = &mem_cd;
+
+   /* 1. Non-aliased ALIAS_BIT bind stays zero-overhead dormant. */
+   const uint32_t views_before = p_atomic_read(&dev_st->stats.storage_views);
+   hk_g17p_storage_note_image_bind(m.dev, &mem_ab, imgA, 0,
+                                   imgA->planes[0].layout.size_B);
+   assert(__atomic_load_n(&imgA->g17p_storage_has_va_alias, __ATOMIC_ACQUIRE) ==
+          0);
+   assert(__atomic_load_n(&imgA->g17p_storage_view_created, __ATOMIC_ACQUIRE) ==
+          0);
+
+   /* Render imgA compressed while dormant -> lands in dev_st->dormant. */
+   struct hk_cmd_buffer cb1 = {0};
+   cb1.vk.base.device = &m.dev->vk;
+   hk_g17p_storage_cmd_init(&cb1.g17p_storage);
+   hk_g17p_storage_cmd_mark_dirty_ex(&cb1, imgA, 0, 1, 0, 1, true);
+   assert(util_dynarray_num_elements(&cb1.g17p_storage.dormant_dirty,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   assert(util_dynarray_num_elements(&cb1.g17p_storage.dirty,
+                                     struct hk_g17p_storage_dirty_entry) == 0);
+   struct util_dynarray prep = UTIL_DYNARRAY_INIT;
+   hk_g17p_storage_dev_apply_cmd_state(dev_st, &cb1.g17p_storage, &prep);
+   assert(p_atomic_read(&dev_st->dormant_count) == 1);
+   assert(p_atomic_read(&dev_st->dirty_count) == 0);
+   assert(prep.size == 0);
+
+   /* 2. Late overlapping alias bind of imgB on mem_ab promotes BOTH imgA and
+    * imgB out of dormant without inflating stats.storage_views, and moves
+    * imgA from dev_st->dormant to dev_st->dirty. */
+   hk_g17p_storage_note_image_bind(m.dev, &mem_ab, imgB, 0,
+                                   imgB->planes[0].layout.size_B);
+   assert(__atomic_load_n(&imgA->g17p_storage_has_va_alias, __ATOMIC_ACQUIRE) ==
+          1);
+   assert(__atomic_load_n(&imgB->g17p_storage_has_va_alias, __ATOMIC_ACQUIRE) ==
+          1);
+   assert(__atomic_load_n(&imgA->g17p_storage_view_created, __ATOMIC_ACQUIRE) ==
+          2);
+   assert(__atomic_load_n(&imgB->g17p_storage_view_created, __ATOMIC_ACQUIRE) ==
+          2);
+   assert(p_atomic_read(&dev_st->stats.storage_views) == views_before);
+   assert(p_atomic_read(&dev_st->dormant_count) == 0);
+   assert(p_atomic_read(&dev_st->dirty_count) == 1);
+
+   /* Cross-CB storage shader after no-init VkMemoryBarrier2 (no UNDEFINED, no
+    * image barrier) MUST decompress imgA in prep even though imgA was rendered
+    * with layout_hidden=true and never had its own STORAGE_BIT VkImageView. */
+   struct hk_cmd_buffer cb_storage = {0};
+   cb_storage.vk.base.device = &m.dev->vk;
+   hk_g17p_storage_cmd_init(&cb_storage.g17p_storage);
+   cb_storage.g17p_storage.uses_storage_shader = true;
+   hk_g17p_storage_dev_apply_cmd_state(dev_st, &cb_storage.g17p_storage, &prep);
+   assert(util_dynarray_num_elements(&prep,
+                                     struct hk_g17p_storage_dirty_entry) == 1);
+   {
+      struct hk_g17p_storage_dirty_entry *pe = prep.data;
+      assert(pe->image == imgA);
+      assert(!pe->reset_only);
+   }
+   util_dynarray_clear(&prep);
+
+   /* 3. Same-CB: render imgA compressed (layout_hidden=true) -> needs_flush is
+    * immediately true because has_va_alias overrides layout_hidden. Also test
+    * that rendering imgA evicts VA-alias imgB from cmd->clean / clean_after and
+    * rejects should_write_uncompressed() even when demoted + cmd_clean. */
+   hk_g17p_storage_cmd_reset(&cb1.g17p_storage);
+   p_atomic_set(&imgB->g17p_storage_demoted, 1);
+   hk_g17p_storage_cmd_mark_clean(&cb1, imgB, 0, 1, 0, 1);
+   assert(hk_g17p_storage_cmd_is_clean(&cb1.g17p_storage, imgB, 0, 1, 0, 1));
+   assert(!hk_g17p_storage_should_write_uncompressed(&cb1, imgB, 0, 1, 0, 1));
+   hk_g17p_storage_cmd_mark_dirty_ex(&cb1, imgA, 0, 1, 0, 1, true);
+   assert(hk_g17p_storage_cmd_needs_flush(&cb1.g17p_storage));
+   assert(!hk_g17p_storage_cmd_is_clean(&cb1.g17p_storage, imgB, 0, 1, 0, 1));
+   VkImageMemoryBarrier2 b_uav_b = make_img_barrier(
+      imgB_h, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+      VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+   bool acq = false;
+   assert(hk_g17p_storage_classify_barrier(&cb1.g17p_storage, imgB, &b_uav_b, 0,
+                                           &acq) ==
+          HK_G17P_STORAGE_BAR_DECOMPRESS);
+
+   /* 4. Mid-CB and pre-submit dormant promotion when alias imgD binds AFTER
+    * imgC was rendered compressed while dormant. */
+   hk_g17p_storage_note_image_bind(m.dev, &mem_cd, imgC, 0,
+                                   imgC->planes[0].layout.size_B);
+   struct hk_cmd_buffer cb_mid = {0};
+   cb_mid.vk.base.device = &m.dev->vk;
+   hk_g17p_storage_cmd_init(&cb_mid.g17p_storage);
+   hk_g17p_storage_cmd_mark_dirty_ex(&cb_mid, imgC, 0, 1, 0, 1, true);
+   assert(!hk_g17p_storage_cmd_has_pending_dirty(&cb_mid));
+
+   /* Record a second CB with a pre-submit dormant_intra_cb entry on imgC. */
+   struct hk_cmd_buffer cb_intra = {0};
+   cb_intra.vk.base.device = &m.dev->vk;
+   hk_g17p_storage_cmd_init(&cb_intra.g17p_storage);
+   struct hk_cs fake_cs = {0};
+   list_inithead(&cb_intra.control_streams);
+   list_addtail(&fake_cs.node, &cb_intra.control_streams);
+   hk_g17p_storage_cmd_mark_dirty_ex(&cb_intra, imgC, 0, 1, 0, 1, true);
+   /* Trigger dormant_intra_cb recording before imgD binds. */
+   hk_g17p_storage_flush_dirty_compute(&cb_intra);
+   assert(util_dynarray_num_elements(
+             &cb_intra.g17p_storage.dormant_intra_cb,
+             struct hk_g17p_storage_intra_cb_entry) == 1);
+
+   /* Now bind VA-alias imgD on mem_cd! */
+   hk_g17p_storage_note_image_bind(m.dev, &mem_cd, imgD, 0,
+                                   imgD->planes[0].layout.size_B);
+   assert(hk_g17p_storage_cmd_has_pending_dirty(&cb_mid));
+
+   struct util_dynarray intra_out = UTIL_DYNARRAY_INIT;
+   hk_g17p_storage_dev_apply_cmd_state_full(m.dev, dev_st, NULL, 0, NULL,
+                                            &cb_intra.g17p_storage, &prep,
+                                            &intra_out);
+   assert(util_dynarray_num_elements(
+             &intra_out, struct hk_g17p_storage_intra_cb_entry) == 1);
+   {
+      struct hk_g17p_storage_intra_cb_entry *ic = intra_out.data;
+      assert(ic->entry.image == imgC);
+      assert(ic->after_cs == &fake_cs);
+      assert(!ic->entry.reset_only);
+   }
+   util_dynarray_clear(&prep);
+   util_dynarray_fini(&intra_out);
+
+   /* 5. Pre-recorded uncomp_writes on imgE (recorded while demoted & unaliased)
+    * followed by VA-alias imgF binding and rendering compressed -> submitting
+    * cb_uncomp MUST pop full decompress of imgF into prep! */
+   VkImage imgE_h = VK_NULL_HANDLE, imgF_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &imgE_h) == VK_SUCCESS);
+   assert(hk_CreateImage(device, &ci, NULL, &imgF_h) == VK_SUCCESS);
+   struct hk_image *imgE = hk_image_from_handle(imgE_h);
+   struct hk_image *imgF = hk_image_from_handle(imgF_h);
+   struct hk_device_memory mem_ef = {0};
+   imgE->planes[0].addr = UINT64_C(0x7000000000);
+   imgE->planes[0].mem = &mem_ef;
+   imgF->planes[0].addr = UINT64_C(0x7000000000);
+   imgF->planes[0].mem = &mem_ef;
+   hk_g17p_storage_note_image_bind(m.dev, &mem_ef, imgE, 0,
+                                   imgE->planes[0].layout.size_B);
+   hk_g17p_storage_note_storage_view(m.dev, imgE);
+   p_atomic_set(&imgE->g17p_storage_demoted, 1);
+   __atomic_store_n(&imgE->g17p_storage_uncomp_mips, 1u, __ATOMIC_RELEASE);
+
+   struct hk_cmd_buffer cb_uncomp = {0};
+   cb_uncomp.vk.base.device = &m.dev->vk;
+   hk_g17p_storage_cmd_init(&cb_uncomp.g17p_storage);
+   assert(hk_g17p_storage_should_write_uncompressed(&cb_uncomp, imgE, 0, 1, 0,
+                                                    1));
+
+   /* Bind imgF to same VA and render imgF compressed in a prior CB. */
+   hk_g17p_storage_note_image_bind(m.dev, &mem_ef, imgF, 0,
+                                   imgF->planes[0].layout.size_B);
+   struct hk_cmd_buffer cb_alias_render = {0};
+   cb_alias_render.vk.base.device = &m.dev->vk;
+   hk_g17p_storage_cmd_init(&cb_alias_render.g17p_storage);
+   hk_g17p_storage_cmd_mark_dirty_ex(&cb_alias_render, imgF, 0, 1, 0, 1, true);
+   hk_g17p_storage_dev_apply_cmd_state(dev_st, &cb_alias_render.g17p_storage,
+                                       &prep);
+   assert(prep.size == 0);
+
+   hk_g17p_storage_dev_apply_cmd_state(dev_st, &cb_uncomp.g17p_storage, &prep);
+   bool found_imgF_full = false;
+   util_dynarray_foreach(&prep, struct hk_g17p_storage_dirty_entry, pe) {
+      if (pe->image == imgF && !pe->reset_only)
+         found_imgF_full = true;
+   }
+   assert(found_imgF_full);
+   util_dynarray_clear(&prep);
+
+   /* 6. Imported / exported memory promotes ALIAS_BIT image out of dormant. */
+   VkImage imgG_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &imgG_h) == VK_SUCCESS);
+   struct hk_image *imgG = hk_image_from_handle(imgG_h);
+   struct hk_device_memory mem_g = {.alias_import = true};
+   imgG->planes[0].addr = UINT64_C(0x8000000000);
+   imgG->planes[0].mem = &mem_g;
+   hk_g17p_storage_note_image_bind(m.dev, &mem_g, imgG, 0,
+                                   imgG->planes[0].layout.size_B);
+   assert(__atomic_load_n(&imgG->g17p_storage_has_va_alias, __ATOMIC_ACQUIRE) ==
+          1);
+   assert(__atomic_load_n(&imgG->g17p_storage_view_created, __ATOMIC_ACQUIRE) ==
+          2);
+
+   hk_g17p_storage_dev_forget_memory(m.dev, &mem_ab);
+   hk_g17p_storage_dev_forget_memory(m.dev, &mem_cd);
+   hk_g17p_storage_dev_forget_memory(m.dev, &mem_ef);
+   hk_g17p_storage_dev_forget_memory(m.dev, &mem_g);
+   imgA->planes[0].mem = NULL;
+   imgB->planes[0].mem = NULL;
+   imgC->planes[0].mem = NULL;
+   imgD->planes[0].mem = NULL;
+   imgE->planes[0].mem = NULL;
+   imgF->planes[0].mem = NULL;
+   imgG->planes[0].mem = NULL;
+   hk_DestroyImage(device, imgA_h, NULL);
+   hk_DestroyImage(device, imgB_h, NULL);
+   hk_DestroyImage(device, imgC_h, NULL);
+   hk_DestroyImage(device, imgD_h, NULL);
+   hk_DestroyImage(device, imgE_h, NULL);
+   hk_DestroyImage(device, imgF_h, NULL);
+   hk_DestroyImage(device, imgG_h, NULL);
+   hk_g17p_storage_cmd_fini(&cb1.g17p_storage);
+   hk_g17p_storage_cmd_fini(&cb_storage.g17p_storage);
+   hk_g17p_storage_cmd_fini(&cb_mid.g17p_storage);
+   hk_g17p_storage_cmd_fini(&cb_intra.g17p_storage);
+   hk_g17p_storage_cmd_fini(&cb_uncomp.g17p_storage);
+   hk_g17p_storage_cmd_fini(&cb_alias_render.g17p_storage);
+   util_dynarray_fini(&prep);
+   mock_device_finish(&m);
+}
+
 int
 main(void)
 {
@@ -6412,5 +6714,6 @@ main(void)
    test_clear_preserve_layout_hidden();
    test_render_pack_pure_buffer_pregfx_and_contrasting();
    test_deferred_clear_retain_g17p_storage_and_barrier_init();
+   test_alias_bit_va_alias_safety();
    return 0;
 }

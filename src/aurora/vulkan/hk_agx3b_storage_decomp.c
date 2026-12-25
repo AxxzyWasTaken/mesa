@@ -824,33 +824,23 @@ static bool make_dirty_entry(struct hk_image *image, uint32_t base_mip,
                              uint32_t layer_count,
                              struct hk_g17p_storage_dirty_entry *out);
 
-void
-hk_g17p_storage_note_storage_view(struct hk_device *dev, struct hk_image *image)
+static void
+note_storage_view_locked(struct hk_g17p_storage_dev_state *st,
+                         struct hk_image *image, bool count_stat)
 {
-   if (!dev || !image || !image->g17p_storage_decomp)
+   if (!image || !image->g17p_storage_decomp)
       return;
-
-   struct hk_g17p_storage_dev_state *st = &dev->g17p_storage_decomp;
-   if (!st->initialized || !st->enabled)
-      return;
-
-   if (likely(__atomic_load_n(&image->g17p_storage_view_created,
-                              __ATOMIC_ACQUIRE) == 2u))
-      return;
-
-   simple_mtx_lock(&st->lock);
    if (__atomic_load_n(&image->g17p_storage_view_created,
-                       __ATOMIC_RELAXED) == 2u) {
-      simple_mtx_unlock(&st->lock);
+                       __ATOMIC_RELAXED) == 2u)
       return;
-   }
 
    /* Dekker store (B1): publish storage_view_created != 0 BEFORE checking
     * ever_compressed / dormant entries (B2), paired with SEQ_CST store-load
     * in submit_prepare so neither ordering can miss dirtying this image. */
    __atomic_store_n(&image->g17p_storage_view_created, 1u, __ATOMIC_SEQ_CST);
    __atomic_add_fetch(&st->storage_view_gen, 1u, __ATOMIC_SEQ_CST);
-   p_atomic_inc(&st->stats.storage_views);
+   if (count_stat)
+      p_atomic_inc(&st->stats.storage_views);
 
    const bool ever_comp =
       __atomic_load_n(&image->g17p_storage_ever_compressed,
@@ -882,7 +872,9 @@ hk_g17p_storage_note_storage_view(struct hk_device *dev, struct hk_image *image)
       st->dormant.size = out * sizeof(struct hk_g17p_storage_dirty_entry);
    }
 
-   if (ever_comp && !promoted && !demoted) {
+   if (ever_comp && !promoted &&
+       (!demoted || __atomic_load_n(&image->g17p_storage_has_va_alias,
+                                    __ATOMIC_ACQUIRE))) {
       struct hk_g17p_storage_dirty_entry full;
       if (make_dirty_entry(image, 0, image->vk.mip_levels, 0,
                            image->vk.array_layers, &full)) {
@@ -898,6 +890,24 @@ hk_g17p_storage_note_storage_view(struct hk_device *dev, struct hk_image *image)
    dev_sync_dormant_count(st);
 
    __atomic_store_n(&image->g17p_storage_view_created, 2u, __ATOMIC_RELEASE);
+}
+
+void
+hk_g17p_storage_note_storage_view(struct hk_device *dev, struct hk_image *image)
+{
+   if (!dev || !image || !image->g17p_storage_decomp)
+      return;
+
+   struct hk_g17p_storage_dev_state *st = &dev->g17p_storage_decomp;
+   if (!st->initialized || !st->enabled)
+      return;
+
+   if (likely(__atomic_load_n(&image->g17p_storage_view_created,
+                              __ATOMIC_ACQUIRE) == 2u))
+      return;
+
+   simple_mtx_lock(&st->lock);
+   note_storage_view_locked(st, image, true);
    simple_mtx_unlock(&st->lock);
 }
 
@@ -919,20 +929,36 @@ hk_g17p_storage_note_image_bind(struct hk_device *dev,
    const size_t count =
       util_dynarray_num_elements(&st->mem_binds,
                                  struct hk_g17p_storage_mem_bind);
+   bool aliased = false;
    for (size_t i = 0; i < count; ++i) {
       if (items[i].mem != mem || items[i].image == image)
          continue;
       if (items[i].lo < hi && lo < items[i].hi) {
+         aliased = true;
          __atomic_store_n(&image->g17p_storage_has_va_alias, 1u,
+                          __ATOMIC_RELEASE);
+         __atomic_store_n(&image->g17p_storage_uncomp_mips, 0u,
                           __ATOMIC_RELEASE);
          if (items[i].image) {
             __atomic_store_n(&items[i].image->g17p_storage_has_va_alias, 1u,
                              __ATOMIC_RELEASE);
             __atomic_store_n(&items[i].image->g17p_storage_uncomp_mips, 0u,
                              __ATOMIC_RELEASE);
+            note_storage_view_locked(st, items[i].image, false);
          }
       }
    }
+   if (!aliased &&
+       (mem->alias_import || mem->alias_fd ||
+        mem->vk.export_handle_types != 0)) {
+      aliased = true;
+      __atomic_store_n(&image->g17p_storage_has_va_alias, 1u,
+                       __ATOMIC_RELEASE);
+      __atomic_store_n(&image->g17p_storage_uncomp_mips, 0u,
+                       __ATOMIC_RELEASE);
+   }
+   if (aliased)
+      note_storage_view_locked(st, image, false);
    util_dynarray_append_typed(&st->mem_binds, struct hk_g17p_storage_mem_bind,
                               ((struct hk_g17p_storage_mem_bind){
                                  .mem = mem,
@@ -1113,6 +1139,8 @@ hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
                                           uint32_t layer_count)
 {
    if (!image || !image->g17p_storage_decomp)
+      return false;
+   if (__atomic_load_n(&image->g17p_storage_has_va_alias, __ATOMIC_ACQUIRE))
       return false;
    /* A submit can promote the image while this CB is recorded. Passes that
     * continue or merge with one that already wrote it uncompressed need the
@@ -1517,11 +1545,19 @@ cmd_mark_dirty(struct hk_cmd_buffer *cmd, struct hk_image *image,
       dev ? __atomic_load_n(&dev->g17p_storage_decomp.storage_view_gen,
                             __ATOMIC_ACQUIRE)
           : 0;
+   const bool has_va_alias =
+      __atomic_load_n(&image->g17p_storage_has_va_alias, __ATOMIC_ACQUIRE) != 0;
    const bool has_view =
+      has_va_alias ||
       __atomic_load_n(&image->g17p_storage_view_created, __ATOMIC_ACQUIRE) != 0;
 
    dynarray_remove_range(&st->clean, &entry, true);
    dynarray_remove_range(&st->clean_after, &entry, true);
+   if (has_va_alias && entry.va_lo < entry.va_hi) {
+      dynarray_evict_alias_va(&st->clean, entry.va_lo, entry.va_hi, image);
+      dynarray_evict_alias_va(&st->clean_after, entry.va_lo, entry.va_hi,
+                              image);
+   }
    if (has_view) {
       /* Exact subtraction preserves sibling mips/layers (e.g. an earlier
        * dormant UNDEFINED reset on mips 0..1 when mip 0 is rendered). Promote
@@ -3134,11 +3170,14 @@ prep_covers_entry(const struct util_dynarray *prep,
 }
 
 static bool
-entry_overlaps_any(const struct hk_g17p_storage_dirty_entry *e,
-                   const struct util_dynarray *ranges)
+entry_overlaps_or_va_alias_any(const struct hk_g17p_storage_dirty_entry *e,
+                               const struct util_dynarray *ranges)
 {
    util_dynarray_foreach(ranges, struct hk_g17p_storage_dirty_entry, r) {
       if (entry_overlaps(e, r))
+         return true;
+      if (e->image != r->image && e->va_lo < e->va_hi && r->va_lo < r->va_hi &&
+          e->va_lo < r->va_hi && r->va_lo < e->va_hi)
          return true;
    }
    return false;
@@ -3255,7 +3294,7 @@ hk_g17p_storage_dev_apply_cmd_state_full(
                             queue_observed_covers_producer(queue, &e));
          const bool need_for_uncomp =
             has_uncomp_writes &&
-            entry_overlaps_any(&e, &cmd_st->uncomp_writes);
+            entry_overlaps_or_va_alias_any(&e, &cmd_st->uncomp_writes);
          const bool want_flush =
             (same_queue || can_prep_foreign) &&
             ((cmd_st->uses_storage_shader && !entry_is_hidden(&e)) ||
@@ -3304,7 +3343,7 @@ hk_g17p_storage_dev_apply_cmd_state_full(
             cmd_st->writes_buffer_mem && entry_has_buf_alias(&e);
          const bool need_for_uncomp =
             has_uncomp_writes &&
-            entry_overlaps_any(&e, &cmd_st->uncomp_writes);
+            entry_overlaps_or_va_alias_any(&e, &cmd_st->uncomp_writes);
          if ((same_queue || can_prep_foreign) &&
              (need_for_buf || need_for_uncomp) &&
              !entry_blocked_by_foreign(dev, items, out, i, count, &dev_st->dirty,
