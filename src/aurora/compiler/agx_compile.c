@@ -18129,6 +18129,16 @@ pre_preamble:
          NIR_PASS(_, nir, nir_opt_dce);
       }
    }
+   if (!fast_compile && !nir->info.internal &&
+       (agx2_late || agx3b || m5)) {
+      bool rle_opt = false;
+      NIR_PASS(rle_opt, nir, agx_nir_opt_run_length_threshold);
+      if (rle_opt) {
+         late_progress = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
    NIR_PASS(late_progress, nir, agx_nir_lower_fminmax, agx2_late || agx3b || m5);
 
    /* AGX fp32 arithmetic and 32-bit int->fp32 conversions round to nearest
