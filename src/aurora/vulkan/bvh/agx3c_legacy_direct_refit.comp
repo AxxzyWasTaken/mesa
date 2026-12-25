@@ -623,12 +623,15 @@ main()
       for (uint depth = 0u; depth < node_bound &&
                             subgroupAny(climb != ~0u); ++depth) {
          /* Lane 0 of each climbing 8-lane cluster won the final AcquireRelease
-          * atomicAdd on that inner node's counter. Order the subgroup and make
-          * all sibling bounds writes visible to lanes 0..7 without spinning on
-          * eight coherent atomicLoads of the arrival counter. */
-         controlBarrier(gl_ScopeSubgroup, gl_ScopeQueueFamily,
-                        gl_StorageSemanticsBuffer,
-                        gl_SemanticsAcquireRelease | gl_SemanticsMakeVisible);
+          * atomicAdd on that inner node's counter. Make all sibling bounds
+          * writes visible to lanes 0..7 without spinning on eight coherent
+          * atomicLoads of the arrival counter. Use a memory-only barrier (not
+          * controlBarrier(gl_ScopeSubgroup, ...)) because subgroupAny(climb)
+          * is divergent across subgroups within the 32-lane workgroup on
+          * 8-lane lavapipe, where any execution-scope barrier suspends the
+          * workgroup coroutine; AGX3 lowers both to the same device fence. */
+         memoryBarrier(gl_ScopeQueueFamily, gl_StorageSemanticsBuffer,
+                       gl_SemanticsAcquire | gl_SemanticsMakeVisible);
 
          bool climbing = climb != ~0u;
          RO_REF(hk_m5_retained_job) ijob_ref;
