@@ -1455,9 +1455,9 @@ hk_cdm_end_stream_flush(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 
    const bool alias_scope = hk_cmd_alias_scope(cmd);
    const bool flush_mem_scope =
-      alias_scope || gfx_vis_alias || indirect_geom_flush ||
+      alias_scope || gfx_vis_alias ||
       ((indirect_vdm_flush_pending || dgc_prep_flush_pending ||
-        pre_gfx_overlap_pending || cs->pre_gfx_writes_preamble) &&
+        pre_gfx_overlap_pending) &&
        hk_cdm_visible_completion(dev));
    if ((alias_scope || gfx_vis_alias || cs->pre_gfx_writes_preamble ||
         ssbo_image_flush ||
