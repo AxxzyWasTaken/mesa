@@ -282,6 +282,16 @@ hk_format_to_pipe_format(VkFormat vkformat)
    }
 }
 
+/* The native opaque black border puts 1.0 in hardware channel 3, ahead of the
+ * format swizzle. Formats that read alpha from another channel get it wrong:
+ * VK R4G4B4A4 and R5G5B5A1 (PIPE A4B4G4R4, A1B5G5R5) return (1,0,0,0), VK
+ * B4G4R4A4 and B5G5R5A1 (PIPE A4R4G4B4, A1R5G5B5) return (0,0,1,0). */
+static inline bool
+hk_format_needs_opaque_black_emulation(enum pipe_format format)
+{
+   return util_format_description(format)->swizzle[3] < PIPE_SWIZZLE_W;
+}
+
 /* Scaled image samples use integer texels plus shader conversion to float.
  * Byte layout and component swizzles are identical to these integer formats. */
 static inline enum pipe_format

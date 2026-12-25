@@ -990,6 +990,35 @@ test_fold_custom_border_color_and_sampler_creation(void)
       CHECK(p_atomic_read(&f->pdev.has_rgba4_border_sampler) == 1);
       CHECK(p_atomic_read(&f->pdev.border_emulation) == 0);
 
+      /* So does every other format that reads alpha from a channel other than
+       * the one native OPAQUE_BLACK sets, and no format that reads it there. */
+      static const struct {
+         VkFormat format;
+         bool emulate;
+      } opblk_formats[] = {
+         {VK_FORMAT_B4G4R4A4_UNORM_PACK16, true},
+         {VK_FORMAT_R5G5B5A1_UNORM_PACK16, true},
+         {VK_FORMAT_B5G5R5A1_UNORM_PACK16, true},
+         {VK_FORMAT_A4R4G4B4_UNORM_PACK16, false},
+         {VK_FORMAT_A4B4G4R4_UNORM_PACK16, false},
+         {VK_FORMAT_A1R5G5B5_UNORM_PACK16, false},
+         {VK_FORMAT_A1B5G5R5_UNORM_PACK16, false},
+         {VK_FORMAT_R5G6B5_UNORM_PACK16, false},
+         {VK_FORMAT_B8G8R8A8_UNORM, false},
+         {VK_FORMAT_A2R10G10B10_UNORM_PACK32, false},
+         {VK_FORMAT_D32_SFLOAT, false},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(opblk_formats); ++i) {
+         VkSampler s = create_border_sampler(
+            &f->dev, VK_BORDER_COLOR_FLOAT_CUSTOM_EXT, &c_opblk,
+            opblk_formats[i].format);
+         const struct hk_sampler *hs = hk_sampler_from_handle(s);
+         CHECK(hs->has_border == opblk_formats[i].emulate);
+         CHECK(hs->deferred_rgba4_border == opblk_formats[i].emulate);
+         hk_DestroySampler(vk_dev, s, NULL);
+      }
+      CHECK(p_atomic_read(&f->pdev.border_emulation) == 0);
+
       /* Unrelated custom-border sampler flips border_emulation = 1, yet a
        * subsequent FLOAT_OPAQUE_BLACK sampler MUST still stay
        * deferred_rgba4_border while has_rgba4_image == 0. */

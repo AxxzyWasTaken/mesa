@@ -453,8 +453,7 @@ hk_CreateSampler(VkDevice device,
    bool int_border_custom = pdev->scaled_sampling;
    if (cbc_format != VK_FORMAT_UNDEFINED) {
       const enum pipe_format cbc_pf = hk_format_to_pipe_format(cbc_format);
-      if (cbc_pf != PIPE_FORMAT_A4B4G4R4_UNORM &&
-          cbc_pf != PIPE_FORMAT_A4R4G4B4_UNORM)
+      if (!hk_format_needs_opaque_black_emulation(cbc_pf))
          workaround_rgba4 = false;
       if (hk_scaled_texture_format(cbc_pf) == PIPE_FORMAT_NONE)
          int_border_custom = false;
