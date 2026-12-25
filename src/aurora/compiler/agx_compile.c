@@ -32227,8 +32227,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
     *    on spilling or non-max-occupancy (> 104 halves) shaders.
     *    Spilling shaders also sink reorderable buffer loads. Others do not, as
     *    a later load can cost more time than its registers save.
-    * 2) agx_nir_opt_hoist_fanin_alu: pure fan-in ALU hoisting on spilling or
-    *    high-GPR (>= 152 halves) shaders.
+    * 2) agx_nir_opt_hoist_fanin_alu: pure fan-in ALU hoisting on spilling,
+    *    AGX3B near-occupancy-cliff, or high-GPR (>= 152 halves) shaders.
     * 3) agx_nir_opt_sink_past_loops_ex(..., aggressive=true): recursive
     *    dom-tree loop sinking (txf/txl + sysvals + Pass B/C remat) on
     *    spilling or non-max-occupancy (> 104 halves) AGX3B compute/fragment
@@ -32286,7 +32286,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                  agx_nir_has_loop(nir)))
                continue;
          } else if (pi == 2) {
-            if (!is_spilling && out->nr_gprs < 152)
+            if (!is_spilling && !(agx3b_main && near_occ_cliff) &&
+                out->nr_gprs < 152)
                continue;
          } else {
             /* Spilling AGX3C fragments with loops already have the outer
@@ -32426,6 +32427,62 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             }
          }
 
+         /* If AGX3B near-cliff fan-in ALU hoisting lowered peak GPRs without
+          * crossing the next occupancy tier on its own, pair it with a remat
+          * trial (remat_cap = next_tier, split_remat = m5_compute) and commit
+          * only when the combined result strictly lifts occupancy cleanly. */
+         bool remat_nir_win = false;
+         if (!take && pi == 2 && agx3b_main && !is_spilling && near_occ_cliff &&
+             ok && !agx_spill_ops(&info.stats) &&
+             !agx_effective_scratch_B(&info) &&
+             info.nr_gprs > next_tier && info.nr_gprs < out->nr_gprs) {
+            struct util_dynarray remat_trial = {0};
+            bool rok = agx_copy_prefix(&remat_trial, binary, prefix);
+            struct agx_shader_info rinfo = initial_out;
+            struct agx_shader_key rkey = initial_key;
+            unsigned roffset = 0;
+            bool rshifted = false;
+            rok = rok && agx_compile_function_nir(
+               cand_nir, cand_impl, &rkey, &remat_trial, &rinfo, &roffset, 0,
+               selected_sampled_cap, selected_budget, opt_select_shifted_half,
+               &rshifted, next_tier, m5_compute, selected_sched_mode,
+               hoist_window, selected_hoist_ra_cap, 0, 0, 0, NULL, NULL);
+            const bool rclean =
+               rok && !agx_spill_ops(&rinfo.stats) &&
+               !agx_effective_scratch_B(&rinfo);
+            const unsigned rthreads =
+               (rclean && rinfo.nr_gprs)
+                  ? agx_occupancy_for_register_count(rinfo.nr_gprs).max_threads
+                  : 0;
+            const unsigned air_slack = MAX2(8u, out->stats.instrs / 32);
+            const unsigned native_slack = MAX2(8u, out->stats.native / 32);
+            const unsigned carrier_slack = 2u;
+            if (rclean && rthreads > cur_threads &&
+                (!m5_fragment ||
+                 rinfo.stats.texture_operations ==
+                    out->stats.texture_operations) &&
+                rinfo.stats.texture_operations <=
+                   out->stats.texture_operations &&
+                rinfo.device_loads <= out->device_loads &&
+                rinfo.shared_loads <= out->shared_loads &&
+                rinfo.stats.cf_drains <= out->stats.cf_drains &&
+                rinfo.stats.loop_cf_drains <= out->stats.loop_cf_drains &&
+                rinfo.stats.instrs <= out->stats.instrs + air_slack &&
+                rinfo.stats.native <= out->stats.native + native_slack &&
+                rinfo.stats.carriers <= out->stats.carriers + carrier_slack) {
+               util_dynarray_fini(&trial);
+               trial = remat_trial;
+               info = rinfo;
+               trial_key = rkey;
+               offset = roffset;
+               shifted = rshifted;
+               take = true;
+               remat_nir_win = true;
+            } else {
+               util_dynarray_fini(&remat_trial);
+            }
+         }
+
          bool unhoist_nir_win = false;
          if (!take && g18g_main && !is_spilling &&
              nir->info.stage == MESA_SHADER_COMPUTE && hoist_window != 0 &&
@@ -32479,6 +32536,13 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             *offset_out = offset;
             if (did_select_shifted_half)
                *did_select_shifted_half = shifted;
+            if (remat_nir_win) {
+               selected_remat_cap = next_tier;
+               selected_split_remat = m5_compute;
+            } else {
+               selected_remat_cap = 0;
+               selected_split_remat = false;
+            }
             if (unhoist_nir_win) {
                hoist_window = 0;
                selected_hoist_ra_cap = 0;
