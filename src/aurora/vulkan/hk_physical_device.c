@@ -591,6 +591,10 @@ hk_get_device_features(
       .cooperativeMatrixTensorAddressing = supported_extensions->NV_cooperative_matrix2,
       .cooperativeMatrixBlockLoads = supported_extensions->NV_cooperative_matrix2,
 
+      /* VK_NV_cooperative_matrix_decode_vector */
+      .cooperativeMatrixDecodeVector =
+         supported_extensions->NV_cooperative_matrix_decode_vector,
+
       .shaderInt8 = true,
       .descriptorIndexing = true,
       .shaderInputAttachmentArrayDynamicIndexing = true,
@@ -2724,6 +2728,8 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
     * hardware-verified. */
    supported_extensions.NV_cooperative_matrix2 =
       m5_cmat || agx_chip_is_agx3d(pdev->dev.chip);
+   supported_extensions.NV_cooperative_matrix_decode_vector =
+      supported_extensions.NV_cooperative_matrix2;
 
    supported_extensions.EXT_mesh_shader = agx_chip_g17_m5(pdev->dev.chip) &&
       (pdev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2);
