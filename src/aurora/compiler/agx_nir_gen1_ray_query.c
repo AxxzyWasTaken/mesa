@@ -2692,6 +2692,9 @@ gen1_rq_scs_load_eligible(const nir_intrinsic_instr *intr)
    const unsigned base = nir_intrinsic_base(intr);
    const unsigned comp = nir_intrinsic_component(intr);
    switch (base) {
+   case 1792:
+      return comp == 2 && intr->def.bit_size == 32 &&
+             intr->def.num_components == 1;
    case 1920:
    case 1924:
    case 1928:
@@ -2736,6 +2739,7 @@ gen1_rq_instr_kills_all_scs(const nir_instr *instr)
 struct gen1_scs_avail {
    nir_intrinsic_instr *entries[32];
    unsigned count;
+   bool unreachable;
 };
 
 static bool
@@ -2776,6 +2780,8 @@ gen1_rq_reuse_scs_cf_list(nir_builder *b, struct exec_list *cf_list,
 {
    bool progress = false;
    foreach_list_typed(nir_cf_node, node, node, cf_list) {
+      if (avail->unreachable)
+         break;
       if (node->type == nir_cf_node_block) {
          nir_block *block = nir_cf_node_as_block(node);
          nir_foreach_instr_safe(instr, block) {
@@ -2843,6 +2849,10 @@ gen1_rq_reuse_scs_cf_list(nir_builder *b, struct exec_list *cf_list,
                avail->entries[avail->count++] = intr;
             }
          }
+         if (nir_block_ends_in_jump(block)) {
+            avail->count = 0;
+            avail->unreachable = true;
+         }
       } else if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
          struct gen1_scs_avail pre = *avail;
@@ -2851,16 +2861,28 @@ gen1_rq_reuse_scs_cf_list(nir_builder *b, struct exec_list *cf_list,
          progress |= gen1_rq_reuse_scs_cf_list(b, &nif->then_list, &then_avail);
          progress |= gen1_rq_reuse_scs_cf_list(b, &nif->else_list, &else_avail);
 
-         const bool then_reaches =
-            !nir_block_ends_in_jump(nir_if_last_then_block(nif));
-         const bool else_reaches =
-            !nir_block_ends_in_jump(nir_if_last_else_block(nif));
-         avail->count = 0;
-         for (unsigned i = 0; i < pre.count; ++i) {
-            nir_intrinsic_instr *e = pre.entries[i];
-            if ((!then_reaches || gen1_scs_avail_contains(&then_avail, e)) &&
-                (!else_reaches || gen1_scs_avail_contains(&else_avail, e)))
-               avail->entries[avail->count++] = e;
+         const bool then_jumps =
+            nir_block_ends_in_jump(nir_if_last_then_block(nif));
+         const bool else_jumps =
+            nir_block_ends_in_jump(nir_if_last_else_block(nif));
+         const bool then_reaches = !then_jumps && !then_avail.unreachable;
+         const bool else_reaches = !else_jumps && !else_avail.unreachable;
+         if (then_reaches && else_jumps) {
+            *avail = then_avail;
+         } else if (else_reaches && then_jumps) {
+            *avail = else_avail;
+         } else if (!then_reaches && !else_reaches) {
+            avail->count = 0;
+            avail->unreachable = true;
+         } else {
+            avail->count = 0;
+            avail->unreachable = false;
+            for (unsigned i = 0; i < pre.count; ++i) {
+               nir_intrinsic_instr *e = pre.entries[i];
+               if ((!then_reaches || gen1_scs_avail_contains(&then_avail, e)) &&
+                   (!else_reaches || gen1_scs_avail_contains(&else_avail, e)))
+                  avail->entries[avail->count++] = e;
+            }
          }
       } else if (node->type == nir_cf_node_loop) {
          nir_loop *loop = nir_cf_node_as_loop(node);
@@ -4378,11 +4400,18 @@ agx_nir_lower_gen1_ray_query(nir_shader *shader,
          break;
       }
       case nir_intrinsic_rq_confirm_intersection: {
-         nir_def *cand_t = state->cand_in_scs
-            ? gen1_rq_cand_tri_t(&b, cursor, state, &intr->instr)
-            : nir_channel(&b, nir_load_deref(&b, candidate[1]), 2);
+         const bool skip_cand_t =
+            state->committed_in_scs && state->num_inits > 0 &&
+            (state->common_flags & SpvRayFlagsTerminateOnFirstHitKHRMask) != 0 &&
+            !(state->hw_fields & GEN1_RQ_HW_DISTANCE);
+         nir_def *cand_t = skip_cand_t
+            ? NULL
+            : state->cand_in_scs
+               ? gen1_rq_cand_tri_t(&b, cursor, state, &intr->instr)
+               : nir_channel(&b, nir_load_deref(&b, candidate[1]), 2);
          if (state->committed_in_scs) {
-            nir_store_deref(&b, committed_t, cand_t, 1);
+            if (!skip_cand_t)
+               nir_store_deref(&b, committed_t, cand_t, 1);
             nir_store_deref(&b, committed_type, nir_imm_intN_t(&b, 1, 16), 1);
             if (state->committed_needs_hit_words ||
                 (state->hw_fields & (GEN1_RQ_HW_UV | GEN1_RQ_HW_NODE))) {

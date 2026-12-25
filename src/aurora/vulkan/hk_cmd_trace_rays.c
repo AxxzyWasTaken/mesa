@@ -659,6 +659,9 @@ hk_CmdTraceRaysIndirectKHR(
    if (!pipeline)
       return;
 
+   hk_device_memory_note_qcopy_gpu_bound_addr(hk_cmd_buffer_device(cmd),
+                                              indirectDeviceAddress);
+
    /* The application's buffer holds only a VkTraceRaysIndirectCommandKHR, so
     * the shader binding tables are assembled here and the three dimensions are
     * copied in by the setup kernel. */
@@ -687,6 +690,9 @@ hk_CmdTraceRaysIndirect2KHR(VkCommandBuffer commandBuffer,
    struct hk_ray_tracing_pipeline *pipeline = hk_bound_rt_pipeline(cmd);
    if (!pipeline)
       return;
+
+   hk_device_memory_note_qcopy_gpu_bound_addr(hk_cmd_buffer_device(cmd),
+                                              indirectDeviceAddress);
 
    /* The application supplied the whole record, so the kernels can read it
     * where it is; only the threadgroup counts still have to be derived. */

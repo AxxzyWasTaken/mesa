@@ -63,10 +63,10 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
       last_plane = 0;
    }
 
-   const enum agx_barrier barrier =
-      agx_chip_elide_app_dispatch_barrier(hk_cmd_buffer_device(cmd)->dev.chip)
-         ? AGX_BARRIER_OVERLAP
-         : AGX_BARRIER_ALL;
+   /* Planes, mips, and split layers of one clear occupy disjoint byte ranges;
+    * let every backend that supports overlapping precompiled launches elide
+    * intermediate barriers and materialize one flush at the consumer boundary. */
+   const enum agx_barrier barrier = AGX_BARRIER_OVERLAP;
 
    /* The fills below write the layers they are given and nothing else
     * (struct hk_zclear_state). */

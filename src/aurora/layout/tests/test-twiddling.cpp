@@ -104,7 +104,7 @@ ref_access_tiled(uint8_t *tiled, uint8_t *linear, struct ail_layout *layout,
                tiled_x_el * util_format_get_blockwidth(layout->format);
 
             unsigned tiled_y_px =
-               tiled_y_el * util_format_get_blockwidth(layout->format);
+               tiled_y_el * util_format_get_blockheight(layout->format);
 
             EXPECT_EQ(
                ail_get_twiddled_block_B(layout, 0, tiled_x_px, tiled_y_px, 0),
@@ -280,4 +280,30 @@ TEST(Twiddling, PartialASTC)
    test_ldst(40, 40, 4, 4, 16, 8, 512, PIPE_FORMAT_ASTC_4x4);
    test_ldst(50, 40, 5, 4, 10, 8, 512, PIPE_FORMAT_ASTC_5x4);
    test_ldst(50, 50, 5, 5, 10, 10, 512, PIPE_FORMAT_ASTC_5x5);
+}
+
+TEST(Twiddling, MultiTileCompressedAndPartial)
+{
+   /* Multi-tile compressed surfaces exercising whole-tile and partial-tile
+    * 64-byte line paths for 8-byte (64x32 tile) and 16-byte (32x32 tile)
+    * blocks, including non-tile-aligned dimensions and interior sub-rects. */
+   test_ldst(300, 180, 0, 0, 300, 180, 75 * 8, PIPE_FORMAT_DXT1_RGB);
+   test_ldst(300, 180, 12, 20, 268, 140, 70 * 8 + 3, PIPE_FORMAT_DXT1_RGB);
+   test_ldst(300, 180, 0, 0, 300, 180, 75 * 16, PIPE_FORMAT_BPTC_RGBA_UNORM);
+   test_ldst(300, 180, 12, 20, 268, 140, 70 * 16 + 5,
+             PIPE_FORMAT_BPTC_RGBA_UNORM);
+   test_ldst(320, 256, 0, 0, 320, 256, 64 * 16, PIPE_FORMAT_ASTC_5x4);
+   test_ldst(320, 256, 15, 12, 275, 224, 60 * 16 + 1, PIPE_FORMAT_ASTC_5x4);
+}
+
+TEST(Twiddling, UnalignedByteStrides)
+{
+   /* Odd linear byte strides across all five element sizes, crossing both
+    * whole-tile 64-byte line paths and partial-tile edge strips. */
+   test_ldst(149, 139, 3, 5, 137, 127, 137 * 1 + 1, PIPE_FORMAT_R8_UINT);
+   test_ldst(149, 139, 3, 5, 137, 127, 137 * 2 + 1, PIPE_FORMAT_R8G8_UINT);
+   test_ldst(149, 139, 3, 5, 137, 127, 137 * 4 + 3, PIPE_FORMAT_R32_UINT);
+   test_ldst(149, 139, 3, 5, 137, 127, 137 * 8 + 5, PIPE_FORMAT_R32G32_UINT);
+   test_ldst(149, 139, 3, 5, 137, 127, 137 * 16 + 7,
+             PIPE_FORMAT_R32G32B32A32_UINT);
 }

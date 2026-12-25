@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "aurora/compiler/agx_compile.h"
 #include "aurora/genxml/agx_pack.h"
 #include "aurora/lib/agx_bg_eot.h"
 #include "aurora/lib/agx_chip.h"
@@ -36,6 +37,8 @@
 #include "compiler/nir/nir_builder.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
+#include "hk_descriptor_set.h"
+#include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
@@ -487,6 +490,221 @@ test_fs_pixel_copy_nir_analysis(void)
       struct hk_fs_copy_1to1 c = hk_fs_analyze_pixel_copy(b.shader);
       CHECK(c.kind == HK_FS_COPY_TXF);
       CHECK(c.identity_components == 3);
+      ralloc_free(b.shader);
+   }
+
+   /* 7. DXVK-shaped FS: 16-bit push-constant-indexed 2048-entry sampler array,
+    * non-zero static texture & UBO array indices, UBO ffma at offset 0x2c0,
+    * disjoint scalar color stores, and invariance across agx_preprocess_nir
+    * (which sets nir->info.io_lowered = true). */
+   {
+      nir_builder b =
+         init_fs_copy_builder(&agx_nir_options, "dxvk_bindless_sampler_heap");
+      const struct glsl_type *tex_arr_type = glsl_array_type(
+         glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), 8, 0);
+      nir_variable *tex_arr =
+         nir_variable_create(b.shader, nir_var_uniform, tex_arr_type, "texs");
+      tex_arr->data.descriptor_set = 2;
+      tex_arr->data.binding = 1;
+
+      const struct glsl_type *samp_arr_type =
+         glsl_array_type(glsl_bare_sampler_type(), 2048, 0);
+      nir_variable *samp_arr = nir_variable_create(
+         b.shader, nir_var_uniform, samp_arr_type, "samplers");
+      samp_arr->data.descriptor_set = 0;
+      samp_arr->data.binding = 0;
+
+      nir_def *fc = nir_trim_vector(&b, nir_load_frag_coord(&b), 2);
+      nir_def *ubo_idx = nir_vulkan_resource_index(
+         &b, 1, 32, nir_imm_int(&b, 5), .desc_set = 1, .binding = 0,
+         .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_def *params = nir_load_ubo(&b, 4, 32, ubo_idx, nir_imm_int(&b, 704),
+                                     .align_mul = 16, .align_offset = 0,
+                                     .range_base = 704, .range = 16);
+      nir_def *bias = nir_trim_vector(&b, params, 2);
+      nir_def *scale = nir_channels(&b, params, 0xc);
+      nir_def *uv = nir_ffma(&b, fc, scale, bias);
+
+      nir_def *pc_u16 = nir_load_push_constant(&b, 1, 16, nir_imm_int(&b, 0),
+                                               .base = 220, .range = 2);
+      nir_def *samp_idx =
+         nir_umin(&b, nir_u2u32(&b, pc_u16), nir_imm_int(&b, 2047));
+
+      nir_deref_instr *tex_deref =
+         nir_build_deref_array_imm(&b, nir_build_deref_var(&b, tex_arr), 3);
+      nir_deref_instr *samp_deref =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, samp_arr), samp_idx);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tex_deref->def);
+      tex->src[1] =
+         nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &samp_deref->def);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+
+      for (unsigned ch = 0; ch < 4; ++ch) {
+         nir_store_output(&b, nir_channel(&b, &tex->def, ch),
+                          nir_imm_int(&b, 0), .write_mask = 1, .component = ch,
+                          .io_semantics = {.location = FRAG_RESULT_DATA0,
+                                           .num_slots = 1},
+                          .src_type = nir_type_float32);
+      }
+
+      agx_preprocess_nir_native(b.shader, AGX_CHIP_G17P);
+      CHECK(b.shader->info.io_lowered);
+
+      struct hk_fs_copy_1to1 c = hk_fs_analyze_pixel_copy(b.shader);
+      CHECK(c.kind == HK_FS_COPY_AFFINE_UV);
+      CHECK(c.output_type == HK_FS_COPY_OUT_FLOAT);
+      CHECK(c.identity_components == 4);
+      CHECK(c.tex_set == 2 && c.tex_binding == 1 && c.tex_array_idx == 3);
+      CHECK(c.samp_set == 0 && c.samp_binding == 0);
+      CHECK(c.samp_idx_is_push && c.samp_idx_bits == 16 &&
+            c.samp_idx_shift == 0 && c.samp_idx_push_off == 220 &&
+            c.samp_idx_mask == 0xffffu && c.samp_idx_clamp == 2047u);
+      CHECK(c.ubo_set == 1 && c.ubo_binding == 0 && c.ubo_array_idx == 5);
+      CHECK(c.ubo_min_offset == 704 && c.ubo_bytes == 16);
+      CHECK(c.bias[0].src == HK_FS_COPY_SCALAR_UBO && c.bias[0].value == 704);
+      CHECK(c.bias[1].src == HK_FS_COPY_SCALAR_UBO && c.bias[1].value == 708);
+      CHECK(c.scale[0].src == HK_FS_COPY_SCALAR_UBO && c.scale[0].value == 712);
+      CHECK(c.scale[1].src == HK_FS_COPY_SCALAR_UBO && c.scale[1].value == 716);
+      const float ubo_4k[4] = {0.0f, 0.0f, 1.0f / 3840.0f, 1.0f / 2160.0f};
+      CHECK(hk_fs_copy_eval_affine_1to1(c.scale, c.bias, c.pixel_origin_int,
+                                        c.ubo_min_offset,
+                                        (const uint8_t *)ubo_4k,
+                                        sizeof(ubo_4k), 3840, 2160));
+
+      /* Verify push-offset population handles non-zero array indices,
+       * PARTIALLY_BOUND/UAB flags, and rejects OOB static indices cleanly. */
+      const size_t layout_sz =
+         sizeof(struct hk_descriptor_set_layout) +
+         2 * sizeof(struct hk_descriptor_set_binding_layout);
+      struct hk_descriptor_set_layout *push_l0 = calloc(1, layout_sz);
+      struct hk_descriptor_set_layout *push_l1 = calloc(1, layout_sz);
+      struct hk_descriptor_set_layout *push_l2 = calloc(1, layout_sz);
+      CHECK(push_l0 && push_l1 && push_l2);
+      push_l0->vk.flags =
+         VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+      push_l0->native_sampler_indices = true;
+      push_l0->binding_count = 1;
+      push_l0->binding[0] = (struct hk_descriptor_set_binding_layout){
+         .type = VK_DESCRIPTOR_TYPE_SAMPLER,
+         .flags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                  VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+         .array_size = 2048,
+         .offset = 64,
+         .stride = 72,
+      };
+      push_l1->vk.flags =
+         VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+      push_l1->binding_count = 1;
+      push_l1->binding[0] = (struct hk_descriptor_set_binding_layout){
+         .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         .array_size = 8,
+         .offset = 16,
+         .stride = sizeof(struct hk_buffer_address),
+      };
+      push_l2->vk.flags =
+         VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+      push_l2->native_sampler_indices = true;
+      push_l2->binding_count = 2;
+      push_l2->binding[1] = (struct hk_descriptor_set_binding_layout){
+         .type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         .flags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+         .array_size = 8,
+         .offset = 128,
+         .stride = 72,
+      };
+      struct vk_descriptor_set_layout *layouts[3] = {
+         &push_l0->vk,
+         &push_l1->vk,
+         &push_l2->vk,
+      };
+      hk_fs_copy_populate_push_offsets(&c, 3, layouts, 72);
+      CHECK(c.tex_push_off == 128 + 3 * 72 + 1);
+      CHECK(c.samp_push_off == 64 + 1);
+      CHECK(c.samp_push_array_size == 2048);
+      CHECK(c.ubo_push_off == 16 + 5 * sizeof(struct hk_buffer_address) + 1);
+
+      /* OOB static element index must be refused (0), never clamped. */
+      c.tex_array_idx = 8;
+      c.tex_push_off = 0;
+      hk_fs_copy_populate_push_offsets(&c, 3, layouts, 72);
+      CHECK(c.tex_push_off == 0);
+
+      free(push_l0);
+      free(push_l1);
+      free(push_l2);
+      ralloc_free(b.shader);
+   }
+
+   /* 8. Narrowing after clamp on push-constant sampler index:
+    * - u2u8(umin(pc_u16, 10)) must be rejected because upper bits of pc_u16
+    *   can exceed 10 before narrowing (e.g. 0x0100 -> NIR 10, masked 0).
+    * - u2u8(umin(pc_u16 & 0xff, 10)) must be accepted because bits above the
+    *   narrowed width are already masked off and clamp <= 0xff. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      nir_builder b = init_fs_copy_builder(
+         &opts, mode == 0 ? "refuse_narrow_after_clamp"
+                          : "accept_narrow_after_masked_clamp");
+      const struct glsl_type *tex_arr_type = glsl_array_type(
+         glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), 4, 0);
+      nir_variable *tex_arr =
+         nir_variable_create(b.shader, nir_var_uniform, tex_arr_type, "texs");
+      tex_arr->data.descriptor_set = 0;
+      tex_arr->data.binding = 1;
+
+      const struct glsl_type *samp_arr_type =
+         glsl_array_type(glsl_bare_sampler_type(), 16, 0);
+      nir_variable *samp_arr = nir_variable_create(
+         b.shader, nir_var_uniform, samp_arr_type, "samplers");
+      samp_arr->data.descriptor_set = 0;
+      samp_arr->data.binding = 0;
+
+      nir_def *fc = nir_trim_vector(&b, nir_load_frag_coord(&b), 2);
+      nir_def *uv = nir_fmul(&b, fc, nir_imm_vec2(&b, 1.0f / 64.0f, 1.0f / 64.0f));
+
+      nir_def *pc_u16 = nir_load_push_constant(&b, 1, 16, nir_imm_int(&b, 0),
+                                               .base = 16, .range = 2);
+      nir_def *clamped_in = mode == 0 ? pc_u16 : nir_iand_imm(&b, pc_u16, 0xff);
+      nir_def *clamped = nir_umin(&b, clamped_in, nir_imm_intN_t(&b, 10, 16));
+      nir_def *samp_idx = nir_u2u32(&b, nir_u2u8(&b, clamped));
+
+      nir_deref_instr *tex_deref =
+         nir_build_deref_array_imm(&b, nir_build_deref_var(&b, tex_arr), 0);
+      nir_deref_instr *samp_deref =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, samp_arr), samp_idx);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = nir_type_float32;
+      tex->coord_components = 2;
+      tex->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_texture_deref, &tex_deref->def);
+      tex->src[1] =
+         nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &samp_deref->def);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_coord, uv);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+
+      emit_color_out(&b, &tex->def, 0xf, nir_type_float32, FRAG_RESULT_DATA0);
+
+      struct hk_fs_copy_1to1 c = hk_fs_analyze_pixel_copy(b.shader);
+      if (mode == 0) {
+         CHECK(c.kind == HK_FS_COPY_NONE);
+      } else {
+         CHECK(c.kind == HK_FS_COPY_AFFINE_UV);
+         CHECK(c.samp_idx_is_push && c.samp_idx_bits == 16 &&
+               c.samp_idx_push_off == 16 && c.samp_idx_mask == 0xffu &&
+               c.samp_idx_clamp == 10u);
+      }
       ralloc_free(b.shader);
    }
 

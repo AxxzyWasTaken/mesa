@@ -806,9 +806,6 @@ hk_CreateSampler(VkDevice device,
       sampler->vk.ycbcr_conversion == NULL &&
       reduction_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE &&
       !needs_minmax_emu &&
-      !custom_border &&
-      !deferred_rgba4_border &&
-      !sampler->has_border &&
       ((info->magFilter == VK_FILTER_NEAREST &&
         info->minFilter == VK_FILTER_NEAREST) ||
        (info->addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER &&

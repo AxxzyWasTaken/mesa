@@ -492,7 +492,7 @@ check_m5_updateable_hploc_config(void)
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         fast_build, 64, VK_INTERNAL_BUILD_TYPE_LBVH, false },
 
-      /* TLAS behavior is preserved across <=4 leaves, updateable, and static. */
+      /* TLAS behavior is preserved across <=4 leaves, fused, and large builds. */
       { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         upd, 4, VK_INTERNAL_BUILD_TYPE_LBVH, true },
@@ -502,6 +502,18 @@ check_m5_updateable_hploc_config(void)
       { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
         VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         0, 64, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 256, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 257, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        upd, 4097, VK_INTERNAL_BUILD_TYPE_HPLOC, true },
+      { VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
+        VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
+        0, 65535, VK_INTERNAL_BUILD_TYPE_HPLOC, false },
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -514,37 +526,42 @@ check_m5_updateable_hploc_config(void)
       /* The envelope refuses infinite bounds in builds and in updates. */
       assert(m5_build_config_probe.build_flags & VK_LEAF_BUILD_FLAGS &
              VK_BUILD_FLAG_FINITE_INSTANCE_BOUNDS);
-      /* Top-level builds use packed 64-bit Morton keys up to
-       * VK_PACKED64_MAX_LEAVES (65534) and fall back to 12-byte u64 keys
-       * above that; updates and bottom-level builds keep 32-bit keys. */
-      const bool expect_tlas_build =
+      /* Top-level builds too large for the fused leaf and Morton pass use
+       * packed 64-bit Morton keys up to VK_PACKED64_MAX_LEAVES (65534) and
+       * fall back to 12-byte u64 keys above that; fused TLAS builds, updates,
+       * and bottom-level builds keep 32-bit keys. */
+      const bool expect_tlas_64 =
          cases[i].type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR &&
-         cases[i].mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+         cases[i].mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR &&
+         cases[i].leaves > LEAF_MORTON_WORKGROUP_SIZE;
       assert(m5_build_config_probe.packed_u64_keys ==
-             (expect_tlas_build && cases[i].leaves <= VK_PACKED64_MAX_LEAVES));
+             (expect_tlas_64 && cases[i].leaves <= VK_PACKED64_MAX_LEAVES));
       assert(m5_build_config_probe.u64_keys ==
-             (expect_tlas_build && cases[i].leaves > VK_PACKED64_MAX_LEAVES));
-      /* Only top-level H-PLOC builds use one Morton cell size for all axes. */
+             (expect_tlas_64 && cases[i].leaves > VK_PACKED64_MAX_LEAVES));
+      /* Only non-fused top-level H-PLOC builds use one Morton cell size for all axes. */
       assert(((m5_build_config_probe.build_flags &
                VK_BUILD_FLAG_UNIFORM_MORTON) != 0) ==
-             (expect_tlas_build &&
+             (expect_tlas_64 &&
               cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
       assert(((m5_build_config_probe.build_flags &
                VK_BUILD_FLAG_HPLOC_MERGE_CREDIT) != 0) ==
              (cases[i].expect_type == VK_INTERNAL_BUILD_TYPE_HPLOC));
    }
 
-   /* Top-level builds select packed 64-bit keys for <= 65534 leaves (both
-    * LBVH and H-PLOC) and fall back cleanly to 12-byte u64 keys for > 65534.
-    * A size query ignores mode, so a top-level query that names UPDATE must
-    * still cover the build, and one that names BUILD must cover a later
+   /* Top-level builds keep 32-bit keys up to LEAF_MORTON_WORKGROUP_SIZE (256)
+    * so they can take the fused leaf and Morton pass, select packed 64-bit keys
+    * for 257..65534 leaves, and fall back cleanly to 12-byte u64 keys above
+    * 65534. A size query ignores mode, so a top-level query that names UPDATE
+    * must still cover the build, and one that names BUILD must cover a later
     * update. */
    static const uint32_t tlas_leaves[] = {
-      0, 1, 2, 4, 5, 16, 64, 300, 512, 513, 1024, 1600, 6000, 8191, 8192, 8193,
-      65534, 65535, 65536, 100000
+      0, 1, 2, 4, 5, 16, 64, 256, 257, 300, 512, 513, 1024, 1600, 6000, 8191,
+      8192, 8193, 65534, 65535, 65536, 100000
    };
    for (unsigned i = 0; i < ARRAY_SIZE(tlas_leaves); ++i) {
-      const bool expect_packed = tlas_leaves[i] <= VK_PACKED64_MAX_LEAVES;
+      const bool expect_packed = tlas_leaves[i] > LEAF_MORTON_WORKGROUP_SIZE &&
+                                 tlas_leaves[i] <= VK_PACKED64_MAX_LEAVES;
+      const bool expect_u64 = tlas_leaves[i] > VK_PACKED64_MAX_LEAVES;
       for (unsigned u = 0; u < 2; ++u) {
          const VkBuildAccelerationStructureFlagsKHR f = u ? upd : 0;
          const VkAccelerationStructureBuildSizesInfoKHR build =
@@ -553,14 +570,14 @@ check_m5_updateable_hploc_config(void)
                                       VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
                                       f, tlas_leaves[i]);
          assert(m5_build_config_probe.packed_u64_keys == expect_packed);
-         assert(m5_build_config_probe.u64_keys == !expect_packed);
+         assert(m5_build_config_probe.u64_keys == expect_u64);
          assert(((m5_build_config_probe.build_flags &
                   VK_BUILD_FLAG_PACKED_64BIT_KEYS) != 0) == expect_packed);
          assert(((m5_build_config_probe.build_flags &
-                  VK_BUILD_FLAG_64BIT_KEYS) != 0) == !expect_packed);
+                  VK_BUILD_FLAG_64BIT_KEYS) != 0) == expect_u64);
          assert(((m5_build_config_probe.build_flags &
                   VK_BUILD_FLAG_PACKED_64BIT_MORTON17) != 0) ==
-                (tlas_leaves[i] <= 8192));
+                (expect_packed && tlas_leaves[i] <= 8192));
          assert(m5_build_config_probe.internal_type ==
                 (tlas_leaves[i] <= 4 ? VK_INTERNAL_BUILD_TYPE_LBVH
                                      : VK_INTERNAL_BUILD_TYPE_HPLOC));

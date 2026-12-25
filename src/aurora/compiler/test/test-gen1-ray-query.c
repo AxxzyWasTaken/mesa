@@ -3388,6 +3388,170 @@ scs_backed_state_and_load_reuse(void)
    printf("Gen1_SCS_BACKED_STATE_AND_LOAD_REUSE_PASS\n");
 }
 
+static void
+gen1_scs_single_exit_reuse_and_vis_confirm(void)
+{
+   const struct agx_gen1_ray_query_layout layout = {
+      .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+      .context_uniform = 160, .as_table_uniform = 164,
+      .candidates = true,
+      .position_fetch = true,
+      .launch_header = 0x210000,
+   };
+
+   /* Case 1: TerminateOnFirstHit visibility ray with AHIT and no committed
+    * intersection_t read must skip the redundant SCS 1936 candidate distance
+    * load in rq_confirm_intersection. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         "Gen1 vis confirm skips cand_t");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_variable *query =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+      query->data.ray_query = true;
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+      nir_def *rq = &nir_build_deref_var(&b, query)->def;
+      nir_rq_initialize(
+         &b, rq, as,
+         nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask |
+                            SpvRayFlagsTerminateOnFirstHitKHRMask),
+         nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+         nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+         nir_imm_float(&b, 100));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_def *c_uv = nir_rq_load(&b, 2, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_barycentrics,
+         .committed = false);
+      nir_def *c_prim = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_primitive_index,
+         .committed = false);
+      nir_def *tex_coord =
+         nir_fadd(&b, c_uv, nir_u2f32(&b, nir_vec2(&b, c_prim, c_prim)));
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_backend1, tex_coord);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_push_if(&b, nir_fge_imm(&b, nir_channel(&b, &tex->def, 3), 0.5f));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, NULL);
+
+      nir_def *htype = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_type,
+         .committed = true);
+      nir_store_global(&b, htype, nir_imm_int64(&b, 0x10003080040ull),
+                       .align_mul = 4);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "vis confirm");
+
+      unsigned ld_1936 = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+                !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH) &&
+                nir_intrinsic_base(intr) == 1936)
+               ld_1936++;
+         }
+      }
+      /* Only the candidate interval filter loads 1936; confirm skips it. */
+      CHECK(ld_1936 == 1);
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {
+         .dev = {.chip = AGX_CHIP_G15S, .encoding = AGX_ISA_ENCODING_AGX3B},
+         .no_preamble = true,
+         .has_scratch = true,
+      };
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.info.uses_ray_traversal && part.info.main_size);
+      CHECK(part.info.scratch_size == 0);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: Single-exit-arm if (other arm jumps via break) propagates
+    * candidate SCS 1920 availability into the post-if block. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         "Gen1 single-exit SCS 1920 reuse");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 1;
+
+      nir_variable *query =
+         nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+      query->data.ray_query = true;
+      nir_def *as = nir_load_global_constant(
+         &b, 1, 64, nir_imm_int64(&b, 0x10002000000ull), .align_mul = 8);
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_def *rq = &nir_build_deref_var(&b, query)->def;
+      nir_rq_initialize(&b, rq, as, nir_imm_int(&b, SpvRayFlagsSkipAABBsKHRMask),
+                        nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
+                        nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
+                        nir_imm_float(&b, 100));
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+      nir_def *p1 = NULL;
+      nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, lane, 1), 0));
+      p1 = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_primitive_index,
+         .committed = false);
+      nir_push_else(&b, NULL);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+      nir_def *p2 = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_primitive_index,
+         .committed = false);
+      nir_push_if(&b, nir_ine_imm(&b, nir_iand(&b, p1, p2), 0));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_if(&b, NULL);
+      nir_pop_loop(&b, NULL);
+
+      nir_def *htype = nir_rq_load(&b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_type,
+         .committed = true);
+      nir_store_global(&b, htype, nir_imm_int64(&b, 0x10003080050ull),
+                       .align_mul = 4);
+
+      CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+      nir_validate_shader(b.shader, "single-exit scs reuse");
+
+      unsigned ld_1920 = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_scs_indexed_agx &&
+                !(nir_intrinsic_flags(intr) & AGX_NIR_SCS_TOUCH) &&
+                nir_intrinsic_base(intr) == 1920)
+               ld_1920++;
+         }
+      }
+      CHECK(ld_1920 == 1);
+      ralloc_free(b.shader);
+   }
+
+   printf("Gen1_SCS_SINGLE_EXIT_REUSE_AND_VIS_CONFIRM_PASS\n");
+}
+
 int main(void) {
  setbuf(stdout, NULL);
  glsl_type_singleton_init_or_ref();
@@ -3424,6 +3588,7 @@ int main(void) {
  query_control_words();
  refills_without_candidates();
  scs_backed_state_and_load_reuse();
+ gen1_scs_single_exit_reuse_and_vis_confirm();
  glsl_type_singleton_decref();
  return 0;
 }

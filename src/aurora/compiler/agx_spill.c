@@ -5873,7 +5873,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       !remat_only && has_loop && ctx->sampled_cap_applied &&
       ctx->sampled_cap_fast_reject &&
       ctx->sampled_cap_applied_level <= AGX_SAMPLED_CAP_LOOSE &&
-      ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+      ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
       !ctx->key->dev.emit_agx3d;
 
    /* Exact early-abort liveness proof for reject_loop_reload: a non-remat,

@@ -1097,6 +1097,10 @@ struct hk_sync_state {
     * state compares it to know whether anything happened since. */
    uint32_t epoch;
 
+   /* Incremented by every hk_sync_write_timestamp(). Unlike stamp_copy_count
+    * it does not go back when a batch of copies launches. */
+   uint32_t timestamp_writes;
+
    /* A meta helper selected an exact stream; do not replace it. */
    bool pin_cs;
 
@@ -1398,6 +1402,10 @@ struct hk_sync_queue {
    uint32_t retired_next, retired_count;
 
    uint64_t submitted[HK_SYNC_NUM_SQ];
+   /* Exact priors: highest CDM ordinal on this queue already covered by a
+    * memory-scoped deferred host flush (used to elide redundant host flushes
+    * when host_qcopy strips the sole CDM stream of a render-only submit). */
+   uint64_t host_flushed_cdm;
    /* Exact priors: every command of the submission being resolved waits
     * through these ordinals (same-queue semaphore waits, hk_gpu_waits.h).
     * Set by the submitter around hk_sync_resolve_submit_ex() and
@@ -1624,11 +1632,6 @@ uint16_t hk_sync_chain_dst(VkPipelineStageFlags2 stages);
 /* The chain classes a second scope raises besides its kinds
  * (hk_sync_kinds_dst()). HK_SYNC_COMPUTE stands for HK_SYNC_CHAIN_COMPUTE. */
 uint16_t hk_sync_chain_classes(VkPipelineStageFlags2 stages);
-
-/* The destination classes and chain classes that a lowered same-queue
- * semaphore wait with the given destination stage mask raises in
- * hk_sync_queue::tail. An unspecified mask (0) fails closed to every class. */
-uint16_t hk_sync_wait_dst_kinds(VkPipelineStageFlags2 stages);
 
 /* Add the chains of all barriers of a dependency to the scopes that
  * hk_sync_dependency_kinds() returned, for hk_sync_barrier(). */
@@ -2117,17 +2120,6 @@ uint16_t hk_sync_queue_kinds(const struct hk_sync_queue *q, unsigned sq);
  * Only through these does a chain (hk_sync_chain_kinds()) add a wait to such a
  * stream. */
 uint16_t hk_sync_queue_carried(const struct hk_sync_queue *q, unsigned sq);
-
-/* The tail watermark on subqueue sq that orders later leading top-of-pipe
- * timestamps (minimum of compute and transfer tails). */
-uint64_t hk_sync_queue_stamp_tail(const struct hk_sync_queue *q, unsigned sq);
-
-/* Raise exact-prior queue tails for stage-scoped same-queue semaphore waits
- * lowered before hk_sync_resolve_submit_ex(). Skips ordinals already retired
- * and widens tail_cdm_img_bloom when covering HK_SYNC_GFX_IMG on CDM. */
-void hk_sync_apply_wait_tails(
-   struct hk_sync_queue *q,
-   const uint64_t wait_tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ]);
 
 /* What the barriers of command buffers merged into one command make each
  * destination class wait for on each subqueue. */

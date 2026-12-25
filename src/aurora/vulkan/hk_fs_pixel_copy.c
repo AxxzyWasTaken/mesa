@@ -14,18 +14,297 @@
 #include <math.h>
 #include <string.h>
 
+struct push_samp_idx {
+   uint16_t push_off;
+   uint8_t bits;
+   uint8_t shift;
+   uint32_t mask;
+   uint32_t clamp;
+};
+
 static bool
-extract_static_resource_deref(const nir_src *src, uint16_t *set_out,
-                              uint16_t *binding_out)
+match_push_const_int_load(nir_scalar s, uint16_t *offset_out,
+                          uint8_t *bits_out)
+{
+   s = nir_scalar_resolved(s.def, s.comp);
+   if (!s.def || !nir_scalar_is_intrinsic(s))
+      return false;
+   const unsigned bits = s.def->bit_size;
+   if (bits != 8 && bits != 16 && bits != 32)
+      return false;
+
+   const uint32_t elem_bytes = bits / 8;
+   nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
+   uint32_t offset = (uint32_t)s.comp * elem_bytes;
+
+   if (load->intrinsic == nir_intrinsic_load_push_constant) {
+      if (!nir_src_is_const(load->src[0]))
+         return false;
+      const uint64_t off =
+         (uint64_t)nir_intrinsic_base(load) + nir_src_as_uint(load->src[0]);
+      if (off > UINT32_MAX - offset)
+         return false;
+      offset += (uint32_t)off;
+   } else if (load->intrinsic == nir_intrinsic_load_deref) {
+      nir_deref_instr *d = nir_src_as_deref(load->src[0]);
+      if (!d || d->modes != nir_var_mem_push_const ||
+          (glsl_get_explicit_stride(d->type) &&
+           glsl_get_explicit_stride(d->type) != elem_bytes))
+         return false;
+      while (d->deref_type != nir_deref_type_var) {
+         nir_deref_instr *parent = nir_deref_instr_parent(d);
+         if (!parent)
+            return false;
+         if (d->deref_type == nir_deref_type_struct) {
+            const int field =
+               glsl_get_struct_field_offset(parent->type, d->strct.index);
+            if (field < 0 || (unsigned)field > UINT32_MAX - offset)
+               return false;
+            offset += (uint32_t)field;
+         } else if (d->deref_type == nir_deref_type_array ||
+                    d->deref_type == nir_deref_type_ptr_as_array) {
+            const unsigned stride = nir_deref_instr_array_stride(d);
+            if (!stride || !nir_src_is_const(d->arr.index))
+               return false;
+            const uint64_t idx = nir_src_as_uint(d->arr.index);
+            if (idx > (UINT32_MAX - offset) / stride)
+               return false;
+            offset += (uint32_t)(idx * stride);
+         } else if (d->deref_type == nir_deref_type_cast) {
+            /* Only chase casts whose parent is another push-const deref. */
+         } else {
+            return false;
+         }
+         d = parent;
+      }
+   } else {
+      return false;
+   }
+
+   if ((offset & (elem_bytes - 1)) || offset > HK_MAX_PUSH_SIZE - elem_bytes ||
+       offset > UINT16_MAX)
+      return false;
+   *offset_out = (uint16_t)offset;
+   *bits_out = (uint8_t)bits;
+   return true;
+}
+
+static bool
+match_push_sampler_index(nir_scalar s, struct push_samp_idx *out,
+                         unsigned depth)
+{
+   if (depth == 0 || !s.def)
+      return false;
+   s = nir_scalar_resolved(s.def, s.comp);
+   if (!s.def)
+      return false;
+
+   uint16_t off = 0;
+   uint8_t bits = 0;
+   if (match_push_const_int_load(s, &off, &bits)) {
+      *out = (struct push_samp_idx){
+         .push_off = off,
+         .bits = bits,
+         .shift = 0,
+         .mask = bits == 32 ? UINT32_MAX : ((1u << bits) - 1u),
+         .clamp = UINT32_MAX,
+      };
+      return true;
+   }
+
+   if (!nir_scalar_is_alu(s))
+      return false;
+
+   const nir_op op = nir_scalar_alu_op(s);
+   switch (op) {
+   case nir_op_u2u32:
+   case nir_op_u2u16:
+   case nir_op_u2u8: {
+      nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+      if (!match_push_sampler_index(src, out, depth - 1))
+         return false;
+      const unsigned dst_bits = s.def->bit_size;
+      if (dst_bits < src.def->bit_size) {
+         const uint32_t trunc_mask = (1u << dst_bits) - 1u;
+         if (out->clamp != UINT32_MAX &&
+             (out->clamp > trunc_mask || (out->mask & ~trunc_mask) != 0))
+            return false;
+         out->mask &= trunc_mask;
+      }
+      return true;
+   }
+
+   case nir_op_i2i32:
+   case nir_op_i2i16: {
+      nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+      if (!match_push_sampler_index(src, out, depth - 1))
+         return false;
+      const unsigned src_bits = src.def->bit_size;
+      const unsigned dst_bits = s.def->bit_size;
+      if (dst_bits > src_bits) {
+         /* Sign-extension matches unsigned zero-extension only if the sign bit
+          * is guaranteed zero. */
+         if (src_bits >= 32 || (out->mask & (1u << (src_bits - 1))))
+            return false;
+      } else if (dst_bits < src_bits) {
+         const uint32_t trunc_mask = (1u << dst_bits) - 1u;
+         if (out->clamp != UINT32_MAX &&
+             (out->clamp > trunc_mask || (out->mask & ~trunc_mask) != 0))
+            return false;
+         out->mask &= trunc_mask;
+      }
+      return true;
+   }
+
+   case nir_op_unpack_32_2x16_split_x: {
+      nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+      if (!src.def || src.def->bit_size != 32 ||
+          !match_push_sampler_index(src, out, depth - 1) ||
+          out->clamp != UINT32_MAX)
+         return false;
+      out->mask &= 0xffffu;
+      return true;
+   }
+
+   case nir_op_unpack_32_2x16_split_y: {
+      nir_scalar src = nir_scalar_chase_alu_src(s, 0);
+      if (!src.def || src.def->bit_size != 32 ||
+          !match_push_sampler_index(src, out, depth - 1) ||
+          out->clamp != UINT32_MAX || out->shift > 16)
+         return false;
+      out->mask = (out->mask >> 16) & 0xffffu;
+      out->shift += 16;
+      return true;
+   }
+
+   case nir_op_ushr: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (!a.def || !nir_scalar_is_const(b))
+         return false;
+      const uint64_t sh = nir_scalar_as_uint(b);
+      if (sh >= a.def->bit_size ||
+          !match_push_sampler_index(a, out, depth - 1) ||
+          out->clamp != UINT32_MAX || (unsigned)out->shift + sh >= 32)
+         return false;
+      out->mask >>= (unsigned)sh;
+      out->shift += (uint8_t)sh;
+      return true;
+   }
+
+   case nir_op_iand: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(b)) {
+         if (!match_push_sampler_index(a, out, depth - 1) ||
+             out->clamp != UINT32_MAX)
+            return false;
+         out->mask &= (uint32_t)nir_scalar_as_uint(b);
+         return true;
+      }
+      if (nir_scalar_is_const(a)) {
+         if (!match_push_sampler_index(b, out, depth - 1) ||
+             out->clamp != UINT32_MAX)
+            return false;
+         out->mask &= (uint32_t)nir_scalar_as_uint(a);
+         return true;
+      }
+      return false;
+   }
+
+   case nir_op_ubitfield_extract: {
+      nir_scalar val = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar boff = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar bcnt = nir_scalar_chase_alu_src(s, 2);
+      if (!val.def || !nir_scalar_is_const(boff) || !nir_scalar_is_const(bcnt))
+         return false;
+      const uint64_t shift = nir_scalar_as_uint(boff);
+      const uint64_t cnt = nir_scalar_as_uint(bcnt);
+      if (cnt == 0 || cnt > 32 || shift >= val.def->bit_size ||
+          shift + cnt > val.def->bit_size ||
+          !match_push_sampler_index(val, out, depth - 1) ||
+          out->clamp != UINT32_MAX || (unsigned)out->shift + shift >= 32)
+         return false;
+      const uint32_t bitmask = cnt == 32 ? UINT32_MAX : ((1u << cnt) - 1u);
+      out->mask = (out->mask >> (unsigned)shift) & bitmask;
+      out->shift += (uint8_t)shift;
+      return true;
+   }
+
+   case nir_op_umin: {
+      nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(b)) {
+         const uint64_t lim = nir_scalar_as_uint(b);
+         if (lim > UINT32_MAX || !match_push_sampler_index(a, out, depth - 1))
+            return false;
+         out->clamp = MIN2(out->clamp, (uint32_t)lim);
+         return true;
+      }
+      if (nir_scalar_is_const(a)) {
+         const uint64_t lim = nir_scalar_as_uint(a);
+         if (lim > UINT32_MAX || !match_push_sampler_index(b, out, depth - 1))
+            return false;
+         out->clamp = MIN2(out->clamp, (uint32_t)lim);
+         return true;
+      }
+      return false;
+   }
+
+   default:
+      return false;
+   }
+}
+
+static bool
+extract_resource_deref(const nir_src *src, uint16_t *set_out,
+                       uint16_t *binding_out, uint32_t *array_idx_out,
+                       bool allow_push_idx, bool *is_push_out,
+                       struct push_samp_idx *push_idx_out)
 {
    nir_deref_instr *d = nir_src_as_deref(*src);
    if (!d)
       return false;
 
-   if (d->deref_type == nir_deref_type_array) {
-      if (!nir_src_is_const(d->arr.index) || nir_src_as_uint(d->arr.index) != 0)
+   uint64_t elem_idx = 0;
+   uint64_t elem_stride = 1;
+   bool is_push = false;
+   struct push_samp_idx push_idx = {0};
+
+   while (d && d->deref_type != nir_deref_type_var) {
+      nir_deref_instr *parent = nir_deref_instr_parent(d);
+      if (!parent)
          return false;
-      d = nir_deref_instr_parent(d);
+      if (d->deref_type == nir_deref_type_cast) {
+         d = parent;
+         continue;
+      }
+      if (d->deref_type != nir_deref_type_array)
+         return false;
+
+      if (nir_src_is_const(d->arr.index)) {
+         if (is_push)
+            return false;
+         const uint64_t idx = nir_src_as_uint(d->arr.index);
+         if (idx > (UINT32_MAX - elem_idx) / elem_stride)
+            return false;
+         elem_idx += idx * elem_stride;
+         if (parent->deref_type != nir_deref_type_var) {
+            const unsigned len = glsl_get_length(parent->type);
+            if (!len || elem_stride > UINT32_MAX / len)
+               return false;
+            elem_stride *= len;
+         }
+      } else if (allow_push_idx && is_push_out && push_idx_out && !is_push &&
+                 elem_stride == 1 && parent->deref_type == nir_deref_type_var) {
+         if (!match_push_sampler_index(nir_get_scalar(d->arr.index.ssa, 0),
+                                       &push_idx, 8))
+            return false;
+         is_push = true;
+      } else {
+         return false;
+      }
+      d = parent;
    }
    if (!d || d->deref_type != nir_deref_type_var || !d->var)
       return false;
@@ -36,6 +315,11 @@ extract_static_resource_deref(const nir_src *src, uint16_t *set_out,
 
    *set_out = (uint16_t)d->var->data.descriptor_set;
    *binding_out = (uint16_t)d->var->data.binding;
+   *array_idx_out = (uint32_t)elem_idx;
+   if (is_push_out)
+      *is_push_out = is_push;
+   if (push_idx_out && is_push)
+      *push_idx_out = push_idx;
    return true;
 }
 
@@ -207,12 +491,13 @@ match_pixel_base(nir_scalar s, unsigned axis, bool pixel_center_integer,
 struct ubo_tracker {
    bool has_ubo;
    uint16_t set, binding;
+   uint32_t array_idx;
    uint32_t min_off, max_end;
 };
 
 static bool
 ubo_tracker_record(struct ubo_tracker *t, uint16_t set, uint16_t binding,
-                   uint32_t offset)
+                   uint32_t array_idx, uint32_t offset)
 {
    if ((offset & 3) || offset > UINT32_MAX - 4)
       return false;
@@ -220,11 +505,12 @@ ubo_tracker_record(struct ubo_tracker *t, uint16_t set, uint16_t binding,
       t->has_ubo = true;
       t->set = set;
       t->binding = binding;
+      t->array_idx = array_idx;
       t->min_off = offset;
       t->max_end = offset + 4;
       return true;
    }
-   if (t->set != set || t->binding != binding)
+   if (t->set != set || t->binding != binding || t->array_idx != array_idx)
       return false;
    const uint32_t lo = MIN2(t->min_off, offset);
    const uint32_t hi = MAX2(t->max_end, offset + 4);
@@ -237,7 +523,7 @@ ubo_tracker_record(struct ubo_tracker *t, uint16_t set, uint16_t binding,
 
 static bool
 match_ubo_load(nir_scalar s, uint16_t *set_out, uint16_t *binding_out,
-               uint32_t *offset_out)
+               uint32_t *array_idx_out, uint32_t *offset_out)
 {
    if (!s.def || s.def->bit_size != 32 || !nir_scalar_is_intrinsic(s))
       return false;
@@ -246,6 +532,7 @@ match_ubo_load(nir_scalar s, uint16_t *set_out, uint16_t *binding_out,
       return false;
 
    uint32_t offset = 4 * s.comp;
+   uint64_t array_idx = 0;
    nir_intrinsic_instr *desc = NULL;
    nir_variable *var = NULL;
 
@@ -264,8 +551,16 @@ match_ubo_load(nir_scalar s, uint16_t *set_out, uint16_t *binding_out,
            glsl_get_explicit_stride(d->type) != 4))
          return false;
 
-      while (d->deref_type != nir_deref_type_cast &&
-             d->deref_type != nir_deref_type_var) {
+      while (d->deref_type != nir_deref_type_var) {
+         if (d->deref_type == nir_deref_type_cast) {
+            nir_deref_instr *parent = nir_deref_instr_parent(d);
+            if (!parent) {
+               desc = nir_src_as_intrinsic(d->parent);
+               break;
+            }
+            d = parent;
+            continue;
+         }
          nir_deref_instr *parent = nir_deref_instr_parent(d);
          if (!parent)
             return false;
@@ -275,14 +570,23 @@ match_ubo_load(nir_scalar s, uint16_t *set_out, uint16_t *binding_out,
             if (field < 0 || (unsigned)field > UINT32_MAX - offset)
                return false;
             offset += (uint32_t)field;
-         } else if (d->deref_type == nir_deref_type_array) {
-            const unsigned stride = nir_deref_instr_array_stride(d);
-            if (!stride || !nir_src_is_const(d->arr.index))
+         } else if (d->deref_type == nir_deref_type_array ||
+                    d->deref_type == nir_deref_type_ptr_as_array) {
+            if (!nir_src_is_const(d->arr.index))
                return false;
             const uint64_t idx = nir_src_as_uint(d->arr.index);
-            if (idx > (UINT32_MAX - offset) / stride)
-               return false;
-            offset += (uint32_t)(idx * stride);
+            if (d->deref_type == nir_deref_type_array &&
+                parent->deref_type == nir_deref_type_var &&
+                glsl_type_is_struct_or_ifc(d->type)) {
+               if (idx > UINT32_MAX)
+                  return false;
+               array_idx = idx;
+            } else {
+               const unsigned stride = nir_deref_instr_array_stride(d);
+               if (!stride || idx > (UINT32_MAX - offset) / stride)
+                  return false;
+               offset += (uint32_t)(idx * stride);
+            }
          } else {
             return false;
          }
@@ -290,15 +594,13 @@ match_ubo_load(nir_scalar s, uint16_t *set_out, uint16_t *binding_out,
       }
       if (d->deref_type == nir_deref_type_var)
          var = d->var;
-      else
-         desc = nir_src_as_intrinsic(d->parent);
    } else {
       return false;
    }
 
    unsigned set, binding;
    if (var) {
-      if (!glsl_type_is_struct_or_ifc(var->type) ||
+      if (!glsl_type_is_struct_or_ifc(glsl_without_array(var->type)) ||
           (var->data.access & ACCESS_VOLATILE))
          return false;
       set = var->data.descriptor_set;
@@ -307,21 +609,35 @@ match_ubo_load(nir_scalar s, uint16_t *set_out, uint16_t *binding_out,
       if (desc && desc->intrinsic == nir_intrinsic_load_vulkan_descriptor &&
           nir_intrinsic_desc_type(desc) == nir_descriptor_type_uniform_buffer)
          desc = nir_src_as_intrinsic(desc->src[0]);
+      int64_t reindex_delta = 0;
+      unsigned hops = 0;
+      while (desc && desc->intrinsic == nir_intrinsic_vulkan_resource_reindex &&
+             nir_intrinsic_desc_type(desc) == nir_descriptor_type_uniform_buffer) {
+         if (++hops > 8 || !nir_src_is_const(desc->src[1]))
+            return false;
+         reindex_delta += nir_src_as_int(desc->src[1]);
+         desc = nir_src_as_intrinsic(desc->src[0]);
+      }
       if (!desc || desc->intrinsic != nir_intrinsic_vulkan_resource_index ||
           nir_intrinsic_desc_type(desc) != nir_descriptor_type_uniform_buffer ||
-          !nir_src_is_const(desc->src[0]) ||
-          nir_src_as_uint(desc->src[0]) != 0)
+          !nir_src_is_const(desc->src[0]))
          return false;
+      const int64_t final_idx =
+         (int64_t)nir_src_as_uint(desc->src[0]) + reindex_delta;
+      if (final_idx < 0 || final_idx > UINT32_MAX)
+         return false;
+      array_idx = (uint64_t)final_idx;
       set = nir_intrinsic_desc_set(desc);
       binding = nir_intrinsic_binding(desc);
    }
 
    if (offset > UINT32_MAX - 4 || (offset & 3) ||
-       set > UINT16_MAX || binding > UINT16_MAX)
+       set > UINT16_MAX || binding > UINT16_MAX || array_idx > UINT32_MAX)
       return false;
 
    *set_out = (uint16_t)set;
    *binding_out = (uint16_t)binding;
+   *array_idx_out = (uint32_t)array_idx;
    *offset_out = offset;
    return true;
 }
@@ -329,61 +645,17 @@ match_ubo_load(nir_scalar s, uint16_t *set_out, uint16_t *binding_out,
 static bool
 match_push_const_load(nir_scalar s, uint32_t *offset_out)
 {
-   if (!s.def || s.def->bit_size != 32 || !nir_scalar_is_intrinsic(s))
+   uint16_t off = 0;
+   uint8_t bits = 0;
+   if (!match_push_const_int_load(s, &off, &bits) || bits != 32)
       return false;
-   nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
-
-   uint32_t offset = 4 * s.comp;
-   if (load->intrinsic == nir_intrinsic_load_push_constant) {
-      if (!nir_src_is_const(load->src[0]))
-         return false;
-      const uint64_t off =
-         (uint64_t)nir_intrinsic_base(load) + nir_src_as_uint(load->src[0]);
-      if (off > UINT32_MAX - offset)
-         return false;
-      offset += (uint32_t)off;
-   } else if (load->intrinsic == nir_intrinsic_load_deref) {
-      nir_deref_instr *d = nir_src_as_deref(load->src[0]);
-      if (!d || d->modes != nir_var_mem_push_const ||
-          (glsl_get_explicit_stride(d->type) &&
-           glsl_get_explicit_stride(d->type) != 4))
-         return false;
-      while (d->deref_type != nir_deref_type_var) {
-         nir_deref_instr *parent = nir_deref_instr_parent(d);
-         if (!parent)
-            return false;
-         if (d->deref_type == nir_deref_type_struct) {
-            const int field =
-               glsl_get_struct_field_offset(parent->type, d->strct.index);
-            if (field < 0 || (unsigned)field > UINT32_MAX - offset)
-               return false;
-            offset += (uint32_t)field;
-         } else if (d->deref_type == nir_deref_type_array) {
-            const unsigned stride = nir_deref_instr_array_stride(d);
-            if (!stride || !nir_src_is_const(d->arr.index))
-               return false;
-            const uint64_t idx = nir_src_as_uint(d->arr.index);
-            if (idx > (UINT32_MAX - offset) / stride)
-               return false;
-            offset += (uint32_t)(idx * stride);
-         } else {
-            return false;
-         }
-         d = parent;
-      }
-   } else {
-      return false;
-   }
-
-   if ((offset & 3) || offset > HK_MAX_PUSH_SIZE - 4)
-      return false;
-   *offset_out = offset;
+   *offset_out = off;
    return true;
 }
 
 static bool
 match_txs_dim(nir_scalar s, uint16_t tex_set, uint16_t tex_binding,
-              uint32_t *dim_out)
+              uint32_t tex_array_idx, uint32_t *dim_out)
 {
    s = nir_scalar_resolved(s.def, s.comp);
    if (!s.def || !nir_scalar_is_alu(s))
@@ -408,9 +680,10 @@ match_txs_dim(nir_scalar s, uint16_t tex_set, uint16_t tex_binding,
    if (deref_idx < 0)
       return false;
    uint16_t set, binding;
-   if (!extract_static_resource_deref(&txs->src[deref_idx].src, &set,
-                                      &binding) ||
-       set != tex_set || binding != tex_binding)
+   uint32_t array_idx = 0;
+   if (!extract_resource_deref(&txs->src[deref_idx].src, &set, &binding,
+                               &array_idx, false, NULL, NULL) ||
+       set != tex_set || binding != tex_binding || array_idx != tex_array_idx)
       return false;
 
    const int lod_idx = nir_tex_instr_src_index(txs, nir_tex_src_lod);
@@ -426,8 +699,8 @@ match_txs_dim(nir_scalar s, uint16_t tex_set, uint16_t tex_binding,
 
 static bool
 match_uniform_scalar(nir_scalar s, uint16_t tex_set, uint16_t tex_binding,
-                     struct ubo_tracker *ubos, struct hk_fs_copy_scalar *out,
-                     unsigned depth)
+                     uint32_t tex_array_idx, struct ubo_tracker *ubos,
+                     struct hk_fs_copy_scalar *out, unsigned depth)
 {
    if (depth == 0 || !s.def || s.def->bit_size != 32)
       return false;
@@ -445,9 +718,9 @@ match_uniform_scalar(nir_scalar s, uint16_t tex_set, uint16_t tex_binding,
    }
 
    uint16_t set, binding;
-   uint32_t off;
-   if (match_ubo_load(s, &set, &binding, &off)) {
-      if (!ubo_tracker_record(ubos, set, binding, off))
+   uint32_t array_idx = 0, off = 0;
+   if (match_ubo_load(s, &set, &binding, &array_idx, &off)) {
+      if (!ubo_tracker_record(ubos, set, binding, array_idx, off))
          return false;
       *out = (struct hk_fs_copy_scalar){
          .src = HK_FS_COPY_SCALAR_UBO,
@@ -465,7 +738,7 @@ match_uniform_scalar(nir_scalar s, uint16_t tex_set, uint16_t tex_binding,
    }
 
    uint32_t dim;
-   if (match_txs_dim(s, tex_set, tex_binding, &dim)) {
+   if (match_txs_dim(s, tex_set, tex_binding, tex_array_idx, &dim)) {
       *out = (struct hk_fs_copy_scalar){
          .src = HK_FS_COPY_SCALAR_TEX_DIM,
          .value = dim,
@@ -477,14 +750,16 @@ match_uniform_scalar(nir_scalar s, uint16_t tex_set, uint16_t tex_binding,
       const nir_op op = nir_scalar_alu_op(s);
       if (op == nir_op_fneg) {
          if (!match_uniform_scalar(nir_scalar_chase_alu_src(s, 0), tex_set,
-                                   tex_binding, ubos, out, depth - 1))
+                                   tex_binding, tex_array_idx, ubos, out,
+                                   depth - 1))
             return false;
          out->neg = !out->neg;
          return true;
       }
       if (op == nir_op_frcp) {
          if (!match_uniform_scalar(nir_scalar_chase_alu_src(s, 0), tex_set,
-                                   tex_binding, ubos, out, depth - 1))
+                                   tex_binding, tex_array_idx, ubos, out,
+                                   depth - 1))
             return false;
          out->inv = !out->inv;
          return true;
@@ -495,8 +770,8 @@ match_uniform_scalar(nir_scalar s, uint16_t tex_set, uint16_t tex_binding,
          if (nir_scalar_is_const(num) &&
              (nir_scalar_as_float(num) == 1.0f ||
               nir_scalar_as_float(num) == -1.0f)) {
-            if (!match_uniform_scalar(den, tex_set, tex_binding, ubos, out,
-                                      depth - 1))
+            if (!match_uniform_scalar(den, tex_set, tex_binding, tex_array_idx,
+                                      ubos, out, depth - 1))
                return false;
             out->inv = !out->inv;
             if (nir_scalar_as_float(num) == -1.0f)
@@ -511,7 +786,7 @@ match_uniform_scalar(nir_scalar s, uint16_t tex_set, uint16_t tex_binding,
 
 static bool
 match_scale_term(nir_scalar s, unsigned axis, bool pixel_center_integer,
-                 uint16_t tex_set, uint16_t tex_binding,
+                 uint16_t tex_set, uint16_t tex_binding, uint32_t tex_array_idx,
                  struct ubo_tracker *ubos, struct hk_fs_copy_scalar *scale_out,
                  bool *origin_int_out)
 {
@@ -525,11 +800,13 @@ match_scale_term(nir_scalar s, unsigned axis, bool pixel_center_integer,
       nir_scalar b = nir_scalar_chase_alu_src(s, 1);
       struct ubo_tracker saved = *ubos;
       if (match_pixel_base(a, axis, pixel_center_integer, origin_int_out) &&
-          match_uniform_scalar(b, tex_set, tex_binding, ubos, scale_out, 6))
+          match_uniform_scalar(b, tex_set, tex_binding, tex_array_idx, ubos,
+                               scale_out, 6))
          return true;
       *ubos = saved;
       if (match_pixel_base(b, axis, pixel_center_integer, origin_int_out) &&
-          match_uniform_scalar(a, tex_set, tex_binding, ubos, scale_out, 6))
+          match_uniform_scalar(a, tex_set, tex_binding, tex_array_idx, ubos,
+                               scale_out, 6))
          return true;
       *ubos = saved;
       return false;
@@ -540,7 +817,8 @@ match_scale_term(nir_scalar s, unsigned axis, bool pixel_center_integer,
       nir_scalar b = nir_scalar_chase_alu_src(s, 1);
       struct ubo_tracker saved = *ubos;
       if (match_pixel_base(a, axis, pixel_center_integer, origin_int_out) &&
-          match_uniform_scalar(b, tex_set, tex_binding, ubos, scale_out, 6)) {
+          match_uniform_scalar(b, tex_set, tex_binding, tex_array_idx, ubos,
+                               scale_out, 6)) {
          scale_out->inv = !scale_out->inv;
          return true;
       }
@@ -554,7 +832,7 @@ match_scale_term(nir_scalar s, unsigned axis, bool pixel_center_integer,
 static bool
 match_affine_coord_axis(nir_scalar s, unsigned axis, bool pixel_center_integer,
                         uint16_t tex_set, uint16_t tex_binding,
-                        struct ubo_tracker *ubos,
+                        uint32_t tex_array_idx, struct ubo_tracker *ubos,
                         struct hk_fs_copy_scalar *scale_out,
                         struct hk_fs_copy_scalar *bias_out,
                         bool *origin_int_out)
@@ -570,14 +848,17 @@ match_affine_coord_axis(nir_scalar s, unsigned axis, bool pixel_center_integer,
       nir_scalar a = nir_scalar_chase_alu_src(s, 0);
       nir_scalar b = nir_scalar_chase_alu_src(s, 1);
       nir_scalar c = nir_scalar_chase_alu_src(s, 2);
-      if (match_uniform_scalar(c, tex_set, tex_binding, ubos, bias_out, 6)) {
+      if (match_uniform_scalar(c, tex_set, tex_binding, tex_array_idx, ubos,
+                               bias_out, 6)) {
          struct ubo_tracker after_bias = *ubos;
          if (match_pixel_base(a, axis, pixel_center_integer, origin_int_out) &&
-             match_uniform_scalar(b, tex_set, tex_binding, ubos, scale_out, 6))
+             match_uniform_scalar(b, tex_set, tex_binding, tex_array_idx, ubos,
+                                  scale_out, 6))
             return true;
          *ubos = after_bias;
          if (match_pixel_base(b, axis, pixel_center_integer, origin_int_out) &&
-             match_uniform_scalar(a, tex_set, tex_binding, ubos, scale_out, 6))
+             match_uniform_scalar(a, tex_set, tex_binding, tex_array_idx, ubos,
+                                  scale_out, 6))
             return true;
       }
       *ubos = saved;
@@ -588,8 +869,9 @@ match_affine_coord_axis(nir_scalar s, unsigned axis, bool pixel_center_integer,
       nir_scalar a = nir_scalar_chase_alu_src(s, 0);
       nir_scalar b = nir_scalar_chase_alu_src(s, 1);
       if (match_scale_term(a, axis, pixel_center_integer, tex_set, tex_binding,
-                           ubos, scale_out, origin_int_out) &&
-          match_uniform_scalar(b, tex_set, tex_binding, ubos, bias_out, 6)) {
+                           tex_array_idx, ubos, scale_out, origin_int_out) &&
+          match_uniform_scalar(b, tex_set, tex_binding, tex_array_idx, ubos,
+                               bias_out, 6)) {
          if (op == nir_op_fsub)
             bias_out->neg = !bias_out->neg;
          return true;
@@ -597,15 +879,16 @@ match_affine_coord_axis(nir_scalar s, unsigned axis, bool pixel_center_integer,
       *ubos = saved;
       if (op == nir_op_fadd &&
           match_scale_term(b, axis, pixel_center_integer, tex_set, tex_binding,
-                           ubos, scale_out, origin_int_out) &&
-          match_uniform_scalar(a, tex_set, tex_binding, ubos, bias_out, 6))
+                           tex_array_idx, ubos, scale_out, origin_int_out) &&
+          match_uniform_scalar(a, tex_set, tex_binding, tex_array_idx, ubos,
+                               bias_out, 6))
          return true;
       *ubos = saved;
       return false;
    }
 
    if (match_scale_term(s, axis, pixel_center_integer, tex_set, tex_binding,
-                        ubos, scale_out, origin_int_out)) {
+                        tex_array_idx, ubos, scale_out, origin_int_out)) {
       *bias_out = (struct hk_fs_copy_scalar){
          .src = HK_FS_COPY_SCALAR_CONST,
          .value = fui(0.0f),
@@ -619,10 +902,13 @@ match_affine_coord_axis(nir_scalar s, unsigned axis, bool pixel_center_integer,
 
 static bool
 intrinsic_is_allowed_in_copy(const nir_intrinsic_instr *intr,
-                             const nir_intrinsic_instr *color_store)
+                             const nir_intrinsic_instr *const *color_stores,
+                             unsigned color_store_count)
 {
-   if (intr == color_store)
-      return true;
+   for (unsigned i = 0; i < color_store_count; ++i) {
+      if (intr == color_stores[i])
+         return true;
+   }
 
    switch (intr->intrinsic) {
    case nir_intrinsic_load_frag_coord:
@@ -631,6 +917,7 @@ intrinsic_is_allowed_in_copy(const nir_intrinsic_instr *intr,
    case nir_intrinsic_load_ubo:
    case nir_intrinsic_load_push_constant:
    case nir_intrinsic_vulkan_resource_index:
+   case nir_intrinsic_vulkan_resource_reindex:
    case nir_intrinsic_load_vulkan_descriptor:
       return true;
    case nir_intrinsic_load_deref: {
@@ -644,6 +931,95 @@ intrinsic_is_allowed_in_copy(const nir_intrinsic_instr *intr,
    default:
       return false;
    }
+}
+
+static bool
+collect_color_store(const nir_intrinsic_instr *store, nir_scalar out_chan[4],
+                    uint8_t *written_mask, bool *has_type,
+                    enum hk_fs_copy_output_type *out_type, unsigned *bit_size)
+{
+   nir_def *store_val = NULL;
+   unsigned write_mask = 0;
+   unsigned base_comp = 0;
+   enum hk_fs_copy_output_type type = HK_FS_COPY_OUT_FLOAT;
+
+   if (store->intrinsic == nir_intrinsic_store_output) {
+      const struct nir_io_semantics sem = nir_intrinsic_io_semantics(store);
+      if ((sem.location != FRAG_RESULT_DATA0 &&
+           sem.location != FRAG_RESULT_COLOR) ||
+          sem.dual_source_blend_index != 0 ||
+          !nir_src_is_const(store->src[1]) ||
+          nir_src_as_uint(store->src[1]) != 0)
+         return false;
+
+      base_comp = nir_intrinsic_component(store);
+      store_val = store->src[0].ssa;
+      write_mask = nir_intrinsic_write_mask(store);
+      const nir_alu_type src_type = nir_intrinsic_src_type(store);
+      const nir_alu_type base = nir_alu_type_get_base_type(src_type);
+      if (base == nir_type_float)
+         type = HK_FS_COPY_OUT_FLOAT;
+      else if (base == nir_type_uint)
+         type = HK_FS_COPY_OUT_UINT;
+      else if (base == nir_type_int)
+         type = HK_FS_COPY_OUT_SINT;
+      else
+         return false;
+   } else {
+      nir_deref_instr *d = nir_src_as_deref(store->src[0]);
+      if (!d || d->modes != nir_var_shader_out)
+         return false;
+      unsigned arr_comp = 0;
+      if (d->deref_type == nir_deref_type_array) {
+         if (!nir_src_is_const(d->arr.index))
+            return false;
+         arr_comp = (unsigned)nir_src_as_uint(d->arr.index);
+         d = nir_deref_instr_parent(d);
+      }
+      if (!d || d->deref_type != nir_deref_type_var || !d->var)
+         return false;
+      const nir_variable *var = d->var;
+      if ((var->data.location != FRAG_RESULT_DATA0 &&
+           var->data.location != FRAG_RESULT_COLOR) ||
+          var->data.index != 0 || var->data.fb_fetch_output ||
+          glsl_type_is_array(var->type))
+         return false;
+
+      base_comp = var->data.location_frac + arr_comp;
+      store_val = store->src[1].ssa;
+      write_mask = nir_intrinsic_write_mask(store);
+      const enum glsl_base_type bt = glsl_get_base_type(var->type);
+      if (bt == GLSL_TYPE_FLOAT || bt == GLSL_TYPE_FLOAT16)
+         type = HK_FS_COPY_OUT_FLOAT;
+      else if (bt == GLSL_TYPE_UINT || bt == GLSL_TYPE_UINT16)
+         type = HK_FS_COPY_OUT_UINT;
+      else if (bt == GLSL_TYPE_INT || bt == GLSL_TYPE_INT16)
+         type = HK_FS_COPY_OUT_SINT;
+      else
+         return false;
+   }
+
+   if (!store_val || !write_mask || base_comp >= 4)
+      return false;
+
+   if (!*has_type) {
+      *has_type = true;
+      *out_type = type;
+      *bit_size = store_val->bit_size;
+   } else if (*out_type != type || *bit_size != store_val->bit_size) {
+      return false;
+   }
+
+   u_foreach_bit(c, write_mask) {
+      if (c >= store_val->num_components)
+         return false;
+      const unsigned dst_c = base_comp + c;
+      if (dst_c >= 4 || (*written_mask & BITFIELD_BIT(dst_c)))
+         return false;
+      out_chan[dst_c] = nir_scalar_resolved(store_val, c);
+      *written_mask |= BITFIELD_BIT(dst_c);
+   }
+   return true;
 }
 
 struct hk_fs_copy_1to1
@@ -675,7 +1051,8 @@ hk_fs_analyze_pixel_copy(const nir_shader *fs)
 
    const nir_block *block = nir_cf_node_as_block(cf);
    const nir_tex_instr *sample_tex = NULL;
-   const nir_intrinsic_instr *color_store = NULL;
+   const nir_intrinsic_instr *color_stores[4] = {0};
+   unsigned color_store_count = 0;
 
    nir_foreach_instr(instr, block) {
       switch (instr->type) {
@@ -699,9 +1076,9 @@ hk_fs_analyze_pixel_copy(const nir_shader *fs)
          const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          if (intr->intrinsic == nir_intrinsic_store_output ||
              intr->intrinsic == nir_intrinsic_store_deref) {
-            if (color_store)
+            if (color_store_count >= ARRAY_SIZE(color_stores))
                return empty;
-            color_store = intr;
+            color_stores[color_store_count++] = intr;
          }
          break;
       }
@@ -711,7 +1088,7 @@ hk_fs_analyze_pixel_copy(const nir_shader *fs)
       }
    }
 
-   if (!sample_tex || !color_store)
+   if (!sample_tex || color_store_count == 0)
       return empty;
 
    /* Re-validate every intrinsic (no discards, atomics, stores, barriers,
@@ -739,6 +1116,15 @@ hk_fs_analyze_pixel_copy(const nir_shader *fs)
       case nir_tex_src_sampler_deref:
          samp_deref_idx = (int)i;
          break;
+      case nir_tex_src_offset: {
+         nir_def *off_def = sample_tex->src[i].src.ssa;
+         for (unsigned c = 0; c < off_def->num_components; ++c) {
+            nir_scalar sc = nir_scalar_resolved(off_def, c);
+            if (!nir_scalar_is_const(sc) || nir_scalar_as_int(sc) != 0)
+               return empty;
+         }
+         break;
+      }
       default:
          return empty;
       }
@@ -748,15 +1134,20 @@ hk_fs_analyze_pixel_copy(const nir_shader *fs)
       return empty;
 
    uint16_t tex_set = 0, tex_binding = 0;
-   if (!extract_static_resource_deref(&sample_tex->src[tex_deref_idx].src,
-                                      &tex_set, &tex_binding))
+   uint32_t tex_array_idx = 0;
+   if (!extract_resource_deref(&sample_tex->src[tex_deref_idx].src, &tex_set,
+                               &tex_binding, &tex_array_idx, false, NULL, NULL))
       return empty;
 
    uint16_t samp_set = 0, samp_binding = 0;
+   uint32_t samp_array_idx = 0;
+   bool samp_idx_is_push = false;
+   struct push_samp_idx samp_push_idx = {0};
    if (sample_tex->op != nir_texop_txf) {
       if (samp_deref_idx >= 0) {
-         if (!extract_static_resource_deref(
-                &sample_tex->src[samp_deref_idx].src, &samp_set, &samp_binding))
+         if (!extract_resource_deref(&sample_tex->src[samp_deref_idx].src,
+                                     &samp_set, &samp_binding, &samp_array_idx,
+                                     true, &samp_idx_is_push, &samp_push_idx))
             return empty;
       } else {
          /* Combined sampler variable without separate sampler_deref. */
@@ -767,6 +1158,7 @@ hk_fs_analyze_pixel_copy(const nir_shader *fs)
             return empty;
          samp_set = tex_set;
          samp_binding = tex_binding;
+         samp_array_idx = tex_array_idx;
       }
    }
 
@@ -791,7 +1183,7 @@ hk_fs_analyze_pixel_copy(const nir_shader *fs)
    nir_foreach_instr(instr, block) {
       if (instr->type == nir_instr_type_intrinsic) {
          if (!intrinsic_is_allowed_in_copy(nir_instr_as_intrinsic(instr),
-                                           color_store))
+                                           color_stores, color_store_count))
             return empty;
       } else if (instr->type == nir_instr_type_tex &&
                  instr != &sample_tex->instr) {
@@ -802,59 +1194,18 @@ hk_fs_analyze_pixel_copy(const nir_shader *fs)
    }
 
    /* Validate colour output target, type, and identity channel pass-through. */
-   nir_def *store_val = NULL;
-   unsigned write_mask = 0;
+   nir_scalar out_chan[4] = {{0}};
+   uint8_t write_mask = 0;
+   bool has_type = false;
    enum hk_fs_copy_output_type out_type = HK_FS_COPY_OUT_FLOAT;
+   unsigned store_bit_size = 0;
 
-   if (color_store->intrinsic == nir_intrinsic_store_output) {
-      const struct nir_io_semantics sem =
-         nir_intrinsic_io_semantics(color_store);
-      if ((sem.location != FRAG_RESULT_DATA0 &&
-           sem.location != FRAG_RESULT_COLOR) ||
-          sem.dual_source_blend_index != 0 ||
-          nir_intrinsic_component(color_store) != 0 ||
-          !nir_src_is_const(color_store->src[1]) ||
-          nir_src_as_uint(color_store->src[1]) != 0)
-         return empty;
-
-      store_val = color_store->src[0].ssa;
-      write_mask = nir_intrinsic_write_mask(color_store);
-      const nir_alu_type src_type = nir_intrinsic_src_type(color_store);
-      const nir_alu_type base = nir_alu_type_get_base_type(src_type);
-      if (base == nir_type_float)
-         out_type = HK_FS_COPY_OUT_FLOAT;
-      else if (base == nir_type_uint)
-         out_type = HK_FS_COPY_OUT_UINT;
-      else if (base == nir_type_int)
-         out_type = HK_FS_COPY_OUT_SINT;
-      else
-         return empty;
-   } else {
-      nir_deref_instr *d = nir_src_as_deref(color_store->src[0]);
-      if (!d || d->modes != nir_var_shader_out ||
-          d->deref_type != nir_deref_type_var || !d->var)
-         return empty;
-      const nir_variable *var = d->var;
-      if ((var->data.location != FRAG_RESULT_DATA0 &&
-           var->data.location != FRAG_RESULT_COLOR) ||
-          var->data.index != 0 || var->data.location_frac != 0 ||
-          var->data.fb_fetch_output || glsl_type_is_array(var->type))
-         return empty;
-
-      store_val = color_store->src[1].ssa;
-      write_mask = nir_intrinsic_write_mask(color_store);
-      const enum glsl_base_type bt = glsl_get_base_type(var->type);
-      if (bt == GLSL_TYPE_FLOAT || bt == GLSL_TYPE_FLOAT16)
-         out_type = HK_FS_COPY_OUT_FLOAT;
-      else if (bt == GLSL_TYPE_UINT || bt == GLSL_TYPE_UINT16)
-         out_type = HK_FS_COPY_OUT_UINT;
-      else if (bt == GLSL_TYPE_INT || bt == GLSL_TYPE_INT16)
-         out_type = HK_FS_COPY_OUT_SINT;
-      else
+   for (unsigned i = 0; i < color_store_count; ++i) {
+      if (!collect_color_store(color_stores[i], out_chan, &write_mask,
+                               &has_type, &out_type, &store_bit_size))
          return empty;
    }
-
-   if (!store_val || !write_mask)
+   if (!has_type || !write_mask)
       return empty;
 
    const nir_alu_type tex_base =
@@ -865,8 +1216,8 @@ hk_fs_analyze_pixel_copy(const nir_shader *fs)
       return empty;
 
    /* Require bit sizes to match cleanly (no narrowing/widening truncation). */
-   if (store_val->bit_size != sample_tex->def.bit_size ||
-       (store_val->bit_size != 32 && store_val->bit_size != 16))
+   if (store_bit_size != sample_tex->def.bit_size ||
+       (store_bit_size != 32 && store_bit_size != 16))
       return empty;
 
    /* Count longest consecutive prefix [0..k) where output channel c is written
@@ -874,19 +1225,18 @@ hk_fs_analyze_pixel_copy(const nir_shader *fs)
     * the active prefix, and only allow constant padding on higher channels
     * (e.g. vec4(tex.xyz, 1.0) writing a 3-channel target). */
    unsigned identity_components = 0;
-   for (unsigned c = 0; c < 4 && c < store_val->num_components; ++c) {
+   for (unsigned c = 0; c < 4; ++c) {
       if (!(write_mask & BITFIELD_BIT(c)))
          break;
-      nir_scalar s = nir_scalar_resolved(store_val, c);
-      if (s.def == &sample_tex->def && s.comp == c) {
+      if (out_chan[c].def == &sample_tex->def && out_chan[c].comp == c) {
          identity_components++;
       } else {
          /* Any remaining written channel must be a literal constant so we
           * never hide side computation or swizzled channels. */
-         for (unsigned r = c; r < 4 && r < store_val->num_components; ++r) {
+         for (unsigned r = c; r < 4; ++r) {
             if (!(write_mask & BITFIELD_BIT(r)))
                continue;
-            if (!nir_scalar_is_const(nir_scalar_resolved(store_val, r)))
+            if (!nir_scalar_is_const(out_chan[r]))
                return empty;
          }
          break;
@@ -899,14 +1249,24 @@ hk_fs_analyze_pixel_copy(const nir_shader *fs)
        BITFIELD_MASK(identity_components))
       return empty;
 
-   struct hk_fs_copy_1to1 res = {
-      .output_type = (uint8_t)out_type,
-      .identity_components = (uint8_t)identity_components,
-      .tex_set = tex_set,
-      .tex_binding = tex_binding,
-      .samp_set = samp_set,
-      .samp_binding = samp_binding,
-   };
+   struct hk_fs_copy_1to1 res;
+   memset(&res, 0, sizeof(res));
+   res.output_type = (uint8_t)out_type;
+   res.identity_components = (uint8_t)identity_components;
+   res.tex_set = tex_set;
+   res.tex_binding = tex_binding;
+   res.tex_array_idx = tex_array_idx;
+   res.samp_set = samp_set;
+   res.samp_binding = samp_binding;
+   res.samp_array_idx = samp_array_idx;
+   if (samp_idx_is_push) {
+      res.samp_idx_is_push = true;
+      res.samp_idx_bits = samp_push_idx.bits;
+      res.samp_idx_shift = samp_push_idx.shift;
+      res.samp_idx_push_off = samp_push_idx.push_off;
+      res.samp_idx_mask = samp_push_idx.mask;
+      res.samp_idx_clamp = samp_push_idx.clamp;
+   }
 
    nir_def *coord = sample_tex->src[coord_idx].src.ssa;
    const bool pci = fs->info.fs.pixel_center_integer;
@@ -927,8 +1287,8 @@ hk_fs_analyze_pixel_copy(const nir_shader *fs)
    for (unsigned a = 0; a < 2; ++a) {
       bool origin_int = false;
       if (!match_affine_coord_axis(nir_get_scalar(coord, a), a, pci, tex_set,
-                                   tex_binding, &ubos, &res.scale[a],
-                                   &res.bias[a], &origin_int))
+                                   tex_binding, tex_array_idx, &ubos,
+                                   &res.scale[a], &res.bias[a], &origin_int))
          return empty;
       if (origin_int)
          res.pixel_origin_int |= BITFIELD_BIT(a);
@@ -938,6 +1298,7 @@ hk_fs_analyze_pixel_copy(const nir_shader *fs)
    if (ubos.has_ubo) {
       res.ubo_set = ubos.set;
       res.ubo_binding = ubos.binding;
+      res.ubo_array_idx = ubos.array_idx;
       res.ubo_min_offset = ubos.min_off;
       res.ubo_bytes = ubos.max_end - ubos.min_off;
    }
@@ -946,9 +1307,10 @@ hk_fs_analyze_pixel_copy(const nir_shader *fs)
 
 static uint16_t
 copy_push_binding_offset(const struct hk_descriptor_set_layout *layout,
-                         unsigned binding, VkDescriptorType expected_a,
+                         unsigned binding, uint32_t elem_idx,
+                         VkDescriptorType expected_a,
                          VkDescriptorType expected_b, uint32_t expected_stride,
-                         bool *is_b_out)
+                         bool *is_b_out, uint32_t *array_size_out)
 {
    if (!layout ||
        !(layout->vk.flags &
@@ -957,16 +1319,24 @@ copy_push_binding_offset(const struct hk_descriptor_set_layout *layout,
       return 0;
 
    const struct hk_descriptor_set_binding_layout *b = &layout->binding[binding];
-   if (b->array_size != 1 || b->flags || b->stride != expected_stride ||
-       b->offset >= UINT16_MAX)
+   if (b->array_size == 0 || b->stride != expected_stride)
       return 0;
 
    if (b->type != expected_a && b->type != expected_b)
       return 0;
 
+   if (elem_idx >= b->array_size)
+      return 0;
+
+   const uint64_t off = (uint64_t)b->offset + (uint64_t)elem_idx * b->stride;
+   if (off >= UINT16_MAX)
+      return 0;
+
    if (is_b_out)
       *is_b_out = (b->type == expected_b);
-   return (uint16_t)(b->offset + 1);
+   if (array_size_out)
+      *array_size_out = b->array_size;
+   return (uint16_t)(off + 1);
 }
 
 void
@@ -983,9 +1353,9 @@ hk_fs_copy_populate_push_offsets(
          vk_to_hk_descriptor_set_layout(set_layouts[c->tex_set]);
       bool combined = false;
       c->tex_push_off = copy_push_binding_offset(
-         l, c->tex_binding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+         l, c->tex_binding, c->tex_array_idx, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
          VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sampled_desc_stride,
-         &combined);
+         &combined, NULL);
       c->tex_push_combined = combined;
       c->tex_push_native_sampler_idx = l->native_sampler_indices;
    }
@@ -994,9 +1364,12 @@ hk_fs_copy_populate_push_offsets(
        c->samp_set < set_layout_count && set_layouts[c->samp_set]) {
       const struct hk_descriptor_set_layout *l =
          vk_to_hk_descriptor_set_layout(set_layouts[c->samp_set]);
+      uint32_t array_size = 0;
       c->samp_push_off = copy_push_binding_offset(
-         l, c->samp_binding, VK_DESCRIPTOR_TYPE_SAMPLER,
-         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sampled_desc_stride, NULL);
+         l, c->samp_binding, c->samp_idx_is_push ? 0u : c->samp_array_idx,
+         VK_DESCRIPTOR_TYPE_SAMPLER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+         sampled_desc_stride, NULL, &array_size);
+      c->samp_push_array_size = c->samp_idx_is_push ? array_size : 0u;
       c->samp_push_native_sampler_idx = l->native_sampler_indices;
    }
 
@@ -1005,9 +1378,9 @@ hk_fs_copy_populate_push_offsets(
       const struct hk_descriptor_set_layout *l =
          vk_to_hk_descriptor_set_layout(set_layouts[c->ubo_set]);
       c->ubo_push_off = copy_push_binding_offset(
-         l, c->ubo_binding, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         l, c->ubo_binding, c->ubo_array_idx, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
          VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, sizeof(struct hk_buffer_address),
-         NULL);
+         NULL, NULL);
    }
 }
 

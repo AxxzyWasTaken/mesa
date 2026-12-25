@@ -955,6 +955,9 @@ struct hk_api_shader {
     * original API NIR, before lowering descriptors to global addresses.
     * Missing evidence (including native imports) is unsafe. */
    bool cover_no_physical_writes;
+   /* Nothing in the shader reads or writes through a physical pointer. Same
+    * provenance and conservative false default as cover_no_physical_writes. */
+   bool no_physical_access;
 
    /* Cached summary across all compiled variants of this API shader, set once
     * creation/deserialization finishes and updated monotonically if a late
