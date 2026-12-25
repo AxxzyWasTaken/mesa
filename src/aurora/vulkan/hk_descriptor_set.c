@@ -2384,6 +2384,29 @@ hk_push_binding_is_sampler(VkDescriptorType type)
           type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 }
 
+static inline bool
+hk_push_binding_needs_sampler_coverage(
+   const struct hk_descriptor_set_binding_layout *bl)
+{
+   if (!hk_push_binding_is_sampler(bl->type))
+      return false;
+   if (!bl->immutable_samplers)
+      return true;
+   /* For COMBINED_IMAGE_SAMPLER with an immutable deferred_rgba4_border
+    * sampler, layout->immutable_border_sampler_flags intentionally leaves
+    * border flags at 0 and HK_BORDER_SAMPLER_CUSTOM is only set at descriptor
+    * write time when an RGBA4 image view is bound. Require coverage so a
+    * partial push update to another binding cannot clear that bit. */
+   if (bl->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+      return false;
+   for (uint32_t i = 0; i < bl->array_size; ++i) {
+      const struct hk_sampler *s = bl->immutable_samplers[i];
+      if (s && s->has_border && s->deferred_rgba4_border)
+         return true;
+   }
+   return false;
+}
+
 static struct hk_push_update_coverage
 hk_push_writes_coverage(const struct hk_descriptor_set_layout *layout,
                         uint32_t write_count,
@@ -2410,8 +2433,7 @@ hk_push_writes_coverage(const struct hk_descriptor_set_layout *layout,
       const bool need_gfx =
          is_img && (bl->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS) != 0 &&
          !layout->has_uab_gfx_images;
-      const bool need_samp =
-         hk_push_binding_is_sampler(bl->type) && !bl->immutable_samplers;
+      const bool need_samp = hk_push_binding_needs_sampler_coverage(bl);
       if (!need_vs && !need_gfx && !need_samp)
          continue;
 
@@ -2484,8 +2506,7 @@ hk_push_template_coverage(const struct hk_descriptor_set_layout *layout,
       const bool need_gfx =
          is_img && (bl->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS) != 0 &&
          !layout->has_uab_gfx_images;
-      const bool need_samp =
-         hk_push_binding_is_sampler(bl->type) && !bl->immutable_samplers;
+      const bool need_samp = hk_push_binding_needs_sampler_coverage(bl);
       if (!need_vs && !need_gfx && !need_samp)
          continue;
 
