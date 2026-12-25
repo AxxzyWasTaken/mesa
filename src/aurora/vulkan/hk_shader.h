@@ -24,6 +24,7 @@
 #include "agx_vdm_mesh_core.h"
 #include "agx_vdm_state_update_core.h"
 
+#include "hk_agx3_ioto_program_core.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_fs_pixel_copy.h"
@@ -604,9 +605,14 @@ struct hk_shader {
    uint64_t constant_data_id;
 
    /* BO for any uploaded shader part */
-   /* Code heap chunk holding the binary, at bo_offset. */
+   /* Code heap chunk holding the shader aux payload (rodata + preamble), at
+    * bo_offset. When bo_size > 0, rodata and preamble live at rodata_bo_offset
+    * and preamble_bo_offset rather than inside a full binary_size upload. */
    struct agx_bo *bo;
    uint32_t bo_offset;
+   uint32_t bo_size;
+   uint32_t rodata_bo_offset;
+   uint32_t preamble_bo_offset;
 
    /* Cache of fast linked variants */
    struct {
@@ -711,6 +717,60 @@ static inline uint64_t
 hk_shader_code_va(const struct hk_shader *s)
 {
    return s->bo->va->addr + s->bo_offset;
+}
+
+static inline uint64_t
+hk_shader_rodata_base_va(const struct hk_shader *s)
+{
+   return s->bo_size ? (s->bo->va->addr + s->rodata_bo_offset)
+                     : hk_shader_code_va(s);
+}
+
+static inline uint32_t
+hk_shader_rodata_offset(const struct hk_shader *s)
+{
+   return s->bo_size ? 0u : s->b.info.rodata.offset;
+}
+
+static inline uint32_t
+hk_shader_rodata_alloc_size(const struct hk_shader *s)
+{
+   return s->bo_size ? s->bo_size : s->b.info.binary_size;
+}
+
+static inline uint64_t
+hk_shader_rodata_va(const struct hk_shader *s)
+{
+   return hk_shader_rodata_base_va(s) + hk_shader_rodata_offset(s);
+}
+
+static inline uint64_t
+hk_shader_preamble_va(const struct hk_shader *s)
+{
+   return s->bo_size ? (s->bo->va->addr + s->preamble_bo_offset)
+                     : (hk_shader_code_va(s) + s->b.info.preamble_offset);
+}
+
+static inline bool
+hk_shader_constant_program(const struct hk_shader *s,
+                           struct agx_ioto_constant_program *out)
+{
+   if (!s || !s->code_ptr || !s->bo || !s->bo->va || !s->b.info.preamble_size ||
+       s->b.info.preamble_offset > s->code_size ||
+       s->b.info.preamble_size > s->code_size - s->b.info.preamble_offset)
+      return false;
+
+   if (s->bo_size) {
+      return hk_agx3_g17p_constant_program_from_binary(
+         (const uint8_t *)s->code_ptr + s->b.info.preamble_offset,
+         s->b.info.preamble_size, 0, s->b.info.preamble_size,
+         hk_shader_preamble_va(s), s->b.info.preamble_size, out);
+   }
+
+   return hk_agx3_g17p_constant_program_from_binary(
+      s->code_ptr, s->code_size, s->b.info.preamble_offset,
+      s->b.info.preamble_size, hk_shader_code_va(s), s->b.info.binary_size,
+      out);
 }
 
 static inline bool

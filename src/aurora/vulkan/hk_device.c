@@ -38,6 +38,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "poly/geometry.h"
 #include "util/hash_table.h"
+#include "util/mesa-blake3.h"
 #include "util/os_misc.h"
 #include "util/ralloc.h"
 #include "util/simple_mtx.h"
@@ -642,6 +643,156 @@ hk_init_vm_status_mirror(struct hk_device *dev)
 #define HK_CODE_CHUNK_MAX_SIZE     (1024u * 1024u)
 #define HK_CODE_ALIGNMENT          256u
 
+/* Reserve 128 MiB of the 4 GiB USC window for non-shader runtime slabs
+ * (Ioto program slabs, USC command slabs, BG/EOT) so shader compilation
+ * cannot starve command-buffer recording. */
+#define HK_CODE_USC_RESERVE_BYTES  (128ull * 1024u * 1024u)
+
+struct hk_code_dedup_bo {
+   struct list_head link;
+   struct list_head entries;
+   struct agx_bo *bo;
+};
+
+struct hk_code_dedup_key {
+   blake3_hash blake3;
+   uint32_t size;
+};
+
+struct hk_code_dedup_entry {
+   struct list_head bo_link;
+   struct hk_code_dedup_key key;
+   struct hk_code_dedup_bo *dbo;
+   uint32_t hash;
+   uint32_t offset;
+};
+
+static uint32_t
+hk_code_dedup_hash(const void *key)
+{
+   const struct hk_code_dedup_key *k = key;
+   uint32_t h;
+   memcpy(&h, k->blake3, sizeof(h));
+   return h ^ k->size;
+}
+
+static bool
+hk_code_dedup_equal(const void *a, const void *b)
+{
+   const struct hk_code_dedup_key *ka = a;
+   const struct hk_code_dedup_key *kb = b;
+   return ka->size == kb->size &&
+          memcmp(ka->blake3, kb->blake3, sizeof(ka->blake3)) == 0;
+}
+
+/* Reclaim any dedup-tracked BO whose only remaining reference belongs to the
+ * dedup table itself (neither heap->chunk nor any live shader references it).
+ * Race-free because dedup hits take their reference under heap->lock. */
+static bool
+hk_code_heap_sweep_dead(struct hk_device *dev)
+{
+   struct hk_code_heap *heap = &dev->code_heap;
+   struct list_head dead_bos;
+   list_inithead(&dead_bos);
+
+   simple_mtx_lock(&heap->lock);
+   if (heap->dedup_ht && heap->dedup_bo_ht) {
+      list_for_each_entry_safe(struct hk_code_dedup_bo, dbo, &heap->dedup_bos,
+                               link) {
+         if (p_atomic_read(&dbo->bo->refcnt) != 1)
+            continue;
+         list_for_each_entry_safe(struct hk_code_dedup_entry, ent,
+                                  &dbo->entries, bo_link) {
+            struct hash_entry *he = _mesa_hash_table_search_pre_hashed(
+               heap->dedup_ht, ent->hash, &ent->key);
+            if (he && he->data == ent)
+               _mesa_hash_table_remove(heap->dedup_ht, he);
+            list_del(&ent->bo_link);
+            free(ent);
+         }
+         _mesa_hash_table_remove_key(heap->dedup_bo_ht, dbo->bo);
+         list_del(&dbo->link);
+         list_addtail(&dbo->link, &dead_bos);
+      }
+   }
+   simple_mtx_unlock(&heap->lock);
+
+   bool freed_any = false;
+   list_for_each_entry_safe(struct hk_code_dedup_bo, dbo, &dead_bos, link) {
+      list_del(&dbo->link);
+      agx_bo_unreference(&dev->dev, dbo->bo);
+      free(dbo);
+      freed_any = true;
+   }
+   return freed_any;
+}
+
+static bool
+hk_code_heap_clear_dedup(struct hk_device *dev)
+{
+   struct hk_code_heap *heap = &dev->code_heap;
+   struct hash_table *old_ht = NULL;
+   struct hash_table *old_bo_ht = NULL;
+   struct list_head old_bos;
+   list_inithead(&old_bos);
+
+   simple_mtx_lock(&heap->lock);
+   old_ht = heap->dedup_ht;
+   old_bo_ht = heap->dedup_bo_ht;
+   heap->dedup_ht = NULL;
+   heap->dedup_bo_ht = NULL;
+   if (heap->dedup_bos.next) {
+      list_splicetail(&heap->dedup_bos, &old_bos);
+      list_inithead(&heap->dedup_bos);
+   }
+   simple_mtx_unlock(&heap->lock);
+
+   bool freed_any = false;
+   list_for_each_entry_safe(struct hk_code_dedup_bo, dbo, &old_bos, link) {
+      list_del(&dbo->link);
+      list_for_each_entry_safe(struct hk_code_dedup_entry, ent, &dbo->entries,
+                               bo_link) {
+         list_del(&ent->bo_link);
+         free(ent);
+      }
+      agx_bo_unreference(&dev->dev, dbo->bo);
+      free(dbo);
+      freed_any = true;
+   }
+   if (old_bo_ht)
+      _mesa_hash_table_destroy(old_bo_ht, NULL);
+   if (old_ht)
+      _mesa_hash_table_destroy(old_ht, NULL);
+   return freed_any;
+}
+
+static bool
+hk_code_usc_has_headroom(struct hk_device *dev, size_t alloc_bytes,
+                         uint64_t *usc_free_out)
+{
+   /* Unit tests that mock agx_bo_create leave shader_base == 0 and usc_heap
+    * uninitialized. Every real AGX2/AGX3 device initializes shader_base and
+    * usc_heap in agx_open_device(). */
+   if (!dev->dev.shader_base)
+      return true;
+
+   simple_mtx_lock(&dev->dev.usc_vma_lock);
+   const uint64_t usc_free = dev->dev.usc_heap.free_size;
+   simple_mtx_unlock(&dev->dev.usc_vma_lock);
+
+   if (usc_free_out)
+      *usc_free_out = usc_free;
+
+   const uint64_t guard = dev->dev.guard_size;
+   if ((uint64_t)alloc_bytes > UINT64_MAX - guard ||
+       (uint64_t)alloc_bytes + guard > UINT64_MAX - HK_CODE_USC_RESERVE_BYTES)
+      return false;
+
+   const uint64_t need =
+      HK_CODE_USC_RESERVE_BYTES + (uint64_t)alloc_bytes + guard;
+   return usc_free >= need;
+}
+
 uint32_t
 hk_code_heap_max_chunk_size(uint64_t sysmem_B)
 {
@@ -661,15 +812,65 @@ hk_code_heap_init(struct hk_code_heap *heap, uint64_t sysmem_B)
    heap->max_chunk_size = hk_code_heap_max_chunk_size(sysmem_B);
    heap->next_chunk_size =
       MIN2(HK_CODE_CHUNK_INITIAL_SIZE, heap->max_chunk_size);
+   list_inithead(&heap->dedup_bos);
+   heap->dedup_ht =
+      _mesa_hash_table_create(NULL, hk_code_dedup_hash, hk_code_dedup_equal);
+   heap->dedup_bo_ht =
+      _mesa_hash_table_create(NULL, _mesa_hash_pointer, _mesa_key_pointer_equal);
+   if (!heap->dedup_ht || !heap->dedup_bo_ht) {
+      if (heap->dedup_ht)
+         _mesa_hash_table_destroy(heap->dedup_ht, NULL);
+      if (heap->dedup_bo_ht)
+         _mesa_hash_table_destroy(heap->dedup_bo_ht, NULL);
+      heap->dedup_ht = NULL;
+      heap->dedup_bo_ht = NULL;
+   }
 }
 
 void
 hk_code_heap_finish(struct hk_device *dev)
 {
+   hk_code_heap_clear_dedup(dev);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    dev->code_heap.chunk = NULL;
    dev->code_heap.offset = 0;
    simple_mtx_destroy(&dev->code_heap.lock);
+}
+
+static struct agx_bo *
+hk_code_create_bo(struct hk_device *dev, size_t size)
+{
+   /* Slow path (new chunk or oversized shader): reclaim chunks whose shaders
+    * have all been destroyed so destroyed pipelines do not pin USC space. */
+   hk_code_heap_sweep_dead(dev);
+
+   uint64_t usc_free = 0;
+   if (!hk_code_usc_has_headroom(dev, size, &usc_free)) {
+      agx_bo_cache_evict_all(&dev->dev);
+      if (!hk_code_usc_has_headroom(dev, size, &usc_free)) {
+         if (hk_code_heap_sweep_dead(dev))
+            agx_bo_cache_evict_all(&dev->dev);
+         if (!hk_code_usc_has_headroom(dev, size, &usc_free)) {
+            mesa_loge_once(
+               "hk_code_alloc: USC window headroom exhausted "
+               "(free 0x%" PRIx64 " B, need %zu B + %llu B reserve)",
+               usc_free, size, (unsigned long long)HK_CODE_USC_RESERVE_BYTES);
+            return NULL;
+         }
+      }
+   }
+
+   struct agx_bo *bo =
+      agx_bo_create(&dev->dev, size, 0,
+                    AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_SHADER_HEAP,
+                    "Shader code");
+   if (!bo && hk_code_heap_sweep_dead(dev)) {
+      agx_bo_cache_evict_all(&dev->dev);
+      bo = agx_bo_create(&dev->dev, size, 0,
+                         AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_SHADER_HEAP,
+                         "Shader code");
+   }
+   return bo;
 }
 
 struct agx_bo *
@@ -683,10 +884,7 @@ hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
     * outside heap->lock so we neither stall concurrent shader uploads nor
     * discard the active chunk's remaining USC window space. */
    if (size > max_chunk) {
-      struct agx_bo *bo =
-         agx_bo_create(&dev->dev, size, 0,
-                       AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_SHADER_HEAP,
-                       "Shader code");
+      struct agx_bo *bo = hk_code_create_bo(dev, size);
       if (!bo || !agx_bo_map(bo)) {
          agx_bo_unreference(&dev->dev, bo);
          return NULL;
@@ -717,10 +915,7 @@ hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
 
    /* Allocate and map a new chunk outside heap->lock so concurrent pipeline
     * compiler and draw-time link threads never block on GEM_CREATE/VM_BIND/mmap. */
-   struct agx_bo *new_chunk =
-      agx_bo_create(&dev->dev, chunk_size, 0,
-                    AGX_BO_EXEC | AGX_BO_LOW_VA | AGX_BO_SHADER_HEAP,
-                    "Shader code");
+   struct agx_bo *new_chunk = hk_code_create_bo(dev, chunk_size);
    if (!new_chunk || !agx_bo_map(new_chunk)) {
       agx_bo_unreference(&dev->dev, new_chunk);
       return NULL;
@@ -758,11 +953,122 @@ hk_code_alloc(struct hk_device *dev, size_t size, uint32_t *offset)
    return bo;
 }
 
+struct agx_bo *
+hk_code_upload(struct hk_device *dev, const void *data, size_t size,
+               uint32_t *offset)
+{
+   if (!data || !size)
+      return NULL;
+
+   struct hk_code_heap *heap = &dev->code_heap;
+   if (size > UINT32_MAX) {
+      struct agx_bo *bo = hk_code_alloc(dev, size, offset);
+      if (!bo)
+         return NULL;
+      memcpy((uint8_t *)agx_bo_map(bo) + *offset, data, size);
+      agx_bo_assert_range(bo, *offset, size);
+      return bo;
+   }
+
+   struct hk_code_dedup_key key;
+   _mesa_blake3_compute(data, size, key.blake3);
+   key.size = (uint32_t)size;
+   const uint32_t hash = hk_code_dedup_hash(&key);
+
+   simple_mtx_lock(&heap->lock);
+   if (likely(heap->dedup_ht)) {
+      struct hash_entry *he =
+         _mesa_hash_table_search_pre_hashed(heap->dedup_ht, hash, &key);
+      if (he) {
+         struct hk_code_dedup_entry *ent = he->data;
+         struct agx_bo *bo = ent->dbo->bo;
+         agx_bo_reference(bo);
+         *offset = ent->offset;
+         simple_mtx_unlock(&heap->lock);
+         return bo;
+      }
+   }
+   simple_mtx_unlock(&heap->lock);
+
+   uint32_t off = 0;
+   struct agx_bo *bo = hk_code_alloc(dev, size, &off);
+   if (!bo)
+      return NULL;
+
+   memcpy((uint8_t *)agx_bo_map(bo) + off, data, size);
+   agx_bo_assert_range(bo, off, size);
+
+   struct hk_code_dedup_entry *new_ent = malloc(sizeof(*new_ent));
+   if (!new_ent) {
+      *offset = off;
+      return bo;
+   }
+   new_ent->key = key;
+   new_ent->dbo = NULL;
+   new_ent->hash = hash;
+   new_ent->offset = off;
+
+   struct agx_bo *drop_bo = NULL;
+   simple_mtx_lock(&heap->lock);
+   if (likely(heap->dedup_ht && heap->dedup_bo_ht)) {
+      struct hash_entry *he =
+         _mesa_hash_table_search_pre_hashed(heap->dedup_ht, hash, &key);
+      if (he) {
+         struct hk_code_dedup_entry *ent = he->data;
+         drop_bo = bo;
+         bo = ent->dbo->bo;
+         agx_bo_reference(bo);
+         *offset = ent->offset;
+         free(new_ent);
+      } else {
+         struct hash_entry *bo_he =
+            _mesa_hash_table_search(heap->dedup_bo_ht, bo);
+         struct hk_code_dedup_bo *dbo = bo_he ? bo_he->data : NULL;
+         if (!dbo) {
+            dbo = malloc(sizeof(*dbo));
+            if (dbo) {
+               dbo->bo = bo;
+               agx_bo_reference(bo);
+               list_inithead(&dbo->entries);
+               list_addtail(&dbo->link, &heap->dedup_bos);
+               _mesa_hash_table_insert(heap->dedup_bo_ht, bo, dbo);
+            }
+         }
+         if (dbo) {
+            new_ent->dbo = dbo;
+            list_addtail(&new_ent->bo_link, &dbo->entries);
+            _mesa_hash_table_insert_pre_hashed(heap->dedup_ht, hash,
+                                               &new_ent->key, new_ent);
+         } else {
+            free(new_ent);
+         }
+         *offset = off;
+      }
+   } else {
+      free(new_ent);
+      *offset = off;
+   }
+   simple_mtx_unlock(&heap->lock);
+
+   if (drop_bo)
+      agx_bo_unreference(&dev->dev, drop_bo);
+
+   return bo;
+}
+
 static struct agx_bo *
 hk_code_alloc_linked(struct agx_device *adev, size_t size, uint32_t *offset)
 {
    return hk_code_alloc(container_of(adev, struct hk_device, dev), size,
                         offset);
+}
+
+static struct agx_bo *
+hk_code_upload_linked(struct agx_device *adev, const void *data, size_t size,
+                      uint32_t *offset)
+{
+   return hk_code_upload(container_of(adev, struct hk_device, dev), data, size,
+                         offset);
 }
 
 /* Release before agx_close_device(), whose BO-cache eviction then frees the
@@ -1270,6 +1576,7 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    const uint64_t heap_capacity = pdev->mem_heaps[0].capacity;
    hk_code_heap_init(&dev->code_heap, heap_capacity);
    dev->dev.code_alloc = hk_code_alloc_linked;
+   dev->dev.code_upload = hk_code_upload_linked;
 
    result = vk_device_init(&dev->vk, &pdev->vk, &dispatch_table, pCreateInfo,
                            pAllocator);
@@ -1806,6 +2113,7 @@ fail_dev:
    agx_bo_unreference(&dev->dev, dev->physical_sparse_map);
    agx_bo_unreference(&dev->dev, dev->sparse_fill);
    agx_bo_unreference(&dev->dev, dev->shared_atomic64_locks);
+   hk_code_heap_clear_dedup(dev);
    agx_bo_unreference(&dev->dev, dev->code_heap.chunk);
    dev->code_heap.chunk = NULL;
    agx_close_device(&dev->dev);
@@ -1822,6 +2130,7 @@ fail_init:
    hk_sparse_alias_fini(&dev->sparse_alias);
    vk_device_finish(&dev->vk);
 fail_alloc:
+   hk_code_heap_clear_dedup(dev);
    simple_mtx_destroy(&dev->code_heap.lock);
    vk_free(&dev->vk.alloc, dev);
    return result;

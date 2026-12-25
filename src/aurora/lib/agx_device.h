@@ -194,6 +194,12 @@ struct agx_device {
     * the allocation at *offset. Without it, each program gets its own BO. */
    struct agx_bo *(*code_alloc)(struct agx_device *dev, size_t size,
                                 uint32_t *offset);
+   /* Optional content-addressed uploader for immutable linked executables:
+    * returns a referenced BO holding `size` bytes equal to `data` at *offset.
+    * When set, agx_fast_link() assembles into a scratch buffer and uploads
+    * through this hook so identical executables share one USC allocation. */
+   struct agx_bo *(*code_upload)(struct agx_device *dev, const void *data,
+                                 size_t size, uint32_t *offset);
 
    uint32_t debug;
 

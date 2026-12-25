@@ -8083,8 +8083,9 @@ hk_g17p_graphics_uniform_ranges(
       const struct agx_rodata *rodata = &s->b.info.rodata;
       if (!s->bo || !s->bo->va ||
           !hk_agx3_g17p_rodata_range(
-             rodata->base_uniform, rodata->size_16, hk_shader_code_va(s),
-             rodata->offset, s->b.info.binary_size, &ranges[count]))
+             rodata->base_uniform, rodata->size_16, hk_shader_rodata_base_va(s),
+             hk_shader_rodata_offset(s), hk_shader_rodata_alloc_size(s),
+             &ranges[count]))
          return hk_g17p_graphics_ranges_refused(range_count, count);
       sources[count] = HK_G17P_RANGE_SOURCE_CONSTANT;
       count++;
@@ -9303,7 +9304,7 @@ hk_g17p_launch_record(struct hk_cmd_buffer *cmd, unsigned stage, unsigned slot,
             const unsigned dwords = ranges[i].size_halfs / 2u;
             if (rodata->size_16 != 0 && s->bo && s->bo->va && s->code_ptr &&
                 s->code_size == s->b.info.binary_size &&
-                ranges[i].address == hk_shader_code_va(s) + rodata->offset &&
+                ranges[i].address == hk_shader_rodata_va(s) &&
                 ranges[i].start_halfs == rodata->base_uniform &&
                 (rodata->offset & 3u) == 0 &&
                 (ranges[i].start_halfs & 1u) == 0 &&
@@ -10200,10 +10201,7 @@ hk_g17p_graphics_program_desc_init(
 
    if (use_cprog &&
        (!s->bo || !s->bo->va || s->code_size != s->b.info.binary_size ||
-        !hk_agx3_g17p_constant_program_from_binary(
-           s->code_ptr, s->code_size, s->b.info.preamble_offset,
-           s->b.info.preamble_size, hk_shader_code_va(s),
-           s->b.info.binary_size, &desc->constant_program))) {
+        !hk_shader_constant_program(s, &desc->constant_program))) {
       mesa_loge_once("G17P graphics constant-program extent refused");
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
       return false;
@@ -10274,10 +10272,7 @@ hk_g17p_publish_mesh_loader(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       };
       if (use_cprog) {
          if (!s->bo || !s->bo->va || s->code_size != s->b.info.binary_size ||
-             !hk_agx3_g17p_constant_program_from_binary(
-                s->code_ptr, s->code_size, s->b.info.preamble_offset,
-                s->b.info.preamble_size, hk_shader_code_va(s),
-                s->b.info.binary_size, &desc.constant_program)) {
+             !hk_shader_constant_program(s, &desc.constant_program)) {
             mesa_loge_once("G17P mesh constant-program extent refused");
             vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
             return 0;
@@ -10394,8 +10389,10 @@ hk_upload_native_mesh_program(struct hk_cmd_buffer *cmd, struct hk_shader *s,
       if (agx_chip_gen1_mesh(dev->dev.chip) && rodata->size_16 != 0 &&
           (!s->bo || !s->bo->va ||
            !hk_agx3_g17p_rodata_range(rodata->base_uniform, rodata->size_16,
-                                      hk_shader_code_va(s), rodata->offset,
-                                      s->b.info.binary_size, &ranges[count++])))
+                                      hk_shader_rodata_base_va(s),
+                                      hk_shader_rodata_offset(s),
+                                      hk_shader_rodata_alloc_size(s),
+                                      &ranges[count++])))
          goto refused;
    } else if (!hk_g17p_graphics_uniform_ranges(cmd, s, linked,
                                                cmd->state.gfx.root, ranges,
@@ -13444,8 +13441,9 @@ hk_lazy_twin_upload_agx3_graphics_program(
       const struct agx_rodata *rodata = &s->b.info.rodata;
       if (count >= HK_AGX3_G17P_GRAPHICS_MAX_RANGES || !s->bo || !s->bo->va ||
           !hk_agx3_g17p_rodata_range(
-             rodata->base_uniform, rodata->size_16, hk_shader_code_va(s),
-             rodata->offset, s->b.info.binary_size, &ranges[count]))
+             rodata->base_uniform, rodata->size_16, hk_shader_rodata_base_va(s),
+             hk_shader_rodata_offset(s), hk_shader_rodata_alloc_size(s),
+             &ranges[count]))
          return 0;
       count++;
    }
@@ -13512,10 +13510,7 @@ hk_lazy_twin_upload_agx3_graphics_program(
    }
    if (s->b.info.has_preamble) {
       if (!s->bo || !s->bo->va || s->code_size != s->b.info.binary_size ||
-          !hk_agx3_g17p_constant_program_from_binary(
-             s->code_ptr, s->code_size, s->b.info.preamble_offset,
-             s->b.info.preamble_size, hk_shader_code_va(s),
-             s->b.info.binary_size, &desc.constant_program))
+          !hk_shader_constant_program(s, &desc.constant_program))
          return 0;
       desc.constant_program.request_prelude =
          s->b.info.agx3_preamble_uniform_inputs;

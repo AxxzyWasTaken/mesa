@@ -2241,8 +2241,9 @@ hk_g17p_internal_graphics_uniform_ranges(
       const struct agx_rodata *rodata = &s->b.info.rodata;
       if (count >= HK_G17P_COMPUTE_MAX_RANGES || !s->bo || !s->bo->va ||
           !hk_agx3_g17p_rodata_range(
-             rodata->base_uniform, rodata->size_16, hk_shader_code_va(s),
-             rodata->offset, s->b.info.binary_size, &ranges[count]))
+             rodata->base_uniform, rodata->size_16, hk_shader_rodata_base_va(s),
+             hk_shader_rodata_offset(s), hk_shader_rodata_alloc_size(s),
+             &ranges[count]))
          return false;
       count++;
    }
@@ -2326,8 +2327,9 @@ hk_g17p_compute_uniform_ranges_ex(
    if (rodata->size_16 != 0) {
       if (!s->bo || !s->bo->va ||
           !hk_agx3_g17p_rodata_range(
-             rodata->base_uniform, rodata->size_16, hk_shader_code_va(s),
-             rodata->offset, s->b.info.binary_size, &ranges[count]))
+             rodata->base_uniform, rodata->size_16, hk_shader_rodata_base_va(s),
+             hk_shader_rodata_offset(s), hk_shader_rodata_alloc_size(s),
+             &ranges[count]))
          return false;
       count++;
    }
@@ -2482,10 +2484,7 @@ hk_g17p_linked_program_desc(const struct hk_device *dev, struct hk_shader *s,
    const struct agx3_cprog_inputs *cprog_inputs = NULL;
    if (s->b.info.has_preamble) {
       if (!s->bo || !s->bo->va ||
-          !hk_agx3_g17p_constant_program_from_binary(
-             s->code_ptr, s->code_size, s->b.info.preamble_offset,
-             s->b.info.preamble_size, hk_shader_code_va(s),
-             s->b.info.binary_size, &constant_program))
+          !hk_shader_constant_program(s, &constant_program))
          return false;
       constant_program.force_external = true;
       constant_program.absolute_branch = true;
@@ -4276,9 +4275,9 @@ hk_dispatch_preamble_cs(struct hk_cmd_buffer *cmd,
    if (preamble_cs->b.info.rodata.size_16) {
       const struct agx_rodata *rodata = &preamble_cs->b.info.rodata;
       if (!hk_agx3_g17p_rodata_range(rodata->base_uniform, rodata->size_16,
-                                     hk_shader_code_va(preamble_cs),
-                                     rodata->offset,
-                                     preamble_cs->b.info.binary_size,
+                                     hk_shader_rodata_base_va(preamble_cs),
+                                     hk_shader_rodata_offset(preamble_cs),
+                                     hk_shader_rodata_alloc_size(preamble_cs),
                                      &ranges[range_count++]))
          return false;
    }
@@ -4628,10 +4627,7 @@ hk_dispatch_m5_native(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    };
    if (s->b.info.has_preamble) {
       if (internal || !s->bo || !s->bo->va ||
-          !hk_agx3_g17p_constant_program_from_binary(
-             s->code_ptr, s->code_size, s->b.info.preamble_offset,
-             s->b.info.preamble_size, hk_shader_code_va(s),
-             s->b.info.binary_size, &desc.constant_program))
+          !hk_shader_constant_program(s, &desc.constant_program))
          goto refused;
       desc.constant_program.force_external = true;
       desc.constant_program.absolute_branch = true;
@@ -5131,10 +5127,7 @@ hk_fs2cs_dispatch_m5(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    if (s->b.info.has_preamble) {
       if (!s->bo || !s->bo->va ||
-          !hk_agx3_g17p_constant_program_from_binary(
-             s->code_ptr, s->code_size, s->b.info.preamble_offset,
-             s->b.info.preamble_size, hk_shader_code_va(s),
-             s->b.info.binary_size, &desc.constant_program))
+          !hk_shader_constant_program(s, &desc.constant_program))
          return false;
       desc.constant_program.force_external = true;
       desc.constant_program.absolute_branch = true;
@@ -5577,8 +5570,9 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (rodata->size_16 != 0) {
          if (!s->bo || !s->bo->va ||
              !hk_agx3_g17p_rodata_range(
-                rodata->base_uniform, rodata->size_16, hk_shader_code_va(s),
-                rodata->offset, s->b.info.binary_size, &ranges[count]))
+                rodata->base_uniform, rodata->size_16,
+                hk_shader_rodata_base_va(s), hk_shader_rodata_offset(s),
+                hk_shader_rodata_alloc_size(s), &ranges[count]))
             return false;
          count++;
       }
@@ -8010,8 +8004,10 @@ hk_fused_compute_uniform_ranges(
    if (rodata->size_16 != 0) {
       if (!s->bo || !s->bo->va ||
           !hk_agx3_g17p_rodata_range(rodata->base_uniform, rodata->size_16,
-                                     hk_shader_code_va(s), rodata->offset,
-                                     s->b.info.binary_size, &ranges[count]))
+                                     hk_shader_rodata_base_va(s),
+                                     hk_shader_rodata_offset(s),
+                                     hk_shader_rodata_alloc_size(s),
+                                     &ranges[count]))
          return false;
       count++;
    }
@@ -8621,10 +8617,7 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
       };
       if (s->b.info.has_preamble) {
          if (!s->bo || !s->bo->va ||
-             !hk_agx3_g17p_constant_program_from_binary(
-                s->code_ptr, s->code_size, s->b.info.preamble_offset,
-                s->b.info.preamble_size, hk_shader_code_va(s),
-                s->b.info.binary_size, &desc.constant_program))
+             !hk_shader_constant_program(s, &desc.constant_program))
             return false;
          desc.constant_program.force_external = true;
          desc.constant_program.absolute_branch = true;
@@ -8686,10 +8679,7 @@ hk_emit_fused_compute_dispatch(struct hk_device *dev, struct hk_cs *cs,
          return false;
       if (s->b.info.has_preamble) {
          if (!s->bo || !s->bo->va ||
-             !hk_agx3_g17p_constant_program_from_binary(
-                s->code_ptr, s->code_size, s->b.info.preamble_offset,
-                s->b.info.preamble_size, hk_shader_code_va(s),
-                s->b.info.binary_size, &desc.constant_program))
+             !hk_shader_constant_program(s, &desc.constant_program))
             return false;
          desc.constant_program.force_external = true;
          desc.constant_program.absolute_branch = true;
@@ -12250,8 +12240,9 @@ hk_patch_agx3_cdm_shader_lazy_twin_site(
       if (rodata->size_16 != 0) {
          if (!s->bo || !s->bo->va ||
              !hk_agx3_g17p_rodata_range(
-                rodata->base_uniform, rodata->size_16, hk_shader_code_va(s),
-                rodata->offset, s->b.info.binary_size, &ranges[count]))
+                rodata->base_uniform, rodata->size_16,
+                hk_shader_rodata_base_va(s), hk_shader_rodata_offset(s),
+                hk_shader_rodata_alloc_size(s), &ranges[count]))
             return false;
          count++;
       }
@@ -12291,10 +12282,7 @@ hk_patch_agx3_cdm_shader_lazy_twin_site(
       };
       if (s->b.info.has_preamble) {
          if (!s->bo || !s->bo->va ||
-             !hk_agx3_g17p_constant_program_from_binary(
-                s->code_ptr, s->code_size, s->b.info.preamble_offset,
-                s->b.info.preamble_size, hk_shader_code_va(s),
-                s->b.info.binary_size, &desc.constant_program))
+             !hk_shader_constant_program(s, &desc.constant_program))
             return false;
          desc.constant_program.force_external = true;
          desc.constant_program.absolute_branch = true;

@@ -444,6 +444,146 @@ test_hk_device_scratch_idle_trim(void)
    assert(fake_bo_free_count == fake_bo_count);
 }
 
+struct dedup_worker {
+   struct hk_device *dev;
+   const uint8_t *blob;
+   size_t size;
+   struct agx_bo *bo;
+   uint32_t offset;
+};
+
+static int
+dedup_worker_fn(void *arg)
+{
+   struct dedup_worker *w = arg;
+   w->bo = hk_code_upload(w->dev, w->blob, w->size, &w->offset);
+   assert(w->bo != NULL);
+   return 0;
+}
+
+static void
+test_code_upload_dedup(void)
+{
+   reset_fakes();
+   struct hk_device dev = {0};
+   hk_code_heap_init(&dev.code_heap, GIB(64));
+
+   uint8_t blob_a[512];
+   uint8_t blob_b[512];
+   memset(blob_a, 0x3c, sizeof(blob_a));
+   memset(blob_b, 0x7a, sizeof(blob_b));
+
+   uint32_t off_a1 = 0, off_a2 = 0, off_b = 0;
+   struct agx_bo *bo_a1 = hk_code_upload(&dev, blob_a, sizeof(blob_a), &off_a1);
+   struct agx_bo *bo_a2 = hk_code_upload(&dev, blob_a, sizeof(blob_a), &off_a2);
+   struct agx_bo *bo_b = hk_code_upload(&dev, blob_b, sizeof(blob_b), &off_b);
+
+   assert(bo_a1 != NULL && bo_a2 != NULL && bo_b != NULL);
+   assert(bo_a1 == bo_a2 && off_a1 == off_a2);
+   assert(bo_b == bo_a1 && off_b == off_a1 + sizeof(blob_a));
+   assert(memcmp((uint8_t *)agx_bo_map(bo_a1) + off_a1, blob_a, sizeof(blob_a)) == 0);
+   assert(memcmp((uint8_t *)agx_bo_map(bo_b) + off_b, blob_b, sizeof(blob_b)) == 0);
+   assert(fake_bo_count == 1);
+
+   /* Concurrent duplicate uploads must all resolve to a single shared entry. */
+   uint8_t blob_c[512];
+   memset(blob_c, 0x91, sizeof(blob_c));
+   struct dedup_worker workers[8];
+   thrd_t threads[8];
+   for (unsigned i = 0; i < ARRAY_SIZE(workers); ++i) {
+      workers[i] = (struct dedup_worker){
+         .dev = &dev,
+         .blob = blob_c,
+         .size = sizeof(blob_c),
+      };
+      assert(thrd_create(&threads[i], dedup_worker_fn, &workers[i]) ==
+             thrd_success);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(workers); ++i)
+      assert(thrd_join(threads[i], NULL) == thrd_success);
+   for (unsigned i = 1; i < ARRAY_SIZE(workers); ++i) {
+      assert(workers[i].bo == workers[0].bo);
+      assert(workers[i].offset == workers[0].offset);
+   }
+   for (unsigned i = 0; i < ARRAY_SIZE(workers); ++i)
+      agx_bo_unreference(&dev.dev, workers[i].bo);
+
+   /* Dead-chunk reclamation: release all references to chunk 0's blobs, roll
+    * over to a new chunk, then trigger a third chunk allocation so the sweep
+    * frees chunk 0 while keeping chunk 1's live entries deduplicated. */
+   agx_bo_unreference(&dev.dev, bo_a1);
+   agx_bo_unreference(&dev.dev, bo_a2);
+   agx_bo_unreference(&dev.dev, bo_b);
+
+   uint8_t *big1 = malloc(KIB(128));
+   uint8_t *big2 = malloc(KIB(256));
+   assert(big1 && big2);
+   memset(big1, 0x11, KIB(128));
+   memset(big2, 0x22, KIB(256));
+
+   uint32_t off_big1 = 0, off_big1_dup = 0, off_big2 = 0;
+   struct agx_bo *bo_big1 = hk_code_upload(&dev, big1, KIB(128), &off_big1);
+   assert(bo_big1 != NULL && fake_bo_count == 2);
+   /* Chunk 0 was dropped from heap->chunk when chunk 1 installed; creating
+    * chunk 2 sweeps chunk 0 because no live shader references it. */
+   struct agx_bo *bo_big2 = hk_code_upload(&dev, big2, KIB(256), &off_big2);
+   assert(bo_big2 != NULL && fake_bo_count == 3);
+   assert(fake_bo_free_count == 1);
+
+   /* Live entries in chunk 1 remain deduplicated after chunk 0 was swept. */
+   struct agx_bo *bo_big1_dup =
+      hk_code_upload(&dev, big1, KIB(128), &off_big1_dup);
+   assert(bo_big1_dup == bo_big1 && off_big1_dup == off_big1);
+   assert(fake_bo_count == 3);
+
+   agx_bo_unreference(&dev.dev, bo_big1);
+   agx_bo_unreference(&dev.dev, bo_big1_dup);
+   agx_bo_unreference(&dev.dev, bo_big2);
+   free(big1);
+   free(big2);
+   hk_code_heap_finish(&dev);
+   assert(fake_bo_free_count == fake_bo_count);
+}
+
+static void
+test_code_usc_headroom_reserve(void)
+{
+   reset_fakes();
+   struct hk_device dev = {0};
+   simple_mtx_init(&dev.dev.usc_vma_lock, mtx_plain);
+   simple_mtx_init(&dev.dev.bo_cache.lock, mtx_plain);
+   list_inithead(&dev.dev.bo_cache.lru);
+   dev.dev.shader_base = 0x1000000000ull;
+   /* Only 64 MiB free in the USC window: below the 128 MiB reserve. */
+   util_vma_heap_init(&dev.dev.usc_heap, dev.dev.shader_base,
+                      64ull * 1024 * 1024);
+   hk_code_heap_init(&dev.code_heap, GIB(64));
+
+   uint8_t blob[512];
+   memset(blob, 0x55, sizeof(blob));
+   uint32_t off = 0;
+   assert(hk_code_upload(&dev, blob, sizeof(blob), &off) == NULL);
+   assert(fake_bo_count == 0);
+
+   /* With 256 MiB free, allocation succeeds and dedup stays active. */
+   util_vma_heap_finish(&dev.dev.usc_heap);
+   util_vma_heap_init(&dev.dev.usc_heap, dev.dev.shader_base,
+                      256ull * 1024 * 1024);
+   uint32_t off1 = 0, off2 = 0;
+   struct agx_bo *bo1 = hk_code_upload(&dev, blob, sizeof(blob), &off1);
+   struct agx_bo *bo2 = hk_code_upload(&dev, blob, sizeof(blob), &off2);
+   assert(bo1 != NULL && bo1 == bo2 && off1 == off2);
+   assert(fake_bo_count == 1);
+
+   agx_bo_unreference(&dev.dev, bo1);
+   agx_bo_unreference(&dev.dev, bo2);
+   hk_code_heap_finish(&dev);
+   util_vma_heap_finish(&dev.dev.usc_heap);
+   simple_mtx_destroy(&dev.dev.bo_cache.lock);
+   simple_mtx_destroy(&dev.dev.usc_vma_lock);
+   assert(fake_bo_free_count == fake_bo_count);
+}
+
 int
 main(void)
 {
@@ -452,6 +592,8 @@ main(void)
    test_low_ram_caps_and_oversized();
    test_alloc_and_map_failure();
    test_concurrent_code_allocs();
+   test_code_upload_dedup();
+   test_code_usc_headroom_reserve();
    test_hk_device_scratch_idle_trim();
    return 0;
 }

@@ -15458,7 +15458,9 @@ hk_vertex_scratch_needs_compute(const struct agx_device *dev,
 }
 
 /* Free the duplicate CPU malloc() copy of shader code once the exact same
- * bytes live in a persistently CPU-mapped GPU code BO. */
+ * bytes live in a persistently CPU-mapped GPU code BO. Compact aux-only
+ * uploads (bo_size > 0) omit the main body from shader->bo, so those shaders
+ * keep their CPU copy for later fast-linking. */
 static void
 hk_shader_alias_bo_code(struct hk_shader *s)
 {
@@ -15466,7 +15468,7 @@ hk_shader_alias_bo_code(struct hk_shader *s)
       return;
 
    const void *bo_code = NULL;
-   if (s->bo && s->b.info.binary_size == s->code_size) {
+   if (s->bo && !s->bo_size && s->b.info.binary_size == s->code_size) {
       void *map = agx_bo_map(s->bo);
       if (map)
          bo_code = (const uint8_t *)map + s->bo_offset;
@@ -15487,6 +15489,107 @@ hk_shader_alias_bo_code(struct hk_shader *s)
    s->code_ptr = bo_code;
    s->b.binary = (void *)bo_code;
    s->code_is_bo_mapped = true;
+}
+
+static struct agx_bo *
+hk_shader_code_upload(struct hk_device *dev, const void *data, size_t size,
+                      uint32_t *offset)
+{
+   /* Real devices initialize code_heap.dedup_ht in hk_code_heap_init(). Unit
+    * tests that mock hk_device without calling hk_code_heap_init() wrap the
+    * external hk_code_alloc() symbol directly, so fall back to it when the
+    * dedup table is absent. */
+   if (likely(dev->code_heap.dedup_ht))
+      return hk_code_upload(dev, data, size, offset);
+
+   struct agx_bo *bo = hk_code_alloc(dev, size, offset);
+   if (!bo)
+      return NULL;
+   memcpy((uint8_t *)agx_bo_map(bo) + *offset, data, size);
+   agx_bo_assert_range(bo, *offset, size);
+   return bo;
+}
+
+/* Upload only the GPU-read auxiliary sections (rodata and/or preamble) of a
+ * shader into the USC code heap via content-addressed deduplication. The main
+ * shader body always executes from fast-linked copies, so omitting it avoids
+ * duplicating main code in the 4 GiB USC window. */
+static bool
+hk_shader_upload_aux(struct hk_device *dev, struct hk_shader *shader,
+                     const void *binary, size_t binary_size)
+{
+   const struct agx_rodata *rodata = &shader->b.info.rodata;
+   const bool has_rodata = rodata->size_16 != 0;
+   const bool has_preamble =
+      shader->b.info.has_preamble && shader->b.info.preamble_size != 0;
+   if (!has_rodata && !has_preamble)
+      return true;
+   if (!binary || !binary_size)
+      return false;
+
+   const size_t rodata_bytes =
+      has_rodata ? ALIGN_POT((size_t)rodata->size_16 * 2u, 4u) : 0;
+   const size_t preamble_bytes = has_preamble ? shader->b.info.preamble_size : 0;
+   const bool compact_ok =
+      (!has_rodata || (rodata->offset <= binary_size &&
+                       rodata_bytes <= binary_size - rodata->offset)) &&
+      (!has_preamble ||
+       (shader->b.info.preamble_offset <= binary_size &&
+        preamble_bytes <= binary_size - shader->b.info.preamble_offset));
+
+   if (!compact_ok) {
+      shader->bo =
+         hk_shader_code_upload(dev, binary, binary_size, &shader->bo_offset);
+      if (!shader->bo)
+         return false;
+      shader->bo_size = 0;
+      shader->rodata_bo_offset = shader->bo_offset + rodata->offset;
+      shader->preamble_bo_offset =
+         shader->bo_offset + shader->b.info.preamble_offset;
+      shader->preamble_addr =
+         shader->bo->va->addr + shader->preamble_bo_offset;
+      return true;
+   }
+
+   const size_t preamble_rel =
+      has_rodata ? ALIGN_POT(rodata_bytes, AGX_CODE_ALIGN) : 0;
+   const size_t aux_size =
+      has_preamble ? (preamble_rel + preamble_bytes) : rodata_bytes;
+   if (!aux_size || aux_size > UINT32_MAX)
+      return false;
+
+   uint8_t stack_buf[4096];
+   uint8_t *heap_buf = NULL;
+   uint8_t *buf = stack_buf;
+   if (aux_size > sizeof(stack_buf)) {
+      heap_buf = calloc(1, aux_size);
+      if (!heap_buf)
+         return false;
+      buf = heap_buf;
+   } else {
+      memset(buf, 0, aux_size);
+   }
+
+   if (has_rodata) {
+      memcpy(buf, (const uint8_t *)binary + rodata->offset, rodata_bytes);
+   }
+   if (has_preamble) {
+      memcpy(buf + preamble_rel,
+             (const uint8_t *)binary + shader->b.info.preamble_offset,
+             preamble_bytes);
+   }
+
+   shader->bo = hk_shader_code_upload(dev, buf, aux_size, &shader->bo_offset);
+   free(heap_buf);
+   if (!shader->bo)
+      return false;
+
+   shader->bo_size = (uint32_t)aux_size;
+   shader->rodata_bo_offset = shader->bo_offset;
+   shader->preamble_bo_offset = shader->bo_offset + (uint32_t)preamble_rel;
+   shader->preamble_addr =
+      has_preamble ? (shader->bo->va->addr + shader->preamble_bo_offset) : 0;
+   return true;
 }
 
 /* Report a failed executable-preamble upload, so the caller's error path
@@ -15512,19 +15615,9 @@ hk_upload_shader(struct hk_device *dev, struct hk_shader *shader)
       shader->constant_data_id = p_atomic_inc_return(&next_constant_data_id);
 
    if (shader->b.info.has_preamble || shader->b.info.rodata.size_16) {
-      /* TODO: Do we wnat to compact? Revisit when we rework prolog/epilogs. */
-      size_t size = shader->b.info.binary_size;
-      assert(size > 0);
-
-      shader->bo = hk_code_alloc(dev, size, &shader->bo_offset);
-      if (!shader->bo)
+      if (!hk_shader_upload_aux(dev, shader, shader->b.binary,
+                                shader->b.info.binary_size))
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-
-      memcpy((uint8_t *)agx_bo_map(shader->bo) + shader->bo_offset,
-             shader->b.binary, size);
-      agx_bo_assert_range(shader->bo, shader->bo_offset, size);
-      shader->preamble_addr =
-         hk_shader_code_va(shader) + shader->b.info.preamble_offset;
    }
 
    if (!hk_shader_has_link_ht(shader)) {
@@ -20441,6 +20534,9 @@ hk_g17p_layout_shader_create(struct hk_device *dev, const struct hk_shader *api,
    s->code_is_bo_mapped = false;
    s->bo = NULL;
    s->bo_offset = 0;
+   s->bo_size = 0;
+   s->rodata_bo_offset = 0;
+   s->preamble_bo_offset = 0;
    s->preamble_addr = 0;
    memset(&s->linked, 0, sizeof(s->linked));
    s->only_linked = NULL;
@@ -20461,16 +20557,11 @@ hk_g17p_layout_shader_create(struct hk_device *dev, const struct hk_shader *api,
    memset(s->fs2cs_block_reject_sig, 0, sizeof(s->fs2cs_block_reject_sig));
 
    if (s->b.info.has_preamble || s->b.info.rodata.size_16) {
-      const size_t size = s->b.info.binary_size;
-      s->bo = size ? hk_code_alloc(dev, size, &s->bo_offset) : NULL;
-      if (!s->bo) {
+      if (!hk_shader_upload_aux(dev, s, s->b.binary, s->b.info.binary_size)) {
          free(s->b.binary);
          free(s);
          return NULL;
       }
-      memcpy((uint8_t *)agx_bo_map(s->bo) + s->bo_offset, s->b.binary, size);
-      agx_bo_assert_range(s->bo, s->bo_offset, size);
-      s->preamble_addr = hk_shader_code_va(s) + s->b.info.preamble_offset;
       hk_shader_alias_bo_code(s);
    }
    return s;
@@ -34367,8 +34458,10 @@ hk_m5_fragment_variant_preflight(struct hk_device *dev,
    if (s->b.info.rodata.size_16) {
       const struct agx_rodata *rodata = &s->b.info.rodata;
       if (!hk_agx3_g17p_rodata_range(rodata->base_uniform, rodata->size_16,
-                                      hk_shader_code_va(s), rodata->offset,
-                                      s->b.info.binary_size, &ranges[count]))
+                                      hk_shader_rodata_base_va(s),
+                                      hk_shader_rodata_offset(s),
+                                      hk_shader_rodata_alloc_size(s),
+                                      &ranges[count]))
          return false;
       count++;
    }
@@ -34410,9 +34503,7 @@ hk_m5_fragment_variant_preflight(struct hk_device *dev,
       .patchable = true,
       .cprog_inputs = &s->b.info.agx3_preamble_inputs,
    };
-   if (!hk_agx3_g17p_constant_program_from_binary(s->code_ptr, s->code_size,
-          s->b.info.preamble_offset, s->b.info.preamble_size, hk_shader_code_va(s),
-          s->b.info.binary_size, &desc.constant_program))
+   if (!hk_shader_constant_program(s, &desc.constant_program))
       return false;
    desc.constant_program.request_prelude = s->b.info.agx3_preamble_uniform_inputs;
    struct agx3_g17p_graphics_program_template *program = malloc(sizeof(*program));
@@ -34449,16 +34540,17 @@ hk_fast_link_fragment_variant(struct hk_device *dev,
    variant->code_size = part->info.binary_size;
    hk_shader_init_anatomy_hash(variant, part->binary, dev->frame_anatomy != NULL);
    variant->compiled = true;
-   variant->bo = hk_code_alloc(dev, variant->code_size, &variant->bo_offset);
-   if (!variant->bo)
+   void *code_copy = ralloc_size(variant, variant->code_size);
+   if (!code_copy)
       goto fail;
-   uint8_t *bo_code = (uint8_t *)agx_bo_map(variant->bo) + variant->bo_offset;
-   memcpy(bo_code, part->binary, variant->code_size);
-   agx_bo_assert_range(variant->bo, variant->bo_offset, variant->code_size);
-   variant->code_ptr = bo_code;
-   variant->b.binary = bo_code;
+   memcpy(code_copy, part->binary, variant->code_size);
+   variant->code_ptr = code_copy;
+   variant->b.binary = code_copy;
+   /* code_copy is ralloc-owned by `variant`; prevent hk_shader_destroy() from
+    * calling plain free() on it. */
    variant->code_is_bo_mapped = true;
-   variant->preamble_addr = hk_shader_code_va(variant) + part->info.preamble_offset;
+   if (!hk_shader_upload_aux(dev, variant, code_copy, variant->code_size))
+      goto fail;
    struct hk_linked_shader *linked = hk_fast_link(dev, true, variant, NULL, NULL, 0);
    if (!linked)
       goto fail;
@@ -34546,7 +34638,9 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
    struct agx_usc_builder b = agx_usc_builder(s->usc.data, sizeof(s->usc.data));
 
    if (main && main->b.info.rodata.size_16) {
-      agx_usc_immediates(&b, &main->b.info.rodata, hk_shader_code_va(main));
+      struct agx_rodata ro = main->b.info.rodata;
+      ro.offset = hk_shader_rodata_offset(main);
+      agx_usc_immediates(&b, &ro, hk_shader_rodata_base_va(main));
    }
 
    if (s->b.uses_txf)
