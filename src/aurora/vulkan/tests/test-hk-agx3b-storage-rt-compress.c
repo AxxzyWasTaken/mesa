@@ -402,6 +402,9 @@ test_descriptor_packing(void)
       agx_unpack(NULL, &view->planes[0].ro_storage, TEXTURE_GEN9, ro_tex);
       assert(!ro_tex.compressed);
       assert(!ro_tex.extended);
+      /* 2D storage loads read layer 0 of an array (load_2d_image_as_array()) */
+      assert(ro_tex.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY);
+      assert(ro_tex.depth == 1);
 
       assert(view->planes[0].eot_pbe_valid);
       struct agx_pbe_agx3_2d_fields pbe_fields;
