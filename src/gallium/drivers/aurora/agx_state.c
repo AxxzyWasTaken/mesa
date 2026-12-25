@@ -150,6 +150,13 @@ agx_gallium_vdm_compact(struct agx_batch *batch, uint64_t gpu,
 
    const uint64_t alias =
       agx_batch_get_g17p_vdm_alias(batch, payload_bo, gpu);
+
+   /* Mapping the alias can fail like a BO. */
+   if (!alias) {
+      batch->pool.failed = true;
+      return false;
+   }
+
    if (!agx_g17p_vdm_payload_compact(alias, compact))
       return false;
 
@@ -173,21 +180,24 @@ agx_gallium_ppp_fini(struct agx_batch *batch, uint8_t **out,
       return false;
 
    struct agx_device *dev = agx_device(batch->ctx->base.screen);
-   if (agx_chip_hal300_path(dev->chip)) {
-      struct agx_ppp_update compact = *ppp;
-      if (!agx_m5_vdm_compact(ppp->gpu_base, &compact.gpu_base))
+   struct agx_ppp_update compact = *ppp;
+   bool compacted = true;
+   if (agx_chip_hal300_path(dev->chip))
+      compacted = agx_m5_vdm_compact(ppp->gpu_base, &compact.gpu_base);
+   else if (agx_chip_native_agx3(dev->chip))
+      compacted =
+         agx_gallium_vdm_compact(batch, ppp->gpu_base, &compact.gpu_base);
+
+   if (!compacted) {
+      if (!agx_batch_alloc_failed(batch))
          return false;
-      return agx_ppp_fini(dev->chip, out, &compact);
+
+      /* Out of GPU memory the update has no address. Go on recording, as with
+       * the pool's host memory: the batch is dropped at flush. */
+      compact.gpu_base = 0;
    }
-   if (!agx_chip_native_agx3(dev->chip))
-      return agx_ppp_fini(dev->chip, out, ppp);
 
-   struct agx_ppp_update compact_ppp = *ppp;
-   if (!agx_gallium_vdm_compact(batch, ppp->gpu_base,
-                                &compact_ppp.gpu_base))
-      return false;
-
-   return agx_ppp_fini(dev->chip, out, &compact_ppp);
+   return agx_ppp_fini(dev->chip, out, &compact);
 }
 void
 agx_legalize_compression(struct agx_context *ctx, struct agx_resource *rsrc,
@@ -19104,6 +19114,11 @@ agx_draw_without_restart(struct agx_batch *batch,
                         &indirect_synthesized.offset,
                         &indirect_synthesized.buffer);
 
+      if (unlikely(!indirect_synthesized.buffer)) {
+         batch->pool.failed = true;
+         return;
+      }
+
       indirect = &indirect_synthesized;
    } else {
       /* Does not add in offset, the unroll kernel uses the desc's offset */
@@ -19130,6 +19145,11 @@ agx_draw_without_restart(struct agx_batch *batch,
       .flatshade_first = batch->ctx->rast->base.flatshade_first,
       .in_draw = agx_indirect_buffer_ptr(batch, indirect),
    };
+
+   /* Out of memory, there is no heap or descriptor to draw from. The batch is
+    * dropped. */
+   if (unlikely(agx_batch_alloc_failed(batch)))
+      return;
 
    /* Unroll the index buffer for each draw */
    libagx_unroll_restart_struct(batch, agx_1d(1024 * indirect->draw_count),
@@ -19790,6 +19810,13 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    uint64_t heap = agx_batch_heap(batch);
    assert((tcs->tess.output_stride & 3) == 0 && "must be aligned");
 
+   /* Out of memory, there may be no heap to point at. The batch is dropped. */
+   if (unlikely(agx_batch_alloc_failed(batch))) {
+      if (unbind_tcs_when_done)
+         ctx->base.bind_tcs_state(&ctx->base, NULL);
+      return;
+   }
+
    struct poly_tess_params params = {
       .heap = heap,
       .tcs_stride_el = tcs->tess.output_stride / 4,
@@ -19946,6 +19973,13 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
    /* The front face used to depend on tessellation. It no longer does, but it
     * is not known whether other state still relies on this. */
    ctx->dirty |= AGX_DIRTY_RS;
+
+   /* Out of memory, there may be no descriptor to draw from either. */
+   if (unlikely(agx_batch_alloc_failed(batch))) {
+      if (unbind_tcs_when_done)
+         ctx->base.bind_tcs_state(&ctx->base, NULL);
+      return;
+   }
 
    /* M5 skips a draw with rasterization discarded (agx_draw_vbo()): the
     * prepass above has already counted, and with no geometry shader and no
@@ -23805,8 +23839,16 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
    agx_update_gs(ctx, info, indirect);
 
+   /* The geometry shader's other programs have executables of their own */
    if (ctx->gs &&
-       agx_drop_for_unusable_program(ctx, ctx->gs, true, "geometry"))
+       (agx_drop_for_unusable_program(ctx, ctx->gs, true, "geometry") ||
+        agx_drop_for_unusable_program(ctx, ctx->gs->gs_copy, true,
+                                      "geometry copy") ||
+        agx_drop_for_unusable_program(ctx, ctx->gs->pre_gs, true,
+                                      "pre-geometry") ||
+        (ctx->gs->gs_count &&
+         agx_drop_for_unusable_program(ctx, ctx->gs->gs_count, true,
+                                       "geometry count"))))
       return;
 
    if (ctx->gs) {
@@ -23936,6 +23978,11 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       index_rsrc = (struct agx_resource){0};
       /* Launch the pre-rasterization parts of the geometry shader */
       agx_launch_gs_prerast(batch, info, draws, indirect);
+
+      /* Out of memory, the parameters, the heap or the index buffer that the
+       * draw below reads may be missing. The batch is dropped. */
+      if (unlikely(agx_batch_alloc_failed(batch)))
+         return;
 
       /* Setup to rasterize the GS results */
       struct poly_gs_info *gsi = &ctx->gs->gs;
