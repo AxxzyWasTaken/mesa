@@ -346,7 +346,9 @@ hash_intrinsic(uint64_t hash, const nir_intrinsic_instr *instr)
    hash = hash_mix64(hash, hdr);
 
    if (unlikely(nir_intrinsic_has_fp_math_ctrl(instr) ||
-                nir_intrinsic_has_io_semantics(instr))) {
+                nir_intrinsic_has_io_semantics(instr) ||
+                (nir_intrinsic_has_access(instr) &&
+                 (nir_intrinsic_access(instr) & ACCESS_IS_SPECULATED)))) {
       hash = hash_intrinsic_const_indices_norm(hash, instr, info);
    } else {
       unsigned nslots = info->num_index_slots;
@@ -709,7 +711,11 @@ nir_instrs_equal_intrinsic(const nir_intrinsic_instr *intrinsic1,
    }
 
    if (unlikely(nir_intrinsic_has_fp_math_ctrl(intrinsic1) ||
-                nir_intrinsic_has_io_semantics(intrinsic1)))
+                nir_intrinsic_has_io_semantics(intrinsic1) ||
+                (nir_intrinsic_has_access(intrinsic1) &&
+                 ((nir_intrinsic_access(intrinsic1) |
+                   nir_intrinsic_access(intrinsic2)) &
+                  ACCESS_IS_SPECULATED))))
       return intrinsic_const_indices_equal_norm(intrinsic1, intrinsic2, info);
 
    return memcmp(intrinsic1->const_index, intrinsic2->const_index,

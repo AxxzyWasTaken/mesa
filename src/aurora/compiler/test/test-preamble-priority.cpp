@@ -1482,3 +1482,106 @@ TEST_F(PreamblePriority, LoopHeaderNegativeSafetyPostAbortAndDivergentIf)
       ralloc_free(b.shader);
    }
 }
+
+/* Verify that post-trim gap & tail packing backfills alignment padding holes
+ * created by 64-bit candidates as well as unused tail halfwords when a wider
+ * candidate hits the uniform budget cap, without overlapping slots or
+ * exceeding the budget. */
+TEST_F(PreamblePriority, BackfillsAlignmentGapsAndTailSpace)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "preamble gap and tail fill");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *lid = nir_load_local_invocation_index(&b);
+      nir_def *lid64 = nir_u2u64(&b, lid);
+
+      /* High-priority 32-bit scalar (2 halves, align 2) and 64-bit scalar
+       * (4 halves, align 4) loads in a loop: mixing each directly with lid /
+       * lid64 keeps every load an individual preamble candidate (and keeps
+       * s64 at 64-bit alignment=4). Three 32-bit loads take [0..6), then the
+       * first 64-bit load aligns to 8, leaving a 2-half gap [6..8) and taking
+       * [8..20). */
+      nir_push_loop(&b);
+      nir_def *acc = lid;
+      for (unsigned i = 0; i < 3; ++i) {
+         nir_def *s32 = ubo_load(&b, 1, 16 + i * 32);
+         nir_def *s64 = nir_load_ubo(&b, 1, 64, nir_imm_int(&b, 0),
+                                     nir_imm_int(&b, 24 + i * 32),
+                                     .align_mul = 8, .range = 1 << 16);
+         nir_def *m64 = nir_iadd(&b, lid64, s64);
+         nir_def *lo = nir_unpack_64_2x32_split_x(&b, m64);
+         nir_def *hi = nir_unpack_64_2x32_split_y(&b, m64);
+         acc = nir_iadd(&b, acc, nir_imul(&b, lid, s32));
+         acc = nir_iadd(&b, acc, nir_iadd(&b, lo, hi));
+      }
+      /* Wide 4x32 load (8 halves) in the loop: after 3 loop 32-bit loads
+       * [0..6) and 3 loop 64-bit loads [8..20) (leaving a 2-half alignment gap
+       * at [6..8)), wide needs [20..28) which exceeds cap 26, stopping linear
+       * allocation with both the [6..8) gap and [20..26) tail unused.
+       * Multiply by a vector of lid so wide stays an indivisible vec4. */
+      nir_def *wide = ubo_load(&b, 4, 256);
+      nir_def *wp = nir_imul(&b, nir_replicate(&b, lid, 4), wide);
+      for (unsigned c = 0; c < 4; ++c)
+         acc = nir_iadd(&b, acc, nir_channel(&b, wp, c));
+      consume(&b, acc);
+      nir_break_if(&b, nir_ieq_imm(&b, lid, 0));
+      nir_pop_loop(&b, NULL);
+
+      /* Lower-priority top-level 32-bit scalars (2 halves each): 4 of them
+       * should backfill the 2-half alignment gap [6..8) plus the 6-half tail
+       * [20..26), leaving only 2 in main instead of all 6. */
+      for (unsigned i = 0; i < 6; ++i)
+         consume(&b, nir_imul(&b, lid, ubo_load(&b, 1, 512 + i * 4)));
+
+      nir_validate_shader(b.shader, "before gap fill");
+      unsigned sizes[] = {0, 1000, 1000};
+      const unsigned cap = 26;
+      ASSERT_TRUE(agx_nir_opt_preamble_capped(b.shader, sizes, true, agx3c,
+                                              false, false, cap, &flatten));
+      nir_validate_shader(b.shader, "after gap fill");
+
+      EXPECT_LE(sizes[0], cap);
+
+      /* Verify zero overlapping halfword slots and full budget utilization. */
+      bool used[cap] = {};
+      unsigned used_halves = 0;
+      bool filled_gap = false;
+      bool filled_tail = false;
+      nir_function_impl *pre = nir_shader_get_preamble(b.shader);
+      ASSERT_NE(pre, nullptr);
+      nir_foreach_block(block, pre) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *I = nir_instr_as_intrinsic(instr);
+            if (I->intrinsic != nir_intrinsic_store_preamble)
+               continue;
+            const unsigned base = nir_intrinsic_base(I);
+            const unsigned sz =
+               (MAX2(I->src[0].ssa->bit_size, 16u) * I->src[0].ssa->num_components) /
+               16u;
+            ASSERT_LE(base + sz, cap);
+            if (base == 6 && sz == 2)
+               filled_gap = true;
+            if (base >= 20 && sz == 2)
+               filled_tail = true;
+            for (unsigned h = base; h < base + sz; ++h) {
+               EXPECT_FALSE(used[h]) << "overlapping halfword slot " << h;
+               used[h] = true;
+               used_halves++;
+            }
+         }
+      }
+      /* All 26 halfwords should be packed with both gap and tail backfilled. */
+      EXPECT_EQ(used_halves, cap);
+      EXPECT_TRUE(filled_gap);
+      EXPECT_TRUE(filled_tail);
+      EXPECT_LE(main_loads(b.shader, 1), 2u);
+      ralloc_free(b.shader);
+   }
+}
