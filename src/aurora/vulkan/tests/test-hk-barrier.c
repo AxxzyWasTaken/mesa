@@ -105,6 +105,31 @@ test_scopes(void)
       {"bottom destination is empty", FRAG,
        VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, 0, 0, 0, 0},
       {"none scopes", 0, 0, 0, 0, 0, 0},
+      {"device group flag is known", COLOR, COLOR, CW, CR,
+       VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_DEVICE_GROUP_BIT, 0},
+      {"acceleration structure read is known", VERT, FRAG, 0,
+       VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR, 0, 0},
+      {"descriptor buffer read is known", VERT, FRAG, 0,
+       VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT, 0, 0},
+      {"conditional rendering stage and read are known", VERT,
+       VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT, 0,
+       VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT, 0, BIT(VERTEX)},
+      {"fragment shading rate attachment read needs store", COLOR,
+       VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR, CW,
+       VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR,
+       VK_DEPENDENCY_BY_REGION_BIT, BIT(TEXTURE)},
+      {"fragment density map read needs store", COLOR,
+       VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT, CW,
+       VK_ACCESS_2_FRAGMENT_DENSITY_MAP_READ_BIT_EXT,
+       VK_DEPENDENCY_BY_REGION_BIT, BIT(TEXTURE)},
+      {"fragment shading rate read-only scope does not split",
+       VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR, FRAG,
+       VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR,
+       VK_ACCESS_2_UNIFORM_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT, 0},
+      {"fragment density map read-only scope does not split",
+       VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT, FRAG,
+       VK_ACCESS_2_FRAGMENT_DENSITY_MAP_READ_BIT_EXT,
+       VK_ACCESS_2_UNIFORM_READ_BIT, VK_DEPENDENCY_BY_REGION_BIT, 0},
       {"unknown stage", UINT64_C(1) << 63, VERT, 0, 0, 0,
        BIT(UNKNOWN) | BIT(VERTEX)},
       {"unknown access", VERT, FRAG, UINT64_C(1) << 63,
@@ -254,6 +279,19 @@ test_read_only_attachments(void)
                layouts[i].layout, VK_IMAGE_ASPECT_STENCIL_BIT,
                VK_ATTACHMENT_LOAD_OP_LOAD, VK_RESOLVE_MODE_NONE),
             layouts[i].stencil_writes);
+      snprintf(label, sizeof(label), "%s depth load_op_none", layouts[i].name);
+      check(label,
+            hk_barrier_attachment_may_write(
+               layouts[i].layout, VK_IMAGE_ASPECT_DEPTH_BIT,
+               VK_ATTACHMENT_LOAD_OP_NONE, VK_RESOLVE_MODE_NONE),
+            layouts[i].depth_writes);
+      snprintf(label, sizeof(label), "%s stencil load_op_none",
+               layouts[i].name);
+      check(label,
+            hk_barrier_attachment_may_write(
+               layouts[i].layout, VK_IMAGE_ASPECT_STENCIL_BIT,
+               VK_ATTACHMENT_LOAD_OP_NONE, VK_RESOLVE_MODE_NONE),
+            layouts[i].stencil_writes);
       check("clear is not an unwritten attachment",
             hk_barrier_attachment_may_write(
                layouts[i].layout, VK_IMAGE_ASPECT_DEPTH_BIT,
@@ -271,11 +309,22 @@ test_read_only_attachments(void)
             VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT,
             VK_ATTACHMENT_LOAD_OP_LOAD, VK_RESOLVE_MODE_NONE),
          1);
+   check("color with load_op_none is not inferred read-only",
+         hk_barrier_attachment_may_write(
+            VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT,
+            VK_ATTACHMENT_LOAD_OP_NONE, VK_RESOLVE_MODE_NONE),
+         1);
 
    check("read-only resolve remains conservative",
          hk_barrier_attachment_may_write(
             VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
             VK_IMAGE_ASPECT_DEPTH_BIT, VK_ATTACHMENT_LOAD_OP_LOAD,
+            VK_RESOLVE_MODE_SAMPLE_ZERO_BIT),
+         1);
+   check("read-only resolve with load_op_none remains conservative",
+         hk_barrier_attachment_may_write(
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+            VK_IMAGE_ASPECT_DEPTH_BIT, VK_ATTACHMENT_LOAD_OP_NONE,
             VK_RESOLVE_MODE_SAMPLE_ZERO_BIT),
          1);
 
@@ -2093,6 +2142,44 @@ test_render_stores(void)
    }
 }
 
+static void
+test_deferrable_xfer_visibility_flags(void)
+{
+   const VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   const struct {
+      const char *name;
+      VkDependencyFlags flags;
+      bool expected;
+   } cases[] = {
+      {"xfer visibility: BY_REGION_BIT defers",
+       VK_DEPENDENCY_BY_REGION_BIT, true},
+      {"xfer visibility: DEVICE_GROUP_BIT defers",
+       VK_DEPENDENCY_DEVICE_GROUP_BIT, true},
+      {"xfer visibility: BY_REGION_BIT | DEVICE_GROUP_BIT defers",
+       VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_DEVICE_GROUP_BIT, true},
+      {"xfer visibility: VIEW_LOCAL_BIT rejects",
+       VK_DEPENDENCY_VIEW_LOCAL_BIT, false},
+      {"xfer visibility: FEEDBACK_LOOP_BIT_EXT rejects",
+       VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT, false},
+   };
+   for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+      const VkDependencyInfo info = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .dependencyFlags = cases[i].flags,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+      };
+      check(cases[i].name, hk_dependency_is_deferrable_xfer_visibility(&info),
+            cases[i].expected);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2132,6 +2219,7 @@ main(int argc, char **argv)
    test_deferrable_xfer_visibility();
    test_xfer_only();
    test_render_stores();
+   test_deferrable_xfer_visibility_flags();
    check_reason_name_oob();
    check_external_access();
    check_external_queue_family();

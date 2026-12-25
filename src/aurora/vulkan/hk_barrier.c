@@ -11,8 +11,10 @@ hk_barrier_attachment_may_write(VkImageLayout layout, VkImageAspectFlags aspect,
                                 VkResolveModeFlagBits resolve_mode)
 {
    /* A clear changes contents even if subsequent draws are read-only. Keep
-    * unknown/non-load operations and resolves conservative as well. */
-   if (load_op != VK_ATTACHMENT_LOAD_OP_LOAD ||
+    * unknown/dont-care operations and resolves conservative as well. LOAD_OP_NONE
+    * preserves contents without writing, matching LOAD for read-only D/S. */
+   if ((load_op != VK_ATTACHMENT_LOAD_OP_LOAD &&
+        load_op != VK_ATTACHMENT_LOAD_OP_NONE) ||
        resolve_mode != VK_RESOLVE_MODE_NONE)
       return true;
 
@@ -52,10 +54,13 @@ static const VkPipelineStageFlags2 framebuffer_stages =
    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
    VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
-   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+   VK_PIPELINE_STAGE_2_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR |
+   VK_PIPELINE_STAGE_2_FRAGMENT_DENSITY_PROCESS_BIT_EXT;
 
 static const VkPipelineStageFlags2 vertex_stages =
    VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+   VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
    VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
    VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
    VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
@@ -97,14 +102,22 @@ static const VkAccessFlags2 image_access =
    VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
    VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT |
    VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
-   VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
+   VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT |
+   VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR |
+   VK_ACCESS_2_FRAGMENT_DENSITY_MAP_READ_BIT_EXT;
 
 /* Deliberately a whitelist. New access types must not silently become no-ops. */
 static const VkAccessFlags2 read_access =
-   VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT |
+   VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+   VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT |
+   VK_ACCESS_2_INDEX_READ_BIT |
    VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_UNIFORM_READ_BIT |
    VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_2_SHADER_READ_BIT |
    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+   VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+   VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT |
+   VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR |
+   VK_ACCESS_2_FRAGMENT_DENSITY_MAP_READ_BIT_EXT |
    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
    VK_ACCESS_2_COLOR_ATTACHMENT_READ_NONCOHERENT_BIT_EXT |
    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
@@ -262,6 +275,7 @@ hk_barrier_classify_ex(const VkDependencyInfo *info,
    }
 
    const VkDependencyFlags known_flags = VK_DEPENDENCY_BY_REGION_BIT |
+                                         VK_DEPENDENCY_DEVICE_GROUP_BIT |
                                          VK_DEPENDENCY_VIEW_LOCAL_BIT |
                                          VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT;
    uint32_t reasons = (info->pNext || (info->dependencyFlags & ~known_flags))
@@ -812,7 +826,9 @@ barrier_entry_is_deferrable_xfer_visibility(VkPipelineStageFlags2 src_stage,
 bool
 hk_dependency_is_deferrable_xfer_visibility(const VkDependencyInfo *dep)
 {
-   if (!dep || dep->pNext != NULL || dep->dependencyFlags != 0)
+   const VkDependencyFlags ignored_flags =
+      VK_DEPENDENCY_BY_REGION_BIT | VK_DEPENDENCY_DEVICE_GROUP_BIT;
+   if (!dep || dep->pNext != NULL || (dep->dependencyFlags & ~ignored_flags) != 0)
       return false;
 
    if (dep->memoryBarrierCount == 0 && dep->bufferMemoryBarrierCount == 0 &&

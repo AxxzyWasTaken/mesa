@@ -1043,6 +1043,7 @@ brl_sync_mem_barrier_dst_kinds(VkPipelineStageFlags2 dst_stages,
       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+      VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR |
       VK_ACCESS_2_TRANSFER_READ_BIT |
       VK_ACCESS_2_TRANSFER_WRITE_BIT |
       VK_ACCESS_2_HOST_READ_BIT |
@@ -3564,7 +3565,9 @@ image_barrier_is_att_to_frag_read(const VkImageMemoryBarrier2 *b,
       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
    const VkAccessFlags2 read_access =
       VK_ACCESS_2_SHADER_READ_BIT |
-      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+      VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+      VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
    if ((b->srcAccessMask & ~att_access) ||
        !b->dstAccessMask || (b->dstAccessMask & ~read_access))
       return false;
