@@ -5443,7 +5443,7 @@ hk_host_qcopy_enqueue_ts_alias_direct(struct hk_device *dev,
  * hazard (WAR on query pool, WAW/RAW on dst buffer, late alias, or event) with
  * the upcoming submission cmds[0..count-1], synchronizing against each queue's
  * host-signalled timeline syncobj. */
-static void
+void
 hk_host_qcopy_wait_conflicts(struct hk_device *dev, struct hk_queue *self_queue,
                              struct hk_cmd_buffer *const *cmds, unsigned count,
                              const bool *self_strip_mask, unsigned stream_count)
@@ -5467,26 +5467,34 @@ hk_host_qcopy_wait_conflicts(struct hk_device *dev, struct hk_queue *self_queue,
       const unsigned skip_count = (q == self_queue) ? stream_count : 0;
 
       uint64_t wait_point = 0;
+      uint64_t alias_wait_point = 0;
+      uint64_t alias_gpu_point = 0;
       uint32_t wait_reasons = 0;
       mtx_lock(&w->lock);
       for (;;) {
          wait_point = 0;
+         alias_wait_point = 0;
+         alias_gpu_point = 0;
          wait_reasons = 0;
          bool wait_unarmed = false;
          list_for_each_entry(struct hk_host_qcopy_job, job, &w->jobs, link) {
+            const uint32_t alias_r = hk_host_ts_alias_ops_conflict_mask(
+               job->ts_aliases, job->ts_alias_count, cmds, count, skip_mask,
+               skip_count);
             const uint32_t r =
-               hk_host_qcopy_ops_conflict_mask(
-                  job->ops, job->op_count, job->alias_gen, alias_gen, cmds,
-                  count, skip_mask, skip_count) |
-               hk_host_ts_alias_ops_conflict_mask(
-                  job->ts_aliases, job->ts_alias_count, cmds, count, skip_mask,
-                  skip_count);
+               alias_r | hk_host_qcopy_ops_conflict_mask(
+                            job->ops, job->op_count, job->alias_gen, alias_gen,
+                            cmds, count, skip_mask, skip_count);
             if (r) {
                if (!job->armed) {
                   wait_unarmed = true;
                   break;
                }
                wait_point = MAX2(wait_point, job->host_point);
+               if (alias_r && job->host_point > w->completed_point) {
+                  alias_wait_point = MAX2(alias_wait_point, job->host_point);
+                  alias_gpu_point = MAX2(alias_gpu_point, job->wait_point);
+               }
                wait_reasons |= r;
             }
          }
@@ -5496,6 +5504,27 @@ hk_host_qcopy_wait_conflicts(struct hk_device *dev, struct hk_queue *self_queue,
       }
       const bool need_wait = wait_point > w->completed_point;
       mtx_unlock(&w->lock);
+
+      if (alias_gpu_point > p_atomic_read(&q->drm.signalled_value) &&
+          p_atomic_read(&w->ts_alias_waits) < HK_HOST_TS_ALIAS_MAX_WAITS) {
+         uint64_t done = 0;
+         if (!hk_queue_query_syncobj_done(dev, q, &done) ||
+             done < alias_gpu_point) {
+            mtx_lock(&w->lock);
+            uint32_t waits = p_atomic_read(&w->ts_alias_waits);
+            if (waits < HK_HOST_TS_ALIAS_MAX_WAITS) {
+               if (w->ts_alias_wait_point &&
+                   alias_wait_point > w->ts_alias_wait_point &&
+                   alias_wait_point - w->ts_alias_wait_point >
+                      HK_HOST_TS_ALIAS_WAIT_WINDOW)
+                  waits = 0;
+               w->ts_alias_wait_point =
+                  MAX2(w->ts_alias_wait_point, alias_wait_point);
+               p_atomic_set(&w->ts_alias_waits, waits + 1);
+            }
+            mtx_unlock(&w->lock);
+         }
+      }
 
       if (need_wait) {
          p_atomic_inc(&self_queue->host_qcopy.stats_conflict_waits);
@@ -6108,7 +6137,10 @@ hk_submit_materialize_rt_stacks(struct hk_device *dev,
 /* How the value of an end-timestamp alias gets from the timestamp its command
  * publishes (src) to its own query (dst). */
 enum hk_ts_alias_route {
-   /* The queue's host worker copies it after the submission retired. */
+   /* The queue's host worker copies it after the submission retired. A later
+    * submission that accesses src or dst before then has to wait on the CPU
+    * for this one to finish on the GPU, so a queue where that keeps happening
+    * writes dst with a command instead (HK_HOST_TS_ALIAS_MAX_WAITS). */
    HK_TS_ALIAS_HOST,
    /* A vkCmdCopyQueryPoolResults of the submission reads src instead of dst
     * (struct hk_stamp_redirect) and stores the value in dst as well. */
@@ -6194,6 +6226,10 @@ hk_queue_route_ts_aliases(struct hk_queue *queue, struct hk_cs *const *streams,
    struct util_dynarray *host_ops = &queue->ts_mat.host_ops;
    struct util_dynarray *patches = &queue->ts_mat.patches;
    bool need_materialize = false;
+
+   if (p_atomic_read(&queue->host_qcopy.ts_alias_waits) >=
+       HK_HOST_TS_ALIAS_MAX_WAITS)
+      host_ok = false;
 
    util_dynarray_clear(host_ops);
    util_dynarray_clear(patches);
@@ -7215,8 +7251,8 @@ check_ts_aliases:
       if (need_materialize) {
          /* Materialization appends extra CDM carriers and replaces
           * strip_mask_heap with [strip_mask | fb_reasons] sized to the new
-          * stream count; drop host qreset stripping on this rare fallback path
-          * so qreset_mask never aliases freed memory or stale stream indices. */
+          * stream count; drop host qreset stripping on this fallback path so
+          * qreset_mask never aliases freed memory or stale stream indices. */
          if (stripped_qreset > 0) {
             stripped_qreset = 0;
             qreset_op_count = 0;
@@ -7948,6 +7984,9 @@ check_ts_aliases:
    const bool gpu_waits = hk_queue_submit_can_lower_gpu_waits(
       gpu_waits_ok, allow_gpu_waits, replaced, flush_sstt);
    uint64_t wait_floor[HK_SYNC_NUM_SQ] = {0};
+   uint64_t wait_any_floor[HK_SYNC_NUM_SQ] = {0};
+   uint64_t wait_tail[HK_SYNC_NUM_KINDS][HK_SYNC_NUM_SQ] = {{0}};
+   bool has_wait_tail = false;
 
    /* At most one wait on the queue's own timeline: the kernel refuses two
     * points of one timeline in a submission. own_wait is its index. */
@@ -8028,6 +8067,37 @@ check_ts_aliases:
          !wait_stages ||
          (hk_sync_kinds_dst(wait_stages) & (HK_SYNC_GFX | HK_SYNC_XFER)) != 0;
 
+      /* Same-queue waits become stage-scoped prior tails (or full floors for
+       * ALL_COMMANDS / TOP_OF_PIPE / unspecified stage masks). Evaluate before
+       * timeline deduplication so multiple lowered waits on one timeline with
+       * different stage masks each keep their exact ordinal and scope. Without
+       * gpu_waits, a binary wait still consumes its record, and both binary
+       * and timeline waits skip the kernel input sync once their producer has
+       * been observed complete. */
+      uint64_t single_floor[HK_SYNC_NUM_SQ] = {0};
+      if (hk_gpu_waits_take(dev, gpu_waits ? queue : NULL,
+                            submit->waits[i].sync, submit->waits[i].wait_value,
+                            single_floor)) {
+         if (single_floor[HK_SYNC_VDM] || single_floor[HK_SYNC_CDM]) {
+            const uint16_t dst_kinds = hk_sync_wait_dst_kinds(wait_stages);
+            const bool full_floor =
+               (dst_kinds & HK_SYNC_ALL) == HK_SYNC_ALL;
+            if (dst_kinds)
+               has_wait_tail = true;
+            for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+               const uint64_t ord = single_floor[sq];
+               if (!ord)
+                  continue;
+               wait_any_floor[sq] = MAX2(wait_any_floor[sq], ord);
+               if (full_floor)
+                  wait_floor[sq] = MAX2(wait_floor[sq], ord);
+               u_foreach_bit(k, dst_kinds)
+                  wait_tail[k][sq] = MAX2(wait_tail[k][sq], ord);
+            }
+         }
+         continue;
+      }
+
       /* The kernel rejects the submission if we try to wait on the same
        * timeline semaphore at multiple points: only the largest value of
        * a timeline is waited for, which covers the others. */
@@ -8049,19 +8119,11 @@ check_ts_aliases:
          }
 
          if (skip) {
-            if (stages_block_vtx && !gpu_waits)
+            if (stages_block_vtx)
                wait_blocks_vtx = true;
             continue;
          }
       }
-
-      /* Same-queue waits become prior floors. Without gpu_waits a binary
-       * wait still consumes its record, and needs no input sync once its
-       * producer has been observed complete. */
-      if (hk_gpu_waits_take(dev, gpu_waits ? queue : NULL,
-                            submit->waits[i].sync, submit->waits[i].wait_value,
-                            wait_floor))
-         continue;
 
       if (stages_block_vtx)
          wait_blocks_vtx = true;
@@ -8096,9 +8158,9 @@ check_ts_aliases:
       }
    }
 
-   /* All work from here on follows the renders behind a wait that became a
-    * floor. The floor itself is of this submission alone. */
-   if (wait_floor[HK_SYNC_VDM]) {
+   /* Track the latest render point behind any lowered wait for host event
+    * polling (conservative when stage-scoped, no GPU barrier cost). */
+   if (wait_any_floor[HK_SYNC_VDM]) {
       queue->drm.wait_floor_render_point =
          queue->drm.last_sq_point[HK_SYNC_VDM];
    }
@@ -8200,7 +8262,7 @@ check_ts_aliases:
           submit->command_buffer_count) ||
        hk_sync_submit_needs_prior_prune(
           queue, (struct hk_cmd_buffer *const *)submit->command_buffers,
-          submit->command_buffer_count, wait_floor, host_flush));
+          submit->command_buffer_count, wait_any_floor, host_flush));
    if (need_query &&
        !(prior_point - completed == 1 && queue->sync.evicted <= completed)) {
       uint64_t point = 0;
@@ -8229,6 +8291,12 @@ check_ts_aliases:
    bool tail_raised = false;
    if (may_refuse || packed_atomic_retry)
       hk_sync_queue_undo_begin(&queue->sync, &queue->sync_undo);
+   const uint64_t wait_stamp_before[HK_SYNC_NUM_SQ] = {
+      has_wait_tail ? hk_sync_queue_stamp_tail(&queue->sync, HK_SYNC_VDM) : 0,
+      has_wait_tail ? hk_sync_queue_stamp_tail(&queue->sync, HK_SYNC_CDM) : 0,
+   };
+   if (resolve && has_wait_tail)
+      hk_sync_apply_wait_tails(&queue->sync, wait_tail);
    struct hk_sync_cdm_pre_state pre_cdm;
    if (resolve && can_absorb_bare_cdm)
       hk_sync_capture_cdm_pre_state(&queue->sync, &pre_cdm);
@@ -8256,6 +8324,13 @@ check_ts_aliases:
          queue, cmds, submit->command_buffer_count, prepend_cdm, chain_first,
          completed, need_resolved ? queue->sync_resolved.data : NULL,
          &tail_raised);
+   }
+   if (sync_ok && resolve && has_wait_tail &&
+       (hk_sync_queue_stamp_tail(&queue->sync, HK_SYNC_VDM) >
+           wait_stamp_before[HK_SYNC_VDM] ||
+        hk_sync_queue_stamp_tail(&queue->sync, HK_SYNC_CDM) >
+           wait_stamp_before[HK_SYNC_CDM])) {
+      tail_raised = true;
    }
    const bool *effective_skip_mask =
       stripped_total ? combined_strip_mask : NULL;
@@ -8364,7 +8439,7 @@ check_ts_aliases:
    if (queue->sib.count > 1 && !replaced && !prepend_cdm && !stripped_total &&
        !fused_vdm_stripped && !absorbed_cdm && !unlikely(anatomy) &&
        !extra_bo_count &&
-       !wait_floor[HK_SYNC_VDM] && !wait_floor[HK_SYNC_CDM] &&
+       !wait_any_floor[HK_SYNC_VDM] && !wait_any_floor[HK_SYNC_CDM] &&
        !hk_sibling_packed_atomic_busy(dev, queue, done_cache) &&
        !(host_flush &&
          hk_host_flush_names_earlier(flush_barrier, flush_prior, prior_base)) &&

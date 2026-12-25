@@ -135,6 +135,7 @@ hk_copy_push_descriptor_set(struct hk_push_descriptor_set *dst,
    dst->layout_flags = src->layout_flags;
    dst->size = src->size;
    dst->has_minmax_sampler = src->has_minmax_sampler;
+   dst->border_sampler_flags = src->border_sampler_flags;
    if (src->size > dst->dirty_size)
       dst->dirty_size = src->size;
    hk_push_descriptor_set_reset_upload(dst);
@@ -179,6 +180,9 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    save->push_active0 = !!(desc->push_active & BITFIELD_BIT(0));
    save->buffer_active0 = !!(desc->buffer_active & BITFIELD_BIT(0));
    save->minmax_set0 = !!(desc->minmax_sets_mask & BITFIELD_BIT(0));
+   save->border_set0 = !!(desc->border_sets_mask & BITFIELD_BIT(0));
+   save->deferred_rgba4_set0 =
+      !!(desc->deferred_rgba4_sets_mask & BITFIELD_BIT(0));
    save->embedded_samplers0 = !!(desc->embedded_samplers_mask & BITFIELD_BIT(0));
    save->buffer_set0 = desc->root.sets[0];
    save->buffer_set_size0 = desc->set_sizes[0];
@@ -193,12 +197,15 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       if (dst != NULL) {
          hk_copy_push_descriptor_set(dst, src);
          desc->push[0]->has_minmax_sampler = false;
+         desc->push[0]->border_sampler_flags = 0;
       } else {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          save->has_push_desc0 = false;
       }
    }
    desc->minmax_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+   desc->border_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+   desc->deferred_rgba4_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
    desc->embedded_samplers_mask &= (uint16_t)~BITFIELD_BIT(0);
 
    static_assert(sizeof(save->push) == sizeof(desc->root.push));
@@ -311,6 +318,14 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       desc->minmax_sets_mask |= (uint16_t)BITFIELD_BIT(0);
    else
       desc->minmax_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+   if (save->border_set0)
+      desc->border_sets_mask |= (uint16_t)BITFIELD_BIT(0);
+   else
+      desc->border_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+   if (save->deferred_rgba4_set0)
+      desc->deferred_rgba4_sets_mask |= (uint16_t)BITFIELD_BIT(0);
+   else
+      desc->deferred_rgba4_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
    if (save->embedded_samplers0)
       desc->embedded_samplers_mask |= (uint16_t)BITFIELD_BIT(0);
    else
@@ -6573,6 +6588,8 @@ hk_g17p_tiled_upload(struct hk_cmd_buffer *cmd,
    disp->CmdDispatch(cb, groups[0], groups[1], groups[2]);
    cmd->state.xfer_global_store_recording = was_global_store;
    cmd->state.meta_overlap = was_meta_overlap;
+   if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write)
+      cmd->current_cs.cs->has_unflushed_tiled_upload = true;
 }
 
 static_assert(sizeof(struct hk_tiled_upload_region) == 64,
@@ -6910,6 +6927,9 @@ hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
    cmd->state.xfer_upload_recording = was_xfer_upload;
    hk_sync_xfer_end(cmd);
 
+   if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write)
+      cmd->current_cs.cs->has_unflushed_tiled_upload = true;
+
    if (pending.crossed_barrier) {
       const VkMemoryBarrier2 barrier = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -7146,6 +7166,9 @@ hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
       cmd, agx_3d(args.width_el, args.height_el, args.slice_count),
       AGX_BARRIER_OVERLAP, args, variant);
    cmd->state.xfer_global_store_recording = was_global_store;
+   if (args.dest_tiled && cmd->current_cs.cs &&
+       cmd->current_cs.cs->has_unflushed_xfer_write)
+      cmd->current_cs.cs->has_unflushed_tiled_upload = true;
 }
 
 static void
@@ -11760,6 +11783,8 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
    hk_fs2cs_flush_pending(cmd);
    if (cmd->used_gfx)
       cmd->state.gfx.render.copy_1to1.valid = false;
+   if (unlikely(cmd->m5_superset.tracking))
+      hk_m5_superset_clear(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask)) {
@@ -11800,9 +11825,12 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
                              VK_IMAGE_ASPECT_STENCIL_BIT) | active_zs;
       }
       if (att.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
-         if (att.colorAttachment >= HK_MAX_RTS ||
-             !(render->active_color_mask & BITFIELD_BIT(att.colorAttachment)))
+         const int tile_slot =
+            hk_render_api_to_tile_slot(render, att.colorAttachment);
+         if (tile_slot < 0)
             att.aspectMask &= ~VK_IMAGE_ASPECT_COLOR_BIT;
+         else
+            att.colorAttachment = (uint32_t)tile_slot;
       }
       if (!att.aspectMask)
          continue;

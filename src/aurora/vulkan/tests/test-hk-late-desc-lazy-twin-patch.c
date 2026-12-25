@@ -60,6 +60,7 @@
 #include "aurora/lib/agx_vdm_state_core.h"
 #include "aurora/vulkan/hk_cmd_buffer.h"
 #include "aurora/vulkan/hk_cmd_pool.h"
+#include "aurora/vulkan/hk_descriptor_set.h"
 #include "aurora/vulkan/hk_descriptor_set_layout.h"
 #include "aurora/vulkan/hk_device.h"
 #include "aurora/vulkan/hk_entrypoints.h"
@@ -656,6 +657,7 @@ fixture_init(struct patch_fixture *f, enum agx_chip chip)
    util_dynarray_init(&f->cmd.sparse_sites, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_sites, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_bos, NULL);
+   util_dynarray_init(&f->cmd.lazy_twin_border_uab_sets, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_minmax_uab_sets, NULL);
 
    f->ioto_bo = alloc_fake_bo(&f->dev.dev, 64 * 1024, AGX_BO_LOW_VA);
@@ -721,6 +723,7 @@ fixture_finish(struct patch_fixture *f)
    util_dynarray_fini(&f->cmd.lazy_twin_sites);
    util_dynarray_fini(&f->cmd.lazy_twin_refs);
    util_dynarray_fini(&f->cmd.lazy_twin_bos);
+   util_dynarray_fini(&f->cmd.lazy_twin_border_uab_sets);
    util_dynarray_fini(&f->cmd.lazy_twin_minmax_uab_sets);
    util_dynarray_fini(&f->cmd.alias_sites);
    util_dynarray_fini(&f->cmd.sparse_sites);
@@ -764,6 +767,7 @@ test_compute_end_to_end(enum agx_chip chip)
       HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_FLOAT);
 
    /* Reference eager compile with both border and minLod active. */
+   f->inst.drirc.performance.assume_border_emulation = true;
    p_atomic_set(&f->pdev.border_emulation, 1);
    p_atomic_set(&f->pdev.min_lod_emulation_mask, min_lod_2d_float);
    struct hk_api_shader *eager = compile_stage(
@@ -772,6 +776,7 @@ test_compute_end_to_end(enum agx_chip chip)
    const unsigned eager_instrs = hk_only_variant(eager)->b.info.stats.instrs;
 
    /* Compile with device flags = 0: must get fast non-emulating lazy twin. */
+   f->inst.drirc.performance.assume_border_emulation = false;
    p_atomic_set(&f->pdev.border_emulation, 0);
    p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
    struct hk_api_shader *cs_api = compile_stage(
@@ -900,6 +905,8 @@ test_compute_end_to_end(enum agx_chip chip)
 
    /* Simulate vkCreateSampler(CUSTOM_BORDER) AFTER CB recording. */
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
          VK_SUCCESS);
    CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 1);
@@ -996,6 +1003,7 @@ test_graphics_vs_fs_patching(enum agx_chip chip)
       HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_FLOAT);
 
    /* Reference eager compiles. */
+   f->inst.drirc.performance.assume_border_emulation = true;
    p_atomic_set(&f->pdev.border_emulation, 1);
    p_atomic_set(&f->pdev.min_lod_emulation_mask, min_lod_2d_float);
    struct hk_api_shader *vs_eager = compile_stage(
@@ -1010,6 +1018,7 @@ test_graphics_vs_fs_patching(enum agx_chip chip)
       hk_fs_variant(fs_eager, 1)->b.info.stats.instrs;
 
    /* Compile VS & FS with device flags = 0 -> fast non-emulating twins. */
+   f->inst.drirc.performance.assume_border_emulation = false;
    p_atomic_set(&f->pdev.border_emulation, 0);
    p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
    struct hk_api_shader *vs_api = compile_stage(
@@ -1293,6 +1302,8 @@ test_edge_cases_g17p(void)
    memcpy(sim_rec_snapshot, sim_site->record, sizeof(sim_rec_snapshot));
    const uint32_t sim_gen = p_atomic_read(&f->cmd.pack_gen);
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    p_atomic_set(&f->pdev.min_lod_emulation_mask,
                 HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_FLOAT));
    struct vk_command_buffer *cmd_vk = &f->cmd.vk;
@@ -1305,6 +1316,7 @@ test_edge_cases_g17p(void)
    /* 2c. Test cross-CB and cross-queue pending host-wait tracking forces full
     * patch until the host-wait submission's timeline point is signalled. */
    p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, 0);
    p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
    hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
    f->cs.lazy_twin_sites = 0;
@@ -1345,6 +1357,8 @@ test_edge_cases_g17p(void)
 
    /* Patching after shader destruction must skip cleanly with zero UAF. */
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
          VK_SUCCESS);
 
@@ -1473,6 +1487,8 @@ test_agx3_no_helper_scratch(enum agx_chip chip)
    hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &fs_site);
 
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    struct vk_command_buffer *cmd_vk = &f->cmd.vk;
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
          VK_SUCCESS);
@@ -1631,6 +1647,8 @@ test_compute_workgroup_split_mismatch(enum agx_chip chip)
    /* Flip border_emulation, resolve the twin, and disqualify workgroup
     * splitting on it before submit-time patching. */
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    struct hk_api_shader *twin_unsplit =
       hk_resolve_emulation_twin(&f->dev, cs_split, false);
    CHECK(twin_unsplit != NULL && twin_unsplit != cs_split);
@@ -1660,6 +1678,7 @@ test_compute_workgroup_split_mismatch(enum agx_chip chip)
    f->cmd.g17p_cs_fast.valid = false;
    f->cmd.g17p_cs_cache.valid = false;
    p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, 0);
    p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
 
    struct hk_api_shader *cs_unsplit = compile_stage(
@@ -1690,6 +1709,8 @@ test_compute_workgroup_split_mismatch(enum agx_chip chip)
    }
 
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    struct hk_api_shader *twin_split =
       hk_resolve_emulation_twin(&f->dev, cs_unsplit, false);
    CHECK(twin_split != NULL && twin_split != cs_unsplit);
@@ -2509,6 +2530,8 @@ test_agx3_ray_query_twin_uniforms(enum agx_chip chip)
 
    memset(captured, 0, sizeof(captured));
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    const uint32_t main_offset = f->cmd.uploader.main.offset;
    struct vk_command_buffer *cmd_vk = &f->cmd.vk;
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
@@ -2640,6 +2663,8 @@ test_agx3_compute_ray_query_twin_uniforms(enum agx_chip chip)
    }
 
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    /* Compiling the twin also builds launch templates for it, without a ray
     * query block. Get that done before capturing what the patch builds. */
    CHECK(hk_resolve_emulation_twin(&f->dev, api, false) != api);
@@ -2895,6 +2920,8 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
 
    memset(captured, 0, sizeof(captured));
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    struct vk_command_buffer *cmd_vk = &f->cmd.vk;
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
          VK_SUCCESS);
@@ -3076,6 +3103,8 @@ test_agx3_all_ranges_ray_query_vertex(enum agx_chip chip)
    gfx->fast_link_vs.valid = true;
    gfx->draw_params = UINT64_C(0x73000000);
    gfx->draw_id_ptr = UINT64_C(0x74000000);
+   struct hk_descriptor_set uab_set = {0};
+   gfx->descriptors.sets[0] = &uab_set;
    gfx->descriptors.root.sets[0] = UINT64_C(0x75000000);
    gfx->descriptors.uab_sets_mask = BITFIELD_BIT(0);
    bind_short_ubos(f, 0x400);
@@ -3113,6 +3142,9 @@ test_agx3_all_ranges_ray_query_vertex(enum agx_chip chip)
 
    memset(captured, 0, sizeof(captured));
    p_atomic_set(&f->pdev.border_emulation, 1);
+   __atomic_store_n(&uab_set.border_sampler_flags, HK_BORDER_SAMPLER_CUSTOM,
+                    __ATOMIC_RELEASE);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    struct vk_command_buffer *cmd_vk = &f->cmd.vk;
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
          VK_SUCCESS);
@@ -4386,7 +4418,7 @@ test_agx3_lod_bias_reusable_cb_transitions(enum agx_chip chip)
             decode_agx3_cdm_program_va(before[1]));
 
       struct hk_api_shader *dyn_twin_nz =
-         hk_resolve_emulation_twin_ex(&f->dev, cs_dyn, false, false);
+         hk_resolve_emulation_twin_ex(&f->dev, cs_dyn, false, false, false);
       CHECK(dyn_twin_nz && dyn_twin_nz != cs_dyn &&
             dyn_twin_nz->lod_bias_emulating);
 
@@ -4413,8 +4445,8 @@ test_agx3_lod_bias_reusable_cb_transitions(enum agx_chip chip)
       CHECK(decode_agx3_cdm_program_va(sites[0].record) !=
             decode_agx3_cdm_program_va(before[0]));
       CHECK(memcmp(after_nz[1], sites[1].record, 40) == 0);
-      CHECK(hk_resolve_emulation_twin_ex(&f->dev, cs_dyn, false, false) ==
-            dyn_twin_nz);
+      CHECK(hk_resolve_emulation_twin_ex(&f->dev, cs_dyn, false, false,
+                                         false) == dyn_twin_nz);
 
       uint8_t after_all[2][40];
       memcpy(after_all[0], sites[0].record, 40);
@@ -4681,6 +4713,9 @@ need_emulation(struct patch_fixture *f, enum lazy_source source)
    switch (source) {
    case LAZY_BORDER:
       p_atomic_set(&f->pdev.border_emulation, 1);
+      p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+      p_atomic_set(&f->pdev.has_rgba4_image, 1);
+      p_atomic_inc(&f->pdev.border_desc_update_gen);
       break;
    case LAZY_MIN_LOD:
       p_atomic_set(
@@ -4846,18 +4881,21 @@ bind_lazy_compute_shader(struct patch_fixture *f, enum lazy_source source,
    struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
 
    /* A shader compiled while an emulation is needed has it from the start.
-    * Min/max is always left to a twin, so the descriptor state below rules it
-    * out instead. */
+    * Custom border (without assume_border_emulation) and min/max are left to a
+    * twin, so enable assume_border_emulation for non-border cases and scope the
+    * descriptor state below. */
    for (unsigned other = 0; other < LAZY_SOURCE_COUNT; ++other) {
       if (other != source && other != LAZY_MINMAX)
          need_emulation(f, other);
    }
 
+   f->inst.drirc.performance.assume_border_emulation = (source != LAZY_BORDER);
    struct hk_api_shader *api = compile_stage(
       &f->dev, MESA_SHADER_COMPUTE,
       texel_buffer ? build_texel_buffer_compute_shader(GLSL_TYPE_UINT)
                    : build_sampled_2d_compute_shader(),
       1, layouts);
+   f->inst.drirc.performance.assume_border_emulation = false;
    CHECK(api->late_desc_lazy_twin && api->lazy_twin_ref);
    CHECK((api->border_source != NULL) == (source == LAZY_BORDER));
    CHECK((api->min_lod_source != NULL) == (source == LAZY_MIN_LOD));
@@ -4868,6 +4906,8 @@ bind_lazy_compute_shader(struct patch_fixture *f, enum lazy_source source,
 
    f->cmd.state.cs.shader = api;
    bind_late_set(f, source != LAZY_MINMAX);
+   if (source == LAZY_BORDER)
+      f->cmd.state.cs.descriptors.deferred_rgba4_sets_mask = BITFIELD_BIT(0);
    *layout_out = layout;
    return api;
 }
@@ -5175,7 +5215,7 @@ test_batched_indirect_lazy_twin(enum agx_chip chip, uint64_t features,
    if (!force_full)
       need_emulation(f, source);
    struct hk_api_shader *twin = hk_resolve_emulation_twin_ex(
-      &f->dev, api, force_full, source == LAZY_MINMAX);
+      &f->dev, api, force_full, source == LAZY_BORDER, source == LAZY_MINMAX);
    CHECK(twin && twin != api && emulates(twin, source));
    if (source == LAZY_MINMAX) {
       /* Only the twin reads the sampler heap, whose address the recorded roots
@@ -5286,7 +5326,7 @@ test_batched_indirect_mixed(enum agx_chip chip, uint64_t features)
    uint8_t *before = snapshot(f->cs.start, f->cs.current);
    need_emulation(f, LAZY_BORDER);
    struct hk_api_shader *twin =
-      hk_resolve_emulation_twin_ex(&f->dev, api, false, false);
+      hk_resolve_emulation_twin_ex(&f->dev, api, false, true, false);
    CHECK(twin && twin != api);
    submit_and_check_twins(f, twin, false, launches, ARRAY_SIZE(launches));
    check_only_programs_changed(before, f->cs.start, f->cs.current, sites,
@@ -5360,7 +5400,7 @@ test_batched_indirect_local(enum agx_chip chip, uint64_t features,
    if (!force_full)
       need_emulation(f, LAZY_LONG_TEXEL);
    struct hk_api_shader *twin =
-      hk_resolve_emulation_twin_ex(&f->dev, api, force_full, false);
+      hk_resolve_emulation_twin_ex(&f->dev, api, force_full, false, false);
    CHECK(twin && twin != api);
    static const unsigned launches[ARRAY_SIZE(modes)] = {0, 1, 2, 3};
    submit_and_check_twins(f, twin, force_full, launches, ARRAY_SIZE(modes));
@@ -5471,7 +5511,7 @@ test_batched_indirect_full_batch(enum agx_chip chip, uint64_t features)
    uint8_t *before = snapshot(chunk, f->cs.current);
    need_emulation(f, LAZY_LONG_TEXEL);
    struct hk_api_shader *twin =
-      hk_resolve_emulation_twin_ex(&f->dev, api, false, false);
+      hk_resolve_emulation_twin_ex(&f->dev, api, false, false, false);
    CHECK(twin && twin != api);
    static const unsigned launches[] = {0, 2, 3};
    submit_and_check_twins(f, twin, false, launches, ARRAY_SIZE(launches));
@@ -5537,7 +5577,7 @@ test_batched_indirect_merge(enum agx_chip chip, uint64_t features)
    uint8_t *before = snapshot(f->cs.start, f->cs.current);
    need_emulation(f, LAZY_LONG_TEXEL);
    struct hk_api_shader *twin =
-      hk_resolve_emulation_twin_ex(&f->dev, api, false, false);
+      hk_resolve_emulation_twin_ex(&f->dev, api, false, false, false);
    CHECK(twin && twin != api);
    static const unsigned launches[] = {0, 1, 2};
    submit_and_check_twins(f, twin, false, launches, ARRAY_SIZE(launches));
@@ -5572,7 +5612,7 @@ test_batched_indirect_simultaneous_use(enum agx_chip chip, uint64_t features)
                  "before vkEndCommandBuffer()");
 
    struct hk_api_shader *twin =
-      hk_resolve_emulation_twin_ex(&f->dev, api, true, false);
+      hk_resolve_emulation_twin_ex(&f->dev, api, true, false, false);
    CHECK(twin && twin != api);
    captured_compute.program_count = 0;
    CHECK(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(&f->cmd)) == VK_SUCCESS);

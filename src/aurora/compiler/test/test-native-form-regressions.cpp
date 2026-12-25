@@ -4936,6 +4936,177 @@ TEST(NativeForms, TexturePartialAndShadowPublicationPacksMixedCopy)
    }
 }
 
+TEST(NativeForms, PartialStagedShadowPublicationEmitsDrefWarWait)
+{
+   enum {
+      OVERWRITE_DREF_32_BEFORE,
+      OVERWRITE_DREF_HI16_BEFORE,
+      OVERWRITE_UNRELATED_BEFORE,
+      OVERWRITE_DREF_AFTER_SAMPLE,
+      MULTI_TAP_SHARED_DREF,
+      AGX3B_MULTI_WAIT_ASR_OVERWRITE_DREF,
+      MODE_COUNT,
+   };
+   const struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      const agx3_table *table;
+      signed (*length)(const uint8_t *, size_t, const char **);
+      unsigned nslots;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, &agx3b_table, agx3b_instr_length,
+       6},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, &agx3c_table, agx3c_instr_length,
+       8},
+   };
+
+   for (const auto &t : targets) {
+      for (unsigned mode = 0; mode < MODE_COUNT; ++mode) {
+         if (mode == AGX3B_MULTI_WAIT_ASR_OVERWRITE_DREF &&
+             t.enc != AGX_ISA_ENCODING_AGX3B)
+            continue;
+         SCOPED_TRACE(testing::Message()
+                      << agx_chip_name(t.chip) << " mode=" << mode);
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key = {};
+         key.dev.encoding = t.enc;
+         key.dev.chip = t.chip;
+         agx_builder *b = agx_test_builder(mem);
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         b->shader->max_reg = 31;
+
+         agx_index out_null = agx_null();
+         out_null.size = AGX_SIZE_32;
+         agx_index r2 = agx_register(2, AGX_SIZE_32);
+         agx_index r4 = agx_register(4, AGX_SIZE_32);
+         agx_index r6 = agx_register(6, AGX_SIZE_32);
+         agx_index r8 = agx_register(8, AGX_SIZE_32);
+
+         auto emit_partial_shadow_pub = [&](unsigned res_id) {
+            agx_instr *px = agx_fadd_to(b, out_null, r2, r4);
+            px->agx3_tex_coord_stage = px->agx3_tex_coord_start = true;
+            px->agx3_tex_coord_component = 0;
+            agx_instr *py =
+               agx_ffma_to(b, out_null, agx_uniform(20, AGX_SIZE_32), r4, r6);
+            py->agx3_tex_coord_stage = true;
+            py->agx3_tex_coord_component = 1;
+            agx_instr *pub = agx_publish_texture_scalar_agx3(
+               b, agx_null(), agx_null(), r8, res_id);
+            pub->agx3_tex_coords_staged = true;
+         };
+
+         auto emit_shadow_sample = [&](unsigned res_id, unsigned dst_reg) {
+            agx_index res = agx_get_vec_index(res_id, AGX_SIZE_32, 3);
+            res.type = AGX_INDEX_RESOURCE;
+            agx_index dst = agx_register(dst_reg, AGX_SIZE_32);
+            dst.channels_m1 = 0;
+            agx_texture_sample_to(b, dst, res, agx_zero(), agx_zero(),
+                                  agx_uniform(24, AGX_SIZE_64),
+                                  agx_uniform(28, AGX_SIZE_64), agx_null(),
+                                  AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD, 1, false,
+                                  true, false, AGX_GATHER_NONE, false);
+         };
+
+         emit_partial_shadow_pub(1);
+         if (mode == MULTI_TAP_SHARED_DREF)
+            emit_partial_shadow_pub(2);
+
+         if (mode == OVERWRITE_DREF_32_BEFORE ||
+             mode == MULTI_TAP_SHARED_DREF) {
+            agx_mov_imm_to(b, agx_register(8, AGX_SIZE_32), 7);
+         } else if (mode == OVERWRITE_DREF_HI16_BEFORE) {
+            agx_mov_imm_to(b, agx_register(9, AGX_SIZE_16), 7);
+         } else if (mode == OVERWRITE_UNRELATED_BEFORE) {
+            agx_mov_imm_to(b, agx_register(10, AGX_SIZE_32), 7);
+         } else if (mode == AGX3B_MULTI_WAIT_ASR_OVERWRITE_DREF) {
+            agx_device_load_to(b, agx_register(10, AGX_SIZE_32),
+                               agx_register(28, AGX_SIZE_64), agx_zero(),
+                               AGX_FORMAT_I32, 1, 0, false);
+            agx_asr_to(b, agx_register(8, AGX_SIZE_16),
+                       agx_register(10, AGX_SIZE_16),
+                       agx_register(12, AGX_SIZE_32));
+         }
+
+         emit_shadow_sample(1, 20);
+         if (mode == MULTI_TAP_SHARED_DREF)
+            emit_shadow_sample(2, 24);
+         if (mode == OVERWRITE_DREF_AFTER_SAMPLE)
+            agx_mov_imm_to(b, agx_register(8, AGX_SIZE_32), 7);
+         agx_stop(b);
+
+         util_dynarray binary;
+         util_dynarray_init(&binary, mem);
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &binary))
+            << agx3_last_pack_refusal();
+
+         const uint8_t *bytes = (const uint8_t *)binary.data;
+         if (mode == AGX3B_MULTI_WAIT_ASR_OVERWRITE_DREF) {
+            unsigned band_count = 0, band_wait = 0;
+            unsigned sra_count = 0, sra_wait = 0;
+            for (size_t off = 0; off < binary.size;) {
+               const int ilen = t.length(bytes + off, binary.size - off, nullptr);
+               ASSERT_GT(ilen, 0) << "off=" << off;
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if (agx3_decode(t.table, bytes + off, (unsigned)ilen,
+                               AGX3_MN_bit_and, f) >= 0 &&
+                   f[2] == 8) {
+                  unsigned mask = 0;
+                  for (unsigned s = 0; s < t.nslots; ++s)
+                     mask |= (unsigned)(f[44 + s] != 0) << s;
+                  band_wait = mask;
+                  band_count++;
+               } else if (agx3_decode(t.table, bytes + off, (unsigned)ilen,
+                                      AGX3_MN_sra, f) >= 0 &&
+                          f[2] == 8) {
+                  unsigned mask = 0;
+                  for (unsigned s = 0; s < t.nslots; ++s)
+                     mask |= (unsigned)(f[45 + s] != 0) << s;
+                  sra_wait = mask;
+                  sra_count++;
+               }
+               off += (size_t)ilen;
+            }
+            EXPECT_EQ(band_count, 1u);
+            EXPECT_EQ(band_wait, 1u);
+            EXPECT_EQ(sra_count, 1u);
+            EXPECT_EQ(sra_wait, 2u);
+         } else {
+            const unsigned dest_half =
+               mode == OVERWRITE_DREF_HI16_BEFORE ? 9u
+               : mode == OVERWRITE_UNRELATED_BEFORE ? 10u
+                                                    : 8u;
+            const unsigned expected_wait =
+               mode == MULTI_TAP_SHARED_DREF ? 3u
+               : (mode == OVERWRITE_DREF_32_BEFORE ||
+                  mode == OVERWRITE_DREF_HI16_BEFORE) ? 1u
+                                                      : 0u;
+            unsigned ldimm_count = 0, ldimm_wait = 0;
+            for (size_t off = 0; off < binary.size;) {
+               const int ilen = t.length(bytes + off, binary.size - off, nullptr);
+               ASSERT_GT(ilen, 0) << "off=" << off;
+               uint64_t f[AGX3_MAX_FIELDS] = {};
+               if (agx3_decode(t.table, bytes + off, (unsigned)ilen,
+                               AGX3_MN_ldimm, f) >= 0 &&
+                   f[9] == 2 && f[2] == dest_half) {
+                  unsigned mask = 0;
+                  for (unsigned s = 0; s < t.nslots; ++s)
+                     mask |= (unsigned)(f[17 + s] != 0) << s;
+                  ldimm_wait = mask;
+                  ldimm_count++;
+               }
+               off += (size_t)ilen;
+            }
+            EXPECT_EQ(ldimm_count, 1u);
+            EXPECT_EQ(ldimm_wait, expected_wait);
+         }
+
+         util_dynarray_fini(&binary);
+         ralloc_free(mem);
+      }
+   }
+}
+
 #ifndef NDEBUG
 
 static agx_index

@@ -1446,23 +1446,72 @@ test_compute_stream_ssbo(void)
    check("compute_stream_ssbo_ex: non-compute MEMORY_WRITE memory barrier rejected",
          hk_dependency_is_compute_stream_ssbo_ex(&batched_dep, allow_all), 0);
 
-   /* MEMORY_READ, DESCRIPTOR_BUFFER_READ_BIT_EXT, and HOST always rejected. */
+   /* MEMORY_READ requires HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ; explicit
+    * DESCRIPTOR_BUFFER_READ_BIT_EXT, COMMAND_PREPROCESS_READ_BIT_EXT,
+    * SHADER_BINDING_TABLE_READ_BIT_KHR, and HOST accesses remain rejected
+    * unconditionally. */
+   const uint32_t allow_all_mem =
+      allow_both | HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ;
    all_mw.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
-   check("compute_stream_ssbo_ex: MEMORY_READ always rejected",
+   check("compute_stream_ssbo_ex: MEMORY_READ rejected without ALLOW_MEMORY_READ",
          hk_dependency_is_compute_stream_ssbo_ex(&all_dep, allow_both), 0);
+   check("compute_stream_ssbo_ex: MEMORY_READ admitted with ALLOW_MEMORY_READ",
+         hk_dependency_is_compute_stream_ssbo_ex(&all_dep, allow_all_mem), 1);
+
+   VkMemoryBarrier2 catchall_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                      VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+                      VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+                      VK_PIPELINE_STAGE_2_COPY_BIT |
+                      VK_PIPELINE_STAGE_2_CLEAR_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT |
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                       VK_ACCESS_2_MEMORY_READ_BIT |
+                       VK_ACCESS_2_MEMORY_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+                      VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT |
+                       VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                       VK_ACCESS_2_MEMORY_READ_BIT |
+                       VK_ACCESS_2_MEMORY_WRITE_BIT,
+   };
+   VkDependencyInfo catchall_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &catchall_mb,
+   };
+   check("compute_stream_ssbo_ex: catch-all MEMORY_RW rejected without ALLOW_MEMORY_READ",
+         hk_dependency_is_compute_stream_ssbo_ex(&catchall_dep, allow_both), 0);
+   check("compute_stream_ssbo_ex: catch-all MEMORY_RW admitted with ALLOW_MEMORY_READ",
+         hk_dependency_is_compute_stream_ssbo_ex(&catchall_dep, allow_all_mem), 1);
 
    all_mw.dstAccessMask = VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
    check("compute_stream_ssbo_ex: DESCRIPTOR_BUFFER_READ_BIT_EXT always rejected",
-         hk_dependency_is_compute_stream_ssbo_ex(&all_dep, allow_both), 0);
+         hk_dependency_is_compute_stream_ssbo_ex(&all_dep, allow_all_mem), 0);
+
+   all_mw.dstAccessMask = VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+   check("compute_stream_ssbo_ex: COMMAND_PREPROCESS_READ_BIT_EXT always rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(&all_dep, allow_all_mem), 0);
+
+   all_mw.dstAccessMask = VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR;
+   check("compute_stream_ssbo_ex: SHADER_BINDING_TABLE_READ_BIT_KHR always rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(&all_dep, allow_all_mem), 0);
 
    all_mw.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
    check("compute_stream_ssbo_ex: HOST_READ always rejected",
-         hk_dependency_is_compute_stream_ssbo_ex(&all_dep, allow_both), 0);
+         hk_dependency_is_compute_stream_ssbo_ex(&all_dep, allow_all_mem), 0);
+
+   all_mw.dstAccessMask = VK_ACCESS_2_HOST_WRITE_BIT;
+   check("compute_stream_ssbo_ex: HOST_WRITE always rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(&all_dep, allow_all_mem), 0);
 
    all_mw.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
    all_mw.dstStageMask |= VK_PIPELINE_STAGE_2_HOST_BIT;
    check("compute_stream_ssbo_ex: HOST stage always rejected",
-         hk_dependency_is_compute_stream_ssbo_ex(&all_dep, allow_both), 0);
+         hk_dependency_is_compute_stream_ssbo_ex(&all_dep, allow_all_mem), 0);
 }
 
 static void
@@ -1611,11 +1660,19 @@ test_deferrable_xfer_visibility(void)
    xfer_all_mb.dstAccessMask |= VK_ACCESS_2_MEMORY_READ_BIT;
    check("coherent_xfer: generic reads include descriptor reads",
          hk_dependency_is_coherent_xfer_barrier(&coh_dep), 0);
+   check("coherent_xfer_ex: generic reads admitted when ALLOW_MEMORY_READ set",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &coh_dep, HK_COHERENT_XFER_ALLOW_MEMORY_READ),
+         1);
    xfer_all_mb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT |
                               VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
    xfer_all_mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
    check("coherent_xfer: mixed copy and indirect reads rejected",
          hk_dependency_is_coherent_xfer_barrier(&coh_dep), 0);
+   check("coherent_xfer_ex: mixed copy and indirect reads admitted when ALLOW_MEMORY_READ set",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &coh_dep, HK_COHERENT_XFER_ALLOW_MEMORY_READ),
+         1);
    xfer_all_mb.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
    check("coherent_xfer: generic reads at COPY stay transfer-only",
          hk_dependency_is_coherent_xfer_barrier(&coh_dep), 1);
@@ -1623,6 +1680,33 @@ test_deferrable_xfer_visibility(void)
    xfer_all_mb.dstAccessMask = VK_ACCESS_2_DESCRIPTOR_BUFFER_READ_BIT_EXT;
    check("coherent_xfer: DESCRIPTOR_BUFFER_READ rejected",
          hk_dependency_is_coherent_xfer_barrier(&coh_dep), 0);
+   check("coherent_xfer_ex: DESCRIPTOR_BUFFER_READ rejected even with ALLOW_MEMORY_READ",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &coh_dep, HK_COHERENT_XFER_ALLOW_MEMORY_READ),
+         0);
+   xfer_all_mb.dstAccessMask = VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT;
+   check("coherent_xfer_ex: COMMAND_PREPROCESS_READ rejected even with ALLOW_MEMORY_READ",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &coh_dep, HK_COHERENT_XFER_ALLOW_MEMORY_READ),
+         0);
+   xfer_all_mb.dstAccessMask = VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR;
+   check("coherent_xfer: SHADER_BINDING_TABLE_READ rejected",
+         hk_dependency_is_coherent_xfer_barrier(&coh_dep), 0);
+   check("coherent_xfer_ex: SHADER_BINDING_TABLE_READ rejected even with ALLOW_MEMORY_READ",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &coh_dep, HK_COHERENT_XFER_ALLOW_MEMORY_READ),
+         0);
+   xfer_all_mb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+   check("coherent_xfer_ex: HOST_READ rejected even with ALLOW_MEMORY_READ",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &coh_dep, HK_COHERENT_XFER_ALLOW_MEMORY_READ),
+         0);
+   xfer_all_mb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+   xfer_all_mb.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT;
+   check("coherent_xfer_ex: HOST dst stage rejected even with ALLOW_MEMORY_READ",
+         hk_dependency_is_coherent_xfer_barrier_ex(
+            &coh_dep, HK_COHERENT_XFER_ALLOW_MEMORY_READ),
+         0);
 
    /* Explicit non-host read-only and coherent shader-write srcAccessMask bits
     * (as emitted by D3D12->Vulkan translation layers alongside TRANSFER_WRITE)

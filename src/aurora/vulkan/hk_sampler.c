@@ -21,6 +21,7 @@
 #include "vk_format.h"
 #include "vk_sampler.h"
 
+#include "util/format/u_format.h"
 #include "util/u_atomic.h"
 
 #include "aurora/genxml/agx_pack.h"
@@ -92,6 +93,74 @@ uses_border(const VkSamplerCreateInfo *info)
    return info->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
           info->addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
           info->addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+}
+
+VkBorderColor
+hk_fold_custom_border_color(enum agx_chip chip, bool scaled_sampling,
+                            const VkSamplerCreateInfo *info)
+{
+   if (info->borderColor != VK_BORDER_COLOR_FLOAT_CUSTOM_EXT &&
+       info->borderColor != VK_BORDER_COLOR_INT_CUSTOM_EXT)
+      return info->borderColor;
+
+   const VkSamplerCustomBorderColorCreateInfoEXT *cbc_info =
+      vk_find_struct_const(info->pNext,
+                           SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT);
+   if (!cbc_info)
+      return info->borderColor;
+
+   /* On chips without borderColorSwizzleFromImage, built-in hardware border
+    * colors cannot apply VkSamplerBorderColorComponentMappingCreateInfoEXT.
+    * Fail closed so custom-border software swizzling stays active. */
+   if (!agx_chip_has_border_color_swizzle_from_image(chip) &&
+       vk_find_struct_const(
+          info->pNext,
+          SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT) != NULL)
+      return info->borderColor;
+
+   const uint32_t *u = cbc_info->customBorderColor.uint32;
+   if (info->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) {
+      bool may_be_scaled = scaled_sampling;
+      if (cbc_info->format != VK_FORMAT_UNDEFINED) {
+         const enum pipe_format pf = hk_format_to_pipe_format(cbc_info->format);
+         if (pf == PIPE_FORMAT_NONE || util_format_is_pure_integer(pf))
+            return info->borderColor;
+         may_be_scaled =
+            scaled_sampling && hk_scaled_texture_format(pf) != PIPE_FORMAT_NONE;
+      }
+
+      /* Bit-exact match against IEEE-754 +0.0f and +1.0f; rejects -0.0f,
+       * subnormals, and NaNs. */
+      const uint32_t f0 = 0x00000000u;
+      const uint32_t f1 = 0x3f800000u;
+      if (u[0] == f0 && u[1] == f0 && u[2] == f0 && u[3] == f0)
+         return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+      /* Native hardware opaque black/white would be rescaled by (2^N - 1) on
+       * scaled views, whereas custom borders pre-divide the coefficient. */
+      if (may_be_scaled)
+         return info->borderColor;
+      if (u[0] == f0 && u[1] == f0 && u[2] == f0 && u[3] == f1)
+         return VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+      if (u[0] == f1 && u[1] == f1 && u[2] == f1 && u[3] == f1)
+         return VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+   } else {
+      if (cbc_info->format != VK_FORMAT_UNDEFINED) {
+         const enum pipe_format pf = hk_format_to_pipe_format(cbc_info->format);
+         if (pf == PIPE_FORMAT_NONE ||
+             (!util_format_is_pure_integer(pf) && !util_format_is_scaled(pf) &&
+              !util_format_has_stencil(util_format_description(pf))))
+            return info->borderColor;
+      }
+
+      if (u[0] == 0u && u[1] == 0u && u[2] == 0u && u[3] == 0u)
+         return VK_BORDER_COLOR_INT_TRANSPARENT_BLACK;
+      if (u[0] == 0u && u[1] == 0u && u[2] == 0u && u[3] == 1u)
+         return VK_BORDER_COLOR_INT_OPAQUE_BLACK;
+      if (u[0] == 1u && u[1] == 1u && u[2] == 1u && u[3] == 1u)
+         return VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+   }
+
+   return info->borderColor;
 }
 
 static enum agx_border_colour
@@ -290,15 +359,27 @@ hk_CreateSampler(VkDevice device,
    struct hk_sampler *sampler;
    VkResult result;
 
-   VkSamplerCreateInfo d3d_info;
+   VkSamplerCreateInfo local_info;
    const float api_mip_lod_bias = info->mipLodBias;
    const bool d3d_nearest_mip =
       hk_physical_device_instance(pdev)->drirc.misc.d3d_nearest_mip &&
       info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST;
-   if (d3d_nearest_mip) {
-      d3d_info = *info;
-      d3d_info.mipLodBias += HK_D3D_NEAREST_MIP_BIAS;
-      info = &d3d_info;
+   const VkSamplerCustomBorderColorCreateInfoEXT *cbc_info =
+      (info->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT ||
+       info->borderColor == VK_BORDER_COLOR_INT_CUSTOM_EXT)
+         ? vk_find_struct_const(info->pNext,
+                                SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT)
+         : NULL;
+   const VkFormat cbc_format =
+      cbc_info ? cbc_info->format : VK_FORMAT_UNDEFINED;
+   const VkBorderColor folded_border =
+      hk_fold_custom_border_color(dev->dev.chip, pdev->scaled_sampling, info);
+   if (d3d_nearest_mip || folded_border != info->borderColor) {
+      local_info = *info;
+      if (d3d_nearest_mip)
+         local_info.mipLodBias += HK_D3D_NEAREST_MIP_BIAS;
+      local_info.borderColor = folded_border;
+      info = &local_info;
    }
 
    sampler = vk_sampler_create(&dev->vk, info, pAllocator, sizeof(*sampler));
@@ -370,6 +451,14 @@ hk_CreateSampler(VkDevice device,
    bool workaround_rgba4 = dev->vk.enabled_features.customBorderColors ||
                            is_native_agx3;
    bool int_border_custom = pdev->scaled_sampling;
+   if (cbc_format != VK_FORMAT_UNDEFINED) {
+      const enum pipe_format cbc_pf = hk_format_to_pipe_format(cbc_format);
+      if (cbc_pf != PIPE_FORMAT_A4B4G4R4_UNORM &&
+          cbc_pf != PIPE_FORMAT_A4R4G4B4_UNORM)
+         workaround_rgba4 = false;
+      if (hk_scaled_texture_format(cbc_pf) == PIPE_FORMAT_NONE)
+         int_border_custom = false;
+   }
    const bool is_minmax_reduction =
       reduction_mode == VK_SAMPLER_REDUCTION_MODE_MIN ||
       reduction_mode == VK_SAMPLER_REDUCTION_MODE_MAX;
@@ -396,15 +485,14 @@ hk_CreateSampler(VkDevice device,
    const bool defer_gen10 =
       agx_chip_gen10_deferred_border_sampler(dev->dev.chip) &&
       workaround_rgba4 && !info->compareEnable && !HK_PERF(dev, NOBORDER);
-   if ((is_native_agx3 || defer_gen10) &&
+   if ((is_native_agx3 || defer_gen10) && workaround_rgba4 &&
        agx_chip_sampler_has_lod_bias(dev->dev.chip) &&
        uses_border(info) &&
        info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK &&
        !capture && !replay && !sampler->vk.ycbcr_conversion &&
        !needs_minmax_emu) {
       p_atomic_xchg(&pdev->has_rgba4_border_sampler, 1);
-      if (!p_atomic_read(&pdev->has_rgba4_image) &&
-          !p_atomic_read(&pdev->border_emulation)) {
+      if (!p_atomic_read(&pdev->has_rgba4_image)) {
          deferred_rgba4_border = true;
          workaround_rgba4 = false;
       }
@@ -414,13 +502,12 @@ hk_CreateSampler(VkDevice device,
       is_border_color_custom(info->borderColor, workaround_rgba4,
                              int_border_custom);
 
-   /* Shaders compiled from now on emulate the border colour, and shaders
-    * compiled before switch to their emulating twins when bound or drawn
-    * with. Publish before the sampler can reach a descriptor. */
+   /* Record that a genuinely emulated border sampler exists on this device so
+    * scoped set checks and submit-time lazy-twin scans can stay O(1) zero
+    * cost until needed. Publish before the sampler can reach a descriptor. */
    if (custom_border && !HK_PERF(dev, NOBORDER) &&
-       !p_atomic_read(&pdev->border_emulation) &&
-       p_atomic_cmpxchg(&pdev->border_emulation, 0, 1) == 0)
-      hk_border_emulation_remember(pdev);
+       !p_atomic_read(&pdev->border_emulation))
+      p_atomic_set(&pdev->border_emulation, 1);
 
    /* On Gen4 samplers and AGX3 hardware-bias samplers, software LOD-bias
     * lowering is deferred until a sampler with a non-zero (or NaN) mipLodBias

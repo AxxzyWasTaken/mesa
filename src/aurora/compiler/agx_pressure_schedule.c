@@ -5375,7 +5375,7 @@ agx_ilp_schedule(agx_context *ctx)
       !ctx->is_preamble && ctx->stage == MESA_SHADER_COMPUTE;
    /* Geometry-side stages use the sample schedule for copies and loop
     * samples, while other blocks retain their usual schedule below. */
-   const bool geometry_copy = (m5 || dynamic) && !ctx->is_preamble &&
+   const bool geometry_copy = (is_agx3 || dynamic) && !ctx->is_preamble &&
       ctx->stage != MESA_SHADER_COMPUTE &&
       ctx->stage != MESA_SHADER_FRAGMENT;
    /* Geometry copy blocks and compute copy loops use the sample schedule. */
@@ -5386,7 +5386,7 @@ agx_ilp_schedule(agx_context *ctx)
    }
    bool any_copy = false;
    if (!pf_subpeak_only &&
-       (geometry_copy || m5_compute ||
+       (geometry_copy || m5_compute || agx3b_compute ||
         (dynamic && ctx->stage == MESA_SHADER_COMPUTE))) {
       agx_foreach_block(ctx, block) {
          if (block->index < nr_blocks &&
@@ -5555,9 +5555,13 @@ agx_ilp_schedule(agx_context *ctx)
          }
          load_cap = agx_ilp_m5_device_load_cap(program_peak);
       } else if (program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN <=
-                 (agx3b_compute ? AGX3B_NUM_REGS : AGX_ILP_M5_MAX_HALVES)) {
+                 (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B
+                     ? AGX3B_NUM_REGS
+                     : AGX_ILP_M5_MAX_HALVES)) {
          const int max_halves =
-            agx3b_compute ? AGX3B_NUM_REGS : AGX_ILP_M5_MAX_HALVES;
+            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B
+               ? AGX3B_NUM_REGS
+               : AGX_ILP_M5_MAX_HALVES;
          occupancy_cap = MIN2((int)agx_occupancy_for_register_count(
             program_peak + AGX_ILP_M5_OCCUPANCY_MARGIN).max_registers,
             max_halves) -
@@ -6162,7 +6166,7 @@ agx_ilp_schedule(agx_context *ctx)
                bool scheduled = false;
                if (dynamic && !agx3b_coop_load_loop &&
                    !agx3_loop_zero_growth &&
-                   ((m5_compute && !ctx->key->dev.emit_agx3d &&
+                   (((m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d &&
                      load_budget < budget) ||
                     (agx3_pf_compute && pf_subpeak_only)) &&
                    !ctx->ra_budget_cut && !in_loop[block->index] &&

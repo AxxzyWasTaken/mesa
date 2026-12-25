@@ -18,6 +18,22 @@ libagx_dgc_patch_roots(constant struct libagx_dgc_desc *desc,
 }
 
 /*
+ * Batched form of libagx_dgc_patch_roots(): patches root descriptor tables
+ * accumulated across consecutive graphics vkCmdExecuteGeneratedCommandsEXT()
+ * calls in one pre-graphics launch. Each entry in `roots[0..count-1]` selects
+ * its `struct libagx_dgc_desc` via `descs[desc_indices[i]]`.
+ */
+KERNEL(32)
+libagx_dgc_patch_roots_batch(constant uint64_t *descs,
+                             constant uint16_t *desc_indices,
+                             constant struct libagx_dgc_root *roots,
+                             uint32_t count)
+{
+   libagx_dgc_patch_root_batch_one(descs, desc_indices, roots, cl_global_id.x,
+                                   count);
+}
+
+/*
  * Copy the indirect arguments of every sequence, zeroing those at or past the
  * sequence count. A zero record draws or dispatches nothing.
  */

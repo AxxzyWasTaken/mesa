@@ -21,7 +21,9 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_image.h"
+#include "hk_queue.h"
 #include "libagx_shaders.h"
+#include "vk_drm_syncobj.h"
 #include "vk_format.h"
 
 #undef NDEBUG
@@ -105,9 +107,9 @@ static const struct test {
    {"color cube mipmaps", VK_FORMAT_R16G16B16A16_SFLOAT, .levels = 9,
     .layers = 6},
    {"one face of a mipmap", VK_FORMAT_R8G8B8A8_UNORM, .levels = 9, .layers = 6,
-    .one = true, .level = 1, .layer = 4},
+    .one = true, .level = 1, .layer = 4, .waits = true},
    {"the smallest mipmap", VK_FORMAT_R8G8B8A8_UNORM, .levels = 9, .one = true,
-    .level = 8},
+    .level = 8, .waits = true},
    {"3D color", VK_FORMAT_R8G8B8A8_UNORM, .depth = 4},
    {"4x color", VK_FORMAT_R8G8B8A8_UNORM, .samples = 4},
    {"4x depth", VK_FORMAT_D32_SFLOAT, .samples = 4},
@@ -132,12 +134,18 @@ struct target {
    VkDeviceMemory memory;
    VkImageView view;
    VkImageAspectFlags aspects;
+   unsigned width, height;
 };
 
 static struct target
 create_target(const struct test *t)
 {
-   struct target target = {.aspects = vk_format_aspects(t->format)};
+   const unsigned level = t->one ? t->level : 0;
+   struct target target = {
+      .aspects = vk_format_aspects(t->format),
+      .width = MAX2(SIZE >> level, 1),
+      .height = MAX2(SIZE >> level, 1),
+   };
    const bool cube = t->layers == 6 && target.aspects == COLOR;
    const VkImageCreateInfo info = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
@@ -173,7 +181,8 @@ create_target(const struct test *t)
          .image = target.image,
          .viewType = VK_IMAGE_VIEW_TYPE_2D,
          .format = t->format,
-         .subresourceRange = {target.aspects, 0, 1, 0, 1},
+         .subresourceRange = {target.aspects, level, 1, t->one ? t->layer : 0,
+                              1},
       };
       CHECK(PROC(CreateImageView)(device, &view, NULL, &target.view) ==
             VK_SUCCESS);
@@ -268,7 +277,7 @@ pass(VkCommandBuffer cb, const struct target *t)
    };
    const VkRenderingInfo info = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-      .renderArea = {{0, 0}, {SIZE, SIZE}},
+      .renderArea = {{0, 0}, {t->width, t->height}},
       .layerCount = 1,
       .colorAttachmentCount = t->aspects == COLOR,
       .pColorAttachments = &att,
@@ -331,8 +340,7 @@ check(VkCommandPool pool, const struct test *t, enum next next)
    }
    /* This is what the test is about: don't let it pass with images that aren't
     * compressed. */
-   const bool plain =
-      t->linear || t->format == VK_FORMAT_S8_UINT || (t->one && t->level == 8);
+   const bool plain = t->linear || (t->one && t->level == 8);
    if (needs_render && !t->samples && !t->depth)
       CHECK(plain == !renders);
 
@@ -503,6 +511,294 @@ check_copy(VkCommandPool pool, bool from_image, bool whole)
    destroy_target(&dst);
 }
 
+static unsigned
+count_agx3_decompresses(void)
+{
+   unsigned total = 0;
+   for (unsigned dim = 0; dim < 3; ++dim)
+      total += launches_of[LIBAGX_AGX3_DECOMPRESS(dim, 0)] +
+               launches_of[LIBAGX_AGX3_DECOMPRESS(dim, 1)];
+   return total;
+}
+
+static unsigned
+count_fast_clears(void)
+{
+   unsigned total = 0;
+   for (unsigned b = 0; b < 5; ++b) {
+      for (unsigned s = 0; s < 3; ++s)
+         total += launches_of[LIBAGX_FAST_CLEAR(b, s)];
+   }
+   return total;
+}
+
+/* Compressed STORAGE_BIT render targets cleared in storage-hidden layouts
+ * (COLOR_ATTACHMENT_OPTIMAL empty render pass or TRANSFER_DST_OPTIMAL
+ * vkCmdClearColorImage) must keep layout_hidden across deferred clear flush
+ * and multi-queue signalling submits (0 decompress dispatches), while GENERAL
+ * clears, barriers to GENERAL, in_meta clears, and external signals still
+ * decompress cleanly. */
+static void
+check_storage_clear_layout_hidden(VkCommandPool pool)
+{
+   if (!dev->g17p_storage_decomp.enabled)
+      return;
+
+   VkQueue vk_q0;
+   PROC(GetDeviceQueue)(device, 0, 0, &vk_q0);
+   struct hk_queue *q0 =
+      container_of(vk_queue_from_handle(vk_q0), struct hk_queue, vk);
+   struct hk_queue q1 = {0};
+   hk_g17p_storage_queue_init(dev, &q1, false);
+
+   const struct vk_sync_type mock_syncobj_type = {
+      .finish = vk_drm_syncobj_finish,
+   };
+   struct vk_sync internal_sem = {.type = &mock_syncobj_type};
+   struct vk_sync_signal internal_sig = {.sync = &internal_sem};
+   struct vk_sync ext_sem = {
+      .type = &mock_syncobj_type,
+      .flags = VK_SYNC_IS_SHAREABLE,
+   };
+   struct vk_sync_signal ext_sig = {.sync = &ext_sem};
+
+   const VkCommandBufferAllocateInfo cb_alloc = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   const VkCommandBufferBeginInfo begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   const VkClearColorValue clear_col = {.float32 = {0, 0, 0, 0}};
+   uint64_t tl = 100;
+
+   /* Mode 0: Empty vkCmdBeginRendering(COLOR_ATTACHMENT_OPTIMAL) -> EndCB ->
+    *         multi-queue internal signal: 0 decompresses.
+    * Mode 1: vkCmdClearColorImage(TRANSFER_DST_OPTIMAL) -> EndCB ->
+    *         multi-queue internal signal: 0 decompresses.
+    * Mode 2: vkCmdClearColorImage(GENERAL) -> EndCB -> multi-queue signal:
+    *         must decompress (>= 1).
+    * Mode 3: Empty vkCmdBeginRendering(GENERAL) -> EndCB -> multi-queue signal:
+    *         must decompress (>= 1).
+    * Mode 4: vkCmdClearColorImage(TRANSFER_DST_OPTIMAL) ->
+    *         barrier(TRANSFER_DST -> GENERAL, SHADER_SAMPLED_READ_BIT) +
+    *         VkMemoryBarrier2 -> EndCB -> multi-queue signal: must decompress.
+    * Mode 5: vkCmdClearColorImage(TRANSFER_DST_OPTIMAL) ->
+    *         barrier(TRANSFER_DST -> GENERAL, SHADER_STORAGE_READ_BIT) ->
+    *         EndCB: decompresses inline at barrier (>= 1).
+    * Mode 6: Empty vkCmdBeginRendering(COLOR_ATTACHMENT_OPTIMAL) ->
+    *         barrier(COLOR_ATTACHMENT -> GENERAL, SHADER_SAMPLED_READ_BIT) ->
+    *         EndCB -> multi-queue signal: must decompress (>= 1).
+    * Mode 7: Empty vkCmdBeginRendering(COLOR_ATTACHMENT_OPTIMAL) -> EndCB ->
+    *         external signal: must decompress (>= 1).
+    * Mode 8: vkCmdClearColorImage(TRANSFER_DST_OPTIMAL) with cmd->in_meta=true
+    *         -> EndCB -> multi-queue signal: must decompress (>= 1).
+    * Mode 9: Multi-mip non-deferred vkCmdClearColorImage(TRANSFER_DST_OPTIMAL)
+    *         -> EndCB -> multi-queue internal signal: 0 decompresses.
+    * Mode 10: Multi-mip non-deferred vkCmdClearColorImage(GENERAL) -> EndCB ->
+    *          multi-queue signal: must decompress (>= 1).
+    * Mode 11: Layered empty vkCmdBeginRendering(COLOR_ATTACHMENT_OPTIMAL)
+    *          (non-deferred clear_attachment_as_image) -> 0 decompresses.
+    * Mode 12: Layered empty vkCmdBeginRendering(GENERAL)
+    *          (non-deferred clear_attachment_as_image) -> must decompress.
+    * Mode 13: Replacement clear GENERAL -> TRANSFER_DST_OPTIMAL -> 0 decomps.
+    * Mode 14: Replacement clear TRANSFER_DST_OPTIMAL -> GENERAL -> decompress.
+    * Mode 15: Hidden clear on buffer-bound memory -> must still drain. */
+   for (unsigned mode = 0; mode < 16; ++mode) {
+      const uint32_t mips = (mode == 9 || mode == 10) ? 2 : 1;
+      const uint32_t layers = (mode == 11 || mode == 12) ? 2 : 1;
+      const VkImageCreateInfo img_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+         .extent = {SIZE, SIZE, 1},
+         .mipLevels = mips,
+         .arrayLayers = layers,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+      };
+      VkImage img_h;
+      CHECK(PROC(CreateImage)(device, &img_info, NULL, &img_h) == VK_SUCCESS);
+      VkMemoryRequirements req;
+      PROC(GetImageMemoryRequirements)(device, img_h, &req);
+      const VkMemoryAllocateInfo alloc = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = req.size + (mode == 15 ? 4096 : 0),
+         .memoryTypeIndex = ffs(req.memoryTypeBits) - 1,
+      };
+      VkDeviceMemory mem_h;
+      CHECK(PROC(AllocateMemory)(device, &alloc, NULL, &mem_h) == VK_SUCCESS);
+      CHECK(PROC(BindImageMemory)(device, img_h, mem_h, 0) == VK_SUCCESS);
+
+      VkBuffer shared_buf = VK_NULL_HANDLE;
+      if (mode == 15) {
+         const VkBufferCreateInfo bci = {
+            .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            .size = 256,
+            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+         };
+         CHECK(PROC(CreateBuffer)(device, &bci, NULL, &shared_buf) ==
+               VK_SUCCESS);
+         CHECK(PROC(BindBufferMemory)(device, shared_buf, mem_h, req.size) ==
+               VK_SUCCESS);
+      }
+
+      /* Creating a STORAGE_BIT view activates g17p_storage_decomp tracking. */
+      const VkImageViewCreateInfo view_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = img_h,
+         .viewType = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY
+                                : VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_R16G16B16A16_SFLOAT,
+         .subresourceRange = {COLOR, 0, 1, 0, layers},
+      };
+      VkImageView view_h;
+      CHECK(PROC(CreateImageView)(device, &view_info, NULL, &view_h) ==
+            VK_SUCCESS);
+
+      struct hk_image *img = hk_image_from_handle(img_h);
+      CHECK(img->g17p_storage_decomp);
+      CHECK(__atomic_load_n(&img->g17p_storage_view_created, __ATOMIC_ACQUIRE));
+
+      const VkImageSubresourceRange range = {COLOR, 0, mips, 0, layers};
+      VkCommandBuffer cb;
+      CHECK(PROC(AllocateCommandBuffers)(device, &cb_alloc, &cb) == VK_SUCCESS);
+      struct hk_cmd_buffer *cmd = hk_cmd_buffer_from_handle(cb);
+      memset(launches_of, 0, sizeof(launches_of));
+      CHECK(PROC(BeginCommandBuffer)(cb, &begin) == VK_SUCCESS);
+
+      if (mode == 0 || mode == 3 || mode == 6 || mode == 7 || mode == 11 ||
+          mode == 12 || mode == 15) {
+         const VkRenderingAttachmentInfo att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = view_h,
+            .imageLayout = (mode == 3 || mode == 12)
+                              ? VK_IMAGE_LAYOUT_GENERAL
+                              : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue.color = clear_col,
+         };
+         const VkRenderingInfo rp = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {{0, 0}, {SIZE, SIZE}},
+            .layerCount = layers,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &att,
+         };
+         PROC(CmdBeginRendering)(cb, &rp);
+         PROC(CmdEndRendering)(cb);
+      } else if (mode == 13 || mode == 14) {
+         PROC(CmdClearColorImage)(
+            cb, img_h,
+            mode == 13 ? VK_IMAGE_LAYOUT_GENERAL
+                       : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            &clear_col, 1, &range);
+         PROC(CmdClearColorImage)(
+            cb, img_h,
+            mode == 13 ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
+                       : VK_IMAGE_LAYOUT_GENERAL,
+            &clear_col, 1, &range);
+      } else {
+         if (mode == 8)
+            cmd->in_meta = true;
+         PROC(CmdClearColorImage)(
+            cb, img_h,
+            (mode == 2 || mode == 10) ? VK_IMAGE_LAYOUT_GENERAL
+                                      : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            &clear_col, 1, &range);
+         if (mode == 8)
+            cmd->in_meta = false;
+      }
+
+      if (mode == 4 || mode == 5 || mode == 6) {
+         const VkMemoryBarrier2 mem_bar = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         };
+         const VkImageMemoryBarrier2 img_bar = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = mode == 6
+                               ? VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                               : VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+            .srcAccessMask = mode == 6 ? VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                                       : VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .dstAccessMask = mode == 5 ? VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+                                       : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            .oldLayout = mode == 6 ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                   : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = img_h,
+            .subresourceRange = range,
+         };
+         const VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = mode == 4 ? 1 : 0,
+            .pMemoryBarriers = mode == 4 ? &mem_bar : NULL,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &img_bar,
+         };
+         PROC(CmdPipelineBarrier2)(cb, &dep);
+      }
+
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      CHECK(!vk_command_buffer_has_error(&cmd->vk));
+
+      struct vk_command_buffer *cbs[1] = {&cmd->vk};
+      struct vk_queue_submit submit = {
+         .command_buffer_count = 1,
+         .command_buffers = cbs,
+         .signal_count = 1,
+         .signals = mode == 7 ? &ext_sig : &internal_sig,
+      };
+      struct hk_g17p_storage_submit_ctx ctx;
+      struct vk_queue_submit *effective = NULL;
+      CHECK(hk_g17p_storage_submit_prepare(dev, q0, &submit, &ctx,
+                                           &effective) == VK_SUCCESS);
+
+      const unsigned fc = count_fast_clears();
+      const unsigned decomp = count_agx3_decompresses();
+      const bool expect_hidden =
+         (mode == 0 || mode == 1 || mode == 9 || mode == 11 || mode == 13);
+      bool ok = fc >= 1;
+      if (expect_hidden) {
+         ok &= (effective == &submit && decomp == 0);
+      } else if (mode == 5) {
+         ok &= (effective == &submit && decomp >= 1 &&
+                cmd->g17p_storage.dirty.size == 0);
+      } else {
+         ok &= (effective != &submit && decomp >= 1);
+      }
+      printf("%s storage-clear layout_hidden mode %u: fast_clears=%u "
+             "decompresses=%u spliced=%u%s\n",
+             agx_chip_name(dev->dev.chip), mode, fc, decomp,
+             effective != &submit, ok ? "" : "   WRONG");
+      failures += !ok;
+
+      hk_g17p_storage_submit_retire(dev, q0, &ctx, VK_SUCCESS, tl++);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      PROC(DestroyImageView)(device, view_h, NULL);
+      if (shared_buf != VK_NULL_HANDLE)
+         PROC(DestroyBuffer)(device, shared_buf, NULL);
+      PROC(DestroyImage)(device, img_h, NULL);
+      PROC(FreeMemory)(device, mem_h, NULL);
+   }
+
+   hk_g17p_storage_queue_finish(dev, &q1);
+}
+
 int
 main(void)
 {
@@ -569,6 +865,9 @@ main(void)
    context = "copy";
    for (unsigned i = 0; i < 4; ++i)
       check_copy(pool, i & 1, i & 2);
+
+   context = "storage clear layout_hidden";
+   check_storage_clear_layout_hidden(pool);
 
    context = "teardown";
    PROC(DestroyBuffer)(device, buffer, NULL);
