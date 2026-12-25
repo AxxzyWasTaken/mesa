@@ -1779,12 +1779,13 @@ agx_prepare_for_map(struct agx_context *ctx, struct agx_resource *rsrc,
       return;
    }
 
-   const bool allow_shadow = !(ctx->tc && rsrc->base.b.target == PIPE_BUFFER);
+   const bool allow_shadow =
+      !(ctx->tc && rsrc->base.b.target == PIPE_BUFFER) &&
+      !(rsrc->base.b.flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT);
    const bool try_discard_shadow =
       allow_shadow && (usage & PIPE_MAP_DISCARD_WHOLE_RESOURCE);
    const bool try_copy_shadow =
       allow_shadow &&
-      !(rsrc->base.b.flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
       !(usage & TC_TRANSFER_MAP_NO_INVALIDATE) &&
       rsrc->layout.size_B <= MAX_SHADOW_BYTES &&
       rsrc->shadowed_bytes < MAX_TOTAL_SHADOW_BYTES;
@@ -5003,17 +5004,6 @@ agx_screen_create(int fd, struct renderonly *ro,
 
    /* Try to open an AGX device */
    if (!agx_open_device(agx_screen, &agx_screen->dev)) {
-      ralloc_free(agx_screen);
-      return NULL;
-   }
-
-   /* GL on a chip whose row says so runs through zink over Borealis, which
-    * the loader picks for it from the same row; this driver's paths have
-    * not run there (agx_chip_gl_through_zink()). */
-   if (agx_chip_gl_through_zink(agx_screen->dev.chip)) {
-      fprintf(stderr, "Apple %s: GL runs through zink\n",
-              agx_chip_name(agx_screen->dev.chip));
-      agx_close_device(&agx_screen->dev);
       ralloc_free(agx_screen);
       return NULL;
    }

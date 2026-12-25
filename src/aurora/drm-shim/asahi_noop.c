@@ -445,30 +445,50 @@ static const struct drm_asahi_params_global params_g17d = {
  * Select with ASAHI_SHIM_CHIP=g17s-kernel; submissions then pass the M5
  * submission gate (asahi_agx3c_submit_gate.c), which refuses what that kernel
  * refuses. */
+#define M5_KERNEL_FEATURES                                                     \
+   (DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |                                \
+    DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |                                   \
+    DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |                                      \
+    DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |                              \
+    DRM_ASAHI_FEATURE_FEW_PRIMITIVES |                                         \
+    DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |                                     \
+    DRM_ASAHI_FEATURE_RENDER_RESOURCES |                                       \
+    DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2 |                                    \
+    DRM_ASAHI_FEATURE_COMPUTE_RESOURCES |                                      \
+    DRM_ASAHI_FEATURE_SPARSE_TILES |                                           \
+    DRM_ASAHI_FEATURE_COMPUTE_MATRIX |                                         \
+    DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES |                                   \
+    DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES |                                  \
+    DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS |                               \
+    DRM_ASAHI_FEATURE_TASK_MESH_STORAGE |                                      \
+    DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION |                              \
+    DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION)
+
 static const struct drm_asahi_params_global params_g17s_kernel = {
-   .features = DRM_ASAHI_FEATURE_PER_COMMAND_INPUT_SYNCS |
-               DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
-               DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS |
-               DRM_ASAHI_FEATURE_ORDERED_FRAGMENT_BARRIERS |
-               DRM_ASAHI_FEATURE_FEW_PRIMITIVES |
-               DRM_ASAHI_FEATURE_CUMULATIVE_SIGNALS |
-               DRM_ASAHI_FEATURE_RENDER_RESOURCES |
-               DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2 |
-               DRM_ASAHI_FEATURE_COMPUTE_RESOURCES |
-               DRM_ASAHI_FEATURE_SPARSE_TILES |
-               DRM_ASAHI_FEATURE_COMPUTE_MATRIX |
-               DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES |
-               DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES |
-               DRM_ASAHI_FEATURE_WHOLE_ATTACHMENT_RENDERS |
-               DRM_ASAHI_FEATURE_TASK_MESH_STORAGE |
-               DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION |
-               DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION,
+   .features = M5_KERNEL_FEATURES,
    .gpu_generation = 17, .gpu_variant = 'S', .gpu_revision = 17,
    .chip_id = 0x6050, .num_dies = 1, .num_clusters_total = 2,
    .num_cores_per_cluster = 10, .core_masks = {0x3ff, 0x3ff},
    .vm_start = 0x4000, .vm_end = (1ull << 42) - 0x8000ull,
    .vm_kernel_min_size = 0x20000000, .max_commands_per_submission = 64,
    .max_attachments = 16, .max_frequency_khz = 1620000,
+   .command_timestamp_frequency_hz = 1000000000,
+   .usc_generation = 3, .gpu_hal_generation = DRM_ASAHI_GPU_HAL_300,
+};
+
+/* The M5 Ultra identity of params_g17d with the M5 kernel command set's features
+ * (ASAHI_SHIM_CHIP=g17d-kernel), so that a two-die, eight-cluster client's
+ * submissions pass the M5 submission gate too. The features are those of the
+ * M5 Pro profile, not a recording of an M5 Ultra. */
+static const struct drm_asahi_params_global params_g17d_kernel = {
+   .features = M5_KERNEL_FEATURES,
+   .gpu_generation = 17, .gpu_variant = 'D', .gpu_revision = 0,
+   .chip_id = 0x6050, .num_dies = 2, .num_clusters_total = 8,
+   .num_cores_per_cluster = 10,
+   .core_masks = {0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff, 0x3ff},
+   .vm_start = 0x4000, .vm_end = (1ull << 42) - 0x8000ull,
+   .vm_kernel_min_size = 0x20000000, .max_commands_per_submission = 64,
+   .max_attachments = 16, .max_frequency_khz = 1500000,
    .command_timestamp_frequency_hz = 1000000000,
    .usc_generation = 3, .gpu_hal_generation = DRM_ASAHI_GPU_HAL_300,
 };
@@ -577,6 +597,8 @@ shim_params(void)
       return &params_g17s_task;
    if (chip && !strcmp(chip, "g17s-kernel"))
       return &params_g17s_kernel;
+   if (chip && !strcmp(chip, "g17d-kernel"))
+      return &params_g17d_kernel;
 
    if (chip && !strcmp(chip, "g13x"))
       return &params_g13x;
@@ -2253,8 +2275,9 @@ g15g_zls_submit_gate(const struct drm_asahi_submit *submit)
 
 /* M5 submission gate totals. ASAHI_SHIM_M5_GATE=1 applies the gate to any
  * M5 identity, =warn reports refusals and accepts the submission, =0 turns
- * it off for g17s-kernel. ASAHI_SHIM_M5_EXPECT_VALID makes a refusal fail
- * the run at exit, so a client that carries on after an EINVAL cannot pass. */
+ * it off for g17s-kernel and g17d-kernel. ASAHI_SHIM_M5_EXPECT_VALID makes a
+ * refusal fail the run at exit, so a client that carries on after an EINVAL
+ * cannot pass. */
 static struct asahi_m5_gate_stats m5_gate_stats;
 static unsigned m5_gate_submits, m5_gate_refused;
 
@@ -2264,7 +2287,8 @@ shim_m5_gate(void)
    const char *gate = getenv("ASAHI_SHIM_M5_GATE");
    if (gate)
       return strcmp(gate, "0") != 0;
-   return shim_params() == &params_g17s_kernel;
+   return shim_params() == &params_g17s_kernel ||
+          shim_params() == &params_g17d_kernel;
 }
 
 static void __attribute__((destructor))

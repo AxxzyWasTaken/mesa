@@ -153,7 +153,7 @@ int
 main(void)
 {
    const char *chip = getenv("ASAHI_SHIM_CHIP");
-   CHECK(chip && !strncmp(chip, "g17s", 4));
+   CHECK(chip && (!strncmp(chip, "g17s", 4) || !strncmp(chip, "g17d", 4)));
    int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
    CHECK(fd >= 0);
    static const driOptionDescription descriptions[] = {

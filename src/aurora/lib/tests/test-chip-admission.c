@@ -357,10 +357,6 @@ main(void)
    bad.num_dies = 1;
    assert(agx_params_m5_supported(&bad));
 
-   /* GL runs through zink on the M5 Ultra and on no other chip. */
-   for (unsigned c = 0; c <= AGX_CHIP_UNKNOWN; ++c)
-      assert(agx_chip_gl_through_zink(c) == (c == AGX_CHIP_G17D));
-
    /* The M5 (T8142, G17G) is admitted by its exact kernel identity. */
    struct drm_asahi_params_global m5 = {
       .gpu_generation = 17,

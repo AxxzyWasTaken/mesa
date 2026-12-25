@@ -113,7 +113,6 @@ static unsigned checks;
    ROW(agx_chip_hal300_records(c), "0000 00000 0000 001000 1 0")                \
    ROW(agx_chip_m5_paths(c), "0000 00000 0000 001000 1 0")                      \
    ROW(agx_chip_m5_layer_operand(c), "0000 00000 0000 000110 0 0")              \
-   ROW(agx_chip_gl_through_zink(c), "0000 00000 0000 000001 0 0")               \
    ROW(agx_chip_codegen_supported(c), "1111 11111 1111 111111 0 0")             \
    ROW(agx_chip_driver_supported(c), "1111 01110 0100 100000 0 0")              \
    ROW(agx_chip_uses_legacy_precompiled_programs(c),                           \
@@ -722,37 +721,6 @@ test_classification_invariants(void)
    CHECK(strcmp(agx_isa_name(AGX_ISA_UNKNOWN), "unknown") == 0);
 }
 
-/* Device tree compatibles name a chip as the kernel's generation and variant
- * do; the loader reads them to pick zink (agx_chip_gl_through_zink()). */
-static void
-test_compatible(void)
-{
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g17d"), AGX_CHIP_G17D);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g17c"), AGX_CHIP_G17C);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g13g"), AGX_CHIP_G13G);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g14s"), AGX_CHIP_G14X);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g13x"), AGX_CHIP_UNKNOWN);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-t6050"), AGX_CHIP_UNKNOWN);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g17"), AGX_CHIP_UNKNOWN);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g17dd"), AGX_CHIP_UNKNOWN);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g017d"), AGX_CHIP_UNKNOWN);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g"), AGX_CHIP_UNKNOWN);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-gD"), AGX_CHIP_UNKNOWN);
-   CHECK_EQ(agx_chip_from_compatible(""), AGX_CHIP_UNKNOWN);
-   CHECK_EQ(agx_chip_from_compatible(NULL), AGX_CHIP_UNKNOWN);
-
-   /* Every chip GL reaches through zink is named by its compatible. */
-   for (unsigned i = 0; i < AGX_CHIP_UNKNOWN; ++i) {
-      const enum agx_chip c = (enum agx_chip)i;
-      if (!agx_chip_gl_through_zink(c))
-         continue;
-      char compatible[32];
-      snprintf(compatible, sizeof(compatible), "apple,agx-g%.2s%c",
-               chip_names[i] + 1, chip_names[i][3] - 'A' + 'a');
-      CHECK_EQ(agx_chip_from_compatible(compatible), c);
-   }
-}
-
 int
 main(void)
 {
@@ -764,7 +732,6 @@ main(void)
    test_params_contracts();
    test_invalid_identity();
    test_classification_invariants();
-   test_compatible();
 
    for (unsigned i = 0; i < AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;

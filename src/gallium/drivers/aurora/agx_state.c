@@ -2714,6 +2714,15 @@ agx_batch_upload_pbe_internal(struct agx_batch *batch,
          } else {
             assert((tex->layout.tiling != AIL_TILING_LINEAR) || (layers == 1));
             cfg.layers = layers;
+
+            /* The depth of a 3D store is that of level zero and halves with
+             * every level, while a view's layers are those of its own level:
+             * all of them for an array, the minified depth for a 3D texture.
+             * Scale them so that, at this level, they bound the whole view.
+             */
+            if (agx_chip_g17_m5(dev->chip) && !block_access &&
+                cfg.dimension == AGX_TEXTURE_DIMENSION_3D)
+               cfg.layers = MIN2((uint64_t)layers << level, 1u << 16);
          }
 
          if (tex->layout.tiling == AIL_TILING_LINEAR) {
@@ -12332,6 +12341,7 @@ agx_g17p_append_compute(struct agx_batch *batch,
             .program_va = program.gpu,
             .shader_va = shader_va,
             .launch_sources = launch_sources,
+            .ordering_memory_scope = agx_cdm_ordering_memory_scope(dev),
          };
          if (!agx3_g17g_compute_program_generate(dev->chip, &g17g_desc,
                                                  &g17g_program) ||
@@ -13411,6 +13421,7 @@ agx_launch_precomp_g17_m5(struct agx_batch *batch, struct agx_grid grid,
    struct agx3_g17p_native_compute_program_desc bind_desc = {
       .program_va = program.gpu,
       .shader_va = shader_va,
+      .ordering_memory_scope = agx_cdm_ordering_memory_scope(dev),
    };
    struct agx3_g17p_graphics_program generated;
    struct agx3_compute_program launch;

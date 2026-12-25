@@ -158,7 +158,8 @@ main(void)
    CHECK(agx_chip_g17_m5(dev->chip));
    const char *profile = getenv("ASAHI_SHIM_CHIP");
    CHECK(profile);
-   const bool takes_scratch = strcmp(profile, "g17s-kernel") == 0;
+   const bool takes_scratch = strcmp(profile, "g17s-kernel") == 0 ||
+                              strcmp(profile, "g17d-kernel") == 0;
    CHECK(agx_m5_compute_takes_scratch(dev) == takes_scratch);
 
    struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
