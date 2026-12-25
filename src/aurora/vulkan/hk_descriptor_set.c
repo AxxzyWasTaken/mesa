@@ -911,12 +911,20 @@ write_sampled_image_view_desc_general(
 
                if (standalone_deferred) {
                   /* Keep native OPAQUE_BLACK in sampler_index for border-free
-                   * shaders and carry OPAQUE_WHITE in unused Gen9 sampler
-                   * fields for border-emulating twins if RGBA4 appears later. */
-                  desc[0].sw.lod_bias_fp16 = hk_sampler_descriptor_index(
-                     layout, sampler->rgba4_clamp_1_hw->index);
-                  desc[0].sw.min_lod_fp16 = hk_sampler_descriptor_index(
-                     layout, alt_unbiased->index);
+                   * shaders and carry OPAQUE_WHITE in unused Gen9/Gen10
+                   * sampler fields for border-emulating twins if RGBA4
+                   * appears later. Gen4 native AGX3 keeps software LOD bias in
+                   * lod_bias_fp16 and has no unbiased companion sampler, so it
+                   * carries OPAQUE_WHITE in min_lod_fp16 instead. */
+                  if (layout->sampler_lod_bias_in_desc) {
+                     desc[0].sw.min_lod_fp16 = hk_sampler_descriptor_index(
+                        layout, sampler->rgba4_clamp_1_hw->index);
+                  } else {
+                     desc[0].sw.lod_bias_fp16 = hk_sampler_descriptor_index(
+                        layout, sampler->rgba4_clamp_1_hw->index);
+                     desc[0].sw.min_lod_fp16 = hk_sampler_descriptor_index(
+                        layout, alt_unbiased->index);
+                  }
                }
 
                assert(desc[0].sw.clamp_0_sampler_index_or_negative >= 0 &&
@@ -3814,6 +3822,8 @@ hk_get_sampled_descriptor_fallback(struct hk_device *dev,
       .native_sampler_indices = agx_chip_agx3_path(dev->dev.chip),
       .border_swizzle_from_image =
          agx_chip_has_border_color_swizzle_from_image(dev->dev.chip),
+      .sampler_lod_bias_in_desc =
+         !agx_chip_sampler_has_lod_bias(dev->dev.chip),
    };
    struct hk_descriptor_set_binding_layout binding = {
       .type = type,

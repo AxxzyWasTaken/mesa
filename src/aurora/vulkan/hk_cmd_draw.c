@@ -5559,7 +5559,8 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
          hk_physical_device_instance(hk_device_physical(dev))
             ->drirc.misc.d3d_nearest_mip;
       const bool bias_fp16_ok =
-         standalone_deferred ||
+         (standalone_deferred &&
+          agx_chip_sampler_has_lod_bias(dev->dev.chip)) ||
          samp_desc.sw.lod_bias_fp16 == 0 ||
          (d3d_nearest_mip &&
           samp_desc.sw.lod_bias_fp16 ==

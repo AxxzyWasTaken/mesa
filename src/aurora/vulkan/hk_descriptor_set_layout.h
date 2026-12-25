@@ -62,6 +62,9 @@ struct hk_descriptor_set_layout {
     * this ABI because Gen9 covers several distinct chips. */
    bool native_sampler_indices;
    bool border_swizzle_from_image;
+   /* True on chips whose sampler word has no hardware LOD-bias field (Gen4),
+    * so standalone sampler descriptors keep software bias in lod_bias_fp16. */
+   bool sampler_lod_bias_in_desc;
 
    /* Precomputed at layout creation: true if the layout or any binding permits
     * UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */

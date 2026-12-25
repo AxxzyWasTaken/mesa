@@ -2473,7 +2473,7 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
       if (clamp_to_0) {
          offs = native.clamp_0_sampler_index;
       } else if (clamp_to_1_alt) {
-         offs = native.lod_bias;
+         offs = ctx->sampler_has_lod_bias ? native.lod_bias : native.min_lod;
       }
 
       if ((ctx->descriptor_generation == 9 ||

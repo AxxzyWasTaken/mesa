@@ -61,6 +61,7 @@
 #include "aurora/vulkan/hk_instance.h"
 #include "aurora/vulkan/hk_nir_lower_image_view_min_lod.h"
 #include "aurora/vulkan/hk_nir_lower_sampler_minmax.h"
+#include "aurora/vulkan/hk_nir_sampler_bias.h"
 #include "aurora/vulkan/hk_physical_device.h"
 #include "aurora/vulkan/hk_queue.h"
 #include "aurora/vulkan/hk_sampler.h"
@@ -69,6 +70,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/blob.h"
+#include "util/half_float.h"
 #include "vk_common_entrypoints.h"
 #include "vk_pipeline_layout.h"
 
@@ -645,6 +647,37 @@ create_border_sampler(struct hk_device *dev, VkBorderColor border_color,
    return samp;
 }
 
+static VkSampler
+create_compare_border_sampler(struct hk_device *dev, VkBorderColor border_color,
+                              const VkClearColorValue *custom_color,
+                              VkFormat format)
+{
+   VkSamplerCustomBorderColorCreateInfoEXT cbc;
+   memset(&cbc, 0, sizeof(cbc));
+   cbc.sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT;
+   if (custom_color)
+      cbc.customBorderColor = *custom_color;
+   cbc.format = format;
+   const VkSamplerCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .pNext = custom_color ? &cbc : NULL,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_LINEAR,
+      .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .maxAnisotropy = 1.0f,
+      .compareEnable = VK_TRUE,
+      .compareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
+      .borderColor = border_color,
+   };
+   VkSampler samp = VK_NULL_HANDLE;
+   CHECK(hk_CreateSampler(hk_device_to_handle(dev), &info, NULL, &samp) ==
+         VK_SUCCESS);
+   return samp;
+}
+
 static VkDescriptorSetLayout
 create_set_layout(struct hk_device *dev, VkDescriptorType type,
                   VkDescriptorSetLayoutCreateFlags flags,
@@ -780,6 +813,41 @@ fold_helper(enum agx_chip chip, bool scaled_sampling, VkBorderColor color,
       .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
       .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
       .borderColor = color,
+   };
+   return hk_fold_custom_border_color(chip, scaled_sampling, &ci);
+}
+
+static VkBorderColor
+fold_compare_helper(enum agx_chip chip, bool scaled_sampling,
+                    const uint32_t words[4], VkFormat format,
+                    bool with_swizzle_mapping, VkComponentSwizzle swiz_r)
+{
+   const VkSamplerBorderColorComponentMappingCreateInfoEXT map = {
+      .sType =
+         VK_STRUCTURE_TYPE_SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT,
+      .components =
+         {
+            .r = swiz_r,
+            .g = VK_COMPONENT_SWIZZLE_G,
+            .b = VK_COMPONENT_SWIZZLE_B,
+            .a = VK_COMPONENT_SWIZZLE_A,
+         },
+   };
+   const VkSamplerCustomBorderColorCreateInfoEXT cbc = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT,
+      .pNext = with_swizzle_mapping ? &map : NULL,
+      .customBorderColor = {.uint32 = {words[0], words[1], words[2], words[3]}},
+      .format = format,
+   };
+   const VkSamplerCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .pNext = &cbc,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .compareEnable = VK_TRUE,
+      .compareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
+      .borderColor = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
    };
    return hk_fold_custom_border_color(chip, scaled_sampling, &ci);
 }
@@ -937,8 +1005,144 @@ test_fold_custom_border_color_and_sampler_creation(void)
             VK_BORDER_COLOR_INT_OPAQUE_BLACK);
    }
 
-   /* hk_CreateSampler() integration on Gen9 (G17P) and Gen10 (G17S). */
-   const enum agx_chip deferred_chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17S};
+   /* Depth comparison single-channel custom border folding: Dref compares only
+    * against border channel 0 (R), so {1,0,0,0}, {1,1,1,0}, and {-0.0,1,1,1}
+    * fold when compareEnable is true and R is unswizzled, while non-compare,
+    * non-0/1 values, swizzled R, pure-integer formats, and G15P with mapping
+    * fail closed. */
+   const uint32_t f_shadow_one_zero[4] = {0x3f800000u, 0x00000000u,
+                                          0x00000000u, 0x00000000u};
+   const uint32_t f_shadow_one_rgb[4] = {0x3f800000u, 0x3f800000u,
+                                         0x3f800000u, 0x00000000u};
+   const uint32_t f_shadow_neg0[4] = {0x80000000u, 0x3f800000u, 0x3f800000u,
+                                      0x3f800000u};
+   const uint32_t f_shadow_pos0[4] = {0x00000000u, 0x3f800000u, 0x00000000u,
+                                      0x00000000u};
+   CHECK(fold_helper(AGX_CHIP_G17S, false, VK_BORDER_COLOR_FLOAT_CUSTOM_EXT,
+                     f_shadow_one_zero, VK_FORMAT_UNDEFINED, false) ==
+         VK_BORDER_COLOR_FLOAT_CUSTOM_EXT);
+   CHECK(fold_compare_helper(AGX_CHIP_G17S, false, f_shadow_one_zero,
+                             VK_FORMAT_UNDEFINED, false,
+                             VK_COMPONENT_SWIZZLE_IDENTITY) ==
+         VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE);
+   CHECK(fold_compare_helper(AGX_CHIP_G17S, false, f_shadow_one_rgb,
+                             VK_FORMAT_D32_SFLOAT, false,
+                             VK_COMPONENT_SWIZZLE_IDENTITY) ==
+         VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE);
+   CHECK(fold_compare_helper(AGX_CHIP_G17S, false, f_shadow_neg0,
+                             VK_FORMAT_D16_UNORM, false,
+                             VK_COMPONENT_SWIZZLE_IDENTITY) ==
+         VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+   CHECK(fold_compare_helper(AGX_CHIP_G17S, false, f_shadow_pos0,
+                             VK_FORMAT_UNDEFINED, false,
+                             VK_COMPONENT_SWIZZLE_IDENTITY) ==
+         VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+   CHECK(fold_compare_helper(AGX_CHIP_G17S, false, f_opaque_black,
+                             VK_FORMAT_UNDEFINED, false,
+                             VK_COMPONENT_SWIZZLE_IDENTITY) ==
+         VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK);
+   CHECK(fold_compare_helper(AGX_CHIP_G17S, false, f_shadow_one_zero,
+                             VK_FORMAT_UNDEFINED, true,
+                             VK_COMPONENT_SWIZZLE_IDENTITY) ==
+         VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE);
+   CHECK(fold_compare_helper(AGX_CHIP_G17S, false, f_shadow_one_zero,
+                             VK_FORMAT_UNDEFINED, true,
+                             VK_COMPONENT_SWIZZLE_R) ==
+         VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE);
+   /* Negative controls for comparison border folding. */
+   CHECK(fold_compare_helper(AGX_CHIP_G17S, false, f_half, VK_FORMAT_UNDEFINED,
+                             false, VK_COMPONENT_SWIZZLE_IDENTITY) ==
+         VK_BORDER_COLOR_FLOAT_CUSTOM_EXT);
+   CHECK(fold_compare_helper(AGX_CHIP_G17S, false, f_nan, VK_FORMAT_UNDEFINED,
+                             false, VK_COMPONENT_SWIZZLE_IDENTITY) ==
+         VK_BORDER_COLOR_FLOAT_CUSTOM_EXT);
+   CHECK(fold_compare_helper(AGX_CHIP_G17S, false, f_subnormal,
+                             VK_FORMAT_UNDEFINED, false,
+                             VK_COMPONENT_SWIZZLE_IDENTITY) ==
+         VK_BORDER_COLOR_FLOAT_CUSTOM_EXT);
+   CHECK(fold_compare_helper(AGX_CHIP_G17S, false, f_shadow_one_zero,
+                             VK_FORMAT_UNDEFINED, true,
+                             VK_COMPONENT_SWIZZLE_B) ==
+         VK_BORDER_COLOR_FLOAT_CUSTOM_EXT);
+   CHECK(fold_compare_helper(AGX_CHIP_G15P, false, f_shadow_one_zero,
+                             VK_FORMAT_UNDEFINED, true,
+                             VK_COMPONENT_SWIZZLE_R) ==
+         VK_BORDER_COLOR_FLOAT_CUSTOM_EXT);
+   CHECK(fold_compare_helper(AGX_CHIP_G17P, true, f_shadow_one_zero,
+                             VK_FORMAT_UNDEFINED, false,
+                             VK_COMPONENT_SWIZZLE_IDENTITY) ==
+         VK_BORDER_COLOR_FLOAT_CUSTOM_EXT);
+   CHECK(fold_compare_helper(AGX_CHIP_G17P, true, f_shadow_neg0,
+                             VK_FORMAT_UNDEFINED, false,
+                             VK_COMPONENT_SWIZZLE_IDENTITY) ==
+         VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+   CHECK(fold_compare_helper(AGX_CHIP_G17S, false, f_shadow_one_zero,
+                             VK_FORMAT_S8_UINT, false,
+                             VK_COMPONENT_SWIZZLE_IDENTITY) ==
+         VK_BORDER_COLOR_FLOAT_CUSTOM_EXT);
+
+   /* Comparison samplers never sample RGBA4 and fold single-channel 0/1 shadow
+    * borders across AGX2, Gen9 Gen4 (M3), Gen9 HAL200 (M4/A18 Pro), and Gen10
+    * (M5/M6), keeping border_emulation == 0 until a genuine custom border is
+    * created. */
+   const enum agx_chip compare_chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G15G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(compare_chips); ++c) {
+      struct scoped_fixture *f = calloc(1, sizeof(*f));
+      CHECK(f);
+      fixture_init(f, compare_chips[c]);
+      VkDevice vk_dev = hk_device_to_handle(&f->dev);
+
+      const VkClearColorValue c_one = {.float32 = {1.0f, 0.0f, 0.0f, 0.0f}};
+      const VkClearColorValue c_opblk = {.float32 = {0.0f, 0.0f, 0.0f, 1.0f}};
+      const VkClearColorValue c_half = {.float32 = {0.5f, 0.0f, 0.0f, 0.0f}};
+
+      VkSampler s_cmp_opblk = create_compare_border_sampler(
+         &f->dev, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, NULL,
+         VK_FORMAT_UNDEFINED);
+      VkSampler s_cmp_custom_opblk = create_compare_border_sampler(
+         &f->dev, VK_BORDER_COLOR_FLOAT_CUSTOM_EXT, &c_opblk,
+         VK_FORMAT_UNDEFINED);
+      VkSampler s_cmp_one = create_compare_border_sampler(
+         &f->dev, VK_BORDER_COLOR_FLOAT_CUSTOM_EXT, &c_one,
+         VK_FORMAT_UNDEFINED);
+      CHECK(!hk_sampler_from_handle(s_cmp_opblk)->has_border &&
+            !hk_sampler_from_handle(s_cmp_opblk)->deferred_rgba4_border);
+      CHECK(!hk_sampler_from_handle(s_cmp_custom_opblk)->has_border &&
+            !hk_sampler_from_handle(s_cmp_custom_opblk)->deferred_rgba4_border);
+      CHECK(!hk_sampler_from_handle(s_cmp_one)->has_border &&
+            !hk_sampler_from_handle(s_cmp_one)->deferred_rgba4_border);
+      CHECK(p_atomic_read(&f->pdev.border_emulation) == 0);
+      CHECK(p_atomic_read(&f->pdev.has_rgba4_border_sampler) == 0);
+
+      /* Genuine non-0/1 comparison custom border still enables emulation. */
+      VkSampler s_cmp_half = create_compare_border_sampler(
+         &f->dev, VK_BORDER_COLOR_FLOAT_CUSTOM_EXT, &c_half,
+         VK_FORMAT_UNDEFINED);
+      CHECK(hk_sampler_from_handle(s_cmp_half)->has_border &&
+            !hk_sampler_from_handle(s_cmp_half)->deferred_rgba4_border);
+      CHECK(p_atomic_read(&f->pdev.border_emulation) == 1);
+
+      hk_DestroySampler(vk_dev, s_cmp_opblk, NULL);
+      hk_DestroySampler(vk_dev, s_cmp_custom_opblk, NULL);
+      hk_DestroySampler(vk_dev, s_cmp_one, NULL);
+      hk_DestroySampler(vk_dev, s_cmp_half, NULL);
+      fixture_finish(f);
+      free(f);
+   }
+
+   /* hk_CreateSampler() integration on Gen9 Gen4 (G15G), Gen9 HAL200 (G17P),
+    * and Gen10 (G17S). */
+   const enum agx_chip deferred_chips[] = {
+      AGX_CHIP_G15G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+   };
    for (unsigned c = 0; c < ARRAY_SIZE(deferred_chips); ++c) {
       struct scoped_fixture *f = calloc(1, sizeof(*f));
       CHECK(f);
@@ -2041,13 +2245,178 @@ test_deferred_rgba4_alt_elision(enum agx_chip chip)
    free(f);
 }
 
+static void
+test_gen4_m3_deferred_rgba4_lod_bias_layout(void)
+{
+   struct scoped_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G15G);
+   VkDevice vk_dev = hk_device_to_handle(&f->dev);
+
+   CHECK(agx_chip_native_agx3(AGX_CHIP_G15G));
+   CHECK(!agx_chip_sampler_has_lod_bias(AGX_CHIP_G15G));
+
+   /* Standalone deferred FLOAT_OPAQUE_BLACK sampler with non-zero mipLodBias
+    * on Gen4 native AGX3 (M3) must preserve software lod_bias_fp16 while
+    * carrying the alternate OPAQUE_WHITE clamp-to-1 heap index in min_lod_fp16. */
+   const VkSamplerCreateInfo ci = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_LINEAR,
+      .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+      .mipLodBias = -1.5f,
+      .maxAnisotropy = 1.0f,
+      .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK,
+   };
+   VkSampler samp = VK_NULL_HANDLE;
+   CHECK(hk_CreateSampler(vk_dev, &ci, NULL, &samp) == VK_SUCCESS);
+   struct hk_sampler *hs = hk_sampler_from_handle(samp);
+   CHECK(hs->has_border && hs->deferred_rgba4_border);
+   CHECK(hs->rgba4_clamp_1_hw != NULL && hs->rgba4_clamp_1_unbiased == NULL);
+   CHECK(p_atomic_read(&f->pdev.has_rgba4_border_sampler) == 1);
+   CHECK(p_atomic_read(&f->pdev.border_emulation) == 0);
+
+   const uint16_t expected_bias = _mesa_float_to_half(-1.5f);
+   CHECK(hs->lod_bias_fp16 == expected_bias);
+
+   /* Verify descriptor bytes via hk_GetDescriptorEXT. */
+   struct hk_sampled_image_descriptor raw = {0};
+   const VkDescriptorGetInfoEXT get_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+      .type = VK_DESCRIPTOR_TYPE_SAMPLER,
+      .data.pSampler = &samp,
+   };
+   hk_GetDescriptorEXT(vk_dev, &get_info, sizeof(raw), &raw);
+   CHECK(raw.sw.sampler_index == hs->planes[0].hw->index);
+   CHECK(raw.sw.clamp_0_sampler_index_or_negative ==
+         (int16_t)(hs->planes[1].hw->index | HK_BORDER_CLAMP_1_ALT_BIT));
+   CHECK(raw.sw.lod_bias_fp16 == expected_bias);
+   CHECK(raw.sw.min_lod_fp16 == hs->rgba4_clamp_1_hw->index);
+
+   /* Verify descriptor bytes via hk_UpdateDescriptorSets into a real set. */
+   VkDescriptorSetLayout sep_layout =
+      create_separate_set_layout(&f->dev, 0, 0, NULL);
+   const VkDescriptorPoolSize pool_sizes[2] = {
+      {.type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, .descriptorCount = 2},
+      {.type = VK_DESCRIPTOR_TYPE_SAMPLER, .descriptorCount = 2},
+   };
+   const VkDescriptorPoolCreateInfo pool_ci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 2,
+      .poolSizeCount = 2,
+      .pPoolSizes = pool_sizes,
+   };
+   VkDescriptorPool pool = VK_NULL_HANDLE;
+   CHECK(hk_CreateDescriptorPool(vk_dev, &pool_ci, NULL, &pool) == VK_SUCCESS);
+   VkDescriptorSet set = VK_NULL_HANDLE;
+   const VkDescriptorSetAllocateInfo set_ai = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = pool,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &sep_layout,
+   };
+   CHECK(hk_AllocateDescriptorSets(vk_dev, &set_ai, &set) == VK_SUCCESS);
+   write_sampler_to_binding(&f->dev, set, 1, VK_DESCRIPTOR_TYPE_SAMPLER, samp);
+   struct hk_descriptor_set *hset = hk_descriptor_set_from_handle(set);
+   const struct hk_descriptor_set_layout *hlayout = hset->layout;
+   CHECK(hlayout->sampler_lod_bias_in_desc);
+   struct hk_sampled_image_descriptor set_desc = {0};
+   memcpy(&set_desc, (const uint8_t *)hset->mapped_ptr + hlayout->binding[1].offset,
+          sizeof(set_desc));
+   CHECK(set_desc.sw.sampler_index == hs->planes[0].hw->index);
+   CHECK(set_desc.sw.clamp_0_sampler_index_or_negative ==
+         (int16_t)(hs->planes[1].hw->index | HK_BORDER_CLAMP_1_ALT_BIT));
+   CHECK(set_desc.sw.lod_bias_fp16 == expected_bias);
+   CHECK(set_desc.sw.min_lod_fp16 == hs->rgba4_clamp_1_hw->index);
+
+   /* Verify border+lod-bias twin lowering on M3 reads native.min_lod for the
+    * deferred alt sampler while preserving native.lod_bias loads for Gen4 bias. */
+   p_atomic_set(&f->pdev.has_rgba4_image, 1);
+   p_atomic_set(&f->pdev.border_emulation, 1);
+   struct vk_descriptor_set_layout *vk_layouts[1] = {
+      vk_descriptor_set_layout_from_handle(sep_layout),
+   };
+   struct hk_api_shader *fs = compile_stage(
+      &f->dev, MESA_SHADER_FRAGMENT, build_separate_2d_fs(0), 1, vk_layouts);
+   CHECK(fs->border_source != NULL && fs->lod_bias_emulating);
+   struct hk_api_shader *fs_twin = hk_border_twin(&f->dev, fs);
+   CHECK(fs_twin && fs_twin != fs && fs_twin->border_emulating);
+   unsigned txl = 0, alt_iand = 0;
+   count_fs_nir_border_ops(fs_twin, HK_BORDER_CLAMP_1_ALT_BIT, &txl, &alt_iand);
+   CHECK(txl == 3 && alt_iand == 1);
+
+   /* Verify hk_nir_lower_descriptors() reads native.min_lod for
+    * HK_TEXTURE_FLAG_CLAMP_TO_1_ALT when sampler_has_lod_bias == false (M3),
+    * versus native.lod_bias when sampler_has_lod_bias == true (M4/A18 Pro). */
+   const struct hk_sampled_image_descriptor_layout native9 =
+      hk_sampled_image_descriptor_layout(9);
+   for (unsigned has_hw_bias = 0; has_hw_bias < 2; ++has_hw_bias) {
+      nir_shader *s = build_separate_2d_fs(0);
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_tex) {
+                  nir_instr_as_tex(instr)->backend_flags |=
+                     HK_TEXTURE_FLAG_CLAMP_TO_1_ALT;
+               }
+            }
+         }
+      }
+      CHECK(hk_nir_lower_descriptors(s, &f->dev.vk.robustness_state, 1,
+                                     vk_layouts, false, false, 0, false,
+                                     has_hw_bias != 0, false, false, false,
+                                     false, false));
+      nir_opt_constant_folding(s);
+      const uint64_t want_off =
+         hlayout->binding[1].offset +
+         (has_hw_bias ? native9.lod_bias : native9.min_lod);
+      const uint64_t other_off =
+         hlayout->binding[1].offset +
+         (has_hw_bias ? native9.min_lod : native9.lod_bias);
+      bool saw_want = false, saw_other = false;
+      nir_foreach_function_impl(impl, s) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_global_constant_offset ||
+                   intr->def.bit_size != 16 ||
+                   !nir_src_is_const(intr->src[1]))
+                  continue;
+               const uint64_t off = nir_src_as_uint(intr->src[1]);
+               if (off == want_off)
+                  saw_want = true;
+               if (off == other_off)
+                  saw_other = true;
+            }
+         }
+      }
+      CHECK(saw_want && !saw_other);
+      ralloc_free(s);
+   }
+
+   hk_api_shader_destroy(&f->dev.vk, &fs->vk, &f->dev.vk.alloc);
+   hk_DestroyDescriptorPool(vk_dev, pool, NULL);
+   vk_common_DestroyDescriptorSetLayout(vk_dev, sep_layout, NULL);
+   hk_DestroySampler(vk_dev, samp, NULL);
+   fixture_finish(f);
+   free(f);
+}
+
 int
 main(void)
 {
    test_fold_custom_border_color_and_sampler_creation();
+   test_gen4_m3_deferred_rgba4_lod_bias_layout();
    test_chip_scoped_custom_border(AGX_CHIP_G13G);
+   test_chip_scoped_custom_border(AGX_CHIP_G15G);
    test_chip_scoped_custom_border(AGX_CHIP_G17P);
    test_chip_scoped_custom_border(AGX_CHIP_G17S);
+   test_deferred_rgba4_alt_elision(AGX_CHIP_G15G);
    test_deferred_rgba4_alt_elision(AGX_CHIP_G17P);
    test_deferred_rgba4_alt_elision(AGX_CHIP_G17S);
    return 0;

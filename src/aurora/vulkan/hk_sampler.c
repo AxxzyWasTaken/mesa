@@ -109,13 +109,15 @@ hk_fold_custom_border_color(enum agx_chip chip, bool scaled_sampling,
    if (!cbc_info)
       return info->borderColor;
 
+   const VkSamplerBorderColorComponentMappingCreateInfoEXT *swiz_info =
+      vk_find_struct_const(
+         info->pNext,
+         SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT);
    /* On chips without borderColorSwizzleFromImage, built-in hardware border
     * colors cannot apply VkSamplerBorderColorComponentMappingCreateInfoEXT.
     * Fail closed so custom-border software swizzling stays active. */
    if (!agx_chip_has_border_color_swizzle_from_image(chip) &&
-       vk_find_struct_const(
-          info->pNext,
-          SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT) != NULL)
+       swiz_info != NULL)
       return info->borderColor;
 
    const uint32_t *u = cbc_info->customBorderColor.uint32;
@@ -135,14 +137,27 @@ hk_fold_custom_border_color(enum agx_chip chip, bool scaled_sampling,
       const uint32_t f1 = 0x3f800000u;
       if (u[0] == f0 && u[1] == f0 && u[2] == f0 && u[3] == f0)
          return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-      /* Native hardware opaque black/white would be rescaled by (2^N - 1) on
-       * scaled views, whereas custom borders pre-divide the coefficient. */
-      if (may_be_scaled)
-         return info->borderColor;
-      if (u[0] == f0 && u[1] == f0 && u[2] == f0 && u[3] == f1)
-         return VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
-      if (u[0] == f1 && u[1] == f1 && u[2] == f1 && u[3] == f1)
-         return VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+      if (!may_be_scaled) {
+         if (u[0] == f0 && u[1] == f0 && u[2] == f0 && u[3] == f1)
+            return VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+         if (u[0] == f1 && u[1] == f1 && u[2] == f1 && u[3] == f1)
+            return VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+      }
+
+      /* Depth comparison compares Dref only against depth channel 0 (border R)
+       * before component swizzle (Vulkan 16.3.6), and +0.0f / -0.0f compare
+       * identically under every IEEE-754 comparison op. Fold single-channel
+       * 0.0 / 1.0 shadow borders (e.g. D3D12 {1,0,0,0}) to built-in hardware
+       * borders when border R is unswizzled. */
+      if (info->compareEnable &&
+          (swiz_info == NULL ||
+           swiz_info->components.r == VK_COMPONENT_SWIZZLE_IDENTITY ||
+           swiz_info->components.r == VK_COMPONENT_SWIZZLE_R)) {
+         if (u[0] == f0 || u[0] == 0x80000000u)
+            return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+         if (!may_be_scaled && u[0] == f1)
+            return VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+      }
    } else {
       if (cbc_info->format != VK_FORMAT_UNDEFINED) {
          const enum pipe_format pf = hk_format_to_pipe_format(cbc_info->format);
@@ -502,6 +517,11 @@ hk_CreateSampler(VkDevice device,
    bool workaround_rgba4 = dev->vk.enabled_features.customBorderColors ||
                            is_native_agx3;
    bool int_border_custom = pdev->scaled_sampling;
+   /* Depth comparison is advertised only on depth formats (hk_image.c), never
+    * on R4G4B4A4/B4G4R4A4, so comparison samplers can use native hardware
+    * OPAQUE_BLACK directly without RGBA4 border emulation. */
+   if (info->compareEnable)
+      workaround_rgba4 = false;
    if (cbc_format != VK_FORMAT_UNDEFINED) {
       const enum pipe_format cbc_pf = hk_format_to_pipe_format(cbc_format);
       if (cbc_pf != PIPE_FORMAT_A4B4G4R4_UNORM &&
@@ -532,12 +552,12 @@ hk_CreateSampler(VkDevice device,
 
    bool deferred_rgba4_border = false;
    /* Gen10 descriptors use the same alternate heap slots for deferred RGBA4
-    * border emulation. Keep comparison samplers on the depth-gather path. */
+    * border emulation; Gen4 native AGX3 (G15) carries the alternate clamp-to-1
+    * index in min_lod_fp16 so software lod_bias_fp16 stays intact. */
    const bool defer_gen10 =
       agx_chip_gen10_deferred_border_sampler(dev->dev.chip) &&
       workaround_rgba4 && !info->compareEnable && !HK_PERF(dev, NOBORDER);
    if ((is_native_agx3 || defer_gen10) && workaround_rgba4 &&
-       agx_chip_sampler_has_lod_bias(dev->dev.chip) &&
        uses_border(info) &&
        info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK &&
        !capture && !replay && !sampler->vk.ycbcr_conversion &&
