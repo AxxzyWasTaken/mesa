@@ -122,7 +122,8 @@ agx_g17p_upload_bg_eot(struct agx_bg_eot_cache *cache,
    }
 
    const size_t size = lead_size + block_size;
-   uint8_t *image = malloc(size);
+   uint8_t stack_buf[4096];
+   uint8_t *image = size <= sizeof(stack_buf) ? stack_buf : malloc(size);
    if (!image) {
       *error = AGX_BG_EOT_HOST_OOM;
       return false;
@@ -130,13 +131,15 @@ agx_g17p_upload_bg_eot(struct agx_bg_eot_cache *cache,
 
    if (agx_chip_is_agx3d(cache->dev->chip)) {
       if (!agx3_build_g18g_container_lead(image, lead_size)) {
-         free(image);
+         if (image != stack_buf)
+            free(image);
          return false;
       }
    } else if (m5) {
       if (!agx3_build_m5_container_lead(image, lead_size,
                                        cache->dev->params.num_clusters_total)) {
-         free(image);
+         if (image != stack_buf)
+            free(image);
          return false;
       }
    } else {
@@ -158,7 +161,8 @@ agx_g17p_upload_bg_eot(struct agx_bg_eot_cache *cache,
    if (!allocation) {
       if (built)
          *error = AGX_BG_EOT_DEVICE_OOM;
-      free(image);
+      if (image != stack_buf)
+         free(image);
       return false;
    }
 
@@ -173,7 +177,8 @@ agx_g17p_upload_bg_eot(struct agx_bg_eot_cache *cache,
     * it is not an assertion of byte parity with that uncaptured EOT block.
     */
    res->ptr = allocation + lead_size + AGX3_CODE_BLOCK_ENTRY_OFFSET - main_offset;
-   free(image);
+   if (image != stack_buf)
+      free(image);
    return true;
 }
 
