@@ -2533,9 +2533,18 @@ check_agx3b_block_store_and_chip_support(void)
          HK_FS2CS_BLOCK_I32_2);
    CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R32G32B32A32_FLOAT) ==
          HK_FS2CS_BLOCK_I32_4);
-   /* Unsupported 2-channel 8-bit and 16-bit norm formats stay closed. */
+   /* 2-channel 8-bit formats map to W8 padded 4-byte slots; 16-bit norm
+    * formats stay closed. */
    CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8G8_UNORM) ==
-         HK_FS2CS_BLOCK_NONE);
+         HK_FS2CS_BLOCK_U8NORM_2);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8G8_SNORM) ==
+         HK_FS2CS_BLOCK_S8NORM_2);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8G8_SRGB) ==
+         HK_FS2CS_BLOCK_SRGBA8_2);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8G8_UINT) ==
+         HK_FS2CS_BLOCK_I8_2);
+   CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8G8_SINT) ==
+         HK_FS2CS_BLOCK_I8_2);
    CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R16G16B16A16_UNORM) ==
          HK_FS2CS_BLOCK_NONE);
    CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R16G16B16A16_SNORM) ==
@@ -2555,8 +2564,12 @@ check_agx3b_block_store_and_chip_support(void)
       {HK_FS2CS_BLOCK_U8NORM_4, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_U8NORM, 4, 4},
       {HK_FS2CS_BLOCK_S8NORM_4, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_U8NORM, 4, 4},
       {HK_FS2CS_BLOCK_SRGBA8_4, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_U8NORM, 4, 4},
+      {HK_FS2CS_BLOCK_U8NORM_2, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_U8NORM, 4, 4},
+      {HK_FS2CS_BLOCK_S8NORM_2, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_U8NORM, 4, 4},
+      {HK_FS2CS_BLOCK_SRGBA8_2, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_U8NORM, 4, 4},
       {HK_FS2CS_BLOCK_U8NORM_1, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_U8NORM, 4, 4},
       {HK_FS2CS_BLOCK_I8_4, HK_FS2CS_RT_UINT, (enum pipe_format)AIL_ISA_FORMAT_I8, 4, 4},
+      {HK_FS2CS_BLOCK_I8_2, HK_FS2CS_RT_UINT, (enum pipe_format)AIL_ISA_FORMAT_I8, 4, 4},
       {HK_FS2CS_BLOCK_I8_1, HK_FS2CS_RT_UINT, (enum pipe_format)AIL_ISA_FORMAT_I8, 4, 4},
       {HK_FS2CS_BLOCK_RGB10A2, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_U8NORM, 4, 4},
       {HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_RT_FLOAT, (enum pipe_format)AIL_ISA_FORMAT_U8NORM, 4, 4},
@@ -5043,6 +5056,720 @@ check_ds_footprint_pruning_and_reuse(void)
    free(dev);
 }
 
+static bool
+ssa_addr_const_offset(nir_def *addr, uint64_t *off_out, unsigned depth)
+{
+   if (!addr || depth == 0)
+      return false;
+   nir_instr *instr = nir_def_instr(addr);
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op == nir_op_mov)
+      return ssa_addr_const_offset(alu->src[0].src.ssa, off_out, depth - 1);
+   if (alu->op == nir_op_iadd) {
+      for (unsigned s = 0; s < 2; ++s) {
+         if (nir_src_is_const(alu->src[s].src)) {
+            *off_out = nir_src_as_uint(alu->src[s].src);
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+ssa_depends_on_fs2cs_param(nir_def *def, uint64_t param_off, unsigned depth)
+{
+   if (!def || depth == 0)
+      return false;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_load_global_constant ||
+          intr->intrinsic == nir_intrinsic_load_global) {
+         uint64_t base_off = 0;
+         if (ssa_addr_const_offset(intr->src[0].ssa, &base_off, 4)) {
+            const uint64_t bytes =
+               ((uint64_t)intr->def.num_components * intr->def.bit_size) / 8u;
+            if (param_off >= base_off && param_off < base_off + bytes)
+               return true;
+         }
+      }
+      return false;
+   }
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+      for (unsigned s = 0; s < nsrc; ++s) {
+         if (ssa_depends_on_fs2cs_param(alu->src[s].src.ssa, param_off,
+                                        depth - 1))
+            return true;
+      }
+      return false;
+   }
+   if (instr->type == nir_instr_type_phi) {
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      nir_foreach_phi_src(psrc, phi) {
+         if (ssa_depends_on_fs2cs_param(psrc->src.ssa, param_off, depth - 1))
+            return true;
+      }
+      return false;
+   }
+   return false;
+}
+
+static bool
+ssa_is_bcsel_selecting_param(nir_def *def, uint64_t param_off, unsigned depth)
+{
+   if (!def || depth == 0)
+      return false;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op == nir_op_bcsel) {
+      return ssa_depends_on_fs2cs_param(alu->src[1].src.ssa, param_off, 16) ||
+             ssa_depends_on_fs2cs_param(alu->src[2].src.ssa, param_off, 16);
+   }
+   if (alu->op == nir_op_mov || alu->op == nir_op_vec2 ||
+       alu->op == nir_op_vec3 || alu->op == nir_op_vec4) {
+      const unsigned nsrc = nir_op_infos[alu->op].num_inputs;
+      for (unsigned s = 0; s < nsrc; ++s) {
+         if (ssa_is_bcsel_selecting_param(alu->src[s].src.ssa, param_off,
+                                          depth - 1))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+fast_branch_scalar_store_preserves_fail_pixels(nir_function_impl *impl)
+{
+   const uint64_t clear_col_off = offsetof(struct hk_fs2cs_params, clear_color);
+   const uint64_t clear_mask_off =
+      offsetof(struct hk_fs2cs_params, load_clear_mask);
+
+   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *top_if = nir_cf_node_as_if(node);
+      unsigned checked_stores = 0;
+      foreach_list_typed(nir_cf_node, tnode, node, &top_if->then_list) {
+         nir_foreach_block_in_cf_node(blk, tnode) {
+            nir_foreach_instr(instr, blk) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_bindless_image_store)
+                  continue;
+               /* Store value must come from a bcsel selecting clear_color. */
+               if (!ssa_is_bcsel_selecting_param(intr->src[3].ssa,
+                                                 clear_col_off, 8))
+                  return false;
+               /* An enclosing if inside the fast branch must guard the store
+                * with load_clear_mask (so LOAD_OP_LOAD skips failing pixels
+                * while LOAD_OP_CLEAR writes clear_color). */
+               bool guard_uses_clear_mask = false;
+               for (nir_cf_node *p = blk->cf_node.parent;
+                    p && p != &top_if->cf_node; p = p->parent) {
+                  if (p->type == nir_cf_node_if &&
+                      ssa_depends_on_fs2cs_param(
+                         nir_cf_node_as_if(p)->condition.ssa, clear_mask_off,
+                         16)) {
+                     guard_uses_clear_mask = true;
+                     break;
+                  }
+               }
+               if (!guard_uses_clear_mask)
+                  return false;
+               checked_stores++;
+            }
+         }
+      }
+      return checked_stores >= 1;
+   }
+   return false;
+}
+
+static void
+check_ro_stencil_nir_and_r8g8_block_store(void)
+{
+   /* 1. Read-only stencil predicate & dynamic-state packing matrix. */
+   {
+      struct vk_dynamic_graphics_state dyn = {0};
+      bool uses_s = false;
+      dyn.rs.cull_mode = VK_CULL_MODE_NONE;
+      dyn.ds.stencil.test_enable = true;
+      dyn.ds.stencil.front.op.fail = VK_STENCIL_OP_KEEP;
+      dyn.ds.stencil.front.op.pass = VK_STENCIL_OP_KEEP;
+      dyn.ds.stencil.front.op.depth_fail = VK_STENCIL_OP_KEEP;
+      dyn.ds.stencil.front.compare_mask = 0xff;
+      dyn.ds.stencil.front.write_mask = 0xff;
+      dyn.ds.stencil.front.reference = 0x5a;
+      dyn.ds.stencil.back = dyn.ds.stencil.front;
+
+      for (unsigned op = VK_COMPARE_OP_NEVER; op <= VK_COMPARE_OP_ALWAYS; ++op) {
+         dyn.ds.stencil.front.op.compare = (VkCompareOp)op;
+         dyn.ds.stencil.back.op.compare = (VkCompareOp)op;
+         CHECK(hk_fs2cs_ds_state_ok(false, true, &dyn, &uses_s));
+         CHECK(uses_s == (op != VK_COMPARE_OP_ALWAYS));
+         const uint32_t packed =
+            hk_fs2cs_pack_stencil_face(&dyn.ds.stencil.front);
+         CHECK((packed & 0x7u) == op);
+         CHECK(((packed >> 8) & 0xffu) == 0xffu);
+         CHECK(((packed >> 16) & 0xffu) == 0x5au);
+      }
+
+      /* Compare mask masks reference cleanly on CPU packing. */
+      dyn.ds.stencil.front.op.compare = VK_COMPARE_OP_EQUAL;
+      dyn.ds.stencil.front.compare_mask = 0x0fu;
+      dyn.ds.stencil.front.reference = 0x5au;
+      const uint32_t pm = hk_fs2cs_pack_stencil_face(&dyn.ds.stencil.front);
+      CHECK((pm & 0x7u) == VK_COMPARE_OP_EQUAL);
+      CHECK(((pm >> 8) & 0xffu) == 0x0fu);
+      CHECK(((pm >> 16) & 0xffu) == 0x0au);
+
+      /* Non-KEEP ops with write_mask == 0 are strictly read-only. */
+      dyn.ds.stencil.front.op.pass = VK_STENCIL_OP_REPLACE;
+      dyn.ds.stencil.front.op.fail = VK_STENCIL_OP_INVERT;
+      dyn.ds.stencil.front.write_mask = 0u;
+      CHECK(hk_fs2cs_ds_state_ok(false, true, &dyn, &uses_s));
+      CHECK(uses_s);
+
+      /* Non-KEEP with non-zero write_mask refuses unless culled. */
+      dyn.ds.stencil.front.write_mask = 0x01u;
+      CHECK(!hk_fs2cs_ds_state_ok(false, true, &dyn, &uses_s));
+      dyn.rs.cull_mode = VK_CULL_MODE_FRONT_BIT;
+      dyn.ds.stencil.back.op.compare = VK_COMPARE_OP_NOT_EQUAL;
+      dyn.ds.stencil.back.op.pass = VK_STENCIL_OP_KEEP;
+      dyn.ds.stencil.back.op.fail = VK_STENCIL_OP_KEEP;
+      CHECK(hk_fs2cs_ds_state_ok(false, true, &dyn, &uses_s));
+      CHECK(uses_s);
+
+      /* Both faces culled -> untouched (uses_stencil = false). */
+      dyn.rs.cull_mode = VK_CULL_MODE_FRONT_AND_BACK;
+      CHECK(hk_fs2cs_ds_state_ok(false, true, &dyn, &uses_s));
+      CHECK(!uses_s);
+
+      /* Active depth test with read-only stencil must refuse. */
+      dyn.rs.cull_mode = VK_CULL_MODE_NONE;
+      dyn.ds.stencil.front.write_mask = 0;
+      dyn.ds.depth.test_enable = true;
+      dyn.ds.depth.compare_op = VK_COMPARE_OP_LESS;
+      CHECK(!hk_fs2cs_ds_state_ok(true, true, &dyn, &uses_s));
+   }
+
+   /* 2. R8G8_* AGX3B compressed block-store mapping & layout. */
+   {
+      CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8G8_UNORM) ==
+            HK_FS2CS_BLOCK_U8NORM_2);
+      CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8G8_SNORM) ==
+            HK_FS2CS_BLOCK_S8NORM_2);
+      CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8G8_SRGB) ==
+            HK_FS2CS_BLOCK_SRGBA8_2);
+      CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8G8_UINT) ==
+            HK_FS2CS_BLOCK_I8_2);
+      CHECK(hk_fs2cs_block_fmt_for_pipe(PIPE_FORMAT_R8G8_SINT) ==
+            HK_FS2CS_BLOCK_I8_2);
+      CHECK(hk_fs2cs_block_fmt_stride_B(HK_FS2CS_BLOCK_U8NORM_2) == 4);
+      CHECK(hk_fs2cs_block_fmt_stride_B(HK_FS2CS_BLOCK_S8NORM_2) == 4);
+      CHECK(hk_fs2cs_block_fmt_stride_B(HK_FS2CS_BLOCK_SRGBA8_2) == 4);
+      CHECK(hk_fs2cs_block_fmt_stride_B(HK_FS2CS_BLOCK_I8_2) == 4);
+
+      struct hk_fs2cs_key lk = {
+         .rt_count = 2,
+         .block_fmt = HK_FS2CS_BLOCK_U8NORM_2,
+         .block_fmt1 = HK_FS2CS_BLOCK_U8NORM_2,
+      };
+      uint8_t offs[2] = {0};
+      uint8_t stride = 0;
+      CHECK(hk_fs2cs_block_layout(&lk, offs, &stride));
+      CHECK(offs[0] == 0 && offs[1] == 4 && stride == 8);
+   }
+
+   /* 3. NIR generation, indexed-read lowering, canonical key sensitivity, and
+    * full AGX3B compilation (occupancy & zero spills) for R8G8_UNORM +
+    * read-only stencil (Roblox i=5 CLEAR & i=6 LOAD shapes), scalar PBE,
+    * AGX2 raw_tex_desc, 2-tri strip, and multi_tri. */
+   {
+      nir_shader *vs = make_fullscreen_vs();
+      nir_shader *fs = make_test_fs(TEST_FS_AFFINE_TEX);
+      const struct agx_robustness vbo_rs = {0};
+
+      /* Non-stencil vs stencil canonical keys differ cleanly, while non-stencil
+       * keeps exact zero stencil loads. */
+      struct hk_fs2cs_key k_no_s = {
+         .vs_id = 3100,
+         .fs_id = 3200,
+         .num_verts = 3,
+         .topology = HK_FS2CS_TOPO_TRI_LIST,
+         .rt_count = 1,
+         .pbe_set = 4,
+         .block_fmt = HK_FS2CS_BLOCK_U8NORM_2,
+         .rts = {make_rt_key(HK_FS2CS_RT_FLOAT, 0)},
+      };
+      struct hk_fs2cs_key k_s = k_no_s;
+      k_s.stencil_test = 1;
+      uint8_t cb0[HK_FS2CS_PREFUSION_KEY_MAX_BYTES];
+      uint8_t cb1[HK_FS2CS_PREFUSION_KEY_MAX_BYTES];
+      const size_t n0 = hk_fs2cs_pack_canonical_key(&k_no_s, cb0, sizeof(cb0));
+      const size_t n1 = hk_fs2cs_pack_canonical_key(&k_s, cb1, sizeof(cb1));
+      CHECK(n0 > 0 && n0 == n1 && memcmp(cb0, cb1, n0) != 0);
+
+      const struct {
+         enum hk_fs2cs_block_fmt bfmt;
+         bool needs_dst;
+         bool raw_tex;
+         uint8_t num_verts;
+         uint8_t topo;
+         bool compile_agx3b;
+      } shapes[] = {
+         /* Roblox i=5: compressed R8G8_UNORM LOAD_OP_CLEAR + stencil */
+         {HK_FS2CS_BLOCK_U8NORM_2, false, false, 3, HK_FS2CS_TOPO_TRI_LIST, true},
+         /* Roblox i=6: compressed R8G8_UNORM LOAD_OP_LOAD + stencil */
+         {HK_FS2CS_BLOCK_U8NORM_2, true, false, 3, HK_FS2CS_TOPO_TRI_LIST, true},
+         /* Other R8G8_* formats with stencil */
+         {HK_FS2CS_BLOCK_S8NORM_2, false, false, 3, HK_FS2CS_TOPO_TRI_LIST, true},
+         {HK_FS2CS_BLOCK_SRGBA8_2, false, false, 3, HK_FS2CS_TOPO_TRI_LIST, true},
+         {HK_FS2CS_BLOCK_I8_2, false, false, 3, HK_FS2CS_TOPO_TRI_LIST, true},
+         /* RGBA8 compressed block-store + stencil (LOAD) */
+         {HK_FS2CS_BLOCK_U8NORM_4, true, false, 3, HK_FS2CS_TOPO_TRI_LIST, true},
+         /* Scalar PBE AGX3 (M5/G18G) + stencil (no dst read, and blended) */
+         {HK_FS2CS_BLOCK_NONE, false, false, 3, HK_FS2CS_TOPO_TRI_LIST, false},
+         {HK_FS2CS_BLOCK_NONE, true, false, 3, HK_FS2CS_TOPO_TRI_LIST, false},
+         /* 2-tri strip + stencil (fast & slow paths) */
+         {HK_FS2CS_BLOCK_NONE, false, false, 4, HK_FS2CS_TOPO_TRI_STRIP, false},
+         /* multi_tri + stencil (block-store & scalar) */
+         {HK_FS2CS_BLOCK_U8NORM_2, true, false, HK_FS2CS_NUM_VERTS_MULTI_TRI,
+          HK_FS2CS_TOPO_TRI_LIST, true},
+         {HK_FS2CS_BLOCK_NONE, false, false, HK_FS2CS_NUM_VERTS_MULTI_TRI,
+          HK_FS2CS_TOPO_TRI_LIST, false},
+         /* AGX2 raw_tex_desc + stencil */
+         {HK_FS2CS_BLOCK_NONE, false, true, 3, HK_FS2CS_TOPO_TRI_LIST, false},
+      };
+
+      for (unsigned i = 0; i < ARRAY_SIZE(shapes); ++i) {
+         struct hk_fs2cs_key key = {
+            .vs_id = 3300 + i,
+            .fs_id = 3400 + i,
+            .num_verts = shapes[i].num_verts,
+            .topology = shapes[i].topo,
+            .needs_dst_read = shapes[i].needs_dst ? 1 : 0,
+            .raw_tex_desc = shapes[i].raw_tex ? 1 : 0,
+            .rt_count = 1,
+            .pbe_set = 4,
+            .block_fmt = (uint8_t)shapes[i].bfmt,
+            .stencil_test = 1,
+            .rts = {make_rt_key(shapes[i].bfmt == HK_FS2CS_BLOCK_I8_2
+                                   ? HK_FS2CS_RT_UINT
+                                   : HK_FS2CS_RT_FLOAT,
+                                0)},
+         };
+         bool uses_txd = true;
+         nir_shader *cs = hk_nir_build_fs2cs(vs, fs, &key, vbo_rs, &uses_txd);
+         CHECK(cs != NULL);
+         if (shapes[i].num_verts != HK_FS2CS_NUM_VERTS_MULTI_TRI)
+            CHECK(!uses_txd);
+         CHECK(cs->info.num_textures >= 1);
+
+         /* Verify stencil bindless_image_load targets slot 4 at exact ABI off,
+          * and verify dst-read presence for LOAD vs absence for CLEAR in
+          * compressed 32x32 block-store (fail-pixel preservation). */
+         const unsigned want_s_off =
+            shapes[i].raw_tex
+               ? (unsigned)offsetof(struct hk_fs2cs_desc_table,
+                                    tex[HK_FS2CS_STENCIL_TEX_SLOT])
+               : HK_FS2CS_TEX_DESC_OFF(HK_FS2CS_STENCIL_TEX_SLOT);
+         const unsigned want_dst0_off =
+            shapes[i].raw_tex
+               ? (unsigned)offsetof(struct hk_fs2cs_desc_table, tex[0])
+               : HK_FS2CS_TEX_DESC_OFF(0);
+         unsigned seen_stencil_loads = 0;
+         unsigned seen_dst0_loads = 0;
+         nir_function_impl *impl = nir_shader_get_entrypoint(cs);
+         nir_foreach_block(blk, impl) {
+            nir_foreach_instr(instr, blk) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_bindless_image_load)
+                  continue;
+               nir_intrinsic_instr *h =
+                  nir_instr_as_intrinsic(nir_def_instr(intr->src[0].ssa));
+               CHECK(h->intrinsic == nir_intrinsic_bindless_image_agx);
+               const unsigned off = nir_src_as_uint(h->src[0]);
+               if (off == want_s_off)
+                  seen_stencil_loads++;
+               if (off == want_dst0_off)
+                  seen_dst0_loads++;
+            }
+         }
+         CHECK(seen_stencil_loads >= 1);
+         if (shapes[i].bfmt != HK_FS2CS_BLOCK_NONE) {
+            if (shapes[i].needs_dst)
+               CHECK(seen_dst0_loads >= 1);
+            else
+               CHECK(seen_dst0_loads == 0);
+         }
+
+         /* Verify uncompressed scalar PBE fast branch selects clear_color via
+          * bcsel on the bindless_image_store value AND guards that store with
+          * load_clear_mask when stencil_test=1 (preserving prior pixels on
+          * LOAD_OP_LOAD and writing clear_color on LOAD_OP_CLEAR), and verify
+          * by contrast that the same shader with stencil_test=0 (fast_covered
+          * = true) does NOT match this check. */
+         if (shapes[i].bfmt == HK_FS2CS_BLOCK_NONE &&
+             shapes[i].num_verts == 3 && !shapes[i].needs_dst &&
+             !shapes[i].raw_tex) {
+            CHECK(fast_branch_scalar_store_preserves_fail_pixels(impl));
+
+            struct hk_fs2cs_key k_fast = key;
+            k_fast.stencil_test = 0;
+            bool fast_txd = true;
+            nir_shader *cs_fast =
+               hk_nir_build_fs2cs(vs, fs, &k_fast, vbo_rs, &fast_txd);
+            CHECK(cs_fast != NULL);
+            CHECK(!fast_branch_scalar_store_preserves_fail_pixels(
+               nir_shader_get_entrypoint(cs_fast)));
+            ralloc_free(cs_fast);
+         }
+
+         if (!shapes[i].raw_tex) {
+            nir_shader *clone = nir_shader_clone(NULL, cs);
+            CHECK(agx_nir_lower_g17g_indexed_reads(clone));
+            ralloc_free(clone);
+         }
+
+         /* Compile ALL shapes through the backend:
+          * - G17P (AGX3B) for compressed 32x32 block-store shapes
+          * - G17C (AGX3C / M5) for scalar PBE + 2-tri strip + multi_tri shapes
+          * - G13G (AGX2) for raw_tex_desc shape */
+         {
+            const enum agx_chip chip = shapes[i].compile_agx3b ? AGX_CHIP_G17P
+                                     : shapes[i].raw_tex       ? AGX_CHIP_G13G
+                                                               : AGX_CHIP_G17C;
+            agx_nir_lower_texture(cs);
+            if (chip == AGX_CHIP_G17P) {
+               CHECK(agx_nir_lower_g17p_indexed_samplers(cs, true));
+            } else if (chip == AGX_CHIP_G17C) {
+               CHECK(agx_nir_lower_g17g_indexed_reads(cs));
+            }
+            nir_builder rb = nir_builder_create(impl);
+            nir_foreach_block(blk, impl) {
+               nir_foreach_instr_safe(instr, blk) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic == nir_intrinsic_load_root_agx) {
+                     rb.cursor = nir_before_instr(instr);
+                     nir_def_replace(&intr->def,
+                                     nir_load_preamble(&rb, 1, 64, .base = 8));
+                  } else if (intr->intrinsic ==
+                             nir_intrinsic_load_descriptor_set_agx) {
+                     rb.cursor = nir_before_instr(instr);
+                     const unsigned base = 16 + 4 * nir_intrinsic_desc_set(intr);
+                     nir_def_replace(&intr->def,
+                                     nir_load_preamble(&rb, 1, 64, .base = base));
+                  } else if (chip != AGX_CHIP_G13G &&
+                             intr->intrinsic == nir_intrinsic_bindless_image_agx &&
+                             nir_src_is_const(intr->src[0])) {
+                     rb.cursor = nir_before_instr(instr);
+                     const unsigned rec =
+                        nir_src_as_uint(intr->src[0]) /
+                        sizeof(struct hk_native_pbe_descriptor);
+                     nir_src_rewrite(&intr->src[0], nir_imm_int(&rb, rec));
+                  }
+               }
+            }
+            if (chip == AGX_CHIP_G17P)
+               agx_preprocess_nir_native(cs, chip);
+            else if (chip == AGX_CHIP_G17C)
+               agx_preprocess_nir_m5_chip(cs, chip);
+            else
+               agx_preprocess_nir(cs);
+
+            struct agx_shader_key akey = {0};
+            akey.dev.chip = chip;
+            akey.dev.encoding = agx_chip_isa_encoding(chip);
+            akey.reserved_preamble = 64;
+            if (chip != AGX_CHIP_G13G) {
+               akey.g17p_native_uniforms = true;
+               akey.agx3_native_cprog = true;
+               akey.agx3_cprog_require_qualified = true;
+               akey.agx3_cprog_max_spill_B = 16384u;
+               akey.agx3_cprog_max_local_B = 32768u;
+               akey.agx3_cprog_reject_tex_state = true;
+            }
+            struct agx_shader_part part = {0};
+            if (!agx_compile_shader_nir(cs, &akey, &part)) {
+               fprintf(stderr, "ro-stencil compile fail i=%u chip=%d: %s\n", i,
+                       (int)chip, agx_last_compile_refusal());
+               CHECK(false);
+            }
+            CHECK(part.binary != NULL && part.info.binary_size > 16);
+            CHECK(part.info.stats.spills == 0 && part.info.stats.fills == 0);
+            if (chip == AGX_CHIP_G17P) {
+               CHECK(part.info.imageblock_stride == 4);
+               CHECK(hk_fs2cs_block_store_cs_ok(part.info.nr_gprs,
+                                                part.info.scratch_size,
+                                                part.info.stats.spills,
+                                                part.info.stats.fills));
+            }
+            printf("ro-stencil shape[%u] (chip=%d): nr_gprs=%u spills=%u fills=%u scratch=%u bin=%uB\n",
+                   i, (int)chip, part.info.nr_gprs, part.info.stats.spills,
+                   part.info.stats.fills, part.info.scratch_size,
+                   part.info.binary_size);
+            free(part.binary);
+         }
+         ralloc_free(cs);
+      }
+
+      ralloc_free(fs);
+      ralloc_free(vs);
+   }
+
+   /* 4. Stencil texture descriptor packing: standalone S8_UINT (including
+    * compressed tail mip) + split D32_SFLOAT_S8_UINT / D16_UNORM_S8_UINT with
+    * combined DEPTH|STENCIL views must target physical plane 1 (S8_UINT). */
+   {
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      struct hk_image *s8_img = calloc(1, sizeof(*s8_img));
+      struct hk_image *ds_img = calloc(1, sizeof(*ds_img));
+      struct hk_image_view *s8_view = calloc(1, sizeof(*s8_view));
+      struct hk_image_view *ds_view = calloc(1, sizeof(*ds_view));
+      CHECK(dev && s8_img && ds_img && s8_view && ds_view);
+
+      s8_img->vk.image_type = VK_IMAGE_TYPE_2D;
+      s8_img->vk.format = VK_FORMAT_S8_UINT;
+      s8_img->vk.extent = (VkExtent3D){256, 256, 1};
+      s8_img->vk.mip_levels = 9;
+      s8_img->vk.array_layers = 1;
+      s8_img->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+      s8_img->vk.aspects = VK_IMAGE_ASPECT_STENCIL_BIT;
+      s8_img->plane_count = 1;
+      s8_img->planes[0].addr = 0x20000000ull;
+      s8_img->planes[0].layout = (struct ail_layout){
+         .width_px = 256,
+         .height_px = 256,
+         .depth_px = 1,
+         .sample_count_sa = 1,
+         .levels = 9,
+         .tiling = AIL_TILING_GPU,
+         .compressed = true,
+         .format = PIPE_FORMAT_S8_UINT,
+         .renderable = true,
+      };
+      ail_make_miptree(&s8_img->planes[0].layout);
+      s8_view->vk.image = &s8_img->vk;
+      s8_view->vk.view_type = VK_IMAGE_VIEW_TYPE_2D;
+      s8_view->vk.format = VK_FORMAT_S8_UINT;
+      s8_view->vk.view_format = VK_FORMAT_S8_UINT;
+      s8_view->vk.aspects = VK_IMAGE_ASPECT_STENCIL_BIT;
+      s8_view->vk.level_count = 1;
+      s8_view->vk.layer_count = 1;
+      s8_view->vk.swizzle = (VkComponentMapping){
+         VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+         VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A,
+      };
+      s8_view->plane_count = 1;
+      s8_view->planes[0].image_plane = 0;
+
+      /* Combined D32_SFLOAT_S8_UINT view: view->planes[0].image_plane == 0
+       * (depth), while stencil physically lives in image->planes[1]. */
+      ds_img->vk.image_type = VK_IMAGE_TYPE_2D;
+      ds_img->vk.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+      ds_img->vk.extent = (VkExtent3D){256, 256, 1};
+      ds_img->vk.mip_levels = 1;
+      ds_img->vk.array_layers = 1;
+      ds_img->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+      ds_img->vk.aspects =
+         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+      ds_img->plane_count = 2;
+      ds_img->planes[0].addr = 0x30000000ull;
+      ds_img->planes[0].layout = (struct ail_layout){
+         .width_px = 256,
+         .height_px = 256,
+         .depth_px = 1,
+         .sample_count_sa = 1,
+         .levels = 1,
+         .tiling = AIL_TILING_GPU,
+         .compressed = true,
+         .format = PIPE_FORMAT_Z32_FLOAT,
+         .renderable = true,
+      };
+      ail_make_miptree(&ds_img->planes[0].layout);
+      ds_img->planes[1].addr = 0x40000000ull;
+      ds_img->planes[1].layout = (struct ail_layout){
+         .width_px = 256,
+         .height_px = 256,
+         .depth_px = 1,
+         .sample_count_sa = 1,
+         .levels = 1,
+         .tiling = AIL_TILING_GPU,
+         .compressed = true,
+         .format = PIPE_FORMAT_S8_UINT,
+         .renderable = true,
+      };
+      ail_make_miptree(&ds_img->planes[1].layout);
+      ds_view->vk.image = &ds_img->vk;
+      ds_view->vk.view_type = VK_IMAGE_VIEW_TYPE_2D;
+      ds_view->vk.format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+      ds_view->vk.view_format = VK_FORMAT_D32_SFLOAT_S8_UINT;
+      ds_view->vk.aspects =
+         VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+      ds_view->vk.level_count = 1;
+      ds_view->vk.layer_count = 1;
+      /* Non-identity user swizzle must be ignored by FS2CS stencil packing. */
+      ds_view->vk.swizzle = (VkComponentMapping){
+         VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE,
+         VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A,
+      };
+      ds_view->plane_count = 1;
+      ds_view->planes[0].image_plane = 0;
+
+      /* On G17P (AGX3B), verify compressed S8_UINT keeps compressed=true even
+       * on tail mip (matching ZLS / sampled layout) and combined D32S8 selects
+       * plane 1's address (0x40000000) rather than plane 0's (0x30000000). */
+      dev->dev.chip = AGX_CHIP_G17P;
+      s8_view->vk.base_mip_level = 5;
+      struct hk_native_texture_descriptor tex = {0};
+      struct AGX_TEXTURE_GEN9 dec9 = {0};
+      CHECK(hk_image_view_pack_fs2cs_stencil_tex(dev, s8_view, &tex));
+      CHECK(AGX_TEXTURE_GEN9_unpack(NULL, (const uint8_t *)tex.opaque, &dec9));
+      CHECK(dec9.address == 0x20000000ull);
+      CHECK(dec9.first_level == 5 && dec9.last_level == 5);
+      CHECK(dec9.compressed && dec9.acceleration_buffer != 0);
+
+      memset(&tex, 0, sizeof(tex));
+      memset(&dec9, 0, sizeof(dec9));
+      CHECK(hk_image_view_pack_fs2cs_stencil_tex(dev, ds_view, &tex));
+      CHECK(AGX_TEXTURE_GEN9_unpack(NULL, (const uint8_t *)tex.opaque, &dec9));
+      CHECK(dec9.address == 0x40000000ull);
+      CHECK(dec9.compressed && dec9.acceleration_buffer != 0);
+
+      /* Also verify AGX2 packing targets plane 1 on combined D32S8 view. */
+      dev->dev.chip = AGX_CHIP_G13G;
+      memset(&tex, 0, sizeof(tex));
+      struct AGX_TEXTURE dec8 = {0};
+      CHECK(hk_image_view_pack_fs2cs_stencil_tex(dev, ds_view, &tex));
+      CHECK(AGX_TEXTURE_unpack(NULL, (const uint8_t *)tex.opaque, &dec8));
+      CHECK(dec8.address == 0x40000000ull);
+      CHECK(dec8.compressed && dec8.acceleration_buffer != 0);
+
+      free(ds_view);
+      free(s8_view);
+      free(ds_img);
+      free(s8_img);
+      free(dev);
+   }
+
+   /* 5. Sync footprint pruning & coalescing RAW guard for read-only stencil. */
+   {
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+      struct hk_cs *vdm_s = calloc(1, sizeof(*vdm_s));
+      struct hk_cs *open_cs = calloc(1, sizeof(*open_cs));
+      struct hk_cs *vdm_cur = calloc(1, sizeof(*vdm_cur));
+      CHECK(dev && cmd && vdm_s && open_cs && vdm_cur);
+
+      dev->dev.chip = AGX_CHIP_G17P;
+      dev->dev.params.features = DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS;
+      cmd->vk.base.device = &dev->vk;
+      cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+      list_inithead(&cmd->control_streams);
+      util_dynarray_init(&cmd->sync_pass_records, NULL);
+      hk_sync_reset(cmd);
+
+      const int img_c0 = 0, img_c1 = 0, img_ds = 0;
+      const VkRect2D area = {.extent = {128, 128}};
+
+      /* Pass 0 (VDM): writes stencil plane of img_ds (VA 0x40000000). */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans_aspect(
+         cmd, &img_ds, 0, 0, 1, 128, 128, area, false, false, true, true, true,
+         true, true, 0x40000000ull, 0x40100000ull, 0, 0, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      vdm_s->type = HK_CS_VDM;
+      list_addtail(&vdm_s->node, &cmd->control_streams);
+      cmd->current_cs.gfx = vdm_s;
+      hk_sync_stream_created(cmd, vdm_s, &cmd->current_cs.gfx, false);
+      cmd->sync.pass_tile_first = vdm_s;
+      cmd->sync.pass_tile_last = vdm_s;
+      hk_sync_end_rendering(cmd, false);
+
+      /* Pass 1 (CDM open_cs): disjoint color c0, does NOT wait on vdm_s. */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans_aspect(
+         cmd, &img_c0, 0, 0, 1, 128, 128, area, false, false, true, true, true,
+         false, false, 0x10000000ull, 0x10100000ull, 0, 0, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      open_cs->type = HK_CS_CDM;
+      list_addtail(&open_cs->node, &cmd->control_streams);
+      cmd->sync.kind_override = HK_SYNC_GFX;
+      hk_sync_stream_created(cmd, open_cs, &cmd->current_cs.cs, true);
+      cmd->sync.kind_override = 0;
+      open_cs->stats.cmds = 1;
+      cmd->current_cs.cs = open_cs;
+      cmd->sync.pass_tile_first = open_cs;
+      cmd->sync.pass_tile_last = open_cs;
+      hk_sync_end_rendering(cmd, false);
+      CHECK(open_cs->sync.dep[HK_SYNC_VDM].cut == NULL);
+
+      /* Pass 2 (c1 + depth + stencil): reads stencil of img_ds.
+       * - With reads_stencil=false (untouched DS), coalescing is allowed.
+       * - With reads_stencil=true, coalescing MUST be rejected because open_cs
+       *   has NOT waited on vdm_s (which wrote img_ds's stencil plane). */
+      hk_sync_begin_rendering(cmd, false);
+      hk_sync_pass_footprint_va_spans_aspect(
+         cmd, &img_c1, 0, 0, 1, 128, 128, area, false, false, true, true, true,
+         false, false, 0x20000000ull, 0x20100000ull, 0, 0, 0, 0);
+      hk_sync_pass_footprint_va_spans_aspect(
+         cmd, &img_ds, 0, 0, 1, 128, 128, area, false, false, true, true, true,
+         true, false, 0x30000000ull, 0x30100000ull, 0, 0, 0, 0);
+      hk_sync_pass_footprint_va_spans_aspect(
+         cmd, &img_ds, 0, 0, 1, 128, 128, area, false, false, true, true, true,
+         true, true, 0x40000000ull, 0x40100000ull, 0, 0, 0, 0);
+      hk_sync_pass_footprints_done(cmd);
+      vdm_cur->type = HK_CS_VDM;
+      list_addtail(&vdm_cur->node, &cmd->control_streams);
+      cmd->current_cs.gfx = vdm_cur;
+      hk_sync_stream_created(cmd, vdm_cur, &cmd->current_cs.gfx, false);
+
+      bool overlaps = false;
+      CHECK(hk_sync_can_reuse_fs2cs_cs_bloom_ex(cmd, vdm_cur, open_cs, 0, 0,
+                                               false, &overlaps));
+      CHECK(!hk_sync_can_reuse_fs2cs_cs_bloom_ex(cmd, vdm_cur, open_cs, 0, 0,
+                                                true, &overlaps));
+
+      /* Once open_cs waits on vdm_s, reads_stencil=true coalescing succeeds. */
+      open_cs->sync.dep[HK_SYNC_VDM].cut = vdm_s;
+      CHECK(hk_sync_can_reuse_fs2cs_cs_bloom_ex(cmd, vdm_cur, open_cs, 0, 0,
+                                               true, &overlaps));
+      CHECK(!overlaps);
+
+      /* Selective prune keeps stencil (marked preserve=true) and drops depth;
+       * full prune then drops stencil before pass commit. */
+      CHECK(cmd->sync.pass_fp_count == 3);
+      hk_sync_pass_prune_zs_footprints_ex(cmd, true);
+      CHECK(cmd->sync.pass_fp_count == 2);
+      CHECK(!cmd->sync.pass_fp[0].is_zs);
+      CHECK(cmd->sync.pass_fp[1].is_zs && cmd->sync.pass_fp[1].is_stencil &&
+            cmd->sync.pass_fp[1].preserve);
+      hk_sync_pass_prune_zs_footprints(cmd);
+      CHECK(cmd->sync.pass_fp_count == 1);
+      CHECK(!cmd->sync.pass_fp[0].is_zs);
+
+      util_dynarray_fini(&cmd->sync_pass_records);
+      free(vdm_cur);
+      free(open_cs);
+      free(vdm_s);
+      free(cmd);
+      free(dev);
+   }
+}
+
 /* Verify AGX3B 2-MRT compressed block-store layout, NIR emission, full
  * backend compilation (occupancy & zero spills), cache-key distinctness,
  * and try_defer_draw admission/refusal matrix. */
@@ -5623,7 +6350,7 @@ check_agx3b_2mrt_block_store(void)
       imgs[1]->vk.extent = (VkExtent3D){64, 64, 1};
 
       /* Adversarial: unsupported compressed format on RT1 refused. */
-      iviews[1]->vk.format = VK_FORMAT_R8G8_UNORM;
+      iviews[1]->vk.format = VK_FORMAT_R16G16B16A16_UNORM;
       cmd->state.fs2cs.pending = false;
       CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
       iviews[1]->vk.format = VK_FORMAT_R16_SFLOAT;
@@ -6236,6 +6963,7 @@ main(void)
    check_multidraw_and_multitri_deferral();
    check_ds_untouched_predicates();
    check_ds_footprint_pruning_and_reuse();
+   check_ro_stencil_nir_and_r8g8_block_store();
    check_stats_of_refusals(stats_path);
    check_limits();
 

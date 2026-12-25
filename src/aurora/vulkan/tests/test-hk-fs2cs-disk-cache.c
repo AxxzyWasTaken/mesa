@@ -536,6 +536,23 @@ main(int argc, char **argv)
                                disabled ? DISABLED : HIT);
    same_program(a, b);
    hk_fs2cs_destroy_shader(dev, b);
+
+   /* Read-only stencil variant must occupy a distinct disk-cache key from the
+    * non-stencil shader and round-trip cleanly across cold/warm processes. */
+   struct hk_fs2cs_key skey = test_key(cold ? 2 : 20);
+   skey.stencil_test = 1;
+   struct hk_shader *s_a = build(dev, skey, 3, TEST_FS_UINT_SOLID,
+                                 disabled ? DISABLED : cold ? MISS : HIT);
+   struct hk_fs2cs_key skey2 = test_key(200);
+   skey2.stencil_test = 1;
+   struct hk_shader *s_b = build(dev, skey2, 3, TEST_FS_UINT_SOLID,
+                                 disabled ? DISABLED : HIT);
+   same_program(s_a, s_b);
+   CHECK(s_a->b.info.binary_size != a->b.info.binary_size ||
+         memcmp(s_a->code_ptr, a->code_ptr, a->b.info.binary_size) != 0);
+   hk_fs2cs_destroy_shader(dev, s_b);
+   hk_fs2cs_destroy_shader(dev, s_a);
+
    if (!strcmp(argv[1], "controls"))
       check_controls(dev, a);
 

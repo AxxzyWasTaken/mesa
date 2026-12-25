@@ -4205,15 +4205,15 @@ hk_note_render_footprint(struct hk_cmd_buffer *cmd,
    const bool aliased = (image->create_flags & VK_IMAGE_CREATE_ALIAS_BIT) != 0;
    const bool war_eligible =
       aliased || (image->usage & shader_read_usage) != 0;
-   hk_sync_pass_footprint_va_spans_ex(
+   hk_sync_pass_footprint_va_spans_aspect(
       cmd, image, level, first_layer, first_layer + layers,
       u_minify(image->extent.width, level),
       u_minify(image->extent.height, level), area, preserve_layers,
       preserve_load, va_exact, war_eligible,
       aliased || hk_layout_allows_shader_read(layout, aspect),
-      aspect != VK_IMAGE_ASPECT_COLOR_BIT, va_exact ? lo : 0,
-      va_exact ? hi : 0, va_exact ? sub_lo : 0, va_exact ? sub_hi : 0,
-      va_exact ? meta_lo : 0, va_exact ? meta_hi : 0);
+      aspect != VK_IMAGE_ASPECT_COLOR_BIT, aspect == VK_IMAGE_ASPECT_STENCIL_BIT,
+      va_exact ? lo : 0, va_exact ? hi : 0, va_exact ? sub_lo : 0,
+      va_exact ? sub_hi : 0, va_exact ? meta_lo : 0, va_exact ? meta_hi : 0);
 }
 
 /* Whether the tiles of a pass start with what is in memory. A NONE/NONE

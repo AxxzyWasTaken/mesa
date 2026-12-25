@@ -524,6 +524,7 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
            VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
       const bool fs2cs_tail_uncompressed =
          usage == HK_DESC_USAGE_FS2CS &&
+         !util_format_is_depth_or_stencil(p_format) &&
          !hk_chip_supports_compressed_storage_pbe(dev->dev.chip) &&
          !ail_is_level_logically_compressed(layout, level);
       const bool compressed_tex =
@@ -1163,6 +1164,82 @@ hk_image_view_get_fs2cs_tex_heap_index(struct hk_device *dev,
    return true;
 }
 
+bool
+hk_image_view_pack_fs2cs_stencil_tex(struct hk_device *dev,
+                                     const struct hk_image_view *view,
+                                     struct hk_native_texture_descriptor *out)
+{
+   if (!dev || !view || !out || !view->vk.image ||
+       view->vk.image->samples != 1 ||
+       view->vk.image->image_type != VK_IMAGE_TYPE_2D ||
+       !(view->vk.aspects & VK_IMAGE_ASPECT_STENCIL_BIT))
+      return false;
+
+   const struct hk_image *image =
+      container_of(view->vk.image, struct hk_image, vk);
+   if (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                 VK_IMAGE_CREATE_SPARSE_ALIASED_BIT))
+      return false;
+
+   if (view->vk.format != VK_FORMAT_S8_UINT &&
+       !hk_split_depth_stencil(view->vk.format))
+      return false;
+   if (image->vk.format != VK_FORMAT_S8_UINT &&
+       !hk_split_depth_stencil(image->vk.format))
+      return false;
+
+   const uint8_t stencil_plane =
+      hk_image_aspects_to_plane(image, VK_IMAGE_ASPECT_STENCIL_BIT);
+   if (stencil_plane >= image->plane_count ||
+       image->planes[stencil_plane].layout.format != PIPE_FORMAT_S8_UINT)
+      return false;
+
+   /* Combined D+S views store the depth plane in planes[0]; pack a temporary
+    * stencil-only view referencing the physical S8_UINT plane directly. */
+   struct hk_image_view stencil_view = *view;
+   stencil_view.vk.format = VK_FORMAT_S8_UINT;
+   stencil_view.vk.view_format = VK_FORMAT_S8_UINT;
+   stencil_view.vk.aspects = VK_IMAGE_ASPECT_STENCIL_BIT;
+   stencil_view.plane_count = 1;
+   stencil_view.planes[0].image_plane = stencil_plane;
+
+   return pack_texture(dev, &stencil_view, 0, HK_DESC_USAGE_FS2CS, out);
+}
+
+bool
+hk_image_view_get_fs2cs_stencil_tex_heap_index(struct hk_device *dev,
+                                               struct hk_image_view *view,
+                                               uint32_t *index_out)
+{
+   if (!dev || !view || !index_out || !agx_chip_agx3_path(dev->dev.chip))
+      return false;
+
+   uint32_t idx = p_atomic_read(&view->fs2cs_stencil_tex_heap_index);
+   if (likely(idx != 0)) {
+      *index_out = idx;
+      return true;
+   }
+
+   struct hk_native_texture_descriptor tex;
+   if (!hk_image_view_pack_fs2cs_stencil_tex(dev, view, &tex))
+      return false;
+
+   if (hk_descriptor_table_add(dev, &dev->sampled_images, &tex, sizeof(tex),
+                               &idx) != VK_SUCCESS ||
+       idx == 0)
+      return false;
+
+   uint32_t prev =
+      p_atomic_cmpxchg(&view->fs2cs_stencil_tex_heap_index, 0, idx);
+   if (unlikely(prev != 0)) {
+      hk_descriptor_table_remove(dev, &dev->sampled_images, idx);
+      idx = prev;
+   }
+
+   *index_out = idx;
+   return true;
+}
+
 /* Put a view texture in the device heap: at the captured index when the view
  * replays (VK_EXT_descriptor_buffer), else anywhere. *index is 0 on failure,
  * so the destroy path never frees an index the view does not own. */
@@ -1525,6 +1602,9 @@ hk_DestroyImageView(VkDevice _device, VkImageView imageView,
       if (view->fs2cs_tex_heap_index)
          hk_descriptor_table_remove(dev, &dev->sampled_images,
                                     view->fs2cs_tex_heap_index);
+      if (view->fs2cs_stencil_tex_heap_index)
+         hk_descriptor_table_remove(dev, &dev->sampled_images,
+                                    view->fs2cs_stencil_tex_heap_index);
       for (unsigned p = 0; p < view->plane_count; ++p) {
          if (view->planes[p].emrt_read_heap_index)
             hk_image_view_heap_remove(dev, view,

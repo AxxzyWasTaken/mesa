@@ -90,6 +90,14 @@ hk_fs2cs_max_pixels(enum agx_chip chip)
 #define HK_FS2CS_MAX_TRIS 8u
 #define HK_FS2CS_MAX_DRAWS 4u
 #define HK_FS2CS_MULTIDRAW_MAX_PIXELS (256u * 256u)
+/* Read-only stencil FS2CS fetches S8_UINT across the full dispatch area and,
+ * on compressed LOAD passes, reads dst and rewrites 32x32 tiles even where
+ * stencil fails, whereas hardware 3D rejects failing fragments in early-Z/S
+ * and keeps multi-draw passes in tile memory. Restricting read-only stencil
+ * to single-draw passes at <= 256x256 (65,536 px) keeps the working set in L2
+ * where full CDM dispatch stays at or below VDM's tiling-only floor even at
+ * 0% stencil pass rate, while large or multi-draw sparse masks stay on 3D. */
+#define HK_FS2CS_STENCIL_MAX_PIXELS (256u * 256u)
 /* The loop over the triangles of a draw runs the vertex shader and the triangle
  * setup again for each pixel and each triangle, so its time grows with pixels
  * times triangles. On M1 it passes the time of a render at about 750k. The
@@ -155,7 +163,23 @@ struct hk_fs2cs_params {
    uint32_t index_buffer_range_B;
    uint32_t index_size_B;
    int32_t mip_w, mip_h;
+
+   /* Packed read-only stencil test state per face (when key->stencil_test):
+    * bits [2:0]   = VkCompareOp (0..7)
+    * bits [15:8]  = compare_mask & 0xff
+    * bits [23:16] = (reference & compare_mask) & 0xff */
+   uint32_t stencil_front;
+   uint32_t stencil_back;
 };
+
+static inline uint32_t
+hk_fs2cs_pack_stencil_face(const struct vk_stencil_test_face_state *face)
+{
+   const uint32_t op = (uint32_t)face->op.compare & 0x7u;
+   const uint32_t cm = face->compare_mask & 0xffu;
+   const uint32_t ref_m = (face->reference & cm) & 0xffu;
+   return op | (cm << 8) | (ref_m << 16);
+}
 
 /* The rows or columns that a viewport shows, from *min to *max - 1. These draws
  * are filled triangles with one sample per pixel, in its center, so this is the
@@ -196,6 +220,10 @@ enum hk_fs2cs_block_fmt {
    HK_FS2CS_BLOCK_I32_1,
    HK_FS2CS_BLOCK_I32_2,
    HK_FS2CS_BLOCK_I32_4,
+   HK_FS2CS_BLOCK_U8NORM_2,
+   HK_FS2CS_BLOCK_S8NORM_2,
+   HK_FS2CS_BLOCK_SRGBA8_2,
+   HK_FS2CS_BLOCK_I8_2,
 };
 
 struct hk_fs2cs_rt_key {
@@ -237,7 +265,8 @@ struct hk_fs2cs_key {
    uint8_t block_fmt1;          /* RT1 enum hk_fs2cs_block_fmt (0 = scalar PBE) */
    uint8_t no_compute_cprog : 1;     /* 1 when device lacks compute CProg preambles */
    uint8_t roll_block_fast_loop : 1; /* 1 to keep AGX3B block-store quadrant loops rolled */
-   uint8_t _pad_blk : 6;
+   uint8_t stencil_test : 1;         /* 1 when read-only S8_UINT stencil test active */
+   uint8_t _pad_blk : 5;
    struct hk_fs2cs_rt_key rts[HK_FS2CS_MAX_RTS];
 };
 
@@ -272,7 +301,8 @@ hk_fs2cs_pack_canonical_key(const struct hk_fs2cs_key *key, uint8_t *out,
                             key->vbo_robustness, key->rt_count, key->pbe_set,
                             key->block_fmt, key->block_fmt1,
                             key->no_compute_cprog != 0,
-                            key->roll_block_fast_loop != 0);
+                            key->roll_block_fast_loop != 0,
+                            key->stencil_test != 0);
    p += HK_FS2CS_PREFUSION_HEADER_BYTES;
 
    if (key->attribs_read != 0) {
@@ -579,14 +609,17 @@ nir_shader *hk_nir_build_fs2cs(const nir_shader *vs_src,
  * (offset 128 + rt * 8) yields off = 64 + rt * 8 (8-byte aligned).
  * On AGX2 (raw_tex_desc == 1), bindless_image_load(off) reads a raw texture
  * descriptor directly from set + off, placed at tex[rt] (offset 128 + rt * 32). */
+#define HK_FS2CS_STENCIL_TEX_SLOT HK_FS2CS_MAX_RTS
+#define HK_FS2CS_MAX_TEX_SLOTS    (HK_FS2CS_MAX_RTS + 1)
+
 struct hk_fs2cs_desc_table {
    struct hk_native_pbe_descriptor pbe[HK_FS2CS_MAX_RTS];
    union {
       struct {
          uint32_t index;
          uint32_t _pad;
-      } tex_heap[HK_FS2CS_MAX_RTS];
-      struct hk_native_texture_descriptor tex[HK_FS2CS_MAX_RTS];
+      } tex_heap[HK_FS2CS_MAX_TEX_SLOTS];
+      struct hk_native_texture_descriptor tex[HK_FS2CS_MAX_TEX_SLOTS];
    };
 };
 
@@ -617,6 +650,12 @@ bool hk_image_view_pack_fs2cs_tex(struct hk_device *dev,
 bool hk_image_view_get_fs2cs_tex_heap_index(struct hk_device *dev,
                                             struct hk_image_view *view,
                                             uint32_t *index_out);
+bool hk_image_view_pack_fs2cs_stencil_tex(
+   struct hk_device *dev, const struct hk_image_view *view,
+   struct hk_native_texture_descriptor *out);
+bool hk_image_view_get_fs2cs_stencil_tex_heap_index(struct hk_device *dev,
+                                                    struct hk_image_view *view,
+                                                    uint32_t *index_out);
 
 /* Normalize clear color channels absent from `fmt` to match texture fetch
  * swizzles (0 for missing RGB, 1.0f / 1u for missing alpha). */
@@ -665,14 +704,20 @@ hk_fs2cs_ds_attachment_untouched_ok(VkAttachmentLoadOp load_op,
            store_op == VK_ATTACHMENT_STORE_OP_NONE);
 }
 
-/* Whether the draw's dynamic depth/stencil state neither discards fragments
- * nor reads/writes any active depth or stencil attachment. Assumes polygon
- * fill topology (enforced by FS2CS draw-shape checks) and no FS depth/stencil
- * export or input-attachment read (enforced by hk_fs2cs_fs_eligible()). */
+/* Whether the draw's dynamic depth/stencil state is compatible with FS2CS:
+ * depth must remain untouched, and stencil must be strictly read-only (no
+ * active face may write stencil). Sets *uses_stencil_out to true iff an active
+ * non-culled face performs a non-ALWAYS stencil comparison that requires
+ * sampling the stencil attachment. Assumes polygon fill topology and no FS
+ * depth/stencil export or input-attachment read (hk_fs2cs_fs_eligible()). */
 static inline bool
-hk_fs2cs_ds_state_untouched(bool has_depth, bool has_stencil,
-                            const struct vk_dynamic_graphics_state *dyn)
+hk_fs2cs_ds_state_ok(bool has_depth, bool has_stencil,
+                     const struct vk_dynamic_graphics_state *dyn,
+                     bool *uses_stencil_out)
 {
+   if (uses_stencil_out)
+      *uses_stencil_out = false;
+
    if (!has_depth && !has_stencil)
       return true;
 
@@ -694,16 +739,36 @@ hk_fs2cs_ds_state_untouched(bool has_depth, bool has_stencil,
    if (has_stencil && dyn->ds.stencil.test_enable) {
       /* Depth never fails and always passes when we reach here. */
       if (front_active &&
-          (dyn->ds.stencil.front.op.compare != VK_COMPARE_OP_ALWAYS ||
-           hk_stencil_face_may_write(&dyn->ds.stencil.front, false, true)))
+          hk_stencil_face_may_write(&dyn->ds.stencil.front, false, true))
          return false;
       if (back_active &&
-          (dyn->ds.stencil.back.op.compare != VK_COMPARE_OP_ALWAYS ||
-           hk_stencil_face_may_write(&dyn->ds.stencil.back, false, true)))
+          hk_stencil_face_may_write(&dyn->ds.stencil.back, false, true))
          return false;
+
+      const bool front_tests =
+         front_active &&
+         dyn->ds.stencil.front.op.compare != VK_COMPARE_OP_ALWAYS;
+      const bool back_tests =
+         back_active &&
+         dyn->ds.stencil.back.op.compare != VK_COMPARE_OP_ALWAYS;
+      if (front_tests || back_tests) {
+         if (uses_stencil_out)
+            *uses_stencil_out = true;
+      }
    }
 
    return true;
+}
+
+/* Whether the draw's dynamic depth/stencil state neither discards fragments
+ * nor reads/writes any active depth or stencil attachment. */
+static inline bool
+hk_fs2cs_ds_state_untouched(bool has_depth, bool has_stencil,
+                            const struct vk_dynamic_graphics_state *dyn)
+{
+   bool uses_stencil = false;
+   return hk_fs2cs_ds_state_ok(has_depth, has_stencil, dyn, &uses_stencil) &&
+          !uses_stencil;
 }
 
 /* Whether the fragment shader writes the output mapped to an attachment's
