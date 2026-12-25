@@ -3292,8 +3292,8 @@ test_storage_texel_buffer_clears_raw_rgba32(enum agx_chip chip)
          assert(meta_s.offset_el == e->bviews[i].buffer_metadata.offset_el);
          assert(meta_s.address == e->bviews[i].buffer_metadata.address);
          const uint32_t expected_storage_mode =
-            AGX_G17P_BUFFER_TEXTURE_RAW_IS_UNIFORM_ONLY(
-               e->bviews[i].buffer_metadata.rgb32)
+            e->bviews[i].buffer_metadata.rgb32 ==
+                  AGX_G17P_BUFFER_TEXTURE_RAW_RGB32
                ? AGX_G17P_BUFFER_TEXTURE_RAW_NONE
                : e->bviews[i].buffer_metadata.rgb32;
          assert(meta_s.rgb32 == expected_storage_mode);

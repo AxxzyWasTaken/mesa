@@ -14261,7 +14261,6 @@ instr_tex_fence_consumers(const nir_instr *instr)
       case nir_intrinsic_bindless_image_load:
       case nir_intrinsic_bindless_image_sparse_load:
       case nir_intrinsic_bindless_image_samples_identical:
-      case nir_intrinsic_load_from_texture_handle_agx:
       case nir_intrinsic_image_atomic:
       case nir_intrinsic_image_atomic_swap:
       case nir_intrinsic_image_deref_atomic:

@@ -93,13 +93,17 @@ test_dead_tail_fences(void)
    ralloc_free(b.shader);
 
    /* Pure trailing mem-to-tex after global atomic with no later image/tex op
-    * is dropped. */
+    * is dropped, even when a descriptor load (load_from_texture_handle_agx)
+    * follows it. */
    b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &options,
                                       "dead-tail-mem");
    emit_tex_read(&b);
    nir_global_atomic(&b, 32, nir_imm_int64(&b, 0x4000), nir_imm_int(&b, 1),
                      .atomic_op = nir_atomic_op_iadd);
    nir_fence_mem_to_tex_agx(&b);
+   nir_def *desc = nir_load_from_texture_handle_agx(&b, nir_imm_int(&b, 0));
+   nir_store_global(&b, desc, nir_imm_int64(&b, 0x9000), .align_mul = 8,
+                    .write_mask = 0x1);
    CHECK(run_pass(b.shader));
    nir_validate_shader(b.shader, "after dead-tail-mem");
    CHECK(count_fences(b.shader, nir_intrinsic_fence_mem_to_tex_agx) == 0);

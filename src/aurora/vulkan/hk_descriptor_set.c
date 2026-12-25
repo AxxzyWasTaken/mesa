@@ -1620,11 +1620,11 @@ write_buffer_view_metadata(uint8_t *dst, const struct hk_buffer_view *view,
    static_assert(sizeof(view->buffer_metadata) == 24,
                  "texel-buffer software descriptor ABI");
    struct hk_g17p_buffer_texture_metadata meta = view->buffer_metadata;
-   /* Storage texel buffers can be written via imageStore / atomics, so they
-    * must not take the constant-cache uniform-only raw load path (mirroring
-    * hk_texel_buffer_descriptor()).
+   /* RGB32 is supported for uniform texel buffers only. Non-sparse 32-bit
+    * R32/RG32/RGBA32 storage texel buffers keep their raw kind and lower to
+    * coherent device memory in agx_nir_lower_texture.c.
     */
-   if (storage && AGX_G17P_BUFFER_TEXTURE_RAW_IS_UNIFORM_ONLY(meta.rgb32))
+   if (storage && meta.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_RGB32)
       meta.rgb32 = AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
    memcpy(dst, &meta, sizeof(meta));
 }

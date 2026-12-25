@@ -1031,11 +1031,10 @@ hk_texel_buffer_descriptor(struct hk_device *dev,
       .elements = elements,
       .offset_el = offset_el,
       .address = info->address,
-      .rgb32 = raw_kind  ? raw_kind
-               : storage ? (hk_texel_rgb32(format)
-                               ? AGX_G17P_BUFFER_TEXTURE_RAW_RGB32
-                               : AGX_G17P_BUFFER_TEXTURE_RAW_NONE)
-                         : hk_texel_raw_mode(raw_format, sparse),
+      .rgb32 = raw_kind ? raw_kind
+               : (storage && hk_texel_rgb32(format))
+                  ? AGX_G17P_BUFFER_TEXTURE_RAW_NONE
+                  : hk_texel_raw_mode(raw_format, sparse),
       .sparse = sparse,
    };
    static_assert(sizeof(metadata) == 24, "texel-buffer software descriptor ABI");

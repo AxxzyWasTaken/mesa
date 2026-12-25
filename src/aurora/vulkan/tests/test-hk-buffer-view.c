@@ -505,24 +505,34 @@ check_agx3_g17p_unchanged(void)
    }
 
    /* G17P hk_CreateBufferView & descriptor buffer: non-sparse R32/RG32/RGBA32
-    * set their uniform-only raw kinds, cleared to RAW_NONE on storage, while
-    * non-32-bit and storage-only R64 views stay RAW_NONE.
+    * set their fast raw kinds on both uniform and storage descriptors, RGB32
+    * stays uniform-only (cleared to RAW_NONE on storage), and non-32-bit or
+    * storage-only R64 views stay RAW_NONE.
     */
    {
       const struct {
          VkFormat format;
          uint32_t blocksize_B;
          uint32_t expected_raw;
+         uint32_t expected_storage_raw;
          bool uniform_supported;
       } cases[] = {
-         {VK_FORMAT_R32_SINT, 4, AGX_G17P_BUFFER_TEXTURE_RAW_R32, true},
-         {VK_FORMAT_R32_SFLOAT, 4, AGX_G17P_BUFFER_TEXTURE_RAW_R32, true},
-         {VK_FORMAT_R32G32_UINT, 8, AGX_G17P_BUFFER_TEXTURE_RAW_RG32, true},
-         {VK_FORMAT_R32G32_SFLOAT, 8, AGX_G17P_BUFFER_TEXTURE_RAW_RG32, true},
+         {VK_FORMAT_R32_SINT, 4, AGX_G17P_BUFFER_TEXTURE_RAW_R32,
+          AGX_G17P_BUFFER_TEXTURE_RAW_R32, true},
+         {VK_FORMAT_R32_SFLOAT, 4, AGX_G17P_BUFFER_TEXTURE_RAW_R32,
+          AGX_G17P_BUFFER_TEXTURE_RAW_R32, true},
+         {VK_FORMAT_R32G32_UINT, 8, AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
+          AGX_G17P_BUFFER_TEXTURE_RAW_RG32, true},
+         {VK_FORMAT_R32G32_SFLOAT, 8, AGX_G17P_BUFFER_TEXTURE_RAW_RG32,
+          AGX_G17P_BUFFER_TEXTURE_RAW_RG32, true},
+         {VK_FORMAT_R32G32B32_SFLOAT, 12, AGX_G17P_BUFFER_TEXTURE_RAW_RGB32,
+          AGX_G17P_BUFFER_TEXTURE_RAW_NONE, true},
          {VK_FORMAT_R32G32B32A32_UINT, 16, AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32,
-          true},
-         {VK_FORMAT_R8G8B8A8_UNORM, 4, AGX_G17P_BUFFER_TEXTURE_RAW_NONE, true},
-         {VK_FORMAT_R64_UINT, 8, AGX_G17P_BUFFER_TEXTURE_RAW_NONE, false},
+          AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32, true},
+         {VK_FORMAT_R8G8B8A8_UNORM, 4, AGX_G17P_BUFFER_TEXTURE_RAW_NONE,
+          AGX_G17P_BUFFER_TEXTURE_RAW_NONE, true},
+         {VK_FORMAT_R64_UINT, 8, AGX_G17P_BUFFER_TEXTURE_RAW_NONE,
+          AGX_G17P_BUFFER_TEXTURE_RAW_NONE, false},
       };
 
       for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
@@ -564,7 +574,7 @@ check_agx3_g17p_unchanged(void)
          memcpy(&meta_s, packed_s + AGX_G17P_BUFFER_TEXTURE_METADATA_OFFSET,
                 sizeof(meta_s));
          assert(meta_u.rgb32 == cases[i].expected_raw);
-         assert(meta_s.rgb32 == AGX_G17P_BUFFER_TEXTURE_RAW_NONE);
+         assert(meta_s.rgb32 == cases[i].expected_storage_raw);
       }
    }
 

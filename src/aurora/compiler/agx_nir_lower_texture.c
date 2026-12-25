@@ -23,6 +23,7 @@
 #include "shader_enums.h"
 #include "util/format/u_format.h"
 #include "util/hash_table.h"
+#include "util/set.h"
 
 struct agx_texture_lower_options {
    enum agx_descriptor_generation descriptor_generation;
@@ -63,6 +64,11 @@ struct agx_texture_lower_options {
 
    /* Omit the raw-memory fallback for > 2^28-element integer texel buffers. */
    bool no_long_buffer;
+
+   /* Fallback bindless_image_{load,sparse_load,store} intrinsics already
+    * wrapped in a raw-memory fast-path if/else by lower_buffer_image_raw(),
+    * mapped to their preloaded buffer size (or NULL when ACCESS_IN_BOUNDS). */
+   struct hash_table *raw_buffer_fallbacks;
 
    /* Per-function-impl nir_unsigned_upper_bound() cache, owned by the pass
     * wrapper around each per-impl invocation. */
@@ -393,27 +399,85 @@ needs_atomic_fence(const nir_instr *instr)
  * Walks block from pending, inserting the fences if inserted is non-NULL, and
  * returns whether an unfenced atomic reaches its end.
  */
+struct agx_raw_buffer_fence_info {
+   /* Raw device-memory stores (store_global / libagx_buffer_raw_store) emitted
+    * for storage texel buffers; ordered against later texture/PBE ops via
+    * fence_mem_to_tex_agx just like image atomics. */
+   struct set *mem_writes;
+   /* Raw device-memory helper calls (libagx_buffer_raw_load) that stay in the
+    * device-memory cache domain and do not need a mem->tex fence. */
+   struct set *mem_reads;
+   /* Raw-vs-2D buffer-image splits whose else branch is the cold 2D fallback:
+    * never hoist fence_mem_to_tex_agx ahead of the if onto the hot raw path. */
+   struct set *no_hoist_ifs;
+};
+
 static bool
-cf_needs_atomic_fence(nir_cf_node *node)
+needs_atomic_fence_for(const nir_instr *instr,
+                       const struct agx_raw_buffer_fence_info *info)
 {
-   nir_foreach_block_in_cf_node(block, node) {
-      nir_foreach_instr(instr, block) {
-         if (needs_atomic_fence(instr))
+   if (info &&
+       ((info->mem_writes && _mesa_set_search(info->mem_writes, instr)) ||
+        (info->mem_reads && _mesa_set_search(info->mem_reads, instr))))
+      return false;
+   return needs_atomic_fence(instr);
+}
+
+static bool cf_list_needs_atomic_fence(struct exec_list *cf_list,
+                                       const struct agx_raw_buffer_fence_info *info);
+
+static bool
+cf_needs_atomic_fence(nir_cf_node *node,
+                      const struct agx_raw_buffer_fence_info *info)
+{
+   switch (node->type) {
+   case nir_cf_node_block:
+      nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+         if (needs_atomic_fence_for(instr, info))
             return true;
       }
+      return false;
+   case nir_cf_node_if: {
+      nir_if *nif = nir_cf_node_as_if(node);
+      if (cf_list_needs_atomic_fence(&nif->then_list, info))
+         return true;
+      if (info && info->no_hoist_ifs && _mesa_set_search(info->no_hoist_ifs, nif))
+         return false;
+      return cf_list_needs_atomic_fence(&nif->else_list, info);
+   }
+   case nir_cf_node_loop: {
+      nir_loop *loop = nir_cf_node_as_loop(node);
+      return cf_list_needs_atomic_fence(&loop->body, info) ||
+             cf_list_needs_atomic_fence(&loop->continue_list, info);
+   }
+   default:
+      UNREACHABLE("unexpected cf_node type");
+   }
+}
+
+static bool
+cf_list_needs_atomic_fence(struct exec_list *cf_list,
+                           const struct agx_raw_buffer_fence_info *info)
+{
+   foreach_list_typed(nir_cf_node, child, node, cf_list) {
+      if (cf_needs_atomic_fence(child, info))
+         return true;
    }
    return false;
 }
 
 static bool
 atomic_pending_after(nir_block *block, bool pending, nir_intrin_filter_cb atomic,
+                     const struct agx_raw_buffer_fence_info *info,
                      bool *inserted)
 {
    nir_foreach_instr(instr, block) {
-      if (instr->type == nir_instr_type_intrinsic &&
-          atomic(nir_instr_as_intrinsic(instr), NULL)) {
+      if ((instr->type == nir_instr_type_intrinsic &&
+           atomic(nir_instr_as_intrinsic(instr), NULL)) ||
+          (info && info->mem_writes &&
+           _mesa_set_search(info->mem_writes, instr))) {
          pending = true;
-      } else if (pending && needs_atomic_fence(instr)) {
+      } else if (pending && needs_atomic_fence_for(instr, info)) {
          if (inserted) {
             nir_builder b = nir_builder_at(nir_before_instr(instr));
             nir_fence_mem_to_tex_agx(&b);
@@ -426,7 +490,7 @@ atomic_pending_after(nir_block *block, bool pending, nir_intrin_filter_cb atomic
    /* Fence once ahead of an if or loop that needs it, rather than in each of
     * its paths. */
    nir_cf_node *next = nir_cf_node_next(&block->cf_node);
-   if (pending && next && cf_needs_atomic_fence(next)) {
+   if (pending && next && cf_needs_atomic_fence(next, info)) {
       if (inserted) {
          nir_builder b = nir_builder_at(nir_after_block_before_jump(block));
          nir_fence_mem_to_tex_agx(&b);
@@ -440,12 +504,15 @@ atomic_pending_after(nir_block *block, bool pending, nir_intrin_filter_cb atomic
 
 static bool
 impl_has_matching_intrinsic(nir_function_impl *impl,
-                            nir_intrin_filter_cb filter)
+                            nir_intrin_filter_cb filter,
+                            const struct agx_raw_buffer_fence_info *info)
 {
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_intrinsic &&
-             filter(nir_instr_as_intrinsic(instr), NULL))
+         if ((instr->type == nir_instr_type_intrinsic &&
+              filter(nir_instr_as_intrinsic(instr), NULL)) ||
+             (info && info->mem_writes &&
+              _mesa_set_search(info->mem_writes, instr)))
             return true;
       }
    }
@@ -453,12 +520,13 @@ impl_has_matching_intrinsic(nir_function_impl *impl,
 }
 
 static bool
-fence_image_atomics(nir_shader *s, nir_intrin_filter_cb atomic)
+fence_image_atomics_ex(nir_shader *s, nir_intrin_filter_cb atomic,
+                       const struct agx_raw_buffer_fence_info *info)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, s) {
-      if (!impl_has_matching_intrinsic(impl, atomic)) {
+      if (!impl_has_matching_intrinsic(impl, atomic, info)) {
          nir_no_progress(impl);
          continue;
       }
@@ -475,7 +543,7 @@ fence_image_atomics(nir_shader *s, nir_intrin_filter_cb atomic)
             nir_foreach_pred(pred, block)
                in |= BITSET_TEST(out, pred->index);
 
-            bool o = atomic_pending_after(block, in, atomic, NULL);
+            bool o = atomic_pending_after(block, in, atomic, info, NULL);
             if (o && !BITSET_TEST(out, block->index)) {
                BITSET_SET(out, block->index);
                changed = true;
@@ -492,7 +560,7 @@ fence_image_atomics(nir_shader *s, nir_intrin_filter_cb atomic)
          /* A later dispatch or render pass may read the image through the
           * texture path; hk_nir_opt_dead_tex_fences() drops this fence where
           * the command stream orders that already. */
-         if (atomic_pending_after(block, in, atomic, &p) &&
+         if (atomic_pending_after(block, in, atomic, info, &p) &&
              block->successors[0] == impl->end_block) {
             nir_builder b = nir_builder_at(nir_after_block_before_jump(block));
             nir_fence_mem_to_tex_agx(&b);
@@ -505,6 +573,12 @@ fence_image_atomics(nir_shader *s, nir_intrin_filter_cb atomic)
    }
 
    return progress;
+}
+
+static bool
+fence_image_atomics(nir_shader *s, nir_intrin_filter_cb atomic)
+{
+   return fence_image_atomics_ex(s, atomic, NULL);
 }
 
 static nir_def *
@@ -1124,9 +1198,10 @@ enum agx_buffer_fixed_format {
 };
 
 static nir_def *
-emit_raw_format_load(nir_builder *b, nir_def *base, nir_def *view_coord,
-                     unsigned format_comps, unsigned eff_read_mask,
-                     nir_def *zero, nir_def *one)
+emit_raw_format_load_ex(nir_builder *b, nir_def *base, nir_def *view_coord,
+                        unsigned format_comps, unsigned eff_read_mask,
+                        nir_def *zero, nir_def *one, bool is_storage,
+                        enum gl_access_qualifier access)
 {
    assert(format_comps >= 1 && format_comps <= 4);
    const unsigned active_mask = eff_read_mask & BITFIELD_MASK(format_comps);
@@ -1161,14 +1236,513 @@ emit_raw_format_load(nir_builder *b, nir_def *base, nir_def *view_coord,
       /* Do not mark ACCESS_CAN_SPECULATE because safety relies on the
        * enclosing in-bounds check.
        */
-      loaded =
-         nir_load_global_constant(b, load_comps, 32, address, .align_mul = 4);
+      if (is_storage) {
+         loaded = nir_load_global(b, load_comps, 32, address, .align_mul = 4,
+                                  .access = access);
+      } else {
+         loaded = nir_load_global_constant(b, load_comps, 32, address,
+                                           .align_mul = 4);
+      }
    }
 
    nir_def *comps[4] = {zero, zero, zero, one};
    for (unsigned c = 0; c < load_comps; ++c)
       comps[c] = nir_channel(b, loaded, c);
    return nir_vec(b, comps, 4);
+}
+
+static nir_def *
+emit_raw_format_load(nir_builder *b, nir_def *base, nir_def *view_coord,
+                     unsigned format_comps, unsigned eff_read_mask,
+                     nir_def *zero, nir_def *one)
+{
+   return emit_raw_format_load_ex(b, base, view_coord, format_comps,
+                                  eff_read_mask, zero, one, false, 0);
+}
+
+static uint32_t
+agx_texel_buffer_fast_raw_kind(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R32_UINT:
+   case PIPE_FORMAT_R32_SINT:
+   case PIPE_FORMAT_R32_FLOAT:
+      return AGX_G17P_BUFFER_TEXTURE_RAW_R32;
+   case PIPE_FORMAT_R32G32_UINT:
+   case PIPE_FORMAT_R32G32_SINT:
+   case PIPE_FORMAT_R32G32_FLOAT:
+      return AGX_G17P_BUFFER_TEXTURE_RAW_RG32;
+   case PIPE_FORMAT_R32G32B32A32_UINT:
+   case PIPE_FORMAT_R32G32B32A32_SINT:
+   case PIPE_FORMAT_R32G32B32A32_FLOAT:
+      return AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32;
+   default:
+      return AGX_G17P_BUFFER_TEXTURE_RAW_NONE;
+   }
+}
+
+static unsigned
+agx_texel_buffer_fast_raw_comps(uint32_t kind)
+{
+   switch (kind) {
+   case AGX_G17P_BUFFER_TEXTURE_RAW_R32:
+      return 1;
+   case AGX_G17P_BUFFER_TEXTURE_RAW_RG32:
+      return 2;
+   case AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32:
+      return 4;
+   default:
+      UNREACHABLE("invalid fast raw kind");
+   }
+}
+
+static bool
+image_buffer_is_float(const nir_intrinsic_instr *intr, bool is_store)
+{
+   const nir_alu_type t =
+      is_store ? nir_intrinsic_src_type(intr) : nir_intrinsic_dest_type(intr);
+   if (t != nir_type_invalid)
+      return nir_alu_type_get_base_type(t) == nir_type_float;
+   const enum pipe_format fmt = nir_intrinsic_format(intr);
+   return fmt != PIPE_FORMAT_NONE && util_format_is_float(fmt);
+}
+
+static void
+emit_raw_format_store(nir_builder *b, nir_def *base, nir_def *view_coord,
+                      unsigned format_comps, nir_def *val4,
+                      enum gl_access_qualifier access,
+                      struct set *raw_mem_writes)
+{
+   assert(format_comps == 1 || format_comps == 2 || format_comps == 4);
+   nir_def *offset;
+   switch (format_comps) {
+   case 1:
+      offset = nir_ishl_imm(b, nir_u2u64(b, view_coord), 2);
+      break;
+   case 2:
+      offset = nir_ishl_imm(b, nir_u2u64(b, view_coord), 3);
+      break;
+   case 4:
+      offset = nir_ishl_imm(b, nir_u2u64(b, view_coord), 4);
+      break;
+   default:
+      UNREACHABLE("invalid raw storage texel buffer component count");
+   }
+
+   nir_def *store_val =
+      format_comps == 4 ? val4 : nir_trim_vector(b, val4, format_comps);
+   nir_intrinsic_instr *st = nir_store_global(
+      b, store_val, nir_iadd(b, base, offset),
+      .write_mask = BITFIELD_MASK(format_comps), .align_mul = 4,
+      .access = access);
+   if (raw_mem_writes)
+      _mesa_set_add(raw_mem_writes, &st->instr);
+}
+
+static void
+emit_fast_raw_storage_buffer_store(nir_builder *b, nir_def *base,
+                                   nir_def *view_coord, nir_def *kind,
+                                   uint32_t fixed_raw_kind, nir_def *val,
+                                   enum gl_access_qualifier access,
+                                   struct set *raw_mem_writes)
+{
+   nir_def *val4 = nir_pad_vector_imm_int(b, val, 0, 4);
+   if (fixed_raw_kind != AGX_G17P_BUFFER_TEXTURE_RAW_NONE) {
+      emit_raw_format_store(b, base, view_coord,
+                            agx_texel_buffer_fast_raw_comps(fixed_raw_kind),
+                            val4, access, raw_mem_writes);
+      return;
+   }
+
+   nir_if *r32_if =
+      nir_push_if(b, nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_R32));
+   emit_raw_format_store(b, base, view_coord, 1, val4, access, raw_mem_writes);
+   nir_push_else(b, r32_if);
+
+   nir_if *rg32_if =
+      nir_push_if(b, nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_RG32));
+   emit_raw_format_store(b, base, view_coord, 2, val4, access, raw_mem_writes);
+   nir_push_else(b, rg32_if);
+
+   emit_raw_format_store(b, base, view_coord, 4, val4, access, raw_mem_writes);
+
+   nir_pop_if(b, rg32_if);
+   nir_pop_if(b, r32_if);
+}
+
+static nir_def *
+emit_fast_raw_storage_buffer_load(nir_builder *b, nir_def *base,
+                                  nir_def *view_coord, nir_def *kind,
+                                  uint32_t fixed_raw_kind, bool is_float,
+                                  unsigned eff_read_mask,
+                                  enum gl_access_qualifier access)
+{
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *one = is_float ? nir_imm_float(b, 1.0f) : nir_imm_int(b, 1);
+
+   if (!eff_read_mask)
+      return nir_vec4(b, zero, zero, zero, one);
+
+   if (fixed_raw_kind != AGX_G17P_BUFFER_TEXTURE_RAW_NONE) {
+      return emit_raw_format_load_ex(
+         b, base, view_coord, agx_texel_buffer_fast_raw_comps(fixed_raw_kind),
+         eff_read_mask, zero, one, true, access);
+   }
+
+   if ((eff_read_mask & ~0x1u) == 0) {
+      nir_def *stride =
+         nir_iadd_imm(b, nir_iand_imm(b, nir_iadd_imm(b, kind, 1), 3), 1);
+      nir_def *word_idx = nir_imul(b, view_coord, stride);
+      nir_def *address =
+         nir_iadd(b, base, nir_ishl_imm(b, nir_u2u64(b, word_idx), 2));
+      nir_def *x = nir_load_global(b, 1, 32, address, .align_mul = 4,
+                                   .access = access);
+      return nir_vec4(b, x, zero, zero, one);
+   }
+
+   nir_if *r32_if =
+      nir_push_if(b, nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_R32));
+   nir_def *r32_val = emit_raw_format_load_ex(b, base, view_coord, 1,
+                                              eff_read_mask, zero, one, true,
+                                              access);
+   nir_push_else(b, r32_if);
+
+   nir_if *rg32_if =
+      nir_push_if(b, nir_ieq_imm(b, kind, AGX_G17P_BUFFER_TEXTURE_RAW_RG32));
+   nir_def *rg32_val = emit_raw_format_load_ex(b, base, view_coord, 2,
+                                               eff_read_mask, zero, one, true,
+                                               access);
+   nir_push_else(b, rg32_if);
+
+   nir_def *rgba_val = emit_raw_format_load_ex(b, base, view_coord, 4,
+                                               eff_read_mask, zero, one, true,
+                                               access);
+
+   nir_pop_if(b, rg32_if);
+   nir_def *res = nir_if_phi(b, rg32_val, rgba_val);
+
+   nir_pop_if(b, r32_if);
+   return nir_if_phi(b, r32_val, res);
+}
+
+static void
+record_cf_calls(nir_cf_node *node, struct set *dst)
+{
+   if (!dst)
+      return;
+   nir_foreach_block_in_cf_node(block, node) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_call)
+            _mesa_set_add(dst, instr);
+      }
+   }
+}
+
+static void
+record_new_block_calls(nir_block *block, nir_instr *prev, struct set *dst)
+{
+   if (!dst)
+      return;
+   for (nir_instr *it = prev ? nir_instr_next(prev) : nir_block_first_instr(block);
+        it != NULL; it = nir_instr_next(it)) {
+      if (it->type == nir_instr_type_call)
+         _mesa_set_add(dst, it);
+   }
+}
+
+/* Lower eligible storage texel buffer loads and stores to raw device memory
+ * BEFORE fence_image() and fence_image_atomics():
+ *  - Non-sparse identity-swizzle 32-bit R32/RG32/RGBA32 views lower directly
+ *    to load_global/store_global (coherent device memory, skipping 2D coord
+ *    folding, tail offset, texture/PBE units, and PBE->tex fences, while
+ *    sharing the device-memory cache domain with image atomics).
+ *  - Views past 2^28 texels (RAW_LONG_*) share the same raw-word and address
+ *    loads and lower via libagx_buffer_raw_{load,store}.
+ *  - Non-32-bit, sparse, and null views fall through untouched in the else
+ *    branch for fence_image(), fence_image_atomics(), and lower_buffer_image().
+ */
+static bool
+lower_buffer_image_raw(nir_shader *s,
+                       const struct agx_texture_lower_options *options,
+                       struct agx_raw_buffer_fence_info *fence_info,
+                       struct hash_table *fallbacks)
+{
+   if (!options || !options->buffer_metadata || options->buffer_metadata_cb)
+      return false;
+
+   bool progress = false;
+   nir_foreach_function_impl(impl, s) {
+      struct util_dynarray candidates;
+      util_dynarray_init(&candidates, NULL);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_bindless_image_load &&
+                intr->intrinsic != nir_intrinsic_bindless_image_sparse_load &&
+                intr->intrinsic != nir_intrinsic_bindless_image_store)
+               continue;
+            if (nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF)
+               continue;
+            if (nir_intrinsic_access(intr) & ACCESS_ATOMIC)
+               continue;
+            util_dynarray_append(&candidates, intr);
+         }
+      }
+
+      bool impl_progress = false;
+      util_dynarray_foreach(&candidates, nir_intrinsic_instr *, p) {
+         nir_intrinsic_instr *intr = *p;
+         const bool store = intr->intrinsic == nir_intrinsic_bindless_image_store;
+         const bool sparse =
+            intr->intrinsic == nir_intrinsic_bindless_image_sparse_load;
+         const unsigned data_bits =
+            store ? nir_src_bit_size(intr->src[3]) : intr->def.bit_size;
+         if (data_bits > 32)
+            continue;
+
+         const enum pipe_format format = nir_intrinsic_format(intr);
+         const nir_alu_type data_type =
+            store ? nir_intrinsic_src_type(intr) : nir_intrinsic_dest_type(intr);
+         const enum gl_access_qualifier intr_access = nir_intrinsic_access(intr);
+         const unsigned data_comps =
+            store ? 4 : intr->def.num_components - (sparse ? 1 : 0);
+         const unsigned eff_read_mask =
+            store ? 0
+            : (intr_access & ACCESS_VOLATILE)
+               ? BITFIELD_MASK(data_comps)
+               : (nir_def_components_read(&intr->def) &
+                  BITFIELD_MASK(data_comps));
+
+         const uint32_t fixed_raw_kind = agx_texel_buffer_fast_raw_kind(format);
+         bool allow_fast_raw =
+            data_bits == 32 &&
+            (format == PIPE_FORMAT_NONE ||
+             fixed_raw_kind != AGX_G17P_BUFFER_TEXTURE_RAW_NONE);
+         /* Formatless loads that read .w need a known base type to supply 1.0f
+          * vs 1 for missing alpha channels on R32/RG32 views. */
+         if (allow_fast_raw && !store && format == PIPE_FORMAT_NONE &&
+             data_type == nir_type_invalid && (eff_read_mask & 0x8u))
+            allow_fast_raw = false;
+
+         const uint32_t format_long_kind =
+            format == PIPE_FORMAT_NONE ? 0 : agx_texel_buffer_long_kind(format);
+         const bool may_be_long =
+            !options->no_long_buffer &&
+            agx_texel_buffer_access_may_be_long(data_type, data_bits, format);
+
+         if (!allow_fast_raw && !may_be_long)
+            continue;
+
+         nir_builder b = nir_builder_at(nir_before_instr(&intr->instr));
+         nir_def *view_coord = nir_channel(&b, intr->src[1].ssa, 0);
+         const bool known_in_bounds = (intr_access & ACCESS_IN_BOUNDS) != 0;
+
+         nir_def *desc =
+            nir_load_from_texture_handle_agx(&b, intr->src[0].ssa);
+         if (store)
+            desc = storage_field_from_pbe(&b, desc,
+                                          options->descriptor_generation, 0);
+
+         nir_def *raw_word = load_buffer_metadata(
+            &b, desc, AGX_G17P_BUFFER_TEXTURE_RGB32_OFFSET, 32);
+         nir_def *raw_base = load_buffer_metadata(
+            &b, desc, AGX_G17P_BUFFER_TEXTURE_ADDRESS_OFFSET, 64);
+
+         nir_def *is_fast_raw = NULL;
+         if (allow_fast_raw) {
+            static_assert(
+               AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32 == 2u &&
+                  AGX_G17P_BUFFER_TEXTURE_RAW_R32 == 3u &&
+                  AGX_G17P_BUFFER_TEXTURE_RAW_RG32 == 4u &&
+                  AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8 == 5u,
+               "fast raw 32-bit kinds must be contiguous [2..4]");
+            is_fast_raw =
+               fixed_raw_kind != AGX_G17P_BUFFER_TEXTURE_RAW_NONE
+                  ? nir_ieq_imm(&b, raw_word, fixed_raw_kind)
+                  : nir_ult_imm(
+                       &b,
+                       nir_iadd_imm(&b, raw_word,
+                                    -(int)AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32),
+                       3);
+         }
+
+         nir_def *is_long = NULL;
+         if (may_be_long) {
+            is_long =
+               format_long_kind
+                  ? nir_ieq_imm(&b, raw_word, format_long_kind)
+                  : nir_uge_imm(&b, raw_word,
+                                AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8);
+         }
+
+         nir_def *is_raw =
+            (is_fast_raw && is_long) ? nir_ior(&b, is_fast_raw, is_long)
+            : is_fast_raw            ? is_fast_raw
+                                     : is_long;
+
+         nir_def *size = known_in_bounds
+                            ? NULL
+                            : load_buffer_view_size(&b, desc, true, options);
+
+         nir_if *raw_if = nir_push_if(&b, is_raw);
+         if (fence_info && fence_info->no_hoist_ifs)
+            _mesa_set_add(fence_info->no_hoist_ifs, raw_if);
+
+         nir_def *raw_valid = size ? nir_ult(&b, view_coord, size) : NULL;
+
+         nir_if *long_if = NULL;
+         nir_def *long_val = NULL;
+         if (is_long) {
+            if (is_fast_raw)
+               long_if = nir_push_if(&b, is_long);
+
+            nir_def *long_kind =
+               format_long_kind ? nir_imm_int(&b, format_long_kind) : raw_word;
+            if (store) {
+               nir_if *ib = known_in_bounds ? NULL : nir_push_if(&b, raw_valid);
+               nir_block *cur_block = nir_cursor_current_block(b.cursor);
+               nir_instr *prev_instr = nir_block_last_instr(cur_block);
+               libagx_buffer_raw_store(
+                  &b, raw_base, view_coord, long_kind,
+                  nir_pad_vector_imm_int(&b, nir_u2u32(&b, intr->src[3].ssa), 0,
+                                         4));
+               if (ib) {
+                  nir_pop_if(&b, ib);
+                  record_cf_calls(&ib->cf_node,
+                                  fence_info ? fence_info->mem_writes : NULL);
+               } else {
+                  record_new_block_calls(
+                     cur_block, prev_instr,
+                     fence_info ? fence_info->mem_writes : NULL);
+               }
+            } else {
+               nir_def *raw4;
+               if (known_in_bounds) {
+                  nir_block *cur_block = nir_cursor_current_block(b.cursor);
+                  nir_instr *prev_instr = nir_block_last_instr(cur_block);
+                  raw4 =
+                     libagx_buffer_raw_load(&b, raw_base, view_coord, long_kind);
+                  record_new_block_calls(
+                     cur_block, prev_instr,
+                     fence_info ? fence_info->mem_reads : NULL);
+               } else {
+                  nir_if *ib = nir_push_if(&b, raw_valid);
+                  nir_def *v =
+                     libagx_buffer_raw_load(&b, raw_base, view_coord, long_kind);
+                  nir_push_else(&b, ib);
+                  nir_def *z = nir_imm_zero(&b, 4, 32);
+                  nir_pop_if(&b, ib);
+                  record_cf_calls(&ib->cf_node,
+                                  fence_info ? fence_info->mem_reads : NULL);
+                  raw4 = nir_if_phi(&b, v, z);
+               }
+               nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+               for (unsigned i = 0; i < data_comps; ++i)
+                  comps[i] =
+                     nir_u2uN(&b, nir_channel(&b, raw4, i), intr->def.bit_size);
+               if (sparse)
+                  comps[data_comps] =
+                     nir_imm_intN_t(&b, AGX_RESIDENT, intr->def.bit_size);
+               long_val = nir_vec(&b, comps, intr->def.num_components);
+            }
+
+            if (long_if)
+               nir_push_else(&b, long_if);
+         }
+
+         nir_def *fast_val = NULL;
+         if (is_fast_raw) {
+            if (store) {
+               const enum gl_access_qualifier store_access =
+                  intr_access &
+                  ~(ACCESS_BUFFER_AGX | ACCESS_CAN_SPECULATE |
+                    ACCESS_CAN_REORDER);
+               nir_if *ib = known_in_bounds ? NULL : nir_push_if(&b, raw_valid);
+               emit_fast_raw_storage_buffer_store(
+                  &b, raw_base, view_coord, raw_word, fixed_raw_kind,
+                  intr->src[3].ssa, store_access,
+                  fence_info ? fence_info->mem_writes : NULL);
+               if (ib)
+                  nir_pop_if(&b, ib);
+            } else {
+               const enum gl_access_qualifier load_access =
+                  intr_access & ~(ACCESS_BUFFER_AGX | ACCESS_CAN_SPECULATE);
+               const bool is_float = image_buffer_is_float(intr, false);
+               nir_def *raw4;
+               if (known_in_bounds) {
+                  raw4 = emit_fast_raw_storage_buffer_load(
+                     &b, raw_base, view_coord, raw_word, fixed_raw_kind,
+                     is_float, eff_read_mask, load_access);
+               } else {
+                  nir_if *ib = nir_push_if(&b, raw_valid);
+                  nir_def *in_val = emit_fast_raw_storage_buffer_load(
+                     &b, raw_base, view_coord, raw_word, fixed_raw_kind,
+                     is_float, eff_read_mask, load_access);
+                  nir_push_else(&b, ib);
+                  nir_def *zero = nir_imm_int(&b, 0);
+                  nir_def *oob_a = zero;
+                  if (eff_read_mask & 0x8u) {
+                     nir_def *one =
+                        is_float ? nir_imm_float(&b, 1.0f) : nir_imm_int(&b, 1);
+                     if (fixed_raw_kind == AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32)
+                        oob_a = zero;
+                     else if (fixed_raw_kind != AGX_G17P_BUFFER_TEXTURE_RAW_NONE)
+                        oob_a = one;
+                     else
+                        oob_a = nir_bcsel(
+                           &b,
+                           nir_ieq_imm(&b, raw_word,
+                                       AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32),
+                           zero, one);
+                  }
+                  nir_def *oob_val = nir_vec4(&b, zero, zero, zero, oob_a);
+                  nir_pop_if(&b, ib);
+                  raw4 = nir_if_phi(&b, in_val, oob_val);
+               }
+
+               nir_def *res = nir_trim_vector(&b, raw4, data_comps);
+               if (sparse)
+                  res = nir_pad_vector_imm_int(&b, res, AGX_RESIDENT,
+                                               intr->def.num_components);
+               fast_val = res;
+            }
+         }
+
+         nir_def *raw_res = fast_val;
+         if (long_if) {
+            nir_pop_if(&b, long_if);
+            if (!store)
+               raw_res = nir_if_phi(&b, long_val, fast_val);
+         } else if (is_long && !is_fast_raw) {
+            raw_res = long_val;
+         }
+
+         nir_push_else(&b, raw_if);
+         nir_instr_remove(&intr->instr);
+         nir_builder_instr_insert(&b, &intr->instr);
+         nir_block *else_block = nir_cursor_current_block(b.cursor);
+         if (fallbacks)
+            _mesa_hash_table_insert(fallbacks, intr, size);
+         nir_pop_if(&b, raw_if);
+
+         if (!store) {
+            nir_def *loaded = nir_if_phi(&b, raw_res, &intr->def);
+            nir_def_rewrite_uses(&intr->def, loaded);
+            nir_phi_src *else_src =
+               nir_phi_get_src_from_block(nir_def_as_phi(loaded), else_block);
+            nir_src_rewrite(&else_src->src, &intr->def);
+         }
+
+         impl_progress = true;
+      }
+
+      util_dynarray_fini(&candidates);
+      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+   }
+
+   return progress;
 }
 
 static nir_def *
@@ -3161,7 +3735,14 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
    const enum pipe_format format = nir_intrinsic_format(intr);
    const uint32_t format_kind =
       format == PIPE_FORMAT_NONE ? 0 : agx_texel_buffer_long_kind(format);
-   if (buffer_metadata && rw && !(options && options->no_long_buffer) &&
+   struct hash_entry *raw_entry =
+      options->raw_buffer_fallbacks
+         ? _mesa_hash_table_search(options->raw_buffer_fallbacks, intr)
+         : NULL;
+   const bool handled_raw = raw_entry != NULL;
+   nir_def *precomputed_size = handled_raw ? raw_entry->data : NULL;
+   if (!handled_raw && buffer_metadata && rw &&
+       !(options && options->no_long_buffer) &&
        agx_texel_buffer_access_may_be_long(data_type, data_bits, format)) {
       nir_def *desc = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
       /* A store's handle addresses the PBE, as below. */
@@ -3185,7 +3766,9 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
          nir_def *desc = nir_load_from_texture_handle_agx(b, intr->src[0].ssa);
          if (!known_in_bounds) {
             nir_def *size =
-               load_buffer_view_size(b, desc, buffer_metadata, options);
+               precomputed_size
+                  ? precomputed_size
+                  : load_buffer_view_size(b, desc, buffer_metadata, options);
             oob = nir_uge(b, view_coord, size);
          }
 
@@ -3220,7 +3803,9 @@ lower_buffer_image(nir_builder *b, nir_intrinsic_instr *intr,
 
          if (!known_in_bounds) {
             nir_def *size =
-               load_buffer_view_size(b, tex_desc, buffer_metadata, options);
+               precomputed_size
+                  ? precomputed_size
+                  : load_buffer_view_size(b, tex_desc, buffer_metadata, options);
             oob = nir_uge(b, view_coord, size);
          }
 
@@ -4629,12 +5214,30 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
       [nir_tex_src_sampler_offset] = {true, 16},
    };
 
+   /* Lower non-sparse 32-bit storage texel buffers (and > 2^28 long views) to
+    * raw device memory before inserting image fences so the fast path skips
+    * PBE->tex fences and shares the device-memory domain with image atomics.
+    */
+   struct agx_raw_buffer_fence_info raw_fence_info = {0};
+   if (buffer_metadata && !buffer_metadata_cb) {
+      raw_fence_info.mem_writes = _mesa_pointer_set_create(NULL);
+      raw_fence_info.mem_reads = _mesa_pointer_set_create(NULL);
+      raw_fence_info.no_hoist_ifs = _mesa_pointer_set_create(NULL);
+      options.raw_buffer_fallbacks = _mesa_pointer_hash_table_create(NULL);
+      NIR_PASS(progress, s, lower_buffer_image_raw, &options, &raw_fence_info,
+               options.raw_buffer_fallbacks);
+   }
+
    /* Insert fences before lowering image atomics, since image atomics need
     * different fencing than other image operations.
     */
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, fence_image,
             nir_metadata_control_flow, NULL);
-   NIR_PASS(progress, s, fence_image_atomics, is_image_atomic);
+   NIR_PASS(progress, s, fence_image_atomics_ex, is_image_atomic,
+            raw_fence_info.mem_writes ? &raw_fence_info : NULL);
+   _mesa_set_destroy(raw_fence_info.mem_writes, NULL);
+   _mesa_set_destroy(raw_fence_info.mem_reads, NULL);
+   _mesa_set_destroy(raw_fence_info.no_hoist_ifs, NULL);
 
    NIR_PASS(progress, s, nir_shader_intrinsics_pass,
             lower_bindless_image_atomic64_load_store, nir_metadata_none,
@@ -4650,6 +5253,8 @@ lower_texture(nir_shader *s, unsigned generation, bool buffer_metadata,
    NIR_PASS(progress, s, nir_shader_intrinsics_pass, legalize_image_lod,
             nir_metadata_control_flow, NULL);
    NIR_PASS(progress, s, lower_images_pass, &options);
+   _mesa_hash_table_destroy(options.raw_buffer_fallbacks, NULL);
+   options.raw_buffer_fallbacks = NULL;
    /* Widen 16-bit texture coordinates, comparators, offsets, and gradients
     * (e.g. from GLES mediump lowering) to 32-bit before any texture pass
     * compares them against 32-bit sizes, packs bank-6 offsets, or calls
