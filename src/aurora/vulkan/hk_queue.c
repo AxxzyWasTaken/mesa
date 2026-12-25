@@ -347,6 +347,46 @@ hk_queue_waits_known_internal(const struct hk_queue *queue,
           queue->waits_known_internal_wait_count == submit->wait_count;
 }
 
+static inline bool
+hk_queue_waits_classified(const struct hk_queue *queue,
+                          const struct vk_queue_submit *submit)
+{
+   return queue->waits_classified_active &&
+          queue->waits_known_internal_waits == submit->waits &&
+          queue->waits_known_internal_wait_count == submit->wait_count;
+}
+
+static bool hk_wait_host_or_gpu_internal(struct hk_device *dev,
+                                         const struct vk_sync_wait *wait);
+static bool hk_submit_waits_host_or_gpu_internal(
+   struct hk_device *dev, const struct vk_queue_submit *submit);
+
+static inline bool
+hk_queue_submit_waits_internal(struct hk_device *dev,
+                               const struct hk_queue *queue,
+                               const struct vk_queue_submit *submit)
+{
+   if (!submit || !submit->wait_count)
+      return true;
+   if (hk_queue_waits_known_internal(queue, submit))
+      return true;
+   if (hk_queue_waits_classified(queue, submit))
+      return false;
+   return hk_submit_waits_host_or_gpu_internal(dev, submit);
+}
+
+static inline bool
+hk_queue_wait_is_internal(struct hk_device *dev, const struct hk_queue *queue,
+                          const struct vk_queue_submit *submit,
+                          uint32_t wait_index)
+{
+   if (hk_queue_waits_known_internal(queue, submit))
+      return true;
+   if (hk_queue_waits_classified(queue, submit) && wait_index < 64)
+      return (queue->waits_internal_mask & BITFIELD64_BIT(wait_index)) != 0;
+   return hk_wait_host_or_gpu_internal(dev, &submit->waits[wait_index]);
+}
+
 static bool
 hk_queue_query_syncobj_done(struct hk_device *dev, struct hk_queue *queue,
                             uint64_t *done_out)
@@ -521,37 +561,179 @@ hk_wait_host_or_gpu_internal(struct hk_device *dev,
    return drmSyncobjWait(dev->dev.fd, &handle, 1, 0, 0, NULL) == 0;
 }
 
+/* Classify submit->waits[] in a single pass with batched gpu_waits lock
+ * acquisition, batched timeline drmSyncobjQuery, and (when check_materialized
+ * is true) batched DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE probing strictly on
+ * waits that are not already host-signalled or GPU-internal. */
+static void
+hk_submit_classify_waits(struct hk_device *dev,
+                         const struct vk_queue_submit *submit,
+                         bool check_materialized, bool *has_external_out,
+                         bool *has_unmaterialized_out,
+                         uint64_t *internal_mask_out)
+{
+   bool has_external = false;
+   bool has_unmaterialized = false;
+   uint64_t internal_mask = 0;
+
+   if (!submit || !submit->wait_count)
+      goto out;
+
+   const bool need_mask = internal_mask_out != NULL;
+   for (uint32_t base = 0; base < submit->wait_count; base += 64) {
+      const uint32_t n = MIN2(submit->wait_count - base, 64u);
+      const struct vk_sync_wait *waits = &submit->waits[base];
+
+      struct hk_gpu_wait_class gw_class[64];
+      hk_gpu_waits_classify_waits(dev, n, waits, gw_class);
+
+      uint8_t state[64]; /* 0 = pending timeline query, 1 = internal, 2 = external */
+      uint32_t tl_handles[64];
+      uint8_t tl_idx[64];
+      uint32_t tl_count = 0;
+
+      for (uint32_t k = 0; k < n; ++k) {
+         const struct vk_sync_wait *w = &waits[k];
+         struct vk_sync *sync = w->sync;
+         if (!sync) {
+            state[k] = 2;
+         } else if (gw_class[k].flags & HK_GPU_WAIT_CLASS_GPU_SUBMITTED) {
+            state[k] = 1;
+         } else if (!vk_sync_type_is_drm_syncobj(sync->type)) {
+            state[k] = 2;
+         } else {
+            uint32_t handle = vk_sync_as_drm_syncobj(sync)->syncobj;
+            if (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) {
+               if (w->wait_value == 0 ||
+                   vk_drm_syncobj_host_seq_is_signaled(&dev->vk, sync,
+                                                       w->wait_value)) {
+                  state[k] = 1;
+               } else if (vk_sync_is_private(sync) &&
+                          w->wait_value <=
+                             p_atomic_read_u64(&sync->cpu_signaled_value) &&
+                          (!p_atomic_read(&sync->has_gpu_signal) ||
+                           ((gw_class[k].flags &
+                             HK_GPU_WAIT_CLASS_HAS_GPU_MAX) &&
+                            (gw_class[k].gpu_max == 0 ||
+                             vk_drm_syncobj_host_seq_is_signaled(
+                                &dev->vk, sync, gw_class[k].gpu_max))))) {
+                  state[k] = 1;
+               } else {
+                  state[k] = 0;
+                  tl_handles[tl_count] = handle;
+                  tl_idx[tl_count] = (uint8_t)k;
+                  tl_count++;
+               }
+            } else {
+               const enum vk_host_seq_status hs =
+                  vk_drm_syncobj_host_seq_query_sync(&dev->vk, sync, 0);
+               if (hs == VK_HOST_SEQ_PASSED)
+                  state[k] = 1;
+               else if (hs == VK_HOST_SEQ_PENDING)
+                  state[k] = 2;
+               else
+                  state[k] =
+                     (drmSyncobjWait(dev->dev.fd, &handle, 1, 0, 0, NULL) == 0)
+                        ? 1
+                        : 2;
+            }
+         }
+
+         if (state[k] == 2 && !check_materialized && !need_mask) {
+            has_external = true;
+            goto out;
+         }
+      }
+
+      if (tl_count > 0) {
+         uint64_t tl_points[64];
+         if (drmSyncobjQuery(dev->dev.fd, tl_handles, tl_points, tl_count) ==
+             0) {
+            for (uint32_t j = 0; j < tl_count; ++j) {
+               const uint32_t k = tl_idx[j];
+               state[k] = (tl_points[j] >= waits[k].wait_value) ? 1 : 2;
+            }
+         } else if (tl_count > 1) {
+            for (uint32_t j = 0; j < tl_count; ++j) {
+               const uint32_t k = tl_idx[j];
+               uint64_t point = 0;
+               state[k] =
+                  (drmSyncobjQuery(dev->dev.fd, &tl_handles[j], &point, 1) ==
+                      0 &&
+                   point >= waits[k].wait_value)
+                     ? 1
+                     : 2;
+            }
+         } else {
+            state[tl_idx[0]] = 2;
+         }
+      }
+
+      uint32_t mat_handles[64];
+      uint64_t mat_points[64];
+      uint32_t mat_count = 0;
+      bool chunk_non_drm_external = false;
+
+      for (uint32_t k = 0; k < n; ++k) {
+         if (state[k] == 1) {
+            if (base == 0)
+               internal_mask |= BITFIELD64_BIT(k);
+            continue;
+         }
+
+         has_external = true;
+         if (!check_materialized || has_unmaterialized ||
+             chunk_non_drm_external)
+            continue;
+
+         const struct vk_sync_wait *w = &waits[k];
+         struct vk_sync *sync = w->sync;
+         if (!sync || !vk_sync_type_is_drm_syncobj(sync->type)) {
+            chunk_non_drm_external = true;
+            continue;
+         }
+         mat_handles[mat_count] = vk_sync_as_drm_syncobj(sync)->syncobj;
+         mat_points[mat_count] =
+            (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) ? w->wait_value : 0;
+         mat_count++;
+      }
+
+      if (chunk_non_drm_external) {
+         has_unmaterialized = true;
+      } else if (mat_count > 0) {
+         /* DRM_IOCTL_SYNCOBJ_WAIT rejects WAIT_AVAILABLE, so binary syncobjs
+          * also use the timeline ioctl at point 0: any fence they hold
+          * satisfies it. Pass WAIT_ALL when checking multiple waits together
+          * so every external wait must hold a materialized fence. */
+         const unsigned flags =
+            DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE |
+            (mat_count > 1 ? DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL : 0);
+         if (drmSyncobjTimelineWait(dev->dev.fd, mat_handles, mat_points,
+                                    mat_count, 0, flags, NULL) != 0)
+            has_unmaterialized = true;
+      }
+
+      if (has_external && (!check_materialized || has_unmaterialized) &&
+          (!need_mask || base >= 64))
+         break;
+   }
+
+out:
+   if (has_external_out)
+      *has_external_out = has_external;
+   if (has_unmaterialized_out)
+      *has_unmaterialized_out = has_unmaterialized;
+   if (internal_mask_out)
+      *internal_mask_out = internal_mask;
+}
+
 static bool
 hk_submit_waits_host_or_gpu_internal(struct hk_device *dev,
                                      const struct vk_queue_submit *submit)
 {
-   for (unsigned i = 0; i < submit->wait_count; ++i) {
-      if (!hk_wait_host_or_gpu_internal(dev, &submit->waits[i]))
-         return false;
-   }
-   return true;
-}
-
-/* True iff the kernel already has a fence for this wait, signalled or not.
- * The work behind the fence is then submitted, and nothing the host does from
- * now on can hold it back, except vkSetEvent() (pending_host_wait_point). An
- * error counts as no.
- *
- * DRM_IOCTL_SYNCOBJ_WAIT rejects WAIT_AVAILABLE, so binary syncobjs also use
- * the timeline ioctl, at point 0: any fence they hold satisfies it. */
-static bool
-hk_wait_is_materialized(struct hk_device *dev, const struct vk_sync_wait *wait)
-{
-   struct vk_sync *sync = wait->sync;
-   if (!sync || !vk_sync_type_is_drm_syncobj(sync->type))
-      return false;
-
-   uint32_t handle = vk_sync_as_drm_syncobj(sync)->syncobj;
-   uint64_t point =
-      (vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE) ? wait->wait_value : 0;
-   return drmSyncobjTimelineWait(dev->dev.fd, &handle, &point, 1, 0,
-                                 DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
-                                 NULL) == 0;
+   bool has_external = false;
+   hk_submit_classify_waits(dev, submit, false, &has_external, NULL, NULL);
+   return !has_external;
 }
 
 bool
@@ -571,7 +753,7 @@ hk_queue_track_external_waits(struct hk_device *dev, struct hk_queue *queue,
    uint64_t next_ext_pt = queue->drm.ext_wait_value;
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       const struct vk_sync_wait *wait = &submit->waits[i];
-      if (hk_wait_host_or_gpu_internal(dev, wait))
+      if (hk_queue_wait_is_internal(dev, queue, submit, i))
          continue;
       if (!wait->sync || !vk_sync_type_is_drm_syncobj(wait->sync->type) ||
           next_ext_pt == UINT64_MAX) {
@@ -677,12 +859,10 @@ queue_submit_empty(struct hk_device *dev, struct hk_queue *queue,
 
    /* Transfer unresolved waits into the dedicated empty-wait timeline so they
     * never chain onto queue->drm.syncobj's own in-flight GPU work. */
-   const bool waits_known_internal =
-      hk_queue_waits_known_internal(queue, submit);
    for (unsigned i = 0; i < submit->wait_count; ++i) {
       struct vk_sync_wait *wait = &submit->waits[i];
       const bool wait_internal =
-         waits_known_internal || hk_wait_host_or_gpu_internal(dev, wait);
+         hk_queue_wait_is_internal(dev, queue, submit, i);
       if (hk_gpu_waits_take(dev, NULL, wait->sync, wait->wait_value, NULL))
          continue;
 
@@ -7658,8 +7838,7 @@ queue_submit_recordings_inner(struct hk_device *dev, struct hk_queue *queue,
             if (hk_queue_has_pending_external_wait_for_qreset(dev, queue)) {
                if (unlikely(dev->host_qreset_stats))
                   p_atomic_inc(&dev->host_qreset_counters.fb_ext_wait);
-            } else if (!hk_queue_waits_known_internal(queue, submit) &&
-                       !hk_submit_waits_host_or_gpu_internal(dev, submit)) {
+            } else if (!hk_queue_submit_waits_internal(dev, queue, submit)) {
                if (unlikely(dev->host_qreset_stats))
                   p_atomic_inc(&dev->host_qreset_counters.fb_wait_pending);
             } else {
@@ -8015,13 +8194,10 @@ check_ts_aliases:
             }
 
             int fd = dev->dev.fd;
-            const bool waits_known_internal =
-               hk_queue_waits_known_internal(queue, submit);
             for (unsigned i = 0; i < submit->wait_count; ++i) {
                struct vk_sync_wait *wait = &submit->waits[i];
                const bool wait_internal =
-                  waits_known_internal ||
-                  hk_wait_host_or_gpu_internal(dev, wait);
+                  hk_queue_wait_is_internal(dev, queue, submit, i);
                if (hk_gpu_waits_take(dev, NULL, wait->sync, wait->wait_value,
                                      NULL))
                   continue;
@@ -8648,9 +8824,7 @@ check_ts_aliases:
       (submit->signal_count > 0 || heap_slots) &&
       hk_queue_has_pending_external_wait(dev, queue);
    const bool waits_gpu_internal =
-      !heap_slots_external &&
-      (hk_queue_waits_known_internal(queue, submit) ||
-       hk_submit_waits_host_or_gpu_internal(dev, submit));
+      !heap_slots_external && hk_queue_submit_waits_internal(dev, queue, submit);
    const bool pure_gpu_internal =
       !external_wait_in_flight && waits_gpu_internal && !any_uses_events && !bound;
 
@@ -8676,6 +8850,25 @@ check_ts_aliases:
       if (wait_skip)
          hk_submit_mark_skipped_timeline_waits(submit->waits,
                                                submit->wait_count, wait_skip);
+   }
+
+   bool wait_taken_stack[64];
+   bool *wait_taken_heap = NULL;
+   bool *wait_taken = NULL;
+   if (submit->wait_count > 0 &&
+       (submit->wait_count == 1 || wait_skip != NULL)) {
+      if (submit->wait_count <= ARRAY_SIZE(wait_taken_stack)) {
+         wait_taken = wait_taken_stack;
+      } else {
+         wait_taken_heap =
+            malloc(submit->wait_count * sizeof(*wait_taken_heap));
+         wait_taken = wait_taken_heap;
+      }
+      if (wait_taken) {
+         hk_gpu_waits_take_batch(dev, gpu_waits ? queue : NULL,
+                                 submit->wait_count, submit->waits, wait_skip,
+                                 wait_floor, wait_taken);
+      }
    }
 
    bool wait_blocks_vtx = own_wait >= 0 || heap_slots_wait;
@@ -8715,9 +8908,11 @@ check_ts_aliases:
       /* Same-queue waits become prior floors. Without gpu_waits a binary
        * wait still consumes its record, and needs no input sync once its
        * producer has been observed complete. */
-      if (hk_gpu_waits_take(dev, gpu_waits ? queue : NULL,
-                            submit->waits[i].sync, submit->waits[i].wait_value,
-                            wait_floor))
+      if (likely(wait_taken != NULL)
+             ? wait_taken[i]
+             : hk_gpu_waits_take(dev, gpu_waits ? queue : NULL,
+                                 submit->waits[i].sync,
+                                 submit->waits[i].wait_value, wait_floor))
          continue;
 
       if (stages_block_vtx)
@@ -8725,6 +8920,7 @@ check_ts_aliases:
       asahi_fill_sync(&syncs[wait_count++], submit->waits[i].sync,
                       submit->waits[i].wait_value);
    }
+   free(wait_taken_heap);
    free(wait_skip_heap);
 
    for (unsigned i = 0; i < kernel_signal_count; ++i) {
@@ -10731,7 +10927,7 @@ hk_pack_atomics_allowed_cached(struct hk_device *dev, struct hk_queue *queue,
       if (hk_queue_has_pending_external_wait(dev, queue))
          return false;
       if (submit->wait_count > 0 &&
-          !hk_submit_waits_host_or_gpu_internal(dev, submit))
+          !hk_queue_submit_waits_internal(dev, queue, submit))
          return false;
    }
 
@@ -18147,8 +18343,7 @@ hk_queue_try_host_reset_submit(struct hk_device *dev, struct hk_queue *queue,
       return VK_SUCCESS;
    }
 
-   if (!hk_queue_waits_known_internal(queue, submit) &&
-       !hk_submit_waits_host_or_gpu_internal(dev, submit)) {
+   if (!hk_queue_submit_waits_internal(dev, queue, submit)) {
       if (unlikely(dev->host_qreset_stats))
          p_atomic_inc(&dev->host_qreset_counters.fb_wait_pending);
       if (unlikely(dev->frame_anatomy)) {
@@ -18489,28 +18684,13 @@ hk_device_has_unsignalled_wait(struct hk_device *dev, struct hk_queue *queue)
 /* Whether a wait is unsignalled and not proven to be for this device's own GPU
  * work. The wait may be materialized: something else can still write memory
  * before it signals, so host query resets, the purity of this submission's
- * signals and draw-input proofs need this, not
- * hk_submit_has_unmaterialized_wait(). */
+ * signals and draw-input proofs need this, not the unmaterialized check. */
 bool
 hk_submit_has_external_wait(struct hk_device *dev,
                             const struct vk_queue_submit *submit)
 {
    return submit && submit->wait_count > 0 &&
           !hk_submit_waits_host_or_gpu_internal(dev, submit);
-}
-
-/* Whether the signal of a wait may still be up to the host: the kernel has no
- * fence for it. */
-static bool
-hk_submit_has_unmaterialized_wait(struct hk_device *dev,
-                                  const struct vk_queue_submit *submit)
-{
-   for (unsigned i = 0; i < submit->wait_count; ++i) {
-      if (!hk_wait_is_materialized(dev, &submit->waits[i]) &&
-          !hk_wait_host_or_gpu_internal(dev, &submit->waits[i]))
-         return true;
-   }
-   return false;
 }
 
 /* Whether the host may still create a custom-border sampler, a minLod > base
@@ -18526,7 +18706,8 @@ hk_submit_forces_full_lazy_twins_flags(struct hk_device *dev,
                                        uint32_t submit_flags,
                                        bool *submit_has_host_wait_out,
                                        bool *submit_has_external_wait_out,
-                                       bool *submit_has_unmaterialized_wait_out)
+                                       bool *submit_has_unmaterialized_wait_out,
+                                       uint64_t *waits_internal_mask_out)
 {
    bool submit_has_host_wait = false;
    if (submit &&
@@ -18543,11 +18724,11 @@ hk_submit_forces_full_lazy_twins_flags(struct hk_device *dev,
    }
    /* Probe the waits before reading the pending points below: a wait that is
     * materialized by a submission with such a point then finds it. */
-   const bool submit_has_external_wait =
-      hk_submit_has_external_wait(dev, submit);
-   const bool submit_has_unmaterialized_wait =
-      submit_has_external_wait &&
-      hk_submit_has_unmaterialized_wait(dev, submit);
+   bool submit_has_external_wait = false;
+   bool submit_has_unmaterialized_wait = false;
+   hk_submit_classify_waits(dev, submit, true, &submit_has_external_wait,
+                            &submit_has_unmaterialized_wait,
+                            waits_internal_mask_out);
    if (submit_has_host_wait_out)
       *submit_has_host_wait_out = submit_has_host_wait;
    if (submit_has_external_wait_out)
@@ -18579,7 +18760,7 @@ hk_submit_forces_full_lazy_twins(struct hk_device *dev, struct hk_queue *queue,
 {
    return hk_submit_forces_full_lazy_twins_flags(
       dev, queue, submit, 0, submit_has_host_wait_out,
-      submit_has_external_wait_out, NULL);
+      submit_has_external_wait_out, NULL, NULL);
 }
 
 /* Single-pass entry scan over submit->command_buffers[]: detects any failed
@@ -18676,9 +18857,11 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    bool submit_has_host_wait = false;
    bool submit_has_external_wait = false;
    bool submit_has_unmaterialized_wait = false;
+   uint64_t waits_internal_mask = 0;
    const bool force_full_lazy_twins = hk_submit_forces_full_lazy_twins_flags(
       dev, queue, submit, submit_flags, &submit_has_host_wait,
-      &submit_has_external_wait, &submit_has_unmaterialized_wait);
+      &submit_has_external_wait, &submit_has_unmaterialized_wait,
+      &waits_internal_mask);
    struct hk_physical_device *pdev = hk_device_physical(dev);
    if (unlikely(force_full_lazy_twins ||
                 p_atomic_read(&pdev->border_emulation) ||
@@ -18714,8 +18897,10 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
    const uint64_t prev_timeline = queue->drm.timeline_value;
    bool untouched;
+   queue->waits_classified_active = (effective_submit == submit);
    queue->waits_known_internal_active =
       (effective_submit == submit) && !submit_has_external_wait;
+   queue->waits_internal_mask = waits_internal_mask;
    queue->waits_known_internal_waits = submit->waits;
    queue->waits_known_internal_wait_count = submit->wait_count;
    /* The host-event and semaphore checks that protect lazy twins exclude late
@@ -18723,11 +18908,16 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * unlike the twins it cannot run ahead of any external wait that has yet
     * to signal, even a materialized one. Keep the original LOAD if this
     * submission (including any segment) could wait for such a write.
-    * Never patch the recording: simultaneous submissions share it. */
-   queue->cover_inputs_ready = effective_submit == submit &&
-                               !force_full_lazy_twins &&
-                               !submit_has_external_wait &&
-                               !hk_device_has_unsignalled_wait(dev, queue);
+    * Never patch the recording: simultaneous submissions share it.
+    * Skip the cross-queue syncobj scan when no command buffer in this
+    * submission carries a cover consumer (cover draws, cover copies, or
+    * cover/affine fused copies). */
+   queue->cover_inputs_ready =
+      effective_submit == submit &&
+      (submit_flags & HK_CMD_SUBMIT_HAS_COVER_CONSUMERS) != 0 &&
+      !force_full_lazy_twins &&
+      !submit_has_external_wait &&
+      !hk_device_has_unsignalled_wait(dev, queue);
    struct hk_cover_shadow *pending_copies = NULL;
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_COVER_COPIES)) {
       for (uint32_t i = 0; i < submit->command_buffer_count; ++i)
@@ -18751,7 +18941,9 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    queue->cover_submit = NULL;
    hk_cover_finish_copies(pending_copies, result == VK_SUCCESS);
    queue->cover_inputs_ready = false;
+   queue->waits_classified_active = false;
    queue->waits_known_internal_active = false;
+   queue->waits_internal_mask = 0;
    queue->waits_known_internal_waits = NULL;
    queue->waits_known_internal_wait_count = 0;
    hk_g17p_storage_submit_retire(dev, queue, &storage_prep_ctx, result,

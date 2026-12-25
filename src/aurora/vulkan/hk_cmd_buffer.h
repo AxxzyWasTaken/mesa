@@ -5865,6 +5865,7 @@ enum hk_cmd_submit_flag {
    HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT = BITFIELD_BIT(12),
    HK_CMD_SUBMIT_HAS_RT_REPLAY       = BITFIELD_BIT(13),
    HK_CMD_SUBMIT_HAS_CCLEAR          = BITFIELD_BIT(14),
+   HK_CMD_SUBMIT_HAS_COVER_CONSUMERS = BITFIELD_BIT(15),
 };
 
 #define HK_CMD_SUBMIT_ALL_SLOW_MASK                                            \
@@ -5874,7 +5875,8 @@ enum hk_cmd_submit_flag {
     HK_CMD_SUBMIT_HAS_LEAD_TS |                                                \
     HK_CMD_SUBMIT_HAS_PURE_TS_QRESET | HK_CMD_SUBMIT_HAS_UNORDERED_TS |        \
     HK_CMD_SUBMIT_HAS_COVER_COPIES | HK_CMD_SUBMIT_HAS_ALIAS_HOST_WAIT |       \
-    HK_CMD_SUBMIT_HAS_RT_REPLAY | HK_CMD_SUBMIT_HAS_CCLEAR)
+    HK_CMD_SUBMIT_HAS_RT_REPLAY | HK_CMD_SUBMIT_HAS_CCLEAR |                   \
+    HK_CMD_SUBMIT_HAS_COVER_CONSUMERS)
 /* Consecutive tiled CopyBufferToImage regions dispatched together
  * (hk_cmd_meta.c). The 64-byte GPU descriptor entries live in
  * hk_cmd_buffer::tiled_upload_regions and are uploaded as one table when the

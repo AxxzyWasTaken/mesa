@@ -102,6 +102,52 @@ test_submit_flags(void)
    assert(feat_cb.submit_flags ==
           (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_RT_REPLAY));
 
+   /* Cover-consumer gating flag: cover_copies, cover_draw, and cover/affine
+    * fused copies set HK_CMD_SUBMIT_HAS_COVER_CONSUMERS; plain VDM/CDM and
+    * non-cover fused copies leave it clear. */
+   init_cmd(&feat_cb, &dev);
+   feat_cb.cover_copies.size = sizeof(uint64_t);
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_COVER_COPIES |
+           HK_CMD_SUBMIT_HAS_COVER_CONSUMERS));
+
+   struct hk_cs cov_cs = {.type = HK_CS_VDM, .stats = {.cmds = 1}};
+   cov_cs.cover_draw.depth = true;
+   init_cmd(&feat_cb, &dev);
+   list_addtail(&cov_cs.node, &feat_cb.control_streams);
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM |
+           HK_CMD_SUBMIT_HAS_COVER_CONSUMERS));
+
+   cov_cs.cover_draw.depth = false;
+   cov_cs.cover_draw.bg.usc = 0x1234;
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM |
+           HK_CMD_SUBMIT_HAS_COVER_CONSUMERS));
+
+   struct hk_fused_copy fc = {0};
+   cov_cs.cover_draw.bg.usc = 0;
+   cov_cs.fused_copy = &fc;
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM));
+
+   fc.has_cover_draw = true;
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM |
+           HK_CMD_SUBMIT_HAS_COVER_CONSUMERS));
+
+   fc.has_cover_draw = false;
+   fc.has_affine_ubo = true;
+   hk_cmd_buffer_finalize_submit_flags(&feat_cb);
+   assert(feat_cb.submit_flags ==
+          (HK_CMD_SUBMIT_FLAGS_VALID | HK_CMD_SUBMIT_HAS_VDM |
+           HK_CMD_SUBMIT_HAS_COVER_CONSUMERS));
+
    /* Deferred leading timestamp sets HAS_LEAD_TS. */
    struct hk_cs lead_cs = {
       .type = HK_CS_VDM,

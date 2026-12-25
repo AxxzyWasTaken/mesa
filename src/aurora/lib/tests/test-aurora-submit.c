@@ -4189,6 +4189,53 @@ test_g18_graphics_scratch(void)
    teardown_device_and_queue(&dev);
 }
 
+/* Verify agx_aurora_v2_unsupported_state() fast-path gating: succeeds when
+ * both DRM_AURORA_FEAT_SCRATCH_HELPERS and DRM_AURORA_FEAT_COMPUTE_RAY_QUERY
+ * are supported, and still refuses with EOPNOTSUPP without mutating the ring
+ * when either feature bit is missing. */
+static void
+test_unsupported_state_fastpath_gate(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   memset(&cs, 0, sizeof(cs));
+   struct drm_asahi_cmd_compute_with_prior c = {
+      .legacy = {
+         .cdm_ctrl_stream_base = 0x10000,
+         .cdm_ctrl_stream_end = 0x10080,
+         .helper = {.binary = 0x2000, .cfg = 0x40},
+      },
+      .scs_layout = 0x3000,
+   };
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+
+   /* Both features supported: fast-path skips pre-pass and submits cleanly. */
+   dev.aurora_v2->info.feat_compat |=
+      DRM_AURORA_FEAT_SCRATCH_HELPERS | DRM_AURORA_FEAT_COMPUTE_RAY_QUERY;
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.kick_calls == 1);
+
+   /* Missing SCRATCH_HELPERS only: refused with EOPNOTSUPP, no extra kick. */
+   dev.aurora_v2->info.feat_compat &= ~DRM_AURORA_FEAT_SCRATCH_HELPERS;
+   errno = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EOPNOTSUPP);
+   assert(m.kick_calls == 1);
+
+   /* Missing COMPUTE_RAY_QUERY only: refused with EOPNOTSUPP, no extra kick. */
+   dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_SCRATCH_HELPERS;
+   dev.aurora_v2->info.feat_compat &= ~DRM_AURORA_FEAT_COMPUTE_RAY_QUERY;
+   errno = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EOPNOTSUPP);
+   assert(m.kick_calls == 1);
+
+   teardown_device_and_queue(&dev);
+}
+
 int
 main(void)
 {
@@ -4243,6 +4290,7 @@ main(void)
    test_g18_hal400_features();
    test_g18_compute_resources();
    test_g18_graphics_scratch();
+   test_unsupported_state_fastpath_gate();
    printf("ok\n");
    return 0;
 }

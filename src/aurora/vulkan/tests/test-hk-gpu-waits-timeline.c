@@ -1059,6 +1059,146 @@ test_gpu_provenance_host_signal_and_toctou(void)
    free_fixture(f);
 }
 
+static void
+test_batched_classify_and_take(void)
+{
+   struct fixture *f = new_fixture();
+   f->pdev.syncobj_base_type.finish = vk_drm_syncobj_finish;
+   f->pdev.syncobj_sync_type.finish = vk_drm_syncobj_finish;
+   f->dev.gpu_waits.done_enabled = true;
+
+   struct vk_drm_syncobj tl_pure, tl_ext_cleared, tl_ext_pending, tl_host,
+      tl_tainted;
+   struct vk_sync bin_same = {.type = f->type};
+   struct vk_sync bin_other = {.type = f->type};
+   init_drm_timeline(f, &tl_pure, 0);
+   init_drm_timeline(f, &tl_ext_cleared, 0);
+   init_drm_timeline(f, &tl_ext_pending, 0);
+   init_drm_timeline(f, &tl_host, 0);
+   init_drm_timeline(f, &tl_tainted, 0);
+   T("init bin_same", f->type->init(&f->dev.vk, &bin_same, 0) == VK_SUCCESS);
+   T("init bin_other", f->type->init(&f->dev.vk, &bin_other, 0) == VK_SUCCESS);
+
+   /* tl_pure: pure GPU-internal signal at value 4 on q1 (VDM=10, CDM=20). */
+   submit_signal(f, &f->q1, 10, 20, &tl_pure.base, 4,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+
+   /* tl_ext_cleared: external at 3, then pure GPU at 8 -> cleared when query
+    * reports done >= 3. */
+   submit_signal(f, &f->q1, 11, 21, &tl_ext_cleared.base, 3,
+                 HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+   submit_signal(f, &f->q1, 12, 22, &tl_ext_cleared.base, 8,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+
+   /* tl_ext_pending: external at 9, pure GPU at 12 -> NOT cleared when query
+    * reports done == 5 (< 9). */
+   submit_signal(f, &f->q1, 13, 23, &tl_ext_pending.base, 9,
+                 HK_GPU_WAITS_ORDERED_ALL, VK_SUCCESS);
+   submit_signal(f, &f->q1, 14, 24, &tl_ext_pending.base, 12,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+
+   /* tl_host: host-signalled with no GPU signal -> not gpu_submitted, but
+    * gpu_max remains known (0) so private host-signal fast-paths still work. */
+   T("host signal tl_host",
+     f->type->signal(&f->dev.vk, &tl_host.base, 5) == VK_SUCCESS);
+
+   /* tl_tainted: permanently tainted -> neither gpu_submitted nor gpu_max. */
+   submit_signal(f, &f->q1, 15, 25, &tl_tainted.base, 3,
+                 HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL,
+                 VK_SUCCESS);
+   const struct vk_sync_signal taint_sig = {
+      .sync = &tl_tainted.base, .signal_value = 0,
+   };
+   hk_gpu_waits_taint_signals(&f->dev, 1, &taint_sig);
+
+   /* bin_same on q1 (VDM=30, CDM=40, point=1) pure GPU-internal; bin_other on
+    * q2 (VDM=50, CDM=60, point=2) non-pure. Non-zero queue_point is required
+    * for binary done-tag publication. */
+   {
+      f->q1.sync.submitted[HK_SYNC_VDM] = 30;
+      f->q1.sync.submitted[HK_SYNC_CDM] = 40;
+      const struct vk_sync_signal sig = {.sync = &bin_same, .signal_value = 0};
+      const uint64_t tok = hk_gpu_waits_begin_submit(&f->dev, 1, &sig);
+      hk_gpu_waits_end_submit(
+         &f->dev, &f->q1, tok, 1, &sig, VK_SUCCESS,
+         HK_GPU_WAITS_ORDERED_ALL | HK_GPU_WAITS_PURE_GPU_INTERNAL, 1);
+   }
+   {
+      f->q2.sync.submitted[HK_SYNC_VDM] = 50;
+      f->q2.sync.submitted[HK_SYNC_CDM] = 60;
+      const struct vk_sync_signal sig = {.sync = &bin_other, .signal_value = 0};
+      const uint64_t tok = hk_gpu_waits_begin_submit(&f->dev, 1, &sig);
+      hk_gpu_waits_end_submit(&f->dev, &f->q2, tok, 1, &sig, VK_SUCCESS,
+                              HK_GPU_WAITS_ORDERED_ALL, 2);
+   }
+
+   struct vk_sync_wait waits[7] = {
+      {.sync = &tl_pure.base, .wait_value = 4},
+      {.sync = &tl_ext_cleared.base, .wait_value = 8},
+      {.sync = &tl_ext_pending.base, .wait_value = 12},
+      {.sync = &tl_host.base, .wait_value = 5},
+      {.sync = &bin_same, .wait_value = 0},
+      {.sync = &bin_other, .wait_value = 0},
+      {.sync = &tl_tainted.base, .wait_value = 3},
+   };
+   struct hk_gpu_wait_class cls[7];
+   mock_query_done = 5;
+   mock_query_ret = 0;
+   mock_query_calls = 0;
+   mock_query_hook = NULL;
+   hk_gpu_waits_classify_waits(&f->dev, ARRAY_SIZE(waits), waits, cls);
+
+   T("batch classify: both pending timelines resolved in 1 drmSyncobjQuery",
+     mock_query_calls == 1);
+   T("batch classify: tl_pure is gpu_submitted with gpu_max=4",
+     (cls[0].flags & HK_GPU_WAIT_CLASS_GPU_SUBMITTED) &&
+        (cls[0].flags & HK_GPU_WAIT_CLASS_HAS_GPU_MAX) &&
+        cls[0].gpu_max == 4);
+   T("batch classify: tl_ext_cleared cleared by query (done=5 >= 3)",
+     (cls[1].flags & HK_GPU_WAIT_CLASS_GPU_SUBMITTED) &&
+        (cls[1].flags & HK_GPU_WAIT_CLASS_HAS_GPU_MAX) &&
+        cls[1].gpu_max == 8);
+   T("batch classify: tl_ext_pending stays external (done=5 < 9)",
+     !(cls[2].flags & HK_GPU_WAIT_CLASS_GPU_SUBMITTED) &&
+        (cls[2].flags & HK_GPU_WAIT_CLASS_HAS_GPU_MAX) &&
+        cls[2].gpu_max == 12);
+   T("batch classify: tl_host is not gpu_submitted and keeps gpu_max=0",
+     !(cls[3].flags & HK_GPU_WAIT_CLASS_GPU_SUBMITTED) &&
+        (cls[3].flags & HK_GPU_WAIT_CLASS_HAS_GPU_MAX) &&
+        cls[3].gpu_max == 0);
+   T("batch classify: bin_same is binary_gpu_only",
+     (cls[4].flags & HK_GPU_WAIT_CLASS_GPU_SUBMITTED) != 0);
+   T("batch classify: bin_other (non-pure) is not gpu_submitted",
+     (cls[5].flags & HK_GPU_WAIT_CLASS_GPU_SUBMITTED) == 0);
+   T("batch classify: tl_tainted has no gpu_submitted and no gpu_max",
+     cls[6].flags == 0);
+
+   /* Batched take on q1: skip index 0 (e.g. superseded duplicate timeline),
+    * take indices 1, 2, 6 (same-queue timelines), skip index 3 (host-only),
+    * take index 4 (same-queue binary VDM=30/CDM=40, consumes tag), do not take
+    * index 5 (other queue binary, still consumes tag). */
+   const bool skip[7] = {true, false, false, false, false, false, false};
+   bool taken[7] = {0};
+   uint64_t floor[HK_SYNC_NUM_SQ] = {0, 0};
+   hk_gpu_waits_take_batch(&f->dev, &f->q1, ARRAY_SIZE(waits), waits, skip,
+                           floor, taken);
+   T("batch take: skipped entry stays untaken", !taken[0]);
+   T("batch take: same-queue timelines and binary taken, host/other not",
+     taken[1] && taken[2] && !taken[3] && taken[4] && !taken[5] && taken[6]);
+   T("batch take: floor raised to max of taken waits (30, 40)",
+     floor[HK_SYNC_VDM] == 30 && floor[HK_SYNC_CDM] == 40);
+   /* Consumed binary tags must not trigger a second time. */
+   uint64_t floor2[HK_SYNC_NUM_SQ] = {0, 0};
+   T("batch take: binary tags consumed on both queues",
+     !hk_gpu_waits_take(&f->dev, &f->q1, &bin_same, 0, floor2) &&
+        !hk_gpu_waits_take(&f->dev, &f->q2, &bin_other, 0, floor2));
+
+   free_fixture(f);
+}
+
 int
 main(void)
 {
@@ -1077,6 +1217,7 @@ main(void)
    test_binary_unchanged();
    test_between_begin_and_end();
    test_gpu_provenance_host_signal_and_toctou();
+   test_batched_classify_and_take();
    printf("RESULT checks=%u failures=%u\n", checks, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

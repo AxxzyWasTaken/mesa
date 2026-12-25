@@ -145,10 +145,14 @@ static struct mock_syncobj syncobjs[256];
 static uint32_t next_syncobj;
 
 /* Zero-timeout WAIT_AVAILABLE calls, the last one's point, and an error for
- * them to return. */
+ * them to return. Also count query/wait/transfer calls to verify single-pass
+ * wait classification and cover-consumer gating. */
 static unsigned probe_calls;
 static uint64_t probe_point;
 static int probe_error;
+static unsigned query_calls;
+static unsigned wait_calls;
+static unsigned transfer_calls;
 
 static struct mock_syncobj *
 get_syncobj(uint32_t handle)
@@ -273,6 +277,7 @@ __wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
    (void)fd;
    (void)timeout_nsec;
    (void)first_signaled;
+   wait_calls++;
    if (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)
       return fail(EINVAL);
    return mock_wait(handles, NULL, num_handles, flags);
@@ -285,6 +290,7 @@ __wrap_drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point,
 {
    (void)fd;
    (void)flags;
+   transfer_calls++;
    const struct mock_syncobj src = *get_syncobj(src_handle);
    if (!point_available(&src, src_point))
       return fail(EINVAL);
@@ -299,6 +305,7 @@ __wrap_drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
                        uint32_t handle_count)
 {
    (void)fd;
+   query_calls++;
    for (uint32_t i = 0; i < handle_count; i++)
       points[i] = get_syncobj(handles[i])->signalled;
    return 0;
@@ -441,6 +448,9 @@ fixture_init(struct test_fixture *f)
    probe_calls = 0;
    probe_point = 0;
    probe_error = 0;
+   query_calls = 0;
+   wait_calls = 0;
+   transfer_calls = 0;
    forced_patches = 0;
    submit_count = 0;
    submit_errno = 0;
@@ -943,6 +953,139 @@ test_submit_host_event_wait(void)
    fixture_finish(&f);
 }
 
+static void
+test_submit_wait_classification_single_pass_and_cache(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   f.dev.host_qreset_enabled = true;
+   f.queue->drm.ext_wait_syncobj = new_syncobj();
+
+   struct recording r;
+   init_recording(&f, &r);
+   hk_cmd_buffer_finalize_submit_flags(&r.cmd);
+
+   /* 4 mixed waits: start all signalled (pure-internal), then exercise 2
+    * signalled + 2 materialized unsignalled external waits on both regular
+    * and empty submissions. */
+   struct vk_drm_syncobj s[4];
+   struct vk_sync_wait waits[4] = {
+      init_wait(&s[0], VK_SYNC_IS_TIMELINE, 2),
+      init_wait(&s[1], VK_SYNC_IS_TIMELINE, 4),
+      init_wait(&s[2], VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE, 7),
+      init_wait(&s[3], VK_SYNC_IS_SHAREABLE, 0),
+   };
+   signal_point(s[0].syncobj, 2);
+   signal_point(s[1].syncobj, 5);
+   signal_point(s[2].syncobj, 7);
+   syncobjs[s[3].syncobj].has_fence = true;
+   syncobjs[s[3].syncobj].fence_signalled = true;
+
+   /* Pure-internal mixed waits must classify in 1 batched timeline query + 1
+    * binary wait check and emit zero WAIT_AVAILABLE probes. */
+   query_calls = 0;
+   wait_calls = 0;
+   probe_calls = 0;
+   CHECK(submit_recording(&f, &r, ARRAY_SIZE(waits), waits) == VK_SUCCESS);
+   EXPECT(forced_patches == 0);
+   EXPECT(seen_known_internal);
+   EXPECT(query_calls == 1);
+   EXPECT(wait_calls == 1);
+   EXPECT(probe_calls == 0);
+
+   /* Switch waits 2 and 3 to materialized unsignalled external waits. */
+   struct vk_drm_syncobj ext_tl, ext_bin;
+   waits[2] = init_wait(&ext_tl, VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE, 7);
+   waits[3] = init_wait(&ext_bin, VK_SYNC_IS_SHAREABLE, 0);
+   publish_point(ext_tl.syncobj, 7);
+   syncobjs[ext_bin.syncobj].has_fence = true;
+
+   /* Regular recording submit: classify once (1 batched query for all 3
+    * timelines, 1 binary wait check, 1 batched WAIT_AVAILABLE probe for only
+    * the 2 external waits), and reuse the cached per-wait mask inside
+    * waits_gpu_internal and hk_queue_track_external_waits without re-probing. */
+   retire_queue(&f);
+   f.queue->drm.signalled_value = f.queue->drm.timeline_value;
+   query_calls = 0;
+   wait_calls = 0;
+   probe_calls = 0;
+   transfer_calls = 0;
+   CHECK(submit_recording(&f, &r, ARRAY_SIZE(waits), waits) == VK_SUCCESS);
+   EXPECT(forced_patches == 0);
+   EXPECT(!seen_known_internal);
+   EXPECT(query_calls == 1);
+   EXPECT(wait_calls == 1);
+   EXPECT(probe_calls == 1);
+   /* Only the 2 external waits (indices 2 and 3) are transferred to
+    * ext_wait_syncobj; indices 0 and 1 were skipped via waits_internal_mask. */
+   EXPECT(transfer_calls == 2);
+   EXPECT(f.queue->drm.ext_wait_value == 2);
+
+   /* Empty submit with the same mixed waits must also classify once and reuse
+    * the per-wait mask inside queue_submit_empty(). */
+   query_calls = 0;
+   wait_calls = 0;
+   probe_calls = 0;
+   CHECK(submit_recording(&f, NULL, ARRAY_SIZE(waits), waits) == VK_SUCCESS);
+   EXPECT(forced_patches == 0);
+   EXPECT(query_calls == 1);
+   EXPECT(wait_calls == 1);
+   EXPECT(probe_calls == 1);
+   EXPECT(f.queue->drm.empty_wait_external_point == 4);
+
+   vk_object_base_finish(&r.cmd.vk.base);
+   fixture_finish(&f);
+}
+
+static void
+test_cover_consumers_gates_unsignalled_wait_scan(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct recording r;
+   init_recording(&f, &r);
+   hk_cmd_buffer_finalize_submit_flags(&r.cmd);
+   EXPECT((r.cmd.submit_flags & HK_CMD_SUBMIT_HAS_COVER_CONSUMERS) == 0);
+
+   /* Arm an unsignalled materialized external wait on f.queue. */
+   struct vk_drm_syncobj s;
+   struct vk_sync_wait wait =
+      init_wait(&s, VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE, 5);
+   publish_point(s.syncobj, 5);
+   CHECK(submit_recording(&f, &r, 1, &wait) == VK_SUCCESS);
+   EXPECT(f.queue->drm.unsignalled_wait_point == f.queue->drm.timeline_value);
+
+   /* A finalized CB without cover consumers must skip
+    * hk_device_has_unsignalled_wait() completely (0 drmSyncobjQuery ioctls). */
+   query_calls = 0;
+   CHECK(submit_recording(&f, &r, 0, NULL) == VK_SUCCESS);
+   EXPECT(query_calls == 0);
+   EXPECT(!seen_cover_ready);
+
+   /* Adding a cover draw sets HK_CMD_SUBMIT_HAS_COVER_CONSUMERS, so
+    * hk_device_has_unsignalled_wait() runs and keeps cover_inputs_ready false
+    * while the external wait is pending, then true once retired. Mark the
+    * synthetic CS as a continued pass so hk_cover_cs_applies_ordered() does
+    * not dereference absent cover-draw vertex buffers once ready. */
+   r.cs.cover_draw.depth = true;
+   r.cs.m5_continued_pass = true;
+   hk_cmd_buffer_finalize_submit_flags(&r.cmd);
+   EXPECT((r.cmd.submit_flags & HK_CMD_SUBMIT_HAS_COVER_CONSUMERS) != 0);
+
+   query_calls = 0;
+   CHECK(submit_recording(&f, &r, 0, NULL) == VK_SUCCESS);
+   EXPECT(query_calls > 0);
+   EXPECT(!seen_cover_ready);
+
+   signal_point(s.syncobj, 5);
+   retire_queue(&f);
+   CHECK(submit_recording(&f, &r, 0, NULL) == VK_SUCCESS);
+   EXPECT(seen_cover_ready);
+
+   vk_object_base_finish(&r.cmd.vk.base);
+   fixture_finish(&f);
+}
+
 int
 main(void)
 {
@@ -959,6 +1102,10 @@ main(void)
        test_submit_materialized_empty_wait},
       {"submit with an unmaterialized wait", test_submit_unmaterialized_wait},
       {"submit with a host event wait", test_submit_host_event_wait},
+      {"single-pass wait classification and cache",
+       test_submit_wait_classification_single_pass_and_cache},
+      {"cover consumers gate unsignalled wait scan",
+       test_cover_consumers_gates_unsignalled_wait_scan},
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(tests); i++) {

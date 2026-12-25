@@ -1186,6 +1186,11 @@ static bool
 agx_aurora_v2_unsupported_state(const struct agx_aurora_v2_state *st,
                                 const uint8_t *ptr, const uint8_t *end)
 {
+   const uint64_t required = DRM_AURORA_FEAT_SCRATCH_HELPERS |
+                             DRM_AURORA_FEAT_COMPUTE_RAY_QUERY;
+   if ((st->info.feat_compat & required) == required)
+      return false;
+
    const bool helpers = st->info.feat_compat & DRM_AURORA_FEAT_SCRATCH_HELPERS;
    while (ptr + sizeof(struct drm_asahi_cmd_header) <= end) {
       struct drm_asahi_cmd_header hdr;
