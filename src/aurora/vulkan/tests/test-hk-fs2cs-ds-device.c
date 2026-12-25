@@ -65,15 +65,65 @@ static VkImage color_imgs[NUM_COLOR];
 static VkDeviceMemory color_mems[NUM_COLOR];
 static VkImageView color_views[NUM_COLOR];
 
-static VkImage ds_d32s8_img, ds_d32_img, ds_s8_img, ds_alias_img, ds_alias_twin;
-static VkDeviceMemory ds_d32s8_mem, ds_d32_mem, ds_s8_mem, ds_alias_mem;
+static VkImage ds_d32s8_img, ds_d16s8_img, ds_d32_img, ds_s8_img, ds_alias_img,
+   ds_alias_twin;
+static VkDeviceMemory ds_d32s8_mem, ds_d16s8_mem, ds_d32_mem, ds_s8_mem,
+   ds_alias_mem;
 static VkImageView ds_d32s8_view, ds_d32s8_d_view, ds_d32s8_s_view,
-   ds_d32_view, ds_s8_view, ds_alias_view;
+   ds_d16s8_view, ds_d32_view, ds_s8_view, ds_alias_view;
+static VkImage r8g8_src_img, r8g8_img;
+static VkDeviceMemory r8g8_src_mem, r8g8_mem;
+static VkImageView r8g8_src_view, r8g8_view;
+
+/* Float-output fragment shader sampling sampler2D at set=0, binding=0, paired
+ * with hk_fs2cs_order_vert for valid VK_FORMAT_R8G8_UNORM rendering.
+ * Compiled with glslangValidator -V --target-env vulkan1.2 -g0 -x:
+ *   #version 450
+ *   layout(set = 0, binding = 0) uniform sampler2D tex;
+ *   layout(location = 0) out vec4 out_col;
+ *   void main() {
+ *      vec2 uv = gl_FragCoord.xy * vec2(1.0 / 128.0);
+ *      out_col = texture(tex, uv) + vec4(0.125, 0.25, 0.0, 1.0);
+ *   } */
+static const uint32_t hk_fs2cs_ds_unorm_frag[] = {
+   0x07230203, 0x00010500, 0x0008000b, 0x00000021, 0x00000000, 0x00020011,
+   0x00000001, 0x0006000b, 0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e,
+   0x00000000, 0x0003000e, 0x00000000, 0x00000001, 0x0008000f, 0x00000004,
+   0x00000004, 0x6e69616d, 0x00000000, 0x0000000c, 0x00000013, 0x00000017,
+   0x00030010, 0x00000004, 0x00000007, 0x00040047, 0x0000000c, 0x0000000b,
+   0x0000000f, 0x00040047, 0x00000013, 0x0000001e, 0x00000000, 0x00040047,
+   0x00000017, 0x00000021, 0x00000000, 0x00040047, 0x00000017, 0x00000022,
+   0x00000000, 0x00020013, 0x00000002, 0x00030021, 0x00000003, 0x00000002,
+   0x00030016, 0x00000006, 0x00000020, 0x00040017, 0x00000007, 0x00000006,
+   0x00000002, 0x00040020, 0x00000008, 0x00000007, 0x00000007, 0x00040017,
+   0x0000000a, 0x00000006, 0x00000004, 0x00040020, 0x0000000b, 0x00000001,
+   0x0000000a, 0x0004003b, 0x0000000b, 0x0000000c, 0x00000001, 0x0004002b,
+   0x00000006, 0x0000000f, 0x3c000000, 0x0005002c, 0x00000007, 0x00000010,
+   0x0000000f, 0x0000000f, 0x00040020, 0x00000012, 0x00000003, 0x0000000a,
+   0x0004003b, 0x00000012, 0x00000013, 0x00000003, 0x00090019, 0x00000014,
+   0x00000006, 0x00000001, 0x00000000, 0x00000000, 0x00000000, 0x00000001,
+   0x00000000, 0x0003001b, 0x00000015, 0x00000014, 0x00040020, 0x00000016,
+   0x00000000, 0x00000015, 0x0004003b, 0x00000016, 0x00000017, 0x00000000,
+   0x0004002b, 0x00000006, 0x0000001b, 0x3e000000, 0x0004002b, 0x00000006,
+   0x0000001c, 0x3e800000, 0x0004002b, 0x00000006, 0x0000001d, 0x00000000,
+   0x0004002b, 0x00000006, 0x0000001e, 0x3f800000, 0x0007002c, 0x0000000a,
+   0x0000001f, 0x0000001b, 0x0000001c, 0x0000001d, 0x0000001e, 0x00050036,
+   0x00000002, 0x00000004, 0x00000000, 0x00000003, 0x000200f8, 0x00000005,
+   0x0004003b, 0x00000008, 0x00000009, 0x00000007, 0x0004003d, 0x0000000a,
+   0x0000000d, 0x0000000c, 0x0007004f, 0x00000007, 0x0000000e, 0x0000000d,
+   0x0000000d, 0x00000000, 0x00000001, 0x00050085, 0x00000007, 0x00000011,
+   0x0000000e, 0x00000010, 0x0003003e, 0x00000009, 0x00000011, 0x0004003d,
+   0x00000015, 0x00000018, 0x00000017, 0x0004003d, 0x00000007, 0x00000019,
+   0x00000009, 0x00050057, 0x0000000a, 0x0000001a, 0x00000018, 0x00000019,
+   0x00050081, 0x0000000a, 0x00000020, 0x0000001a, 0x0000001f, 0x0003003e,
+   0x00000013, 0x00000020, 0x000100fd, 0x00010038,
+};
 
 static VkSampler sampler;
 static VkDescriptorSetLayout dsl;
 static VkDescriptorPool dpool;
-static VkDescriptorSet ds_col_src, ds_stencil_src, ds_depth_src, ds_col_b;
+static VkDescriptorSet ds_col_src, ds_stencil_src, ds_depth_src, ds_col_b,
+   ds_r8g8_src, ds_r8g8_a;
 static VkPipelineLayout pipe_layout;
 
 enum pipe_kind {
@@ -85,14 +135,18 @@ enum pipe_kind {
    PIPE_D_BOUNDS,
    PIPE_S_EQUAL,
    PIPE_S_REPLACE,
+   PIPE_D_LESS_S_EQUAL,
    NUM_PIPES,
 };
 static VkPipeline pipes_d32s8[NUM_PIPES];
+static VkPipeline pipe_d16s8_s_equal;
 static VkPipeline pipe_depthless;
 static VkPipeline pipe_d32_off;
 static VkPipeline pipe_d32_less;
 static VkPipeline pipe_s8_off;
 static VkPipeline pipe_s8_equal;
+static VkPipeline pipe_s8_replace;
+static VkPipeline pipe_r8g8_s8_dyn;
 
 static VkShaderModule
 create_shader(const uint32_t *code, size_t size)
@@ -163,8 +217,9 @@ create_image_2d(VkFormat fmt, VkImageUsageFlags usage,
 }
 
 static VkPipeline
-create_ds_pipeline(VkShaderModule vs, VkShaderModule fs, VkFormat depth_fmt,
-                   VkFormat stencil_fmt, enum pipe_kind kind)
+create_ds_pipeline_ex(VkShaderModule vs, VkShaderModule fs, VkFormat color_fmt,
+                      VkFormat depth_fmt, VkFormat stencil_fmt,
+                      enum pipe_kind kind, bool dyn_stencil)
 {
    const VkPipelineShaderStageCreateInfo stages[] = {
       {
@@ -195,10 +250,17 @@ create_ds_pipeline(VkShaderModule vs, VkShaderModule fs, VkFormat depth_fmt,
    const VkDynamicState dyn_states[] = {
       VK_DYNAMIC_STATE_VIEWPORT,
       VK_DYNAMIC_STATE_SCISSOR,
+      VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
+      VK_DYNAMIC_STATE_STENCIL_OP,
+      VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+      VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+      VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+      VK_DYNAMIC_STATE_CULL_MODE,
+      VK_DYNAMIC_STATE_FRONT_FACE,
    };
    const VkPipelineDynamicStateCreateInfo dyn_ci = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-      .dynamicStateCount = ARRAY_SIZE(dyn_states),
+      .dynamicStateCount = dyn_stencil ? ARRAY_SIZE(dyn_states) : 2u,
       .pDynamicStates = dyn_states,
    };
    const VkPipelineRasterizationStateCreateInfo rs = {
@@ -267,6 +329,14 @@ create_ds_pipeline(VkShaderModule vs, VkShaderModule fs, VkFormat depth_fmt,
       ds.front.passOp = VK_STENCIL_OP_REPLACE;
       ds.back.passOp = VK_STENCIL_OP_REPLACE;
       break;
+   case PIPE_D_LESS_S_EQUAL:
+      ds.depthTestEnable = VK_TRUE;
+      ds.depthWriteEnable = VK_FALSE;
+      ds.depthCompareOp = VK_COMPARE_OP_LESS;
+      ds.stencilTestEnable = VK_TRUE;
+      ds.front.compareOp = VK_COMPARE_OP_EQUAL;
+      ds.back.compareOp = VK_COMPARE_OP_EQUAL;
+      break;
    default:
       CHECK(!"unexpected pipe_kind");
    }
@@ -276,11 +346,10 @@ create_ds_pipeline(VkShaderModule vs, VkShaderModule fs, VkFormat depth_fmt,
       .attachmentCount = 1,
       .pAttachments = &blend,
    };
-   const VkFormat cfmt = COLOR_FORMAT;
    const VkPipelineRenderingCreateInfo rendering = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
       .colorAttachmentCount = 1,
-      .pColorAttachmentFormats = &cfmt,
+      .pColorAttachmentFormats = &color_fmt,
       .depthAttachmentFormat = depth_fmt,
       .stencilAttachmentFormat = stencil_fmt,
    };
@@ -303,6 +372,14 @@ create_ds_pipeline(VkShaderModule vs, VkShaderModule fs, VkFormat depth_fmt,
    CHECK(PROC(CreateGraphicsPipelines)(device, VK_NULL_HANDLE, 1, &pci, NULL,
                                        &pipe) == VK_SUCCESS);
    return pipe;
+}
+
+static VkPipeline
+create_ds_pipeline(VkShaderModule vs, VkShaderModule fs, VkFormat depth_fmt,
+                   VkFormat stencil_fmt, enum pipe_kind kind)
+{
+   return create_ds_pipeline_ex(vs, fs, COLOR_FORMAT, depth_fmt, stencil_fmt,
+                                kind, false);
 }
 
 static VkCommandBuffer
@@ -926,8 +1003,9 @@ check_refusals(VkCommandPool pool)
       {VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_LOAD,
        PIPE_D_ALWAYS_WRITE},
       {VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_LOAD, PIPE_D_BOUNDS},
-      {VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_LOAD, PIPE_S_EQUAL},
       {VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_LOAD, PIPE_S_REPLACE},
+      {VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_LOAD,
+       PIPE_D_LESS_S_EQUAL},
    };
    for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
       VkCommandBuffer cb = begin_cb(pool);
@@ -1097,8 +1175,9 @@ check_refusals(VkCommandPool pool)
       PROC(FreeCommandBuffers)(device, pool, 1, &cb);
    }
 
-   /* Depth-only (D32_SFLOAT) and stencil-only (S8_UINT) active tests must be
-    * refused immediately at try_defer_draw() with zero mid-pass flushes. */
+   /* Depth-only (D32_SFLOAT) active depth test and stencil-only (S8_UINT)
+    * stencil write must be refused immediately at try_defer_draw() with zero
+    * mid-pass flushes. */
    for (unsigned which = 0; which < 2; ++which) {
       VkCommandBuffer cb = begin_cb(pool);
       VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
@@ -1121,8 +1200,8 @@ check_refusals(VkCommandPool pool)
                      VK_ATTACHMENT_STORE_OP_DONT_CARE,
                      VK_IMAGE_LAYOUT_UNDEFINED, ds_s8_view,
                      VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
-                     VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL, pipe_s8_equal,
-                     ds_col_src, 1);
+                     VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+                     pipe_s8_replace, ds_col_src, 1);
       }
       unsigned vdm = 0, cdm = 0;
       count_streams(cmd, &vdm, &cdm);
@@ -1367,6 +1446,787 @@ check_adversarial_contrasting_workloads(VkCommandPool pool)
       CHECK(vdm2->sync.dep[HK_SYNC_VDM].cut == vdm1);
       PROC(FreeCommandBuffers)(device, pool, 1, &cb);
    }
+
+   /* E. Stencil-write fast-refusal loop (64 passes): zero deferrals, zero
+    * mid-pass flushes, zero FS2CS compiles/hits. */
+   {
+      VkCommandBuffer cb = begin_cb(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const uint64_t hits_before = dev->fs2cs.stats.hits;
+      const uint64_t flush_before =
+         dev->fs2cs.stats.refusals[HK_FS2CS_REFUSE_FLUSHED_MIDPASS];
+      const uint64_t ds_ref_before =
+         dev->fs2cs.stats.refusals[HK_FS2CS_REFUSE_DEPTH_STENCIL];
+
+      for (unsigned it = 0; it < 64; ++it) {
+         record_pass(cb, color_views[it & 1 ? COL_B : COL_A], VK_NULL_HANDLE,
+                     VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                     VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                     VK_IMAGE_LAYOUT_UNDEFINED, ds_s8_view,
+                     VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+                     VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+                     pipe_s8_replace, ds_col_src, 1);
+      }
+      unsigned vdm = 0, cdm = 0;
+      count_streams(cmd, &vdm, &cdm);
+      CHECK(cdm == 0 && vdm == 64);
+      CHECK(dev->fs2cs.stats.hits == hits_before);
+      CHECK(dev->fs2cs.stats.refusals[HK_FS2CS_REFUSE_FLUSHED_MIDPASS] ==
+            flush_before);
+      CHECK(dev->fs2cs.stats.refusals[HK_FS2CS_REFUSE_DEPTH_STENCIL] ==
+            ds_ref_before + 64);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+}
+
+static void
+check_ro_stencil_wins_and_sync(VkCommandPool pool)
+{
+   /* 1. Read-only stencil admission across S8_UINT, D32_SFLOAT_S8_UINT
+    * (combined D+S view & stencil-only view), and D16_UNORM_S8_UINT. */
+   {
+      const struct {
+         VkImageView dview;
+         VkImageView sview;
+         VkPipeline pipe;
+      } cases[] = {
+         {VK_NULL_HANDLE, ds_s8_view, pipe_s8_equal},
+         {ds_d32s8_view, ds_d32s8_view, pipes_d32s8[PIPE_S_EQUAL]},
+         {VK_NULL_HANDLE, ds_d32s8_s_view, pipes_d32s8[PIPE_S_EQUAL]},
+         {ds_d16s8_view, ds_d16s8_view, pipe_d16s8_s_equal},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         VkCommandBuffer cb = begin_cb(pool);
+         VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+         const uint64_t hits_before = dev->fs2cs.stats.hits;
+
+         record_pass(
+            cb, color_views[COL_A], cases[i].dview,
+            cases[i].dview ? VK_ATTACHMENT_LOAD_OP_LOAD
+                           : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            cases[i].dview ? VK_ATTACHMENT_STORE_OP_STORE
+                           : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            cases[i].dview ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                           : VK_IMAGE_LAYOUT_UNDEFINED,
+            cases[i].sview, VK_ATTACHMENT_LOAD_OP_LOAD,
+            VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, cases[i].pipe,
+            ds_col_src, 1);
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+         unsigned vdm = 0, cdm = 0;
+         count_streams(cmd, &vdm, &cdm);
+         CHECK(vdm == 0 && cdm == 1);
+         CHECK(dev->fs2cs.stats.hits == hits_before + 1);
+         PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      }
+   }
+
+   /* 2. Roblox i=4 -> i=5 (CLEAR, R8G8) -> i=6 (LOAD, R8G8) -> VDM2 (write S)
+    * exact pass chain: verifies RAW VDM1->CDM wait, i=5+i=6 coalescing into
+    * 1 CDM stream, no bogus stencil write record in sync_pass_records,
+    * stencil tracked in read_img_bloom (not att_bloom), and WAR CDM->VDM2 wait. */
+   {
+      VkCommandBuffer cb = begin_cb(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const uint64_t hits_before = dev->fs2cs.stats.hits;
+      const uint64_t coal_before = dev->fs2cs.stats.coalesced;
+
+      /* i=4 (VDM1): clears & writes S8_UINT. */
+      record_pass(cb, color_views[COL_C], VK_NULL_HANDLE,
+                  VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                  VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED,
+                  ds_s8_view, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                  VK_ATTACHMENT_STORE_OP_STORE,
+                  VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL, pipe_s8_replace,
+                  ds_col_src, 1);
+      struct hk_cs *vdm1 =
+         list_last_entry(&cmd->control_streams, struct hk_cs, node);
+      CHECK(vdm1 && vdm1->type == HK_CS_VDM);
+
+      /* RAW barrier: LATE_FRAGMENT_TESTS (DS_WRITE) -> EARLY_FRAGMENT_TESTS (DS_READ). */
+      const VkImageMemoryBarrier2 raw_bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+         .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL,
+         .image = ds_s8_img,
+         .subresourceRange = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1},
+      };
+      PROC(CmdPipelineBarrier2)
+      (cb, &(VkDependencyInfo){
+              .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+              .imageMemoryBarrierCount = 1,
+              .pImageMemoryBarriers = &raw_bar,
+           });
+
+      /* i=5: r8g8 CLEAR + s8 read-only EQUAL (dynamic stencil state). */
+      const VkRenderingAttachmentInfo r8g8_clear = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = r8g8_view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo s8_ro = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = ds_s8_view,
+         .imageLayout = VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      };
+      const VkRenderingInfo ri5 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea.extent = {SIZE, SIZE},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &r8g8_clear,
+         .pStencilAttachment = &s8_ro,
+      };
+      PROC(CmdBeginRendering)(cb, &ri5);
+      PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            pipe_r8g8_s8_dyn);
+      set_viewport_scissor(cb, SIZE);
+      PROC(CmdSetCullMode)(cb, VK_CULL_MODE_NONE);
+      PROC(CmdSetFrontFace)(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+      PROC(CmdSetStencilTestEnable)(cb, VK_TRUE);
+      PROC(CmdSetStencilOp)(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                            VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                            VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL);
+      PROC(CmdSetStencilCompareMask)(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xff);
+      PROC(CmdSetStencilWriteMask)(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0x00);
+      PROC(CmdSetStencilReference)(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 1);
+      PROC(CmdBindDescriptorSets)
+      (cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout, 0, 1, &ds_r8g8_src, 0,
+       NULL);
+      PROC(CmdDraw)(cb, 3, 1, 0, 0);
+      PROC(CmdEndRendering)(cb);
+
+      /* Realistic ping-pong between i=5 (r8g8_view CLEAR) and i=6 (r8g8_b_view
+       * LOAD) with shader-read barrier on r8g8_img: VDM cannot pass-merge
+       * distinct targets, so BOTH i=5 and i=6 naturally run via FS2CS and
+       * coalesce into 1 CDM stream without any manual hk_fs2cs_release_end(). */
+      VkImage r8g8_b_img = VK_NULL_HANDLE;
+      VkDeviceMemory r8g8_b_mem = VK_NULL_HANDLE;
+      VkImageView r8g8_b_view = VK_NULL_HANDLE;
+      create_image_2d(VK_FORMAT_R8G8_UNORM,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                         VK_IMAGE_USAGE_SAMPLED_BIT,
+                      0, VK_IMAGE_ASPECT_COLOR_BIT, &r8g8_b_img, &r8g8_b_mem,
+                      &r8g8_b_view, VK_NULL_HANDLE);
+
+      const VkImageMemoryBarrier2 col_bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+         .image = r8g8_img,
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+      PROC(CmdPipelineBarrier2)
+      (cb, &(VkDependencyInfo){
+              .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+              .imageMemoryBarrierCount = 1,
+              .pImageMemoryBarriers = &col_bar,
+           });
+
+      /* i=6: r8g8_b LOAD (AGX2 compressed refuses LOAD, so use COL_A on AGX2). */
+      const bool agx2 = agx_chip_is_agx2(dev->dev.chip);
+      if (!agx2) {
+         const VkRenderingAttachmentInfo r8g8_load = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = r8g8_b_view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         const VkRenderingInfo ri6 = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea.extent = {SIZE, SIZE},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &r8g8_load,
+            .pStencilAttachment = &s8_ro,
+         };
+         PROC(CmdBeginRendering)(cb, &ri6);
+         PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               pipe_r8g8_s8_dyn);
+         set_viewport_scissor(cb, SIZE);
+         PROC(CmdSetCullMode)(cb, VK_CULL_MODE_NONE);
+         PROC(CmdSetFrontFace)(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+         PROC(CmdSetStencilTestEnable)(cb, VK_TRUE);
+         PROC(CmdSetStencilOp)(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                               VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                               VK_STENCIL_OP_KEEP, VK_COMPARE_OP_NOT_EQUAL);
+         PROC(CmdSetStencilCompareMask)(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                                        0xff);
+         PROC(CmdSetStencilWriteMask)(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0x00);
+         PROC(CmdSetStencilReference)(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+         PROC(CmdBindDescriptorSets)
+         (cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout, 0, 1, &ds_r8g8_a,
+          0, NULL);
+         PROC(CmdDraw)(cb, 3, 1, 0, 0);
+         PROC(CmdEndRendering)(cb);
+      } else {
+         record_pass(cb, color_views[COL_A], VK_NULL_HANDLE,
+                     VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                     VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                     VK_IMAGE_LAYOUT_UNDEFINED, ds_s8_view,
+                     VK_ATTACHMENT_LOAD_OP_LOAD,
+                     VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                     VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL, pipe_s8_equal,
+                     ds_col_src, 1);
+      }
+      hk_fs2cs_release_end(cmd);
+
+      struct hk_cs *cdm_cs = cmd->current_cs.cs;
+      CHECK(cdm_cs && cdm_cs->type == HK_CS_CDM);
+      CHECK(dev->fs2cs.stats.hits == hits_before + 2);
+      CHECK(dev->fs2cs.stats.coalesced == coal_before + 1);
+      /* RAW: CDM MUST wait on VDM1 (producer of S8_UINT). */
+      CHECK(cdm_cs->sync.dep[HK_SYNC_VDM].cut == vdm1);
+      const struct hk_image *s8_hk = hk_image_from_handle(ds_s8_img);
+      const uint64_t s8_bloom = hk_image_att_bloom(&s8_hk->vk);
+      CHECK((cdm_cs->sync.read_img_bloom & s8_bloom) == s8_bloom);
+      /* No bogus stencil write record committed for cdm_cs. */
+      util_dynarray_foreach(&cmd->sync_pass_records,
+                            struct hk_sync_pass_record, rec) {
+         if (rec->last == cdm_cs)
+            CHECK(rec->fp.image != &s8_hk->vk);
+      }
+
+      /* WAR barrier: EARLY_FRAGMENT_TESTS (DS_READ) -> LATE_FRAGMENT_TESTS (DS_WRITE). */
+      const VkImageMemoryBarrier2 war_bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+         .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+         .image = ds_s8_img,
+         .subresourceRange = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1},
+      };
+      PROC(CmdPipelineBarrier2)
+      (cb, &(VkDependencyInfo){
+              .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+              .imageMemoryBarrierCount = 1,
+              .pImageMemoryBarriers = &war_bar,
+           });
+
+      /* VDM2: overwrites S8_UINT -> MUST wait on cdm_cs (WAR). */
+      record_pass(cb, color_views[COL_C], VK_NULL_HANDLE,
+                  VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                  VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED,
+                  ds_s8_view, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                  VK_ATTACHMENT_STORE_OP_STORE,
+                  VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL, pipe_s8_replace,
+                  ds_col_src, 1);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      unsigned vdm = 0, cdm = 0;
+      count_streams(cmd, &vdm, &cdm);
+      CHECK(vdm == 2 && cdm == 1);
+      struct hk_cs *vdm2 =
+         list_last_entry(&cmd->control_streams, struct hk_cs, node);
+      CHECK(vdm2 && vdm2->type == HK_CS_VDM);
+      CHECK(vdm2->sync.dep[HK_SYNC_CDM].cut == cdm_cs);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      PROC(DestroyImageView)(device, r8g8_b_view, NULL);
+      PROC(DestroyImage)(device, r8g8_b_img, NULL);
+      PROC(FreeMemory)(device, r8g8_b_mem, NULL);
+   }
+
+   /* 3. RAW coalescing safety: disjoint open CDM (does not wait on VDM1) MUST
+    * NOT coalesce a subsequent pass reading S8_UINT written by VDM1. */
+   {
+      VkCommandBuffer cb = begin_cb(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+
+      record_pass(cb, color_views[COL_C], VK_NULL_HANDLE,
+                  VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                  VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED,
+                  ds_s8_view, VK_ATTACHMENT_LOAD_OP_CLEAR,
+                  VK_ATTACHMENT_STORE_OP_STORE,
+                  VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL, pipe_s8_replace,
+                  ds_col_src, 1);
+      struct hk_cs *vdm1 =
+         list_last_entry(&cmd->control_streams, struct hk_cs, node);
+      CHECK(vdm1 && vdm1->type == HK_CS_VDM);
+
+      /* Pass A: depthless FS2CS on COL_A recorded BEFORE raw_bar so on AGX3
+       * cdm1 runs concurrently with vdm1 and has NOT waited on vdm1. */
+      const bool agx2 = agx_chip_is_agx2(dev->dev.chip);
+      record_pass(cb, color_views[COL_A], VK_NULL_HANDLE,
+                  VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                  VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_NULL_HANDLE, VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                  VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED,
+                  pipe_depthless, ds_col_src, 1);
+      hk_fs2cs_release_end(cmd);
+      struct hk_cs *cdm1 = cmd->current_cs.cs;
+      CHECK(cdm1 && cdm1->type == HK_CS_CDM);
+      if (!agx2)
+         CHECK(cdm1->sync.dep[HK_SYNC_VDM].cut == NULL);
+
+      const VkImageMemoryBarrier2 raw_bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+         .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+         .image = ds_s8_img,
+         .subresourceRange = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1},
+      };
+      PROC(CmdPipelineBarrier2)
+      (cb, &(VkDependencyInfo){
+              .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+              .imageMemoryBarrierCount = 1,
+              .pImageMemoryBarriers = &raw_bar,
+           });
+
+      /* Pass B: FS2CS on COL_B reading S8_UINT -> MUST NOT coalesce into cdm1
+       * (checked before EndCommandBuffer's dual-die stream merge) and MUST
+       * wait on vdm1! */
+      record_pass(cb, color_views[COL_B], VK_NULL_HANDLE,
+                  VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                  VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED,
+                  ds_s8_view, VK_ATTACHMENT_LOAD_OP_LOAD,
+                  VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                  VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL, pipe_s8_equal,
+                  ds_col_src, 1);
+      hk_fs2cs_release_end(cmd);
+      struct hk_cs *cdm_b = cmd->current_cs.cs;
+      CHECK(cdm_b && cdm_b->type == HK_CS_CDM);
+      if (!agx2)
+         CHECK(cdm_b != cdm1);
+      CHECK(cdm_b->sync.dep[HK_SYNC_VDM].cut == vdm1);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      struct hk_cs *cdm_last =
+         list_last_entry(&cmd->control_streams, struct hk_cs, node);
+      CHECK(cdm_last && cdm_last->type == HK_CS_CDM);
+      CHECK(cdm_last->sync.dep[HK_SYNC_VDM].cut == vdm1);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+
+   /* 4. Dynamic stencil compare-op / mask / ref / writeMask zero-variant
+    * compilation & dynamic write refusal. */
+   {
+      VkCommandBuffer cb = begin_cb(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const uint64_t hits_before = dev->fs2cs.stats.hits;
+      const uint64_t comp_before = dev->fs2cs.stats.compiled;
+
+      const VkRenderingAttachmentInfo catt = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = r8g8_view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo satt = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = ds_s8_view,
+         .imageLayout = VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      };
+      const VkRenderingInfo ri = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea.extent = {SIZE, SIZE},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &catt,
+         .pStencilAttachment = &satt,
+      };
+
+      /* All 7 non-ALWAYS compare ops share a SINGLE compiled FS2CS binary. */
+      for (unsigned op = VK_COMPARE_OP_NEVER; op < VK_COMPARE_OP_ALWAYS; ++op) {
+         PROC(CmdBeginRendering)(cb, &ri);
+         PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               pipe_r8g8_s8_dyn);
+         set_viewport_scissor(cb, SIZE);
+         PROC(CmdSetCullMode)(cb, VK_CULL_MODE_NONE);
+         PROC(CmdSetFrontFace)(cb, VK_FRONT_FACE_CLOCKWISE);
+         PROC(CmdSetStencilTestEnable)(cb, VK_TRUE);
+         /* REPLACE with writeMask=0 is read-only and must be admitted! */
+         PROC(CmdSetStencilOp)(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                               VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE,
+                               VK_STENCIL_OP_REPLACE, (VkCompareOp)op);
+         PROC(CmdSetStencilCompareMask)(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                                        0x0f);
+         PROC(CmdSetStencilWriteMask)(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0x00);
+         PROC(CmdSetStencilReference)(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                                      op + 1);
+         PROC(CmdBindDescriptorSets)
+         (cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout, 0, 1, &ds_r8g8_src,
+          0, NULL);
+         PROC(CmdDraw)(cb, 3, 1, 0, 0);
+         PROC(CmdEndRendering)(cb);
+      }
+      hk_fs2cs_release_end(cmd);
+      CHECK(dev->fs2cs.stats.hits == hits_before + 7);
+      /* Already compiled in test 2 above -> ZERO extra compiles across all 7 ops! */
+      CHECK(dev->fs2cs.stats.compiled == comp_before);
+
+      /* Dynamic writeMask=0xff with REPLACE must refuse immediately on VDM. */
+      const uint64_t flush_before =
+         dev->fs2cs.stats.refusals[HK_FS2CS_REFUSE_FLUSHED_MIDPASS];
+      const uint64_t ds_ref_before =
+         dev->fs2cs.stats.refusals[HK_FS2CS_REFUSE_DEPTH_STENCIL];
+      PROC(CmdBeginRendering)(cb, &ri);
+      PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            pipe_r8g8_s8_dyn);
+      set_viewport_scissor(cb, SIZE);
+      PROC(CmdSetCullMode)(cb, VK_CULL_MODE_NONE);
+      PROC(CmdSetFrontFace)(cb, VK_FRONT_FACE_CLOCKWISE);
+      PROC(CmdSetStencilTestEnable)(cb, VK_TRUE);
+      PROC(CmdSetStencilOp)(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                            VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE,
+                            VK_STENCIL_OP_KEEP, VK_COMPARE_OP_NOT_EQUAL);
+      PROC(CmdSetStencilCompareMask)(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xff);
+      PROC(CmdSetStencilWriteMask)(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xff);
+      PROC(CmdSetStencilReference)(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 1);
+      PROC(CmdBindDescriptorSets)
+      (cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout, 0, 1, &ds_r8g8_src, 0,
+       NULL);
+      PROC(CmdDraw)(cb, 3, 1, 0, 0);
+      CHECK(!cmd->state.fs2cs.pending);
+      PROC(CmdEndRendering)(cb);
+      CHECK(dev->fs2cs.stats.refusals[HK_FS2CS_REFUSE_DEPTH_STENCIL] ==
+            ds_ref_before + 1);
+      CHECK(dev->fs2cs.stats.refusals[HK_FS2CS_REFUSE_FLUSHED_MIDPASS] ==
+            flush_before);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+
+   /* 5. Disjoint color targets reading the SAME read-only S8_UINT coalesce
+    * into 1 CDM stream with ZERO spurious visibility flushes for S8_UINT. */
+   {
+      VkCommandBuffer cb = begin_cb(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const uint64_t coal_before = dev->fs2cs.stats.coalesced;
+
+      record_pass(cb, color_views[COL_A], VK_NULL_HANDLE,
+                  VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                  VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED,
+                  ds_s8_view, VK_ATTACHMENT_LOAD_OP_LOAD,
+                  VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                  VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL, pipe_s8_equal,
+                  ds_col_src, 1);
+      hk_fs2cs_release_end(cmd);
+      struct hk_cs *cdm_cs = cmd->current_cs.cs;
+      CHECK(cdm_cs && cdm_cs->type == HK_CS_CDM);
+      const uint32_t flushes_before = cdm_cs->stats.flushes;
+
+      record_pass(cb, color_views[COL_B], VK_NULL_HANDLE,
+                  VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                  VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED,
+                  ds_s8_view, VK_ATTACHMENT_LOAD_OP_LOAD,
+                  VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                  VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL, pipe_s8_equal,
+                  ds_col_src, 1);
+      hk_fs2cs_release_end(cmd);
+      CHECK(cmd->current_cs.cs == cdm_cs);
+      CHECK(dev->fs2cs.stats.coalesced == coal_before + 1);
+      const bool agx2 = agx_chip_is_agx2(dev->dev.chip);
+      if (!agx2 && agx_chip_is_agx3_single_die(dev->dev.chip) &&
+          !agx_cdm_ordering_memory_scope(&dev->dev)) {
+         CHECK(cdm_cs->stats.flushes == flushes_before);
+      }
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+
+   /* 6. Stencil pixel-cap cutoff (both sides of HK_FS2CS_STENCIL_MAX_PIXELS):
+    * 256x256 (65,536 px) admits on non-AGX3D, while 257x256 (65,792 px) and
+    * 512x512 (262,144 px) fast-refuse at defer time with REFUSE_MAX_PIXELS
+    * and zero mid-pass flushes so large sparse stencil masks stay on HW 3D. */
+   {
+      const bool agx2 = agx_chip_is_agx2(dev->dev.chip);
+      VkImage r8g8_big = VK_NULL_HANDLE, s8_big = VK_NULL_HANDLE;
+      VkDeviceMemory r8g8_big_mem = VK_NULL_HANDLE, s8_big_mem = VK_NULL_HANDLE;
+      VkImageView r8g8_big_view = VK_NULL_HANDLE, s8_big_view = VK_NULL_HANDLE;
+      create_image_2d_sized(
+         VK_FORMAT_R8G8_UNORM, 512,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+         VK_IMAGE_ASPECT_COLOR_BIT, &r8g8_big, &r8g8_big_mem, &r8g8_big_view,
+         VK_NULL_HANDLE);
+      create_image_2d_sized(VK_FORMAT_S8_UINT, 512,
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0,
+                            VK_IMAGE_ASPECT_STENCIL_BIT, &s8_big, &s8_big_mem,
+                            &s8_big_view, VK_NULL_HANDLE);
+
+      const struct {
+         uint32_t w, h;
+         bool expect_admit;
+      } cut_cases[] = {
+         {256, 256, !agx_chip_is_agx3d(dev->dev.chip) && !agx2},
+         {257, 256, false},
+         {512, 512, false},
+      };
+      for (unsigned i = 0; i < ARRAY_SIZE(cut_cases); ++i) {
+         VkCommandBuffer cb = begin_cb(pool);
+         VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+         const uint64_t hits_before = dev->fs2cs.stats.hits;
+         const uint64_t flush_before =
+            dev->fs2cs.stats.refusals[HK_FS2CS_REFUSE_FLUSHED_MIDPASS];
+         const uint64_t px_ref_before =
+            dev->fs2cs.stats.refusals[HK_FS2CS_REFUSE_MAX_PIXELS];
+
+         const VkRenderingAttachmentInfo catt = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = r8g8_big_view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = agx2 ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                           : VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         const VkRenderingAttachmentInfo satt = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = s8_big_view,
+            .imageLayout = VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         };
+         const VkRenderingInfo ri = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea.extent = {cut_cases[i].w, cut_cases[i].h},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &catt,
+            .pStencilAttachment = &satt,
+         };
+         PROC(CmdBeginRendering)(cb, &ri);
+         PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               pipe_r8g8_s8_dyn);
+         const VkViewport vp = {
+            0.0f, 0.0f, (float)cut_cases[i].w, (float)cut_cases[i].h,
+            0.0f, 1.0f,
+         };
+         const VkRect2D sc = {{0, 0}, {cut_cases[i].w, cut_cases[i].h}};
+         PROC(CmdSetViewport)(cb, 0, 1, &vp);
+         PROC(CmdSetScissor)(cb, 0, 1, &sc);
+         PROC(CmdSetCullMode)(cb, VK_CULL_MODE_NONE);
+         PROC(CmdSetFrontFace)(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+         PROC(CmdSetStencilTestEnable)(cb, VK_TRUE);
+         PROC(CmdSetStencilOp)(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                               VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                               VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL);
+         PROC(CmdSetStencilCompareMask)(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                                        0xff);
+         PROC(CmdSetStencilWriteMask)(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0x00);
+         PROC(CmdSetStencilReference)(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 1);
+         PROC(CmdBindDescriptorSets)
+         (cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout, 0, 1, &ds_r8g8_src,
+          0, NULL);
+         PROC(CmdDraw)(cb, 3, 1, 0, 0);
+         const bool over_cap =
+            (uint64_t)cut_cases[i].w * cut_cases[i].h >
+            HK_FS2CS_STENCIL_MAX_PIXELS;
+         if (over_cap)
+            CHECK(!cmd->state.fs2cs.pending);
+         PROC(CmdEndRendering)(cb);
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+         unsigned vdm = 0, cdm = 0;
+         count_streams(cmd, &vdm, &cdm);
+         if (cut_cases[i].expect_admit) {
+            CHECK(vdm == 0 && cdm == 1);
+            CHECK(dev->fs2cs.stats.hits == hits_before + 1);
+         } else {
+            CHECK(vdm == 1 && cdm == 0);
+            CHECK(dev->fs2cs.stats.hits == hits_before);
+            if (over_cap && (!agx2 || cut_cases[i].w == 512)) {
+               CHECK(dev->fs2cs.stats.refusals[HK_FS2CS_REFUSE_MAX_PIXELS] ==
+                     px_ref_before + 1);
+               CHECK(dev->fs2cs.stats.refusals[HK_FS2CS_REFUSE_FLUSHED_MIDPASS] ==
+                     flush_before);
+            }
+         }
+         PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      }
+
+      /* 7. Multi-draw read-only stencil refusal (both 256x256 and 128x128,
+       * plus mixed draw 0 off -> draw 1 stencil on): multi-draw passes with
+       * any stencil-tested draw must stay on HW 3D instead of multiplying
+       * sparse stencil fetches and compressed tile RMW across draws. */
+      VkImage r8g8_256 = VK_NULL_HANDLE, s8_256 = VK_NULL_HANDLE;
+      VkDeviceMemory r8g8_256_mem = VK_NULL_HANDLE, s8_256_mem = VK_NULL_HANDLE;
+      VkImageView r8g8_256_view = VK_NULL_HANDLE, s8_256_view = VK_NULL_HANDLE;
+      create_image_2d_sized(
+         VK_FORMAT_R8G8_UNORM, 256,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+         VK_IMAGE_ASPECT_COLOR_BIT, &r8g8_256, &r8g8_256_mem, &r8g8_256_view,
+         VK_NULL_HANDLE);
+      create_image_2d_sized(VK_FORMAT_S8_UINT, 256,
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0,
+                            VK_IMAGE_ASPECT_STENCIL_BIT, &s8_256, &s8_256_mem,
+                            &s8_256_view, VK_NULL_HANDLE);
+      const struct {
+         uint32_t sz;
+         VkImageView cview;
+         VkImageView sview;
+      } md_cases[] = {
+         {256, r8g8_256_view, s8_256_view},
+         {SIZE, r8g8_view, ds_s8_view},
+      };
+      for (unsigned m = 0; m < ARRAY_SIZE(md_cases); ++m) {
+         const uint32_t sz = md_cases[m].sz;
+         VkCommandBuffer cb = begin_cb(pool);
+         VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+         const uint64_t hits_before = dev->fs2cs.stats.hits;
+
+         const VkRenderingAttachmentInfo catt = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = md_cases[m].cview,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         const VkRenderingAttachmentInfo satt = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = md_cases[m].sview,
+            .imageLayout = VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         };
+         const VkRenderingInfo ri = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea.extent = {sz, sz},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &catt,
+            .pStencilAttachment = &satt,
+         };
+         PROC(CmdBeginRendering)(cb, &ri);
+         PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               pipe_r8g8_s8_dyn);
+         const VkViewport vp = {0.0f, 0.0f, (float)sz, (float)sz, 0.0f, 1.0f};
+         const VkRect2D sc = {{0, 0}, {sz, sz}};
+         PROC(CmdSetViewport)(cb, 0, 1, &vp);
+         PROC(CmdSetScissor)(cb, 0, 1, &sc);
+         PROC(CmdSetCullMode)(cb, VK_CULL_MODE_NONE);
+         PROC(CmdSetFrontFace)(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+         PROC(CmdSetStencilTestEnable)(cb, VK_TRUE);
+         PROC(CmdSetStencilOp)(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                               VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                               VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL);
+         PROC(CmdSetStencilCompareMask)(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                                        0xff);
+         PROC(CmdSetStencilWriteMask)(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0x00);
+         PROC(CmdSetStencilReference)(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 1);
+         PROC(CmdBindDescriptorSets)
+         (cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout, 0, 1, &ds_r8g8_src,
+          0, NULL);
+         PROC(CmdDraw)(cb, 3, 1, 0, 0);
+         CHECK(cmd->state.fs2cs.pending);
+         CHECK(!cmd->state.fs2cs.multidraw_eligible);
+         /* Draw 1 with different ref: refused at defer time (not multidraw). */
+         PROC(CmdSetStencilReference)(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 2);
+         PROC(CmdDraw)(cb, 3, 1, 0, 0);
+         CHECK(!cmd->state.fs2cs.pending);
+         PROC(CmdEndRendering)(cb);
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+         unsigned vdm = 0, cdm = 0;
+         count_streams(cmd, &vdm, &cdm);
+         CHECK(vdm == 1 && cdm == 0);
+         CHECK(dev->fs2cs.stats.hits == hits_before);
+         PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      }
+      PROC(DestroyImageView)(device, s8_256_view, NULL);
+      PROC(DestroyImage)(device, s8_256, NULL);
+      PROC(FreeMemory)(device, s8_256_mem, NULL);
+      PROC(DestroyImageView)(device, r8g8_256_view, NULL);
+      PROC(DestroyImage)(device, r8g8_256, NULL);
+      PROC(FreeMemory)(device, r8g8_256_mem, NULL);
+
+      /* 7b. Mixed multi-draw pass: Draw 0 stencil disabled (multidraw_eligible)
+       * -> Draw 1 enables read-only stencil -> refused at defer time. */
+      {
+         VkCommandBuffer cb = begin_cb(pool);
+         VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+         const uint64_t hits_before = dev->fs2cs.stats.hits;
+         const uint64_t ds_ref_before =
+            dev->fs2cs.stats.refusals[HK_FS2CS_REFUSE_DEPTH_STENCIL];
+
+         const VkRenderingAttachmentInfo catt = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = r8g8_view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         const VkRenderingAttachmentInfo satt = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ds_s8_view,
+            .imageLayout = VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         };
+         const VkRenderingInfo ri = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea.extent = {SIZE, SIZE},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &catt,
+            .pStencilAttachment = &satt,
+         };
+         PROC(CmdBeginRendering)(cb, &ri);
+         PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               pipe_r8g8_s8_dyn);
+         set_viewport_scissor(cb, SIZE);
+         PROC(CmdSetCullMode)(cb, VK_CULL_MODE_NONE);
+         PROC(CmdSetFrontFace)(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+         PROC(CmdSetStencilTestEnable)(cb, VK_FALSE);
+         PROC(CmdSetStencilOp)(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                               VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                               VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL);
+         PROC(CmdSetStencilCompareMask)(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                                        0xff);
+         PROC(CmdSetStencilWriteMask)(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0x00);
+         PROC(CmdSetStencilReference)(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 1);
+         PROC(CmdBindDescriptorSets)
+         (cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_layout, 0, 1, &ds_r8g8_src,
+          0, NULL);
+         PROC(CmdDraw)(cb, 3, 1, 0, 0);
+         CHECK(cmd->state.fs2cs.pending);
+         if (!agx2)
+            CHECK(cmd->state.fs2cs.multidraw_eligible);
+         PROC(CmdSetStencilTestEnable)(cb, VK_TRUE);
+         PROC(CmdDraw)(cb, 3, 1, 0, 0);
+         CHECK(!cmd->state.fs2cs.pending);
+         if (!agx2)
+            CHECK(dev->fs2cs.stats.refusals[HK_FS2CS_REFUSE_DEPTH_STENCIL] ==
+                  ds_ref_before + 1);
+         PROC(CmdEndRendering)(cb);
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+         unsigned vdm = 0, cdm = 0;
+         count_streams(cmd, &vdm, &cdm);
+         CHECK(vdm == 1 && cdm == 0);
+         CHECK(dev->fs2cs.stats.hits == hits_before);
+         PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      }
+
+      PROC(DestroyImageView)(device, s8_big_view, NULL);
+      PROC(DestroyImage)(device, s8_big, NULL);
+      PROC(FreeMemory)(device, s8_big_mem, NULL);
+      PROC(DestroyImageView)(device, r8g8_big_view, NULL);
+      PROC(DestroyImage)(device, r8g8_big, NULL);
+      PROC(FreeMemory)(device, r8g8_big_mem, NULL);
+   }
 }
 
 int
@@ -1459,6 +2319,16 @@ main(void)
                    &ds_d32_img, &ds_d32_mem, &ds_d32_view, VK_NULL_HANDLE);
    create_image_2d(VK_FORMAT_S8_UINT, ds_usage, 0, VK_IMAGE_ASPECT_STENCIL_BIT,
                    &ds_s8_img, &ds_s8_mem, &ds_s8_view, VK_NULL_HANDLE);
+   create_image_2d(VK_FORMAT_D16_UNORM_S8_UINT, ds_usage, 0,
+                   VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT,
+                   &ds_d16s8_img, &ds_d16s8_mem, &ds_d16s8_view,
+                   VK_NULL_HANDLE);
+   create_image_2d(VK_FORMAT_R8G8_UNORM, color_usage, 0,
+                   VK_IMAGE_ASPECT_COLOR_BIT, &r8g8_src_img, &r8g8_src_mem,
+                   &r8g8_src_view, VK_NULL_HANDLE);
+   create_image_2d(VK_FORMAT_R8G8_UNORM, color_usage, 0,
+                   VK_IMAGE_ASPECT_COLOR_BIT, &r8g8_img, &r8g8_mem, &r8g8_view,
+                   VK_NULL_HANDLE);
 
    /* Two images bound to the same VkDeviceMemory with ALIAS_BIT to exercise
     * has_va_alias / alias_image_render conservative handling. */
@@ -1488,22 +2358,22 @@ main(void)
          VK_SUCCESS);
    const VkDescriptorPoolSize psize = {
       .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-      .descriptorCount = 4,
+      .descriptorCount = 6,
    };
    const VkDescriptorPoolCreateInfo dp_ci = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-      .maxSets = 4,
+      .maxSets = 6,
       .poolSizeCount = 1,
       .pPoolSizes = &psize,
    };
    CHECK(PROC(CreateDescriptorPool)(device, &dp_ci, NULL, &dpool) ==
          VK_SUCCESS);
-   const VkDescriptorSetLayout layouts[4] = {dsl, dsl, dsl, dsl};
-   VkDescriptorSet sets[4];
+   const VkDescriptorSetLayout layouts[6] = {dsl, dsl, dsl, dsl, dsl, dsl};
+   VkDescriptorSet sets[6];
    const VkDescriptorSetAllocateInfo dsai = {
       .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
       .descriptorPool = dpool,
-      .descriptorSetCount = 4,
+      .descriptorSetCount = 6,
       .pSetLayouts = layouts,
    };
    CHECK(PROC(AllocateDescriptorSets)(device, &dsai, sets) == VK_SUCCESS);
@@ -1511,8 +2381,10 @@ main(void)
    ds_stencil_src = sets[1];
    ds_depth_src = sets[2];
    ds_col_b = sets[3];
+   ds_r8g8_src = sets[4];
+   ds_r8g8_a = sets[5];
 
-   const VkDescriptorImageInfo img_infos[4] = {
+   const VkDescriptorImageInfo img_infos[6] = {
       {.imageView = color_views[COL_SRC],
        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
       {.imageView = ds_d32s8_s_view,
@@ -1521,8 +2393,12 @@ main(void)
        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
       {.imageView = color_views[COL_B],
        .imageLayout = VK_IMAGE_LAYOUT_GENERAL},
+      {.imageView = r8g8_src_view,
+       .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+      {.imageView = r8g8_view,
+       .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
    };
-   const VkWriteDescriptorSet writes[4] = {
+   const VkWriteDescriptorSet writes[6] = {
       {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
        .dstSet = ds_col_src,
        .dstBinding = 0,
@@ -1547,8 +2423,20 @@ main(void)
        .descriptorCount = 1,
        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
        .pImageInfo = &img_infos[3]},
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+       .dstSet = ds_r8g8_src,
+       .dstBinding = 0,
+       .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+       .pImageInfo = &img_infos[4]},
+      {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+       .dstSet = ds_r8g8_a,
+       .dstBinding = 0,
+       .descriptorCount = 1,
+       .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+       .pImageInfo = &img_infos[5]},
    };
-   PROC(UpdateDescriptorSets)(device, 4, writes, 0, NULL);
+   PROC(UpdateDescriptorSets)(device, 6, writes, 0, NULL);
 
    const VkPipelineLayoutCreateInfo pl_ci = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -1562,6 +2450,8 @@ main(void)
       create_shader(hk_fs2cs_order_vert, sizeof(hk_fs2cs_order_vert));
    VkShaderModule fs =
       create_shader(hk_fs2cs_order_frag, sizeof(hk_fs2cs_order_frag));
+   VkShaderModule fs_unorm =
+      create_shader(hk_fs2cs_ds_unorm_frag, sizeof(hk_fs2cs_ds_unorm_frag));
    for (unsigned k = 0; k < NUM_PIPES; ++k) {
       pipes_d32s8[k] = create_ds_pipeline(
          vs, fs, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT, k);
@@ -1576,6 +2466,14 @@ main(void)
                                     VK_FORMAT_S8_UINT, PIPE_DS_OFF);
    pipe_s8_equal = create_ds_pipeline(vs, fs, VK_FORMAT_UNDEFINED,
                                       VK_FORMAT_S8_UINT, PIPE_S_EQUAL);
+   pipe_s8_replace = create_ds_pipeline(vs, fs, VK_FORMAT_UNDEFINED,
+                                        VK_FORMAT_S8_UINT, PIPE_S_REPLACE);
+   pipe_d16s8_s_equal =
+      create_ds_pipeline(vs, fs, VK_FORMAT_D16_UNORM_S8_UINT,
+                         VK_FORMAT_D16_UNORM_S8_UINT, PIPE_S_EQUAL);
+   pipe_r8g8_s8_dyn = create_ds_pipeline_ex(
+      vs, fs_unorm, VK_FORMAT_R8G8_UNORM, VK_FORMAT_UNDEFINED,
+      VK_FORMAT_S8_UINT, PIPE_S_EQUAL, true);
 
    const VkCommandPoolCreateInfo cp_ci = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -1583,9 +2481,10 @@ main(void)
    VkCommandPool pool;
    CHECK(PROC(CreateCommandPool)(device, &cp_ci, NULL, &pool) == VK_SUCCESS);
 
-   printf("fs2cs-ds %s: running intended wins, refusals, adversarial tests\n",
+   printf("fs2cs-ds %s: running intended wins, refusals, ro-stencil, adversarial tests\n",
           agx_chip_name(dev->dev.chip));
    check_intended_wins(pool);
+   check_ro_stencil_wins_and_sync(pool);
    check_refusals(pool);
    check_adversarial_contrasting_workloads(pool);
    printf("fs2cs-ds %s: PASS (hits=%" PRIu64 " coalesced=%" PRIu64
@@ -1603,11 +2502,24 @@ main(void)
    PROC(DestroyPipeline)(device, pipe_d32_less, NULL);
    PROC(DestroyPipeline)(device, pipe_s8_off, NULL);
    PROC(DestroyPipeline)(device, pipe_s8_equal, NULL);
+   PROC(DestroyPipeline)(device, pipe_s8_replace, NULL);
+   PROC(DestroyPipeline)(device, pipe_d16s8_s_equal, NULL);
+   PROC(DestroyPipeline)(device, pipe_r8g8_s8_dyn, NULL);
    PROC(DestroyShaderModule)(device, vs, NULL);
    PROC(DestroyShaderModule)(device, fs, NULL);
+   PROC(DestroyShaderModule)(device, fs_unorm, NULL);
    PROC(DestroyPipelineLayout)(device, pipe_layout, NULL);
    PROC(DestroyDescriptorPool)(device, dpool, NULL);
    PROC(DestroyDescriptorSetLayout)(device, dsl, NULL);
+   PROC(DestroyImageView)(device, r8g8_view, NULL);
+   PROC(DestroyImage)(device, r8g8_img, NULL);
+   PROC(FreeMemory)(device, r8g8_mem, NULL);
+   PROC(DestroyImageView)(device, r8g8_src_view, NULL);
+   PROC(DestroyImage)(device, r8g8_src_img, NULL);
+   PROC(FreeMemory)(device, r8g8_src_mem, NULL);
+   PROC(DestroyImageView)(device, ds_d16s8_view, NULL);
+   PROC(DestroyImage)(device, ds_d16s8_img, NULL);
+   PROC(FreeMemory)(device, ds_d16s8_mem, NULL);
    PROC(DestroyImageView)(device, ds_alias_view, NULL);
    PROC(DestroyImage)(device, ds_alias_twin, NULL);
    PROC(DestroyImage)(device, ds_alias_img, NULL);

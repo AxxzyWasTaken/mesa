@@ -366,14 +366,14 @@ footprints_overlap_att(const struct hk_sync_footprint *a,
 }
 
 void
-hk_sync_pass_footprint_va_spans_ex(
+hk_sync_pass_footprint_va_spans_aspect(
    struct hk_cmd_buffer *cmd, const void *image, uint32_t level,
    uint32_t layer0, uint32_t layer1, uint32_t level_width,
    uint32_t level_height, VkRect2D area, bool preserve_layers,
    bool preserve_load, bool va_exact, bool war_eligible,
-   bool shader_read_layout, bool is_zs, uint64_t va_start, uint64_t va_end,
-   uint64_t sub_va_start, uint64_t sub_va_end, uint64_t meta_va_start,
-   uint64_t meta_va_end)
+   bool shader_read_layout, bool is_zs, bool is_stencil, uint64_t va_start,
+   uint64_t va_end, uint64_t sub_va_start, uint64_t sub_va_end,
+   uint64_t meta_va_start, uint64_t meta_va_end)
 {
    struct hk_sync_state *st = &cmd->sync;
    const int64_t w = level_width, h = level_height;
@@ -415,6 +415,7 @@ hk_sync_pass_footprint_va_spans_ex(
       .war_eligible = war_eligible,
       .shader_read_layout = shader_read_layout,
       .is_zs = is_zs,
+      .is_stencil = is_zs && is_stencil,
       .image = image,
       .level = level,
       .layer0 = layer0,
@@ -430,6 +431,23 @@ hk_sync_pass_footprint_va_spans_ex(
       .meta_va_start = has_meta ? meta_va_start : 0,
       .meta_va_end = has_meta ? meta_va_end : 0,
    };
+}
+
+void
+hk_sync_pass_footprint_va_spans_ex(
+   struct hk_cmd_buffer *cmd, const void *image, uint32_t level,
+   uint32_t layer0, uint32_t layer1, uint32_t level_width,
+   uint32_t level_height, VkRect2D area, bool preserve_layers,
+   bool preserve_load, bool va_exact, bool war_eligible,
+   bool shader_read_layout, bool is_zs, uint64_t va_start, uint64_t va_end,
+   uint64_t sub_va_start, uint64_t sub_va_end, uint64_t meta_va_start,
+   uint64_t meta_va_end)
+{
+   hk_sync_pass_footprint_va_spans_aspect(
+      cmd, image, level, layer0, layer1, level_width, level_height, area,
+      preserve_layers, preserve_load, va_exact, war_eligible,
+      shader_read_layout, is_zs, false, va_start, va_end, sub_va_start,
+      sub_va_end, meta_va_start, meta_va_end);
 }
 
 void
@@ -524,15 +542,27 @@ hk_sync_pass_fill(struct hk_cmd_buffer *cmd, const void *image, uint32_t level,
 }
 
 void
-hk_sync_pass_prune_zs_footprints(struct hk_cmd_buffer *cmd)
+hk_sync_pass_prune_zs_footprints_ex(struct hk_cmd_buffer *cmd,
+                                    bool keep_stencil)
 {
    struct hk_sync_state *st = &cmd->sync;
    unsigned kept = 0;
    for (unsigned i = 0; i < st->pass_fp_count; ++i) {
-      if (!st->pass_fp[i].is_zs)
+      if (!st->pass_fp[i].is_zs) {
          st->pass_fp[kept++] = st->pass_fp[i];
+      } else if (keep_stencil && st->pass_fp[i].is_stencil) {
+         struct hk_sync_footprint fp = st->pass_fp[i];
+         fp.preserve = true;
+         st->pass_fp[kept++] = fp;
+      }
    }
    st->pass_fp_count = kept;
+}
+
+void
+hk_sync_pass_prune_zs_footprints(struct hk_cmd_buffer *cmd)
+{
+   hk_sync_pass_prune_zs_footprints_ex(cmd, false);
 }
 
 bool
@@ -7658,10 +7688,11 @@ fs2cs_dep_covered_by_cs(const struct hk_sync_dep dep[HK_SYNC_NUM_SQ],
 }
 
 bool
-hk_sync_can_reuse_fs2cs_cs_bloom(const struct hk_cmd_buffer *cmd,
-                                 const struct hk_cs *from,
-                                 const struct hk_cs *cs, uint64_t read_bloom,
-                                 uint8_t cdm_ro_stages, bool *overlaps_cs_out)
+hk_sync_can_reuse_fs2cs_cs_bloom_ex(const struct hk_cmd_buffer *cmd,
+                                    const struct hk_cs *from,
+                                    const struct hk_cs *cs, uint64_t read_bloom,
+                                    uint8_t cdm_ro_stages, bool reads_stencil,
+                                    bool *overlaps_cs_out)
 {
    const struct hk_sync_state *st = &cmd->sync;
    if (!st->in_pass || !from || !cs || from->type != HK_CS_VDM ||
@@ -7720,18 +7751,26 @@ hk_sync_can_reuse_fs2cs_cs_bloom(const struct hk_cmd_buffer *cmd,
             continue;
          bool overlaps = false;
          for (unsigned i = 0; i < st->pass_fp_count; ++i) {
-            if (st->pass_fp[i].is_zs)
+            const struct hk_sync_footprint *fp = &st->pass_fp[i];
+            if (fp->is_zs) {
+               if (reads_stencil && fp->is_stencil &&
+                   footprints_overlap_att(&rec->fp, fp)) {
+                  overlaps = true;
+                  break;
+               }
                continue;
-            if (footprints_share_tile(&rec->fp, &st->pass_fp[i])) {
+            }
+            if (footprints_share_tile(&rec->fp, fp)) {
                overlaps = true;
                break;
             }
          }
          if (rec->last == cs && !overlaps_cs) {
             for (unsigned i = 0; i < st->pass_fp_count; ++i) {
-               if (st->pass_fp[i].is_zs)
+               const struct hk_sync_footprint *fp = &st->pass_fp[i];
+               if (fp->is_zs && !(reads_stencil && fp->is_stencil))
                   continue;
-               if (footprints_overlap_att(&rec->fp, &st->pass_fp[i])) {
+               if (footprints_overlap_att(&rec->fp, fp)) {
                   overlaps_cs = true;
                   break;
                }
@@ -7754,6 +7793,17 @@ hk_sync_can_reuse_fs2cs_cs_bloom(const struct hk_cmd_buffer *cmd,
    if (overlaps_cs_out)
       *overlaps_cs_out = overlaps_cs;
    return true;
+}
+
+bool
+hk_sync_can_reuse_fs2cs_cs_bloom(const struct hk_cmd_buffer *cmd,
+                                 const struct hk_cs *from,
+                                 const struct hk_cs *cs, uint64_t read_bloom,
+                                 uint8_t cdm_ro_stages, bool *overlaps_cs_out)
+{
+   return hk_sync_can_reuse_fs2cs_cs_bloom_ex(cmd, from, cs, read_bloom,
+                                              cdm_ro_stages, false,
+                                              overlaps_cs_out);
 }
 
 void

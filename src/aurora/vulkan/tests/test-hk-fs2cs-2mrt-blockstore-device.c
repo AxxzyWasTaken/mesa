@@ -595,6 +595,9 @@ main(void)
    struct img_slot c_r11_small = create_image_slot(
       VK_FORMAT_B10G11R11_UFLOAT_PACK32, 128, 128, comp_usage,
       VK_IMAGE_TILING_OPTIMAL, 0, VK_NULL_HANDLE);
+   struct img_slot c_r16g16b16a16_unorm = create_image_slot(
+      VK_FORMAT_R16G16B16A16_UNORM, 256, 256, comp_usage,
+      VK_IMAGE_TILING_OPTIMAL, 0, VK_NULL_HANDLE);
    struct img_slot c_r8g8 = create_image_slot(
       VK_FORMAT_R8G8_UNORM, 256, 256, comp_usage,
       VK_IMAGE_TILING_OPTIMAL, 0, VK_NULL_HANDLE);
@@ -714,6 +717,10 @@ main(void)
       VK_FORMAT_R32G32B32A32_SFLOAT,
       VK_FORMAT_B10G11R11_UFLOAT_PACK32,
    };
+   const VkFormat fmts_r11_u16[2] = {
+      VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+      VK_FORMAT_R16G16B16A16_UNORM,
+   };
    const VkFormat fmts_r11_r8g8[2] = {
       VK_FORMAT_B10G11R11_UFLOAT_PACK32,
       VK_FORMAT_R8G8_UNORM,
@@ -765,6 +772,9 @@ main(void)
       VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, false);
    VkPipeline p_f32_r11 = create_gfx_pipeline(
       playout, mod_vs, mod_fs_light, 2, fmts_f32_r11,
+      VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, false);
+   VkPipeline p_r11_u16 = create_gfx_pipeline(
+      playout, mod_vs, mod_fs_light, 2, fmts_r11_u16,
       VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, false);
    VkPipeline p_r11_r8g8 = create_gfx_pipeline(
       playout, mod_vs, mod_fs_light, 2, fmts_r11_r8g8,
@@ -934,7 +944,7 @@ main(void)
    }
 
    /* 6. Adversarial: >16B total stride (RGBA32F + R11G11B10F), aliased VA
-    * images, mismatched extents, unsupported format (R8G8_UNORM), and
+    * images, mismatched extents, unsupported format (R16G16B16A16_UNORM), and
     * unaligned partial renderArea 4-vert strip all refused on AGX3B. */
    if (agx3b_2mrt) {
       /* >16B stride */
@@ -973,7 +983,20 @@ main(void)
          CHECK(recorded_count == 0 && vdms == 1);
          PROC(FreeCommandBuffers)(device, cpool, 1, &cb);
       }
-      /* Unsupported compressed format on RT1 (R8G8_UNORM) */
+      /* Unsupported compressed format on RT1 (R16G16B16A16_UNORM) */
+      {
+         VkCommandBuffer cb = begin_cb(cpool);
+         const VkImageView v[2] = {c_r11_0.view, c_r16g16b16a16_unorm.view};
+         record_draw_pass(cb, p_r11_u16, playout, dset, 2, v,
+                          VK_ATTACHMENT_LOAD_OP_DONT_CARE, full256, 3);
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+         unsigned vdms = 0, cdms = 0;
+         count_streams(cb, &vdms, &cdms);
+         CHECK(recorded_count == 0 && vdms == 1);
+         PROC(FreeCommandBuffers)(device, cpool, 1, &cb);
+      }
+      /* Supported 2-channel 8-bit compressed format on RT1 (R8G8_UNORM):
+       * R11G11B10F (4B) + R8G8_UNORM (4B padded slot) = 8B total stride. */
       {
          VkCommandBuffer cb = begin_cb(cpool);
          const VkImageView v[2] = {c_r11_0.view, c_r8g8.view};
@@ -982,7 +1005,8 @@ main(void)
          CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
          unsigned vdms = 0, cdms = 0;
          count_streams(cb, &vdms, &cdms);
-         CHECK(recorded_count == 0 && vdms == 1);
+         CHECK(recorded_count == 1 && vdms == 0 && cdms == 1 &&
+               recorded[0].imageblock_stride == 8);
          PROC(FreeCommandBuffers)(device, cpool, 1, &cb);
       }
       /* Unaligned partial renderArea: 4-vert strip refused, 3-vert admitted */
@@ -1383,6 +1407,7 @@ main(void)
    PROC(DestroyPipeline)(device, p_heavy, NULL);
    PROC(DestroyPipeline)(device, p_3mrt, NULL);
    PROC(DestroyPipeline)(device, p_f32_r11, NULL);
+   PROC(DestroyPipeline)(device, p_r11_u16, NULL);
    PROC(DestroyPipeline)(device, p_r11_r8g8, NULL);
    PROC(DestroyShaderModule)(device, mod_vs, NULL);
    PROC(DestroyShaderModule)(device, mod_fs_light, NULL);
@@ -1396,6 +1421,7 @@ main(void)
    PROC(DestroySampler)(device, sampler, NULL);
    destroy_image_slot(&c_alias1);
    destroy_image_slot(&c_alias0);
+   destroy_image_slot(&c_r16g16b16a16_unorm);
    destroy_image_slot(&c_r8g8);
    destroy_image_slot(&c_r11_small);
    destroy_image_slot(&c_f32_4);

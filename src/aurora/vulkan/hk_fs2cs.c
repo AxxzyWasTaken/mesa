@@ -1004,9 +1004,57 @@ fs2cs_agx2_compressed_area_ok(const struct hk_rendering_state *render,
 }
 
 static bool
-hk_fs2cs_render_ds_untouched(const struct hk_rendering_state *render,
-                             const struct vk_dynamic_graphics_state *dyn)
+fs2cs_views_may_alias(const struct hk_image_view *va,
+                      const struct hk_image_view *vb);
+
+static bool
+hk_fs2cs_stencil_view_ok(const struct hk_image_view *sview,
+                         uint32_t *w_out, uint32_t *h_out)
 {
+   if (!sview || !sview->vk.image ||
+       sview->vk.image->image_type != VK_IMAGE_TYPE_2D ||
+       sview->vk.image->samples != 1 ||
+       !(sview->vk.aspects & VK_IMAGE_ASPECT_STENCIL_BIT))
+      return false;
+
+   const struct hk_image *simg =
+      container_of(sview->vk.image, struct hk_image, vk);
+   if (simg->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                VK_IMAGE_CREATE_SPARSE_ALIASED_BIT))
+      return false;
+   if (sview->vk.format != VK_FORMAT_S8_UINT &&
+       !hk_split_depth_stencil(sview->vk.format))
+      return false;
+   if (simg->vk.format != VK_FORMAT_S8_UINT &&
+       !hk_split_depth_stencil(simg->vk.format))
+      return false;
+
+   const uint8_t splane =
+      hk_image_aspects_to_plane(simg, VK_IMAGE_ASPECT_STENCIL_BIT);
+   if (splane >= simg->plane_count ||
+       simg->planes[splane].layout.format != PIPE_FORMAT_S8_UINT)
+      return false;
+
+   if (w_out)
+      *w_out = u_minify(simg->vk.extent.width, sview->vk.base_mip_level);
+   if (h_out)
+      *h_out = u_minify(simg->vk.extent.height, sview->vk.base_mip_level);
+   return true;
+}
+
+static bool
+hk_fs2cs_render_ds_ok(const struct hk_rendering_state *render,
+                      const struct vk_dynamic_graphics_state *dyn,
+                      bool *uses_stencil_out, uint32_t *stencil_w_out,
+                      uint32_t *stencil_h_out)
+{
+   if (uses_stencil_out)
+      *uses_stencil_out = false;
+   if (stencil_w_out)
+      *stencil_w_out = 0;
+   if (stencil_h_out)
+      *stencil_h_out = 0;
+
    const bool has_z = hk_render_has_active_depth(render);
    const bool has_s = hk_render_has_active_stencil(render);
    if (!has_z && !has_s)
@@ -1041,7 +1089,26 @@ hk_fs2cs_render_ds_untouched(const struct hk_rendering_state *render,
          return false;
    }
 
-   return hk_fs2cs_ds_state_untouched(has_z, has_s, dyn);
+   bool uses_stencil = false;
+   if (!hk_fs2cs_ds_state_ok(has_z, has_s, dyn, &uses_stencil))
+      return false;
+
+   if (uses_stencil) {
+      const struct hk_image_view *sview = render->stencil_att.iview;
+      if (!hk_fs2cs_stencil_view_ok(sview, stencil_w_out, stencil_h_out))
+         return false;
+      const unsigned rt_count =
+         MIN2(render->color_att_count, (unsigned)HK_FS2CS_MAX_RTS);
+      for (unsigned i = 0; i < rt_count; ++i) {
+         if (render->color_att[i].iview &&
+             fs2cs_views_may_alias(sview, render->color_att[i].iview))
+            return false;
+      }
+      if (uses_stencil_out)
+         *uses_stencil_out = true;
+   }
+
+   return true;
 }
 
 static bool
@@ -1067,7 +1134,8 @@ fs2cs_views_may_alias(const struct hk_image_view *va,
 static inline uint64_t
 fs2cs_block_reject_sig(uint64_t vs_id, unsigned rt_count,
                        const enum hk_fs2cs_block_fmt fmts[HK_FS2CS_MAX_RTS],
-                       uint8_t dst_mask, uint8_t blend_mask, bool multi_tri)
+                       uint8_t dst_mask, uint8_t blend_mask, bool multi_tri,
+                       bool uses_stencil)
 {
    return (UINT64_C(1) << 63) |
           ((uint64_t)(multi_tri ? 1u : 0u) << 62) |
@@ -1077,6 +1145,7 @@ fs2cs_block_reject_sig(uint64_t vs_id, unsigned rt_count,
           ((uint64_t)(fmts[0] & 0xffu) << 48) |
           ((uint64_t)((rt_count > 1 ? fmts[1] : HK_FS2CS_BLOCK_NONE) & 0xffu)
            << 40) |
+          ((uint64_t)(uses_stencil ? 1u : 0u) << 38) |
           (vs_id & 0xffffffffu);
 }
 
@@ -1174,7 +1243,10 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       return false;
    }
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
-   if (!hk_fs2cs_render_ds_untouched(render, dyn)) {
+   bool uses_stencil = false;
+   uint32_t stencil_w = 0, stencil_h = 0;
+   if (!hk_fs2cs_render_ds_ok(render, dyn, &uses_stencil, &stencil_w,
+                              &stencil_h)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DEPTH_STENCIL);
       return false;
    }
@@ -1184,6 +1256,13 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    }
    if (draw_idx > 0 && render->color_att_count != 1)
       return false;
+   /* Refuse multi-draw whenever any draw uses read-only stencil so sparse
+    * multi-draw passes stay on HW 3D (early-Z/S + tile-resident draws instead
+    * of repeated CDM stencil fetches, visibility flushes, and tile RMW). */
+   if (draw_idx > 0 && uses_stencil) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DEPTH_STENCIL);
+      return false;
+   }
 
    if (dyn->rs.rasterizer_discard_enable ||
        dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL ||
@@ -1394,6 +1473,12 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       CLAMP((int64_t)render->area.offset.y + render->area.extent.height,
             ra_y0, (int64_t)rt_h);
 
+   if (uses_stencil &&
+       (stencil_w < (uint32_t)ra_x1 || stencil_h < (uint32_t)ra_y1)) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DEPTH_STENCIL);
+      return false;
+   }
+
    if (any_agx2_compressed &&
        !fs2cs_agx2_compressed_area_ok(render, rt_agx2_compressed,
                                       render->color_att_count, ra_x0, ra_y0,
@@ -1447,7 +1532,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       }
       block_reject_sig = fs2cs_block_reject_sig(
          vs->fs2cs_id, render->color_att_count, rt_block_fmts, rt_dst_mask,
-         rt_blend_mask, multi_tri);
+         rt_blend_mask, multi_tri, uses_stencil);
       if (fs2cs_block_reject_hit(fs, block_reject_sig)) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
          return false;
@@ -1520,7 +1605,11 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       return true;
    }
 
-   if (pixels > hk_fs2cs_max_pixels(dev->dev.chip)) {
+   const uint64_t defer_max_px =
+      uses_stencil ? MIN2(hk_fs2cs_max_pixels(dev->dev.chip),
+                          (uint64_t)HK_FS2CS_STENCIL_MAX_PIXELS)
+                   : hk_fs2cs_max_pixels(dev->dev.chip);
+   if (pixels > defer_max_px) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }
@@ -1547,6 +1636,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    cmd->state.fs2cs.multidraw_eligible =
       !cmd->state.fs2cs.in_secondary_exec &&
       render->color_att_count == 1 && !any_agx2_compressed &&
+      !uses_stencil &&
       pixels <= HK_FS2CS_MULTIDRAW_MAX_PIXELS &&
       !gfx->descriptors.push_active && !gfx->descriptors.buffer_active;
    cmd->state.fs2cs.saved_dyn_gen = dyn->generation;
@@ -2298,10 +2388,23 @@ struct fs2cs_prepared_draw {
    bool rolled_heavy;
    bool any_agx2_compressed;
    bool rt_agx2_compressed[HK_FS2CS_MAX_RTS];
+   bool uses_stencil;
    uint64_t read_bloom;
    uint8_t cdm_ro_stages;
    uint64_t disp_px;
 };
+
+static void
+fs2cs_note_stencil_read(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                        const struct hk_image_view *stencil_iview)
+{
+   if (!stencil_iview || !stencil_iview->vk.image)
+      return;
+   const struct vk_image *img = stencil_iview->vk.image;
+   const uint64_t bloom = hk_image_att_bloom_cmd(cmd, img);
+   fs2cs_reads_add(&cs->fs2cs_reads, bloom, &img, 1, 1);
+   cs->sync.read_img_bloom |= bloom;
+}
 
 static bool
 fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
@@ -2365,7 +2468,10 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       goto out;
    }
 
-   if (!hk_fs2cs_render_ds_untouched(render, dyn)) {
+   bool uses_stencil = false;
+   uint32_t stencil_w = 0, stencil_h = 0;
+   if (!hk_fs2cs_render_ds_ok(render, dyn, &uses_stencil, &stencil_w,
+                              &stencil_h)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DEPTH_STENCIL);
       goto out;
    }
@@ -2542,6 +2648,12 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       CLAMP((int64_t)render->area.offset.y + render->area.extent.height, ra_y0,
             (int64_t)mip_h);
 
+   if (uses_stencil &&
+       (stencil_w < (uint32_t)ra_x1 || stencil_h < (uint32_t)ra_y1)) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DEPTH_STENCIL);
+      goto out;
+   }
+
    if (any_agx2_compressed &&
        !fs2cs_agx2_compressed_area_ok(render, rt_agx2_compressed, rt_count,
                                       ra_x0, ra_y0, ra_x1, ra_y1)) {
@@ -2641,6 +2753,12 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
     * when they cannot coalesce into open_cs and no compute dispatch follows. */
    hk_fs2cs_read_img_scope(cmd, p->vs, p->fs, &p->read_bloom,
                            &p->cdm_ro_stages);
+   if (uses_stencil && render->stencil_att.iview &&
+       render->stencil_att.iview->vk.image) {
+      p->read_bloom |=
+         hk_image_att_bloom_cmd(cmd, render->stencil_att.iview->vk.image);
+      p->cdm_ro_stages |= HK_SYNC_CDM_RO_STAGE_FRAG;
+   }
    const bool may_share_stream =
       hk_fs2cs_cs_coalesceable(cmd->current_cs.cs) ||
       cmd->state.fs2cs.stream_follows;
@@ -2652,15 +2770,23 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       uint64_t rb = p->read_bloom;
       if (p->cdm_ro_stages && vdm_cs)
          rb |= vdm_cs->sync.read_img_bloom;
-      rolled_shares_stream = hk_sync_can_reuse_fs2cs_cs_bloom(
-         cmd, vdm_cs, cmd->current_cs.cs, rb, p->cdm_ro_stages, NULL);
+      rolled_shares_stream = hk_sync_can_reuse_fs2cs_cs_bloom_ex(
+         cmd, vdm_cs, cmd->current_cs.cs, rb, p->cdm_ro_stages, uses_stencil,
+         NULL);
    }
    const uint64_t chip_max_px = hk_fs2cs_block_store_max_pixels(
       dev->dev.chip, rolled_heavy ? rolled_shares_stream : may_share_stream,
       rolled_heavy);
-   const uint64_t max_px = draw_count > 1
-                              ? MIN2(HK_FS2CS_MULTIDRAW_MAX_PIXELS, chip_max_px)
-                              : chip_max_px;
+   uint64_t max_px = draw_count > 1
+                        ? MIN2(HK_FS2CS_MULTIDRAW_MAX_PIXELS, chip_max_px)
+                        : chip_max_px;
+   if (uses_stencil) {
+      if (draw_count > 1) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DEPTH_STENCIL);
+         goto out;
+      }
+      max_px = MIN2(max_px, (uint64_t)HK_FS2CS_STENCIL_MAX_PIXELS);
+   }
    if (disp_px > max_px) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       goto out;
@@ -2670,7 +2796,8 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
 
    key.num_verts = multi_tri ? HK_FS2CS_NUM_VERTS_MULTI_TRI : (uint8_t)count;
    key.needs_dst_read = any_dst_read ? 1 : 0;
-   key.raw_tex_desc = (agx2 && any_dst_read) ? 1 : 0;
+   key.stencil_test = uses_stencil ? 1 : 0;
+   key.raw_tex_desc = (agx2 && (any_dst_read || uses_stencil)) ? 1 : 0;
    key.legacy_vbo = !hk_chip_raw_vbo_fetch(dev->dev.chip) ? 1 : 0;
    key.no_tex_extent_spare =
       !agx_chip_texture_descriptor_spare_word(dev->dev.chip) ? 1 : 0;
@@ -2714,6 +2841,18 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
          }
       }
    }
+   if (uses_stencil) {
+      struct hk_image_view *sview = render->stencil_att.iview;
+      const bool stex_ok = agx2
+         ? hk_image_view_pack_fs2cs_stencil_tex(
+              dev, sview, &descs.tex[HK_FS2CS_STENCIL_TEX_SLOT])
+         : hk_image_view_get_fs2cs_stencil_tex_heap_index(
+              dev, sview, &descs.tex_heap[HK_FS2CS_STENCIL_TEX_SLOT].index);
+      if (!stex_ok) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DEPTH_STENCIL);
+         goto out;
+      }
+   }
 
    if (!fs2cs_build_vbo_key(vb_arr, p->vs, dyn, &key)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_VBO);
@@ -2731,7 +2870,7 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       }
       block_reject_sig = fs2cs_block_reject_sig(
          p->vs->fs2cs_id, rt_count, rt_block_fmts, dst_mask, blend_mask,
-         multi_tri);
+         multi_tri, uses_stencil);
    }
    bool uses_txd = false;
    struct hk_shader *fs2cs_cs =
@@ -2744,7 +2883,8 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
                                   fs2cs_cs->b.info.stats.spills,
                                   fs2cs_cs->b.info.stats.fills);
    if (!fs2cs_cs || !fs2cs_cs->only_linked || fs2cs_cs->data_size != 0 ||
-       (!agx2 && any_dst_read && !fs2cs_cs->info.agx3_indexed_sampler_valid) ||
+       (!agx2 && (any_dst_read || uses_stencil) &&
+        !fs2cs_cs->info.agx3_indexed_sampler_valid) ||
        block_cs_failed) {
       if (use_block_store && fs2cs_cs)
          fs2cs_block_reject_note(p->fs, block_reject_sig);
@@ -2875,6 +3015,10 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       .index_size_B = ib_size_B,
       .mip_w = (int32_t)mip_w,
       .mip_h = (int32_t)mip_h,
+      .stencil_front =
+         uses_stencil ? hk_fs2cs_pack_stencil_face(&dyn->ds.stencil.front) : 0u,
+      .stencil_back =
+         uses_stencil ? hk_fs2cs_pack_stencil_face(&dyn->ds.stencil.back) : 0u,
    };
    for (unsigned i = 0; i < rt_count; ++i) {
       hk_fs2cs_normalize_clear_color(rt_fmts[i],
@@ -2883,9 +3027,15 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
    }
 
    const size_t pbe_upload_B =
-      !any_dst_read ? rt_count * sizeof(descs.pbe[0])
-      : agx2        ? offsetof(struct hk_fs2cs_desc_table, tex[rt_count])
-                    : offsetof(struct hk_fs2cs_desc_table, tex_heap[rt_count]);
+      uses_stencil
+         ? (agx2 ? offsetof(struct hk_fs2cs_desc_table,
+                            tex[HK_FS2CS_STENCIL_TEX_SLOT + 1])
+                 : offsetof(struct hk_fs2cs_desc_table,
+                            tex_heap[HK_FS2CS_STENCIL_TEX_SLOT + 1]))
+         : (!any_dst_read ? rt_count * sizeof(descs.pbe[0])
+            : agx2        ? offsetof(struct hk_fs2cs_desc_table, tex[rt_count])
+                          : offsetof(struct hk_fs2cs_desc_table,
+                                     tex_heap[rt_count]));
    uint64_t pbe_gpu = hk_pool_upload(cmd, &descs, pbe_upload_B, 32);
    uint64_t params_gpu = hk_pool_upload(cmd, &params, sizeof(params), 16);
    if (!pbe_gpu || !params_gpu) {
@@ -2944,6 +3094,7 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
    p->any_agx2_compressed = any_agx2_compressed;
    memcpy(p->rt_agx2_compressed, rt_agx2_compressed,
           sizeof(rt_agx2_compressed));
+   p->uses_stencil = uses_stencil;
    ok = true;
 
 out:
@@ -3109,12 +3260,14 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    struct fs2cs_prepared_draw prep[HK_FS2CS_MAX_DRAWS];
    uint64_t read_bloom = 0;
    uint8_t cdm_ro_stages = 0;
+   bool any_uses_stencil = false;
    for (uint32_t d = 0; d < draw_count; ++d) {
       if (!fs2cs_prepare_draw(cmd, d, draw_count, live_vs, live_fs, &live_desc,
                               &prep[d]))
          return false;
       read_bloom |= prep[d].read_bloom;
       cdm_ro_stages |= prep[d].cdm_ro_stages;
+      any_uses_stencil |= prep[d].uses_stencil;
    }
    if (cdm_ro_stages)
       read_bloom |= vdm_cs->sync.read_img_bloom;
@@ -3133,9 +3286,14 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       hk_fs2cs_cs_coalesceable(open_cs) &&
       (!agx_chip_is_agx3d(dev->dev.chip) ||
        open_cs->stats.cmds + draw_count <= HK_G18_BATCH_LAUNCHES) &&
-      hk_sync_can_reuse_fs2cs_cs_bloom(cmd, vdm_cs, open_cs, read_bloom,
-                                       cdm_ro_stages, &overlaps_open_cs);
+      hk_sync_can_reuse_fs2cs_cs_bloom_ex(cmd, vdm_cs, open_cs, read_bloom,
+                                          cdm_ro_stages, any_uses_stencil,
+                                          &overlaps_open_cs);
 
+   if (any_uses_stencil && draw_count > 1) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DEPTH_STENCIL);
+      return false;
+   }
    /* The dispatch saves more time in a stream with other work, so it may cover
     * more pixels there. Rolled heavy block-store passes require proven
     * coalescing or a following compute dispatch (never speculative
@@ -3148,9 +3306,12 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          dev->dev.chip,
          prep[d].rolled_heavy ? heavy_shares_stream : shares_stream,
          prep[d].rolled_heavy);
-      const uint64_t stream_max_px =
+      uint64_t stream_max_px =
          draw_count > 1 ? MIN2(HK_FS2CS_MULTIDRAW_MAX_PIXELS, chip_stream_max_px)
                         : chip_stream_max_px;
+      if (prep[d].uses_stencil)
+         stream_max_px =
+            MIN2(stream_max_px, (uint64_t)HK_FS2CS_STENCIL_MAX_PIXELS);
       if (prep[d].disp_px > stream_max_px) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
          return false;
@@ -3195,6 +3356,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          if (d_ok) {
             emitted++;
             hk_fs2cs_note_reads(cmd, open_cs, prep[d].vs, prep[d].fs);
+            if (prep[d].uses_stencil)
+               fs2cs_note_stencil_read(cmd, open_cs, render->stencil_att.iview);
          }
          if (prep[d].state_captured)
             fs2cs_load_desc_snap(&gfx->descriptors, &live_desc, false);
@@ -3233,12 +3396,16 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          color_att_bloom |= rt_bloom;
          open_cs->fs2cs_dirty_att_bloom |= rt_bloom;
       }
-      /* The replacement CDM dispatch writes only the color attachments; drop
-       * any untouched depth/stencil bits before transferring att_bloom. */
+      /* The replacement CDM dispatch writes only the color attachments; keep
+       * any read-only stencil footprint through hk_sync_replace_render_into_cs_ex()
+       * for RAW wait calculation, then prune all Z/S footprints before
+       * hk_sync_end_rendering() commits written pass records. */
       vdm_cs->sync.att_bloom = color_att_bloom;
-      hk_sync_pass_prune_zs_footprints(cmd);
+      hk_sync_pass_prune_zs_footprints_ex(cmd, any_uses_stencil);
       hk_sync_replace_render_into_cs_ex(cmd, vdm_cs, open_cs, stream_kinds,
                                         read_bloom, cdm_ro_stages);
+      if (any_uses_stencil)
+         hk_sync_pass_prune_zs_footprints(cmd);
       if (unlikely(hk_fs2cs_stats_enabled()))
          p_atomic_inc(&dev->fs2cs.stats.coalesced);
    } else {
@@ -3269,6 +3436,8 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          if (d_ok) {
             emitted++;
             hk_fs2cs_note_reads(cmd, cdm_cs, prep[d].vs, prep[d].fs);
+            if (prep[d].uses_stencil)
+               fs2cs_note_stencil_read(cmd, cdm_cs, render->stencil_att.iview);
          }
          if (prep[d].state_captured)
             fs2cs_load_desc_snap(&gfx->descriptors, &live_desc, false);
@@ -3309,9 +3478,11 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
          cdm_cs->fs2cs_dirty_att_bloom |= rt_bloom;
       }
       vdm_cs->sync.att_bloom = color_att_bloom;
-      hk_sync_pass_prune_zs_footprints(cmd);
+      hk_sync_pass_prune_zs_footprints_ex(cmd, any_uses_stencil);
       hk_sync_replace_render_ex(cmd, vdm_cs, before_fills, read_bloom,
                                 cdm_ro_stages);
+      if (any_uses_stencil)
+         hk_sync_pass_prune_zs_footprints(cmd);
    }
 
    for (uint32_t d = 0; d < draw_count; ++d) {

@@ -12672,7 +12672,8 @@ hk_patch_fs2cs_lazy_twin_site(struct hk_device *dev,
    struct hk_fs2cs_key twin_key = site->fs2cs.key;
    twin_key.vs_id = vs_s->fs2cs_id;
    twin_key.fs_id = fs_s->fs2cs_id;
-   if (agx2 && twin_key.needs_dst_read && !twin_key.raw_tex_desc)
+   if (agx2 && (twin_key.needs_dst_read || twin_key.stencil_test) &&
+       !twin_key.raw_tex_desc)
       return false;
 
    if (hk_fs2cs_key_uses_block_store(&twin_key)) {
@@ -12699,7 +12700,8 @@ hk_patch_fs2cs_lazy_twin_site(struct hk_device *dev,
       if (!linked->b.size || !linked->usc.size || s->info.set_count + 1 > 16)
          return false;
    } else {
-      if (twin_key.needs_dst_read && !s->info.agx3_indexed_sampler_valid)
+      if ((twin_key.needs_dst_read || twin_key.stencil_test) &&
+          !s->info.agx3_indexed_sampler_valid)
          return false;
       const uint32_t max_spill_B = agx_chip_native_agx3(dev->dev.chip)
                                       ? AGX3_G17P_MAX_COMPUTE_SPILL_B

@@ -562,8 +562,11 @@ struct hk_sync_footprint {
     * layouts (COLOR_ATTACHMENT_OPTIMAL, etc.) cannot legally be sampled
     * without a transition, which att_transition_bloom records. */
    bool shader_read_layout;
-   /* True for depth/stencil attachment footprints (untouched by FS2CS). */
+   /* True for depth/stencil attachment footprints (untouched by FS2CS unless
+    * is_stencil is read by read-only stencil FS2CS). */
    bool is_zs;
+   /* True for stencil attachment footprints (subset of is_zs). */
+   bool is_stencil;
    /* Identity of the written image; compared, never dereferenced. */
    const void *image;
    uint32_t level;
@@ -2052,6 +2055,14 @@ void hk_sync_pass_footprint(struct hk_cmd_buffer *cmd, const void *image,
                             uint32_t level_width, uint32_t level_height,
                             VkRect2D area, bool preserve_layers,
                             bool preserve_load);
+void hk_sync_pass_footprint_va_spans_aspect(
+   struct hk_cmd_buffer *cmd, const void *image, uint32_t level,
+   uint32_t layer0, uint32_t layer1, uint32_t level_width,
+   uint32_t level_height, VkRect2D area, bool preserve_layers,
+   bool preserve_load, bool va_exact, bool war_eligible,
+   bool shader_read_layout, bool is_zs, bool is_stencil, uint64_t va_start,
+   uint64_t va_end, uint64_t sub_va_start, uint64_t sub_va_end,
+   uint64_t meta_va_start, uint64_t meta_va_end);
 void hk_sync_pass_footprint_va_spans_ex(
    struct hk_cmd_buffer *cmd, const void *image, uint32_t level,
    uint32_t layer0, uint32_t layer1, uint32_t level_width,
@@ -2112,7 +2123,11 @@ void hk_sync_pass_fill(struct hk_cmd_buffer *cmd, const void *image,
 
 /* Drop untouched depth/stencil footprints from the open pass instance before
  * FS2CS commits its compute stream, so later passes do not see the CDM stream
- * as a depth/stencil producer. */
+ * as a depth/stencil producer. When keep_stencil is true, retain stencil
+ * footprints marked preserving for RAW wait calculation in
+ * hk_sync_pass_footprints_done() before a final full prune prior to commit. */
+void hk_sync_pass_prune_zs_footprints_ex(struct hk_cmd_buffer *cmd,
+                                         bool keep_stencil);
 void hk_sync_pass_prune_zs_footprints(struct hk_cmd_buffer *cmd);
 
 /* hk_device::load_hazard_frag, false without a device (unit fixtures). */
@@ -2132,6 +2147,13 @@ hk_sync_replace_render(struct hk_cmd_buffer *cmd, struct hk_cs *from,
    hk_sync_replace_render_ex(cmd, from, after, UINT64_MAX,
                              HK_SYNC_CDM_RO_STAGE_ALL);
 }
+bool hk_sync_can_reuse_fs2cs_cs_bloom_ex(const struct hk_cmd_buffer *cmd,
+                                         const struct hk_cs *from,
+                                         const struct hk_cs *cs,
+                                         uint64_t read_bloom,
+                                         uint8_t cdm_ro_stages,
+                                         bool reads_stencil,
+                                         bool *overlaps_cs_out);
 bool hk_sync_can_reuse_fs2cs_cs_bloom(const struct hk_cmd_buffer *cmd,
                                       const struct hk_cs *from,
                                       const struct hk_cs *cs,

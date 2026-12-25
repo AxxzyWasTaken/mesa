@@ -57,7 +57,7 @@ hk_fs2cs_pack_key_header(uint8_t out[HK_FS2CS_PREFUSION_HEADER_BYTES],
                          uint8_t vbo_robustness, uint8_t rt_count,
                          uint8_t pbe_set, uint8_t block_fmt,
                          uint8_t block_fmt1, bool no_compute_cprog,
-                         bool roll_block_fast_loop)
+                         bool roll_block_fast_loop, bool stencil_test)
 {
    hk_fs2cs_put_le32(out + 0, attribs_read);
    out[4] = num_verts;
@@ -73,7 +73,8 @@ hk_fs2cs_pack_key_header(uint8_t out[HK_FS2CS_PREFUSION_HEADER_BYTES],
    out[8] = pbe_set;
    out[9] = block_fmt;
    out[10] = (uint8_t)((no_compute_cprog ? (1u << 0) : 0u) |
-                       (roll_block_fast_loop ? (1u << 1) : 0u));
+                       (roll_block_fast_loop ? (1u << 1) : 0u) |
+                       (stencil_test ? (1u << 2) : 0u));
    out[11] = block_fmt1;
 }
 
