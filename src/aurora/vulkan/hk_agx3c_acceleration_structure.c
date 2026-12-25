@@ -4106,6 +4106,28 @@ hk_as_copy_max_bytes(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+static enum agx_barrier
+hk_agx3_as_indirect_setup_barrier(struct hk_cmd_buffer *cmd)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   return agx_chip_cdm_indirect_arg_weak(dev->dev.chip) &&
+                !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER)
+             ? AGX_BARRIER_NONE
+             : AGX_BARRIER_ALL;
+}
+
+static enum agx_barrier
+hk_agx3_as_chain_barrier(struct hk_cmd_buffer *cmd)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   return agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+                !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER)
+             ? AGX_BARRIER_NONE
+             : AGX_BARRIER_ALL;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_m5_backend_CmdCopyAccelerationStructureKHR(
    VkCommandBuffer commandBuffer, const VkCopyAccelerationStructureInfoKHR *info)
@@ -4124,6 +4146,8 @@ hk_m5_backend_CmdCopyAccelerationStructureKHR(
    if (!hk_as_copy_max_bytes(cmd, src, &max_bytes))
       return;
    const uint64_t src_native = hk_as_native_va(src);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    struct agx_grid grid;
    if (max_bytes <= HK_M5_AS_COPY_DIRECT_MAX_B) {
       grid = agx_1d((uint32_t)DIV_ROUND_UP(max_bytes, 16));
@@ -4131,18 +4155,24 @@ hk_m5_backend_CmdCopyAccelerationStructureKHR(
       struct agx_ptr groups =
          hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8);
       if (!groups.cpu) {
+         cmd->state.xfer_global_store_recording = was_xfer;
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
-      libagx_agx3_as_copy_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
-                                         groups.gpu, src_native, max_bytes);
+      libagx_agx3_as_copy_indirect_setup(
+         cmd, agx_1d(1), hk_agx3_as_indirect_setup_barrier(cmd), groups.gpu,
+         src_native, max_bytes);
       grid = agx_grid_indirect(groups.gpu);
    }
+   const bool was_as_build = cmd->state.as_build_recording;
+   cmd->state.as_build_recording = true;
    libagx_agx3_as_copy(cmd, grid, AGX_BARRIER_NONE,
                        hk_as_native_va(dst), src_native,
                        vk_acceleration_structure_get_va(dst),
                        vk_acceleration_structure_get_va(src),
                        dst->driver_resource_id);
+   cmd->state.as_build_recording = was_as_build;
+   cmd->state.xfer_global_store_recording = was_xfer;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -4162,6 +4192,8 @@ hk_m5_backend_CmdCopyAccelerationStructureToMemoryKHR(
    if (!hk_as_copy_max_bytes(cmd, src, &max_bytes))
       return;
    const uint64_t src_native = hk_as_native_va(src);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    struct agx_grid grid;
    if (max_bytes <= HK_M5_AS_COPY_DIRECT_MAX_B) {
       grid = agx_1d((uint32_t)DIV_ROUND_UP(max_bytes, 16));
@@ -4169,11 +4201,13 @@ hk_m5_backend_CmdCopyAccelerationStructureToMemoryKHR(
       struct agx_ptr groups =
          hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8);
       if (!groups.cpu) {
+         cmd->state.xfer_global_store_recording = was_xfer;
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
-      libagx_agx3_as_serialize_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
-                                              groups.gpu, src_native, max_bytes);
+      libagx_agx3_as_serialize_indirect_setup(
+         cmd, agx_1d(1), hk_agx3_as_indirect_setup_barrier(cmd), groups.gpu,
+         src_native, max_bytes);
       grid = agx_grid_indirect(groups.gpu);
    }
    uint32_t uuid[4];
@@ -4182,6 +4216,7 @@ hk_m5_backend_CmdCopyAccelerationStructureToMemoryKHR(
                             info->dst.deviceAddress, src_native,
                             vk_acceleration_structure_get_va(src),
                             uuid[0], uuid[1], uuid[2], uuid[3]);
+   cmd->state.xfer_global_store_recording = was_xfer;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -4204,6 +4239,8 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
    uint64_t table = hk_m5_upload_as_table_count(cmd, &count);
    if (!table)
       return;
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    struct agx_grid copy_grid, relink_grid;
    if (max_bytes <= HK_M5_AS_COPY_DIRECT_MAX_B) {
       const uint32_t threads = (uint32_t)DIV_ROUND_UP(max_bytes, 16);
@@ -4213,17 +4250,20 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
       struct agx_ptr groups =
          hk_pool_alloc(cmd, 2 * sizeof(VkDispatchIndirectCommand), 8);
       if (!groups.cpu) {
+         cmd->state.xfer_global_store_recording = was_xfer;
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
       const uint64_t relink_gpu = groups.gpu + sizeof(VkDispatchIndirectCommand);
       libagx_agx3_as_deserialize_indirect_setup(
-         cmd, agx_1d(1), AGX_BARRIER_ALL, groups.gpu, relink_gpu,
-         info->src.deviceAddress, max_bytes);
+         cmd, agx_1d(1), hk_agx3_as_indirect_setup_barrier(cmd), groups.gpu,
+         relink_gpu, info->src.deviceAddress, max_bytes);
       copy_grid = agx_grid_indirect(groups.gpu);
       relink_grid = agx_grid_indirect(relink_gpu);
    }
-   libagx_agx3_as_deserialize(cmd, copy_grid, AGX_BARRIER_ALL,
+   const bool was_as_build = cmd->state.as_build_recording;
+   cmd->state.as_build_recording = true;
+   libagx_agx3_as_deserialize(cmd, copy_grid, hk_agx3_as_chain_barrier(cmd),
                               hk_as_native_va(dst), info->src.deviceAddress,
                               vk_acceleration_structure_get_va(dst),
                               dst->driver_resource_id);
@@ -4233,4 +4273,6 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
    libagx_agx3_as_relink(cmd, relink_grid, AGX_BARRIER_NONE,
                          hk_as_native_va(dst), info->src.deviceAddress,
                          table, count);
+   cmd->state.as_build_recording = was_as_build;
+   cmd->state.xfer_global_store_recording = was_xfer;
 }

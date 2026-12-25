@@ -291,3 +291,15 @@ hk_dev_has_g18_partial_depth_store(const struct agx_device *dev)
    return agx_chip_is_agx3d(dev->chip) &&
           (dev->params.features & DRM_ASAHI_FEATURE_G18_PARTIAL_DEPTH_STORE) != 0;
 }
+
+/* Bitmask classifying samplers that require software custom-border emulation
+ * inside a descriptor set, layout, or descriptor buffer:
+ * - HK_BORDER_SAMPLER_CUSTOM: unconditional custom border (non-native RGBA,
+ *   unfolded custom border, scaled int border, or combined RGBA4 view +
+ *   deferred FLOAT_OPAQUE_BLACK).
+ * - HK_BORDER_SAMPLER_DEFERRED_RGBA4: standalone deferred FLOAT_OPAQUE_BLACK
+ *   sampler (or descriptor-buffer layout with one); requires emulation only
+ *   when has_rgba4_image is also nonzero. */
+#define HK_BORDER_SAMPLER_CUSTOM         (1u << 0)
+#define HK_BORDER_SAMPLER_DEFERRED_RGBA4 (1u << 1)
+#define HK_BORDER_SAMPLER_ALL            (HK_BORDER_SAMPLER_CUSTOM | HK_BORDER_SAMPLER_DEFERRED_RGBA4)

@@ -577,6 +577,8 @@ hk_CreateDescriptorSetLayout(VkDevice device,
    uint64_t buffer_size = 0;
    uint64_t max_variable_size = 0;
    uint32_t dynamic_buffer_count = 0;
+   uint8_t desc_buf_border_flags = 0;
+
    for (uint32_t b = 0; b < num_bindings; b++) {
       /* We stashed the pCreateInfo->pBindings[] index (plus one) in the
        * immutable_samplers pointer.  Check for NULL (empty binding) and then
@@ -673,6 +675,20 @@ hk_CreateDescriptorSetLayout(VkDevice device,
                hk_sampler_from_handle(binding->pImmutableSamplers[i]);
             if (unlikely(s && s->minmax_flags))
                layout->has_minmax_immutable_sampler = true;
+            if (unlikely(s && s->has_border)) {
+               if (!s->deferred_rgba4_border) {
+                  layout->immutable_border_sampler_flags |=
+                     HK_BORDER_SAMPLER_CUSTOM;
+                  desc_buf_border_flags |= HK_BORDER_SAMPLER_CUSTOM;
+               } else if (binding->descriptorType ==
+                          VK_DESCRIPTOR_TYPE_SAMPLER) {
+                  layout->immutable_border_sampler_flags |=
+                     HK_BORDER_SAMPLER_DEFERRED_RGBA4;
+                  desc_buf_border_flags |= HK_BORDER_SAMPLER_DEFERRED_RGBA4;
+               } else {
+                  desc_buf_border_flags |= HK_BORDER_SAMPLER_DEFERRED_RGBA4;
+               }
+            }
             *samplers++ = s;
          }
       }
@@ -755,6 +771,19 @@ hk_CreateDescriptorSetLayout(VkDevice device,
       if (!__atomic_exchange_n(&pdev->minmax_desc_buffer_used, 1u,
                                __ATOMIC_ACQ_REL)) {
          __atomic_fetch_add(&pdev->minmax_desc_update_gen, 1u,
+                            __ATOMIC_ACQ_REL);
+      }
+   }
+   if (unlikely(desc_buf_border_flags) &&
+       (pCreateInfo->flags &
+        VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT) &&
+       !(pCreateInfo->flags &
+         VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT)) {
+      const uint32_t prev = __atomic_fetch_or(
+         &pdev->border_desc_buffer_used, desc_buf_border_flags,
+         __ATOMIC_ACQ_REL);
+      if ((prev & desc_buf_border_flags) != desc_buf_border_flags) {
+         __atomic_fetch_add(&pdev->border_desc_update_gen, 1u,
                             __ATOMIC_ACQ_REL);
       }
    }

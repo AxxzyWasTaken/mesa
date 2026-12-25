@@ -693,8 +693,11 @@ set_need(enum need need, bool on)
    VK_FROM_HANDLE(hk_descriptor_set, set, sets[LATE]);
    struct hk_physical_device *pdev =
       container_of(hk->vk.physical, struct hk_physical_device, vk);
-   if (need == BORDER)
+   if (need == BORDER) {
       p_atomic_set(&pdev->border_emulation, on);
+      __atomic_store_n(&set->border_sampler_flags,
+                       on ? HK_BORDER_SAMPLER_CUSTOM : 0, __ATOMIC_RELEASE);
+   }
    if (need == MINMAX) {
       p_atomic_set(&pdev->minmax_emulation, on);
       __atomic_store_n(&set->has_minmax_sampler, on, __ATOMIC_RELEASE);
@@ -841,6 +844,7 @@ check_patch(const struct test_case *t, const struct recording *r,
       if (!twins[i])
          continue;
       twins[i] = hk_resolve_emulation_twin_ex(hk, twins[i], force,
+                                              need == BORDER || force,
                                               need == MINMAX || force);
       CHECK(twins[i]);
    }

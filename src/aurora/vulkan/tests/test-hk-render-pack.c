@@ -288,6 +288,24 @@ test_continues(void)
    T("depth STORE -> DONT_CARE refuses",
      hk_render_pack_continues(&a, &b, false, false, false));
    RESET();
+   b.att[HK_RENDER_PACK_DEPTH].store_op = VK_ATTACHMENT_STORE_OP_NONE;
+   T("depth STORE -> NONE continues",
+     !hk_render_pack_continues(&a, &b, false, false, false));
+   b.flags |= VK_RENDERING_SUSPENDING_BIT;
+   T("depth STORE -> NONE refuses when B suspends",
+     hk_render_pack_continues(&a, &b, false, false, false));
+   RESET();
+   a.att[HK_RENDER_PACK_DEPTH].store_op = VK_ATTACHMENT_STORE_OP_NONE;
+   b.att[HK_RENDER_PACK_DEPTH].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+   T("depth NONE -> STORE refuses",
+     hk_render_pack_continues(&a, &b, false, false, false));
+   RESET();
+   a.att[HK_RENDER_PACK_STENCIL] = a.att[HK_RENDER_PACK_DEPTH];
+   b.att[HK_RENDER_PACK_STENCIL] = a.att[HK_RENDER_PACK_DEPTH];
+   b.att[HK_RENDER_PACK_STENCIL].store_op = VK_ATTACHMENT_STORE_OP_NONE;
+   T("stencil STORE -> NONE continues",
+     !hk_render_pack_continues(&a, &b, false, false, false));
+   RESET();
    b.att[0].resolve_mode = VK_RESOLVE_MODE_AVERAGE_BIT;
    b.att[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
    T("final-member colour resolve continues locally",
@@ -757,6 +775,44 @@ test_boundary(void)
    b->render_pack.head_pass.layout_proof = false;
    T("non-attachment ordered barrier packs without layout proof or push refusal",
      !boundary(a, b));
+
+   /* Cross-CB depth/stencil STORE -> NONE (and 3-CB STORE -> NONE -> NONE):
+    * keeps A's z_store/s_store across read-only continuations, while refusing
+    * NONE -> STORE. */
+   {
+      struct hk_cmd_buffer *z1 = split(30), *z2 = split(40), *z3 = split(50);
+      struct hk_cs *s1 = first_cs(z1), *s2 = first_cs(z2), *s3 = first_cs(z3);
+      z2->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_NONE;
+      z2->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_NONE;
+      z3->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_NONE;
+      z3->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_NONE;
+      agx_unpack(NULL, &s2->cr.zls_control, ZLS_CONTROL, zc2);
+      zc2.z_store = false;
+      zc2.z_store_tiling = 0;
+      zc2.z_store_compress = false;
+      agx_pack(&s2->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg = zc2;
+      }
+      s3->cr.zls_control = s2->cr.zls_control;
+
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, z1, s1);
+      T("cross-CB depth STORE -> NONE packs",
+        !hk_render_pack_boundary(&run, z1, z2, s2, s1));
+      hk_render_pack_run_join(&run, z1, z2, s2);
+      T("cross-CB 3-CB depth STORE -> NONE -> NONE packs",
+        !hk_render_pack_boundary(&run, z2, z3, s3, s1));
+
+      /* Negative: NONE -> STORE refuses. */
+      struct hk_render_pack_run_state run_bad;
+      hk_render_pack_run_start(&run_bad, z2, s2);
+      T("cross-CB depth NONE -> STORE refuses",
+        hk_render_pack_boundary(&run_bad, z2, z1, s1, s2));
+   }
    /* Two-barrier availability chain: a LOCAL barrier in A's tail made
     * attachment writes available, then B's head chains an ORDERED barrier
     * with srcAccessMask == 0 (head_att_not_visible == true). Must enforce
@@ -1430,6 +1486,22 @@ hk_flush_g17p_mesh_skip_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 }
 
 void
+hk_flush_dgc_patch_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
+hk_flush_vdm_truncate_pending(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
+{
+   (void)cmd;
+   (void)cs;
+   abort();
+}
+
+void
 hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
 {
    (void)cmd;
@@ -1757,7 +1829,49 @@ test_pregfx_and_union_elision(void)
    T("driver pre_cs refused after memory-writing render",
      hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true, HK_SYNC_GFX,
                                    tail_req, post_tail_req) != NULL);
+   pre->sync.robust_index_pre_gfx = true;
+   T("pure robust-index pre_cs allowed after unordered memory-writing render",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
+                                   HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+                                   tail_req, post_tail_req) == NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_FRAG)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   T("pure robust-index pre_cs allowed across local frag barrier after memory write",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
+                                   HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+                                   tail_req, post_tail_req) == NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_FRAG)] = 0;
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_VB)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   T("pure robust-index pre_cs refused when INDEX_INPUT tail barrier orders render",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
+                                   HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+                                   tail_req, post_tail_req) != NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_VB)] = 0;
+   pre->sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+   T("pure robust-index pre_cs refused on VDM exec prior dep after memory write",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
+                                   HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+                                   tail_req, post_tail_req) != NULL);
+   pre->sync.dep[HK_SYNC_VDM].prior = 0;
+   hoist.ordered = true;
+   T("pure robust-index pre_cs refused when ordered after memory write",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
+                                   HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+                                   tail_req, post_tail_req) != NULL);
+   hoist.ordered = false;
    hoist.writes_memory = false;
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_MEM)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   T("pure robust-index pre_cs keeps VTX_MEM-only tail barrier eligible when !writes_memory",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
+                                   HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+                                   tail_req, post_tail_req) == NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_MEM)] = 0;
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_UBO)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   T("pure robust-index pre_cs keeps VTX_UBO-only tail barrier eligible when !writes_memory",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
+                                   HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+                                   tail_req, post_tail_req) == NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_UBO)] = 0;
+   pre->sync.robust_index_pre_gfx = false;
    T("driver pre_cs allowed after attachment-only HK_SYNC_GFX_MEM render",
      hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
                                    HK_SYNC_GFX | HK_SYNC_GFX_MEM,

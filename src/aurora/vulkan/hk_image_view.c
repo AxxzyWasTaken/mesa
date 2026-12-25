@@ -1311,12 +1311,15 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
           (agx_chip_native_agx3(dev->dev.chip) ||
            agx_chip_gen10_deferred_border_sampler(dev->dev.chip))) {
          struct hk_physical_device *pdev = hk_device_physical(dev);
-         p_atomic_xchg(&pdev->has_rgba4_image, 1);
+         if (!__atomic_exchange_n(&pdev->has_rgba4_image, 1u,
+                                  __ATOMIC_ACQ_REL)) {
+            __atomic_fetch_add(&pdev->border_desc_update_gen, 1u,
+                               __ATOMIC_ACQ_REL);
+         }
          if (p_atomic_read(&pdev->has_rgba4_border_sampler) &&
              !HK_PERF(dev, NOBORDER) &&
-             !p_atomic_read(&pdev->border_emulation) &&
-             p_atomic_cmpxchg(&pdev->border_emulation, 0, 1) == 0)
-            hk_border_emulation_remember(pdev);
+             !p_atomic_read(&pdev->border_emulation))
+            p_atomic_set(&pdev->border_emulation, 1);
       }
    }
    view->border_swizzle_word = hk_compute_border_swizzle_word(&view->vk.swizzle);

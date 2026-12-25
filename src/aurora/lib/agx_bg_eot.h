@@ -6,6 +6,7 @@
 #pragma once
 
 #include "agx_bg_eot_key.h"
+#include "agx_inflight_cache_core.h"
 #include "layout.h"
 #include "util/simple_mtx.h"
 #include "agx_tilebuffer.h"
@@ -36,6 +37,7 @@ struct agx_bg_eot_cache {
    struct agx_device *dev;
    struct agx_pool pool;
    simple_mtx_t lock;
+   struct agx_inflight_cache_sync sync;
 
    /* Map from agx_bg_eot_key to agx_bg_eot_shader */
    struct hash_table *ht;

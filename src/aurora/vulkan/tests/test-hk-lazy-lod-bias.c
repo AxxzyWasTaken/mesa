@@ -582,11 +582,13 @@ test_gen4_chip(enum agx_chip chip, const char *name)
    destroy_shader(dev, pcf_lazy);
 
    /* 2. Commutativity across lod_bias, border_emulation, and min_lod. */
+   instance->drirc.performance.assume_border_emulation = true;
    p_atomic_set(&pdev->border_emulation, 1);
    p_atomic_set(&pdev->min_lod_emulation_mask, bit_2d);
    p_atomic_set(&pdev->lod_bias_emulation, 1);
    struct hk_api_shader *all_fresh =
       compile_fragment(dev, build_2d_sampled_fs(), layouts, 1);
+   instance->drirc.performance.assume_border_emulation = false;
    CHECK(all_fresh->border_emulating && !all_fresh->border_source);
    CHECK(all_fresh->min_lod_emulating && !all_fresh->min_lod_source);
    CHECK(all_fresh->lod_bias_emulating && !all_fresh->lod_bias_source);
@@ -678,6 +680,14 @@ test_gen4_chip(enum agx_chip chip, const char *name)
    CHECK(!c_min_lod->lod_bias_emulating && c_min_lod->lod_bias_source != NULL);
 
    p_atomic_set(&pdev->lod_bias_emulation, 1);
+   struct hk_api_shader *c_min_bias =
+      hk_resolve_emulation_twin(dev, lazy_c, false);
+   CHECK(c_min_bias && c_min_bias->min_lod_emulating &&
+         c_min_bias->lod_bias_emulating && !c_min_bias->border_emulating);
+   CHECK(!c_min_bias->min_lod_source && !c_min_bias->lod_bias_source &&
+         c_min_bias->border_source != NULL);
+
+   p_atomic_set(&pdev->border_emulation, 1);
    struct hk_api_shader *c_all = hk_resolve_emulation_twin(dev, lazy_c, false);
    CHECK(c_all && c_all->min_lod_emulating && c_all->lod_bias_emulating &&
          c_all->border_emulating);
@@ -724,8 +734,17 @@ test_gen4_chip(enum agx_chip chip, const char *name)
 
    p_atomic_set(&pdev->border_emulation, 1);
    p_atomic_set(&pdev->min_lod_emulation_mask, bit_2d);
+   struct hk_api_shader *deser_scoped = NULL;
+   CHECK(roundtrip_shader(dev, ser_lazy, &deser_scoped) == VK_SUCCESS);
+   CHECK(deser_scoped->lod_bias_emulating && !deser_scoped->lod_bias_source);
+   CHECK(!deser_scoped->border_emulating && deser_scoped->border_source != NULL);
+   CHECK(deser_scoped->min_lod_emulating && !deser_scoped->min_lod_source);
+   destroy_shader(dev, deser_scoped);
+
+   instance->drirc.performance.assume_border_emulation = true;
    struct hk_api_shader *deser_all = NULL;
    CHECK(roundtrip_shader(dev, ser_lazy, &deser_all) == VK_SUCCESS);
+   instance->drirc.performance.assume_border_emulation = false;
    CHECK(deser_all->lod_bias_emulating && !deser_all->lod_bias_source);
    CHECK(deser_all->border_emulating && !deser_all->border_source);
    CHECK(deser_all->min_lod_emulating && !deser_all->min_lod_source);

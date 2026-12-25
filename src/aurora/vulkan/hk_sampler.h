@@ -71,6 +71,10 @@ struct hk_sampler {
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_sampler, vk.base, VkSampler,
                                VK_OBJECT_TYPE_SAMPLER)
 
+VkBorderColor hk_fold_custom_border_color(enum agx_chip chip,
+                                          bool scaled_sampling,
+                                          const VkSamplerCreateInfo *info);
+
 /* VK_EXT_descriptor_buffer capture/replay data of a sampler: each plane's
  * sampler heap indices plus one, 0 for none. */
 struct hk_sampler_capture {

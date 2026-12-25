@@ -10,6 +10,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_serialize.h"
 #include "hk_device.h"
+#include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "util/blob.h"
@@ -764,10 +765,12 @@ make_fake_api_shader(struct hk_device *dev)
 static void
 test_shader_binary_cache_clock_eviction(void)
 {
+   struct hk_instance *instance = calloc(1, sizeof(*instance));
    struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
    struct hk_device *dev = calloc(1, sizeof(*dev));
-   CHECK(pdev != NULL && dev != NULL);
+   CHECK(instance != NULL && pdev != NULL && dev != NULL);
 
+   pdev->vk.instance = &instance->vk;
    pdev->dev.chip = AGX_CHIP_G17P;
    dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
    dev->vk.base.device = &dev->vk;
@@ -856,6 +859,7 @@ test_shader_binary_cache_clock_eviction(void)
    CHECK(dev->shader_binary_cache.clock_hand == 0);
    free(dev);
    free(pdev);
+   free(instance);
 }
 
 int

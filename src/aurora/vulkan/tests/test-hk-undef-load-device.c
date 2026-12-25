@@ -1302,7 +1302,14 @@ check_alias_clear(void)
    finish(&r, cb);
    printf("ok   %-40s %s, loads %u\n", context, kept ? "kept" : "recorded",
           r.loads);
-   CHECK(r.renders == 1 && r.loads == 1);
+   CHECK(r.loads == 1);
+   if (kept && agx_chip_raw_metadata_writes_stale(dev->dev.chip)) {
+      /* Here a render clears compressed images, and the pass waits for it. */
+      CHECK(r.renders == 2);
+      CHECK(last_render(&r)->barrier[HK_SYNC_VDM] != DRM_ASAHI_BARRIER_NONE);
+   } else {
+      CHECK(r.renders == 1);
+   }
    PROC(FreeCommandBuffers)(device, pool, 1, &cb);
 }
 

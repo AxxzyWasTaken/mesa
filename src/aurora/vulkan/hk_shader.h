@@ -275,6 +275,9 @@ struct hk_shader_info {
          /* Pre-lowering proof that the fragment shader is a side-effect-free
           * 1:1 copy from one static 2D texture to FRAG_RESULT_DATA0. */
          struct hk_fs_copy_1to1 copy_1to1;
+         /* The varying components that this main reads as flat inputs
+          * (hk_nir_flat_inputs()). */
+         uint64_t flat_inputs;
       } fs;
 
       struct {
@@ -317,6 +320,11 @@ struct hk_shader_info {
     * Only original vertex/tess/geom hardware variants qualify. False is unknown.
     */
    bool default_layer_zero;
+
+   /* The varying components that this vertex shader writes as zero in a draw of
+    * one instance (hk_nir_single_instance_zero_outputs()). Always 0 in other
+    * stages, so also in the hardware vertex programs made from them. */
+   uint64_t single_instance_zero;
 
    /* External API memory writes (stores, atomics, transform feedback). */
    bool writes_external_memory;
@@ -495,11 +503,21 @@ struct hk_fast_link_key_fs {
    struct agx_fs_prolog_key prolog;
    struct agx_fs_epilog_key epilog;
    struct hk_local_read_link_key local_read;
+   /* The flat inputs that are zero in this draw, as they come from the index of
+    * its only instance: the low and high half of a mask as in
+    * hk_shader_info::fs.flat_inputs. Only the inline-blend program uses it. */
+   uint32_t zero_flat[2];
    bool pure_noop;
    /* The GPU writes the push constants, so the program may not have a constant
     * program that the CPU evaluates. */
    bool generated_push;
 };
+
+static inline uint64_t
+hk_fast_link_key_zero_flat(const struct hk_fast_link_key_fs *key)
+{
+   return key->zero_flat[0] | ((uint64_t)key->zero_flat[1] << 32);
+}
 
 /* Bounded lock-free cache of drawn immutable fast-linked variants on
  * shader->linked. Sixteen slots cover dynamic state / vertex-input prolog
@@ -945,6 +963,7 @@ struct hk_api_shader {
    bool variant_flags_valid;
    bool any_variant_writes_external_memory;
    bool any_variant_uses_storage_images;
+   bool any_variant_buf_reads_unsafe;
 
    /* True when hk_cmd_bind_graphics_shader() has no slow-bind hooks to check
     * (no folded_passthrough_gs, tier0_origin, tier1_reopt, or lazy-emulation
@@ -964,6 +983,13 @@ struct hk_api_shader {
     * needing it would have left out (serialized; such a binary is refused
     * there, so a cache never hands it out unneeded). */
    bool border_emulating;
+
+   /* Bitmask of descriptor sets (0..HK_MAX_SETS-1) from which this shader may
+    * sample with a custom-border candidate op (valid whenever
+    * border_source != NULL; serialized). Draws/dispatches only promote to
+    * hk_border_twin() when a bound descriptor set in this mask carries an
+    * active emulated border sampler. */
+   uint16_t border_set_mask;
 
    /* Non-NULL for a Gen4/Gen4_HAL200 shader compiled without sampler min/max
     * emulation because the device had created no non-point MIN/MAX sampler yet:
@@ -1360,6 +1386,7 @@ bool hk_late_desc_lazy_twins_enabled(const struct hk_device *dev,
 struct hk_api_shader *hk_resolve_emulation_twin_ex(struct hk_device *dev,
                                                    struct hk_api_shader *obj,
                                                    bool force_full,
+                                                   bool need_border,
                                                    bool need_minmax);
 struct hk_api_shader *hk_resolve_emulation_twin(struct hk_device *dev,
                                                 struct hk_api_shader *obj,
@@ -2448,4 +2475,13 @@ static inline bool
 hk_chip_raw_vbo_fetch(enum agx_chip chip)
 {
    return agx_chip_agx3_path(chip);
+}
+
+/* Single-sample AGX3 fragment shaders share one smooth 1/W reciprocal across
+ * smooth pixel and smooth centroid interpolants because Borealis offers
+ * programmable sample locations only for multisampling. */
+static inline bool
+hk_chip_shares_center_w(enum agx_chip chip, unsigned samples)
+{
+   return agx_chip_agx3_path(chip) && samples == 1;
 }

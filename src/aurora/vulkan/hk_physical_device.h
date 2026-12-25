@@ -122,13 +122,25 @@ struct hk_physical_device {
    bool scaled_sampling;
    bool scaled_storage;
 
-   /* Set once a device of this GPU creates a sampler whose border colour G17P
-    * shaders must emulate (hk_CreateSampler). Shaders compiled before then
-    * leave the emulation out and are replaced by emulating twins when bound
-    * (hk_border_twin); hk_deserialize_api_shader_impl() eagerly promotes
-    * deferred-twin entries (reusing promoted twins from disk_cache) and rejects
-    * demotions while shaders without border-eligible sampling stay cached. */
+   /* Set once a device of this GPU creates a sampler whose border colour
+    * shaders must emulate (hk_CreateSampler), or an RGBA4 image view pairs
+    * with a deferred FLOAT_OPAQUE_BLACK sampler. Acts as a fast-path guard:
+    * when zero, no draw or dispatch can bind an emulated border sampler; once
+    * set, draws and dispatches promote to hk_border_twin() only when a bound
+    * descriptor set intersecting the shader's border_set_mask carries an
+    * active emulated border sampler (or assume_border_emulation is enabled). */
    uint32_t border_emulation;
+
+   /* Atomic bitmask (HK_BORDER_SAMPLER_*) of emulated border sampler classes
+    * serialized into a VK_EXT_descriptor_buffer via vkGetDescriptorEXT() or a
+    * non-embedded descriptor-buffer set layout's immutable sampler. */
+   uint32_t border_desc_buffer_used;
+
+   /* Monotonic generation bumped whenever any pool descriptor set gains a new
+    * border_sampler_flags bit, border_desc_buffer_used gains a bit, or
+    * has_rgba4_image transitions from 0 to 1, so repeated submits can skip
+    * rescanning lazy-twin sites in O(1) when unchanged. */
+   uint32_t border_desc_update_gen;
 
    /* Set once a device of this GPU creates an RGBA4 UNORM image view
     * (hk_image_view_init) or a G17P CLAMP_TO_BORDER FLOAT_OPAQUE_BLACK
@@ -203,7 +215,7 @@ struct hk_physical_device {
 #define HK_LONG_TEXEL_INTEGER (1u << 2)
    uint32_t long_texel_buffer;
 
-   /* Which of border_emulation, min_lod_emulation_mask, sparse_bda_residency,
+   /* Which of min_lod_emulation_mask, sparse_bda_residency,
     * lod_bias_emulation and long_texel_buffer earlier runs of this program set.
     * Unlike vk.disk_cache, it does not depend on the driver build. NULL without
     * a disk cache. */
@@ -245,8 +257,6 @@ hk_physical_device_min_lod_mask(const struct hk_physical_device *pdev)
    return __atomic_load_n(&pdev->min_lod_emulation_mask, __ATOMIC_ACQUIRE);
 }
 
-void hk_border_emulation_recall(struct hk_physical_device *pdev);
-void hk_border_emulation_remember(struct hk_physical_device *pdev);
 void hk_min_lod_emulation_recall(struct hk_physical_device *pdev);
 struct hk_instance;
 bool hk_image_view_min_lod_supported(const struct hk_instance *instance,

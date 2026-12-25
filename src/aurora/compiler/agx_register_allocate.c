@@ -4142,7 +4142,7 @@ agx_ra_assign_local(struct ra_ctx *rctx)
        * path if it cannot inherit the vector's physical register. */
       bool coalesce_split = I->op == AGX_OPCODE_SPLIT && I->src[0].kill;
       if (coalesce_split &&
-          rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
+          agx_isa_is_agx3(rctx->shader->key->dev.encoding)) {
          const unsigned base = ssa_to_reg[I->src[0].value];
          const unsigned width = agx_size_align_16(agx_split_width(I));
          agx_foreach_ssa_dest(I, d) {
@@ -5728,7 +5728,7 @@ agx_ra(agx_context *ctx)
          bool excessive = false;
          const bool reject_loop_spill =
             ctx->sampled_cap_applied_level <= AGX_SAMPLED_CAP_LOOSE &&
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+            agx_isa_is_agx3(ctx->key->dev.encoding) &&
             !ctx->key->dev.emit_agx3d;
 
          agx_foreach_block(ctx, blk) {
@@ -7262,12 +7262,12 @@ agx_sampled_cap_spills_excessive(const agx_context *ctx)
 
             const unsigned comps = util_bitcount(I->mask);
             /* An optional occupancy cap never pays for hot-loop TPS spills or
-             * reloads on AGX3C: reject any RA spill/fill inside a loop on
-             * DENSE, TIGHT, and LOOSE caps so loop-heavy shaders compile from
-             * the whole file instead of spilling inside hot loops. */
+             * reloads on AGX3B/non-G18G AGX3C: reject any RA spill/fill inside
+             * a loop on DENSE, TIGHT, and LOOSE caps so loop-heavy shaders
+             * compile from the whole file instead of spilling inside hot loops. */
             if (depth > 0 &&
                 ctx->sampled_cap_applied_level <= AGX_SAMPLED_CAP_LOOSE &&
-                ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+                agx_isa_is_agx3(ctx->key->dev.encoding) &&
                 !ctx->key->dev.emit_agx3d) {
                free(loop_depth);
                return true;

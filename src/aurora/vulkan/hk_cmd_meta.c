@@ -136,6 +136,7 @@ hk_copy_push_descriptor_set(struct hk_push_descriptor_set *dst,
    dst->layout_flags = src->layout_flags;
    dst->size = src->size;
    dst->has_minmax_sampler = src->has_minmax_sampler;
+   dst->border_sampler_flags = src->border_sampler_flags;
    if (src->size > dst->dirty_size)
       dst->dirty_size = src->size;
    hk_push_descriptor_set_reset_upload(dst);
@@ -180,6 +181,9 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
    save->push_active0 = !!(desc->push_active & BITFIELD_BIT(0));
    save->buffer_active0 = !!(desc->buffer_active & BITFIELD_BIT(0));
    save->minmax_set0 = !!(desc->minmax_sets_mask & BITFIELD_BIT(0));
+   save->border_set0 = !!(desc->border_sets_mask & BITFIELD_BIT(0));
+   save->deferred_rgba4_set0 =
+      !!(desc->deferred_rgba4_sets_mask & BITFIELD_BIT(0));
    save->embedded_samplers0 = !!(desc->embedded_samplers_mask & BITFIELD_BIT(0));
    save->buffer_set0 = desc->root.sets[0];
    save->buffer_set_size0 = desc->set_sizes[0];
@@ -194,12 +198,15 @@ hk_meta_begin(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       if (dst != NULL) {
          hk_copy_push_descriptor_set(dst, src);
          desc->push[0]->has_minmax_sampler = false;
+         desc->push[0]->border_sampler_flags = 0;
       } else {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
          save->has_push_desc0 = false;
       }
    }
    desc->minmax_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+   desc->border_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+   desc->deferred_rgba4_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
    desc->embedded_samplers_mask &= (uint16_t)~BITFIELD_BIT(0);
 
    static_assert(sizeof(save->push) == sizeof(desc->root.push));
@@ -312,6 +319,14 @@ hk_meta_end(struct hk_cmd_buffer *cmd, struct hk_meta_save *save,
       desc->minmax_sets_mask |= (uint16_t)BITFIELD_BIT(0);
    else
       desc->minmax_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+   if (save->border_set0)
+      desc->border_sets_mask |= (uint16_t)BITFIELD_BIT(0);
+   else
+      desc->border_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
+   if (save->deferred_rgba4_set0)
+      desc->deferred_rgba4_sets_mask |= (uint16_t)BITFIELD_BIT(0);
+   else
+      desc->deferred_rgba4_sets_mask &= (uint16_t)~BITFIELD_BIT(0);
    if (save->embedded_samplers0)
       desc->embedded_samplers_mask |= (uint16_t)BITFIELD_BIT(0);
    else
@@ -4355,6 +4370,42 @@ hk_agx3_gen10_mip_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
    }
 }
 
+static bool hk_xfer_overlap_begin(struct hk_cmd_buffer *cmd,
+                                  const struct hk_xfer_range *range);
+static void hk_xfer_overlap_end(struct hk_cmd_buffer *cmd,
+                                bool was_meta_overlap);
+
+/* Disjoint transfer/meta compute launches omit trailing strong flushes and
+ * overlap with adjacent independent launches whenever the chip supports
+ * recorded CDM flushes and overlap/deferred barriers. */
+static inline enum agx_barrier
+hk_meta_overlap_barrier(const struct hk_device *dev)
+{
+   const enum agx_chip chip = dev->dev.chip;
+   const bool can_overlap =
+      agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2 ||
+      agx_chip_elide_app_dispatch_barrier(chip);
+   return (can_overlap && hk_cdm_flush_recorded(dev) &&
+           !HK_PERF(dev, FULLCDMBARRIER))
+             ? AGX_BARRIER_OVERLAP
+             : AGX_BARRIER_ALL;
+}
+
+/* Byte size of a single layer at one mip level for overlap tracking. */
+static inline uint64_t
+hk_meta_level_size_B(const struct ail_layout *layout, unsigned level)
+{
+   if (layout->tiling == AIL_TILING_LINEAR)
+      return layout->layer_stride_B ? layout->layer_stride_B : layout->size_B;
+   if (level + 1 < ARRAY_SIZE(layout->level_offsets_B) &&
+       layout->level_offsets_B[level + 1] > layout->level_offsets_B[level])
+      return layout->level_offsets_B[level + 1] -
+             layout->level_offsets_B[level];
+   return layout->size_B > layout->level_offsets_B[level]
+             ? layout->size_B - layout->level_offsets_B[level]
+             : layout->size_B;
+}
+
 static void
 hk_g17p_compute_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
                      struct hk_image *dst, const VkBlitImageInfo2 *info)
@@ -4366,8 +4417,14 @@ hk_g17p_compute_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
       return;
    }
 
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const struct ail_layout *src_layout = &src->planes[0].layout;
    const struct ail_layout *dst_layout = &dst->planes[0].layout;
+   const enum agx_barrier barrier = hk_meta_overlap_barrier(dev);
+   const uint64_t src_base = hk_image_base_address(src, 0);
+   const uint64_t dst_base = hk_image_base_address(dst, 0);
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
 
    for (uint32_t r = 0; r < info->regionCount; ++r) {
       const VkImageBlit2 *region = &info->pRegions[r];
@@ -4392,7 +4449,7 @@ hk_g17p_compute_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
              dst_layout->stride_el[dst_level], dst_tile.width_el,
              dst_tile.height_el, &dst_tile_config)) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_UNKNOWN);
-         return;
+         goto out;
       }
       const bool odd = src_width == (uint64_t)width * 2 + 1 ||
                        src_height == (uint64_t)height * 2 + 1;
@@ -4402,7 +4459,7 @@ hk_g17p_compute_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
          struct agx_ptr axis =
             hk_pool_alloc(cmd, (width + height) * sizeof(uint32_t), 4);
          if (unlikely(axis.cpu == NULL))
-            return;
+            goto out;
 
          uint32_t *entries = axis.cpu;
          const bool x_ok =
@@ -4413,16 +4470,42 @@ hk_g17p_compute_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
          axis_gpu = axis.gpu;
       }
 
+      const uint64_t src_level_size_B =
+         hk_meta_level_size_B(src_layout, src_level);
+      const uint64_t dst_level_size_B =
+         hk_meta_level_size_B(dst_layout, dst_level);
+
       for (uint32_t l = 0; l < layers; ++l) {
          const uint32_t src_layer = region->srcSubresource.baseArrayLayer + l;
          const uint32_t dst_layer = region->dstSubresource.baseArrayLayer + l;
+         const uint64_t src_addr =
+            src_base + ail_get_layer_level_B(src_layout, src_layer, src_level);
+         const uint64_t dst_addr =
+            dst_base + ail_get_layer_level_B(dst_layout, dst_layer, dst_level);
+
+         hk_meta_reserve_compute_attachment_pair(
+            cmd, src_base, src->planes[0].layout.size_B,
+            dst_base, dst->planes[0].layout.size_B);
+
+         const bool track_overlap =
+            barrier == AGX_BARRIER_OVERLAP &&
+            src_level_size_B <= UINT64_MAX - src_addr &&
+            dst_level_size_B <= UINT64_MAX - dst_addr;
+         const enum agx_barrier launch_barrier =
+            track_overlap ? barrier : AGX_BARRIER_ALL;
+         bool was_overlap = false;
+         if (track_overlap) {
+            was_overlap = hk_xfer_overlap_begin(
+               cmd, &(struct hk_xfer_range){src_addr,
+                                            src_addr + src_level_size_B,
+                                            dst_addr,
+                                            dst_addr + dst_level_size_B});
+         }
 
          if (odd) {
             const struct libagx_mipmap_unorm8x4_odd_args args = {
-               .dest = hk_image_base_address(dst, 0) +
-                       ail_get_layer_level_B(dst_layout, dst_layer, dst_level),
-               .src = hk_image_base_address(src, 0) +
-                      ail_get_layer_level_B(src_layout, src_layer, src_level),
+               .dest = dst_addr,
+               .src = src_addr,
                .axis = axis_gpu,
                .dest_width_px = width,
                .dest_height_px = height,
@@ -4434,17 +4517,12 @@ hk_g17p_compute_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
                .src_tile_height_log2 = src_tile_config.tile_height_log2,
             };
 
-            hk_meta_reserve_compute_attachment_pair(
-               cmd, hk_image_base_address(src, 0), src->planes[0].layout.size_B,
-               hk_image_base_address(dst, 0), dst->planes[0].layout.size_B);
             libagx_mipmap_unorm8x4_odd_struct(
-               cmd, agx_2d(width, height), AGX_BARRIER_ALL, args);
+               cmd, agx_2d(width, height), launch_barrier, args);
          } else {
             const struct libagx_mipmap_unorm8x4_args args = {
-               .dest = hk_image_base_address(dst, 0) +
-                       ail_get_layer_level_B(dst_layout, dst_layer, dst_level),
-               .src = hk_image_base_address(src, 0) +
-                      ail_get_layer_level_B(src_layout, src_layer, src_level),
+               .dest = dst_addr,
+               .src = src_addr,
                .dest_width_px = width,
                .dest_height_px = height,
                .src_scale_x = src_width == width ? 1 : 2,
@@ -4457,25 +4535,25 @@ hk_g17p_compute_blit(struct hk_cmd_buffer *cmd, struct hk_image *src,
                .src_tile_height_log2 = src_tile_config.tile_height_log2,
             };
 
-            hk_meta_reserve_compute_attachment_pair(
-               cmd, hk_image_base_address(src, 0), src->planes[0].layout.size_B,
-               hk_image_base_address(dst, 0), dst->planes[0].layout.size_B);
             libagx_mipmap_unorm8x4_struct(cmd, agx_2d(width, height),
-                                          AGX_BARRIER_ALL, args);
+                                          launch_barrier, args);
          }
+         if (track_overlap)
+            hk_xfer_overlap_end(cmd, was_overlap);
          if (vk_command_buffer_has_error(&cmd->vk))
-            return;
+            goto out;
 
          if (cmd->current_cs.cs) {
             hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
-                                      hk_image_base_address(src, 0),
-                                      src->planes[0].layout.size_B);
+                                      src_base, src->planes[0].layout.size_B);
             hk_drm_attachment_set_add(&cmd->current_cs.cs->compute_attachments,
-                                      hk_image_base_address(dst, 0),
-                                      dst->planes[0].layout.size_B);
+                                      dst_base, dst->planes[0].layout.size_B);
          }
       }
    }
+
+out:
+   cmd->state.xfer_global_store_recording = was_global_store;
 }
 
 enum hk_1to1_rgba8_blit_mode {
@@ -5276,8 +5354,11 @@ hk_1to1_rgba8_blit_supported(const struct hk_device *dev,
    if (!src_base || !dst_base)
       return false;
    if (src != dst &&
-       hk_g17p_va_ranges_overlap(src_base, src_layout->size_B,
-                                 dst_base, dst_layout->size_B))
+       ((src->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
+        (dst->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) ||
+        src->has_va_alias || dst->has_va_alias ||
+        hk_g17p_va_ranges_overlap(src_base, src_layout->size_B,
+                                  dst_base, dst_layout->size_B)))
       return false;
 
    for (uint32_t r = 0; r < info->regionCount; ++r) {
@@ -5792,11 +5873,10 @@ hk_xfer_resolveimage2(VkCommandBuffer commandBuffer,
    const struct ail_layout *src_layout = &src_image->planes[0].layout;
    const struct ail_layout *dst_layout = &dst_image->planes[0].layout;
    bool raw_unorm8x4 =
-      agx_chip_native_agx3(dev->dev.chip) &&
       src_image->vk.image_type == VK_IMAGE_TYPE_2D &&
       dst_image->vk.image_type == VK_IMAGE_TYPE_2D &&
-      src_image->vk.format == VK_FORMAT_R8G8B8A8_UNORM &&
-      dst_image->vk.format == VK_FORMAT_R8G8B8A8_UNORM &&
+      src_image->vk.format == dst_image->vk.format &&
+      hk_raw_resolve_unorm8x4_format_supported(src_image->vk.format) &&
       (src_image->vk.samples == VK_SAMPLE_COUNT_2_BIT ||
        src_image->vk.samples == VK_SAMPLE_COUNT_4_BIT) &&
       dst_image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
@@ -5846,12 +5926,21 @@ hk_xfer_resolveimage2(VkCommandBuffer commandBuffer,
          (uint32_t)region->dstOffset.y <= dst_extent.height &&
          region->extent.height <=
             dst_extent.height - (uint32_t)region->dstOffset.y &&
+         ail_get_level_size_B(src_layout, region->srcSubresource.mipLevel) <=
+            UINT32_MAX &&
+         ail_get_level_size_B(dst_layout, region->dstSubresource.mipLevel) <=
+            UINT32_MAX &&
          (uint64_t)region->extent.width * region->extent.height <= UINT32_MAX;
    }
 
    if (raw_unorm8x4) {
       struct hk_meta_save save;
       hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
+      const enum agx_barrier barrier = hk_meta_overlap_barrier(dev);
+      const uint64_t src_base = hk_image_base_address(src_image, 0);
+      const uint64_t dst_base = hk_image_base_address(dst_image, 0);
+      const bool was_global_store = cmd->state.xfer_global_store_recording;
+      cmd->state.xfer_global_store_recording = true;
       for (uint32_t r = 0; r < pResolveImageInfo->regionCount; ++r) {
          const VkImageResolve2 *region = &pResolveImageInfo->pRegions[r];
          const uint32_t src_level = region->srcSubresource.mipLevel;
@@ -5861,15 +5950,19 @@ hk_xfer_resolveimage2(VkCommandBuffer commandBuffer,
          const struct ail_tile src_tile = src_layout->tilesize_el[src_level];
          const struct ail_tile dst_tile = dst_layout->tilesize_el[dst_level];
          const bool dst_tiled = dst_layout->tiling == AIL_TILING_GPU;
+         const uint64_t src_level_size_B =
+            hk_meta_level_size_B(src_layout, src_level);
+         const uint64_t dst_level_size_B =
+            hk_meta_level_size_B(dst_layout, dst_level);
 
          for (uint32_t layer = 0; layer < layers; ++layer) {
             const struct libagx_resolve_unorm8x4_args args = {
-               .dest = hk_image_base_address(dst_image, 0) +
+               .dest = dst_base +
                        ail_get_layer_level_B(
                           dst_layout,
                           region->dstSubresource.baseArrayLayer + layer,
                           dst_level),
-               .src = hk_image_base_address(src_image, 0) +
+               .src = src_base +
                       ail_get_layer_level_B(
                          src_layout,
                          region->srcSubresource.baseArrayLayer + layer,
@@ -5895,16 +5988,33 @@ hk_xfer_resolveimage2(VkCommandBuffer commandBuffer,
                .src_tiled = true,
                .resolve_mode = 0,
             };
+            const bool track_overlap =
+               barrier == AGX_BARRIER_OVERLAP &&
+               src_level_size_B <= UINT64_MAX - args.src &&
+               dst_level_size_B <= UINT64_MAX - args.dest;
+            const enum agx_barrier launch_barrier =
+               track_overlap ? barrier : AGX_BARRIER_ALL;
+            bool was_overlap = false;
+            if (track_overlap) {
+               was_overlap = hk_xfer_overlap_begin(
+                  cmd, &(struct hk_xfer_range){args.src,
+                                               args.src + src_level_size_B,
+                                               args.dest,
+                                               args.dest + dst_level_size_B});
+            }
             libagx_resolve_unorm8x4_struct(
                cmd, agx_1d((uint64_t)region->extent.width *
                            region->extent.height),
-               AGX_BARRIER_ALL, args);
+               launch_barrier, args);
+            if (track_overlap)
+               hk_xfer_overlap_end(cmd, was_overlap);
             if (vk_command_buffer_has_error(&cmd->vk))
                break;
          }
          if (vk_command_buffer_has_error(&cmd->vk))
             break;
       }
+      cmd->state.xfer_global_store_recording = was_global_store;
       hk_meta_end(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
       return;
    }
@@ -6007,6 +6117,25 @@ hk_meta_resolve_rendering(struct hk_cmd_buffer *cmd,
 static void
 hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
 {
+   if (!size)
+      return;
+
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const enum agx_barrier barrier = hk_meta_overlap_barrier(dev);
+   const bool track_overlap =
+      barrier == AGX_BARRIER_OVERLAP &&
+      size <= UINT64_MAX - src && size <= UINT64_MAX - dst;
+   const enum agx_barrier launch_barrier =
+      track_overlap ? barrier : AGX_BARRIER_ALL;
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   bool was_overlap = false;
+
+   if (track_overlap) {
+      was_overlap = hk_xfer_overlap_begin(
+         cmd, &(struct hk_xfer_range){src, src + size, dst, dst + size});
+   }
+   cmd->state.xfer_global_store_recording = true;
+
    /* Use vectorized copies for as much of the buffer as possible. This requires
     * that dst, src, and size are all properly aligned. Failing to check for
     * alignment on the buffers causes subtle and hard-to-debug issues!
@@ -6017,7 +6146,7 @@ hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
       unsigned bytes = uint4s * 16;
 
       libagx_copy_uint4(cmd, agx_1d(agx_copy_uint4_threads_x(uint4s)),
-                        AGX_BARRIER_ALL, dst, src, uint4s);
+                        launch_barrier, dst, src, uint4s);
 
       dst += bytes;
       src += bytes;
@@ -6034,7 +6163,7 @@ hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
       if (uints <= UINT32_MAX) {
          size_t bytes = uints * 4;
 
-         libagx_copy_uint(cmd, agx_1d((uint32_t)uints), AGX_BARRIER_ALL, dst,
+         libagx_copy_uint(cmd, agx_1d((uint32_t)uints), launch_barrier, dst,
                           src);
 
          dst += bytes;
@@ -6044,8 +6173,12 @@ hk_cmd_copy(struct hk_cmd_buffer *cmd, uint64_t dst, uint64_t src, size_t size)
    }
 
    if (size) {
-      libagx_copy_uchar(cmd, agx_1d(size), AGX_BARRIER_ALL, dst, src);
+      libagx_copy_uchar(cmd, agx_1d(size), launch_barrier, dst, src);
    }
+
+   cmd->state.xfer_global_store_recording = was_global_store;
+   if (track_overlap)
+      hk_xfer_overlap_end(cmd, was_overlap);
 }
 
 /* Buffer copy regions in one dispatch: the regions of one vkCmdCopyBuffer
@@ -6251,11 +6384,17 @@ static bool
 hk_xfer_overlap_begin(struct hk_cmd_buffer *cmd,
                       const struct hk_xfer_range *range)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_xfer_overlap *o = &cmd->xfer_overlap;
    struct hk_cs *cs = cmd->current_cs.cs;
+   const bool agx2 =
+      agx_chip_command_stream_generation(dev->dev.chip) ==
+      AGX_CS_GENERATION_AGX2;
    bool open = cs && cs == o->cs &&
-               (cs->current == cs->app_dispatch_end ||
-                cs->current == cs->overlap_precomp_end);
+               (agx2 ? (cs->cdm_flush_pending &&
+                        !cmd->state.cs.cdm_barrier_pending)
+                     : (cs->current == cs->app_dispatch_end ||
+                        cs->current == cs->overlap_precomp_end));
 
    if (open) {
       bool wait = o->count == HK_XFER_OVERLAP_MAX;
@@ -6269,8 +6408,14 @@ hk_xfer_overlap_begin(struct hk_cmd_buffer *cmd,
                                     r->src_hi);
       }
       if (wait) {
-         cs->app_dispatch_end = NULL;
-         cs->overlap_precomp_end = NULL;
+         if (agx2) {
+            cmd->state.cs.cdm_barrier_pending = true;
+            cmd->state.cs.cdm_barrier_full_needed = true;
+            cmd->state.cs.cdm_barrier_war_only = false;
+         } else {
+            cs->app_dispatch_end = NULL;
+            cs->overlap_precomp_end = NULL;
+         }
          open = false;
       }
    }
@@ -7653,6 +7798,8 @@ hk_g17p_tiled_upload(struct hk_cmd_buffer *cmd,
    disp->CmdDispatch(cb, groups[0], groups[1], groups[2]);
    cmd->state.xfer_global_store_recording = was_global_store;
    cmd->state.meta_overlap = was_meta_overlap;
+   if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write)
+      cmd->current_cs.cs->has_unflushed_tiled_upload = true;
 }
 
 static_assert(sizeof(struct hk_tiled_upload_region) == 64,
@@ -7990,6 +8137,9 @@ hk_tiled_upload_pending_flush(struct hk_cmd_buffer *cmd)
    cmd->state.xfer_upload_recording = was_xfer_upload;
    hk_sync_xfer_end(cmd);
 
+   if (cmd->current_cs.cs && cmd->current_cs.cs->has_unflushed_xfer_write)
+      cmd->current_cs.cs->has_unflushed_tiled_upload = true;
+
    if (pending.crossed_barrier) {
       const VkMemoryBarrier2 barrier = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
@@ -8226,6 +8376,9 @@ hk_dispatch_raw_image_copy(struct hk_cmd_buffer *cmd,
       cmd, agx_3d(args.width_el, args.height_el, args.slice_count),
       AGX_BARRIER_OVERLAP, args, variant);
    cmd->state.xfer_global_store_recording = was_global_store;
+   if (args.dest_tiled && cmd->current_cs.cs &&
+       cmd->current_cs.cs->has_unflushed_xfer_write)
+      cmd->current_cs.cs->has_unflushed_tiled_upload = true;
 }
 
 static void
@@ -8677,9 +8830,9 @@ hk_agx3_compressed_buffer_to_image_supported(
    struct hk_device *dev, const struct hk_buffer *buffer,
    const struct hk_image *image, const VkCopyBufferToImageInfo2 *info)
 {
-   if (!agx_isa_is_agx3(agx_chip_isa_encoding(dev->dev.chip)) ||
-       agx_chip_descriptor_generation(dev->dev.chip) !=
-          AGX_DESCRIPTOR_GENERATION_10 ||
+   /* Admission follows the Gen10 compressed storage PBE path; an ISA check
+    * for AGX3B/C misses AGX3D (G18G), which uses the same Gen10 PBE. */
+   if (!hk_agx3_compressed_buf2img_chip_supported(dev->dev.chip) ||
        !hk_chip_supports_compressed_storage_pbe(dev->dev.chip) ||
        info->regionCount == 0 || image->plane_count != 1 ||
        image->vk.image_type != VK_IMAGE_TYPE_2D ||
@@ -9751,7 +9904,8 @@ hk_g17p_comp_src_copy_supported(const struct hk_device *dev,
                                 const struct hk_image *dst,
                                 const VkCopyImageInfo2 *info)
 {
-   if (!agx_chip_native_agx3(dev->dev.chip) || info->regionCount == 0 ||
+   if (!hk_agx3_comp_src_copy_chip_supported(dev->dev.chip) ||
+       info->regionCount == 0 ||
        src == dst ||
        src->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
        dst->vk.samples != VK_SAMPLE_COUNT_1_BIT ||
@@ -9769,7 +9923,6 @@ hk_g17p_comp_src_copy_supported(const struct hk_device *dev,
    const struct ail_layout *dst_layout = &dst->planes[0].layout;
    if (!src_layout->compressed || dst_layout->compressed ||
        src_layout->tiling != AIL_TILING_GPU ||
-       src_layout->policy == AIL_LAYOUT_POLICY_M5 ||
        (dst_layout->tiling != AIL_TILING_GPU &&
         dst_layout->tiling != AIL_TILING_LINEAR))
       return false;
@@ -10091,7 +10244,9 @@ hk_m5_is_compressed_r11(const struct hk_image *image)
  *    compression metadata to uncompressed on full-level overwrites (or
  *    decompress in place via libagx_agx3_decompress on partial rectangles,
  *    skipping tiles that are already uncompressed) and then store raw 32-bit
- *    words directly into the GPU-tiled body.
+ *    words directly into the GPU-tiled body. On M5 both sample a tile before
+ *    they write its metadata: fragment shaders could go on using the old one
+ *    otherwise (agx_chip_raw_metadata_writes_stale()).
  *  - Reads from compressed B10G11R11 (CopyImageToBuffer, CopyImage) stay
  *    strictly read-only: each thread inspects the source 16x16 tile's 64-bit
  *    metadata word and loads raw 32-bit words from the packed body for
@@ -10415,6 +10570,80 @@ hk_m5_r11_compute_barrier(struct hk_cmd_buffer *cmd)
       vk_command_buffer_to_handle(&cmd->vk), &dep);
 }
 
+/* Barrier after an R11 compressed-image metadata reset or decompress launch:
+ * - Full-level overwrite (reset_only) writes only metadata while the following
+ *   copy writes only the disjoint body: overlap them.
+ * - Partial-level decompress has a true WAR/WAW on the body; when the copy
+ *   consumes no texture data from that same image/level (same_mem == false),
+ *   weak ordering suffices on coherent single-die chips without VA aliasing,
+ *   deferring the strong visibility flush to the real barrier or stream end.
+ * - Same-image/level, aliased, multi-die, or non-weak chips keep a full flush.
+ */
+static inline enum agx_barrier
+hk_meta_r11_decompress_barrier(struct hk_cmd_buffer *cmd, bool full_level,
+                               bool same_mem)
+{
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (same_mem || HK_PERF(dev, FULLCDMBARRIER) ||
+       !hk_cdm_flush_recorded(dev))
+      return AGX_BARRIER_ALL;
+   if (full_level)
+      return hk_meta_overlap_barrier(dev);
+   if (agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) && !hk_cmd_alias_scope(cmd))
+      return AGX_BARRIER_NONE;
+   return AGX_BARRIER_ALL;
+}
+
+static inline bool
+hk_m5_r11_slice_ranges_overlap(uint32_t a_level, uint32_t a_first,
+                               uint32_t a_count, uint32_t b_level,
+                               uint32_t b_first, uint32_t b_count)
+{
+   if (a_level != b_level || a_count == 0 || b_count == 0)
+      return false;
+   const uint64_t a_lo = a_first;
+   const uint64_t a_hi = a_lo + a_count;
+   const uint64_t b_lo = b_first;
+   const uint64_t b_hi = b_lo + b_count;
+   return MAX2(a_lo, b_lo) < MIN2(a_hi, b_hi);
+}
+
+static bool
+hk_m5_r11_b2i_region_conflicts(struct hk_cmd_buffer *cmd,
+                               const struct hk_image *image,
+                               const VkCopyBufferToImageInfo2 *info,
+                               uint32_t r)
+{
+   if (hk_cmd_alias_scope(cmd))
+      return true;
+
+   const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
+   const VkBufferImageCopy2 *cur = &info->pRegions[r];
+   const uint32_t cur_level = cur->imageSubresource.mipLevel;
+   const uint32_t cur_first =
+      is_3d ? (uint32_t)cur->imageOffset.z
+            : cur->imageSubresource.baseArrayLayer;
+   const uint32_t cur_count =
+      is_3d ? cur->imageExtent.depth
+            : vk_image_subresource_layer_count(&image->vk,
+                                               &cur->imageSubresource);
+   for (uint32_t j = 0; j < r; ++j) {
+      const VkBufferImageCopy2 *prev = &info->pRegions[j];
+      const uint32_t prev_first =
+         is_3d ? (uint32_t)prev->imageOffset.z
+               : prev->imageSubresource.baseArrayLayer;
+      const uint32_t prev_count =
+         is_3d ? prev->imageExtent.depth
+               : vk_image_subresource_layer_count(&image->vk,
+                                                  &prev->imageSubresource);
+      if (hk_m5_r11_slice_ranges_overlap(
+             cur_level, cur_first, cur_count, prev->imageSubresource.mipLevel,
+             prev_first, prev_count))
+         return true;
+   }
+   return false;
+}
+
 static bool
 hk_m5_copy_compressed_r11_buffer_to_image(struct hk_cmd_buffer *cmd,
                                           struct hk_buffer *buffer,
@@ -10447,8 +10676,10 @@ hk_m5_copy_compressed_r11_buffer_to_image(struct hk_cmd_buffer *cmd,
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
    for (uint32_t r = 0; r < info->regionCount; ++r) {
-      if (r > 0)
+      if (r > 0 && hk_m5_r11_b2i_region_conflicts(cmd, image, info, r)) {
+         hk_tiled_upload_pending_drain(cmd);
          hk_m5_r11_compute_barrier(cmd);
+      }
 
       const VkBufferImageCopy2 *region = &info->pRegions[r];
       const uint32_t level = region->imageSubresource.mipLevel;
@@ -10461,14 +10692,17 @@ hk_m5_copy_compressed_r11_buffer_to_image(struct hk_cmd_buffer *cmd,
       assert(ok);
 
       if (ail_is_level_logically_compressed(layout, level)) {
+         hk_tiled_upload_pending_drain(cmd);
          const bool full_level =
             plan.base_x_el == 0 && plan.base_y_el == 0 &&
             plan.width_el == u_minify(layout->width_px, level) &&
             plan.height_el == u_minify(layout->height_px, level);
+         const enum agx_barrier decomp_barrier =
+            hk_meta_r11_decompress_barrier(cmd, full_level, false);
          hk_meta_reserve_compute_attachment(cmd, img_base, layout->size_B);
          if (!hk_agx3_decompress_image_level(
                 cmd, image, 0, level, plan.first_slice, plan.slice_count,
-                full_level, AGX_BARRIER_ALL)) {
+                full_level, decomp_barrier)) {
             vk_command_buffer_set_error(&cmd->vk,
                                         VK_ERROR_FEATURE_NOT_PRESENT);
             break;
@@ -10805,18 +11039,26 @@ hk_m5_copy_compressed_r11_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
    if (!src_base || !dst_base)
       return false;
 
+   const bool cross_image_va_overlap =
+      src != dst && hk_g17p_va_ranges_overlap(src_base, src_layout->size_B,
+                                              dst_base, dst_layout->size_B);
    const struct vk_device_dispatch_table *disp = &dev->vk.dispatch_table;
    VkCommandBuffer handle = vk_command_buffer_to_handle(&cmd->vk);
    struct hk_meta_save save;
    hk_meta_begin(cmd, &save, VK_PIPELINE_BIND_POINT_COMPUTE);
 
    for (uint32_t r = 0; r < info->regionCount; ++r) {
-      if (r > 0)
-         hk_m5_r11_compute_barrier(cmd);
-
       const VkImageCopy2 *region = &info->pRegions[r];
       const uint32_t src_level = region->srcSubresource.mipLevel;
       const uint32_t dst_level = region->dstSubresource.mipLevel;
+      const uint32_t src_first =
+         src->vk.image_type == VK_IMAGE_TYPE_3D
+            ? (uint32_t)region->srcOffset.z
+            : region->srcSubresource.baseArrayLayer;
+      const uint32_t dst_first =
+         dst->vk.image_type == VK_IMAGE_TYPE_3D
+            ? (uint32_t)region->dstOffset.z
+            : region->dstSubresource.baseArrayLayer;
       const uint32_t src_slices =
          src->vk.image_type == VK_IMAGE_TYPE_3D
             ? region->extent.depth
@@ -10828,19 +11070,67 @@ hk_m5_copy_compressed_r11_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
             : vk_image_subresource_layer_count(&dst->vk,
                                                &region->dstSubresource);
 
+      if (r > 0) {
+         bool conflict = hk_cmd_alias_scope(cmd) || cross_image_va_overlap;
+         for (uint32_t j = 0; j < r && !conflict; ++j) {
+            const VkImageCopy2 *prev = &info->pRegions[j];
+            const uint32_t prev_src_first =
+               src->vk.image_type == VK_IMAGE_TYPE_3D
+                  ? (uint32_t)prev->srcOffset.z
+                  : prev->srcSubresource.baseArrayLayer;
+            const uint32_t prev_dst_first =
+               dst->vk.image_type == VK_IMAGE_TYPE_3D
+                  ? (uint32_t)prev->dstOffset.z
+                  : prev->dstSubresource.baseArrayLayer;
+            const uint32_t prev_src_slices =
+               src->vk.image_type == VK_IMAGE_TYPE_3D
+                  ? prev->extent.depth
+                  : vk_image_subresource_layer_count(&src->vk,
+                                                     &prev->srcSubresource);
+            const uint32_t prev_dst_slices =
+               dst->vk.image_type == VK_IMAGE_TYPE_3D
+                  ? prev->extent.depth
+                  : vk_image_subresource_layer_count(&dst->vk,
+                                                     &prev->dstSubresource);
+            conflict = hk_m5_r11_slice_ranges_overlap(
+               dst_level, dst_first, dst_slices, prev->dstSubresource.mipLevel,
+               prev_dst_first, prev_dst_slices);
+            if (!conflict && src_base == dst_base) {
+               conflict =
+                  hk_m5_r11_slice_ranges_overlap(
+                     src_level, src_first, src_slices,
+                     prev->dstSubresource.mipLevel, prev_dst_first,
+                     prev_dst_slices) ||
+                  hk_m5_r11_slice_ranges_overlap(
+                     dst_level, dst_first, dst_slices,
+                     prev->srcSubresource.mipLevel, prev_src_first,
+                     prev_src_slices);
+            }
+         }
+         if (conflict)
+            hk_m5_r11_compute_barrier(cmd);
+      }
+
+      const bool same_mem = src_base == dst_base && src_level == dst_level;
+      const bool src_dst_may_overlap =
+         same_mem || hk_cmd_alias_scope(cmd) || cross_image_va_overlap;
+
       if (dst_layout->compressed &&
           ail_is_level_logically_compressed(dst_layout, dst_level)) {
          const VkExtent3D dst_mip =
             vk_image_mip_level_extent(&dst->vk, dst_level);
-         const bool same_mem = src_base == dst_base && src_level == dst_level;
          const bool full_level =
-            !same_mem && region->dstOffset.x == 0 && region->dstOffset.y == 0 &&
+            !same_mem && !cross_image_va_overlap &&
+            region->dstOffset.x == 0 && region->dstOffset.y == 0 &&
             region->extent.width == dst_mip.width &&
             region->extent.height == dst_mip.height;
+         const enum agx_barrier decomp_barrier =
+            hk_meta_r11_decompress_barrier(cmd, full_level,
+                                           src_dst_may_overlap);
          hk_meta_reserve_compute_attachment(cmd, dst_base, dst_layout->size_B);
          if (!hk_agx3_decompress_image_level(
                 cmd, dst, 0, dst_level, region->dstSubresource.baseArrayLayer,
-                dst_slices, full_level, AGX_BARRIER_ALL)) {
+                dst_slices, full_level, decomp_barrier)) {
             vk_command_buffer_set_error(&cmd->vk,
                                         VK_ERROR_FEATURE_NOT_PRESENT);
             break;
@@ -10999,8 +11289,12 @@ hk_m5_copy_compressed_r11_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
          hk_meta_reserve_compute_attachment_pair(cmd, src_base,
                                                  src_layout->size_B, dst_base,
                                                  dst_layout->size_B);
+         const bool was_meta_overlap = cmd->state.meta_overlap;
+         if (!src_dst_may_overlap)
+            cmd->state.meta_overlap = true;
          disp->CmdDispatch(handle, DIV_ROUND_UP(region->extent.width, 8),
                            DIV_ROUND_UP(region->extent.height, 8), 1);
+         cmd->state.meta_overlap = was_meta_overlap;
          hk_meta_record_compute_attachment_pair(cmd, src_base,
                                                 src_layout->size_B, dst_base,
                                                 dst_layout->size_B);
@@ -11453,10 +11747,9 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
 
    /* Graphics-stage PBE imageStore writes to compressed storage images stay in
     * the PBE/compression coherency domain and race with out-of-band raw device
-    * loads. On M5 (G17S), raw CDM device-memory writes to compressed
-    * destinations also bypass the on-chip texture/AIL compression-metadata
-    * cache populated by prior render-pass sampling, causing subsequent texture
-    * reads to decode stale metadata against fresh pixels (0xffffffff / -NaN).
+    * loads. Raw writes to a compressed destination can also leave texture reads
+    * with stale metadata (0xffffffff / -NaN), see
+    * agx_chip_raw_metadata_writes_stale().
     * Compressed MSAA images also achieve high hardware compression ratios
     * where copying the full uncompressed backing store transfers far more DRAM
     * traffic than the compressed meta path. */
@@ -11464,7 +11757,7 @@ hk_agx3_copy_identical_image(struct hk_cmd_buffer *cmd, struct hk_image *src,
       src->vk.usage | dst->vk.usage |
       src->vk.stencil_usage | dst->vk.stencil_usage;
    const bool disallow_compressed =
-      agx_chip_hal300_path(dev->dev.chip) ||
+      agx_chip_raw_metadata_writes_stale(dev->dev.chip) ||
       (all_usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 ||
       src->vk.samples > VK_SAMPLE_COUNT_1_BIT;
 
@@ -12549,21 +12842,43 @@ hk_xfer_fillbuffer(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
       return;
    }
 
-   if (util_is_aligned(addr, 16) && util_is_aligned(range, 16)) {
-      uint64_t remaining = range / 16;
+   const size_t fill_size = range & ~(size_t)3;
+   if (!fill_size)
+      return;
+
+   const enum agx_barrier barrier = hk_meta_overlap_barrier(dev);
+   const bool track_overlap =
+      barrier == AGX_BARRIER_OVERLAP && fill_size <= UINT64_MAX - addr;
+   const enum agx_barrier launch_barrier =
+      track_overlap ? barrier : AGX_BARRIER_ALL;
+   const bool was_global_store = cmd->state.xfer_global_store_recording;
+   bool was_overlap = false;
+
+   if (track_overlap) {
+      was_overlap = hk_xfer_overlap_begin(
+         cmd, &(struct hk_xfer_range){0, 0, addr, addr + fill_size});
+   }
+   cmd->state.xfer_global_store_recording = true;
+
+   if (util_is_aligned(addr, 16) && util_is_aligned(fill_size, 16)) {
+      uint64_t remaining = fill_size / 16;
       uint64_t chunk_addr = addr;
       while (remaining > 0) {
          const uint32_t chunk =
             (uint32_t)MIN2(remaining, (uint64_t)UINT32_MAX);
          libagx_fill_uint4(cmd, agx_2d(agx_fill_uint4_threads_x(chunk), 1),
-                           AGX_BARRIER_ALL, chunk_addr, 0, chunk, data, data,
+                           launch_barrier, chunk_addr, 0, chunk, data, data,
                            data, data);
          chunk_addr += (uint64_t)chunk * 16;
          remaining -= chunk;
       }
    } else {
-      libagx_fill(cmd, agx_1d(range / 4), AGX_BARRIER_ALL, addr, data);
+      libagx_fill(cmd, agx_1d(fill_size / 4), launch_barrier, addr, data);
    }
+
+   cmd->state.xfer_global_store_recording = was_global_store;
+   if (track_overlap)
+      hk_xfer_overlap_end(cmd, was_overlap);
 }
 
 static void
@@ -12678,6 +12993,8 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
    hk_fs2cs_flush_pending(cmd);
    if (cmd->used_gfx)
       cmd->state.gfx.render.copy_1to1.valid = false;
+   if (unlikely(cmd->m5_superset.tracking))
+      hk_m5_superset_clear(cmd);
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
    if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask)) {
@@ -12718,9 +13035,12 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
                              VK_IMAGE_ASPECT_STENCIL_BIT) | active_zs;
       }
       if (att.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
-         if (att.colorAttachment >= HK_MAX_RTS ||
-             !(render->active_color_mask & BITFIELD_BIT(att.colorAttachment)))
+         const int tile_slot =
+            hk_render_api_to_tile_slot(render, att.colorAttachment);
+         if (tile_slot < 0)
             att.aspectMask &= ~VK_IMAGE_ASPECT_COLOR_BIT;
+         else
+            att.colorAttachment = (uint32_t)tile_slot;
       }
       if (!att.aspectMask)
          continue;
