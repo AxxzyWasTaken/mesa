@@ -2798,7 +2798,8 @@ nvk_flush_dr_state(struct nvk_cmd_buffer *cmd)
       struct nv_push *p = nvk_cmd_buffer_push(cmd, 2);
       P_IMMD(p, NV9097, SET_WINDOW_CLIP_TYPE, vk_to_nv9097_dr_mode(dyn->dr.mode));
    }
-   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DR_RECTANGLES)) {
+   if (BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DR_RECTANGLES) ||
+       BITSET_TEST(dyn->dirty, MESA_VK_DYNAMIC_DR_RECTANGLE_COUNT)) {
       const uint32_t sr_max =
          nvk_image_max_dimension(&pdev->info, VK_IMAGE_TYPE_2D);
 

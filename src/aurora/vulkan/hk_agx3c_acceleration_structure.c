@@ -3293,13 +3293,13 @@ hk_m5_as_build_pending_flush(struct hk_cmd_buffer *cmd)
       const uint32_t qcopy_count =
          util_dynarray_num_elements(&local.qcopies, struct hk_as_pending_qcopy);
       const struct hk_as_pending_qcopy *qcopies = local.qcopies.data;
-      for (uint32_t i = 0; i < qcopy_count; ++i) {
+      if (qcopy_count == 1) {
          hk_cmd_copy_query_pool_results_immediate(
-            cmd, qcopies[i].pool, qcopies[i].first_query,
-            qcopies[i].query_count, qcopies[i].dst_buffer,
-            qcopies[i].dst_offset, qcopies[i].stride, qcopies[i].flags);
-         if (vk_command_buffer_has_error(&cmd->vk))
-            break;
+            cmd, qcopies[0].pool, qcopies[0].first_query,
+            qcopies[0].query_count, qcopies[0].dst_buffer,
+            qcopies[0].dst_offset, qcopies[0].stride, qcopies[0].flags);
+      } else {
+         hk_cmd_copy_query_pool_results_batch(cmd, qcopies, qcopy_count);
       }
    }
 
@@ -3368,19 +3368,47 @@ hk_as_build_barrier_entry_keeps(bool has_qcopies,
        !((src_access | dst_access) & ~uav_access))
       return true;
 
-   if (!dst_stage || ((src_stage | dst_stage) & ~allowed))
+   /* Compute-queue UAV / buffer-transition barriers (which add TOP_OF_PIPE on
+    * src, DRAW_INDIRECT + INDIRECT_COMMAND_READ on dst, or COPY/TRANSFER/CLEAR
+    * with transfer accesses) and post-build query-begin barriers
+    * (AS_BUILD[|COMPUTE|RT] -> AS_BUILD|COPY with AS_READ|TRANSFER_WRITE).
+    * Both scopes must include AS stages and stay strictly off graphics, host,
+    * and ALL_COMMANDS stages so repeating the dependency on both sides of the
+    * batch preserves ordering without pulling graphics work ahead of builds. */
+   const VkPipelineStageFlags2 copy_clear_stages =
+      copy_stages | VK_PIPELINE_STAGE_2_CLEAR_BIT;
+   const VkPipelineStageFlags2 q_src_stages =
+      uav_stages | copy_clear_stages | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+   const VkPipelineStageFlags2 q_dst_stages =
+      uav_stages | copy_clear_stages | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+   const VkAccessFlags2 q_src_access =
+      uav_access | VK_ACCESS_2_TRANSFER_READ_BIT |
+      VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   const VkAccessFlags2 q_dst_access =
+      q_src_access |
+      ((dst_stage & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT)
+          ? VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT
+          : 0);
+   if ((src_stage & as_stages) && (dst_stage & as_stages) &&
+       !(src_stage & ~q_src_stages) && !(dst_stage & ~q_dst_stages) &&
+       !(src_access & ~q_src_access) && !(dst_access & ~q_dst_access))
+      return true;
+
+   if (!dst_stage)
       return false;
 
    /* Post-build barrier making AS build writes visible to AS reads
     * (e.g. CmdWriteAccelerationStructuresPropertiesKHR or a subsequent TLAS
     * build, which will drain on type/interval change). */
-   if (!(src_stage & ~as_stages) &&
+   if (!(src_stage & ~as_stages) && !(dst_stage & ~allowed) &&
        !(dst_access & ~VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR))
       return true;
 
-   /* Execution-only post-query-copy barrier (COPY/TRANSFER -> AS_BUILD with
-    * dstAccessMask == 0) once at least one AS query copy is pending. */
-   if (has_qcopies && dst_access == 0)
+   /* Execution-only post-query-copy barrier (e.g. COPY(TRANSFER_WRITE) ->
+    * AS_BUILD or COMPUTE|RT with dstAccessMask == 0) once at least one AS
+    * query copy is pending. Graphics stages still drain. */
+   if (has_qcopies && dst_access == 0 && !(src_stage & ~allowed) &&
+       !(dst_stage & ~(uav_stages | copy_stages)))
       return true;
 
    return false;
@@ -3436,6 +3464,16 @@ hk_as_build_pending_note_kept_barrier(struct hk_cmd_buffer *cmd,
       p->kept_dst_stages |= b->dstStageMask;
       p->kept_dst_access |= b->dstAccessMask;
    }
+}
+
+static void
+hk_as_build_pending_promote_kept_barrier(struct hk_as_build_pending *p)
+{
+   p->has_pre_barrier = true;
+   p->pre_src_stages |= p->kept_src_stages;
+   p->pre_src_access |= p->kept_src_access;
+   p->pre_dst_stages |= p->kept_dst_stages;
+   p->pre_dst_access |= p->kept_dst_access;
 }
 
 bool
@@ -3501,6 +3539,28 @@ hk_as_build_pending_try_queue_prop_writes(
       };
    }
 
+   const bool prop_may_alias = hk_as_build_intervals_may_alias(dev, iv, count);
+   /* A queued property write runs ahead of any already-queued query copy in
+    * this batch, so reject if the queried AS could overlap or alias a pending
+    * query copy destination across a kept barrier. */
+   if (pending_qcopies) {
+      if (p->had_kept_barrier && (p->may_alias || prop_may_alias)) {
+         if (iv != stack_iv)
+            free(iv);
+         return false;
+      }
+      for (uint32_t i = 0; i < count; ++i) {
+         for (uint32_t j = 0; j < pending_qcopies; ++j) {
+            if (iv[i].start < existing_qcopies[j].dst_end &&
+                existing_qcopies[j].dst_start < iv[i].end) {
+               if (iv != stack_iv)
+                  free(iv);
+               return false;
+            }
+         }
+      }
+   }
+
    const unsigned saved_props = p->prop_writes.size;
    const unsigned saved_intervals = p->intervals.size;
    struct hk_as_pending_prop_write *dst = util_dynarray_grow(
@@ -3524,7 +3584,7 @@ hk_as_build_pending_try_queue_prop_writes(
       };
    }
    memcpy(dst_iv, iv, count * sizeof(*iv));
-   p->may_alias |= hk_as_build_intervals_may_alias(dev, iv, count);
+   p->may_alias |= prop_may_alias;
    for (uint32_t i = 0; i < count; ++i) {
       if (iv[i].start < p->intervals_min_start)
          p->intervals_min_start = iv[i].start;
@@ -3548,13 +3608,8 @@ hk_as_build_pending_try_queue_prop_writes(
          if (!in_batch)
             external_as = true;
       }
-      if (external_as) {
-         p->has_pre_barrier = true;
-         p->pre_src_stages |= p->kept_src_stages;
-         p->pre_src_access |= p->kept_src_access;
-         p->pre_dst_stages |= p->kept_dst_stages;
-         p->pre_dst_access |= p->kept_dst_access;
-      }
+      if (external_as)
+         hk_as_build_pending_promote_kept_barrier(p);
    }
    if (iv != stack_iv)
       free(iv);
@@ -3634,6 +3689,24 @@ hk_as_build_pending_try_queue_qcopy(
    /* Coalesce contiguous query copies targeting the same pool/buffer/stride. */
    const uint32_t pending_qcopies =
       util_dynarray_num_elements(&p->qcopies, struct hk_as_pending_qcopy);
+   /* Subsequent query copies overlap with earlier ones in the batch, so drain
+    * when a kept barrier separates them and a second address could hide a
+    * write-after-write conflict. The first query copy always runs strictly
+    * after the batch's builds and property writes with flushes in between. */
+   if (p->had_kept_barrier && pending_qcopies && (p->may_alias || may_alias))
+      return false;
+
+   /* If a kept barrier targets copy/transfer stages or transfer writes (e.g.
+    * begin_query_barrier or a compute/transfer UAV barrier), promote it ahead
+    * of the batch so earlier readers/writers of dst_buffer finish before this
+    * query copy writes it. */
+   const bool promote_pre_barrier =
+      p->had_kept_barrier &&
+      ((p->kept_dst_stages & (VK_PIPELINE_STAGE_2_COPY_BIT |
+                              VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                              VK_PIPELINE_STAGE_2_CLEAR_BIT)) ||
+       (p->kept_dst_access & VK_ACCESS_2_TRANSFER_WRITE_BIT));
+
    if (pending_qcopies) {
       struct hk_as_pending_qcopy *prev =
          &((struct hk_as_pending_qcopy *)p->qcopies.data)[pending_qcopies - 1];
@@ -3669,6 +3742,8 @@ hk_as_build_pending_try_queue_qcopy(
          prev->query_count += queryCount;
          prev->dst_end = dst_end;
          p->may_alias |= may_alias;
+         if (promote_pre_barrier)
+            hk_as_build_pending_promote_kept_barrier(p);
          return true;
       }
    }
@@ -3708,6 +3783,8 @@ hk_as_build_pending_try_queue_qcopy(
       p->writes_min_start = dst_addr;
    if (dst_end > p->writes_max_end)
       p->writes_max_end = dst_end;
+   if (promote_pre_barrier)
+      hk_as_build_pending_promote_kept_barrier(p);
    return true;
 }
 
@@ -3918,13 +3995,8 @@ hk_m5_as_build_pending_try_queue(
          p->inputs_max_end = in_max;
    }
 
-   if (saved_infos && p->had_kept_barrier) {
-      p->has_pre_barrier = true;
-      p->pre_src_stages |= p->kept_src_stages;
-      p->pre_src_access |= p->kept_src_access;
-      p->pre_dst_stages |= p->kept_dst_stages;
-      p->pre_dst_access |= p->kept_dst_access;
-   }
+   if (saved_infos && p->had_kept_barrier)
+      hk_as_build_pending_promote_kept_barrier(p);
    p->type = call_type;
    p->has_type = true;
    p->has_unbounded_inputs |= incoming_unbounded;
@@ -4034,6 +4106,28 @@ hk_as_copy_max_bytes(struct hk_cmd_buffer *cmd,
    return true;
 }
 
+static enum agx_barrier
+hk_agx3_as_indirect_setup_barrier(struct hk_cmd_buffer *cmd)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   return agx_chip_cdm_indirect_arg_weak(dev->dev.chip) &&
+                !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER)
+             ? AGX_BARRIER_NONE
+             : AGX_BARRIER_ALL;
+}
+
+static enum agx_barrier
+hk_agx3_as_chain_barrier(struct hk_cmd_buffer *cmd)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+
+   return agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) &&
+                !hk_cmd_alias_scope(cmd) && !HK_PERF(dev, FULLCDMBARRIER)
+             ? AGX_BARRIER_NONE
+             : AGX_BARRIER_ALL;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 hk_m5_backend_CmdCopyAccelerationStructureKHR(
    VkCommandBuffer commandBuffer, const VkCopyAccelerationStructureInfoKHR *info)
@@ -4052,6 +4146,8 @@ hk_m5_backend_CmdCopyAccelerationStructureKHR(
    if (!hk_as_copy_max_bytes(cmd, src, &max_bytes))
       return;
    const uint64_t src_native = hk_as_native_va(src);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    struct agx_grid grid;
    if (max_bytes <= HK_M5_AS_COPY_DIRECT_MAX_B) {
       grid = agx_1d((uint32_t)DIV_ROUND_UP(max_bytes, 16));
@@ -4059,18 +4155,24 @@ hk_m5_backend_CmdCopyAccelerationStructureKHR(
       struct agx_ptr groups =
          hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8);
       if (!groups.cpu) {
+         cmd->state.xfer_global_store_recording = was_xfer;
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
-      libagx_agx3_as_copy_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
-                                         groups.gpu, src_native, max_bytes);
+      libagx_agx3_as_copy_indirect_setup(
+         cmd, agx_1d(1), hk_agx3_as_indirect_setup_barrier(cmd), groups.gpu,
+         src_native, max_bytes);
       grid = agx_grid_indirect(groups.gpu);
    }
+   const bool was_as_build = cmd->state.as_build_recording;
+   cmd->state.as_build_recording = true;
    libagx_agx3_as_copy(cmd, grid, AGX_BARRIER_NONE,
                        hk_as_native_va(dst), src_native,
                        vk_acceleration_structure_get_va(dst),
                        vk_acceleration_structure_get_va(src),
                        dst->driver_resource_id);
+   cmd->state.as_build_recording = was_as_build;
+   cmd->state.xfer_global_store_recording = was_xfer;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -4090,6 +4192,8 @@ hk_m5_backend_CmdCopyAccelerationStructureToMemoryKHR(
    if (!hk_as_copy_max_bytes(cmd, src, &max_bytes))
       return;
    const uint64_t src_native = hk_as_native_va(src);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    struct agx_grid grid;
    if (max_bytes <= HK_M5_AS_COPY_DIRECT_MAX_B) {
       grid = agx_1d((uint32_t)DIV_ROUND_UP(max_bytes, 16));
@@ -4097,11 +4201,13 @@ hk_m5_backend_CmdCopyAccelerationStructureToMemoryKHR(
       struct agx_ptr groups =
          hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8);
       if (!groups.cpu) {
+         cmd->state.xfer_global_store_recording = was_xfer;
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
-      libagx_agx3_as_serialize_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
-                                              groups.gpu, src_native, max_bytes);
+      libagx_agx3_as_serialize_indirect_setup(
+         cmd, agx_1d(1), hk_agx3_as_indirect_setup_barrier(cmd), groups.gpu,
+         src_native, max_bytes);
       grid = agx_grid_indirect(groups.gpu);
    }
    uint32_t uuid[4];
@@ -4110,6 +4216,7 @@ hk_m5_backend_CmdCopyAccelerationStructureToMemoryKHR(
                             info->dst.deviceAddress, src_native,
                             vk_acceleration_structure_get_va(src),
                             uuid[0], uuid[1], uuid[2], uuid[3]);
+   cmd->state.xfer_global_store_recording = was_xfer;
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -4132,6 +4239,8 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
    uint64_t table = hk_m5_upload_as_table_count(cmd, &count);
    if (!table)
       return;
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    struct agx_grid copy_grid, relink_grid;
    if (max_bytes <= HK_M5_AS_COPY_DIRECT_MAX_B) {
       const uint32_t threads = (uint32_t)DIV_ROUND_UP(max_bytes, 16);
@@ -4141,17 +4250,20 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
       struct agx_ptr groups =
          hk_pool_alloc(cmd, 2 * sizeof(VkDispatchIndirectCommand), 8);
       if (!groups.cpu) {
+         cmd->state.xfer_global_store_recording = was_xfer;
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return;
       }
       const uint64_t relink_gpu = groups.gpu + sizeof(VkDispatchIndirectCommand);
       libagx_agx3_as_deserialize_indirect_setup(
-         cmd, agx_1d(1), AGX_BARRIER_ALL, groups.gpu, relink_gpu,
-         info->src.deviceAddress, max_bytes);
+         cmd, agx_1d(1), hk_agx3_as_indirect_setup_barrier(cmd), groups.gpu,
+         relink_gpu, info->src.deviceAddress, max_bytes);
       copy_grid = agx_grid_indirect(groups.gpu);
       relink_grid = agx_grid_indirect(relink_gpu);
    }
-   libagx_agx3_as_deserialize(cmd, copy_grid, AGX_BARRIER_ALL,
+   const bool was_as_build = cmd->state.as_build_recording;
+   cmd->state.as_build_recording = true;
+   libagx_agx3_as_deserialize(cmd, copy_grid, hk_agx3_as_chain_barrier(cmd),
                               hk_as_native_va(dst), info->src.deviceAddress,
                               vk_acceleration_structure_get_va(dst),
                               dst->driver_resource_id);
@@ -4161,4 +4273,6 @@ hk_m5_backend_CmdCopyMemoryToAccelerationStructureKHR(
    libagx_agx3_as_relink(cmd, relink_grid, AGX_BARRIER_NONE,
                          hk_as_native_va(dst), info->src.deviceAddress,
                          table, count);
+   cmd->state.as_build_recording = was_as_build;
+   cmd->state.xfer_global_store_recording = was_xfer;
 }

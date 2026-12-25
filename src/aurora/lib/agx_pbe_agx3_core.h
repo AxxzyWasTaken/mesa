@@ -95,47 +95,11 @@ bool agx_pbe_agx3_2d_array_multisample_pack(
    uint32_t layers, uint32_t samples,
    struct agx_pbe_agx3_descriptor *out);
 
-/* G18G multisample colour targets, Gen10 descriptors. The native G18
- * StateFields geometry: sample selector at word0[59:58], compression at
- * word0 bit61 and extension at word1 bit63. The scalar packet has no
- * page-aligned-layer flag. A supplied compression metadata address is
- * encoded, not derived; storage/layout qualification remains the caller's
- * responsibility. Gen10 tiled image addresses require 64-byte alignment;
- * compression metadata requires 16-byte alignment. 2x and 4x only. G18G
- * callers use these in place of the generic entry points above, whose Gen10
- * form is the G17G-family (agx3c) one. */
-bool agx_pbe_g18_2d_multisample_pack(
-   const struct agx_pbe_agx3_2d_fields *fields, uint32_t samples,
-   struct agx_pbe_agx3_descriptor *out);
-
-/* The array form keeps the layered geometry with its own sample/compression
- * placement, including a one-layer array. */
-bool agx_pbe_g18_2d_array_multisample_pack(
-   const struct agx_pbe_agx3_2d_fields *fields, uint32_t layers,
-   uint32_t samples, struct agx_pbe_agx3_descriptor *out);
-
 /* Gen9 native mip extension: the existing descriptor is unchanged for
  * level=0, levels=1. Width/height and buffer describe the complete mip chain. */
 bool agx_pbe_agx3_2d_mip_pack(
    uint32_t generation, const struct agx_pbe_agx3_2d_fields *fields,
    uint32_t level, uint32_t levels, struct agx_pbe_agx3_descriptor *out);
-
-/* G18 PBE ordinary tiled 2D mip chain. G17G is not admitted by this entry
- * point's evidence. Width/height/buffer describe the base allocation, not the
- * selected level. */
-bool agx_pbe_g18_2d_mip_pack(
-   const struct agx_pbe_agx3_2d_fields *fields, uint32_t level,
-   uint32_t levels, struct agx_pbe_agx3_descriptor *out);
-
-/* G18 PBE, storage-write mode: uncompressed tiled array (dimension3) or 3D
- * (dimension5) with native mip selection. Buffer is already rebased to the
- * first addressed slice; layers is the remaining layer/depth count. Base
- * allocation dimensions/address and the independently supplied page flag are
- * preserved. */
-bool agx_pbe_g18_layered_mip_pack(
-   const struct agx_pbe_agx3_2d_fields *fields, uint32_t dimension,
-   uint32_t layers, uint32_t level, uint32_t levels,
-   struct agx_pbe_agx3_descriptor *out);
 
 bool agx_pbe_agx3_2d_unpack(
    uint32_t generation, const void *bytes, size_t size,

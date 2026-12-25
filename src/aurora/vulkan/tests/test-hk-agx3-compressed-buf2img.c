@@ -35,6 +35,41 @@ compact_bits_8(uint32_t v)
 }
 
 static void
+check_chips(void)
+{
+   /* Gen10 / HAL300 compressed storage PBE path covers both AGX3C (M5) and
+    * AGX3D (M6 / G18G), while excluding AGX2 (M1/M2) and AGX3B / Gen9
+    * (M3/M4/A18 Pro). */
+   static const enum agx_chip admitted[] = {
+      AGX_CHIP_G17G,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G17C,
+      AGX_CHIP_G17D,
+      AGX_CHIP_G18G,
+   };
+   for (unsigned i = 0; i < sizeof(admitted) / sizeof(admitted[0]); ++i) {
+      EXPECT(hk_agx3_compressed_buf2img_chip_supported(admitted[i]),
+             "admitted Gen10 chip index %u rejected", i);
+   }
+
+   static const enum agx_chip rejected[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G13X,
+      AGX_CHIP_G14G,
+      AGX_CHIP_G14X,
+      AGX_CHIP_G15G,
+      AGX_CHIP_G15S,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+      AGX_CHIP_G17A,
+   };
+   for (unsigned i = 0; i < sizeof(rejected) / sizeof(rejected[0]); ++i) {
+      EXPECT(!hk_agx3_compressed_buf2img_chip_supported(rejected[i]),
+             "non-Gen10 chip index %u admitted", i);
+   }
+}
+
+static void
 check_formats(void)
 {
    static const VkFormat admitted[] = {
@@ -274,6 +309,7 @@ done:
 int
 main(void)
 {
+   check_chips();
    check_formats();
    check_grid_bounds();
 

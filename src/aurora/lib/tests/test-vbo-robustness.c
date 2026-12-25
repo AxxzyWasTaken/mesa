@@ -33,7 +33,7 @@ fold(nir_shader *nir)
  * or establish what a real soft fault returns. */
 static void
 check_fetch(enum pipe_format format, unsigned components, unsigned size_B,
-             unsigned vertex, bool soft_fault, bool native)
+             unsigned vertex, bool soft_fault, bool native, bool stride_in_base)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
       &agx_nir_options, "robust vertex fetch");
@@ -41,13 +41,20 @@ check_fetch(enum pipe_format format, unsigned components, unsigned size_B,
       .base = 0, .dest_type = nir_type_uint32);
    nir_store_global(&b, value, nir_imm_int64(&b, 0x10004000000ull),
       .align_mul = 4, .write_mask = BITFIELD_MASK(components));
-   struct agx_velem_key attrib = {.format = format, .stride = 4 * components};
+   const unsigned stride_B = 4 * components;
+   struct agx_velem_key attrib = {
+      .format = format,
+      .stride = stride_in_base ? 0 : stride_B,
+      .stride_in_base = stride_in_base,
+   };
    struct agx_robustness rs = {
       .level = AGX_ROBUSTNESS_D3D, .soft_fault = soft_fault,
    };
    uint64_t address;
    uint32_t clamp = agx_calculate_vbo_clamp(0x10005000000ull, format,
-      size_B, attrib.stride, 0, &address);
+      size_B, stride_B, 0, &address);
+   if (stride_in_base)
+      address |= (uint64_t)(stride_B / 4) << AGX_ABI_VBO_BASE_STRIDE_SHIFT;
    CHECK(native ? agx_nir_lower_vbo_raw(b.shader, &attrib, rs, false) :
                   agx_nir_lower_vbo(b.shader, &attrib, rs, false));
    /* One read attribute uses a four-half pointer followed by a two-half
@@ -131,10 +138,10 @@ check_fetch(enum pipe_format format, unsigned components, unsigned size_B,
          if (intr->intrinsic != nir_intrinsic_store_global)
             continue;
          CHECK(nir_src_is_const(intr->src[0]));
-         bool in_bounds = (uint64_t)(vertex + 1) * attrib.stride <= size_B;
+         bool in_bounds = (uint64_t)(vertex + 1) * stride_B <= size_B;
          for (unsigned i = 0; i < components; ++i)
             CHECK(nir_src_comp_as_uint(intr->src[0], i) ==
-                  (in_bounds ? 3 + vertex * attrib.stride + 4 * i : 0));
+                  (in_bounds ? 3 + vertex * stride_B + 4 * i : 0));
          ++stores;
       }
    }
@@ -2007,11 +2014,12 @@ int main(void)
          for (unsigned size = 0; size < ARRAY_SIZE(sizes); ++size)
             for (unsigned v = 0; v < ARRAY_SIZE(vertices); ++v)
                for (unsigned soft = 0; soft < 2; ++soft)
-                  for (unsigned native = 0; native < 2; ++native) {
-                     check_fetch(formats[kind][c - 1], c, sizes[size],
-                        vertices[v], soft, native);
-                     ++count;
-                  }
+                  for (unsigned native = 0; native < 2; ++native)
+                     for (unsigned in_base = 0; in_base < 2; ++in_base) {
+                        check_fetch(formats[kind][c - 1], c, sizes[size],
+                           vertices[v], soft, native, in_base);
+                        ++count;
+                     }
    const struct {
       enum pipe_format format;
       unsigned load_comps;

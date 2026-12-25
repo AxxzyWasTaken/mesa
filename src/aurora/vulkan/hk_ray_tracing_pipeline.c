@@ -1188,6 +1188,98 @@ hk_rt_pipeline_runs(const struct hk_ray_tracing_pipeline *pipeline,
    return false;
 }
 
+/* Whether an any-hit shader has no observable side effects outside deciding
+ * whether to accept, ignore, or terminate the current candidate. Such a shader
+ * may read memory, textures, or payload and write only its own local frame,
+ * never the incoming payload or global/buffer/image/shared memory. When every
+ * reachable any-hit shader is pure and no closest-hit shader can run, promoting
+ * the ray to TerminateOnFirstHitKHR preserves the exact hit/miss outcome under
+ * Vulkan's unspecified traversal order while enabling hardware first-hit early
+ * exit and stopping candidate traversal after the first accepted hit. */
+static bool
+hk_rt_stage_ahit_pure(const nir_shader *nir)
+{
+   if (!nir || nir->info.stage != MESA_SHADER_ANY_HIT)
+      return false;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            switch (instr->type) {
+            case nir_instr_type_alu:
+            case nir_instr_type_tex:
+            case nir_instr_type_load_const:
+            case nir_instr_type_undef:
+            case nir_instr_type_deref:
+            case nir_instr_type_phi:
+               break;
+            case nir_instr_type_jump: {
+               nir_jump_instr *jump = nir_instr_as_jump(instr);
+               if (jump->type != nir_jump_break &&
+                   jump->type != nir_jump_continue &&
+                   jump->type != nir_jump_return &&
+                   jump->type != nir_jump_halt)
+                  return false;
+               break;
+            }
+            case nir_instr_type_intrinsic: {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (nir_intrinsic_has_access(intr) &&
+                   (nir_intrinsic_access(intr) & ACCESS_VOLATILE))
+                  return false;
+
+               switch (intr->intrinsic) {
+               case nir_intrinsic_ignore_ray_intersection:
+               case nir_intrinsic_terminate_ray:
+                  break;
+               case nir_intrinsic_store_scratch: {
+                  /* Constant scratch offsets address this stage's own frame;
+                   * incoming payload stores add load_shader_call_data_offset
+                   * and are rejected. */
+                  nir_scalar off =
+                     nir_scalar_chase_movs(nir_get_scalar(intr->src[1].ssa, 0));
+                  if (!nir_scalar_is_const(off))
+                     return false;
+                  break;
+               }
+               case nir_intrinsic_store_deref: {
+                  nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+                  if (!deref || !nir_deref_mode_is(deref, nir_var_function_temp))
+                     return false;
+                  break;
+               }
+               default:
+                  if (!(nir_intrinsic_infos[intr->intrinsic].flags &
+                        NIR_INTRINSIC_CAN_ELIMINATE))
+                     return false;
+                  break;
+               }
+               break;
+            }
+            default:
+               return false;
+            }
+         }
+      }
+   }
+   return true;
+}
+
+static bool
+hk_rt_pipeline_ahit_pure(const struct hk_ray_tracing_pipeline *pipeline)
+{
+   for (uint32_t i = 0; i < pipeline->group_count; ++i) {
+      const uint32_t index =
+         hk_rt_group_stage_index(pipeline, &pipeline->groups[i],
+                                 HK_RT_GROUP_AHIT);
+      if (index == VK_SHADER_UNUSED_KHR)
+         continue;
+      if (!hk_rt_stage_ahit_pure(pipeline->stages[index]->nir))
+         return false;
+   }
+   return true;
+}
+
 /* Whether the application promises that a record never lacks this shader.  Its
  * groups may name one that hk_rt_group_stage_index() drops, and those records
  * have none after all. */
@@ -2428,11 +2520,13 @@ hk_trace_ray_native(nir_builder *b, struct hk_rt_compiler *compiler,
       b, flags, pipeline_skip_aabbs, pipeline_skip_triangles, &has_isec,
       &has_ahit, true, &drain_only);
 
-   /* Without shaders to run on candidates, a ray that runs no closest-hit
-    * shader only tells whether it hit anything, so any hit will do. */
+   /* Without side-effecting candidate shaders, a ray that runs no closest-hit
+    * shader only tells whether it hit anything, so the first accepted hit will
+    * do (including when all reachable any-hit shaders are pure cutout tests). */
    nir_def *first_hit =
       nir_test_mask(b, flags, SpvRayFlagsTerminateOnFirstHitKHRMask);
-   if (!has_isec && !has_ahit && commit_mode != HK_NATIVE_COMMIT_LOAD_ALL) {
+   if (!has_isec && (!has_ahit || hk_rt_pipeline_ahit_pure(compiler->pipeline)) &&
+       commit_mode != HK_NATIVE_COMMIT_LOAD_ALL) {
       query_flags = hk_m5_rt_any_hit_query_flags(b, flags, query_flags,
                                                  !compiler->has_chit);
       first_hit =
@@ -2780,6 +2874,53 @@ hk_rt_load_wto(nir_builder *b, const struct hk_rt_compiler *compiler,
                       nir_channel(b, w1, 3), nir_channel(b, w2, 2));
    rows[2] = nir_vec4(b, nir_channel(b, w0, 2), nir_channel(b, w1, 1),
                       nir_channel(b, w2, 0), nir_channel(b, w2, 3));
+}
+
+/* Native instance transform metadata sits at a 64-byte-aligned offset from the
+ * instance node (`instance + relative`) as four packed vec3 OTW columns. Load
+ * only the 16-byte-aligned vec4 chunks covering column `c` so CSE merges a full
+ * matrix read into three aligned vec4 loads instead of four unaligned vec3
+ * loads while single-column reads touch at most two aligned chunks. */
+static nir_def *
+hk_rt_load_otw_column(nir_builder *b, nir_def *instance, unsigned c)
+{
+   assert(c < 4);
+   nir_def *relative = nir_load_global(
+      b, 1, 64, nir_iadd_imm(b, instance, 104), .align_mul = 8,
+      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   nir_def *base = nir_iadd(b, instance, relative);
+
+   if (c == 0) {
+      nir_def *w0 = nir_load_global(
+         b, 4, 32, base, .align_mul = 16,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      return nir_trim_vector(b, w0, 3);
+   }
+   if (c == 1) {
+      nir_def *w0 = nir_load_global(
+         b, 4, 32, base, .align_mul = 16,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w1 = nir_load_global(
+         b, 4, 32, nir_iadd_imm(b, base, 16), .align_mul = 16,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      return nir_vec3(b, nir_channel(b, w0, 3), nir_channel(b, w1, 0),
+                      nir_channel(b, w1, 1));
+   }
+   if (c == 2) {
+      nir_def *w1 = nir_load_global(
+         b, 4, 32, nir_iadd_imm(b, base, 16), .align_mul = 16,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *w2 = nir_load_global(
+         b, 4, 32, nir_iadd_imm(b, base, 32), .align_mul = 16,
+         .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      return nir_vec3(b, nir_channel(b, w1, 2), nir_channel(b, w1, 3),
+                      nir_channel(b, w2, 0));
+   }
+   nir_def *w2 = nir_load_global(
+      b, 4, 32, nir_iadd_imm(b, base, 32), .align_mul = 16,
+      .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+   return nir_vec3(b, nir_channel(b, w2, 1), nir_channel(b, w2, 2),
+                   nir_channel(b, w2, 3));
 }
 
 
@@ -4745,12 +4886,7 @@ hk_lower_ray_tracing_instr(nir_builder *b, nir_instr *instr, void *data)
       const unsigned c = nir_intrinsic_column(intr);
       nir_def *instance_node_addr = nir_load_var(b, state->instance_addr);
       if (compiler->native_agx) {
-         nir_def *relative = nir_load_global(b, 1, 64,
-            nir_iadd_imm(b, instance_node_addr, 104), .align_mul = 8,
-            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
-         def = nir_load_global(b, 3, 32,
-            nir_iadd_imm(b, nir_iadd(b, instance_node_addr, relative), c*12),
-            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         def = hk_rt_load_otw_column(b, instance_node_addr, c);
          break;
       }
       nir_def *rows[3];

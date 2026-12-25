@@ -429,40 +429,15 @@ image_range_has_compressed_level(const struct hk_image *image,
 }
 
 static bool
-hk_g17p_storage_image_may_alias_buffer(const struct hk_image *image)
-{
-   if (!image)
-      return false;
-   const struct hk_device_memory *mem = image->planes[0].mem;
-   if (!mem)
-      return false;
-   return p_atomic_read(&mem->has_buffer_binding) != 0 ||
-          mem->alias_import || mem->alias_fd ||
-          mem->vk.export_handle_types != 0;
-}
-
-static bool
 entry_has_buf_alias(const struct hk_g17p_storage_dirty_entry *entry)
 {
    return hk_g17p_storage_image_may_alias_buffer(entry->image);
 }
 
-/* Storage descriptors name an image in GENERAL, RENDERING_LOCAL_READ or
- * SHARED_PRESENT (VUID-VkWriteDescriptorSet-descriptorType-04152). */
 static bool
 layout_hides_storage(VkImageLayout layout)
 {
-   switch (layout) {
-   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
-   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
-   case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
-   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
-   case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
-   case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
-      return true;
-   default:
-      return false;
-   }
+   return hk_g17p_storage_layout_hides_storage(layout);
 }
 
 /* Whether a storage shader can skip decompressing the entry. A buffer or
@@ -1625,6 +1600,27 @@ cmd_range_is_exposed(const struct hk_g17p_storage_cmd_state *st,
 }
 
 void
+hk_g17p_storage_cmd_mark_dirty_ex(struct hk_cmd_buffer *cmd,
+                                  struct hk_image *image,
+                                  uint32_t base_mip, uint32_t mip_count,
+                                  uint32_t base_layer, uint32_t layer_count,
+                                  bool layout_hidden)
+{
+   struct hk_g17p_storage_dirty_entry entry;
+   if (!cmd || !make_dirty_entry(image, base_mip, mip_count, base_layer,
+                                 layer_count, &entry))
+      return;
+
+   const bool hidden =
+      layout_hidden && !cmd->in_meta &&
+      !cmd_range_is_exposed(&cmd->g17p_storage, image, entry.base_mip,
+                            entry.mip_count, entry.base_layer,
+                            entry.layer_count);
+   cmd_mark_dirty(cmd, image, entry.base_mip, entry.mip_count,
+                  entry.base_layer, entry.layer_count, hidden);
+}
+
+void
 hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
                                   const struct hk_rendering_state *render,
                                   bool mid_pass_split)
@@ -2282,24 +2278,24 @@ emit_layout_level(struct hk_cmd_buffer *cmd, struct hk_storage_batch *batch,
    const bool first = batch->count == 0;
    const bool disjoint = hk_storage_batch_add(batch, &op);
 
+   struct hk_cs *target_cs = storage_target_cs(cmd, target);
    if (!disjoint || (!overlap && !first))
-      storage_batch_flush(cmd, storage_target_cs(cmd, target));
+      storage_batch_flush(cmd, target_cs);
 
-   /* The first launch keeps the ordering record of whatever precedes it. */
-   const unsigned barrier = !overlap ? AGX_BARRIER_ALL
-                            : first  ? AGX_BARRIER_NONE
-                                     : AGX_BARRIER_OVERLAP;
+   /* The first launch keeps the ordering record of whatever precedes it: clear
+    * overlap_precomp_end before launch 0 so it cannot rewind an unrelated prior
+    * launch, while passing AGX_BARRIER_OVERLAP on every launch so AGX3D (G18)
+    * also sets overlap_precomp_end on launch 0 and overlaps the batch. */
+   if (overlap && (first || !disjoint) && target_cs)
+      target_cs->overlap_precomp_end = NULL;
+
+   const unsigned barrier = overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL;
    if (!hk_agx3_decompress_layout_level(cmd, image_type, layout, base, level,
                                         base_layer, layer_count, reset_only,
                                         barrier | target) ||
        vk_command_buffer_has_error(&cmd->vk))
       return false;
 
-   if (overlap && first) {
-      struct hk_cs *cs = storage_target_cs(cmd, target);
-      if (cs && cs->current == cs->weak_barrier_end)
-         cs->overlap_precomp_end = cs->current;
-   }
    return true;
 }
 
@@ -4065,6 +4061,8 @@ build_intra_cb_slice(struct hk_cmd_buffer *slice, struct hk_cs *cs_buf,
       slice->sync.has_gpu_query_reset = source->sync.has_gpu_query_reset;
       slice->sync.host_flush_kinds = source->sync.host_flush_kinds;
       slice->state.uses_events = source->state.uses_events;
+      slice->state.unpublished_cdm = source->state.unpublished_cdm;
+      slice->state.unpublished_cdm_seq = source->state.unpublished_cdm_seq;
       /* Borrow read-only views of source->oq_ends and event_cmds for
        * submission tracking; hk_g17p_storage_submit_retire clears them
        * without freeing. */

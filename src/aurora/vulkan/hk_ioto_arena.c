@@ -49,7 +49,7 @@ hk_ioto_arena_clean(struct hk_cmd_buffer *cmd)
 
    if (arena->map && arena->cursor &&
        hk_g17p_cached_cmd_memory(&hk_cmd_buffer_device(cmd)->dev)) {
-      util_flush_range_no_fence(arena->map, arena->cursor);
+      util_flush_inval_range_no_fence(arena->map, arena->cursor);
       return true;
    }
    return false;

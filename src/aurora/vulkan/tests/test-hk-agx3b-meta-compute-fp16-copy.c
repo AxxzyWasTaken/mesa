@@ -1369,8 +1369,11 @@ test_non_native_agx3_chips_decline(enum agx_chip chip)
    reset_counters();
    hk_CmdCopyImage2(hk_cmd_buffer_to_handle(env.cmd), &copy);
    if (agx_chip_agx3_path(chip)) {
-      CHECK(vk_meta_copy_image_gfx_calls == 1);
-      CHECK(compute_dispatches == 0);
+      /* AGX3 native chips (M5/M6) share the AGX3B batched compressed-src
+       * compute copy path. */
+      CHECK(vk_meta_copy_image_gfx_calls == 0);
+      CHECK(compute_dispatches == 1);
+      CHECK(last_push_size == sizeof(struct comp_src_push_mirror));
    } else {
       /* AGX2 falls through to its own hk_meta_copy_image2 path, never our
        * 64-byte G17P compressed-src copy push layout. */

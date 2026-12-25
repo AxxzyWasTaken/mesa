@@ -2603,6 +2603,78 @@ TEST_F(HoistLoads, Agx3CPerBlockRaCapPreservesNonPeakHoistingAboveCap)
    agx_validate(cb->shader, "agx3c uncapped hoist control");
 }
 
+TEST_F(HoistLoads, FragSinkRetryBetter)
+{
+   agx_shader_info base = {};
+   base.nr_gprs = 192;
+   base.scratch_size = 40;
+   base.stats.spills = base.stats.fills = 10;
+   base.stats.native = 2400;
+
+   EXPECT_FALSE(agx_frag_sink_retry_better(&base, &base));
+
+   /* Ten spills and fills less may cost four instructions each */
+   agx_shader_info cand = base;
+   cand.stats.spills = cand.stats.fills = 5;
+   cand.scratch_size = 20;
+   cand.stats.native = 2440;
+   EXPECT_TRUE(agx_frag_sink_retry_better(&base, &cand));
+   cand.stats.native = 2441;
+   EXPECT_FALSE(agx_frag_sink_retry_better(&base, &cand));
+
+   /* More threads win at any length, and fewer never do */
+   cand.nr_gprs = 160;
+   EXPECT_TRUE(agx_frag_sink_retry_better(&base, &cand));
+   cand.nr_gprs = 256;
+   cand.stats.native = 2000;
+   EXPECT_FALSE(agx_frag_sink_retry_better(&base, &cand));
+
+   /* The same spills in a smaller frame */
+   cand = base;
+   cand.scratch_size = 36;
+   EXPECT_TRUE(agx_frag_sink_retry_better(&base, &cand));
+}
+
+TEST_F(HoistLoads, SameSpillsButShorter)
+{
+   agx_shader_info base = {};
+   base.nr_gprs = 192;
+   base.device_loads = 20;
+   base.scratch_size = 8;
+   base.stats.spills = base.stats.fills = 2;
+   base.stats.carriers = 1;
+   base.stats.cf_drains = 1;
+   base.stats.instrs = 2300;
+   base.stats.native = 2400;
+
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &base));
+
+   agx_shader_info shorter = base;
+   shorter.stats.instrs = 2290;
+   shorter.stats.native = 2390;
+   EXPECT_TRUE(agx_same_spills_but_shorter(&base, &shorter));
+
+   /* A wait costs four instructions */
+   agx_shader_info cand = shorter;
+   cand.stats.carriers += 2;
+   EXPECT_TRUE(agx_same_spills_but_shorter(&base, &cand));
+   cand.stats.carriers++;
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &cand));
+
+   cand = shorter;
+   cand.stats.fills++;
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &cand));
+   cand = shorter;
+   cand.nr_gprs++;
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &cand));
+   cand = shorter;
+   cand.device_loads++;
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &cand));
+   cand = shorter;
+   cand.stats.loop_cf_drains++;
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &cand));
+}
+
 TEST_F(HoistLoads, Agx3CFragSinkRescuedTieBetter)
 {
    agx_shader_info base = {};

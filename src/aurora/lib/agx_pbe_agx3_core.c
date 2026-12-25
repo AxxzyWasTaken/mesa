@@ -222,46 +222,6 @@ mark_mip_chain(uint32_t generation, struct agx_pbe_agx3_descriptor *out, uint32_
  * arrayLength - 1 for an array dimension whatever the length, so a one-layer
  * array is still dimension 3, and depth - 1 for a 3D texture.
  */
-bool
-agx_pbe_g18_layered_mip_pack(const struct agx_pbe_agx3_2d_fields *fields,
-                             uint32_t dimension, uint32_t layers,
-                             uint32_t level, uint32_t levels,
-                             struct agx_pbe_agx3_descriptor *out)
-{
-   if (out)
-      memset(out, 0, sizeof(*out));
-
-   if (!out || !fields ||
-       (dimension != AGX_PBE_DIMENSION_2D_ARRAY &&
-        dimension != AGX_PBE_DIMENSION_3D) ||
-       layout_is_strided(fields->layout) ||
-       (fields->compressed &&
-        (fields->layout != AGX_PBE_LAYOUT_GPU ||
-         (dimension == AGX_PBE_DIMENSION_3D && (level || levels != 1)))) ||
-       layers < 1 || layers > UINT16_MAX + 1u)
-      return false;
-
-   struct agx_pbe_agx3_2d_fields base = *fields;
-   if (base.compressed)
-      base.page_aligned_layers = false;
-   if (!agx_pbe_g18_2d_mip_pack(&base, level, levels, out))
-      return false;
-
-   /* G18 storage targets carry the dimension and the layer/depth count the
-    * same way. Native replay528 covers both tiled layouts, one-layer arrays
-    * and nonzero depth planes. Native612 adds selected levels in mip chains:
-    * the dimension/count and page flag compose with the ordinary 2D mip fields
-    * without rebasing the address or dimensions. */
-   uint64_t word0 = agx_load_le64(&out->bytes[0]);
-   uint64_t word1 = agx_load_le64(&out->bytes[8]);
-   word0 = (word0 & ~UINT64_C(0xf)) | dimension;
-   word1 |= ((uint64_t)(layers - 1) << 44) |
-            ((uint64_t)fields->page_aligned_layers << 60);
-   agx_store_le64(&out->bytes[0], word0);
-   agx_store_le64(&out->bytes[8], word1);
-   return true;
-}
-
 static bool
 pack_layered(uint32_t generation, const struct agx_pbe_agx3_2d_fields *fields,
              unsigned dimension, uint32_t layers, uint32_t level,
@@ -350,79 +310,6 @@ agx_pbe_agx3_3d_mip_pack(
 {
    return pack_layered(generation, fields, AGX_PBE_DIMENSION_3D, depth, level,
                        levels, out);
-}
-
-/* The G18 PBE descriptor keeps Gen10's base geometry but places sample
- * selection at word0[59:58] and compression at bit61. Scalar multisample
- * targets do not inherit the page-aligned-layer flag; arrays retain both that
- * flag and their dimension even with one layer.
- */
-static bool
-pack_gen10_multisample(const struct agx_pbe_agx3_2d_fields *fields,
-                      bool array, uint32_t layers, uint32_t samples,
-                      struct agx_pbe_agx3_descriptor *out)
-{
-   if (out)
-      memset(out, 0, sizeof(*out));
-
-   if (!out || !fields || (samples != 2 && samples != 4) ||
-       !layers || layers > UINT16_MAX + 1u ||
-       /* G18 StateFields masks the shifted image address with
-        * 0xffffffffffc. Reject unrepresentable low bits instead of dropping
-        * them; metadata retains its independent 16-byte alignment. */
-       (fields->buffer & 0x3f) ||
-       (fields->layout != AGX_PBE_LAYOUT_TWIDDLED &&
-        fields->layout != AGX_PBE_LAYOUT_GPU) ||
-       (fields->compressed
-           ? fields->layout != AGX_PBE_LAYOUT_GPU ||
-                !fields->acceleration_buffer ||
-                (fields->acceleration_buffer & 0xf) ||
-                (fields->acceleration_buffer >> 48)
-           : fields->acceleration_buffer != 0))
-      return false;
-
-   /* Keep the single-sample codec's admission and bit layout unchanged. */
-   struct agx_pbe_agx3_2d_fields base = *fields;
-   base.compressed = false;
-   base.acceleration_buffer = 0;
-   base.page_aligned_layers = false;
-   if (!agx_pbe_agx3_2d_pack(AGX_PBE_AGX3_GENERATION_10, &base, out))
-      return false;
-
-   uint64_t word0 = agx_load_le64(&out->bytes[0]);
-   word0 = (word0 & ~UINT64_C(0xf)) |
-           (array ? AGX_PBE_DIMENSION_2D_ARRAY_MULTISAMPLE
-                  : AGX_PBE_DIMENSION_2D_MULTISAMPLE);
-   word0 |= (uint64_t)(samples >> 2) << 58;
-   word0 |= (uint64_t)fields->compressed << 61;
-
-   uint64_t word1 = agx_load_le64(&out->bytes[8]);
-   if (array) {
-      word1 |= (uint64_t)(layers - 1) << 44;
-      word1 |= (uint64_t)fields->page_aligned_layers << 60;
-   }
-   word1 |= (uint64_t)fields->compressed << 63;
-   agx_store_le64(&out->bytes[0], word0);
-   agx_store_le64(&out->bytes[8], word1);
-   if (fields->compressed)
-      agx_store_le64(&out->bytes[16], fields->acceleration_buffer >> 4);
-   return true;
-}
-
-bool
-agx_pbe_g18_2d_multisample_pack(const struct agx_pbe_agx3_2d_fields *fields,
-                                uint32_t samples,
-                                struct agx_pbe_agx3_descriptor *out)
-{
-   return pack_gen10_multisample(fields, false, 1, samples, out);
-}
-
-bool
-agx_pbe_g18_2d_array_multisample_pack(
-   const struct agx_pbe_agx3_2d_fields *fields, uint32_t layers,
-   uint32_t samples, struct agx_pbe_agx3_descriptor *out)
-{
-   return pack_gen10_multisample(fields, true, layers, samples, out);
 }
 
 bool
@@ -523,26 +410,6 @@ agx_pbe_agx3_2d_mip_pack(
       return false;
 
    mark_mip_chain(generation, out, level, levels);
-   return true;
-}
-
-bool
-agx_pbe_g18_2d_mip_pack(
-   const struct agx_pbe_agx3_2d_fields *fields, uint32_t level,
-   uint32_t levels, struct agx_pbe_agx3_descriptor *out)
-{
-   if (out)
-      memset(out, 0, sizeof(*out));
-   /* Compressed Gen10/G18 mip levels combine the compressed packet
-    * (word0[61], word1[63], word2[43:0] = metadata >> 4) with the standard
-    * mip-chain fields in word2[51:44], keeping both surface and metadata
-    * addresses at level 0. */
-   if (!fields || !levels || levels > 16 || level >= levels ||
-       (layout_is_strided(fields->layout) && (level || levels != 1)) ||
-       !agx_pbe_agx3_2d_pack(AGX_PBE_AGX3_GENERATION_10, fields, out))
-      return false;
-
-   mark_mip_chain(AGX_PBE_AGX3_GENERATION_10, out, level, levels);
    return true;
 }
 

@@ -98,6 +98,12 @@ bool poly_nir_lower_gs_with_options(struct nir_shader *gs,
                                     poly_nir_remove_dead_fn remove_dead,
                                     bool per_vertex);
 
+bool poly_nir_lower_gs_rast_inputs(struct nir_shader *rast,
+                                   enum mesa_prim input_primitive,
+                                   unsigned vertices_out,
+                                   bool write_vertex_indices,
+                                   unsigned vertex_step);
+
 bool poly_nir_lower_tcs(struct nir_shader *tcs,
                         bool can_ignore_shader_out_barriers);
 

@@ -141,6 +141,50 @@ can_drop_clip_dist(struct st_context *st, const struct gl_program *prog)
             prog->sh.LinkedTransformFeedback->NumOutputs);
 }
 
+/**
+ * The clip distances that transform feedback captures. It takes them from the
+ * same outputs as the clipper, so they have to keep their values.
+ */
+static unsigned
+captured_clip_dist(const struct gl_program *prog)
+{
+   const struct gl_transform_feedback_info *xfb =
+      prog->sh.LinkedTransformFeedback;
+   unsigned mask = 0;
+
+   for (unsigned i = 0; xfb && i < xfb->NumOutputs; i++) {
+      const struct gl_transform_feedback_output *out = &xfb->Outputs[i];
+
+      if (out->OutputRegister == VARYING_SLOT_CLIP_DIST0 ||
+          out->OutputRegister == VARYING_SLOT_CLIP_DIST1) {
+         mask |= BITFIELD_RANGE(4 * (out->OutputRegister -
+                                     VARYING_SLOT_CLIP_DIST0) +
+                                   out->ComponentOffset,
+                                out->NumComponents);
+      }
+   }
+
+   return mask;
+}
+
+/**
+ * Drivers without clip planes clip with every clip distance that the last
+ * stage before rasterization writes. Only those of enabled planes may clip.
+ */
+static void
+update_clip_dist(struct st_context *st, const struct gl_program *prog,
+                 struct st_common_variant_key *key)
+{
+   key->drop_clip_dist = can_drop_clip_dist(st, prog);
+
+   if (!key->drop_clip_dist && !st->screen->caps.clip_planes &&
+       prog->info.clip_distance_array_size) {
+      key->disable_clip_dist =
+         BITFIELD_MASK(prog->info.clip_distance_array_size) &
+         ~st->ctx->Transform.ClipPlanesEnabled & ~captured_clip_dist(prog);
+   }
+}
+
 static void
 update_gl_clamp(struct st_context *st, struct gl_program *prog, uint32_t *gl_clamp)
 {
@@ -360,7 +404,7 @@ st_update_vp( struct st_context *st )
          if (!st->screen->caps.clip_planes && st_user_clip_planes_enabled(st->ctx))
             key.lower_ucp = st->ctx->Transform.ClipPlanesEnabled;
          else
-            key.drop_clip_dist = can_drop_clip_dist(st, vp);
+            update_clip_dist(st, vp, &key);
       }
 
       update_gl_clamp(st, st->ctx->VertexProgram._Current, key.gl_clamp);
@@ -418,7 +462,7 @@ st_update_common_program(struct st_context *st, struct gl_program *prog,
          key.lower_ucp = st->ctx->Transform.ClipPlanesEnabled;
       else if (pipe_shader == MESA_SHADER_GEOMETRY ||
                !st->ctx->GeometryProgram._Current)
-         key.drop_clip_dist = can_drop_clip_dist(st, prog);
+         update_clip_dist(st, prog, &key);
 
       if (st->lower_point_size)
          key.export_point_size = !st->ctx->VertexProgram.PointSizeEnabled && !st->ctx->PointSizeIsSet;

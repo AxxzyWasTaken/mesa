@@ -511,6 +511,19 @@ void hk_ax03_record_decode(struct hk_cmd_buffer *cmd, struct hk_image *image);
 void hk_clear_image(struct hk_cmd_buffer *cmd, struct hk_image *image,
                     enum pipe_format view_format, const uint32_t *clear_value,
                     const VkImageSubresourceRange *range, bool whole_3d);
+void hk_clear_image_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                       enum pipe_format view_format,
+                       const uint32_t *clear_value,
+                       const VkImageSubresourceRange *range, bool whole_3d,
+                       bool layout_hidden);
+void hk_clear_image_with_render(struct hk_cmd_buffer *cmd,
+                                struct hk_image *image,
+                                const VkClearValue *value,
+                                const VkImageSubresourceRange *range);
+bool hk_image_clear_leaves_stale_metadata(const struct hk_device *dev,
+                                          const struct hk_image *image,
+                                          VkImageAspectFlags aspects,
+                                          uint32_t level);
 void hk_init_zero_compressed_image(struct hk_cmd_buffer *cmd,
                                    struct hk_image *image,
                                    const VkImageSubresourceRange *range);

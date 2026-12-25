@@ -36,11 +36,11 @@
  * texture and UBO bases, the UBO size, two 16-bit root sysvals, and for some
  * variants promoted constants -- and a budget of seven refused every one of
  * them ("no G17P vertex program could be built for this draw"), leaving GPU
- * WebRender black. Thirty-two covers the GL collector's realistic worst case
- * (every root and stage-table field a vertex shader can read, each split by
- * element size) with room to spare; the chunk and body bounds below remain
- * the real limits and are still enforced per program. */
-#define AGX3_G17P_GRAPHICS_MAX_RANGES 32u
+ * WebRender black. Sixty-four covers both the GL collector's worst case and a
+ * full set of graphics launch uniform DMA spans (8 fixed vertex ranges + 56
+ * DMA ranges, matching the driver's 64-bit range masks); the chunk (128) and
+ * body bounds below remain the real limits and are still enforced per program. */
+#define AGX3_G17P_GRAPHICS_MAX_RANGES 64u
 #define AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS 128u
 #define AGX3_G17P_GRAPHICS_ROOT_BASE_HALF 0u
 #define AGX3_G17P_GRAPHICS_ROOT_GPR_DWORDS 2u
@@ -77,6 +77,10 @@ struct agx3_g17p_graphics_program_desc {
     * every range materializes its own base with fixed-size LDIMMs, so the
     * recorded relocations can be patched for other addresses. */
    bool patchable;
+
+   /* Per-range address-independent mask
+    * (agx3_ioto_uniform_program_desc::patchable_mask). */
+   uint64_t patchable_mask;
 
    /* Executed after resource publication and the terminal state protocol.
     * program_va must name the actual first byte for relative external

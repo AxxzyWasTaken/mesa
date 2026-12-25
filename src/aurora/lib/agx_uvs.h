@@ -76,6 +76,13 @@ struct agx_unlinked_uvs_layout {
 };
 static_assert(sizeof(struct agx_unlinked_uvs_layout) == 88, "packed");
 
+static inline bool
+agx_uvs_has_point_size(const struct agx_unlinked_uvs_layout *layout)
+{
+   return layout->group_offs[UVS_LAYER_VIEWPORT] ==
+          layout->group_offs[UVS_PSIZ] + 1;
+}
+
 /* The slots of gl_ClipDistance and gl_CullDistance. The latter follow the
  * former in the CLIP_DIST slots, unless agx_nir_separate_cull_distances() moved
  * them to the CULL_DIST slots.

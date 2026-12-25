@@ -311,9 +311,9 @@ load_instance_id(nir_builder *b)
  * helper applies the topology.
  */
 static nir_def *
-vertex_id_for_topology_class(nir_builder *b, nir_def *vert, enum mesa_prim cls)
+vertex_id_for_topology_class_with_prim(nir_builder *b, nir_def *vert,
+                                       enum mesa_prim cls, nir_def *prim)
 {
-   nir_def *prim = nir_load_primitive_id(b);
    nir_def *flatshade_first = nir_ieq_imm(b, nir_load_provoking_last(b), 0);
    nir_def *nr = load_geometry_param(b, grid[0]);
    nir_def *topology = nir_load_input_topology_poly(b);
@@ -341,9 +341,16 @@ vertex_id_for_topology_class(nir_builder *b, nir_def *vert, enum mesa_prim cls)
    }
 }
 
-nir_def *
-poly_load_per_vertex_input(nir_builder *b, nir_intrinsic_instr *intr,
-                           nir_def *vertex)
+static nir_def *
+vertex_id_for_topology_class(nir_builder *b, nir_def *vert, enum mesa_prim cls)
+{
+   return vertex_id_for_topology_class_with_prim(b, vert, cls,
+                                                 nir_load_primitive_id(b));
+}
+
+static nir_def *
+poly_load_per_vertex_input_stage(nir_builder *b, nir_intrinsic_instr *intr,
+                                 nir_def *vertex, bool is_gs, bool allow_cse)
 {
    assert(intr->intrinsic == nir_intrinsic_load_per_vertex_input);
    nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
@@ -354,7 +361,7 @@ poly_load_per_vertex_input(nir_builder *b, nir_intrinsic_instr *intr,
    nir_def *vp = nir_load_vertex_param_buffer_poly(b);
 
    nir_def *input_mask;
-   if (b->shader->info.stage == MESA_SHADER_GEOMETRY) {
+   if (is_gs) {
       /* GS may be preceded by VS or TES so specified as param */
       input_mask = poly_vertex_outputs(b, vp);
    } else {
@@ -369,9 +376,24 @@ poly_load_per_vertex_input(nir_builder *b, nir_intrinsic_instr *intr,
    addr = nir_iadd_imm(b, addr, 4 * nir_intrinsic_component(intr));
    /* Vertex output storage has one raw word per component, including narrow
     * interfaces. */
-   nir_def *value = nir_load_global_constant(b, intr->def.num_components, 32,
-                                             addr, .align_mul = 4);
+   /* Terminal-block reloads in poly_nir_lower_gs_rast_inputs() must not be
+    * CSE-merged with earlier clipping-stage loads, or the reloaded clip/cull
+    * distances stay live across all clipping loops. */
+   nir_def *value =
+      allow_cse
+         ? nir_load_global_constant(b, intr->def.num_components, 32, addr,
+                                    .align_mul = 4)
+         : nir_load_global(b, intr->def.num_components, 32, addr,
+                           .align_mul = 4);
    return nir_u2uN(b, value, intr->def.bit_size);
+}
+
+nir_def *
+poly_load_per_vertex_input(nir_builder *b, nir_intrinsic_instr *intr,
+                           nir_def *vertex)
+{
+   return poly_load_per_vertex_input_stage(
+      b, intr, vertex, b->shader->info.stage == MESA_SHADER_GEOMETRY, true);
 }
 
 nir_def *
@@ -2223,4 +2245,88 @@ poly_nir_lower_gs(nir_shader *gs, nir_shader **gs_count, nir_shader **gs_copy,
    return poly_nir_lower_gs_with_options(gs, gs_count, gs_copy, pre_gs, info,
                                          false, POLY_GS_SIDE_EFFECTS_REPLAY,
                                          NULL, false);
+}
+
+static nir_def *
+gs_rast_input_vertex(nir_builder *b, nir_def *vert,
+                     enum mesa_prim input_primitive, nir_def *instance_id,
+                     nir_def *primitive_id)
+{
+   nir_def *vertex = vertex_id_for_topology_class_with_prim(
+      b, vert, input_primitive, primitive_id);
+   nir_def *verts = load_vertex_param(b, grid[0]);
+   return nir_iadd(b, nir_imul(b, instance_id, verts), vertex);
+}
+
+/* Lower per-vertex inputs, API primitive ID, vertex indices, and provoking-
+ * vertex/topology queries appended to the terminal block of a dynamic-indexed
+ * GS rasterization shader (single stream, no XFB). */
+bool
+poly_nir_lower_gs_rast_inputs(nir_shader *rast, enum mesa_prim input_primitive,
+                              unsigned vertices_out, bool write_vertex_indices,
+                              unsigned vertex_step)
+{
+   assert(rast->info.stage == MESA_SHADER_VERTEX);
+
+   NIR_PASS(_, rast, nir_shader_intrinsics_pass, gs_api_primitive_id,
+            nir_metadata_control_flow, NULL);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(rast);
+   nir_block *last = nir_impl_last_block(impl);
+   nir_builder b = nir_builder_at(nir_before_block_after_phis(last));
+
+   const unsigned stride = util_next_power_of_two(vertices_out);
+   nir_def *raw_vertex_id = nir_load_vertex_id(&b);
+   nir_def *unrolled = nir_udiv_imm(&b, raw_vertex_id, stride);
+   nir_def *primitives_log2 = load_geometry_param(&b, primitives_log2);
+   nir_def *bit = nir_ishl(&b, nir_imm_int(&b, 1), primitives_log2);
+   nir_def *instance_id = nir_ushr(&b, unrolled, primitives_log2);
+   nir_def *primitive_id = nir_iand(&b, unrolled, nir_iadd_imm(&b, bit, -1));
+
+   /* Note: gs_rast_input_vertex() inserts control flow (poly_vertex_id_for_*),
+    * splitting `last`, so walk the whole shader with intrinsics passes. All
+    * earlier GS inputs/IDs were already lowered by create_gs_rast_shader(). */
+   struct {
+      enum mesa_prim input_primitive;
+      nir_def *instance_id;
+      nir_def *primitive_id;
+   } st = {input_primitive, instance_id, primitive_id};
+
+   nir_foreach_block_safe(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_per_vertex_input) {
+            b.cursor = nir_before_instr(instr);
+            nir_def *v = gs_rast_input_vertex(&b, intr->src[0].ssa,
+                                              st.input_primitive,
+                                              st.instance_id, st.primitive_id);
+            nir_def *val =
+               poly_load_per_vertex_input_stage(&b, intr, v, true, false);
+            nir_def_replace(&intr->def, val);
+         } else if (intr->intrinsic == nir_intrinsic_load_primitive_id) {
+            nir_def_replace(&intr->def, st.primitive_id);
+         }
+      }
+   }
+
+   if (write_vertex_indices) {
+      b.cursor = nir_after_impl(impl);
+      nir_def *index[3];
+      for (unsigned i = 0; i < 3; ++i) {
+         index[i] = gs_rast_input_vertex(&b, nir_imm_int(&b, i * vertex_step),
+                                         st.input_primitive, st.instance_id,
+                                         st.primitive_id);
+      }
+      nir_store_output(&b, nir_vec(&b, index, 3), nir_imm_int(&b, 0),
+                       .write_mask = 0x7, .src_type = nir_type_uint32,
+                       .io_semantics.location = POLY_VERTEX_INDEX_SLOT,
+                       .io_semantics.num_slots = 1);
+   }
+
+   NIR_PASS(_, rast, nir_shader_intrinsics_pass, lower_id,
+            nir_metadata_control_flow, NULL);
+
+   return nir_progress(true, impl, nir_metadata_control_flow);
 }

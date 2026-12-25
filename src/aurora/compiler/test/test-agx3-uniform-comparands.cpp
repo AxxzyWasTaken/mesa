@@ -1140,6 +1140,26 @@ TEST_F(AGX3UniformComparands, FragmentConstantsLeaveRoomForSpillingEpilog)
    EXPECT_EQ(uniform_copies(ctx), 0u);
 }
 
+TEST_F(AGX3UniformComparands, FragmentConstantsLeaveRoomForSpillingEpilogAGX3C)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   key.dev.chip = AGX_CHIP_G17C;
+   agx_context *ctx = b->shader;
+   ctx->out->push_count = 496;
+   agx_index r = agx_temp(ctx, AGX_SIZE_32);
+
+   for (unsigned i = 0; i < 4; ++i)
+      r = agx_fadd(b, r, agx_mov_imm(b, 32, 0x3f800001u + i));
+   agx_unit_test(b, r);
+
+   agx_opt_promote_constants(ctx);
+   agx_opt_promote_m5_float_constants(ctx);
+   agx_lower_uniform_sources(ctx);
+   EXPECT_LE(ctx->out->push_count, 500u);
+   EXPECT_LE(ctx->out->rodata.base_uniform + ctx->out->rodata.size_16, 500u);
+   EXPECT_EQ(uniform_copies(ctx), 0u);
+}
+
 TEST_F(AGX3UniformComparands, FragmentFinalHalfIsPaddedWithinRodata)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);

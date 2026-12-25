@@ -91,6 +91,10 @@ struct hk_buffer {
    struct list_head linear_alias_link;
 
    struct hk_fa_cover_reject *cover_reject;
+
+   /** Link in hk_device::descriptor_buffers, if it may hold descriptors and has
+    * an address. */
+   struct list_head descriptor_buffer_link;
 };
 
 /* Tracked direct bindings keep their memory link until destruction/free.
@@ -117,12 +121,60 @@ hk_cover_buffer_write(const struct hk_buffer *buffer, enum hk_cover_write_cause 
    hk_cover_buffer_write_range(buffer, 0, VK_WHOLE_SIZE, cause);
 }
 
+/* Buffer usages whose GPU accesses on a HOST_VISIBLE | HOST_COHERENT slab are
+ * tracked either per-VA-range (transfers) or via bind/BDA hazard detection so
+ * readback suballocators (e.g. TRANSFER_DST | TRANSFER_SRC | STORAGE_BUFFER |
+ * SHADER_DEVICE_ADDRESS) stay eligible for host_qcopy until an actual GPU
+ * conflict demotes the backing VkDeviceMemory. Descriptor-buffer, AS storage,
+ * SBT, preprocess, and unknown usages are excluded statically. */
+#define HK_QCOPY_ALLOWED_USAGE                                                \
+   (VK_BUFFER_USAGE_2_TRANSFER_DST_BIT | VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT | \
+    VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT |                             \
+    VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT |                                    \
+    VK_BUFFER_USAGE_2_UNIFORM_BUFFER_BIT |                                    \
+    VK_BUFFER_USAGE_2_UNIFORM_TEXEL_BUFFER_BIT |                              \
+    VK_BUFFER_USAGE_2_STORAGE_TEXEL_BUFFER_BIT |                              \
+    VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |                                      \
+    VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT |                                     \
+    VK_BUFFER_USAGE_2_INDIRECT_BUFFER_BIT |                                   \
+    VK_BUFFER_USAGE_2_CONDITIONAL_RENDERING_BIT_EXT |                         \
+    VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT |                     \
+    VK_BUFFER_USAGE_2_TRANSFORM_FEEDBACK_COUNTER_BUFFER_BIT_EXT |             \
+    VK_BUFFER_USAGE_2_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR)
+
 static inline bool
 hk_buffer_qcopy_dst_mem_is_safe(const struct hk_buffer *buf)
 {
    return buf && buf->qcopy_dst_mem_safe && buf->qcopy_dst_mem != NULL &&
           !p_atomic_read(&buf->qcopy_dst_mem->has_gpu_readable_binding) &&
           !p_atomic_read(&buf->qcopy_dst_mem->has_image_binding);
+}
+
+static inline bool
+hk_buffer_qcopy_dst_mem_is_eligible(const struct hk_buffer *buf)
+{
+   if (!buf || !buf->qcopy_dst_mem || buf->va != NULL ||
+       buf->vk.create_flags != 0 || buf->storage_backing_handle == 0 ||
+       !buf->va_bind_tracked ||
+       (buf->vk.usage & ~HK_QCOPY_ALLOWED_USAGE) != 0)
+      return false;
+
+   const struct hk_device_memory *mem = buf->qcopy_dst_mem;
+   return !p_atomic_read(&mem->has_image_binding) &&
+          !p_atomic_read(&mem->has_sparse_qcopy_alias) &&
+          !p_atomic_read(&mem->has_qcopy_disallowed_usage) &&
+          !p_atomic_read(&mem->qcopy_unflushed_gpu_write) &&
+          !p_atomic_read(&mem->qcopy_gpu_conflict_demoted);
+}
+
+static inline void
+hk_buffer_note_qcopy_gpu_bound(struct hk_device *dev,
+                               const struct hk_buffer *buf)
+{
+   if (unlikely(buf && buf->qcopy_dst_mem &&
+                !p_atomic_read_relaxed(
+                   &buf->qcopy_dst_mem->qcopy_gpu_conflict_demoted)))
+      hk_device_memory_note_qcopy_gpu_bound(dev, buf->qcopy_dst_mem);
 }
 
 static inline bool
@@ -338,6 +390,10 @@ bool hk_sparse_residency_overlaps(struct hk_device *dev, uint64_t address,
 const struct hk_buffer *hk_sparse_buffer_at(struct hk_device *dev,
                                             uint64_t address);
 
+/* The end address of the VkBuffer with a descriptor buffer usage that contains
+ * `address`, or 0. */
+uint64_t hk_descriptor_buffer_end(struct hk_device *dev, uint64_t address);
+
 /* The buffer, if any, that a command given an address range must treat as
  * the range's buffer: only a range the application does not promise to be
  * fully bound can lie in a sparse buffer. *offset_B receives the address's
@@ -362,6 +418,7 @@ static inline uint64_t
 hk_address_command_addr(struct hk_device *dev, uint64_t address,
                         VkAddressCommandFlagsKHR flags, bool read_only)
 {
+   hk_device_memory_note_qcopy_gpu_bound_addr(dev, address);
    uint64_t offset_B = 0;
    const struct hk_buffer *buffer =
       read_only ? hk_address_command_buffer(dev, address, flags, &offset_B)

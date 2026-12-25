@@ -79,6 +79,8 @@ static const struct framebuffer framebuffers[] = {
    {"layered RGBA16F", PIPE_FORMAT_R16G16B16A16_FLOAT,
     PIPE_FORMAT_R16G16B16A16_FLOAT, true},
    {"RGBA8", PIPE_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM, false},
+   {"layered RGBA32F and RGBA8", PIPE_FORMAT_R32G32B32A32_FLOAT,
+    PIPE_FORMAT_R8G8B8A8_UNORM, true},
    {"RGBA8 and RGBA16F", PIPE_FORMAT_R8G8B8A8_UNORM,
     PIPE_FORMAT_R16G16B16A16_FLOAT, false},
 };
@@ -90,7 +92,7 @@ struct draw {
    uint8_t written; /* attachments the fragment shader writes */
    uint8_t masked;  /* attachments with an empty write mask */
    bool blend, write_z;
-   bool write_s, sample_shading, alpha_to_coverage, partial_mask;
+   bool write_s, sample_shading, alpha_to_coverage, partial_mask, g18_only;
 };
 
 static const struct draw draws[] = {
@@ -129,6 +131,10 @@ static const struct draw draws[] = {
    {"opaque targets 2 and 7", 1, 0x84, 0x00, false, false},
    {"blend of targets 6 and 7", 1, 0xc0, 0x00, true, false},
    {"blend, targets 0..6", 1, 0x7f, 0x00, true, false},
+   {"blend of targets 1, 2 and 7", 1, 0x86, 0x00, true, false, .g18_only = true},
+   {"opaque targets 0, 1 and 7, RGB mask", 1, 0x83, 0x00, false, false, .partial_mask = true, .g18_only = true},
+   {"blend targets 0, 1 and 7, RGB mask", 1, 0x83, 0x00, true, false, .partial_mask = true, .g18_only = true},
+   {"opaque targets 0, 1 and 7 with alpha-to-coverage", 1, 0x83, 0x00, false, false, .alpha_to_coverage = true, .g18_only = true},
    {"clear at 2x", 2, 0xff, 0x00, false, false},
    {"blend at 2x", 2, 0xff, 0x00, true, false},
    {"clear of target 7 at 2x", 2, 0x80, 0x00, false, false},
@@ -688,6 +694,8 @@ test_draws(enum agx_chip chip, const char *name, const struct framebuffer *fb)
       /* The 2x and 4x draws are here for the interlock of a spilled target.
        * Without one, the driver also moves the depth writes of all samples
        * ahead of the first tile access, which this test does not. */
+      if (d->g18_only && !agx_chip_is_agx3d(chip))
+         continue;
       if (d->samples > 1 && !spilled)
          continue;
       if (!spilled && !agx_chip_is_agx3d(chip) && d->blend &&
@@ -695,14 +703,6 @@ test_draws(enum agx_chip chip, const char *name, const struct framebuffer *fb)
          continue;
       const uint8_t resident = d->written & ~spilled;
       const uint8_t stored = d->written & spilled & ~d->masked;
-
-      /* No one-sample G18G epilog that stores a spilled target and two
-       * resident ones compiles, with or without depth: the store is
-       * conditional, and the tile accesses are ordered in one block only.
-       * Only a layered framebuffer spills there. */
-      if (agx_chip_is_agx3d(chip) && d->samples == 1 && stored &&
-          util_bitcount(resident) > 1)
-         continue;
 
       struct agx_shader_part part;
       if (!compile_epilog(chip, d, &tib, &part)) {
@@ -742,7 +742,7 @@ test_draws(enum agx_chip chip, const char *name, const struct framebuffer *fb)
          });
       const unsigned samples = o.sample_loop ? 1 : d->samples;
       if (o.ok && (o.writes != util_bitcount(stored) * samples ||
-                   o.reads != (d->blend ? o.writes : 0)))
+                   o.reads != ((d->blend || d->partial_mask) ? o.writes : 0)))
          fail(chip_name, d->name, "does not access each spilled target once");
       if (o.ok &&
           (d->samples == 1 ? o.depths != d->write_z : !o.depths != !d->write_z))

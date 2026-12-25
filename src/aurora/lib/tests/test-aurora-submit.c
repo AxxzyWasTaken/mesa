@@ -1064,8 +1064,78 @@ test_flags_and_features(void)
                    DRM_ASAHI_FEATURE_RENDER_SHADER_WRITES) ==
                 (pair_feats[i] == narrows));
          assert(!(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS));
+         /* Everywhere else a render's fragment stage names the previous
+          * render, which tiling that names any render then waits for. */
+         assert(agx_aurora_v2_tiling_waits_previous(&m.info) ==
+                (pair_feats[i] != narrows));
       }
    }
+   m.info.feat_compat = 0;
+   struct drm_aurora_device_info m5_info = m.info;
+   m5_info.hal_generation = 300;
+   assert(!agx_aurora_v2_tiling_waits_previous(&m5_info));
+   m5_info.hal_generation = 200;
+   m5_info.sched_tier = DRM_AURORA_TIER_SKSM_HAL300;
+   assert(!agx_aurora_v2_tiling_waits_previous(&m5_info));
+
+   /* DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS unlocks ordered partial renders
+    * on Classic (G15/G16) without promoting to m5_commands, stays strictly off
+    * on Classic/HAL200 kernels that do not advertise the bit, and remains on
+    * for legacy HAL300/HAL400 kernels via m5_commands even without the bit. */
+   static_assert(DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS == (1ULL << 30),
+                 "DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS bit mismatch");
+   const struct {
+      uint32_t gpu_generation, hal_generation, sched_tier;
+      uint64_t feat_compat;
+      bool want_ordered, want_m5;
+   } partial_cases[] = {
+      /* Older Classic kernels without the bit stay conservative. */
+      {15, 100, DRM_AURORA_TIER_CLASSIC, 0, false, false},
+      {15, 100, DRM_AURORA_TIER_CLASSIC, narrows, false, false},
+      {16, 200, DRM_AURORA_TIER_CLASSIC, 0, false, false},
+      {16, 200, DRM_AURORA_TIER_CLASSIC, narrows, false, false},
+      /* Classic kernels advertising the bit unlock ordered partial renders. */
+      {15, 100, DRM_AURORA_TIER_CLASSIC,
+       DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS, true, false},
+      {15, 100, DRM_AURORA_TIER_CLASSIC,
+       narrows | DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS, true, false},
+      {16, 200, DRM_AURORA_TIER_CLASSIC,
+       DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS, true, false},
+      {16, 200, DRM_AURORA_TIER_CLASSIC,
+       narrows | DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS, true, false},
+      /* HAL200 without the bit stays strictly off. */
+      {16, 200, DRM_AURORA_TIER_SKSM_HAL200, 0, false, false},
+      {16, 200, DRM_AURORA_TIER_SKSM_HAL200, narrows, false, false},
+      {17, 200, DRM_AURORA_TIER_SKSM_HAL200, 0, false, false},
+      {17, 200, DRM_AURORA_TIER_SKSM_HAL200, narrows, false, false},
+      /* HAL300/HAL400 stay on both with legacy m5_commands and with the bit. */
+      {17, 200, DRM_AURORA_TIER_SKSM_HAL300, 0, true, true},
+      {17, 200, DRM_AURORA_TIER_SKSM_HAL300,
+       DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS, true, true},
+      {17, 300, DRM_AURORA_TIER_SKSM_HAL300, 0, true, true},
+      {17, 300, DRM_AURORA_TIER_SKSM_HAL300,
+       DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS, true, true},
+      {18, 400, DRM_AURORA_TIER_SKSM_HAL300, 0, true, true},
+      {18, 400, DRM_AURORA_TIER_SKSM_HAL300,
+       DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS, true, true},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(partial_cases); i++) {
+      m.info.size = sizeof(m.info);
+      m.info.gpu_generation = partial_cases[i].gpu_generation;
+      m.info.hal_generation = partial_cases[i].hal_generation;
+      m.info.sched_tier = partial_cases[i].sched_tier;
+      m.info.feat_compat = partial_cases[i].feat_compat;
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert(!!(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS) ==
+             partial_cases[i].want_ordered);
+      assert(!!(params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) ==
+             partial_cases[i].want_m5);
+      assert(!!(params.features & DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD) ==
+             !partial_cases[i].want_m5);
+   }
+   m.info.sched_tier = 0;
    m.info.feat_compat = 0;
 
    /* The kernel feature bit controls the launch format independently of

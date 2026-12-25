@@ -887,7 +887,8 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                         const struct hk_sync_resolved *sync,
                         struct drm_asahi_cmd_render *c, unsigned cmdbuf_index,
                         unsigned command_index, size_t header_offset,
-                        const struct hk_bg_eot *main_bg, const char *cover_miss,
+                        const struct hk_bg_eot *main_bg,
+                        bool cover_elide_z_load, const char *cover_miss,
                         const struct hk_cover_detail *detail)
 {
    struct hk_frame_anatomy *fa = dev->frame_anatomy;
@@ -932,14 +933,15 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
 
    /* Depth/stencil exactly as the ZLS unit is programmed for this command. */
    agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, zls);
+   const bool z_load = zls.z_load && !cover_elide_z_load;
    if (cs->cr.depth.buffer) {
       HK_FA_APPEND(" z=%s:%c%c:%c",
                    zls.z_format == AGX_ZLS_FORMAT_32F ? "z32f" : "z16",
-                   zls.z_load ? 'L' : '-', zls.z_store ? 'S' : '-',
+                   z_load ? 'L' : '-', zls.z_store ? 'S' : '-',
                    cs->cr.depth.meta ? 'c' : 'u');
       /* The load above is recorded; the tiles start from a value the layer
        * holds instead (struct hk_zclear_state). */
-      if (zls.z_load && hk_zclear_stream_starts(cs))
+      if (z_load && hk_zclear_stream_starts(cs))
          HK_FA_APPEND(" zstart=0x%x", cs->zclear.value);
    }
    if (cs->cr.stencil.buffer) {
@@ -951,8 +953,9 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
 
    /* The UAPI's tagged 32-bit USC field truncates the GPU VA. Use the
     * actual submit decision, including for programs above 4 GiB. */
-   const bool buffered = main_bg == &cs->cover_draw.bg;
-   bool load_store = false;
+   const bool buffered_color = main_bg == &cs->cover_draw.bg;
+   const bool buffered = buffered_color || cover_elide_z_load;
+   bool load_store = z_load && zls.z_store && cs->cover_draw.depth;
    for (unsigned rt = 0; rt < HK_MAX_RTS; ++rt) {
       const enum pipe_format fmt = cs->tib.logical_format[rt];
       const uint8_t bg = main_bg->anatomy_ops[rt];
@@ -1100,8 +1103,14 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
       HK_FA_APPEND(" vs_other=%u", cs->anatomy_vs_other);
    if (rec->end_copies)
       HK_FA_APPEND(" ec=%u", rec->end_copies);
-   if (buffered)
+   if (buffered_color && cover_elide_z_load)
+      HK_FA_APPEND(" cov=%x+z input=%s", cs->cover_draw.mask,
+                   cs->cover_draw.ubos[0].mem ? "ubo" : "vbo");
+   else if (buffered_color)
       HK_FA_APPEND(" cov=%x input=%s", cs->cover_draw.mask,
+                   cs->cover_draw.ubos[0].mem ? "ubo" : "vbo");
+   else if (cover_elide_z_load)
+      HK_FA_APPEND(" cov=z input=%s",
                    cs->cover_draw.ubos[0].mem ? "ubo" : "vbo");
    else if (cs->anatomy_covered)
       HK_FA_APPEND(" cov=%x", cs->anatomy_covered);

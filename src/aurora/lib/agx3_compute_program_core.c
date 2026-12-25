@@ -13,6 +13,12 @@
 _Static_assert(AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE ==
                   AGX3_CDM_DIRECT_LAUNCH_SIZE + AGX3_CDM_BARRIER_SIZE,
                "G17P native dispatch size must cover launch plus barrier");
+_Static_assert(AGX3_G17P_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE ==
+                  AGX3_CDM_INDIRECT_LAUNCH_36_SIZE,
+               "G17P indirect-groups launch must be the grounded 36-byte record");
+_Static_assert(AGX3_G17P_NATIVE_INDIRECT_GROUPS_MAIN_SIZE ==
+                  AGX3_CDM_INDIRECT_LAUNCH_36_SIZE + AGX3_CDM_BARRIER_SIZE,
+               "G17P indirect-groups dispatch size must cover launch plus barrier");
 _Static_assert(AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE ==
                   AGX3_CDM_INDIRECT_LAUNCH_SIZE,
                "G17P indirect launch must be the grounded compact record");
@@ -420,6 +426,84 @@ agx3_m5_native_indirect_dispatch_append(
       barrier_flags == 5 ||
          (barrier_flags == 0 && program->ordering_memory_scope),
       sink);
+}
+
+/* The nine-word mode-1 indirect launch. Words 0..3 carry the HAL200 program
+ * header with mode 1 (0x08000000); words 4..5 carry the 48-bit GPU VA of three
+ * u32 workgroup counts; words 6..8 carry the inline local workgroup size. */
+static bool
+agx3_g17p_native_indirect_groups_launch_pack(
+   const struct agx3_compute_program *program, uint64_t groups_va,
+   const uint32_t local_size[3],
+   uint8_t packed[AGX3_G17P_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE])
+{
+   if (!packed)
+      return false;
+
+   memset(packed, 0, AGX3_G17P_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE);
+   if (!program || !local_size ||
+       !agx_chip_native_indirect_compute(program->chip) ||
+       !agx_chip_has_record(program->chip, AGX_RECORD_CDM_INDIRECT_LAUNCH_36) ||
+       (!agx_chip_native_hal200(program->chip) && !program->g15_hal200_launch) ||
+       !program->g17p_native_compute_live_bound || program->program_va == 0 ||
+       program->program_va > UINT64_C(0xffffffffffff) ||
+       (program->program_va & (AGX_IOTO_PROGRAM_ALIGNMENT - 1)) != 0 ||
+       !groups_va || groups_va > (UINT64_C(1) << 48) - 12u ||
+       (groups_va & 3) != 0 ||
+       program->launch_template.word0 >= (UINT32_C(1) << 27) ||
+       program->launch_template.word1 >= (UINT32_C(1) << 22))
+      return false;
+
+   for (unsigned axis = 0; axis < 3; ++axis) {
+      if (!local_size[axis] || local_size[axis] > 0x7ff)
+         return false;
+   }
+
+   agx3_cmdstream_store_le32(
+      packed,
+      program->launch_template.word0 | AGX3_G17P_NATIVE_INDIRECT_GROUPS_MODE);
+   agx3_cmdstream_store_le32(
+      packed + 4,
+      (uint32_t)(((program->program_va >> 38) & 0x3ff) << 22) |
+         program->launch_template.word1);
+   agx3_g17p_store_native_program_pointer(packed + 8, program->program_va);
+   agx3_cmdstream_store_le32(packed + 16, (uint32_t)(groups_va >> 32));
+   agx3_cmdstream_store_le32(packed + 20, (uint32_t)groups_va);
+   for (unsigned axis = 0; axis < 3; ++axis)
+      agx3_cmdstream_store_le32(packed + 24 + axis * 4, local_size[axis]);
+   return true;
+}
+
+bool
+agx3_g17p_native_indirect_groups_compute_launch_append(
+   const struct agx3_compute_program *program, uint64_t groups_va,
+   const uint32_t local_size[3], uint8_t barrier_flags,
+   struct agx3_compute_dispatch_sink *sink)
+{
+   if (!sink || (sink->capacity != 0 && !sink->data) ||
+       sink->length > sink->capacity ||
+       AGX3_G17P_NATIVE_INDIRECT_GROUPS_MAIN_SIZE >
+          sink->capacity - sink->length)
+      return false;
+
+   uint8_t staged[AGX3_G17P_NATIVE_INDIRECT_GROUPS_MAIN_SIZE];
+   if (!agx3_g17p_native_indirect_groups_launch_pack(program, groups_va,
+                                                     local_size, staged))
+      return false;
+
+   const struct agx3_cdm_barrier_info barrier = {
+      .chip = program->chip,
+      .flags = barrier_flags,
+      .wide_visibility = barrier_flags == 0x5 &&
+                         agx_chip_indirect_geometry_flush(program->chip),
+   };
+   if (!agx3_cdm_barrier_pack(
+          &barrier, staged + AGX3_G17P_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE))
+      return false;
+
+   memcpy(sink->data + sink->length, staged, sizeof(staged));
+   sink->length += sizeof(staged);
+   return true;
 }
 
 /* The six-word indirect launch.  Words 0..3 are the same program header the

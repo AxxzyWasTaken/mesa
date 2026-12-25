@@ -212,26 +212,36 @@ __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                            enum agx_barrier barrier, enum libagx_program idx,
                            void *data, size_t data_size)
 {
+   struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct hk_cs *cs = cmd->current_cs.cs;
    assert(!(barrier & (AGX_PREGFX | AGX_POSTGFX)));
 
+   const bool g18 = agx_chip_is_agx3d(dev->dev.chip);
    uint32_t *words = cs->current;
    const bool overlap =
       (barrier & AGX_BARRIER_OVERLAP) && !(barrier & AGX_BARRIER_ALL);
    if (overlap && cs->overlap_precomp_end &&
        cs->current == cs->overlap_precomp_end &&
-       cs->current == cs->weak_barrier_end)
+       (g18 ? cs->current == cs->strong_flush_end
+            : cs->current == cs->weak_barrier_end)) {
       words--;
+      if (g18)
+         cs->strong_flush_end = NULL;
+   }
 
    words[0] = LAUNCH_RECORD;
    words[1] = WEAK_RECORD;
    cs->current = &words[2];
-   if (barrier & AGX_BARRIER_ALL) {
+   if (g18 || (barrier & AGX_BARRIER_ALL)) {
       uint8_t packed[AGX3_CDM_BARRIER_SIZE];
-      assert(hk_cdm_pack_visibility_flush(hk_cmd_buffer_device(cmd), false,
-                                          packed));
+      assert(hk_cdm_pack_visibility_flush(dev, false, packed));
       memcpy(&words[1], packed, sizeof(packed));
-      hk_cdm_note_g17p_inline_strong_tail(cmd, cs);
+      if (g18) {
+         cs->strong_flush_end = cs->current;
+         cs->weak_barrier_end = NULL;
+      } else {
+         hk_cdm_note_g17p_inline_strong_tail(cmd, cs);
+      }
    } else {
       cs->weak_barrier_end = cs->current;
    }
@@ -244,6 +254,9 @@ struct stream_fixture {
    struct hk_device dev;
    struct hk_cmd_buffer cmd;
    struct hk_cs cs;
+   struct agx_va sampler_va;
+   struct agx_bo sampler_bo;
+   uint8_t upload_buf[0x4000];
    uint32_t stream[0x1000];
 };
 
@@ -259,8 +272,15 @@ check_stream(enum agx_chip chip, uint32_t perftest, bool alias, bool again,
    f.dev.dev.chip = chip;
    f.dev.perftest = perftest;
    f.dev.may_alias_memory = alias;
+   f.sampler_va.addr = UINT64_C(0x90000000);
+   f.sampler_bo.va = &f.sampler_va;
+   f.dev.samplers.table.bo = &f.sampler_bo;
    f.cmd.vk.base.device = &f.dev.vk;
    list_inithead(&f.cmd.control_streams);
+   list_inithead(&f.cmd.uploader.main.bos);
+   f.cmd.uploader.main.map = f.upload_buf;
+   f.cmd.uploader.main.capacity = sizeof(f.upload_buf);
+   f.cmd.uploader.main.base = UINT64_C(0x30000000);
    hk_g17p_storage_cmd_init(&f.cmd.g17p_storage);
    f.cs.cmd = &f.cmd;
    f.cs.type = HK_CS_CDM;
@@ -342,17 +362,22 @@ test_streams(void)
       AGX_CHIP_G15S,
       AGX_CHIP_G16G,
       AGX_CHIP_G17P,
+      AGX_CHIP_G17S,
+      AGX_CHIP_G18G,
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+      const bool g18 = agx_chip_is_agx3d(chips[i]);
       /* One flush for both images, and the record before the batch stays. */
-      check_stream(chips[i], 0, false, false, "LwLLLLLLS");
+      check_stream(chips[i], 0, false, false, g18 ? "LSLLLLLLS" : "LwLLLLLLS");
       /* The second reset of an image waits for the first. */
-      check_stream(chips[i], 0, false, true, "LwLLLLLLSLLLS");
+      check_stream(chips[i], 0, false, true,
+                   g18 ? "LSLLLLLLSLLLS" : "LwLLLLLLSLLLS");
       check_stream(chips[i], HK_PERF_FULLCDMBARRIER, false, false,
-                   "LwLSLSLSLSLSLS");
+                   g18 ? "LSLSLSLSLSLSLS" : "LwLSLSLSLSLSLS");
       if (hk_va_tagged_caches(chips[i]))
-         check_stream(chips[i], 0, true, false, "LwLSLSLSLSLSLS");
+         check_stream(chips[i], 0, true, false,
+                      g18 ? "LSLSLSLSLSLSLS" : "LwLSLSLSLSLSLS");
    }
 }
 

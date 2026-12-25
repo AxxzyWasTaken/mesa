@@ -3638,3 +3638,8 @@ intrinsic("object_payload_exit_barrier_agx")
 system_value("line_stipple_buf_agx", 1, bit_sizes=[64])
 system_value("line_stipple_params_agx", 1, bit_sizes=[32])
 system_value("line_stipple_recip_agx", 1, bit_sizes=[32])
+
+# Address of the table that agx_nir_lower_discard_rects() reads: a vec4 of
+# 16-bit coordinates (x0, y0, x1, y1) for each discard rectangle, with x1 and
+# y1 outside of the rectangle.
+system_value("discard_rects_agx", 1, bit_sizes=[64])

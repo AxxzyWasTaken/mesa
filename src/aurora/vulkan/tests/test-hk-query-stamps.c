@@ -6089,6 +6089,195 @@ route_rand(uint32_t *state)
    return *state >> 8;
 }
 
+struct alias_wait_arg {
+   struct hk_device *dev;
+   struct hk_queue *queue;
+   struct hk_cmd_buffer *cmd;
+   int done;
+};
+
+static int
+alias_wait_thread(void *data)
+{
+   struct alias_wait_arg *a = data;
+   hk_host_qcopy_wait_conflicts(a->dev, a->queue, &a->cmd, 1, NULL, 0);
+   p_atomic_set(&a->done, 1);
+   return 0;
+}
+
+/* A submission that reads a timestamp alias waits for the host worker to copy
+ * it. Only genuine GPU stalls within HK_HOST_TS_ALIAS_WAIT_WINDOW jobs count
+ * towards HK_HOST_TS_ALIAS_MAX_WAITS on the producing queue, after which that
+ * queue stops leaving aliases to the worker. */
+static void
+check_host_ts_alias_waits(void)
+{
+   reset_mock_syncobj();
+   struct query_test_env env;
+   query_test_env_init(&env, AGX_CHIP_G17P);
+   env.dev.host_qcopy_enabled = true;
+   env.dev.ts_alias_pack_enabled = true;
+
+   struct hk_queue q1, q2;
+   init_worker_test_queue(&env, &q1, 1, 2, 4);
+   init_worker_test_queue(&env, &q2, 3, 4, 4);
+
+   alignas(8) uint64_t slots[2] = {0x1234, LIBAGX_QUERY_UNAVAILABLE};
+   alignas(8) uint64_t hold_slots[2] = {0x5678, LIBAGX_QUERY_UNAVAILABLE};
+   struct agx_bo pool_bo = {0};
+   p_atomic_set(&pool_bo.refcnt, 100);
+   const struct hk_host_ts_alias_op op = {
+      .src_bo = &pool_bo,
+      .src_map = slots,
+      .src_handle = 7,
+      .dst_bo = &pool_bo,
+      .dst_map = slots,
+      .dst_handle = 7,
+      .dst_offset_B = 8,
+   };
+   const struct hk_host_ts_alias_op hold_op = {
+      .src_bo = &pool_bo,
+      .src_map = hold_slots,
+      .src_handle = 9,
+      .dst_bo = &pool_bo,
+      .dst_map = hold_slots,
+      .dst_handle = 9,
+      .dst_offset_B = 8,
+   };
+
+   struct hk_cmd_buffer *cmd = alloc_test_cmdbuf(&env.dev);
+   struct hk_cs cs;
+   init_cdm_cs(&cs);
+   cs.cmd = cmd;
+   cs.sync.kind = HK_SYNC_COMPUTE;
+   cs.stats.cmds = 1;
+   cs.query_access = true;
+   list_addtail(&cs.node, &cmd->control_streams);
+
+   /* A job whose GPU point has already signalled does not count even if the
+    * host worker has not retired it yet and signalled_value is still stale.
+    * Hold the FIFO worker behind an unrelated pending job (point 20) while
+    * raising the mock syncobj to 5 so pool 7's job stays armed and unretired
+    * with signalled_value == 4 < 5 == done. */
+   slots[1] = LIBAGX_QUERY_UNAVAILABLE;
+   mock_syncobj_set_point(q1.drm.syncobj, 5);
+   assert(hk_host_qcopy_enqueue_ts_alias_direct(&env.dev, &q1, 20, 0, &hold_op,
+                                                1, 0, NULL) == VK_SUCCESS);
+   assert(hk_host_qcopy_enqueue_ts_alias_direct(&env.dev, &q1, 5, 0, &op, 1, 0,
+                                                NULL) == VK_SUCCESS);
+   util_dynarray_clear(&cs.query_access_ranges);
+   hk_cs_note_query_range(&cs, 7, 0, 16);
+   uint64_t waits_before = p_atomic_read(&q1.host_qcopy.stats_conflict_waits);
+   struct alias_wait_arg done_arg = {
+      .dev = &env.dev,
+      .queue = &q1,
+      .cmd = cmd,
+   };
+   thrd_t thr;
+   assert(thrd_create(&thr, alias_wait_thread, &done_arg) == thrd_success);
+   while (p_atomic_read(&q1.host_qcopy.stats_conflict_waits) == waits_before)
+      thrd_yield();
+   assert(!p_atomic_read(&done_arg.done));
+   assert(p_atomic_read(&q1.drm.signalled_value) >= 5);
+   assert(p_atomic_read(&q1.host_qcopy.ts_alias_waits) == 0);
+   mock_syncobj_set_point(q1.drm.syncobj, 20);
+   thrd_join(thr, NULL);
+   hk_host_qcopy_worker_wait_idle(&env.dev, &q1);
+   assert(slots[1] == slots[0]);
+   assert(p_atomic_read(&q1.host_qcopy.ts_alias_waits) == 0);
+
+   /* An isolated stall followed by more than HK_HOST_TS_ALIAS_WAIT_WINDOW
+    * worker jobs resets the count instead of accumulating forever. */
+   slots[1] = LIBAGX_QUERY_UNAVAILABLE;
+   assert(hk_host_qcopy_enqueue_ts_alias_direct(&env.dev, &q1, 21, 0, &op, 1, 0,
+                                                NULL) == VK_SUCCESS);
+   struct alias_wait_arg first_arg = {
+      .dev = &env.dev,
+      .queue = &q1,
+      .cmd = cmd,
+   };
+   assert(thrd_create(&thr, alias_wait_thread, &first_arg) == thrd_success);
+   while (p_atomic_read(&q1.host_qcopy.ts_alias_waits) == 0)
+      thrd_yield();
+   assert(!p_atomic_read(&first_arg.done));
+   mock_syncobj_set_point(q1.drm.syncobj, 21);
+   thrd_join(thr, NULL);
+   hk_host_qcopy_worker_wait_idle(&env.dev, &q1);
+   assert(slots[1] == slots[0]);
+   assert(p_atomic_read(&q1.host_qcopy.ts_alias_waits) == 1);
+
+   q1.host_qcopy.next_point += HK_HOST_TS_ALIAS_WAIT_WINDOW + 1;
+   q1.host_qcopy.completed_point = q1.host_qcopy.next_point;
+
+   /* Genuine GPU stalls within the window count on the producing queue (q1),
+    * whether q1 or another queue (q2) is waiting. */
+   for (unsigned i = 0; i < HK_HOST_TS_ALIAS_MAX_WAITS; ++i) {
+      const uint64_t point = 25 + i;
+      struct hk_queue *waiter = (i & 1) ? &q2 : &q1;
+      const uint32_t expected_before = (i == 0) ? 1 : i;
+      slots[1] = LIBAGX_QUERY_UNAVAILABLE;
+      assert(hk_host_qcopy_enqueue_ts_alias_direct(&env.dev, &q1, point, 0, &op,
+                                                   1, 0, NULL) == VK_SUCCESS);
+
+      /* Another pool's queries: no wait. */
+      util_dynarray_clear(&cs.query_access_ranges);
+      hk_cs_note_query_range(&cs, 8, 0, 16);
+      hk_host_qcopy_wait_conflicts(&env.dev, waiter, &cmd, 1, NULL, 0);
+      assert(p_atomic_read(&q1.host_qcopy.inflight) == 1);
+      assert(p_atomic_read(&q1.host_qcopy.ts_alias_waits) == expected_before);
+
+      util_dynarray_clear(&cs.query_access_ranges);
+      hk_cs_note_query_range(&cs, 7, 0, 16);
+      waits_before = p_atomic_read(&waiter->host_qcopy.stats_conflict_waits);
+      struct alias_wait_arg arg = {
+         .dev = &env.dev,
+         .queue = waiter,
+         .cmd = cmd,
+      };
+      assert(thrd_create(&thr, alias_wait_thread, &arg) == thrd_success);
+      while (p_atomic_read(&waiter->host_qcopy.stats_conflict_waits) ==
+             waits_before)
+         thrd_yield();
+      assert(!p_atomic_read(&arg.done));
+      mock_syncobj_set_point(q1.drm.syncobj, point);
+      thrd_join(thr, NULL);
+      hk_host_qcopy_worker_wait_idle(&env.dev, &q1);
+      assert(slots[1] == slots[0]);
+      assert(p_atomic_read(&q1.host_qcopy.ts_alias_waits) == i + 1);
+      assert(p_atomic_read(&q2.host_qcopy.ts_alias_waits) == 0);
+
+      /* The alias is there now: no wait. */
+      hk_host_qcopy_wait_conflicts(&env.dev, waiter, &cmd, 1, NULL, 0);
+      assert(p_atomic_read(&q1.host_qcopy.ts_alias_waits) == i + 1);
+      assert(p_atomic_read(&q2.host_qcopy.ts_alias_waits) == 0);
+   }
+
+   util_dynarray_fini(&cs.query_access_ranges);
+   hk_host_qcopy_worker_finish(&env.dev, &q2);
+   hk_host_qcopy_worker_finish(&env.dev, &q1);
+   free(cmd);
+   query_test_env_fini(&env);
+
+   /* The worker only loses the aliases that it would have copied. */
+   for (unsigned waits = HK_HOST_TS_ALIAS_MAX_WAITS - 1;
+        waits <= HK_HOST_TS_ALIAS_MAX_WAITS; ++waits) {
+      for (unsigned copied = 0; copied < 2; ++copied) {
+         const bool host = waits < HK_HOST_TS_ALIAS_MAX_WAITS;
+         struct route_env *renv = route_env_create();
+         renv->queue.host_qcopy.ts_alias_waits = waits;
+         route_render(renv, 0, 3);
+         if (copied)
+            route_copy(renv, 0, 3, ROUTE_COPY_VKD3D);
+
+         assert(route_submit(renv, NULL, true) == (!copied && !host));
+         assert(renv->mat_mask[0] == (!copied && !host));
+         assert(route_host_ops(renv) == (!copied && host ? 2 : 0));
+         assert(renv->copy_count == (copied ? 2 : 0));
+         route_env_destroy(renv);
+      }
+   }
+}
+
 /* Random submissions, run command by command as routed: the kernel publishes
  * the end timestamp of each stream, commands added for the aliases store them
  * right after it, copies run the shader's code, and the host worker comes last.
@@ -6816,6 +7005,7 @@ main(int argc, char **argv)
    check_host_qcopy_robust_index_unshatter();
    check_host_ts_alias_and_hazards();
    check_ts_alias_copy_route();
+   check_host_ts_alias_waits();
    check_ts_alias_routes_random();
    /* Verify 2-way gpu_access_hint deduplicates across >64 distinct entries
     * and remains sound across prune/reuse without growing unboundedly. */
@@ -6890,6 +7080,171 @@ main(int argc, char **argv)
       assert(!hk_query_stamps_host_reset_conflict(&hdev, &r_pruned, 1, NULL));
 
       hk_query_stamps_finish(&hdev);
+   }
+
+   /* Multi-usage host_qcopy eligibility, 64B line conflicts, same-submit BDA
+    * barriers, and pre-registration untracked transfer checks. */
+   {
+      struct hk_device_memory mem = {0};
+      struct hk_buffer buf = {
+         .vk = {
+            .usage = VK_BUFFER_USAGE_2_TRANSFER_DST_BIT |
+                     VK_BUFFER_USAGE_2_TRANSFER_SRC_BIT |
+                     VK_BUFFER_USAGE_2_STORAGE_BUFFER_BIT |
+                     VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT,
+            .create_flags = 0,
+         },
+         .storage_backing_handle = 1,
+         .va_bind_tracked = true,
+         .qcopy_dst_mem = &mem,
+      };
+      assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      assert(!hk_buffer_qcopy_dst_mem_is_safe(&buf));
+
+      buf.vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      buf.vk.create_flags = VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      buf.vk.create_flags = 0;
+
+      buf.va_bind_tracked = false;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      buf.va_bind_tracked = true;
+
+      buf.vk.usage |= VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      buf.vk.usage &= ~VK_BUFFER_USAGE_2_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT;
+      assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+
+      mem.has_image_binding = true;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      mem.has_image_binding = false;
+      mem.has_sparse_qcopy_alias = true;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      mem.has_sparse_qcopy_alias = false;
+      mem.has_qcopy_disallowed_usage = true;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      mem.has_qcopy_disallowed_usage = false;
+      mem.qcopy_gpu_conflict_demoted = true;
+      assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+      mem.qcopy_gpu_conflict_demoted = false;
+      assert(hk_buffer_qcopy_dst_mem_is_eligible(&buf));
+
+      struct hk_device udev = {0};
+      udev.dev.chip = AGX_CHIP_G17P;
+      udev.host_qcopy_enabled = true;
+
+      struct hk_host_qcopy_op multi_op = {
+         .pool_handle = 11,
+         .pool_offset = 0,
+         .pool_stride = 8,
+         .first_query = 0,
+         .query_count = 1,
+         .dst_va = 0x90000,
+         .dst_size = 8,
+         .dst_mem = &mem,
+         .dst_bind_gen = 2,
+         .dst_multi_usage = true,
+      };
+
+      /* 64B cache-line conflict for multi-usage slabs (same line conflicts;
+       * next 64B line does not). */
+      struct hk_cmd_buffer *cb_qc = alloc_test_cmdbuf(&udev);
+      cb_qc->qcopy_record_gen = 2;
+      struct hk_cs qc_cs;
+      init_host_qcopy_test_cs(&qc_cs, cb_qc, &multi_op, 7, false);
+      qc_cs.qcopy_mem_barrier_gen = 1;
+      qc_cs.qcopy_exec_barrier_gen = 1;
+
+      struct hk_cmd_buffer *cb_next = alloc_test_cmdbuf(&udev);
+      cb_next->qcopy_record_gen = 2;
+      struct hk_cs next_cs;
+      init_cdm_cs(&next_cs);
+      next_cs.cmd = cb_next;
+      next_cs.sync.kind = HK_SYNC_XFER;
+      next_cs.stats.cmds = 1;
+      list_addtail(&next_cs.node, &cb_next->control_streams);
+
+      bool mask[4];
+      uint8_t fb[4];
+      unsigned ops_out = 0;
+      struct hk_cmd_buffer *pair[] = {cb_qc, cb_next};
+
+      hk_cs_note_qcopy_dst_write(&next_cs, 0x90010, 8);
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+      assert(fb[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      assert(hk_host_qcopy_ops_conflict_mask(&multi_op, 1, 7, 7, &cb_next, 1,
+                                             NULL, 0) ==
+             HK_HOST_QCOPY_CONFLICT_WAW_DST_RANGE);
+
+      util_dynarray_clear(&next_cs.qcopy_dst_writes);
+      hk_cs_note_qcopy_dst_write(&next_cs, 0x90040, 8);
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 1);
+      assert(mask[0] && ops_out == 1);
+      assert(hk_host_qcopy_ops_conflict_mask(&multi_op, 1, 7, 7, &cb_next, 1,
+                                             NULL, 0) == 0);
+      util_dynarray_fini(&next_cs.qcopy_dst_writes);
+
+      /* Pre-registration untracked host transfer blocks only CBs recorded
+       * before dst_bind_gen. */
+      cb_next->qcopy_had_untracked_host_xfer = true;
+      cb_next->qcopy_record_gen = 2;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 1);
+      cb_next->qcopy_record_gen = 1;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+      assert(fb[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      assert(hk_host_qcopy_ops_conflict_mask(&multi_op, 1, 7, 7, &cb_next, 1,
+                                             NULL, 0) ==
+             HK_HOST_QCOPY_CONFLICT_WAW_DST_UNTRACKED);
+      cb_next->qcopy_had_untracked_host_xfer = false;
+      cb_next->qcopy_record_gen = 2;
+
+      /* Same-submit BDA barrier + shader checks. */
+      next_cs.sync.kind = HK_SYNC_COMPUTE;
+      next_cs.stats.calls = 1;
+      next_cs.uses_bda = true;
+      next_cs.bda_mem_barrier_gen = 1;
+      /* BDA not queried yet -> no BDA hazard. */
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 1);
+      /* BDA queried + cross-CB mem barrier before next_cs -> blocked! */
+      mem.qcopy_bda_queried = true;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+      assert(fb[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      /* No mem barrier before next_cs (bda_mem_barrier_gen == 0 and no
+       * barrier in cb_qc after qc_cs) -> still allowed! */
+      next_cs.bda_mem_barrier_gen = 0;
+      cb_qc->qcopy_xfer_mem_barrier_gen = 1;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 1);
+      /* Barrier at end of cb_qc after qc_cs -> blocked! */
+      cb_qc->qcopy_xfer_mem_barrier_gen = 2;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+      assert(fb[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      /* Execution-only barrier + writes_bda -> blocked! */
+      cb_qc->qcopy_xfer_mem_barrier_gen = 1;
+      next_cs.uses_bda = false;
+      next_cs.writes_bda = true;
+      next_cs.bda_exec_barrier_gen = 1;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+      assert(fb[0] == HK_HOST_QCOPY_FB_SAME_WAW);
+      /* Demoted mem is rejected immediately at selection time. */
+      next_cs.writes_bda = false;
+      next_cs.bda_exec_barrier_gen = 0;
+      mem.qcopy_gpu_conflict_demoted = true;
+      assert(hk_host_qcopy_select_streams_ex(pair, 2, 7, mask, fb, 2,
+                                             &ops_out) == 0);
+
+      util_dynarray_fini(&qc_cs.host_qcopies);
+      free(cb_qc);
+      free(cb_next);
    }
 
    puts("hk_query_stamps: ok");

@@ -68,7 +68,7 @@ div_rn(nir_builder *b, nir_def *a, nir_def *d)
 static bool
 wants_exact_fp32(const nir_shader *s)
 {
-   return s->info.internal;
+   return s->info.internal && !s->info.app_math_agx;
 }
 
 static bool
