@@ -42,11 +42,12 @@ class HoistLoads : public testing::Test {
 };
 
 static agx_index
-load(agx_builder *b, agx_index off, bool coherent)
+load(agx_builder *b, agx_index off, bool coherent, bool can_reorder = false)
 {
    agx_index v = agx_temp(b->shader, AGX_SIZE_32);
-   agx_device_load_to(b, v, agx_uniform(0, AGX_SIZE_64), off, AGX_FORMAT_I32, 1,
-                      0, coherent);
+   agx_instr *I = agx_device_load_to(b, v, agx_uniform(0, AGX_SIZE_64), off,
+                                     AGX_FORMAT_I32, 1, 0, coherent);
+   I->memory_can_reorder = can_reorder;
    return v;
 }
 
@@ -58,13 +59,13 @@ TEST_F(HoistLoads, AboveAluAndThreadgroupBarrier)
          agx_index off = agx_mov_imm(b, AGX_SIZE_32, 4);
          agx_index y = agx_fadd(b, x, x);
          agx_threadgroup_barrier(b);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_unit_test(b, v);
          agx_unit_test(b, y);
       },
       {
          agx_index off = agx_mov_imm(b, AGX_SIZE_32, 4);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
          agx_index y = agx_fadd(b, x, x);
          agx_threadgroup_barrier(b);
@@ -82,14 +83,14 @@ TEST_F(HoistLoads, HoistsPureAddrProducerChain)
          agx_index y = agx_fadd(b, x, x);
          agx_threadgroup_barrier(b);
          agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_unit_test(b, v);
          agx_unit_test(b, y);
       },
       {
          agx_index base = agx_mov_imm(b, AGX_SIZE_32, 0x100);
          agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
          agx_index y = agx_fadd(b, x, x);
          agx_threadgroup_barrier(b);
@@ -221,30 +222,39 @@ TEST_F(HoistLoads, CoherentLoadStays)
    });
 }
 
-TEST_F(HoistLoads, ComputeSyncCrossesThreadgroupBarrierStopsAtMemoryBarrier)
+TEST_F(HoistLoads, ReadOnlyLoadCrossesThreadgroupBarrierStopsAtMemoryBarrier)
 {
-   /* In compute shaders, threadgroup_barrier synchronizes threadgroup/shared
-    * execution only (not global device memory), so an independent non-coherent
-    * device_load may hoist across it. A preceding memory_barrier orders global
-    * memory and must stop the load from crossing past the memory boundary.
-    */
+   /* Nothing writes this memory, so the rendezvous does not order the load. */
    CASE(
       {
          agx_index base = agx_mov_imm(b, AGX_SIZE_32, 0x100);
          agx_memory_barrier(b);
          agx_threadgroup_barrier(b);
          agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_unit_test(b, v);
       },
       {
          agx_index base = agx_mov_imm(b, AGX_SIZE_32, 0x100);
          agx_memory_barrier(b);
          agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_threadgroup_barrier(b);
          agx_unit_test(b, v);
       });
+}
+
+TEST_F(HoistLoads, WritableLoadStaysBehindThreadgroupBarrier)
+{
+   /* Another invocation may store this memory before it arrives at the
+    * threadgroup_barrier, so the load must not be issued before it. */
+   NEGCASE({
+      agx_index off = agx_mov_imm(b, AGX_SIZE_32, 4);
+      agx_memory_barrier(b);
+      agx_threadgroup_barrier(b);
+      agx_index v = load(b, off, false);
+      agx_unit_test(b, v);
+   });
 }
 
 /* M5 vertex and fragment programs run the hoist with an AGX3 key. */

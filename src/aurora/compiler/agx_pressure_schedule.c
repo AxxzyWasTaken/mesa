@@ -7992,16 +7992,17 @@ static bool
 hoist_can_cross(const agx_instr *P, const agx_instr *instr, bool agx3,
                 bool keep_other_base_order)
 {
-   /* Non-coherent device_loads may cross threadgroup_barrier without checking
-    * P->memory_can_reorder (unlike agx_insert_waits): any NIR barrier with
-    * global/device memory scope emits a preceding AGX_OPCODE_MEMORY_BARRIER
-    * (AGX3 emits scoped_barrier_agx3 instead), which has a non-NONE schedule
-    * class and stops hoisting there. A bare threadgroup_barrier orders only
-    * workgroup execution and local memory. */
+   /* A barrier with global memory modes becomes memory_barrier followed by
+    * threadgroup_barrier. The memory_barrier alone cannot order a load after
+    * it: until the rendezvous, other invocations may not have stored yet. So
+    * only a load of memory that nothing writes may cross threadgroup_barrier,
+    * as in agx_insert_waits. */
    if (P->op == AGX_OPCODE_THREADGROUP_BARRIER)
       return instr->op != AGX_OPCODE_TEXTURE_SAMPLE &&
              instr->op != AGX_OPCODE_TEXTURE_LOAD &&
-             instr->op != AGX_OPCODE_IMAGE_LOAD;
+             instr->op != AGX_OPCODE_IMAGE_LOAD &&
+             (instr->op != AGX_OPCODE_DEVICE_LOAD ||
+              instr->memory_can_reorder);
    if (P->op == AGX_OPCODE_LOCAL_LOAD || P->op == AGX_OPCODE_LOCAL_STORE)
       return true;
 
