@@ -3506,7 +3506,8 @@ gen1_scs_single_exit_reuse_and_vis_confirm(void)
                         nir_imm_int(&b, 255), nir_imm_vec3(&b, 0, 0, -1),
                         nir_imm_float(&b, 0), nir_imm_vec3(&b, 0, 0, 1),
                         nir_imm_float(&b, 100));
-      nir_push_loop(&b);
+      nir_loop *cloop = nir_push_loop(&b);
+      nir_loop_add_continue_construct(cloop);
       nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
       nir_def *p1 = NULL;
       nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, lane, 1), 0));
@@ -3522,7 +3523,7 @@ gen1_scs_single_exit_reuse_and_vis_confirm(void)
       nir_push_if(&b, nir_ine_imm(&b, nir_iand(&b, p1, p2), 0));
       nir_rq_confirm_intersection(&b, rq);
       nir_pop_if(&b, NULL);
-      nir_pop_loop(&b, NULL);
+      nir_pop_loop(&b, cloop);
 
       nir_def *htype = nir_rq_load(&b, 1, 32, rq,
          .ray_query_value = nir_ray_query_value_intersection_type,
