@@ -23,6 +23,28 @@
 
 static bool coord_is_checked(nir_tex_instr *tex, unsigned comp);
 
+static bool
+is_nan_sanitizer_alu(const nir_alu_instr *alu)
+{
+   if (alu->op != nir_op_bcsel)
+      return false;
+   nir_def *cond = alu->src[0].src.ssa;
+   if (nir_def_instr(cond)->type != nir_instr_type_alu)
+      return false;
+   const nir_alu_instr *cmp = nir_instr_as_alu(nir_def_instr(cond));
+   if (cmp->op != nir_op_fneu)
+      return false;
+   if (cmp->src[0].src.ssa != cmp->src[1].src.ssa)
+      return false;
+   if (!nir_src_is_const(alu->src[1].src))
+      return false;
+   if (nir_src_as_float(alu->src[1].src) != 0.0)
+      return false;
+   if (alu->src[2].src.ssa != cmp->src[0].src.ssa)
+      return false;
+   return true;
+}
+
 static unsigned
 count_nan_sanitizers(nir_shader *nir)
 {
@@ -32,24 +54,8 @@ count_nan_sanitizers(nir_shader *nir)
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_alu)
                continue;
-            nir_alu_instr *alu = nir_instr_as_alu(instr);
-            if (alu->op != nir_op_bcsel)
-               continue;
-            nir_def *cond = alu->src[0].src.ssa;
-            if (nir_def_instr(cond)->type != nir_instr_type_alu)
-               continue;
-            nir_alu_instr *cmp = nir_instr_as_alu(nir_def_instr(cond));
-            if (cmp->op != nir_op_fneu)
-               continue;
-            if (cmp->src[0].src.ssa != cmp->src[1].src.ssa)
-               continue;
-            if (!nir_src_is_const(alu->src[1].src))
-               continue;
-            if (nir_src_as_float(alu->src[1].src) != 0.0)
-               continue;
-            if (alu->src[2].src.ssa != cmp->src[0].src.ssa)
-               continue;
-            count++;
+            if (is_nan_sanitizer_alu(nir_instr_as_alu(instr)))
+               count++;
          }
       }
    }
@@ -373,7 +379,7 @@ coord_is_checked(nir_tex_instr *tex, unsigned comp)
 {
    const int idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    nir_scalar s = nir_scalar_resolved(tex->src[idx].src.ssa, comp);
-   return nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_bcsel;
+   return nir_scalar_is_alu(s) && is_nan_sanitizer_alu(nir_scalar_as_alu(s));
 }
 
 static unsigned
