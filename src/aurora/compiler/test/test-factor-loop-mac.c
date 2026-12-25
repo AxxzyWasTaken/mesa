@@ -1679,6 +1679,160 @@ test_fp_loop_mac_negatives(unsigned mode)
    ralloc_free(b.shader);
 }
 
+/* 24. Positive test for hoist_loop_invariant_affine_scale():
+ *     Nested 2-level loop computing weighted L2 distance over a vec4 query `q`
+ *     and vec4 weights `w` loaded before the outer loop:
+ *       scaled[c] = (q[c] - cand[c]) * w[c]   (c = 0..2)
+ *       scaled[3] = (cand[3] - q[3]) * w[3]   (reversed subtraction form)
+ *     All 4 products `q[c] * w[c]` must hoist out of BOTH loops into the outer
+ *     preheader, leaving zero fadd and zero fmul in the inner loop body. */
+static void
+test_hoist_affine_scale_nested(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "hoist_affine_scale_nested");
+
+   nir_def *q_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *w_ptr = nir_load_preamble(&b, 1, 64, .base = 2);
+   nir_def *c_ptr = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *n_outer = nir_load_preamble(&b, 1, 32, .base = 6);
+   nir_def *n_inner = nir_load_preamble(&b, 1, 32, .base = 7);
+   nir_def *zero_i = nir_imm_int(&b, 0);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+
+   nir_def *q = nir_load_global(&b, 4, 32, q_ptr, .align_mul = 16);
+   nir_def *w = nir_load_global(&b, 4, 32, w_ptr, .align_mul = 16);
+
+   nir_block *outer_pre = nir_cursor_current_block(b.cursor);
+   nir_loop *outer_loop = nir_push_loop(&b);
+   nir_phi_instr *oi = make_phi(&b, outer_pre, zero_i, 32);
+   nir_phi_instr *oacc = make_phi(&b, outer_pre, zero_f, 32);
+
+   nir_push_if(&b, nir_ige(&b, &oi->def, n_outer));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_loop *inner_loop = nir_push_loop(&b);
+   nir_block *inner_pre = nir_loop_predecessor_block(inner_loop);
+   nir_phi_instr *ii = make_phi(&b, inner_pre, zero_i, 32);
+   nir_phi_instr *iacc = make_phi(&b, inner_pre, &oacc->def, 32);
+
+   nir_push_if(&b, nir_ige(&b, &ii->def, n_inner));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, nir_iadd(&b, &oi->def, &ii->def), 4));
+   nir_block *inner_body = nir_cursor_current_block(b.cursor);
+   nir_def *cand = nir_load_global(&b, 4, 32, nir_iadd(&b, c_ptr, off),
+                                   .align_mul = 16);
+   nir_def *sum = &iacc->def;
+   for (unsigned c = 0; c < 4; ++c) {
+      nir_def *qc = nir_channel(&b, q, c);
+      nir_def *wc = nir_channel(&b, w, c);
+      nir_def *cc = nir_channel(&b, cand, c);
+      nir_def *diff = (c < 3) ? nir_fadd(&b, qc, nir_fneg(&b, cc))
+                              : nir_fadd(&b, cc, nir_fneg(&b, qc));
+      nir_def *scaled = nir_fmul(&b, diff, wc);
+      sum = nir_ffma(&b, scaled, scaled, sum);
+   }
+   nir_def *ii_next = nir_iadd_imm(&b, &ii->def, 1);
+   finish_phi(ii, inner_body, ii_next);
+   finish_phi(iacc, inner_body, sum);
+   nir_pop_loop(&b, inner_loop);
+
+   nir_def *oi_next = nir_iadd_imm(&b, &oi->def, 1);
+   nir_block *outer_latch = nir_cursor_current_block(b.cursor);
+   finish_phi(oi, outer_latch, oi_next);
+   finish_phi(oacc, outer_latch, &iacc->def);
+   nir_pop_loop(&b, outer_loop);
+
+   nir_store_global(&b, &oacc->def, q_ptr, .write_mask = 1, .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before hoist_affine_scale");
+   CHECK(agx_nir_opt_hoist_loop_affine_scale(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after hoist_affine_scale");
+
+   /* All 4 fadd+fmul pairs folded into ffma in inner_body, with 4 fmul hoisted
+    * all the way to outer_pre (and 0 in inner_pre). */
+   CHECK(count_alu_op_in_block(inner_body, nir_op_fadd) == 0);
+   CHECK(count_alu_op_in_block(inner_body, nir_op_fmul) == 0);
+   CHECK(count_alu_op_in_block(inner_body, nir_op_ffma) == 8);
+   CHECK(count_alu_op_in_block(outer_pre, nir_op_fmul) == 4);
+   CHECK(count_alu_op_in_block(inner_pre, nir_op_fmul) == 0);
+   ralloc_free(b.shader);
+}
+
+/* 25. Negative controls for hoist_loop_invariant_affine_scale():
+ *     - mode 0: nir_fp_exact on fmul must not hoist.
+ *     - mode 1: nir_fp_preserve_signed_zero on fadd must not hoist.
+ *     - mode 2: FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32 must not hoist.
+ *     - mode 3: inv_a reused elsewhere in loop must not hoist (avoid +1 GPR).
+ *     - mode 4: inv_a is load_preamble (uniform reg) must not hoist to GPR.
+ *     - mode 5: fadd has >1 use inside loop must not hoist.
+ *     - mode 6: constant inv_a (even with constant inv_w) must not hoist. */
+static void
+test_hoist_affine_scale_negatives(unsigned mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "hoist_affine_scale_neg");
+   if (mode == 2)
+      b.shader->info.float_controls_execution_mode |=
+         FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32;
+
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *n = nir_load_preamble(&b, 1, 32, .base = 2);
+   nir_def *q = (mode == 4)
+                   ? nir_load_preamble(&b, 1, 32, .base = 4)
+                   : (mode == 6)
+                        ? nir_imm_float(&b, 0.5f)
+                        : nir_load_global(&b, 1, 32, ptr, .align_mul = 4);
+   nir_def *w = (mode == 6)
+                   ? nir_imm_float(&b, 0.5f)
+                   : nir_load_global(&b, 1, 32, nir_iadd_imm(&b, ptr, 4),
+                                     .align_mul = 4);
+   nir_def *zero_i = nir_imm_int(&b, 0);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *iv = make_phi(&b, pre, zero_i, 32);
+   nir_phi_instr *acc = make_phi(&b, pre, zero_f, 32);
+
+   nir_push_if(&b, nir_ige(&b, &iv->def, n));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *val = nir_load_global(&b, 1, 32,
+                                  nir_iadd(&b, ptr,
+                                           nir_u2u64(&b, nir_ishl_imm(&b, &iv->def, 2))),
+                                  .align_mul = 4);
+   nir_block *body = nir_cursor_current_block(b.cursor);
+   nir_def *diff = nir_fadd(&b, q, nir_fneg(&b, val));
+   if (mode == 1)
+      nir_def_as_alu(diff)->fp_math_ctrl = nir_fp_preserve_signed_zero;
+   nir_def *scaled = nir_fmul(&b, diff, w);
+   if (mode == 0)
+      nir_def_as_alu(scaled)->fp_math_ctrl = nir_fp_exact;
+   nir_def *acc_next = nir_fadd(&b, &acc->def, scaled);
+   if (mode == 3)
+      acc_next = nir_fadd(&b, acc_next, q);
+   else if (mode == 5)
+      acc_next = nir_fadd(&b, acc_next, diff);
+
+   nir_def *iv_next = nir_iadd_imm(&b, &iv->def, 1);
+   finish_phi(iv, body, iv_next);
+   finish_phi(acc, body, acc_next);
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, &acc->def, ptr, .write_mask = 1, .align_mul = 4);
+
+   nir_validate_shader(b.shader, "before hoist_affine_scale_neg");
+   CHECK(!agx_nir_opt_hoist_loop_affine_scale(b.shader));
+   nir_validate_shader(b.shader, "after hoist_affine_scale_neg");
+   ralloc_free(b.shader);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1732,6 +1886,12 @@ main(int argc, char **argv)
       test_fp_loop_mac_negatives(1);
       test_fp_loop_mac_negatives(2);
       test_fp_loop_mac_negatives(3);
+   }
+   if (!only || strcmp(only, "affine_scale") == 0)
+      test_hoist_affine_scale_nested();
+   if (!only || strcmp(only, "affine_scale_neg") == 0) {
+      for (unsigned m = 0; m < 7; ++m)
+         test_hoist_affine_scale_negatives(m);
    }
 
    if (failures) {
