@@ -794,6 +794,8 @@ struct hk_sync_vdm_att {
    uint64_t read_img_bloom;
    /* The render's written_atts are complete (atts_exact, no memory writes). */
    bool atts_exact;
+   /* The render was of kind HK_SYNC_GFX_MEM when it was submitted. */
+   bool writes_memory;
    struct hk_sync_att_list written_atts;
 };
 
