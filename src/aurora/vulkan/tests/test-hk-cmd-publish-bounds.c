@@ -829,11 +829,25 @@ test_g18g_cached_cmd_memory_and_uploaders(void)
 
    assert(hk_g17p_cached_cmd_memory(&f.dev.dev));
 
-   /* Control-stream roots allocate from uploader.streams (stream_only BO). */
-   struct agx_ptr s_ptr = hk_pool_cs_alloc(&f.cmd, 4096, 1024);
+   /* G18G VDM roots match M5 (32 KiB) and G18G CDM roots shrink from 64 KiB
+    * to 32 KiB (HK_G18_CDM_ROOT_SIZE) while fitting a full 256-launch batch
+    * plus the final 0x2000 reservation without overflowing into a CDM link. */
+   const uint32_t vdm_root_sz = hk_cs_root_size(AGX_CHIP_G18G, false);
+   const uint32_t cdm_root_sz = hk_cs_root_size(AGX_CHIP_G18G, true);
+   assert(vdm_root_sz == HK_G17P_VDM_ROOT_SIZE);
+   assert(cdm_root_sz == HK_G18_CDM_ROOT_SIZE);
+   assert(hk_cs_space_fits(cdm_root_sz - HK_HOST_WRITE_FLUSH_SIZE -
+                              (HK_G18_BATCH_LAUNCHES - 1u) * 48u,
+                           0x2000u, AGX_CDM_STREAM_LINK_LENGTH));
+
+   /* Two 32 KiB G18G roots share one 64 KiB stream_only BO. */
+   struct agx_ptr s_ptr = hk_pool_cs_alloc(&f.cmd, cdm_root_sz, 1024);
    assert(s_ptr.cpu != NULL && s_ptr.gpu != 0);
    struct hk_cmd_bo *s_bo = f.cmd.uploader.streams.current_bo;
    assert(s_bo && s_bo->stream_only && !s_bo->stream_linked);
+   struct agx_ptr s_ptr2 = hk_pool_cs_alloc(&f.cmd, vdm_root_sz, 1024);
+   assert(s_ptr2.cpu != NULL && s_ptr2.gpu != 0);
+   assert(f.cmd.uploader.streams.current_bo == s_bo);
    assert(f.cmd.uploader.main.current_bo == NULL);
 
    /* Root descriptor tables allocate from CPU-cached uploader.root and reuse

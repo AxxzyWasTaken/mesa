@@ -6435,7 +6435,8 @@ stamp_carrier_launch_cs(struct hk_cmd_buffer *cmd, struct hk_cs **slot)
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    if (!agx_chip_uses_indexed_sampler_path(dev->dev.chip) || !cs ||
        (!cs->timestamp.start.handle && !cs->timestamp.end.handle) ||
-       cs->stats.cmds || cs->stats.flushes || cs->imm_writes.size)
+       cs->stats.cmds || cs->stats.flushes || cs->imm_writes.size ||
+       cs->current != cs->start)
       return;
 
    /* Where the chip completes a compute command that holds nothing but a
@@ -8725,16 +8726,6 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
             carrier = cmd->current_cs.post_gfx;
             marker_cs = st->in_pass_marker_cs;
          }
-         if (carrier && !carrier->stats.cmds && !carrier->stats.flushes &&
-             !carrier->imm_writes.size &&
-             agx_chip_uses_indexed_sampler_path(hk_cmd_buffer_device(cmd)->dev.chip)) {
-            struct agx_ptr scratch = hk_pool_alloc(cmd, 16, 16);
-            if (scratch.gpu) {
-               hk_g17p_meta_fill_addr(cmd, &cmd->current_cs.post_gfx,
-                                      scratch.gpu, 4, 0);
-               carrier = cmd->current_cs.post_gfx;
-            }
-         }
          if (!carrier || vk_command_buffer_has_error(&cmd->vk))
             return;
          if (carrier != marker_cs && marker_cs) {
@@ -8747,6 +8738,10 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
                          carrier, dep);
          stamp_wait(cmd, carrier, dep);
          if (carrier->timestamp.end.handle) {
+            stamp_carrier_launch_cs(cmd, &cmd->current_cs.post_gfx);
+            carrier = cmd->current_cs.post_gfx;
+            if (!carrier || vk_command_buffer_has_error(&cmd->vk))
+               return;
             if (!carrier->timestamp.end.event &&
                 stamps_host_alias_enabled(hk_cmd_buffer_device(cmd)) &&
                 hk_timestamp_req_host_aliasable(&carrier->timestamp.end) &&
@@ -8770,6 +8765,7 @@ hk_sync_write_timestamp(struct hk_cmd_buffer *cmd, VkPipelineStageFlags2 stage,
             carrier->timestamp.end = req;
             if (st->stamp_copy_count)
                st->stamp_copy_must_copy = true;
+            stamp_carrier_launch_cs(cmd, &cmd->current_cs.post_gfx);
          }
          return;
       }

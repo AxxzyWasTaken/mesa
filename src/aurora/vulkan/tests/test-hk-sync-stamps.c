@@ -4696,6 +4696,91 @@ test_fold_random_submissions(void)
    T("random submissions fold and redirect", folded > 1000 && redirected > 100);
 }
 
+/* An empty in-pass post_gfx timestamp carrier (after an in-pass buffer marker)
+ * must route through stamp_carrier_launch_cs() so indexed-sampler chips with
+ * AGX_RECORD_CDM_BARRIER_ONLY_COMMAND + hk_queue_ts_carrier_allowed() (G17P
+ * and G18G on aurora_v2) emit the 4-byte strong CDM barrier alone instead of a
+ * 64-thread meta-fill scratch compute launch, while G16G and legacy G18G
+ * (!aurora_v2 with G18_COMPUTE_RESOURCES) retain the launch-backed carrier and
+ * M5 (G17C, !agx_chip_uses_indexed_sampler_path) stays an untouched empty
+ * stream. A second in-pass HK_SYNC_XFER timestamp on the same open post_gfx
+ * must not emit a duplicate barrier or launch. */
+static void
+test_in_pass_marker_post_gfx_ts_carrier(void)
+{
+   enum expected_carrier {
+      CARRIER_BARRIER_ONLY,
+      CARRIER_LAUNCH,
+      CARRIER_EMPTY,
+   };
+   struct {
+      const char *name;
+      enum agx_chip chip;
+      bool g18_res;
+      bool aurora_v2;
+      enum expected_carrier expect;
+   } cases[] = {
+      {"G18G aurora_v2", AGX_CHIP_G18G, true, true, CARRIER_BARRIER_ONLY},
+      {"G18G legacy !aurora_v2", AGX_CHIP_G18G, true, false, CARRIER_LAUNCH},
+      {"G17C M5", AGX_CHIP_G17C, false, false, CARRIER_EMPTY},
+      {"G17P", AGX_CHIP_G17P, false, false, CARRIER_BARRIER_ONLY},
+      {"G16G", AGX_CHIP_G16G, false, false, CARRIER_LAUNCH},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      struct hk_cmd_buffer *cmd = new_cmd(cases[i].chip, true);
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      if (cases[i].g18_res)
+         dev->dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
+      if (cases[i].aurora_v2)
+         dev->dev.aurora_v2 = (struct agx_aurora_v2_state *)1;
+
+      const struct agx3_cdm_barrier_info info = {
+         .chip = cases[i].chip,
+         .flags = 0x5,
+      };
+      uint8_t barrier[AGX3_CDM_BARRIER_SIZE];
+      T("in-pass marker carrier: strong barrier packs",
+        agx3_cdm_barrier_pack(&info, barrier));
+
+      begin_render(cmd);
+      /* Simulate an already-ended in-pass marker stream so the timestamp opens
+       * a fresh empty post_gfx carrier ordered after marker_cs. */
+      struct hk_cs *marker =
+         hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.post_gfx, true);
+      marker->stats.cmds++;
+      cmd->sync.in_pass_marker_cs = marker;
+      hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
+
+      stamp(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0);
+      struct hk_cs *car = cmd->current_cs.post_gfx;
+      T(cases[i].name, car && car != marker && is_end(car, 0));
+
+      const size_t bytes1 = (size_t)((uint8_t *)car->current - (uint8_t *)car->start);
+      if (cases[i].expect == CARRIER_BARRIER_ONLY) {
+         T("in-pass marker carrier: 4B barrier-only without meta-fill launch",
+           car->stats.cmds == 0 && bytes1 == sizeof(barrier) &&
+           !memcmp(car->start, barrier, sizeof(barrier)));
+      } else if (cases[i].expect == CARRIER_LAUNCH) {
+         T("in-pass marker carrier: legacy chip keeps launch-backed carrier",
+           car->stats.cmds == 1 && bytes1 == 0 && car->stamp_carrier_launch);
+      } else {
+         T("in-pass marker carrier: M5 stays untouched empty carrier",
+           car->stats.cmds == 0 && bytes1 == 0 && !car->stamp_carrier_launch);
+      }
+
+      /* A second transfer-scoped timestamp on the same open post_gfx must be
+       * idempotent (never append a second barrier or second launch). */
+      stamp(cmd, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 1);
+      const size_t bytes2 = (size_t)((uint8_t *)car->current - (uint8_t *)car->start);
+      T("in-pass marker carrier: second stamp is idempotent",
+        cmd->current_cs.post_gfx == car && bytes2 == bytes1 &&
+        car->stats.cmds == (cases[i].expect == CARRIER_LAUNCH ? 1u : 0u));
+
+      end_render(cmd);
+   }
+}
+
 int
 main(void)
 {
@@ -4732,6 +4817,7 @@ main(void)
    test_fold_random_submissions();
    test_deferred_lead_ts_detach_and_vdm_absorb();
    test_empty_cdm_ts_coalesce();
+   test_in_pass_marker_post_gfx_ts_carrier();
 
    printf("%u tests, %u failures\n", tests, failures);
    ralloc_free(test_context);

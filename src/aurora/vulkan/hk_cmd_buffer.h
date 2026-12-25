@@ -4966,6 +4966,14 @@ hk_cs_invalidate_compute_pair(struct hk_cs *cs)
  * with the G18 admission patch), which ba6b26abb75 put at 1400 launches. */
 static_assert(HK_G18_BATCH_LAUNCHES <= 1400u,
               "G18G CDM stream exceeds the kernel's stream size limit");
+/* G18G has no CDM stream link: HK_G18_CDM_ROOT_SIZE must fit 255 worst-case
+ * 48B launches + host_write_flush + the 0x2000 reservation + link + padding
+ * on the final HK_G18_BATCH_LAUNCHES dispatch without overflowing into a link. */
+static_assert(HK_HOST_WRITE_FLUSH_SIZE +
+                 (HK_G18_BATCH_LAUNCHES - 1u) * 48u + 0x2000u +
+                 AGX_CDM_STREAM_LINK_LENGTH + HK_CS_SPACE_PADDING <=
+                 HK_G18_CDM_ROOT_SIZE,
+              "HK_G18_CDM_ROOT_SIZE must hold a full G18G batch without CDM links");
 
 /* Combine G18G compute resource requirements across launches in one stream:
  * take the running maximum of every scalar field and keep the local_size of

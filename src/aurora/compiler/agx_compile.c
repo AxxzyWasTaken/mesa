@@ -16803,9 +16803,9 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * Pro). Lowerings that depend on the instruction set, rather than on one
     * part's measured tuning, key on it instead of on the G17P part. */
    const bool agx3b = byte_indices;
-   /* Reassociation for the FP32 pipe of AGX3B and M5. Not for positions, which
-    * must not differ between the shaders that compute them. */
-   const bool agx3_compute_math = (agx3b || m5) && !g18_scans &&
+   /* Reassociation for the FP32 pipe of AGX3B, M5, and G18G. Not for
+    * positions, which must not differ between the shaders that compute them. */
+   const bool agx3_compute_math = (agx3b || m5) &&
                                   !graphics_kernel &&
                                   nir->info.stage == MESA_SHADER_COMPUTE;
    const bool agx2_compute =
@@ -17029,12 +17029,11 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
                nir_metadata_control_flow, NULL);
    }
 
-   /* Sink large structurally isomorphic if/else suffixes (excluding
-    * AGX3D/G18G) after set_speculate (so soft-fault loads carry
-    * ACCESS_CAN_SPECULATE for hoisting tiny unmatched nested-block load
-    * prefixes) and before vectorization, address lowering, and preamble
-    * formation. */
-   if (!g18_scans && !single_block && !nir->info.internal) {
+   /* Sink large structurally isomorphic if/else suffixes after set_speculate
+    * (so soft-fault loads carry ACCESS_CAN_SPECULATE for hoisting tiny
+    * unmatched nested-block load prefixes) and before vectorization, address
+    * lowering, and preamble formation. */
+   if (!single_block && !nir->info.internal) {
       bool tail_merged = false;
       NIR_PASS(tail_merged, nir, agx_nir_opt_tail_merge_if);
       if (tail_merged) {
@@ -17525,7 +17524,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       }
    }
 
-   if ((agx3b || m5) && !g18_scans) {
+   if (agx3b || m5) {
       bool affine_sel = false;
       NIR_PASS(affine_sel, nir, agx_nir_opt_uniform_affine_bcsel);
       if (affine_sel) {
@@ -17854,7 +17853,7 @@ pre_preamble:
     * control flow after two matching loops into a short ALU prefix. Retry
     * before lowering any new 64-bit selects.
     */
-   if ((m5 || byte_indices) && !g18_scans && preamble_size &&
+   if ((m5 || byte_indices) && (preamble_size || g18_scans) &&
        !nir->info.internal && !late_single_block &&
        nir->info.stage == MESA_SHADER_FRAGMENT) {
       bool merged = false;
@@ -23097,6 +23096,10 @@ struct agx_compile_attempt {
    struct agx_vs_schedule vs;
 };
 
+static bool
+agx_vs_index_events(struct agx_vs_schedule *s, const struct util_dynarray *binary,
+                    unsigned offset);
+
 /* Every trial parameter agx_schedule_before_hoist() reads. Trials that agree on
  * these reach agx_hoist_loads() with the same program. All members are
  * unsigned so that the struct has no padding and compares with memcmp().
@@ -24184,7 +24187,7 @@ after_schedule:
 
    if ((ctx->stage == MESA_SHADER_FRAGMENT || ctx->stage == MESA_SHADER_COMPUTE) &&
        !ctx->is_preamble && !key->is_helper && !key->fast_compile &&
-       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d) {
+       agx_isa_is_agx3(key->dev.encoding)) {
       const struct agx_shader_profile *profile = agx_shader_profile(nir);
       if (ctx->stage == MESA_SHADER_FRAGMENT && profile->remat == AGX_REMAT_OPAQUE) {
          AGX_PASS(ctx, agx3_space_material_reads, 9);
@@ -24297,8 +24300,7 @@ after_schedule:
 
    if (ctx->stage == MESA_SHADER_VERTEX && !ctx->is_preamble &&
        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
-       !agx_is_g18g(&ctx->key->dev)) {
+        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)) {
       unsigned folded = agx3_fold_bounded_stride(ctx);
       if (attempt)
          attempt->folded_strides = folded;
@@ -24308,12 +24310,12 @@ after_schedule:
 
    if (ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble &&
        !key->is_helper && !key->fast_compile &&
-       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d)
+       agx_isa_is_agx3(key->dev.encoding))
       AGX_PASS(ctx, agx3_schedule_filter_taps);
 
    if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble &&
        !key->is_helper && !key->fast_compile &&
-       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d &&
+       agx_isa_is_agx3(key->dev.encoding) &&
        agx_shader_profile(nir)->remat == AGX_REMAT_OPAQUE)
       AGX_PASS(ctx, agx3_fold_material_scale);
 
@@ -24614,11 +24616,11 @@ after_schedule:
         ctx->stage == MESA_SHADER_VERTEX))
       agx3_schedule_static_fills(ctx);
    /* These passes only relink instructions whose physical register ranges are
-    * proven disjoint, so they hold for both AGX3B and AGX3C. None of them
+    * proven disjoint, so they hold for AGX3B, AGX3C, and AGX3D. None of them
     * moves a device load or fetch across a sample, which would end the reuse
     * of texture publications on AGX3B. */
    if (!ctx->is_preamble && !key->is_helper && !key->fast_compile &&
-       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d) {
+       agx_isa_is_agx3(key->dev.encoding)) {
       const struct agx_shader_profile *profile = agx_shader_profile(nir);
       if ((ctx->stage == MESA_SHADER_FRAGMENT &&
            profile->remat == AGX_REMAT_OPAQUE) ||
@@ -24707,7 +24709,7 @@ after_schedule:
       if (attempt && ctx->stage == MESA_SHADER_VERTEX && !ctx->any_cf &&
           impl->function->is_entrypoint && !ctx->has_preamble &&
           !key->is_helper && key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          !key->dev.emit_agx3d && m5_hoist_window && ctx->m5_hoist_max_dist &&
+          m5_hoist_window && ctx->m5_hoist_max_dist &&
           !ctx->scratch_size_B &&
           (occupancy_remat_cap || ctx->max_reg + 1 > agx_round_registers(1)))
          ctx->vs_schedule = &vs;
@@ -24727,6 +24729,12 @@ after_schedule:
          ralloc_free(ctx);
          return false;
       }
+
+      /* G18G: index AGX3C byte offsets into instruction positions before
+       * re-encoding to AGX3D changes instruction lengths. */
+      if (ctx->key->dev.emit_agx3d && vs.count &&
+          !agx_vs_index_events(&vs, binary, offset))
+         vs.count = 0;
 
       /* G18G: the G17G code just packed, re-encoded as agx3d. */
       const char *why;
@@ -31297,6 +31305,8 @@ static bool
 agx_vs_index_events(struct agx_vs_schedule *s, const struct util_dynarray *binary,
                     unsigned offset)
 {
+   if (s->indexed)
+      return true;
    const uint8_t *code = (const uint8_t *)binary->data + offset;
    const unsigned size = binary->size - offset;
    unsigned pc = 0, pos = 0;
@@ -31312,6 +31322,7 @@ agx_vs_index_events(struct agx_vs_schedule *s, const struct util_dynarray *binar
          return false;
       s->events[i].pos = pos;
    }
+   s->indexed = true;
    return true;
 }
 
@@ -32211,7 +32222,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          const unsigned cur_threads =
             agx_occupancy_for_register_count(out->nr_gprs).max_threads;
          if (split) {
-            if ((!volume && (!m5_main || !winner.vs.count)) || !target ||
+            if ((!volume && (!(m5_main || g18g_main) || !winner.vs.count)) ||
+                !target ||
                 out->stats.instrs > AGX_MAX_TRIAL_INSTRS ||
                 (agx_compiler_debug & (AGX_DBG_NOOPT | AGX_DBG_SPILL)))
                break;
@@ -34659,6 +34671,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       if (agx_shader_profile(nir)->kind != AGX_PROFILE_VERTEX)
          NIR_PASS(shared, nir, agx_nir_fold_field_offsets);
       if (shared) {
+         NIR_PASS(_, nir, agx_nir_opt_ubo_granule_zero_page);
          post_opt_progress = true;
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_cse);
@@ -35070,8 +35083,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          }
       }
       if ((key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           (key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            !key->dev.emit_agx3d)) &&
+           key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
           nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
           !key->is_helper)
          NIR_PASS(post_opt_progress, nir, agx_nir_opt_sample_setup);
@@ -35216,7 +35228,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
       NIR_PASS(_, nir, nir_opt_dce);
-      if (!agx_isa_is_agx3(key->dev.encoding) || key->dev.emit_agx3d) {
+      if (!agx_isa_is_agx3(key->dev.encoding)) {
          for (unsigned bg_iter = 0; bg_iter < 6; ++bg_iter) {
             bool bg = false;
             NIR_PASS(bg, nir, agx_nir_opt_bcsel_guard);
@@ -35230,10 +35242,9 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       nir_divergence_analysis(nir);
    }
 
-   /* This is a register-pressure heuristic for AGX3B/C selects. The AGX3D
-    * emitter uses different operand constraints for conditional selects.
-    */
-   if (agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d) {
+   /* Eliminate redundant late bcsel chains across all AGX3 encodings
+    * (AGX3B, AGX3C, and AGX3D/G18G). */
+   if (agx_isa_is_agx3(key->dev.encoding)) {
       bool bcsel_guard_any = false;
       for (unsigned bg_iter = 0; bg_iter < 6; ++bg_iter) {
          bool bg_late = false;
@@ -35582,7 +35593,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (stage == MESA_SHADER_COMPUTE && !key->is_helper && !key->secondary &&
-       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d &&
+       agx_isa_is_agx3(key->dev.encoding) &&
        !info->agx3_uniform_dma_count &&
        agx_shader_profile(nir)->kind == AGX_PROFILE_FOG &&
        agx_reuse_fog_inputs(nir, key->reserved_preamble, info->push_count)) {
@@ -35595,7 +35606,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
       agx_opt_profile_nir(nir);
 
    if (stage == MESA_SHADER_VERTEX && !key->fast_compile && !key->is_helper &&
-       agx_isa_is_agx3(key->dev.encoding) && !key->dev.emit_agx3d &&
+       agx_isa_is_agx3(key->dev.encoding) &&
        agx_vertex_loop_setup(nir, agx_shader_profile(nir)->kind == AGX_PROFILE_VERTEX)) {
       NIR_PASS(_, nir, nir_opt_cse);
       NIR_PASS(_, nir, nir_opt_dce);
@@ -35611,14 +35622,14 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (stage == MESA_SHADER_COMPUTE && !key->fast_compile && !key->is_helper &&
-       agx3_native_compute && agx_nir_join_volume_writes(nir)) {
+       agx3_compute_opt && agx_nir_join_volume_writes(nir)) {
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
    }
 
    if (stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
-       agx3_native_compute && !key->is_helper &&
+       agx3_compute_opt && !key->is_helper &&
        agx_nir_unswitch_wrapped_coords(nir)) {
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_dce);
@@ -35626,14 +35637,14 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
-       agx3_native_compute && !key->is_helper &&
+       agx3_compute_opt && !key->is_helper &&
        agx_nir_pipeline_link_reads(nir)) {
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
    }
 
    if (stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
-       agx3_native_compute && !key->is_helper && agx_nir_fold_coord_mode(nir)) {
+       agx3_compute_opt && !key->is_helper && agx_nir_fold_coord_mode(nir)) {
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);
    }

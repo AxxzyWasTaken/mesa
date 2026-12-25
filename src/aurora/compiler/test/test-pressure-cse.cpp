@@ -1317,7 +1317,6 @@ TEST(PressureSchedule, ProjectiveExportTie)
       key.dev.encoding =
          mode ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
       key.dev.emit_agx3d = mode == 2;
-      const bool compact = !key.dev.emit_agx3d;
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_FRAGMENT;
 
@@ -1349,7 +1348,7 @@ TEST(PressureSchedule, ProjectiveExportTie)
          }
       }
       EXPECT_EQ(exports, 24u);
-      EXPECT_EQ(first, compact ? 1u : 24u);
+      EXPECT_EQ(first, 1u);
       ralloc_free(mem);
    }
 }
@@ -1364,7 +1363,6 @@ TEST(PressureSchedule, CompactExportTie)
       key.dev.encoding =
          mode ? AGX_ISA_ENCODING_AGX3C : AGX_ISA_ENCODING_AGX3B;
       key.dev.emit_agx3d = mode == 2;
-      const bool compact = !key.dev.emit_agx3d;
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_FRAGMENT;
 
@@ -1396,7 +1394,7 @@ TEST(PressureSchedule, CompactExportTie)
          }
       }
       EXPECT_EQ(exports, 12u);
-      EXPECT_EQ(first, compact ? 1u : 12u);
+      EXPECT_EQ(first, 1u);
       ralloc_free(mem);
    }
 }

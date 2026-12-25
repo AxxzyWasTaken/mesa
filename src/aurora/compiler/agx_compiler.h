@@ -835,6 +835,7 @@ struct agx_vs_event {
 struct agx_vs_schedule {
    struct agx_vs_event *events;
    unsigned count;
+   bool indexed;
 };
 
 bool agx_vs_preserves_loads(const struct agx_vs_schedule *base,

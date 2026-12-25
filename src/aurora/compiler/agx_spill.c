@@ -839,9 +839,8 @@ static unsigned
 repeat_dag_max(const struct spill_ctx *ctx)
 {
    const struct agx_device_key *dev = &ctx->shader->key->dev;
-   return dev->encoding == AGX_ISA_ENCODING_AGX3C && !dev->emit_agx3d
-             ? AGX3C_REPEAT_DAG_MAX
-             : AGX_REPEAT_DAG_MAX;
+   return dev->encoding == AGX_ISA_ENCODING_AGX3C ? AGX3C_REPEAT_DAG_MAX
+                                                  : AGX_REPEAT_DAG_MAX;
 }
 
 static bool
@@ -5658,8 +5657,7 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
    struct hash_table *origins = NULL;
    bool join_halves = ctx->stage == MESA_SHADER_COMPUTE && ctx->key &&
                       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-                       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-                        !agx_is_g18g(&ctx->key->dev)));
+                       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C);
    agx_instr **repeat = rzalloc_array(memctx, agx_instr *, ctx->alloc);
    uint8_t *repeat_comp = rzalloc_array(memctx, uint8_t, ctx->alloc);
    uint32_t *last_use_blk = rzalloc_array(memctx, uint32_t, ctx->alloc);

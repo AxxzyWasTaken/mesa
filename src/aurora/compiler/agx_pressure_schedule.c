@@ -752,7 +752,7 @@ projective_tail(const agx_context *ctx, agx_block *block, unsigned nodes,
                 signed end, signed peak)
 {
    if (ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
-       !ctx->key || ctx->key->is_helper || ctx->key->dev.emit_agx3d ||
+       !ctx->key || ctx->key->is_helper ||
        !agx_isa_is_agx3(ctx->key->dev.encoding) ||
        nodes < 48 || nodes > 192 || end < 16 || peak < 48 || peak > 64)
       return false;
@@ -780,7 +780,7 @@ compact_fragment_order(const agx_context *ctx, agx_block *block, unsigned nodes,
                        signed live_out, signed end, signed peak, signed growth)
 {
    if (ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
-       !ctx->key || ctx->key->is_helper || ctx->key->dev.emit_agx3d ||
+       !ctx->key || ctx->key->is_helper ||
        !agx_isa_is_agx3(ctx->key->dev.encoding) ||
        end <= live_out || peak > 48 || nodes > 128)
       return false;
@@ -1288,8 +1288,7 @@ agx_pressure_schedule(agx_context *ctx)
 
    if (!native_uniforms && !ctx->is_preamble && ctx->loop_count &&
        ctx->stage == MESA_SHADER_COMPUTE && ctx->key && !ctx->key->is_helper &&
-       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       !ctx->key->dev.emit_agx3d) {
+       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) {
       agx_foreach_block(ctx, block)
          hoist_sample_lod(block);
    }
@@ -8111,7 +8110,7 @@ agx_hoist_loads(agx_context *ctx)
    const bool hoist_tex = agx3 && !ctx->is_preamble;
    const bool keep_tex_order =
       hoist_tex && ctx->stage == MESA_SHADER_COMPUTE &&
-      !ctx->key->dev.emit_agx3d && !ctx->key->fast_compile &&
+      !ctx->key->fast_compile &&
       agx_shader_profile(ctx->nir)->kind == AGX_PROFILE_FOG;
    const unsigned chain_limit = agx3 ? 8u : 4u;
    bool moved = false;
