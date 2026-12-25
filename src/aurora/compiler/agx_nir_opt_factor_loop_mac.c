@@ -1900,6 +1900,315 @@ factor_fp_loop_mac_reductions(nir_shader *shader, nir_loop *loop)
 }
 
 static bool
+scalar_comp_used_elsewhere_in_loop(nir_scalar s, nir_instr *ignore_instr,
+                                   nir_loop *loop)
+{
+   if (nir_scalar_is_const(s))
+      return false;
+
+   nir_foreach_use_including_if(src, s.def) {
+      if (nir_src_is_if(src)) {
+         if (block_in_loop(nir_src_get_block(src), loop))
+            return true;
+         continue;
+      }
+      nir_instr *u = nir_src_use_instr(src);
+      if (u == ignore_instr || !block_in_loop(u->block, loop))
+         continue;
+      if (u->type != nir_instr_type_alu)
+         return true;
+      nir_alu_instr *ualu = nir_instr_as_alu(u);
+      nir_alu_src *asrc = container_of(src, nir_alu_src, src);
+      unsigned src_idx = asrc - ualu->src;
+      unsigned ncomp = nir_ssa_alu_instr_src_components(ualu, src_idx);
+      for (unsigned c = 0; c < ncomp; ++c) {
+         if (asrc->swizzle[c] == s.comp)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+is_uniform_reg_def(nir_def *def)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_load_preamble:
+   case nir_intrinsic_load_push_constant:
+   case nir_intrinsic_load_ubo:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static nir_scalar
+chase_in_loop_movs(nir_scalar s, nir_loop *loop, nir_instr **user)
+{
+   while (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_mov &&
+          s.def->num_components == 1 && list_is_singular(&s.def->uses) &&
+          block_in_loop(nir_def_instr(s.def)->block, loop)) {
+      nir_alu_instr *mov = nir_def_as_alu(s.def);
+      *user = &mov->instr;
+      s = nir_get_scalar(mov->src[0].src.ssa, mov->src[0].swizzle[s.comp]);
+   }
+   return s;
+}
+
+/* Unwrap optional single-use in-loop movs and fast-math fneg on an fadd
+ * operand so both `(inv_a - var) * inv_w` and `(var - inv_a) * inv_w` work. */
+static bool
+match_inv_addend(nir_scalar s, nir_block *pre, nir_loop *loop,
+                 nir_instr *add_instr, nir_scalar *out_inv,
+                 nir_instr **out_user, nir_alu_instr **out_fneg)
+{
+   nir_instr *user = add_instr;
+   s = chase_in_loop_movs(s, loop, &user);
+   if (nir_scalar_is_const(s) || def_dominates_block(s.def, pre)) {
+      *out_inv = s;
+      *out_user = user;
+      *out_fneg = NULL;
+      return true;
+   }
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_fneg &&
+       s.def->num_components == 1 && s.def->bit_size == 32 &&
+       list_is_singular(&s.def->uses)) {
+      nir_alu_instr *fneg = nir_def_as_alu(s.def);
+      if (fneg->fp_math_ctrl == nir_fp_fast_math &&
+          block_in_loop(fneg->instr.block, loop)) {
+         nir_instr *fneg_user = &fneg->instr;
+         nir_scalar inner = chase_in_loop_movs(
+            nir_get_scalar(fneg->src[0].src.ssa, fneg->src[0].swizzle[0]),
+            loop, &fneg_user);
+         if (nir_scalar_is_const(inner) || def_dominates_block(inner.def, pre)) {
+            *out_inv = inner;
+            *out_user = fneg_user;
+            *out_fneg = fneg;
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+static bool
+hoist_affine_scale_in_block(nir_shader *shader, nir_loop *loop,
+                            nir_block *pre, nir_block *blk)
+{
+   bool progress = false;
+
+   nir_foreach_instr_safe(instr, blk) {
+      if (instr->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *mul = nir_instr_as_alu(instr);
+      if (mul->op != nir_op_fmul || mul->def.num_components != 1 ||
+          mul->def.bit_size != 32 || mul->fp_math_ctrl != nir_fp_fast_math)
+         continue;
+
+      nir_scalar ms0 = nir_scalar_chase_movs(
+         nir_get_scalar(mul->src[0].src.ssa, mul->src[0].swizzle[0]));
+      nir_scalar ms1 = nir_scalar_chase_movs(
+         nir_get_scalar(mul->src[1].src.ssa, mul->src[1].swizzle[0]));
+
+      bool inv0 = nir_scalar_is_const(ms0) || def_dominates_block(ms0.def, pre);
+      bool inv1 = nir_scalar_is_const(ms1) || def_dominates_block(ms1.def, pre);
+      if (inv0 == inv1)
+         continue;
+
+      nir_scalar inv_w = inv0 ? ms0 : ms1;
+      nir_scalar other = inv0 ? ms1 : ms0;
+      if (nir_scalar_is_const(inv_w) && !isfinite(nir_scalar_as_float(inv_w)))
+         continue;
+
+      if (!nir_scalar_is_alu(other) || nir_scalar_alu_op(other) != nir_op_fadd)
+         continue;
+
+      nir_alu_instr *add = nir_def_as_alu(other.def);
+      if (add->def.num_components != 1 || add->def.bit_size != 32 ||
+          add->fp_math_ctrl != nir_fp_fast_math ||
+          !list_is_singular(&add->def.uses) ||
+          !block_in_loop(add->instr.block, loop))
+         continue;
+
+      nir_scalar as0 =
+         nir_get_scalar(add->src[0].src.ssa, add->src[0].swizzle[0]);
+      nir_scalar as1 =
+         nir_get_scalar(add->src[1].src.ssa, add->src[1].swizzle[0]);
+
+      nir_scalar inv_a0, inv_a1;
+      nir_instr *user0 = NULL, *user1 = NULL;
+      nir_alu_instr *fneg0 = NULL, *fneg1 = NULL;
+      bool ainv0 = match_inv_addend(as0, pre, loop, &add->instr, &inv_a0,
+                                    &user0, &fneg0);
+      bool ainv1 = match_inv_addend(as1, pre, loop, &add->instr, &inv_a1,
+                                    &user1, &fneg1);
+      if (ainv0 == ainv1)
+         continue;
+
+      nir_scalar inv_a = ainv0 ? inv_a0 : inv_a1;
+      nir_instr *inv_a_user = ainv0 ? user0 : user1;
+      nir_alu_instr *inv_a_fneg = ainv0 ? fneg0 : fneg1;
+      nir_scalar var = nir_scalar_chase_movs(ainv0 ? as1 : as0);
+
+      /* Require zero net GPR live-in growth and no new loop-live mov_imm:
+       * `inv_a` must be a non-constant, non-uniform-reg value with no other
+       * uses of its component inside the loop so `inv_a * inv_w` replaces
+       * `inv_a` 1-for-1 across the loop live-in set. Constant `inv_a` (even
+       * with constant `inv_w`) can turn inline immediates into a loop-live
+       * `mov_imm` GPR in `ffma`. */
+      if (nir_scalar_is_const(inv_a) || is_uniform_reg_def(inv_a.def) ||
+          scalar_comp_used_elsewhere_in_loop(inv_a, inv_a_user, loop))
+         continue;
+
+      /* Hoist out of directly enclosing parent loops as well when both
+       * `inv_a` and `inv_w` remain invariant and `inv_a` stays exclusive. */
+      nir_block *target_pre = pre;
+      for (nir_cf_node *p = loop->cf_node.parent;
+           p && p->type == nir_cf_node_loop; p = p->parent) {
+         nir_loop *outer = nir_cf_node_as_loop(p);
+         if (!nir_loop_has_back_edge(outer) ||
+             nir_loop_has_continue_construct(outer))
+            break;
+         nir_block *opre = nir_loop_predecessor_block(outer);
+         if (nir_block_is_unreachable(opre) || nir_block_ends_in_jump(opre))
+            break;
+         bool w_ok =
+            nir_scalar_is_const(inv_w) || def_dominates_block(inv_w.def, opre);
+         bool a_ok = def_dominates_block(inv_a.def, opre);
+         if (!w_ok || !a_ok ||
+             scalar_comp_used_elsewhere_in_loop(inv_a, inv_a_user, outer))
+            break;
+         target_pre = opre;
+      }
+
+      nir_builder b_pre =
+         nir_builder_at(nir_after_block_before_jump(target_pre));
+      nir_def *a_pre =
+         inv_a.def->num_components == 1
+            ? inv_a.def
+            : nir_channel(&b_pre, inv_a.def, inv_a.comp);
+      if (inv_a_fneg) {
+         a_pre = nir_fneg(&b_pre, a_pre);
+         if (nir_def_instr(a_pre)->type == nir_instr_type_alu)
+            nir_def_as_alu(a_pre)->fp_math_ctrl = nir_fp_fast_math;
+      }
+      nir_def *w_pre =
+         nir_scalar_is_const(inv_w)
+            ? nir_imm_float(&b_pre, nir_scalar_as_float(inv_w))
+            : (inv_w.def->num_components == 1
+                  ? inv_w.def
+                  : nir_channel(&b_pre, inv_w.def, inv_w.comp));
+      nir_def *pre_prod = nir_fmul(&b_pre, a_pre, w_pre);
+      if (nir_def_instr(pre_prod)->type == nir_instr_type_alu)
+         nir_def_as_alu(pre_prod)->fp_math_ctrl = nir_fp_fast_math;
+
+      nir_builder b_mul = nir_builder_at(nir_before_instr(&mul->instr));
+      nir_def *var_def =
+         var.def->num_components == 1
+            ? var.def
+            : nir_channel(&b_mul, var.def, var.comp);
+      nir_def *w_def =
+         nir_scalar_is_const(inv_w)
+            ? nir_imm_float(&b_mul, nir_scalar_as_float(inv_w))
+            : (inv_w.def->num_components == 1
+                  ? inv_w.def
+                  : nir_channel(&b_mul, inv_w.def, inv_w.comp));
+      nir_def *fma = nir_ffma(&b_mul, var_def, w_def, pre_prod);
+      if (nir_def_instr(fma)->type == nir_instr_type_alu)
+         nir_def_as_alu(fma)->fp_math_ctrl = nir_fp_fast_math;
+
+      nir_def_rewrite_uses(&mul->def, fma);
+      nir_instr_remove(&mul->instr);
+      if (list_is_empty(&add->def.uses))
+         nir_instr_remove(&add->instr);
+      if (inv_a_fneg && list_is_empty(&inv_a_fneg->def.uses))
+         nir_instr_remove(&inv_a_fneg->instr);
+      progress = true;
+   }
+
+   return progress;
+}
+
+static bool
+hoist_affine_scale_in_cf_list(nir_shader *shader, nir_loop *loop,
+                              nir_block *pre, struct exec_list *list)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         progress |= hoist_affine_scale_in_block(shader, loop, pre,
+                                                 nir_cf_node_as_block(node));
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= hoist_affine_scale_in_cf_list(shader, loop, pre,
+                                                   &nif->then_list);
+         progress |= hoist_affine_scale_in_cf_list(shader, loop, pre,
+                                                   &nif->else_list);
+      }
+   }
+   return progress;
+}
+
+/* Distribute fast-math FP32 loop-invariant scaling over a single-use
+ * loop-invariant addend inside loops:
+ *   fmul(fadd(inv_a, var), inv_w)  ->  ffma(var, inv_w, inv_a * inv_w)
+ * hoisting `inv_a * inv_w` to the outermost enclosing loop preheader where
+ * both operands are invariant and `inv_a` has no other in-loop uses (zero
+ * net register-pressure growth, strictly -1 FP ALU op per loop iteration). */
+static bool
+hoist_loop_invariant_affine_scale(nir_shader *shader, nir_loop *loop)
+{
+   if (!fp_mac_allowed_for_shader(shader))
+      return false;
+   if (!nir_loop_has_back_edge(loop) || nir_loop_has_continue_construct(loop))
+      return false;
+
+   nir_block *pre = nir_loop_predecessor_block(loop);
+   if (nir_block_is_unreachable(pre) || nir_block_ends_in_jump(pre))
+      return false;
+
+   return hoist_affine_scale_in_cf_list(shader, loop, pre, &loop->body);
+}
+
+static bool
+cf_list_has_affine_scale_cand(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_block) {
+         nir_block *blk = nir_cf_node_as_block(node);
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op != nir_op_fmul || alu->def.num_components != 1 ||
+                alu->def.bit_size != 32 ||
+                alu->fp_math_ctrl != nir_fp_fast_math)
+               continue;
+            for (unsigned s = 0; s < 2; ++s) {
+               nir_scalar sc = nir_scalar_chase_movs(
+                  nir_get_scalar(alu->src[s].src.ssa, alu->src[s].swizzle[0]));
+               if (nir_scalar_is_alu(sc) &&
+                   nir_scalar_alu_op(sc) == nir_op_fadd &&
+                   sc.def->num_components == 1 && sc.def->bit_size == 32 &&
+                   nir_def_as_alu(sc.def)->fp_math_ctrl == nir_fp_fast_math &&
+                   list_is_singular(&sc.def->uses))
+                  return true;
+            }
+         }
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_affine_scale_cand(&nif->then_list) ||
+             cf_list_has_affine_scale_cand(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
 is_same_block_add_child(const nir_alu_src *src, const nir_block *blk)
 {
    if (src->swizzle[0] != 0)
@@ -2089,5 +2398,70 @@ agx_nir_opt_factor_loop_mac(nir_shader *shader)
       }
    }
 
+   return progress;
+}
+
+static bool
+cf_list_has_affine_scale_loop(struct exec_list *list)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         if (nir_loop_has_back_edge(loop) &&
+             !nir_loop_has_continue_construct(loop) &&
+             !nir_block_ends_in_jump(nir_loop_predecessor_block(loop)) &&
+             cf_list_has_affine_scale_cand(&loop->body))
+            return true;
+         if (cf_list_has_affine_scale_loop(&loop->body))
+            return true;
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         if (cf_list_has_affine_scale_loop(&nif->then_list) ||
+             cf_list_has_affine_scale_loop(&nif->else_list))
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+process_affine_scale_cf_list(nir_shader *shader, struct exec_list *list)
+{
+   bool progress = false;
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |= process_affine_scale_cf_list(shader, &loop->body);
+         progress |= hoist_loop_invariant_affine_scale(shader, loop);
+      } else if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |= process_affine_scale_cf_list(shader, &nif->then_list);
+         progress |= process_affine_scale_cf_list(shader, &nif->else_list);
+      }
+   }
+   return progress;
+}
+
+bool
+agx_nir_opt_hoist_loop_affine_scale(nir_shader *shader)
+{
+   if (!fp_mac_allowed_for_shader(shader))
+      return false;
+
+   bool progress = false;
+   nir_foreach_function_impl(impl, shader) {
+      if (!cf_list_has_affine_scale_loop(&impl->body)) {
+         nir_no_progress(impl);
+         continue;
+      }
+      nir_metadata_require(impl, nir_metadata_block_index |
+                                    nir_metadata_dominance);
+      if (process_affine_scale_cf_list(shader, &impl->body)) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      } else {
+         nir_no_progress(impl);
+      }
+   }
    return progress;
 }

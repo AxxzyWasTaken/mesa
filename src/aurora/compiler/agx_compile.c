@@ -15898,10 +15898,12 @@ agx_preamble_allowed(const nir_shader *nir)
  * loops) and before preamble formation.
  */
 static void
-agx_factor_loop_mac(nir_shader *nir)
+agx_factor_loop_mac(nir_shader *nir, bool hoist_affine_scale)
 {
    bool factored = false;
    NIR_PASS(factored, nir, agx_nir_opt_factor_loop_mac);
+   if (hoist_affine_scale)
+      NIR_PASS(factored, nir, agx_nir_opt_hoist_loop_affine_scale);
    if (factored) {
       NIR_PASS(_, nir, nir_opt_algebraic);
       NIR_PASS(_, nir, nir_opt_constant_folding);
@@ -17016,7 +17018,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
          nir_opt_reassociate_loop(
             nir, nir_reassociate_scalar_math | nir_reassociate_cse_heuristic |
                     (loop_nir_opts ? nir_reassociate_loop_invariant : 0));
-         agx_factor_loop_mac(nir);
+         agx_factor_loop_mac(nir, g18_scans);
       }
       if (epilog_has_alu)
          NIR_PASS(_, nir, agx_nir_lower_fminmax, agx3b || m5);
@@ -17039,7 +17041,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
     * invariant row addresses. */
    if (has_loops && runtime_loop_opts && m5_unroll_factor >= 2 &&
        !nir->info.internal)
-      agx_factor_loop_mac(nir);
+      agx_factor_loop_mac(nir, g18_scans);
 
    /* Exact-divisor partial unrolling for compile-time constant-trip counted
     * loops that full unrolling skipped due to body size, plus monotonic 32-bit
@@ -17686,7 +17688,7 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
    }
 
    if (has_loops) {
-      agx_factor_loop_mac(nir);
+      agx_factor_loop_mac(nir, g18_scans);
 
       bool fma_reassoc = false;
       NIR_PASS(fma_reassoc, nir, agx_nir_reassociate_loop_invariant_fma);
