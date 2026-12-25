@@ -156,18 +156,75 @@ TEST_F(InsertWaits, SmartWaitsAvoidsMidBurstOverflowOnG14X)
    agx_context *g14g = build_case(AGX_CHIP_G14G, MESA_SHADER_COMPUTE);
    agx_context *g14x = build_case(AGX_CHIP_G14X, MESA_SHADER_COMPUTE);
    agx_context *frag = build_case(AGX_CHIP_G14X, MESA_SHADER_FRAGMENT);
-
    agx_context *g13g_frag = build_case(AGX_CHIP_G13G, MESA_SHADER_FRAGMENT);
+   agx_context *g13g_vert = build_case(AGX_CHIP_G13G, MESA_SHADER_VERTEX);
+   agx_context *g15s_frag = build_case(AGX_CHIP_G15S, MESA_SHADER_FRAGMENT);
 
    EXPECT_EQ(count_waits_before_first_alu(agx_start_block(g13g)), 1u);
    EXPECT_EQ(count_waits_before_first_alu(agx_start_block(g13x)), 1u);
    EXPECT_EQ(count_waits_before_first_alu(agx_start_block(g14g)), 1u);
    EXPECT_EQ(count_waits_before_first_alu(agx_start_block(g14x)), 1u);
+   EXPECT_EQ(count_waits_before_first_alu(agx_start_block(frag)), 1u);
+   EXPECT_EQ(count_waits_before_first_alu(agx_start_block(g13g_frag)), 1u);
+   EXPECT_EQ(count_waits_before_first_alu(agx_start_block(g13g_vert)), 1u);
    EXPECT_TRUE(agx_shader_equal(g13g, g14x));
    EXPECT_TRUE(agx_shader_equal(g13x, g14x));
    EXPECT_TRUE(agx_shader_equal(g14g, g14x));
-   EXPECT_GE(count_waits_before_first_alu(agx_start_block(frag)), 2u);
    EXPECT_TRUE(agx_shader_equal(frag, g13g_frag));
+   EXPECT_TRUE(agx_shader_equal(g13g_vert, g13g_frag));
+   EXPECT_GE(count_waits_before_first_alu(agx_start_block(g15s_frag)), 2u);
+}
+
+TEST_F(InsertWaits, SmartWaitsProtectsEarlierConsumerFromSlowerTexOp)
+{
+   for (mesa_shader_stage stage : {MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
+      SCOPED_TRACE(stage);
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->stage = stage;
+      struct agx_shader_key *key = rzalloc(mem_ctx, struct agx_shader_key);
+      key->dev.chip = AGX_CHIP_G13G;
+      b->shader->key = key;
+      agx_block *blk = agx_start_block(b->shader);
+
+      agx_index coords = agx_register(40, AGX_SIZE_32);
+      coords.channels_m1 = 1;
+
+      /* ld0 is consumed immediately (early), ld1 is consumed later, and a newly
+       * issued slower texture_sample is consumed in between: the texture op
+       * must join ld1's slot rather than pulling ld0's earlier consumer onto
+       * the slower texture op. */
+      agx_instr *ld0 = emit_reg_load(b, 0);
+      agx_instr *ld1 = emit_reg_load(b, 2);
+      agx_instr *tex = agx_texture_sample_to(
+         b, agx_register(8, AGX_SIZE_32), coords, agx_immediate(0),
+         agx_immediate(0), agx_immediate(0), agx_immediate(0), agx_null(),
+         AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x1, false, false, false,
+         AGX_GATHER_NONE, false);
+
+      agx_instr *use0 = agx_iadd_to(b, agx_register(20, AGX_SIZE_32),
+                                    agx_register(0, AGX_SIZE_32),
+                                    agx_immediate(1), 0);
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_iadd_to(b, agx_register(22, AGX_SIZE_32),
+                     agx_register(22, AGX_SIZE_32), agx_immediate(1), 0);
+      }
+      agx_instr *use_tex = agx_iadd_to(b, agx_register(24, AGX_SIZE_32),
+                                       agx_register(8, AGX_SIZE_32),
+                                       agx_immediate(1), 0);
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_iadd_to(b, agx_register(22, AGX_SIZE_32),
+                     agx_register(22, AGX_SIZE_32), agx_immediate(1), 0);
+      }
+      agx_iadd_to(b, agx_register(26, AGX_SIZE_32),
+                  agx_register(2, AGX_SIZE_32), agx_immediate(1), 0);
+
+      agx_insert_waits(b->shader);
+
+      EXPECT_NE(ld0->scoreboard, ld1->scoreboard);
+      EXPECT_EQ(tex->scoreboard, ld1->scoreboard);
+      EXPECT_EQ(count_waits_before(blk, use0), 1u);
+      EXPECT_EQ(count_waits_before(blk, use_tex), 2u);
+   }
 }
 
 TEST_F(InsertWaits, SmartWaitsLinearOnLongIndependentLoadBlock)

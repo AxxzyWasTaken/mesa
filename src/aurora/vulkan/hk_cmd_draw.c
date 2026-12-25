@@ -35126,7 +35126,8 @@ hk_note_pass_merge_buf_reads_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             return;
          }
          const struct hk_descriptor_set_layout *layout = set->layout;
-         if (!hk_descriptor_generation_is_agx3(layout->descriptor_generation)) {
+         if (!hk_descriptor_generation_is_agx3(layout->descriptor_generation) &&
+             !hk_descriptor_generation_is_agx2(layout->descriptor_generation)) {
             cs->pass_merge_buf_reads_unsafe = true;
             return;
          }
@@ -35272,7 +35273,7 @@ hk_note_pass_merge_buf_reads(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (unlikely(cs->pass_merge_buf_reads_unsafe))
       return;
    if (unlikely(cmd->in_meta ||
-                !agx_chip_agx3_path(hk_cmd_buffer_device(cmd)->dev.chip))) {
+                !hk_pass_merge_supported(hk_cmd_buffer_device(cmd)->dev.chip))) {
       cs->pass_merge_buf_reads_unsafe = true;
       return;
    }

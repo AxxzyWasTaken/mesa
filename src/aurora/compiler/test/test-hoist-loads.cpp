@@ -962,7 +962,10 @@ compile_agx3_chained_loads(enum agx_chip chip, mesa_shader_stage stage,
       nir_store_global(&b, acc, nir_iadd(&b, out, nir_u2u64(&b, nir_imul_imm(&b, idx, 16))));
    nir_intrinsic_set_align(store, 16, 0);
 
-   agx_preprocess_nir_m5(b.shader);
+   if (agx_chip_is_agx2(chip))
+      agx_preprocess_nir(b.shader);
+   else
+      agx_preprocess_nir_m5(b.shader);
 
    agx_shader_key key = {};
    agx_device_key_set_target(&key.dev, chip);
@@ -3849,4 +3852,149 @@ TEST_F(HoistLoads, G18gComputePerBlockRaCapHoistPreservesNonPeakHoisting)
 
    free(part.binary);
    ralloc_free(b.shader);
+}
+
+TEST_F(HoistLoads, Agx2HoistsExplicitLodTexAndCapsRaAndInFlight)
+{
+   /* 1. Explicit-LOD TEXTURE_SAMPLE hoists above ALU on AGX2 (G13G), while
+    *    AUTO_LOD stays in place. */
+   CASE(
+      {
+         b->shader->key = &agx2_key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = tex_sample(b, coords, AGX_LOD_MODE_LOD_MIN);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      },
+      {
+         b->shader->key = &agx2_key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = tex_sample(b, coords, AGX_LOD_MODE_LOD_MIN);
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      });
+
+   NEGCASE({
+      b->shader->key = &agx2_key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+      agx_index y = agx_fadd(b, x, x);
+      agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+      agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coords, 2);
+      col->src[0] = c0;
+      col->src[1] = c1;
+      agx_index v = tex_sample(b, coords, AGX_LOD_MODE_AUTO_LOD);
+      agx_unit_test(b, v);
+      agx_unit_test(b, y);
+   });
+
+   /* 2. RA-demand-capped hoisting on AGX2 caps the peak block while hoisting
+    *    the non-peak block. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &agx2_key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->m5_hoist_ra_cap = 8;
+
+      agx_block *peak_blk = agx_start_block(b->shader);
+      agx_block *nonpeak_blk = agx_test_block(b->shader);
+      agx_block_add_successor(peak_blk, nonpeak_blk);
+
+      agx_index x0 = agx_mov_imm(b, 32, 1);
+      agx_index x1 = agx_mov_imm(b, 32, 2);
+      agx_index x2 = agx_mov_imm(b, 32, 3);
+      agx_index x3 = agx_mov_imm(b, 32, 4);
+      agx_index x4 = agx_mov_imm(b, 32, 5);
+      agx_index s0 = agx_fadd(b, x0, x1);
+      agx_index s1 = agx_fadd(b, x2, x3);
+      agx_index s2 = agx_fadd(b, s0, s1);
+      agx_index s3 = agx_fadd(b, s2, x4);
+      agx_index v0 = load(b, agx_immediate(0), false);
+      agx_unit_test(b, s3);
+      agx_unit_test(b, v0);
+
+      agx_builder nb =
+         agx_init_builder(b->shader, agx_after_block(nonpeak_blk));
+      agx_index y0 = agx_mov_imm(&nb, 32, 7);
+      agx_index v1 = load(&nb, agx_immediate(4), false);
+      agx_unit_test(&nb, y0);
+      agx_unit_test(&nb, v1);
+
+      EXPECT_TRUE(agx_hoist_loads(b->shader));
+
+      unsigned peak_pos = ~0u, nonpeak_pos = ~0u, idx = 0;
+      agx_foreach_instr_in_block(peak_blk, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            peak_pos = idx;
+         idx++;
+      }
+      idx = 0;
+      agx_foreach_instr_in_block(nonpeak_blk, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            nonpeak_pos = idx;
+         idx++;
+      }
+      EXPECT_GT(peak_pos, 0u);
+      EXPECT_EQ(nonpeak_pos, 0u);
+      agx_validate(b->shader, "agx2 per-block hoist ra cap");
+   }
+
+   /* 3. With AGX_HOIST_RA_CAP_TIER_SAFE on AGX2, hoisting 12 independent loads
+    *    bounds simultaneous in-flight async ops to <= 8 (AGX_MAX_PENDING). */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &agx2_key;
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->m5_hoist_ra_cap = AGX_HOIST_RA_CAP_TIER_SAFE;
+
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 12; ++i) {
+         agx_index v = load(b, agx_immediate(i * 4), false);
+         acc = agx_fadd(b, acc, v);
+      }
+      agx_unit_test(b, acc);
+
+      EXPECT_TRUE(agx_hoist_loads(b->shader));
+      unsigned loads_before_first_fadd = 0;
+      agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+         if (I->op == AGX_OPCODE_FADD)
+            break;
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            loads_before_first_fadd++;
+      }
+      EXPECT_GT(loads_before_first_fadd, 1u);
+      EXPECT_LE(loads_before_first_fadd, 8u);
+      agx_validate(b->shader, "agx2 hoist async in-flight cap");
+   }
+
+   /* 4. End-to-end AGX2 (G13G) VS and FS compile of 20 chained vec4 loads
+    *    preserves full 1024-thread occupancy and zero spills/scratch. */
+   for (mesa_shader_stage stage : {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
+      SCOPED_TRACE(stage);
+      agx_shader_info info = {};
+      compile_agx3_chained_loads(AGX_CHIP_G13G, stage, 20, &info);
+      EXPECT_EQ(info.stats.spills, 0u);
+      EXPECT_EQ(info.stats.fills, 0u);
+      EXPECT_EQ(info.scratch_size, 0u);
+      EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads,
+                1024u);
+   }
 }

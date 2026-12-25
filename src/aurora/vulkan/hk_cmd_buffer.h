@@ -9960,6 +9960,12 @@ bool hk_dependency_needs_cache_flush(const struct hk_cmd_buffer *cmd,
                                      const VkDependencyInfo *info);
 bool hk_dependency_needs_cdm_cache_flush(const struct hk_cmd_buffer *cmd,
                                          const VkDependencyInfo *info);
+bool hk_dependency_reads_only(const struct hk_cmd_buffer *cmd,
+                              const VkDependencyInfo *info, bool gfx_work);
+bool hk_dependency_has_host_dst_stage(const VkDependencyInfo *info);
+bool hk_dependency_has_qf_transfer_or_pnext(const VkDependencyInfo *info);
+uint16_t hk_dependency_chain_links(const VkDependencyInfo *dep, uint16_t from,
+                                   bool *fetch);
 
 /* Record a non-native pipeline barrier against the open compute stream.
  * Returns true when the caller must end the open compute stream (non-AGX2
@@ -11689,7 +11695,10 @@ hk_dispatch_with_local_size(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (non_compute_or_meta) {
          cmd->state.cs.cdm_barrier_full_needed = true;
          cmd->state.cs.cdm_barrier_war_only = false;
-      } else if (needs_full_barrier && cs->pending_ssbo_image_flush) {
+      } else if (needs_full_barrier &&
+                 (cs->pending_ssbo_image_flush ||
+                  cs->pending_gfx_visibility_flush ||
+                  cs->pending_xfer_visibility_flush)) {
          cmd->state.cs.cdm_barrier_pending = true;
          cmd->state.cs.cdm_barrier_full_needed = true;
          cmd->state.cs.cdm_barrier_war_only = false;
