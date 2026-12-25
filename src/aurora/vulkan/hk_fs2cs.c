@@ -1062,6 +1062,8 @@ fs2cs_views_may_alias(const struct hk_image_view *va,
    return a_lo < b_hi && b_lo < a_hi;
 }
 
+#define FS2CS_BLOCK_REJECT_TXD_LARGE (UINT64_C(1) << 39)
+
 static inline uint64_t
 fs2cs_block_reject_sig(uint64_t vs_id, unsigned rt_count,
                        const enum hk_fs2cs_block_fmt fmts[HK_FS2CS_MAX_RTS],
@@ -1378,14 +1380,6 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
          return false;
       }
-      const bool fs_ok =
-         render->color_att_count == 1
-            ? hk_fs2cs_block_store_fs_ok(fs->b.info.nr_gprs)
-            : hk_fs2cs_block_store_2mrt_fs_ok(fs->b.info.nr_gprs);
-      if (!fs_ok) {
-         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
-         return false;
-      }
    }
    /* Early pixel-budget check before copying saved_dyn so oversized passes
     * fall straight through to the normal VDM path without mid-pass flush cost.
@@ -1413,6 +1407,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
     * with compressed siblings (issue #3426). Blended / partial-mask RMW,
     * >2-tri draws, instanced draws, and multi-draw passes execute through
     * the ordered multi-triangle loop. */
+   uint64_t block_reject_sig = 0;
    if (any_block_store) {
       const bool ra_aligned = hk_g17p_block_upload_region_aligned(
          rt_w, rt_h, ra_x0, ra_y0, (uint32_t)(ra_x1 - ra_x0),
@@ -1439,13 +1434,24 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    }
    const bool multi_tri = fs2cs_needs_multi_tri(
       topo, count, instance_count, num_tris, indexed, rt_dst_mask != 0);
-   if (any_block_store &&
-       fs2cs_block_reject_hit(
-          fs, fs2cs_block_reject_sig(vs->fs2cs_id, render->color_att_count,
-                                     rt_block_fmts, rt_dst_mask, rt_blend_mask,
-                                     multi_tri))) {
-      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
-      return false;
+   if (any_block_store) {
+      const bool fs_ok =
+         render->color_att_count == 1
+            ? hk_fs2cs_block_store_fs_ok_for_chip(dev->dev.chip,
+                                                  fs->b.info.nr_gprs,
+                                                  multi_tri)
+            : hk_fs2cs_block_store_2mrt_fs_ok(fs->b.info.nr_gprs);
+      if (!fs_ok) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
+         return false;
+      }
+      block_reject_sig = fs2cs_block_reject_sig(
+         vs->fs2cs_id, render->color_att_count, rt_block_fmts, rt_dst_mask,
+         rt_blend_mask, multi_tri);
+      if (fs2cs_block_reject_hit(fs, block_reject_sig)) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
+         return false;
+      }
    }
    int32_t disp_x0, disp_y0, disp_x1, disp_y1;
    if (any_load_clear) {
@@ -1477,6 +1483,12 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       return false;
    }
    const uint64_t pixels = (uint64_t)disp_w * (uint64_t)disp_h;
+   if (any_block_store && pixels > 65536u &&
+       fs2cs_block_reject_hit(fs, block_reject_sig |
+                                     FS2CS_BLOCK_REJECT_TXD_LARGE)) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_TXD);
+      return false;
+   }
    if (draw_idx > 0) {
       if (pixels > HK_FS2CS_MULTIDRAW_MAX_PIXELS) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
@@ -1523,6 +1535,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    cmd->state.fs2cs.pending = true;
    cmd->state.fs2cs.merge_follows = false;
    cmd->state.fs2cs.stream_follows = false;
+   cmd->state.fs2cs.compute_follows = false;
    cmd->state.fs2cs.indexed = indexed;
    cmd->state.fs2cs.count = count;
    cmd->state.fs2cs.instance_count = instance_count;
@@ -1981,6 +1994,7 @@ hk_fs2cs_release_end_slow(struct hk_cmd_buffer *cmd,
 
    p->merge_follows =
       next && hk_pass_merge_expected(cmd, &cmd->vk.cmd_queue, next);
+   p->compute_follows = compute_follows;
    p->stream_follows =
       compute_follows ||
       (next && fs2cs_may_follow(hk_cmd_buffer_device(cmd), next));
@@ -2281,6 +2295,7 @@ struct fs2cs_prepared_draw {
    struct hk_lazy_twin_ref *vs_ref;
    struct hk_lazy_twin_ref *fs_ref;
    bool state_captured;
+   bool rolled_heavy;
    bool any_agx2_compressed;
    bool rt_agx2_compressed[HK_FS2CS_MAX_RTS];
    uint64_t read_bloom;
@@ -2514,13 +2529,6 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
          goto out;
       }
-      const bool fs_ok =
-         rt_count == 1 ? hk_fs2cs_block_store_fs_ok(p->fs->b.info.nr_gprs)
-                       : hk_fs2cs_block_store_2mrt_fs_ok(p->fs->b.info.nr_gprs);
-      if (!fs_ok) {
-         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
-         goto out;
-      }
    }
    /* Compute render area, scissor, viewport, and dispatch grid BEFORE packing
     * descriptors or compiling so oversized passes skip all work and AGX3B
@@ -2575,23 +2583,7 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
       goto out;
    }
-   /* Quick upper-bound check before compiling/uploading shaders; the exact
-    * stream-sharing limit (incorporating can_coalesce across all draws) is
-    * enforced in hk_fs2cs_execute_pending(). */
-   const bool may_share_stream =
-      hk_fs2cs_cs_coalesceable(cmd->current_cs.cs) ||
-      cmd->state.fs2cs.stream_follows;
-   const uint64_t chip_max_px =
-      hk_fs2cs_max_pixels_for_stream(dev->dev.chip, may_share_stream);
-   const uint64_t max_px = draw_count > 1
-                              ? MIN2(HK_FS2CS_MULTIDRAW_MAX_PIXELS, chip_max_px)
-                              : chip_max_px;
    const uint64_t disp_px = (uint64_t)disp_w * (uint64_t)disp_h;
-   if (disp_px > max_px) {
-      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
-      goto out;
-   }
-   p->disp_px = disp_px;
 
    /* For AGX3B compressed block-store, each 16x16 WG writes a full 32x32 tile
     * through IMGWBLK (clipped at mip_w/mip_h by PBE). Preserve untouched
@@ -2627,6 +2619,55 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
 
    const bool multi_tri = fs2cs_needs_multi_tri(
       topo, count, instance_count, num_tris, indexed, any_dst_read);
+   if (use_block_store) {
+      const bool fs_ok =
+         rt_count == 1
+            ? hk_fs2cs_block_store_fs_ok_for_chip(
+                 dev->dev.chip, p->fs->b.info.nr_gprs, multi_tri)
+            : hk_fs2cs_block_store_2mrt_fs_ok(p->fs->b.info.nr_gprs);
+      if (!fs_ok) {
+         fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
+         goto out;
+      }
+      key.roll_block_fast_loop =
+         hk_fs2cs_block_store_roll_fast_loop(dev->dev.chip, rt_count, multi_tri,
+                                             p->fs->b.info.nr_gprs)
+            ? 1
+            : 0;
+   }
+
+   /* Compute read-image scope before compiling so rolled-heavy >65536-px draws
+    * run the exact stream-reuse check and refuse before compiling or uploading
+    * when they cannot coalesce into open_cs and no compute dispatch follows. */
+   hk_fs2cs_read_img_scope(cmd, p->vs, p->fs, &p->read_bloom,
+                           &p->cdm_ro_stages);
+   const bool may_share_stream =
+      hk_fs2cs_cs_coalesceable(cmd->current_cs.cs) ||
+      cmd->state.fs2cs.stream_follows;
+   const bool rolled_heavy = key.roll_block_fast_loop != 0;
+   bool rolled_shares_stream = cmd->state.fs2cs.compute_follows;
+   if (rolled_heavy && draw_count == 1 && !rolled_shares_stream &&
+       hk_fs2cs_cs_coalesceable(cmd->current_cs.cs)) {
+      struct hk_cs *vdm_cs = cmd->current_cs.gfx;
+      uint64_t rb = p->read_bloom;
+      if (p->cdm_ro_stages && vdm_cs)
+         rb |= vdm_cs->sync.read_img_bloom;
+      rolled_shares_stream = hk_sync_can_reuse_fs2cs_cs_bloom(
+         cmd, vdm_cs, cmd->current_cs.cs, rb, p->cdm_ro_stages, NULL);
+   }
+   const uint64_t chip_max_px = hk_fs2cs_block_store_max_pixels(
+      dev->dev.chip, rolled_heavy ? rolled_shares_stream : may_share_stream,
+      rolled_heavy);
+   const uint64_t max_px = draw_count > 1
+                              ? MIN2(HK_FS2CS_MULTIDRAW_MAX_PIXELS, chip_max_px)
+                              : chip_max_px;
+   if (disp_px > max_px) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
+      goto out;
+   }
+   p->disp_px = disp_px;
+   p->rolled_heavy = rolled_heavy;
+
    key.num_verts = multi_tri ? HK_FS2CS_NUM_VERTS_MULTI_TRI : (uint8_t)count;
    key.needs_dst_read = any_dst_read ? 1 : 0;
    key.raw_tex_desc = (agx2 && any_dst_read) ? 1 : 0;
@@ -2679,6 +2720,19 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       goto out;
    }
 
+   uint64_t block_reject_sig = 0;
+   if (use_block_store) {
+      uint8_t dst_mask = 0, blend_mask = 0;
+      for (unsigned i = 0; i < rt_count; ++i) {
+         if (rt_needs_dst[i])
+            dst_mask |= BITFIELD_BIT(i);
+         if (key.rts[i].blend_enable)
+            blend_mask |= BITFIELD_BIT(i);
+      }
+      block_reject_sig = fs2cs_block_reject_sig(
+         p->vs->fs2cs_id, rt_count, rt_block_fmts, dst_mask, blend_mask,
+         multi_tri);
+   }
    bool uses_txd = false;
    struct hk_shader *fs2cs_cs =
       hk_fs2cs_get_or_compile(dev, p->vs, p->fs, &key, &uses_txd);
@@ -2692,25 +2746,17 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
    if (!fs2cs_cs || !fs2cs_cs->only_linked || fs2cs_cs->data_size != 0 ||
        (!agx2 && any_dst_read && !fs2cs_cs->info.agx3_indexed_sampler_valid) ||
        block_cs_failed) {
-      if (block_cs_failed) {
-         uint8_t dst_mask = 0, blend_mask = 0;
-         for (unsigned i = 0; i < rt_count; ++i) {
-            if (rt_needs_dst[i])
-               dst_mask |= BITFIELD_BIT(i);
-            if (key.rts[i].blend_enable)
-               blend_mask |= BITFIELD_BIT(i);
-         }
-         fs2cs_block_reject_note(
-            p->fs, fs2cs_block_reject_sig(p->vs->fs2cs_id, rt_count,
-                                          rt_block_fmts, dst_mask, blend_mask,
-                                          multi_tri));
-      }
+      if (use_block_store && fs2cs_cs)
+         fs2cs_block_reject_note(p->fs, block_reject_sig);
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_COMPILE);
       goto out;
    }
    /* Shaders whose fast branch fell back to 1/4-rate txd/quad-shuffle only beat
     * hardware 3D on small targets (<= 256x256); refuse them on large targets. */
    if (uses_txd && disp_px > 65536u) {
+      if (use_block_store)
+         fs2cs_block_reject_note(p->fs,
+                                 block_reject_sig | FS2CS_BLOCK_REJECT_TXD_LARGE);
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_TXD);
       goto out;
    }
@@ -2898,8 +2944,6 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
    p->any_agx2_compressed = any_agx2_compressed;
    memcpy(p->rt_agx2_compressed, rt_agx2_compressed,
           sizeof(rt_agx2_compressed));
-   hk_fs2cs_read_img_scope(cmd, p->vs, p->fs, &p->read_bloom,
-                           &p->cdm_ro_stages);
    ok = true;
 
 out:
@@ -3093,14 +3137,20 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
                                        cdm_ro_stages, &overlaps_open_cs);
 
    /* The dispatch saves more time in a stream with other work, so it may cover
-    * more pixels there. */
+    * more pixels there. Rolled heavy block-store passes require proven
+    * coalescing or a following compute dispatch (never speculative
+    * fs2cs_may_follow()) to exceed their 256x256 standalone budget. */
    const bool shares_stream = can_coalesce || cmd->state.fs2cs.stream_follows;
-   const uint64_t chip_stream_max_px =
-      hk_fs2cs_max_pixels_for_stream(dev->dev.chip, shares_stream);
-   const uint64_t stream_max_px =
-      draw_count > 1 ? MIN2(HK_FS2CS_MULTIDRAW_MAX_PIXELS, chip_stream_max_px)
-                     : chip_stream_max_px;
+   const bool heavy_shares_stream =
+      can_coalesce || cmd->state.fs2cs.compute_follows;
    for (uint32_t d = 0; d < draw_count; ++d) {
+      const uint64_t chip_stream_max_px = hk_fs2cs_block_store_max_pixels(
+         dev->dev.chip,
+         prep[d].rolled_heavy ? heavy_shares_stream : shares_stream,
+         prep[d].rolled_heavy);
+      const uint64_t stream_max_px =
+         draw_count > 1 ? MIN2(HK_FS2CS_MULTIDRAW_MAX_PIXELS, chip_stream_max_px)
+                        : chip_stream_max_px;
       if (prep[d].disp_px > stream_max_px) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
          return false;

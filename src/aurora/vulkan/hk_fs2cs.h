@@ -235,7 +235,9 @@ struct hk_fs2cs_key {
    uint8_t pbe_set;             /* descriptor set slot carrying RT PBEs (+ texs) */
    uint8_t block_fmt;           /* RT0 enum hk_fs2cs_block_fmt (0 = scalar PBE) */
    uint8_t block_fmt1;          /* RT1 enum hk_fs2cs_block_fmt (0 = scalar PBE) */
-   uint8_t no_compute_cprog;    /* 1 when device lacks compute CProg preambles */
+   uint8_t no_compute_cprog : 1;     /* 1 when device lacks compute CProg preambles */
+   uint8_t roll_block_fast_loop : 1; /* 1 to keep AGX3B block-store quadrant loops rolled */
+   uint8_t _pad_blk : 6;
    struct hk_fs2cs_rt_key rts[HK_FS2CS_MAX_RTS];
 };
 
@@ -269,7 +271,8 @@ hk_fs2cs_pack_canonical_key(const struct hk_fs2cs_key *key, uint8_t *out,
                             key->legacy_vbo != 0, key->no_tex_extent_spare != 0,
                             key->vbo_robustness, key->rt_count, key->pbe_set,
                             key->block_fmt, key->block_fmt1,
-                            key->no_compute_cprog != 0);
+                            key->no_compute_cprog != 0,
+                            key->roll_block_fast_loop != 0);
    p += HK_FS2CS_PREFUSION_HEADER_BYTES;
 
    if (key->attribs_read != 0) {
@@ -353,6 +356,7 @@ struct hk_fs2cs_pending {
     * that shares a compute stream with the dispatch. */
    bool merge_follows;
    bool stream_follows;
+   bool compute_follows;
    /* The subpass that ended, if it was one of a render pass object. */
    struct vk_render_pass *held_render_pass;
    uint32_t held_subpass_idx;
@@ -471,19 +475,70 @@ hk_fs2cs_block_layout(const struct hk_fs2cs_key *key,
 }
 
 /* AGX3B 32x32 block-store FS2CS evaluates four 16x16 quadrants per thread
- * with all four outputs live across a barrier before IMGWBLK. Heavy fragment
- * shaders lose occupancy or spill in that wrapper and run faster on the native
- * hardware 3D tile path. Two-RT block-store passes hold outputs for both RTs
- * across quadrants, so keep a tighter pre-compile FS GPR cap while preserving
- * the same 104-GPR full-occupancy, zero-spill post-compile gate. */
-#define HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS      48u
-#define HK_FS2CS_BLOCK_STORE_2MRT_MAX_FS_GPRS 32u
-#define HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS      104u
+ * with all four outputs live across a barrier before IMGWBLK.
+ *
+ * - On G15 (no compute CProg preambles), uniform setup stays in GPRs across a
+ *   rolled loop, so keep the 48-GPR pre-compile cap and unrolled fast loop.
+ * - On compute-CProg AGX3B chips (G16/G17P), uniform VS setup and affine
+ *   varying planes hoist into uniform registers. Single-RT, non-multi-tri
+ *   fragment shaders that fit the 1024-thread full-occupancy tier (<= 104 GPRs,
+ *   e.g., multi-tap blurs/TAA/prefilters that expand register use to hide
+ *   texture latency) are admitted with a rolled 4-quadrant loop (keeping
+ *   <= 48-GPR shaders unrolled) and still gated strictly by the 104-GPR,
+ *   zero-spill CS check. Multi-triangle draws keep the 48-GPR cap because they
+ *   re-run the VS per pixel per triangle and already roll their loops.
+ * - Standalone (non-coalesced, non-compute-followed) passes using the rolled
+ *   >48-GPR path are capped at 256x256 (kick-latency-bound targets) so large
+ *   standalone heavy shaders stay on hardware 3D without extra cold compiles or
+ *   rolled-loop overhead.
+ * - Two-RT block-store passes hold outputs for both RTs across quadrants, so
+ *   keep the tighter 32-GPR pre-compile cap there. */
+#define HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS                 48u
+#define HK_FS2CS_BLOCK_STORE_CPROG_MAX_FS_GPRS           104u
+#define HK_FS2CS_BLOCK_STORE_2MRT_MAX_FS_GPRS            32u
+#define HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS                 104u
+#define HK_FS2CS_BLOCK_STORE_HEAVY_STANDALONE_MAX_PIXELS (256u * 256u)
+
+static inline unsigned
+hk_fs2cs_block_store_max_fs_gprs(enum agx_chip chip)
+{
+   return agx_chip_native_agx3(chip) && !agx_chip_native_g15(chip)
+             ? HK_FS2CS_BLOCK_STORE_CPROG_MAX_FS_GPRS
+             : HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS;
+}
 
 static inline bool
 hk_fs2cs_block_store_fs_ok(unsigned nr_gprs)
 {
    return nr_gprs <= HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS;
+}
+
+static inline bool
+hk_fs2cs_block_store_fs_ok_for_chip(enum agx_chip chip, unsigned nr_gprs,
+                                    bool multi_tri)
+{
+   return nr_gprs <= (multi_tri ? HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS
+                                : hk_fs2cs_block_store_max_fs_gprs(chip));
+}
+
+static inline bool
+hk_fs2cs_block_store_roll_fast_loop(enum agx_chip chip, unsigned rt_count,
+                                    bool multi_tri, unsigned fs_nr_gprs)
+{
+   return rt_count == 1 && !multi_tri && agx_chip_native_agx3(chip) &&
+          !agx_chip_native_g15(chip) &&
+          fs_nr_gprs > HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS;
+}
+
+static inline uint64_t
+hk_fs2cs_block_store_max_pixels(enum agx_chip chip, bool shares_stream,
+                                bool rolled_heavy)
+{
+   const uint64_t base = hk_fs2cs_max_pixels_for_stream(chip, shares_stream);
+   if (rolled_heavy && !shares_stream)
+      return MIN2(base,
+                  (uint64_t)HK_FS2CS_BLOCK_STORE_HEAVY_STANDALONE_MAX_PIXELS);
+   return base;
 }
 
 static inline bool

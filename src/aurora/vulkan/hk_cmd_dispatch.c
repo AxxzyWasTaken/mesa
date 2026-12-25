@@ -12687,6 +12687,19 @@ hk_patch_fs2cs_lazy_twin_site(struct hk_device *dev,
    if (agx2 && twin_key.needs_dst_read && !twin_key.raw_tex_desc)
       return false;
 
+   if (hk_fs2cs_key_uses_block_store(&twin_key)) {
+      /* Never reject a lazy twin on performance GPR caps (the VDM stream is
+       * already retired, so failing here turns into device loss). Only update
+       * roll_block_fast_loop to match the promoted FS so heavy twins stay
+       * rolled instead of expanding 4x. */
+      const bool multi_tri =
+         twin_key.num_verts == HK_FS2CS_NUM_VERTS_MULTI_TRI;
+      twin_key.roll_block_fast_loop =
+         hk_fs2cs_block_store_roll_fast_loop(dev->dev.chip, twin_key.rt_count,
+                                             multi_tri, fs_s->b.info.nr_gprs)
+            ? 1
+            : 0;
+   }
    struct hk_shader *s =
       hk_fs2cs_get_or_compile(dev, vs_s, fs_s, &twin_key, NULL);
    struct hk_linked_shader *linked = s ? s->only_linked : NULL;
