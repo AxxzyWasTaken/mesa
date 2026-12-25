@@ -206,6 +206,8 @@ struct hk_descriptor_set {
    uint64_t vs_img_alias_state;
    bool vs_img_unsafe;
    bool gfx_img_unsafe;
+   /* Allocated element capacity of storage_backings for reuse across pool resets. */
+   uint32_t storage_backing_cap;
    /* Like gfx_img_unsafe, but set only for unsafe VkImageView descriptors
     * (not VkBufferView texel buffers, which cannot alias non-aliasable optimal
     * render attachments). */
