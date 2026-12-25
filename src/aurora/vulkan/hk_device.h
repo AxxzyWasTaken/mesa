@@ -201,6 +201,12 @@ struct hk_device {
     * whole tiles an earlier render stores waits for it in its fragment half
     * alone (hk_sync.h, tile hazards). */
    bool load_hazard_frag;
+   /* The kernel additionally guarantees partial renders stay ordered behind
+    * frag_prior_compute (DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS): a
+    * whole-tile render after a whole-tile compute fill waits for the fill in
+    * its fragment half alone (hk_sync.h, tile hazards). Clear on drm/asahi
+    * and on legacy drm/aurora kernels that predate the bit. */
+   bool load_hazard_frag_cdm;
    /* With host_alias.dynamic: live resources through which memory has or
     * may have a second GPU address (hk_device_alias_get()), atomic: buffers
     * and image planes with an address of their own, fd and dma-buf imports,

@@ -62,10 +62,8 @@ fixture_init(struct root_upload_fixture *f, uint8_t fill_byte)
    memset(f, 0, sizeof(*f));
    const size_t root_mem_size = 64 * 1024;
    f->root_mem = malloc(root_mem_size);
-   f->vs_api = calloc(1, sizeof(struct hk_api_shader) +
-                            (HK_VS_VARIANT_HW + 1) * sizeof(struct hk_shader));
-   f->fs_api = calloc(1, sizeof(struct hk_api_shader) +
-                            sizeof(struct hk_shader));
+   f->vs_api = calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+   f->fs_api = calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
    CHECK(f->root_mem && f->vs_api && f->fs_api);
    memset(f->root_mem, fill_byte, root_mem_size);
 

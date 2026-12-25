@@ -2999,6 +2999,7 @@ hk_queue_restart_sync(struct hk_queue *queue)
    const bool precise_tile_evictions = queue->sync.precise_tile_evictions;
    const bool direct_single_footprints = queue->sync.direct_single_footprints;
    const bool load_hazard_frag = queue->sync.load_hazard_frag;
+   const bool load_hazard_frag_cdm = queue->sync.load_hazard_frag_cdm;
    const bool ta_waits_previous = queue->sync.ta_waits_previous;
 
    memset(&queue->sync, 0, sizeof(queue->sync));
@@ -3009,6 +3010,7 @@ hk_queue_restart_sync(struct hk_queue *queue)
    queue->sync.precise_tile_evictions = precise_tile_evictions;
    queue->sync.direct_single_footprints = direct_single_footprints;
    queue->sync.load_hazard_frag = load_hazard_frag;
+   queue->sync.load_hazard_frag_cdm = load_hazard_frag_cdm;
    queue->sync.ta_waits_previous = ta_waits_previous;
    /* The submission that starts it waits for all sibling work too. */
    memset(queue->sib.submitted[0], 0, sizeof(queue->sib.submitted[0]));
@@ -19537,6 +19539,7 @@ hk_queue_create(struct hk_device *dev,
    queue->sync.precise_tile_evictions = true;
    queue->sync.direct_single_footprints = true;
    queue->sync.load_hazard_frag = dev->load_hazard_frag;
+   queue->sync.load_hazard_frag_cdm = dev->load_hazard_frag_cdm;
    queue->sync.ta_waits_previous =
       dev->dev.aurora_v2 &&
       agx_aurora_v2_tiling_waits_previous(&dev->dev.aurora_v2->info);

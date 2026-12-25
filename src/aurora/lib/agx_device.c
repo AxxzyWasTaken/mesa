@@ -1555,6 +1555,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
    }
 
    memset(&dev->params, 0, sizeof(dev->params));
+   dev->ordered_partial_renders_compute = false;
    params_size = dev->ops.get_params(dev, &dev->params, sizeof(dev->params));
    if (params_size <= 0) {
       fprintf(stderr, "Failed to query AGX device parameters: %m\n");

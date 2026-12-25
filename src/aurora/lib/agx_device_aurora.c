@@ -258,14 +258,17 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
    /* Partial renders ordered behind the fragment work a render's fragment
     * half waits for: either advertised explicitly by the kernel
     * (DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS: Classic kernels with explicit
-    * FS-ring prior barriers and HAL300/HAL400 kernels) or implied on legacy
-    * HAL300 kernels that predate the feature bit (m5_commands). Older Classic
-    * kernels without the bit and HAL200 kernels leave it clear, keeping
-    * Borealis conservative on tile hazards in both halves
-    * (hk_device::load_hazard_frag, unordered_partial_renders). */
+    * FS-ring prior barriers and HAL300/HAL400 kernels, covering both
+    * frag_prior_render and frag_prior_compute) or implied for render priors on
+    * legacy HAL300 kernels that predate the feature bit (m5_commands). Older
+    * Classic kernels without the bit and HAL200 kernels leave both clear,
+    * keeping Borealis conservative on tile hazards in both halves
+    * (hk_device::load_hazard_frag, hk_device::load_hazard_frag_cdm,
+    * unordered_partial_renders). */
    const bool m5_commands = agx_aurora_v2_m5_commands(&info);
-   if ((info.feat_compat & DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS) ||
-       m5_commands)
+   dev->ordered_partial_renders_compute =
+      (info.feat_compat & DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS) != 0;
+   if (dev->ordered_partial_renders_compute || m5_commands)
       f |= DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
    /* As stock reports them: AS builds and mesh output where the kernel takes
     * AS_BUILD and keeps mesh renders apart (Classic, HAL200), whole-attachment

@@ -1397,6 +1397,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
     * this into their submission tracking when they are created. */
    dev->load_hazard_frag = dev->dev.params.features &
                            DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS;
+   dev->load_hazard_frag_cdm = dev->load_hazard_frag &&
+                               dev->dev.ordered_partial_renders_compute;
 
    /* Splitting a long submission lets the GPU start work from the first ioctl
     * while the kernel validates later ioctls, so a profile may cap batch size.

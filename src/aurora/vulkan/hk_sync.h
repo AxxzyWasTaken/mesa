@@ -1224,10 +1224,11 @@ struct hk_sync_state {
    uint8_t pass_fp_count;
    bool pass_fp_exact;
    struct hk_cs *pass_tile_wait[HK_SYNC_NUM_SQ];
-   /* The latest earlier render that only the fragment half waits for: it
-    * shares only whole tiles with the instance, which loads them
-    * (hk_sync_queue::load_hazard_frag). */
-   struct hk_cs *pass_tile_wait_frag;
+   /* The latest earlier render or compute fill per subqueue that only the
+    * fragment half waits for: it shares only whole tiles with the instance
+    * (hk_sync_queue::load_hazard_frag for VDM,
+    * hk_sync_queue::load_hazard_frag_cdm for CDM). */
+   struct hk_cs *pass_tile_wait_frag[HK_SYNC_NUM_SQ];
    /* Latest earlier VDM render whose attachment overlaps this pass instance
     * across a deferred COLOR_ATTACHMENT_OUTPUT -> COLOR_ATTACHMENT_OUTPUT
     * memory barrier. */
@@ -1400,6 +1401,11 @@ struct hk_sync_queue {
     * tiles an earlier render stores waits for it in its fragment half alone
     * (hk_sync.h, tile hazards). */
    bool load_hazard_frag;
+   /* The kernel additionally guarantees partial renders stay ordered behind
+    * frag_prior_compute (DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS), so a
+    * whole-tile render after a whole-tile compute fill waits in its fragment
+    * half alone. */
+   bool load_hazard_frag_cdm;
    /* Tiling that names any render waits for the previous render of the queue
     * (agx_aurora_v2_tiling_waits_previous()). */
    bool ta_waits_previous;
@@ -1434,11 +1440,11 @@ struct hk_sync_queue {
    uint64_t ta_cdm_cover;
    uint64_t ta_cdm_cover_at;
    uint64_t recent_max, evicted;
-   /* The latest points of dropped render-subqueue footprints, of dropped
-    * partial-tile ones among them, and of dropped compute-subqueue ones
+   /* The latest points of dropped render-subqueue and compute-subqueue
+    * footprints, and of dropped partial-tile ones among each
     * (recent_conflict()). evicted is the largest of evicted_vdm and
     * evicted_cdm. */
-   uint64_t evicted_vdm, evicted_vdm_partial, evicted_cdm;
+   uint64_t evicted_vdm, evicted_vdm_partial, evicted_cdm, evicted_cdm_partial;
    uint64_t recent_last_point;
    uint64_t last_preserve, evicted_preserve;
    uint64_t recent_vdm_att_evicted;
@@ -2036,6 +2042,8 @@ void hk_sync_pass_prune_zs_footprints(struct hk_cmd_buffer *cmd);
 
 /* hk_device::load_hazard_frag, false without a device (unit fixtures). */
 bool hk_sync_load_hazard_frag(const struct hk_device *dev);
+/* hk_device::load_hazard_frag_cdm, false without a device (unit fixtures). */
+bool hk_sync_load_hazard_frag_cdm(const struct hk_device *dev);
 /* An empty render `from` of the open pass instance is replaced by the compute
  * fills recorded after the position `after` of the control stream list: they
  * take over its waits and its place in the instance's footprints. */
