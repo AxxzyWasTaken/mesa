@@ -17487,6 +17487,23 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       }
    }
 
+   /* Factor self-linear and shared-weight linear blends on non-position
+    * stages (fragment and compute). */
+   if ((nir->info.stage == MESA_SHADER_FRAGMENT ||
+        nir->info.stage == MESA_SHADER_COMPUTE) &&
+       !graphics_kernel && !nir->info.internal) {
+      bool factored_blends = false;
+      NIR_PASS(factored_blends, nir, agx_nir_opt_factor_blends);
+      if (factored_blends) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+      }
+   }
+
    /* The scale has collected its constant factors now. */
    if (agx3_compute_math) {
       bool centers = false;
