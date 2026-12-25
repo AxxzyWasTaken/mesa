@@ -726,17 +726,19 @@ agx_is_reg_layer_array_publication(const agx_instr *I)
    return agx_is_array_publication(I) && I->nr_srcs == 4;
 }
 
-/* Whether an AGX3B 2D sample, plain or of layer 0, takes its level or bias
+/* Whether an AGX3B 2D/3D sample, plain or of layer 0, takes its level or bias
  * from the finished word at bank + 6 (AGX_TEXTURE_FLAG_LEVEL_WORD), or a
  * publication's third source is that word. The publication has the shape of a
  * 2D array's in both cases. */
 static inline bool
 agx3b_has_level_word(const agx_instr *I)
 {
-   return (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
-           I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3) &&
-          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY) &&
-          I->memory_is_packed;
+   return I->memory_is_packed &&
+          ((I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+            (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
+             I->dim == AGX_DIM_3D)) ||
+           (I->op == AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 &&
+            (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY)));
 }
 
 static inline uint32_t
@@ -1672,8 +1674,9 @@ agx3_image_write_low_source(unsigned s)
    return s != 2 && s != 3;
 }
 
-/* A standalone layer occupies a whole sampler word. A register level,
- * minimum or dynamic offset needs its own bits of the same word.
+/* A standalone layer occupies a whole sampler word, or is already folded into
+ * an AGX3B packed level word (layer 0). A register level, minimum or dynamic
+ * offset needs its own bits of the same word.
  */
 static inline bool
 agx3_standalone_layer(const agx_instr *I)
@@ -1684,7 +1687,8 @@ agx3_standalone_layer(const agx_instr *I)
            ((I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
              I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS ||
              I->lod_mode == AGX_LOD_MODE_LOD_MIN) &&
-            I->src[1].type == AGX_INDEX_IMMEDIATE));
+            (I->src[1].type == AGX_INDEX_IMMEDIATE ||
+             agx3b_has_level_word(I))));
 }
 
 /* An AGX3C 2D or 3D sample that reads its level or bias as an unpacked half.
@@ -1786,7 +1790,8 @@ const agx_instr *agx3_m5_next_array_sample(const agx_block *block,
 const agx_instr *agx3_m5_next_sample_xy(const agx_block *block,
                                         const agx_instr *sample,
                                         bool allow_interleaved,
-                                        bool allow_packed_level);
+                                        bool allow_packed_level,
+                                        bool allow_unpacked_level);
 bool agx3_m5_banked_2d_grad(const agx_instr *I);
 bool agx3_m5_banked_explicit_3d(const agx_instr *I);
 const agx_instr *agx3_m5_next_grad_sample(const agx_block *block,
@@ -1794,6 +1799,7 @@ const agx_instr *agx3_m5_next_grad_sample(const agx_block *block,
                                           bool allow_interleaved,
                                           bool *reuse_grad_out);
 bool agx3_fuse_fma_texture_publications(agx_context *ctx);
+bool agx3_cleanup_single_use_texture_publications(agx_context *ctx);
 bool agx3_fuse_inline_staging(agx_context *ctx);
 bool agx3_hoist_pixel_independent(agx_context *ctx);
 bool agx3_shrink_pixel_locks(agx_context *ctx);

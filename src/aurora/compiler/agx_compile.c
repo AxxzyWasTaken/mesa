@@ -24276,6 +24276,7 @@ after_schedule:
    }
 
    AGX_PASS(ctx, agx3_fuse_fma_texture_publications);
+   AGX_PASS(ctx, agx3_cleanup_single_use_texture_publications);
    AGX_PASS(ctx, agx3_fuse_inline_staging);
 
    if (!agx3_tile_store_payloads_fit(ctx)) {

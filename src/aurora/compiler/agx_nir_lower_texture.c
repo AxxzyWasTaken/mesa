@@ -4495,7 +4495,7 @@ enum level_uniform {
 };
 
 /* What the texture instruction reading `src` does with it: a level or a bias
- * agx3_lower_scalar_texture_publications() can stage as a word, or else. */
+ * that AGX3B can stage at bank + 6 as a finished word, or else. */
 static enum level_uniform
 level_uniform_use(nir_src *src)
 {
@@ -4504,8 +4504,11 @@ level_uniform_use(nir_src *src)
 
    nir_tex_instr *tex = nir_instr_as_tex(nir_src_use_instr(src));
    const bool bias = tex->op == nir_texop_txb;
-   if ((tex->op != nir_texop_txl && !bias) ||
-       tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_shadow ||
+   const bool is_2d = tex->sampler_dim == GLSL_SAMPLER_DIM_2D;
+   const bool is_3d =
+      tex->sampler_dim == GLSL_SAMPLER_DIM_3D && !tex->is_array &&
+      !tex->is_shadow;
+   if ((tex->op != nir_texop_txl && !bias) || (!is_2d && !is_3d) ||
        tex->is_sparse ||
        nir_tex_instr_src_index(tex, nir_tex_src_min_lod) >= 0 ||
        nir_tex_instr_src_index(tex, nir_tex_src_lod_bias_min_agx) >= 0)
@@ -4520,7 +4523,8 @@ level_uniform_use(nir_src *src)
       return LEVEL_UNIFORM_OTHER;
 
    nir_def *xyl = tex->src[coord].src.ssa;
-   if (xyl->num_components != (tex->is_array ? 3 : 2))
+   const unsigned want_coords = is_3d ? 3 : (tex->is_array ? 3 : 2);
+   if (xyl->num_components != want_coords)
       return LEVEL_UNIFORM_OTHER;
 
    if (tex->is_array) {
@@ -4552,8 +4556,8 @@ level_uniform_load(nir_intrinsic_instr *load, bool preamble)
  * from one staged word (pack_g17p_lod_field). A level that is the same for the
  * whole draw, such as the sampler bias D3D adds to every SampleLevel(), would
  * be moved to a register and packed by every invocation. Let the constant
- * program store the finished word, which a publication copies straight from
- * the uniform file.
+ * program store the finished word, which publications and direct-staged
+ * samples copy straight from the uniform file.
  */
 bool
 agx_nir_pack_uniform_levels(nir_shader *s)
@@ -4578,7 +4582,9 @@ agx_nir_pack_uniform_levels(nir_shader *s)
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
-            if (load->intrinsic != nir_intrinsic_load_preamble)
+            if (load->intrinsic != nir_intrinsic_load_preamble ||
+                nir_intrinsic_preamble_class(load) !=
+                   nir_preamble_class_general)
                continue;
 
             const enum level_uniform kind =
@@ -4600,47 +4606,85 @@ agx_nir_pack_uniform_levels(nir_shader *s)
    if (!any)
       return false;
 
-   /* The word needs both halves of an aligned uniform, written once. */
-   nir_intrinsic_instr *stores[AGX_NUM_UNIFORMS] = {NULL};
+   /* The word needs both halves of an aligned general uniform, with every
+    * preamble write overlapping [h, h+1] being an aligned 32x1 store to h. */
+   bool has_store[AGX_NUM_UNIFORMS] = {false};
+   bool bad_store[AGX_NUM_UNIFORMS] = {false};
    nir_foreach_block(block, preamble) {
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
-         if (store->intrinsic != nir_intrinsic_store_preamble)
+         if (store->intrinsic != nir_intrinsic_store_preamble ||
+             nir_intrinsic_preamble_class(store) != nir_preamble_class_general)
             continue;
 
          const unsigned base = nir_intrinsic_base(store);
          const nir_def *value = store->src[0].ssa;
          const unsigned halves =
             MAX2(value->bit_size / 16, 1) * value->num_components;
-         const bool word =
-            value->bit_size == 32 && value->num_components == 1 && !(base & 1);
-         for (unsigned h = base; h < MIN2(base + halves, AGX_NUM_UNIFORMS);
-              ++h) {
-            if (stores[h] || !word)
-               kinds[h] = kinds[h & ~1u] = LEVEL_UNIFORM_OTHER;
-            stores[h] = store;
+         const bool word = value->bit_size == 32 &&
+                           value->num_components == 1 && !(base & 1) &&
+                           base + 1 < AGX_NUM_UNIFORMS;
+         if (word) {
+            has_store[base] = true;
+         } else {
+            for (unsigned h = base; h < MIN2(base + halves, AGX_NUM_UNIFORMS);
+                 ++h)
+               bad_store[h] = bad_store[h & ~1u] = true;
          }
       }
    }
 
-   bool progress = false;
-   nir_builder b = nir_builder_create(preamble);
+   bool any_packed = false;
    for (unsigned h = 0; h + 1 < AGX_NUM_UNIFORMS; h += 2) {
       if ((kinds[h] != LEVEL_UNIFORM_LEVEL && kinds[h] != LEVEL_UNIFORM_BIAS) ||
-          kinds[h + 1] != LEVEL_UNIFORM_UNREAD || !stores[h]) {
+          kinds[h + 1] != LEVEL_UNIFORM_UNREAD || !has_store[h] ||
+          bad_store[h] || bad_store[h + 1]) {
          kinds[h] = LEVEL_UNIFORM_OTHER;
          continue;
       }
+      any_packed = true;
+   }
+   if (!any_packed)
+      return false;
 
-      b.cursor = nir_before_instr(&stores[h]->instr);
-      nir_def *level = nir_u2u16(&b, stores[h]->src[0].ssa);
-      nir_src_rewrite(
-         &stores[h]->src[0],
-         pack_g17p_lod_field(
-            &b, level, kinds[h] == LEVEL_UNIFORM_BIAS ? -32.0f : 0.0f, 16));
-      progress = true;
+   bool progress = false;
+   nir_builder b = nir_builder_create(preamble);
+   nir_foreach_block(block, preamble) {
+      nir_def *last_val[AGX_NUM_UNIFORMS / 2] = {NULL};
+      nir_foreach_instr_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+         if (store->intrinsic != nir_intrinsic_store_preamble ||
+             nir_intrinsic_preamble_class(store) != nir_preamble_class_general)
+            continue;
+
+         const unsigned base = nir_intrinsic_base(store);
+         if (base + 1 >= AGX_NUM_UNIFORMS || (base & 1) ||
+             (kinds[base] != LEVEL_UNIFORM_LEVEL &&
+              kinds[base] != LEVEL_UNIFORM_BIAS))
+            continue;
+
+         nir_def *orig = store->src[0].ssa;
+         if (last_val[base >> 1] == orig) {
+            /* Repeated identical store in the same block with no intervening
+             * write or preamble read of `base` is dead. */
+            nir_instr_remove(instr);
+            continue;
+         }
+         last_val[base >> 1] = orig;
+
+         b.cursor = nir_before_instr(instr);
+         nir_def *level = nir_u2u16(&b, orig);
+         nir_src_rewrite(
+            &store->src[0],
+            pack_g17p_lod_field(
+               &b, level,
+               kinds[base] == LEVEL_UNIFORM_BIAS ? -32.0f : 0.0f, 16));
+         progress = true;
+      }
    }
    if (!progress)
       return false;
@@ -4652,7 +4696,9 @@ agx_nir_pack_uniform_levels(nir_shader *s)
                if (instr->type != nir_instr_type_intrinsic)
                   continue;
                nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
-               if (load->intrinsic != nir_intrinsic_load_preamble)
+               if (load->intrinsic != nir_intrinsic_load_preamble ||
+                   nir_intrinsic_preamble_class(load) !=
+                      nir_preamble_class_general)
                   continue;
                const unsigned base = nir_intrinsic_base(load);
                if (base >= AGX_NUM_UNIFORMS || (base & 1) ||

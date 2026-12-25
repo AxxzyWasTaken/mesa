@@ -106,40 +106,87 @@ m5_preserves_staging(const agx_instr *I)
           I->dest[0].type == AGX_INDEX_REGISTER && !I->dest[0].memory;
 }
 
-/* The M5 packer can retain an ordinary XY publication without allocating a
- * separate publication slot or extending any GPR live range. Only match
- * samples that stage just XY, or XY and the same packed explicit level.
- * A comparison also publishes XY at the same base, with its reference
- * at base + 4. It can supply XY but must always stage its own reference.
- * Immediate LOD and offsets are encoded in SMP itself. */
+/* Direct uniform / 32-bit immediate source accepted by AGX3B/AGX3C
+ * copy_uniform / clr / ldimm staging. */
 static bool
-m5_xy_sample(const agx_instr *I, bool producer, bool allow_packed_level)
+m5_direct_stage_src(agx_index v)
+{
+   if (v.memory || v.abs || v.neg || v.kill || v.cache || v.discard ||
+       v.size != AGX_SIZE_32 || agx_channels(v) != 1)
+      return false;
+   if (v.type == AGX_INDEX_IMMEDIATE)
+      return true;
+   return v.type == AGX_INDEX_UNIFORM && !(v.value & 1) && v.value < 512;
+}
+
+static bool
+m5_xy_has_staged_level(const agx_instr *I)
+{
+   return (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
+           I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
+          (I->memory_is_packed || I->src[1].type != AGX_INDEX_IMMEDIATE);
+}
+
+/* The M5/AGX3B packer can retain an ordinary XY (and optional bank-6 level /
+ * bias) publication without allocating a separate publication slot or extending
+ * any GPR live range. A comparison also publishes XY at the same base, with its
+ * reference at base + 4; it can supply XY but must always stage its own
+ * reference. Immediate LOD/bias and offsets are encoded in SMP itself. */
+static bool
+m5_xy_sample(const agx_instr *I, bool producer, bool allow_packed_level,
+             bool allow_unpacked_level)
 {
    const bool split = I->agx3_split_coords;
-   return I->op == AGX_OPCODE_TEXTURE_SAMPLE && I->dim == AGX_DIM_2D &&
-          I->nr_srcs == (split ? 8 : 6) && !agx_texture_resource(I) &&
-          !I->agx3_tex_coords_staged && !I->agx3_inline_stage && !I->sparse &&
-          (!I->shadow || (producer && I->lod_mode == AGX_LOD_MODE_AUTO_LOD &&
-                          !I->offset && I->gather == AGX_GATHER_NONE)) &&
-          !I->query_lod && (!I->offset || I->offset_xyz) &&
-          I->src[0].type == AGX_INDEX_REGISTER &&
-          I->src[0].size == AGX_SIZE_32 &&
-          agx_channels(I->src[0]) == (split ? 1 : 2) &&
-          (!split || (I->src[6].type == AGX_INDEX_REGISTER &&
-                      I->src[6].size == AGX_SIZE_32 &&
-                      agx_channels(I->src[6]) == 1)) &&
-          (I->lod_mode == AGX_LOD_MODE_AUTO_LOD ||
-           (I->lod_mode == AGX_LOD_MODE_LOD_MIN &&
-            (I->src[1].type == AGX_INDEX_IMMEDIATE ||
-             (allow_packed_level && I->memory_is_packed &&
-              I->src[1].type == AGX_INDEX_REGISTER))));
+   if (I->op != AGX_OPCODE_TEXTURE_SAMPLE || I->dim != AGX_DIM_2D ||
+       I->nr_srcs != (split ? 8 : 6) || agx_texture_resource(I) ||
+       I->agx3_tex_coords_staged || I->agx3_inline_stage || I->sparse ||
+       (I->shadow && !(producer && I->lod_mode == AGX_LOD_MODE_AUTO_LOD &&
+                       !I->offset && I->gather == AGX_GATHER_NONE)) ||
+       I->query_lod || (I->offset && !I->offset_xyz))
+      return false;
+
+   const bool x_ok =
+      (split && m5_direct_stage_src(I->src[0])) ||
+      (I->src[0].type == AGX_INDEX_REGISTER && !I->src[0].memory &&
+       !I->src[0].abs && !I->src[0].neg && I->src[0].size == AGX_SIZE_32 &&
+       agx_channels(I->src[0]) == (split ? 1 : 2));
+   const bool y_ok =
+      !split || m5_direct_stage_src(I->src[6]) ||
+      (I->src[6].type == AGX_INDEX_REGISTER && !I->src[6].memory &&
+       !I->src[6].abs && !I->src[6].neg && I->src[6].size == AGX_SIZE_32 &&
+       agx_channels(I->src[6]) == 1);
+   if (!x_ok || !y_ok)
+      return false;
+
+   if (I->lod_mode == AGX_LOD_MODE_AUTO_LOD)
+      return true;
+   if (I->lod_mode != AGX_LOD_MODE_LOD_MIN &&
+       I->lod_mode != AGX_LOD_MODE_AUTO_LOD_BIAS)
+      return false;
+
+   const agx_index level = I->src[1];
+   if (!I->memory_is_packed && level.type == AGX_INDEX_IMMEDIATE)
+      return true;
+   if (allow_packed_level && I->memory_is_packed) {
+      if (level.type == AGX_INDEX_REGISTER && !level.memory && !level.abs &&
+          !level.neg && level.size == AGX_SIZE_32 && agx_channels(level) == 1 &&
+          !(level.value & 1) && level.value < 128)
+         return true;
+      if (allow_unpacked_level && m5_direct_stage_src(level))
+         return true;
+   }
+   return allow_unpacked_level && !I->memory_is_packed &&
+          level.type == AGX_INDEX_REGISTER && !level.memory && !level.abs &&
+          !level.neg && level.size == AGX_SIZE_16 && agx_channels(level) == 1 &&
+          level.value < 256;
 }
 
 /* Plain 2D and 2D-array coordinate publications. Split X/Y can use the
- * wide COPY. A register layer still needs a low PACK_SMPIR source.
+ * wide COPY (or direct uniform/immediate staging when allowed). A register
+ * layer still needs a low PACK_SMPIR source.
  */
 static bool
-m5_staging_coords(const agx_instr *I)
+m5_staging_coords(const agx_instr *I, bool allow_direct)
 {
    const bool array = I->dim == AGX_DIM_2D_ARRAY;
    const unsigned count = array ? 3 : 2;
@@ -149,6 +196,8 @@ m5_staging_coords(const agx_instr *I)
       for (unsigned c = 0; c < count; ++c) {
          const agx_index coord = agx3_tex_coord(I, c);
          if (c == 2 && agx3_tex_zero_layer(I))
+            continue;
+         if (c < 2 && allow_direct && m5_direct_stage_src(coord))
             continue;
          if (coord.type != AGX_INDEX_REGISTER || coord.memory || coord.abs ||
              coord.neg || coord.size != AGX_SIZE_32 ||
@@ -208,7 +257,7 @@ m5_plain_fetch(const agx_instr *I, bool allow_array)
          (I->lod_mode == AGX_LOD_MODE_LOD_MIN && I->src[1].value <= 31)))
       return false;
 
-   return m5_staging_coords(I);
+   return m5_staging_coords(I, false);
 }
 
 static bool m5_plain_array_sample(const agx_instr *I);
@@ -247,7 +296,7 @@ agx3_m5_next_fetch(const agx_block *block, const agx_instr *fetch,
          continue;
       }
       if (allow_samples && I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
-         if ((m5_xy_sample(I, false, true) || m5_plain_array_sample(I)) &&
+         if ((m5_xy_sample(I, false, true, true) || m5_plain_array_sample(I)) &&
              ++intervening_tex < 8)
             continue;
          return NULL;
@@ -257,10 +306,10 @@ agx3_m5_next_fetch(const agx_block *block, const agx_instr *fetch,
    }
 }
 
-/* These array samples stage XY and a layer at +6. Gather components,
- * immediate offsets and immediate levels are encoded in SMP. A register
- * level shares the layer's PACK_SMPIR and must remain live as well.
- * SMP reads both descriptors independently of the staged operands.
+/* These array samples stage XY and a layer (or packed level/bias word) at +6.
+ * Gather components, immediate offsets and immediate levels/biases are encoded
+ * in SMP. A register level shares the layer's PACK_SMPIR and must remain live
+ * as well. SMP reads both descriptors independently of the staged operands.
  */
 static bool
 m5_plain_array_sample(const agx_instr *I)
@@ -270,16 +319,19 @@ m5_plain_array_sample(const agx_instr *I)
        I->shadow || (I->offset && !I->offset_xyz) || I->sparse || I->query_lod ||
        I->agx3_tex_coords_staged || I->agx3_inline_stage ||
        agx_texture_resource(I) ||
-       !m5_staging_coords(I))
+       !m5_staging_coords(I, true))
       return false;
 
    if (I->lod_mode == AGX_LOD_MODE_AUTO_LOD)
       return true;
-   if (I->lod_mode != AGX_LOD_MODE_LOD_MIN || I->gather != AGX_GATHER_NONE)
+   if ((I->lod_mode != AGX_LOD_MODE_LOD_MIN &&
+        I->lod_mode != AGX_LOD_MODE_AUTO_LOD_BIAS) ||
+       I->gather != AGX_GATHER_NONE)
       return false;
 
    const agx_index level = I->src[1];
-   return level.type == AGX_INDEX_IMMEDIATE ||
+   return (!I->memory_is_packed && level.type == AGX_INDEX_IMMEDIATE) ||
+          (I->memory_is_packed && m5_direct_stage_src(level)) ||
           (level.type == AGX_INDEX_REGISTER && !level.memory && !level.abs &&
            !level.neg && agx_channels(level) == 1 && level.value < 128 &&
            (level.size == AGX_SIZE_16 ||
@@ -308,15 +360,18 @@ agx3_m5_next_array_sample(const agx_block *block, const agx_instr *sample,
       I = list_entry(I->link.next, agx_instr, link);
       const bool array = m5_plain_array_sample(I);
       if (array && same_staging_coords(sample, I) &&
-          sample->lod_mode == I->lod_mode && level.type == I->src[1].type &&
-          (level.type != AGX_INDEX_REGISTER ||
+          sample->lod_mode == I->lod_mode &&
+          sample->memory_is_packed == I->memory_is_packed &&
+          level.type == I->src[1].type &&
+          ((!sample->memory_is_packed && level.type == AGX_INDEX_IMMEDIATE) ||
            same_register_value(level, I->src[1])))
          return I;
 
       /* Only cross relocatable reads that honor the reserved bank mask.
        * Bound the lookahead as for plain fetches and XY samples. */
       if (allow_interleaved &&
-          (array || m5_xy_sample(I, false, true) || m5_plain_fetch(I, true)) &&
+          (array || m5_xy_sample(I, false, true, true) ||
+           m5_plain_fetch(I, true)) &&
           ++intervening_tex < 8)
          continue;
 
@@ -328,15 +383,15 @@ agx3_m5_next_array_sample(const agx_block *block, const agx_instr *sample,
 
 const agx_instr *
 agx3_m5_next_sample_xy(const agx_block *block, const agx_instr *sample,
-                       bool allow_interleaved, bool allow_packed_level)
+                       bool allow_interleaved, bool allow_packed_level,
+                       bool allow_unpacked_level)
 {
-   if (!m5_xy_sample(sample, true, allow_packed_level))
+   if (!m5_xy_sample(sample, true, allow_packed_level, allow_unpacked_level))
       return NULL;
 
    const agx_index x = agx3_tex_coord(sample, 0);
    const agx_index y = agx3_tex_coord(sample, 1);
-   const bool packed_level = sample->lod_mode == AGX_LOD_MODE_LOD_MIN &&
-                             sample->src[1].type == AGX_INDEX_REGISTER;
+   const bool staged_level = m5_xy_has_staged_level(sample);
    unsigned intervening_tex = 0;
    const agx_instr *I = sample;
    for (;;) {
@@ -345,7 +400,7 @@ agx3_m5_next_sample_xy(const agx_block *block, const agx_instr *sample,
       agx_foreach_dest(I, d) {
          if (dest_overlaps_register(I, d, x) ||
              dest_overlaps_register(I, d, y) ||
-             (packed_level && dest_overlaps_register(I, d, sample->src[1])))
+             (staged_level && dest_overlaps_register(I, d, sample->src[1])))
             return NULL;
       }
 
@@ -354,16 +409,16 @@ agx3_m5_next_sample_xy(const agx_block *block, const agx_instr *sample,
 
       I = list_entry(I->link.next, agx_instr, link);
       if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
-         if (!m5_xy_sample(I, false, allow_packed_level))
+         if (!m5_xy_sample(I, false, allow_packed_level, allow_unpacked_level))
             return NULL;
          if (I->lod_mode == sample->lod_mode && I->offset == sample->offset &&
              I->offset_xyz == sample->offset_xyz &&
+             m5_xy_has_staged_level(I) == staged_level &&
              same_register_value(agx3_tex_coord(I, 0), x) &&
              same_register_value(agx3_tex_coord(I, 1), y) &&
-             (I->lod_mode != AGX_LOD_MODE_LOD_MIN ||
-              (packed_level
-                  ? same_register_value(I->src[1], sample->src[1])
-                  : I->src[1].type == AGX_INDEX_IMMEDIATE)))
+             (!staged_level ||
+              (I->memory_is_packed == sample->memory_is_packed &&
+               same_register_value(I->src[1], sample->src[1]))))
             return I;
          if (allow_interleaved && ++intervening_tex < 8)
             continue;
@@ -434,7 +489,7 @@ m5_grad_sample(const agx_instr *I)
        I->src[1].value + 6 >= 128)
       return false;
 
-   return (split || !(I->src[0].value & 3)) && m5_staging_coords(I);
+   return (split || !(I->src[0].value & 3)) && m5_staging_coords(I, false);
 }
 
 const agx_instr *
@@ -473,7 +528,8 @@ agx3_m5_next_grad_sample(const agx_block *block, const agx_instr *sample,
                   grad_alive && same_register_value(I->src[1], grad);
             return I;
          }
-         if (allow_interleaved && m5_xy_sample(I, false, true) && ++intervening_tex < 4)
+         if (allow_interleaved && m5_xy_sample(I, false, true, true) &&
+             ++intervening_tex < 4)
             continue;
          return NULL;
       }
@@ -863,11 +919,20 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
    if (!ctx->alloc)
       return false;
 
+   const bool is_agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
    bool has_candidate = false;
    agx_foreach_instr_global(ctx, I) {
-      if (split_coords_candidate(I) &&
-          (!is_g18g || g18g_split_coords_candidate(I)) &&
-          (!zero_only || agx3_standalone_layer(I))) {
+      if ((split_coords_candidate(I) &&
+           (!is_g18g || g18g_split_coords_candidate(I)) &&
+           (!zero_only || agx3_standalone_layer(I))) ||
+          (!zero_only && I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
+           ((is_agx3b && agx3b_has_level_word(I) &&
+             I->src[1].type == AGX_INDEX_NORMAL) ||
+            (!is_g18g && I->agx3_split_coords &&
+             (I->src[0].type == AGX_INDEX_NORMAL ||
+              I->src[6].type == AGX_INDEX_NORMAL ||
+              (I->dim == AGX_DIM_3D &&
+               I->src[7].type == AGX_INDEX_NORMAL)))))) {
          has_candidate = true;
          break;
       }
@@ -919,6 +984,31 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
 
    bool progress = false;
    agx_foreach_instr_global_safe(ctx, I) {
+      if (!zero_only && I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+         if (is_agx3b && agx3b_has_level_word(I) &&
+             I->src[1].type == AGX_INDEX_NORMAL) {
+            agx_index level = agx3b_resolve_scalar_pub_source(
+               I->src[1], defs, immutable_uniforms);
+            if (level.type != I->src[1].type) {
+               I->src[1] = level;
+               progress = true;
+            }
+         }
+         if (!is_g18g && I->agx3_split_coords) {
+            const unsigned direct_count = I->dim == AGX_DIM_3D ? 3u : 2u;
+            for (unsigned c = 0; c < direct_count; ++c) {
+               const unsigned s = c ? c + 5 : 0;
+               if (I->src[s].type != AGX_INDEX_NORMAL)
+                  continue;
+               agx_index resolved = agx3b_resolve_scalar_pub_source(
+                  I->src[s], defs, immutable_uniforms);
+               if (resolved.type != I->src[s].type) {
+                  I->src[s] = resolved;
+                  progress = true;
+               }
+            }
+         }
+      }
       if (!split_coords_candidate(I) ||
           (is_g18g && !g18g_split_coords_candidate(I)))
          continue;
@@ -1782,6 +1872,191 @@ fma_staging_producer(const agx_instr *I, enum agx_isa_encoding enc,
    return true;
 }
 
+static bool
+cleanup_single_use_texture_publications(agx_context *ctx, bool include_agx3b)
+{
+   const enum agx_isa_encoding enc = ctx->key->dev.encoding;
+   if ((enc != AGX_ISA_ENCODING_AGX3B &&
+        !(enc == AGX_ISA_ENCODING_AGX3C && !agx_is_g18g(&ctx->key->dev))) ||
+       (ctx->stage != MESA_SHADER_FRAGMENT &&
+        ctx->stage != MESA_SHADER_COMPUTE) ||
+       ctx->is_preamble)
+      return false;
+
+   /* A single-use unfused publication burns an extra scoreboard slot and wait
+    * carrier and blocks stage-cache lookahead and inline staging without
+    * saving any staging copy. Revert such publications back to split-coord
+    * samples. */
+   unsigned max_res = 0;
+   agx_foreach_instr_global(ctx, I)
+      max_res = MAX3(max_res, agx_publication_resource(I),
+                     agx_texture_resource(I));
+   if (!max_res)
+      return false;
+
+   bool progress = false;
+   unsigned *res_uses = calloc(max_res + 1, sizeof(*res_uses));
+   unsigned *res_rem = calloc(max_res + 1, sizeof(*res_rem));
+   agx_instr **res_pub = calloc(max_res + 1, sizeof(*res_pub));
+   agx_block **res_pub_block = calloc(max_res + 1, sizeof(*res_pub_block));
+   if (res_uses && res_rem && res_pub && res_pub_block) {
+      agx_foreach_block(ctx, block) {
+         agx_foreach_instr_in_block(block, I) {
+            unsigned id = agx_texture_resource(I);
+            if (id && id <= max_res) {
+               res_uses[id]++;
+               res_rem[id]++;
+            }
+            unsigned pid = agx_publication_resource(I);
+            if (pid && pid <= max_res) {
+               res_pub[pid] = I;
+               res_pub_block[pid] = block;
+            }
+         }
+      }
+      /* Iterate consumers (sample) rather than producers (pub): pub always
+       * precedes sample in the block, so removing both pub and sample never
+       * invalidates sample's saved next pointer. Never revert inside
+       * another live publication's range, or the unpublished split sample
+       * could clobber the outer publication's staging bank. */
+      agx_foreach_block(ctx, block) {
+         unsigned live_pubs = 0;
+         agx_foreach_instr_in_block_safe(block, sample) {
+            unsigned pid = agx_publication_resource(sample);
+            if (pid && pid <= max_res && res_uses[pid] > 0)
+               live_pubs++;
+            unsigned id = agx_texture_resource(sample);
+            if (!id || id > max_res)
+               continue;
+            bool other_live = live_pubs > (res_pub_block[id] == block ? 1u : 0u);
+            if (res_rem[id] > 0) {
+               res_rem[id]--;
+               if (res_rem[id] == 0 && res_pub_block[id] == block && live_pubs > 0)
+                  live_pubs--;
+            }
+            if (other_live || res_uses[id] != 1 || res_pub_block[id] != block)
+               continue;
+            agx_instr *pub = res_pub[id];
+            if (!pub || pub->op != AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
+                pub->agx3_tex_coords_staged)
+               continue;
+            const bool cleanup_ok =
+               (enc == AGX_ISA_ENCODING_AGX3C &&
+                !agx_is_g18g(&ctx->key->dev)) ||
+               (include_agx3b && enc == AGX_ISA_ENCODING_AGX3B) ||
+               agx_is_reg_layer_array_publication(pub);
+            if (!cleanup_ok)
+               continue;
+            if (sample->op != AGX_OPCODE_TEXTURE_SAMPLE ||
+                sample->nr_srcs != 6 || sample->agx3_split_coords ||
+                sample->sparse ||
+                (sample->dim != AGX_DIM_2D &&
+                 sample->dim != AGX_DIM_2D_ARRAY &&
+                 sample->dim != AGX_DIM_3D))
+               continue;
+            const bool pub_level_word =
+               enc == AGX_ISA_ENCODING_AGX3B && agx3b_has_level_word(pub);
+            if (pub_level_word &&
+                (sample->shadow || !agx_is_null(sample->src[1]) ||
+                 pub->nr_srcs != 3))
+               continue;
+            const bool allow_direct =
+               include_agx3b && enc == AGX_ISA_ENCODING_AGX3B;
+            agx_index c0 = pub->src[0];
+            agx_index c1 = pub->src[1];
+            agx_index c2 = sample->dim == AGX_DIM_2D_ARRAY
+               ? (pub->nr_srcs == 4 ? pub->src[3] : agx_zero())
+               : (sample->dim == AGX_DIM_3D ? pub->src[2] : agx_null());
+            agx_index ref = sample->shadow ? pub->src[2] : agx_null();
+            agx_index level = pub_level_word ? pub->src[2] : sample->src[1];
+            if (allow_direct) {
+               /* Split AGX3B samples accept plain SSA registers, aligned
+                * 32-bit uniforms, and 32-bit immediates for x, y, 3D z, and
+                * packed level words. Non-published shadow comparators and
+                * register array layers still require plain SSA registers. */
+               if (!agx3b_scalar_publication_source(c0, true) ||
+                   !agx3b_scalar_publication_source(c1, true) ||
+                   (sample->dim == AGX_DIM_3D &&
+                    !agx3b_scalar_publication_source(c2, true)) ||
+                   (sample->dim == AGX_DIM_2D_ARRAY && pub->nr_srcs == 4 &&
+                    c2.type != AGX_INDEX_NORMAL) ||
+                   (sample->shadow && ref.type != AGX_INDEX_NORMAL) ||
+                   (pub_level_word &&
+                    !agx3b_scalar_publication_source(level, true)))
+                  continue;
+            } else {
+               bool all_gpr = true;
+               for (unsigned s = 0; s < pub->nr_srcs; ++s) {
+                  if (!agx_is_null(pub->src[s]) &&
+                      pub->src[s].type != AGX_INDEX_NORMAL)
+                     all_gpr = false;
+               }
+               if (!all_gpr)
+                  continue;
+            }
+            /* Preserve agx3_split_texture_coordinates()'s non-aliasing
+             * invariant between coordinates and srcs 1..5. */
+            bool aliases = false;
+            agx_index coords[3] = {c0, c1, c2};
+            for (unsigned c = 0; c < 3; ++c) {
+               if (coords[c].type != AGX_INDEX_NORMAL)
+                  continue;
+               for (unsigned s = 1; s < 6; ++s) {
+                  agx_index other = (s == 1 && pub_level_word)
+                     ? level
+                     : (s == 5 && sample->shadow) ? ref : sample->src[s];
+                  if (other.type == AGX_INDEX_NORMAL &&
+                      other.value == coords[c].value)
+                     aliases = true;
+               }
+            }
+            if (aliases)
+               continue;
+            c0.kill = c0.cache = c0.discard = false;
+            c1.kill = c1.cache = c1.discard = false;
+            c2.kill = c2.cache = c2.discard = false;
+            ref.kill = ref.cache = ref.discard = false;
+            level.kill = level.cache = level.discard = false;
+            agx_builder b = agx_init_builder(ctx, agx_before_instr(sample));
+            agx_instr *split = agx_alloc_instr(&b, sample->op, 1, 8);
+            memcpy(&split->op, &sample->op,
+                   sizeof(*sample) - offsetof(agx_instr, op));
+            split->nr_srcs = 8;
+            split->dest[0] = sample->dest[0];
+            memcpy(split->src, sample->src, 6 * sizeof(agx_index));
+            split->src[0] = c0;
+            split->src[6] = c1;
+            split->src[7] = c2;
+            if (sample->shadow)
+               split->src[5] = ref;
+            if (pub_level_word) {
+               split->src[1] = level;
+               split->memory_is_packed = true;
+            }
+            split->agx3_split_coords = true;
+            agx_builder_insert(&b.cursor, split);
+            agx_remove_instruction(sample);
+            agx_remove_instruction(pub);
+            res_pub[id] = NULL;
+            progress = true;
+         }
+      }
+   }
+   free(res_uses);
+   free(res_rem);
+   free(res_pub);
+   free(res_pub_block);
+   return progress;
+}
+
+bool
+agx3_cleanup_single_use_texture_publications(agx_context *ctx)
+{
+   if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
+      return false;
+   return cleanup_single_use_texture_publications(ctx, true);
+}
+
 bool
 agx3_fuse_fma_texture_publications(agx_context *ctx)
 {
@@ -2026,134 +2301,7 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
       }
       }
    }
-   /* On AGX3C (and for register-layer 2D_ARRAY publications on AGX3B/AGX3C),
-    * a single-use unfused all-GPR publication burns an extra scoreboard slot
-    * and wait carrier and blocks stage-cache lookahead without saving any
-    * staging copy. Revert such publications back to split-coord samples. */
-   unsigned max_res = 0;
-   agx_foreach_instr_global(ctx, I)
-      max_res = MAX3(max_res, agx_publication_resource(I),
-                     agx_texture_resource(I));
-   if (max_res) {
-      unsigned *res_uses = calloc(max_res + 1, sizeof(*res_uses));
-      unsigned *res_rem = calloc(max_res + 1, sizeof(*res_rem));
-      agx_instr **res_pub = calloc(max_res + 1, sizeof(*res_pub));
-      agx_block **res_pub_block = calloc(max_res + 1, sizeof(*res_pub_block));
-      if (res_uses && res_rem && res_pub && res_pub_block) {
-         agx_foreach_block(ctx, block) {
-            agx_foreach_instr_in_block(block, I) {
-               unsigned id = agx_texture_resource(I);
-               if (id && id <= max_res) {
-                  res_uses[id]++;
-                  res_rem[id]++;
-               }
-               unsigned pid = agx_publication_resource(I);
-               if (pid && pid <= max_res) {
-                  res_pub[pid] = I;
-                  res_pub_block[pid] = block;
-               }
-            }
-         }
-         /* Iterate consumers (sample) rather than producers (pub): pub always
-          * precedes sample in the block, so removing both pub and sample never
-          * invalidates sample's saved next pointer. Never revert inside
-          * another live publication's range, or the unpublished split sample
-          * could clobber the outer publication's staging bank. */
-         agx_foreach_block(ctx, block) {
-            unsigned live_pubs = 0;
-            agx_foreach_instr_in_block_safe(block, sample) {
-               unsigned pid = agx_publication_resource(sample);
-               if (pid && pid <= max_res && res_uses[pid] > 0)
-                  live_pubs++;
-               unsigned id = agx_texture_resource(sample);
-               if (!id || id > max_res)
-                  continue;
-               bool other_live = live_pubs > (res_pub_block[id] == block ? 1u : 0u);
-               if (res_rem[id] > 0) {
-                  res_rem[id]--;
-                  if (res_rem[id] == 0 && res_pub_block[id] == block && live_pubs > 0)
-                     live_pubs--;
-               }
-               if (other_live || res_uses[id] != 1 || res_pub_block[id] != block)
-                  continue;
-               agx_instr *pub = res_pub[id];
-               if (!pub || pub->op != AGX_OPCODE_PUBLISH_TEXTURE_SCALAR_AGX3 ||
-                   pub->agx3_tex_coords_staged)
-                  continue;
-               const bool cleanup_ok =
-                  (enc == AGX_ISA_ENCODING_AGX3C &&
-                   !agx_is_g18g(&ctx->key->dev)) ||
-                  agx_is_reg_layer_array_publication(pub);
-               if (!cleanup_ok)
-                  continue;
-               bool all_gpr = true;
-               for (unsigned s = 0; s < pub->nr_srcs; ++s) {
-                  if (!agx_is_null(pub->src[s]) &&
-                      pub->src[s].type != AGX_INDEX_NORMAL)
-                     all_gpr = false;
-               }
-               if (!all_gpr)
-                  continue;
-               if (sample->op != AGX_OPCODE_TEXTURE_SAMPLE ||
-                   sample->nr_srcs != 6 || sample->agx3_split_coords ||
-                   sample->sparse ||
-                   (sample->dim != AGX_DIM_2D &&
-                    sample->dim != AGX_DIM_2D_ARRAY &&
-                    sample->dim != AGX_DIM_3D))
-                  continue;
-               agx_index c0 = pub->src[0];
-               agx_index c1 = pub->src[1];
-               agx_index c2 = sample->dim == AGX_DIM_2D_ARRAY
-                  ? (pub->nr_srcs == 4 ? pub->src[3] : agx_zero())
-                  : (sample->dim == AGX_DIM_3D ? pub->src[2] : agx_null());
-               agx_index ref = sample->shadow ? pub->src[2] : agx_null();
-               /* Preserve agx3_split_texture_coordinates()'s non-aliasing
-                * invariant between coordinates and srcs 1..5. */
-               bool aliases = false;
-               agx_index coords[3] = {c0, c1, c2};
-               for (unsigned c = 0; c < 3; ++c) {
-                  if (coords[c].type != AGX_INDEX_NORMAL)
-                     continue;
-                  for (unsigned s = 1; s < 6; ++s) {
-                     agx_index other = (s == 5 && sample->shadow)
-                        ? ref : sample->src[s];
-                     if (other.type == AGX_INDEX_NORMAL &&
-                         other.value == coords[c].value)
-                        aliases = true;
-                  }
-               }
-               if (aliases)
-                  continue;
-               c0.kill = c0.cache = c0.discard = false;
-               c1.kill = c1.cache = c1.discard = false;
-               c2.kill = c2.cache = c2.discard = false;
-               ref.kill = ref.cache = ref.discard = false;
-               agx_builder b = agx_init_builder(ctx, agx_before_instr(sample));
-               agx_instr *split = agx_alloc_instr(&b, sample->op, 1, 8);
-               memcpy(&split->op, &sample->op,
-                      sizeof(*sample) - offsetof(agx_instr, op));
-               split->nr_srcs = 8;
-               split->dest[0] = sample->dest[0];
-               memcpy(split->src, sample->src, 6 * sizeof(agx_index));
-               split->src[0] = c0;
-               split->src[6] = c1;
-               split->src[7] = c2;
-               if (sample->shadow)
-                  split->src[5] = ref;
-               split->agx3_split_coords = true;
-               agx_builder_insert(&b.cursor, split);
-               agx_remove_instruction(sample);
-               agx_remove_instruction(pub);
-               res_pub[id] = NULL;
-               progress = true;
-            }
-         }
-      }
-      free(res_uses);
-      free(res_rem);
-      free(res_pub);
-      free(res_pub_block);
-   }
+   progress |= cleanup_single_use_texture_publications(ctx, false);
 
    if (measured)
       agx_demand_info_fini(&demand_info);

@@ -31458,3 +31458,276 @@ TEST_F(AGX3PackBinary, InlineSamplePartialCoordAttachesSingleWaitWithoutCarrier)
       }
    }
 }
+
+TEST_F(AGX3PackBinary, AGX3BStageCacheTxlTxbReuseAndBoundaries)
+{
+   struct stats {
+      unsigned smps = 0;
+      unsigned staging = 0;
+      unsigned pack_smpir = 0;
+      std::vector<uint64_t> coord_kills;
+      std::vector<uint64_t> banks;
+   };
+   auto decode_stats = [](const std::vector<uint8_t> &code) -> stats {
+      stats st;
+      for (size_t at = 0; at < code.size();) {
+         const signed len =
+            agx3b_instr_length(code.data() + at, code.size() - at, NULL);
+         if (len <= 0)
+            return {};
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form = agx3_decode(&agx3b_table, code.data() + at, len,
+                                          AGX3_MN_NONE, f);
+         if (form >= 0) {
+            const uint16_t mn = agx3b_table.forms[form].mnemonic;
+            if (mn == AGX3_MN_smp) {
+               st.smps++;
+               st.banks.push_back(f[19]);
+               st.coord_kills.push_back(f[27]);
+            } else if (mn == AGX3_MN_copy || mn == AGX3_MN_clr ||
+                       mn == AGX3_MN_ldimm) {
+               st.staging++;
+            } else if (mn == AGX3_MN_pack_smpir) {
+               st.staging++;
+               st.pack_smpir++;
+            }
+         }
+         at += len;
+      }
+      return st;
+   };
+
+   auto emit_split_sample = [](agx_builder *b, unsigned dst_reg, agx_index x,
+                               agx_index y, agx_index z_or_layer,
+                               agx_index level, bool level_word,
+                               enum agx_dim dim, enum agx_lod_mode mode,
+                               unsigned tex_u) -> agx_instr * {
+      agx_index dst = agx_register(dst_reg, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_instr *S = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+      S->dest[0] = dst;
+      S->src[0] = x;
+      S->src[1] = level;
+      S->src[2] = agx_immediate(0);
+      S->src[3] = agx_uniform(tex_u, AGX_SIZE_64);
+      S->src[4] = agx_uniform(24, AGX_SIZE_64);
+      S->src[5] = agx_null();
+      S->src[6] = y;
+      S->src[7] = z_or_layer;
+      S->dim = dim;
+      S->lod_mode = mode;
+      S->mask = 15;
+      S->memory_is_packed = level_word;
+      S->agx3_split_coords = true;
+      agx_builder_insert(&b->cursor, S);
+      return S;
+   };
+
+   /* 1. Positive: AGX3B stage_cache reuses packed level_word (uniform, reg,
+    * 32-bit imm) and unpacked 16-bit reg (low and high r140h) across 2D and
+    * 2D_ARRAY txl/txb, both back-to-back and interleaved with DEVICE_LOAD /
+    * TEXTURE_LOAD. */
+   struct reuse_case {
+      const char *name;
+      mesa_shader_stage stage;
+      enum agx_dim dim;
+      enum agx_lod_mode mode;
+      agx_index x, y, c2, level;
+      bool level_word;
+      bool interleave_load;
+      unsigned expect_staging;
+      unsigned expect_pack_smpir;
+   };
+   const reuse_case positive_cases[] = {
+      {"2D txl packed uniform level_word",
+       MESA_SHADER_COMPUTE, AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
+       agx_register(0, AGX_SIZE_32), agx_register(2, AGX_SIZE_32), agx_null(),
+       agx_uniform(40, AGX_SIZE_32), true, true, 3, 0},
+      {"2D txb packed uniform level_word",
+       MESA_SHADER_FRAGMENT, AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD_BIAS,
+       agx_register(0, AGX_SIZE_32), agx_register(2, AGX_SIZE_32), agx_null(),
+       agx_uniform(40, AGX_SIZE_32), true, false, 3, 0},
+      {"2D txl packed reg level_word",
+       MESA_SHADER_COMPUTE, AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
+       agx_register(0, AGX_SIZE_32), agx_register(2, AGX_SIZE_32), agx_null(),
+       agx_register(16, AGX_SIZE_32), true, true, 3, 0},
+      {"2D txb packed imm32 level_word",
+       MESA_SHADER_FRAGMENT, AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD_BIAS,
+       agx_uniform(32, AGX_SIZE_32), agx_immediate32(0), agx_null(),
+       agx_immediate32(128u << 16), true, false, 3, 0},
+      {"2D txl unpacked 16-bit low reg",
+       MESA_SHADER_COMPUTE, AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
+       agx_register(0, AGX_SIZE_32), agx_register(2, AGX_SIZE_32), agx_null(),
+       agx_register(15, AGX_SIZE_16), false, true, 3, 1},
+      {"2D txb unpacked 16-bit high reg r140h",
+       MESA_SHADER_FRAGMENT, AGX_DIM_2D, AGX_LOD_MODE_AUTO_LOD_BIAS,
+       agx_register(0, AGX_SIZE_32), agx_register(2, AGX_SIZE_32), agx_null(),
+       agx_register(140, AGX_SIZE_16), false, false, 3, 1},
+      {"2D_ARRAY txl packed uniform level_word with direct coords",
+       MESA_SHADER_COMPUTE, AGX_DIM_2D_ARRAY, AGX_LOD_MODE_LOD_MIN,
+       agx_uniform(32, AGX_SIZE_32), agx_uniform(34, AGX_SIZE_32), agx_zero(),
+       agx_uniform(40, AGX_SIZE_32), true, true, 3, 0},
+      {"2D_ARRAY txb unpacked 16-bit reg",
+       MESA_SHADER_FRAGMENT, AGX_DIM_2D_ARRAY, AGX_LOD_MODE_AUTO_LOD_BIAS,
+       agx_register(0, AGX_SIZE_32), agx_register(2, AGX_SIZE_32),
+       agx_register(4, AGX_SIZE_32), agx_register(15, AGX_SIZE_16),
+       false, false, 3, 1},
+   };
+   for (const reuse_case &c : positive_cases) {
+      SCOPED_TRACE(c.name);
+      key.dev.chip = AGX_CHIP_G15S;
+      key.fs.ignore_tib_dependencies = true;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = c.stage;
+      b->shader->max_reg = 160;
+
+      emit_split_sample(b, 40, c.x, c.y, c.c2, c.level, c.level_word, c.dim,
+                        c.mode, 16);
+      if (c.interleave_load) {
+         agx_device_load_to(b, agx_register(60, AGX_SIZE_32),
+                            agx_uniform(4, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+      }
+      emit_split_sample(b, 48, c.x, c.y, c.c2, c.level, c.level_word, c.dim,
+                        c.mode, 20);
+      agx_stop(b);
+
+      const std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(b->shader->agx3_staging_halfs, 8u);
+      const stats st = decode_stats(code);
+      ASSERT_EQ(st.smps, 2u);
+      EXPECT_EQ(st.banks[0], st.banks[1]);
+      EXPECT_EQ(st.coord_kills[0], 0u);
+      EXPECT_EQ(st.coord_kills[1], 1u);
+      EXPECT_EQ(st.staging, c.expect_staging);
+      EXPECT_EQ(st.pack_smpir, c.expect_pack_smpir);
+   }
+
+   /* 2. Single-wait 2D full-bank cache hit attaches wait directly on SMP with
+    * zero wait carriers, and multi-wait direct-src cache hit retires safely
+    * through agx3_cached_array_waits fallback. */
+   {
+      key.dev.chip = AGX_CHIP_G15S;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      emit_split_sample(b, 40, agx_register(0, AGX_SIZE_32),
+                        agx_register(2, AGX_SIZE_32), agx_null(),
+                        agx_uniform(40, AGX_SIZE_32), true, AGX_DIM_2D,
+                        AGX_LOD_MODE_LOD_MIN, 16);
+      /* Intervening device load writes the 2nd sample's destination register
+       * to force a single WAW wait on the 2nd (cached) 2D sample. */
+      agx_instr *ld = agx_device_load_to(
+         b, agx_register(48, AGX_SIZE_32), agx_uniform(4, AGX_SIZE_64),
+         agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+      ld->coherent = true;
+      emit_split_sample(b, 48, agx_register(0, AGX_SIZE_32),
+                        agx_register(2, AGX_SIZE_32), agx_null(),
+                        agx_uniform(40, AGX_SIZE_32), true, AGX_DIM_2D,
+                        AGX_LOD_MODE_LOD_MIN, 20);
+      agx_stop(b);
+
+      agx3_native_stats.wait_carriers = 0;
+      const std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      EXPECT_EQ(b->shader->agx3_staging_halfs, 8u);
+   }
+
+   /* All-direct-src 2D cache hit with 2 outstanding waits must fall back cleanly
+    * to retiring waits on dest[0] instead of indexing a non-register carrier. */
+   {
+      key.dev.chip = AGX_CHIP_G15S;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      emit_split_sample(b, 40, agx_uniform(32, AGX_SIZE_32),
+                        agx_uniform(34, AGX_SIZE_32), agx_null(),
+                        agx_uniform(40, AGX_SIZE_32), true, AGX_DIM_2D,
+                        AGX_LOD_MODE_LOD_MIN, 16);
+      agx_instr *ld0 = agx_device_load_to(
+         b, agx_register(48, AGX_SIZE_32), agx_uniform(4, AGX_SIZE_64),
+         agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+      ld0->coherent = true;
+      agx_instr *ld1 = agx_device_load_to(
+         b, agx_register(50, AGX_SIZE_32), agx_uniform(4, AGX_SIZE_64),
+         agx_immediate(1), AGX_FORMAT_I32, 1, 0, false);
+      ld1->coherent = true;
+      emit_split_sample(b, 48, agx_uniform(32, AGX_SIZE_32),
+                        agx_uniform(34, AGX_SIZE_32), agx_null(),
+                        agx_uniform(40, AGX_SIZE_32), true, AGX_DIM_2D,
+                        AGX_LOD_MODE_LOD_MIN, 20);
+      agx_stop(b);
+
+      const std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const stats st = decode_stats(code);
+      ASSERT_EQ(st.smps, 2u);
+      EXPECT_EQ(st.banks[0], st.banks[1]);
+      EXPECT_EQ(st.staging, 3u);
+   }
+
+   /* 3. Negative boundaries: clobbered X/LOD, mismatched mode, mismatched
+    * level src, packed-vs-unpacked mismatch, or barrier must NOT reuse. */
+   enum neg_kind {
+      NEG_CLOBBER_X,
+      NEG_CLOBBER_LOD,
+      NEG_DIFF_MODE,
+      NEG_DIFF_UNIFORM,
+      NEG_PACKED_VS_UNPACKED,
+      NEG_BARRIER,
+   };
+   for (neg_kind kind : {NEG_CLOBBER_X, NEG_CLOBBER_LOD, NEG_DIFF_MODE,
+                         NEG_DIFF_UNIFORM, NEG_PACKED_VS_UNPACKED,
+                         NEG_BARRIER}) {
+      SCOPED_TRACE(kind);
+      key.dev.chip = AGX_CHIP_G15S;
+      key.fs.ignore_tib_dependencies = true;
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);
+      b->shader->stage =
+         kind == NEG_DIFF_MODE ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE;
+
+      agx_index x = agx_register(0, AGX_SIZE_32);
+      x.kill = true;
+      agx_index y = agx_register(2, AGX_SIZE_32);
+      agx_index lod1 = (kind == NEG_CLOBBER_LOD)
+                          ? agx_register(15, AGX_SIZE_16)
+                          : agx_uniform(40, AGX_SIZE_32);
+      bool packed1 = kind != NEG_CLOBBER_LOD;
+      emit_split_sample(b, 40, x, y, agx_null(), lod1, packed1, AGX_DIM_2D,
+                        AGX_LOD_MODE_LOD_MIN, 16);
+
+      if (kind == NEG_CLOBBER_X) {
+         agx_fadd_to(b, agx_register(0, AGX_SIZE_32),
+                     agx_register(6, AGX_SIZE_32),
+                     agx_register(8, AGX_SIZE_32));
+      } else if (kind == NEG_CLOBBER_LOD) {
+         agx_fadd_to(b, agx_register(14, AGX_SIZE_32),
+                     agx_register(6, AGX_SIZE_32),
+                     agx_register(8, AGX_SIZE_32));
+      } else if (kind == NEG_BARRIER) {
+         agx_device_store(b, agx_register(6, AGX_SIZE_32),
+                          agx_uniform(4, AGX_SIZE_64), agx_immediate(0),
+                          AGX_FORMAT_I32, 1, 0, false);
+      }
+
+      agx_index lod2 =
+         kind == NEG_DIFF_UNIFORM ? agx_uniform(42, AGX_SIZE_32)
+         : kind == NEG_PACKED_VS_UNPACKED ? agx_register(15, AGX_SIZE_16)
+                                          : lod1;
+      bool packed2 = kind != NEG_CLOBBER_LOD && kind != NEG_PACKED_VS_UNPACKED;
+      enum agx_lod_mode mode2 =
+         kind == NEG_DIFF_MODE ? AGX_LOD_MODE_AUTO_LOD_BIAS
+                               : AGX_LOD_MODE_LOD_MIN;
+      emit_split_sample(b, 48, x, y, agx_null(), lod2, packed2, AGX_DIM_2D,
+                        mode2, 20);
+      agx_stop(b);
+
+      const std::vector<uint8_t> code = pack(b);
+      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+      const stats st = decode_stats(code);
+      ASSERT_EQ(st.smps, 2u);
+      EXPECT_EQ(st.coord_kills[0], 1u);
+      EXPECT_EQ(st.coord_kills[1], 1u);
+      EXPECT_EQ(st.staging, 6u);
+   }
+}
