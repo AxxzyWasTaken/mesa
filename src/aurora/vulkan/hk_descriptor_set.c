@@ -2355,10 +2355,182 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
  * within the limits does (HK_PUSH_DESCRIPTOR_SET_SIZE): this keeps one that
  * does not from being written, saved or uploaded past it, and says so.
  */
+struct hk_push_update_coverage {
+   bool vs_images;
+   bool gfx_images;
+   bool samplers;
+};
+
+static inline bool
+hk_push_binding_is_img_or_texel(VkDescriptorType type)
+{
+   switch (type) {
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+   case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+   case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+   case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static inline bool
+hk_push_binding_is_sampler(VkDescriptorType type)
+{
+   return type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+          type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+}
+
+static struct hk_push_update_coverage
+hk_push_writes_coverage(const struct hk_descriptor_set_layout *layout,
+                        uint32_t write_count,
+                        const VkWriteDescriptorSet *writes)
+{
+   struct hk_push_update_coverage cov = {
+      .vs_images = true,
+      .gfx_images = true,
+      .samplers = true,
+   };
+   if (!layout)
+      return (struct hk_push_update_coverage){0};
+   if (!writes)
+      write_count = 0;
+
+   for (uint32_t b = 0; b < layout->binding_count; ++b) {
+      const struct hk_descriptor_set_binding_layout *bl = &layout->binding[b];
+      if (bl->array_size == 0)
+         continue;
+      const bool is_img = hk_push_binding_is_img_or_texel(bl->type);
+      const bool need_vs = is_img &&
+                           (bl->stage_flags & VK_SHADER_STAGE_VERTEX_BIT) != 0 &&
+                           !layout->has_uab_vs_images;
+      const bool need_gfx =
+         is_img && (bl->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS) != 0 &&
+         !layout->has_uab_gfx_images;
+      const bool need_samp =
+         hk_push_binding_is_sampler(bl->type) && !bl->immutable_samplers;
+      if (!need_vs && !need_gfx && !need_samp)
+         continue;
+
+      bool covered = false;
+      uint64_t mask = 0;
+      for (uint32_t w = 0; w < write_count; ++w) {
+         const VkWriteDescriptorSet *write = &writes[w];
+         if (write->dstBinding != b || write->descriptorType != bl->type ||
+             write->descriptorCount == 0 ||
+             write->dstArrayElement >= bl->array_size)
+            continue;
+         if (write->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+             write->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+            if (!write->pTexelBufferView)
+               continue;
+         } else {
+            if (!write->pImageInfo)
+               continue;
+         }
+         if (bl->array_size > 64) {
+            if (write->dstArrayElement == 0 &&
+                write->descriptorCount >= bl->array_size) {
+               covered = true;
+               break;
+            }
+            continue;
+         }
+         const uint32_t take =
+            MIN2(write->descriptorCount, bl->array_size - write->dstArrayElement);
+         mask |= BITFIELD64_MASK(take) << write->dstArrayElement;
+      }
+      if (bl->array_size <= 64)
+         covered = (mask == BITFIELD64_MASK(bl->array_size));
+
+      if (!covered) {
+         if (need_vs)
+            cov.vs_images = false;
+         if (need_gfx)
+            cov.gfx_images = false;
+         if (need_samp)
+            cov.samplers = false;
+         if (!cov.vs_images && !cov.gfx_images && !cov.samplers)
+            break;
+      }
+   }
+   return cov;
+}
+
+static struct hk_push_update_coverage
+hk_push_template_coverage(const struct hk_descriptor_set_layout *layout,
+                          const struct vk_descriptor_update_template *template,
+                          const void *data)
+{
+   struct hk_push_update_coverage cov = {
+      .vs_images = true,
+      .gfx_images = true,
+      .samplers = true,
+   };
+   if (!layout || !template || !data)
+      return (struct hk_push_update_coverage){0};
+
+   for (uint32_t b = 0; b < layout->binding_count; ++b) {
+      const struct hk_descriptor_set_binding_layout *bl = &layout->binding[b];
+      if (bl->array_size == 0)
+         continue;
+      const bool is_img = hk_push_binding_is_img_or_texel(bl->type);
+      const bool need_vs = is_img &&
+                           (bl->stage_flags & VK_SHADER_STAGE_VERTEX_BIT) != 0 &&
+                           !layout->has_uab_vs_images;
+      const bool need_gfx =
+         is_img && (bl->stage_flags & VK_SHADER_STAGE_ALL_GRAPHICS) != 0 &&
+         !layout->has_uab_gfx_images;
+      const bool need_samp =
+         hk_push_binding_is_sampler(bl->type) && !bl->immutable_samplers;
+      if (!need_vs && !need_gfx && !need_samp)
+         continue;
+
+      bool covered = false;
+      uint64_t mask = 0;
+      for (uint32_t i = 0; i < template->entry_count; ++i) {
+         const struct vk_descriptor_template_entry *entry =
+            &template->entries[i];
+         if (entry->binding != b || entry->type != bl->type ||
+             entry->array_count == 0 || entry->array_element >= bl->array_size)
+            continue;
+         if (bl->array_size > 64) {
+            if (entry->array_element == 0 &&
+                entry->array_count >= bl->array_size) {
+               covered = true;
+               break;
+            }
+            continue;
+         }
+         const uint32_t take =
+            MIN2(entry->array_count, bl->array_size - entry->array_element);
+         mask |= BITFIELD64_MASK(take) << entry->array_element;
+      }
+      if (bl->array_size <= 64)
+         covered = (mask == BITFIELD64_MASK(bl->array_size));
+
+      if (!covered) {
+         if (need_vs)
+            cov.vs_images = false;
+         if (need_gfx)
+            cov.gfx_images = false;
+         if (need_samp)
+            cov.samplers = false;
+         if (!cov.vs_images && !cov.gfx_images && !cov.samplers)
+            break;
+      }
+   }
+   return cov;
+}
+
 static bool
 hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
                              struct hk_descriptor_set_layout *layout,
-                             struct hk_descriptor_set *set)
+                             struct hk_descriptor_set *set,
+                             struct hk_push_update_coverage cov)
 {
    if (!push_set || !layout || !set)
       return false;
@@ -2366,18 +2538,24 @@ hk_push_descriptor_set_begin(struct hk_push_descriptor_set *push_set,
    const bool hash_changed =
       memcmp(push_set->layout_hash, layout->vk.blake3,
              sizeof(push_set->layout_hash)) != 0;
-   if (hash_changed) {
+   if (hash_changed || cov.vs_images) {
       push_set->vs_img_bloom = 0;
+      push_set->vs_img_alias_state = HK_VS_IMG_ALIAS_NONE;
+      push_set->vs_img_unsafe = false;
+   }
+   if (hash_changed || cov.gfx_images) {
       push_set->gfx_img_bloom = 0;
       push_set->gfx_img_view_bloom = 0;
       push_set->gfx_att_img_count = 0;
-      push_set->vs_img_alias_state = HK_VS_IMG_ALIAS_NONE;
-      push_set->vs_img_unsafe = false;
       push_set->gfx_img_unsafe = false;
       push_set->gfx_img_view_unsafe = false;
-      push_set->has_alias_fd = false;
+   }
+   if (hash_changed || cov.samplers) {
       push_set->has_minmax_sampler = false;
       push_set->border_sampler_flags = 0;
+   }
+   if (hash_changed) {
+      push_set->has_alias_fd = false;
       memcpy(push_set->layout_hash, layout->vk.blake3,
              sizeof(push_set->layout_hash));
       push_set->data_dirty = true;
@@ -2461,7 +2639,9 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
                               const VkWriteDescriptorSet *writes)
 {
    struct hk_descriptor_set set;
-   if (!hk_push_descriptor_set_begin(push_set, layout, &set))
+   const struct hk_push_update_coverage cov =
+      hk_push_writes_coverage(layout, write_count, writes);
+   if (!hk_push_descriptor_set_begin(push_set, layout, &set, cov))
       return false;
 
    if (!writes)
@@ -3459,7 +3639,9 @@ hk_push_descriptor_set_update_template(
    const struct vk_descriptor_update_template *template, const void *data)
 {
    struct hk_descriptor_set tmp_set;
-   if (!hk_push_descriptor_set_begin(push_set, layout, &tmp_set))
+   const struct hk_push_update_coverage cov =
+      hk_push_template_coverage(layout, template, data);
+   if (!hk_push_descriptor_set_begin(push_set, layout, &tmp_set, cov))
       return false;
 
    uint8_t prev[512];

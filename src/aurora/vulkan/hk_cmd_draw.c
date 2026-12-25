@@ -5362,6 +5362,14 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
       return false;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const bool note = out != NULL && unlikely(dev->cover_notes);
+#define DUAL_STORE_MISS(why)                      \
+   do {                                           \
+      if (note)                                   \
+         hk_frame_anatomy_note(dev, "dual-store match miss: " why); \
+      return false;                               \
+   } while (0)
+
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_rendering_state *render = &gfx->render;
    const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
@@ -5376,7 +5384,7 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
        gfx->occlusion.active_count != 0 ||
        gfx->descriptors.root.draw.pipeline_stats != 0 ||
        gfx->descriptors.root.draw.pipeline_stats_flags != 0)
-      return false;
+      DUAL_STORE_MISS("shader_or_query_state");
 
    if (render->active_color_mask != 1u || !render->color_att[0].iview ||
        render->tilebuffer.nr_samples != 1 ||
@@ -5388,17 +5396,18 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
        render->cr.width != p->cs->cr.width ||
        render->cr.height != p->cs->cr.height ||
        render->cr.width == 0 || render->cr.height == 0)
-      return false;
+      DUAL_STORE_MISS("render_area_or_tib");
 
    const struct hk_image_view *dst_iview = render->color_att[0].iview;
    if (dst_iview->vk.format != p->src_format)
-      return false;
+      DUAL_STORE_MISS("format_mismatch");
 
    const struct hk_image *dst_image =
       container_of(dst_iview->vk.image, struct hk_image, vk);
-   if (!hk_dual_store_image_eligible(dst_image) ||
-       !hk_dual_store_war_safe(cmd, p, dst_image))
-      return false;
+   if (!hk_dual_store_image_eligible(dst_image))
+      DUAL_STORE_MISS("dst_ineligible");
+   if (!hk_dual_store_war_safe(cmd, p, dst_image))
+      DUAL_STORE_MISS("war_unsafe");
 
    const enum pipe_format pfmt = vk_format_to_pipe_format(p->src_format);
    const struct util_format_description *fdesc = util_format_description(pfmt);
@@ -5408,25 +5417,25 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
          max_chan = ch + 1;
    }
    if (!max_chan || c->identity_components < max_chan)
-      return false;
+      DUAL_STORE_MISS("identity_components");
 
    if (!(dyn->cb.color_write_enables & 1u) ||
        dyn->cb.attachments[0].blend_enable ||
        (dyn->cb.attachments[0].write_mask & BITFIELD_MASK(max_chan)) !=
           BITFIELD_MASK(max_chan))
-      return false;
+      DUAL_STORE_MISS("blend_or_write_mask");
 
    const enum hk_fs_copy_output_type want_type =
       util_format_is_pure_uint(pfmt) ? HK_FS_COPY_OUT_UINT
       : util_format_is_pure_sint(pfmt) ? HK_FS_COPY_OUT_SINT
                                        : HK_FS_COPY_OUT_FLOAT;
    if (c->output_type != want_type)
-      return false;
+      DUAL_STORE_MISS("output_type");
 
    const unsigned gen = agx_chip_descriptor_generation(dev->dev.chip);
    const unsigned tex_size = hk_texture_descriptor_size(gen);
    if (!tex_size)
-      return false;
+      DUAL_STORE_MISS("tex_size");
 
    const struct hk_descriptor_state *desc = &gfx->descriptors;
    struct hk_sampled_image_descriptor tex_desc;
@@ -5438,11 +5447,11 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
           c->tex_push_off, 0, c->tex_push_native_sampler_idx, false, &tex_desc,
           &tex_native_idx, &tex_uab_samp, &tex_uab_samp_gen, &tex_uab_res,
           &tex_uab_res_gen))
-      return false;
+      DUAL_STORE_MISS("read_tex_desc");
 
    if ((tex_desc.sw.scaled_conversion & ~HK_SAMPLER_REDUCTION_MODE_MASK) != 0 ||
        tex_desc.sw.min_lod_uint16 != 0 || tex_desc.sw.min_lod_fp16 != 0)
-      return false;
+      DUAL_STORE_MISS("tex_sw_lod");
 
    struct hk_native_texture_descriptor expected_tex;
    bool tex_match =
@@ -5459,7 +5468,7 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
          memcmp(&tex_desc.tex, &expected_tex, tex_size) == 0;
    }
    if (!tex_match)
-      return false;
+      DUAL_STORE_MISS("tex_desc_mismatch");
 
    struct hk_render_copy_1to1 res = {
       .valid = true,
@@ -5472,11 +5481,11 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
    if (c->kind == HK_FS_COPY_AFFINE_UV) {
       if (render->cr.width > HK_FS_COPY_MAX_DIM ||
           render->cr.height > HK_FS_COPY_MAX_DIM)
-         return false;
+         DUAL_STORE_MISS("max_dim");
 
       uint32_t samp_array_idx = 0;
       if (!hk_dual_store_resolve_push_samp_idx(desc, c, &samp_array_idx))
-         return false;
+         DUAL_STORE_MISS("push_samp_idx");
 
       struct hk_sampled_image_descriptor samp_desc;
       bool samp_native_idx = false;
@@ -5494,7 +5503,7 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
                     c->samp_push_array_size, c->samp_push_native_sampler_idx,
                     true, &samp_desc, &samp_native_idx, &samp_uab,
                     &samp_uab_gen, NULL, NULL)) {
-         return false;
+         DUAL_STORE_MISS("read_samp_desc");
       }
 
       const bool standalone_deferred =
@@ -5519,16 +5528,16 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
       if ((samp_desc.sw.scaled_conversion & HK_SAMPLER_REDUCTION_MODE_MASK) !=
              0 ||
           !bias_fp16_ok || !g17p_bias_ok)
-         return false;
+         DUAL_STORE_MISS("samp_bias_or_reduction");
 
       uint16_t raw_idx = samp_desc.sw.sampler_index;
       if (!samp_native_idx) {
          if (raw_idx < 28)
-            return false;
+            DUAL_STORE_MISS("samp_raw_idx_underflow");
          raw_idx -= 28;
       }
       if (!hk_sampler_heap_is_copy_1to1_safe(dev, raw_idx))
-         return false;
+         DUAL_STORE_MISS("samp_not_1to1_safe");
 
       res.has_sampler_raw_idx = true;
       res.sampler_raw_idx = raw_idx;
@@ -5540,7 +5549,7 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
          res.bias[a] = c->bias[a];
          if (!hk_dual_store_resolve_push_scalar(desc, &res.scale[a]) ||
              !hk_dual_store_resolve_push_scalar(desc, &res.bias[a]))
-            return false;
+            DUAL_STORE_MISS("push_scalar");
       }
 
       if (c->ubo_bytes > 0) {
@@ -5550,11 +5559,11 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
             uint64_t ubo_uab_res_gen = 0;
             if (!hk_dual_store_bind_ubo(dev, desc, c, &res.ubo_input,
                                         &ubo_uab_res, &ubo_uab_res_gen))
-               return false;
+               DUAL_STORE_MISS("bind_ubo");
             if (ubo_uab_res) {
                if (res.check_uab_resource_gen &&
                    res.uab_resource_gen != ubo_uab_res_gen)
-                  return false;
+                  DUAL_STORE_MISS("uab_res_gen_mismatch");
                res.check_uab_resource_gen = true;
                res.uab_resource_gen = ubo_uab_res_gen;
             }
@@ -5565,10 +5574,11 @@ hk_dual_store_match_copy_draw(struct hk_cmd_buffer *cmd,
          if (!hk_fs_copy_eval_affine_1to1(res.scale, res.bias,
                                           res.pixel_origin_int, 0, NULL, 0,
                                           render->cr.width, render->cr.height))
-            return false;
+            DUAL_STORE_MISS("eval_affine_const");
       }
    }
 
+#undef DUAL_STORE_MISS
    if (out)
       *out = res;
    return true;
