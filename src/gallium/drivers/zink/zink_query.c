@@ -868,6 +868,41 @@ get_buffer_offset(struct zink_query *q)
    return (get_num_starts(q) - 1) * get_num_results(q) * sizeof(uint64_t);
 }
 
+/* A qbo has room for as many starts as NUM_QUERIES said when it was created, but
+ * a query gets another start each time it is suspended and resumed. Replace a
+ * qbo that is too small and copy all starts again: each start keeps its vulkan
+ * query, and with it the result, until the query begins anew.
+ */
+static bool
+qbo_reserve(struct zink_context *ctx, struct zink_query *q, unsigned num_starts)
+{
+   struct zink_query_buffer *qbo = q->curr_qbo;
+   const unsigned start_size = get_num_results(q) * sizeof(uint64_t);
+   const unsigned room = qbo->buffers[0]->width0 / start_size;
+   if (num_starts <= room)
+      return true;
+
+   struct pipe_resource *buffers[PIPE_MAX_VERTEX_STREAMS] = {0};
+   const unsigned num_buffers = get_num_queries(q);
+   for (unsigned i = 0; i < num_buffers; i++) {
+      buffers[i] = pipe_buffer_create(ctx->base.screen, PIPE_BIND_QUERY_BUFFER,
+                                      PIPE_USAGE_STAGING,
+                                      MAX2(num_starts, room * 2) * start_size);
+      if (!buffers[i]) {
+         for (unsigned j = 0; j < i; j++)
+            pipe_resource_reference(&buffers[j], NULL);
+         return false;
+      }
+   }
+   for (unsigned i = 0; i < num_buffers; i++) {
+      pipe_resource_reference(&qbo->buffers[i], NULL);
+      qbo->buffers[i] = buffers[i];
+   }
+   qbo->num_results = 0;
+   q->start_offset = 0;
+   return true;
+}
+
 static void
 update_qbo(struct zink_context *ctx, struct zink_query *q)
 {
@@ -877,6 +912,12 @@ update_qbo(struct zink_context *ctx, struct zink_query *q)
    bool is_timestamp = q->type == PIPE_QUERY_TIMESTAMP;
    /* timestamp queries just write to offset 0 always */
    int num_queries = get_num_queries(q);
+   if (!is_timestamp && !qbo_reserve(ctx, q, num_starts)) {
+      mesa_loge("ZINK: failed to allocate a bigger query buffer!");
+      q->failed = true;
+      q->needs_update = false;
+      return;
+   }
    unsigned num_results = qbo->num_results;
    for (unsigned i = 0; i < num_queries; i++) {
       unsigned start_offset = q->start_offset;
