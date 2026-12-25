@@ -1245,8 +1245,8 @@
     <exact bit="0:6">0100010</exact>
     <zero bit="49:60"/>
     <dest kind="dalu" bit="7:14 44:45"/>
-    <src kind="float" bit="16:25 42:43"/>
-    <src kind="float" bit="28:37 40:41"/>
+    <src kind="float" bit="16:27 42:43"/>
+    <src kind="float" bit="28:39 40:41"/>
     <modifier name="quad" bit="48" kind="quad"/>
     <modifier name="condition" kind="icond" bit="61:63 47"/>
   </ins>
