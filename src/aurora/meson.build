@@ -337,6 +337,26 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # G15 on 27.2 firmware (COMPUTE_TI_SPILL_LAUNCH) enables compute CProg
+  # preambles and unlocks 2-MRT compressed block-store FS2CS.
+  foreach chip : ['g15g', 'g15s']
+    test(
+      'hk-' + chip + '-spill-fs2cs-2mrt-blockstore',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_fs2cs_2mrt_blockstore_device_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'ASAHI_SHIM_G15_TI_SPILL_LAUNCH=1',
+        'HK_FS2CS_STATS=true',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # A render pass object that only reads an input attachment waits for the render
   # that drew it.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',

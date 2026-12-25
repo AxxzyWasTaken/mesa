@@ -10513,8 +10513,7 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
    struct hk_agx3_direct_dispatch_fast *fast = &cmd->g17p_cs_fast;
    fast->valid = false;
    if (agx_chip_native_agx3(dev->dev.chip) &&
-       (!agx_chip_native_g15(dev->dev.chip) ||
-        agx_dev_g15_spill_launch(&dev->dev)) &&
+       agx_dev_native_compute_preamble(&dev->dev) &&
        !cmd->in_meta && !cmd->m5_rt_capture && !agx_is_indirect(grid) &&
        !in_threads &&
        !invocation_stat &&

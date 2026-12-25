@@ -1276,7 +1276,7 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
             const enum hk_fs2cs_block_fmt bfmt =
                hk_fs2cs_block_fmt_for_pipe(rt_fmt);
             if (render->color_att_count >
-                   hk_fs2cs_block_store_max_rts(dev->dev.chip) ||
+                   hk_fs2cs_block_store_max_rts(&dev->dev) ||
                 !iview->planes[0].eot_pbe_valid ||
                 layout->tiling != AIL_TILING_GPU ||
                 layout->policy == AIL_LAYOUT_POLICY_M5 ||
@@ -2442,7 +2442,7 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
          if (ail_is_level_logically_compressed(layout,
                                                iview->vk.base_mip_level) &&
              !att->g17p_uncompressed_eot) {
-            if (rt_count > hk_fs2cs_block_store_max_rts(dev->dev.chip) ||
+            if (rt_count > hk_fs2cs_block_store_max_rts(&dev->dev) ||
                 !iview->planes[0].eot_pbe_valid ||
                 layout->tiling != AIL_TILING_GPU ||
                 layout->policy == AIL_LAYOUT_POLICY_M5) {
@@ -2508,7 +2508,8 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
       key.block_fmt = (uint8_t)rt_block_fmts[0];
       key.block_fmt1 =
          (uint8_t)(rt_count > 1 ? rt_block_fmts[1] : HK_FS2CS_BLOCK_NONE);
-      key.no_compute_cprog = agx_chip_native_g15(dev->dev.chip) ? 1 : 0;
+      key.no_compute_cprog =
+         !agx_dev_native_compute_preamble(&dev->dev) ? 1 : 0;
       if (!hk_fs2cs_block_layout(&key, NULL, NULL)) {
          fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
          goto out;

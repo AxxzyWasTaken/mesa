@@ -555,7 +555,7 @@ main(void)
 
    const bool agx3b = agx_chip_native_agx3(dev->dev.chip);
    const bool agx3b_2mrt =
-      agx3b && hk_fs2cs_block_store_max_rts(dev->dev.chip) >= 2u;
+      agx3b && hk_fs2cs_block_store_max_rts(&dev->dev) >= 2u;
    printf("%s (agx3b=%d 2mrt=%d)\n", agx_chip_name(dev->dev.chip),
           agx3b ? 1 : 0, agx3b_2mrt ? 1 : 0);
 
