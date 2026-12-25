@@ -228,19 +228,29 @@ TEST_F(LowerSpill, AGX3SplitsVectorStackAccess)
 
    {
       agx_builder *b = A;
-      agx_index h3 = agx_register(6, AGX_SIZE_16);
-      h3.channels_m1 = 3 - 1;
+      agx_index h3_aligned = agx_register(6, AGX_SIZE_16);
+      h3_aligned.channels_m1 = 3 - 1;
+      agx_index h3_unaligned = agx_register(5, AGX_SIZE_16);
+      h3_unaligned.channels_m1 = 3 - 1;
       agx_index w2 = agx_register(4, AGX_SIZE_32);
       w2.channels_m1 = 2 - 1;
 
-      agx_stack_store(b, h3, agx_immediate(12), i16, BITFIELD_MASK(3));
+      agx_stack_store(b, h3_aligned, agx_immediate(12), i16, BITFIELD_MASK(3));
+      agx_stack_store(b, h3_unaligned, agx_immediate(20), i16,
+                      BITFIELD_MASK(3));
       agx_stack_load_to(b, w2, agx_immediate(8), i32, BITFIELD_MASK(2));
    }
    {
       agx_builder *b = B;
+      /* Aligned h3 at (6, 12) widens its aligned pair (6..7, 12..15) to I32. */
+      agx_stack_store(b, agx_register(6, AGX_SIZE_32), agx_immediate(12), i32,
+                      1);
+      agx_stack_store(b, agx_register(8, AGX_SIZE_16), agx_immediate(16), i16,
+                      1);
+      /* Mismatched parity (odd reg 5, 4B-aligned offset 20) stays scalar I16. */
       for (unsigned c = 0; c < 3; ++c) {
-         agx_stack_store(b, agx_register(6 + c, AGX_SIZE_16),
-                         agx_immediate(12 + 2 * c), i16, 1);
+         agx_stack_store(b, agx_register(5 + c, AGX_SIZE_16),
+                         agx_immediate(20 + 2 * c), i16, 1);
       }
       for (unsigned c = 0; c < 2; ++c) {
          agx_stack_load_to(b, agx_register(4 + 2 * c, AGX_SIZE_32),
@@ -250,6 +260,256 @@ TEST_F(LowerSpill, AGX3SplitsVectorStackAccess)
 
    agx3_split_vector_stack_access(A->shader);
    ASSERT_SHADER_EQUAL(A->shader, B->shader);
+}
+
+TEST_F(LowerSpill, AGX2CoalescesContiguousScalarSpillsAndFills)
+{
+   /* 1. Scrambled scalar I32 spills coalesce to vec4 (128-bit) and scrambled
+    *    scalar I16 fills coalesce to vec3, packing cleanly on AGX2. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G13G);
+      struct agx_shader_info out = {};
+      b->shader->key = &key;
+      b->shader->out = &out;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->scratch_size_B = 256;
+
+      /* Out-of-order contiguous I32 spills: r4..r10 -> bytes 20..35. */
+      agx_mov_to(b, agx_memory_register(14, AGX_SIZE_32),
+                 agx_register(8, AGX_SIZE_32));
+      agx_mov_to(b, agx_memory_register(10, AGX_SIZE_32),
+                 agx_register(4, AGX_SIZE_32));
+      agx_mov_to(b, agx_memory_register(16, AGX_SIZE_32),
+                 agx_register(10, AGX_SIZE_32));
+      agx_mov_to(b, agx_memory_register(12, AGX_SIZE_32),
+                 agx_register(6, AGX_SIZE_32));
+
+      /* Out-of-order contiguous I16 fills: bytes 2..7 -> h1..h3. */
+      agx_mov_to(b, agx_register(3, AGX_SIZE_16),
+                 agx_memory_register(3, AGX_SIZE_16));
+      agx_mov_to(b, agx_register(1, AGX_SIZE_16),
+                 agx_memory_register(1, AGX_SIZE_16));
+      agx_mov_to(b, agx_register(2, AGX_SIZE_16),
+                 agx_memory_register(2, AGX_SIZE_16));
+      agx_stop(b);
+
+      agx_lower_spill(b->shader);
+
+      unsigned stores = 0, loads = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_STACK_STORE) {
+            stores++;
+            EXPECT_EQ(I->format, AGX_FORMAT_I32);
+            EXPECT_EQ(I->mask, BITFIELD_MASK(4));
+            EXPECT_EQ(I->src[0].value, 4u);
+            EXPECT_EQ(agx_channels(I->src[0]), 4u);
+            EXPECT_EQ(I->src[1].value, 20u);
+         } else if (I->op == AGX_OPCODE_STACK_LOAD) {
+            loads++;
+            EXPECT_EQ(I->format, AGX_FORMAT_I16);
+            EXPECT_EQ(I->mask, BITFIELD_MASK(3));
+            EXPECT_EQ(I->dest[0].value, 1u);
+            EXPECT_EQ(agx_channels(I->dest[0]), 3u);
+            EXPECT_EQ(I->src[0].value, 2u);
+         }
+      }
+      EXPECT_EQ(stores, 1u);
+      EXPECT_EQ(loads, 1u);
+
+      struct util_dynarray binary = UTIL_DYNARRAY_INIT;
+      agx_pack_binary(b->shader, &binary);
+      EXPECT_GE(binary.size, 16u);
+      util_dynarray_fini(&binary);
+      ralloc_free(mem);
+   }
+
+   /* 2. Hazards (overlapping stores, overlapping load dests, intervening ALU)
+    *    break coalescing runs cleanly without reordering across WAW. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G13G);
+      b->shader->key = &key;
+      b->shader->scratch_size_B = 256;
+
+      /* Overlapping store to slot 10 breaks run; non-contiguous GPRs do not
+       * merge. */
+      agx_mov_to(b, agx_memory_register(10, AGX_SIZE_32),
+                 agx_register(4, AGX_SIZE_32));
+      agx_mov_to(b, agx_memory_register(10, AGX_SIZE_32),
+                 agx_register(6, AGX_SIZE_32));
+      agx_mov_to(b, agx_memory_register(12, AGX_SIZE_32),
+                 agx_register(6, AGX_SIZE_32));
+
+      /* Intervening ALU prevents merging contiguous stores across it. */
+      agx_mov_to(b, agx_memory_register(20, AGX_SIZE_32),
+                 agx_register(12, AGX_SIZE_32));
+      agx_iadd_to(b, agx_register(14, AGX_SIZE_32),
+                  agx_register(12, AGX_SIZE_32), agx_immediate(1), 0);
+      agx_mov_to(b, agx_memory_register(22, AGX_SIZE_32),
+                 agx_register(14, AGX_SIZE_32));
+
+      /* Overlapping load dest r4 breaks run before second r4 load, which then
+       * merges with contiguous r6 load while preserving WAW order. */
+      agx_mov_to(b, agx_register(4, AGX_SIZE_32),
+                 agx_memory_register(10, AGX_SIZE_32));
+      agx_mov_to(b, agx_register(4, AGX_SIZE_32),
+                 agx_memory_register(12, AGX_SIZE_32));
+      agx_mov_to(b, agx_register(6, AGX_SIZE_32),
+                 agx_memory_register(14, AGX_SIZE_32));
+
+      agx_lower_spill(b->shader);
+
+      unsigned stores = 0, loads = 0;
+      agx_instr *first_load = NULL, *second_load = NULL;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_STACK_STORE) {
+            stores++;
+            EXPECT_EQ(I->mask, 1u);
+         } else if (I->op == AGX_OPCODE_STACK_LOAD) {
+            loads++;
+            if (!first_load)
+               first_load = I;
+            else
+               second_load = I;
+         }
+      }
+      EXPECT_EQ(stores, 5u);
+      EXPECT_EQ(loads, 2u);
+      ASSERT_NE(first_load, nullptr);
+      ASSERT_NE(second_load, nullptr);
+      EXPECT_EQ(first_load->mask, 1u);
+      EXPECT_EQ(first_load->src[0].value, 20u);
+      EXPECT_EQ(second_load->mask, BITFIELD_MASK(2));
+      EXPECT_EQ(second_load->dest[0].value, 4u);
+      EXPECT_EQ(second_load->src[0].value, 24u);
+
+      ralloc_free(mem);
+   }
+}
+
+TEST_F(LowerSpill, AGX3WidensAligned16BitSpillPairsToW32)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.has_scratch = true;
+      struct agx_shader_info out = {};
+      b->shader->key = &key;
+      b->shader->out = &out;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->scratch_size_B = 256;
+
+      /* 1. Aligned half4 store (reg=6, off=12) -> 2x I32 W32. */
+      agx_index h4 = agx_register(6, AGX_SIZE_16);
+      h4.channels_m1 = 3;
+      agx_stack_store(b, h4, agx_immediate(12), i16, BITFIELD_MASK(4));
+
+      /* 2. Odd-started half4 load (reg=5, off=10) -> I16(5,10) + I32(6,12) +
+       *    I16(8,16). */
+      agx_index h4_odd = agx_register(5, AGX_SIZE_16);
+      h4_odd.channels_m1 = 3;
+      agx_stack_load_to(b, h4_odd, agx_immediate(10), i16, BITFIELD_MASK(4));
+
+      /* 3. Out-of-order scalar I16 store pair interleaved with disjoint I32 ->
+       *    widens to I32(10, 32) alongside I32(12, 36). */
+      agx_stack_store(b, agx_register(11, AGX_SIZE_16), agx_immediate(34), i16,
+                      1);
+      agx_stack_store(b, agx_register(12, AGX_SIZE_32), agx_immediate(36), i32,
+                      1);
+      agx_stack_store(b, agx_register(10, AGX_SIZE_16), agx_immediate(32), i16,
+                      1);
+
+      /* 4. Out-of-order scalar I16 load pair -> widens to I32(14, 32). */
+      agx_stack_load_to(b, agx_register(15, AGX_SIZE_16), agx_immediate(34),
+                        i16, 1);
+      agx_stack_load_to(b, agx_register(14, AGX_SIZE_16), agx_immediate(32),
+                        i16, 1);
+
+      /* 5. Negative cases: odd-reg pair (17,40)+(18,42) and 2-mod-4 offset pair
+       *    (20,42)+(21,44) must remain scalar I16. */
+      agx_stack_store(b, agx_register(17, AGX_SIZE_16), agx_immediate(40), i16,
+                      1);
+      agx_stack_store(b, agx_register(18, AGX_SIZE_16), agx_immediate(42), i16,
+                      1);
+      agx_stack_load_to(b, agx_register(20, AGX_SIZE_16), agx_immediate(42),
+                        i16, 1);
+      agx_stack_load_to(b, agx_register(21, AGX_SIZE_16), agx_immediate(44),
+                        i16, 1);
+      agx_stop(b);
+
+      agx3_split_vector_stack_access(b->shader);
+
+      unsigned i32_stores = 0, i16_stores = 0;
+      unsigned i32_loads = 0, i16_loads = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_STACK_STORE) {
+            EXPECT_EQ(I->mask, 1u);
+            if (I->format == AGX_FORMAT_I32) {
+               i32_stores++;
+               EXPECT_EQ(I->src[0].size, AGX_SIZE_32);
+               EXPECT_EQ(I->src[0].value & 1u, 0u);
+               EXPECT_EQ(I->src[1].value & 3u, 0u);
+            } else {
+               EXPECT_EQ(I->format, AGX_FORMAT_I16);
+               i16_stores++;
+            }
+         } else if (I->op == AGX_OPCODE_STACK_LOAD) {
+            EXPECT_EQ(I->mask, 1u);
+            if (I->format == AGX_FORMAT_I32) {
+               i32_loads++;
+               EXPECT_EQ(I->dest[0].size, AGX_SIZE_32);
+               EXPECT_EQ(I->dest[0].value & 1u, 0u);
+               EXPECT_EQ(I->src[0].value & 3u, 0u);
+            } else {
+               EXPECT_EQ(I->format, AGX_FORMAT_I16);
+               i16_loads++;
+            }
+         }
+      }
+
+      /* Stores: 2 from h4 + 1 widened scalar pair + 1 existing I32 = 4 I32,
+       *         2 from odd-reg negative pair = 2 I16.
+       * Loads:  1 middle pair from odd h4 + 1 widened scalar pair = 2 I32,
+       *         2 edges from odd h4 + 2 from 2-mod-4 negative pair = 4 I16. */
+      EXPECT_EQ(i32_stores, 4u);
+      EXPECT_EQ(i16_stores, 2u);
+      EXPECT_EQ(i32_loads, 2u);
+      EXPECT_EQ(i16_loads, 4u);
+
+      /* Full AGX3B/AGX3C/AGX3D binary packing must accept every widened op. */
+      struct util_dynarray binary = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &binary))
+         << "AGX3 pack failed: " << agx3_last_pack_refusal();
+      ASSERT_GT(binary.size, 0u);
+
+      /* First encoded instruction is the widened W32 store of (r3w=6, off=12). */
+      const uint8_t *code = (const uint8_t *)binary.data;
+      agx3_static_spill_store_desc first_store = {};
+      size_t first_len = 0;
+      for (size_t len : {10u, 8u, 6u, 4u}) {
+         if (len <= binary.size &&
+             agx3_static_spill_decode_store(key.dev.encoding, code, len,
+                                            &first_store)) {
+            first_len = len;
+            break;
+         }
+      }
+      ASSERT_GT(first_len, 0u);
+      EXPECT_EQ(first_store.width, AGX3_MEM_W32);
+      EXPECT_EQ(first_store.src, 6u);
+      EXPECT_EQ(first_store.tps_half, 6u);
+
+      util_dynarray_fini(&binary);
+      ralloc_free(mem);
+   }
 }
 
 static void

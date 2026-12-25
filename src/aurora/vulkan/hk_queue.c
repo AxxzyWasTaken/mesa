@@ -1541,27 +1541,45 @@ hk_queue_select_fused_copy_vdms(
             }
 
             if (fc->has_cover_draw &&
-                hk_cover_evaluate_ordered(&copy_cs->cover_draw, order) != NULL)
+                hk_cover_evaluate_ordered(&copy_cs->cover_draw, order) != NULL) {
+               if (unlikely(dev->cover_notes))
+                  hk_frame_anatomy_note(dev, "dual-store submit miss: cover_eval");
                continue;
+            }
 
             if (fc->has_affine_ubo) {
-               if (hk_cover_input_miss(fc->ubo_input) != NULL)
+               if (hk_cover_input_miss(fc->ubo_input) != NULL) {
+                  if (unlikely(dev->cover_notes))
+                     hk_frame_anatomy_note(dev,
+                                           "dual-store submit miss: ubo_input_miss");
                   continue;
+               }
                struct hk_cover_order ubo_order = order;
                ubo_order.copy_count = fc->ubo_copy_count;
                uint32_t avail = 0;
                const uint8_t *ubo_bytes = hk_cover_resolve(
                   fc->ubo_input, &avail, ubo_order, NULL, false);
-               if (!ubo_bytes || avail < fc->ubo_input.size)
+               if (!ubo_bytes || avail < fc->ubo_input.size) {
+                  if (unlikely(dev->cover_notes))
+                     hk_frame_anatomy_note(dev,
+                                           "dual-store submit miss: ubo_resolve");
                   continue;
+               }
                if (!hk_fs_copy_eval_affine_1to1(
                       fc->scale, fc->bias, fc->pixel_origin_int,
                       fc->ubo_min_offset, ubo_bytes, fc->ubo_input.size,
-                      fc->width, fc->height))
+                      fc->width, fc->height)) {
+                  if (unlikely(dev->cover_notes))
+                     hk_frame_anatomy_note(dev,
+                                           "dual-store submit miss: eval_affine_ubo");
                   continue;
+               }
             }
          }
 
+         if (unlikely(dev->cover_notes))
+            hk_frame_anatomy_note(dev, "dual-store fused %ux%u", fc->width,
+                                  fc->height);
          fused_prod_mask[cur_idx] = true;
          fused_vdm_mask[copy_idx] = true;
          fused_count++;
@@ -9535,6 +9553,8 @@ check_ts_aliases:
             const struct hk_bg_eot *bg =
                (cover_hit && cs->cover_draw.bg.usc) ? &cs->cover_draw.bg
                                                     : &cs->cr.bg.main;
+            if (bg == &cs->cr.bg.main)
+               bg = hk_cclear_background(cs);
             const bool cover_elide_z_load = cover_hit && cs->cover_draw.depth;
             if (!asahi_fill_vdm_command_ex(
                    dev, cs, bg, cover_elide_z_load, eot, fuse_copy,
@@ -17910,6 +17930,10 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
     * start their depth tiles from a value their layer holds. */
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_ZCLEAR)) {
       hk_zclear_resolve(dev, submit->command_buffers,
+                        submit->command_buffer_count);
+   }
+   if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_CCLEAR)) {
+      hk_cclear_resolve(dev, submit->command_buffers,
                         submit->command_buffer_count);
    }
 

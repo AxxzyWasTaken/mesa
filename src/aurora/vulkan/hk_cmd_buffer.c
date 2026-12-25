@@ -1765,6 +1765,7 @@ hk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    util_dynarray_fini(&cmd->sync_pass_records);
    util_dynarray_fini(&cmd->render_pack_undef_alias_va);
    util_dynarray_fini(&cmd->render_pack_undef_alias_images);
+   hk_cclear_reset(cmd);
    util_dynarray_fini(&cmd->oq_ends);
    util_dynarray_fini(&cmd->event_cmds);
    hk_release_oq_segments(cmd);
@@ -1879,6 +1880,10 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    if (flags & VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT) {
       hk_compute_pair_arena_reset(&cmd->compute_pair_arena, true);
       hk_as_build_pending_fini(&cmd->as_build_pending);
+      if (cmd->vk.cmd_queue.ctx) {
+         vk_cmd_queue_finish(&cmd->vk.cmd_queue);
+         memset(&cmd->vk.cmd_queue, 0, sizeof(cmd->vk.cmd_queue));
+      }
    }
    memset(&cmd->copy_pending, 0, sizeof(cmd->copy_pending));
    memset(&cmd->marker_pending, 0, sizeof(cmd->marker_pending));
@@ -1965,7 +1970,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->state.pending_dual_store.copy_pass_active = false;
    cmd->state.fs2cs.pending = false;
    cmd->state.fs2cs.holds_secondary_state = false;
-   cmd->state.fs2cs.prev_refused_standalone = false;
+   cmd->state.fs2cs.end_held = false;
    if (cmd->used_cs) {
       static_assert(offsetof(struct hk_compute_state, descriptors) == 0,
                     "descriptors must be first in hk_compute_state");
@@ -2115,6 +2120,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
    cmd->suspended_pass.valid = false;
    hk_m5_superset_clear(cmd);
    hk_render_pack_reset(&cmd->render_pack);
+   hk_cclear_reset(cmd);
    util_dynarray_clear(&cmd->render_pack_undef_alias_va);
    util_dynarray_clear(&cmd->render_pack_undef_alias_images);
    /* Nothing has been recorded since this reset. */
@@ -2197,8 +2203,10 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
    hk_fs2cs_flush_pending(cmd);
    hk_copy_pending_drain(cmd);
 
+   /* Not the command_dispatch_table: the commands after a pass that the
+    * secondary ends may have to wait (hk_fs2cs_hold_end()). */
    const struct vk_device_dispatch_table *disp =
-      cmd->vk.base.device->command_dispatch_table;
+      &cmd->vk.base.device->dispatch_table;
    const struct hk_conditional_render_state primary_conditional =
       cmd->state.conditional;
 
@@ -2238,6 +2246,7 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       cmd->state.conditional = hk_conditional_render_replay_state(
          &primary_conditional, secondary->state.conditional.inherited);
       vk_cmd_queue_execute(&secondary->vk.cmd_queue, commandBuffer, disp);
+      hk_fs2cs_release_end(cmd);
       /* Copies and deferred FS2CS draws queued by the secondary end with it,
        * before restoring conditional state and invalidating graphics state,
        * unless the draw may wait for the end of the pass. */
@@ -3203,6 +3212,8 @@ hk_cmd_buffer_finalize_submit_flags(struct hk_cmd_buffer *cmd)
       flags |= HK_CMD_SUBMIT_HAS_SPARSE_SITES;
    if (cmd->zclear.has_passes)
       flags |= HK_CMD_SUBMIT_HAS_ZCLEAR;
+   if (cmd->cclear.passes)
+      flags |= HK_CMD_SUBMIT_HAS_CCLEAR;
    if ((flags & HK_CMD_SUBMIT_HAS_VDM) &&
        hk_sync_find_deferred_lead_ts(cmd, HK_SYNC_LEAD_TS_DETACH_DRAWS) != NULL)
       flags |= HK_CMD_SUBMIT_HAS_LEAD_TS;
@@ -3370,6 +3381,7 @@ VKAPI_ATTR VkResult VKAPI_CALL
 hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, commandBuffer);
+   hk_fs2cs_release_end(cmd);
    hk_copy_pending_drain(cmd);
 
    if (cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
@@ -3415,6 +3427,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
    hk_cmd_buffer_end_compute_internal(cmd, &cmd->current_cs.post_gfx);
    hk_resolve_pending_oq_available(cmd);
    hk_resolve_deferred_oq_available(cmd);
+   hk_cclear_end_cmd(cmd);
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const bool rpack_tail_clean =
@@ -4354,7 +4367,7 @@ hk_tiled_upload_pending_barrier_keeps(struct hk_cmd_buffer *cmd,
         (cs && !cs->has_unflushed_xfer_write) ||
         (!hk_dependency_is_deferrable_xfer_visibility(dep) &&
          !hk_dependency_is_coherent_xfer_barrier_ex(
-            dep, !(cs && (cs->sync.kind & HK_SYNC_GFX))
+            dep, !hk_cs_has_unflushed_fs2cs(dev, cs)
                     ? HK_COHERENT_XFER_ALLOW_ATT_WRITE
                     : 0))))
       return false;
@@ -4655,6 +4668,10 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          return;
    }
 
+   if (unlikely(cmd->state.fs2cs.end_held) &&
+       hk_fs2cs_hold_barrier(cmd, pDependencyInfo))
+      return;
+
    if (unlikely(cmd->as_build_pending.infos.size)) {
       if (!(cmd->state.render_stores & HK_RENDER_STORES_AVAILABLE) &&
           hk_as_build_pending_barrier_keeps(cmd, pDependencyInfo)) {
@@ -4893,9 +4910,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
    const bool gfx_open = cmd->current_cs.gfx ||
                          cmd->current_cs.pre_gfx ||
                          cmd->current_cs.post_gfx;
-   const bool fs2cs_stream =
-      cs && hk_fs2cs_supported_chip(dev->dev.chip) &&
-      (cs->sync.kind & HK_SYNC_GFX);
+   const bool fs2cs_stream = hk_cs_has_unflushed_fs2cs(dev, cs);
    const bool exec_only =
       !(!gfx_open && !fs2cs_stream
            ? hk_dependency_needs_cdm_cache_flush(cmd, pDependencyInfo)
@@ -4946,6 +4961,11 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                     HK_SYNC_GFX_VTX_MEM | HK_SYNC_GFX_VTX_VB |
                     HK_SYNC_GFX_VTX_UBO)) &&
       hk_sync_xfer_pending(&cmd->sync);
+   const bool xfer_active_in_cs =
+      (cs && (cs->has_unflushed_xfer_write ||
+              cs->pending_xfer_visibility_flush || cs->imm_writes.size)) ||
+      cmd->copy_pending.batch.count || cmd->tiled_upload_pending.count ||
+      xfer_forgets_to_gfx;
    const bool xfer_blocks_weak =
       (cs && cs->has_unflushed_xfer_write &&
        !(cs->pending_xfer_requires_global_store &&
@@ -4956,6 +4976,9 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       HK_CDM_SSBO_BARRIER_ALLOW_ALL_COMMANDS |
       (!init ? HK_CDM_SSBO_BARRIER_ALLOW_NOOP_IMAGES : 0) |
       (!init && !fs2cs_stream ? HK_CDM_SSBO_BARRIER_ALLOW_ATT_WRITE_IMAGES : 0) |
+      (!init && !gfx_open && !xfer_active_in_cs
+          ? HK_CDM_SSBO_BARRIER_ALLOW_XFER_WRITE
+          : 0) |
       (!cmd->state.cs.cdm_stream_has_images
           ? HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ
           : 0) |
@@ -5269,6 +5292,13 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
        cs->current != cs->memory_flush_end &&
        hk_dependency_covers_indirect_read(pDependencyInfo)) {
       cs->pending_indirect_geom_flush = true;
+      uint32_t *word =
+         (uint32_t *)((uint8_t *)cs->current - AGX3_CDM_BARRIER_SIZE);
+      if (cs->current == cs->strong_flush_end &&
+          !((uintptr_t)word & (sizeof(*word) - 1)))
+         cs->pending_indirect_geom_word = word;
+      else
+         cs->pending_indirect_geom_word = NULL;
    }
 
    /* A chain starts where a transfer's writes are made available, and goes on
@@ -14602,6 +14632,9 @@ hk_ensure_cs_has_space(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    cs->end = cs->current + size;
    cs->chunk = T;
    cs->stream_linked |= linked;
+   /* The predecessor chunk may already have been cache-cleaned above; do not
+    * patch a recorded barrier word in a retired chunk. */
+   cs->pending_indirect_geom_word = NULL;
    /* Conservative: AGX3 path chips re-emit their restart state after a
     * link, and HAL200 re-publishes its full bind tail before relying on
     * incremental FS PPP updates or tail elision in the new chunk. */
@@ -16542,10 +16575,12 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
    unsigned gfx_batch[HK_MAX_DEFERRED_CLEARS];
    unsigned gfx_batch_count = 0;
    const struct list_head *before_gfx_batch = NULL;
+   hk_cclear_fills_begin(cmd);
 
    for (unsigned i = 0; i < count; ++i) {
       const struct hk_deferred_clear *e = &entries[i];
       if (e->vdm_cs) {
+         hk_cclear_note_fill(cmd, e->image, PIPE_FORMAT_NONE, NULL);
          /* The empty clear-only render stream is already in control_streams
           * at its recorded VDM position with its dependencies and footprints
           * intact; the render pass that follows would otherwise wait on a
@@ -16593,6 +16628,10 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
          colour[2] = colour[3] = 0;
       }
 
+      hk_cclear_note_fill(
+         cmd, e->image, clear_fmt,
+         e->aspects == VK_IMAGE_ASPECT_COLOR_BIT ? &e->value.color : NULL);
+
       if (e->from_gfx) {
          bool split_batch = false;
          for (unsigned b = 0; !split_batch && b < gfx_batch_count; ++b) {
@@ -16635,6 +16674,7 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
       hk_flush_deferred_clear_gfx_batch_end(cmd, before_gfx_batch, entries,
                                             gfx_batch, gfx_batch_count);
    }
+   hk_cclear_fills_end(cmd);
 
    /* The barriers that followed the clears were recorded before the fills;
     * order everything recorded from now on after them, as

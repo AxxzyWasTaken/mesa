@@ -5194,6 +5194,7 @@ hk_sync_promote_heap_reset(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       return;
    cs->sync.heap_reset_only = false;
    cs->sync.kind |= HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   cs->fs2cs_flushed = false;
    note_last(cmd, cs);
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ];
    req_for_kinds(cmd, cs->sync.kind, dep);
@@ -5377,7 +5378,9 @@ hk_sync_stream_created(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             cmd->state.robust_index_recording &&
             st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX);
          cs->sync.indirect_vdm_pre_gfx =
-            cmd->state.indirect_vdm_recording &&
+            (cmd->state.indirect_vdm_recording ||
+             cmd->state.vdm_truncate_recording ||
+             cmd->state.dgc_patch_recording) &&
             st->in_pass && !cmd->in_meta && (cs->sync.kind & HK_SYNC_GFX) &&
             !agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer);
          /* A depth-only pass, a pure robust-index repair stream, or a pure GPU
@@ -6051,6 +6054,8 @@ hk_sync_check_cs(struct hk_cmd_buffer *cmd)
    /* The stream absorbs the requirement of the work it now carries. */
    hk_sync_stream_wait(cs, dep);
    cs->sync.kind |= kinds;
+   if (kinds & HK_SYNC_GFX)
+      cs->fs2cs_flushed = false;
    if (cs->sync.kind != HK_SYNC_GFX)
       cs->sync.kind |= HK_SYNC_GFX_MEM;
    note_last(cmd, cs);
@@ -7462,6 +7467,73 @@ hk_sync_hoist_vdm_before(struct hk_cmd_buffer *cmd, struct hk_cs *a,
          replace_pointer(&st->last_heap_slot[hs][HK_SYNC_VDM], b, a);
       xfer_replace_stream(st, b, a);
    }
+
+   cmd->sync_pass_records_monotonic = false;
+   st->epoch++;
+}
+
+void
+hk_sync_hoist_cdm_before_vdm(struct hk_cmd_buffer *cmd, struct hk_cs *vdm_cs,
+                             struct hk_cs *cdm_cs)
+{
+   if (!cmd || !vdm_cs || !cdm_cs)
+      return;
+
+   struct hk_sync_state *st = &cmd->sync;
+   assert(vdm_cs->type == HK_CS_VDM && cdm_cs->type == HK_CS_CDM);
+   assert(vdm_cs->node.next == &cdm_cs->node);
+#ifndef NDEBUG
+   for (struct list_head *n = cdm_cs->node.next; n != &cmd->control_streams;
+        n = n->next) {
+      const struct hk_cs *tail_cs = list_entry(n, struct hk_cs, node);
+      assert(tail_cs->type == HK_CS_CDM);
+   }
+#endif
+   assert(vdm_cs->sync.pre_count == 0);
+
+   if (st->lead_ts_vdm == vdm_cs)
+      hk_sync_resolve_lead_ts(cmd, false);
+
+   struct hk_cs *const prev_vdm = previous_on_sq(cmd, vdm_cs);
+
+   if (vdm_cs->sync.usc_inval_elided)
+      hk_sync_restore_usc_inval(cmd, vdm_cs);
+   st->usc_inval_vdm = NULL;
+
+   /* In the prefix model, a cut at `vdm_cs` covered all VDM work <= prev_vdm
+    * plus `vdm_cs` (and transitively `vdm_cs`'s prior/CDM waits on both its 3D
+    * and TA halves). Since the caller proved `cdm_cs` is data-independent of
+    * `vdm_cs`, rewrite a cut on `vdm_cs` to `prev_vdm` while preserving
+    * `vdm_cs`'s transitive prior/CDM waits. */
+   if (cdm_cs->sync.dep[HK_SYNC_VDM].cut == vdm_cs) {
+      cdm_cs->sync.dep[HK_SYNC_VDM].cut = prev_vdm;
+      hoist_merge_a_transitive(cdm_cs->sync.dep, vdm_cs->sync.dep);
+      hoist_merge_a_transitive(cdm_cs->sync.dep, vdm_cs->sync.dep_ta);
+   }
+   replace_pointer(&cdm_cs->sync.att_barrier_fallback, vdm_cs, prev_vdm);
+   replace_pointer(&cdm_cs->sync.skip_fallback[HK_SYNC_VDM], vdm_cs, prev_vdm);
+   replace_pointer(&cdm_cs->sync.prev_mem, vdm_cs, vdm_cs->sync.prev_mem);
+   replace_pointer(&cdm_cs->sync.frag_vdm_mem_covered, vdm_cs,
+                   vdm_cs->sync.frag_vdm_mem_covered);
+
+   /* Move `cdm_cs` immediately before `vdm_cs` and keep list/seq order
+    * strictly monotonic while leaving `vdm_cs->sync.seq - 1` free for any
+    * pre-graphics stream of a merged continuation (so hk_sync_merge_rendering()
+    * sets `pass_start_seq = vdm_cs->sync.seq - 2 >= cdm_cs->sync.seq`). */
+   const uint32_t vdm_old_seq = vdm_cs->sync.seq;
+   list_del(&cdm_cs->node);
+   list_addtail(&cdm_cs->node, &vdm_cs->node);
+   cdm_cs->sync.seq = vdm_old_seq;
+   st->next_seq = MAX2(st->next_seq + 1, vdm_old_seq + 2);
+   vdm_cs->sync.seq = st->next_seq;
+
+   /* Order both halves of `vdm_cs` after `cdm_cs` so any continuation merged
+    * into `vdm_cs` observes the hoisted compute writes. */
+   vdm_cs->sync.dep[HK_SYNC_CDM].cut =
+      hk_sync_later(vdm_cs->sync.dep[HK_SYNC_CDM].cut, cdm_cs);
+   vdm_cs->sync.dep_ta[HK_SYNC_CDM].cut =
+      hk_sync_later(vdm_cs->sync.dep_ta[HK_SYNC_CDM].cut, cdm_cs);
+   usc_inval_update_coverage(vdm_cs);
 
    cmd->sync_pass_records_monotonic = false;
    st->epoch++;
@@ -9089,6 +9161,7 @@ hk_sync_heap_used(struct hk_cmd_buffer *cmd)
       post->sync.heap_reset_only = false;
       if (!(post->sync.kind & HK_SYNC_GFX)) {
          post->sync.kind |= HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+         post->fs2cs_flushed = false;
          note_last(cmd, post);
       }
       hk_sync_stream_wait_all(cmd, post);

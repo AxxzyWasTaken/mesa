@@ -2,8 +2,9 @@
  * Copyright 2026 Aurora Silicon contributors
  * SPDX-License-Identifier: MIT
  *
- * Full-screen passes whose draw comes from a secondary command buffer (run
- * under the no-op DRM shim, one run per chip).
+ * Which full-screen passes run as a dispatch: those whose draw comes from a
+ * secondary command buffer, and passes in a row (run under the no-op DRM shim,
+ * one run per chip).
  *
  * DXVK records the contents of a pass in a secondary on tilers. The only draw
  * of such a pass runs as a dispatch, like an inline one, if the pass gets all
@@ -14,6 +15,11 @@
  * The draw waits for the end of the pass with the state that the secondary left
  * bound. Some tests look at what the dispatch, or the draw that is recorded
  * instead, then reads its inputs from (note_dispatch(), replayed).
+ *
+ * The end of the pass waits in turn, until the driver knows what follows
+ * (hk_fs2cs_hold_end()): passes on one target are one render, passes on many
+ * targets are dispatches in one compute stream, and what a pass on its own is
+ * depends on its size.
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -54,15 +60,35 @@ proc(const char *name)
 
 #define SIZE   128
 #define FORMAT VK_FORMAT_R32_UINT
+#define CHAIN  16
 
-/* SOURCE is only sampled. LARGE has more pixels than a dispatch may cover. No
- * shader can write COMPRESSIBLE, so that its layout may be compressed. */
-enum image { SOURCE, X, Y, LARGE, COMPRESSIBLE, NUM_IMAGES };
+/* SOURCE is only sampled. LARGE has more pixels than a dispatch may cover, and
+ * MEDIUM_* as many as it may cover in a stream with other work. No shader can
+ * write COMPRESSIBLE, so that its layout may be compressed. */
+enum image {
+   SOURCE,
+   X,
+   Y,
+   LARGE,
+   COMPRESSIBLE,
+   MEDIUM_A,
+   MEDIUM_B,
+   TARGETS,
+   NUM_IMAGES = TARGETS + CHAIN,
+};
 
 static uint32_t
 image_size(enum image image)
 {
-   return image == LARGE ? 1024 : SIZE;
+   if (image == LARGE)
+      return 1024;
+   if (image != MEDIUM_A && image != MEDIUM_B)
+      return SIZE;
+
+   uint32_t size = SIZE;
+   while (4 * size * size <= hk_fs2cs_max_pixels(dev->dev.chip))
+      size *= 2;
+   return size;
 }
 
 /* For dynamic rendering, without and with vertices and push constants, a render
@@ -86,8 +112,10 @@ static VkDescriptorPool set_pool;
 static VkDescriptorSet set;
 static VkPipelineLayout layout;
 static VkPipeline pipelines[NUM_PIPELINES];
-static VkRenderPass render_passes[2];
-static VkFramebuffer framebuffers[2];
+/* One subpass, two subpasses, and one that loads its target. */
+static VkRenderPass render_passes[3];
+static VkFramebuffer framebuffers[3];
+static VkPipeline compute_pipeline;
 static VkCommandPool pool;
 static VkQueryPool occlusion_pool, timestamp_pool, primitives_pool;
 static VkBuffer buffer;
@@ -275,15 +303,17 @@ secondary_pass(VkCommandBuffer cb, enum image target, VkCommandBuffer secondary)
    end_pass(cb);
 }
 
+#define LOADS 2
+
 static void
-begin_render_pass(VkCommandBuffer cb, bool two_subpasses,
+begin_render_pass(VkCommandBuffer cb, unsigned object,
                   VkSubpassContents contents)
 {
    const VkClearValue clear[2] = {0};
    const VkRenderPassBeginInfo info = {
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-      .renderPass = render_passes[two_subpasses],
-      .framebuffer = framebuffers[two_subpasses],
+      .renderPass = render_passes[object],
+      .framebuffer = framebuffers[object],
       .renderArea.extent = {SIZE, SIZE},
       .clearValueCount = ARRAY_SIZE(clear),
       .pClearValues = clear,
@@ -314,22 +344,39 @@ end_render_pass(VkCommandBuffer cb)
 }
 
 static void
-memory_barrier(VkCommandBuffer cb)
+attachment_barrier(VkCommandBuffer cb, VkPipelineStageFlags2 dst_stage,
+                   VkAccessFlags2 dst_access)
 {
    const VkMemoryBarrier2 barrier = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
       .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
       .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
-      .dstAccessMask =
-         VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = dst_stage,
+      .dstAccessMask = dst_access,
    };
    PROC(CmdPipelineBarrier2)(cb, &(VkDependencyInfo){
                                     .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
                                     .memoryBarrierCount = 1,
                                     .pMemoryBarriers = &barrier,
                                  });
+}
+
+static void
+memory_barrier(VkCommandBuffer cb)
+{
+   attachment_barrier(
+      cb,
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+}
+
+/* As if a command followed that is neither a pass nor a dispatch. */
+static void
+release_end(VkCommandBuffer cb)
+{
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   hk_fs2cs_release_end(cmd);
 }
 
 /* --- What a dispatch and a draw read their inputs from --- */
@@ -492,6 +539,7 @@ static void
 check_unbound(VkCommandBuffer cb)
 {
    static const struct hk_root_descriptor_table none;
+   release_end(cb);
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
    CHECK(!cmd->state.fs2cs.pending && !cmd->state.fs2cs.holds_secondary_state);
@@ -661,6 +709,7 @@ same_inputs_as_inline(VkCommandBuffer cb)
 
    memset(&dispatched, 0, sizeof(dispatched));
    secondary_pass(cb, X, inputs_secondary(5));
+   release_end(cb);
    CHECK(dispatched.shader == expected.shader);
    CHECK(!memcmp(&dispatched.root, &expected.root, sizeof(expected.root)));
    CHECK(
@@ -672,7 +721,7 @@ static void
 render_pass_object(VkCommandBuffer cb)
 {
    VkCommandBuffer sec = draw_secondary(ONE_SUBPASS);
-   begin_render_pass(cb, false, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+   begin_render_pass(cb, 0, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
    execute(cb, sec);
    end_render_pass(cb);
 }
@@ -681,7 +730,7 @@ static void
 second_subpass(VkCommandBuffer cb)
 {
    VkCommandBuffer sec = draw_secondary(SUBPASS_1);
-   begin_render_pass(cb, true, VK_SUBPASS_CONTENTS_INLINE);
+   begin_render_pass(cb, 1, VK_SUBPASS_CONTENTS_INLINE);
    bind_and_draw(cb, SUBPASS_0);
    bind_and_draw(cb, SUBPASS_0);
    next_subpass(cb, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
@@ -689,9 +738,9 @@ second_subpass(VkCommandBuffer cb)
    end_render_pass(cb);
 }
 
-/* The secondary begins and ends the pass itself. */
-static void
-pass_in_secondary(VkCommandBuffer cb)
+/* A secondary that begins and ends passes itself. */
+static VkCommandBuffer
+begin_secondary_for_passes(void)
 {
    const VkCommandBufferInheritanceInfo inheritance = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO,
@@ -702,10 +751,17 @@ pass_in_secondary(VkCommandBuffer cb)
    };
    VkCommandBuffer sec = allocate(VK_COMMAND_BUFFER_LEVEL_SECONDARY);
    CHECK(PROC(BeginCommandBuffer)(sec, &info) == VK_SUCCESS);
+   return sec;
+}
+
+static void
+pass_in_secondary(VkCommandBuffer cb)
+{
+   VkCommandBuffer sec = begin_secondary_for_passes();
    begin_pass(sec, X, 0);
    bind_and_draw(sec, DYNAMIC);
    end_pass(sec);
-   begin_render_pass(sec, false, VK_SUBPASS_CONTENTS_INLINE);
+   begin_render_pass(sec, 0, VK_SUBPASS_CONTENTS_INLINE);
    bind_and_draw(sec, ONE_SUBPASS);
    end_render_pass(sec);
    end(sec);
@@ -761,6 +817,7 @@ failed_dispatch(VkCommandBuffer cb)
    memset(&replayed, 0, sizeof(replayed));
    fail_dispatches = true;
    secondary_pass(cb, X, sec);
+   release_end(cb);
    fail_dispatches = false;
    check_inputs(&replayed.root, replayed.index_buffer, 5);
    check_unbound(cb);
@@ -811,7 +868,7 @@ mixed_render_pass_object(VkCommandBuffer cb)
 {
    VkCommandBuffer sec = draw_secondary(ONE_SUBPASS);
    begin_render_pass(
-      cb, false, VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_KHR);
+      cb, 0, VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_KHR);
    execute(cb, sec);
    end_render_pass(cb);
 }
@@ -825,7 +882,7 @@ mixed_second_subpass(VkCommandBuffer cb)
    bind_and_draw(first, SUBPASS_0);
    end(first);
    VkCommandBuffer second = draw_secondary(SUBPASS_1);
-   begin_render_pass(cb, true, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+   begin_render_pass(cb, 1, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
    execute(cb, first);
    next_subpass(cb,
                 VK_SUBPASS_CONTENTS_INLINE_AND_SECONDARY_COMMAND_BUFFERS_KHR);
@@ -950,6 +1007,228 @@ nested_secondary(VkCommandBuffer cb)
    secondary_pass(cb, X, outer);
 }
 
+/* --- Passes in a row --- */
+
+static void
+inline_pass(VkCommandBuffer cb, enum image target)
+{
+   begin_pass_with(cb, target, 0, VK_ATTACHMENT_LOAD_OP_LOAD);
+   bind_and_draw(cb, DYNAMIC);
+   end_pass(cb);
+}
+
+static void
+dxvk_pass_on(VkCommandBuffer cb, enum image target)
+{
+   VkCommandBuffer sec = draw_secondary(DYNAMIC);
+   begin_pass_with(cb, target, SECONDARY, VK_ATTACHMENT_LOAD_OP_LOAD);
+   execute(cb, sec);
+   end_pass(cb);
+}
+
+static void
+one_target(VkCommandBuffer cb)
+{
+   for (unsigned i = 0; i < 4; ++i)
+      inline_pass(cb, X);
+}
+
+static void
+one_target_dxvk(VkCommandBuffer cb)
+{
+   for (unsigned i = 0; i < 4; ++i)
+      dxvk_pass_on(cb, X);
+}
+
+static void
+one_target_in_secondary(VkCommandBuffer cb)
+{
+   VkCommandBuffer sec = begin_secondary_for_passes();
+   one_target(sec);
+   end(sec);
+   execute(cb, sec);
+}
+
+static void
+one_target_barriers(VkCommandBuffer cb)
+{
+   for (unsigned i = 0; i < 4; ++i) {
+      inline_pass(cb, X);
+      attachment_barrier(cb, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+   }
+}
+
+/* vkd3d-proton binds the state of the next pass before it begins it. */
+static void
+one_target_bind_first(VkCommandBuffer cb)
+{
+   for (unsigned i = 0; i < 4; ++i) {
+      bind(cb, DYNAMIC);
+      begin_pass_with(cb, X, 0, VK_ATTACHMENT_LOAD_OP_LOAD);
+      PROC(CmdDraw)(cb, 3, 1, 0, 0);
+      end_pass(cb);
+   }
+}
+
+static void
+one_target_objects(VkCommandBuffer cb)
+{
+   for (unsigned i = 0; i < 4; ++i) {
+      begin_render_pass(cb, LOADS, VK_SUBPASS_CONTENTS_INLINE);
+      bind_and_draw(cb, ONE_SUBPASS);
+      end_render_pass(cb);
+   }
+}
+
+static void
+one_target_then_another(VkCommandBuffer cb)
+{
+   inline_pass(cb, X);
+   inline_pass(cb, X);
+   inline_pass(cb, Y);
+}
+
+static void
+many_targets(VkCommandBuffer cb)
+{
+   for (unsigned i = 0; i < CHAIN; ++i)
+      inline_pass(cb, TARGETS + i);
+}
+
+static void
+many_targets_dxvk(VkCommandBuffer cb)
+{
+   for (unsigned i = 0; i < CHAIN; ++i)
+      dxvk_pass_on(cb, TARGETS + i);
+}
+
+static void
+many_targets_in_secondary(VkCommandBuffer cb)
+{
+   VkCommandBuffer sec = begin_secondary_for_passes();
+   many_targets(sec);
+   end(sec);
+   execute(cb, sec);
+}
+
+static void
+many_targets_barriers(VkCommandBuffer cb)
+{
+   for (unsigned i = 0; i < CHAIN; ++i) {
+      inline_pass(cb, TARGETS + i);
+      memory_barrier(cb);
+   }
+}
+
+static void
+ping_pong(VkCommandBuffer cb)
+{
+   for (unsigned i = 0; i < 4; ++i)
+      inline_pass(cb, i % 2 ? Y : X);
+}
+
+static void
+medium_target(VkCommandBuffer cb)
+{
+   inline_pass(cb, MEDIUM_A);
+}
+
+/* The next pass is a render, so there is no stream to share. */
+static void
+medium_then_large(VkCommandBuffer cb)
+{
+   inline_pass(cb, MEDIUM_A);
+   inline_pass(cb, LARGE);
+}
+
+static void
+medium_targets(VkCommandBuffer cb)
+{
+   for (unsigned i = 0; i < 4; ++i)
+      inline_pass(cb, i % 2 ? MEDIUM_B : MEDIUM_A);
+}
+
+static void
+compute(VkCommandBuffer cb)
+{
+   PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_COMPUTE, compute_pipeline);
+   PROC(CmdDispatch)(cb, 1, 1, 1);
+}
+
+static void
+medium_then_compute(VkCommandBuffer cb)
+{
+   inline_pass(cb, MEDIUM_A);
+   compute(cb);
+}
+
+static void
+compute_then_medium(VkCommandBuffer cb)
+{
+   compute(cb);
+   inline_pass(cb, MEDIUM_A);
+}
+
+/* The state of the second pass is bound while the end of the first waits. Each
+ * dispatch reads its own. */
+static void
+state_while_held(VkCommandBuffer cb)
+{
+   begin_pass(cb, X, 0);
+   bind_and_draw_inputs(cb, 5);
+   end_pass(cb);
+
+   const struct push_constants push = {{2.0f, 3.0f}, 6};
+   memset(&dispatched, 0, sizeof(dispatched));
+   bind(cb, DYNAMIC_INPUTS);
+   PROC(CmdPushConstants)(
+      cb, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+      sizeof(push), &push);
+   memory_barrier(cb);
+   CHECK(!dispatched.shader);
+   begin_pass(cb, Y, 0);
+   check_inputs(&dispatched.root, dispatched.params.index_buffer_addr, 5);
+   PROC(CmdDrawIndexed)(cb, 3, 1, 0, 0, 0);
+   end_pass(cb);
+   release_end(cb);
+   check_inputs(&dispatched.root, dispatched.params.index_buffer_addr, 6);
+}
+
+/* Any other command first ends the pass. */
+static void
+then_fill_buffer(VkCommandBuffer cb)
+{
+   inline_pass(cb, X);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   CHECK(cmd->state.fs2cs.end_held);
+   PROC(CmdFillBuffer)(cb, buffer, 0, 4, 0);
+   CHECK(!cmd->state.fs2cs.end_held && !cmd->vk.defer_cmd);
+}
+
+/* A command buffer that is reset while the end of a pass, and a barrier after
+ * it, wait. */
+static void
+reset_while_held(VkCommandBuffer cb)
+{
+   VkCommandBuffer other = begin_primary();
+   inline_pass(other, X);
+   memory_barrier(other);
+   bind(other, DYNAMIC);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, other);
+   CHECK(cmd->state.fs2cs.end_held);
+   CHECK(!list_is_empty(&cmd->vk.cmd_queue.cmds));
+   const VkCommandBufferBeginInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   CHECK(PROC(BeginCommandBuffer)(other, &info) == VK_SUCCESS);
+   CHECK(!cmd->state.fs2cs.end_held && !cmd->vk.defer_cmd);
+   CHECK(list_is_empty(&cmd->vk.cmd_queue.cmds));
+   inline_pass(other, X);
+   end(other);
+}
+
 /* How many draws ran as a dispatch is up to the chip. */
 #define ANY UINT32_MAX
 
@@ -958,6 +1237,12 @@ struct test {
    void (*record)(VkCommandBuffer cb);
    /* Passes that run as a dispatch, and draws in renders. */
    uint32_t dispatches, draws;
+   /* In how many renders and compute streams, if not 0. */
+   uint32_t renders, streams;
+   /* Where a pass on its own has a lower limit
+    * (hk_fs2cs_max_pixels_for_stream()), the passes that ran as a dispatch
+    * elsewhere are renders. */
+   bool cold;
    /* On M1 and M2, if not the same. */
    bool agx2_differs;
    uint32_t agx2_dispatches;
@@ -1009,6 +1294,39 @@ static const struct test tests[] = {
    {"conditional rendering", predicate, 0, 1, .needs = &conditional_rendering},
    {"load of a compressed target", load_compressed, ANY, 1,
     .agx2_differs = true, .agx2_dispatches = 0, .loads = true},
+
+   {"4 passes on a target", one_target, 0, 4, .renders = 1, .loads = true},
+   {"4 DXVK passes on a target", one_target_dxvk, 0, 4, .renders = 1,
+    .loads = true},
+   {"4 passes on a target, in a secondary", one_target_in_secondary, 0, 4,
+    .renders = 1, .loads = true},
+   {"4 passes on a target, barriers", one_target_barriers, 0, 4, .renders = 1,
+    .loads = true},
+   {"4 passes on a target, state bound first", one_target_bind_first, 0, 4,
+    .renders = 1, .loads = true},
+   {"4 render pass objects on a target", one_target_objects, 0, 4,
+    .renders = 1, .loads = true},
+   {"2 passes on a target, 1 on another", one_target_then_another, 1, 2,
+    .renders = 1, .loads = true},
+   {"16 targets", many_targets, CHAIN, 0, .streams = 1, .loads = true},
+   {"16 targets, DXVK", many_targets_dxvk, CHAIN, 0, .streams = 1,
+    .loads = true},
+   {"16 targets, in a secondary", many_targets_in_secondary, CHAIN, 0,
+    .streams = 1, .loads = true},
+   {"16 targets, barriers", many_targets_barriers, CHAIN, 0, .streams = 1,
+    .loads = true},
+   {"two targets in turn", ping_pong, 4, 0, .streams = 1, .loads = true},
+   {"medium target", medium_target, 1, 0, .cold = true, .loads = true},
+   {"medium target, then a large one", medium_then_large, 1, 1, .cold = true,
+    .loads = true},
+   {"medium targets in turn", medium_targets, 4, 0, .streams = 1,
+    .loads = true},
+   {"medium target, then compute", medium_then_compute, 1, 0, .loads = true},
+   {"compute, then a medium target", compute_then_medium, 1, 0, .streams = 1,
+    .loads = true},
+   {"state bound after a pass", state_while_held, 2, 0},
+   {"pass, then a buffer fill", then_fill_buffer, 1, 0, .loads = true},
+   {"command buffer reset after a pass", reset_while_held, 1, 0},
 };
 
 /* With the nestedCommandBuffer feature. */
@@ -1051,32 +1369,44 @@ check(const struct test *t)
 
    const struct hk_fs2cs_stats before = dev->fs2cs.stats;
    t->record(cb);
-   const struct hk_fs2cs_stats after = dev->fs2cs.stats;
    const VkResult result = PROC(EndCommandBuffer)(cb);
+   const struct hk_fs2cs_stats after = dev->fs2cs.stats;
 
    const uint32_t dispatches = after.hits - before.hits;
-   uint32_t draws = 0;
+   uint32_t draws = 0, renders = 0, streams = 0;
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
    list_for_each_entry(struct hk_cs, cs, &cmd->control_streams, node) {
       if (cs->type == HK_CS_VDM)
          draws += cs->stats.cmds;
+      renders += cs->type == HK_CS_VDM;
+      streams += cs->type == HK_CS_CDM && (cs->sync.kind & HK_SYNC_GFX);
    }
 
-   const uint32_t expected = t->agx2_differs && agx_chip_is_agx2(dev->dev.chip)
-                                ? t->agx2_dispatches
-                                : t->dispatches;
+   uint32_t expected = t->agx2_differs && agx_chip_is_agx2(dev->dev.chip)
+                          ? t->agx2_dispatches
+                          : t->dispatches;
+   uint32_t expected_draws = t->draws;
+   if (t->cold && hk_fs2cs_max_pixels_for_stream(dev->dev.chip, false) <
+                     hk_fs2cs_max_pixels_for_stream(dev->dev.chip, true)) {
+      expected_draws += expected;
+      expected = 0;
+   }
    bool ok;
    if (expected == ANY)
-      ok = dispatches + draws == t->draws;
+      ok = dispatches + draws == expected_draws;
    else
       ok = dispatches == expected &&
-           (t->more_draws ? draws >= t->draws : draws == t->draws);
+           (t->more_draws ? draws >= expected_draws : draws == expected_draws);
+   ok &= !t->renders || renders == t->renders;
+   ok &= !t->streams || streams == t->streams;
    ok &= result == VK_SUCCESS;
-   printf("%s %-44s %u dispatches, %u draws", ok ? "ok  " : "FAIL", t->name,
-          dispatches, draws);
+   printf("%s %-44s %u dispatches, %u draws, %u renders, %u streams",
+          ok ? "ok  " : "FAIL", t->name, dispatches, draws, renders, streams);
    if (!ok) {
       if (expected != ANY)
-         printf(", expected %u and %u", expected, t->draws);
+         printf(", expected %u and %u", expected, expected_draws);
+      if (t->renders || t->streams)
+         printf(" in %u and %u", t->renders, t->streams);
       if (result != VK_SUCCESS)
          printf(", vkEndCommandBuffer returned %d", result);
       for (unsigned i = 0; i < HK_FS2CS_REFUSE_COUNT; ++i) {
@@ -1195,11 +1525,32 @@ create_pipeline(VkShaderModule vs, VkShaderModule fs, enum pipeline pipeline)
    return p;
 }
 
-/* Each subpass clears and writes an attachment of its own. */
 static void
-create_render_pass(bool two_subpasses)
+create_compute_pipeline(void)
 {
-   const uint32_t count = two_subpasses ? 2 : 1;
+   VkShaderModule module =
+      shader_module(hk_fs2cs_secondary_comp, sizeof(hk_fs2cs_secondary_comp));
+   const VkComputePipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage =
+         {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = module,
+            .pName = "main",
+         },
+      .layout = layout,
+   };
+   CHECK(PROC(CreateComputePipelines)(device, VK_NULL_HANDLE, 1, &info, NULL,
+                                      &compute_pipeline) == VK_SUCCESS);
+   PROC(DestroyShaderModule)(device, module, NULL);
+}
+
+/* Each subpass clears, or loads, and writes an attachment of its own. */
+static void
+create_render_pass(unsigned object)
+{
+   const uint32_t count = object == 1 ? 2 : 1;
    VkAttachmentDescription2 atts[2];
    VkAttachmentReference2 refs[2];
    VkSubpassDescription2 subpasses[2];
@@ -1208,7 +1559,8 @@ create_render_pass(bool two_subpasses)
          .sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2,
          .format = FORMAT,
          .samples = VK_SAMPLE_COUNT_1_BIT,
-         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .loadOp = object == LOADS ? VK_ATTACHMENT_LOAD_OP_LOAD
+                                   : VK_ATTACHMENT_LOAD_OP_CLEAR,
          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
          .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
          .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
@@ -1236,11 +1588,11 @@ create_render_pass(bool two_subpasses)
       .pSubpasses = subpasses,
    };
    CHECK(PROC(CreateRenderPass2)(device, &info, NULL,
-                                 &render_passes[two_subpasses]) == VK_SUCCESS);
+                                 &render_passes[object]) == VK_SUCCESS);
    const VkImageView targets[2] = {views[X], views[Y]};
    const VkFramebufferCreateInfo fb = {
       .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-      .renderPass = render_passes[two_subpasses],
+      .renderPass = render_passes[object],
       .attachmentCount = count,
       .pAttachments = targets,
       .width = SIZE,
@@ -1248,7 +1600,7 @@ create_render_pass(bool two_subpasses)
       .layers = 1,
    };
    CHECK(PROC(CreateFramebuffer)(device, &fb, NULL,
-                                 &framebuffers[two_subpasses]) == VK_SUCCESS);
+                                 &framebuffers[object]) == VK_SUCCESS);
 }
 
 static VkDeviceMemory
@@ -1381,6 +1733,7 @@ create_buffer(void)
       .usage =
          VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+         VK_BUFFER_USAGE_TRANSFER_DST_BIT |
          (conditional_rendering ? VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT
                                 : 0) |
          (descriptor_buffer ? VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
@@ -1499,8 +1852,9 @@ run(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, VkPhysicalDevice pdev,
    create_images();
    create_set();
    create_buffer();
-   create_render_pass(false);
-   create_render_pass(true);
+   for (unsigned i = 0; i < ARRAY_SIZE(render_passes); ++i)
+      create_render_pass(i);
+   create_compute_pipeline();
    VkShaderModule vs =
       shader_module(hk_fs2cs_order_vert, sizeof(hk_fs2cs_order_vert));
    VkShaderModule fs =
@@ -1519,6 +1873,7 @@ run(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, VkPhysicalDevice pdev,
    primitives_pool = create_query_pool(VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT);
    const VkCommandPoolCreateInfo pool_info = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
    };
    CHECK(PROC(CreateCommandPool)(device, &pool_info, NULL, &pool) ==
          VK_SUCCESS);
@@ -1533,6 +1888,7 @@ run(VkInstance instance, PFN_vkGetInstanceProcAddr gipa, VkPhysicalDevice pdev,
    PROC(DestroyQueryPool)(device, primitives_pool, NULL);
    for (enum pipeline i = 0; i < NUM_PIPELINES; ++i)
       PROC(DestroyPipeline)(device, pipelines[i], NULL);
+   PROC(DestroyPipeline)(device, compute_pipeline, NULL);
    PROC(DestroyShaderModule)(device, vs, NULL);
    PROC(DestroyShaderModule)(device, fs, NULL);
    PROC(DestroyShaderModule)(device, inputs_vs, NULL);

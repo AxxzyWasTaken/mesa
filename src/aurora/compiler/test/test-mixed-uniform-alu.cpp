@@ -346,3 +346,73 @@ TEST(MixedUniformALU, LowerUniformProgramValidatesPhysicalRegisterEncoding)
       ralloc_free(mem);
    }
 }
+
+/* On AGX3B and G18G, materializing one 16-bit half of an aligned 32-bit uniform
+ * word via mov+split caches the sibling half so another source on the same
+ * instruction reading the adjacent half reuses it instead of duplicating
+ * mov+split, without overriding natively-encodable AGX3B FCMPSEL uniform
+ * alternatives. */
+TEST(MixedUniformALU, AGX3HalfUniformPairReusesSplitWord)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(agx_chip_name(chip));
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_16, 4);
+      agx_instr *collect = agx_collect_to(b, vec, 4);
+      for (unsigned c = 0; c < 4; ++c)
+         collect->src[c] = agx_uniform(c, AGX_SIZE_16);
+      agx_unit_test(b, vec);
+
+      agx_lower_uniform_sources(b->shader);
+
+      EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_MOV), 2u);
+      EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_SPLIT), 2u);
+
+      agx_instr *splits[2] = {nullptr, nullptr};
+      unsigned ns = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_SPLIT && ns < 2)
+            splits[ns++] = I;
+      }
+      ASSERT_EQ(ns, 2u);
+      EXPECT_TRUE(agx_is_equiv(collect->src[0], splits[0]->dest[0]));
+      EXPECT_TRUE(agx_is_equiv(collect->src[1], splits[0]->dest[1]));
+      EXPECT_TRUE(agx_is_equiv(collect->src[2], splits[1]->dest[0]));
+      EXPECT_TRUE(agx_is_equiv(collect->src[3], splits[1]->dest[1]));
+      ralloc_free(mem);
+   }
+
+   /* Negative boundary: caching sibling u1 from materializing u0 on AGX3B must
+    * not suppress native FCMPSEL uniform alternative encoding for u1. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_16));
+      agx_index y = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index dst = agx_temp(b->shader, AGX_SIZE_16);
+      agx_instr *sel = agx_fcmpsel_to(
+         b, dst, agx_neg(x), agx_uniform(0, AGX_SIZE_16),
+         agx_uniform(1, AGX_SIZE_16), y, AGX_FCOND_EQ);
+      agx_unit_test(b, dst);
+
+      agx_lower_uniform_sources(b->shader);
+
+      EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_MOV), 1u);
+      EXPECT_EQ(count_opcode(b->shader, AGX_OPCODE_SPLIT), 1u);
+      EXPECT_EQ(sel->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(sel->src[2].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(sel->src[2].value, 1u);
+      ralloc_free(mem);
+   }
+}

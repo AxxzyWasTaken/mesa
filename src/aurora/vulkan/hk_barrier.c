@@ -527,6 +527,8 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       (flags & HK_CDM_SSBO_BARRIER_ALLOW_ATT_WRITE_IMAGES) != 0;
    const bool allow_memory_read =
       (flags & HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ) != 0;
+   const bool allow_xfer_write =
+      (flags & HK_CDM_SSBO_BARRIER_ALLOW_XFER_WRITE) != 0;
 
    if (!dep || dep->pNext != NULL ||
        (dep->dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0)
@@ -635,8 +637,8 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
       VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 
-   const VkAccessFlags2 non_compute_mem_write_reject =
-      VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+   const VkPipelineStageFlags2 xfer_only_src_stages =
+      xfer_stages | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
 
    bool has_compute_src = false;
    bool has_compute_dst = false;
@@ -653,7 +655,14 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       const bool entry_dst = (b->dstStageMask & compute_dst_stage) != 0;
       if (!allow_all_commands && (!entry_src || !entry_dst))
          return false;
-      if (!entry_src && (b->srcAccessMask & non_compute_mem_write_reject))
+      const bool xfer_only_mem_write =
+         allow_xfer_write && (b->srcStageMask & xfer_stages) != 0 &&
+         (b->srcStageMask & ~xfer_only_src_stages) == 0;
+      if (!entry_src &&
+          ((!allow_xfer_write &&
+            (b->srcAccessMask & VK_ACCESS_2_TRANSFER_WRITE_BIT)) ||
+           ((b->srcAccessMask & VK_ACCESS_2_MEMORY_WRITE_BIT) &&
+            !xfer_only_mem_write)))
          return false;
       has_compute_src |= entry_src;
       has_compute_dst |= entry_dst;
@@ -674,7 +683,14 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       const bool entry_dst = (b->dstStageMask & compute_dst_stage) != 0;
       if (!allow_all_commands && (!entry_src || !entry_dst))
          return false;
-      if (!entry_src && (b->srcAccessMask & non_compute_mem_write_reject))
+      const bool xfer_only_mem_write =
+         allow_xfer_write && (b->srcStageMask & xfer_stages) != 0 &&
+         (b->srcStageMask & ~xfer_only_src_stages) == 0;
+      if (!entry_src &&
+          ((!allow_xfer_write &&
+            (b->srcAccessMask & VK_ACCESS_2_TRANSFER_WRITE_BIT)) ||
+           ((b->srcAccessMask & VK_ACCESS_2_MEMORY_WRITE_BIT) &&
+            !xfer_only_mem_write)))
          return false;
       has_compute_src |= entry_src;
       has_compute_dst |= entry_dst;
@@ -689,7 +705,7 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
    const VkAccessFlags2 image_non_compute_write_access =
-      VK_ACCESS_2_TRANSFER_WRITE_BIT |
+      (allow_xfer_write ? 0 : VK_ACCESS_2_TRANSFER_WRITE_BIT) |
       (allow_att_write_images ? 0 : image_att_write_access);
    const VkAccessFlags2 image_write_access =
       image_non_compute_write_access |
@@ -714,7 +730,14 @@ hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
          return false;
       if (b->srcAccessMask & image_non_compute_write_access)
          return false;
-      if ((b->srcAccessMask & image_write_access) &&
+      const bool img_xfer_only_mem_write =
+         allow_xfer_write && (b->srcStageMask & xfer_stages) != 0 &&
+         (b->srcStageMask & ~xfer_only_src_stages) == 0;
+      const VkAccessFlags2 img_write_check =
+         img_xfer_only_mem_write
+            ? (image_write_access & ~VK_ACCESS_2_MEMORY_WRITE_BIT)
+            : image_write_access;
+      if ((b->srcAccessMask & img_write_check) &&
           !(b->srcStageMask & compute_src_stage))
          return false;
       has_compute_src |= (b->srcStageMask & compute_src_stage) != 0;

@@ -212,6 +212,10 @@ struct test {
    enum write write;
    /* On M1 and M2, and on later chips. */
    unsigned agx2, agx3;
+   /* Pure WAR behind a deferred attachment barrier: single-die AGX3 without
+    * memory-scoped ordering records keeps the preceding launch's weak ordering
+    * record before pass C instead of emitting a strong cache flush. */
+   bool war_only;
 };
 
 static bool failed;
@@ -246,11 +250,19 @@ check(VkCommandPool pool, const struct test *t)
                        : VK_IMAGE_LAYOUT_GENERAL);
    }
 
+   /* The driver ends a pass when it knows what follows. Do not wait for that
+    * where this looks at the stream. */
    pass(cb, X, VK_IMAGE_LAYOUT_GENERAL, SOURCE, t->reads);
+   hk_fs2cs_release_end(cmd);
    const struct hk_cs *cs = cmd->current_cs.cs;
    bool joined = cs && (cs->sync.kind & HK_SYNC_GFX) && cs->stats.cmds;
+   const size_t full_launch_B =
+      joined
+         ? (size_t)((const uint8_t *)cs->current - (const uint8_t *)cs->start)
+         : 0;
    uint32_t cmds = joined ? cs->stats.cmds : 0;
    pass(cb, Z, VK_IMAGE_LAYOUT_GENERAL, W, t->reads);
+   hk_fs2cs_release_end(cmd);
    joined = joined && cmd->current_cs.cs == cs && cs->stats.cmds > cmds &&
             (t->reads == UNKNOWN) == (cs->fs2cs_reads.bloom == UINT64_MAX);
 
@@ -267,9 +279,21 @@ check(VkCommandPool pool, const struct test *t)
    if (t->barrier == MEMORY || t->barrier == TRANSITION_MEMORY)
       memory_barrier(cb);
    /* M1 and M2 have no such record. */
-   const bool record = joined && !agx2 && cs->app_dispatch_end != cs->current;
-   for (unsigned i = 0; i < t->between; ++i)
+   const bool barrier_record =
+      joined && !agx2 && cs->app_dispatch_end != cs->current;
+   for (unsigned i = 0; i < t->between; ++i) {
       pass(cb, Y, VK_IMAGE_LAYOUT_GENERAL, SOURCE, KNOWN);
+      hk_fs2cs_release_end(cmd);
+   }
+   const uint8_t *const before_c =
+      joined ? (const uint8_t *)cs->current : NULL;
+   uint32_t tail_before_c = 0;
+   const bool have_tail_before_c =
+      joined && !agx2 &&
+      before_c >= (const uint8_t *)cs->start + AGX3_CDM_BARRIER_SIZE;
+   if (have_tail_before_c)
+      memcpy(&tail_before_c, before_c - AGX3_CDM_BARRIER_SIZE,
+             sizeof(tail_before_c));
    if (t->write == RENDER_PASS) {
       render_pass_object(cb, t->target, SOURCE);
    } else {
@@ -278,13 +302,27 @@ check(VkCommandPool pool, const struct test *t)
                                   : VK_IMAGE_LAYOUT_GENERAL,
            SOURCE, KNOWN);
    }
+   hk_fs2cs_release_end(cmd);
    joined = joined && cmd->current_cs.cs == cs &&
             cs->stats.cmds > cmds + t->between;
 
    if (joined) {
       const uint32_t found = cs->stats.flushes - flushes;
+      uint32_t tail_after_c = 0;
+      if (have_tail_before_c)
+         memcpy(&tail_after_c, before_c - AGX3_CDM_BARRIER_SIZE,
+                sizeof(tail_after_c));
+      const bool pass_c_kept_record =
+         have_tail_before_c && !found &&
+         (size_t)((const uint8_t *)cs->current - before_c) == full_launch_B &&
+         tail_after_c == tail_before_c;
+      const bool record = barrier_record || pass_c_kept_record;
       const enum order order = found ? FLUSH : record ? RECORD : OVERLAP;
-      const unsigned expected = agx2 ? t->agx2 : t->agx3;
+      const bool agx3_war_weak =
+         !agx2 && agx_chip_is_agx3_single_die(dev->dev.chip) &&
+         !agx_cdm_ordering_memory_scope(&dev->dev);
+      const unsigned expected =
+         agx2 ? t->agx2 : (t->war_only && agx3_war_weak ? RECORD : t->agx3);
       const bool ok = (order & expected) != 0;
       printf("%s %-52s %u flushes%s, expected%s%s%s\n", ok ? "ok  " : "FAIL",
              t->name, found, record ? " and a record" : "",
@@ -304,44 +342,44 @@ static const struct test tests[] = {
    /* M1 and M2 order each pass after the one before it without a barrier
     * (hk_CmdEndRendering()), and take the flush of a global barrier at once. */
    {"no barrier, write W",
-    KNOWN, NONE, 0, W, GENERAL, FLUSH, OVERLAP},
+    KNOWN, NONE, 0, W, GENERAL, FLUSH, OVERLAP, false},
    {"memory barrier, write W",
-    KNOWN, MEMORY, 0, W, GENERAL, FLUSH, FLUSH},
+    KNOWN, MEMORY, 0, W, GENERAL, FLUSH, FLUSH, true},
    {"memory barrier, write Y, write W",
-    KNOWN, MEMORY, 1, W, GENERAL, FLUSH, FLUSH},
+    KNOWN, MEMORY, 1, W, GENERAL, FLUSH, FLUSH, true},
    {"memory barrier, write Y",
-    KNOWN, MEMORY, 0, Y, GENERAL, FLUSH, OVERLAP},
+    KNOWN, MEMORY, 0, Y, GENERAL, FLUSH, OVERLAP, false},
    {"memory barrier, write X",
-    KNOWN, MEMORY, 0, X, GENERAL, FLUSH, FLUSH},
+    KNOWN, MEMORY, 0, X, GENERAL, FLUSH, FLUSH, false},
    {"image barrier on X, write W",
-    KNOWN, IMAGE_X, 0, W, GENERAL, FLUSH, FLUSH},
+    KNOWN, IMAGE_X, 0, W, GENERAL, FLUSH, FLUSH, false},
    /* M3 and later keep the ordering record of pass B here. */
    {"image barrier on another image, write W",
-    KNOWN, IMAGE_OTHER, 0, W, GENERAL, FLUSH, RECORD},
+    KNOWN, IMAGE_OTHER, 0, W, GENERAL, FLUSH, RECORD, false},
    {"image barrier on another image, write Y",
-    KNOWN, IMAGE_OTHER, 0, Y, GENERAL, OVERLAP, RECORD},
+    KNOWN, IMAGE_OTHER, 0, Y, GENERAL, OVERLAP, RECORD, false},
 
    /* The layout is that of an attachment because of the barrier itself. */
    {"transition of W, write W",
-    KNOWN, TRANSITION, 0, W, ATTACHMENT, FLUSH, RECORD},
+    KNOWN, TRANSITION, 0, W, ATTACHMENT, FLUSH, RECORD, false},
    {"unknown reads, transition of W, write W",
-    UNKNOWN, TRANSITION, 0, W, ATTACHMENT, FLUSH, RECORD},
+    UNKNOWN, TRANSITION, 0, W, ATTACHMENT, FLUSH, RECORD, false},
    {"unknown reads, transition of W, memory barrier, write W",
-    UNKNOWN, TRANSITION_MEMORY, 0, W, ATTACHMENT, FLUSH, RECORD | FLUSH},
+    UNKNOWN, TRANSITION_MEMORY, 0, W, ATTACHMENT, FLUSH, RECORD | FLUSH, false},
 
    /* The layout tells that pass B did not read Y. */
    {"unknown reads, memory barrier, write Y",
-    UNKNOWN, MEMORY, 0, Y, ATTACHMENT, FLUSH, OVERLAP},
+    UNKNOWN, MEMORY, 0, Y, ATTACHMENT, FLUSH, OVERLAP, false},
    {"unknown reads, memory barrier, write Y in GENERAL",
-    UNKNOWN, MEMORY, 0, Y, GENERAL, FLUSH, FLUSH},
+    UNKNOWN, MEMORY, 0, Y, GENERAL, FLUSH, FLUSH, true},
 
    /* The layout tells nothing: the transition comes with the pass. */
    {"render pass object, write W",
-    KNOWN, NONE, 0, W, RENDER_PASS, FLUSH, FLUSH},
+    KNOWN, NONE, 0, W, RENDER_PASS, FLUSH, FLUSH, true},
    {"render pass object, write Y",
-    KNOWN, NONE, 0, Y, RENDER_PASS, FLUSH, OVERLAP},
+    KNOWN, NONE, 0, Y, RENDER_PASS, FLUSH, OVERLAP, false},
    {"unknown reads, render pass object, write Y",
-    UNKNOWN, NONE, 0, Y, RENDER_PASS, FLUSH, FLUSH},
+    UNKNOWN, NONE, 0, Y, RENDER_PASS, FLUSH, FLUSH, true},
 };
 
 static VkShaderModule

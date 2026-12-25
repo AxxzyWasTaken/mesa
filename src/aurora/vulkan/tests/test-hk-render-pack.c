@@ -285,7 +285,27 @@ test_continues(void)
      hk_render_pack_continues(&a, &b, false, false, false));
    RESET();
    b.att[HK_RENDER_PACK_DEPTH].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-   T("depth STORE -> DONT_CARE refuses",
+   T("depth STORE -> DONT_CARE continues",
+     !hk_render_pack_continues(&a, &b, false, false, false) &&
+        !hk_render_pack_continues(&a, &b, true, false, true) &&
+        !hk_render_pack_continues(&a, &b, false, true, false));
+   b.flags |= VK_RENDERING_SUSPENDING_BIT;
+   T("depth STORE -> DONT_CARE refuses when B suspends",
+     hk_render_pack_continues(&a, &b, false, false, false));
+   RESET();
+   a.att[HK_RENDER_PACK_DEPTH].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   b.att[HK_RENDER_PACK_DEPTH].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+   T("depth DONT_CARE -> STORE refuses",
+     hk_render_pack_continues(&a, &b, false, false, false));
+   RESET();
+   a.att[HK_RENDER_PACK_DEPTH].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   b.att[HK_RENDER_PACK_DEPTH].store_op = VK_ATTACHMENT_STORE_OP_NONE;
+   T("depth DONT_CARE -> NONE refuses",
+     hk_render_pack_continues(&a, &b, false, false, false));
+   RESET();
+   a.att[HK_RENDER_PACK_DEPTH].store_op = VK_ATTACHMENT_STORE_OP_NONE;
+   b.att[HK_RENDER_PACK_DEPTH].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   T("depth NONE -> DONT_CARE refuses",
      hk_render_pack_continues(&a, &b, false, false, false));
    RESET();
    b.att[HK_RENDER_PACK_DEPTH].store_op = VK_ATTACHMENT_STORE_OP_NONE;
@@ -305,6 +325,19 @@ test_continues(void)
    b.att[HK_RENDER_PACK_STENCIL].store_op = VK_ATTACHMENT_STORE_OP_NONE;
    T("stencil STORE -> NONE continues",
      !hk_render_pack_continues(&a, &b, false, false, false));
+   b.att[HK_RENDER_PACK_STENCIL].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   T("stencil STORE -> DONT_CARE continues",
+     !hk_render_pack_continues(&a, &b, false, false, false));
+   b.flags |= VK_RENDERING_SUSPENDING_BIT;
+   T("stencil STORE -> DONT_CARE refuses when B suspends",
+     hk_render_pack_continues(&a, &b, false, false, false));
+   RESET();
+   a.att[HK_RENDER_PACK_STENCIL] = a.att[HK_RENDER_PACK_DEPTH];
+   b.att[HK_RENDER_PACK_STENCIL] = a.att[HK_RENDER_PACK_DEPTH];
+   a.att[HK_RENDER_PACK_STENCIL].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   b.att[HK_RENDER_PACK_STENCIL].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+   T("stencil DONT_CARE -> STORE refuses",
+     hk_render_pack_continues(&a, &b, false, false, false));
    RESET();
    b.att[0].resolve_mode = VK_RESOLVE_MODE_AVERAGE_BIT;
    b.att[0].store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -5665,6 +5698,609 @@ test_robust_index_pre_cs_coalesce(void)
    }
 }
 
+static void
+test_zs_store_drop(void)
+{
+   /* Helper to pack ZLS_CONTROL with consistent D32F + optional S8 layout. */
+   struct agx_zls_control_packed ctrl_partial;
+   agx_pack(&ctrl_partial, ZLS_CONTROL, cfg) {
+      cfg.z_load = true;
+      cfg.z_store = true;
+      cfg.z_load_compress = true;
+      cfg.z_store_compress = true;
+      cfg.z_load_tiling = AGX_ZLS_TILING_TWIDDLED;
+      cfg.z_store_tiling = AGX_ZLS_TILING_TWIDDLED;
+      cfg.z_format = AGX_ZLS_FORMAT_32F;
+   }
+
+   /* 1. 2-CB depth CLEAR+STORE -> LOAD+DONT_CARE (zls_precise): packs and
+    * clears final z_store while preserving z_load == false and partial store. */
+   {
+      struct hk_cmd_buffer *z1 = split(12), *z2 = split(8);
+      struct hk_cs *s1 = first_cs(z1), *s2 = first_cs(z2);
+      z1->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].load_op =
+         VK_ATTACHMENT_LOAD_OP_CLEAR;
+      z1->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].load_op =
+         VK_ATTACHMENT_LOAD_OP_CLEAR;
+      z2->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      z2->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      agx_pack(&s1->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = false;
+         cfg.z_store = true;
+         cfg.z_load_compress = true;
+         cfg.z_store_compress = true;
+         cfg.z_load_tiling = AGX_ZLS_TILING_TWIDDLED;
+         cfg.z_store_tiling = AGX_ZLS_TILING_TWIDDLED;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      agx_pack(&s2->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = false;
+         cfg.z_load_compress = true;
+         cfg.z_store_compress = true;
+         cfg.z_load_tiling = AGX_ZLS_TILING_TWIDDLED;
+         cfg.z_store_tiling = AGX_ZLS_TILING_TWIDDLED;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      s1->cr.zls_control_partial = s2->cr.zls_control_partial = ctrl_partial;
+
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, z1, s1);
+      T("zs_drop: 2-CB CLEAR+STORE -> LOAD+DONT_CARE boundary accepts",
+        !hk_render_pack_boundary(&run, z1, z2, s2, s1));
+
+      struct hk_cmd_buffer *cmds[] = {z1, z2};
+      struct hk_cs *pkt = NULL;
+      pack(cmds, 2, &pkt);
+      agx_unpack(NULL, &pkt->cr.zls_control, ZLS_CONTROL, zc);
+      agx_unpack(NULL, &pkt->cr.zls_control_partial, ZLS_CONTROL, zp);
+      T("zs_drop: 2-CB packet clears z_store, keeps z_load=0 and partial store",
+        !zc.z_load && !zc.z_store && zp.z_load && zp.z_store);
+   }
+
+   /* 2. Non-zls_precise fallback (final member still has z_store=true): packs
+    * cleanly and keeps final z_store=true. */
+   {
+      struct hk_cmd_buffer *z1 = split(10), *z2 = split(6);
+      struct hk_cs *s1 = first_cs(z1), *s2 = first_cs(z2);
+      z2->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      z2->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      agx_pack(&s1->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = false;
+         cfg.z_store = true;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      agx_pack(&s2->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = true;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, z1, s1);
+      T("zs_drop: non-precise STORE -> DONT_CARE boundary accepts",
+        !hk_render_pack_boundary(&run, z1, z2, s2, s1));
+      struct hk_cmd_buffer *cmds[] = {z1, z2};
+      struct hk_cs *pkt = NULL;
+      pack(cmds, 2, &pkt);
+      agx_unpack(NULL, &pkt->cr.zls_control, ZLS_CONTROL, zc);
+      T("zs_drop: non-precise packet keeps z_store=true", !zc.z_load && zc.z_store);
+   }
+
+   /* 3. 3-CB chains: STORE -> STORE -> DONT_CARE and STORE -> DONT_CARE ->
+    * DONT_CARE pack and drop final z_store; STORE -> DONT_CARE -> STORE refuses
+    * the 3rd CB; STORE -> NONE -> DONT_CARE refuses the 3rd CB. */
+   {
+      struct hk_cmd_buffer *z1 = split(5), *z2 = split(5), *z3 = split(5),
+                           *z4 = split(5);
+      struct hk_cs *s1 = first_cs(z1), *s2 = first_cs(z2), *s3 = first_cs(z3),
+                   *s4 = first_cs(z4);
+      struct agx_zls_control_packed ctrl_store, ctrl_drop;
+      agx_pack(&ctrl_store, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = true;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      agx_pack(&ctrl_drop, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = false;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      s1->cr.zls_control = s2->cr.zls_control = s4->cr.zls_control = ctrl_store;
+      s3->cr.zls_control = ctrl_drop;
+      z3->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      z3->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, z1, s1);
+      T("zs_drop: 3-CB STORE -> STORE packs",
+        !hk_render_pack_boundary(&run, z1, z2, s2, s1));
+      hk_render_pack_run_join(&run, z1, z2, s2);
+      T("zs_drop: 3-CB STORE -> STORE -> DONT_CARE packs",
+        !hk_render_pack_boundary(&run, z2, z3, s3, s1));
+      hk_render_pack_run_join(&run, z2, z3, s3);
+      T("zs_drop: 4th CB STORE after DONT_CARE refuses",
+        hk_render_pack_boundary(&run, z3, z4, s4, s1) != NULL);
+
+      struct hk_cmd_buffer *cmds[] = {z1, z2, z3};
+      struct hk_cs *pkt = NULL;
+      pack(cmds, 3, &pkt);
+      agx_unpack(NULL, &pkt->cr.zls_control, ZLS_CONTROL, zc);
+      T("zs_drop: 3-CB STORE -> STORE -> DONT_CARE packet clears z_store",
+        zc.z_load && !zc.z_store);
+
+      /* STORE -> DONT_CARE -> DONT_CARE packs and clears z_store. */
+      struct hk_cmd_buffer *d2 = split(5);
+      struct hk_cs *sd2 = first_cs(d2);
+      sd2->cr.zls_control = ctrl_drop;
+      d2->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      d2->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      hk_render_pack_run_start(&run, z1, s1);
+      T("zs_drop: STORE -> DONT_CARE packs",
+        !hk_render_pack_boundary(&run, z1, d2, sd2, s1));
+      hk_render_pack_run_join(&run, z1, d2, sd2);
+      T("zs_drop: STORE -> DONT_CARE -> DONT_CARE packs",
+        !hk_render_pack_boundary(&run, d2, z3, s3, s1));
+      struct hk_cmd_buffer *cmds2[] = {z1, d2, z3};
+      pkt = NULL;
+      pack(cmds2, 3, &pkt);
+      agx_unpack(NULL, &pkt->cr.zls_control, ZLS_CONTROL, zc2);
+      T("zs_drop: STORE -> DONT_CARE -> DONT_CARE packet clears z_store",
+        zc2.z_load && !zc2.z_store);
+
+      /* STORE -> NONE -> DONT_CARE refuses at NONE -> DONT_CARE. */
+      struct hk_cmd_buffer *n2 = split(5);
+      struct hk_cs *sn2 = first_cs(n2);
+      sn2->cr.zls_control = ctrl_drop;
+      n2->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_NONE;
+      n2->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_NONE;
+      hk_render_pack_run_start(&run, z1, s1);
+      T("zs_drop: STORE -> NONE packs",
+        !hk_render_pack_boundary(&run, z1, n2, sn2, s1));
+      hk_render_pack_run_join(&run, z1, n2, sn2);
+      T("zs_drop: STORE -> NONE -> DONT_CARE refuses",
+        hk_render_pack_boundary(&run, n2, z3, s3, s1) != NULL);
+   }
+
+   /* 4. Mixed D32S8: depth STORE -> DONT_CARE + stencil STORE -> NONE drops
+    * z_store while preserving s_store (and vice versa). */
+   {
+      struct hk_cmd_buffer *a = split(6), *b = split(6);
+      struct hk_cs *sa = first_cs(a), *sb = first_cs(b);
+      sa->cr.stencil.buffer = sb->cr.stencil.buffer = UINT64_C(0x4000000);
+      a->render_pack.head_pass.att[HK_RENDER_PACK_STENCIL] =
+         a->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH];
+      a->render_pack.tail_pass.att[HK_RENDER_PACK_STENCIL] =
+         a->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH];
+      b->render_pack.head_pass.att[HK_RENDER_PACK_STENCIL] =
+         b->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH];
+      b->render_pack.tail_pass.att[HK_RENDER_PACK_STENCIL] =
+         b->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH];
+      b->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      b->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      b->render_pack.head_pass.att[HK_RENDER_PACK_STENCIL].store_op =
+         VK_ATTACHMENT_STORE_OP_NONE;
+      b->render_pack.tail_pass.att[HK_RENDER_PACK_STENCIL].store_op =
+         VK_ATTACHMENT_STORE_OP_NONE;
+      agx_pack(&sa->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = true;
+         cfg.s_load = true;
+         cfg.s_store = true;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      agx_pack(&sb->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = false;
+         cfg.s_load = true;
+         cfg.s_store = false;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, a, sa);
+      T("zs_drop: mixed depth drop + stencil NONE boundary accepts",
+        !hk_render_pack_boundary(&run, a, b, sb, sa));
+      struct hk_cmd_buffer *cmds[] = {a, b};
+      struct hk_cs *pkt = NULL;
+      pack(cmds, 2, &pkt);
+      agx_unpack(NULL, &pkt->cr.zls_control, ZLS_CONTROL, zc);
+      T("zs_drop: mixed packet drops z_store and keeps s_store",
+        !zc.z_store && zc.s_store);
+
+      /* Reverse: depth STORE -> NONE, stencil STORE -> DONT_CARE. */
+      b->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_NONE;
+      b->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_NONE;
+      b->render_pack.head_pass.att[HK_RENDER_PACK_STENCIL].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      b->render_pack.tail_pass.att[HK_RENDER_PACK_STENCIL].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      hk_render_pack_run_start(&run, a, sa);
+      T("zs_drop: mixed depth NONE + stencil drop boundary accepts",
+        !hk_render_pack_boundary(&run, a, b, sb, sa));
+      pkt = NULL;
+      pack(cmds, 2, &pkt);
+      agx_unpack(NULL, &pkt->cr.zls_control, ZLS_CONTROL, zc2);
+      T("zs_drop: mixed reverse packet keeps z_store and drops s_store",
+        zc2.z_store && !zc2.s_store);
+
+      /* Mixed D32S8: depth STORE -> DONT_CARE + stencil STORE -> STORE (and
+       * reverse). */
+      b->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      b->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      b->render_pack.head_pass.att[HK_RENDER_PACK_STENCIL].store_op =
+         VK_ATTACHMENT_STORE_OP_STORE;
+      b->render_pack.tail_pass.att[HK_RENDER_PACK_STENCIL].store_op =
+         VK_ATTACHMENT_STORE_OP_STORE;
+      agx_pack(&sb->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = false;
+         cfg.s_load = true;
+         cfg.s_store = true;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      hk_render_pack_run_start(&run, a, sa);
+      T("zs_drop: mixed depth drop + stencil STORE boundary accepts",
+        !hk_render_pack_boundary(&run, a, b, sb, sa));
+      pkt = NULL;
+      pack(cmds, 2, &pkt);
+      agx_unpack(NULL, &pkt->cr.zls_control, ZLS_CONTROL, zc3);
+      T("zs_drop: mixed depth drop + stencil STORE drops z_store, keeps s_store",
+        !zc3.z_store && zc3.s_store);
+
+      b->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_STORE;
+      b->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_STORE;
+      b->render_pack.head_pass.att[HK_RENDER_PACK_STENCIL].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      b->render_pack.tail_pass.att[HK_RENDER_PACK_STENCIL].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      agx_pack(&sb->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = true;
+         cfg.s_load = true;
+         cfg.s_store = false;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      hk_render_pack_run_start(&run, a, sa);
+      T("zs_drop: mixed depth STORE + stencil drop boundary accepts",
+        !hk_render_pack_boundary(&run, a, b, sb, sa));
+      pkt = NULL;
+      pack(cmds, 2, &pkt);
+      agx_unpack(NULL, &pkt->cr.zls_control, ZLS_CONTROL, zc4);
+      T("zs_drop: mixed depth STORE + stencil drop keeps z_store, drops s_store",
+        zc4.z_store && !zc4.s_store);
+   }
+
+   /* 5. Untouched ZLS plane elision interplay:
+    * (a) A clears+stores depth, B is LOAD+DONT_CARE with depth elided ->
+    *     keeps A's depth buffer for partial renders and clears final z_store.
+    * (b) Both A (LOAD+STORE) and B (LOAD+DONT_CARE) elided depth -> stays
+    *     fully elided with zero depth buffer and z_store == false.
+    * (c) A (LOAD+STORE) elided depth, B (LOAD+DONT_CARE) touches depth ->
+    *     restores depth buffer with z_load == true and z_store == false. */
+   {
+      struct agx_zls_control_packed ctrl_a_full, ctrl_b_full, ctrl_empty = {0};
+      agx_pack(&ctrl_a_full, ZLS_CONTROL, cfg) {
+         cfg.z_load = false;
+         cfg.z_store = true;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      agx_pack(&ctrl_b_full, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = false;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+
+      /* (a) */
+      struct hk_cmd_buffer *a = split(4), *b = split(4);
+      struct hk_cs *sa = first_cs(a), *sb = first_cs(b);
+      sa->cr.zls_control = ctrl_a_full;
+      b->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      b->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      sb->render_pack_zls_elided_aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+      sb->render_pack_full_zls_control = ctrl_b_full;
+      sb->render_pack_full_depth = sb->cr.depth;
+      memset(&sb->cr.depth, 0, sizeof(sb->cr.depth));
+      sb->cr.zls_control = ctrl_empty;
+
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, a, sa);
+      T("zs_drop: A touches depth + B elided DONT_CARE boundary accepts",
+        !hk_render_pack_boundary(&run, a, b, sb, sa));
+      struct hk_cmd_buffer *cmds[] = {a, b};
+      struct hk_cs *pkt = NULL;
+      pack(cmds, 2, &pkt);
+      agx_unpack(NULL, &pkt->cr.zls_control, ZLS_CONTROL, zc);
+      T("zs_drop: A touches + B elided DONT_CARE keeps depth buffer and clears z_store",
+        pkt->cr.depth.buffer == sa->cr.depth.buffer &&
+           pkt->render_pack_zls_elided_aspects == 0 && !zc.z_load && !zc.z_store);
+
+      /* (b) Both elided. */
+      agx_pack(&ctrl_a_full, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = true;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      sa->render_pack_zls_elided_aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+      sa->render_pack_full_zls_control = ctrl_a_full;
+      sa->render_pack_full_depth = sa->cr.depth;
+      memset(&sa->cr.depth, 0, sizeof(sa->cr.depth));
+      sa->cr.zls_control = ctrl_empty;
+      hk_render_pack_run_start(&run, a, sa);
+      T("zs_drop: both elided STORE -> DONT_CARE boundary accepts",
+        !hk_render_pack_boundary(&run, a, b, sb, sa));
+      pkt = NULL;
+      pack(cmds, 2, &pkt);
+      agx_unpack(NULL, &pkt->cr.zls_control, ZLS_CONTROL, zc2);
+      T("zs_drop: both elided packet stays elided with z_store=false",
+        pkt->render_pack_zls_elided_aspects == VK_IMAGE_ASPECT_DEPTH_BIT &&
+           pkt->cr.depth.buffer == 0 && !zc2.z_load && !zc2.z_store);
+
+      /* (c) A elided + B touches depth. */
+      sb->render_pack_zls_elided_aspects = 0;
+      sb->cr.depth = sb->render_pack_full_depth;
+      sb->cr.zls_control = ctrl_b_full;
+      hk_render_pack_run_start(&run, a, sa);
+      T("zs_drop: A elided STORE + B touches DONT_CARE boundary accepts",
+        !hk_render_pack_boundary(&run, a, b, sb, sa));
+      pkt = NULL;
+      pack(cmds, 2, &pkt);
+      agx_unpack(NULL, &pkt->cr.zls_control, ZLS_CONTROL, zc3);
+      T("zs_drop: A elided + B touches restores depth with z_load=1, z_store=0",
+        pkt->render_pack_zls_elided_aspects == 0 &&
+           pkt->cr.depth.buffer == sb->cr.depth.buffer && zc3.z_load &&
+           !zc3.z_store);
+   }
+
+   /* 6. Suspending (forced z_store=true) -> final resuming DONT_CARE
+    * (z_store=false): packs and clears z_store; resuming+suspending refuses. */
+   {
+      struct hk_cmd_buffer *a = split(4), *b = split(4);
+      struct hk_cs *sa = first_cs(a), *sb = first_cs(b);
+      a->render_pack.head_pass.flags = VK_RENDERING_SUSPENDING_BIT;
+      a->render_pack.tail_pass.flags = VK_RENDERING_SUSPENDING_BIT;
+      a->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      a->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      b->render_pack.head_pass.flags = VK_RENDERING_RESUMING_BIT;
+      b->render_pack.tail_pass.flags = VK_RENDERING_RESUMING_BIT;
+      b->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      b->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      agx_pack(&sa->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = false;
+         cfg.z_store = true;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      agx_pack(&sb->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = false;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, a, sa);
+      T("zs_drop: SUSPENDING -> final RESUMING DONT_CARE packs",
+        !hk_render_pack_boundary(&run, a, b, sb, sa));
+      struct hk_cmd_buffer *cmds[] = {a, b};
+      struct hk_cs *pkt = NULL;
+      pack(cmds, 2, &pkt);
+      agx_unpack(NULL, &pkt->cr.zls_control, ZLS_CONTROL, zc);
+      T("zs_drop: SUSPENDING -> final RESUMING packet clears forced z_store",
+        !zc.z_load && !zc.z_store);
+
+      /* Resuming + suspending must refuse STORE -> DONT_CARE. */
+      a->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_STORE;
+      b->render_pack.head_pass.flags =
+         VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT;
+      hk_render_pack_run_start(&run, a, sa);
+      T("zs_drop: SUSPENDING -> RESUMING|SUSPENDING STORE -> DONT_CARE refuses",
+        hk_render_pack_boundary(&run, a, b, sb, sa) != NULL);
+   }
+
+   /* 7. Contrasting adversarial workload stress: alternating packable and
+    * non-packable pairs (STORE->NONE, STORE->DONT_CARE, DONT_CARE->STORE,
+    * NONE->DONT_CARE, depth-format mismatch with DONT_CARE, depth resolve with
+    * DONT_CARE) across 200 iterations verifies zero false merges and zero
+    * dropped required stores. */
+   {
+      bool ok = true;
+      for (unsigned iter = 0; iter < 200 && ok; ++iter) {
+         struct hk_cmd_buffer *a = split(2), *b = split(2);
+         struct hk_cs *sa = first_cs(a), *sb = first_cs(b);
+         agx_pack(&sa->cr.zls_control, ZLS_CONTROL, cfg) {
+            cfg.z_load = true;
+            cfg.z_store = true;
+            cfg.z_format = AGX_ZLS_FORMAT_32F;
+         }
+         agx_pack(&sb->cr.zls_control, ZLS_CONTROL, cfg) {
+            cfg.z_load = true;
+            cfg.z_store = false;
+            cfg.z_format = AGX_ZLS_FORMAT_32F;
+         }
+         const unsigned kind = iter % 6;
+         if (kind == 0) {
+            /* STORE -> NONE: packs, MUST keep z_store == true. */
+            b->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+               VK_ATTACHMENT_STORE_OP_NONE;
+            b->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+               VK_ATTACHMENT_STORE_OP_NONE;
+            struct hk_render_pack_run_state run;
+            hk_render_pack_run_start(&run, a, sa);
+            if (hk_render_pack_boundary(&run, a, b, sb, sa) != NULL)
+               ok = false;
+            struct hk_cmd_buffer *cmds[] = {a, b};
+            struct hk_cs *pkt = NULL;
+            pack(cmds, 2, &pkt);
+            agx_unpack(NULL, &pkt->cr.zls_control, ZLS_CONTROL, zc);
+            if (!zc.z_store)
+               ok = false;
+         } else if (kind == 1) {
+            /* STORE -> DONT_CARE: packs, clears z_store == false. */
+            b->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+               VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            b->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+               VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            struct hk_render_pack_run_state run;
+            hk_render_pack_run_start(&run, a, sa);
+            if (hk_render_pack_boundary(&run, a, b, sb, sa) != NULL)
+               ok = false;
+            struct hk_cmd_buffer *cmds[] = {a, b};
+            struct hk_cs *pkt = NULL;
+            pack(cmds, 2, &pkt);
+            agx_unpack(NULL, &pkt->cr.zls_control, ZLS_CONTROL, zc);
+            if (zc.z_store)
+               ok = false;
+         } else if (kind == 2) {
+            /* DONT_CARE -> STORE: MUST refuse. */
+            a->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+               VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            sb->cr.zls_control = sa->cr.zls_control;
+            struct hk_render_pack_run_state run;
+            hk_render_pack_run_start(&run, a, sa);
+            if (hk_render_pack_boundary(&run, a, b, sb, sa) == NULL)
+               ok = false;
+         } else if (kind == 3) {
+            /* NONE -> DONT_CARE: MUST refuse. */
+            a->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+               VK_ATTACHMENT_STORE_OP_NONE;
+            b->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+               VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            struct hk_render_pack_run_state run;
+            hk_render_pack_run_start(&run, a, sa);
+            if (hk_render_pack_boundary(&run, a, b, sb, sa) == NULL)
+               ok = false;
+         } else if (kind == 4) {
+            /* STORE -> DONT_CARE with mismatched z_format: MUST refuse. */
+            b->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+               VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            agx_pack(&sb->cr.zls_control, ZLS_CONTROL, cfg) {
+               cfg.z_load = true;
+               cfg.z_store = false;
+               cfg.z_format = AGX_ZLS_FORMAT_16;
+            }
+            struct hk_render_pack_run_state run;
+            hk_render_pack_run_start(&run, a, sa);
+            if (hk_render_pack_boundary(&run, a, b, sb, sa) == NULL)
+               ok = false;
+         } else {
+            /* STORE -> DONT_CARE with depth resolve: MUST refuse. */
+            b->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+               VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            b->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].resolve_mode =
+               VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+            struct hk_render_pack_run_state run;
+            hk_render_pack_run_start(&run, a, sa);
+            if (hk_render_pack_boundary(&run, a, b, sb, sa) == NULL)
+               ok = false;
+         }
+      }
+      T("zs_drop: 200-iteration contrasting alternating workload has zero regressions",
+        ok);
+   }
+
+   /* 8. Dead-store elision (render_pack_zls_elided_store), zls_control_partial
+    * mismatch refusal, split_empty_tiles preservation, and split multi-stream
+    * last member keeping z_store=true. */
+   {
+      /* (a) A has render_pack_zls_elided_store (z_store=0) -> B STORE->DONT_CARE
+       * with z_store=0 (precise) and z_store=1 (non-precise). */
+      struct hk_cmd_buffer *a = split(4), *b = split(4);
+      struct hk_cs *sa = first_cs(a), *sb = first_cs(b);
+      agx_pack(&sa->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = false;
+         cfg.z_load_tiling = AGX_ZLS_TILING_TWIDDLED;
+         cfg.z_store_tiling = AGX_ZLS_TILING_TWIDDLED;
+         cfg.z_load_compress = true;
+         cfg.z_store_compress = true;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      sa->render_pack_zls_elided_store = VK_IMAGE_ASPECT_DEPTH_BIT;
+      sa->cr.split_empty_tiles = true;
+      sa->cr.zls_control_partial = ctrl_partial;
+      b->render_pack.head_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      b->render_pack.tail_pass.att[HK_RENDER_PACK_DEPTH].store_op =
+         VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      agx_pack(&sb->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = false;
+         cfg.z_load_tiling = AGX_ZLS_TILING_TWIDDLED;
+         cfg.z_store_tiling = 0;
+         cfg.z_load_compress = true;
+         cfg.z_store_compress = false;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      sb->cr.zls_control_partial = ctrl_partial;
+
+      struct hk_render_pack_run_state run;
+      hk_render_pack_run_start(&run, a, sa);
+      T("zs_drop: elided_store A -> DONT_CARE B (z_store=0, cleared tiling/compress) accepts",
+        !hk_render_pack_boundary(&run, a, b, sb, sa));
+      struct hk_cmd_buffer *cmds[] = {a, b};
+      struct hk_cs *pkt = NULL;
+      pack(cmds, 2, &pkt);
+      agx_unpack(NULL, &pkt->cr.zls_control, ZLS_CONTROL, zc);
+      T("zs_drop: elided_store + split_empty_tiles preserved, z_store=0",
+        !zc.z_store && pkt->cr.split_empty_tiles);
+
+      /* (b) Non-precise / split-stream last member where item keeps z_store=true
+       * (e.g. B's head_vdm is split before a later stream in B): MUST keep z_store=1. */
+      agx_pack(&sb->cr.zls_control, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = true;
+         cfg.z_load_tiling = AGX_ZLS_TILING_TWIDDLED;
+         cfg.z_store_tiling = AGX_ZLS_TILING_TWIDDLED;
+         cfg.z_load_compress = true;
+         cfg.z_store_compress = true;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      struct hk_cs *extra = add_stream(b, true);
+      (void)extra;
+      hk_render_pack_run_start(&run, a, sa);
+      T("zs_drop: elided_store A -> split-head DONT_CARE B (z_store=1) accepts",
+        !hk_render_pack_boundary(&run, a, b, sb, sa));
+      pkt = NULL;
+      pack(cmds, 2, &pkt);
+      agx_unpack(NULL, &pkt->cr.zls_control, ZLS_CONTROL, zc_keep);
+      T("zs_drop: split-head last member with z_store=1 preserves z_store=1",
+        zc_keep.z_store);
+
+      /* (c) Mismatched zls_control_partial MUST refuse even with STORE->DONT_CARE. */
+      struct agx_zls_control_packed bad_partial;
+      agx_pack(&bad_partial, ZLS_CONTROL, cfg) {
+         cfg.z_load = true;
+         cfg.z_store = false;
+         cfg.z_format = AGX_ZLS_FORMAT_32F;
+      }
+      sb->cr.zls_control_partial = bad_partial;
+      hk_render_pack_run_start(&run, a, sa);
+      T("zs_drop: mismatched zls_control_partial refuses",
+        hk_render_pack_boundary(&run, a, b, sb, sa) != NULL);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -5738,6 +6374,7 @@ main(int argc, char **argv)
       test_robust_index_pre_cs_coalesce();
       test_timestamp_only_cb_pack();
    test_empty_bridge_cb_pack();
+      test_zs_store_drop();
    }
 
    ralloc_free(test_context);

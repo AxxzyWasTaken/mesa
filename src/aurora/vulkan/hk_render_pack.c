@@ -69,10 +69,11 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
          return "sample count";
       /* B continues what A left in the tiles: it must load it (a resuming
        * instance always continues A's tiles regardless of loadOp), and either
-       * keep A's store op or discard a stored colour attachment (STORE ->
-       * DONT_CARE) when B is not suspending. A must not have resolved; B may
-       * terminate the merged pass with a colour resolve across a
-       * framebuffer-local dependency. */
+       * keep A's store op, discard a stored attachment (STORE -> DONT_CARE
+       * without resolve) when B is not suspending, or keep A's depth/stencil
+       * store across a read-only continuation (STORE -> NONE without resolve).
+       * A must not have resolved; B may terminate the merged pass with a
+       * colour resolve across a framebuffer-local dependency. */
       if (!b_res && y->load_op != VK_ATTACHMENT_LOAD_OP_LOAD)
          return "load op";
       const bool is_color = i < a->color_count;
@@ -80,8 +81,14 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
          is_color && !b_susp &&
          x->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
          y->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE;
-      /* A read-only depth/stencil continuation (STORE -> NONE without resolve)
-       * keeps A's depth/stencil store at the end of the merged pass. */
+      /* A non-suspending depth/stencil continuation without resolve may either
+       * discard A's store at the end of the merged pass (STORE -> DONT_CARE) or
+       * keep A's store across a read-only continuation (STORE -> NONE). */
+      const bool zs_store_drop =
+         !is_color && !b_susp &&
+         x->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+         y->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE &&
+         y->resolve_mode == VK_RESOLVE_MODE_NONE;
       const bool zs_store_keep =
          !is_color && !b_susp &&
          x->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
@@ -100,7 +107,8 @@ hk_render_pack_continues(const struct hk_render_pack_pass *a,
       if (is_color && x->g17p_storage_decomp &&
           x->g17p_uncompressed_eot != y->g17p_uncompressed_eot)
          return "g17p storage eot mismatch";
-      if (y->store_op != x->store_op && !store_drop && !zs_store_keep)
+      if (y->store_op != x->store_op && !store_drop && !zs_store_drop &&
+          !zs_store_keep)
          return "store op";
       if (x->resolve_mode != VK_RESOLVE_MODE_NONE)
          return "resolve";
@@ -232,17 +240,45 @@ background_object_unused(const struct hk_cs *cs)
            (cs->render_pack_zls_elided_load & VK_IMAGE_ASPECT_STENCIL_BIT));
 }
 
+static void
+hk_render_pack_zs_store_masks(const struct hk_render_pack_pass *pass,
+                              uint8_t *keep_mask, uint8_t *drop_mask)
+{
+   uint8_t keep = 0, drop = 0;
+   if (pass && !(pass->flags & VK_RENDERING_SUSPENDING_BIT)) {
+      const struct hk_render_pack_att *yd = &pass->att[HK_RENDER_PACK_DEPTH];
+      const struct hk_render_pack_att *ys = &pass->att[HK_RENDER_PACK_STENCIL];
+      if (yd->iview && yd->resolve_mode == VK_RESOLVE_MODE_NONE) {
+         if (yd->store_op == VK_ATTACHMENT_STORE_OP_NONE)
+            keep |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         else if (yd->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE)
+            drop |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      }
+      if (ys->iview && ys->resolve_mode == VK_RESOLVE_MODE_NONE) {
+         if (ys->store_op == VK_ATTACHMENT_STORE_OP_NONE)
+            keep |= VK_IMAGE_ASPECT_STENCIL_BIT;
+         else if (ys->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE)
+            drop |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
+   }
+   if (keep_mask)
+      *keep_mask = keep;
+   if (drop_mask)
+      *drop_mask = drop;
+}
+
 /* Whether `b`'s ZLS control is compatible with continuing `a`'s: `a` may clear
  * depth/stencil (z_load/s_load == 0) while `b` loads what `a` left in the
  * tiles, either stream may have elided an untouched depth/stencil plane whose
  * full descriptor was saved before hk_g17p_zls_elide(), either stream may have
  * dropped a dead z_store/s_store that hk_render_pack_add() unions back, and a
- * read-only continuation (STORE -> NONE in `zs_store_keep_mask`) preserves
- * `a`'s depth/stencil store at the end of the merged pass. Every other ZLS bit
- * (formats, tiling, compression, resolve) must match. */
+ * non-suspending continuation without resolve in `zs_store_diff_mask` may
+ * either keep `a`'s store (STORE -> NONE) or discard it at the end of the
+ * merged pass (STORE -> DONT_CARE). Every other ZLS bit (formats, tiling,
+ * compression, resolve) must match. */
 static bool
 zls_control_compatible(const struct hk_cs *a, const struct hk_cs *b,
-                       uint8_t zs_store_keep_mask)
+                       uint8_t zs_store_diff_mask)
 {
    const struct agx_zls_control_packed ctrl_a = effective_zls_control(a);
    const struct agx_zls_control_packed ctrl_b = effective_zls_control(b);
@@ -286,7 +322,7 @@ zls_control_compatible(const struct hk_cs *a, const struct hk_cs *b,
       za.s_load_compress = zb.s_load_compress;
    }
 
-   if ((zs_store_keep_mask & VK_IMAGE_ASPECT_DEPTH_BIT) &&
+   if ((zs_store_diff_mask & VK_IMAGE_ASPECT_DEPTH_BIT) &&
        (za.z_store ||
         (a->render_pack_zls_elided_store & VK_IMAGE_ASPECT_DEPTH_BIT)) &&
        !zb.z_store) {
@@ -294,7 +330,7 @@ zls_control_compatible(const struct hk_cs *a, const struct hk_cs *b,
       zb.z_store_tiling = za.z_store_tiling;
       zb.z_store_compress = za.z_store_compress;
    }
-   if ((zs_store_keep_mask & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+   if ((zs_store_diff_mask & VK_IMAGE_ASPECT_STENCIL_BIT) &&
        (za.s_store ||
         (a->render_pack_zls_elided_store & VK_IMAGE_ASPECT_STENCIL_BIT)) &&
        !zb.s_store) {
@@ -340,7 +376,7 @@ full_eot_partial(const struct hk_cs *cs)
  * `eot.main` resources and `process_empty_tiles` may differ from `a`'s. */
 static const char *
 registers_differ(const struct hk_cs *cs_a, const struct hk_cs *cs_b,
-                 bool eot_changes, uint8_t zs_store_keep_mask)
+                 bool eot_changes, uint8_t zs_store_diff_mask)
 {
    const struct hk_render_registers *a = &cs_a->cr;
    const struct hk_render_registers *b = &cs_b->cr;
@@ -354,7 +390,7 @@ registers_differ(const struct hk_cs *cs_a, const struct hk_cs *cs_b,
         a->isp_bgobjvals != b->isp_bgobjvals) &&
        !background_object_unused(cs_b))
       return "background object";
-   if (!zls_control_compatible(cs_a, cs_b, zs_store_keep_mask) ||
+   if (!zls_control_compatible(cs_a, cs_b, zs_store_diff_mask) ||
        memcmp(&a->zls_control_partial, &b->zls_control_partial,
               sizeof(a->zls_control_partial)))
       return "depth/stencil control";
@@ -430,7 +466,7 @@ attachment_set_merge(struct hk_drm_attachment_set *dst,
 static const char *
 render_pack_streams_match(const struct hk_cs *a, const struct hk_cs *b,
                           bool eot_changes, bool resolving,
-                          uint8_t zs_store_keep_mask)
+                          uint8_t zs_store_diff_mask)
 {
    if (!a || !b)
       return "null";
@@ -438,7 +474,7 @@ render_pack_streams_match(const struct hk_cs *a, const struct hk_cs *b,
       return "tilebuffer";
    if (resolving && (!a->cr.whole_attachments || !b->cr.whole_attachments))
       return "partial render area resolve";
-   const char *why = registers_differ(a, b, eot_changes, zs_store_keep_mask);
+   const char *why = registers_differ(a, b, eot_changes, zs_store_diff_mask);
    if (why)
       return why;
    /* The tile programs: when both streams elided the same untouched colour
@@ -817,22 +853,12 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
          eot_changes = true;
    }
 
-   uint8_t zs_store_keep_mask = 0;
-   if (!(eb->head_pass.flags & VK_RENDERING_SUSPENDING_BIT)) {
-      const struct hk_render_pack_att *yd =
-         &eb->head_pass.att[HK_RENDER_PACK_DEPTH];
-      const struct hk_render_pack_att *ys =
-         &eb->head_pass.att[HK_RENDER_PACK_STENCIL];
-      if (yd->iview && yd->store_op == VK_ATTACHMENT_STORE_OP_NONE &&
-          yd->resolve_mode == VK_RESOLVE_MODE_NONE)
-         zs_store_keep_mask |= VK_IMAGE_ASPECT_DEPTH_BIT;
-      if (ys->iview && ys->store_op == VK_ATTACHMENT_STORE_OP_NONE &&
-          ys->resolve_mode == VK_RESOLVE_MODE_NONE)
-         zs_store_keep_mask |= VK_IMAGE_ASPECT_STENCIL_BIT;
-   }
+   uint8_t zs_store_keep_mask = 0, zs_store_drop_mask = 0;
+   hk_render_pack_zs_store_masks(&eb->head_pass, &zs_store_keep_mask,
+                                 &zs_store_drop_mask);
 
    return render_pack_streams_match(first, bs, eot_changes, resolving,
-                                    zs_store_keep_mask);
+                                    zs_store_keep_mask | zs_store_drop_mask);
 }
 
 bool
@@ -2495,6 +2521,34 @@ hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          item->render_pack_elided != cs->render_pack_elided
             ? item->render_pack_full_eot_main
             : item->cr.eot.main;
+      uint8_t zs_drop = 0;
+      hk_render_pack_zs_store_masks(&source->render_pack.head_pass, NULL,
+                                    &zs_drop);
+      zs_drop &= ~cs->render_pack_zls_elided_aspects;
+      if (zs_drop &&
+          (item->render_pack_zls_elided_aspects ||
+           memcmp(&cs->cr.zls_control, &item->cr.zls_control,
+                  sizeof(cs->cr.zls_control)) != 0)) {
+         const struct agx_zls_control_packed ctrl_b =
+            effective_zls_control(item);
+         agx_unpack(NULL, &cs->cr.zls_control, ZLS_CONTROL, za);
+         agx_unpack(NULL, &ctrl_b, ZLS_CONTROL, zb);
+         bool changed = false;
+         if ((zs_drop & VK_IMAGE_ASPECT_DEPTH_BIT) && za.z_store != zb.z_store) {
+            za.z_store = zb.z_store;
+            changed = true;
+         }
+         if ((zs_drop & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+             za.s_store != zb.s_store) {
+            za.s_store = zb.s_store;
+            changed = true;
+         }
+         if (changed) {
+            agx_pack(&cs->cr.zls_control, ZLS_CONTROL, cfg) {
+               cfg = za;
+            }
+         }
+      }
       cs->g17p_pass_ends = item->g17p_pass_ends;
       cs->fragment_attachments = merged_attachments;
    }
@@ -3909,7 +3963,8 @@ vdm_stream_base_eligible(const struct hk_cmd_buffer *cmd,
       return false;
    if (cs->calls_stream || cs->gen1_native_rq || cs->gen1_native_fragment_rq ||
        cs->gen1_native_vertex_rq || cs->alias_sites || cs->sparse_sites ||
-       cs->as_build || cs->zclear.use || cs->fused_copy != NULL)
+       cs->as_build || cs->zclear.use || cs->cclear != NULL ||
+       cs->fused_copy != NULL)
       return false;
 
    if (!vdm_pass_atts_still_unaliased(&cs->intra_pack.first_pass) ||
@@ -4075,10 +4130,11 @@ vdm_tile_resources_compatible(const struct hk_cs *a, const struct hk_cs *c)
 static bool
 vdm_can_link(const struct hk_cmd_buffer *cmd, const struct hk_cs *a,
              const struct hk_cs *c, bool *drop_zs_case_out,
-             bool *eot_changes_out)
+             bool *eot_changes_out, uint8_t *zs_store_drop_mask_out)
 {
    *drop_zs_case_out = false;
    *eot_changes_out = false;
+   *zs_store_drop_mask_out = 0;
 
    if (a->reorder_fence_epoch != c->reorder_fence_epoch)
       return false;
@@ -4218,7 +4274,10 @@ vdm_can_link(const struct hk_cmd_buffer *cmd, const struct hk_cs *a,
       if (!attachment_set_merge(&merged, &c->fragment_attachments, false))
          return false;
    } else {
-      /* Case 1: identical depth/stencil attachment presence, views, ops. */
+      /* Case 1: matching depth/stencil attachment presence and views, allowing
+       * STORE -> NONE (keep A's store) and STORE -> DONT_CARE (adopt C's final
+       * store op without resolve). */
+      uint8_t zs_store_keep_mask = 0, zs_store_drop_mask = 0;
       for (unsigned i = HK_RENDER_PACK_DEPTH; i <= HK_RENDER_PACK_STENCIL; ++i) {
          const struct hk_render_pack_att *x = &pa->att[i];
          const struct hk_render_pack_att *y = &pc->att[i];
@@ -4228,10 +4287,24 @@ vdm_can_link(const struct hk_cmd_buffer *cmd, const struct hk_cs *a,
             continue;
          if (x->iview != y->iview || x->samples != y->samples ||
              y->load_op != VK_ATTACHMENT_LOAD_OP_LOAD ||
-             y->store_op != x->store_op ||
              x->resolve_mode != VK_RESOLVE_MODE_NONE ||
              y->resolve_mode != VK_RESOLVE_MODE_NONE || x->flags != y->flags)
             return false;
+         const bool zs_store_drop =
+            x->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+            y->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE;
+         const bool zs_store_keep =
+            x->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
+            y->store_op == VK_ATTACHMENT_STORE_OP_NONE;
+         if (y->store_op != x->store_op && !zs_store_drop && !zs_store_keep)
+            return false;
+         const uint8_t aspect = i == HK_RENDER_PACK_DEPTH
+                                   ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                   : VK_IMAGE_ASPECT_STENCIL_BIT;
+         if (y->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE)
+            zs_store_drop_mask |= aspect;
+         else if (y->store_op == VK_ATTACHMENT_STORE_OP_NONE)
+            zs_store_keep_mask |= aspect;
          if (x->layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
              y->layout == VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT ||
              ((x->flags | y->flags) &
@@ -4242,7 +4315,8 @@ vdm_can_link(const struct hk_cmd_buffer *cmd, const struct hk_cs *a,
 
       if (memcmp(&a->tib, &c->tib, sizeof(a->tib)))
          return false;
-      if (registers_differ(a, c, eot_changes, 0) != NULL)
+      if (registers_differ(a, c, eot_changes,
+                           zs_store_keep_mask | zs_store_drop_mask) != NULL)
          return false;
       if (a->render_pack_elided != c->render_pack_elided &&
           ((a->render_pack_elided && !a->render_pack_has_full_programs) ||
@@ -4256,6 +4330,7 @@ vdm_can_link(const struct hk_cmd_buffer *cmd, const struct hk_cs *a,
       struct hk_drm_attachment_set merged = a->fragment_attachments;
       if (!attachment_set_merge(&merged, &c->fragment_attachments, false))
          return false;
+      *zs_store_drop_mask_out = zs_store_drop_mask;
    }
 
    *drop_zs_case_out = drop_zs_case;
@@ -4329,7 +4404,9 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
                        unsigned k, struct hk_cs *c)
 {
    bool drop_zs_case = false, eot_changes = false;
-   if (!vdm_can_link(cmd, a, c, &drop_zs_case, &eot_changes))
+   uint8_t zs_store_drop_mask = 0;
+   if (!vdm_can_link(cmd, a, c, &drop_zs_case, &eot_changes,
+                     &zs_store_drop_mask))
       return false;
 
    uint8_t *a_term = NULL, *a_end = NULL;
@@ -4591,10 +4668,21 @@ vdm_try_hoist_and_link(struct hk_cmd_buffer *cmd, enum agx_chip chip,
       agx_unpack(NULL, &c->cr.zls_control, ZLS_CONTROL, zb);
       za.z_store |= zb.z_store;
       za.s_store |= zb.s_store;
+      const uint8_t zs_drop =
+         zs_store_drop_mask & ~a->render_pack_zls_elided_aspects;
+      if (zs_drop) {
+         const struct agx_zls_control_packed ctrl_c = effective_zls_control(c);
+         agx_unpack(NULL, &ctrl_c, ZLS_CONTROL, zc_eff);
+         if (zs_drop & VK_IMAGE_ASPECT_DEPTH_BIT)
+            za.z_store = zc_eff.z_store;
+         if (zs_drop & VK_IMAGE_ASPECT_STENCIL_BIT)
+            za.s_store = zc_eff.s_store;
+      }
       agx_pack(&a->cr.zls_control, ZLS_CONTROL, cfg) {
          cfg = za;
       }
       a->render_pack_zls_elided_store &= c->render_pack_zls_elided_store;
+      a->render_pack_zls_elided_store &= ~zs_drop;
       if (za.z_store)
          a->render_pack_zls_elided_store &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
       if (za.s_store)
