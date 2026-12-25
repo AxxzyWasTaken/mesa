@@ -1865,6 +1865,14 @@ bool hk_sync_merge_delays(struct hk_cmd_buffer *cmd, const struct hk_cs *into,
 struct hk_cs *hk_sync_get_cs_after(struct hk_cmd_buffer *cmd,
                                    const struct hk_sync_dep dep[HK_SYNC_NUM_SQ]);
 
+/* Obtain the general compute stream positioned after every earlier stream in
+ * scope. Unlike passing hk_sync_src_dep(..., current_cs.cs) directly to
+ * hk_sync_get_cs_after(), if acquiring the stream ends or rotates the open
+ * stream (or flushes a pending carrier), the returned stream also waits on
+ * that newly closed stream when it falls within scope. */
+struct hk_cs *hk_sync_get_cs_for_scope(struct hk_cmd_buffer *cmd,
+                                       uint16_t scope);
+
 /* End the general compute stream if it carries an end timestamp, so a query
  * command that follows cannot run before the stamp is taken. */
 void hk_sync_end_cs_if_timestamped(struct hk_cmd_buffer *cmd);

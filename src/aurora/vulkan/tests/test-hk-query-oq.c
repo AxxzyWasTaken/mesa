@@ -46,6 +46,7 @@ static bool rotate_on_fill;
 static unsigned rotate_on_queue_write_call;
 static unsigned seal_on_queue_write_call;
 static bool seal_on_count;
+static bool seal_on_dispatch_imm;
 
 static struct hk_cs *add(struct hk_cmd_buffer *c, bool compute);
 
@@ -59,6 +60,12 @@ hk_dispatch_imm_writes(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    dispatched[ndispatched].writes =
       util_dynarray_num_elements(&cs->imm_writes, struct libagx_imm_write);
    ndispatched++;
+   if (seal_on_dispatch_imm) {
+      seal_on_dispatch_imm = false;
+      util_dynarray_clear(&cs->imm_writes);
+      cs->stats.cmds++;
+      cs->g18_dispatch_sealed = true;
+   }
 }
 
 /* No buffer copies are queued here. */
@@ -566,6 +573,7 @@ new_cmd(void)
    rotate_on_queue_write_call = 0;
    seal_on_queue_write_call = 0;
    seal_on_count = false;
+   seal_on_dispatch_imm = false;
    return c;
 }
 
@@ -3143,6 +3151,193 @@ test_wait_events_host_flush(void)
    test_chip = AGX_CHIP_G17P;
 }
 
+static void
+test_sync_get_cs_for_scope(void)
+{
+   const enum agx_chip chips[] = {AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
+                                  AGX_CHIP_G18G};
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      test_chip = chips[c];
+
+      /* 1. Event write (event_later pattern): compute 1 -> open compute 2 ->
+       *    render 1 (waiting on compute 1 while compute 2 stays open) ->
+       *    unstamped SetEvent(ALL). Because render 1 has a higher seq than
+       *    open compute 2, hk_event_write() closes compute 2 and opens a new
+       *    event stream that must wait on BOTH render 1 AND compute 2. */
+      {
+         struct hk_cmd_buffer *cmd = new_cmd();
+         struct hk_cs *c1 = add(cmd, true);
+         c1->stats.cmds = 1;
+         struct hk_cs *c2 = add(cmd, true);
+         c2->stats.cmds = 1;
+         cmd->current_cs.cs = c2;
+         struct hk_cs *r1 = add(cmd, false);
+         r1->stats.cmds = 1;
+         r1->sync.dep[HK_SYNC_CDM].cut = c1;
+
+         uint64_t status = 0;
+         struct agx_va va = {.addr = 0xc1000};
+         struct agx_bo bo = {.va = &va};
+         struct hk_event event = test_event(&status, &bo, 0, 0);
+         set_event(cmd, &event, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+
+         struct hk_cs *ev = cmd->current_cs.cs;
+         T("event_write after split open compute waits on render and compute 2",
+           ev != NULL && ev != c2 && ev->sync.dep[HK_SYNC_VDM].cut == r1 &&
+              ev->sync.dep[HK_SYNC_CDM].cut == c2);
+      }
+
+      /* 2. Query command and query reset (query_cs): render 1 was recorded
+       *    after open compute 2, so query_cs() closes compute 2 and must wait
+       *    on both render 1 and compute 2. */
+      for (unsigned reset = 0; reset < 2; ++reset) {
+         struct hk_cmd_buffer *cmd = new_cmd();
+         struct hk_cs *c1 = add(cmd, true);
+         c1->stats.cmds = 1;
+         struct hk_cs *c2 = add(cmd, true);
+         c2->stats.cmds = 1;
+         cmd->current_cs.cs = c2;
+         struct hk_cs *r1 = add(cmd, false);
+         r1->stats.cmds = 1;
+
+         if (reset) {
+            cmd->sync.kind_override = HK_SYNC_QRESET;
+            cmd->state.query_reset_recording = true;
+         }
+         struct hk_cs *q =
+            reset ? hk_query_reset_cs(cmd) : hk_query_command_cs(cmd);
+         T(reset ? "query_reset_cs after split open compute waits on compute 2"
+                 : "query_command_cs after split open compute waits on compute 2",
+           q != NULL && q != c2 && q->sync.dep[HK_SYNC_VDM].cut == r1 &&
+              q->sync.dep[HK_SYNC_CDM].cut == c2);
+      }
+
+      /* 3. Scope HK_SYNC_GFX (hk_flush_render_stores): open compute stream
+       *    carrying HK_SYNC_GFX (e.g. FS2CS render) recorded before r1 is
+       *    closed and waited on; a contrasting open HK_SYNC_COMPUTE-only
+       *    stream recorded before r1 is closed for r1 without adding a
+       *    spurious CDM wait. */
+      {
+         struct hk_cmd_buffer *cmd = new_cmd();
+         cmd->sync.kind_override = HK_SYNC_GFX;
+         struct hk_cs *c2 = add(cmd, true);
+         cmd->sync.kind_override = 0;
+         c2->stats.cmds = 1;
+         cmd->current_cs.cs = c2;
+         struct hk_cs *r1 = add(cmd, false);
+         r1->stats.cmds = 1;
+
+         cmd->sync.kind_override = HK_SYNC_ALL;
+         struct hk_cs *fl = hk_sync_get_cs_for_scope(cmd, HK_SYNC_GFX);
+         cmd->sync.kind_override = 0;
+         T("HK_SYNC_GFX scope waits on closed HK_SYNC_GFX compute stream",
+           fl != NULL && fl != c2 && fl->sync.dep[HK_SYNC_VDM].cut == r1 &&
+              fl->sync.dep[HK_SYNC_CDM].cut == c2);
+      }
+      {
+         struct hk_cmd_buffer *cmd = new_cmd();
+         struct hk_cs *c2 = add(cmd, true);
+         c2->stats.cmds = 1;
+         cmd->current_cs.cs = c2;
+         struct hk_cs *r1 = add(cmd, false);
+         r1->stats.cmds = 1;
+
+         cmd->sync.kind_override = HK_SYNC_ALL;
+         struct hk_cs *fl = hk_sync_get_cs_for_scope(cmd, HK_SYNC_GFX);
+         cmd->sync.kind_override = 0;
+         T("HK_SYNC_GFX scope adds no spurious wait on non-GFX compute stream",
+           fl != NULL && fl != c2 && fl->sync.dep[HK_SYNC_VDM].cut == r1 &&
+              fl->sync.dep[HK_SYNC_CDM].cut == NULL);
+      }
+
+      /* 4. Contrasting negative controls:
+       *    (a) Open compute stream that ALREADY waits on r1 is reused in place
+       *        with zero extra split and zero extra waits.
+       *    (b) With no open stream (old_cs == NULL), opens exactly one stream
+       *        with seq == prev_next_seq + 1. */
+      {
+         struct hk_cmd_buffer *cmd = new_cmd();
+         struct hk_cs *r1 = add(cmd, false);
+         r1->stats.cmds = 1;
+         struct hk_cs *c2 = add(cmd, true);
+         c2->stats.cmds = 1;
+         c2->sync.dep[HK_SYNC_VDM].cut = r1;
+         cmd->current_cs.cs = c2;
+         const unsigned before_streams = nstreams(cmd);
+         const uint32_t before_seq = cmd->sync.next_seq;
+
+         struct hk_cs *reused = hk_sync_get_cs_for_scope(cmd, HK_SYNC_ALL);
+         T("open compute already meeting scope is reused with zero split",
+           reused == c2 && nstreams(cmd) == before_streams &&
+              cmd->sync.next_seq == before_seq &&
+              reused->sync.dep[HK_SYNC_VDM].cut == r1 &&
+              reused->sync.dep[HK_SYNC_CDM].cut == NULL);
+      }
+      {
+         struct hk_cmd_buffer *cmd = new_cmd();
+         struct hk_cs *c1 = add(cmd, true);
+         c1->stats.cmds = 1;
+         struct hk_cs *r1 = add(cmd, false);
+         r1->stats.cmds = 1;
+         const uint32_t before_seq = cmd->sync.next_seq;
+
+         struct hk_cs *fresh = hk_sync_get_cs_for_scope(cmd, HK_SYNC_ALL);
+         T("no open stream creates single stream waiting on prior prefix",
+           fresh != NULL && fresh->sync.seq == before_seq + 1 &&
+              fresh->sync.dep[HK_SYNC_VDM].cut == r1 &&
+              fresh->sync.dep[HK_SYNC_CDM].cut == c1);
+      }
+   }
+
+   /* 5. old_cs == NULL with a pending lead timestamp carrier flushed inside
+    *    hk_cmd_buffer_get_cs(): cs->sync.seq advances past prev_next_seq + 1,
+    *    so hk_sync_get_cs_for_scope(HK_SYNC_STAMP) waits on the carrier. */
+   {
+      test_chip = AGX_CHIP_G17S;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      hk_sync_write_timestamp(cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
+                              ts_query(0));
+      const uint32_t before_seq = cmd->sync.next_seq;
+      struct hk_cs *cs = hk_sync_get_cs_for_scope(cmd, HK_SYNC_STAMP);
+      struct hk_cs *carrier =
+         list_first_entry(&cmd->control_streams, struct hk_cs, node);
+      T("old_cs == NULL waits on lead-timestamp carrier flushed during get_cs",
+        cs != NULL && carrier != cs && cs->sync.seq > before_seq + 1 &&
+           cs->sync.dep[HK_SYNC_CDM].cut == carrier);
+   }
+
+   /* 6. hk_event_write() with imm_writes draining and sealing the stream on
+    *    G18G rotates off the sealed stream onto a fresh stream that waits on
+    *    it. */
+   {
+      test_chip = AGX_CHIP_G18G;
+      struct hk_cmd_buffer *cmd = new_cmd();
+      cmd->sync.kind_override = HK_SYNC_XFER;
+      struct hk_cs *c1 = add(cmd, true);
+      cmd->sync.kind_override = 0;
+      util_dynarray_init(&c1->imm_writes, test_context);
+      struct libagx_imm_write w = {.address = 0xd0000, .value = 1};
+      util_dynarray_append(&c1->imm_writes, w);
+      cmd->current_cs.cs = c1;
+      cmd->state.imm_write_recording = true;
+
+      uint64_t status = 0;
+      struct agx_va va = {.addr = 0xd1000};
+      struct agx_bo bo = {.va = &va};
+      struct hk_event event = test_event(&status, &bo, 0, 0);
+      seal_on_dispatch_imm = true;
+      set_event(cmd, &event, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
+      cmd->state.imm_write_recording = false;
+
+      struct hk_cs *ev = cmd->current_cs.cs;
+      T("event_write rotates off G18G stream sealed by hk_dispatch_imm_writes",
+        ndispatched == 1 && c1->g18_dispatch_sealed && ev != NULL &&
+           ev != c1 && !ev->g18_dispatch_sealed &&
+           ev->sync.dep[HK_SYNC_CDM].cut == c1);
+   }
+   test_chip = AGX_CHIP_G17P;
+}
+
 int
 main(void)
 {
@@ -3180,6 +3375,7 @@ main(void)
    test_inline_kept_across_pass_merge_barrier();
    test_undo_merge_rendering_restores_sync();
    test_wait_events_host_flush();
+   test_sync_get_cs_for_scope();
    ralloc_free(test_context);
    printf("%u tests, %u failures\n", tests, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
