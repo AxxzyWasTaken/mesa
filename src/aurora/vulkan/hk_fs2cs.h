@@ -23,6 +23,7 @@
 #include <stdint.h>
 
 #include "agx_chip.h"
+#include "agx_device.h"
 #include "agx_inflight_cache_core.h"
 #include "agx_linker.h"
 #include "agx_nir.h"
@@ -234,7 +235,7 @@ struct hk_fs2cs_key {
    uint8_t pbe_set;             /* descriptor set slot carrying RT PBEs (+ texs) */
    uint8_t block_fmt;           /* RT0 enum hk_fs2cs_block_fmt (0 = scalar PBE) */
    uint8_t block_fmt1;          /* RT1 enum hk_fs2cs_block_fmt (0 = scalar PBE) */
-   uint8_t no_compute_cprog;    /* 1 when compute lacks CProg preambles (G15) */
+   uint8_t no_compute_cprog;    /* 1 when device lacks compute CProg preambles */
    struct hk_fs2cs_rt_key rts[HK_FS2CS_MAX_RTS];
 };
 
@@ -398,13 +399,15 @@ bool hk_fs2cs_stats_enabled(void);
 #define HK_FS2CS_BLOCK_STORE_MAX_STRIDE_B 16u
 
 static inline unsigned
-hk_fs2cs_block_store_max_rts(enum agx_chip chip)
+hk_fs2cs_block_store_max_rts(const struct agx_device *dev)
 {
    /* Two-RT block-store holds outputs across 4 quadrants and needs compute
     * CProg preambles to keep per-thread GPRs within the 1024-thread tier.
-    * G15 lacks compute CProg preambles, so keep it at 1 RT to avoid wasted
-    * cold compiles that would fail the 104-GPR gate. */
-   return agx_chip_native_g15(chip) ? 1u : HK_FS2CS_BLOCK_STORE_MAX_RTS;
+    * Legacy G15 firmware without COMPUTE_TI_SPILL_LAUNCH lacks compute CProg
+    * preambles, so keep it at 1 RT to avoid wasted cold compiles that fail
+    * the 104-GPR gate. */
+   return agx_dev_native_compute_preamble(dev) ? HK_FS2CS_BLOCK_STORE_MAX_RTS
+                                               : 1u;
 }
 
 enum hk_fs2cs_block_fmt hk_fs2cs_block_fmt_for_pipe(enum pipe_format fmt);

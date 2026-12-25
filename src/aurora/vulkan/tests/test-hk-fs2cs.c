@@ -4911,9 +4911,22 @@ static void
 check_agx3b_2mrt_block_store(void)
 {
    /* 1. Layout & register-budget helper contract. */
-   CHECK(hk_fs2cs_block_store_max_rts(AGX_CHIP_G15G) == 1u);
-   CHECK(hk_fs2cs_block_store_max_rts(AGX_CHIP_G16G) == 2u);
-   CHECK(hk_fs2cs_block_store_max_rts(AGX_CHIP_G17P) == 2u);
+   {
+      struct agx_device d = {.chip = AGX_CHIP_G15G};
+      CHECK(hk_fs2cs_block_store_max_rts(&d) == 1u);
+      d.params.features = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+      CHECK(hk_fs2cs_block_store_max_rts(&d) == 2u);
+      d.chip = AGX_CHIP_G15S;
+      d.params.features = 0;
+      CHECK(hk_fs2cs_block_store_max_rts(&d) == 1u);
+      d.params.features = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
+      CHECK(hk_fs2cs_block_store_max_rts(&d) == 2u);
+      d.chip = AGX_CHIP_G16G;
+      d.params.features = 0;
+      CHECK(hk_fs2cs_block_store_max_rts(&d) == 2u);
+      d.chip = AGX_CHIP_G17P;
+      CHECK(hk_fs2cs_block_store_max_rts(&d) == 2u);
+   }
    CHECK(hk_fs2cs_block_store_2mrt_fs_ok(0));
    CHECK(hk_fs2cs_block_store_2mrt_fs_ok(HK_FS2CS_BLOCK_STORE_2MRT_MAX_FS_GPRS));
    CHECK(!hk_fs2cs_block_store_2mrt_fs_ok(
@@ -5007,7 +5020,15 @@ check_agx3b_2mrt_block_store(void)
       {HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_BLOCK_NONE, 0x0, 4, 4, 1, 2, 1, 0, 0},
    };
 
-   const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G16G, AGX_CHIP_G15G};
+   const struct {
+      enum agx_chip chip;
+      bool has_cprog;
+   } compile_targets[] = {
+      {AGX_CHIP_G17P, true},
+      {AGX_CHIP_G16G, true},
+      {AGX_CHIP_G15G, true},
+      {AGX_CHIP_G15G, false},
+   };
    for (unsigned i = 0; i < ARRAY_SIZE(compile_cases); ++i) {
       struct hk_fs2cs_key key = {
          .vs_id = 1200 + i,
@@ -5025,8 +5046,10 @@ check_agx3b_2mrt_block_store(void)
       };
       key.rts[1].write_mask = compile_cases[i].wmask1;
 
-      for (unsigned ci = 0; ci < ARRAY_SIZE(chips); ++ci) {
-         key.no_compute_cprog = agx_chip_native_g15(chips[ci]) ? 1 : 0;
+      for (unsigned ci = 0; ci < ARRAY_SIZE(compile_targets); ++ci) {
+         const enum agx_chip chip = compile_targets[ci].chip;
+         const bool has_cprog = compile_targets[ci].has_cprog;
+         key.no_compute_cprog = has_cprog ? 0 : 1;
          bool uses_txd = true;
          nir_shader *cs =
             hk_nir_build_fs2cs(vs, fb2.shader, &key, vbo_rs, &uses_txd);
@@ -5095,13 +5118,13 @@ check_agx3b_2mrt_block_store(void)
                }
             }
          }
-         agx_preprocess_nir_native(cs, chips[ci]);
+         agx_preprocess_nir_native(cs, chip);
          struct agx_shader_key akey = {0};
-         akey.dev.chip = chips[ci];
+         akey.dev.chip = chip;
          akey.dev.encoding = AGX_ISA_ENCODING_AGX3B;
          akey.reserved_preamble = 64;
          akey.g17p_native_uniforms = true;
-         if (agx_chip_native_g15(chips[ci])) {
+         if (!has_cprog) {
             akey.no_preamble = true;
          } else {
             akey.agx3_native_cprog = true;
@@ -5112,14 +5135,15 @@ check_agx3b_2mrt_block_store(void)
          }
          struct agx_shader_part part = {0};
          if (!agx_compile_shader_nir(cs, &akey, &part)) {
-            fprintf(stderr, "2mrt compile fail i=%u chip=%s: %s\n", i,
-                    agx_chip_name(chips[ci]), agx_last_compile_refusal());
+            fprintf(stderr, "2mrt compile fail i=%u chip=%s cprog=%d: %s\n", i,
+                    agx_chip_name(chip), has_cprog ? 1 : 0,
+                    agx_last_compile_refusal());
             CHECK(false);
          }
          CHECK(part.binary != NULL && part.info.binary_size > 16);
          CHECK(part.info.imageblock_stride == compile_cases[i].expected_stride);
          CHECK(part.info.agx3_staging_known);
-         if (!agx_chip_native_g15(chips[ci])) {
+         if (has_cprog) {
             CHECK(hk_fs2cs_block_store_cs_ok(part.info.nr_gprs,
                                              part.info.scratch_size,
                                              part.info.stats.spills,
@@ -5764,13 +5788,18 @@ check_agx3b_uncompressed_tail_mip(void)
       dyn->cb.attachments[i].write_mask = 0xf;
    }
 
-   const enum agx_chip agx3b_chips[] = {
-      AGX_CHIP_G15G,
-      AGX_CHIP_G16G,
-      AGX_CHIP_G17P,
+   const struct {
+      enum agx_chip chip;
+      uint64_t features;
+   } agx3b_targets[] = {
+      {AGX_CHIP_G15G, 0},
+      {AGX_CHIP_G15G, DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH},
+      {AGX_CHIP_G16G, 0},
+      {AGX_CHIP_G17P, 0},
    };
-   for (unsigned c = 0; c < ARRAY_SIZE(agx3b_chips); ++c) {
-      dev->dev.chip = agx3b_chips[c];
+   for (unsigned c = 0; c < ARRAY_SIZE(agx3b_targets); ++c) {
+      dev->dev.chip = agx3b_targets[c].chip;
+      dev->dev.params.features = agx3b_targets[c].features;
 
       /* High-GPR FS that exceeds any block-store FS GPR cap:
        * - compressed levels 0..3 (32x16 and up) must be refused by block-store
@@ -5811,7 +5840,7 @@ check_agx3b_uncompressed_tail_mip(void)
 
          fs_api->variants[0].b.info.nr_gprs = 16;
          const bool expect_2rt_low_gpr =
-            tail || hk_fs2cs_block_store_max_rts(dev->dev.chip) >= 2u;
+            tail || hk_fs2cs_block_store_max_rts(&dev->dev) >= 2u;
          cmd->state.fs2cs.pending = false;
          CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
                expect_2rt_low_gpr);
@@ -5939,7 +5968,7 @@ check_agx3b_uncompressed_tail_mip(void)
       render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
       fs_api->variants[0].info.fs.epilog_key.loc_written = 0x2;
       const bool expect_noop_tail =
-         hk_fs2cs_block_store_max_rts(dev->dev.chip) >= 2u;
+         hk_fs2cs_block_store_max_rts(&dev->dev) >= 2u;
       cmd->state.fs2cs.pending = false;
       CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
             expect_noop_tail);
