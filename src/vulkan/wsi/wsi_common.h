@@ -209,6 +209,13 @@ struct wsi_device {
    bool (*can_present_on_device)(VkPhysicalDevice pdevice, int fd);
 
    /*
+    * Optional dev_t counterpart to can_present_on_device for WSI backends
+    * (such as Wayland linux-dmabuf feedback) that identify display devices by
+    * DRM device ID rather than an open file descriptor.
+    */
+   bool (*can_present_on_device_id)(VkPhysicalDevice pdevice, uint64_t dev);
+
+   /*
     * A driver can implement this callback to return a special queue to execute
     * buffer blits.
     */
