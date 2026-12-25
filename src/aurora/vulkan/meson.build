@@ -2167,6 +2167,12 @@ if with_tests
       inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
     dependencies : [hk_deps], link_with : [libhk],
     link_args : [hk_test_ld_args]), suite : ['asahi'])
+  test('hk_storage_image_shape', executable('hk_storage_image_shape_test',
+    files('tests/test-hk-storage-image-shape.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args]), suite : ['asahi'])
   test('hk_binding_base', executable('hk_binding_base_test',
     files('tests/test-hk-binding-base.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

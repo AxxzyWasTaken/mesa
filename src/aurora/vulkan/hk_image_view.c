@@ -413,9 +413,15 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
          cubes_to_2d);
       /* agx_nir_lower_g17p_2d_to_array() samples every 2D view as a 2D
        * array, so the descriptor's dimension matches whichever one D3D
-       * declares. */
-      if (sampled_like && cfg.dimension == AGX_TEXTURE_DIMENSION_2D &&
-          agx_chip_agx3bc_path(dev->dev.chip))
+       * declares. On Gen9 hk_nir_lower_descriptors() does the same for
+       * storage image loads. */
+      const bool load_as_array =
+         sampled_like
+            ? agx_chip_agx3bc_path(dev->dev.chip)
+            : usage == HK_DESC_USAGE_STORAGE &&
+                 agx_chip_descriptor_generation(dev->dev.chip) ==
+                    AGX_DESCRIPTOR_GENERATION_9;
+      if (load_as_array && cfg.dimension == AGX_TEXTURE_DIMENSION_2D)
          cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
       cfg.layout = agx_translate_layout(layout->tiling);
       cfg.channels = ail_pixel_format[p_format].channels;

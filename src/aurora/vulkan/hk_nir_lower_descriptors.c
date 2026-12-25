@@ -1456,6 +1456,26 @@ lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
    return true;
 }
 
+/* Gen9 reads the coordinates of a load according to the dimension in the
+ * descriptor: a 2D load of a 2D array, or the reverse, fetches texel (0, 0).
+ * D3D binds either view type to either declaration, so hk_image_view.c
+ * describes every 2D storage view as a 2D array and a 2D load reads layer 0. */
+static void
+load_2d_image_as_array(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   if ((dim != GLSL_SAMPLER_DIM_1D && dim != GLSL_SAMPLER_DIM_2D) ||
+       nir_intrinsic_image_array(intr))
+      return;
+
+   const unsigned layer = nir_image_intrinsic_coord_components(intr);
+   nir_def *coord = intr->src[1].ssa;
+   nir_src_rewrite(&intr->src[1],
+                   nir_vector_insert_imm(
+                      b, coord, nir_imm_zero(b, 1, coord->bit_size), layer));
+   nir_intrinsic_set_image_array(intr, true);
+}
+
 static bool
 lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
                    const struct lower_descriptors_ctx *ctx)
@@ -1494,6 +1514,11 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
       offs = native.pbe;
    } else {
       offs = native.texture;
+
+      if (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 &&
+          (intr->intrinsic == nir_intrinsic_image_deref_load ||
+           intr->intrinsic == nir_intrinsic_image_deref_sparse_load))
+         load_2d_image_as_array(b, intr);
    }
 
    nir_rewrite_image_intrinsic(intr,
