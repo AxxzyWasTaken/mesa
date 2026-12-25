@@ -1773,6 +1773,7 @@ const agx_instr *agx3_m5_next_grad_sample(const agx_block *block,
 bool agx3_fuse_fma_texture_publications(agx_context *ctx);
 bool agx3_fuse_inline_staging(agx_context *ctx);
 bool agx3_hoist_pixel_independent(agx_context *ctx);
+bool agx3_shrink_pixel_locks(agx_context *ctx);
 bool agx3_lower_scalar_texture_publications(agx_context *ctx);
 bool agx3_lower_scalar_cube_coordinates(agx_context *ctx);
 bool agx3_split_texture_coordinates(agx_context *ctx);

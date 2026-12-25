@@ -525,7 +525,7 @@ sched_apply_instr(struct sched_ctx *s, const agx_instr *I)
  */
 static struct sched_node *
 choose_instr(struct sched_ctx *s, bool lifo_collect, bool defer_live_in,
-             bool tex_slice, bool defer_vary_store)
+             bool tex_slice, bool defer_vary_store, bool hoist_signal_pix)
 {
    int32_t min_delta = INT32_MAX;
    struct sched_node *best = NULL;
@@ -546,7 +546,8 @@ choose_instr(struct sched_ctx *s, bool lifo_collect, bool defer_live_in,
              n->instr->op != AGX_OPCODE_SAMPLE_MASK &&
              n->instr->op != AGX_OPCODE_SAMPLE_MASK_AGX3 &&
              n->instr->op != AGX_OPCODE_ZS_EMIT &&
-             n->instr->op != AGX_OPCODE_ZS_EMIT_AGX3) {
+             n->instr->op != AGX_OPCODE_ZS_EMIT_AGX3 &&
+             !(hoist_signal_pix && n->instr->op == AGX_OPCODE_SIGNAL_PIX)) {
             have_non_deferred = true;
             break;
          }
@@ -556,17 +557,20 @@ choose_instr(struct sched_ctx *s, bool lifo_collect, bool defer_live_in,
    list_for_each_entry(struct sched_node, n, &s->dag->heads, dag.link) {
       if (have_non_deferred && n->defers_live_in)
          continue;
-      /* Heuristic: hoist sample_mask/zs_emit. This allows depth/stencil tests
-       * to run earlier, and potentially to discard the entire quad invocation
-       * earlier, reducing how much redundant fragment shader we run.
+      /* Heuristic: hoist sample_mask/zs_emit/signal_pix. This allows
+       * depth/stencil tests to run earlier, potentially discarding the entire
+       * quad invocation earlier, and releases pixel locks immediately after
+       * the guarded operation instead of holding them across later independent
+       * work.
        *
        * Since we schedule backwards, we make that happen by only choosing
-       * sample_mask when all other instructions have been exhausted.
+       * these instructions when all other instructions have been exhausted.
        */
       if (n->instr->op == AGX_OPCODE_SAMPLE_MASK ||
           n->instr->op == AGX_OPCODE_SAMPLE_MASK_AGX3 ||
           n->instr->op == AGX_OPCODE_ZS_EMIT ||
-          n->instr->op == AGX_OPCODE_ZS_EMIT_AGX3) {
+          n->instr->op == AGX_OPCODE_ZS_EMIT_AGX3 ||
+          (hoist_signal_pix && n->instr->op == AGX_OPCODE_SIGNAL_PIX)) {
 
          if (tex_slice) {
             if (!sample_mask_fallback)
@@ -1133,8 +1137,9 @@ pressure_schedule_block(agx_context *ctx, agx_block *block, struct sched_ctx *s,
    unsigned nr_ins = 0;
 
    while (!list_is_empty(&s->dag->heads)) {
-      struct sched_node *node = choose_instr(s, lifo_collect, defer_live_in,
-                                             tex_slice, defer_vary_store);
+      struct sched_node *node =
+         choose_instr(s, lifo_collect, defer_live_in, tex_slice,
+                      defer_vary_store, !ctx->any_interlock);
       assert(node->delta == calculate_pressure_delta_dense(node->instr, s->live));
       pressure += node->delta;
       max_pressure = MAX2(pressure, max_pressure);
@@ -2780,6 +2785,53 @@ ilp_sink_pixel_waits(struct sched_node **order, unsigned n,
    }
 }
 
+/*
+ * Pixel-release placement (dual of ilp_sink_pixel_waits).
+ *
+ * SIGNAL_PIX has no SSA operands; move each SIGNAL_PIX up to immediately after
+ * its last DAG dependency in the chosen order so pixel locks (such as class-1
+ * depth writes) are released right after the guarded operation rather than
+ * being held across subsequent independent texture samples or arithmetic.
+ * Moving earlier never crosses any instruction it depends on, and every
+ * dependent stays later, so all DAG edges hold and register pressure is
+ * unchanged.
+ */
+static void
+ilp_hoist_pixel_releases(struct sched_node **order, unsigned n,
+                         const struct util_dynarray *dependents)
+{
+   for (unsigned p = 0; p < n; ++p) {
+      if (order[p]->instr->op != AGX_OPCODE_SIGNAL_PIX)
+         continue;
+
+      const unsigned sig = order[p]->index;
+      unsigned q = p;
+      while (q > 0) {
+         const agx_instr *prev = order[q - 1]->instr;
+         if (prev->op == AGX_OPCODE_PHI || prev->op == AGX_OPCODE_PRELOAD)
+            break;
+         const unsigned prev_idx = order[q - 1]->index;
+         bool is_dep = false;
+         util_dynarray_foreach(&dependents[prev_idx], unsigned, d) {
+            if (*d == sig) {
+               is_dep = true;
+               break;
+            }
+         }
+         if (is_dep)
+            break;
+         --q;
+      }
+
+      if (q == p)
+         continue;
+
+      struct sched_node *release = order[p];
+      memmove(&order[q + 1], &order[q], (p - q) * sizeof(order[0]));
+      order[q] = release;
+   }
+}
+
 enum ilp_alu_pipe {
    ILP_PIPE_OTHER = 0,
    ILP_PIPE_F16,
@@ -4321,6 +4373,8 @@ ilp_schedule_block_with_width(agx_context *ctx, agx_block *block, void *memctx,
          changed |= order[i]->index != i;
    }
    if (agx_isa_is_agx3(ctx->key->dev.encoding)) {
+      if (!ctx->any_interlock)
+         ilp_hoist_pixel_releases(order, n, dependents);
       ilp_sink_pixel_waits(order, n, dependents);
       changed = false;
       for (unsigned i = 0; i < n; ++i)
@@ -11289,5 +11343,378 @@ agx_fill_ray_step(agx_context *ctx, unsigned rays)
       agx_foreach_block(ctx, it)
          it->index = ctx->num_blocks++;
    }
+   return progress;
+}
+
+static bool
+agx3_pixel_lock_hoistable_alu(const agx_instr *I, bool seen_ld_tile)
+{
+   if (I->op == AGX_OPCODE_SPLIT) {
+      if (I->nr_srcs != 1 || I->src[0].type != AGX_INDEX_NORMAL ||
+          I->src[0].memory)
+         return false;
+      agx_foreach_dest(I, d) {
+         if (I->dest[d].memory)
+            return false;
+         if (I->dest[d].type != AGX_INDEX_NORMAL &&
+             I->dest[d].type != AGX_INDEX_NULL)
+            return false;
+      }
+      return true;
+   }
+
+   if (I->nr_dests != 1 || I->dest[0].type != AGX_INDEX_NORMAL ||
+       I->dest[0].memory)
+      return false;
+
+   switch (I->op) {
+   case AGX_OPCODE_FADD:
+   case AGX_OPCODE_FMUL:
+   case AGX_OPCODE_FFMA:
+   case AGX_OPCODE_HADD:
+   case AGX_OPCODE_HMUL:
+   case AGX_OPCODE_HFMA:
+   case AGX_OPCODE_FCMPSEL:
+   case AGX_OPCODE_ICMPSEL:
+   case AGX_OPCODE_IADD:
+   case AGX_OPCODE_IMAD:
+   case AGX_OPCODE_BITOP:
+   case AGX_OPCODE_BFI:
+   case AGX_OPCODE_BFEIL:
+   case AGX_OPCODE_EXTR:
+   case AGX_OPCODE_ASR:
+   case AGX_OPCODE_CONVERT:
+   case AGX_OPCODE_MOV:
+   case AGX_OPCODE_MOV_IMM:
+   case AGX_OPCODE_FLTNORM_AGX3:
+   case AGX_OPCODE_PACK_RGB10A2_AGX3:
+   case AGX_OPCODE_FLOOR:
+   case AGX_OPCODE_CEIL:
+   case AGX_OPCODE_TRUNC:
+   case AGX_OPCODE_ROUNDEVEN:
+   case AGX_OPCODE_RCP:
+   case AGX_OPCODE_RSQRT:
+   case AGX_OPCODE_SRSQRT:
+   case AGX_OPCODE_LOG2:
+   case AGX_OPCODE_EXP2:
+   case AGX_OPCODE_SIN_PT_1:
+   case AGX_OPCODE_SIN_PT_2:
+   case AGX_OPCODE_SINC_AGX3:
+   case AGX_OPCODE_BITTEST_SELECT_AGX3:
+      break;
+   case AGX_OPCODE_COLLECT:
+      /* Avoid lengthening contiguous multi-register tile-store payload vectors
+       * across LD_TILE; collecting format-packed outputs ahead of WAIT_PIX(4/12)
+       * keeps RA copies outside the write lock. */
+      if (seen_ld_tile)
+         return false;
+      break;
+   default:
+      return false;
+   }
+
+   agx_foreach_src(I, s) {
+      const agx_index src = I->src[s];
+      if (src.memory)
+         return false;
+      if (src.type != AGX_INDEX_NORMAL &&
+          src.type != AGX_INDEX_UNIFORM &&
+          src.type != AGX_INDEX_IMMEDIATE &&
+          src.type != AGX_INDEX_NULL)
+         return false;
+   }
+
+   return true;
+}
+
+static bool
+agx3_pixel_lock_mem_barrier(const agx_instr *I, bool allow_tile_ops)
+{
+   if (allow_tile_ops &&
+       (I->op == AGX_OPCODE_LD_TILE || I->op == AGX_OPCODE_ST_TILE ||
+        I->op == AGX_OPCODE_GET_SR_COVERAGE ||
+        I->op == AGX_OPCODE_GET_COVERAGE_1X_AGX3))
+      return false;
+
+   if (agx_opcodes_info[I->op].schedule_class != AGX_SCHEDULE_CLASS_NONE ||
+       !agx_opcodes_info[I->op].can_eliminate ||
+       !agx_opcodes_info[I->op].can_reorder)
+      return true;
+
+   return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+          I->op == AGX_OPCODE_TEXTURE_LOAD;
+}
+
+/* Sink each WAIT_PIX down to immediately before its first DAG dependent (or
+ * memory/texture barrier) within the block, leaving waits with no in-block
+ * dependent in place. Register pressure is unchanged since WAIT_PIX has no
+ * operands. */
+static void
+shrink_sink_pixel_waits(struct sched_node **order, unsigned n,
+                        const struct util_dynarray *dependents)
+{
+   for (unsigned p = n; p-- > 0;) {
+      if (order[p]->instr->op != AGX_OPCODE_WAIT_PIX)
+         continue;
+
+      const unsigned w = order[p]->index;
+      if (dependents[w].size == 0)
+         continue;
+
+      unsigned q = p + 1;
+      for (; q < n; ++q) {
+         if (agx3_pixel_lock_mem_barrier(order[q]->instr, false))
+            break;
+         bool depends = false;
+         util_dynarray_foreach(&dependents[w], unsigned, d)
+            depends |= *d == order[q]->index;
+         if (depends)
+            break;
+      }
+
+      if (q == n || q == p + 1)
+         continue;
+
+      struct sched_node *wait = order[p];
+      memmove(&order[p], &order[p + 1], (q - 1 - p) * sizeof(order[0]));
+      order[q - 1] = wait;
+   }
+}
+
+static bool
+agx3_shrink_block_pixel_barriers(agx_context *ctx, agx_block *block,
+                                 bool native_uniforms, void *memctx,
+                                 struct sched_dag_state *dag_state)
+{
+   struct util_dynarray all_nodes = UTIL_DYNARRAY_INIT;
+   struct dag *dag = create_dag(ctx, block, memctx, native_uniforms, &all_nodes,
+                                dag_state, false, false);
+   if (!dag)
+      return false;
+
+   const unsigned n =
+      util_dynarray_num_elements(&all_nodes, struct sched_node *);
+   if (n < 2)
+      return false;
+
+   struct sched_node **nodes = util_dynarray_begin(&all_nodes);
+   struct sched_node **order = ralloc_array(dag, struct sched_node *, n);
+   struct util_dynarray *dependents =
+      rzalloc_array(dag, struct util_dynarray, n);
+   if (!order || !dependents)
+      return false;
+
+   for (unsigned i = 0; i < n; ++i) {
+      order[i] = nodes[i];
+      util_dynarray_init(&dependents[i], dag);
+   }
+   for (unsigned i = 0; i < n; ++i) {
+      util_dynarray_foreach(&nodes[i]->dag.edges, struct dag_edge, edge) {
+         struct sched_node *child = (struct sched_node *)edge->child;
+         util_dynarray_append(&dependents[child->index], i);
+      }
+   }
+
+   ilp_hoist_pixel_releases(order, n, dependents);
+   shrink_sink_pixel_waits(order, n, dependents);
+
+   bool changed = false;
+   for (unsigned i = 0; i < n; ++i)
+      changed |= order[i]->index != i;
+   if (!changed)
+      return false;
+
+   agx_instr *first_after = NULL;
+   agx_foreach_instr_in_block(block, I) {
+      if (instr_after_logical_end(I)) {
+         first_after = I;
+         break;
+      }
+   }
+
+   for (unsigned i = 0; i < n; ++i)
+      agx_remove_instruction(order[i]->instr);
+   for (unsigned i = 0; i < n; ++i) {
+      if (first_after)
+         list_addtail(&order[i]->instr->link, &first_after->link);
+      else
+         list_addtail(&order[i]->instr->link, &block->instructions);
+   }
+   return true;
+}
+
+/*
+ * Post-schedule fragment pixel-lock shrinking for AGX3.
+ *
+ * Even after pressure and ILP scheduling, blocks skipped by ILP (for example
+ * depth-writing blocks, <4-sample blend blocks, or blocks where pressure
+ * scheduling declined to reorder on a peak tie) can still hold pixel locks
+ * across unrelated work:
+ *  1. SIGNAL_PIX(1) sunk below independent samples/ALU after ZS_EMIT_AGX3;
+ *  2. WAIT_PIX(4/12) placed ahead of pure format-packing ALU (fltnorm, etc.);
+ *  3. Pure per-pixel pre-blend ALU (e.g. sat(src * uniform) or 1 - alpha)
+ *     sunk between WAIT_PIX(8) + LD_TILE and its blend consumer.
+ *
+ * For each block with pixel waits/releases:
+ *  - First tighten SIGNAL_PIX (hoist to its last DAG predecessor) and WAIT_PIX
+ *    (sink to its first DAG dependent, never crossing memory/texture ops).
+ *  - Then hoist pure, side-effect-free ALU whose operands are all available
+ *    before a WAIT_PIX ahead of that WAIT_PIX, strictly rejecting any move
+ *    that raises either block peak register pressure or modeled RA demand.
+ */
+bool
+agx3_shrink_pixel_locks(agx_context *ctx)
+{
+   if (!agx_isa_is_agx3(ctx->key->dev.encoding) ||
+       ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
+       ctx->key->fs.ignore_tib_dependencies || ctx->any_interlock)
+      return false;
+
+   bool any_pixel_op = false;
+   bool native_uniforms = false;
+   agx_foreach_instr_global(ctx, I) {
+      any_pixel_op |= I->op == AGX_OPCODE_WAIT_PIX ||
+                      I->op == AGX_OPCODE_SIGNAL_PIX;
+      native_uniforms |= native_uniform_write(I) ||
+                         I->op == AGX_OPCODE_UNIFORM_STORE;
+   }
+   if (!any_pixel_op)
+      return false;
+
+   void *memctx = ralloc_context(ctx);
+   struct sched_dag_state dag_state = {0};
+   bool progress = false;
+
+   /* Pass 1: DAG-valid SIGNAL_PIX hoisting and WAIT_PIX sinking. */
+   agx_foreach_block(ctx, block) {
+      bool block_has_pixel_op = false;
+      agx_foreach_instr_in_block(block, I) {
+         if (instr_after_logical_end(I))
+            break;
+         if (I->op == AGX_OPCODE_WAIT_PIX || I->op == AGX_OPCODE_SIGNAL_PIX) {
+            block_has_pixel_op = true;
+            break;
+         }
+      }
+      if (!block_has_pixel_op)
+         continue;
+
+      progress |= agx3_shrink_block_pixel_barriers(
+         ctx, block, native_uniforms, memctx, &dag_state);
+   }
+
+   ralloc_free(dag_state.dag);
+   dag_state.dag = NULL;
+   if (dag_state.last_write)
+      util_dynarray_fini(&dag_state.touched_writes);
+   free(dag_state.last_write);
+
+   /* Pass 2: Pressure-checked hoisting of independent pure ALU ahead of each
+    * WAIT_PIX in the block. */
+   if (ctx->alloc == 0) {
+      ralloc_free(memctx);
+      return progress;
+   }
+
+   bool liveness_ready = false;
+   uint8_t *size16 = NULL;
+   uint8_t *ra_size16 = NULL;
+   BITSET_WORD *defined_after = NULL;
+   const unsigned defined_words = BITSET_WORDS(ctx->alloc);
+
+   agx_foreach_block(ctx, block) {
+      bool has_wait = false;
+      agx_foreach_instr_in_block(block, I) {
+         if (instr_after_logical_end(I))
+            break;
+         if (I->op == AGX_OPCODE_WAIT_PIX) {
+            has_wait = true;
+            break;
+         }
+      }
+      if (!has_wait)
+         continue;
+
+      if (!liveness_ready) {
+         agx_compute_liveness(ctx);
+         size16 = rzalloc_array(memctx, uint8_t, ctx->alloc);
+         ra_size16 = rzalloc_array(memctx, uint8_t, ctx->alloc);
+         defined_after = rzalloc_array(memctx, BITSET_WORD, defined_words);
+         if (!size16 || !ra_size16 || !defined_after) {
+            ralloc_free(memctx);
+            return progress;
+         }
+         agx_foreach_instr_global(ctx, I) {
+            agx_foreach_ssa_dest(I, d) {
+               const unsigned v = I->dest[d].value;
+               const uint8_t sz = agx_index_size_16(I->dest[d]);
+               size16[v] = sz;
+               ra_size16[v] = util_next_power_of_two(sz);
+            }
+         }
+         liveness_ready = true;
+      }
+
+      const signed orig_peak = ilp_block_peak(ctx, block, size16, memctx);
+      const signed orig_ra_peak =
+         ilp_block_ra_demand(ctx, block, ra_size16, memctx);
+
+      /* Non-safe iteration is intentional: `wait` stays stationary while
+       * instructions strictly after `wait` move immediately before `wait`. */
+      agx_foreach_instr_in_block(block, wait) {
+         if (instr_after_logical_end(wait))
+            break;
+         if (wait->op != AGX_OPCODE_WAIT_PIX)
+            continue;
+
+         memset(defined_after, 0, defined_words * sizeof(BITSET_WORD));
+         bool seen_ld_tile = false;
+
+         struct list_head *cur = wait->link.next;
+         while (cur != &block->instructions) {
+            agx_instr *I = list_entry(cur, agx_instr, link);
+            cur = cur->next;
+
+            if (instr_after_logical_end(I) ||
+                agx3_pixel_lock_mem_barrier(I, true))
+               break;
+
+            seen_ld_tile |= I->op == AGX_OPCODE_LD_TILE;
+
+            bool hoistable = agx3_pixel_lock_hoistable_alu(I, seen_ld_tile);
+            if (hoistable) {
+               agx_foreach_ssa_src(I, s) {
+                  if (BITSET_TEST(defined_after, I->src[s].value)) {
+                     hoistable = false;
+                     break;
+                  }
+               }
+            }
+
+            if (hoistable) {
+               struct list_head *was_after = I->link.prev;
+               list_del(&I->link);
+               list_addtail(&I->link, &wait->link);
+
+               if (ilp_block_peak(ctx, block, size16, memctx) > orig_peak ||
+                   ilp_block_ra_demand(ctx, block, ra_size16, memctx) >
+                      orig_ra_peak) {
+                  list_del(&I->link);
+                  list_add(&I->link, was_after);
+                  hoistable = false;
+               } else {
+                  progress = true;
+               }
+            }
+
+            if (!hoistable) {
+               agx_foreach_ssa_dest(I, d)
+                  BITSET_SET(defined_after, I->dest[d].value);
+            }
+         }
+      }
+   }
+
+   ralloc_free(memctx);
    return progress;
 }

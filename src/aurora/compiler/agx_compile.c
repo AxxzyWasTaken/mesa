@@ -1564,16 +1564,6 @@ agx_emit_local_store_pixel(agx_builder *b, nir_intrinsic_instr *instr)
    bool explicit = nir_intrinsic_explicit_coord(instr);
    const bool hold_colour = agx_background_holds_colour(b->shader);
 
-   /* TODO: Reverse-engineer interactions with MRT */
-   if (hold_colour) {
-      if (!(b->shader->already_pixel_waited & 0xC)) {
-         agx_wait_pix(b, 0xC);
-         b->shader->already_pixel_waited |= 0xC;
-      }
-   } else if (b->shader->stage == MESA_SHADER_FRAGMENT) {
-      agx_wait_pixel_mask(b, 0xC);
-   }
-
    enum agx_format format = agx_format_for_pipe(nir_intrinsic_format(instr));
 
    agx_index packed[4] = {agx_null()};
@@ -1648,6 +1638,18 @@ agx_emit_local_store_pixel(agx_builder *b, nir_intrinsic_instr *instr)
        !nir_src_is_const(instr->src[1]) &&
        agx_store_mask_already_applied(instr))
       sample = agx_immediate(0xff);
+
+   /* Emit the colour-write pixel wait right before ST_TILE so pure-ALU format
+    * packing (fltnorm, pack_rgb10a2, f32->f16, integer byte packing) executes
+    * outside the pixel-ordering lock. */
+   if (hold_colour) {
+      if (!(b->shader->already_pixel_waited & 0xC)) {
+         agx_wait_pix(b, 0xC);
+         b->shader->already_pixel_waited |= 0xC;
+      }
+   } else if (b->shader->stage == MESA_SHADER_FRAGMENT) {
+      agx_wait_pixel_mask(b, 0xC);
+   }
 
    agx_instr *st = agx_st_tile(b, collected, sample,
                                coords, format,
@@ -24209,6 +24211,7 @@ after_schedule:
 
    AGX_PASS(ctx, agx3_sink_vertex_outputs);
    AGX_PASS(ctx, agx3_fuse_vertex_output_alu);
+   AGX_PASS(ctx, agx3_shrink_pixel_locks);
    AGX_PASS(ctx, agx3_order_g17p_mrt_tile_ops);
    AGX_PASS(ctx, agx3_bank_scalar_tile_store_inputs);
    AGX_PASS(ctx, agx3_mark_implicit_tex_coord_staging);
