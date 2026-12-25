@@ -146,6 +146,8 @@ evaluate(nir_shader *s, float border, unsigned func, bool clamp, bool custom,
             if (offset == offsetof(struct agx_stage_uniforms,
                                    custom_border) + 16 * sampler)
                value = nir_imm_vec4(&b, border, 0, 0, 0);
+            if (offset == offsetof(struct agx_stage_uniforms, clamp_shadow_ref))
+               value = nir_imm_intN_t(&b, 0, 16);
             CHECK(value);
             nir_def_replace(&i->def, value);
          }
@@ -269,6 +271,104 @@ check_uniforms(void)
    free(batch);
    free(ctx);
    free(screen);
+}
+
+/* The reference is clamped for the bound texture's format only: feed the
+ * lowered NIR a table with one marked texture and read the comparator back. */
+static void
+check_clamp_shadow_ref(void)
+{
+   const unsigned base = offsetof(struct agx_stage_uniforms, clamp_shadow_ref);
+   const float refs[] = {-0.2f, 0.5f, 1.2f};
+
+   for (unsigned i = 0; i < ARRAY_SIZE(refs) * 2 * 2; ++i) {
+      const float ref = refs[i / 4];
+      const bool dynamic = i & 1, fixed = i & 2;
+      const unsigned texture = 5;
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "shadow reference clamp");
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, dynamic ? 3 : 2);
+      tex->op = nir_texop_tex;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->is_shadow = tex->is_new_style_shadow = true;
+      tex->dest_type = nir_type_float32;
+      tex->texture_index = dynamic ? texture - 2 : texture;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord,
+                                        nir_imm_vec2(&b, 0.5, 0.5));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_comparator,
+                                        nir_imm_float(&b, ref));
+      if (dynamic)
+         tex->src[2] = nir_tex_src_for_ssa(
+            nir_tex_src_texture_offset,
+            nir_channel(&b, nir_load_local_invocation_id(&b), 0));
+      nir_def_init(&tex->instr, &tex->def, 1, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_global(&b, &tex->def, nir_imm_int64(&b, 0x200000));
+      BITSET_SET(b.shader->info.samplers_used, 0);
+      BITSET_SET_RANGE(b.shader->info.textures_used, 0, texture);
+      b.shader->info.num_textures = texture + 1;
+
+      bool bindless = false;
+      struct agx_lower_bindings_options options = {
+         .uses_bindless_samplers = &bindless,
+         .bindful_sampler_count = 16,
+      };
+      CHECK(agx_nir_lower_bindings(b.shader, &options));
+
+      /* Table addresses first: they fold to the slot that is read. */
+      for (unsigned pass = 0; pass < 2; ++pass) {
+         nir_foreach_function_impl(impl, b.shader) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr_safe(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  nir_builder ib = nir_builder_at(nir_before_instr(instr));
+                  unsigned offset = ~0u;
+                  if (intr->intrinsic == nir_intrinsic_load_local_invocation_id) {
+                     nir_def_replace(&intr->def, nir_imm_ivec3(&ib, 2, 0, 0));
+                  } else if (intr->intrinsic == nir_intrinsic_load_sysval_agx) {
+                     if (nir_intrinsic_desc_set(intr) == AGX_SYSVAL_TABLE_ROOT)
+                        nir_def_replace(&intr->def,
+                                        nir_imm_int64(&ib, 0x100000));
+                     else
+                        offset = nir_intrinsic_binding(intr);
+                  } else if (pass && intr->intrinsic ==
+                                        nir_intrinsic_load_global_constant) {
+                     CHECK(nir_src_is_const(intr->src[0]));
+                     offset = nir_src_as_uint(intr->src[0]) - 0x100000;
+                  }
+                  if (offset != ~0u) {
+                     CHECK(offset == base + 2 * texture);
+                     nir_def_replace(&intr->def,
+                                     nir_imm_intN_t(&ib, fixed, 16));
+                  }
+               }
+            }
+         }
+         optimize(b.shader);
+      }
+
+      unsigned samples = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_tex)
+                  continue;
+               nir_tex_instr *t = nir_instr_as_tex(instr);
+               int src = nir_tex_instr_src_index(t, nir_tex_src_comparator);
+               CHECK(src >= 0 && nir_src_is_const(t->src[src].src));
+               CHECK(nir_src_as_float(t->src[src].src) ==
+                     (float)(fixed ? SATURATE(ref) : ref));
+               ++samples;
+            }
+         }
+      }
+      CHECK(samples == 1);
+      ralloc_free(b.shader);
+   }
 }
 
 static void
@@ -1266,7 +1366,9 @@ main(int argc, char **argv)
    glsl_type_singleton_init_or_ref();
 
    if (argc > 1) {
-      if (!strcmp(argv[1], "--check-g18-fp16-shadow")) {
+      if (!strcmp(argv[1], "--check-clamp-shadow-ref")) {
+         check_clamp_shadow_ref();
+      } else if (!strcmp(argv[1], "--check-g18-fp16-shadow")) {
          check_g18_fp16_shadow();
       } else if (!strcmp(argv[1], "--check-oob-stage-array")) {
          check_oob_stage_array();
@@ -1298,6 +1400,7 @@ main(int argc, char **argv)
       return 0;
    }
 
+   check_clamp_shadow_ref();
    check_g18_fp16_shadow();
    check_oob_stage_array();
    check_oob_g17p_tex_index_const();

@@ -9130,6 +9130,16 @@ agx_upload_textures(struct agx_batch *batch, struct agx_compiled_shader *cs,
       }
    }
 
+   for (unsigned i = 0; i < ARRAY_SIZE(unif->clamp_shadow_ref); ++i) {
+      const struct agx_sampler_view *view =
+         i < ctx->stage[stage].texture_count ? ctx->stage[stage].textures[i]
+                                             : NULL;
+
+      unif->clamp_shadow_ref[i] =
+         view && (view->base.format == PIPE_FORMAT_Z24X8_UNORM ||
+                  view->base.format == PIPE_FORMAT_Z24_UNORM_S8_UINT);
+   }
+
    /* This can occur for meta shaders */
    if (!cs->so) {
       batch->texture_count[stage] = 0;
