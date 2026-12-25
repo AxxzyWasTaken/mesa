@@ -119,19 +119,19 @@ bool agx_m5_rt_fixed_frame_remat_fits(const struct agx_shader_info *base,
                                       unsigned target);
 
 /* On wide-file static-TPS targets (AGX3C/AGX3D), sampled fragment shaders
- * landing above 192 halves (208/232/248 -> 512/448/384 threads/core) cross the
- * register-occupancy dependent-load latency knee while under-hiding texture
- * fetches. After zero-spill NIR sinking, remat, and hoist capping finish,
- * retry tighter register budgets (160 -> 184 -> 192 halves -> 640 / 576 / 512
- * threads/core), trading bounded straight-line static TPS spills (strictly
- * zero in-loop spills) for a strict occupancy tier lift.
+ * landing well above 192 halves (232/248 -> 448/384 threads/core) can trade
+ * tightly bounded straight-line static TPS spills (strictly zero in-loop
+ * spills) for a large resident-thread step (>= +33%) after zero-spill NIR
+ * sinking, remat, hoist capping, and latency-hiding recovery finish, while
+ * preserving baseline texture/memory overlap and trying gentlest budgets first
+ * (192 -> 184 -> 160 halves -> 512 / 576 / 640 threads/core).
  */
 #define AGX_SAMPLED_FRAG_CLIFF_MIN_GPRS              192u
 #define AGX_SAMPLED_FRAG_CLIFF_MIN_TEX_OPS           4u
-#define AGX_SAMPLED_FRAG_CLIFF_MAX_SCRATCH_B         512u
-#define AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_B           256u
-#define AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_OPS_PER_TEX 4u
-#define AGX_SAMPLED_FRAG_CLIFF_MIN_ADDED_OPS         96u
+#define AGX_SAMPLED_FRAG_CLIFF_MAX_SCRATCH_B         192u
+#define AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_B           160u
+#define AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_OPS         96u
+#define AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_OPS_PER_TEX 3u
 
 bool agx_sampled_frag_cliff_needed(const struct agx_shader_info *current,
                                    const struct agx_shader_key *key);

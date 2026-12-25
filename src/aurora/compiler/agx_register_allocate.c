@@ -5773,30 +5773,33 @@ agx_ra(agx_context *ctx)
       }
 
       /* Sampled-fragment cliff-rescue trials require strictly zero in-loop
-       * allocator spills; bail out before post-spill liveness and local RA if
-       * any spill or fill landed inside a loop. */
+       * allocator spills and bounded straight-line spill/fill traffic; bail
+       * out before post-spill liveness and local RA if any spill/fill landed
+       * inside a loop or clearly exceeds the cliff-rescue op budget. */
       if (spilling && ctx->stage == MESA_SHADER_FRAGMENT &&
           ctx->frag_register_budget > 0) {
          unsigned ld_nr = 0;
          uint8_t *loop_depth = agx_compute_loop_depths(ctx, &ld_nr);
-         bool loop_spill = false;
+         bool excessive = false;
+         unsigned spill_ops = 0;
+         const unsigned max_ops = 3u * AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_OPS;
          agx_foreach_block(ctx, blk) {
             const unsigned depth =
                (loop_depth && blk->index < ld_nr) ? loop_depth[blk->index] : 0;
-            if (!depth)
-               continue;
             agx_foreach_instr_in_block(blk, I) {
                if (I->op == AGX_OPCODE_MOV &&
                    (I->dest[0].memory || I->src[0].memory)) {
-                  loop_spill = true;
-                  break;
+                  if (depth > 0 || ++spill_ops > max_ops) {
+                     excessive = true;
+                     break;
+                  }
                }
             }
-            if (loop_spill)
+            if (excessive)
                break;
          }
          free(loop_depth);
-         if (loop_spill) {
+         if (excessive) {
             ctx->ra_failed = true;
             return;
          }

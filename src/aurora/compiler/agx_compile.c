@@ -23124,7 +23124,6 @@ struct agx_sched_params {
    unsigned ra_budget_cut;
    unsigned sampled_cap_level;
    unsigned rt_register_budget;
-   unsigned frag_register_budget;
    unsigned occupancy_remat_cap;
    unsigned split_remat;
    unsigned sample_sched_mode;
@@ -23663,7 +23662,6 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
       .ra_budget_cut = ra_budget_cut,
       .sampled_cap_level = sampled_cap_level,
       .rt_register_budget = m5_rt_budget,
-      .frag_register_budget = frag_register_budget,
       .occupancy_remat_cap = vs_split ? 0 : occupancy_remat_cap,
       .split_remat = !vs_split && compute_split_remat,
       .sample_sched_mode = sample_sched_mode,
@@ -30375,17 +30373,29 @@ agx_sampled_frag_cliff_needed(const struct agx_shader_info *current,
        key->is_helper)
       return false;
 
-   if (!agx_sampled_compute_register_cap(&key->dev))
+   const unsigned cap = agx_sampled_compute_register_cap(&key->dev);
+   if (!cap)
       return false;
 
    const unsigned gprs = agx_info_gprs(current);
    if (gprs <= AGX_SAMPLED_FRAG_CLIFF_MIN_GPRS)
       return false;
 
+   /* Static-TPS occupancy spilling only pays for a substantial resident-thread
+    * lift (>= +33%). Smaller steps such as 208 -> 184/160 (512 -> 576/640) add
+    * per-pixel scratch traffic without enough latency-hiding headroom. */
+   const unsigned cur_threads =
+      agx_occupancy_for_register_count(gprs).max_threads;
+   const unsigned cap_threads =
+      agx_occupancy_for_register_count(cap).max_threads;
+   if (cap_threads * 3u < cur_threads * 4u)
+      return false;
+
    if (current->stats.texture_operations < AGX_SAMPLED_FRAG_CLIFF_MIN_TEX_OPS)
       return false;
 
-   return current->loop_ra_spill_ops == 0;
+   return current->loop_ra_spill_ops == 0 &&
+          current->ra_spill_bytes < AGX_SAMPLED_FRAG_CLIFF_MAX_SCRATCH_B;
 }
 
 bool
@@ -30404,14 +30414,15 @@ agx_sampled_frag_cliff_worthwhile(const struct agx_shader_info *current,
       return false;
 
    if (current->stats.texture_operations < AGX_SAMPLED_FRAG_CLIFF_MIN_TEX_OPS ||
-       current->loop_ra_spill_ops != 0)
+       current->loop_ra_spill_ops != 0 ||
+       current->ra_spill_bytes >= AGX_SAMPLED_FRAG_CLIFF_MAX_SCRATCH_B)
       return false;
 
    const unsigned cur_threads =
       agx_occupancy_for_register_count(cur_gprs).max_threads;
    const unsigned trial_threads =
       agx_occupancy_for_register_count(trial_gprs).max_threads;
-   if (trial_threads <= cur_threads)
+   if (trial_threads * 3u < cur_threads * 4u)
       return false;
 
    if (trial->loop_ra_spill_ops != 0 ||
@@ -30432,32 +30443,46 @@ agx_sampled_frag_cliff_worthwhile(const struct agx_shader_info *current,
       trial->ra_spill_ops > current->ra_spill_ops
          ? trial->ra_spill_ops - current->ra_spill_ops
          : 0;
-   const unsigned max_added_ops =
-      MIN2(trial->stats.texture_operations *
-              AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_OPS_PER_TEX,
-           MAX2(AGX_SAMPLED_FRAG_CLIFF_MIN_ADDED_OPS,
-                current->stats.instrs / 6u));
+   const unsigned max_added_ops = MIN2(
+      AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_OPS,
+      trial->stats.texture_operations *
+         AGX_SAMPLED_FRAG_CLIFF_MAX_ADDED_OPS_PER_TEX);
    if (added_ops > max_added_ops)
       return false;
 
+   /* Never trade texture or memory MLP for occupancy: collapsing batched
+    * fetches loses far more latency hiding than extra resident waves recover. */
+   if (trial->nonloop_sample_overlaps < current->nonloop_sample_overlaps ||
+       trial->loop_sample_overlaps < current->loop_sample_overlaps ||
+       trial->nonloop_mem_overlaps < current->nonloop_mem_overlaps ||
+       trial->loop_mem_overlaps < current->loop_mem_overlaps)
+      return false;
+
+   const unsigned max_extra_carriers =
+      added_ops ? MIN2(4u, MAX2(2u, added_ops / 8u)) : 0u;
+   const unsigned max_extra_native =
+      MAX2(24u, current->stats.native / 32u);
+
    return trial->stats.texture_operations <=
              current->stats.texture_operations &&
+          trial->stats.cf_drains <= current->stats.cf_drains &&
           trial->stats.loop_cf_drains <= current->stats.loop_cf_drains &&
+          trial->stats.carriers <=
+             current->stats.carriers + max_extra_carriers &&
           trial->shared_loads <= current->shared_loads &&
-          trial->device_loads <=
-             current->device_loads + MAX2(4u, current->device_loads / 16u) &&
+          trial->device_loads <= current->device_loads &&
           trial->stats.native <=
-             current->stats.native + added_ops +
-                MAX2(64u, current->stats.native / 8u) &&
-          trial->stats.cf_drains <=
-             current->stats.cf_drains + MAX2(4u, current->stats.cf_drains / 4u);
+             current->stats.native + added_ops + max_extra_native;
 }
 
-/* Try tighter register budgets (160 -> 184 -> 192 halves -> 640 / 576 / 512
- * threads/core) for sampled fragment shaders still above the 192-half knee
- * after zero-spill NIR sinking, remat, and hoist-capping finish. At each
- * budget, try the default ILP + budget-capped hoist schedule first to preserve
- * texture overlap, then fall back to pressure-first with hoisting disabled.
+/* Try tighter register budgets gentlest-first (192 -> 184 -> 160 halves ->
+ * 512 / 576 / 640 threads/core) for sampled fragment shaders still well above
+ * 192 halves after zero-spill NIR sinking, remat, hoist-capping, and latency-
+ * hiding recovery finish. Keep the baseline overlap-preserving schedule intact
+ * (trying coalesced killed-split spilling first, then plain allocation) so RA
+ * spills cold live-across values without collapsing texture/memory MLP; only
+ * fall back to pressure-first without hoisting when the baseline already has
+ * zero recorded sample/memory overlap.
  */
 static bool
 agx_try_sampled_frag_cliff_ladder(
@@ -30467,7 +30492,8 @@ agx_try_sampled_frag_cliff_ladder(
    struct util_dynarray *binary, struct agx_shader_key *key,
    struct agx_shader_info *out, unsigned *offset_out,
    bool opt_select_shifted_half, bool *did_select_shifted_half,
-   unsigned hoist_window, unsigned *hoist_max_dist,
+   enum agx_m5_sample_sched_mode sched_mode, unsigned hoist_window,
+   unsigned hoist_ra_cap, unsigned dense_sample_cap, unsigned *hoist_max_dist,
    struct agx_pre_ilp_snapshot *snap)
 {
    const unsigned cap = agx_sampled_compute_register_cap(&key->dev);
@@ -30477,30 +30503,35 @@ agx_try_sampled_frag_cliff_ladder(
    const unsigned cur_gprs = agx_info_gprs(out);
    const unsigned cur_threads =
       agx_occupancy_for_register_count(cur_gprs).max_threads;
+   const bool baseline_has_overlap =
+      out->nonloop_sample_overlaps > 0 || out->loop_sample_overlaps > 0 ||
+      out->nonloop_mem_overlaps > 0 || out->loop_mem_overlaps > 0;
    const unsigned budgets[3] = {
-      cap,
-      184u,
       AGX_SAMPLED_FRAG_CLIFF_MIN_GPRS,
+      184u,
+      cap,
    };
 
    for (unsigned bi = 0; bi < ARRAY_SIZE(budgets); ++bi) {
       const unsigned budget = budgets[bi];
       if (budget > AGX_SAMPLED_FRAG_CLIFF_MIN_GPRS)
          continue;
-      if (bi > 0 && budget <= budgets[bi - 1])
+      if (bi > 0 && budget >= budgets[bi - 1])
          continue;
-      if (agx_occupancy_for_register_count(budget).max_threads <= cur_threads)
+      if (agx_occupancy_for_register_count(budget).max_threads * 3u <
+          cur_threads * 4u)
          continue;
 
-      for (unsigned mode = 0; mode < 2; ++mode) {
-         if (mode == 1 && (agx_compiler_debug & AGX_DBG_NOSCHED))
-            break;
-
+      const unsigned nr_modes =
+         (!baseline_has_overlap && !(agx_compiler_debug & AGX_DBG_NOSCHED)) ? 3u
+                                                                            : 2u;
+      for (unsigned mode = 0; mode < nr_modes; ++mode) {
          const enum agx_m5_sample_sched_mode sched =
-            mode == 0 ? AGX_M5_SAMPLE_SCHED_DEFAULT
-                      : AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
-         const unsigned trial_hoist = mode == 0 ? hoist_window : 0;
-         const unsigned trial_hoist_cap = trial_hoist ? budget : 0;
+            mode == 2 ? AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST : sched_mode;
+         const bool split_remat = mode == 0;
+         const unsigned trial_hoist = mode == 2 ? 0u : hoist_window;
+         const unsigned trial_hoist_cap = mode == 2 ? 0u : hoist_ra_cap;
+         const unsigned trial_dense_cap = mode == 2 ? 0u : dense_sample_cap;
 
          struct util_dynarray trial = {0};
          char refusal[AGX_REFUSAL_SIZE];
@@ -30513,8 +30544,8 @@ agx_try_sampled_frag_cliff_ladder(
          ok = ok && agx_compile_function_nir_impl(
             nir, impl, &trial_key, &trial, &info, &offset, 0, false,
             AGX_SAMPLED_CAP_OFF, 0, budget, opt_select_shifted_half, &shifted,
-            0, false, sched, trial_hoist, trial_hoist_cap, 0, 0, 0,
-            &trial_hoist_dist, NULL, snap, NULL);
+            0, split_remat, sched, trial_hoist, trial_hoist_cap, 0, 0,
+            trial_dense_cap, &trial_hoist_dist, NULL, snap, NULL);
 
          if (ok && agx_sampled_frag_cliff_worthwhile(out, &info, budget)) {
             util_dynarray_fini(binary);
@@ -33809,20 +33840,6 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       }
    }
 
-   /* On wide-file static-TPS targets, rescue sampled fragment shaders that
-    * remain above the 192-half register-occupancy knee (208/232/248 halves ->
-    * 512/448/384 threads/core) after zero-spill NIR sinking, remat, and
-    * hoist-capping finish, trading bounded straight-line static TPS spills
-    * (strictly zero in-loop spills) for a higher occupancy tier. */
-   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
-       out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
-       agx_sampled_frag_cliff_needed(out, key)) {
-      agx_try_sampled_frag_cliff_ladder(
-         nir, impl, &initial_key, &initial_out, prefix, binary, key, out,
-         offset_out, opt_select_shifted_half, did_select_shifted_half,
-         hoist_window, &hoist_max_dist, &snap);
-   }
-
    /* Trial-selected live-width load scheduling for AGX3B compute shaders with
     * pure, non-coherent load blocks: compare the final post-hoist, post-RA,
     * post-pack schedule at 32, 24, and 16 halves in flight, keeping a candidate
@@ -34346,6 +34363,22 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
                break;
          }
       }
+   }
+
+   /* On wide-file static-TPS targets, rescue sampled fragment shaders that
+    * remain well above 192 halves (232/248 -> 448/384 threads/core) after
+    * zero-spill NIR sinking, remat, hoist-capping, and latency-hiding recovery
+    * finish, trading tightly bounded straight-line static TPS spills (strictly
+    * zero in-loop spills) for a >= +33% occupancy tier lift while preserving
+    * baseline texture/memory overlap. */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT &&
+       out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
+       agx_sampled_frag_cliff_needed(out, key)) {
+      agx_try_sampled_frag_cliff_ladder(
+         nir, impl, &initial_key, &initial_out, prefix, binary, key, out,
+         offset_out, opt_select_shifted_half, did_select_shifted_half,
+         selected_sched_mode, hoist_window, selected_hoist_ra_cap,
+         selected_dense_cap, &hoist_max_dist, &snap);
    }
 
    /* The three- and four-ray variants trade a bounded amount of repeated
