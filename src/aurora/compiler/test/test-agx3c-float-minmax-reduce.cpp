@@ -105,7 +105,9 @@ kept(struct op_case c, mesa_shader_stage stage, enum lowering l)
          if ((intr->intrinsic == nir_intrinsic_reduce ||
               intr->intrinsic == nir_intrinsic_inclusive_scan ||
               intr->intrinsic == nir_intrinsic_exclusive_scan) &&
-             nir_intrinsic_reduction_op(intr) == c.op)
+             nir_intrinsic_reduction_op(intr) == c.op &&
+             (c.intrinsic != nir_intrinsic_reduce ||
+              nir_intrinsic_cluster_size(intr) == c.cluster))
             found = true;
       }
    }
