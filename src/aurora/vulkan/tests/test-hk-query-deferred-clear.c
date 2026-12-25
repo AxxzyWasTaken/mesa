@@ -5614,6 +5614,7 @@ test_deferred_color_restore(bool unordered_copy, unsigned pass1_copies,
                  &format, 1, 1, false, AGX_MAX_RENDER_TARGETS * 16, 65536, 2048,
                  0);
       cmd.state.gfx.render.cr.layers = 1;
+      cmd.state.gfx.render.cr.whole_attachments = true;
       hk_g17p_bg_eot_cache_get(&cmd, &pass[i], false)->valid_variants = 0xf;
    }
 
