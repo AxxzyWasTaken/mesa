@@ -3391,10 +3391,12 @@ scs_backed_state_and_load_reuse(void)
 static void
 gen1_scs_single_exit_reuse_and_vis_confirm(void)
 {
-   struct agx_gen1_ray_query_layout layout = {
+   const struct agx_gen1_ray_query_layout layout = {
+      .payload_uniform = 118, .bvh_uniform = 96, .status_uniform = 128,
+      .context_uniform = 160, .as_table_uniform = 164,
       .candidates = true,
       .position_fetch = true,
-      .max_refills = 4,
+      .launch_header = 0x210000,
    };
 
    /* Case 1: TerminateOnFirstHit visibility ray with AHIT and no committed
