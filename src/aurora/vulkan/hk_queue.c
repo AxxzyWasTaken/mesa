@@ -5443,7 +5443,7 @@ hk_host_qcopy_enqueue_ts_alias_direct(struct hk_device *dev,
  * hazard (WAR on query pool, WAW/RAW on dst buffer, late alias, or event) with
  * the upcoming submission cmds[0..count-1], synchronizing against each queue's
  * host-signalled timeline syncobj. */
-static void
+void
 hk_host_qcopy_wait_conflicts(struct hk_device *dev, struct hk_queue *self_queue,
                              struct hk_cmd_buffer *const *cmds, unsigned count,
                              const bool *self_strip_mask, unsigned stream_count)
@@ -5467,26 +5467,34 @@ hk_host_qcopy_wait_conflicts(struct hk_device *dev, struct hk_queue *self_queue,
       const unsigned skip_count = (q == self_queue) ? stream_count : 0;
 
       uint64_t wait_point = 0;
+      uint64_t alias_wait_point = 0;
+      uint64_t alias_gpu_point = 0;
       uint32_t wait_reasons = 0;
       mtx_lock(&w->lock);
       for (;;) {
          wait_point = 0;
+         alias_wait_point = 0;
+         alias_gpu_point = 0;
          wait_reasons = 0;
          bool wait_unarmed = false;
          list_for_each_entry(struct hk_host_qcopy_job, job, &w->jobs, link) {
+            const uint32_t alias_r = hk_host_ts_alias_ops_conflict_mask(
+               job->ts_aliases, job->ts_alias_count, cmds, count, skip_mask,
+               skip_count);
             const uint32_t r =
-               hk_host_qcopy_ops_conflict_mask(
-                  job->ops, job->op_count, job->alias_gen, alias_gen, cmds,
-                  count, skip_mask, skip_count) |
-               hk_host_ts_alias_ops_conflict_mask(
-                  job->ts_aliases, job->ts_alias_count, cmds, count, skip_mask,
-                  skip_count);
+               alias_r | hk_host_qcopy_ops_conflict_mask(
+                            job->ops, job->op_count, job->alias_gen, alias_gen,
+                            cmds, count, skip_mask, skip_count);
             if (r) {
                if (!job->armed) {
                   wait_unarmed = true;
                   break;
                }
                wait_point = MAX2(wait_point, job->host_point);
+               if (alias_r && job->host_point > w->completed_point) {
+                  alias_wait_point = MAX2(alias_wait_point, job->host_point);
+                  alias_gpu_point = MAX2(alias_gpu_point, job->wait_point);
+               }
                wait_reasons |= r;
             }
          }
@@ -5496,6 +5504,27 @@ hk_host_qcopy_wait_conflicts(struct hk_device *dev, struct hk_queue *self_queue,
       }
       const bool need_wait = wait_point > w->completed_point;
       mtx_unlock(&w->lock);
+
+      if (alias_gpu_point > p_atomic_read(&q->drm.signalled_value) &&
+          p_atomic_read(&w->ts_alias_waits) < HK_HOST_TS_ALIAS_MAX_WAITS) {
+         uint64_t done = 0;
+         if (!hk_queue_query_syncobj_done(dev, q, &done) ||
+             done < alias_gpu_point) {
+            mtx_lock(&w->lock);
+            uint32_t waits = p_atomic_read(&w->ts_alias_waits);
+            if (waits < HK_HOST_TS_ALIAS_MAX_WAITS) {
+               if (w->ts_alias_wait_point &&
+                   alias_wait_point > w->ts_alias_wait_point &&
+                   alias_wait_point - w->ts_alias_wait_point >
+                      HK_HOST_TS_ALIAS_WAIT_WINDOW)
+                  waits = 0;
+               w->ts_alias_wait_point =
+                  MAX2(w->ts_alias_wait_point, alias_wait_point);
+               p_atomic_set(&w->ts_alias_waits, waits + 1);
+            }
+            mtx_unlock(&w->lock);
+         }
+      }
 
       if (need_wait) {
          p_atomic_inc(&self_queue->host_qcopy.stats_conflict_waits);
@@ -6108,7 +6137,10 @@ hk_submit_materialize_rt_stacks(struct hk_device *dev,
 /* How the value of an end-timestamp alias gets from the timestamp its command
  * publishes (src) to its own query (dst). */
 enum hk_ts_alias_route {
-   /* The queue's host worker copies it after the submission retired. */
+   /* The queue's host worker copies it after the submission retired. A later
+    * submission that accesses src or dst before then has to wait on the CPU
+    * for this one to finish on the GPU, so a queue where that keeps happening
+    * writes dst with a command instead (HK_HOST_TS_ALIAS_MAX_WAITS). */
    HK_TS_ALIAS_HOST,
    /* A vkCmdCopyQueryPoolResults of the submission reads src instead of dst
     * (struct hk_stamp_redirect) and stores the value in dst as well. */
@@ -6194,6 +6226,10 @@ hk_queue_route_ts_aliases(struct hk_queue *queue, struct hk_cs *const *streams,
    struct util_dynarray *host_ops = &queue->ts_mat.host_ops;
    struct util_dynarray *patches = &queue->ts_mat.patches;
    bool need_materialize = false;
+
+   if (p_atomic_read(&queue->host_qcopy.ts_alias_waits) >=
+       HK_HOST_TS_ALIAS_MAX_WAITS)
+      host_ok = false;
 
    util_dynarray_clear(host_ops);
    util_dynarray_clear(patches);
@@ -7215,8 +7251,8 @@ check_ts_aliases:
       if (need_materialize) {
          /* Materialization appends extra CDM carriers and replaces
           * strip_mask_heap with [strip_mask | fb_reasons] sized to the new
-          * stream count; drop host qreset stripping on this rare fallback path
-          * so qreset_mask never aliases freed memory or stale stream indices. */
+          * stream count; drop host qreset stripping on this fallback path so
+          * qreset_mask never aliases freed memory or stale stream indices. */
          if (stripped_qreset > 0) {
             stripped_qreset = 0;
             qreset_op_count = 0;
