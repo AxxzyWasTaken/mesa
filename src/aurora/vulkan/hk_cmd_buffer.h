@@ -10622,6 +10622,11 @@ bool hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
                               const VkResolveImageInfo2 *info);
 bool hk_try_fold_image_copy(struct hk_cmd_buffer *cmd,
                             const VkCopyImageInfo2 *info);
+bool hk_try_fold_clear_attachments(struct hk_cmd_buffer *cmd,
+                                   uint32_t filtered_count,
+                                   const VkClearAttachment *filtered,
+                                   uint32_t rect_count,
+                                   const VkClearRect *rects);
 
 /* An ordered continuation (hk_cs::m5_ordered) ends at a command that may
  * break its memory equivalence (reason names the command). */
