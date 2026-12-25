@@ -3083,6 +3083,7 @@ check_border_emulation(void)
    check_lazy_border_tail_merge(AGX_CHIP_G17P);
    check_lazy_border_tail_merge(AGX_CHIP_G17S);
    check_lazy_border_tail_merge(AGX_CHIP_G17C);
+   check_lazy_border_tail_merge(AGX_CHIP_G18G);
 }
 
 int

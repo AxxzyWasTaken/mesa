@@ -2052,7 +2052,7 @@ g18g_const_handle(nir_src *src, nir_intrinsic_op op, uint8_t *set,
 static bool
 g18g_const_desc_u16(nir_scalar s, uint8_t *set, uint32_t *offset_B)
 {
-   nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
+   nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(s.def);
    if (!load || s.def->bit_size != 16)
       return false;
    uint64_t base_off = 0;
@@ -2071,10 +2071,10 @@ g18g_const_desc_u16(nir_scalar s, uint8_t *set, uint32_t *offset_B)
             nir_scalar a1 = nir_scalar_chase_alu_src(addr, 1);
             if (nir_scalar_is_const(a0)) {
                base_off = nir_scalar_as_uint(a0);
-               set_intr = nir_def_as_intrinsic(a1.def);
+               set_intr = nir_def_as_intrinsic_or_null(a1.def);
             } else if (nir_scalar_is_const(a1)) {
                base_off = nir_scalar_as_uint(a1);
-               set_intr = nir_def_as_intrinsic(a0.def);
+               set_intr = nir_def_as_intrinsic_or_null(a0.def);
             }
          }
       }
@@ -2209,7 +2209,7 @@ g18g_tex_sampler_entry(const nir_tex_instr *tex, nir_src *src, uint8_t *set,
          return g18g_const_alt_border_select(idx, s, base_B, offset_B,
                                              alt_border);
 
-      nir_intrinsic_instr *idx_intr = nir_def_as_intrinsic(idx.def);
+      nir_intrinsic_instr *idx_intr = nir_def_as_intrinsic_or_null(idx.def);
       if (idx_intr &&
           idx_intr->intrinsic == nir_intrinsic_hk_border_sampler_agx)
          return false;
