@@ -245,6 +245,27 @@ app_barrier(struct fixture *f)
 }
 
 static void
+app_indirect_barrier(struct fixture *f)
+{
+   const VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+   };
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(f->cmd),
+                          &(VkDependencyInfo){
+                             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                             .memoryBarrierCount = 1,
+                             .pMemoryBarriers = &mb,
+                          });
+   assert(!f->cs.app_dispatch_end);
+}
+
+static void
 test_direct(enum agx_chip chip, uint64_t features)
 {
    static struct fixture f;
@@ -351,9 +372,10 @@ test_batched_indirect(enum agx_chip chip, uint64_t features)
          AGX3_G17P_NATIVE_COMPUTE_DISPATCH_SIZE - AGX3_CDM_BARRIER_SIZE;
       assert(full == 40 && elided == 36);
 
-      /* Barrier keeps the ordering record (wide-visibility 0x600215fe on G15,
-       * weak 0x60000160 on HAL200); the second Mode-1 launch overlaps. */
-      app_barrier(&f);
+      /* Indirect-read barrier keeps the ordering record (wide-visibility
+       * 0x600215fe on G15, weak 0x60000160 on HAL200); the second Mode-1
+       * launch overlaps. */
+      app_indirect_barrier(&f);
       const uint32_t *bar_before = (const uint32_t *)f.cs.current - 1;
       assert(dispatch_grid_delta_B(&f, agx_grid_indirect(0x2000), true, 0, 0) ==
              full);
@@ -364,6 +386,15 @@ test_batched_indirect(enum agx_chip chip, uint64_t features)
       assert(f.cs.app_dispatch_end == f.cs.current);
       assert(dispatch_grid_delta_B(&f, agx_grid_indirect(0x2010), true, 0,
                                    0x1000) == elided);
+      assert(f.cs.app_dispatch_end == f.cs.current);
+
+      /* Pure compute-to-compute SSBO barrier (without DRAW_INDIRECT) keeps
+       * weak 0x60000160 on both G15 and HAL200 before a Mode-1 launch. */
+      app_barrier(&f);
+      bar_before = (const uint32_t *)f.cs.current - 1;
+      assert(dispatch_grid_delta_B(&f, agx_grid_indirect(0x2018), true, 0, 0) ==
+             full);
+      assert(*bar_before == 0x60000160u);
       assert(f.cs.app_dispatch_end == f.cs.current);
 
       /* Direct and Mode-1 indirect launches overlap in either order. */

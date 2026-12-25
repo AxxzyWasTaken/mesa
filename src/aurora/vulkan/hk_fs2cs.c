@@ -705,6 +705,32 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
       fs2cs_pass_writes_read_image(&cmd->sync, &open_cs->fs2cs_reads,
                                    unordered_transition);
 
+   const bool war_weak_order =
+      writes_read_image && !overlaps_open_cs && !unbarriered_dep &&
+      att_deferred && cmd->sync.pass_fp_exact && !agx2 &&
+      agx_chip_is_agx3_single_die(dev->dev.chip) &&
+      !agx_cdm_ordering_memory_scope(&dev->dev) &&
+      !HK_PERF(dev, FULLCDMBARRIER) && !open_cs->pending_indirect.size &&
+      open_cs->current == open_cs->weak_barrier_end;
+   if (war_weak_order) {
+      /* Pure WAR (earlier shader texture read -> this pass's disjoint PBE
+       * attachment write): on single-die AGX3, keeping the preceding launch's
+       * weak ordering record (0x60000160) drains those reads before this pass
+       * launches without emitting a strong cache flush, matching
+       * hk_CmdPipelineBarrier2()'s reads_only rule. Preserve pending_att_flush
+       * (via att_deferred) and fs2cs_dirty_att_bloom for earlier unflushed
+       * attachment writes on other targets, while clearing fs2cs_reads since
+       * those reads have now completed behind the ordering record. */
+      open_cs->app_dispatch_end = NULL;
+      open_cs->overlap_precomp_end = NULL;
+      open_cs->fs2cs_reads.bloom = 0;
+      open_cs->fs2cs_reads.count = 0;
+      open_cs->pending_att_read_order = false;
+      hk_cdm_note_alias_site(cmd, open_cs);
+      open_cs->pending_att_flush = false;
+      return att_deferred;
+   }
+
    if (overlaps_open_cs || unbarriered_dep || writes_read_image ||
        (open_cs->pending_att_flush && !att_deferred)) {
       if (unlikely(open_cs->pending_indirect.size))
@@ -1274,6 +1300,8 @@ void
 hk_fs2cs_note_reads(const struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                     const struct hk_shader *vs, const struct hk_shader *fs)
 {
+   cs->fs2cs_flushed = false;
+
    /* A texel buffer or other buffer that shares memory with an attachment
     * makes the footprint of that attachment inexact (hk_image::has_va_alias),
     * and the pass that writes it flushes for that. */
@@ -1846,6 +1874,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       }
 
       target_cs = open_cs;
+      open_cs->fs2cs_flushed = false;
       open_cs->compute_attachments.complete = false;
       if (vdm_cs->sync.alias_image_render)
          open_cs->sync.alias_image_render = true;
@@ -1898,6 +1927,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       }
 
       target_cs = cdm_cs;
+      cdm_cs->fs2cs_flushed = false;
       cdm_cs->compute_attachments.complete = false;
       cmd->sync.kind_override = 0;
       if (vdm_cs->sync.alias_image_render)

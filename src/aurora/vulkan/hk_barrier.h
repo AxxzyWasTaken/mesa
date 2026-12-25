@@ -235,6 +235,13 @@ enum hk_cdm_ssbo_barrier_flags {
     * COMMAND_PREPROCESS_READ, SHADER_BINDING_TABLE_READ, and HOST accesses
     * remain unconditionally rejected. */
    HK_CDM_SSBO_BARRIER_ALLOW_MEMORY_READ = 1u << 4,
+   /* Admit batched TRANSFER_WRITE_BIT (and transfer-stage MEMORY_WRITE_BIT)
+    * in srcAccessMask when the open CDM stream holds no unflushed transfer
+    * writes, no pending transfer visibility flush, no queued copies/uploads/
+    * immediate writes, and no pending transfer-to-graphics flush; any prior
+    * closed-stream transfer writes are ordered by
+    * hk_sync_pipeline_barrier_info(). */
+   HK_CDM_SSBO_BARRIER_ALLOW_XFER_WRITE = 1u << 5,
 };
 
 bool hk_dependency_is_compute_stream_ssbo_ex(const VkDependencyInfo *dep,
