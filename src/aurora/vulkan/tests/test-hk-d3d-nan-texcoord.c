@@ -21,6 +21,8 @@
       }                                                                        \
    } while (0)
 
+static bool coord_is_checked(nir_tex_instr *tex, unsigned comp);
+
 static unsigned
 count_nan_sanitizers(nir_shader *nir)
 {
