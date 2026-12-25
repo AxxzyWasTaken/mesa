@@ -838,6 +838,7 @@ replace_for_block(nir_builder *b, opt_preamble_ctx *ctx,
          _mesa_hash_table_insert(remap_table, &phi->def, repl);
       } else {
          clone = nir_instr_clone_deep(b->shader, instr, remap_table);
+         nir_instr_set_speculated(clone);
          nir_instr *match = nir_instr_set_add_or_rewrite(instr_set, clone, NULL, NULL, NULL);
          if (match != NULL) {
             nir_def *match_def = nir_instr_def(match);
@@ -869,11 +870,10 @@ replace_for_block(nir_builder *b, opt_preamble_ctx *ctx,
          }
       }
 
-      nir_instr_set_speculated(clone);
-
       if (state->candidate) {
          state->cloned_instr = clone;
-         state->cloned_unconditionally = ctx->preamble_if_depth == 0;
+         state->cloned_unconditionally =
+            clone->block->cf_node.parent == &b->impl->cf_node;
       }
    }
 }
@@ -1602,9 +1602,38 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
     */
    struct hash_table candidate_store_map;
    _mesa_pointer_hash_table_init(&candidate_store_map, NULL);
+
+   /* With share_equal_values: if a group's leader sits inside a reconstructed
+    * if but another member of the same value group was cloned unconditionally,
+    * emit a single unconditional store for the group and skip per-branch
+    * conditional stores.
+    */
+   if (options->share_equal_values) {
+      for (unsigned i = 0; i < impl->ssa_alloc; i++) {
+         def_state *state = &ctx.states[i];
+         def_state *leader = state->leader;
+         if (!leader || !leader->replaced || leader->cloned_unconditionally ||
+             !state->cloned_unconditionally)
+            continue;
+
+         assert(state->cloned_instr);
+         state->offset = leader->offset;
+         state->class = leader->class;
+         state->components = leader->components;
+         state->store = store_candidate(b, state);
+         if (!_mesa_hash_table_search(&candidate_store_map,
+                                      leader->cloned_instr)) {
+            _mesa_hash_table_insert(&candidate_store_map, leader->cloned_instr,
+                                    state->store);
+         }
+         leader->store = state->store;
+         leader->cloned_unconditionally = true;
+      }
+   }
+
    for (unsigned i = 0; i < num_candidates; i++) {
       def_state *state = candidates[i];
-      if (!state->replaced)
+      if (!state->replaced || state->store)
          continue;
 
       struct hash_entry *store_entry =
@@ -1622,8 +1651,8 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
     * reconstructed computation stores the same value there, so a use is
     * covered by a store under exactly its own (uniform) conditions. A store
     * is redundant when the leader's value is stored outside any reconstructed
-    * if: the leader is the first of its group in program order, so that store
-    * precedes the member's computation.
+    * if: either the leader itself was cloned unconditionally, or an
+    * unconditional member already stored the group's value above.
     */
    if (options->share_equal_values) {
       for (unsigned i = 0; i < impl->ssa_alloc; i++) {
@@ -1637,6 +1666,11 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
 
          nir_instr *instr = state->cloned_instr;
          assert(instr);
+         if (leader->cloned_unconditionally) {
+            state->store = leader->store;
+            continue;
+         }
+
          struct hash_entry *store_entry =
             _mesa_hash_table_search(&candidate_store_map, instr);
          if (store_entry) {
@@ -1644,8 +1678,6 @@ nir_opt_preamble(nir_shader *shader, const nir_opt_preamble_options *options,
             state->store = store_entry->data;
             state->offset = nir_intrinsic_base(state->store);
             state->class = nir_intrinsic_preamble_class(state->store);
-         } else if (leader->cloned_unconditionally) {
-            state->store = leader->store;
          } else {
             state->store = store_candidate(b, state);
             _mesa_hash_table_insert(&candidate_store_map, instr, state->store);

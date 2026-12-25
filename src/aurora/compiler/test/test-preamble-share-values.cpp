@@ -268,3 +268,120 @@ TEST(PreambleReducedBounds, SlotStoredInBothArms)
    EXPECT_EQ(main_subs, 2u);
    ralloc_free(b.shader);
 }
+
+/* Reproduces the speculated-load CSE and unconditional-store coalescing bug:
+ * a speculatable load inside a reconstructed uniform `if` (leader) plus
+ * identical speculatable loads in sibling non-uniform branches must CSE into
+ * a single load in `@preamble` and emit one unconditional `@store_preamble`
+ * instead of cloning the load and storing per branch. */
+TEST(PreambleShareValues, SpeculatedClonesDedupAndHoistUnconditionalStore)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "preamble speculated clones dedup");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   const gl_access_qualifier none = (gl_access_qualifier)0;
+   nir_def *addr = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *ucond =
+      nir_ine_imm(&b,
+                  agx_test_load_global_constant(
+                     &b, 1, 32, nir_iadd_imm(&b, addr, 64), 4, none),
+                  0);
+   nir_def *lid = nir_load_local_invocation_index(&b);
+
+   nir_def *lid4 = nir_replicate(&b, lid, 4);
+   auto mix_vec4 = [&](nir_def *base, nir_def *v) {
+      nir_def *p = nir_imul(&b, lid4, v);
+      return nir_iadd(&b, base,
+                      nir_iadd(&b, nir_iadd(&b, nir_channel(&b, p, 0),
+                                            nir_channel(&b, p, 1)),
+                               nir_iadd(&b, nir_channel(&b, p, 2),
+                                        nir_channel(&b, p, 3))));
+   };
+
+   /* First copy inside a uniform if that MUST be reconstructed because of a
+    * non-speculatable load in the same branch; mixing each channel with lid
+    * keeps the vec4 load itself as the candidate so lead becomes the shared
+    * group's leader inside the reconstructed if. */
+   nir_def *zero = nir_imm_int(&b, 0);
+   nir_def *v_lead = zero;
+   nir_push_if(&b, ucond);
+   {
+      nir_def *ns = agx_test_load_global_constant(
+         &b, 1, 32, nir_iadd_imm(&b, addr, 128), 4, none);
+      nir_def *lead = agx_test_load_global_constant(
+         &b, 4, 32, nir_iadd_imm(&b, addr, 256), 16, SPEC);
+      v_lead = mix_vec4(nir_iadd(&b, lid, ns), lead);
+   }
+   nir_push_else(&b, NULL);
+   nir_pop_if(&b, NULL);
+   nir_def *acc = nir_if_phi(&b, v_lead, zero);
+
+   /* Six identical speculatable copies in sibling non-uniform ifs: neither
+    * dominates the other in main, and all hoist unconditionally in preamble. */
+   for (unsigned i = 0; i < 6; ++i) {
+      nir_push_if(&b, nir_ieq_imm(&b, lid, i));
+      nir_def *dup = agx_test_load_global_constant(
+         &b, 4, 32, nir_iadd_imm(&b, addr, 256), 16, SPEC);
+      nir_def *sum = mix_vec4(acc, dup);
+      nir_push_else(&b, NULL);
+      nir_pop_if(&b, NULL);
+      acc = nir_if_phi(&b, sum, acc);
+   }
+   nir_store_global(&b, acc, nir_iadd_imm(&b, addr, 512));
+
+   nir_validate_shader(b.shader, "before preamble");
+   unsigned sizes[] = {4, 0, 0};
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, false, NULL));
+   nir_validate_shader(b.shader, "after preamble");
+   nir_opt_dce(b.shader);
+
+   nir_function_impl *pre = nir_shader_get_preamble(b.shader);
+   ASSERT_NE(pre, nullptr);
+
+   unsigned pre_vec4_loads = 0;
+   unsigned pre_vec4_stores = 0;
+   unsigned pre_vec4_uncond_stores = 0;
+   nir_foreach_block(block, pre) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *I = nir_instr_as_intrinsic(instr);
+         if (I->intrinsic == nir_intrinsic_load_global_constant &&
+             I->def.num_components == 4) {
+            pre_vec4_loads++;
+         } else if (I->intrinsic == nir_intrinsic_store_preamble &&
+                    I->src[0].ssa->num_components == 4) {
+            pre_vec4_stores++;
+            if (block->cf_node.parent == &pre->cf_node)
+               pre_vec4_uncond_stores++;
+         }
+      }
+   }
+   EXPECT_EQ(pre_vec4_loads, 1u);
+   EXPECT_EQ(pre_vec4_stores, 1u);
+   EXPECT_EQ(pre_vec4_uncond_stores, 1u);
+
+   unsigned main_vec4_loads = 0;
+   unsigned vec4_base = ~0u;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *I = nir_instr_as_intrinsic(instr);
+         if (I->intrinsic == nir_intrinsic_load_preamble &&
+             I->def.num_components == 4) {
+            main_vec4_loads++;
+            if (vec4_base == ~0u)
+               vec4_base = nir_intrinsic_base(I);
+            else
+               EXPECT_EQ(nir_intrinsic_base(I), vec4_base);
+         }
+      }
+   }
+   EXPECT_EQ(main_vec4_loads, 7u);
+   ralloc_free(b.shader);
+}
