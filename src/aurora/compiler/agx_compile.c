@@ -31109,6 +31109,26 @@ agx3b_in_register_cliff_band(unsigned nr_gprs)
 }
 
 bool
+agx3_in_register_cliff_band(enum agx_isa_encoding enc, unsigned nr_gprs)
+{
+   if (enc == AGX_ISA_ENCODING_AGX3B)
+      return agx3b_in_register_cliff_band(nr_gprs);
+   if (enc != AGX_ISA_ENCODING_AGX3C || !nr_gprs || nr_gprs > AGX3C_NUM_REGS)
+      return false;
+   if (nr_gprs <= AGX3B_NUM_REGS)
+      return agx3b_in_register_cliff_band(nr_gprs);
+
+   /* Above 192 halves on AGX3C, every occupancy tier (208/232/252) is at most
+    * 24 halves above the next step and sits above the 192-half occupancy cliff.
+    * Cover the 24-half step window matching remat_cap so cliff split-remat and
+    * unhoist retries apply across the full AGX3C register file. */
+   const unsigned cur_threads =
+      agx_occupancy_for_register_count(nr_gprs).max_threads;
+   const unsigned reduced = nr_gprs > 24u ? nr_gprs - 24u : 0u;
+   return agx_occupancy_for_register_count(reduced).max_threads > cur_threads;
+}
+
+bool
 agx3b_should_try_cliff_rescue(const struct agx_shader_info *base)
 {
    if (!base || agx_spill_ops(&base->stats) != 0 ||
@@ -31116,6 +31136,17 @@ agx3b_should_try_cliff_rescue(const struct agx_shader_info *base)
       return false;
 
    return agx3b_in_register_cliff_band(base->nr_gprs);
+}
+
+bool
+agx3_should_try_cliff_rescue(enum agx_isa_encoding enc,
+                             const struct agx_shader_info *base)
+{
+   if (!base || agx_spill_ops(&base->stats) != 0 ||
+       agx_effective_scratch_B(base) != 0)
+      return false;
+
+   return agx3_in_register_cliff_band(enc, base->nr_gprs);
 }
 
 bool
@@ -32923,7 +32954,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       const bool has_loop = agx_nir_has_loop(nir);
       const bool agx3_gfx_cliff_split_remat =
          agx3_main && (m5_fragment || m5_vertex) && remat_cap != 0 &&
-         !spilling && agx3b_should_try_gfx_split_remat(out);
+         !spilling &&
+         agx3_in_register_cliff_band(key->dev.encoding, out->nr_gprs);
       const bool try_compute_pf =
          m5_compute && remat_cap != 0 && !m5_dense_tex_remat &&
          !m5_loose_tex_remat &&
@@ -32933,7 +32965,7 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          agx3_main && m5_compute && remat_cap != 0 && !try_compute_pf &&
          !(m5_dense_tex_remat && !has_loop && gprs > 112) &&
          selected_sched_mode == AGX_M5_SAMPLE_SCHED_DEFAULT &&
-         agx3b_should_try_cliff_rescue(out);
+         agx3_should_try_cliff_rescue(key->dev.encoding, out);
       /* The loop below stops at the first trial that lifts the tier, so keep
        * the texture-block retry last. AGX3C does without it: its texture
        * blocks rely on overlap, as above. */
@@ -32980,8 +33012,8 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
           try_unhoisted && agx3_main && !spilling &&
              (m5_fragment || m5_vertex) && remat_cap != 0 &&
              hoist_window != 0 && has_loop &&
-             (agx3b_in_register_cliff_band(gprs) ||
-              agx3b_should_try_cliff_rescue(out)),
+             (agx3_in_register_cliff_band(key->dev.encoding, gprs) ||
+              agx3_should_try_cliff_rescue(key->dev.encoding, out)),
           true, true, true, false},
          {remat_cap, true, agx3_compute_cliff_pf, true, false, true, false},
          {remat_cap, true,

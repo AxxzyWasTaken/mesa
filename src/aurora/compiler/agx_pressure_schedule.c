@@ -8626,13 +8626,11 @@ agx_remat_high_pressure_chains(agx_context *ctx)
    const bool agx3_compute_trial_elig =
       ilp_m5_compute(ctx) ||
       ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 ||
-        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) &&
+        agx_isa_is_agx3(ctx->key->dev.encoding)) &&
        (ctx->stage == MESA_SHADER_COMPUTE ||
         ctx->stage == MESA_SHADER_FRAGMENT ||
         ctx->stage == MESA_SHADER_VERTEX) &&
-       !ctx->is_preamble) ||
-      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble);
+       !ctx->is_preamble);
    const bool compute_trial = ctx->compute_split_remat && agx3_compute_trial_elig;
 
    /* Fast O(N) early-exit for small shaders whose total SSA destination halves
