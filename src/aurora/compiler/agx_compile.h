@@ -442,9 +442,13 @@ struct agx_shader_info {
    uint32_t nonloop_sample_issue_dist;
    uint32_t loop_sample_overlaps;
    uint32_t nonloop_mem_overlaps;
+   uint32_t loop_mem_overlaps;
+   uint32_t nonloop_mem_issue_dist;
+   uint32_t loop_mem_issue_dist;
    uint32_t pure_load_stream_overlaps;
    bool sampled_cap_dense;
    bool has_dense_sample_block;
+   bool has_multi_mem_block;
    bool has_pure_load_block;
    bool fs_spill_ra_hoist_rescued;
    bool m5_matmad_ilp_capped;

@@ -836,6 +836,10 @@ typedef struct agx_block {
    /* Set by agx_ilp_schedule() when a block was scheduled with an explicit
     * live-width or pressure/sample load budget so agx_hoist_loads() preserves it. */
    bool no_hoist_loads;
+   /* Set by agx_ilp_schedule() when a block's texture samples were batch-scheduled
+    * without load hoisting so agx_hoist_loads() preserves sample order while still
+    * hoisting device loads. */
+   bool no_hoist_tex;
 
    /* Offsets of the block in the emitted binary.  On AGX3, loop_exit_offset
     * names the first CNDEND after a loop backedge, before any enclosing-scope
@@ -1025,6 +1029,10 @@ typedef struct {
     * AGX_HOIST_RA_CAP_TIER_SAFE reserves 4 halves of RA headroom below it. */
 #define AGX_HOIST_RA_CAP_TIER      (~0u)
 #define AGX_HOIST_RA_CAP_TIER_SAFE (~1u)
+/* Modifier bit for an explicit numeric m5_hoist_ra_cap: skip blocks whose
+ * pre-hoist RA demand already exceeds the cap rather than hoisting up to
+ * orig_demand inside the peak block. */
+#define AGX_HOIST_RA_CAP_SUBPEAK_ONLY (1u << 30)
    unsigned m5_hoist_ra_cap;
    /* Maximum hoist distance applied by agx_hoist_loads(), for retry gating. */
    unsigned m5_hoist_max_dist;
@@ -1887,7 +1895,11 @@ struct agx_sample_overlap_stats {
    uint32_t nonloop_issue_dist;
    uint32_t loop_overlaps;
    uint32_t nonloop_mem_overlaps;
+   uint32_t loop_mem_overlaps;
+   uint32_t nonloop_mem_issue_dist;
+   uint32_t loop_mem_issue_dist;
    bool has_nonloop_multi_sample;
+   bool has_multi_mem_block;
 };
 void agx_measure_sample_overlaps(const agx_context *ctx,
                                  struct agx_sample_overlap_stats *out);
@@ -1901,6 +1913,11 @@ unsigned agx3b_frag_dense_tier_limit(unsigned nr_gprs);
 bool agx3b_frag_dense_sample_sched_better(const struct agx_shader_info *base,
                                           const struct agx_shader_info *cand,
                                           unsigned tier_limit);
+unsigned agx3_frag_dense_tier_limit(enum agx_isa_encoding encoding,
+                                    unsigned nr_gprs);
+bool agx3_frag_latency_recovery_better(const struct agx_shader_info *base,
+                                       const struct agx_shader_info *cand,
+                                       unsigned tier_limit);
 bool agx3_image_write_split_better(const struct agx_shader_info *base,
                                    const struct agx_shader_info *cand);
 uint32_t agx_count_pure_load_stream_overlaps(const agx_context *ctx);

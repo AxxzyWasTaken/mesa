@@ -388,4 +388,396 @@ TEST(Agx3BFragDenseSampleSchedule, SkipsUnsafeFragmentBlocksAndLoops)
    }
 }
 
+TEST(Agx3FragLatencyRecovery, TierLimitAndAcceptanceGate)
+{
+   /* AGX3B preserves sub-104 hardware granules and caps at AGX3B_NUM_REGS. */
+   EXPECT_EQ(agx3_frag_dense_tier_limit(AGX_ISA_ENCODING_AGX3B, 48), 48u);
+   EXPECT_EQ(agx3_frag_dense_tier_limit(AGX_ISA_ENCODING_AGX3B, 96), 96u);
+   EXPECT_EQ(agx3_frag_dense_tier_limit(AGX_ISA_ENCODING_AGX3B, 184), 184u);
+   EXPECT_EQ(agx3_frag_dense_tier_limit(AGX_ISA_ENCODING_AGX3B,
+                                        AGX3B_NUM_REGS + 2),
+             0u);
+
+   /* AGX3C tracks static occupancy tiers up to AGX3C_NUM_REGS (252h). */
+   EXPECT_EQ(agx3_frag_dense_tier_limit(AGX_ISA_ENCODING_AGX3C, 0), 0u);
+   EXPECT_EQ(agx3_frag_dense_tier_limit(AGX_ISA_ENCODING_AGX3C, 64), 104u);
+   EXPECT_EQ(agx3_frag_dense_tier_limit(AGX_ISA_ENCODING_AGX3C, 144), 144u);
+   EXPECT_EQ(agx3_frag_dense_tier_limit(AGX_ISA_ENCODING_AGX3C, 184), 184u);
+   EXPECT_EQ(agx3_frag_dense_tier_limit(AGX_ISA_ENCODING_AGX3C, 240),
+             (unsigned)AGX3C_NUM_REGS);
+   EXPECT_EQ(agx3_frag_dense_tier_limit(AGX_ISA_ENCODING_AGX3C,
+                                        AGX3C_NUM_REGS + 2),
+             0u);
+   EXPECT_EQ(agx3_frag_dense_tier_limit(AGX_ISA_ENCODING_AGX2, 64), 0u);
+
+   /* Baseline with active CF drains (simulating a multi-pass shader). */
+   struct agx_shader_info base =
+      make_info(144, 6500, 7100, 140, 70, 13, 0, 134, 57, 577);
+   base.nonloop_mem_overlaps = 116;
+   base.loop_mem_overlaps = 8;
+   base.nonloop_mem_issue_dist = 990;
+   base.loop_mem_issue_dist = 132;
+
+   /* Ties keep baseline. */
+   EXPECT_FALSE(agx3_frag_latency_recovery_better(&base, &base, 144));
+
+   /* Massive overlap + carrier-drop win with +2 non-loop cf_drains is accepted
+    * when base already has cf_drains > 0, carriers drop >= 4*cfd_extra, and
+    * total_ovl_gain >= 64*cfd_extra, with loop_cf_drains strictly unchanged. */
+   struct agx_shader_info big_m5_win = base;
+   big_m5_win.stats.instrs = 6650;
+   big_m5_win.stats.native = 7240;
+   big_m5_win.stats.staging_copies = 144;
+   big_m5_win.stats.carriers = 58;
+   big_m5_win.stats.cf_drains = 15;
+   big_m5_win.nonloop_sample_overlaps = 89;
+   big_m5_win.nonloop_sample_issue_dist = 1068;
+   big_m5_win.nonloop_mem_overlaps = 457;
+   big_m5_win.loop_mem_overlaps = 188;
+   big_m5_win.nonloop_mem_issue_dist = 3941;
+   big_m5_win.loop_mem_issue_dist = 2028;
+   EXPECT_TRUE(agx3_frag_latency_recovery_better(&base, &big_m5_win, 144));
+
+   /* Extra cf_drains is strictly forbidden when base->cf_drains == 0. */
+   struct agx_shader_info zero_cfd_base = base;
+   zero_cfd_base.stats.cf_drains = 0;
+   struct agx_shader_info zero_cfd_cand = big_m5_win;
+   zero_cfd_cand.stats.cf_drains = 1;
+   EXPECT_FALSE(
+      agx3_frag_latency_recovery_better(&zero_cfd_base, &zero_cfd_cand, 144));
+
+   /* Extra cf_drains > 2, insufficient carrier drop (< 4*extra), insufficient
+    * overlap gain (< 64*extra), or any loop_cf_drains regression is rejected. */
+   struct agx_shader_info too_many_cfd = big_m5_win;
+   too_many_cfd.stats.cf_drains = 16;
+   EXPECT_FALSE(agx3_frag_latency_recovery_better(&base, &too_many_cfd, 144));
+
+   struct agx_shader_info weak_car_drop = big_m5_win;
+   weak_car_drop.stats.carriers = 63; /* drop 7 < 4 * 2 */
+   EXPECT_FALSE(agx3_frag_latency_recovery_better(&base, &weak_car_drop, 144));
+
+   struct agx_shader_info weak_ovl_gain = big_m5_win;
+   weak_ovl_gain.nonloop_sample_overlaps = 70;
+   weak_ovl_gain.nonloop_mem_overlaps = 200;
+   weak_ovl_gain.loop_mem_overlaps = 20; /* mem gain 96 < 64 * 2 */
+   EXPECT_FALSE(agx3_frag_latency_recovery_better(&base, &weak_ovl_gain, 144));
+
+   struct agx_shader_info lcfd_reg = big_m5_win;
+   lcfd_reg.stats.loop_cf_drains = 1;
+   EXPECT_FALSE(agx3_frag_latency_recovery_better(&base, &lcfd_reg, 144));
+
+   /* Any spill or scratch introduction or tier-limit overflow is rejected. */
+   struct agx_shader_info spill_reg = big_m5_win;
+   spill_reg.stats.spills = 1;
+   EXPECT_FALSE(agx3_frag_latency_recovery_better(&base, &spill_reg, 144));
+
+   struct agx_shader_info scratch_reg = big_m5_win;
+   scratch_reg.scratch_size = 16;
+   EXPECT_FALSE(agx3_frag_latency_recovery_better(&base, &scratch_reg, 144));
+
+   struct agx_shader_info over_tier = big_m5_win;
+   over_tier.nr_gprs = 146;
+   EXPECT_FALSE(agx3_frag_latency_recovery_better(&base, &over_tier, 144));
+
+   /* Pure nonloop_mem_overlaps win (0 sample overlap gain) is accepted. */
+   struct agx_shader_info devload_base =
+      make_info(104, 616, 663, 38, 7, 1, 0, 12, 0, 39);
+   devload_base.nonloop_mem_overlaps = 2;
+   devload_base.nonloop_mem_issue_dist = 71;
+   struct agx_shader_info devload_win = devload_base;
+   devload_win.stats.instrs = 618;
+   devload_win.stats.native = 665;
+   devload_win.nonloop_mem_overlaps = 39;
+   devload_win.nonloop_mem_issue_dist = 369;
+   EXPECT_TRUE(
+      agx3_frag_latency_recovery_better(&devload_base, &devload_win, 104));
+
+   /* A small nonloop_mem_overlaps dip is accepted ONLY when sample overlap
+    * gain >= 2 * mem_drop AND total memory issue distance strictly grows. */
+   struct agx_shader_info mixed_base =
+      make_info(184, 5969, 6122, 39, 20, 1, 0, 60, 0, 44);
+   mixed_base.nonloop_mem_overlaps = 247;
+   mixed_base.loop_mem_overlaps = 32;
+   mixed_base.nonloop_mem_issue_dist = 1356;
+   mixed_base.loop_mem_issue_dist = 489;
+
+   struct agx_shader_info mixed_win = mixed_base;
+   mixed_win.stats.instrs = 6060;
+   mixed_win.stats.native = 6215;
+   mixed_win.stats.carriers = 21;
+   mixed_win.nonloop_sample_overlaps = 24; /* +24 >= 2 * 9 */
+   mixed_win.nonloop_sample_issue_dist = 1800;
+   mixed_win.nonloop_mem_overlaps = 238; /* -9 */
+   mixed_win.nonloop_mem_issue_dist = 2649;
+   EXPECT_TRUE(
+      agx3_frag_latency_recovery_better(&mixed_base, &mixed_win, 184));
+
+   struct agx_shader_info mixed_bad_dist = mixed_win;
+   mixed_bad_dist.nonloop_mem_issue_dist = 1356; /* no mem dist gain */
+   EXPECT_FALSE(
+      agx3_frag_latency_recovery_better(&mixed_base, &mixed_bad_dist, 184));
+
+   struct agx_shader_info mixed_small_sov = mixed_win;
+   mixed_small_sov.nonloop_sample_overlaps = 17; /* +17 < 2 * 9 */
+   EXPECT_FALSE(
+      agx3_frag_latency_recovery_better(&mixed_base, &mixed_small_sov, 184));
+
+   /* Distance-only reorders require zero instruction, staging, or GPR bloat. */
+   struct agx_shader_info dist_clean = devload_base;
+   dist_clean.nonloop_sample_issue_dist = 82;
+   EXPECT_TRUE(
+      agx3_frag_latency_recovery_better(&devload_base, &dist_clean, 104));
+
+   struct agx_shader_info dist_bloat = dist_clean;
+   dist_bloat.stats.instrs += 1;
+   EXPECT_FALSE(
+      agx3_frag_latency_recovery_better(&devload_base, &dist_bloat, 104));
+
+   struct agx_shader_info dist_gpr = dist_clean;
+   dist_gpr.nr_gprs += 2;
+   EXPECT_FALSE(
+      agx3_frag_latency_recovery_better(&devload_base, &dist_gpr, 104));
+}
+
+TEST(Agx3FragLatencyRecovery, Agx3CDenseSampleAndHighLiveInBackoff)
+{
+   frag_dense_shader s;
+   frag_dense_init(&s, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false, true);
+   /* 58 live-in f32s = 116 halves + 4 halves coords = 120 halves live-in
+    * demand under a 144h dense cap leaves only 24h room, exercising live-in
+    * fwd_cap backoff on AGX3C PRESSURE_FIRST fragments. */
+   emit_serialized_scalar_samples(&s, 10, 58, false, false, false);
+
+   struct agx_sample_overlap_stats before = {};
+   agx_measure_sample_overlaps(s.b->shader, &before);
+   EXPECT_EQ(before.nonloop_overlaps, 0u);
+   EXPECT_TRUE(before.has_nonloop_multi_sample);
+   EXPECT_TRUE(before.has_multi_mem_block);
+
+   s.b->shader->sample_sched_mode =
+      agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+   s.b->shader->m5_dense_sample_cap = 144;
+   agx_ilp_schedule(s.b->shader);
+
+   struct agx_sample_overlap_stats after = {};
+   agx_measure_sample_overlaps(s.b->shader, &after);
+   EXPECT_GE(after.nonloop_overlaps, 16u);
+   EXPECT_GE(samples_before_first_fadd(s.body), 4u);
+   EXPECT_TRUE(s.body->no_hoist_loads);
+
+   agx_ra(s.b->shader);
+   EXPECT_FALSE(s.b->shader->ra_failed);
+   EXPECT_LE(s.b->shader->max_reg + 1u, 144u);
+   EXPECT_EQ(s.b->shader->scratch_size_B, 0u);
+   ralloc_free(s.mem);
+}
+
+TEST(Agx3FragLatencyRecovery,
+     NoHoistTexPreservesBatchedSamplesWhileHoistingDeviceLoads)
+{
+   struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+   } cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(agx_chip_name(c.chip));
+      frag_dense_shader s;
+      frag_dense_init(&s, c.enc, c.chip, false, true);
+
+      agx_builder *b = s.b;
+      b->cursor = agx_after_block(s.entry);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_instr *cc = agx_collect_to(b, coords, 2);
+      cc->src[0] = cx;
+      cc->src[1] = cy;
+
+      b->cursor = agx_after_block(s.body);
+      agx_index sum = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index s_dst = agx_temp(b->shader, AGX_SIZE_32);
+         agx_texture_load_to(b, s_dst, coords, agx_immediate(0),
+                             agx_immediate(0), agx_immediate(i), agx_zero(),
+                             agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x1,
+                             false, false);
+         sum = agx_fadd(b, sum, s_dst);
+      }
+      /* Independent device loads after the sample chain. */
+      agx_index d0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, d0, agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                         AGX_FORMAT_I32, 0x1, 0, false);
+      agx_index d1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_device_load_to(b, d1, agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                         AGX_FORMAT_I32, 0x1, 0, false);
+      sum = agx_fadd(b, sum, agx_fadd(b, d0, d1));
+      agx_unit_test(b, sum);
+
+      s.b->shader->m5_dense_sample_cap = 104;
+      agx_ilp_schedule(s.b->shader);
+      EXPECT_TRUE(s.body->no_hoist_tex);
+      EXPECT_FALSE(s.body->no_hoist_loads);
+      const unsigned batched_before_hoist = samples_before_first_fadd(s.body);
+      EXPECT_GE(batched_before_hoist, 4u);
+
+      /* Record sample order before agx_hoist_loads(). */
+      unsigned first_devload_before = ~0u, idx = 0;
+      agx_foreach_instr_in_block(s.body, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD && first_devload_before == ~0u)
+            first_devload_before = idx;
+         idx++;
+      }
+
+      EXPECT_TRUE(agx_hoist_loads(s.b->shader));
+
+      unsigned first_devload_after = ~0u;
+      idx = 0;
+      agx_foreach_instr_in_block(s.body, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD && first_devload_after == ~0u)
+            first_devload_after = idx;
+         idx++;
+      }
+      /* Device loads moved earlier while batched texture samples stayed grouped. */
+      EXPECT_LT(first_devload_after, first_devload_before);
+      EXPECT_GE(samples_before_first_fadd(s.body), batched_before_hoist);
+
+      agx_ra(s.b->shader);
+      EXPECT_FALSE(s.b->shader->ra_failed);
+      EXPECT_LE(s.b->shader->max_reg + 1u, 104u);
+      EXPECT_EQ(s.b->shader->scratch_size_B, 0u);
+      ralloc_free(s.mem);
+   }
+}
+
+TEST(Agx3FragLatencyRecovery, PlainCube184HalfBudgetVsCubeArray112)
+{
+   /* 1. Plain AGX_DIM_CUBE (6-src) in trial-gated dense mode uses RA's 184h
+    *    AGX3B_CUBE_MAX_REGS budget, so a shader containing a plain cube sample
+    *    and a high-live-in (>160h) multi-sample 2D block still batches cleanly
+    *    inside 184h (unlike trial[0]'s conservative 160h cube cap). */
+   {
+      frag_dense_shader s;
+      frag_dense_init(&s, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false, true);
+
+      agx_builder *b = s.b;
+      b->cursor = agx_after_block(s.entry);
+      agx_index coords2 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_index coords3 = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index cz = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_instr *c2 = agx_collect_to(b, coords2, 2);
+      c2->src[0] = cx;
+      c2->src[1] = cy;
+      agx_instr *c3 = agx_collect_to(b, coords3, 3);
+      c3->src[0] = cx;
+      c3->src[1] = cy;
+      c3->src[2] = cz;
+
+      /* One plain cube sample in entry sets the shader's cube budget to 184h. */
+      agx_index cube_dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_texture_sample_to(b, cube_dst, coords3, agx_zero(), agx_zero(),
+                            agx_immediate(0), agx_immediate(0), agx_null(),
+                            AGX_DIM_CUBE, AGX_LOD_MODE_LOD_MIN, 0x1, false,
+                            false, false, AGX_GATHER_NONE, false);
+
+      /* 77 live-in f32s = 154h + 4h coords2 + 2h cube_dst = 160h live-in
+       * demand; with sample dests, total demand sits above 160h and <= 184h. */
+      agx_index live[77];
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         live[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+
+      b->cursor = agx_after_block(s.body);
+      agx_index sum = cube_dst;
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index s_dst = agx_temp(b->shader, AGX_SIZE_32);
+         agx_texture_load_to(b, s_dst, coords2, agx_immediate(0),
+                             agx_immediate(0), agx_immediate(i + 1), agx_zero(),
+                             agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x1,
+                             false, false);
+         sum = agx_fadd(b, sum, s_dst);
+      }
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         sum = agx_fadd(b, sum, live[i]);
+      agx_unit_test(b, sum);
+
+      EXPECT_EQ(agx3_register_budget(s.b->shader), 184u);
+      s.b->shader->m5_dense_sample_cap = 184;
+      agx_ilp_schedule(s.b->shader);
+
+      struct agx_sample_overlap_stats after = {};
+      agx_measure_sample_overlaps(s.b->shader, &after);
+      EXPECT_GE(after.nonloop_overlaps, 6u);
+      EXPECT_GE(samples_before_first_fadd(s.body), 3u);
+
+      agx_ra(s.b->shader);
+      EXPECT_FALSE(s.b->shader->ra_failed);
+      EXPECT_LE(s.b->shader->max_reg + 1u, 184u);
+      EXPECT_EQ(s.b->shader->scratch_size_B, 0u);
+      ralloc_free(s.mem);
+   }
+
+   /* 2. Unreserved AGX_DIM_CUBE_ARRAY (6-src) retains its 112h
+    *    AGX3B_CUBE_ARRAY_MAX_REGS ceiling even when m5_dense_sample_cap=184. */
+   {
+      frag_dense_shader s;
+      frag_dense_init(&s, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false, true);
+
+      agx_builder *b = s.b;
+      b->cursor = agx_after_block(s.entry);
+      agx_index coords2 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_index coords4 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_index cx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index cy = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index cz = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index cl = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_instr *c2 = agx_collect_to(b, coords2, 2);
+      c2->src[0] = cx;
+      c2->src[1] = cy;
+      agx_instr *c4 = agx_collect_to(b, coords4, 4);
+      c4->src[0] = cx;
+      c4->src[1] = cy;
+      c4->src[2] = cz;
+      c4->src[3] = cl;
+
+      agx_index cube_dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_texture_sample_to(b, cube_dst, coords4, agx_zero(), agx_zero(),
+                            agx_immediate(0), agx_immediate(0), agx_null(),
+                            AGX_DIM_CUBE_ARRAY, AGX_LOD_MODE_LOD_MIN, 0x1,
+                            false, false, false, AGX_GATHER_NONE, false);
+
+      agx_index live[44];
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         live[i] = agx_mov_imm(b, 32, 0x3f800000u + i);
+
+      b->cursor = agx_after_block(s.body);
+      agx_index sum = cube_dst;
+      for (unsigned i = 0; i < 6; ++i) {
+         agx_index s_dst = agx_temp(b->shader, AGX_SIZE_32);
+         agx_texture_load_to(b, s_dst, coords2, agx_immediate(0),
+                             agx_immediate(0), agx_immediate(i + 1), agx_zero(),
+                             agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x1,
+                             false, false);
+         sum = agx_fadd(b, sum, s_dst);
+      }
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         sum = agx_fadd(b, sum, live[i]);
+      agx_unit_test(b, sum);
+
+      EXPECT_EQ(agx3_register_budget(s.b->shader), 112u);
+      s.b->shader->m5_dense_sample_cap = 184;
+      agx_ilp_schedule(s.b->shader);
+
+      agx_ra(s.b->shader);
+      EXPECT_FALSE(s.b->shader->ra_failed);
+      EXPECT_LE(s.b->shader->max_reg + 1u, 112u);
+      EXPECT_EQ(s.b->shader->scratch_size_B, 0u);
+      ralloc_free(s.mem);
+   }
+}
+
 } /* namespace */
