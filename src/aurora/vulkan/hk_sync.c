@@ -2875,8 +2875,7 @@ sync_defer_buf_barrier(struct hk_cmd_buffer *cmd, uint64_t lo, uint64_t hi,
       st->def_buf_barrier_vb_mask |= (uint16_t)BITFIELD_BIT(idx);
    if (kind_mask & HK_SYNC_DEF_BUF_INDIRECT)
       st->def_buf_barrier_ind_mask |= (uint16_t)BITFIELD_BIT(idx);
-   if (st->def_buf_barrier_gen == 0)
-      st->def_buf_barrier_gen = 1;
+   def_buf_barriers_bump_gen(st);
    return true;
 }
 
@@ -3043,6 +3042,7 @@ hk_sync_note_memory_write(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       memset(cs->sync.skip_fallback, 0, sizeof(cs->sync.skip_fallback));
    }
    cs->sync.att_exact = false;
+   hk_sync_reset_vtx_range_checked(&cs->sync);
    note_non_exact_gfx_vdm(cmd, cs);
    if (cmd->sync.att_barrier_vdm &&
        cs->sync.seq <= cmd->sync.att_barrier_vdm->sync.seq)
@@ -5596,6 +5596,8 @@ hk_sync_vertex_vb(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    if (cs->sync.vtx_vb_def_gen != st->def_buf_barrier_gen) {
       cs->sync.vtx_vb_def_mask = 0;
       cs->sync.vtx_vb_def_gen = st->def_buf_barrier_gen;
+      cs->sync.vtx_vb_checked = false;
+      cs->sync.vtx_ib_checked = false;
    }
    const uint16_t pending =
       st->def_buf_barrier_vb_mask & ~cs->sync.vtx_vb_def_mask;
@@ -5624,6 +5626,8 @@ hk_sync_vertex_vb_ranges(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    if (cs->sync.vtx_vb_def_gen != st->def_buf_barrier_gen) {
       cs->sync.vtx_vb_def_mask = 0;
       cs->sync.vtx_vb_def_gen = st->def_buf_barrier_gen;
+      cs->sync.vtx_vb_checked = false;
+      cs->sync.vtx_ib_checked = false;
    }
    const uint16_t pending =
       st->def_buf_barrier_vb_mask & ~cs->sync.vtx_vb_def_mask;
@@ -5631,10 +5635,20 @@ hk_sync_vertex_vb_ranges(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       return;
 
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const bool need_ib =
+      indexed && (!cs->sync.vtx_ib_checked ||
+                  cs->sync.vtx_ib_checked_addr != gfx->index.buffer.addr ||
+                  cs->sync.vtx_ib_checked_range != gfx->index.buffer.range);
+   const bool need_vb =
+      !cs->sync.vtx_vb_checked ||
+      cs->sync.vtx_vb_checked_gen != gfx->vertex_buffer_generation;
+   if (!need_ib && !need_vb)
+      return;
+
    uint16_t matched = 0;
    struct hk_sync_dep dep[HK_SYNC_NUM_SQ] = {{0}, {0}};
 
-   if (indexed && gfx->index.buffer.addr != 0) {
+   if (need_ib && gfx->index.buffer.addr != 0) {
       const uint64_t ib_lo = gfx->index.buffer.addr;
       const uint64_t ib_range = gfx->index.buffer.range;
       if (ib_range == 0) {
@@ -5651,7 +5665,7 @@ hk_sync_vertex_vb_ranges(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    }
 
    const uint16_t rem = pending & ~matched;
-   if (rem && gfx->bound_vb_mask) {
+   if (need_vb && rem && gfx->bound_vb_mask) {
       u_foreach_bit(slot, gfx->bound_vb_mask) {
          const uint64_t vb_lo = gfx->vb[slot].addr;
          const uint64_t vb_range = gfx->vb[slot].range;
@@ -5667,6 +5681,16 @@ hk_sync_vertex_vb_ranges(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          if ((rem & ~matched) == 0)
             break;
       }
+   }
+
+   if (need_ib) {
+      cs->sync.vtx_ib_checked = true;
+      cs->sync.vtx_ib_checked_addr = gfx->index.buffer.addr;
+      cs->sync.vtx_ib_checked_range = gfx->index.buffer.range;
+   }
+   if (need_vb) {
+      cs->sync.vtx_vb_checked = true;
+      cs->sync.vtx_vb_checked_gen = gfx->vertex_buffer_generation;
    }
 
    if (!matched)
@@ -5709,6 +5733,7 @@ hk_sync_vertex_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       if (cs->sync.vtx_ind_def_gen != st->def_buf_barrier_gen) {
          cs->sync.vtx_ind_def_mask = 0;
          cs->sync.vtx_ind_def_gen = st->def_buf_barrier_gen;
+         cs->sync.vtx_ind_checked = false;
       }
       const uint16_t pending =
          st->def_buf_barrier_ind_mask & ~cs->sync.vtx_ind_def_mask;
@@ -5754,10 +5779,13 @@ hk_sync_vertex_indirect_range(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       if (cs->sync.vtx_ind_def_gen != st->def_buf_barrier_gen) {
          cs->sync.vtx_ind_def_mask = 0;
          cs->sync.vtx_ind_def_gen = st->def_buf_barrier_gen;
+         cs->sync.vtx_ind_checked = false;
       }
       const uint16_t pending =
          st->def_buf_barrier_ind_mask & ~cs->sync.vtx_ind_def_mask;
-      if (pending) {
+      if (pending && !(cs->sync.vtx_ind_checked &&
+                       cs->sync.vtx_ind_checked_addr == addr &&
+                       cs->sync.vtx_ind_checked_size == size)) {
          const uint64_t lo = addr;
          const uint64_t hi = size > UINT64_MAX - lo ? UINT64_MAX : lo + size;
          uint16_t matched = 0;
@@ -5766,6 +5794,9 @@ hk_sync_vertex_indirect_range(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             if (lo < e->hi && e->lo < hi)
                matched |= (uint16_t)BITFIELD_BIT(i);
          }
+         cs->sync.vtx_ind_checked = true;
+         cs->sync.vtx_ind_checked_addr = addr;
+         cs->sync.vtx_ind_checked_size = size;
          if (matched) {
             u_foreach_bit(i, matched) {
                for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq)
@@ -7917,6 +7948,7 @@ hk_sync_merge(struct hk_cmd_buffer *cmd, struct hk_cs *into,
    into->sync.vtx_ind_def_mask = 0;
    into->sync.vtx_vb_def_gen = 0;
    into->sync.vtx_ind_def_gen = 0;
+   hk_sync_reset_vtx_range_checked(&into->sync);
    if (into->type == HK_CS_VDM) {
       usc_inval_update_coverage(into);
       if (into->sync.usc_inval_elided &&
@@ -9938,6 +9970,7 @@ hk_sync_merge_rendering(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
    assert(cs == list_last_entry(&cmd->control_streams, struct hk_cs, node));
    hk_sync_fold_att_barrier(cmd);
    cs->sync.att_exact = false;
+   hk_sync_reset_vtx_range_checked(&cs->sync);
    note_non_exact_gfx_vdm(cmd, cs);
    if (cs->sync.att_barrier_fallback) {
       att_barrier_stream_wait(cmd, cs, cs->sync.att_barrier_fallback);
@@ -10279,6 +10312,7 @@ hk_sync_fold_resolve(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                              layer + 1, HK_SYNC_ATT_COLOR))
       cs->sync.atts_exact = false;
    cs->sync.att_exact = false;
+   hk_sync_reset_vtx_range_checked(&cs->sync);
    note_non_exact_gfx_vdm(cmd, cs);
    if (cs->sync.att_barrier_fallback) {
       att_barrier_stream_wait(cmd, cs, cs->sync.att_barrier_fallback);
