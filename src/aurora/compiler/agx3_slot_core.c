@@ -344,7 +344,7 @@ struct agx3_slot_state {
    bool waited[9], reissuable[9], load_overflow[9];
    uint8_t join_class[9], join_count[9], load_count[9];
    uint16_t reg_count[9], reader_count[9];
-   uint32_t first_use[9], last_issue[9];
+   uint32_t first_use[9];
    struct agx3_slot_live_load loads[9][AGX3_SLOT_MAX_LOADS];
    uint16_t *reg_slots;
    uint16_t *reader_slots;
@@ -496,7 +496,6 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
    uint8_t slot_join_class[9] = {0};
    uint8_t slot_join_count[9] = {0};
    uint32_t slot_first_use[9];
-   uint32_t slot_last_issue[9] = {0};
    for (unsigned s = 0; s < 9; ++s)
       slot_first_use[s] = entry_first_use[s];
 
@@ -784,7 +783,6 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             slot_join_class[slot] = 0;
             slot_join_count[slot] = 0;
             slot_first_use[slot] = n;
-            slot_last_issue[slot] = 0;
             slot_load_count[slot] = 0;
             slot_load_overflow[slot] = false;
             active_load_slots &= (uint16_t)~bit;
@@ -928,52 +926,12 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
                }
             }
             if (!slot) {
-               if (!I->reissues_live_slot) {
-                  /* When every slot is live and forced eviction must stall,
-                   * evict the slot with the most imminent consumer (smallest
-                   * known first_use), breaking ties by oldest issue so
-                   * far-future ops keep hiding latency. */
-                  uint8_t best_slot = 0;
-                  bool best_known = false;
-                  uint32_t best_fu = 0;
-                  uint32_t best_issue = 0;
-                  for (unsigned t = 0; t < nslots; ++t) {
-                     const uint8_t candidate =
-                        (uint8_t)((next + t) % nslots + 1);
-                     if (candidate > cap ||
-                         (forbidden & (1u << (candidate - 1))))
-                        continue;
-                     const uint32_t c_fu = slot_first_use[candidate];
-                     const bool known = c_fu > i && c_fu < n;
-                     const uint32_t c_issue = slot_last_issue[candidate];
-                     bool better = false;
-                     if (!best_slot) {
-                        better = true;
-                     } else if (known != best_known) {
-                        better = known;
-                     } else if (known) {
-                        better = c_fu < best_fu ||
-                                 (c_fu == best_fu && c_issue < best_issue);
-                     } else {
-                        better = c_issue < best_issue;
-                     }
-                     if (better) {
-                        best_slot = candidate;
-                        best_known = known;
-                        best_fu = c_fu;
-                        best_issue = c_issue;
-                     }
-                  }
-                  slot = best_slot;
-               } else {
-                  for (unsigned t = 0; t < nslots && !slot; ++t) {
-                     const uint8_t candidate =
-                        (uint8_t)((next + t) % nslots + 1);
-                     if (candidate > cap ||
-                         (forbidden & (1u << (candidate - 1))))
-                        continue;
-                     slot = candidate;
-                  }
+               for (unsigned t = 0; t < nslots && !slot; ++t) {
+                  const uint8_t candidate = (uint8_t)((next + t) % nslots + 1);
+                  if (candidate > cap ||
+                      (forbidden & (1u << (candidate - 1))))
+                     continue;
+                  slot = candidate;
                }
                if (!slot)
                   goto out_free;
@@ -1042,10 +1000,8 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
          agx3_slot_invalidate_loads(slot_loads, slot_load_count,
                                     slot_load_overflow, &active_load_slots,
                                     I->dst, I->nr_dsts);
-         u_foreach_bit(rb, (uint16_t)(wait_mask | war_mask)) {
+         u_foreach_bit(rb, (uint16_t)(wait_mask | war_mask))
             slot_first_use[rb + 1] = n;
-            slot_last_issue[rb + 1] = 0;
-         }
          slot_waited[slot] = false; /* freshly outstanding */
          slot_reissuable[slot] = I->reissues_live_slot;
          slot_join_count[slot] = I->join_class ?
@@ -1054,7 +1010,6 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
          const uint32_t my_fu = first_use ? first_use[i] : n;
          slot_first_use[slot] =
             new_join ? my_fu : MIN2(slot_first_use[slot], my_fu);
-         slot_last_issue[slot] = i + 1u;
          if (I->load_order.active) {
             const struct agx3_slot_live_load entry =
                agx3_slot_live_load_from_order(&I->load_order);
@@ -1085,10 +1040,8 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
          out[i].slot = 0;
          entry_pending &= (uint16_t)~wait_mask;
          pending &= (uint16_t)~wait_mask;
-         u_foreach_bit(rb, (uint16_t)(wait_mask | war_mask)) {
+         u_foreach_bit(rb, (uint16_t)(wait_mask | war_mask))
             slot_first_use[rb + 1] = n;
-            slot_last_issue[rb + 1] = 0;
-         }
          agx3_slot_invalidate_loads(slot_loads, slot_load_count,
                                     slot_load_overflow, &active_load_slots,
                                     I->dst, I->nr_dsts);
@@ -1110,7 +1063,6 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             pending |= attached_bit;
             slot_waited[attached] = false;
             slot_first_use[attached] = MIN2(slot_first_use[attached], my_fu);
-            slot_last_issue[attached] = i + 1u;
             reader_slot = attached;
          }
       }
@@ -1162,7 +1114,6 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             slot_join_count[slot] = 0;
             slot_join_class[slot] = 0;
             slot_first_use[slot] = n;
-            slot_last_issue[slot] = 0;
          }
       }
 
@@ -1214,7 +1165,6 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       memcpy((S)->reader_count, slot_reader_count,                           \
              sizeof(slot_reader_count));                                      \
       memcpy((S)->first_use, slot_first_use, sizeof(slot_first_use));        \
-      memcpy((S)->last_issue, slot_last_issue, sizeof(slot_last_issue));     \
    } while (0)
 #define AGX3_SLOT_RESTORE(S)                                                  \
    do {                                                                       \
@@ -1269,7 +1219,6 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       memcpy(slot_reader_count, (S)->reader_count,                           \
              sizeof(slot_reader_count));                                      \
       memcpy(slot_first_use, (S)->first_use, sizeof(slot_first_use));        \
-      memcpy(slot_last_issue, (S)->last_issue, sizeof(slot_last_issue));     \
       for (unsigned _s = 1; _s <= nslots; ++_s) {                             \
          slot_reg_len[_s] = slot_reg_count[_s] ? UINT8_MAX : 0;               \
          slot_reader_len[_s] = slot_reader_count[_s] ? UINT8_MAX : 0;         \
@@ -1324,17 +1273,13 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             }                                                                \
             slot_first_use[slot] =                                           \
                MIN2(slot_first_use[slot], (S)->first_use[slot]);             \
-            slot_last_issue[slot] =                                          \
-               MAX2(slot_last_issue[slot], (S)->last_issue[slot]);           \
          } else if (there) {                                                 \
             slot_reissuable[slot] = (S)->reissuable[slot];                   \
             slot_join_class[slot] = (S)->join_class[slot];                   \
             slot_join_count[slot] = (S)->join_count[slot];                   \
             slot_first_use[slot] = (S)->first_use[slot];                     \
-            slot_last_issue[slot] = (S)->last_issue[slot];                   \
          } else if (!here) {                                                 \
             slot_first_use[slot] = n;                                        \
-            slot_last_issue[slot] = 0;                                       \
          }                                                                   \
          /* Synchronised exactly when no joined path left it pending. */    \
          slot_waited[slot] = !here && !there;                                \

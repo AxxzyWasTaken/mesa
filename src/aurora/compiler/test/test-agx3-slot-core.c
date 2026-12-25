@@ -1220,35 +1220,35 @@ check_consumer_aware_join(void)
    }
 }
 
-/* Forced eviction drains the slot with the most imminent consumer rather than
- * blindly evicting slot 1, and truly idle slots beat unreferenced pending ones.
- */
+/* Truly idle/waited slots beat unreferenced still-pending slots, while forced
+ * eviction of non-joinable live slots keeps oldest-issued FIFO round-robin
+ * order so latency hiding for younger loads is preserved. */
 static void
-check_consumer_aware_eviction(void)
+check_idle_slot_preference(void)
 {
    struct agx3_slot_result r[16];
 
-   /* 5 non-joinable loads across 4 slots: slot 3 (r4) is consumed immediately
-    * at i=5 while slot 1 (r0) is not consumed until i=7. Forced eviction at
-    * i=4 drains slot 3 and keeps slot 1 in flight. */
+   /* 5 non-joinable loads across 4 slots: forced eviction at i=4 drains the
+    * oldest in-flight slot (slot 1) in FIFO order rather than stalling early
+    * on a younger slot (slot 3). */
    {
       struct agx3_slot_instr p[10];
       for (unsigned i = 0; i < 5; ++i)
          p[i] = ld((uint16_t)(2 * i));
-      p[5] = st(4); /* slot 3: earliest consumer */
+      p[5] = st(4); /* slot 3 */
       p[6] = st(6); /* slot 4 */
-      p[7] = st(0); /* slot 1 */
+      p[7] = st(0); /* slot 1 (already retired by eviction at i=4) */
       p[8] = st(2); /* slot 2 */
       p[9] = st(8); /* p[4] */
       CHECK(agx3_slot_assign(p, 10, 4, r));
       CHECK(r[0].slot == 1 && r[1].slot == 2 && r[2].slot == 3 &&
             r[3].slot == 4);
-      CHECK(r[4].slot == 3 && r[4].wait_mask == 4);
-      CHECK(r[5].wait_mask == 0);
+      CHECK(r[4].slot == 1 && r[4].wait_mask == 1);
+      CHECK(r[5].wait_mask == 4);
       CHECK(r[6].wait_mask == 8);
-      CHECK(r[7].wait_mask == 1);
+      CHECK(r[7].wait_mask == 0);
       CHECK(r[8].wait_mask == 2);
-      CHECK(r[9].wait_mask == 4);
+      CHECK(r[9].wait_mask == 1);
    }
 
    /* Truly idle/waited slot is preferred over an unreferenced still-pending
@@ -2625,7 +2625,7 @@ int main(void)
    check_attach_slot_war();
    check_cf_join_retired_alias();
    check_consumer_aware_join();
-   check_consumer_aware_eviction();
+   check_idle_slot_preference();
 
    if (failures){ fprintf(stderr,"agx3_slot_core: %u/%u failed\n",failures,checks); return 1; }
    printf("agx3_slot_core: all %u checks passed\n", checks);
