@@ -274,7 +274,11 @@ hk_init_internal_shaders(struct hk_internal_shaders *s)
    if (!s->ht)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   simple_mtx_init(&s->lock, mtx_plain);
+   if (!agx_inflight_cache_sync_init(&s->sync)) {
+      _mesa_hash_table_destroy(s->ht, NULL);
+      s->ht = NULL;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
+   }
    return VK_SUCCESS;
 }
 
@@ -282,22 +286,26 @@ void
 hk_destroy_internal_shaders(struct hk_device *dev,
                             struct hk_internal_shaders *s, bool part)
 {
-   hash_table_foreach(s->ht, ent) {
-      if (part) {
-         struct agx_shader_part *part = ent->data;
-         free(part->binary);
+   if (s->ht) {
+      hash_table_foreach(s->ht, ent) {
+         if (part) {
+            struct agx_shader_part *part = ent->data;
+            free(part->binary);
 
-         /* The agx_shader_part itself is ralloc'd against the hash table so
-          * will be freed.
-          */
-      } else {
-         struct hk_api_shader *obj = ent->data;
-         hk_api_shader_destroy(&dev->vk, &obj->vk, NULL);
+            /* The agx_shader_part itself is ralloc'd against the hash table so
+             * will be freed.
+             */
+         } else {
+            struct hk_api_shader *obj = ent->data;
+            hk_api_shader_destroy(&dev->vk, &obj->vk, NULL);
+         }
       }
+
+      _mesa_hash_table_destroy(s->ht, NULL);
+      s->ht = NULL;
    }
 
-   _mesa_hash_table_destroy(s->ht, NULL);
-   simple_mtx_destroy(&s->lock);
+   agx_inflight_cache_sync_fini(&s->sync);
 }
 
 DERIVE_HASH_TABLE(agx_sampler_packed);

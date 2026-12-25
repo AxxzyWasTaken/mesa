@@ -3927,55 +3927,67 @@ hk_build_bg_eot_program(struct hk_cmd_buffer *cmd, const VkRenderingInfo *info,
       struct hk_bg_eot program = {0};
       bool built = false;
       if (dc && de) {
-         simple_mtx_lock(&dc->lock);
-         const uint8_t state = de->variant_state;
-         if (state & BITFIELD_BIT(variant)) {
+         const uint8_t fast_state =
+            __atomic_load_n(&de->variant_state, __ATOMIC_ACQUIRE);
+         if (fast_state & BITFIELD_BIT(variant)) {
             program = de->program[variant];
             render->g17p_direct_color_resolve |=
-               (state & BITFIELD_BIT(4 + variant)) != 0;
+               (fast_state & BITFIELD_BIT(4 + variant)) != 0;
             built = true;
-         } else if (hk_g17p_bg_eot_arena_room(
-                       dev, dc, &dc->program, true,
-                       HK_G17P_BG_EOT_DEV_PROGRAM_MAX, prog_align) &&
-                    hk_g17p_bg_eot_arena_room(
-                       dev, dc, &dc->data, false,
-                       HK_G17P_BG_EOT_DEV_DATA_MAX, 32)) {
-            const uint32_t saved_prog_cursor = dc->program.cursor;
-            const uint32_t saved_data_cursor = dc->data.cursor;
-            const bool prev_direct_resolve = render->g17p_direct_color_resolve;
-            render->g17p_direct_color_resolve = false;
-            bool in_device = false;
-            program = agx2
-               ? hk_build_agx2_bg_eot(cmd, &key, info,
-                                      needs_textures_for_spilled_rts, dc,
-                                      &in_device)
-               : hal300
-               ? hk_build_m5_bg_eot(cmd, &key, info, store, partial_render,
-                                    dc, &in_device)
-               : hk_build_g17p_bg_eot(cmd, &key, info, store, partial_render,
-                                      dc, &in_device);
-            const bool built_direct_resolve = render->g17p_direct_color_resolve;
-            render->g17p_direct_color_resolve =
-               prev_direct_resolve || built_direct_resolve;
-            built = true;
-            if (program.usc && in_device &&
-                !vk_command_buffer_has_error(&cmd->vk)) {
-               de->program[variant] = program;
-               uint8_t next_state = state | BITFIELD_BIT(variant);
-               if (store && !partial_render && built_direct_resolve)
-                  next_state |= BITFIELD_BIT(4 + variant);
-               __atomic_store_n(&de->variant_state, next_state,
-                                __ATOMIC_RELEASE);
-            } else if (!program.usc) {
-               /* Give the room of a failed build back. A program built outside
-                * the device memory may still read arguments uploaded to it. */
-               dc->program.cursor = saved_prog_cursor;
-               dc->data.cursor = saved_data_cursor;
-            }
          } else {
-            dc->full = true;
+            simple_mtx_lock(&dc->lock);
+            const uint8_t state = de->variant_state;
+            if (state & BITFIELD_BIT(variant)) {
+               program = de->program[variant];
+               render->g17p_direct_color_resolve |=
+                  (state & BITFIELD_BIT(4 + variant)) != 0;
+               built = true;
+            } else if (hk_g17p_bg_eot_arena_room(
+                          dev, dc, &dc->program, true,
+                          HK_G17P_BG_EOT_DEV_PROGRAM_MAX, prog_align) &&
+                       hk_g17p_bg_eot_arena_room(
+                          dev, dc, &dc->data, false,
+                          HK_G17P_BG_EOT_DEV_DATA_MAX, 32)) {
+               const uint32_t saved_prog_cursor = dc->program.cursor;
+               const uint32_t saved_data_cursor = dc->data.cursor;
+               const bool prev_direct_resolve =
+                  render->g17p_direct_color_resolve;
+               render->g17p_direct_color_resolve = false;
+               bool in_device = false;
+               program = agx2
+                  ? hk_build_agx2_bg_eot(cmd, &key, info,
+                                         needs_textures_for_spilled_rts, dc,
+                                         &in_device)
+                  : hal300
+                  ? hk_build_m5_bg_eot(cmd, &key, info, store, partial_render,
+                                       dc, &in_device)
+                  : hk_build_g17p_bg_eot(cmd, &key, info, store, partial_render,
+                                         dc, &in_device);
+               const bool built_direct_resolve =
+                  render->g17p_direct_color_resolve;
+               render->g17p_direct_color_resolve =
+                  prev_direct_resolve || built_direct_resolve;
+               built = true;
+               if (program.usc && in_device &&
+                   !vk_command_buffer_has_error(&cmd->vk)) {
+                  de->program[variant] = program;
+                  uint8_t next_state = state | BITFIELD_BIT(variant);
+                  if (store && !partial_render && built_direct_resolve)
+                     next_state |= BITFIELD_BIT(4 + variant);
+                  __atomic_store_n(&de->variant_state, next_state,
+                                   __ATOMIC_RELEASE);
+               } else if (!program.usc) {
+                  /* Give the room of a failed build back. A program built
+                   * outside the device memory may still read arguments uploaded
+                   * to it. */
+                  dc->program.cursor = saved_prog_cursor;
+                  dc->data.cursor = saved_data_cursor;
+               }
+            } else {
+               dc->full = true;
+            }
+            simple_mtx_unlock(&dc->lock);
          }
-         simple_mtx_unlock(&dc->lock);
       }
       if (!built)
          program = agx2
@@ -15028,38 +15040,12 @@ static void hk_nir_passthrough_gs_native(nir_builder *b, const void *key);
 static void hk_nir_passthrough_gs_line_stipple(nir_builder *b, const void *key);
 static void hk_nir_passthrough_gs_conservative(nir_builder *b, const void *key);
 
-static struct hk_api_shader *
-hk_build_meta_shader_locked(struct hk_device *dev, struct hk_internal_key *key,
-                            const struct poly_passthrough_gs_key *gs,
-                            VkResult *result)
+static void *
+hk_ht_lookup_entry(void *ctx, uint32_t hash, const void *key)
 {
-   struct hash_entry *ent = _mesa_hash_table_search(dev->kernels.ht, key);
-   if (ent)
-      return ent->data;
-
-   struct hk_api_shader *s;
-   *result = hk_compile_meta_shader(dev, key, gs, &s);
-   if (*result != VK_SUCCESS)
-      return NULL;
-
-   /* ..and cache it before we return. The key is on the stack right now, so
-    * clone it before using it as a hash table key. The clone is logically owned
-    * by the hash table.
-    */
-   size_t total_key_size = sizeof(*key) + key->key_size;
-   void *cloned_key = ralloc_memdup(dev->kernels.ht, key, total_key_size);
-
-   /* Publish fully initialized state to all command recording threads. */
-   s->is_passthrough = true;
-   if (!cloned_key ||
-       !_mesa_hash_table_insert(dev->kernels.ht, cloned_key, s)) {
-      ralloc_free(cloned_key);
-      hk_api_shader_destroy(&dev->vk, &s->vk, NULL);
-      *result = VK_ERROR_OUT_OF_HOST_MEMORY;
-      return NULL;
-   }
-
-   return s;
+   struct hash_entry *ent =
+      _mesa_hash_table_search_pre_hashed(ctx, hash, key);
+   return ent ? ent->data : NULL;
 }
 
 /* On failure returns NULL and sets *result to the compile error, which can be
@@ -15075,6 +15061,11 @@ hk_meta_shader(struct hk_device *dev, enum hk_meta_gs_kind kind,
       [HK_META_GS_CONSERVATIVE] = hk_nir_passthrough_gs_conservative,
    };
    *result = VK_SUCCESS;
+   if (!dev->kernels.ht || !dev->kernels.sync.initialized) {
+      *result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      return NULL;
+   }
+
    const size_t capacity =
       1 + poly_passthrough_gs_key_size(gs->xfb_info.output_count);
    const size_t size = sizeof(struct hk_internal_key) + capacity;
@@ -15084,11 +15075,50 @@ hk_meta_shader(struct hk_device *dev, enum hk_meta_gs_kind kind,
    key->key_size = hk_meta_gs_pack_key(key->key, kind, gs);
    assert(key->key_size <= capacity);
 
-   simple_mtx_lock(&dev->kernels.lock);
-   struct hk_api_shader *s = hk_build_meta_shader_locked(dev, key, gs, result);
-   simple_mtx_unlock(&dev->kernels.lock);
+   struct hash_table *ht = dev->kernels.ht;
+   const uint32_t hash = ht->key_hash_function(key);
+   struct agx_inflight_claim claim = {0};
+   struct hk_api_shader *s = agx_inflight_cache_lookup_or_claim(
+      &dev->kernels.sync, hash, key, ht->key_equals_function,
+      hk_ht_lookup_entry, ht, &claim);
+   if (s)
+      return s;
 
-   return s;
+   /* Compile / disk-load completely unlocked so hot readers and distinct-key
+    * compilers never stall on this shader. */
+   *result = hk_compile_meta_shader(dev, key, gs, &s);
+   if (*result != VK_SUCCESS) {
+      agx_inflight_cache_release_claim(&dev->kernels.sync, &claim);
+      return NULL;
+   }
+
+   /* Publish fully initialized state to all command recording threads. */
+   s->is_passthrough = true;
+   const size_t total_key_size = sizeof(*key) + key->key_size;
+   struct hk_api_shader *published = NULL;
+
+   agx_inflight_cache_wrlock(&dev->kernels.sync);
+   struct hash_entry *ent = _mesa_hash_table_search_pre_hashed(ht, hash, key);
+   if (ent) {
+      published = ent->data;
+      agx_inflight_cache_wrunlock(&dev->kernels.sync);
+      hk_api_shader_destroy(&dev->vk, &s->vk, NULL);
+   } else {
+      void *cloned_key = ralloc_memdup(ht, key, total_key_size);
+      if (cloned_key &&
+          _mesa_hash_table_insert_pre_hashed(ht, hash, cloned_key, s)) {
+         published = s;
+         agx_inflight_cache_wrunlock(&dev->kernels.sync);
+      } else {
+         ralloc_free(cloned_key);
+         agx_inflight_cache_wrunlock(&dev->kernels.sync);
+         hk_api_shader_destroy(&dev->vk, &s->vk, NULL);
+         *result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      }
+   }
+
+   agx_inflight_cache_release_claim(&dev->kernels.sync, &claim);
+   return published;
 }
 
 static struct agx_draw
@@ -16872,21 +16902,6 @@ hk_part_disk_put(struct hk_device *dev, const cache_key disk_key,
    free(data);
 }
 
-static bool
-hk_prolog_epilog_insert(struct hk_device *dev, const struct hk_internal_key *key,
-                        struct agx_shader_part *part)
-{
-   /* The key is on the caller's stack, so clone it before using it as a hash
-    * table key. The clone is logically owned by the hash table. */
-   size_t total_key_size = sizeof(*key) + key->key_size;
-   void *cloned_key = ralloc_memdup(dev->prolog_epilog.ht, key, total_key_size);
-   if (!cloned_key)
-      return false;
-
-   _mesa_hash_table_insert(dev->prolog_epilog.ht, cloned_key, part);
-   return true;
-}
-
 static unsigned
 hk_g17p_count_intrinsics(nir_shader *shader, nir_intrinsic_op op)
 {
@@ -16903,31 +16918,26 @@ hk_g17p_count_intrinsics(nir_shader *shader, nir_intrinsic_op op)
    return count;
 }
 
+/* Compile or disk-load a shader part completely unlocked, returning an
+ * unparented ralloc allocation (NULL mem_ctx) so the caller can steal it onto
+ * dev->prolog_epilog.ht under ht_lock writer lock. */
 static struct agx_shader_part *
-hk_get_prolog_epilog_locked(struct hk_device *dev, struct hk_internal_key *key,
-                            hk_internal_builder_t builder, bool preprocess_nir,
-                            bool stop, unsigned cf_base,
-                            const BITSET_WORD *g17p_tile_partitions,
-                            unsigned nr_samples)
+hk_compile_prolog_epilog_unlocked(struct hk_device *dev,
+                                  const struct hk_internal_key *key,
+                                  hk_internal_builder_t builder,
+                                  bool preprocess_nir, bool stop,
+                                  unsigned cf_base,
+                                  const BITSET_WORD *g17p_tile_partitions,
+                                  unsigned nr_samples)
 {
-   /* Try to get the cached shader */
-   struct hash_entry *ent = _mesa_hash_table_search(dev->prolog_epilog.ht, key);
-   if (ent)
-      return ent->data;
-
    cache_key disk_key;
    const bool disk =
       hk_prolog_epilog_disk_key(dev, key, preprocess_nir, stop, cf_base,
                                 g17p_tile_partitions, nr_samples, disk_key);
    struct agx_shader_part *cached =
-      disk ? hk_part_disk_get(dev, disk_key, dev->prolog_epilog.ht) : NULL;
-   if (cached) {
-      if (hk_prolog_epilog_insert(dev, key, cached))
-         return cached;
-      free(cached->binary);
-      ralloc_free(cached);
-      return NULL;
-   }
+      disk ? hk_part_disk_get(dev, disk_key, NULL) : NULL;
+   if (cached)
+      return cached;
 
    nir_builder b = nir_builder_init_simple_shader(0, &agx_nir_options, NULL);
    struct agx_fs_epilog_result epilog_res = {0};
@@ -17025,8 +17035,7 @@ hk_get_prolog_epilog_locked(struct hk_device *dev, struct hk_internal_key *key,
          backend_key.fs.inside_sample_loop = true;
    }
 
-   struct agx_shader_part *part =
-      rzalloc(dev->prolog_epilog.ht, struct agx_shader_part);
+   struct agx_shader_part *part = rzalloc(NULL, struct agx_shader_part);
    if (!part) {
       ralloc_free(b.shader);
       return NULL;
@@ -17049,13 +17058,6 @@ hk_get_prolog_epilog_locked(struct hk_device *dev, struct hk_internal_key *key,
       epilog_res.translucent_only_for_unwritten_rts;
    part->info.color_rts_written = epilog_res.color_rts_written;
 
-   /* ..and cache it before we return. */
-   if (!hk_prolog_epilog_insert(dev, key, part)) {
-      free(part->binary);
-      ralloc_free(part);
-      return NULL;
-   }
-
    if (disk)
       hk_part_disk_put(dev, disk_key, part, NULL);
    return part;
@@ -17068,8 +17070,12 @@ hk_get_prolog_epilog(struct hk_device *dev, void *data, size_t data_size,
                      const BITSET_WORD *g17p_tile_partitions,
                      unsigned nr_samples)
 {
+   struct hash_table *ht = dev->prolog_epilog.ht;
+   if (!ht || !dev->prolog_epilog.sync.initialized)
+      return NULL;
+
    /* Build the meta shader key */
-   size_t total_key_size = sizeof(struct hk_internal_key) + data_size;
+   const size_t total_key_size = sizeof(struct hk_internal_key) + data_size;
 
    struct hk_internal_key *key = alloca(total_key_size);
    memset(key, 0, total_key_size);
@@ -17080,14 +17086,46 @@ hk_get_prolog_epilog(struct hk_device *dev, void *data, size_t data_size,
    if (data_size)
       memcpy(key->key, data, data_size);
 
-   simple_mtx_lock(&dev->prolog_epilog.lock);
+   const uint32_t hash = ht->key_hash_function(key);
+   struct agx_inflight_claim claim = {0};
+   struct agx_shader_part *part = agx_inflight_cache_lookup_or_claim(
+      &dev->prolog_epilog.sync, hash, key, ht->key_equals_function,
+      hk_ht_lookup_entry, ht, &claim);
+   if (part)
+      return part;
 
-   struct agx_shader_part *part =
-      hk_get_prolog_epilog_locked(dev, key, builder, preprocess_nir, stop,
-                                  cf_base, g17p_tile_partitions, nr_samples);
+   part = hk_compile_prolog_epilog_unlocked(dev, key, builder, preprocess_nir,
+                                            stop, cf_base, g17p_tile_partitions,
+                                            nr_samples);
 
-   simple_mtx_unlock(&dev->prolog_epilog.lock);
-   return part;
+   struct agx_shader_part *published = NULL;
+   if (part) {
+      agx_inflight_cache_wrlock(&dev->prolog_epilog.sync);
+      struct hash_entry *ent =
+         _mesa_hash_table_search_pre_hashed(ht, hash, key);
+      if (ent) {
+         published = ent->data;
+         agx_inflight_cache_wrunlock(&dev->prolog_epilog.sync);
+         free(part->binary);
+         ralloc_free(part);
+      } else {
+         void *cloned_key = ralloc_memdup(ht, key, total_key_size);
+         if (cloned_key &&
+             _mesa_hash_table_insert_pre_hashed(ht, hash, cloned_key, part)) {
+            ralloc_steal(ht, part);
+            published = part;
+            agx_inflight_cache_wrunlock(&dev->prolog_epilog.sync);
+         } else {
+            ralloc_free(cloned_key);
+            agx_inflight_cache_wrunlock(&dev->prolog_epilog.sync);
+            free(part->binary);
+            ralloc_free(part);
+         }
+      }
+   }
+
+   agx_inflight_cache_release_claim(&dev->prolog_epilog.sync, &claim);
+   return published;
 }
 
 static struct hk_linked_shader *
