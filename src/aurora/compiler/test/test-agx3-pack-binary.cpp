@@ -19910,6 +19910,46 @@ TEST_F(AGX3PackBinary, Texture3DOffsetKeepsSignedZNibbleThroughValidation)
    EXPECT_EQ(I->offset_xyz, 0x837u);
 }
 
+/* GLSL's shadow2D() returns a vec4, so its sample can read any set of
+ * channels. The sample must carry exactly that set. */
+TEST_F(AGX3PackBinary, VectorComparisonPacksEveryResultMask)
+{
+   const auto enc = AGX_ISA_ENCODING_AGX3B;
+   for (unsigned mask = 1; mask <= 15; ++mask) {
+      SCOPED_TRACE(mask);
+      agx_builder *b = builder(enc);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_index dest = agx_register(16, AGX_SIZE_32);
+      dest.channels_m1 = util_bitcount(mask) - 1;
+      agx_index coord = agx_register(8, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      coord.discard = true;
+      auto *I = agx_texture_sample_to(
+         b, dest, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_register(24, AGX_SIZE_32), AGX_DIM_2D,
+         AGX_LOD_MODE_AUTO_LOD, 0, false, /*shadow=*/true, false,
+         AGX_GATHER_NONE, false);
+      I->mask = mask;
+      agx_stop(b);
+      const auto stream = pack(b);
+
+      struct agx3_tex_sample_desc d = {};
+      d.dest = 16;
+      d.width = AGX3_TEX_W32;
+      d.mask = mask;
+      d.shadow = true;
+      d.lod = AGX3_TEX_LOD_AUTO;
+      d.slot = 1;
+      d.wait_mask = 1;
+      d.final = true;
+      d.sample_group_end = true;
+      uint8_t bytes[AGX3_TEX_MAX_LENGTH], len;
+      ASSERT_TRUE(agx3_tex_encode_sample(enc, &d, bytes, &len));
+      EXPECT_NE(std::search(stream.begin(), stream.end(), bytes, bytes + len),
+                stream.end());
+   }
+}
+
 /* The array layer and register LOD share one private operand word. Check
  * the full IR path emits the native combined publication exactly once. */
 TEST_F(AGX3PackBinary, OffsetArrayCombinesLayerAndRegisterLod)

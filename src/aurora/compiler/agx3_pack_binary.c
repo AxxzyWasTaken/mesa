@@ -5553,7 +5553,9 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                     offset && !immediate_offset &&
                     !staged_component_offset &&
                     !register_offset && !staged_packed_offset) ||
-                   I->mask != (gather ? 15u : 1u) ||
+                   (gather ? I->mask != 15
+                           : (I->mask != 1 &&
+                              enc != AGX_ISA_ENCODING_AGX3B)) ||
                    ((cube || (array && !offset && !vertex_stage)) &&
                     !implicit_lod && !shadow_level_zero &&
                     !(array && !cube && min_lod) &&
