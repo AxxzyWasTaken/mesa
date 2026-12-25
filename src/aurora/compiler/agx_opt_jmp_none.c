@@ -305,7 +305,11 @@ try_insert_jmp_at(agx_context *ctx, const struct jmp_none_ctx *jctx,
       ((ctx->stage == MESA_SHADER_FRAGMENT || uniform_cond) &&
        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C);
    const uint32_t cost_jmp = low_cost_jmp ? COST_JMP_AGX3 : COST_JMP;
-   uint32_t threshold = cost_jmp * inverse_probability;
+   const unsigned eff_inv_prob =
+      (from_I && from_I->likely_empty_exec && inverse_probability == 2)
+         ? 1
+         : inverse_probability;
+   uint32_t threshold = cost_jmp * eff_inv_prob;
 
    /* A full vertex row gets the cheaper jump only once its cost reaches
     * 12. Fold both tests into the threshold so the scan can stop early. */

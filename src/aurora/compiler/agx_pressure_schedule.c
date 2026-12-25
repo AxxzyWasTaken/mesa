@@ -11674,7 +11674,9 @@ join_ray_checks(agx_context *ctx, agx_block *block, agx_block *mid,
                   AGX_ICOND_UEQ);
    last->src[0] = pass;
    last->uniform_cond = false;
+   last->likely_empty_exec = false;
    agx_first_instr(other)->uniform_cond = false;
+   agx_first_instr(other)->likely_empty_exec = false;
    list_del(&first->link);
    agx_foreach_instr_in_block_safe(tail, I) {
       list_del(&I->link);

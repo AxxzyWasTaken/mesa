@@ -377,6 +377,8 @@ instrs_equal(const void *_i1, const void *_i2)
       return false;
    if (i1->uniform_cond != i2->uniform_cond)
       return false;
+   if (i1->likely_empty_exec != i2->likely_empty_exec)
+      return false;
    if (i1->loop_exit != i2->loop_exit)
       return false;
    if (i1->dim != i2->dim)
