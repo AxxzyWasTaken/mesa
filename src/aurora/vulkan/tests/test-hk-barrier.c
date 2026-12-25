@@ -1561,6 +1561,90 @@ test_compute_stream_ssbo(void)
    all_mw.dstStageMask |= VK_PIPELINE_STAGE_2_HOST_BIT;
    check("compute_stream_ssbo_ex: HOST stage always rejected",
          hk_dependency_is_compute_stream_ssbo_ex(&all_dep, allow_all_mem), 0);
+
+   /* HK_CDM_SSBO_BARRIER_ALLOW_XFER_WRITE admits batched TRANSFER_WRITE and
+    * transfer-stage-only MEMORY_WRITE entries when the open stream holds no
+    * unflushed transfer writes, while still rejecting non-transfer
+    * MEMORY_WRITE, non-compute SHADER_WRITE, and transfer writes when the flag
+    * is clear. */
+   const uint32_t allow_xfer =
+      allow_both | HK_CDM_SSBO_BARRIER_ALLOW_XFER_WRITE;
+   VkMemoryBarrier2 batched_xfer_mb[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+      },
+   };
+   VkDependencyInfo batched_xfer_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 2,
+      .pMemoryBarriers = batched_xfer_mb,
+   };
+   check("compute_stream_ssbo_ex: batched COPY/TRANSFER_WRITE mb rejected without ALLOW_XFER_WRITE",
+         hk_dependency_is_compute_stream_ssbo_ex(&batched_xfer_dep, allow_both), 0);
+   check("compute_stream_ssbo_ex: batched COPY/TRANSFER_WRITE mb admitted with ALLOW_XFER_WRITE",
+         hk_dependency_is_compute_stream_ssbo_ex(&batched_xfer_dep, allow_xfer), 1);
+
+   batched_xfer_mb[0].srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+   check("compute_stream_ssbo_ex: batched COPY/MEMORY_WRITE mb admitted with ALLOW_XFER_WRITE",
+         hk_dependency_is_compute_stream_ssbo_ex(&batched_xfer_dep, allow_xfer), 1);
+
+   batched_xfer_mb[0].srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   check("compute_stream_ssbo_ex: non-transfer MEMORY_WRITE mb still rejected with ALLOW_XFER_WRITE",
+         hk_dependency_is_compute_stream_ssbo_ex(&batched_xfer_dep, allow_xfer), 0);
+
+   VkImageMemoryBarrier2 xfer_ib = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT |
+                      VK_PIPELINE_STAGE_2_CLEAR_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+   };
+   VkDependencyInfo batched_xfer_img_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &batched_xfer_mb[1],
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &xfer_ib,
+   };
+   check("compute_stream_ssbo_ex: batched COPY/TRANSFER_WRITE img rejected without ALLOW_XFER_WRITE",
+         hk_dependency_is_compute_stream_ssbo_ex(&batched_xfer_img_dep, allow_both), 0);
+   check("compute_stream_ssbo_ex: batched COPY/TRANSFER_WRITE img admitted with ALLOW_XFER_WRITE",
+         hk_dependency_is_compute_stream_ssbo_ex(&batched_xfer_img_dep, allow_xfer), 1);
+
+   xfer_ib.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+   check("compute_stream_ssbo_ex: batched COPY/MEMORY_WRITE img admitted with ALLOW_XFER_WRITE",
+         hk_dependency_is_compute_stream_ssbo_ex(&batched_xfer_img_dep, allow_xfer), 1);
+
+   xfer_ib.srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   xfer_ib.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+   check("compute_stream_ssbo_ex: FRAGMENT SHADER_WRITE img still rejected with ALLOW_XFER_WRITE",
+         hk_dependency_is_compute_stream_ssbo_ex(&batched_xfer_img_dep, allow_xfer), 0);
+
+   xfer_ib.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+   xfer_ib.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+   VkDependencyInfo standalone_xfer_img_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &xfer_ib,
+   };
+   check("compute_stream_ssbo_ex: standalone COPY/TRANSFER_WRITE without compute producer rejected",
+         hk_dependency_is_compute_stream_ssbo_ex(&standalone_xfer_img_dep, allow_xfer), 0);
 }
 
 static void

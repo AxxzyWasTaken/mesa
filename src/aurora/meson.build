@@ -487,6 +487,25 @@ if with_tools.contains('drm-shim') and with_aurora_vk and with_tests
     )
   endforeach
 
+  # A clear in one command buffer and a pass that loads the image in the next.
+  foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g16s', 'g17p',
+                  'g17s', 'g18g']
+    test(
+      'hk-' + chip + '-cclear',
+      prog_python,
+      args : [
+        files('../gallium/drivers/aurora/tests/run-shim.py'),
+        libasahi_noop_drm_shim, hk_cclear_device_test,
+      ],
+      env : [
+        'ASAHI_SHIM_CHIP=' + chip,
+        'HK_FRAME_ANATOMY=/dev/null',
+        'MESA_SHADER_CACHE_DISABLE=true',
+      ],
+      suite : ['asahi'],
+    )
+  endforeach
+
   # A draw that stores to memory and splits its render pass: the render it lands
   # in counts as one that wrote memory.
   foreach chip : ['g13g', 'g14g', 'g15g', 'g15s', 'g16g', 'g17p', 'g17s',

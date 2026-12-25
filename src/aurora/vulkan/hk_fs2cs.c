@@ -68,6 +68,7 @@ hk_fs2cs_dump_stats(const struct hk_fs2cs_stats *st, const char *tag)
       [HK_FS2CS_REFUSE_TXD] = "txd",
       [HK_FS2CS_REFUSE_DISPATCH] = "dispatch",
       [HK_FS2CS_REFUSE_FLUSHED_MIDPASS] = "flushed_midpass",
+      [HK_FS2CS_REFUSE_MERGED] = "merged",
    };
    const char *path = hk_fs2cs_stats_file();
    FILE *fp = NULL;
@@ -705,6 +706,32 @@ hk_fs2cs_order_in_stream(struct hk_cmd_buffer *cmd, const struct hk_cs *vdm_cs,
       fs2cs_pass_writes_read_image(&cmd->sync, &open_cs->fs2cs_reads,
                                    unordered_transition);
 
+   const bool war_weak_order =
+      writes_read_image && !overlaps_open_cs && !unbarriered_dep &&
+      att_deferred && cmd->sync.pass_fp_exact && !agx2 &&
+      agx_chip_is_agx3_single_die(dev->dev.chip) &&
+      !agx_cdm_ordering_memory_scope(&dev->dev) &&
+      !HK_PERF(dev, FULLCDMBARRIER) && !open_cs->pending_indirect.size &&
+      open_cs->current == open_cs->weak_barrier_end;
+   if (war_weak_order) {
+      /* Pure WAR (earlier shader texture read -> this pass's disjoint PBE
+       * attachment write): on single-die AGX3, keeping the preceding launch's
+       * weak ordering record (0x60000160) drains those reads before this pass
+       * launches without emitting a strong cache flush, matching
+       * hk_CmdPipelineBarrier2()'s reads_only rule. Preserve pending_att_flush
+       * (via att_deferred) and fs2cs_dirty_att_bloom for earlier unflushed
+       * attachment writes on other targets, while clearing fs2cs_reads since
+       * those reads have now completed behind the ordering record. */
+      open_cs->app_dispatch_end = NULL;
+      open_cs->overlap_precomp_end = NULL;
+      open_cs->fs2cs_reads.bloom = 0;
+      open_cs->fs2cs_reads.count = 0;
+      open_cs->pending_att_read_order = false;
+      hk_cdm_note_alias_site(cmd, open_cs);
+      open_cs->pending_att_flush = false;
+      return att_deferred;
+   }
+
    if (overlaps_open_cs || unbarriered_dep || writes_read_image ||
        (open_cs->pending_att_flush && !att_deferred)) {
       if (unlikely(open_cs->pending_indirect.size))
@@ -740,9 +767,6 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    if (cmd->state.fs2cs.pending)
       return false;
-
-   const bool prev_refused_standalone = cmd->state.fs2cs.prev_refused_standalone;
-   cmd->state.fs2cs.prev_refused_standalone = false;
 
    /* Only primary, non-meta, first physical stream with zero prior draws. */
    struct hk_cs *vdm_cs = cmd->current_cs.gfx;
@@ -925,7 +949,9 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
          any_rmw = true;
    }
    /* Early pixel-budget check before copying saved_dyn so oversized passes
-    * fall straight through to the normal VDM path without mid-pass flush cost. */
+    * fall straight through to the normal VDM path without mid-pass flush cost.
+    * hk_fs2cs_execute_pending() knows what is around the pass, and applies the
+    * lower limit of a pass on its own. */
    const int32_t ra_x0 = CLAMP(render->area.offset.x, 0, (int32_t)rt_w);
    const int32_t ra_y0 = CLAMP(render->area.offset.y, 0, (int32_t)rt_h);
    const int32_t ra_x1 =
@@ -982,19 +1008,15 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
       return false;
    }
-   const bool coalescing =
-      hk_fs2cs_cs_coalesceable(cmd->current_cs.cs) || prev_refused_standalone;
-   const uint64_t pixels = (uint64_t)disp_w * (uint64_t)disp_h;
-   if (pixels > hk_fs2cs_max_pixels_for_stream(dev->dev.chip, coalescing)) {
-      cmd->state.fs2cs.prev_refused_standalone =
-         agx_chip_is_agx3d(dev->dev.chip) && !coalescing &&
-         pixels <= HK_FS2CS_MAX_PIXELS_AGX3D_COALESCED;
+   if ((uint64_t)disp_w * (uint64_t)disp_h > hk_fs2cs_max_pixels(dev->dev.chip)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }
 
    /* Snapshot dynamic graphics state and defer draw until EndRendering. */
    cmd->state.fs2cs.pending = true;
+   cmd->state.fs2cs.merge_follows = false;
+   cmd->state.fs2cs.stream_follows = false;
    cmd->state.fs2cs.indexed = indexed;
    cmd->state.fs2cs.count = count;
    cmd->state.fs2cs.first = first;
@@ -1080,6 +1102,264 @@ hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
    }
 
    fs2cs_release_secondary_state(cmd);
+}
+
+/*
+ * Whether a pass should run as a dispatch depends on what comes after it:
+ *
+ *  - If the next pass continues its tile pass (hk_m5_pass_merge_begin()), the two
+ *    are one render. As dispatches, both store the target, and the second waits
+ *    for the first. A pass that ran as a dispatch leaves nothing to continue.
+ *  - If other work follows in the same compute stream, a dispatch saves more
+ *    time than on its own (hk_fs2cs_max_pixels_for_stream()).
+ *
+ * So the driver holds the end of a pass with a deferred draw until it knows.
+ * Until then, the pass stays open for the driver, vkCmdPipelineBarrier2() and
+ * the commands that set state wait in vk.cmd_queue, and any other command first
+ * ends the pass and records those that wait. All of them are recorded in the
+ * order of the application, so nothing else has to know of this.
+ */
+
+/* Whether the next pass looks like it can run as a dispatch, too. Its draws are
+ * not known yet. */
+static bool
+fs2cs_may_follow(const struct hk_device *dev, const VkRenderingInfo *next)
+{
+   if ((next->flags &
+        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)) ||
+       next->viewMask != 0 || next->layerCount != 1 ||
+       next->colorAttachmentCount < 1 ||
+       next->colorAttachmentCount > HK_FS2CS_MAX_RTS ||
+       (next->pDepthAttachment && next->pDepthAttachment->imageView) ||
+       (next->pStencilAttachment && next->pStencilAttachment->imageView))
+      return false;
+
+   for (uint32_t i = 0; i < next->colorAttachmentCount; ++i) {
+      const VkRenderingAttachmentInfo *att = &next->pColorAttachments[i];
+      VK_FROM_HANDLE(hk_image_view, iview, att->imageView);
+      if (!iview || iview->vk.image->samples != 1 ||
+          att->resolveMode != VK_RESOLVE_MODE_NONE ||
+          att->storeOp != VK_ATTACHMENT_STORE_OP_STORE)
+         return false;
+   }
+
+   const VkExtent2D extent = next->renderArea.extent;
+   return (uint64_t)extent.width * extent.height <=
+          hk_fs2cs_max_pixels(dev->dev.chip);
+}
+
+/* vk_command_buffer::defer_cmd while the end of a pass is held. */
+static bool
+fs2cs_defer_cmd(struct vk_command_buffer *vk_cmd, enum vk_cmd_type type)
+{
+   struct hk_cmd_buffer *cmd = container_of(vk_cmd, struct hk_cmd_buffer, vk);
+
+   switch (type) {
+   case VK_CMD_BIND_PIPELINE:
+   case VK_CMD_BIND_SHADERS_EXT:
+   case VK_CMD_BIND_DESCRIPTOR_SETS:
+   case VK_CMD_BIND_DESCRIPTOR_SETS2:
+   case VK_CMD_BIND_DESCRIPTOR_BUFFERS_EXT:
+   case VK_CMD_BIND_DESCRIPTOR_BUFFER_EMBEDDED_SAMPLERS_EXT:
+   case VK_CMD_BIND_DESCRIPTOR_BUFFER_EMBEDDED_SAMPLERS2_EXT:
+   case VK_CMD_SET_DESCRIPTOR_BUFFER_OFFSETS_EXT:
+   case VK_CMD_SET_DESCRIPTOR_BUFFER_OFFSETS2_EXT:
+   case VK_CMD_PUSH_DESCRIPTOR_SET:
+   case VK_CMD_PUSH_DESCRIPTOR_SET2:
+   case VK_CMD_PUSH_DESCRIPTOR_SET_WITH_TEMPLATE:
+   case VK_CMD_PUSH_DESCRIPTOR_SET_WITH_TEMPLATE2:
+   case VK_CMD_PUSH_CONSTANTS:
+   case VK_CMD_PUSH_CONSTANTS2:
+   case VK_CMD_BIND_INDEX_BUFFER:
+   case VK_CMD_BIND_INDEX_BUFFER2:
+   case VK_CMD_BIND_VERTEX_BUFFERS:
+   case VK_CMD_BIND_VERTEX_BUFFERS2:
+   case VK_CMD_SET_VERTEX_INPUT_EXT:
+   case VK_CMD_SET_PRIMITIVE_TOPOLOGY:
+   case VK_CMD_SET_PRIMITIVE_RESTART_ENABLE:
+   case VK_CMD_SET_PRIMITIVE_RESTART_INDEX_EXT:
+   case VK_CMD_SET_PATCH_CONTROL_POINTS_EXT:
+   case VK_CMD_SET_TESSELLATION_DOMAIN_ORIGIN_EXT:
+   case VK_CMD_SET_VIEWPORT:
+   case VK_CMD_SET_VIEWPORT_WITH_COUNT:
+   case VK_CMD_SET_SCISSOR:
+   case VK_CMD_SET_SCISSOR_WITH_COUNT:
+   case VK_CMD_SET_DEPTH_CLIP_ENABLE_EXT:
+   case VK_CMD_SET_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT:
+   case VK_CMD_SET_DEPTH_CLAMP_ENABLE_EXT:
+   case VK_CMD_SET_DEPTH_CLAMP_RANGE_EXT:
+   case VK_CMD_SET_RASTERIZER_DISCARD_ENABLE:
+   case VK_CMD_SET_RASTERIZATION_STREAM_EXT:
+   case VK_CMD_SET_POLYGON_MODE_EXT:
+   case VK_CMD_SET_CULL_MODE:
+   case VK_CMD_SET_FRONT_FACE:
+   case VK_CMD_SET_CONSERVATIVE_RASTERIZATION_MODE_EXT:
+   case VK_CMD_SET_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE_EXT:
+   case VK_CMD_SET_PROVOKING_VERTEX_MODE_EXT:
+   case VK_CMD_SET_LINE_WIDTH:
+   case VK_CMD_SET_LINE_RASTERIZATION_MODE_EXT:
+   case VK_CMD_SET_LINE_STIPPLE:
+   case VK_CMD_SET_LINE_STIPPLE_ENABLE_EXT:
+   case VK_CMD_SET_DEPTH_BIAS:
+   case VK_CMD_SET_DEPTH_BIAS2_EXT:
+   case VK_CMD_SET_DEPTH_BIAS_ENABLE:
+   case VK_CMD_SET_RASTERIZATION_SAMPLES_EXT:
+   case VK_CMD_SET_SAMPLE_MASK_EXT:
+   case VK_CMD_SET_SAMPLE_LOCATIONS_EXT:
+   case VK_CMD_SET_SAMPLE_LOCATIONS_ENABLE_EXT:
+   case VK_CMD_SET_ALPHA_TO_COVERAGE_ENABLE_EXT:
+   case VK_CMD_SET_ALPHA_TO_ONE_ENABLE_EXT:
+   case VK_CMD_SET_FRAGMENT_SHADING_RATE_KHR:
+   case VK_CMD_SET_DEPTH_TEST_ENABLE:
+   case VK_CMD_SET_DEPTH_WRITE_ENABLE:
+   case VK_CMD_SET_DEPTH_COMPARE_OP:
+   case VK_CMD_SET_DEPTH_BOUNDS:
+   case VK_CMD_SET_DEPTH_BOUNDS_TEST_ENABLE:
+   case VK_CMD_SET_STENCIL_TEST_ENABLE:
+   case VK_CMD_SET_STENCIL_OP:
+   case VK_CMD_SET_STENCIL_COMPARE_MASK:
+   case VK_CMD_SET_STENCIL_WRITE_MASK:
+   case VK_CMD_SET_STENCIL_REFERENCE:
+   case VK_CMD_SET_LOGIC_OP_EXT:
+   case VK_CMD_SET_LOGIC_OP_ENABLE_EXT:
+   case VK_CMD_SET_COLOR_BLEND_ENABLE_EXT:
+   case VK_CMD_SET_COLOR_BLEND_EQUATION_EXT:
+   case VK_CMD_SET_COLOR_BLEND_ADVANCED_EXT:
+   case VK_CMD_SET_COLOR_WRITE_MASK_EXT:
+   case VK_CMD_SET_COLOR_WRITE_ENABLE_EXT:
+   case VK_CMD_SET_BLEND_CONSTANTS:
+   case VK_CMD_SET_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT:
+   case VK_CMD_BEGIN_DEBUG_UTILS_LABEL_EXT:
+   case VK_CMD_END_DEBUG_UTILS_LABEL_EXT:
+   case VK_CMD_INSERT_DEBUG_UTILS_LABEL_EXT:
+      return true;
+
+   /* These get here again as vkCmdPipelineBarrier2() and vkCmdBeginRendering(),
+    * which see to the held end themselves (hk_fs2cs_hold_barrier(),
+    * hk_CmdBeginRendering()). */
+   case VK_CMD_PIPELINE_BARRIER:
+   case VK_CMD_PIPELINE_BARRIER2:
+   case VK_CMD_BEGIN_RENDER_PASS:
+   case VK_CMD_BEGIN_RENDER_PASS2:
+   case VK_CMD_BEGIN_RENDERING:
+      return false;
+
+   case VK_CMD_DISPATCH:
+   case VK_CMD_DISPATCH_BASE:
+   case VK_CMD_DISPATCH_INDIRECT:
+   case VK_CMD_DISPATCH_INDIRECT2_KHR:
+      hk_fs2cs_release_end_slow(cmd, NULL, true);
+      return false;
+
+   default:
+      hk_fs2cs_release_end_slow(cmd, NULL, false);
+      return false;
+   }
+}
+
+/* Returns whether the end of the pass waits. */
+bool
+hk_fs2cs_hold_end(struct hk_cmd_buffer *cmd)
+{
+   struct hk_fs2cs_pending *p = &cmd->state.fs2cs;
+   assert(p->pending && !p->end_held);
+   assert(cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+   if (vk_command_buffer_has_error(&cmd->vk))
+      return false;
+
+   if (!cmd->vk.cmd_queue.ctx) {
+      vk_cmd_queue_init(&cmd->vk.cmd_queue);
+      if (!cmd->vk.cmd_queue.ctx)
+         return false;
+   }
+   assert(list_is_empty(&cmd->vk.cmd_queue.cmds));
+
+   p->end_held = true;
+   p->held_render_pass = cmd->vk.render_pass;
+   p->held_subpass_idx = cmd->vk.subpass_idx;
+   p->held_barriers = 0;
+   p->held_rp_barriers = 0;
+   cmd->vk.defer_cmd = fs2cs_defer_cmd;
+   return true;
+}
+
+/* Returns whether the barrier waits. If not, the pass has ended, and the caller
+ * records the barrier. */
+bool
+hk_fs2cs_hold_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info)
+{
+   struct hk_fs2cs_pending *p = &cmd->state.fs2cs;
+   assert(p->end_held);
+   if (info->pNext || p->held_barriers == 8 * sizeof(p->held_rp_barriers)) {
+      hk_fs2cs_release_end_slow(cmd, NULL, false);
+      return false;
+   }
+
+   if (!vk_enqueue_cmd_pipeline_barrier2(&cmd->vk.cmd_queue, info)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return true;
+   }
+   if (cmd->vk.runtime_rp_barrier)
+      p->held_rp_barriers |= BITFIELD_BIT(p->held_barriers);
+   p->held_barriers++;
+   return true;
+}
+
+/* Records the commands that waited for the end of the pass. */
+static void
+fs2cs_record_held(struct hk_cmd_buffer *cmd)
+{
+   struct vk_cmd_queue *queue = &cmd->vk.cmd_queue;
+   if (list_is_empty(&queue->cmds))
+      return;
+
+   const struct vk_device_dispatch_table *disp =
+      cmd->vk.base.device->command_dispatch_table;
+   const uint32_t rp_barriers = cmd->state.fs2cs.held_rp_barriers;
+   const bool runtime_rp_barrier = cmd->vk.runtime_rp_barrier;
+   uint32_t barrier = 0;
+   list_for_each_entry_safe(struct vk_cmd_queue_entry, entry, &queue->cmds,
+                            cmd_link) {
+      struct vk_cmd_queue one;
+      list_inithead(&one.cmds);
+      list_del(&entry->cmd_link);
+      list_addtail(&entry->cmd_link, &one.cmds);
+      cmd->vk.runtime_rp_barrier = entry->type == VK_CMD_PIPELINE_BARRIER2 &&
+                                   (rp_barriers & BITFIELD_BIT(barrier++));
+      vk_cmd_queue_execute(&one, hk_cmd_buffer_to_handle(cmd), disp);
+   }
+   cmd->vk.runtime_rp_barrier = runtime_rp_barrier;
+   vk_cmd_queue_reset(queue);
+}
+
+/* The command that ends the wait begins the pass `next`, or is a dispatch if
+ * `compute_follows`. */
+void
+hk_fs2cs_release_end_slow(struct hk_cmd_buffer *cmd,
+                          const VkRenderingInfo *next, bool compute_follows)
+{
+   struct hk_fs2cs_pending *p = &cmd->state.fs2cs;
+   assert(p->end_held);
+   p->end_held = false;
+   cmd->vk.defer_cmd = NULL;
+
+   p->merge_follows =
+      next && hk_pass_merge_expected(cmd, &cmd->vk.cmd_queue, next);
+   p->stream_follows =
+      compute_follows ||
+      (next && fs2cs_may_follow(hk_cmd_buffer_device(cmd), next));
+
+   /* The next render pass object may have begun, but the draw is one of the
+    * subpass that ended. */
+   struct vk_render_pass *const render_pass = cmd->vk.render_pass;
+   const uint32_t subpass_idx = cmd->vk.subpass_idx;
+   cmd->vk.render_pass = p->held_render_pass;
+   cmd->vk.subpass_idx = p->held_subpass_idx;
+   hk_end_rendering(cmd);
+   cmd->vk.render_pass = render_pass;
+   cmd->vk.subpass_idx = subpass_idx;
+
+   fs2cs_record_held(cmd);
 }
 
 static bool
@@ -1274,6 +1554,8 @@ void
 hk_fs2cs_note_reads(const struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                     const struct hk_shader *vs, const struct hk_shader *fs)
 {
+   cs->fs2cs_flushed = false;
+
    /* A texel buffer or other buffer that shares memory with an attachment
     * makes the footprint of that attachment inexact (hk_image::has_va_alias),
     * and the pass that writes it flushes for that. */
@@ -1321,6 +1603,11 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       return false;
 
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   if (cmd->state.fs2cs.merge_follows) {
+      fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MERGED);
+      return false;
+   }
+
    struct hk_cs *vdm_cs = cmd->current_cs.gfx;
    const struct hk_rendering_state *render = &gfx->render;
    const unsigned rt_count = render->color_att_count;
@@ -1530,8 +1817,31 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_DRAW_SHAPE);
       return false;
    }
+   /* Determine whether we can coalesce into the open FS2CS CDM stream or must
+    * open a fresh CDM stream for this render pass replacement. */
+   const bool needs_gfx_mem = render->m5_attachments_reach_memory;
+   const uint16_t stream_kinds =
+      HK_SYNC_GFX | (needs_gfx_mem ? HK_SYNC_GFX_MEM : 0);
+
+   uint64_t read_bloom = 0;
+   uint8_t cdm_ro_stages = 0;
+   hk_fs2cs_read_img_scope(cmd, vs, fs, &read_bloom, &cdm_ro_stages);
+   if (cdm_ro_stages)
+      read_bloom |= vdm_cs->sync.read_img_bloom;
+
+   struct hk_cs *open_cs = cmd->current_cs.cs;
+   bool overlaps_open_cs = false;
+   const bool can_coalesce =
+      hk_fs2cs_cs_coalesceable(open_cs) &&
+      hk_sync_can_reuse_fs2cs_cs_bloom(cmd, vdm_cs, open_cs, read_bloom,
+                                       cdm_ro_stages, &overlaps_open_cs);
+
+   /* The dispatch saves more time in a stream with other work, so it may cover
+    * more pixels there. */
+   const bool shares_stream = can_coalesce || cmd->state.fs2cs.stream_follows;
    const uint64_t disp_px = (uint64_t)disp_w * (uint64_t)disp_h;
-   if (disp_px > hk_fs2cs_max_pixels(dev->dev.chip)) {
+   if (disp_px >
+       hk_fs2cs_max_pixels_for_stream(dev->dev.chip, shares_stream)) {
       fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_MAX_PIXELS);
       return false;
    }
@@ -1787,24 +2097,6 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    hk_root_set_device_constants(&root_copy, dev);
    memcpy(root_alloc.cpu, &root_copy, root_size);
 
-   /* Determine whether we can coalesce into the open FS2CS CDM stream or must
-    * open a fresh CDM stream for this render pass replacement. */
-   const bool needs_gfx_mem = render->m5_attachments_reach_memory;
-   const uint16_t stream_kinds =
-      HK_SYNC_GFX | (needs_gfx_mem ? HK_SYNC_GFX_MEM : 0);
-
-   uint64_t read_bloom = 0;
-   uint8_t cdm_ro_stages = 0;
-   hk_fs2cs_read_img_scope(cmd, vs, fs, &read_bloom, &cdm_ro_stages);
-   if (cdm_ro_stages)
-      read_bloom |= vdm_cs->sync.read_img_bloom;
-
-   struct hk_cs *open_cs = cmd->current_cs.cs;
-   bool overlaps_open_cs = false;
-   const bool can_coalesce =
-      hk_fs2cs_cs_coalesceable(open_cs) &&
-      hk_sync_can_reuse_fs2cs_cs_bloom(cmd, vdm_cs, open_cs, read_bloom,
-                                       cdm_ro_stages, &overlaps_open_cs);
    struct hk_cs *target_cs = NULL;
    void *dispatch_record = NULL;
 
@@ -1846,6 +2138,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       }
 
       target_cs = open_cs;
+      open_cs->fs2cs_flushed = false;
       open_cs->compute_attachments.complete = false;
       if (vdm_cs->sync.alias_image_render)
          open_cs->sync.alias_image_render = true;
@@ -1898,6 +2191,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
       }
 
       target_cs = cdm_cs;
+      cdm_cs->fs2cs_flushed = false;
       cdm_cs->compute_attachments.complete = false;
       cmd->sync.kind_override = 0;
       if (vdm_cs->sync.alias_image_render)

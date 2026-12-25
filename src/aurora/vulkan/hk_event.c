@@ -1233,6 +1233,15 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
                 cmd->current_cs.cs->memory_flush_end &&
              hk_dependency_covers_indirect_read(&pDependencyInfos[i])) {
             cmd->current_cs.cs->pending_indirect_geom_flush = true;
+            uint32_t *word =
+               (uint32_t *)((uint8_t *)cmd->current_cs.cs->current -
+                            AGX3_CDM_BARRIER_SIZE);
+            if (cmd->current_cs.cs->current ==
+                   cmd->current_cs.cs->strong_flush_end &&
+                !((uintptr_t)word & (sizeof(*word) - 1)))
+               cmd->current_cs.cs->pending_indirect_geom_word = word;
+            else
+               cmd->current_cs.cs->pending_indirect_geom_word = NULL;
          }
       }
       /* On AGX2 this boundary is an ordering dependency

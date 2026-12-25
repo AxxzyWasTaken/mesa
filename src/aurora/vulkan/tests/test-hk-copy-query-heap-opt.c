@@ -250,6 +250,26 @@ test_query_host_resets(void)
    assert(oq_counters[4] == 0);
    assert(oq_counters[6] == 0);
    assert(oq_counters[8] == 785u);
+
+   /* 4. Batched host timestamp reset (relaxed atomic stores + release fences):
+    * valid ranges become LIBAGX_QUERY_UNAVAILABLE; invalid/null/empty entries
+    * are skipped without touching neighbor slots. */
+   for (uint32_t i = 0; i < 32; ++i)
+      ts_mem[i] = 2000u + i;
+   const struct hk_ts_query_reset batch[] = {
+      { .pool = &ts_pool, .first_query = 2, .query_count = 5 },
+      { .pool = NULL, .first_query = 0, .query_count = 4 },
+      { .pool = &ts_pool, .first_query = 10, .query_count = 0 },
+      { .pool = &ts_pool, .first_query = 30, .query_count = 8 },
+      { .pool = &ts_pool, .first_query = 18, .query_count = 6 },
+   };
+   hk_host_reset_timestamp_queries(batch, ARRAY_SIZE(batch));
+   for (uint32_t i = 0; i < 32; ++i) {
+      if ((i >= 2 && i < 7) || (i >= 18 && i < 24))
+         assert(ts_mem[i] == LIBAGX_QUERY_UNAVAILABLE);
+      else
+         assert(ts_mem[i] == 2000u + i);
+   }
 }
 
 static void

@@ -347,6 +347,12 @@ struct hk_shader_info {
     * dep_ta (hk_sync.h). */
    bool reads_ubo;
 
+   /* The shader may access global/BDA memory, ray queries, atomics, or
+    * external writes not enumerated by bound descriptor-set UBO/SSBO buffers
+    * and VBO/IBO bindings. False only when positively proven on unlowered
+    * Vulkan NIR before hk_lower_nir_ex() lowers UBO/SSBOs to global loads. */
+   bool reads_global_memory;
+
    /* The shader samples, loads, stores or queries texel contents of an image
     * (any non-buffer texture instruction or image access, bindless included).
     * On G17P a render whose pre-rasterization shaders read no image does not
@@ -960,6 +966,7 @@ struct hk_api_shader {
    bool variant_flags_valid;
    bool any_variant_writes_external_memory;
    bool any_variant_uses_storage_images;
+   bool any_variant_buf_reads_unsafe;
 
    /* True when hk_cmd_bind_graphics_shader() has no slow-bind hooks to check
     * (no folded_passthrough_gs, tier0_origin, tier1_reopt, or lazy-emulation
@@ -1473,6 +1480,7 @@ void hk_shader_binary_cache_entry_unref(
    struct hk_device *dev, struct hk_shader_binary_cache_entry *entry);
 bool hk_shader_reads_external_memory(nir_shader *nir);
 bool hk_shader_reads_ubo(nir_shader *nir);
+bool hk_shader_reads_global_memory(nir_shader *nir);
 
 static inline unsigned
 hk_api_num_variants(const struct hk_api_shader *obj)

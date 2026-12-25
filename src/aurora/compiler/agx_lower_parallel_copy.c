@@ -411,14 +411,21 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
    /* Try to vectorize aligned 16-bit copies to use 32-bit operations instead */
    for (unsigned i = 0; i < ctx->entry_count; i++) {
       struct agx_copy *entry = &ctx->entries[i];
-      if (entry->src.size != AGX_SIZE_16)
+      if (entry->done || entry->src.size != AGX_SIZE_16)
          continue;
 
-      if ((entry->dest & 1) || (entry->src.value & 1))
+      if (entry->dest & 1)
+         continue;
+
+      if (entry->src.abs || entry->src.neg)
          continue;
 
       if (entry->src.type != AGX_INDEX_UNIFORM &&
-          entry->src.type != AGX_INDEX_REGISTER)
+          entry->src.type != AGX_INDEX_REGISTER &&
+          entry->src.type != AGX_INDEX_IMMEDIATE)
+         continue;
+
+      if (entry->src.type != AGX_INDEX_IMMEDIATE && (entry->src.value & 1))
          continue;
 
       unsigned next_dest = entry->dest + 1;
@@ -426,18 +433,25 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
          continue;
 
       struct agx_copy *next_copy = ctx->physreg_dest[next_dest];
-      if (!next_copy)
+      if (!next_copy || next_copy->done)
          continue;
 
       assert(next_copy->dest == next_dest && "data structure invariant");
       assert(next_copy->src.size == AGX_SIZE_16 && "unaligned copy");
 
       if (next_copy->src.type != entry->src.type ||
-          next_copy->src.memory != entry->src.memory)
+          next_copy->src.memory != entry->src.memory ||
+          next_copy->src.abs || next_copy->src.neg)
          continue;
 
-      if (next_copy->src.value != (entry->src.value + 1))
+      if (entry->src.type == AGX_INDEX_IMMEDIATE) {
+         if (entry->src.value > UINT16_MAX || next_copy->src.value > UINT16_MAX)
+            continue;
+         entry->src.value =
+            (entry->src.value & 0xffffu) | (next_copy->src.value << 16);
+      } else if (next_copy->src.value != (entry->src.value + 1)) {
          continue;
+      }
 
       /* Vectorize the copies */
       ctx->physreg_dest[next_dest] = entry;

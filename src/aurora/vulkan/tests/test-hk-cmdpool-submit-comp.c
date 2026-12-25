@@ -1815,6 +1815,7 @@ test_secondary_cmd_buffer_lifecycle(void)
    init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
    dev.cmd_dispatch.CmdSetLineWidth = mock_replay_cmd_set_line_width;
    dev.vk.command_dispatch_table = &dev.cmd_dispatch;
+   dev.vk.dispatch_table.CmdSetLineWidth = mock_replay_cmd_set_line_width;
 
    struct hk_cmd_pool pool;
    init_mock_pool(&pool, &dev);
@@ -1984,6 +1985,7 @@ test_fs2cs_secondary_contents(void)
    init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
    dev.cmd_dispatch.CmdSetLineWidth = mock_replay_cmd_set_line_width;
    dev.vk.command_dispatch_table = &dev.cmd_dispatch;
+   dev.vk.dispatch_table.CmdSetLineWidth = mock_replay_cmd_set_line_width;
 
    struct hk_cmd_pool pool;
    init_mock_pool(&pool, &dev);

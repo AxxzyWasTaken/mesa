@@ -2468,8 +2468,9 @@ agx_lower_uniform_sources(agx_context *ctx)
        * grounded on AGX3 only while its compared and selected sources stay the
        * same register. Materialize a uniform once per instruction and reuse
        * the copy for every source that named the same uniform. */
-      agx_index materialized_from[8] = {0};
-      agx_index materialized_to[8] = {0};
+      agx_index materialized_from[16] = {0};
+      agx_index materialized_to[16] = {0};
+      bool materialized_sibling[16] = {0};
       unsigned materialized = 0;
 
       agx_foreach_src(I, s) {
@@ -2483,8 +2484,10 @@ agx_lower_uniform_sources(agx_context *ctx)
             idx.abs = idx.neg = false;
             bool reused = false;
             for (unsigned m = 0; m < materialized; ++m) {
-               if (agx_is_equiv(materialized_from[m], idx) &&
-                   materialized_from[m].size == idx.size) {
+               if (!materialized_sibling[m] &&
+                   agx_is_equiv(materialized_from[m], idx) &&
+                   materialized_from[m].size == idx.size &&
+                   agx_channels(materialized_from[m]) == agx_channels(idx)) {
                   agx_replace_src(I, s, materialized_to[m]);
                   reused = true;
                   break;
@@ -2719,7 +2722,8 @@ agx_lower_uniform_sources(agx_context *ctx)
             bool reused = false;
             for (unsigned m = 0; m < materialized; ++m) {
                if (agx_is_equiv(materialized_from[m], idx) &&
-                   materialized_from[m].size == idx.size) {
+                   materialized_from[m].size == idx.size &&
+                   agx_channels(materialized_from[m]) == agx_channels(idx)) {
                   agx_index src_val = materialized_to[m];
                   if (widen_agx3b_half_uniform) {
                      agx_index wide = agx_temp(ctx, AGX_SIZE_32);
@@ -2727,6 +2731,7 @@ agx_lower_uniform_sources(agx_context *ctx)
                      src_val = wide;
                   }
                   agx_replace_src(I, s, src_val);
+                  materialized_sibling[m] = false;
                   reused = true;
                   break;
                }
@@ -2748,7 +2753,20 @@ agx_lower_uniform_sources(agx_context *ctx)
                agx_index extracted = split->dest[idx.value & 1];
                if (materialized < ARRAY_SIZE(materialized_from)) {
                   materialized_from[materialized] = idx;
-                  materialized_to[materialized++] = extracted;
+                  materialized_to[materialized] = extracted;
+                  materialized_sibling[materialized++] = false;
+               }
+               /* Cache the sibling half from the same 32-bit uniform word so
+                * another source on this instruction reading the adjacent half
+                * reuses the split directly instead of duplicating mov+split. */
+               if (agx_channels(idx) == 1 &&
+                   materialized < ARRAY_SIZE(materialized_from)) {
+                  agx_index sibling = idx;
+                  sibling.value ^= 1u;
+                  materialized_from[materialized] = sibling;
+                  materialized_to[materialized] =
+                     split->dest[sibling.value & 1];
+                  materialized_sibling[materialized++] = true;
                }
                if (widen_agx3b_half_uniform) {
                   agx_index wide = agx_temp(ctx, AGX_SIZE_32);
@@ -2762,7 +2780,8 @@ agx_lower_uniform_sources(agx_context *ctx)
                agx_replace_src(I, s, copy);
                if (materialized < ARRAY_SIZE(materialized_from)) {
                   materialized_from[materialized] = idx;
-                  materialized_to[materialized++] = copy;
+                  materialized_to[materialized] = copy;
+                  materialized_sibling[materialized++] = false;
                }
             }
          }
