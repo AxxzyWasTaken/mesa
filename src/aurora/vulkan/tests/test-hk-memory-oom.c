@@ -809,10 +809,10 @@ test_swap_zram_budget_admission(struct hk_device *dev)
    assert(alloc(dev, 64 * MIB, &mem_a) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
    assert(budget_headroom(pdev) == 1);
 
-   /* 2. With 8 GiB swap/zram free (4 GiB conservative credit -> 4.75 GiB
-    * effective -> 3.75 GiB above reserve), 64 MiB is admitted and budget
-    * reports positive headroom. */
-   fake_swap_free = 8 * gib;
+   /* 2. With 6 GiB swap/zram free (4 GiB credit -> 4.75 GiB effective ->
+    * 3.75 GiB above reserve), 64 MiB is admitted and budget reports positive
+    * headroom. */
+   fake_swap_free = 6 * gib;
    pdev->budget_sample.when_ns = 0;
    const uint64_t expected_headroom =
       vk_physical_device_heap_budget(3 * gib + 768 * MIB, 0.9f, heap->size, 0);
@@ -822,12 +822,19 @@ test_swap_zram_budget_admission(struct hk_device *dev)
    assert(meminfo_reads == 1);
 
    /* 3. Swap-backed admissions must NOT populate the 10 ms meminfo cache:
-    * dropping MemAvailable below the 128 MiB physical floor without advancing
-    * fake_now_ns must immediately refuse the next allocation and report
-    * over-budget (heapBudget < heapUsage). */
-   fake_available = 128 * MIB - 1;
-   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    * MemAvailable at 64 MiB (below the old 128 MiB cliff, typical under active
+    * zram paging on 8 GiB Macs) still admits allocations while swap is free,
+    * and dropping MemAvailable below the 16 MiB physical floor without
+    * advancing fake_now_ns must immediately refuse the next allocation and
+    * report over-budget (heapBudget < heapUsage). */
+   fake_available = 64 * MIB;
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_SUCCESS);
    assert(meminfo_reads == 2);
+   hk_FreeMemory(hk_device_to_handle(dev), mem_b, &allocator);
+   agx_bo_cache_evict_all(&dev->dev);
+   fake_available = 16 * MIB - 1;
+   assert(alloc(dev, 64 * MIB, &mem_b) == VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   assert(meminfo_reads == 3);
    pdev->budget_sample.when_ns = 0;
    assert(heap_budget(pdev) < *heap->used);
    assert(heap_budget(pdev) == 1);
@@ -844,7 +851,7 @@ test_swap_zram_budget_admission(struct hk_device *dev)
     * admission path, then check >= 4 GiB sizes so 32-bit hosts cannot truncate
     * aligned_size modulo 2^32 into 0 or a small BO. */
    set_fake_available(768 * MIB);
-   fake_swap_free = 8 * gib;
+   fake_swap_free = 6 * gib;
    bo_calls = 0;
    meminfo_reads = 0;
    assert(alloc(dev, 3 * gib + 896 * MIB, &mem_b) ==

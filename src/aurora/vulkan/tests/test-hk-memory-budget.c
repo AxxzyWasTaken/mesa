@@ -483,42 +483,56 @@ check_swap_memory_budget(void)
 
    /* Swap / RAM-backed zram active: MemAvailable < 1 GiB reserve (e.g. cold
     * anonymous pages awaiting kswapd under default watermark_scale_factor)
-    * credits half of SwapFree for ~2:1 zram overhead. */
-   assert(hk_effective_available_memory(768 * mib, 8 * gib, 16 * gib) ==
+    * credits two-thirds of SwapFree for ~2.5-3:1 zram compression. */
+   assert(hk_effective_available_memory(768 * mib, 6 * gib, 16 * gib) ==
           768 * mib + 4 * gib);
-   assert(hk_system_memory_budget_allows(256 * mib, 768 * mib, 8 * gib,
+   assert(hk_system_memory_budget_allows(256 * mib, 768 * mib, 6 * gib,
                                          16 * gib));
    assert(hk_system_memory_budget_allows(3 * gib + 768 * mib, 768 * mib,
-                                         8 * gib, 16 * gib));
+                                         6 * gib, 16 * gib));
    assert(!hk_system_memory_budget_allows(3 * gib + 768 * mib + 1, 768 * mib,
-                                          8 * gib, 16 * gib));
+                                          6 * gib, 16 * gib));
 
    /* Nearly exhausted swap still enforces the 1 GiB reserve. */
-   assert(hk_effective_available_memory(700 * mib, 512 * mib, 16 * gib) ==
+   assert(hk_effective_available_memory(700 * mib, 384 * mib, 16 * gib) ==
           956 * mib);
-   assert(!hk_system_memory_budget_allows(mib, 700 * mib, 512 * mib, 16 * gib));
-   assert(hk_effective_available_memory(700 * mib, gib, 16 * gib) ==
+   assert(!hk_system_memory_budget_allows(mib, 700 * mib, 384 * mib, 16 * gib));
+   assert(hk_effective_available_memory(700 * mib, 768 * mib, 16 * gib) ==
           1212 * mib);
-   assert(hk_system_memory_budget_allows(188 * mib, 700 * mib, gib, 16 * gib));
-   assert(!hk_system_memory_budget_allows(188 * mib + 1, 700 * mib, gib,
+   assert(hk_system_memory_budget_allows(188 * mib, 700 * mib, 768 * mib,
+                                         16 * gib));
+   assert(!hk_system_memory_budget_allows(188 * mib + 1, 700 * mib, 768 * mib,
                                           16 * gib));
 
-   /* Oversized swap (e.g. 64 GiB swap on 16 GiB RAM) is capped at half of
-    * currently occupied physical RAM so effective availability never exceeds
+   /* Oversized swap (e.g. 64 GiB swap on 16 GiB RAM) is capped at two-thirds
+    * of currently occupied physical RAM so effective availability never exceeds
     * total physical RAM. */
+   const uint64_t occ_16g = 16 * gib - 512 * mib;
    const uint64_t eff_big_swap =
       hk_effective_available_memory(512 * mib, 64 * gib, 16 * gib);
-   assert(eff_big_swap == 512 * mib + (16 * gib - 512 * mib) / 2);
+   assert(eff_big_swap ==
+          512 * mib + (occ_16g / 3) * 2 + ((occ_16g % 3) * 2) / 3);
    assert(eff_big_swap <= 16 * gib);
    assert(hk_system_memory_budget_allows(eff_big_swap - gib, 512 * mib,
                                          64 * gib, 16 * gib));
    assert(!hk_system_memory_budget_allows(eff_big_swap - gib + 1, 512 * mib,
                                           64 * gib, 16 * gib));
 
-   /* Hard physical RAM floor (reserve / 8): critically low MemAvailable
-    * withholds all swap credit even when gigabytes of swap are free. */
+   /* 8 GiB UMA system with 8 GiB zram swap under heavy Blender-style load:
+    * MemAvailable sits at 32-100 MiB while kswapd maintains wmark_low/high.
+    * Allocations succeed with abundant or partial swap free, and fail once
+    * swap is nearly exhausted or MemAvailable drops below the 16 MiB floor. */
+   const uint64_t ram_8g = 7680 * mib;
+   assert(hk_system_memory_budget_allows(512 * mib, 64 * mib, 8 * gib, ram_8g));
+   assert(hk_system_memory_budget_allows(256 * mib, 32 * mib, 2 * gib, ram_8g));
+   assert(!hk_system_memory_budget_allows(mib, 32 * mib, gib, ram_8g));
+   assert(!hk_system_memory_budget_allows(mib, 16 * mib - 1, 8 * gib, ram_8g));
+
+   /* Hard physical RAM floor (reserve / 64 = 16 MiB at the 1 GiB reserve):
+    * critically low MemAvailable withholds all swap credit even when gigabytes
+    * of swap are free. */
    const uint64_t floor_16g = gib / HK_MEMORY_PHYSICAL_FLOOR_DIV;
-   assert(floor_16g == 128 * mib);
+   assert(floor_16g == 16 * mib);
    assert(hk_effective_available_memory(floor_16g - 1, 16 * gib, 16 * gib) ==
           floor_16g - 1);
    assert(hk_effective_available_memory(floor_16g - 1, UINT64_MAX, 16 * gib) ==
@@ -528,26 +542,26 @@ check_swap_memory_budget(void)
    assert(hk_system_memory_budget_allows(HK_MEMORY_CHECK_MIN - 1,
                                          floor_16g - 1, 16 * gib, 16 * gib));
    /* At the floor, swap credit applies cleanly. */
-   assert(hk_effective_available_memory(floor_16g, 8 * gib, 16 * gib) ==
+   assert(hk_effective_available_memory(floor_16g, 6 * gib, 16 * gib) ==
           floor_16g + 4 * gib);
-   assert(hk_system_memory_budget_allows(256 * mib, floor_16g, 8 * gib,
+   assert(hk_system_memory_budget_allows(256 * mib, floor_16g, 6 * gib,
                                          16 * gib));
 
-   /* Above 50 GiB RAM, both the reserve (2%) and the floor (reserve / 8)
+   /* Above 50 GiB RAM, both the reserve (2%) and the floor (reserve / 64)
     * scale proportionally with total RAM. */
    const uint64_t reserve_128g = (128 * gib) / 50;
    const uint64_t floor_128g = reserve_128g / HK_MEMORY_PHYSICAL_FLOOR_DIV;
-   assert(floor_128g > 128 * mib);
+   assert(floor_128g > 16 * mib);
    assert(hk_effective_available_memory(floor_128g - 1, 64 * gib, 128 * gib) ==
           floor_128g - 1);
    assert(!hk_system_memory_budget_allows(mib, floor_128g - 1, 64 * gib,
                                           128 * gib));
-   assert(hk_effective_available_memory(floor_128g, 64 * gib, 128 * gib) ==
+   assert(hk_effective_available_memory(floor_128g, 48 * gib, 128 * gib) ==
           floor_128g + 32 * gib);
-   assert(hk_system_memory_budget_allows(gib, floor_128g, 64 * gib, 128 * gib));
+   assert(hk_system_memory_budget_allows(gib, floor_128g, 48 * gib, 128 * gib));
 
    /* Overflow, underflow, total_ram == 0, and avail_ram > total_ram safety. */
-   assert(hk_effective_available_memory(512 * mib, 8 * gib, 0) ==
+   assert(hk_effective_available_memory(512 * mib, 6 * gib, 0) ==
           512 * mib + 4 * gib);
    assert(hk_effective_available_memory(UINT64_MAX, UINT64_MAX, 0) ==
           UINT64_MAX);

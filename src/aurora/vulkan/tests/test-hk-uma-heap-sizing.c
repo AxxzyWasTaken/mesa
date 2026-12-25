@@ -812,8 +812,8 @@ test_swap_uma_budget(void)
    assert(heap->size == heap->capacity);
 
    /* With 8 GiB used and MemAvailable = 512 MiB (< 1 GiB reserve), swapless
-    * budget drops below usage, while 8 GiB free swap/zram provides conservative
-    * headroom (512 MiB + 4 GiB - 1 GiB = 3.5 GiB -> 90%). */
+    * budget drops below usage, while 6 GiB free swap/zram provides 2/3 credit
+    * (512 MiB + 4 GiB - 1 GiB = 3.5 GiB -> 90%). */
    usage.used[0] = GIB(8);
    fake_avail_ram_B = MIB(512);
    fake_swap_free_B = 0;
@@ -821,14 +821,16 @@ test_swap_uma_budget(void)
    assert(b.heapUsage[0] == GIB(8));
    assert(b.heapBudget[0] == GIB(8) - MIB(512));
 
-   fake_swap_free_B = GIB(8);
+   fake_swap_free_B = GIB(6);
    b = query_budget(&pdev);
    const uint64_t expected_headroom =
       vk_physical_device_heap_budget(GIB(3) + MIB(512), 0.9f, heap->size, 0);
    assert(b.heapBudget[0] == GIB(8) + expected_headroom);
 
    /* Physical RAM pressure (avail_ram / 2 <= reserve) must NOT reuse a cached
-    * budget sample within the 500 us window even when swap credit is large. */
+    * budget sample within the 500 us window even when swap credit is large.
+    * At 64 MiB (below the old 128 MiB cliff), swap credit still applies;
+    * below the 16 MiB physical floor, swap credit is withheld immediately. */
    unsigned reads_before = mem_reads;
    VkPhysicalDeviceMemoryBudgetPropertiesEXT live = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
@@ -838,11 +840,17 @@ test_swap_uma_budget(void)
       .pNext = &live,
    };
    sample_time += 1000; /* Well within 500 us TTL. */
-   fake_avail_ram_B = MIB(128) - 1;
+   fake_avail_ram_B = MIB(64);
    hk_GetPhysicalDeviceMemoryProperties2(hk_physical_device_to_handle(&pdev),
                                          &props);
    assert(mem_reads == reads_before + 1);
-   /* Below the 128 MiB physical floor, swap credit is withheld immediately. */
+   assert(live.heapBudget[0] > live.heapUsage[0]);
+
+   sample_time += 1000; /* Still within 500 us TTL. */
+   fake_avail_ram_B = MIB(16) - 1;
+   hk_GetPhysicalDeviceMemoryProperties2(hk_physical_device_to_handle(&pdev),
+                                         &props);
+   assert(mem_reads == reads_before + 2);
    assert(live.heapBudget[0] < live.heapUsage[0]);
 
    fake_swap_free_B = 0;

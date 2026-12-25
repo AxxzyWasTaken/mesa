@@ -409,6 +409,12 @@ hk_memory_reserve_for_total(uint64_t total_ram)
    return pct > HK_MEMORY_RESERVE_MIN ? pct : HK_MEMORY_RESERVE_MIN;
 }
 
+static uint64_t
+two_thirds_u64(uint64_t x)
+{
+   return (x / 3) * 2 + ((x % 3) * 2) / 3;
+}
+
 uint64_t
 hk_effective_available_memory(uint64_t avail_ram, uint64_t swap_free,
                               uint64_t total_ram)
@@ -418,11 +424,11 @@ hk_effective_available_memory(uint64_t avail_ram, uint64_t swap_free,
    if (swap_free == 0 || avail_ram < floor)
       return avail_ram;
 
-   uint64_t swap_credit = swap_free / 2;
+   uint64_t swap_credit = two_thirds_u64(swap_free);
    if (total_ram > 0) {
       const uint64_t occupied =
          total_ram > avail_ram ? total_ram - avail_ram : 0;
-      const uint64_t max_credit = occupied / 2;
+      const uint64_t max_credit = two_thirds_u64(occupied);
       if (swap_credit > max_credit)
          swap_credit = max_credit;
    }

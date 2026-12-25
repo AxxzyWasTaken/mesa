@@ -10,11 +10,13 @@
 /* Reserve max(1 GiB, 2% of RAM) of system memory for the kernel and desktop.
  * Refuse allocations of 1 MiB or more that would dip below this reserve.
  * When swap or RAM-backed zram is active, withhold swap credit whenever
- * physical MemAvailable drops below reserve / 8 (128 MiB at the 1 GiB floor).
+ * physical MemAvailable drops below reserve / 64 (16 MiB at the 1 GiB floor,
+ * below Linux kswapd's normal reclaim band on 8 GiB UMA systems while still
+ * protecting against unswappable pinned-RAM exhaustion).
  */
 #define HK_MEMORY_RESERVE_MIN        (UINT64_C(1) << 30)
 #define HK_MEMORY_CHECK_MIN          (UINT64_C(1) << 20)
-#define HK_MEMORY_PHYSICAL_FLOOR_DIV 8u
+#define HK_MEMORY_PHYSICAL_FLOOR_DIV 64u
 
 /* Cache resolved cgroup v2 hierarchy mounts for 1 s so frequent budget
  * queries skip re-parsing /proc/self/cgroup and /proc/self/mountinfo
@@ -60,10 +62,10 @@ uint64_t hk_memory_reserve_for_total(uint64_t total_ram);
 
 /* Compute effective available memory for UMA GPU budgeting and admission.
  * Preserves raw avail_ram on swapless hosts (swap_free == 0) or when physical
- * MemAvailable has dropped below the hard physical RAM floor (reserve / 8).
- * Otherwise credits at most half of swap_free (accounting for ~2:1 zram
- * compression overhead) and at most half of currently occupied physical RAM,
- * so swap credit never over-promises physical RAM. */
+ * MemAvailable has dropped below the hard physical RAM floor (reserve / 64).
+ * Otherwise credits at most two-thirds of swap_free (accounting for ~2.5-3:1
+ * zram compression overhead) and at most two-thirds of currently occupied
+ * physical RAM, so swap credit never over-promises physical RAM. */
 uint64_t hk_effective_available_memory(uint64_t avail_ram, uint64_t swap_free,
                                        uint64_t total_ram);
 
