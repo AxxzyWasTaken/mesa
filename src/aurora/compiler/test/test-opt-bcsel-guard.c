@@ -1387,6 +1387,333 @@ test_lazy_ssa_defs_after_bcsel_removal(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_guarded_bool_and_cmp_folding(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "bcsel_guard_bool_and_cmp");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+   nir_def *z = nir_channel(&b, gid, 2);
+   nir_def *e = nir_ine_imm(&b, y, 7);
+
+   /* Wrap condition in nir_op_mov to verify agx_bcsel_guard_add chases mov. */
+   nir_def *c_lt4 = nir_mov(&b, nir_ult_imm(&b, x, 4));
+
+   nir_intrinsic_instr *st_lt8, *st_and, *st_or, *st_xor, *st_eq, *st_ne;
+   nir_intrinsic_instr *st_lt2, *st_and2, *st_ieq32;
+   nir_push_if(&b, c_lt4);
+   {
+      /* No bcsel in this shader: guarded 1-bit ALUs must still simplify. */
+      st_lt8 = nir_store_agx(&b, nir_b2i32(&b, nir_ult_imm(&b, x, 8)), base,
+                             nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
+      st_and = nir_store_agx(&b, nir_b2i32(&b, nir_iand(&b, nir_ult_imm(&b, x, 8), e)),
+                             base, nir_imm_int(&b, 1),
+                             .format = PIPE_FORMAT_R32_UINT);
+      st_or = nir_store_agx(&b, nir_b2i32(&b, nir_ior(&b, nir_uge_imm(&b, x, 8), e)),
+                            base, nir_imm_int(&b, 2),
+                            .format = PIPE_FORMAT_R32_UINT);
+      st_xor = nir_store_agx(&b, nir_b2i32(&b, nir_ixor(&b, nir_ult_imm(&b, x, 8), e)),
+                             base, nir_imm_int(&b, 3),
+                             .format = PIPE_FORMAT_R32_UINT);
+      st_eq = nir_store_agx(&b, nir_b2i32(&b, nir_ieq(&b, nir_ult_imm(&b, x, 8), e)),
+                            base, nir_imm_int(&b, 4),
+                            .format = PIPE_FORMAT_R32_UINT);
+      st_ne = nir_store_agx(&b, nir_b2i32(&b, nir_ine(&b, nir_uge_imm(&b, x, 8), e)),
+                            base, nir_imm_int(&b, 5),
+                            .format = PIPE_FORMAT_R32_UINT);
+
+      /* Negatives: unproven bound, unproven iand, and 32-bit ieq. */
+      nir_def *c_lt2 = nir_ult_imm(&b, x, 2);
+      st_lt2 = nir_store_agx(&b, nir_b2i32(&b, c_lt2), base, nir_imm_int(&b, 6),
+                             .format = PIPE_FORMAT_R32_UINT);
+      st_and2 = nir_store_agx(&b, nir_b2i32(&b, nir_iand(&b, c_lt2, e)), base,
+                              nir_imm_int(&b, 7),
+                              .format = PIPE_FORMAT_R32_UINT);
+      st_ieq32 = nir_store_agx(&b, nir_b2i32(&b, nir_ieq(&b, y, z)), base,
+                               nir_imm_int(&b, 8),
+                               .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_pop_if(&b, NULL);
+
+   CHECK(agx_nir_opt_bcsel_guard(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "guarded_bool_and_cmp");
+
+   nir_alu_instr *a_lt8 = nir_def_as_alu(st_lt8->src[0].ssa);
+   CHECK(nir_src_is_const(a_lt8->src[0].src) &&
+         nir_src_as_bool(a_lt8->src[0].src));
+   CHECK(nir_def_as_alu(st_and->src[0].ssa)->src[0].src.ssa == e);
+   CHECK(nir_def_as_alu(st_or->src[0].ssa)->src[0].src.ssa == e);
+   nir_alu_instr *xor_res =
+      nir_def_as_alu(nir_def_as_alu(st_xor->src[0].ssa)->src[0].src.ssa);
+   CHECK(xor_res->op == nir_op_inot && xor_res->src[0].src.ssa == e);
+   CHECK(nir_def_as_alu(st_eq->src[0].ssa)->src[0].src.ssa == e);
+   CHECK(nir_def_as_alu(st_ne->src[0].ssa)->src[0].src.ssa == e);
+
+   CHECK(nir_def_as_alu(nir_def_as_alu(st_lt2->src[0].ssa)->src[0].src.ssa)->op ==
+         nir_op_ult);
+   CHECK(nir_def_as_alu(nir_def_as_alu(st_and2->src[0].ssa)->src[0].src.ssa)->op ==
+         nir_op_iand);
+   CHECK(nir_def_as_alu(nir_def_as_alu(st_ieq32->src[0].ssa)->src[0].src.ssa)->op ==
+         nir_op_ieq);
+   ralloc_free(b.shader);
+}
+
+static void
+test_float_abs_and_neg_bound_implications(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "bcsel_guard_float_abs_neg");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *fx = nir_u2f32(&b, nir_channel(&b, gid, 0));
+   nir_def *a = nir_channel(&b, gid, 1);
+   nir_def *c = nir_channel(&b, gid, 2);
+   nir_def *ax = nir_fabs(&b, fx);
+   nir_def *nx = nir_fneg(&b, fx);
+
+   nir_intrinsic_instr *st_abs_lt1, *st_abs_ge_m05, *st_abs_lt_m05;
+   nir_intrinsic_instr *st_else_eq0, *st_else_ne0, *st_else_lt0;
+   nir_push_if(&b, nir_flt_imm(&b, ax, 0.5f));
+   {
+      st_abs_lt1 =
+         nir_store_agx(&b, nir_bcsel(&b, nir_flt_imm(&b, fx, 1.0f), a, c), base,
+                       nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
+      st_abs_ge_m05 =
+         nir_store_agx(&b, nir_bcsel(&b, nir_fge_imm(&b, fx, -0.5f), a, c),
+                       base, nir_imm_int(&b, 1),
+                       .format = PIPE_FORMAT_R32_UINT);
+      st_abs_lt_m05 =
+         nir_store_agx(&b, nir_bcsel(&b, nir_flt_imm(&b, fx, -0.5f), a, c),
+                       base, nir_imm_int(&b, 2),
+                       .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_push_else(&b, NULL);
+   {
+      /* !(|x| < 0.5): x is NaN or |x| >= 0.5 -> x == 0 is false, x != 0 is true,
+       * x < 0 is unknown. */
+      st_else_eq0 =
+         nir_store_agx(&b, nir_bcsel(&b, nir_feq_imm(&b, fx, 0.0f), a, c), base,
+                       nir_imm_int(&b, 3), .format = PIPE_FORMAT_R32_UINT);
+      st_else_ne0 =
+         nir_store_agx(&b, nir_bcsel(&b, nir_fneu_imm(&b, fx, 0.0f), a, c),
+                       base, nir_imm_int(&b, 4),
+                       .format = PIPE_FORMAT_R32_UINT);
+      st_else_lt0 =
+         nir_store_agx(&b, nir_bcsel(&b, nir_flt_imm(&b, fx, 0.0f), a, c), base,
+                       nir_imm_int(&b, 5), .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_pop_if(&b, NULL);
+
+   /* x -> |x| and fneg canonicalization (including NaN-safe else branch). */
+   nir_intrinsic_instr *st_gt1_abs_lt05, *st_gt1_abs_ge1, *st_gt1_neg, *st_gt1_nabs;
+   nir_intrinsic_instr *st_lt1_abs_lt2, *st_ge1_abs_lt05, *st_ge1_abs_ge05;
+   nir_push_if(&b, nir_flt(&b, nir_imm_float(&b, 1.0f), fx));
+   {
+      st_gt1_abs_lt05 =
+         nir_store_agx(&b, nir_bcsel(&b, nir_flt_imm(&b, ax, 0.5f), a, c), base,
+                       nir_imm_int(&b, 6), .format = PIPE_FORMAT_R32_UINT);
+      st_gt1_abs_ge1 =
+         nir_store_agx(&b, nir_bcsel(&b, nir_fge_imm(&b, ax, 1.0f), a, c), base,
+                       nir_imm_int(&b, 7), .format = PIPE_FORMAT_R32_UINT);
+      st_gt1_neg =
+         nir_store_agx(&b, nir_bcsel(&b, nir_flt_imm(&b, nx, -0.5f), a, c),
+                       base, nir_imm_int(&b, 8),
+                       .format = PIPE_FORMAT_R32_UINT);
+      st_gt1_nabs =
+         nir_store_agx(&b,
+                       nir_bcsel(&b, nir_flt_imm(&b, nir_fneg(&b, ax), -0.5f),
+                                 a, c),
+                       base, nir_imm_int(&b, 9),
+                       .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_push_if(&b, nir_flt_imm(&b, fx, 1.0f));
+   {
+      /* Negative: x < 1.0 does not bound |x| (x may be -10.0). */
+      st_lt1_abs_lt2 =
+         nir_store_agx(&b, nir_bcsel(&b, nir_flt_imm(&b, ax, 2.0f), a, c), base,
+                       nir_imm_int(&b, 10), .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_push_else(&b, NULL);
+   {
+      /* !(x < 1.0): x >= 1.0 or NaN -> |x| < 0.5 is false even for NaN,
+       * while |x| >= 0.5 must NOT fold because NaN makes it false. */
+      st_ge1_abs_lt05 =
+         nir_store_agx(&b, nir_bcsel(&b, nir_flt_imm(&b, ax, 0.5f), a, c), base,
+                       nir_imm_int(&b, 11), .format = PIPE_FORMAT_R32_UINT);
+      st_ge1_abs_ge05 =
+         nir_store_agx(&b, nir_bcsel(&b, nir_fge_imm(&b, ax, 0.5f), a, c), base,
+                       nir_imm_int(&b, 12), .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_pop_if(&b, NULL);
+
+   /* Negative-bound fact: x < -2.0 => 1.0 < |x|; -x < -1.0 => x >= 0.5. */
+   nir_intrinsic_instr *st_ltm2_abs, *st_neg_fact;
+   nir_push_if(&b, nir_flt_imm(&b, fx, -2.0f));
+   {
+      st_ltm2_abs =
+         nir_store_agx(&b,
+                       nir_bcsel(&b, nir_flt(&b, nir_imm_float(&b, 1.0f), ax),
+                                 a, c),
+                       base, nir_imm_int(&b, 13),
+                       .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_push_if(&b, nir_flt_imm(&b, nx, -1.0f));
+   {
+      st_neg_fact =
+         nir_store_agx(&b, nir_bcsel(&b, nir_fge_imm(&b, fx, 0.5f), a, c), base,
+                       nir_imm_int(&b, 14), .format = PIPE_FORMAT_R32_UINT);
+   }
+   nir_pop_if(&b, NULL);
+
+   CHECK(agx_nir_opt_bcsel_guard(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "float_abs_neg");
+
+   CHECK(st_abs_lt1->src[0].ssa == a);
+   CHECK(st_abs_ge_m05->src[0].ssa == a);
+   CHECK(st_abs_lt_m05->src[0].ssa == c);
+   CHECK(st_else_eq0->src[0].ssa == c);
+   CHECK(st_else_ne0->src[0].ssa == a);
+   CHECK(nir_def_is_alu(st_else_lt0->src[0].ssa) &&
+         nir_def_as_alu(st_else_lt0->src[0].ssa)->op == nir_op_bcsel);
+
+   CHECK(st_gt1_abs_lt05->src[0].ssa == c);
+   CHECK(st_gt1_abs_ge1->src[0].ssa == a);
+   CHECK(st_gt1_neg->src[0].ssa == a);
+   CHECK(st_gt1_nabs->src[0].ssa == a);
+   CHECK(nir_def_is_alu(st_lt1_abs_lt2->src[0].ssa) &&
+         nir_def_as_alu(st_lt1_abs_lt2->src[0].ssa)->op == nir_op_bcsel);
+   CHECK(st_ge1_abs_lt05->src[0].ssa == c);
+   CHECK(nir_def_is_alu(st_ge1_abs_ge05->src[0].ssa) &&
+         nir_def_as_alu(st_ge1_abs_ge05->src[0].ssa)->op == nir_op_bcsel);
+   CHECK(st_ltm2_abs->src[0].ssa == a);
+   CHECK(st_neg_fact->src[0].ssa == a);
+   ralloc_free(b.shader);
+}
+
+static void
+test_aligned_cmp_phi_loop_iv_and_merge(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "aligned_cmp_phi");
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *y = nir_channel(&b, gid, 1);
+
+   /* 1. Acyclic merge phi: both arms are 0 mod 4. */
+   nir_push_if(&b, nir_ine_imm(&b, x, 0));
+   nir_def *even_t = nir_ishl_imm(&b, x, 2);
+   nir_block *then_blk = nir_cursor_current_block(b.cursor);
+   nir_push_else(&b, NULL);
+   nir_def *even_e = nir_iadd_imm(&b, nir_ishl_imm(&b, y, 2), 4);
+   nir_block *else_blk = nir_cursor_current_block(b.cursor);
+   nir_pop_if(&b, NULL);
+
+   nir_block *merge_blk = nir_cursor_current_block(b.cursor);
+   nir_phi_instr *mphi = nir_phi_instr_create(b.shader);
+   nir_def_init(&mphi->instr, &mphi->def, 1, 32);
+   nir_phi_instr_add_src(mphi, then_blk, even_t);
+   nir_phi_instr_add_src(mphi, else_blk, even_e);
+   nir_instr_insert(nir_before_block(merge_blk), &mphi->instr);
+   b.cursor = nir_after_phis(merge_blk);
+   nir_intrinsic_instr *st_merge =
+      nir_store_agx(&b, nir_b2i32(&b, nir_ieq_imm(&b, &mphi->def, 2)), base,
+                    nir_imm_int(&b, 0), .format = PIPE_FORMAT_R32_UINT);
+
+   /* 2. Loop IV phis:
+    *   - iv4 = phi(0, iv4 + 4)      -> 0 mod 4 (positive)
+    *   - iv_sub = phi(1, iv_sub - 2)-> 1 mod 2 (positive)
+    *   - iv_odd = phi(0, iv_odd + 3)-> no invariant parity (negative)
+    *   - iv_rsub = phi(1, 4 - iv_rsub) -> reversed sub alternates 1/3 (negative)
+    */
+   nir_def *c0 = nir_imm_int(&b, 0);
+   nir_def *c1 = nir_imm_int(&b, 1);
+   nir_block *pre = nir_cursor_current_block(b.cursor);
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *hdr = nir_loop_first_block(loop);
+
+   nir_phi_instr *iv4 = nir_phi_instr_create(b.shader);
+   nir_def_init(&iv4->instr, &iv4->def, 1, 32);
+   nir_phi_instr *iv_sub = nir_phi_instr_create(b.shader);
+   nir_def_init(&iv_sub->instr, &iv_sub->def, 1, 32);
+   nir_phi_instr *iv_odd = nir_phi_instr_create(b.shader);
+   nir_def_init(&iv_odd->instr, &iv_odd->def, 1, 32);
+   nir_phi_instr *iv_rsub = nir_phi_instr_create(b.shader);
+   nir_def_init(&iv_rsub->instr, &iv_rsub->def, 1, 32);
+
+   b.cursor = nir_before_block(hdr);
+
+   nir_intrinsic_instr *st_iv4_eq =
+      nir_store_agx(&b, nir_b2i32(&b, nir_ieq_imm(&b, &iv4->def, 1)), base,
+                    nir_imm_int(&b, 1), .format = PIPE_FORMAT_R32_UINT);
+   nir_def *c_iv4_lt = nir_ilt_imm(&b, &iv4->def, 5);
+   nir_store_agx(&b, nir_b2i32(&b, c_iv4_lt), base, nir_imm_int(&b, 2),
+                 .format = PIPE_FORMAT_R32_UINT);
+   nir_intrinsic_instr *st_sub_eq =
+      nir_store_agx(&b, nir_b2i32(&b, nir_ieq_imm(&b, &iv_sub->def, 2)), base,
+                    nir_imm_int(&b, 3), .format = PIPE_FORMAT_R32_UINT);
+   nir_intrinsic_instr *st_odd_eq =
+      nir_store_agx(&b, nir_b2i32(&b, nir_ieq_imm(&b, &iv_odd->def, 1)), base,
+                    nir_imm_int(&b, 4), .format = PIPE_FORMAT_R32_UINT);
+   nir_intrinsic_instr *st_rsub_eq =
+      nir_store_agx(&b, nir_b2i32(&b, nir_ieq_imm(&b, &iv_rsub->def, 3)), base,
+                    nir_imm_int(&b, 5), .format = PIPE_FORMAT_R32_UINT);
+
+   nir_def *n_iv4 = nir_iadd_imm(&b, &iv4->def, 4);
+   nir_def *n_sub = nir_isub(&b, &iv_sub->def, nir_imm_int(&b, 2));
+   nir_def *n_odd = nir_iadd_imm(&b, &iv_odd->def, 3);
+   nir_def *n_rsub = nir_isub(&b, nir_imm_int(&b, 4), &iv_rsub->def);
+
+   nir_push_if(&b, nir_uge_imm(&b, n_iv4, 64));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+   nir_block *latch = nir_cursor_current_block(b.cursor);
+
+   nir_phi_instr_add_src(iv4, pre, c0);
+   nir_phi_instr_add_src(iv4, latch, n_iv4);
+   nir_phi_instr_add_src(iv_sub, pre, c1);
+   nir_phi_instr_add_src(iv_sub, latch, n_sub);
+   nir_phi_instr_add_src(iv_odd, pre, c0);
+   nir_phi_instr_add_src(iv_odd, latch, n_odd);
+   nir_phi_instr_add_src(iv_rsub, pre, c1);
+   nir_phi_instr_add_src(iv_rsub, latch, n_rsub);
+   nir_instr_insert(nir_before_block(hdr), &iv4->instr);
+   nir_instr_insert(nir_before_block(hdr), &iv_sub->instr);
+   nir_instr_insert(nir_before_block(hdr), &iv_odd->instr);
+   nir_instr_insert(nir_before_block(hdr), &iv_rsub->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "aligned_cmp_phi before");
+   CHECK(agx_nir_opt_aligned_cmp(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "aligned_cmp_phi after");
+
+   nir_alu_instr *m_b2i = nir_def_as_alu(st_merge->src[0].ssa);
+   CHECK(nir_src_is_const(m_b2i->src[0].src) &&
+         !nir_src_as_bool(m_b2i->src[0].src));
+   nir_alu_instr *iv4_b2i = nir_def_as_alu(st_iv4_eq->src[0].ssa);
+   CHECK(nir_src_is_const(iv4_b2i->src[0].src) &&
+         !nir_src_as_bool(iv4_b2i->src[0].src));
+   CHECK(nir_src_as_int(nir_def_as_alu(c_iv4_lt)->src[1].src) == 8);
+   nir_alu_instr *sub_b2i = nir_def_as_alu(st_sub_eq->src[0].ssa);
+   CHECK(nir_src_is_const(sub_b2i->src[0].src) &&
+         !nir_src_as_bool(sub_b2i->src[0].src));
+   CHECK(nir_def_as_alu(nir_def_as_alu(st_odd_eq->src[0].ssa)->src[0].src.ssa)->op ==
+         nir_op_ieq);
+   CHECK(nir_def_as_alu(nir_def_as_alu(st_rsub_eq->src[0].ssa)->src[0].src.ssa)->op ==
+         nir_op_ieq);
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -1425,6 +1752,9 @@ main(void)
    test_large_block_span_heap_fallback();
    test_conflicting_and_non_conflicting_merge();
    test_lazy_ssa_defs_after_bcsel_removal();
+   test_guarded_bool_and_cmp_folding();
+   test_float_abs_and_neg_bound_implications();
+   test_aligned_cmp_phi_loop_iv_and_merge();
    if (failures) {
       fprintf(stderr, "test-opt-bcsel-guard: %u failure(s)\n", failures);
       return EXIT_FAILURE;

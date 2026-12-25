@@ -1483,6 +1483,21 @@ mark_ordinary_only(struct const_table *constants, const agx_instr *I,
    }
 }
 
+static bool
+rodata_range_overlaps_hole(unsigned start, unsigned len,
+                           const uint16_t *half_holes, unsigned hole_head,
+                           unsigned hole_tail)
+{
+   const unsigned end = start + len;
+   for (unsigned h = hole_head; h < hole_tail; ++h) {
+      if (half_holes[h] >= end)
+         break;
+      if (half_holes[h] >= start)
+         return true;
+   }
+   return false;
+}
+
 static void
 pass(agx_context *ctx, bool late_m5_float)
 {
@@ -1661,20 +1676,23 @@ pass(agx_context *ctx, bool late_m5_float)
                uint64_t val = values[v];
                enum agx_size sz = I->src[s].size;
                bool clear_mod = false;
-               if (constant_use_accepts_uniform(ctx, I, s, probe_uniform, sz,
+               const unsigned use_probe =
+                  ALIGN_POT(probe_uniform, agx_size_align_16(sz));
+               if (constant_use_accepts_uniform(ctx, I, s, use_probe, sz,
                                                 block_in_loop)) {
                   record_ssa_use(&constants, ssa_to_entry, values, v, sz,
                                  weight);
                   constants.entries[ssa_to_entry[v]].ordinary_only |=
-                     !late_round_takes_use(ctx, I, s, probe_uniform,
+                     !late_round_takes_use(ctx, I, s, use_probe,
                                            block_in_loop);
                } else if (agx3_effective_float_const(ctx, I, s, val,
                                                      block_in_loop, &val, &sz,
-                                                     &clear_mod) &&
-                          constant_use_accepts_uniform_effective(
-                             ctx, I, s, probe_uniform, sz, clear_mod,
-                             block_in_loop)) {
-                  record_use_val(&constants, val, sz, weight);
+                                                     &clear_mod)) {
+                  const unsigned eff_probe =
+                     ALIGN_POT(probe_uniform, agx_size_align_16(sz));
+                  if (constant_use_accepts_uniform_effective(
+                         ctx, I, s, eff_probe, sz, clear_mod, block_in_loop))
+                     record_use_val(&constants, val, sz, weight);
                }
             }
          }
@@ -1727,23 +1745,26 @@ pass(agx_context *ctx, bool late_m5_float)
          (info->align_16 == 1 && (info->value >> 16) != 0) ||
          (info->align_16 == 2 && (info->value >> 32) != 0);
 
-      /* In the late M5 round, reuse constants already uploaded in rodata from
-       * the ordinary round before allocating new uniform slots. When rodata
-       * started empty and every entry placed so far shares info->align_16
-       * (with no upper-bit truncation), unique 64-bit table keys cannot match
-       * any aligned slot, so skip the O(N) scan. */
+      /* Reuse aligned sub-words or cross-width matches already placed in
+       * rodata before allocating new uniform slots (both in the ordinary round
+       * across AGX2..AGX3 and in the late AGX3 round). When rodata started
+       * empty and every entry placed so far shares info->align_16 (with no
+       * upper-bit truncation), unique 64-bit table keys cannot match any
+       * aligned slot, so skip the O(N) scan. Never alias an active unfilled
+       * alignment hole that a later constant may overwrite. */
       const bool skip_reuse_scan =
          !had_initial_rodata && !placed_upper_bits && !info_upper_bits &&
          placed_width_mask == (1u << info->align_16);
-      if (late_m5_float && ctx->out->rodata.size_16 && !skip_reuse_scan) {
+      if (ctx->out->rodata.size_16 && !skip_reuse_scan) {
          const unsigned base = ctx->out->rodata.base_uniform;
          const unsigned size_16 = ctx->out->rodata.size_16;
+         const unsigned align = info->align_16;
+         const unsigned k_start = ALIGN_POT(base, align) - base;
          bool reused = false;
-         for (unsigned k = 0; k + info->align_16 <= size_16;
-              k += info->align_16) {
-            if (((base + k) & (info->align_16 - 1)) == 0 &&
-                memcmp(&ctx->rodata[k], &info->value, info->align_16 * 2) ==
-                   0) {
+         for (unsigned k = k_start; k + align <= size_16; k += align) {
+            if (!rodata_range_overlaps_hole(base + k, align, half_holes,
+                                            hole_head, hole_tail) &&
+                memcmp(&ctx->rodata[k], &info->value, align * 2) == 0) {
                info->uniform = base + k;
                info->promoted = true;
                reused = true;
@@ -1756,6 +1777,8 @@ pass(agx_context *ctx, bool late_m5_float)
 
       if (has_rodata && info->align_16 == 1 && hole_head < hole_tail) {
          unsigned uniform = half_holes[hole_head++];
+         if (hole_head == hole_tail)
+            hole_head = hole_tail = 0;
          info->uniform = uniform;
          info->promoted = true;
          unsigned uniform_offs = uniform - ctx->out->rodata.base_uniform;
@@ -1764,6 +1787,34 @@ pass(agx_context *ctx, bool late_m5_float)
          placed_width_mask |= 1u << info->align_16;
          placed_upper_bits |= info_upper_bits;
          continue;
+      }
+
+      if (has_rodata && info->align_16 == 2 && hole_head + 1 < hole_tail) {
+         bool packed = false;
+         for (unsigned h = hole_head; h + 1 < hole_tail; ++h) {
+            if ((half_holes[h] & 1u) == 0 &&
+                half_holes[h + 1] == half_holes[h] + 1u) {
+               unsigned uniform = half_holes[h];
+               if (h + 2 < hole_tail) {
+                  memmove(&half_holes[h], &half_holes[h + 2],
+                          (hole_tail - h - 2) * sizeof(half_holes[0]));
+               }
+               hole_tail -= 2;
+               if (hole_head == hole_tail)
+                  hole_head = hole_tail = 0;
+               info->uniform = uniform;
+               info->promoted = true;
+               unsigned uniform_offs = uniform - ctx->out->rodata.base_uniform;
+               assert(uniform_offs + 2 <= ARRAY_SIZE(ctx->rodata));
+               memcpy(&ctx->rodata[uniform_offs], &info->value, 4);
+               placed_width_mask |= 1u << info->align_16;
+               placed_upper_bits |= info_upper_bits;
+               packed = true;
+               break;
+            }
+         }
+         if (packed)
+            continue;
       }
 
       /* Try to assign a uniform */
@@ -1786,9 +1837,11 @@ pass(agx_context *ctx, bool late_m5_float)
          ctx->out->rodata.base_uniform = uniform;
          has_rodata = true;
       } else {
-         for (unsigned h = prev_count;
-              h < uniform && hole_tail < ARRAY_SIZE(half_holes); ++h)
-            half_holes[hole_tail++] = (uint16_t)h;
+         for (unsigned h = prev_count; h < uniform; ++h) {
+            ctx->rodata[h - ctx->out->rodata.base_uniform] = 0;
+            if (hole_tail < ARRAY_SIZE(half_holes))
+               half_holes[hole_tail++] = (uint16_t)h;
+         }
       }
 
       info->uniform = uniform;

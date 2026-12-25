@@ -334,6 +334,99 @@ agx_float_const_is_subnormal(nir_scalar c)
    }
 }
 
+static void
+agx_canon_float_neg(nir_scalar *var, double *c, uint8_t *mask, bool *swapped)
+{
+   while (nir_scalar_is_alu(*var) && nir_scalar_alu_op(*var) == nir_op_fneg) {
+      *var = nir_scalar_chase_movs(nir_scalar_chase_alu_src(*var, 0));
+      *c = -(*c);
+      if (mask)
+         *mask = agx_swap_cmp_mask(*mask);
+      if (swapped)
+         *swapped = !*swapped;
+   }
+}
+
+static uint8_t
+agx_compare_float_interval(double lo, bool lo_inc, double hi, bool hi_inc,
+                           double cq)
+{
+   uint8_t m = 0;
+   if (lo < cq)
+      m |= 0x1u;
+   if ((lo < cq || (lo_inc && lo == cq)) && (cq < hi || (hi_inc && cq == hi)))
+      m |= 0x2u;
+   if (hi > cq)
+      m |= 0x4u;
+   return m;
+}
+
+/* Project a 4-bit IEEE-754 relation mask for (|x| vs cf) onto (x vs cq). */
+static uint8_t
+agx_project_abs_to_var_float(uint8_t fmask, double cf, double cq)
+{
+   if (cf < 0.0)
+      fmask &= (0x4u | 0x8u);
+   else if (cf == 0.0)
+      fmask &= ~0x1u;
+   if (cf == INFINITY)
+      fmask &= ~0x4u;
+
+   uint8_t qmask = fmask & 0x8u;
+   if (fmask & 0x1u) {
+      /* |x| < cf (cf > 0): x in (-cf, +cf). */
+      qmask |= agx_compare_float_interval(-cf, false, cf, false, cq);
+   }
+   if (fmask & 0x2u) {
+      /* |x| == cf (cf >= 0): x in {-cf, +cf}. */
+      qmask |= agx_compare_float_interval(cf, true, cf, true, cq);
+      qmask |= agx_compare_float_interval(-cf, true, -cf, true, cq);
+   }
+   if (fmask & 0x4u) {
+      /* |x| > cf (cf < +Inf). */
+      if (cf < 0.0) {
+         qmask |= agx_compare_float_interval(-INFINITY, true, INFINITY, true,
+                                             cq);
+      } else {
+         qmask |= agx_compare_float_interval(-INFINITY, true, -cf, false, cq);
+         qmask |= agx_compare_float_interval(cf, false, INFINITY, true, cq);
+      }
+   }
+   return qmask;
+}
+
+/* Project a 4-bit IEEE-754 relation mask for (x vs cf) onto (|x| vs cq). */
+static uint8_t
+agx_project_var_to_abs_float(uint8_t fmask, double cf, double cq)
+{
+   if (cf == -INFINITY)
+      fmask &= ~0x1u;
+   if (cf == INFINITY)
+      fmask &= ~0x4u;
+
+   uint8_t qmask = fmask & 0x8u;
+   if (fmask & 0x1u) {
+      /* x < cf: |x| in (-cf, +Inf] if cf <= 0, else [0, +Inf]. */
+      if (cf <= 0.0)
+         qmask |= agx_compare_float_interval(-cf, false, INFINITY, true, cq);
+      else
+         qmask |= agx_compare_float_interval(0.0, true, INFINITY, true, cq);
+   }
+   if (fmask & 0x2u) {
+      /* x == cf: |x| == fabs(cf). */
+      const double acf = fabs(cf);
+      qmask |= agx_compare_float_interval(acf, true, acf, true, cq);
+   }
+   if (fmask & 0x4u) {
+      /* x > cf: |x| in (cf, +Inf] if cf >= 0, else [0, +Inf]. */
+      if (cf >= 0.0)
+         qmask |= agx_compare_float_interval(cf, false, INFINITY, true, cq);
+      else
+         qmask |= agx_compare_float_interval(0.0, true, INFINITY, true, cq);
+   }
+   return qmask;
+}
+
 /* Project a 4-bit IEEE-754 relation mask (preserving UNORDERED/NaN bit 0x8)
  * for (x vs cf) onto (x vs cq) for non-NaN constants cf and cq. */
 static uint8_t
@@ -450,7 +543,6 @@ agx_bcsel_guard_lookup_cmp(const struct agx_bcsel_guard_set *set,
       nir_scalar fvar = {0}, fconst = {0};
       bool f_swapped = false;
       if (!agx_split_var_const(flhs, frhs, &fvar, &fconst, &f_swapped) ||
-          !nir_scalar_equal(fvar, qvar) ||
           fconst.def->bit_size != qconst.def->bit_size)
          continue;
 
@@ -461,17 +553,53 @@ agx_bcsel_guard_lookup_cmp(const struct agx_bcsel_guard_set *set,
          if (agx_float_const_is_subnormal(fconst) ||
              agx_float_const_is_subnormal(qconst))
             continue;
-         const double cf = nir_scalar_as_float(fconst);
-         const double cq = nir_scalar_as_float(qconst);
+         double cf = nir_scalar_as_float(fconst);
+         double cq = nir_scalar_as_float(qconst);
          if (isnan(cf) || isnan(cq))
             continue;
-         uint8_t qmask = agx_project_float_const_cmp(fmask, cf, cq);
-         if (q_swapped)
+
+         nir_scalar f_canon = fvar;
+         nir_scalar q_canon = qvar;
+         bool q_flip = q_swapped;
+         agx_canon_float_neg(&f_canon, &cf, &fmask, NULL);
+         agx_canon_float_neg(&q_canon, &cq, NULL, &q_flip);
+
+         const bool f_abs = nir_scalar_is_alu(f_canon) &&
+                            nir_scalar_alu_op(f_canon) == nir_op_fabs;
+         const bool q_abs = nir_scalar_is_alu(q_canon) &&
+                            nir_scalar_alu_op(q_canon) == nir_op_fabs;
+         uint8_t qmask;
+         if (nir_scalar_equal(f_canon, q_canon)) {
+            if (f_abs) {
+               if (cf < 0.0)
+                  fmask &= (0x4u | 0x8u);
+               else if (cf == 0.0)
+                  fmask &= ~0x1u;
+            }
+            qmask = agx_project_float_const_cmp(fmask, cf, cq);
+         } else if (f_abs && !q_abs &&
+                    nir_scalar_equal(
+                       nir_scalar_chase_movs(nir_scalar_chase_alu_src(f_canon, 0)),
+                       q_canon)) {
+            qmask = agx_project_abs_to_var_float(fmask, cf, cq);
+         } else if (!f_abs && q_abs &&
+                    nir_scalar_equal(
+                       f_canon,
+                       nir_scalar_chase_movs(nir_scalar_chase_alu_src(q_canon, 0)))) {
+            qmask = agx_project_var_to_abs_float(fmask, cf, cq);
+         } else {
+            continue;
+         }
+
+         if (q_flip)
             qmask = agx_swap_cmp_mask(qmask);
          possible &= qmask;
          any_ordered_fact = true;
          continue;
       }
+
+      if (!nir_scalar_equal(fvar, qvar))
+         continue;
 
       const unsigned bits = qconst.def->bit_size;
       if (bits < 1 || bits > 64)
@@ -559,14 +687,14 @@ agx_bcsel_guard_lookup_depth(const struct agx_bcsel_guard_set *set,
        cond->num_components != 1)
       return false;
 
-   if (agx_bcsel_guard_lookup_raw(set, cond, val))
-      return true;
-
    nir_instr *ci = nir_def_instr((nir_def *)cond);
    if (ci->type == nir_instr_type_load_const) {
       *val = nir_instr_as_load_const(ci)->value[0].b;
       return true;
    }
+
+   if (agx_bcsel_guard_lookup_raw(set, cond, val))
+      return true;
 
    if (ci->type != nir_instr_type_alu)
       return false;
@@ -699,6 +827,16 @@ agx_bcsel_guard_add(struct agx_bcsel_guard_set *set, const nir_def *cond,
        cond->num_components != 1)
       return;
 
+   nir_instr *def_instr = nir_def_instr((nir_def *)cond);
+   if (def_instr->type == nir_instr_type_load_const) {
+      if (nir_instr_as_load_const(def_instr)->value[0].b != val)
+         set->conflicting = true;
+      return;
+   }
+
+   if (cond->index >= (1u << 31))
+      return;
+
    bool known;
    if (agx_bcsel_guard_lookup_raw(set, cond, &known)) {
       /* A contradictory guard describes an unobservable use. Don't pick
@@ -713,13 +851,18 @@ agx_bcsel_guard_add(struct agx_bcsel_guard_set *set, const nir_def *cond,
 
    set->facts[set->count++] = (cond->index << 1) | (uint32_t)val;
 
-   nir_instr *def_instr = nir_def_instr((nir_def *)cond);
    if (depth >= AGX_BCSEL_GUARD_MAX_DEPTH ||
        def_instr->type != nir_instr_type_alu)
       return;
 
    const nir_alu_instr *alu = nir_instr_as_alu(def_instr);
    switch (alu->op) {
+   case nir_op_mov:
+      if (alu->src[0].src.ssa->bit_size == 1 &&
+          alu->src[0].src.ssa->num_components == 1) {
+         agx_bcsel_guard_add(set, alu->src[0].src.ssa, val, depth + 1);
+      }
+      break;
    case nir_op_inot:
       if (alu->src[0].src.ssa->bit_size == 1 &&
           alu->src[0].src.ssa->num_components == 1) {
@@ -874,9 +1017,12 @@ agx_collect_cf_guards(nir_block *block, struct agx_bcsel_guard_set *out)
 }
 
 static bool
-impl_has_candidate_bcsel(nir_function_impl *impl)
+impl_has_candidate(nir_function_impl *impl)
 {
    nir_foreach_block(block, impl) {
+      if (block->cf_node.parent &&
+          block->cf_node.parent->type == nir_cf_node_if)
+         return true;
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_alu)
             continue;
@@ -888,13 +1034,33 @@ impl_has_candidate_bcsel(nir_function_impl *impl)
    return false;
 }
 
+static inline bool
+agx_is_scalar_bool_binop(const nir_alu_instr *alu)
+{
+   if (alu->def.bit_size != 1 || alu->def.num_components != 1)
+      return false;
+   switch (alu->op) {
+   case nir_op_iand:
+   case nir_op_ior:
+   case nir_op_ixor:
+   case nir_op_ieq:
+   case nir_op_ine:
+      return alu->src[0].src.ssa->bit_size == 1 &&
+             alu->src[0].src.ssa->num_components == 1 &&
+             alu->src[1].src.ssa->bit_size == 1 &&
+             alu->src[1].src.ssa->num_components == 1;
+   default:
+      return false;
+   }
+}
+
 bool
 agx_nir_opt_bcsel_guard(nir_shader *nir)
 {
    bool progress = false;
 
    nir_foreach_function_impl(impl, nir) {
-      if (!impl_has_candidate_bcsel(impl)) {
+      if (!impl_has_candidate(impl)) {
          nir_no_progress(impl);
          continue;
       }
@@ -938,12 +1104,17 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
             last = alu->def.index;
             candidate |= agx_has_scalar_guard(alu) || agx_bcsel_arms_equal(alu);
             if (!candidate && cf_guards.count > 0) {
-               unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
-               for (unsigned s = 0; s < num_inputs; ++s) {
-                  if (nir_def_is_alu(alu->src[s].src.ssa) &&
-                      agx_has_scalar_guard(nir_def_as_alu(alu->src[s].src.ssa))) {
-                     candidate = true;
-                     break;
+               if (alu->def.bit_size == 1 && alu->def.num_components == 1) {
+                  candidate = true;
+               } else {
+                  unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
+                  for (unsigned s = 0; s < num_inputs; ++s) {
+                     if (nir_def_is_alu(alu->src[s].src.ssa) &&
+                         agx_has_scalar_guard(
+                            nir_def_as_alu(alu->src[s].src.ssa))) {
+                        candidate = true;
+                        break;
+                     }
                   }
                }
             }
@@ -1171,7 +1342,12 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                break;
          }
 
-         /* A forward walk eliminates proven selects before their users. */
+         /* A forward walk eliminates proven selects and proven 1-bit scalar
+          * comparisons/booleans before their users. Track surviving 1-bit
+          * boolean binops for a second partial-simplification pass so non-const
+          * rewrites never disturb precomputed guard sets during Pass 1.
+          */
+         bool has_bool_binop = false;
          nir_foreach_instr_safe(instr, block) {
             if (instr->type != nir_instr_type_alu)
                continue;
@@ -1213,10 +1389,26 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                   impl_progress = true;
                   continue;
                }
+            } else if (!g->conflicting && alu->def.bit_size == 1 &&
+                       alu->def.num_components == 1 &&
+                       !nir_def_is_unused(&alu->def)) {
+               bool val;
+               if (agx_bcsel_guard_lookup(g, &ssa_cache, &alu->def, &val)) {
+                  nir_builder b = nir_builder_at(nir_before_instr(instr));
+                  nir_def_rewrite_uses(&alu->def, nir_imm_bool(&b, val));
+                  if (ssa_cache.defs && alu->def.index < ssa_cache.count)
+                     ssa_cache.defs[alu->def.index] = NULL;
+                  nir_instr_remove(instr);
+                  impl_progress = true;
+                  continue;
+               }
             }
 
             if (g->conflicting)
                continue;
+
+            if (agx_is_scalar_bool_binop(alu))
+               has_bool_binop = true;
 
             unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
             bool alu_is_guard = agx_has_scalar_guard(alu);
@@ -1253,6 +1445,76 @@ agx_nir_opt_bcsel_guard(nir_shader *nir)
                for (unsigned c = 0; c < comps; ++c)
                   src->swizzle[c] = arm->swizzle[src->swizzle[c]];
                impl_progress = true;
+            }
+         }
+
+         if (has_bool_binop && !cf_guards.conflicting) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (!agx_is_scalar_bool_binop(alu) ||
+                   nir_def_is_unused(&alu->def) ||
+                   alu->def.index < first || alu->def.index > last)
+                  continue;
+
+               uint32_t gid = guard_id[alu->def.index - first];
+               const struct agx_bcsel_guard_set *g =
+                  gid ? &pool[gid - 1] : &cf_guards;
+               if (g->conflicting)
+                  continue;
+
+               for (unsigned s = 0; s < 2; ++s) {
+                  bool sv;
+                  if (!agx_bcsel_guard_lookup(g, &ssa_cache,
+                                              alu->src[s].src.ssa, &sv))
+                     continue;
+
+                  unsigned other = 1u - s;
+                  nir_builder b = nir_builder_at(nir_before_instr(instr));
+                  bool fold_const = false;
+                  bool const_val = false;
+                  bool invert_other = false;
+                  switch (alu->op) {
+                  case nir_op_iand:
+                     if (!sv) {
+                        fold_const = true;
+                        const_val = false;
+                     }
+                     break;
+                  case nir_op_ior:
+                     if (sv) {
+                        fold_const = true;
+                        const_val = true;
+                     }
+                     break;
+                  case nir_op_ixor:
+                  case nir_op_ine:
+                     invert_other = sv;
+                     break;
+                  case nir_op_ieq:
+                     invert_other = !sv;
+                     break;
+                  default:
+                     break;
+                  }
+
+                  if (fold_const) {
+                     nir_def_rewrite_uses(&alu->def,
+                                          nir_imm_bool(&b, const_val));
+                  } else if (invert_other) {
+                     nir_def_rewrite_uses(
+                        &alu->def, nir_inot(&b, alu->src[other].src.ssa));
+                  } else {
+                     nir_def_rewrite_uses_with_alu_src(&b, &alu->def,
+                                                       alu->src[other]);
+                  }
+                  if (ssa_cache.defs && alu->def.index < ssa_cache.count)
+                     ssa_cache.defs[alu->def.index] = NULL;
+                  nir_instr_remove(instr);
+                  impl_progress = true;
+                  break;
+               }
             }
          }
       }
@@ -1459,6 +1721,94 @@ agx_def_known_mod(nir_scalar s, unsigned depth, uint64_t *mask_out,
    if (nir_scalar_is_const(s)) {
       *mask_out = 0xffffu;
       *rem_out = nir_scalar_as_uint(s) & 0xffffu;
+      return true;
+   }
+
+   if (nir_def_instr(s.def)->type == nir_instr_type_phi) {
+      nir_phi_instr *phi = nir_def_as_phi(s.def);
+      unsigned num_srcs = 0;
+      nir_scalar srcs[2] = {{0}, {0}};
+      nir_foreach_phi_src(ps, phi) {
+         if (num_srcs < 2)
+            srcs[num_srcs] =
+               nir_scalar_chase_movs(nir_get_scalar(ps->src.ssa, s.comp));
+         num_srcs++;
+      }
+      if (num_srcs == 0)
+         return false;
+
+      /* Recognize 2-source loop-header IV phis: v = phi(init, v +/- step).
+       * Since k <= 16 <= bits, 2^k divides 2^bits so modular wrap preserves
+       * (v & m) == (init & m) whenever (step & m) == 0.
+       */
+      if (num_srcs == 2) {
+         for (unsigned i = 0; i < 2; ++i) {
+            nir_scalar upd = srcs[i];
+            nir_scalar init = srcs[1u - i];
+            if (!nir_scalar_is_alu(upd))
+               continue;
+            nir_op uop = nir_scalar_alu_op(upd);
+            if (uop != nir_op_iadd && uop != nir_op_isub)
+               continue;
+            nir_scalar u0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(upd, 0));
+            nir_scalar u1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(upd, 1));
+            nir_scalar step = {0};
+            bool is_iv = false;
+            if (nir_scalar_equal(u0, s)) {
+               step = u1;
+               is_iv = true;
+            } else if (uop == nir_op_iadd && nir_scalar_equal(u1, s)) {
+               step = u0;
+               is_iv = true;
+            }
+            if (!is_iv)
+               continue;
+
+            uint64_t m0 = 0, r0 = 0, ms = 0, rs = 0;
+            if (!agx_def_known_mod(init, depth + 1, &m0, &r0) ||
+                !agx_def_known_mod(step, depth + 1, &ms, &rs))
+               return false;
+            uint64_t nz = rs & ms;
+            uint64_t m_step =
+               nz ? ((UINT64_C(1) << __builtin_ctzll(nz)) - 1u) : ms;
+            uint64_t m = m0 & m_step;
+            if (!m)
+               return false;
+            *mask_out = m;
+            *rem_out = r0 & m;
+            return true;
+         }
+      }
+
+      /* Acyclic merge phi: intersect known low-bit residues across all arms. */
+      uint64_t m = 0, r = 0;
+      bool have = false;
+      nir_foreach_phi_src(ps, phi) {
+         nir_scalar ps_sc =
+            nir_scalar_chase_movs(nir_get_scalar(ps->src.ssa, s.comp));
+         if (nir_scalar_equal(ps_sc, s))
+            continue;
+         uint64_t ms = 0, rs = 0;
+         if (!agx_def_known_mod(ps_sc, depth + 1, &ms, &rs))
+            return false;
+         if (!have) {
+            m = ms;
+            r = rs;
+            have = true;
+         } else {
+            m &= ms;
+            uint64_t diff = (r ^ rs) & m;
+            if (diff)
+               m &= (UINT64_C(1) << __builtin_ctzll(diff)) - 1u;
+            if (!m)
+               return false;
+            r &= m;
+         }
+      }
+      if (!have || !m)
+         return false;
+      *mask_out = m;
+      *rem_out = r;
       return true;
    }
 
