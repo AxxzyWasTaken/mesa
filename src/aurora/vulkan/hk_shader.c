@@ -33500,7 +33500,7 @@ hk_fs2cs_prefusion_disk_key(struct hk_device *dev, const struct hk_shader *vs,
    if (!hk_tier1_variant_cache_key_bytes(
           dev, pre_hash, sizeof(pre_hash), 0, &hk_fs2cs_default_rs, NULL,
           features, VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT, MESA_SHADER_COMPUTE,
-          key->pbe_set + 1, 0, false, 0u, false, false, false, variant))
+          key->pbe_set + 1, 0, false, 0u, false, false, false, false, variant))
       return false;
 
    static const char tag[] = "hk fs2cs pre v1";
