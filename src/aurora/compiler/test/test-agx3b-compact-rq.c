@@ -532,6 +532,11 @@ check_candidate_types(void)
    check_type_promotes(TYPED_BOX, 0x200u, 0x200u, 0x0122u);
    /* Two initializers may rule out triangles each in its own way. */
    check_type_promotes(TYPED_ALPHA_TEST, 0x1u, 0x80u, 0);
+   /* SkipAABBs + no non-opaque triangles folds rq_proceed to false and drops
+    * both triangle and AABB candidate paths together. */
+   check_type_promotes(TYPED_BOTH, 0x201u, 0x201u, 0x4922u);
+   check_type_promotes(TYPED_BOTH, 0x280u, 0x280u, 0x00040122u);
+   check_type_promotes(TYPED_BOTH, 0x201u, 0x280u, 0);
 
    check_type_stays(TYPED_ALPHA_TEST, TYPED_PLAIN, 0x0u, 0x0u, false);
    check_type_stays(TYPED_ALPHA_TEST, TYPED_PLAIN, 0x2u, 0x2u, false);
@@ -645,6 +650,318 @@ check_compact_runtime_bodies(void)
    CHECK(clique_count == 6);
 }
 
+enum flag_expr_kind {
+   FLAG_EXPR_PHI_OK,
+   FLAG_EXPR_PHI_MISSING_ELIM,
+   FLAG_EXPR_PHI_CYCLIC,
+   FLAG_EXPR_B2I32_OK,
+   FLAG_EXPR_B2I32_NO_OPAQUE,
+   FLAG_EXPR_U2U32_U8_OK,
+   FLAG_EXPR_U2U32_U16_NO_OPAQUE,
+   FLAG_EXPR_EXTRACT_U16_OK,
+   FLAG_EXPR_EXTRACT_U8_OK,
+   FLAG_EXPR_EXTRACT_U16_HI,
+   FLAG_EXPR_UBITFIELD_OK,
+   FLAG_EXPR_UBITFIELD_DROP_AABB,
+   FLAG_EXPR_IAND_MASK_OK,
+   FLAG_EXPR_IAND_MASK_DROP_ELIM,
+};
+
+static nir_shader *
+build_flag_expr_shader(enum flag_expr_kind kind, bool with_confirm_loop)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b_flag_expr_test");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.ray_queries = 1;
+
+   nir_variable *q = nir_local_variable_create(b.impl, glsl_uint_type(), "rq");
+   q->data.ray_query = true;
+   nir_deref_instr *qd = nir_build_deref_var(&b, q);
+
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *cond = nir_ieq_imm(&b, gid, 0);
+   nir_def *flags = NULL;
+
+   switch (kind) {
+   case FLAG_EXPR_PHI_OK:
+   case FLAG_EXPR_PHI_MISSING_ELIM: {
+      nir_push_if(&b, cond);
+      nir_def *t_flags = nir_imm_int(&b, 0x201u);
+      nir_push_else(&b, NULL);
+      nir_def *f_flags =
+         nir_imm_int(&b, kind == FLAG_EXPR_PHI_OK ? 0x280u : 0x200u);
+      nir_pop_if(&b, NULL);
+      flags = nir_if_phi(&b, t_flags, f_flags);
+      break;
+   }
+   case FLAG_EXPR_PHI_CYCLIC: {
+      nir_variable *fv =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "flags");
+      nir_store_var(&b, fv, nir_imm_int(&b, 0x201u), 1);
+      nir_push_loop(&b);
+      nir_def *cur = nir_load_var(&b, fv);
+      nir_break_if(&b, cond);
+      nir_store_var(&b, fv, nir_iand_imm(&b, cur, ~0x2u), 1);
+      nir_pop_loop(&b, NULL);
+      flags = nir_load_var(&b, fv);
+      break;
+   }
+   case FLAG_EXPR_B2I32_OK:
+      flags = nir_ior_imm(&b, nir_ishl_imm(&b, nir_b2i32(&b, cond), 2), 0x201u);
+      break;
+   case FLAG_EXPR_B2I32_NO_OPAQUE:
+      flags = nir_ior_imm(&b, nir_ishl_imm(&b, nir_b2i32(&b, cond), 1), 0x201u);
+      break;
+   case FLAG_EXPR_U2U32_U8_OK:
+      flags = nir_ior_imm(&b, nir_ishl_imm(&b, nir_u2u32(&b, nir_u2u8(&b, gid)), 10),
+                          0x201u);
+      break;
+   case FLAG_EXPR_U2U32_U16_NO_OPAQUE:
+      flags = nir_ior_imm(&b, nir_u2u32(&b, nir_u2u16(&b, gid)), 0x201u);
+      break;
+   case FLAG_EXPR_EXTRACT_U16_OK: {
+      nir_def *sel =
+         nir_bcsel(&b, cond, nir_imm_int(&b, 0x201u), nir_imm_int(&b, 0x280u));
+      nir_def *packed = nir_ior(&b, sel, nir_ishl_imm(&b, gid, 16));
+      flags = nir_extract_u16(&b, packed, nir_imm_int(&b, 0));
+      break;
+   }
+   case FLAG_EXPR_EXTRACT_U8_OK:
+      flags = nir_ior_imm(&b,
+                          nir_ishl_imm(&b, nir_extract_u8(&b, gid, nir_imm_int(&b, 1)), 16),
+                          0x201u);
+      break;
+   case FLAG_EXPR_EXTRACT_U16_HI: {
+      nir_def *packed =
+         nir_ior_imm(&b, nir_ishl_imm(&b, gid, 16), 0x201u);
+      flags = nir_extract_u16(&b, packed, nir_imm_int(&b, 1));
+      break;
+   }
+   case FLAG_EXPR_UBITFIELD_OK: {
+      nir_def *sel =
+         nir_bcsel(&b, cond, nir_imm_int(&b, 0x201u), nir_imm_int(&b, 0x280u));
+      nir_def *packed = nir_ior(&b, sel, nir_ishl_imm(&b, gid, 12));
+      flags = nir_ubitfield_extract(&b, packed, nir_imm_int(&b, 0),
+                                    nir_imm_int(&b, 10));
+      break;
+   }
+   case FLAG_EXPR_UBITFIELD_DROP_AABB: {
+      nir_def *sel =
+         nir_bcsel(&b, cond, nir_imm_int(&b, 0x201u), nir_imm_int(&b, 0x280u));
+      flags = nir_ubitfield_extract(&b, sel, nir_imm_int(&b, 0),
+                                    nir_imm_int(&b, 8));
+      break;
+   }
+   case FLAG_EXPR_IAND_MASK_OK: {
+      nir_def *sel =
+         nir_bcsel(&b, cond, nir_imm_int(&b, 0x203u), nir_imm_int(&b, 0x280u));
+      flags = nir_iand_imm(&b, sel, ~0x2u);
+      break;
+   }
+   case FLAG_EXPR_IAND_MASK_DROP_ELIM: {
+      nir_def *sel =
+         nir_bcsel(&b, cond, nir_imm_int(&b, 0x203u), nir_imm_int(&b, 0x280u));
+      flags = nir_iand_imm(&b, sel, ~0x82u);
+      break;
+   }
+   }
+
+   nir_rq_initialize(&b, &qd->def, nir_imm_int64(&b, 0x100000000ull), flags,
+                     nir_imm_int(&b, 0xff), nir_imm_vec3(&b, 0, 0, 0),
+                     nir_imm_float(&b, 0.001f), nir_imm_vec3(&b, 0, 0, 1),
+                     nir_imm_float(&b, 100.0f));
+
+   if (with_confirm_loop) {
+      /* TraceRays-style candidate loop without rq_load(candidate_type). */
+      nir_push_loop(&b);
+      nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, &qd->def)));
+      nir_rq_confirm_intersection(&b, &qd->def);
+      nir_pop_loop(&b, NULL);
+   } else {
+      (void)nir_rq_proceed(&b, 1, &qd->def);
+   }
+
+   nir_def *hit_t = nir_rq_load(&b, 1, 32, &qd->def, .committed = true,
+      .ray_query_value = nir_ray_query_value_intersection_t);
+   nir_store_global(&b, hit_t, nir_imm_int64(&b, 0x200000100ull),
+                    .align_mul = 4, .write_mask = 1);
+   if (kind == FLAG_EXPR_PHI_CYCLIC)
+      NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   nir_validate_shader(b.shader, "build_flag_expr_shader");
+   return b.shader;
+}
+
+static void
+check_flag_analysis_exprs(void)
+{
+   static const struct {
+      enum flag_expr_kind kind;
+      bool expect_compact;
+   } cases[] = {
+      {FLAG_EXPR_PHI_OK, true},
+      {FLAG_EXPR_PHI_MISSING_ELIM, false},
+      {FLAG_EXPR_PHI_CYCLIC, false},
+      {FLAG_EXPR_B2I32_OK, true},
+      {FLAG_EXPR_B2I32_NO_OPAQUE, false},
+      {FLAG_EXPR_U2U32_U8_OK, true},
+      {FLAG_EXPR_U2U32_U16_NO_OPAQUE, false},
+      {FLAG_EXPR_EXTRACT_U16_OK, true},
+      {FLAG_EXPR_EXTRACT_U8_OK, true},
+      {FLAG_EXPR_EXTRACT_U16_HI, false},
+      {FLAG_EXPR_UBITFIELD_OK, true},
+      {FLAG_EXPR_UBITFIELD_DROP_AABB, false},
+      {FLAG_EXPR_IAND_MASK_OK, true},
+      {FLAG_EXPR_IAND_MASK_DROP_ELIM, false},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+      nir_shader *nir = build_flag_expr_shader(cases[i].kind, false);
+      CHECK(agx3b_nir_ray_query_can_use_compact_scs(nir, true) ==
+            cases[i].expect_compact);
+      ralloc_free(nir);
+   }
+
+   /* TraceRays-style candidate loop (no candidate_type load) folds rq_proceed
+    * to false and promotes to compact SCS when flags rule out all candidates. */
+   nir_shader *tr_ok = build_flag_expr_shader(FLAG_EXPR_PHI_OK, true);
+   CHECK(!agx3b_nir_ray_query_can_use_compact_scs(tr_ok, true));
+   CHECK(agx_nir_opt_gen1_candidate_type(tr_ok));
+   nir_validate_shader(tr_ok, "tr_ok_opt");
+   CHECK(count_typed_ops(tr_ok).confirms == 0);
+   CHECK(!agx_nir_opt_gen1_candidate_type(tr_ok));
+   CHECK(agx3b_nir_ray_query_can_use_compact_scs(tr_ok, true));
+   const struct agx_gen1_ray_query_layout layout = {
+      .payload_uniform = 124,
+      .bvh_uniform = 96,
+      .status_uniform = 130,
+      .candidates = false,
+      .launch_header = 0x110000,
+      .context_uniform = 160,
+      .as_table_uniform = 164,
+   };
+   CHECK(agx_nir_lower_gen1_ray_query(tr_ok, &layout));
+   nir_validate_shader(tr_ok, "tr_ok_lowered");
+   ralloc_free(tr_ok);
+
+   /* Negative: if non-opaque triangles remain possible, candidate loop stays. */
+   nir_shader *tr_keep =
+      build_flag_expr_shader(FLAG_EXPR_PHI_MISSING_ELIM, true);
+   CHECK(!agx_nir_opt_gen1_candidate_type(tr_keep));
+   CHECK(count_typed_ops(tr_keep).confirms == 1);
+   CHECK(!agx3b_nir_ray_query_can_use_compact_scs(tr_keep, true));
+   ralloc_free(tr_keep);
+}
+
+static void
+check_per_query_compact_scs(void)
+{
+   /* Query 0: dynamic flags + empty draining proceed loop.
+    * Query 1: SkipAABBs | Opaque (0x201) + single-step proceed.
+    * Each query independently satisfies compact SCS invariants. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b_per_query_compact_test");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.ray_queries = 2;
+
+      nir_variable *q0 =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "rq0");
+      q0->data.ray_query = true;
+      nir_variable *q1 =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "rq1");
+      q1->data.ray_query = true;
+      nir_deref_instr *d0 = nir_build_deref_var(&b, q0);
+      nir_deref_instr *d1 = nir_build_deref_var(&b, q1);
+
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *as = nir_imm_int64(&b, 0x100000000ull);
+      nir_def *mask = nir_imm_int(&b, 0xff);
+      nir_def *origin = nir_imm_vec3(&b, 0.0f, 0.0f, 0.0f);
+      nir_def *dir = nir_imm_vec3(&b, 0.0f, 0.0f, 1.0f);
+      nir_def *tmin = nir_imm_float(&b, 0.001f);
+      nir_def *tmax = nir_imm_float(&b, 100.0f);
+
+      nir_def *dyn_flags = nir_iand_imm(&b, gid, 0xffu);
+      nir_def *safe_flags = nir_imm_int(&b, 0x201u);
+
+      nir_rq_initialize(&b, &d0->def, as, dyn_flags, mask, origin, tmin, dir,
+                        tmax);
+      if (mode == 2) {
+         /* mode 2: q0 has observable single-step proceed with dynamic flags. */
+         (void)nir_rq_proceed(&b, 1, &d0->def);
+      } else {
+         nir_push_loop(&b);
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, &d0->def)));
+         nir_pop_loop(&b, NULL);
+      }
+
+      nir_rq_initialize(&b, &d1->def, as, safe_flags, mask, origin, tmin, dir,
+                        tmax);
+      if (mode == 1) {
+         /* mode 1: copy_var aliases q0 and q1 -> must fail closed even though
+          * q1 has its own safe initializer. */
+         nir_copy_var(&b, q1, q0);
+      }
+      if (mode == 2) {
+         nir_push_loop(&b);
+         nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, &d1->def)));
+         nir_pop_loop(&b, NULL);
+      } else {
+         (void)nir_rq_proceed(&b, 1, &d1->def);
+      }
+
+      nir_def *t0 = nir_rq_load(&b, 1, 32, &d0->def, .committed = true,
+         .ray_query_value = nir_ray_query_value_intersection_t);
+      nir_def *t1 = nir_rq_load(&b, 1, 32, &d1->def, .committed = true,
+         .ray_query_value = nir_ray_query_value_intersection_t);
+      nir_store_global(&b, nir_fadd(&b, t0, t1),
+                       nir_imm_int64(&b, 0x200000100ull),
+                       .align_mul = 4, .write_mask = 1);
+      nir_validate_shader(b.shader, "per_query_compact");
+
+      const bool expect_compact = mode == 0;
+      CHECK(agx3b_nir_ray_query_can_use_compact_scs(b.shader, true) ==
+            expect_compact);
+      if (expect_compact) {
+         const struct agx_gen1_ray_query_layout layout = {
+            .payload_uniform = 124,
+            .bvh_uniform = 96,
+            .status_uniform = 130,
+            .candidates = false,
+            .launch_header = 0x110000,
+            .context_uniform = 160,
+            .as_table_uniform = 164,
+         };
+         CHECK(agx_nir_lower_gen1_ray_query(b.shader, &layout));
+         nir_validate_shader(b.shader, "per_query_compact_lowered");
+         unsigned intersects = 0;
+         unsigned refills = 0;
+         nir_foreach_function_impl(impl, b.shader) {
+            nir_foreach_block(block, impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_intrinsic)
+                     continue;
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  if (intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx)
+                     intersects++;
+                  else if (intr->intrinsic == nir_intrinsic_continue_ray_gen1_agx &&
+                           nir_intrinsic_base(intr) == 1)
+                     refills++;
+               }
+            }
+         }
+         CHECK(intersects == 2);
+         CHECK(refills == 0);
+      }
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -706,6 +1023,8 @@ main(void)
    check_candidate_fallback(RQ_ROTATED_ALPHA_TEST, 0x0u, false);
 
    check_candidate_types();
+   check_flag_analysis_exprs();
+   check_per_query_compact_scs();
    check_compact_runtime_bodies();
    glsl_type_singleton_decref();
    puts("agx3b_compact_rq: PASS");
