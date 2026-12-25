@@ -9910,13 +9910,24 @@ hk_cs_note_imm_write_query_range(struct hk_cs *cs, uint32_t handle,
                            size_B);
 }
 
-/* Words are recorded only where the kernel accepts
- * DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS: elsewhere nothing reads them. */
+/* Whether the kernel accepts DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS, so streams are
+ * worth splitting to keep it. */
 static inline bool
-hk_cmd_tracks_query_ranges(const struct hk_cmd_buffer *cmd)
+hk_cmd_uses_no_query_access(const struct hk_cmd_buffer *cmd)
 {
    return hk_cmd_buffer_device(cmd)->dev.params.features &
           DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS;
+}
+
+/* Words are recorded where submission reads them: to set
+ * DRM_ASAHI_COMPUTE_NO_QUERY_ACCESS, and to keep a host query copy, which runs
+ * after the submission's GPU work, from passing a GPU write of its queries
+ * (hk_host_qcopy_ops_conflict_mask()). */
+static inline bool
+hk_cmd_tracks_query_ranges(const struct hk_cmd_buffer *cmd)
+{
+   return hk_cmd_uses_no_query_access(cmd) ||
+          hk_cmd_buffer_device(cmd)->host_qcopy_enabled;
 }
 
 static inline bool
@@ -10269,7 +10280,7 @@ static inline void
 hk_cmd_split_query_access_cs(struct hk_cmd_buffer *cmd)
 {
    if (!cmd->in_meta && !cmd->sync.pin_cs &&
-       hk_cmd_tracks_query_ranges(cmd) &&
+       hk_cmd_uses_no_query_access(cmd) &&
        hk_cs_has_query_access(cmd->current_cs.cs))
       hk_cmd_buffer_end_compute(cmd);
 }
@@ -10285,7 +10296,7 @@ hk_cmd_split_compute_before_query_access(struct hk_cmd_buffer *cmd,
    if (pool_handle && !cmd->sync.pin_cs && cmd->current_cs.cs &&
        cmd->current_cs.cs->stats.calls > 0 &&
        !hk_cs_has_query_access(cmd->current_cs.cs) &&
-       hk_cmd_tracks_query_ranges(cmd))
+       hk_cmd_uses_no_query_access(cmd))
       hk_cmd_buffer_end_compute(cmd);
 }
 

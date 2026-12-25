@@ -11507,7 +11507,8 @@ hk_agx3_try_fast_direct_dispatch_inline(struct hk_cmd_buffer *cmd,
                 cs->pending_att_flush || cs->pending_image_write_flush ||
                 cs->imm_writes.size != 0 ||
                 cs->pending_indirect.size != 0 ||
-                hk_cs_has_query_access(cs) ||
+                (hk_cmd_uses_no_query_access(cmd) &&
+                 hk_cs_has_query_access(cs)) ||
                 cs->timestamp.end.handle != 0 ||
                 cmd->sync.epoch != fast->sync_epoch ||
                 ((desc->push_dirty != 0 ||

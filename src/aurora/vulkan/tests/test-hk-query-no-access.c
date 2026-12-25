@@ -117,7 +117,7 @@ main(void)
    assert(!avail.query_access && avail.query_access_ranges.size);
    assert(submit_compute(&avail));
 
-   /* Recording paths note words only where the kernel accepts the flag. */
+   /* Recording paths note words where the kernel accepts the flag. */
    struct hk_cmd_buffer cmd;
    memset(&cmd, 0, sizeof(cmd));
    cmd.vk.base.device = &dev.vk;
@@ -129,8 +129,9 @@ main(void)
    util_dynarray_fini(&rec.query_access_ranges);
    util_dynarray_fini(&rec.imm_write_query_ranges);
 
-   /* Without the kernel feature nothing is recorded, query_access keeps
-    * marking copies and resets, and the flag is never emitted. */
+   /* Without the kernel feature and host query copies nothing is recorded,
+    * query_access keeps marking copies and resets, and the flag is never
+    * emitted. */
    dev.dev.params.features = 0;
    init_cs(&rec, HK_CS_CDM);
    rec.query_access = true;
@@ -141,6 +142,16 @@ main(void)
    assert(rec.query_access);
    assert(!submit_compute(&plain));
    assert(!submit_compute(&other));
+
+   /* Host query copies need the words without the kernel feature too. */
+   dev.host_qcopy_enabled = true;
+   hk_cmd_note_query_range(&cmd, &rec, 7, 64, 8);
+   hk_cmd_note_imm_write_query_range(&cmd, &rec, 7, 72, 8);
+   assert(rec.query_access_ranges.size && rec.imm_write_query_ranges.size);
+   assert(!submit_compute(&rec));
+   util_dynarray_fini(&rec.query_access_ranges);
+   util_dynarray_fini(&rec.imm_write_query_ranges);
+   dev.host_qcopy_enabled = false;
 
    util_dynarray_fini(&copy.query_access_ranges);
    util_dynarray_fini(&other.query_access_ranges);

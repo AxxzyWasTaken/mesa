@@ -1485,6 +1485,59 @@ main(void)
       printf("ok   %s\n", context);
    }
 
+   /* 1f. The host copy runs after the submission's GPU work, so a later GPU
+    * reset of a copied query must keep the copy on the GPU. The shim's kernel
+    * lacks DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS, so the reset is a GPU
+    * dispatch on every chip. */
+   context = "1f. later reset of a copied query keeps the copy on GPU";
+   {
+      CHECK(!(dev->dev.params.features &
+              DRM_ASAHI_FEATURE_COMPUTE_NO_QUERY_ACCESS));
+      const struct {
+         uint32_t reset_query;
+         bool split_cb;
+         bool stripped;
+      } cases[] = {
+         {0, false, false},
+         {0, true, false},
+         {2, false, true},
+         {2, true, true},
+      };
+      for (unsigned c = 0; c < ARRAY_SIZE(cases); ++c) {
+         VkCommandBuffer cbs[2];
+         uint32_t cb_count = 0;
+         cbs[cb_count++] = alloc_begin_cb(cmd_pool);
+         PROC(CmdCopyQueryPoolResults)(cbs[0], qpool, 0, 2, rb_buf, 256,
+                                       sizeof(uint64_t),
+                                       VK_QUERY_RESULT_64_BIT);
+         if (cases[c].split_cb) {
+            VK(PROC(EndCommandBuffer)(cbs[0]));
+            cbs[cb_count++] = alloc_begin_cb(cmd_pool);
+         }
+         PROC(CmdResetQueryPool)(cbs[cb_count - 1], qpool,
+                                 cases[c].reset_query, 1);
+         VK(PROC(EndCommandBuffer)(cbs[cb_count - 1]));
+
+         const uint64_t ops_before = hq->host_qcopy.stats_offloaded_ops;
+         reset_submit_log();
+         VK(PROC(QueueSubmit)(
+            queue, 1,
+            &(VkSubmitInfo){
+               .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+               .commandBufferCount = cb_count,
+               .pCommandBuffers = cbs,
+            },
+            fence));
+         VK(PROC(WaitForFences)(device, 1, &fence, VK_TRUE, UINT64_MAX));
+         VK(PROC(ResetFences)(device, 1, &fence));
+         CHECK(submit_log.cdm_count >= 1);
+         CHECK(hq->host_qcopy.stats_offloaded_ops ==
+               ops_before + (cases[c].stripped ? 1 : 0));
+         PROC(FreeCommandBuffers)(device, cmd_pool, cb_count, cbs);
+      }
+      printf("ok   %s\n", context);
+   }
+
    /* =========================================================================
     * 2. Contrasting workload 1: same-submit GPU reads stay on GPU
     * ========================================================================= */

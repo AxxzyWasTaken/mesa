@@ -4112,7 +4112,7 @@ hk_alloc_stamp_redirect(struct hk_cmd_buffer *cmd, struct hk_query_pool *pool,
 {
    if (pool->vk.query_type != VK_QUERY_TYPE_TIMESTAMP || !pool->handle ||
        hk_has_available(pool) || count > HK_STAMP_REDIRECT_MAX_QUERIES ||
-       !hk_cmd_tracks_query_ranges(cmd) ||
+       !hk_cmd_uses_no_query_access(cmd) ||
        cmd->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
        (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))
       return false;
