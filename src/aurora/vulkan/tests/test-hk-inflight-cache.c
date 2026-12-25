@@ -750,6 +750,7 @@ struct evict_stress_ctx {
    struct test_table tbl;
    struct test_barrier start_bar;
    uint32_t stop_readers;
+   uint32_t readers_running;
    uint32_t reader_hits;
    uint32_t evicted_count;
 };
@@ -762,6 +763,7 @@ evict_reader_thread(void *arg)
 
    /* Live keys are 0..15; evictor only touches disjoint keys 100..163. */
    uint32_t hits = 0;
+   bool announced = false;
    while (!p_atomic_read(&ctx->stop_readers)) {
       for (uint32_t k = 0; k < 16u; ++k) {
          struct agx_inflight_claim claim = {0};
@@ -772,6 +774,11 @@ evict_reader_thread(void *arg)
          CHECK(e != NULL && !claim.active);
          CHECK(e->key == k && e->value == k + 1000u);
          hits++;
+      }
+
+      if (!announced) {
+         p_atomic_inc(&ctx->readers_running);
+         announced = true;
       }
    }
    p_atomic_add(&ctx->reader_hits, hits);
@@ -797,6 +804,12 @@ test_fs2cs_evict_unlocked_teardown_stress(void)
    CHECK(thrd_create(&r1, evict_reader_thread, &ctx) == thrd_success);
    CHECK(thrd_create(&r2, evict_reader_thread, &ctx) == thrd_success);
    test_barrier_wait(&ctx.start_bar);
+
+   /* On a busy machine the evictions below can be over before a reader gets its
+    * first turn. Wait until both readers have done a full pass.
+    */
+   while (p_atomic_read(&ctx.readers_running) < 2u)
+      thrd_yield();
 
    /* Repeatedly insert and evict disjoint keys [100..163] with unlocked free. */
    for (unsigned round = 0; round < 20; ++round) {
