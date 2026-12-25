@@ -994,11 +994,12 @@ test_existing_nan_sanitizer_idempotent(void)
                                                      "existing_san_ok");
       nir_def *uv = load_uv(&b);
       nir_def *z = nir_flog2(&b, nir_channel(&b, uv, 0));
-      nir_def *san_fneu =
-         nir_bcsel(&b, nir_fisnan(&b, z), nir_imm_float(&b, 0.0f), z);
       b.fp_math_ctrl |= nir_fp_preserve_nan;
+      nir_def *ne_z = nir_fneu(&b, z, z);
       nir_def *eq_z = nir_feq(&b, z, z);
       b.fp_math_ctrl &= ~nir_fp_preserve_nan;
+      nir_def *san_fneu =
+         nir_bcsel(&b, ne_z, nir_imm_float(&b, 0.0f), z);
       nir_def *san_feq = nir_bcsel(&b, eq_z, z, nir_imm_float(&b, 0.0f));
 
       nir_tex_instr *tex =
@@ -1019,8 +1020,11 @@ test_existing_nan_sanitizer_idempotent(void)
                                                      "existing_san_unsafe");
       nir_def *uv = load_uv(&b);
       nir_def *z = nir_flog2(&b, nir_channel(&b, uv, 0));
+      b.fp_math_ctrl |= nir_fp_preserve_nan;
+      nir_def *nan_z = nir_fneu(&b, z, z);
+      b.fp_math_ctrl &= ~nir_fp_preserve_nan;
       nir_def *san_mul0 = nir_fmul_imm(
-         &b, nir_bcsel(&b, nir_fisnan(&b, z), nir_imm_float(&b, 0.0f), z),
+         &b, nir_bcsel(&b, nan_z, nir_imm_float(&b, 0.0f), z),
          0.0f);
       nir_def *san_fast =
          nir_bcsel(&b, nir_fneu(&b, z, z), nir_imm_float(&b, 0.0f), z);
