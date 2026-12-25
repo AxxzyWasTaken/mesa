@@ -656,10 +656,12 @@ agx3c_exact_lod_immediate(float value, bool explicit_lod, uint8_t *immediate)
 }
 
 /* A sample whose constant level or bias can be folded into SMP's immediate
- * x64 operand on AGX3C. G18G keeps its fragment-only plain 2D/3D gate; non-G18G
- * AGX3C also encodes immediate explicit levels in compute and across 2D_ARRAY
- * and immediate-offset samples (driver ABI stages array layers in bank + 6,
- * leaving f29 for immediate LOD/bias and f43 for immediate offsets). */
+ * x64 operand on AGX3C (including G18G/AGX3D). Both non-G18G AGX3C and G18G
+ * encode immediate explicit levels in compute and fragment and immediate
+ * biases in fragment across 2D, 2D_ARRAY, 3D, and immediate-offset samples
+ * (SMP f29/f37=1 is disjoint from immediate offset f43/f51=1/f141=1 and the
+ * staged array layer). On G18G, non-plain-2D immediate-LOD forms go through
+ * agx3_g18g_binding_sample(), which requires mask 1 or 15. */
 static bool
 agx3c_foldable_lod_sample(const agx_instr *I, enum mesa_shader_stage stage,
                           bool g18g)
@@ -669,17 +671,16 @@ agx3c_foldable_lod_sample(const agx_instr *I, enum mesa_shader_stage stage,
        I->src[1].type != AGX_INDEX_NORMAL)
       return false;
 
-   if (g18g) {
-      return stage == MESA_SHADER_FRAGMENT &&
-             (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_3D) && !I->offset &&
-             (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
-              I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS);
-   }
-
    if (I->dim != AGX_DIM_2D && I->dim != AGX_DIM_2D_ARRAY &&
        I->dim != AGX_DIM_3D)
       return false;
    if (I->offset && I->offset_xyz == 0)
+      return false;
+   if (g18g &&
+       !(I->mask == 1 || I->mask == 15 ||
+         (I->dim == AGX_DIM_2D &&
+          I->src[3].type == AGX_INDEX_IMMEDIATE &&
+          I->src[4].type == AGX_INDEX_IMMEDIATE)))
       return false;
    if (stage == MESA_SHADER_COMPUTE)
       return I->lod_mode == AGX_LOD_MODE_LOD_MIN;
@@ -696,7 +697,7 @@ agx3c_fold_constant_lods(agx_context *ctx)
    const bool g18g = ctx->key->dev.emit_agx3d;
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C || !ctx->alloc ||
        (ctx->stage != MESA_SHADER_FRAGMENT &&
-        (g18g || ctx->stage != MESA_SHADER_COMPUTE)))
+        ctx->stage != MESA_SHADER_COMPUTE))
       return;
 
    bool has_candidate = false;

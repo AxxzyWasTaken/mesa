@@ -768,16 +768,30 @@ TEST(M5PackedLOD, FoldConstantLodsAcrossComputeArrayAndImmediateOffset)
        AGX_LOD_MODE_LOD_MIN, 0x4000, false, true, 0, false, false, false, 0, 0},
       {"shadow does not fold", MESA_SHADER_FRAGMENT, AGX_DIM_2D,
        AGX_LOD_MODE_LOD_MIN, 0x4000, true, false, 0, false, false, false, 0, 0},
-      {"G18G compute 2D fails closed", MESA_SHADER_COMPUTE, AGX_DIM_2D,
-       AGX_LOD_MODE_LOD_MIN, 0x4000, false, false, 0, false, true, false, 0, 0},
-      {"G18G compute 3D fails closed", MESA_SHADER_COMPUTE, AGX_DIM_3D,
-       AGX_LOD_MODE_LOD_MIN, 0x3e00, false, false, 0, false, true, false, 0, 0},
-      {"G18G fragment 2D_ARRAY fails closed", MESA_SHADER_FRAGMENT,
+      {"G18G compute 2D txl 2.0", MESA_SHADER_COMPUTE, AGX_DIM_2D,
+       AGX_LOD_MODE_LOD_MIN, 0x4000, false, false, 0, false, true, true, 2,
+       128},
+      {"G18G compute 3D txl 1.5 (pre-packed)", MESA_SHADER_COMPUTE, AGX_DIM_3D,
+       AGX_LOD_MODE_LOD_MIN, 0x3e00, false, false, 0, true, true, true, 2, 96},
+      {"G18G compute 2D_ARRAY txl 2.0", MESA_SHADER_COMPUTE, AGX_DIM_2D_ARRAY,
+       AGX_LOD_MODE_LOD_MIN, 0x4000, false, false, 0, false, true, true, 2,
+       128},
+      {"G18G fragment 2D_ARRAY txb -0.5", MESA_SHADER_FRAGMENT,
        AGX_DIM_2D_ARRAY, AGX_LOD_MODE_AUTO_LOD_BIAS, 0xb800, false, false, 0,
-       false, true, false, 0, 0},
-      {"G18G fragment imm offset fails closed", MESA_SHADER_FRAGMENT,
+       false, true, true, 1, (uint64_t)(-32 & 0xfff)},
+      {"G18G fragment 2D txl 1.0 + imm offset", MESA_SHADER_FRAGMENT,
        AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x3c00, false, true, 0x11, false, true,
-       false, 0, 0},
+       true, 2, 64},
+      {"G18G compute 2D txl 1.0 + imm offset", MESA_SHADER_COMPUTE,
+       AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 0x3c00, false, true, 0x11, false, true,
+       true, 2, 64},
+      {"G18G compute 2D_ARRAY txl 1.0 + imm offset", MESA_SHADER_COMPUTE,
+       AGX_DIM_2D_ARRAY, AGX_LOD_MODE_LOD_MIN, 0x3c00, false, true, 0x11, false,
+       true, true, 2, 64},
+      {"G18G runtime offset fails closed", MESA_SHADER_COMPUTE, AGX_DIM_2D,
+       AGX_LOD_MODE_LOD_MIN, 0x4000, false, true, 0, false, true, false, 0, 0},
+      {"G18G shadow fails closed", MESA_SHADER_FRAGMENT, AGX_DIM_2D,
+       AGX_LOD_MODE_LOD_MIN, 0x4000, true, false, 0, false, true, false, 0, 0},
    };
 
    for (const fold_case &c : cases) {
@@ -847,15 +861,22 @@ TEST(M5PackedLOD, FoldConstantLodsAcrossComputeArrayAndImmediateOffset)
          util_dynarray bin = UTIL_DYNARRAY_INIT;
          ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
             << agx3_last_pack_refusal();
+         if (c.g18g) {
+            const char *why = NULL;
+            unsigned fail_off = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+               << (why ? why : "?") << " at " << fail_off;
+         }
          const uint8_t *code = (const uint8_t *)bin.data;
          unsigned smps = 0;
          for (size_t off = 0; off < bin.size;) {
-            const signed len = agx3c_instr_length(code + off, bin.size - off,
-                                                  NULL);
+            const signed len =
+               c.g18g ? agx3d_instr_length(code + off, bin.size - off, NULL)
+                      : agx3c_instr_length(code + off, bin.size - off, NULL);
             ASSERT_GT(len, 0);
             uint64_t f[AGX3_MAX_FIELDS] = {0};
-            if (agx3_decode(&agx3c_table, code + off, len, AGX3_MN_smp, f) >=
-                0) {
+            if (agx3_decode(c.g18g ? &agx3d_table : &agx3c_table, code + off,
+                            len, AGX3_MN_smp, f) >= 0) {
                EXPECT_EQ(f[139], c.expect_f139);
                EXPECT_EQ(f[29], c.expect_f29);
                if (c.offset_xyz) {
