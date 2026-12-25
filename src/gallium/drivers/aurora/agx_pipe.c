@@ -2710,14 +2710,21 @@ agx_flush_resource(struct pipe_context *pctx, struct pipe_resource *pres)
    }
 
    /* flush_resource is used to prepare resources for sharing, so if this is not
-    * already a shareabe resource, make it so
+    * already a shareabe resource, make it so. Semaphore barriers can also pass
+    * buffers or mipmapped/multisampled textures; flush their writer without
+    * transitioning them to single-level shared surfaces.
     */
    struct agx_bo *old = rsrc->bo;
    if (!(old->flags & AGX_BO_SHAREABLE)) {
-      assert(rsrc->layout.levels == 1 &&
-             "Shared resources must not be mipmapped");
-      assert(rsrc->layout.sample_count_sa == 1 &&
-             "Shared resources must not be multisampled");
+      if (pres->target == PIPE_BUFFER || rsrc->layout.levels != 1 ||
+          rsrc->layout.sample_count_sa != 1) {
+         agx_flush_writer(agx_context(pctx), rsrc, "flush_resource");
+         agx_submit_pending(agx_context(pctx));
+         agx_context(pctx)->batches.barrier_seqnum =
+            agx_context(pctx)->batches.seqnum;
+         return;
+      }
+
       assert(rsrc->bo);
       assert(!(pres->bind & PIPE_BIND_SHARED));
 
@@ -4159,6 +4166,7 @@ agx_create_context(struct pipe_screen *screen, void *priv, unsigned flags)
 
    pctx->create_fence_fd = agx_create_fence_fd;
    pctx->fence_server_sync = agx_fence_server_sync;
+   pctx->fence_server_signal = agx_fence_server_signal;
 
    pctx->get_device_reset_status = asahi_get_device_reset_status;
    pctx->set_device_reset_callback = asahi_set_device_reset_callback;
@@ -4469,6 +4477,7 @@ agx_init_screen_caps(struct pipe_screen *pscreen)
    caps->polygon_stipple = true;
    caps->anisotropic_filter = true;
    caps->native_fence_fd = true;
+   caps->fence_signal = true;
    caps->texture_barrier = true;
 
    /* Timer resolution is the length of a single tick in nanos */
@@ -5067,6 +5076,7 @@ agx_screen_create(int fd, struct renderonly *ro,
    screen->fence_reference = agx_fence_reference;
    screen->fence_finish = agx_fence_finish;
    screen->fence_get_fd = agx_fence_get_fd;
+   screen->semaphore_create = agx_semaphore_create;
    screen->get_disk_shader_cache = agx_get_disk_shader_cache;
    screen->set_max_shader_compiler_threads =
       agx_set_max_shader_compiler_threads;

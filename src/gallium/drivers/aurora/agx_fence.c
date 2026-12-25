@@ -276,6 +276,7 @@ agx_fence_from_fd(struct agx_context *ctx, int fd, enum pipe_fd_type type)
          agx_msg("import syncobj FD failed\n");
          goto err_free_fence;
       }
+      f->is_semaphore = true;
    }
 
    pipe_reference_init(&f->reference, 1);
@@ -290,6 +291,134 @@ err_free_fence:
    return NULL;
 }
 
+struct pipe_fence_handle *
+agx_semaphore_create(struct pipe_screen *pscreen)
+{
+   if (!pscreen)
+      return NULL;
+
+   struct agx_device *dev = agx_device(pscreen);
+   uint32_t syncobj = 0;
+   if (drmSyncobjCreate(dev->fd, 0, &syncobj)) {
+      agx_msg("create semaphore syncobj failed\n");
+      return NULL;
+   }
+
+   struct pipe_fence_handle *f = calloc(1, sizeof(*f));
+   if (!f) {
+      drmSyncobjDestroy(dev->fd, syncobj);
+      return NULL;
+   }
+
+   pipe_reference_init(&f->reference, 1);
+   util_queue_fence_init(&f->ready);
+   f->syncobj = syncobj;
+   f->is_semaphore = true;
+   return f;
+}
+
+static bool
+agx_fence_copy_syncobj(struct agx_device *dev, uint32_t dst_syncobj,
+                       uint32_t src_syncobj)
+{
+   int ret = drmSyncobjTransfer(dev->fd, dst_syncobj, 0, src_syncobj, 0, 0);
+   if (!ret)
+      return true;
+
+   const int err = agx_drm_error(ret);
+   if (err != EOPNOTSUPP && err != ENOSYS) {
+      agx_msg("syncobj transfer failed: %s\n", strerror(err));
+      return false;
+   }
+
+   int fd = -1;
+   ret = drmSyncobjExportSyncFile(dev->fd, src_syncobj, &fd);
+   if (ret || fd < 0) {
+      if (fd >= 0)
+         close(fd);
+      agx_msg("export failed\n");
+      return false;
+   }
+
+   ret = drmSyncobjImportSyncFile(dev->fd, dst_syncobj, fd);
+   close(fd);
+   if (ret) {
+      agx_msg("import syncfile failed\n");
+      return false;
+   }
+
+   return true;
+}
+
+static bool
+agx_fence_copy_ctx_to_syncobj(struct agx_context *ctx, uint32_t dst_syncobj)
+{
+   struct agx_device *dev = agx_device(ctx->base.screen);
+
+   /* Common path with no deferred server-wait fence: copy ctx->syncobj
+    * directly without allocating a sync_file. */
+   if (ctx->in_sync_fd < 0)
+      return agx_fence_copy_syncobj(dev, dst_syncobj, ctx->syncobj);
+
+   int fd = -1;
+   int import_fd = -1;
+   bool close_import_fd = false;
+
+   /* A fence-only flush or signal can have a server wait that has yet to reach
+    * a GPU submission. The exported fence or signaled semaphore must still
+    * follow that wait. In particular, Wayland explicit-sync clients use
+    * exactly this sequence when forwarding an acquire fence to a release fence
+    * without drawing.
+    *
+    * Poll the last rendering fence before exporting it: when it has already
+    * signaled, import ctx->in_sync_fd directly without exporting ctx->syncobj,
+    * duping, or merging sync_files. Leave ctx->in_sync_fd intact: a later real
+    * submission must wait on it too.
+    */
+   int ret = agx_syncobj_wait_eintr(dev->fd, &ctx->syncobj, 1, 0,
+                                    DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+
+   if (ret == 0) {
+      import_fd = ctx->in_sync_fd;
+   } else if (agx_drm_error(ret) == ETIME) {
+      ret = drmSyncobjExportSyncFile(dev->fd, ctx->syncobj, &fd);
+      if (ret || fd < 0) {
+         if (fd >= 0)
+            close(fd);
+         agx_msg("export failed\n");
+         return false;
+      }
+
+      int merged = sync_merge("aurora-fence", fd, ctx->in_sync_fd);
+      if (merged >= 0) {
+         close(fd);
+         import_fd = merged;
+         close_import_fd = true;
+      } else if (agx_fallback_wait(fd, "fence merge failed") ||
+                 agx_fallback_wait(ctx->in_sync_fd, "fence merge failed")) {
+         close(fd);
+         agx_msg("failed to snapshot pending server wait\n");
+         return false;
+      } else {
+         import_fd = fd;
+         close_import_fd = true;
+      }
+   } else {
+      agx_msg("failed to snapshot pending server wait\n");
+      return false;
+   }
+
+   ret = drmSyncobjImportSyncFile(dev->fd, dst_syncobj, import_fd);
+   if (close_import_fd)
+      close(import_fd);
+   if (ret) {
+      agx_msg("import syncfile failed\n");
+      return false;
+   }
+
+   return true;
+}
+
 static bool
 agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
 {
@@ -297,8 +426,6 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
       return false;
 
    struct agx_screen *screen = agx_screen(ctx->base.screen);
-   struct agx_device *dev = &screen->dev;
-   int fd = -1, ret;
 
    /* A failed submission must not export an earlier rendering success. */
    if (p_atomic_read(&ctx->any_faults))
@@ -313,123 +440,31 @@ agx_fence_snapshot_syncobj(struct agx_context *ctx, struct pipe_fence_handle *f)
    if (p_atomic_read(&ctx->any_faults))
       return false;
 
-   /* Common path with no deferred server-wait fence: snapshot ctx->syncobj
-    * without allocating a sync_file. */
-   if (ctx->in_sync_fd < 0) {
-      /* The private submit output already contains an immutable snapshot.
-       * Further fences on the same batch can snapshot its reusable syncobj. */
-      if (ctx->last_submit_fence) {
-         f->syncobj = ctx->last_submit_fence;
-         /* Both outputs were attached to the same successful submit.
-          * Only its private snapshot may share this batch's completion.
-          */
-         if (ctx->last_submit_batch) {
-            agx_fence_reference(ctx->base.screen,
-                                &ctx->last_submit_batch->exported_fence, f);
-         } else if (ctx->last_submit_complete) {
-            p_atomic_set(&f->signaled, true);
-         }
-         ctx->last_submit_batch = NULL;
-         ctx->last_submit_fence = 0;
-         return true;
+   /* The private submit output already contains an immutable snapshot.
+    * Further fences on the same batch can snapshot its reusable syncobj. */
+   if (ctx->in_sync_fd < 0 && ctx->last_submit_fence) {
+      f->syncobj = ctx->last_submit_fence;
+      /* Both outputs were attached to the same successful submit.
+       * Only its private snapshot may share this batch's completion.
+       */
+      if (ctx->last_submit_batch) {
+         agx_fence_reference(ctx->base.screen,
+                             &ctx->last_submit_batch->exported_fence, f);
+      } else if (ctx->last_submit_complete) {
+         p_atomic_set(&f->signaled, true);
       }
-
-      uint32_t syncobj = 0;
-
-      ret = agx_acquire_submit_syncobj(screen, &syncobj);
-      if (ret) {
-         agx_msg("create syncobj failed\n");
-         return false;
-      }
-
-      ret = drmSyncobjTransfer(dev->fd, syncobj, 0, ctx->syncobj, 0, 0);
-      if (!ret) {
-         f->syncobj = syncobj;
-         return true;
-      }
-
-      int err = ret == -1 ? errno : -ret;
-      agx_recycle_submit_syncobj(screen, syncobj);
-
-      if (err != EOPNOTSUPP && err != ENOSYS) {
-         agx_msg("syncobj transfer failed: %s\n", strerror(err));
-         return false;
-      }
-   }
-
-   int import_fd = -1;
-   bool close_import_fd = false;
-
-   /* A fence-only flush can have a server wait that has yet to reach a GPU
-    * submission. The newly exported fence must still follow that wait. In
-    * particular, Wayland explicit-sync clients use exactly this sequence when
-    * forwarding an acquire fence to a release fence without drawing.
-    *
-    * Poll the last rendering fence before exporting it: when it has already
-    * signaled, import ctx->in_sync_fd directly without exporting ctx->syncobj,
-    * duping, or merging sync_files. Leave ctx->in_sync_fd intact: a later real
-    * submission must wait on it too.
-    */
-   if (ctx->in_sync_fd >= 0) {
-      ret = agx_syncobj_wait_eintr(dev->fd, &ctx->syncobj, 1, 0,
-                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
-
-      if (ret == 0) {
-         import_fd = ctx->in_sync_fd;
-      } else if (agx_drm_error(ret) == ETIME) {
-         ret = drmSyncobjExportSyncFile(dev->fd, ctx->syncobj, &fd);
-         if (ret || fd < 0) {
-            if (fd >= 0)
-               close(fd);
-            agx_msg("export failed\n");
-            return false;
-         }
-
-         int merged = sync_merge("aurora-fence", fd, ctx->in_sync_fd);
-         if (merged >= 0) {
-            close(fd);
-            import_fd = merged;
-            close_import_fd = true;
-         } else if (agx_fallback_wait(fd, "fence merge failed") ||
-                    agx_fallback_wait(ctx->in_sync_fd, "fence merge failed")) {
-            close(fd);
-            agx_msg("failed to snapshot pending server wait\n");
-            return false;
-         } else {
-            import_fd = fd;
-            close_import_fd = true;
-         }
-      } else {
-         agx_msg("failed to snapshot pending server wait\n");
-         return false;
-      }
-   } else {
-      /* Fallback path when drmSyncobjTransfer is unsupported. */
-      ret = drmSyncobjExportSyncFile(dev->fd, ctx->syncobj, &fd);
-      if (ret || fd < 0) {
-         if (fd >= 0)
-            close(fd);
-         agx_msg("export failed\n");
-         return false;
-      }
-      import_fd = fd;
-      close_import_fd = true;
+      ctx->last_submit_batch = NULL;
+      ctx->last_submit_fence = 0;
+      return true;
    }
 
    uint32_t syncobj = 0;
-   ret = agx_acquire_submit_syncobj(screen, &syncobj);
-   if (ret) {
+   if (agx_acquire_submit_syncobj(screen, &syncobj)) {
       agx_msg("create syncobj failed\n");
-      if (close_import_fd)
-         close(import_fd);
       return false;
    }
 
-   ret = drmSyncobjImportSyncFile(dev->fd, syncobj, import_fd);
-   if (close_import_fd)
-      close(import_fd);
-   if (ret) {
-      agx_msg("import syncfile failed\n");
+   if (!agx_fence_copy_ctx_to_syncobj(ctx, syncobj)) {
       agx_recycle_submit_syncobj(screen, syncobj);
       return false;
    }
@@ -540,12 +575,41 @@ agx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f,
    agx_submit_pending(ctx);
 
    ret = drmSyncobjExportSyncFile(dev->fd, f->syncobj, &fd);
+   if ((ret || fd < 0) && f->is_semaphore && agx_drm_error(ret) == EINVAL) {
+      if (fd >= 0) {
+         close(fd);
+         fd = -1;
+      }
+
+      /* A threaded Vulkan submit may not have materialized the dma_fence onto
+       * the shared syncobj yet. Wait for materialization without blocking on
+       * GPU completion, then retry the export. */
+      uint64_t point = 0;
+      do {
+         ret = drmSyncobjTimelineWait(dev->fd, &f->syncobj, &point, 1,
+                                      INT64_MAX,
+                                      DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE,
+                                      NULL);
+      } while (ret < 0 && agx_drm_error(ret) == EINTR);
+
+      if (!ret)
+         ret = drmSyncobjExportSyncFile(dev->fd, f->syncobj, &fd);
+   }
    if (ret || fd < 0) {
       if (fd >= 0)
          close(fd);
       agx_msg("server-wait fence export failed\n");
       agx_fence_mark_context_fault(ctx);
       return;
+   }
+
+   /* EXT_external_objects resets binary semaphore state upon wait consumption
+    * so the syncobj can be re-signaled on the next frame. The exported
+    * sync_file holds its own kernel reference to the dma_fence. */
+   if (f->is_semaphore) {
+      p_atomic_set(&f->signaled, false);
+      if (drmSyncobjReset(dev->fd, &f->syncobj, 1))
+         agx_msg("semaphore syncobj reset failed\n");
    }
 
    ret = sync_accumulate("aurora", &ctx->in_sync_fd, fd);
@@ -559,4 +623,47 @@ agx_fence_server_sync(struct pipe_context *pctx, struct pipe_fence_handle *f,
       }
    }
    close(fd);
+}
+
+void
+agx_fence_server_signal(struct pipe_context *pctx, struct pipe_fence_handle *f,
+                        uint64_t value)
+{
+   if (!pctx || !pctx->screen || !f)
+      return;
+
+   struct agx_device *dev = agx_device(pctx->screen);
+   struct agx_context *ctx = agx_context(pctx);
+
+   if (value) {
+      agx_msg("unsupported non-zero server-signal fence value %" PRIu64 "\n",
+              value);
+      agx_fence_mark_context_fault(ctx);
+      return;
+   }
+
+   if (!util_queue_fence_is_signalled(&f->ready))
+      util_queue_fence_wait(&f->ready);
+
+   if (f->faulted || !f->syncobj)
+      return;
+
+   p_atomic_set(&f->signaled, false);
+
+   /* EXT_external_objects requires glSignalSemaphoreEXT to flush synchronously
+    * so the kernel has the signal fence attached before any external consumer
+    * submits a wait on this syncobj. */
+   pctx->flush(pctx, NULL, 0);
+
+   if (p_atomic_read(&ctx->any_faults)) {
+      /* Do not leave an external consumer waiting forever on a faulted
+       * context; attach the already-signaled dummy syncobj instead. */
+      agx_fence_copy_syncobj(dev, f->syncobj, ctx->dummy_syncobj);
+      return;
+   }
+
+   if (!agx_fence_copy_ctx_to_syncobj(ctx, f->syncobj)) {
+      agx_fence_mark_context_fault(ctx);
+      agx_fence_copy_syncobj(dev, f->syncobj, ctx->dummy_syncobj);
+   }
 }

@@ -368,6 +368,25 @@ test_threaded_context(struct pipe_screen *screen)
       fault_ctx->destroy(fault_ctx);
    }
 
+   /* EXT_semaphore_fd via threaded_context: semaphore_create +
+    * fence_server_signal syncs queued TC work cleanly, and flush_resource on
+    * a non-shareable buffer (as called by glWaitSemaphoreEXT/glSignalSemaphoreEXT
+    * buffer barriers) flushes without hitting single-level texture asserts. */
+   {
+      CHECK(screen->caps.fence_signal);
+      CHECK(screen->semaphore_create != NULL);
+      CHECK(pctx->fence_server_signal != NULL);
+
+      struct pipe_fence_handle *sem = screen->semaphore_create(screen);
+      CHECK(sem != NULL);
+
+      pctx->flush_resource(pctx, buf);
+      pctx->fence_server_signal(pctx, sem, 0);
+      CHECK(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);
+
+      screen->fence_reference(screen, &sem, NULL);
+   }
+
    test_generate_mipmap(screen, pctx);
 
    pipe_resource_reference(&tex, NULL);
