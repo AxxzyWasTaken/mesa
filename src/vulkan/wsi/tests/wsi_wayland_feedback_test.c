@@ -601,7 +601,7 @@ test_v4_kmsro_same_gpu_and_uncapped_group(void)
    wsi_wl_display_finish(&dpy);
 
    /* Create an IMMEDIATE swapchain with VK_KHR_swapchain_maintenance1 present-mode group
-    * and verify both zero PRIME blit (compressed modifier preserved) and 6 uncapped images. */
+    * and verify both zero PRIME blit (compressed modifier preserved) and 5 uncapped images. */
    const VkAllocationCallbacks *alloc = vk_default_allocator();
    const VkWaylandSurfaceCreateInfoKHR surf_info = {
       .sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR,
@@ -615,6 +615,7 @@ test_v4_kmsro_same_gpu_and_uncapped_group(void)
 
    const VkPresentModeKHR group_modes[] = {
       VK_PRESENT_MODE_IMMEDIATE_KHR,
+      VK_PRESENT_MODE_MAILBOX_KHR,
       VK_PRESENT_MODE_FIFO_KHR,
    };
    const VkSwapchainPresentModesCreateInfoKHR modes_info = {
@@ -652,8 +653,39 @@ test_v4_kmsro_same_gpu_and_uncapped_group(void)
            "kmsro v4 swapchain must not allocate PRIME staging buffers");
    require(last_created_image_modifier == TEST_COMPRESSED_MOD,
            "kmsro v4 swapchain must preserve compressed scanout modifier");
-   require(chain->image_count == WSI_WL_UNCAPPED_NUM_IMAGES,
-           "IMMEDIATE swapchain with present-mode group must get uncapped image count");
+   require(WSI_WL_UNCAPPED_NUM_IMAGES == 5,
+           "uncapped Wayland swapchain floor must stay at 5 images");
+   require(chain->image_count == 5,
+           "IMMEDIATE swapchain with present-mode group must get 5 uncapped images");
+   chain->destroy(chain, alloc);
+
+   /* MAILBOX swapchain also gets 5 uncapped images, staying within 5-frame
+    * app reservations such as Blender's GHOST_ContextVK. */
+   VkSwapchainCreateInfoKHR mailbox_info = sc_info;
+   mailbox_info.minImageCount = 4;
+   mailbox_info.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+   chain = NULL;
+   require(env.wsi.wsi[VK_ICD_WSI_PLATFORM_WAYLAND]->create_swapchain(
+              VkIcdSurfaceBase_from_handle(surface),
+              vk_device_to_handle(&env.device), &env.wsi, &mailbox_info, alloc,
+              &chain) == VK_SUCCESS,
+           "MAILBOX swapchain creation failed");
+   require(chain->image_count == 5,
+           "MAILBOX swapchain with present-mode group must get 5 uncapped images");
+   chain->destroy(chain, alloc);
+
+   /* Explicit minImageCount above WSI_WL_UNCAPPED_NUM_IMAGES is preserved. */
+   VkSwapchainCreateInfoKHR explicit6_info = sc_info;
+   explicit6_info.minImageCount = 6;
+   explicit6_info.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+   chain = NULL;
+   require(env.wsi.wsi[VK_ICD_WSI_PLATFORM_WAYLAND]->create_swapchain(
+              VkIcdSurfaceBase_from_handle(surface),
+              vk_device_to_handle(&env.device), &env.wsi, &explicit6_info, alloc,
+              &chain) == VK_SUCCESS,
+           "IMMEDIATE 6-image swapchain creation failed");
+   require(chain->image_count == 6,
+           "explicit minImageCount > 5 must be preserved");
    chain->destroy(chain, alloc);
 
    /* FIFO swapchain with present-mode group must NOT inflate image count. */

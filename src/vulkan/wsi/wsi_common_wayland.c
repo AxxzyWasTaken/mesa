@@ -2029,10 +2029,12 @@ wsi_wl_surface_get_support(VkIcdSurfaceBase *icd_surface,
 /* An uncapped (IMMEDIATE or MAILBOX) swapchain on a composited surface: the
  * compositor holds the image on screen and the one it latched for the next
  * refresh, and hands superseded images back only when it composites. With
- * WSI_WL_BUMPED_NUM_IMAGES the application gets two images per refresh,
- * which caps it at twice the display rate (240 fps at 120 Hz). Creating more
- * images than requested is allowed. */
-#define WSI_WL_UNCAPPED_NUM_IMAGES 6
+ * WSI_WL_BUMPED_NUM_IMAGES (4) the application gets two images per refresh,
+ * which caps it at twice the display rate (240 fps at 120 Hz). 5 images
+ * leaves three images free beyond the compositor's two — breaking the 2x
+ * display cap — while staying within the 5-frame pre-reservation used by
+ * Vulkan apps such as Blender's GHOST_ContextVK. */
+#define WSI_WL_UNCAPPED_NUM_IMAGES 5
 
 static uint32_t
 wsi_wl_surface_get_min_image_count(struct wsi_wl_display *display,
