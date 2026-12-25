@@ -1030,16 +1030,13 @@ try_hoist_postdom_arm(struct hoist_state *s, nir_block *pre,
    if (!any_load)
       return false;
 
-   /* Keep max-occupancy shaders in their tier, allow non-spilling shaders up
-    * to the non-spilling ceiling (AGX3B_NUM_REGS - 8 = 184 halves), and never
-    * push already-spilling shaders above their existing peak. */
-   const unsigned max_occ_regs =
-      agx_occupancy_for_register_count(0).max_registers;
-   const unsigned nospill_regs = AGX3B_NUM_REGS - 8;
+   /* Match try_hoist(): keep full-occupancy shaders in their tier, and cap
+    * shared headroom at AGX_AGX3B_RT_REGISTER_BUDGET so medium-GPR shaders do
+    * not drop occupancy tiers and spilling shaders do not hoist loads across
+    * hot loops under a higher peak elsewhere in the shader. */
    const unsigned postdom_shared =
-      s->peak <= max_occ_regs
-         ? max_occ_regs
-         : (s->peak <= nospill_regs ? nospill_regs : s->peak);
+      MAX2(MIN2(s->peak, AGX_AGX3B_RT_REGISTER_BUDGET),
+           agx_occupancy_for_register_count(0).max_registers);
    const unsigned arm_limit = MAX2(arm_peak(s, arm_list), postdom_shared);
    const unsigned other_limit = MAX2(arm_peak(s, other_list), postdom_shared);
    const unsigned merge_limit = MAX2(block_peak(s, merge), postdom_shared);

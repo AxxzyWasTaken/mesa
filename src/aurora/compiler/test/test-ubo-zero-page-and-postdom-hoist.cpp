@@ -1384,4 +1384,248 @@ TEST_F(UboZeroPageAndPostdomHoist, ImplicationFactStrengtheningDoesNotLeak)
    ralloc_free(b.shader);
 }
 
+TEST_F(UboZeroPageAndPostdomHoist,
+       PostdomNegativeMediumGprAndHighGlobalPeakGuards)
+{
+   const unsigned access =
+      ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE;
+
+   /* Case A: Medium-GPR shader (peak ~148h, well below AGX3B_NUM_REGS - 8).
+    * Hoisting a shared vec4 load (+8h) across else must not raise else above
+    * its peak / AGX_AGX3B_RT_REGISTER_BUDGET (144h) and drop occupancy tiers. */
+   /* Case B: High global peak earlier in the shader (~210h, already dead
+    * before the if) must not inflate postdom_shared for a lower-pressure if. */
+   for (unsigned with_global_spike = 0; with_global_spike < 2;
+        ++with_global_spike) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options,
+         with_global_spike ? "postdom_neg_global_spike"
+                           : "postdom_neg_medium_gpr");
+
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *ucond = nir_ine_imm(&b, agx_test_load_preamble(&b, 1, 32, 6), 0);
+      nir_def *x = nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
+
+      if (with_global_spike) {
+         nir_def *spike[105];
+         for (unsigned i = 0; i < 105; ++i)
+            spike[i] = nir_imul_imm(&b, x, 2001 + 2 * i);
+         nir_def *ssum = spike[0];
+         for (unsigned i = 1; i < 105; ++i)
+            ssum = nir_ixor(&b, ssum, spike[i]);
+         emit_out_store(&b, ssum, nir_iadd_imm(&b, x, 7));
+      }
+
+      /* 68 live 32-bit values (136 halves) carried across the if into merge. */
+      nir_def *live[68];
+      for (unsigned i = 0; i < 68; ++i)
+         live[i] = nir_imul_imm(&b, x, 3 + 2 * i);
+
+      nir_push_if(&b, ucond);
+      {
+         nir_def *vt = emit_load_const_vec(&b, 4, base, x, access, NULL);
+         emit_out_store(&b, nir_channel(&b, vt, 0), x);
+      }
+      nir_push_else(&b, NULL);
+      {
+         /* 6 extra live 32-bit temps (+12h -> other_peak ~148h > 144h). */
+         nir_def *extra[6];
+         for (unsigned i = 0; i < 6; ++i)
+            extra[i] = nir_imul_imm(&b, x, 1001 + 2 * i);
+         nir_def *esum = extra[0];
+         for (unsigned i = 1; i < 6; ++i)
+            esum = nir_ixor(&b, esum, extra[i]);
+         emit_out_store(&b, esum, x);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *sum = nir_imm_int(&b, 0);
+      for (unsigned i = 0; i < 68; ++i)
+         sum = nir_ixor(&b, sum, live[i]);
+      nir_def *vm = emit_load_const_vec(&b, 4, base, x, access, NULL);
+      emit_out_store(&b, nir_iadd(&b, sum, nir_channel(&b, vm, 1)),
+                     nir_iadd_imm(&b, x, 1));
+
+      nir_opt_cse(b.shader);
+      nir_validate_shader(b.shader, "before postdom pressure cap");
+      EXPECT_FALSE(agx_nir_opt_hoist_if_loads(b.shader));
+      EXPECT_EQ(count_loads_in_cf_list(&b.impl->body), 2u);
+      nir_validate_shader(b.shader, "after postdom pressure cap");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(UboZeroPageAndPostdomHoist, ClusterCollapsePressureGuard)
+{
+   const unsigned access =
+      ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE;
+
+   /* Sequentially consumed 6-vec3 dynamic zero-page cluster: each vec3 is
+    * consumed immediately before the next load, so collapsing all 6 loads
+    * across a diamond turns 6h of transient load pressure into 36h of
+    * simultaneous merge PHIs. Allowed within full occupancy (0 extra live),
+    * rejected when live pressure already exceeds max_occ_regs (56 live = 112h). */
+   for (unsigned high_pressure = 0; high_pressure < 2; ++high_pressure) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options,
+         high_pressure ? "zp_cluster_pressure_reject"
+                       : "zp_cluster_pressure_low_ok");
+
+      nir_def *base_lo = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *base_hi = agx_test_load_preamble(&b, 1, 32, 2);
+      nir_def *limit = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *x = nir_u2u32(&b, nir_channel(&b, nir_load_pixel_coord(&b), 0));
+
+      nir_def *live[56];
+      if (high_pressure) {
+         for (unsigned i = 0; i < 56; ++i)
+            live[i] = nir_imul_imm(&b, x, 5 + 2 * i);
+      }
+
+      nir_def *acc = nir_imm_float(&b, 0.0f);
+      const uint32_t offsets[6] = {0x100u, 0x102u, 0x104u,
+                                   0x106u, 0x108u, 0x10au};
+      for (unsigned i = 0; i < 6; ++i) {
+         nir_def *idx =
+            nir_imadshl_agx(&b, x, nir_imm_int(&b, 6u),
+                            nir_imm_int(&b, offsets[i]), nir_imm_int(&b, 0u));
+         nir_def *ptr =
+            emit_zp_mux_split(&b, nir_ult(&b, idx, limit), base_lo, base_hi);
+         nir_def *v =
+            emit_load_const_vec(&b, 3, ptr, nir_imm_int(&b, i * 3u), access,
+                                NULL);
+         acc = nir_ffma(&b, nir_channel(&b, v, 0), nir_channel(&b, v, 1), acc);
+         acc = nir_fadd(&b, acc, nir_channel(&b, v, 2));
+      }
+
+      if (high_pressure) {
+         nir_def *sum = nir_imm_int(&b, 0);
+         for (unsigned i = 0; i < 56; ++i)
+            sum = nir_ixor(&b, sum, live[i]);
+         acc = nir_fadd(&b, acc, nir_u2f32(&b, sum));
+      }
+      emit_out_store(&b, acc, x);
+
+      nir_validate_shader(b.shader, "before zp cluster pressure");
+      const bool progress = agx_nir_opt_ubo_zero_page_clusters(b.shader);
+      nir_validate_shader(b.shader, "after zp cluster pressure");
+
+      if (high_pressure) {
+         EXPECT_FALSE(progress);
+         EXPECT_EQ(find_first_if(b.impl), nullptr);
+      } else {
+         EXPECT_TRUE(progress);
+         EXPECT_NE(find_first_if(b.impl), nullptr);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Above max_occ_regs (54 live = 108h), a cluster whose collapsed diamond
+    * peak does not exceed orig_span_peak still collapses cleanly. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         "zp_cluster_high_pressure_no_increase_ok");
+
+      nir_def *base_lo = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *base_hi = agx_test_load_preamble(&b, 1, 32, 2);
+      nir_def *limit = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *idx = nir_load_local_invocation_index(&b);
+
+      nir_def *live[54];
+      for (unsigned i = 0; i < 54; ++i)
+         live[i] = nir_imul_imm(&b, idx, 7 + 2 * i);
+
+      nir_def *p0 = emit_zp_mux_split(
+         &b, nir_ult(&b, nir_iadd_imm(&b, idx, 0x20u), limit), base_lo, base_hi);
+      nir_def *d0 =
+         emit_load_const_vec(&b, 1, p0, nir_imm_int(&b, 0u), access, NULL);
+
+      /* 8 temporary values inside the span raise orig_span_peak (~128h) well
+       * above the collapsed diamond peak (~118h). */
+      nir_def *tmp[8];
+      for (unsigned i = 0; i < 8; ++i)
+         tmp[i] = nir_imul_imm(&b, d0, 101 + 2 * i);
+      nir_def *tsum = tmp[0];
+      for (unsigned i = 1; i < 8; ++i)
+         tsum = nir_ixor(&b, tsum, tmp[i]);
+
+      nir_def *p1 = emit_zp_mux_split(
+         &b, nir_ult(&b, nir_iadd_imm(&b, idx, 0x24u), limit), base_lo, base_hi);
+      nir_def *d1 =
+         emit_load_const_vec(&b, 1, p1, nir_imm_int(&b, 1u), access, NULL);
+
+      nir_def *sum = nir_iadd(&b, tsum, d1);
+      for (unsigned i = 0; i < 54; ++i)
+         sum = nir_ixor(&b, sum, live[i]);
+      emit_out_store(&b, sum, idx);
+
+      nir_validate_shader(b.shader, "before zp cluster no increase");
+      EXPECT_TRUE(agx_nir_opt_ubo_zero_page_clusters(b.shader));
+      nir_validate_shader(b.shader, "after zp cluster no increase");
+      EXPECT_NE(find_first_if(b.impl), nullptr);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(UboZeroPageAndPostdomHoist, ClusterCollapseFreshAndMultiClusterMetadata)
+{
+   /* Freshly built single-block shader with NO prior nir_validate_shader() or
+    * nir_index_blocks() (impl->num_blocks == 0) containing two independent
+    * dynamic clusters so collapse #1 splits the CFG and invalidates metadata
+    * before collapse #2 recomputes liveness. Exercises nir_metadata_block_index
+    * requirement in both debug and NDEBUG builds. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "zp_cluster_fresh_multi");
+
+   nir_def *base0_lo = agx_test_load_preamble(&b, 1, 32, 0);
+   nir_def *base0_hi = agx_test_load_preamble(&b, 1, 32, 2);
+   nir_def *limit0 = agx_test_load_preamble(&b, 1, 32, 4);
+   nir_def *base1_lo = agx_test_load_preamble(&b, 1, 32, 6);
+   nir_def *base1_hi = agx_test_load_preamble(&b, 1, 32, 8);
+   nir_def *limit1 = agx_test_load_preamble(&b, 1, 32, 10);
+   nir_def *idx = nir_load_local_invocation_index(&b);
+   const unsigned access =
+      ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE;
+
+   nir_def *p0 = emit_zp_mux_split(
+      &b, nir_ult(&b, nir_iadd_imm(&b, idx, 0x20u), limit0), base0_lo,
+      base0_hi);
+   nir_def *p1 = emit_zp_mux_split(
+      &b, nir_ult(&b, nir_iadd_imm(&b, idx, 0x24u), limit0), base0_lo,
+      base0_hi);
+   nir_def *d0 =
+      emit_load_const_vec(&b, 1, p0, nir_imm_int(&b, 0u), access, NULL);
+   nir_def *d1 =
+      emit_load_const_vec(&b, 1, p1, nir_imm_int(&b, 1u), access, NULL);
+
+   nir_def *q0 = emit_zp_mux_split(
+      &b, nir_ult(&b, nir_iadd_imm(&b, idx, 0x40u), limit1), base1_lo,
+      base1_hi);
+   nir_def *q1 = emit_zp_mux_split(
+      &b, nir_ult(&b, nir_iadd_imm(&b, idx, 0x44u), limit1), base1_lo,
+      base1_hi);
+   nir_def *e0 =
+      emit_load_const_vec(&b, 1, q0, nir_imm_int(&b, 2u), access, NULL);
+   nir_def *e1 =
+      emit_load_const_vec(&b, 1, q1, nir_imm_int(&b, 3u), access, NULL);
+
+   emit_out_store(&b, nir_iadd(&b, nir_iadd(&b, d0, d1), nir_iadd(&b, e0, e1)),
+                  idx);
+
+   ASSERT_EQ(b.impl->num_blocks, 0u);
+   ASSERT_EQ(b.impl->valid_metadata, nir_metadata_none);
+   EXPECT_TRUE(agx_nir_opt_ubo_zero_page_clusters(b.shader));
+   nir_validate_shader(b.shader, "after zp_cluster_fresh_multi");
+
+   unsigned num_ifs = 0;
+   foreach_list_typed(nir_cf_node, n, node, &b.impl->body) {
+      if (n->type == nir_cf_node_if)
+         num_ifs++;
+   }
+   EXPECT_EQ(num_ifs, 2u);
+   EXPECT_FALSE(agx_nir_opt_ubo_zero_page_clusters(b.shader));
+   ralloc_free(b.shader);
+}
+
 } /* namespace */
