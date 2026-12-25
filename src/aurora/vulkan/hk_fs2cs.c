@@ -954,6 +954,19 @@ fs2cs_capture_last_draw_state(struct hk_cmd_buffer *cmd)
    return true;
 }
 
+bool
+hk_fs2cs_pbe_force_uncompressed(enum agx_chip chip,
+                                const struct ail_layout *layout,
+                                unsigned level,
+                                bool g17p_uncompressed_eot)
+{
+   if (hk_chip_supports_compressed_storage_pbe(chip))
+      return false;
+
+   return agx_chip_is_agx2(chip) || g17p_uncompressed_eot ||
+          !ail_is_level_logically_compressed(layout, level);
+}
+
 /* Non-Gen10 PBE per-pixel image_write cannot safely merge into compressed
  * tiles or initialize arbitrary/zeroed compression metadata. Only admit
  * full-level discarding passes (CLEAR / DONT_CARE) on GPU-tiled bound images
@@ -1257,7 +1270,9 @@ hk_fs2cs_try_defer_draw(struct hk_cmd_buffer *cmd, bool indexed, uint32_t count,
       }
       const struct ail_layout *layout = &image->planes[0].layout;
       if (agx_chip_native_agx3(dev->dev.chip)) {
-         if (layout->compressed && !att->g17p_uncompressed_eot) {
+         if (ail_is_level_logically_compressed(layout,
+                                               iview->vk.base_mip_level) &&
+             !att->g17p_uncompressed_eot) {
             const enum hk_fs2cs_block_fmt bfmt =
                hk_fs2cs_block_fmt_for_pipe(rt_fmt);
             if (render->color_att_count >
@@ -2410,7 +2425,9 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
 
       const struct ail_layout *layout = &image->planes[0].layout;
       if (agx_chip_native_agx3(dev->dev.chip)) {
-         if (layout->compressed && !att->g17p_uncompressed_eot) {
+         if (ail_is_level_logically_compressed(layout,
+                                               iview->vk.base_mip_level) &&
+             !att->g17p_uncompressed_eot) {
             if (rt_count > hk_fs2cs_block_store_max_rts(dev->dev.chip) ||
                 !iview->planes[0].eot_pbe_valid ||
                 layout->tiling != AIL_TILING_GPU ||
@@ -2614,24 +2631,27 @@ fs2cs_prepare_draw(struct hk_cmd_buffer *cmd, uint32_t draw_idx,
     * indexed sampler/read lowering). */
    struct hk_fs2cs_desc_table descs = {0};
    for (unsigned i = 0; i < rt_count; ++i) {
+      struct hk_image_view *iview = render->color_att[i].iview;
       if (rt_block_store[i] || rt_compressed_noop[i]) {
-         descs.pbe[i] = render->color_att[i].iview->planes[0].eot;
+         descs.pbe[i] = iview->planes[0].eot;
       } else {
-         const bool force_uncomp =
-            !supports_compressed_pbe &&
-            (agx2 || render->color_att[i].g17p_uncompressed_eot);
-         if (!hk_image_view_pack_fs2cs_pbe_ex(
-                dev, render->color_att[i].iview, force_uncomp, &descs.pbe[i])) {
+         const struct hk_image *image =
+            container_of(iview->vk.image, struct hk_image, vk);
+         const struct ail_layout *layout = &image->planes[0].layout;
+         const bool force_uncomp = hk_fs2cs_pbe_force_uncompressed(
+            dev->dev.chip, layout, iview->vk.base_mip_level,
+            render->color_att[i].g17p_uncompressed_eot);
+         if (!hk_image_view_pack_fs2cs_pbe_ex(dev, iview, force_uncomp,
+                                              &descs.pbe[i])) {
             fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
             goto out;
          }
       }
       if (rt_needs_dst[i]) {
          const bool tex_ok = agx2
-            ? hk_image_view_pack_fs2cs_tex(dev, render->color_att[i].iview,
-                                           &descs.tex[i])
+            ? hk_image_view_pack_fs2cs_tex(dev, iview, &descs.tex[i])
             : hk_image_view_get_fs2cs_tex_heap_index(
-                 dev, render->color_att[i].iview, &descs.tex_heap[i].index);
+                 dev, iview, &descs.tex_heap[i].index);
          if (!tex_ok) {
             fs2cs_stat_refuse(dev, HK_FS2CS_REFUSE_PBE);
             goto out;

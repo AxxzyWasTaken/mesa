@@ -506,18 +506,26 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
        * compressed-read vs uncompressed-write texture-cache hazards during
        * in-pass blending. Likewise, lazy-decompressed Gen9 storage+RT images
        * pack application HK_DESC_USAGE_STORAGE views uncompressed so storage
-       * reads/writes operate directly on tile_uncompressed tiles. */
+       * reads/writes operate directly on tile_uncompressed tiles, and single-
+       * level HK_DESC_USAGE_FS2CS dst-read descriptors on uncompressed tail
+       * mips (including narrow 16x8 tails) match force_uncompressed PBE
+       * packing on chips without native compressed storage PBE. */
       const bool g17p_storage_uncompressed =
          agx_chip_native_agx3(dev->dev.chip) &&
          image->g17p_storage_decomp &&
          usage == HK_DESC_USAGE_STORAGE &&
          !(view->vk.create_flags &
            VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
+      const bool fs2cs_tail_uncompressed =
+         usage == HK_DESC_USAGE_FS2CS &&
+         !hk_chip_supports_compressed_storage_pbe(dev->dev.chip) &&
+         !ail_is_level_logically_compressed(layout, level);
       const bool compressed_tex =
          layout->compressed &&
          !(agx_chip_uses_indexed_sampler_path(dev->dev.chip) &&
            usage == HK_DESC_USAGE_EMRT) &&
-         !g17p_storage_uncompressed;
+         !g17p_storage_uncompressed &&
+         !fs2cs_tail_uncompressed;
       if (compressed_tex) {
          cfg.compressed = true;
          cfg.extended = true;

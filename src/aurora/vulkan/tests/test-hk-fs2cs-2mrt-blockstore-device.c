@@ -59,9 +59,17 @@ struct dispatch_record {
    bool m5;
 };
 
+struct pbe_pack_record {
+   uint32_t base_mip_level;
+   bool force_uncompressed;
+   struct hk_native_pbe_descriptor pbe;
+};
+
 static struct dispatch_record recorded[32];
 static unsigned recorded_count;
 static unsigned replayed_count;
+static struct pbe_pack_record pbe_packs[32];
+static unsigned pbe_pack_count;
 
 __typeof__(hk_fs2cs_dispatch_m5) __real_hk_fs2cs_dispatch_m5,
    __wrap_hk_fs2cs_dispatch_m5;
@@ -71,6 +79,9 @@ __typeof__(hk_fs2cs_dispatch_agx2) __real_hk_fs2cs_dispatch_agx2,
    __wrap_hk_fs2cs_dispatch_agx2;
 __typeof__(hk_fs2cs_replay_draw) __real_hk_fs2cs_replay_draw,
    __wrap_hk_fs2cs_replay_draw;
+__typeof__(hk_image_view_pack_fs2cs_pbe_ex)
+   __real_hk_image_view_pack_fs2cs_pbe_ex,
+   __wrap_hk_image_view_pack_fs2cs_pbe_ex;
 
 static void
 log_dispatch(struct hk_cs *cs, const struct hk_shader *s, uint32_t wg_sz,
@@ -142,6 +153,47 @@ __wrap_hk_fs2cs_replay_draw(struct hk_cmd_buffer *cmd, bool indexed,
    replayed_count++;
    __real_hk_fs2cs_replay_draw(cmd, indexed, count, first, vertex_offset,
                                first_instance);
+}
+
+bool
+__wrap_hk_image_view_pack_fs2cs_pbe_ex(struct hk_device *d,
+                                       const struct hk_image_view *view,
+                                       bool force_uncompressed,
+                                       struct hk_native_pbe_descriptor *out)
+{
+   const bool ok =
+      __real_hk_image_view_pack_fs2cs_pbe_ex(d, view, force_uncompressed, out);
+   if (ok && view && out) {
+      if (pbe_pack_count < ARRAY_SIZE(pbe_packs)) {
+         pbe_packs[pbe_pack_count] = (struct pbe_pack_record){
+            .base_mip_level = view->vk.base_mip_level,
+            .force_uncompressed = force_uncompressed,
+            .pbe = *out,
+         };
+      }
+      pbe_pack_count++;
+   }
+   return ok;
+}
+
+static void
+check_gen9_uncomp_tail_pbe(const struct pbe_pack_record *rec,
+                           uint32_t expect_level, uint32_t expect_max_level)
+{
+   CHECK(rec->base_mip_level == expect_level);
+   CHECK(rec->force_uncompressed);
+   uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+   memcpy(&w0, &rec->pbe.opaque[0], 8);
+   memcpy(&w1, &rec->pbe.opaque[2], 8);
+   memcpy(&w2, &rec->pbe.opaque[4], 8);
+   memcpy(&w3, &rec->pbe.opaque[6], 8);
+   CHECK((w0 & (UINT64_C(1) << 59)) == 0);
+   CHECK((w0 & (UINT64_C(1) << 58)) != 0);
+   CHECK((w1 & (UINT64_C(1) << 63)) != 0);
+   CHECK((w2 & ((UINT64_C(1) << 44) - 1)) == 0);
+   CHECK(((w2 >> 44) & 0xfu) == expect_level);
+   CHECK(((w2 >> 48) & 0xfu) == expect_max_level);
+   CHECK(w3 == 0);
 }
 
 struct img_slot {
@@ -444,6 +496,7 @@ begin_cb(VkCommandPool pool)
    CHECK(PROC(BeginCommandBuffer)(cb, &bi) == VK_SUCCESS);
    recorded_count = 0;
    replayed_count = 0;
+   pbe_pack_count = 0;
    return cb;
 }
 
@@ -1117,6 +1170,202 @@ main(void)
             recorded[0].nr_gprs, recorded[0].scratch_size,
             recorded[0].spills, recorded[0].fills));
          PROC(FreeCommandBuffers)(device, cpool, 1, &cb);
+      }
+   }
+
+   /* 10. Per-level uncompressed tail mips on 256x128 9-mip compressed images:
+    * verify fs2cs_prepare_draw() wires force_uncompressed into
+    * hk_image_view_pack_fs2cs_pbe_ex() end-to-end across AGX3B (G15/G16/G17P)
+    * and preserves native compressed PBEs on M5/M6 (G17S/G18G). */
+   {
+      VkImage mip_imgs[3] = {VK_NULL_HANDLE};
+      VkDeviceMemory mip_mems[3] = {VK_NULL_HANDLE};
+      VkImageView mip_v0[3] = {VK_NULL_HANDLE};
+      VkImageView mip_v3[3] = {VK_NULL_HANDLE};
+      VkImageView mip_v4[3] = {VK_NULL_HANDLE};
+      VkImageView mip_v5[3] = {VK_NULL_HANDLE};
+      for (unsigned i = 0; i < 3; ++i) {
+         const VkImageCreateInfo ici = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+            .extent = {256, 128, 1},
+            .mipLevels = 9,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_OPTIMAL,
+            .usage = comp_usage,
+            .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+         };
+         CHECK(PROC(CreateImage)(device, &ici, NULL, &mip_imgs[i]) ==
+               VK_SUCCESS);
+         VkMemoryRequirements req;
+         PROC(GetImageMemoryRequirements)(device, mip_imgs[i], &req);
+         const VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = req.size,
+            .memoryTypeIndex = 0,
+         };
+         CHECK(PROC(AllocateMemory)(device, &mai, NULL, &mip_mems[i]) ==
+               VK_SUCCESS);
+         CHECK(PROC(BindImageMemory)(device, mip_imgs[i], mip_mems[i], 0) ==
+               VK_SUCCESS);
+         const uint32_t lvls[4] = {0, 3, 4, 5};
+         VkImageView *dst_views[4] = {
+            &mip_v0[i], &mip_v3[i], &mip_v4[i], &mip_v5[i],
+         };
+         for (unsigned k = 0; k < 4; ++k) {
+            const VkImageViewCreateInfo vci = {
+               .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+               .image = mip_imgs[i],
+               .viewType = VK_IMAGE_VIEW_TYPE_2D,
+               .format = VK_FORMAT_B10G11R11_UFLOAT_PACK32,
+               .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, lvls[k], 1, 0, 1},
+            };
+            CHECK(PROC(CreateImageView)(device, &vci, NULL, dst_views[k]) ==
+                  VK_SUCCESS);
+         }
+         VK_FROM_HANDLE(hk_image, hk_m, mip_imgs[i]);
+         CHECK(hk_m->planes[0].layout.compressed);
+         CHECK(ail_is_level_logically_compressed(&hk_m->planes[0].layout, 0));
+         CHECK(ail_is_level_logically_compressed(&hk_m->planes[0].layout, 3));
+         CHECK(!ail_is_level_logically_compressed(&hk_m->planes[0].layout, 4));
+         CHECK(!ail_is_level_logically_compressed(&hk_m->planes[0].layout, 5));
+      }
+
+      const VkRect2D area_l0 = {{0, 0}, {256, 128}};
+      const VkRect2D area_l4 = {{0, 0}, {16, 8}};
+      const VkRect2D area_l5 = {{0, 0}, {8, 4}};
+
+      /* 10a. Level 0 (compressed) vs level 4 (16x8 narrow tail) and level 5
+       * (8x4 tail) on 1-RT: AGX3B uses block-store on level 0 and scalar
+       * force_uncompressed=true PBE on levels 4 and 5; M5/M6 keep
+       * force_uncompressed=false across all levels. */
+      {
+         VkCommandBuffer cb = begin_cb(cpool);
+         record_draw_pass(cb, p_1r11, playout, dset, 1, &mip_v0[0],
+                          VK_ATTACHMENT_LOAD_OP_DONT_CARE, area_l0, 3);
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+         unsigned vdms = 0, cdms = 0;
+         count_streams(cb, &vdms, &cdms);
+         CHECK(recorded_count == 1 && replayed_count == 0 && vdms == 0 &&
+               cdms == 1);
+         if (agx3b) {
+            CHECK(recorded[0].imageblock_stride > 0 && recorded[0].wg_sz == 16);
+            CHECK(pbe_pack_count == 0);
+         } else {
+            CHECK(recorded[0].imageblock_stride == 0);
+            CHECK(pbe_pack_count == 1 && !pbe_packs[0].force_uncompressed);
+         }
+         PROC(FreeCommandBuffers)(device, cpool, 1, &cb);
+      }
+
+      const VkImageView tail_views[2] = {mip_v4[0], mip_v5[0]};
+      const VkRect2D tail_areas[2] = {area_l4, area_l5};
+      const uint32_t tail_lvls[2] = {4, 5};
+      for (unsigned t = 0; t < 2; ++t) {
+         VkCommandBuffer cb = begin_cb(cpool);
+         record_draw_pass(cb, p_1r11, playout, dset, 1, &tail_views[t],
+                          VK_ATTACHMENT_LOAD_OP_DONT_CARE, tail_areas[t], 3);
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+         unsigned vdms = 0, cdms = 0;
+         count_streams(cb, &vdms, &cdms);
+         CHECK(recorded_count == 1 && replayed_count == 0 && vdms == 0 &&
+               cdms == 1);
+         CHECK(recorded[0].imageblock_stride == 0 && recorded[0].wg_sz == 8);
+         CHECK(pbe_pack_count == 1);
+         if (agx3b)
+            check_gen9_uncomp_tail_pbe(&pbe_packs[0], tail_lvls[t], 8);
+         else
+            CHECK(!pbe_packs[0].force_uncompressed);
+         PROC(FreeCommandBuffers)(device, cpool, 1, &cb);
+      }
+
+      /* 10b. Heavy 2-MRT (>32 GPRs) and 3-RT on narrow 16x8 tail mip (level 4):
+       * admitted as scalar FS2CS on all 5 chips (including G15), with
+       * force_uncompressed=true Gen9 PBEs on AGX3B. */
+      {
+         VkCommandBuffer cb = begin_cb(cpool);
+         record_draw_pass(cb, p_heavy, playout, dset, 2, mip_v4,
+                          VK_ATTACHMENT_LOAD_OP_DONT_CARE, area_l4, 3);
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+         unsigned vdms = 0, cdms = 0;
+         count_streams(cb, &vdms, &cdms);
+         CHECK(recorded_count == 1 && replayed_count == 0 && vdms == 0 &&
+               cdms == 1);
+         CHECK(recorded[0].imageblock_stride == 0 && recorded[0].wg_sz == 8);
+         CHECK(pbe_pack_count == 2);
+         for (unsigned i = 0; i < 2; ++i) {
+            if (agx3b)
+               check_gen9_uncomp_tail_pbe(&pbe_packs[i], 4, 8);
+            else
+               CHECK(!pbe_packs[i].force_uncompressed);
+         }
+         PROC(FreeCommandBuffers)(device, cpool, 1, &cb);
+      }
+      {
+         VkCommandBuffer cb = begin_cb(cpool);
+         record_draw_pass(cb, p_3mrt, playout, dset, 3, mip_v4,
+                          VK_ATTACHMENT_LOAD_OP_DONT_CARE, area_l4, 3);
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+         unsigned vdms = 0, cdms = 0;
+         count_streams(cb, &vdms, &cdms);
+         CHECK(recorded_count == 1 && replayed_count == 0 && vdms == 0 &&
+               cdms == 1);
+         CHECK(recorded[0].imageblock_stride == 0 && recorded[0].wg_sz == 8);
+         CHECK(pbe_pack_count == 3);
+         for (unsigned i = 0; i < 3; ++i) {
+            if (agx3b)
+               check_gen9_uncomp_tail_pbe(&pbe_packs[i], 4, 8);
+            else
+               CHECK(!pbe_packs[i].force_uncompressed);
+         }
+         PROC(FreeCommandBuffers)(device, cpool, 1, &cb);
+      }
+
+      /* 10c. 2-MRT compressed no-op (RT1 level 3 unwritten + LOAD) paired with
+       * written blended narrow tail mip (RT0 level 4): G16/G17P admit scalar
+       * FS2CS with force_uncompressed=true on RT0 and eot on no-op RT1; G15
+       * refuses upfront; M5/M6 admit with force_uncompressed=false. */
+      {
+         const VkImageView v_tail_noop[2] = {mip_v4[0], mip_v3[1]};
+         const VkAttachmentLoadOp ops_dc_load[2] = {
+            VK_ATTACHMENT_LOAD_OP_LOAD,
+            VK_ATTACHMENT_LOAD_OP_LOAD,
+         };
+         VkCommandBuffer cb = begin_cb(cpool);
+         record_draw_pass_ops(cb, p_rt0_only_blend0, playout, dset, 2,
+                              v_tail_noop, ops_dc_load, area_l4, 3);
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+         unsigned vdms = 0, cdms = 0;
+         count_streams(cb, &vdms, &cdms);
+         if (agx3b && !agx3b_2mrt) {
+            CHECK(recorded_count == 0 && replayed_count == 0 && vdms == 1 &&
+                  cdms == 0);
+         } else {
+            CHECK(recorded_count == 1 && replayed_count == 0 && vdms == 0 &&
+                  cdms == 1);
+            CHECK(recorded[0].imageblock_stride == 0 &&
+                  recorded[0].wg_sz == 16);
+            if (agx3b) {
+               CHECK(pbe_pack_count == 1);
+               check_gen9_uncomp_tail_pbe(&pbe_packs[0], 4, 8);
+            } else {
+               CHECK(pbe_pack_count == 2);
+               CHECK(!pbe_packs[0].force_uncompressed &&
+                     !pbe_packs[1].force_uncompressed);
+            }
+         }
+         PROC(FreeCommandBuffers)(device, cpool, 1, &cb);
+      }
+
+      for (unsigned i = 0; i < 3; ++i) {
+         PROC(DestroyImageView)(device, mip_v5[i], NULL);
+         PROC(DestroyImageView)(device, mip_v4[i], NULL);
+         PROC(DestroyImageView)(device, mip_v3[i], NULL);
+         PROC(DestroyImageView)(device, mip_v0[i], NULL);
+         PROC(DestroyImage)(device, mip_imgs[i], NULL);
+         PROC(FreeMemory)(device, mip_mems[i], NULL);
       }
    }
 

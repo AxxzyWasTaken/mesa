@@ -11,6 +11,7 @@
 
 #include "aurora/compiler/agx3_ioto_uniform_program.h"
 #include "aurora/compiler/agx_compile.h"
+#include "aurora/genxml/agx3_cmdstream.h"
 #include "aurora/layout/layout.h"
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/lib/agx_tilebuffer.h"
@@ -3766,6 +3767,11 @@ check_agx3b_block_store_rmw_draw_shape(void)
       imgs[i]->vk.usage =
          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
       imgs[i]->plane_count = 1;
+      imgs[i]->planes[0].layout.width_px = 60;
+      imgs[i]->planes[0].layout.height_px = 60;
+      imgs[i]->planes[0].layout.depth_px = 1;
+      imgs[i]->planes[0].layout.sample_count_sa = 1;
+      imgs[i]->planes[0].layout.levels = 1;
       imgs[i]->planes[0].layout.compressed = true;
       imgs[i]->planes[0].layout.tiling = AIL_TILING_GPU;
       imgs[i]->planes[0].layout.policy = AIL_LAYOUT_POLICY_LEGACY;
@@ -4439,6 +4445,11 @@ check_multidraw_and_multitri_deferral(void)
    img->vk.usage =
       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
    img->plane_count = 1;
+   img->planes[0].layout.width_px = 64;
+   img->planes[0].layout.height_px = 64;
+   img->planes[0].layout.depth_px = 1;
+   img->planes[0].layout.sample_count_sa = 1;
+   img->planes[0].layout.levels = 1;
    img->planes[0].layout.compressed = true;
    img->planes[0].layout.tiling = AIL_TILING_GPU;
    img->planes[0].layout.policy = AIL_LAYOUT_POLICY_LEGACY;
@@ -5253,6 +5264,11 @@ check_agx3b_2mrt_block_store(void)
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
          imgs[i]->plane_count = 1;
          imgs[i]->planes[0].addr = UINT64_C(0x10000000) + i * UINT64_C(0x100000);
+         imgs[i]->planes[0].layout.width_px = 64;
+         imgs[i]->planes[0].layout.height_px = 64;
+         imgs[i]->planes[0].layout.depth_px = 1;
+         imgs[i]->planes[0].layout.sample_count_sa = 1;
+         imgs[i]->planes[0].layout.levels = 1;
          imgs[i]->planes[0].layout.size_B = 0x40000;
          imgs[i]->planes[0].layout.compressed = true;
          imgs[i]->planes[0].layout.tiling = AIL_TILING_GPU;
@@ -5553,6 +5569,397 @@ check_agx3b_2mrt_block_store(void)
    ralloc_free(vs);
 }
 
+/* On AGX3B, tail mip levels (< 16px in either dimension) of a compressed
+ * image are stored uncompressed (including the narrow tail where metadata
+ * space is reserved but ail_is_level_logically_compressed() is false). FS2CS
+ * must take the scalar uncompressed PBE path for those tail mips instead of
+ * forcing block-store admission, and pack an uncompressed Gen9 mip-chain PBE
+ * without a compression bit or acceleration buffer pointer. */
+static void
+check_agx3b_uncompressed_tail_mip(void)
+{
+   nir_builder vb = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "agx3b_tail_vs");
+   nir_store_output(&vb, nir_imm_vec4(&vb, 0.0f, 0.0f, 0.0f, 1.0f),
+                    nir_imm_int(&vb, 0),
+                    .io_semantics = {.location = VARYING_SLOT_POS, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(vb.shader, vb.impl);
+
+   nir_builder fb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "agx3b_tail_fs");
+   nir_store_output(&fb, nir_imm_vec4(&fb, 0.25f, 0.5f, 0.75f, 1.0f),
+                    nir_imm_int(&fb, 0),
+                    .io_semantics = {.location = FRAG_RESULT_DATA0, .num_slots = 1},
+                    .write_mask = 0xf, .src_type = nir_type_float32);
+   nir_shader_gather_info(fb.shader, fb.impl);
+
+   struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+   struct hk_device *dev = calloc(1, sizeof(*dev));
+   struct hk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   struct hk_cs *vdm_cs = calloc(1, sizeof(*vdm_cs));
+   struct hk_api_shader *vs_api =
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+   struct hk_api_shader *fs_api =
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
+   struct hk_image *imgs[4] = {0};
+   struct hk_image_view *iviews[4] = {0};
+   CHECK(pdev && dev && cmd && vdm_cs && vs_api && fs_api);
+
+   for (unsigned i = 0; i < 4; ++i) {
+      imgs[i] = calloc(1, sizeof(*imgs[i]));
+      iviews[i] = calloc(1, sizeof(*iviews[i]));
+      CHECK(imgs[i] && iviews[i]);
+      imgs[i]->vk.image_type = VK_IMAGE_TYPE_2D;
+      imgs[i]->vk.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+      imgs[i]->vk.samples = VK_SAMPLE_COUNT_1_BIT;
+      imgs[i]->vk.extent = (VkExtent3D){256, 128, 1};
+      imgs[i]->vk.mip_levels = 9;
+      imgs[i]->vk.array_layers = 1;
+      imgs[i]->vk.usage =
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+      imgs[i]->plane_count = 1;
+      imgs[i]->planes[0].addr = 0x100000000ull + (uint64_t)i * 0x1000000ull;
+      imgs[i]->planes[0].layout = (struct ail_layout){
+         .width_px = 256,
+         .height_px = 128,
+         .depth_px = 1,
+         .sample_count_sa = 1,
+         .policy = AIL_LAYOUT_POLICY_LEGACY,
+         .levels = 9,
+         .tiling = AIL_TILING_GPU,
+         .compressed = true,
+         .format = PIPE_FORMAT_R11G11B10_FLOAT,
+         .renderable = true,
+      };
+      ail_make_miptree(&imgs[i]->planes[0].layout);
+
+      iviews[i]->vk.image = &imgs[i]->vk;
+      iviews[i]->vk.view_type = VK_IMAGE_VIEW_TYPE_2D;
+      iviews[i]->vk.format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+      iviews[i]->vk.view_format = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+      iviews[i]->vk.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
+      iviews[i]->vk.swizzle = (VkComponentMapping){
+         .r = VK_COMPONENT_SWIZZLE_R,
+         .g = VK_COMPONENT_SWIZZLE_G,
+         .b = VK_COMPONENT_SWIZZLE_B,
+         .a = VK_COMPONENT_SWIZZLE_A,
+      };
+      iviews[i]->vk.level_count = 1;
+      iviews[i]->vk.layer_count = 1;
+      iviews[i]->plane_count = 1;
+      iviews[i]->planes[0].eot_pbe_valid = true;
+   }
+
+   /* Verify 256x128 mip chain boundary:
+    * - levels 0..3 (256x128..32x16): logically compressed
+    * - level 4 (16x8): narrow tail (allocated compressed, logically uncompressed)
+    * - levels 5..8 (8x4..1x1): neither allocated nor logically compressed */
+   for (unsigned l = 0; l < 4; ++l) {
+      CHECK(ail_is_level_logically_compressed(&imgs[0]->planes[0].layout, l));
+      CHECK(ail_is_level_allocated_compressed(&imgs[0]->planes[0].layout, l));
+   }
+   CHECK(!ail_is_level_logically_compressed(&imgs[0]->planes[0].layout, 4));
+   CHECK(ail_is_level_allocated_compressed(&imgs[0]->planes[0].layout, 4));
+   for (unsigned l = 5; l < 9; ++l) {
+      CHECK(!ail_is_level_logically_compressed(&imgs[0]->planes[0].layout, l));
+      CHECK(!ail_is_level_allocated_compressed(&imgs[0]->planes[0].layout, l));
+   }
+
+   dev->vk.physical = &pdev->vk;
+   cmd->vk.base.device = &dev->vk;
+   cmd->vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cmd->sync.in_pass = true;
+   cmd->sync.pass_vdm = vdm_cs;
+   cmd->current_cs.gfx = vdm_cs;
+   vdm_cs->g17p_pass_begins = true;
+
+   vs_api->vk.stage = MESA_SHADER_VERTEX;
+   fs_api->vk.stage = MESA_SHADER_FRAGMENT;
+   vs_api->variants[HK_VS_VARIANT_HW].fs2cs_nir = vb.shader;
+   fs_api->variants[0].fs2cs_nir = fb.shader;
+   fs_api->variants[0].info.fs.epilog_key.loc_written = 0xf;
+   cmd->state.gfx.shaders[MESA_SHADER_VERTEX] = vs_api;
+   cmd->state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_api;
+
+   struct hk_rendering_state *render = &cmd->state.gfx.render;
+   render->layer_count = 1;
+   render->tilebuffer.nr_samples = 1;
+   for (unsigned i = 0; i < 4; ++i) {
+      render->color_att[i].iview = iviews[i];
+      render->color_att[i].layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+      render->color_att[i].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      render->color_att[i].store_op = VK_ATTACHMENT_STORE_OP_STORE;
+   }
+
+   struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   dyn->rs.polygon_mode = VK_POLYGON_MODE_FILL;
+   dyn->rs.conservative_mode =
+      VK_CONSERVATIVE_RASTERIZATION_MODE_DISABLED_EXT;
+   dyn->vp.viewport_count = 1;
+   dyn->vp.scissor_count = 1;
+   dyn->ms.rasterization_samples = VK_SAMPLE_COUNT_1_BIT;
+   dyn->ms.sample_mask = 1;
+   dyn->cb.color_write_enables = 0xf;
+   for (unsigned i = 0; i < 4; ++i) {
+      dyn->cal.color_map[i] = i;
+      dyn->cb.attachments[i].write_mask = 0xf;
+   }
+
+   const enum agx_chip agx3b_chips[] = {
+      AGX_CHIP_G15G,
+      AGX_CHIP_G16G,
+      AGX_CHIP_G17P,
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(agx3b_chips); ++c) {
+      dev->dev.chip = agx3b_chips[c];
+
+      /* High-GPR FS that exceeds any block-store FS GPR cap:
+       * - compressed levels 0..3 (32x16 and up) must be refused by block-store
+       * - tail levels 4..8 (16x8 narrow tail down to 1x1) must be admitted on
+       *   the scalar uncompressed PBE path (both 1-RT and 2-RT, and 4-vert
+       *   LOAD_OP_LOAD quads without block-store RMW restriction). */
+      fs_api->variants[0].b.info.nr_gprs = 128;
+      for (unsigned l = 0; l < 9; ++l) {
+         const uint32_t w = u_minify(256, l);
+         const uint32_t h = u_minify(128, l);
+         for (unsigned i = 0; i < 4; ++i)
+            iviews[i]->vk.base_mip_level = l;
+         render->area = (VkRect2D){{0, 0}, {w, h}};
+         dyn->vp.scissors[0] = render->area;
+         dyn->vp.viewports[0] =
+            (VkViewport){0.0f, 0.0f, (float)w, (float)h, 0.0f, 1.0f};
+
+         const bool tail = l >= 4;
+
+         render->color_att_count = 1;
+         render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+         dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+         cmd->state.fs2cs.pending = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) == tail);
+         CHECK(cmd->state.fs2cs.pending == tail);
+
+         /* 2-RT on uncompressed tail mips is admitted regardless of GPR count
+          * or G15 1-RT block-store limit; compressed levels obey the 2-MRT
+          * block-store gates (refused on G15 at any GPR count, refused on
+          * G16/G17P above HK_FS2CS_BLOCK_STORE_2MRT_MAX_FS_GPRS, admitted on
+          * G16/G17P at <= 32 GPRs). */
+         render->color_att_count = 2;
+         fs_api->variants[0].b.info.nr_gprs =
+            HK_FS2CS_BLOCK_STORE_2MRT_MAX_FS_GPRS + 1;
+         cmd->state.fs2cs.pending = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) == tail);
+         CHECK(cmd->state.fs2cs.pending == tail);
+
+         fs_api->variants[0].b.info.nr_gprs = 16;
+         const bool expect_2rt_low_gpr =
+            tail || hk_fs2cs_block_store_max_rts(dev->dev.chip) >= 2u;
+         cmd->state.fs2cs.pending = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
+               expect_2rt_low_gpr);
+         CHECK(cmd->state.fs2cs.pending == expect_2rt_low_gpr);
+
+         /* 2-RT LOAD_OP_LOAD 4-vert quad on tail mips takes the scalar
+          * uncompressed path and is admitted; compressed levels stay refused
+          * by the block-store 4-vert LOAD restriction on all AGX3B chips. */
+         render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+         render->color_att[1].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+         dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+         cmd->state.fs2cs.pending = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0) == tail);
+         CHECK(cmd->state.fs2cs.pending == tail);
+         render->color_att[1].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+
+         /* LOAD_OP_LOAD 4-vert quad on 1-RT tail mips does not trigger
+          * block-store 32x32 RMW refusal; compressed levels still refuse
+          * 4-vert LOAD. */
+         render->color_att_count = 1;
+         cmd->state.fs2cs.pending = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 4, 1, 0, 0, 0) == tail);
+         CHECK(cmd->state.fs2cs.pending == tail);
+         fs_api->variants[0].b.info.nr_gprs = 128;
+
+         /* Blended 3-vert pass (rt_needs_dst) on tail mips with >48 GPRs is
+          * admitted on the scalar uncompressed path; compressed levels stay
+          * refused. */
+         dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+         dyn->cb.attachments[0].blend_enable = true;
+         dyn->cb.attachments[0].color_blend_op = VK_BLEND_OP_ADD;
+         dyn->cb.attachments[0].alpha_blend_op = VK_BLEND_OP_ADD;
+         dyn->cb.attachments[0].src_color_blend_factor = VK_BLEND_FACTOR_ONE;
+         dyn->cb.attachments[0].dst_color_blend_factor = VK_BLEND_FACTOR_ONE;
+         dyn->cb.attachments[0].src_alpha_blend_factor = VK_BLEND_FACTOR_ONE;
+         dyn->cb.attachments[0].dst_alpha_blend_factor = VK_BLEND_FACTOR_ONE;
+         cmd->state.fs2cs.pending = false;
+         CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) == tail);
+         CHECK(cmd->state.fs2cs.pending == tail);
+         dyn->cb.attachments[0].blend_enable = false;
+
+         /* Paired FS2CS dst-read texture descriptor must match the PBE
+          * compression state on AGX3B: compressed levels 0..3 keep compression
+          * and aux address; uncompressed tail mips 4..8 (including narrow 16x8
+          * level 4) clear compressed and acceleration_buffer. */
+         {
+            struct hk_native_texture_descriptor tex = {0};
+            struct AGX_TEXTURE_GEN9 decoded_tex = {0};
+            CHECK(hk_image_view_pack_fs2cs_tex(dev, iviews[0], &tex));
+            CHECK(AGX_TEXTURE_GEN9_unpack(NULL, (const uint8_t *)tex.opaque,
+                                          &decoded_tex));
+            CHECK(decoded_tex.first_level == l && decoded_tex.last_level == l);
+            CHECK(decoded_tex.compressed == !tail);
+            if (tail)
+               CHECK(decoded_tex.acceleration_buffer == 0);
+            else
+               CHECK(decoded_tex.acceleration_buffer != 0);
+         }
+
+         /* 3-RT and 4-RT on uncompressed tail mips are admitted on all AGX3B
+          * chips; compressed levels remain refused (> 2-MRT block-store max). */
+         for (unsigned rts = 3; rts <= 4; ++rts) {
+            render->color_att_count = rts;
+            dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            cmd->state.fs2cs.pending = false;
+            CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) == tail);
+            CHECK(cmd->state.fs2cs.pending == tail);
+         }
+         render->color_att_count = 1;
+
+         /* Verify hk_fs2cs_pbe_force_uncompressed() agrees with per-level
+          * compression and g17p_uncompressed_eot on AGX3B. */
+         const bool force_uncomp = hk_fs2cs_pbe_force_uncompressed(
+            dev->dev.chip, &imgs[0]->planes[0].layout, l, false);
+         CHECK(force_uncomp == tail);
+         CHECK(hk_fs2cs_pbe_force_uncompressed(
+            dev->dev.chip, &imgs[0]->planes[0].layout, l, true));
+
+         /* Packing the uncompressed FS2CS PBE for each tail mip (including
+          * narrow 16x8 level 4) through force_uncomp must produce an
+          * uncompressed Gen9 mip-chain descriptor (word0 bit59 clear, bit58
+          * set, word1 bit63 set, word2 holding level and levels-1 with zero
+          * aux address). */
+         if (tail) {
+            struct hk_native_pbe_descriptor pbe = {0};
+            CHECK(hk_image_view_pack_fs2cs_pbe_ex(dev, iviews[0], force_uncomp,
+                                                  &pbe));
+            uint64_t w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+            memcpy(&w0, &pbe.opaque[0], 8);
+            memcpy(&w1, &pbe.opaque[2], 8);
+            memcpy(&w2, &pbe.opaque[4], 8);
+            memcpy(&w3, &pbe.opaque[6], 8);
+            CHECK((w0 & (UINT64_C(1) << 59)) == 0);
+            CHECK((w0 & (UINT64_C(1) << 58)) != 0);
+            CHECK((w1 & (UINT64_C(1) << 63)) != 0);
+            CHECK((w2 & ((UINT64_C(1) << 44) - 1)) == 0);
+            CHECK(((w2 >> 44) & 0xfu) == l);
+            CHECK(((w2 >> 48) & 0xfu) == 8u);
+            CHECK(w3 == 0);
+         }
+      }
+
+      /* 2-MRT mixing a logically compressed level (level 3 = 32x16) with an
+       * uncompressed tail mip (level 4 = 16x8):
+       * - When both are written, extents mismatch -> refused on all AGX3B.
+       * - When the compressed RT is unwritten + LOAD_OP_LOAD (compressed
+       *   no-op) and only the tail mip is written, G16/G17P admit (scalar on
+       *   the tail RT, no-op on the compressed RT) while G15 refuses upfront
+       *   (2-MRT compressed > max_rts 1). */
+      iviews[0]->vk.base_mip_level = 3;
+      iviews[1]->vk.base_mip_level = 4;
+      render->color_att_count = 2;
+      render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      render->color_att[1].load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      render->area = (VkRect2D){{0, 0}, {16, 8}};
+      dyn->vp.scissors[0] = render->area;
+      dyn->vp.viewports[0] = (VkViewport){0.0f, 0.0f, 16.0f, 8.0f, 0.0f, 1.0f};
+      dyn->ia.primitive_topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+      fs_api->variants[0].b.info.nr_gprs = 16;
+      cmd->state.fs2cs.pending = false;
+      CHECK(!hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0));
+      CHECK(!cmd->state.fs2cs.pending);
+
+      render->color_att[0].load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+      fs_api->variants[0].info.fs.epilog_key.loc_written = 0x2;
+      const bool expect_noop_tail =
+         hk_fs2cs_block_store_max_rts(dev->dev.chip) >= 2u;
+      cmd->state.fs2cs.pending = false;
+      CHECK(hk_fs2cs_try_defer_draw(cmd, false, 3, 1, 0, 0, 0) ==
+            expect_noop_tail);
+      CHECK(cmd->state.fs2cs.pending == expect_noop_tail);
+      fs_api->variants[0].info.fs.epilog_key.loc_written = 0xf;
+   }
+
+   /* AGX2/Gen8 (M1/M2, no compressed storage PBE) must also clear compressed
+    * and acceleration_buffer on single-level FS2CS dst-read descriptors for
+    * uncompressed tail mips (matching force_uncompressed PBE), while preserving
+    * compressed descriptors on logically compressed levels 0..3. */
+   {
+      dev->dev.chip = AGX_CHIP_G13G;
+      for (unsigned l = 0; l < 9; ++l) {
+         const bool tail = l >= 4;
+         iviews[0]->vk.base_mip_level = l;
+         CHECK(hk_fs2cs_pbe_force_uncompressed(
+            dev->dev.chip, &imgs[0]->planes[0].layout, l, false));
+         struct hk_native_texture_descriptor tex8 = {0};
+         struct AGX_TEXTURE decoded_tex8 = {0};
+         CHECK(hk_image_view_pack_fs2cs_tex(dev, iviews[0], &tex8));
+         CHECK(AGX_TEXTURE_unpack(NULL, (const uint8_t *)tex8.opaque,
+                                  &decoded_tex8));
+         CHECK(decoded_tex8.first_level == l && decoded_tex8.last_level == l);
+         CHECK(decoded_tex8.compressed == !tail);
+         if (tail)
+            CHECK(decoded_tex8.acceleration_buffer == 0);
+         else
+            CHECK(decoded_tex8.acceleration_buffer != 0);
+      }
+   }
+
+   /* M5/Gen10 (native compressed storage PBE, AIL_LAYOUT_POLICY_M5) must keep
+    * compressed set on FS2CS mip-chain texture descriptors across all levels so
+    * hardware uses the compressed 2 KiB-aligned mip-chain layout. */
+   {
+      dev->dev.chip = AGX_CHIP_G17G;
+      imgs[0]->planes[0].layout = (struct ail_layout){
+         .width_px = 256,
+         .height_px = 128,
+         .depth_px = 1,
+         .sample_count_sa = 1,
+         .policy = AIL_LAYOUT_POLICY_M5,
+         .levels = 9,
+         .tiling = AIL_TILING_GPU,
+         .compressed = true,
+         .format = PIPE_FORMAT_R11G11B10_FLOAT,
+         .renderable = true,
+      };
+      ail_make_miptree(&imgs[0]->planes[0].layout);
+      iviews[0]->vk.base_mip_level = 4;
+      CHECK(!hk_fs2cs_pbe_force_uncompressed(
+         dev->dev.chip, &imgs[0]->planes[0].layout, 4, false));
+      CHECK(!hk_fs2cs_pbe_force_uncompressed(
+         AGX_CHIP_G18G, &imgs[0]->planes[0].layout, 4, false));
+      struct hk_native_texture_descriptor tex10 = {0};
+      struct AGX_TEXTURE_GEN10 decoded_tex10 = {0};
+      CHECK(hk_image_view_pack_fs2cs_tex(dev, iviews[0], &tex10));
+      CHECK(AGX_TEXTURE_GEN10_unpack(NULL, (const uint8_t *)tex10.opaque,
+                                     &decoded_tex10));
+      CHECK(decoded_tex10.compressed);
+      CHECK(decoded_tex10.acceleration_buffer != 0);
+   }
+
+   for (unsigned i = 0; i < 4; ++i) {
+      free(iviews[i]);
+      free(imgs[i]);
+   }
+   free(fs_api);
+   free(vs_api);
+   free(vdm_cs);
+   free(cmd);
+   free(dev);
+   free(pdev);
+   ralloc_free(fb.shader);
+   ralloc_free(vb.shader);
+}
+
 int
 main(void)
 {
@@ -5597,6 +6004,7 @@ main(void)
    check_fs2cs_buffer_active_cdm_ro_paired();
    check_agx3b_block_store_rmw_draw_shape();
    check_agx3b_2mrt_block_store();
+   check_agx3b_uncompressed_tail_mip();
    check_app_shader_internal_and_slow_loop_unroll();
    check_multi_tri_nir_and_canonical_key();
    check_multidraw_and_multitri_deferral();

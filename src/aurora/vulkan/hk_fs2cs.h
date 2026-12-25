@@ -39,6 +39,7 @@
 #include "vk_graphics_state.h"
 #include "vulkan/vulkan_core.h"
 
+struct ail_layout;
 struct hk_cmd_buffer;
 struct hk_cs;
 struct hk_device;
@@ -530,6 +531,14 @@ struct hk_fs2cs_desc_table {
    ((uint32_t)(offsetof(struct hk_fs2cs_desc_table, tex_heap) +                \
                (rt) * sizeof(((struct hk_fs2cs_desc_table *)0)->tex_heap[0]) - \
                AGX_G17P_STORAGE_HEAP_INDEX_OFFSET))
+
+/* Decide whether scalar FS2CS PBE packing must force an uncompressed
+ * descriptor on chips without native compressed storage PBE (AGX2, explicit
+ * g17p_uncompressed_eot, or uncompressed tail mip levels of compressed images). */
+bool hk_fs2cs_pbe_force_uncompressed(enum agx_chip chip,
+                                     const struct ail_layout *layout,
+                                     unsigned level,
+                                     bool g17p_uncompressed_eot);
 
 /* PBE and texture descriptor packing / heap lookup for single-sample 2D RTs. */
 bool hk_image_view_pack_fs2cs_pbe_ex(struct hk_device *dev,
