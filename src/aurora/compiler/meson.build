@@ -982,6 +982,7 @@ if with_tests
          'test/test-border-index.cpp',
          'test/test-aligned-bounds.cpp',
          'test/test-agx2-ballot-modifiers.cpp',
+         'test/test-agx2-bitfield-width.cpp',
          'test/test-agx2-image-acquire.cpp',
          'test/test-agx2-cmat.cpp',
          'test/test-agx2-level-zero.cpp',
