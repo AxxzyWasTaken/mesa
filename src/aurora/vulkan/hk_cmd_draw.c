@@ -5671,6 +5671,12 @@ hk_build_dual_store_eot(struct hk_cmd_buffer *cmd,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    struct agx_bg_eot_key key = {0};
    key.tib = *tib;
+   /* Match hk_build_bg_eot_program(): both PBE descriptors were packed via
+    * hk_eot_pbe_format(), so remap the EOT shader key format to select the
+    * matching IMGWBLK lane class (e.g. R11G11B10_FLOAT -> 0x75 on native
+    * AGX3). */
+   key.tib.logical_format[0] =
+      hk_eot_key_format(&dev->dev, key.tib.logical_format[0]);
    key.op[0] = AGX_EOT_STORE;
    key.dual_store_rt0 = true;
 

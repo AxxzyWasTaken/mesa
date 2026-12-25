@@ -28,10 +28,13 @@
 #include <string.h>
 
 #include "aurora/compiler/agx_compile.h"
+#include "aurora/compiler/agx3_tile_core.h"
 #include "aurora/genxml/agx_pack.h"
 #include "aurora/lib/agx_bg_eot.h"
+#include "aurora/lib/agx_bg_eot_key.h"
 #include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_device_aurora.h"
+#include "aurora/lib/agx_pbe_agx3_core.h"
 #include "aurora/lib/agx_tilebuffer.h"
 #include "aurora/layout/layout.h"
 #include "compiler/nir/nir_builder.h"
@@ -47,6 +50,7 @@
 #include "hk_image_view.h"
 #include "hk_queue.h"
 #include "hk_sync.h"
+#include "util/hash_table.h"
 #include "util/u_math.h"
 #include "vk_format.h"
 
@@ -129,8 +133,11 @@ init_agx_dev(struct agx_device *dev, enum agx_chip chip)
    dev->params.num_clusters_total = 1;
    dev->params.chip_id =
       chip == AGX_CHIP_G13G ? 0x8103 :
+      chip == AGX_CHIP_G15G ? 0x8122 :
+      chip == AGX_CHIP_G16G ? 0x8132 :
       chip == AGX_CHIP_G17P ? 0x8140 :
-      chip == AGX_CHIP_G17G ? 0x8142 : 0x8152;
+      chip == AGX_CHIP_G17G ? 0x8142 :
+      chip == AGX_CHIP_G17C ? 0x6051 : 0x8152;
 }
 
 static int
@@ -1236,7 +1243,8 @@ init_test_image(struct hk_image *img, struct hk_device_memory *mem,
 }
 
 static void
-fold_fixture_init(struct fold_fixture *f, enum agx_chip chip)
+fold_fixture_init_format(struct fold_fixture *f, enum agx_chip chip,
+                         VkFormat fmt)
 {
    memset(f, 0, sizeof(*f));
    f->dev.vk.base.type = VK_OBJECT_TYPE_DEVICE;
@@ -1274,10 +1282,8 @@ fold_fixture_init(struct fold_fixture *f, enum agx_chip chip)
    f->cmd.pass_merge.valid = true;
    f->cmd.render_pack.tail_open = true;
 
-   init_test_image(&f->src, &f->mem, VK_FORMAT_R8G8B8A8_UNORM, 256, 256,
-                   0x2000000);
-   init_test_image(&f->dst, &f->mem, VK_FORMAT_R8G8B8A8_UNORM, 256, 256,
-                   0x3000000);
+   init_test_image(&f->src, &f->mem, fmt, 256, 256, 0x2000000);
+   init_test_image(&f->dst, &f->mem, fmt, 256, 256, 0x3000000);
    init_test_image(&f->z_img, &f->mem, VK_FORMAT_D32_SFLOAT, 256, 256,
                    0x4000000);
 
@@ -1298,7 +1304,7 @@ fold_fixture_init(struct fold_fixture *f, enum agx_chip chip)
                              f->src.planes[0].layout.size_B);
    list_addtail(&f->cs.node, &f->cmd.control_streams);
 
-   const enum pipe_format pfmt = PIPE_FORMAT_R8G8B8A8_UNORM;
+   const enum pipe_format pfmt = vk_format_to_pipe_format(fmt);
    struct agx_tilebuffer_layout tib =
       agx_build_tilebuffer_layout(&pfmt, 1, 1, false);
    struct hk_native_pbe_descriptor src_pbe = {0};
@@ -1310,13 +1316,19 @@ fold_fixture_init(struct fold_fixture *f, enum agx_chip chip)
       .z_image = &f->z_img,
       .src_eot_pbe = src_pbe,
       .tib = tib,
-      .src_format = VK_FORMAT_R8G8B8A8_UNORM,
+      .src_format = fmt,
       .src_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR,
       .src_mip_level = 0,
       .src_base_layer = 0,
       .next_seq = f->cmd.sync.next_seq,
       .alias_gen = f->dev.image_va_alias_gen,
    };
+}
+
+static void
+fold_fixture_init(struct fold_fixture *f, enum agx_chip chip)
+{
+   fold_fixture_init_format(f, chip, VK_FORMAT_R8G8B8A8_UNORM);
 }
 
 static void
@@ -1556,6 +1568,328 @@ test_try_fold_image_copy(void)
    return 0;
 }
 
+static const struct agx_bg_eot_shader *
+find_sole_bg_eot_shader(const struct agx_bg_eot_cache *cache)
+{
+   const struct agx_bg_eot_shader *found = NULL;
+   unsigned count = 0;
+   hash_table_foreach(cache->ht, entry) {
+      found = entry->data;
+      count++;
+   }
+   return count == 1 ? found : NULL;
+}
+
+static const uint8_t *
+bg_eot_shader_main_bytes(const struct agx_bg_eot_shader *shader)
+{
+   assert(shader && shader->bo && shader->bo->_map && shader->bo->va);
+   const uint64_t offset =
+      (shader->ptr - shader->bo->va->addr) + shader->info.main_offset;
+   assert(offset + shader->info.main_size <= shader->bo->size);
+   return (const uint8_t *)shader->bo->_map + offset;
+}
+
+static int
+test_dual_store_eot_r11g11b10_selector(void)
+{
+   /* Native AGX3 dual-store EOT uses the 120-byte 2-target builtin template
+    * (agx3_g17p_dual_raw32_eot) with IMGWBLK selector bytes at offsets
+    * 92 + 9 = 101 (PBE0 / src) and 104 + 9 = 113 (PBE1 / dst). */
+   enum {
+      AGX3B_DUAL_EOT_SIZE = 120,
+      AGX3B_DUAL_EOT_SEL0 = 92 + 9,
+      AGX3B_DUAL_EOT_SEL1 = 104 + 9,
+   };
+
+   /* 1. Native AGX3 chips where hk_eot_r11g11b10_own_class() is true:
+    *    G17P (t6041 / M4 Max), G16G, and G15G.
+    *    hk_eot_pbe_format() packs R11G11B10_FLOAT in its own PBE class, so
+    *    hk_build_dual_store_eot() must remap via hk_eot_key_format() and emit
+    *    IMGWBLK selector 0x75 (NOT 0x35) on both stores. */
+   static const struct {
+      enum agx_chip chip;
+      uint32_t chip_id;
+   } own_class_chips[] = {
+      {AGX_CHIP_G17P, 0x6041}, /* M4 Max (t6041) */
+      {AGX_CHIP_G16G, 0x8132},
+      {AGX_CHIP_G15G, 0x8122},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(own_class_chips); ++i) {
+      struct fold_fixture f;
+      fold_fixture_init_format(&f, own_class_chips[i].chip,
+                               VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+      f.dev.dev.params.chip_id = own_class_chips[i].chip_id;
+
+      CHECK(hk_eot_r11g11b10_own_class(&f.dev.dev));
+      CHECK(hk_eot_pbe_format(&f.dev.dev, PIPE_FORMAT_R11G11B10_FLOAT) ==
+            PIPE_FORMAT_R11G11B10_FLOAT);
+      CHECK(hk_eot_key_format(&f.dev.dev, PIPE_FORMAT_R11G11B10_FLOAT) ==
+            PIPE_FORMAT_R10G10B10A2_UNORM);
+
+      /* Verify both src and dst EOT PBE descriptors are packed in own-class
+       * R11G11B10_FLOAT (different from R32_UINT). */
+      struct hk_native_pbe_descriptor dst_pbe = {0};
+      CHECK(hk_image_pack_eot_pbe_ex(&f.dev, &f.dst, 0, 0, false, &dst_pbe));
+      struct agx_pbe_agx3_2d_fields src_fields = {0}, dst_fields = {0};
+      CHECK(agx_pbe_agx3_2d_unpack(AGX_PBE_AGX3_GENERATION_9,
+                                   f.cmd.state.pending_dual_store.src_eot_pbe.opaque,
+                                   sizeof(dst_pbe.opaque), &src_fields));
+      CHECK(agx_pbe_agx3_2d_unpack(AGX_PBE_AGX3_GENERATION_9, dst_pbe.opaque,
+                                   sizeof(dst_pbe.opaque), &dst_fields));
+      CHECK(src_fields.channels == dst_fields.channels);
+      CHECK(src_fields.type == dst_fields.type);
+
+      struct hk_image r32_img;
+      init_test_image(&r32_img, &f.mem, VK_FORMAT_R32_UINT, 256, 256,
+                      0x5000000);
+      struct hk_native_pbe_descriptor r32_pbe = {0};
+      CHECK(hk_image_pack_eot_pbe_ex(&f.dev, &r32_img, 0, 0, false, &r32_pbe));
+      struct agx_pbe_agx3_2d_fields r32_fields = {0};
+      CHECK(agx_pbe_agx3_2d_unpack(AGX_PBE_AGX3_GENERATION_9, r32_pbe.opaque,
+                                   sizeof(r32_pbe.opaque), &r32_fields));
+      CHECK(src_fields.channels != r32_fields.channels ||
+            src_fields.type != r32_fields.type);
+
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(hk_try_fold_image_copy(&f.cmd, &info));
+      CHECK(f.cs.cr.eot.main.usc != 0);
+
+      const struct agx_bg_eot_shader *shader =
+         find_sole_bg_eot_shader(&f.dev.bg_eot);
+      CHECK(shader != NULL);
+      CHECK(shader->key.dual_store_rt0);
+      CHECK(shader->key.tib.logical_format[0] == PIPE_FORMAT_R10G10B10A2_UNORM);
+      CHECK(shader->info.main_size == AGX3B_DUAL_EOT_SIZE);
+      const uint8_t *code = bg_eot_shader_main_bytes(shader);
+      CHECK(code[AGX3B_DUAL_EOT_SEL0] == 0x75);
+      CHECK(code[AGX3B_DUAL_EOT_SEL1] == 0x75);
+
+      /* Contrast: passing an unmapped R11G11B10_FLOAT key directly into
+       * agx_get_bg_eot_shader_checked() produces the buggy 0x35 selector. */
+      struct agx_bg_eot_key raw_key = shader->key;
+      raw_key.tib.logical_format[0] = PIPE_FORMAT_R11G11B10_FLOAT;
+      const struct agx_bg_eot_shader *raw_shader =
+         agx_get_bg_eot_shader_checked(&f.dev.bg_eot, &raw_key, NULL);
+      CHECK(raw_shader != NULL);
+      CHECK(raw_shader->info.main_size == AGX3B_DUAL_EOT_SIZE);
+      const uint8_t *raw_code = bg_eot_shader_main_bytes(raw_shader);
+      CHECK(raw_code[AGX3B_DUAL_EOT_SEL0] == 0x35);
+      CHECK(raw_code[AGX3B_DUAL_EOT_SEL1] == 0x35);
+
+      fold_fixture_fini(&f);
+   }
+
+   /* 2. Non-R11G11B10 formats on G17P (t6041) must stay bit-identical to
+    *    unmapped keys with exact expected selectors, and RGB9E5 stays 0x35. */
+   static const struct {
+      VkFormat vk_fmt;
+      enum pipe_format pipe_fmt;
+      uint8_t expected_sel;
+   } g17p_preserved[] = {
+      {VK_FORMAT_R8G8B8A8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM, 0x75},
+      {VK_FORMAT_R32_UINT, PIPE_FORMAT_R32_UINT, 0x35},
+      {VK_FORMAT_R32_SFLOAT, PIPE_FORMAT_R32_FLOAT, 0x35},
+      {VK_FORMAT_R16G16_SFLOAT, PIPE_FORMAT_R16G16_FLOAT, 0x15},
+      {VK_FORMAT_R16G16B16A16_SFLOAT, PIPE_FORMAT_R16G16B16A16_FLOAT, 0x15},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(g17p_preserved); ++i) {
+      struct fold_fixture f;
+      fold_fixture_init_format(&f, AGX_CHIP_G17P, g17p_preserved[i].vk_fmt);
+      f.dev.dev.params.chip_id = 0x6041;
+
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(hk_try_fold_image_copy(&f.cmd, &info));
+
+      const struct agx_bg_eot_shader *shader =
+         find_sole_bg_eot_shader(&f.dev.bg_eot);
+      CHECK(shader != NULL);
+      CHECK(shader->key.tib.logical_format[0] == g17p_preserved[i].pipe_fmt);
+      CHECK(shader->info.main_size == AGX3B_DUAL_EOT_SIZE);
+      const uint8_t *code = bg_eot_shader_main_bytes(shader);
+      CHECK(code[AGX3B_DUAL_EOT_SEL0] == g17p_preserved[i].expected_sel);
+      CHECK(code[AGX3B_DUAL_EOT_SEL1] == g17p_preserved[i].expected_sel);
+
+      /* Verify bit-identity with an independently compiled unmapped key. */
+      struct agx_bg_eot_cache ref_cache;
+      agx_bg_eot_init(&ref_cache, &f.dev.dev);
+      const enum pipe_format pfmt = g17p_preserved[i].pipe_fmt;
+      struct agx_bg_eot_key ref_key = {
+         .tib = agx_build_tilebuffer_layout(&pfmt, 1, 1, false),
+         .op = {AGX_EOT_STORE},
+         .dual_store_rt0 = true,
+      };
+      const struct agx_bg_eot_shader *ref =
+         agx_get_bg_eot_shader_checked(&ref_cache, &ref_key, NULL);
+      CHECK(ref != NULL);
+      CHECK(ref->info.main_size == shader->info.main_size);
+      CHECK(memcmp(bg_eot_shader_main_bytes(ref), code,
+                   shader->info.main_size) == 0);
+      agx_bg_eot_cleanup(&ref_cache);
+
+      fold_fixture_fini(&f);
+   }
+   {
+      struct agx_device dev;
+      init_agx_dev(&dev, AGX_CHIP_G17P);
+      dev.params.chip_id = 0x6041;
+      CHECK(hk_eot_pbe_format(&dev, PIPE_FORMAT_R9G9B9E5_FLOAT) ==
+            PIPE_FORMAT_R32_UINT);
+      CHECK(hk_eot_key_format(&dev, PIPE_FORMAT_R9G9B9E5_FLOAT) ==
+            PIPE_FORMAT_R9G9B9E5_FLOAT);
+      CHECK(agx_mrt_eot_selector(AGX_CHIP_G17P,
+                                 hk_eot_key_format(&dev,
+                                                   PIPE_FORMAT_R9G9B9E5_FLOAT)) ==
+            0x35);
+   }
+
+   /* 3. Contrasting non-folded R11G11B10_FLOAT cases on G17P (t6041):
+    *    WAR bloom hit and format mismatch must refuse cleanly. */
+   {
+      struct fold_fixture f;
+      fold_fixture_init_format(&f, AGX_CHIP_G17P,
+                               VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+      f.dev.dev.params.chip_id = 0x6041;
+      f.cs.sync.read_img_bloom = hk_sync_image_bloom(f.dst.planes[0].addr);
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(!hk_try_fold_image_copy(&f.cmd, &info));
+      CHECK(f.cs.cr.eot.main.usc == 0);
+      CHECK(find_sole_bg_eot_shader(&f.dev.bg_eot) == NULL);
+      fold_fixture_fini(&f);
+   }
+   {
+      struct fold_fixture f;
+      fold_fixture_init_format(&f, AGX_CHIP_G17P,
+                               VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+      f.dev.dev.params.chip_id = 0x6041;
+      f.dst.vk.format = VK_FORMAT_R8G8B8A8_UNORM;
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(!hk_try_fold_image_copy(&f.cmd, &info));
+      CHECK(f.cs.cr.eot.main.usc == 0);
+      CHECK(find_sole_bg_eot_shader(&f.dev.bg_eot) == NULL);
+      fold_fixture_fini(&f);
+   }
+
+   /* 4. HAL300 chips (M5 / G17C and G18G): !hk_eot_r11g11b10_own_class(),
+    *    agx_rg11b10_tile_is_packed_float() is true, so R11G11B10_FLOAT stays
+    *    unmapped in the key and emits 0x75 on both stores (matching RGBA8 and
+    *    differing from R32_UINT's 0x35). */
+   static const enum agx_chip hal300_chips[] = {
+      AGX_CHIP_G17C, /* M5 */
+      AGX_CHIP_G18G, /* G18G */
+   };
+   for (unsigned ci = 0; ci < ARRAY_SIZE(hal300_chips); ++ci) {
+      const enum agx_chip chip = hal300_chips[ci];
+      struct fold_fixture f_r11, f_rgba8, f_r32u;
+      uint8_t r11_bytes[AGX3_M5_MRT_EOT_MAX_LENGTH * 2];
+      uint8_t rgba8_bytes[AGX3_M5_MRT_EOT_MAX_LENGTH * 2];
+      uint8_t r32u_bytes[AGX3_M5_MRT_EOT_MAX_LENGTH * 2];
+      size_t r11_size = 0, rgba8_size = 0, r32u_size = 0;
+
+      fold_fixture_init_format(&f_r11, chip, VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+      CHECK(!hk_eot_r11g11b10_own_class(&f_r11.dev.dev));
+      CHECK(agx_rg11b10_tile_is_packed_float(chip));
+      CHECK(hk_eot_pbe_format(&f_r11.dev.dev, PIPE_FORMAT_R11G11B10_FLOAT) ==
+            PIPE_FORMAT_R11G11B10_FLOAT);
+      CHECK(hk_eot_key_format(&f_r11.dev.dev, PIPE_FORMAT_R11G11B10_FLOAT) ==
+            PIPE_FORMAT_R11G11B10_FLOAT);
+      CHECK(agx_mrt_eot_selector(chip, PIPE_FORMAT_R11G11B10_FLOAT) == 0x75);
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info =
+         make_copy_info(&f_r11.src, &f_r11.dst, 256, 256, &region);
+      CHECK(hk_try_fold_image_copy(&f_r11.cmd, &info));
+      const struct agx_bg_eot_shader *sh_r11 =
+         find_sole_bg_eot_shader(&f_r11.dev.bg_eot);
+      CHECK(sh_r11 != NULL);
+      CHECK(sh_r11->key.tib.logical_format[0] == PIPE_FORMAT_R11G11B10_FLOAT);
+      r11_size = sh_r11->info.main_size;
+      CHECK(r11_size > 0 && r11_size <= sizeof(r11_bytes));
+      memcpy(r11_bytes, bg_eot_shader_main_bytes(sh_r11), r11_size);
+      if (agx_chip_g17_m5(chip)) {
+         const uint8_t sels[2] = {0x75, 0x75};
+         uint8_t expected[AGX3_M5_MRT_EOT_MAX_LENGTH];
+         size_t expected_size = 0;
+         CHECK(agx3_m5_mrt_eot_generate_sample_mask(
+            2, sels, 0, false, expected, sizeof(expected), &expected_size));
+         CHECK(r11_size == expected_size);
+         CHECK(memcmp(r11_bytes, expected, expected_size) == 0);
+      }
+      fold_fixture_fini(&f_r11);
+
+      fold_fixture_init_format(&f_rgba8, chip, VK_FORMAT_R8G8B8A8_UNORM);
+      info = make_copy_info(&f_rgba8.src, &f_rgba8.dst, 256, 256, &region);
+      CHECK(hk_try_fold_image_copy(&f_rgba8.cmd, &info));
+      const struct agx_bg_eot_shader *sh_rgba8 =
+         find_sole_bg_eot_shader(&f_rgba8.dev.bg_eot);
+      CHECK(sh_rgba8 != NULL);
+      rgba8_size = sh_rgba8->info.main_size;
+      CHECK(rgba8_size > 0 && rgba8_size <= sizeof(rgba8_bytes));
+      memcpy(rgba8_bytes, bg_eot_shader_main_bytes(sh_rgba8), rgba8_size);
+      fold_fixture_fini(&f_rgba8);
+
+      fold_fixture_init_format(&f_r32u, chip, VK_FORMAT_R32_UINT);
+      info = make_copy_info(&f_r32u.src, &f_r32u.dst, 256, 256, &region);
+      CHECK(hk_try_fold_image_copy(&f_r32u.cmd, &info));
+      const struct agx_bg_eot_shader *sh_r32u =
+         find_sole_bg_eot_shader(&f_r32u.dev.bg_eot);
+      CHECK(sh_r32u != NULL);
+      r32u_size = sh_r32u->info.main_size;
+      CHECK(r32u_size > 0 && r32u_size <= sizeof(r32u_bytes));
+      memcpy(r32u_bytes, bg_eot_shader_main_bytes(sh_r32u), r32u_size);
+      if (agx_chip_g17_m5(chip)) {
+         const uint8_t sels[2] = {0x35, 0x35};
+         uint8_t expected[AGX3_M5_MRT_EOT_MAX_LENGTH];
+         size_t expected_size = 0;
+         CHECK(agx3_m5_mrt_eot_generate_sample_mask(
+            2, sels, 0, false, expected, sizeof(expected), &expected_size));
+         CHECK(r32u_size == expected_size);
+         CHECK(memcmp(r32u_bytes, expected, expected_size) == 0);
+      }
+      fold_fixture_fini(&f_r32u);
+
+      /* On both M5 and G18G, R11G11B10_FLOAT dual-store EOT uses {0x75, 0x75}
+       * (byte-identical to RGBA8) and never {0x35, 0x35} (R32_UINT). */
+      CHECK(r11_size == rgba8_size);
+      CHECK(memcmp(r11_bytes, rgba8_bytes, r11_size) == 0);
+      CHECK(r11_size != r32u_size ||
+            memcmp(r11_bytes, r32u_bytes, r11_size) != 0);
+   }
+
+   /* 5. Chips without hk_eot_r11g11b10_own_class() or packed-float tile
+    *    (AGX2 / G13G): preserve raw-word PBE (R32_UINT), unmapped key format
+    *    (R11G11B10_FLOAT), and 0x35 selector contract. */
+   {
+      struct fold_fixture f;
+      fold_fixture_init_format(&f, AGX_CHIP_G13G,
+                               VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+      CHECK(!hk_eot_r11g11b10_own_class(&f.dev.dev));
+      CHECK(!agx_rg11b10_tile_is_packed_float(AGX_CHIP_G13G));
+      CHECK(hk_eot_pbe_format(&f.dev.dev, PIPE_FORMAT_R11G11B10_FLOAT) ==
+            PIPE_FORMAT_R32_UINT);
+      CHECK(hk_eot_key_format(&f.dev.dev, PIPE_FORMAT_R11G11B10_FLOAT) ==
+            PIPE_FORMAT_R11G11B10_FLOAT);
+      CHECK(agx_mrt_eot_selector(
+               AGX_CHIP_G13G,
+               hk_eot_key_format(&f.dev.dev, PIPE_FORMAT_R11G11B10_FLOAT)) ==
+            0x35);
+      VkImageCopy2 region;
+      VkCopyImageInfo2 info = make_copy_info(&f.src, &f.dst, 256, 256, &region);
+      CHECK(hk_try_fold_image_copy(&f.cmd, &info));
+      const struct agx_bg_eot_shader *shader =
+         find_sole_bg_eot_shader(&f.dev.bg_eot);
+      CHECK(shader != NULL);
+      CHECK(shader->key.dual_store_rt0);
+      CHECK(shader->key.tib.logical_format[0] == PIPE_FORMAT_R11G11B10_FLOAT);
+      fold_fixture_fini(&f);
+   }
+
+   return 0;
+}
+
 int
 main(void)
 {
@@ -1566,6 +1900,7 @@ main(void)
    ret |= test_fs_copy_eval_affine_1to1();
    ret |= test_sync_strip_fused_copy_vdms();
    ret |= test_try_fold_image_copy();
+   ret |= test_dual_store_eot_r11g11b10_selector();
    glsl_type_singleton_decref();
 
    if (ret == 0)
