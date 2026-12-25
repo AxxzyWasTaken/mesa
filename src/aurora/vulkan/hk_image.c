@@ -494,11 +494,8 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
     * S8_UINT here, and zink gives its depth/stencil images feedback-loop
     * usage. */
    const bool depth_feedback =
-      allow_agx3 &&
-      ((agx_chip_native_agx3(dev->chip) &&
-        hk_agx3b_compression_depth_stencil_format(api_format)) ||
-       (agx_chip_hal300_path(dev->chip) &&
-        hk_g17p_compression_depth_format(api_format)));
+      allow_agx3 && agx_chip_agx3_path(dev->chip) &&
+      hk_agx3b_compression_depth_stencil_format(api_format);
    if ((usage & (VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
                  VK_IMAGE_USAGE_STORAGE_BIT)) ||
        ((usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT) &&
@@ -537,11 +534,17 @@ hk_can_compress(const struct agx_device *dev, VkFormat format, unsigned plane,
 
       for (unsigned i = 0; format_list && i < format_list->viewFormatCount;
            ++i) {
-         if (format_list->pViewFormats[i] == VK_FORMAT_UNDEFINED)
+         VkFormat view_vk_format = format_list->pViewFormats[i];
+         if (view_vk_format == VK_FORMAT_UNDEFINED)
             continue;
 
-         enum pipe_format view_format =
-            hk_format_to_pipe_format(format_list->pViewFormats[i]);
+         if (hk_split_depth_stencil(api_format) &&
+             hk_split_depth_stencil(view_vk_format)) {
+            view_vk_format =
+               hk_depth_stencil_plane_format(view_vk_format, plane);
+         }
+
+         enum pipe_format view_format = hk_format_to_pipe_format(view_vk_format);
 
          if (view_format == PIPE_FORMAT_R64_UINT ||
              view_format == PIPE_FORMAT_R64_SINT ||
@@ -1870,6 +1873,15 @@ hk_image_init(struct hk_device *dev, struct hk_image *image,
 
       bool compressed =
          hk_map_compression(dev, &plane_info, plane, image->vk.drm_format_mod);
+      /* HAL300 multisample ZLS forbids storing compressed stencil alongside
+       * plain depth (asahi_agx3c_submit_gate.c); if plane 0 stayed plain
+       * (for example because depth usage added INPUT_ATTACHMENT_BIT while
+       * stencilUsage omitted it), keep plane 1 plain as well. */
+      if (plane == 1 && hk_split_depth_stencil(image->vk.format) &&
+          image->vk.samples > VK_SAMPLE_COUNT_1_BIT &&
+          agx_chip_hal300_path(dev->dev.chip) &&
+          !image->planes[0].layout.compressed)
+         compressed = false;
       if (plane == 0 && compressed &&
           dev->g17p_storage_decomp.enabled &&
           pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&

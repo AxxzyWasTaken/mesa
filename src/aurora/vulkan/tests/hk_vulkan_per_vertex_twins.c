@@ -7,16 +7,18 @@
  * PerVertexKHR inputs stores the values that fragment shader reads: a G17P
  * mesh shader in the vertex area of its per-primitive storage, a geometry
  * shader in poly_geometry_params::per_vertex_buffer. When the device starts
- * emulating border colours, binding the shader swaps in its border twin, and
- * the linked fragment shader then reads what the twin stores. So the twin
- * must store the same values at the same layout.
+ * emulating border colours, drawing with a descriptor set that uses a
+ * custom-border sampler swaps in its border twin, and the linked fragment
+ * shader then reads what the twin stores. So the twin must store the same
+ * values at the same layout.
  *
  * Linked shader objects whose mesh or geometry shader samples a texture are
  * created first. A sampler that needs border emulation (clamp to a custom
- * border colour) is then created, and binding the shaders
- * swaps in the twins, which this test compares with the shaders they stand
- * in for. Records a command buffer; never submits work. The disk cache is off,
- * so the device does not remember border emulation from an earlier run.
+ * border colour) is then created and written into a descriptor set, and a
+ * recorded draw swaps in the twins (while bind stays border-lean), which this
+ * test compares with the shaders they stand in for. Records a command buffer;
+ * never submits work. The disk cache is off, so the device does not remember
+ * border emulation from an earlier run.
  *
  * usage: hk-vulkan-per-vertex-twins
  */
@@ -52,6 +54,7 @@ static VkDescriptorSetLayout set_layout;
 static PFN_vkCreateShadersEXT create_shaders;
 static PFN_vkDestroyShaderEXT destroy_shader;
 static PFN_vkCmdBindShadersEXT bind_shaders;
+static PFN_vkCmdDrawMeshTasksEXT draw_mesh_tasks;
 static unsigned failures;
 
 static void
@@ -128,9 +131,14 @@ main(void)
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT,
       .customBorderColors = true,
    };
+   const VkPhysicalDeviceVulkan13Features vk13 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+      .pNext = (void *)&border,
+      .dynamicRendering = true,
+   };
    const VkPhysicalDeviceShaderObjectFeaturesEXT object = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_OBJECT_FEATURES_EXT,
-      .pNext = (void *)&border,
+      .pNext = (void *)&vk13,
       .shaderObject = true,
    };
    const VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary = {
@@ -176,7 +184,33 @@ main(void)
       (PFN_vkDestroyShaderEXT)vkGetDeviceProcAddr(dev, "vkDestroyShaderEXT");
    bind_shaders =
       (PFN_vkCmdBindShadersEXT)vkGetDeviceProcAddr(dev, "vkCmdBindShadersEXT");
-   REQUIRE(create_shaders && destroy_shader && bind_shaders);
+   draw_mesh_tasks = (PFN_vkCmdDrawMeshTasksEXT)vkGetDeviceProcAddr(
+      dev, "vkCmdDrawMeshTasksEXT");
+   PFN_vkCmdSetVertexInputEXT set_vertex_input =
+      (PFN_vkCmdSetVertexInputEXT)vkGetDeviceProcAddr(
+         dev, "vkCmdSetVertexInputEXT");
+   PFN_vkCmdSetPolygonModeEXT set_polygon_mode =
+      (PFN_vkCmdSetPolygonModeEXT)vkGetDeviceProcAddr(
+         dev, "vkCmdSetPolygonModeEXT");
+   PFN_vkCmdSetRasterizationSamplesEXT set_samples =
+      (PFN_vkCmdSetRasterizationSamplesEXT)vkGetDeviceProcAddr(
+         dev, "vkCmdSetRasterizationSamplesEXT");
+   PFN_vkCmdSetSampleMaskEXT set_sample_mask =
+      (PFN_vkCmdSetSampleMaskEXT)vkGetDeviceProcAddr(
+         dev, "vkCmdSetSampleMaskEXT");
+   PFN_vkCmdSetAlphaToCoverageEnableEXT set_alpha_to_coverage =
+      (PFN_vkCmdSetAlphaToCoverageEnableEXT)vkGetDeviceProcAddr(
+         dev, "vkCmdSetAlphaToCoverageEnableEXT");
+   PFN_vkCmdSetColorBlendEnableEXT set_color_blend_enable =
+      (PFN_vkCmdSetColorBlendEnableEXT)vkGetDeviceProcAddr(
+         dev, "vkCmdSetColorBlendEnableEXT");
+   PFN_vkCmdSetColorWriteMaskEXT set_color_write_mask =
+      (PFN_vkCmdSetColorWriteMaskEXT)vkGetDeviceProcAddr(
+         dev, "vkCmdSetColorWriteMaskEXT");
+   REQUIRE(create_shaders && destroy_shader && bind_shaders &&
+           draw_mesh_tasks && set_vertex_input && set_polygon_mode &&
+           set_samples && set_sample_mask && set_alpha_to_coverage &&
+           set_color_blend_enable && set_color_write_mask);
 
    const VkDescriptorSetLayoutBinding binding = {
       .binding = 0,
@@ -229,6 +263,96 @@ main(void)
    VkSampler sampler;
    VK_CHECK(vkCreateSampler(dev, &sci, NULL, &sampler));
 
+   /* Create a 1x1 image, descriptor set referencing the custom-border sampler,
+    * and pipeline layout so recorded draws trigger scoped border-twin
+    * promotion. */
+   const VkImageCreateInfo ici_img = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .extent = {1, 1, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage =
+         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+   };
+   VkImage image;
+   VK_CHECK(vkCreateImage(dev, &ici_img, NULL, &image));
+   VkMemoryRequirements mem_reqs;
+   vkGetImageMemoryRequirements(dev, image, &mem_reqs);
+   VkPhysicalDeviceMemoryProperties mem_props;
+   vkGetPhysicalDeviceMemoryProperties(physical, &mem_props);
+   uint32_t mem_type = UINT32_MAX;
+   for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+      if (mem_reqs.memoryTypeBits & (1u << i)) {
+         mem_type = i;
+         break;
+      }
+   }
+   REQUIRE(mem_type != UINT32_MAX);
+   const VkMemoryAllocateInfo mai = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+      .allocationSize = mem_reqs.size,
+      .memoryTypeIndex = mem_type,
+   };
+   VkDeviceMemory image_mem;
+   VK_CHECK(vkAllocateMemory(dev, &mai, NULL, &image_mem));
+   VK_CHECK(vkBindImageMemory(dev, image, image_mem, 0));
+   const VkImageViewCreateInfo ivci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = image,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = VK_FORMAT_R8G8B8A8_UNORM,
+      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+   };
+   VkImageView image_view;
+   VK_CHECK(vkCreateImageView(dev, &ivci, NULL, &image_view));
+
+   const VkPipelineLayoutCreateInfo plci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1,
+      .pSetLayouts = &set_layout,
+   };
+   VkPipelineLayout pipe_layout;
+   VK_CHECK(vkCreatePipelineLayout(dev, &plci, NULL, &pipe_layout));
+
+   const VkDescriptorPoolSize pool_size = {
+      .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .descriptorCount = 1,
+   };
+   const VkDescriptorPoolCreateInfo dpci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .maxSets = 1,
+      .poolSizeCount = 1,
+      .pPoolSizes = &pool_size,
+   };
+   VkDescriptorPool desc_pool;
+   VK_CHECK(vkCreateDescriptorPool(dev, &dpci, NULL, &desc_pool));
+   const VkDescriptorSetAllocateInfo dsai = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = desc_pool,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &set_layout,
+   };
+   VkDescriptorSet desc_set;
+   VK_CHECK(vkAllocateDescriptorSets(dev, &dsai, &desc_set));
+   const VkDescriptorImageInfo desc_img = {
+      .sampler = sampler,
+      .imageView = image_view,
+      .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+   };
+   const VkWriteDescriptorSet desc_write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = desc_set,
+      .dstBinding = 0,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .pImageInfo = &desc_img,
+   };
+   vkUpdateDescriptorSets(dev, 1, &desc_write, 0, NULL);
+
    const VkCommandPoolCreateInfo pci = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
    };
@@ -249,13 +373,58 @@ main(void)
    struct hk_cmd_buffer *cmd = container_of(
       vk_command_buffer_from_handle(cmd_handle), struct hk_cmd_buffer, vk);
 
+   const VkViewport viewport = {0, 0, 1, 1, 0, 1};
+   const VkRect2D scissor = {{0, 0}, {1, 1}};
+   const VkSampleMask sample_mask = ~0u;
+   const VkBool32 blend_enable = VK_FALSE;
+   const VkColorComponentFlags color_write_mask = 0xf;
+   vkCmdSetViewportWithCount(cmd_handle, 1, &viewport);
+   vkCmdSetScissorWithCount(cmd_handle, 1, &scissor);
+   set_vertex_input(cmd_handle, 0, NULL, 0, NULL);
+   vkCmdSetPrimitiveTopology(cmd_handle, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+   vkCmdSetPrimitiveRestartEnable(cmd_handle, VK_FALSE);
+   vkCmdSetRasterizerDiscardEnable(cmd_handle, VK_FALSE);
+   set_polygon_mode(cmd_handle, VK_POLYGON_MODE_FILL);
+   vkCmdSetCullMode(cmd_handle, VK_CULL_MODE_NONE);
+   vkCmdSetFrontFace(cmd_handle, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+   set_samples(cmd_handle, VK_SAMPLE_COUNT_1_BIT);
+   set_sample_mask(cmd_handle, VK_SAMPLE_COUNT_1_BIT, &sample_mask);
+   set_alpha_to_coverage(cmd_handle, VK_FALSE);
+   vkCmdSetDepthTestEnable(cmd_handle, VK_FALSE);
+   vkCmdSetDepthWriteEnable(cmd_handle, VK_FALSE);
+   vkCmdSetDepthBiasEnable(cmd_handle, VK_FALSE);
+   vkCmdSetStencilTestEnable(cmd_handle, VK_FALSE);
+   set_color_blend_enable(cmd_handle, 0, 1, &blend_enable);
+   set_color_write_mask(cmd_handle, 0, 1, &color_write_mask);
+   vkCmdBindDescriptorSets(cmd_handle, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                           pipe_layout, 0, 1, &desc_set, 0, NULL);
+
+   const VkRenderingAttachmentInfo color_att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = image_view,
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+      .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+   };
+   const VkRenderingInfo render_info = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {{0, 0}, {1, 1}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &color_att,
+   };
+   vkCmdBeginRendering(cmd_handle, &render_info);
+
    const VkShaderStageFlagBits mesh_stages[] = {VK_SHADER_STAGE_MESH_BIT_EXT,
                                                 VK_SHADER_STAGE_FRAGMENT_BIT};
    bind_shaders(cmd_handle, 2, mesh_stages, mesh_set);
+   check(cmd->state.gfx.shaders[MESA_SHADER_MESH] == mesh_base, "linked mesh",
+         "bind stays border-lean before draw");
+   draw_mesh_tasks(cmd_handle, 1, 1, 1);
    const struct hk_api_shader *mesh_twin =
       cmd->state.gfx.shaders[MESA_SHADER_MESH];
    REQUIRE(mesh_twin);
-   check(mesh_twin != mesh_base, "linked mesh", "bind swaps in the border twin");
+   check(mesh_twin != mesh_base, "linked mesh", "draw swaps in the border twin");
    bool stored = false;
    for (unsigned slot = 0; slot < 64; ++slot)
       stored |= mesh_base->variants[0].g17p_mesh_vertex_comps[slot] != 0;
@@ -269,13 +438,18 @@ main(void)
 
    const VkShaderStageFlagBits geom_stages[] = {
       VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_GEOMETRY_BIT,
-      VK_SHADER_STAGE_FRAGMENT_BIT};
-   bind_shaders(cmd_handle, 3, geom_stages, geom_set);
+      VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_MESH_BIT_EXT};
+   const VkShaderEXT geom_handles[] = {geom_set[0], geom_set[1], geom_set[2],
+                                       VK_NULL_HANDLE};
+   bind_shaders(cmd_handle, 4, geom_stages, geom_handles);
+   check(cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY] == geom_base,
+         "linked geometry", "bind stays border-lean before draw");
+   vkCmdDraw(cmd_handle, 3, 1, 0, 0);
    const struct hk_api_shader *geom_twin =
       cmd->state.gfx.shaders[MESA_SHADER_GEOMETRY];
    REQUIRE(geom_twin);
    check(geom_twin != geom_base, "linked geometry",
-         "bind swaps in the border twin");
+         "draw swaps in the border twin");
    const uint32_t base_stride =
       geom_base->variants[HK_GS_VARIANT_RAST].info.gs.per_vertex_stride_B;
    check(base_stride != 0, "linked geometry",
@@ -284,8 +458,14 @@ main(void)
             base_stride,
          "linked geometry", "border twin stores the same per-vertex values");
 
+   vkCmdEndRendering(cmd_handle);
    VK_CHECK(vkEndCommandBuffer(cmd_handle));
    vkDestroyCommandPool(dev, pool, NULL);
+   vkDestroyDescriptorPool(dev, desc_pool, NULL);
+   vkDestroyPipelineLayout(dev, pipe_layout, NULL);
+   vkDestroyImageView(dev, image_view, NULL);
+   vkDestroyImage(dev, image, NULL);
+   vkFreeMemory(dev, image_mem, NULL);
    vkDestroySampler(dev, sampler, NULL);
    for (unsigned i = 0; i < 2; ++i)
       destroy_shader(dev, mesh_set[i], NULL);

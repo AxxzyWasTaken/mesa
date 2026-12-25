@@ -25842,6 +25842,58 @@ TEST_F(AGX3PackBinary, G17PComputeDeviceStoreSetsCoherentPolicy)
    }
 }
 
+/* On an AGX3C GPU of more than one die, the plain device stores of a fragment
+ * shader are coherent. The multi-die property (needs_g13x_coherency) decides,
+ * not chip identity; other stages, single-die targets, and emit_agx3d keep
+ * the plain form. */
+TEST_F(AGX3PackBinary, MultiDieFragmentDeviceStoreIsCoherent)
+{
+   const struct {
+      enum agx_chip chip;
+      enum u_tristate multi_die;
+      mesa_shader_stage stage;
+      bool emit_agx3d;
+      bool coherent;
+   } cases[] = {
+      {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_FRAGMENT, false, true},
+      {AGX_CHIP_G17C, U_TRISTATE_YES, MESA_SHADER_FRAGMENT, false, true},
+      {AGX_CHIP_G17D, U_TRISTATE_NO, MESA_SHADER_FRAGMENT, false, false},
+      {AGX_CHIP_G17C, U_TRISTATE_NO, MESA_SHADER_FRAGMENT, false, false},
+      {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_VERTEX, false, false},
+      {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_COMPUTE, false, false},
+      {AGX_CHIP_G17D, U_TRISTATE_YES, MESA_SHADER_FRAGMENT, true, false},
+   };
+   const enum agx_isa_encoding enc = AGX_ISA_ENCODING_AGX3C;
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE((int)c.chip * 1000 + (int)c.multi_die * 100 +
+                   (int)c.stage * 10 + (int)c.emit_agx3d);
+      agx_builder *b = builder(enc);
+      key.dev.chip = c.chip;
+      key.dev.needs_g13x_coherency = c.multi_die;
+      key.dev.emit_agx3d = c.emit_agx3d;
+      b->shader->stage = c.stage;
+      agx_device_store(b, agx_register(0, AGX_SIZE_32),
+                       agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      struct agx3_mem_desc d = {};
+      d.width = AGX3_MEM_W32;
+      d.mask = 1;
+      d.base_is_uniform = true;
+      d.idx_kind = AGX3_MEM_IDX_IMM;
+      d.coherent = c.coherent;
+
+      uint8_t st[AGX3_MEM_MAX_LENGTH], st_len = 0;
+      ASSERT_TRUE(agx3_mem_encode_store(enc, &d, st, &st_len));
+      const std::vector<uint8_t> want(st, st + st_len);
+      const auto got = pack(b);
+      EXPECT_NE(std::search(got.begin(), got.end(), want.begin(), want.end()),
+                got.end());
+   }
+}
+
 /* PIXINFO composes the destination half, the coverage half, the scoreboard
  * slot and the incoming wait mask into their fields and nothing else. */
 TEST(AGX3PixInfo, ComposesSampleGroupFields)

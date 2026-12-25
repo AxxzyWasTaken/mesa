@@ -1215,13 +1215,15 @@ TEST_F(PreamblePriority, Agx3cFragmentExpandsTo500AndRespectsCap)
    }
 }
 
-/* On AGX3C, a small setup branch (such as `if (local_invocation_index == 0)`)
- * preceding a dominant top-level bounds guard wrapping > 80% of main's blocks
- * must not cause the dominant guard to incur the /8 cold-branch penalty. */
-TEST_F(PreamblePriority, Agx3cTopLevelComputeGuardToleratesSetupIf)
+/* On AGX3B and AGX3C, a small setup branch (such as
+ * `if (local_invocation_index == 0)`) preceding a dominant top-level bounds
+ * guard wrapping > 80% of main's blocks must not cause the dominant guard to
+ * incur the /8 cold-branch penalty. */
+static void
+check_top_level_compute_guard_tolerates_setup_if(bool agx3c)
 {
    nir_builder b = nir_builder_init_simple_shader(
-      MESA_SHADER_COMPUTE, &agx_nir_options, "agx3c_compute_guard");
+      MESA_SHADER_COMPUTE, &agx_nir_options, "agx3_compute_guard");
    nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
    nir_def *lid = nir_load_local_invocation_index(&b);
    nir_def *dims = ubo_load(&b, 1, 0);
@@ -1233,8 +1235,7 @@ TEST_F(PreamblePriority, Agx3cTopLevelComputeGuardToleratesSetupIf)
 
    /* 140 entry-block vec2 loads (560 halves > 504 limit, benefit/half = 2.5).
     * If the dominant compute guard were penalized /8, these entry-block loads
-    * would outbid the guard body's multi-use cross-block vec4 loads
-    * (benefit/half = 25 / 8 = 3.125 unpenalized vs 0.39 penalized). */
+    * would outbid the guard body's multi-use cross-block vec4 loads. */
    for (unsigned i = 0; i < 140; ++i)
       consume(&b, ubo_load(&b, 2, 4096 + 8 * i));
 
@@ -1257,10 +1258,20 @@ TEST_F(PreamblePriority, Agx3cTopLevelComputeGuardToleratesSetupIf)
    nir_pop_if(&b, NULL);
 
    unsigned sizes[] = {0, 1000, 1000};
-   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, true, &flatten));
+   ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
    EXPECT_EQ(main_loads(b.shader, 4), 0u);
    EXPECT_GT(main_loads(b.shader, 2), 0u);
    ralloc_free(b.shader);
+}
+
+TEST_F(PreamblePriority, Agx3bTopLevelComputeGuardToleratesSetupIf)
+{
+   check_top_level_compute_guard_tolerates_setup_if(false);
+}
+
+TEST_F(PreamblePriority, Agx3cTopLevelComputeGuardToleratesSetupIf)
+{
+   check_top_level_compute_guard_tolerates_setup_if(true);
 }
 
 /* Under a saturated AGX3C preamble, pre-loop loads consumed inside a loop and

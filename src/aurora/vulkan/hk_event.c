@@ -1226,6 +1226,14 @@ hk_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
       if (cmd->current_cs.cs) {
          cmd->current_cs.cs->app_dispatch_end = NULL;
          cmd->current_cs.cs->overlap_precomp_end = NULL;
+         if (cmd->current_cs.cs->stats.cmds > 0 &&
+             agx_chip_indirect_geometry_flush(dev->dev.chip) &&
+             agx_dev_native_indirect_groups(&dev->dev) &&
+             cmd->current_cs.cs->current !=
+                cmd->current_cs.cs->memory_flush_end &&
+             hk_dependency_covers_indirect_read(&pDependencyInfos[i])) {
+            cmd->current_cs.cs->pending_indirect_geom_flush = true;
+         }
       }
       /* On AGX2 this boundary is an ordering dependency
        * like a pipeline barrier. Carry it to the next CDM launch (or to the

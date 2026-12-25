@@ -1199,7 +1199,9 @@ check_msaa_stencil_usage(struct hk_device *dev)
    };
 
    /* Internal sampling for resolves must not qualify only the stencil plane
-    * for compression. A separate stencil usage can still opt out of sampling.
+    * for compression. Plane 0 (D32 -> R32_UINT) compresses across non-sampled
+    * transfer usage subsets too, while plane 1 stays plain without declared
+    * sampling (and is always kept plain whenever plane 0 is plain).
     */
    const VkImageStencilUsageCreateInfo stencil = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO,
@@ -1209,8 +1211,8 @@ check_msaa_stencil_usage(struct hk_device *dev)
       VkSampleCountFlagBits samples;
       bool sampled, separate, depth_compressed, stencil_compressed;
    } cases[] = {
-      { VK_SAMPLE_COUNT_4_BIT, false, false, false, false },
-      { VK_SAMPLE_COUNT_2_BIT, false, false, false, false },
+      { VK_SAMPLE_COUNT_4_BIT, false, false, true,  false },
+      { VK_SAMPLE_COUNT_2_BIT, false, false, true,  false },
       { VK_SAMPLE_COUNT_4_BIT, true,  false, true,  true  },
       { VK_SAMPLE_COUNT_4_BIT, true,  true,  true,  false },
       { VK_SAMPLE_COUNT_1_BIT, false, false, true,  true  },
@@ -1230,6 +1232,105 @@ check_msaa_stencil_usage(struct hk_device *dev)
       assert(img->planes[1].layout.compressed == cases[i].stencil_compressed);
       if (info.samples > 1)
          assert(img->vk.stencil_usage & VK_IMAGE_USAGE_SAMPLED_BIT);
+      hk_DestroyImage(device, image, NULL);
+   }
+
+   /* Depth-plain + stencil-compressed is forbidden by HAL300 MSAA ZLS even
+    * when separate stencilUsage omits the depth-disqualifying usage. */
+   const VkImageStencilUsageCreateInfo stencil_only_sampled = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_STENCIL_USAGE_CREATE_INFO,
+      .stencilUsage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_SAMPLED_BIT,
+   };
+   VkImageCreateInfo depth_plain_info = info;
+   depth_plain_info.samples = VK_SAMPLE_COUNT_4_BIT;
+   depth_plain_info.pNext = &stencil_only_sampled;
+   depth_plain_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+   {
+      VkImage image;
+      assert(hk_CreateImage(device, &depth_plain_info, NULL, &image) ==
+             VK_SUCCESS);
+      const struct hk_image *img = hk_image_from_handle(image);
+      assert(img->plane_count == 2);
+      assert(!img->planes[0].layout.compressed);
+      assert(!img->planes[1].layout.compressed);
+      hk_DestroyImage(device, image, NULL);
+   }
+
+   /* Real-world vkd3d-proton / zink MSAA depth creation flags + format list
+    * + feedback-loop usage compress plane 0 (and plane 1 without TRANSFER_DST). */
+   const VkFormat ds_list_fmts[] = { VK_FORMAT_D32_SFLOAT_S8_UINT };
+   const VkImageFormatListCreateInfo ds_list = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+      .viewFormatCount = ARRAY_SIZE(ds_list_fmts),
+      .pViewFormats = ds_list_fmts,
+   };
+   VkImageCreateInfo real_msaa_ds = info;
+   real_msaa_ds.samples = VK_SAMPLE_COUNT_4_BIT;
+   real_msaa_ds.pNext = &ds_list;
+   real_msaa_ds.flags =
+      VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+      VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+      VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
+   real_msaa_ds.usage =
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+      VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+   {
+      VkImage image;
+      assert(hk_CreateImage(device, &real_msaa_ds, NULL, &image) == VK_SUCCESS);
+      const struct hk_image *img = hk_image_from_handle(image);
+      assert(img->planes[0].layout.compressed);
+      assert(img->planes[1].layout.compressed);
+      hk_DestroyImage(device, image, NULL);
+   }
+   real_msaa_ds.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   {
+      VkImage image;
+      assert(hk_CreateImage(device, &real_msaa_ds, NULL, &image) == VK_SUCCESS);
+      const struct hk_image *img = hk_image_from_handle(image);
+      assert(img->planes[0].layout.compressed);
+      assert(!img->planes[1].layout.compressed);
+      hk_DestroyImage(device, image, NULL);
+   }
+
+   /* HAL300 1x D16_UNORM_S8_UINT (both planes, including mutable format list)
+    * and standalone S8_UINT compress including with feedback-loop usage. */
+   const VkFormat d16s8_list_fmts[] = { VK_FORMAT_D16_UNORM_S8_UINT };
+   const VkImageFormatListCreateInfo d16s8_list = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+      .viewFormatCount = ARRAY_SIZE(d16s8_list_fmts),
+      .pViewFormats = d16s8_list_fmts,
+   };
+   VkImageCreateInfo d16s8 = info;
+   d16s8.format = VK_FORMAT_D16_UNORM_S8_UINT;
+   d16s8.samples = VK_SAMPLE_COUNT_1_BIT;
+   d16s8.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+   d16s8.pNext = &d16s8_list;
+   d16s8.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                 VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
+   {
+      VkImage image;
+      assert(hk_CreateImage(device, &d16s8, NULL, &image) == VK_SUCCESS);
+      const struct hk_image *img = hk_image_from_handle(image);
+      assert(img->plane_count == 2);
+      assert(img->planes[0].layout.compressed);
+      assert(img->planes[1].layout.compressed);
+      hk_DestroyImage(device, image, NULL);
+   }
+   VkImageCreateInfo s8 = d16s8;
+   s8.format = VK_FORMAT_S8_UINT;
+   s8.flags = 0;
+   s8.pNext = NULL;
+   {
+      VkImage image;
+      assert(hk_CreateImage(device, &s8, NULL, &image) == VK_SUCCESS);
+      const struct hk_image *img = hk_image_from_handle(image);
+      assert(img->plane_count == 1);
+      assert(img->planes[0].layout.compressed);
       hk_DestroyImage(device, image, NULL);
    }
 }

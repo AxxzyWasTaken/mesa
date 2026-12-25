@@ -8,9 +8,12 @@
  * When a subsequent instance enables border_emulation and/or min_lod_emulation
  * and imports that VkPipelineCache blob:
  *  1. Samplerless pipelines must hit the cache with 0 compiles.
- *  2. Sampling pipelines must eagerly promote on vkCreateGraphicsPipelines
- *     with exactly 1 compile, the twin (0 draw-time compiles), render the
- *     exact custom border / minLod result, and cache the promoted twin in
+ *  2. Sampling pipelines eagerly promote minLod on vkCreateGraphicsPipelines
+ *     (1 compile, 0 draw-time compiles), while descriptor-scoped custom-border
+ *     emulation keeps pipeline creation border-lean (0 pipeline-creation
+ *     compiles) and builds/caches the border twin on the first draw that binds
+ *     a custom-border descriptor set (1 draw-time compile), rendering the
+ *     exact custom border / minLod result and caching the promoted twin in
  *     disk_cache.
  *  3. A later instance importing the exact same border=0 / min_lod=0
  *     VkPipelineCache blob with emulation enabled must hit the promoted twin
@@ -527,18 +530,18 @@ static bool near_rgb(uint32_t px, const float c[3]) {
   return true;
 }
 
-/* Whether one instance compiled exactly what it should; a draw never does. */
+/* Whether one instance compiled exactly what it should. */
 static bool check_counts(const char *scenario, unsigned instance,
                          const struct run_stats *s, unsigned nosamp,
-                         unsigned samp) {
+                         unsigned samp, unsigned draw) {
   if (s->nosamp_compiles == nosamp && s->samp_pipe_compiles == samp &&
-      s->draw_compiles == 0)
+      s->draw_compiles == draw)
     return true;
   fprintf(stderr, "FAIL[%s]: instance %u compiled %u shaders for the "
           "samplerless pipeline (expected %u), %u for the sampling one "
-          "(expected %u) and %u in the draw (expected 0)\n", scenario, instance,
-          s->nosamp_compiles, nosamp, s->samp_pipe_compiles, samp,
-          s->draw_compiles);
+          "(expected %u) and %u in the draw (expected %u)\n", scenario,
+          instance, s->nosamp_compiles, nosamp, s->samp_pipe_compiles, samp,
+          s->draw_compiles, draw);
   return false;
 }
 
@@ -601,9 +604,9 @@ static int test_border_scenario(void) {
          s2.nosamp_compiles, s2.samp_pipe_compiles, s2.draw_compiles,
          s3.nosamp_compiles, s3.samp_pipe_compiles, s3.draw_compiles);
 
-  if (!check_counts("border", 1, &s1, 1, COMPILE_COUNT_VS_FS) ||
-      !check_counts("border", 2, &s2, 0, 1) ||
-      !check_counts("border", 3, &s3, 0, 0))
+  if (!check_counts("border", 1, &s1, 1, COMPILE_COUNT_VS_FS, 0) ||
+      !check_counts("border", 2, &s2, 0, 0, 1) ||
+      !check_counts("border", 3, &s3, 0, 0, 0))
     return 1;
   if (g_shim)
     return 0;
@@ -665,9 +668,9 @@ static int test_min_lod_scenario(void) {
          s2.nosamp_compiles, s2.samp_pipe_compiles, s2.draw_compiles,
          s3.nosamp_compiles, s3.samp_pipe_compiles, s3.draw_compiles);
 
-  if (!check_counts("min_lod", 1, &s1, 1, COMPILE_COUNT_VS_FS) ||
-      !check_counts("min_lod", 2, &s2, 0, 1) ||
-      !check_counts("min_lod", 3, &s3, 0, 0))
+  if (!check_counts("min_lod", 1, &s1, 1, COMPILE_COUNT_VS_FS, 0) ||
+      !check_counts("min_lod", 2, &s2, 0, 1, 0) ||
+      !check_counts("min_lod", 3, &s3, 0, 0, 0))
     return 1;
   if (g_shim)
     return 0;
@@ -724,8 +727,10 @@ static int test_both_2x2_scenario(void) {
       .do_draw = true,
   }, &s3);
 
-  /* Instance 4 & 5: (border=1, min_lod=1) — promotes both and hits disk_cache
-   * on run 5 from the exact same (0, 0) warm blob. */
+  /* Instance 4 & 5: (border=1, min_lod=1) — imports the (0, 1) minLod twin
+   * from disk_cache without recompiling on pipeline creation, builds and caches
+   * the (1, 1) border twin on the first custom-border draw in run 4, and hits
+   * both caches with 0 compiles on run 5 from the exact same (0, 0) warm blob. */
   struct run_stats s4, s5;
   run_instance(&(struct run_cfg){
       .enable_border_ext = true,
@@ -756,11 +761,11 @@ static int test_both_2x2_scenario(void) {
          s4.nosamp_compiles, s4.samp_pipe_compiles, s4.draw_compiles,
          s5.nosamp_compiles, s5.samp_pipe_compiles, s5.draw_compiles);
 
-  if (!check_counts("2x2", 1, &s1, 1, COMPILE_COUNT_VS_FS) ||
-      !check_counts("2x2", 2, &s2, 0, 1) ||
-      !check_counts("2x2", 3, &s3, 0, 0) ||
-      !check_counts("2x2", 4, &s4, 0, 1) ||
-      !check_counts("2x2", 5, &s5, 0, 0))
+  if (!check_counts("2x2", 1, &s1, 1, COMPILE_COUNT_VS_FS, 0) ||
+      !check_counts("2x2", 2, &s2, 0, 1, 0) ||
+      !check_counts("2x2", 3, &s3, 0, 0, 0) ||
+      !check_counts("2x2", 4, &s4, 0, 0, 1) ||
+      !check_counts("2x2", 5, &s5, 0, 0, 0))
     return 1;
   if (g_shim)
     return 0;

@@ -205,6 +205,51 @@ agx_can_fold_half_uniform(const agx_instr *I, agx_instr **defs)
    return half_uniforms == 1 && full_gpr;
 }
 
+/* AGX3 forms whose float sources are only known without some modifier. The tree
+ * has no capture with it, so agx3_pack_binary() refuses that. `def` is the
+ * source of the |x| or -x that would fold into `src`. vkQuake's ssao_evaluate
+ * has roundeven of a negated half. */
+static bool
+agx3_lacks_float_modifier(enum agx_isa_encoding encoding, const agx_instr *I,
+                          agx_index src, agx_index def)
+{
+   const bool agx3b = encoding == AGX_ISA_ENCODING_AGX3B;
+   const bool half = src.size == AGX_SIZE_16;
+
+   if (!def.abs && !def.neg)
+      return false;
+
+   switch (I->op) {
+   case AGX_OPCODE_RSQRT:
+      /* AGX3B and AGX3C alike. The word form does take modifiers. */
+      return agx_isa_is_agx3(encoding) && half;
+   case AGX_OPCODE_ROUNDEVEN:
+   case AGX_OPCODE_TRUNC:
+      /* The word forms do take modifiers, and so does AGX3C at both widths
+       * (agx3_alu_unary_m5). */
+      return agx3b && half;
+   case AGX_OPCODE_EXP2:
+      /* As above, but the half form has neg as well. */
+      return agx3b && half && def.abs;
+   case AGX_OPCODE_FMUL:
+      /* The f32 multiply that rounds to a half. Its sources are two words, or
+       * a word and a half: sqrt of a half x is srsqrt(x) * x. AGX3C takes
+       * modifiers on two words, and beside a half
+       * agx_lower_agx3c_unsupported_operands() applies them first. On AGX3B a
+       * modified word beside an immediate would pack, but stays separate too.
+       */
+      return agx3b && I->dest[0].size == AGX_SIZE_16;
+   case AGX_OPCODE_HMUL:
+      /* AGX3B saturated register HMUL encodes .abs (ep3) but not .neg. */
+      return agx3b && I->saturate && def.neg;
+   case AGX_OPCODE_HADD:
+      /* AGX3B saturated register HADD encodes plain registers only. */
+      return agx3b && I->saturate;
+   default:
+      return false;
+   }
+}
+
 static void
 agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
 {
@@ -437,21 +482,11 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
             def->src[0].type != AGX_INDEX_REGISTER)))
          continue;
 
-      /* G17P's grounded f32 multiply into a half destination takes plain
-       * registers only. Keep |x| or -x as its own move in front of such a
-       * multiply rather than inventing an unencodable modified form. */
-      if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          ins->op == AGX_OPCODE_FMUL && ins->dest[0].size == AGX_SIZE_16 &&
-          src.size == AGX_SIZE_32 && (def->src[0].abs || def->src[0].neg))
-         continue;
-
-      /* The half-width TRUNC/ROUNDEVEN forms are grounded for plain
-       * registers only; the packer refuses -x or |x| there, which fails the
-       * whole pipeline (vkQuake's ssao_evaluate: roundeven of a negated
-       * half). Keep the modifier on its own move in front instead. */
-      if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          (ins->op == AGX_OPCODE_TRUNC || ins->op == AGX_OPCODE_ROUNDEVEN) &&
-          src.size == AGX_SIZE_16 && (def->src[0].abs || def->src[0].neg))
+      /* Keep |x| or -x as its own move in front of a form without that
+       * modifier. The packer refuses the folded form, and the whole shader
+       * with it. */
+      if (ctx->key && agx3_lacks_float_modifier(ctx->key->dev.encoding, ins,
+                                                src, def->src[0]))
          continue;
 
       const agx_index folded = agx_compose_float_src(src, def->src[0]);
@@ -464,6 +499,21 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
           ins->op == AGX_OPCODE_SRSQRT && folded.size == AGX_SIZE_16 &&
           (folded.abs || folded.neg))
          continue;
+
+      /* AGX3B saturated half HMUL/HADD forms created by backward saturate
+       * folding only encode 16-bit GPRs (with optional .abs on HMUL.sat,
+       * plain GPRs on HADD.sat). Do not fold uniforms, immediates, or
+       * unsupported sign modifiers back into them during forward optimization. */
+      if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          ins->saturate &&
+          (ins->op == AGX_OPCODE_HMUL || ins->op == AGX_OPCODE_HADD)) {
+         if ((folded.type != AGX_INDEX_NORMAL &&
+              folded.type != AGX_INDEX_REGISTER) ||
+             folded.size != AGX_SIZE_16 || folded.memory ||
+             agx_channels(folded) != 1 || folded.neg ||
+             (ins->op == AGX_OPCODE_HADD && folded.abs))
+            continue;
+      }
 
       /* AGX3B (and non-G18G AGX3C) native half widening (agx3_alu_widen_half)
        * encodes abs(h16) or neg(h16), but refuses combined -abs(h16). */
@@ -1060,12 +1110,15 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
 
       /* AGX3B encodes saturated minifloat FMUL/FFMA on 32-bit destinations
        * natively (f32mul.ep2/3, f32fma.ep4/5); keep non-32-bit saturated dests
-       * in registers. G18G's saturated and f32->f16 narrowing FADD/FMUL/FFMA
-       * forms take register/uniform operands only, so never inline immediates
-       * into them. */
+       * and saturated half HMUL/HADD in registers. G18G's saturated and
+       * f32->f16 narrowing FADD/FMUL/FFMA forms take register/uniform operands
+       * only, so never inline immediates into them. */
       if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          I->saturate && I->dest[0].size != AGX_SIZE_32 &&
-          ((I->op == AGX_OPCODE_FFMA && s == 2) || I->op == AGX_OPCODE_FMUL))
+          I->saturate &&
+          ((I->dest[0].size != AGX_SIZE_32 &&
+            ((I->op == AGX_OPCODE_FFMA && s == 2) ||
+             I->op == AGX_OPCODE_FMUL)) ||
+           I->op == AGX_OPCODE_HMUL || I->op == AGX_OPCODE_HADD))
          continue;
       if (ctx->key && agx_is_g18g(&ctx->key->dev) &&
           (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
@@ -1343,6 +1396,29 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
           (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
            I->op == AGX_OPCODE_FMUL)) {
          allow_sat = true;
+      } else if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+                 I->dest[0].size == AGX_SIZE_16 &&
+                 use->dest[0].size == AGX_SIZE_16 && I->nr_srcs == 2 &&
+                 (I->op == AGX_OPCODE_HMUL || I->op == AGX_OPCODE_HADD)) {
+         /* AGX3B has native saturated half multiply (plain or .abs on GPRs,
+          * agx3_alu_hmul_saturate / agx3_alu_hmul_abs) and saturated half add
+          * (plain GPRs or r16 + -0.0, agx3_alu_hadd_saturate /
+          * agx3_alu_hadd_saturate_negzero). HFMA.sat remains AGX3C-only. */
+         const agx_index s0 = I->src[0], s1 = I->src[1];
+         const bool s0_reg =
+            (s0.type == AGX_INDEX_NORMAL || s0.type == AGX_INDEX_REGISTER) &&
+            s0.size == AGX_SIZE_16 && !s0.memory && agx_channels(s0) == 1;
+         const bool s1_reg =
+            (s1.type == AGX_INDEX_NORMAL || s1.type == AGX_INDEX_REGISTER) &&
+            s1.size == AGX_SIZE_16 && !s1.memory && agx_channels(s1) == 1;
+         if (I->op == AGX_OPCODE_HMUL) {
+            allow_sat = s0_reg && s1_reg && !s0.neg && !s1.neg;
+         } else {
+            allow_sat =
+               s0_reg && !s0.abs && !s0.neg &&
+               ((s1_reg && !s1.abs && !s1.neg) ||
+                agx_is_equiv(s1, agx_negzero()));
+         }
       } else if (agx_is_g18g(&ctx->key->dev) &&
                  I->dest[0].size == AGX_SIZE_32 &&
                  (use->dest[0].size == AGX_SIZE_32 ||
@@ -1973,6 +2049,14 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
           !(I->op == AGX_OPCODE_TEXTURE_SAMPLE && (s == 3 || s == 4) &&
             ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
             def->src[0].type == AGX_INDEX_UNIFORM))
+         continue;
+
+      /* Keep AGX3B saturated HMUL with .abs in registers so copyprop does not
+       * combine .abs with a uniform operand outside the 8-byte form. */
+      if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+          I->op == AGX_OPCODE_HMUL && I->saturate &&
+          def->src[0].type == AGX_INDEX_UNIFORM &&
+          (I->src[0].abs || I->src[1].abs))
          continue;
 
       /* Forward a descriptor uniform into SMP only when the pair it forms is
