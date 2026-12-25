@@ -3822,6 +3822,51 @@ check_vbo_coalesce_native_agx3_unpack(void)
    }
 }
 
+/* The versioned fetch of a coalesced group adds a branch to the VS prolog.
+ * Exports write fixed registers, so none may stand before a branch: the code
+ * after it could reuse the register. Two bindings put a second branch behind
+ * the attributes of the first one. */
+static void
+check_vs_prolog_exports_last(void)
+{
+   for (unsigned hw = 0; hw < 2; ++hw) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "vs_prolog_exports");
+      struct agx_vs_prolog_key key = {
+         .hw = hw,
+         .robustness = {.level = AGX_ROBUSTNESS_D3D, .soft_fault = true},
+      };
+      for (unsigned a = 0; a < 4; ++a) {
+         key.attribs[a] = (struct agx_velem_key){
+            .format = PIPE_FORMAT_R32G32_FLOAT, .stride = 16,
+            .has_binding = true, .binding = a / 2, .has_offset = true,
+            .offset = (a % 2) * 8, .coalesce_runtime_bounds = true,
+         };
+      }
+      BITSET_SET_COUNT(key.component_mask, 0, 16);
+
+      agx_nir_vs_prolog_raw(&b, &key);
+      nir_validate_shader(b.shader, "vs_prolog_exports");
+
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      CHECK(count_cf_ifs(&impl->body) >= 2);
+
+      unsigned exports = 0;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic ||
+                nir_instr_as_intrinsic(instr)->intrinsic !=
+                   nir_intrinsic_export_agx)
+               continue;
+            CHECK(block == nir_impl_last_block(impl));
+            exports++;
+         }
+      }
+      CHECK(exports == 16 + (hw ? 2 : 3));
+      ralloc_free(b.shader);
+   }
+}
+
 int main(void)
 {
    glsl_type_singleton_init_or_ref();
@@ -3900,6 +3945,7 @@ int main(void)
    check_cross_block_vbo_coalescing();
    check_vbo_coalesce_robust_dynamic_cross16();
    check_vbo_coalesce_native_agx3_unpack();
+   check_vs_prolog_exports_last();
    check_instanced_divisor_lowering();
    glsl_type_singleton_decref();
    printf("Robust vertex fetch controls: %u passed\n", count);

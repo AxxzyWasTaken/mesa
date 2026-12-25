@@ -642,21 +642,23 @@ agx_nir_vs_prolog_impl(nir_builder *b, const void *key_, bool native_raw)
 
    /* First, construct a passthrough shader reading each attribute and exporting
     * the value. We also need to export vertex/instance ID in their usual regs.
+    *
+    * Read every attribute before the first export: lowering a read can add
+    * control flow, and exports must stay in the last block, where nothing
+    * reuses the registers they write.
     */
    if (!key->static_vi) {
       unsigned i = 0;
-      nir_def *vec = NULL;
-      unsigned vec_idx = ~0;
+      nir_def *vecs[AGX_MAX_ATTRIBS] = {NULL};
       BITSET_FOREACH_SET(i, key->component_mask, AGX_MAX_ATTRIBS * 4) {
          unsigned a = i / 4;
-         unsigned c = i % 4;
 
-         if (vec_idx != a) {
-            vec = nir_load_input(b, 4, 32, nir_imm_int(b, 0), .base = a);
-            vec_idx = a;
-         }
+         if (!vecs[a])
+            vecs[a] = nir_load_input(b, 4, 32, nir_imm_int(b, 0), .base = a);
+      }
 
-         nir_export_agx(b, nir_channel(b, vec, c),
+      BITSET_FOREACH_SET(i, key->component_mask, AGX_MAX_ATTRIBS * 4) {
+         nir_export_agx(b, nir_channel(b, vecs[i / 4], i % 4),
                         .base = AGX_ABI_VIN_ATTRIB(i));
       }
    }
