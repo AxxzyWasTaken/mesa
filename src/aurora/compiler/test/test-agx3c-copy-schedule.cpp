@@ -4904,7 +4904,9 @@ TEST(M5DenseSampleSchedule, SkipsLoopsAndNonDenseShaders)
       ralloc_free(s.mem);
    }
 
-   /* Case 4: G18G (emit_agx3d = true) stays excluded. */
+   /* Case 4: G18G (emit_agx3d = true) batches relocatable multi-sample
+    * compute blocks within the dense cap and keeps non-relocatable samples
+    * (e.g. staged coordinates / LOD_GRAD) excluded. */
    {
       copy_shader s;
       copy_shader_init(&s, MESA_SHADER_COMPUTE, false);
@@ -4942,10 +4944,11 @@ TEST(M5DenseSampleSchedule, SkipsLoopsAndNonDenseShaders)
       agx_unit_test(b, acc);
 
       agx_ilp_schedule(b->shader);
-      EXPECT_FALSE(s.body->no_hoist_loads);
+      agx_validate(b->shader, "agx3d multi-sample dense schedule");
+      EXPECT_TRUE(s.body->no_hoist_loads);
       struct agx_sample_overlap_stats ov = {};
       agx_measure_sample_overlaps(b->shader, &ov);
-      EXPECT_EQ(ov.nonloop_overlaps, 0u);
+      EXPECT_GT(ov.nonloop_overlaps, 0u);
       ralloc_free(s.mem);
    }
 }

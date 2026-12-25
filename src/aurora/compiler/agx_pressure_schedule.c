@@ -2111,7 +2111,9 @@ ilp_is_sample(const agx_context *ctx, const agx_instr *I)
        (ctx->stage == MESA_SHADER_FRAGMENT || ilp_dynamic_caching(ctx) ||
         ctx->m5_dense_sample_cap > 0))
       return ilp_agx3b_sample_relocatable(I);
-   if (ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE)
+   if (ctx->key->dev.emit_agx3d &&
+       (ctx->stage == MESA_SHADER_COMPUTE ||
+        (ctx->stage == MESA_SHADER_FRAGMENT && ctx->m5_dense_sample_cap > 0)))
       return ilp_g18g_sample_relocatable(I);
 
    return I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
@@ -5149,6 +5151,19 @@ agx_ilp_agx3b_fragment_max_halves(const agx_context *ctx)
 }
 
 static bool
+ilp_block_has_g18g_nonrelocatable_sample(const agx_block *block)
+{
+   agx_foreach_instr_in_block(block, I) {
+      if ((I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
+           I->op == AGX_OPCODE_TEXTURE_LOAD ||
+           I->op == AGX_OPCODE_IMAGE_LOAD) &&
+          !ilp_g18g_sample_relocatable(I))
+         return true;
+   }
+   return false;
+}
+
+static bool
 ilp_block_has_agx3b_nonrelocatable_sample(const agx_block *block)
 {
    agx_foreach_instr_in_block(block, I) {
@@ -5416,7 +5431,10 @@ ilp_schedule_agx3_frag_dense_sample_block(
    static const unsigned sample_windows[] = {
       AGX_ILP_FS_HOIST_SAMPLES, 4, 3, 2,
    };
-   const bool nonreloc = ilp_block_has_agx3b_nonrelocatable_sample(block);
+   const bool nonreloc =
+      ctx->key->dev.emit_agx3d
+         ? ilp_block_has_g18g_nonrelocatable_sample(block)
+         : ilp_block_has_agx3b_nonrelocatable_sample(block);
    bool scheduled = false;
    if (samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) {
       /* Batch dense texture samples without hoisting device loads first so
@@ -5524,11 +5542,11 @@ agx_ilp_schedule(agx_context *ctx)
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
       ctx->stage == MESA_SHADER_COMPUTE && !ctx->is_preamble;
    bool m5_dense_sample_trial = false;
-   if ((m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d &&
-       (dynamic || (ctx->out && ctx->out->uses_ray_traversal)) &&
+   if ((m5_compute || agx3b_compute) &&
+       (dynamic || g18_compute || (ctx->out && ctx->out->uses_ray_traversal)) &&
        ctx->m5_dense_sample_cap > 0 && !ctx->ra_budget_cut) {
       /* Qualify spill-free multi-sample compute shaders directly by >= 4
-       * relocatable texture/image reads on both AGX3B and non-G18G AGX3C. */
+       * relocatable texture/image reads on AGX3B, M5, and G18G. */
       unsigned total_samples = 0;
       agx_foreach_instr_global(ctx, I) {
          if (ilp_is_sample(ctx, I) && ++total_samples >= 4)
@@ -5537,9 +5555,7 @@ agx_ilp_schedule(agx_context *ctx)
       m5_dense_sample_trial = total_samples >= 4;
    }
    const bool agx3_frag_dense_stage =
-      !ctx->is_preamble && ctx->stage == MESA_SHADER_FRAGMENT &&
-      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-       (m5 && !ctx->key->dev.emit_agx3d));
+      !ctx->is_preamble && ctx->stage == MESA_SHADER_FRAGMENT && is_agx3;
    bool agx3_frag_dense_trial = false;
    if (agx3_frag_dense_stage &&
        ctx->m5_dense_sample_cap > 0 && !ctx->ra_budget_cut &&
@@ -5686,8 +5702,8 @@ agx_ilp_schedule(agx_context *ctx)
       }
    }
    if ((m5_fragment_ilp || agx3b_fragment_ilp || agx2_fragment_ilp ||
-        ((m5_compute || agx3b_compute) && !ctx->key->dev.emit_agx3d &&
-         (dynamic || m5_dense_sample_trial))) &&
+        ((m5_compute || agx3b_compute) &&
+         ((!ctx->key->dev.emit_agx3d && dynamic) || m5_dense_sample_trial))) &&
        ra_size16) {
       frag_step_ra_size16 = ralloc_array(memctx, uint8_t, MAX2(ctx->alloc, 1));
       bool *is_vec4_tex = rzalloc_array(memctx, bool, MAX2(ctx->alloc, 1));
@@ -6202,8 +6218,9 @@ agx_ilp_schedule(agx_context *ctx)
          samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES &&
          samples < AGX_ILP_FS_MIN_SAMPLES;
       const bool agx3b_dense_block =
-         agx3b_compute && m5_dense_sample_trial && !in_loop[block->index] &&
-         !copy && samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES;
+         (agx3b_compute || g18_compute) && m5_dense_sample_trial &&
+         !in_loop[block->index] && !copy &&
+         samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES;
       const bool agx3b_pf_subpeak_block =
          pf_subpeak_only && agx3_pf_compute &&
          (!in_loop[block->index] || pf_loop_pure_load) && !copy &&
@@ -6866,7 +6883,7 @@ agx_ilp_schedule(agx_context *ctx)
                }
                if (!scheduled && !copy && (dynamic || m5_dense_sample_trial) &&
                    (m5_compute || agx3b_compute) &&
-                   !ctx->key->dev.emit_agx3d &&
+                   (!ctx->key->dev.emit_agx3d || m5_dense_sample_trial) &&
                    samples >= AGX_ILP_M5_LOOP_MIN_SAMPLES) {
                   if (m5_dense_sample_trial && !in_loop[block->index] &&
                       ra_size16) {

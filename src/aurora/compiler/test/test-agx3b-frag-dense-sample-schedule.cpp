@@ -26,6 +26,7 @@ frag_dense_init(frag_dense_shader *s, enum agx_isa_encoding encoding,
    s->key = {};
    s->key.dev.encoding = encoding;
    s->key.dev.chip = chip;
+   s->key.dev.emit_agx3d = agx_chip_is_agx3d(chip);
 
    s->b = agx_test_builder(s->mem);
    s->b->shader->key = &s->key;
@@ -541,35 +542,38 @@ TEST(Agx3FragLatencyRecovery, TierLimitAndAcceptanceGate)
 
 TEST(Agx3FragLatencyRecovery, Agx3CDenseSampleAndHighLiveInBackoff)
 {
-   frag_dense_shader s;
-   frag_dense_init(&s, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false, true);
-   /* 58 live-in f32s = 116 halves + 4 halves coords = 120 halves live-in
-    * demand under a 144h dense cap leaves only 24h room, exercising live-in
-    * fwd_cap backoff on AGX3C PRESSURE_FIRST fragments. */
-   emit_serialized_scalar_samples(&s, 10, 58, false, false, false);
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(agx_chip_name(chip));
+      frag_dense_shader s;
+      frag_dense_init(&s, AGX_ISA_ENCODING_AGX3C, chip, false, true);
+      /* 58 live-in f32s = 116 halves + 4 halves coords = 120 halves live-in
+       * demand under a 144h dense cap leaves only 24h room, exercising live-in
+       * fwd_cap backoff on AGX3C / AGX3D PRESSURE_FIRST fragments. */
+      emit_serialized_scalar_samples(&s, 10, 58, false, false, false);
 
-   struct agx_sample_overlap_stats before = {};
-   agx_measure_sample_overlaps(s.b->shader, &before);
-   EXPECT_EQ(before.nonloop_overlaps, 0u);
-   EXPECT_TRUE(before.has_nonloop_multi_sample);
-   EXPECT_TRUE(before.has_multi_mem_block);
+      struct agx_sample_overlap_stats before = {};
+      agx_measure_sample_overlaps(s.b->shader, &before);
+      EXPECT_EQ(before.nonloop_overlaps, 0u);
+      EXPECT_TRUE(before.has_nonloop_multi_sample);
+      EXPECT_TRUE(before.has_multi_mem_block);
 
-   s.b->shader->sample_sched_mode =
-      agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
-   s.b->shader->m5_dense_sample_cap = 144;
-   agx_ilp_schedule(s.b->shader);
+      s.b->shader->sample_sched_mode =
+         agx_context::AGX_M5_SAMPLE_SCHED_PRESSURE_FIRST;
+      s.b->shader->m5_dense_sample_cap = 144;
+      agx_ilp_schedule(s.b->shader);
 
-   struct agx_sample_overlap_stats after = {};
-   agx_measure_sample_overlaps(s.b->shader, &after);
-   EXPECT_GE(after.nonloop_overlaps, 16u);
-   EXPECT_GE(samples_before_first_fadd(s.body), 4u);
-   EXPECT_TRUE(s.body->no_hoist_loads);
+      struct agx_sample_overlap_stats after = {};
+      agx_measure_sample_overlaps(s.b->shader, &after);
+      EXPECT_GE(after.nonloop_overlaps, 16u);
+      EXPECT_GE(samples_before_first_fadd(s.body), 4u);
+      EXPECT_TRUE(s.body->no_hoist_loads);
 
-   agx_ra(s.b->shader);
-   EXPECT_FALSE(s.b->shader->ra_failed);
-   EXPECT_LE(s.b->shader->max_reg + 1u, 144u);
-   EXPECT_EQ(s.b->shader->scratch_size_B, 0u);
-   ralloc_free(s.mem);
+      agx_ra(s.b->shader);
+      EXPECT_FALSE(s.b->shader->ra_failed);
+      EXPECT_LE(s.b->shader->max_reg + 1u, 144u);
+      EXPECT_EQ(s.b->shader->scratch_size_B, 0u);
+      ralloc_free(s.mem);
+   }
 }
 
 TEST(Agx3FragLatencyRecovery,
@@ -581,6 +585,7 @@ TEST(Agx3FragLatencyRecovery,
    } cases[] = {
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G},
    };
 
    for (const auto &c : cases) {
