@@ -936,9 +936,13 @@ struct hk_descriptor_state {
    uint16_t uab_sets_mask;
    uint16_t dynbuf_valid_mask;
    /* Bitmask of sets currently known at bind/push/embed time to contain a
-    * sampler requiring software MIN/MAX emulation, and sets in buffer_active
-    * bound via vkCmdBindDescriptorBufferEmbeddedSamplers2EXT(). */
+    * sampler requiring software MIN/MAX emulation, an unconditional custom
+    * border sampler, or a deferred RGBA4 FLOAT_OPAQUE_BLACK standalone
+    * sampler, plus sets in buffer_active bound via
+    * vkCmdBindDescriptorBufferEmbeddedSamplers2EXT(). */
    uint16_t minmax_sets_mask;
+   uint16_t border_sets_mask;
+   uint16_t deferred_rgba4_sets_mask;
    uint16_t embedded_samplers_mask;
 
    struct hk_push_descriptor_set *push[HK_MAX_SETS];
@@ -953,6 +957,61 @@ struct hk_descriptor_state {
    /* Bitmask of 32-bit push-constant DWORDs written in this command buffer. */
    uint64_t push_written_dwords;
 };
+
+static inline uint16_t
+hk_descriptor_state_border_mask_raw(const uint32_t *border_emulation,
+                                    const uint32_t *border_desc_buffer_used,
+                                    const uint32_t *has_rgba4_image,
+                                    const struct hk_descriptor_state *desc)
+{
+   if (likely(__atomic_load_n(border_emulation, __ATOMIC_RELAXED) == 0))
+      return 0;
+
+   const bool rgba4 =
+      __atomic_load_n(has_rgba4_image, __ATOMIC_RELAXED) != 0;
+   const uint8_t active_flags =
+      HK_BORDER_SAMPLER_CUSTOM |
+      (rgba4 ? HK_BORDER_SAMPLER_DEFERRED_RGBA4 : 0u);
+   uint16_t mask =
+      desc->border_sets_mask | (rgba4 ? desc->deferred_rgba4_sets_mask : 0u);
+   const uint16_t non_embedded_buf =
+      (uint16_t)desc->buffer_active & (uint16_t)~desc->embedded_samplers_mask;
+   if (unlikely(non_embedded_buf &&
+                (__atomic_load_n(border_desc_buffer_used, __ATOMIC_RELAXED) &
+                 active_flags) != 0))
+      mask |= non_embedded_buf;
+
+   const uint16_t unchecked_uab = desc->uab_sets_mask & (uint16_t)~mask;
+   if (unlikely(unchecked_uab)) {
+      u_foreach_bit(s, unchecked_uab) {
+         const struct hk_descriptor_set *set = desc->sets[s];
+         if (set &&
+             unlikely((__atomic_load_n(&set->border_sampler_flags,
+                                       __ATOMIC_ACQUIRE) &
+                       active_flags) != 0))
+            mask |= (uint16_t)BITFIELD_BIT(s);
+      }
+   }
+
+   return mask;
+}
+
+#define hk_descriptor_state_border_mask(pdev, desc)                            \
+   hk_descriptor_state_border_mask_raw(&(pdev)->border_emulation,              \
+                                       &(pdev)->border_desc_buffer_used,       \
+                                       &(pdev)->has_rgba4_image, (desc))
+
+static inline bool
+hk_descriptor_state_may_need_late_border(const struct hk_descriptor_state *desc,
+                                         uint16_t border_set_mask)
+{
+   if (!border_set_mask)
+      return false;
+   const uint16_t late_sets =
+      desc->uab_sets_mask | desc->deferred_rgba4_sets_mask |
+      ((uint16_t)desc->buffer_active & (uint16_t)~desc->embedded_samplers_mask);
+   return (late_sets & border_set_mask) != 0;
+}
 
 static inline uint16_t
 hk_descriptor_state_minmax_mask_raw(const uint32_t *minmax_emulation,
@@ -6645,6 +6704,7 @@ struct hk_cmd_buffer {
    struct util_dynarray lazy_twin_refs;
    struct hk_lazy_twin_ref *lazy_twin_held[32];
    struct util_dynarray lazy_twin_bos;
+   struct util_dynarray lazy_twin_border_uab_sets;
    struct util_dynarray lazy_twin_minmax_uab_sets;
    bool lazy_twin_needs_border;
    bool lazy_twin_needs_minmax;
@@ -6652,6 +6712,7 @@ struct hk_cmd_buffer {
    uint8_t lazy_twin_long_texel_mask;
    uint32_t lazy_twin_min_lod_mask;
    uint32_t lazy_twin_patched_border;
+   uint32_t lazy_twin_border_checked_gen;
    uint32_t lazy_twin_patched_minmax;
    uint32_t lazy_twin_minmax_checked_gen;
    uint32_t lazy_twin_patched_lod_bias_mask;
@@ -6953,6 +7014,12 @@ struct hk_lazy_twin_site {
    bool needs_minmax;
    uint8_t lod_bias_trigger_mask;
    uint8_t long_texel_trigger_mask;
+   bool border_scoped;
+   bool border_desc_buf;
+   bool border_deferred_rgba4;
+   bool patched_border;
+   uint8_t border_uab_count;
+   uint32_t border_uab_first;
    bool minmax_scoped;
    bool minmax_desc_buf;
    bool patched_minmax;
@@ -7098,6 +7165,10 @@ uint64_t hk_lazy_twin_patch_build_root(
    const struct hk_shader *twin_s, mesa_shader_stage stage,
    const struct hk_root_descriptor_table **root_cpu_out);
 
+void hk_cmd_lazy_twin_site_init_border(struct hk_cmd_buffer *cmd,
+                                       struct hk_lazy_twin_site *site,
+                                       const struct hk_descriptor_state *desc,
+                                       uint16_t border_set_mask);
 void hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
                                        struct hk_lazy_twin_site *site,
                                        const struct hk_descriptor_state *desc,
@@ -10936,6 +11007,8 @@ struct hk_meta_save {
    /* Set 0 bound from a descriptor buffer */
    bool buffer_active0;
    bool minmax_set0;
+   bool border_set0;
+   bool deferred_rgba4_set0;
    bool embedded_samplers0;
    uint64_t buffer_set0;
    uint32_t buffer_set_size0;

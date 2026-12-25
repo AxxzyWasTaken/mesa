@@ -977,6 +977,13 @@ struct hk_api_shader {
     * there, so a cache never hands it out unneeded). */
    bool border_emulating;
 
+   /* Bitmask of descriptor sets (0..HK_MAX_SETS-1) from which this shader may
+    * sample with a custom-border candidate op (valid whenever
+    * border_source != NULL; serialized). Draws/dispatches only promote to
+    * hk_border_twin() when a bound descriptor set in this mask carries an
+    * active emulated border sampler. */
+   uint16_t border_set_mask;
+
    /* Non-NULL for a Gen4/Gen4_HAL200 shader compiled without sampler min/max
     * emulation because the device had created no non-point MIN/MAX sampler yet:
     * what its emulating twin compiles from, and the twin once built
@@ -1372,6 +1379,7 @@ bool hk_late_desc_lazy_twins_enabled(const struct hk_device *dev,
 struct hk_api_shader *hk_resolve_emulation_twin_ex(struct hk_device *dev,
                                                    struct hk_api_shader *obj,
                                                    bool force_full,
+                                                   bool need_border,
                                                    bool need_minmax);
 struct hk_api_shader *hk_resolve_emulation_twin(struct hk_device *dev,
                                                 struct hk_api_shader *obj,

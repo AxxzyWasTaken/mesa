@@ -1238,11 +1238,22 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
       create_single_binding_layout(pdev, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
    struct vk_descriptor_set_layout *samp_layouts[1] = {&samp_layout->vk};
 
-   /* 2. Fresh compile with both enabled vs fully lazy compile. */
+   /* 2. Fresh compile with border_emulation=1 stays border-lean unless
+    * assume_border_emulation is set; with assume_border_emulation=true it
+    * eagerly compiles both border and minLod emulation. */
    p_atomic_set(&pdev->border_emulation, 1);
    p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_float);
+   {
+      struct hk_api_shader *lean_border = compile_compute_with_layouts(
+         dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+      CHECK(!lean_border->border_emulating && lean_border->border_source);
+      CHECK(lean_border->min_lod_emulating && !lean_border->min_lod_source);
+      hk_api_shader_destroy(&dev->vk, &lean_border->vk, &dev->vk.alloc);
+   }
+   instance->drirc.performance.assume_border_emulation = true;
    struct hk_api_shader *both_fresh = compile_compute_with_layouts(
       dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+   instance->drirc.performance.assume_border_emulation = false;
    CHECK(both_fresh->border_emulating && both_fresh->min_lod_emulating);
    CHECK(!both_fresh->border_source && !both_fresh->min_lod_source);
 
@@ -1304,6 +1315,20 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
                &dev->vk, &reader, hk_shader_binary_version(chip),
                &dev->vk.alloc, &deser) == VK_SUCCESS &&
             deser != NULL);
+      struct hk_api_shader *d10_lean =
+         container_of(deser, struct hk_api_shader, vk);
+      CHECK(!d10_lean->border_emulating && d10_lean->border_source);
+      CHECK(!d10_lean->min_lod_emulating && d10_lean->min_lod_source);
+      hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
+
+      instance->drirc.performance.assume_border_emulation = true;
+      deser = NULL;
+      blob_reader_init(&reader, lazy_blob.data, lazy_blob.size);
+      CHECK(hk_device_shader_ops.deserialize(
+               &dev->vk, &reader, hk_shader_binary_version(chip),
+               &dev->vk.alloc, &deser) == VK_SUCCESS &&
+            deser != NULL);
+      instance->drirc.performance.assume_border_emulation = false;
       struct hk_api_shader *d10 = container_of(deser, struct hk_api_shader, vk);
       CHECK(d10->border_emulating && !d10->border_source);
       CHECK(!d10->min_lod_emulating && d10->min_lod_source);
@@ -1341,13 +1366,29 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
       CHECK(instrs(d01_border) == instrs(both_fresh));
       hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
 
-      /* (1, 1): eagerly promotes both border and minLod in one step. */
+      /* (1, 1): stays border-lean while promoting minLod without
+       * assume_border_emulation, and eagerly promotes both when
+       * assume_border_emulation is enabled. */
       deser = NULL;
       blob_reader_init(&reader, lazy_blob.data, lazy_blob.size);
       CHECK(hk_device_shader_ops.deserialize(
                &dev->vk, &reader, hk_shader_binary_version(chip),
                &dev->vk.alloc, &deser) == VK_SUCCESS &&
             deser != NULL);
+      struct hk_api_shader *d11_lean =
+         container_of(deser, struct hk_api_shader, vk);
+      CHECK(!d11_lean->border_emulating && d11_lean->border_source);
+      CHECK(d11_lean->min_lod_emulating && !d11_lean->min_lod_source);
+      hk_api_shader_destroy(&dev->vk, deser, &dev->vk.alloc);
+
+      instance->drirc.performance.assume_border_emulation = true;
+      deser = NULL;
+      blob_reader_init(&reader, lazy_blob.data, lazy_blob.size);
+      CHECK(hk_device_shader_ops.deserialize(
+               &dev->vk, &reader, hk_shader_binary_version(chip),
+               &dev->vk.alloc, &deser) == VK_SUCCESS &&
+            deser != NULL);
+      instance->drirc.performance.assume_border_emulation = false;
       struct hk_api_shader *d11 = container_of(deser, struct hk_api_shader, vk);
       CHECK(d11->border_emulating && !d11->border_source);
       CHECK(d11->min_lod_emulating && !d11->min_lod_source);
@@ -1371,8 +1412,8 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
    CHECK(!a_both->border_source && !a_both->min_lod_source);
    CHECK(instrs(a_both) == instrs(both_fresh));
 
-   /* 4. Flip minLod first: hk_min_lod_twin() compiles a twin (twin_of != NULL),
-    * which keeps custom-border emulation in as well and matches both_fresh. */
+   /* 4. Flip minLod first: hk_min_lod_twin() is non-poisoning and keeps
+    * border emulation deferred; promoting border afterward matches both_fresh. */
    p_atomic_set(&pdev->border_emulation, 0);
    p_atomic_set(&pdev->min_lod_emulation_mask, 0);
    struct hk_api_shader *lazy_b = compile_compute_with_layouts(
@@ -1382,8 +1423,12 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
    p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_float);
    struct hk_api_shader *b_min_lod = hk_min_lod_twin(dev, lazy_b);
    CHECK(b_min_lod && b_min_lod->min_lod_emulating && !b_min_lod->min_lod_source);
-   CHECK(b_min_lod->border_emulating && !b_min_lod->border_source);
-   CHECK(instrs(b_min_lod) == instrs(both_fresh));
+   CHECK(!b_min_lod->border_emulating && b_min_lod->border_source);
+   p_atomic_set(&pdev->border_emulation, 1);
+   struct hk_api_shader *b_both = hk_border_twin(dev, b_min_lod);
+   CHECK(b_both && b_both->border_emulating && !b_both->border_source);
+   CHECK(b_both->min_lod_emulating && !b_both->min_lod_source);
+   CHECK(instrs(b_both) == instrs(both_fresh));
 
    fprintf(stderr,
            "chip %u AGX2 lazy border+min_lod: both=%u border_only=%u "
@@ -1466,22 +1511,26 @@ check_agx2_lazy_border_min_lod(enum agx_chip chip)
          CHECK(!eager_s->border_source && !eager_s->minmax_source &&
                !eager_s->min_lod_source && !eager_s->lod_bias_source);
          if (agx_chip_sampler_generation(chip) == AGX_SAMPLER_GENERATION_GEN5) {
+            instance->drirc.performance.assume_border_emulation = true;
             p_atomic_set(&pdev->border_emulation, 1);
             p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_float);
             p_atomic_set(&pdev->lod_bias_emulation, HK_LOD_BIAS_EMU_ALL);
             struct hk_api_shader *all_fresh = compile_compute_with_layouts(
                dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+            instance->drirc.performance.assume_border_emulation = false;
             CHECK(instrs(eager_s) == instrs(all_fresh));
             hk_api_shader_destroy(&dev->vk, &all_fresh->vk, &dev->vk.alloc);
             p_atomic_set(&pdev->border_emulation, 0);
             p_atomic_set(&pdev->min_lod_emulation_mask, 0);
             p_atomic_set(&pdev->lod_bias_emulation, 0);
          } else {
+            instance->drirc.performance.assume_border_emulation = true;
             p_atomic_set(&pdev->border_emulation, 1);
             p_atomic_set(&pdev->minmax_emulation, 1);
             p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_float);
             struct hk_api_shader *all_fresh = compile_compute_with_layouts(
                dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+            instance->drirc.performance.assume_border_emulation = false;
             /* Descriptor-scoped minmax stays lazy even when minmax_emulation=1. */
             CHECK(!all_fresh->minmax_emulating && all_fresh->minmax_source != NULL);
             struct hk_api_shader *all_with_minmax =
@@ -2109,11 +2158,20 @@ check_g17p_lazy_border(void)
    struct vk_descriptor_set_layout *samp_layouts[1] = {&samp_layout->vk};
 
    /* G17P border emulation must still defer cleanly with the alt clamp-to-1
-    * branch inside the custom-border if, and hk_border_twin() must recover
-    * the exact emulating shader once border_emulation transitions 0 -> 1. */
+    * branch inside the custom-border if, stay lean even when border_emulation=1
+    * without assume_border_emulation, and hk_border_twin() must recover the
+    * exact emulating shader once border_emulation transitions 0 -> 1. */
    p_atomic_set(&pdev->border_emulation, 1);
+   {
+      struct hk_api_shader *lean_at_1 = compile_compute_with_layouts(
+         dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+      CHECK(!lean_at_1->border_emulating && lean_at_1->border_source != NULL);
+      hk_api_shader_destroy(&dev->vk, &lean_at_1->vk, &dev->vk.alloc);
+   }
+   instance->drirc.performance.assume_border_emulation = true;
    struct hk_api_shader *eager = compile_compute_with_layouts(
       dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+   instance->drirc.performance.assume_border_emulation = false;
    CHECK(eager->border_emulating && !eager->border_source);
 
    p_atomic_set(&pdev->border_emulation, 0);
@@ -2184,8 +2242,16 @@ check_native_lazy_border_late_layouts(enum agx_chip chip)
    struct vk_descriptor_set_layout *samp_layouts[1] = {&samp_layout->vk};
 
    p_atomic_set(&pdev->border_emulation, 1);
+   {
+      struct hk_api_shader *lean_at_1 = compile_compute_with_layouts(
+         dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+      CHECK(!lean_at_1->border_emulating && lean_at_1->border_source != NULL);
+      hk_api_shader_destroy(&dev->vk, &lean_at_1->vk, &dev->vk.alloc);
+   }
+   instance->drirc.performance.assume_border_emulation = true;
    struct hk_api_shader *eager = compile_compute_with_layouts(
       dev, build_sampled_2d_compute_shader(), 1, samp_layouts);
+   instance->drirc.performance.assume_border_emulation = false;
    CHECK(eager->border_emulating && !eager->border_source);
 
    p_atomic_set(&pdev->border_emulation, 0);
@@ -2578,7 +2644,14 @@ check_lazy_border_tail_merge(enum agx_chip chip)
    struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
 
    p_atomic_set(&pdev->border_emulation, 1);
+   {
+      struct hk_api_shader *lean_at_1 = compile_branchy_fragment(dev, layouts);
+      CHECK(!lean_at_1->border_emulating && lean_at_1->border_source != NULL);
+      hk_api_shader_destroy(&dev->vk, &lean_at_1->vk, &dev->vk.alloc);
+   }
+   instance->drirc.performance.assume_border_emulation = true;
    struct hk_api_shader *eager = compile_branchy_fragment(dev, layouts);
+   instance->drirc.performance.assume_border_emulation = false;
    CHECK(!eager->border_source);
 
    p_atomic_set(&pdev->border_emulation, 0);
@@ -2596,8 +2669,10 @@ check_lazy_border_tail_merge(enum agx_chip chip)
    /* Compute stage: same branchy border-emulation pattern must stay removable
     * when border_emulation == 0 and promote cleanly on 0 -> 1 transition. */
    p_atomic_set(&pdev->border_emulation, 1);
+   instance->drirc.performance.assume_border_emulation = true;
    struct hk_api_shader *eager_cs = compile_compute_with_layouts(
       dev, build_branchy_sampled_2d_compute_shader(), 1, layouts);
+   instance->drirc.performance.assume_border_emulation = false;
    CHECK(!eager_cs->border_source);
 
    p_atomic_set(&pdev->border_emulation, 0);
@@ -2692,8 +2767,10 @@ check_lazy_border_tail_merge(enum agx_chip chip)
     * diamond still runs tail-merge in agx_optimize_nir without regressing
     * instructions, GPRs, or occupancy, and promotes cleanly on 0 -> 1. */
    p_atomic_set(&pdev->border_emulation, 1);
+   instance->drirc.performance.assume_border_emulation = true;
    struct hk_api_shader *mix_eager = compile_compute_with_layouts(
       dev, build_border_plus_tail_merge_compute_shader(), 1, layouts);
+   instance->drirc.performance.assume_border_emulation = false;
    p_atomic_set(&pdev->border_emulation, 0);
    struct hk_api_shader *mix_lazy = compile_compute_with_layouts(
       dev, build_border_plus_tail_merge_compute_shader(), 1, layouts);
