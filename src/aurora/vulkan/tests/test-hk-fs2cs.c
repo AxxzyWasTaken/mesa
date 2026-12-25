@@ -2457,6 +2457,45 @@ check_agx3b_block_store_and_chip_support(void)
    CHECK(hk_fs2cs_block_store_fs_ok(0));
    CHECK(hk_fs2cs_block_store_fs_ok(HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS));
    CHECK(!hk_fs2cs_block_store_fs_ok(HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS + 1));
+   CHECK(hk_fs2cs_block_store_max_fs_gprs(AGX_CHIP_G15G) ==
+         HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS);
+   CHECK(hk_fs2cs_block_store_max_fs_gprs(AGX_CHIP_G16G) ==
+         HK_FS2CS_BLOCK_STORE_CPROG_MAX_FS_GPRS);
+   CHECK(hk_fs2cs_block_store_max_fs_gprs(AGX_CHIP_G17P) ==
+         HK_FS2CS_BLOCK_STORE_CPROG_MAX_FS_GPRS);
+   CHECK(hk_fs2cs_block_store_max_fs_gprs(AGX_CHIP_G13G) ==
+         HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS);
+   CHECK(hk_fs2cs_block_store_max_fs_gprs(AGX_CHIP_G17C) ==
+         HK_FS2CS_BLOCK_STORE_MAX_FS_GPRS);
+   CHECK(hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G15G, 48, false));
+   CHECK(!hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G15G, 49, false));
+   CHECK(hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G16G, 49, false));
+   CHECK(hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G16G, 104, false));
+   CHECK(!hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G16G, 105, false));
+   CHECK(hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G16G, 48, true));
+   CHECK(!hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G16G, 49, true));
+   CHECK(hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G17P, 104, false));
+   CHECK(!hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G17P, 105, false));
+   CHECK(!hk_fs2cs_block_store_fs_ok_for_chip(AGX_CHIP_G17P, 49, true));
+   CHECK(!hk_fs2cs_block_store_roll_fast_loop(AGX_CHIP_G16G, 1, false, 48));
+   CHECK(hk_fs2cs_block_store_roll_fast_loop(AGX_CHIP_G16G, 1, false, 49));
+   CHECK(hk_fs2cs_block_store_roll_fast_loop(AGX_CHIP_G17P, 1, false, 104));
+   CHECK(!hk_fs2cs_block_store_roll_fast_loop(AGX_CHIP_G16G, 1, true, 64));
+   CHECK(!hk_fs2cs_block_store_roll_fast_loop(AGX_CHIP_G16G, 2, false, 64));
+   CHECK(!hk_fs2cs_block_store_roll_fast_loop(AGX_CHIP_G15G, 1, false, 64));
+   CHECK(!hk_fs2cs_block_store_roll_fast_loop(AGX_CHIP_G17C, 1, false, 64));
+   CHECK(hk_fs2cs_block_store_max_pixels(AGX_CHIP_G16G, false, false) ==
+         HK_FS2CS_MAX_PIXELS);
+   CHECK(hk_fs2cs_block_store_max_pixels(AGX_CHIP_G16G, false, true) ==
+         HK_FS2CS_BLOCK_STORE_HEAVY_STANDALONE_MAX_PIXELS);
+   CHECK(hk_fs2cs_block_store_max_pixels(AGX_CHIP_G16G, true, true) ==
+         HK_FS2CS_MAX_PIXELS);
+   CHECK(hk_fs2cs_block_store_max_pixels(AGX_CHIP_G17P, false, true) ==
+         HK_FS2CS_BLOCK_STORE_HEAVY_STANDALONE_MAX_PIXELS);
+   CHECK(hk_fs2cs_block_store_max_pixels(AGX_CHIP_G17P, true, true) ==
+         HK_FS2CS_MAX_PIXELS);
+   CHECK(hk_fs2cs_block_store_max_pixels(AGX_CHIP_G18G, false, true) ==
+         HK_FS2CS_MAX_PIXELS_AGX3D_STANDALONE);
    CHECK(hk_fs2cs_block_store_cs_ok(HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS, 0, 0, 0));
    CHECK(!hk_fs2cs_block_store_cs_ok(HK_FS2CS_BLOCK_STORE_MAX_CS_GPRS + 1, 0, 0, 0));
    CHECK(!hk_fs2cs_block_store_cs_ok(48, 16, 0, 0));
@@ -4225,6 +4264,106 @@ check_app_shader_internal_and_slow_loop_unroll(void)
    }
    CHECK(fast_loops == 1 && slow_loops == 1);
    ralloc_free(cs2);
+
+   /* Rolled heavy (>48-GPR) block-store draws on compute-CProg chips:
+    * both fast_loop and slow_loop stay marked dont_unroll for both 1-tri and
+    * 2-tri draws, while G15 (no_compute_cprog = 1) defensively leaves both
+    * loops unrollable even if roll_block_fast_loop is set. */
+   struct hk_fs2cs_key key1_rolled = key1;
+   key1_rolled.roll_block_fast_loop = 1;
+   nir_shader *cs1_r = hk_nir_build_fs2cs(vs, fs, &key1_rolled, vbo_rs, NULL);
+   CHECK(cs1_r != NULL);
+   nir_function_impl *impl1_r = nir_shader_get_entrypoint(cs1_r);
+   fast_loops = 0;
+   slow_loops = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl1_r->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(nir_cf_node, tn, node, &nif->then_list) {
+         if (tn->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(tn)->control ==
+                  nir_loop_control_dont_unroll);
+            fast_loops++;
+         }
+      }
+      foreach_list_typed(nir_cf_node, en, node, &nif->else_list) {
+         if (en->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(en)->control ==
+                  nir_loop_control_dont_unroll);
+            slow_loops++;
+         }
+      }
+   }
+   CHECK(fast_loops == 1 && slow_loops == 1);
+   ralloc_free(cs1_r);
+
+   struct hk_fs2cs_key key2_rolled = key2;
+   key2_rolled.roll_block_fast_loop = 1;
+   nir_shader *cs2_r = hk_nir_build_fs2cs(vs, fs, &key2_rolled, vbo_rs, NULL);
+   CHECK(cs2_r != NULL);
+   nir_function_impl *impl2_r = nir_shader_get_entrypoint(cs2_r);
+   fast_loops = 0;
+   slow_loops = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl2_r->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(nir_cf_node, tn, node, &nif->then_list) {
+         if (tn->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(tn)->control ==
+                  nir_loop_control_dont_unroll);
+            fast_loops++;
+         }
+      }
+      foreach_list_typed(nir_cf_node, en, node, &nif->else_list) {
+         if (en->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(en)->control ==
+                  nir_loop_control_dont_unroll);
+            slow_loops++;
+         }
+      }
+   }
+   CHECK(fast_loops == 1 && slow_loops == 1);
+   ralloc_free(cs2_r);
+
+   struct hk_fs2cs_key key1_rolled_nc = key1_rolled;
+   key1_rolled_nc.no_compute_cprog = 1;
+   nir_shader *cs1_rnc =
+      hk_nir_build_fs2cs(vs, fs, &key1_rolled_nc, vbo_rs, NULL);
+   CHECK(cs1_rnc != NULL);
+   nir_function_impl *impl1_rnc = nir_shader_get_entrypoint(cs1_rnc);
+   fast_loops = 0;
+   slow_loops = 0;
+   foreach_list_typed(nir_cf_node, node, node, &impl1_rnc->body) {
+      if (node->type != nir_cf_node_if)
+         continue;
+      nir_if *nif = nir_cf_node_as_if(node);
+      foreach_list_typed(nir_cf_node, tn, node, &nif->then_list) {
+         if (tn->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(tn)->control == nir_loop_control_none);
+            fast_loops++;
+         }
+      }
+      foreach_list_typed(nir_cf_node, en, node, &nif->else_list) {
+         if (en->type == nir_cf_node_loop) {
+            CHECK(nir_cf_node_as_loop(en)->control == nir_loop_control_none);
+            slow_loops++;
+         }
+      }
+   }
+   CHECK(fast_loops == 1 && slow_loops == 1);
+   ralloc_free(cs1_rnc);
+
+   /* Canonical key packing distinguishes roll_block_fast_loop. */
+   uint8_t ck_unr[HK_FS2CS_PREFUSION_KEY_MAX_BYTES];
+   uint8_t ck_rol[HK_FS2CS_PREFUSION_KEY_MAX_BYTES];
+   const size_t n_unr =
+      hk_fs2cs_pack_canonical_key(&key1, ck_unr, sizeof(ck_unr));
+   const size_t n_rol =
+      hk_fs2cs_pack_canonical_key(&key1_rolled, ck_rol, sizeof(ck_rol));
+   CHECK(n_unr > 0 && n_unr == n_rol);
+   CHECK(memcmp(ck_unr, ck_rol, n_unr) != 0);
 
    /* 5-tap texelFetch block-store FS2CS draw: imageblock occupies threadgroup
     * memory, so workgroup_tex_tile must skip it (keeping shared_size == 0)

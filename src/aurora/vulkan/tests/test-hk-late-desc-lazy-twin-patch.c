@@ -4018,6 +4018,157 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(
 }
 
 static void
+test_fs2cs_block_store_lazy_twin_cap_crossing(
+   enum agx_chip chip, enum hk_fs2cs_block_fmt block_fmt,
+   enum hk_fs2cs_block_fmt block_fmt1, bool force_full)
+{
+   const bool two_rt = block_fmt1 != HK_FS2CS_BLOCK_NONE;
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   fixture_init(f, chip);
+   hk_fs2cs_cache_init(&f->dev);
+
+   struct hk_descriptor_set_layout *late_layout =
+      create_late_sampler_and_tbuf_layout(&f->pdev);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.minmax_emulation, 0);
+   p_atomic_set(&f->pdev.lod_bias_emulation, 0);
+   p_atomic_set(&f->pdev.long_texel_buffer, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX, build_plain_fullscreen_vs(), 1,
+                    layouts);
+   struct hk_api_shader *fs_api =
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT,
+                    build_fs2cs_sampled_and_tbuf_fs(two_rt), 1, layouts);
+   struct hk_shader *vs_s = &vs_api->variants[HK_VS_VARIANT_HW];
+   struct hk_shader *fs_s = &fs_api->variants[0];
+   CHECK(vs_s->fs2cs_nir != NULL && fs_s->fs2cs_nir != NULL);
+
+   struct hk_fs2cs_key key = {0};
+   key.vs_id = vs_s->fs2cs_id;
+   key.fs_id = fs_s->fs2cs_id;
+   key.num_verts = 3;
+   key.topology = HK_FS2CS_TOPO_TRI_LIST;
+   key.rt_count = two_rt ? 2 : 1;
+   key.pbe_set = 1;
+   key.block_fmt = (uint8_t)block_fmt;
+   key.block_fmt1 = (uint8_t)block_fmt1;
+   key.no_compute_cprog = agx_chip_native_g15(chip) ? 1 : 0;
+   key.rts[0].base_type = HK_FS2CS_RT_FLOAT;
+   key.rts[0].clamp_mode = HK_FS2CS_CLAMP_NONE;
+   key.rts[0].write_mask = 0xf;
+   key.rts[0].fs_loc = 0;
+   if (two_rt) {
+      key.rts[1].base_type = HK_FS2CS_RT_FLOAT;
+      key.rts[1].clamp_mode = HK_FS2CS_CLAMP_NONE;
+      key.rts[1].write_mask = 0xf;
+      key.rts[1].fs_loc = 1;
+   }
+
+   struct hk_shader *fs2cs_cs =
+      hk_fs2cs_get_or_compile(&f->dev, vs_s, fs_s, &key, NULL);
+   CHECK(fs2cs_cs != NULL && fs2cs_cs->only_linked != NULL);
+
+   struct agx_ptr root_alloc =
+      hk_pool_alloc(&f->cmd, sizeof(struct hk_root_descriptor_table), 64);
+   CHECK(root_alloc.cpu && root_alloc.gpu);
+   struct hk_root_descriptor_table root_copy = {0};
+   root_copy.root_desc_addr = root_alloc.gpu;
+   root_copy.sets[0] = UINT64_C(0x75000000);
+   root_copy.sets[1] = UINT64_C(0x76000000);
+   root_copy.draw.geometry_params = UINT64_C(0x77000000);
+   memcpy(root_alloc.cpu, &root_copy, sizeof(root_copy));
+
+   void *record = NULL;
+   const uint32_t tiles_x = 8, tiles_y = 8, wg_sz = 16;
+   CHECK(hk_fs2cs_dispatch_g17p(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
+                                root_alloc.gpu, tiles_x, tiles_y, wg_sz,
+                                &record));
+   CHECK(record != NULL);
+
+   struct hk_lazy_twin_ref *vs_ref = hk_api_shader_get_lazy_twin_ref(vs_api);
+   struct hk_lazy_twin_ref *fs_ref = hk_api_shader_get_lazy_twin_ref(fs_api);
+   const uint32_t min_lod_mask =
+      fs_api->min_lod_candidate_mask & ~fs_api->min_lod_emulated_mask;
+   CHECK(vs_ref != NULL && fs_ref != NULL && min_lod_mask != 0);
+
+   struct hk_lazy_twin_site site = {
+      .kind = HK_LAZY_TWIN_SITE_FS2CS,
+      .cs = &f->cs,
+      .record = record,
+      .needs_border = fs_api->border_source != NULL,
+      .needs_minmax = fs_api->minmax_source != NULL,
+      .lod_bias_trigger_mask =
+         fs_api->lod_bias_source ? fs_api->lod_bias_trigger_mask : 0,
+      .long_texel_trigger_mask =
+         fs_api->long_texel_source ? fs_api->long_texel_trigger_mask : 0,
+      .min_lod_unemulated_mask = min_lod_mask,
+      .root_gpu = root_alloc.gpu,
+      .root_cpu = root_alloc.cpu,
+      .root_size = sizeof(root_copy),
+      .fs2cs = {
+         .vs_ref = vs_ref,
+         .fs_ref = fs_ref,
+         .key = key,
+         .global_size = {tiles_x * wg_sz, tiles_y * wg_sz, 1u},
+         .local_size = {wg_sz, wg_sz, 1u},
+         .fs_lod_bias_trigger_mask =
+            fs_api->lod_bias_source ? fs_api->lod_bias_trigger_mask : 0,
+         .fs_long_texel_trigger_mask =
+            fs_api->long_texel_source ? fs_api->long_texel_trigger_mask : 0,
+      },
+   };
+   hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &site);
+
+   /* Activate full emulation (or force_full) so the promoted twin uses more
+    * registers than the base shader. Patching MUST succeed (VK_SUCCESS) even
+    * if the twin FS/CS crosses block-store performance GPR caps. */
+   if (!force_full) {
+      p_atomic_set(&f->pdev.border_emulation, 1);
+      p_atomic_set(&f->pdev.min_lod_emulation_mask, min_lod_mask);
+      p_atomic_set(&f->pdev.long_texel_buffer, HK_LONG_TEXEL_MASK);
+   }
+   struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, force_full) ==
+         VK_SUCCESS);
+
+   /* Also verify direct patching when the promoted twin FS nr_gprs is above
+    * every block-store performance cap (e.g. 120 > 104 / 48 / 32): it must
+    * still patch cleanly and never fail into device loss. */
+   struct hk_api_shader *fs_twin =
+      hk_resolve_emulation_twin_ex(&f->dev, fs_api, force_full, true, false);
+   CHECK(fs_twin != NULL);
+   fs_twin->variants[0].b.info.nr_gprs = 120;
+   struct hk_lazy_twin_patch_alloc palloc = {.dev = &f->dev, .cmd = &f->cmd};
+   struct hk_lazy_twin_staged_patch staged = {0};
+   CHECK(hk_patch_fs2cs_lazy_twin_site(&f->dev, &palloc, &site, vs_api, fs_twin,
+                                       &staged));
+   if (!two_rt && agx_chip_native_agx3(chip) && !agx_chip_native_g15(chip)) {
+      struct hk_fs2cs_key rolled_key = site.fs2cs.key;
+      rolled_key.vs_id = vs_s->fs2cs_id;
+      rolled_key.fs_id = fs_twin->variants[0].fs2cs_id;
+      rolled_key.roll_block_fast_loop = 1;
+      const uint32_t entries_before = f->dev.fs2cs.ht->entries;
+      struct hk_shader *cached = hk_fs2cs_get_or_compile(
+         &f->dev, vs_s, &fs_twin->variants[0], &rolled_key, NULL);
+      CHECK(cached != NULL);
+      CHECK(f->dev.fs2cs.ht->entries == entries_before);
+   }
+
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   hk_fs2cs_cache_finish(&f->dev);
+   fixture_finish(f);
+   free(f);
+}
+
+static void
 test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
                                               enum hk_fs2cs_block_fmt block_fmt)
 {
@@ -6572,6 +6723,18 @@ main(int argc, char **argv)
       AGX_CHIP_G17P, HK_FS2CS_BLOCK_F16_4, HK_FS2CS_BLOCK_F16_1);
    test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(
       AGX_CHIP_G17P, HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_BLOCK_RG11B10F);
+   test_fs2cs_block_store_lazy_twin_cap_crossing(
+      AGX_CHIP_G15G, HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_BLOCK_NONE, false);
+   test_fs2cs_block_store_lazy_twin_cap_crossing(
+      AGX_CHIP_G15G, HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_BLOCK_NONE, true);
+   test_fs2cs_block_store_lazy_twin_cap_crossing(
+      AGX_CHIP_G16G, HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_BLOCK_NONE, false);
+   test_fs2cs_block_store_lazy_twin_cap_crossing(
+      AGX_CHIP_G16G, HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_BLOCK_NONE, true);
+   test_fs2cs_block_store_lazy_twin_cap_crossing(
+      AGX_CHIP_G16G, HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_BLOCK_RG11B10F, false);
+   test_fs2cs_block_store_lazy_twin_cap_crossing(
+      AGX_CHIP_G16G, HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_BLOCK_RG11B10F, true);
    test_g18g_fs2cs_uniform_dma_no_duplicate();
    test_g18g_fs2cs_barrier_elision();
    test_g18g_preamble_hoist_dispatch();
