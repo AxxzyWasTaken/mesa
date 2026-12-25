@@ -347,6 +347,155 @@ hk_drm_g17p_stage_render_prefix(uint64_t features, bool ta_waits_previous,
           !ta_waits_previous && ta_split && vertex < whole;
 }
 
+struct hk_drm_tiling_prefix_state {
+   uint32_t render_flags;
+   uint16_t ta_vdm_barrier;
+   uint64_t ta_vdm_prior;
+   bool g17p_staged;
+   bool m5_staged_v2;
+   bool stage_prefixes;
+};
+
+/* Resolve AGX3 (native Classic/HAL200 and HAL300/HAL400) tiling render prefix
+ * elision via *ta_cover / *ta_cover_at, *ta_waited, and compute-mediated cover
+ * (ta_cdm_cover / ta_cdm_cover_at), updating cover and waited state in place.
+ *
+ * When keep_ta_render_prefix is true (e.g. a vertex stage using thread-private
+ * storage that must not overlap earlier renders' fragment work), no tiling
+ * render prefix is dropped, while kept prefixes still advance cover/waited.
+ *
+ * Cross-render *ta_cover elision relies on a single FIFO tiling ring across
+ * renders, which holds for native AGX3 and single-pair HAL300/HAL400 kernels
+ * (ta_waits_prev, i.e. !DRM_AURORA_FEAT_EXACT_RENDER_PRIOR). HAL300/HAL400
+ * kernels advertising DRM_AURORA_FEAT_EXACT_RENDER_PRIOR (!ta_waits_prev) may
+ * dispatch renders across two independent render pairs (where a wait on pair 1
+ * does not order pair 0's tiling ring) and already resolve exact tiling render
+ * priors in the kernel, so they only apply per-render compute-mediated cover
+ * (ta_cdm_cover, where this render's own tiling compute prefix waits on every
+ * render pair through ta_cdm_cover).
+ *
+ * Under ta_waits_prev, a HAL300/HAL400 render whose compute prefix is unsplit
+ * gains no tiling overlap from staging a non-zero render prefix (which the
+ * kernel collapses to the immediately previous render), so drop staging and
+ * either take DRM_ASAHI_RENDER_FRAGMENT_BARRIERS when covered or stay unstaged
+ * to keep the smaller direct payload and raise *ta_cover through whole.
+ *
+ * Under exact render priors (!ta_waits_prev), a HAL300/HAL400 staged render
+ * that drops its tiling render prefix to none via compute-mediated cover with
+ * an unsplit compute prefix promotes directly to
+ * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS. Returns true when a staged render
+ * dropped a covered tiling render prefix via hk_drm_g17p_tiling_drop_covered().
+ */
+static inline bool
+hk_drm_agx3_resolve_tiling_prefix(
+   uint64_t features, bool native_agx3, bool ta_split, bool cdm_stage_split,
+   bool partial_ordered, bool load_hazard_frag, bool ta_waits_prev,
+   bool keep_ta_render_prefix, uint64_t cur_ord, uint64_t whole,
+   uint64_t vertex, uint64_t ta_cdm, uint64_t ta_cdm_cover,
+   uint64_t ta_cdm_cover_at, struct hk_drm_tiling_prefix_state *st,
+   uint64_t *ta_cover, uint64_t *ta_cover_at, uint64_t *ta_waited)
+{
+   if ((st->m5_staged_v2 || st->stage_prefixes) && !cdm_stage_split &&
+       ta_waits_prev) {
+      st->m5_staged_v2 = false;
+      st->stage_prefixes = false;
+   }
+
+   const bool ta_cover_valid = native_agx3 || ta_waits_prev;
+   const bool hal300_staged = st->m5_staged_v2 || st->stage_prefixes;
+   const bool staged = st->g17p_staged || hal300_staged;
+   const bool waited =
+      !keep_ta_render_prefix && partial_ordered &&
+      hk_drm_g17p_tiling_waited(whole, vertex, *ta_waited, ta_waits_prev);
+   const bool cdm_covered =
+      !keep_ta_render_prefix && !waited && partial_ordered &&
+      hk_drm_g17p_tiling_cdm_covered(whole, vertex, ta_cdm, ta_cdm_cover,
+                                     ta_cdm_cover_at);
+   bool dropped_staged = false;
+
+   if (waited || cdm_covered) {
+      if (staged) {
+         st->ta_vdm_barrier = DRM_ASAHI_BARRIER_NONE;
+         st->ta_vdm_prior = 0;
+         if (hal300_staged && !cdm_stage_split) {
+            st->m5_staged_v2 = false;
+            st->stage_prefixes = false;
+            st->render_flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+         }
+      } else {
+         st->render_flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+      }
+      /* Those renders have finished all the same, so on a single FIFO tiling
+       * ring the renders after this one keep the cover it gave them by
+       * waiting. */
+      if (ta_cover_valid) {
+         hk_drm_g17p_tiling_cover_staged(waited ? *ta_waited : cur_ord, vertex,
+                                         ta_cover, ta_cover_at);
+      }
+   } else if (staged) {
+      if (ta_cover_valid && !keep_ta_render_prefix && partial_ordered &&
+          hk_drm_g17p_tiling_drop_covered(cur_ord, whole, vertex,
+                                          ta_waits_prev, &st->ta_vdm_barrier,
+                                          &st->ta_vdm_prior, ta_cover,
+                                          ta_cover_at)) {
+         if (hal300_staged && !cdm_stage_split) {
+            st->m5_staged_v2 = false;
+            st->stage_prefixes = false;
+            st->render_flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+         }
+         dropped_staged = true;
+      } else if (ta_cover_valid &&
+                 (keep_ta_render_prefix || !partial_ordered)) {
+         hk_drm_g17p_tiling_cover_staged(cur_ord, vertex, ta_cover,
+                                         ta_cover_at);
+      }
+   } else if (ta_cover_valid) {
+      uint64_t next_cover = *ta_cover;
+      uint64_t next_cover_at = *ta_cover_at;
+      if (!keep_ta_render_prefix &&
+          hk_drm_g17p_tiling_ordered(
+             cur_ord, whole, vertex, ta_waits_prev,
+             st->render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
+             &next_cover, &next_cover_at)) {
+         st->render_flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
+         *ta_cover = next_cover;
+         *ta_cover_at = next_cover_at;
+      } else if (keep_ta_render_prefix) {
+         if (!(st->render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS))
+            hk_drm_g17p_tiling_cover_raise(whole, cur_ord, ta_cover,
+                                           ta_cover_at);
+      } else if (native_agx3 &&
+                 hk_drm_g17p_stage_render_prefix(features, ta_waits_prev,
+                                                 ta_split, whole, vertex)) {
+         st->g17p_staged = true;
+         hk_drm_g17p_tiling_cover_staged(cur_ord, vertex, ta_cover,
+                                         ta_cover_at);
+      } else {
+         *ta_cover = next_cover;
+         *ta_cover_at = next_cover_at;
+      }
+   }
+
+   if (ta_cover_valid && load_hazard_frag && ta_cdm_cover_at != 0 &&
+       ta_cdm >= ta_cdm_cover_at) {
+      hk_drm_g17p_tiling_cover_staged(cur_ord, ta_cdm_cover, ta_cover,
+                                      ta_cover_at);
+   }
+
+   const bool still_staged =
+      st->g17p_staged || st->m5_staged_v2 || st->stage_prefixes;
+   const bool names_render =
+      still_staged
+         ? st->ta_vdm_barrier != DRM_ASAHI_BARRIER_NONE ||
+              st->ta_vdm_prior != 0
+         : whole != 0 &&
+              !(st->render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS);
+   if (ta_waits_prev && names_render)
+      *ta_waited = cur_ord;
+
+   return dropped_staged;
+}
+
 /* A stream's prior in the ordinals of the kernel queue it is sent to: a
  * command of this submission keeps its offset from the submission's first
  * ordinal; an earlier submission's command becomes every earlier command of

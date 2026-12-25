@@ -9284,10 +9284,10 @@ check_ts_aliases:
    bool submit_unpub_bda_cdm = false;
    uint64_t submit_flushed_cdm_ord = 0;
    const bool sib_rewrite = sib_remap || sib_target != 0;
-   const bool g17p_note_cdm_cover =
-      sib_target == 0 && agx_chip_native_agx3(dev->dev.chip) &&
+   const bool agx3_note_cdm_cover =
+      sib_target == 0 && agx_chip_agx3_path(dev->dev.chip) &&
       !queue->sync.serialize && queue->sync.exact_prior;
-   if (flush_sstt && g17p_note_cdm_cover) {
+   if (flush_sstt && agx3_note_cdm_cover) {
       hk_drm_g17p_cdm_cover_note(prior_base[HK_SYNC_CDM] + 1,
                                  prior_base[HK_SYNC_VDM],
                                  &queue->sync.ta_cdm_cover,
@@ -9345,7 +9345,7 @@ check_ts_aliases:
       hk_query_stamps_note_req(dev, queue, queue->drm.timeline_value,
                                uts_cs->timestamp.start.handle,
                                uts_cs->timestamp.start.offset_B);
-      if (g17p_note_cdm_cover) {
+      if (agx3_note_cdm_cover) {
          hk_drm_g17p_cdm_cover_note(prior_base[HK_SYNC_CDM] + nr_cdm + 1,
                                     prior_base[HK_SYNC_VDM],
                                     &queue->sync.ta_cdm_cover,
@@ -9381,7 +9381,7 @@ check_ts_aliases:
          while (defer_count) {
             VkResult res = hk_queue_emit_deferred_heap_reset(
                dev, queue, payload, anatomy, pending, deferred, defer_order,
-               &defer_count, defer_order[0], sib_rewrite, g17p_note_cdm_cover,
+               &defer_count, defer_order[0], sib_rewrite, agx3_note_cdm_cover,
                prior_base, kq_base, &sib_earlier, nr_vdm, &nr_cdm,
                host_writes ? &flushed_cdm : NULL);
             if (res != VK_SUCCESS) {
@@ -9428,7 +9428,7 @@ check_ts_aliases:
                   VkResult res = hk_queue_emit_deferred_heap_reset(
                      dev, queue, payload, anatomy, pending, deferred,
                      defer_order, &defer_count, hs, sib_rewrite,
-                     g17p_note_cdm_cover, prior_base, kq_base, &sib_earlier,
+                     agx3_note_cdm_cover, prior_base, kq_base, &sib_earlier,
                      nr_vdm, &nr_cdm, host_writes ? &flushed_cdm : NULL);
                   if (res != VK_SUCCESS) {
                      if (host_job)
@@ -9448,7 +9448,7 @@ check_ts_aliases:
                   VkResult res = hk_queue_emit_deferred_heap_reset(
                      dev, queue, payload, anatomy, pending, deferred,
                      defer_order, &defer_count, hs, sib_rewrite,
-                     g17p_note_cdm_cover, prior_base, kq_base, &sib_earlier,
+                     agx3_note_cdm_cover, prior_base, kq_base, &sib_earlier,
                      nr_vdm, &nr_cdm, host_writes ? &flushed_cdm : NULL);
                   if (res != VK_SUCCESS) {
                      if (host_job)
@@ -9467,7 +9467,7 @@ check_ts_aliases:
             if (deferred[hs].cs) {
                VkResult res = hk_queue_emit_deferred_heap_reset(
                   dev, queue, payload, anatomy, pending, deferred, defer_order,
-                  &defer_count, hs, sib_rewrite, g17p_note_cdm_cover,
+                  &defer_count, hs, sib_rewrite, agx3_note_cdm_cover,
                   prior_base, kq_base, &sib_earlier, nr_vdm, &nr_cdm,
                   host_writes ? &flushed_cdm : NULL);
                if (res != VK_SUCCESS) {
@@ -9683,7 +9683,7 @@ check_ts_aliases:
                cmd.prior_vdm = command_prior[HK_SYNC_VDM];
                cmd.prior_cdm = command_prior[HK_SYNC_CDM];
             }
-            if (g17p_note_cdm_cover) {
+            if (agx3_note_cdm_cover) {
                const uint64_t cdm_vdm = hk_drm_render_prefix(
                   prior_base[HK_SYNC_VDM], sync->barrier[HK_SYNC_VDM],
                   sync->prior[HK_SYNC_VDM]);
@@ -9878,22 +9878,25 @@ check_ts_aliases:
              * narrower than the whole render's, so its tiling can overlap the
              * fragment/compute work only its fragment half depends on.
              * Supersedes the single-subqueue forms below. */
-            const bool m5_staged_v2 =
+            const bool cdm_stage_split =
+               sync->ta_split &&
+               (sync->barrier_ta[HK_SYNC_CDM] != sync->barrier[HK_SYNC_CDM] ||
+                sync->prior_ta[HK_SYNC_CDM] != sync->prior[HK_SYNC_CDM] ||
+                ta_command_prior[HK_SYNC_CDM] != command_prior[HK_SYNC_CDM]);
+            bool m5_staged_v2 =
                agx_chip_hal300_path(dev->dev.chip) && !g18_render_scratch &&
                !queue->sync.serialize && queue->sync.exact_prior &&
                !m5_frag_barriers_only &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2) &&
                sync->ta_split;
-            const bool stage_prefixes =
+            bool stage_prefixes =
                !m5_staged_v2 && !m5_frag_barriers_only &&
                agx_chip_hal300_path(dev->dev.chip) && !g18_render_scratch &&
                !queue->sync.serialize && queue->sync.exact_prior &&
                (dev->dev.params.features &
                 DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES) &&
                sync->ta_split;
-            if (stage_prefixes || m5_staged_v2)
-               cmd.legacy.flags |= DRM_ASAHI_RENDER_STAGE_PREFIXES;
 
             /* Native HAL200: a render whose vertex half depends on less
              * compute work than its fragment half (image-only producers
@@ -9943,33 +9946,31 @@ check_ts_aliases:
                    sync->prior_ta[HK_SYNC_VDM]))
                cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
 
-            /* Native HAL200: a vertex half that still names earlier renders
-             * can use the fragment-only barriers too when the order of tiling
-             * kicks already covers what it names. Otherwise, when the vertex
-             * half still depends on an earlier render than the fragment half,
-             * send the narrower tiling prefix via a staged render instead of
-             * stalling tiling on the whole prefix, where that lets tiling
-             * start earlier (hk_drm_g17p_stage_render_prefix()). A staged
-             * render never takes FRAGMENT_BARRIERS, and its tiling kick still
-             * waits on `vertex`, raising ta_cover through `vertex` for later
-             * tiling kicks. One that is staged for its compute prefix names no
-             * render for its tiling when that order covers `vertex`. */
-            /* Without DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS
+            /* AGX3 (native Classic/HAL200 and HAL300/HAL400): a vertex half
+             * that still names earlier renders can drop its tiling render
+             * prefix when the order of tiling kicks (ta_cover), an earlier
+             * render whose tiling waited for the previous render (ta_waited),
+             * or a primary-queue compute command in its tiling compute prefix
+             * (ta_cdm_cover) already guarantees those renders finished.
+             *
+             * Without DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS
              * (load_hazard_frag), dropping a covered/waited/compute-mediated
              * tiling render prefix requires a small known primitive bound so
              * the render cannot overflow the tiler heap into a partial render
              * before its fragment priors complete. With ordered partial
              * renders, the kernel holds partial renders behind frag_prior, so
              * renders of any size qualify. FRAGMENT_BARRIERS via ta_cover is
-             * for renders of any size either way. */
+             * for renders of any size either way. Streams with m5_vertex_tps
+             * keep their tiling render prefix intact so vertex TPS never
+             * overlaps earlier fragment work. */
             const bool g17p_no_overflow =
                cs->g17p_pass_begins && cs->g17p_pass_ends &&
                !cs->g17p_mesh_output &&
                cs->g17p_primitive_bound <= HK_G17P_NO_OVERFLOW_PRIMITIVES;
-            const bool g17p_partial_ordered =
+            const bool partial_ordered =
                queue->sync.load_hazard_frag || g17p_no_overflow;
             uint16_t ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM];
-            if (agx_chip_native_agx3(dev->dev.chip) &&
+            if (agx_chip_agx3_path(dev->dev.chip) &&
                 !queue->sync.serialize && queue->sync.exact_prior &&
                 (dev->dev.params.features &
                  DRM_ASAHI_FEATURE_FRAGMENT_BARRIERS)) {
@@ -9984,83 +9985,36 @@ check_ts_aliases:
                const uint64_t ta_cdm = hk_drm_render_prefix(
                   prior_base[HK_SYNC_CDM], sync->barrier_ta[HK_SYNC_CDM],
                   sync->prior_ta[HK_SYNC_CDM]);
-               const bool ta_waits_prev = queue->sync.ta_waits_previous;
-               const bool waited =
-                  g17p_partial_ordered &&
-                  hk_drm_g17p_tiling_waited(whole, vertex,
-                                            queue->sync.ta_waited,
-                                            ta_waits_prev);
-               const bool cdm_covered =
-                  !waited && g17p_partial_ordered &&
-                  hk_drm_g17p_tiling_cdm_covered(whole, vertex, ta_cdm,
-                                                 queue->sync.ta_cdm_cover,
-                                                 queue->sync.ta_cdm_cover_at);
-               if (waited || cdm_covered) {
-                  if (g17p_staged) {
-                     ta_vdm_barrier = DRM_ASAHI_BARRIER_NONE;
-                     ta_command_prior[HK_SYNC_VDM] = 0;
-                  } else {
-                     cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
-                  }
-                  /* Those renders have finished all the same, so the renders
-                   * after this one keep the cover it gave them by waiting. */
-                  hk_drm_g17p_tiling_cover_staged(
-                     waited ? queue->sync.ta_waited : cur_ord, vertex,
-                     &queue->sync.ta_cover, &queue->sync.ta_cover_at);
-               } else if (g17p_staged) {
-                  if (g17p_partial_ordered &&
-                      hk_drm_g17p_tiling_drop_covered(
-                         cur_ord, whole, vertex, ta_waits_prev,
-                         &ta_vdm_barrier, &ta_command_prior[HK_SYNC_VDM],
-                         &queue->sync.ta_cover, &queue->sync.ta_cover_at)) {
-                     perf_debug_dev(&dev->dev,
-                                    "HAL200 staged render, tiling covered");
-                  } else if (!g17p_partial_ordered) {
-                     hk_drm_g17p_tiling_cover_staged(cur_ord, vertex,
-                                                     &queue->sync.ta_cover,
-                                                     &queue->sync.ta_cover_at);
-                  }
-               } else {
-                  uint64_t next_cover = queue->sync.ta_cover;
-                  uint64_t next_cover_at = queue->sync.ta_cover_at;
-                  if (hk_drm_g17p_tiling_ordered(
-                         cur_ord, whole, vertex, ta_waits_prev,
-                         cmd.legacy.flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS,
-                         &next_cover, &next_cover_at)) {
-                     cmd.legacy.flags |= DRM_ASAHI_RENDER_FRAGMENT_BARRIERS;
-                     queue->sync.ta_cover = next_cover;
-                     queue->sync.ta_cover_at = next_cover_at;
-                  } else if (hk_drm_g17p_stage_render_prefix(
-                                dev->dev.params.features, ta_waits_prev,
-                                sync->ta_split, whole, vertex)) {
-                     g17p_staged = true;
-                     hk_drm_g17p_tiling_cover_staged(cur_ord, vertex,
-                                                     &queue->sync.ta_cover,
-                                                     &queue->sync.ta_cover_at);
-                  } else {
-                     queue->sync.ta_cover = next_cover;
-                     queue->sync.ta_cover_at = next_cover_at;
-                  }
+               struct hk_drm_tiling_prefix_state tst = {
+                  .render_flags = cmd.legacy.flags,
+                  .ta_vdm_barrier = ta_vdm_barrier,
+                  .ta_vdm_prior = ta_command_prior[HK_SYNC_VDM],
+                  .g17p_staged = g17p_staged,
+                  .m5_staged_v2 = m5_staged_v2,
+                  .stage_prefixes = stage_prefixes,
+               };
+               if (hk_drm_agx3_resolve_tiling_prefix(
+                      dev->dev.params.features,
+                      agx_chip_native_agx3(dev->dev.chip), sync->ta_split,
+                      cdm_stage_split, partial_ordered,
+                      queue->sync.load_hazard_frag,
+                      queue->sync.ta_waits_previous, cs->m5_vertex_tps,
+                      cur_ord, whole, vertex, ta_cdm,
+                      queue->sync.ta_cdm_cover, queue->sync.ta_cdm_cover_at,
+                      &tst, &queue->sync.ta_cover, &queue->sync.ta_cover_at,
+                      &queue->sync.ta_waited)) {
+                  perf_debug_dev(&dev->dev,
+                                 "AGX3 staged render, tiling covered");
                }
-
-               if (queue->sync.load_hazard_frag &&
-                   queue->sync.ta_cdm_cover_at != 0 &&
-                   ta_cdm >= queue->sync.ta_cdm_cover_at) {
-                  hk_drm_g17p_tiling_cover_staged(cur_ord,
-                                                  queue->sync.ta_cdm_cover,
-                                                  &queue->sync.ta_cover,
-                                                  &queue->sync.ta_cover_at);
-               }
-
-               const bool names_render =
-                  g17p_staged
-                     ? ta_vdm_barrier != DRM_ASAHI_BARRIER_NONE ||
-                          ta_command_prior[HK_SYNC_VDM] != 0
-                     : whole != 0 && !(cmd.legacy.flags &
-                                       DRM_ASAHI_RENDER_FRAGMENT_BARRIERS);
-               if (ta_waits_prev && names_render)
-                  queue->sync.ta_waited = cur_ord;
+               cmd.legacy.flags = tst.render_flags;
+               ta_vdm_barrier = tst.ta_vdm_barrier;
+               ta_command_prior[HK_SYNC_VDM] = tst.ta_vdm_prior;
+               g17p_staged = tst.g17p_staged;
+               m5_staged_v2 = tst.m5_staged_v2;
+               stage_prefixes = tst.stage_prefixes;
             }
+            if (stage_prefixes || m5_staged_v2)
+               cmd.legacy.flags |= DRM_ASAHI_RENDER_STAGE_PREFIXES;
             if (g17p_staged) {
                cmd.legacy.flags |= DRM_ASAHI_RENDER_STAGE_PREFIXES;
                perf_debug_dev(&dev->dev, "HAL200 staged render");
@@ -10176,7 +10130,7 @@ check_ts_aliases:
                   .legacy = cmd,
                   .ta_cdm_barrier = sync->barrier_ta[HK_SYNC_CDM],
                   .ta_prior_cdm = ta_command_prior[HK_SYNC_CDM],
-                  .ta_vdm_barrier = sync->barrier_ta[HK_SYNC_VDM],
+                  .ta_vdm_barrier = ta_vdm_barrier,
                   .ta_prior_vdm = ta_command_prior[HK_SYNC_VDM],
                };
                header.size = sizeof(staged);
@@ -10205,7 +10159,7 @@ check_ts_aliases:
    while (defer_count) {
       VkResult res = hk_queue_emit_deferred_heap_reset(
          dev, queue, payload, anatomy, pending, deferred, defer_order,
-         &defer_count, defer_order[0], sib_rewrite, g17p_note_cdm_cover,
+         &defer_count, defer_order[0], sib_rewrite, agx3_note_cdm_cover,
          prior_base, kq_base, &sib_earlier, nr_vdm, &nr_cdm,
          host_writes ? &flushed_cdm : NULL);
       if (res != VK_SUCCESS) {
@@ -10281,7 +10235,7 @@ check_ts_aliases:
          hk_frame_anatomy_note(dev, "host flush kinds=0x%x barrier=%u,%u",
                                host_flush_kinds, header.vdm_barrier,
                                header.cdm_barrier);
-      if (g17p_note_cdm_cover) {
+      if (agx3_note_cdm_cover) {
          const uint64_t cdm_vdm = hk_drm_render_prefix(
             prior_base[HK_SYNC_VDM], flush_barrier[HK_SYNC_VDM],
             flush_prior[HK_SYNC_VDM]);

@@ -2944,6 +2944,312 @@ test_g17p_tiling_waited(void)
    }
 }
 
+/* Unified AGX3 (native Classic/HAL200 and HAL300/HAL400) tiling render prefix
+ * elision: ta_cover/ta_cover_at, ta_waited, ta_cdm_cover, direct promotion to
+ * DRM_ASAHI_RENDER_FRAGMENT_BARRIERS, unstaged demotion under ta_waits_prev,
+ * and keep_ta_render_prefix (m5_vertex_tps) preservation. */
+static void
+test_agx3_tiling_prefix_resolution(void)
+{
+   const uint64_t v2 = DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+   const uint64_t legacy_stage = DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES;
+
+   /* 1. Exhaustive 5-render chain model check on HAL300 for both:
+    *    mode 0: 1-pair !EXACT_RENDER_PRIOR (ta_waits_prev = true)
+    *    mode 1: EXACT_RENDER_PRIOR / 2-pair (ta_waits_prev = false) */
+   enum { LEN = 5 };
+   unsigned radix[LEN], chains = 1;
+   for (unsigned n = 0; n < LEN; ++n) {
+      /* 0 <= vertex <= whole <= n, cdm_split, legacy_stage_prefixes */
+      radix[n] = (n + 1) * (n + 2) / 2 * 4;
+      chains *= radix[n];
+   }
+
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      const bool ta_waits_prev = mode == 0;
+      unsigned lost = 0, later = 0, earlier = 0;
+      unsigned bad_promote = 0, bad_demote = 0, bad_cdm_split = 0;
+      unsigned promoted = 0, kept_exact = 0, bad_waited = 0;
+      for (unsigned id = 0; id < chains; ++id) {
+         uint64_t done[2][LEN + 1] = {{0}};
+         for (unsigned elide = 0; elide < 2; ++elide) {
+            uint64_t cover = 0, cover_at = 0, waited = 0;
+            unsigned rest = id;
+            for (unsigned n = 0; n < LEN; ++n) {
+               const uint64_t cur_ord = n + 1;
+               const unsigned pick = rest % radix[n];
+               rest /= radix[n];
+               const bool cdm_split = (pick & 1) != 0;
+               const bool use_legacy_stage = (pick & 2) != 0;
+               uint64_t whole = 0, vertex = pick >> 2;
+               while (vertex > whole)
+                  vertex -= ++whole;
+               const bool ta_split = vertex < whole || cdm_split;
+               const bool frag_only =
+                  ta_split && vertex == 0 && !cdm_split && whole != 0;
+
+               struct hk_drm_tiling_prefix_state st = {
+                  .render_flags =
+                     frag_only ? DRM_ASAHI_RENDER_FRAGMENT_BARRIERS : 0,
+                  .ta_vdm_barrier =
+                     vertex ? (uint16_t)vertex : DRM_ASAHI_BARRIER_NONE,
+                  .ta_vdm_prior = 0,
+                  .g17p_staged = false,
+                  .m5_staged_v2 = !use_legacy_stage && !frag_only && ta_split,
+                  .stage_prefixes = use_legacy_stage && !frag_only && ta_split,
+               };
+
+               if (elide) {
+                  hk_drm_agx3_resolve_tiling_prefix(
+                     use_legacy_stage ? legacy_stage : v2, false, ta_split,
+                     cdm_split, true, true, ta_waits_prev, false, cur_ord,
+                     whole, vertex, 0, 0, 0, &st, &cover, &cover_at, &waited);
+               }
+
+               const bool still_staged = st.m5_staged_v2 || st.stage_prefixes;
+               const bool names_render =
+                  still_staged
+                     ? st.ta_vdm_barrier != DRM_ASAHI_BARRIER_NONE ||
+                          st.ta_vdm_prior != 0
+                     : whole != 0 &&
+                          !(st.render_flags &
+                            DRM_ASAHI_RENDER_FRAGMENT_BARRIERS);
+
+               if (elide) {
+                  if (!ta_waits_prev && waited != 0)
+                     bad_waited++;
+                  if (!names_render && whole != 0) {
+                     if (!cdm_split) {
+                        bad_promote +=
+                           still_staged ||
+                           !(st.render_flags &
+                             DRM_ASAHI_RENDER_FRAGMENT_BARRIERS);
+                        if (!frag_only && ta_split)
+                           promoted++;
+                     } else {
+                        bad_cdm_split +=
+                           !still_staged ||
+                           (st.render_flags &
+                            DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) != 0 ||
+                           st.ta_vdm_barrier != DRM_ASAHI_BARRIER_NONE ||
+                           st.ta_vdm_prior != 0;
+                     }
+                  } else if (names_render && !cdm_split) {
+                     if (ta_waits_prev && still_staged)
+                        bad_demote++;
+                     if (!ta_waits_prev && ta_split && still_staged &&
+                         st.ta_vdm_barrier == vertex)
+                        kept_exact++;
+                  }
+               }
+
+               /* Under ta_waits_prev (1-pair !EXACT_RENDER_PRIOR), any non-zero
+                * tiling render prefix waits for n and any non-zero whole prefix
+                * orders after all n earlier renders. Under exact priors (2-pair
+                * safe), a named tiling render waits for vertex (if staged) or
+                * whole (if unstaged), and cross-pair ordering covers p <= whole. */
+               uint64_t ready = 0;
+               if (names_render)
+                  ready = ta_waits_prev ? n : (still_staged ? vertex : whole);
+               const uint64_t eff_whole =
+                  (ta_waits_prev && whole != 0) ? n : whole;
+               for (unsigned p = 1; p <= eff_whole; ++p)
+                  ready = MAX2(ready, done[elide][p]);
+               done[elide][cur_ord] = ready;
+               lost += ready < vertex;
+               if (elide) {
+                  later += ready > done[0][cur_ord];
+                  earlier += ready < done[0][cur_ord];
+               }
+            }
+         }
+      }
+      if (ta_waits_prev) {
+         T("HAL300 1-pair tiling elision never tiles before vertex dep",
+           lost == 0);
+         T("HAL300 1-pair tiling elision never tiles later", later == 0);
+         T("HAL300 1-pair tiling elision unlocks earlier TA||3D overlap",
+           earlier > 0);
+         T("HAL300 1-pair dropped TA with unsplit CDM promotes to FRAG_BAR",
+           bad_promote == 0 && promoted > 0);
+         T("HAL300 1-pair uncovered TA with unsplit CDM drops redundant staging",
+           bad_demote == 0);
+         T("HAL300 1-pair dropped TA with split CDM stays staged with NONE/0",
+           bad_cdm_split == 0);
+      } else {
+         /* Without a compute-mediated wait, exact-prior / 2-pair HAL300 must
+          * NOT drop cross-render tiling prefixes via ta_cover (a wait on
+          * render pair 1 does not order render pair 0's tiling ring). */
+         T("HAL300 exact-prior never drops cross-render TA without cdm_cover",
+           lost == 0 && later == 0 && earlier == 0 && promoted == 0 &&
+           bad_waited == 0);
+         T("HAL300 exact-prior preserves uncovered split_ta exact vertex",
+           kept_exact > 0);
+      }
+   }
+
+   /* 2. Compute-mediated VDM cover (ta_cdm_cover) on HAL300: both unstaged
+    * (including unsplit vertex == whole) and split-CDM staged renders drop
+    * redundant tiling render prefixes <= ta_cdm_cover when ta_cdm >=
+    * ta_cdm_cover_at. Under ta_waits_prev (single FIFO tiling ring), that
+    * cover also propagates into ta_cover for later renders; under exact priors
+    * (potentially 2-pair), per-render cdm_covered promotes directly to
+    * FRAGMENT_BARRIERS without propagating cross-render ta_cover. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      const bool ta_waits_prev = mode == 0;
+      uint64_t cover = 0, cover_at = 0, waited = 0;
+      uint64_t cdm_cover = 0, cdm_cover_at = 0;
+      hk_drm_g17p_cdm_cover_note(10, 4, &cdm_cover, &cdm_cover_at);
+
+      /* Unstaged render with whole=4, vertex=4, ta_cdm=9 (< 10): NOT covered. */
+      struct hk_drm_tiling_prefix_state s_old = {.ta_vdm_barrier = 4};
+      hk_drm_agx3_resolve_tiling_prefix(v2, false, false, false, true, true,
+                                        ta_waits_prev, false, 5, 4, 4, 9,
+                                        cdm_cover, cdm_cover_at, &s_old,
+                                        &cover, &cover_at, &waited);
+      T("HAL300 cdm_cover ignores renders whose ta_cdm < ta_cdm_cover_at",
+        !(s_old.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS));
+
+      /* Fresh queue: compute C10 waited on R4. Render R6 has whole=5,
+       * vertex=4, ta_cdm=10 (>= 10), split CDM -> drops TA VDM while staying
+       * staged, and propagates cover=4@6 only under single-ring ta_waits_prev. */
+      cover = 0;
+      cover_at = 0;
+      waited = 0;
+      struct hk_drm_tiling_prefix_state s_cdm_split = {
+         .ta_vdm_barrier = 4,
+         .m5_staged_v2 = true,
+      };
+      hk_drm_agx3_resolve_tiling_prefix(v2, false, true, true, true, true,
+                                        ta_waits_prev, false, 6, 5, 4, 10,
+                                        cdm_cover, cdm_cover_at, &s_cdm_split,
+                                        &cover, &cover_at, &waited);
+      T("HAL300 cdm_cover drops split-CDM staged TA VDM",
+        s_cdm_split.m5_staged_v2 &&
+        !(s_cdm_split.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+        s_cdm_split.ta_vdm_barrier == DRM_ASAHI_BARRIER_NONE &&
+        s_cdm_split.ta_vdm_prior == 0 && waited == 0 &&
+        (ta_waits_prev ? (cover == 4 && cover_at == 6)
+                       : (cover == 0 && cover_at == 0)));
+
+      /* Following render R7 has whole=6, vertex=4, ta_cdm=0 (no CDM wait):
+       * covered transitively by cover=4@6 under single-ring ta_waits_prev,
+       * while kept intact under exact-prior / 2-pair (!ta_waits_prev). */
+      struct hk_drm_tiling_prefix_state s_next = {
+         .ta_vdm_barrier = 4,
+         .m5_staged_v2 = true,
+      };
+      hk_drm_agx3_resolve_tiling_prefix(v2, false, true, false, true, true,
+                                        ta_waits_prev, false, 7, 6, 4, 0,
+                                        cdm_cover, cdm_cover_at, &s_next,
+                                        &cover, &cover_at, &waited);
+      if (ta_waits_prev) {
+         T("HAL300 1-pair propagated cdm_cover lets next render take FRAG_BAR",
+           !s_next.m5_staged_v2 && !s_next.stage_prefixes &&
+           (s_next.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+           waited == 0);
+      } else {
+         T("HAL300 exact-prior/2-pair does not drop next render without own cdm wait",
+           s_next.m5_staged_v2 &&
+           !(s_next.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+           s_next.ta_vdm_barrier == 4 && waited == 0);
+      }
+
+      /* Staged unsplit-CDM render R8 with own ta_cdm == 10 promotes straight
+       * to FRAGMENT_BARRIERS in BOTH modes (1-pair and 2-pair safe). */
+      struct hk_drm_tiling_prefix_state s_direct_cdm = {
+         .ta_vdm_barrier = 4,
+         .m5_staged_v2 = true,
+      };
+      hk_drm_agx3_resolve_tiling_prefix(v2, false, true, false, true, true,
+                                        ta_waits_prev, false, 8, 7, 4, 10,
+                                        cdm_cover, cdm_cover_at, &s_direct_cdm,
+                                        &cover, &cover_at, &waited);
+      T("HAL300 own cdm_cover promotes unsplit-CDM staged render to FRAG_BAR",
+        !s_direct_cdm.m5_staged_v2 && !s_direct_cdm.stage_prefixes &&
+        (s_direct_cdm.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+        waited == 0);
+
+      /* Unsplit vertex == whole == 4 with ta_cdm == 10 also takes FRAG_BAR. */
+      cover = 0;
+      cover_at = 0;
+      waited = 0;
+      struct hk_drm_tiling_prefix_state s_unsplit = {.ta_vdm_barrier = 4};
+      hk_drm_agx3_resolve_tiling_prefix(v2, false, false, false, true, true,
+                                        ta_waits_prev, false, 6, 4, 4, 10,
+                                        cdm_cover, cdm_cover_at, &s_unsplit,
+                                        &cover, &cover_at, &waited);
+      T("HAL300 cdm_cover drops unsplit vertex==whole render to FRAG_BAR",
+        (s_unsplit.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+        waited == 0 &&
+        (ta_waits_prev ? (cover == 4 && cover_at == 6)
+                       : (cover == 0 && cover_at == 0)));
+   }
+
+   /* 3. keep_ta_render_prefix (m5_vertex_tps) safety guard: never drops TA
+    * render prefix even when waited, cdm_covered, and ta_cover all cover it,
+    * while still advancing ta_cover and ta_waited. */
+   {
+      uint64_t cover = 5, cover_at = 6, waited = 6;
+      struct hk_drm_tiling_prefix_state s_tps_unstaged = {.ta_vdm_barrier = 4};
+      hk_drm_agx3_resolve_tiling_prefix(v2, false, false, false, true, true,
+                                        true, true, 7, 4, 4, 10, 5, 10,
+                                        &s_tps_unstaged, &cover, &cover_at,
+                                        &waited);
+      T("keep_ta_render_prefix keeps unstaged TA render prefix and updates waited",
+        !(s_tps_unstaged.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+        s_tps_unstaged.ta_vdm_barrier == 4 && waited == 7);
+
+      struct hk_drm_tiling_prefix_state s_tps_staged = {
+         .ta_vdm_barrier = 4,
+         .m5_staged_v2 = true,
+      };
+      hk_drm_agx3_resolve_tiling_prefix(v2, false, true, true, true, true,
+                                        true, true, 8, 7, 4, 10, 5, 10,
+                                        &s_tps_staged, &cover, &cover_at,
+                                        &waited);
+      T("keep_ta_render_prefix keeps split-CDM staged TA render prefix",
+        s_tps_staged.m5_staged_v2 &&
+        !(s_tps_staged.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+        s_tps_staged.ta_vdm_barrier == 4 && waited == 8);
+   }
+
+   /* 4. Negative control: vertex == ta_waited must NOT drop TA VDM. */
+   {
+      uint64_t cover = 1, cover_at = 2, waited = 3;
+      struct hk_drm_tiling_prefix_state s = {
+         .ta_vdm_barrier = 3,
+         .m5_staged_v2 = true,
+      };
+      hk_drm_agx3_resolve_tiling_prefix(v2, false, true, true, true, true,
+                                        true, false, 5, 4, 3, 0, 0, 0, &s,
+                                        &cover, &cover_at, &waited);
+      T("HAL300 keeps split-CDM TA VDM when vertex == ta_waited",
+        s.m5_staged_v2 &&
+        !(s.render_flags & DRM_ASAHI_RENDER_FRAGMENT_BARRIERS) &&
+        s.ta_vdm_barrier == 3 && cover == 3 && cover_at == 5 && waited == 5);
+   }
+
+   /* 5. Native AGX3 (Classic/HAL200) large render: unlocked when
+    * partial_ordered is true (load_hazard_frag), conservative when false. */
+   for (unsigned ord = 0; ord < 2; ++ord) {
+      const bool ordered = ord != 0;
+      uint64_t cover = 0, cover_at = 0, waited = 3;
+      struct hk_drm_tiling_prefix_state s = {
+         .ta_vdm_barrier = 2,
+         .g17p_staged = true,
+      };
+      hk_drm_agx3_resolve_tiling_prefix(v2, true, true, true, ordered, ordered,
+                                        true, false, 4, 3, 2, 0, 0, 0, &s,
+                                        &cover, &cover_at, &waited);
+      const bool dropped = s.ta_vdm_barrier == DRM_ASAHI_BARRIER_NONE &&
+                           s.ta_vdm_prior == 0;
+      T(ordered ? "native AGX3 ordered partial renders drops waited staged TA VDM"
+                : "native AGX3 unordered partial renders keeps waited staged TA VDM",
+        dropped == ordered);
+   }
+}
+
 /* Sibling kernel queues: once siblings have run compute work, the primary
  * kernel queue's compute ordinals run ahead of the queue's own (base 20,
  * kernel queue 50). Both prefixes of a split render, the whole one and the
@@ -19465,6 +19771,7 @@ main(void)
    test_g17p_vertex_after_memory_writers();
    test_g17p_tiling_order();
    test_g17p_tiling_waited();
+   test_agx3_tiling_prefix_resolution();
    test_sibling_prefix();
    test_chain_first_skips_empty_buffers();
    test_timestamp_carrier_with_lowered_wait();
