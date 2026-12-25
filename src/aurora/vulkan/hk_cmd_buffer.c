@@ -3851,7 +3851,7 @@ barrier_scopes_read_only(VkPipelineStageFlags2 src_stage,
    return (src_access & non_empty_src) && !(dst_access & ~dst_allowed);
 }
 
-static bool
+bool
 hk_dependency_has_host_dst_stage(const VkDependencyInfo *info)
 {
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
@@ -3871,7 +3871,7 @@ hk_dependency_has_host_dst_stage(const VkDependencyInfo *info)
    return false;
 }
 
-static bool
+bool
 hk_dependency_has_qf_transfer_or_pnext(const VkDependencyInfo *info)
 {
    if (info->pNext != NULL)
@@ -3920,7 +3920,7 @@ hk_dependency_has_qf_transfer_or_pnext(const VkDependencyInfo *info)
  *
  * Transitions that discard an image, initialize its metadata or change its
  * queue family are left out. */
-static bool
+bool
 hk_dependency_reads_only(const struct hk_cmd_buffer *cmd,
                          const VkDependencyInfo *info, bool gfx_work)
 {
@@ -4589,7 +4589,7 @@ hk_barrier_chain_link(uint16_t from, VkPipelineStageFlags2 src_stages,
  * read memory other than through shader loads: descriptor buffers,
  * preprocessed commands, or anything (MEMORY_READ). An image barrier makes only
  * its image visible, and shaders that read images never skip a flush. */
-static uint16_t
+uint16_t
 hk_dependency_chain_links(const VkDependencyInfo *dep, uint16_t from,
                           bool *fetch)
 {
@@ -4901,6 +4901,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       hk_barrier_deferred_clears(cmd, pDependencyInfo);
 
       if (cmd->sync.in_pass) {
+         hk_cdm_flush_deferred_gfx_vis(cmd, cmd->current_cs.cs);
          hk_pipeline_barrier_in_pass(cmd, pDependencyInfo);
          if (cmd->current_cs.cs) {
             cmd->current_cs.cs->app_dispatch_end = NULL;
@@ -14258,7 +14259,7 @@ hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
    const bool pure_global_store =
       allow_cs_defer && cmd->state.xfer_global_store_recording;
    if (cs == cmd->current_cs.cs && !pure_global_store) {
-      if (cs->pending_ssbo_image_flush)
+      if (cs->pending_ssbo_image_flush || cs->pending_gfx_visibility_flush)
          cmd->state.cs.cdm_barrier_pending = true;
       cmd->state.cs.cdm_barrier_full_needed = true;
       cmd->state.cs.cdm_barrier_war_only = false;
