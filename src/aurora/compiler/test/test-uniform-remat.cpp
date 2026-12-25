@@ -377,83 +377,85 @@ TEST_F(UniformRematPressure, TwoIntermediateALUsRequireRoom)
 
 TEST(UniformRemat, AGX3BSplitPaddedLoadBothModesFragmentAndCompute)
 {
-   for (mesa_shader_stage stage :
-        {MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE}) {
-      for (bool remat_only : {true, false}) {
-         SCOPED_TRACE(::testing::Message()
-                      << "stage=" << stage << " remat_only=" << remat_only);
-         void *mem = ralloc_context(NULL);
-         agx_builder *b = agx_test_builder(mem);
-         agx_shader_key key = {};
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-         key.dev.chip = AGX_CHIP_G17P;
-         key.has_scratch = true;
-         b->shader->key = &key;
-         b->shader->stage = stage;
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17P}) {
+      for (mesa_shader_stage stage :
+           {MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE}) {
+         for (bool remat_only : {true, false}) {
+            SCOPED_TRACE(::testing::Message()
+                         << "chip=" << chip << " stage=" << stage
+                         << " remat_only=" << remat_only);
+            void *mem = ralloc_context(NULL);
+            agx_builder *b = agx_test_builder(mem);
+            agx_shader_key key = {};
+            agx_device_key_set_target(&key.dev, chip);
+            key.has_scratch = true;
+            b->shader->key = &key;
+            b->shader->stage = stage;
 
-         agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
-         agx_index idx = agx_preload(b, agx_register(4, AGX_SIZE_32));
+            agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+            agx_index idx = agx_preload(b, agx_register(4, AGX_SIZE_32));
 
-         /* 3 computed-base vec3 loads + 1 indexed sparse vec4 load. Keeping
-          * all four vector defs live until their delayed splits peaks at
-          * 4 * 8 + 6 = 38 halves; hoisting each split immediately after its
-          * load drops peak demand by 8 halves (2 per padded load). */
-         agx_instr *loads[4];
-         agx_index vecs[4];
-         for (unsigned i = 0; i < 3; ++i) {
-            vecs[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
-            loads[i] = agx_device_load_to(b, vecs[i], base,
-                                          agx_immediate(i * 12), AGX_FORMAT_I32,
-                                          0x7, 0, false);
-         }
-         vecs[3] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
-         loads[3] = agx_device_load_to(b, vecs[3], base, idx, AGX_FORMAT_I32,
-                                       0xf, 0, false);
-
-         agx_instr *splits[4];
-         agx_index scalars[12];
-         unsigned s = 0;
-         for (unsigned i = 0; i < 4; ++i) {
-            const unsigned n = i < 3 ? 3 : 4;
-            splits[i] = agx_split(b, n, vecs[i]);
-            for (unsigned c = 0; c < 3; ++c) {
-               scalars[s] = agx_temp(b->shader, AGX_SIZE_32);
-               splits[i]->dest[c] = scalars[s++];
+            /* 3 computed-base vec3 loads + 1 indexed sparse vec4 load. Keeping
+             * all four vector defs live until their delayed splits peaks at
+             * 4 * 8 + 6 = 38 halves; hoisting each split immediately after its
+             * load drops peak demand by 8 halves (2 per padded load). */
+            agx_instr *loads[4];
+            agx_index vecs[4];
+            for (unsigned i = 0; i < 3; ++i) {
+               vecs[i] = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+               loads[i] = agx_device_load_to(b, vecs[i], base,
+                                             agx_immediate(i * 12),
+                                             AGX_FORMAT_I32, 0x7, 0, false);
             }
-            if (n == 4)
-               splits[i]->dest[3] = agx_null();
-         }
-         for (unsigned i = 0; i < s; ++i)
-            agx_unit_test(b, scalars[i]);
-         agx_stop(b);
+            vecs[3] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+            loads[3] = agx_device_load_to(b, vecs[3], base, idx, AGX_FORMAT_I32,
+                                          0xf, 0, false);
 
-         agx_compute_liveness(b->shader);
-         const unsigned before = agx_calc_register_demand(b->shader, false);
-         ASSERT_GE(before, 36u);
-
-         /* Budget fits after split_padded_load() without needing spills. */
-         const unsigned k = remat_only ? 36u : 40u;
-         agx_spill(b->shader, k, remat_only);
-         ASSERT_FALSE(b->shader->ra_failed);
-         agx_validate(b->shader, "agx3b split_padded_load");
-         agx_compute_liveness(b->shader);
-         const unsigned after = agx_calc_register_demand(b->shader, false);
-         EXPECT_LT(after, before);
-
-         for (unsigned i = 0; i < 4; ++i)
-            EXPECT_EQ(loads[i]->link.next, &splits[i]->link);
-
-         if (remat_only) {
-            unsigned mem_ops = 0;
-            agx_foreach_instr_global(b->shader, I) {
-               agx_foreach_src(I, src)
-                  mem_ops += I->src[src].memory;
-               agx_foreach_dest(I, dst)
-                  mem_ops += I->dest[dst].memory;
+            agx_instr *splits[4];
+            agx_index scalars[12];
+            unsigned s = 0;
+            for (unsigned i = 0; i < 4; ++i) {
+               const unsigned n = i < 3 ? 3 : 4;
+               splits[i] = agx_split(b, n, vecs[i]);
+               for (unsigned c = 0; c < 3; ++c) {
+                  scalars[s] = agx_temp(b->shader, AGX_SIZE_32);
+                  splits[i]->dest[c] = scalars[s++];
+               }
+               if (n == 4)
+                  splits[i]->dest[3] = agx_null();
             }
-            EXPECT_EQ(mem_ops, 0u);
+            for (unsigned i = 0; i < s; ++i)
+               agx_unit_test(b, scalars[i]);
+            agx_stop(b);
+
+            agx_compute_liveness(b->shader);
+            const unsigned before = agx_calc_register_demand(b->shader, false);
+            ASSERT_GE(before, 36u);
+
+            /* Budget fits after split_padded_load() without needing spills. */
+            const unsigned k = remat_only ? 36u : 40u;
+            agx_spill(b->shader, k, remat_only);
+            ASSERT_FALSE(b->shader->ra_failed);
+            agx_validate(b->shader, "split_padded_load");
+            agx_compute_liveness(b->shader);
+            const unsigned after = agx_calc_register_demand(b->shader, false);
+            EXPECT_LT(after, before);
+
+            for (unsigned i = 0; i < 4; ++i)
+               EXPECT_EQ(loads[i]->link.next, &splits[i]->link);
+
+            if (remat_only) {
+               unsigned mem_ops = 0;
+               agx_foreach_instr_global(b->shader, I) {
+                  agx_foreach_src(I, src)
+                     mem_ops += I->src[src].memory;
+                  agx_foreach_dest(I, dst)
+                     mem_ops += I->dest[dst].memory;
+               }
+               EXPECT_EQ(mem_ops, 0u);
+            }
+            ralloc_free(mem);
          }
-         ralloc_free(mem);
       }
    }
 }

@@ -3097,8 +3097,7 @@ static bool
 pick_phi_edge_affinity(struct ra_ctx *rctx, agx_instr *I, unsigned d,
                        unsigned count, unsigned align, unsigned *out)
 {
-   if (I->op != AGX_OPCODE_PHI ||
-       !agx_isa_is_agx3(rctx->shader->key->dev.encoding))
+   if (I->op != AGX_OPCODE_PHI)
       return false;
    enum ra_class cls = ra_class_for_index(I->dest[d]);
    unsigned first = ~0u;
@@ -3158,13 +3157,6 @@ pick_phi_source_agreement(struct ra_ctx *rctx, agx_instr *I, unsigned *out)
    if (I->op != AGX_OPCODE_PHI)
       return false;
 
-   bool unread_edge = false;
-   agx_foreach_src(I, s)
-      unread_edge |= I->src[s].type == AGX_INDEX_UNDEF;
-
-   if (!unread_edge && !agx_isa_is_agx3(rctx->shader->key->dev.encoding))
-      return false;
-
    enum ra_class cls = ra_class_for_index(I->dest[0]);
    unsigned count = rctx->ncomps[I->dest[0].value];
    unsigned reg = ~0u;
@@ -3204,8 +3196,7 @@ static bool
 pick_phi_unclaimed(struct ra_ctx *rctx, agx_instr *I, unsigned d,
                    unsigned count, unsigned align, unsigned *out)
 {
-   if (I->op != AGX_OPCODE_PHI ||
-       !agx_isa_is_agx3(rctx->shader->key->dev.encoding))
+   if (I->op != AGX_OPCODE_PHI)
       return false;
 
    enum ra_class cls = ra_class_for_index(I->dest[d]);
@@ -5654,9 +5645,7 @@ agx_ra(agx_context *ctx)
        * trial cleanly without asserting. */
       const unsigned AGX_OCCUPANCY_REMAT_HEADROOM_HALVES = 56u;
       const unsigned remat_slack_headroom =
-         agx_isa_is_agx3(ctx->key->dev.encoding)
-            ? AGX_OCCUPANCY_REMAT_HEADROOM_HALVES
-            : 0u;
+         AGX_OCCUPANCY_REMAT_HEADROOM_HALVES;
       const unsigned dem_remat = agx_calc_register_demand(ctx, true);
       const bool reject_spilling =
          ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B && spilling;

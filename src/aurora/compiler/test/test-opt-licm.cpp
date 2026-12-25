@@ -1874,10 +1874,10 @@ TEST(OptLicm, FastOutPathsAndKeyOverflowFallback)
    }
 }
 
-/* M5 high-pressure compute loops sink pure thread-constant coordinate DAGs
+/* High-pressure compute loops sink pure thread-constant coordinate DAGs
  * (GET_SR + uniforms + pure ALU) that are dead inside the loop into the
- * post-loop dominator block, deduplicating shared sub-expressions and leaving
- * non-M5 targets and uniform-writing shaders untouched. */
+ * post-loop dominator block across AGX2, AGX3B, and AGX3C, deduplicating
+ * shared sub-expressions and leaving uniform-writing shaders untouched. */
 TEST(OptLicm, SinksM5DeadLoopCoordinateDagsIntoExit)
 {
    struct Case {
@@ -1888,7 +1888,8 @@ TEST(OptLicm, SinksM5DeadLoopCoordinateDagsIntoExit)
    const Case cases[] = {
       {AGX_ISA_ENCODING_AGX3C, false, true},
       {AGX_ISA_ENCODING_AGX3B, false, true},
-      {AGX_ISA_ENCODING_AGX2, false, false},
+      {AGX_ISA_ENCODING_AGX2, false, true},
+      {AGX_ISA_ENCODING_AGX2, true, false},
       {AGX_ISA_ENCODING_AGX3C, true, false},
    };
 

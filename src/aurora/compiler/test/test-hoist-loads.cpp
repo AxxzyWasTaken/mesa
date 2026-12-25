@@ -3164,12 +3164,14 @@ TEST_F(HoistLoads, Agx3BComputeSpillRaCapHoist)
 TEST_F(HoistLoads, Agx2SpillingComputeRetriesWithPressureSchedule)
 {
    /* Build a 1024-thread workgroup AGX2 (G15S) compute shader (104-half file
-    * limit) that keeps 9 vec4 accumulators live across a series of global
-    * loads + SFU math. On the default AGX2 compute pass (no pressure schedule,
-    * agx_hoist_loads enabled), hoisting loads pushes live pressure past 104
-    * halves and forces spills. The AGX2 compute spill-retry re-runs from the
-    * pre-ILP snapshot with agx_pressure_schedule() enabled and load hoisting
-    * disabled, strictly reducing spills without regressing occupancy. */
+    * limit) that keeps 10 vec4 accumulators live across a series of global
+    * loads + SFU math (10 vec4s = 80 halves, matching the 104-half usable file
+    * after AGX2 spill-prefix reclamation). On the default AGX2 compute pass (no
+    * pressure schedule, agx_hoist_loads enabled), hoisting loads pushes live
+    * pressure past 104 halves and forces spills. The AGX2 compute spill-retry
+    * re-runs from the pre-ILP snapshot with agx_pressure_schedule() enabled and
+    * load hoisting disabled, strictly reducing spills without regressing
+    * occupancy. */
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options,
       "agx2_spilling_compute_pressure_retry");
@@ -3183,7 +3185,7 @@ TEST_F(HoistLoads, Agx2SpillingComputeRetriesWithPressureSchedule)
    nir_def *lane_off = nir_u2u64(&b, nir_imul_imm(&b, gid, 4096));
    nir_def *row_base = nir_iadd(&b, in_base, lane_off);
 
-   constexpr unsigned A = 9;
+   constexpr unsigned A = 10;
    nir_def *acc[A];
    for (unsigned a = 0; a < A; ++a) {
       nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)a * 16);

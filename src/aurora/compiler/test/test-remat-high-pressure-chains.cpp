@@ -617,4 +617,133 @@ INSTANTIATE_TEST_SUITE_P(Encodings, CrossBlockRemat,
                                          AGX_ISA_ENCODING_AGX3B,
                                          AGX_ISA_ENCODING_AGX3C));
 
+TEST(RematHighPressureChains, Agx2OccupancyRematGateEnforcesAllBounds)
+{
+   /* 128 halves (832 threads) -> 112 halves (896 threads):
+    * occ_gain = 64 / 832 = 7.69%, so occ_gain / 2 = 3.85% (< 6.25%).
+    * On 260 instrs, max overhead is floor(260 * 64 / 1664) = 10 instrs. */
+   agx_shader_info base = {};
+   base.nr_gprs = 128;
+   base.stats.instrs = 260;
+   base.stats.native = 260;
+   base.device_loads = 8;
+   base.shared_loads = 4;
+   base.stats.texture_operations = 2;
+   base.waits = 6;
+
+   agx_shader_info cand = base;
+   cand.nr_gprs = 112;
+   cand.stats.instrs = 270;
+   cand.stats.native = 270;
+   EXPECT_TRUE(agx2_occupancy_remat_better(&base, &cand, 112));
+
+   /* Exceeding occ_gain / 2 (11 > 10) must be rejected. */
+   cand.stats.instrs = 271;
+   cand.stats.native = 270;
+   EXPECT_FALSE(agx2_occupancy_remat_better(&base, &cand, 112));
+   cand.stats.instrs = 270;
+   cand.stats.native = 271;
+   EXPECT_FALSE(agx2_occupancy_remat_better(&base, &cand, 112));
+   cand.stats.native = 270;
+
+   /* Any spill, fill, or scratch must be rejected. */
+   cand.stats.spills = 1;
+   EXPECT_FALSE(agx2_occupancy_remat_better(&base, &cand, 112));
+   cand.stats.spills = 0;
+   cand.stats.fills = 1;
+   EXPECT_FALSE(agx2_occupancy_remat_better(&base, &cand, 112));
+   cand.stats.fills = 0;
+   cand.scratch_size = 4;
+   EXPECT_FALSE(agx2_occupancy_remat_better(&base, &cand, 112));
+   cand.scratch_size = 0;
+
+   /* Any increase in device_loads, shared_loads, texture_operations, or waits
+    * must be rejected. */
+   cand.device_loads = 9;
+   EXPECT_FALSE(agx2_occupancy_remat_better(&base, &cand, 112));
+   cand.device_loads = 8;
+   cand.shared_loads = 5;
+   EXPECT_FALSE(agx2_occupancy_remat_better(&base, &cand, 112));
+   cand.shared_loads = 4;
+   cand.stats.texture_operations = 3;
+   EXPECT_FALSE(agx2_occupancy_remat_better(&base, &cand, 112));
+   cand.stats.texture_operations = 2;
+   cand.waits = 7;
+   EXPECT_FALSE(agx2_occupancy_remat_better(&base, &cand, 112));
+   cand.waits = 6;
+
+   /* Exceeding target or failing to lift an occupancy tier must be rejected. */
+   cand.nr_gprs = 114;
+   EXPECT_FALSE(agx2_occupancy_remat_better(&base, &cand, 112));
+   base.nr_gprs = 104;
+   cand.nr_gprs = 96;
+   EXPECT_FALSE(agx2_occupancy_remat_better(&base, &cand, 96));
+
+   /* 112 halves (896 threads) -> 104 halves (1024 threads):
+    * occ_gain / 2 = 7.14% > 6.25%, so overhead is capped at 1/16 = 6.25%.
+    * On 320 instrs, max overhead is 20 instrs. */
+   base.nr_gprs = 112;
+   base.stats.instrs = 320;
+   base.stats.native = 320;
+   cand = base;
+   cand.nr_gprs = 104;
+   cand.stats.instrs = 340;
+   cand.stats.native = 340;
+   EXPECT_TRUE(agx2_occupancy_remat_better(&base, &cand, 104));
+   cand.stats.instrs = 341;
+   EXPECT_FALSE(agx2_occupancy_remat_better(&base, &cand, 104));
+}
+
+TEST(RematHighPressureChains, Agx2OccupancyRematCapAllowsRematOnlyAluRepeat)
+{
+   /* With remat_slack_headroom and allow_remat_only_repeat enabled on AGX2,
+    * an occupancy_remat_cap trial can evict and recompute pure source-covered
+    * ALU values to fit a tighter static register cap with zero spills. */
+   for (mesa_shader_stage stage :
+        {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
+      SCOPED_TRACE(stage);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_context *ctx = b->shader;
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G13G);
+      key.has_scratch = true;
+      ctx->key = &key;
+      ctx->stage = stage;
+      ctx->nir = rzalloc(mem, nir_shader);
+      ctx->nir->info.stage = stage;
+      ctx->occupancy_remat_cap = 24;
+
+      agx_index root = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index derived[4];
+      for (unsigned i = 0; i < ARRAY_SIZE(derived); ++i)
+         derived[i] = agx_iadd(b, root, agx_immediate(1 + i), 0);
+
+      agx_index q[9];
+      for (unsigned i = 0; i < ARRAY_SIZE(q); ++i)
+         q[i] = agx_dfdx(b, agx_uniform(2 * i, AGX_SIZE_32));
+      for (unsigned i = 0; i < ARRAY_SIZE(q); ++i)
+         agx_unit_test(b, q[i]);
+      for (unsigned i = 0; i < ARRAY_SIZE(derived); ++i)
+         agx_unit_test(b, derived[i]);
+      agx_unit_test(b, root);
+      agx_stop(b);
+
+      agx_compute_liveness(ctx);
+      ASSERT_GT(agx_calc_register_demand(ctx, true), 24u);
+
+      agx_ra(ctx);
+      ASSERT_FALSE(ctx->ra_failed);
+      EXPECT_LT(ctx->max_reg, 24u);
+      EXPECT_EQ(ctx->scratch_size_B, 0u);
+      unsigned stack_ops = 0;
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_STACK_LOAD || I->op == AGX_OPCODE_STACK_STORE)
+            stack_ops++;
+      }
+      EXPECT_EQ(stack_ops, 0u);
+      ralloc_free(mem);
+   }
+}
+
 } /* namespace */

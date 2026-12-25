@@ -1134,24 +1134,23 @@ TEST_F(Agx3SpillConstantPhi, PreservesParallelPhiPrefix)
    }
 }
 
-TEST_F(Agx3SpillConstantPhi, Agx3bFoldsAndAgx2OrPreambleUnchanged)
+TEST_F(Agx3SpillConstantPhi, FoldsOnAgx2AndAgx3WhilePreambleUnchanged)
 {
    agx_index root = literal(1); join();
    agx_index out = agx_temp(b->shader, AGX_SIZE_32);
    phi(root, root, out);
+
+   b->shader->is_preamble = true;
    key.dev.encoding = AGX_ISA_ENCODING_AGX2;
    EXPECT_FALSE(agx_fold_agx3_spill_constant_phis(b->shader));
-   EXPECT_EQ(definition(out)->op, AGX_OPCODE_PHI);
-
    key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-   b->shader->is_preamble = true;
    EXPECT_FALSE(agx_fold_agx3_spill_constant_phis(b->shader));
    key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
    EXPECT_FALSE(agx_fold_agx3_spill_constant_phis(b->shader));
    EXPECT_EQ(definition(out)->op, AGX_OPCODE_PHI);
 
    b->shader->is_preamble = false;
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
    ASSERT_TRUE(agx_fold_agx3_spill_constant_phis(b->shader));
    EXPECT_EQ(definition(out)->op, AGX_OPCODE_MOV_IMM);
    EXPECT_EQ(definition(out)->imm, 1u);

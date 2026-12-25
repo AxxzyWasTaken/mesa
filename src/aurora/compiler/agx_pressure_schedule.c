@@ -8625,7 +8625,8 @@ agx_remat_high_pressure_chains(agx_context *ctx)
    bool progress = false;
    const bool agx3_compute_trial_elig =
       ilp_m5_compute(ctx) ||
-      (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+      ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 ||
+        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) &&
        (ctx->stage == MESA_SHADER_COMPUTE ||
         ctx->stage == MESA_SHADER_FRAGMENT ||
         ctx->stage == MESA_SHADER_VERTEX) &&
@@ -9115,11 +9116,15 @@ agx_remat_high_pressure_chains(agx_context *ctx)
       ctx->compute_split_remat && agx3_compute_trial_elig;
    const bool occupancy_trial =
       ctx->occupancy_remat_cap && !ctx->is_preamble &&
-      agx_isa_is_agx3(ctx->key->dev.encoding) &&
-      (ctx->stage == MESA_SHADER_FRAGMENT ||
-       ((ctx->stage == MESA_SHADER_COMPUTE ||
-         ctx->stage == MESA_SHADER_VERTEX) &&
-        ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B));
+      ((agx_isa_is_agx3(ctx->key->dev.encoding) &&
+        (ctx->stage == MESA_SHADER_FRAGMENT ||
+         ((ctx->stage == MESA_SHADER_COMPUTE ||
+           ctx->stage == MESA_SHADER_VERTEX) &&
+          ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B))) ||
+       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 &&
+        (ctx->stage == MESA_SHADER_COMPUTE ||
+         ctx->stage == MESA_SHADER_FRAGMENT ||
+         ctx->stage == MESA_SHADER_VERTEX)));
    const bool trial_extended_remat = compute_split_trial || occupancy_trial;
    const bool m5_compute_remat =
       ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&

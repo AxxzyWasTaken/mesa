@@ -1931,15 +1931,17 @@ bool agx3_analyze_preamble_uniform_inputs(agx_context *ctx, bool *has_inputs);
 
 /* Only a phi edge copies memory to memory, or writes a constant to memory, so
  * only there does a spilled program need scratch registers. RA does not split
- * the live ranges of spill slots. On AGX3, agx_insert_parallel_copies() finds
- * registers that are free on each edge instead of keeping a prefix of the file
- * free through the whole program, where it would force more values to spill.
+ * the live ranges of spill slots. On both AGX2 and AGX3,
+ * agx_insert_parallel_copies() finds registers that are free (or savable) on
+ * each edge instead of keeping an 8-half prefix free through the whole
+ * program, where it would force more values to spill. Fall back to the
+ * reserved prefix only if an edge retry (force_spill_pcopy_prefix) or
+ * ra_budget_cut requires it.
  */
 static inline bool
 agx_has_spill_pcopy_prefix(const agx_context *ctx)
 {
-   return !ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding) ||
-          ctx->ra_budget_cut || ctx->force_spill_pcopy_prefix;
+   return !ctx->key || ctx->ra_budget_cut || ctx->force_spill_pcopy_prefix;
 }
 
 /* Number of 16-bit registers RA keeps reserved at the bottom of the register
@@ -1991,6 +1993,9 @@ bool agx_frag_sink_retry_better(const struct agx_shader_info *base,
                                 const struct agx_shader_info *cand);
 bool agx_same_spills_but_shorter(const struct agx_shader_info *base,
                                  const struct agx_shader_info *cand);
+bool agx2_occupancy_remat_better(const struct agx_shader_info *base,
+                                 const struct agx_shader_info *cand,
+                                 unsigned target);
 bool agx_m5_fragment_remat_better(const struct agx_shader_info *base,
                                   const struct agx_shader_info *cand);
 bool agx3c_fs_spill_ra_hoist_better(const struct agx_shader_info *base,

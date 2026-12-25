@@ -2267,9 +2267,8 @@ bool
 agx_eval_immediate_icond(agx_context *ctx, enum agx_icond icond, agx_index x,
                          agx_index y, bool *result)
 {
-   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding) ||
-       x.type != AGX_INDEX_IMMEDIATE || y.type != AGX_INDEX_IMMEDIATE ||
-       x.neg || y.neg)
+   if (!ctx->key || x.type != AGX_INDEX_IMMEDIATE ||
+       y.type != AGX_INDEX_IMMEDIATE || x.neg || y.neg)
       return false;
 
    /* A 16-bit immediate with its top bit set is negative in a 16-bit signed
@@ -2344,7 +2343,7 @@ agx_eval_const_icond(agx_context *ctx, agx_instr **defs, enum agx_icond icond,
    if (agx_eval_immediate_icond(ctx, icond, x, y, result))
       return true;
 
-   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding))
+   if (!ctx->key)
       return false;
 
    uint32_t xv = 0, yv = 0;
@@ -2587,9 +2586,8 @@ agx_select_compare_cut(const void *a, const void *b)
 static void
 agx_optimizer_select_guard(agx_context *ctx, agx_instr **defs, agx_instr *I)
 {
-   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding) ||
-       I->op != AGX_OPCODE_ICMPSEL || I->saturate || I->invert_cond ||
-       agx_channels(I->dest[0]) != 1)
+   if (!ctx->key || I->op != AGX_OPCODE_ICMPSEL || I->saturate ||
+       I->invert_cond || agx_channels(I->dest[0]) != 1)
       return;
    for (unsigned branch = 2; branch < 4; ++branch) {
       const agx_index value = I->src[branch];

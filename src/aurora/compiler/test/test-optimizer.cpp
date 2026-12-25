@@ -483,28 +483,32 @@ TEST_F(Optimizer, AGX3KeepsMovesAfterProjectiveMultiply)
  */
 TEST_F(Optimizer, G17PFoldsAConstantSelect)
 {
-   agx_builder *actual = agx_test_builder(mem_ctx);
-   agx_builder *expected = agx_test_builder(mem_ctx);
-   struct agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-   actual->shader->key = &key;
-   expected->shader->key = &key;
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX2, AGX_ISA_ENCODING_AGX3B}) {
+      SCOPED_TRACE(unsigned(enc));
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = enc;
+      actual->shader->key = &key;
+      expected->shader->key = &key;
 
-   agx_index two = agx_mov_imm(actual, 32, 2);
-   agx_index five = agx_mov_imm(actual, 32, 5);
-   agx_index lt = agx_icmp(actual, two, five, AGX_ICOND_ULT, false);
-   agx_index out = agx_temp(actual->shader, AGX_SIZE_32);
-   agx_icmpsel_to(actual, out, lt, agx_zero(), wx, wy, AGX_ICOND_UEQ);
-   agx_unit_test(actual, out);
+      agx_index two = agx_mov_imm(actual, 32, 2);
+      agx_index five = agx_mov_imm(actual, 32, 5);
+      agx_index lt = agx_icmp(actual, two, five, AGX_ICOND_ULT, false);
+      agx_index out = agx_temp(actual->shader, AGX_SIZE_32);
+      agx_icmpsel_to(actual, out, lt, agx_zero(), wx, wy, AGX_ICOND_UEQ);
+      agx_unit_test(actual, out);
 
-   /* Burn the indices of the dead constants, compare and select; the chosen
-    * operand then propagates into the use. */
-   for (unsigned i = 0; i < 4; ++i)
-      (void)agx_temp(expected->shader, AGX_SIZE_32);
-   agx_unit_test(expected, wy);
+      /* Burn the indices of the dead constants, compare and select; the chosen
+       * operand then propagates into the use. */
+      for (unsigned i = 0; i < 4; ++i)
+         (void)agx_temp(expected->shader, AGX_SIZE_32);
+      agx_unit_test(expected, wy);
 
-   agx_optimize_and_dce(actual->shader);
-   ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+      agx_optimize_and_dce(actual->shader);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+   }
 }
 
 /* A compare of two constants used as a value folds the same way, before it is
@@ -512,28 +516,32 @@ TEST_F(Optimizer, G17PFoldsAConstantSelect)
  */
 TEST_F(Optimizer, G17PFoldsAConstantCompare)
 {
-   agx_builder *actual = agx_test_builder(mem_ctx);
-   agx_builder *expected = agx_test_builder(mem_ctx);
-   struct agx_shader_key key = {};
-   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
-   actual->shader->key = &key;
-   expected->shader->key = &key;
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX2, AGX_ISA_ENCODING_AGX3B}) {
+      SCOPED_TRACE(unsigned(enc));
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = enc;
+      actual->shader->key = &key;
+      expected->shader->key = &key;
 
-   agx_index zero = agx_mov_imm(actual, 16, 0);
-   agx_index six = agx_mov_imm(actual, 16, 6);
-   agx_index eq = agx_icmp(actual, zero, six, AGX_ICOND_UEQ, true);
-   agx_index out = agx_temp(actual->shader, AGX_SIZE_16);
-   agx_iadd_to(actual, out, eq, hx, 0);
-   agx_unit_test(actual, out);
+      agx_index zero = agx_mov_imm(actual, 16, 0);
+      agx_index six = agx_mov_imm(actual, 16, 6);
+      agx_index eq = agx_icmp(actual, zero, six, AGX_ICOND_UEQ, true);
+      agx_index out = agx_temp(actual->shader, AGX_SIZE_16);
+      agx_iadd_to(actual, out, eq, hx, 0);
+      agx_unit_test(actual, out);
 
-   for (unsigned i = 0; i < 3; ++i)
-      (void)agx_temp(expected->shader, AGX_SIZE_16);
-   out = agx_temp(expected->shader, AGX_SIZE_16);
-   agx_iadd_to(expected, out, agx_immediate(1), hx, 0);
-   agx_unit_test(expected, out);
+      for (unsigned i = 0; i < 3; ++i)
+         (void)agx_temp(expected->shader, AGX_SIZE_16);
+      out = agx_temp(expected->shader, AGX_SIZE_16);
+      agx_iadd_to(expected, out, agx_immediate(1), hx, 0);
+      agx_unit_test(expected, out);
 
-   agx_optimize_and_dce(actual->shader);
-   ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+      agx_optimize_and_dce(actual->shader);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+   }
 }
 
 /* The comparison width is unknown once both operands are immediates, so a
@@ -2218,7 +2226,8 @@ TEST_F(Optimizer, TileSampleImmediateControls)
 
 TEST_F(Optimizer, G17PAbsorbsExclusiveSelectGuards)
 {
-   for (auto encoding : {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+   for (auto encoding :
+        {AGX_ISA_ENCODING_AGX2, AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
       for (enum agx_size size : {AGX_SIZE_16, AGX_SIZE_32}) {
          for (unsigned target = 0; target < 8; ++target) {
             for (unsigned guard = 0; guard < 8; ++guard) {
