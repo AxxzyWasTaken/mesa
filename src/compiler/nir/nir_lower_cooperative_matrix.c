@@ -1505,7 +1505,11 @@ nir_calc_tensor_derefs(nir_builder *b, struct nir_calc_tensor_info *info,
       nir_variable *decode_out_tmp = nir_local_variable_create(b->impl, out_type, "decode_vec_tmp");
       nir_deref_instr *decode_out_tmp_deref = nir_build_deref_var(b, decode_out_tmp);
       nir_call_instr *call = nir_call_instr_create(b->shader, decode_fn);
-      nir_deref_instr *param_deref = find_decode_deref(decode_fn->impl);
+      unsigned stride = decode_fn->cmat_decode_stride;
+      nir_deref_instr *param_deref =
+         stride ? NULL : find_decode_deref(decode_fn->impl);
+      if (!stride && param_deref)
+         stride = glsl_get_explicit_size(param_deref->type, true);
 
       /*
        * The first parameter must be a pointer type with storage class PhysicalStorageBuffer,
@@ -1513,11 +1517,12 @@ nir_calc_tensor_derefs(nir_builder *b, struct nir_calc_tensor_info *info,
        * matrixCoordToTensorElement(WithView) by the size of the pointee type.
        */
       nir_def *idx_def;
-      if (param_deref) {
-         nir_deref_instr *idx_deref = nir_build_deref_cast(b, &iter_deref->def,
-                                                           iter_deref->modes,
-                                                           param_deref->type,
-                                                           glsl_get_explicit_size(param_deref->type, true));
+      if (stride) {
+         const struct glsl_type *type =
+            param_deref ? param_deref->type : glsl_uint8_t_type();
+         nir_deref_instr *idx_deref =
+            nir_build_deref_cast(b, &iter_deref->def, iter_deref->modes,
+                                 type, stride);
          idx_deref = nir_build_deref_ptr_as_array(b, idx_deref, nir_u2uN(b, idx, iter_deref->def.bit_size));
          idx_def = &idx_deref->def;
       } else

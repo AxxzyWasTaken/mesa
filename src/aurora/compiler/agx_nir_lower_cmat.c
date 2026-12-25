@@ -2633,11 +2633,16 @@ decode_element(nir_builder *b, nir_function *fn, nir_deref_instr *param,
                nir_deref_instr *ptr, nir_def *idx, nir_def **block,
                nir_def **at)
 {
+   unsigned stride = fn->cmat_decode_stride;
+   if (!stride && param)
+      stride = glsl_get_explicit_size(param->type, true);
+
    nir_def *block_ptr;
-   if (param) {
+   if (stride) {
+      const struct glsl_type *type =
+         param ? param->type : glsl_uint8_t_type();
       nir_deref_instr *d = nir_build_deref_cast(
-         b, &ptr->def, ptr->modes, param->type,
-         glsl_get_explicit_size(param->type, true));
+         b, &ptr->def, ptr->modes, type, stride);
       d = nir_build_deref_ptr_as_array(b, d, nir_u2uN(b, idx, ptr->def.bit_size));
       block_ptr = &d->def;
    } else {
@@ -2676,7 +2681,8 @@ tensor_fast_decode(nir_builder *b, struct nir_calc_tensor_info *info,
                    nir_def **values)
 {
    nir_function *fn = info->decode_fnptr;
-   nir_deref_instr *param = decode_block_deref(fn->impl);
+   nir_deref_instr *param =
+      fn->cmat_decode_stride ? NULL : decode_block_deref(fn->impl);
    unsigned bits = glsl_base_type_bit_size(desc.element_type);
    bool checked = info->clamp_mode != NIR_TENSOR_CLAMP_UNDEFINED;
    nir_def *bs0 = nir_channel(b, info->block_sizes, 0);
