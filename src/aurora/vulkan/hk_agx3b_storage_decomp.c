@@ -429,19 +429,6 @@ image_range_has_compressed_level(const struct hk_image *image,
 }
 
 static bool
-hk_g17p_storage_image_may_alias_buffer(const struct hk_image *image)
-{
-   if (!image)
-      return false;
-   const struct hk_device_memory *mem = image->planes[0].mem;
-   if (!mem)
-      return false;
-   return p_atomic_read(&mem->has_buffer_binding) != 0 ||
-          mem->alias_import || mem->alias_fd ||
-          mem->vk.export_handle_types != 0;
-}
-
-static bool
 entry_has_buf_alias(const struct hk_g17p_storage_dirty_entry *entry)
 {
    return hk_g17p_storage_image_may_alias_buffer(entry->image);

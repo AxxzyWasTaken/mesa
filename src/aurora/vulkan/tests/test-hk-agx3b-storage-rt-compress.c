@@ -5895,6 +5895,365 @@ test_clear_preserve_layout_hidden(void)
    layout_fixture_finish(&f);
 }
 
+static void
+test_render_pack_pure_buffer_pregfx_and_contrasting(void)
+{
+   struct mock_device m;
+   mock_device_init(&m, AGX_CHIP_G17P);
+   VkDevice device = hk_device_to_handle(m.dev);
+
+   VkImageCreateInfo ci = base_storage_rt_info(VK_FORMAT_R16G16B16A16_SFLOAT);
+   VkImage img_h = VK_NULL_HANDLE;
+   assert(hk_CreateImage(device, &ci, NULL, &img_h) == VK_SUCCESS);
+   struct hk_image *img = hk_image_from_handle(img_h);
+   assert(img->g17p_storage_decomp);
+
+   struct hk_device_memory mem = {0};
+   img->planes[0].mem = &mem;
+   img->planes[0].addr = 0x10000000ULL;
+
+   struct hk_image_view iview = {0};
+   vk_object_base_init(&m.dev->vk, &iview.vk.base, VK_OBJECT_TYPE_IMAGE_VIEW);
+   iview.vk.image = &img->vk;
+   iview.vk.base_mip_level = 0;
+   iview.vk.level_count = 1;
+   iview.vk.base_array_layer = 0;
+   iview.vk.layer_count = 1;
+
+   struct hk_render_pack_pass base_pass = {
+      .area = {.offset = {0, 0}, .extent = {256, 256}},
+      .layer_count = 1,
+      .color_count = 1,
+      .layout_proof = true,
+      .att[0] = {
+         .iview = &iview,
+         .image = &img->vk,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_STORE,
+         .layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .samples = 1,
+         .whole_attachment = true,
+         .g17p_storage_decomp = true,
+         .g17p_uncompressed_eot = false,
+      },
+   };
+
+   struct hk_cmd_buffer cb1 = {0}, cb2 = {0}, cb3 = {0};
+   struct hk_cs cs1 = {0}, cs2 = {0}, cs3 = {0};
+   uint8_t link_buf1[64] = {0}, link_buf2[64] = {0};
+   cs1.type = cs2.type = cs3.type = HK_CS_VDM;
+   cs1.stats.cmds = cs2.stats.cmds = cs3.stats.cmds = 1;
+   cs1.cr.width = cs2.cr.width = cs3.cr.width = 256;
+   cs1.cr.height = cs2.cr.height = cs3.cr.height = 256;
+   cs1.cr.whole_attachments = cs2.cr.whole_attachments =
+      cs3.cr.whole_attachments = true;
+   cs1.tib.nr_samples = cs2.tib.nr_samples = cs3.tib.nr_samples = 1;
+   cs1.sync.kind = cs2.sync.kind = cs3.sync.kind = HK_SYNC_GFX;
+
+   cb1.vk.base.device = cb2.vk.base.device = cb3.vk.base.device = &m.dev->vk;
+   cb1.vk.level = cb2.vk.level = cb3.vk.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+   cb1.render_pack.tail = true;
+   cb1.render_pack.tail_has_g17p_storage_dirty = true;
+   cb1.render_pack.terminate = link_buf1;
+   cb1.render_pack.tail_pass = base_pass;
+
+   cb2.render_pack.head = true;
+   cb2.render_pack.head_ended = true;
+   cb2.render_pack.head_stream = &cs2;
+   cb2.render_pack.tail = true;
+   cb2.render_pack.tail_has_g17p_storage_dirty = true;
+   cb2.render_pack.terminate = link_buf2;
+   cb2.render_pack.head_pass = base_pass;
+   cb2.render_pack.tail_pass = base_pass;
+
+   cb3.render_pack.head = true;
+   cb3.render_pack.head_pass = base_pass;
+
+   /* Pure robust-index pre-graphics stream (pre=89, LIBAGX_DRAW_ROBUST_INDEX_JOBS_*):
+    * zero API dispatches, pure buffer-only draw prep. */
+   struct hk_cs bs_pre = {
+      .type = HK_CS_CDM,
+      .robust_index_only = true,
+      .stats.cmds = 1,
+      .stats.calls = 0,
+      .sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+      .sync.robust_index_pre_gfx = true,
+   };
+   assert(hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+
+   /* Verify hk_render_pack_end_cmd() classifies pure robust-index head_pre as safe. */
+   list_inithead(&cb2.control_streams);
+   list_addtail(&bs_pre.node, &cb2.control_streams);
+   list_addtail(&cs2.node, &cb2.control_streams);
+   hk_render_pack_end_cmd(&cb2);
+   assert(cb2.render_pack.head);
+   assert(cb2.render_pack.head_has_pregfx);
+   assert(cb2.render_pack.head_pregfx_g17p_storage_safe);
+   /* Restore tail flag cleared by hk_render_pack_end_cmd() (no terminate bytes). */
+   cb2.render_pack.tail = true;
+   cb2.render_pack.tail_has_g17p_storage_dirty = true;
+   cb2.render_pack.terminate = link_buf2;
+
+   uint16_t tail_req[HK_SYNC_NUM_KINDS] = {0};
+   struct hk_render_pack_run_state run;
+
+   /* 1. Intended win (no FS memory writes): CB1 (compressed STORAGE_BIT RT) +
+    * CB2 (pure robust-index pre_gfx) PACK into one combined render pass. */
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_dirty && !run.has_g17p_storage_buf_alias);
+   assert(hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1) == NULL);
+   assert(hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                        cs1.sync.kind, tail_req, NULL) == NULL);
+
+   /* Same for pure indirect-VDM draw-prep pre_gfx. */
+   struct hk_cs bs_ind = {
+      .type = HK_CS_CDM,
+      .stats.cmds = 1,
+      .stats.calls = 0,
+      .sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+      .sync.indirect_vdm_pre_gfx = true,
+   };
+   assert(hk_render_pack_pre_is_g17p_storage_safe(&bs_ind));
+   assert(hk_render_pack_pre_cs_refusal(&run, &bs_ind, 0, 0, true,
+                                        cs1.sync.kind, tail_req, NULL) == NULL);
+
+   /* 2. Intended win (unordered FS SSBO / VT-feedback buffer write + optional
+    * framebuffer-local attachment barrier): CB1 writes memory without ordering
+    * against CB2's INDEX_INPUT/DRAW_INDIRECT -> STILL PACKS. */
+   cs1.m5_shader_writes_memory = true;
+   cs1.sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   tail_req[util_logbase2(HK_SYNC_GFX_FRAG)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.writes_memory && !run.ordered);
+   assert(hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1) == NULL);
+   assert(hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                        cs1.sync.kind, tail_req, NULL) == NULL);
+   assert(hk_render_pack_pre_cs_refusal(&run, &bs_ind, 0, 0, true,
+                                        cs1.sync.kind, tail_req, NULL) == NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_FRAG)] = 0;
+
+   /* 3. Contrasting workload 1: API compute dispatch or non-buffer / image /
+    * decomp pre-graphics -> STAYS REFUSED at both boundary and pre_cs check. */
+   struct hk_cs api_pre = bs_pre;
+   api_pre.stats.calls = 1;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&api_pre));
+   assert(hk_render_pack_pre_cs_refusal(&run, &api_pre, 0, 0, true,
+                                        cs1.sync.kind, tail_req, NULL) != NULL);
+
+   struct hk_cs img_pre = {
+      .type = HK_CS_CDM,
+      .stats.cmds = 1,
+      .stats.calls = 0,
+      .sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+   };
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&img_pre));
+   const char *why = hk_render_pack_pre_cs_refusal(&run, &img_pre, 0, 0, true,
+                                                   cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+
+   /* hk_render_pack_end_cmd() on promoted/non-buffer pre_gfx clears safe bit. */
+   bs_pre.sync.robust_index_pre_gfx = false;
+   cb2.render_pack.head = true;
+   cb2.render_pack.head_ended = true;
+   cb2.render_pack.head_stream = &cs2;
+   hk_render_pack_end_cmd(&cb2);
+   assert(cb2.render_pack.head_has_pregfx &&
+          !cb2.render_pack.head_pregfx_g17p_storage_safe);
+   why = hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+
+   /* g17p_storage_no_merge / brl_transition / as_build / calls_stream /
+    * gen1_native_* also disqualify pre_gfx. */
+   bs_pre.sync.robust_index_pre_gfx = true;
+   bs_pre.g17p_storage_no_merge = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.g17p_storage_no_merge = false;
+   bs_pre.sync.brl_transition = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.sync.brl_transition = false;
+   bs_pre.as_build = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.as_build = false;
+   bs_pre.calls_stream = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.calls_stream = false;
+   bs_pre.gen1_native_rq = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.gen1_native_rq = false;
+   bs_pre.gen1_native_fragment_rq = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.gen1_native_fragment_rq = false;
+   bs_pre.gen1_native_vertex_rq = true;
+   assert(!hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+   bs_pre.gen1_native_vertex_rq = false;
+   assert(hk_render_pack_pre_is_g17p_storage_safe(&bs_pre));
+
+   /* Merging a non-pure side CDM stream clears robust_index/indirect_vdm flags. */
+   {
+      struct hk_cs dst_cdm = {
+         .cmd = &cb2,
+         .type = HK_CS_CDM,
+         .robust_index_only = true,
+         .sync.kind = HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+         .sync.robust_index_pre_gfx = true,
+         .sync.indirect_vdm_pre_gfx = true,
+      };
+      struct hk_cs side_cdm = {
+         .cmd = &cb2,
+         .type = HK_CS_CDM,
+      };
+      uint8_t dst_buf[64] = {0}, side_buf[64] = {0};
+      dst_cdm.start = dst_cdm.current = dst_buf;
+      dst_cdm.end = dst_buf + sizeof(dst_buf);
+      side_cdm.start = side_cdm.current = side_buf;
+      side_cdm.end = side_buf + sizeof(side_buf);
+      assert(hk_cs_merge_cdm(&dst_cdm, &side_cdm));
+      assert(!dst_cdm.robust_index_only && !dst_cdm.sync.robust_index_pre_gfx &&
+             !dst_cdm.sync.indirect_vdm_pre_gfx);
+      assert(!hk_render_pack_pre_is_g17p_storage_safe(&dst_cdm));
+   }
+
+   /* Re-classify CB2 via hk_render_pack_end_cmd() after restoring safe flag. */
+   cb2.render_pack.head = true;
+   cb2.render_pack.head_ended = true;
+   cb2.render_pack.head_stream = &cs2;
+   hk_render_pack_end_cmd(&cb2);
+   assert(cb2.render_pack.head_has_pregfx &&
+          cb2.render_pack.head_pregfx_g17p_storage_safe);
+   cb2.render_pack.tail = true;
+   cb2.render_pack.tail_has_g17p_storage_dirty = true;
+   cb2.render_pack.terminate = link_buf2;
+
+   /* 4. Contrasting workload 2: compressed STORAGE_BIT RT aliases buffer memory
+    * (including late vkBindBufferMemory after CB1 recording) -> STAYS REFUSED. */
+   p_atomic_set(&mem.has_buffer_binding, 1);
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_dirty && run.has_g17p_storage_buf_alias);
+   why = hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+
+   /* Also refused on alias_import, alias_fd, export_handle_types, and sparse. */
+   p_atomic_set(&mem.has_buffer_binding, 0);
+   mem.alias_import = true;
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_buf_alias);
+   why = hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+   mem.alias_import = false;
+
+   mem.alias_fd = true;
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_buf_alias);
+   mem.alias_fd = false;
+
+   mem.vk.export_handle_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_buf_alias);
+   mem.vk.export_handle_types = 0;
+
+   img->planes[0].mem = NULL;
+   img->vk.create_flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+   assert(hk_g17p_storage_image_may_alias_buffer(img));
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.has_g17p_storage_buf_alias);
+   img->vk.create_flags &= ~VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+   img->planes[0].mem = &mem;
+
+   /* Also refused when a buffer-aliased image sits only in cmd->g17p_storage.dirty
+    * or dormant_dirty (not in tail_pass). */
+   {
+      struct hk_device_memory alias_mem = {0};
+      p_atomic_set(&alias_mem.has_buffer_binding, 1);
+      struct hk_image other_img = {0};
+      other_img.planes[0].mem = &alias_mem;
+      struct hk_g17p_storage_dirty_entry de = {.image = &other_img};
+
+      hk_g17p_storage_cmd_init(&cb1.g17p_storage);
+      util_dynarray_append_typed(&cb1.g17p_storage.dirty,
+                                 struct hk_g17p_storage_dirty_entry, de);
+      hk_render_pack_run_start(&run, &cb1, &cs1);
+      assert(run.has_g17p_storage_buf_alias);
+      util_dynarray_clear(&cb1.g17p_storage.dirty);
+
+      util_dynarray_append_typed(&cb1.g17p_storage.dormant_dirty,
+                                 struct hk_g17p_storage_dirty_entry, de);
+      hk_render_pack_run_start(&run, &cb1, &cs1);
+      assert(run.has_g17p_storage_buf_alias);
+      hk_g17p_storage_cmd_fini(&cb1.g17p_storage);
+   }
+
+   /* Clean CB1 -> CB2 join propagates buf_alias live check into CB3
+    * (with CB3 classified via hk_render_pack_end_cmd(), not hand-set). */
+   struct hk_cs bs_pre3 = bs_pre;
+   list_inithead(&cb3.control_streams);
+   list_addtail(&bs_pre3.node, &cb3.control_streams);
+   list_addtail(&cs3.node, &cb3.control_streams);
+   cb3.render_pack.head = true;
+   cb3.render_pack.head_ended = true;
+   cb3.render_pack.head_stream = &cs3;
+   hk_render_pack_end_cmd(&cb3);
+   assert(cb3.render_pack.head && cb3.render_pack.head_has_pregfx &&
+          cb3.render_pack.head_pregfx_g17p_storage_safe);
+
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(!run.has_g17p_storage_buf_alias);
+   p_atomic_set(&mem.has_buffer_binding, 1);
+   hk_render_pack_run_join(&run, &cb1, &cb2, &cs2);
+   assert(run.has_g17p_storage_buf_alias);
+   why = hk_render_pack_boundary(&run, &cb2, &cb3, &cs3, &cs1);
+   assert(why && strcmp(why, "g17p storage pre-graphics") == 0);
+   p_atomic_set(&mem.has_buffer_binding, 0);
+
+   /* 5. Contrasting workload 3: GPU-generated index / indirect buffer with
+    * barrier FRAGMENT_SHADER/SHADER_WRITE -> INDEX_INPUT | DRAW_INDIRECT. */
+   hk_render_pack_run_start(&run, &cb1, &cs1);
+   assert(run.writes_memory && !run.has_g17p_storage_buf_alias);
+
+   /* (a) Narrowed INDEX_INPUT/INDEX_READ tail barrier (HK_SYNC_GFX_VTX_VB). */
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_VB)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "pre-graphics ordered after render") == 0);
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_VB)] = 0;
+
+   /* (b) DRAW_INDIRECT tail barrier (HK_SYNC_GFX). */
+   tail_req[util_logbase2(HK_SYNC_GFX)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "pre-graphics ordered after render") == 0);
+   tail_req[util_logbase2(HK_SYNC_GFX)] = 0;
+
+   /* (c) Head barrier on CB2 recording VDM prior dep (SHADER_WRITE -> INDEX_INPUT
+    * and execution-only FRAGMENT_SHADER -> INDEX_INPUT). */
+   bs_pre.sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX_MEM;
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "pre-graphics depends on render") == 0);
+   bs_pre.sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "pre-graphics depends on render") == 0);
+   bs_pre.sync.dep[HK_SYNC_VDM].prior = 0;
+
+   /* (d) Ordered boundary (tail_dep / head_dep = HK_M5_MERGE_DEP_ORDERED) with
+    * writes_memory refuses both boundary and pre_cs check. */
+   cb1.render_pack.tail_dep = HK_M5_MERGE_DEP_ORDERED;
+   why = hk_render_pack_boundary(&run, &cb1, &cb2, &cs2, &cs1);
+   assert(why && strcmp(why, "ordered, writes memory") == 0);
+   cb1.render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+   run.ordered = true;
+   why = hk_render_pack_pre_cs_refusal(&run, &bs_pre, 0, 0, true,
+                                       cs1.sync.kind, tail_req, NULL);
+   assert(why && strcmp(why, "pre-graphics after memory write") == 0);
+
+   img->planes[0].mem = NULL;
+   hk_DestroyImage(device, img_h, NULL);
+   mock_device_finish(&m);
+}
+
 int
 main(void)
 {
@@ -5935,5 +6294,6 @@ main(void)
    test_demotion_follows_recent_use();
    test_merged_pass_and_initial_transition_general_decomp();
    test_clear_preserve_layout_hidden();
+   test_render_pack_pure_buffer_pregfx_and_contrasting();
    return 0;
 }

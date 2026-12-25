@@ -1829,7 +1829,49 @@ test_pregfx_and_union_elision(void)
    T("driver pre_cs refused after memory-writing render",
      hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true, HK_SYNC_GFX,
                                    tail_req, post_tail_req) != NULL);
+   pre->sync.robust_index_pre_gfx = true;
+   T("pure robust-index pre_cs allowed after unordered memory-writing render",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
+                                   HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+                                   tail_req, post_tail_req) == NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_FRAG)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   T("pure robust-index pre_cs allowed across local frag barrier after memory write",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
+                                   HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+                                   tail_req, post_tail_req) == NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_FRAG)] = 0;
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_VB)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   T("pure robust-index pre_cs refused when INDEX_INPUT tail barrier orders render",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
+                                   HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+                                   tail_req, post_tail_req) != NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_VB)] = 0;
+   pre->sync.dep[HK_SYNC_VDM].prior = HK_SYNC_GFX;
+   T("pure robust-index pre_cs refused on VDM exec prior dep after memory write",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
+                                   HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+                                   tail_req, post_tail_req) != NULL);
+   pre->sync.dep[HK_SYNC_VDM].prior = 0;
+   hoist.ordered = true;
+   T("pure robust-index pre_cs refused when ordered after memory write",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
+                                   HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+                                   tail_req, post_tail_req) != NULL);
+   hoist.ordered = false;
    hoist.writes_memory = false;
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_MEM)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   T("pure robust-index pre_cs keeps VTX_MEM-only tail barrier eligible when !writes_memory",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
+                                   HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+                                   tail_req, post_tail_req) == NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_MEM)] = 0;
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_UBO)] = HK_SYNC_GFX | HK_SYNC_GFX_MEM;
+   T("pure robust-index pre_cs keeps VTX_UBO-only tail barrier eligible when !writes_memory",
+     hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
+                                   HK_SYNC_GFX | HK_SYNC_GFX_MEM,
+                                   tail_req, post_tail_req) == NULL);
+   tail_req[util_logbase2(HK_SYNC_GFX_VTX_UBO)] = 0;
+   pre->sync.robust_index_pre_gfx = false;
    T("driver pre_cs allowed after attachment-only HK_SYNC_GFX_MEM render",
      hk_render_pack_pre_cs_refusal(&hoist, pre, 0, 0, true,
                                    HK_SYNC_GFX | HK_SYNC_GFX_MEM,

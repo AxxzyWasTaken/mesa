@@ -332,6 +332,7 @@ void hk_g17p_storage_cmd_note_skipped_undef(
    struct hk_cmd_buffer *cmd, struct hk_image *image,
    const VkImageSubresourceRange *range);
 
+bool hk_g17p_storage_image_may_alias_buffer(const struct hk_image *image);
 bool hk_g17p_storage_dep_needs_buf_alias_flush(const struct hk_cmd_buffer *cmd,
                                                const VkDependencyInfo *info);
 
