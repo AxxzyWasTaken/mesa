@@ -983,6 +983,7 @@ if with_tests
          'test/test-agx2-ballot-modifiers.cpp',
          'test/test-agx2-image-acquire.cpp',
          'test/test-agx2-cmat.cpp',
+         'test/test-agx2-level-zero.cpp',
          'test/test-float8.cpp',
          'test/test-agx2-texel-buffer.cpp',
          'test/test-agx3-shared-fence.cpp',

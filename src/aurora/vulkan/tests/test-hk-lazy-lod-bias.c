@@ -187,6 +187,15 @@ binary_bytes(struct hk_api_shader *shader)
    return hk_only_variant(shader)->b.info.binary_size;
 }
 
+/* Main and preamble code, without the constant data before the main program
+ * and the padding that aligns each of them. */
+static unsigned
+code_bytes(struct hk_api_shader *shader)
+{
+   const struct agx_shader_info *info = &hk_only_variant(shader)->b.info;
+   return info->main_size + info->preamble_size;
+}
+
 static void
 count_tex_ops(const nir_shader *nir, unsigned *tex_out, unsigned *txb_out)
 {
@@ -2400,8 +2409,8 @@ test_gen4_immutable_sampler(enum agx_chip chip)
          fixed[op][i] = shader[1];
          fprintf(stderr, "%s %s, sampler %u: %uB (%u IR), loaded %uB (%u IR)\n",
                  agx_chip_name(chip), op ? "level 0" : "sample", i,
-                 binary_bytes(shader[1]), instrs(shader[1]),
-                 binary_bytes(loaded[op]), instrs(loaded[op]));
+                 code_bytes(shader[1]), instrs(shader[1]),
+                 code_bytes(loaded[op]), instrs(loaded[op]));
 
          const bool adds_nothing = i == 0 || (op == 1 && i == 1);
          if (adds_nothing || immediate_level) {
@@ -2412,7 +2421,9 @@ test_gen4_immutable_sampler(enum agx_chip chip)
             }
             /* No sampler of the device changes the code. */
             CHECK(same_code(shader[0], shader[1]));
-            CHECK(binary_bytes(shader[1]) < binary_bytes(loaded[op]));
+            /* AGX2 fragment shaders keep the constant level in 2 bytes of
+             * data before the code, whose padding says nothing about a bias. */
+            CHECK(code_bytes(shader[1]) < code_bytes(loaded[op]));
          } else {
             CHECK(shader[0]->lod_bias_source && !shader[0]->lod_bias_emulating);
             CHECK(shader[1]->lod_bias_emulating);

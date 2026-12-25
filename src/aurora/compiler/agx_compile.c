@@ -12104,12 +12104,16 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
 /* Whether a txl or txf at level zero samples at the explicit immediate level
  * 0 rather than in AGX's implicit-LOD form (AGX_LOD_MODE_AUTO_LOD).
  *
- * AGX2's AUTO_LOD encoding also covers txl(..., 0). AGX3's AUTO form is
- * specifically the fragment derivative form, while Apple's compute and vertex
- * witnesses use the explicit immediate-level encoding. G18G also keeps a
- * fragment txl/txf at level zero explicit (j873). So does every AGX3 encoding
- * for a fragment txl: the native compiler samples level(0.0) at the immediate
- * level, where the implicit form would take the level from the derivatives. */
+ * AGX2's AUTO_LOD takes the level from the derivatives in a fragment shader, so
+ * a txl there needs LOD_MIN. In the other stages, and for txf, AUTO_LOD reads
+ * level 0.
+ *
+ * AGX3's AUTO form is specifically the fragment derivative form, while Apple's
+ * compute and vertex witnesses use the explicit immediate-level encoding. G18G
+ * also keeps a fragment txl/txf at level zero explicit (j873). So does every
+ * AGX3 encoding for a fragment txl: the native compiler samples level(0.0) at
+ * the immediate level, where the implicit form would take the level from the
+ * derivatives. */
 bool
 agx_level_zero_is_explicit(const struct agx_device_key *dev,
                            mesa_shader_stage stage, nir_texop op)
@@ -12117,7 +12121,7 @@ agx_level_zero_is_explicit(const struct agx_device_key *dev,
    if (op != nir_texop_txl && op != nir_texop_txf)
       return false;
    if (dev->encoding == AGX_ISA_ENCODING_AGX2)
-      return false;
+      return stage == MESA_SHADER_FRAGMENT && op == nir_texop_txl;
    return stage != MESA_SHADER_FRAGMENT || agx_is_g18g(dev) ||
           op == nir_texop_txl;
 }
@@ -12363,8 +12367,11 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
       /* The native G17P vertex form carries level zero in the instruction.
        * Keeping NIR's fp32 zero SSA here made texture_sample source 1 two
        * half-registers wide even though the explicit-level IR operand is one,
-       * so validation failed before the packer could select that form. */
-      lod = agx_immediate(0);
+       * so validation failed before the packer could select that form.
+       * AGX2 has no immediate level, so it takes a 16-bit register. */
+      lod = b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX2
+               ? agx_mov_imm(b, 16, 0)
+               : agx_immediate(0);
    }
 
    /* Rectangle textures have one level. Their sampler-bias lowering may

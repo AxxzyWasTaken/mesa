@@ -352,11 +352,12 @@ TEST(M5PackedLOD, LevelZeroIsExplicitWhereNative)
    EXPECT_TRUE(agx_level_zero_is_explicit(&m5, MESA_SHADER_VERTEX, nir_texop_txl));
    EXPECT_TRUE(agx_level_zero_is_explicit(&g17p, MESA_SHADER_VERTEX, nir_texop_txl));
    EXPECT_TRUE(agx_level_zero_is_explicit(&m5, MESA_SHADER_COMPUTE, nir_texop_txf));
-   /* Unchanged: fragment texel fetches on AGX3B/AGX3C, AGX2, and samples that
-    * have no explicit level. */
+   EXPECT_TRUE(agx_level_zero_is_explicit(&g13, MESA_SHADER_FRAGMENT, nir_texop_txl));
+   /* Fragment texel fetches on AGX2/AGX3B/AGX3C, the other AGX2 stages, and
+    * samples that have no explicit level. */
    EXPECT_FALSE(agx_level_zero_is_explicit(&m5, MESA_SHADER_FRAGMENT, nir_texop_txf));
    EXPECT_FALSE(agx_level_zero_is_explicit(&g17p, MESA_SHADER_FRAGMENT, nir_texop_txf));
-   EXPECT_FALSE(agx_level_zero_is_explicit(&g13, MESA_SHADER_FRAGMENT, nir_texop_txl));
+   EXPECT_FALSE(agx_level_zero_is_explicit(&g13, MESA_SHADER_FRAGMENT, nir_texop_txf));
    EXPECT_FALSE(agx_level_zero_is_explicit(&g13, MESA_SHADER_VERTEX, nir_texop_txl));
    EXPECT_FALSE(agx_level_zero_is_explicit(&m5, MESA_SHADER_FRAGMENT, nir_texop_tex));
    EXPECT_FALSE(agx_level_zero_is_explicit(&m5, MESA_SHADER_FRAGMENT, nir_texop_txb));
