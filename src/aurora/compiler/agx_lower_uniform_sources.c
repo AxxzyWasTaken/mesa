@@ -277,11 +277,12 @@ agx_instr_accepts_uniform(enum agx_isa_encoding encoding, enum agx_opcode op,
              size == AGX_SIZE_32 && value < 512 && !(value & 1);
    case AGX_OPCODE_IMAGE_LOAD:
    case AGX_OPCODE_TEXTURE_LOAD:
-      /* AGX3B and AGX3C texel fetches read texture handles directly from
-       * aligned low-file 64-bit uniforms (SMP kind 3), without per-lane copies. */
+      /* AGX3B and AGX3C texel fetches and image loads read texture handles
+       * directly from aligned low-file 64-bit uniforms (SMP kind 3), without
+       * per-lane copies. */
       if ((encoding == AGX_ISA_ENCODING_AGX3B ||
            encoding == AGX_ISA_ENCODING_AGX3C) &&
-          op == AGX_OPCODE_TEXTURE_LOAD && src_index == 3)
+          src_index == 3)
          return !high && !(value & 3) && value <= 252 && size == AGX_SIZE_64;
       /* G17P publishes a dynamic integer LOD through PACK_SMPIR from a GPR;
        * there is no witnessed uniform-file source for that operand.  Keep

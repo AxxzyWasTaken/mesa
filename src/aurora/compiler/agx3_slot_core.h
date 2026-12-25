@@ -187,6 +187,9 @@ struct agx3_slot_instr {
    /* 0 = any slot. Otherwise the round-robin choice is limited to slots
     * 1..max_slot, for an encoding that can only name those slots. */
    uint8_t max_slot;
+   /* Bitmask of slots (bit s-1 for slot s) that round-robin allocation must
+    * not assign to this instruction, without retiring or clearing them. */
+   uint16_t avoid_slots;
    /* Optional source index plus one whose completed producer slot may be
     * recycled for this event. This is a preference, never a new wait: the
     * source's actual generation must already be synchronized by dataflow.

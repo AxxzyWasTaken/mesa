@@ -389,6 +389,8 @@ instrs_equal(const void *_i1, const void *_i2)
       return false;
    if (i1->agx3_tex_coords_staged != i2->agx3_tex_coords_staged)
       return false;
+   if (i1->agx3_inline_stage != i2->agx3_inline_stage)
+      return false;
    if (i1->agx3_cube_scalar_coords != i2->agx3_cube_scalar_coords)
       return false;
    if (i1->agx3_split_coords != i2->agx3_split_coords)
@@ -493,7 +495,8 @@ instr_can_cse(const agx_context *ctx, const agx_instr *I)
       return false;
 
    if (I->agx3_tex_coord_stage || I->agx3_tex_coord_component ||
-       I->agx3_tex_coord_start || I->agx3_tex_coords_staged)
+       I->agx3_tex_coord_start || I->agx3_tex_coords_staged ||
+       I->agx3_inline_stage)
       return false;
 
    agx_foreach_dest(I, d) {
