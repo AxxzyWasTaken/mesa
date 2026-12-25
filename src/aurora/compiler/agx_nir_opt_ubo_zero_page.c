@@ -61,6 +61,7 @@
 #include "util/set.h"
 #include "util/u_dynarray.h"
 #include "util/u_math.h"
+#include "agx_compiler.h"
 #include "agx_nir.h"
 
 #define ZP_PREAMBLE_SLOTS       512u
@@ -2360,8 +2361,232 @@ zp_slow_src_cb(nir_src *src, void *data)
    return zp_mark_before_def(c, src->ssa);
 }
 
+struct zp_pressure_state {
+   nir_function_impl *impl;
+   void *mem_ctx;
+   nir_def **defs;
+   unsigned ssa_alloc;
+   bool valid;
+};
+
+static unsigned
+zp_def_halves(const nir_def *def)
+{
+   const nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const ||
+       instr->type == nir_instr_type_undef ||
+       (instr->type == nir_instr_type_intrinsic &&
+        nir_instr_as_intrinsic(instr)->intrinsic ==
+           nir_intrinsic_load_preamble))
+      return 0;
+
+   return util_next_power_of_two(def->num_components *
+                                 DIV_ROUND_UP(def->bit_size, 16u));
+}
+
+struct zp_live_walk {
+   BITSET_WORD *live;
+   const BITSET_WORD *skip_defs;
+   unsigned ssa_alloc;
+   unsigned halves;
+};
+
 static bool
-zp_try_collapse_group(nir_shader *shader, nir_block *block, nir_instr **instrs,
+zp_walk_src(nir_src *src, void *data)
+{
+   struct zp_live_walk *walk = data;
+   const unsigned idx = src->ssa->index;
+   if (idx >= walk->ssa_alloc)
+      return true;
+   if (walk->skip_defs && BITSET_TEST(walk->skip_defs, idx))
+      return true;
+   if (!BITSET_TEST(walk->live, idx)) {
+      BITSET_SET(walk->live, idx);
+      walk->halves += zp_def_halves(src->ssa);
+   }
+   return true;
+}
+
+static bool
+zp_ensure_pressure_state(struct zp_pressure_state *ps)
+{
+   if (ps->valid)
+      return true;
+
+   if (!ps->mem_ctx)
+      return false;
+
+   /* nir_live_defs_impl() sizes its block worklist from impl->num_blocks and
+    * indexes it by block->index, so block indices must be valid before
+    * computing liveness (especially in NDEBUG builds or after an earlier
+    * collapse splits a block and invalidates metadata). */
+   nir_metadata_require(ps->impl,
+                        nir_metadata_block_index | nir_metadata_live_defs);
+   const unsigned ssa_alloc = ps->impl->ssa_alloc;
+   if (!ssa_alloc)
+      return false;
+
+   ralloc_free(ps->defs);
+   ps->defs = rzalloc_array(ps->mem_ctx, nir_def *, ssa_alloc);
+   if (!ps->defs) {
+      ps->ssa_alloc = 0;
+      return false;
+   }
+   ps->ssa_alloc = ssa_alloc;
+
+   nir_foreach_block(block, ps->impl) {
+      nir_foreach_instr(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (def && def->index < ssa_alloc)
+            ps->defs[def->index] = def;
+      }
+   }
+
+   ps->valid = true;
+   return true;
+}
+
+static bool
+zp_cluster_pressure_ok(struct zp_pressure_state *ps, nir_block *block,
+                       nir_instr **instrs, uint32_t n_instrs,
+                       uint32_t anchor_pos, uint32_t min_span,
+                       uint32_t max_span, const bool *in_loads,
+                       const bool *in_slow, const bool *in_hoist,
+                       struct zp_cluster_load **ordered_loads,
+                       uint32_t total_loads, void *mem_ctx)
+{
+   if (!zp_ensure_pressure_state(ps))
+      return true;
+
+   const unsigned ssa_alloc = ps->ssa_alloc;
+   const unsigned words = BITSET_WORDS(ssa_alloc);
+   BITSET_WORD *live = rzalloc_array(mem_ctx, BITSET_WORD, words);
+   BITSET_WORD *load_defs = rzalloc_array(mem_ctx, BITSET_WORD, words);
+   BITSET_WORD *cluster_defs = rzalloc_array(mem_ctx, BITSET_WORD, words);
+   if (!live || !load_defs || !cluster_defs) {
+      ralloc_free(live);
+      ralloc_free(load_defs);
+      ralloc_free(cluster_defs);
+      return true;
+   }
+
+   /* Scalarized merge PHIs hold all cluster loads simultaneously out of the
+    * fast/slow diamond; account for vector padding on the widest load as well. */
+   unsigned phi_halves = 0;
+   unsigned max_vec_pad = 0;
+   for (uint32_t i = 0; i < total_loads; ++i) {
+      const nir_def *ldef = &ordered_loads[i]->load->def;
+      const unsigned scalar_h =
+         ldef->num_components * DIV_ROUND_UP(ldef->bit_size, 16u);
+      const unsigned vec_h = zp_def_halves(ldef);
+      phi_halves += scalar_h;
+      if (vec_h > scalar_h)
+         max_vec_pad = MAX2(max_vec_pad, vec_h - scalar_h);
+      if (ldef->index < ssa_alloc) {
+         BITSET_SET(load_defs, ldef->index);
+         BITSET_SET(cluster_defs, ldef->index);
+      }
+   }
+   for (uint32_t p = 0; p < n_instrs; ++p) {
+      if (!in_slow[p])
+         continue;
+      const nir_def *def = nir_instr_def(instrs[p]);
+      if (def && def->index < ssa_alloc)
+         BITSET_SET(cluster_defs, def->index);
+   }
+
+   /* Walk 1: original live register-half peak across [min_span, max_span]. */
+   struct zp_live_walk walk = {
+      .live = live,
+      .skip_defs = NULL,
+      .ssa_alloc = ssa_alloc,
+      .halves = 0,
+   };
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, i) {
+      if (i < ssa_alloc && ps->defs[i]) {
+         BITSET_SET(live, i);
+         walk.halves += zp_def_halves(ps->defs[i]);
+      }
+   }
+   nir_if *nif = nir_block_get_following_if(block);
+   if (nif)
+      zp_walk_src(&nif->condition, &walk);
+
+   unsigned orig_span_peak = (max_span >= n_instrs) ? walk.halves : 0;
+   for (uint32_t p = n_instrs; p-- > min_span;) {
+      if (instrs[p]->type != nir_instr_type_phi)
+         nir_foreach_src(instrs[p], zp_walk_src, &walk);
+      if (p < max_span)
+         orig_span_peak = MAX2(orig_span_peak, walk.halves);
+
+      const nir_def *def = nir_instr_def(instrs[p]);
+      if (def && def->index < ssa_alloc && BITSET_TEST(live, def->index)) {
+         BITSET_CLEAR(live, def->index);
+         walk.halves -= zp_def_halves(def);
+      }
+   }
+
+   /* Walk 2: exact live halves carried past the split into post_block,
+    * excluding the cluster's own loads (counted in phi_halves). */
+   memset(live, 0, words * sizeof(BITSET_WORD));
+   walk.halves = 0;
+   walk.skip_defs = load_defs;
+   U_SPARSE_BITSET_FOREACH_SET(&block->live_out, i) {
+      if (i < ssa_alloc && ps->defs[i] && !BITSET_TEST(load_defs, i)) {
+         BITSET_SET(live, i);
+         walk.halves += zp_def_halves(ps->defs[i]);
+      }
+   }
+   if (nif)
+      zp_walk_src(&nif->condition, &walk);
+
+   for (uint32_t p = n_instrs; p-- > anchor_pos;) {
+      if (in_loads[p] || in_slow[p] || in_hoist[p])
+         continue;
+      if (instrs[p]->type != nir_instr_type_phi)
+         nir_foreach_src(instrs[p], zp_walk_src, &walk);
+
+      const nir_def *def = nir_instr_def(instrs[p]);
+      if (def && def->index < ssa_alloc && BITSET_TEST(live, def->index)) {
+         BITSET_CLEAR(live, def->index);
+         walk.halves -= zp_def_halves(def);
+      }
+   }
+   const unsigned live_into_post = walk.halves;
+
+   /* Include pre-split operands consumed inside the diamond (live until the
+    * last load in the slow arm). */
+   walk.skip_defs = cluster_defs;
+   for (uint32_t p = 0; p < n_instrs; ++p) {
+      if (in_loads[p] || in_slow[p])
+         nir_foreach_src(instrs[p], zp_walk_src, &walk);
+   }
+   const unsigned live_into_diamond = walk.halves;
+
+   /* At the end of the slow arm, live_into_post values, all cluster PHI
+    * results, vector load padding, and at least one 64-bit mux pointer (4h)
+    * coexist simultaneously. */
+   const unsigned new_diamond_peak =
+      MAX2(live_into_diamond, live_into_post + phi_halves + max_vec_pad + 4u);
+
+   /* Collapsing saves only zero-page pointer mux ALU instructions without
+    * removing any loads. Allow it freely while live pressure stays inside the
+    * full-occupancy register tier; above that tier, only collapse when doing
+    * so does not raise the span's live-register peak. */
+   const unsigned max_occ_regs =
+      agx_occupancy_for_register_count(0).max_registers;
+
+   const bool ok =
+      new_diamond_peak <= max_occ_regs || new_diamond_peak <= orig_span_peak;
+   ralloc_free(live);
+   ralloc_free(load_defs);
+   ralloc_free(cluster_defs);
+   return ok;
+}
+
+static bool
+zp_try_collapse_group(nir_shader *shader, struct zp_pressure_state *pstate,
+                      nir_block *block, nir_instr **instrs,
                       uint32_t n_instrs, uint32_t first_non_phi_pos,
                       struct hash_table *pos_map,
                       struct zp_cluster_mux *muxes, uint32_t *group_idxs,
@@ -2633,6 +2858,11 @@ zp_try_collapse_group(nir_shader *shader, nir_block *block, nir_instr **instrs,
    }
    assert(load_idx == total_loads);
 
+   if (!zp_cluster_pressure_ok(pstate, block, instrs, n_instrs, anchor_pos,
+                               min_span, max_span, in_loads, in_slow, in_hoist,
+                               ordered_loads, total_loads, mem_ctx))
+      return false;
+
    /* 1. Move any `in_hoist` instructions at/after `anchor_pos` to right before
     *    `anchor_instr` in original relative order. */
    nir_instr *anchor_instr = (anchor_pos < n_instrs) ? instrs[anchor_pos] : NULL;
@@ -2732,13 +2962,16 @@ zp_try_collapse_group(nir_shader *shader, nir_block *block, nir_instr **instrs,
       nir_instr_insert(nir_before_block(post_block), &phi->instr);
    }
 
+   nir_progress(true, pstate->impl, nir_metadata_none);
+   pstate->valid = false;
    *before_out = before_block;
    return true;
 }
 
 static bool
-zp_collapse_one_cluster_in_block(nir_shader *shader, nir_block *block,
-                                 nir_block **before_out)
+zp_collapse_one_cluster_in_block(nir_shader *shader,
+                                 struct zp_pressure_state *pstate,
+                                 nir_block *block, nir_block **before_out)
 {
    uint32_t n_instrs = 0;
    uint32_t first_non_phi_pos = 0;
@@ -2854,7 +3087,7 @@ zp_collapse_one_cluster_in_block(nir_shader *shader, nir_block *block,
          if (gcount < min_needed)
             continue;
 
-         if (zp_try_collapse_group(shader, block, instrs, n_instrs,
+         if (zp_try_collapse_group(shader, pstate, block, instrs, n_instrs,
                                    first_non_phi_pos, pos_map, mux_arr,
                                    group_idxs, gcount, mem_ctx, before_out)) {
             split = true;
@@ -2868,7 +3101,9 @@ zp_collapse_one_cluster_in_block(nir_shader *shader, nir_block *block,
 }
 
 static bool
-zp_collapse_clusters_in_cf_list(nir_shader *shader, struct exec_list *cf_list)
+zp_collapse_clusters_in_cf_list(nir_shader *shader,
+                                struct zp_pressure_state *pstate,
+                                struct exec_list *cf_list)
 {
    if (exec_list_is_empty(cf_list))
       return false;
@@ -2882,7 +3117,8 @@ zp_collapse_clusters_in_cf_list(nir_shader *shader, struct exec_list *cf_list)
       if (node->type == nir_cf_node_block) {
          nir_block *cur = nir_cf_node_as_block(node);
          nir_block *before = NULL;
-         while (zp_collapse_one_cluster_in_block(shader, cur, &before)) {
+         while (zp_collapse_one_cluster_in_block(shader, pstate, cur,
+                                                 &before)) {
             progress = true;
             cur = before;
          }
@@ -2891,17 +3127,20 @@ zp_collapse_clusters_in_cf_list(nir_shader *shader, struct exec_list *cf_list)
             break;
       } else if (node->type == nir_cf_node_if) {
          nir_if *nif = nir_cf_node_as_if(node);
-         progress |= zp_collapse_clusters_in_cf_list(shader, &nif->then_list);
-         progress |= zp_collapse_clusters_in_cf_list(shader, &nif->else_list);
+         progress |=
+            zp_collapse_clusters_in_cf_list(shader, pstate, &nif->then_list);
+         progress |=
+            zp_collapse_clusters_in_cf_list(shader, pstate, &nif->else_list);
          node = nir_cf_node_next(node);
          if (!node)
             break;
       } else if (node->type == nir_cf_node_loop) {
          nir_loop *loop = nir_cf_node_as_loop(node);
-         progress |= zp_collapse_clusters_in_cf_list(shader, &loop->body);
+         progress |=
+            zp_collapse_clusters_in_cf_list(shader, pstate, &loop->body);
          if (nir_loop_has_continue_construct(loop)) {
-            progress |=
-               zp_collapse_clusters_in_cf_list(shader, &loop->continue_list);
+            progress |= zp_collapse_clusters_in_cf_list(
+               shader, pstate, &loop->continue_list);
          }
          node = nir_cf_node_next(node);
          if (!node)
@@ -2926,8 +3165,13 @@ agx_nir_opt_ubo_zero_page_clusters(nir_shader *shader)
          nir_no_progress(impl);
          continue;
       }
+      struct zp_pressure_state pstate = {
+         .impl = impl,
+         .mem_ctx = ralloc_context(NULL),
+      };
       const bool collapsed =
-         zp_collapse_clusters_in_cf_list(shader, &impl->body);
+         zp_collapse_clusters_in_cf_list(shader, &pstate, &impl->body);
+      ralloc_free(pstate.mem_ctx);
       progress |= nir_progress(collapsed, impl,
                                collapsed ? nir_metadata_none
                                          : nir_metadata_all);
