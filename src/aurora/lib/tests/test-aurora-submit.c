@@ -4065,11 +4065,20 @@ test_g18_graphics_scratch(void)
    assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
           sizeof(params));
    assert(!(params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH));
+   assert(!(params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE));
 
    m.info.feat_compat = DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH;
    assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
           sizeof(params));
    assert(params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH);
+   assert(!(params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE));
+
+   m.info.feat_compat = DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH |
+                        DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE;
+   assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+          sizeof(params));
+   assert(params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH);
+   assert(params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE);
    dev.aurora_v2->info.feat_compat = m.info.feat_compat;
 
    struct drm_asahi_cmd_render_g18 cmd;
@@ -4127,6 +4136,42 @@ test_g18_graphics_scratch(void)
           got.tile_staging_16[2] == 0 && got.tile_staging_16[3] == 4 &&
           got.reserved[0] == 0 && got.reserved[1] == 0 &&
           got.reserved[2] == 0 && got.reserved[3] == 0);
+
+   /* Wide render envelope (multi-MRT, 4x MSAA, layered, 32x16 utile) is
+    * forwarded unchanged alongside DRM_AURORA_SUB_G18_RENDER_RESOURCES. */
+   struct drm_asahi_cmd_render_g18 wide = cmd;
+   wide.legacy.legacy.legacy.layers = 4;
+   wide.legacy.legacy.legacy.samples = 4;
+   wide.legacy.legacy.legacy.sample_size_B = 48;
+   wide.legacy.legacy.legacy.utile_width_px = 32;
+   wide.legacy.legacy.legacy.utile_height_px = 16;
+
+   const uint32_t wide_off = dev.aurora_v2->queues[0].prod_bytes;
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &wide, sizeof(wide));
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.kick_calls == 2 && m.executed_count == 2);
+
+   struct drm_aurora_pkt_hdr wphdr;
+   memcpy(&wphdr, ring_buf + wide_off, sizeof(wphdr));
+   assert(wphdr.type == DRM_AURORA_PKT_RENDER);
+   assert(wphdr.size_bytes ==
+          sub_off + sizeof(struct drm_aurora_sub_hdr) +
+             sizeof(struct drm_aurora_g18_render_resources));
+   struct drm_aurora_pkt_render wpkt;
+   memcpy(&wpkt, ring_buf + wide_off + sizeof(wphdr), sizeof(wpkt));
+   assert(wpkt.layers == 4 && wpkt.samples == 4 &&
+          wpkt.sample_size_bytes == 48 && wpkt.utile_width_px == 32 &&
+          wpkt.utile_height_px == 16);
+   struct drm_aurora_sub_hdr wshdr;
+   memcpy(&wshdr, ring_buf + wide_off + sub_off, sizeof(wshdr));
+   assert(wshdr.type == DRM_AURORA_SUB_G18_RENDER_RESOURCES &&
+          wshdr.count == 1 &&
+          wshdr.size_bytes == sizeof(struct drm_aurora_sub_hdr) +
+                                 sizeof(struct drm_aurora_g18_render_resources));
+   struct drm_aurora_g18_render_resources wgot;
+   memcpy(&wgot, ring_buf + wide_off + sub_off + sizeof(wshdr), sizeof(wgot));
+   assert(memcmp(&wgot, &got, sizeof(got)) == 0);
 
    /* Short payload is refused with EINVAL; missing feature with EOPNOTSUPP. */
    memset(&cs, 0, sizeof(cs));

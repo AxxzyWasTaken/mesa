@@ -256,6 +256,15 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_RAY_QUERY_RESOURCES		= 1ULL << 28,
 	DRM_AURORA_FEAT_SPLIT_EMPTY_TILES		= 1ULL << 29,
 	DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS		= 1ULL << 30,
+	/*
+	 * HAL400: DRM_AURORA_SUB_G18_RENDER_RESOURCES is accepted across all
+	 * valid HAL400 render envelopes (samples in {1, 2, 4}, layers >= 1,
+	 * utiles in {(16, 16), (32, 16), (32, 32)}, tile storage up to 128 KiB
+	 * for 1x or 96 KiB for MSAA), not only the narrow single-sample,
+	 * single-layer, 32x32, <= 8 B/sample envelope. Always paired with
+	 * DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH.
+	 */
+	DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE	= 1ULL << 31,
 };
 
 enum drm_aurora_sched_tier {
