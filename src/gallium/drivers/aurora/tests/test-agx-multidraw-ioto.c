@@ -19,6 +19,7 @@
 #include "aurora/lib/agx_vdm_index_list_core.h"
 #include "aurora/lib/agx_vdm_state_core.h"
 #include "aurora/lib/agx_vdm_stream_link_core.h"
+#include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
@@ -110,6 +111,98 @@ create_fs(struct pipe_context *pctx, bool ubo)
    void *fs = pctx->create_fs_state(pctx, &state);
    CHECK(fs);
    return fs;
+}
+
+static void
+store_varying_var(nir_builder *b, gl_varying_slot slot, nir_def *value)
+{
+   nir_variable *var = nir_create_variable_with_location(
+      b->shader, nir_var_shader_out, slot, glsl_vec4_type());
+   nir_store_var(b, var, value, 0xf);
+}
+
+static void *
+create_vs_var0(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "multidraw-ioto VS var0");
+   nir_def *x = nir_u2f32(&b, nir_load_vertex_id(&b));
+   store_varying_var(&b, VARYING_SLOT_POS,
+                     nir_vec4(&b, x, x, nir_imm_float(&b, 0.0f),
+                              nir_imm_float(&b, 1.0f)));
+   store_varying_var(&b, VARYING_SLOT_VAR0, nir_replicate(&b, x, 4));
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+   };
+   void *vs = pctx->create_vs_state(pctx, &state);
+   CHECK(vs);
+   return vs;
+}
+
+static void *
+create_tes(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_TESS_EVAL, &agx_nir_options, "multidraw-ioto TES");
+   b.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
+   b.shader->info.tess.spacing = TESS_SPACING_EQUAL;
+   nir_def *coord = nir_load_tess_coord(&b);
+   nir_def *pos = nir_vec4(&b, nir_channel(&b, coord, 0),
+                           nir_channel(&b, coord, 1), nir_imm_float(&b, 0.0f),
+                           nir_imm_float(&b, 1.0f));
+   store_varying_var(&b, VARYING_SLOT_POS, pos);
+   store_varying_var(&b, VARYING_SLOT_VAR0, pos);
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+   };
+   void *tes = pctx->create_tes_state(pctx, &state);
+   CHECK(tes);
+   return tes;
+}
+
+static void *
+create_gs(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_GEOMETRY, &agx_nir_options, "multidraw-ioto GS");
+   b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+   b.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+   b.shader->info.gs.vertices_in = 3;
+   b.shader->info.gs.vertices_out = 3;
+   b.shader->info.gs.invocations = 1;
+   b.shader->info.gs.active_stream_mask = 1;
+
+   nir_variable *in =
+      nir_variable_create(b.shader, nir_var_shader_in,
+                          glsl_array_type(glsl_vec4_type(), 3, 0), "in");
+   in->data.location = VARYING_SLOT_VAR0;
+   nir_variable *pos = nir_create_variable_with_location(
+      b.shader, nir_var_shader_out, VARYING_SLOT_POS, glsl_vec4_type());
+
+   nir_def *first = nir_load_array_var_imm(&b, in, 0);
+   nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, first, 0), 100.0));
+   for (unsigned v = 0; v < 3; ++v) {
+      nir_def *value = nir_load_array_var_imm(&b, in, v);
+      nir_store_var(&b, pos, value, 0xf);
+      nir_emit_vertex(&b, .stream_id = 0);
+   }
+   nir_end_primitive(&b, .stream_id = 0);
+   nir_pop_if(&b, NULL);
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+   };
+   void *gs = pctx->create_gs_state(pctx, &state);
+   CHECK(gs);
+   return gs;
 }
 
 /* Locate a batch pool BO containing GPU address va and read len bytes. */
@@ -782,6 +875,126 @@ main(void)
       pctx->destroy_query(pctx, ia_q);
       pctx->flush(pctx, NULL, 0);
       if (!g18g) CHECK(!ctx->any_faults); else ctx->any_faults = false;
+
+      /* 7d. Verify nested driver draws (agx_draw_patches /
+       * agx_draw_without_restart) never trigger a mid-draw CDM flush when a
+       * geometry shader is bound, while outer GS draws still roll over. */
+      void *vs_var0 = create_vs_var0(pctx);
+      void *tes = create_tes(pctx);
+      void *gs = create_gs(pctx);
+
+      CHECK(!agx_draw_should_flush_compute_stream(ctx, false));
+      CHECK(agx_draw_should_flush_compute_stream(ctx, true));
+
+      pctx->bind_gs_state(pctx, gs);
+      CHECK(agx_draw_should_flush_compute_stream(ctx, false));
+      CHECK(agx_draw_should_flush_compute_stream(ctx, true));
+
+      ctx->in_tess = true;
+      CHECK(!agx_draw_should_flush_compute_stream(ctx, false));
+      CHECK(!agx_draw_should_flush_compute_stream(ctx, true));
+      ctx->in_tess = false;
+
+      ctx->active_draw_without_restart = true;
+      CHECK(!agx_draw_should_flush_compute_stream(ctx, false));
+      CHECK(!agx_draw_should_flush_compute_stream(ctx, true));
+      ctx->active_draw_without_restart = false;
+
+      if (g18g) {
+         pctx->bind_vs_state(pctx, vs_var0);
+
+         /* Outer GS draw with < 64 KiB remaining in batch->cdm rolls over. */
+         pctx->draw_vbo(pctx, &link_info, 0, NULL, &link_draws[0], 1);
+         CHECK(ctx->batch && ctx->batch->draws == 1 && ctx->batch->cdm.bo);
+         const uint32_t gs_seq = ctx->batch->seqnum;
+         ctx->batch->cdm.end = ctx->batch->cdm.current + 0x1000;
+
+         pctx->draw_vbo(pctx, &link_info, 0, NULL, &link_draws[1], 1);
+         CHECK(ctx->batch && ctx->batch->seqnum != gs_seq &&
+               ctx->batch->draws == 1 && ctx->batch->cdm.bo);
+         const uint8_t *gs_cdm_base = agx_bo_map(ctx->batch->cdm.bo);
+         CHECK(gs_cdm_base && ctx->batch->cdm.current >= gs_cdm_base &&
+               ctx->batch->cdm.current <=
+                  gs_cdm_base + ctx->batch->cdm.bo->size);
+
+         /* Nested agx_draw_without_restart() with GS: start at exactly 64 KiB
+          * remaining so the unroll kernel crosses below 64 KiB before the
+          * nested draw_vbo(); the nested draw must stay in the same batch and
+          * preserve batch->heap. */
+         struct pipe_draw_info restart_info = {
+            .mode = MESA_PRIM_TRIANGLE_STRIP,
+            .index_size = 2,
+            .index.resource = ib,
+            .primitive_restart = true,
+            .restart_index = 0xffffu,
+            .instance_count = 1,
+         };
+         pctx->draw_vbo(pctx, &restart_info, 0, NULL, &link_draws[0], 1);
+         CHECK(ctx->batch && ctx->batch->cdm.bo && ctx->batch->heap != 0);
+         CHECK((size_t)(ctx->batch->cdm.end - ctx->batch->cdm.current) >=
+               0x10000);
+         const uint32_t restart_seq = ctx->batch->seqnum;
+         const unsigned restart_draws = ctx->batch->draws;
+         const uint64_t restart_heap = ctx->batch->heap;
+         struct agx_bo *restart_cdm_bo = ctx->batch->cdm.bo;
+         ctx->batch->cdm.end = ctx->batch->cdm.current + 0x10000;
+
+         pctx->draw_vbo(pctx, &restart_info, 0, NULL, &link_draws[0], 1);
+         CHECK(ctx->batch && ctx->batch->seqnum == restart_seq);
+         CHECK(ctx->batch->cdm.bo == restart_cdm_bo);
+         CHECK(ctx->batch->draws == restart_draws + 1);
+         CHECK(ctx->batch->heap == restart_heap);
+         CHECK((size_t)(ctx->batch->cdm.end - ctx->batch->cdm.current) <
+               0x10000);
+         CHECK(!ctx->active_draw_without_restart);
+
+         pctx->flush(pctx, NULL, 0);
+         ctx->any_faults = false;
+
+         /* Nested agx_draw_patches() with TES + GS: start at exactly 64 KiB
+          * remaining so the tessellation kernels cross below 64 KiB before the
+          * nested draw_vbo(); the nested draw must stay in the same batch and
+          * preserve both batch->heap and batch->uniforms.tess_params. */
+         pctx->set_patch_vertices(pctx, 3);
+         pctx->set_tess_state(pctx, (float[]){2, 2, 2, 2}, (float[]){2, 2});
+         pctx->bind_tes_state(pctx, tes);
+         struct pipe_draw_info patch_info = {
+            .mode = MESA_PRIM_PATCHES,
+            .instance_count = 1,
+         };
+         pctx->draw_vbo(pctx, &patch_info, 0, NULL, &link_draws[0], 1);
+         CHECK(ctx->batch && ctx->batch->cdm.bo && ctx->batch->heap != 0 &&
+               ctx->batch->uniforms.tess_params != 0);
+         CHECK((size_t)(ctx->batch->cdm.end - ctx->batch->cdm.current) >=
+               0x10000);
+         const uint32_t tess_seq = ctx->batch->seqnum;
+         const unsigned tess_draws = ctx->batch->draws;
+         const uint64_t tess_heap = ctx->batch->heap;
+         const uint64_t prev_tess_params = ctx->batch->uniforms.tess_params;
+         struct agx_bo *tess_cdm_bo = ctx->batch->cdm.bo;
+         ctx->batch->cdm.end = ctx->batch->cdm.current + 0x10000;
+
+         pctx->draw_vbo(pctx, &patch_info, 0, NULL, &link_draws[0], 1);
+         CHECK(ctx->batch && ctx->batch->seqnum == tess_seq);
+         CHECK(ctx->batch->cdm.bo == tess_cdm_bo);
+         CHECK(ctx->batch->draws == tess_draws + 1);
+         CHECK(ctx->batch->heap == tess_heap);
+         CHECK(ctx->batch->uniforms.tess_params != 0 &&
+               ctx->batch->uniforms.tess_params != prev_tess_params);
+         CHECK((size_t)(ctx->batch->cdm.end - ctx->batch->cdm.current) <
+               0x10000);
+         CHECK(!ctx->in_tess);
+
+         pctx->bind_tes_state(pctx, NULL);
+         pctx->flush(pctx, NULL, 0);
+         ctx->any_faults = false;
+      }
+
+      pctx->bind_gs_state(pctx, NULL);
+      pctx->bind_vs_state(pctx, vs_plain);
+      pctx->delete_gs_state(pctx, gs);
+      pctx->delete_tes_state(pctx, tes);
+      pctx->delete_vs_state(pctx, vs_var0);
    }
 
    /* Suppress unused warning on non-G18G */

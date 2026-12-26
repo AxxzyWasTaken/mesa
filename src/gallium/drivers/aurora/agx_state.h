@@ -1759,6 +1759,23 @@ agx_dirty_all(struct agx_context *ctx)
       ctx->stage[i].dirty = ~0;
 }
 
+/* Whether agx_draw_vbo() should roll over a nearly-full compute stream before
+ * emitting draw kernels. Nested driver draws from agx_draw_patches()
+ * (ctx->in_tess) and agx_draw_without_restart()
+ * (ctx->active_draw_without_restart) must stay in the outer draw's batch so
+ * batch->uniforms.tess_params and batch->heap remain valid; the outer draw has
+ * already ensured 64 KiB of compute-stream headroom. */
+static inline bool
+agx_draw_should_flush_compute_stream(const struct agx_context *ctx,
+                                     bool needs_ia_update)
+{
+   const bool nested = ctx->in_tess || ctx->active_draw_without_restart;
+   if (nested)
+      return false;
+
+   return needs_ia_update || ctx->stage[MESA_SHADER_GEOMETRY].shader != NULL;
+}
+
 static inline void
 agx_dirty_reset_graphics(struct agx_context *ctx)
 {

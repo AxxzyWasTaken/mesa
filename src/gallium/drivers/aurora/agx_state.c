@@ -23902,9 +23902,12 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    if (unlikely(!batch))
       return;
 
-   /* Before anything of this draw is in the batch */
+   /* Before anything of this draw is in the batch. Nested driver draws from
+    * agx_draw_patches() and agx_draw_without_restart() stay in the outer
+    * draw's batch (which already ensured 64 KiB of CDM headroom) so
+    * batch->uniforms.tess_params and batch->heap remain valid. */
    const bool needs_ia_update = agx_draw_needs_ia_update(ctx);
-   if (unlikely((needs_ia_update || ctx->stage[MESA_SHADER_GEOMETRY].shader) &&
+   if (unlikely(agx_draw_should_flush_compute_stream(ctx, needs_ia_update) &&
                 agx_m5_compute_stream_full(batch))) {
       agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
       batch = agx_get_batch(ctx);
