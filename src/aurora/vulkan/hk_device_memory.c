@@ -7,6 +7,7 @@
 #include "hk_device_memory.h"
 
 #include "hk_device.h"
+#include "hk_descriptor_set.h"
 #include "hk_agx3b_storage_decomp.h"
 #include "hk_buffer.h"
 #include "hk_queue.h"
@@ -1301,8 +1302,10 @@ hk_FlushMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount,
       flushed = true;
    }
 
-   if (flushed)
+   if (flushed) {
       util_post_flush_fence();
+      hk_desc_clear_unfence_flush();
+   }
 
    return VK_SUCCESS;
 }

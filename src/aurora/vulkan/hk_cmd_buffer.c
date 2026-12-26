@@ -2988,8 +2988,12 @@ hk_cmd_buffer_publish_root_uploads(struct hk_cmd_buffer *cmd,
             cleaned = true;
          }
       }
-      if (cleaned)
+      if (cleaned) {
          util_post_flush_fence();
+         hk_desc_clear_unfence_flush();
+      } else {
+         hk_desc_drain_flush_fence();
+      }
       return;
    }
 
@@ -3123,10 +3127,13 @@ hk_cmd_buffer_publish_cached_uploads(struct hk_cmd_buffer *cmd)
       }
    }
    cleaned |= hk_ioto_arena_clean(cmd);
-   if (!cleaned)
+   if (!cleaned) {
+      hk_desc_drain_flush_fence();
       return false;
+   }
 
    util_post_flush_fence();
+   hk_desc_clear_unfence_flush();
    return true;
 }
 
@@ -3600,6 +3607,7 @@ hk_EndCommandBuffer(VkCommandBuffer commandBuffer)
     * any address embedded in the command streams. */
    const bool fenced = hk_cmd_buffer_publish_cached_uploads(cmd);
    hk_cmd_buffer_publish_root_uploads(cmd, fenced);
+   hk_desc_drain_flush_fence();
    hk_cmd_buffer_end_alias_sites(cmd);
    hk_cmd_buffer_end_sparse_sites(cmd);
    const bool eager_lazy_twin_patch =
@@ -5875,6 +5883,7 @@ hk_bind_descriptor_sets(struct hk_cmd_buffer *cmd,
       if (!same_set) {
          binding_changed = true;
          if (set != NULL) {
+            hk_descriptor_set_flush_uncleaned(set);
             const uint32_t seq = p_atomic_read(&set->update_seq);
             const uint64_t set_addr = hk_descriptor_set_addr(set);
             non_dynbuf_root_changed |= desc->root.sets[s] != set_addr;

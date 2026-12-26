@@ -10,6 +10,7 @@
 #include "agx_bo.h"
 #include "agx_device.h"
 #include "hk_cmd_buffer.h"
+#include "hk_descriptor_set.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_frame_anatomy.h"
@@ -723,6 +724,7 @@ hk_SetEvent(VkDevice device, VkEvent _event)
 {
    VK_FROM_HANDLE(hk_device, dev, device);
    VK_FROM_HANDLE(hk_event, event, _event);
+   hk_desc_drain_flush_fence();
    hk_event_host_write(dev, event, true);
    return VK_SUCCESS;
 }

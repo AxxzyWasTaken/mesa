@@ -26,6 +26,7 @@
 #include "libagx_shaders.h"
 #include "decode.h"
 #include "hk_cmd_buffer.h"
+#include "hk_descriptor_set.h"
 #include "hk_draw_coverage.h"
 #include "hk_agx3_ioto_program_core.h"
 #include "hk_compute_pair.h"
@@ -3107,6 +3108,11 @@ hk_QueueSubmit2(VkQueue _queue, uint32_t submitCount,
    struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
    struct hk_device *dev = hk_queue_device(queue);
 
+   /* Complete any deferred descriptor dc civac issued on this thread (for
+    * example UPDATE_AFTER_BIND writes or updates to reusable command buffers)
+    * on this PE before handing the submission off to the queue/kernel. */
+   hk_desc_drain_flush_fence();
+
    if (hk_queue_admits_at_entry(dev)) {
       if (vk_device_is_lost(&dev->vk))
          return VK_ERROR_DEVICE_LOST;
@@ -3153,6 +3159,10 @@ hk_QueueBindSparse(VkQueue _queue, uint32_t bindInfoCount,
    VK_FROM_HANDLE(vk_queue, vk_queue, _queue);
    struct hk_queue *queue = container_of(vk_queue, struct hk_queue, vk);
    struct hk_device *dev = hk_queue_device(queue);
+
+   /* Drain any deferred descriptor dc civac on this PE before signaling
+    * sparse bind semaphores that may release waiting GPU submissions. */
+   hk_desc_drain_flush_fence();
 
    if (hk_queue_admits_at_entry(dev)) {
       if (vk_device_is_lost(&dev->vk))
@@ -6928,6 +6938,7 @@ hk_submit_materialize_rt_stacks(struct hk_device *dev,
       util_flush_inval_range_no_fence(ioto_map, (size_t)count * ioto_stride);
       util_flush_inval_range_no_fence(stream_map, (size_t)count * stream_stride);
       util_post_flush_fence();
+      hk_desc_clear_unfence_flush();
    }
 
    out->count = count;
@@ -15910,6 +15921,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       if (root_map && root_off > 0)
          util_flush_inval_range_no_fence(root_map, root_off);
       util_post_flush_fence();
+      hk_desc_clear_unfence_flush();
    }
 
    if (trace) {
@@ -17532,6 +17544,7 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
                      if (pre_cached) {
                         util_flush_inval_range_no_fence(pre_map, pre_total_bytes);
                         util_post_flush_fence();
+                        hk_desc_clear_unfence_flush();
                      }
                      queue->rpack.pre_bo = pre_bo;
                   } else if (pre_bo) {
@@ -17611,8 +17624,10 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
    }
    if (written) {
       __sync_synchronize();
-      if (util_has_cache_ops())
+      if (util_has_cache_ops()) {
          util_post_flush_fence();
+         hk_desc_clear_unfence_flush();
+      }
    }
 
    if (!run_count)
@@ -19107,6 +19122,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       prev_external_wait =
          hk_queue_begin_pending_wait(&queue->drm.pending_external_wait_point);
    }
+   hk_desc_drain_flush_fence();
    VkResult result = queue_submit(dev, queue, effective_submit,
                                   effective_submit_flags, &untouched);
    queue->force_full_agx2_barriers = false;
