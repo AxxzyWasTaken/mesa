@@ -4826,6 +4826,32 @@ TEST_F(Optimizer, FoldsIdenticalArmIcmpselAndConstMovImmPredicate)
    ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
 }
 
+TEST_F(Optimizer, Agx3DerivativesKeepExplicitWidening)
+{
+   for (auto chip : {AGX_CHIP_G16G, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (bool dy : {false, true}) {
+         for (bool widen : {false, true}) {
+            agx_builder *b = agx_test_builder(mem_ctx);
+            struct agx_shader_key key = {};
+            agx_device_key_set_target(&key.dev, chip);
+            b->shader->key = &key;
+
+            agx_index x = agx_preload(b, widen ? hx : wx);
+            agx_index word = agx_temp(b->shader, AGX_SIZE_32);
+            agx_fmov_to(b, word, x);
+            agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+            agx_instr *I = dy ? agx_dfdy_to(b, dst, word)
+                              : agx_dfdx_to(b, dst, word);
+            agx_unit_test(b, dst);
+
+            agx_optimize_and_dce(b->shader);
+            EXPECT_EQ(I->src[0].size, AGX_SIZE_32);
+            EXPECT_TRUE(agx_is_equiv(I->src[0], widen ? word : x));
+         }
+      }
+   }
+}
+
 TEST_F(Optimizer, Agx3SrsqrtGuardsModifierImmediateSaturateAndNarrow)
 {
    struct Target {

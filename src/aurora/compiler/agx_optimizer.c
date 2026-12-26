@@ -445,6 +445,14 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
             continue;
       }
 
+      /* AGX3 derivatives use a single width for the source and result.
+       * Keep the conversion before a word derivative of a half value.
+       */
+      if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+          (ins->op == AGX_OPCODE_DFDX || ins->op == AGX_OPCODE_DFDY) &&
+          src.size != def->src[0].size)
+         continue;
+
       /* The reciprocal square root takes one width for source and result
        * (agx3_alu_hrsqrt and agx3_alu_f32rsqrt_mod). Folding an f16 widening
        * into an f32 rsqrt would leave a half register feeding a word result,
