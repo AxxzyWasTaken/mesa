@@ -36359,6 +36359,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
 
       bool guarded_zero = false;
       NIR_PASS(guarded_zero, nir, agx_nir_opt_guard_zero_blend);
+      NIR_PASS(guarded_zero, nir, agx_nir_opt_guard_zero_product);
       if (guarded_zero) {
          NIR_PASS(_, nir, nir_opt_copy_prop);
          NIR_PASS(_, nir, nir_opt_dce);

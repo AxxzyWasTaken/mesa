@@ -655,6 +655,7 @@ bool agx_nir_fold_aligned_masks(struct nir_shader *shader);
 bool agx_nir_guard_uniform_blend(struct nir_shader *shader);
 bool agx_nir_opt_guard_mix(struct nir_shader *shader);
 bool agx_nir_opt_guard_zero_blend(struct nir_shader *shader);
+bool agx_nir_opt_guard_zero_product(struct nir_shader *shader);
 bool agx_nir_opt_preamble_flag_ifs(struct nir_shader *shader);
 bool agx_nir_join_volume_writes(struct nir_shader *shader);
 bool agx_nir_opt_shared_tile_bounds(struct nir_shader *shader);
