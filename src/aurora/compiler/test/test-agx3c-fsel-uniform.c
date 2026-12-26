@@ -163,37 +163,46 @@ main(void)
       }
    }
 
-   /* Shapes outside the witnessed ones are refused. */
-   static const struct witness refused[] = {
-      /* both comparands uniform */
+   /* Generalized uniform combinations now encoded natively on AGX3C/AGX3D. */
+   static const struct witness generalized[] = {
       {"u2 < u4 ? r6 : r8", 0, false,
        {{U, 2, N}, {U, 4, N}, {R, 6, N}, {R, 8, N}}, true, 1, NULL},
-      /* a uniform first comparand beside a register: callers exchange it */
       {"u2 < r4 ? r6 : r8", 0, false,
        {{U, 2, N}, {R, 4, N}, {R, 6, N}, {R, 8, N}}, true, 1, NULL},
-      /* a uniform first comparand against zero, other than equality */
       {"u2 < 0.0 ? r6 : r8", 0, false,
        {{U, 2, N}, {I, 0, N}, {R, 6, N}, {R, 8, N}}, true, 1, NULL},
-      /* a uniform first comparand against an immediate other than zero */
       {"u2h == 2.0 ? r6 : r8", 0, false,
        {{U16, 2, N}, {I, 32, N}, {R, 6, N}, {R, 8, N}}, true, 0, NULL},
       {"u2 == 2.0 ? r6 : r8", 0, false,
        {{U, 2, N}, {I, 32, N}, {R, 6, N}, {R, 8, N}}, true, 0, NULL},
-      /* a uniform first comparand selecting an immediate (fseli32) */
       {"u2 == 0.0 ? 1 : r8", 0, false,
        {{U, 2, N}, {I, 0, N}, {I, 1, N}, {R, 8, N}}, true, 0, NULL},
-      /* two uniform selects beside a register comparand */
       {"r2 < r4 ? u6 : u8", 0, false,
        {{R, 2, N}, {R, 4, N}, {U, 6, N}, {U, 8, N}}, true, 1, NULL},
+      {"r2 < u4 ? u6 : u8", 0, false,
+       {{R, 2, N}, {U, 4, N}, {U, 6, N}, {U, 8, N}}, true, 1, NULL},
+      {"r2 < r4 ? u6 : 0.0", 0, false,
+       {{R, 2, N}, {R, 4, N}, {U, 6, N}, {I, 0, N}}, false, 1, NULL},
+   };
+   for (unsigned i = 0; i < sizeof(generalized) / sizeof(generalized[0]); ++i) {
+      struct agx3_fsel32_gpu1_desc d;
+      uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
+      if (!describe(&generalized[i], &d) ||
+          !agx3_alu_fcmp_select32_gpu1(&d, bytes, &len)) {
+         fprintf(stderr, "%s: refused, expected native encoding\n",
+                 generalized[i].name);
+         failures++;
+      }
+   }
+
+   /* Invalid operand shapes must stay refused. */
+   static const struct witness refused[] = {
       /* a uniform with a lifetime hint */
       {"r2 < u4 ? r6 : r8 (hinted)", 0, false,
        {{R, 2, N}, {U, 4, C}, {R, 6, N}, {R, 8, N}}, true, 1, NULL},
       /* an unaligned 32-bit uniform */
       {"r2 < u5 ? r6 : r8", 0, false,
        {{R, 2, N}, {U, 5, N}, {R, 6, N}, {R, 8, N}}, true, 1, NULL},
-      /* a uniform selected operand in fself32 */
-      {"r2 < r4 ? u6 : 0.0", 0, false,
-       {{R, 2, N}, {R, 4, N}, {U, 6, N}, {I, 0, N}}, false, 1, NULL},
    };
    for (unsigned i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i) {
       struct agx3_fsel32_gpu1_desc d;

@@ -8922,6 +8922,9 @@ agx3c_fsel16_imm_encodable(const agx_context *ctx, const agx_instr *I)
        I->dest[0].size != AGX_SIZE_16 || agx_channels(I->dest[0]) != 1)
       return false;
 
+   if (agx3c_fcmpsel_native_uniform(ctx, I))
+      return true;
+
    for (unsigned s = 0; s < 4; ++s) {
       if (I->src[s].abs || I->src[s].neg || I->src[s].memory ||
           agx_channels(I->src[s]) != 1)

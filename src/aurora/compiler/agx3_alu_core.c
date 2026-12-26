@@ -6901,61 +6901,11 @@ agx3_alu_fcmp_select32_gpu1(const struct agx3_fsel32_gpu1_desc *d,
    const unsigned uniforms = uniform[0] | uniform[1] << 1 |
                              uniform[2] << 2 | uniform[3] << 3;
 
-   /* Native G17G fragments compare a uniform against a register
-    * and select a minifloat or a register: fself32 with f19 = the uniform
-    * half and f25 = 3, conditions 5 and 6, no lifetime hints on the
-    * uniform (16 Minecraft terrain/entity witnesses, asserted in the M5
-    * instruction test). */
-   const bool fself_uniform_cmp0 =
-      uniforms == 1 && !d->cmp0_16 && d->cmp0 < 256 && !d->cmp1_immediate &&
-      !d->cmp1_16 &&
-      !d->sel_integer && d->sel_immediate[0] && !d->sel_immediate[1] &&
-      (d->condition == 5 || d->condition == 6);
-
-   /* The M5 native compiler reads the uniform file from every operand slot.
-    * Its fragment and compute programs carry these uniforms, beside registers
-    * or immediates in the other slots (encodings in
-    * test-agx3c-fsel-uniform.c):
-    *
-    *   fseli32  r op u  ? r : r   f40 = 3, f34; a 16- or 32-bit uniform
-    *   fseli32  r op r  ? u : r   f57 = 3, f51; also r op #0 ? u : r
-    *   fseli32  r op r  ? r : u   f71 = 3, f65; also r op r ? # : u
-    *   fseli32  r op #0 ? u : u   two distinct uniforms
-    *   fseli32  r op u  ? u : r,  r op u ? r : u, also as a tied min/max
-    *   fseli32  u == #0 ? r : r   f23 = 3, f17
-    *   fself32  r op u  ? # : r,  r op u ? r : #,  r op # ? # : u
-    *
-    * Other uniform combinations are refused. */
-   bool uniform_form;
-   switch (uniforms) {
-   case 0:
-      uniform_form = true;
-      break;
-   case 1:
-      /* u == #0: the only immediate the native compiler compares a uniform
-       * first comparand against is zero. */
-      uniform_form = fself_uniform_cmp0 ||
-                     (d->cmp1_immediate && d->cmp1 == 0 && !imm[2] &&
-                      !imm[3] && d->condition == 0);
-      break;
-   case 2:
-      uniform_form = !(imm[2] && imm[3]);
-      break;
-   case 8:
-      uniform_form = !fself || d->cmp1_immediate;
-      break;
-   case 12:
-      uniform_form = d->cmp1_immediate;
-      break;
-   case 4: case 6: case 10:
-      uniform_form = !fself;
-      break;
-   default:
-      uniform_form = false;
-      break;
-   }
-   /* Beside a uniform elsewhere the first comparand is a 32-bit register. */
-   if (!uniform_form || (uniforms > 1 && d->cmp0_16))
+   /* Both AGX3C (fseli32 ep4 / fself32 ep4) and AGX3D (fseli32 ep9 /
+    * fself32 ep8) carry independent 9-bit uniform operand fields on all four
+    * slots (cmp0, cmp1, sel0, sel1). Keep the tied-minmax / immediate guards
+    * already enforced above. */
+   if (uniforms && fself && imm[2] && imm[3])
       return false;
 
    for (unsigned i = 0; i < 4; ++i) {
@@ -7231,8 +7181,6 @@ agx3_alu_fcmp_select16_gpu1(const struct agx3_fsel32_gpu1_desc *d,
                             uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
    if (!d || !out || !len || d->dest >= 256 || (d->wait_mask & ~0xffu) ||
-       d->cmp0_uniform || d->cmp1_uniform || d->sel_uniform[0] ||
-       d->sel_uniform[1] ||
        (d->condition != 0 && d->condition != 1 && d->condition != 2 &&
         d->condition != 5 && d->condition != 6 &&
         !agx3_gpu1_tied_minmax(d, true)))
@@ -7241,49 +7189,46 @@ agx3_alu_fcmp_select16_gpu1(const struct agx3_fsel32_gpu1_desc *d,
    const uint16_t src[4] = {d->cmp0, d->cmp1, d->sel[0], d->sel[1]};
    const bool imm[4] = {false, d->cmp1_immediate, d->sel_immediate[0],
                         d->sel_immediate[1]};
+   const bool uniform[4] = {d->cmp0_uniform, d->cmp1_uniform,
+                            d->sel_uniform[0], d->sel_uniform[1]};
    const enum agx3_alu_hint hints[4] = {d->cmp0_hint, d->cmp1_hint,
                                         d->sel_hint[0], d->sel_hint[1]};
+   const unsigned uniforms = uniform[0] | uniform[1] << 1 |
+                             uniform[2] << 2 | uniform[3] << 3;
 
-   /*
-    * The second comparand may also be a 16-bit register, which the
-    * comparison widens: f41, its width, drops to 1. Apple puts the float
-    * first and the half second, reversing the relation when the source had
-    * them the other way (applegpu_g18g/g17g, g18ref-out/probe/m6-alu-sel and
-    * m6-alu-hints):
-    *
-    *   (a != float(h)) ? 1 : 0   fseli16 h2 = ^r1 == h4 ? #0 : #1   f41 = 1
-    *   (float(h) != b) ? 1 : 0   the same instruction, operands exchanged
-    *   uint(float(h) >= b)       fseli16 h2 = ^r1 <= h4 ? #1 : #0; clr h3
-    *   ... with h reused         f42 = 1, h's cache hint
-    *
-    * Native float/half selects with a live half comparand also use odd
-    * halves (f33 = 5, f41 = 1, f42 = 1). Only full-width comparands need
-    * even half-register indices; selected values may likewise use either
-    * half independently.
-    */
    if (d->cmp1_16 && d->cmp1_immediate)
       return false;
    const bool half[4] = {d->cmp0_16, d->cmp1_16, true, true};
    for (unsigned i = 0; i < 4; ++i) {
-
+      if (uniform[i]) {
+         if (imm[i] || src[i] >= 512 || (!half[i] && (src[i] & 1)) ||
+             hints[i] != AGX3_ALU_HINT_NONE)
+            return false;
+         continue;
+      }
       if (src[i] >= 256 || (!imm[i] && !half[i] && (src[i] & 1)) ||
           (unsigned)hints[i] > AGX3_ALU_HINT_CACHE ||
           (imm[i] && hints[i] != AGX3_ALU_HINT_NONE))
          return false;
    }
 
+   unsigned kind[4];
+   for (unsigned i = 0; i < 4; ++i)
+      kind[i] = uniform[i] ? 3 : imm[i] ? 1 : 2;
+
    const struct agx3_field_kv base[] = {
-      {9, 2}, {10, 1}, {23, 2}, {24, d->cmp0_16 ? 1 : 2},
-      {40, imm[1] ? 1 : 2}, {41, d->cmp1_16 ? 1 : 2},
-      {57, imm[2] ? 1 : 2}, {58, 1},
-      {71, imm[3] ? 1 : 2}, {72, 1},
+      {9, 2}, {10, 1}, {23, kind[0]}, {24, d->cmp0_16 ? 1 : 2},
+      {40, kind[1]}, {41, d->cmp1_16 ? 1 : 2},
+      {57, kind[2]}, {58, 1},
+      {71, kind[3]}, {72, 1},
       {76, 3}, {77, 75},
    };
    struct agx3_field_kv fields[23] = {
-      {2, d->dest}, {11, d->dest_cache}, {16, src[0]},
-      {imm[1] ? 32 : 33, src[1]},
-      {imm[2] ? 49 : 50, src[2]},
-      {imm[3] ? 63 : 64, src[3]},
+      {2, d->dest}, {11, d->dest_cache},
+      {15 + kind[0] - 1, src[0]},
+      {32 + kind[1] - 1, src[1]},
+      {49 + kind[2] - 1, src[2]},
+      {63 + kind[3] - 1, src[3]},
       {86, d->condition},
    };
    static const uint16_t cache[] = {25, 42, 59, 73};
@@ -7297,6 +7242,11 @@ agx3_alu_fcmp_select16_gpu1(const struct agx3_fsel32_gpu1_desc *d,
    }
    for (unsigned i = 0; i < 8; ++i)
       fields[n++] = (struct agx3_field_kv){78 + i, !!(d->wait_mask & (1u << i))};
+   if (uniforms) {
+      return agx3_bind_compose_shortest(
+         AGX_ISA_ENCODING_AGX3C, AGX3_MN_fseli16, 0, 8, base,
+         sizeof(base) / sizeof(base[0]), fields, n, out, len);
+   }
    return agx3_bind_compose_ep_range(
       AGX_ISA_ENCODING_AGX3C, AGX3_MN_fseli16, 0, 15, -1, 0, false, base,
       sizeof(base) / sizeof(base[0]), fields, n, out, len);

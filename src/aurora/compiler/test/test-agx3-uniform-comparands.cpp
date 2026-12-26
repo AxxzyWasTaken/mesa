@@ -773,25 +773,30 @@ TEST_F(AGX3UniformComparands, M5FloatSelectCopiesOutsideTheForms)
       agx_instr *sel = NULL;
       unsigned copies = 1;
       switch (shape) {
-      case 0: /* u2 < u4: the second comparand stays, the first is copied */
+      case 0: /* u2 < u4: both uniform comparands stay in place */
          sel = agx_fcmpsel_to(b, d, agx_uniform(2, AGX_SIZE_32),
                               agx_uniform(4, AGX_SIZE_32), r, t, AGX_FCOND_LT);
+         copies = 0;
          break;
-      case 1: /* r < t ? u6 : u8: one selected uniform stays */
+      case 1: /* r < t ? u6 : u8: both selected uniforms stay in place */
          sel = agx_fcmpsel_to(b, d, r, t, agx_uniform(6, AGX_SIZE_32),
                               agx_uniform(8, AGX_SIZE_32), AGX_FCOND_LT);
+         copies = 0;
          break;
-      case 2: /* a negated uniform */
+      case 2: /* a negated uniform: still materialized */
          sel = agx_fcmpsel_to(b, d, r, agx_neg(agx_uniform(4, AGX_SIZE_32)),
                               r, t, AGX_FCOND_LT);
+         copies = 1;
          break;
-      case 3: /* a 16-bit result */
+      case 3: /* a 16-bit result with a uniform comparand: stays in place */
          sel = agx_fcmpsel_to(b, d, r, agx_uniform(4, AGX_SIZE_16), r, t,
                               AGX_FCOND_LT);
+         copies = 0;
          break;
-      case 4: /* min(u2, r): a tied min/max keeps all of its uniforms or none */
+      case 4: /* min(u2, r): tied min/max keeps its uniform pair in place */
          sel = agx_fcmpsel_to(b, d, agx_uniform(2, AGX_SIZE_32), r,
                               agx_uniform(2, AGX_SIZE_32), r, AGX_FCOND_LTN);
+         copies = 0;
          break;
       }
       agx_unit_test(b, sel->dest[0]);
@@ -799,11 +804,11 @@ TEST_F(AGX3UniformComparands, M5FloatSelectCopiesOutsideTheForms)
       EXPECT_EQ(uniform_copies(b->shader), copies) << shape;
       if (shape == 0) {
          EXPECT_EQ(sel->src[0].type, AGX_INDEX_UNIFORM);
-         EXPECT_EQ(sel->src[1].type, AGX_INDEX_NORMAL);
+         EXPECT_EQ(sel->src[1].type, AGX_INDEX_UNIFORM);
       }
       if (shape == 4) {
          EXPECT_TRUE(agx_is_equiv(sel->src[0], sel->src[2]));
-         EXPECT_EQ(sel->src[0].type, AGX_INDEX_NORMAL);
+         EXPECT_EQ(sel->src[0].type, AGX_INDEX_UNIFORM);
       }
    }
 }

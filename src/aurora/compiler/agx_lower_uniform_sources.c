@@ -1682,8 +1682,11 @@ agx3c_native_fsel_uniforms(const agx_context *ctx, const agx_instr *I,
    }
    struct agx3_fsel32_gpu1_desc d;
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], length;
-   return agx3_m5_fcmpsel_gpu1_desc(ctx, &candidate, true, &d) &&
-          agx3_alu_fcmp_select32_gpu1(&d, bytes, &length);
+   if (!agx3_m5_fcmpsel_gpu1_desc(ctx, &candidate, true, &d))
+      return false;
+   return candidate.dest[0].size == AGX_SIZE_16
+      ? agx3_alu_fcmp_select16_gpu1(&d, bytes, &length)
+      : agx3_alu_fcmp_select32_gpu1(&d, bytes, &length);
 }
 
 bool
@@ -1694,8 +1697,11 @@ agx3c_fcmpsel_native_uniform(const agx_context *ctx, const agx_instr *I)
       return false;
    struct agx3_fsel32_gpu1_desc d;
    uint8_t bytes[AGX3_ALU_MAX_LENGTH], length;
-   return agx3_m5_fcmpsel_gpu1_desc(ctx, I, true, &d) &&
-          agx3_alu_fcmp_select32_gpu1(&d, bytes, &length);
+   if (!agx3_m5_fcmpsel_gpu1_desc(ctx, I, true, &d))
+      return false;
+   return I->dest[0].size == AGX_SIZE_16
+      ? agx3_alu_fcmp_select16_gpu1(&d, bytes, &length)
+      : agx3_alu_fcmp_select32_gpu1(&d, bytes, &length);
 }
 
 /* The uniform operands an M5 float select reads in place: choose the largest

@@ -33018,3 +33018,62 @@ TEST_F(AGX3PackBinary, WaitingUniformMovesAndSrsqrtCarryDirectWaitsOnAgx3)
       }
    }
 }
+
+TEST_F(AGX3PackBinary, UniformFcmpsel16And32PackAndTranscodeOnAgx3cAndAgx3d)
+{
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      for (int g18g = 0; g18g <= 1; ++g18g) {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         if (g18g)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.emit_agx3d = false;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+
+         if (mode == 0) {
+            /* 32-bit: r0 < r2 ? u10 : u12 */
+            agx_fcmpsel_to(b, agx_register(4, AGX_SIZE_32),
+                           agx_register(0, AGX_SIZE_32),
+                           agx_register(2, AGX_SIZE_32),
+                           agx_uniform(10, AGX_SIZE_32),
+                           agx_uniform(12, AGX_SIZE_32), AGX_FCOND_LT);
+         } else if (mode == 1) {
+            /* 32-bit: r0 < u8 ? u10 : u12 (3 distinct uniforms) */
+            agx_fcmpsel_to(b, agx_register(4, AGX_SIZE_32),
+                           agx_register(0, AGX_SIZE_32),
+                           agx_uniform(8, AGX_SIZE_32),
+                           agx_uniform(10, AGX_SIZE_32),
+                           agx_uniform(12, AGX_SIZE_32), AGX_FCOND_LT);
+         } else if (mode == 2) {
+            /* 16-bit: h0 < u15h ? u17h : u19h (odd half uniforms!) */
+            agx_fcmpsel_to(b, agx_register(4, AGX_SIZE_16),
+                           agx_register(0, AGX_SIZE_16),
+                           agx_uniform(15, AGX_SIZE_16),
+                           agx_uniform(17, AGX_SIZE_16),
+                           agx_uniform(19, AGX_SIZE_16), AGX_FCOND_LT);
+         } else {
+            /* 16-bit: r0 < u10 ? u17h : h2 */
+            agx_fcmpsel_to(b, agx_register(4, AGX_SIZE_16),
+                           agx_register(0, AGX_SIZE_32),
+                           agx_uniform(10, AGX_SIZE_32),
+                           agx_uniform(17, AGX_SIZE_16),
+                           agx_register(2, AGX_SIZE_16), AGX_FCOND_GE);
+         }
+         agx_stop(b);
+
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+            << "mode=" << mode << " g18g=" << g18g << ": "
+            << agx3_last_pack_refusal();
+         ASSERT_GT(bin.size, 0u);
+         if (g18g) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << "mode=" << mode << ": " << (why ? why : "?") << " at " << at;
+         }
+         key.dev.emit_agx3d = false;
+      }
+   }
+}

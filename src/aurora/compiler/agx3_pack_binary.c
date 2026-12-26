@@ -13758,15 +13758,16 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
        I->op != AGX_OPCODE_FCMPSEL ||
        I->nr_dests != 1 || I->nr_srcs != 4 || I->saturate ||
-       !agx3_m5_fsel_register(I->dest[0], ssa, false) ||
+       !agx3_m5_fsel_register(I->dest[0], ssa, true) ||
        agx_channels(I->dest[0]) != 1)
       return false;
+   const bool dest_16 = I->dest[0].size == AGX_SIZE_16;
    /* A nonzero minifloat compares against a full register. The selected
     * pair is either two words (fseli32), or that same register and the
     * minifloat (fself32). Keep the uniform and half domains unchanged.
     */
    const bool float_threshold =
-      !ssa && agx3_fcond_witnessed_select(I->fcond) &&
+      !ssa && !dest_16 && agx3_fcond_witnessed_select(I->fcond) &&
       ((agx3_vary_reg32(I->src[2]) && agx3_vary_reg32(I->src[3])) ||
        (I->fcmpsel_minifloat_select &&
         agx_is_equiv(I->src[0], I->src[2]) &&
@@ -13785,16 +13786,29 @@ agx3_m5_fcmpsel_gpu1_desc(const agx_context *ctx, const agx_instr *I,
          (!compared || agx3_src_is_zero_imm(x) ||
           (float_threshold && agx3_plain_immediate(x) &&
            agx3_vary_reg32(I->src[i ^ 1])));
-      if (!immediate && !agx3_m5_fsel_register(x, ssa, compared) &&
-          !agx3_m5_fsel_uniform(x, compared))
-         return false;
+      if (immediate)
+         continue;
+      if (compared) {
+         if (!agx3_m5_fsel_register(x, ssa, true) &&
+             !agx3_m5_fsel_uniform(x, true))
+            return false;
+      } else {
+         if (x.size != I->dest[0].size)
+            return false;
+         if (!agx3_m5_fsel_register(x, ssa, dest_16) &&
+             !agx3_m5_fsel_uniform(x, dest_16))
+            return false;
+      }
    }
-   /* G18G keeps its existing register-only compare-select forms untouched;
-    * route uniform-bearing and minifloat-select (fself32) selects through the
-    * shared GPU1 form. */
+   /* Preserve existing non-uniform register-only 16-bit and G18G compare-select
+    * forms untouched; route uniform-bearing (16-bit and 32-bit) and 32-bit
+    * minifloat-select (fself32) selects through the shared GPU1 form. */
+   if (dest_16 && (!any_uniform || I->fcmpsel_minifloat_select))
+      return false;
    if (ctx->key->dev.emit_agx3d && !any_uniform && !I->fcmpsel_minifloat_select)
       return false;
-   if (I->src[2].type == AGX_INDEX_IMMEDIATE &&
+   if (!dest_16 &&
+       I->src[2].type == AGX_INDEX_IMMEDIATE &&
        I->src[3].type == AGX_INDEX_IMMEDIATE)
       return false;
 
@@ -23486,8 +23500,10 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             }
             m5_fsel.wait_mask = wait;
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
-            if (!agx3_alu_fcmp_select32_gpu1(&m5_fsel, bytes, &len) ||
-                !agx3_append(emission, bytes, len))
+            const bool encoded = I->dest[0].size == AGX_SIZE_16
+               ? agx3_alu_fcmp_select16_gpu1(&m5_fsel, bytes, &len)
+               : agx3_alu_fcmp_select32_gpu1(&m5_fsel, bytes, &len);
+            if (!encoded || !agx3_append(emission, bytes, len))
                AGX3_REFUSE(I);
             continue;
          }
