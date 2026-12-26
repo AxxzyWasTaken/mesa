@@ -235,14 +235,16 @@ test_narrow_address_write(void)
     * physical writes (backing memories are already marked HK_COVER_WRITE_SPARSE
     * on sparse bind). */
    u_rwlock_init(&f->dev.sparse_buffers.lock);
-   list_inithead(&f->dev.sparse_buffers.list);
+   rb_tree_init(&f->dev.sparse_buffers.with_map);
+   rb_tree_init(&f->dev.sparse_buffers.without_map);
    struct agx_va sparse_va = {.addr = VA_BASE + 9 * VA_STEP, .size_B = 65536};
    struct hk_buffer sparse_buf = {
-      .vk = {.size = 65536, .create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT},
+      .vk = {.size = 65536,
+             .create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT,
+             .device_address = sparse_va.addr},
       .va = &sparse_va,
    };
-   list_addtail(&sparse_buf.sparse_link, &f->dev.sparse_buffers.list);
-   f->dev.sparse_buffers.count = 1;
+   hk_sparse_buffer_register(&f->dev, &sparse_buf);
 
    hk_cover_address_write(&f->dev, sparse_va.addr + 128, 4096);
    CHECK(!f->dev.cover_physical_writes);
@@ -259,8 +261,7 @@ test_narrow_address_write(void)
    CHECK(f->dev.cover_physical_writes_causes == HK_COVER_PHYS_COPY_MEM);
    CHECK(rejected(other, 0, 64));
 
-   f->dev.sparse_buffers.count = 0;
-   list_del(&sparse_buf.sparse_link);
+   hk_sparse_buffer_unregister(&f->dev, &sparse_buf);
    u_rwlock_destroy(&f->dev.sparse_buffers.lock);
 
    /* Overflow past a cover_inputs allocation marks its tail and escalates. */

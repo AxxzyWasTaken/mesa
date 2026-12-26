@@ -1866,7 +1866,8 @@ init_texel_heap(struct hk_device *dev)
    dev->sampled_images.next_desc = 1;
    dev->sampled_images.map = heap;
    u_rwlock_init(&dev->sparse_buffers.lock);
-   list_inithead(&dev->sparse_buffers.list);
+   rb_tree_init(&dev->sparse_buffers.with_map);
+   rb_tree_init(&dev->sparse_buffers.without_map);
    dev->dev.main_heap_base = UINT64_C(0x10000000);
    dev->dev.main_heap_size = UINT64_C(0x10000000);
    CHECK(hk_texel_windows_init(dev) == VK_SUCCESS);

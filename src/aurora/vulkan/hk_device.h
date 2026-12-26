@@ -412,19 +412,18 @@ struct hk_device {
    uint64_t next_pack_gen;
    /* One bit per main-heap page: only unbound sparse buffer pages are set. */
    struct agx_bo *physical_sparse_map;
-   /* The buffers with a residency map (hk_buffer::sparse_map), for texel
-    * buffer descriptors that name only an address (VK_EXT_descriptor_buffer,
-    * hk_sparse_texel_word_at()). */
+   /* Sparse buffers reserve disjoint virtual addresses. Residency word and
+    * attachment lookups need only the buffers with maps. Address commands
+    * and AGX2 texel descriptors must also find buffers without maps.
+    */
    struct {
       struct u_rwlock lock;
-      struct list_head list;
-      /* Entries in list, read without the lock */
+      struct rb_tree with_map;
+      struct rb_tree without_map;
+      /* Counts and bounds are read without the lock. The bounds cover all
+       * buffers with maps and may include holes left by destruction. */
       uint32_t count;
-      /* Entries in list with a non-NULL sparse_map, plus monotonic VA bounds
-       * covering all such entries so vkGetDescriptorEXT skips locking for
-       * non-sparse or binding-only buffers. */
       uint32_t map_count;
-      bool map_bounds_valid;
       uint64_t map_min_va;
       uint64_t map_max_end;
    } sparse_buffers;
