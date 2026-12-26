@@ -31622,7 +31622,7 @@ agx3_frag_latency_recovery_better(const struct agx_shader_info *base,
    const unsigned dist_gain = MAX2(sample_dist_gain, mem_dist_gain);
 
    const unsigned max_extra_carriers =
-      MIN2(2u, MIN2(total_ovl_gain / 16u, dist_gain / 64u));
+      MIN2(4u, MIN2(total_ovl_gain / 16u, dist_gain / 64u));
    if (cand->stats.carriers > base->stats.carriers + max_extra_carriers)
       return false;
 
@@ -31657,6 +31657,83 @@ agx3_frag_latency_recovery_better(const struct agx_shader_info *base,
                                 MAX2(4u, base->stats.staging_copies / 4u))
                          : 0u;
    }
+   if (cand->stats.instrs > base->stats.instrs + air_slack ||
+       cand->stats.native > base->stats.native + native_slack ||
+       cand->stats.staging_copies > base->stats.staging_copies + staging_slack)
+      return false;
+
+   return true;
+}
+
+static bool
+agx3_frag_spill_hoist_recovery_better(const struct agx_shader_info *base,
+                                      const struct agx_shader_info *cand)
+{
+   if (!base || !cand || !base->nr_gprs || !cand->nr_gprs)
+      return false;
+
+   const struct agx_occupancy base_occ =
+      agx_occupancy_for_register_count(base->nr_gprs);
+   const struct agx_occupancy cand_occ =
+      agx_occupancy_for_register_count(cand->nr_gprs);
+   if (cand_occ.max_threads < base_occ.max_threads ||
+       cand->nr_gprs > base_occ.max_registers)
+      return false;
+
+   if (cand->stats.spills > base->stats.spills ||
+       cand->stats.fills > base->stats.fills ||
+       agx_effective_scratch_B(cand) > agx_effective_scratch_B(base))
+      return false;
+
+   if (cand->stats.texture_operations != base->stats.texture_operations ||
+       cand->device_loads > base->device_loads ||
+       cand->shared_loads > base->shared_loads ||
+       cand->stats.cf_drains > base->stats.cf_drains ||
+       cand->stats.loop_cf_drains > base->stats.loop_cf_drains)
+      return false;
+
+   if (cand->nonloop_sample_overlaps < base->nonloop_sample_overlaps ||
+       cand->loop_sample_overlaps < base->loop_sample_overlaps ||
+       cand->loop_mem_overlaps < base->loop_mem_overlaps ||
+       cand->nonloop_mem_overlaps < base->nonloop_mem_overlaps)
+      return false;
+
+   const unsigned loop_mem_gain =
+      cand->loop_mem_overlaps - base->loop_mem_overlaps;
+   if (cand->loop_carriers > base->loop_carriers + loop_mem_gain / 16u)
+      return false;
+
+   const unsigned sample_ovl_gain =
+      (cand->nonloop_sample_overlaps - base->nonloop_sample_overlaps) +
+      (cand->loop_sample_overlaps - base->loop_sample_overlaps);
+   const unsigned mem_ovl_gain =
+      (cand->nonloop_mem_overlaps - base->nonloop_mem_overlaps) + loop_mem_gain;
+   const unsigned total_ovl_gain = MAX2(sample_ovl_gain, mem_ovl_gain);
+   const unsigned base_mem_dist =
+      base->nonloop_mem_issue_dist + base->loop_mem_issue_dist;
+   const unsigned cand_mem_dist =
+      cand->nonloop_mem_issue_dist + cand->loop_mem_issue_dist;
+   if (cand_mem_dist < base_mem_dist)
+      return false;
+   const unsigned sample_dist_gain =
+      cand->nonloop_sample_issue_dist > base->nonloop_sample_issue_dist
+         ? cand->nonloop_sample_issue_dist - base->nonloop_sample_issue_dist
+         : 0u;
+   const unsigned mem_dist_gain = cand_mem_dist - base_mem_dist;
+   const unsigned dist_gain = MAX2(sample_dist_gain, mem_dist_gain);
+   const bool fewer_spills = cand->stats.spills < base->stats.spills ||
+                             cand->stats.fills < base->stats.fills;
+   if (total_ovl_gain == 0 && dist_gain == 0 && !fewer_spills)
+      return false;
+
+   const unsigned max_extra_carriers =
+      MIN2(total_ovl_gain / 10u, dist_gain / 96u);
+   if (cand->stats.carriers > base->stats.carriers + max_extra_carriers)
+      return false;
+
+   const unsigned air_slack = MAX2(8u, base->stats.instrs / 32u);
+   const unsigned native_slack = MAX2(8u, base->stats.native / 32u);
+   const unsigned staging_slack = MAX2(8u, base->stats.staging_copies / 8u);
    if (cand->stats.instrs > base->stats.instrs + air_slack ||
        cand->stats.native > base->stats.native + native_slack ||
        cand->stats.staging_copies > base->stats.staging_copies + staging_slack)
@@ -34441,6 +34518,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
       if (needs_hoist_recovery) {
          const unsigned safe_cap = tier_limit > 32u ? tier_limit - 8u : 24u;
          const unsigned tight_cap = tier_limit > 36u ? tier_limit - 12u : 24u;
+         const unsigned deep_subpeak_cap =
+            tier_limit > 56u ? tier_limit - 32u : safe_cap;
+         const unsigned wider_subpeak_cap =
+            tier_limit > 72u ? tier_limit - 48u : deep_subpeak_cap;
          const enum agx_m5_sample_sched_mode init_sched_mode =
             selected_sched_mode;
          const struct {
@@ -34459,6 +34540,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             {init_sched_mode, AGX_HOIST_WINDOW / 4u, safe_cap, false, true},
             {init_sched_mode, AGX_HOIST_WINDOW,
              safe_cap | AGX_HOIST_RA_CAP_SUBPEAK_ONLY, false, true},
+            {init_sched_mode, AGX_HOIST_WINDOW,
+             deep_subpeak_cap | AGX_HOIST_RA_CAP_SUBPEAK_ONLY, false, true},
+            {init_sched_mode, AGX_HOIST_WINDOW,
+             wider_subpeak_cap | AGX_HOIST_RA_CAP_SUBPEAK_ONLY, false, true},
          };
          bool default_fit = false;
          bool default_accepted = false;
@@ -34618,6 +34703,113 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
             agx_drop_trial(&trial, refusal);
             if (trial_fit && dense_cap <= dense_tier_limit)
                break;
+         }
+      }
+   }
+
+   /* When a spilling AGX3 fragment shader cut spills by dropping load hoisting
+    * (or switching to pressure-first scheduling) shader-wide, try restoring
+    * default sub-peak scheduling and sub-peak-only load hoisting strictly
+    * below the spilling threshold so low-pressure blocks keep overlapped
+    * memory and texture fetches while spilling blocks remain untouched with
+    * zero extra spills, fills, or scratch. */
+   const bool agx3_frag_spill_recovery_eligible =
+      agx3_main && m5_fragment && retry_remat && m5_hoist &&
+      !out->uses_ray_traversal && out->nr_gprs > 0 &&
+      out->stats.instrs <= AGX_MAX_TRIAL_INSTRS &&
+      agx_spill_ops(&out->stats) > 0 && out->has_multi_mem_block &&
+      (hoist_window == 0 ||
+       selected_sched_mode != AGX_M5_SAMPLE_SCHED_DEFAULT);
+   if (agx3_frag_spill_recovery_eligible) {
+      const unsigned max_file = agx3b_main ? AGX3B_NUM_REGS : AGX3C_NUM_REGS;
+      const unsigned cap_base = MIN2(out->nr_gprs, max_file);
+      if (cap_base > 32u) {
+         unsigned raw_caps[4];
+         unsigned nraw = 0;
+         static const unsigned cap_margins[4] = {16u, 32u, 48u, 64u};
+         for (unsigned ci = 0; ci < ARRAY_SIZE(cap_margins); ++ci) {
+            if (cap_base > cap_margins[ci] + 16u)
+               raw_caps[nraw++] = cap_base - cap_margins[ci];
+         }
+         const enum agx_m5_sample_sched_mode init_mode = selected_sched_mode;
+         bool default_accepted = false;
+
+         for (unsigned phase = 0; phase < 2u; ++phase) {
+            const bool default_phase = phase == 0u;
+            if (default_phase && init_mode == AGX_M5_SAMPLE_SCHED_DEFAULT)
+               continue;
+            if (!default_phase && default_accepted)
+               break;
+            const enum agx_m5_sample_sched_mode try_mode =
+               default_phase ? AGX_M5_SAMPLE_SCHED_DEFAULT : init_mode;
+
+            bool phase_fit = false;
+            const unsigned nsteps = default_phase ? nraw + 1u : nraw;
+            for (unsigned si = 0; si < nsteps && !phase_fit; ++si) {
+               const bool unhoisted_default = default_phase && si == nraw;
+               const unsigned trial_hw =
+                  unhoisted_default ? 0u : AGX_HOIST_WINDOW;
+               const unsigned trial_hcap =
+                  unhoisted_default
+                     ? 0u
+                     : (raw_caps[si] | AGX_HOIST_RA_CAP_SUBPEAK_ONLY);
+               if (try_mode == selected_sched_mode &&
+                   hoist_window == trial_hw &&
+                   selected_hoist_ra_cap == trial_hcap)
+                  continue;
+
+               struct util_dynarray trial = {0};
+               char refusal[AGX_REFUSAL_SIZE];
+               bool ok = agx_begin_trial(&trial, binary, prefix, refusal);
+               struct agx_shader_info info = initial_out;
+               struct agx_shader_key trial_key = initial_key;
+               unsigned offset = 0;
+               bool shifted = false;
+               unsigned trial_hoist_dist = 0;
+               const struct agx_occupancy cur_occ =
+                  agx_occupancy_for_register_count(out->nr_gprs);
+               struct agx_pack_gate gate = {
+                  .cur_gprs = out->nr_gprs,
+                  .cur_threads = cur_occ.max_threads,
+                  .cur_spills = out->stats.spills,
+                  .cur_fills = out->stats.fills,
+                  .cur_scratch = agx_effective_scratch_B(out),
+                  .max_gprs = cur_occ.max_registers,
+                  .require_no_more_spills = true,
+               };
+               ok = ok && agx_compile_function_nir_ex(
+                  nir, impl, &trial_key, &trial, &info, &offset, 0,
+                  selected_sampled_cap, selected_budget,
+                  opt_select_shifted_half, &shifted, selected_remat_cap,
+                  selected_split_remat, try_mode, trial_hw, trial_hcap, 0, 0,
+                  0, &trial_hoist_dist, NULL, &snap, &gate);
+               const bool trial_fit =
+                  ok && info.nr_gprs > 0 &&
+                  info.nr_gprs <= cur_occ.max_registers &&
+                  info.stats.spills <= out->stats.spills &&
+                  info.stats.fills <= out->stats.fills &&
+                  agx_effective_scratch_B(&info) <=
+                     agx_effective_scratch_B(out);
+               if (trial_fit &&
+                   agx3_frag_spill_hoist_recovery_better(out, &info)) {
+                  util_dynarray_fini(binary);
+                  *binary = trial;
+                  *key = trial_key;
+                  *out = info;
+                  *offset_out = offset;
+                  if (did_select_shifted_half)
+                     *did_select_shifted_half = shifted;
+                  selected_sched_mode = try_mode;
+                  hoist_window = trial_hw;
+                  selected_hoist_ra_cap = trial_hcap;
+                  hoist_max_dist = trial_hoist_dist;
+                  phase_fit = true;
+                  if (default_phase)
+                     default_accepted = true;
+               } else {
+                  agx_drop_trial(&trial, refusal);
+               }
+            }
          }
       }
    }
