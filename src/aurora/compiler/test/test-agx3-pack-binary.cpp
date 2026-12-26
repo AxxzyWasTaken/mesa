@@ -28660,15 +28660,16 @@ TEST_F(AGX3PackBinary, G18GComputeImageWriteFloorRetriesAboveTextureReads)
    key.no_stop = true;
 
    /* Issue 6 independent compute 2D explicit-level samples (slots 1..6) with
-    * coord at half 48 (sample_span = 52) alongside a 2D storage image write so
-    * slot 6 reaches half 92 (> AGX3_G18G_READ_STAGING_LIMIT = 80). The first
-    * pass must refuse and report the read staging extent; agx3_pack_program()
-    * must retry with the write floor raised above it and succeed within
-    * AGX3_STAGED_WRITE_LIMIT (128). */
-   agx_index coord = agx_register(48, AGX_SIZE_32);
-   coord.channels_m1 = 1;
-   coord.cache = true;
+    * distinct coordinate registers reaching half 48 (sample_span = 52)
+    * alongside a 2D storage image write so slot 6 reaches half 92
+    * (> AGX3_G18G_READ_STAGING_LIMIT = 80). The first pass must refuse and
+    * report the read staging extent; agx3_pack_program() must retry with the
+    * write floor raised above it and succeed within AGX3_STAGED_WRITE_LIMIT
+    * (128). */
    for (unsigned i = 0; i < 6; ++i) {
+      agx_index coord = agx_register(28 + 4 * i, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      coord.cache = true;
       agx_index dst = agx_register(64 + 8 * i, AGX_SIZE_32);
       dst.channels_m1 = 3;
       agx_instr *S = agx_texture_sample_to(
@@ -28713,10 +28714,10 @@ TEST_F(AGX3PackBinary, G18GComputeImageWriteCapsHighCoordSampleSlot)
    agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
    key.no_stop = true;
 
-   agx_index coord = agx_register(60, AGX_SIZE_32);
-   coord.channels_m1 = 1;
-   coord.cache = true;
    for (unsigned i = 0; i < 8; ++i) {
+      agx_index coord = agx_register(32 + 4 * i, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      coord.cache = true;
       agx_index dst = agx_register(64 + 8 * i, AGX_SIZE_32);
       dst.channels_m1 = 3;
       agx_instr *S = agx_texture_sample_to(
@@ -32290,5 +32291,276 @@ TEST_F(AGX3PackBinary, G18GInlineAluStagingImageWriteAndSplitSample)
       EXPECT_EQ(consumers, 1u);
       EXPECT_EQ(stage_alu, dim == AGX_DIM_3D ? 3u : 2u);
       EXPECT_EQ(copies, 0u);
+   }
+}
+
+TEST_F(AGX3PackBinary, G18GStageCacheReuseSamplesAndFetches)
+{
+   struct smp_info {
+      uint64_t f19, f56, f27, f57;
+   };
+   auto decode_g18g = [](const struct util_dynarray &bin, unsigned *copies,
+                         unsigned *pack_smpirs,
+                         std::vector<smp_info> &smps) {
+      *copies = *pack_smpirs = 0;
+      smps.clear();
+      const uint8_t *code = (const uint8_t *)bin.data;
+      for (size_t at = 0; at < bin.size;) {
+         const int len = agx3d_instr_length(code + at, bin.size - at, nullptr);
+         ASSERT_GT(len, 0) << "at " << at;
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form =
+            agx3_decode(&agx3d_table, code + at, len, AGX3_MN_NONE, f);
+         if (form >= 0) {
+            const uint16_t mn = agx3d_table.forms[form].mnemonic;
+            if (mn == AGX3_MN_copy && f[9] == 5)
+               (*copies)++;
+            else if (mn == AGX3_MN_pack_smpir && f[9] == 5)
+               (*pack_smpirs)++;
+            else if (mn == AGX3_MN_smp)
+               smps.push_back({f[19], f[56], f[27], f[57]});
+         }
+         at += len;
+      }
+   };
+
+   /* 1. 4x consecutive 2D textureGrad: only 6 staging COPYs (XY + 4 grads),
+    *    f27=0/f57=0 on first 3, f27=1/f57=1 on final. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      coord.cache = true;
+      agx_index grad = agx_register(4, AGX_SIZE_32);
+      grad.channels_m1 = 3;
+      grad.cache = true;
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index dst = agx_register(16 + 8 * i, AGX_SIZE_32);
+         dst.channels_m1 = 3;
+         agx_instr *s = agx_texture_sample_to(
+            b, dst, coord, grad, agx_immediate(0), agx_immediate(i),
+            agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_GRAD, 15,
+            false, false, false, AGX_GATHER_NONE, false);
+         s->mask = 15;
+      }
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      const char *why = nullptr;
+      unsigned at = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+         << why << " at " << at;
+
+      unsigned copies = 0, pack_smpirs = 0;
+      std::vector<smp_info> smps;
+      decode_g18g(bin, &copies, &pack_smpirs, smps);
+      ASSERT_EQ(smps.size(), 4u);
+      EXPECT_EQ(copies, 6u);
+      EXPECT_EQ(pack_smpirs, 0u);
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 1u);
+      for (unsigned i = 0; i < 4; ++i) {
+         EXPECT_EQ(smps[i].f19, 16u);
+         EXPECT_EQ(smps[i].f56, 0u);
+         EXPECT_EQ(smps[i].f27, i < 3 ? 0u : 1u);
+         EXPECT_EQ(smps[i].f57, i < 3 ? 0u : 1u);
+      }
+   }
+
+   /* 2. Interleaved 2D textureLod (uvA, uvB, uvA, uvB): 4 staging COPYs total,
+    *    banks 0 and 8 preserved and reused across the intervening sample. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index uvA = agx_register(0, AGX_SIZE_32);
+      uvA.channels_m1 = 1;
+      uvA.cache = true;
+      agx_index uvB = agx_register(4, AGX_SIZE_32);
+      uvB.channels_m1 = 1;
+      uvB.cache = true;
+      for (unsigned i = 0; i < 4; ++i) {
+         agx_index dst = agx_register(16 + 8 * i, AGX_SIZE_32);
+         dst.channels_m1 = 3;
+         agx_instr *s = agx_texture_sample_to(
+            b, dst, (i & 1) ? uvB : uvA, agx_immediate(0), agx_immediate(0),
+            agx_immediate(i), agx_immediate(0), agx_null(), AGX_DIM_2D,
+            AGX_LOD_MODE_LOD_MIN, 15, false, false, false, AGX_GATHER_NONE,
+            false);
+         s->mask = 15;
+      }
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      const char *why = nullptr;
+      unsigned at = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+         << why << " at " << at;
+
+      unsigned copies = 0, pack_smpirs = 0;
+      std::vector<smp_info> smps;
+      decode_g18g(bin, &copies, &pack_smpirs, smps);
+      ASSERT_EQ(smps.size(), 4u);
+      EXPECT_EQ(copies, 4u);
+      EXPECT_EQ(smps[0].f19, 0u);
+      EXPECT_EQ(smps[0].f56, 2u);
+      EXPECT_EQ(smps[0].f27, 0u);
+      EXPECT_EQ(smps[0].f57, 0u);
+      EXPECT_EQ(smps[1].f19, 8u);
+      EXPECT_EQ(smps[1].f56, 10u);
+      EXPECT_EQ(smps[1].f27, 0u);
+      EXPECT_EQ(smps[1].f57, 0u);
+      EXPECT_EQ(smps[2].f19, 0u);
+      EXPECT_EQ(smps[2].f56, 2u);
+      EXPECT_EQ(smps[2].f27, 1u);
+      EXPECT_EQ(smps[2].f57, 1u);
+      EXPECT_EQ(smps[3].f19, 8u);
+      EXPECT_EQ(smps[3].f56, 10u);
+      EXPECT_EQ(smps[3].f27, 1u);
+      EXPECT_EQ(smps[3].f57, 1u);
+   }
+
+   /* 3. 3x consecutive 2D_ARRAY textureLod with register LOD:
+    *    only 2 XY COPYs + 1 combined layer/LOD PACK_SMPIR. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = 2;
+      coord.cache = true;
+      agx_index lod = agx_register(8, AGX_SIZE_16);
+      lod.cache = true;
+      for (unsigned i = 0; i < 3; ++i) {
+         agx_index dst = agx_register(16 + 8 * i, AGX_SIZE_32);
+         dst.channels_m1 = 3;
+         agx_instr *s = agx_texture_sample_to(
+            b, dst, coord, lod, agx_immediate(0), agx_immediate(i),
+            agx_immediate(0), agx_null(), AGX_DIM_2D_ARRAY,
+            AGX_LOD_MODE_LOD_MIN, 15, false, false, false, AGX_GATHER_NONE,
+            false);
+         s->mask = 15;
+      }
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      const char *why = nullptr;
+      unsigned at = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+         << why << " at " << at;
+
+      unsigned copies = 0, pack_smpirs = 0;
+      std::vector<smp_info> smps;
+      decode_g18g(bin, &copies, &pack_smpirs, smps);
+      ASSERT_EQ(smps.size(), 3u);
+      EXPECT_EQ(copies, 2u);
+      EXPECT_EQ(pack_smpirs, 1u);
+      for (unsigned i = 0; i < 3; ++i) {
+         EXPECT_EQ(smps[i].f19, 4u);
+         EXPECT_EQ(smps[i].f56, 0u);
+         EXPECT_EQ(smps[i].f27, i < 2 ? 0u : 1u);
+         EXPECT_EQ(smps[i].f57, i < 2 ? 0u : 1u);
+      }
+   }
+
+   /* 3b. 3x consecutive 2D textureLod with packed 32-bit register LOD:
+    *     only 3 staging COPYs (X, Y, packed LOD word) instead of 9. */
+   {
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = 1;
+      coord.cache = true;
+      agx_index lod = agx_register(8, AGX_SIZE_32);
+      lod.cache = true;
+      for (unsigned i = 0; i < 3; ++i) {
+         agx_index dst = agx_register(16 + 8 * i, AGX_SIZE_32);
+         dst.channels_m1 = 3;
+         agx_instr *s = agx_texture_sample_to(
+            b, dst, coord, lod, agx_immediate(0), agx_immediate(i),
+            agx_immediate(0), agx_null(), AGX_DIM_2D,
+            AGX_LOD_MODE_LOD_MIN, 15, false, false, false, AGX_GATHER_NONE,
+            false);
+         s->mask = 15;
+         s->memory_is_packed = true;
+      }
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      const char *why = nullptr;
+      unsigned at = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+         << why << " at " << at;
+
+      unsigned copies = 0, pack_smpirs = 0;
+      std::vector<smp_info> smps;
+      decode_g18g(bin, &copies, &pack_smpirs, smps);
+      ASSERT_EQ(smps.size(), 3u);
+      EXPECT_EQ(copies, 3u);
+      EXPECT_EQ(pack_smpirs, 0u);
+      for (unsigned i = 0; i < 3; ++i) {
+         EXPECT_EQ(smps[i].f19, 0u);
+         EXPECT_EQ(smps[i].f56, 2u);
+         EXPECT_EQ(smps[i].f27, i < 2 ? 0u : 1u);
+         EXPECT_EQ(smps[i].f57, i < 2 ? 0u : 1u);
+      }
+   }
+
+   /* 4. 3x consecutive 2D and 2D_ARRAY TEXTURE_LOAD (texelFetch):
+    *    reuses bank 0 with f27=0/f57=0 on first two, f27=1/f57=1 on third. */
+   for (enum agx_dim dim : {AGX_DIM_2D, AGX_DIM_2D_ARRAY}) {
+      SCOPED_TRACE(dim);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index coord = agx_register(0, AGX_SIZE_32);
+      coord.channels_m1 = dim == AGX_DIM_2D_ARRAY ? 2 : 1;
+      coord.cache = true;
+      for (unsigned i = 0; i < 3; ++i) {
+         agx_index dst = agx_register(16 + 8 * i, AGX_SIZE_32);
+         dst.channels_m1 = 3;
+         agx_instr *f = agx_texture_load_to(
+            b, dst, coord, agx_immediate(0), agx_immediate(0),
+            agx_immediate(i), agx_immediate(0), agx_null(), dim,
+            AGX_LOD_MODE_LOD_MIN, 15, false, false);
+         f->mask = 15;
+      }
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      const char *why = nullptr;
+      unsigned at = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+         << why << " at " << at;
+
+      unsigned copies = 0, pack_smpirs = 0;
+      std::vector<smp_info> smps;
+      decode_g18g(bin, &copies, &pack_smpirs, smps);
+      ASSERT_EQ(smps.size(), 3u);
+      EXPECT_EQ(copies, 2u);
+      EXPECT_EQ(pack_smpirs, dim == AGX_DIM_2D_ARRAY ? 1u : 0u);
+      for (unsigned i = 0; i < 3; ++i) {
+         EXPECT_EQ(smps[i].f19, dim == AGX_DIM_2D_ARRAY ? 4u : 0u);
+         EXPECT_EQ(smps[i].f56, dim == AGX_DIM_2D_ARRAY ? 0u : 2u);
+         EXPECT_EQ(smps[i].f27, i < 2 ? 0u : 1u);
+         EXPECT_EQ(smps[i].f57, i < 2 ? 0u : 1u);
+      }
    }
 }

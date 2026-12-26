@@ -348,7 +348,7 @@ apply_g18g_rules(enum agx3_mnemonic mnemonic, uint64_t fields[AGX3_MAX_FIELDS],
          *why = "texture sample whose f77 no G18G witness shows";
          return false;
       }
-      fields[57] = 1;
+      fields[57] = fields[27];
       fields[158] = 4;
       /* Native371: every G18 gather adds f155=4, independently of its
        * component and stage; ordinary sample controls leave it clear. */
