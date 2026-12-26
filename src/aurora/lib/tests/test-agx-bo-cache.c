@@ -41,6 +41,9 @@ struct mock_state {
    bool bind_fail;
    uint64_t bind_fail_addr;
    bool expect_bo_map_locked;
+   bool check_cache_detach;
+   uint32_t reuse_handle;
+   struct agx_bo *replacement;
    bool expect_willneed_unlocked;
    bool madvise_retain;
    unsigned dontneed_calls;
@@ -89,11 +92,30 @@ mock_bo_alloc(struct agx_device *dev, size_t size, size_t align,
    return bo;
 }
 
+static void
+check_eviction_locks(struct agx_device *dev, uint32_t handle)
+{
+   if (!mock.check_cache_detach)
+      return;
+
+   /* Re-enter both nonrecursive locks, including during VM_BIND retries.
+    * The handle slot must already be clear at munmap and GEM_CLOSE. */
+   simple_mtx_lock(&dev->bo_cache.lock);
+   simple_mtx_unlock(&dev->bo_cache.lock);
+   simple_mtx_lock(&dev->bo_map_lock);
+   if (handle) {
+      struct agx_bo *slot = agx_lookup_bo(dev, handle);
+      assert(!memcmp(slot, &((struct agx_bo){}), sizeof(*slot)));
+   }
+   simple_mtx_unlock(&dev->bo_map_lock);
+}
+
 static int
 mock_bo_bind(struct agx_device *dev, struct drm_asahi_gem_bind_op *ops,
              uint32_t count)
 {
    assert(count >= 1);
+   check_eviction_locks(dev, 0);
    mock.bind_batches++;
    mock.bind_calls += count;
    mock.last_bind_count = count;
@@ -136,6 +158,7 @@ mock_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
 static void
 mock_bo_munmap(struct agx_device *dev, struct agx_bo *bo)
 {
+   check_eviction_locks(dev, bo->handle);
    mock.munmap_calls++;
    if (mock.real_maps)
       free(bo->_map);
@@ -156,10 +179,18 @@ assert_bo_cache_unlocked(struct agx_device *dev)
 static void
 mock_bo_free(struct agx_device *dev, uint32_t handle)
 {
-   /* Deferred free invariant: bo_cache.lock must never be held across
-    * agx_bo_free(), while eviction from agx_bo_unreference() preserves
-    * bo_map_lock. */
    assert_bo_cache_unlocked(dev);
+   check_eviction_locks(dev, handle);
+
+   /* Model immediate kernel reuse before GEM_CLOSE returns to the caller. */
+   if (mock.reuse_handle == handle) {
+      const uint32_t saved = mock.next_handle;
+      mock.reuse_handle = 0;
+      mock.next_handle = handle - 1;
+      mock.replacement =
+         agx_bo_create(dev, AIL_PAGESIZE, 0, AGX_BO_NO_CACHE, "replacement");
+      mock.next_handle = saved;
+   }
 
    if (mock.expect_bo_map_locked)
       simple_mtx_assert_locked(&dev->bo_map_lock);
@@ -1954,6 +1985,43 @@ test_aurora_v2_bo_cache_hot_path_zero_unbinds(void)
 }
 
 static void
+test_cache_eviction_handle_reuse(void)
+{
+   struct agx_device dev;
+   init_mock_device(&dev);
+   struct agx_aurora_v2_state v2 = {0};
+   dev.aurora_v2 = &v2;
+   mock.alloc_va = true;
+
+   /* Make a shareable put evict an older, never-exported BO while the
+    * cache is full. The caller must drop its own map lock first. */
+   struct agx_bo *a =
+      agx_bo_create(&dev, 128 * MIB, 0, AGX_BO_SHAREABLE, "a");
+   struct agx_bo *b = agx_bo_create(&dev, 128 * MIB, 0, 0, "b");
+   struct agx_bo *c =
+      agx_bo_create(&dev, AIL_PAGESIZE, 0, AGX_BO_SHAREABLE, "c");
+   assert(a && b && c && agx_bo_map(a));
+   const uint32_t handle = a->handle;
+   agx_bo_unreference(&dev, a);
+   agx_bo_unreference(&dev, b);
+
+   mock.check_cache_detach = true;
+   mock.reuse_handle = handle;
+   agx_bo_unreference(&dev, c);
+   assert(mock.munmap_calls == 1 && mock.total_freed == 1);
+   assert(mock.replacement == a && a->handle == handle);
+   assert(a->size == AIL_PAGESIZE && a->refcnt == 1 && a->va);
+
+   agx_bo_cache_evict_all(&dev);
+   assert(mock.bind_batches == 2 && mock.bind_calls == 3);
+   assert(a->handle == handle && a->refcnt == 1);
+   mock.check_cache_detach = false;
+   mock.expect_bo_map_locked = true;
+   agx_bo_unreference(&dev, a);
+   finish_mock_device(&dev);
+}
+
+static void
 test_aurora_v2_bo_free_list_batching_and_fallback(void)
 {
    struct agx_device dev;
@@ -1962,6 +2030,7 @@ test_aurora_v2_bo_free_list_batching_and_fallback(void)
    dev.aurora_v2 = &v2;
    dev.chip = AGX_CHIP_G17P;
    mock.alloc_va = true;
+   mock.check_cache_detach = true;
    mock.ignore_freed_overflow = true;
    util_vma_heap_init(&dev.g17p_vdm_alias_heap, UINT64_C(0x40000000),
                       UINT64_C(0x10000000));
@@ -3149,6 +3218,7 @@ main(int argc, char **argv)
    test_aurora_v2_bo_free_unbind_single();
    test_aurora_v2_bo_free_unbind_failure_quarantine();
    test_aurora_v2_bo_cache_hot_path_zero_unbinds();
+   test_cache_eviction_handle_reuse();
    test_aurora_v2_bo_free_list_batching_and_fallback();
    test_stock_asahi_bo_free_no_bo_range_unbind();
    test_aurora_v2_gpu_cached_alias_binds_and_publish();
