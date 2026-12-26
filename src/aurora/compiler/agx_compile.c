@@ -18471,6 +18471,21 @@ pre_preamble:
                                             : AGX_KEEP_U8_NONE;
    NIR_PASS(late_progress, nir, agx_nir_lower_bitfield_u2f, keep_u8);
 
+   /* Reduce multi-channel finite checks into zero-product FMA chains and
+    * avoid fabs/+inf comparisons on targets without compare-select abs
+    * modifiers. Runs after RTZ/FTZ lowerings because finite-check zero
+    * products are invariant to rounding mode and denormal flushing, and
+    * before late select fusion so the reduced scalar check fuses cleanly.
+    */
+   bool reduced_finite = false;
+   NIR_PASS(reduced_finite, nir, agx_nir_reduce_finite_checks, !m5);
+   if (reduced_finite) {
+      late_progress = true;
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+
    /* Before optimizing bounds checks, we need to clean up and index defs so
     * optimize_bounds does the right thing.
     */

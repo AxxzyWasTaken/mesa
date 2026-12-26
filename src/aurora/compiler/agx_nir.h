@@ -103,6 +103,8 @@ bool agx_nir_opt_shared_reductions(struct nir_shader *shader);
 bool agx_nir_opt_factor_sums(struct nir_shader *shader);
 bool agx_nir_opt_factor_blends(struct nir_shader *shader);
 bool agx_nir_opt_finite_checks(struct nir_shader *shader);
+bool agx_nir_reduce_finite_checks(struct nir_shader *shader,
+                                  bool has_fcmpsel_abs);
 bool agx_nir_opt_conditional_sums(struct nir_shader *shader);
 bool agx_nir_fold_pixel_center(struct nir_shader *shader);
 bool agx_nir_pipeline_link_reads(struct nir_shader *shader);
