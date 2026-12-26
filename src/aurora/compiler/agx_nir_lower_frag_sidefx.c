@@ -160,6 +160,68 @@ legacy_pass(struct nir_builder *b, nir_intrinsic_instr *intr, void *data)
 }
 
 static bool
+mark_helper_write_guarded(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   const bool lower_plain_stores = *(const bool *)data;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_global_atomic_swap:
+   case nir_intrinsic_image_atomic:
+   case nir_intrinsic_image_atomic_swap:
+   case nir_intrinsic_bindless_image_atomic:
+   case nir_intrinsic_bindless_image_atomic_swap:
+   case nir_intrinsic_image_heap_atomic:
+   case nir_intrinsic_image_heap_atomic_swap:
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_ssbo_atomic_swap:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+      break;
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_bounded:
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_heap_store:
+   case nir_intrinsic_image_deref_store:
+      if (!lower_plain_stores)
+         return false;
+      break;
+   default:
+      return false;
+   }
+
+   if (!nir_intrinsic_has_access(intr))
+      return false;
+
+   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   if (access & ACCESS_INCLUDE_HELPERS)
+      return false;
+
+   nir_intrinsic_set_access(intr, access | ACCESS_INCLUDE_HELPERS);
+   return true;
+}
+
+/* nir_lower_helper_writes() wraps each unguarded store/atomic in an
+ * !is_helper_invocation() branch without setting ACCESS_INCLUDE_HELPERS on the
+ * wrapped write. Honeykrisp calls agx_preprocess_nir() both at shader creation
+ * and again during lowering (after descriptor lowering preserves access on
+ * lowered image/SSBO ops), so mark wrapped writes ACCESS_INCLUDE_HELPERS to
+ * avoid emitting a duplicate load_helper_invocation and nested guard branch on
+ * the second run while still guarding newly synthesized writes. */
+static void
+lower_helper_writes_once(nir_shader *s, bool lower_plain_stores)
+{
+   bool progress = false;
+   NIR_PASS(progress, s, nir_lower_helper_writes, lower_plain_stores);
+   if (progress) {
+      NIR_PASS(_, s, nir_shader_intrinsics_pass, mark_helper_write_guarded,
+               nir_metadata_all, &lower_plain_stores);
+   }
+}
+
+static bool
 legacy_frag_sidefx(nir_shader *s)
 {
    assert(s->info.stage == MESA_SHADER_FRAGMENT);
@@ -172,7 +234,7 @@ legacy_frag_sidefx(nir_shader *s)
     * will predicate simple writes for us, but that fails with sample shading so
     * we do that in software too.
     */
-   NIR_PASS(_, s, nir_lower_helper_writes, s->info.fs.uses_sample_shading);
+   lower_helper_writes_once(s, s->info.fs.uses_sample_shading);
 
    bool writes_zs =
       s->info.outputs_written &
@@ -222,8 +284,7 @@ agx_nir_lower_frag_sidefx(nir_shader *s, bool g17p)
     * will predicate simple writes for us, but that fails with sample shading so
     * we do that in software too.
     */
-   NIR_PASS(_, s, nir_lower_helper_writes,
-            s->info.fs.uses_sample_shading || g17p);
+   lower_helper_writes_once(s, s->info.fs.uses_sample_shading || g17p);
 
    bool writes_zs =
       s->info.outputs_written &

@@ -1225,7 +1225,8 @@ lower_image_store_to_memory(nir_builder *b, nir_intrinsic_instr *intr,
    nir_store_global(b, nir_trim_vector(b, intr->src[3].ssa, channels),
                     address, .align_mul = nir_src_bit_size(intr->src[3]) / 8,
                     .write_mask = BITFIELD_MASK(channels),
-                    .access = access & (ACCESS_COHERENT | ACCESS_VOLATILE));
+                    .access = access & (ACCESS_COHERENT | ACCESS_VOLATILE |
+                                        ACCESS_INCLUDE_HELPERS));
    b->shader->info.use_lowered_image_to_global = true;
    nir_pop_if(b, NULL);
 
