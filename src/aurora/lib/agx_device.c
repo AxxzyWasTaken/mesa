@@ -262,20 +262,48 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
    agx_bo_finish_free(dev, bo, recycle_va, recycle_alias);
 }
 
+/* The cache never admits AGX_BO_SHARED, so no PRIME import can resurrect
+ * an evicted BO. Once off the cache lists its only remaining readers are
+ * bo_map walkers. Clear the slot under their lock before releasing the VA
+ * or closing the handle. GEM cannot reuse the handle until close, and we
+ * only touch the local copy from here on.
+ */
+static void
+agx_bo_detach_cached(struct agx_device *dev, struct agx_bo *bo,
+                     struct agx_bo *detached)
+{
+   assert(!(bo->flags & AGX_BO_SHARED));
+   assert(!p_atomic_read(&bo->refcnt));
+
+   simple_mtx_lock(&dev->bo_map_lock);
+   *detached = *bo;
+   memset(bo, 0, sizeof(*bo));
+   simple_mtx_unlock(&dev->bo_map_lock);
+}
+
 void
-agx_bo_free_list(struct agx_device *dev, struct list_head *list)
+agx_bo_cache_free_list(struct agx_device *dev, struct list_head *list)
 {
    if (list_is_empty(list))
       return;
 
-   /* Single BO, stock drm/asahi (where GEM_CLOSE unbinds the BO), or tests
-    * without a bo_bind callback: delegate directly to agx_bo_free(). */
-   if (list_is_singular(list) ||
-       (!dev->is_virtio && !dev->aurora_v2) || !dev->ops.bo_bind) {
+   /* Keep the existing serialization where GEM_CLOSE itself unbinds the VA. */
+   if ((!dev->is_virtio && !dev->aurora_v2) || !dev->ops.bo_bind) {
+      simple_mtx_lock(&dev->bo_map_lock);
       list_for_each_entry_safe(struct agx_bo, entry, list, bucket_link) {
          list_del(&entry->bucket_link);
          agx_bo_free(dev, entry);
       }
+      simple_mtx_unlock(&dev->bo_map_lock);
+      return;
+   }
+
+   if (list_is_singular(list)) {
+      struct agx_bo *bo = list_first_entry(list, struct agx_bo, bucket_link);
+      struct agx_bo detached;
+      list_del(&bo->bucket_link);
+      agx_bo_detach_cached(dev, bo, &detached);
+      agx_bo_free(dev, &detached);
       return;
    }
 
@@ -305,46 +333,36 @@ agx_bo_free_list(struct agx_device *dev, struct list_head *list)
          }
       }
 
-      if (op_count == 0) {
-         for (uint32_t i = 0; i < bo_count; i++)
-            agx_bo_finish_free(dev, chunk[i], true, false);
-         continue;
-      }
-
-      if (vm_failed) {
-         for (uint32_t i = 0; i < bo_count; i++)
-            agx_bo_finish_free(dev, chunk[i], false, false);
-         continue;
-      }
-
-      if (dev->ops.bo_bind(dev, ops, op_count) == 0) {
-         for (uint32_t i = 0; i < bo_count; i++) {
-            struct agx_bo *bo = chunk[i];
-            if (bo->va) {
-               bo->va->guard_bound = false;
-               bo->va->ro_guard_bound = false;
-            }
-            agx_bo_finish_free(dev, bo, true, true);
+      /* The detached list owns the BOs and their VAs throughout VM_BIND.
+       * Snapshot only one BO at a time to keep the stack bounded. */
+      bool unbound = false;
+      if (op_count && !vm_failed) {
+         unbound = dev->ops.bo_bind(dev, ops, op_count) == 0;
+         if (!unbound && dev->aurora_v2) {
+            /* A sticky failure also dooms the remaining chunks. */
+            int32_t vm_err = 0;
+            vm_failed = agx_aurora_v2_vm_failed(dev, &vm_err) && vm_err != 0;
          }
-         continue;
       }
 
-      /* If the drm/aurora VM is already failed, every subsequent unbind on it
-       * is guaranteed to fail too; quarantine all VAs and aliases in this
-       * chunk (and any remaining chunks) without N redundant doomed ioctls. */
-      int32_t vm_err = 0;
-      if (dev->aurora_v2 && agx_aurora_v2_vm_failed(dev, &vm_err) &&
-          vm_err != 0) {
-         vm_failed = true;
-         for (uint32_t i = 0; i < bo_count; i++)
-            agx_bo_finish_free(dev, chunk[i], false, false);
-         continue;
+      for (uint32_t i = 0; i < bo_count; i++) {
+         struct agx_bo bo;
+         agx_bo_detach_cached(dev, chunk[i], &bo);
+         if (!op_count) {
+            agx_bo_finish_free(dev, &bo, true, false);
+         } else if (vm_failed) {
+            agx_bo_finish_free(dev, &bo, false, false);
+         } else if (unbound) {
+            if (bo.va) {
+               bo.va->guard_bound = false;
+               bo.va->ro_guard_bound = false;
+            }
+            agx_bo_finish_free(dev, &bo, true, true);
+         } else {
+            /* Retry individually to quarantine only failed VAs and aliases. */
+            agx_bo_free(dev, &bo);
+         }
       }
-
-      /* Transient or per-BO failure: fall back to per-BO unbind so only the
-       * BO(s) whose unbind actually failed have their VA/alias quarantined. */
-      for (uint32_t i = 0; i < bo_count; i++)
-         agx_bo_free(dev, chunk[i]);
    }
 }
 

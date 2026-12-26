@@ -271,11 +271,8 @@ agx_bo_cache_finish_advise(struct agx_device *dev, struct list_head *to_advise,
 
    simple_mtx_unlock(&dev->bo_cache.lock);
 
-   if (!list_is_empty(&overflow)) {
-      simple_mtx_lock(&dev->bo_map_lock);
-      agx_bo_free_list(dev, &overflow);
-      simple_mtx_unlock(&dev->bo_map_lock);
-   }
+   if (!list_is_empty(&overflow))
+      agx_bo_cache_free_list(dev, &overflow);
 }
 
 /* Reclaim a cached BO; returns false if the kernel purged its contents, in
@@ -350,12 +347,6 @@ agx_bo_cache_entry_better(const struct agx_bo *entry,
    return entry->size < best->size;
 }
 
-static void
-agx_bo_cache_free_list(struct agx_device *dev, struct list_head *evicted)
-{
-   agx_bo_free_list(dev, evicted);
-}
-
 struct agx_bo *
 agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
                    uint32_t flags, const bool dontwait)
@@ -422,12 +413,8 @@ agx_bo_cache_fetch(struct agx_device *dev, size_t size, size_t align,
       break;
    }
 
-   if (!list_is_empty(&purged)) {
-      /* Match the unreference lock order: bo_map_lock, then the cache. */
-      simple_mtx_lock(&dev->bo_map_lock);
+   if (!list_is_empty(&purged))
       agx_bo_cache_free_list(dev, &purged);
-      simple_mtx_unlock(&dev->bo_map_lock);
-   }
 
    return bo;
 }
@@ -546,13 +533,8 @@ agx_bo_cache_idle_trim(void *data)
       }
       simple_mtx_unlock(&dev->bo_cache.lock);
 
-      /* Match agx_bo_cache_evict_all(): release bo_cache.lock first, and only
-       * take bo_map_lock when stale BOs actually need freeing. */
-      if (!list_is_empty(&evicted)) {
-         simple_mtx_lock(&dev->bo_map_lock);
+      if (!list_is_empty(&evicted))
          agx_bo_cache_free_list(dev, &evicted);
-         simple_mtx_unlock(&dev->bo_map_lock);
-      }
 
       p_atomic_inc(&dev->bo_cache.idle_scans);
 
@@ -690,7 +672,7 @@ agx_bo_cache_wake_idle(struct agx_device *dev)
 }
 
 /* Tries to add a BO to the cache and collects evicted/aged-advise lists so
- * callers can free under bo_map_lock and issue DONTNEED outside all locks. */
+ * callers can drain both lists after releasing the cache and map locks. */
 static bool
 agx_bo_cache_put_collect(struct agx_device *dev, struct agx_bo *bo,
                          struct list_head *evicted,
@@ -741,14 +723,8 @@ agx_bo_cache_evict_all(struct agx_device *dev)
    }
    simple_mtx_unlock(&dev->bo_cache.lock);
 
-   if (!list_is_empty(&evicted)) {
-      /* Match agx_bo_unreference(), agx_bo_cache_fetch(), and
-       * agx_bo_cache_finish_advise(): release bo_cache.lock first, then hold
-       * bo_map_lock while zeroing bo_map slots and closing GEM handles. */
-      simple_mtx_lock(&dev->bo_map_lock);
+   if (!list_is_empty(&evicted))
       agx_bo_cache_free_list(dev, &evicted);
-      simple_mtx_unlock(&dev->bo_map_lock);
-   }
 }
 
 void
@@ -962,8 +938,6 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
          if (!agx_bo_cache_put_collect(dev, bo, &evicted, &to_advise,
                                        &wake_idle))
             agx_bo_free(dev, bo);
-         else if (!list_is_empty(&evicted))
-            agx_bo_cache_free_list(dev, &evicted);
       }
 
       if (bodump)
@@ -989,17 +963,18 @@ agx_bo_unreference(struct agx_device *dev, struct agx_bo *bo)
       const bool cached = agx_bo_cache_put_collect(dev, bo, &evicted,
                                                    &to_advise, &wake_idle);
 
-      if (!cached || !list_is_empty(&evicted) || bodump) {
+      if (!cached || bodump) {
          simple_mtx_lock(&dev->bo_map_lock);
          if (!cached)
             agx_bo_free(dev, bo);
-         if (!list_is_empty(&evicted))
-            agx_bo_cache_free_list(dev, &evicted);
          if (bodump)
             agx_bo_dump_all_periodic(dev);
          simple_mtx_unlock(&dev->bo_map_lock);
       }
    }
+
+   if (!list_is_empty(&evicted))
+      agx_bo_cache_free_list(dev, &evicted);
 
    if (!list_is_empty(&to_advise))
       agx_bo_cache_finish_advise(dev, &to_advise, &wake_idle);
