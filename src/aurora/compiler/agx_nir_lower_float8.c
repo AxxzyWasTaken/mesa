@@ -232,6 +232,80 @@ lower_e5m22f16_scalar(nir_builder *b, nir_def *x)
    return res;
 }
 
+static nir_def *
+lower_f16_to_e4m3fn_scalar(nir_builder *b, nir_def *x, bool sat, bool satfn)
+{
+   nir_def *sign = nir_iand_imm(b, nir_ushr_imm(b, x, 8), 0x80);
+   nir_def *abs_u = nir_iand_imm(b, x, 0x7fff);
+
+   /* Normal range: abs_u >= 0x2400 (2^-6). Bias 15 -> 7 (-8 -> -0x2000),
+    * then drop the low 7 mantissa bits with round-to-nearest-even. */
+   nir_def *biased = nir_iadd_imm(b, abs_u, -(int32_t)0x2000);
+   nir_def *lsb = nir_iand_imm(b, nir_ushr_imm(b, biased, 7), 1);
+   nir_def *normal_mag = nir_ushr_imm(
+      b, nir_iadd(b, nir_iadd_imm(b, biased, 0x3f), lsb), 7);
+
+   /* Subnormal range: abs_u < 0x2400 (2^-6). Adding 2.0h (0x4000, ULP =
+    * 2^-9, the E4M3FN subnormal quantum) rounds to nearest even directly into
+    * bits [3:0], including carry into the smallest normal (0x08). Every input
+    * >= 2^-10 is a normal FP16 and every FP16 subnormal (< 2^-14) rounds to
+    * zero, so DenormFlushToZero(16) does not change the result. Callers guard
+    * against RoundingModeRTZ(16). */
+   unsigned save = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_exact;
+   nir_def *sub_mag = nir_iand_imm(b, nir_fadd_imm(b, abs_u, 2.0), 0x0f);
+   b->fp_math_ctrl = save;
+
+   nir_def *mag =
+      nir_bcsel(b, nir_ult_imm(b, abs_u, 0x2400), sub_mag, normal_mag);
+
+   if (sat || satfn) {
+      nir_def *is_nan = nir_ult(b, nir_imm_intN_t(b, 0x7c00, 16), abs_u);
+      nir_def *is_inf = nir_ieq_imm(b, abs_u, 0x7c00);
+      nir_def *is_over = nir_uge_imm(b, abs_u, 0x5f00);
+      nir_def *nan_cond = satfn ? nir_ior(b, is_nan, is_inf) : is_nan;
+      mag = nir_bcsel(b, nan_cond, nir_imm_intN_t(b, 0x7f, 16),
+            nir_bcsel(b, is_over, nir_imm_intN_t(b, 0x7e, 16), mag));
+   } else {
+      /* 0x5f40 (464.0h) rounds to even -> 0x7e (448.0); > 464.0h or NaN -> 0x7f. */
+      nir_def *is_nan_or_over =
+         nir_ult(b, nir_imm_intN_t(b, 0x5f40, 16), abs_u);
+      mag = nir_bcsel(b, is_nan_or_over, nir_imm_intN_t(b, 0x7f, 16), mag);
+   }
+
+   return nir_u2u8(b, nir_ior(b, sign, mag));
+}
+
+static nir_def *
+lower_f16_to_e5m2_scalar(nir_builder *b, nir_def *x, bool sat)
+{
+   nir_def *sign = nir_iand_imm(b, nir_ushr_imm(b, x, 8), 0x80);
+   nir_def *abs_u = nir_iand_imm(b, x, 0x7fff);
+
+   /* Because this fuses away f2f32(x) before agx_nir_lower_fp16_ftz() runs,
+    * flush FP16 subnormals (exponent bits [14:10] == 0) to zero when the
+    * shader declares DenormFlushToZero(16). */
+   if (nir_is_denorm_flush_to_zero(
+          b->shader->info.float_controls_execution_mode, 16)) {
+      abs_u = nir_bcsel(b, nir_ult_imm(b, abs_u, 0x0400),
+                        nir_imm_intN_t(b, 0, 16), abs_u);
+   }
+
+   /* E5M2 shares FP16's 5-bit exponent (bias 15), so dropping the low 8
+    * mantissa bits with round-to-nearest-even handles normals, subnormals
+    * (including carry from subnormal to normal), and overflow to Inf (0x7c)
+    * in one pure-integer path without a subnormal branch. */
+   nir_def *lsb = nir_iand_imm(b, nir_ushr_imm(b, abs_u, 8), 1);
+   nir_def *mag = nir_ushr_imm(
+      b, nir_iadd(b, nir_iadd_imm(b, abs_u, 0x7f), lsb), 8);
+   if (sat)
+      mag = nir_umin(b, mag, nir_imm_intN_t(b, 0x7b, 16));
+
+   nir_def *is_nan = nir_ult(b, nir_imm_intN_t(b, 0x7c00, 16), abs_u);
+   mag = nir_bcsel(b, is_nan, nir_imm_intN_t(b, 0x7e, 16), mag);
+   return nir_u2u8(b, nir_ior(b, sign, mag));
+}
+
 /* Follow mov/vecN chains (such as those left by nir_lower_alu_to_scalar
  * before copy propagation, or by a cooperative matrix's elements moved between
  * matrices) from (def, comp) to the ALU instruction that computes it. On
@@ -273,6 +347,22 @@ resolve_fp8_scalar_src(nir_def *def, unsigned comp, nir_op *fp8_op,
    *fp8_op = alu->op;
    *fp8_def = alu->src[0].src.ssa;
    *fp8_comp = alu->src[0].swizzle[comp];
+   return true;
+}
+
+/* Whether (def, comp) comes directly from widening a 16-bit float via f2f32,
+ * and from which component of which FP16 value. */
+static bool
+resolve_f16_scalar_src(nir_def *def, unsigned comp, nir_def **f16_def,
+                       unsigned *f16_comp)
+{
+   nir_alu_instr *alu = chase_scalar_src(&def, &comp);
+   if (!alu || alu->op != nir_op_f2f32 ||
+       alu->src[0].src.ssa->bit_size != 16)
+      return false;
+
+   *f16_def = alu->src[0].src.ssa;
+   *f16_comp = alu->src[0].swizzle[comp];
    return true;
 }
 
@@ -423,6 +513,83 @@ lower_fp8_to_f16_op(nir_builder *b, nir_instr *instr, void *data)
 }
 
 static bool
+is_f16_to_fp8_op(const nir_instr *instr, const void *data)
+{
+   const bool allow_e4m3 = *(const bool *)data;
+
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_f2e4m3fn:
+   case nir_op_f2e4m3fn_sat:
+   case nir_op_f2e4m3fn_satfn:
+      if (!allow_e4m3)
+         return false;
+      break;
+   case nir_op_f2e5m2:
+   case nir_op_f2e5m2_sat:
+      break;
+   default:
+      return false;
+   }
+
+   if (alu->src[0].src.ssa->bit_size != 32)
+      return false;
+
+   for (unsigned c = 0; c < alu->def.num_components; ++c) {
+      nir_def *f16_def;
+      unsigned f16_comp;
+      if (!resolve_f16_scalar_src(alu->src[0].src.ssa, alu->src[0].swizzle[c],
+                                  &f16_def, &f16_comp))
+         return false;
+   }
+
+   return true;
+}
+
+static nir_def *
+lower_f16_to_fp8_op(nir_builder *b, nir_instr *instr, void *data)
+{
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   unsigned n = alu->def.num_components;
+   nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+
+   for (unsigned c = 0; c < n; ++c) {
+      nir_def *f16_def;
+      unsigned f16_comp;
+      bool ok = resolve_f16_scalar_src(alu->src[0].src.ssa,
+                                       alu->src[0].swizzle[c], &f16_def,
+                                       &f16_comp);
+      assert(ok);
+      (void)ok;
+      nir_def *sc = nir_channel(b, f16_def, f16_comp);
+      switch (alu->op) {
+      case nir_op_f2e4m3fn:
+         comps[c] = lower_f16_to_e4m3fn_scalar(b, sc, false, false);
+         break;
+      case nir_op_f2e4m3fn_sat:
+         comps[c] = lower_f16_to_e4m3fn_scalar(b, sc, true, false);
+         break;
+      case nir_op_f2e4m3fn_satfn:
+         comps[c] = lower_f16_to_e4m3fn_scalar(b, sc, false, true);
+         break;
+      case nir_op_f2e5m2:
+         comps[c] = lower_f16_to_e5m2_scalar(b, sc, false);
+         break;
+      case nir_op_f2e5m2_sat:
+         comps[c] = lower_f16_to_e5m2_scalar(b, sc, true);
+         break;
+      default:
+         UNREACHABLE("unexpected opcode");
+      }
+   }
+
+   return nir_vec(b, comps, n);
+}
+
+static bool
 is_float8_op(const nir_instr *instr, const void *data)
 {
    if (instr->type != nir_instr_type_alu)
@@ -499,6 +666,11 @@ agx_nir_lower_float8(nir_shader *shader)
    }
    progress |= nir_shader_lower_instructions(shader, is_fp8_to_f16_op,
                                              lower_fp8_to_f16_op, NULL);
+   const bool allow_f16_e4m3 =
+      !nir_is_rounding_mode_rtz(shader->info.float_controls_execution_mode, 16);
+   progress |= nir_shader_lower_instructions(shader, is_f16_to_fp8_op,
+                                             lower_f16_to_fp8_op,
+                                             (void *)&allow_f16_e4m3);
    if (progress)
       nir_opt_dce(shader);
 
