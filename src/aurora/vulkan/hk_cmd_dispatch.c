@@ -858,7 +858,7 @@ hk_cs_needs_minmax_twin_relaxed(const struct hk_physical_device *phys,
            shader->minmax_set_mask) != 0;
 }
 
-static void
+static struct hk_tier1_reopt *
 hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
 {
    struct hk_api_shader *shader = cmd->state.cs.shader;
@@ -900,11 +900,10 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
       if (opt)
          cmd->state.cs.shader = opt;
       else
-         hk_tier1_reopt_note_use(dev, shader->tier1_reopt,
-                                 cmd->m5_rt_capture
-                                    ? HK_REOPT_USE_WEIGHT_CAPTURE
-                                    : HK_REOPT_USE_WEIGHT_DIRECT);
+         return shader->tier1_reopt;
    }
+
+   return NULL;
 }
 
 /* Whether a strong flush recorded for `dev` with this request has memory
@@ -10889,7 +10888,13 @@ dispatch_grid_shader_impl(struct hk_cmd_buffer *cmd, struct hk_shader *s,
 static void
 dispatch_grid(struct hk_cmd_buffer *cmd, struct agx_grid grid, bool in_threads)
 {
-   hk_cmd_resolve_compute_border(cmd);
+   struct hk_tier1_reopt *reopt = hk_cmd_resolve_compute_border(cmd);
+   if (unlikely(reopt)) {
+      hk_tier1_reopt_note_use(hk_cmd_buffer_device(cmd), reopt,
+                              cmd->m5_rt_capture
+                                 ? HK_REOPT_USE_WEIGHT_CAPTURE
+                                 : HK_REOPT_USE_WEIGHT_DIRECT);
+   }
    struct hk_shader *s = hk_only_variant(cmd->state.cs.shader);
    dispatch_grid_shader(cmd, s, grid, in_threads);
 }

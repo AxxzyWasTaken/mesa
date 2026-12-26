@@ -22021,6 +22021,18 @@ hk_reopt_set_hot_flag_locked(struct hk_tier1_reopt *reopt)
    }
 }
 
+static inline bool
+hk_reopt_mark_hot_locked(struct hk_device *dev, struct hk_tier1_reopt *reopt)
+{
+   hk_reopt_set_hot_flag_locked(reopt);
+   if (reopt->recovered && !reopt->promoted_to_reopt &&
+       dev->reopt.initialized) {
+      reopt->promoted_to_reopt = true;
+      return true;
+   }
+   return false;
+}
+
 static void hk_tier1_reopt_finish_job(struct hk_tier1_reopt *reopt);
 static void hk_tier1_reopt_worker_new(void *job, void *gdata, int thread_index);
 static void hk_tier1_reopt_worker_recover(void *job, void *gdata,
@@ -22729,6 +22741,7 @@ hk_tier1_reopt_worker(struct hk_device *dev, bool is_recover_worker)
    for (;;) {
       struct hk_tier1_reopt *reopt = NULL;
       struct hk_tier1_reopt *drop = NULL;
+      bool kick_reopt_queue = false;
 
       mtx_lock(&dev->reopt.pause_mtx);
       hk_reopt_ensure_lists_locked(dev);
@@ -22748,7 +22761,7 @@ hk_tier1_reopt_worker(struct hk_device *dev, bool is_recover_worker)
                __atomic_load_n(&dev->reopt.use_epoch, __ATOMIC_RELAXED);
             const struct hk_reopt_prio_key key = hk_reopt_job_prio_key(requeue);
             if (hk_reopt_tier_for(&key, cur_epoch) == HK_REOPT_TIER_HOT)
-               hk_reopt_set_hot_flag_locked(requeue);
+               kick_reopt_queue = hk_reopt_mark_hot_locked(dev, requeue);
          }
          requeue = NULL;
       }
@@ -22762,6 +22775,12 @@ hk_tier1_reopt_worker(struct hk_device *dev, bool is_recover_worker)
             reopt = hk_tier1_reopt_pop_best_locked(dev, is_recover_worker);
       }
       mtx_unlock(&dev->reopt.pause_mtx);
+
+      if (kick_reopt_queue &&
+          !__atomic_load_n(&dev->reopt.stopping, __ATOMIC_ACQUIRE)) {
+         util_queue_add_job(&dev->reopt.queue, dev, NULL,
+                            hk_tier1_reopt_worker_new, NULL, 0);
+      }
 
       if (drop) {
          hk_tier1_reopt_finish_job(drop);
@@ -22832,14 +22851,8 @@ hk_tier1_reopt_note_use(struct hk_device *dev, struct hk_tier1_reopt *reopt,
       const uint32_t cur_epoch =
          __atomic_load_n(&dev->reopt.use_epoch, __ATOMIC_RELAXED);
       const struct hk_reopt_prio_key key = hk_reopt_job_prio_key(reopt);
-      if (hk_reopt_tier_for(&key, cur_epoch) == HK_REOPT_TIER_HOT) {
-         hk_reopt_set_hot_flag_locked(reopt);
-         if (reopt->recovered && !reopt->promoted_to_reopt &&
-             dev->reopt.initialized) {
-            reopt->promoted_to_reopt = true;
-            kick_reopt_queue = true;
-         }
-      }
+      if (hk_reopt_tier_for(&key, cur_epoch) == HK_REOPT_TIER_HOT)
+         kick_reopt_queue = hk_reopt_mark_hot_locked(dev, reopt);
    }
    mtx_unlock(&dev->reopt.pause_mtx);
 

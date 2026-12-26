@@ -2190,8 +2190,8 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       cnd_broadcast(&dev->reopt.pause_cnd);
       mtx_unlock(&dev->reopt.pause_mtx);
       dev->reopt.enabled = false;
-      util_queue_finish(&dev->reopt.queue);
       util_queue_finish(&dev->reopt.recover_queue);
+      util_queue_finish(&dev->reopt.queue);
       hk_device_reopt_drain_pending(dev);
       util_queue_destroy(&dev->reopt.queue);
       util_queue_destroy(&dev->reopt.recover_queue);
