@@ -48,7 +48,6 @@
 #include "compiler/spirv/spirv.h"
 
 #include "util/mesa-blake3.h"
-#include "util/u_atomic.h"
 
 struct vk_pipeline_binary {
    struct vk_object_base base;
@@ -242,11 +241,12 @@ vk_pipeline_shader_stage_to_nir(struct vk_device *device,
    return VK_SUCCESS;
 }
 
-void
-vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
-                              const VkPipelineShaderStageCreateInfo *info,
-                              const struct vk_pipeline_robustness_state *rstate,
-                              unsigned char *stage_blake3)
+static void
+vk_pipeline_hash_shader_stage_with_hints(VkPipelineCreateFlags2KHR pipeline_flags,
+                                         const VkPipelineShaderStageCreateInfo *info,
+                                         const struct vk_pipeline_robustness_state *rstate,
+                                         unsigned char *stage_blake3,
+                                         uint32_t *module_hints_out)
 {
    VK_FROM_HANDLE(vk_shader_module, module, info->module);
 
@@ -272,6 +272,8 @@ vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
          _mesa_blake3_update(&ctx, rstate, sizeof(*rstate));
       _mesa_blake3_final(&ctx, stage_blake3);
       blob_finish(&blob);
+      if (module_hints_out != NULL)
+         *module_hints_out = 0;
       return;
    }
 
@@ -294,8 +296,11 @@ vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
    assert(util_bitcount(info->stage) == 1);
    _mesa_blake3_update(&ctx, &info->stage, sizeof(info->stage));
 
+   uint32_t module_hints = 0;
    if (module) {
       _mesa_blake3_update(&ctx, module->hash, sizeof(module->hash));
+      module_hints = vk_shader_module_hash_decode_hints(module->hash,
+                                                        sizeof(module->hash));
    } else if (minfo) {
       /* Hash the code first to ensure we end up with the same final hash as
        * when the module is passed as VkPipelineShaderStageCreateInfo::module.
@@ -303,12 +308,16 @@ vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
       blake3_hash module_hash;
       vk_shader_module_hash(minfo, module_hash);
       _mesa_blake3_update(&ctx, module_hash, sizeof(module_hash));
+      module_hints = vk_shader_module_hash_decode_hints(module_hash,
+                                                        sizeof(module_hash));
    } else {
       /* It is legal to pass in arbitrary identifiers as long as they don't exceed
        * the limit. Shaders with bogus identifiers are more or less guaranteed to fail. */
       assert(iinfo);
       assert(iinfo->identifierSize <= VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT);
       _mesa_blake3_update(&ctx, iinfo->pIdentifier, iinfo->identifierSize);
+      module_hints = vk_shader_module_hash_decode_hints(iinfo->pIdentifier,
+                                                        iinfo->identifierSize);
    }
 
    _mesa_blake3_update(&ctx, &internal_flags, sizeof(internal_flags));
@@ -340,6 +349,18 @@ vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
    _mesa_blake3_update(&ctx, &req_subgroup_size, sizeof(req_subgroup_size));
 
    _mesa_blake3_final(&ctx, stage_blake3);
+   if (module_hints_out != NULL)
+      *module_hints_out = module_hints;
+}
+
+void
+vk_pipeline_hash_shader_stage(VkPipelineCreateFlags2KHR pipeline_flags,
+                              const VkPipelineShaderStageCreateInfo *info,
+                              const struct vk_pipeline_robustness_state *rstate,
+                              unsigned char *stage_blake3)
+{
+   vk_pipeline_hash_shader_stage_with_hints(pipeline_flags, info, rstate,
+                                            stage_blake3, NULL);
 }
 
 void
@@ -983,6 +1004,7 @@ struct vk_pipeline_stage {
 
    /* Retained when a graphics library drops the borrowed create info. */
    uint32_t type_hints;
+   uint32_t fs_hash_hints;
 
    /* Hash used to lookup the precomp */
    blake3_hash precomp_key;
@@ -1002,14 +1024,20 @@ struct vk_pipeline_stage {
  * without translating SPIR-V on a cache hit. Never infer absence from a
  * missing module, malformed instruction or incomplete declaration section.
  */
-uint32_t
-vk_spirv_type_hints(const uint32_t *code, size_t size)
+static uint32_t
+vk_spirv_scan_type_hints(const uint32_t *code, size_t size,
+                         bool *need_fs_hints)
 {
+   if (need_fs_hints != NULL)
+      *need_fs_hints = false;
+
    if (!code || size < 20 || size % 4 || code[0] != SpvMagicNumber)
       return 0;
 
    uint32_t hints = VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT |
                     VK_SHADER_HASH_STATE_NO_IMAGE_BIT;
+   bool seen_entry_point = false;
+   bool has_fragment_entry_point = false;
    const size_t words = size / 4;
    for (size_t i = 5; i < words;) {
       const uint32_t count = code[i] >> SpvWordCountShift;
@@ -1017,6 +1045,13 @@ vk_spirv_type_hints(const uint32_t *code, size_t size)
          return 0;
 
       switch (code[i] & SpvOpCodeMask) {
+      case SpvOpEntryPoint:
+         if (count < 4)
+            return 0;
+         seen_entry_point = true;
+         if (code[i + 1] == SpvExecutionModelFragment)
+            has_fragment_entry_point = true;
+         break;
       case SpvOpTypeRayQueryKHR:
          if (count != 2)
             return 0;
@@ -1028,34 +1063,38 @@ vk_spirv_type_hints(const uint32_t *code, size_t size)
          hints &= ~VK_SHADER_HASH_STATE_NO_IMAGE_BIT;
          break;
       case SpvOpFunction:
-         return count == 5 ? hints : 0;
+         if (count != 5)
+            return 0;
+         if (need_fs_hints != NULL)
+            *need_fs_hints = !seen_entry_point || has_fragment_entry_point;
+         return hints;
       }
       i += count;
    }
+
+   /* Header-only SPIR-V without OpFunction fails closed for type hints, while
+    * still allowing fragment hint extraction when no non-fragment entry point
+    * rules it out.
+    */
+   if (need_fs_hints != NULL)
+      *need_fs_hints = !seen_entry_point || has_fragment_entry_point;
    return 0;
 }
 
-static uint32_t
-vk_pipeline_stage_type_hints(const VkPipelineShaderStageCreateInfo *info)
+uint32_t
+vk_spirv_type_hints(const uint32_t *code, size_t size)
 {
-   if (get_builtin_nir(info))
-      return 0;
+   return vk_spirv_scan_type_hints(code, size, NULL);
+}
 
-   VK_FROM_HANDLE(vk_shader_module, module, info->module);
-   if (module) {
-      const uint32_t initialized = BITFIELD_BIT(31);
-      uint32_t cached = p_atomic_read_relaxed(&module->spirv_type_hints);
-      if (!cached) {
-         cached = initialized | vk_spirv_type_hints(
-            (const uint32_t *)module->data, module->size);
-         p_atomic_set(&module->spirv_type_hints, cached);
-      }
-      return cached & ~initialized;
-   }
-
-   const VkShaderModuleCreateInfo *minfo =
-      vk_find_struct_const(info->pNext, SHADER_MODULE_CREATE_INFO);
-   return minfo ? vk_spirv_type_hints(minfo->pCode, minfo->codeSize) : 0;
+uint32_t
+vk_spirv_module_hash_hints(const uint32_t *code, size_t size)
+{
+   bool need_fs_hints = false;
+   uint32_t hints = vk_spirv_scan_type_hints(code, size, &need_fs_hints);
+   if (need_fs_hints)
+      hints |= vk_spirv_fs_hash_hints(code, size);
+   return hints;
 }
 
 static void
@@ -1071,11 +1110,19 @@ vk_pipeline_hash_precomp_shader_stage(struct vk_device *device,
    rs.shader_64bit_indexing =
       (pipeline_flags & VK_PIPELINE_CREATE_2_64_BIT_INDEXING_BIT_EXT) != 0;
 
-   vk_pipeline_hash_shader_stage(pipeline_flags, info,
-                                 &rs, stage->precomp_key);
+   uint32_t module_hints = 0;
+   vk_pipeline_hash_shader_stage_with_hints(pipeline_flags, info, &rs,
+                                            stage->precomp_key, &module_hints);
    if (stage->stage < MESA_SHADER_MESH_STAGES &&
-       device->shader_ops->hash_state_with_hints)
-      stage->type_hints = vk_pipeline_stage_type_hints(info);
+       device->shader_ops->hash_state_with_hints) {
+      stage->type_hints = module_hints & VK_SHADER_HASH_STATE_TYPE_HINTS_MASK;
+      if (stage->stage == MESA_SHADER_FRAGMENT) {
+         const nir_shader *builtin_nir = get_builtin_nir(info);
+         stage->fs_hash_hints = builtin_nir != NULL
+            ? vk_nir_fs_hash_hints(builtin_nir)
+            : (module_hints & VK_SHADER_HASH_STATE_FS_HINTS_MASK);
+      }
+   }
 }
 
 static VkResult
@@ -1985,33 +2032,7 @@ vk_pipeline_stage_fs_hash_hints(const struct vk_pipeline_stage *stage)
    if (stage->precomp != NULL)
       return stage->precomp->fs_hash_hints;
 
-   if (stage->create_info == NULL)
-      return 0;
-
-   nir_shader *builtin_nir = get_builtin_nir(stage->create_info);
-   if (builtin_nir != NULL)
-      return vk_nir_fs_hash_hints(builtin_nir);
-
-   VK_FROM_HANDLE(vk_shader_module, module, stage->create_info->module);
-   if (module != NULL) {
-      const uint32_t initialized = BITFIELD_BIT(31);
-      uint32_t cached = p_atomic_read_relaxed(&module->spirv_fs_hints);
-      if (cached == 0) {
-         cached = initialized |
-                  vk_spirv_fs_hash_hints((const uint32_t *)module->data,
-                                         module->size);
-         p_atomic_set(&module->spirv_fs_hints, cached);
-      }
-      return cached & ~initialized;
-   }
-
-   const VkShaderModuleCreateInfo *minfo =
-      vk_find_struct_const(stage->create_info->pNext,
-                           SHADER_MODULE_CREATE_INFO);
-   if (minfo != NULL)
-      return vk_spirv_fs_hash_hints(minfo->pCode, minfo->codeSize);
-
-   return 0;
+   return stage->fs_hash_hints;
 }
 
 /* Compute all the state necessary for compilation, this includes precomp

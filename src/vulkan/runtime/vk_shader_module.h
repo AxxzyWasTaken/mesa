@@ -43,15 +43,38 @@ struct vk_shader_module {
    struct nir_shader *nir;
    blake3_hash hash;
    uint32_t size;
-   /* Lazy SPIR-V fragment hash-hint cache (VK_SHADER_HASH_STATE_FS_* plus
-    * bit 31 initialized). Keeps data[] 4-byte aligned. */
-   uint32_t spirv_fs_hints;
-   /* Cached SPIR-V type hints plus a nonzero initialized bit. */
-   uint32_t spirv_type_hints;
    char data[0];
 };
 
 extern const uint8_t vk_shaderModuleIdentifierAlgorithmUUID[VK_UUID_SIZE];
+
+/* Shader module hashes/identifiers carry the 224-bit BLAKE3 prefix in bytes
+ * 0..27 and little-endian SPIR-V pipeline-hash hints in bytes 28..31 so
+ * VK_EXT_shader_module_identifier lookups recover the exact same state hash
+ * hints as VkShaderModule and inline VkShaderModuleCreateInfo pipelines.
+ */
+#define VK_SHADER_MODULE_HASH_HINTS_OFFSET 28
+
+static inline void
+vk_shader_module_hash_encode_hints(blake3_hash hash, uint32_t hints)
+{
+   hash[VK_SHADER_MODULE_HASH_HINTS_OFFSET + 0] = (uint8_t)(hints & 0xffu);
+   hash[VK_SHADER_MODULE_HASH_HINTS_OFFSET + 1] = (uint8_t)((hints >> 8) & 0xffu);
+   hash[VK_SHADER_MODULE_HASH_HINTS_OFFSET + 2] = (uint8_t)((hints >> 16) & 0xffu);
+   hash[VK_SHADER_MODULE_HASH_HINTS_OFFSET + 3] = (uint8_t)((hints >> 24) & 0xffu);
+}
+
+static inline uint32_t
+vk_shader_module_hash_decode_hints(const uint8_t *identifier, uint32_t size)
+{
+   if (identifier == NULL || size != sizeof(blake3_hash))
+      return 0;
+
+   return ((uint32_t)identifier[VK_SHADER_MODULE_HASH_HINTS_OFFSET + 0]) |
+          ((uint32_t)identifier[VK_SHADER_MODULE_HASH_HINTS_OFFSET + 1] << 8) |
+          ((uint32_t)identifier[VK_SHADER_MODULE_HASH_HINTS_OFFSET + 2] << 16) |
+          ((uint32_t)identifier[VK_SHADER_MODULE_HASH_HINTS_OFFSET + 3] << 24);
+}
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(vk_shader_module, base, VkShaderModule,
                                VK_OBJECT_TYPE_SHADER_MODULE)
@@ -62,6 +85,7 @@ void vk_shader_module_init(struct vk_device *device,
 
 uint32_t vk_spirv_type_hints(const uint32_t *code, size_t size);
 uint32_t vk_spirv_fs_hash_hints(const uint32_t *code, size_t size);
+uint32_t vk_spirv_module_hash_hints(const uint32_t *code, size_t size);
 
 void vk_shader_module_hash(const VkShaderModuleCreateInfo *create_info,
                            blake3_hash hash);

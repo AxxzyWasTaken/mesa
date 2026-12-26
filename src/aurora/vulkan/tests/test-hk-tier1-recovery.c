@@ -317,6 +317,8 @@ struct how {
    VkPipelineCreateFlags flags;
    VkPipelineCreateFlags2KHR flags2;
    const VkPipelineShaderStageModuleIdentifierCreateInfoEXT *identifier;
+   const VkPipelineShaderStageModuleIdentifierCreateInfoEXT *vs_identifier;
+   const VkPipelineShaderStageModuleIdentifierCreateInfoEXT *fs_identifier;
    const VkPipelineBinaryInfoKHR *binaries;
    const VkPipelineRobustnessCreateInfoEXT *robustness;
 };
@@ -355,10 +357,15 @@ create_graphics(struct how how, VkPipeline *out)
    const VkPipelineShaderStageCreateInfo stages[] = {
       {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = run.vs, .pName = "main",
+         .pNext = how.vs_identifier,
+         .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = how.vs_identifier ? VK_NULL_HANDLE : run.vs,
+         .pName = "main",
       }, {
          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-         .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = run.fs,
+         .pNext = how.fs_identifier,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = how.fs_identifier ? VK_NULL_HANDLE : run.fs,
          .pName = "main", .pSpecializationInfo = SPEC(FS_SEED),
       },
    };
@@ -552,6 +559,8 @@ static struct {
    size_t binary_size;
    VkPipelineBinaryKeyKHR binary_key;
    VkShaderModuleIdentifierEXT identifier;
+   VkShaderModuleIdentifierEXT vs_identifier;
+   VkShaderModuleIdentifierEXT fs_identifier;
 } app;
 
 /* The first run, which creates everything and exits. */
@@ -572,6 +581,10 @@ interrupted_run(void)
 
    app.identifier.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
    PROC(GetShaderModuleIdentifierEXT)(run.device, run.cs, &app.identifier);
+   app.vs_identifier.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+   PROC(GetShaderModuleIdentifierEXT)(run.device, run.vs, &app.vs_identifier);
+   app.fs_identifier.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_IDENTIFIER_EXT;
+   PROC(GetShaderModuleIdentifierEXT)(run.device, run.fs, &app.fs_identifier);
 
    CHECK(PROC(GetPipelineCacheData)(run.device, run.cache, &app.cache_size,
                                     NULL) == VK_SUCCESS);
@@ -656,6 +669,23 @@ compile_required_run(void)
    }
    CHECK(create_graphics(how, &gfx) == VK_SUCCESS);
    CHECK(is_fast(fragment_shader(gfx), true));
+   const VkPipelineShaderStageModuleIdentifierCreateInfoEXT vs_id = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT,
+      .identifierSize = app.vs_identifier.identifierSize,
+      .pIdentifier = app.vs_identifier.identifier,
+   };
+   const VkPipelineShaderStageModuleIdentifierCreateInfoEXT fs_id = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT,
+      .identifierSize = app.fs_identifier.identifierSize,
+      .pIdentifier = app.fs_identifier.identifier,
+   };
+   struct how gfx_by_id = how;
+   gfx_by_id.vs_identifier = &vs_id;
+   gfx_by_id.fs_identifier = &fs_id;
+   VkPipeline gfx_id = VK_NULL_HANDLE;
+   CHECK(create_graphics(gfx_by_id, &gfx_id) == VK_SUCCESS);
+   CHECK(is_fast(fragment_shader(gfx_id), true));
+   destroy(gfx_id);
    CHECK(!app_compiles && !other_compiles);
    /* New shaders still have all of their budget. */
    CHECK(!p_atomic_read(&run.dev->reopt.pending_jobs));

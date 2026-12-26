@@ -29,6 +29,7 @@
 #include "vk_log.h"
 #include "vk_nir.h"
 #include "vk_pipeline.h"
+#include "vk_shader.h"
 #include "vk_util.h"
 
 void vk_shader_module_init(struct vk_device *device,
@@ -38,8 +39,6 @@ void vk_shader_module_init(struct vk_device *device,
    vk_object_base_init(device, &module->base, VK_OBJECT_TYPE_SHADER_MODULE);
 
    module->nir = NULL;
-   module->spirv_fs_hints = 0;
-   module->spirv_type_hints = 0;
 
    module->size = create_info->codeSize;
    memcpy(module->data, create_info->pCode, module->size);
@@ -50,7 +49,16 @@ void vk_shader_module_init(struct vk_device *device,
 void vk_shader_module_hash(const VkShaderModuleCreateInfo *create_info,
                            blake3_hash hash)
 {
+   STATIC_ASSERT(VK_SHADER_MODULE_HASH_HINTS_OFFSET + sizeof(uint32_t) ==
+                 sizeof(blake3_hash));
+   STATIC_ASSERT(sizeof(blake3_hash) <= VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT);
+   STATIC_ASSERT((VK_SHADER_HASH_STATE_TYPE_HINTS_MASK &
+                  VK_SHADER_HASH_STATE_FS_HINTS_MASK) == 0);
+
    _mesa_blake3_compute(create_info->pCode, create_info->codeSize, hash);
+   const uint32_t hints =
+      vk_spirv_module_hash_hints(create_info->pCode, create_info->codeSize);
+   vk_shader_module_hash_encode_hints(hash, hints);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -78,7 +86,7 @@ vk_common_CreateShaderModule(VkDevice _device,
     return VK_SUCCESS;
 }
 
-const uint8_t vk_shaderModuleIdentifierAlgorithmUUID[VK_UUID_SIZE] = "MESA-BLAKE3";
+const uint8_t vk_shaderModuleIdentifierAlgorithmUUID[VK_UUID_SIZE] = "MESA-BLAKE3-H1";
 
 VKAPI_ATTR void VKAPI_CALL
 vk_common_GetShaderModuleIdentifierEXT(VkDevice _device,
@@ -95,8 +103,7 @@ vk_common_GetShaderModuleCreateInfoIdentifierEXT(VkDevice _device,
                                                  const VkShaderModuleCreateInfo *pCreateInfo,
                                                  VkShaderModuleIdentifierEXT *pIdentifier)
 {
-   _mesa_blake3_compute(pCreateInfo->pCode, pCreateInfo->codeSize,
-                        pIdentifier->identifier);
+   vk_shader_module_hash(pCreateInfo, pIdentifier->identifier);
    pIdentifier->identifierSize = sizeof(blake3_hash);
 }
 
