@@ -14,9 +14,11 @@
 #include <unistd.h>
 
 #include "aurora/compiler/agx_compile.h"
+#include "aurora/lib/agx3c_va.h"
 #include "aurora/lib/agx_vdm_hal200_direct_draw_core.h"
 #include "aurora/lib/agx_vdm_index_list_core.h"
 #include "aurora/lib/agx_vdm_state_core.h"
+#include "aurora/lib/agx_vdm_stream_link_core.h"
 #include "compiler/nir/nir_builder.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
@@ -123,6 +125,27 @@ read_pool_va(struct agx_batch *batch, uint64_t va, void *out, size_t len)
          if (!cpu)
             return false;
          memcpy(out, cpu + (va - bo->va->addr), len);
+         return true;
+      }
+   }
+   return false;
+}
+
+/* Locate a batch pool BO containing mapped CPU pointer ptr and return its VA. */
+static bool
+find_pool_cpu_va(struct agx_batch *batch, const uint8_t *ptr, size_t len,
+                 uint64_t *va_out)
+{
+   util_dynarray_foreach(&batch->pool.bos, struct agx_bo *, bo_ptr) {
+      struct agx_bo *bo = *bo_ptr;
+      if (!bo || !bo->va)
+         continue;
+      const uint8_t *cpu = agx_bo_map(bo);
+      if (!cpu)
+         continue;
+      if (ptr >= cpu && (size_t)(ptr - cpu) <= bo->size &&
+          len <= bo->size - (size_t)(ptr - cpu)) {
+         *va_out = bo->va->addr + (uint64_t)(ptr - cpu);
          return true;
       }
    }
@@ -385,14 +408,47 @@ main(void)
          .index_size = 1,
          .index.resource = ib_u8,
          .instance_count = 1,
+         .primitive_restart = true,
+         .restart_index = 0xffu,
       };
       struct pipe_draw_start_count_bias u8_draws[2] = {
          {.start = 0, .count = 3, .index_bias = 0},
          {.start = 3, .count = 3, .index_bias = 0},
       };
+      const uint64_t u8_bo_va = agx_resource(ib_u8)->bo->va->addr;
+      const uint64_t u8_bo_end = u8_bo_va + agx_resource(ib_u8)->bo->size;
+
+      /* Single U8 draw: HAL300 (M5 and G18G) must widen U8 indices to U16. */
+      const uint64_t d_u8_single = ctx->perf.draws;
+      pctx->draw_vbo(pctx, &u8_info, 0, NULL, &u8_draws[0], 1);
+      CHECK(ctx->perf.draws == d_u8_single + 1);
+      if (hal300) {
+         struct agx_vdm_index_list_direct_indexed_info unpacked = {0};
+         CHECK(agx_vdm_index_list_direct_indexed_unpack(
+            agx_vdm_index_list_record_chip(dev->chip),
+            ctx->batch->vdm.current - 32, 32, &unpacked));
+         CHECK(unpacked.index_size == AGX_VDM_INDEX_LIST_INDEX_SIZE_U16);
+         CHECK(unpacked.count == 3 && unpacked.instances == 1);
+         CHECK(unpacked.restart_enable);
+         CHECK(unpacked.index_buffer < u8_bo_va ||
+               unpacked.index_buffer >= u8_bo_end);
+      }
+
+      /* Multi-draw U8: HAL300 must route through U8->U16 widening per draw. */
       const uint64_t d_u8 = ctx->perf.draws;
       pctx->draw_vbo(pctx, &u8_info, 0, NULL, u8_draws, ARRAY_SIZE(u8_draws));
       CHECK(ctx->perf.draws == d_u8 + 2);
+      if (hal300) {
+         struct agx_vdm_index_list_direct_indexed_info unpacked = {0};
+         CHECK(agx_vdm_index_list_direct_indexed_unpack(
+            agx_vdm_index_list_record_chip(dev->chip),
+            ctx->batch->vdm.current - 32, 32, &unpacked));
+         CHECK(unpacked.index_size == AGX_VDM_INDEX_LIST_INDEX_SIZE_U16);
+         CHECK(unpacked.count == 3 && unpacked.instances == 1);
+         CHECK(unpacked.restart_enable);
+         CHECK(unpacked.index_buffer < u8_bo_va ||
+               unpacked.index_buffer >= u8_bo_end);
+      }
 
       pctx->flush(pctx, NULL, 0);
       if (!g18g) CHECK(!ctx->any_faults); else ctx->any_faults = false;
@@ -640,6 +696,92 @@ main(void)
       pctx->flush(pctx, NULL, 0);
       if (!g18g) CHECK(!ctx->any_faults); else ctx->any_faults = false;
       pipe_resource_reference(&mdi_buf, NULL);
+   }
+
+   /* ---------------------------------------------------------------------
+    * 7. HAL300 (M5 and G18G) VDM Stream Link compaction and CDM stream-full
+    *    batch rollover
+    * --------------------------------------------------------------------- */
+   if (hal300) {
+      pctx->bind_vs_state(pctx, vs_plain);
+      struct pipe_draw_info link_info = {
+         .mode = MESA_PRIM_TRIANGLES,
+         .instance_count = 1,
+      };
+      struct pipe_draw_start_count_bias link_draws[2] = {
+         {.start = 0, .count = 3},
+         {.start = 3, .count = 3},
+      };
+
+      /* 7a. Trigger a VDM chunk rollover in agx_draw_vbo() and verify the
+       * Stream Link target is compacted relative to AGX_M5_DRIVER_BASE. */
+      pctx->draw_vbo(pctx, &link_info, 0, NULL, &link_draws[0], 1);
+      CHECK(ctx->batch && ctx->batch->vdm.bo);
+      uint8_t *link_pos = ctx->batch->vdm.current;
+      ctx->batch->vdm.end = link_pos + 0x400;
+
+      pctx->draw_vbo(pctx, &link_info, 0, NULL, &link_draws[1], 1);
+      CHECK(ctx->batch && ctx->batch->vdm.end != link_pos + 0x400);
+      const uint8_t *new_chunk_cpu = ctx->batch->vdm.end - 65536;
+      CHECK(ctx->batch->vdm.current > new_chunk_cpu &&
+            ctx->batch->vdm.current <= ctx->batch->vdm.end);
+      uint64_t new_chunk_gpu = 0;
+      CHECK(find_pool_cpu_va(ctx->batch, new_chunk_cpu, 65536, &new_chunk_gpu));
+      uint64_t expected_compact = 0;
+      CHECK(agx_m5_vdm_compact(new_chunk_gpu, &expected_compact));
+      CHECK(new_chunk_gpu >= AGX_M5_DRIVER_BASE &&
+            expected_compact != new_chunk_gpu);
+      uint64_t link_target = 0;
+      CHECK(agx_vdm_stream_link_core_unpack(
+         dev->chip, link_pos, AGX_VDM_STREAM_LINK_CORE_LENGTH, &link_target));
+      CHECK(link_target == expected_compact);
+
+      /* 7b. Trigger a second VDM chunk rollover from agx_draw_multi(). */
+      uint8_t *multi_link_pos = ctx->batch->vdm.current;
+      ctx->batch->vdm.end = multi_link_pos + 0x400;
+
+      pctx->draw_vbo(pctx, &link_info, 0, NULL, link_draws,
+                     ARRAY_SIZE(link_draws));
+      CHECK(ctx->batch && ctx->batch->vdm.end != multi_link_pos + 0x400);
+      const uint8_t *multi_chunk_cpu = ctx->batch->vdm.end - 65536;
+      CHECK(ctx->batch->vdm.current > multi_chunk_cpu &&
+            ctx->batch->vdm.current <= ctx->batch->vdm.end);
+      uint64_t multi_chunk_gpu = 0;
+      CHECK(find_pool_cpu_va(ctx->batch, multi_chunk_cpu, 65536,
+                             &multi_chunk_gpu));
+      uint64_t multi_compact = 0;
+      CHECK(agx_m5_vdm_compact(multi_chunk_gpu, &multi_compact));
+      uint64_t multi_target = 0;
+      CHECK(agx_vdm_stream_link_core_unpack(
+         dev->chip, multi_link_pos, AGX_VDM_STREAM_LINK_CORE_LENGTH,
+         &multi_target));
+      CHECK(multi_target == multi_compact);
+
+      pctx->flush(pctx, NULL, 0);
+      if (!g18g) CHECK(!ctx->any_faults); else ctx->any_faults = false;
+
+      /* 7c. Verify CDM stream-full forces a fresh batch on HAL300 instead of
+       * linking batch->cdm into another BO while recording offsets from
+       * batch->cdm.bo. */
+      struct pipe_query *ia_q = pctx->create_query(
+         pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE,
+         PIPE_STAT_QUERY_IA_VERTICES);
+      CHECK(ia_q);
+      CHECK(pctx->begin_query(pctx, ia_q));
+      pctx->draw_vbo(pctx, &link_info, 0, NULL, &link_draws[0], 1);
+      CHECK(ctx->batch && ctx->batch->draws == 1 && ctx->batch->cdm.bo);
+      ctx->batch->cdm.end = ctx->batch->cdm.current + 0x1000;
+
+      pctx->draw_vbo(pctx, &link_info, 0, NULL, &link_draws[1], 1);
+      CHECK(ctx->batch && ctx->batch->draws == 1 && ctx->batch->cdm.bo);
+      const uint8_t *cdm_base = agx_bo_map(ctx->batch->cdm.bo);
+      CHECK(cdm_base && ctx->batch->cdm.current >= cdm_base &&
+            ctx->batch->cdm.current <= cdm_base + ctx->batch->cdm.bo->size);
+
+      CHECK(pctx->end_query(pctx, ia_q));
+      pctx->destroy_query(pctx, ia_q);
+      pctx->flush(pctx, NULL, 0);
+      if (!g18g) CHECK(!ctx->any_faults); else ctx->any_faults = false;
    }
 
    /* Suppress unused warning on non-G18G */
