@@ -5230,6 +5230,75 @@ TEST(M5DenseSampleSchedule, AcceptanceGateBoundaries)
       auto bad = cand; bad.nonloop_mem_overlaps = base.nonloop_mem_overlaps - 1;
       EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &bad));
    }
+
+   /* Large non-loop sample-batching recovery may spend up to 1 non-loop wait
+    * carrier per 16 gained sample overlaps and 64 gained issue-to-use
+    * instructions (capped at 2), while rejecting loop-carrier growth,
+    * negative distance deltas, or gains below either threshold. */
+   {
+      auto big = base;
+      big.nr_gprs = 128;
+      big.nonloop_sample_overlaps = base.nonloop_sample_overlaps + 16;
+      big.nonloop_sample_issue_dist = base.nonloop_sample_issue_dist + 64;
+      big.stats.carriers = base.stats.carriers + 1;
+      EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &big));
+
+      auto too_many = big;
+      too_many.stats.carriers = base.stats.carriers + 2;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &too_many));
+
+      auto short_dist = big;
+      short_dist.nonloop_sample_issue_dist =
+         base.nonloop_sample_issue_dist + 63;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &short_dist));
+
+      auto neg_dist = big;
+      neg_dist.nonloop_sample_issue_dist =
+         base.nonloop_sample_issue_dist - 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &neg_dist));
+
+      auto short_ovl = big;
+      short_ovl.nonloop_sample_overlaps = base.nonloop_sample_overlaps + 15;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &short_ovl));
+
+      auto loop_wait = big;
+      loop_wait.loop_carriers = base.loop_carriers + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &loop_wait));
+
+      /* Even when total carriers stay neutral, adding a loop carrier rejects. */
+      auto loop_trade = big;
+      loop_trade.stats.carriers = base.stats.carriers;
+      loop_trade.loop_carriers = base.loop_carriers + 1;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &loop_trade));
+
+      /* Exact second-carrier cutoff: +32 overlaps and +128 issue distance. */
+      auto two = base;
+      two.nr_gprs = 128;
+      two.nonloop_sample_overlaps = base.nonloop_sample_overlaps + 32;
+      two.nonloop_sample_issue_dist = base.nonloop_sample_issue_dist + 128;
+      two.stats.carriers = base.stats.carriers + 2;
+      EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &two));
+
+      auto two_short_ovl = two;
+      two_short_ovl.nonloop_sample_overlaps =
+         base.nonloop_sample_overlaps + 31;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &two_short_ovl));
+
+      auto two_short_dist = two;
+      two_short_dist.nonloop_sample_issue_dist =
+         base.nonloop_sample_issue_dist + 127;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &two_short_dist));
+
+      /* Cap at 2 extra carriers even with larger gains. */
+      auto huge = base;
+      huge.nr_gprs = 128;
+      huge.nonloop_sample_overlaps = base.nonloop_sample_overlaps + 48;
+      huge.nonloop_sample_issue_dist = base.nonloop_sample_issue_dist + 256;
+      huge.stats.carriers = base.stats.carriers + 2;
+      EXPECT_TRUE(agx_m5_dense_sample_sched_better(&base, &huge));
+      huge.stats.carriers = base.stats.carriers + 3;
+      EXPECT_FALSE(agx_m5_dense_sample_sched_better(&base, &huge));
+   }
 }
 
 namespace {

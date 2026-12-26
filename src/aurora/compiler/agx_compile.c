@@ -31524,11 +31524,11 @@ agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
        cand->nr_gprs > base_occ.max_registers)
       return false;
 
-   /* No extra memory loads, texture ops, waits, or control-flow drains. */
+   /* No extra memory loads, texture ops, loop waits, or control-flow drains. */
    if (cand->stats.texture_operations > base->stats.texture_operations ||
        cand->device_loads > base->device_loads ||
        cand->shared_loads > base->shared_loads ||
-       cand->stats.carriers > base->stats.carriers ||
+       cand->loop_carriers > base->loop_carriers ||
        cand->stats.cf_drains > base->stats.cf_drains ||
        cand->stats.loop_cf_drains > base->stats.loop_cf_drains)
       return false;
@@ -31539,6 +31539,22 @@ agx_m5_dense_sample_sched_better(const struct agx_shader_info *base,
         cand->nonloop_sample_issue_dist < base->nonloop_sample_issue_dist) ||
        cand->loop_sample_overlaps < base->loop_sample_overlaps ||
        cand->nonloop_mem_overlaps < base->nonloop_mem_overlaps)
+      return false;
+
+   const unsigned ovl_gain =
+      cand->nonloop_sample_overlaps - base->nonloop_sample_overlaps;
+   const unsigned dist_gain =
+      cand->nonloop_sample_issue_dist > base->nonloop_sample_issue_dist
+         ? cand->nonloop_sample_issue_dist - base->nonloop_sample_issue_dist
+         : 0u;
+   /* Batching dense non-loop texture sequences can add a standalone non-CF
+    * wait carrier while eliminating many serialized latency stalls. Allow at
+    * most one extra non-loop carrier per 16 gained sample overlaps and 64
+    * gained issue-to-use instructions (capped at 2 per trial), keeping small
+    * overlap gains strictly carrier-neutral. */
+   const unsigned max_extra_carriers =
+      MIN2(2u, MIN2(ovl_gain / 16u, dist_gain / 64u));
+   if (cand->stats.carriers > base->stats.carriers + max_extra_carriers)
       return false;
 
    /* Bound static instruction, native, and staging-copy growth. */
