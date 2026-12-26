@@ -319,6 +319,7 @@ hk_clear_image_planes(struct hk_cmd_buffer *cmd, struct hk_image *image,
       }
    }
 
+   hk_g17p_storage_cmd_note_alias_write(cmd, image);
    hk_zclear_internal_end(cmd);
 }
 

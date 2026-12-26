@@ -14095,6 +14095,7 @@ hk_CmdBlitImage2(VkCommandBuffer commandBuffer,
       VK_FROM_HANDLE(hk_image, dst, pBlitImageInfo->dstImage);
       hk_cmd_note_alias_fd_image(cmd, src);
       hk_cmd_note_alias_fd_image(cmd, dst);
+      hk_g17p_storage_cmd_note_alias_write(cmd, dst);
    }
 
    /* Transfer stage: the streams recorded here belong to the transfer
@@ -14117,6 +14118,7 @@ hk_CmdResolveImage2(VkCommandBuffer commandBuffer,
       VK_FROM_HANDLE(hk_image, dst, pResolveImageInfo->dstImage);
       hk_cmd_note_alias_fd_image(cmd, src);
       hk_cmd_note_alias_fd_image(cmd, dst);
+      hk_g17p_storage_cmd_note_alias_write(cmd, dst);
       hk_zclear_write_image(cmd, dst);
       hk_undef_contents_note_write(cmd, dst);
    }
@@ -14998,6 +15000,7 @@ hk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(hk_image, dst_image, pCopyBufferToImageInfo->dstImage);
    hk_cmd_note_alias_fd_buffer(cmd, src_buf);
    hk_cmd_note_alias_fd_image(cmd, dst_image);
+   hk_g17p_storage_cmd_note_alias_write(cmd, dst_image);
    const struct hk_qcopy_dst_capture qcap = hk_qcopy_dst_capture_begin(
       cmd, dev->host_qcopy_enabled && hk_cmd_track_qcopy_dst_buf(cmd, src_buf));
 
@@ -15091,6 +15094,7 @@ hk_CmdCopyImage2(VkCommandBuffer commandBuffer,
       VK_FROM_HANDLE(hk_image, dst, pCopyImageInfo->dstImage);
       hk_cmd_note_alias_fd_image(cmd, src);
       hk_cmd_note_alias_fd_image(cmd, dst);
+      hk_g17p_storage_cmd_note_alias_write(cmd, dst);
       hk_zclear_write_image(cmd, dst);
       hk_undef_contents_note_write(cmd, dst);
    }

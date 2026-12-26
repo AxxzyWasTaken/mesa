@@ -197,6 +197,9 @@ struct hk_image {
    uint64_t g17p_storage_uncomp_layers_m0;
    /* Atomic 0/1: another live image overlapped this image's BO range. */
    uint32_t g17p_storage_has_va_alias;
+   /* Atomic 0/1: bound to imported/exported memory whose aliases may map at a
+    * different GPU VA, so intra-CB VA eviction cannot track them. */
+   uint32_t g17p_storage_has_external_alias;
 
    /* True when any plane is bound to an fd/dma-buf imported VkDeviceMemory. */
    bool alias_fd;
