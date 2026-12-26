@@ -4234,6 +4234,38 @@ static void
 hk_flush_deferred_clears_for_barrier_init(struct hk_cmd_buffer *cmd,
                                           const VkDependencyInfo *info);
 
+static bool
+hk_deferred_clears_overlap_image_range(const struct hk_cmd_buffer *cmd,
+                                       const struct hk_image *image,
+                                       const VkImageSubresourceRange *range)
+{
+   if (!cmd || !image || !range || !cmd->state.deferred_clear_count)
+      return false;
+
+   const uint32_t base_mip = range->baseMipLevel;
+   const uint32_t mip_count =
+      vk_image_subresource_level_count(&image->vk, range);
+   const uint32_t mip_end = base_mip + mip_count;
+   const uint32_t base_layer = range->baseArrayLayer;
+   const uint32_t layer_count =
+      vk_image_subresource_layer_count(&image->vk, range);
+   const uint32_t layer_end = base_layer + layer_count;
+   for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+      const struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
+      if (!e->image)
+         continue;
+      if (e->image == image) {
+         if (e->base_mip_level >= base_mip && e->base_mip_level < mip_end &&
+             e->base_array_layer >= base_layer &&
+             e->base_array_layer < layer_end)
+            return true;
+      } else if (hk_images_va_overlap_exact(e->image, image)) {
+         return true;
+      }
+   }
+   return false;
+}
+
 bool
 brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
                          const VkDependencyInfo *info, uint16_t ax03_src,
@@ -4259,13 +4291,21 @@ brl_discard_init_prepare(struct hk_cmd_buffer *cmd,
       } else {
          VK_FROM_HANDLE(hk_image, image, bar->image);
          if (image && image->g17p_storage_decomp) {
+            bool skipped_guard = false;
+            bool skipped_reset_only = false;
+            const bool has_deferred_clear =
+               hk_deferred_clears_overlap_image_range(
+                  cmd, image, &bar->subresourceRange);
             const enum hk_g17p_storage_barrier_op op =
-               hk_g17p_storage_classify_barrier(
+               hk_g17p_storage_classify_barrier_ex(
                   &cmd->g17p_storage, image, bar,
-                  cmd->vk.pool->queue_family_index, &acquire);
+                  cmd->vk.pool->queue_family_index, has_deferred_clear,
+                  &acquire, &skipped_guard, &skipped_reset_only);
             if (op == HK_G17P_STORAGE_BAR_NONE) {
-               hk_g17p_storage_cmd_note_skipped_barrier(
-                  cmd, image, bar, cmd->vk.pool->queue_family_index);
+               if (skipped_guard) {
+                  hk_g17p_storage_cmd_note_skipped_range(
+                     cmd, image, &bar->subresourceRange, skipped_reset_only);
+               }
                continue;
             }
             if (cmd->g17p_storage.barrier_ops.size <

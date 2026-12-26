@@ -552,9 +552,21 @@ hk_g17p_storage_image_may_alias_buffer(const struct hk_image *image)
    const struct hk_device_memory *mem = image->planes[0].mem;
    if (!mem)
       return (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0;
-   return p_atomic_read(&mem->has_buffer_binding) != 0 ||
-          mem->alias_import || mem->alias_fd ||
-          mem->vk.export_handle_types != 0;
+   if (mem->alias_import || mem->alias_fd || mem->vk.export_handle_types != 0)
+      return true;
+   /* Only narrow buffer aliasing on non-HOST_VISIBLE (device-local-only)
+    * memory: on HOST_VISIBLE memory an application can bind an overlapping
+    * buffer after a compressed render and populate it via CPU map without any
+    * GPU buffer write (writes_buffer_mem == false), where a deferred
+    * dirty/dormant decompress would overwrite host-written buffer data. On
+    * non-HOST_VISIBLE memory hk_MapMemory2KHR() rejects CPU mappings and every
+    * buffer write goes through GPU commands (writes_buffer_mem == true), which
+    * drain dirty/dormant entries ahead of execution. */
+   if (image->va_bind_tracked && !mem->host_visible) {
+      return __atomic_load_n(&image->has_buf_va_alias, __ATOMIC_SEQ_CST) != 0 ||
+             __atomic_load_n(&mem->buf_va_binds_all_aliased, __ATOMIC_ACQUIRE);
+   }
+   return p_atomic_read(&mem->has_buffer_binding) != 0;
 }
 
 static bool

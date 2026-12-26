@@ -3480,6 +3480,26 @@ hk_sync_poison_mem_image_va_binds_locked(struct hk_device_memory *mem)
    return bumped;
 }
 
+static bool
+hk_sync_poison_mem_buf_va_binds_locked(struct hk_device_memory *mem)
+{
+   bool aliased = false;
+   if (!mem->buf_va_binds_all_aliased) {
+      rb_tree_foreach(struct hk_image, other, &mem->image_va_binds,
+                      va_bind_node.node) {
+         if (!__atomic_load_n(&other->has_buf_va_alias, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&other->has_buf_va_alias, 1, __ATOMIC_RELEASE);
+            __atomic_store_n(&other->g17p_storage_uncomp_mips, 0u,
+                             __ATOMIC_RELEASE);
+            __atomic_store_n(&other->g17p_storage_uncomp_layers_m0, 0ull,
+                             __ATOMIC_RELEASE);
+            aliased = true;
+         }
+      }
+   }
+   return aliased;
+}
+
 void
 hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
                         struct hk_device_memory *mem)
@@ -3506,6 +3526,7 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
       }
       image->va_bind_tracked = false;
       __atomic_store_n(&image->has_va_alias, 1, __ATOMIC_RELEASE);
+      __atomic_store_n(&image->has_buf_va_alias, 1, __ATOMIC_RELEASE);
    } else {
       if (image->va_bind_mem) {
          uinterval_tree_remove(&image->va_bind_mem->image_va_binds,
@@ -3525,23 +3546,29 @@ hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,
                }
             }
          }
-         if (!overlaps) {
-            uinterval_tree_foreach(struct hk_buffer, buf, units,
-                                   &mem->buffer_va_binds, va_bind_node) {
-               if (buf->va_bind_lo < hi && lo < buf->va_bind_hi) {
+      }
+      bool buf_overlaps = mem->buf_va_binds_all_aliased;
+      if (!buf_overlaps) {
+         uinterval_tree_foreach(struct hk_buffer, buf, units,
+                                &mem->buffer_va_binds, va_bind_node) {
+            if (buf->va_bind_lo < hi && lo < buf->va_bind_hi) {
+               buf_overlaps = true;
+               if (!overlaps) {
                   overlaps = true;
                   bumped = true;
-                  break;
                }
+               break;
             }
          }
       }
       image->va_bind_lo = lo;
       image->va_bind_hi = hi;
       image->va_bind_mem = mem;
-      image->va_bind_tracked = true;
       __atomic_store_n(&image->has_va_alias, overlaps ? 1 : 0,
                        __ATOMIC_RELEASE);
+      __atomic_store_n(&image->has_buf_va_alias, buf_overlaps ? 1 : 0,
+                       __ATOMIC_RELEASE);
+      image->va_bind_tracked = true;
       image->va_bind_node.interval = units;
       uinterval_tree_insert(&mem->image_va_binds, &image->va_bind_node);
       p_atomic_set(&mem->has_image_va_binds, true);
@@ -3576,14 +3603,26 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
    }
 
    bool bumped = false;
+   bool buf_aliased = false;
    bool poison_all = false;
+   bool poison_buf_all = false;
    if (!eligible) {
       if (!mem->image_va_binds_all_aliased) {
          bumped = hk_sync_poison_mem_image_va_binds_locked(mem);
          poison_all = true;
       }
+      if (!mem->buf_va_binds_all_aliased) {
+         buf_aliased = hk_sync_poison_mem_buf_va_binds_locked(mem);
+         poison_buf_all = true;
+      }
       buffer->va_bind_tracked = false;
    } else if (mem->image_va_binds_all_aliased) {
+      /* Buffer is not inserted into buffer_va_binds once image_va_binds is
+       * poisoned: fall back to memory-wide buffer aliasing for tracked images. */
+      if (!mem->buf_va_binds_all_aliased) {
+         buf_aliased = hk_sync_poison_mem_buf_va_binds_locked(mem);
+         poison_buf_all = true;
+      }
       buffer->va_bind_tracked = false;
    } else {
       const struct uinterval units = hk_va_bind_units(lo, hi);
@@ -3593,6 +3632,14 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
             if (!__atomic_load_n(&img->has_va_alias, __ATOMIC_RELAXED)) {
                __atomic_store_n(&img->has_va_alias, 1, __ATOMIC_RELAXED);
                bumped = true;
+            }
+            if (!__atomic_load_n(&img->has_buf_va_alias, __ATOMIC_RELAXED)) {
+               __atomic_store_n(&img->has_buf_va_alias, 1, __ATOMIC_RELEASE);
+               __atomic_store_n(&img->g17p_storage_uncomp_mips, 0u,
+                                __ATOMIC_RELEASE);
+               __atomic_store_n(&img->g17p_storage_uncomp_layers_m0, 0ull,
+                                __ATOMIC_RELEASE);
+               buf_aliased = true;
             }
          }
       }
@@ -3608,9 +3655,13 @@ hk_sync_note_buffer_va_bind(struct hk_device *dev, struct hk_buffer *buffer,
    if (bumped) {
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       __atomic_fetch_add(&dev->image_va_alias_gen, 1, __ATOMIC_SEQ_CST);
+   } else if (buf_aliased || poison_buf_all) {
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
    }
    if (poison_all)
       __atomic_store_n(&mem->image_va_binds_all_aliased, true, __ATOMIC_RELEASE);
+   if (poison_buf_all)
+      __atomic_store_n(&mem->buf_va_binds_all_aliased, true, __ATOMIC_RELEASE);
    simple_mtx_unlock(&dev->image_va_binds_lock);
 }
 
@@ -3631,24 +3682,48 @@ hk_sync_note_buffer_destroy(struct hk_device *dev, struct hk_buffer *buffer)
 }
 
 void
-hk_sync_note_memory_va_alias_all(struct hk_device *dev,
-                                 struct hk_device_memory *mem)
+hk_sync_note_memory_va_alias_all_ex(struct hk_device *dev,
+                                    struct hk_device_memory *mem,
+                                    bool poison_buf)
 {
    if (!dev || !mem ||
-       __atomic_load_n(&mem->image_va_binds_all_aliased, __ATOMIC_ACQUIRE))
+       (__atomic_load_n(&mem->image_va_binds_all_aliased, __ATOMIC_ACQUIRE) &&
+        (!poison_buf ||
+         __atomic_load_n(&mem->buf_va_binds_all_aliased, __ATOMIC_ACQUIRE))))
       return;
 
    simple_mtx_lock(&dev->image_va_binds_lock);
+   bool bumped = false;
+   bool buf_aliased = false;
+   bool poison_all = false;
+   bool poison_buf_all = false;
    if (!mem->image_va_binds_all_aliased) {
-      const bool bumped = hk_sync_poison_mem_image_va_binds_locked(mem);
-      if (bumped) {
-         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-         __atomic_fetch_add(&dev->image_va_alias_gen, 1, __ATOMIC_SEQ_CST);
-      }
+      bumped = hk_sync_poison_mem_image_va_binds_locked(mem);
+      poison_all = true;
+   }
+   if (poison_buf && !mem->buf_va_binds_all_aliased) {
+      buf_aliased = hk_sync_poison_mem_buf_va_binds_locked(mem);
+      poison_buf_all = true;
+   }
+   if (bumped) {
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      __atomic_fetch_add(&dev->image_va_alias_gen, 1, __ATOMIC_SEQ_CST);
+   } else if (buf_aliased || poison_buf_all) {
+      __atomic_thread_fence(__ATOMIC_SEQ_CST);
+   }
+   if (poison_all)
       __atomic_store_n(&mem->image_va_binds_all_aliased, true,
                        __ATOMIC_RELEASE);
-   }
+   if (poison_buf_all)
+      __atomic_store_n(&mem->buf_va_binds_all_aliased, true, __ATOMIC_RELEASE);
    simple_mtx_unlock(&dev->image_va_binds_lock);
+}
+
+void
+hk_sync_note_memory_va_alias_all(struct hk_device *dev,
+                                 struct hk_device_memory *mem)
+{
+   hk_sync_note_memory_va_alias_all_ex(dev, mem, true);
 }
 
 void

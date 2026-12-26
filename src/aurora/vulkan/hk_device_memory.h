@@ -227,6 +227,10 @@ struct hk_device_memory {
    bool has_image_va_binds;
    bool has_buffer_va_binds;
    bool image_va_binds_all_aliased;
+   bool buf_va_binds_all_aliased;
+   /* True when allocated from a VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT type
+    * (immutable after hk_AllocateMemory). */
+   bool host_visible;
 
    /* Atomic counters and live binding lists for linear-shader-image / buffer
     * memory-alias tracking, guarded by hk_device::linear_alias_lock.
