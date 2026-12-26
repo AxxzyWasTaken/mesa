@@ -1221,7 +1221,6 @@ m5_fcmpsel_record_uses(const agx_context *ctx, const agx_instr *I,
                        uint32_t weight, struct const_table *constants)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       (ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE) ||
        ctx->is_preamble ||
        I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4 || probe_uniform >= 512)
       return false;
@@ -1280,7 +1279,6 @@ m5_fcmpsel_apply_uniforms(const agx_context *ctx, agx_instr *I,
                           struct const_table *constants)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       (ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE) ||
        ctx->is_preamble ||
        I->op != AGX_OPCODE_FCMPSEL || I->nr_srcs != 4)
       return false;
@@ -1527,6 +1525,24 @@ pass(agx_context *ctx, bool late_m5_float)
    if (is_immediate == stack_is_immediate)
       memset(stack_is_immediate, 0, BITSET_BYTES(ctx->alloc));
 
+   /* On G18G, late-round loop FCMPSEL promotion only targets MOV_IMM
+    * definitions that themselves live inside a loop: promoting a loop-invariant
+    * constant hoisted before the loop saves zero loop-body ldimms while turning
+    * fast register fcmpsels into slower uniform-operand selects (measured
+    * +3.44% slower on compute.tiled_lighting on Apple M6 G18G B1). */
+   BITSET_DECLARE(stack_is_loop_immediate, 1024);
+   BITSET_WORD *is_loop_immediate = NULL;
+   if (late_m5_float && ctx->key->dev.emit_agx3d) {
+      is_loop_immediate =
+         ctx->alloc <= 1024
+            ? stack_is_loop_immediate
+            : calloc(BITSET_WORDS(ctx->alloc), sizeof(BITSET_WORD));
+      if (is_loop_immediate == stack_is_loop_immediate)
+         memset(stack_is_loop_immediate, 0, BITSET_BYTES(ctx->alloc));
+   }
+   const BITSET_WORD *fcmpsel_imm =
+      is_loop_immediate ? is_loop_immediate : is_immediate;
+
    struct constant_info *stack_flat[CONST_TABLE_INLINE_CAP];
    struct constant_info **flat = stack_flat;
 
@@ -1575,6 +1591,8 @@ pass(agx_context *ctx, bool late_m5_float)
             assert(I->dest[0].type == AGX_INDEX_NORMAL);
             const uint32_t v = I->dest[0].value;
             BITSET_SET(is_immediate, v);
+            if (is_loop_immediate && block_in_loop)
+               BITSET_SET(is_loop_immediate, v);
             values[v] = I->imm;
             ssa_to_entry[v] = SSA_ENTRY_UNRESOLVED;
          } else if (late_m5_float) {
@@ -1592,8 +1610,8 @@ pass(agx_context *ctx, bool late_m5_float)
                                        ssa_to_entry, probe_uniform, weight,
                                        &constants))
                continue;
-            if (block_in_loop && !ctx->key->dev.emit_agx3d &&
-                m5_fcmpsel_record_uses(ctx, I, is_immediate, values,
+            if (block_in_loop &&
+                m5_fcmpsel_record_uses(ctx, I, fcmpsel_imm, values,
                                        ssa_to_entry, probe_uniform, weight,
                                        &constants))
                continue;
@@ -1656,7 +1674,13 @@ pass(agx_context *ctx, bool late_m5_float)
                   continue;
                }
             }
-            if (m5_fcmpsel_record_uses(ctx, I, is_immediate, values,
+            /* Ordinary-round FCMPSEL promotion stays disabled for G18G compute
+             * so FCMPSEL constants do not displace <256 float/int uniform slots
+             * before agx_lower_uniform_sources; G18G compute promotes loop
+             * FCMPSEL constants in the late round below instead. */
+            if (!(ctx->key->dev.emit_agx3d &&
+                  ctx->stage == MESA_SHADER_COMPUTE) &&
+                m5_fcmpsel_record_uses(ctx, I, is_immediate, values,
                                        ssa_to_entry, probe_uniform, weight,
                                        &constants)) {
                /* The late round only does this in loops. */
@@ -1941,8 +1965,8 @@ pass(agx_context *ctx, bool late_m5_float)
             if (agx3b_isel_apply_uniforms(ctx, I, is_immediate, values,
                                           ssa_to_entry, &constants))
                continue;
-            if (block_in_loop && !ctx->key->dev.emit_agx3d &&
-                m5_fcmpsel_apply_uniforms(ctx, I, is_immediate, values,
+            if (block_in_loop &&
+                m5_fcmpsel_apply_uniforms(ctx, I, fcmpsel_imm, values,
                                           ssa_to_entry, &constants))
                continue;
             if (agx3b_tied_minmax_apply_uniforms(ctx, I, is_immediate, values,
@@ -2061,7 +2085,9 @@ pass(agx_context *ctx, bool late_m5_float)
                continue;
             }
          }
-         if (m5_fcmpsel_apply_uniforms(ctx, I, is_immediate, values,
+         if (!(ctx->key->dev.emit_agx3d &&
+               ctx->stage == MESA_SHADER_COMPUTE) &&
+             m5_fcmpsel_apply_uniforms(ctx, I, is_immediate, values,
                                        ssa_to_entry, &constants))
             continue;
          if (agx3b_tied_minmax_apply_uniforms(ctx, I, is_immediate, values,
@@ -2112,6 +2138,8 @@ out:
       free(flat);
    if (loop_depth && loop_depth != stack_loop_depth)
       free(loop_depth);
+   if (is_loop_immediate && is_loop_immediate != stack_is_loop_immediate)
+      free(is_loop_immediate);
    if (is_immediate != stack_is_immediate)
       free(is_immediate);
    if (ssa_to_entry != stack_ssa_to_entry)
