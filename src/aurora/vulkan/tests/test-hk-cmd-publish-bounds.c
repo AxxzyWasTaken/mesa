@@ -841,7 +841,7 @@ test_g18g_cached_cmd_memory_and_uploaders(void)
    assert(vdm_root_sz == HK_G17P_VDM_ROOT_SIZE);
    assert(cdm_root_sz == HK_G18_CDM_ROOT_SIZE);
    assert(hk_cs_space_fits(cdm_root_sz - HK_HOST_WRITE_FLUSH_SIZE -
-                              (HK_G18_BATCH_LAUNCHES - 1u) * 48u,
+                              (HK_AGX3D_BATCH_LAUNCHES - 1u) * 48u,
                            0x2000u, AGX_CDM_STREAM_LINK_LENGTH));
 
    /* Two 32 KiB G18G roots share one 64 KiB stream_only BO. */

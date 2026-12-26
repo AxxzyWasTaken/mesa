@@ -993,14 +993,14 @@ dest_limit(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
     * register pressure (port/rawit k_tex_hi, k_read_hi). G18G keeps the
     * seven-bit bound its mixed descriptor samples were qualified with. */
    if ((rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        agx_is_g18g(&rctx->shader->key->dev)) &&
+        agx_is_agx3d(&rctx->shader->key->dev)) &&
        (I->op == AGX_OPCODE_TEXTURE_SAMPLE ||
         I->op == AGX_OPCODE_TEXTURE_LOAD || I->op == AGX_OPCODE_IMAGE_LOAD))
       limit = MIN2(limit, 128);
    /* A move from the uniform file packs to a compact COPY on G18G, which
     * names a seven-bit destination. AGX3B and AGX3C reach the full register
     * file at both 16-bit and 32-bit widths via copy.ep1. */
-   if (agx_is_g18g(&rctx->shader->key->dev) &&
+   if (agx_is_agx3d(&rctx->shader->key->dev) &&
        I->op == AGX_OPCODE_MOV && I->src[0].type == AGX_INDEX_UNIFORM)
       limit = MIN2(limit, AGX3_COPY_REG16_DEST_HALVES);
    /* So does the move a phi reading the uniform file becomes on that edge on
@@ -1009,7 +1009,7 @@ dest_limit(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
     * through a scratch register instead, and the memory file cannot split live
     * ranges to make room under the bound. */
    if (I->op == AGX_OPCODE_PHI && cls == RA_GPR && phi_reads_uniform(I) &&
-       agx_is_g18g(&rctx->shader->key->dev))
+       agx_is_agx3d(&rctx->shader->key->dev))
       limit = MIN2(limit, AGX3_COPY_REG16_DEST_HALVES);
    if (rctx->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        BITSET_TEST(rctx->low_gpr, I->dest[d].value))
@@ -1024,7 +1024,7 @@ dest_limit(const struct ra_ctx *rctx, const agx_instr *I, unsigned d)
     * the seven-bit 128-half COPY bank). Keep sample coordinate vectors in the
     * low 64-half bank, including after an overlapping TEX destination evicts a
     * still-live value. */
-   if (agx_is_g18g(&rctx->shader->key->dev) &&
+   if (agx_is_agx3d(&rctx->shader->key->dev) &&
        ra_class_for_index(I->dest[d]) == RA_GPR &&
        BITSET_TEST(rctx->g18g_sample_coord_gpr, I->dest[d].value))
       limit = MIN2(limit, 64);
@@ -4962,7 +4962,7 @@ agx3_tile_store_bank(agx_context *ctx)
     * widen to the same halves 0..63 the plain MRT bank below already uses past
     * four targets rather than inventing a third bank. */
    const bool g18_1x_interlock =
-      agx_is_g18g(&ctx->key->dev) && ctx->key->secondary &&
+      agx_is_agx3d(&ctx->key->dev) && ctx->key->secondary &&
       ctx->any_interlock && ctx->key->fs.nr_samples <= 1;
    if (((ctx->key->g17p_emrt || g18_1x_interlock) &&
         ctx->agx3_mrt_tile_ops_ordered && list_length(&ctx->blocks) > 1) ||
@@ -5287,7 +5287,7 @@ agx_ra_mem_bound(agx_context *ctx)
 
    /* Account for post-RA TPS frame alignment so RA cannot allocate a spill
     * frame whose aligned published size exceeds the target limit. */
-   if (agx_is_g18g(&ctx->key->dev))
+   if (agx_is_agx3d(&ctx->key->dev))
       avail_B &= ~15u;
    else
       avail_B &= ~3u;
@@ -6474,7 +6474,7 @@ agx_ra(agx_context *ctx)
        * 60. G18G split sample coordinates, TEXTURE_LOAD, and IMAGE_LOAD stage
        * each scalar coordinate from the 128-half COPY/PACK_SMPIR bank, so keep
        * them in texture_gpr instead. */
-      if (agx_is_g18g(&ctx->key->dev)) {
+      if (agx_is_agx3d(&ctx->key->dev)) {
          if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
             if (I->agx3_split_coords) {
                if (I->src[0].type == AGX_INDEX_NORMAL)
@@ -7260,7 +7260,7 @@ agx_sampled_compute_cap_for_ctx(const agx_context *ctx, unsigned *level_inout)
    const bool check_dense =
       level == AGX_SAMPLED_CAP_DENSE &&
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      !agx_is_g18g(&ctx->key->dev) && tight_cap == 144u;
+      !agx_is_agx3d(&ctx->key->dev) && tight_cap == 144u;
 
    if (check_dense) {
       unsigned nr_blocks = 0;

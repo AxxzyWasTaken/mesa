@@ -13634,7 +13634,7 @@ hk_pack_runs(struct hk_device *dev, struct hk_queue *queue,
          AGX_CS_GENERATION_HAL300;
    const struct hk_pack_limits limits = {
       .max_attachments = hk_pack_attachment_limit(dev),
-      .max_dispatches = non_m5_hal300 ? HK_G18_BATCH_LAUNCHES
+      .max_dispatches = non_m5_hal300 ? HK_AGX3D_BATCH_LAUNCHES
                                       : HK_PACK_MAX_DISPATCHES,
       .overhead =
          terminate_size + HK_CS_SPACE_PADDING + AGX_CDM_STREAM_LINK_LENGTH +

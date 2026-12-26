@@ -1823,7 +1823,7 @@ agx3_encode_zext_half(const agx_context *ctx, enum agx_isa_encoding enc,
       .src_16 = true,
       .wait_mask = wait,
    };
-   return (agx_is_g18g(&ctx->key->dev) ? agx3_iadd_encode_g18g
+   return (agx_is_agx3d(&ctx->key->dev) ? agx3_iadd_encode_g18g
                                         : agx3_iadd_encode)(enc, &d, bytes,
                                                             len);
 }
@@ -11185,7 +11185,7 @@ agx3_g17p_rt0_eot_kind(const agx_context *ctx, enum agx_isa_encoding enc)
 {
    const bool m5 = enc == AGX_ISA_ENCODING_AGX3C && ctx->key->m5_rt0_eot;
    /* G18G (agx3d) takes the G17G-family builtin through j873's key bit. */
-   const bool g18g_eot = agx_is_g18g(&ctx->key->dev) && ctx->key->g17g_rt0_eot;
+   const bool g18g_eot = agx_is_agx3d(&ctx->key->dev) && ctx->key->g17g_rt0_eot;
    if ((enc != AGX_ISA_ENCODING_AGX3B && !m5 && !g18g_eot) ||
        ctx->stage != MESA_SHADER_COMPUTE || ctx->is_preamble || ctx->key->no_stop)
       return AGX3_G17P_RT0_EOT_NONE;
@@ -11312,7 +11312,7 @@ static enum agx3_g17p_rt0_eot_kind
 agx3_g17p_layered_eot_kind(const agx_context *ctx, enum agx_isa_encoding enc)
 {
    const bool m5 = enc == AGX_ISA_ENCODING_AGX3C && ctx->key->m5_rt0_eot;
-   const bool g18g_eot = agx_is_g18g(&ctx->key->dev) && ctx->key->g17g_rt0_eot;
+   const bool g18g_eot = agx_is_agx3d(&ctx->key->dev) && ctx->key->g17g_rt0_eot;
    if ((!m5 && !g18g_eot && enc != AGX_ISA_ENCODING_AGX3B) ||
        ctx->stage != MESA_SHADER_COMPUTE || ctx->is_preamble || ctx->key->no_stop)
       return AGX3_G17P_RT0_EOT_NONE;
@@ -11865,7 +11865,7 @@ agx3_g17p_sample_store_protocol(agx_context *ctx, bool colour)
    agx_block *tail = colour ? agx_reconverged_mrt_tail(ctx) : NULL;
    /* G18G admits only j873's G18 four-sample colour transaction. */
    if ((ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
-        !(agx_is_g18g(&ctx->key->dev)
+        !(agx_is_agx3d(&ctx->key->dev)
              ? g18
              : ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C)) ||
        ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble ||
@@ -12711,7 +12711,7 @@ agx3_g17p_mrt_protocol(agx_context *ctx)
     * so a refusal names the one that declined. */
    unsigned declined = 0;
    if ((ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
-        !(agx_is_g18g(&ctx->key->dev)
+        !(agx_is_agx3d(&ctx->key->dev)
              ? g18
              : ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
                   ctx->key->fs.nr_samples <= 8)) ||
@@ -13144,7 +13144,7 @@ agx3_g17p_multi_background_protocol(const agx_context *ctx)
    const bool g18 = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
                     ctx->key->dev.emit_agx3d && ctx->key->fs.nr_samples <= 1;
    if ((ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
-        !(agx_is_g18g(&ctx->key->dev)
+        !(agx_is_agx3d(&ctx->key->dev)
              ? g18
              : ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
                   ctx->key->fs.nr_samples <= 8)) ||
@@ -15558,7 +15558,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
    const enum agx3_g17p_rt0_eot_kind layered_eot =
       agx3_g17p_layered_eot_kind(ctx, enc);
-   if (enc == AGX_ISA_ENCODING_AGX3C && agx_is_g18g(&ctx->key->dev) &&
+   if (enc == AGX_ISA_ENCODING_AGX3C && agx_is_agx3d(&ctx->key->dev) &&
        !ctx->key->m5_rt0_eot_store_and_resolve &&
        layered_eot != AGX3_G17P_RT0_EOT_NONE) {
       /* Original BTNF kind5 array and multisample-array builtins, swept
@@ -15601,7 +15601,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
    }
    const enum agx3_g17p_rt0_eot_kind rt0_eot =
       agx3_g17p_rt0_eot_kind(ctx, enc);
-   if (enc == AGX_ISA_ENCODING_AGX3C && agx_is_g18g(&ctx->key->dev) &&
+   if (enc == AGX_ISA_ENCODING_AGX3C && agx_is_agx3d(&ctx->key->dev) &&
        !ctx->key->m5_rt0_eot_store_and_resolve &&
        rt0_eot != AGX3_G17P_RT0_EOT_NONE) {
       /* Genuine applegpu_g17g BTNF kind5 programs. The same architecture
@@ -16533,7 +16533,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
    const bool interlock_final_release =
       interlock && !ctx->key->no_stop &&
       (g17p_final_release != NULL ||
-       (agx_is_g18g(&ctx->key->dev) &&
+       (agx_is_agx3d(&ctx->key->dev) &&
         (has_zs_emit || ctx->key->fs.nr_samples == 2 ||
          ctx->key->fs.nr_samples == 4)));
    if (interlock)
@@ -17695,7 +17695,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       upgraded = false;
       /* Breaks first: whether a loop entry keeps its state depends on
        * whether the breaks in its body drain. */
-      const bool cf_g18g = agx_is_g18g(&ctx->key->dev);
+      const bool cf_g18g = agx_is_agx3d(&ctx->key->dev);
       for (unsigned i = 0; i < count; ++i) {
          const bool break_can_wait =
             !res[i].wait_mask ||
@@ -17883,14 +17883,14 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          ? AGX3_G17G_MESH_COMPILER_D_MAX / 2
          : AGX3_STAGING_HALFS;
    const uint16_t image_write_bank_floor =
-      agx_is_g18g(&ctx->key->dev)
+      agx_is_agx3d(&ctx->key->dev)
          ? MAX2(fixed_staging_floor, ALIGN_POT(zs_staging_halfs, 8))
          : ALIGN_POT(MAX2(fixed_staging_floor, zs_staging_halfs),
                      enc == AGX_ISA_ENCODING_AGX3C ? 16 : 8);
    if ((has_coverage_write ||
         ((has_memory_write || has_ray_traversal) && !ctx->key->secondary)) &&
        (enc == AGX_ISA_ENCODING_AGX3B ||
-        (agx_is_g18g(&ctx->key->dev) && has_memory_write &&
+        (agx_is_agx3d(&ctx->key->dev) && has_memory_write &&
          !ctx->key->secondary)) &&
        ctx->stage == MESA_SHADER_FRAGMENT &&
        !ctx->key->fs.ignore_tib_dependencies) {
@@ -18548,12 +18548,12 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                    !ordered[first]->agx3_tex_coords_staged &&
                    agx3_try_float_modifier(NULL, enc, ordered[first],
                                            retire | res[first].wait_mask,
-                                           agx_is_g18g(&ctx->key->dev)) > 0) {
+                                           agx_is_agx3d(&ctx->key->dev)) > 0) {
                   res[first].wait_mask |= retire;
                   cf_outstanding = 0;
                } else if (!cf_has_pixel_prelude &&
                           agx3_cf_compare_can_wait(enc, I, retire,
-                                                   agx_is_g18g(&ctx->key->dev))) {
+                                                   agx_is_agx3d(&ctx->key->dev))) {
                   cf_compare_drains = true;
                   cf_wait = retire;
                   cf_outstanding = 0;
@@ -18667,7 +18667,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             after_loop_backedge,
             I->op == AGX_OPCODE_JMP_EXEC_NONE_AFTER &&
                (after_loop_exit_test || I->loop_exit),
-            loop_depth, &cf_compare_end, agx_is_g18g(&ctx->key->dev));
+            loop_depth, &cf_compare_end, agx_is_agx3d(&ctx->key->dev));
          if (early_compare && cf_wait == 0 && cf > 0 &&
              cf_compare_end > cf_start) {
             struct agx3_early_compare c = {
@@ -21085,7 +21085,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             /* G18G: j873's depth-only and 4x colour final release. An
              * interlock's program takes it at STOP. */
             const bool final_release =
-               agx_is_g18g(&ctx->key->dev) && !interlock &&
+               agx_is_agx3d(&ctx->key->dev) && !interlock &&
                (has_zs_emit || g18_msaa4_colour) &&
                I->op == AGX_OPCODE_SIGNAL_PIX && I == g17g_final_signal &&
                !g17g_store_after_final_signal;
@@ -21610,7 +21610,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   /* A half-register discard does not prove that its
                    * paired upper half is dead. */
                   const bool kill = !padded16 && last && value.kill;
-                  ok = (agx_is_g18g(&ctx->key->dev)
+                  ok = (agx_is_agx3d(&ctx->key->dev)
                            ? agx3_copy_encode_reg_to_uniform_g18g(
                                 enc, index.value + 2 * i,
                                 value.value + 2 * i, kill, 0, bytes, &len)
@@ -21898,7 +21898,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              * with MOVMSK and releases class 1 -- each instruction the
              * encoders below produce for AGX3c. G18G keeps this order;
              * the other agx3c GPUs use agx3c's. */
-            const bool g18g_order = agx_is_g18g(&ctx->key->dev);
+            const bool g18g_order = agx_is_agx3d(&ctx->key->dev);
             /* G18's complete coverage-word path may target sample zero
              * with an immediate 1. MOVMSK only consumes the second source;
              * the logical target is already incorporated in that word.
@@ -22163,7 +22163,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             uint8_t bytes[AGX3_ATOMIC_MAX_LENGTH];
             uint8_t len = 0;
             if (!agx3_translate_local_atomic(I, enc, slot, wait, &d) ||
-                !(agx_is_g18g(&ctx->key->dev)
+                !(agx_is_agx3d(&ctx->key->dev)
                      ? agx3_atomic_encode_local_g18g(enc, &d, bytes, &len)
                      : agx3_atomic_encode_local(enc, &d, bytes, &len)) ||
                 !agx3_append(emission, bytes, len))
@@ -22655,7 +22655,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          enum agx3_subgroup_shuffle_op subgroup_shuffle;
          if (agx3_map_shuffle(I->op, &subgroup_quad, &subgroup_shuffle)) {
             if (!agx3_emit_subgroup_shuffle(emission, enc, I, wait,
-                                            agx_is_g18g(&ctx->key->dev)))
+                                            agx_is_agx3d(&ctx->key->dev)))
                AGX3_REFUSE(I);
             continue;
          }
@@ -22665,7 +22665,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              I->op == AGX_OPCODE_SIMD_PREFIX ||
              I->op == AGX_OPCODE_QUAD_PREFIX) {
             if (!agx3_emit_subgroup_reduce(emission, enc, I, wait,
-                                           agx_is_g18g(&ctx->key->dev)))
+                                           agx_is_agx3d(&ctx->key->dev)))
                AGX3_REFUSE(I);
             continue;
          }
@@ -22675,7 +22675,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              I->op == AGX_OPCODE_FCMP_BALLOT ||
              I->op == AGX_OPCODE_FCMP_QUAD_BALLOT) {
             if (!agx3_emit_subgroup_ballot(emission, enc, I, wait,
-                                           agx_is_g18g(&ctx->key->dev)))
+                                           agx_is_agx3d(&ctx->key->dev)))
                AGX3_REFUSE(I);
             continue;
          }
@@ -22864,7 +22864,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          if (enc == AGX_ISA_ENCODING_AGX3C &&
              c_unary >= AGX3_FUNOP_FLOOR && c_unary <= AGX3_FUNOP_EXP2) {
             if (!agx3_emit_funop(emission, enc, I, c_unary, wait,
-                                 agx_is_g18g(&ctx->key->dev)))
+                                 agx_is_agx3d(&ctx->key->dev)))
                AGX3_REFUSE(I);
             continue;
          }
@@ -23073,7 +23073,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
          /* Transcendental / rounding / gradient funops. The gradients need
           * the 2x2 quad, and every witness is a fragment shader. */
-         const int fop = agx_is_g18g(&ctx->key->dev)
+         const int fop = agx_is_agx3d(&ctx->key->dev)
                             ? agx3_map_funop_g18g(I->op)
                             : agx3_map_funop(I->op);
          if (fop >= 0) {
@@ -23096,7 +23096,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             if (((fop == AGX3_FUNOP_DFDX || fop == AGX3_FUNOP_DFDY) &&
                  ctx->stage != MESA_SHADER_FRAGMENT) ||
                 !agx3_emit_funop(emission, enc, I, (enum agx3_funop)fop,
-                                 funop_wait, agx_is_g18g(&ctx->key->dev)))
+                                 funop_wait, agx_is_agx3d(&ctx->key->dev)))
                AGX3_REFUSE(I);
             continue;
          }
@@ -23338,7 +23338,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                };
                uint8_t bytes[AGX3_IADD_MAX_LENGTH];
                uint8_t len = 0;
-               if ((agx_is_g18g(&ctx->key->dev)
+               if ((agx_is_agx3d(&ctx->key->dev)
                      ? agx3_imad_encode_g18g
                      : agx3_imad_encode)(enc, &d, bytes, &len) &&
                    agx3_append(emission, bytes, len))
@@ -25306,7 +25306,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             };
             uint8_t bytes[AGX3_IADD_MAX_LENGTH];
             uint8_t len = 0;
-            if (!(agx_is_g18g(&ctx->key->dev)
+            if (!(agx_is_agx3d(&ctx->key->dev)
                    ? agx3_iadd_encode_g18g
                    : agx3_iadd_encode)(enc, &d, bytes, &len) ||
                 !agx3_append(emission, bytes, len))
@@ -25382,7 +25382,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                };
                uint8_t bytes[AGX3_IADD_MAX_LENGTH];
                uint8_t len = 0;
-               if (!(agx_is_g18g(&ctx->key->dev)
+               if (!(agx_is_agx3d(&ctx->key->dev)
                       ? agx3_iadd_encode_g18g
                       : agx3_iadd_encode)(enc, &d, bytes, &len) ||
                    !agx3_append(emission, bytes, len))
@@ -25452,7 +25452,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   .src_kill = reg.discard,
                   /* G18G's isub32 alone carries the source's cache hint. */
                   .src_cache = enc == AGX_ISA_ENCODING_AGX3C && reg.cache &&
-                               (!agx_is_g18g(&ctx->key->dev) || reg.neg),
+                               (!agx_is_agx3d(&ctx->key->dev) || reg.neg),
                   .src_16 = reg.size == AGX_SIZE_16,
                   .sign_extend = reg.size == AGX_SIZE_16 && !reg.abs,
                   .shift = I->shift,
@@ -25461,7 +25461,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                };
                uint8_t bytes[AGX3_IADD_MAX_LENGTH];
                uint8_t len = 0;
-               if ((agx_is_g18g(&ctx->key->dev)
+               if ((agx_is_agx3d(&ctx->key->dev)
                      ? agx3_iadd_encode_g18g
                      : agx3_iadd_encode)(enc, &d, bytes, &len) &&
                    agx3_append(emission, bytes, len))
@@ -25535,7 +25535,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                };
                uint8_t bytes[AGX3_IADD_MAX_LENGTH];
                uint8_t len = 0;
-               if ((agx_is_g18g(&ctx->key->dev)
+               if ((agx_is_agx3d(&ctx->key->dev)
                      ? agx3_iadd_encode_g18g
                      : agx3_iadd_encode)(enc, &d, bytes, &len) &&
                    agx3_append(emission, bytes, len))
@@ -25604,7 +25604,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                };
                uint8_t bytes[AGX3_IADD_MAX_LENGTH];
                uint8_t len = 0;
-               if (!(agx_is_g18g(&ctx->key->dev)
+               if (!(agx_is_agx3d(&ctx->key->dev)
                       ? agx3_iadd_encode_g18g
                       : agx3_iadd_encode)(enc, &d, bytes, &len) ||
                    !agx3_append(emission, bytes, len))
@@ -25641,7 +25641,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             };
             uint8_t bytes[AGX3_IADD_MAX_LENGTH];
             uint8_t len = 0;
-            if (!(agx_is_g18g(&ctx->key->dev)
+            if (!(agx_is_agx3d(&ctx->key->dev)
                    ? agx3_iadd_encode_g18g
                    : agx3_iadd_encode)(enc, &d, bytes, &len) ||
                 !agx3_append(emission, bytes, len))
@@ -26116,7 +26116,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
 
             uint8_t bytes[AGX3_ISEL_MAX_LENGTH];
             uint8_t len = 0;
-            if (!(agx_is_g18g(&ctx->key->dev)
+            if (!(agx_is_agx3d(&ctx->key->dev)
                      ? agx3_isel_encode_g18g(enc, &d, bytes, &len)
                      : agx3_isel_encode(enc, &d, bytes, &len)) ||
                 !agx3_append(emission, bytes, len)) {
@@ -27273,7 +27273,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                      AGX3_REFUSE(I);
                   encoded_wait = 0;
                }
-               encoded = (agx_is_g18g(&ctx->key->dev)
+               encoded = (agx_is_agx3d(&ctx->key->dev)
                            ? agx3_alu_fadd_minifloat_mod_g18g
                            : agx3_alu_fadd_minifloat_mod)(
                   enc, I->dest[0].value, reg.value, imm.value, reg.neg,
@@ -27348,7 +27348,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                    !agx3_fuse_compact_minifloat_wait(emission, enc, I,
                                                      &encoded_wait))
                   AGX3_REFUSE(I);
-               encoded = (agx_is_g18g(&ctx->key->dev)
+               encoded = (agx_is_agx3d(&ctx->key->dev)
                            ? agx3_alu_fadd_minifloat_g18g
                            : agx3_alu_fadd_minifloat)(
                   enc, I->dest[0].value, reg.value, imm.value,
@@ -28052,7 +28052,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                uint8_t bytes[AGX3_FALU_MOD_MAX_LENGTH], len = 0;
                bool encoded = agx3_alu_float_reg(enc, op, I->dest[0].value, src,
                                                  hints, wait, bytes, &len);
-               if (!encoded && wait != 0 && !agx_is_g18g(&ctx->key->dev)) {
+               if (!encoded && wait != 0 && !agx_is_agx3d(&ctx->key->dev)) {
                   /* When the compact float composer cannot carry this wait mask
                    * or lifetime combination, try the full runtime float encoder
                    * (which supports full 256-half registers, exact per-source
@@ -28184,12 +28184,12 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             };
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
             const bool encoded = I->op == AGX_OPCODE_BFI
-               ? (agx_is_g18g(&ctx->key->dev)
+               ? (agx_is_agx3d(&ctx->key->dev)
                    ? agx3_alu_sll_reg_g18g
                    : agx3_alu_sll_reg)(
                      enc,dest.value,true,dest.cache,src,src_16,
                                   hints,wait,bytes,&len)
-               : (agx_is_g18g(&ctx->key->dev)
+               : (agx_is_agx3d(&ctx->key->dev)
                    ? agx3_alu_srl_reg_g18g
                    : agx3_alu_srl_reg)(
                      enc,dest.value,true,dest.cache,src,src_16,
@@ -28399,7 +28399,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                shift.cache ? AGX3_ALU_HINT_NONE : agx3_post_ra_hint(shift),
             };
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
-            if (!(agx_is_g18g(&ctx->key->dev)
+            if (!(agx_is_agx3d(&ctx->key->dev)
                    ? agx3_alu_sll_reg_g18g
                    : agx3_alu_sll_reg)(enc, dest.value, true, dest.cache, src,
                                   src_16, hints, wait, bytes, &len) ||
@@ -28564,7 +28564,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 (value.size != AGX_SIZE_16 && value.size != AGX_SIZE_32) ||
                 agx_channels(value) != 1 || shift.memory ||
                 (shift.size != AGX_SIZE_32 &&
-                 (shift.size != AGX_SIZE_16 || agx_is_g18g(&ctx->key->dev))) ||
+                 (shift.size != AGX_SIZE_16 || agx_is_agx3d(&ctx->key->dev))) ||
                 agx_channels(shift) != 1 ||
                 shift.abs || shift.neg || shift.kill ||
                 (value.cache && value.discard) || (shift.cache && shift.discard))
@@ -28622,7 +28622,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                shift.cache ? AGX3_ALU_HINT_NONE : agx3_post_ra_hint(shift),
             };
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
-            if (!(agx_is_g18g(&ctx->key->dev)
+            if (!(agx_is_agx3d(&ctx->key->dev)
                    ? agx3_alu_srl_reg_g18g
                    : agx3_alu_srl_reg)(enc, dest.value, true, dest.cache, src,
                                   src_16, hints, wait, bytes, &len) ||
@@ -28636,7 +28636,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
           * lifetime hints are preserved instead of falling through to the
           * unhinted generic ALU composer. */
          if ((enc == AGX_ISA_ENCODING_AGX3B ||
-              (enc == AGX_ISA_ENCODING_AGX3C && !agx_is_g18g(&ctx->key->dev))) &&
+              (enc == AGX_ISA_ENCODING_AGX3C && !agx_is_agx3d(&ctx->key->dev))) &&
              I->op == AGX_OPCODE_BFEIL &&
              I->nr_dests == 1 && I->nr_srcs == 3 && I->imm == 0 &&
              agx3_src_is_zero_imm(I->src[0]) &&
@@ -28836,7 +28836,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              * (including Apple's U32 dest=src=0 program). */
             if (hint == AGX3_ALU_HINT_NONE && dest.value == src.value)
                hint = AGX3_ALU_HINT_DISCARD;
-            bool encoded = (agx_is_g18g(&ctx->key->dev)
+            bool encoded = (agx_is_agx3d(&ctx->key->dev)
                              ? agx3_alu_popcount_g18g
                              : agx3_alu_popcount)(enc, dest.value, src.value,
                                              !word, hint, dest.cache, wait,
@@ -28848,7 +28848,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                 ctx->key->dev.emit_agx3d && wait &&
                 agx3_retire_slots_noop(emission, enc, wait)) {
                outstanding &= (uint16_t)~wait;
-               encoded = (agx_is_g18g(&ctx->key->dev)
+               encoded = (agx_is_agx3d(&ctx->key->dev)
                            ? agx3_alu_popcount_g18g
                            : agx3_alu_popcount)(
                              enc, dest.value, src.value, !word,
@@ -29138,7 +29138,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          /* Modified G17P ADD/FMA carry their native dependency waits and the
           * actual post-RA hints, without draining unrelated texture slots. */
          const int mod = agx3_try_float_modifier(emission, enc, I, wait,
-                                                 agx_is_g18g(&ctx->key->dev));
+                                                 agx_is_agx3d(&ctx->key->dev));
          if (mod == 1)
             continue;
          if (mod < 0)
@@ -29164,7 +29164,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             util_dynarray_init(&trial, NULL);
             const bool selected = agx3_translate_instr(I, &S) &&
                                   agx3_emit_alu(&trial, enc, &S, wait,
-                                                agx_is_g18g(&ctx->key->dev));
+                                                agx_is_agx3d(&ctx->key->dev));
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], len = 0;
             const bool ok = selected
                ? trial.size <= UINT8_MAX &&
@@ -29185,7 +29185,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
           * pending result. G18G immediate moves have no embedded wait form; the
           * M5 keeps its embedded wait. */
          const bool retire_immediate_wait =
-            enc == AGX_ISA_ENCODING_AGX3C && agx_is_g18g(&ctx->key->dev) &&
+            enc == AGX_ISA_ENCODING_AGX3C && agx_is_agx3d(&ctx->key->dev) &&
             I->op == AGX_OPCODE_MOV_IMM &&
             I->nr_dests == 1 &&
             agx3_subgroup_plain(I->dest[0], AGX_INDEX_REGISTER) && wait;
@@ -29201,7 +29201,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          struct agx3_sel_instr S;
          if (!agx3_translate_instr(I, &S) ||
              !agx3_emit_alu(emission, enc, &S, alu_wait,
-                            agx_is_g18g(&ctx->key->dev))) {
+                            agx_is_agx3d(&ctx->key->dev))) {
             if (agx_compiler_debug & AGX_DBG_SHADERS)
                fprintf(stderr,
                        "ALUX %s wait=%x shift=%u d{v=%u sz=%u} s0{t=%u v=%u "

@@ -206,13 +206,13 @@ host(const struct hk_cmd_buffer *cmd, uint64_t va)
 struct ranges {
    const struct agx3_ioto_uniform_range *ranges;
    unsigned count;
-   const struct hk_g17p_inline_push_loader *inline_loader;
+   const struct hk_ioto_inline_push_loader *inline_loader;
    const uint32_t *inline_push;
 };
 
 /* The ranges that a program was composed from. */
 static bool
-find_ranges(const struct hk_g17p_graphics_ioto_cache_entry *c, uint64_t program,
+find_ranges(const struct hk_graphics_ioto_cache_entry *c, uint64_t program,
             struct ranges *out)
 {
    if (c->loader_program == program) {
@@ -221,7 +221,7 @@ find_ranges(const struct hk_g17p_graphics_ioto_cache_entry *c, uint64_t program,
       return true;
    }
    for (unsigned i = 0; i < c->history_count; ++i) {
-      const struct hk_g17p_ioto_history_entry *h = &c->history[i];
+      const struct hk_ioto_history_entry *h = &c->history[i];
       if (h->loader_program == program) {
          *out = (struct ranges){h->loader_ranges, h->range_count,
                                 h->inline_push_loader, h->inline_push_values};
@@ -238,9 +238,9 @@ check_inline_push(struct state *s, const char *stage, unsigned index,
                   const struct hk_shader *shader, const struct ranges *r)
 {
    const struct hk_graphics_state *gfx = &s->cmd->state.gfx;
-   const struct hk_g17p_launch *launch = NULL;
-   for (unsigned slot = 0; slot < HK_G17P_LAUNCH_SLOTS; ++slot) {
-      if (hk_g17p_launch_slot_valid(gfx, index, slot) &&
+   const struct hk_ioto_launch *launch = NULL;
+   for (unsigned slot = 0; slot < HK_IOTO_LAUNCH_SLOTS; ++slot) {
+      if (hk_ioto_launch_slot_valid(gfx, index, slot) &&
           gfx->g17p_launch[index][slot].inline_push_loader == r->inline_loader)
          launch = &gfx->g17p_launch[index][slot];
    }
@@ -250,7 +250,7 @@ check_inline_push(struct state *s, const char *stage, unsigned index,
    const uint32_t *value = r->inline_push;
    unsigned spans = 0;
    for (unsigned i = 0; i < launch->count; ++i) {
-      if (launch->source[i] != HK_G17P_RANGE_SOURCE_PUSH)
+      if (launch->source[i] != HK_IOTO_RANGE_SOURCE_PUSH)
          continue;
       const struct agx3_uniform_dma_span *span = NULL;
       for (unsigned j = 0; j < shader->b.info.agx3_uniform_dma_count; ++j) {

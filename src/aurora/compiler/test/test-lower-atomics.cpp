@@ -827,7 +827,7 @@ TEST(LowerAtomics, G18GDenormPreserveUsesNativeFp32)
          struct agx_shader_key key = {};
          agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
          key.no_preamble = true;
-         ASSERT_TRUE(agx_is_g18g(&key.dev));
+         ASSERT_TRUE(agx_is_agx3d(&key.dev));
 
          nir_shader *s_base = make_shader(is_shared, tc, 0u);
          nir_shader *s_pres = make_shader(is_shared, tc,

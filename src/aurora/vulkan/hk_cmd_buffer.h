@@ -59,7 +59,7 @@
 #include "hk_descriptor_set.h"
 #include "hk_drm_render_core.h"
 #include "hk_attachment_footprint.h"
-#include "hk_agx3b_patch.h"
+#include "hk_ioto_patch.h"
 #include "hk_ioto_arena_core.h"
 #include "hk_nir_root_size.h"
 #include "hk_pipeline_statistics_core.h"
@@ -441,10 +441,10 @@ struct hk_root_descriptor_table {
     * push/dynamic_buffers offsets). */
    uint64_t dynamic_buffer_sizes[HK_MAX_DYNAMIC_BUFFERS];
 
-   /* Host-evaluated fragment uniforms (hk_linked_shader::g16_host),
+   /* Host-evaluated fragment uniforms (hk_linked_shader::host_unif),
     * published to uniform halves [0, 2 * n_out). Must stay the last field
     * (asserted below), so no earlier offset depends on it. */
-   uint32_t g16_host_unif[HK_G16_HOST_MAX_OUT];
+   uint32_t host_unif[HK_HOST_UNIF_MAX_OUT];
 };
 
 /* The graphics arm is the larger of the two, so everything after the union --
@@ -459,18 +459,18 @@ static_assert(sizeof(((struct hk_root_descriptor_table *)0)->cs) <=
 #define hk_root_descriptor_offset(member)                                      \
    offsetof(struct hk_root_descriptor_table, member)
 
-/* g16_host_unif follows every other field, so the push constants, dynamic
+/* host_unif follows every other field, so the push constants, dynamic
  * buffers, printf address and the rest of the shared tail keep the offsets
  * they have without it, on every chip; only the size of the table grows. */
-static_assert(hk_root_descriptor_offset(g16_host_unif) ==
+static_assert(hk_root_descriptor_offset(host_unif) ==
                  hk_root_descriptor_offset(dynamic_buffer_sizes) +
                     sizeof(((struct hk_root_descriptor_table *)0)->dynamic_buffer_sizes),
-              "g16_host_unif must directly follow the last shared root field");
+              "host_unif must directly follow the last shared root field");
 static_assert(sizeof(struct hk_root_descriptor_table) <
-                 hk_root_descriptor_offset(g16_host_unif) +
-                    sizeof(((struct hk_root_descriptor_table *)0)->g16_host_unif) +
+                 hk_root_descriptor_offset(host_unif) +
+                    sizeof(((struct hk_root_descriptor_table *)0)->host_unif) +
                     8,
-              "g16_host_unif must be the last root field");
+              "host_unif must be the last root field");
 
 /* Counts only these CPU upload paths, enabled by ASAHI_MESA_DEBUG=perf. */
 struct hk_upload_stats {
@@ -528,7 +528,7 @@ enum hk_root_reads {
    X(draw.attrib_base, push, HK_ROOT_READS_VERTEX_INPUT)                       \
    X(push, dynamic_buffers, HK_ROOT_READS_PUSH)                                \
    X(dynamic_buffers, set_dynamic_buffer_start, HK_ROOT_READS_DYNAMIC_BUFFERS) \
-   X(dynamic_buffer_sizes, g16_host_unif, HK_ROOT_READS_DYNAMIC_BUFFERS)
+   X(dynamic_buffer_sizes, host_unif, HK_ROOT_READS_DYNAMIC_BUFFERS)
 
 /* The HK_ROOT_READS_* classes a read of root bytes [start_B, end_B) falls
  * in. */
@@ -1849,88 +1849,88 @@ enum hk_dirty {
 };
 
 /* Where a G17P graphics uniform range's source address comes from. */
-enum hk_g17p_range_source {
+enum hk_ioto_range_source {
    /* Fixed for the shader and device (heap pointers, promoted constants). */
-   HK_G17P_RANGE_SOURCE_CONSTANT = 0,
+   HK_IOTO_RANGE_SOURCE_CONSTANT = 0,
    /* The graphics root plus a fixed offset. */
-   HK_G17P_RANGE_SOURCE_ROOT = 1,
-   HK_G17P_RANGE_SOURCE_DRAW_PARAMS = 2,
-   HK_G17P_RANGE_SOURCE_DRAW_ID = 3,
+   HK_IOTO_RANGE_SOURCE_ROOT = 1,
+   HK_IOTO_RANGE_SOURCE_DRAW_PARAMS = 2,
+   HK_IOTO_RANGE_SOURCE_DRAW_ID = 3,
    /* A bound descriptor set's address plus a fixed offset, or the zero page
     * when the set is not bound (uniform DMA spans). */
-   HK_G17P_RANGE_SOURCE_SET = 4,
+   HK_IOTO_RANGE_SOURCE_SET = 4,
    /* A whole uniform DMA buffer span: the buffer whose descriptor the root
     * (dynamic buffers) or a static descriptor set holds at a fixed byte, plus
     * a fixed offset, while that buffer covers the span. */
-   HK_G17P_RANGE_SOURCE_BUFFER = 5,
+   HK_IOTO_RANGE_SOURCE_BUFFER = 5,
    /* Hoisted AGX3 vertex preamble output buffer (computed once in PREGFX). */
-   HK_G17P_RANGE_SOURCE_PREAMBLE_OUT = 6,
+   HK_IOTO_RANGE_SOURCE_PREAMBLE_OUT = 6,
    /* Push-constant slice inside the graphics root (uniform DMA span inside
     * root.push[]). Replays from root + offset in full-root mode, or from a
     * narrow uploaded push slice when root-bypass is active. */
-   HK_G17P_RANGE_SOURCE_PUSH = 7,
+   HK_IOTO_RANGE_SOURCE_PUSH = 7,
    /* Vertex attribute bases (root.draw.attrib_base[]) and clamps
     * (root.draw.attrib_clamps[]). Replay from root + offset when clean, or
     * from narrow uploaded slices when only VB state moved. */
-   HK_G17P_RANGE_SOURCE_ATTRIB_BASE = 8,
-   HK_G17P_RANGE_SOURCE_ATTRIB_CLAMP = 9,
+   HK_IOTO_RANGE_SOURCE_ATTRIB_BASE = 8,
+   HK_IOTO_RANGE_SOURCE_ATTRIB_CLAMP = 9,
    /* Fragment blend constants (root.draw.blend_constant[4]). Replays from
     * root + offset in full-root mode, or from a narrow 16-byte upload when
     * only blend constants changed. */
-   HK_G17P_RANGE_SOURCE_BLEND_CONST = 10,
+   HK_IOTO_RANGE_SOURCE_BLEND_CONST = 10,
    /* A split DMA's prefix guards the following constant zero-page tail.
     * A wholly out-of-bounds span has no prefix to perform that check. */
-   HK_G17P_RANGE_SOURCE_BUFFER_PREFIX,
-   HK_G17P_RANGE_SOURCE_BUFFER_ZERO,
-   HK_G17P_RANGE_SOURCE_COMBINED_SAMPLER,
-   HK_G17P_RANGE_SOURCE_SPILLED_RTS,
+   HK_IOTO_RANGE_SOURCE_BUFFER_PREFIX,
+   HK_IOTO_RANGE_SOURCE_BUFFER_ZERO,
+   HK_IOTO_RANGE_SOURCE_COMBINED_SAMPLER,
+   HK_IOTO_RANGE_SOURCE_SPILLED_RTS,
    /* The element of a bound descriptor set that a push constant selects
     * (hk_g17p_dma_indexed_address()). */
-   HK_G17P_RANGE_SOURCE_INDEXED,
+   HK_IOTO_RANGE_SOURCE_INDEXED,
    /* No replay recipe for this upload. */
-   HK_G17P_RANGE_SOURCE_UPLOADED,
+   HK_IOTO_RANGE_SOURCE_UPLOADED,
 };
 
-struct hk_g17p_gfx_loader;
-struct hk_g17p_inline_push_loader;
+struct hk_ioto_gfx_loader;
+struct hk_ioto_inline_push_loader;
 
 /* How a stage's uniform ranges derive from the draw state, recorded from a
  * collection by hk_g17p_graphics_uniform_ranges(), and the loader they were
  * published with. A draw with the same shader, linked executable, imageblock,
- * range-selecting state (hk_g17p_launch_flags()) and, for a fragment shader,
+ * range-selecting state (hk_ioto_launch_flags()) and, for a fragment shader,
  * admission inputs derives its ranges from it. Every BO the loader names was
  * retained when it was recorded. */
-#define HK_G17P_LAUNCH_SLOTS 64
-#define HK_G17P_LAUNCH_ROOT_SET 0xff
+#define HK_IOTO_LAUNCH_SLOTS 64
+#define HK_IOTO_LAUNCH_ROOT_SET 0xff
 
 static inline unsigned
-hk_g17p_launch_slot_index(const struct hk_linked_shader *linked,
+hk_ioto_launch_slot_index(const struct hk_linked_shader *linked,
                           const struct hk_shader *hw_vs)
 {
-   static_assert((HK_G17P_LAUNCH_SLOTS & (HK_G17P_LAUNCH_SLOTS - 1)) == 0,
-                 "HK_G17P_LAUNCH_SLOTS must be a power of two");
+   static_assert((HK_IOTO_LAUNCH_SLOTS & (HK_IOTO_LAUNCH_SLOTS - 1)) == 0,
+                 "HK_IOTO_LAUNCH_SLOTS must be a power of two");
    uint64_t h =
       ((uint64_t)(uintptr_t)linked * UINT64_C(0x9e3779b97f4a7c15)) ^
       ((uint64_t)(uintptr_t)hw_vs * UINT64_C(0xbf58476d1ce4e5b9));
    h ^= h >> 29;
    h *= UINT64_C(0x94d049bb133111eb);
-   return (unsigned)(h >> 58) & (HK_G17P_LAUNCH_SLOTS - 1);
+   return (unsigned)(h >> 58) & (HK_IOTO_LAUNCH_SLOTS - 1);
 }
 
 /* The most root bytes worth copying for a fragment shader; with more, a draw
  * uploads the root. */
 #define HK_FS_ROOT_COPY_MAX_B 512
 
-struct hk_g17p_launch {
+struct hk_ioto_launch {
    const struct hk_shader *s;
    const struct hk_linked_shader *linked;
-   const struct hk_g17p_gfx_loader *loader;
+   const struct hk_ioto_gfx_loader *loader;
    /* Cached loader whose patch plan separates narrow bypass uploads (push or
     * VB slices) from gfx->root so steady-state bypass draws patch in O(1). */
-   const struct hk_g17p_gfx_loader *bypass_loader;
+   const struct hk_ioto_gfx_loader *bypass_loader;
    /* Cached inline-immediate vertex loader when every uniform range is a push
     * constant slice totaling 1..AGX3_INLINE_IMM_MAX_DWORDS dwords. */
-   const struct hk_g17p_inline_push_loader *inline_push_loader;
+   const struct hk_ioto_inline_push_loader *inline_push_loader;
    const struct hk_shader *hw_vs;
    uint16_t tile_size_px;
    uint8_t sample_size_B;
@@ -1943,7 +1943,7 @@ struct hk_g17p_launch {
     * buffer offsets, and/or VB attrib bases/clamps), or fragment launch that
     * can read those bytes of the root from a copy (fs_root_copy). */
    bool root_bypass_ok;
-   /* True when the launch carries an opaque HK_G17P_RANGE_SOURCE_ROOT range
+   /* True when the launch carries an opaque HK_IOTO_RANGE_SOURCE_ROOT range
     * (gated by s->info.agx3_root_reads / agx3_dynbuf_reads on bypass). */
    bool has_general_root;
    /* Bitmask of hk_root_dirty_bits that invalidate a root-backed range in this
@@ -1981,7 +1981,7 @@ struct hk_g17p_launch {
    uint32_t sampler_update_seq;
    uint32_t sampler_count;
    uint8_t source[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
-   /* Descriptor set of a SET, INDEXED or BUFFER range; HK_G17P_LAUNCH_ROOT_SET
+   /* Descriptor set of a SET, INDEXED or BUFFER range; HK_IOTO_LAUNCH_ROOT_SET
     * for a BUFFER range whose descriptor is in the root. */
    uint8_t set[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    /* Uniform DMA span of an INDEXED range. */
@@ -1994,11 +1994,11 @@ struct hk_g17p_launch {
    uint64_t offset[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
 };
 
-#define HK_G17P_IOTO_HISTORY_SLOTS 3u
+#define HK_IOTO_HISTORY_SLOTS 3u
 
-struct hk_g17p_ioto_history_entry {
-   const struct hk_g17p_gfx_loader *loader;
-   const struct hk_g17p_inline_push_loader *inline_push_loader;
+struct hk_ioto_history_entry {
+   const struct hk_ioto_gfx_loader *loader;
+   const struct hk_ioto_inline_push_loader *inline_push_loader;
    const struct hk_linked_shader *loader_linked;
    uint64_t loader_program;
    uint8_t range_count;
@@ -2010,12 +2010,12 @@ struct hk_g17p_ioto_history_entry {
    uint32_t inline_draw_params[2];
 };
 
-struct hk_g17p_graphics_ioto_cache_entry {
+struct hk_graphics_ioto_cache_entry {
    /* The loader of the last draw (MRU slot), the program published from it and
-    * the range addresses written into it (hk_g17p_publish_gfx_loader()). */
-   const struct hk_g17p_gfx_loader *loader;
-   const struct hk_g17p_gfx_loader *arm_loader;
-   const struct hk_g17p_inline_push_loader *inline_push_loader;
+    * the range addresses written into it (hk_ioto_publish_gfx_loader()). */
+   const struct hk_ioto_gfx_loader *loader;
+   const struct hk_ioto_gfx_loader *arm_loader;
+   const struct hk_ioto_inline_push_loader *inline_push_loader;
    const struct hk_linked_shader *loader_linked;
    uint64_t loader_program;
    /* Cached digest of the MRU entry, valid iff mru_digest_program matches
@@ -2032,8 +2032,8 @@ struct hk_g17p_graphics_ioto_cache_entry {
     * the free ones. history_digest[] is by slot, and hashes what the program
     * in it was published from. Most draws have a new root and match no slot,
     * and the digests tell that without a read of the large entries. */
-   uint8_t history_order[HK_G17P_IOTO_HISTORY_SLOTS];
-   uint32_t history_digest[HK_G17P_IOTO_HISTORY_SLOTS];
+   uint8_t history_order[HK_IOTO_HISTORY_SLOTS];
+   uint32_t history_digest[HK_IOTO_HISTORY_SLOTS];
 
    struct agx3_ioto_uniform_range
       loader_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
@@ -2043,7 +2043,7 @@ struct hk_g17p_graphics_ioto_cache_entry {
    /* 3-entry LRU history of recently emitted programs (4 entries total with
     * the MRU primary fields above) so alternating draws reuse programs already
     * in cmd->ioto without re-emitting or re-patching. */
-   struct hk_g17p_ioto_history_entry history[HK_G17P_IOTO_HISTORY_SLOTS];
+   struct hk_ioto_history_entry history[HK_IOTO_HISTORY_SLOTS];
 
    /* Inputs of the last admitted program (hk_upload_usc_words_internal()). */
    struct {
@@ -2146,9 +2146,9 @@ struct hk_agx3_direct_draw_fast {
    uint32_t long_texel_free_stages;
    uint8_t long_texel_trigger_mask;
    uint32_t bind_tail_compact;
-   const struct hk_g17p_gfx_loader *loader;
-   const struct hk_g17p_gfx_loader *arm_loader;
-   const struct hk_g17p_inline_push_loader *inline_push_loader;
+   const struct hk_ioto_gfx_loader *loader;
+   const struct hk_ioto_gfx_loader *arm_loader;
+   const struct hk_ioto_inline_push_loader *inline_push_loader;
    struct hk_shader *hw_vs;
    struct hk_shader *fs;
    struct hk_linked_shader *linked_vs;
@@ -2248,7 +2248,7 @@ struct hk_agx3_direct_draw_fast {
    bool uses_blend_constant;
 
    /* Cold template and relocation tables placed after hot scalar guards. */
-   struct hk_agx3_push_ioto_reloc push_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   struct hk_agx3_push_ioto_reloc push_relocs[HK_IOTO_PATCH_MAX_RELOCS];
    struct hk_agx3_push_range_sync push_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    uint64_t push_inline_dest[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
    uint16_t push_inline_offset[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
@@ -2256,10 +2256,10 @@ struct hk_agx3_direct_draw_fast {
    uint32_t inline_push_values[AGX3_INLINE_IMM_MAX_PUSH_DWORDS];
    uint64_t draw_params_inline_dest[2];
    uint16_t draw_params_inline_offset[2];
-   struct hk_agx3_push_ioto_reloc draw_params_relocs[HK_G17P_PATCH_MAX_RELOCS];
-   struct hk_agx3_dynbuf_ioto_reloc dynbuf_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   struct hk_agx3_push_ioto_reloc draw_params_relocs[HK_IOTO_PATCH_MAX_RELOCS];
+   struct hk_agx3_dynbuf_ioto_reloc dynbuf_relocs[HK_IOTO_PATCH_MAX_RELOCS];
    struct hk_agx3_dynbuf_range_sync dynbuf_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
-   struct hk_agx3_dynbuf_ioto_reloc indexed_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   struct hk_agx3_dynbuf_ioto_reloc indexed_relocs[HK_IOTO_PATCH_MAX_RELOCS];
    struct hk_agx3_indexed_range_sync
       indexed_ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    struct hk_agx3_push_ioto_reloc vb_base_relocs[4];
@@ -2545,11 +2545,11 @@ struct hk_graphics_state {
     * are recording-only selectors; the published programs and every referenced
     * BO remain command-buffer-owned. Submission never mutates or consults this
     * cache. */
-   struct hk_g17p_graphics_ioto_cache_entry g17p_ioto[3];
+   struct hk_graphics_ioto_cache_entry g17p_ioto[3];
    uint64_t g17p_launch_valid_mask[2];
    uint32_t g17p_combined_sampler_valid_mask;
    uint64_t g17p_smooth_memo_valid_mask;
-   struct hk_g17p_launch g17p_launch[2][HK_G17P_LAUNCH_SLOTS];
+   struct hk_ioto_launch g17p_launch[2][HK_IOTO_LAUNCH_SLOTS];
 #define HK_G17P_SMOOTH_MEMO_SLOTS 64u
    /* 64-entry direct-mapped cache of hk_g17p_smooth_varyings_supported()
     * results, keyed by (linked FS, hardware VS, FS interp masks, topology,
@@ -2804,10 +2804,10 @@ struct hk_graphics_state {
 };
 
 static inline bool
-hk_g17p_launch_slot_valid(const struct hk_graphics_state *gfx, unsigned stage,
+hk_ioto_launch_slot_valid(const struct hk_graphics_state *gfx, unsigned stage,
                           unsigned slot)
 {
-   static_assert(HK_G17P_LAUNCH_SLOTS <= 64,
+   static_assert(HK_IOTO_LAUNCH_SLOTS <= 64,
                  "g17p_launch_valid_mask requires <= 64 slots");
    return (gfx->g17p_launch_valid_mask[stage] & BITFIELD64_BIT(slot)) != 0;
 }
@@ -2820,14 +2820,14 @@ hk_agx3_fs_root_bypass_ok(const struct hk_graphics_state *gfx,
                           const struct hk_linked_shader *linked,
                           const struct hk_shader *hw_vs)
 {
-   const unsigned slot = hk_g17p_launch_slot_index(linked, hw_vs);
-   return hk_g17p_launch_slot_valid(gfx, 1, slot) &&
+   const unsigned slot = hk_ioto_launch_slot_index(linked, hw_vs);
+   return hk_ioto_launch_slot_valid(gfx, 1, slot) &&
           gfx->g17p_launch[1][slot].linked == linked &&
           gfx->g17p_launch[1][slot].root_bypass_ok;
 }
 
 static inline void
-hk_g17p_launch_slot_set_valid(struct hk_graphics_state *gfx, unsigned stage,
+hk_ioto_launch_slot_set_valid(struct hk_graphics_state *gfx, unsigned stage,
                               unsigned slot, bool valid)
 {
    if (valid)
@@ -4990,17 +4990,17 @@ hk_cs_invalidate_compute_pair(struct hk_cs *cs)
    cs->compute_pair = NULL;
 }
 
-#include "hk_g18_batch.h"
+#include "hk_agx3d_batch.h"
 
 /* The stream must stay under the kernel's g18_compute_stream_max (64 KiB
  * with the G18 admission patch), which ba6b26abb75 put at 1400 launches. */
-static_assert(HK_G18_BATCH_LAUNCHES <= 1400u,
+static_assert(HK_AGX3D_BATCH_LAUNCHES <= 1400u,
               "G18G CDM stream exceeds the kernel's stream size limit");
 /* G18G has no CDM stream link: HK_G18_CDM_ROOT_SIZE must fit 255 worst-case
  * 48B launches + host_write_flush + the 0x2000 reservation + link + padding
- * on the final HK_G18_BATCH_LAUNCHES dispatch without overflowing into a link. */
+ * on the final HK_AGX3D_BATCH_LAUNCHES dispatch without overflowing into a link. */
 static_assert(HK_HOST_WRITE_FLUSH_SIZE +
-                 (HK_G18_BATCH_LAUNCHES - 1u) * 48u + 0x2000u +
+                 (HK_AGX3D_BATCH_LAUNCHES - 1u) * 48u + 0x2000u +
                  AGX_CDM_STREAM_LINK_LENGTH + HK_CS_SPACE_PADDING <=
                  HK_G18_CDM_ROOT_SIZE,
               "HK_G18_CDM_ROOT_SIZE must hold a full G18G batch without CDM links");
@@ -5724,8 +5724,8 @@ struct hk_agx3_direct_dispatch_fast {
    /* Cold template and relocation tables last so hot metadata stays in the
     * first cache lines of the struct. */
    struct hk_agx3_push_ioto_reloc root0_relocs[8];
-   struct hk_agx3_push_ioto_reloc ioto_relocs[HK_G17P_PATCH_MAX_RELOCS];
-   struct hk_agx3_set_ioto_reloc set_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   struct hk_agx3_push_ioto_reloc ioto_relocs[HK_IOTO_PATCH_MAX_RELOCS];
+   struct hk_agx3_set_ioto_reloc set_relocs[HK_IOTO_PATCH_MAX_RELOCS];
    uint8_t ioto_bytes[HK_AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
 };
 
@@ -6133,7 +6133,7 @@ struct hk_generated_commands_state {
    bool active;
    /* True while hk_agx3_dgc_gpu_build() flushes graphics state once for a
     * GPU-built DGC sub-stream: push/VB tokens still disable CPU-only
-    * shortcuts (g16_host, inline push), while the base root upload and lazy
+    * shortcuts (host_unif, inline push), while the base root upload and lazy
     * twin registration do not reserve per-sequence CPU root-patch slots. */
    bool gpu_build;
    VkPipelineBindPoint bind_point;
@@ -9840,10 +9840,10 @@ hk_gfx_root_descriptor_size(const struct hk_cmd_buffer *cmd)
    const struct hk_graphics_state *gfx = &cmd->state.gfx;
 
    /* A G16G fragment program with host-evaluated uniforms reads them from
-    * g16_host_unif, the last root field, through a uniform range that the
+    * host_unif, the last root field, through a uniform range that the
     * NIR root-size scan does not see. */
    const struct hk_linked_shader *linked_fs = gfx->linked[MESA_SHADER_FRAGMENT];
-   if (linked_fs && linked_fs->g16_host.n_out)
+   if (linked_fs && linked_fs->host_unif.n_out)
       return full;
    if (gfx->shaders[MESA_SHADER_TESS_CTRL] ||
        gfx->shaders[MESA_SHADER_TESS_EVAL] ||
@@ -10837,7 +10837,7 @@ struct hk_agx3_multi_draw_ioto_tpl {
    uint8_t dyn_reloc_count;
    uint64_t draw_params_mask;
    uint64_t draw_id_mask;
-   struct hk_agx3_multi_draw_ioto_reloc dyn_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   struct hk_agx3_multi_draw_ioto_reloc dyn_relocs[HK_IOTO_PATCH_MAX_RELOCS];
 };
 
 bool hk_agx3_multi_draw_ioto_prepare(struct hk_cmd_buffer *cmd,

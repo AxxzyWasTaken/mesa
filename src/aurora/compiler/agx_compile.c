@@ -1125,7 +1125,7 @@ agx_pack_normalized_agx3(agx_builder *b, const agx_index *channels,
     * normalized targets (excluding G18G's agx3d transcoder), avoiding explicit
     * f16->f32 widening before packing. */
    const bool native_f16_norm8 =
-      !agx_is_g18g(&b->shader->key->dev) && norm8;
+      !agx_is_agx3d(&b->shader->key->dev) && norm8;
 
    agx_index pack_sources[4];
    for (unsigned i = 0; i < nr_channels; ++i) {
@@ -1667,7 +1667,7 @@ agx_emit_local_store_pixel(agx_builder *b, nir_intrinsic_instr *instr)
     * it covered (run165); 1x relies on the implicit release at end. */
    if (b->shader->stage == MESA_SHADER_FRAGMENT &&
        !b->shader->key->fs.ignore_tib_dependencies &&
-       agx_is_g18g(&b->shader->key->dev) &&
+       agx_is_agx3d(&b->shader->key->dev) &&
        (b->shader->key->fs.nr_samples == 2 || b->shader->key->fs.nr_samples == 4))
       agx_signal_pix(b, 0xC);
 
@@ -1879,7 +1879,7 @@ agx_emit_store_zs(agx_builder *b, nir_intrinsic_instr *instr)
     * fself32 + fseli32, which is instruction selection, not this IR. So the
     * protocol is G17-class; before, AGX3D fell through to the AGX2 path.
     * Taken on G18G only: the G17G family keeps agx3c's forms below. */
-   if (agx_is_g18g(&b->shader->key->dev)) {
+   if (agx_is_agx3d(&b->shader->key->dev)) {
       agx_index sr2 = agx_temp(b->shader, AGX_SIZE_16);
       agx_get_coverage_1x_agx3_to(b, sr2);
       agx_index shifted = agx_iadd(b, agx_immediate(0), sr2, 4);
@@ -2716,7 +2716,7 @@ agx_emit_load(agx_builder *b, agx_index dest, nir_intrinsic_instr *instr)
     * instead return a byte-packed payload, like G17P tile traffic. G18
     * returns vector bytes packed into one word; unpack them for both
     * halfword and 32-bit NIR lanes. */
-   const bool is_g18 = agx_is_g18g(&b->shader->key->dev);
+   const bool is_g18 = agx_is_agx3d(&b->shader->key->dev);
    if ((b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
         b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C) &&
        fmt == AGX_FORMAT_I8 &&
@@ -3715,7 +3715,7 @@ static bool
 agx_fetch_masked(agx_builder *b, nir_def *def, bool masked)
 {
    return masked &&
-          !(agx_is_g18g(&b->shader->key->dev) &&
+          !(agx_is_agx3d(&b->shader->key->dev) &&
             nir_def_components_read(def) != 1);
 }
 
@@ -3792,7 +3792,7 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
               (!is_array ||
                (dim == GLSL_SAMPLER_DIM_2D &&
                 b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-                !agx_is_g18g(&b->shader->key->dev))) &&
+                !agx_is_agx3d(&b->shader->key->dev))) &&
               nir_src_is_const(intr->src[3]) &&
               nir_src_as_uint(intr->src[3]) == 0) {
       /* Match texelFetch's constant-level handling. Image reads also use
@@ -3871,7 +3871,7 @@ agx_emit_image_load(agx_builder *b, agx_index dst, nir_intrinsic_instr *intr)
       (access & ACCESS_CAN_REORDER) && (access & ACCESS_RESTRICT) &&
       !nir_is_coherent(intr);
    const bool widen_g18g_rgba =
-      agx_is_g18g(&b->shader->key->dev) && !sparse && !masked &&
+      agx_is_agx3d(&b->shader->key->dev) && !sparse && !masked &&
       intr->def.num_components < 4;
    I->mask = agx_expand_tex_to(b, &intr->def, tmp, masked, widen_g18g_rgba);
 
@@ -4434,7 +4434,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       if (b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2)
          return agx_interp_agx3_to(b, dst, cf, agx_zero(),
                                      AGX_INTERPOLATION_CENTER,
-                                     agx_is_g18g(&b->shader->key->dev));
+                                     agx_is_agx3d(&b->shader->key->dev));
 
       return agx_iter_to(b, dst, cf, agx_zero(), 1, AGX_INTERPOLATION_CENTER);
    }
@@ -4448,7 +4448,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       if (b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2)
          return agx_interp_agx3_to(b, dst, cf, agx_zero(),
                                      AGX_INTERPOLATION_CENTER,
-                                     agx_is_g18g(&b->shader->key->dev));
+                                     agx_is_agx3d(&b->shader->key->dev));
 
       return agx_iter_to(b, dst, cf, agx_zero(), 1, AGX_INTERPOLATION_CENTER);
    }
@@ -4466,7 +4466,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
          return NULL;
 
       if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          !agx_is_g18g(&b->shader->key->dev) &&
+          !agx_is_agx3d(&b->shader->key->dev) &&
           b->shader->key->fs.nr_samples > 1 &&
           nir_src_is_const(instr->src[0]) &&
           !(nir_src_as_uint(instr->src[0]) & 255))
@@ -4635,7 +4635,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
        * sample: its 2x/4x updates take the native forms above. */
       const bool movmsk_protocol =
          b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2 &&
-         !(agx_is_g18g(&b->shader->key->dev) &&
+         !(agx_is_agx3d(&b->shader->key->dev) &&
            b->shader->key->fs.nr_samples > 1);
       if (movmsk_protocol && !b->shader->key->fs.inside_sample_loop) {
          /* The all/all update inserted at the start of an explicit-early
@@ -4755,7 +4755,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
          /* G18G keeps its own one-sample word (agx_g18_sample_mask_word in
           * the shared path below). */
          if (b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-             !agx_is_g18g(&b->shader->key->dev) && samples == 1) {
+             !agx_is_agx3d(&b->shader->key->dev) && samples == 1) {
             /* G17G MOVMSK is not the G17P nibble layout. Native mask0
              * publishes its kill bits directly. Mask1 and a variable mask
              * duplicate SR2 into the low two bytes and publish the live mask
@@ -4923,8 +4923,8 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_load_sample_mask:
       if ((b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2 &&
-           !agx_is_g18g(&b->shader->key->dev)) ||
-          (agx_is_g18g(&b->shader->key->dev) &&
+           !agx_is_agx3d(&b->shader->key->dev)) ||
+          (agx_is_agx3d(&b->shader->key->dev) &&
            (b->shader->key->fs.nr_samples == 2 ||
             b->shader->key->fs.nr_samples == 4))) {
          /* G17P/G18G covered samples are bits 0..3 of native W16 SR39, the word
@@ -4955,8 +4955,8 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
        * the same W16 SR39 into a half and passes it unmodified to lstcol
        * (rld 210a42000000: f21=39, f10/f24=1). */
       assert(((b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2 &&
-               !agx_is_g18g(&b->shader->key->dev)) ||
-              (agx_is_g18g(&b->shader->key->dev) &&
+               !agx_is_agx3d(&b->shader->key->dev)) ||
+              (agx_is_agx3d(&b->shader->key->dev) &&
                (b->shader->key->fs.nr_samples == 2 ||
                 b->shader->key->fs.nr_samples == 4))) &&
              "only the G17P/G18G tile lowerings leave this for the backend");
@@ -5101,7 +5101,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
           (b->shader->key->fs.background ||
            b->shader->key->fs.ignore_tib_dependencies ||
            b->shader->key->g17p_emrt ||
-           (agx_is_g18g(&b->shader->key->dev) && b->shader->key->secondary)))
+           (agx_is_agx3d(&b->shader->key->dev) && b->shader->key->secondary)))
          return agx_get_sr_native_width_to(b, dst, AGX_SR_BACKGROUND_LAYER_ID);
       return agx_get_sr_to(b, dst, AGX_SR_THREADGROUP_POSITION_IN_GRID_Z);
 
@@ -5472,7 +5472,7 @@ agx_emit_intrinsic(agx_builder *b, nir_intrinsic_instr *instr)
       /* G18G's admitted shuffle carries 32-bit values. Preserve the low-half
        * bits through that path, just as for a dynamic quad broadcast. M6 only:
        * the M5 keeps its half shuffle. */
-      if (agx_is_g18g(&b->shader->key->dev) &&
+      if (agx_is_agx3d(&b->shader->key->dev) &&
           data.size == AGX_SIZE_16 && agx_channels(data) == 1) {
          agx_index shuffled = agx_temp(b->shader, AGX_SIZE_32);
          agx_shuffle_to(b, shuffled, agx_pad_to_32(b, data), lane);
@@ -5877,7 +5877,7 @@ agx_fminmax_to(agx_builder *b, agx_index dst, agx_index s0, agx_index s1,
 void
 agx_lower_agx3_half_converts(agx_context *ctx)
 {
-   const bool is_g18g = agx_is_g18g(&ctx->key->dev);
+   const bool is_g18g = agx_is_agx3d(&ctx->key->dev);
    if (!agx_isa_is_agx3(ctx->key->dev.encoding))
       return;
 
@@ -6267,7 +6267,7 @@ agx_lower_m5_alu_operands(agx_context *ctx)
        * a plain half is signed and abs selects zero extension, and the word
        * keeps that modifier for its own extension to the product's width. */
       if (I->op == AGX_OPCODE_IMAD && I->nr_dests == 1 && I->nr_srcs == 3 &&
-          I->dest[0].size == AGX_SIZE_64 && !agx_is_g18g(&ctx->key->dev)) {
+          I->dest[0].size == AGX_SIZE_64 && !agx_is_agx3d(&ctx->key->dev)) {
          const bool immediate0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
          const bool immediate1 = I->src[1].type == AGX_INDEX_IMMEDIATE;
          if ((!immediate0 && I->src[0].size == AGX_SIZE_32) ||
@@ -6409,7 +6409,7 @@ agx_lower_agx3_mixed_width_unary(agx_context *ctx)
    agx_foreach_instr_global_safe(ctx, I) {
       /* G18G (M6) compiles with the G17G key. Admit only its unsupported
        * scalar half floor; G18G takes none of the other unary rewrites. */
-      if (agx_is_g18g(&ctx->key->dev) &&
+      if (agx_is_agx3d(&ctx->key->dev) &&
           !(I->op == AGX_OPCODE_FLOOR && I->nr_dests == 1 &&
             I->dest[0].size == AGX_SIZE_16))
          continue;
@@ -6733,7 +6733,7 @@ g18g_log_icmpsel(const agx_context *ctx, const agx_instr *I, bool rewritten)
 bool
 agx_lower_agx3_g18g_half_icmpsel(agx_context *ctx)
 {
-   if (!agx_is_g18g(&ctx->key->dev))
+   if (!agx_is_agx3d(&ctx->key->dev))
       return false;
 
 #define G18G_IS_REG(s) (!(s).memory && ((s).type == AGX_INDEX_REGISTER || \
@@ -6828,7 +6828,7 @@ void
 agx_lower_agx3_fma_sources(agx_context *ctx)
 {
    /* G18G keeps j873's fused G17G-family half widening (15f6b6a7bd2). */
-   const bool g18g = agx_is_g18g(&ctx->key->dev);
+   const bool g18g = agx_is_agx3d(&ctx->key->dev);
    const bool agx3_mixed_falu =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
@@ -8505,7 +8505,7 @@ agx3_native_half_imad(const struct agx_device_key *dev, const agx_instr *I)
          c.size != AGX_SIZE_32 || agx_channels(c) != 1)))
       return false;
 
-   if (agx_is_g18g(dev) && !no_addend && halves < 2)
+   if (agx_is_agx3d(dev) && !no_addend && halves < 2)
       return false;
 
    return true;
@@ -8550,7 +8550,7 @@ agx_lower_agx3_widening_int(agx_context *ctx)
       return false;
 
    const bool agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
-   const bool g18g = agx_is_g18g(&ctx->key->dev);
+   const bool g18g = agx_is_agx3d(&ctx->key->dev);
    bool progress = false;
    agx_foreach_instr_global_safe(ctx, I) {
       const bool wide_imad =
@@ -9012,7 +9012,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
       /* G18G's mixed half-compare/full-result ISEL admits one selected
        * immediate. Keep the compare intact and materialize the other value.
        * M6 only: the form is grounded by G18G witnesses alone. */
-      if (agx_is_g18g(&ctx->key->dev) &&
+      if (agx_is_agx3d(&ctx->key->dev) &&
           I->op == AGX_OPCODE_ICMPSEL && I->nr_dests == 1 &&
           I->nr_srcs == 4 && !I->saturate &&
           I->dest[0].size == AGX_SIZE_32 &&
@@ -9488,7 +9488,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
       /* G18G: copy propagation may leave a half source on a full-result RCP.
        * Preserve that value by widening before RA, keeping the native
        * full-precision reciprocal and its result width unchanged. */
-      if (agx_is_g18g(&ctx->key->dev) &&
+      if (agx_is_agx3d(&ctx->key->dev) &&
           I->op == AGX_OPCODE_RCP && I->nr_dests == 1 && I->nr_srcs == 1 &&
           I->dest[0].size == AGX_SIZE_32 && !I->saturate &&
           I->src[0].type != AGX_INDEX_IMMEDIATE &&
@@ -9502,7 +9502,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
       /* G18G: FCMP becomes a boolean FSEL after register allocation. Legalize
        * its half/half comparison while a temporary can still be allocated;
        * the native mixed comparator form keeps the integer0/1 result. */
-      if (agx_is_g18g(&ctx->key->dev) &&
+      if (agx_is_agx3d(&ctx->key->dev) &&
           I->op == AGX_OPCODE_FCMP && I->nr_dests == 1 && I->nr_srcs == 2 &&
           I->dest[0].size == AGX_SIZE_16 && !I->saturate &&
           I->src[0].type != AGX_INDEX_IMMEDIATE &&
@@ -9520,7 +9520,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
        * followed by a half comparator and a half-register/zero choice.
        * Widening one binary16 comparator is exact and leaves the selected
        * half bit patterns and every other use of the input unchanged. */
-      if (agx_is_g18g(&ctx->key->dev) &&
+      if (agx_is_agx3d(&ctx->key->dev) &&
           I->op == AGX_OPCODE_FCMPSEL && I->nr_dests == 1 && I->nr_srcs == 4 &&
           I->dest[0].size == AGX_SIZE_16 && !I->saturate &&
           I->src[0].type != AGX_INDEX_IMMEDIATE &&
@@ -9560,7 +9560,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
        * in either compare slot. Widen those operands before allocation;
        * selected values retain their integer bit-pattern semantics. Keep
        * the separately grounded all-immediate boolean forms unchanged. */
-      if (agx_is_g18g(&ctx->key->dev) &&
+      if (agx_is_agx3d(&ctx->key->dev) &&
           I->op == AGX_OPCODE_FCMPSEL && I->nr_dests == 1 && I->nr_srcs == 4 &&
           I->dest[0].size == AGX_SIZE_32 && !I->saturate) {
          bool register_zero_select = true;
@@ -9659,7 +9659,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
           * via agx3_alu_fcmp_select_half_gpu1). Compare slots hold minifloats,
           * so materialize their half/float value; select slots are bit
           * patterns. M6 only. */
-         if (agx_is_g18g(&ctx->key->dev) &&
+         if (agx_is_agx3d(&ctx->key->dev) &&
              I->op == AGX_OPCODE_FCMPSEL && I->dest[0].size == AGX_SIZE_16 &&
              !agx3c_fsel16_imm_encodable(ctx, I)) {
             for (unsigned s = 0; s < 4; ++s) {
@@ -9904,7 +9904,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
        * Retain a mediump comparator's value by widening it before that
        * comparison; leave the selected values and ordered comparison
        * condition intact. */
-      if (agx_is_g18g(&ctx->key->dev) &&
+      if (agx_is_agx3d(&ctx->key->dev) &&
           I->op == AGX_OPCODE_FCMPSEL && I->nr_srcs == 4 && I->nr_dests == 1 &&
           I->dest[0].size == AGX_SIZE_32 &&
           I->src[2].size == AGX_SIZE_32 && I->src[3].size == AGX_SIZE_32) {
@@ -9922,7 +9922,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
        * alpha from subtractive blending must reach its normal
        * clamp/quantization, not be dropped or have its sign modifier silently
        * ignored. */
-      if (agx_is_g18g(&ctx->key->dev) &&
+      if (agx_is_agx3d(&ctx->key->dev) &&
           I->op == AGX_OPCODE_FLTNORM_AGX3) {
          agx_foreach_src(I, s) {
             if (I->src[s].type != AGX_INDEX_IMMEDIATE &&
@@ -10579,7 +10579,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
        * a 16-bit register addend (no immediate multiplier or nonzero/negated
        * immediate addend). Materialize immediate operands into 16-bit registers
        * before agx_lower_agx3_immediates() lowers them to dword loads. G18G only. */
-      if (agx_is_g18g(&ctx->key->dev) &&
+      if (agx_is_agx3d(&ctx->key->dev) &&
           I->op == AGX_OPCODE_IMAD && I->nr_dests == 1 && I->nr_srcs == 3 &&
           I->dest[0].size == AGX_SIZE_16 && I->shift == 0 && !I->saturate &&
           agx_channels(I->dest[0]) == 1) {
@@ -10606,7 +10606,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
        * zero-extended from 32 bits, so match src[0]'s sign extension instead
        * of forcing unsigned extension. Keep its zero case available for the
        * existing multiply-by-zero fold. G18G only. */
-      if (agx_is_g18g(&ctx->key->dev) &&
+      if (agx_is_agx3d(&ctx->key->dev) &&
           I->op == AGX_OPCODE_IMAD && I->nr_dests == 1 && I->nr_srcs == 3 &&
           I->dest[0].size == AGX_SIZE_64 && I->shift == 0 &&
           I->src[1].type == AGX_INDEX_IMMEDIATE &&
@@ -10699,7 +10699,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
                   (I->dest[0].size == AGX_SIZE_16 &&
                    (I->truth_table == 0x8 || I->truth_table == 0xe ||
                     I->truth_table == 0x6 ||
-                    (agx_is_g18g(&ctx->key->dev) &&
+                    (agx_is_agx3d(&ctx->key->dev) &&
                      (I->truth_table == 0x1 || I->truth_table == 0x2 ||
                       I->truth_table == 0x4 || I->truth_table == 0x7 ||
                       I->truth_table == 0x9 || I->truth_table == 0xb ||
@@ -10729,7 +10729,7 @@ agx_materialize_agx3_alu_constants(agx_context *ctx)
 void
 agx_lower_agx3_immediates(agx_context *ctx)
 {
-   if (!agx_is_g18g(&ctx->key->dev))
+   if (!agx_is_agx3d(&ctx->key->dev))
       return;
 
    agx_foreach_instr_global_safe(ctx, I) {
@@ -11447,7 +11447,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
        * explicit low-half SSA value therefore preserves every defined count,
        * and selects native905's witnessed half-count G18G encoding.
        * Subdivide before RA; do not reinterpret a live full register later. */
-      if (agx_is_g18g(&b->shader->key->dev) &&
+      if (agx_is_agx3d(&b->shader->key->dev) &&
           sz == 16 && s1.size == AGX_SIZE_32 &&
           s1.type != AGX_INDEX_IMMEDIATE) {
          agx_index half_count = agx_temp(b->shader, AGX_SIZE_16);
@@ -11462,7 +11462,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
        * shifted-source form.
        */
       if (agx_isa_is_agx3(b->shader->key->dev.encoding) &&
-          !agx_is_g18g(&b->shader->key->dev) &&
+          !agx_is_agx3d(&b->shader->key->dev) &&
           sz == 32 && nir_src_is_const(instr->src[1].src)) {
          const unsigned shift = nir_alu_src_as_uint(instr->src[1]) & 31;
          if (shift >= 1 && shift <= 4)
@@ -11492,7 +11492,7 @@ agx_emit_alu(agx_builder *b, nir_alu_instr *instr)
        * explicit low-half SSA value therefore preserves every defined count,
        * and selects native905's witnessed half-count G18G encoding.
        * Subdivide before RA; do not reinterpret a live full register later. */
-      if (agx_is_g18g(&b->shader->key->dev) &&
+      if (agx_is_agx3d(&b->shader->key->dev) &&
           sz == 16 && s1.size == AGX_SIZE_32 &&
           s1.type != AGX_INDEX_IMMEDIATE) {
          agx_index half_count = agx_temp(b->shader, AGX_SIZE_16);
@@ -12137,7 +12137,7 @@ agx_level_zero_is_explicit(const struct agx_device_key *dev,
       return false;
    if (dev->encoding == AGX_ISA_ENCODING_AGX2)
       return stage == MESA_SHADER_FRAGMENT && op == nir_texop_txl;
-   return stage != MESA_SHADER_FRAGMENT || agx_is_g18g(dev) ||
+   return stage != MESA_SHADER_FRAGMENT || agx_is_agx3d(dev) ||
           op == nir_texop_txl;
 }
 
@@ -12232,7 +12232,7 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
             (instr->sampler_dim == GLSL_SAMPLER_DIM_2D ||
              instr->sampler_dim == GLSL_SAMPLER_DIM_3D);
          if ((b->shader->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-              m5_offset || agx_is_g18g(&b->shader->key->dev)) &&
+              m5_offset || agx_is_agx3d(&b->shader->key->dev)) &&
              nir_src_is_const(instr->src[i].src) &&
              (instr->op == nir_texop_tg4 ||
               nir_src_as_uint(instr->src[i].src) <= 0xfff)) {
@@ -12510,9 +12510,9 @@ agx_emit_tex(agx_builder *b, nir_tex_instr *instr)
    bool widen_g18g_rgba = false;
    if (is_txf) {
       widen_g18g_rgba =
-         agx_is_g18g(&b->shader->key->dev) && !instr->is_sparse && !masked &&
+         agx_is_agx3d(&b->shader->key->dev) && !instr->is_sparse && !masked &&
          instr->def.num_components < 4;
-   } else if (agx_is_g18g(&b->shader->key->dev) && !instr->is_shadow &&
+   } else if (agx_is_agx3d(&b->shader->key->dev) && !instr->is_shadow &&
               instr->op != nir_texop_lod && !instr->is_sparse) {
       /* G18G colour texture samples are witnessed with one channel (mask 1)
        * or all four (mask 15, required for cubes). Widen other partial masks
@@ -21606,18 +21606,18 @@ agx3_order_g17p_mrt_tile_ops_strict(agx_context *ctx)
    /* G18G: this optional pass cannot affect a non-fragment program or a
     * preamble. Returning false means no transformation, not a refused shader.
     * Avoid reporting these ordinary calls as failed MRT admission. */
-   if (agx_is_g18g(&ctx->key->dev) &&
+   if (agx_is_agx3d(&ctx->key->dev) &&
        (ctx->stage != MESA_SHADER_FRAGMENT || ctx->is_preamble))
       return false;
 
-   if (agx_is_g18g(&ctx->key->dev) && ctx->stage == MESA_SHADER_FRAGMENT &&
+   if (agx_is_agx3d(&ctx->key->dev) && ctx->stage == MESA_SHADER_FRAGMENT &&
        ctx->key->secondary && !ctx->key->fs.ignore_tib_dependencies &&
        (ctx->key->fs.nr_samples == 2 || ctx->key->fs.nr_samples == 4))
       return agx3_order_g18_msaa_tile_ops(ctx);
    /* G18's native two-target fragment uses the same descending stores and
     * per-target class pairs. Keep its qualification to one-sample shaders. */
-   const bool g18 = agx_is_g18g(&ctx->key->dev) && ctx->key->fs.nr_samples <= 1;
-   if (agx_is_g18g(&ctx->key->dev) && !g18)
+   const bool g18 = agx_is_agx3d(&ctx->key->dev) && ctx->key->fs.nr_samples <= 1;
+   if (agx_is_agx3d(&ctx->key->dev) && !g18)
       return false;
 
    agx_block *tail = g18 ? NULL : agx_reconverged_mrt_tail(ctx);
@@ -24474,7 +24474,7 @@ agx_compile_function_nir_impl(nir_shader *nir, nir_function_impl *impl,
     * per-invocation GPR inputs. Check this after DCE so a dead preload does
     * not reject the shader, and before RA lowers PRELOAD away. This does
     * not qualify the AGX3 loader/constant-program entry ABI. G18G only. */
-   if (ctx->is_preamble && agx_is_g18g(&ctx->key->dev)) {
+   if (ctx->is_preamble && agx_is_agx3d(&ctx->key->dev)) {
       STATIC_ASSERT(AGX_NUM_UNIFORMS == AGX3_CPROG_INPUT_HALVES);
       agx_foreach_instr_global(ctx, I) {
          if (I->op == AGX_OPCODE_PRELOAD) {
@@ -24934,7 +24934,7 @@ after_schedule:
        * rounded to 16. COPY/RLD offsets address halves; SPECTPR divides this
        * byte count by four. The legacy word count and dynamic-stack header
        * do not describe this frame. M6 only: no M5 launch grounds it. */
-      if (agx_is_g18g(&ctx->key->dev))
+      if (agx_is_agx3d(&ctx->key->dev))
          stack_size = align(ctx->scratch_size_B, 16);
 
       if (ctx->is_preamble)
@@ -35200,7 +35200,7 @@ agx_configure_nir_options(const nir_shader *nir,
          agx3_options->lower_int64_options |= nir_lower_iadd64;
       if (source_imul64)
          agx3_options->lower_int64_options &= ~nir_lower_imul64;
-   } else if (agx_is_g18g(&key->dev) && source_iadd64) {
+   } else if (agx_is_agx3d(&key->dev) && source_iadd64) {
       /* G18G's generated geometry shaders also add full-width addresses.
        * Apple G17G-family ulong addition uses low/add, carry and high/add;
        * keep that lowering local instead of reaching an ungrounded IADD64. */
@@ -35770,7 +35770,7 @@ agx_compile_shader_nir_core(nir_shader *nir, struct agx_shader_key *key,
       MAX2(key->fs.nr_samples, 1) == 1 && !key->fs.inside_sample_loop;
 
    const bool g18_ftz =
-      agx_is_g18g(&key->dev) &&
+      agx_is_agx3d(&key->dev) &&
       nir_is_denorm_flush_to_zero(nir->info.float_controls_execution_mode, 32);
 
    unsigned coarse_main_instrs = 0;
@@ -36710,7 +36710,7 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
           * displacement rides in the lload/lstore index immediate. */
          if (key->dev.encoding == AGX_ISA_ENCODING_AGX2) {
             bool folded = false;
-            NIR_PASS(folded, nir, agx_nir_opt_g13x_shared_offsets);
+            NIR_PASS(folded, nir, agx_nir_opt_shared_offsets);
             if (folded) {
                NIR_PASS(_, nir, nir_opt_cse);
                NIR_PASS(_, nir, nir_opt_dce);

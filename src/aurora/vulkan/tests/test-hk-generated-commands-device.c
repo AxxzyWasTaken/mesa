@@ -790,8 +790,8 @@ unwritten(const struct test *t, uint32_t b)
           (b >= hk_root_descriptor_offset(dynamic_buffers) &&
            b < hk_root_descriptor_offset(set_dynamic_buffer_start)) ||
           (b >= hk_root_descriptor_offset(dynamic_buffer_sizes) &&
-           b < hk_root_descriptor_offset(g16_host_unif)) ||
-          (t->math && b >= hk_root_descriptor_offset(g16_host_unif));
+           b < hk_root_descriptor_offset(host_unif)) ||
+          (t->math && b >= hk_root_descriptor_offset(host_unif));
 }
 
 /* Compare what the shaders may read. Tables name themselves, and a dispatch its
@@ -1003,10 +1003,10 @@ verify_gpu_vdm_batch(const struct test *t, struct hk_cmd_buffer *cmd,
       CHECK(orig.dgc_desc != 0);
 
       /* The CPU cannot compute from what it does not know. */
-      static const uint32_t none[ARRAY_SIZE(bound[0].table[0].g16_host_unif)];
+      static const uint32_t none[ARRAY_SIZE(bound[0].table[0].host_unif)];
       if (t->math && !warm) {
          const struct hk_root_descriptor_table *base = uploads[0].cpu;
-         CHECK(!memcmp(base->g16_host_unif, none, sizeof(none)));
+         CHECK(!memcmp(base->host_unif, none, sizeof(none)));
       }
 
       memcpy(&dgc_copy, cpu_address(cmd, orig.dgc_desc, sizeof(dgc_copy)),
@@ -1227,9 +1227,9 @@ check_generated(const struct test *t, VkIndirectCommandsLayoutEXT commands,
          memcpy(&table, up->cpu, up->size);
 
          /* The CPU cannot compute from what it does not know. */
-         static const uint32_t none[ARRAY_SIZE(table.g16_host_unif)];
+         static const uint32_t none[ARRAY_SIZE(table.host_unif)];
          if (t->math && !warm)
-            CHECK(!memcmp(table.g16_host_unif, none, sizeof(none)));
+            CHECK(!memcmp(table.host_unif, none, sizeof(none)));
 
          const struct libagx_dgc_root root = {
             .address = (uintptr_t)&table,

@@ -2224,9 +2224,9 @@ test_agx3_fs_lazy_twin_site_fresh_root_after_rebind(enum agx_chip chip,
    CHECK(gfx->fs_root == r1 && gfx->lazy_fs_root_gpu == r1);
 
    /* Find the active FS launch slot. */
-   struct hk_g17p_launch *fs_launch = NULL;
+   struct hk_ioto_launch *fs_launch = NULL;
    for (unsigned s = 0; s < ARRAY_SIZE(gfx->g17p_launch[1]); ++s) {
-      if (hk_g17p_launch_slot_valid(gfx, 1, s)) {
+      if (hk_ioto_launch_slot_valid(gfx, 1, s)) {
          fs_launch = &gfx->g17p_launch[1][s];
          break;
       }
@@ -4238,7 +4238,7 @@ test_g18g_fs2cs_uniform_dma_no_duplicate(void)
  * launch's trailing flags=5 CDM barrier, matching standalone G18G app
  * dispatches (#3227) and M5 FS2CS. Clearing app_dispatch_end (barrier or
  * overlapping attachment) or pinning the barrier (alias_pin) preserves it, and
- * hitting HK_G18_BATCH_LAUNCHES seals the stream and disarms app_dispatch_end. */
+ * hitting HK_AGX3D_BATCH_LAUNCHES seals the stream and disarms app_dispatch_end. */
 static void
 test_g18g_fs2cs_barrier_elision(void)
 {
@@ -4319,9 +4319,9 @@ test_g18g_fs2cs_barrier_elision(void)
    CHECK(f->cs.app_dispatch_end == after4);
    CHECK(f->cs.stats.cmds == 4);
 
-   /* 5. Reaching HK_G18_BATCH_LAUNCHES seals the stream, appends terminate,
+   /* 5. Reaching HK_AGX3D_BATCH_LAUNCHES seals the stream, appends terminate,
     *    and disarms app_dispatch_end. */
-   f->cs.stats.cmds = HK_G18_BATCH_LAUNCHES - 1;
+   f->cs.stats.cmds = HK_AGX3D_BATCH_LAUNCHES - 1;
    void *rec5 = NULL;
    CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
                               root_alloc.gpu, 4, 4, 8, &rec5));
@@ -4393,8 +4393,8 @@ test_g18g_preamble_hoist_dispatch(void)
    linked.b.scratch_size = 0;
    f->dev.dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
 
-   /* 4. Reaching HK_G18_BATCH_LAUNCHES seals the stream and appends terminate. */
-   f->cs.stats.cmds = HK_G18_BATCH_LAUNCHES - 1;
+   /* 4. Reaching HK_AGX3D_BATCH_LAUNCHES seals the stream and appends terminate. */
+   f->cs.stats.cmds = HK_AGX3D_BATCH_LAUNCHES - 1;
    CHECK(hk_dispatch_preamble_cs(&f->cmd, &preamble_cs, root_va, out_va));
    CHECK(f->cs.g18_dispatch_sealed);
    CHECK((uint8_t *)f->cs.current ==
@@ -6495,7 +6495,7 @@ test_g17p_dma_indexed_address_and_valid(void)
  * compute dispatch encoding and stream coalescing on G18G:
  * - Zero libagx_g18_indirect_launch helper kicks (standalone fixture has no
  *   precompiled libagx table, so any helper fallback would fail).
- * - Zero g18_dispatch_sealed stream splits before HK_G18_BATCH_LAUNCHES.
+ * - Zero g18_dispatch_sealed stream splits before HK_AGX3D_BATCH_LAUNCHES.
  * - Flags=5 strong tails (0x60001560 / 0x6000157c under alias scope), never
  *   flags=0 (0x60000160) weak barriers.
  * - Independent indirect dispatches overlap; pipeline barriers preserve the
@@ -6629,14 +6629,14 @@ test_g18g_native_indirect_dispatch_coalescing(void)
    for (size_t off = 0; off < 184u; off += 4)
       CHECK(agx3_cmdstream_load_le32(base + off) != UINT32_C(0x60000160));
 
-   /* 7. Hitting HK_G18_BATCH_LAUNCHES seals the stream with 0x40000000. */
-   f->cs.stats.cmds = HK_G18_BATCH_LAUNCHES - 1;
+   /* 7. Hitting HK_AGX3D_BATCH_LAUNCHES seals the stream with 0x40000000. */
+   f->cs.stats.cmds = HK_AGX3D_BATCH_LAUNCHES - 1;
    f->cs.app_dispatch_end = NULL;
    hk_dispatch_g17g_native(&f->cmd, &f->cs, cs_s,
                            agx_grid_indirect(groups_va_1), wg);
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
    CHECK(f->cs.g18_dispatch_sealed);
-   CHECK(f->cs.stats.cmds == HK_G18_BATCH_LAUNCHES);
+   CHECK(f->cs.stats.cmds == HK_AGX3D_BATCH_LAUNCHES);
    CHECK((uint8_t *)f->cs.current - base == 184u + 36u + 4u + 4u);
    CHECK(agx3_cmdstream_load_le32(base + 184u + 36u) == UINT32_C(0x6000157c));
    CHECK(agx3_cmdstream_load_le32(base + 184u + 40u) == UINT32_C(0x40000000));

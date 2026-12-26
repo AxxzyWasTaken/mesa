@@ -49,7 +49,7 @@
 #include "hk_draw_coverage.h"
 #include "hk_native_vertex_template.h"
 #include "hk_frame_anatomy.h"
-#include "hk_g16_host_use.h"
+#include "hk_host_unif.h"
 #include "aurora/lib/agx_vdm_mesh_core.h"
 #include "aurora/lib/agx_chip.h"
 #include "hk_descriptor_set.h"
@@ -77,7 +77,7 @@
 #include "hk_partial_mrt_hsr.h"
 #include "hk_pass_merge.h"
 #include "hk_native_write_class.h"
-#include "hk_agx3b_patch.h"
+#include "hk_ioto_patch.h"
 #include "util/disk_cache.h"
 #include "agx_debug.h"
 #include "aurora/lib/agx3b_grid_helper_core.h"
@@ -2762,8 +2762,8 @@ hk_m5_draw_mrt_layout_supported(struct hk_rendering_state *render)
 struct hk_m5_tile_template {
    struct hk_m5_tile_template *next;
    struct agx3_g17p_graphics_program_desc desc;
-   struct agx3_ioto_uniform_range ranges[HK_G17P_PATCH_MAX_RANGES];
-   struct hk_g17p_patch_plan plan;
+   struct agx3_ioto_uniform_range ranges[HK_IOTO_PATCH_MAX_RANGES];
+   struct hk_ioto_patch_plan plan;
    bool store;
    uint16_t length;
    uint8_t bytes[];
@@ -2787,7 +2787,7 @@ hk_m5_tile_matches(const struct hk_m5_tile_template *t,
       if (t->ranges[i].start_halfs != d->uniform_ranges[i].start_halfs ||
           t->ranges[i].size_halfs != d->uniform_ranges[i].size_halfs)
          return false;
-   return hk_g17p_patch_plan_fits(&t->plan, d->uniform_ranges);
+   return hk_ioto_patch_plan_fits(&t->plan, d->uniform_ranges);
 }
 
 static bool
@@ -3004,7 +3004,7 @@ hk_m5_tile_program(struct hk_device *dev, struct agx_bg_eot_shader *shader,
        d->preloaded_root || d->patchable || d->patchable_mask ||
        d->threadgroup_memory_size_B ||
        d->constant_program.code_size || (d->cprog_inputs && d->cprog_inputs->count) ||
-       d->uniform_range_count > HK_G17P_PATCH_MAX_RANGES)
+       d->uniform_range_count > HK_IOTO_PATCH_MAX_RANGES)
       return agx3_g17g_tile_program_generate(dev->dev.chip, d, store, program);
 
    simple_mtx_lock(&dev->bg_eot.lock);
@@ -3023,7 +3023,7 @@ hk_m5_tile_program(struct hk_device *dev, struct agx_bg_eot_shader *shader,
       if (fresh && agx3_g17g_tile_program_template_generate(dev->dev.chip, d, store, fresh)) {
          struct hk_m5_tile_template *t =
             rzalloc_size(shader, sizeof(*t) + fresh->program.length);
-         if (t && hk_g17p_patch_plan_init(&t->plan, d->uniform_ranges,
+         if (t && hk_ioto_patch_plan_init(&t->plan, d->uniform_ranges,
                   d->uniform_range_count, fresh->relocations,
                   fresh->relocation_count, fresh->program.length, false)) {
             t->desc = *d;
@@ -3049,7 +3049,7 @@ hk_m5_tile_program(struct hk_device *dev, struct agx_bg_eot_shader *shader,
 
    program->length = selected->length;
    memcpy(program->bytes, selected->bytes, selected->length);
-   hk_g17p_patch_plan_apply(&selected->plan, d->uniform_ranges, program->bytes);
+   hk_ioto_patch_plan_apply(&selected->plan, d->uniform_ranges, program->bytes);
    if (dev->dev.debug & AGX_DBG_VERIFY) {
       struct agx3_g17p_graphics_program fresh;
       if (!agx3_g17g_tile_program_generate(dev->dev.chip, d, store, &fresh) ||
@@ -8810,7 +8810,7 @@ retry_eval:
                       hk_linked_shader_source(site->fs, old_linked) ||
                    nl->g17p_blend_constant_base !=
                       old_linked->g17p_blend_constant_base ||
-                   nl->g16_host.n_out != old_linked->g16_host.n_out ||
+                   nl->host_unif.n_out != old_linked->host_unif.n_out ||
                    nl->g17p_prolog_uses_root !=
                       old_linked->g17p_prolog_uses_root ||
                    memcmp(&nl->b.osel, &old_linked->b.osel,
@@ -17927,12 +17927,12 @@ hk_part_disk_get(struct hk_device *dev, const cache_key disk_key, void *mem_ctx)
 }
 
 /* A monolithic fragment program with host evaluation is stored with its
- * hk_g16_host_prog after the binary (hk_mono_part_from_blob()). The copy is
+ * hk_host_unif_prog after the binary (hk_mono_part_from_blob()). The copy is
  * rebuilt field by field so no padding byte reaches the cache. */
 static void
 hk_part_disk_put(struct hk_device *dev, const cache_key disk_key,
                  const struct agx_shader_part *part,
-                 const struct hk_g16_host_prog *host)
+                 const struct hk_host_unif_prog *host)
 {
    const size_t part_size = sizeof(part->info) + part->info.binary_size;
    const size_t size = part_size + (host ? sizeof(*host) : 0);
@@ -17942,7 +17942,7 @@ hk_part_disk_put(struct hk_device *dev, const cache_key disk_key,
    memcpy(data, &part->info, sizeof(part->info));
    memcpy(data + sizeof(part->info), part->binary, part->info.binary_size);
    if (host) {
-      struct hk_g16_host_prog h;
+      struct hk_host_unif_prog h;
       memset(&h, 0, sizeof(h));
       h.n_ops = host->n_ops;
       h.n_out = host->n_out;
@@ -18936,7 +18936,7 @@ hk_g17p_mono_disk_key(struct hk_device *dev, const struct hk_shader *shader,
 }
 
 static bool
-hk_g16_host_eval_allowed(const struct hk_device *dev,
+hk_host_unif_eval_allowed(const struct hk_device *dev,
                          const struct agx_fs_epilog_key *ekey)
 {
    /* Only worth it where no native graphics constant program takes uniform-only
@@ -18947,8 +18947,8 @@ hk_g16_host_eval_allowed(const struct hk_device *dev,
        agx_dev_native_graphics_preamble(&dev->dev) ||
        ekey->native_spills)
       return false;
-   /* hk_g16_host_eval flushes fp32 denormals like the GPU, so host and GPU
-    * differ at most in NaN payloads. hk_g16_host_lower() lets only float ALU
+   /* hk_host_unif_eval flushes fp32 denormals like the GPU, so host and GPU
+    * differ at most in NaN payloads. hk_host_unif_lower() lets only float ALU
     * sources read a host result, and no UNORM store can observe a payload. */
    for (unsigned rt = 0; rt < ARRAY_SIZE(ekey->rt_formats); ++rt) {
       const enum pipe_format f = ekey->rt_formats[rt];
@@ -18962,7 +18962,7 @@ hk_g16_host_eval_allowed(const struct hk_device *dev,
 /* Root byte offset of the 32-bit push constant the main's root uniform DMA
  * places at uniform half `half`. */
 static bool
-hk_g16_host_root_offset(const struct hk_shader *shader, unsigned half,
+hk_host_unif_root_offset(const struct hk_shader *shader, unsigned half,
                         uint32_t *offset_B)
 {
    for (unsigned i = 0; i < shader->b.info.agx3_uniform_dma_count; ++i) {
@@ -18982,8 +18982,8 @@ hk_g16_host_root_offset(const struct hk_shader *shader, unsigned half,
 }
 
 static bool
-hk_g16_host_classify(const struct hk_shader *shader, struct hash_table *temps,
-                     nir_scalar s, struct hk_g16_host_src *out)
+hk_host_unif_classify(const struct hk_shader *shader, struct hash_table *temps,
+                     nir_scalar s, struct hk_host_unif_src *out)
 {
    if (s.def->bit_size != 32)
       return false;
@@ -18991,12 +18991,12 @@ hk_g16_host_classify(const struct hk_shader *shader, struct hash_table *temps,
    if (he) {
       if (s.comp != 0)
          return false;
-      *out = (struct hk_g16_host_src){HK_G16_HOST_TEMP,
+      *out = (struct hk_host_unif_src){HK_HOST_UNIF_TEMP,
                                       (uint32_t)(uintptr_t)he->data - 1};
       return true;
    }
    if (nir_scalar_is_const(s)) {
-      *out = (struct hk_g16_host_src){HK_G16_HOST_IMM,
+      *out = (struct hk_host_unif_src){HK_HOST_UNIF_IMM,
                                       (uint32_t)nir_scalar_as_uint(s)};
       return true;
    }
@@ -19006,7 +19006,7 @@ hk_g16_host_classify(const struct hk_shader *shader, struct hash_table *temps,
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(parent);
    uint32_t offset_B;
    if (intr->intrinsic == nir_intrinsic_load_preamble) {
-      if (!hk_g16_host_root_offset(shader,
+      if (!hk_host_unif_root_offset(shader,
                                    nir_intrinsic_base(intr) + 2 * s.comp,
                                    &offset_B))
          return false;
@@ -19043,7 +19043,7 @@ hk_g16_host_classify(const struct hk_shader *shader, struct hash_table *temps,
    } else {
       return false;
    }
-   *out = (struct hk_g16_host_src){HK_G16_HOST_ROOT, offset_B};
+   *out = (struct hk_host_unif_src){HK_HOST_UNIF_ROOT, offset_B};
    return true;
 }
 
@@ -19051,17 +19051,17 @@ hk_g16_host_classify(const struct hk_shader *shader, struct hash_table *temps,
  * the program load its results from uniform halves [0, 2 * prog->n_out).
  * Returns false, leaving the program's instructions as they were, when there
  * is nothing to take, the halves are not free, or a result is read other than
- * as a float ALU source (hk_g16_host_float_use()). */
+ * as a float ALU source (hk_host_unif_float_use()). */
 static bool
-hk_g16_host_lower(nir_shader *nir, const struct hk_shader *shader,
-                  struct hk_g16_host_prog *prog)
+hk_host_unif_lower(nir_shader *nir, const struct hk_shader *shader,
+                  struct hk_host_unif_prog *prog)
 {
    memset(prog, 0, sizeof(*prog));
-   if (!hk_g16_host_float_controls_supported(
+   if (!hk_host_unif_float_controls_supported(
           nir->info.float_controls_execution_mode))
       return false;
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   const unsigned reserved = 2 * HK_G16_HOST_MAX_OUT;
+   const unsigned reserved = 2 * HK_HOST_UNIF_MAX_OUT;
 
    if (shader->info.agx3_indexed_sampler_valid ||
        shader->info.agx3_combined_sampler_valid ||
@@ -19086,7 +19086,7 @@ hk_g16_host_lower(nir_shader *nir, const struct hk_shader *shader,
    struct hash_table *temps = _mesa_pointer_hash_table_create(NULL);
    if (!temps)
       return false;
-   nir_def *defs[HK_G16_HOST_MAX_OPS];
+   nir_def *defs[HK_HOST_UNIF_MAX_OPS];
 
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
@@ -19095,21 +19095,21 @@ hk_g16_host_lower(nir_shader *nir, const struct hk_shader *shader,
          nir_alu_instr *alu = nir_instr_as_alu(instr);
          int opcode;
          switch (alu->op) {
-         case nir_op_fsat: opcode = HK_G16_HOST_FSAT; break;
-         case nir_op_fmul: opcode = HK_G16_HOST_FMUL; break;
-         case nir_op_fadd: opcode = HK_G16_HOST_FADD; break;
-         case nir_op_fneg: opcode = HK_G16_HOST_FNEG; break;
-         case nir_op_fabs: opcode = HK_G16_HOST_FABS; break;
-         case nir_op_mov: opcode = HK_G16_HOST_MOV; break;
+         case nir_op_fsat: opcode = HK_HOST_UNIF_FSAT; break;
+         case nir_op_fmul: opcode = HK_HOST_UNIF_FMUL; break;
+         case nir_op_fadd: opcode = HK_HOST_UNIF_FADD; break;
+         case nir_op_fneg: opcode = HK_HOST_UNIF_FNEG; break;
+         case nir_op_fabs: opcode = HK_HOST_UNIF_FABS; break;
+         case nir_op_mov: opcode = HK_HOST_UNIF_MOV; break;
          default: continue;
          }
          if (alu->def.bit_size != 32 || alu->def.num_components != 1 ||
-             alu->def.divergent || prog->n_ops >= HK_G16_HOST_MAX_OPS)
+             alu->def.divergent || prog->n_ops >= HK_HOST_UNIF_MAX_OPS)
             continue;
-         struct hk_g16_host_op op = {.opcode = opcode};
+         struct hk_host_unif_op op = {.opcode = opcode};
          bool ok = true;
          for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs && ok; ++i)
-            ok = hk_g16_host_classify(
+            ok = hk_host_unif_classify(
                shader, temps,
                nir_get_scalar(alu->src[i].src.ssa, alu->src[i].swizzle[0]),
                &op.src[i]);
@@ -19137,7 +19137,7 @@ hk_g16_host_lower(nir_shader *nir, const struct hk_shader *shader,
                continue;
          }
          frontier = true;
-         if (!hk_g16_host_float_use(use)) {
+         if (!hk_host_unif_float_use(use)) {
             _mesa_hash_table_destroy(temps, NULL);
             memset(prog, 0, sizeof(*prog));
             return false;
@@ -19145,7 +19145,7 @@ hk_g16_host_lower(nir_shader *nir, const struct hk_shader *shader,
       }
       if (!frontier)
          continue;
-      if (prog->n_out >= HK_G16_HOST_MAX_OUT) {
+      if (prog->n_out >= HK_HOST_UNIF_MAX_OUT) {
          _mesa_hash_table_destroy(temps, NULL);
          memset(prog, 0, sizeof(*prog));
          return false;
@@ -19168,12 +19168,12 @@ hk_g16_host_lower(nir_shader *nir, const struct hk_shader *shader,
 }
 
 /* A host program read back from the disk cache is only used if it is one
- * hk_g16_host_lower() could have built: every index in range, temporaries
+ * hk_host_unif_lower() could have built: every index in range, temporaries
  * read only before they are written, root reads inside the push constants. */
 static bool
-hk_g16_host_prog_valid(const struct hk_g16_host_prog *p)
+hk_host_unif_prog_valid(const struct hk_host_unif_prog *p)
 {
-   if (p->n_ops > HK_G16_HOST_MAX_OPS || p->n_out > HK_G16_HOST_MAX_OUT ||
+   if (p->n_ops > HK_HOST_UNIF_MAX_OPS || p->n_out > HK_HOST_UNIF_MAX_OUT ||
        (!p->n_out && p->n_ops))
       return false;
    for (unsigned k = 0; k < p->n_out; ++k) {
@@ -19182,15 +19182,15 @@ hk_g16_host_prog_valid(const struct hk_g16_host_prog *p)
    }
    const uint32_t push = hk_root_descriptor_offset(push);
    for (unsigned i = 0; i < p->n_ops; ++i) {
-      if (p->ops[i].opcode > HK_G16_HOST_MOV)
+      if (p->ops[i].opcode > HK_HOST_UNIF_MOV)
          return false;
-      for (unsigned j = 0; j < hk_g16_host_num_srcs(p->ops[i].opcode); ++j) {
-         const struct hk_g16_host_src *s = &p->ops[i].src[j];
-         if (s->kind == HK_G16_HOST_TEMP ? s->value >= i
-             : s->kind == HK_G16_HOST_ROOT
+      for (unsigned j = 0; j < hk_host_unif_num_srcs(p->ops[i].opcode); ++j) {
+         const struct hk_host_unif_src *s = &p->ops[i].src[j];
+         if (s->kind == HK_HOST_UNIF_TEMP ? s->value >= i
+             : s->kind == HK_HOST_UNIF_ROOT
                 ? (s->value & 3) || s->value < push ||
                      s->value + 4 > push + HK_MAX_PUSH_SIZE
-                : s->kind != HK_G16_HOST_IMM)
+                : s->kind != HK_HOST_UNIF_IMM)
             return false;
       }
    }
@@ -19198,17 +19198,17 @@ hk_g16_host_prog_valid(const struct hk_g16_host_prog *p)
 }
 
 /* Inverse of hk_part_disk_put(): with `host`, the blob must end in a valid
- * hk_g16_host_prog; anything else is a miss. */
+ * hk_host_unif_prog; anything else is a miss. */
 static struct agx_shader_part *
 hk_mono_part_from_blob(const uint8_t *data, size_t size,
-                       struct hk_g16_host_prog *host)
+                       struct hk_host_unif_prog *host)
 {
    if (host) {
       if (size < sizeof(*host))
          return NULL;
       size -= sizeof(*host);
       memcpy(host, data + size, sizeof(*host));
-      if (!hk_g16_host_prog_valid(host)) {
+      if (!hk_host_unif_prog_valid(host)) {
          memset(host, 0, sizeof(*host));
          return NULL;
       }
@@ -19255,7 +19255,7 @@ static struct agx_shader_part *
 hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
                            const struct agx_fs_epilog_key *ekey,
                            const BITSET_WORD *partitions, bool uniform_blend,
-                           uint64_t zero_flat, struct hk_g16_host_prog *host,
+                           uint64_t zero_flat, struct hk_host_unif_prog *host,
                            bool *defer_compile)
 {
    /* A refusal of these inputs is final: remember it with the programs. */
@@ -19307,7 +19307,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
     * uniform_blend, whose CProg preflight only covers the root and rodata. */
    memset(host, 0, sizeof(*host));
    const bool host_eval = !inline_samples && !uniform_blend &&
-                          hk_g16_host_eval_allowed(dev, ekey);
+                          hk_host_unif_eval_allowed(dev, ekey);
    disk = hk_g17p_mono_disk_key(dev, shader, ekey, partitions, uniform_blend,
                                 zero_flat, disk_key);
    if (disk) {
@@ -19644,7 +19644,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       nir->info.fs.uses_sample_shading = false;
    }
 
-   if (host_eval && hk_g16_host_lower(nir, shader, host))
+   if (host_eval && hk_host_unif_lower(nir, shader, host))
       NIR_PASS(_, nir, nir_opt_dce);
 
    struct agx_shader_key key = shader->g17p_mono_key;
@@ -20247,7 +20247,7 @@ static struct agx_shader_part *
 hk_fs_mono_part(struct hk_device *dev, struct hk_shader *shader,
                 const struct hk_fast_link_key_fs *key,
                 const BITSET_WORD *partitions, bool uniform_blend,
-                struct hk_g16_host_prog *host, bool *defer_compile)
+                struct hk_host_unif_prog *host, bool *defer_compile)
 {
    const uint64_t zero_flat = hk_fast_link_key_zero_flat(key);
    struct agx_shader_part *part = hk_g17p_inline_epilog_part(
@@ -20265,7 +20265,7 @@ static struct hk_linked_shader *
 hk_fs_mono_link(struct hk_device *dev, struct hk_shader *shader,
                 const struct hk_fast_link_key_fs *key,
                 struct agx_shader_part *mono, bool uniform_blend,
-                const struct hk_g16_host_prog *host)
+                const struct hk_host_unif_prog *host)
 {
    const bool agx2 =
       agx_chip_isa_encoding(dev->dev.chip) == AGX_ISA_ENCODING_AGX2;
@@ -20306,7 +20306,7 @@ hk_fs_mono_link(struct hk_device *dev, struct hk_shader *shader,
    mono_linked->g17p_blend_constant_base = key->epilog.blend_constant_base;
    mono_linked->g17p_emrt_heap_base = key->epilog.emrt_heap_base;
    mono_linked->g17p_prolog_uses_root = hk_fs_key_uses_root(key);
-   mono_linked->g16_host = *host;
+   mono_linked->host_unif = *host;
    mono_linked->fs_color_written =
       hk_fs_color_written(key, agx_chip_g17_m5(dev->dev.chip));
    mono_linked->partial_mrt_opaque_eligible = hk_fs_partial_mrt_opaque_eligible(
@@ -20343,7 +20343,7 @@ hk_fs_mono_job_run(void *data, void *gdata, int thread_index)
    /* The compile reads only what the shader holds since its creation, so it
     * runs without the shader's lock; draws of the shader keep linking. A
     * refusal keeps the split variant (and is cached as before). */
-   struct hk_g16_host_prog host;
+   struct hk_host_unif_prog host;
    struct agx_shader_part *mono = hk_fs_mono_part(
       dev, shader, key, partitions, job->uniform_blend, &host, NULL);
    if (!mono)
@@ -20560,7 +20560,7 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
       const bool defer = mono_compile != HK_FS_MONO_NOW &&
                          dev->fs_mono_queue_ok &&
                          !shader->info.fs.m5_inline_sample_shading;
-      struct hk_g16_host_prog host;
+      struct hk_host_unif_prog host;
       struct agx_shader_part *mono =
          hk_fs_mono_part(dev, shader, key, g17p_tile_partitions, uniform_blend,
                          &host, defer ? &defer_mono : NULL);
@@ -26213,7 +26213,7 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       memcpy(key, &noop_key, sizeof(*key));
    } else {
       key->generated_push = in->generated_push &&
-                            hk_g16_host_eval_allowed(dev, &key->epilog);
+                            hk_host_unif_eval_allowed(dev, &key->epilog);
       if (in->zero_flat && !key->generated_push && !key->local_read.enabled &&
           !key->nr_samples_shaded && !hk_fs_key_needs_prolog(key)) {
          /* Any other key has no inline-blend program to fold them in. */
@@ -28019,12 +28019,12 @@ hk_flush_dynamic_state_slow(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    /* G16G host-evaluated fragment uniforms follow the push constants and the
     * linked program; both reach here before the root upload. */
-   if (linked_fs && linked_fs->g16_host.n_out) {
-      uint32_t v[HK_G16_HOST_MAX_OUT];
-      const size_t size = linked_fs->g16_host.n_out * sizeof(v[0]);
-      hk_g16_host_eval(&linked_fs->g16_host, (const uint8_t *)&desc->root, v);
-      if (memcmp(desc->root.g16_host_unif, v, size)) {
-         memcpy(desc->root.g16_host_unif, v, size);
+   if (linked_fs && linked_fs->host_unif.n_out) {
+      uint32_t v[HK_HOST_UNIF_MAX_OUT];
+      const size_t size = linked_fs->host_unif.n_out * sizeof(v[0]);
+      hk_host_unif_eval(&linked_fs->host_unif, (const uint8_t *)&desc->root, v);
+      if (memcmp(desc->root.host_unif, v, size)) {
+         memcpy(desc->root.host_unif, v, size);
          hk_root_mark_dirty(desc);
       }
    }
@@ -28468,7 +28468,7 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    /* Host-evaluated G16G fragment uniforms follow the push constants and are
     * evaluated by hk_flush_dynamic_state_slow() before the root upload. */
-   if (linked_fs->g16_host.n_out)
+   if (linked_fs->host_unif.n_out)
       return false;
 
    struct hk_shader *hw_vs = hk_bound_hw_vs(gfx);
@@ -28829,10 +28829,10 @@ hk_g17p_flush_dynamic_state_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          hk_agx3_try_push_only_vs_program(cmd, hw_vs, linked_vs);
    const bool root_bypass = pipeline_program != 0;
 
-   const unsigned fs_launch_slot = hk_g17p_launch_slot_index(linked_fs, hw_vs);
+   const unsigned fs_launch_slot = hk_ioto_launch_slot_index(linked_fs, hw_vs);
    const bool fs_no_root =
       !fs->info.agx3_uses_root ||
-      (hk_g17p_launch_slot_valid(gfx, 1, fs_launch_slot) &&
+      (hk_ioto_launch_slot_valid(gfx, 1, fs_launch_slot) &&
        gfx->g17p_launch[1][fs_launch_slot].linked == linked_fs &&
        !gfx->g17p_launch[1][fs_launch_slot].root_dirty_deps &&
        !gfx->g17p_launch[1][fs_launch_slot].root_sets_only);
@@ -29301,7 +29301,7 @@ hk_robust_index_has_empty_continuation(const struct hk_device *dev)
 {
    const enum agx_chip records =
       agx_vdm_index_list_record_chip(agx_chip_record_family(dev->dev.chip));
-   const bool links = records == AGX_CHIP_G17P ||
+   const bool links = agx_chip_native_agx3(records) ||
                       agx_vdm_index_list_direct_is_hal300_inline(records);
    return !links || agx_chip_agx3_path(dev->dev.chip);
 }
@@ -33773,7 +33773,7 @@ hk_agx3_arm_direct_draw_fast(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
       fast->unsupported_linked_vs = linked_vs;
       return;
    }
-   if (!fs || !linked_fs || linked_fs->g16_host.n_out ||
+   if (!fs || !linked_fs || linked_fs->host_unif.n_out ||
        hk_cmd_late_lazy_vs_api(cmd) != NULL ||
        gfx->g17p_hoisted_preamble_va ||
        gfx->g17p_hoist_preamble_requested ||
@@ -34332,7 +34332,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
    const bool patch_vb_base = need_vb_base && fast->vb_has_base_source;
    const bool patch_vb_clamp = need_vb_clamp && fast->vb_has_clamp_source;
 
-   struct hk_g17p_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
+   struct hk_graphics_ioto_cache_entry *cached = &gfx->g17p_ioto[0];
    const bool eff_vb_dirty =
       vb_base_changed || vb_clamp_changed ||
       (dirty_mask & (HK_ROOT_DIRTY_VB_BASE | HK_ROOT_DIRTY_VB_CLAMP)) != 0;
@@ -34464,11 +34464,11 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                uint32_t imm;
                memcpy(&imm, desc->root.push + fast->push_inline_byte_off[i],
                       sizeof(imm));
-               hk_g17p_patch_inline_u32(ioto_cpu, fast->is_agx3d,
+               hk_ioto_patch_inline_u32(ioto_cpu, fast->is_agx3d,
                                         fast->push_inline_offset[i],
                                         fast->push_inline_dest[i], imm);
                if (fast->draw_params_inline_imm) {
-                  hk_g17p_patch_inline_u32(fast->ioto_bytes, fast->is_agx3d,
+                  hk_ioto_patch_inline_u32(fast->ioto_bytes, fast->is_agx3d,
                                            fast->push_inline_offset[i],
                                            fast->push_inline_dest[i], imm);
                }
@@ -34480,20 +34480,20 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                    sizeof(cached->inline_push_values));
          }
          if (patch_draw_params) {
-            hk_g17p_patch_inline_u32(ioto_cpu, fast->is_agx3d,
+            hk_ioto_patch_inline_u32(ioto_cpu, fast->is_agx3d,
                                      fast->draw_params_inline_offset[0],
                                      fast->draw_params_inline_dest[0],
                                      base_vertex);
-            hk_g17p_patch_inline_u32(ioto_cpu, fast->is_agx3d,
+            hk_ioto_patch_inline_u32(ioto_cpu, fast->is_agx3d,
                                      fast->draw_params_inline_offset[1],
                                      fast->draw_params_inline_dest[1],
                                      base_instance);
             if (fast->push_inline_count) {
-               hk_g17p_patch_inline_u32(fast->ioto_bytes, fast->is_agx3d,
+               hk_ioto_patch_inline_u32(fast->ioto_bytes, fast->is_agx3d,
                                         fast->draw_params_inline_offset[0],
                                         fast->draw_params_inline_dest[0],
                                         base_vertex);
-               hk_g17p_patch_inline_u32(fast->ioto_bytes, fast->is_agx3d,
+               hk_ioto_patch_inline_u32(fast->ioto_bytes, fast->is_agx3d,
                                         fast->draw_params_inline_offset[1],
                                         fast->draw_params_inline_dest[1],
                                         base_instance);
@@ -34548,7 +34548,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   &fast->vb_base_relocs[r];
                if (unlikely(rel->short_mask)) {
                   const uint64_t base = vb_base_va + rel->delta;
-                  if (!hk_g17p_patch_reloc_fits(rel->short_mask, base))
+                  if (!hk_ioto_patch_reloc_fits(rel->short_mask, base))
                      goto decline;
                }
             }
@@ -34568,7 +34568,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   &fast->vb_clamp_relocs[r];
                if (unlikely(rel->short_mask)) {
                   const uint64_t base = vb_clamp_va + rel->delta;
-                  if (!hk_g17p_patch_reloc_fits(rel->short_mask, base))
+                  if (!hk_ioto_patch_reloc_fits(rel->short_mask, base))
                      goto decline;
                }
             }
@@ -34588,7 +34588,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   &fast->push_relocs[r];
                if (unlikely(rel->short_mask)) {
                   const uint64_t base = push_va + rel->delta;
-                  if (!hk_g17p_patch_reloc_fits(rel->short_mask, base))
+                  if (!hk_ioto_patch_reloc_fits(rel->short_mask, base))
                      goto decline;
                }
             }
@@ -34606,7 +34606,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                   &fast->draw_params_relocs[r];
                if (unlikely(rel->short_mask)) {
                   const uint64_t base = dp_va + rel->delta;
-                  if (!hk_g17p_patch_reloc_fits(rel->short_mask, base))
+                  if (!hk_ioto_patch_reloc_fits(rel->short_mask, base))
                      goto decline;
                }
             }
@@ -34619,7 +34619,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                if (unlikely(rel->short_mask)) {
                   const uint64_t base =
                      dynbuf_addrs[rel->dynbuf_idx] + rel->delta;
-                  if (!hk_g17p_patch_reloc_fits(rel->short_mask, base))
+                  if (!hk_ioto_patch_reloc_fits(rel->short_mask, base))
                      goto decline;
                }
             }
@@ -34632,7 +34632,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                if (unlikely(rel->short_mask)) {
                   const uint64_t base =
                      indexed_addrs[rel->dynbuf_idx] + rel->delta;
-                  if (!hk_g17p_patch_reloc_fits(rel->short_mask, base))
+                  if (!hk_ioto_patch_reloc_fits(rel->short_mask, base))
                      goto decline;
                }
             }
@@ -34728,7 +34728,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             for (unsigned r = 0; r < fast->vb_base_reloc_count; ++r) {
                const struct hk_agx3_push_ioto_reloc *rel =
                   &fast->vb_base_relocs[r];
-               hk_g17p_patch_reloc_apply(patch_dst, rel->offset,
+               hk_ioto_patch_reloc_apply(patch_dst, rel->offset,
                                          rel->short_mask, rel->dest[0],
                                          rel->dest[1], vb_base_va + rel->delta);
             }
@@ -34739,7 +34739,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             for (unsigned r = 0; r < fast->vb_clamp_reloc_count; ++r) {
                const struct hk_agx3_push_ioto_reloc *rel =
                   &fast->vb_clamp_relocs[r];
-               hk_g17p_patch_reloc_apply(patch_dst, rel->offset,
+               hk_ioto_patch_reloc_apply(patch_dst, rel->offset,
                                          rel->short_mask, rel->dest[0],
                                          rel->dest[1],
                                          vb_clamp_va + rel->delta);
@@ -34751,7 +34751,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             for (unsigned r = 0; r < fast->push_reloc_count; ++r) {
                const struct hk_agx3_push_ioto_reloc *rel =
                   &fast->push_relocs[r];
-               hk_g17p_patch_reloc_apply(patch_dst, rel->offset,
+               hk_ioto_patch_reloc_apply(patch_dst, rel->offset,
                                          rel->short_mask, rel->dest[0],
                                          rel->dest[1], push_va + rel->delta);
             }
@@ -34765,7 +34765,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             for (unsigned r = 0; r < fast->dynbuf_reloc_count; ++r) {
                const struct hk_agx3_dynbuf_ioto_reloc *rel =
                   &fast->dynbuf_relocs[r];
-               hk_g17p_patch_reloc_apply(
+               hk_ioto_patch_reloc_apply(
                   patch_dst, rel->offset, rel->short_mask, rel->dest[0],
                   rel->dest[1], dynbuf_addrs[rel->dynbuf_idx] + rel->delta);
             }
@@ -34779,7 +34779,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             for (unsigned r = 0; r < fast->indexed_reloc_count; ++r) {
                const struct hk_agx3_dynbuf_ioto_reloc *rel =
                   &fast->indexed_relocs[r];
-               hk_g17p_patch_reloc_apply(
+               hk_ioto_patch_reloc_apply(
                   patch_dst, rel->offset, rel->short_mask, rel->dest[0],
                   rel->dest[1], indexed_addrs[rel->dynbuf_idx] + rel->delta);
             }
@@ -34793,7 +34793,7 @@ hk_agx3_fast_direct_draw_bypass(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
             for (unsigned r = 0; r < fast->draw_params_reloc_count; ++r) {
                const struct hk_agx3_push_ioto_reloc *rel =
                   &fast->draw_params_relocs[r];
-               hk_g17p_patch_reloc_apply(patch_dst, rel->offset,
+               hk_ioto_patch_reloc_apply(patch_dst, rel->offset,
                                          rel->short_mask, rel->dest[0],
                                          rel->dest[1], dp_va + rel->delta);
             }
@@ -34871,7 +34871,7 @@ hk_agx3_fast_direct_draw_begin(struct hk_cmd_buffer *cmd, bool indexed,
    struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
 
    if (unlikely(!fast->valid || fast->indexed != indexed ||
-                (fast->linked_fs && fast->linked_fs->g16_host.n_out) ||
+                (fast->linked_fs && fast->linked_fs->host_unif.n_out) ||
                 (dev->g17p_storage_decomp.enabled &&
                  gfx->shaders_use_storage_images &&
                  (cmd->state.m5_g17p_storage_merged ||
@@ -38653,7 +38653,7 @@ copy:
       const struct hk_agx3_multi_draw_ioto_reloc *rel = &tpl->dyn_relocs[i];
       const uint64_t base =
          (rel->is_draw_id ? draw_id_ptr : draw_params) + rel->delta;
-      hk_g17p_patch_reloc_apply(dst, rel->offset, rel->short_mask, rel->dest[0],
+      hk_ioto_patch_reloc_apply(dst, rel->offset, rel->short_mask, rel->dest[0],
                                 rel->dest[1], base);
    }
    return va;
@@ -39034,7 +39034,7 @@ hk_agx3_emit_indirect_multi_spans(struct hk_cmd_buffer *cmd,
                      (ioto_tpl.dyn_relocs[r].is_draw_id ? draw_id_ptr
                                                         : draw_params) +
                      ioto_tpl.dyn_relocs[r].delta;
-                  if (!hk_g17p_patch_reloc_fits(sm, base)) {
+                  if (!hk_ioto_patch_reloc_fits(sm, base)) {
                      fits = false;
                      break;
                   }

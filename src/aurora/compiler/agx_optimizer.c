@@ -323,12 +323,12 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
        * unsupported mixed-kind or modified shapes. */
       if (ctx->key &&
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           agx_is_g18g(&ctx->key->dev)) &&
+           agx_is_agx3d(&ctx->key->dev)) &&
           (ins->op == AGX_OPCODE_FADD || ins->op == AGX_OPCODE_FMUL ||
            ins->op == AGX_OPCODE_FFMA) &&
           src.size == AGX_SIZE_32 && def->src[0].size == AGX_SIZE_16) {
          const bool is_agx3b = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B;
-         const bool is_g18g = agx_is_g18g(&ctx->key->dev);
+         const bool is_g18g = agx_is_agx3d(&ctx->key->dev);
          bool allow_half_uniform =
             !ctx->is_preamble &&
             def->src[0].type == AGX_INDEX_UNIFORM && !def->src[0].memory &&
@@ -477,7 +477,7 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
           src.size == AGX_SIZE_32 &&
           def->src[0].size == AGX_SIZE_16 &&
           (ins->op != AGX_OPCODE_FLTNORM_AGX3 ||
-           agx_is_g18g(&ctx->key->dev) ||
+           agx_is_agx3d(&ctx->key->dev) ||
            (ins->format != AGX_FORMAT_U8NORM &&
             ins->format != AGX_FORMAT_S8NORM) ||
            (def->src[0].type != AGX_INDEX_NORMAL &&
@@ -1222,7 +1222,7 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
        * inlined immediate leaves a form the packer cannot encode, so keep
        * the constants in registers (alacritty's discard test, bg.a == 0).
        * M6 only. */
-      if (ctx->key && agx_is_g18g(&ctx->key->dev) &&
+      if (ctx->key && agx_is_agx3d(&ctx->key->dev) &&
           I->op == AGX_OPCODE_FCMPSEL && I->dest[0].size == AGX_SIZE_16)
          continue;
 
@@ -1505,7 +1505,7 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
     * immediates); every other producer keeps the separate saturate. */
    if (ctx->key &&
        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        agx_is_g18g(&ctx->key->dev)) &&
+        agx_is_agx3d(&ctx->key->dev)) &&
        use->saturate) {
       bool allow_sat = false;
       if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
@@ -1514,7 +1514,7 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
           (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
            I->op == AGX_OPCODE_FMUL)) {
          allow_sat = true;
-      } else if (agx_is_g18g(&ctx->key->dev) &&
+      } else if (agx_is_agx3d(&ctx->key->dev) &&
                  I->dest[0].size == AGX_SIZE_32 &&
                  (use->dest[0].size == AGX_SIZE_32 ||
                   use->dest[0].size == AGX_SIZE_16) &&
@@ -1568,7 +1568,7 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
        I->dest[0].size == AGX_SIZE_32 && use->dest[0].size == AGX_SIZE_16 &&
        ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
          I->op != AGX_OPCODE_FMUL) ||
-        (agx_is_g18g(&ctx->key->dev) &&
+        (agx_is_agx3d(&ctx->key->dev) &&
          I->op != AGX_OPCODE_FMUL && I->op != AGX_OPCODE_FADD &&
          I->op != AGX_OPCODE_FFMA)))
       return false;
@@ -1998,7 +1998,7 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
       bool g18g_zext_iadd = false;
       if (ctx->key &&
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           agx_is_g18g(&ctx->key->dev)) &&
+           agx_is_agx3d(&ctx->key->dev)) &&
           I->op == AGX_OPCODE_IADD &&
           I->nr_dests == 1 && I->dest[0].size == AGX_SIZE_32 &&
           agx_channels(I->dest[0]) == 1 && !I->saturate &&
@@ -2022,7 +2022,7 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
             agx3b_zext_iadd = !other.memory && agx_channels(other) == 1 &&
                               !(src.neg && other.neg) &&
                               (other_reg || other_imm);
-         } else if (agx_is_g18g(&ctx->key->dev) && I->shift <= 4 &&
+         } else if (agx_is_agx3d(&ctx->key->dev) && I->shift <= 4 &&
                     !I->src[0].neg && !I->src[1].neg &&
                     other.type == AGX_INDEX_NORMAL) {
             g18g_zext_iadd =
@@ -2037,10 +2037,10 @@ agx_optimizer_copyprop(agx_context *ctx, agx_instr **defs, agx_instr *I)
        * agx3_iadd_encode(). */
       if (ctx->key &&
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-           agx_is_g18g(&ctx->key->dev)) &&
+           agx_is_agx3d(&ctx->key->dev)) &&
           def->src[0].size == AGX_SIZE_16 && src.size == AGX_SIZE_32 &&
           ((I->op == AGX_OPCODE_IADD && !agx3b_zext_iadd && !g18g_zext_iadd &&
-            (I->saturate || I->shift != 0 || agx_is_g18g(&ctx->key->dev) ||
+            (I->saturate || I->shift != 0 || agx_is_agx3d(&ctx->key->dev) ||
              I->src[1 - s].type != AGX_INDEX_NORMAL ||
              (I->src[0].neg && I->src[1].neg))) ||
            I->op == AGX_OPCODE_IMAD ||
@@ -2831,7 +2831,7 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
     * directly via agx3_subgroup_encode_quad_ballot_imm()). */
    if (I->op == AGX_OPCODE_QUAD_BALLOT && ctx->key &&
        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-        agx_is_g18g(&ctx->key->dev)) &&
+        agx_is_agx3d(&ctx->key->dev)) &&
        I->src[0].type == AGX_INDEX_IMMEDIATE) {
       agx_builder b = agx_init_builder(ctx, agx_before_instr(I));
       agx_index predicate = agx_temp(ctx, AGX_SIZE_16);
@@ -2884,7 +2884,7 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
    /* G18G's general ballot form tests a predicate against an immediate. Keep
     * register comparisons separate instead of fusing an unsupported shape.
     * M6 only: the M5 keeps the fused register form. */
-   if (!quad && ctx->key && agx_is_g18g(&ctx->key->dev) &&
+   if (!quad && ctx->key && agx_is_agx3d(&ctx->key->dev) &&
        def->src[1].type != AGX_INDEX_IMMEDIATE)
       return;
 
@@ -2917,14 +2917,14 @@ agx_optimizer_ballot(agx_context *ctx, agx_instr **defs, agx_instr *I)
         def->src[0].size == AGX_SIZE_32 &&
         def->src[1].type == AGX_INDEX_IMMEDIATE && def->src[1].value == 0 &&
         agx3_subgroup_float_ballot_zero_encodable(
-           ctx->key->dev.encoding, agx_is_g18g(&ctx->key->dev), def->fcond));
+           ctx->key->dev.encoding, agx_is_agx3d(&ctx->key->dev), def->fcond));
 
    /* The AGX3C SIMD ballot accepts an immediate on the right only,
     * and signed comparisons require zero there. Commute unsigned word
     * forms locally so other users of the comparison are unaffected. */
    const bool agx3c_integer =
       ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      !agx_is_g18g(&ctx->key->dev) && def->op == AGX_OPCODE_ICMP;
+      !agx_is_agx3d(&ctx->key->dev) && def->op == AGX_OPCODE_ICMP;
    const bool left_imm = agx3c_integer && def->src[0].type == AGX_INDEX_IMMEDIATE;
    const bool signed_imm =
       agx3c_integer && def->src[1].type == AGX_INDEX_IMMEDIATE &&

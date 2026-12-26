@@ -436,7 +436,7 @@ agx_can_rematerialize_uniform(const agx_context *ctx, const agx_instr *I)
           (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX2 ||
            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
            (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            !agx_is_g18g(&ctx->key->dev))) &&
+            !agx_is_agx3d(&ctx->key->dev))) &&
           !ctx->is_preamble && !ctx->uniforms_written &&
           is_uniform_mov(I) && agx_channels(I->dest[0]) == 1 &&
           (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32 ||
@@ -2927,7 +2927,7 @@ agx_spill_hoist_st_tile(const agx_context *ctx, const agx_instr *I)
     * spills, reloads, or rematerialized ALU. */
    return ctx->agx3_mrt_tile_ops_ordered && I->op == AGX_OPCODE_ST_TILE &&
           ctx->key->fs.nr_samples <= 1 && !ctx->key->g17p_emrt &&
-          !(agx_is_g18g(&ctx->key->dev) && ctx->any_interlock &&
+          !(agx_is_agx3d(&ctx->key->dev) && ctx->any_interlock &&
             list_length(&ctx->blocks) > 1);
 }
 

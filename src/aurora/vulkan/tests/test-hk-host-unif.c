@@ -3,18 +3,18 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* hk_g16_host_float_use() refuses host results that nir_opt_algebraic could
+/* hk_host_unif_float_use() refuses host results that nir_opt_algebraic could
  * hand on unchanged to a reader that sees their bits as they are, and its
  * rule list mirrors nir_opt_algebraic.py. This test builds chains from a host
  * result h out of the folds it knows about and out of ordinary arithmetic,
- * ends each chain in one reader, and asks hk_g16_host_float_use() about every
+ * ends each chain in one reader, and asks hk_host_unif_float_use() about every
  * use of h. It then runs the real algebraic passes to a fixed point with the
  * AGX options. Whenever every use of h was accepted, the bits of h must not
  * reach anything but a float ALU source that computes a new value, through
  * ops that pass an operand on unchanged, so a new identity rule that reopens
  * the hole fails here. */
 
-#include "hk_g16_host_use.h"
+#include "hk_host_unif.h"
 #include "nir_builder.h"
 #include "compiler/agx_compile.h"
 #include <fenv.h>
@@ -222,7 +222,7 @@ check(const enum step *steps, unsigned n, enum reader r, uint32_t fp_ctrl,
    nir_divergence_analysis(b.shader);
    bool accepted = true;
    nir_foreach_use_including_if(use, h) {
-      if (!hk_g16_host_float_use(use))
+      if (!hk_host_unif_float_use(use))
          accepted = false;
    }
 
@@ -269,25 +269,25 @@ static bool
 test_float_controls_and_fenv(void)
 {
    /* FP32 RTZ and FP32 DenormPreserve must stay on the GPU. */
-   if (hk_g16_host_float_controls_supported(FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32) ||
-       hk_g16_host_float_controls_supported(FLOAT_CONTROLS_DENORM_PRESERVE_FP32) ||
-       hk_g16_host_float_controls_supported(
+   if (hk_host_unif_float_controls_supported(FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32) ||
+       hk_host_unif_float_controls_supported(FLOAT_CONTROLS_DENORM_PRESERVE_FP32) ||
+       hk_host_unif_float_controls_supported(
           FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32 |
           FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32) ||
-       hk_g16_host_float_controls_supported(
+       hk_host_unif_float_controls_supported(
           FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP32 |
           FLOAT_CONTROLS_DENORM_PRESERVE_FP32)) {
       fprintf(stderr, "FAIL: unsupported FP32 float control accepted\n");
       return false;
    }
    /* Default, RTE32, FTZ32, and FP16/FP64 controls remain supported. */
-   if (!hk_g16_host_float_controls_supported(
+   if (!hk_host_unif_float_controls_supported(
           FLOAT_CONTROLS_DEFAULT_FLOAT_CONTROL_MODE) ||
-       !hk_g16_host_float_controls_supported(
+       !hk_host_unif_float_controls_supported(
           FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP32) ||
-       !hk_g16_host_float_controls_supported(
+       !hk_host_unif_float_controls_supported(
           FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32) ||
-       !hk_g16_host_float_controls_supported(
+       !hk_host_unif_float_controls_supported(
           FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP32 |
           FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32 |
           FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16 |
@@ -299,36 +299,36 @@ test_float_controls_and_fenv(void)
    /* Verify host evaluator computes push-constant arithmetic and preserves
     * the caller's rounding mode and FP exception flags (e.g. 0.0f * inf). */
    uint32_t root[4] = {0};
-   uint32_t out[HK_G16_HOST_MAX_OUT] = {0};
-   struct hk_g16_host_prog mul_prog = {
+   uint32_t out[HK_HOST_UNIF_MAX_OUT] = {0};
+   struct hk_host_unif_prog mul_prog = {
       .n_ops = 1,
       .n_out = 1,
       .out = {0},
       .ops = {{
-         .opcode = HK_G16_HOST_FMUL,
-         .src = {{HK_G16_HOST_ROOT, 0}, {HK_G16_HOST_ROOT, 4}},
+         .opcode = HK_HOST_UNIF_FMUL,
+         .src = {{HK_HOST_UNIF_ROOT, 0}, {HK_HOST_UNIF_ROOT, 4}},
       }},
    };
-   struct hk_g16_host_prog add_prog = {
+   struct hk_host_unif_prog add_prog = {
       .n_ops = 1,
       .n_out = 1,
       .out = {0},
       .ops = {{
-         .opcode = HK_G16_HOST_FADD,
-         .src = {{HK_G16_HOST_ROOT, 0}, {HK_G16_HOST_ROOT, 4}},
+         .opcode = HK_HOST_UNIF_FADD,
+         .src = {{HK_HOST_UNIF_ROOT, 0}, {HK_HOST_UNIF_ROOT, 4}},
       }},
    };
 
    /* Sequential push-constant updates: 0.5 * 0.5 -> 0.25, then 1.0 * 0.5 -> 0.5. */
    root[0] = 0x3f000000u;
    root[1] = 0x3f000000u;
-   hk_g16_host_eval(&mul_prog, (const uint8_t *)root, out);
+   hk_host_unif_eval(&mul_prog, (const uint8_t *)root, out);
    if (out[0] != 0x3e800000u) {
       fprintf(stderr, "FAIL: 0.5 * 0.5 got 0x%08x\n", out[0]);
       return false;
    }
    root[0] = 0x3f800000u;
-   hk_g16_host_eval(&mul_prog, (const uint8_t *)root, out);
+   hk_host_unif_eval(&mul_prog, (const uint8_t *)root, out);
    if (out[0] != 0x3f000000u) {
       fprintf(stderr, "FAIL: 1.0 * 0.5 got 0x%08x\n", out[0]);
       return false;
@@ -342,7 +342,7 @@ test_float_controls_and_fenv(void)
    feclearexcept(FE_ALL_EXCEPT);
    root[0] = 0x00000000u; /* +0.0f */
    root[1] = 0x7f800000u; /* +inf */
-   hk_g16_host_eval(&mul_prog, (const uint8_t *)root, out);
+   hk_host_unif_eval(&mul_prog, (const uint8_t *)root, out);
    float nan_f = 0.0f;
    memcpy(&nan_f, &out[0], sizeof(nan_f));
    if (!isnan(nan_f)) {
@@ -371,7 +371,7 @@ test_float_controls_and_fenv(void)
    fesetround(FE_TOWARDZERO);
    root[0] = 0x3f7fffffu; /* 1 - 2^-24 */
    root[1] = 0x33000000u; /* 2^-25 (halfway to 1.0) */
-   hk_g16_host_eval(&add_prog, (const uint8_t *)root, out);
+   hk_host_unif_eval(&add_prog, (const uint8_t *)root, out);
    if (out[0] != 0x3f800000u || fegetround() != FE_TOWARDZERO ||
        fetestexcept(FE_ALL_EXCEPT) != before_except) {
       fprintf(stderr,
@@ -383,7 +383,7 @@ test_float_controls_and_fenv(void)
 
    root[0] = 0x00000000u;
    root[1] = 0x7f800000u;
-   hk_g16_host_eval(&mul_prog, (const uint8_t *)root, out);
+   hk_host_unif_eval(&mul_prog, (const uint8_t *)root, out);
    if (fegetround() != FE_TOWARDZERO ||
        fetestexcept(FE_ALL_EXCEPT) != before_except) {
       fprintf(stderr,
@@ -396,7 +396,7 @@ test_float_controls_and_fenv(void)
    /* Verify FTZ semantics on subnormal input (0x00400000 * 0x7f000000 -> 0.0f). */
    root[0] = 0x00400000u;
    root[1] = 0x7f000000u;
-   hk_g16_host_eval(&mul_prog, (const uint8_t *)root, out);
+   hk_host_unif_eval(&mul_prog, (const uint8_t *)root, out);
    if (out[0] != 0x00000000u) {
       fprintf(stderr, "FAIL: FTZ subnormal mul got 0x%08x\n", out[0]);
       fesetenv(&saved_env);
@@ -419,7 +419,7 @@ main(void)
       struct tally m = {0};
       for (unsigned len = 0; len <= 3; ++len)
          enumerate(len, S_COUNT, ctrls[i], &m);
-      /* Identity chains past HK_G16_HOST_FOLD_DEPTH. */
+      /* Identity chains past HK_HOST_UNIF_FOLD_DEPTH. */
       for (unsigned len = 4; len <= 6; ++len)
          enumerate(len, S_IDENT, ctrls[i], &m);
       printf("fp_math_ctrl=0x%x cases=%u accepted=%u holes=%u "

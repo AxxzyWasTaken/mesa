@@ -73,8 +73,8 @@ static unsigned
 count_loaders(const struct hk_linked_shader *linked)
 {
    unsigned n = 0;
-   for (struct hk_g17p_gfx_loader *it = linked->g17p_gfx_loaders; it;
-        it = *(struct hk_g17p_gfx_loader **)it)
+   for (struct hk_ioto_gfx_loader *it = linked->g17p_gfx_loaders; it;
+        it = *(struct hk_ioto_gfx_loader **)it)
       n++;
    return n;
 }
@@ -879,7 +879,7 @@ test_mesh_cprog_loader_caching(void)
 }
 
 /* Regression test for fast->push_inline_imm bypass -> MRU demotion ->
- * hk_g17p_inline_push_loader_publish(). Before keeping inline_push_count,
+ * hk_ioto_inline_push_loader_publish(). Before keeping inline_push_count,
  * inline_has_draw_params, and loader_range_count in sync across bypass draws
  * (and verifying push_count/has_draw_params on history hits), demoting an
  * inline-push bypass MRU entry left stale zero counts/values in history[0],
@@ -1085,7 +1085,7 @@ test_inline_push_bypass_lru_demote(void)
    CHECK(gfx->g17p_ioto[0].loader != NULL);
    CHECK(gfx->g17p_ioto[0].history_count >= 1);
 
-   /* Draw 4a: hk_g17p_inline_push_loader_publish() with zeroed push constants
+   /* Draw 4a: hk_ioto_inline_push_loader_publish() with zeroed push constants
     * and draw params (0, 0) MUST NOT false-hit Draw 2's program ioto_va_2. */
    const uint32_t push_zero[4] = {0, 0, 0, 0};
    memcpy(desc->root.push, push_zero, sizeof(push_zero));

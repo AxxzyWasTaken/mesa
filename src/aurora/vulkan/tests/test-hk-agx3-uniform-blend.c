@@ -264,7 +264,7 @@ check_chip(enum agx_chip chip, uint64_t features, bool expect_cprog_supported)
          }
          CHECK(linked->variant_source->b.info.has_preamble);
          CHECK(hk_g17p_native_cprog_qualified(&linked->variant_source->b.info));
-         CHECK(linked->g16_host.n_out == 0);
+         CHECK(linked->host_unif.n_out == 0);
       } else {
          if (linked->variant_source != NULL) {
             fprintf(stderr, "chip=%d case=%s unexpectedly used variant_source\n",
@@ -291,7 +291,7 @@ main(void)
 {
    /* M3 / M3 Pro / M3 Max on 27.2+ firmware (TI-spill launch advertises native
     * graphics preambles): uniform_blend must form a native CProg variant
-    * without colliding with host_eval (g16_host). */
+    * without colliding with host_eval (host_unif). */
    check_chip(AGX_CHIP_G15G, DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH, true);
    check_chip(AGX_CHIP_G15S, DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH, true);
    check_chip(AGX_CHIP_G15C, DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH, true);

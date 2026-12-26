@@ -10,8 +10,8 @@
  *      cmd->state.gfx.root_size, maintaining AGX_DBG_VERIFY shadow parity, and
  *      allocating fresh when root_size grows past desc->uploaded_root_size.
  *   3. Trimmed tail upload copies only dynamic_buffer_sizes[0..dynamic_buffer_end)
- *      (leaving unused slots untouched), copies g16_host_unif only when
- *      root_size > offsetof(g16_host_unif), and reuses cleanly without reading
+ *      (leaving unused slots untouched), copies host_unif only when
+ *      root_size > offsetof(host_unif), and reuses cleanly without reading
  *      uninitialized dynamic_buffer_sizes[] tail bytes.
  */
 
@@ -311,15 +311,15 @@ test_trimmed_dynamic_buffer_sizes_and_g16_host_unif(void)
    desc->root.dynamic_buffer_sizes[1] = UINT64_C(0x22220000);
    desc->root.dynamic_buffer_sizes[2] = UINT64_C(0x33330000);
    desc->root.dynamic_buffer_sizes[63] = UINT64_C(0x44440000);
-   desc->root.g16_host_unif[0] = UINT32_C(0x12345678);
+   desc->root.host_unif[0] = UINT32_C(0x12345678);
 
    const size_t dyn_sizes_off = hk_root_descriptor_offset(dynamic_buffer_sizes);
-   const size_t g16_off = hk_root_descriptor_offset(g16_host_unif);
+   const size_t g16_off = hk_root_descriptor_offset(host_unif);
    const size_t active_dyn_sizes_end =
       dyn_sizes_off + desc->dynamic_buffer_end * sizeof(uint64_t);
 
-   /* Case 1: root_size == offsetof(g16_host_unif): copies only
-    * dynamic_buffer_sizes[0..1], skips [2..63], skips g16_host_unif, and marks
+   /* Case 1: root_size == offsetof(host_unif): copies only
+    * dynamic_buffer_sizes[0..1], skips [2..63], skips host_unif, and marks
     * dirty only up to active_dyn_sizes_end. */
    set_gfx_root_size(&f, (uint32_t)g16_off);
    const uint64_t gpu1 =
@@ -339,8 +339,8 @@ test_trimmed_dynamic_buffer_sizes_and_g16_host_unif(void)
    CHECK(gpu1_reuse == gpu1);
    CHECK(f.cmd.state.upload_stats.root_reuses == 1);
 
-   /* Case 2: full root_size (> offsetof(g16_host_unif)): copies
-    * dynamic_buffer_sizes[0..1] AND g16_host_unif, while STILL skipping
+   /* Case 2: full root_size (> offsetof(host_unif)): copies
+    * dynamic_buffer_sizes[0..1] AND host_unif, while STILL skipping
     * dynamic_buffer_sizes[2..63]! */
    const uint32_t full_size = sizeof(struct hk_root_descriptor_table);
    set_gfx_root_size(&f, full_size);
@@ -353,18 +353,18 @@ test_trimmed_dynamic_buffer_sizes_and_g16_host_unif(void)
    CHECK(up2->dynamic_buffer_sizes[1] == UINT64_C(0x22220000));
    for (size_t i = active_dyn_sizes_end; i < g16_off; ++i)
       CHECK(up2_bytes[i] == 0xaa);
-   CHECK(up2->g16_host_unif[0] == UINT32_C(0x12345678));
+   CHECK(up2->host_unif[0] == UINT32_C(0x12345678));
 
    /* Re-upload at full size reuses despite 0xaa in dynamic_buffer_sizes[2..63]. */
    CHECK(hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS) ==
          gpu2);
-   /* Modifying g16_host_unif[0] invalidates reuse and uploads fresh. */
-   desc->root.g16_host_unif[0] = UINT32_C(0x87654321);
+   /* Modifying host_unif[0] invalidates reuse and uploads fresh. */
+   desc->root.host_unif[0] = UINT32_C(0x87654321);
    const uint64_t gpu3 =
       hk_cmd_buffer_upload_root(&f.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
    CHECK(gpu3 != 0 && gpu3 != gpu2);
    CHECK(((const struct hk_root_descriptor_table *)desc->uploaded_root.cpu)
-            ->g16_host_unif[0] == UINT32_C(0x87654321));
+            ->host_unif[0] == UINT32_C(0x87654321));
 
    fixture_fini(&f);
 }
@@ -383,7 +383,7 @@ test_compute_full_root_skips_draw_gap(void)
    const size_t tail_B = hk_root_descriptor_offset(set_dynamic_buffer_start);
    const size_t dyn_sizes_off_B =
       hk_root_descriptor_offset(dynamic_buffer_sizes);
-   const size_t g16_off_B = hk_root_descriptor_offset(g16_host_unif);
+   const size_t g16_off_B = hk_root_descriptor_offset(host_unif);
    CHECK(cs_end_B < push_off_B);
    CHECK(hk_root_descriptor_offset(draw.attrib_base) >= cs_end_B &&
          hk_root_descriptor_offset(draw.attrib_base) +
@@ -408,7 +408,7 @@ test_compute_full_root_skips_draw_gap(void)
    cs_desc->root.set_dynamic_buffer_start[0] = 1;
    cs_desc->root.dynamic_buffer_sizes[0] = 128;
    cs_desc->root.dynamic_buffer_sizes[1] = 256;
-   cs_desc->root.g16_host_unif[0] = UINT32_C(0xabcdef01);
+   cs_desc->root.host_unif[0] = UINT32_C(0xabcdef01);
 
    const size_t head_B = hk_root_descriptor_offset(dynamic_buffers) +
                          cs_desc->dynamic_buffer_end *
@@ -446,7 +446,7 @@ test_compute_full_root_skips_draw_gap(void)
    CHECK(up1->dynamic_buffer_sizes[1] == 256);
    for (size_t i = tail_head_end_B; i < g16_off_B; ++i)
       CHECK(up1_bytes[i] == 0xaa);
-   CHECK(up1->g16_host_unif[0] == UINT32_C(0xabcdef01));
+   CHECK(up1->host_unif[0] == UINT32_C(0xabcdef01));
    CHECK(f.cmd.state.upload_stats.root_uploads == 1);
    CHECK(f.cmd.state.upload_stats.root_bytes == expected_bytes);
 
@@ -494,7 +494,7 @@ test_compute_full_root_skips_draw_gap(void)
       hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader);
    CHECK(gpu6 != 0 && gpu6 != gpu5);
 
-   cs_desc->root.g16_host_unif[0] = UINT32_C(0x10203040);
+   cs_desc->root.host_unif[0] = UINT32_C(0x10203040);
    const uint64_t gpu7 =
       hk_cmd_buffer_upload_compute_root(&f.cmd, &f.cs_shader);
    CHECK(gpu7 != 0 && gpu7 != gpu6);

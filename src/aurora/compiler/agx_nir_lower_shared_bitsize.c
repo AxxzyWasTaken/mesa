@@ -658,7 +658,7 @@ compare_scaled_terms(const void *a, const void *b)
  * such as (row + C) + col can then share the same narrowed register base.
  * Moving C across u2u16 is valid only if the original sum cannot wrap. */
 static bool
-fold_g13x_shared_offset(nir_builder *b, nir_intrinsic_instr *intr,
+fold_shared_offset(nir_builder *b, nir_intrinsic_instr *intr,
                           struct hash_table **ranges)
 {
    if ((intr->intrinsic != nir_intrinsic_load_shared &&
@@ -693,7 +693,7 @@ fold_g13x_shared_offset(nir_builder *b, nir_intrinsic_instr *intr,
    unsigned count = 0;
    uint64_t add = 0;
    if (!can_fold || !gather_sum(sum, 3, terms, &count, &add, true) || !add ||
-       add % G13X_I32_SHARED_INDEX_UNIT_B) {
+       add % AGX_I32_SHARED_INDEX_UNIT_B) {
       if (!widen_16x2)
          return false;
       b->cursor = nir_before_instr(&intr->instr);
@@ -742,7 +742,7 @@ fold_g13x_shared_offset(nir_builder *b, nir_intrinsic_instr *intr,
 }
 
 bool
-agx_nir_opt_g13x_shared_offsets(nir_shader *shader)
+agx_nir_opt_shared_offsets(nir_shader *shader)
 {
    bool any = false;
 
@@ -755,7 +755,7 @@ agx_nir_opt_g13x_shared_offsets(nir_shader *shader)
          nir_foreach_instr_safe(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
-            progress |= fold_g13x_shared_offset(
+            progress |= fold_shared_offset(
                &b, nir_instr_as_intrinsic(instr), &ranges);
          }
       }

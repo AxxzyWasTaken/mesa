@@ -261,7 +261,7 @@ static void
 launch_g18(struct hk_cs *cs, unsigned draw, unsigned stage)
 {
    assert(!cs->stream_linked && !cs->g18_dispatch_sealed);
-   assert(cs->stats.cmds + 1 < HK_G18_BATCH_LAUNCHES);
+   assert(cs->stats.cmds + 1 < HK_AGX3D_BATCH_LAUNCHES);
    put(cs, LAUNCH | draw << 4 | stage);
    put(cs, STRONG);
    cs->strong_flush_end = cs->current;
@@ -1413,8 +1413,8 @@ main(void)
     * - inline flags=5 barriers are dropped between overlapping launches within
     *   a stage and preserved at stage boundaries (5 strong flushes, 0 weak).
     * - high-scratch shaders keep their trailing strong barrier.
-    * - batches > HK_G18_BATCH_LAUNCHES-1 auto-flush and rotate pre_gfx streams
-    *   without chunk links or exceeding HK_G18_BATCH_LAUNCHES per stream. */
+    * - batches > HK_AGX3D_BATCH_LAUNCHES-1 auto-flush and rotate pre_gfx streams
+    *   without chunk links or exceeding HK_AGX3D_BATCH_LAUNCHES per stream. */
    {
       struct hk_cmd_buffer *g18_cmd = new_cmd();
       hk_cmd_buffer_device(g18_cmd)->dev.chip = AGX_CHIP_G18G;
@@ -1433,11 +1433,11 @@ main(void)
            count(r, n, STRONG) == 5 && count(r, n, WEAK) == 0);
       hk_tess_batch_reset(g18_cmd);
 
-      /* G18G HK_G18_BATCH_LAUNCHES + 6 tessellation draws: auto-flushes at
-       * HK_G18_BATCH_LAUNCHES - 1 draws and rotates unlinked pre_gfx streams
-       * within HK_G18_BATCH_LAUNCHES each (packing 63 COUNT + 1 batched
+      /* G18G HK_AGX3D_BATCH_LAUNCHES + 6 tessellation draws: auto-flushes at
+       * HK_AGX3D_BATCH_LAUNCHES - 1 draws and rotates unlinked pre_gfx streams
+       * within HK_AGX3D_BATCH_LAUNCHES each (packing 63 COUNT + 1 batched
        * PREFIX_SUM into one 64-launch stream). */
-      const unsigned g18_draws = HK_G18_BATCH_LAUNCHES + 6;
+      const unsigned g18_draws = HK_AGX3D_BATCH_LAUNCHES + 6;
       struct hk_cmd_buffer *g18_big = new_cmd();
       hk_cmd_buffer_device(g18_big)->dev.chip = AGX_CHIP_G18G;
       open_pre_gfx(g18_big);
@@ -1449,19 +1449,19 @@ main(void)
       list_for_each_entry(struct hk_cs, s, &g18_big->control_streams, node) {
          streams++;
          bounds_ok &= !s->stream_linked && s->stats.cmds > 0 &&
-                      s->stats.cmds <= HK_G18_BATCH_LAUNCHES;
+                      s->stats.cmds <= HK_AGX3D_BATCH_LAUNCHES;
          total_cmds += s->stats.cmds;
          unsigned k = decode(s, r + total_recs, MAX_RECORDS - total_recs, &link_ok);
          bounds_ok &= link_ok;
          total_recs += k;
       }
-      const unsigned first_batch = HK_G18_BATCH_LAUNCHES - 1;
+      const unsigned first_batch = HK_AGX3D_BATCH_LAUNCHES - 1;
       const unsigned second_batch = g18_draws - first_batch;
       const unsigned first_cmds = tess_direct_expected_cmds(first_batch, 0);
       const unsigned second_cmds = tess_direct_expected_cmds(second_batch, 0);
       const unsigned first_recs = first_cmds + 5;
       const unsigned second_recs = second_cmds + 5;
-      T("G18G cap+6 draws: auto-flush + pre_gfx rotation within HK_G18_BATCH_LAUNCHES",
+      T("G18G cap+6 draws: auto-flush + pre_gfx rotation within HK_AGX3D_BATCH_LAUNCHES",
         bounds_ok && streams == 5 && total_cmds == first_cmds + second_cmds &&
            total_recs == first_recs + second_recs &&
            stage_major_ex(r, first_recs, 0, first_batch, 0, false) &&
@@ -1508,14 +1508,14 @@ main(void)
            memcmp(r, exp_g18_gs, sizeof(exp_g18_gs)) == 0);
       hk_tess_batch_reset(g18_gs);
 
-      /* G18G HK_G18_BATCH_LAUNCHES direct GS draws pack into exactly 2
-       * unlinked HK_G18_BATCH_LAUNCHES-launch streams (one VS + one GS
-       * launch per draw, HK_G18_BATCH_LAUNCHES / 2 draws per stream)
+      /* G18G HK_AGX3D_BATCH_LAUNCHES direct GS draws pack into exactly 2
+       * unlinked HK_AGX3D_BATCH_LAUNCHES-launch streams (one VS + one GS
+       * launch per draw, HK_AGX3D_BATCH_LAUNCHES / 2 draws per stream)
        * instead of rotating between stages. */
       struct hk_cmd_buffer *g18_gs64 = new_cmd();
       hk_cmd_buffer_device(g18_gs64)->dev.chip = AGX_CHIP_G18G;
       open_pre_gfx(g18_gs64);
-      for (unsigned d = 0; d < HK_G18_BATCH_LAUNCHES; ++d) {
+      for (unsigned d = 0; d < HK_AGX3D_BATCH_LAUNCHES; ++d) {
          cur_draw = d;
          hk_launch_gs_batched(g18_gs64, NULL, &g18_vs, &g18_main,
                               agx_1d(64), agx_1d(32), wg);
@@ -1526,11 +1526,11 @@ main(void)
       bool gs_bounds = true;
       list_for_each_entry(struct hk_cs, s, &g18_gs64->control_streams, node) {
          gs_streams++;
-         gs_bounds &= !s->stream_linked && s->stats.cmds == HK_G18_BATCH_LAUNCHES;
+         gs_bounds &= !s->stream_linked && s->stats.cmds == HK_AGX3D_BATCH_LAUNCHES;
          gs_cmds += s->stats.cmds;
       }
       T("G18G cap direct GS draws pack into 2x cap-launch streams",
-        gs_bounds && gs_streams == 2 && gs_cmds == 2 * HK_G18_BATCH_LAUNCHES);
+        gs_bounds && gs_streams == 2 && gs_cmds == 2 * HK_AGX3D_BATCH_LAUNCHES);
       hk_tess_batch_reset(g18_gs64);
    }
 

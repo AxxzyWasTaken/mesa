@@ -2103,7 +2103,7 @@ measure_relaunch(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
                  unsigned batches)
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
-   const unsigned slot = hk_g17p_launch_slot_index(linked, hk_bound_hw_vs(gfx));
+   const unsigned slot = hk_ioto_launch_slot_index(linked, hk_bound_hw_vs(gfx));
    const uint64_t program = hk_upload_usc_words(cmd, fs, linked);
    CHECK(program);
    const unsigned programs = cmd->ioto.programs;
@@ -2114,7 +2114,7 @@ measure_relaunch(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
       const uint64_t start = now_ns();
       for (unsigned d = 0; d < draws; ++d) {
          if (!replay)
-            hk_g17p_launch_slot_set_valid(gfx, 1, slot, false);
+            hk_ioto_launch_slot_set_valid(gfx, 1, slot, false);
          CHECK(hk_upload_usc_words(cmd, fs, linked) == program);
       }
       const uint64_t elapsed = now_ns() - start;
@@ -2154,7 +2154,7 @@ misaligned_relaunch_bench(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
 {
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_descriptor_state *desc = &gfx->descriptors;
-   const unsigned slot = hk_g17p_launch_slot_index(linked, hk_bound_hw_vs(gfx));
+   const unsigned slot = hk_ioto_launch_slot_index(linked, hk_bound_hw_vs(gfx));
    const unsigned tex_B = sizeof(struct hk_sampled_image_descriptor);
    const uint16_t sampler_index = 1;
    uint8_t data[2 * sizeof(struct hk_sampled_image_descriptor)];
@@ -2208,7 +2208,7 @@ misaligned_relaunch_bench(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
       }
       uint8_t *const written =
          modes[m].kind == SET_WRITE ? data : push->data;
-      hk_g17p_launch_slot_set_valid(gfx, 1, slot, false);
+      hk_ioto_launch_slot_set_valid(gfx, 1, slot, false);
       CHECK(hk_upload_usc_words(cmd, fs, linked));
       const uint32_t cursor = cmd->ioto.cursor;
       const uint32_t offset = cmd->uploader.main.offset;
@@ -2224,7 +2224,7 @@ misaligned_relaunch_bench(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
             written[write_B]++;
             set.update_seq++;
          }
-         hk_g17p_launch_slot_set_valid(gfx, 1, slot, false);
+         hk_ioto_launch_slot_set_valid(gfx, 1, slot, false);
          CHECK(hk_upload_usc_words(cmd, fs, linked));
          if (d == MIN2(draws, 64) - 1) {
             programs_64[m] = cmd->ioto.programs - programs;
@@ -2247,7 +2247,7 @@ misaligned_relaunch_bench(struct hk_cmd_buffer *cmd, struct hk_shader *fs,
    desc->root.sets[0] = saved_root_set;
    fs->info.agx3_combined_sampler = saved_binding;
    free(push);
-   hk_g17p_launch_slot_set_valid(gfx, 1, slot, false);
+   hk_ioto_launch_slot_set_valid(gfx, 1, slot, false);
    for (unsigned m = 0; m < ARRAY_SIZE(modes); ++m) {
       if (modes[m].kind == PUSH_FIELD_WRITE) {
          CHECK(programs_64[m] == MIN2(draws, 64) && bytes_64[m]);
@@ -2427,7 +2427,7 @@ graphics_launch_replay_correctness(struct fixture *f, unsigned batches)
       CHECK(cmd->ioto.programs == 1);
       CHECK(cmd->state.gfx.g17p_ioto[0].admit.s == hw_vs);
       CHECK(cmd->state.gfx.g17p_ioto[0].admit.linked == &linked_vs);
-      const struct hk_g17p_gfx_loader *vs_loader =
+      const struct hk_ioto_gfx_loader *vs_loader =
          cmd->state.gfx.g17p_ioto[0].loader;
       CHECK(vs_loader != NULL);
 
@@ -2442,13 +2442,13 @@ graphics_launch_replay_correctness(struct fixture *f, unsigned batches)
       CHECK(cmd->ioto.programs == 2);
       CHECK(cmd->state.gfx.g17p_ioto[0].loader == vs_loader);
 
-      const unsigned slot = hk_g17p_launch_slot_index(&linked_vs, NULL);
-      CHECK(hk_g17p_launch_slot_valid(&cmd->state.gfx, 0, slot));
-      const struct hk_g17p_launch *launch = &cmd->state.gfx.g17p_launch[0][slot];
+      const unsigned slot = hk_ioto_launch_slot_index(&linked_vs, NULL);
+      CHECK(hk_ioto_launch_slot_valid(&cmd->state.gfx, 0, slot));
+      const struct hk_ioto_launch *launch = &cmd->state.gfx.g17p_launch[0][slot];
       CHECK(launch->simple_sources);
       bool found_params = false;
       for (unsigned j = 0; j < launch->count; ++j) {
-         if (launch->source[j] == HK_G17P_RANGE_SOURCE_DRAW_PARAMS) {
+         if (launch->source[j] == HK_IOTO_RANGE_SOURCE_DRAW_PARAMS) {
             CHECK(cmd->state.gfx.g17p_ioto[0].loader_ranges[j].address ==
                   cmd->state.gfx.draw_params);
             found_params = true;
@@ -2466,7 +2466,7 @@ graphics_launch_replay_correctness(struct fixture *f, unsigned batches)
       CHECK(vs_id2 == vs_id1 && cmd->ioto.programs == 3);
 
       /* Evicting the launch slot still hits cached->admit on every chip. */
-      const struct hk_g17p_gfx_loader *vs_id_loader =
+      const struct hk_ioto_gfx_loader *vs_id_loader =
          cmd->state.gfx.g17p_ioto[0].loader;
       cmd->state.gfx.g17p_launch_valid_mask[0] = 0;
       const uint64_t vs_prog4 = hk_upload_usc_words(cmd, hw_vs, &linked_vs);
@@ -2518,7 +2518,7 @@ graphics_launch_replay_correctness(struct fixture *f, unsigned batches)
          CHECK(msaa1 != 0 && cmd->vk.record_result == VK_SUCCESS);
          CHECK(cmd->ioto.programs == 1);
          CHECK(cmd->state.gfx.g17p_ioto[1].admit.s == hw_fs);
-         const struct hk_g17p_gfx_loader *msaa_loader =
+         const struct hk_ioto_gfx_loader *msaa_loader =
             cmd->state.gfx.g17p_ioto[1].loader;
          CHECK(msaa_loader != NULL);
          const uint64_t msaa2 = hk_upload_usc_words(cmd, hw_fs, &linked_fs);
@@ -4954,7 +4954,7 @@ g17p_fast_base_instance_correctness(struct fixture *f)
       AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT;
 
    hk_root_mark_clean(desc);
-   gfx->g17p_ioto[0] = (struct hk_g17p_graphics_ioto_cache_entry){0};
+   gfx->g17p_ioto[0] = (struct hk_graphics_ioto_cache_entry){0};
    memset(gfx->g17p_launch[0], 0, sizeof(gfx->g17p_launch[0]));
    hk_cmd_upload_draw_params(cmd, 0, 0);
    CHECK(hk_upload_usc_words(cmd, hw_vs, &linked_vs) != 0);

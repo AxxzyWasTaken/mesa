@@ -5559,7 +5559,7 @@ test_robust_index_pre_cs_coalesce(void)
    }
 
    /* 4. G18G: merge g18_compute_resources across coalesced pre_cs streams and
-    *    split groups at HK_G18_BATCH_LAUNCHES. */
+    *    split groups at HK_AGX3D_BATCH_LAUNCHES. */
    if (g18) {
       struct hk_cmd_buffer *pkt = new_cmd();
       struct hk_cs pre[3];
@@ -5570,7 +5570,7 @@ test_robust_index_pre_cs_coalesce(void)
                          true, mem_scope, 0, 82, 32);
       init_rpack_pre_cdm(&pre[2], pkt, b2, 16, 0x53, strong_bar, term, true,
                          true, mem_scope, 0, 82, 32);
-      pre[0].stats.cmds = HK_G18_BATCH_LAUNCHES - 1;
+      pre[0].stats.cmds = HK_AGX3D_BATCH_LAUNCHES - 1;
       pre[1].stats.cmds = 1;
       pre[2].stats.cmds = 1;
       pre[0].g18_compute_resources = (struct drm_asahi_g18_compute_resources){
@@ -5598,7 +5598,7 @@ test_robust_index_pre_cs_coalesce(void)
       unsigned ng = 0;
       const size_t plan_B = hk_render_pack_pre_cs_plan(
          &dev, pre, 3, term, sizeof(term), false, 0, groups, &ng);
-      T("G18G pre_cs plan splits at HK_G18_BATCH_LAUNCHES",
+      T("G18G pre_cs plan splits at HK_AGX3D_BATCH_LAUNCHES",
         ng == 1 && groups[0].first == 0 && groups[0].count == 2 && plan_B > 0);
 
       uint8_t out_buf[4096];
@@ -5607,7 +5607,7 @@ test_robust_index_pre_cs_coalesce(void)
          &dev, pkt, NULL, pre, 3, NULL, 0, groups, ng, out_buf,
          UINT64_C(0x70000000), term, sizeof(term));
       T("G18G pre_cs coalesce merges g18_compute_resources and seals at cap",
-        new_n == 2 && pre[0].stats.cmds == HK_G18_BATCH_LAUNCHES &&
+        new_n == 2 && pre[0].stats.cmds == HK_AGX3D_BATCH_LAUNCHES &&
         pre[0].g18_dispatch_sealed &&
         pre[0].g18_compute_resources.version == 1 &&
         pre[0].g18_compute_resources.registers_16 == 8 &&

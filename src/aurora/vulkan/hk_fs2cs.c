@@ -3285,7 +3285,7 @@ hk_fs2cs_execute_pending(struct hk_cmd_buffer *cmd)
    const bool can_coalesce =
       hk_fs2cs_cs_coalesceable(open_cs) &&
       (!agx_chip_is_agx3d(dev->dev.chip) ||
-       open_cs->stats.cmds + draw_count <= HK_G18_BATCH_LAUNCHES) &&
+       open_cs->stats.cmds + draw_count <= HK_AGX3D_BATCH_LAUNCHES) &&
       hk_sync_can_reuse_fs2cs_cs_bloom_ex(cmd, vdm_cs, open_cs, read_bloom,
                                           cdm_ro_stages, any_uses_stencil,
                                           &overlaps_open_cs);
