@@ -2305,25 +2305,25 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
     * pass-merge / render-pack active via cs_kept_deferred. */
    if (!cmd->sync.in_pass || primary_conditional.active ||
        !hk_deferred_clears_all_kept_vdms(cmd)) {
+      if (cmd->sync.in_pass && cmd->used_gfx &&
+          cmd->state.gfx.render.deferred_color_mask)
+         hk_m5_materialize_deferred_colors(cmd, NULL);
       hk_flush_deferred_clears(cmd);
       if (saved_dual_store.cs)
          cmd->state.pending_dual_store = saved_dual_store;
    }
-   if (cmd->current_cs.cs) {
-      cmd->state.cs.cdm_barrier_full_needed = true;
-      cmd->state.cs.cdm_barrier_war_only = false;
-      hk_cdm_note_image_write(cmd, cmd->current_cs.cs, true);
-   }
    cmd->g17p_cs_cache.valid = false;
    cmd->g17p_cs_fast.valid = false;
-   hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SECONDARY);
 
    /* Secondary command buffers are materialized by replaying their common
-    * command queues into the primary.  Their last bound state is therefore
-    * also the driver's cached state in the primary after replay.  Vulkan
-    * makes that state undefined (except for the active render pass), so an
-    * application is required to bind it again.  Invalidate here so binding
-    * the same object used by the secondary cannot be incorrectly elided.
+    * command queues into the primary through `disp`, so every replayed draw,
+    * dispatch, transfer, clear, and barrier updates zclear/cclear and CDM
+    * barrier/image-write tracking directly on `cmd` without needing blanket
+    * secondary invalidations.  Their last bound state is therefore also the
+    * driver's cached state in the primary after replay.  Vulkan makes that
+    * state undefined (except for the active render pass), so an application is
+    * required to bind it again.  Invalidate here so binding the same object
+    * used by the secondary cannot be incorrectly elided.
     *
     * A draw that hk_fs2cs_try_defer_draw() deferred needs that state until it
     * is recorded, at the end of the pass if it is the only one (DXVK records
@@ -2342,7 +2342,11 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
        * state promised by the secondary's inheritance declaration. Explicit
        * begin/end scopes recorded inside the secondary may change this state
        * during replay; always restore the primary at the command-buffer
-       * boundary. */
+       * boundary. Fail closed on zclear/cclear if a secondary drops an active
+       * primary conditional scope. */
+      if (unlikely(primary_conditional.active &&
+                   !secondary->state.conditional.inherited))
+         hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SECONDARY);
       cmd->state.conditional = hk_conditional_render_replay_state(
          &primary_conditional, secondary->state.conditional.inherited);
       vk_cmd_queue_execute(&secondary->vk.cmd_queue, commandBuffer, disp);
@@ -2356,7 +2360,6 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       cmd->state.conditional = primary_conditional;
    }
    cmd->state.fs2cs.in_secondary_exec = prev_in_secondary;
-   hk_zclear_write_all(cmd, HK_ZCLEAR_STAT_ALL_SECONDARY);
 
    if (cmd->state.fs2cs.pending) {
       cmd->state.fs2cs.holds_secondary_state = true;
@@ -4142,8 +4145,7 @@ hk_classify_pass_barrier(struct hk_cmd_buffer *cmd, const VkDependencyInfo *info
       hk_local_read_tilebuffer(dev->dev.chip) && render->view_mask == 0 &&
       cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
       !(render->flags & (VK_RENDERING_SUSPENDING_BIT |
-                         VK_RENDERING_RESUMING_BIT |
-                         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) &&
+                         VK_RENDERING_RESUMING_BIT)) &&
       !state.tilebuffer_spilled && !state.attachments_alias;
 
    return hk_barrier_classify_ex(info, &state, used_local_read);

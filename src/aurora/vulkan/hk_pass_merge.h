@@ -1199,7 +1199,6 @@ hk_pass_merge_eval_subset_ex(enum agx_chip chip,
          prev->depth.store_op != VK_ATTACHMENT_STORE_OP_STORE) ||
         (out->active_stencil &&
          prev->stencil.store_op != VK_ATTACHMENT_STORE_OP_STORE) ||
-        (next->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) ||
         out->color_added || out->color_upgraded || out->color_remapped ||
         out->depth_added || out->stencil_added || out->color_eot_changed ||
         out->zls_changed || out->any_resolve)) {

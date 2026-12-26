@@ -14905,8 +14905,7 @@ hk_try_fold_clear_attachments(struct hk_cmd_buffer *cmd,
        render->cr.layers != 1 || render->tilebuffer.nr_samples != 1 ||
        render->g17p_direct_color_resolve || render->agx2_resolve_mask ||
        (render->flags & (VK_RENDERING_RESUMING_BIT |
-                         VK_RENDERING_SUSPENDING_BIT |
-                         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) ||
+                         VK_RENDERING_SUSPENDING_BIT)) ||
        render->color_att_count == 0 || render->color_att_count > HK_MAX_RTS ||
        render->cr.width == 0 || render->cr.height == 0 ||
        render->area.offset.x != 0 || render->area.offset.y != 0 ||
@@ -42811,6 +42810,10 @@ hk_CmdBeginConditionalRenderingEXT(
    hk_copy_pending_drain(cmd);
    /* Predicated draws patch their records in pre-graphics compute. */
    hk_m5_pass_merge_end_ordered(cmd, "conditional rendering");
+   if (unlikely(cmd->sync.in_pass && cmd->used_gfx &&
+                cmd->state.gfx.render.deferred_color_mask &&
+                cmd->state.deferred_clear_count))
+      hk_m5_materialize_deferred_colors(cmd, NULL);
    hk_flush_deferred_clears(cmd);
    VK_FROM_HANDLE(hk_buffer, buffer, pConditionalRenderingBegin->buffer);
    hk_cmd_note_alias_fd_buffer(cmd, buffer);
@@ -43152,6 +43155,10 @@ hk_CmdBeginConditionalRendering2EXT(
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    /* Predicated draws patch their records in pre-graphics compute. */
    hk_m5_pass_merge_end_ordered(cmd, "conditional rendering");
+   if (unlikely(cmd->sync.in_pass && cmd->used_gfx &&
+                cmd->state.gfx.render.deferred_color_mask &&
+                cmd->state.deferred_clear_count))
+      hk_m5_materialize_deferred_colors(cmd, NULL);
    hk_flush_deferred_clears(cmd);
    struct hk_conditional_render_state *conditional = &cmd->state.conditional;
 
