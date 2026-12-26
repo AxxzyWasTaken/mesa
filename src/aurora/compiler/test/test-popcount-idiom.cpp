@@ -272,3 +272,101 @@ TEST(PopcountIdiom, Supports16BitAnd64BitSwarIdioms)
       ralloc_free(b.shader);
    }
 }
+
+TEST(PopcountIdiom, BitmaskClearFromIsolateLoopAndRejects)
+{
+   /* Positive: bitmask loop with findLSB (ufind_msb(x & -x)) + x & (x - 1). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "bitmask-clear-loop");
+      nir_def *init = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+      nir_intrinsic_set_range(nir_def_as_intrinsic(init), 4);
+      nir_def *zero = nir_imm_int(&b, 0);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_block *pre = nir_loop_predecessor_block(loop);
+      nir_phi_instr *mask_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&mask_phi->instr, &mask_phi->def, 1, 32);
+      nir_phi_instr_add_src(mask_phi, pre, init);
+      nir_builder_instr_insert(&b, &mask_phi->instr);
+      nir_phi_instr *sum_phi = nir_phi_instr_create(b.shader);
+      nir_def_init(&sum_phi->instr, &sum_phi->def, 1, 32);
+      nir_phi_instr_add_src(sum_phi, pre, zero);
+      nir_builder_instr_insert(&b, &sum_phi->instr);
+
+      nir_def *mask = &mask_phi->def;
+      nir_push_if(&b, nir_ieq_imm(&b, mask, 0));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *iso = nir_iand(&b, mask, nir_ineg(&b, mask));
+      nir_def *idx = nir_ufind_msb(&b, iso);
+      nir_def *next_sum = nir_iadd(&b, &sum_phi->def, idx);
+      nir_def *next_mask = nir_iand(&b, mask, nir_iadd_imm(&b, mask, -1));
+      nir_block *latch = nir_cursor_current_block(b.cursor);
+      nir_phi_src *mps = nir_phi_instr_add_src(mask_phi, latch, next_mask);
+      list_addtail(&mps->src.use_link, &next_mask->uses);
+      nir_phi_src *sps = nir_phi_instr_add_src(sum_phi, latch, next_sum);
+      list_addtail(&sps->src.use_link, &next_sum->uses);
+      nir_pop_loop(&b, loop);
+
+      nir_intrinsic_instr *store =
+         nir_store_global(&b, &sum_phi->def, nir_imm_int64(&b, 0));
+      nir_intrinsic_set_align(store, 4, 0);
+
+      EXPECT_TRUE(agx_nir_opt_bitmask_clear_from_isolate(b.shader));
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "bitmask-clear-loop");
+      EXPECT_FALSE(agx_nir_opt_bitmask_clear_from_isolate(b.shader));
+
+      unsigned ixors = 0, iands = 0;
+      nir_foreach_block(blk, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_alu) {
+               nir_op op = nir_instr_as_alu(instr)->op;
+               ixors += (op == nir_op_ixor);
+               iands += (op == nir_op_iand);
+            }
+         }
+      }
+      EXPECT_EQ(ixors, 1u);
+      EXPECT_EQ(iands, 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* Negative 1: x has another live use after iso -> must NOT rewrite. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "bitmask-clear-live-use");
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+      nir_intrinsic_set_range(nir_def_as_intrinsic(x), 4);
+      nir_def *iso = nir_iand(&b, x, nir_ineg(&b, x));
+      nir_def *idx = nir_ufind_msb(&b, iso);
+      nir_def *clr = nir_iand(&b, x, nir_iadd_imm(&b, x, -1));
+      nir_def *out = nir_iadd(&b, nir_iadd(&b, idx, clr), x);
+      nir_intrinsic_instr *store =
+         nir_store_global(&b, out, nir_imm_int64(&b, 0));
+      nir_intrinsic_set_align(store, 4, 0);
+
+      EXPECT_FALSE(agx_nir_opt_bitmask_clear_from_isolate(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* Negative 2: (x - 1) has another use -> must NOT rewrite. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "bitmask-clear-multi-sub");
+      nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+      nir_intrinsic_set_range(nir_def_as_intrinsic(x), 4);
+      nir_def *iso = nir_iand(&b, x, nir_ineg(&b, x));
+      nir_def *sub = nir_iadd_imm(&b, x, -1);
+      nir_def *clr = nir_iand(&b, x, sub);
+      nir_def *out = nir_iadd(&b, nir_iadd(&b, nir_ufind_msb(&b, iso), clr), sub);
+      nir_intrinsic_instr *store =
+         nir_store_global(&b, out, nir_imm_int64(&b, 0));
+      nir_intrinsic_set_align(store, 4, 0);
+
+      EXPECT_FALSE(agx_nir_opt_bitmask_clear_from_isolate(b.shader));
+      ralloc_free(b.shader);
+   }
+}
