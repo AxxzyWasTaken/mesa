@@ -70,9 +70,37 @@ static unsigned app_full_compiles;
 static bool refuse_tier1;
 /* While set, no background compile of a compute shader gets any further. */
 static bool hold_compute;
+/* Cooperative-preemption test hooks: first N background compute compiles
+ * park until agx_compile_should_abort() triggers or hold_until_abort clears. */
+static bool hold_until_abort;
+static bool hold_after_abort;
+static uint32_t hold_abort_slots;
+static uint32_t hold_abort_entered;
+static uint32_t hold_abort_preempted;
+/* Non-aborting holds on the first N background compute compiles, used to wedge
+ * worker pools while verifying HOT promotion and requeue promotion. */
+static bool hold_hard;
+static uint32_t hold_hard_slots;
+static uint32_t hold_hard_entered;
+static bool hold_rec_hard;
+static uint32_t hold_rec_hard_slots;
+static uint32_t hold_rec_hard_entered;
 
 static bool
-begin_compile(const nir_shader *nir, const struct agx_shader_key *key)
+take_slot(uint32_t *slots)
+{
+   uint32_t cur = __atomic_load_n(slots, __ATOMIC_ACQUIRE);
+   while (cur > 0) {
+      if (__atomic_compare_exchange_n(slots, &cur, cur - 1, true,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+         return true;
+   }
+   return false;
+}
+
+static bool
+begin_compile(const nir_shader *nir, const struct agx_shader_key *key,
+              struct agx_shader_part *out)
 {
    p_atomic_inc(app_thread ? &app_compiles : &other_compiles);
    if (app_thread && !key->fast_compile && !nir->info.internal)
@@ -80,6 +108,32 @@ begin_compile(const nir_shader *nir, const struct agx_shader_key *key)
    while (!app_thread && nir->info.stage == MESA_SHADER_COMPUTE &&
           p_atomic_read(&hold_compute))
       os_time_sleep(1000);
+   if (!app_thread && nir->info.stage == MESA_SHADER_COMPUTE &&
+       p_atomic_read(&hold_hard) && take_slot(&hold_hard_slots)) {
+      p_atomic_inc(&hold_hard_entered);
+      while (p_atomic_read(&hold_hard))
+         os_time_sleep(1000);
+   }
+   if (!app_thread && nir->info.stage == MESA_SHADER_COMPUTE &&
+       p_atomic_read(&hold_rec_hard) && take_slot(&hold_rec_hard_slots)) {
+      p_atomic_inc(&hold_rec_hard_entered);
+      while (p_atomic_read(&hold_rec_hard))
+         os_time_sleep(1000);
+   }
+   if (!app_thread && nir->info.stage == MESA_SHADER_COMPUTE &&
+       p_atomic_read(&hold_until_abort) && take_slot(&hold_abort_slots)) {
+      p_atomic_inc(&hold_abort_entered);
+      while (p_atomic_read(&hold_until_abort) && !agx_compile_should_abort())
+         os_time_sleep(1000);
+      if (agx_compile_should_abort()) {
+         p_atomic_inc(&hold_abort_preempted);
+         while (p_atomic_read(&hold_after_abort))
+            os_time_sleep(1000);
+         memset(out, 0, sizeof(*out));
+         out->aborted = true;
+         return false;
+      }
+   }
    return !refuse_tier1 || key->fast_compile || app_thread;
 }
 
@@ -89,7 +143,7 @@ bool
 __wrap_agx_compile_shader_nir(nir_shader *nir, struct agx_shader_key *key,
                               struct agx_shader_part *out)
 {
-   return begin_compile(nir, key) &&
+   return begin_compile(nir, key, out) &&
           __real_agx_compile_shader_nir(nir, key, out);
 }
 
@@ -100,7 +154,7 @@ __wrap_agx_compile_shader_nir_capture(nir_shader *nir, struct agx_shader_key *ke
                                       struct agx_shader_part *out,
                                       struct blob *blob)
 {
-   return begin_compile(nir, key) &&
+   return begin_compile(nir, key, out) &&
           __real_agx_compile_shader_nir_capture(nir, key, out, blob);
 }
 
@@ -113,8 +167,9 @@ __wrap_agx_compile_shader_nir_capture_ex(nir_shader *nir,
                                          struct agx_shader_part *out,
                                          struct blob *blob, nir_shader **post_opt)
 {
-   return begin_compile(nir, key) && __real_agx_compile_shader_nir_capture_ex(
-                                        nir, key, out, blob, post_opt);
+   return begin_compile(nir, key, out) &&
+          __real_agx_compile_shader_nir_capture_ex(nir, key, out, blob,
+                                                   post_opt);
 }
 
 /* One run of a program. */
@@ -297,8 +352,8 @@ static void
 finish_background(void)
 {
    CHECK(!run.paused);
-   util_queue_finish(&run.dev->reopt.queue);
    util_queue_finish(&run.dev->reopt.recover_queue);
+   util_queue_finish(&run.dev->reopt.queue);
 }
 
 /* The runs after this one start from an empty cache. */
@@ -1154,6 +1209,345 @@ foreign_binary(void)
    blob_finish(&blob);
 }
 
+/* A HOT shader preempts cold shaders occupying every reopt.queue worker,
+ * compiles to Tier 1 first, and leaves the preempted cold shaders unpoisoned
+ * so they resume and reach Tier 1 afterwards. */
+static void
+hot_shader_preempts_cold(void)
+{
+   step = "hot shader preempts cold";
+   new_cache_dir();
+   begin_run(NORMAL, NULL, 0);
+
+   const unsigned workers = run.dev->reopt.queue.num_threads;
+   CHECK(workers >= 1 && workers + 1 < NUM_SEEDS);
+   VkPipeline cold[8], hot;
+   CHECK(workers <= ARRAY_SIZE(cold));
+
+   p_atomic_set(&hold_abort_entered, 0);
+   p_atomic_set(&hold_abort_preempted, 0);
+   p_atomic_set(&hold_abort_slots, workers);
+   p_atomic_set(&hold_until_abort, true);
+
+   for (unsigned i = 0; i < workers; i++)
+      CHECK(create_compute(i, (struct how){0}, &cold[i]) == VK_SUCCESS);
+
+   const int64_t wait_enter = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (p_atomic_read(&hold_abort_entered) < workers &&
+          os_time_get_nano() < wait_enter)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&hold_abort_entered) == workers);
+
+   CHECK(create_compute(workers, (struct how){0}, &hot) == VK_SUCCESS);
+   /* A single direct dispatch contributes weight 4 (WARM) and must not
+    * preempt running compiles; a second direct dispatch reaches
+    * HK_REOPT_HOT_USES (8) and triggers preemption. */
+   struct hk_api_shader *hot_t0 = tier0_of(dispatched(hot));
+   CHECK(is_fast(hot_t0, true));
+   CHECK(p_atomic_read(&run.dev->reopt.hot_new_pending) == 0);
+   os_time_sleep(50000);
+   CHECK(p_atomic_read(&hold_abort_preempted) == 0);
+   CHECK(is_fast(hot_t0, true));
+
+   (void)dispatched(hot);
+
+   const int64_t wait_hot = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (!is_recovered(hot_t0) && os_time_get_nano() < wait_hot)
+      os_time_sleep(1000);
+   CHECK(is_recovered(hot_t0));
+   CHECK(p_atomic_read(&hold_abort_preempted) >= 1);
+   CHECK(has_code(dispatched(hot), reference[workers]));
+
+   p_atomic_set(&hold_until_abort, false);
+   finish_background();
+   for (unsigned i = 0; i < workers; i++) {
+      CHECK(is_recovered(compute_shader(cold[i])));
+      CHECK(has_code(dispatched(cold[i]), reference[i]));
+      destroy(cold[i]);
+   }
+   destroy(hot);
+   end_run();
+}
+
+/* A HOT recovered shader is promoted onto dev->reopt.queue and compiles to
+ * Tier 1 even when every recover_queue worker is wedged on cold backlogs. */
+static void
+hot_recovered_uses_reopt_pool(void)
+{
+   step = "hot recovered uses reopt pool";
+   new_cache_dir();
+
+   /* First interrupted run populates Tier 0 entries in the disk cache. */
+   begin_run(INTERRUPTED, NULL, 0);
+   const unsigned rec_workers = run.dev->reopt.recover_queue.num_threads;
+   CHECK(rec_workers >= 1 && rec_workers + 1 < NUM_SEEDS);
+   VkPipeline seed_p[8];
+   CHECK(rec_workers + 1 <= ARRAY_SIZE(seed_p));
+   for (unsigned i = 0; i <= rec_workers; i++) {
+      CHECK(create_compute(i, (struct how){0}, &seed_p[i]) == VK_SUCCESS);
+      CHECK(is_fast(compute_shader(seed_p[i]), true));
+      destroy(seed_p[i]);
+   }
+   end_run();
+
+   /* Second run wedges every recover_queue thread on cold recovered shaders,
+    * then heats up another recovered shader so it promotes to reopt.queue. */
+   begin_run(NORMAL, NULL, 0);
+   p_atomic_set(&hold_hard_entered, 0);
+   p_atomic_set(&hold_hard_slots, rec_workers);
+   p_atomic_set(&hold_hard, true);
+
+   for (unsigned i = 0; i < rec_workers; i++)
+      CHECK(create_compute(i, (struct how){0}, &seed_p[i]) == VK_SUCCESS);
+
+   const int64_t wait_wedge = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (p_atomic_read(&hold_hard_entered) < rec_workers &&
+          os_time_get_nano() < wait_wedge)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&hold_hard_entered) == rec_workers);
+
+   VkPipeline hot_rec;
+   CHECK(create_compute(rec_workers, (struct how){0}, &hot_rec) == VK_SUCCESS);
+   /* A single direct dispatch leaves the recovered shader WARM behind the
+    * wedged recover_queue workers; a second direct dispatch reaches
+    * HK_REOPT_HOT_USES (8) and promotes it onto dev->reopt.queue. */
+   struct hk_api_shader *hot_t0 = tier0_of(dispatched(hot_rec));
+   CHECK(is_fast(hot_t0, true));
+   CHECK(p_atomic_read(&run.dev->reopt.hot_recover_pending) == 0);
+   os_time_sleep(50000);
+   CHECK(is_fast(hot_t0, true));
+
+   (void)dispatched(hot_rec);
+
+   const int64_t wait_hot = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (!is_recovered(hot_t0) && os_time_get_nano() < wait_hot)
+      os_time_sleep(1000);
+   CHECK(is_recovered(hot_t0));
+   CHECK(has_code(dispatched(hot_rec), reference[rec_workers]));
+
+   p_atomic_set(&hold_hard, false);
+   finish_background();
+   for (unsigned i = 0; i < rec_workers; i++) {
+      CHECK(is_recovered(compute_shader(seed_p[i])));
+      CHECK(has_code(dispatched(seed_p[i]), reference[i]));
+      destroy(seed_p[i]);
+   }
+   destroy(hot_rec);
+   end_run();
+}
+
+/* A recovered shader that turns HOT between cooperative abort and requeue
+ * must be promoted onto dev->reopt.queue on requeue; otherwise later uses
+ * return early on in_hot_count_atomic and leave it stuck behind wedged
+ * recover_queue workers even while reopt.queue workers are free. */
+static void
+hot_recovered_requeue_promotes_to_reopt(void)
+{
+   step = "hot recovered requeue promotes to reopt";
+   new_cache_dir();
+
+   /* Populate Tier 0 entries for recovered shaders: seed 0 = victim, seed 1 =
+    * higher-priority trigger, seeds 2..rec_max = extra recover wedgers. */
+   begin_run(INTERRUPTED, NULL, 0);
+   const unsigned rec_max = run.dev->reopt.recover_queue.max_threads;
+   const unsigned reopt_max = run.dev->reopt.queue.max_threads;
+   CHECK(rec_max >= 1 && reopt_max >= 1);
+   CHECK(rec_max + 1 + reopt_max <= NUM_SEEDS);
+   VkPipeline seed_p[8];
+   CHECK(rec_max + 1 <= ARRAY_SIZE(seed_p));
+   for (unsigned i = 0; i <= rec_max; i++) {
+      CHECK(create_compute(i, (struct how){0}, &seed_p[i]) == VK_SUCCESS);
+      CHECK(is_fast(compute_shader(seed_p[i]), true));
+      destroy(seed_p[i]);
+   }
+   end_run();
+
+   begin_run(NORMAL, NULL, 0);
+   util_queue_adjust_num_threads(&run.dev->reopt.queue, reopt_max);
+   util_queue_adjust_num_threads(&run.dev->reopt.recover_queue, rec_max);
+   CHECK(run.dev->reopt.queue.num_threads == reopt_max);
+   CHECK(run.dev->reopt.recover_queue.num_threads == rec_max);
+
+   /* 1. Wedge all reopt.queue workers on new shaders so they cannot steal
+    *    `trigger` before it preempts `victim` and occupies recover_queue,
+    *    and wedge any extra recover_queue workers (>1). */
+   VkPipeline new_hold[8], rec_hold[8];
+   CHECK(reopt_max <= ARRAY_SIZE(new_hold));
+   CHECK(rec_max <= ARRAY_SIZE(rec_hold));
+
+   p_atomic_set(&hold_hard_entered, 0);
+   p_atomic_set(&hold_hard_slots, reopt_max);
+   p_atomic_set(&hold_hard, true);
+   for (unsigned i = 0; i < reopt_max; i++) {
+      CHECK(create_compute(rec_max + 1 + i, (struct how){0}, &new_hold[i]) ==
+            VK_SUCCESS);
+   }
+   const int64_t wait_reopt = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (p_atomic_read(&hold_hard_entered) < reopt_max &&
+          os_time_get_nano() < wait_reopt)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&hold_hard_entered) == reopt_max);
+
+   p_atomic_set(&hold_rec_hard_entered, 0);
+   p_atomic_set(&hold_rec_hard_slots, rec_max - 1);
+   p_atomic_set(&hold_rec_hard, true);
+   for (unsigned i = 0; i + 1 < rec_max; i++)
+      CHECK(create_compute(2 + i, (struct how){0}, &rec_hold[i]) == VK_SUCCESS);
+   const int64_t wait_rec_extra = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (p_atomic_read(&hold_rec_hard_entered) < rec_max - 1 &&
+          os_time_get_nano() < wait_rec_extra)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&hold_rec_hard_entered) == rec_max - 1);
+
+   /* 2. Start `victim` (seed 0) on the single remaining recover_queue worker,
+    *    armed to park right after cooperative abort before requeuing. */
+   p_atomic_set(&hold_abort_entered, 0);
+   p_atomic_set(&hold_abort_preempted, 0);
+   p_atomic_set(&hold_abort_slots, 1);
+   p_atomic_set(&hold_after_abort, true);
+   p_atomic_set(&hold_until_abort, true);
+
+   VkPipeline victim;
+   CHECK(create_compute(0, (struct how){0}, &victim) == VK_SUCCESS);
+   const int64_t wait_victim = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (p_atomic_read(&hold_abort_entered) < 1 &&
+          os_time_get_nano() < wait_victim)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&hold_abort_entered) == 1);
+
+   /* 3. Enqueue `trigger` (seed 1) and heat it to use_count 16 (HOT) so it
+    *    preempts `victim` and strictly outranks `victim` (use_count 8) when
+    *    the recover worker pops next. */
+   VkPipeline trigger;
+   CHECK(create_compute(1, (struct how){0}, &trigger) == VK_SUCCESS);
+   struct hk_api_shader *trigger_t0 = tier0_of(dispatched(trigger));
+   CHECK(is_fast(trigger_t0, true));
+   for (unsigned i = 0; i < 3; i++)
+      (void)dispatched(trigger);
+
+   const int64_t wait_abort = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (p_atomic_read(&hold_abort_preempted) < 1 &&
+          os_time_get_nano() < wait_abort)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&hold_abort_preempted) == 1);
+
+   /* 4. While `victim` is parked between abort and requeue (queued_atomic==0),
+    *    dispatch it twice so it turns HOT (use_count 8). Arm one more
+    *    hold_rec_hard slot so the recover worker wedges on `trigger` right
+    *    after requeuing `victim`, then let `victim` finish aborting. */
+   struct hk_api_shader *victim_t0 = tier0_of(dispatched(victim));
+   CHECK(is_fast(victim_t0, true));
+   (void)dispatched(victim);
+
+   p_atomic_set(&hold_rec_hard_slots, 1);
+   p_atomic_set(&hold_after_abort, false);
+
+   const int64_t wait_trigger = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (p_atomic_read(&hold_rec_hard_entered) < rec_max &&
+          os_time_get_nano() < wait_trigger)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&hold_rec_hard_entered) == rec_max);
+   CHECK(is_fast(victim_t0, true));
+
+   /* 5. Every recover_queue worker is wedged. Dispatch `victim` again (later
+    *    uses early-out on in_hot_count_atomic if requeue failed to promote),
+    *    then release reopt.queue so it finishes `new_hold` and compiles
+    *    the promoted `victim`. */
+   (void)dispatched(victim);
+   p_atomic_set(&hold_hard, false);
+
+   const int64_t wait_promoted = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (!is_recovered(victim_t0) && os_time_get_nano() < wait_promoted)
+      os_time_sleep(1000);
+   CHECK(is_recovered(victim_t0));
+   CHECK(has_code(dispatched(victim), reference[0]));
+
+   /* 6. Unwedge recover_queue and verify all remaining jobs complete. */
+   p_atomic_set(&hold_rec_hard, false);
+   p_atomic_set(&hold_until_abort, false);
+   finish_background();
+   CHECK(is_recovered(trigger_t0));
+   CHECK(has_code(dispatched(trigger), reference[1]));
+   for (unsigned i = 0; i + 1 < rec_max; i++) {
+      CHECK(is_recovered(compute_shader(rec_hold[i])));
+      CHECK(has_code(dispatched(rec_hold[i]), reference[2 + i]));
+      destroy(rec_hold[i]);
+   }
+   for (unsigned i = 0; i < reopt_max; i++) {
+      CHECK(is_recovered(compute_shader(new_hold[i])));
+      CHECK(has_code(dispatched(new_hold[i]), reference[rec_max + 1 + i]));
+      destroy(new_hold[i]);
+   }
+   destroy(trigger);
+   destroy(victim);
+   end_run();
+}
+
+/* Destroying a shader object or device whose Tier 1 compile is in flight aborts
+ * the worker promptly and does not poison the disk cache with a refusal entry. */
+static void
+cancel_aborts_inflight(void)
+{
+   step = "cancel aborts inflight";
+   new_cache_dir();
+   begin_run(NORMAL, NULL, 0);
+
+   /* 1. Direct shader destruction (VkShaderEXT has no pipeline-cache ref). */
+   p_atomic_set(&hold_abort_entered, 0);
+   p_atomic_set(&hold_abort_preempted, 0);
+   p_atomic_set(&hold_abort_slots, 1);
+   p_atomic_set(&hold_until_abort, true);
+
+   const VkShaderCreateInfoEXT cs_obj_info = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_CREATE_INFO_EXT,
+      .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+      .codeType = VK_SHADER_CODE_TYPE_SPIRV_EXT,
+      .codeSize = sizeof(hk_tier1_recovery_comp),
+      .pCode = hk_tier1_recovery_comp,
+      .pName = "main",
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges =
+         &(VkPushConstantRange){VK_SHADER_STAGE_COMPUTE_BIT, 0, 8},
+      .pSpecializationInfo = SPEC(0),
+   };
+   VkShaderEXT obj;
+   CHECK(PROC(CreateShadersEXT)(run.device, 1, &cs_obj_info, NULL, &obj) ==
+         VK_SUCCESS);
+   const int64_t wait_obj = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (p_atomic_read(&hold_abort_entered) < 1 &&
+          os_time_get_nano() < wait_obj)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&hold_abort_entered) == 1);
+
+   PROC(DestroyShaderEXT)(run.device, obj, NULL);
+   finish_background();
+   CHECK(p_atomic_read(&hold_abort_preempted) == 1);
+   CHECK(p_atomic_read(&run.dev->reopt.pending_jobs) == 0);
+
+   /* 2. Device teardown while a cached pipeline's Tier 1 compile is in flight. */
+   p_atomic_set(&hold_abort_entered, 0);
+   p_atomic_set(&hold_abort_preempted, 0);
+   p_atomic_set(&hold_abort_slots, 1);
+
+   VkPipeline p;
+   CHECK(create_compute(0, (struct how){0}, &p) == VK_SUCCESS);
+   const int64_t wait_pipe = os_time_get_nano() + 10 * INT64_C(1000000000);
+   while (p_atomic_read(&hold_abort_entered) < 1 &&
+          os_time_get_nano() < wait_pipe)
+      os_time_sleep(1000);
+   CHECK(p_atomic_read(&hold_abort_entered) == 1);
+
+   destroy(p);
+   end_run();
+   CHECK(p_atomic_read(&hold_abort_preempted) == 1);
+   p_atomic_set(&hold_until_abort, false);
+
+   /* A subsequent run still recovers Tier 1 cleanly (no refusal persisted). */
+   struct hk_api_shader *shader = begin_one(NORMAL, &p);
+   CHECK(is_recovered(shader) && has_code(dispatched(p), reference[0]));
+   end_one(p);
+}
+
 int
 main(void)
 {
@@ -1176,6 +1570,10 @@ main(void)
    lost_entry(false);
    lost_entry(true);
    foreign_binary();
+   hot_shader_preempts_cold();
+   hot_recovered_uses_reopt_pool();
+   hot_recovered_requeue_promotes_to_reopt();
+   cancel_aborts_inflight();
 
    for (unsigned i = 0; i < NUM_SEEDS; i++)
       free(reference[i].data);
