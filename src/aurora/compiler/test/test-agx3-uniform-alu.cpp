@@ -538,6 +538,198 @@ TEST(AGX3ImageWrite, SplitReadsScalarsAndUniformIndex)
    }
 }
 
+/* Copy-propagation can fold a uniform or immediate directly into a COLLECT
+ * before agx3_split_image_writes() runs. Split those vectors directly when
+ * the component slot supports direct scalar staging, while rejecting 2D_ARRAY
+ * layer slots, unaligned uniforms, and mutable uniforms. */
+TEST(AGX3ImageWrite, SplitCollectWithDirectUniformAndImmediate)
+{
+   struct cfg {
+      enum agx_isa_encoding encoding;
+      enum agx_chip chip;
+      bool emit_agx3d;
+   };
+   const cfg cfgs[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   };
+
+   for (const cfg &c : cfgs) {
+      SCOPED_TRACE(c.chip);
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = c.encoding;
+      key.dev.chip = c.chip;
+      key.dev.emit_agx3d = c.emit_agx3d;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      const agx_index heap = agx_uniform(20, AGX_SIZE_64);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index v = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      const agx_index u12 = agx_uniform(12, AGX_SIZE_32);
+      const agx_index u14 = agx_uniform(14, AGX_SIZE_32);
+      const agx_index one = agx_immediate32(0x3f800000);
+      const agx_index three = agx_immediate32(3);
+
+      /* 0: 3D write with folded uniform, immediate, and undef components. */
+      agx_image_write(b,
+                      split_write_vector(b, {v, u12, one, agx_undef(AGX_SIZE_32)}),
+                      split_write_vector(b, {x, u14, three}), agx_immediate(0),
+                      heap, agx_immediate(0), AGX_DIM_3D, false);
+      /* 1: 2D_ARRAY write with immediate layer (c=2 >= coord_direct) stays
+       * unsplit for coords, while data still splits. */
+      agx_image_write(b, split_write_vector(b, {v, v, v, one}),
+                      split_write_vector(b, {x, y, three}), agx_immediate(0),
+                      heap, agx_immediate(0), AGX_DIM_2D_ARRAY, false);
+      /* 2: 2D_ARRAY write with undef layer (c=2 >= coord_direct) stays
+       * unsplit for coords. */
+      agx_image_write(
+         b, split_write_vector(b, {v, v, v, v}),
+         split_write_vector(b, {u12, y, agx_undef(AGX_SIZE_32)}),
+         agx_immediate(0), heap, agx_immediate(0), AGX_DIM_2D_ARRAY, false);
+      /* 3: Unaligned uniform in data and negated uniform in coords stay
+       * unsplit. */
+      agx_image_write(
+         b, split_write_vector(b, {v, agx_uniform(9, AGX_SIZE_32), v, v}),
+         split_write_vector(b, {x, agx_neg(u12)}),
+         agx_immediate(0), heap, agx_immediate(0), AGX_DIM_2D, false);
+
+      EXPECT_TRUE(agx3_split_image_writes(b->shader));
+
+      agx_instr *I = split_write_nth(b->shader, 0);
+      ASSERT_EQ(I->nr_srcs, AGX3_SPLIT_WRITE_SRCS);
+      EXPECT_TRUE(I->agx3_split_write_data && I->agx3_split_write_coords);
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_data(I, 0), v));
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_data(I, 1), u12));
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_data(I, 2), one));
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_data(I, 3), agx_immediate32(0)));
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 0), x));
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 1), u14));
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 2), three));
+
+      I = split_write_nth(b->shader, 1);
+      ASSERT_EQ(I->nr_srcs, AGX3_SPLIT_WRITE_SRCS);
+      EXPECT_TRUE(I->agx3_split_write_data);
+      EXPECT_FALSE(I->agx3_split_write_coords);
+
+      I = split_write_nth(b->shader, 2);
+      ASSERT_EQ(I->nr_srcs, AGX3_SPLIT_WRITE_SRCS);
+      EXPECT_TRUE(I->agx3_split_write_data);
+      EXPECT_FALSE(I->agx3_split_write_coords);
+
+      I = split_write_nth(b->shader, 3);
+      EXPECT_EQ(I->nr_srcs, 5);
+      EXPECT_FALSE(I->agx3_split_write_data);
+      EXPECT_FALSE(I->agx3_split_write_coords);
+
+      ralloc_free(mem);
+
+      /* Mutable uniforms forbid uniform staging, while immediates stay valid. */
+      mem = ralloc_context(NULL);
+      b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      v = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_uniform_store(b, v, agx_immediate(12), 1);
+      agx_image_write(b, split_write_vector(b, {v, u12, v, v}),
+                      split_write_vector(b, {x, three}), agx_immediate(0),
+                      heap, agx_immediate(0), AGX_DIM_2D, false);
+
+      EXPECT_TRUE(agx3_split_image_writes(b->shader));
+      I = split_write_nth(b->shader, 0);
+      ASSERT_EQ(I->nr_srcs, AGX3_SPLIT_WRITE_SRCS);
+      EXPECT_FALSE(I->agx3_split_write_data);
+      EXPECT_TRUE(I->agx3_split_write_coords);
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 1), three));
+      ralloc_free(mem);
+   }
+}
+
+/* Sample coordinate COLLECTs whose components were already copy-propagated to
+ * direct uniforms or immediates split cleanly on M4, M5 and M6, while 2D_ARRAY
+ * layer components and texel fetches reject direct uniform/immediate coords. */
+TEST(AGX3FetchBanks, SplitSampleCollectWithDirectUniformAndImmediate)
+{
+   struct cfg {
+      enum agx_isa_encoding encoding;
+      enum agx_chip chip;
+      bool emit_agx3d;
+   };
+   const cfg cfgs[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   };
+
+   for (const cfg &c : cfgs) {
+      SCOPED_TRACE(c.chip);
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = c.encoding;
+      key.dev.chip = c.chip;
+      key.dev.emit_agx3d = c.emit_agx3d;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      const agx_index u12 = agx_uniform(12, AGX_SIZE_32);
+      const agx_index half = agx_immediate32(0x3f000000);
+      const agx_index tex = agx_uniform(24, AGX_SIZE_64);
+      const agx_index smp = agx_uniform(28, AGX_SIZE_64);
+
+      /* 0: 3D sample with direct uniform y and immediate z splits cleanly. */
+      agx_instr *s3d = agx_texture_sample_to(
+         b, agx_vec_temp(b->shader, AGX_SIZE_32, 4),
+         split_write_vector(b, {x, u12, half}), agx_immediate(0),
+         agx_immediate(0), tex, smp, agx_null(), AGX_DIM_3D,
+         AGX_LOD_MODE_AUTO_LOD, 15, false, false, false, AGX_GATHER_NONE,
+         false);
+      (void)s3d;
+
+      /* 1: 2D_ARRAY sample with uniform layer (c=2 >= direct_count) stays
+       * unsplit. */
+      agx_texture_sample_to(
+         b, agx_vec_temp(b->shader, AGX_SIZE_32, 4),
+         split_write_vector(b, {x, y, u12}), agx_immediate(0),
+         agx_immediate(0), tex, smp, agx_null(), AGX_DIM_2D_ARRAY,
+         AGX_LOD_MODE_AUTO_LOD, 15, false, false, false, AGX_GATHER_NONE,
+         false);
+
+      /* 2: 2D texel fetch with uniform coord stays unsplit. */
+      split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4),
+                       split_write_vector(b, {x, u12}), AGX_DIM_2D);
+
+      EXPECT_TRUE(agx3_split_texture_coordinates(b->shader));
+
+      unsigned idx = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+             I->op != AGX_OPCODE_TEXTURE_LOAD)
+            continue;
+         if (idx == 0) {
+            ASSERT_TRUE(I->agx3_split_coords);
+            ASSERT_EQ(I->nr_srcs, 8);
+            EXPECT_TRUE(agx_is_equiv(I->src[0], x));
+            EXPECT_TRUE(agx_is_equiv(I->src[6], u12));
+            EXPECT_TRUE(agx_is_equiv(I->src[7], half));
+         } else {
+            EXPECT_FALSE(I->agx3_split_coords) << idx;
+         }
+         ++idx;
+      }
+      EXPECT_EQ(idx, 3u);
+      ralloc_free(mem);
+   }
+}
+
 /* The shorter program has to win without costing anything else. */
 TEST(AGX3ImageWrite, SplitIsKeptOnlyWhenNothingRegresses)
 {

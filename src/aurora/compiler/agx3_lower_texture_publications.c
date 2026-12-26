@@ -1100,17 +1100,29 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
             continue;
       }
 
+      const bool direct_sample_coords =
+         I->op == AGX_OPCODE_TEXTURE_SAMPLE && !zero_only;
+      const unsigned direct_count =
+         direct_sample_coords ? (I->dim == AGX_DIM_3D ? 3u : 2u) : 0u;
       bool eligible = true;
       for (unsigned c = 0; c < n; ++c) {
-         eligible &= collect->src[c].type == AGX_INDEX_NORMAL &&
-                     scalar_publication_source(collect->src[c]);
+         const agx_index src = collect->src[c];
+         const bool direct_ok =
+            c < direct_count &&
+            (agx3b_scalar_pub_imm(src) ||
+             (immutable_uniforms && agx3b_scalar_pub_uniform(src)));
+         eligible &= (src.type == AGX_INDEX_NORMAL &&
+                      scalar_publication_source(src)) ||
+                     direct_ok;
          /* A component that is also another operand (a level, a reference
           * or an offset word) would name that operand's register: its own
           * staging may then discard the register before or after the
           * coordinate COPY reads it. Keep the vector. */
-         for (unsigned s = 1; s < 6; ++s) {
-            eligible &= I->src[s].type != AGX_INDEX_NORMAL ||
-                        I->src[s].value != collect->src[c].value;
+         if (src.type == AGX_INDEX_NORMAL) {
+            for (unsigned s = 1; s < 6; ++s) {
+               eligible &= I->src[s].type != AGX_INDEX_NORMAL ||
+                           I->src[s].value != src.value;
+            }
          }
       }
       if (!eligible)
@@ -1122,8 +1134,6 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
       split->nr_srcs = 8;
       split->dest[0] = I->dest[0];
       memcpy(split->src, I->src, 6 * sizeof(agx_index));
-      const bool direct_sample_coords =
-         I->op == AGX_OPCODE_TEXTURE_SAMPLE && !zero_only;
       for (unsigned c = 0; c < 3; ++c) {
          agx_index component = c < n ? collect->src[c] : agx_null();
          /* Liveness is recomputed by RA; drop the collect's annotations. */
@@ -1183,10 +1193,12 @@ agx3_split_texture_coordinates(agx_context *ctx)
 }
 
 /* The COLLECT defining an image write's vector operand, if each component can
- * be staged from its own scalar and no other instruction needs the vector. */
+ * be staged from its own scalar (or direct uniform/immediate for components
+ * below direct_count) and no other instruction needs the vector. */
 static const agx_instr *
 split_write_collect(agx_index vector, agx_instr *const *defs,
-                    const unsigned *other_uses)
+                    const unsigned *other_uses, unsigned direct_count,
+                    bool immutable_uniforms)
 {
    if (vector.type != AGX_INDEX_NORMAL || vector.memory ||
        vector.size != AGX_SIZE_32 || other_uses[vector.value])
@@ -1199,10 +1211,18 @@ split_write_collect(agx_index vector, agx_instr *const *defs,
 
    bool defined = false;
    agx_foreach_src(collect, c) {
-      if (collect->src[c].type == AGX_INDEX_UNDEF)
+      if (collect->src[c].type == AGX_INDEX_UNDEF) {
+         if (c >= direct_count)
+            return NULL;
          continue;
-      if (collect->src[c].type != AGX_INDEX_NORMAL ||
-          !scalar_publication_source(collect->src[c]))
+      }
+      const agx_index src = collect->src[c];
+      const bool ok =
+         (src.type == AGX_INDEX_NORMAL && scalar_publication_source(src)) ||
+         (c < direct_count &&
+          (agx3b_scalar_pub_imm(src) ||
+           (immutable_uniforms && agx3b_scalar_pub_uniform(src))));
+      if (!ok)
          return NULL;
       defined = true;
    }
@@ -1292,11 +1312,17 @@ agx3_split_image_writes(agx_context *ctx)
 
       const agx_instr *data =
          agx_channels(I->src[0]) == 4
-            ? split_write_collect(I->src[0], defs, other_uses) : NULL;
+            ? split_write_collect(I->src[0], defs, other_uses, 4,
+                                  immutable_uniforms)
+            : NULL;
       const unsigned coords = agx_channels(I->src[1]);
+      const unsigned coord_direct =
+         (coords == 3 && I->dim == AGX_DIM_3D) ? 3u : 2u;
       const agx_instr *coord =
          coords == 2 || coords == 3
-            ? split_write_collect(I->src[1], defs, other_uses) : NULL;
+            ? split_write_collect(I->src[1], defs, other_uses, coord_direct,
+                                  immutable_uniforms)
+            : NULL;
       if (!data && !coord)
          continue;
 
