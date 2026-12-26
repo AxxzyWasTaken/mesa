@@ -27103,8 +27103,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
             }
          }
 
-         /* G18G keeps its minifloat add forms below. */
-         if (enc == AGX_ISA_ENCODING_AGX3C && !ctx->key->dev.emit_agx3d &&
+         /* AGX3D keeps its unsaturated 32-bit minifloat add forms below, while
+          * saturated or half-destination forms use agx3_falu_add_imm*_m5. */
+         if (enc == AGX_ISA_ENCODING_AGX3C &&
+             (!ctx->key->dev.emit_agx3d || I->saturate ||
+              agx3_half_reg(I->dest[0])) &&
              I->op == AGX_OPCODE_FADD &&
              I->nr_dests == 1 && I->nr_srcs == 2 &&
              (agx3_vary_reg32(I->dest[0]) || agx3_half_reg(I->dest[0])) && agx_channels(I->dest[0]) == 1) {
@@ -27233,6 +27236,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                    !agx3_append(emission, bytes, len))
                   AGX3_REFUSE(I);
                continue;
+            }
+            if (multiply && reg.neg && !imm.abs && !imm.neg &&
+                imm.value <= 0xff) {
+               imm.value ^= 0x80;
+               reg.neg = false;
             }
             if (imm.memory || imm.abs || imm.neg ||
                 !agx3_src_is_register(reg) ||
