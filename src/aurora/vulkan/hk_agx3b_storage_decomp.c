@@ -1064,6 +1064,17 @@ hk_g17p_storage_note_storage_view(struct hk_device *dev, struct hk_image *image)
    simple_mtx_unlock(&st->lock);
 }
 
+static void
+demote_on_va_alias_locked(struct hk_g17p_storage_dev_state *st,
+                          struct hk_image *image)
+{
+   if (!st->demote_threshold || !image || !image->g17p_storage_decomp)
+      return;
+   if (__atomic_exchange_n(&image->g17p_storage_demoted, 1u,
+                           __ATOMIC_RELEASE) == 0u)
+      p_atomic_inc(&st->stats.demoted);
+}
+
 void
 hk_g17p_storage_note_image_bind(struct hk_device *dev,
                                 struct hk_device_memory *mem,
@@ -1091,21 +1102,25 @@ hk_g17p_storage_note_image_bind(struct hk_device *dev,
          __atomic_store_n(&image->g17p_storage_has_va_alias, 1u,
                           __ATOMIC_RELEASE);
          image_clear_uncomp_all(image);
+         demote_on_va_alias_locked(st, image);
          if (items[i].image) {
             __atomic_store_n(&items[i].image->g17p_storage_has_va_alias, 1u,
                              __ATOMIC_RELEASE);
             image_clear_uncomp_all(items[i].image);
+            demote_on_va_alias_locked(st, items[i].image);
             note_storage_view_locked(st, items[i].image, false);
          }
       }
    }
-   if (!aliased &&
-       (mem->alias_import || mem->alias_fd ||
-        mem->vk.export_handle_types != 0)) {
+   if (mem->alias_import || mem->alias_fd ||
+       mem->vk.export_handle_types != 0) {
       aliased = true;
       __atomic_store_n(&image->g17p_storage_has_va_alias, 1u,
                        __ATOMIC_RELEASE);
+      __atomic_store_n(&image->g17p_storage_has_external_alias, 1u,
+                       __ATOMIC_RELEASE);
       image_clear_uncomp_all(image);
+      demote_on_va_alias_locked(st, image);
    }
    if (aliased)
       note_storage_view_locked(st, image, false);
@@ -1161,9 +1176,12 @@ update_demotion(struct hk_g17p_storage_dev_state *st, struct hk_image *image,
           __atomic_exchange_n(&image->g17p_storage_demoted, 1u,
                               __ATOMIC_RELEASE) == 0u)
          p_atomic_inc(&st->stats.demoted);
-   } else if (sweeps >=
-              (uint64_t)MAX2(decomps, HK_G17P_STORAGE_PROMOTE_MIN_DECOMPS) *
-                 HK_G17P_STORAGE_PROMOTE_SWEEPS_PER_DECOMP) {
+   } else if (!__atomic_load_n(&image->g17p_storage_has_va_alias,
+                               __ATOMIC_ACQUIRE) &&
+              sweeps >=
+                 (uint64_t)MAX2(decomps,
+                                HK_G17P_STORAGE_PROMOTE_MIN_DECOMPS) *
+                    HK_G17P_STORAGE_PROMOTE_SWEEPS_PER_DECOMP) {
       if (__atomic_exchange_n(&image->g17p_storage_demoted, 0u,
                               __ATOMIC_RELEASE) == 1u)
          p_atomic_inc(&st->stats.promoted);
@@ -1219,6 +1237,10 @@ cmd_note_uncompressed_render(struct hk_g17p_storage_cmd_state *st,
                              struct hk_image *image, uint32_t layer_count,
                              uint32_t sweeps, bool hidden)
 {
+   /* VA-aliased images are permanently demoted on bind and never re-promote. */
+   if (__atomic_load_n(&image->g17p_storage_has_va_alias, __ATOMIC_ACQUIRE))
+      return;
+
    struct hk_g17p_storage_use *u = cmd_get_use(st, image);
    const bool whole =
       image->vk.mip_levels == 1 && layer_count >= image->vk.array_layers;
@@ -1290,8 +1312,16 @@ hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
 {
    if (!image || !image->g17p_storage_decomp)
       return false;
-   if (__atomic_load_n(&image->g17p_storage_has_va_alias, __ATOMIC_ACQUIRE))
+   /* Imported/exported memory can map the same backing at another GPU VA, so
+    * intra-CB VA eviction cannot guard uncompressed writes against it. */
+   const struct hk_device_memory *mem = image->planes[0].mem;
+   if (__atomic_load_n(&image->g17p_storage_has_external_alias,
+                       __ATOMIC_ACQUIRE) ||
+       (mem && (mem->alias_import || mem->alias_fd ||
+                mem->vk.export_handle_types != 0)))
       return false;
+   const bool has_va_alias =
+      __atomic_load_n(&image->g17p_storage_has_va_alias, __ATOMIC_ACQUIRE) != 0;
    /* A submit can promote the image while this CB is recorded. Passes that
     * continue or merge with one that already wrote it uncompressed need the
     * same choice, so it holds for the rest of the CB. */
@@ -1310,6 +1340,15 @@ hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
    const bool cmd_clean =
       cmd && hk_g17p_storage_cmd_is_clean(&cmd->g17p_storage, image, base_mip,
                                           mip_count, base_layer, layer_count);
+   if (has_va_alias) {
+      /* Same-memory VA-aliased images are immediately demoted on bind. Never
+       * trust cross-CB uncomp_mips (an overlapping alias could write
+       * compressed tiles in another CB), but once THIS CB itself has reset or
+       * decompressed the range (and no overlapping VA alias wrote or
+       * transitioned since), writing uncompressed avoids decompress/recompress
+       * thrashing on transient RT+UAV pools. */
+      return cmd_clean;
+   }
    if (!cmd_clean &&
        ((cmd && cmd_clean_before_storage_overlaps(&cmd->g17p_storage, image,
                                                   base_mip, mip_count,
@@ -1862,6 +1901,7 @@ hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
             if (att->g17p_uncompressed_eot) {
                cmd_note_uncompressed_render(&cmd->g17p_storage, img, layers,
                                             sweep_weight, hidden);
+               hk_g17p_storage_cmd_note_alias_write(cmd, img);
             } else {
                if (__atomic_load_n(&img->g17p_storage_view_created,
                                    __ATOMIC_RELAXED) != 0) {
@@ -1871,6 +1911,8 @@ hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
                cmd_mark_dirty(cmd, img, att->iview->vk.base_mip_level, 1,
                               att->iview->vk.base_array_layer, layers, hidden);
             }
+         } else {
+            hk_g17p_storage_cmd_note_alias_write(cmd, img);
          }
       }
       if (!mid_pass_split && att->resolve_mode != VK_RESOLVE_MODE_NONE &&
@@ -1885,6 +1927,7 @@ hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
             if (att->g17p_uncompressed_resolve_eot) {
                cmd_note_uncompressed_render(&cmd->g17p_storage, res_img, layers,
                                             1, false);
+               hk_g17p_storage_cmd_note_alias_write(cmd, res_img);
             } else {
                if (__atomic_load_n(&res_img->g17p_storage_view_created,
                                    __ATOMIC_RELAXED) != 0) {
@@ -1895,7 +1938,30 @@ hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
                   cmd, res_img, att->resolve_iview->vk.base_mip_level, 1,
                   att->resolve_iview->vk.base_array_layer, layers);
             }
+         } else {
+            hk_g17p_storage_cmd_note_alias_write(cmd, res_img);
          }
+      }
+   }
+
+   const struct hk_attachment *zs_atts[2] = {
+      &render->depth_att,
+      &render->stencil_att,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(zs_atts); ++i) {
+      const struct hk_attachment *att = zs_atts[i];
+      if (att->iview && att->iview->vk.image &&
+          (mid_pass_split || att->store_op == VK_ATTACHMENT_STORE_OP_STORE ||
+           suspending_pass)) {
+         struct hk_image *zs_img =
+            container_of(att->iview->vk.image, struct hk_image, vk);
+         hk_g17p_storage_cmd_note_alias_write(cmd, zs_img);
+      }
+      if (!mid_pass_split && att->resolve_mode != VK_RESOLVE_MODE_NONE &&
+          att->resolve_iview && att->resolve_iview->vk.image) {
+         struct hk_image *res_img =
+            container_of(att->resolve_iview->vk.image, struct hk_image, vk);
+         hk_g17p_storage_cmd_note_alias_write(cmd, res_img);
       }
    }
 }
@@ -1923,11 +1989,39 @@ hk_g17p_storage_cmd_mark_clean(struct hk_cmd_buffer *cmd,
       st->dormant_untracked = false;
       st->dormant_open_cs = NULL;
    }
+   if (__atomic_load_n(&image->g17p_storage_has_va_alias, __ATOMIC_ACQUIRE) &&
+       entry.va_lo < entry.va_hi) {
+      dynarray_evict_alias_va(&st->clean, entry.va_lo, entry.va_hi, image);
+      dynarray_evict_alias_va(&st->clean_after, entry.va_lo, entry.va_hi,
+                              image);
+   }
    dynarray_add_entry(&st->clean, &entry);
    dynarray_add_entry(&st->clean_after, &entry);
    if (!st->uses_storage_shader &&
        !entry_overlaps_or_va_alias_any(&entry, &st->uncomp_writes))
       dynarray_add_entry(&st->clean_before_storage, &entry);
+}
+
+void
+hk_g17p_storage_cmd_evict_clean_alias(struct hk_cmd_buffer *cmd,
+                                      const struct hk_image *image)
+{
+   if (!cmd || !image)
+      return;
+
+   struct hk_g17p_storage_cmd_state *st = &cmd->g17p_storage;
+   if (st->clean.size == 0 && st->clean_after.size == 0)
+      return;
+
+   for (unsigned p = 0; p < image->plane_count; ++p) {
+      const uint64_t lo = image->planes[p].addr;
+      const uint64_t sz = image->planes[p].layout.size_B;
+      if (!lo || !sz || lo > UINT64_MAX - sz)
+         continue;
+      const uint64_t hi = lo + sz;
+      dynarray_evict_alias_va(&st->clean, lo, hi, image);
+      dynarray_evict_alias_va(&st->clean_after, lo, hi, image);
+   }
 }
 
 bool
@@ -2070,7 +2164,8 @@ cmd_note_layout(struct hk_g17p_storage_cmd_state *st, struct hk_image *image,
    struct hk_g17p_storage_use *u = cmd_find_use(st, image);
    if (!u) {
       if (hidden ||
-          !__atomic_load_n(&image->g17p_storage_demoted, __ATOMIC_ACQUIRE))
+          !__atomic_load_n(&image->g17p_storage_demoted, __ATOMIC_ACQUIRE) ||
+          __atomic_load_n(&image->g17p_storage_has_va_alias, __ATOMIC_ACQUIRE))
          return;
       u = cmd_get_use(st, image);
    }
@@ -2532,7 +2627,9 @@ hk_g17p_storage_cmd_note_initial_transition(struct hk_cmd_buffer *cmd,
    dynarray_add_entry(&st->exposing, &range);
 
    struct hk_g17p_storage_use *u = cmd_find_use(st, image);
-   if (!u && __atomic_load_n(&image->g17p_storage_demoted, __ATOMIC_ACQUIRE))
+   if (!u &&
+       __atomic_load_n(&image->g17p_storage_demoted, __ATOMIC_ACQUIRE) &&
+       !__atomic_load_n(&image->g17p_storage_has_va_alias, __ATOMIC_ACQUIRE))
       u = cmd_get_use(st, image);
    if (u && !u->clean) {
       u->exposed = true;

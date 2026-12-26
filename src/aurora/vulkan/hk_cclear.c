@@ -11,6 +11,8 @@
 #include "util/u_atomic.h"
 #include "vk_alloc.h"
 
+#include "hk_agx3b_storage_decomp.h"
+#include "hk_buffer.h"
 #include "hk_cclear.h"
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -200,10 +202,37 @@ hk_cclear_fills_begin(struct hk_cmd_buffer *cmd)
    (void)cmd;
 }
 
+static bool
+hk_cclear_image_is_non_aliased(const struct hk_image *image)
+{
+   if (!image || !image->va_bind_tracked || image->disjoint ||
+       image->swapchain_memory || image->ax03 ||
+       image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
+       image->vk.external_handle_types != 0 ||
+       (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                  VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                                  VK_IMAGE_CREATE_SPARSE_ALIASED_BIT)) ||
+       image->plane_count != 1)
+      return false;
+
+   const struct hk_image_plane *plane = &image->planes[0];
+   const struct hk_device_memory *mem = plane->mem;
+   if (!plane->addr || plane->va || !plane->layout.size_B || !mem ||
+       mem->alias_import || mem->alias_fd || mem->host_alias_tracked ||
+       mem->vk.export_handle_types != 0 ||
+       mem->vk.import_handle_type != 0 || mem->vk.host_ptr != NULL ||
+       (mem->bo && (mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE |
+                                      AGX_BO_HOST_PTR))))
+      return false;
+
+   return __atomic_load_n(&image->has_va_alias, __ATOMIC_SEQ_CST) == 0;
+}
+
 void
-hk_cclear_note_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
-                     enum pipe_format format, const VkClearColorValue *value,
-                     bool exposed)
+hk_cclear_note_clear_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                        enum pipe_format format, const VkClearColorValue *value,
+                        bool exposed, bool layout_hidden, bool hidden_shader,
+                        uint64_t alias_gen, bool alias_gen_valid)
 {
    struct hk_cclear_state *c = &cmd->cclear;
    if (!cmd->zclear.enabled)
@@ -235,6 +264,34 @@ hk_cclear_note_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
        !hk_cclear_texel_value(layer.format, value, &layer.value))
       return;
    layer.exposed = exposed;
+   if (hidden_shader) {
+      if (alias_gen_valid) {
+         layer.hidden_shader = true;
+         layer.alias_gen = alias_gen;
+         layer.alias_gen_valid = true;
+         if (layout_hidden && hk_cclear_image_is_non_aliased(image))
+            layer.layout_hidden = true;
+      } else {
+         layer.exposed = true;
+      }
+   } else if (layout_hidden) {
+      struct hk_device *dev =
+         cmd->vk.base.device ? hk_cmd_buffer_device(cmd) : NULL;
+      if (dev) {
+         /* Dekker order paired with hk_sync_note_*_va_bind() (store
+          * has_va_alias=1 then fetch_add image_va_alias_gen): load
+          * image_va_alias_gen BEFORE has_va_alias so any concurrent or later
+          * overlapping image/buffer bind either shows up here or mismatches at
+          * submit. */
+         const uint64_t gen =
+            __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
+         if (hk_cclear_image_is_non_aliased(image)) {
+            layer.layout_hidden = true;
+            layer.alias_gen = gen;
+            layer.alias_gen_valid = true;
+         }
+      }
+   }
 
    if (c->layer_count == HK_CCLEAR_LAYERS) {
       memmove(&c->layers[0], &c->layers[1],
@@ -251,6 +308,15 @@ hk_cclear_note_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
 }
 
 void
+hk_cclear_note_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                     enum pipe_format format, const VkClearColorValue *value,
+                     bool exposed)
+{
+   hk_cclear_note_clear_ex(cmd, image, format, value, exposed, false, false, 0,
+                           false);
+}
+
+void
 hk_cclear_note_fill(struct hk_cmd_buffer *cmd, struct hk_image *image,
                     enum pipe_format format, const VkClearColorValue *value)
 {
@@ -261,6 +327,119 @@ void
 hk_cclear_fills_end(struct hk_cmd_buffer *cmd)
 {
    (void)cmd;
+}
+
+void
+hk_cclear_note_image_exposed(struct hk_cmd_buffer *cmd,
+                             const struct hk_image *image)
+{
+   struct hk_cclear_state *c = &cmd->cclear;
+   if (!c->layer_count || !image)
+      return;
+
+   uint64_t lo = 0, hi = 0;
+   hk_image_va_range(image, &lo, &hi);
+   for (unsigned k = 0; k < c->layer_count; ++k) {
+      if (lo >= hi || hk_cclear_overlaps(&c->layers[k], lo, hi))
+         c->layers[k].layout_hidden = false;
+   }
+}
+
+void
+hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
+                       const VkDependencyInfo *info)
+{
+   struct hk_cclear_state *c = &cmd->cclear;
+   if (!c->layer_count || !info)
+      return;
+
+   bool any_hidden = false;
+   for (unsigned k = 0; k < c->layer_count; ++k) {
+      if (c->layers[k].layout_hidden) {
+         any_hidden = true;
+         break;
+      }
+   }
+   if (!any_hidden)
+      return;
+
+   for (uint32_t i = 0; i < info->bufferMemoryBarrierCount; ++i) {
+      const VkBufferMemoryBarrier2 *b = &info->pBufferMemoryBarriers[i];
+      if (b->buffer == VK_NULL_HANDLE) {
+         for (unsigned k = 0; k < c->layer_count; ++k)
+            c->layers[k].layout_hidden = false;
+         return;
+      }
+      VK_FROM_HANDLE(hk_buffer, buf, b->buffer);
+      if ((buf->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) ||
+          buf->va != NULL || buf->raw_addr_wrapper ||
+          !buf->vk.device_address || b->offset > buf->vk.size) {
+         for (unsigned k = 0; k < c->layer_count; ++k)
+            c->layers[k].layout_hidden = false;
+         return;
+      }
+      const uint64_t size =
+         b->size == VK_WHOLE_SIZE ? (buf->vk.size - b->offset) : b->size;
+      if (!size)
+         continue;
+      if (size > buf->vk.size - b->offset ||
+          buf->vk.device_address > UINT64_MAX - b->offset ||
+          buf->vk.device_address + b->offset > UINT64_MAX - size) {
+         for (unsigned k = 0; k < c->layer_count; ++k)
+            c->layers[k].layout_hidden = false;
+         return;
+      }
+      const uint64_t blo = buf->vk.device_address + b->offset;
+      const uint64_t bhi = blo + size;
+      for (unsigned k = 0; k < c->layer_count; ++k) {
+         if (hk_cclear_overlaps(&c->layers[k], blo, bhi))
+            c->layers[k].layout_hidden = false;
+      }
+   }
+
+   for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+      const VkImageMemoryBarrier2 *b = &info->pImageMemoryBarriers[i];
+      if (b->image == VK_NULL_HANDLE) {
+         for (unsigned k = 0; k < c->layer_count; ++k)
+            c->layers[k].layout_hidden = false;
+         return;
+      }
+      VK_FROM_HANDLE(hk_image, b_img, b->image);
+      uint64_t blo = 0, bhi = 0;
+      hk_image_va_range(b_img, &blo, &bhi);
+      const bool unknown_va =
+         blo >= bhi || b_img->disjoint || b_img->ax03 ||
+         (b_img->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                    VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+                                    VK_IMAGE_CREATE_SPARSE_ALIASED_BIT));
+      if (unknown_va) {
+         for (unsigned k = 0; k < c->layer_count; ++k)
+            c->layers[k].layout_hidden = false;
+         return;
+      }
+      const bool exposes =
+         b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+         b->srcQueueFamilyIndex != b->dstQueueFamilyIndex ||
+         !hk_g17p_storage_layout_hides_storage(b->newLayout);
+      const VkImageAspectFlags b_aspects = b->subresourceRange.aspectMask;
+      const uint32_t b_mips =
+         vk_image_subresource_level_count(&b_img->vk, &b->subresourceRange);
+      const uint32_t b_layers =
+         vk_image_subresource_layer_count(&b_img->vk, &b->subresourceRange);
+      const bool hits_subres =
+         (b_aspects == 0 || (b_aspects & VK_IMAGE_ASPECT_COLOR_BIT) != 0) &&
+         (b_mips == 0 || b->subresourceRange.baseMipLevel == 0) &&
+         (b_layers == 0 || b->subresourceRange.baseArrayLayer == 0);
+      for (unsigned k = 0; k < c->layer_count; ++k) {
+         if (!c->layers[k].layout_hidden ||
+             !hk_cclear_overlaps(&c->layers[k], blo, bhi))
+            continue;
+         const bool exact_same =
+            c->layers[k].lo == blo && c->layers[k].hi == bhi;
+         if (!exact_same || (exposes && hits_subres))
+            c->layers[k].layout_hidden = false;
+      }
+   }
 }
 
 /* A pass begins: note the attachments that may start from the value their
@@ -384,8 +563,20 @@ hk_cclear_reset(struct hk_cmd_buffer *cmd)
    cmd->cclear.pending_count = 0;
 }
 
+static bool
+hk_cclear_hidden_shader_exposed(const struct hk_device *dev,
+                                const struct hk_cclear_layer *layer)
+{
+   if (!layer->hidden_shader)
+      return false;
+   if (!dev || !layer->alias_gen_valid)
+      return true;
+   return __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST) !=
+          layer->alias_gen;
+}
+
 static void
-hk_cclear_decide(struct hk_cclear_pass *pass,
+hk_cclear_decide(const struct hk_device *dev, struct hk_cclear_pass *pass,
                  const struct hk_cclear_layer *live, unsigned live_count)
 {
    unsigned filled = 0, first = 0;
@@ -394,10 +585,11 @@ hk_cclear_decide(struct hk_cclear_pass *pass,
       const uint64_t base = hk_device_memory_addr(want->mem);
 
       if (want->local) {
+         const bool exposed =
+            want->exposed || hk_cclear_hidden_shader_exposed(dev, want);
          if (want->lo < base ||
              !hk_device_memory_writes_are_recorded(want->mem, want->lo - base,
-                                                   want->hi - base,
-                                                   want->exposed)) {
+                                                   want->hi - base, exposed)) {
             pass->miss = "reachable";
          } else {
             if (!filled++)
@@ -455,6 +647,8 @@ hk_cclear_resolve(struct vk_command_buffer *const *cmds, unsigned count,
 
    for (unsigned i = 0; i < count; ++i) {
       struct hk_cmd_buffer *cmd = (struct hk_cmd_buffer *)cmds[i];
+      const struct hk_device *dev =
+         cmd->vk.base.device ? hk_cmd_buffer_device(cmd) : NULL;
       const struct hk_zclear_state *z = &cmd->zclear;
       struct hk_cclear_state *c = &cmd->cclear;
 
@@ -471,7 +665,7 @@ hk_cclear_resolve(struct vk_command_buffer *const *cmds, unsigned count,
          pass->chosen_rts = 0;
          pass->miss = NULL;
          if (bindings_ready && !again && z->enabled && !cmd->state.uses_events)
-            hk_cclear_decide(pass, live, live_count);
+            hk_cclear_decide(dev, pass, live, live_count);
       }
 
       if (z->wrote_unknown)
@@ -494,7 +688,12 @@ hk_cclear_resolve(struct vk_command_buffer *const *cmds, unsigned count,
                     (HK_CCLEAR_LAYERS - 1) * sizeof(live[0]));
             live_count--;
          }
-         live[live_count++] = c->layers[l];
+         struct hk_cclear_layer out = c->layers[l];
+         out.exposed |= hk_cclear_hidden_shader_exposed(dev, &out);
+         out.layout_hidden = false;
+         out.hidden_shader = false;
+         out.alias_gen_valid = false;
+         live[live_count++] = out;
       }
    }
 }

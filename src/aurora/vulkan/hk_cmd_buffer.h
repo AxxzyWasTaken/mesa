@@ -6578,6 +6578,13 @@ struct hk_cmd_buffer {
          /* True if an application compute shader was dispatched after this
           * deferred clear was recorded. */
          bool zclear_exposed;
+         /* Separate color-clear shader exposure tracking: shaders dispatched
+          * while layout_hidden is true record cclear_hidden_shader instead of
+          * cclear_exposed, validated at submit against cclear_alias_gen. */
+         bool cclear_exposed;
+         bool cclear_hidden_shader;
+         bool cclear_alias_gen_valid;
+         uint64_t cclear_alias_gen;
          /* Finalized clear-only VDM stream kept alive when an empty clear
           * pass, or on M5 vkCmdClear*Image() of a compressed image, is
           * deferred on native AGX3 / M5. Dropped if every cleared
@@ -7173,6 +7180,18 @@ hk_cmd_track_qcopy_dst_mem(struct hk_cmd_buffer *cmd, bool raw_addr_wrapper,
    do {                                                                        \
       if (unlikely((img) && (img)->alias_fd))                                  \
          hk_cmd_note_alias_fd(cmd);                                            \
+   } while (0)
+
+#define hk_g17p_storage_cmd_note_alias_write(cmd, img)                         \
+   do {                                                                        \
+      struct hk_cmd_buffer *_hk_sa_cmd = (cmd);                                \
+      const struct hk_image *_hk_sa_img = (img);                               \
+      if (unlikely(_hk_sa_cmd && _hk_sa_img &&                                 \
+                   __atomic_load_n(&_hk_sa_img->g17p_storage_has_va_alias,     \
+                                   __ATOMIC_ACQUIRE) != 0 &&                   \
+                   (_hk_sa_cmd->g17p_storage.clean.size != 0 ||                \
+                    _hk_sa_cmd->g17p_storage.clean_after.size != 0)))          \
+         hk_g17p_storage_cmd_evict_clean_alias(_hk_sa_cmd, _hk_sa_img);        \
    } while (0)
 
 void hk_cmd_note_alias_fd_dep(struct hk_cmd_buffer *cmd,
@@ -7771,11 +7790,21 @@ hk_zclear_write_shader(struct hk_cmd_buffer *cmd)
    z->wrote_shader = true;
    for (unsigned i = 0; i < z->layer_count; ++i)
       z->layers[i].exposed = true;
-   for (unsigned i = 0; i < cmd->cclear.layer_count; ++i)
-      cmd->cclear.layers[i].exposed = true;
+   for (unsigned i = 0; i < cmd->cclear.layer_count; ++i) {
+      if (cmd->cclear.layers[i].layout_hidden)
+         cmd->cclear.layers[i].hidden_shader = true;
+      else
+         cmd->cclear.layers[i].exposed = true;
+   }
    if (unlikely(cmd->state.deferred_clear_count)) {
-      for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i)
-         cmd->state.deferred_clear[i].zclear_exposed = true;
+      for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
+         struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
+         e->zclear_exposed = true;
+         if (e->layout_hidden)
+            e->cclear_hidden_shader = true;
+         else
+            e->cclear_exposed = true;
+      }
    }
 }
 

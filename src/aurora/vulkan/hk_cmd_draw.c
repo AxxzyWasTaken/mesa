@@ -4139,6 +4139,8 @@ hk_note_initial_transition(struct hk_cmd_buffer *cmd,
       hk_g17p_storage_cmd_note_initial_transition(
          cmd, img, att->iview->vk.base_mip_level,
          att->iview->vk.base_array_layer, layers, att->layout);
+      if (!hk_g17p_storage_layout_hides_storage(att->layout))
+         hk_cclear_note_image_exposed(cmd, img);
    }
 }
 
@@ -14180,6 +14182,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       struct hk_image *image;
       enum pipe_format format;
       VkClearColorValue value;
+      bool layout_hidden;
    } empty_color_clears[HK_MAX_RTS];
    unsigned empty_color_clear_count = 0;
    struct empty_zs_clear {
@@ -14216,6 +14219,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
                .image = img,
                .format = hk_format_to_pipe_format(att->vk_format),
                .value = cv,
+               .layout_hidden = hk_g17p_storage_layout_hides_storage(att->layout),
             };
       }
       if (render->depth_att.clear && render->depth_att.iview &&
@@ -14303,9 +14307,11 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    if (cs_alive && !cs_owns_deferred &&
        (empty_color_clear_count || empty_zs_clear_count)) {
       for (unsigned i = 0; i < empty_color_clear_count; ++i) {
-         hk_cclear_note_clear(cmd, empty_color_clears[i].image,
-                              empty_color_clears[i].format,
-                              &empty_color_clears[i].value, false);
+         hk_cclear_note_clear_ex(cmd, empty_color_clears[i].image,
+                                 empty_color_clears[i].format,
+                                 &empty_color_clears[i].value, false,
+                                 empty_color_clears[i].layout_hidden, false, 0,
+                                 false);
       }
       for (unsigned i = 0; i < empty_zs_clear_count; ++i) {
          hk_zclear_note_clear_aspect(cmd, empty_zs_clears[i].image,
@@ -14720,6 +14726,8 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
    if (dst_image->g17p_storage_decomp && !dst_uncomp) {
       hk_g17p_storage_cmd_mark_dirty(cmd, dst_image, dst_level, 1,
                                      dst_layer, 1);
+   } else {
+      hk_g17p_storage_cmd_note_alias_write(cmd, dst_image);
    }
 
    cmd->pass_merge.valid = false;
@@ -14849,6 +14857,8 @@ hk_try_fold_image_copy(struct hk_cmd_buffer *cmd,
    if (dst_image->g17p_storage_decomp && !dst_uncomp) {
       hk_g17p_storage_cmd_mark_dirty(cmd, dst_image, dst_level, 1,
                                      dst_layer, 1);
+   } else {
+      hk_g17p_storage_cmd_note_alias_write(cmd, dst_image);
    }
 
    cmd->pass_merge.valid = false;
@@ -32715,6 +32725,7 @@ hk_ia_update(struct hk_cmd_buffer *cmd, struct agx_draw draw,
 
    uint32_t patch_size = dyn->ts.patch_control_points;
 
+   hk_zclear_internal_begin(cmd);
    if (draw.restart) {
       uint32_t index_size_B = agx_index_size_to_B(draw.index_size);
       /* The range helper removes firstIndex for direct draws. Adjust its
@@ -32744,6 +32755,7 @@ hk_ia_update(struct hk_cmd_buffer *cmd, struct agx_draw draw,
                           ia_vertices, ia_prims, vs_invocations, c_prims, c_inv,
                           draw_ptr, prim, patch_size);
    }
+   hk_zclear_internal_end(cmd);
 }
 
 /* hk_ia_update() for max_draw_count records of a multi-draw at once, without
@@ -32767,11 +32779,13 @@ hk_ia_update_multi(struct hk_cmd_buffer *cmd, uint64_t in, uint64_t count_addr,
    struct hk_pre_gfx_overlap_scope overlap_scope;
    const enum agx_barrier barrier = hk_pre_gfx_overlap_begin(
       cmd, HK_PRE_GFX_OVERLAP_VDM, &overlap_scope);
+   hk_zclear_internal_begin(cmd);
    libagx_increment_ia_multi(
       cmd, agx_1d(ALIGN_POT(max_draw_count, 32)), barrier,
       ia_vertices, ia_prims, vs_invocations, c_prims, c_inv, in, count_addr,
       first_record, max_draw_count, stride / 4,
       vk_topology_to_mesa(dyn->ia.primitive_topology));
+   hk_zclear_internal_end(cmd);
    hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 }
 
@@ -36089,6 +36103,7 @@ hk_lower_direct_adj_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw,
       struct hk_pre_gfx_overlap_scope overlap_scope;
       const enum agx_barrier barrier = hk_pre_gfx_overlap_begin(
          cmd, HK_PRE_GFX_OVERLAP_VDM, &overlap_scope);
+      hk_zclear_internal_begin(cmd);
       libagx_write_adj_indices(
          cmd, agx_1d(count), barrier, ib,
          draw.indexed ? agx_draw_index_buffer(draw) : 0,
@@ -36097,6 +36112,7 @@ hk_lower_direct_adj_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw,
          draw.indexed ? draw.index_bias : draw.start, prim,
          cmd->vk.dynamic_graphics_state.rs.provoking_vertex !=
             VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
+      hk_zclear_internal_end(cmd);
       hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 
       *out_draw = agx_draw_indexed(count, draw.b.count[1], 0, 0,
@@ -39970,6 +39986,7 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
       (overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL) | AGX_PREGFX;
    const bool saved_indirect_vdm = cmd->state.indirect_vdm_recording;
    cmd->state.indirect_vdm_recording = true;
+   hk_zclear_internal_begin(cmd);
    for (uint32_t s = 0; s < num_slices; ++s) {
       /* Slices write disjoint VDM/Ioto/draw-ID/coalesced spans; overlap
        * earlier slices and carry the caller's barrier policy on the last. */
@@ -39997,6 +40014,7 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
          pre_gfx->uses_indirect_ioto_block = true;
       }
    }
+   hk_zclear_internal_end(cmd);
    cmd->state.indirect_vdm_recording = saved_indirect_vdm;
    if (overlap && cmd->current_cs.pre_gfx)
       cmd->current_cs.pre_gfx->pending_indirect_vdm_flush = true;
@@ -40114,10 +40132,12 @@ hk_batch_conditional_indirect(struct hk_cmd_buffer *cmd, uint64_t *base,
    if (!patched.gpu)
       return false;
 
+   hk_zclear_internal_begin(cmd);
    libagx_conditional_render_multi(
       cmd, agx_1d(draw_count), AGX_BARRIER_ALL | AGX_PREGFX, patched.gpu,
       *base, pred_addr, *stride / 4u, indexed ? 1u : 0u,
       cmd->state.conditional.inverted ? 1u : 0u);
+   hk_zclear_internal_end(cmd);
    if (vk_command_buffer_has_error(&cmd->vk))
       return false;
 
@@ -41361,8 +41381,10 @@ hk_draw_indirect_count(VkCommandBuffer commandBuffer, uint64_t in,
    struct hk_pre_gfx_overlap_scope overlap_scope;
    const enum agx_barrier pred_barrier = hk_pre_gfx_overlap_begin(
       cmd, HK_PRE_GFX_OVERLAP_ARG_PREP, &overlap_scope);
+   hk_zclear_internal_begin(cmd);
    libagx_predicate_indirect(cmd, agx_1d(maxDrawCount), pred_barrier, patched,
                              in, count_addr, stride / 4, indexed);
+   hk_zclear_internal_end(cmd);
    hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 
    if (indexed) {
@@ -42540,9 +42562,11 @@ hk_CmdDrawIndirectByteCountEXT(VkCommandBuffer commandBuffer,
    struct hk_pre_gfx_overlap_scope overlap_scope;
    const enum agx_barrier count_barrier = hk_pre_gfx_overlap_begin(
       cmd, HK_PRE_GFX_OVERLAP_ARG_PREP, &overlap_scope);
+   hk_zclear_internal_begin(cmd);
    libagx_draw_indirect_byte_count(
       cmd, agx_1d(1), count_barrier, draw, count,
       counterOffset, vertexStride, instanceCount, firstInstance);
+   hk_zclear_internal_end(cmd);
    hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 
    hk_draw_indirect_inner(commandBuffer, draw, 0, 1,
@@ -42951,9 +42975,11 @@ hk_CmdDrawIndirectByteCount2EXT(
    struct hk_pre_gfx_overlap_scope overlap_scope;
    const enum agx_barrier count_barrier = hk_pre_gfx_overlap_begin(
       cmd, HK_PRE_GFX_OVERLAP_ARG_PREP, &overlap_scope);
+   hk_zclear_internal_begin(cmd);
    libagx_draw_indirect_byte_count(cmd, agx_1d(1), count_barrier,
                                    draw, count, counterOffset, vertexStride,
                                    instanceCount, firstInstance);
+   hk_zclear_internal_end(cmd);
    hk_pre_gfx_overlap_end(cmd, &overlap_scope);
 
    hk_draw_indirect_inner(commandBuffer, draw, 0, 1,

@@ -895,6 +895,87 @@ check_gbuffer_formats_and_empty_clear_pass(void)
    PROC(FreeMemory)(device, dsmem, NULL);
 }
 
+/* Non-aliased storage image cleared while layout-hidden (TRANSFER_DST_OPTIMAL
+ * or COLOR_ATTACHMENT_OPTIMAL) survives an unrelated compute dispatch in the
+ * same command buffer, while a barrier exposing GENERAL makes it load. */
+static void
+check_layout_hidden_storage(void)
+{
+   const VkClearColorValue color = {.uint32 = {7, 0, 0, 1}};
+   const VkImageSubresourceRange range = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                          1};
+
+   context = "layout-hidden STORAGE clear survives unrelated dispatch";
+   VkCommandBuffer a = begin();
+   PROC(CmdClearColorImage)(a, images[STORAGE],
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1,
+                            &range);
+   {
+      const VkImageMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = XFER,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = COLOR,
+         .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = images[STORAGE],
+         .subresourceRange = range,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar,
+      };
+      PROC(CmdPipelineBarrier2)(a, &dep);
+   }
+   dispatch(a);
+   barrier(a, COMPUTE, COLOR);
+   struct hk_cs *cs_ok = pass(a, STORAGE);
+   end(a);
+   SUBMIT(a);
+   expect(cs_ok, 1, 7);
+
+   context = "layout-hidden STORAGE exposed to GENERAL loads after dispatch";
+   VkCommandBuffer b = begin();
+   PROC(CmdClearColorImage)(b, images[STORAGE],
+                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1,
+                            &range);
+   {
+      const VkImageMemoryBarrier2 bar = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = XFER,
+         .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+         .dstStageMask = COMPUTE | COLOR,
+         .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = images[STORAGE],
+         .subresourceRange = range,
+      };
+      const VkDependencyInfo dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &bar,
+      };
+      PROC(CmdPipelineBarrier2)(b, &dep);
+   }
+   dispatch(b);
+   barrier(b, COMPUTE, COLOR);
+   struct hk_cs *cs_exp = pass(b, STORAGE);
+   end(b);
+   SUBMIT(b);
+   expect(cs_exp, 0, 0);
+
+   RELEASE(a, b);
+}
+
 int
 main(void)
 {
@@ -1051,6 +1132,7 @@ main(void)
       PROC(DestroyBuffer)(device, sparse, NULL);
    }
    check_gbuffer_formats_and_empty_clear_pass();
+   check_layout_hidden_storage();
 
    context = "teardown";
    PROC(DestroyPipeline)(device, pipeline, NULL);

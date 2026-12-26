@@ -904,10 +904,13 @@ static void
 hk_queue_write_pre_gfx(struct hk_cmd_buffer *cmd, uint64_t address,
                        uint32_t value)
 {
+   hk_zclear_internal_begin(cmd);
    struct hk_cs *cs =
       hk_cmd_buffer_get_cs_general(cmd, &cmd->current_cs.pre_gfx, true);
-   if (!cs)
+   if (!cs) {
+      hk_zclear_internal_end(cmd);
       return;
+   }
 
    /* Make the producers' counters visible before the availability word, as
     * hk_queue_write() does. */
@@ -918,6 +921,7 @@ hk_queue_write_pre_gfx(struct hk_cmd_buffer *cmd, uint64_t address,
    libagx_write_u32(cmd, agx_1d(1), hk_query_explicit_barrier(dev) | AGX_PREGFX,
                     address, value);
    cmd->state.xfer_global_store_recording = was_global_store;
+   hk_zclear_internal_end(cmd);
    if (!vk_command_buffer_has_error(&cmd->vk) && cmd->current_cs.pre_gfx &&
        cmd->current_cs.pre_gfx->current ==
           cmd->current_cs.pre_gfx->weak_barrier_end)

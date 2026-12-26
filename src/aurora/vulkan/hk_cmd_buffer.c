@@ -5085,6 +5085,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
          hk_render_pack_note_barrier(cmd, pDependencyInfo);
 
       hk_barrier_deferred_clears(cmd, pDependencyInfo);
+      hk_cclear_note_barrier(cmd, pDependencyInfo);
 
       if (cmd->sync.in_pass) {
          hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
@@ -5182,6 +5183,7 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       hk_render_pack_note_barrier(cmd, pDependencyInfo);
 
    hk_barrier_deferred_clears(cmd, pDependencyInfo);
+   hk_cclear_note_barrier(cmd, pDependencyInfo);
 
    if (cmd->sync.in_pass) {
       hk_cdm_flush_deferred_att(cmd, cmd->current_cs.cs);
@@ -15477,9 +15479,11 @@ hk_apply_conditional_rendering(struct hk_cmd_buffer *cmd, uint64_t source,
       return 0;
    }
 
+   hk_zclear_internal_begin(cmd);
    libagx_conditional_render(cmd, agx_1d(1), barrier, output.gpu, source,
                              conditional->address, words,
                              conditional->inverted);
+   hk_zclear_internal_end(cmd);
    return vk_command_buffer_has_error(&cmd->vk) ? 0 : output.gpu;
 }
 
@@ -16092,8 +16096,9 @@ clear_attachment_as_image(struct hk_cmd_buffer *cmd,
    if (!zs && skip_unstored && att->store_op == VK_ATTACHMENT_STORE_OP_STORE &&
        range.baseMipLevel == 0 && range.baseArrayLayer == 0 &&
        layer_count == 1 && !vk_command_buffer_has_error(&cmd->vk)) {
-      hk_cclear_note_clear(cmd, image, clear_fmt,
-                           (const VkClearColorValue *)att->clear_colour, false);
+      hk_cclear_note_clear_ex(cmd, image, clear_fmt,
+                              (const VkClearColorValue *)att->clear_colour,
+                              false, layout_hidden, false, 0, false);
    }
 }
 
@@ -16157,6 +16162,8 @@ hk_render_clears_leave_stale_metadata(const struct hk_device *dev,
              dev, &render->stencil_att, VK_IMAGE_ASPECT_STENCIL_BIT,
              skip_unstored);
 }
+
+static bool hk_deferred_clear_image_is_non_aliased(const struct hk_image *image);
 
 static bool
 hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
@@ -16913,6 +16920,16 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
    if (cmd->state.deferred_clear_count == HK_MAX_DEFERRED_CLEARS)
       hk_flush_deferred_clears(cmd);
 
+   struct hk_device *dev =
+      cmd->vk.base.device ? hk_cmd_buffer_device(cmd) : NULL;
+   uint64_t cclear_alias_gen = 0;
+   bool cclear_alias_gen_valid = false;
+   if (layout_hidden && aspects == VK_IMAGE_ASPECT_COLOR_BIT && dev) {
+      cclear_alias_gen =
+         __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST);
+      cclear_alias_gen_valid = hk_deferred_clear_image_is_non_aliased(image);
+   }
+
    struct hk_deferred_clear *slot =
       &cmd->state.deferred_clear[cmd->state.deferred_clear_count++];
    *slot = (struct hk_deferred_clear){
@@ -16928,6 +16945,10 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
       .zclear_tainted = cmd->state.conditional.active || cmd->in_meta ||
                         cmd->sync.brl_transition_active,
       .zclear_exposed = false,
+      .cclear_exposed = false,
+      .cclear_hidden_shader = false,
+      .cclear_alias_gen_valid = cclear_alias_gen_valid,
+      .cclear_alias_gen = cclear_alias_gen,
       .vdm_cs = vdm_cs,
    };
    if (from_gfx && gfx_dep)
@@ -16986,6 +17007,8 @@ hk_deferred_clear_record_render(struct hk_cmd_buffer *cmd,
       e->zclear_tainted = cmd->state.conditional.active || cmd->in_meta ||
                           cmd->sync.brl_transition_active;
       e->zclear_exposed = false;
+      e->cclear_exposed = false;
+      e->cclear_hidden_shader = false;
       if (!cs) {
          memmove(e, e + 1,
                  (--cmd->state.deferred_clear_count - i) * sizeof(*e));
@@ -17243,7 +17266,9 @@ hk_deferred_clear_note_barrier(struct hk_cmd_buffer *cmd,
                 e->base_array_layer - b->subresourceRange.baseArrayLayer <
                    b_layers);
             if (mip_overlaps && layer_overlaps) {
-               if (layout_exposed)
+               if (layout_exposed ||
+                   b->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                   b->srcQueueFamilyIndex != b->dstQueueFamilyIndex)
                   e->layout_hidden = false;
                if (b->srcQueueFamilyIndex != b->dstQueueFamilyIndex) {
                   e->att_layout_only = false;
@@ -18330,8 +18355,12 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
          if (!e->zclear_tainted && e->base_mip_level == 0 &&
              !vk_command_buffer_has_error(&cmd->vk)) {
             if (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
-               hk_cclear_note_clear(cmd, e->image, clear_fmt, &e->value.color,
-                                    e->zclear_exposed);
+               hk_cclear_note_clear_ex(cmd, e->image, clear_fmt,
+                                       &e->value.color, e->cclear_exposed,
+                                       e->layout_hidden,
+                                       e->cclear_hidden_shader,
+                                       e->cclear_alias_gen,
+                                       e->cclear_alias_gen_valid);
             } else {
                hk_zclear_note_clear_aspect(cmd, e->image, e->aspects,
                                            e->base_array_layer, 1,
@@ -18427,8 +18456,11 @@ hk_flush_deferred_clear_entries(struct hk_cmd_buffer *cmd, const char *why,
       if (!e->zclear_tainted && e->base_mip_level == 0 &&
           !vk_command_buffer_has_error(&cmd->vk)) {
          if (e->aspects == VK_IMAGE_ASPECT_COLOR_BIT) {
-            hk_cclear_note_clear(cmd, e->image, clear_fmt, &e->value.color,
-                                 e->zclear_exposed);
+            hk_cclear_note_clear_ex(cmd, e->image, clear_fmt, &e->value.color,
+                                    e->cclear_exposed, e->layout_hidden,
+                                    e->cclear_hidden_shader,
+                                    e->cclear_alias_gen,
+                                    e->cclear_alias_gen_valid);
          } else {
             hk_zclear_note_clear_aspect(cmd, e->image, e->aspects,
                                         e->base_array_layer, 1,
