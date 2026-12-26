@@ -38,7 +38,7 @@
  *   caches are tagged by virtual address, hk_pack_runs() passes
  *   hk_cdm_alias_scope(dev) to the boundary and tail flushes so aliased
  *   mappings get the memory-scoped form. G18G launches each end in an inline
- *   flags=5 strong flush and hk_pack_runs() caps runs at HK_G18_BATCH_LAUNCHES
+ *   flags=5 strong flush and hk_pack_runs() caps runs at HK_AGX3D_BATCH_LAUNCHES
  *   while combining g18_compute_resources.
  */
 static size_t

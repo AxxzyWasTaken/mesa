@@ -1348,7 +1348,7 @@ test_g18g_timestamp_query_copy_split(void)
 }
 
 /* Final stream-list test: hk_cmd_buffer_merge_control_streams() merges
- * ordinary adjacent G18G compute streams up to HK_G18_BATCH_LAUNCHES, while
+ * ordinary adjacent G18G compute streams up to HK_AGX3D_BATCH_LAUNCHES, while
  * preserving mandatory boundaries from HOST-access barriers and
  * FULLCDMBARRIER (including through an earlier merge into the preceding
  * stream). */
@@ -1375,12 +1375,12 @@ test_g18g_merge_control_streams_preserves_barrier_splits(void)
    /* 1. Control: two ordinary adjacent G18G streams (63 + 1 launches) merge. */
    fixture_init(&f, AGX_CHIP_G18G, 18, 0);
    list_inithead(&f.cmd.control_streams);
-   alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, HK_G18_BATCH_LAUNCHES - 1);
+   alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, HK_AGX3D_BATCH_LAUNCHES - 1);
    alloc_g18g_cdm_cs(&f.cmd, buf_b, sizeof(buf_b), 64, 1);
    hk_cmd_buffer_merge_control_streams(&f.cmd);
    assert(list_length(&f.cmd.control_streams) == 1);
    struct hk_cs *only = list_first_entry(&f.cmd.control_streams, struct hk_cs, node);
-   assert(only->stats.cmds == HK_G18_BATCH_LAUNCHES);
+   assert(only->stats.cmds == HK_AGX3D_BATCH_LAUNCHES);
    destroy_all_control_streams(&f.cmd);
    fixture_fini(&f);
 
@@ -1428,7 +1428,7 @@ test_g18g_merge_control_streams_preserves_barrier_splits(void)
    /* 5. Launch cap still splits 63 + 2 launches. */
    fixture_init(&f, AGX_CHIP_G18G, 18, 0);
    list_inithead(&f.cmd.control_streams);
-   alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, HK_G18_BATCH_LAUNCHES - 1);
+   alloc_g18g_cdm_cs(&f.cmd, buf_a, sizeof(buf_a), 64, HK_AGX3D_BATCH_LAUNCHES - 1);
    alloc_g18g_cdm_cs(&f.cmd, buf_b, sizeof(buf_b), 64, 2);
    hk_cmd_buffer_merge_control_streams(&f.cmd);
    assert(list_length(&f.cmd.control_streams) == 2);

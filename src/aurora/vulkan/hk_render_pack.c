@@ -3648,7 +3648,7 @@ hk_render_pack_pre_cs_plan(const struct hk_device *dev,
                                                      alias_scope) &&
              pre_cs[j].sync.heap_slot == pre_cs[i].sync.heap_slot &&
              (!res_ref || rpack_pre_cs_resources_compatible(res_ref, &pre_cs[j]))) {
-         if (g18_res && group_cmds + pre_cs[j].stats.cmds > HK_G18_BATCH_LAUNCHES)
+         if (g18_res && group_cmds + pre_cs[j].stats.cmds > HK_AGX3D_BATCH_LAUNCHES)
             break;
          const uint32_t next_wg =
             MAX2(max_wg, pre_cs[j].m5_max_workgroup_threads);
@@ -3903,7 +3903,7 @@ hk_render_pack_pre_cs_coalesce(
          merged.sync.dep_ta[HK_SYNC_CDM].cut =
             max_cut_ta_old >= 0 ? &pre_cs[pre_map[max_cut_ta_old]] : NULL;
          if (agx_g18_compute_resources(&dev->dev) &&
-             merged.stats.cmds >= HK_G18_BATCH_LAUNCHES)
+             merged.stats.cmds >= HK_AGX3D_BATCH_LAUNCHES)
             merged.g18_dispatch_sealed = true;
 
          pre_cs[new_n] = merged;

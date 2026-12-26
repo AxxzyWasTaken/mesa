@@ -259,7 +259,7 @@ agx3_opt_pair_mov_imm16(agx_context *ctx, unsigned demand_cap)
    if (enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C)
       return false;
 
-   const bool is_g18g = agx_is_g18g(&ctx->key->dev);
+   const bool is_g18g = agx_is_agx3d(&ctx->key->dev);
    if (is_g18g && ctx->out && ctx->out->uses_ray_traversal)
       return false;
 

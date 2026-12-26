@@ -82,7 +82,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
    const size_t tail_B = hk_root_descriptor_offset(set_dynamic_buffer_start);
    const size_t dyn_sizes_off_B =
       hk_root_descriptor_offset(dynamic_buffer_sizes);
-   const size_t g16_off_B = hk_root_descriptor_offset(g16_host_unif);
+   const size_t g16_off_B = hk_root_descriptor_offset(host_unif);
    static_assert(hk_root_descriptor_offset(set_dynamic_buffer_start) <=
                     hk_root_descriptor_offset(dynamic_buffer_sizes),
                  "set_dynamic_buffer_start must precede dynamic_buffer_sizes");

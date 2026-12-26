@@ -38,7 +38,7 @@ hk_files = files(
   'hk_nir_fs2cs.c',
   'hk_nir_single_instance.c',
   'hk_nir_single_instance.h',
-  'hk_g16_host_use.c',
+  'hk_host_unif.c',
   'hk_cmd_meta.c',
   'hk_cmd_trace_rays.c',
   'hk_cmd_pool.c',
@@ -154,7 +154,7 @@ hk_files = files(
   'hk_execution_allowance.h',
   'hk_gpu_waits.c',
   'hk_gpu_waits.h',
-  'hk_g18_batch.h',
+  'hk_agx3d_batch.h',
   'hk_pack.c',
   'hk_pack.h',
   'hk_render_pack.c',
@@ -401,8 +401,8 @@ if with_tests
     include_directories : [include_directories('.'), inc_include, inc_src],
     dependencies : [idep_nir, idep_mesautil, idep_agx_pack]), suite : ['asahi'])
 
-  test('hk_g16_host_use', executable('hk_g16_host_use_test',
-    files('tests/test-hk-g16-host-use.c', 'hk_g16_host_use.c'),
+  test('hk_host_unif', executable('hk_host_unif_test',
+    files('tests/test-hk-host-unif.c', 'hk_host_unif.c'),
     include_directories : [include_directories('.'), inc_include, inc_src,
                            inc_asahi],
     dependencies : [idep_nir, idep_mesautil, dep_m]),

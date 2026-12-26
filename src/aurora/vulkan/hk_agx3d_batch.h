@@ -9,8 +9,8 @@
  * (the DRM-shim runtime tests link only libvulkan) can still derive
  * boundary sizes from it.
  */
-#ifndef HK_G18_BATCH_H
-#define HK_G18_BATCH_H
+#ifndef HK_AGX3D_BATCH_H
+#define HK_AGX3D_BATCH_H
 
 /* G18G: most dependent compute launches share one CDM stream (one
  * submit, one fence; hk_dispatch_g17g_native(), merge_control_streams(),
@@ -40,6 +40,6 @@
  * G18_RECOVERY_PB or G18_APP_JOB_FAILED lines in the kernel log
  * (receipts/2026-12-18-g18g-batch256-decode-abba.md).
  */
-#define HK_G18_BATCH_LAUNCHES 256u
+#define HK_AGX3D_BATCH_LAUNCHES 256u
 
 #endif

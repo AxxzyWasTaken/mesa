@@ -458,7 +458,7 @@ TEST(DceDeviceLoad, NarrowsAgx3TextureSampleAndLoadAndGuardsNegatives)
       agx_shader_info info;
       agx_builder *b = make_agx3c_cs_builder(mem, &key, &info);
       agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
-      ASSERT_TRUE(agx_is_g18g(&key.dev));
+      ASSERT_TRUE(agx_is_agx3d(&key.dev));
       agx_context *ctx = b->shader;
 
       agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);

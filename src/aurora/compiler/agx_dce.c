@@ -58,7 +58,7 @@ agx_vector_load_can_narrow(const agx_context *ctx, const agx_instr *I,
          return false;
       if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
           !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            !agx_is_g18g(&ctx->key->dev)))
+            !agx_is_agx3d(&ctx->key->dev)))
          return false;
       if (I->sparse || I->query_lod || I->shadow ||
           I->gather != AGX_GATHER_NONE)

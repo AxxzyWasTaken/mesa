@@ -223,7 +223,7 @@ compute_ssa_bank_limits(const agx_context *ctx, uint16_t *limits,
    const enum agx_isa_encoding enc = ctx->key->dev.encoding;
    const bool is_agx3b = enc == AGX_ISA_ENCODING_AGX3B;
    const bool is_agx3c = enc == AGX_ISA_ENCODING_AGX3C;
-   const bool is_g18g = agx_is_g18g(&ctx->key->dev);
+   const bool is_g18g = agx_is_agx3d(&ctx->key->dev);
    const unsigned tex_limit = is_g18g ? 64u : 128u;
    const unsigned tile_limit =
       is_agx3b ? agx3_tile_store_bank((agx_context *)ctx) : UINT16_MAX;
@@ -735,7 +735,7 @@ licm_analysis_init(struct licm_analysis *an, agx_context *ctx,
    bool need_banks =
       ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) && an->alloc > 0 &&
       !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-        !agx_is_g18g(&ctx->key->dev) && !ctx->agx3_mrt_tile_ops_ordered &&
+        !agx_is_agx3d(&ctx->key->dev) && !ctx->agx3_mrt_tile_ops_ordered &&
         file_regs <= 128u);
 
    if (need_banks) {

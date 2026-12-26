@@ -25,7 +25,7 @@
 #define HK_M5_CDM_ROOT_SIZE   16384u
 
 /* G18G has no grounded CDM stream link (AGX_RECORD_CDM_STREAM_LINK is unset),
- * so a single CDM root must fit a full HK_G18_BATCH_LAUNCHES (256) batch of
+ * so a single CDM root must fit a full HK_AGX3D_BATCH_LAUNCHES (256) batch of
  * 44-48 B launches plus the 0x2000 dispatch reservation, link margin, and
  * HK_CS_SPACE_PADDING (~22.5 KiB total) without attempting a chunk link.
  * 32 KiB halves G18G CDM root allocation from 64 KiB (packing two roots per

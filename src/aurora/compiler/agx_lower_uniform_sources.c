@@ -2669,7 +2669,7 @@ agx_lower_uniform_sources(agx_context *ctx)
           * available, rather than asking the late parallel-copy pass to
           * encode an unwitnessed uniform-to-half move. */
          const bool copy_g18g_half_export =
-            agx_is_g18g(&ctx->key->dev) && I->op == AGX_OPCODE_EXPORT &&
+            agx_is_agx3d(&ctx->key->dev) && I->op == AGX_OPCODE_EXPORT &&
             I->src[s].size == AGX_SIZE_16;
          /* Register allocation lowers collects to parallel copies (mov1).
           * Keep already-uniform aligned 32-bit sources directly in the collect
@@ -2773,7 +2773,7 @@ agx_lower_uniform_sources(agx_context *ctx)
             if (reused)
                continue;
             if ((ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
-                 agx_is_g18g(&ctx->key->dev)) &&
+                 agx_is_agx3d(&ctx->key->dev)) &&
                 idx.size == AGX_SIZE_16) {
                /* Native uniform copies fetch an aligned word. Extract the
                 * requested half through an SSA split, so RA can coalesce

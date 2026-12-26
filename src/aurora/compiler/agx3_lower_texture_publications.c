@@ -964,7 +964,7 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
        ctx->is_preamble)
       return false;
 
-   const bool is_g18g = agx_is_g18g(&ctx->key->dev);
+   const bool is_g18g = agx_is_agx3d(&ctx->key->dev);
    if (is_g18g && zero_only)
       return false;
 
@@ -1554,7 +1554,7 @@ agx3_lower_scalar_texture_publications(agx_context *ctx)
    const bool m5 = ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C;
    const bool compute = ctx->stage == MESA_SHADER_COMPUTE;
    if ((!m5 && ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B) ||
-       agx_is_g18g(&ctx->key->dev) ||
+       agx_is_agx3d(&ctx->key->dev) ||
        (ctx->stage != MESA_SHADER_FRAGMENT && !compute) ||
        ctx->is_preamble || !ctx->alloc)
       return false;
@@ -1988,7 +1988,7 @@ cleanup_single_use_texture_publications(agx_context *ctx, bool include_direct)
 {
    const enum agx_isa_encoding enc = ctx->key->dev.encoding;
    if ((enc != AGX_ISA_ENCODING_AGX3B &&
-        !(enc == AGX_ISA_ENCODING_AGX3C && !agx_is_g18g(&ctx->key->dev))) ||
+        !(enc == AGX_ISA_ENCODING_AGX3C && !agx_is_agx3d(&ctx->key->dev))) ||
        (ctx->stage != MESA_SHADER_FRAGMENT &&
         ctx->stage != MESA_SHADER_COMPUTE) ||
        ctx->is_preamble)
@@ -2053,7 +2053,7 @@ cleanup_single_use_texture_publications(agx_context *ctx, bool include_direct)
                continue;
             const bool cleanup_ok =
                (enc == AGX_ISA_ENCODING_AGX3C &&
-                !agx_is_g18g(&ctx->key->dev)) ||
+                !agx_is_agx3d(&ctx->key->dev)) ||
                (include_direct && enc == AGX_ISA_ENCODING_AGX3B) ||
                agx_is_reg_layer_array_publication(pub);
             if (!cleanup_ok)
@@ -2175,7 +2175,7 @@ agx3_fuse_fma_texture_publications(agx_context *ctx)
 {
    const enum agx_isa_encoding enc = ctx->key->dev.encoding;
    if ((enc != AGX_ISA_ENCODING_AGX3B &&
-        !(enc == AGX_ISA_ENCODING_AGX3C && !agx_is_g18g(&ctx->key->dev))) ||
+        !(enc == AGX_ISA_ENCODING_AGX3C && !agx_is_agx3d(&ctx->key->dev))) ||
        (ctx->stage != MESA_SHADER_FRAGMENT &&
         ctx->stage != MESA_SHADER_COMPUTE) ||
        ctx->is_preamble || !ctx->alloc ||
@@ -2449,7 +2449,7 @@ inline_staging_consumer(const agx_context *ctx, const agx_instr *I)
       return false;
 
    if (I->op == AGX_OPCODE_IMAGE_WRITE) {
-      const bool g18g = agx_is_g18g(&ctx->key->dev);
+      const bool g18g = agx_is_agx3d(&ctx->key->dev);
       const bool g18g_fmt =
          !g18g || I->format == AGX_FORMAT_I32 || I->format == AGX_FORMAT_I8 ||
          I->format == AGX_FORMAT_U8NORM;
@@ -2464,7 +2464,7 @@ inline_staging_consumer(const agx_context *ctx, const agx_instr *I)
    }
 
    if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
-      const bool g18g = agx_is_g18g(&ctx->key->dev);
+      const bool g18g = agx_is_agx3d(&ctx->key->dev);
       if (g18g && I->dim == AGX_DIM_2D_ARRAY &&
           ((I->offset && !I->offset_xyz) ||
            I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN ||
@@ -2567,7 +2567,7 @@ agx3_fuse_inline_staging(agx_context *ctx)
             continue;
 
          const bool is_write = consumer->op == AGX_OPCODE_IMAGE_WRITE;
-         const bool g18g_one = is_write && agx_is_g18g(&ctx->key->dev) &&
+         const bool g18g_one = is_write && agx_is_agx3d(&ctx->key->dev) &&
                                consumer->format == AGX_FORMAT_I32 &&
                                consumer->dim == AGX_DIM_2D;
          const unsigned ncomps =

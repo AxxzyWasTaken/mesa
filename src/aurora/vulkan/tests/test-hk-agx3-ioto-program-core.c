@@ -2,7 +2,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include "hk_agx3_ioto_program_core.h"
-#include "hk_agx3b_patch.h"
+#include "hk_ioto_patch.h"
 #include "aurora/compiler/agx3_compute_program.h"
 
 #include "aurora/lib/agx3b_grid_helper_core.h"
@@ -2712,8 +2712,8 @@ test_g17p_largest_vertex_loader(void)
          static struct agx3_g17p_graphics_program_template t;
          CHECK(hk_agx3_g17p_graphics_program_template_generate(chips[c], &desc,
                                                                &t));
-         struct hk_g17p_patch_plan plan;
-         CHECK(hk_g17p_patch_plan_init(&plan, ranges, ARRAY_SIZE(ranges),
+         struct hk_ioto_patch_plan plan;
+         CHECK(hk_ioto_patch_plan_init(&plan, ranges, ARRAY_SIZE(ranges),
                                        t.relocations, t.relocation_count,
                                        t.program.length, independent));
          CHECK(plan.reloc_count >= ARRAY_SIZE(ranges));
@@ -2728,10 +2728,10 @@ test_g17p_largest_vertex_loader(void)
          static struct agx3_g17p_graphics_program_template expected;
          CHECK(hk_agx3_g17p_graphics_program_template_generate(
             chips[c], &moved_desc, &expected));
-         const bool fits = hk_g17p_patch_plan_fits(&plan, moved);
+         const bool fits = hk_ioto_patch_plan_fits(&plan, moved);
          CHECK(fits || !independent);
          if (fits) {
-            hk_g17p_patch_plan_apply(&plan, moved, t.program.bytes);
+            hk_ioto_patch_plan_apply(&plan, moved, t.program.bytes);
             CHECK(t.program.length == expected.program.length &&
                   !memcmp(t.program.bytes, expected.program.bytes,
                           t.program.length));
@@ -2796,8 +2796,8 @@ test_g17p_patchable_mask_and_plan(void)
       CHECK(t_mask.relocation_count == 5);
       CHECK(t_mask.program.length < t_glob.program.length);
 
-      struct hk_g17p_patch_plan plan;
-      CHECK(hk_g17p_patch_plan_init_mask(
+      struct hk_ioto_patch_plan plan;
+      CHECK(hk_ioto_patch_plan_init_mask(
          &plan, ranges, ARRAY_SIZE(ranges), t_mask.relocations,
          t_mask.relocation_count, t_mask.program.length, ind_mask));
       CHECK(plan.shared);
@@ -2820,8 +2820,8 @@ test_g17p_patchable_mask_and_plan(void)
       moved[7].address = UINT64_C(0x34000000100);
       moved[8].address = UINT64_C(0x56000000200);
 
-      CHECK(hk_g17p_patch_plan_fits(&plan, moved));
-      hk_g17p_patch_plan_apply(&plan, moved, t_mask.program.bytes);
+      CHECK(hk_ioto_patch_plan_fits(&plan, moved));
+      hk_ioto_patch_plan_apply(&plan, moved, t_mask.program.bytes);
 
       struct hk_agx3_g17p_graphics_program_desc moved_desc = mask_desc;
       moved_desc.uniform_ranges = moved;
@@ -2834,7 +2834,7 @@ test_g17p_patchable_mask_and_plan(void)
 
       /* Breaking a static cluster's relative offset must be rejected. */
       moved[1].address += UINT64_C(0x100000);
-      CHECK(!hk_g17p_patch_plan_fits(&plan, moved));
+      CHECK(!hk_ioto_patch_plan_fits(&plan, moved));
    }
    return 0;
 }

@@ -1886,7 +1886,7 @@ TEST(SharedByteOffsets, G13xDynamicByteOffset)
                                .align_mul = 1)
             : nir_def_as_intrinsic(nir_load_shared(&b, 1, c.bits, offset,
                                                     .align_mul = 1));
-         EXPECT_EQ(agx_nir_opt_g13x_shared_offsets(b.shader), c.fold);
+         EXPECT_EQ(agx_nir_opt_shared_offsets(b.shader), c.fold);
          EXPECT_EQ(nir_intrinsic_base(intr), c.fold ? c.add : 0);
          if (c.fold) {
             nir_def *base = nir_get_io_offset_src(intr)->ssa;
@@ -1912,12 +1912,12 @@ TEST(SharedByteOffsets, G13xFixedByteOffset)
       nir_intrinsic_instr *store =
          nir_store_shared(&b, value, offset, .align_mul = 4);
       bool fold = bytes > 0 && bytes % 16 == 0;
-      EXPECT_EQ(agx_nir_opt_g13x_shared_offsets(b.shader), fold);
+      EXPECT_EQ(agx_nir_opt_shared_offsets(b.shader), fold);
       for (auto *intr : {nir_def_as_intrinsic(value), store}) {
          EXPECT_EQ(nir_intrinsic_base(intr), fold ? bytes : 0);
          EXPECT_EQ(nir_src_as_uint(*nir_get_io_offset_src(intr)), fold ? 0 : bytes);
       }
-      EXPECT_FALSE(agx_nir_opt_g13x_shared_offsets(b.shader));
+      EXPECT_FALSE(agx_nir_opt_shared_offsets(b.shader));
       nir_validate_shader(b.shader, "G13X fixed byte offset");
       ralloc_free(b.shader);
    }
@@ -1951,7 +1951,7 @@ TEST(SharedByteOffsets, G13xWiden16x2Load)
                                       .align_mul = c.align_mul);
       nir_store_global(&b, pair, nir_imm_int64(&b, 0), .align_mul = 4);
 
-      EXPECT_EQ(agx_nir_opt_g13x_shared_offsets(b.shader), c.expect_progress);
+      EXPECT_EQ(agx_nir_opt_shared_offsets(b.shader), c.expect_progress);
       nir_opt_dce(b.shader);
 
       unsigned load32 = 0, load16 = 0;
@@ -1996,7 +1996,7 @@ TEST(SharedByteOffsets, G13xDeepBitwiseTermBound)
       nir_def_as_intrinsic(nir_load_shared(&b, 1, 32, offset, .align_mul = 4));
    nir_store_global(&b, &load->def, nir_imm_int64(&b, 0), .align_mul = 4);
 
-   EXPECT_TRUE(agx_nir_opt_g13x_shared_offsets(b.shader));
+   EXPECT_TRUE(agx_nir_opt_shared_offsets(b.shader));
    EXPECT_EQ(nir_intrinsic_base(load), 64);
    nir_validate_shader(b.shader, "G13X deep bitwise bound result");
    ralloc_free(b.shader);
@@ -4066,7 +4066,7 @@ TEST(SharedByteOffsets, MultiFunctionRangeCacheIsolation)
       nir_validate_shader(b1.shader, "multi-fn before");
 
       if (test_g13x)
-         EXPECT_TRUE(agx_nir_opt_g13x_shared_offsets(b1.shader));
+         EXPECT_TRUE(agx_nir_opt_shared_offsets(b1.shader));
       else
          EXPECT_TRUE(agx_nir_opt_shared_byte_offsets(b1.shader));
       nir_validate_shader(b1.shader, "multi-fn after");

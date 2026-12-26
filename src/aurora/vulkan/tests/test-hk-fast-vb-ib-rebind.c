@@ -537,7 +537,7 @@ test_vb_rebinds_and_rollback(void)
 
    const uint64_t p0 = hk_upload_usc_words(cmd, hw_vs, &f.linked_vs);
    CHECK(p0 != 0 && cmd->vk.record_result == VK_SUCCESS);
-   const struct hk_g17p_gfx_loader *const initial_loader = gfx->g17p_ioto[0].loader;
+   const struct hk_ioto_gfx_loader *const initial_loader = gfx->g17p_ioto[0].loader;
    CHECK(initial_loader != NULL);
 
    /* Prepare bypass template: must promote shared loader to independent loader
@@ -570,7 +570,7 @@ test_vb_rebinds_and_rollback(void)
    const uint32_t saved_main_off = cmd->uploader.main.offset;
    const uint32_t saved_ioto_cur = cmd->ioto.cursor;
    struct hk_descriptor_state saved_desc = *desc;
-   struct hk_g17p_graphics_ioto_cache_entry saved_ioto = gfx->g17p_ioto[0];
+   struct hk_graphics_ioto_cache_entry saved_ioto = gfx->g17p_ioto[0];
    memcpy(desc->root.draw.attrib_base, exp_base1, sizeof(exp_base1));
    memcpy(desc->root.draw.attrib_clamps, exp_clamp1, sizeof(exp_clamp1));
    hk_root_mark_vb_dirty(desc, true, true);

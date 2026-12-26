@@ -618,10 +618,10 @@ hk_generated_begin_gfx_tokens(struct hk_cmd_buffer *cmd,
    if (push_dwords) {
       /* On native AGX3 chips without graphics preambles (G16G), fragment
        * linking may have host-evaluated uniforms from CPU push constants
-       * (linked_fs->g16_host.n_out > 0). Only invalidate linked FS when the
-       * bound linked program actually uses g16_host. */
+       * (linked_fs->host_unif.n_out > 0). Only invalidate linked FS when the
+       * bound linked program actually uses host_unif. */
       if (gfx->linked[MESA_SHADER_FRAGMENT] &&
-          gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out) {
+          gfx->linked[MESA_SHADER_FRAGMENT]->host_unif.n_out) {
          gfx->fast_link_fs.valid = false;
          gfx->linked_dirty |= BITFIELD_BIT(MESA_SHADER_FRAGMENT);
       }

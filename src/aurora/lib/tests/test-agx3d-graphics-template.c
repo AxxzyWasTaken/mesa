@@ -21,7 +21,7 @@
 #include "aurora/compiler/agx3_graphics_program.h"
 #include "aurora/compiler/agx3_reencode_cache.h"
 #include "aurora/lib/agx_ioto_state_core.h"
-#include "aurora/vulkan/hk_agx3b_patch.h"
+#include "aurora/vulkan/hk_ioto_patch.h"
 #include "util/ralloc.h"
 
 #define CHECK(x)                                                               \
@@ -135,17 +135,17 @@ main(void)
 
          /* The template, from the first draw's addresses */
          struct agx3_g17p_graphics_program_template composed;
-         struct hk_g17p_patch_plan plan;
-         unsigned offsets[2 * HK_G17P_PATCH_MAX_RELOCS];
+         struct hk_ioto_patch_plan plan;
+         unsigned offsets[2 * HK_IOTO_PATCH_MAX_RELOCS];
          const char *why = NULL;
          unsigned at = 0;
          CHECK(agx3_g18g_graphics_program_template_generate(&desc, &composed));
-         CHECK(hk_g17p_patch_plan_init(&plan, ranges, range_count,
+         CHECK(hk_ioto_patch_plan_init(&plan, ranges, range_count,
                                        composed.relocations,
                                        composed.relocation_count,
                                        composed.program.length, true));
          const unsigned count =
-            hk_g17p_patch_plan_ldimms(&plan, NULL, offsets, NULL);
+            hk_ioto_patch_plan_ldimms(&plan, NULL, offsets, NULL);
          struct agx3_reencode_template *t = agx3_reencode_template_create(
             mem, &composed.program, &ioto, offsets, count, &why, &at);
          CHECK(t);
@@ -158,16 +158,16 @@ main(void)
             const unsigned class = k / 100;
             for (unsigned i = 0; i < range_count; ++i)
                ranges[i].address = address(class, k % 100, i, range_count);
-            if (!hk_g17p_patch_plan_fits(&plan, ranges)) {
+            if (!hk_ioto_patch_plan_fits(&plan, ranges)) {
                ++unfit;
                continue;
             }
 
             struct agx3_g17p_graphics_program full, patched;
-            uint32_t immediates[2 * HK_G17P_PATCH_MAX_RELOCS];
+            uint32_t immediates[2 * HK_IOTO_PATCH_MAX_RELOCS];
             CHECK(generate_full(&desc, &full));
             CHECK(agx3_reencode_program(&full, &ioto, &why, &at));
-            hk_g17p_patch_plan_ldimms(&plan, ranges, NULL, immediates);
+            hk_ioto_patch_plan_ldimms(&plan, ranges, NULL, immediates);
             memset(&patched, 0xa5, sizeof(patched));
             patched.length = 0x5a5au;
             const struct agx3_g17p_graphics_program before = patched;
@@ -209,25 +209,25 @@ main(void)
                                                .shader_gprs = 16};
       struct agx3_g17p_graphics_program_template composed;
       struct agx3_g17p_graphics_program patched, full;
-      struct hk_g17p_patch_plan plan;
-      unsigned offsets[2 * HK_G17P_PATCH_MAX_RELOCS];
-      uint32_t immediates[2 * HK_G17P_PATCH_MAX_RELOCS];
+      struct hk_ioto_patch_plan plan;
+      unsigned offsets[2 * HK_IOTO_PATCH_MAX_RELOCS];
+      uint32_t immediates[2 * HK_IOTO_PATCH_MAX_RELOCS];
       const char *why = NULL;
       unsigned at = 0;
       CHECK(agx3_g18g_graphics_program_template_generate(&desc, &composed));
-      CHECK(hk_g17p_patch_plan_init(&plan, ranges, 3, composed.relocations,
+      CHECK(hk_ioto_patch_plan_init(&plan, ranges, 3, composed.relocations,
                                     composed.relocation_count,
                                     composed.program.length, true));
       const unsigned count =
-         hk_g17p_patch_plan_ldimms(&plan, NULL, offsets, NULL);
+         hk_ioto_patch_plan_ldimms(&plan, NULL, offsets, NULL);
       struct agx3_reencode_template *t = agx3_reencode_template_create(
          mem, &composed.program, &ioto, offsets, count, &why, &at);
       CHECK(t);
       CHECK(agx3_reencode_template_fast_ldimms(t) == count);
       ldimms += count;
       ranges[1].address = UINT64_C(0x20000000400);
-      CHECK(hk_g17p_patch_plan_fits(&plan, ranges));
-      hk_g17p_patch_plan_ldimms(&plan, ranges, NULL, immediates);
+      CHECK(hk_ioto_patch_plan_fits(&plan, ranges));
+      hk_ioto_patch_plan_ldimms(&plan, ranges, NULL, immediates);
       CHECK(agx3_reencode_template_emit(t, immediates, &patched));
       CHECK(generate_full(&desc, &full));
       CHECK(agx3_reencode_program(&full, &ioto, &why, &at));
@@ -239,7 +239,7 @@ main(void)
       CHECK(!agx3_reencode_template_emit(t, immediates, NULL));
    }
 
-   /* Unified hk_g17p_patch_reloc AGX3D verbatim patching matches full
+   /* Unified hk_ioto_patch_reloc AGX3D verbatim patching matches full
     * transcode byte-for-byte across low/high 48-bit address variations. */
    {
       struct agx3_ioto_uniform_range synth[2] = {
@@ -260,16 +260,16 @@ main(void)
       const struct agx3_transcode_ioto ioto = {.api_program = true,
                                                .shader_gprs = 16};
       struct agx3_g17p_graphics_program_template composed;
-      struct hk_g17p_patch_plan plan;
+      struct hk_ioto_patch_plan plan;
       CHECK(agx3_g18g_graphics_program_template_generate(&desc, &composed));
-      CHECK(hk_g17p_patch_plan_init(&plan, synth, 2, composed.relocations,
+      CHECK(hk_ioto_patch_plan_init(&plan, synth, 2, composed.relocations,
                                     composed.relocation_count,
                                     composed.program.length, true));
       struct util_dynarray code;
       util_dynarray_init(&code, NULL);
       memcpy(util_dynarray_grow_bytes(&code, 1, composed.program.length),
              composed.program.bytes, composed.program.length);
-      unsigned tr_offs[2 * HK_G17P_PATCH_MAX_RELOCS];
+      unsigned tr_offs[2 * HK_IOTO_PATCH_MAX_RELOCS];
       for (unsigned r = 0; r < composed.relocation_count; ++r) {
          tr_offs[2 * r] = composed.relocations[r].offset;
          tr_offs[2 * r + 1] = composed.relocations[r].offset +
@@ -294,7 +294,7 @@ main(void)
          plan.relocs[r].dest[0] = hi_off;
          plan.relocs[r].dest[1] = 0;
          plan.relocs[r].short_mask =
-            HK_G17P_RELOC_AGX3D | HK_G17P_RELOC_AGX3D_HI_16;
+            HK_IOTO_RELOC_AGX3D | HK_IOTO_RELOC_AGX3D_HI_16;
          plan.short_relocs[plan.short_count++] = (uint8_t)r;
       }
       /* Fits arbitrary 48-bit VAs including lo==0 and hi==0xffff; refuses >48-bit. */
@@ -302,22 +302,22 @@ main(void)
          {.start_halfs = 0, .size_halfs = 4, .address = UINT64_C(0x001500000000)},
          {.start_halfs = 8, .size_halfs = 4, .address = UINT64_C(0xffff12345678)},
       };
-      CHECK(hk_g17p_patch_plan_fits(&plan, targets));
+      CHECK(hk_ioto_patch_plan_fits(&plan, targets));
       struct agx3_ioto_uniform_range too_high[2] = {
          {.start_halfs = 0, .size_halfs = 4, .address = UINT64_C(0x1000000000000)},
          {.start_halfs = 8, .size_halfs = 4, .address = UINT64_C(0x1000200000)},
       };
-      CHECK(!hk_g17p_patch_plan_fits(&plan, too_high));
+      CHECK(!hk_ioto_patch_plan_fits(&plan, too_high));
 
       /* Verify byte-exact match against full transcode for typical 48-bit VAs. */
       struct agx3_ioto_uniform_range real[2] = {
          {.start_halfs = 0, .size_halfs = 4, .address = UINT64_C(0x0022abcd0040)},
          {.start_halfs = 8, .size_halfs = 4, .address = UINT64_C(0x0045dead0080)},
       };
-      CHECK(hk_g17p_patch_plan_fits(&plan, real));
+      CHECK(hk_ioto_patch_plan_fits(&plan, real));
       uint8_t patched_bytes[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
       memcpy(patched_bytes, code.data, code.size);
-      hk_g17p_patch_plan_apply(&plan, real, patched_bytes);
+      hk_ioto_patch_plan_apply(&plan, real, patched_bytes);
       desc.uniform_ranges = real;
       struct agx3_g17p_graphics_program full;
       CHECK(generate_full(&desc, &full));
@@ -329,7 +329,7 @@ main(void)
 
    /* G18G inline-imm vertex program transcodes cleanly to AGX3D and every
     * placeholder 0x00010000 dword classifies as 32-bit verbatim and patches
-    * identically via hk_g17p_patch_inline_u32(). */
+    * identically via hk_ioto_patch_inline_u32(). */
    {
       const struct agx3_g17p_graphics_program_desc desc = {
          .program_va = TEMPLATE_VA,
@@ -367,7 +367,7 @@ main(void)
       }
       const uint32_t new_vals[3] = {0x11223344u, 0x00000007u, 0x3f800000u};
       for (unsigned i = 0; i < 2; ++i)
-         hk_g17p_patch_inline_u32(code.data, true, imm_offs[i], 0, new_vals[i]);
+         hk_ioto_patch_inline_u32(code.data, true, imm_offs[i], 0, new_vals[i]);
       struct agx3_inline_imm_program full_inline;
       CHECK(agx3_g17g_vertex_inline_imm_program_generate(
          AGX_CHIP_G18G, &desc, halfs, new_vals, 3, &full_inline));

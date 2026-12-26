@@ -27,7 +27,7 @@
 #include "aurora/lib/agx_uvs.h"
 #include "aurora/lib/agx_vdm_state_core.h"
 #include "aurora/lib/agx_vdm_state_update_core.h"
-#include "hk_agx3b_patch.h"
+#include "hk_ioto_patch.h"
 #include "hk_cmd_buffer.h"
 #include "hk_image_view.h"
 #include "hk_cmd_pool.h"
@@ -55,7 +55,7 @@ static unsigned checks;
 static void
 test_short_hi_patch_equivalence(void)
 {
-   struct hk_g17p_patch_reloc relocs[4] = {
+   struct hk_ioto_patch_reloc relocs[4] = {
       { .offset = 0,  .range = 0, .short_mask = 2, .dest = { 1, 2 }, .delta = 0 },
       { .offset = 16, .range = 1, .short_mask = 2, .dest = { 3, 4 }, .delta = 0x40 },
       { .offset = 32, .range = 2, .short_mask = 2, .dest = { 5, 6 }, .delta = 0x80 },
@@ -107,12 +107,12 @@ test_short_hi_patch_equivalence(void)
       for (unsigned i = 0; i < 4; ++i)
          ranges[i].address = cases[c].addr[i];
 
-      const bool ref_fit = hk_g17p_patch_compact_fits(
+      const bool ref_fit = hk_ioto_patch_compact_fits(
          cases[c].shared, 4, orig_addrs, leaders, 4, short_relocs, relocs,
          ranges);
-      const bool fast_all = hk_g17p_patch_compact_fits_all_short_hi(
+      const bool fast_all = hk_ioto_patch_compact_fits_all_short_hi(
          cases[c].shared, 4, orig_addrs, leaders, 4, relocs, ranges);
-      const bool fast_short = hk_g17p_patch_compact_fits_short_hi(
+      const bool fast_short = hk_ioto_patch_compact_fits_short_hi(
          cases[c].shared, 4, orig_addrs, leaders, 4, short_relocs, relocs,
          ranges);
       CHECK(ref_fit == cases[c].expect_fit);
@@ -123,14 +123,14 @@ test_short_hi_patch_equivalence(void)
          uint8_t ref_bytes[64], fast_bytes[64];
          memset(ref_bytes, 0xa5, sizeof(ref_bytes));
          memset(fast_bytes, 0xa5, sizeof(fast_bytes));
-         hk_g17p_patch_relocs_apply(relocs, 4, ranges, ref_bytes);
-         hk_g17p_patch_relocs_apply_short_hi(relocs, 4, ranges, fast_bytes);
+         hk_ioto_patch_relocs_apply(relocs, 4, ranges, ref_bytes);
+         hk_ioto_patch_relocs_apply_short_hi(relocs, 4, ranges, fast_bytes);
          CHECK(memcmp(ref_bytes, fast_bytes, sizeof(ref_bytes)) == 0);
       }
    }
 
    /* Mixed short_hi_only (subset of relocs are short_mask == 2, others == 0). */
-   struct hk_g17p_patch_reloc mixed_relocs[3] = {
+   struct hk_ioto_patch_reloc mixed_relocs[3] = {
       { .offset = 0,  .range = 0, .short_mask = 0, .dest = { 1, 2 }, .delta = 0 },
       { .offset = 16, .range = 1, .short_mask = 2, .dest = { 3, 4 }, .delta = 0 },
       { .offset = 32, .range = 2, .short_mask = 0, .dest = { 5, 6 }, .delta = 0 },
@@ -141,14 +141,14 @@ test_short_hi_patch_equivalence(void)
       { .address = UINT64_C(0x7f00000000) }, /* short_hi: hi=127 fits */
       { .address = UINT64_C(0xa000000000) },
    };
-   CHECK(hk_g17p_patch_compact_fits(false, 3, NULL, NULL, 1, mixed_short,
+   CHECK(hk_ioto_patch_compact_fits(false, 3, NULL, NULL, 1, mixed_short,
                                     mixed_relocs, mr));
-   CHECK(hk_g17p_patch_compact_fits_short_hi(
+   CHECK(hk_ioto_patch_compact_fits_short_hi(
       false, 3, NULL, NULL, 1, mixed_short, mixed_relocs, mr));
    mr[1].address = UINT64_C(0x8000000000);
-   CHECK(!hk_g17p_patch_compact_fits(false, 3, NULL, NULL, 1, mixed_short,
+   CHECK(!hk_ioto_patch_compact_fits(false, 3, NULL, NULL, 1, mixed_short,
                                      mixed_relocs, mr));
-   CHECK(!hk_g17p_patch_compact_fits_short_hi(
+   CHECK(!hk_ioto_patch_compact_fits_short_hi(
       false, 3, NULL, NULL, 1, mixed_short, mixed_relocs, mr));
 }
 

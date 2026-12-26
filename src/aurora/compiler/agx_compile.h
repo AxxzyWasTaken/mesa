@@ -686,7 +686,7 @@ agx_device_key_native_f2f16_rtz(const struct agx_device_key *dev)
  * for G17G instruction-set behaviour that G17G and G18G share.
  */
 static inline bool
-agx_is_g18g(const struct agx_device_key *dev)
+agx_is_agx3d(const struct agx_device_key *dev)
 {
    return dev->encoding == AGX_ISA_ENCODING_AGX3C && dev->emit_agx3d;
 }

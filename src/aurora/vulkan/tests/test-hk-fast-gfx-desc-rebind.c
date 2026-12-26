@@ -528,17 +528,17 @@ test_vertex_uniform_prefixes(void)
       BITFIELD64_RANGE(0, 4) | BITFIELD64_RANGE(8, 4) | BITFIELD64_RANGE(40, 4);
    CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, vs, &f.linked_vs, root,
                                          ranges, &count, sources));
-   CHECK(count == 3 && sources[0] == HK_G17P_RANGE_SOURCE_ATTRIB_BASE);
+   CHECK(count == 3 && sources[0] == HK_IOTO_RANGE_SOURCE_ATTRIB_BASE);
    CHECK(ranges[0].size_halfs == 12);
-   CHECK(sources[1] == HK_G17P_RANGE_SOURCE_ROOT && ranges[1].size_halfs == 8);
-   CHECK(sources[2] == HK_G17P_RANGE_SOURCE_PUSH);
+   CHECK(sources[1] == HK_IOTO_RANGE_SOURCE_ROOT && ranges[1].size_halfs == 8);
+   CHECK(sources[2] == HK_IOTO_RANGE_SOURCE_PUSH);
 
    /* Even half of the second clamp keeps both dwords at the original
     * location, after all four base slots. */
    vs->b.info.agx3_uniform_halfs[0] |= BITFIELD64_BIT(19);
    CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, vs, &f.linked_vs, root,
                                          ranges, &count, sources));
-   CHECK(count == 4 && sources[1] == HK_G17P_RANGE_SOURCE_ATTRIB_CLAMP);
+   CHECK(count == 4 && sources[1] == HK_IOTO_RANGE_SOURCE_ATTRIB_CLAMP);
    CHECK(ranges[1].start_halfs == 16 && ranges[1].size_halfs == 4);
    CHECK(ranges[1].address == root + hk_root_descriptor_offset(draw.attrib_clamps));
 
@@ -569,7 +569,7 @@ test_fs_live_set_trim_without_root_usage_valid(void)
 
    /* HAL200 native-preamble FS has agx3_uniform_halfs_valid without
     * agx3_root_uniform_usage_valid. Live set trimming must still drop dead set
-    * slots so range emission matches hk_g17p_launch_record()'s set_mask. */
+    * slots so range emission matches hk_ioto_launch_record()'s set_mask. */
    CHECK(!fs->b.info.agx3_root_uniform_usage_valid);
    CHECK(fs->b.info.agx3_uniform_halfs_valid);
    CHECK(!fs->info.agx3_uses_root);
@@ -585,7 +585,7 @@ test_fs_live_set_trim_without_root_usage_valid(void)
       BITFIELD64_RANGE(AGX_ABI_FUNI_ROOT + 4, 4);
    CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, fs, &f.linked_fs, root,
                                          ranges, &count, sources));
-   CHECK(count == 1 && sources[0] == HK_G17P_RANGE_SOURCE_ROOT);
+   CHECK(count == 1 && sources[0] == HK_IOTO_RANGE_SOURCE_ROOT);
    CHECK(ranges[0].start_halfs == AGX_ABI_FUNI_ROOT);
    CHECK(ranges[0].size_halfs == 8);
 
@@ -593,7 +593,7 @@ test_fs_live_set_trim_without_root_usage_valid(void)
    f.linked_fs.g17p_unrecorded_reads = true;
    CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, fs, &f.linked_fs, root,
                                          ranges, &count, sources));
-   CHECK(count == 1 && sources[0] == HK_G17P_RANGE_SOURCE_ROOT);
+   CHECK(count == 1 && sources[0] == HK_IOTO_RANGE_SOURCE_ROOT);
    CHECK(ranges[0].size_halfs == 12);
    f.linked_fs.g17p_unrecorded_reads = false;
 
@@ -844,7 +844,7 @@ uploaded(const struct test_fixture *f, uint64_t va)
 static const uint32_t *
 loaded(const struct test_fixture *f, unsigned stage, unsigned dest)
 {
-   const struct hk_g17p_graphics_ioto_cache_entry *c =
+   const struct hk_graphics_ioto_cache_entry *c =
       &f->cmd.state.gfx.g17p_ioto[stage];
    for (unsigned i = 0; i < c->loader_range_count; ++i) {
       if (c->loader_ranges[i].start_halfs == dest)
@@ -917,7 +917,7 @@ check_vs_program(const struct test_fixture *f, bool use_descbuf, bool second)
 {
    const struct hk_graphics_state *gfx = &f->cmd.state.gfx;
    const struct hk_root_descriptor_table *want = &gfx->descriptors.root;
-   const struct hk_g17p_graphics_ioto_cache_entry *c = &gfx->g17p_ioto[0];
+   const struct hk_graphics_ioto_cache_entry *c = &gfx->g17p_ioto[0];
 
    CHECK(gfx->direct_draw_fast.last_vs_program == c->loader_program);
    CHECK(!memcmp(loaded(f, 0, 0), want->draw.attrib_base, sizeof(uint64_t)));
@@ -1214,7 +1214,7 @@ test_fs_root_slice(bool by_address)
    CHECK(fs_push_4(&f, by_address)[1] == 45);
 
    /* A launch that cannot use a copy uploads the root. */
-   gfx->g17p_launch[1][hk_g17p_launch_slot_index(&f.linked_fs, vs)]
+   gfx->g17p_launch[1][hk_ioto_launch_slot_index(&f.linked_fs, vs)]
       .root_bypass_ok = false;
    push_dwords(&f, 5, 1, (const uint32_t[]){55});
    CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
@@ -1287,7 +1287,7 @@ test_vs_template_after_loader_change(void)
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_descriptor_state *desc = &gfx->descriptors;
    struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
-   const struct hk_g17p_gfx_loader *const armed = gfx->g17p_ioto[0].loader;
+   const struct hk_ioto_gfx_loader *const armed = gfx->g17p_ioto[0].loader;
    CHECK(fast->valid && fast->vs_template_pending && armed);
 
    /* A descriptor rebind that also loads draw parameters. */
@@ -1381,10 +1381,10 @@ test_declines_and_guardrails(void)
 
    /* Host-evaluated fragment uniforms decline arming direct_draw_fast so push
     * constant updates always re-run the host evaluator before root upload. */
-   gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 1;
+   gfx->linked[MESA_SHADER_FRAGMENT]->host_unif.n_out = 1;
    hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
    CHECK(!fast->valid);
-   gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 0;
+   gfx->linked[MESA_SHADER_FRAGMENT]->host_unif.n_out = 0;
 
    /* Re-arm cleanly. */
    hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
@@ -1399,9 +1399,9 @@ test_declines_and_guardrails(void)
 
    /* Even if already armed, a host-evaluated FS declines fast direct-draw
     * replay cleanly. */
-   gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 1;
+   gfx->linked[MESA_SHADER_FRAGMENT]->host_unif.n_out = 1;
    CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
-   gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 0;
+   gfx->linked[MESA_SHADER_FRAGMENT]->host_unif.n_out = 0;
 
    /* Pending push descriptors decline desc rebind. */
    VkDescriptorSet s1b = hk_descriptor_set_to_handle(f.set1_b);

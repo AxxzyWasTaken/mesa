@@ -1806,7 +1806,7 @@ hk_sw_task_variant(struct hk_api_shader *obj)
     AGX_USC_REGISTERS_LENGTH + AGX_USC_SHADER_LENGTH + AGX_USC_SHARED_LENGTH + \
     AGX_USC_SAMPLER_LENGTH + (AGX_USC_UNIFORM_LENGTH * 9))
 
-#include "hk_g16_host_use.h"
+#include "hk_host_unif.h"
 
 struct hk_linked_shader {
    struct agx_linked_shader b;
@@ -1832,11 +1832,11 @@ struct hk_linked_shader {
    void *m5_compute_templates;
 
    /* G17P stage programs of this executable, one per uniform-range layout,
-    * patched with each draw's range addresses (struct hk_g17p_gfx_loader). */
+    * patched with each draw's range addresses (struct hk_ioto_gfx_loader). */
    void *g17p_gfx_loaders;
 
    /* Inline-immediate vertex Ioto programs for push-only vertex shaders
-    * (struct hk_g17p_inline_push_loader), published lock-free. */
+    * (struct hk_ioto_inline_push_loader), published lock-free. */
    void *g17p_inline_push_loaders;
 
    /* True if the VS prolog uses software indexing, either for geom/tess or
@@ -1878,8 +1878,8 @@ struct hk_linked_shader {
    bool m5_cf_general_varyings_ok;
    uint8_t partial_mrt_written_mask;
 
-   /* See struct hk_g16_host_prog; n_out == 0 when unused. */
-   struct hk_g16_host_prog g16_host;
+   /* See struct hk_host_unif_prog; n_out == 0 when unused. */
+   struct hk_host_unif_prog host_unif;
 
    /* An inline-blend fragment program that forms its own constant program
     * (hk_g17p_inline_epilog_part()) has its own uniform layout: this shader

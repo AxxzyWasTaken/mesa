@@ -838,7 +838,7 @@ hk_event_note_reset(struct hk_cmd_buffer *cmd, struct hk_event *event)
 
 /*
  * The general compute stream, for what has to run behind the last launch in
- * `prev`. That launch may have sealed its stream (HK_G18_BATCH_LAUNCHES), and
+ * `prev`. That launch may have sealed its stream (HK_AGX3D_BATCH_LAUNCHES), and
  * nothing orders the next one after it: that one waits on the sealed stream,
  * as in hk_cmd_buffer_m5_window_cs().
  */

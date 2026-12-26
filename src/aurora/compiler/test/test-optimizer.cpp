@@ -1839,7 +1839,7 @@ TEST_F(Optimizer, G18GBallotOfFloatZeroStaysFused)
             agx_builder *expected = agx_test_builder(mem_ctx);
             struct agx_shader_key key = {};
             agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
-            ASSERT_TRUE(agx_is_g18g(&key.dev));
+            ASSERT_TRUE(agx_is_agx3d(&key.dev));
             actual->shader->key = &key;
             expected->shader->key = &key;
 

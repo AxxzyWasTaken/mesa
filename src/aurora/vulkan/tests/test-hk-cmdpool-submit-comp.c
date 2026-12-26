@@ -2149,11 +2149,11 @@ test_dirty_cmds_pool_reset_and_destroy(void)
    /* Populate launch and combined sampler valid bitmasks on dirty_keep. */
    dirty_keep->used_gfx = true;
    dirty_keep->g17p_gfx_caches_used = true;
-   hk_g17p_launch_slot_set_valid(&dirty_keep->state.gfx, 0, 3, true);
-   hk_g17p_launch_slot_set_valid(&dirty_keep->state.gfx, 1, 29, true);
+   hk_ioto_launch_slot_set_valid(&dirty_keep->state.gfx, 0, 3, true);
+   hk_ioto_launch_slot_set_valid(&dirty_keep->state.gfx, 1, 29, true);
    hk_g17p_combined_sampler_set_valid(&dirty_keep->state.gfx, 17, true);
-   assert(hk_g17p_launch_slot_valid(&dirty_keep->state.gfx, 0, 3));
-   assert(hk_g17p_launch_slot_valid(&dirty_keep->state.gfx, 1, 29));
+   assert(hk_ioto_launch_slot_valid(&dirty_keep->state.gfx, 0, 3));
+   assert(hk_ioto_launch_slot_valid(&dirty_keep->state.gfx, 1, 29));
    assert(hk_g17p_combined_sampler_valid(&dirty_keep->state.gfx, 17));
 
    /* Enqueue enough commands to overflow secondary's 64 KiB linear buffer. */

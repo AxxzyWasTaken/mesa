@@ -339,7 +339,7 @@ agx_remove_redundant_physical_copies(agx_context *ctx)
        !ctx->key->dev.emit_agx3d && ctx->stage != MESA_SHADER_FRAGMENT)
       return;
 
-   const bool is_g18g = agx_is_g18g(&ctx->key->dev);
+   const bool is_g18g = agx_is_agx3d(&ctx->key->dev);
    /* AGX2 inserts scoreboard waits (agx_insert_waits) before this pass, so
     * forwarding an in-flight async STACK_LOAD into a synchronous register copy
     * would read its destination before the matching WAIT. On AGX3, waits are

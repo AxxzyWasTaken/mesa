@@ -14,7 +14,7 @@
 #include "aurora/compiler/agx_debug.h"
 #include "aurora/compiler/agx3_compute_program.h"
 #include "aurora/compiler/agx3_graphics_program.h"
-#include "aurora/vulkan/hk_agx3b_patch.h"
+#include "aurora/vulkan/hk_ioto_patch.h"
 #include "aurora/compiler/agx3_reencode_cache.h"
 #include "aurora/compiler/agx3_transcode.h"
 #include "aurora/compiler/agx_nir.h"
@@ -10094,7 +10094,7 @@ struct agx_g17p_graphics_template {
    struct agx3_cprog_inputs cprog_inputs;
    struct agx3_g17p_graphics_program_template program;
    bool has_plan;
-   struct hk_g17p_patch_plan plan;
+   struct hk_ioto_patch_plan plan;
 };
 
 #define AGX_G17P_GRAPHICS_TEMPLATE_LIMIT 8u
@@ -10183,11 +10183,11 @@ agx_g17p_graphics_template_emit_plan(
    if (likely(len <= 2048)) {
       uint8_t buf[2048];
       memcpy(buf, entry->program.program.bytes, len);
-      hk_g17p_patch_plan_apply(&entry->plan, ranges, buf);
+      hk_ioto_patch_plan_apply(&entry->plan, ranges, buf);
       memcpy(output, buf, len);
    } else {
       memcpy(output, entry->program.program.bytes, len);
-      hk_g17p_patch_plan_apply(&entry->plan, ranges, output);
+      hk_ioto_patch_plan_apply(&entry->plan, ranges, output);
    }
    *written = len;
    return true;
@@ -10209,7 +10209,7 @@ agx_g17p_graphics_program_find_plan(
       struct agx_g17p_graphics_template *entry = *slot;
       if (entry->has_plan &&
           agx_g17p_graphics_template_matches_shape(entry, desc) &&
-          hk_g17p_patch_plan_fits(&entry->plan, desc->uniform_ranges)) {
+          hk_ioto_patch_plan_fits(&entry->plan, desc->uniform_ranges)) {
          if (*slot != linked->g17p_graphics_templates) {
             *slot = entry->next;
             entry->next = linked->g17p_graphics_templates;
@@ -10302,7 +10302,7 @@ agx_g17p_graphics_program_generate_cached(
     * matching Honeykrisp's loader cache. */
    const bool try_independent =
       can_plan && shapes >= AGX_G17P_GRAPHICS_TEMPLATE_MAX_SHAPES &&
-      desc->uniform_range_count <= HK_G17P_PATCH_MAX_RANGES;
+      desc->uniform_range_count <= HK_IOTO_PATCH_MAX_RANGES;
    bool generated = false;
    if (try_independent) {
       entry->desc.patchable = true;
@@ -10322,7 +10322,7 @@ agx_g17p_graphics_program_generate_cached(
    }
 
    if (can_plan) {
-      entry->has_plan = hk_g17p_patch_plan_init(
+      entry->has_plan = hk_ioto_patch_plan_init(
          &entry->plan, entry->ranges, entry->desc.uniform_range_count,
          entry->program.relocations, entry->program.relocation_count,
          entry->program.program.length, entry->desc.patchable);
@@ -11189,7 +11189,7 @@ agx_build_agx3_graphics_program(struct agx_batch *batch,
  * uniform tables it names are uploaded per draw: on the M5 Pro that composer
  * took 86% of Minecraft's GL CPU time (~1,800 draws per frame). Honeykrisp
  * keeps the composed bytes per linked shader and patches only the range
- * addresses (hk_g17p_gfx_loader_create()); do the same. The template is
+ * addresses (hk_ioto_gfx_loader_create()); do the same. The template is
  * composed in the address-independent form (every range loads its own base
  * with full-width LDIMMs), so one template fits every address the draw's
  * tables get, and only the shape (imageblock, range starts and sizes) keys it.
@@ -11205,11 +11205,11 @@ agx_build_agx3_graphics_program(struct agx_batch *batch,
 struct agx_m5_graphics_template {
    struct agx_m5_graphics_template *next;
    struct agx_ioto_g17p_imageblock imageblock;
-   uint16_t range_start[HK_G17P_PATCH_MAX_RANGES];
-   uint16_t range_size[HK_G17P_PATCH_MAX_RANGES];
+   uint16_t range_start[HK_IOTO_PATCH_MAX_RANGES];
+   uint16_t range_size[HK_IOTO_PATCH_MAX_RANGES];
    uint8_t range_count;
    uint16_t length;
-   struct hk_g17p_patch_plan plan;
+   struct hk_ioto_patch_plan plan;
    /* G18G: the agx3d form of bytes, NULL if none could be made: the shape
     * is then composed in full without trying again. */
    struct agx3_reencode_template *agx3d;
@@ -11236,7 +11236,7 @@ agx_m5_graphics_template_matches(const struct agx_m5_graphics_template *t,
           t->range_size[i] != d->uniform_ranges[i].size_halfs)
          return false;
    }
-   return hk_g17p_patch_plan_fits(&t->plan, d->uniform_ranges);
+   return hk_ioto_patch_plan_fits(&t->plan, d->uniform_ranges);
 }
 
 /* False if a G18G LDIMM takes another size for desc's addresses */
@@ -11247,14 +11247,14 @@ agx_m5_graphics_template_emit(const struct agx_device *dev,
                               struct agx3_g17p_graphics_program *program)
 {
    if (agx_reencodes_agx3d(dev)) {
-      uint32_t immediates[2 * HK_G17P_PATCH_MAX_RELOCS];
-      hk_g17p_patch_plan_ldimms(&t->plan, desc->uniform_ranges, NULL,
+      uint32_t immediates[2 * HK_IOTO_PATCH_MAX_RELOCS];
+      hk_ioto_patch_plan_ldimms(&t->plan, desc->uniform_ranges, NULL,
                                 immediates);
       return agx3_reencode_template_emit(t->agx3d, immediates, program);
    }
    program->length = t->length;
    memcpy(program->bytes, t->bytes, t->length);
-   hk_g17p_patch_plan_apply(&t->plan, desc->uniform_ranges, program->bytes);
+   hk_ioto_patch_plan_apply(&t->plan, desc->uniform_ranges, program->bytes);
    return true;
 }
 
@@ -11268,9 +11268,9 @@ agx_g18g_graphics_template_reencode(struct agx_m5_graphics_template *t,
       .api_program = true,
       .shader_gprs = linked->nr_gprs,
    };
-   unsigned offsets[2 * HK_G17P_PATCH_MAX_RELOCS];
+   unsigned offsets[2 * HK_IOTO_PATCH_MAX_RELOCS];
    const unsigned count =
-      hk_g17p_patch_plan_ldimms(&t->plan, NULL, offsets, NULL);
+      hk_ioto_patch_plan_ldimms(&t->plan, NULL, offsets, NULL);
    const char *why = NULL;
    unsigned at = 0;
    t->agx3d = agx3_reencode_template_create(t, agx3c, &ioto, offsets, count,
@@ -11289,7 +11289,7 @@ agx_m5_graphics_program_cached(struct agx_device *dev,
 {
    const bool g18g = agx_reencodes_agx3d(dev);
    if ((!agx_chip_g17_m5(dev->chip) && !g18g) ||
-       desc->uniform_range_count > HK_G17P_PATCH_MAX_RANGES)
+       desc->uniform_range_count > HK_IOTO_PATCH_MAX_RANGES)
       return false;
 
    simple_mtx_lock(&agx_m5_template_lock);
@@ -11346,7 +11346,7 @@ agx_m5_graphics_program_cached(struct agx_device *dev,
       created = rzalloc_size(linked, sizeof(*created) +
                                         composed->program.length);
       if (created &&
-          hk_g17p_patch_plan_init(&created->plan, d.uniform_ranges,
+          hk_ioto_patch_plan_init(&created->plan, d.uniform_ranges,
                                   d.uniform_range_count, composed->relocations,
                                   composed->relocation_count,
                                   composed->program.length, true)) {
@@ -11935,10 +11935,10 @@ struct agx_g17p_compute_template {
    bool independent;
    uint8_t ldshdr_f1;
    uint8_t range_count;
-   uint16_t range_start[HK_G17P_PATCH_MAX_RANGES];
-   uint16_t range_size[HK_G17P_PATCH_MAX_RANGES];
+   uint16_t range_start[HK_IOTO_PATCH_MAX_RANGES];
+   uint16_t range_size[HK_IOTO_PATCH_MAX_RANGES];
    struct agx3_compute_program launch;
-   struct hk_g17p_patch_plan plan;
+   struct hk_ioto_patch_plan plan;
    uint8_t bytes[];
 };
 
@@ -11993,7 +11993,7 @@ agx_g17p_compute_template_get(struct agx_device *dev,
                               const struct agx3_g17p_compute_program_desc *desc)
 {
    if (!head ||
-       desc->uniform_range_count > HK_G17P_PATCH_MAX_RANGES ||
+       desc->uniform_range_count > HK_IOTO_PATCH_MAX_RANGES ||
        (desc->constant_program.code_size &&
         (!desc->constant_program.force_external ||
          !desc->constant_program.absolute_branch)) ||
@@ -12007,7 +12007,7 @@ agx_g17p_compute_template_get(struct agx_device *dev,
    while (*slot) {
       struct agx_g17p_compute_template *entry = *slot;
       if (agx_g17p_compute_template_matches(entry, desc)) {
-         if (hk_g17p_patch_plan_fits(&entry->plan, desc->uniform_ranges)) {
+         if (hk_ioto_patch_plan_fits(&entry->plan, desc->uniform_ranges)) {
             if (*slot != *head) {
                *slot = entry->next;
                entry->next = *head;
@@ -12027,7 +12027,7 @@ agx_g17p_compute_template_get(struct agx_device *dev,
        dummy_va >= (UINT64_C(1) << 48))
       return NULL;
 
-   struct agx_ioto_load_relocation rels[HK_G17P_PATCH_MAX_RELOCS];
+   struct agx_ioto_load_relocation rels[HK_IOTO_PATCH_MAX_RELOCS];
    size_t rel_count = 0;
    const bool independent = shapes >= AGX_G17P_COMPUTE_TEMPLATE_MAX_SHAPES;
    struct agx3_g17p_compute_program_desc composed = *desc;
@@ -12075,7 +12075,7 @@ agx_g17p_compute_template_get(struct agx_device *dev,
       tpl->range_size[i] = desc->uniform_ranges[i].size_halfs;
    }
 
-   if (!hk_g17p_patch_plan_init(&tpl->plan, desc->uniform_ranges,
+   if (!hk_ioto_patch_plan_init(&tpl->plan, desc->uniform_ranges,
                                 desc->uniform_range_count, rels, rel_count,
                                 generated->length, independent)) {
       free(tpl);
@@ -12124,11 +12124,11 @@ agx_g17p_compute_program_emit_cached(
       if (likely(tpl->length <= 512)) {
          uint8_t buf[512];
          memcpy(buf, tpl->bytes, tpl->length);
-         hk_g17p_patch_plan_apply(&tpl->plan, desc->uniform_ranges, buf);
+         hk_ioto_patch_plan_apply(&tpl->plan, desc->uniform_ranges, buf);
          memcpy(program.cpu, buf, tpl->length);
       } else {
          memcpy(program.cpu, tpl->bytes, tpl->length);
-         hk_g17p_patch_plan_apply(&tpl->plan, desc->uniform_ranges,
+         hk_ioto_patch_plan_apply(&tpl->plan, desc->uniform_ranges,
                                   program.cpu);
       }
 
@@ -21154,7 +21154,7 @@ agx_mdi_prepare_batch_ioto(
    bool uses_base_param, uint64_t first_draw_id_va, uint64_t last_draw_id_va,
    uint64_t first_params_va, uint64_t last_params_va, uint8_t tpl_bytes[512],
    uint16_t *tpl_len_out,
-   struct agx_mdi_dyn_reloc dyn_relocs[HK_G17P_PATCH_MAX_RELOCS],
+   struct agx_mdi_dyn_reloc dyn_relocs[HK_IOTO_PATCH_MAX_RELOCS],
    unsigned *dyn_reloc_count_out)
 {
    struct agx3_ioto_uniform_range first_ranges[AGX3_G17P_GRAPHICS_MAX_RANGES];
@@ -21209,8 +21209,8 @@ agx_mdi_prepare_batch_ioto(
    if (!len || len > 512)
       return false;
 
-   if (!hk_g17p_patch_plan_fits(&plan->plan, first_ranges) ||
-       !hk_g17p_patch_plan_fits(&plan->plan, last_ranges))
+   if (!hk_ioto_patch_plan_fits(&plan->plan, first_ranges) ||
+       !hk_ioto_patch_plan_fits(&plan->plan, last_ranges))
       return false;
 
    /* Require that no dynamic group shares an address-cache cluster with a
@@ -21230,7 +21230,7 @@ agx_mdi_prepare_batch_ioto(
 
    unsigned dyn_count = 0;
    for (unsigned r = 0; r < plan->plan.reloc_count; ++r) {
-      const struct hk_g17p_patch_reloc *rel = &plan->plan.relocs[r];
+      const struct hk_ioto_patch_reloc *rel = &plan->plan.relocs[r];
       if (!(dyn_mask & BITFIELD_BIT(rel->range)))
          continue;
       const uint64_t base_first = first_ranges[rel->range].address + rel->delta;
@@ -21239,7 +21239,7 @@ agx_mdi_prepare_batch_ioto(
          return false;
       if ((rel->short_mask & 1u) && (base_first >> 32) != (base_last >> 32))
          return false;
-      if (dyn_count >= HK_G17P_PATCH_MAX_RELOCS)
+      if (dyn_count >= HK_IOTO_PATCH_MAX_RELOCS)
          return false;
       const bool is_draw_id = (draw_id_mask & BITFIELD_BIT(rel->range)) != 0;
       dyn_relocs[dyn_count++] = (struct agx_mdi_dyn_reloc){
@@ -21255,7 +21255,7 @@ agx_mdi_prepare_batch_ioto(
 
    /* Bake all static relocations into the template once. */
    memcpy(tpl_bytes, plan->program.program.bytes, len);
-   hk_g17p_patch_plan_apply(&plan->plan, first_ranges, tpl_bytes);
+   hk_ioto_patch_plan_apply(&plan->plan, first_ranges, tpl_bytes);
    *tpl_len_out = len;
    *dyn_reloc_count_out = dyn_count;
    return true;
@@ -21270,7 +21270,7 @@ agx_m5_prepare_batch_ioto(
    bool uses_base_param, uint64_t first_draw_id_va, uint64_t last_draw_id_va,
    uint64_t first_params_va, uint64_t last_params_va, uint8_t tpl_bytes[512],
    uint16_t *tpl_len_out,
-   struct agx_mdi_dyn_reloc dyn_relocs[HK_G17P_PATCH_MAX_RELOCS],
+   struct agx_mdi_dyn_reloc dyn_relocs[HK_IOTO_PATCH_MAX_RELOCS],
    unsigned *dyn_reloc_count_out)
 {
    if (unlikely(dev->debug & AGX_DBG_VERIFY))
@@ -21313,8 +21313,8 @@ agx_m5_prepare_batch_ioto(
    while (t && !agx_m5_graphics_template_matches(t, &find_desc))
       t = t->next;
    if (t && t->length > 0 && t->length <= 512 &&
-       hk_g17p_patch_plan_fits(&t->plan, first_ranges) &&
-       hk_g17p_patch_plan_fits(&t->plan, last_ranges)) {
+       hk_ioto_patch_plan_fits(&t->plan, first_ranges) &&
+       hk_ioto_patch_plan_fits(&t->plan, last_ranges)) {
       bool shared_conflict = false;
       if (t->plan.shared) {
          for (unsigned r = 0; r < t->plan.range_count; ++r) {
@@ -21333,7 +21333,7 @@ agx_m5_prepare_batch_ioto(
          unsigned dyn_count = 0;
          bool relocs_ok = true;
          for (unsigned r = 0; r < t->plan.reloc_count; ++r) {
-            const struct hk_g17p_patch_reloc *rel = &t->plan.relocs[r];
+            const struct hk_ioto_patch_reloc *rel = &t->plan.relocs[r];
             if (!(dyn_mask & BITFIELD_BIT(rel->range)))
                continue;
             const uint64_t base_first =
@@ -21343,7 +21343,7 @@ agx_m5_prepare_batch_ioto(
             if (base_last < base_first ||
                 ((rel->short_mask & 1u) &&
                  (base_first >> 32) != (base_last >> 32)) ||
-                dyn_count >= HK_G17P_PATCH_MAX_RELOCS) {
+                dyn_count >= HK_IOTO_PATCH_MAX_RELOCS) {
                relocs_ok = false;
                break;
             }
@@ -21360,7 +21360,7 @@ agx_m5_prepare_batch_ioto(
          }
          if (relocs_ok && dyn_count > 0) {
             memcpy(tpl_bytes, t->bytes, t->length);
-            hk_g17p_patch_plan_apply(&t->plan, first_ranges, tpl_bytes);
+            hk_ioto_patch_plan_apply(&t->plan, first_ranges, tpl_bytes);
             *tpl_len_out = t->length;
             *dyn_reloc_count_out = dyn_count;
             ok = true;
@@ -21453,7 +21453,7 @@ agx_draw_multi(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
    uint8_t ioto_tpl[512];
    uint16_t ioto_tpl_len = 0;
-   struct agx_mdi_dyn_reloc dyn_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   struct agx_mdi_dyn_reloc dyn_relocs[HK_IOTO_PATCH_MAX_RELOCS];
    unsigned dyn_reloc_count = 0;
    bool ioto_tpl_valid = false;
    bool batch_ioto_failed = false;
@@ -21702,9 +21702,9 @@ agx_draw_multi(struct pipe_context *pctx, const struct pipe_draw_info *info,
                         (rel->is_draw_id ? draw_id_va : params_va) + rel->delta;
                      uint8_t *patch = ioto_tpl + rel->offset;
                      const bool low_short = rel->short_mask & 1;
-                     hk_g17p_patch_ldimm(patch, low_short, rel->dest[0],
+                     hk_ioto_patch_ldimm(patch, low_short, rel->dest[0],
                                          (uint32_t)base);
-                     hk_g17p_patch_ldimm(patch + (low_short ? 2 : 8),
+                     hk_ioto_patch_ldimm(patch + (low_short ? 2 : 8),
                                          rel->short_mask & 2, rel->dest[1],
                                          (uint32_t)(base >> 32));
                   }
@@ -22255,7 +22255,7 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
    bool draw_body_tpl_valid = false;
    uint8_t ioto_tpl[512];
    uint16_t ioto_tpl_len = 0;
-   struct agx_mdi_dyn_reloc dyn_relocs[HK_G17P_PATCH_MAX_RELOCS];
+   struct agx_mdi_dyn_reloc dyn_relocs[HK_IOTO_PATCH_MAX_RELOCS];
    unsigned dyn_reloc_count = 0;
    bool ioto_tpl_valid = false;
    bool batch_ioto_failed = false;
@@ -22427,9 +22427,9 @@ agx_draw_multi_indirect(struct pipe_context *pctx,
                      (rel->is_draw_id ? draw_id_va : params_va) + rel->delta;
                   uint8_t *patch = ioto_tpl + rel->offset;
                   const bool low_short = rel->short_mask & 1;
-                  hk_g17p_patch_ldimm(patch, low_short, rel->dest[0],
+                  hk_ioto_patch_ldimm(patch, low_short, rel->dest[0],
                                       (uint32_t)base);
-                  hk_g17p_patch_ldimm(patch + (low_short ? 2 : 8),
+                  hk_ioto_patch_ldimm(patch + (low_short ? 2 : 8),
                                       rel->short_mask & 2, rel->dest[1],
                                       (uint32_t)(base >> 32));
                }
@@ -23505,7 +23505,7 @@ agx_draw_vbo_repeat(struct agx_context *ctx, const struct pipe_draw_info *info,
          ranges[i].address = table + r->range_offset[i];
       }
 
-      if (!hk_g17p_patch_plan_fits(&r->plan->plan, ranges))
+      if (!hk_ioto_patch_plan_fits(&r->plan->plan, ranges))
          return false;
 
       const size_t len = r->plan->program.program.length;
