@@ -1969,7 +1969,8 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
    for (unsigned s = 0; s < HK_HEAP_SLOTS; ++s)
       simple_mtx_init(&dev->heap_slot_users[s].lock, mtx_plain);
    u_rwlock_init(&dev->sparse_buffers.lock);
-   list_inithead(&dev->sparse_buffers.list);
+   rb_tree_init(&dev->sparse_buffers.with_map);
+   rb_tree_init(&dev->sparse_buffers.without_map);
    dev->sparse_buffers.map_min_va = UINT64_MAX;
    dev->sparse_buffers.map_max_end = 0;
    u_rwlock_init(&dev->descriptor_buffers.lock);

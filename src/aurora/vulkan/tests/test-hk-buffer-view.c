@@ -66,7 +66,8 @@ fixture_init(struct test_fixture *f, enum agx_chip chip, uint32_t heap_entries)
    f->dev.dev.sparse_ro_offset = UINT64_C(1) << 39;
 
    u_rwlock_init(&f->dev.sparse_buffers.lock);
-   list_inithead(&f->dev.sparse_buffers.list);
+   rb_tree_init(&f->dev.sparse_buffers.with_map);
+   rb_tree_init(&f->dev.sparse_buffers.without_map);
 
    if (heap_entries) {
       f->heap = calloc(heap_entries, sizeof(*f->heap));
@@ -375,8 +376,7 @@ check_agx2_chip(enum agx_chip chip)
       struct hk_buffer sparse_buf;
       init_buffer(&sparse_buf, &f.dev, base_addr, UINT64_C(0x100000));
       sparse_buf.va = &sparse_va;
-      list_addtail(&sparse_buf.sparse_link, &f.dev.sparse_buffers.list);
-      p_atomic_set(&f.dev.sparse_buffers.count, 1);
+      hk_sparse_buffer_register(&f.dev, &sparse_buf);
 
       uint8_t packed[64] = {0};
       const VkDescriptorAddressInfoEXT info = {
@@ -393,8 +393,7 @@ check_agx2_chip(enum agx_chip chip)
       assert(tex_u.buffer_size_sw == 32);
       assert(tex_u.buffer_offset_sw == 2);
 
-      list_del(&sparse_buf.sparse_link);
-      p_atomic_set(&f.dev.sparse_buffers.count, 0);
+      hk_sparse_buffer_unregister(&f.dev, &sparse_buf);
    }
 
    fixture_finish(&f);
@@ -794,19 +793,13 @@ check_sparse_buffers_bounds_and_rwlock(void)
     * hk_sparse_map_page_at() and hk_sparse_texel_word_at() bypass locking. */
    struct agx_va binding_va = {.addr = 0x200000000ull, .size_B = 0x100000};
    struct hk_buffer binding_buf = {
+      .vk.device_address = binding_va.addr,
       .vk.size = 0x100000,
       .vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT,
       .va = &binding_va,
       .sparse_map = NULL,
    };
-   u_rwlock_wrlock(&f.dev.sparse_buffers.lock);
-   list_addtail(&binding_buf.sparse_link, &f.dev.sparse_buffers.list);
-   f.dev.sparse_buffers.map_bounds_valid = true;
-   f.dev.sparse_buffers.map_count = 0;
-   f.dev.sparse_buffers.map_min_va = UINT64_MAX;
-   f.dev.sparse_buffers.map_max_end = 0;
-   f.dev.sparse_buffers.count = 1;
-   u_rwlock_wrunlock(&f.dev.sparse_buffers.lock);
+   hk_sparse_buffer_register(&f.dev, &binding_buf);
 
    assert(hk_sparse_address_is_sparse(&f.dev, binding_va.addr + 64));
    assert(hk_sparse_map_page_at(&f.dev, binding_va.addr + 64) == 0);
@@ -818,19 +811,14 @@ check_sparse_buffers_bounds_and_rwlock(void)
    struct agx_bo map_bo = {.va = &map_va};
    struct agx_va res_va = {.addr = 0x300000000ull, .size_B = 0x200000};
    struct hk_buffer res_buf = {
+      .vk.device_address = res_va.addr,
       .vk.size = 0x200000,
       .vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT |
                          VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT,
       .va = &res_va,
       .sparse_map = &map_bo,
    };
-   u_rwlock_wrlock(&f.dev.sparse_buffers.lock);
-   list_addtail(&res_buf.sparse_link, &f.dev.sparse_buffers.list);
-   f.dev.sparse_buffers.map_min_va = res_va.addr;
-   f.dev.sparse_buffers.map_max_end = res_va.addr + res_buf.vk.size;
-   f.dev.sparse_buffers.map_count = 1;
-   f.dev.sparse_buffers.count = 2;
-   u_rwlock_wrunlock(&f.dev.sparse_buffers.lock);
+   hk_sparse_buffer_register(&f.dev, &res_buf);
 
    assert(hk_sparse_map_page_at(&f.dev, res_va.addr - 16) == 0);
    assert(hk_sparse_map_page_at(&f.dev, res_va.addr + res_buf.vk.size) == 0);
@@ -840,13 +828,84 @@ check_sparse_buffers_bounds_and_rwlock(void)
    assert(hk_sparse_texel_word_at(&f.dev, res_va.addr + 0x1000, 16) ==
           hk_buffer_sparse_texel_word(&res_buf, 16));
 
-   u_rwlock_wrlock(&f.dev.sparse_buffers.lock);
-   list_del(&res_buf.sparse_link);
-   list_del(&binding_buf.sparse_link);
-   f.dev.sparse_buffers.map_count = 0;
-   f.dev.sparse_buffers.count = 0;
-   u_rwlock_wrunlock(&f.dev.sparse_buffers.lock);
+   hk_sparse_buffer_unregister(&f.dev, &res_buf);
+   hk_sparse_buffer_unregister(&f.dev, &binding_buf);
 
+   fixture_finish(&f);
+}
+
+/* Binding-only buffers can sit between two buffers with residency maps.
+ * A compute attachment that reaches past the former must still find the
+ * latter. Descriptors, in contrast, name a single byte address.
+ */
+static void
+check_sparse_buffer_intervals(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, AGX_CHIP_G17S, 0);
+
+   enum { count = 31, stride = 4 * AIL_PAGESIZE };
+   const uint64_t base = UINT64_C(0x200000000);
+   struct agx_va va[count], maps[count];
+   struct agx_bo map_bo = {0};
+   struct hk_buffer buffers[count];
+
+   /* Shuffle insertion and removal independently to exercise rebalancing. */
+   for (unsigned i = 0; i < count; ++i) {
+      unsigned k = (i * 11) % count;
+      struct hk_buffer *buf = &buffers[k];
+      va[k] = (struct agx_va){.addr = base + k * stride, .size_B = stride};
+      init_buffer(buf, &f.dev, va[k].addr, stride - 32);
+      buf->va = &va[k];
+      buf->vk.create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT;
+      if (!(k & 1)) {
+         maps[k] = (struct agx_va){.addr = UINT64_C(0x400000000) +
+                                          k * AIL_PAGESIZE};
+         buf->vk.create_flags |= VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+         buf->sparse_map = &map_bo;
+         buf->sparse_map_va = &maps[k];
+      }
+      hk_sparse_buffer_register(&f.dev, buf);
+   }
+
+   assert(!hk_sparse_residency_overlaps(&f.dev, base - 32, 32));
+   assert(hk_sparse_residency_overlaps(&f.dev, base - 32, 33));
+   assert(!hk_sparse_residency_overlaps(&f.dev, base + 1, 0));
+   assert(hk_sparse_residency_overlaps(&f.dev, base, UINT64_MAX));
+   assert(!hk_sparse_residency_overlaps(&f.dev, base + stride, stride));
+   assert(hk_sparse_residency_overlaps(&f.dev, base + stride, stride + 1));
+   assert(!hk_sparse_residency_overlaps(&f.dev, base + count * stride, 64));
+
+   for (unsigned i = 0; i < count; ++i) {
+      unsigned k = (i * 7) % count;
+      const uint64_t start = va[k].addr;
+      const uint64_t end = start + buffers[k].vk.size;
+      const bool mapped = buffers[k].sparse_map != NULL;
+      assert(hk_sparse_buffer_at(&f.dev, start) == &buffers[k]);
+      assert(hk_sparse_buffer_at(&f.dev, end - 1) == &buffers[k]);
+      assert(!hk_sparse_address_is_sparse(&f.dev, end));
+      assert(hk_sparse_address_covers(&f.dev, end - 1, 1, false));
+      assert(!hk_sparse_address_covers(&f.dev, end - 1, 2, false));
+      assert(hk_sparse_address_covers(&f.dev, start, VK_WHOLE_SIZE, false));
+      assert(hk_sparse_residency_overlaps(&f.dev, end - 1, 2) == mapped);
+      assert(hk_sparse_map_page_at(&f.dev, start) ==
+             (mapped ? maps[k].addr / AIL_PAGESIZE : 0));
+      assert(hk_sparse_texel_word_at(&f.dev, end - 1, 16) ==
+             hk_buffer_sparse_texel_word(&buffers[k], 16));
+
+      hk_sparse_buffer_unregister(&f.dev, &buffers[k]);
+      assert(!hk_sparse_buffer_at(&f.dev, start));
+      assert(!hk_sparse_residency_overlaps(&f.dev, start, stride));
+   }
+
+   /* Reuse a formerly binding-only VA after removing the last map. */
+   buffers[1].vk.create_flags |= VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;
+   buffers[1].sparse_map = &map_bo;
+   buffers[1].sparse_map_va = &maps[0];
+   hk_sparse_buffer_register(&f.dev, &buffers[1]);
+   assert(hk_sparse_map_page_at(&f.dev, va[1].addr) ==
+          maps[0].addr / AIL_PAGESIZE);
+   hk_sparse_buffer_unregister(&f.dev, &buffers[1]);
    fixture_finish(&f);
 }
 
@@ -2240,6 +2299,7 @@ main(int argc, char **argv)
    check_agx3_descriptor_buffer_edge_cases(AGX_CHIP_G17S);
    check_agx3_descriptor_buffer_edge_cases(AGX_CHIP_G18G);
    check_sparse_buffers_bounds_and_rwlock();
+   check_sparse_buffer_intervals();
    check_desc_table_init_chunk_bounds();
    check_desc_table_remove_double_free_oob();
    check_desc_table_finish_uaf_and_va_null();

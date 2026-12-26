@@ -290,7 +290,7 @@ main(int argc, char **argv)
              expected);
 
       /* A binding-only sparse buffer has no residency map (sparse_map == NULL)
-       * even though it sits on sparse_buffers.list. */
+       * even though address commands still need to find it. */
       const VkBufferCreateInfo binding_only_info = {
          .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
          .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT,

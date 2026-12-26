@@ -49,6 +49,9 @@ struct hk_buffer {
     * DRM_AURORA_VM_PROT_CACHED (GPU L2 + SLC write-back) on drm/aurora. */
    bool gpu_cached;
 
+   /** Whether va_bind_node is in the backing memory's buffer tree. */
+   bool va_bind_tracked;
+
    struct hk_device_memory *alias_fd_mem;
 
    /** Reserved VA for sparse buffers, NULL otherwise. */
@@ -68,8 +71,8 @@ struct hk_buffer {
    /** Capture/replay VA bound to sparse_map, NULL when not capture/replay. */
    struct agx_va *sparse_map_va;
    uint32_t sparse_map_entries;
-   /** Link in hk_device::sparse_buffers while sparse_map is set. */
-   struct list_head sparse_link;
+   /** In exactly one of hk_device::sparse_buffers' address trees if sparse. */
+   struct rb_node sparse_node;
    /** True when tracked per-page in dev->sparse_alias instead of raising
     * HK_ALIAS_CAUSE_SPARSE unconditionally at creation. */
    bool sparse_alias_tracked;
@@ -87,7 +90,6 @@ struct hk_buffer {
    uint64_t va_bind_lo;
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
-   bool va_bind_tracked;
 
    /* Live binding link on linear_alias_mem->linear_alias_buffers for
     * linear-shader-image / buffer memory-alias tracking, guarded by
@@ -398,6 +400,9 @@ VkResult hk_bind_scratch(struct hk_device *dev, struct agx_va *va,
 VkResult hk_bind_unbound_sparse_buffer(struct hk_device *dev,
                                        struct agx_va *va, size_t size_B);
 
+void hk_sparse_buffer_register(struct hk_device *dev, struct hk_buffer *buffer);
+void hk_sparse_buffer_unregister(struct hk_device *dev, struct hk_buffer *buffer);
+
 /* The AGX_G17P_BUFFER_TEXTURE_SPARSE_OFFSET word of a texel view of buffer
  * with blocksize_B-byte texels, and of a view at address. */
 uint32_t hk_buffer_sparse_texel_word(const struct hk_buffer *buffer,
@@ -415,7 +420,7 @@ bool hk_sparse_residency_overlaps(struct hk_device *dev, uint64_t address,
 
 /* VK_KHR_device_address_commands names memory by address. The sparse buffer
  * holding address (sparse resident or not), or NULL. A buffer an application
- * can name an address of is in the list until vkDestroyBuffer(), and it
+ * can name an address of is indexed until vkDestroyBuffer(), and it
  * outlives every command recorded with that address. */
 const struct hk_buffer *hk_sparse_buffer_at(struct hk_device *dev,
                                             uint64_t address);
