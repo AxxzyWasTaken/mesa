@@ -2584,7 +2584,7 @@ hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
    if (mem->alias_fd)
       hk_device_memory_promote_alias_fd(dev, mem);
    hk_cover_note_write(mem, HK_COVER_WRITE_SPARSE);
-   hk_sync_note_memory_va_alias_all(dev, mem);
+   hk_sync_note_memory_va_alias_all_ex(dev, mem, !is_image);
 
    /* Clear tracking needs the second-address veto even without host query
     * copies. Mark the allocation before VM_BIND, including on partial failure.

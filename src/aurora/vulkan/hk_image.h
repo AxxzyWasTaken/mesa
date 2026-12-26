@@ -195,6 +195,18 @@ struct hk_image {
     * guaranteed tile_uncompressed and not re-compressed since, enabling
     * per-layer tracking on layered 2D arrays / cubemaps (array_layers <= 64). */
    uint64_t g17p_storage_uncomp_layers_m0;
+   /* Atomic bitmasks of mip levels (0..31) where a non-demoted skipped-barrier
+    * guard had to emit a submit-time prep, split by guard kind (full decompress
+    * vs UNDEFINED reset-only) so a missed GENERAL decompress guard never
+    * disables UNDEFINED reset elision on the same mip. Each (mip, kind) bit is
+    * allowed at most one recovery on a clean inline transition (tracked in the
+    * paired *_skip_recovered_*_mips masks), so one-off misses recover while
+    * repeating multi-CB or multi-layer patterns converge within <= 2 preps
+    * per (mip, kind) with zero oscillation. */
+   uint32_t g17p_storage_skip_miss_decomp_mips;
+   uint32_t g17p_storage_skip_miss_reset_mips;
+   uint32_t g17p_storage_skip_recovered_decomp_mips;
+   uint32_t g17p_storage_skip_recovered_reset_mips;
    /* Atomic 0/1: another live image overlapped this image's BO range. */
    uint32_t g17p_storage_has_va_alias;
 
@@ -209,14 +221,17 @@ struct hk_image {
    /* Live non-disjoint image VA interval tracking on va_bind_mem->image_va_binds
     * for exact ALIAS_BIT att_bloom (hk_sync.c). Tree linkage and va_bind_mem are
     * protected by hk_device::image_va_binds_lock; has_va_alias is monotonic
-    * atomic (0 -> 1 on any overlapping or untracked image bind on the same
-    * VkDeviceMemory). */
+    * atomic (0 -> 1 on any overlapping or untracked image/buffer bind on the
+    * same VkDeviceMemory), and has_buf_va_alias is monotonic atomic (0 -> 1
+    * only when a VkBuffer overlaps this image's backing range or the memory
+    * falls back to memory-wide buffer aliasing). */
    struct uinterval_node va_bind_node;
    uint64_t va_bind_lo;
    uint64_t va_bind_hi;
    struct hk_device_memory *va_bind_mem;
    bool va_bind_tracked;
    uint8_t has_va_alias;
+   uint8_t has_buf_va_alias;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_image, vk.base, VkImage, VK_OBJECT_TYPE_IMAGE)

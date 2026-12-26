@@ -1823,6 +1823,9 @@ void hk_sync_note_buffer_va_bind(struct hk_device *dev,
                                  uint64_t offset);
 void hk_sync_note_buffer_destroy(struct hk_device *dev,
                                  struct hk_buffer *buffer);
+void hk_sync_note_memory_va_alias_all_ex(struct hk_device *dev,
+                                         struct hk_device_memory *mem,
+                                         bool poison_buf);
 void hk_sync_note_memory_va_alias_all(struct hk_device *dev,
                                       struct hk_device_memory *mem);
 void hk_sync_note_image_bind(struct hk_device *dev, struct hk_image *image,

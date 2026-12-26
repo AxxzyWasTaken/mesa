@@ -21,6 +21,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
 #include "hk_image.h"
+#include "hk_physical_device.h"
 #include "hk_queue.h"
 #include "libagx_shaders.h"
 #include "vk_drm_syncobj.h"
@@ -605,8 +606,12 @@ check_storage_clear_layout_hidden(VkCommandPool pool)
     *          (non-deferred clear_attachment_as_image) -> must decompress.
     * Mode 13: Replacement clear GENERAL -> TRANSFER_DST_OPTIMAL -> 0 decomps.
     * Mode 14: Replacement clear TRANSFER_DST_OPTIMAL -> GENERAL -> decompress.
-    * Mode 15: Hidden clear on buffer-bound memory -> must still drain. */
-   for (unsigned mode = 0; mode < 16; ++mode) {
+    * Mode 15: Hidden clear on non-HOST_VISIBLE memory with a disjoint buffer
+    *          -> stays hidden (drains if test device only has HOST_VISIBLE).
+    * Mode 16: Hidden clear on memory with an overlapping buffer -> must drain.
+    * Mode 17: Hidden clear on HOST_VISIBLE memory with a disjoint buffer ->
+    *          must drain (protects against late overlapping buffer + host map). */
+   for (unsigned mode = 0; mode < 18; ++mode) {
       const uint32_t mips = (mode == 9 || mode == 10) ? 2 : 1;
       const uint32_t layers = (mode == 11 || mode == 12) ? 2 : 1;
       const VkImageCreateInfo img_info = {
@@ -627,17 +632,33 @@ check_storage_clear_layout_hidden(VkCommandPool pool)
       CHECK(PROC(CreateImage)(device, &img_info, NULL, &img_h) == VK_SUCCESS);
       VkMemoryRequirements req;
       PROC(GetImageMemoryRequirements)(device, img_h, &req);
+      uint32_t mem_type_idx = ffs(req.memoryTypeBits) - 1;
+      if (mode == 17) {
+         const struct hk_physical_device *pdev = hk_device_physical(dev);
+         bool found_hv = false;
+         for (uint32_t t = 0; t < pdev->mem_type_count; ++t) {
+            if ((req.memoryTypeBits & BITFIELD_BIT(t)) &&
+                (pdev->mem_types[t].propertyFlags &
+                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+               mem_type_idx = t;
+               found_hv = true;
+               break;
+            }
+         }
+         CHECK(found_hv);
+      }
       const VkMemoryAllocateInfo alloc = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-         .allocationSize = req.size + (mode == 15 ? 4096 : 0),
-         .memoryTypeIndex = ffs(req.memoryTypeBits) - 1,
+         .allocationSize =
+            req.size + ((mode == 15 || mode == 17) ? 4096 : 0),
+         .memoryTypeIndex = mem_type_idx,
       };
       VkDeviceMemory mem_h;
       CHECK(PROC(AllocateMemory)(device, &alloc, NULL, &mem_h) == VK_SUCCESS);
       CHECK(PROC(BindImageMemory)(device, img_h, mem_h, 0) == VK_SUCCESS);
 
       VkBuffer shared_buf = VK_NULL_HANDLE;
-      if (mode == 15) {
+      if (mode == 15 || mode == 16 || mode == 17) {
          const VkBufferCreateInfo bci = {
             .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             .size = 256,
@@ -645,7 +666,9 @@ check_storage_clear_layout_hidden(VkCommandPool pool)
          };
          CHECK(PROC(CreateBuffer)(device, &bci, NULL, &shared_buf) ==
                VK_SUCCESS);
-         CHECK(PROC(BindBufferMemory)(device, shared_buf, mem_h, req.size) ==
+         const VkDeviceSize buf_off =
+            (mode == 15 || mode == 17) ? req.size : 0;
+         CHECK(PROC(BindBufferMemory)(device, shared_buf, mem_h, buf_off) ==
                VK_SUCCESS);
       }
 
@@ -674,7 +697,7 @@ check_storage_clear_layout_hidden(VkCommandPool pool)
       CHECK(PROC(BeginCommandBuffer)(cb, &begin) == VK_SUCCESS);
 
       if (mode == 0 || mode == 3 || mode == 6 || mode == 7 || mode == 11 ||
-          mode == 12 || mode == 15) {
+          mode == 12 || mode == 15 || mode == 16 || mode == 17) {
          const VkRenderingAttachmentInfo att = {
             .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView = view_h,
@@ -770,8 +793,10 @@ check_storage_clear_layout_hidden(VkCommandPool pool)
 
       const unsigned fc = count_fast_clears();
       const unsigned decomp = count_agx3_decompresses();
+      VK_FROM_HANDLE(hk_device_memory, mem_obj, mem_h);
       const bool expect_hidden =
-         (mode == 0 || mode == 1 || mode == 9 || mode == 11 || mode == 13);
+         (mode == 0 || mode == 1 || mode == 9 || mode == 11 || mode == 13 ||
+          (mode == 15 && !mem_obj->host_visible));
       bool ok = fc >= 1;
       if (expect_hidden) {
          ok &= (effective == &submit && decomp == 0);
@@ -781,10 +806,10 @@ check_storage_clear_layout_hidden(VkCommandPool pool)
       } else {
          ok &= (effective != &submit && decomp >= 1);
       }
-      printf("%s storage-clear layout_hidden mode %u: fast_clears=%u "
-             "decompresses=%u spliced=%u%s\n",
-             agx_chip_name(dev->dev.chip), mode, fc, decomp,
-             effective != &submit, ok ? "" : "   WRONG");
+      printf("%s storage-clear layout_hidden mode %u (host_visible=%u): "
+             "fast_clears=%u decompresses=%u spliced=%u%s\n",
+             agx_chip_name(dev->dev.chip), mode, mem_obj->host_visible, fc,
+             decomp, effective != &submit, ok ? "" : "   WRONG");
       failures += !ok;
 
       hk_g17p_storage_submit_retire(dev, q0, &ctx, VK_SUCCESS, tl++);

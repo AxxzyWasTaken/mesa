@@ -324,6 +324,15 @@ void hk_g17p_storage_cmd_note_initial_transition(struct hk_cmd_buffer *cmd,
                                                  uint32_t layer_count,
                                                  VkImageLayout new_layout);
 
+enum hk_g17p_storage_barrier_op hk_g17p_storage_classify_barrier_ex(
+   const struct hk_g17p_storage_cmd_state *st, const struct hk_image *image,
+   const VkImageMemoryBarrier2 *bar, uint32_t queue_family_index,
+   bool has_deferred_clear, bool *acquire_out, bool *skipped_guard_out,
+   bool *skipped_reset_only_out);
+void hk_g17p_storage_cmd_note_skipped_range(
+   struct hk_cmd_buffer *cmd, struct hk_image *image,
+   const VkImageSubresourceRange *range, bool reset_only);
+/* Convenience/test wrappers over _classify_barrier_ex() / _note_skipped_range(). */
 enum hk_g17p_storage_barrier_op hk_g17p_storage_classify_barrier(
    const struct hk_g17p_storage_cmd_state *st, const struct hk_image *image,
    const VkImageMemoryBarrier2 *bar, uint32_t queue_family_index,
