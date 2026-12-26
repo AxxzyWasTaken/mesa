@@ -134,7 +134,76 @@ count_mode_uses(nir_def *def, unsigned *selects, unsigned *others,
    }
 }
 
-/* Value of a boolean when `mode` has the value `value`, or -1 if unknown. */
+static bool
+preamble_loads_equal(const nir_intrinsic_instr *a, const nir_intrinsic_instr *b)
+{
+   return a->intrinsic == nir_intrinsic_load_preamble &&
+          b->intrinsic == nir_intrinsic_load_preamble &&
+          a->def.num_components == b->def.num_components &&
+          a->def.bit_size == b->def.bit_size &&
+          nir_intrinsic_base(a) == nir_intrinsic_base(b) &&
+          nir_intrinsic_preamble_class(a) == nir_intrinsic_preamble_class(b);
+}
+
+static bool
+mode_alu_srcs_equal(const nir_alu_src *a, const nir_alu_src *b)
+{
+   if (a->src.ssa->bit_size != b->src.ssa->bit_size)
+      return false;
+   const unsigned swz_a = a->swizzle[0];
+   const unsigned swz_b = b->swizzle[0];
+   if (nir_src_is_const(a->src) && nir_src_is_const(b->src)) {
+      return nir_src_comp_as_uint(a->src, swz_a) ==
+             nir_src_comp_as_uint(b->src, swz_b);
+   }
+   const nir_intrinsic_instr *ia = nir_def_as_intrinsic_or_null(a->src.ssa);
+   const nir_intrinsic_instr *ib = nir_def_as_intrinsic_or_null(b->src.ssa);
+   return ia && ib && swz_a == swz_b && preamble_loads_equal(ia, ib);
+}
+
+static bool
+mode_defs_equal(const nir_def *a, const nir_def *b)
+{
+   if (a == b)
+      return true;
+   const nir_instr *ia = nir_def_instr(a);
+   const nir_instr *ib = nir_def_instr(b);
+   if (ia->type != ib->type || !is_mode_instr(ia) || !is_mode_instr(ib))
+      return false;
+
+   if (ia->type == nir_instr_type_intrinsic) {
+      return preamble_loads_equal(nir_instr_as_intrinsic(ia),
+                                  nir_instr_as_intrinsic(ib));
+   }
+
+   const nir_alu_instr *aa = nir_instr_as_alu(ia);
+   const nir_alu_instr *ab = nir_instr_as_alu(ib);
+   if (aa->op != ab->op)
+      return false;
+
+   const unsigned n = nir_op_infos[aa->op].num_inputs;
+   bool direct = true;
+   for (unsigned i = 0; i < n; ++i) {
+      if (!mode_alu_srcs_equal(&aa->src[i], &ab->src[i])) {
+         direct = false;
+         break;
+      }
+   }
+   if (direct)
+      return true;
+
+   if (n == 2 && (nir_op_infos[aa->op].algebraic_properties &
+                  NIR_OP_IS_2SRC_COMMUTATIVE)) {
+      return mode_alu_srcs_equal(&aa->src[0], &ab->src[1]) &&
+             mode_alu_srcs_equal(&aa->src[1], &ab->src[0]);
+   }
+   return false;
+}
+
+/* Value of a boolean when `mode` has the value `value`, or -1 if unknown.
+ * Keep scoring restricted to the chosen `mode` def so equivalent duplicates
+ * outside find_region() cannot inflate split scores with unrealised savings.
+ */
 static int
 known_value(const nir_def *def, const nir_def *mode, bool value)
 {
@@ -389,7 +458,31 @@ rewrite_uses_in_range(nir_builder *b, nir_def *def, unsigned first_idx,
 }
 
 static void
-specialize(nir_builder *b, struct exec_list *list, nir_def *mode, bool value)
+specialize_def(nir_builder *b, nir_def *def, unsigned first_idx,
+               unsigned last_idx, bool value)
+{
+   rewrite_uses_in_range(b, def, first_idx, last_idx, value);
+
+   /* If an inot(def) was defined before the split region, specialize its uses
+    * inside this arm as well. inot(def) inside the arm will fold via constant
+    * folding once its mode source is rewritten above.
+    */
+   nir_foreach_use_safe(src, def) {
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->block->index >= first_idx && use->block->index <= last_idx)
+         continue;
+      if (use->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(use);
+      if (alu->op == nir_op_inot && alu->def.num_components == 1 &&
+          alu->def.bit_size == 1)
+         rewrite_uses_in_range(b, &alu->def, first_idx, last_idx, !value);
+   }
+}
+
+static void
+specialize(nir_function_impl *impl, nir_builder *b, struct exec_list *list,
+           nir_def *mode, bool value)
 {
    nir_block *first = nir_cf_node_as_block(
       exec_node_data(nir_cf_node, exec_list_get_head(list), node));
@@ -397,23 +490,16 @@ specialize(nir_builder *b, struct exec_list *list, nir_def *mode, bool value)
       exec_node_data(nir_cf_node, exec_list_get_tail(list), node));
 
    b->cursor = nir_before_cf_list(list);
-   rewrite_uses_in_range(b, mode, first->index, last->index, value);
 
-   /* If an inot(mode) was defined before the split region, specialize its
-    * uses inside this arm as well. inot(mode) inside the arm will fold via
-    * constant folding once its mode source is rewritten above.
+   /* Rewrite `mode` and any duplicate equivalent preamble load/comparison
+    * defs (before or inside the arm) whose uses lie within this arm.
     */
-   nir_foreach_use_safe(src, mode) {
-      nir_instr *use = nir_src_use_instr(src);
-      if (use->block->index >= first->index &&
-          use->block->index <= last->index)
-         continue;
-      if (use->type != nir_instr_type_alu)
-         continue;
-      nir_alu_instr *alu = nir_instr_as_alu(use);
-      if (alu->op == nir_op_inot && alu->def.num_components == 1 &&
-          alu->def.bit_size == 1)
-         rewrite_uses_in_range(b, &alu->def, first->index, last->index, !value);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr_safe(instr, block) {
+         nir_def *def = nir_instr_def(instr);
+         if (def && mode_defs_equal(def, mode))
+            specialize_def(b, def, first->index, last->index, value);
+      }
    }
 }
 
@@ -567,8 +653,8 @@ unswitch_one(nir_function_impl *impl, bool allow_asym, bool *used_asym)
 
    nir_progress(true, impl, nir_metadata_none);
    nir_metadata_require(impl, nir_metadata_block_index);
-   specialize(&b, &nif->then_list, best, true);
-   specialize(&b, &nif->else_list, best_clone, false);
+   specialize(impl, &b, &nif->then_list, best, true);
+   specialize(impl, &b, &nif->else_list, best_clone, false);
    return true;
 }
 

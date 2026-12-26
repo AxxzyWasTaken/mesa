@@ -1345,6 +1345,120 @@ TEST_F(UniformMode, FullCompileNoOccupancyOrSpillRegression)
    }
 }
 
+/* Verify that specializing an unswitched uniform mode folds duplicate
+ * equivalent load_preamble and preamble-comparison SSA defs (including
+ * commuted operands and outside inot(dup)) inside both arms, while leaving
+ * distinct preamble slots or distinct constants untouched. */
+TEST_F(UniformMode, SpecializesDuplicateEquivalentPreambleModes)
+{
+   nir_def *p0 = nir_load_preamble(&b, 1, 32, .base = 104);
+   nir_def *m_primary = nir_ieq_imm(&b, p0, 3);
+   nir_def *p_dup_pre = nir_load_preamble(&b, 1, 32, .base = 104);
+   nir_def *m_dup_pre = nir_ieq(&b, nir_imm_int(&b, 3), p_dup_pre);
+   nir_def *not_dup_pre = nir_inot(&b, m_dup_pre);
+   nir_def *p_other = nir_load_preamble(&b, 1, 32, .base = 108);
+   nir_def *m_other_slot = nir_ieq_imm(&b, p_other, 3);
+   nir_def *m_other_val = nir_ieq_imm(&b, p0, 4);
+
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+   /* 4 branches on m_primary trigger branch-based unswitching. */
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_if *nif = nir_push_if(&b, m_primary);
+      nir_def *t = nir_fadd(&b, acc, input());
+      nir_push_else(&b, nif);
+      nir_def *e = nir_fmul(&b, acc, input());
+      nir_pop_if(&b, nif);
+      acc = nir_if_phi(&b, t, e);
+   }
+   /* Duplicate load_preamble + comparison inside the split region. */
+   nir_def *p_dup_in = nir_load_preamble(&b, 1, 32, .base = 104);
+   nir_def *m_dup_in = nir_ieq_imm(&b, p_dup_in, 3);
+   nir_if *dup_if = nir_push_if(&b, m_dup_in);
+   nir_def *dt = nir_fadd(&b, acc, nir_imm_float(&b, 1.0f));
+   nir_push_else(&b, dup_if);
+   nir_def *de = nir_fadd(&b, acc, nir_imm_float(&b, 2.0f));
+   nir_pop_if(&b, dup_if);
+   acc = nir_if_phi(&b, dt, de);
+
+   /* Outside inot(commuted duplicate) must also fold inside both arms. */
+   nir_if *inv_if = nir_push_if(&b, not_dup_pre);
+   nir_def *it = nir_fadd(&b, acc, nir_imm_float(&b, 3.0f));
+   nir_push_else(&b, inv_if);
+   nir_def *ie = nir_fadd(&b, acc, nir_imm_float(&b, 4.0f));
+   nir_pop_if(&b, inv_if);
+   acc = nir_if_phi(&b, it, ie);
+
+   /* Distinct preamble slot and distinct constant must NOT fold. */
+   nir_if *other_slot_if = nir_push_if(&b, m_other_slot);
+   nir_def *ost = nir_fadd(&b, acc, nir_imm_float(&b, 5.0f));
+   nir_push_else(&b, other_slot_if);
+   nir_def *ose = nir_fadd(&b, acc, nir_imm_float(&b, 6.0f));
+   nir_pop_if(&b, other_slot_if);
+   acc = nir_if_phi(&b, ost, ose);
+
+   nir_if *other_val_if = nir_push_if(&b, m_other_val);
+   nir_def *ovt = nir_fadd(&b, acc, nir_imm_float(&b, 7.0f));
+   nir_push_else(&b, other_val_if);
+   nir_def *ove = nir_fadd(&b, acc, nir_imm_float(&b, 8.0f));
+   nir_pop_if(&b, other_val_if);
+   acc = nir_if_phi(&b, ovt, ove);
+
+   output(acc);
+   check(agx_nir_unswitch_uniform_mode, true, 0);
+
+   /* Exactly 1 outer unswitched if + 2 surviving distinct-condition ifs in each
+    * arm = 5 total ifs (all 6 branches on base=104 == 3 folded completely). */
+   unsigned total_ifs = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      if (nir_block_get_following_if(block))
+         ++total_ifs;
+   }
+   EXPECT_EQ(total_ifs, 5u);
+}
+
+/* Adversarial: duplicate equivalent preamble defs in a sibling if arm outside
+ * find_region() must not inflate the candidate's split score with unrealised
+ * savings. */
+TEST_F(UniformMode, SiblingDuplicateDoesNotInflateSplitScore)
+{
+   nir_def *gate = nir_flt(&b, input(), nir_imm_float(&b, 0.5f));
+   nir_def *p_primary = nir_load_preamble(&b, 1, 32, .base = 104);
+   nir_def *m_primary = nir_ieq_imm(&b, p_primary, 3);
+   nir_def *acc0 = nir_imm_float(&b, 0.0f);
+
+   /* First sibling arm uses a duplicate load_preamble(base=104) == 3 with
+    * heavy math, but only 2 selects on that def (below threshold alone). */
+   nir_if *g1 = nir_push_if(&b, gate);
+   nir_def *p_sib = nir_load_preamble(&b, 1, 32, .base = 104);
+   nir_def *m_sib = nir_ieq_imm(&b, p_sib, 3);
+   nir_def *s1 = acc0;
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_def *x = input(), *y = input();
+      nir_def *a = x, *c = y;
+      for (unsigned k = 0; k < 15; ++k) {
+         a = nir_fadd(&b, nir_fmul(&b, a, x), y);
+         c = nir_fadd(&b, nir_fmul(&b, c, y), x);
+      }
+      s1 = nir_fadd(&b, s1, nir_bcsel(&b, m_sib, a, c));
+   }
+   nir_push_else(&b, g1);
+   /* Second sibling arm uses m_primary with 4 selects, but only 4 FP32 ops
+    * saved per side (well below MIN_FP32_SAVED = 24). */
+   nir_def *s2 = acc0;
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *x = input(), *y = input();
+      nir_def *a = nir_fadd(&b, x, y);
+      nir_def *c = nir_fmul(&b, x, y);
+      s2 = nir_fadd(&b, s2, nir_bcsel(&b, m_primary, a, c));
+   }
+   nir_pop_if(&b, g1);
+
+   output(nir_if_phi(&b, s1, s2));
+   /* m_primary only saves 4 FP32 ops in its own region; it must not credit the
+    * duplicate m_sib in the sibling arm to cross MIN_FP32_SAVED. */
+   check(agx_nir_unswitch_uniform_mode, false, 0);
+}
+
 /* Straight-line and structured programs from a fixed sequence of numbers */
 class RandomPrograms : public Fp32Pipe {
  protected:
