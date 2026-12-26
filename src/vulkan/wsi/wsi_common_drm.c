@@ -129,7 +129,17 @@ wsi_drm_check_dma_buf_sync_file_import_export(const struct wsi_device *wsi,
        .allocationSize = 4096,
        .pNext = (void *)&export_info};
    VkDeviceMemory mem;
-   result = wsi->AllocateMemory(device, &mem_info, NULL, &mem);
+   /* A driver may have memory types it cannot export, and one of them may be
+    * the first. This checks the kernel, so any exportable type will do. If it
+    * failed here, swapchain images would be presented without a fence.
+    */
+   result = VK_ERROR_FEATURE_NOT_PRESENT;
+   for (uint32_t t = 0; t < wsi->memory_props.memoryTypeCount; t++) {
+      mem_info.memoryTypeIndex = t;
+      result = wsi->AllocateMemory(device, &mem_info, NULL, &mem);
+      if (result == VK_SUCCESS)
+         break;
+   }
    if (result != VK_SUCCESS) {
       mesa_logd("wsi: failed to create memory for dma-buf sync import/export test.");
       goto out;
