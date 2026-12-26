@@ -5,6 +5,7 @@
 #include "agx3_compose/agx3_decode.h"
 #include "util/bitset.h"
 extern "C" {
+#include "agx3_transcode.h"
 #include "aurora/isa/disasm.h"
 }
 #include "agx3_uniform_integer_instr.h"
@@ -106,10 +107,22 @@ check_agx3b_uniform(const agx_instr *I, unsigned uniform, unsigned shift)
    for (unsigned i = 0; i < 6; ++i)
       EXPECT_EQ(f[(mad ? 60 : 45) + i], 1u);
 
-   EXPECT_FALSE(
-      agx3_uniform_integer_encode(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length));
-   EXPECT_FALSE(
-      agx3_uniform_integer_for_encoding(AGX_ISA_ENCODING_AGX3C, I, true, &d));
+   /* AGX3C also natively supports shifted uniform IADD and IMAD uniform
+    * addends (with shift in f55 on AGX3C rather than f54 on AGX3B). */
+   agx3_uniform_integer_desc m5_desc;
+   ASSERT_TRUE(agx3_uniform_integer_for_encoding(AGX_ISA_ENCODING_AGX3C, I,
+                                                 true, &m5_desc));
+   m5_desc.wait_mask = 63;
+   uint8_t m5_bytes[16], m5_length = 0;
+   ASSERT_TRUE(agx3_uniform_integer_encode(AGX_ISA_ENCODING_AGX3C, &m5_desc,
+                                           m5_bytes, &m5_length));
+   uint64_t m5_f[AGX3_MAX_FIELDS] = {};
+   ASSERT_GE(agx3_decode(&agx3c_table, m5_bytes, m5_length,
+                         mad ? AGX3_MN_imadd32 : AGX3_MN_iadd32, m5_f),
+             0);
+   if (!mad) {
+      EXPECT_EQ(m5_f[55], shift);
+   }
 }
 
 TEST(AGX3UniformInteger, ShiftedUniformAdd)
@@ -219,7 +232,7 @@ TEST(AGX3UniformInteger, RejectsUnsupportedShifts)
    ralloc_free(mem);
 }
 
-TEST(AGX3UniformInteger, PromotesMadAddendOnlyOnAGX3B)
+TEST(AGX3UniformInteger, PromotesMadAddendOnAGX3)
 {
    for (auto enc : {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
       for (unsigned bits : {16u, 32u}) {
@@ -244,7 +257,9 @@ TEST(AGX3UniformInteger, PromotesMadAddendOnlyOnAGX3B)
             else
                agx_opt_promote_constants(b->shader);
 
-            if (enc == AGX_ISA_ENCODING_AGX3B) {
+            /* On AGX3C, R*R+U addend promotion stays in the late round so it
+             * never displaces <256 uniforms in the ordinary round. */
+            if (enc == AGX_ISA_ENCODING_AGX3B || late) {
                ASSERT_EQ(I->src[2].type, AGX_INDEX_UNIFORM);
                EXPECT_EQ(I->src[2].value, 508u);
                EXPECT_EQ(b->shader->out->rodata.base_uniform, 508u);
@@ -347,19 +362,121 @@ TEST(AGX3UniformInteger, M5MadNativeBytesAndDomains)
          ASSERT_EQ(sscanf(w.hex + 2*j, "%2x", &expected), 1);
          EXPECT_EQ(bytes[j], expected) << "byte " << j << " witness " << w.hex;
       }
+      auto half_d = d;
+      half_d.half = true;
+      EXPECT_TRUE(agx3_uniform_integer_encode(key.dev.encoding, &half_d,
+                                              bytes, &length));
+      auto zero_d = d;
+      zero_d.src[2] = {AGX3_UI_ZERO, 0, false, false};
+      EXPECT_TRUE(agx3_uniform_integer_encode(key.dev.encoding, &zero_d,
+                                              bytes, &length));
       auto invalid = d;
-      invalid.half = true;
-      EXPECT_FALSE(agx3_uniform_integer_encode(key.dev.encoding, &invalid,
-                                               bytes, &length));
-      invalid = d;
-      invalid.src[2] = {AGX3_UI_ZERO, 0};
-      EXPECT_FALSE(agx3_uniform_integer_encode(key.dev.encoding, &invalid,
-                                               bytes, &length));
-      invalid = d;
       invalid.shift = 3;
       EXPECT_FALSE(agx3_uniform_integer_encode(key.dev.encoding, &invalid,
                                                bytes, &length));
       ralloc_free(mem);
+   }
+}
+
+TEST(AGX3UniformInteger, M5ExtendedFormsAndAgx3dTranscode)
+{
+   auto check_encode_and_transcode = [&](const agx3_uniform_integer_desc &d,
+                                         enum agx3_mnemonic mn) {
+      uint8_t bytes[16] = {};
+      uint8_t length = 0;
+      ASSERT_TRUE(agx3_uniform_integer_encode(AGX_ISA_ENCODING_AGX3C, &d, bytes,
+                                              &length));
+      ASSERT_GT(length, 0u);
+
+      uint64_t f_c[AGX3_MAX_FIELDS] = {};
+      ASSERT_GE(agx3_decode(&agx3c_table, bytes, length, mn, f_c), 0);
+      EXPECT_EQ(f_c[2], d.dest);
+      EXPECT_EQ(f_c[10], d.half ? 1u : 2u);
+      if (d.op == AGX3_UI_ADD || d.op == AGX3_UI_SUB) {
+         EXPECT_EQ(f_c[55], d.shift);
+      }
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, NULL);
+      memcpy(util_dynarray_grow_bytes(&bin, 1, length), bytes, length);
+      const char *why = nullptr;
+      unsigned fail_offset = 0;
+      EXPECT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_offset))
+         << (why ? why : "unknown");
+      uint64_t f_d[AGX3_MAX_FIELDS] = {};
+      ASSERT_GE(agx3_decode(&agx3d_table, (const uint8_t *)bin.data, bin.size,
+                            mn, f_d),
+                0);
+      EXPECT_EQ(f_d[2], d.dest);
+      EXPECT_EQ(f_d[10], d.half ? 1u : 2u);
+      if (d.op == AGX3_UI_ADD || d.op == AGX3_UI_SUB) {
+         EXPECT_EQ(f_d[55], d.shift);
+      }
+      util_dynarray_fini(&bin);
+   };
+
+   /* 16-bit and 32-bit iadd32/isub32 with shifts 0..4, both U op R and R op U,
+    * including U - R and 8-slot wait masks. */
+   for (bool half : {false, true}) {
+      for (auto op : {AGX3_UI_ADD, AGX3_UI_SUB}) {
+         for (bool u_first : {false, true}) {
+            for (uint8_t shift = 0; shift <= 4; ++shift) {
+               SCOPED_TRACE(testing::Message()
+                            << "half=" << half << " op=" << op
+                            << " u_first=" << u_first
+                            << " shift=" << (unsigned)shift);
+               agx3_uniform_integer_desc d = {};
+               d.op = op;
+               d.half = half;
+               d.dest = half ? 5 : 4;
+               d.shift = shift;
+               d.wait_mask = 0xa5;
+               agx3_uniform_integer_src u = {AGX3_UI_UNIFORM,
+                                             (uint16_t)(half ? 511 : 508),
+                                             false, false};
+               agx3_uniform_integer_src r = {AGX3_UI_REGISTER,
+                                             (uint16_t)(half ? 7 : 6), true,
+                                             false};
+               d.src[0] = u_first ? u : r;
+               d.src[1] = u_first ? r : u;
+               check_encode_and_transcode(
+                  d, op == AGX3_UI_SUB ? AGX3_MN_isub32 : AGX3_MN_iadd32);
+            }
+         }
+      }
+   }
+
+   /* 16-bit and 32-bit imadd32: R*R+U, R*U+#0, U*R+#0, R*U+R, R*U+U. */
+   for (bool half : {false, true}) {
+      agx3_uniform_integer_src r0 = {AGX3_UI_REGISTER,
+                                     (uint16_t)(half ? 3 : 2), true, false};
+      agx3_uniform_integer_src r1 = {AGX3_UI_REGISTER,
+                                     (uint16_t)(half ? 5 : 4), false, true};
+      agx3_uniform_integer_src u0 = {AGX3_UI_UNIFORM,
+                                     (uint16_t)(half ? 509 : 506), false,
+                                     false};
+      agx3_uniform_integer_src u1 = {AGX3_UI_UNIFORM,
+                                     (uint16_t)(half ? 511 : 508), false,
+                                     false};
+      agx3_uniform_integer_src z0 = {AGX3_UI_ZERO, 0, false, false};
+
+      agx3_uniform_integer_src shapes[5][3] = {
+         {r0, r1, u1},
+         {r0, u0, z0},
+         {u0, r0, z0},
+         {r0, u0, r1},
+         {r0, u0, u1},
+      };
+      for (unsigned s = 0; s < 5; ++s) {
+         SCOPED_TRACE(testing::Message() << "half=" << half << " shape=" << s);
+         agx3_uniform_integer_desc d = {};
+         d.op = AGX3_UI_MAD;
+         d.half = half;
+         d.dest = half ? 9 : 8;
+         d.wait_mask = 0xc3;
+         memcpy(d.src, shapes[s], sizeof(d.src));
+         check_encode_and_transcode(d, AGX3_MN_imadd32);
+      }
    }
 }
 
@@ -428,6 +545,16 @@ TEST(AGX3UniformInteger, M5MadPromotionRefusesUnwitnessedDomains)
                                                       false, &d));
       } else {
          EXPECT_NE(I->src[1].type, AGX_INDEX_UNIFORM) << variant;
+      }
+      if (variant == 0) {
+         /* 16-bit IMAD constants stay out of the ordinary round to avoid
+          * crowding <256 uniforms, and promote in the late round. */
+         agx_opt_promote_m5_float_constants(b->shader);
+         EXPECT_EQ(I->src[1].type, AGX_INDEX_UNIFORM);
+         EXPECT_EQ(I->src[2].type, AGX_INDEX_UNIFORM);
+         agx3_uniform_integer_desc d;
+         EXPECT_TRUE(agx3_uniform_integer_for_encoding(key.dev.encoding, I,
+                                                      false, &d));
       }
       ralloc_free(mem);
    }
