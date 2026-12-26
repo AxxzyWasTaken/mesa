@@ -2610,6 +2610,7 @@ struct hk_descriptor_set_layout;
 struct vk_descriptor_set_layout;
 struct agx_gen1_ray_query_layout;
 bool hk_shader_writes_images(const nir_shader *nir);
+bool hk_nir_cover_no_physical_writes(nir_shader *nir);
 
 struct agx_gen1_ray_query_layout
 hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir);

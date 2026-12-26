@@ -30080,6 +30080,15 @@ hk_analyze_physical_access(nir_shader *nir, bool *no_writes_out,
    *no_access_out = no_access;
 }
 
+bool
+hk_nir_cover_no_physical_writes(nir_shader *nir)
+{
+   bool no_writes = false;
+   bool no_access = false;
+   hk_analyze_physical_access(nir, &no_writes, &no_access);
+   return no_writes;
+}
+
 /* hk_pixel_interlock_by_sample does not order fragments that cover different
  * samples of one pixel. Say so when a pipeline may depend on it. */
 static void

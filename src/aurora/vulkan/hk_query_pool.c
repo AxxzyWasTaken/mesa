@@ -4740,7 +4740,8 @@ hk_CmdCopyQueryPoolResultsToMemoryKHR(
 
    uint64_t offset_B;
    VkBuffer dst = hk_address_range_buffer(cmd, pDstRange->address,
-                                          pDstRange->size, dstFlags, &offset_B);
+                                          pDstRange->size, dstFlags, &offset_B,
+                                          true);
    if (dst != VK_NULL_HANDLE)
       hk_CmdCopyQueryPoolResults(commandBuffer, queryPool, firstQuery,
                                  queryCount, dst, offset_B, pDstRange->stride,

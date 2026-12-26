@@ -5832,7 +5832,8 @@ hk_cmd_bind_shaders(struct vk_command_buffer *vk_cmd, uint32_t stage_count,
        * even if its address was never queried through this particular buffer.
        * Reads can't change the bytes that a coverage proof depends on. */
       if (unlikely(shader && !shader->cover_no_physical_writes && !cmd->in_meta))
-         p_atomic_set(&hk_cmd_buffer_device(cmd)->cover_physical_writes, true);
+         hk_cover_note_physical_write(hk_cmd_buffer_device(cmd),
+                                      HK_COVER_PHYS_SHADER);
       if (stages[i] == MESA_SHADER_COMPUTE || stages[i] == MESA_SHADER_KERNEL)
          hk_cmd_bind_compute_shader(cmd, shader);
       else

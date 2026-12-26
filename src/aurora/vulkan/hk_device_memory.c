@@ -1549,29 +1549,69 @@ hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset, uint64_t size
    return miss;
 }
 
-/* Resolve descriptor addresses while the allocation is pinned by the tree
- * lock. Unresolved or alternate addresses require the physical-write veto. */
+/* Resolve writable device-address ranges while the allocation is pinned by
+ * dev->image_va_binds_lock. Live sparse buffer VAs are checked after releasing
+ * that lock (every memory bound to a sparse buffer is already marked
+ * HK_COVER_WRITE_SPARSE in hk_QueueBindSparse()). Only unresolved or
+ * out-of-bounds addresses escalate to the device-wide physical-write veto. */
 void
-hk_cover_address_write(struct hk_device *dev, uint64_t addr, uint64_t size)
+hk_cover_address_write_ex(struct hk_device *dev, uint64_t addr, uint64_t size,
+                          bool tail, bool require_mmap_independent,
+                          enum hk_cover_phys_cause cause)
 {
-   if (!addr || !size || !dev->dev.ops.bo_mmap_independent)
+   if (!addr || (!tail && !size))
       return;
+
+   if (!dev->dev.ops.bo_mmap_independent) {
+      if (!require_mmap_independent)
+         hk_cover_note_physical_write(dev, cause);
+      return;
+   }
 
    if (hk_cover_addressable_rejected(dev))
       return;
 
+   bool found = false;
+   bool overflow = false;
    simple_mtx_lock(&dev->image_va_binds_lock);
    struct rb_node *node =
       rb_tree_search(&dev->cover_inputs, &addr, hk_cover_input_compare);
    if (node) {
       struct hk_device_memory *mem =
          rb_node_data(struct hk_device_memory, node, cover_node);
-      hk_cover_note_range(mem, addr - hk_device_memory_addr(mem), size,
-                          HK_COVER_WRITE_BDA);
-   } else {
-      p_atomic_set(&dev->cover_physical_writes, true);
+      const uint64_t off = addr - hk_device_memory_addr(mem);
+      const uint64_t avail = mem->cover_size - off;
+      uint64_t write_size;
+      if (tail || size == VK_WHOLE_SIZE) {
+         write_size = avail;
+      } else if (size <= avail) {
+         write_size = size;
+      } else {
+         write_size = avail;
+         overflow = true;
+      }
+      hk_cover_note_range(mem, off, write_size, HK_COVER_WRITE_BDA);
+      found = true;
    }
    simple_mtx_unlock(&dev->image_va_binds_lock);
+
+   if (overflow) {
+      hk_cover_note_physical_write(dev, cause);
+      return;
+   }
+   if (found)
+      return;
+
+   if (hk_sparse_address_covers(dev, addr, size, tail))
+      return;
+
+   hk_cover_note_physical_write(dev, cause);
+}
+
+void
+hk_cover_address_write(struct hk_device *dev, uint64_t addr, uint64_t size)
+{
+   hk_cover_address_write_ex(dev, addr, size, false, true, HK_COVER_PHYS_DESC);
 }
 
 /* A buffer or a storage image is bound to bytes [lo, hi) of the memory's BO:

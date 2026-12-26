@@ -297,6 +297,73 @@ static void check_copy(VkAccelerationStructureKHR src,
                                               &load);
    assert(dev.cover_physical_writes);
    assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
+
+   /* With bo_mmap_independent and tracked allocations, AS copies mark only
+    * their destination memory without setting cover_physical_writes. */
+   {
+      VK_FROM_HANDLE(vk_acceleration_structure, dst_as, dst);
+      const uint64_t dst_va_base = vk_acceleration_structure_get_va(dst_as);
+      const uint64_t dst_mem_size = dst_as->size + 8192;
+      struct agx_va dst_va = {.addr = dst_va_base, .size_B = dst_mem_size};
+      struct agx_bo dst_bo = {.va = &dst_va, .size = dst_mem_size};
+      struct hk_device_memory dst_mem = {
+         .vk = {.size = dst_mem_size},
+         .bo = &dst_bo,
+         .cover_size = dst_mem_size,
+         .cover_bda = true,
+      };
+      struct agx_va other_va = {.addr = UINT64_C(0x7000000000), .size_B = 65536};
+      struct agx_bo other_bo = {.va = &other_va, .size = 65536};
+      struct hk_device_memory other_mem = {
+         .vk = {.size = 65536},
+         .bo = &other_bo,
+         .cover_size = 65536,
+         .cover_bda = true,
+      };
+      simple_mtx_init(&dst_mem.shader_reach.lock, mtx_plain);
+      simple_mtx_init(&other_mem.shader_reach.lock, mtx_plain);
+      simple_mtx_init(&dev.image_va_binds_lock, mtx_plain);
+      rb_tree_init(&dev.cover_inputs);
+      rb_tree_insert(&dev.cover_inputs, &dst_mem.cover_node,
+                     hk_cover_input_order);
+      rb_tree_insert(&dev.cover_inputs, &other_mem.cover_node,
+                     hk_cover_input_order);
+      dev.dev.ops.bo_mmap_independent = true;
+      dev.cover_physical_writes = false;
+      dev.cover_physical_writes_causes = 0;
+
+      cmd->vk.record_result = VK_SUCCESS;
+      hk_CmdCopyAccelerationStructureKHR(hk_cmd_buffer_to_handle(cmd), &info);
+      assert(!dev.cover_physical_writes);
+      assert(!dev.cover_physical_writes_causes);
+      assert(hk_cover_range_miss(&dst_mem, 0, dst_as->size) != NULL);
+      assert(hk_cover_range_miss(&dst_mem, dst_as->size, 4096) == NULL);
+      assert(hk_cover_range_miss(&other_mem, 0, 65536) == NULL);
+
+      const VkCopyAccelerationStructureToMemoryInfoKHR store = {
+         .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_TO_MEMORY_INFO_KHR,
+         .src = src,
+         .dst = {.deviceAddress = dst_va_base + dst_as->size + 4096},
+         .mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR,
+      };
+      hk_CmdCopyAccelerationStructureToMemoryKHR(hk_cmd_buffer_to_handle(cmd),
+                                                 &store);
+      assert(!dev.cover_physical_writes);
+      assert(!dev.cover_physical_writes_causes);
+      assert(hk_cover_range_miss(&dst_mem, dst_as->size, 4096) == NULL);
+      assert(hk_cover_range_miss(&dst_mem, dst_as->size + 4096, 4096) != NULL);
+      assert(hk_cover_range_miss(&other_mem, 0, 65536) == NULL);
+
+      rb_tree_remove(&dev.cover_inputs, &dst_mem.cover_node);
+      rb_tree_remove(&dev.cover_inputs, &other_mem.cover_node);
+      dev.dev.ops.bo_mmap_independent = false;
+      util_dynarray_fini(&dst_mem.cover_writes);
+      util_dynarray_fini(&other_mem.cover_writes);
+      simple_mtx_destroy(&dst_mem.shader_reach.lock);
+      simple_mtx_destroy(&other_mem.shader_reach.lock);
+      simple_mtx_destroy(&dev.image_va_binds_lock);
+   }
+
    vk_object_base_finish(&cmd->vk.base);
    free(cmd);
 }

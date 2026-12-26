@@ -1131,6 +1131,7 @@ main(int argc, char **argv)
             hk_ray_tracing_pipeline_from_handle(roundtrip);
          CHECK(r->stage_count == p->stage_count &&
                r->group_count == p->group_count);
+         CHECK(!p->cover_no_physical_writes && !r->cover_no_physical_writes);
          CHECK(r->shader == NULL && r->kernel_count == (!library && st == 0 ? 1 : 0) &&
                r->base.stages == p->base.stages);
          if (r->kernel_count)
@@ -1159,6 +1160,8 @@ main(int argc, char **argv)
             link.stageCount = link.groupCount = 0;
             VkPipeline linked;
             CHECK(create(VK_NULL_HANDLE, &link, &linked) == VK_SUCCESS);
+            CHECK(!hk_ray_tracing_pipeline_from_handle(linked)
+                      ->cover_no_physical_writes);
             destroy(linked);
             VkPipelineCreateInfoKHR w = {
                .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR,
@@ -1285,6 +1288,64 @@ main(int argc, char **argv)
       destroy(mp);
       vk_common_DestroyPipelineBinaryKHR(device, bin, &alloc);
       vk_common_DestroyShaderModule(device, rgen_mod, NULL);
+   }
+
+   /* A ray-tracing pipeline without physical pointer stores sets
+    * cover_no_physical_writes and preserves it across binary round-trips. */
+   {
+      const bool prev_clock = stages_read_clock;
+      stages_read_clock = false;
+      VkShaderModule clean_mod;
+      VkShaderModuleCreateInfo clean_mi = {
+         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = sizeof(raygen),
+         .pCode = raygen,
+      };
+      CHECK(vk_common_CreateShaderModule(device, &clean_mi, NULL, &clean_mod) ==
+            VK_SUCCESS);
+      VkPipelineShaderStageCreateInfo clean_stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR,
+         .module = clean_mod,
+         .pName = "main",
+      };
+      VkRayTracingShaderGroupCreateInfoKHR clean_group = {
+         .sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR,
+         .type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR,
+         .generalShader = 0,
+         .closestHitShader = VK_SHADER_UNUSED_KHR,
+         .anyHitShader = VK_SHADER_UNUSED_KHR,
+         .intersectionShader = VK_SHADER_UNUSED_KHR,
+      };
+      VkRayTracingPipelineCreateInfoKHR cci = info(0);
+      cci.stageCount = 1;
+      cci.pStages = &clean_stage;
+      cci.groupCount = 1;
+      cci.pGroups = &clean_group;
+
+      VkPipeline cp;
+      CHECK(create(VK_NULL_HANDLE, &cci, &cp) == VK_SUCCESS);
+      struct hk_ray_tracing_pipeline *p =
+         hk_ray_tracing_pipeline_from_handle(cp);
+      CHECK(p->cover_no_physical_writes);
+
+      VkPipelineBinaryKHR cbin = capture(cp);
+      VkPipelineBinaryInfoKHR cbinfo = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR,
+         .binaryCount = 1,
+         .pPipelineBinaries = &cbin,
+      };
+      cci.pNext = &cbinfo;
+      cci.pStages = NULL;
+      VkPipeline cr;
+      CHECK(create(VK_NULL_HANDLE, &cci, &cr) == VK_SUCCESS);
+      CHECK(hk_ray_tracing_pipeline_from_handle(cr)->cover_no_physical_writes);
+
+      destroy(cr);
+      destroy(cp);
+      vk_common_DestroyPipelineBinaryKHR(device, cbin, &alloc);
+      vk_common_DestroyShaderModule(device, clean_mod, NULL);
+      stages_read_clock = prev_clock;
    }
 
    /* The internal cache is the device's memory cache, weak as hk creates it:

@@ -71,9 +71,13 @@ hk_trace_rays_record(const VkStridedDeviceAddressRegionKHR *raygen,
 static struct hk_ray_tracing_pipeline *
 hk_bound_rt_pipeline(struct hk_cmd_buffer *cmd)
 {
-   /* Ray kernels bypass the graphics/compute shader bind hook. */
-   p_atomic_set(&hk_cmd_buffer_device(cmd)->cover_physical_writes, true);
    struct hk_ray_tracing_pipeline *pipeline = cmd->rt.pipeline;
+   /* Ray kernels bypass the graphics/compute shader bind hook; only escalate
+    * to device-wide physical writes when a stage is not proven free of
+    * physical pointer stores. */
+   if (!pipeline || !pipeline->cover_no_physical_writes)
+      hk_cover_note_physical_write(hk_cmd_buffer_device(cmd),
+                                   HK_COVER_PHYS_TRACE_RAYS);
 
    if (pipeline == NULL ||
        (pipeline->shader == NULL && pipeline->kernel_count == 0)) {
