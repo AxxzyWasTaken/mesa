@@ -143,7 +143,7 @@ libasahi_decode = static_library(
   dependencies : [dep_valgrind, idep_mesautil],
   c_args : [no_override_init_args, '-Wno-c2x-extensions'],
   gnu_symbol_visibility : 'hidden',
-  link_with : [libagx2_disasm, libagx3d_disasm],
+  link_with : [libagx2_disasm, libagx3b_disasm, libagx3c_disasm, libagx3d_disasm],
   build_by_default : false,
 )
 
@@ -153,7 +153,7 @@ libasahi_decode_shared = shared_library(
   dependencies : [dep_valgrind, idep_mesautil],
   c_args : [no_override_init_args, '-Wno-c2x-extensions'],
   build_by_default : with_tools.contains('aurora'),
-  link_with : [libagx2_disasm, libagx3d_disasm],
+  link_with : [libagx2_disasm, libagx3b_disasm, libagx3c_disasm, libagx3d_disasm],
 )
 
 if asahi_lib_has_virtio
@@ -410,6 +410,19 @@ if with_tests
       dependencies : [idep_agx_pack, idep_mesautil],
       link_with : [libasahi_lib],
       c_args : [c_msvc_compat_args],
+      gnu_symbol_visibility : 'hidden',
+    ),
+    suite : ['asahi'],
+  )
+  test(
+    'asahi-decode-agx3',
+    executable(
+      'asahi-decode-agx3',
+      files('tests/test-decode-agx3.c'),
+      include_directories : [inc_include, inc_src, inc_asahi],
+      dependencies : [idep_agx_pack, idep_mesautil],
+      link_with : [libasahi_decode],
+      c_args : [c_msvc_compat_args, '-UNDEBUG'],
       gnu_symbol_visibility : 'hidden',
     ),
     suite : ['asahi'],
