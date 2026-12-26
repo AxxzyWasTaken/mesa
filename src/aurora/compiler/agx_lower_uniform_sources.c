@@ -104,7 +104,7 @@ agx3b_uniform_unary_float_instruction(const agx_context *ctx,
                                       const agx_instr *I, bool post_ra,
                                       enum agx3b_unary_float_op *out_op)
 {
-   if (!ctx->key || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B ||
+   if (!ctx->key || !agx_isa_is_agx3(ctx->key->dev.encoding) ||
        ctx->is_preamble || I->nr_dests != 1 || I->nr_srcs != 1 || I->saturate)
       return false;
 
@@ -152,8 +152,10 @@ agx3b_uniform_unary_float_instruction(const agx_context *ctx,
        (dest.size != AGX_SIZE_16 && dest.size != AGX_SIZE_32))
       return false;
 
+   const unsigned max_dest =
+      ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C ? 256u : 192u;
    if (post_ra &&
-       (dest.value >= 192 || (dest.size == AGX_SIZE_32 && (dest.value & 1))))
+       (dest.value >= max_dest || (dest.size == AGX_SIZE_32 && (dest.value & 1))))
       return false;
 
    if (src.type != AGX_INDEX_UNIFORM || src.memory || src.cache ||
@@ -258,16 +260,16 @@ agx_instr_accepts_uniform(enum agx_isa_encoding encoding, enum agx_opcode op,
    case AGX_OPCODE_SRSQRT:
    case AGX_OPCODE_LOG2:
    case AGX_OPCODE_EXP2:
-      /* AGX3B unary float ops (f32rint/f32rcp/f32rsqrt/f32sqrtstep/f32log2/
+      /* AGX3 unary float ops (f32rint/f32rcp/f32rsqrt/f32sqrtstep/f32log2/
        * f32exp2) read directly from the 9-bit uniform file (f25=3, f19=0..511;
        * aligned even u0..u510 for f32). Instruction-level width/modifier rules
        * are enforced by agx3b_uniform_unary_float_instruction(). */
-      if (encoding == AGX_ISA_ENCODING_AGX3B)
+      if (agx_isa_is_agx3(encoding))
          return src_index == 0 && value < 512 &&
                 (size == AGX_SIZE_16 || (size == AGX_SIZE_32 && !(value & 1)));
       return encoding == AGX_ISA_ENCODING_AGX2 && !is_64;
    case AGX_OPCODE_SINC_AGX3:
-      return encoding == AGX_ISA_ENCODING_AGX3B && src_index == 0 &&
+      return agx_isa_is_agx3(encoding) && src_index == 0 &&
              size == AGX_SIZE_32 && !(value & 1) && value < 512;
    case AGX_OPCODE_FLTNORM_AGX3:
       /* G17P colour packing has native uniform operands in both lanes.
@@ -2593,7 +2595,7 @@ agx_lower_uniform_sources(agx_context *ctx)
              ctx->is_preamble || I->src[s].abs || I->src[s].neg ||
              I->src[s].memory || agx_channels(I->src[s]) != 1);
          const bool copy_unary_float_uniform =
-            ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+            agx_isa_is_agx3(ctx->key->dev.encoding) &&
             agx3b_is_unary_float_op(I->op) &&
             !agx3b_uniform_unary_float_instruction(ctx, I, false, NULL);
          /* A G17P select compares a uniform (a half, or an aligned word)

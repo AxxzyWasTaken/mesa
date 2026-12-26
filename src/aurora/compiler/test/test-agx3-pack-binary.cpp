@@ -17955,6 +17955,47 @@ TEST_F(AGX3PackBinary, ReciprocalEncodesAboveTheOldRegisterGate)
    EXPECT_FALSE(pack(b).empty());
 }
 
+TEST_F(AGX3PackBinary, UniformUnaryFloatEncodesAndTranscodesOnAgx3cAndAgx3d)
+{
+   const enum agx_opcode ops[] = {
+      AGX_OPCODE_ROUNDEVEN, AGX_OPCODE_TRUNC,  AGX_OPCODE_CEIL,
+      AGX_OPCODE_FLOOR,     AGX_OPCODE_RCP,    AGX_OPCODE_RSQRT,
+      AGX_OPCODE_SRSQRT,    AGX_OPCODE_LOG2,   AGX_OPCODE_EXP2,
+      AGX_OPCODE_SINC_AGX3,
+   };
+   for (enum agx_chip chip : {AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      agx_device_key_set_target(&key.dev, chip);
+      for (enum agx_opcode op : ops) {
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         agx_index dest = agx_register(254, AGX_SIZE_32);
+         agx_index src = agx_uniform(510, AGX_SIZE_32);
+         src.abs = true;
+         src.neg = (op != AGX_OPCODE_RSQRT && op != AGX_OPCODE_SRSQRT);
+         agx_instr *I = agx_alloc_instr(b, op, 1, 1);
+         I->dest[0] = dest;
+         I->src[0] = src;
+         agx_builder_insert(&b->cursor, I);
+         agx_stop(b);
+
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty())
+            << "chip=" << chip << " op=" << op << " " << agx3_last_pack_refusal();
+         if (chip == AGX_CHIP_G18G) {
+            struct util_dynarray agx3d = UTIL_DYNARRAY_INIT;
+            memcpy(util_dynarray_grow_bytes(&agx3d, 1, code.size()),
+                   code.data(), code.size());
+            const char *why = NULL;
+            unsigned fail_offset = 0;
+            EXPECT_TRUE(agx3_transcode_agx3d(&agx3d, 0, &why, &fail_offset))
+               << "op=" << op << " why=" << (why ? why : "?")
+               << " off=" << fail_offset;
+            util_dynarray_fini(&agx3d);
+         }
+      }
+   }
+}
+
 TEST_F(AGX3PackBinary, HalfReciprocalSqrtMatchesNativeAndRefusesModifier)
 {
    agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B);

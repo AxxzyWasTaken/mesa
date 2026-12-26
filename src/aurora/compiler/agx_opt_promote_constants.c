@@ -719,7 +719,7 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
       return false;
    }
 
-   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+   if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
        agx3b_is_unary_float_op(I->op)) {
       if (s != 0 || I->nr_srcs != 1 || uniform >= AGX_NUM_UNIFORMS)
          return false;
@@ -1221,18 +1221,20 @@ late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
          I->op == AGX_OPCODE_ASR)))
       return agx3_integer_accepts_uniform(ctx, I, s, uniform, size);
 
+   if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
+       agx3b_is_unary_float_op(I->op)) {
+      if (s != 0 || I->nr_srcs != 1 || uniform >= AGX_NUM_UNIFORMS ||
+          agx3b_avoids_half_float_uniform_in_loop(ctx, I, size,
+                                                  block_in_loop))
+         return false;
+      agx_instr candidate = *I;
+      agx_index src0 = agx_replace_index(I->src[0], agx_uniform(uniform, size));
+      candidate.src = &src0;
+      return agx3b_uniform_unary_float_instruction(ctx, &candidate, false,
+                                                   NULL);
+   }
+
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
-      if (agx3b_is_unary_float_op(I->op)) {
-         if (s != 0 || I->nr_srcs != 1 || uniform >= AGX_NUM_UNIFORMS ||
-             agx3b_avoids_half_float_uniform_in_loop(ctx, I, size,
-                                                     block_in_loop))
-            return false;
-         agx_instr candidate = *I;
-         agx_index src0 = agx_replace_index(I->src[0], agx_uniform(uniform, size));
-         candidate.src = &src0;
-         return agx3b_uniform_unary_float_instruction(ctx, &candidate, false,
-                                                      NULL);
-      }
       if (agx3b_avoids_half_float_uniform_in_loop(ctx, I, size, block_in_loop))
          return false;
       return (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||

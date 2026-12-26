@@ -7156,7 +7156,6 @@ static void test_native_fmax_abs(void)
 static void
 test_agx3b_unary_float_uniform(void)
 {
-   const enum agx_isa_encoding enc = AGX_ISA_ENCODING_AGX3B;
    struct op_spec {
       enum agx3b_unary_float_op op;
       enum agx3_mnemonic mn;
@@ -7181,126 +7180,139 @@ test_agx3b_unary_float_uniform(void)
       {AGX3B_UNARY_SINC, AGX3_MN_f32sinc, -1, false, false, false, false, false, false},
    };
 
-   const uint16_t f32_dests[] = {0, 2, 190};
-   const uint16_t f16_dests[] = {0, 1, 191};
+   const enum agx_isa_encoding encs[] = {
+      AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C,
+   };
    const uint16_t f32_uniforms[] = {0, 2, 254, 256, 300, 510};
    const uint16_t f16_uniforms[] = {0, 1, 255, 256, 307, 511};
 
-   for (unsigned i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
-      const struct op_spec *s = &ops[i];
-      const uint16_t wait_base = s->is_rcp ? 49 : 35;
+   for (unsigned ei = 0; ei < 2; ++ei) {
+      const enum agx_isa_encoding enc = encs[ei];
+      const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+      const agx3_table *tbl = m5 ? &agx3c_table : &agx3b_table;
+      const unsigned slots = m5 ? 8u : 6u;
+      const uint16_t max_dest = m5 ? 256u : 192u;
+      const uint16_t f32_dests[] = {0, 2, (uint16_t)(max_dest - 2)};
+      const uint16_t f16_dests[] = {0, 1, (uint16_t)(max_dest - 1)};
 
-      /* Full 6-bit wait mask sweep (0x00..0x3f) on low & high-bank f32 uniforms. */
-      for (uint16_t wait = 0; wait < 64; ++wait) {
-         uint8_t bytes[AGX3_ALU_MAX_LENGTH];
-         uint8_t len = 0;
-         uint64_t fields[AGX3_MAX_FIELDS];
-         const uint16_t u = (wait & 1) ? 510 : 0;
-         const bool abs_m = (wait & 2) != 0;
-         const bool neg_m = (wait & 4) != 0;
-         const bool cache = (wait & 8) != 0;
-         assert(agx3b_alu_unary_uniform(enc, s->op, 2, u, false, false, abs_m,
-                                        neg_m, cache, wait, bytes, &len));
-         assert(len == 10);
-         assert(agx3_decode(&agx3b_table, bytes, len, s->mn, fields) >= 0);
-         assert(fields[9] == 2 && fields[10] == 2 && fields[2] == 2);
-         assert(fields[11] == (uint64_t)cache);
-         assert(fields[25] == 3 && fields[26] == 2 && fields[19] == u);
-         assert(fields[27] == 0 && fields[29] == 0);
-         assert(fields[30] == (uint64_t)abs_m && fields[31] == (uint64_t)neg_m);
-         assert(fields[14] == 0);
-         if (s->rint_mode >= 0)
-            assert(fields[43] == (uint64_t)s->rint_mode);
-         else if (s->is_rcp)
-            assert(fields[43] == 2);
-         for (unsigned bit = 0; bit < 6; ++bit)
-            assert(fields[wait_base + bit] == ((wait >> bit) & 1u));
-      }
+      for (unsigned i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
+         const struct op_spec *s = &ops[i];
+         const uint16_t wait_base = s->is_rcp ? 49 : 35;
 
-      /* 32-bit dest/src matrix with modifiers and boundaries. */
-      for (unsigned di = 0; di < sizeof(f32_dests) / sizeof(f32_dests[0]); ++di) {
-         for (unsigned ui = 0; ui < sizeof(f32_uniforms) / sizeof(f32_uniforms[0]); ++ui) {
-            for (unsigned m = 0; m < 4; ++m) {
-               uint8_t bytes[AGX3_ALU_MAX_LENGTH];
-               uint8_t len = 0;
-               uint64_t fields[AGX3_MAX_FIELDS];
-               const bool abs_m = (m & 1) != 0;
-               const bool neg_m = (m & 2) != 0;
-               assert(agx3b_alu_unary_uniform(enc, s->op, f32_dests[di],
-                                              f32_uniforms[ui], false, false,
-                                              abs_m, neg_m, true, 0x25, bytes,
-                                              &len));
-               assert(len == 10);
-               assert(agx3_decode(&agx3b_table, bytes, len, s->mn, fields) >= 0);
-               assert(fields[2] == f32_dests[di] && fields[10] == 2);
-               assert(fields[25] == 3 && fields[26] == 2 &&
-                      fields[19] == f32_uniforms[ui]);
-               assert(fields[30] == (uint64_t)abs_m &&
-                      fields[31] == (uint64_t)neg_m);
-            }
+         /* Full wait mask sweep on low & high-bank f32 uniforms. */
+         for (uint16_t wait = 0; wait < (1u << slots); ++wait) {
+            uint8_t bytes[AGX3_ALU_MAX_LENGTH];
+            uint8_t len = 0;
+            uint64_t fields[AGX3_MAX_FIELDS];
+            const uint16_t u = (wait & 1) ? 510 : 0;
+            const bool abs_m = (wait & 2) != 0;
+            const bool neg_m = (wait & 4) != 0;
+            const bool cache = (wait & 8) != 0;
+            assert(agx3b_alu_unary_uniform(enc, s->op, 2, u, false, false,
+                                           abs_m, neg_m, cache, wait, bytes,
+                                           &len));
+            assert(len == 10);
+            assert(agx3_decode(tbl, bytes, len, s->mn, fields) >= 0);
+            assert(fields[9] == 2 && fields[10] == 2 && fields[2] == 2);
+            assert(fields[11] == (uint64_t)cache);
+            assert(fields[25] == 3 && fields[26] == 2 && fields[19] == u);
+            assert(fields[27] == 0 && fields[29] == 0);
+            assert(fields[30] == (uint64_t)abs_m &&
+                   fields[31] == (uint64_t)neg_m);
+            assert(fields[14] == 0);
+            if (s->rint_mode >= 0)
+               assert(fields[43] == (uint64_t)s->rint_mode);
+            else if (s->is_rcp)
+               assert(fields[43] == 2);
+            for (unsigned bit = 0; bit < slots; ++bit)
+               assert(fields[wait_base + bit] == ((wait >> bit) & 1u));
          }
-      }
 
-      /* 16-bit and mixed-width verification matching per-op contract. */
-      for (unsigned dh = 0; dh < 2; ++dh) {
-         for (unsigned sh = 0; sh < 2; ++sh) {
-            if (!dh && !sh)
-               continue;
-            const bool width_ok =
-               (dh && sh && s->allow_h16_same) ||
-               (!dh && sh && s->allow_f32_from_h16) ||
-               (dh && !sh && s->allow_mixed);
-            const uint16_t d = dh ? f16_dests[2] : f32_dests[2];
-            const uint16_t u = sh ? f16_uniforms[5] : f32_uniforms[5];
-            for (unsigned m = 0; m < 4; ++m) {
-               const bool abs_m = (m & 1) != 0;
-               const bool neg_m = (m & 2) != 0;
-               const bool mod_ok = !sh || ((!abs_m || s->allow_h16_abs) &&
-                                           (!neg_m || s->allow_h16_neg));
-               uint8_t bytes[AGX3_ALU_MAX_LENGTH];
-               uint8_t len = 0;
-               uint64_t fields[AGX3_MAX_FIELDS];
-               const bool ok = agx3b_alu_unary_uniform(
-                  enc, s->op, d, u, dh != 0, sh != 0, abs_m, neg_m, false,
-                  0x3f, bytes, &len);
-               assert(ok == (width_ok && mod_ok));
-               if (ok) {
+         /* 32-bit dest/src matrix with modifiers and boundaries. */
+         for (unsigned di = 0; di < sizeof(f32_dests) / sizeof(f32_dests[0]); ++di) {
+            for (unsigned ui = 0; ui < sizeof(f32_uniforms) / sizeof(f32_uniforms[0]); ++ui) {
+               for (unsigned m = 0; m < 4; ++m) {
+                  uint8_t bytes[AGX3_ALU_MAX_LENGTH];
+                  uint8_t len = 0;
+                  uint64_t fields[AGX3_MAX_FIELDS];
+                  const bool abs_m = (m & 1) != 0;
+                  const bool neg_m = (m & 2) != 0;
+                  const uint16_t wait = m5 ? 0xa5 : 0x25;
+                  assert(agx3b_alu_unary_uniform(enc, s->op, f32_dests[di],
+                                                 f32_uniforms[ui], false, false,
+                                                 abs_m, neg_m, true, wait,
+                                                 bytes, &len));
                   assert(len == 10);
-                  assert(agx3_decode(&agx3b_table, bytes, len, s->mn, fields) >= 0);
-                  assert(fields[2] == d && fields[10] == (dh ? 1u : 2u));
-                  assert(fields[25] == 3 && fields[26] == (sh ? 1u : 2u) &&
-                         fields[19] == u);
+                  assert(agx3_decode(tbl, bytes, len, s->mn, fields) >= 0);
+                  assert(fields[2] == f32_dests[di] && fields[10] == 2);
+                  assert(fields[25] == 3 && fields[26] == 2 &&
+                         fields[19] == f32_uniforms[ui]);
                   assert(fields[30] == (uint64_t)abs_m &&
                          fields[31] == (uint64_t)neg_m);
                }
             }
          }
-      }
 
-      /* Fail-closed checks: encodings, bounds, alignment, wait mask. */
-      uint8_t bytes[AGX3_ALU_MAX_LENGTH];
-      uint8_t len = 0;
-      assert(!agx3b_alu_unary_uniform(AGX_ISA_ENCODING_AGX3C, s->op, 0, 0,
-                                      false, false, false, false, false, 0,
-                                      bytes, &len));
-      assert(!agx3b_alu_unary_uniform(AGX_ISA_ENCODING_AGX3D, s->op, 0, 0,
-                                      false, false, false, false, false, 0,
-                                      bytes, &len));
-      assert(!agx3b_alu_unary_uniform(AGX_ISA_ENCODING_AGX2, s->op, 0, 0,
-                                      false, false, false, false, false, 0,
-                                      bytes, &len));
-      assert(!agx3b_alu_unary_uniform(enc, s->op, 192, 0, false, false, false,
-                                      false, false, 0, bytes, &len));
-      assert(!agx3b_alu_unary_uniform(enc, s->op, 1, 0, false, false, false,
-                                      false, false, 0, bytes, &len));
-      assert(!agx3b_alu_unary_uniform(enc, s->op, 0, 1, false, false, false,
-                                      false, false, 0, bytes, &len));
-      assert(!agx3b_alu_unary_uniform(enc, s->op, 0, 511, false, false, false,
-                                      false, false, 0, bytes, &len));
-      assert(!agx3b_alu_unary_uniform(enc, s->op, 0, 512, false, false, false,
-                                      false, false, 0, bytes, &len));
-      assert(!agx3b_alu_unary_uniform(enc, s->op, 0, 0, false, false, false,
-                                      false, false, 0x40, bytes, &len));
+         /* 16-bit and mixed-width verification matching per-op contract. */
+         for (unsigned dh = 0; dh < 2; ++dh) {
+            for (unsigned sh = 0; sh < 2; ++sh) {
+               if (!dh && !sh)
+                  continue;
+               const bool width_ok =
+                  (dh && sh && s->allow_h16_same) ||
+                  (!dh && sh && s->allow_f32_from_h16) ||
+                  (dh && !sh && s->allow_mixed);
+               const uint16_t d = dh ? f16_dests[2] : f32_dests[2];
+               const uint16_t u = sh ? f16_uniforms[5] : f32_uniforms[5];
+               for (unsigned m = 0; m < 4; ++m) {
+                  const bool abs_m = (m & 1) != 0;
+                  const bool neg_m = (m & 2) != 0;
+                  const bool mod_ok = !sh || ((!abs_m || s->allow_h16_abs) &&
+                                              (!neg_m || s->allow_h16_neg));
+                  uint8_t bytes[AGX3_ALU_MAX_LENGTH];
+                  uint8_t len = 0;
+                  uint64_t fields[AGX3_MAX_FIELDS];
+                  const uint16_t wait = m5 ? 0xff : 0x3f;
+                  const bool ok = agx3b_alu_unary_uniform(
+                     enc, s->op, d, u, dh != 0, sh != 0, abs_m, neg_m, false,
+                     wait, bytes, &len);
+                  assert(ok == (width_ok && mod_ok));
+                  if (ok) {
+                     assert(len == 10);
+                     assert(agx3_decode(tbl, bytes, len, s->mn, fields) >= 0);
+                     assert(fields[2] == d && fields[10] == (dh ? 1u : 2u));
+                     assert(fields[25] == 3 && fields[26] == (sh ? 1u : 2u) &&
+                            fields[19] == u);
+                     assert(fields[30] == (uint64_t)abs_m &&
+                            fields[31] == (uint64_t)neg_m);
+                  }
+               }
+            }
+         }
+
+         /* Fail-closed checks: encodings, bounds, alignment, wait mask. */
+         uint8_t bytes[AGX3_ALU_MAX_LENGTH];
+         uint8_t len = 0;
+         assert(!agx3b_alu_unary_uniform(AGX_ISA_ENCODING_AGX3D, s->op, 0, 0,
+                                         false, false, false, false, false, 0,
+                                         bytes, &len));
+         assert(!agx3b_alu_unary_uniform(AGX_ISA_ENCODING_AGX2, s->op, 0, 0,
+                                         false, false, false, false, false, 0,
+                                         bytes, &len));
+         assert(!agx3b_alu_unary_uniform(enc, s->op, max_dest, 0, false, false,
+                                         false, false, false, 0, bytes, &len));
+         assert(!agx3b_alu_unary_uniform(enc, s->op, 1, 0, false, false, false,
+                                         false, false, 0, bytes, &len));
+         assert(!agx3b_alu_unary_uniform(enc, s->op, 0, 1, false, false, false,
+                                         false, false, 0, bytes, &len));
+         assert(!agx3b_alu_unary_uniform(enc, s->op, 0, 511, false, false,
+                                         false, false, false, 0, bytes, &len));
+         assert(!agx3b_alu_unary_uniform(enc, s->op, 0, 512, false, false,
+                                         false, false, false, 0, bytes, &len));
+         assert(!agx3b_alu_unary_uniform(enc, s->op, 0, 0, false, false, false,
+                                         false, false, (uint16_t)(1u << slots),
+                                         bytes, &len));
+      }
    }
 }
 

@@ -5740,64 +5740,79 @@ agx3b_alu_unary_uniform(enum agx_isa_encoding enc,
                         uint16_t wait_mask,
                         uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
-   if (enc != AGX_ISA_ENCODING_AGX3B || !out || !len || dest >= 192 ||
-       src_uniform >= 512 || (!dest_half && (dest & 1)) ||
-       (!src_half && (src_uniform & 1)) || (wait_mask & ~UINT16_C(0x3f)))
+   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   const unsigned max_dest = m5 ? 256u : 192u;
+   const unsigned slots = m5 ? 8u : 6u;
+   if ((enc != AGX_ISA_ENCODING_AGX3B && !m5) || !out || !len ||
+       dest >= max_dest || src_uniform >= 512 ||
+       (!dest_half && (dest & 1)) || (!src_half && (src_uniform & 1)) ||
+       (wait_mask & ~((1u << slots) - 1u)))
       return false;
 
    enum agx3_mnemonic mnemonic;
    int rint_mode = -1;
    bool is_rcp = false;
+   unsigned m5_opcode = 0;
 
    switch (op) {
    case AGX3B_UNARY_ROUNDEVEN:
       mnemonic = AGX3_MN_f32rint;
       rint_mode = 0;
+      m5_opcode = 65;
       if (dest_half != src_half || (src_half && (src_abs || src_neg)))
          return false;
       break;
    case AGX3B_UNARY_TRUNC:
       mnemonic = AGX3_MN_f32rint;
       rint_mode = 1;
+      m5_opcode = 65;
       if (dest_half != src_half || (src_half && (src_abs || src_neg)))
          return false;
       break;
    case AGX3B_UNARY_CEIL:
       mnemonic = AGX3_MN_f32rint;
       rint_mode = 2;
+      m5_opcode = 65;
       if (dest_half != src_half || (src_half && (src_abs || src_neg)))
          return false;
       break;
    case AGX3B_UNARY_FLOOR:
       mnemonic = AGX3_MN_f32rint;
       rint_mode = 3;
+      m5_opcode = 65;
       if (dest_half != src_half || (src_half && (src_abs || src_neg)))
          return false;
       break;
    case AGX3B_UNARY_RCP:
       mnemonic = AGX3_MN_f32rcp;
       is_rcp = true;
+      m5_opcode = 64;
       break;
    case AGX3B_UNARY_RSQRT:
       mnemonic = AGX3_MN_f32rsqrt;
+      m5_opcode = 66;
       if (dest_half != src_half || (src_half && (src_abs || src_neg)))
          return false;
       break;
    case AGX3B_UNARY_SQRT_STEP:
       mnemonic = AGX3_MN_f32sqrtstep;
+      m5_opcode = 68;
       if (dest_half || (src_half && (src_abs || src_neg)))
          return false;
       break;
    case AGX3B_UNARY_LOG2:
       mnemonic = AGX3_MN_f32log2;
+      m5_opcode = 59;
       break;
    case AGX3B_UNARY_EXP2:
       mnemonic = AGX3_MN_f32exp2;
+      m5_opcode = 52;
       if (dest_half != src_half || (src_half && src_abs))
          return false;
       break;
    case AGX3B_UNARY_SINC:
       mnemonic = AGX3_MN_f32sinc;
+      m5_opcode = 67;
       if (dest_half || src_half)
          return false;
       break;
@@ -5805,7 +5820,7 @@ agx3b_alu_unary_uniform(enum agx_isa_encoding enc,
       return false;
    }
 
-   struct agx3_field_kv base[5] = {
+   struct agx3_field_kv base[7] = {
       {9, 2},
       {10, dest_half ? 1 : 2},
       {25, 3},
@@ -5816,8 +5831,12 @@ agx3b_alu_unary_uniform(enum agx_isa_encoding enc,
       base[nbase++] = (struct agx3_field_kv){43, (uint64_t)rint_mode};
    else if (is_rcp)
       base[nbase++] = (struct agx3_field_kv){43, 2};
+   if (m5) {
+      base[nbase++] = (struct agx3_field_kv){is_rcp ? 47 : 33, 3};
+      base[nbase++] = (struct agx3_field_kv){is_rcp ? 48 : 34, m5_opcode};
+   }
 
-   struct agx3_field_kv fields[11] = {
+   struct agx3_field_kv fields[13] = {
       {2, dest},
       {11, dest_cache},
       {19, src_uniform},
@@ -5825,12 +5844,12 @@ agx3b_alu_unary_uniform(enum agx_isa_encoding enc,
       {31, src_neg},
    };
    const uint16_t wait_base = is_rcp ? 49 : 35;
-   for (unsigned i = 0; i < 6; ++i)
+   for (unsigned i = 0; i < slots; ++i)
       fields[5 + i] = (struct agx3_field_kv){
          (uint16_t)(wait_base + i), !!(wait_mask & (1u << i))};
 
-   return agx3_bind_compose(enc, mnemonic, 0, base, nbase, fields, 11, out,
-                            len);
+   return agx3_bind_compose(enc, mnemonic, 0, base, nbase, fields, 5 + slots,
+                            out, len);
 }
 
 /* Native float32 multiplication rounds directly to the half destination. */

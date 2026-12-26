@@ -5958,7 +5958,15 @@ TEST(AGX3UniformALU, Agx3bUnaryFloatUniformAcceptAndLower)
                                              AGX_SIZE_32));
       EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3B, op, 0, 0,
                                              AGX_SIZE_64));
-      EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C, op, 0, 0,
+      EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C, op, 0, 0,
+                                            AGX_SIZE_32));
+      EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C, op, 0, 510,
+                                            AGX_SIZE_32));
+      EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C, op, 0, 511,
+                                            AGX_SIZE_16));
+      EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C, op, 0, 1,
+                                             AGX_SIZE_32));
+      EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C, op, 0, 512,
                                              AGX_SIZE_32));
       EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX2, op, 0, 0,
                                             AGX_SIZE_32));
@@ -5974,9 +5982,15 @@ TEST(AGX3UniformALU, Agx3bUnaryFloatUniformAcceptAndLower)
    EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3B,
                                           AGX_OPCODE_SINC_AGX3, 0, 1,
                                           AGX_SIZE_32));
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+                                         AGX_OPCODE_SINC_AGX3, 0, 0,
+                                         AGX_SIZE_32));
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+                                         AGX_OPCODE_SINC_AGX3, 0, 510,
+                                         AGX_SIZE_32));
    EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
                                           AGX_OPCODE_SINC_AGX3, 0, 0,
-                                          AGX_SIZE_32));
+                                          AGX_SIZE_16));
    EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3B,
                                           AGX_OPCODE_SIN_PT_1, 0, 0,
                                           AGX_SIZE_32));
@@ -6065,7 +6079,8 @@ TEST(AGX3UniformALU, Agx3bUnaryFloatUniformAcceptAndLower)
    EXPECT_NE(bad_h16_exp2_abs->src[0].type, AGX_INDEX_UNIFORM);
    EXPECT_NE(oob_log2->src[0].type, AGX_INDEX_UNIFORM);
 
-   /* Preamble and AGX3C must still materialize uniforms to GPRs. */
+   /* Preamble must still materialize uniforms to GPRs, while AGX3C main
+    * shaders now keep valid unary float uniforms in place. */
    agx_builder *b_pre = agx_test_builder(mem);
    b_pre->shader->key = &key;
    b_pre->shader->stage = MESA_SHADER_FRAGMENT;
@@ -6087,10 +6102,10 @@ TEST(AGX3UniformALU, Agx3bUnaryFloatUniformAcceptAndLower)
                  agx_uniform(10, AGX_SIZE_32));
    agx_instr *m5_floor =
       agx_floor_to(b_m5, agx_temp(b_m5->shader, AGX_SIZE_32),
-                   agx_uniform(12, AGX_SIZE_32));
+                   agx_uniform(510, AGX_SIZE_32));
    agx_lower_uniform_sources(b_m5->shader);
-   EXPECT_NE(m5_rcp->src[0].type, AGX_INDEX_UNIFORM);
-   EXPECT_NE(m5_floor->src[0].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(m5_rcp->src[0].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(m5_floor->src[0].type, AGX_INDEX_UNIFORM);
 
    ralloc_free(mem);
 }
