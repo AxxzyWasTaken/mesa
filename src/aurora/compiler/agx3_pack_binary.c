@@ -25755,7 +25755,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              * and multi-slot waits directly via copy.ep1), emit a single native
              * `bit_or d, s, #0` carrying the full wait mask instead of falling
              * back to agx3_emit_alu() wait carriers plus a no-wait move. */
-            if (!encoded && wait != 0 && !agx_is_g18g(&ctx->key->dev) &&
+            if (!encoded && wait != 0 &&
                 !I->src[0].kill && !(I->src[0].cache && I->src[0].discard) &&
                 (enc == AGX_ISA_ENCODING_AGX3C ||
                  (I->dest[0].value < 192 && I->src[0].value < 192))) {
@@ -25815,7 +25815,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              * same uniform on both arms of (dest == 0) copies all 32 bits
              * verbatim while retiring `wait` in a single instruction (the wait
              * retires any in-flight WAW/WAR slots on `dest` first). */
-            if (wait != 0 && !agx_is_g18g(&ctx->key->dev)) {
+            if (wait != 0) {
                const struct agx3_isel_desc d = {
                   .dest = I->dest[0].value,
                   .cmp0 = I->dest[0].value,
