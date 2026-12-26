@@ -36720,6 +36720,12 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
    }
 
    if (stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
+       !key->is_helper && agx_nir_opt_selected_gradient(nir)) {
+      NIR_PASS(_, nir, nir_opt_dce);
+      nir_divergence_analysis(nir);
+   }
+
+   if (stage == MESA_SHADER_FRAGMENT && !nir->info.internal &&
        agx3_compute_opt && !key->is_helper && agx_nir_fold_coord_mode(nir)) {
       NIR_PASS(_, nir, nir_opt_dce);
       nir_divergence_analysis(nir);

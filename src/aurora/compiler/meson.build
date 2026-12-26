@@ -65,6 +65,7 @@ libasahi_agx_files = files(
   'agx_nir_opt_pack_byte_lut_select.c',
   'agx_nir_opt_select_load.c',
   'agx_nir_pair_record_loads.c',
+  'agx_nir_opt_selected_gradient.c',
   'agx_nir_fold_coord_mode.c',
   'agx_nir_unswitch_wrapped_coords.c',
   'agx_nir_unswitch_uniform_mode.c',
@@ -1564,6 +1565,19 @@ if with_tests
     executable(
       'agx_uniform_idiv_test',
       files('test/test-agx-uniform-idiv.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_selected_gradient',
+    executable(
+      'agx_selected_gradient_test',
+      files('test/test-selected-gradient.c'),
       c_args : [c_msvc_compat_args, no_override_init_args],
       gnu_symbol_visibility : 'hidden',
       dependencies : [idep_nir, idep_mesautil],
