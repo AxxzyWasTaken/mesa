@@ -693,7 +693,7 @@ agx3_try_uniform_float(struct util_dynarray *emission,
    /* The uniform forms narrow to nearest even only. */
    if (I->round_toward_zero)
       return 0;
-   if ((!m5 && enc != AGX_ISA_ENCODING_AGX3B) || (m5 && half) ||
+   if ((!m5 && enc != AGX_ISA_ENCODING_AGX3B) ||
        (!half && I->op != AGX_OPCODE_FADD && I->op != AGX_OPCODE_FMUL &&
         I->op != AGX_OPCODE_FFMA))
       return 0;

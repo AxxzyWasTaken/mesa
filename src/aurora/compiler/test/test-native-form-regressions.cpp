@@ -9121,7 +9121,10 @@ TEST(NativeForms, M5UniformDifferenceHonorsNIRSignedZero)
       free(part.binary);
       ralloc_free(b.shader);
    }
-   EXPECT_NE(programs[1], programs[0]);
+   /* AGX3C now encodes f32add(u, -r) natively, so both strict and relaxed
+    * signed-zero contracts use the exact same native instruction without
+    * rewriting u - r to -(r - u). */
+   EXPECT_EQ(programs[1], programs[0]);
 }
 
 TEST(NativeForms, M5OrSelectTracksVectorConversionComponent)

@@ -172,7 +172,9 @@ TEST(AGX3UniformALU, UniformDifferencePreservesPositiveZero)
 
 TEST(AGX3UniformALU, UniformDifferenceMayNegateRelaxedZero)
 {
-   EXPECT_EQ(uniform_difference_zero_bits(true), 0x80000000u);
+   /* AGX3C encodes f32add(u, -r) natively, so even relaxed signed-zero keeps
+    * the exact difference (+0.0) without rewriting to -(r - u). */
+   EXPECT_EQ(uniform_difference_zero_bits(true), 0u);
 }
 
 TEST(AGX3UniformALU, CSEKeepsDifferentSignedZeroContracts)
@@ -2101,16 +2103,16 @@ TEST(AGX3UniformALU, RefusesInvalidInputsWithoutWriting)
                                           AGX3_UNIFORM_FADD, 0, src, false,
                                           false, 0, bytes, &length));
    src[1].discard = false;
-   /* M5 ADD takes one uniform and one register; only the uniform may be
-    * negated, and the result is never saturated. */
+   /* M5 ADD natively supports negated registers and saturate, but still
+    * requires at least one register operand. */
    src[0].neg = true;
-   EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
-                                          AGX3_UNIFORM_FADD, 0, src, false,
-                                          false, 0, bytes, &length));
+   EXPECT_TRUE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
+                                         AGX3_UNIFORM_FADD, 0, src, false,
+                                         false, 0, bytes, &length));
    src[0].neg = false;
-   EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
-                                          AGX3_UNIFORM_FADD, 0, src, true,
-                                          false, 0, bytes, &length));
+   EXPECT_TRUE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
+                                         AGX3_UNIFORM_FADD, 0, src, true,
+                                         false, 0, bytes, &length));
    src[0].kind = AGX3_FLOAT_UNIFORM;
    EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
                                           AGX3_UNIFORM_FADD, 0, src, false,
@@ -2751,17 +2753,22 @@ TEST(AGX3UniformALU, M5LoweringRetainsWitnessedFloatUniforms)
    agx_instr *fma_imm = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32),
                                     value, agx_uniform(70, AGX_SIZE_16),
                                     agx_immediate_f(1.0));
-   /* An absolute uniform is not a witnessed operand. */
+   /* Same-width absolute uniform is natively supported; a modified mixed-width
+    * half uniform in an f32 op stays materialized. */
    agx_instr *add_abs = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32),
                                     value,
                                     agx_abs(agx_uniform(158, AGX_SIZE_32)));
+   agx_instr *add_mixed_abs =
+      agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), value,
+                  agx_abs(agx_uniform(70, AGX_SIZE_16)));
    agx_lower_uniform_sources(b->shader);
    EXPECT_EQ(mul->src[1].type, AGX_INDEX_UNIFORM);
    EXPECT_EQ(add->src[1].type, AGX_INDEX_UNIFORM);
    EXPECT_EQ(fma->src[0].type, AGX_INDEX_UNIFORM);
    EXPECT_EQ(fma->src[2].type, AGX_INDEX_UNIFORM);
    EXPECT_EQ(fma_imm->src[1].type, AGX_INDEX_UNIFORM);
-   EXPECT_NE(add_abs->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(add_abs->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_NE(add_mixed_abs->src[1].type, AGX_INDEX_UNIFORM);
    ralloc_free(mem);
 }
 
@@ -4123,7 +4130,9 @@ TEST(AGX3UniformALU, M5PromotesCompactedHalfAndModifiedFloatConstants)
 
       ASSERT_EQ(neg_mul->src[1].type, AGX_INDEX_UNIFORM);
       EXPECT_EQ(neg_mul->src[1].size, AGX_SIZE_32);
-      EXPECT_FALSE(neg_mul->src[1].neg);
+      /* AGX3C encodes .neg directly on uniform FMUL operands, so the original
+       * 3.25f constant promotes directly with .neg preserved. */
+      EXPECT_TRUE(neg_mul->src[1].neg);
       EXPECT_FALSE(neg_mul->src[1].abs);
 
       uint32_t bits100 = 0, bits_neg = 0;
@@ -4136,7 +4145,7 @@ TEST(AGX3UniformALU, M5PromotesCompactedHalfAndModifiedFloatConstants)
                                 b->shader->out->rodata.base_uniform],
              sizeof(bits_neg));
       EXPECT_EQ(bits100, fui(100.0f));
-      EXPECT_EQ(bits_neg, fui(-3.25f));
+      EXPECT_EQ(bits_neg, fui(3.25f));
       ralloc_free(mem);
    }
 
@@ -4271,7 +4280,7 @@ TEST(AGX3UniformALU, M5FloatUniformNegCanonicalization)
    agx_shader_key key = {};
    key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
 
-   /* (-r) * u + r2 -> r * (-u) + r2 stays native without copying u. */
+   /* (-r) * u + r2 stays native directly without copying u. */
    {
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
@@ -4282,13 +4291,13 @@ TEST(AGX3UniformALU, M5FloatUniformNegCanonicalization)
                                  agx_neg(x), u, y);
       agx_lower_uniform_sources(b->shader);
       EXPECT_EQ(I->src[0].type, AGX_INDEX_NORMAL);
-      EXPECT_FALSE(I->src[0].neg);
+      EXPECT_TRUE(I->src[0].neg);
       EXPECT_EQ(I->src[1].type, AGX_INDEX_UNIFORM);
-      EXPECT_TRUE(I->src[1].neg);
+      EXPECT_FALSE(I->src[1].neg);
       EXPECT_EQ(I->src[2].type, AGX_INDEX_NORMAL);
    }
 
-   /* (-r) * (-u) -> r * u cancels both negations. */
+   /* (-r) * (-u) stays native directly without copying u. */
    {
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
@@ -4299,12 +4308,10 @@ TEST(AGX3UniformALU, M5FloatUniformNegCanonicalization)
       agx_lower_uniform_sources(b->shader);
       EXPECT_EQ(I->op, AGX_OPCODE_FMUL);
       EXPECT_EQ(I->src[0].type, AGX_INDEX_NORMAL);
-      EXPECT_FALSE(I->src[0].neg);
       EXPECT_EQ(I->src[1].type, AGX_INDEX_UNIFORM);
-      EXPECT_FALSE(I->src[1].neg);
    }
 
-   /* Unsaturated r * (-u) lowers to native ffma(r, -u, #-0.0) without copying u. */
+   /* Unsaturated r * (-u) stays native as fmul without copying u or rewriting to ffma. */
    {
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
@@ -4312,23 +4319,22 @@ TEST(AGX3UniformALU, M5FloatUniformNegCanonicalization)
       agx_index u = agx_uniform(4, AGX_SIZE_32);
       agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), x, agx_neg(u));
       agx_lower_uniform_sources(b->shader);
-      unsigned movs = 0, ffmas = 0;
+      unsigned movs = 0, fmuls = 0;
       agx_foreach_instr_global(b->shader, I) {
          movs += I->op == AGX_OPCODE_MOV;
-         if (I->op == AGX_OPCODE_FFMA) {
-            ffmas++;
+         if (I->op == AGX_OPCODE_FMUL) {
+            fmuls++;
             EXPECT_EQ(I->src[0].type, AGX_INDEX_NORMAL);
             EXPECT_FALSE(I->src[0].neg);
             EXPECT_EQ(I->src[1].type, AGX_INDEX_UNIFORM);
             EXPECT_TRUE(I->src[1].neg);
-            EXPECT_TRUE(agx_is_equiv(I->src[2], agx_negzero()));
          }
       }
       EXPECT_EQ(movs, 0u);
-      EXPECT_EQ(ffmas, 1u);
+      EXPECT_EQ(fmuls, 1u);
    }
 
-   /* Exact fadd(u, -r) whose only uses are .abs rewrites to fadd(r, -u). */
+   /* Exact fadd(u, -r) stays native directly without copying u. */
    {
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
@@ -4339,9 +4345,9 @@ TEST(AGX3UniformALU, M5FloatUniformNegCanonicalization)
       add->no_signed_zero = false;
       agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), agx_abs(d), agx_negzero());
       agx_lower_uniform_sources(b->shader);
-      EXPECT_EQ(add->src[0].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(add->src[0].type, AGX_INDEX_UNIFORM);
       EXPECT_FALSE(add->src[0].neg);
-      EXPECT_EQ(add->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(add->src[1].type, AGX_INDEX_NORMAL);
       EXPECT_TRUE(add->src[1].neg);
    }
 
@@ -4872,7 +4878,7 @@ TEST(AGX3UniformALU, Agx3bHalfUniformModifiersAndSaturate)
       }
    }
 
-   /* M5 stays closed for half uniform ALU. */
+   /* M5 also natively encodes half uniform ALU with modifiers and saturate. */
    agx3_uniform_float_src src[3] = {};
    src[0].kind = AGX3_FLOAT_REGISTER;
    src[0].value = 2;
@@ -4880,9 +4886,9 @@ TEST(AGX3UniformALU, Agx3bHalfUniformModifiersAndSaturate)
    src[1].value = 12;
    src[1].neg = true;
    uint8_t bytes[16], length = 0;
-   EXPECT_FALSE(agx3_uniform_half_encode(AGX_ISA_ENCODING_AGX3C,
-                                         AGX3_UNIFORM_FADD, 0, src, true, false,
-                                         0, bytes, &length));
+   EXPECT_TRUE(agx3_uniform_half_encode(AGX_ISA_ENCODING_AGX3C,
+                                        AGX3_UNIFORM_FADD, 0, src, true, false,
+                                        0, bytes, &length));
 }
 
 TEST(AGX3UniformALU, Agx3bF32UniformAbsNegAllSlots)
@@ -4936,16 +4942,86 @@ TEST(AGX3UniformALU, Agx3bF32UniformAbsNegAllSlots)
                                           AGX3_UNIFORM_FADD, 0, mixed, false,
                                           false, 0, bytes, &length));
 
-   /* M5 refuses abs on uniform operands. */
+   /* M5 also natively encodes abs on same-width uniform operands, while
+    * keeping mixed-width half uniforms plain. */
    agx3_uniform_float_src m5[3] = {};
    m5[0].kind = AGX3_FLOAT_REGISTER;
    m5[0].value = 2;
    m5[1].kind = AGX3_FLOAT_UNIFORM;
    m5[1].value = 12;
    m5[1].abs = true;
+   EXPECT_TRUE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
+                                         AGX3_UNIFORM_FADD, 0, m5, false,
+                                         false, 0, bytes, &length));
    EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
-                                          AGX3_UNIFORM_FADD, 0, m5, false,
+                                          AGX3_UNIFORM_FADD, 0, mixed, false,
                                           false, 0, bytes, &length));
+}
+
+TEST(AGX3UniformALU, M5F32AndF16ModifiersAndAgx3dTranscode)
+{
+   for (bool half : {false, true}) {
+      for (auto op : {AGX3_UNIFORM_FADD, AGX3_UNIFORM_FMUL, AGX3_UNIFORM_FMA}) {
+         const unsigned nsrc = op == AGX3_UNIFORM_FMA ? 3u : 2u;
+         const enum agx3_mnemonic mn =
+            half ? (op == AGX3_UNIFORM_FMA    ? AGX3_MN_f16fma
+                    : op == AGX3_UNIFORM_FMUL ? AGX3_MN_f16mul
+                                              : AGX3_MN_f16add)
+                 : (op == AGX3_UNIFORM_FMA    ? AGX3_MN_f32fma
+                    : op == AGX3_UNIFORM_FMUL ? AGX3_MN_f32mul
+                                              : AGX3_MN_f32add);
+         for (unsigned uslot = 0; uslot < nsrc; ++uslot) {
+            for (bool sat : {false, true}) {
+               for (uint8_t wait : {(uint8_t)0x0, (uint8_t)0x80, (uint8_t)0xa5}) {
+                  SCOPED_TRACE(testing::Message()
+                               << "half=" << half << " op=" << op
+                               << " uslot=" << uslot << " sat=" << sat
+                               << " wait=0x" << std::hex << (unsigned)wait);
+                  agx3_uniform_float_src src[3] = {};
+                  for (unsigned s = 0; s < nsrc; ++s) {
+                     if (s == uslot) {
+                        src[s].kind = AGX3_FLOAT_UNIFORM;
+                        src[s].value = half ? 511 : 508;
+                        src[s].abs = true;
+                        src[s].neg = (s & 1) != 0;
+                     } else {
+                        src[s].kind = AGX3_FLOAT_REGISTER;
+                        src[s].value = half ? (3 + s) : (2 * (s + 1));
+                        src[s].neg = true;
+                     }
+                  }
+                  uint8_t bytes[16] = {}, length = 0;
+                  bool ok =
+                     half ? agx3_uniform_half_encode(AGX_ISA_ENCODING_AGX3C, op,
+                                                     5, src, sat, false, wait,
+                                                     bytes, &length)
+                          : agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C, op,
+                                                      4, src, sat, false, wait,
+                                                      bytes, &length);
+                  ASSERT_TRUE(ok);
+                  ASSERT_GT(length, 0u);
+                  uint64_t f_c[AGX3_MAX_FIELDS] = {};
+                  ASSERT_GE(agx3_decode(&agx3c_table, bytes, length, mn, f_c), 0);
+                  EXPECT_EQ(f_c[14], sat ? 1u : 0u);
+
+                  struct util_dynarray bin;
+                  util_dynarray_init(&bin, NULL);
+                  memcpy(util_dynarray_grow_bytes(&bin, 1, length), bytes, length);
+                  const char *why = nullptr;
+                  unsigned fail_offset = 0;
+                  EXPECT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_offset))
+                     << (why ? why : "unknown");
+                  uint64_t f_d[AGX3_MAX_FIELDS] = {};
+                  ASSERT_GE(agx3_decode(&agx3d_table, (const uint8_t *)bin.data,
+                                        bin.size, mn, f_d),
+                            0);
+                  EXPECT_EQ(f_d[14], sat ? 1u : 0u);
+                  util_dynarray_fini(&bin);
+               }
+            }
+         }
+      }
+   }
 }
 
 TEST(AGX3UniformALU, Agx3bLoweringKeepsModifiedUniformFloatAndHalf)

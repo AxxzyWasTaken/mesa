@@ -722,9 +722,13 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
    if (agx_instr_accepts_uniform(ctx->key->dev.encoding, I->op, s, uniform, size))
       return true;
 
-   /* M5 floating-point operations read an aligned f32 uniform exactly where
-    * the native uniform-operand encoder admits it. */
+   /* M5 floating-point operations read a uniform where the native
+    * uniform-operand encoder admits it. Leave half-float (HADD/HMUL/HFMA)
+    * constant promotion to the late round so they do not displace <256
+    * uniforms ahead of agx_lower_uniform_sources(). */
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
+        I->op == AGX_OPCODE_FFMA) &&
        agx3c_float_accepts_uniform(ctx, I, s, uniform, size))
       return true;
 
@@ -1228,7 +1232,8 @@ late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
    }
 
    return (I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
-           I->op == AGX_OPCODE_FFMA) &&
+           I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_HADD ||
+           I->op == AGX_OPCODE_HMUL || I->op == AGX_OPCODE_HFMA) &&
           agx3c_float_accepts_uniform(ctx, I, s, uniform, size);
 }
 

@@ -832,13 +832,18 @@ static bool
 agx3c_native_float_uniform(const agx_context *ctx, const agx_instr *I)
 {
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
-       ctx->is_preamble || I->nr_dests != 1 ||
-       I->dest[0].size != AGX_SIZE_32 || agx_channels(I->dest[0]) != 1 ||
-       (I->op != AGX_OPCODE_FADD && I->op != AGX_OPCODE_FMUL &&
-        I->op != AGX_OPCODE_FFMA))
+       ctx->is_preamble || I->nr_dests != 1)
       return false;
-   const bool fma = I->op == AGX_OPCODE_FFMA;
-   if (I->nr_srcs != (fma ? 3 : 2))
+   const bool half = I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL ||
+                     I->op == AGX_OPCODE_HFMA;
+   const bool full = I->op == AGX_OPCODE_FADD || I->op == AGX_OPCODE_FMUL ||
+                     I->op == AGX_OPCODE_FFMA;
+   if (!half && !full)
+      return false;
+   const bool fma = I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_HFMA;
+   const enum agx_size size = half ? AGX_SIZE_16 : AGX_SIZE_32;
+   if (I->nr_srcs != (fma ? 3 : 2) || I->dest[0].size != size ||
+       agx_channels(I->dest[0]) != 1)
       return false;
    struct agx3_uniform_float_src src[3] = {0};
    agx_foreach_src(I, s) {
@@ -847,8 +852,8 @@ agx3c_native_float_uniform(const agx_context *ctx, const agx_instr *I)
       if (v.memory || agx_channels(v) != 1 ||
           (v.type == AGX_INDEX_IMMEDIATE ? v.value > 255
            : v.type != AGX_INDEX_NORMAL && !uniform) ||
-          (v.type != AGX_INDEX_IMMEDIATE && v.size != AGX_SIZE_32 &&
-           !(uniform && v.size == AGX_SIZE_16)))
+          (v.type != AGX_INDEX_IMMEDIATE && v.size != size &&
+           !(!half && uniform && v.size == AGX_SIZE_16)))
          return false;
       src[s] = (struct agx3_uniform_float_src){
          .kind = uniform ? AGX3_FLOAT_UNIFORM
@@ -856,21 +861,26 @@ agx3c_native_float_uniform(const agx_context *ctx, const agx_instr *I)
                                                  : AGX3_FLOAT_REGISTER,
          .value = v.type == AGX_INDEX_NORMAL ? 0 : v.value,
          .abs = v.abs, .neg = v.neg,
-         .half = uniform && v.size == AGX_SIZE_16,
+         .half = !half && uniform && v.size == AGX_SIZE_16,
       };
    }
-   uint8_t out[16], length;
-   return agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
+   const enum agx3_uniform_float_op op =
       fma ? AGX3_UNIFORM_FMA
-          : I->op == AGX_OPCODE_FMUL ? AGX3_UNIFORM_FMUL : AGX3_UNIFORM_FADD,
-      0, src, I->saturate, false, 0, out, &length);
+      : (I->op == AGX_OPCODE_FMUL || I->op == AGX_OPCODE_HMUL)
+         ? AGX3_UNIFORM_FMUL
+         : AGX3_UNIFORM_FADD;
+   uint8_t out[16], length;
+   return half
+             ? agx3_uniform_half_encode(AGX_ISA_ENCODING_AGX3C, op, 0, src,
+                                        I->saturate, false, 0, out, &length)
+             : agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C, op, 0, src,
+                                         I->saturate, false, 0, out, &length);
 }
 
 /*
  * Every native M5 float form with a uniform operand also has a GPR operand,
  * so an operation on uniforms and immediates alone has to copy a uniform. One
- * copy suffices whenever the rest is then a native form: u0 - u1 is R + -U
- * after copying u0, whereas copying u1 would leave U - R, which has none.
+ * copy suffices whenever the rest is then a native form.
  * Mark the uniforms that can stay when one is copied.
  */
 static bool
@@ -880,7 +890,8 @@ agx3c_float_uniforms_to_keep(const agx_context *ctx, const agx_instr *I,
    if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C ||
        ctx->is_preamble || I->nr_srcs > 3 ||
        (I->op != AGX_OPCODE_FADD && I->op != AGX_OPCODE_FMUL &&
-        I->op != AGX_OPCODE_FFMA))
+        I->op != AGX_OPCODE_FFMA && I->op != AGX_OPCODE_HADD &&
+        I->op != AGX_OPCODE_HMUL && I->op != AGX_OPCODE_HFMA))
       return false;
 
    unsigned uniforms = 0;

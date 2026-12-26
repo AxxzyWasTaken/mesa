@@ -17,87 +17,33 @@ uniform_float_encode(enum agx_isa_encoding encoding,
        (!half && (dest & 1)) || wait_mask > (m5 ? 0xff : 0x3f))
       return false;
 
-   /* Admitted AGX3C f32 uniform-ALU forms (half arithmetic stays closed):
-    *   GPR dest: MUL R*U / U*R (optional sat); ADD R+U / U+R (optional neg on
-    *     uniform); FMA R*U+R, R*U+U, U*R+U, R*U+imm (optional neg on uniform
-    *     multiplicand or U*R+U reg multiplicand), plain R*U-R, plain R*R+U.
-    *   Uniform dest (constant program): FMA R*R+R and MUL imm*R. */
+   /* AGX3C (M5) and AGX3D (M6) natively encode uniform operands on f32 and
+    * f16 ADD/MUL/FMA with saturate, abs, and neg modifiers (register indices
+    * stay below M5's 252-half allocator limit). Uniform destinations remain
+    * restricted to the constant-program forms (FMA R*R+R and MUL imm*R). */
    if (m5) {
       const unsigned count = op == AGX3_UNIFORM_FMA ? 3 : 2;
-      unsigned regs = 0, uniforms = 0, immediates = 0;
+      unsigned regs = 0, immediates = 0;
       for (unsigned i = 0; i < count; ++i) {
          regs += src[i].kind == AGX3_FLOAT_REGISTER;
-         uniforms += src[i].kind == AGX3_FLOAT_UNIFORM;
          immediates += src[i].kind == AGX3_FLOAT_IMMEDIATE;
-         /* A 16-bit uniform multiplicand of an f32 FMA is witnessed (R*U+imm,
-          * f43=1); other half operands stay outside. */
-         if (src[i].abs ||
-             (src[i].half && (src[i].kind != AGX3_FLOAT_UNIFORM ||
-                              op != AGX3_UNIFORM_FMA || i == 2)) ||
+         if ((src[i].half && !half &&
+              (src[i].kind != AGX3_FLOAT_UNIFORM || op != AGX3_UNIFORM_FMA ||
+               i == 2 || src[i].abs || src[i].neg)) ||
              (src[i].kind == AGX3_FLOAT_REGISTER && src[i].value >= 252))
             return false;
       }
-      if (half || dest >= 252 || (saturate && op != AGX3_UNIFORM_FMUL))
+      if (dest >= 252)
          return false;
       if (uniform_dest) {
-         /* U=RRR FMA and U=IR MUL, unmodified. */
-         if (op == AGX3_UNIFORM_FADD ||
+         /* U=RRR FMA and U=IR MUL, unmodified, f32 only. */
+         if (half || saturate || op == AGX3_UNIFORM_FADD ||
              (op == AGX3_UNIFORM_FMA && regs != 3) ||
              (op == AGX3_UNIFORM_FMUL && (regs != 1 || immediates != 1)))
             return false;
          for (unsigned i = 0; i < count; ++i) {
-            if (src[i].neg)
+            if (src[i].neg || src[i].abs)
                return false;
-         }
-      } else {
-         const bool u0 = src[0].kind == AGX3_FLOAT_UNIFORM;
-         const bool u1 = src[1].kind == AGX3_FLOAT_UNIFORM;
-         if (op != AGX3_UNIFORM_FMA) {
-            /* One register and one uniform; only ADD negates (the
-             * uniform). */
-            if (regs != 1 || uniforms != 1)
-               return false;
-            for (unsigned i = 0; i < 2; ++i) {
-               if (src[i].neg && (op != AGX3_UNIFORM_FADD ||
-                                  src[i].kind != AGX3_FLOAT_UNIFORM))
-                  return false;
-            }
-         } else if (!u0 && !u1) {
-            /* R*R+U: register multiplicands and a plain uniform addend
-             * (agx3-diff-corpus native G17G r_heavy_loop fragment). */
-            if (src[0].kind != AGX3_FLOAT_REGISTER ||
-                src[1].kind != AGX3_FLOAT_REGISTER ||
-                src[2].kind != AGX3_FLOAT_UNIFORM || src[0].neg ||
-                src[1].neg || src[2].neg)
-               return false;
-         } else {
-            /* Exactly one uniform multiplicand and one register one. */
-            if (u0 == u1 || (src[0].kind != AGX3_FLOAT_REGISTER &&
-                             src[1].kind != AGX3_FLOAT_REGISTER))
-               return false;
-            switch (src[2].kind) {
-            case AGX3_FLOAT_REGISTER:
-               /* A negated register addend is witnessed beside a plain
-                * register and a plain uniform multiplicand (R*U-R). */
-               if (src[2].neg && (src[0].neg || src[1].neg))
-                  return false;
-               break;
-            case AGX3_FLOAT_UNIFORM:
-               if (src[2].neg || src[2].value >= 512)
-                  return false;
-               break;
-            case AGX3_FLOAT_IMMEDIATE:
-               break;
-            default:
-               return false;
-            }
-            for (unsigned i = 0; i < 2; ++i) {
-               /* Negated register multiplicands are witnessed only with a
-                * uniform addend. */
-               if (src[i].neg && src[i].kind == AGX3_FLOAT_REGISTER &&
-                   src[2].kind != AGX3_FLOAT_UNIFORM)
-                  return false;
-            }
          }
       }
    }
@@ -138,13 +84,7 @@ uniform_float_encode(enum agx_isa_encoding encoding,
          if (src[i].value >= 512 || (!source_half && (src[i].value & 1)) ||
              src[i].cache || src[i].discard)
             return false;
-         if (m5) {
-            if (src[i].abs ||
-                (src[i].neg &&
-                 (source_half ||
-                  (op != AGX3_UNIFORM_FMA && op != AGX3_UNIFORM_FADD))))
-               return false;
-         } else if (!half && source_half && (src[i].abs || src[i].neg)) {
+         if (!half && source_half && (src[i].abs || src[i].neg)) {
             /* Keep mixed-width half uniforms in f32 ops plain. */
             return false;
          }
@@ -181,11 +121,12 @@ uniform_float_encode(enum agx_isa_encoding encoding,
                                                             : AGX3_MN_f32fma);
    uint8_t best[16], best_length = 0;
    for (unsigned swap = 0; swap < 2; ++swap) {
-      /* M5 places an FMA's uniform multiplicand in the second operand
-       * unless the addend is a uniform too (U*R+U), and a uniform-result
-       * MUL's immediate in the first. */
+      /* For plain M5 FMA without uniform addend, prefer uniform in operand 1
+       * (for compact 6B ep2); when modifiers are present try both orders so
+       * negated/abs operands can use shorter endpoints. */
       if (m5 && op == AGX3_UNIFORM_FMA && !uniform_dest &&
           src[2].kind != AGX3_FLOAT_UNIFORM &&
+          !src[0].abs && !src[0].neg && !src[1].abs && !src[1].neg &&
           src[1 ^ swap].kind != AGX3_FLOAT_UNIFORM)
          continue;
       if (m5 && op == AGX3_UNIFORM_FMUL && uniform_dest &&
@@ -232,15 +173,25 @@ uniform_float_encode(enum agx_isa_encoding encoding,
          fields[n++] = (struct agx3_field_kv){91, 2};
       }
       if (m5) {
-         /* f95/f78 is 3 for a GPR result and 1 for a uniform one; ADD has
-          * f50=3/f51=48 instead. */
-         const unsigned kind = uniform_dest ? 1 : 3;
-         fields[n++] = (struct agx3_field_kv){
-            op == AGX3_UNIFORM_FMA ? 95 : op == AGX3_UNIFORM_FMUL ? 78 : 50,
-            op == AGX3_UNIFORM_FADD ? 3 : kind};
-         fields[n++] = (struct agx3_field_kv){
-            op == AGX3_UNIFORM_FMA ? 96 : op == AGX3_UNIFORM_FMUL ? 79 : 51,
-            op == AGX3_UNIFORM_FMA ? 55 : op == AGX3_UNIFORM_FMUL ? 62 : 48};
+         if (half) {
+            fields[n++] = (struct agx3_field_kv){
+               op == AGX3_UNIFORM_FMA ? 66 : 49, 3};
+            fields[n++] = (struct agx3_field_kv){
+               op == AGX3_UNIFORM_FMA ? 67 : 50,
+               op == AGX3_UNIFORM_FMA    ? 42
+               : op == AGX3_UNIFORM_FMUL ? 47
+                                         : 41};
+         } else {
+            /* f95/f78 is 3 for a GPR result and 1 for a uniform one; ADD has
+             * f50=3/f51=48 instead. */
+            const unsigned kind = uniform_dest ? 1 : 3;
+            fields[n++] = (struct agx3_field_kv){
+               op == AGX3_UNIFORM_FMA ? 95 : op == AGX3_UNIFORM_FMUL ? 78 : 50,
+               op == AGX3_UNIFORM_FADD ? 3 : kind};
+            fields[n++] = (struct agx3_field_kv){
+               op == AGX3_UNIFORM_FMA ? 96 : op == AGX3_UNIFORM_FMUL ? 79 : 51,
+               op == AGX3_UNIFORM_FMA ? 55 : op == AGX3_UNIFORM_FMUL ? 62 : 48};
+         }
       }
       if (wait_mask) {
          const unsigned wait_base = half ? (op == AGX3_UNIFORM_FMA ? 68 : 51)
@@ -252,19 +203,20 @@ uniform_float_encode(enum agx_isa_encoding encoding,
                fields[n++] = (struct agx3_field_kv){wait_base + i, 1};
       }
 
-      /* M5 adds the slot-seven/eight endpoints, and its MUL endpoints
+      /* M5 adds the slot-seven/eight endpoints, and its f32 MUL endpoints
        * are not ordered by length. Use the same complete endpoint domain
        * as the native register-only FALU encoder. */
-      /* M5 f32add has endpoints 0..3 only; its 12-byte ep3 carries the
-       * independent wait fields, as for the register ADD encoder. */
-      const unsigned last_ep = m5 ? (op == AGX3_UNIFORM_FMA    ? 7
+      const unsigned last_ep = (m5 && !half)
+                                  ? (op == AGX3_UNIFORM_FMA    ? 7
                                      : op == AGX3_UNIFORM_FADD ? 3
                                                                : 5)
                                   : op == AGX3_UNIFORM_FMA ? 5 : 3;
       /* Compact wait selectors express one slot. Use the independent fields
        * for multiple producers, without draining unrelated outstanding work. */
       const unsigned first_ep = (wait_mask & (wait_mask - 1))
-                                   ? (m5 && op == AGX3_UNIFORM_FMUL ? 3 : last_ep)
+                                   ? (m5 && !half && op == AGX3_UNIFORM_FMUL
+                                         ? 3
+                                         : last_ep)
                                    : 0;
       uint8_t bytes[16], size;
       if (agx3_bind_compose_ep_range(encoding, mnemonic, first_ep, last_ep,
