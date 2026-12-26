@@ -27,23 +27,71 @@
  */
 
 /* A copy pays for itself in the instruction cache only when it saves real
- * work: FP32 operations (they share one pipe) of the cheaper mode, or
- * branches between the loads.
+ * work: ALU/SFU operations of the cheaper mode, or branches between loads.
+ *
+ * SFU transcendentals (flog2/fexp2/frcp/frsq/fsqrt/trig/fpow) share a
+ * narrower pipe than FP32/FP16 ALU on Apple Silicon, so weight each SFU op at
+ * 4x an FP32 op. FP16 fadd/fmul/ffma runs at 1x-2x the FP32 rate across
+ * M4-M6, so count it at half an FP32 op.
+ *
+ * One-sided feature or camera toggles (such as an SDR/HDR gamma toggle or an
+ * orthographic/perspective culling formula where one arm is a passthrough or
+ * constant) have zero math savings on the heavier arm, while still folding
+ * away all selects on that arm. Allow asymmetric splits when the cheaper arm
+ * eliminates substantial SFU+math work without duplicating oversized shaders.
  */
-#define MIN_FP32_SAVED     24
-#define MIN_BRANCHES       4
-#define MAX_CANDIDATES     16
-#define MAX_SPLITS         2
-#define MAX_INSTRS         9000
+#define MIN_FP32_SAVED      24
+#define MIN_BRANCHES        4
+#define SFU_WEIGHT          4
+#define MIN_ASYM_SFU_SAVED  2
+#define MIN_ASYM_MATH_SAVED 40
+#define MAX_ASYM_INSTRS     3000
+#define MAX_CANDIDATES      16
+#define MAX_SPLITS          2
+#define MAX_INSTRS          9000
 
 struct mode_cost {
    unsigned fp32;
-   unsigned total;
+   unsigned fp16;
+   unsigned sfu;
 };
 
 static bool
-is_mode(const nir_alu_instr *alu)
+op_is_sfu(nir_op op)
 {
+   switch (op) {
+   case nir_op_frcp:
+   case nir_op_frsq:
+   case nir_op_fsqrt:
+   case nir_op_fexp2:
+   case nir_op_flog2:
+   case nir_op_fsin:
+   case nir_op_fcos:
+   case nir_op_fsin_agx:
+   case nir_op_fsinc_agx3:
+   case nir_op_fpow:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+is_mode_instr(const nir_instr *instr)
+{
+   /* On M5/M6 (where agx_nir_export_select_flags_as_halves does not run) or
+    * when a preamble-computed flag has non-select uses, the dispatch-uniform
+    * mode arrives directly as a 1-bit load_preamble.
+    */
+   if (instr->type == nir_instr_type_intrinsic) {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      return intr->intrinsic == nir_intrinsic_load_preamble &&
+             intr->def.num_components == 1 && intr->def.bit_size == 1;
+   }
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
    if (alu->def.num_components != 1 || alu->def.bit_size != 1 ||
        !nir_alu_instr_is_comparison(alu))
       return false;
@@ -60,6 +108,32 @@ is_mode(const nir_alu_instr *alu)
    return preamble;
 }
 
+static void
+count_mode_uses(nir_def *def, unsigned *selects, unsigned *others,
+                unsigned *branches, bool recurse_inot)
+{
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src)) {
+         (*branches)++;
+         continue;
+      }
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->type != nir_instr_type_alu) {
+         (*others)++;
+         continue;
+      }
+      nir_alu_instr *alu = nir_instr_as_alu(use);
+      if (recurse_inot && alu->op == nir_op_inot &&
+          alu->def.num_components == 1 && alu->def.bit_size == 1) {
+         count_mode_uses(&alu->def, selects, others, branches, false);
+      } else if (alu->op == nir_op_bcsel && src == &alu->src[0].src) {
+         (*selects)++;
+      } else {
+         (*others)++;
+      }
+   }
+}
+
 /* Value of a boolean when `mode` has the value `value`, or -1 if unknown. */
 static int
 known_value(const nir_def *def, const nir_def *mode, bool value)
@@ -67,7 +141,8 @@ known_value(const nir_def *def, const nir_def *mode, bool value)
    if (def == mode)
       return value;
    nir_alu_instr *alu = nir_def_as_alu_or_null(def);
-   if (alu && alu->op == nir_op_inot && alu->src[0].src.ssa == mode)
+   if (alu && alu->op == nir_op_inot && alu->def.num_components == 1 &&
+       alu->def.bit_size == 1 && alu->src[0].src.ssa == mode)
       return !value;
    return -1;
 }
@@ -156,12 +231,17 @@ count_live(nir_function_impl *impl, const nir_def *mode, bool value, bool fold,
          }
       }
 
-      if (instr->type != nir_instr_type_load_const)
-         cost.total++;
-      if (alu && alu->def.bit_size == 32 &&
-          (alu->op == nir_op_fadd || alu->op == nir_op_fmul ||
-           alu->op == nir_op_ffma))
-         cost.fp32++;
+      if (alu) {
+         if (op_is_sfu(alu->op)) {
+            cost.sfu++;
+         } else if (alu->op == nir_op_fadd || alu->op == nir_op_fmul ||
+                    alu->op == nir_op_ffma) {
+            if (alu->def.bit_size == 32)
+               cost.fp32++;
+            else if (alu->def.bit_size == 16)
+               cost.fp16++;
+         }
+      }
       nir_foreach_src(instr, mark_src, &s);
    }
 
@@ -195,6 +275,31 @@ def_is_contained(nir_def *def, void *data)
    return true;
 }
 
+static void
+collect_use_bounds(nir_def *def, unsigned *first, nir_block **first_block,
+                   unsigned *last, bool recurse_inot)
+{
+   nir_foreach_use_including_if(src, def) {
+      if (recurse_inot && !nir_src_is_if(src)) {
+         nir_instr *use = nir_src_use_instr(src);
+         if (use->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(use);
+            if (alu->op == nir_op_inot && alu->def.num_components == 1 &&
+                alu->def.bit_size == 1) {
+               collect_use_bounds(&alu->def, first, first_block, last, false);
+               continue;
+            }
+         }
+      }
+      nir_block *block = use_block(src);
+      if (block->index < *first) {
+         *first = block->index;
+         *first_block = block;
+      }
+      *last = MAX2(*last, block->index);
+   }
+}
+
 /* Find the innermost tail of a control flow list, outside all loops, that
  * holds every use of the mode and defines nothing that is used after it.
  */
@@ -203,14 +308,7 @@ find_region(nir_function_impl *impl, nir_def *mode, struct region *r)
 {
    unsigned first = UINT_MAX, last = 0;
    nir_block *first_block = NULL;
-   nir_foreach_use_including_if(src, mode) {
-      nir_block *block = use_block(src);
-      if (block->index < first) {
-         first = block->index;
-         first_block = block;
-      }
-      last = MAX2(last, block->index);
-   }
+   collect_use_bounds(mode, &first, &first_block, &last, true);
    if (!first_block)
       return false;
 
@@ -232,7 +330,23 @@ find_region(nir_function_impl *impl, nir_def *mode, struct region *r)
       while (nir_cf_node_next(end))
          end = nir_cf_node_next(end);
 
-      r->begin = nir_after_phis(begin);
+      /* Keep leading workgroup/memory barriers outside the duplicated arms:
+       * barriers define no SSA values and cannot be simplified by mode
+       * specialization.
+       */
+      nir_cursor begin_cursor = nir_after_phis(begin);
+      nir_foreach_instr(instr, begin) {
+         if (instr->type == nir_instr_type_phi)
+            continue;
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_barrier) {
+            begin_cursor = nir_after_instr(instr);
+            continue;
+         }
+         break;
+      }
+
+      r->begin = begin_cursor;
       r->first = begin->index;
       r->last = nir_cf_node_as_block(end)->index;
       if (last > r->last)
@@ -260,6 +374,21 @@ find_region(nir_function_impl *impl, nir_def *mode, struct region *r)
 }
 
 static void
+rewrite_uses_in_range(nir_builder *b, nir_def *def, unsigned first_idx,
+                      unsigned last_idx, bool value)
+{
+   nir_def *imm = NULL;
+   nir_foreach_use_including_if_safe(src, def) {
+      unsigned index = use_block(src)->index;
+      if (index >= first_idx && index <= last_idx) {
+         if (!imm)
+            imm = nir_imm_bool(b, value);
+         nir_src_rewrite(src, imm);
+      }
+   }
+}
+
+static void
 specialize(nir_builder *b, struct exec_list *list, nir_def *mode, bool value)
 {
    nir_block *first = nir_cf_node_as_block(
@@ -268,12 +397,47 @@ specialize(nir_builder *b, struct exec_list *list, nir_def *mode, bool value)
       exec_node_data(nir_cf_node, exec_list_get_tail(list), node));
 
    b->cursor = nir_before_cf_list(list);
-   nir_def *imm = nir_imm_bool(b, value);
-   nir_foreach_use_including_if_safe(src, mode) {
-      unsigned index = use_block(src)->index;
-      if (index >= first->index && index <= last->index)
-         nir_src_rewrite(src, imm);
+   rewrite_uses_in_range(b, mode, first->index, last->index, value);
+
+   /* If an inot(mode) was defined before the split region, specialize its
+    * uses inside this arm as well. inot(mode) inside the arm will fold via
+    * constant folding once its mode source is rewritten above.
+    */
+   nir_foreach_use_safe(src, mode) {
+      nir_instr *use = nir_src_use_instr(src);
+      if (use->block->index >= first->index &&
+          use->block->index <= last->index)
+         continue;
+      if (use->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(use);
+      if (alu->op == nir_op_inot && alu->def.num_components == 1 &&
+          alu->def.bit_size == 1)
+         rewrite_uses_in_range(b, &alu->def, first->index, last->index, !value);
    }
+}
+
+static nir_def *
+clone_mode(nir_builder *b, nir_def *best)
+{
+   nir_instr *orig = nir_def_instr(best);
+   if (orig->type == nir_instr_type_intrinsic) {
+      nir_instr *copy = nir_instr_clone(b->shader, orig);
+      nir_builder_instr_insert(b, copy);
+      return nir_instr_def(copy);
+   }
+
+   nir_alu_instr *cmp = nir_instr_as_alu(orig);
+   nir_alu_instr *copy =
+      nir_instr_as_alu(nir_instr_clone(b->shader, &cmp->instr));
+   for (unsigned i = 0; i < nir_op_infos[cmp->op].num_inputs; ++i) {
+      nir_instr *src =
+         nir_instr_clone(b->shader, nir_def_instr(cmp->src[i].src.ssa));
+      nir_builder_instr_insert(b, src);
+      copy->src[i].src = nir_src_for_ssa(nir_instr_def(src));
+   }
+   nir_builder_instr_insert(b, &copy->instr);
+   return &copy->def;
 }
 
 static bool
@@ -290,20 +454,31 @@ fold_known_select(nir_builder *b, nir_alu_instr *alu, void *data)
 }
 
 static bool
-unswitch_one(nir_function_impl *impl)
+unswitch_one(nir_function_impl *impl, bool allow_asym, bool *used_asym)
 {
    nir_metadata_require(impl, nir_metadata_block_index);
    nir_index_ssa_defs(impl);
 
    unsigned instrs = 0, nr = 0;
    nir_def *modes[MAX_CANDIDATES];
+   unsigned mode_branches[MAX_CANDIDATES];
+   bool mode_asym[MAX_CANDIDATES];
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          instrs++;
-         if (instr->type != nir_instr_type_alu || nr == MAX_CANDIDATES ||
-             !is_mode(nir_instr_as_alu(instr)))
+         if (nr == MAX_CANDIDATES || !is_mode_instr(instr))
             continue;
-         modes[nr++] = nir_instr_def(instr);
+         nir_def *def = nir_instr_def(instr);
+         unsigned selects = 0, others = 0, branches = 0, direct = 0;
+         nir_foreach_use(src, def)
+            direct++;
+         count_mode_uses(def, &selects, &others, &branches, true);
+         if (MAX2(direct, selects + others) < 4 && branches < MIN_BRANCHES)
+            continue;
+         modes[nr] = def;
+         mode_branches[nr] = branches;
+         mode_asym[nr] = selects >= 4 || branches >= MIN_BRANCHES;
+         nr++;
       }
    }
    if (!nr || instrs * 2 > MAX_INSTRS)
@@ -314,16 +489,12 @@ unswitch_one(nir_function_impl *impl)
    nir_def *best = NULL;
    struct region best_region;
    unsigned best_score = 0;
+   bool best_is_asym = false;
    for (unsigned m = 0; live && dead && m < nr; ++m) {
-      unsigned selects = 0, branches = 0, saved = UINT_MAX;
-      nir_foreach_use_including_if(src, modes[m]) {
-         if (nir_src_is_if(src))
-            branches++;
-         else
-            selects++;
-      }
-      if (selects < 4 && branches < MIN_BRANCHES)
-         continue;
+      unsigned branches = mode_branches[m];
+      unsigned min_math = UINT_MAX;
+      unsigned max_math = 0;
+      unsigned max_sfu = 0;
 
       for (unsigned value = 0; value < 2; ++value) {
          nir_foreach_block(block, impl) {
@@ -336,16 +507,33 @@ unswitch_one(nir_function_impl *impl)
             count_live(impl, modes[m], value, false, live, dead);
          struct mode_cost after =
             count_live(impl, modes[m], value, true, live, dead);
-         saved = MIN2(saved, before.fp32 - MIN2(before.fp32, after.fp32));
+         unsigned s_fp32 = before.fp32 - MIN2(before.fp32, after.fp32);
+         unsigned s_fp16 = before.fp16 - MIN2(before.fp16, after.fp16);
+         unsigned s_sfu = before.sfu - MIN2(before.sfu, after.sfu);
+         unsigned s_math = s_fp32 + (s_fp16 / 2) + s_sfu * SFU_WEIGHT;
+         min_math = MIN2(min_math, s_math);
+         max_math = MAX2(max_math, s_math);
+         max_sfu = MAX2(max_sfu, s_sfu);
       }
 
-      unsigned score = saved + branches * (MIN_FP32_SAVED / MIN_BRANCHES);
+      unsigned branch_bonus = branches * (MIN_FP32_SAVED / MIN_BRANCHES);
+      unsigned sym_score = min_math + branch_bonus;
+      bool sym_qualifies = sym_score >= MIN_FP32_SAVED;
+      unsigned asym_score =
+         (allow_asym && mode_asym[m] && instrs <= MAX_ASYM_INSTRS &&
+          max_sfu >= MIN_ASYM_SFU_SAVED && max_math >= MIN_ASYM_MATH_SAVED)
+            ? (max_math / 2 + branch_bonus)
+            : 0;
+      bool qualifies = sym_qualifies || asym_score > 0;
+      unsigned score = sym_qualifies ? sym_score : asym_score;
+      bool better = !best || (sym_qualifies && best_is_asym) ||
+                    (sym_qualifies == !best_is_asym && score > best_score);
       struct region r;
-      if (score >= MIN_FP32_SAVED && score > best_score &&
-          find_region(impl, modes[m], &r)) {
+      if (qualifies && better && find_region(impl, modes[m], &r)) {
          best = modes[m];
          best_region = r;
          best_score = score;
+         best_is_asym = !sym_qualifies;
       }
    }
    free(live);
@@ -353,20 +541,13 @@ unswitch_one(nir_function_impl *impl)
    if (!best)
       return false;
 
-   /* The comparison may be inside the region. Repeat it in front. */
-   nir_builder b = nir_builder_at(best_region.begin);
-   nir_alu_instr *cmp = nir_def_as_alu(best);
-   nir_alu_instr *copy =
-      nir_instr_as_alu(nir_instr_clone(b.shader, &cmp->instr));
-   for (unsigned i = 0; i < nir_op_infos[cmp->op].num_inputs; ++i) {
-      nir_instr *src =
-         nir_instr_clone(b.shader, nir_def_instr(cmp->src[i].src.ssa));
-      nir_builder_instr_insert(&b, src);
-      copy->src[i].src = nir_src_for_ssa(nir_instr_def(src));
-   }
-   nir_builder_instr_insert(&b, &copy->instr);
+   *used_asym = best_is_asym;
 
-   nir_if *nif = nir_push_if(&b, &copy->def);
+   /* The mode computation may be inside the region. Repeat it in front. */
+   nir_builder b = nir_builder_at(best_region.begin);
+   nir_def *cond = clone_mode(&b, best);
+
+   nir_if *nif = nir_push_if(&b, cond);
    nir_pop_if(&b, nif);
 
    nir_cf_node *tail = &nif->cf_node;
@@ -396,9 +577,13 @@ agx_nir_unswitch_uniform_mode(nir_shader *nir)
 {
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    unsigned splits = 0;
+   bool allow_asym = true;
+   bool used_asym = false;
 
-   while (splits < MAX_SPLITS && unswitch_one(impl)) {
+   while (splits < MAX_SPLITS && unswitch_one(impl, allow_asym, &used_asym)) {
       ++splits;
+      if (used_asym)
+         allow_asym = false;
       bool progress;
       do {
          progress = false;
