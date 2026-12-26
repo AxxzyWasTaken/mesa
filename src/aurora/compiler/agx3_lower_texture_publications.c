@@ -998,7 +998,7 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
           (!zero_only && I->op == AGX_OPCODE_TEXTURE_SAMPLE &&
            ((allow_level_word && agx3b_has_level_word(I) &&
              I->src[1].type == AGX_INDEX_NORMAL) ||
-            (!is_g18g && I->agx3_split_coords &&
+            (I->agx3_split_coords &&
              (I->src[0].type == AGX_INDEX_NORMAL ||
               I->src[6].type == AGX_INDEX_NORMAL ||
               (I->dim == AGX_DIM_3D &&
@@ -1064,7 +1064,7 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
                progress = true;
             }
          }
-         if (!is_g18g && I->agx3_split_coords) {
+         if (I->agx3_split_coords) {
             const unsigned direct_count = I->dim == AGX_DIM_3D ? 3u : 2u;
             for (unsigned c = 0; c < direct_count; ++c) {
                const unsigned s = c ? c + 5 : 0;
@@ -1123,7 +1123,7 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
       split->dest[0] = I->dest[0];
       memcpy(split->src, I->src, 6 * sizeof(agx_index));
       const bool direct_sample_coords =
-         I->op == AGX_OPCODE_TEXTURE_SAMPLE && !is_g18g && !zero_only;
+         I->op == AGX_OPCODE_TEXTURE_SAMPLE && !zero_only;
       for (unsigned c = 0; c < 3; ++c) {
          agx_index component = c < n ? collect->src[c] : agx_null();
          /* Liveness is recomputed by RA; drop the collect's annotations. */
@@ -1132,7 +1132,7 @@ split_texture_coordinates(agx_context *ctx, bool zero_only)
             if (c < 2 || I->dim == AGX_DIM_3D) {
                component = agx3b_resolve_scalar_pub_source(component, defs,
                                                            immutable_uniforms);
-            } else if (c == 2 && agx3_standalone_layer(I) &&
+            } else if (c == 2 && !is_g18g && agx3_standalone_layer(I) &&
                        component.type == AGX_INDEX_NORMAL &&
                        defs[component.value] &&
                        defs[component.value]->op == AGX_OPCODE_MOV_IMM &&
@@ -1308,7 +1308,7 @@ agx3_split_image_writes(agx_context *ctx)
       split->agx3_split_write_coords = coord != NULL;
       agx_foreach_src(split, s)
          split->src[s] = s < I->nr_srcs ? I->src[s] : agx_null();
-      const bool direct_stage = !agx_is_g18g(&ctx->key->dev);
+      const bool direct_stage = true;
       for (unsigned c = 0; data && c < 4; ++c) {
          agx_index comp;
          if (direct_stage && data->src[c].type == AGX_INDEX_UNDEF) {
@@ -2423,14 +2423,27 @@ inline_staging_consumer(const agx_context *ctx, const agx_instr *I)
       return false;
 
    if (I->op == AGX_OPCODE_IMAGE_WRITE) {
+      const bool g18g = agx_is_g18g(&ctx->key->dev);
+      const bool g18g_fmt =
+         !g18g || I->format == AGX_FORMAT_I32 || I->format == AGX_FORMAT_I8 ||
+         I->format == AGX_FORMAT_U8NORM;
+      const bool heap_ok =
+         I->src[3].type == AGX_INDEX_UNIFORM ||
+         (g18g && I->src[3].type == AGX_INDEX_IMMEDIATE && I->src[3].value == 0);
       return ctx->stage == MESA_SHADER_COMPUTE &&
              I->agx3_split_write_data && I->nr_srcs == AGX3_SPLIT_WRITE_SRCS &&
-             I->src[3].type == AGX_INDEX_UNIFORM &&
+             heap_ok && g18g_fmt &&
              (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
               I->dim == AGX_DIM_3D);
    }
 
    if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+      const bool g18g = agx_is_g18g(&ctx->key->dev);
+      if (g18g && I->dim == AGX_DIM_2D_ARRAY &&
+          ((I->offset && !I->offset_xyz) ||
+           I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS_MIN ||
+           I->lod_mode == AGX_LOD_MODE_LOD_GRAD_MIN))
+         return false;
       return I->agx3_split_coords && !agx_texture_resource(I) &&
              !I->query_lod && !I->sparse && I->nr_srcs == 8 &&
              (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_2D_ARRAY ||
@@ -2450,8 +2463,7 @@ bool
 agx3_fuse_inline_staging(agx_context *ctx)
 {
    const enum agx_isa_encoding enc = ctx->key->dev.encoding;
-   if ((enc != AGX_ISA_ENCODING_AGX3B &&
-        !(enc == AGX_ISA_ENCODING_AGX3C && !agx_is_g18g(&ctx->key->dev))) ||
+   if ((enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C) ||
        (ctx->stage != MESA_SHADER_FRAGMENT &&
         ctx->stage != MESA_SHADER_COMPUTE) ||
        ctx->is_preamble || !ctx->alloc ||
@@ -2529,8 +2541,12 @@ agx3_fuse_inline_staging(agx_context *ctx)
             continue;
 
          const bool is_write = consumer->op == AGX_OPCODE_IMAGE_WRITE;
+         const bool g18g_one = is_write && agx_is_g18g(&ctx->key->dev) &&
+                               consumer->format == AGX_FORMAT_I32 &&
+                               consumer->dim == AGX_DIM_2D;
          const unsigned ncomps =
-            is_write ? 4u : (consumer->dim == AGX_DIM_3D ? 3u : 2u);
+            is_write ? (g18g_one ? 1u : 4u)
+                     : (consumer->dim == AGX_DIM_3D ? 3u : 2u);
          const bool can_sink_pred =
             is_write && single_pred && single_pred != consumer_block &&
             !consumer_block->loop_header &&
