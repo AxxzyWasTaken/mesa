@@ -27025,24 +27025,50 @@ TEST_F(AGX3PackBinary, WaitingReg32MoveUsesNativeBitOrWithoutWaitCarrier)
       EXPECT_EQ(agx3_native_stats.cf_drains, 0u);
    }
 
-   /* AGX3C (non-agx3d): reg-to-reg MOV with a pending wait also uses native
-    * `bit_or d, s, #0` with zero wait carriers. */
-   {
-      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
-      b->shader->stage = MESA_SHADER_FRAGMENT;
-      b->shader->key->dev.emit_agx3d = false;
-      agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
-                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
-                         AGX_FORMAT_I32, 1, 0, false);
-      agx_bitop_to(b, agx_register(140, AGX_SIZE_32),
-                   agx_register(4, AGX_SIZE_32), agx_immediate(0),
-                   AGX3_SEL_TT_MOV);
-      agx_stop(b);
+   /* AGX3C (M5 and G18G): reg-to-reg MOV with a pending wait (single-slot or
+    * multi-slot) uses native `bit_or d, s, #0` with zero wait carriers, and
+    * G18G transcodes cleanly to AGX3D with the exact wait mask preserved. */
+   for (bool g18g : {false, true}) {
+      for (bool multi_slot : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "g18g=" << g18g << " multi_slot=" << multi_slot);
+         agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+         if (g18g)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.emit_agx3d = false;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 1, 0, false);
+         if (multi_slot) {
+            agx_device_load_to(b, agx_register(6, AGX_SIZE_32),
+                               agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                               AGX_FORMAT_I32, 1, 0, false);
+            agx_bitop_to(b, agx_register(6, AGX_SIZE_32),
+                         agx_register(4, AGX_SIZE_32), agx_immediate(0),
+                         AGX3_SEL_TT_MOV);
+         } else {
+            agx_bitop_to(b, agx_register(140, AGX_SIZE_32),
+                         agx_register(4, AGX_SIZE_32), agx_immediate(0),
+                         AGX3_SEL_TT_MOV);
+         }
+         agx_stop(b);
 
-      agx3_native_stats = {};
-      const auto code = pack(b);
-      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
-      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, mem_ctx);
+         agx3_native_stats = {};
+         ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+            << agx3_last_pack_refusal();
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+         if (g18g) {
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+         }
+         key.dev.emit_agx3d = false;
+      }
    }
 }
 
@@ -27115,9 +27141,22 @@ TEST_F(AGX3PackBinary, WaitingPlainFloatFallsBackToRuntimeEncoderNotCarrier)
 
 TEST_F(AGX3PackBinary, WaitingUniformMove32UsesIselNotCarrier)
 {
-   for (enum agx_isa_encoding enc :
-        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
-      agx_builder *b = builder(enc);
+   const struct {
+      enum agx_isa_encoding enc;
+      bool g18g;
+   } targets[] = {
+      {AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_ISA_ENCODING_AGX3C, false},
+      {AGX_ISA_ENCODING_AGX3C, true},
+   };
+   for (const auto &t : targets) {
+      SCOPED_TRACE(::testing::Message()
+                   << "enc=" << t.enc << " g18g=" << t.g18g);
+      agx_builder *b = builder(t.enc);
+      if (t.g18g)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      else
+         key.dev.emit_agx3d = false;
       b->shader->stage = MESA_SHADER_COMPUTE;
       /* Load into r2 (async on slot 1), then overwrite r2 from a uniform:
        * WAW hazard forces a wait on the uniform move. */
@@ -27129,10 +27168,19 @@ TEST_F(AGX3PackBinary, WaitingUniformMove32UsesIselNotCarrier)
                    AGX3_SEL_TT_MOV);
       agx_stop(b);
 
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
       agx3_native_stats = {};
-      const auto code = pack(b);
-      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
-      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "enc=" << enc;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+      if (t.g18g) {
+         const char *why = nullptr;
+         unsigned at = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+            << (why ? why : "?") << " at " << at;
+      }
+      key.dev.emit_agx3d = false;
    }
 }
 
