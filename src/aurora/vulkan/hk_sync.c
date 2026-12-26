@@ -1148,6 +1148,8 @@ hk_sync_buffer_barrier_va_range(const struct hk_device *dev,
  *    SHADER_WRITE / SHADER_STORAGE_WRITE -> HK_SYNC_GFX_VTX_MEM (plus
  *    HK_SYNC_GFX_IMG unless buffer_barrier_no_img proves no linear-image
  *    alias exists for this VkBufferMemoryBarrier2)
+ *  - ACCELERATION_STRUCTURE_READ -> HK_SYNC_GFX_VTX_MEM (buffers only, never
+ *    images; pre-raster ray-query shaders set reads_external_memory)
  *  - UNIFORM_READ -> HK_SYNC_GFX_VTX_UBO
  *  - VERTEX_ATTRIBUTE_READ / INDEX_READ -> HK_SYNC_GFX_VTX_VB
  *  - INDIRECT_COMMAND_READ / CONDITIONAL_RENDERING_READ -> *out_vtx_indirect
@@ -1217,6 +1219,8 @@ brl_sync_mem_barrier_dst_kinds(VkPipelineStageFlags2 dst_stages,
       VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
       VK_ACCESS_2_SHADER_WRITE_BIT |
       VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+   const VkAccessFlags2 pre_raster_as_read_access =
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
    const VkAccessFlags2 pre_raster_ubo_access =
       VK_ACCESS_2_UNIFORM_READ_BIT;
    const VkAccessFlags2 pre_raster_vb_access =
@@ -1226,8 +1230,9 @@ brl_sync_mem_barrier_dst_kinds(VkPipelineStageFlags2 dst_stages,
       VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
       VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT;
    const VkAccessFlags2 pre_raster_access =
-      pre_raster_shader_mem_access | pre_raster_ubo_access |
-      pre_raster_vb_access | (out_vtx_indirect ? vtx_indirect_access : 0);
+      pre_raster_shader_mem_access | pre_raster_as_read_access |
+      pre_raster_ubo_access | pre_raster_vb_access |
+      (out_vtx_indirect ? vtx_indirect_access : 0);
    const VkAccessFlags2 non_pre_raster_access =
       VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
       VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
@@ -1238,6 +1243,9 @@ brl_sync_mem_barrier_dst_kinds(VkPipelineStageFlags2 dst_stages,
       VK_ACCESS_2_FRAGMENT_SHADING_RATE_ATTACHMENT_READ_BIT_KHR |
       VK_ACCESS_2_FRAGMENT_DENSITY_MAP_READ_BIT_EXT |
       VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR |
+      VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+      VK_ACCESS_2_MICROMAP_READ_BIT_EXT |
+      VK_ACCESS_2_MICROMAP_WRITE_BIT_EXT |
       VK_ACCESS_2_TRANSFER_READ_BIT |
       VK_ACCESS_2_TRANSFER_WRITE_BIT |
       VK_ACCESS_2_HOST_READ_BIT |
@@ -1249,7 +1257,8 @@ brl_sync_mem_barrier_dst_kinds(VkPipelineStageFlags2 dst_stages,
    if ((dst_stages & vtx_input_stages) && !(dst_access & pre_raster_vb_access))
       return d;
    if ((dst_stages & pre_raster_shader_stages) &&
-       !(dst_access & (pre_raster_shader_mem_access | pre_raster_ubo_access)))
+       !(dst_access & (pre_raster_shader_mem_access |
+                       pre_raster_as_read_access | pre_raster_ubo_access)))
       return d;
    if ((dst_stages & VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT) &&
        !(dst_access & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT))
@@ -1267,6 +1276,11 @@ brl_sync_mem_barrier_dst_kinds(VkPipelineStageFlags2 dst_stages,
       } else {
          narrowed |= HK_SYNC_GFX_IMG;
       }
+   } else if (dst_access & pre_raster_as_read_access) {
+      /* Acceleration structures live in buffers, never images; pre-raster
+       * shaders using ray queries set reads_external_memory and wait via
+       * hk_sync_vertex_mem(). */
+      narrowed |= HK_SYNC_GFX_VTX_MEM;
    }
    /* Vulkan defines SHADER_READ_BIT as including uniform buffers, whereas
     * SHADER_SAMPLED_READ_BIT and SHADER_STORAGE_READ_BIT exclude UBOs. */
