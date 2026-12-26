@@ -1970,4 +1970,814 @@ TEST_F(Fp32Pipe, FactorCommonFmaKeepsSharedAndPrecise)
    check_fuse(false, 0);
 }
 
+TEST_F(Fp32Pipe, Fp16MultiDotAndSeededChainInPlace)
+{
+   auto h_in = [&]() {
+      return nir_load_shared(&b, 1, 16, id, .base = (int)(4 * nr_inputs++),
+                             .align_mul = 4);
+   };
+   auto dot4_h = [&](nir_def *seed) {
+      nir_def *acc =
+         seed ? nir_ffma(&b, h_in(), nir_imm_float16(&b, 0.25f), seed)
+              : nir_fmul(&b, h_in(), nir_imm_float16(&b, 0.25f));
+      acc = nir_ffma(&b, h_in(), nir_imm_float16(&b, -0.375f), acc);
+      acc = nir_ffma(&b, h_in(), nir_imm_float16(&b, 0.5f), acc);
+      acc = nir_ffma(&b, h_in(), nir_imm_float16(&b, -0.125f), acc);
+      return acc;
+   };
+
+   nir_def *d0 = dot4_h(NULL);
+   nir_def *d1 = dot4_h(NULL);
+   nir_def *d2 = dot4_h(NULL);
+   nir_def *d3 = dot4_h(nir_imm_float16(&b, 0.4375f));
+   nir_def *sum = nir_fadd(&b, nir_fadd(&b, nir_fadd(&b, d3, d0), d1), d2);
+   output(nir_f2f32(&b, sum));
+
+   check_fuse(true, 2e-2f);
+   EXPECT_EQ(count(b.shader, nir_op_fadd), 0u);
+   EXPECT_EQ(count(b.shader, nir_op_fmul), 0u);
+   EXPECT_EQ(count(b.shader, nir_op_ffma), 16u);
+   EXPECT_FALSE(fuse_sum_addend_m5(b.shader));
+   EXPECT_FALSE(fuse_sum_addend_agx3b(b.shader));
+}
+
+TEST_F(Fp32Pipe, Fp16CreluAntiSymCseAndBiasFusion)
+{
+   auto h_in = [&]() {
+      return nir_load_shared(&b, 1, 16, id, .base = (int)(4 * nr_inputs++),
+                             .align_mul = 4);
+   };
+   nir_def *d0 = nir_ffma(&b, h_in(), nir_imm_float16(&b, 0.375f),
+                          nir_fmul(&b, h_in(), nir_imm_float16(&b, -0.25f)));
+   nir_def *d1 = nir_ffma(&b, h_in(), nir_imm_float16(&b, -0.5f),
+                          nir_fmul(&b, h_in(), nir_imm_float16(&b, 0.125f)));
+   nir_def *h = nir_fadd(&b, d0, d1);
+
+   nir_def *pos_in = nir_fadd(&b, h, nir_imm_float16(&b, -0.125f));
+   b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+   nir_def *pos = nir_fmax(&b, pos_in, nir_imm_float16(&b, 0.0f));
+   b.fp_math_ctrl = nir_fp_fast_math;
+
+   nir_def *neg_in = nir_fadd(&b, nir_imm_float16(&b, 0.125f), nir_fneg(&b, h));
+   b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+   nir_def *neg = nir_fmax(&b, neg_in, nir_imm_float16(&b, 0.0f));
+   b.fp_math_ctrl = nir_fp_fast_math;
+
+   nir_def *out =
+      nir_ffma(&b, neg, nir_imm_float16(&b, 0.625f),
+               nir_fmul(&b, pos, nir_imm_float16(&b, -0.75f)));
+   output(nir_f2f32(&b, out));
+
+   check_fuse(true, 2e-2f);
+   EXPECT_EQ(count(b.shader, nir_op_fadd), 0u);
+   EXPECT_EQ(count(b.shader, nir_op_fneg), 0u);
+   EXPECT_EQ(count(b.shader, nir_op_fmax), 1u);
+   EXPECT_EQ(count(b.shader, nir_op_fmin), 1u);
+   EXPECT_FALSE(fuse_sum_addend_m5(b.shader));
+   EXPECT_FALSE(fuse_sum_addend_agx3b(b.shader));
+}
+
+TEST_F(Fp32Pipe, ComputeOnlyStageGuard)
+{
+   for (mesa_shader_stage stage :
+        {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT, MESA_SHADER_VERTEX}) {
+      SCOPED_TRACE(stage);
+      nir_builder nb =
+         nir_builder_init_simple_shader(stage, &agx_nir_options, "stage-check");
+      nir_def *idx = nir_imm_int(&nb, 0);
+      auto in = [&](int base) {
+         return nir_load_shared(&nb, 1, 32, idx, .base = base, .align_mul = 4);
+      };
+      nir_def *a = in(0), *c = in(4), *k = in(8), *m = in(12);
+      nir_def *diff_ab = nir_fadd(&nb, a, nir_fneg(&nb, c));
+      nir_def *diff_ba = nir_fadd(&nb, nir_fneg(&nb, a), c);
+      nir_def *use_ab = nir_fmul(&nb, diff_ab, k);
+      nir_def *use_ba = nir_ffma(&nb, m, k, diff_ba);
+      nir_def *one_minus =
+         nir_fadd_imm(&nb, nir_fneg(&nb, nir_ffma(&nb, use_ab, m,
+                                                  nir_fmul(&nb, a, m))),
+                      1.0f);
+      nir_store_shared(&nb, nir_fadd(&nb, use_ba, one_minus), idx, .base = 64,
+                       .write_mask = 1, .align_mul = 4);
+
+      nir_validate_shader(nb.shader, "before");
+      const bool changed = agx_nir_fuse_sum_addend(nb.shader, true);
+      nir_validate_shader(nb.shader, "after");
+      EXPECT_EQ(changed, stage == MESA_SHADER_COMPUTE);
+      if (stage == MESA_SHADER_COMPUTE) {
+         nir_opt_constant_folding(nb.shader);
+         nir_opt_dce(nb.shader);
+         /* 4 original fadds (diff_ab, diff_ba, 1-dot, final sum) drop to 2:
+          * diff_ba is eliminated via -diff_ab and 1-dot fuses into the chain. */
+         EXPECT_EQ(count(nb.shader, nir_op_fadd), 2u);
+      }
+      ralloc_free(nb.shader);
+   }
+}
+
+TEST_F(Fp32Pipe, AntiSymSafetyGuards)
+{
+   /* 1. preserve_signed_zero on fmax(q, +0.0) must not flip to fmin(p, +0.0). */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "guard-sz");
+      nir_def *lid = nir_load_local_invocation_index(&nb);
+      nir_def *x = nir_load_shared(&nb, 1, 16, lid, .base = 0, .align_mul = 4);
+      nir_def *p = nir_fadd(&nb, x, nir_imm_float16(&nb, -0.5f));
+      nir_def *q = nir_fadd(&nb, nir_imm_float16(&nb, 0.5f), nir_fneg(&nb, x));
+      nb.fp_math_ctrl = nir_fp_preserve_signed_zero;
+      nir_def *mp = nir_fmax(&nb, p, nir_imm_float16(&nb, 0.0f));
+      nir_def *mq = nir_fmax(&nb, q, nir_imm_float16(&nb, 0.0f));
+      nb.fp_math_ctrl = nir_fp_fast_math;
+      nir_store_shared(&nb, nir_fmul(&nb, mp, nir_imm_float16(&nb, 0.5f)), lid,
+                       .base = 32, .write_mask = 1, .align_mul = 4);
+      nir_store_shared(&nb, nir_fmul(&nb, mq, nir_imm_float16(&nb, 0.25f)), lid,
+                       .base = 36, .write_mask = 1, .align_mul = 4);
+      EXPECT_FALSE(agx_nir_fuse_sum_addend(nb.shader, true));
+      ralloc_free(nb.shader);
+   }
+
+   /* 2. FTZ(16) active on shader must not rewrite fmax(q, 0.0). */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "guard-ftz16");
+      nb.shader->info.float_controls_execution_mode |=
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16;
+      nir_def *lid = nir_load_local_invocation_index(&nb);
+      nir_def *x = nir_load_shared(&nb, 1, 16, lid, .base = 0, .align_mul = 4);
+      nir_def *p = nir_fadd(&nb, x, nir_imm_float16(&nb, -0.5f));
+      nir_def *q = nir_fadd(&nb, nir_imm_float16(&nb, 0.5f), nir_fneg(&nb, x));
+      nir_def *mp = nir_fmax(&nb, p, nir_imm_float16(&nb, 0.0f));
+      nir_def *mq = nir_fmax(&nb, q, nir_imm_float16(&nb, 0.0f));
+      nir_store_shared(&nb, nir_fmul(&nb, mp, nir_imm_float16(&nb, 0.5f)), lid,
+                       .base = 32, .write_mask = 1, .align_mul = 4);
+      nir_store_shared(&nb, nir_fmul(&nb, mq, nir_imm_float16(&nb, 0.25f)), lid,
+                       .base = 36, .write_mask = 1, .align_mul = 4);
+      EXPECT_FALSE(agx_nir_fuse_sum_addend(nb.shader, true));
+      ralloc_free(nb.shader);
+   }
+
+   /* 3. Non-foldable sink (store) and 16-bit reg-reg hmul must not emit fneg. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "guard-nonfold");
+      nir_def *lid = nir_load_local_invocation_index(&nb);
+      nir_def *x = nir_load_shared(&nb, 1, 16, lid, .base = 0, .align_mul = 4);
+      nir_def *y = nir_load_shared(&nb, 1, 16, lid, .base = 4, .align_mul = 4);
+      nir_def *p = nir_fadd(&nb, x, nir_imm_float16(&nb, 0.25f));
+      nir_def *q = nir_fadd(&nb, nir_imm_float16(&nb, -0.25f), nir_fneg(&nb, x));
+      nir_store_shared(&nb, p, lid, .base = 32, .write_mask = 1, .align_mul = 4);
+      nir_store_shared(&nb, nir_fmul(&nb, q, y), lid, .base = 36,
+                       .write_mask = 1, .align_mul = 4);
+      EXPECT_FALSE(agx_nir_fuse_sum_addend(nb.shader, true));
+      EXPECT_FALSE(agx_nir_fuse_sum_addend(nb.shader, false));
+      ralloc_free(nb.shader);
+   }
+
+   /* 4. M5 FP32 FADD(-R, U) cannot fold register .neg next to a constant. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "guard-m5-fadd-u");
+      nir_def *lid = nir_load_local_invocation_index(&nb);
+      nir_def *a = nir_load_shared(&nb, 1, 32, lid, .base = 0, .align_mul = 4);
+      nir_def *c = nir_load_shared(&nb, 1, 32, lid, .base = 4, .align_mul = 4);
+      nir_def *p = nir_fadd(&nb, a, nir_fneg(&nb, c));
+      nir_def *q = nir_fadd(&nb, nir_fneg(&nb, a), c);
+      nir_store_shared(&nb, p, lid, .base = 32, .write_mask = 1, .align_mul = 4);
+      nir_store_shared(&nb, nir_fadd_imm(&nb, q, 2.5f), lid, .base = 36,
+                       .write_mask = 1, .align_mul = 4);
+      EXPECT_FALSE(agx_nir_fuse_sum_addend(nb.shader, false));
+      EXPECT_TRUE(agx_nir_fuse_sum_addend(nb.shader, true));
+      ralloc_free(nb.shader);
+   }
+}
+
+/* M5/G18G FP32 uniform-ALU forms reject negated registers in R+U, R-U,
+ * fsat(R*U), R*R+U, (-R)*U-R, (-R)*U-(-R)=q*U+q, and R*(-U)-R where U comes
+ * from load_preamble (for N >= 2 uses of q, CSE would add N uniform-to-GPR
+ * copies to save 1 fadd). AGX3B supports these natively; M5 still accepts
+ * U*R+U, R*U-R, and (-R)*U+R (canonicalized to R*(-U)+R). */
+TEST_F(Fp32Pipe, AntiSymM5PreambleUniformGuards)
+{
+   for (unsigned form = 0; form < 7; ++form) {
+      for (unsigned n : {2u, 6u}) {
+         SCOPED_TRACE(form);
+         SCOPED_TRACE(n);
+         nir_builder nb = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "m5-preamble-guard");
+         nir_def *idx = nir_imm_int(&nb, 0);
+         nir_def *a = nir_load_shared(&nb, 1, 32, idx, .base = 0, .align_mul = 4);
+         nir_def *c = nir_load_shared(&nb, 1, 32, idx, .base = 4, .align_mul = 4);
+         nir_def *r = nir_load_shared(&nb, 1, 32, idx, .base = 8, .align_mul = 4);
+         nir_def *p = nir_fadd(&nb, a, nir_fneg(&nb, c));
+         nir_def *q = nir_fadd(&nb, nir_fneg(&nb, a), c);
+         nir_store_shared(&nb, p, idx, .base = 32, .write_mask = 1, .align_mul = 4);
+         for (unsigned i = 0; i < n; ++i) {
+            nir_def *u = nir_load_preamble(&nb, 1, 32, .base = (int)(2 * i));
+            nir_def *res = NULL;
+            switch (form) {
+            case 0:
+               res = nir_fadd(&nb, q, u);
+               break;
+            case 1:
+               res = nir_fadd(&nb, q, nir_fneg(&nb, u));
+               break;
+            case 2:
+               res = nir_fsat(&nb, nir_fmul(&nb, q, u));
+               break;
+            case 3:
+               res = nir_ffma(&nb, q, r, u);
+               break;
+            case 4:
+               res = nir_ffma(&nb, q, u, nir_fneg(&nb, r));
+               break;
+            case 5:
+               res = nir_ffma(&nb, q, u, q);
+               break;
+            case 6:
+               res = nir_ffma(&nb, r, nir_fneg(&nb, u), q);
+               break;
+            }
+            nir_store_shared(&nb, res, idx, .base = (int)(40 + 4 * i),
+                             .write_mask = 1, .align_mul = 4);
+         }
+         EXPECT_FALSE(agx_nir_fuse_sum_addend(nb.shader, false));
+         EXPECT_TRUE(agx_nir_fuse_sum_addend(nb.shader, true));
+         nir_validate_shader(nb.shader, "m5-preamble-guard");
+         ralloc_free(nb.shader);
+      }
+   }
+
+   /* M5 U*R+U, R*U-R, and (-R)*U+R -> R*(-U)+R remain natively supported. */
+   for (unsigned ok_form = 0; ok_form < 3; ++ok_form) {
+      SCOPED_TRACE(ok_form);
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "m5-preamble-ok");
+      nir_def *idx = nir_imm_int(&nb, 0);
+      nir_def *a = nir_load_shared(&nb, 1, 32, idx, .base = 0, .align_mul = 4);
+      nir_def *c = nir_load_shared(&nb, 1, 32, idx, .base = 4, .align_mul = 4);
+      nir_def *r = nir_load_shared(&nb, 1, 32, idx, .base = 8, .align_mul = 4);
+      nir_def *u0 = nir_load_preamble(&nb, 1, 32, .base = 0);
+      nir_def *u1 = nir_load_preamble(&nb, 1, 32, .base = 2);
+      nir_def *p = nir_fadd(&nb, a, nir_fneg(&nb, c));
+      nir_def *q = nir_fadd(&nb, nir_fneg(&nb, a), c);
+      nir_store_shared(&nb, p, idx, .base = 32, .write_mask = 1, .align_mul = 4);
+      nir_def *res = NULL;
+      if (ok_form == 0)
+         res = nir_ffma(&nb, q, u0, u1);
+      else if (ok_form == 1)
+         res = nir_ffma(&nb, r, u0, q);
+      else
+         res = nir_ffma(&nb, q, u0, r);
+      nir_store_shared(&nb, res, idx, .base = 36, .write_mask = 1, .align_mul = 4);
+      EXPECT_TRUE(agx_nir_fuse_sum_addend(nb.shader, false));
+      nir_validate_shader(nb.shader, "m5-preamble-ok");
+      ralloc_free(nb.shader);
+   }
+}
+
+/* AGX3B rejects .neg on HADD (which would legalize to HFMA + mov_imm 1.0h) and
+ * on saturated HFMA; M5 still accepts unsaturated HADD with .neg. */
+TEST_F(Fp32Pipe, AntiSymAgx3bHaddAndSatHfmaGuards)
+{
+   for (unsigned n : {1u, 2u, 6u}) {
+      SCOPED_TRACE(n);
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b-hadd-guard");
+      nir_def *idx = nir_imm_int(&nb, 0);
+      nir_def *a = nir_load_shared(&nb, 1, 16, idx, .base = 0, .align_mul = 4);
+      nir_def *c = nir_load_shared(&nb, 1, 16, idx, .base = 4, .align_mul = 4);
+      nir_def *p = nir_fadd(&nb, a, nir_fneg(&nb, c));
+      nir_def *q = nir_fadd(&nb, nir_fneg(&nb, a), c);
+      nir_store_shared(&nb, p, idx, .base = 32, .write_mask = 1, .align_mul = 4);
+      for (unsigned i = 0; i < n; ++i) {
+         nir_def *y = nir_load_shared(&nb, 1, 16, idx, .base = (int)(8 + 4 * i),
+                                      .align_mul = 4);
+         nir_store_shared(&nb, nir_fadd(&nb, q, y), idx,
+                          .base = (int)(40 + 4 * i), .write_mask = 1,
+                          .align_mul = 4);
+      }
+      EXPECT_FALSE(agx_nir_fuse_sum_addend(nb.shader, true));
+      EXPECT_TRUE(agx_nir_fuse_sum_addend(nb.shader, false));
+      nir_validate_shader(nb.shader, "agx3b-hadd-guard");
+      ralloc_free(nb.shader);
+   }
+
+   /* Saturated 16-bit HFMA rejects .neg on AGX3B. */
+   for (bool as_addend : {false, true}) {
+      SCOPED_TRACE(as_addend);
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "agx3b-sat-hfma-guard");
+      nir_def *idx = nir_imm_int(&nb, 0);
+      nir_def *a = nir_load_shared(&nb, 1, 16, idx, .base = 0, .align_mul = 4);
+      nir_def *c = nir_load_shared(&nb, 1, 16, idx, .base = 4, .align_mul = 4);
+      nir_def *y = nir_load_shared(&nb, 1, 16, idx, .base = 8, .align_mul = 4);
+      nir_def *z = nir_load_shared(&nb, 1, 16, idx, .base = 12, .align_mul = 4);
+      nir_def *p = nir_fadd(&nb, a, nir_fneg(&nb, c));
+      nir_def *q = nir_fadd(&nb, nir_fneg(&nb, a), c);
+      nir_store_shared(&nb, p, idx, .base = 32, .write_mask = 1, .align_mul = 4);
+      nir_def *fma = as_addend ? nir_ffma(&nb, y, z, q) : nir_ffma(&nb, q, y, z);
+      nir_store_shared(&nb, nir_fsat(&nb, fma), idx, .base = 36,
+                       .write_mask = 1, .align_mul = 4);
+      EXPECT_FALSE(agx_nir_fuse_sum_addend(nb.shader, true));
+      EXPECT_TRUE(agx_nir_fuse_sum_addend(nb.shader, false));
+      nir_validate_shader(nb.shader, "agx3b-sat-hfma-guard");
+      ralloc_free(nb.shader);
+   }
+}
+
+/* Negated FP16 chains with a constant addend and non-constant multiplicands
+ * would materialize the constant in HFMA legalization; skip them, while still
+ * fusing constant-weighted negated FP16 chains (sign flips in NIR). */
+TEST_F(Fp32Pipe, Fp16NegatedChainWithConstSeedGuard)
+{
+   for (bool const_weight : {false, true}) {
+      SCOPED_TRACE(const_weight);
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fp16-neg-imm-guard");
+      nir_def *lid = nir_load_local_invocation_index(&nb);
+      auto h_in = [&](int slot) {
+         return nir_load_shared(&nb, 1, 16, lid, .base = 4 * slot, .align_mul = 4);
+      };
+      nir_def *acc = NULL;
+      for (unsigned i = 0; i < 3; ++i) {
+         nir_def *w = const_weight ? nir_imm_float16(&nb, 0.25f + 0.125f * i)
+                                   : h_in(10 + i);
+         acc = acc ? nir_ffma(&nb, h_in(i), w, acc) : nir_fmul(&nb, h_in(i), w);
+      }
+      nir_def *res = nir_fadd(&nb, nir_imm_float16(&nb, 1.0f), nir_fneg(&nb, acc));
+      nir_store_shared(&nb, nir_f2f32(&nb, res), lid, .base = 128,
+                       .write_mask = 1, .align_mul = 4);
+      EXPECT_EQ(agx_nir_fuse_sum_addend(nb.shader, true), const_weight);
+      nir_validate_shader(nb.shader, "fp16-neg-imm-guard");
+      ralloc_free(nb.shader);
+   }
+}
+
+/* Single-block loop: a back-edge phi reading a/c has phi->index < p->index,
+ * so a/c are still live past q and must NOT be treated as killed at p. */
+TEST_F(Fp32Pipe, SingleBlockLoopBackEdgePhiNotKilled)
+{
+   nir_builder nb = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "loop-backedge-phi");
+   nir_def *lid = nir_load_local_invocation_index(&nb);
+   nir_variable *va = nir_local_variable_create(nb.impl, glsl_float_type(), "a");
+   nir_variable *vc = nir_local_variable_create(nb.impl, glsl_float_type(), "c");
+   nir_variable *vi = nir_local_variable_create(nb.impl, glsl_uint_type(), "i");
+   nir_store_var(&nb, va,
+                 nir_load_shared(&nb, 1, 32, lid, .base = 0, .align_mul = 4), 1);
+   nir_store_var(&nb, vc,
+                 nir_load_shared(&nb, 1, 32, lid, .base = 4, .align_mul = 4), 1);
+   nir_store_var(&nb, vi, nir_imm_int(&nb, 0), 1);
+   nir_def *init_t = nir_load_shared(&nb, 1, 32, lid, .base = 8, .align_mul = 4);
+
+   nir_loop *loop = nir_push_loop(&nb);
+   nir_def *a = nir_load_var(&nb, va);
+   nir_def *c = nir_load_var(&nb, vc);
+   nir_def *i_val = nir_load_var(&nb, vi);
+   nir_def *p = nir_fadd(&nb, a, c);
+   nir_store_shared(&nb, p, lid, .base = 64, .write_mask = 1, .align_mul = 4);
+   nir_def *t = init_t;
+   for (unsigned k = 0; k < 24; ++k)
+      t = nir_frsq(&nb, nir_fabs(&nb, t));
+   nir_def *q = nir_fadd(&nb, nir_fneg(&nb, a), nir_fneg(&nb, c));
+   nir_store_shared(&nb, nir_fmul(&nb, q, nir_imm_float(&nb, 0.5f)), lid,
+                    .base = 68, .write_mask = 1, .align_mul = 4);
+   nir_store_shared(&nb, t, lid, .base = 72, .write_mask = 1, .align_mul = 4);
+   /* Swap a and c across the loop back-edge so both feed header phis. */
+   nir_store_var(&nb, va, c, 1);
+   nir_store_var(&nb, vc, a, 1);
+   nir_def *next_i = nir_iadd_imm(&nb, i_val, 1);
+   nir_store_var(&nb, vi, next_i, 1);
+   nir_push_if(&nb, nir_uge_imm(&nb, next_i, 4));
+   nir_jump(&nb, nir_jump_break);
+   nir_pop_if(&nb, NULL);
+   nir_pop_loop(&nb, loop);
+
+   nir_lower_vars_to_ssa(nb.shader);
+   nir_opt_copy_prop(nb.shader);
+   nir_opt_dce(nb.shader);
+   nir_validate_shader(nb.shader, "before loop-backedge");
+   EXPECT_FALSE(agx_nir_fuse_sum_addend(nb.shader, true));
+   nir_validate_shader(nb.shader, "after loop-backedge");
+   ralloc_free(nb.shader);
+}
+
+/* Contrasting workload #1: distant anti-symmetric fadd whose base operands
+ * remain live afterward must NOT extend p's live range across a high-pressure
+ * region; when q kills a base operand, swapping it for p is zero-growth. */
+TEST_F(Fp32Pipe, AdversarialLiveRangeGuard)
+{
+   for (bool kill_operand : {false, true}) {
+      SCOPED_TRACE(kill_operand);
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "adv-live-range");
+      nir_def *lid = nir_load_local_invocation_index(&nb);
+      nir_def *a = nir_load_shared(&nb, 1, 32, lid, .base = 0, .align_mul = 4);
+      nir_def *c = nir_load_shared(&nb, 1, 32, lid, .base = 4, .align_mul = 4);
+      nir_def *p = nir_fadd(&nb, a, c);
+      nir_store_shared(&nb, p, lid, .base = 64, .write_mask = 1, .align_mul = 4);
+
+      /* 24 unrelated instructions separating p's last use from q. */
+      nir_def *t = nir_load_shared(&nb, 1, 32, lid, .base = 8, .align_mul = 4);
+      for (unsigned i = 0; i < 24; ++i)
+         t = nir_frsq(&nb, nir_fabs(&nb, t));
+
+      nir_def *q = nir_fadd(&nb, nir_fneg(&nb, a), nir_fneg(&nb, c));
+      nir_def *res = nir_fmul(&nb, q, nir_imm_float(&nb, 0.5f));
+      nir_store_shared(&nb, res, lid, .base = 68, .write_mask = 1, .align_mul = 4);
+      nir_store_shared(&nb, t, lid, .base = 72, .write_mask = 1, .align_mul = 4);
+      if (!kill_operand) {
+         nir_store_shared(&nb, a, lid, .base = 76, .write_mask = 1, .align_mul = 4);
+         nir_store_shared(&nb, c, lid, .base = 80, .write_mask = 1, .align_mul = 4);
+      }
+
+      const bool changed = agx_nir_fuse_sum_addend(nb.shader, true);
+      EXPECT_EQ(changed, kill_operand);
+      nir_validate_shader(nb.shader, "adv-live-range");
+      nir_opt_dce(nb.shader);
+      EXPECT_EQ(count(nb.shader, nir_op_fadd), kill_operand ? 1u : 2u);
+      ralloc_free(nb.shader);
+   }
+}
+
+/* Contrasting workload #2: two interleaved 6-product chains (> MAX_MOVE_PRODUCTS)
+ * where neither dominates the other's leaf must NOT move instructions. */
+TEST_F(Fp32Pipe, AdversarialInterleavedLongChainsNoMove)
+{
+   auto h_in = [&]() {
+      return nir_load_shared(&b, 1, 16, id, .base = (int)(4 * nr_inputs++),
+                             .align_mul = 4);
+   };
+   nir_def *c0 = nir_fmul(&b, h_in(), h_in());
+   nir_def *c1 = nir_fmul(&b, h_in(), h_in());
+   for (unsigned i = 0; i < 5; ++i) {
+      c0 = nir_ffma(&b, h_in(), h_in(), c0);
+      c1 = nir_ffma(&b, h_in(), h_in(), c1);
+   }
+   output(nir_f2f32(&b, nir_fadd(&b, c0, c1)));
+   check_fuse(false, 0);
+}
+
+/* Contrasting workload #3: 1 open chain + 2 seeded chains with variable seeds
+ * must peel only 1 seeded chain so the second seed stays in place rather than
+ * dangling in an outer fadd at root. */
+TEST_F(Fp32Pipe, AdversarialUnconsumedSeedNotPeeled)
+{
+   nir_def *s1 = input();
+   nir_def *s2 = input();
+   nir_def *c0 = nir_ffma(&b, input(), input(), nir_fmul(&b, input(), input()));
+   nir_def *c1 = nir_ffma(&b, input(), input(),
+                          nir_ffma(&b, input(), input(), s1));
+   nir_def *c2 = nir_ffma(&b, input(), input(),
+                          nir_ffma(&b, input(), input(), s2));
+   nir_def *root = nir_fadd(&b, nir_fadd(&b, c0, c1), c2);
+   output(root);
+
+   check_fuse(true, 1e-5f);
+   EXPECT_EQ(count(b.shader, nir_op_fadd), 1u);
+   EXPECT_EQ(count(b.shader, nir_op_fmul), 0u);
+   EXPECT_EQ(count(b.shader, nir_op_ffma), 6u);
+   /* s2 must still be consumed by its ffma, not by the remaining root fadd. */
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_fadd) {
+            EXPECT_NE(alu->src[0].src.ssa, s2);
+            EXPECT_NE(alu->src[1].src.ssa, s2);
+         }
+      }
+   }
+}
+
+/* Contrasting workload #4: a long negated chain (> MAX_MOVE_PRODUCTS) over
+ * non-constant operands (e.g. uniform-ALU dot16) must not negate all products
+ * and widen encodings; a short negated dot4 or long constant-weighted chain
+ * still fuses cleanly. */
+TEST_F(Fp32Pipe, AdversarialLongNegatedUniformChainSkipped)
+{
+   nir_def *acc = NULL;
+   for (unsigned i = 0; i < 8; ++i) {
+      nir_def *u = nir_load_preamble(&b, 1, 32, .base = (int)(2 * i));
+      acc = acc ? nir_ffma(&b, input(), u, acc) : nir_fmul(&b, input(), u);
+   }
+   output(nir_fadd_imm(&b, nir_fneg(&b, acc), 1.0f));
+   check_fuse(false, 0);
+}
+
+/* Contrasting workload #5: a long loop accumulation acc = acc + dot16(...)
+ * must NOT seed the loop-carried phi into the 16-product chain (which would
+ * turn a 1-fadd loop-carried dependency into 16 serial FMAs), whereas a short
+ * dot4 loop accumulation still fuses. */
+TEST_F(Fp32Pipe, AdversarialLoopLongAccumulationPhiNotSeeded)
+{
+   for (unsigned dot_len : {4u, 16u}) {
+      SCOPED_TRACE(dot_len);
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "loop-long-accum");
+      nb.shader->info.internal = false;
+      nb.shader->info.workgroup_size[0] = 16;
+      nb.shader->info.workgroup_size[1] = 16;
+      nb.shader->info.workgroup_size[2] = 1;
+      nir_def *lid = nir_load_local_invocation_index(&nb);
+      nir_def *base = nir_load_preamble(&nb, 1, 64, .base = 0);
+      nir_variable *vacc =
+         nir_local_variable_create(nb.impl, glsl_float_type(), "acc");
+      nir_variable *vi =
+         nir_local_variable_create(nb.impl, glsl_uint_type(), "i");
+      nir_store_var(&nb, vacc, nir_imm_float(&nb, 0.0f), 1);
+      nir_store_var(&nb, vi, nir_imm_int(&nb, 0), 1);
+
+      nir_loop *loop = nir_push_loop(&nb);
+      nir_def *acc = nir_load_var(&nb, vacc);
+      nir_def *iv = nir_load_var(&nb, vi);
+      nir_def *row_off = nir_u2u64(&nb, nir_ishl_imm(&nb, nir_iadd(&nb, lid, iv), 6));
+      nir_def *addr = nir_iadd(&nb, base, row_off);
+      nir_def *dot = NULL;
+      for (unsigned k = 0; k < dot_len; ++k) {
+         nir_def *x = nir_load_global(&nb, 1, 32, nir_iadd_imm(&nb, addr, 4 * k),
+                                      .align_mul = 4);
+         nir_def *w = nir_load_preamble(&nb, 1, 32, .base = (int)(4 + 2 * k));
+         dot = dot ? nir_ffma(&nb, x, w, dot) : nir_fmul(&nb, x, w);
+      }
+      nir_store_var(&nb, vacc, nir_fadd(&nb, acc, dot), 1);
+      nir_def *next_i = nir_iadd_imm(&nb, iv, 1);
+      nir_store_var(&nb, vi, next_i, 1);
+      nir_push_if(&nb, nir_uge_imm(&nb, next_i, 8));
+      nir_jump(&nb, nir_jump_break);
+      nir_pop_if(&nb, NULL);
+      nir_pop_loop(&nb, loop);
+
+      nir_store_global(&nb, nir_load_var(&nb, vacc), base, .write_mask = 1,
+                       .align_mul = 4);
+      nir_lower_vars_to_ssa(nb.shader);
+      nir_opt_copy_prop(nb.shader);
+      nir_opt_dce(nb.shader);
+
+      nir_shader *copy = nir_shader_clone(NULL, nb.shader);
+      EXPECT_EQ(agx_nir_fuse_sum_addend(copy, true), dot_len <= 4u);
+      nir_validate_shader(copy, "loop-long-accum-agx3b");
+      ralloc_free(copy);
+
+      copy = nir_shader_clone(NULL, nb.shader);
+      EXPECT_EQ(agx_nir_fuse_sum_addend(copy, false), dot_len <= 4u);
+      nir_validate_shader(copy, "loop-long-accum-m5");
+      ralloc_free(copy);
+
+      /* Also verify full post-RA compilation across all 4 AGX3 chips. */
+      for (enum agx_chip chip :
+           {AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+         SCOPED_TRACE(chip);
+         nir_shader *s = nir_shader_clone(NULL, nb.shader);
+         if (chip == AGX_CHIP_G17C || chip == AGX_CHIP_G18G)
+            agx_preprocess_nir_m5_defer_idiv_chip(s, chip);
+         else
+            agx_preprocess_nir_native_defer_idiv(s, chip);
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.no_preamble = true;
+         key.reserved_preamble = 40;
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(s, &key, &part));
+         EXPECT_EQ(part.info.scratch_size, 0u);
+         EXPECT_LE(part.info.nr_gprs, 104u);
+         free(part.binary);
+         ralloc_free(s);
+      }
+      ralloc_free(nb.shader);
+   }
+}
+
+/* End-to-end AGX3 post-RA compile checks across G16G, G17P (M4 Max), G17C (M5),
+ * and G18G (M6): verify targeted FP16 CReLU conv and adversarial high-pressure
+ * shader pack cleanly with zero spills and full 1024-thread occupancy. */
+TEST_F(Fp32Pipe, EndToEndPostRaAndContrastingAllAgx3)
+{
+   for (enum agx_chip chip :
+        {AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+
+      /* A. Targeted FP16 4-tap CReLU multi-dot compute kernel. */
+      {
+         nir_builder c = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "e2e-fp16-crelu");
+         c.shader->info.internal = false;
+         c.shader->info.workgroup_size[0] = 16;
+         c.shader->info.workgroup_size[1] = 16;
+         c.shader->info.workgroup_size[2] = 1;
+         nir_def *lid = nir_load_local_invocation_index(&c);
+         nir_def *base = nir_load_preamble(&c, 1, 64, .base = 0);
+         nir_def *off = nir_u2u64(&c, nir_ishl_imm(&c, lid, 4));
+         nir_def *pos[8], *neg[8];
+         for (unsigned t = 0; t < 2; ++t) {
+            nir_def *v = nir_load_global(
+               &c, 4, 16, nir_iadd_imm(&c, nir_iadd(&c, base, off), t * 8),
+               .align_mul = 8);
+            for (unsigned ch = 0; ch < 4; ++ch) {
+               nir_def *x = nir_channel(&c, v, ch);
+               nir_def *p = nir_fadd(&c, x, nir_imm_float16(&c, -0.5f));
+               c.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+               pos[t * 4 + ch] = nir_fmax(&c, p, nir_imm_float16(&c, 0.0f));
+               c.fp_math_ctrl = nir_fp_fast_math;
+               nir_def *n = nir_fadd(&c, nir_imm_float16(&c, 0.5f),
+                                     nir_fneg(&c, x));
+               c.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+               neg[t * 4 + ch] = nir_fmax(&c, n, nir_imm_float16(&c, 0.0f));
+               c.fp_math_ctrl = nir_fp_fast_math;
+            }
+         }
+         nir_def *outs[4];
+         for (unsigned o = 0; o < 4; ++o) {
+            nir_def *sum = NULL;
+            for (unsigned g = 0; g < 4; ++g) {
+               nir_def **arr = g < 2 ? &pos[(g & 1) * 4] : &neg[(g & 1) * 4];
+               nir_def *d = nir_fmul(
+                  &c, arr[0], nir_imm_float16(&c, 0.125f + 0.03f * (o + g)));
+               for (unsigned k = 1; k < 4; ++k) {
+                  d = nir_ffma(
+                     &c, arr[k],
+                     nir_imm_float16(&c, -0.25f + 0.07f * (o * 4 + g + k)), d);
+               }
+               sum = sum ? nir_fadd(&c, sum, d) : d;
+            }
+            outs[o] = nir_f2f32(
+               &c, nir_fadd(&c, sum, nir_imm_float16(&c, 0.1875f + 0.05f * o)));
+         }
+         nir_store_global(&c, nir_vec(&c, outs, 4), nir_iadd(&c, base, off),
+                          .write_mask = 0xf, .align_mul = 16);
+
+         if (chip == AGX_CHIP_G17C || chip == AGX_CHIP_G18G)
+            agx_preprocess_nir_m5_defer_idiv_chip(c.shader, chip);
+         else
+            agx_preprocess_nir_native_defer_idiv(c.shader, chip);
+
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.no_preamble = true;
+         key.reserved_preamble = 8;
+
+         struct agx_shader_part part = {};
+         nir_shader *opt = NULL;
+         ASSERT_TRUE(agx_compile_shader_nir_capture_ex(c.shader, &key, &part,
+                                                       NULL, &opt));
+         ASSERT_NE(opt, nullptr);
+         /* Only the 8 unavoidable input (x - 0.5) fadds survive; all 8 CReLU
+          * duplicates + 12 multi-dot sums + 4 biases are eliminated. */
+         EXPECT_LE(count(opt, nir_op_fadd), 8u);
+         EXPECT_EQ(part.info.scratch_size, 0u);
+         EXPECT_LE(part.info.nr_gprs, 104u);
+         EXPECT_GT(part.info.binary_size, 0u);
+         free(part.binary);
+         ralloc_free(opt);
+         ralloc_free(c.shader);
+      }
+
+      /* B. Adversarial high-pressure contrasting compute shader. */
+      {
+         nir_builder c = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "e2e-adv-high-pressure");
+         c.shader->info.internal = false;
+         c.shader->info.workgroup_size[0] = 16;
+         c.shader->info.workgroup_size[1] = 16;
+         c.shader->info.workgroup_size[2] = 1;
+         nir_def *lid = nir_load_local_invocation_index(&c);
+         nir_def *base = nir_load_preamble(&c, 1, 64, .base = 0);
+         nir_def *off = nir_u2u64(&c, nir_ishl_imm(&c, lid, 4));
+         nir_def *va = nir_load_global(&c, 4, 32, nir_iadd(&c, base, off),
+                                       .align_mul = 16);
+         nir_def *vb = nir_load_global(
+            &c, 4, 32, nir_iadd_imm(&c, nir_iadd(&c, base, off), 16),
+            .align_mul = 16);
+         nir_def *a = nir_channel(&c, va, 0);
+         nir_def *b0 = nir_channel(&c, vb, 0);
+         nir_def *p = nir_fadd(&c, a, b0);
+         nir_def *keep = nir_fmul(&c, p, nir_imm_float(&c, 0.25f));
+         nir_def *acc = keep;
+         for (unsigned i = 0; i < 24; ++i) {
+            nir_def *lv = nir_load_global(
+               &c, 1, 32, nir_iadd_imm(&c, nir_iadd(&c, base, off), 32 + i * 4),
+               .align_mul = 4);
+            acc = nir_ffma(&c, lv, nir_imm_float(&c, 0.5f + 0.01f * i), acc);
+         }
+         nir_def *q = nir_fadd(&c, nir_fneg(&c, a), nir_fneg(&c, b0));
+         nir_def *res = nir_fadd(&c, nir_fadd(&c, acc, q), nir_fadd(&c, a, b0));
+         nir_store_global(&c, res, nir_iadd(&c, base, off), .write_mask = 1,
+                          .align_mul = 4);
+
+         if (chip == AGX_CHIP_G17C || chip == AGX_CHIP_G18G)
+            agx_preprocess_nir_m5_defer_idiv_chip(c.shader, chip);
+         else
+            agx_preprocess_nir_native_defer_idiv(c.shader, chip);
+
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.no_preamble = true;
+         key.reserved_preamble = 8;
+
+         struct agx_shader_part part = {};
+         nir_shader *opt = NULL;
+         ASSERT_TRUE(agx_compile_shader_nir_capture_ex(c.shader, &key, &part,
+                                                       NULL, &opt));
+         ASSERT_NE(opt, nullptr);
+         /* Distant anti-sym pair with live base operands must stay unfused. */
+         EXPECT_GE(count(opt, nir_op_fadd), 2u);
+         EXPECT_EQ(part.info.scratch_size, 0u);
+         EXPECT_LE(part.info.nr_gprs, 104u);
+         EXPECT_GT(part.info.binary_size, 0u);
+         free(part.binary);
+         ralloc_free(opt);
+         ralloc_free(c.shader);
+      }
+   }
+}
+
+/* Randomized FP16 multi-dot sum trees and CReLU pairs: verify NIR validity,
+ * numerical equivalence, and idempotence across AGX3B and M5. */
+TEST_F(RandomPrograms, Fp16SumTreesAndCrelu)
+{
+   const float weights[] = {-0.75f, -0.375f, -0.125f, 0.125f, 0.25f, 0.625f};
+   for (bool agx3b : {false, true}) {
+      SCOPED_TRACE(agx3b ? "AGX3B" : "M5");
+      unsigned hits = 0;
+      for (unsigned t = 0; t < nr_programs(600); ++t) {
+         start(t + 7777);
+         auto h_in = [&]() {
+            return nir_load_shared(&b, 1, 16, id, .base = (int)(4 * nr_inputs++),
+                                   .align_mul = 4);
+         };
+         std::vector<nir_def *> vals;
+         for (unsigned i = 0; i < 6; ++i)
+            vals.push_back(h_in());
+
+         const unsigned n_chains = 2 + random(5);
+         nir_def *sum = NULL;
+         for (unsigned c = 0; c < n_chains; ++c) {
+            const unsigned len = 1 + random(4);
+            nir_def *acc = NULL;
+            const bool seeded = random(4) == 0;
+            if (seeded) {
+               acc = random(2)
+                        ? nir_imm_float16(&b, weights[random(ARRAY_SIZE(weights))])
+                        : vals[random(vals.size())];
+            }
+            for (unsigned k = 0; k < len; ++k) {
+               nir_def *x = vals[random(vals.size())];
+               nir_def *w =
+                  random(2)
+                     ? nir_imm_float16(&b, weights[random(ARRAY_SIZE(weights))])
+                     : vals[random(vals.size())];
+               if (random(5) == 0)
+                  x = nir_fneg(&b, x);
+               acc = acc ? nir_ffma(&b, x, w, acc) : nir_fmul(&b, x, w);
+            }
+            if (random(4) == 0)
+               acc = nir_fneg(&b, acc);
+            sum = sum ? nir_fadd(&b, sum, acc) : acc;
+         }
+
+         if (random(2)) {
+            float bias = weights[random(ARRAY_SIZE(weights))];
+            nir_def *p = nir_fadd(&b, sum, nir_imm_float16(&b, bias));
+            nir_def *q =
+               nir_fadd(&b, nir_imm_float16(&b, -bias), nir_fneg(&b, sum));
+            b.fp_math_ctrl = nir_fp_preserve_inf | nir_fp_preserve_nan;
+            nir_def *mp = nir_fmax(&b, p, nir_imm_float16(&b, 0.0f));
+            nir_def *mq = nir_fmax(&b, q, nir_imm_float16(&b, 0.0f));
+            b.fp_math_ctrl = nir_fp_fast_math;
+            output(nir_f2f32(
+               &b, nir_ffma(&b, mq, nir_imm_float16(&b, 0.375f),
+                            nir_fmul(&b, mp, nir_imm_float16(&b, -0.5f)))));
+         } else {
+            if (random(2))
+               sum = nir_fadd(&b, sum, nir_imm_float16(&b, 0.25f));
+            output(nir_f2f32(&b, sum));
+         }
+
+         nir_shader *before = nir_shader_clone(NULL, b.shader);
+         nir_validate_shader(b.shader, "before");
+         const bool changed = agx_nir_fuse_sum_addend(b.shader, agx3b);
+         nir_validate_shader(b.shader, "after");
+         if (changed) {
+            hits++;
+            nir_opt_constant_folding(b.shader);
+            nir_opt_copy_prop(b.shader);
+            nir_opt_dce(b.shader);
+            for (float seed : {0.2f, 1.9f}) {
+               std::vector<float> x = eval(before, seed, 0);
+               std::vector<float> y = eval(b.shader, seed, 0);
+               ASSERT_EQ(x.size(), y.size());
+               for (unsigned i = 0; i < x.size(); ++i)
+                  EXPECT_NEAR(x[i], y[i], 3e-2f) << "program " << t;
+            }
+            EXPECT_FALSE(agx_nir_fuse_sum_addend(b.shader, agx3b))
+               << "not idempotent on program " << t;
+         }
+         ralloc_free(before);
+      }
+      EXPECT_GT(hits, 0u);
+   }
+}
+
 } // namespace
