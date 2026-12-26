@@ -117,14 +117,22 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
    if (d->shift)
       FIELD(54, d->shift);
    if (m5) {
-      FIELD(mad ? 59 : 44, 3);
-      FIELD(mad ? 60 : 45, mad ? 84 : d->op == AGX3_UI_SUB ? 100 : 80);
+      if (bitwise) {
+         const unsigned table =
+            d->op == AGX3_UI_AND    ? 10 :
+            d->op == AGX3_UI_ANDC   ? 11 :
+            d->op == AGX3_UI_NAND   ? 12 :
+            d->op == AGX3_UI_NOR    ? 14 :
+            d->op == AGX3_UI_OR     ? 16 : 19; /* AGX3_UI_XOR */
+         FIELD(42, 3);
+         FIELD(43, table);
+      } else {
+         FIELD(mad ? 59 : 44, 3);
+         FIELD(mad ? 60 : 45, mad ? 84 : d->op == AGX3_UI_SUB ? 100 : 80);
+      }
    }
    for (unsigned slot = 0; slot < (m5 ? 8 : 6); ++slot)
-      FIELD((m5 ? (mad ? 61 : 46) : mad       ? 60
-             : bitwise ? 44
-                       : 45) +
-               slot,
+      FIELD((bitwise ? 44 : m5 ? (mad ? 61 : 46) : mad ? 60 : 45) + slot,
             !!(d->wait_mask & (1u << slot)));
 #undef FIELD
    uint8_t bytes[16], size;

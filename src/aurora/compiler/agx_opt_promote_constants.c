@@ -635,6 +635,8 @@ agx3_integer_accepts_uniform(const agx_context *ctx, const agx_instr *I,
           agx3b_uniform_shift_instruction(ctx, &candidate, false, NULL);
 }
 
+static bool has_late_round(const agx_context *ctx);
+
 static bool
 constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
                              unsigned uniform, enum agx_size size,
@@ -725,6 +727,13 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        agx3c_float_accepts_uniform(ctx, I, s, uniform, size))
       return true;
+
+   /* On AGX3C (M5/M6), leave BITOP constant promotion to the late round so
+    * bitwise immediates do not displace low (<256) uniform slots ahead of
+    * agx_lower_uniform_sources(). Real UBO/push uniforms still stay native. */
+   if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+       I->op == AGX_OPCODE_BITOP && has_late_round(ctx))
+      return false;
 
    return agx3_integer_accepts_uniform(ctx, I, s, uniform, size);
 }

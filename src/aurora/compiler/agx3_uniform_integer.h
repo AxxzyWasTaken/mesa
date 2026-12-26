@@ -53,9 +53,14 @@ agx3_uniform_integer_operands_valid(enum agx_isa_encoding enc,
       d->src[0].kind == AGX3_UI_REGISTER && d->src[1].kind == AGX3_UI_UNIFORM;
 
    if (enc == AGX_ISA_ENCODING_AGX3C) {
-      /* M5 IMADD requires a uniform multiplier (R/U/U or U/R/R after
-       * commuting). SUB only admits R/U. */
-      if (d->half || d->shift || (!uniform_first && !uniform_second))
+      /* M5/G18G IMADD requires a uniform multiplier (R/U/U or U/R/R after
+       * commuting). SUB only admits R/U. Bitwise ops support uniform sources
+       * in either operand at 16-bit and 32-bit widths. */
+      if (d->shift || (!uniform_first && !uniform_second))
+         return false;
+      if (d->op >= AGX3_UI_AND)
+         return true;
+      if (d->half)
          return false;
       if (d->op == AGX3_UI_MAD)
          return d->src[2].kind == AGX3_UI_REGISTER ||

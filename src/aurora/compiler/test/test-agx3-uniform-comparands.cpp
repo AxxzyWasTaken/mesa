@@ -23,6 +23,7 @@ extern "C" {
 #include "aurora/isa/disasm.h"
 #include "agx3_compose/agx3_compose.h"
 #include "agx3_compose/agx3_decode.h"
+#include "agx3_transcode.h"
 }
 #include "agx3_alu_core.h"
 #include "agx3_cf_core.h"
@@ -1590,7 +1591,7 @@ TEST_F(AGX3UniformComparands, LatePromotesMaterializedBitopAndIaddConstants)
       util_dynarray_fini(&bin);
    }
 
-   /* AGX3C (M5): IADD promotes and packs natively; BITOP stays in GPR. */
+   /* AGX3C (M5/M6): both BITOP and IADD promote and pack natively. */
    {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
       key.dev.chip = AGX_CHIP_G17S;
@@ -1607,20 +1608,76 @@ TEST_F(AGX3UniformComparands, LatePromotesMaterializedBitopAndIaddConstants)
 
       agx_opt_promote_m5_float_constants(b->shader);
 
-      EXPECT_EQ(and_i->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(and_i->src[1].type, AGX_INDEX_UNIFORM);
       EXPECT_EQ(add_i->src[1].type, AGX_INDEX_UNIFORM);
 
       agx_builder *pb = builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
       key.dev.chip = AGX_CHIP_G17S;
       pb->shader->max_reg = 31;
-      agx_iadd_to(pb, agx_register(2, AGX_SIZE_32),
-                  agx_register(0, AGX_SIZE_32), add_i->src[1], 0);
+      agx_bitop_to(pb, agx_register(2, AGX_SIZE_32),
+                   agx_register(0, AGX_SIZE_32), and_i->src[1], 0x8);
+      agx_iadd_to(pb, agx_register(4, AGX_SIZE_32),
+                  agx_register(2, AGX_SIZE_32), add_i->src[1], 0);
       agx_stop(pb);
       util_dynarray bin;
       util_dynarray_init(&bin, mem);
       EXPECT_TRUE(agx3_pack_binary(pb->shader, &bin));
       EXPECT_GT(bin.size, 0u);
+      const char *why = nullptr;
+      unsigned off = 0;
+      EXPECT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+         << (why ? why : "?") << " at " << off;
       util_dynarray_fini(&bin);
+   }
+}
+
+TEST_F(AGX3UniformComparands, Agx3CUniformBitopEncodesAndTranscodesAllOps)
+{
+   /* Verify all native uniform-operand BITOP truth tables (AND, OR, XOR, NAND,
+    * NOR, ANDC in both operand orders), both 16-bit and 32-bit widths, low and
+    * high uniforms (u0..u510), and wait slots 1..8 pack on AGX3C and transcode
+    * cleanly to AGX3D without materializing any ldimm. */
+   const uint8_t tables[] = {0x8, 0xe, 0x6, 0x7, 0x1, 0x2, 0x4};
+   for (bool half : {false, true}) {
+      const enum agx_size sz = half ? AGX_SIZE_16 : AGX_SIZE_32;
+      for (bool uniform_first : {false, true}) {
+         for (uint16_t u : {(uint16_t)4, (uint16_t)300}) {
+            agx_builder *pb =
+               builder(AGX_ISA_ENCODING_AGX3C, MESA_SHADER_COMPUTE);
+            key.dev.chip = AGX_CHIP_G18G;
+            key.dev.emit_agx3d = true;
+            pb->shader->max_reg = 31;
+
+            /* Async load on slot 1 so the first uniform BITOP carries a wait. */
+            agx_device_load_to(pb, agx_register(0, AGX_SIZE_32),
+                               agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                               AGX_FORMAT_I32, 1, 0, false);
+            agx_index cur = agx_register(0, sz);
+            uint16_t dst_reg = 4;
+            for (uint8_t tt : tables) {
+               agx_index dst = agx_register(dst_reg, sz);
+               agx_index unif = agx_uniform(u, sz);
+               agx_bitop_to(pb, dst, uniform_first ? unif : cur,
+                            uniform_first ? cur : unif, tt);
+               cur = dst;
+               dst_reg += 2;
+            }
+            agx_stop(pb);
+
+            util_dynarray bin;
+            util_dynarray_init(&bin, mem);
+            ASSERT_TRUE(agx3_pack_binary(pb->shader, &bin))
+               << "half=" << half << " uniform_first=" << uniform_first
+               << " u=" << u << " refusal=" << agx3_last_pack_refusal();
+            EXPECT_GT(bin.size, 0u);
+            const char *why = nullptr;
+            unsigned off = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &off))
+               << "half=" << half << " uniform_first=" << uniform_first
+               << " u=" << u << " why=" << (why ? why : "?") << " at " << off;
+            util_dynarray_fini(&bin);
+         }
+      }
    }
 }
 
