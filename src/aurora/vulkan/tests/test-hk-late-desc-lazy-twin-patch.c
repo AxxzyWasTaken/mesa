@@ -742,6 +742,68 @@ fixture_finish(struct patch_fixture *f)
    free_fake_bos();
 }
 
+/* Move a stream twice, with another stream's sites interleaved in the
+ * command buffer. The first merge folds a leading barrier, the second has
+ * to find both the original and the inherited sites after array growth. */
+static void
+test_nested_cdm_site_moves(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G17S);
+   struct hk_lazy_twin_ref *ref = hk_lazy_twin_ref_create(NULL);
+   CHECK(ref);
+
+   uint8_t bytes[3][HK_CS_SPACE_PADDING + 256] = {0};
+   struct hk_cs streams[3] = {0};
+   for (unsigned i = 0; i < ARRAY_SIZE(streams); i++) {
+      streams[i].cmd = &f->cmd;
+      streams[i].type = HK_CS_CDM;
+      streams[i].start = bytes[i];
+      streams[i].current = bytes[i] + 64;
+      streams[i].end = bytes[i] + sizeof(bytes[i]);
+   }
+   const size_t skip = AGX3_CDM_BARRIER_SIZE;
+   streams[0].strong_flush_end = streams[0].current;
+   streams[1].leading_barrier_end = bytes[1] + skip;
+
+   struct hk_lazy_twin_site site = {
+      .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
+      .ref = ref,
+      .needs_border = true,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(streams); i++) {
+      site.cs = &streams[i];
+      site.record = bytes[i] + 16;
+      hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &site);
+   }
+   site.cs = &streams[1];
+   site.record = bytes[1] + 32;
+   hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &site);
+   CHECK(hk_cs_merge_cdm(&streams[0], &streams[1]));
+   CHECK(streams[0].lazy_twin_sites == 3);
+
+   site.kind = HK_LAZY_TWIN_SITE_HAL300_PPP_FS;
+   site.cs = &f->gfx_cs;
+   site.record = f->gfx_cs.start;
+   for (unsigned i = 0; i < 64; i++)
+      hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &site);
+
+   uint8_t *dst = f->cs.current;
+   CHECK(hk_cs_merge_cdm(&f->cs, &streams[0]));
+   CHECK(f->cs.lazy_twin_sites == 3);
+   const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+   CHECK(sites[0].cs == &f->cs && sites[0].record == dst + 16);
+   CHECK(sites[1].cs == &f->cs && sites[1].record == dst + 64 + 16 - skip);
+   CHECK(sites[2].cs == &streams[2] && sites[2].record == bytes[2] + 16);
+   CHECK(sites[3].cs == &f->cs && sites[3].record == dst + 64 + 32 - skip);
+   CHECK(sites[4].cs == &f->gfx_cs && sites[4].record == f->gfx_cs.start);
+
+   hk_lazy_twin_ref_unref(ref);
+   fixture_finish(f);
+   free(f);
+}
+
 static uint64_t
 decode_agx3_cdm_program_va(const uint8_t *rec)
 {
@@ -4007,9 +4069,8 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(
    struct hk_cs dst_cs = {0};
    const size_t rec_off = (uint8_t *)record - (uint8_t *)f->cs.start;
    memcpy(moved_buf, (uint8_t *)f->cs.start + rec_off, rec_sz);
-   hk_cmd_buffer_move_lazy_twin_sites(&f->cmd, &f->cs, &dst_cs,
-                                      f->cs.start, f->cs.current,
-                                      moved_buf, rec_off);
+   hk_cmd_buffer_move_lazy_twin_sites(&dst_cs, &f->cs, moved_buf,
+                                      rec_off + rec_sz, rec_off);
    struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
    CHECK(sites[0].cs == &dst_cs && sites[0].record == moved_buf);
 
@@ -6658,6 +6719,7 @@ main(int argc, char **argv)
       printf("PASS hk_batch_indirect_late_lazy\n");
       return 0;
    }
+   test_nested_cdm_site_moves();
    test_compute_end_to_end(AGX_CHIP_G14G);
    test_compute_end_to_end(AGX_CHIP_G17P);
    test_compute_end_to_end(AGX_CHIP_G17S);

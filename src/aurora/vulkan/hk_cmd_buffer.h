@@ -3608,6 +3608,10 @@ struct hk_cs {
     * which a merge moves with its bytes. */
    uint32_t alias_sites;
 
+   /* One-based index in cmd->lazy_twin_sites. Indices survive array growth
+    * and let a CDM merge visit just the sites in the source stream. */
+   uint32_t lazy_twin_head;
+
    /* current just after a barrier record that is a patch site: a later
     * launch must not drop it (hk_tess_batch_stage()). */
    void *alias_pin;
@@ -4893,11 +4897,9 @@ void hk_cmd_buffer_move_sparse_sites(struct hk_cmd_buffer *cmd,
                                      uint8_t *to, size_t skip);
 
 /* As hk_cmd_buffer_move_alias_sites(), for late-desc lazy-twin CDM sites. */
-static inline void hk_cmd_buffer_retarget_lazy_twin_sites(
-   struct hk_cmd_buffer *cmd, const struct hk_cs *from_cs, struct hk_cs *to_cs);
 static inline void hk_cmd_buffer_move_lazy_twin_sites(
-   struct hk_cmd_buffer *cmd, const struct hk_cs *from_cs, struct hk_cs *to_cs,
-   const void *from, const void *from_end, uint8_t *to, size_t skip);
+   struct hk_cs *dst, const struct hk_cs *src, uint8_t *copy, size_t size,
+   size_t skip);
 
 /*
  * Helper to merge two compute control streams, concatenating the second control
@@ -5175,8 +5177,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
          hk_cmd_buffer_move_sparse_sites(a->cmd, b->start, b_current, dst,
                                          b_skip);
       if (b->lazy_twin_sites && a->cmd == b->cmd)
-         hk_cmd_buffer_move_lazy_twin_sites(a->cmd, b, a, b->start, b_current,
-                                            dst, b_skip);
+         hk_cmd_buffer_move_lazy_twin_sites(a, b, dst, b_size, b_skip);
 
       /* These markers point just past an emitted barrier. Preserve them in
        * the destination root so another adjacent merge still has an exact
@@ -5246,7 +5247,7 @@ hk_cs_merge_cdm_until(struct hk_cs *a, const struct hk_cs *b, void *b_current)
       a->memory_flush_end = b->memory_flush_end;
       a->alias_pin = b->alias_pin;
       if (b->lazy_twin_sites && a->cmd == b->cmd)
-         hk_cmd_buffer_retarget_lazy_twin_sites(a->cmd, b, a);
+         hk_cmd_buffer_move_lazy_twin_sites(a, b, NULL, 0, 0);
       a->link_weak_end = NULL;
       a->app_dispatch_end = NULL;
       a->overlap_precomp_end = NULL;
@@ -7397,6 +7398,7 @@ hk_lazy_twin_site_is_cdm(enum hk_lazy_twin_site_kind kind)
 
 struct hk_lazy_twin_site {
    enum hk_lazy_twin_site_kind kind;
+   uint32_t next_cdm_site; /* One-based, zero ends the stream's list. */
    struct hk_lazy_twin_ref *ref;
    struct hk_cs *cs;
    /* The launch or state record to patch. NULL while an indirect launch waits
@@ -7585,40 +7587,30 @@ void hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
                                        const struct hk_lazy_twin_site *site);
 
 static inline void
-hk_cmd_buffer_retarget_lazy_twin_sites(struct hk_cmd_buffer *cmd,
-                                       const struct hk_cs *from_cs,
-                                       struct hk_cs *to_cs)
+hk_cmd_buffer_move_lazy_twin_sites(struct hk_cs *dst, const struct hk_cs *src,
+                                   uint8_t *copy, size_t size, size_t skip)
 {
-   util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site,
-                         site) {
-      if (!hk_lazy_twin_site_is_cdm(site->kind))
-         continue;
-      if (site->cs == from_cs)
-         site->cs = to_cs;
+   /* A jump changes ownership but leaves the launch records in place.
+    * Keep the moved sites reachable if dst is itself merged later. */
+   struct hk_lazy_twin_site *sites = src->cmd->lazy_twin_sites.data;
+   uint32_t index = src->lazy_twin_head;
+   while (index) {
+      struct hk_lazy_twin_site *site = &sites[index - 1];
+      assert(site->cs == src && hk_lazy_twin_site_is_cdm(site->kind));
+      const uint32_t next = site->next_cdm_site;
+      site->cs = dst;
+      site->next_cdm_site = dst->lazy_twin_head;
+      dst->lazy_twin_head = index;
+      index = next;
+
+      const uintptr_t offset = (uintptr_t)site->record - (uintptr_t)src->start;
+      if (offset < size) {
+         assert(offset >= skip);
+         site->record = copy + (offset - skip);
+      }
    }
 }
 
-static inline void
-hk_cmd_buffer_move_lazy_twin_sites(struct hk_cmd_buffer *cmd,
-                                   const struct hk_cs *from_cs,
-                                   struct hk_cs *to_cs, const void *from,
-                                   const void *from_end, uint8_t *to,
-                                   size_t skip)
-{
-   util_dynarray_foreach(&cmd->lazy_twin_sites, struct hk_lazy_twin_site,
-                         site) {
-      if (!hk_lazy_twin_site_is_cdm(site->kind))
-         continue;
-      if (site->cs == from_cs)
-         site->cs = to_cs;
-      const uint8_t *rec = (const uint8_t *)site->record;
-      if (rec < (const uint8_t *)from || rec >= (const uint8_t *)from_end)
-         continue;
-      const size_t offset = rec - (const uint8_t *)from;
-      assert(offset >= skip);
-      site->record = to + offset - skip;
-   }
-}
 void hk_cmd_buffer_reset_lazy_twin_sites(struct hk_cmd_buffer *cmd);
 VkResult hk_cmd_buffer_patch_lazy_twin_sites(struct hk_cmd_buffer *cmd,
                                              bool force_full);
