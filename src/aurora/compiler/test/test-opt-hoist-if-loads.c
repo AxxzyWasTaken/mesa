@@ -320,6 +320,169 @@ test_pressure(bool crowded)
    ralloc_free(b->shader);
 }
 
+static unsigned
+count_scs_loads(nir_builder *b, int depth)
+{
+   unsigned n = 0;
+   nir_foreach_block(block, b->impl) {
+      int d = 0;
+      for (nir_cf_node *node = block->cf_node.parent;
+           node->type != nir_cf_node_function; node = node->parent)
+         d++;
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+         if ((op == nir_intrinsic_load_scs_agx ||
+              op == nir_intrinsic_load_scs_indexed_agx ||
+              op == nir_intrinsic_load_scs_base_agx ||
+              op == nir_intrinsic_load_scs_register_agx ||
+              op == nir_intrinsic_load_scs_uniform_agx) &&
+             (depth < 0 || d == depth))
+            n++;
+      }
+   }
+   return n;
+}
+
+static void
+test_scs_switch_hoist(void)
+{
+   nir_builder builder = begin(MESA_SHADER_COMPUTE, "scs_switch_hoist");
+   nir_builder *b = &builder;
+   nir_def *key = nir_iand_imm(b, lane, 3);
+   nir_def *vals[4];
+
+   for (unsigned i = 0; i < 4; ++i) {
+      if (i < 3)
+         nir_push_if(b, nir_ieq_imm(b, key, i));
+
+      nir_def *tid = nir_load_scs_thread_index_agx(b);
+      nir_def *hit = nir_load_scs_indexed_agx(
+         b, 1, 32, tid, nir_imm_int(b, 0), .base = 64, .component = 4,
+         .flags = 0);
+      nir_def *idx = nir_iadd_imm(b, nir_imul_imm(b, hit, 12), 7);
+      nir_def *data = load(b, address, idx, 1);
+      vals[i] = nir_iadd_imm(b, nir_imul_imm(b, data, 3 + i), i);
+
+      if (i < 3)
+         nir_push_else(b, NULL);
+   }
+
+   nir_def *acc = vals[3];
+   for (unsigned i = 3; i-- > 0;) {
+      nir_pop_if(b, NULL);
+      acc = nir_if_phi(b, vals[i], acc);
+   }
+   store(b, acc);
+
+   CHECK(count_scs_loads(b, -1) == 4);
+   CHECK(count_loads(b, -1) == 4);
+   CHECK(run(b));
+   CHECK(count_scs_loads(b, 0) == 1);
+   CHECK(count_scs_loads(b, -1) == 1);
+   CHECK(count_loads(b, 0) == 1);
+   CHECK(count_loads(b, -1) == 1);
+   ralloc_free(b->shader);
+}
+
+enum scs_hoist_neg_mode {
+   SCS_HOIST_NEG_STORE = 0,
+   SCS_HOIST_NEG_BARRIER,
+   SCS_HOIST_NEG_NESTED_IF_STORE,
+   SCS_HOIST_NEG_NONZERO_FLAGS,
+   SCS_HOIST_NEG_UNIFORM_LOAD,
+   SCS_HOIST_NEG_POSTDOM_WRITE,
+};
+
+static void
+test_scs_negative_safety(enum scs_hoist_neg_mode mode)
+{
+   static const char *names[] = {
+      "scs_hoist_neg_store",
+      "scs_hoist_neg_barrier",
+      "scs_hoist_neg_nested_if_store",
+      "scs_hoist_neg_nonzero_flags",
+      "scs_hoist_neg_uniform_load",
+      "scs_hoist_neg_postdom_write",
+   };
+   nir_builder builder = begin(MESA_SHADER_COMPUTE, names[mode]);
+   nir_builder *b = &builder;
+   nir_def *res[2];
+
+   if (mode == SCS_HOIST_NEG_POSTDOM_WRITE) {
+      /* Arm 0 writes SCS, arm 1 reads SCS, and the post-dominating merge block
+       * reads SCS: try_hoist_postdom must not hoist across arm 0's SCS write. */
+      nir_push_if(b, nir_ult_imm(b, lane, 4));
+      nir_def *tid0 = nir_load_scs_thread_index_agx(b);
+      nir_store_scs_indexed_agx(b, lane, tid0, nir_imm_int(b, 0), .base = 64,
+                                .component = 4);
+      nir_def *a0 = nir_iadd_imm(b, lane, 1);
+      nir_push_else(b, NULL);
+      nir_def *tid1 = nir_load_scs_thread_index_agx(b);
+      nir_def *v1 = nir_load_scs_indexed_agx(b, 1, 32, tid1, nir_imm_int(b, 0),
+                                             .base = 64, .component = 4,
+                                             .flags = 0);
+      nir_def *a1 = nir_iadd_imm(b, v1, 2);
+      nir_pop_if(b, NULL);
+      nir_def *p = nir_if_phi(b, a0, a1);
+      nir_def *tid2 = nir_load_scs_thread_index_agx(b);
+      nir_def *post = nir_load_scs_indexed_agx(
+         b, 1, 32, tid2, nir_imm_int(b, 0), .base = 64, .component = 4,
+         .flags = 0);
+      store(b, nir_iadd(b, p, post));
+
+      CHECK(count_scs_loads(b, -1) == 2);
+      CHECK(!run(b));
+      CHECK(count_scs_loads(b, 0) == 1);
+      CHECK(count_scs_loads(b, -1) == 2);
+      ralloc_free(b->shader);
+      return;
+   }
+
+   nir_push_if(b, nir_ult_imm(b, lane, 4));
+   for (unsigned arm = 0; arm < 2; ++arm) {
+      if (arm)
+         nir_push_else(b, NULL);
+
+      nir_def *tid = nir_load_scs_thread_index_agx(b);
+      if (mode == SCS_HOIST_NEG_STORE && arm == 0) {
+         nir_store_scs_indexed_agx(b, lane, tid, nir_imm_int(b, 0),
+                                   .base = 64, .component = 4);
+      } else if (mode == SCS_HOIST_NEG_BARRIER && arm == 0) {
+         nir_rt_scs_barrier_agx(b);
+      } else if (mode == SCS_HOIST_NEG_NESTED_IF_STORE && arm == 0) {
+         nir_push_if(b, nir_ieq_imm(b, lane, 1));
+         nir_store_scs_indexed_agx(b, lane, tid, nir_imm_int(b, 0),
+                                   .base = 64, .component = 4);
+         nir_pop_if(b, NULL);
+      }
+
+      nir_def *v;
+      if (mode == SCS_HOIST_NEG_NONZERO_FLAGS) {
+         v = nir_load_scs_indexed_agx(
+            b, 1, 32, tid, nir_imm_int(b, 0), .base = 64, .component = 4,
+            .flags = AGX_NIR_SCS_TOUCH);
+      } else if (mode == SCS_HOIST_NEG_UNIFORM_LOAD) {
+         v = nir_load_scs_uniform_agx(
+            b, 1, 32, tid, nir_imm_int(b, 0), .base = 24,
+            .format = PIPE_FORMAT_R32_UINT, .component = 0, .flags = 0);
+      } else {
+         v = nir_load_scs_indexed_agx(b, 1, 32, tid, nir_imm_int(b, 0),
+                                      .base = 64, .component = 4, .flags = 0);
+      }
+      res[arm] = nir_iadd_imm(b, v, arm + 1);
+   }
+   nir_pop_if(b, NULL);
+   store(b, nir_if_phi(b, res[0], res[1]));
+
+   CHECK(count_scs_loads(b, -1) == 2);
+   CHECK(!run(b));
+   CHECK(count_scs_loads(b, 0) == 0);
+   CHECK(count_scs_loads(b, -1) == 2);
+   ralloc_free(b->shader);
+}
+
 int
 main(void)
 {
@@ -346,6 +509,13 @@ main(void)
    test_budget();
    test_pressure(false);
    test_pressure(true);
+   test_scs_switch_hoist();
+   test_scs_negative_safety(SCS_HOIST_NEG_STORE);
+   test_scs_negative_safety(SCS_HOIST_NEG_BARRIER);
+   test_scs_negative_safety(SCS_HOIST_NEG_NESTED_IF_STORE);
+   test_scs_negative_safety(SCS_HOIST_NEG_NONZERO_FLAGS);
+   test_scs_negative_safety(SCS_HOIST_NEG_UNIFORM_LOAD);
+   test_scs_negative_safety(SCS_HOIST_NEG_POSTDOM_WRITE);
 
    glsl_type_singleton_decref();
 

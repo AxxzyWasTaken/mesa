@@ -3000,12 +3000,16 @@ export_reduced_bounds(nir_shader *nir, unsigned *used, unsigned limit)
       }
    }
 
+   struct reduced_bound_entry {
+      unsigned full_base;
+      unsigned comp;
+      uint32_t sub_imm;
+      unsigned reduced_base;
+   } exported[AGX_NUM_UNIFORMS / 2];
+   unsigned num_exported = 0;
+
    nir_foreach_block(block, impl) {
       nir_foreach_instr_safe(instr, block) {
-         const unsigned base = ALIGN_POT(*used, 2);
-         if (base + 2 > limit)
-            goto out;
-
          if (!is_reduced_bound(instr))
             continue;
 
@@ -3017,30 +3021,55 @@ export_reduced_bounds(nir_shader *nir, unsigned *used, unsigned limit)
              nir_intrinsic_preamble_class(load) != nir_preamble_class_general)
             continue;
 
-         assert(nir_intrinsic_base(load) < AGX_NUM_UNIFORMS);
-         nir_intrinsic_instr *store = stores[nir_intrinsic_base(load)];
+         const unsigned full_base = nir_intrinsic_base(load);
+         assert(full_base < AGX_NUM_UNIFORMS);
+         nir_intrinsic_instr *store = stores[full_base];
          if (!store || store->src[0].ssa->bit_size != load->def.bit_size ||
              store->src[0].ssa->num_components != load->def.num_components)
             continue;
 
-         nir_builder b = nir_builder_at(nir_after_instr(&store->instr));
-         nir_def *reduced =
-            nir_usub_sat(&b, nir_channel(&b, store->src[0].ssa, bound.comp),
-                         nir_imm_int(&b, nir_alu_src_as_uint(alu->src[1])));
-         nir_store_preamble(&b, reduced, .base = base,
-                            .preamble_class = nir_preamble_class_general);
+         const uint32_t sub_imm = nir_alu_src_as_uint(alu->src[1]);
+         unsigned reduced_base = AGX_NUM_UNIFORMS;
+         for (unsigned i = 0; i < num_exported; ++i) {
+            if (exported[i].full_base == full_base &&
+                exported[i].comp == bound.comp &&
+                exported[i].sub_imm == sub_imm) {
+               reduced_base = exported[i].reduced_base;
+               break;
+            }
+         }
 
-         b = nir_builder_at(nir_before_instr(instr));
+         if (reduced_base == AGX_NUM_UNIFORMS) {
+            const unsigned base = ALIGN_POT(*used, 2);
+            if (base + 2 > limit)
+               continue;
+
+            nir_builder b = nir_builder_at(nir_after_instr(&store->instr));
+            nir_def *reduced =
+               nir_usub_sat(&b, nir_channel(&b, store->src[0].ssa, bound.comp),
+                            nir_imm_int(&b, sub_imm));
+            nir_store_preamble(&b, reduced, .base = base,
+                               .preamble_class = nir_preamble_class_general);
+            *used = base + 2;
+            reduced_base = base;
+            assert(num_exported < ARRAY_SIZE(exported));
+            exported[num_exported++] = (struct reduced_bound_entry){
+               .full_base = full_base,
+               .comp = bound.comp,
+               .sub_imm = sub_imm,
+               .reduced_base = base,
+            };
+         }
+
+         nir_builder b = nir_builder_at(nir_before_instr(instr));
          nir_def_replace(
             &alu->def,
-            nir_load_preamble(&b, 1, 32, .base = base,
+            nir_load_preamble(&b, 1, 32, .base = reduced_base,
                               .preamble_class = nir_preamble_class_general));
-         *used = base + 2;
          progress = true;
       }
    }
 
-out:
    nir_progress(progress, preamble, nir_metadata_control_flow);
    nir_progress(progress, impl, nir_metadata_control_flow);
 }
@@ -3787,7 +3816,8 @@ agx_nir_merge_preamble_same_cond_ifs(nir_shader *nir)
       nir_opt_cse(nir);
       nir_opt_dce_impl(pre);
    }
-   if (any && dedup_preamble_stores(nir)) {
+   if (dedup_preamble_stores(nir)) {
+      any = true;
       nir_opt_cse(nir);
       nir_opt_dce_impl(pre);
    }

@@ -33444,9 +33444,10 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
              info.stats.texture_operations <= out->stats.texture_operations) {
             unsigned carrier_slack = agx3b_main ? 2u : 0u;
             if (is_spilling) {
-               /* The carrier count does not say which carriers are in loops, so
-                * only straight-line shaders trade spills for them. */
-               if (!agx_nir_has_loop(cand_nir))
+               /* Allow trading stack accesses for non-loop scoreboard waits
+                * when no loop wait carrier is added. */
+               if (!agx_nir_has_loop(cand_nir) ||
+                   info.loop_carriers <= out->loop_carriers)
                   carrier_slack = MAX2(carrier_slack,
                                        agx_spill_saving_wait_slack(out, &info));
 
