@@ -3020,6 +3020,7 @@ hk_render_pack_build_slice(struct hk_cmd_buffer *slice,
    slice->sync.buffer_alias_mem_gen = source->sync.buffer_alias_mem_gen;
    slice->sync.used_alias_att_bloom = source->sync.used_alias_att_bloom;
    slice->sync.alias_att_bloom_gen = source->sync.alias_att_bloom_gen;
+   slice->sync.has_usc_inval_elided = source->sync.has_usc_inval_elided;
    slice->sync.buf_barrier_skipped_gfx_img =
       source->sync.buf_barrier_skipped_gfx_img;
    if (carry_tail_req || carry_in_slice_req)
