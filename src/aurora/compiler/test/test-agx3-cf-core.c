@@ -252,6 +252,23 @@ test_half_immediate_compare(void)
              0,5,0,(struct agx3_cf_source_hints){false,false},0,bytes,&length) ||
           length != 10 || memcmp(bytes,m5_bytes[i],10))
          failures++;
+      /* Non-zero 8-slot wait masks compose via ep 2 for AGX3D transcoding. */
+      const uint16_t masks[] = {0x01, 0x80, 0x5a, 0xff};
+      for (unsigned m = 0; m < ARRAY_SIZE(masks); ++m) {
+         checks++;
+         if (!agx3_cf_icmp_imm16_runtime_g18g(
+                AGX_ISA_ENCODING_AGX3C, m5_cond[i], 0, 5, 0,
+                (struct agx3_cf_source_hints){false, false}, masks[m], bytes,
+                &length) ||
+             length != 10)
+            failures++;
+      }
+      checks++;
+      if (agx3_cf_icmp_imm16_runtime_g18g(
+             AGX_ISA_ENCODING_AGX3C, m5_cond[i], 0, 5, 0,
+             (struct agx3_cf_source_hints){false, false}, 0x100, bytes,
+             &length))
+         failures++;
    }
 
    /* Fresh witnesses. The dead and live `ushort x < 4` kernels produce the

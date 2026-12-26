@@ -9389,7 +9389,7 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
    uint8_t bytes[AGX3_CF_MAX_LENGTH];
    uint8_t len = 0;
 
-   if (I->nr_srcs != 2 || (g18g && wait_mask != 0))
+   if (I->nr_srcs != 2)
       return false;
 
    if (is_float && enc == AGX_ISA_ENCODING_AGX3C &&
@@ -10566,7 +10566,7 @@ static bool
 agx3_cf_compare_can_wait(enum agx_isa_encoding enc, const agx_instr *I,
                          uint16_t wait_mask, bool g18g)
 {
-   if (g18g || wait_mask == 0 || agx3_is_loop_guard_push(I) ||
+   if (wait_mask == 0 || agx3_is_loop_guard_push(I) ||
        agx3_is_loop_entry_push(I))
       return false;
    const bool is_if =

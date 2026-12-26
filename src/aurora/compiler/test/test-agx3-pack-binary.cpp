@@ -27260,41 +27260,77 @@ TEST_F(AGX3PackBinary, Agx3cSplitSampleStagingKeepsRunInFlight)
 
 TEST_F(AGX3PackBinary, ControlFlowCompareCarriesWaitWithoutDrainOrCarrier)
 {
-   for (enum agx_isa_encoding enc :
-        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
-      agx_builder *b = builder(enc);
-      b->shader->stage = MESA_SHADER_COMPUTE;
-      agx_block *b0 = agx_start_block(b->shader);
-      agx_block *b1 = agx_test_block(b->shader);
-      agx_block *b2 = agx_test_block(b->shader);
-      agx_block_add_successor(b0, b1);
-      agx_block_add_successor(b0, b2);
-      agx_block_add_successor(b1, b2);
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      agx_device_key_set_target(&key.dev, chip);
+      const enum agx_isa_encoding enc =
+         chip == AGX_CHIP_G17P ? AGX_ISA_ENCODING_AGX3B
+                               : AGX_ISA_ENCODING_AGX3C;
+      for (unsigned kind = 0; kind < 3; ++kind) {
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         agx_block *b0 = agx_start_block(b->shader);
+         agx_block *b1 = agx_test_block(b->shader);
+         agx_block *b2 = agx_test_block(b->shader);
+         agx_block_add_successor(b0, b1);
+         agx_block_add_successor(b0, b2);
+         agx_block_add_successor(b1, b2);
 
-      agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
-                         agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
-                         AGX_FORMAT_I32, 1, 0, false);
-      agx_device_load_to(b, agx_register(6, AGX_SIZE_32),
-                         agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
-                         AGX_FORMAT_I32, 1, 0, false);
-      agx_begin_cf(b);
-      agx_if_icmp(b, agx_register(4, AGX_SIZE_32), agx_immediate(0), 1,
-                  AGX_ICOND_UEQ, true, b2);
-      agx_jmp_exec_none(b, b2);
+         if (kind == 2) {
+            agx_device_load_to(b, agx_register(4, AGX_SIZE_16),
+                               agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                               AGX_FORMAT_I16, 1, 0, false);
+         } else {
+            agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                               agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                               AGX_FORMAT_I32, 1, 0, false);
+         }
+         agx_device_load_to(b, agx_register(6, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(4),
+                            AGX_FORMAT_I32, 1, 0, false);
+         agx_begin_cf(b);
+         if (kind == 0) {
+            agx_if_icmp(b, agx_register(4, AGX_SIZE_32), agx_immediate(0), 1,
+                        AGX_ICOND_UEQ, true, b2);
+         } else if (kind == 1) {
+            agx_if_fcmp(b, agx_register(4, AGX_SIZE_32), agx_immediate(0), 1,
+                        AGX_FCOND_GT, false, b2);
+         } else {
+            agx_if_icmp(b, agx_register(4, AGX_SIZE_16), agx_immediate(0), 1,
+                        AGX_ICOND_UEQ, true, b2);
+         }
+         agx_jmp_exec_none(b, b2);
 
-      agx_builder ab = agx_init_builder(b->shader, agx_after_block(b1));
-      agx_fadd_to(&ab, agx_register(8, AGX_SIZE_32),
-                  agx_register(6, AGX_SIZE_32), agx_register(6, AGX_SIZE_32));
+         agx_builder ab = agx_init_builder(b->shader, agx_after_block(b1));
+         agx_fadd_to(&ab, agx_register(8, AGX_SIZE_32),
+                     agx_register(6, AGX_SIZE_32),
+                     agx_register(6, AGX_SIZE_32));
 
-      agx_builder pb = agx_init_builder(b->shader, agx_after_block(b2));
-      agx_pop_exec(&pb, 1);
-      agx_stop(&pb);
+         agx_builder pb = agx_init_builder(b->shader, agx_after_block(b2));
+         agx_pop_exec(&pb, 1);
+         agx_stop(&pb);
 
-      agx3_native_stats = {};
-      const auto code = pack(b);
-      ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
-      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "enc=" << enc;
-      EXPECT_EQ(agx3_native_stats.cf_drains, 0u) << "enc=" << enc;
+         agx3_native_stats = {};
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u)
+            << "chip=" << chip << " kind=" << kind;
+         EXPECT_EQ(agx3_native_stats.cf_drains, 0u)
+            << "chip=" << chip << " kind=" << kind;
+
+         if (chip == AGX_CHIP_G18G) {
+            struct util_dynarray agx3d = UTIL_DYNARRAY_INIT;
+            memcpy(util_dynarray_grow_bytes(&agx3d, 1, code.size()),
+                   code.data(), code.size());
+            const char *why = NULL;
+            unsigned fail_offset = 0;
+            const bool ok =
+               agx3_transcode_agx3d(&agx3d, 0, &why, &fail_offset);
+            EXPECT_TRUE(ok) << "chip=" << chip << " kind=" << kind
+                            << " why=" << (why ? why : "?")
+                            << " off=" << fail_offset;
+            util_dynarray_fini(&agx3d);
+         }
+      }
    }
 }
 

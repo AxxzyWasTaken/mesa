@@ -281,10 +281,11 @@ agx3_cf_icmp_imm16_runtime_g18g(enum agx_isa_encoding enc,
    if (!icond_ok(cond) || !slot_ok(slot) || src >= 256 || !out || !len ||
        (hint.cache && hint.discard))
       return false;
-   /* Control flow arrives with a retired scoreboard. Ground the signed
-    * half/zero predicate needed by sampler-border selection independently
-    * of the wider immediate and compact-wait domains. */
-   if (imm != 0 || wait_mask != 0 ||
+   /* Ground the signed half/zero predicate needed by sampler-border selection
+    * independently of the wider immediate domain. When wait_mask is zero use
+    * the compact ep 1 form; non-zero masks encode all eight wait slots in
+    * ep 2 so AGX3D transcoding preserves direct compare waits. */
+   if (imm != 0 || wait_mask > 0xff ||
        (cond != AGX3_CF_ICOND_EQ && cond != AGX3_CF_ICOND_SLT &&
         cond != AGX3_CF_ICOND_SGT))
       return false;
@@ -294,11 +295,21 @@ agx3_cf_icmp_imm16_runtime_g18g(enum agx_isa_encoding enc,
    const struct agx3_field_kv base[] = {
       KV(9,2), KV(10,1), KV(14,1), KV(24,1), KV(25,1), KV(32,3), KV(33,82),
    };
-   const struct agx3_field_kv fields[] = {
+   if (wait_mask == 0) {
+      const struct agx3_field_kv fields[] = {
+         KV(2,src), KV(16,imm), KV(42,cond), KV(31,slot), KV(11,hint.cache),
+         KV(13,hint.discard),
+      };
+      return agx3_bind_compose(enc, AGX3_MN_icmp, 1, base, 7, fields, 6, out,
+                               len);
+   }
+   struct agx3_field_kv fields[14] = {
       KV(2,src), KV(16,imm), KV(42,cond), KV(31,slot), KV(11,hint.cache),
-      KV(13,hint.discard), KV(39,wait_mask == 32),
+      KV(13,hint.discard),
    };
-   return agx3_bind_compose(enc,AGX3_MN_icmp,1,base,7,fields,7,out,len);
+   for (unsigned i = 0; i < 8; ++i)
+      fields[6 + i] = (struct agx3_field_kv)KV(34 + i, !!(wait_mask & (1u << i)));
+   return agx3_bind_compose(enc, AGX3_MN_icmp, 2, base, 7, fields, 14, out, len);
 }
 
 /*
