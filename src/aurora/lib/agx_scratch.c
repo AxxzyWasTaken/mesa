@@ -162,44 +162,97 @@ agx_scratch_realloc(struct agx_scratch *scratch)
    size_t blocklist_core_size =
       scratch->subgroups * sizeof(struct agx_helper_block);
    size_t blocklist_size = blocklist_core_size * expected_cores;
+   size_t meta_alloc = header_size + blocklist_size;
 
-   size_t blocks_off = align(header_size + blocklist_size, block_size_bytes);
    size_t all_cores_alloc = 0;
-   size_t total_alloc = 0;
    if (__builtin_mul_overflow(core_alloc, (size_t)expected_cores,
-                              &all_cores_alloc) ||
-       __builtin_add_overflow(blocks_off, all_cores_alloc, &total_alloc))
+                              &all_cores_alloc))
       return false;
+
+#ifdef SCRATCH_DEBUG
+   const bool split_blocks = false;
+#else
+   const bool split_blocks = agx_has_gpu_cached_binds(scratch->dev);
+#endif
 
    /* Scratch BOs are large and require high block-size alignment (up to 4 MiB),
     * so caching them on growth or idle trim keeps tens to hundreds of MiB
     * pinned in the BO cache without realistic reuse. Bypass the cache so
-    * unreferencing returns pages immediately once no GPU work can read them. */
+    * unreferencing returns pages immediately once no GPU work can read them.
+    * When GPU-cached binds are available, split the GPU-only spill blocks into
+    * a separate AGX_BO_GPU_CACHED BO so USC register spills stay in GPU L2 +
+    * SLC while the small CPU-written header/blocklist remains uncached. */
    unsigned flags = AGX_BO_NO_CACHE;
 #ifdef SCRATCH_DEBUG
    flags |= AGX_BO_WRITEBACK;
 #endif
-   struct agx_bo *buf = agx_bo_create(scratch->dev, total_alloc,
-                                      block_size_bytes, flags, "Scratch");
-   if (!buf)
-      return false;
+   struct agx_bo *buf = NULL;
+   struct agx_bo *blocks_bo = NULL;
+   void *map = NULL;
+   uint64_t blocks_gpu = 0;
+   size_t clear_bytes = 0;
+#ifdef SCRATCH_DEBUG
+   size_t blocks_off = 0;
+#endif
 
-   void *map = agx_bo_map(buf);
-   if (!map || !buf->va ||
-       buf->va->addr > UINT64_MAX - total_alloc) {
-      agx_bo_unreference(scratch->dev, buf);
-      return false;
+   if (split_blocks) {
+      buf = agx_bo_create(scratch->dev, meta_alloc, 0, flags, "Scratch");
+      if (!buf)
+         return false;
+
+      map = agx_bo_map(buf);
+      if (!map || !buf->va || buf->va->addr > UINT64_MAX - meta_alloc) {
+         agx_bo_unreference(scratch->dev, buf);
+         return false;
+      }
+
+      blocks_bo = agx_bo_create(scratch->dev, all_cores_alloc, block_size_bytes,
+                                flags | AGX_BO_GPU_CACHED, "Scratch blocks");
+      if (!blocks_bo || !blocks_bo->va ||
+          blocks_bo->va->addr > UINT64_MAX - all_cores_alloc) {
+         if (blocks_bo)
+            agx_bo_unreference(scratch->dev, blocks_bo);
+         agx_bo_unreference(scratch->dev, buf);
+         return false;
+      }
+
+      blocks_gpu = blocks_bo->va->addr;
+      clear_bytes = meta_alloc;
+   } else {
+      const size_t inline_blocks_off = align(meta_alloc, block_size_bytes);
+      size_t total_alloc = 0;
+      if (__builtin_add_overflow(inline_blocks_off, all_cores_alloc,
+                                 &total_alloc))
+         return false;
+
+      buf = agx_bo_create(scratch->dev, total_alloc, block_size_bytes, flags,
+                          "Scratch");
+      if (!buf)
+         return false;
+
+      map = agx_bo_map(buf);
+      if (!map || !buf->va || buf->va->addr > UINT64_MAX - total_alloc) {
+         agx_bo_unreference(scratch->dev, buf);
+         return false;
+      }
+
+      blocks_gpu = buf->va->addr + inline_blocks_off;
+      clear_bytes = inline_blocks_off;
+#ifdef SCRATCH_DEBUG
+      blocks_off = inline_blocks_off;
+#endif
    }
 
-   uint64_t blocks_gpu = buf->va->addr + blocks_off;
    const uint64_t blocks_end_gpu = blocks_gpu + all_cores_alloc - 1;
    if ((blocks_gpu & (block_size_bytes - 1)) != 0 ||
        (blocks_end_gpu >> AGX_ADDR_SHIFT) > UINT32_MAX) {
+      if (blocks_bo)
+         agx_bo_unreference(scratch->dev, blocks_bo);
       agx_bo_unreference(scratch->dev, buf);
       return false;
    }
 
-   memset(map, 0, blocks_off);
+   memset(map, 0, clear_bytes);
 
    struct agx_helper_header *hdr = map;
 
@@ -252,17 +305,27 @@ agx_scratch_realloc(struct agx_scratch *scratch)
       blocklist_gpu += sizeof(struct agx_helper_block) * scratch->subgroups;
       blocklist_cpu += scratch->subgroups;
    }
-   if (scratch->buf) {
+   if (scratch->buf || scratch->blocks_bo) {
       if (scratch->defer_free) {
-         struct agx_bo **slot = util_dynarray_grow_bytes(
-            &scratch->retired_bos, 1, sizeof(struct agx_bo *));
-         if (!slot) {
+         const size_t retire_count =
+            (scratch->buf ? 1u : 0u) + (scratch->blocks_bo ? 1u : 0u);
+         struct agx_bo **slots = util_dynarray_grow_bytes(
+            &scratch->retired_bos, retire_count, sizeof(struct agx_bo *));
+         if (!slots) {
+            if (blocks_bo)
+               agx_bo_unreference(scratch->dev, blocks_bo);
             agx_bo_unreference(scratch->dev, buf);
             return false;
          }
-         *slot = scratch->buf;
+         if (scratch->buf)
+            *slots++ = scratch->buf;
+         if (scratch->blocks_bo)
+            *slots++ = scratch->blocks_bo;
       } else {
-         agx_bo_unreference(scratch->dev, scratch->buf);
+         if (scratch->buf)
+            agx_bo_unreference(scratch->dev, scratch->buf);
+         if (scratch->blocks_bo)
+            agx_bo_unreference(scratch->dev, scratch->blocks_bo);
       }
    }
 #ifdef SCRATCH_DEBUG
@@ -274,6 +337,7 @@ agx_scratch_realloc(struct agx_scratch *scratch)
    scratch->size_dwords = block_dwords * block_count;
    scratch->num_cores = expected_cores;
    scratch->buf = buf;
+   scratch->blocks_bo = blocks_bo;
    scratch->header = hdr;
    scratch->max_core_id = core_id;
    assert(num_cores == expected_cores);
@@ -281,7 +345,7 @@ agx_scratch_realloc(struct agx_scratch *scratch)
 
    if (scratch->dev->debug & AGX_DBG_SCRATCH)
       fprintf(stderr, "New Scratch @ 0x%" PRIx64 " (size: 0x%zx)\n",
-              scratch->buf->va->addr, scratch->buf->size);
+              scratch->buf->va->addr, agx_scratch_size(scratch));
    return true;
 }
 
@@ -400,14 +464,21 @@ agx_scratch_trim(struct agx_scratch *scratch)
 
    size_t freed = agx_scratch_reap_retired(scratch);
 
-   if (scratch->buf) {
+   if (scratch->buf || scratch->blocks_bo) {
       scratch->saved_size_dwords =
          MAX2(scratch->saved_size_dwords, scratch->size_dwords);
       scratch->saved_subgroups =
          MAX2(scratch->saved_subgroups, scratch->subgroups);
-      freed += scratch->buf->size;
-      agx_bo_unreference(scratch->dev, scratch->buf);
-      scratch->buf = NULL;
+      if (scratch->buf) {
+         freed += scratch->buf->size;
+         agx_bo_unreference(scratch->dev, scratch->buf);
+         scratch->buf = NULL;
+      }
+      if (scratch->blocks_bo) {
+         freed += scratch->blocks_bo->size;
+         agx_bo_unreference(scratch->dev, scratch->blocks_bo);
+         scratch->blocks_bo = NULL;
+      }
       scratch->header = NULL;
       scratch->max_core_id = 0;
       scratch->size_dwords = 0;
@@ -515,7 +586,10 @@ agx_scratch_fini(struct agx_scratch *scratch)
 
    if (scratch->buf && scratch->dev)
       agx_bo_unreference(scratch->dev, scratch->buf);
+   if (scratch->blocks_bo && scratch->dev)
+      agx_bo_unreference(scratch->dev, scratch->blocks_bo);
    scratch->buf = NULL;
+   scratch->blocks_bo = NULL;
    scratch->header = NULL;
    scratch->max_core_id = 0;
    scratch->size_dwords = 0;

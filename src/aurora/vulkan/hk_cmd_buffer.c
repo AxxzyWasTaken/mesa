@@ -12841,7 +12841,8 @@ hk_lazy_twin_dgc_fs_ioto_prepare(
          own_root_stride_B = ALIGN_POT(own_root_size_B, 16u);
          const size_t own_roots_B =
             (size_t)vdm_desc->max_count * own_root_stride_B;
-         own_roots_bo = agx_bo_create(&dev->dev, own_roots_B, 64, 0,
+         own_roots_bo = agx_bo_create(&dev->dev, own_roots_B, 64,
+                                      hk_device_gpu_only_bo_flags(dev),
                                       "DGC lazy twin FS roots");
          if (!own_roots_bo || !own_roots_bo->va) {
             if (own_roots_bo)
@@ -12923,10 +12924,10 @@ hk_lazy_twin_dgc_fs_ioto_prepare(
    if (stage_out.ioto_stride_B > orig_fs_desc->ioto_stride_B) {
       const size_t twin_ioto_B =
          (size_t)vdm_desc->max_count * stage_out.ioto_stride_B;
-      twin_ioto_bo = agx_bo_create(&dev->dev, twin_ioto_B,
-                                   AGX_IOTO_PROGRAM_ALIGNMENT,
-                                   AGX_BO_EXEC | AGX_BO_LOW_VA,
-                                   "DGC lazy twin FS Ioto");
+      twin_ioto_bo = agx_bo_create(
+         &dev->dev, twin_ioto_B, AGX_IOTO_PROGRAM_ALIGNMENT,
+         AGX_BO_EXEC | AGX_BO_LOW_VA | hk_device_gpu_only_bo_flags(dev),
+         "DGC lazy twin FS Ioto");
       if (!twin_ioto_bo || !twin_ioto_bo->va ||
           (twin_ioto_bo->va->addr & 0x3fu) != 0 ||
           twin_ioto_bo->va->addr >= (UINT64_C(1) << 48) ||

@@ -135,8 +135,9 @@ hk_rt_prepare_global_stack_stride(struct hk_cmd_buffer *cmd, uint32_t stride,
 
    if (!cs->rt_global_stack_bo || cs->rt_global_stack_bo->size < needed) {
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
-      struct agx_bo *bo = agx_bo_create(
-         &dev->dev, needed, AIL_PAGESIZE, 0, "RT global stack");
+      struct agx_bo *bo =
+         agx_bo_create(&dev->dev, needed, AIL_PAGESIZE,
+                       hk_device_gpu_only_bo_flags(dev), "RT global stack");
       if (!bo) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return false;

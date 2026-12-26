@@ -15213,7 +15213,8 @@ hk_device_alloc_geometry_heap_slot_locked(struct hk_device *dev, uint8_t slot)
                   size >> 20);
 
    struct agx_bo *heap =
-      agx_bo_create(&dev->dev, size, 0, 0, "Geometry heap");
+      agx_bo_create(&dev->dev, size, 0, hk_device_gpu_only_bo_flags(dev),
+                    "Geometry heap");
    if (!heap)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
@@ -39261,10 +39262,10 @@ hk_indirect_ioto_block_ensure(struct hk_cmd_buffer *cmd, size_t size)
 
    for (size_t capacity = HK_INDIRECT_VDM_IOTO_BLOCK_BYTES; capacity >= size;
         capacity /= 2) {
-      struct agx_bo *bo =
-         agx_bo_create(&dev->dev, capacity, AGX_IOTO_PROGRAM_ALIGNMENT,
-                       AGX_BO_EXEC | AGX_BO_LOW_VA,
-                       "Indirect Ioto program block");
+      struct agx_bo *bo = agx_bo_create(
+         &dev->dev, capacity, AGX_IOTO_PROGRAM_ALIGNMENT,
+         AGX_BO_EXEC | AGX_BO_LOW_VA | hk_device_gpu_only_bo_flags(dev),
+         "Indirect Ioto program block");
       if (bo && bo->va) {
          util_dynarray_append(&cmd->large_bos, bo);
          *block = (struct hk_ioto_block){
@@ -39708,10 +39709,10 @@ hk_agx3_draw_indirect_gpu_part(struct hk_cmd_buffer *cmd, uint64_t in,
             goto fallback;
          ioto_out_gpu = sub_ioto.addr;
       } else {
-         sub_ioto_bo =
-            agx_bo_create(&dev->dev, total_ioto_B, AGX_IOTO_PROGRAM_ALIGNMENT,
-                          AGX_BO_EXEC | AGX_BO_LOW_VA,
-                          "Indirect Ioto programs");
+         sub_ioto_bo = agx_bo_create(
+            &dev->dev, total_ioto_B, AGX_IOTO_PROGRAM_ALIGNMENT,
+            AGX_BO_EXEC | AGX_BO_LOW_VA | hk_device_gpu_only_bo_flags(dev),
+            "Indirect Ioto programs");
          if (!sub_ioto_bo || !sub_ioto_bo->va)
             goto fallback;
          ioto_out_gpu = sub_ioto_bo->va->addr;
@@ -42072,7 +42073,8 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
          roots_out_gpu = roots_piece.addr;
       } else {
          sub_roots_bo =
-            agx_bo_create(&dev->dev, total_roots_B, 64, 0, "DGC GPU roots");
+            agx_bo_create(&dev->dev, total_roots_B, 64,
+                          hk_device_gpu_only_bo_flags(dev), "DGC GPU roots");
          if (!sub_roots_bo || !sub_roots_bo->va)
             goto fallback;
          roots_out_gpu = sub_roots_bo->va->addr;
@@ -42142,9 +42144,10 @@ hk_agx3_dgc_gpu_build(struct hk_cmd_buffer *cmd,
             goto fallback;
          ioto_base_gpu = sub_ioto.addr;
       } else {
-         sub_ioto_bo =
-            agx_bo_create(&dev->dev, total_ioto_B, AGX_IOTO_PROGRAM_ALIGNMENT,
-                          AGX_BO_EXEC | AGX_BO_LOW_VA, "DGC Ioto programs");
+         sub_ioto_bo = agx_bo_create(
+            &dev->dev, total_ioto_B, AGX_IOTO_PROGRAM_ALIGNMENT,
+            AGX_BO_EXEC | AGX_BO_LOW_VA | hk_device_gpu_only_bo_flags(dev),
+            "DGC Ioto programs");
          if (!sub_ioto_bo || !sub_ioto_bo->va)
             goto fallback;
          ioto_base_gpu = sub_ioto_bo->va->addr;
