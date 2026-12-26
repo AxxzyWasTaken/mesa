@@ -210,10 +210,12 @@ agx_can_fold_half_uniform(const agx_instr *I, agx_instr **defs)
  * source of the |x| or -x that would fold into `src`. vkQuake's ssao_evaluate
  * has roundeven of a negated half. */
 static bool
-agx3_lacks_float_modifier(enum agx_isa_encoding encoding, const agx_instr *I,
+agx3_lacks_float_modifier(const struct agx_device_key *dev, const agx_instr *I,
                           agx_index src, agx_index def)
 {
+   const enum agx_isa_encoding encoding = dev->encoding;
    const bool agx3b = encoding == AGX_ISA_ENCODING_AGX3B;
+   const bool agx3d = agx_is_agx3d(dev);
    const bool half = src.size == AGX_SIZE_16;
 
    if (!def.abs && !def.neg)
@@ -239,6 +241,17 @@ agx3_lacks_float_modifier(enum agx_isa_encoding encoding, const agx_instr *I,
        * modified word beside an immediate would pack, but stays separate too.
        */
       return agx3b && I->dest[0].size == AGX_SIZE_16;
+   case AGX_OPCODE_HADD:
+      /* Saturating AGX3B HADD takes plain registers only; saturating AGX3D HADD
+       * encodes .neg natively but not .abs. */
+      return I->saturate && (agx3b || (agx3d && def.abs));
+   case AGX_OPCODE_HMUL:
+      /* Saturating AGX3B HMUL encodes .abs (f16mul.ep3) but not .neg;
+       * saturating AGX3D HMUL encodes neither modifier natively. */
+      return I->saturate && ((agx3b && def.neg) || agx3d);
+   case AGX_OPCODE_HFMA:
+      /* Saturating AGX3D HFMA encodes .neg natively but not .abs. */
+      return I->saturate && agx3d && def.abs;
    default:
       return false;
    }
@@ -487,7 +500,7 @@ agx_optimizer_fmov(agx_context *ctx, agx_instr **defs, agx_instr *ins)
       /* Keep |x| or -x as its own move in front of a form without that
        * modifier. The packer refuses the folded form, and the whole shader
        * with it. */
-      if (ctx->key && agx3_lacks_float_modifier(ctx->key->dev.encoding, ins,
+      if (ctx->key && agx3_lacks_float_modifier(&ctx->key->dev, ins,
                                                 src, def->src[0]))
          continue;
 
@@ -1238,10 +1251,19 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
 
       /* AGX3B encodes saturated minifloat FMUL/FFMA on 32-bit destinations
        * natively (f32mul.ep2/3, f32fma.ep4/5); keep non-32-bit saturated dests
-       * in registers. */
+       * and saturating HADD/HMUL in registers. AGX3D's saturated HADD/HMUL/HFMA
+       * forms take register/uniform operands only, so never inline immediates
+       * into them. */
       if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          I->saturate && I->dest[0].size != AGX_SIZE_32 &&
-          ((I->op == AGX_OPCODE_FFMA && s == 2) || I->op == AGX_OPCODE_FMUL))
+          I->saturate &&
+          ((I->dest[0].size != AGX_SIZE_32 &&
+            ((I->op == AGX_OPCODE_FFMA && s == 2) ||
+             I->op == AGX_OPCODE_FMUL)) ||
+           I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL))
+         continue;
+      if (ctx->key && agx_is_agx3d(&ctx->key->dev) && I->saturate &&
+          (I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL ||
+           I->op == AGX_OPCODE_HFMA))
          continue;
 
       agx_instr *def = defs[src.value];
@@ -1496,31 +1518,61 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
    if (use->round_toward_zero)
       return false;
 
-   /* G17P's standalone saturate is an f32add.ep2 of the value and -0.
-    * Pulling that modifier into its producer invents saturated forms for
-    * operations such as transcendental functions. AGX3B's 32-bit FFMA, FADD,
-    * and FMUL all have native saturated forms (including minifloat immediates
-    * via f32mul.ep2/3 and f32fma.ep4/5), and AGX3D encodes saturated 32-bit
-    * and f32->f16 narrowing FFMA, FADD, and FMUL (including minifloat
-    * immediates); every other producer keeps the separate saturate. */
+   /* G17P's standalone saturate is an f32add.ep2/f16add.ep2 of the value and
+    * -0. Pulling that modifier into its producer invents saturated forms for
+    * operations such as transcendental functions. AGX3B natively encodes
+    * saturated 32-bit FFMA/FADD/FMUL (including minifloat immediates via
+    * f32mul.ep2/3 and f32fma.ep4/5) plus register-source 16-bit HADD (plain)
+    * and HMUL (optional .abs). AGX3D natively encodes saturated 32-bit and
+    * f32->f16 narrowing FFMA/FADD/FMUL (including minifloat immediates), plus
+    * 16-bit HADD/HMUL/HFMA when no operand is an immediate (and without
+    * unsupported .abs/.neg). Every other producer keeps the separate
+    * saturate. */
    if (ctx->key &&
        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
         agx_is_agx3d(&ctx->key->dev)) &&
        use->saturate) {
       bool allow_sat = false;
-      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-          I->dest[0].size == AGX_SIZE_32 &&
-          use->dest[0].size == AGX_SIZE_32 &&
-          (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
-           I->op == AGX_OPCODE_FMUL)) {
-         allow_sat = true;
-      } else if (agx_is_agx3d(&ctx->key->dev) &&
-                 I->dest[0].size == AGX_SIZE_32 &&
-                 (use->dest[0].size == AGX_SIZE_32 ||
-                  use->dest[0].size == AGX_SIZE_16) &&
-                 (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
-                  I->op == AGX_OPCODE_FMUL)) {
-         allow_sat = true;
+      if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
+         if (I->dest[0].size == AGX_SIZE_32 &&
+             use->dest[0].size == AGX_SIZE_32 &&
+             (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
+              I->op == AGX_OPCODE_FMUL)) {
+            allow_sat = true;
+         } else if (I->dest[0].size == AGX_SIZE_16 &&
+                    use->dest[0].size == AGX_SIZE_16 &&
+                    !agx_is_fmov(I) &&
+                    (I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL)) {
+            allow_sat = true;
+            agx_foreach_src(I, s) {
+               if (I->src[s].type == AGX_INDEX_IMMEDIATE || I->src[s].neg ||
+                   (I->op == AGX_OPCODE_HADD && I->src[s].abs)) {
+                  allow_sat = false;
+                  break;
+               }
+            }
+         }
+      } else if (agx_is_agx3d(&ctx->key->dev)) {
+         if (I->dest[0].size == AGX_SIZE_32 &&
+             (use->dest[0].size == AGX_SIZE_32 ||
+              use->dest[0].size == AGX_SIZE_16) &&
+             (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
+              I->op == AGX_OPCODE_FMUL)) {
+            allow_sat = true;
+         } else if (I->dest[0].size == AGX_SIZE_16 &&
+                    use->dest[0].size == AGX_SIZE_16 &&
+                    !agx_is_fmov(I) &&
+                    (I->op == AGX_OPCODE_HADD || I->op == AGX_OPCODE_HMUL ||
+                     I->op == AGX_OPCODE_HFMA)) {
+            allow_sat = true;
+            agx_foreach_src(I, s) {
+               if (I->src[s].type == AGX_INDEX_IMMEDIATE || I->src[s].abs ||
+                   (I->op == AGX_OPCODE_HMUL && I->src[s].neg)) {
+                  allow_sat = false;
+                  break;
+               }
+            }
+         }
       }
       if (!allow_sat)
          return false;

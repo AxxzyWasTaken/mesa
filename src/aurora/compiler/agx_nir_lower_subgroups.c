@@ -1653,9 +1653,87 @@ agx_subgroup_options_for_target(const nir_shader *s, bool g17p, bool m5,
    }
 }
 
-/* Pre-lower clustered reductions (cluster_size == 2) and constant-delta
- * rotates to native quad/shuffle primitives before nir_lower_subgroups()
- * expands them into branchy 4x-simdbcast software loops. */
+/* Emit a relative shuffle (shuffle_xor/up/down) of a scalar value. */
+static nir_def *
+emit_relative_shuffle_scalar(nir_builder *b, nir_intrinsic_op op,
+                             nir_def *val, nir_def *delta)
+{
+   switch (op) {
+   case nir_intrinsic_shuffle_xor:
+      return nir_shuffle_xor(b, val, delta);
+   case nir_intrinsic_shuffle_up:
+      return nir_shuffle_up(b, val, delta);
+   case nir_intrinsic_shuffle_down:
+      return nir_shuffle_down(b, val, delta);
+   default:
+      UNREACHABLE("not a relative shuffle");
+   }
+}
+
+/* Pack an 8- or 16-bit vector into 32-bit words, apply a scalar 32-bit
+ * subgroup lane-transfer operation to each word, and unpack back to the
+ * original component count and bit size. */
+static nir_def *
+lower_packed_subword_vec(nir_builder *b, nir_def *src,
+                         nir_def *(*emit_word)(nir_builder *, nir_def *, void *),
+                         void *cb_data)
+{
+   const unsigned bit_size = src->bit_size;
+   const unsigned comps = src->num_components;
+   assert((bit_size == 8 || bit_size == 16) && comps > 1);
+
+   const unsigned elems_per_word = 32u / bit_size;
+   const unsigned words = DIV_ROUND_UP(comps, elems_per_word);
+   const unsigned padded_comps = words * elems_per_word;
+
+   nir_def *val = src;
+   if (padded_comps != comps)
+      val = nir_pad_vector_imm_int(b, val, 0, padded_comps);
+   nir_def *packed = nir_bitcast_vector(b, val, 32);
+
+   nir_def *res_words[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned w = 0; w < words; ++w) {
+      res_words[w] = emit_word(b, nir_channel(b, packed, w), cb_data);
+      assert(res_words[w] != NULL);
+   }
+
+   nir_def *out32 = words == 1 ? res_words[0] : nir_vec(b, res_words, words);
+   nir_def *unpacked = nir_bitcast_vector(b, out32, bit_size);
+   if (padded_comps != comps)
+      unpacked = nir_trim_vector(b, unpacked, comps);
+   return unpacked;
+}
+
+struct const_rotate_ctx {
+   unsigned cluster;
+   unsigned delta;
+   const struct agx_subgroup_lower_options *agx_options;
+};
+
+static nir_def *
+emit_const_rotate_word(nir_builder *b, nir_def *word, void *data)
+{
+   const struct const_rotate_ctx *ctx = data;
+   return emit_const_rotate_scalar(b, word, ctx->cluster, ctx->delta,
+                                   ctx->agx_options);
+}
+
+struct rel_shuffle_ctx {
+   nir_intrinsic_op op;
+   nir_def *delta;
+};
+
+static nir_def *
+emit_rel_shuffle_word(nir_builder *b, nir_def *word, void *data)
+{
+   const struct rel_shuffle_ctx *ctx = data;
+   return emit_relative_shuffle_scalar(b, ctx->op, word, ctx->delta);
+}
+
+/* Pre-lower clustered reductions (cluster_size == 2), constant-delta rotates
+ * (packing 8/16-bit vectors to 32-bit words), and vector/sub-32-bit relative
+ * shuffles (shuffle_xor/up/down) to native quad/shuffle primitives before
+ * nir_lower_subgroups() expands them into branchy 4x-simdbcast software loops. */
 static bool
 lower_agx_clustered_and_rotate(nir_builder *b, nir_intrinsic_instr *intr,
                                void *data)
@@ -1666,12 +1744,15 @@ lower_agx_clustered_and_rotate(nir_builder *b, nir_intrinsic_instr *intr,
 
    const unsigned bit_size = intr->def.bit_size;
    const unsigned comps = intr->def.num_components;
-   if (bit_size != 16 && bit_size != 32)
+   if (bit_size != 8 && bit_size != 16 && bit_size != 32)
       return false;
 
    b->cursor = nir_before_instr(&intr->instr);
 
    if (intr->intrinsic == nir_intrinsic_reduce) {
+      if (bit_size == 8)
+         return false;
+
       const unsigned cluster = nir_intrinsic_cluster_size(intr);
       const nir_op red_op = nir_intrinsic_reduction_op(intr);
 
@@ -1714,6 +1795,27 @@ lower_agx_clustered_and_rotate(nir_builder *b, nir_intrinsic_instr *intr,
       if (cluster > 4 && !agx_options->native_shuffle_xor)
          return false;
 
+      if ((bit_size == 8 || bit_size == 16) && comps > 1) {
+         struct const_rotate_ctx rctx = {
+            .cluster = cluster,
+            .delta = delta,
+            .agx_options = agx_options,
+         };
+         nir_def *r = lower_packed_subword_vec(b, intr->src[0].ssa,
+                                               emit_const_rotate_word, &rctx);
+         nir_def_replace(&intr->def, r);
+         return true;
+      }
+
+      if (bit_size == 8) {
+         nir_def *v32 = nir_u2u32(b, intr->src[0].ssa);
+         nir_def *r =
+            emit_const_rotate_scalar(b, v32, cluster, delta, agx_options);
+         assert(r != NULL);
+         nir_def_replace(&intr->def, nir_u2u8(b, r));
+         return true;
+      }
+
       nir_def *res[NIR_MAX_VEC_COMPONENTS];
       for (unsigned c = 0; c < comps; ++c) {
          nir_def *val = nir_channel(b, intr->src[0].ssa, c);
@@ -1726,7 +1828,293 @@ lower_agx_clustered_and_rotate(nir_builder *b, nir_intrinsic_instr *intr,
       return true;
    }
 
+   if (intr->intrinsic == nir_intrinsic_shuffle_xor ||
+       intr->intrinsic == nir_intrinsic_shuffle_up ||
+       intr->intrinsic == nir_intrinsic_shuffle_down) {
+      if (nir_src_is_const(intr->src[1]) && nir_src_as_uint(intr->src[1]) == 0) {
+         nir_def_replace(&intr->def, intr->src[0].ssa);
+         return true;
+      }
+
+      if (!agx_options->native_shuffle_xor)
+         return false;
+
+      /* nir_lower_subgroups() runs lower_relative_shuffle before
+       * lower_to_scalar, which would turn vector shuffle_{xor,up,down} and
+       * scalar 8/16-bit shuffle_{up,down} into general shuffle(v, lane +- d)
+       * (4 simdbcast + 3 bcsel per word). Pack/scalarize/widen them into
+       * native 1-component relative shuffles first; any non-constant delta
+       * still lowers later in agx_nir_lower_dynamic_shuffle_xor(). */
+      if ((bit_size == 8 || bit_size == 16) && comps > 1) {
+         struct rel_shuffle_ctx sctx = {
+            .op = intr->intrinsic,
+            .delta = intr->src[1].ssa,
+         };
+         nir_def *r = lower_packed_subword_vec(b, intr->src[0].ssa,
+                                               emit_rel_shuffle_word, &sctx);
+         nir_def_replace(&intr->def, r);
+         return true;
+      }
+
+      if (bit_size == 32 && comps > 1) {
+         nir_def *res[NIR_MAX_VEC_COMPONENTS];
+         for (unsigned c = 0; c < comps; ++c) {
+            res[c] = emit_relative_shuffle_scalar(
+               b, intr->intrinsic, nir_channel(b, intr->src[0].ssa, c),
+               intr->src[1].ssa);
+         }
+         nir_def_replace(&intr->def, nir_vec(b, res, comps));
+         return true;
+      }
+
+      if (comps == 1 && !is_native_relative_shuffle(intr)) {
+         assert(bit_size == 8 || bit_size == 16);
+         nir_def *v32 = nir_u2u32(b, intr->src[0].ssa);
+         nir_def *r = emit_relative_shuffle_scalar(b, intr->intrinsic, v32,
+                                                   intr->src[1].ssa);
+         nir_def_replace(&intr->def,
+                         bit_size == 16 ? nir_u2u16(b, r) : nir_u2u8(b, r));
+         return true;
+      }
+   }
+
    return false;
+}
+
+static bool
+is_pairable_16bit_subgroup_op(const nir_intrinsic_instr *intr)
+{
+   if (intr->def.bit_size != 16 || intr->def.num_components != 1)
+      return false;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_quad_swap_horizontal:
+   case nir_intrinsic_quad_swap_vertical:
+   case nir_intrinsic_quad_swap_diagonal:
+   case nir_intrinsic_quad_broadcast:
+   case nir_intrinsic_read_invocation:
+   case nir_intrinsic_read_first_invocation:
+   case nir_intrinsic_shuffle:
+      return true;
+   case nir_intrinsic_shuffle_xor:
+   case nir_intrinsic_shuffle_up:
+   case nir_intrinsic_shuffle_down:
+   case nir_intrinsic_rotate:
+      /* Let delta == 0 fold cleanly to identity instead of packing a no-op. */
+      return !(nir_src_is_const(intr->src[1]) &&
+               nir_src_as_uint(intr->src[1]) == 0);
+   default:
+      return false;
+   }
+}
+
+static bool
+instr_blocks_subgroup_pairing(const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_jump || instr->type == nir_instr_type_call)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_demote:
+   case nir_intrinsic_demote_if:
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_terminate_if:
+   case nir_intrinsic_barrier:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+subgroup_pair_same_control(const nir_intrinsic_instr *a,
+                           const nir_intrinsic_instr *b)
+{
+   if (a->intrinsic != b->intrinsic)
+      return false;
+
+   if (a->intrinsic == nir_intrinsic_rotate) {
+      unsigned ca = nir_intrinsic_cluster_size(a);
+      unsigned cb = nir_intrinsic_cluster_size(b);
+      if (ca == 0 || ca > 32)
+         ca = 32;
+      if (cb == 0 || cb > 32)
+         cb = 32;
+      if (ca != cb)
+         return false;
+   }
+
+   if (nir_intrinsic_infos[a->intrinsic].num_srcs < 2)
+      return true;
+
+   if (a->src[1].ssa == b->src[1].ssa)
+      return true;
+
+   return nir_src_is_const(a->src[1]) && nir_src_is_const(b->src[1]) &&
+          nir_src_as_uint(a->src[1]) == nir_src_as_uint(b->src[1]);
+}
+
+static bool
+def_strictly_before_in_block(nir_def *def, const nir_instr *target)
+{
+   nir_instr *def_instr = nir_def_instr(def);
+   return def_instr->block != target->block ||
+          def_instr->index < target->index;
+}
+
+static bool
+no_use_at_or_before_in_block(nir_def *def, const nir_instr *target)
+{
+   nir_foreach_use_including_if(use, def) {
+      if (nir_src_is_if(use))
+         continue;
+      nir_instr *user = nir_src_use_instr(use);
+      if (user->block == target->block && user->index <= target->index)
+         return false;
+   }
+   return true;
+}
+
+static nir_def *
+emit_paired_32bit_subgroup_op(nir_builder *b, nir_intrinsic_instr *a,
+                              nir_def *packed)
+{
+   switch (a->intrinsic) {
+   case nir_intrinsic_quad_swap_horizontal:
+      return nir_quad_swap_horizontal(b, packed);
+   case nir_intrinsic_quad_swap_vertical:
+      return nir_quad_swap_vertical(b, packed);
+   case nir_intrinsic_quad_swap_diagonal:
+      return nir_quad_swap_diagonal(b, packed);
+   case nir_intrinsic_quad_broadcast:
+      return nir_quad_broadcast(b, packed, a->src[1].ssa);
+   case nir_intrinsic_read_invocation:
+      return nir_read_invocation(b, packed, a->src[1].ssa);
+   case nir_intrinsic_read_first_invocation:
+      return nir_read_first_invocation(b, packed);
+   case nir_intrinsic_shuffle:
+      return nir_shuffle(b, packed, a->src[1].ssa);
+   case nir_intrinsic_shuffle_xor:
+      return nir_shuffle_xor(b, packed, a->src[1].ssa);
+   case nir_intrinsic_shuffle_up:
+      return nir_shuffle_up(b, packed, a->src[1].ssa);
+   case nir_intrinsic_shuffle_down:
+      return nir_shuffle_down(b, packed, a->src[1].ssa);
+   case nir_intrinsic_rotate:
+      return nir_rotate(b, packed, a->src[1].ssa,
+                        .cluster_size = nir_intrinsic_cluster_size(a));
+   default:
+      UNREACHABLE("unhandled pairable subgroup op");
+   }
+}
+
+/*
+ * Pair scalarized 16-bit lane-transfer subgroup intrinsics (common in DXIL /
+ * vkd3d-proton FP16 upscaler shaders such as FSR 2/3 and XeSS) within the same
+ * basic block into one 32-bit lane transfer via pack_32_2x16_split and
+ * unpack_32_2x16_split_{x,y}, halving subgroup shuffle / quad-swap / broadcast
+ * instruction count without changing uniformity or execution-mask semantics.
+ */
+static bool
+pair_scalar_16bit_subgroups_impl(nir_function_impl *impl)
+{
+   const unsigned max_window = 32;
+   nir_builder b = nir_builder_create(impl);
+   bool progress = false;
+
+   nir_foreach_block(block, impl) {
+      unsigned idx = 0;
+      nir_foreach_instr(instr, block)
+         instr->index = idx++;
+
+      for (nir_instr *instr = nir_block_first_instr(block); instr != NULL;) {
+         if (instr->type != nir_instr_type_intrinsic) {
+            instr = nir_instr_next(instr);
+            continue;
+         }
+
+         nir_intrinsic_instr *a = nir_instr_as_intrinsic(instr);
+         if (!is_pairable_16bit_subgroup_op(a)) {
+            instr = nir_instr_next(instr);
+            continue;
+         }
+
+         nir_intrinsic_instr *match = NULL;
+         bool place_at_a = false;
+         unsigned steps = 0;
+
+         for (nir_instr *scan = nir_instr_next(instr);
+              scan != NULL && steps < max_window;
+              scan = nir_instr_next(scan), ++steps) {
+            if (instr_blocks_subgroup_pairing(scan))
+               break;
+            if (scan->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *cand = nir_instr_as_intrinsic(scan);
+            if (!is_pairable_16bit_subgroup_op(cand) ||
+                !subgroup_pair_same_control(a, cand) ||
+                a->src[0].ssa == cand->src[0].ssa)
+               continue;
+
+            if (def_strictly_before_in_block(cand->src[0].ssa, &a->instr)) {
+               match = cand;
+               place_at_a = true;
+               break;
+            }
+            if (no_use_at_or_before_in_block(&a->def, &cand->instr)) {
+               match = cand;
+               place_at_a = false;
+               break;
+            }
+         }
+
+         if (!match) {
+            instr = nir_instr_next(instr);
+            continue;
+         }
+
+         nir_instr *resume = nir_instr_next(&a->instr);
+         if (resume == &match->instr)
+            resume = nir_instr_next(&match->instr);
+
+         nir_instr *place = place_at_a ? &a->instr : &match->instr;
+         const unsigned place_idx = place->index;
+         nir_instr *before_place = nir_instr_prev(place);
+
+         b.cursor = nir_before_instr(place);
+         nir_def *packed =
+            nir_pack_32_2x16_split(&b, a->src[0].ssa, match->src[0].ssa);
+         nir_def *res32 = emit_paired_32bit_subgroup_op(&b, a, packed);
+         nir_def *lo = nir_unpack_32_2x16_split_x(&b, res32);
+         nir_def *hi = nir_unpack_32_2x16_split_y(&b, res32);
+
+         for (nir_instr *n = before_place ? nir_instr_next(before_place)
+                                          : nir_block_first_instr(block);
+              n != place; n = nir_instr_next(n))
+            n->index = place_idx;
+
+         nir_def_rewrite_uses(&a->def, lo);
+         nir_def_rewrite_uses(&match->def, hi);
+         nir_instr_remove(&a->instr);
+         nir_instr_remove(&match->instr);
+         progress = true;
+         instr = resume;
+      }
+   }
+
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+static bool
+pair_scalar_16bit_subgroups(nir_shader *s)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, s)
+      progress |= pair_scalar_16bit_subgroups_impl(impl);
+   return progress;
 }
 
 static bool
@@ -1753,9 +2141,14 @@ agx_nir_lower_subgroups_internal(nir_shader *s,
 
    bool progress = agx_nir_flush_subgroup_minmax(s);
 
-   /* Lower cluster_size == 2 reductions and constant-delta rotates to
-    * native quad/shuffle primitives before nir_lower_subgroups() expands them
-    * to branchy 4x-simdbcast software loops. */
+   /* Pair scalarized 16-bit lane transfers (quad swaps, broadcasts, shuffles,
+    * rotates) into 32-bit transfers before lowering so DXIL/FP16 shaders get
+    * the same 2x lane-transfer throughput as vector shaders. */
+   progress |= pair_scalar_16bit_subgroups(s);
+
+   /* Lower cluster_size == 2 reductions, constant-delta rotates, and
+    * vector/sub-32-bit relative shuffles to native quad/shuffle primitives
+    * before nir_lower_subgroups() expands them to 4x-simdbcast software loops. */
    progress |= nir_shader_intrinsics_pass(
       s, lower_agx_clustered_and_rotate, nir_metadata_control_flow,
       (void *)&agx_options);
@@ -1775,7 +2168,14 @@ agx_nir_lower_subgroups_internal(nir_shader *s,
          s, opt_compute_ballot_bit_count, nir_metadata_control_flow, NULL);
    }
 
-   progress |= nir_lower_subgroups(s, &opts);
+   const bool lowered_common = nir_lower_subgroups(s, &opts);
+   progress |= lowered_common;
+
+   /* Pair scalar 16-bit lane transfers produced by nir_lower_subgroups()'s
+    * vector scalarization (e.g. f16vec4 quad_swap/read_invocation/shuffle)
+    * before lower() expands general shuffles into 4x simdbcast + 3x bcsel. */
+   if (lowered_common)
+      progress |= pair_scalar_16bit_subgroups(s);
 
    /* Also catch ballot(true) & lt_mask -> popcount after nir_lower_subgroups
     * (which also covers shaders that construct gl_SubgroupLtMask manually). */
@@ -1789,8 +2189,13 @@ agx_nir_lower_subgroups_internal(nir_shader *s,
    progress |= agx_nir_opt_convergent_ballot(s);
 
    /* Then do AGX-only lowerings on top */
-   progress |= nir_shader_intrinsics_pass(s, lower, nir_metadata_control_flow,
-                                          (void *)&agx_options);
+   const bool lowered_custom = nir_shader_intrinsics_pass(
+      s, lower, nir_metadata_control_flow, (void *)&agx_options);
+   progress |= lowered_custom;
+
+   /* Pair any scalar 16-bit quad/read/shuffle_xor ops newly exposed by lower(). */
+   if (lowered_custom)
+      progress |= pair_scalar_16bit_subgroups(s);
 
    /* Catch newly exposed identical ballot(true) / active-mask queries across
     * non-clobbering control flow after lower() expands first/last_invocation. */
@@ -2723,6 +3128,17 @@ agx_nir_subgroup_intrinsic_needs_lowering(const nir_shader *s,
    /* Intrinsics lowered by AGX's own lower() pass (shared single switch). */
    if (lower_custom_subgroup_intrinsic(NULL, (nir_intrinsic_instr *)intr,
                                        &agx_options))
+      return true;
+
+   /* Zero-delta relative shuffles fold to identity in
+    * lower_agx_clustered_and_rotate() even on targets with native relative
+    * shuffles. */
+   if ((intr->intrinsic == nir_intrinsic_shuffle_xor ||
+        intr->intrinsic == nir_intrinsic_shuffle_up ||
+        intr->intrinsic == nir_intrinsic_shuffle_down) &&
+       (intr->def.bit_size == 8 || intr->def.bit_size == 16 ||
+        intr->def.bit_size == 32) &&
+       nir_src_is_const(intr->src[1]) && nir_src_as_uint(intr->src[1]) == 0)
       return true;
 
    /* Common nir_lower_subgroups() only touches intrinsics accepted by

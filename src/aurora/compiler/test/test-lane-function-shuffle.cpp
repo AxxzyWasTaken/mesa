@@ -525,3 +525,332 @@ TEST(LaneFunctionShuffle, ExtendedLaneFunctions16And32Bit)
       }
    }
 }
+
+TEST(LaneFunctionShuffle, PackedSubwordVectorRotateAndRelativeShuffles)
+{
+   for (enum sg_target t : {SG_AGX2, SG_G17P, SG_M5, SG_G18G}) {
+      SCOPED_TRACE(t);
+      const bool has_shuf = (t != SG_AGX2);
+
+      /* f16vec4 rotate(cluster=4, delta=1) packs to 2 words -> 4 quad swaps,
+       * zero read_invocation on every target (including AGX2). */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "f16v4_rot_c4");
+         nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
+         nir_def *x = nir_load_global(&b, 4, 16, addr);
+         nir_store_global(
+            &b, nir_rotate(&b, x, nir_imm_int(&b, 1), .cluster_size = 4),
+            addr);
+         lower_for_sg_target(b.shader, t);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_rotate), 0u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_quad_swap_horizontal) +
+                      count(b.shader, nir_intrinsic_quad_swap_diagonal),
+                   4u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation), 0u);
+         ralloc_free(b.shader);
+      }
+
+      /* f16vec4 quad_swap_horizontal and read_invocation scalarize and pair
+       * back into 2x 32-bit transfers on every target. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "f16v4_quad_and_read");
+         nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
+         nir_def *x = nir_load_global(&b, 4, 16, addr);
+         nir_def *lane = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 16));
+         nir_def *q = nir_quad_swap_horizontal(&b, x);
+         nir_def *r = nir_read_invocation(&b, q, lane);
+         nir_store_global(&b, r, addr);
+         lower_for_sg_target(b.shader, t);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_quad_swap_horizontal), 2u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation), 2u);
+         ralloc_free(b.shader);
+      }
+
+      /* Zero-delta relative shuffles fold to identity on every target. */
+      for (nir_intrinsic_op op :
+           {nir_intrinsic_shuffle_xor, nir_intrinsic_shuffle_up,
+            nir_intrinsic_shuffle_down}) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "shuf_delta0");
+         nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
+         nir_def *x = nir_load_global(&b, 4, 16, addr);
+         nir_def *z = nir_imm_int(&b, 0);
+         nir_def *r = op == nir_intrinsic_shuffle_xor  ? nir_shuffle_xor(&b, x, z)
+                    : op == nir_intrinsic_shuffle_up   ? nir_shuffle_up(&b, x, z)
+                                                       : nir_shuffle_down(&b, x, z);
+         nir_store_global(&b, r, addr);
+         lower_for_sg_target(b.shader, t);
+         EXPECT_EQ(count(b.shader, op), 0u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_shuffle), 0u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation), 0u);
+         ralloc_free(b.shader);
+      }
+
+      if (!has_shuf)
+         continue;
+
+      /* f16vec4 rotate(cluster=32, delta=3) -> 2 shuffle_down + 2 shuffle_up. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "f16v4_rot_c32_d3");
+         nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
+         nir_def *x = nir_load_global(&b, 4, 16, addr);
+         nir_store_global(
+            &b, nir_rotate(&b, x, nir_imm_int(&b, 3), .cluster_size = 32),
+            addr);
+         lower_for_sg_target(b.shader, t);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_rotate), 0u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_shuffle_down), 2u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_shuffle_up), 2u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation), 0u);
+         ralloc_free(b.shader);
+      }
+
+      /* f16vec3 rotate(cluster=32, delta=16) pads to 2 words -> 2 shuffle_xor. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "f16v3_rot_c32_d16");
+         nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
+         nir_def *x = nir_load_global(&b, 3, 16, addr);
+         nir_store_global(
+            &b, nir_rotate(&b, x, nir_imm_int(&b, 16), .cluster_size = 32),
+            addr);
+         lower_for_sg_target(b.shader, t);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_rotate), 0u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_shuffle_xor), 2u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation), 0u);
+         ralloc_free(b.shader);
+      }
+
+      /* u8vec4 rotate(cluster=32, delta=16) packs into 1 word -> 1 shuffle_xor. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "u8v4_rot_c32_d16");
+         nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
+         nir_def *x = nir_load_global(&b, 4, 8, addr);
+         nir_store_global(
+            &b, nir_rotate(&b, x, nir_imm_int(&b, 16), .cluster_size = 32),
+            addr);
+         lower_for_sg_target(b.shader, t);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_rotate), 0u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_shuffle_xor), 1u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation), 0u);
+         ralloc_free(b.shader);
+      }
+
+      /* f16vec4 and vec4 shuffle_{xor,up,down} keep native relative shuffles. */
+      for (nir_intrinsic_op op :
+           {nir_intrinsic_shuffle_xor, nir_intrinsic_shuffle_up,
+            nir_intrinsic_shuffle_down}) {
+         for (unsigned bits : {16u, 32u}) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "vec4_rel_shuf");
+            nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
+            nir_def *x = nir_load_global(&b, 4, bits, addr);
+            nir_def *d = nir_imm_int(&b, op == nir_intrinsic_shuffle_xor ? 4 : 1);
+            nir_def *r =
+               op == nir_intrinsic_shuffle_xor  ? nir_shuffle_xor(&b, x, d)
+             : op == nir_intrinsic_shuffle_up   ? nir_shuffle_up(&b, x, d)
+                                                : nir_shuffle_down(&b, x, d);
+            nir_store_global(&b, r, addr);
+            lower_for_sg_target(b.shader, t);
+            EXPECT_EQ(count(b.shader, op), bits == 16 ? 2u : 4u);
+            EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation), 0u);
+            ralloc_free(b.shader);
+         }
+      }
+
+      /* Lone scalar 16-bit shuffle_up/down widens to 32-bit native op instead
+       * of expanding to 4x read_invocation. */
+      for (nir_intrinsic_op op :
+           {nir_intrinsic_shuffle_up, nir_intrinsic_shuffle_down}) {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "scalar16_rel_shuf");
+         nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
+         nir_def *x = nir_load_global(&b, 1, 16, addr);
+         nir_def *d = nir_imm_int(&b, 2);
+         nir_def *r = op == nir_intrinsic_shuffle_up ? nir_shuffle_up(&b, x, d)
+                                                   : nir_shuffle_down(&b, x, d);
+         nir_store_global(&b, r, addr);
+         lower_for_sg_target(b.shader, t);
+         EXPECT_EQ(count(b.shader, op), 1u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation), 0u);
+         ralloc_free(b.shader);
+      }
+   }
+
+   compile_across_all_isas([]() {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "e2e_packed_subword_sg");
+      b.shader->info.workgroup_size[0] = 32;
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 4, 16, addr);
+      nir_def *r1 = nir_rotate(&b, x, nir_imm_int(&b, 3), .cluster_size = 32);
+      nir_def *r2 = nir_shuffle_down(&b, r1, nir_imm_int(&b, 1));
+      nir_def *r3 = nir_shuffle_xor(&b, r2, nir_imm_int(&b, 4));
+      nir_store_global(&b, r3, addr);
+      return b.shader;
+   });
+}
+
+TEST(LaneFunctionShuffle, PairScalar16BitSubgroupLaneTransfers)
+{
+   for (enum sg_target t : {SG_AGX2, SG_G17P, SG_M5, SG_G18G}) {
+      SCOPED_TRACE(t);
+      const bool has_shuf = (t != SG_AGX2);
+
+      /* DXIL-style scalarized 4x f16 quad swaps, quad_broadcast,
+       * read_invocation, and read_first_invocation each halve to 2x 32-bit. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "dxil_scalar_f16_quad");
+         nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
+         nir_def *lane = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 32));
+         nir_def *in[4], *out[4];
+         for (unsigned i = 0; i < 4; ++i)
+            in[i] = nir_load_global(&b, 1, 16, nir_iadd_imm(&b, addr, i * 2));
+
+         for (unsigned i = 0; i < 4; ++i)
+            out[i] = nir_quad_swap_horizontal(&b, in[i]);
+         for (unsigned i = 0; i < 4; ++i)
+            out[i] = nir_quad_swap_vertical(&b, out[i]);
+         for (unsigned i = 0; i < 4; ++i)
+            out[i] = nir_quad_swap_diagonal(&b, out[i]);
+         for (unsigned i = 0; i < 4; ++i)
+            out[i] = nir_quad_broadcast(&b, out[i], nir_imm_int(&b, 2));
+         for (unsigned i = 0; i < 4; ++i)
+            out[i] = nir_read_invocation(&b, out[i], lane);
+         for (unsigned i = 0; i < 4; ++i)
+            out[i] = nir_read_first_invocation(&b, out[i]);
+
+         nir_store_global(&b, nir_vec(&b, out, 4), addr);
+         lower_for_sg_target(b.shader, t);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_quad_swap_horizontal), 2u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_quad_swap_vertical), 2u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_quad_swap_diagonal), 2u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_quad_broadcast), 2u);
+         /* 2 from read_invocation + 2 from lowered read_first_invocation. */
+         EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation), 4u);
+         ralloc_free(b.shader);
+      }
+
+      /* Sink-to-B placement: B's input is computed after A, while A's result
+       * is not used until after B -> still pairs into 1x 32-bit transfer. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "pair_sink_to_b");
+         nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
+         nir_def *x = nir_load_global(&b, 1, 16, addr);
+         nir_def *qa = nir_quad_swap_horizontal(&b, x);
+         nir_def *y = nir_fadd(&b, x, nir_imm_float16(&b, 1.0f));
+         nir_def *qb = nir_quad_swap_horizontal(&b, y);
+         nir_store_global(&b, nir_vec2(&b, qa, qb), addr);
+         lower_for_sg_target(b.shader, t);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_quad_swap_horizontal), 1u);
+         ralloc_free(b.shader);
+      }
+
+      /* Post-lower() pairing: shuffle(h0, l ^ 1) lowers to quad_swap_h and
+       * pairs with an explicit quad_swap_horizontal(h1). */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "pair_post_lower");
+         nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
+         nir_def *x = nir_load_global(&b, 1, 16, addr);
+         nir_def *y = nir_load_global(&b, 1, 16, nir_iadd_imm(&b, addr, 2));
+         nir_def *l = nir_load_subgroup_invocation(&b);
+         nir_def *qa = nir_shuffle(&b, x, nir_ixor(&b, l, nir_imm_int(&b, 1)));
+         nir_def *qb = nir_quad_swap_horizontal(&b, y);
+         nir_store_global(&b, nir_vec2(&b, qa, qb), addr);
+         lower_for_sg_target(b.shader, t);
+         if (!has_shuf) {
+            EXPECT_EQ(count(b.shader, nir_intrinsic_quad_swap_horizontal), 1u);
+            EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation), 0u);
+         }
+         ralloc_free(b.shader);
+      }
+
+      /* Safety: intervening demote_if, barrier, data dependency, intervening
+       * use blocking sink, and mismatched control must NOT pair. */
+      for (unsigned kind = 0; kind < 5; ++kind) {
+         SCOPED_TRACE(kind);
+         nir_builder b = nir_builder_init_simple_shader(
+            kind == 0 ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE,
+            &agx_nir_options, "pair_safety");
+         nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
+         nir_def *x = nir_load_global(&b, 1, 16, addr);
+         nir_def *y = nir_load_global(&b, 1, 16, nir_iadd_imm(&b, addr, 2));
+         nir_def *qa, *qb;
+         if (kind == 0) {
+            qa = nir_quad_swap_horizontal(&b, x);
+            nir_demote_if(&b, nir_ieq_imm(&b, x, 0));
+            qb = nir_quad_swap_horizontal(&b, y);
+         } else if (kind == 1) {
+            qa = nir_quad_swap_horizontal(&b, x);
+            nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                        .memory_scope = SCOPE_WORKGROUP,
+                        .memory_semantics = NIR_MEMORY_ACQ_REL,
+                        .memory_modes = nir_var_mem_shared);
+            qb = nir_quad_swap_horizontal(&b, y);
+         } else if (kind == 2) {
+            qa = nir_quad_swap_horizontal(&b, x);
+            qb = nir_quad_swap_horizontal(&b, qa);
+         } else if (kind == 3) {
+            qa = nir_quad_swap_horizontal(&b, x);
+            nir_def *mid = nir_fadd(&b, qa, y);
+            qb = nir_quad_swap_horizontal(&b, mid);
+         } else {
+            qa = nir_quad_broadcast(&b, x, nir_imm_int(&b, 1));
+            qb = nir_quad_broadcast(&b, y, nir_imm_int(&b, 2));
+         }
+         nir_store_global(&b, nir_vec2(&b, qa, qb), addr);
+         lower_for_sg_target(b.shader, t);
+         if (kind == 4)
+            EXPECT_EQ(count(b.shader, nir_intrinsic_quad_broadcast), 2u);
+         else
+            EXPECT_EQ(count(b.shader, nir_intrinsic_quad_swap_horizontal), 2u);
+         ralloc_free(b.shader);
+      }
+
+      if (has_shuf) {
+         /* DXIL scalarized 4x f16 shuffle_xor and shuffle_down -> 2 each. */
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "dxil_scalar_f16_shuf");
+         nir_def *addr = nir_imm_int64(&b, 0x100000000000ull);
+         nir_def *v[4];
+         for (unsigned i = 0; i < 4; ++i)
+            v[i] = nir_load_global(&b, 1, 16, nir_iadd_imm(&b, addr, i * 2));
+         for (unsigned i = 0; i < 4; ++i)
+            v[i] = nir_shuffle_xor(&b, v[i], nir_imm_int(&b, 4));
+         for (unsigned i = 0; i < 4; ++i)
+            v[i] = nir_shuffle_down(&b, v[i], nir_imm_int(&b, 1));
+         nir_store_global(&b, nir_vec(&b, v, 4), addr);
+         lower_for_sg_target(b.shader, t);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_shuffle_xor), 2u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_shuffle_down), 2u);
+         EXPECT_EQ(count(b.shader, nir_intrinsic_read_invocation), 0u);
+         ralloc_free(b.shader);
+      }
+   }
+
+   compile_across_all_isas([]() {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "e2e_paired_scalar_f16");
+      b.shader->info.workgroup_size[0] = 32;
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *lane = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 32));
+      nir_def *v[4];
+      for (unsigned i = 0; i < 4; ++i)
+         v[i] = nir_load_global(&b, 1, 16, nir_iadd_imm(&b, addr, i * 2));
+      for (unsigned i = 0; i < 4; ++i)
+         v[i] = nir_quad_swap_horizontal(&b, v[i]);
+      for (unsigned i = 0; i < 4; ++i)
+         v[i] = nir_quad_swap_vertical(&b, v[i]);
+      for (unsigned i = 0; i < 4; ++i)
+         v[i] = nir_read_invocation(&b, v[i], lane);
+      nir_store_global(&b, nir_vec(&b, v, 4), addr);
+      return b.shader;
+   });
+}
