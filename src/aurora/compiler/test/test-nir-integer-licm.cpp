@@ -2059,3 +2059,65 @@ TEST(NirIntegerLICM, SplitRematRespectsSpillAccessAndLoopGuards)
       ralloc_free(b.shader);
    }
 }
+
+TEST(NirIntegerLICM, AggressivePassBSinksOriginalLeafToSurviveCSE)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "pass-b-leaf-survives-cse");
+   nir_def *ptr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *c0 = nir_i2b(&b, nir_load_preamble(&b, 1, 32, .base = 4));
+   nir_def *bary = nir_load_barycentric_pixel(&b, 32, .interp_mode = INTERP_MODE_SMOOTH);
+   nir_def *v0 = nir_load_interpolated_input(
+      &b, 1, 32, bary, nir_imm_int(&b, 0), .base = 0, .component = 0,
+      .dest_type = nir_type_float32,
+      .io_semantics = { .location = VARYING_SLOT_VAR0, .num_slots = 1 });
+
+   /* Flat coefficient load in b0 with one branch-local early use and one
+    * post-loop late use. Because v0 is a live load_interpolated_input in b0,
+    * coeff does not need to stay anchored in b0. */
+   nir_def *coeff = nir_load_coefficients_agx(
+      &b, nir_imm_int(&b, 0), .component = 1,
+      .io_semantics = { .location = VARYING_SLOT_VAR5, .num_slots = 1 },
+      .interp_mode = INTERP_MODE_FLAT);
+
+   nir_if *early_if = nir_push_if(&b, c0);
+   nir_def *early_val = nir_fadd(&b, v0, nir_channel(&b, coeff, 2));
+   nir_push_else(&b, early_if);
+   nir_def *else_val = v0;
+   nir_pop_if(&b, early_if);
+   nir_def *early_phi = nir_if_phi(&b, early_val, else_val);
+
+   /* High-pressure loop (>= 96 halves) separating early_if and late use. */
+   nir_loop *loop = nir_push_loop(&b);
+   nir_def *hot = emit_readonly_pressure_chain(&b, ptr, nir_f2u32(&b, early_phi), 50);
+   nir_store_global(&b, hot, ptr, .align_mul = 4);
+   nir_break_if(&b, c0);
+   nir_pop_loop(&b, loop);
+
+   nir_def *late_out = nir_fadd(&b, early_phi, nir_channel(&b, coeff, 2));
+   nir_block *late_blk = nir_def_block(late_out);
+   nir_store_output(&b, late_out, nir_imm_int(&b, 0));
+
+   nir_validate_shader(b.shader, "before");
+   ASSERT_TRUE(agx_nir_opt_sink_past_loops_ex(b.shader, AGX_ISA_ENCODING_AGX3C,
+                                              true));
+   nir_opt_cse(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after");
+
+   auto count_coeffs = [](nir_block *blk) {
+      unsigned n = 0;
+      nir_foreach_instr(instr, blk) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_coefficients_agx)
+            n++;
+      }
+      return n;
+   };
+
+   EXPECT_EQ(count_coeffs(nir_start_block(b.impl)), 0u);
+   EXPECT_EQ(count_coeffs(nir_if_first_then_block(early_if)), 1u);
+   EXPECT_EQ(count_coeffs(late_blk), 1u);
+   ralloc_free(b.shader);
+}

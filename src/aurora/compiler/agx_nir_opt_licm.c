@@ -4512,7 +4512,7 @@ sink_past_single_cf_node(nir_shader *shader, nir_function_impl *impl,
       for (nir_block *blk = before_end; blk; blk = blk->imm_dom) {
          if (nir_block_is_unreachable(blk))
             break;
-         nir_foreach_instr(instr, blk) {
+         nir_foreach_instr_safe(instr, blk) {
             nir_def *def = nir_instr_def(instr);
             if (!def || def->index >= est->ssa_alloc ||
                 est->halves[def->index] == 0)
@@ -4553,6 +4553,53 @@ sink_past_single_cf_node(nir_shader *shader, nir_function_impl *impl,
                   nir_src_rewrite(use, rep);
             }
             impl_progress = true;
+
+            /* If the rematerialized instruction is itself a zero-reg leaf with
+             * only constant/undef sources and its remaining pre-region uses are
+             * all confined to a strictly dominated block that does not dominate
+             * `after` (e.g., inside an earlier branch arm), move the original
+             * leaf to that LCA. Otherwise a subsequent nir_opt_cse sees the
+             * original leaf still dominating `after` and collapses the clone
+             * right back into the entry block, re-extending the live range
+             * across the high-pressure region. */
+            if (is_zero_reg_remat_leaf(instr, true) &&
+                !list_is_empty(&def->uses)) {
+               bool leaf_srcs_const = true;
+               if (instr->type == nir_instr_type_intrinsic) {
+                  nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+                  unsigned ns = nir_intrinsic_infos[intr->intrinsic].num_srcs;
+                  for (unsigned si = 0; si < ns; si++) {
+                     nir_instr *sprod = nir_def_instr(intr->src[si].ssa);
+                     if (sprod->type != nir_instr_type_load_const &&
+                         sprod->type != nir_instr_type_undef) {
+                        leaf_srcs_const = false;
+                        break;
+                     }
+                  }
+               }
+               if (leaf_srcs_const) {
+                  nir_block *rem_lca = NULL;
+                  bool rem_ok = true;
+                  nir_foreach_use_including_if(use, def) {
+                     nir_block *ub = src_use_block_for_dom(use);
+                     if (nir_block_is_unreachable(ub) ||
+                         !nir_block_dominates(blk, ub)) {
+                        rem_ok = false;
+                        break;
+                     }
+                     rem_lca = rem_lca ? nir_dominance_lca(rem_lca, ub) : ub;
+                  }
+                  if (rem_ok && rem_lca && rem_lca != blk &&
+                      nir_block_dominates(blk, rem_lca) &&
+                      !nir_block_dominates(rem_lca, after) &&
+                      block_nearest_enclosing_loop(rem_lca) ==
+                         block_nearest_enclosing_loop(blk) &&
+                      !frag_start_coeff_must_stay(blk, instr, rem_lca)) {
+                     nir_instr_remove(instr);
+                     nir_instr_insert(nir_after_phis(rem_lca), instr);
+                  }
+               }
+            }
          }
       }
    } else {
@@ -5352,6 +5399,7 @@ agx_nir_opt_sink_past_loops_ex(nir_shader *shader,
 
       nir_metadata_require(impl, nir_metadata_block_index |
                                     nir_metadata_dominance |
+                                    nir_metadata_dominance_lca |
                                     nir_metadata_live_defs);
 
       void *mem_ctx = ralloc_context(NULL);
