@@ -20,6 +20,7 @@
 #include "agx_test.h"
 #include "agx_test_check.h"
 extern "C" {
+#include "agx3_transcode.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
 #include "aurora/isa/disasm.h"
@@ -6408,4 +6409,113 @@ TEST(AGX3UniformALU, Agx3bZeroLayer2DArrayPublications)
 
    util_dynarray_fini(&bin);
    ralloc_free(mem);
+}
+
+TEST(AGX3UniformALU, G18GLateLoopPromotesFcmpselAndTranscodes)
+{
+   /* G18G (AGX3D) late-round constant promotion promotes FCMPSEL float
+    * constants (both general selects and tied fmin/fmax) whose MOV_IMM
+    * definitions live inside loops (mode=1) for compute and fragment shaders,
+    * leaves non-loop FCMPSEL constants (mode=0) and loop-invariant hoisted
+    * MOV_IMM definitions outside the loop (mode=2, e.g. compute.tiled_lighting)
+    * unpromoted, and packs + transcodes cleanly through agx3_transcode_agx3d(). */
+   for (mesa_shader_stage stage : {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT}) {
+      for (unsigned mode = 0; mode < 3; ++mode) {
+         const bool in_loop = mode != 0;
+         const bool def_in_loop = mode == 1;
+         SCOPED_TRACE(::testing::Message()
+                      << "stage=" << stage << " mode=" << mode);
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         nir_shader nir = {};
+         nir.info.stage = stage;
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         b->shader->nir = &nir;
+         b->shader->key = &key;
+         b->shader->out = rzalloc(mem, struct agx_shader_info);
+         b->shader->out->push_count = 16;
+         b->shader->stage = stage;
+
+         agx_block *entry = agx_start_block(b->shader);
+         agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index f = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index lo = agx_preload(b, agx_register(4, AGX_SIZE_32));
+         agx_index hi = agx_preload(b, agx_register(6, AGX_SIZE_32));
+         agx_index c_sel = agx_null(), c_min = agx_null();
+         if (!def_in_loop) {
+            c_sel = agx_mov_imm(b, 32, fui(0.3f));
+            c_min = agx_mov_imm(b, 32, fui(0.75f));
+         }
+         agx_block *work = entry;
+         agx_block *latch = NULL;
+         agx_block *exit_blk = entry;
+         if (in_loop) {
+            work = agx_test_block(b->shader);
+            latch = agx_test_block(b->shader);
+            exit_blk = agx_test_block(b->shader);
+            work->loop_header = true;
+            agx_block_add_successor(entry, work);
+            agx_block_add_successor(work, latch);
+            agx_block_add_successor(work, exit_blk);
+            agx_block_add_successor(latch, work);
+            agx_push_exec(b, 1);
+         }
+
+         agx_builder wb = agx_init_builder(b->shader, agx_after_block(work));
+         if (def_in_loop) {
+            c_sel = agx_mov_imm(&wb, 32, fui(0.3f));
+            c_min = agx_mov_imm(&wb, 32, fui(0.75f));
+         }
+         agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index r1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *sel = agx_fcmpsel_to(&wb, r0, c_sel, x, agx_zero(), f,
+                                         AGX_FCOND_GE);
+         agx_instr *fmin_i = agx_fcmpsel_to(&wb, r1, x, c_min, x, c_min,
+                                            AGX_FCOND_LTN);
+         agx_index sum = agx_fadd(&wb, r0, r1);
+         agx_device_store(&wb, sum, agx_uniform(0, AGX_SIZE_64),
+                          agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+         if (in_loop) {
+            agx_while_icmp(&wb, lo, hi, 1, AGX_ICOND_ULT, false, exit_blk);
+            agx_builder lb =
+               agx_init_builder(b->shader, agx_after_block(latch));
+            agx_jmp_exec_any(&lb, work);
+            agx_builder eb =
+               agx_init_builder(b->shader, agx_after_block(exit_blk));
+            agx_pop_exec(&eb, 1);
+            agx_stop(&eb);
+         } else {
+            agx_stop(&wb);
+         }
+
+         agx_opt_promote_m5_float_constants(b->shader);
+         if (def_in_loop) {
+            EXPECT_EQ(sel->src[0].type, AGX_INDEX_UNIFORM);
+            EXPECT_EQ(fmin_i->src[1].type, AGX_INDEX_UNIFORM);
+            EXPECT_EQ(fmin_i->src[3].type, AGX_INDEX_UNIFORM);
+         } else {
+            EXPECT_EQ(sel->src[0].type, AGX_INDEX_NORMAL);
+            EXPECT_EQ(fmin_i->src[1].type, AGX_INDEX_NORMAL);
+         }
+
+         if (def_in_loop && stage == MESA_SHADER_COMPUTE) {
+            agx_dce(b->shader, true);
+            agx_ra(b->shader);
+            ASSERT_FALSE(b->shader->ra_failed);
+            agx_lower_pseudo(b->shader);
+            agx_opt_register_cache(b->shader);
+            struct util_dynarray bin;
+            util_dynarray_init(&bin, mem);
+            ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+               << agx3_last_pack_refusal();
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+            util_dynarray_fini(&bin);
+         }
+         ralloc_free(mem);
+      }
+   }
 }
