@@ -47,7 +47,7 @@
 
 /* GPU-built AGX3+ graphics DGC VDM batches queued on pre_gfx. */
 #define HK_DGC_VDM_BATCH_DESCS    512u
-#define HK_DGC_VDM_WGS_PER_LAUNCH 4096u
+#define HK_DGC_VDM_WGS_PER_LAUNCH 8192u
 
 static_assert(HK_DGC_ROOTS_PER_LAUNCH * sizeof(struct libagx_dgc_root) <=
                  HK_CMD_BO_SIZE,
