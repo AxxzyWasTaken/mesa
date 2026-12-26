@@ -180,6 +180,7 @@ struct spill_block {
    /* Estimate */
    uint32_t cycles;
    bool in_loop;
+   uint8_t loop_depth;
 
    /* Loop headers: values read in the loop, and the loop's own peak pressure.
     * Set by the first loop_room_for_live_through() call. */
@@ -293,10 +294,23 @@ struct spill_ctx {
    /* Optional allow-list for loop-header W_entry after pruning values that are
     * evicted before every backedge. */
    const BITSET_WORD *hdr_keep;
+   const BITSET_WORD *hdr_prefer;
 
    /* Optional bitset recorded during a loop-header promotion dry run whenever
     * a live value is evicted or reloaded inside the loop body. */
    BITSET_WORD *dry_evicted;
+
+   /* Optional per-SSA GPR hit count recorded during a loop-header dry run for
+    * uses served from W without an intervening spill/reload along the path. */
+   uint16_t *dry_gpr_hits;
+   const agx_block *dry_hdr_block;
+   uint8_t dry_hdr_loop_depth;
+
+   /* Per-value non-PHI use-block fanout: remaining blocks outside loops, and
+    * blocks inside the active loop while processing loop bodies. */
+   const uint16_t *rem_use_blks;
+   const uint16_t *cur_loop_use_blks;
+   const BITSET_WORD *cur_loop_used;
 };
 
 static inline struct spill_block *
@@ -2100,6 +2114,34 @@ static agx_cursor agx_before_instr_logical(const agx_context *ctx,
  */
 #define AGX_SPILL_FAR_CLEAN_FACTOR 3u
 #define AGX_SPILL_INLOOP_FAR_CLEAN_MIN_DIST 64u
+#define AGX_SPILL_FANOUT_MIN     4u
+#define AGX_SPILL_FANOUT_MAX_DIV 4u
+
+static inline unsigned
+effective_use_fanout(const struct spill_ctx *ctx, unsigned v, dist_t raw_dist)
+{
+   if (ctx->remat_only || v >= ctx->n || ctx->remat[v] || raw_dist == 0 ||
+       raw_dist >= DIST_INFINITY)
+      return 1u;
+
+   const struct spill_block *sb = &ctx->blocks[ctx->block->index];
+   if (sb->in_loop) {
+      if (raw_dist >= AGX_SPILL_LOOP_EXIT_PENALTY)
+         return 1u;
+      return ctx->cur_loop_use_blks ? ctx->cur_loop_use_blks[v] : 1u;
+   }
+
+   return ctx->rem_use_blks ? ctx->rem_use_blks[v] : 1u;
+}
+
+static inline dist_t
+scale_dist_by_fanout(dist_t dist, unsigned fanout)
+{
+   if (fanout < AGX_SPILL_FANOUT_MIN || dist == 0 || dist >= DIST_INFINITY)
+      return dist;
+   const unsigned div = MIN2(fanout / 2u, AGX_SPILL_FANOUT_MAX_DIV);
+   return MAX2((dist_t)1u, dist / div);
+}
 
 static void
 promote_far_clean_evictions(struct spill_ctx *ctx,
@@ -2127,8 +2169,10 @@ promote_far_clean_evictions(struct spill_ctx *ctx,
            in_loop ? AGX_SPILL_INLOOP_FAR_CLEAN_MIN_DIST : 0u);
    for (unsigned i = 0; i < n; ++i) {
       struct candidate *c = &candidates[i];
+      const dist_t raw_dist = ctx->next_uses[c->node] - ctx->ip;
       if (c->tier == 0 && c->dist > far && c->dist < DIST_INFINITY &&
           BITSET_TEST(ctx->S, c->node) &&
+          effective_use_fanout(ctx, c->node, raw_dist) < AGX_SPILL_FANOUT_MIN &&
           (in_loop ||
            !(ctx->used_in_loop && BITSET_TEST(ctx->used_in_loop, c->node))))
          c->tier = 1;
@@ -2171,14 +2215,23 @@ limit(struct spill_ctx *ctx, agx_instr *I, unsigned m)
        * unspilled value is kept over an already-spilled value whose next use
        * is only slightly closer. Cap below DIST_INFINITY so live values never
        * appear dead to the eviction loop below.
+       *
+       * Values read across many distinct blocks (high use-block fanout) incur
+       * repeated reload traffic whenever evicted and reloaded at each use;
+       * scale their effective eviction distance down after applying any clean
+       * eviction bias so single-use values are evicted ahead of them.
        */
       const struct spill_block *sb = spill_block(ctx, ctx->block);
+      const unsigned fanout =
+         (tier == 0) ? effective_use_fanout(ctx, i, raw_dist) : 1u;
       if (!ctx->remat_only &&
           (tier == 0 || (is_agx3(ctx) && sb->in_loop && tier == 2)) &&
           BITSET_TEST(ctx->S, i) && raw_dist > 0 && raw_dist < DIST_INFINITY) {
          dist = MIN2(dist_sum(raw_dist, AGX_SPILL_CLEAN_EVICT_BIAS),
                      DIST_INFINITY - 1);
       }
+      if (fanout >= AGX_SPILL_FANOUT_MIN)
+         dist = scale_dist_by_fanout(dist, fanout);
 
       candidates[j++] = (struct candidate){
          .node = i,
@@ -2987,6 +3040,31 @@ min_algorithm(struct spill_ctx *ctx)
          continue;
       }
 
+      if (ctx->dry_gpr_hits) {
+         const uint16_t hit_w =
+            sblock->loop_depth > ctx->dry_hdr_loop_depth ? 2u : 1u;
+         agx_foreach_ssa_src(I, s) {
+            unsigned node = I->src[s].value;
+            if (node >= ctx->n || !BITSET_TEST(ctx->W, node))
+               continue;
+            bool dup = false;
+            for (unsigned prev = 0; prev < s; ++prev) {
+               if (I->src[prev].type == AGX_INDEX_NORMAL &&
+                   I->src[prev].value == node) {
+                  dup = true;
+                  break;
+               }
+            }
+            if (dup)
+               continue;
+            if (!BITSET_TEST(ctx->S, node) ||
+                (ctx->dry_evicted && !BITSET_TEST(ctx->dry_evicted, node))) {
+               uint32_t sum = (uint32_t)ctx->dry_gpr_hits[node] + hit_w;
+               ctx->dry_gpr_hits[node] = (uint16_t)MIN2(sum, UINT16_MAX);
+            }
+         }
+      }
+
       /* Any source that is not in W needs to be reloaded. Gather the set R of
        * such values.
        */
@@ -3511,22 +3589,52 @@ loop_room_for_live_through(struct spill_ctx *ctx, const BITSET_WORD **out_used)
       last = MAX2(last, (*pred)->index);
    }
 
+   /* Mark values read by non-PHI instructions inside [header, last], then
+    * propagate demand backwards through in-loop PHIs. Pure loop-carried PHI
+    * webs that are only conditionally updated in the loop and read after loop
+    * exit stay out of `used`, so under register pressure they are treated as
+    * live-through instead of crowding out active loop values in W_entry(header).
+    */
    agx_foreach_block_from(ctx->shader, header, block) {
       if (block->index > last)
          break;
 
       agx_foreach_instr_in_block(block, I) {
+         if (I->op == AGX_OPCODE_PHI)
+            continue;
          agx_foreach_ssa_src(I, s) {
-            /* Header phis read their entry sources before the loop */
-            if (I->op == AGX_OPCODE_PHI && block == header) {
-               agx_block **pred = util_dynarray_element(
-                  &header->predecessors, agx_block *, s);
-               if ((*pred)->index < header->index)
-                  continue;
-            }
-
             if (I->src[s].value < ctx->n)
                BITSET_SET(used, I->src[s].value);
+         }
+      }
+   }
+
+   bool phi_changed = true;
+   while (phi_changed) {
+      phi_changed = false;
+      agx_foreach_block_from(ctx->shader, header, block) {
+         if (block->index > last)
+            break;
+
+         agx_foreach_phi_in_block(block, I) {
+            unsigned dst = I->dest[0].value;
+            if (dst >= ctx->n || !BITSET_TEST(used, dst))
+               continue;
+
+            agx_foreach_ssa_src(I, s) {
+               /* Header phis read their entry sources before the loop */
+               if (block == header) {
+                  agx_block **pred = util_dynarray_element(
+                     &header->predecessors, agx_block *, s);
+                  if ((*pred)->index < header->index)
+                     continue;
+               }
+               unsigned sv = I->src[s].value;
+               if (sv < ctx->n && !BITSET_TEST(used, sv)) {
+                  BITSET_SET(used, sv);
+                  phi_changed = true;
+               }
+            }
          }
       }
    }
@@ -3634,10 +3742,16 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
 
    foreach_next_use(&sb->next_use_in, i, dist) {
       assert(j < nP);
+      const uint8_t tier = candidate_eviction_tier(ctx, i, dist, true);
+      dist_t eff_dist = dist;
+      if (tier == 0) {
+         const unsigned fanout = effective_use_fanout(ctx, i, dist);
+         eff_dist = scale_dist_by_fanout(dist, fanout);
+      }
       candidates[j++] = (struct candidate){
          .node = i,
-         .dist = dist,
-         .tier = candidate_eviction_tier(ctx, i, dist, true),
+         .dist = eff_dist,
+         .tier = tier,
       };
    }
 
@@ -3678,37 +3792,53 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
 
    /* Take as much as we can, values read in the loop first */
    unsigned through = 0;
-   for (unsigned pass = 0; pass < (used ? 2 : 1); ++pass) {
-      for (unsigned i = 0; i < j; ++i) {
-         unsigned node = candidates[i].node;
-         unsigned comps = node_size(ctx, node);
+   for (unsigned pref = ctx->hdr_prefer ? 0 : 1; pref < 2; ++pref) {
+      for (unsigned pass = 0; pass < (used ? 2 : 1); ++pass) {
+         for (unsigned i = 0; i < j; ++i) {
+            unsigned node = candidates[i].node;
+            unsigned comps = node_size(ctx, node);
 
-         if (used && BITSET_TEST(used, node) != (pass == 0))
-            continue;
+            if (ctx->hdr_prefer &&
+                BITSET_TEST(ctx->hdr_prefer, node) != (pref == 0))
+               continue;
 
-         if (used && pass == 1) {
-            if (pre_W && !ctx->remat[node] && !BITSET_TEST(pre_W, node) &&
+            if (used && BITSET_TEST(used, node) != (pass == 0))
+               continue;
+
+            if (used && pass == 1) {
+               if (pre_W && !ctx->remat[node] && !BITSET_TEST(pre_W, node) &&
+                   !keep_in_registers(ctx, node))
+                  continue;
+
+               if (through + comps > room)
+                  continue;
+            }
+
+            if (ctx->hdr_keep && !BITSET_TEST(ctx->hdr_keep, node) &&
                 !keep_in_registers(ctx, node))
                continue;
 
-            if (through + comps > room)
-               continue;
+            const bool drop_loop_through_repeat =
+               ctx->allow_remat_only_repeat && candidates[i].tier >= 1 &&
+               is_source_free_repeat_load(ctx, node, candidates[i].dist) >= 1;
+            if ((ctx->nW + comps) <= ctx->k ||
+                (keep_in_registers(ctx, node) && !drop_loop_through_repeat)) {
+               if (used && pass == 1)
+                  through += comps;
+               insert_W(ctx, node);
+               sb->W_entry[sb->nW_entry++] = node;
+            }
          }
+      }
+   }
 
-         if (ctx->hdr_keep && !BITSET_TEST(ctx->hdr_keep, node) &&
-             !keep_in_registers(ctx, node))
-            continue;
-
-         const bool drop_loop_through_repeat =
-            ctx->allow_remat_only_repeat && candidates[i].tier >= 1 &&
-            is_source_free_repeat_load(ctx, node, candidates[i].dist) >= 1;
-         if ((ctx->nW + comps) <= ctx->k ||
-             (keep_in_registers(ctx, node) && !drop_loop_through_repeat)) {
-            if (used && pass == 1)
-               through += comps;
-            insert_W(ctx, node);
-            sb->W_entry[sb->nW_entry++] = node;
-         }
+   if (ctx->dry_evicted && ctx->dry_hdr_block && block != ctx->dry_hdr_block &&
+       pre_W) {
+      unsigned v;
+      BITSET_FOREACH_SET(v, pre_W, ctx->n) {
+         if (!BITSET_TEST(ctx->W, v) &&
+             u_sparse_bitset_test(&block->live_in, v))
+            BITSET_SET(ctx->dry_evicted, v);
       }
    }
 
@@ -3798,6 +3928,11 @@ compute_w_entry(struct spill_ctx *ctx)
    for (unsigned i = 0; i < j; ++i) {
       candidates[i].tier = candidate_eviction_tier(
          ctx, candidates[i].node, candidates[i].dist, true);
+      if (candidates[i].tier == 0) {
+         const unsigned fanout =
+            effective_use_fanout(ctx, candidates[i].node, candidates[i].dist);
+         candidates[i].dist = scale_dist_by_fanout(candidates[i].dist, fanout);
+      }
    }
 
    bool has_body_instr = false;
@@ -3885,8 +4020,12 @@ compute_w_entry(struct spill_ctx *ctx)
        * spilled-phi cascades across nested if/switch ladders without
        * displacing any resident live-in.
        */
+      const bool phi_unused_in_loop =
+         sb->in_loop && ctx->cur_loop_used && I->dest[0].value < ctx->n &&
+         !BITSET_TEST(ctx->cur_loop_used, I->dest[0].value);
       const bool spare_merge_phi =
          !all_found && !ctx->remat_only && dist >= sb->cycles &&
+         !phi_unused_in_loop &&
          ((!has_body_instr && !sb->in_loop) ||
           (sb->in_loop && dist < AGX_SPILL_LOOP_EXIT_PENALTY)) &&
          n_needs_store >= n_missing;
@@ -3894,9 +4033,11 @@ compute_w_entry(struct spill_ctx *ctx)
           !spare_merge_phi)
          continue;
 
+      const unsigned phi_fanout =
+         effective_use_fanout(ctx, I->dest[0].value, dist);
       candidates[j++] = (struct candidate){
          .node = I->dest[0].value,
-         .dist = dist,
+         .dist = scale_dist_by_fanout(dist, phi_fanout),
          .tier = spare_merge_phi ? 6 : 0,
       };
    }
@@ -3918,6 +4059,56 @@ compute_w_entry(struct spill_ctx *ctx)
    assert((ctx->nW <= ctx->k ||
            (ctx->remat_only && ctx->nW <= AGX_NUM_REGS)) &&
           "invariant");
+
+   if (ctx->dry_evicted) {
+      agx_foreach_predecessor(ctx->block, P) {
+         struct spill_block *sp = spill_block(ctx, *P);
+         for (unsigned i = 0; i < sp->nW_exit; ++i) {
+            unsigned v = sp->W_exit[i];
+            if (v < ctx->n && !BITSET_TEST(ctx->W, v) &&
+                u_sparse_bitset_test(&ctx->block->live_in, v))
+               BITSET_SET(ctx->dry_evicted, v);
+         }
+      }
+   }
+   if (ctx->dry_gpr_hits) {
+      const uint16_t hit_w =
+         sb->loop_depth > ctx->dry_hdr_loop_depth ? 2u : 1u;
+      agx_foreach_phi_in_block(ctx->block, I) {
+         unsigned dst = I->dest[0].value;
+         if (dst >= ctx->n || !BITSET_TEST(ctx->W, dst))
+            continue;
+         if (sb->in_loop && ctx->cur_loop_used &&
+             !BITSET_TEST(ctx->cur_loop_used, dst))
+            continue;
+         agx_foreach_predecessor(ctx->block, pred) {
+            agx_index src = I->src[agx_predecessor_index(ctx->block, *pred)];
+            if (src.type != AGX_INDEX_NORMAL || src.value >= ctx->n)
+               continue;
+            unsigned v = src.value;
+            struct spill_block *sp = spill_block(ctx, *pred);
+            bool in_w = false, in_s = false;
+            for (unsigned i = 0; i < sp->nW_exit; ++i) {
+               if (sp->W_exit[i] == v) {
+                  in_w = true;
+                  break;
+               }
+            }
+            if (!in_w)
+               continue;
+            for (unsigned i = 0; i < sp->nS_exit; ++i) {
+               if (sp->S_exit[i] == v) {
+                  in_s = true;
+                  break;
+               }
+            }
+            if (!in_s || (ctx->dry_evicted && !BITSET_TEST(ctx->dry_evicted, v))) {
+               uint32_t sum = (uint32_t)ctx->dry_gpr_hits[v] + hit_w;
+               ctx->dry_gpr_hits[v] = (uint16_t)MIN2(sum, UINT16_MAX);
+            }
+         }
+      }
+   }
 
    /* Restore touched freq[] and sfreq[] entries sparsely for the next block. */
    agx_foreach_predecessor(ctx->block, P) {
@@ -4032,6 +4223,7 @@ global_next_use_distances(agx_context *ctx, void *memctx,
    agx_foreach_block(ctx, block) {
       struct spill_block *sb = &blocks[block->index];
       sb->in_loop = loop_depth[block->index] != 0;
+      sb->loop_depth = (uint8_t)MIN2(loop_depth[block->index], 255u);
 
       init_next_uses(&sb->next_use_in, memctx);
       init_next_uses(&sb->next_use_out, memctx);
@@ -6031,6 +6223,79 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
    BITSET_WORD *hdr_dry_evicted =
       (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+   BITSET_WORD *hdr_pruned_orig =
+      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+   BITSET_WORD *hdr_phi_doomed =
+      (!remat_only && has_loop) ? rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n)) : NULL;
+   uint16_t *hdr_dry_gpr_hits =
+      (!remat_only && has_loop) ? rzalloc_array(memctx, uint16_t, n) : NULL;
+
+   /* Per-block unique non-PHI SSA use lists and global/per-loop use-block
+    * fanout counts. Used by eviction and entry-set heuristics to keep values
+    * read across many blocks resident ahead of single-use values. */
+   uint32_t *blk_uses_off = NULL;
+   uint32_t *blk_uses = NULL;
+   uint16_t *rem_use_blks = NULL;
+   if (!remat_only && n > 0 && ctx->num_blocks > 0) {
+      blk_uses_off = rzalloc_array(memctx, uint32_t, ctx->num_blocks + 1);
+      rem_use_blks = rzalloc_array(memctx, uint16_t, n);
+      uint32_t *seen_blk = rzalloc_array(memctx, uint32_t, n);
+      struct util_dynarray uses_arr = UTIL_DYNARRAY_INIT;
+
+      agx_foreach_block(ctx, blk) {
+         const uint32_t stamp = (uint32_t)blk->index + 1u;
+         blk_uses_off[blk->index] =
+            util_dynarray_num_elements(&uses_arr, uint32_t);
+         agx_foreach_instr_in_block(blk, I) {
+            if (I->op == AGX_OPCODE_PHI)
+               continue;
+            agx_foreach_ssa_src(I, s) {
+               uint32_t v = I->src[s].value;
+               if (v < n && seen_blk[v] != stamp) {
+                  seen_blk[v] = stamp;
+                  util_dynarray_append(&uses_arr, v);
+                  if (rem_use_blks[v] < UINT16_MAX)
+                     rem_use_blks[v]++;
+               }
+            }
+         }
+      }
+      const unsigned total_uses =
+         util_dynarray_num_elements(&uses_arr, uint32_t);
+      blk_uses_off[ctx->num_blocks] = total_uses;
+      if (total_uses > 0) {
+         blk_uses = ralloc_array(memctx, uint32_t, total_uses);
+         memcpy(blk_uses, util_dynarray_begin(&uses_arr),
+                total_uses * sizeof(uint32_t));
+      }
+      util_dynarray_fini(&uses_arr);
+      ralloc_free(seen_blk);
+      /* Propagate high downstream fanout backwards across forward merge PHIs
+       * so values feeding a heavily-used merge PHI stay resident on incoming
+       * edges rather than forcing the merge PHI to spill. */
+      agx_foreach_block_rev(ctx, blk) {
+         if (blk->loop_header)
+            continue;
+         agx_foreach_phi_in_block(blk, I) {
+            unsigned dst = I->dest[0].value;
+            if (dst >= n || rem_use_blks[dst] < AGX_SPILL_FANOUT_MIN)
+               continue;
+            agx_foreach_ssa_src(I, s) {
+               unsigned sv = I->src[s].value;
+               if (sv < n && rem_use_blks[sv] < rem_use_blks[dst])
+                  rem_use_blks[sv] = rem_use_blks[dst];
+            }
+         }
+      }
+   }
+
+   struct {
+      unsigned hdr;
+      unsigned last;
+      uint16_t *uses;
+   } loop_use_stack[32];
+   uint16_t *loop_use_bufs[32] = {NULL};
+   unsigned loop_use_depth = 0;
 
    /* On AGX3, prefer evicting source-free repeatable device_loads ahead of
     * values that must spill to scratch. Skip no-preamble vertex shaders (which
@@ -6210,13 +6475,54 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
       bool use_hdr_keep = false;
       if (hdr_keep && block->loop_header) {
          unsigned last = block->index;
+         agx_block *last_blk = block;
          bool has_backedge = false;
          agx_foreach_predecessor(block, P) {
             if ((*P)->index >= block->index) {
                has_backedge = true;
-               last = MAX2(last, (*P)->index);
+               if ((*P)->index > last) {
+                  last = (*P)->index;
+                  last_blk = *P;
+               }
             }
          }
+
+         if (has_backedge && blk_uses_off && loop_use_depth < ARRAY_SIZE(loop_use_stack)) {
+            if (!loop_use_bufs[loop_use_depth])
+               loop_use_bufs[loop_use_depth] = rzalloc_array(memctx, uint16_t, n);
+            uint16_t *l_uses = loop_use_bufs[loop_use_depth];
+            memset(l_uses, 0, n * sizeof(*l_uses));
+            for (unsigned bi = block->index; bi <= last; ++bi) {
+               for (unsigned ui = blk_uses_off[bi]; ui < blk_uses_off[bi + 1]; ++ui) {
+                  uint32_t v = blk_uses[ui];
+                  if (l_uses[v] < UINT16_MAX)
+                     l_uses[v]++;
+               }
+            }
+            agx_foreach_block_from_rev(ctx, last_blk, b_phi) {
+               if (b_phi->index <= block->index)
+                  break;
+               if (b_phi->loop_header)
+                  continue;
+               agx_foreach_phi_in_block(b_phi, I) {
+                  unsigned dst = I->dest[0].value;
+                  if (dst >= n || l_uses[dst] < AGX_SPILL_FANOUT_MIN)
+                     continue;
+                  agx_foreach_ssa_src(I, s) {
+                     unsigned sv = I->src[s].value;
+                     if (sv < n && l_uses[sv] < l_uses[dst])
+                        l_uses[sv] = l_uses[dst];
+                  }
+               }
+            }
+            loop_use_stack[loop_use_depth].hdr = block->index;
+            loop_use_stack[loop_use_depth].last = last;
+            loop_use_stack[loop_use_depth].uses = l_uses;
+            loop_use_depth++;
+         }
+
+         const uint16_t *active_loop_uses =
+            loop_use_depth > 0 ? loop_use_stack[loop_use_depth - 1].uses : NULL;
 
          /* Dry-run the loop body without mutating IR to see which values in
           * W_entry(header) actually survive to at least one backedge. Values
@@ -6225,6 +6531,9 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
           * evicted again before reuse.
           */
          if (has_backedge) {
+            memset(hdr_dry_evicted, 0, BITSET_BYTES(n));
+            memset(hdr_dry_gpr_hits, 0, n * sizeof(*hdr_dry_gpr_hits));
+
             agx_foreach_block_from(ctx, block, b2) {
                if (b2->index > last)
                   break;
@@ -6263,6 +6572,13 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
                   .allow_repeat_load_evict = allow_repeat_load_evict,
                   .allow_remat_only_repeat = allow_remat_only_repeat,
                   .dry_run = true,
+                  .dry_evicted = hdr_dry_evicted,
+                  .dry_gpr_hits = hdr_dry_gpr_hits,
+                  .dry_hdr_block = block,
+                  .dry_hdr_loop_depth = blocks[block->index].loop_depth,
+                  .rem_use_blks = rem_use_blks,
+                  .cur_loop_use_blks = active_loop_uses,
+                  .cur_loop_used = blocks[block->index].loop_used,
                };
                compute_w_entry(&dctx);
                compute_s_entry(&dctx);
@@ -6276,9 +6592,47 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
             memset(be_all_surv, 0, BITSET_BYTES(n));
             memset(hdr_phis, 0, BITSET_BYTES(n));
             memset(hdr_orig_surv, 0, BITSET_BYTES(n));
+            memset(hdr_pruned_orig, 0, BITSET_BYTES(n));
+            memset(hdr_phi_doomed, 0, BITSET_BYTES(n));
             agx_foreach_phi_in_block(block, phi) {
-               if (phi->dest[0].value < n)
-                  BITSET_SET(hdr_phis, phi->dest[0].value);
+               unsigned v = phi->dest[0].value;
+               if (v >= n)
+                  continue;
+               BITSET_SET(hdr_phis, v);
+
+               /* Identify header PHIs that are evicted inside the loop body
+                * before delivering useful GPR hits: pruning them from
+                * W_entry(header) avoids an immediate in-loop spill store plus
+                * backedge reload and frees header register slots for values
+                * that stay resident across the loop. */
+               if (BITSET_TEST(hdr_dry_evicted, v)) {
+                  bool be_src_in_w = false;
+                  agx_foreach_predecessor(block, P) {
+                     if ((*P)->index < block->index)
+                        continue;
+                     agx_index src =
+                        phi->src[agx_predecessor_index(block, *P)];
+                     if (src.type == AGX_INDEX_UNDEF)
+                        continue;
+                     if (src.type != AGX_INDEX_NORMAL || src.value >= n ||
+                         remat[src.value]) {
+                        be_src_in_w = true;
+                        break;
+                     }
+                     struct spill_block *psp = &blocks[(*P)->index];
+                     for (unsigned wi = 0; wi < psp->nW_exit; ++wi) {
+                        if (psp->W_exit[wi] == src.value) {
+                           be_src_in_w = true;
+                           break;
+                        }
+                     }
+                     if (be_src_in_w)
+                        break;
+                  }
+                  if (hdr_dry_gpr_hits[v] == 0 ||
+                      (hdr_dry_gpr_hits[v] == 1 && !be_src_in_w))
+                     BITSET_SET(hdr_phi_doomed, v);
+               }
             }
             bool first_be = true;
             agx_foreach_predecessor(block, P) {
@@ -6305,25 +6659,33 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
             }
 
             struct spill_block *hsb = &blocks[block->index];
+            bool pruned_hdr_phi = false;
             for (unsigned wi = 0; wi < hsb->nW_entry; ++wi) {
                unsigned v = hsb->W_entry[wi];
-               if (BITSET_TEST(be_surv, v) || BITSET_TEST(hdr_phis, v) ||
-                   remat[v]) {
+               const bool keep =
+                  BITSET_TEST(be_surv, v) || remat[v] ||
+                  (BITSET_TEST(hdr_phis, v) && !BITSET_TEST(hdr_phi_doomed, v));
+               if (keep) {
                   BITSET_SET(hdr_keep, v);
                   if (BITSET_TEST(be_surv, v))
                      BITSET_SET(hdr_orig_surv, v);
                } else {
                   use_hdr_keep = true;
+                  BITSET_SET(hdr_pruned_orig, v);
+                  if (BITSET_TEST(hdr_phis, v))
+                     pruned_hdr_phi = true;
                }
             }
 
             /* When pruning doomed W_entry values frees header slots, check
              * whether any loop-live-in value excluded from W_entry(header)
              * nevertheless survived in W_exit of every backedge (meaning it
-             * was reloaded every iteration and dropped at the backedge). Run a
-             * verified second dry run admitting those candidates and promote a
-             * candidate only if it stays resident across every backedge with
-             * zero in-loop eviction/reload and zero regression on already-
+             * was reloaded every iteration and dropped at the backedge). When
+             * evicted header PHIs were pruned, also test multi-block / backedge
+             * surviving loop-used live-ins that may now survive in the freed
+             * header room. Admit candidates in a verified second dry run and
+             * promote only values that stay resident across every backedge
+             * with zero in-loop eviction/reload and zero regression on already-
              * surviving header values.
              */
             bool has_promote_cand = false;
@@ -6336,6 +6698,18 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
                       u_sparse_bitset_test(&block->live_in, v)) {
                      BITSET_SET(hdr_cand_promote, v);
                      has_promote_cand = true;
+                  }
+               }
+               if (pruned_hdr_phi) {
+                  U_SPARSE_BITSET_FOREACH_SET(&block->live_in, lv) {
+                     if (lv < n && !BITSET_TEST(hdr_keep, lv) &&
+                         !BITSET_TEST(hdr_pruned_orig, lv) && !remat[lv] &&
+                         (!used_in_loop || BITSET_TEST(used_in_loop, lv)) &&
+                         (BITSET_TEST(be_surv, lv) ||
+                          (active_loop_uses && active_loop_uses[lv] >= 2))) {
+                        BITSET_SET(hdr_cand_promote, lv);
+                        has_promote_cand = true;
+                     }
                   }
                }
             }
@@ -6399,7 +6773,12 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
                      .allow_remat_only_repeat = allow_remat_only_repeat,
                      .dry_run = true,
                      .hdr_keep = (b2 == block) ? hdr_keep : NULL,
+                     .hdr_prefer = (b2 == block) ? hdr_orig_keep : NULL,
                      .dry_evicted = hdr_dry_evicted,
+                     .dry_hdr_block = block,
+                     .rem_use_blks = rem_use_blks,
+                     .cur_loop_use_blks = active_loop_uses,
+                     .cur_loop_used = blocks[block->index].loop_used,
                   };
                   compute_w_entry(&dctx);
                   compute_s_entry(&dctx);
@@ -6509,6 +6888,11 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          .must_live = must_live,
          .reject_loop_reload = reject_loop_reload,
          .hdr_keep = use_hdr_keep ? hdr_keep : NULL,
+         .rem_use_blks = rem_use_blks,
+         .cur_loop_use_blks =
+            loop_use_depth > 0 ? loop_use_stack[loop_use_depth - 1].uses : NULL,
+         .cur_loop_used =
+            loop_use_depth > 0 ? blocks[loop_use_stack[loop_use_depth - 1].hdr].loop_used : NULL,
       };
 
       compute_w_entry(&sctx);
@@ -6519,6 +6903,33 @@ agx_spill(agx_context *ctx, unsigned k, bool remat_only)
          ralloc_free(memctx);
          ctx->ra_failed = true;
          return;
+      }
+
+      if (blk_uses_off) {
+         if (loop_use_depth == 0) {
+            for (unsigned ui = blk_uses_off[block->index];
+                 ui < blk_uses_off[block->index + 1]; ++ui) {
+               uint32_t v = blk_uses[ui];
+               if (rem_use_blks[v] > 0)
+                  rem_use_blks[v]--;
+            }
+         } else {
+            while (loop_use_depth > 0 &&
+                   block->index >= loop_use_stack[loop_use_depth - 1].last) {
+               if (loop_use_depth == 1) {
+                  for (unsigned bi = loop_use_stack[0].hdr;
+                       bi <= loop_use_stack[0].last; ++bi) {
+                     for (unsigned ui = blk_uses_off[bi];
+                          ui < blk_uses_off[bi + 1]; ++ui) {
+                        uint32_t v = blk_uses[ui];
+                        if (rem_use_blks[v] > 0)
+                           rem_use_blks[v]--;
+                     }
+                  }
+               }
+               loop_use_depth--;
+            }
+         }
       }
    }
 
