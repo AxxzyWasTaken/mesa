@@ -42,11 +42,11 @@
 
 /* hk_rt_binary_serialize(): magic, version, UUID, binary key, stage and
  * group counts, stage mask, executable kind, stack sizes, the pipeline stack
- * size and then the groups, every field 4-byte aligned. */
+ * size, flags, and then the groups, every field 4-byte aligned. */
 #define BIN_MAGIC        0x42524b48u
 #define BIN_STAGES_B     (8 + VK_UUID_SIZE + 32)
 #define BIN_GROUPS_N_B   (BIN_STAGES_B + 4)
-#define BIN_GROUPS_B     (BIN_STAGES_B + 16 + sizeof(struct hk_rt_stack_sizes) + 4)
+#define BIN_GROUPS_B     (BIN_STAGES_B + 16 + sizeof(struct hk_rt_stack_sizes) + 8)
 
 enum { STAGE_RGEN, STAGE_RMISS, STAGE_RCHIT, STAGE_RAHIT, STAGE_COUNT };
 enum { GROUP_RGEN, GROUP_MISS, GROUP_HIT, GROUP_COUNT };
@@ -257,7 +257,7 @@ read32(const struct binary *b, size_t offset)
    return v;
 }
 
-/* The byte holding the stage enum in a v2 executable RT binary: after the
+/* The byte holding the stage enum in a v3 executable RT binary: after the
  * groups, each stage is serialized as a little-endian uint32_t mesa_shader_stage. */
 static size_t
 nir_stage_byte(const struct binary *b, unsigned stage)

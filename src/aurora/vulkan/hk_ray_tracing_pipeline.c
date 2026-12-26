@@ -7436,7 +7436,7 @@ hk_rt_binary_serialize(struct hk_device *dev,
    blob_write_bytes(blob, &pipeline->stack_sizes,
                     sizeof(pipeline->stack_sizes));
    blob_write_uint32(blob, pipeline->stack_size);
-   blob_write_uint8(blob, pipeline->cover_no_physical_writes ? 1u : 0u);
+   blob_write_uint32(blob, pipeline->cover_no_physical_writes ? 1u : 0u);
    blob_write_bytes(blob, pipeline->groups,
                     pipeline->group_count * sizeof(pipeline->groups[0]));
    for (uint32_t i = 0; i < pipeline->stage_count; ++i) {
@@ -7724,7 +7724,7 @@ hk_rt_binary_load(struct hk_device *dev, struct hk_ray_tracing_pipeline *pipelin
    blob_copy_bytes(&blob, &pipeline->stack_sizes,
                    sizeof(pipeline->stack_sizes));
    pipeline->stack_size = blob_read_uint32(&blob);
-   pipeline->cover_no_physical_writes = (blob_read_uint8(&blob) & 1u) != 0;
+   pipeline->cover_no_physical_writes = (blob_read_uint32(&blob) & 1u) != 0;
    pipeline->stages = calloc(stages, sizeof(pipeline->stages[0]));
    pipeline->groups = calloc(groups, sizeof(pipeline->groups[0]));
    if ((stages && !pipeline->stages) || (groups && !pipeline->groups)) {
