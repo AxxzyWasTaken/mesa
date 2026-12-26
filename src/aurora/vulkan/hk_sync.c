@@ -11867,14 +11867,51 @@ struct hk_sync_flushed_reset {
    struct hk_sync_deferred_reset entry;
 };
 
+static inline bool
+sync_prefix_covers_first(const struct hk_queue *queue,
+                         const uint32_t covered[HK_SYNC_NUM_SQ],
+                         const uint16_t barrier[HK_SYNC_NUM_SQ],
+                         const uint64_t prior[HK_SYNC_NUM_SQ])
+{
+   for (unsigned d = 0; d < HK_SYNC_NUM_SQ; ++d) {
+      if (covered[d] == 0)
+         continue;
+      const uint16_t b = barrier[d];
+      if (b != DRM_ASAHI_BARRIER_NONE && covered[d] <= b)
+         return true;
+      if (queue->sync.exact_prior &&
+          prior[d] >= queue->sync.submitted[d] + (uint64_t)covered[d])
+         return true;
+   }
+   return false;
+}
+
+static inline void
+sync_barrier_at_least_first(const struct hk_queue *queue,
+                            enum hk_sync_sq first_sq,
+                            uint16_t *barrier, uint64_t *prior)
+{
+   if (queue->sync.exact_prior) {
+      const uint64_t base = queue->sync.submitted[first_sq];
+      const uint64_t cur = MAX2(
+         *barrier != DRM_ASAHI_BARRIER_NONE ? base + (uint64_t)*barrier : 0,
+         *prior);
+      if (cur < base + 1) {
+         *barrier = 1;
+         *prior = 0;
+      }
+   } else {
+      barrier_at_least(queue, first_sq, barrier, prior, 1);
+   }
+}
+
 static void
 sync_finish_resolved_chain_and_prune(struct hk_queue *queue, bool chain,
                                      bool *seen_first,
                                      uint32_t covered[HK_SYNC_NUM_SQ],
                                      enum hk_sync_sq first_sq,
                                      struct hk_cs *cs,
-                                     struct hk_sync_resolved *r,
-                                     bool chain_first, bool first_cdm_is_flush)
+                                     struct hk_sync_resolved *r)
 {
    const unsigned sq = hk_sync_sq(cs);
    if (chain) {
@@ -11885,17 +11922,31 @@ sync_finish_resolved_chain_and_prune(struct hk_queue *queue, bool chain,
          *seen_first = true;
          covers = true;
       } else {
-         for (unsigned d = 0; d < HK_SYNC_NUM_SQ; ++d) {
-            const uint16_t b = r->barrier[d];
-            if (b != DRM_ASAHI_BARRIER_NONE && covered[d] != 0 &&
-                covered[d] <= b)
-               covers = true;
-         }
-         if (!covers) {
+         if (!sync_prefix_covers_first(queue, covered, r->barrier, r->prior)) {
             /* The first command is index 1 on its subqueue. */
-            r->barrier[first_sq] = 1;
-            covers = true;
+            sync_barrier_at_least_first(queue, first_sq, &r->barrier[first_sq],
+                                        &r->prior[first_sq]);
          }
+         if (cs->type != HK_CS_CDM && cs->m5_vertex_tps) {
+            r->barrier_ta[HK_SYNC_VDM] = r->barrier[HK_SYNC_VDM];
+            r->prior_ta[HK_SYNC_VDM] = r->prior[HK_SYNC_VDM];
+         }
+         if (cs->type != HK_CS_CDM &&
+             !sync_prefix_covers_first(queue, covered, r->barrier_ta,
+                                       r->prior_ta)) {
+            /* Order the vertex/tiling half after the first command without
+             * forcing it onto the whole render's later prefixes. Also ensure
+             * the whole render's first_sq prefix is at least 1 so barrier_ta
+             * never exceeds barrier and FRAGMENT_BARRIERS direct publication
+             * remains eligible when the whole render only covered command #1
+             * transitively via the other subqueue. */
+            sync_barrier_at_least_first(queue, first_sq,
+                                        &r->barrier_ta[first_sq],
+                                        &r->prior_ta[first_sq]);
+            sync_barrier_at_least_first(queue, first_sq, &r->barrier[first_sq],
+                                        &r->prior[first_sq]);
+         }
+         covers = true;
       }
 
       if (covers && covered[sq] == 0)
@@ -11918,16 +11969,12 @@ sync_finish_resolved_chain_and_prune(struct hk_queue *queue, bool chain,
    }
 
    /* A render's vertex half may wait for less than its fragment half
-    * only when the kernel orders the halves separately and nothing
-    * above raised the whole render's fields afterwards (the
-    * first-command chain only touches barrier[]; tile hazards raise
-    * both halves): recompute, and keep the vertex half at least as
-    * strict as before. */
+    * whenever the kernel orders the halves separately. Both the first-command
+    * chain above and tile hazards maintain both halves independently, so
+    * ta_split stays intact across prepended flushes, timestamp carriers, and
+    * legacy input-sync chains. */
    r->ta_split = false;
-   if (cs->type != HK_CS_CDM && (chain_first || first_cdm_is_flush)) {
-      memcpy(r->barrier_ta, r->barrier, sizeof(r->barrier_ta));
-      memcpy(r->prior_ta, r->prior, sizeof(r->prior_ta));
-   } else if (cs->type != HK_CS_CDM) {
+   if (cs->type != HK_CS_CDM) {
       if (cs->m5_vertex_tps) {
          r->barrier_ta[HK_SYNC_VDM] = r->barrier[HK_SYNC_VDM];
          r->prior_ta[HK_SYNC_VDM] = r->prior[HK_SYNC_VDM];
@@ -11945,8 +11992,7 @@ sync_flush_deferred_slot(struct hk_queue *queue, struct submit_state *ss,
                          uint8_t defer_order[HK_HEAP_SLOTS],
                          unsigned *defer_count, unsigned hs, bool chain,
                          bool *seen_first, uint32_t covered[HK_SYNC_NUM_SQ],
-                         enum hk_sync_sq first_sq, bool chain_first,
-                         bool first_cdm_is_flush, struct hk_cs *before_cs,
+                         enum hk_sync_sq first_sq, struct hk_cs *before_cs,
                          struct util_dynarray *flushed_in_cb)
 {
    struct hk_sync_deferred_reset *d = &deferred[hs];
@@ -11971,8 +12017,7 @@ sync_flush_deferred_slot(struct hk_queue *queue, struct submit_state *ss,
       util_dynarray_append(flushed_in_cb, f);
    } else {
       sync_finish_resolved_chain_and_prune(queue, chain, seen_first, covered,
-                                           first_sq, d->cs, &d->res,
-                                           chain_first, first_cdm_is_flush);
+                                           first_sq, d->cs, &d->res);
       *d->slot_ptr = d->res;
       if (d->out_ptr && !d->simultaneous)
          *d->out_ptr = d->res;
@@ -12210,8 +12255,7 @@ resolve_submit_general(struct hk_queue *queue,
          while (defer_count)
             sync_flush_deferred_slot(queue, &ss, deferred, defer_order,
                                      &defer_count, defer_order[0], chain,
-                                     &seen_first, covered, first_sq,
-                                     chain_first, first_cdm_is_flush, NULL,
+                                     &seen_first, covered, first_sq, NULL,
                                      NULL);
       }
 
@@ -12239,8 +12283,7 @@ resolve_submit_general(struct hk_queue *queue,
                if (deferred[hs].cs)
                   sync_flush_deferred_slot(queue, &ss, deferred, defer_order,
                                            &defer_count, hs, chain, &seen_first,
-                                           covered, first_sq, chain_first,
-                                           first_cdm_is_flush, cs,
+                                           covered, first_sq, cs,
                                            &flushed_in_cb);
             }
          }
@@ -12251,8 +12294,7 @@ resolve_submit_general(struct hk_queue *queue,
                    cs->sync.dep_ta[HK_SYNC_CDM].cut == deferred[hs].cs) {
                   sync_flush_deferred_slot(queue, &ss, deferred, defer_order,
                                            &defer_count, hs, chain, &seen_first,
-                                           covered, first_sq, chain_first,
-                                           first_cdm_is_flush, cs,
+                                           covered, first_sq, cs,
                                            &flushed_in_cb);
                } else {
                   j++;
@@ -12264,8 +12306,7 @@ resolve_submit_general(struct hk_queue *queue,
             if (deferred[hs].cs)
                sync_flush_deferred_slot(queue, &ss, deferred, defer_order,
                                         &defer_count, hs, chain, &seen_first,
-                                        covered, first_sq, chain_first,
-                                        first_cdm_is_flush, cs, &flushed_in_cb);
+                                        covered, first_sq, cs, &flushed_in_cb);
          }
 
          struct hk_sync_resolved tmp_res;
@@ -12752,8 +12793,7 @@ resolve_submit_general(struct hk_queue *queue,
                break;
             sync_finish_resolved_chain_and_prune(queue, chain, &seen_first,
                                                  covered, first_sq, f->entry.cs,
-                                                 &f->entry.res, chain_first,
-                                                 first_cdm_is_flush);
+                                                 &f->entry.res);
             *f->entry.slot_ptr = f->entry.res;
             if (f->entry.out_ptr && !f->entry.simultaneous)
                *f->entry.out_ptr = f->entry.res;
@@ -12817,8 +12857,7 @@ resolve_submit_general(struct hk_queue *queue,
                              alias_att_bloom_stale);
 
          sync_finish_resolved_chain_and_prune(queue, chain, &seen_first,
-                                              covered, first_sq, cs, r,
-                                              chain_first, first_cdm_is_flush);
+                                              covered, first_sq, cs, r);
 
          if (out) {
             if (!simultaneous)
@@ -12831,8 +12870,7 @@ resolve_submit_general(struct hk_queue *queue,
    while (defer_count) {
       sync_flush_deferred_slot(queue, &ss, deferred, defer_order, &defer_count,
                                defer_order[0], chain, &seen_first, covered,
-                               first_sq, chain_first, first_cdm_is_flush, NULL,
-                               NULL);
+                               first_sq, NULL, NULL);
    }
    util_dynarray_fini(&flushed_in_cb);
 
@@ -13079,6 +13117,15 @@ hk_sync_strip_host_qcopies(
                                            &sync->prior_ta[HK_SYNC_CDM],
                                            prior_base[HK_SYNC_CDM], map,
                                            old_cdm);
+                  if (cs->m5_vertex_tps) {
+                     sync->barrier_ta[HK_SYNC_VDM] = sync->barrier[HK_SYNC_VDM];
+                     sync->prior_ta[HK_SYNC_VDM] = sync->prior[HK_SYNC_VDM];
+                  }
+                  sync->ta_split =
+                     sync->barrier_ta[HK_SYNC_VDM] != sync->barrier[HK_SYNC_VDM] ||
+                     sync->prior_ta[HK_SYNC_VDM] != sync->prior[HK_SYNC_VDM] ||
+                     sync->barrier_ta[HK_SYNC_CDM] != sync->barrier[HK_SYNC_CDM] ||
+                     sync->prior_ta[HK_SYNC_CDM] != sync->prior[HK_SYNC_CDM];
                } else {
                   memcpy(sync->barrier_ta, sync->barrier,
                          sizeof(sync->barrier_ta));
@@ -13288,6 +13335,15 @@ hk_sync_strip_fused_copy_vdms(
                   sync_remap_vdm_ref_strip(&sync->barrier_ta[HK_SYNC_VDM],
                                            &sync->prior_ta[HK_SYNC_VDM],
                                            base_vdm, vdm_map, old_vdm);
+                  if (cs->m5_vertex_tps) {
+                     sync->barrier_ta[HK_SYNC_VDM] = sync->barrier[HK_SYNC_VDM];
+                     sync->prior_ta[HK_SYNC_VDM] = sync->prior[HK_SYNC_VDM];
+                  }
+                  sync->ta_split =
+                     sync->barrier_ta[HK_SYNC_VDM] != sync->barrier[HK_SYNC_VDM] ||
+                     sync->prior_ta[HK_SYNC_VDM] != sync->prior[HK_SYNC_VDM] ||
+                     sync->barrier_ta[HK_SYNC_CDM] != sync->barrier[HK_SYNC_CDM] ||
+                     sync->prior_ta[HK_SYNC_CDM] != sync->prior[HK_SYNC_CDM];
                } else {
                   memcpy(sync->barrier_ta, sync->barrier,
                          sizeof(sync->barrier_ta));
@@ -14058,6 +14114,10 @@ hk_sync_absorb_bare_stamp_carriers_ex(
                                            &sync->prior_ta[HK_SYNC_CDM],
                                            prior_base[HK_SYNC_CDM], map,
                                            old_cdm);
+                  if (cs->m5_vertex_tps) {
+                     sync->barrier_ta[HK_SYNC_VDM] = sync->barrier[HK_SYNC_VDM];
+                     sync->prior_ta[HK_SYNC_VDM] = sync->prior[HK_SYNC_VDM];
+                  }
                   sync->ta_split =
                      sync->barrier_ta[HK_SYNC_VDM] != sync->barrier[HK_SYNC_VDM] ||
                      sync->prior_ta[HK_SYNC_VDM] != sync->prior[HK_SYNC_VDM] ||
