@@ -315,8 +315,6 @@ bool hk_g17p_storage_cmd_is_clean(const struct hk_g17p_storage_cmd_state *st,
 void hk_g17p_storage_cmd_evict_alias_va(struct hk_cmd_buffer *cmd,
                                         uint64_t va_lo, uint64_t va_hi,
                                         const struct hk_image *keep_image);
-void hk_g17p_storage_cmd_evict_clean_alias(struct hk_cmd_buffer *cmd,
-                                           const struct hk_image *image);
 void hk_g17p_storage_cmd_note_barrier(struct hk_cmd_buffer *cmd,
                                       const VkDependencyInfo *info);
 void hk_g17p_storage_cmd_note_initial_transition(struct hk_cmd_buffer *cmd,
