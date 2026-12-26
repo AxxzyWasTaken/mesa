@@ -556,14 +556,13 @@ struct hk_meta_sparse_buffer_copy_key {
 
 struct hk_meta_sparse_buffer_copy_info {
    uint64_t src_addr;
-   uint64_t src_nonresident_addr;
    uint64_t dst_addr;
    uint64_t map_addr;
    uint64_t resource_base;
    uint32_t size;
    uint32_t page_count;
 };
-static_assert(sizeof(struct hk_meta_sparse_buffer_copy_info) == 48,
+static_assert(sizeof(struct hk_meta_sparse_buffer_copy_info) == 40,
               "sparse buffer copy push data must be tightly packed");
 
 static nir_def *
@@ -608,9 +607,6 @@ build_sparse_buffer_copy_shader(const struct hk_device *dev,
    nir_def *offset = nir_u2u64(&b, offset32);
    nir_def *src_addr = hk_load_sparse_buffer_copy_info(
       &b, 64, offsetof(struct hk_meta_sparse_buffer_copy_info, src_addr));
-   nir_def *src_nonresident_addr = hk_load_sparse_buffer_copy_info(
-      &b, 64,
-      offsetof(struct hk_meta_sparse_buffer_copy_info, src_nonresident_addr));
    nir_def *dst_addr = hk_load_sparse_buffer_copy_info(
       &b, 64, offsetof(struct hk_meta_sparse_buffer_copy_info, dst_addr));
    nir_def *map_addr = hk_load_sparse_buffer_copy_info(
@@ -644,7 +640,7 @@ build_sparse_buffer_copy_shader(const struct hk_device *dev,
                      1),
                   0));
    nir_def *load_addr = nir_bcsel(
-      &b, resident, access_addr, nir_iadd(&b, src_nonresident_addr, offset));
+      &b, resident, access_addr, nir_imm_int64(&b, AGX_ZERO_PAGE_ADDRESS));
    nir_def *data = nir_load_global(&b, components, bit_size, load_addr,
                                    .align_mul = bit_size / 8);
    nir_store_global(&b, data, nir_iadd(&b, dst_addr, offset),
@@ -706,11 +702,11 @@ hk_g17p_sparse_buffer_copy(struct hk_cmd_buffer *cmd,
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    assert(agx_chip_agx3_path(dev->dev.chip) && src_buffer->sparse_map);
 
-   /* Resident writes use the primary VA while nonresident reads must use the
-    * zero-page shadow. Read the live map in the copy shader so a sparse bind
-    * submitted after command-buffer recording still affects this copy. */
-   uint64_t src_nonresident_addr = agx_rw_addr_to_ro(&dev->dev, src_addr);
-   uint64_t align = src_addr | src_nonresident_addr | dst_addr | size;
+   /* Resident reads use the primary VA while nonresident reads substitute the
+    * fixed zero page directly without relying on an RO shadow mapping. Read
+    * the live map in the copy shader so a sparse bind submitted after
+    * command-buffer recording still affects this copy. */
+   uint64_t align = src_addr | dst_addr | size;
    assert(align != 0);
 
    const struct hk_meta_sparse_buffer_copy_key key = {
@@ -741,7 +737,6 @@ hk_g17p_sparse_buffer_copy(struct hk_cmd_buffer *cmd,
    while (size) {
       const struct hk_meta_sparse_buffer_copy_info args = {
          .src_addr = src_addr,
-         .src_nonresident_addr = src_nonresident_addr,
          .dst_addr = dst_addr,
          .map_addr = hk_buffer_sparse_map_addr(src_buffer) +
                      sizeof(struct hk_sparse_buffer_map_header),
@@ -758,7 +753,6 @@ hk_g17p_sparse_buffer_copy(struct hk_cmd_buffer *cmd,
       disp->CmdDispatch(command_buffer, workgroups, 1, 1);
 
       src_addr += args.size;
-      src_nonresident_addr += args.size;
       dst_addr += args.size;
       size -= args.size;
    }

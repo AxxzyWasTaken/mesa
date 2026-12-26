@@ -8912,6 +8912,7 @@ hk_2d_stencil_validate_dispatch(const struct hk_device *dev,
    const bool alias_free =
       p_atomic_read(&dev->va_alias_resources) == 0 &&
       p_atomic_read(&dev->alias_live) == 0 &&
+      p_atomic_read(&dev->sparse_alias.active_objects) == 0 &&
       !hk_cdm_alias_scope(dev);
 
    return hk_2d_stencil_validate_dispatch_core(

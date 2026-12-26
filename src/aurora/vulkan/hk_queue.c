@@ -2263,6 +2263,7 @@ struct hk_bind_builder {
    struct agx_va *va;
    struct hk_buffer *buffer;
    struct hk_image *image;
+   bool single_va;
 
    /* State */
    struct hk_device_memory *mem;
@@ -2286,6 +2287,7 @@ hk_bind_builder(struct hk_device *dev, struct vk_object_base *obj_base,
       .va = va,
       .buffer = buffer,
       .image = image,
+      .single_va = buffer && hk_buffer_single_va_sparse(dev, buffer),
    };
 
    b.binds = UTIL_DYNARRAY_INIT;
@@ -2336,11 +2338,11 @@ hk_flush_bind(struct hk_bind_builder *b)
 
    util_dynarray_append(&b->binds, op);
 
-   /* Single-VA binding-only sparse buffers on soft-fault chips route both RW
-    * and RO accesses through the primary VA (hk_buffer_address_sparse_ro()),
-    * so the read-only shadow mapping is never addressed. Skip it to make that
-    * true by construction and halve the VM_BIND op count. */
-   if (b->buffer && hk_buffer_single_va_sparse(b->dev, b->buffer))
+   /* Single-VA sparse buffers on soft-fault chips route both RW and RO
+    * accesses through the primary VA (hk_buffer_address_sparse_ro()), so the
+    * read-only shadow mapping is not populated until lazy promotion. Skip it
+    * to avoid creating an internal VA alias and halve the VM_BIND op count. */
+   if (b->single_va)
       return VK_SUCCESS;
 
    /* Shadow a read-only mapping to the upper half */
@@ -2370,12 +2372,13 @@ hk_sparse_buffer_map_commit(struct hk_bind_builder *b)
    struct drm_asahi_gem_bind_op *ops = b->binds.data;
    const unsigned count = util_dynarray_num_elements(
       &b->binds, struct drm_asahi_gem_bind_op);
-   assert((count % 2) == 0);
+   const unsigned stride = b->single_va ? 1u : 2u;
+   assert((count % stride) == 0);
 
    uint64_t dirty_first = UINT64_MAX;
    uint64_t dirty_end = 0;
 
-   for (unsigned i = 0; i < count; i += 2) {
+   for (unsigned i = 0; i < count; i += stride) {
       const struct drm_asahi_gem_bind_op *op = &ops[i];
       assert(op->addr >= b->va->addr);
       const uint64_t first = (op->addr - b->va->addr) / AIL_PAGESIZE;
@@ -2580,10 +2583,25 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
                              const VkSparseBufferMemoryBindInfo *bind)
 {
    VK_FROM_HANDLE(hk_buffer, buffer, bind->buffer);
+   const bool lock_ro = buffer->ro_shadow_lock_init;
+   if (lock_ro)
+      simple_mtx_lock(&buffer->ro_shadow_lock);
 
    bool deferred_alias_drop = false;
-   if (buffer->sparse_alias_tracked) {
-      hk_sparse_alias_bind_buffer(device, buffer, bind, &deferred_alias_drop);
+   bool tracked = buffer->sparse_alias_tracked;
+   if (tracked) {
+      if (!hk_sparse_alias_bind_buffer(device, buffer, bind,
+                                       &deferred_alias_drop)) {
+         if (lock_ro && !__atomic_load_n(&buffer->ro_shadow_active,
+                                         __ATOMIC_RELAXED)) {
+            VkResult prom = hk_buffer_ensure_ro_shadow_locked(device, buffer);
+            if (prom != VK_SUCCESS) {
+               simple_mtx_unlock(&buffer->ro_shadow_lock);
+               return prom;
+            }
+            tracked = false;
+         }
+      }
    }
 
    struct hk_bind_builder b =
@@ -2604,7 +2622,7 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
 
    VkResult result = hk_bind_builder_finish(&b);
 
-   if (buffer->sparse_alias_tracked) {
+   if (tracked) {
       if (result == VK_SUCCESS) {
          if (deferred_alias_drop)
             hk_sparse_alias_commit_drop(device);
@@ -2612,6 +2630,9 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
          hk_sparse_alias_mark_overflow(device, deferred_alias_drop);
       }
    }
+
+   if (lock_ro)
+      simple_mtx_unlock(&buffer->ro_shadow_lock);
    return result;
 }
 

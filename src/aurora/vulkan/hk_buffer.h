@@ -73,6 +73,11 @@ struct hk_buffer {
    /** True when tracked per-page in dev->sparse_alias instead of raising
     * HK_ALIAS_CAUSE_SPARSE unconditionally at creation. */
    bool sparse_alias_tracked;
+   /** Lazy read-only shadow state for single-VA SPARSE_RESIDENCY_BIT buffers
+    * on soft-fault chips with dynamic host-alias tracking. */
+   bool ro_shadow_active;
+   bool ro_shadow_lock_init;
+   simple_mtx_t ro_shadow_lock;
    struct hk_sparse_va_table sparse_va_table;
 
    /* Live non-sparse buffer VA interval tracking on va_bind_mem->buffer_va_binds
@@ -328,20 +333,43 @@ hk_device_lazy_sparse_bda(const struct agx_device *dev)
    return hk_chip_lazy_sparse_bda(dev->chip) || agx_sparse_map_scheme(dev);
 }
 
-/* Binding-only sparse buffers on soft-fault chips (G17P / M5) leave unbound
- * primary pages unmapped (hardware zero-read / dropped-write) and have no
- * residency bitmap or capture/replay alias, so reads and writes can both use
- * the single primary VA without introducing an internal RW/RO VA alias. */
+/* Sparse buffers on soft-fault chips (G17P / M5 / G18G) leave unbound primary
+ * pages unmapped (hardware zero-read / dropped-write), so shader and meta
+ * reads can use the single primary VA without creating an internal RW/RO VA
+ * alias. Binding-only buffers stay single-VA for life; residency buffers with
+ * dynamic host-alias tracking start single-VA and lazily materialize a
+ * read-only zero-page shadow on first fixed-function hardware read
+ * (hk_buffer_ensure_ro_shadow()). */
 static inline bool
 hk_buffer_single_va_sparse(const struct hk_device *dev,
                            const struct hk_buffer *buffer)
 {
-   return hk_sparse_buffer_unmapped(&dev->dev) && buffer->va != NULL &&
-          (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) &&
-          !(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT) &&
-          !(buffer->vk.create_flags &
-            (VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT |
-             VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT));
+   if (!hk_sparse_buffer_unmapped(&dev->dev) || buffer->va == NULL ||
+       !(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) ||
+       (buffer->vk.create_flags &
+        (VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT |
+         VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT)))
+      return false;
+
+   if (!(buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT))
+      return true;
+
+   return dev->host_alias.dynamic &&
+          !__atomic_load_n(&buffer->ro_shadow_active, __ATOMIC_ACQUIRE);
+}
+
+VkResult hk_buffer_ensure_ro_shadow(struct hk_device *dev,
+                                    struct hk_buffer *buffer);
+VkResult hk_buffer_ensure_ro_shadow_locked(struct hk_device *dev,
+                                           struct hk_buffer *buffer);
+
+static inline VkResult
+hk_buffer_require_ro_shadow(struct hk_device *dev, struct hk_buffer *buffer)
+{
+   if (likely(!buffer || !buffer->va || !buffer->ro_shadow_lock_init ||
+              __atomic_load_n(&buffer->ro_shadow_active, __ATOMIC_ACQUIRE)))
+      return VK_SUCCESS;
+   return hk_buffer_ensure_ro_shadow(dev, buffer);
 }
 
 /* G13 and G14 build a texel buffer as a plain linear texture, which has no

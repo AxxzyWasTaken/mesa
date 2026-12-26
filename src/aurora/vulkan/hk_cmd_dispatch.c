@@ -12075,7 +12075,8 @@ hk_cmd_dispatch_generated(struct hk_cmd_buffer *cmd, uint64_t args)
 /* The indirect dispatch arguments of buffer at offset: their address and the
  * residency map the grid helper must consult, 0 for none. */
 static uint64_t
-hk_dispatch_indirect_buffer_addr(struct hk_device *dev,
+hk_dispatch_indirect_buffer_addr(struct hk_cmd_buffer *cmd,
+                                 struct hk_device *dev,
                                  const struct hk_buffer *buffer,
                                  VkDeviceSize offset, uint64_t *sparse_map_addr)
 {
@@ -12119,6 +12120,17 @@ hk_dispatch_indirect_buffer_addr(struct hk_device *dev,
       agx_chip_native_agx3(dev->dev.chip) && buffer->va &&
       (!buffer->sparse_map || have_sparse_helper);
 
+   if (!use_primary && buffer->va &&
+       (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT)) {
+      VkResult res =
+         hk_buffer_require_ro_shadow(dev, (struct hk_buffer *)buffer);
+      if (unlikely(res != VK_SUCCESS)) {
+         vk_command_buffer_set_error(&cmd->vk, res);
+         *sparse_map_addr = 0;
+         return AGX_ZERO_PAGE_ADDRESS;
+      }
+   }
+
    *sparse_map_addr = (use_primary && buffer->sparse_map)
                          ? hk_buffer_sparse_map_addr(buffer)
                          : 0;
@@ -12138,8 +12150,10 @@ hk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
    hk_buffer_note_qcopy_gpu_bound(dev, buffer);
 
    uint64_t sparse_map_addr;
-   const uint64_t addr =
-      hk_dispatch_indirect_buffer_addr(dev, buffer, offset, &sparse_map_addr);
+   const uint64_t addr = hk_dispatch_indirect_buffer_addr(
+      cmd, dev, buffer, offset, &sparse_map_addr);
+   if (unlikely(cmd->vk.record_result != VK_SUCCESS))
+      return;
    hk_dispatch_indirect(cmd, addr, sparse_map_addr);
 }
 
@@ -12159,8 +12173,10 @@ hk_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer,
    const struct hk_buffer *buffer = hk_address_command_buffer(
       dev, pInfo->addressRange.address, pInfo->addressFlags, &offset);
    const uint64_t addr = buffer ? hk_dispatch_indirect_buffer_addr(
-                                     dev, buffer, offset, &sparse_map_addr)
+                                     cmd, dev, buffer, offset, &sparse_map_addr)
                                 : pInfo->addressRange.address;
+   if (unlikely(cmd->vk.record_result != VK_SUCCESS))
+      return;
    hk_dispatch_indirect(cmd, addr, sparse_map_addr);
 }
 
