@@ -304,7 +304,16 @@ opt_selects.extend([
          ('ixor', b, ('bcsel', a, 0, 1 << 31))),
 ])
 
-fuse_extr = []
+# nir_opt_algebraic canonicalizes the top byte and halfword to extracts
+# before we see the pair of complementary shifts.
+fuse_extr = [
+    (('ior', ('extract_u16(is_used_once)', 'a@32', 1),
+             ('ishl(is_used_once)', 'b@32', 16)),
+     ('extr_agx', a, b, 16, 0)),
+    (('ior', ('extract_u8(is_used_once)', 'a@32', 3),
+             ('ishl(is_used_once)', 'b@32', 8)),
+     ('extr_agx', a, b, 24, 0)),
+]
 for start in range(32):
     fuse_extr.extend([
         (('ior', ('ushr', 'a@32', start), ('ishl', 'b@32', 32 - start)),
@@ -1277,9 +1286,20 @@ agx_is_finite_float_const(UNUSED const nir_search_state *state,
                 (('imul@32', sign, ('ushr', ('iabs', 'a@32'), k)), repl),
             ]
 
+    # Constant reassociation can distribute only the left shift of a
+    # rotate over an add. Reuse the unshifted sum when the two constants
+    # agree modulo 2^32. Both counts must be in range for EXTR.
+    rotate_add = [
+        (('ior', ('ushr(is_used_once)', ('iadd', 'a@32', '#bias(uint)'), '#r(uint)'),
+                 ('iadd(is_used_once)', ('ishl', a, '#l(uint)'), '#offset(uint)')),
+         ('extr_agx', ('iadd', a, 'bias'), ('iadd', a, 'bias'), 'r', 0),
+         nir_algebraic.TransformCondExpr(
+             'r > 0 && r < 32 && l == 32 - r && (uint32_t)(bias << l) == offset')),
+    ]
+
     print(nir_algebraic.AlgebraicPass("agx_nir_fold_u16_layer", fold_u16_layer).render())
     print(nir_algebraic.AlgebraicPass("agx_nir_fuse_algebraic_late",
-                                      fuse_extr + fuse_ubfe +
+                                      fuse_extr + rotate_add + fuse_ubfe +
                                       fuse_imad + ixor_bcsel +
                                       fold_aligned_bounds + fold_byte_swap +
                                       fold_selected_f2i32 +

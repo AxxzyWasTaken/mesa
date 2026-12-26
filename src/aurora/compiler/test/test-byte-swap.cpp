@@ -22,6 +22,7 @@ evaluate_swap(nir_scalar value, nir_def *input, uint32_t word)
    };
    switch (nir_scalar_alu_op(value)) {
    case nir_op_ior: return src(0) | src(1);
+   case nir_op_iadd: return src(0) + src(1);
    case nir_op_iand: return src(0) & src(1);
    case nir_op_ishl: return src(0) << (src(1) & 31);
    case nir_op_ushr: return src(0) >> (src(1) & 31);
@@ -84,6 +85,84 @@ TEST(ByteSwap, LeavesSharedAndDifferentMasksUnchanged)
       nir_def *input = agx_test_load_preamble(&b, 1, 32, 0);
       nir_mov(&b, swap_expression(&b, input, control == 0, control == 1));
       EXPECT_FALSE(agx_nir_fuse_algebraic_late(b.shader));
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(FunnelShift, HighExtract)
+{
+   for (unsigned width : {8u, 16u}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "top field and shifted word");
+      nir_def *lo = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *hi = agx_test_load_preamble(&b, 1, 32, 2);
+      nir_def *field = width == 16 ? nir_extract_u16(&b, lo, nir_imm_int(&b, 1))
+                                   : nir_extract_u8(&b, lo, nir_imm_int(&b, 3));
+      nir_def *shift = nir_ishl_imm(&b, hi, width);
+      nir_def *keep = nir_mov(&b, nir_ior(&b, shift, field));
+      ASSERT_TRUE(agx_nir_fuse_algebraic_late(b.shader));
+      nir_scalar out = nir_scalar_chase_alu_src(nir_get_scalar(keep, 0), 0);
+      ASSERT_EQ(nir_scalar_alu_op(out), nir_op_extr_agx);
+      EXPECT_EQ(nir_scalar_chase_alu_src(out, 0).def, lo);
+      EXPECT_EQ(nir_scalar_chase_alu_src(out, 1).def, hi);
+      EXPECT_EQ(nir_scalar_as_uint(nir_scalar_chase_alu_src(out, 2)),
+                32 - width);
+      EXPECT_EQ(nir_scalar_as_uint(nir_scalar_chase_alu_src(out, 3)), 0u);
+      nir_validate_shader(b.shader, "top field and shifted word");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(FunnelShift, ReassociatedAdd)
+{
+   const uint32_t bias = 0x87654321;
+   for (unsigned l = 1; l < 32; ++l) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "rotate of a sum");
+      nir_def *input = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *sum = nir_iadd_imm(&b, input, bias);
+      nir_def *lo = nir_ushr_imm(&b, sum, 32 - l);
+      nir_def *hi = nir_iadd_imm(&b, nir_ishl_imm(&b, input, l), bias << l);
+      nir_def *keep = nir_mov(&b, nir_ior(&b, hi, lo));
+      ASSERT_TRUE(agx_nir_fuse_algebraic_late(b.shader));
+      nir_scalar out = nir_scalar_chase_alu_src(nir_get_scalar(keep, 0), 0);
+      ASSERT_EQ(nir_scalar_alu_op(out), nir_op_extr_agx);
+      for (uint32_t x : {0u, 1u, ~0u, -bias, -bias - 1, 0x80000000u}) {
+         uint32_t y = x + bias;
+         EXPECT_EQ(evaluate_swap(out, input, x), (y << l) | (y >> (32 - l)));
+      }
+      nir_validate_shader(b.shader, "rotate of a sum");
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(FunnelShift, RejectMismatchedAddOrShifts)
+{
+   const struct {
+      unsigned left, right, offset;
+   } cases[] = {
+      {7, 25, (3u << 7) + 1}, /* Wrong bias */
+      {7, 26, 3u << 7},       /* Gap */
+      {7, 24, 3u << 7},       /* Overlap */
+      {0, 32, 3},             /* Shift counts wrap in NIR */
+      {32, 0, 3},
+   };
+
+   for (auto c : cases) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "unrelated add and shifts");
+      nir_def *input = agx_test_load_preamble(&b, 1, 32, 0);
+      nir_def *lo =
+         nir_ushr(&b, nir_iadd_imm(&b, input, 3), nir_imm_int(&b, c.right));
+      nir_def *hi = nir_iadd_imm(
+         &b, nir_ishl(&b, input, nir_imm_int(&b, c.left)), c.offset);
+      nir_def *keep = nir_mov(&b, nir_ior(&b, hi, lo));
+
+      /* The high add can still fuse with its shift to form an IMAD. */
+      agx_nir_fuse_algebraic_late(b.shader);
+      nir_scalar out = nir_scalar_chase_alu_src(nir_get_scalar(keep, 0), 0);
+      EXPECT_EQ(nir_scalar_alu_op(out), nir_op_ior);
+      nir_validate_shader(b.shader, "unrelated add and shifts");
       ralloc_free(b.shader);
    }
 }
