@@ -25021,15 +25021,7 @@ agx_launch_grid(struct pipe_context *pipe, const struct pipe_grid_info *info)
     * in-place decompression for each of its textures and images. TODO: If this
     * is ever hit in practice, we can use CDM stream links.
     */
-   size_t dispatch_upper_bound =
-      AGX_CDM_LAUNCH_WORD_0_LENGTH + AGX_CDM_LAUNCH_WORD_1_LENGTH +
-      AGX_CDM_UNK_G14X_LENGTH + AGX_CDM_INDIRECT_LENGTH +
-      AGX_CDM_GLOBAL_SIZE_LENGTH + AGX_CDM_LOCAL_SIZE_LENGTH +
-      AGX_CDM_BARRIER_LENGTH;
-   dispatch_upper_bound *=
-      1 + PIPE_MAX_SHADER_SAMPLER_VIEWS + PIPE_MAX_SHADER_IMAGES;
-
-   if (batch->cdm.current + dispatch_upper_bound >= batch->cdm.end)
+   if (batch->cdm.current + agx_cdm_dispatch_upper_bound() >= batch->cdm.end)
       agx_flush_batch_for_reason(ctx, batch, "CDM overfull");
 }
 

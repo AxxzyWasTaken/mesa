@@ -489,6 +489,7 @@ agx_begin_query(struct pipe_context *pctx, struct pipe_query *pquery)
       break;
 
    case PIPE_QUERY_TIME_ELAPSED:
+      agx_flush_kept_compute_batches(ctx, "Time elapsed query after barrier");
       ctx->time_elapsed = query;
       break;
 
@@ -597,6 +598,11 @@ agx_end_query(struct pipe_context *pctx, struct pipe_query *pquery)
        * agx_begin_query()). */
       sync_query_writers(ctx, query, "Timestamp query overwritten");
       sync_query_readers(ctx, query, "Timestamp query overwritten");
+
+      /* Flush any compute batch kept open across a memory barrier so this
+       * timestamp captures only pre-barrier work and subsequent dispatches
+       * start in a fresh batch. */
+      agx_flush_kept_compute_batches(ctx, "Timestamp query after barrier");
 
       /* Retire any already-completed batches before sampling the current GPU
        * clock so we only attach to still-in-flight submitted batches. */

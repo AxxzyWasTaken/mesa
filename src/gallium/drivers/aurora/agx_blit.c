@@ -1532,10 +1532,10 @@ agx_copy_buffer_range(struct pipe_context *pctx, struct pipe_resource *dst,
                                   &src_addr))
       return;
 
-   struct agx_batch *batch = agx_get_compute_batch(agx_context(pctx));
+   struct agx_batch *batch =
+      agx_get_compute_batch_with_cdm_space(agx_context(pctx), 3);
    if (unlikely(!batch))
       return;
-   agx_batch_init_state(batch);
 
    agx_batch_reads(batch, agx_resource(src));
    agx_batch_writes_range(batch, agx_resource(dst), dst_offset, size);

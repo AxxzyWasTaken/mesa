@@ -14,6 +14,10 @@
  *  - PIPE_BIND_GLOBAL buffers allocate AGX_BO_WRITEBACK, max_grid_size[0] is
  *    UINT32_MAX / 1024, and resource_from_user_memory gates alignment cleanly
  *  - M5 launches GPU buffer copy/fill precomp kernels instead of CPU fallbacks
+ *  - >11k back-to-back buffer copies/clears roll over CDM batches cleanly
+ *    without overflowing or rejecting batches
+ *  - GL_TIME_ELAPSED / GL_TIMESTAMP queries split compute batches across
+ *    memory_barrier() instead of collapsing adjacent passes onto one batch
  */
 #include <fcntl.h>
 #include <stdint.h>
@@ -322,6 +326,160 @@ main(void)
             !ctx->batch->native_rejected);
       CHECK(util_dynarray_num_elements(&ctx->batch->cdm_dispatch,
                                        struct agx_cdm_dispatch) > after_copy);
+   }
+
+   /* 7. Many consecutive buffer copies or clears (as in a 128x128x128
+    * clEnqueueCopyBufferRect) must flush and roll over to a fresh CDM batch
+    * instead of overflowing the 512 KiB CDM encoder and rejecting the batch. */
+   {
+      agx_flush_all(ctx, "before cdm copy rollover");
+      struct pipe_box unaligned_box;
+      /* dst_offset = 1, src_offset = 1, size = 33 exercises all 3 launches
+       * (head uchar + bulk uint4 + tail uchar) per copy -> 18,000 launches. */
+      u_box_1d(1, 33, &unaligned_box);
+      uint64_t last_seq = UINT64_MAX;
+      unsigned copy_flushes = 0;
+
+      for (unsigned i = 0; i < 6000; ++i) {
+         pctx->resource_copy_region(pctx, buf_b, 0, 1, 0, 0, buf_a, 0,
+                                    &unaligned_box);
+         CHECK(ctx->batch && agx_batch_is_active(ctx->batch) &&
+               agx_batch_is_compute(ctx->batch));
+         CHECK(!ctx->batch->native_rejected);
+         if (last_seq != UINT64_MAX && ctx->batch->seqnum != last_seq)
+            copy_flushes++;
+         last_seq = ctx->batch->seqnum;
+      }
+      CHECK(copy_flushes >= 1);
+
+      /* A full compute dispatch immediately following the copy burst must also
+       * have sufficient CDM headroom without rejecting the batch. */
+      kernel_args.ptr = 0;
+      uint32_t *h = (uint32_t *)&kernel_args.ptr;
+      struct pipe_resource *r = buf_a;
+      pctx->set_global_binding(pctx, 0, 1, &r, &h);
+      pctx->set_constant_buffer(pctx, MESA_SHADER_COMPUTE, 0, &cb);
+      pctx->launch_grid(pctx, &grid);
+      CHECK(!ctx->batch || !ctx->batch->native_rejected);
+      pctx->set_global_binding(pctx, 0, 1, NULL, NULL);
+
+      agx_flush_all(ctx, "before cdm clear rollover");
+      uint32_t clear_val = 0x13579bdfu;
+      last_seq = UINT64_MAX;
+      unsigned clear_flushes = 0;
+
+      for (unsigned i = 0; i < 16384; ++i) {
+         if (i & 1) {
+            pctx->clear_buffer(pctx, buf_b, 4, 12, &clear_val,
+                               sizeof(clear_val));
+         } else {
+            pctx->clear_buffer(pctx, buf_b, 0, 64, &clear_val,
+                               sizeof(clear_val));
+         }
+         CHECK(ctx->batch && agx_batch_is_active(ctx->batch) &&
+               agx_batch_is_compute(ctx->batch));
+         CHECK(!ctx->batch->native_rejected);
+         if (last_seq != UINT64_MAX && ctx->batch->seqnum != last_seq)
+            clear_flushes++;
+         last_seq = ctx->batch->seqnum;
+      }
+      CHECK(clear_flushes >= 1);
+   }
+
+   /* 8. GL timer queries around compute passes must not collapse adjacent
+    * dispatches across memory_barrier() onto the same compute batch. */
+   if (!agx_chip_hal300_path(dev->chip))
+      CHECK(screen->caps.query_time_elapsed && screen->caps.query_timestamp);
+   if (screen->caps.query_time_elapsed && screen->caps.query_timestamp) {
+      struct pipe_query *q1 =
+         pctx->create_query(pctx, PIPE_QUERY_TIME_ELAPSED, 0);
+      struct pipe_query *q2 =
+         pctx->create_query(pctx, PIPE_QUERY_TIME_ELAPSED, 0);
+      struct pipe_query *t1 =
+         pctx->create_query(pctx, PIPE_QUERY_TIMESTAMP, 0);
+      struct pipe_query *t2 =
+         pctx->create_query(pctx, PIPE_QUERY_TIMESTAMP, 0);
+      CHECK(q1 && q2 && t1 && t2);
+
+      kernel_args.ptr = 0;
+      uint32_t *h = (uint32_t *)&kernel_args.ptr;
+      struct pipe_resource *r = buf_a;
+      pctx->set_global_binding(pctx, 0, 1, &r, &h);
+      pctx->set_constant_buffer(pctx, MESA_SHADER_COMPUTE, 0, &cb);
+
+      /* 8a. TIME_ELAPSED q1 around dispatch A -> barrier -> q2 around B. */
+      agx_flush_all(ctx, "before timer query 8a");
+      CHECK(pctx->begin_query(pctx, q1));
+      pctx->launch_grid(pctx, &grid);
+      struct agx_batch *ba = ctx->batch;
+      CHECK(ba && agx_batch_is_active(ba) && ba->timestamps.size > 0);
+      const uint64_t seq_a = ba->seqnum;
+      CHECK(pctx->end_query(pctx, q1));
+
+      pctx->memory_barrier(pctx, PIPE_BARRIER_SHADER_BUFFER);
+      CHECK(!agx_batch_is_active(ba) || ba->seqnum != seq_a);
+
+      CHECK(pctx->begin_query(pctx, q2));
+      pctx->launch_grid(pctx, &grid);
+      CHECK(ctx->batch && agx_batch_is_active(ctx->batch));
+      CHECK(ctx->batch->seqnum != seq_a);
+      CHECK(pctx->end_query(pctx, q2));
+
+      /* 8b. Unqueried dispatch A -> kept barrier -> TIME_ELAPSED q2 around B. */
+      agx_flush_all(ctx, "before timer query 8b");
+      pctx->launch_grid(pctx, &grid);
+      ba = ctx->batch;
+      CHECK(ba && agx_batch_is_active(ba) && ba->timestamps.size == 0);
+      const uint64_t seq_b0 = ba->seqnum;
+      pctx->memory_barrier(pctx, PIPE_BARRIER_SHADER_BUFFER);
+      CHECK(ctx->batch == ba && agx_batch_is_active(ba) &&
+            ba->cdm_kept_barrier);
+
+      CHECK(pctx->begin_query(pctx, q2));
+      CHECK(!agx_batch_is_active(ba) || ba->seqnum != seq_b0);
+      pctx->launch_grid(pctx, &grid);
+      CHECK(ctx->batch && ctx->batch->seqnum != seq_b0);
+      CHECK(pctx->end_query(pctx, q2));
+
+      /* 8c. dispatch A -> TIMESTAMP t1 -> barrier -> dispatch B -> t2. */
+      agx_flush_all(ctx, "before timer query 8c");
+      pctx->launch_grid(pctx, &grid);
+      ba = ctx->batch;
+      CHECK(ba && agx_batch_is_active(ba));
+      const uint64_t seq_c0 = ba->seqnum;
+      CHECK(pctx->end_query(pctx, t1));
+      CHECK(ba->timestamps.size > 0);
+
+      pctx->memory_barrier(pctx, PIPE_BARRIER_SHADER_BUFFER);
+      CHECK(!agx_batch_is_active(ba) || ba->seqnum != seq_c0);
+
+      pctx->launch_grid(pctx, &grid);
+      CHECK(ctx->batch && ctx->batch->seqnum != seq_c0);
+      CHECK(pctx->end_query(pctx, t2));
+
+      /* 8d. dispatch A -> kept barrier -> TIMESTAMP t1 -> dispatch B -> t2. */
+      agx_flush_all(ctx, "before timer query 8d");
+      pctx->launch_grid(pctx, &grid);
+      ba = ctx->batch;
+      CHECK(ba && agx_batch_is_active(ba) && ba->timestamps.size == 0);
+      const uint64_t seq_d0 = ba->seqnum;
+      pctx->memory_barrier(pctx, PIPE_BARRIER_SHADER_BUFFER);
+      CHECK(ctx->batch == ba && agx_batch_is_active(ba) &&
+            ba->cdm_kept_barrier);
+
+      CHECK(pctx->end_query(pctx, t1));
+      CHECK(!agx_batch_is_active(ba) || ba->seqnum != seq_d0);
+
+      pctx->launch_grid(pctx, &grid);
+      CHECK(ctx->batch && ctx->batch->seqnum != seq_d0);
+      CHECK(pctx->end_query(pctx, t2));
+
+      pctx->set_global_binding(pctx, 0, 1, NULL, NULL);
+      agx_flush_all(ctx, "after timer query checks");
+      pctx->destroy_query(pctx, q1);
+      pctx->destroy_query(pctx, q2);
+      pctx->destroy_query(pctx, t1);
+      pctx->destroy_query(pctx, t2);
    }
 
    agx_flush_all(ctx, "cleanup");

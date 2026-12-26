@@ -2512,8 +2512,24 @@ agx_batch_alloc_failed(struct agx_batch *batch)
    return batch->pool.failed || batch->pipeline_pool.failed;
 }
 
+static inline size_t
+agx_cdm_dispatch_upper_bound(void)
+{
+   size_t per_dispatch =
+      AGX_CDM_LAUNCH_WORD_0_LENGTH + AGX_CDM_LAUNCH_WORD_1_LENGTH +
+      AGX_CDM_UNK_G14X_LENGTH + AGX_CDM_INDIRECT_LENGTH +
+      AGX_CDM_GLOBAL_SIZE_LENGTH + AGX_CDM_LOCAL_SIZE_LENGTH +
+      AGX_CDM_BARRIER_LENGTH;
+   return MAX2(per_dispatch, (size_t)64) *
+          (1 + PIPE_MAX_SHADER_SAMPLER_VIEWS + PIPE_MAX_SHADER_IMAGES);
+}
+
 struct agx_batch *agx_get_batch(struct agx_context *ctx);
 struct agx_batch *agx_get_compute_batch(struct agx_context *ctx);
+struct agx_batch *agx_get_compute_batch_with_cdm_space(struct agx_context *ctx,
+                                                       unsigned launches);
+void agx_flush_kept_compute_batches(struct agx_context *ctx,
+                                    const char *reason);
 void agx_batch_reset(struct agx_context *ctx, struct agx_batch *batch);
 void agx_batch_retire_faulted(struct agx_context *ctx,
                               struct agx_batch *batch);

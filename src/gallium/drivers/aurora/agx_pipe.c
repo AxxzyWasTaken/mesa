@@ -4119,10 +4119,9 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
       /* Launch the precompiled fill kernels when supported on this chip;
        * otherwise fall back to u_default_clear_buffer(). */
       if (aligned_16 && agx_precomp_launchable(ctx, LIBAGX_FILL_UINT4)) {
-         struct agx_batch *batch = agx_get_compute_batch(ctx);
+         struct agx_batch *batch = agx_get_compute_batch_with_cdm_space(ctx, 1);
          if (unlikely(!batch))
             return;
-         agx_batch_init_state(batch);
          agx_batch_writes_range(batch, agx_resource(resource), offset, size);
          const uint32_t count_uint4 = size / 16;
          libagx_fill_uint4(batch,
@@ -4134,10 +4133,9 @@ asahi_clear_buffer(struct pipe_context *pipe, struct pipe_resource *resource,
          return;
       } else if (aligned_4 && clear_value_size <= 4 &&
                  agx_precomp_launchable(ctx, LIBAGX_FILL)) {
-         struct agx_batch *batch = agx_get_compute_batch(ctx);
+         struct agx_batch *batch = agx_get_compute_batch_with_cdm_space(ctx, 1);
          if (unlikely(!batch))
             return;
-         agx_batch_init_state(batch);
          agx_batch_writes_range(batch, agx_resource(resource), offset, size);
          libagx_fill(batch, agx_1d(size / 4), AGX_BARRIER_ALL,
                      agx_map_gpu(agx_resource(resource)) + offset, color.ui[0]);
