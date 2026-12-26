@@ -962,12 +962,19 @@ main(void)
       CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &bad_p, &bad_n, &res) !=
             NULL);
 
-      /* Negative: secondary CBs, zls_changed, or no active depth/stencil. */
-      bad_n = next;
-      bad_n.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
-      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
+      /* Secondary CBs support speculative deferred-color continuation too. */
+      struct hk_pass_merge_pass_desc sec_p = prev;
+      struct hk_pass_merge_pass_desc sec_n = next;
+      sec_p.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      sec_n.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &sec_n, &res) ==
             NULL);
+      CHECK(res.deferred_color_mask == 0x1 && res.active_color_mask == 0);
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &sec_p, &sec_n, &res) ==
+            NULL);
+      CHECK(res.deferred_color_mask == 0x1 && res.active_color_mask == 0);
 
+      /* Negative: zls_changed, or no active depth/stencil. */
       bad_n = next;
       bad_n.depth.store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
       CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
