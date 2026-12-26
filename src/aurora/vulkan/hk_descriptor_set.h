@@ -14,6 +14,7 @@
 #include "vk_descriptor_update_template.h"
 #include "vk_object.h"
 
+#include "util/cache_ops.h"
 #include "util/list.h"
 #include "util/u_atomic.h"
 #include "util/u_dynarray.h"
@@ -140,20 +141,33 @@ struct hk_descriptor_pool {
    struct util_vma_heap heap;
 
    /* Pools without VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT allocate
-    * monotonically from linear_offset and reset to 0 on vkResetDescriptorPool. */
+    * monotonically from linear_offset and reset to 0 on vkResetDescriptorPool.
+    * On native AGX3, dirty_offset tracks the high-water mark of bytes dirtied
+    * by earlier allocation cycles so non-UAB hk_ResetDescriptorPool() can stay
+    * O(1) and hk_descriptor_set_create() zeroes only recycled ranges
+    * [0, dirty_offset) on demand, keeping lines L1-hot for the immediately
+    * following descriptor writes. On native AGX3, bytes in
+    * [MAX2(dirty_offset, linear_offset), bo->size) remain zero and evicted
+    * (from AGX_BO_ZERO_ON_REUSE or a prior bulk UAB reset). */
    bool linear;
    uint64_t linear_offset;
+   uint64_t dirty_offset;
 
    /* Only for linear pools, whose sets all end together: a reference on each
     * layout the sets use, instead of one for each set. The last ones added are
     * in held_layouts[], by a hash of the pointer. One that was replaced there
     * is added again when it is next used. */
    struct util_dynarray layouts;
-   struct hk_descriptor_set_layout *held_layouts[16];
+   struct hk_descriptor_set_layout *held_layouts[64];
 
    /* A set allocated since the last reset has dynamic descriptors, so its
     * object cannot be used again. */
    bool has_dynamic_sets;
+
+   /* A set allocated since the last reset allows update-after-bind, so
+    * hk_ResetDescriptorPool() can bump UAB generations in O(1) without
+    * walking pool->sets. */
+   bool has_uab_sets;
 
    /* True on pools created by hk_CreateDescriptorPool() whose free_sets list is
     * initialized and drained on destruction. */
@@ -222,6 +236,13 @@ struct hk_descriptor_set {
     * BO and cache maintenance ops are available, so descriptor writes evict
     * written lines out of CPU L2 (dc civac) before GPU consumption. */
    bool cpu_cached;
+   /* Packed [start, end) byte span (start | ((uint64_t)end << 32)) of
+    * CPU-cached set bytes zeroed or initialized with immutable samplers at
+    * allocation time and deferred out of hk_AllocateDescriptorSets() so the
+    * immediately following descriptor update coalesces them into a single
+    * dc civac pass (or vkCmdBindDescriptorSets() evicts them if never updated).
+    * Zero when no deferred bytes remain. */
+   uint64_t uncleaned_span;
    /* Atomic monotonic flag: true if any fd/dma-buf imported resource has been
     * written or copied into this set. */
    bool has_alias_fd;
@@ -251,6 +272,61 @@ static inline uint64_t
 hk_descriptor_set_addr(const struct hk_descriptor_set *set)
 {
    return set->addr;
+}
+
+/* Set whenever this thread executes dc civac (util_flush_inval_range_no_fence)
+ * on a CPU-cached (AGX_BO_WRITEBACK) descriptor pool without an immediate
+ * util_post_flush_fence(). AGX_BO_WRITEBACK on Apple Silicon is Inner Shareable
+ * coherent with the GPU (VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), so dc civac is
+ * a performance eviction out of CPU L2 rather than a coherency requirement.
+ * Deferring the completion fence to vkEndCommandBuffer() / vkQueueSubmit()
+ * eliminates per-update dsb sy pipeline stalls while guaranteeing all
+ * same-thread descriptor cache-maintenance ops retire before submission. */
+extern _Thread_local bool hk_desc_flush_fence_pending;
+
+static inline void
+hk_desc_note_unfence_flush(void)
+{
+   hk_desc_flush_fence_pending = true;
+}
+
+static inline void
+hk_desc_clear_unfence_flush(void)
+{
+   hk_desc_flush_fence_pending = false;
+}
+
+static inline void
+hk_desc_drain_flush_fence(void)
+{
+   if (unlikely(hk_desc_flush_fence_pending)) {
+      util_post_flush_fence();
+      hk_desc_flush_fence_pending = false;
+   }
+}
+
+static inline uint64_t
+hk_desc_uncleaned_pack(uint32_t start, uint32_t end)
+{
+   return start < end ? ((uint64_t)start | ((uint64_t)end << 32)) : 0;
+}
+
+static inline void
+hk_descriptor_set_flush_uncleaned(struct hk_descriptor_set *set)
+{
+   if (likely(!__atomic_load_n(&set->uncleaned_span, __ATOMIC_RELAXED)))
+      return;
+   const uint64_t span =
+      __atomic_exchange_n(&set->uncleaned_span, 0, __ATOMIC_ACQ_REL);
+   if (!span || !set->mapped_ptr)
+      return;
+   const uint32_t start = (uint32_t)span;
+   const uint32_t end = (uint32_t)(span >> 32);
+   if (end > start && end <= set->size) {
+      util_flush_inval_range_no_fence((uint8_t *)set->mapped_ptr + start,
+                                      end - start);
+      hk_desc_note_unfence_flush();
+   }
 }
 
 struct hk_push_descriptor_set {

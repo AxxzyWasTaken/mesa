@@ -33,6 +33,8 @@
 
 #include <inttypes.h>
 
+_Thread_local bool hk_desc_flush_fence_pending;
+
 static inline uint32_t
 align_u32(uint32_t v, uint32_t a)
 {
@@ -1861,6 +1863,17 @@ hk_desc_flush_range(struct hk_desc_flush_batch *batch,
 
    const uintptr_t s = (uintptr_t)ptr;
    const uintptr_t e = s + size;
+   /* Fast path for the common single-write/single-set update into an empty
+    * batch: avoids both two-slot scans on the first span. */
+   if (likely(batch->slots[0].end == 0 && batch->slots[1].end == 0)) {
+      batch->slots[0] = (struct hk_desc_flush_span){
+         .set = set,
+         .start = s,
+         .end = e,
+      };
+      batch->next_evict = 1u;
+      return;
+   }
    /* Coalesce overlapping or near-adjacent spans (<= 128 B gap, i.e. within
     * one cache line) across two active slots so vkCopyDescriptorSets (dst +
     * src) and two-set/two-region updates coalesce instead of ping-ponging. */
@@ -1932,6 +1945,65 @@ hk_desc_flush_binding_range(struct hk_desc_flush_batch *batch,
 }
 
 static inline void
+hk_desc_flush_uncleaned_into_batch(struct hk_desc_flush_batch *batch,
+                                   struct hk_descriptor_set *set)
+{
+   if (!batch || !set || !set->cpu_cached)
+      return;
+   const uint64_t span =
+      __atomic_load_n(&set->uncleaned_span, __ATOMIC_RELAXED);
+   if (likely(!span))
+      return;
+   /* uncleaned_span is only set on non-UAB sets, and dstSet is externally
+    * synchronized across vkUpdateDescriptorSets / vkCopyDescriptorSets /
+    * vkUpdateDescriptorSetWithTemplate, so a relaxed store suffices here
+    * without an atomic RMW barrier on every newly allocated set update. */
+   __atomic_store_n(&set->uncleaned_span, 0, __ATOMIC_RELAXED);
+   if (!set->mapped_ptr)
+      return;
+   const uint32_t start = (uint32_t)span;
+   const uint32_t end = (uint32_t)(span >> 32);
+   if (end > start && end <= set->size) {
+      hk_desc_flush_range(batch, set, (uint8_t *)set->mapped_ptr + start,
+                          end - start);
+   }
+}
+
+/* Track deferred allocation-time uncleaned bytes for a set receiving BO
+ * writes. When a non-UAB set's uncleaned_span already covers [0, set->size),
+ * skip per-binding desc_ubo_data() / hk_desc_flush_range() work and emit one
+ * coalesced whole-set dc civac once consecutive writes to this set finish. */
+static inline void
+hk_desc_flush_bo_write(struct hk_desc_flush_batch *batch,
+                       struct hk_descriptor_set **pending_set,
+                       bool *pending_full_flush,
+                       struct hk_descriptor_set *set, uint32_t binding,
+                       uint32_t first_elem, uint32_t count)
+{
+   if (!batch || !set || !set->cpu_cached)
+      return;
+
+   if (*pending_set != set) {
+      if (*pending_set != NULL) {
+         hk_desc_flush_uncleaned_into_batch(batch, *pending_set);
+         *pending_set = NULL;
+         *pending_full_flush = false;
+      }
+      const uint64_t uspan =
+         __atomic_load_n(&set->uncleaned_span, __ATOMIC_RELAXED);
+      if (uspan) {
+         *pending_set = set;
+         *pending_full_flush =
+            !set->update_after_bind && set->size > 0 &&
+            uspan == hk_desc_uncleaned_pack(0, set->size);
+      }
+   }
+
+   if (!*pending_full_flush)
+      hk_desc_flush_binding_range(batch, set, binding, first_elem, count);
+}
+
+static inline void
 hk_desc_flush_finish(struct hk_desc_flush_batch *batch)
 {
    for (unsigned i = 0; i < ARRAY_SIZE(batch->slots); ++i) {
@@ -1944,7 +2016,7 @@ hk_desc_flush_finish(struct hk_desc_flush_batch *batch)
       }
    }
    if (batch->flushed) {
-      util_post_flush_fence();
+      hk_desc_note_unfence_flush();
       batch->flushed = false;
    }
 }
@@ -2015,6 +2087,7 @@ hk_copy_descriptor_sets(struct hk_device *dev, uint32_t descriptorCopyCount,
             else
                memcpy(dst_map, src_map, size);
             hk_desc_flush_range(flush_batch, dst, dst_map, size);
+            hk_desc_flush_uncleaned_into_batch(flush_batch, dst);
             hk_desc_flush_range(flush_batch, src, src_map, size);
             updated = true;
          }
@@ -2048,6 +2121,7 @@ hk_copy_descriptor_sets(struct hk_device *dev, uint32_t descriptorCopyCount,
                const size_t src_bytes =
                   (size_t)(count - 1) * src_stride + copy_size;
                hk_desc_flush_range(flush_batch, dst, dst_map, dst_bytes);
+               hk_desc_flush_uncleaned_into_batch(flush_batch, dst);
                hk_desc_flush_range(flush_batch, src, src_map, src_bytes);
             }
             updated = true;
@@ -2196,6 +2270,8 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
       descriptorCopyCount = 0;
 
    struct hk_descriptor_set *last_set = NULL;
+   struct hk_descriptor_set *pending_uncleaned_set = NULL;
+   bool pending_full_flush = false;
    struct hk_desc_flush_batch flush_batch = {0};
    bool active_uab_samp = false, active_uab_res = false;
 
@@ -2237,6 +2313,7 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
       }
 
       bool did_write = true;
+      uint32_t flush_count = write->descriptorCount;
       switch (write->descriptorType) {
       case VK_DESCRIPTOR_TYPE_SAMPLER:
       case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
@@ -2246,18 +2323,12 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
             set, write->pImageInfo, sizeof(*write->pImageInfo),
             write->dstBinding, write->dstArrayElement, write->descriptorCount,
             write->descriptorType);
-         hk_desc_flush_binding_range(&flush_batch, set, write->dstBinding,
-                                     write->dstArrayElement,
-                                     write->descriptorCount);
          break;
 
       case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
          write_storage_image_view_desc_array(
             set, write->pImageInfo, sizeof(*write->pImageInfo),
             write->dstBinding, write->dstArrayElement, write->descriptorCount);
-         hk_desc_flush_binding_range(&flush_batch, set, write->dstBinding,
-                                     write->dstArrayElement,
-                                     write->descriptorCount);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
@@ -2266,9 +2337,6 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
             set, write->pTexelBufferView, sizeof(*write->pTexelBufferView),
             write->dstBinding, write->dstArrayElement, write->descriptorCount,
             write->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
-         hk_desc_flush_binding_range(&flush_batch, set, write->dstBinding,
-                                     write->dstArrayElement,
-                                     write->descriptorCount);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
@@ -2288,9 +2356,6 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
                write->dstBinding, write->dstArrayElement, write->descriptorCount,
                write->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
          }
-         hk_desc_flush_binding_range(&flush_batch, set, write->dstBinding,
-                                     write->dstArrayElement,
-                                     write->descriptorCount);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
@@ -2303,6 +2368,7 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
             set, write->pBufferInfo, sizeof(*write->pBufferInfo),
             write->dstBinding, write->dstArrayElement, write->descriptorCount,
             write->descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC);
+         flush_count = 0;
          break;
 
       case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR: {
@@ -2320,8 +2386,7 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
             set, write_accel->pAccelerationStructures,
             sizeof(*write_accel->pAccelerationStructures), write->dstBinding,
             write->dstArrayElement, as_count);
-         hk_desc_flush_binding_range(&flush_batch, set, write->dstBinding,
-                                     write->dstArrayElement, as_count);
+         flush_count = as_count;
          break;
       }
 
@@ -2336,11 +2401,10 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          write_inline_uniform_data(set, write_inline, write->dstBinding,
                                    write->dstArrayElement,
                                    write->descriptorCount);
-         if (set->layout->binding[write->dstBinding].stride == 1) {
-            hk_desc_flush_binding_range(
-               &flush_batch, set, write->dstBinding, write->dstArrayElement,
-               MIN2(write->descriptorCount, write_inline->dataSize));
-         }
+         flush_count =
+            set->layout->binding[write->dstBinding].stride == 1
+               ? MIN2(write->descriptorCount, write_inline->dataSize)
+               : 0;
          break;
       }
 
@@ -2349,8 +2413,20 @@ hk_UpdateDescriptorSets(VkDevice device, uint32_t descriptorWriteCount,
          break;
       }
 
-      if (did_write)
+      if (did_write) {
+         if (likely(flush_count > 0)) {
+            hk_desc_flush_bo_write(&flush_batch, &pending_uncleaned_set,
+                                   &pending_full_flush, set, write->dstBinding,
+                                   write->dstArrayElement, flush_count);
+         }
          hk_desc_update_seq_mark(&last_set, set);
+      }
+   }
+
+   if (pending_uncleaned_set != NULL) {
+      hk_desc_flush_uncleaned_into_batch(&flush_batch, pending_uncleaned_set);
+      pending_uncleaned_set = NULL;
+      pending_full_flush = false;
    }
 
    if (unlikely(descriptorCopyCount)) {
@@ -2863,6 +2939,14 @@ hk_push_descriptor_set_update(struct hk_push_descriptor_set *push_set,
 static void hk_descriptor_pool_free(struct hk_descriptor_pool *pool,
                                     uint64_t addr, uint64_t size);
 
+static inline unsigned
+hk_descriptor_pool_layout_slot(const struct hk_descriptor_set_layout *layout)
+{
+   static_assert(ARRAY_SIZE(((struct hk_descriptor_pool *)0)->held_layouts) == 64,
+                 "6-bit index");
+   return ((uint64_t)(uintptr_t)layout * UINT64_C(0x9e3779b97f4a7c15)) >> 58;
+}
+
 /* Hold a reference on the layout of a new set: for a linear pool until all its
  * sets end, else until this one does. */
 static bool
@@ -2874,9 +2958,7 @@ hk_descriptor_pool_hold_layout(struct hk_descriptor_pool *pool,
       return true;
    }
 
-   static_assert(ARRAY_SIZE(pool->held_layouts) == 16, "4-bit index");
-   const unsigned index =
-      ((uint64_t)(uintptr_t)layout * UINT64_C(0x9e3779b97f4a7c15)) >> 60;
+   const unsigned index = hk_descriptor_pool_layout_slot(layout);
    if (likely(pool->held_layouts[index] == layout))
       return true;
 
@@ -2897,11 +2979,19 @@ hk_descriptor_pool_drop_layouts(struct hk_device *dev,
 {
    if (!pool->layouts.size)
       return;
+   const bool clear_all =
+      pool->layouts.size >=
+      (ARRAY_SIZE(pool->held_layouts) / 2) *
+         sizeof(struct hk_descriptor_set_layout *);
    util_dynarray_foreach(&pool->layouts, struct hk_descriptor_set_layout *,
-                         layout)
+                         layout) {
+      if (!clear_all)
+         pool->held_layouts[hk_descriptor_pool_layout_slot(*layout)] = NULL;
       vk_descriptor_set_layout_unref(&dev->vk, &(*layout)->vk);
+   }
    util_dynarray_clear(&pool->layouts);
-   memset(pool->held_layouts, 0, sizeof(pool->held_layouts));
+   if (clear_all)
+      memset(pool->held_layouts, 0, sizeof(pool->held_layouts));
 }
 
 /* Free what a set object owns, but not the object. */
@@ -3153,8 +3243,10 @@ hk_CreateDescriptorPool(VkDevice _device,
       /* M3 and later: write descriptors through the CPU cache; write-combined
        * stores of every descriptor and of the per-allocation zeroing above
        * stalled the recording core. Written ranges are cleaned and invalidated
-       * (dc civac) at update/allocation/reset time so GPU descriptor loads do
-       * not snoop CPU L2. */
+       * (dc civac) at update/allocation/bind time (and bulk-cleaned on linear
+       * UAB pool resets) with completion fences hoisted to command-buffer
+       * publication or submission boundaries so GPU descriptor loads do not
+       * snoop CPU L2. */
       const enum agx_bo_flags pool_flags =
          (agx_chip_native_agx3(dev->dev.chip) ? AGX_BO_ZERO_ON_REUSE : 0) |
          (hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK : 0);
@@ -3255,9 +3347,23 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
          set->storage_backings = NULL;
          set->storage_backing_cap = 0;
       }
-      hk_descriptor_set_release(set);
-      memset(set, 0, sizeof(*set));
-      vk_object_base_init(&dev->vk, &set->base, VK_OBJECT_TYPE_DESCRIPTOR_SET);
+      if (unlikely(set->storage_backings != NULL)) {
+         free(set->storage_backings);
+         set->storage_backings = NULL;
+         set->storage_backing_cap = 0;
+      }
+      if (unlikely(set->base.object_name != NULL ||
+                   set->base.private_data.root != 0 ||
+                   set->base.device != &dev->vk ||
+                   set->base.type != VK_OBJECT_TYPE_DESCRIPTOR_SET)) {
+         vk_object_base_finish(&set->base);
+         vk_object_base_init(&dev->vk, &set->base,
+                             VK_OBJECT_TYPE_DESCRIPTOR_SET);
+      } else {
+         set->base.client_visible = false;
+      }
+      memset(&set->link, 0,
+             sizeof(*set) - offsetof(struct hk_descriptor_set, link));
    } else {
       size_t dyn_bytes = 0;
       size_t size64_bytes = 0;
@@ -3338,6 +3444,7 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
    set->update_after_bind =
       pool->update_after_bind ||
       hk_descriptor_set_layout_allows_update_after_bind(layout);
+   pool->has_uab_sets |= set->update_after_bind;
    set->cpu_cached =
       pool->bo && (pool->bo->flags & AGX_BO_WRITEBACK) && util_has_cache_ops();
 
@@ -3359,12 +3466,28 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
       }
    }
 
-   /* Linear native-AGX3 pools are zeroed upfront by AGX_BO_ZERO_ON_REUSE and
-    * in bulk on hk_ResetDescriptorPool(). */
-   const bool zero_whole_set =
-      set->size > 0 && !pool->linear && agx_chip_native_agx3(dev->dev.chip);
-   if (zero_whole_set)
-      memset(set->mapped_ptr, 0, set->size);
+   /* Fresh linear native-AGX3 pool BOs are zeroed and evicted upfront by
+    * AGX_BO_ZERO_ON_REUSE. After a non-UAB hk_ResetDescriptorPool(),
+    * pool->dirty_offset records the high-water mark of recycled bytes so we
+    * zero only ranges overlapping [0, dirty_offset) on demand here (keeping
+    * lines L1-hot for the immediately following descriptor update) instead of
+    * bulk-zeroing and evicting the whole pool at reset time. */
+   uint32_t zero_len = 0;
+   if (set->size > 0 && agx_chip_native_agx3(dev->dev.chip)) {
+      if (!pool->linear) {
+         zero_len = set->size;
+      } else if (pool->bo && pool->bo->va) {
+         const uint64_t set_off = set->addr - pool->bo->va->addr;
+         if (set_off < pool->dirty_offset)
+            zero_len =
+               (uint32_t)MIN2((uint64_t)set->size, pool->dirty_offset - set_off);
+      }
+   }
+   if (zero_len > 0)
+      memset(set->mapped_ptr, 0, zero_len);
+
+   uint32_t uncleaned_start = 0;
+   uint32_t uncleaned_end = set->cpu_cached ? zero_len : 0;
 
    if (unlikely(layout->has_minmax_immutable_sampler))
       hk_descriptor_set_mark_minmax(set);
@@ -3389,13 +3512,49 @@ hk_descriptor_set_create(struct hk_device *dev, struct hk_descriptor_pool *pool,
 
          write_sampled_image_view_desc_array(
             set, NULL, 0, b, 0, array_size, binding->type);
-         if (!zero_whole_set)
-            hk_desc_flush_binding_range(flush_batch, set, b, 0, array_size);
+         if (set->cpu_cached && array_size > 0 && binding->stride > 0 &&
+             binding->offset < set->size) {
+            const uint32_t b_start = binding->offset;
+            const uint64_t b_span = (uint64_t)array_size * binding->stride;
+            const uint32_t b_end =
+               b_start + (uint32_t)MIN2((uint64_t)(set->size - b_start), b_span);
+            if (b_end > b_start) {
+               if (uncleaned_end == 0) {
+                  uncleaned_start = b_start;
+                  uncleaned_end = b_end;
+               } else if ((b_start <= uncleaned_end && b_end >= uncleaned_start) ||
+                          (b_start > uncleaned_end &&
+                           b_start - uncleaned_end <= 128u) ||
+                          (uncleaned_start > b_end &&
+                           uncleaned_start - b_end <= 128u)) {
+                  uncleaned_start = MIN2(uncleaned_start, b_start);
+                  uncleaned_end = MAX2(uncleaned_end, b_end);
+               } else {
+                  hk_desc_flush_range(
+                     flush_batch, set,
+                     (uint8_t *)set->mapped_ptr + uncleaned_start,
+                     uncleaned_end - uncleaned_start);
+                  uncleaned_start = b_start;
+                  uncleaned_end = b_end;
+               }
+            }
+         }
       }
    }
 
-   if (zero_whole_set)
-      hk_desc_flush_range(flush_batch, set, set->mapped_ptr, set->size);
+   if (uncleaned_end > uncleaned_start) {
+      if (unlikely(set->update_after_bind)) {
+         /* Eagerly evict UAB sets at allocation time so concurrent UAB
+          * updaters or already-pending bindings do not race over initial
+          * zero/immutable-sampler lines. */
+         hk_desc_flush_range(flush_batch, set,
+                             (uint8_t *)set->mapped_ptr + uncleaned_start,
+                             uncleaned_end - uncleaned_start);
+      } else {
+         set->uncleaned_span =
+            hk_desc_uncleaned_pack(uncleaned_start, uncleaned_end);
+      }
+   }
 
    list_addtail(&set->link, &pool->sets);
    *out_set = set;
@@ -3467,24 +3626,15 @@ hk_AllocateDescriptorSets(VkDevice device,
             hk_descriptor_set_destroy(dev, pool, rolled, false, true);
       }
       if (pool->linear) {
-         if (pool->linear_offset > saved_linear_offset && pool->mapped_ptr &&
-             agx_chip_native_agx3(dev->dev.chip)) {
-            const uint64_t end =
-               pool->bo ? MIN2(pool->linear_offset, pool->bo->size) : 0;
-            if (end > saved_linear_offset) {
-               const size_t span = (size_t)(end - saved_linear_offset);
-               void *start = (uint8_t *)pool->mapped_ptr + saved_linear_offset;
-               memset(start, 0, span);
-               if ((pool->bo->flags & AGX_BO_WRITEBACK) && util_has_cache_ops()) {
-                  util_flush_inval_range(start, span);
-                  flush_batch.flushed = false;
-               }
-            }
+         if (pool->linear_offset > saved_linear_offset && pool->bo) {
+            const uint64_t end = MIN2(pool->linear_offset, pool->bo->size);
+            if (end > pool->dirty_offset)
+               pool->dirty_offset = end;
          }
          pool->linear_offset = saved_linear_offset;
       }
       if (flush_batch.flushed)
-         util_post_flush_fence();
+         hk_desc_note_unfence_flush();
       for (i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
          pDescriptorSets[i] = VK_NULL_HANDLE;
       }
@@ -3535,14 +3685,7 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
 
    bool bump_uab = pool->update_after_bind;
    if (pool->linear && pool->recycle_sets && !pool->has_dynamic_sets) {
-      if (!bump_uab) {
-         list_for_each_entry(struct hk_descriptor_set, set, &pool->sets, link) {
-            if (set->update_after_bind) {
-               bump_uab = true;
-               break;
-            }
-         }
-      }
+      bump_uab |= pool->has_uab_sets;
       /* Nothing of a set has to end now, so leave the objects alone. */
       list_splice(&pool->sets, &pool->free_sets);
       list_inithead(&pool->sets);
@@ -3554,21 +3697,30 @@ hk_ResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
       hk_uab_bump_both_gens(dev);
    hk_descriptor_pool_drop_layouts(dev, pool);
    pool->has_dynamic_sets = false;
+   pool->has_uab_sets = false;
    if (!pool->linear) {
       util_vma_heap_finish(&pool->heap);
       if (pool->bo && pool->bo->va && pool->bo->size > 0)
          util_vma_heap_init(&pool->heap, pool->bo->va->addr, pool->bo->size);
       else
          util_vma_heap_init(&pool->heap, 0, 0);
-   }
-   if (pool->linear && pool->linear_offset > 0 && pool->mapped_ptr &&
-       agx_chip_native_agx3(dev->dev.chip)) {
-      const size_t used =
-         pool->bo ? (size_t)MIN2(pool->linear_offset, pool->bo->size) : 0;
-      if (used > 0) {
-         memset(pool->mapped_ptr, 0, used);
-         if ((pool->bo->flags & AGX_BO_WRITEBACK) && util_has_cache_ops())
-            util_flush_inval_range(pool->mapped_ptr, used);
+   } else if (pool->bo) {
+      const uint64_t used = MIN2(pool->linear_offset, pool->bo->size);
+      const uint64_t clean_len = MAX2(used, pool->dirty_offset);
+      if (bump_uab && clean_len > 0 &&
+          agx_chip_native_agx3(dev->dev.chip) && pool->mapped_ptr) {
+         /* UAB sets cannot defer allocation-time eviction into uncleaned_span
+          * without racing concurrent updaters, so bulk-zero and evict linear
+          * UAB pools once at reset (still deferring the fence) instead of
+          * issuing a separate dc civac on every subsequent UAB allocation. */
+         memset(pool->mapped_ptr, 0, clean_len);
+         if ((pool->bo->flags & AGX_BO_WRITEBACK) && util_has_cache_ops()) {
+            util_flush_inval_range_no_fence(pool->mapped_ptr, clean_len);
+            hk_desc_note_unfence_flush();
+         }
+         pool->dirty_offset = 0;
+      } else {
+         pool->dirty_offset = clean_len;
       }
    }
    pool->linear_offset = 0;
@@ -3588,6 +3740,19 @@ hk_descriptor_set_write_template(
    const bool set_is_uab = !is_push && hk_descriptor_set_is_uab(set);
    bool active_uab_samp = false, active_uab_res = false;
    bool updated = false;
+   bool did_bo_write = false;
+   bool has_uncleaned = false;
+   bool full_uncleaned_flush = false;
+   if (flush_batch && set->cpu_cached) {
+      const uint64_t uspan =
+         __atomic_load_n(&set->uncleaned_span, __ATOMIC_RELAXED);
+      if (uspan) {
+         has_uncleaned = true;
+         full_uncleaned_flush =
+            !set->update_after_bind && set->size > 0 &&
+            uspan == hk_desc_uncleaned_pack(0, set->size);
+      }
+   }
    for (uint32_t i = 0; i < template->entry_count; i++) {
       const struct vk_descriptor_template_entry *entry = &template->entries[i];
       if (entry->array_count == 0 ||
@@ -3649,6 +3814,7 @@ hk_descriptor_set_write_template(
       }
 
       bool did_entry = true;
+      uint32_t flush_count = entry->array_count;
       switch (entry->type) {
       case VK_DESCRIPTOR_TYPE_SAMPLER:
       case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
@@ -3658,16 +3824,12 @@ hk_descriptor_set_write_template(
             set, (const uint8_t *)data + entry->offset, entry->stride,
             entry->binding, entry->array_element, entry->array_count,
             entry->type);
-         hk_desc_flush_binding_range(flush_batch, set, entry->binding,
-                                     entry->array_element, entry->array_count);
          break;
 
       case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
          write_storage_image_view_desc_array(
             set, (const uint8_t *)data + entry->offset, entry->stride,
             entry->binding, entry->array_element, entry->array_count);
-         hk_desc_flush_binding_range(flush_batch, set, entry->binding,
-                                     entry->array_element, entry->array_count);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
@@ -3676,8 +3838,6 @@ hk_descriptor_set_write_template(
             set, (const uint8_t *)data + entry->offset, entry->stride,
             entry->binding, entry->array_element, entry->array_count,
             entry->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
-         hk_desc_flush_binding_range(flush_batch, set, entry->binding,
-                                     entry->array_element, entry->array_count);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
@@ -3693,8 +3853,6 @@ hk_descriptor_set_write_template(
                entry->binding, entry->array_element, entry->array_count,
                entry->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
          }
-         hk_desc_flush_binding_range(flush_batch, set, entry->binding,
-                                     entry->array_element, entry->array_count);
          break;
 
       case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
@@ -3707,14 +3865,13 @@ hk_descriptor_set_write_template(
             set, (const uint8_t *)data + entry->offset, entry->stride,
             entry->binding, entry->array_element, entry->array_count,
             entry->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC);
+         flush_count = 0;
          break;
 
       case VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR:
          write_accel_struct_desc_array(
             set, (const uint8_t *)data + entry->offset, entry->stride,
             entry->binding, entry->array_element, entry->array_count);
-         hk_desc_flush_binding_range(flush_batch, set, entry->binding,
-                                     entry->array_element, entry->array_count);
          break;
 
       case VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
@@ -3724,8 +3881,6 @@ hk_descriptor_set_write_template(
          }
          write_desc(set, entry->binding, entry->array_element,
                     (const uint8_t *)data + entry->offset, entry->array_count);
-         hk_desc_flush_binding_range(flush_batch, set, entry->binding,
-                                     entry->array_element, entry->array_count);
          break;
 
       default:
@@ -3738,9 +3893,20 @@ hk_descriptor_set_write_template(
                  span_len) != 0)
          *push_dirty = true;
 
-      if (did_entry)
+      if (did_entry) {
+         if (likely(flush_count > 0)) {
+            did_bo_write = true;
+            if (!full_uncleaned_flush) {
+               hk_desc_flush_binding_range(flush_batch, set, entry->binding,
+                                           entry->array_element, flush_count);
+            }
+         }
          updated = true;
+      }
    }
+
+   if (did_bo_write && has_uncleaned)
+      hk_desc_flush_uncleaned_into_batch(flush_batch, set);
 
    if (active_uab_samp || active_uab_res)
       hk_uab_write_end((struct hk_device *)set->base.device, active_uab_samp,

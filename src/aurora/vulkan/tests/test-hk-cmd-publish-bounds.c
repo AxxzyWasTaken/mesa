@@ -25,12 +25,16 @@
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
+#include "hk_descriptor_set.h"
+#include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_device_memory.h"
 #include "hk_entrypoints.h"
+#include "hk_event.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
+#include "vk_pipeline_layout.h"
 
 #define MAX_FLUSHES 64
 
@@ -1356,6 +1360,123 @@ test_bo_sync_for_device_and_physical_sparse_map(void)
    printf("PASS test_bo_sync_for_device_and_physical_sparse_map\n");
 }
 
+/* Verify that hk_cmd_buffer_publish_cached_uploads() piggybacks pending
+ * descriptor dc civac fences onto its single completion fence when command
+ * uploads are dirty, drains the fence on an empty command buffer when
+ * descriptor flushes are pending, and emits zero fences on an empty command
+ * buffer with no pending descriptor flushes. */
+static void
+test_desc_flush_fence_hoist_into_cb_publish(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+
+   /* 1. Empty CB + no pending descriptor flush -> 0 fences. */
+   hk_desc_clear_unfence_flush();
+   reset_flushes();
+   assert(!hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 0 && !hk_desc_flush_fence_pending);
+
+   /* 2. Empty CB + pending descriptor flush -> drains 1 fence and clears flag. */
+   hk_desc_note_unfence_flush();
+   reset_flushes();
+   assert(!hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1 && !hk_desc_flush_fence_pending);
+
+   /* 3. Dirty CB + pending descriptor flush -> shares the single CB fence. */
+   struct agx_ptr p = hk_pool_alloc(&f.cmd, 256, 64);
+   assert(p.cpu != NULL);
+   hk_desc_note_unfence_flush();
+   reset_flushes();
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1 && !hk_desc_flush_fence_pending);
+
+   /* 4. hk_FlushMappedMemoryRanges() also clears pending descriptor fence. */
+   uint8_t mem_buf[4096] = {0};
+   struct agx_bo mem_bo = {
+      .dev = &f.dev.dev,
+      .size = sizeof(mem_buf),
+      .flags = AGX_BO_WRITEBACK,
+      ._map = mem_buf,
+   };
+   struct hk_device_memory mem = {
+      .vk = {.size = sizeof(mem_buf)},
+      .bo = &mem_bo,
+      .map = mem_buf,
+   };
+   vk_object_base_init(&f.dev.vk, &mem.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   const VkMappedMemoryRange r = {
+      .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+      .memory = hk_device_memory_to_handle(&mem),
+      .offset = 0,
+      .size = 256,
+   };
+   hk_desc_note_unfence_flush();
+   reset_flushes();
+   assert(hk_FlushMappedMemoryRanges(hk_device_to_handle(&f.dev), 1, &r) ==
+          VK_SUCCESS);
+   assert(fence_count == 1 && !hk_desc_flush_fence_pending);
+
+   /* 5. Direct hk_CmdBindDescriptorSets() flushes a never-updated set's
+    *    deferred uncleaned_span and notes the pending fence for CB end. */
+   vk_object_base_init(&f.dev.vk, &f.cmd.vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   uint8_t set_buf[256] = {0};
+   struct hk_descriptor_set_layout bind_layout = {0};
+   vk_object_base_init(&f.dev.vk, &bind_layout.vk.base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT);
+   struct vk_pipeline_layout pipe_layout = {0};
+   vk_object_base_init(&f.dev.vk, &pipe_layout.base,
+                       VK_OBJECT_TYPE_PIPELINE_LAYOUT);
+   pipe_layout.set_count = 1;
+   pipe_layout.set_layouts[0] = &bind_layout.vk;
+   struct hk_descriptor_set bind_set = {0};
+   vk_object_base_init(&f.dev.vk, &bind_set.base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   bind_set.layout = &bind_layout;
+   bind_set.mapped_ptr = set_buf;
+   bind_set.addr = UINT64_C(0x60000000);
+   bind_set.size = sizeof(set_buf);
+   bind_set.cpu_cached = true;
+   bind_set.uncleaned_span = hk_desc_uncleaned_pack(0, sizeof(set_buf));
+
+   VkDescriptorSet bind_ds = hk_descriptor_set_to_handle(&bind_set);
+   hk_desc_clear_unfence_flush();
+   reset_flushes();
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(&f.cmd),
+                            VK_PIPELINE_BIND_POINT_COMPUTE,
+                            vk_pipeline_layout_to_handle(&pipe_layout), 0, 1,
+                            &bind_ds, 0, NULL);
+   assert(bind_set.uncleaned_span == 0);
+   assert(flush_count == 1 && fence_count == 0 && hk_desc_flush_fence_pending);
+   assert(find_flush(set_buf, sizeof(set_buf)));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1 && !hk_desc_flush_fence_pending);
+   vk_object_base_finish(&bind_set.base);
+   vk_object_base_finish(&pipe_layout.base);
+   vk_object_base_finish(&bind_layout.vk.base);
+
+   /* 6. hk_SetEvent() drains a pending descriptor flush fence before setting
+    *    the event word visible to waiting GPU work. */
+   uint64_t ev_status[2] = {0, 0};
+   struct hk_event ev = {0};
+   vk_object_base_init(&f.dev.vk, &ev.base, VK_OBJECT_TYPE_EVENT);
+   simple_mtx_init(&ev.lock, mtx_plain);
+   util_dynarray_init(&ev.ops, NULL);
+   ev.status = ev_status;
+   hk_desc_note_unfence_flush();
+   reset_flushes();
+   assert(hk_SetEvent(hk_device_to_handle(&f.dev), hk_event_to_handle(&ev)) ==
+          VK_SUCCESS);
+   assert(fence_count == 1 && !hk_desc_flush_fence_pending);
+   assert(ev_status[0] == HK_EVENT_SET);
+   util_dynarray_fini(&ev.ops);
+   simple_mtx_destroy(&ev.lock);
+   vk_object_base_finish(&ev.base);
+
+   fixture_fini(&f);
+   printf("PASS test_desc_flush_fence_hoist_into_cb_publish\n");
+}
+
 int
 main(void)
 {
@@ -1375,5 +1496,6 @@ main(void)
    test_g18_indirect_stream_padding_cleaned();
    test_flush_mapped_memory_ranges();
    test_bo_sync_for_device_and_physical_sparse_map();
+   test_desc_flush_fence_hoist_into_cb_publish();
    return 0;
 }
