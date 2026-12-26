@@ -30,10 +30,20 @@
  *      ffma(0.25, fadd(flog2(dx2), flog2(dy2)), flog2(uniform_scale)),
  *    allowing preamble formation to hoist flog2(uniform_scale) and cutting
  *    4 serial SFUs (depth 3) to 2 parallel SFUs (depth 1).
+ *
+ * 3. Same-block fast-math frcp(x) -> fmul(frsq(x), frsq(x)):
+ *    When a basic block already computes fast-math frsq(x) on a scalar x
+ *    proven non-negative, replace fast-math frcp(x) of the same scalar and
+ *    bit size with fmul(r, r). If frsq(x) appears later in the same block,
+ *    hoist it immediately before the earliest matching frcp(x) (safe because
+ *    x already dominates frcp(x) and both execute unconditionally in the same
+ *    block). This cuts paired SFU pressure in half (common in point/spot
+ *    light loops computing both inversesqrt(d2) and 1.0 / d2).
  */
 
 #define AGX_LOG_SQRT_MAX_TERMS 8
 #define AGX_LOG_SQRT_MAX_DEPTH 8
+#define AGX_RCP_FROM_RSQ_MAX_OPS 32
 
 static inline bool
 alu_allows_min_max_mul_fold(const nir_alu_instr *alu)
@@ -46,6 +56,14 @@ alu_allows_log_decomp(const nir_alu_instr *alu)
 {
    return !(alu->fp_math_ctrl &
             (nir_fp_exact | nir_fp_preserve_nan | nir_fp_preserve_inf));
+}
+
+static inline bool
+alu_allows_rcp_from_rsq(const nir_alu_instr *alu)
+{
+   return !(alu->fp_math_ctrl &
+            (nir_fp_exact | nir_fp_preserve_nan | nir_fp_preserve_inf |
+             nir_fp_preserve_signed_zero));
 }
 
 static inline bool
@@ -645,6 +663,93 @@ try_opt_flog2(nir_builder *b, nir_alu_instr *log_alu)
    return true;
 }
 
+struct rcp_rsq_entry {
+   nir_alu_instr *alu;
+   nir_scalar arg;
+   unsigned pos;
+};
+
+static bool
+opt_rcp_from_rsq_block(nir_builder *b, nir_block *block)
+{
+   struct rcp_rsq_entry rsqs[AGX_RCP_FROM_RSQ_MAX_OPS];
+   struct rcp_rsq_entry rcps[AGX_RCP_FROM_RSQ_MAX_OPS];
+   unsigned num_rsqs = 0;
+   unsigned num_rcps = 0;
+   unsigned pos = 0;
+
+   nir_foreach_instr(instr, block) {
+      pos++;
+      if (instr->type != nir_instr_type_alu)
+         continue;
+
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if ((alu->op != nir_op_frsq && alu->op != nir_op_frcp) ||
+          !is_scalar_float_alu(alu) || !alu_allows_rcp_from_rsq(alu))
+         continue;
+
+      nir_scalar arg = nir_scalar_chase_movs(
+         nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+
+      if (alu->op == nir_op_frsq) {
+         if (num_rsqs < AGX_RCP_FROM_RSQ_MAX_OPS) {
+            rsqs[num_rsqs++] = (struct rcp_rsq_entry){
+               .alu = alu,
+               .arg = arg,
+               .pos = pos,
+            };
+         }
+      } else {
+         if (num_rcps < AGX_RCP_FROM_RSQ_MAX_OPS) {
+            rcps[num_rcps++] = (struct rcp_rsq_entry){
+               .alu = alu,
+               .arg = arg,
+               .pos = pos,
+            };
+         }
+      }
+   }
+
+   if (num_rsqs == 0 || num_rcps == 0)
+      return false;
+
+   bool progress = false;
+   for (unsigned i = 0; i < num_rcps; ++i) {
+      nir_alu_instr *rcp = rcps[i].alu;
+      struct rcp_rsq_entry *match = NULL;
+
+      for (unsigned j = 0; j < num_rsqs; ++j) {
+         if (rsqs[j].alu->def.bit_size == rcp->def.bit_size &&
+             nir_scalar_equal(rsqs[j].arg, rcps[i].arg)) {
+            match = &rsqs[j];
+            break;
+         }
+      }
+
+      if (!match || !scalar_is_known_nonneg(rcps[i].arg, AGX_LOG_SQRT_MAX_DEPTH))
+         continue;
+
+      nir_alu_instr *rsq = match->alu;
+      if (match->pos > rcps[i].pos) {
+         /* Move frsq(x) right before the earliest matching frcp(x) in this
+          * block, reusing rcp's source operand so SSA dominance holds even if
+          * rsq originally read through an intermediate mov after rcp. */
+         nir_src_rewrite(&rsq->src[0].src, rcp->src[0].src.ssa);
+         rsq->src[0].swizzle[0] = rcp->src[0].swizzle[0];
+         nir_instr_move(nir_before_instr(&rcp->instr), &rsq->instr);
+         match->pos = rcps[i].pos;
+      }
+
+      b->cursor = nir_before_instr(&rcp->instr);
+      b->fp_math_ctrl = rcp->fp_math_ctrl;
+      nir_def *sq = nir_fmul(b, &rsq->def, &rsq->def);
+      nir_def_replace(&rcp->def, sq);
+      progress = true;
+   }
+
+   return progress;
+}
+
 bool
 agx_nir_opt_log_sqrt(nir_shader *shader)
 {
@@ -670,6 +775,12 @@ agx_nir_opt_log_sqrt(nir_shader *shader)
             if (instr->type == nir_instr_type_alu)
                impl_progress |= try_opt_flog2(&b, nir_instr_as_alu(instr));
          }
+      }
+
+      /* Replace remaining same-block frcp(x) with fmul(frsq(x), frsq(x))
+       * when x is known non-negative. */
+      nir_foreach_block(block, impl) {
+         impl_progress |= opt_rcp_from_rsq_block(&b, block);
       }
 
       if (impl_progress) {
