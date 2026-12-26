@@ -17,6 +17,7 @@
 #include "aurora/lib/agx_device.h"
 #include "aurora/vulkan/hk_device.h"
 #include "aurora/vulkan/hk_instance.h"
+#include "aurora/vulkan/hk_nir_vertex_preamble.h"
 #include "aurora/vulkan/hk_physical_device.h"
 #include "aurora/vulkan/hk_shader.h"
 #include "compiler/glsl_types.h"
@@ -85,6 +86,7 @@ __wrap_hk_device_ensure_geometry_heap(struct hk_device *dev)
 /* How many dwords the programs of each kind store at the end of the query
  * context. The software variant is a compute shader by the time it gets here. */
 static unsigned render_dwords, kernel_dwords;
+static unsigned last_intersect_ctx_base;
 
 static void
 note_compile(nir_shader *nir)
@@ -94,6 +96,10 @@ note_compile(nir_shader *nir)
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx) {
+            last_intersect_ctx_base = nir_intrinsic_base(intr);
+            continue;
+         }
          if (intr->intrinsic != nir_intrinsic_store_scs_agx ||
              nir_intrinsic_base(intr) != 0x6068)
             continue;
@@ -326,11 +332,97 @@ test_variants(struct fixture *f)
    vk_shader_destroy(&f->dev->vk, &vs->vk, &f->dev->vk.alloc);
 }
 
+static nir_shader *
+build_cs_rq(bool candidates)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      candidates ? "compute candidate query" : "compute compact query");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *query =
+      nir_local_variable_create(b.impl, glsl_uint64_t_type(), "query");
+   query->data.ray_query = true;
+   nir_def *rq = &nir_build_deref_var(&b, query)->def;
+   nir_def *as = nir_load_global_constant(
+      &b, 1, 64, nir_imm_int64(&b, UINT64_C(0x10003000000)), .align_mul = 8);
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_rq_initialize(&b, rq, as, nir_imm_int(&b, candidates ? 0x0u : 0x201u),
+                     nir_imm_int(&b, 0xff),
+                     nir_vec3(&b, nir_u2f32(&b, gid), nir_imm_float(&b, 0),
+                              nir_imm_float(&b, 0)),
+                     nir_imm_float(&b, 0.001f), nir_imm_vec3(&b, 0, 0, 1),
+                     nir_imm_float(&b, 100.0f));
+   nir_push_loop(&b);
+   nir_break_if(&b, nir_inot(&b, nir_rq_proceed(&b, 1, rq)));
+   if (candidates) {
+      nir_def *cand_type = nir_rq_load(
+         &b, 1, 32, rq,
+         .ray_query_value = nir_ray_query_value_intersection_type,
+         .committed = false);
+      nir_push_if(&b, nir_ieq_imm(&b, cand_type, 0));
+      nir_rq_confirm_intersection(&b, rq);
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *inst_id = nir_rq_load(
+      &b, 1, 32, rq,
+      .ray_query_value = nir_ray_query_value_intersection_instance_id,
+      .committed = true);
+   nir_def *hit_t = nir_rq_load(
+      &b, 1, 32, rq,
+      .ray_query_value = nir_ray_query_value_intersection_t,
+      .committed = true);
+   nir_store_global(&b, nir_vec2(&b, inst_id, hit_t),
+                    nir_iadd(&b, nir_imm_int64(&b, UINT64_C(0x200000000)),
+                             nir_u2u64(&b, nir_imul_imm(&b, gid, 8))),
+                    .align_mul = 8, .write_mask = 3);
+   nir_shader_gather_info(b.shader, b.impl);
+   return b.shader;
+}
+
+static void
+test_compute_rq_compact_detection(struct fixture *f)
+{
+   for (unsigned cand = 0; cand < 2; ++cand) {
+      nir_shader *nir = build_cs_rq(cand != 0);
+      hk_device_shader_ops.preprocess_nir(&f->pdev->vk, nir,
+                                          &vk_robustness_disabled);
+      struct vk_shader_compile_info info = {
+         .stage = MESA_SHADER_COMPUTE,
+         .nir = nir,
+         .robustness = &vk_robustness_disabled,
+      };
+      struct vk_shader *shader = NULL;
+      render_dwords = kernel_dwords = 0;
+      last_intersect_ctx_base = ~0u;
+      CHECK(hk_device_shader_ops.compile(&f->dev->vk, 1, &info, NULL, NULL,
+                                         &f->dev->vk.alloc, &shader) ==
+            VK_SUCCESS);
+      CHECK(shader);
+
+      struct hk_api_shader *cs = container_of(shader, struct hk_api_shader, vk);
+      const struct hk_shader *v = &cs->variants[0];
+      CHECK(v->compiled && v->b.info.uses_ray_traversal);
+      CHECK(v->info.agx3b_gen1_rq_compact == (cand == 0));
+      CHECK(v->info.agx3_root_uniform == HK_NATIVE_QUERY_STATE_HALFS);
+      CHECK(last_intersect_ctx_base ==
+            (cand ? HK_GEN1_RQ_CANDIDATE_CONTEXT_UNIFORM
+                  : HK_GEN1_RQ_COMPACT_CONTEXT_UNIFORM));
+      vk_shader_destroy(&f->dev->vk, &cs->vk, &f->dev->vk.alloc);
+   }
+}
+
 int
 main(void)
 {
    static const enum agx_chip chips[] = {
       AGX_CHIP_G15G,
+      AGX_CHIP_G15S,
       AGX_CHIP_G16G,
       AGX_CHIP_G17P,
    };
@@ -341,6 +433,7 @@ main(void)
       struct fixture f;
       fixture_init(&f, chips[i]);
       test_variants(&f);
+      test_compute_rq_compact_detection(&f);
       fixture_fini(&f);
    }
    glsl_type_singleton_decref();

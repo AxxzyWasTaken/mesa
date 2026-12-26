@@ -64,6 +64,7 @@
 #include "aurora/vulkan/hk_descriptor_set_layout.h"
 #include "aurora/vulkan/hk_device.h"
 #include "aurora/vulkan/hk_entrypoints.h"
+#include "aurora/vulkan/hk_nir_vertex_preamble.h"
 #include "aurora/vulkan/hk_image_view.h"
 #include "aurora/vulkan/hk_instance.h"
 #include "aurora/vulkan/hk_nir_lower_image_view_min_lod.h"
@@ -2517,11 +2518,13 @@ test_agx3_ray_query_twin_uniforms(enum agx_chip chip)
    CHECK(f->cmd.uploader.main.offset == main_offset);
 
    const uint64_t heaps = f->dev.rodata.indexed_heap_pointers;
-   /* Each stage has a block of its own, in halves 0..167. */
+   /* Each stage has a block of its own, in halves 0..39. */
    const struct agx3_ioto_uniform_range *vs_rq = &recorded_vs.ranges[0];
    const struct agx3_ioto_uniform_range *fs_rq = &recorded_fs.ranges[0];
-   CHECK(vs_rq->start_halfs == 0 && vs_rq->size_halfs == 168);
-   CHECK(fs_rq->start_halfs == 0 && fs_rq->size_halfs == 168);
+   CHECK(vs_rq->start_halfs == 0 &&
+         vs_rq->size_halfs == HK_NATIVE_QUERY_STATE_HALFS);
+   CHECK(fs_rq->start_halfs == 0 &&
+         fs_rq->size_halfs == HK_NATIVE_QUERY_STATE_HALFS);
    CHECK(vs_rq->address != fs_rq->address);
    check_twin_loads(&recorded_vs, &captured[0], "vertex ray query block",
                     vs_rq->address);
@@ -2633,7 +2636,8 @@ test_agx3_compute_ray_query_twin_uniforms(enum agx_chip chip)
       CHECK(sites[i].kind == (i == INDIRECT
                                  ? HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT
                                  : HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT));
-      CHECK(blocks[i].start_halfs == 0 && blocks[i].size_halfs == 168);
+      CHECK(blocks[i].start_halfs == 0 &&
+            blocks[i].size_halfs == HK_NATIVE_QUERY_STATE_HALFS);
       for (unsigned j = 0; j < i; ++j)
          CHECK(blocks[i].address != blocks[j].address);
       recorded_va[i] = decode_agx3_cdm_program_va(sites[i].record);
@@ -3064,7 +3068,8 @@ test_agx3_all_ranges_ray_query_vertex(enum agx_chip chip)
       .prolog = {
          .attribs[0] = {.format = PIPE_FORMAT_R32G32B32A32_FLOAT, .stride = 16},
          .hw = true,
-         .uniform_base = AGX_ABI_G17P_TEXTURE_POINTER_HALFS + 168,
+         .uniform_base =
+            AGX_ABI_G17P_TEXTURE_POINTER_HALFS + HK_NATIVE_QUERY_STATE_HALFS,
       },
    };
    BITSET_COPY(vs_key.prolog.component_mask,

@@ -21,6 +21,7 @@
 #include "hk_compute_pair.h"
 #include "hk_nir_match_pointwise_clamp.h"
 #include "hk_nir_root_size.h"
+#include "hk_nir_vertex_preamble.h"
 #include "hk_nir_wgid.h"
 #include "hk_pack.h"
 #include "hk_agx3b_storage_image.h"
@@ -2179,10 +2180,10 @@ hk_g17p_internal_graphics_uniform_ranges(
 
    if (!!texture_pointers != s->info.agx3_indexed_sampler_valid)
       return false;
-   /* The state of a native ray query owns halves 0..167. The heap pointers
+   /* The state of a native ray query owns halves 0..39. The heap pointers
     * follow it, as in a render (hk_g17p_graphics_uniform_ranges()). */
    const unsigned texture_uniform_base =
-      s->info.agx3_gen1_fragment_rq ? 168 : 0;
+      s->info.agx3_gen1_fragment_rq ? HK_NATIVE_QUERY_STATE_HALFS : 0;
    const unsigned uniform_base = (s->info.agx3_indexed_sampler_valid
       ? AGX_ABI_G17P_TEXTURE_POINTER_HALFS : 0) + texture_uniform_base;
 
@@ -2322,7 +2323,7 @@ hk_g17p_compute_uniform_ranges_ex(
       const unsigned texture_uniform =
          (agx_chip_g17_m5(chip) || agx_chip_is_agx3d(chip)) &&
          (root_uniform == 48 || root_uniform == 164 || root_uniform == 176) ? root_uniform - 8 :
-         root_uniform >= 168 ? 168 : 0;
+         root_uniform >= HK_NATIVE_QUERY_STATE_HALFS ? HK_NATIVE_QUERY_STATE_HALFS : 0;
       ranges[count++] = (struct agx3_ioto_uniform_range){
          .start_halfs = texture_uniform,
          .size_halfs = root_uniform - texture_uniform,
@@ -5566,7 +5567,10 @@ hk_fs2cs_dispatch_g17p(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
          return false;
       count = 1;
       if (texture_pointers) {
-         const unsigned texture_uniform = root_uniform >= 168 ? 168 : 0;
+         const unsigned texture_uniform =
+            root_uniform >= HK_NATIVE_QUERY_STATE_HALFS
+               ? HK_NATIVE_QUERY_STATE_HALFS
+               : 0;
          ranges[count++] = (struct agx3_ioto_uniform_range){
             .start_halfs = texture_uniform,
             .size_halfs = root_uniform - texture_uniform,
@@ -12253,7 +12257,9 @@ hk_patch_agx3_cdm_shader_lazy_twin_site(
             (m5 || g18) && (root_uniform == 48 || root_uniform == 164 ||
                             root_uniform == 176)
                ? root_uniform - 8
-               : root_uniform >= 168 ? 168 : 0;
+               : root_uniform >= HK_NATIVE_QUERY_STATE_HALFS
+                    ? HK_NATIVE_QUERY_STATE_HALFS
+                    : 0;
          ranges[count++] = (struct agx3_ioto_uniform_range){
             .start_halfs = texture_uniform,
             .size_halfs = root_uniform - texture_uniform,

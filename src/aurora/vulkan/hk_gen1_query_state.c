@@ -3,17 +3,15 @@
  */
 #include "hk_cmd_buffer.h"
 #include "hk_acceleration_structure.h"
+#include "hk_nir_vertex_preamble.h"
 #include "aurora/lib/agx_scs_layout.h"
 #include "util/u_debug.h"
 #include <string.h>
 
-#define HK_GEN1_RQ_UNIFORM_BYTES         512u
-#define HK_GEN1_RQ_UNIFORM_TEMPLATE_BYTES 320u
-#define HK_GEN1_RQ_CONTEXT_OFFSET        352u
+#define HK_GEN1_RQ_UNIFORM_BYTES         256u
+#define HK_GEN1_RQ_CONTEXT_OFFSET        96u
 #define HK_GEN1_RQ_MAX_CONTEXT_WORDS                                           \
    ((HK_GEN1_RQ_UNIFORM_BYTES - HK_GEN1_RQ_CONTEXT_OFFSET) / sizeof(uint32_t))
-#define HK_GEN1_RQ_LEGACY_STATE_BASE     UINT64_C(0x20d0000000)
-#define HK_GEN1_RQ_LEGACY_STATE_END      UINT64_C(0x20d0060000)
 
 /* The generated runtime writes traversal state with stscs, into the kernel's
  * per-kick SCS allocation. The user image supplies only global-load data;
@@ -42,11 +40,23 @@ hk_gen1_query_state(struct hk_cmd_buffer *cmd,
    return cached->va->addr;
 }
 
-/* Upload the 512-byte uniform block a Gen1 native ray query reads, for both
- * compute and graphics launches: the generated runtime's uniforms rebased
- * onto this kick's state image, the AS-table and candidate constants, and the
- * caller's launch context (context_words words, at byte 352). Graphics
- * launches also publish the packed SCS layout through a profile pointer.
+/* Upload the compact 40-half (80-byte) uniform block plus launch context
+ * (at byte 96, up to 40 dwords) a Gen1 native ray query reads, for both
+ * compute and graphics launches:
+ *   u4..u7   request flags (0x4000000000 for candidate mode, 0 for compact)
+ *   u8..u11  warp save-area SCS base (0x6000)
+ *   u12..u15 per-thread payload SCS base (0x8000)
+ *   u16..u19 default BVH selector (1)
+ *   u20..u23 launch context pointer (u.gpu + HK_GEN1_RQ_CONTEXT_OFFSET)
+ *   u24..u25 traversal status SCS offset (0x100)
+ *   u26      16-bit candidate intersect_ray context constant (0x0006)
+ *   u28      16-bit compact intersect_ray context constant (0x0001)
+ *   u32..u35 hardware fixed AS-table base VA (intersect_ray KV(49, 32))
+ *
+ * The generated runtime programs load their own constants from constants_va
+ * and SCS[0x6000] rather than the caller's uniform file, so caller uniforms
+ * u40..u511 remain free for root descriptors, heaps, and preamble promotion.
+ * Graphics launches also publish the packed SCS layout through a profile pointer.
  */
 bool
 hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
@@ -75,16 +85,6 @@ hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
    const uint64_t state = hk_gen1_query_state(cmd, &scs);
    if (!state)
       return false;
-   for (unsigned i = 0; i < 74; i += 2) {
-      uint64_t value;
-      memcpy(&value, dev->gen1_rq_uniforms + 4 * i, sizeof(value));
-      if (value >= HK_GEN1_RQ_LEGACY_STATE_BASE &&
-          value < HK_GEN1_RQ_LEGACY_STATE_END) {
-         const uint64_t offset = value - HK_GEN1_RQ_LEGACY_STATE_BASE;
-         if (state > UINT64_MAX - offset)
-            return false;
-      }
-   }
 
    struct agx_ptr u = hk_pool_alloc(cmd, HK_GEN1_RQ_UNIFORM_BYTES, 16);
    if (!u.cpu || !u.gpu || u.gpu > UINT64_MAX - HK_GEN1_RQ_CONTEXT_OFFSET)
@@ -102,45 +102,31 @@ hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
    }
 
    memset(u.cpu, 0, HK_GEN1_RQ_UNIFORM_BYTES);
-   memcpy(u.cpu, dev->gen1_rq_uniforms, HK_GEN1_RQ_UNIFORM_TEMPLATE_BYTES);
-   for (unsigned i = 0; i < 74; i += 2) {
-      uint64_t value;
-      memcpy(&value, (uint8_t *)u.cpu + 4 * i, sizeof(value));
-      if (value >= HK_GEN1_RQ_LEGACY_STATE_BASE &&
-          value < HK_GEN1_RQ_LEGACY_STATE_END) {
-         value = state + (value - HK_GEN1_RQ_LEGACY_STATE_BASE);
-         memcpy((uint8_t *)u.cpu + 4 * i, &value, sizeof(value));
-      }
-   }
-   uint64_t ctx = u.gpu + HK_GEN1_RQ_CONTEXT_OFFSET;
-   const uint32_t constants[] = {
-      0x3f7ffffe, 0x3f800001, 0x6000,    0x8000,     0xfe00001,
-      0x1000,     0x100,      0x10002,   0x1ffff,    0x20000,
-      0x400000,   0x1f000000, 0x34a00000, 0x40000000, 0xfffeff00,
-   };
-   memcpy((uint8_t *)u.cpu + 118 * 2, constants, sizeof(constants));
-   uint32_t *uw = u.cpu;
-   uw[106 / 2] = 88;
-   uw[48 / 2] = scs.end[6];
-   uw[50 / 2] = scs.end[11];
-   uw[52 / 2] = packed;
-   uw[54 / 2] = packed >> 32;
+   const uint64_t request = candidates ? UINT64_C(0x0000004000000000) : 0;
+   const uint64_t savebase = UINT64_C(0x0000000000006000);
+   const uint64_t payload = UINT64_C(0x0000000000008000);
+   const uint64_t bvh = UINT64_C(0x0000000000000001);
+   const uint64_t ctx = u.gpu + HK_GEN1_RQ_CONTEXT_OFFSET;
+   const uint32_t status = UINT32_C(0x00000100);
+   const uint16_t intersect_ctx =
+      candidates ? UINT16_C(0x0006) : UINT16_C(0x0001);
+   const unsigned intersect_ctx_half =
+      candidates ? HK_GEN1_RQ_CANDIDATE_CONTEXT_UNIFORM
+                 : HK_GEN1_RQ_COMPACT_CONTEXT_UNIFORM;
+
+   memcpy((uint8_t *)u.cpu + 4 * 2, &request, sizeof(request));
+   memcpy((uint8_t *)u.cpu + 8 * 2, &savebase, sizeof(savebase));
+   memcpy((uint8_t *)u.cpu + 12 * 2, &payload, sizeof(payload));
+   memcpy((uint8_t *)u.cpu + 16 * 2, &bvh, sizeof(bvh));
+   memcpy((uint8_t *)u.cpu + 20 * 2, &ctx, sizeof(ctx));
+   memcpy((uint8_t *)u.cpu + 24 * 2, &status, sizeof(status));
+   memcpy((uint8_t *)u.cpu + intersect_ctx_half * 2, &intersect_ctx,
+          sizeof(intersect_ctx));
    memcpy((uint8_t *)u.cpu + 32 * 2, &table, sizeof(table));
+
    context[2] = packed;
    context[3] = packed >> 32;
    context[20] = scs.end[5];
-   if (candidates) {
-      const uint32_t candidate_constants[] = {
-         0x3fffffff, 0x3f7ffffe, 0x3f800001, 0x6000,     0x8000,
-         0x10000,    0x60400,    0x3ffd0fe0, 0x914348a1, 0x100,
-         0x10002,    0x1ffff,    0x20000,    0xfffff,    0x400000,
-         0x1f000001, 0x34a00000, 0xfe000000, 0xfe1ffffe, 0xfffe0000,
-         0xfffeff00,
-      };
-      memcpy((uint8_t *)u.cpu + 110 * 2, candidate_constants,
-             sizeof(candidate_constants));
-      uw[104 / 2] = 304;
-   }
    if (profile) {
       memcpy(p.cpu, &packed, sizeof(packed));
       context[9] = 0;
@@ -151,11 +137,9 @@ hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd, uint32_t *context,
    memcpy(context + 12, &table, sizeof(table));
    memcpy((uint8_t *)u.cpu + HK_GEN1_RQ_CONTEXT_OFFSET, context,
           (size_t)context_words * sizeof(*context));
-   memcpy((uint8_t *)u.cpu + 320, &ctx, sizeof(ctx));
-   memcpy((uint8_t *)u.cpu + 328, &table, sizeof(table));
    *range = (struct agx3_ioto_uniform_range){
       .start_halfs = 0,
-      .size_halfs = 168,
+      .size_halfs = HK_NATIVE_QUERY_STATE_HALFS,
       .address = u.gpu,
    };
    hk_cmd_buffer_retain_bo(cmd, dev->gen1_rq_code);

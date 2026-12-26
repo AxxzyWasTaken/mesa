@@ -365,7 +365,7 @@ reference_vs_link_key_build(struct hk_device *dev, struct hk_shader *sw_vs,
       key->prolog.uniform_base =
          (sw_vs->info.agx3_indexed_sampler_valid
              ? AGX_ABI_G17P_TEXTURE_POINTER_HALFS : 0) +
-         (sw_vs->info.agx3_gen1_fragment_rq ? 168 : 0);
+         (sw_vs->info.agx3_gen1_fragment_rq ? HK_NATIVE_QUERY_STATE_HALFS : 0);
       BITSET_COPY(key->prolog.component_mask,
                   sw_vs->info.vs.attrib_components_read);
    }

@@ -7,6 +7,7 @@
 #include "hk_cmd_buffer.h"
 #include "hk_compute_pair.h"
 #include "hk_identity_copy4.h"
+#include "hk_nir_vertex_preamble.h"
 #include "util/format/u_format.h"
 #include "hk_frame_anatomy.h"
 #include "hk_pass_merge.h"
@@ -7899,7 +7900,8 @@ hk_g17p_graphics_uniform_ranges(
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    size_t count = 0;
    const unsigned root_uniform = s->info.agx3_root_uniform;
-   const unsigned texture_uniform_base = s->info.agx3_gen1_fragment_rq ? 168 : 0;
+   const unsigned texture_uniform_base =
+      s->info.agx3_gen1_fragment_rq ? HK_NATIVE_QUERY_STATE_HALFS : 0;
    if (s->info.agx3_gen1_fragment_rq) {
       if (linked->g17p_prolog_uses_root ||
           agx_tilebuffer_spills(&cmd->state.gfx.render.tilebuffer) ||
@@ -14322,7 +14324,8 @@ hk_lazy_twin_upload_agx3_graphics_program(
       fragment && agx_tilebuffer_spills(&site->fs.tilebuffer);
    const unsigned root_uniform = s->info.agx3_root_uniform;
    /* The uniform layout of hk_g17p_graphics_uniform_ranges(). */
-   const unsigned texture_uniform_base = s->info.agx3_gen1_fragment_rq ? 168 : 0;
+   const unsigned texture_uniform_base =
+      s->info.agx3_gen1_fragment_rq ? HK_NATIVE_QUERY_STATE_HALFS : 0;
 
    struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    size_t count = 0;

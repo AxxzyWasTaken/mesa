@@ -962,6 +962,69 @@ check_per_query_compact_scs(void)
    }
 }
 
+static void
+check_compact_40_uniform_layout(void)
+{
+   /* Verify both candidate (alpha-test) and compact (opaque) Gen1 ray-query
+    * lowerings keep every load_preamble and intersect_ray_gen1_agx uniform
+    * inside the compact 40-half (0..39) reservation, with distinct candidate
+    * (u26) vs compact (u28) context uniforms and zero stray reads from legacy
+    * uniform slots 40..167. */
+   for (unsigned cand = 0; cand < 2; ++cand) {
+      nir_shader *nir = build_rq_shader(
+         cand ? RQ_ALPHA_TEST_CONFIRM : RQ_EMPTY_LOOP,
+         cand ? 0x0u : 0x201u, false, true, false);
+      const unsigned expect_ctx = cand ? 26u : 28u;
+      const struct agx_gen1_ray_query_layout layout = {
+         .payload_uniform = 12,
+         .bvh_uniform = 16,
+         .status_uniform = 24,
+         .context_uniform = 20,
+         .as_table_uniform = 32,
+         .savebase_uniform = 8,
+         .request_uniform = 4,
+         .intersect_context_uniform = expect_ctx,
+         .launch_header = cand ? 0x210000 : 0x110000,
+         .candidates = cand != 0,
+      };
+      CHECK(agx_nir_lower_gen1_ray_query(nir, &layout));
+      nir_validate_shader(nir, "compact_40_layout");
+
+      unsigned preamble_loads = 0;
+      unsigned intersects = 0;
+      bool saw_request = false, saw_savebase = false, saw_payload = false;
+      bool saw_context = false, saw_status = false;
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_preamble) {
+                  const unsigned base = nir_intrinsic_base(intr);
+                  const unsigned halfs =
+                     (intr->def.bit_size / 16u) * intr->def.num_components;
+                  CHECK(base + halfs <= 40u);
+                  preamble_loads++;
+                  saw_request |= base == 4u;
+                  saw_savebase |= base == 8u;
+                  saw_payload |= base == 12u;
+                  saw_context |= base == 20u;
+                  saw_status |= base == 24u;
+               } else if (intr->intrinsic == nir_intrinsic_intersect_ray_gen1_agx) {
+                  CHECK(nir_intrinsic_base(intr) == expect_ctx);
+                  intersects++;
+               }
+            }
+         }
+      }
+      CHECK(preamble_loads > 0 && intersects > 0);
+      CHECK(saw_request && saw_savebase && saw_payload && saw_context &&
+            saw_status);
+      ralloc_free(nir);
+   }
+}
+
 int
 main(void)
 {
@@ -1026,6 +1089,7 @@ main(void)
    check_flag_analysis_exprs();
    check_per_query_compact_scs();
    check_compact_runtime_bodies();
+   check_compact_40_uniform_layout();
    glsl_type_singleton_decref();
    puts("agx3b_compact_rq: PASS");
    return 0;

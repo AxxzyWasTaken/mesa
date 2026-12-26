@@ -13169,13 +13169,18 @@ hk_gen1_ray_query_layout(struct hk_device *dev, const nir_shader *nir)
       agx3b_nir_ray_query_can_use_compact_scs(nir, position_fetch);
    const bool candidates = !compact;
    return (struct agx_gen1_ray_query_layout){
-      .payload_uniform = candidates ? 118 : 124,
-      .bvh_uniform = 96,
-      .status_uniform = candidates ? 128 : 130,
+      .payload_uniform = 12,
+      .bvh_uniform = 16,
+      .status_uniform = 24,
       .candidates = candidates,
       .launch_header = candidates ? 0x210000 : 0x110000,
-      .context_uniform = 160,
-      .as_table_uniform = 164,
+      .context_uniform = 20,
+      .as_table_uniform = 32,
+      .savebase_uniform = 8,
+      .request_uniform = 4,
+      .intersect_context_uniform = candidates
+         ? HK_GEN1_RQ_CANDIDATE_CONTEXT_UNIFORM
+         : HK_GEN1_RQ_COMPACT_CONTEXT_UNIFORM,
       .fragment_shader = dev->gen1_native_rq,
       /* For the hardware variant. The next stages do not tell which variants
        * there are, as the driver adds geometry shaders of its own. Evaluation
@@ -18987,7 +18992,8 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                if (instr->type == nir_instr_type_intrinsic &&
                    nir_instr_as_intrinsic(instr)->intrinsic ==
                       nir_intrinsic_intersect_ray_gen1_agx) {
-                  if (nir_intrinsic_base(nir_instr_as_intrinsic(instr)) == 126)
+                  if (nir_intrinsic_base(nir_instr_as_intrinsic(instr)) ==
+                      HK_GEN1_RQ_COMPACT_CONTEXT_UNIFORM)
                      saw_compact = true;
                   else
                      saw_candidates = true;
@@ -19035,7 +19041,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
           * 0..7. The monolithic VBO lowering may already have materialized
           * vertex ABI preamble loads, so move those as one unit before root
           * and descriptor-set lowering allocates the following ranges.
-          * A native query owns halves 0..167 and its heaps start at 168, so
+          * A native query owns halves 0..39 and its heaps start at 40, so
           * only the vertex ABI above the query state moves: the query
           * lowering has already read its state from fixed halves, which the
           * driver publishes there (hk_gen1_upload_fragment_query_state()).
@@ -19278,7 +19284,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
       if (nir->info.stage == MESA_SHADER_VERTEX) {
          /* Both native AGX3 shader ABIs reserve halves 0..7 for the texture
           * and sampler heaps. Move already-lowered VBO uniforms together.
-          * A native query owns halves 0..167 and its heaps start at 168, so
+          * A native query owns halves 0..39 and its heaps start at 40, so
           * only the vertex ABI above the query state moves. */
          NIR_PASS(_, nir, hk_nir_shift_vertex_preamble,
                   AGX_ABI_G17P_TEXTURE_POINTER_HALFS,
@@ -19623,20 +19629,20 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
          ? AGX_ABI_G17P_TEXTURE_POINTER_HALFS
          : 0) +
       (sw_stage == MESA_SHADER_VERTEX && shader->info.agx3_gen1_fragment_rq
-         ? 168 : 0);
+         ? HK_NATIVE_QUERY_STATE_HALFS : 0);
    if (sw_stage == MESA_SHADER_FRAGMENT)
       root = AGX_ABI_FUNI_ROOT;
    else if (sw_stage == MESA_SHADER_VERTEX)
       root = vertex_uniform_base + AGX_ABI_VUNI_COUNT_VK(nr_vbos);
 
-   /* On M5, intersect_ray implicitly reads the 64-bit AS-ID table base VA
+   /* Both Gen1 and M5 intersect_ray read the 64-bit AS-ID table base VA
     * from fixed uniform half-registers u32..u35 (byte offset +0x40..+0x47).
     * Reserve u0..u39 below root, texture pointers, rodata, preamble, and
-    * uniform DMA so nothing clobbers u32..u35. */
+    * uniform DMA so nothing clobbers the query state or u32..u35. */
    const unsigned texture_uniform_base =
       ((sw_stage == MESA_SHADER_COMPUTE && dev->gen1_native_rq &&
         hk_nir_has_ray_query(nir)) ||
-       shader->info.agx3_gen1_fragment_rq) ? 168 :
+       shader->info.agx3_gen1_fragment_rq) ? HK_NATIVE_QUERY_STATE_HALFS :
       (sw_stage == MESA_SHADER_COMPUTE && dev->m5_rt.enabled &&
        hk_nir_has_m5_ray_traversal(nir)) ? 40 : 0;
    if (sw_stage != MESA_SHADER_VERTEX || !shader->info.agx3_gen1_fragment_rq)
@@ -26837,13 +26843,13 @@ hk_compile_shader_impl(struct hk_device *dev, struct vk_shader_compile_info *inf
 
                unsigned nr = DIV_ROUND_UP(
                   BITSET_LAST_BIT(shader->info.vs.attrib_components_read), 4);
-               /* Native query state owns uniform halves 0..167; the vertex
-                * ABI then starts at 168, as the prolog key and the bound
+               /* Native query state owns uniform halves 0..39; the vertex
+                * ABI then starts at 40, as the prolog key and the bound
                 * uniform ranges already assume. */
                const bool query_prefix =
                   dev->gen1_native_rq && hk_nir_has_ray_query(clone);
-               agx_nir_lower_non_monolithic_uniforms_at(clone, nr,
-                                                        query_prefix ? 168 : 0);
+               agx_nir_lower_non_monolithic_uniforms_at(
+                  clone, nr, query_prefix ? HK_NATIVE_QUERY_STATE_HALFS : 0);
             }
          }
 

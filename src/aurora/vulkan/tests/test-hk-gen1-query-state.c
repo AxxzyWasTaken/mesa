@@ -6,6 +6,7 @@
  */
 #include "hk_acceleration_structure.h"
 #include "hk_cmd_buffer.h"
+#include "hk_nir_vertex_preamble.h"
 #include "aurora/lib/agx_scs_layout.h"
 #include <limits.h>
 #include <stdio.h>
@@ -111,6 +112,14 @@ static uint64_t
 read64(const void *ptr)
 {
    uint64_t value;
+   memcpy(&value, ptr, sizeof(value));
+   return value;
+}
+
+static uint16_t
+read16(const void *ptr)
+{
+   uint16_t value;
    memcpy(&value, ptr, sizeof(value));
    return value;
 }
@@ -365,28 +374,15 @@ check_va_wraparound(void)
       .start_halfs = 1, .size_halfs = 2, .address = UINT64_C(0x7777),
    };
 
-   /* Case 1: rebased uniform pointer state + (old - 0x20d0000000) wraps. */
-   const uint64_t old = UINT64_C(0x20d0004000);
-   memcpy(dev->gen1_rq_uniforms + 144, &old, sizeof(old));
-   reset_allocations();
-   if (hk_gen1_upload_rq_uniforms(cmd, context, ARRAY_SIZE(context), false, &range) ||
-       range.address != UINT64_C(0x7777)) {
-      fprintf(stderr, "FAIL: uniform rebase VA wraparound was accepted\n");
-      reset_allocations();
-      free(cmd);
-      free(dev);
-      return 1;
-   }
-
-   /* Case 2: u.gpu + 352 wraps. */
+   /* u.gpu + 96 (HK_GEN1_RQ_CONTEXT_OFFSET) wraps. */
    va.addr = UINT64_C(0x4567000000);
-   override_alloc_gpu = UINT64_MAX - UINT64_C(200);
+   override_alloc_gpu = UINT64_MAX - UINT64_C(50);
    reset_allocations();
    const bool wrapped_ctx =
       hk_gen1_upload_rq_uniforms(cmd, context, ARRAY_SIZE(context), false, &range);
    override_alloc_gpu = 0;
    if (wrapped_ctx || range.address != UINT64_C(0x7777)) {
-      fprintf(stderr, "FAIL: u.gpu + 352 VA wraparound was accepted\n");
+      fprintf(stderr, "FAIL: u.gpu + 96 VA wraparound was accepted\n");
       reset_allocations();
       free(cmd);
       free(dev);
@@ -444,20 +440,29 @@ main(int argc, char **argv)
    assert(allocation_count == 0 && retained_count == 2);
    fail_alloc = false;
 
-   /* The real fragment and vertex upload paths allocate only uniforms and
-    * the 8-byte profile, while retaining and rebasing the device image. */
-   const uint64_t old = UINT64_C(0x20d0004000);
-   memcpy(dev->gen1_rq_uniforms + 144, &old, sizeof(old));
+   /* The real fragment and vertex upload paths allocate only the compact
+    * uniform/context block and the 8-byte profile, while retaining the device
+    * state, runtime code, and IFT BOs. */
    struct agx3_ioto_uniform_range range;
    for (unsigned stage = 0; stage < 2; ++stage) {
       reset_allocations();
       assert(hk_gen1_upload_fragment_query_state(cmd, stage, &range));
       assert(allocation_count == 2);
+      assert(allocation_sizes[0] == 256);
       assert(last_size == 8 && last_alignment == 8);
       const uint8_t *u = allocations[0];
-      assert(range.start_halfs == 0 && range.size_halfs == 168);
-      assert(read64(u + 144) == va.addr + 0x4000);
-      assert(read64(u + 328) == table && read64(u + 352 + 48) == table);
+      const uint32_t *uw = (const uint32_t *)u;
+      assert(range.start_halfs == 0 &&
+             range.size_halfs == HK_NATIVE_QUERY_STATE_HALFS);
+      assert(read64(u + 4 * 2) == UINT64_C(0x0000004000000000));
+      assert(read64(u + 8 * 2) == UINT64_C(0x6000));
+      assert(read64(u + 12 * 2) == UINT64_C(0x8000));
+      assert(read64(u + 16 * 2) == UINT64_C(1));
+      assert(read64(u + 20 * 2) == range.address + 96);
+      assert(uw[24 / 2] == 0x100);
+      assert(read16(u + HK_GEN1_RQ_CANDIDATE_CONTEXT_UNIFORM * 2) == 0x0006);
+      assert(read16(u + HK_GEN1_RQ_COMPACT_CONTEXT_UNIFORM * 2) == 0);
+      assert(read64(u + 32 * 2) == table && read64(u + 96 + 48) == table);
       assert(read64(allocations[1]) == packed);
       assert(retained_count == 3); /* image, code, IFT */
    }
@@ -465,7 +470,8 @@ main(int argc, char **argv)
    reset_allocations();
 
    /* Per-shader compact (88 B/thread, 0x0058) vs candidate (304 B/thread, 0x0130)
-    * compute uniform upload selects the matching state BO, stride, and constants. */
+    * compute uniform upload selects the matching state BO, request word, and
+    * intersect_ray context constant. */
    struct agx_va compact_va = {.addr = UINT64_C(0x4678000000)};
    struct agx_bo compact_bo = {.va = &compact_va};
    dev->gen1_rq_compact_state = &compact_bo;
@@ -474,16 +480,20 @@ main(int argc, char **argv)
       assert(hk_gen1_upload_rq_uniforms_ex(cmd, context, ARRAY_SIZE(context),
                                            false, false, &range));
       assert(allocation_count == 1 && retained_count == 3);
+      assert(allocation_sizes[0] == 256);
       const uint8_t *u = allocations[0];
       const uint32_t *uw = (const uint32_t *)u;
-      assert(range.start_halfs == 0 && range.size_halfs == 168);
-      assert(read64(u + 144) == compact_va.addr + 0x4000);
-      assert(uw[106 / 2] == 88);
-      assert(uw[104 / 2] != 304);
-      assert(uw[52 / 2] == (uint32_t)UINT64_C(0x0058000060010070));
-      assert(uw[54 / 2] == (uint32_t)(UINT64_C(0x0058000060010070) >> 32));
-      assert(uw[122 / 2] == 0x6000 && uw[124 / 2] == 0x8000 &&
-             uw[126 / 2] == 0x0fe00001 && uw[130 / 2] == 0x100);
+      assert(range.start_halfs == 0 &&
+             range.size_halfs == HK_NATIVE_QUERY_STATE_HALFS);
+      assert(read64(u + 4 * 2) == 0);
+      assert(read64(u + 8 * 2) == UINT64_C(0x6000));
+      assert(read64(u + 12 * 2) == UINT64_C(0x8000));
+      assert(read64(u + 16 * 2) == UINT64_C(1));
+      assert(read64(u + 20 * 2) == range.address + 96);
+      assert(uw[24 / 2] == 0x100);
+      assert(read16(u + HK_GEN1_RQ_COMPACT_CONTEXT_UNIFORM * 2) == 0x0001);
+      assert(read16(u + HK_GEN1_RQ_CANDIDATE_CONTEXT_UNIFORM * 2) == 0);
+      assert(read64(u + 32 * 2) == table && read64(u + 96 + 48) == table);
       assert(context[2] == (uint32_t)UINT64_C(0x0058000060010070));
       assert(context[3] == (uint32_t)(UINT64_C(0x0058000060010070) >> 32));
       reset_allocations();
@@ -494,10 +504,17 @@ main(int argc, char **argv)
       assert(allocation_count == 1 && retained_count == 3);
       u = allocations[0];
       uw = (const uint32_t *)u;
-      assert(read64(u + 144) == va.addr + 0x4000);
-      assert(uw[104 / 2] == 304);
-      assert(uw[52 / 2] == (uint32_t)UINT64_C(0x0130000060010070));
-      assert(uw[54 / 2] == (uint32_t)(UINT64_C(0x0130000060010070) >> 32));
+      assert(range.start_halfs == 0 &&
+             range.size_halfs == HK_NATIVE_QUERY_STATE_HALFS);
+      assert(read64(u + 4 * 2) == UINT64_C(0x0000004000000000));
+      assert(read64(u + 8 * 2) == UINT64_C(0x6000));
+      assert(read64(u + 12 * 2) == UINT64_C(0x8000));
+      assert(read64(u + 16 * 2) == UINT64_C(1));
+      assert(read64(u + 20 * 2) == range.address + 96);
+      assert(uw[24 / 2] == 0x100);
+      assert(read16(u + HK_GEN1_RQ_CANDIDATE_CONTEXT_UNIFORM * 2) == 0x0006);
+      assert(read16(u + HK_GEN1_RQ_COMPACT_CONTEXT_UNIFORM * 2) == 0);
+      assert(read64(u + 32 * 2) == table && read64(u + 96 + 48) == table);
       assert(context[2] == (uint32_t)UINT64_C(0x0130000060010070));
       assert(context[3] == (uint32_t)(UINT64_C(0x0130000060010070) >> 32));
       reset_allocations();
@@ -513,7 +530,7 @@ main(int argc, char **argv)
    assert(cmd->vk.record_result == VK_ERROR_FEATURE_NOT_PRESENT);
    assert(allocation_count == 0);
 
-   puts("shared fragment/vertex upload: 512 uniform bytes + 8 profile bytes");
+   puts("shared fragment/vertex upload: 256 uniform bytes + 8 profile bytes");
    free(other);
    free(cs);
    free(cmd);
