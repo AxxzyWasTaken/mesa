@@ -225,8 +225,10 @@ struct agx3b_uniform_shift {
    enum agx3_alu_hint value_hint, count_hint;
 };
 
-bool agx3b_uniform_shift_valid(const struct agx3b_uniform_shift *d);
-bool agx3b_alu_uniform_shift(const struct agx3b_uniform_shift *d,
+bool agx3b_uniform_shift_valid(enum agx_isa_encoding enc,
+                               const struct agx3b_uniform_shift *d);
+bool agx3b_alu_uniform_shift(enum agx_isa_encoding enc,
+                             const struct agx3b_uniform_shift *d,
                              uint16_t wait_mask,
                              uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len);
 

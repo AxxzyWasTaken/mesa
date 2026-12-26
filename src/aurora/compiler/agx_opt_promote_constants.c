@@ -745,9 +745,13 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
    /* On AGX3C (M5/M6), leave BITOP and newly enabled 16-bit/shifted/U-R/
     * R*R+U/R*U+#0 integer constant promotion to the late round so they do not
     * displace low (<256) uniform slots ahead of agx_lower_uniform_sources().
-    * Real UBO/push uniforms still stay native. */
+    * Also skip constant promotion for AGX3C integer shifts (measured net
+    * regression in CS shaders when shift constants lose GPR sharing), while
+    * real UBO/push uniforms still stay native. */
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        ((I->op == AGX_OPCODE_BITOP && has_late_round(ctx)) ||
+        I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
+        I->op == AGX_OPCODE_ASR ||
         ((I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_IMAD) &&
          (size == AGX_SIZE_16 || I->shift ||
           (I->op == AGX_OPCODE_IADD && I->src[1].neg && s == 0) ||

@@ -22,7 +22,7 @@ agx3b_uniform_shift_instruction(const agx_context *ctx, const agx_instr *I,
 {
    const bool asr = I->op == AGX_OPCODE_ASR;
    if ((!asr && I->op != AGX_OPCODE_BFI && I->op != AGX_OPCODE_BFEIL) ||
-       ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B || ctx->is_preamble ||
+       !agx_isa_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble ||
        I->nr_dests != 1 || I->nr_srcs != (asr ? 2 : 3) ||
        I->saturate || I->imm != 0)
       return false;
@@ -72,7 +72,7 @@ agx3b_uniform_shift_instruction(const agx_context *ctx, const agx_instr *I,
       .count_hint = count.cache ? AGX3_ALU_HINT_CACHE :
                     count.discard ? AGX3_ALU_HINT_DISCARD : AGX3_ALU_HINT_NONE,
    };
-   if (!agx3b_uniform_shift_valid(&d))
+   if (!agx3b_uniform_shift_valid(ctx->key->dev.encoding, &d))
       return false;
    if (out)
       *out = d;

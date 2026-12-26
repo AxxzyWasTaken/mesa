@@ -28139,10 +28139,11 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
          }
 
          struct agx3b_uniform_shift shift_desc;
-         if (enc == AGX_ISA_ENCODING_AGX3B &&
+         if (agx_isa_is_agx3(enc) &&
              agx3b_uniform_shift_instruction(ctx, I, true, &shift_desc)) {
             uint8_t bytes[AGX3_ALU_MAX_LENGTH], length;
-            if (!agx3b_alu_uniform_shift(&shift_desc, wait, bytes, &length) ||
+            if (!agx3b_alu_uniform_shift(enc, &shift_desc, wait, bytes,
+                                         &length) ||
                 !agx3_append(emission, bytes, length))
                AGX3_REFUSE(I);
             continue;

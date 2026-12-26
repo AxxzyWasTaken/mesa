@@ -3826,7 +3826,8 @@ agx3_alu_neg16(enum agx_isa_encoding enc, uint16_t dest, uint16_t src,
 }
 
 static bool
-agx3b_shift_source_valid(enum agx3b_shift_kind kind, unsigned index, bool half,
+agx3b_shift_source_valid(enum agx_isa_encoding enc,
+                         enum agx3b_shift_kind kind, unsigned index, bool half,
                          enum agx3_alu_hint hint)
 {
    if (!half && (index & 1))
@@ -3835,19 +3836,25 @@ agx3b_shift_source_valid(enum agx3b_shift_kind kind, unsigned index, bool half,
    if (kind == AGX3B_SHIFT_UNIFORM)
       return index < 512 && hint == AGX3_ALU_HINT_NONE;
 
-   return kind == AGX3B_SHIFT_REG && index < 192 &&
+   const unsigned max_reg = enc == AGX_ISA_ENCODING_AGX3C ? 256 : 192;
+   return kind == AGX3B_SHIFT_REG && index < max_reg &&
           (unsigned)hint <= AGX3_ALU_HINT_CACHE;
 }
 
 bool
-agx3b_uniform_shift_valid(const struct agx3b_uniform_shift *d)
+agx3b_uniform_shift_valid(enum agx_isa_encoding enc,
+                          const struct agx3b_uniform_shift *d)
 {
+   if (enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C)
+      return false;
+
+   const unsigned max_reg = enc == AGX_ISA_ENCODING_AGX3C ? 256 : 192;
    /* Both g99 and g69 reach g38 for a register destination. */
    if (!d || (d->mnemonic != AGX3_MN_sll && d->mnemonic != AGX3_MN_srl &&
               d->mnemonic != AGX3_MN_sra) ||
-       d->dest >= 192 || (!d->half && (d->dest & 1)) ||
-       !agx3b_shift_source_valid(d->value_kind, d->value, d->half,
-                                d->value_hint))
+       d->dest >= max_reg || (!d->half && (d->dest & 1)) ||
+       !agx3b_shift_source_valid(enc, d->value_kind, d->value, d->half,
+                                 d->value_hint))
       return false;
 
    if (d->count_kind == AGX3B_SHIFT_IMM)
@@ -3862,15 +3869,19 @@ agx3b_uniform_shift_valid(const struct agx3b_uniform_shift *d)
 
    return (d->value_kind == AGX3B_SHIFT_UNIFORM ||
            d->count_kind == AGX3B_SHIFT_UNIFORM) &&
-          agx3b_shift_source_valid(d->count_kind, d->count, d->count_half,
+          agx3b_shift_source_valid(enc, d->count_kind, d->count, d->count_half,
                                    d->count_hint);
 }
 
 bool
-agx3b_alu_uniform_shift(const struct agx3b_uniform_shift *d, uint16_t wait_mask,
+agx3b_alu_uniform_shift(enum agx_isa_encoding enc,
+                        const struct agx3b_uniform_shift *d, uint16_t wait_mask,
                         uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
-   if (!out || !len || (wait_mask >> 6) || !agx3b_uniform_shift_valid(d))
+   const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+   const unsigned waits = m5 ? 8 : 6;
+   if (!out || !len || (wait_mask >> waits) ||
+       !agx3b_uniform_shift_valid(enc, d))
       return false;
 
    /* Match the register forms: srl takes the positive count unchanged.
@@ -3879,13 +3890,27 @@ agx3b_alu_uniform_shift(const struct agx3b_uniform_shift *d, uint16_t wait_mask,
    const bool asr = d->mnemonic == AGX3_MN_sra;
    const bool low_count = asr && !d->half && d->count_kind != AGX3B_SHIFT_IMM;
    const unsigned width = d->half ? 1 : 2;
-   const struct agx3_field_kv base[] = {
+   struct agx3_field_kv base[11] = {
       {9, 2}, {10, width}, {23, d->value_kind}, {24, width}, {28, asr},
       {38, d->count_kind}, {39, (low_count || d->count_half) ? 1 : 2},
-      /* Logical shifts insert into zero with f57 (mask) clear. */
-      {52, 1}, {53, 2},
    };
-   struct agx3_field_kv fields[14] = {
+   unsigned nb = 7;
+   if (!asr) {
+      /* Logical shifts insert into zero with f57 (mask) clear. */
+      base[nb++] = (struct agx3_field_kv){52, 1};
+      base[nb++] = (struct agx3_field_kv){53, 2};
+   }
+   if (m5) {
+      if (asr) {
+         base[nb++] = (struct agx3_field_kv){43, 3};
+         base[nb++] = (struct agx3_field_kv){44, 167};
+      } else {
+         base[nb++] = (struct agx3_field_kv){58, 3};
+         base[nb++] = (struct agx3_field_kv){
+            59, d->mnemonic == AGX3_MN_srl ? 183 : 162};
+      }
+   }
+   struct agx3_field_kv fields[16] = {
       {2, d->dest}, {11, d->dest_cache},
       {d->value_kind == AGX3B_SHIFT_UNIFORM ? 17 : 16, d->value},
       {25, d->value_hint == AGX3_ALU_HINT_CACHE},
@@ -3895,13 +3920,12 @@ agx3b_alu_uniform_shift(const struct agx3b_uniform_shift *d, uint16_t wait_mask,
       {42, d->count_hint == AGX3_ALU_HINT_DISCARD},
    };
    unsigned n = 8;
-   for (unsigned i = 0; i < 6; ++i) {
+   for (unsigned i = 0; i < waits; ++i) {
       if (wait_mask & (1u << i))
          fields[n++] = (struct agx3_field_kv){(asr ? 45 : 60) + i, 1};
    }
 
-   return agx3_bind_compose(AGX_ISA_ENCODING_AGX3B, d->mnemonic, 0, base,
-                            asr ? 7 : 9, fields, n, out, len);
+   return agx3_bind_compose(enc, d->mnemonic, 0, base, nb, fields, n, out, len);
 }
 
 static bool
