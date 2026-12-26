@@ -4079,3 +4079,120 @@ TEST_F(HoistLoads, SubpeakOnlyRaCapSkipsPeakBlockAndHoistsSubpeakBlock)
       agx_validate(b->shader, "subpeak-only hoist ra cap");
    }
 }
+
+/* On AGX3C, pure-memory looping compute kernels (zero texture operations, no
+ * ray traversal) whose ILP-scheduled baseline lands in the register cliff band
+ * (<= 192h or 193..252h) must NOT run agx3_compute_cliff_pf's PRESSURE_FIRST
+ * retry, which skips agx_ilp_schedule and serializes inner-loop device_load
+ * batches to chase an extra occupancy tier. */
+TEST_F(HoistLoads, Agx3cPureMemoryComputeLoopSkipsCliffPressureFirst)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "agx3c_pure_mem_compute_loop_skip_cliff_pf");
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 512;
+
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *in_base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out_base = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *iters = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *row_base =
+      nir_iadd(&b, in_base, nir_u2u64(&b, nir_imul_imm(&b, gid, 4096)));
+
+   constexpr unsigned A = 17;
+   nir_variable *acc_vars[A];
+   for (unsigned a = 0; a < A; ++a) {
+      acc_vars[a] = nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+      nir_store_var(&b, acc_vars[a],
+                    nir_imm_vec4(&b, (float)a, 0.0f, 0.0f, 0.0f), 0xf);
+   }
+
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_push_if(&b, nir_uge(&b, i, iters));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *step_base =
+         nir_iadd(&b, row_base, nir_u2u64(&b, nir_imul_imm(&b, i, 256)));
+      /* Batch 6 independent loads upfront in program order (matching tiled
+       * GEMM / Q8_0 kernels) so baseline keeps all 6 overlapped inside the
+       * loop (loop_mem_overlaps > 0) at ~208h (512 threads, inside the AGX3C
+       * cliff band), while agx3_compute_cliff_pf's PRESSURE_FIRST would
+       * serialize them down into <= 160h/184h. */
+      nir_def *vals[6];
+      for (unsigned k = 0; k < 6; ++k) {
+         nir_def *addr = nir_iadd_imm(&b, step_base, (uint64_t)(k + 1) * 16);
+         nir_def *ld = nir_load_global(&b, 4, 32, addr);
+         nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 16, 0);
+         nir_intrinsic_set_access(nir_def_as_intrinsic(ld),
+                                  ACCESS_NON_WRITEABLE);
+         vals[k] = nir_fmax(&b, ld, nir_imm_float(&b, 0.0f));
+      }
+      for (unsigned k = 0; k < 6; ++k) {
+         for (unsigned j = 0; j < 3; ++j) {
+            unsigned a = k * 3 + j;
+            if (a >= A)
+               break;
+            nir_def *cur = nir_load_var(&b, acc_vars[a]);
+            /* Enough FMA work per group (> AGX_HOIST_WINDOW=64 across all
+             * groups) so PRESSURE_FIRST separates each load beyond the
+             * load-hoist window and collapses loop_mem_overlaps. */
+            for (unsigned r = 0; r < 4; ++r) {
+               nir_def *scale =
+                  nir_imm_float(&b, 1.0f + 0.0625f * (float)(j * 4 + r + 1));
+               cur = nir_ffma(&b, vals[k], scale, cur);
+            }
+            nir_store_var(&b, acc_vars[a], cur, 0xf);
+         }
+      }
+      nir_store_shared(&b, nir_channel(&b, nir_load_var(&b, acc_vars[0]), 0),
+                       nir_imul_imm(&b, lid, 4));
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *out_row = nir_imul_imm(&b, gid, A * 16);
+   for (unsigned a = 0; a < A; ++a) {
+      nir_def *dst =
+         nir_iadd(&b, out_base, nir_u2u64(&b, nir_iadd_imm(&b, out_row, a * 16)));
+      nir_intrinsic_instr *store =
+         nir_store_global(&b, nir_load_var(&b, acc_vars[a]), dst);
+      nir_intrinsic_set_align(store, 16, 0);
+   }
+
+   agx_preprocess_nir(b.shader);
+
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17C);
+   key.no_preamble = true;
+   key.reserved_preamble = 12;
+   key.has_scratch = true;
+   key.optional_spills = true;
+
+   agx_shader_part opt = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &opt))
+      << agx_last_compile_refusal();
+   ASSERT_NE(opt.binary, nullptr);
+
+   EXPECT_EQ(opt.info.stats.spills + opt.info.stats.fills, 0u);
+   EXPECT_EQ(opt.info.stats.texture_operations, 0u);
+   EXPECT_FALSE(opt.info.uses_ray_traversal);
+   EXPECT_GT(opt.info.stats.loops, 0u);
+   /* Confirm the baseline actually sits in the AGX3C cliff band (so the test
+    * cannot pass vacuously) and keeps its inner-loop load batching intact. */
+   EXPECT_TRUE(agx3_should_try_cliff_rescue(key.dev.encoding, &opt.info))
+      << "nr_gprs=" << opt.info.nr_gprs;
+   EXPECT_GE(opt.info.loop_mem_overlaps, 4u);
+
+   free(opt.binary);
+   ralloc_free(b.shader);
+}
