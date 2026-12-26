@@ -2856,10 +2856,97 @@ test_agx2_gates_multi_txf_and_self_anchor(void)
    }
 }
 
+enum uniform_chain_case {
+   UNIFORM_INTERLEAVED,
+   UNIFORM_CROSS_USE,
+   UNIFORM_ESCAPE,
+   UNIFORM_DIVERGENT_MIDDLE,
+   UNIFORM_FENCE,
+   UNIFORM_STORE,
+};
+
+static void
+test_uniform_chain(enum uniform_chain_case kind)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "interleaved_txf");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *h = nir_load_preamble(&b, 1, 32, .base = 4);
+   nir_def *enable[2], *init[2], *acc[2];
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+   for (unsigned i = 0; i < 2; ++i) {
+      enable[i] =
+         nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 6 + 2 * i), 0);
+      init[i] = acc[i] = nir_imm_float(&b, i + 1);
+   }
+
+   if (kind == UNIFORM_DIVERGENT_MIDDLE)
+      enable[1] = nir_ine_imm(&b, x, 0);
+
+   const bool fuse = kind == UNIFORM_INTERLEAVED;
+   nir_def *terms[18], *first = NULL;
+   const unsigned n = fuse ? ARRAY_SIZE(terms) : 3;
+   for (unsigned i = 0; i < n; ++i) {
+      unsigned k = i % 2;
+      if (i == 1 && kind == UNIFORM_FENCE)
+         nir_fence_pbe_to_tex_agx(&b);
+
+      nir_if *nif = nir_push_if(&b, enable[k]);
+      nir_def *coord = nir_vec3(&b, x, nir_imm_int(&b, i), zero);
+      nir_def *sample = nir_channel(&b, emit_txf2d(&b, coord, h), 0);
+      if (i == 1 && kind == UNIFORM_STORE)
+         nir_store_agx(&b, sample, base, zero, .format = PIPE_FORMAT_R32_FLOAT);
+      nir_def *prev = (i == 1 && kind == UNIFORM_CROSS_USE) ? acc[0] : acc[k];
+      terms[i] = nir_fadd(&b, prev, sample);
+      nir_pop_if(&b, nif);
+      acc[k] = nir_if_phi(&b, terms[i], acc[k]);
+      if (i == 0)
+         first = acc[k];
+   }
+   nir_def *sum = nir_fadd(&b, acc[0], acc[1]);
+   if (kind == UNIFORM_ESCAPE)
+      sum = nir_fadd(&b, first, sum);
+   nir_store_agx(&b, sum, base, zero, .format = PIPE_FORMAT_R32_FLOAT);
+
+   nir_validate_shader(b.shader, "before interleaved txf");
+   CHECK(agx_nir_opt_batch_guarded_txf(b.shader, true) == fuse);
+   nir_validate_shader(b.shader, "after interleaved txf");
+   nir_validate_ssa_dominance(b.shader, "after interleaved txf");
+   CHECK(count_tex_in_shader(b.shader) == n);
+   CHECK(count_ifs_in_cf_list(&nir_shader_get_entrypoint(b.shader)->body) ==
+         (fuse ? 2 : n));
+   CHECK(max_tex_in_any_block(b.shader) == (fuse ? n / 2 : 1));
+   if (fuse) {
+      for (unsigned i = 0; i < n; ++i) {
+         nir_alu_instr *add = nir_instr_as_alu(nir_def_instr(terms[i]));
+         CHECK(add->src[0].src.ssa == (i < 2 ? init[i] : terms[i - 2]));
+         nir_if *guard = nir_cf_node_as_if(add->instr.block->cf_node.parent);
+         CHECK(guard->condition.ssa == enable[i % 2]);
+         if (i >= n - 2) {
+            nir_phi_instr *phi = nir_instr_as_phi(nir_def_instr(acc[i % 2]));
+            CHECK(
+               nir_phi_get_src_from_block(phi, nir_if_first_else_block(guard))
+                  ->src.ssa == init[i % 2]);
+         }
+      }
+   }
+   CHECK(!agx_nir_opt_batch_guarded_txf(b.shader, true));
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
    glsl_type_singleton_init_or_ref();
+
+   test_uniform_chain(UNIFORM_INTERLEAVED);
+   test_uniform_chain(UNIFORM_CROSS_USE);
+   test_uniform_chain(UNIFORM_ESCAPE);
+   test_uniform_chain(UNIFORM_DIVERGENT_MIDDLE);
+   test_uniform_chain(UNIFORM_FENCE);
+   test_uniform_chain(UNIFORM_STORE);
 
    test_tight_outer_5tap_heavy_body_sunk_conds();
    test_tight_outer_8tap_tiny_body_guarded_flatten();

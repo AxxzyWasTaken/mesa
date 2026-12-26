@@ -3169,9 +3169,123 @@ process_cf_list(struct batch_state *st, struct exec_list *cf_list,
    return progress;
 }
 
+/* An unrolled filter may update several independent accumulators per tap:
+ *
+ *    if (a) x += txf(...);  if (b) y += txf(...);
+ *    if (a) x += txf(...);  if (b) y += txf(...);
+ *
+ * Every arm waits for its fetch before control flow reconverges. Group the
+ * terms of each reduction under its original uniform condition. Unlike the
+ * divergent batches above this neither speculates a fetch nor needs an
+ * unconditional anchor.
+ */
+static bool
+uniform_txf_step(nir_if *nif)
+{
+   nir_block *body, *other;
+   if (nir_src_is_divergent(&nif->condition) ||
+       !cf_list_is_single_block(&nif->then_list, &body) ||
+       !cf_list_is_single_block(&nif->else_list, &other) ||
+       !exec_list_is_empty(&other->instr_list))
+      return false;
+
+   bool found = false;
+   nir_foreach_instr(instr, body) {
+      if (instr->type == nir_instr_type_tex) {
+         if (found || !tex_is_safe_txf(nir_instr_as_tex(instr)))
+            return false;
+         found = true;
+      } else if (!instr_is_hoistable_pure(instr)) {
+         return false;
+      }
+   }
+   return found;
+}
+
+/* Sinking the first if together with its phis is safe when all its results
+ * feed only the matching if. nir_src_get_block places a phi source on its
+ * incoming edge, including the unchanged accumulator in the empty arm.
+ */
+static bool
+reduction_feeds_only(nir_block *merge, nir_if *next)
+{
+   bool found = false;
+   nir_foreach_phi(phi, merge) {
+      nir_foreach_use_including_if(use, &phi->def) {
+         nir_block *block = nir_src_get_block(use);
+         if (block != nir_if_first_then_block(next) &&
+             block != nir_if_first_else_block(next))
+            return false;
+         found = true;
+      }
+   }
+   return found;
+}
+
+static bool
+group_uniform_txf(nir_function_impl *impl)
+{
+   struct move {
+      nir_if *from, *to;
+   };
+   struct util_dynarray moves;
+   util_dynarray_init(&moves, NULL);
+
+   nir_foreach_block(block, impl) {
+      nir_if *first = nir_block_get_following_if(block);
+      if (!first || !uniform_txf_step(first))
+         continue;
+
+      nir_block *merge = nir_cf_node_cf_tree_next(&first->cf_node);
+      nir_block *mid = merge;
+      /* Bound the search across interleaved outputs. Only cross other
+       * single-fetch arms and pure code, never a write, barrier or jump.
+       */
+      for (unsigned i = 0; i < AGX_BATCH_GUARDED_TXF_MAX_MULTI_BATCH_TEX; ++i) {
+         nir_if *next = nir_block_get_following_if(mid);
+         if (!next || !uniform_txf_step(next))
+            break;
+
+         bool pure = true;
+         nir_foreach_instr(instr, mid) {
+            if (instr->type != nir_instr_type_phi &&
+                !instr_is_hoistable_pure(instr)) {
+               pure = false;
+               break;
+            }
+         }
+         if (!pure)
+            break;
+
+         if (nir_srcs_equal(first->condition, next->condition)) {
+            if (i && reduction_feeds_only(merge, next)) {
+               struct move move = {first, next};
+               util_dynarray_append(&moves, move);
+            }
+            break;
+         }
+         mid = nir_cf_node_cf_tree_next(&next->cf_node);
+      }
+   }
+
+   /* Move the last pair first, so each earlier step lands immediately
+    * before the entire suffix of its reduction. NIR's adjacent-if merge
+    * then forwards the corresponding then/else values through the phis.
+    */
+   bool progress = moves.size != 0;
+   util_dynarray_foreach_reverse(&moves, struct move, move) {
+      nir_cf_list list;
+      nir_cf_extract(&list, nir_before_cf_node(&move->from->cf_node),
+                     nir_after_cf_node_and_phis(&move->from->cf_node));
+      nir_cf_reinsert(&list, nir_before_cf_node(&move->to->cf_node));
+   }
+   util_dynarray_fini(&moves);
+   return progress;
+}
+
 static bool
 batch_guarded_txf_impl(nir_shader *shader, nir_function_impl *impl,
-                       bool allow_multi_self)
+                       bool allow_multi_self, bool *grouped)
 {
    if (impl->function->is_preamble)
       return false;
@@ -3258,17 +3372,32 @@ batch_guarded_txf_impl(nir_shader *shader, nir_function_impl *impl,
    }
 
    ralloc_free(guard_ctx);
+
+   if (shader->info.stage == MESA_SHADER_COMPUTE) {
+      if (progress) {
+         nir_progress(true, impl, nir_metadata_none);
+         nir_metadata_require(impl, nir_metadata_divergence);
+      }
+      if (group_uniform_txf(impl)) {
+         *grouped = true;
+         progress = true;
+      }
+   }
    return progress;
 }
 
 bool
 agx_nir_opt_batch_guarded_txf(nir_shader *nir, bool allow_multi_self)
 {
-   bool progress = false;
+   bool progress = false, grouped = false;
    nir_foreach_function_impl(impl, nir) {
       const bool impl_progress =
-         batch_guarded_txf_impl(nir, impl, allow_multi_self);
+         batch_guarded_txf_impl(nir, impl, allow_multi_self, &grouped);
       progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+   }
+   if (grouped) {
+      nir_opt_if_merge(nir);
+      nir_opt_dce(nir);
    }
    return progress;
 }
