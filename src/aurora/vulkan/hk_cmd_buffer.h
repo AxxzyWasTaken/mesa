@@ -7182,18 +7182,6 @@ hk_cmd_track_qcopy_dst_mem(struct hk_cmd_buffer *cmd, bool raw_addr_wrapper,
          hk_cmd_note_alias_fd(cmd);                                            \
    } while (0)
 
-#define hk_g17p_storage_cmd_note_alias_write(cmd, img)                         \
-   do {                                                                        \
-      struct hk_cmd_buffer *_hk_sa_cmd = (cmd);                                \
-      const struct hk_image *_hk_sa_img = (img);                               \
-      if (unlikely(_hk_sa_cmd && _hk_sa_img &&                                 \
-                   __atomic_load_n(&_hk_sa_img->g17p_storage_has_va_alias,     \
-                                   __ATOMIC_ACQUIRE) != 0 &&                   \
-                   (_hk_sa_cmd->g17p_storage.clean.size != 0 ||                \
-                    _hk_sa_cmd->g17p_storage.clean_after.size != 0)))          \
-         hk_g17p_storage_cmd_evict_clean_alias(_hk_sa_cmd, _hk_sa_img);        \
-   } while (0)
-
 void hk_cmd_note_alias_fd_dep(struct hk_cmd_buffer *cmd,
                               const VkDependencyInfo *dep);
 

@@ -14726,8 +14726,6 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
    if (dst_image->g17p_storage_decomp && !dst_uncomp) {
       hk_g17p_storage_cmd_mark_dirty(cmd, dst_image, dst_level, 1,
                                      dst_layer, 1);
-   } else {
-      hk_g17p_storage_cmd_note_alias_write(cmd, dst_image);
    }
 
    cmd->pass_merge.valid = false;
@@ -14857,8 +14855,6 @@ hk_try_fold_image_copy(struct hk_cmd_buffer *cmd,
    if (dst_image->g17p_storage_decomp && !dst_uncomp) {
       hk_g17p_storage_cmd_mark_dirty(cmd, dst_image, dst_level, 1,
                                      dst_layer, 1);
-   } else {
-      hk_g17p_storage_cmd_note_alias_write(cmd, dst_image);
    }
 
    cmd->pass_merge.valid = false;
