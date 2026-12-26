@@ -18146,6 +18146,18 @@ pre_preamble:
     * first nir_lower_int64 pass.
     */
    const bool late_single_block = agx_nir_is_single_block(nir);
+   if (!nir->info.internal && !late_single_block) {
+      bool sunk_diamonds = false;
+      NIR_PASS(sunk_diamonds, nir, agx_nir_opt_sink_load_diamonds);
+      if (sunk_diamonds) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, nir_opt_dead_cf);
+         nir_divergence_analysis(nir);
+      }
+   }
+
    if (!late_single_block) {
       NIR_PASS(pre_fuse_dirty, nir, nir_opt_peephole_select,
                &peephole_select_options);
