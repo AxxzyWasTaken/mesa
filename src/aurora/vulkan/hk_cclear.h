@@ -62,6 +62,15 @@ struct hk_cclear_layer {
    /* A shader whose bindings are not known ran since the fill, or for a pass,
     * since its command buffer began. */
    bool exposed;
+   /* The image was cleared in a non-aliased layout that hides it from storage
+    * descriptors (hk_g17p_storage_layout_hides_storage()) and no barrier in
+    * this command buffer has exposed it since. */
+   bool layout_hidden;
+   /* A compute shader ran in this command buffer while layout_hidden was true. */
+   bool hidden_shader;
+   /* Snapshot of dev->image_va_alias_gen when layout_hidden was established. */
+   bool alias_gen_valid;
+   uint64_t alias_gen;
 };
 
 /* On the first stream of a pass (hk_cs::cclear), owned by the command
@@ -109,6 +118,11 @@ void hk_cclear_write(struct hk_cmd_buffer *cmd, uint64_t lo, uint64_t hi);
 
 /* Around the fills of deferred clears, and for each cleared image. */
 void hk_cclear_fills_begin(struct hk_cmd_buffer *cmd);
+void hk_cclear_note_clear_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
+                             enum pipe_format format,
+                             const VkClearColorValue *value, bool exposed,
+                             bool layout_hidden, bool hidden_shader,
+                             uint64_t alias_gen, bool alias_gen_valid);
 void hk_cclear_note_clear(struct hk_cmd_buffer *cmd, struct hk_image *image,
                           enum pipe_format format,
                           const VkClearColorValue *value, bool exposed);
@@ -116,6 +130,10 @@ void hk_cclear_note_fill(struct hk_cmd_buffer *cmd, struct hk_image *image,
                          enum pipe_format format,
                          const VkClearColorValue *value);
 void hk_cclear_fills_end(struct hk_cmd_buffer *cmd);
+void hk_cclear_note_barrier(struct hk_cmd_buffer *cmd,
+                            const VkDependencyInfo *info);
+void hk_cclear_note_image_exposed(struct hk_cmd_buffer *cmd,
+                                  const struct hk_image *image);
 
 void hk_cclear_begin_rendering(struct hk_cmd_buffer *cmd,
                                const VkRenderingInfo *info);
