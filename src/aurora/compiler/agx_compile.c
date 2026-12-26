@@ -17379,6 +17379,21 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       }
    }
 
+   if (!fast_compile && !nir->info.internal) {
+      bool unswitched_blk = false;
+      NIR_PASS(unswitched_blk, nir, agx_nir_opt_unswitch_block_clamps);
+      if (unswitched_blk) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_constant_folding);
+         NIR_PASS(_, nir, nir_opt_algebraic);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_divergence_analysis(nir);
+         pre_alg_progress = true;
+         single_block = false;
+      }
+   }
+
    NIR_PASS(pre_alg_progress, nir, nir_opt_load_store_vectorize,
             &(const nir_load_store_vectorize_options){
                .modes = nir_var_mem_global | nir_var_mem_constant |

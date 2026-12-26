@@ -37,6 +37,7 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_control_flow.h"
 #include "util/hash_table.h"
+#include "util/set.h"
 #include "util/u_dynarray.h"
 
 #define MAX_NEST 2
@@ -2198,5 +2199,729 @@ agx_nir_opt_unswitch_affine_clamps(nir_shader *shader)
    bool progress = run_unswitch_pass(shader, true);
    if (progress)
       merge_consecutive_r8_load_agx(shader);
+   return progress;
+}
+
+/* Straight-line block affine-clamp unswitching.
+ *
+ * When a small stencil or separable blur loop was fully unrolled before AGX
+ * NIR optimization, a single non-loop block can contain N >= 6 clamped taps
+ * of the form imin(imax(base + c_i, 0), hi) (or imax(imin(base + c_i, hi), 0))
+ * sharing (base, hi) over a compact offset span [c_min, c_max] containing 0.
+ *
+ * Unswitching the enclosing CF tail on the exact overflow-free interior guard
+ *
+ *    base >= -c_min && hi >= c_max && hi - c_max >= base
+ *
+ * drops all N clamps on the interior fast path (>99% of invocations) while
+ * leaving border invocations on the exact original clamped path. When every
+ * clamp in the group feeds a unit-stride global load off a uniform 64-bit
+ * base pointer:
+ *
+ *    buf + u2u64((row + clamp_i) << shift)
+ *
+ * adding the exact no-32-bit-wrap guard
+ *
+ *    (row + (base + c_min)) <= ((1 << (32 - shift)) - 1) - (c_max - c_min)
+ *
+ * folds each fast-path address to (buf + ((c_i - c_min) << shift)) +
+ * u2u64((row + (base + c_min)) << shift), hoisting the constant tap base
+ * pointers into the preamble and sharing a single masked element index.
+ */
+
+struct blk_clamp_entry {
+   nir_alu_instr *outer_alu;
+   nir_def *def;
+   nir_scalar base;
+   nir_scalar hi;
+   int32_t offset;
+   nir_def *val_def;
+   bool is_outer_imax;
+   nir_scalar raw_a0;
+   nir_scalar raw_a1;
+};
+
+static void
+decompose_blk_affine(nir_scalar s, nir_scalar *base_out, int32_t *off_out)
+{
+   *base_out = s;
+   *off_out = 0;
+   if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd) {
+      nir_scalar x0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+      nir_scalar x1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      if (nir_scalar_is_const(x0) && !nir_scalar_is_const(x1)) {
+         int64_t v = nir_scalar_as_int(x0);
+         if (v >= -1024 && v <= 1024) {
+            *base_out = x1;
+            *off_out = (int32_t)v;
+         }
+      } else if (nir_scalar_is_const(x1) && !nir_scalar_is_const(x0)) {
+         int64_t v = nir_scalar_as_int(x1);
+         if (v >= -1024 && v <= 1024) {
+            *base_out = x0;
+            *off_out = (int32_t)v;
+         }
+      }
+   }
+}
+
+static bool
+match_blk_zero_clamp(nir_alu_instr *alu, struct blk_clamp_entry *out)
+{
+   if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+      return false;
+   if (alu->op != nir_op_imin && alu->op != nir_op_imax)
+      return false;
+
+   nir_op inner_op = alu->op == nir_op_imin ? nir_op_imax : nir_op_imin;
+   nir_scalar s0 = nir_scalar_chase_movs(
+      nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+   nir_scalar s1 = nir_scalar_chase_movs(
+      nir_get_scalar(alu->src[1].src.ssa, alu->src[1].swizzle[0]));
+
+   nir_scalar inner_s, outer_bound;
+   if (nir_scalar_is_alu(s0) && nir_scalar_alu_op(s0) == inner_op &&
+       s0.def->num_components == 1) {
+      inner_s = s0;
+      outer_bound = s1;
+   } else if (nir_scalar_is_alu(s1) && nir_scalar_alu_op(s1) == inner_op &&
+              s1.def->num_components == 1) {
+      inner_s = s1;
+      outer_bound = s0;
+   } else {
+      return false;
+   }
+
+   nir_scalar a0 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner_s, 0));
+   nir_scalar a1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(inner_s, 1));
+
+   nir_scalar val_s, hi_s;
+   bool is_outer_imax = (alu->op == nir_op_imax);
+   if (!is_outer_imax) {
+      if (nir_scalar_is_const(a0) && nir_scalar_as_int(a0) == 0)
+         val_s = a1;
+      else if (nir_scalar_is_const(a1) && nir_scalar_as_int(a1) == 0)
+         val_s = a0;
+      else
+         return false;
+      hi_s = outer_bound;
+   } else {
+      if (!nir_scalar_is_const(outer_bound) ||
+          nir_scalar_as_int(outer_bound) != 0)
+         return false;
+      if (nir_scalar_is_const(a0) || nir_scalar_is_const(a1))
+         return false;
+      val_s = a0;
+      hi_s = a1;
+   }
+
+   nir_scalar base;
+   int32_t offset;
+   decompose_blk_affine(val_s, &base, &offset);
+   if (!is_outer_imax && (nir_scalar_is_const(base) || nir_scalar_is_const(hi_s)))
+      return false;
+
+   *out = (struct blk_clamp_entry){
+      .outer_alu = alu,
+      .def = &alu->def,
+      .base = base,
+      .hi = hi_s,
+      .offset = offset,
+      .val_def = val_s.def,
+      .is_outer_imax = is_outer_imax,
+      .raw_a0 = a0,
+      .raw_a1 = a1,
+   };
+   return true;
+}
+
+static bool
+blk_clamp_matches_pair(const struct blk_clamp_entry *e, nir_scalar base,
+                       nir_scalar hi, int32_t *off_out, nir_def **val_def_out)
+{
+   if (!e->is_outer_imax) {
+      if (nir_scalar_equal(e->base, base) && nir_scalar_equal(e->hi, hi)) {
+         if (off_out)
+            *off_out = e->offset;
+         if (val_def_out)
+            *val_def_out = e->val_def;
+         return true;
+      }
+      return false;
+   }
+
+   /* For imax(imin(raw_a0, raw_a1), 0), either side may be (base + c) while
+    * the other is hi (including when hi itself is an iadd such as w - 1). */
+   if (nir_scalar_equal(e->raw_a1, hi)) {
+      nir_scalar b0;
+      int32_t o0;
+      decompose_blk_affine(e->raw_a0, &b0, &o0);
+      if (nir_scalar_equal(b0, base)) {
+         if (off_out)
+            *off_out = o0;
+         if (val_def_out)
+            *val_def_out = e->raw_a0.def;
+         return true;
+      }
+      if (nir_scalar_equal(e->raw_a0, base)) {
+         if (off_out)
+            *off_out = 0;
+         if (val_def_out)
+            *val_def_out = e->raw_a0.def;
+         return true;
+      }
+   }
+   if (nir_scalar_equal(e->raw_a0, hi)) {
+      nir_scalar b1;
+      int32_t o1;
+      decompose_blk_affine(e->raw_a1, &b1, &o1);
+      if (nir_scalar_equal(b1, base)) {
+         if (off_out)
+            *off_out = o1;
+         if (val_def_out)
+            *val_def_out = e->raw_a1.def;
+         return true;
+      }
+      if (nir_scalar_equal(e->raw_a1, base)) {
+         if (off_out)
+            *off_out = 0;
+         if (val_def_out)
+            *val_def_out = e->raw_a1.def;
+         return true;
+      }
+   }
+   return false;
+}
+
+static bool
+blk_instr_is_before(nir_block *block, nir_instr *a, nir_instr *b)
+{
+   if (a->block != block)
+      return true;
+   if (a == b)
+      return false;
+   nir_foreach_instr(i, block) {
+      if (i == a)
+         return true;
+      if (i == b)
+         return false;
+   }
+   return false;
+}
+
+static bool
+can_hoist_pure_before(nir_instr *inst, nir_block *block, nir_instr *limit,
+                      unsigned depth)
+{
+   if (inst == limit)
+      return false;
+   if (inst->block != block)
+      return true;
+   if (blk_instr_is_before(block, inst, limit))
+      return true;
+   if (depth == 0)
+      return false;
+   switch (inst->type) {
+   case nir_instr_type_load_const:
+      return true;
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(inst);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i) {
+         if (!can_hoist_pure_before(nir_def_instr(alu->src[i].src.ssa), block,
+                                    limit, depth - 1))
+            return false;
+      }
+      return true;
+   }
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(inst);
+      if (intr->intrinsic != nir_intrinsic_load_preamble &&
+          intr->intrinsic != nir_intrinsic_load_global_constant &&
+          intr->intrinsic != nir_intrinsic_load_ubo &&
+          intr->intrinsic != nir_intrinsic_load_push_constant &&
+          intr->intrinsic != nir_intrinsic_vulkan_resource_index)
+         return false;
+      for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs;
+           ++i) {
+         if (!can_hoist_pure_before(nir_def_instr(intr->src[i].ssa), block,
+                                    limit, depth - 1))
+            return false;
+      }
+      return true;
+   }
+   default:
+      return false;
+   }
+}
+
+static void
+hoist_pure_before(nir_instr *inst, nir_block *block, nir_instr *limit)
+{
+   if (inst->block != block || blk_instr_is_before(block, inst, limit))
+      return;
+   if (inst->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(inst);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; ++i)
+         hoist_pure_before(nir_def_instr(alu->src[i].src.ssa), block, limit);
+   } else if (inst->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(inst);
+      for (unsigned i = 0; i < nir_intrinsic_infos[intr->intrinsic].num_srcs;
+           ++i)
+         hoist_pure_before(nir_def_instr(intr->src[i].ssa), block, limit);
+   }
+   nir_instr_remove(inst);
+   nir_instr_insert(nir_before_instr(limit), inst);
+}
+
+static bool
+blk_tail_instr_forbidden(nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_jump:
+   case nir_instr_type_call:
+   case nir_instr_type_deref:
+      return true;
+   case nir_instr_type_intrinsic:
+      /* Covers barriers, subgroup/quad ops, explicit ddx/ddy intrinsics
+       * (flagged NIR_INTRINSIC_QUADGROUP), demote/terminate, and AGX
+       * wave/workgroup ops. */
+      return agx_nir_lane_dependent(nir_instr_as_intrinsic(instr));
+   case nir_instr_type_tex:
+      return nir_tex_instr_has_implicit_derivative(nir_instr_as_tex(instr));
+   default:
+      return false;
+   }
+}
+
+static void
+collect_cf_tail_blocks(nir_cf_node *node, struct set *blk_set,
+                       struct set *if_set, unsigned *instr_cnt,
+                       bool *has_forbidden)
+{
+   if (node->type == nir_cf_node_block) {
+      nir_block *b = nir_cf_node_as_block(node);
+      _mesa_set_add(blk_set, b);
+      nir_foreach_instr(instr, b) {
+         (*instr_cnt)++;
+         if (blk_tail_instr_forbidden(instr))
+            *has_forbidden = true;
+      }
+   } else if (node->type == nir_cf_node_if) {
+      nir_if *nif = nir_cf_node_as_if(node);
+      _mesa_set_add(if_set, nif);
+      foreach_list_typed(nir_cf_node, c, node, &nif->then_list)
+         collect_cf_tail_blocks(c, blk_set, if_set, instr_cnt, has_forbidden);
+      foreach_list_typed(nir_cf_node, c, node, &nif->else_list)
+         collect_cf_tail_blocks(c, blk_set, if_set, instr_cnt, has_forbidden);
+   } else if (node->type == nir_cf_node_loop) {
+      *has_forbidden = true;
+   }
+}
+
+static bool
+tail_has_no_live_outs(nir_block *block, nir_instr *split_at)
+{
+   struct set *blk_set = _mesa_pointer_set_create(NULL);
+   struct set *if_set = _mesa_pointer_set_create(NULL);
+   unsigned instr_cnt = 0;
+   bool has_forbidden = false;
+
+   _mesa_set_add(blk_set, block);
+   bool after = false;
+   nir_foreach_instr(instr, block) {
+      if (instr == split_at)
+         after = true;
+      if (!after)
+         continue;
+      instr_cnt++;
+      if (blk_tail_instr_forbidden(instr))
+         has_forbidden = true;
+   }
+   for (struct exec_node *n = block->cf_node.node.next;
+        !exec_node_is_tail_sentinel(n); n = n->next) {
+      nir_cf_node *cn = exec_node_data(nir_cf_node, n, node);
+      collect_cf_tail_blocks(cn, blk_set, if_set, &instr_cnt, &has_forbidden);
+   }
+
+   bool ok = !has_forbidden && instr_cnt <= 1024;
+   if (ok) {
+      after = false;
+      nir_foreach_instr(instr, block) {
+         if (instr == split_at)
+            after = true;
+         if (!after)
+            continue;
+         nir_def *def = nir_instr_def(instr);
+         if (!def)
+            continue;
+         nir_foreach_use_including_if(u, def) {
+            if (nir_src_is_if(u)) {
+               if (!_mesa_set_search(if_set, nir_src_use_if(u)))
+                  ok = false;
+            } else if (!_mesa_set_search(blk_set,
+                                         nir_src_use_instr(u)->block)) {
+               ok = false;
+            }
+         }
+      }
+      set_foreach(blk_set, entry) {
+         nir_block *b = (nir_block *)entry->key;
+         if (b == block)
+            continue;
+         nir_foreach_instr(instr, b) {
+            nir_def *def = nir_instr_def(instr);
+            if (!def)
+               continue;
+            nir_foreach_use_including_if(u, def) {
+               if (nir_src_is_if(u)) {
+                  if (!_mesa_set_search(if_set, nir_src_use_if(u)))
+                     ok = false;
+               } else if (!_mesa_set_search(blk_set,
+                                            nir_src_use_instr(u)->block)) {
+                  ok = false;
+               }
+            }
+         }
+      }
+   }
+
+   _mesa_set_destroy(blk_set, NULL);
+   _mesa_set_destroy(if_set, NULL);
+   return ok;
+}
+
+static bool
+match_horiz_addr_chain(nir_def *clamp_def, nir_scalar *row_out,
+                       nir_def **buf_out, unsigned *shift_out,
+                       nir_alu_instr **padd_out)
+{
+   if (!list_is_singular(&clamp_def->uses))
+      return false;
+   nir_src *u1 = list_first_entry(&clamp_def->uses, nir_src, use_link);
+   if (nir_src_is_if(u1))
+      return false;
+   nir_instr *add_i = nir_src_use_instr(u1);
+   if (add_i->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *add_alu = nir_instr_as_alu(add_i);
+   if (add_alu->op != nir_op_iadd || add_alu->def.bit_size != 32 ||
+       add_alu->def.num_components != 1)
+      return false;
+
+   nir_scalar r0 = nir_scalar_chase_movs(
+      nir_get_scalar(add_alu->src[0].src.ssa, add_alu->src[0].swizzle[0]));
+   nir_scalar r1 = nir_scalar_chase_movs(
+      nir_get_scalar(add_alu->src[1].src.ssa, add_alu->src[1].swizzle[0]));
+   if (r0.def == clamp_def && r1.def == clamp_def)
+      return false;
+   nir_scalar row = (r0.def == clamp_def) ? r1 : r0;
+
+   if (!list_is_singular(&add_alu->def.uses))
+      return false;
+   nir_src *u2 = list_first_entry(&add_alu->def.uses, nir_src, use_link);
+   if (nir_src_is_if(u2))
+      return false;
+   nir_instr *next_i = nir_src_use_instr(u2);
+   if (next_i->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *next_alu = nir_instr_as_alu(next_i);
+
+   unsigned shift = 0;
+   if (next_alu->op == nir_op_ishl && next_alu->def.bit_size == 32 &&
+       next_alu->def.num_components == 1) {
+      if (next_alu->src[0].src.ssa != &add_alu->def)
+         return false;
+      nir_scalar sh = nir_scalar_chase_movs(
+         nir_get_scalar(next_alu->src[1].src.ssa, next_alu->src[1].swizzle[0]));
+      if (!nir_scalar_is_const(sh) || nir_scalar_as_uint(sh) > 4)
+         return false;
+      shift = nir_scalar_as_uint(sh);
+      if (!list_is_singular(&next_alu->def.uses))
+         return false;
+      nir_src *u3 = list_first_entry(&next_alu->def.uses, nir_src, use_link);
+      if (nir_src_is_if(u3))
+         return false;
+      next_i = nir_src_use_instr(u3);
+      if (next_i->type != nir_instr_type_alu)
+         return false;
+      next_alu = nir_instr_as_alu(next_i);
+   }
+
+   if (next_alu->op != nir_op_u2u64 || next_alu->def.num_components != 1)
+      return false;
+   if (!list_is_singular(&next_alu->def.uses))
+      return false;
+   nir_src *u4 = list_first_entry(&next_alu->def.uses, nir_src, use_link);
+   if (nir_src_is_if(u4))
+      return false;
+   nir_instr *padd_i = nir_src_use_instr(u4);
+   if (padd_i->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *padd_alu = nir_instr_as_alu(padd_i);
+   if (padd_alu->op != nir_op_iadd || padd_alu->def.bit_size != 64 ||
+       padd_alu->def.num_components != 1)
+      return false;
+
+   nir_def *p0 = padd_alu->src[0].src.ssa;
+   nir_def *p1 = padd_alu->src[1].src.ssa;
+   if (p0 == &next_alu->def && p1 == &next_alu->def)
+      return false;
+   nir_def *buf = (p0 == &next_alu->def) ? p1 : p0;
+   if (buf->divergent)
+      return false;
+
+   *row_out = row;
+   *buf_out = buf;
+   *shift_out = shift;
+   *padd_out = padd_alu;
+   return true;
+}
+
+static ATTRIBUTE_NOINLINE bool
+try_unswitch_block_clamps(nir_function_impl *impl, struct exec_list *list,
+                          nir_block *block)
+{
+   struct blk_clamp_entry cands[MAX_CLAMPS];
+   unsigned ncands = 0;
+   nir_foreach_instr(instr, block) {
+      if (instr->type == nir_instr_type_alu && ncands < ARRAY_SIZE(cands)) {
+         struct blk_clamp_entry e;
+         if (match_blk_zero_clamp(nir_instr_as_alu(instr), &e))
+            cands[ncands++] = e;
+      }
+   }
+   if (ncands < 6)
+      return false;
+
+   unsigned best_cnt = 0;
+   nir_scalar best_base = {0}, best_hi = {0};
+   for (unsigned i = 0; i < ncands; ++i) {
+      nir_scalar cand_bases[2] = {cands[i].base};
+      nir_scalar cand_his[2] = {cands[i].hi};
+      unsigned npairs = 1;
+      if (cands[i].is_outer_imax) {
+         nir_scalar b1;
+         int32_t o1;
+         decompose_blk_affine(cands[i].raw_a1, &b1, &o1);
+         if (!nir_scalar_is_const(b1)) {
+            cand_bases[1] = b1;
+            cand_his[1] = cands[i].raw_a0;
+            npairs = 2;
+         }
+      }
+      for (unsigned p = 0; p < npairs; ++p) {
+         if (nir_scalar_is_const(cand_bases[p]) ||
+             nir_scalar_is_const(cand_his[p]))
+            continue;
+         unsigned cnt = 0;
+         for (unsigned j = 0; j < ncands; ++j) {
+            if (blk_clamp_matches_pair(&cands[j], cand_bases[p], cand_his[p],
+                                       NULL, NULL))
+               cnt++;
+         }
+         if (cnt > best_cnt) {
+            best_cnt = cnt;
+            best_base = cand_bases[p];
+            best_hi = cand_his[p];
+         }
+      }
+   }
+   if (best_cnt < 6)
+      return false;
+
+   struct blk_clamp_entry grp[MAX_CLAMPS];
+   unsigned ngrp = 0;
+   int32_t c_min = INT32_MAX, c_max = INT32_MIN;
+   for (unsigned i = 0; i < ncands; ++i) {
+      int32_t matched_off = 0;
+      nir_def *matched_val = NULL;
+      if (blk_clamp_matches_pair(&cands[i], best_base, best_hi, &matched_off,
+                                 &matched_val)) {
+         grp[ngrp] = cands[i];
+         grp[ngrp].offset = matched_off;
+         grp[ngrp].val_def = matched_val;
+         ngrp++;
+         if (matched_off < c_min)
+            c_min = matched_off;
+         if (matched_off > c_max)
+            c_max = matched_off;
+      }
+   }
+   if (c_min > 0 || c_max < 0 || c_min >= c_max ||
+       (int64_t)c_max - (int64_t)c_min > 128)
+      return false;
+
+   nir_instr *split_at = &grp[0].outer_alu->instr;
+   nir_instr *first_dep = split_at;
+   if (grp[0].offset != 0 && nir_def_instr(grp[0].val_def)->block == block &&
+       blk_instr_is_before(block, nir_def_instr(grp[0].val_def), split_at))
+      first_dep = nir_def_instr(grp[0].val_def);
+
+   if (!blk_instr_is_before(block, nir_def_instr(best_base.def), first_dep) ||
+       !blk_instr_is_before(block, nir_def_instr(best_hi.def), first_dep)) {
+      first_dep = split_at;
+      if (!blk_instr_is_before(block, nir_def_instr(best_base.def),
+                               first_dep) ||
+          !blk_instr_is_before(block, nir_def_instr(best_hi.def), first_dep))
+         return false;
+   }
+
+   if (!tail_has_no_live_outs(block, first_dep))
+      return false;
+
+   nir_scalar h_row = {0};
+   nir_def *h_buf = NULL;
+   unsigned h_shift = 0;
+   bool is_horiz = true;
+   for (unsigned i = 0; i < ngrp; ++i) {
+      nir_scalar row;
+      nir_def *buf;
+      unsigned shift;
+      nir_alu_instr *padd;
+      if (!match_horiz_addr_chain(grp[i].def, &row, &buf, &shift, &padd)) {
+         is_horiz = false;
+         break;
+      }
+      if (i == 0) {
+         h_row = row;
+         h_buf = buf;
+         h_shift = shift;
+      } else if (!nir_scalar_equal(h_row, row) || h_buf != buf ||
+                 h_shift != shift) {
+         is_horiz = false;
+         break;
+      }
+   }
+   if (is_horiz) {
+      if (!can_hoist_pure_before(nir_def_instr(h_row.def), block, first_dep,
+                                 4) ||
+          !can_hoist_pure_before(nir_def_instr(h_buf), block, first_dep, 4))
+         is_horiz = false;
+   }
+   if (is_horiz) {
+      hoist_pure_before(nir_def_instr(h_row.def), block, first_dep);
+      hoist_pure_before(nir_def_instr(h_buf), block, first_dep);
+   }
+
+   nir_builder b = nir_builder_at(nir_before_instr(first_dep));
+   nir_def *base_d = best_base.def->num_components == 1
+                        ? best_base.def
+                        : nir_channel(&b, best_base.def, best_base.comp);
+   nir_def *hi_d = best_hi.def->num_components == 1
+                      ? best_hi.def
+                      : nir_channel(&b, best_hi.def, best_hi.comp);
+
+   nir_def *cond = nir_ige_imm(&b, base_d, -c_min);
+   cond = nir_iand(&b, cond, nir_ige_imm(&b, hi_d, c_max));
+   cond =
+      nir_iand(&b, cond, nir_ige(&b, nir_iadd_imm(&b, hi_d, -c_max), base_d));
+
+   nir_def *idx_min_scaled64 = NULL;
+   if (is_horiz) {
+      uint32_t span = (uint32_t)(c_max - c_min);
+      nir_def *row_d = h_row.def->num_components == 1
+                          ? h_row.def
+                          : nir_channel(&b, h_row.def, h_row.comp);
+      nir_def *min_coord =
+         c_min == 0 ? base_d : nir_iadd_imm(&b, base_d, c_min);
+      nir_def *idx_min = nir_iadd(&b, row_d, min_coord);
+      uint32_t max_elem =
+         h_shift == 0 ? UINT32_MAX : ((1u << (32 - h_shift)) - 1u);
+      cond = nir_iand(&b, cond,
+                      nir_uge(&b, nir_imm_int(&b, max_elem - span), idx_min));
+      nir_def *idx_min_bytes =
+         h_shift == 0 ? idx_min : nir_ishl_imm(&b, idx_min, h_shift);
+      idx_min_scaled64 = nir_u2u64(&b, idx_min_bytes);
+   }
+
+   nir_if *unswitch = nir_push_if(&b, cond);
+   nir_pop_if(&b, unswitch);
+
+   nir_cf_list extracted, cloned;
+   nir_cf_extract(&extracted, nir_after_cf_node(&unswitch->cf_node),
+                  nir_after_cf_list(list));
+   struct hash_table *remap = _mesa_pointer_hash_table_create(NULL);
+   nir_cf_list_clone(&cloned, &extracted, &unswitch->cf_node, remap);
+   nir_cf_reinsert(&cloned, nir_before_cf_list(&unswitch->then_list));
+   nir_cf_reinsert(&extracted, nir_before_cf_list(&unswitch->else_list));
+
+   nir_builder tb = nir_builder_create(impl);
+   for (unsigned i = 0; i < ngrp; ++i) {
+      struct hash_entry *he = _mesa_hash_table_search(remap, grp[i].def);
+      assert(he);
+      nir_def *fast_clamp = he->data;
+      if (is_horiz) {
+         nir_scalar row;
+         nir_def *buf;
+         unsigned shift;
+         nir_alu_instr *padd_alu;
+         bool matched =
+            match_horiz_addr_chain(fast_clamp, &row, &buf, &shift, &padd_alu);
+         assert(matched);
+         (void)matched;
+         tb.cursor = nir_before_instr(&padd_alu->instr);
+         uint64_t boff = ((uint64_t)(uint32_t)(grp[i].offset - c_min)) << h_shift;
+         nir_def *tap_base = boff == 0 ? h_buf : nir_iadd_imm(&tb, h_buf, boff);
+         nir_def *ptr = nir_iadd(&tb, tap_base, idx_min_scaled64);
+         nir_def_replace(&padd_alu->def, ptr);
+      } else {
+         tb.cursor = nir_before_instr(nir_def_instr(fast_clamp));
+         nir_def *unclamped = grp[i].offset == 0
+                                 ? base_d
+                                 : nir_iadd_imm(&tb, base_d, grp[i].offset);
+         nir_def_replace(fast_clamp, unclamped);
+      }
+   }
+
+   _mesa_hash_table_destroy(remap, NULL);
+   return true;
+}
+
+static bool
+unswitch_block_clamps_in_cf_list(nir_function_impl *impl,
+                                 struct exec_list *list, bool in_loop)
+{
+   bool progress = false;
+   struct exec_node *cur = exec_list_get_head(list);
+   while (!exec_node_is_tail_sentinel(cur)) {
+      nir_cf_node *node = exec_node_data(nir_cf_node, cur, node);
+      struct exec_node *next = cur->next;
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         progress |=
+            unswitch_block_clamps_in_cf_list(impl, &nif->then_list, in_loop);
+         progress |=
+            unswitch_block_clamps_in_cf_list(impl, &nif->else_list, in_loop);
+      } else if (node->type == nir_cf_node_loop) {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         progress |=
+            unswitch_block_clamps_in_cf_list(impl, &loop->body, true);
+      } else if (node->type == nir_cf_node_block && !in_loop) {
+         if (try_unswitch_block_clamps(impl, list, nir_cf_node_as_block(node)))
+            return true;
+      }
+      cur = next;
+   }
+   return progress;
+}
+
+bool
+agx_nir_opt_unswitch_block_clamps(nir_shader *shader)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, shader) {
+      if (impl->function->is_preamble) {
+         nir_no_progress(impl);
+         continue;
+      }
+      nir_metadata_require(impl, nir_metadata_dominance |
+                                    nir_metadata_divergence);
+      if (unswitch_block_clamps_in_cf_list(impl, &impl->body, false)) {
+         nir_progress(true, impl, nir_metadata_none);
+         progress = true;
+      } else {
+         nir_progress(false, impl, nir_metadata_all);
+      }
+   }
    return progress;
 }

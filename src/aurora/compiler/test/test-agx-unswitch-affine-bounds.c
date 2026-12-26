@@ -1151,6 +1151,255 @@ test_clamp_duplicate_offset_dominance(void)
    ralloc_free(b.shader);
 }
 
+/* Positive test: straight-line unrolled horizontal blur clamps inside an if
+ * with a trailing if consumer fold to unswitched base_ptr + const_off loads
+ * with an overflow-free interior and no-wrap guard. */
+static void
+test_block_clamps_horiz(void)
+{
+   static const nir_shader_compiler_options opts = {0};
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &opts, "block_clamps_horiz");
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *gx = nir_channel(&b, gid, 0);
+   nir_def *gy = nir_channel(&b, gid, 1);
+   nir_def *w = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+   nir_def *hi = nir_iadd_imm(&b, w, -1);
+   nir_def *buf = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 8));
+   nir_def *out_buf = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 16));
+
+   nir_if *outer = nir_push_if(&b, nir_ilt(&b, gx, w));
+   {
+      nir_def *row = nir_imul(&b, gy, w);
+      nir_def *sum = nir_imm_float(&b, 0.0f);
+      for (int k = -3; k <= 3; ++k) {
+         nir_def *x = k == 0 ? gx : nir_iadd_imm(&b, gx, k);
+         nir_def *c = nir_imin(&b, nir_imax(&b, x, nir_imm_int(&b, 0)), hi);
+         nir_def *idx = nir_iadd(&b, row, c);
+         nir_def *addr =
+            nir_iadd(&b, buf, nir_u2u64(&b, nir_ishl_imm(&b, idx, 2)));
+         nir_def *v = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+         sum = nir_fadd(&b, sum, v);
+      }
+      nir_store_global(&b, sum, out_buf);
+      nir_push_if(&b, nir_ilt(&b, nir_iadd_imm(&b, gx, 1), w));
+      nir_store_global(&b, nir_fadd(&b, sum, sum),
+                       nir_iadd_imm(&b, out_buf, 4));
+      nir_pop_if(&b, NULL);
+   }
+   nir_pop_if(&b, outer);
+
+   nir_validate_shader(b.shader, "block_clamps_horiz_before");
+   bool prog = agx_nir_opt_unswitch_block_clamps(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "block_clamps_horiz_after");
+
+   if (!prog) {
+      fprintf(stderr, "FAIL blk_clamps_horiz: expected progress\n");
+      exit(1);
+   }
+   nir_if *unsw = NULL;
+   foreach_list_typed(nir_cf_node, n, node, &outer->then_list) {
+      if (n->type == nir_cf_node_if) {
+         unsw = nir_cf_node_as_if(n);
+         break;
+      }
+   }
+   if (!unsw) {
+      fprintf(stderr, "FAIL blk_clamps_horiz: expected unswitch if\n");
+      exit(1);
+   }
+   unsigned fast_imin = 0, slow_imin = 0;
+   foreach_list_typed(nir_cf_node, n, node, &unsw->then_list)
+      fast_imin += count_op_in_cf(n, nir_op_imin);
+   foreach_list_typed(nir_cf_node, n, node, &unsw->else_list)
+      slow_imin += count_op_in_cf(n, nir_op_imin);
+   if (fast_imin != 0 || slow_imin != 7) {
+      fprintf(stderr, "FAIL blk_clamps_horiz: fast_imin=%u slow_imin=%u\n",
+              fast_imin, slow_imin);
+      exit(1);
+   }
+   unsigned guard_uge = count_op_in_cf(&outer->cf_node, nir_op_uge);
+   if (guard_uge == 0) {
+      fprintf(stderr, "FAIL blk_clamps_horiz: expected no-wrap uge guard\n");
+      exit(1);
+   }
+   ralloc_free(b.shader);
+}
+
+/* Positive test: straight-line vertical strided clamps drop imin/imax on the
+ * fast path without adding a horizontal wrap guard. */
+static void
+test_block_clamps_vert(void)
+{
+   static const nir_shader_compiler_options opts = {0};
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &opts, "block_clamps_vert");
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *gx = nir_channel(&b, gid, 0);
+   nir_def *gy = nir_channel(&b, gid, 1);
+   nir_def *w = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+   nir_def *h = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4));
+   nir_def *hi = nir_iadd_imm(&b, h, -1);
+   nir_def *buf = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 8));
+   nir_def *out_buf = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 16));
+
+   nir_def *sum = nir_imm_float(&b, 0.0f);
+   for (int k = -3; k <= 3; ++k) {
+      nir_def *y = k == 0 ? gy : nir_iadd_imm(&b, gy, k);
+      nir_def *c = nir_imax(&b, nir_imin(&b, y, hi), nir_imm_int(&b, 0));
+      nir_def *idx = nir_iadd(&b, nir_imul(&b, c, w), gx);
+      nir_def *addr =
+         nir_iadd(&b, buf, nir_u2u64(&b, nir_ishl_imm(&b, idx, 2)));
+      nir_def *v = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      sum = nir_fadd(&b, sum, v);
+   }
+   nir_store_global(&b, sum, out_buf);
+
+   nir_validate_shader(b.shader, "block_clamps_vert_before");
+   bool prog = agx_nir_opt_unswitch_block_clamps(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "block_clamps_vert_after");
+
+   if (!prog) {
+      fprintf(stderr, "FAIL blk_clamps_vert: expected progress\n");
+      exit(1);
+   }
+   nir_if *unsw = find_first_top_if(b.impl);
+   if (!unsw) {
+      fprintf(stderr, "FAIL blk_clamps_vert: expected top-level unswitch if\n");
+      exit(1);
+   }
+   unsigned fast_imax = 0, slow_imax = 0;
+   foreach_list_typed(nir_cf_node, n, node, &unsw->then_list)
+      fast_imax += count_op_in_cf(n, nir_op_imax);
+   foreach_list_typed(nir_cf_node, n, node, &unsw->else_list)
+      slow_imax += count_op_in_cf(n, nir_op_imax);
+   if (fast_imax != 0 || slow_imax != 7) {
+      fprintf(stderr, "FAIL blk_clamps_vert: fast_imax=%u slow_imax=%u\n",
+              fast_imax, slow_imax);
+      exit(1);
+   }
+   ralloc_free(b.shader);
+}
+
+/* Negative tests: barrier in tail (mode=0), live-out escaping if (mode=1),
+ * all-negative offset span c_max < 0 (mode=2), block inside loop (mode=3),
+ * subgroup op in tail (mode=4), and explicit derivative in tail (mode=5). */
+static void
+test_block_clamps_negatives(unsigned mode)
+{
+   static const nir_shader_compiler_options opts = {0};
+   nir_builder b = nir_builder_init_simple_shader(
+      mode == 5 ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE, &opts,
+      "block_clamps_neg_%u", mode);
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *gx = nir_channel(&b, gid, 0);
+   nir_def *hi = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+   nir_def *buf = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 8));
+   nir_def *out_buf = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 16));
+
+   nir_variable *esc =
+      nir_local_variable_create(b.impl, glsl_float_type(), "esc");
+   nir_store_var(&b, esc, nir_imm_float(&b, 0.0f), 1);
+
+   if (mode == 3)
+      nir_push_loop(&b);
+   if (mode == 1)
+      nir_push_if(&b, nir_ilt(&b, gx, hi));
+
+   nir_def *sum = nir_imm_float(&b, 0.0f);
+   int lo = mode == 2 ? -8 : -3;
+   int hi_k = mode == 2 ? -2 : 3;
+   for (int k = lo; k <= hi_k; ++k) {
+      nir_def *x = k == 0 ? gx : nir_iadd_imm(&b, gx, k);
+      nir_def *c = nir_imin(&b, nir_imax(&b, x, nir_imm_int(&b, 0)), hi);
+      nir_def *addr =
+         nir_iadd(&b, buf, nir_u2u64(&b, nir_ishl_imm(&b, c, 2)));
+      sum = nir_fadd(&b, sum, nir_load_global(&b, 1, 32, addr, .align_mul = 4));
+   }
+   if (mode == 0)
+      nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP);
+   if (mode == 4)
+      sum = nir_reduce(&b, sum, .reduction_op = nir_op_fadd);
+   if (mode == 5)
+      sum = nir_ddx(&b, sum);
+   if (mode == 1) {
+      nir_store_var(&b, esc, sum, 1);
+      nir_pop_if(&b, NULL);
+      nir_store_global(&b, nir_load_var(&b, esc), out_buf);
+   } else {
+      nir_store_global(&b, sum, out_buf);
+   }
+   if (mode == 3) {
+      nir_jump(&b, nir_jump_break);
+      nir_pop_loop(&b, NULL);
+   }
+
+   nir_lower_vars_to_ssa(b.shader);
+   nir_validate_shader(b.shader, "block_clamps_neg_before");
+   bool prog = agx_nir_opt_unswitch_block_clamps(b.shader);
+   nir_validate_shader(b.shader, "block_clamps_neg_after");
+   if (prog) {
+      fprintf(stderr, "FAIL blk_clamps_neg mode=%u: unexpected progress\n",
+              mode);
+      exit(1);
+   }
+   ralloc_free(b.shader);
+}
+
+/* Regression test: if h_row is itself first_dep (grp[0].val_def), hoisting
+ * must decline horizontal base-ptr rewriting without removing first_dep. */
+static void
+test_block_clamps_row_is_first_dep(void)
+{
+   static const nir_shader_compiler_options opts = {0};
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &opts, "block_clamps_row_is_first_dep");
+
+   nir_def *gx = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *hi = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0));
+   nir_def *buf = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 8));
+   nir_def *out_buf = nir_load_push_constant(&b, 1, 64, nir_imm_int(&b, 16));
+
+   nir_def *first_x = nir_iadd_imm(&b, gx, -3);
+   nir_def *sum = nir_imm_float(&b, 0.0f);
+   for (int k = -3; k <= 3; ++k) {
+      nir_def *x = k == -3 ? first_x : (k == 0 ? gx : nir_iadd_imm(&b, gx, k));
+      nir_def *c = nir_imin(&b, nir_imax(&b, x, nir_imm_int(&b, 0)), hi);
+      nir_def *idx = nir_iadd(&b, first_x, c);
+      nir_def *addr =
+         nir_iadd(&b, buf, nir_u2u64(&b, nir_ishl_imm(&b, idx, 2)));
+      sum = nir_fadd(&b, sum, nir_load_global(&b, 1, 32, addr, .align_mul = 4));
+   }
+   nir_store_global(&b, sum, out_buf);
+
+   nir_validate_shader(b.shader, "block_clamps_row_first_dep_before");
+   bool prog = agx_nir_opt_unswitch_block_clamps(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "block_clamps_row_first_dep_after");
+   if (!prog) {
+      fprintf(stderr, "FAIL blk_clamps_row_first_dep: expected pure unswitch progress\n");
+      exit(1);
+   }
+   nir_if *unsw = find_first_top_if(b.impl);
+   if (!unsw) {
+      fprintf(stderr, "FAIL blk_clamps_row_first_dep: expected top-level if\n");
+      exit(1);
+   }
+   unsigned fast_imin = 0;
+   foreach_list_typed(nir_cf_node, n, node, &unsw->then_list)
+      fast_imin += count_op_in_cf(n, nir_op_imin);
+   if (fast_imin != 0) {
+      fprintf(stderr, "FAIL blk_clamps_row_first_dep: fast_imin=%u\n", fast_imin);
+      exit(1);
+   }
+   ralloc_free(b.shader);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1196,6 +1445,13 @@ main(int argc, char **argv)
       test_clamp_negatives(0);
       test_clamp_negatives(1);
       test_clamp_negatives(2);
+   }
+   if (!only || strcmp(only, "blk_clamps") == 0) {
+      test_block_clamps_horiz();
+      test_block_clamps_vert();
+      for (unsigned m = 0; m < 6; ++m)
+         test_block_clamps_negatives(m);
+      test_block_clamps_row_is_first_dep();
    }
    glsl_type_singleton_decref();
    return 0;
