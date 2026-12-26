@@ -68,6 +68,23 @@ check_hints(void)
    vk_pipeline_hash_shader_stage(0, &stage, &rs, b);
    CHECK(memcmp(a, b, sizeof(a)));
 
+   /* Module hashes embed SPIR-V hints so identifier lookups produce identical
+    * stage hashes and decode the exact same type/fragment hints. */
+   blake3_hash mod_hash;
+   vk_shader_module_hash(&module, mod_hash);
+   CHECK((vk_shader_module_hash_decode_hints(mod_hash, sizeof(mod_hash)) &
+          VK_SHADER_HASH_STATE_TYPE_HINTS_MASK) == (no_query | no_image));
+   const VkPipelineShaderStageModuleIdentifierCreateInfoEXT mod_id = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT,
+      .identifierSize = sizeof(mod_hash),
+      .pIdentifier = mod_hash,
+   };
+   VkPipelineShaderStageCreateInfo id_stage = stage;
+   id_stage.pNext = &mod_id;
+   vk_pipeline_hash_shader_stage(0, &stage, &vk_robustness_disabled, a);
+   vk_pipeline_hash_shader_stage(0, &id_stage, &vk_robustness_disabled, b);
+   CHECK(!memcmp(a, b, sizeof(a)));
+
    nir_builder build = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "builtin robustness");
    const VkPipelineShaderStageNirCreateInfoMESA builtin = {
