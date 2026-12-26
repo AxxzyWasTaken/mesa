@@ -6054,7 +6054,7 @@ agx_m5_find_comparand(const struct util_dynarray *comparands, agx_index src)
 static bool
 agx_m5_integer_signs(const agx_context *ctx)
 {
-   return !ctx->key->dev.emit_agx3d && !ctx->is_preamble &&
+   return !ctx->is_preamble &&
           ctx->stage != MESA_SHADER_VERTEX &&
           ctx->stage != MESA_SHADER_FRAGMENT;
 }

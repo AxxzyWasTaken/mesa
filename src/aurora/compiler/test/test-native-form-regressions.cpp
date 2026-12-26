@@ -12623,22 +12623,25 @@ TEST(NativeForms, ImadshlZeroFactorCompiles)
  * shaders keep the addition, which needs no mask. */
 TEST(NativeForms, M5SignMovesAreIntegerOperations)
 {
-   enum { PLAIN, SATURATE, HALF, FLUSH, GRAPHICS, AGX3D };
+   enum { PLAIN, SATURATE, HALF, FLUSH, GRAPHICS, AGX3D, AGX3D_FLUSH, AGX3D_GRAPHICS };
 
-   for (unsigned mode = PLAIN; mode <= AGX3D; ++mode) {
+   for (unsigned mode = PLAIN; mode <= AGX3D_GRAPHICS; ++mode) {
       for (unsigned sign = 1; sign < 4; ++sign) {
          SCOPED_TRACE(mode);
          SCOPED_TRACE(sign);
          void *mem = ralloc_context(NULL);
          agx_builder *b = agx_test_builder(mem);
          agx_shader_key key = {};
+         const bool is_agx3d = mode >= AGX3D;
          agx_device_key_set_target(
-            &key.dev, mode == AGX3D ? AGX_CHIP_G18G : AGX_CHIP_G17S);
+            &key.dev, is_agx3d ? AGX_CHIP_G18G : AGX_CHIP_G17S);
          b->shader->key = &key;
          b->shader->stage =
-            mode == GRAPHICS ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE;
+            (mode == GRAPHICS || mode == AGX3D_GRAPHICS)
+               ? MESA_SHADER_FRAGMENT
+               : MESA_SHADER_COMPUTE;
          b->shader->nir = rzalloc(mem, nir_shader);
-         if (mode == FLUSH)
+         if (mode == FLUSH || mode == AGX3D_FLUSH)
             b->shader->nir->info.float_controls_execution_mode =
                FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
 
@@ -12654,6 +12657,7 @@ TEST(NativeForms, M5SignMovesAreIntegerOperations)
 
          agx_lower_m5_sign_moves(b->shader);
 
+         const bool expect_lowered = (mode == PLAIN || mode == AGX3D);
          unsigned moves = 0;
          agx_instr *integer = NULL;
          agx_foreach_instr_global(b->shader, I) {
@@ -12661,8 +12665,8 @@ TEST(NativeForms, M5SignMovesAreIntegerOperations)
             if (I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_BITOP)
                integer = I;
          }
-         EXPECT_EQ(moves, mode == PLAIN ? 0u : 1u);
-         if (mode != PLAIN) {
+         EXPECT_EQ(moves, expect_lowered ? 0u : 1u);
+         if (!expect_lowered) {
             EXPECT_EQ(integer, nullptr);
          } else {
             ASSERT_NE(integer, nullptr);
