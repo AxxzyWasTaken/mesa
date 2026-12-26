@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "aurora/lib/agx_vdm_barrier_core.h"
 #include "aurora/lib/agx_vdm_stream_link_core.h"
 #include "aurora/lib/agx_vdm_stream_terminate_core.h"
 #include "hk_cmd_buffer.h"
@@ -38,6 +39,10 @@ void __wrap_util_post_flush_fence(void);
 static struct hk_queue *active_queue;
 static bool fail_slice_record_grow;
 static unsigned slice_grow_failures;
+static const void *last_flush_ptr;
+static size_t last_flush_size;
+static unsigned flush_bar_hits;
+static const void *watch_flush_ptr;
 
 void *
 __wrap_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
@@ -57,8 +62,10 @@ __wrap_util_dynarray_grow_bytes_slow(struct util_dynarray *buf,
 void
 __wrap_util_flush_inval_range_no_fence(const void *start, size_t size)
 {
-   (void)start;
-   (void)size;
+   last_flush_ptr = start;
+   last_flush_size = size;
+   if (watch_flush_ptr && start == watch_flush_ptr && size == sizeof(uint32_t))
+      flush_bar_hits++;
 }
 
 void
@@ -1588,6 +1595,127 @@ test_barrier_chain(struct hk_device *dev)
    }
 }
 
+static void
+test_restore_usc_inval_on_commit(struct hk_device *dev)
+{
+   const uint32_t word_plain = AGX_VDM_BARRIER_CORE_PLAIN;
+   const uint32_t word_inval =
+      AGX_VDM_BARRIER_CORE_PLAIN | AGX_VDM_BARRIER_CORE_USC_INVAL;
+
+   /* Multi-stream CB whose tail VDM elided USC inval against its earlier VDM
+    * anchor: stays unmutated when submitted alone, when a neighbor refuses,
+    * when slice OOM aborts packing, or when barrier_ptr is NULL; restores
+    * AGX_VDM_BARRIER_CORE_USC_INVAL and clears usc_inval_elided once a packed
+    * run commits. */
+   struct hk_cmd_buffer *cb0 = new_cb(dev);
+   struct hk_cs *v_pref = add_vdm(cb0, dev->dev.chip, 3, NULL, false);
+   struct hk_cs *v_tail = add_vdm(cb0, dev->dev.chip, 4, NULL, true);
+   add_pass_record(cb0, v_pref);
+   cb0->render_pack.tail = true;
+   cb0->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+   init_pass(&cb0->render_pack.tail_pass);
+
+   uint32_t bar_word = word_plain;
+   v_tail->agx3_vdm_barrier_ptr = &bar_word;
+   v_tail->sync.usc_inval_elided = true;
+   v_tail->sync.usc_inval_anchor = v_pref;
+   cb0->sync.has_usc_inval_elided = true;
+
+   /* 1. Submitted alone -> does not pack, leaves USC inval elided. */
+   {
+      struct vk_command_buffer *cbs[] = {&cb0->vk};
+      struct vk_queue_submit submit = {
+         .command_buffers = cbs,
+         .command_buffer_count = 1,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      assert(!hk_render_pack_runs(dev, &q, &submit, &eff));
+      assert(bar_word == word_plain);
+      assert(v_tail->sync.usc_inval_elided);
+      assert(v_tail->sync.usc_inval_anchor == v_pref);
+      cleanup_queue_rpack(&q);
+   }
+
+   /* 2. Incompatible neighbor -> refuses, leaves USC inval elided. */
+   {
+      struct hk_cmd_buffer *cb_bad = make_single_split(dev, 5, NULL);
+      cb_bad->render_pack.head = false;
+      struct vk_command_buffer *cbs[] = {&cb0->vk, &cb_bad->vk};
+      struct vk_queue_submit submit = {
+         .command_buffers = cbs,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      assert(!hk_render_pack_runs(dev, &q, &submit, &eff));
+      assert(bar_word == word_plain);
+      assert(v_tail->sync.usc_inval_elided);
+      cleanup_queue_rpack(&q);
+   }
+
+   /* 3. Compatible neighbor + prefix-slice OOM -> aborts, leaves unmutated. */
+   struct hk_cmd_buffer *cb1 = make_single_split(dev, 5, NULL);
+   {
+      struct vk_command_buffer *cbs[] = {&cb0->vk, &cb1->vk};
+      struct vk_queue_submit submit = {
+         .command_buffers = cbs,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      active_queue = &q;
+      slice_grow_failures = 0;
+      fail_slice_record_grow = true;
+      assert(!hk_render_pack_runs(dev, &q, &submit, &eff));
+      fail_slice_record_grow = false;
+      active_queue = NULL;
+      assert(slice_grow_failures == 1);
+      assert(bar_word == word_plain);
+      assert(v_tail->sync.usc_inval_elided);
+      assert(v_tail->sync.usc_inval_anchor == v_pref);
+      cleanup_queue_rpack(&q);
+   }
+
+   /* 4. Unpatchable barrier pointer (NULL) refuses packing cleanly. */
+   {
+      v_tail->agx3_vdm_barrier_ptr = NULL;
+      struct vk_command_buffer *cbs[] = {&cb0->vk, &cb1->vk};
+      struct vk_queue_submit submit = {
+         .command_buffers = cbs,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      assert(!hk_render_pack_runs(dev, &q, &submit, &eff));
+      assert(v_tail->sync.usc_inval_elided);
+      v_tail->agx3_vdm_barrier_ptr = &bar_word;
+      cleanup_queue_rpack(&q);
+   }
+
+   /* 5. Compatible neighbor commits -> packs, restores USC inval, flushes. */
+   {
+      struct vk_command_buffer *cbs[] = {&cb0->vk, &cb1->vk};
+      struct vk_queue_submit submit = {
+         .command_buffers = cbs,
+         .command_buffer_count = 2,
+      };
+      struct vk_queue_submit eff = {0};
+      struct hk_queue q = {0};
+      watch_flush_ptr = &bar_word;
+      flush_bar_hits = 0;
+      assert(hk_render_pack_runs(dev, &q, &submit, &eff));
+      watch_flush_ptr = NULL;
+      assert(eff.command_buffer_count == 2);
+      assert(bar_word == word_inval);
+      assert(!v_tail->sync.usc_inval_elided);
+      assert(v_tail->sync.usc_inval_anchor == NULL);
+      if (hk_g17p_cached_cmd_memory(&dev->dev))
+         assert(flush_bar_hits == 1);
+      cleanup_queue_rpack(&q);
+   }
+}
+
 int
 main(void)
 {
@@ -1612,6 +1740,7 @@ main(void)
       test_lead_ts_detach_submit_and_render_pack(&dev);
       test_timestamp_only_cb_intervening_pack(&dev);
       test_barrier_chain(&dev);
+      test_restore_usc_inval_on_commit(&dev);
       test_scissor_dbias_table_merge(chips[i]);
    }
    test_scissor_dbias_table_merge(AGX_CHIP_G13G);

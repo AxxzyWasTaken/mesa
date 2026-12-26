@@ -759,8 +759,17 @@ test_boundary(void)
    T("adjacent splits pack", !boundary(a, b));
 
    as->sync.usc_inval_elided = true;
-   T("usc_inval_elided tail refuses render pack",
+   T("usc_inval_elided tail without barrier pointer refuses render pack",
      !strcmp(boundary(a, b) ?: "", "usc inval needed"));
+   uint32_t bar_word = 0;
+   as->agx3_vdm_barrier_ptr = &bar_word;
+   T("usc_inval_elided tail with patchable barrier pointer packs",
+     !boundary(a, b));
+   a->usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+   T("usc_inval_elided simultaneous-use tail still refuses",
+     boundary(a, b));
+   a->usage_flags = 0;
+   as->agx3_vdm_barrier_ptr = NULL;
    as->sync.usc_inval_elided = false;
 
    b->render_pack.head = false;

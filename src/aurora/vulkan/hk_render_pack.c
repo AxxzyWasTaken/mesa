@@ -802,7 +802,11 @@ hk_render_pack_boundary(const struct hk_render_pack_run_state *run,
    const uint8_t dep = MAX2(ea->tail_dep, eb->head_dep);
    if (dep >= HK_M5_MERGE_DEP_END)
       return "dependency";
-   if (first->sync.usc_inval_elided)
+   if (first->sync.usc_inval_elided &&
+       (!first->agx3_vdm_barrier_ptr ||
+        (first->cmd &&
+         (first->cmd->usage_flags &
+          VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT))))
       return "usc inval needed";
 
    const bool g17p_dirty =

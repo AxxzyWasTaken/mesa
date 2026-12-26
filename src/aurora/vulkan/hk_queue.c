@@ -17645,6 +17645,20 @@ hk_render_pack_runs(struct hk_device *dev, struct hk_queue *queue,
       memset(targets, 0, n * sizeof(*targets));
    const bool cached = hk_g17p_cached_cmd_memory(&dev->dev);
    bool written = table_bo != NULL && table_cached;
+   if (run_count) {
+      for (unsigned r = 0; r < run_count; ++r) {
+         struct hk_cmd_buffer *first_cb = cmds[runs[r].first];
+         struct hk_cs *first_cs = (struct hk_cs *)hk_render_pack_edge_streams(
+            first_cb, true, NULL, NULL, NULL);
+         if (first_cs && first_cs->sync.usc_inval_elided) {
+            uint32_t *bar_ptr = first_cs->agx3_vdm_barrier_ptr;
+            hk_sync_restore_usc_inval(first_cb, first_cs);
+            if (cached && bar_ptr)
+               util_flush_inval_range_no_fence(bar_ptr, sizeof(*bar_ptr));
+            written = true;
+         }
+      }
+   }
    for (unsigned i = 0; i < n; ++i) {
       struct hk_render_pack_edges *e = &cmds[i]->render_pack;
       const uint64_t target = targets ? targets[i] : 0;
