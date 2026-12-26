@@ -31967,3 +31967,328 @@ TEST_F(AGX3PackBinary, AGX3CStageCacheReusesPackedLevelWordAcross2DAnd2DArray)
       EXPECT_EQ(st.staging, 6u);
    }
 }
+
+TEST_F(AGX3PackBinary, G18GDirectStagingImageWriteAndSplitSample)
+{
+   struct g18g_stats {
+      unsigned copies = 0;
+      unsigned clrs = 0;
+      unsigned ldimms = 0;
+      unsigned imgwcis = 0;
+      unsigned smps = 0;
+   };
+   auto decode_g18g = [](const struct util_dynarray &bin) -> g18g_stats {
+      g18g_stats st;
+      const uint8_t *code = (const uint8_t *)bin.data;
+      for (size_t at = 0; at < bin.size;) {
+         const int len = agx3d_instr_length(code + at, bin.size - at, nullptr);
+         if (len <= 0)
+            return {};
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form =
+            agx3_decode(&agx3d_table, code + at, len, AGX3_MN_NONE, f);
+         if (form >= 0) {
+            const uint16_t mn = agx3d_table.forms[form].mnemonic;
+            if (mn == AGX3_MN_copy && f[9] == 5)
+               st.copies++;
+            else if (mn == AGX3_MN_clr && f[9] == 5)
+               st.clrs++;
+            else if (mn == AGX3_MN_ldimm && f[9] == 5)
+               st.ldimms++;
+            else if (mn == AGX3_MN_imgwci)
+               st.imgwcis++;
+            else if (mn == AGX3_MN_smp)
+               st.smps++;
+         }
+         at += len;
+      }
+      return st;
+   };
+
+   /* 1. Direct staging (clr / ldimm / copy_uniform) on G18G IMAGE_WRITE:
+    *    2D I32 (1-comp), 2D U8NORM (4-comp), 2D_ARRAY I8, 3D I8. */
+   const struct {
+      enum agx_dim dim;
+      enum agx_format fmt;
+      unsigned exp_copies;
+      unsigned exp_clrs;
+      unsigned exp_ldimms;
+   } write_cases[] = {
+      /* 1-comp data (clr 0) + 2 coords (reg x, imm y=3) */
+      {AGX_DIM_2D, AGX_FORMAT_I32, 1, 1, 1},
+      /* 4-comp data (clr 0, ldimm 1.0, uniform u12, reg) + 2 coords (reg, imm 3) */
+      {AGX_DIM_2D, AGX_FORMAT_U8NORM, 3, 1, 2},
+      /* 4-comp data + 2D_ARRAY coords (x reg, y imm 3, layer reg via pack_smpir) */
+      {AGX_DIM_2D_ARRAY, AGX_FORMAT_I8, 3, 1, 2},
+      /* 4-comp data + 3D coords (x reg, y imm 3, z imm 0 -> clr) */
+      {AGX_DIM_3D, AGX_FORMAT_I8, 3, 2, 2},
+   };
+
+   for (const auto &c : write_cases) {
+      SCOPED_TRACE(testing::Message() << "dim=" << c.dim << " fmt=" << c.fmt);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_instr *w =
+         agx_alloc_instr(b, AGX_OPCODE_IMAGE_WRITE, 0, AGX3_SPLIT_WRITE_SRCS);
+      w->dim = c.dim;
+      w->format = c.fmt;
+      w->agx3_split_write_data = true;
+      w->agx3_split_write_coords = true;
+      w->src[0] = agx_immediate32(0);
+      w->src[1] = agx_register(4, AGX_SIZE_32);
+      w->src[2] = agx_immediate(0);
+      w->src[3] = agx_uniform(20, AGX_SIZE_64);
+      w->src[4] = agx_uniform(24, AGX_SIZE_32);
+      w->src[5] = agx_immediate32(0x3f800000u);
+      w->src[6] = agx_uniform(12, AGX_SIZE_32);
+      w->src[7] = agx_register(6, AGX_SIZE_32);
+      w->src[8] = agx_immediate32(3);
+      w->src[9] = c.dim == AGX_DIM_3D       ? agx_immediate32(0)
+                  : c.dim == AGX_DIM_2D_ARRAY ? agx_register(8, AGX_SIZE_32)
+                                              : agx_null();
+      agx_builder_insert(&b->cursor, w);
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      const char *why = nullptr;
+      unsigned at = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+         << why << " at " << at;
+
+      const g18g_stats st = decode_g18g(bin);
+      EXPECT_EQ(st.imgwcis, 1u);
+      EXPECT_EQ(st.copies, c.exp_copies);
+      EXPECT_EQ(st.clrs, c.exp_clrs);
+      EXPECT_EQ(st.ldimms, c.exp_ldimms);
+   }
+
+   /* 2. Direct staging on G18G split TEXTURE_SAMPLE (2D, 2D_ARRAY, 3D). */
+   const struct {
+      enum agx_dim dim;
+      agx_index c2;
+      unsigned exp_copies;
+      unsigned exp_clrs;
+      unsigned exp_ldimms;
+   } sample_cases[] = {
+      /* 2D: x=0.0 (clr), y=0.5 (ldimm) */
+      {AGX_DIM_2D, agx_null(), 0, 1, 1},
+      /* 2D_ARRAY: x=uniform (copy_uniform), y=0.5 (ldimm), layer=reg (pack_smpir) */
+      {AGX_DIM_2D_ARRAY, agx_register(10, AGX_SIZE_32), 1, 0, 1},
+      /* 3D: x=0.0 (clr), y=0.5 (ldimm), z=0.25 (ldimm) */
+      {AGX_DIM_3D, agx_immediate32(0x3e800000u), 0, 1, 2},
+   };
+
+   for (const auto &c : sample_cases) {
+      SCOPED_TRACE(c.dim);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index dst = agx_register(32, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_instr *s = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+      s->dest[0] = dst;
+      s->src[0] = c.dim == AGX_DIM_2D_ARRAY ? agx_uniform(12, AGX_SIZE_32)
+                                            : agx_immediate32(0);
+      s->src[1] = agx_immediate(0);
+      s->src[2] = agx_immediate(0);
+      s->src[3] = agx_uniform(16, AGX_SIZE_64);
+      s->src[4] = agx_uniform(24, AGX_SIZE_64);
+      s->src[5] = agx_null();
+      s->src[6] = agx_immediate32(0x3f000000u);
+      s->src[7] = c.c2;
+      s->dim = c.dim;
+      s->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      s->mask = 15;
+      s->agx3_split_coords = true;
+      agx_builder_insert(&b->cursor, s);
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      const char *why = nullptr;
+      unsigned at = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+         << why << " at " << at;
+
+      const g18g_stats st = decode_g18g(bin);
+      EXPECT_EQ(st.smps, 1u);
+      EXPECT_EQ(st.copies, c.exp_copies);
+      EXPECT_EQ(st.clrs, c.exp_clrs);
+      EXPECT_EQ(st.ldimms, c.exp_ldimms);
+   }
+}
+
+TEST_F(AGX3PackBinary, G18GInlineAluStagingImageWriteAndSplitSample)
+{
+   auto count_g18g = [](const struct util_dynarray &bin, unsigned *copies,
+                        unsigned *stage_alu, unsigned *consumers) {
+      *copies = *stage_alu = *consumers = 0;
+      const uint8_t *code = (const uint8_t *)bin.data;
+      for (size_t at = 0; at < bin.size;) {
+         const int len = agx3d_instr_length(code + at, bin.size - at, nullptr);
+         ASSERT_GT(len, 0) << "at " << at;
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         const int32_t form =
+            agx3_decode(&agx3d_table, code + at, len, AGX3_MN_NONE, f);
+         if (form >= 0) {
+            const uint16_t mn = agx3d_table.forms[form].mnemonic;
+            if (mn == AGX3_MN_copy && f[9] == 5)
+               (*copies)++;
+            else if ((mn == AGX3_MN_f32add || mn == AGX3_MN_f32mul ||
+                      mn == AGX3_MN_f32fma) &&
+                     f[9] == 5)
+               (*stage_alu)++;
+            else if (mn == AGX3_MN_imgwci || mn == AGX3_MN_smp)
+               (*consumers)++;
+         }
+         at += len;
+      }
+   };
+
+   /* 1. Inline ALU-to-staging on G18G IMAGE_WRITE:
+    *    - 2D I32 (1-component FFMA)
+    *    - 2D I8 (4-component FADD + FMUL + FFMA + direct imm 0)
+    *    - 3D U8NORM (4-component FADD + FMUL + FFMA + direct imm 1.0) */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(mode);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_instr *p0 = agx_ffma_to(b, agx_register(16, AGX_SIZE_32),
+                                  agx_register(4, AGX_SIZE_32),
+                                  agx_uniform(8, AGX_SIZE_32),
+                                  agx_register(6, AGX_SIZE_32));
+      p0->agx3_tex_coord_stage = true;
+      p0->agx3_tex_coord_start = true;
+      p0->agx3_tex_coord_component = 0;
+      p0->agx3_inline_stage = true;
+
+      if (mode > 0) {
+         agx_instr *p1 = agx_fadd_to(b, agx_register(18, AGX_SIZE_32),
+                                     agx_register(4, AGX_SIZE_32),
+                                     agx_register(6, AGX_SIZE_32));
+         p1->agx3_tex_coord_stage = true;
+         p1->agx3_tex_coord_component = 1;
+         p1->agx3_inline_stage = true;
+
+         agx_instr *p2 = agx_fmul_to(b, agx_register(20, AGX_SIZE_32),
+                                     agx_register(6, AGX_SIZE_32),
+                                     agx_uniform(10, AGX_SIZE_32));
+         p2->agx3_tex_coord_stage = true;
+         p2->agx3_tex_coord_component = 2;
+         p2->agx3_inline_stage = true;
+      }
+
+      agx_instr *w =
+         agx_alloc_instr(b, AGX_OPCODE_IMAGE_WRITE, 0, AGX3_SPLIT_WRITE_SRCS);
+      w->dim = mode == 2 ? AGX_DIM_3D : AGX_DIM_2D;
+      w->format = mode == 0 ? AGX_FORMAT_I32
+                  : mode == 1 ? AGX_FORMAT_I8
+                              : AGX_FORMAT_U8NORM;
+      w->agx3_split_write_data = true;
+      w->agx3_split_write_coords = true;
+      w->agx3_inline_stage = true;
+      w->src[0] = agx_null();
+      w->src[1] = agx_register(0, AGX_SIZE_32);
+      w->src[2] = agx_immediate(0);
+      w->src[3] = mode == 0 ? agx_immediate(0) : agx_uniform(20, AGX_SIZE_64);
+      w->src[4] = agx_immediate(0);
+      w->src[5] = mode == 0 ? agx_immediate32(0) : agx_null();
+      w->src[6] = mode == 0 ? agx_immediate32(0) : agx_null();
+      w->src[7] = mode == 2 ? agx_immediate32(0x3f800000u) : agx_immediate32(0);
+      w->src[8] = agx_register(2, AGX_SIZE_32);
+      w->src[9] = mode == 2 ? agx_register(10, AGX_SIZE_32) : agx_null();
+      agx_builder_insert(&b->cursor, w);
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      const char *why = nullptr;
+      unsigned at = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+         << why << " at " << at;
+
+      unsigned copies = 0, stage_alu = 0, consumers = 0;
+      count_g18g(bin, &copies, &stage_alu, &consumers);
+      EXPECT_EQ(consumers, 1u);
+      EXPECT_EQ(stage_alu, mode == 0 ? 1u : 3u);
+      /* Only coordinate GPRs remain as staging copies (2 for 2D, 3 for 3D). */
+      EXPECT_EQ(copies, mode == 2 ? 3u : 2u);
+   }
+
+   /* 2. Inline ALU-to-staging on G18G split TEXTURE_SAMPLE (2D, 2D_ARRAY, 3D). */
+   for (enum agx_dim dim : {AGX_DIM_2D, AGX_DIM_2D_ARRAY, AGX_DIM_3D}) {
+      SCOPED_TRACE(dim);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      agx_builder *b = builder(key.dev.encoding);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_instr *px = agx_ffma_to(b, agx_register(16, AGX_SIZE_32),
+                                  agx_register(4, AGX_SIZE_32),
+                                  agx_uniform(8, AGX_SIZE_32),
+                                  agx_register(6, AGX_SIZE_32));
+      px->agx3_tex_coord_stage = true;
+      px->agx3_tex_coord_start = true;
+      px->agx3_tex_coord_component = 0;
+      px->agx3_inline_stage = true;
+
+      agx_instr *py = agx_fadd_to(b, agx_register(18, AGX_SIZE_32),
+                                  agx_register(4, AGX_SIZE_32),
+                                  agx_register(6, AGX_SIZE_32));
+      py->agx3_tex_coord_stage = true;
+      py->agx3_tex_coord_component = 1;
+      py->agx3_inline_stage = true;
+
+      if (dim == AGX_DIM_3D) {
+         agx_instr *pz = agx_fmul_to(b, agx_register(20, AGX_SIZE_32),
+                                     agx_register(6, AGX_SIZE_32),
+                                     agx_uniform(10, AGX_SIZE_32));
+         pz->agx3_tex_coord_stage = true;
+         pz->agx3_tex_coord_component = 2;
+         pz->agx3_inline_stage = true;
+      }
+
+      agx_index dst = agx_register(32, AGX_SIZE_32);
+      dst.channels_m1 = 3;
+      agx_instr *s = agx_alloc_instr(b, AGX_OPCODE_TEXTURE_SAMPLE, 1, 8);
+      s->dest[0] = dst;
+      s->src[0] = agx_null();
+      s->src[1] = agx_immediate(0);
+      s->src[2] = agx_immediate(0);
+      s->src[3] = agx_uniform(16, AGX_SIZE_64);
+      s->src[4] = agx_uniform(24, AGX_SIZE_64);
+      s->src[5] = agx_null();
+      s->src[6] = agx_null();
+      s->src[7] =
+         dim == AGX_DIM_2D_ARRAY ? agx_register(10, AGX_SIZE_32) : agx_null();
+      s->dim = dim;
+      s->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      s->mask = 15;
+      s->agx3_split_coords = true;
+      s->agx3_inline_stage = true;
+      agx_builder_insert(&b->cursor, s);
+      agx_stop(b);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin)) << agx3_last_pack_refusal();
+      const char *why = nullptr;
+      unsigned at = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+         << why << " at " << at;
+
+      unsigned copies = 0, stage_alu = 0, consumers = 0;
+      count_g18g(bin, &copies, &stage_alu, &consumers);
+      EXPECT_EQ(consumers, 1u);
+      EXPECT_EQ(stage_alu, dim == AGX_DIM_3D ? 3u : 2u);
+      EXPECT_EQ(copies, 0u);
+   }
+}
