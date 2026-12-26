@@ -9,6 +9,7 @@
 #include "util/set.h"
 #include "util/u_math.h"
 #include "aurora/genxml/agx3_cmdstream.h"
+#include "aurora/lib/agx_vdm_barrier_core.h"
 #include "aurora/lib/agx_vdm_stream_link_core.h"
 #include "aurora/lib/agx_vdm_stream_terminate_core.h"
 #include "hk_cclear.h"
@@ -759,8 +760,17 @@ test_boundary(void)
    T("adjacent splits pack", !boundary(a, b));
 
    as->sync.usc_inval_elided = true;
-   T("usc_inval_elided tail refuses render pack",
+   T("usc_inval_elided tail without barrier pointer refuses render pack",
      !strcmp(boundary(a, b) ?: "", "usc inval needed"));
+   uint32_t bar_word = 0;
+   as->agx3_vdm_barrier_ptr = &bar_word;
+   T("usc_inval_elided tail with patchable barrier pointer packs",
+     !boundary(a, b));
+   a->usage_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+   T("usc_inval_elided simultaneous-use tail still refuses",
+     boundary(a, b));
+   a->usage_flags = 0;
+   as->agx3_vdm_barrier_ptr = NULL;
    as->sync.usc_inval_elided = false;
 
    b->render_pack.head = false;
@@ -6424,6 +6434,127 @@ test_zclear_cclear_render_pack(void)
         !hk_zclear_stream_starts_stencil(pkt));
 }
 
+static void
+test_slice_preserves_usc_inval_elided(void)
+{
+   const uint32_t word_plain = AGX_VDM_BARRIER_CORE_PLAIN;
+   const uint32_t word_inval =
+      AGX_VDM_BARRIER_CORE_PLAIN | AGX_VDM_BARRIER_CORE_USC_INVAL;
+   const VkMemoryBarrier2 frag_mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+   };
+   const VkDependencyInfo frag_dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &frag_mb,
+   };
+
+   struct hk_cmd_buffer *cb_a = new_cmd();
+   struct hk_device *dev = hk_cmd_buffer_device(cb_a);
+   dev->dev.params.features |= DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+   dev->load_hazard_frag = true;
+   dev->buffer_alias_mem_gen = 1;
+   cb_a->sync.has_alias_image_render = true;
+   cb_a->sync.buffer_alias_mem_gen = 1;
+
+   uint32_t b1 = word_inval, b2 = word_inval, b3 = word_inval;
+
+   hk_sync_pipeline_barrier_info(cb_a, &frag_dep, true);
+   cb_a->state.gfx.render.m5_attachments_alias_image = true;
+   struct hk_cs *r1 = test_alloc(sizeof(*r1));
+   r1->type = HK_CS_VDM;
+   r1->cmd = cb_a;
+   r1->agx3_vdm_barrier_ptr = &b1;
+   list_addtail(&r1->node, &cb_a->control_streams);
+   hk_sync_stream_created(cb_a, r1, &cb_a->current_cs.gfx, false);
+   cb_a->state.gfx.render.m5_attachments_alias_image = false;
+
+   hk_sync_pipeline_barrier_info(cb_a, &frag_dep, true);
+   struct hk_cs *r2 = test_alloc(sizeof(*r2));
+   r2->type = HK_CS_VDM;
+   r2->cmd = cb_a;
+   r2->agx3_vdm_barrier_ptr = &b2;
+   list_addtail(&r2->node, &cb_a->control_streams);
+   hk_sync_stream_created(cb_a, r2, &cb_a->current_cs.gfx, false);
+
+   hk_sync_pipeline_barrier_info(cb_a, &frag_dep, true);
+   struct hk_cs *r3 = test_alloc(sizeof(*r3));
+   r3->type = HK_CS_VDM;
+   r3->cmd = cb_a;
+   r3->agx3_vdm_barrier_ptr = &b3;
+   list_addtail(&r3->node, &cb_a->control_streams);
+   hk_sync_stream_created(cb_a, r3, &cb_a->current_cs.gfx, false);
+   r3->stats.cmds = r3->stats.calls = 10;
+   r3->g17p_pass_begins = r3->g17p_pass_ends = true;
+   r3->tib.nr_samples = 1;
+   r3->tib.sample_size_B = 24;
+   r3->tib.tile_size = 32 * 32;
+   r3->cr.width = 3024;
+   r3->cr.height = 1964;
+   r3->cr.layers = 1;
+   r3->cr.depth.buffer = UINT64_C(0x3000000);
+   r3->cr.bg.main.usc = r3->cr.bg.partial.usc = bg;
+   r3->cr.eot.main.usc = r3->cr.eot.partial.usc = eot;
+   r3->area_x1 = 3024;
+   r3->area_y1 = 1964;
+   r3->tile_resources.stage = 1;
+   r3->addr = next_addr;
+   next_addr += 0x10000;
+   cb_a->render_pack.tail = true;
+   cb_a->render_pack.tail_dep = HK_M5_MERGE_DEP_LOCAL;
+   gbuffer(&cb_a->render_pack.tail_pass);
+   set_terminate(cb_a);
+
+   T("slice USC-inval fixture elides R2 and tail R3 after aliasable R1",
+     r1->sync.alias_image_render && b1 == word_inval &&
+        b2 == word_plain && r2->sync.usc_inval_elided &&
+        b3 == word_plain && r3->sync.usc_inval_elided &&
+        cb_a->sync.has_usc_inval_elided);
+
+   struct hk_cmd_buffer *cb_b = split(12);
+   struct hk_render_pack_run_state run;
+   hk_render_pack_run_start(&run, cb_a, r3);
+   T("elided tail R3 packs with CB B",
+     !hk_render_pack_boundary(&run, cb_a, cb_b, first_cs(cb_b), r3));
+
+   struct hk_cmd_buffer *prefix = new_cmd();
+   struct hk_cs *prefix_cs = test_alloc(2 * sizeof(struct hk_cs));
+   unsigned n_pref = 0;
+   T("prefix slice copies has_usc_inval_elided alongside alias_mem_gen",
+     hk_render_pack_build_slice(prefix, prefix_cs, cb_a, r1, r2, false, true,
+                                NULL, NULL, &n_pref) &&
+        n_pref == 2 && prefix->sync.has_alias_image_render &&
+        prefix->sync.buffer_alias_mem_gen == 1 &&
+        prefix->sync.has_usc_inval_elided);
+
+   struct hk_cmd_buffer *pkt = new_cmd();
+   struct hk_cs *pcs = test_alloc(sizeof(*pcs));
+   util_dynarray_init(&pcs->render_resources, NULL);
+   struct hk_cmd_buffer *pair[] = {cb_a, cb_b};
+   hk_render_pack_init(pkt, pcs, pair, 2);
+   uint16_t preceding = 0;
+   T("tail R3 + CB B packet builds cleanly",
+     hk_render_pack_add(pkt, pcs, cb_a, r3, true, false, &preceding) &&
+        hk_render_pack_add(pkt, pcs, cb_b, first_cs(cb_b), false, true,
+                           &preceding));
+   hk_render_pack_finish(pkt, pcs);
+   hk_sync_restore_usc_inval(cb_a, r3);
+
+   dev->buffer_alias_mem_gen = 2;
+   struct hk_cmd_buffer *sub[] = {prefix, pkt};
+   T("stale-alias submit with prefix slice resolves",
+     hk_sync_resolve_submit(new_queue(true), sub, 2, false, false, 0, NULL));
+   T("stale-alias resolver restores R2 USC inval in prefix slice",
+     b3 == word_inval && b2 == word_inval &&
+        !prefix_cs[1].sync.usc_inval_elided &&
+        !prefix->sync.has_usc_inval_elided &&
+        (prefix_cs[0].sync.kind & HK_SYNC_GFX_MEM));
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6499,6 +6630,7 @@ main(int argc, char **argv)
       test_empty_bridge_cb_pack();
       test_zs_store_drop();
       test_zclear_cclear_render_pack();
+      test_slice_preserves_usc_inval_elided();
    }
 
    ralloc_free(test_context);
