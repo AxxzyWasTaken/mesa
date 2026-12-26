@@ -157,22 +157,15 @@ libagx_twiddle_coordinates(ushort2 coord, uint16_t tile_w_px,
    return tile_row_start_px + tile_col_start_px + offset_within_tile_px;
 }
 
-static uint32_t
-libagx_spread_morton_16_gen9(uint16_t input)
-{
-   uint32_t x = input;
-   x = (x | (x << 8)) & 0x00ff00ffu;
-   x = (x | (x << 4)) & 0x0f0f0f0fu;
-   x = (x | (x << 2)) & 0x33333333u;
-   x = (x | (x << 1)) & 0x55555555u;
-   return x;
-}
-
 /* AGX2 has a dedicated INTL instruction.  No INTL exists in the complete
  * G17P compiler corpus; Apple's texture-atomic shaders instead build their
- * Morton index from integer bit operations.  Use the canonical four-stage
- * SWAR expansion on Gen9, which keeps this architectural lowering out of the
- * AGX2 path and avoids inventing an AGX3 encoding. */
+ * Morton index from integer bit operations.
+ *
+ * Every AGX tile fits inside a 16 KiB page (layout_core.c), so tile_w_px and
+ * tile_h_px are powers of two <= 128 (at most 7 offset bits each). Packing
+ * offs_px.x in bits [0..7] and offs_px.y in bits [16..23] lets a single
+ * 3-stage SWAR spread interleave both coordinates in parallel (exact for all
+ * tile dimensions <= 256). */
 static uint32_t
 libagx_twiddle_coordinates_gen9(ushort2 coord, uint16_t tile_w_px,
                                 uint16_t tile_h_px,
@@ -182,10 +175,11 @@ libagx_twiddle_coordinates_gen9(ushort2 coord, uint16_t tile_w_px,
       (ushort2)(tile_w_px - 1, tile_h_px - 1);
    const uint32_t tile_mask = upsample(tile_mask_vec.y, tile_mask_vec.x);
    const uint32_t coord_xy = upsample(coord.y, coord.x);
-   const ushort2 offs_px = as_ushort2(coord_xy & tile_mask);
-   const uint32_t offset_within_tile_px =
-      libagx_spread_morton_16_gen9(offs_px.x) |
-      (libagx_spread_morton_16_gen9(offs_px.y) << 1);
+   uint32_t xy = coord_xy & tile_mask;
+   xy = (xy | (xy << 4)) & 0x0f0f0f0fu;
+   xy = (xy | (xy << 2)) & 0x33333333u;
+   xy = (xy | (xy << 1)) & 0x55555555u;
+   const uint32_t offset_within_tile_px = (uint16_t)(xy | (xy >> 15));
    const ushort2 tile_px = as_ushort2(coord_xy & ~tile_mask);
 
    return tile_px.y * aligned_width_px +
