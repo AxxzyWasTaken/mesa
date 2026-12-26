@@ -60,7 +60,7 @@ build_wide_select_shader(unsigned count, unsigned bit_size,
    std::vector<nir_def *> ext_vals(count);
    for (unsigned i = 0; i < count; ++i) {
       nir_def *v = nir_load_preamble(&b, num_components, load_bits,
-                                     .base = i * 4);
+                                     .base = static_cast<int>(i * 4));
       ext_vals[i] = bit_size == 1 ? nir_ine_imm(&b, v, 0) : v;
    }
 
@@ -70,7 +70,7 @@ build_wide_select_shader(unsigned count, unsigned bit_size,
    std::vector<nir_def *> local_vals(count);
    for (unsigned i = 0; i < count; ++i) {
       nir_def *v = nir_load_preamble(&b, num_components, load_bits,
-                                     .base = (count + i) * 4);
+                                     .base = static_cast<int>((count + i) * 4));
       local_vals[i] = bit_size == 1 ? nir_ine_imm(&b, v, 0) : v;
    }
 
