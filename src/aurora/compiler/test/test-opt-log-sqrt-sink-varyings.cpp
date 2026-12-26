@@ -316,6 +316,131 @@ TEST(AgxOptLogSqrt, Exp2CancelAndRsqRcpReduction)
    ralloc_free(s);
 }
 
+TEST(AgxOptLogSqrt, RcpFromRsqReplacesAfterAndBeforeRsq)
+{
+   /* Case 1: frsq(d2) precedes frcp(d2) in the same block. */
+   {
+      nir_shader *s = make_frag_shader("rcp_after_rsq");
+      nir_builder b =
+         nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(s)));
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 2);
+      nir_def *vx = nir_channel(&b, v, 0);
+      nir_def *vy = nir_channel(&b, v, 1);
+
+      nir_def *d2 = nir_fadd(&b, nir_ffma(&b, vx, vx, nir_fmul(&b, vy, vy)),
+                             nir_imm_float(&b, 0.0625f));
+      nir_def *rsq = nir_frsq(&b, d2);
+      nir_def *rcp = nir_frcp(&b, d2);
+      emit_export(&b, nir_fadd(&b, rsq, rcp), 8);
+
+      nir_divergence_analysis(s);
+      EXPECT_TRUE(agx_nir_opt_log_sqrt(s));
+      nir_validate_shader(s, "after rcp_after_rsq");
+      nir_opt_dce(s);
+
+      EXPECT_EQ(count_alu_op(s, nir_op_frsq), 1u);
+      EXPECT_EQ(count_alu_op(s, nir_op_frcp), 0u);
+      EXPECT_FALSE(agx_nir_opt_log_sqrt(s));
+      ralloc_free(s);
+   }
+
+   /* Case 2: frcp(d2) precedes frsq(d2) in the same block, with an
+    * intermediate mov feeding frsq after frcp. */
+   {
+      nir_shader *s = make_frag_shader("rcp_before_rsq");
+      nir_builder b =
+         nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(s)));
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *d2 = nir_fabs(&b, nir_channel(&b, v, 0));
+
+      nir_def *rcp = nir_frcp(&b, d2);
+      nir_def *d2_copy = nir_mov(&b, d2);
+      nir_def *rsq = nir_frsq(&b, d2_copy);
+      emit_export(&b, nir_fadd(&b, rcp, rsq), 8);
+
+      nir_divergence_analysis(s);
+      EXPECT_TRUE(agx_nir_opt_log_sqrt(s));
+      nir_validate_shader(s, "after rcp_before_rsq");
+      nir_opt_dce(s);
+
+      EXPECT_EQ(count_alu_op(s, nir_op_frsq), 1u);
+      EXPECT_EQ(count_alu_op(s, nir_op_frcp), 0u);
+      EXPECT_FALSE(agx_nir_opt_log_sqrt(s));
+      ralloc_free(s);
+   }
+}
+
+TEST(AgxOptLogSqrt, RcpFromRsqRejectsUnknownSignStrictMathAndCrossBlock)
+{
+   /* Unknown sign: must NOT rewrite frcp(v) using frsq(v). */
+   {
+      nir_shader *s = make_frag_shader("rcp_unknown_sign");
+      nir_builder b =
+         nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(s)));
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *vx = nir_channel(&b, v, 0);
+
+      nir_def *rsq = nir_frsq(&b, vx);
+      nir_def *rcp = nir_frcp(&b, vx);
+      emit_export(&b, nir_fadd(&b, rsq, rcp), 8);
+
+      nir_divergence_analysis(s);
+      EXPECT_FALSE(agx_nir_opt_log_sqrt(s));
+      EXPECT_EQ(count_alu_op(s, nir_op_frcp), 1u);
+      ralloc_free(s);
+   }
+
+   /* Strict FP math flags on either frcp or frsq must block rewrite. */
+   for (unsigned flag : {nir_fp_exact, nir_fp_preserve_nan,
+                         nir_fp_preserve_inf, nir_fp_preserve_signed_zero}) {
+      for (bool strict_rsq : {false, true}) {
+         nir_shader *s = make_frag_shader("rcp_strict_fp");
+         nir_builder b =
+            nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(s)));
+         nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+         nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+         nir_def *d2 = nir_fabs(&b, nir_channel(&b, v, 0));
+
+         b.fp_math_ctrl = strict_rsq ? flag : nir_fp_fast_math;
+         nir_def *rsq = nir_frsq(&b, d2);
+         b.fp_math_ctrl = strict_rsq ? nir_fp_fast_math : flag;
+         nir_def *rcp = nir_frcp(&b, d2);
+         b.fp_math_ctrl = nir_fp_fast_math;
+         emit_export(&b, nir_fadd(&b, rsq, rcp), 8);
+
+         nir_divergence_analysis(s);
+         EXPECT_FALSE(agx_nir_opt_log_sqrt(s));
+         EXPECT_EQ(count_alu_op(s, nir_op_frcp), 1u);
+         ralloc_free(s);
+      }
+   }
+
+   /* Cross-block frsq/frcp must NOT be rewritten. */
+   {
+      nir_shader *s = make_frag_shader("rcp_cross_block");
+      nir_builder b =
+         nir_builder_at(nir_after_impl(nir_shader_get_entrypoint(s)));
+      nir_def *bary = emit_barycentric(&b, INTERP_MODE_SMOOTH);
+      nir_def *v = emit_load_varying(&b, bary, VARYING_SLOT_VAR0, 0, 1);
+      nir_def *d2 = nir_fabs(&b, nir_channel(&b, v, 0));
+      nir_def *cond = nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 20), 0);
+
+      nir_def *rsq = nir_frsq(&b, d2);
+      nir_push_if(&b, cond);
+      nir_def *rcp = nir_frcp(&b, d2);
+      emit_export(&b, nir_fadd(&b, rsq, rcp), 8);
+      nir_pop_if(&b, NULL);
+
+      nir_divergence_analysis(s);
+      EXPECT_FALSE(agx_nir_opt_log_sqrt(s));
+      EXPECT_EQ(count_alu_op(s, nir_op_frcp), 1u);
+      ralloc_free(s);
+   }
+}
+
 /* =========================================================================
  * Pass 2: agx_nir_opt_sink_varyings
  * ========================================================================= */
