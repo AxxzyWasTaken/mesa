@@ -1176,11 +1176,23 @@ test_device_lazy_twin_and_beamng_scale(void)
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
       .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
    };
+   VkPhysicalDeviceMemoryProperties mem_props;
+   IPROC(GetPhysicalDeviceMemoryProperties)(pdev, &mem_props);
+   uint32_t host_mem_type = UINT32_MAX;
+   for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+      if ((breq.memoryTypeBits & (1u << i)) &&
+          (mem_props.memoryTypes[i].propertyFlags &
+           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+         host_mem_type = i;
+         break;
+      }
+   }
+   CHECK(host_mem_type != UINT32_MAX);
    const VkMemoryAllocateInfo balloc = {
       .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
       .pNext = &bflags,
       .allocationSize = breq.size,
-      .memoryTypeIndex = ffs(breq.memoryTypeBits) - 1,
+      .memoryTypeIndex = host_mem_type,
    };
    CHECK(PROC(AllocateMemory)(g_device, &balloc, NULL, &buf_mem) == VK_SUCCESS);
    CHECK(PROC(BindBufferMemory)(g_device, buf, buf_mem, 0) == VK_SUCCESS);
@@ -1682,12 +1694,255 @@ test_device_lazy_twin_and_beamng_scale(void)
    IPROC(DestroyInstance)(instance, NULL);
 }
 
+/* Reference dword-by-dword relocation oracle for verifying the 2-pass
+ * vectorized libagx_dgc_copy_and_reloc_ioto() across arbitrary offsets,
+ * RAW32/short/long encodings, overlapping/shared-dword relocs, and tails. */
+static void
+ref_copy_and_reloc_ioto(uint32_t *dst, const uint32_t *src,
+                        uint32_t copy_dwords,
+                        const struct libagx_dgc_ioto_reloc *relocs,
+                        uint32_t reloc_count, uint64_t params_va,
+                        uint64_t seq_root, uint64_t seq_va)
+{
+   for (uint32_t k = 0u; k < copy_dwords; ++k) {
+      uint32_t w = src[k];
+      const uint32_t byte_off = k * 4u;
+      for (uint32_t r = 0u; r < reloc_count; ++r) {
+         const struct libagx_dgc_ioto_reloc rel = relocs[r];
+         const uint32_t lo_off = rel.offset;
+         const uint64_t base =
+            libagx_dgc_reloc_base(rel.kind, params_va, seq_root, seq_va) +
+            rel.delta;
+         if (rel.short_mask & LIBAGX_DGC_IOTO_RELOC_RAW32) {
+            w = libagx_dgc_ioto_patch_raw32_dword(w, byte_off, lo_off,
+                                                  (uint32_t)base);
+            continue;
+         }
+         const bool low_short = (rel.short_mask & 1u) != 0u;
+         const bool hi_short = (rel.short_mask & 2u) != 0u;
+         const uint32_t hi_off = lo_off + (low_short ? 2u : 8u);
+         const uint32_t lo_imm = (uint32_t)base;
+         const uint32_t hi_imm = (uint32_t)(base >> 32);
+         const uint64_t lo_word =
+            low_short
+               ? 0u
+               : (rel.dest_lo | libagx_dgc_ioto_ldimm_long_immediate(lo_imm));
+         const uint64_t hi_word =
+            hi_short
+               ? 0u
+               : (rel.dest_hi | libagx_dgc_ioto_ldimm_long_immediate(hi_imm));
+         w = libagx_dgc_ioto_patch_dword(w, byte_off, lo_off, low_short,
+                                         lo_word, lo_imm);
+         w = libagx_dgc_ioto_patch_dword(w, byte_off, hi_off, hi_short, hi_word,
+                                         hi_imm);
+      }
+      dst[k] = w;
+   }
+}
+
+static void
+test_host_reloc_and_vector_edge_cases(void)
+{
+   test_name = "host: 2-pass Ioto reloc, vectorized root copy, 32-wide WG boundary";
+
+   /* 1. Exhaustive Ioto copy+reloc checks against reference oracle. */
+   uint32_t tmpl[32], got[36], ref[36];
+   for (uint32_t i = 0; i < ARRAY_SIZE(tmpl); ++i)
+      tmpl[i] = 0xa5000000u ^ (i * 0x01010101u);
+
+   const uint64_t params_va = UINT64_C(0x0000123456789ab0);
+   const uint64_t seq_root = UINT64_C(0x0000007fedcba980);
+   const uint64_t seq_va = UINT64_C(0x0000001020304050);
+
+   /* Zero relocs across non-multiple-of-4 copy_dwords + canary protection. */
+   const uint32_t lengths[] = {0, 1, 2, 3, 4, 5, 7, 15, 19, 32};
+   for (unsigned li = 0; li < ARRAY_SIZE(lengths); ++li) {
+      const uint32_t n = lengths[li];
+      for (uint32_t i = 0; i < ARRAY_SIZE(got); ++i)
+         got[i] = ref[i] = 0xdeadbeefu;
+      libagx_dgc_copy_and_reloc_ioto((uintptr_t)got, (uintptr_t)tmpl, n, NULL,
+                                     0, params_va, seq_root, seq_va);
+      ref_copy_and_reloc_ioto(ref, tmpl, n, NULL, 0, params_va, seq_root,
+                              seq_va);
+      CHECK(memcmp(got, ref, sizeof(got)) == 0);
+      for (uint32_t i = n; i < ARRAY_SIZE(got); ++i)
+         CHECK(got[i] == 0xdeadbeefu);
+   }
+
+   /* Mixed RAW32 (all 4 alignments + straddling end + OOB), short/long ldimm
+    * at offset%4 == 0 and 2, and two short relocs sharing one 32-bit dword. */
+   const struct libagx_dgc_ioto_reloc relocs[] = {
+      /* RAW32 at byte offsets 0, 5, 10, 15 */
+      {.delta = 0x11, .offset = 0, .kind = LIBAGX_DGC_IOTO_RELOC_DRAW_PARAMS,
+       .short_mask = LIBAGX_DGC_IOTO_RELOC_RAW32},
+      {.delta = 0x22, .offset = 5, .kind = LIBAGX_DGC_IOTO_RELOC_SEQ_ROOT,
+       .short_mask = LIBAGX_DGC_IOTO_RELOC_RAW32},
+      {.delta = 0x33, .offset = 10, .kind = LIBAGX_DGC_IOTO_RELOC_DIRECT_PUSH,
+       .short_mask = LIBAGX_DGC_IOTO_RELOC_RAW32},
+      {.delta = 0x44, .offset = 15, .kind = LIBAGX_DGC_IOTO_RELOC_DRAW_PARAMS,
+       .short_mask = LIBAGX_DGC_IOTO_RELOC_RAW32},
+      /* Long+long at 2-byte unaligned offset 22 */
+      {.dest_lo = UINT64_C(0x0000000100000005),
+       .dest_hi = UINT64_C(0x0000000200000009),
+       .delta = 0x100, .offset = 22, .kind = LIBAGX_DGC_IOTO_RELOC_SEQ_ROOT,
+       .short_mask = 0},
+      /* Short+long at offset 40 */
+      {.dest_lo = 0, .dest_hi = UINT64_C(0x000000030000000d),
+       .delta = 0x200, .offset = 40, .kind = LIBAGX_DGC_IOTO_RELOC_DIRECT_PUSH,
+       .short_mask = 1},
+      /* Long+short at offset 54 */
+      {.dest_lo = UINT64_C(0x0000000400000011), .dest_hi = 0,
+       .delta = 0x300, .offset = 54, .kind = LIBAGX_DGC_IOTO_RELOC_DRAW_PARAMS,
+       .short_mask = 2},
+      /* Two short+short relocs sharing dword 17 (bytes 68..71) and sequential
+       * overwrite order check on byte 70. */
+      {.delta = 0x12, .offset = 68, .kind = LIBAGX_DGC_IOTO_RELOC_SEQ_ROOT,
+       .short_mask = 3},
+      {.delta = 0x77, .offset = 70, .kind = LIBAGX_DGC_IOTO_RELOC_DIRECT_PUSH,
+       .short_mask = 3},
+      /* Straddling end of copy_dwords=19 (76 bytes) at byte 74 + OOB at 80. */
+      {.delta = 0x55, .offset = 74, .kind = LIBAGX_DGC_IOTO_RELOC_DRAW_PARAMS,
+       .short_mask = LIBAGX_DGC_IOTO_RELOC_RAW32},
+      {.delta = 0x66, .offset = 80, .kind = LIBAGX_DGC_IOTO_RELOC_DRAW_PARAMS,
+       .short_mask = LIBAGX_DGC_IOTO_RELOC_RAW32},
+   };
+   for (unsigned li = 0; li < ARRAY_SIZE(lengths); ++li) {
+      const uint32_t n = lengths[li];
+      for (uint32_t i = 0; i < ARRAY_SIZE(got); ++i)
+         got[i] = ref[i] = 0xfeedfaceu;
+      libagx_dgc_copy_and_reloc_ioto((uintptr_t)got, (uintptr_t)tmpl, n, relocs,
+                                     ARRAY_SIZE(relocs), params_va, seq_root,
+                                     seq_va);
+      ref_copy_and_reloc_ioto(ref, tmpl, n, relocs, ARRAY_SIZE(relocs),
+                              params_va, seq_root, seq_va);
+      CHECK(memcmp(got, ref, sizeof(got)) == 0);
+      for (uint32_t i = n; i < ARRAY_SIZE(got); ++i)
+         CHECK(got[i] == 0xfeedfaceu);
+   }
+
+   /* 2. Vectorized root copy across odd/small sizes and 8B vs 16B alignment. */
+   uint32_t base_root_buf[20];
+   uint32_t dst_root_buf[20];
+   for (uint32_t i = 0; i < ARRAY_SIZE(base_root_buf); ++i)
+      base_root_buf[i] = 0x33000000u + i;
+   struct libagx_dgc_desc dgc_desc = {
+      .push_offset_B = 8,
+      .push_count = 1,
+      .push = {{.dst_dw = 0, .src_dw = 1}},
+   };
+   const uint32_t seq_data[4] = {0x11111111u, 0x22222222u, 0x33333333u,
+                                 0x44444444u};
+   const uint32_t root_sizes[] = {0, 4, 8, 12, 16, 20, 24, 28, 32, 60};
+   for (unsigned align_off = 0; align_off <= 2; align_off += 2) {
+      for (unsigned si = 0; si < ARRAY_SIZE(root_sizes); ++si) {
+         const uint32_t sz = root_sizes[si];
+         const uint32_t dws = sz >> 2;
+         for (uint32_t i = 0; i < ARRAY_SIZE(dst_root_buf); ++i)
+            dst_root_buf[i] = 0xcafebabeu;
+         const uint64_t src_va = (uintptr_t)(base_root_buf + align_off);
+         const uint64_t dst_va = (uintptr_t)dst_root_buf;
+         libagx_dgc_copy_root_and_patch(&dgc_desc, seq_data, 7, src_va, dst_va,
+                                        sz);
+         for (uint32_t k = 0; k < dws; ++k) {
+            uint32_t exp = base_root_buf[align_off + k];
+            if (dws >= 2 && k == 0)
+               exp = (uint32_t)dst_va;
+            else if (dws >= 2 && k == 1)
+               exp = (uint32_t)(dst_va >> 32);
+            else if (k == 2)
+               exp = seq_data[1];
+            CHECK(dst_root_buf[k] == exp);
+         }
+         for (uint32_t k = dws; k < ARRAY_SIZE(dst_root_buf); ++k)
+            CHECK(dst_root_buf[k] == 0xcafebabeu);
+      }
+   }
+
+   /* 3. Workgroup boundary at LIBAGX_DGC_VDM_SEQS_PER_WG (32) with odd VDM
+    *    record size (7 dwords), static VS/FS offsets (0xffffffffu), and both
+    *    HAL300 (6-dw) and HAL200 (7-dw) FS PPP records. */
+   const uint32_t seq_count = LIBAGX_DGC_VDM_SEQS_PER_WG + 1u;
+   uint32_t vdm_tmpl[7] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70};
+   uint32_t sub_vdm[40 * 7];
+   uint8_t in_buf[40 * 32];
+   uint8_t fs_ppp_buf[40 * 64];
+   uint32_t fs_ioto_tmpl[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+   uint8_t fs_ioto_out[40 * 64];
+   memset(in_buf, 0, sizeof(in_buf));
+
+   for (uint32_t ppp_dws = 6u; ppp_dws <= 7u; ++ppp_dws) {
+      memset(sub_vdm, 0xcc, sizeof(sub_vdm));
+      memset(fs_ppp_buf, 0xdd, sizeof(fs_ppp_buf));
+      memset(fs_ioto_out, 0, sizeof(fs_ioto_out));
+      struct libagx_dgc_fs_desc fs_desc = {
+         .ioto_out = (uintptr_t)fs_ioto_out,
+         .ioto_template = (uintptr_t)fs_ioto_tmpl,
+         .ioto_copy_dwords = 8,
+         .ioto_stride_B = 64,
+         .ppp_dwords = ppp_dws,
+         .ppp_pipe_raw_tmpl = 0x00123456u,
+         .ppp_words = {0xaa0, 0xaa1, 0xaa2, 0xaa3, 0xdead0, 0xdead1, 0xaa6},
+      };
+      struct libagx_dgc_vdm_desc desc = {
+         .sub_vdm = (uintptr_t)sub_vdm,
+         .vdm_template = (uintptr_t)vdm_tmpl,
+         .in_buffer = (uintptr_t)in_buf,
+         .return_link_compact = UINT64_C(0x1234567890),
+         .fs_ppp_out = (uintptr_t)fs_ppp_buf,
+         .fs_ppp_compact = UINT64_C(0x20000000),
+         .fs_desc = (uintptr_t)&fs_desc,
+         .max_count = seq_count,
+         .in_stride_B = 32,
+         .action_offset_B = 8,
+         .vdm_record_dwords = 7,
+         .vdm_vs_pipe_word_off = 0xffffffffu,
+         .vdm_fs_ppp_word_off = 2,
+         .vdm_indirect_word_off = 5,
+         .fs_ppp_stride_B = 64,
+      };
+      const uint64_t descs[1] = {(uintptr_t)&desc};
+      const struct libagx_dgc_vdm_wg wgs[2] = {
+         {.job_idx = 0, .seq_base = 0},
+         {.job_idx = 0, .seq_base = LIBAGX_DGC_VDM_SEQS_PER_WG},
+      };
+      run_wgs(descs, wgs, 2);
+
+      for (uint32_t s = 0; s < seq_count; ++s) {
+         const uint32_t *rec = &sub_vdm[s * 7u];
+         CHECK(rec[0] == vdm_tmpl[0] && rec[1] == vdm_tmpl[1] &&
+               rec[4] == vdm_tmpl[4]);
+         const uint64_t ppp_c = desc.fs_ppp_compact + (uint64_t)s * 64u;
+         CHECK(rec[2] == ((ppp_dws << 8) | (uint32_t)((ppp_c >> 32) & 0xffu)));
+         CHECK(rec[3] == (uint32_t)ppp_c);
+         const uint64_t draw_va = desc.in_buffer + (uint64_t)s * 32u + 8u;
+         CHECK(rec[5] == (uint32_t)((draw_va >> 32) & 0xffffu));
+         CHECK(rec[6] == ((uint32_t)draw_va & 0xfffffffcu));
+
+         const uint32_t *ppp = (const uint32_t *)(fs_ppp_buf + (size_t)s * 64u);
+         const uint64_t fs_va = fs_desc.ioto_out + (uint64_t)s * 64u;
+         for (uint32_t k = 0; k < 4u; ++k)
+            CHECK(ppp[k] == fs_desc.ppp_words[k]);
+         CHECK(ppp[4] == (fs_desc.ppp_pipe_raw_tmpl |
+                          (uint32_t)(((fs_va >> 38) & 0x3ffu) << 22)));
+         CHECK(ppp[5] == (uint32_t)(fs_va >> 6));
+         if (ppp_dws == 7u)
+            CHECK(ppp[6] == fs_desc.ppp_words[6]);
+      }
+      const uint32_t *ret = &sub_vdm[seq_count * 7u];
+      CHECK(ret[0] == (0x80000000u | (uint32_t)(desc.return_link_compact >> 32)));
+      CHECK(ret[1] == (uint32_t)desc.return_link_compact);
+   }
+
+   printf("ok   %s\n", test_name);
+}
+
 int
 main(void)
 {
    setvbuf(stdout, NULL, _IOLBF, 0);
    test_host_counts_and_conditional();
    test_host_heterogeneous_batch();
+   test_host_reloc_and_vector_edge_cases();
    test_device_lazy_twin_and_beamng_scale();
    return 0;
 }

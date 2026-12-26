@@ -3447,8 +3447,11 @@ agx_flush_compute(struct agx_context *ctx, struct agx_batch *batch,
 
    agx_batch_add_bo(batch, batch->cdm.bo);
 
-   if (batch->cs_scratch)
+   if (batch->cs_scratch) {
       agx_batch_add_bo(batch, ctx->scratch_cs.buf);
+      if (ctx->scratch_cs.blocks_bo)
+         agx_batch_add_bo(batch, ctx->scratch_cs.blocks_bo);
+   }
 
    *cmdbuf = (struct drm_asahi_cmd_compute){
       .cdm_ctrl_stream_base = batch->cdm.bo->va->addr,
@@ -3500,10 +3503,16 @@ agx_flush_render(struct agx_context *ctx, struct agx_batch *batch,
 {
    struct agx_device *dev = agx_device(ctx->base.screen);
 
-   if (batch->vs_scratch)
+   if (batch->vs_scratch) {
       agx_batch_add_bo(batch, ctx->scratch_vs.buf);
-   if (batch->fs_scratch)
+      if (ctx->scratch_vs.blocks_bo)
+         agx_batch_add_bo(batch, ctx->scratch_vs.blocks_bo);
+   }
+   if (batch->fs_scratch) {
       agx_batch_add_bo(batch, ctx->scratch_fs.buf);
+      if (ctx->scratch_fs.blocks_bo)
+         agx_batch_add_bo(batch, ctx->scratch_fs.blocks_bo);
+   }
 
    assert(batch->initialized);
 

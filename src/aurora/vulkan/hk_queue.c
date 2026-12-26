@@ -6946,8 +6946,9 @@ hk_submit_materialize_rt_stacks(struct hk_device *dev,
       return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
 
-   out->bos[0] = agx_bo_create(&dev->dev, stack_total, AIL_PAGESIZE, 0,
-                               "RT global stack submit");
+   out->bos[0] =
+      agx_bo_create(&dev->dev, stack_total, AIL_PAGESIZE,
+                    hk_device_gpu_only_bo_flags(dev), "RT global stack submit");
    out->bos[1] = agx_bo_create(&dev->dev, root_total, AIL_PAGESIZE, cpu_flags,
                                "RT global stack root");
    out->bos[2] = agx_bo_create(&dev->dev, ioto_total, AIL_PAGESIZE,

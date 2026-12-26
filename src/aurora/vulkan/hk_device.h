@@ -1234,6 +1234,15 @@ void hk_sampler_heap_note_copy_1to1_safe(struct hk_device *dev,
 bool hk_sampler_heap_is_copy_1to1_safe(struct hk_device *dev,
                                        uint16_t raw_index);
 
+/* GPU-private internal allocations (never CPU-mapped and never accessed by
+ * ASC firmware) opt into GPU L2 + SLC write-back caching whenever the kernel
+ * UAPI supports cached VM binds. */
+static inline enum agx_bo_flags
+hk_device_gpu_only_bo_flags(const struct hk_device *dev)
+{
+   return agx_has_gpu_cached_binds(&dev->dev) ? AGX_BO_GPU_CACHED : 0;
+}
+
 static inline struct agx_scratch *
 hk_device_scratch_locked(struct hk_device *dev, mesa_shader_stage stage)
 {
