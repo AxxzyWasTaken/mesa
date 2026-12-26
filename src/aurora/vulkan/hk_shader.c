@@ -934,13 +934,14 @@ hk_preprocess_nir_internal(struct vk_physical_device *vk_pdev, nir_shader *nir)
    NIR_PASS(_, nir, hk_nir_lower_fp64_subgroups);
 
    /* Preserve the source evaluation order of gl_Position before
-    * agx_preprocess_nir_*() runs nir_opt_algebraic() and nir_lower_flrp():
+    * agx_preprocess_nir_*() runs nir_opt_algebraic() and nir_lower_flrp(),
+    * and before agx_nir_opt_uniform_matmul() runs in the backend:
     * use-count-gated reassociations would otherwise evaluate the same
     * position expression differently between a depth/G-buffer VS and a
-    * forward VS that also exports intermediates as varyings.  Must run
-    * after agx_nir_opt_matrix_chain(), which requires fast-math flags. */
-   if (nir->info.stage == MESA_SHADER_VERTEX &&
-       agx_chip_agx3_path(pre_chip))
+    * forward or velocity VS that also exports intermediates as varyings.
+    * Must run after agx_nir_opt_matrix_chain(), which requires fast-math
+    * flags. */
+   if (nir->info.stage == MESA_SHADER_VERTEX)
       NIR_PASS(_, nir, agx_nir_preserve_position_order);
 
    /* Optimize but allow copies because we haven't lowered them yet. */
@@ -19617,8 +19618,7 @@ hk_compile_nir_impl(struct hk_device *dev, const VkAllocationCallbacks *pAllocat
                      hk_g17p_saturate_layer_viewport,
                      nir_metadata_control_flow, NULL);
          }
-         if (sw_stage == MESA_SHADER_VERTEX &&
-             agx_chip_agx3_path(dev->dev.chip))
+         if (sw_stage == MESA_SHADER_VERTEX)
             NIR_PASS(_, nir, agx_nir_preserve_position_order);
          if (sw_stage == MESA_SHADER_VERTEX)
             shader->info.single_instance_zero =
