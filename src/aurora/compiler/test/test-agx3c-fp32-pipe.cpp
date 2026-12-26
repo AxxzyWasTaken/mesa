@@ -95,7 +95,13 @@ class Fp32Pipe : public testing::Test {
                nir_def_rewrite_uses(
                   &intr->def, nir_imm_floatN_t(&c, x, intr->def.bit_size));
             } else if (intr->intrinsic == nir_intrinsic_load_preamble) {
-               nir_def_rewrite_uses(&intr->def, nir_imm_int(&c, mode));
+               nir_def *val =
+                  intr->def.bit_size == 1
+                     ? nir_imm_bool(&c, mode != 0)
+                  : intr->def.bit_size == 16
+                     ? nir_imm_float16(&c, mode ? 1.0f : 0.0f)
+                     : nir_imm_int(&c, mode);
+               nir_def_rewrite_uses(&intr->def, val);
             } else if (intr->intrinsic ==
                        nir_intrinsic_load_local_invocation_index) {
                nir_def_rewrite_uses(&intr->def, nir_imm_int(&c, 5));
@@ -748,6 +754,597 @@ TEST_F(UniformMode, RayTraversal)
    }
 }
 
+/* One-sided FP16 SFU toggle (e.g. SDR/HDR gamma transfer in an upscaler):
+ * mode == true evaluates 27x pow(abs(x * c1), c2) (54 SFU ops); mode == false
+ * passes x through. A leading workgroup barrier must remain outside the split.
+ */
+TEST_F(UniformMode, AsymmetricFp16SfuToggle)
+{
+   /* Match real upscaler structure: conditional shared-memory fill followed by
+    * a join block beginning with a workgroup barrier.
+    */
+   nir_def *init_in = input();
+   nir_if *init_if = nir_push_if(&b, nir_ult_imm(&b, id, 64));
+   nir_store_shared(&b, init_in, id, .base = 256, .write_mask = 1,
+                    .align_mul = 4);
+   nir_pop_if(&b, init_if);
+   nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+               .memory_scope = SCOPE_WORKGROUP,
+               .memory_semantics = NIR_MEMORY_ACQ_REL,
+               .memory_modes = nir_var_mem_shared);
+   nir_def *flag = nir_load_preamble(&b, 1, 16, .base = 20);
+   nir_def *cond = nir_fneu(&b, flag, nir_imm_float16(&b, 0.0f));
+   nir_def *scale = nir_imm_float16(&b, 0.133301f);
+   nir_def *gamma = nir_imm_float16(&b, 0.454590f);
+   nir_def *acc = nir_imm_float16(&b, 0.0f);
+   for (unsigned tap = 0; tap < 9; ++tap) {
+      nir_def *r = nir_f2f16(&b, input());
+      nir_def *g = nir_f2f16(&b, input());
+      nir_def *bl = nir_f2f16(&b, input());
+      auto gamma_sel = [&](nir_def *v) {
+         nir_def *scaled = nir_fabs(&b, nir_fmul(&b, v, scale));
+         nir_def *enc =
+            nir_fexp2(&b, nir_fmul(&b, nir_flog2(&b, scaled), gamma));
+         return nir_bcsel(&b, cond, enc, v);
+      };
+      nir_def *luma = nir_ffma(
+         &b, nir_imm_float16(&b, 0.299f), gamma_sel(r),
+         nir_ffma(&b, nir_imm_float16(&b, 0.587f), gamma_sel(g),
+                  nir_fmul(&b, nir_imm_float16(&b, 0.114f), gamma_sel(bl))));
+      acc = nir_ffma(&b, luma, nir_imm_float16(&b, 0.25f), acc);
+   }
+   output(nir_f2f32(&b, acc));
+   check(agx_nir_unswitch_uniform_mode, true, 0);
+
+   /* init_if + the unswitched mode if */
+   EXPECT_EQ(arms(), 2u);
+   EXPECT_EQ(count(b.shader, nir_op_bcsel), 0u);
+
+   unsigned barriers_total = 0;
+   nir_if *split_if = NULL;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_barrier)
+            barriers_total++;
+      }
+      nir_if *nif = nir_block_get_following_if(block);
+      if (nif)
+         split_if = nif;
+   }
+   ASSERT_NE(split_if, nullptr);
+   /* Leading barrier must stay outside the duplicated arms. */
+   EXPECT_EQ(barriers_total, 1u);
+
+   auto count_list_sfu = [](struct exec_list *list) {
+      unsigned n = 0;
+      foreach_list_typed(nir_cf_node, node, node, list) {
+         nir_foreach_block_in_cf_node(block, node) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_alu)
+                  continue;
+               nir_op op = nir_instr_as_alu(instr)->op;
+               n += op == nir_op_flog2 || op == nir_op_fexp2;
+            }
+         }
+      }
+      return n;
+   };
+   /* SDR (else) eliminates all 54 SFU ops; HDR (then) keeps them with 0 bcsel. */
+   EXPECT_EQ(count_list_sfu(&split_if->then_list), 54u);
+   EXPECT_EQ(count_list_sfu(&split_if->else_list), 0u);
+}
+
+/* M5/M6 path: mode arrives directly as a 1-bit load_preamble without
+ * agx_nir_export_select_flags_as_halves().
+ */
+TEST_F(UniformMode, DirectBoolPreambleMode)
+{
+   nir_def *cond = nir_load_preamble(&b, 1, 1, .base = 20);
+   nir_def *scale = nir_imm_float16(&b, 0.133301f);
+   nir_def *gamma = nir_imm_float16(&b, 0.454590f);
+   nir_def *acc = nir_imm_float16(&b, 0.0f);
+   for (unsigned i = 0; i < 6; ++i) {
+      nir_def *x = nir_f2f16(&b, input());
+      nir_def *enc = nir_fexp2(
+         &b, nir_fmul(&b, nir_flog2(&b, nir_fabs(&b, nir_fmul(&b, x, scale))),
+                      gamma));
+      acc = nir_fadd(&b, acc, nir_bcsel(&b, cond, enc, x));
+   }
+   output(nir_f2f32(&b, acc));
+   check(agx_nir_unswitch_uniform_mode, true, 0);
+   EXPECT_EQ(arms(), 1u);
+   EXPECT_EQ(count(b.shader, nir_op_bcsel), 0u);
+}
+
+/* One-sided looped FP32+frsq culling toggle (ortho vs perspective camera):
+ * unswitch outside the loop so the constant-1.0 arm skips frsq every iter and
+ * the perspective arm drops all mode selects.
+ */
+TEST_F(UniformMode, AsymmetricLoopedRsqToggle)
+{
+   nir_def *cond =
+      nir_fneu(&b, nir_load_preamble(&b, 1, 16, .base = 40),
+               nir_imm_float16(&b, 0.0f));
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+   nir_loop *loop = nir_push_loop(&b);
+   for (unsigned k = 0; k < 4; ++k) {
+      nir_def *x = input(), *y = input(), *z = input(), *r = input();
+      nir_def *xy2 = nir_ffma(&b, x, x, nir_fmul(&b, y, y));
+      nir_def *d2 = nir_ffma(&b, z, z, nir_fmul(&b, xy2, xy2));
+      nir_def *d2_pos = nir_fmax(&b, d2, nir_imm_float(&b, 1e-4f));
+      nir_def *rsq = nir_frsq(&b, d2_pos);
+      nir_def *a = nir_fmul(&b, xy2, rsq);
+      nir_def *c = nir_ffma(&b, a, r, z);
+      nir_def *sel = nir_bcsel(&b, cond, nir_imm_float(&b, 1.0f), c);
+      acc = nir_fadd(&b, acc, sel);
+   }
+   output(acc);
+   nir_jump(&b, nir_jump_break);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before");
+   EXPECT_TRUE(agx_nir_unswitch_uniform_mode(b.shader));
+   nir_validate_shader(b.shader, "after");
+   EXPECT_EQ(count(b.shader, nir_op_bcsel), 0u);
+
+   nir_if *split_if = NULL;
+   nir_foreach_block(block, b.impl) {
+      nir_if *nif = nir_block_get_following_if(block);
+      if (nif) {
+         EXPECT_EQ(nif->cf_node.parent->type, nir_cf_node_function);
+         split_if = nif;
+      }
+   }
+   ASSERT_NE(split_if, nullptr);
+   unsigned then_rsq = 0, else_rsq = 0;
+   foreach_list_typed(nir_cf_node, node, node, &split_if->then_list)
+      nir_foreach_block_in_cf_node(block, node)
+         nir_foreach_instr(instr, block)
+            then_rsq += instr->type == nir_instr_type_alu &&
+                        nir_instr_as_alu(instr)->op == nir_op_frsq;
+   foreach_list_typed(nir_cf_node, node, node, &split_if->else_list)
+      nir_foreach_block_in_cf_node(block, node)
+         nir_foreach_instr(instr, block)
+            else_rsq += instr->type == nir_instr_type_alu &&
+                        nir_instr_as_alu(instr)->op == nir_op_frsq;
+   EXPECT_EQ(then_rsq, 0u);
+   EXPECT_EQ(else_rsq, 4u);
+}
+
+/* inot(mode) defined before the split region must specialize inside both arms. */
+TEST_F(UniformMode, OutsideInotMode)
+{
+   nir_def *m = mode();
+   nir_def *nm = nir_inot(&b, m);
+   /* Force a prior divergent branch so the split region begins after it. */
+   nir_push_if(&b, nir_flt(&b, input(), nir_imm_float(&b, 0.5f)));
+   output(input());
+   nir_pop_if(&b, NULL);
+
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+   for (unsigned i = 0; i < 6; ++i) {
+      nir_def *x = nir_fmax(&b, nir_fabs(&b, input()),
+                            nir_imm_float(&b, 0.25f));
+      nir_def *heavy =
+         nir_fexp2(&b, nir_fmul(&b, nir_flog2(&b, x),
+                                nir_imm_float(&b, 0.45f)));
+      acc = nir_fadd(&b, acc, nir_bcsel(&b, nm, heavy, x));
+   }
+   output(acc);
+   check(agx_nir_unswitch_uniform_mode, true, 0);
+   EXPECT_EQ(count(b.shader, nir_op_bcsel), 0u);
+}
+
+/* Adversarial: asymmetric toggle with 0 SFU ops (even with substantial FP32
+ * ALU) must not duplicate the shader tail.
+ */
+TEST_F(UniformMode, AsymmetricBelowSfuThresholdRejected)
+{
+   nir_def *cond = mode();
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+   for (unsigned i = 0; i < 6; ++i) {
+      nir_def *x = input(), *y = input();
+      nir_def *heavy =
+         nir_ffma(&b, x, y,
+                  nir_ffma(&b, x, x, nir_ffma(&b, y, y, nir_fmul(&b, x, y))));
+      acc = nir_fadd(&b, acc, nir_bcsel(&b, cond, heavy, x));
+   }
+   output(acc);
+   check(agx_nir_unswitch_uniform_mode, false, 0);
+}
+
+/* Adversarial: asymmetric toggle with >= 2 SFU ops but weighted math below
+ * MIN_ASYM_MATH_SAVED must not duplicate.
+ */
+TEST_F(UniformMode, AsymmetricBelowMathThresholdRejected)
+{
+   nir_def *cond = mode();
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *x = nir_fmax(&b, nir_fabs(&b, input()),
+                            nir_imm_float(&b, 0.25f));
+      nir_def *val = i < 2 ? nir_frsq(&b, x) : nir_fmul(&b, x, x);
+      acc = nir_fadd(&b, acc, nir_bcsel(&b, cond, val, x));
+   }
+   output(acc);
+   check(agx_nir_unswitch_uniform_mode, false, 0);
+}
+
+/* Adversarial: fewer than 4 selects must not split asymmetrically, so the
+ * unfavorable arm never pays a branch without eliminating >= 4 selects.
+ */
+TEST_F(UniformMode, AsymmetricTooFewSelectsRejected)
+{
+   nir_def *cond = mode();
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *x = nir_fmax(&b, nir_fabs(&b, input()),
+                            nir_imm_float(&b, 0.25f));
+      nir_def *chain = x;
+      for (unsigned j = 0; j < 4; ++j)
+         chain = nir_fexp2(&b, nir_fmul(&b, nir_flog2(&b, nir_fabs(&b, chain)),
+                                        nir_imm_float(&b, 0.5f)));
+      acc = nir_fadd(&b, acc, nir_bcsel(&b, cond, chain, x));
+   }
+   output(acc);
+   check(agx_nir_unswitch_uniform_mode, false, 0);
+}
+
+/* Adversarial: oversized shader (> MAX_ASYM_INSTRS) must not split
+ * asymmetrically, preventing compile-time and binary bloat.
+ */
+TEST_F(UniformMode, AsymmetricOversizedShaderRejected)
+{
+   nir_def *cond = mode();
+   nir_def *acc = input();
+   for (unsigned i = 0; i < 3100; ++i)
+      acc = nir_fadd(&b, acc, nir_imm_float(&b, 0.001f));
+   for (unsigned i = 0; i < 6; ++i) {
+      nir_def *x = nir_fmax(&b, nir_fabs(&b, input()),
+                            nir_imm_float(&b, 0.25f));
+      nir_def *heavy =
+         nir_fexp2(&b, nir_fmul(&b, nir_flog2(&b, x),
+                                nir_imm_float(&b, 0.45f)));
+      acc = nir_fadd(&b, acc, nir_bcsel(&b, cond, heavy, x));
+   }
+   output(acc);
+   EXPECT_FALSE(agx_nir_unswitch_uniform_mode(b.shader));
+}
+
+/* Adversarial: stacking two one-sided feature toggles would cause 4x code
+ * blowup for zero math savings on the (true, true) contrasting workload.
+ * Allow at most one asymmetric split and pick the higher-scoring mode.
+ */
+TEST_F(UniformMode, AsymmetricAtMostOneSplit)
+{
+   nir_def *m_hi =
+      nir_fneu(&b, nir_load_preamble(&b, 1, 16, .base = 20),
+               nir_imm_float16(&b, 0.0f));
+   nir_def *m_lo =
+      nir_fneu(&b, nir_load_preamble(&b, 1, 16, .base = 24),
+               nir_imm_float16(&b, 0.0f));
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+   for (unsigned i = 0; i < 8; ++i) {
+      nir_def *x = nir_fmax(&b, nir_fabs(&b, input()),
+                            nir_imm_float(&b, 0.25f));
+      nir_def *heavy_hi = nir_fexp2(
+         &b, nir_fmul(&b, nir_flog2(&b, x), nir_imm_float(&b, 0.45f)));
+      acc = nir_fadd(&b, acc, nir_bcsel(&b, m_hi, heavy_hi, x));
+   }
+   for (unsigned i = 0; i < 6; ++i) {
+      nir_def *y = nir_fmax(&b, nir_fabs(&b, input()),
+                            nir_imm_float(&b, 0.25f));
+      nir_def *heavy_lo = nir_fexp2(
+         &b, nir_fmul(&b, nir_flog2(&b, y), nir_imm_float(&b, 0.5f)));
+      acc = nir_fadd(&b, acc, nir_bcsel(&b, m_lo, heavy_lo, y));
+   }
+   output(acc);
+   check(agx_nir_unswitch_uniform_mode, true, 0);
+   /* Only the higher-scoring mode (m_hi, 8 selects) splits; m_lo's 6 selects
+    * remain in both arms (12 total), avoiding a 4-way blowup.
+    */
+   EXPECT_EQ(arms(), 1u);
+   EXPECT_EQ(count(b.shader, nir_op_bcsel), 12u);
+}
+
+/* Adversarial: a high-scoring one-sided toggle must never steal a split from a
+ * two-sided symmetric mode, or the heavy arm loses the symmetric savings.
+ */
+TEST_F(UniformMode, SymmetricBeatsAsymmetric)
+{
+   nir_def *sym =
+      nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+   nir_def *asym =
+      nir_fneu(&b, nir_load_preamble(&b, 1, 16, .base = 20),
+               nir_imm_float16(&b, 0.0f));
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+   for (unsigned i = 0; i < 8; ++i) {
+      nir_def *x = input(), *y = input(), *z = input();
+      nir_def *a = nir_fadd(&b, nir_fmul(&b, x, y), nir_fmul(&b, y, z));
+      a = nir_fadd(&b, a, nir_fmul(&b, x, z));
+      nir_def *c = nir_fadd(&b, nir_fmul(&b, x, x), nir_fmul(&b, y, y));
+      c = nir_fadd(&b, c, nir_fmul(&b, z, z));
+      acc = nir_fadd(&b, acc, nir_bcsel(&b, sym, a, c));
+   }
+   for (unsigned i = 0; i < 8; ++i) {
+      nir_def *x = nir_fmax(&b, nir_fabs(&b, input()),
+                            nir_imm_float(&b, 0.25f));
+      nir_def *heavy = nir_fexp2(
+         &b, nir_fmul(&b, nir_flog2(&b, x), nir_imm_float(&b, 0.45f)));
+      acc = nir_fadd(&b, acc, nir_bcsel(&b, asym, heavy, x));
+   }
+   output(acc);
+   check(agx_nir_unswitch_uniform_mode, true, 0);
+
+   /* The outer split must be on sym so BOTH sym arms are fully specialized. */
+   nir_if *outer = NULL;
+   nir_foreach_block(block, b.impl) {
+      nir_if *nif = nir_block_get_following_if(block);
+      if (nif && nif->cf_node.parent == &b.impl->cf_node) {
+         outer = nif;
+         break;
+      }
+   }
+   ASSERT_NE(outer, nullptr);
+   /* No select on sym may remain in either top-level arm. */
+   auto count_list_bcsel = [](struct exec_list *list) {
+      unsigned n = 0;
+      foreach_list_typed(nir_cf_node, node, node, list) {
+         nir_foreach_block_in_cf_node(block, node) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_alu &&
+                   nir_instr_as_alu(instr)->op == nir_op_bcsel)
+                  n++;
+            }
+         }
+      }
+      return n;
+   };
+   /* Outer split is sym (8 selects folded in both arms). The 2nd split can
+    * only handle asym in one arm (0 selects left) while the other keeps asym's
+    * 8 selects; if asym had stolen the outer split, one arm would keep sym's
+    * 8 selects AND heavy FP32.
+    */
+   EXPECT_EQ(count_list_bcsel(&outer->then_list) +
+                count_list_bcsel(&outer->else_list),
+             8u);
+   /* Confirm the outer condition uses base=0 (sym), not base=20 (asym). */
+   nir_alu_instr *outer_cmp = nir_def_as_alu_or_null(outer->condition.ssa);
+   ASSERT_NE(outer_cmp, nullptr);
+   nir_intrinsic_instr *outer_pre =
+      nir_def_as_intrinsic_or_null(outer_cmp->src[0].src.ssa);
+   ASSERT_NE(outer_pre, nullptr);
+   EXPECT_EQ(nir_intrinsic_base(outer_pre), 0u);
+}
+
+/* Adversarial: two symmetric modes plus a high-scoring one-sided toggle must
+ * award both MAX_SPLITS=2 splits to the symmetric modes so the heavy path
+ * keeps all baseline symmetric savings.
+ */
+TEST_F(UniformMode, TwoSymmetricBeatAsymmetric)
+{
+   nir_def *sym0 =
+      nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 0), 0);
+   nir_def *sym1 =
+      nir_ine_imm(&b, nir_load_preamble(&b, 1, 32, .base = 4), 0);
+   nir_def *asym =
+      nir_fneu(&b, nir_load_preamble(&b, 1, 16, .base = 20),
+               nir_imm_float16(&b, 0.0f));
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+   for (unsigned s = 0; s < 2; ++s) {
+      nir_def *m = s == 0 ? sym0 : sym1;
+      for (unsigned i = 0; i < 8; ++i) {
+         nir_def *x = input(), *y = input(), *z = input();
+         nir_def *a = nir_fadd(&b, nir_fmul(&b, x, y), nir_fmul(&b, y, z));
+         a = nir_fadd(&b, a, nir_fmul(&b, x, z));
+         nir_def *c = nir_fadd(&b, nir_fmul(&b, x, x), nir_fmul(&b, y, y));
+         c = nir_fadd(&b, c, nir_fmul(&b, z, z));
+         acc = nir_fadd(&b, acc, nir_bcsel(&b, m, a, c));
+      }
+   }
+   for (unsigned i = 0; i < 8; ++i) {
+      nir_def *x = nir_fmax(&b, nir_fabs(&b, input()),
+                            nir_imm_float(&b, 0.25f));
+      nir_def *heavy = nir_fexp2(
+         &b, nir_fmul(&b, nir_flog2(&b, x), nir_imm_float(&b, 0.45f)));
+      acc = nir_fadd(&b, acc, nir_bcsel(&b, asym, heavy, x));
+   }
+   output(acc);
+   check(agx_nir_unswitch_uniform_mode, true, 0);
+   /* Both symmetric modes took the 2 splits: neither split may use asym
+    * (base=20), sym0 (base=0) is eliminated from both arms, and sym1 (base=4)
+    * is eliminated from one arm (leaving only its 8 selects in the other).
+    */
+   EXPECT_EQ(arms(), 2u);
+   nir_foreach_block(block, b.impl) {
+      nir_if *nif = nir_block_get_following_if(block);
+      if (nif) {
+         nir_alu_instr *cmp = nir_def_as_alu_or_null(nif->condition.ssa);
+         ASSERT_NE(cmp, nullptr);
+         nir_intrinsic_instr *pre =
+            nir_def_as_intrinsic_or_null(cmp->src[0].src.ssa);
+         ASSERT_NE(pre, nullptr);
+         EXPECT_NE(nir_intrinsic_base(pre), 20u);
+      }
+   }
+   unsigned rem_sym0 = 0, rem_sym1 = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op != nir_op_bcsel)
+            continue;
+         nir_alu_instr *cmp = nir_def_as_alu_or_null(alu->src[0].src.ssa);
+         ASSERT_NE(cmp, nullptr);
+         nir_intrinsic_instr *pre =
+            nir_def_as_intrinsic_or_null(cmp->src[0].src.ssa);
+         ASSERT_NE(pre, nullptr);
+         unsigned base = nir_intrinsic_base(pre);
+         rem_sym0 += base == 0u;
+         rem_sym1 += base == 4u;
+      }
+   }
+   EXPECT_EQ(rem_sym0, 0u);
+   EXPECT_EQ(rem_sym1, 8u);
+}
+
+/* Adversarial: non-select uses (like iand(mode, cond)) still count toward the
+ * 4-use threshold for symmetric splits so existing symmetric splits are kept.
+ */
+TEST_F(UniformMode, NonSelectUseCountsForSymmetricSplit)
+{
+   nir_def *m = mode();
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *x = input(), *y = input(), *z = input();
+      nir_def *a = nir_fadd(&b, nir_fmul(&b, x, y), nir_fmul(&b, y, z));
+      a = nir_fadd(&b, a, nir_fmul(&b, x, z));
+      a = nir_fadd(&b, a, nir_fmul(&b, a, x));
+      a = nir_fadd(&b, a, nir_fmul(&b, a, y));
+      a = nir_fadd(&b, a, nir_fmul(&b, a, z));
+      nir_def *c = nir_fadd(&b, nir_fmul(&b, x, x), nir_fmul(&b, y, y));
+      c = nir_fadd(&b, c, nir_fmul(&b, z, z));
+      c = nir_fadd(&b, c, nir_fmul(&b, c, x));
+      c = nir_fadd(&b, c, nir_fmul(&b, c, y));
+      c = nir_fadd(&b, c, nir_fmul(&b, c, z));
+      acc = nir_fadd(&b, acc, nir_bcsel(&b, m, a, c));
+   }
+   /* 4th use is a non-select ALU op, not a bcsel condition. */
+   nir_def *flag = nir_iand(&b, m, nir_flt(&b, input(), nir_imm_float(&b, 0.5f)));
+   acc = nir_fadd(&b, acc, nir_b2f32(&b, flag));
+   output(acc);
+   check(agx_nir_unswitch_uniform_mode, true, 0);
+   EXPECT_EQ(arms(), 1u);
+   EXPECT_EQ(count(b.shader, nir_op_bcsel), 0u);
+}
+
+/* Adversarial: 3 selects + if (inot(mode)) has 4 direct non-if uses of mode
+ * (3 bcsel + 1 inot) and must keep splitting symmetrically as in baseline.
+ */
+TEST_F(UniformMode, InotBranchCountsForSymmetricSplit)
+{
+   nir_def *m = mode();
+   nir_def *nm = nir_inot(&b, m);
+   nir_def *acc = nir_imm_float(&b, 0.0f);
+   for (unsigned i = 0; i < 3; ++i) {
+      nir_def *x = input(), *y = input(), *z = input();
+      nir_def *a = nir_fadd(&b, nir_fmul(&b, x, y), nir_fmul(&b, y, z));
+      a = nir_fadd(&b, a, nir_fmul(&b, x, z));
+      a = nir_fadd(&b, a, nir_fmul(&b, a, x));
+      a = nir_fadd(&b, a, nir_fmul(&b, a, y));
+      a = nir_fadd(&b, a, nir_fmul(&b, a, z));
+      nir_def *c = nir_fadd(&b, nir_fmul(&b, x, x), nir_fmul(&b, y, y));
+      c = nir_fadd(&b, c, nir_fmul(&b, z, z));
+      c = nir_fadd(&b, c, nir_fmul(&b, c, x));
+      c = nir_fadd(&b, c, nir_fmul(&b, c, y));
+      c = nir_fadd(&b, c, nir_fmul(&b, c, z));
+      acc = nir_fadd(&b, acc, nir_bcsel(&b, m, a, c));
+   }
+   nir_if *nif = nir_push_if(&b, nm);
+   nir_def *t = nir_fadd(&b, acc, input());
+   nir_push_else(&b, nif);
+   nir_def *e = nir_fsub(&b, acc, input());
+   nir_pop_if(&b, nif);
+   output(nir_if_phi(&b, t, e));
+   check(agx_nir_unswitch_uniform_mode, true, 0);
+   EXPECT_EQ(count(b.shader, nir_op_bcsel), 0u);
+}
+
+/* End-to-end AGX3 compile check across M4 (G16G), M4 Max / A18 Pro (G17P),
+ * M5 (G17C), and M6 (G18G): verify both M4-style half-flag and M5-style 1-bit
+ * preamble modes unswitch cleanly with zero spills and full occupancy.
+ */
+TEST_F(UniformMode, FullCompileNoOccupancyOrSpillRegression)
+{
+   for (enum agx_chip chip :
+        {AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17C, AGX_CHIP_G18G}) {
+      for (bool direct_bool : {false, true}) {
+         SCOPED_TRACE(chip);
+         SCOPED_TRACE(direct_bool);
+         nir_builder c = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "asym-sfu-e2e");
+         c.shader->info.internal = false;
+         c.shader->info.workgroup_size[0] = 16;
+         c.shader->info.workgroup_size[1] = 16;
+         c.shader->info.workgroup_size[2] = 1;
+         c.shader->info.shared_size = 4096;
+
+         nir_def *lid = nir_load_local_invocation_index(&c);
+         nir_def *base_ptr = nir_load_preamble(&c, 1, 64, .base = 0);
+         nir_def *cond =
+            direct_bool
+               ? nir_load_preamble(&c, 1, 1, .base = 8)
+               : nir_ine_imm(&c, nir_load_preamble(&c, 1, 32, .base = 8), 0);
+
+         nir_def *in0 = nir_load_global(
+            &c, 1, 32,
+            nir_iadd(&c, base_ptr, nir_u2u64(&c, nir_ishl_imm(&c, lid, 2))),
+            .align_mul = 4);
+         nir_if *init_if = nir_push_if(&c, nir_ult_imm(&c, lid, 64));
+         nir_store_shared(&c, in0, nir_ishl_imm(&c, lid, 2), .base = 0,
+                          .write_mask = 1, .align_mul = 4);
+         nir_pop_if(&c, init_if);
+         nir_barrier(&c, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+
+         nir_def *scale = nir_imm_float16(&c, 0.133301f);
+         nir_def *gamma = nir_imm_float16(&c, 0.454590f);
+         nir_def *acc = nir_imm_float16(&c, 0.0f);
+         for (unsigned tap = 0; tap < 9; ++tap) {
+            nir_def *px = nir_load_shared(
+               &c, 3, 32, nir_ishl_imm(&c, lid, 2), .base = (int)(tap * 12),
+               .align_mul = 4);
+            auto gamma_sel = [&](nir_def *v) {
+               nir_def *h = nir_f2f16(&c, v);
+               nir_def *enc = nir_fexp2(
+                  &c, nir_fmul(&c,
+                               nir_flog2(&c, nir_fabs(&c, nir_fmul(&c, h, scale))),
+                               gamma));
+               return nir_bcsel(&c, cond, enc, h);
+            };
+            nir_def *luma = nir_ffma(
+               &c, nir_imm_float16(&c, 0.299f), gamma_sel(nir_channel(&c, px, 0)),
+               nir_ffma(&c, nir_imm_float16(&c, 0.587f),
+                        gamma_sel(nir_channel(&c, px, 1)),
+                        nir_fmul(&c, nir_imm_float16(&c, 0.114f),
+                                 gamma_sel(nir_channel(&c, px, 2)))));
+            acc = nir_ffma(&c, luma, nir_imm_float16(&c, 0.25f), acc);
+         }
+         nir_store_global(
+            &c, nir_f2f32(&c, acc),
+            nir_iadd(&c, base_ptr, nir_u2u64(&c, nir_ishl_imm(&c, lid, 2))),
+            .align_mul = 4);
+
+         if (chip == AGX_CHIP_G17C || chip == AGX_CHIP_G18G)
+            agx_preprocess_nir_m5_defer_idiv_chip(c.shader, chip);
+         else
+            agx_preprocess_nir_native_defer_idiv(c.shader, chip);
+
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.no_preamble = true;
+         key.reserved_preamble = 12;
+
+         struct agx_shader_part part = {};
+         nir_shader *optimized = NULL;
+         ASSERT_TRUE(agx_compile_shader_nir_capture_ex(c.shader, &key, &part,
+                                                       NULL, &optimized));
+         ASSERT_NE(optimized, nullptr);
+         EXPECT_EQ(count(optimized, nir_op_bcsel), 0u);
+         EXPECT_EQ(part.info.scratch_size, 0u);
+         EXPECT_LE(part.info.nr_gprs, 104u);
+         EXPECT_GT(part.info.binary_size, 0u);
+         free(part.binary);
+         ralloc_free(optimized);
+         ralloc_free(c.shader);
+      }
+   }
+}
+
 /* Straight-line and structured programs from a fixed sequence of numbers */
 class RandomPrograms : public Fp32Pipe {
  protected:
@@ -806,8 +1403,10 @@ class RandomPrograms : public Fp32Pipe {
             if (intr->intrinsic == nir_intrinsic_load_shared ||
                 intr->intrinsic == nir_intrinsic_load_preamble)
                nir_def_rewrite_uses(&intr->def,
-                                    nir_imm_floatN_t(&c, value(intr, set),
-                                                     intr->def.bit_size));
+                                    intr->def.bit_size == 1
+                                       ? nir_imm_bool(&c, value(intr, set) > 0.0f)
+                                       : nir_imm_floatN_t(&c, value(intr, set),
+                                                          intr->def.bit_size));
          }
       }
       bool progress;
@@ -1129,19 +1728,41 @@ TEST_F(RandomPrograms, Arithmetic)
    }
 }
 
-/* Nested branches around two modes, with stores. Not a bit may change. */
+/* Nested branches around two modes, with stores, 1-bit preamble modes, outer
+ * inot, SFU ops, and workgroup barriers. Not a bit may change.
+ */
 TEST_F(RandomPrograms, UniformMode)
 {
    unsigned hits = 0;
    for (unsigned t = 0; t < nr_programs(300); ++t) {
       start(t);
       const bool late_modes = random(2);
+      const bool direct_bool = random(3) == 0;
+      const bool asym_sfu = random(3) == 0;
+      const bool outer_inot = random(3) == 0;
       nir_def *modes[2];
       for (unsigned i = 0; i < 2; ++i)
-         modes[i] = nir_flt_imm(&b, uniform(i), 0.1);
+         modes[i] = (direct_bool && i == 0)
+                       ? nir_load_preamble(&b, 1, 1, .base = (int)(i * 2))
+                       : nir_flt_imm(&b, uniform(i), 0.1);
+      nir_def *outer_not = outer_inot ? nir_inot(&b, modes[0]) : NULL;
+      if (random(3) == 0) {
+         nir_if *init_if = nir_push_if(&b, nir_flt(&b, input(),
+                                                   nir_imm_float(&b, 0.5f)));
+         output(input());
+         nir_pop_if(&b, init_if);
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+      }
       auto pick_mode = [&](unsigned i) {
          if (late_modes && random(4) == 0)
-            return nir_flt_imm(&b, uniform(i), 0.1);
+            return (direct_bool && i == 0)
+                      ? nir_load_preamble(&b, 1, 1, .base = (int)(i * 2))
+                      : nir_flt_imm(&b, uniform(i), 0.1);
+         if (outer_not && i == 0 && random(2) == 0)
+            return outer_not;
          return random(4) ? modes[i] : nir_inot(&b, modes[i]);
       };
 
@@ -1158,11 +1779,21 @@ TEST_F(RandomPrograms, UniformMode)
 
             const unsigned kind = random(9);
             if (kind < 5) {
-               nir_def *p = nir_ffma(&b, x[0], x[1], nir_fmul(&b, x[2], x[0]));
-               nir_def *q = nir_fadd(&b, nir_fmul(&b, x[1], x[2]),
-                                     nir_fadd(&b, x[0], x[2]));
                nir_def *mode = pick_mode(random(5) == 0);
-               v.push_back(nir_fsat(&b, nir_bcsel(&b, mode, p, q)));
+               if (asym_sfu && random(2) == 0) {
+                  nir_def *pos = nir_fmax(&b, nir_fabs(&b, x[0]),
+                                          nir_imm_float(&b, 0.25f));
+                  nir_def *heavy =
+                     nir_fexp2(&b, nir_fmul(&b, nir_flog2(&b, pos),
+                                            nir_imm_float(&b, 0.45f)));
+                  v.push_back(nir_fsat(&b, nir_bcsel(&b, mode, heavy, x[0])));
+               } else {
+                  nir_def *p =
+                     nir_ffma(&b, x[0], x[1], nir_fmul(&b, x[2], x[0]));
+                  nir_def *q = nir_fadd(&b, nir_fmul(&b, x[1], x[2]),
+                                        nir_fadd(&b, x[0], x[2]));
+                  v.push_back(nir_fsat(&b, nir_bcsel(&b, mode, p, q)));
+               }
             } else if (kind == 5) {
                output(x[0]);
             } else if (kind == 6) {
