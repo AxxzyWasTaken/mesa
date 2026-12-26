@@ -20088,6 +20088,291 @@ test_as_and_micromap_access_narrowing(void)
    }
 }
 
+static void
+test_ta_split_preserved_with_leading_chain(void)
+{
+   const VkPipelineStageFlags2 frag_depth =
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+   const VkPipelineStageFlags2 frag_color =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+   const VkPipelineStageFlags2 comp = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+   /* 1. Prepended leading CDM (timestamp carrier or sparse flush) must chain
+    * both halves after CDM #1 without clobbering ta_split on later renders. */
+   {
+      struct hk_queue *q = new_queue(true);
+      q->sync.submitted[HK_SYNC_VDM] = 100;
+      q->sync.submitted[HK_SYNC_CDM] = 200;
+
+      struct hk_cmd_buffer *cb0 = new_cmd();
+      struct hk_cs *r1 = add_pass(cb0, BITFIELD64_BIT(0));
+      struct hk_cs *c1 = add(cb0, true);
+
+      /* Fragment-only barrier depending on both prior render and compute. */
+      struct hk_cmd_buffer *cb1 = new_cmd();
+      stage_barrier(cb1, false, frag_depth | frag_color | comp,
+                    frag_depth | frag_color);
+      struct hk_cs *r2 = add_pass(cb1, BITFIELD64_BIT(1));
+
+      /* Fragment-only barrier depending on render only (whole covers CDM #1
+       * transitively via r2 while TA has no vertex dependency). */
+      struct hk_cmd_buffer *cb2 = new_cmd();
+      stage_barrier(cb2, false, frag_depth | frag_color, frag_depth);
+      struct hk_cs *r3 = add_pass(cb2, BITFIELD64_BIT(2));
+      (void)c1;
+      struct hk_cmd_buffer *cmds[] = {cb0, cb1, cb2};
+      T("leading CDM submit resolves",
+        hk_sync_resolve_submit(q, cmds, 3, true, false, 0, NULL));
+      /* r1 (VDM #1) has no prior deps; both halves chain on CDM #1. */
+      T("leading CDM chains first render both halves on CDM #1",
+        r1->sync.resolved.barrier[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r1->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+        r1->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r1->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1 &&
+        !r1->sync.resolved.ta_split);
+      /* r2 (VDM #2) fragment waits on VDM #1 + CDM #2, TA only chains CDM #1. */
+      T("leading CDM preserves ta_split across VDM+CDM fragment-only barrier",
+        r2->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+        r2->sync.resolved.barrier[HK_SYNC_CDM] == 2 &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1 &&
+        r2->sync.resolved.ta_split);
+      /* r3 (VDM #3) inherits the carried CDM #2 fragment dependency and adds
+       * VDM #2 while its TA stays chained only to the leading CDM #1. */
+      T("leading CDM preserves ta_split across chained cross-CB renders",
+        r3->sync.resolved.barrier[HK_SYNC_VDM] == 2 &&
+        r3->sync.resolved.barrier[HK_SYNC_CDM] == 2 &&
+        r3->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r3->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1 &&
+        r3->sync.resolved.ta_split);
+
+      /* VDM-only chain where the whole render covers CDM #1 transitively via
+       * VDM #1 while TA has no vertex dependency: chaining TA to CDM #1 also
+       * raises whole CDM to 1 so barrier_ta <= barrier and FRAGMENT_BARRIERS
+       * direct publication stays eligible. */
+      {
+         struct hk_queue *qv = new_queue(true);
+         struct hk_cmd_buffer *cv0 = new_cmd();
+         struct hk_cs *rv1 = add_pass(cv0, BITFIELD64_BIT(0));
+         struct hk_cmd_buffer *cv1 = new_cmd();
+         stage_barrier(cv1, false, frag_depth | frag_color, frag_depth);
+         struct hk_cs *rv2 = add_pass(cv1, BITFIELD64_BIT(1));
+         (void)rv1;
+         struct hk_cmd_buffer *cvmds[] = {cv0, cv1};
+         T("leading CDM VDM-only chain resolves",
+           hk_sync_resolve_submit(qv, cvmds, 2, true, false, 0, NULL));
+         T("leading CDM preserves ta_split and barrier_ta <= barrier on VDM-only frag dep",
+           rv2->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+           rv2->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+           rv2->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+           rv2->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1 &&
+           rv2->sync.resolved.ta_split);
+      }
+
+      /* Cross-slice rebase of staged render with ta_cdm_barrier = 1 promotes
+       * ta_prior_cdm to initial_cdm + 1 while fragment barriers stay local. */
+      struct drm_asahi_cmd_header h = {
+         .cmd_type = DRM_ASAHI_CMD_RENDER,
+         .size = sizeof(struct drm_asahi_cmd_render_staged),
+         .vdm_barrier = 66,
+         .cdm_barrier = 28,
+      };
+      struct drm_asahi_cmd_render_staged staged = {
+         .render = {
+            .legacy = {
+               .legacy = {.flags = DRM_ASAHI_RENDER_STAGE_PREFIXES},
+            },
+         },
+         .stage_prefixes = {
+            .ta_vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+            .ta_cdm_barrier = 1,
+            .ta_prior_vdm = 0,
+            .ta_prior_cdm = 0,
+         },
+      };
+      const uint64_t initial[2] = {100, 200};
+      T("leading CDM ta_cdm_barrier=1 rebases across ioctl slice boundary",
+        hk_drm_rebase_prior(&h, &staged, 60, 20, initial, true) &&
+        h.vdm_barrier == 6 && h.cdm_barrier == 8 &&
+        staged.stage_prefixes.ta_vdm_barrier == DRM_ASAHI_BARRIER_NONE &&
+        staged.stage_prefixes.ta_prior_vdm == 0 &&
+        staged.stage_prefixes.ta_cdm_barrier == DRM_ASAHI_BARRIER_NONE &&
+        staged.stage_prefixes.ta_prior_cdm == 201);
+   }
+
+   /* 2. Leading CDM where TA already covers CDM #1 transitively via an earlier
+    * VDM: do not add an unnecessary CDM barrier on TA, and enforce
+    * m5_vertex_tps on VDM while preserving any remaining CDM split. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb0 = new_cmd();
+      struct hk_cs *r1 = add_pass(cb0, BITFIELD64_BIT(0));
+      hk_sync_note_memory_write(cb0, r1);
+      struct hk_cmd_buffer *cb1 = new_cmd();
+      const VkMemoryBarrier2 mb_fs_to_vs = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo dep_fs_to_vs = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb_fs_to_vs,
+      };
+      hk_sync_pipeline_barrier_info(cb1, &dep_fs_to_vs, true);
+      struct hk_cs *c1 = add(cb1, true);
+      (void)c1;
+      stage_barrier(cb1, false, comp, frag_color);
+      hk_sync_begin_rendering(cb1, false);
+      cb1->state.gfx.render.att_bloom = BITFIELD64_BIT(1);
+      struct hk_cs *r2 = add(cb1, false);
+      /* Record vertex memory dependency on r1 (VDM #1) while fragment also
+       * depends on c1 (CDM #2). */
+      hk_sync_vertex_mem(cb1, r2);
+      hk_sync_end_rendering(cb1, false);
+
+      struct hk_cmd_buffer *cb2 = new_cmd();
+      stage_barrier(cb2, false, frag_color | comp, frag_color);
+      struct hk_cs *r3 = add_pass(cb2, BITFIELD64_BIT(2));
+      r3->m5_vertex_tps = true;
+
+      struct hk_cmd_buffer *cmds[] = {cb0, cb1, cb2};
+      T("leading CDM transitive TA coverage & m5_vertex_tps resolve",
+        hk_sync_resolve_submit(q, cmds, 3, true, false, 0, NULL));
+      T("cross-CB TA wait on VDM #1 stays split from CDM #2",
+        r2->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+        r2->sync.resolved.barrier[HK_SYNC_CDM] == 2 &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1 &&
+        r2->sync.resolved.ta_split);
+      T("m5_vertex_tps forces barrier_ta[VDM] == barrier[VDM] and avoids redundant ta_cdm",
+        r3->sync.resolved.barrier[HK_SYNC_VDM] == 2 &&
+        r3->sync.resolved.barrier[HK_SYNC_CDM] == 2 &&
+        r3->sync.resolved.barrier_ta[HK_SYNC_VDM] == 2 &&
+        r3->sync.resolved.barrier_ta[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE &&
+        r3->sync.resolved.ta_split);
+
+      /* In-CB vertex dependency on VDM #1 (no cross-CB CDM prior) already
+       * covers leading CDM #1 transitively via covered[VDM] == 1. */
+      struct hk_queue *qi = new_queue(true);
+      struct hk_cmd_buffer *cbi = new_cmd();
+      struct hk_cs *ri1 = add_pass(cbi, BITFIELD64_BIT(0));
+      hk_sync_note_memory_write(cbi, ri1);
+      hk_sync_pipeline_barrier_info(cbi, &dep_fs_to_vs, true);
+      struct hk_cs *ci1 = add(cbi, true);
+      (void)ci1;
+      stage_barrier(cbi, false, comp, frag_color);
+      hk_sync_begin_rendering(cbi, false);
+      cbi->state.gfx.render.att_bloom = BITFIELD64_BIT(1);
+      struct hk_cs *ri2 = add(cbi, false);
+      hk_sync_vertex_mem(cbi, ri2);
+      hk_sync_end_rendering(cbi, false);
+      struct hk_cmd_buffer *cmdsi[] = {cbi};
+      T("in-CB leading CDM transitive TA coverage resolves",
+        hk_sync_resolve_submit(qi, cmdsi, 1, true, false, 0, NULL));
+      T("in-CB TA wait on VDM #1 stays split from CDM #2",
+        ri2->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+        ri2->sync.resolved.barrier[HK_SYNC_CDM] == 2 &&
+        ri2->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+        ri2->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1 &&
+        ri2->sync.resolved.ta_split);
+   }
+
+   /* 3. Legacy chain_first=true preserves ta_split across both exact=0 and
+    * exact=1, for both first_sq=CDM and first_sq=VDM. */
+   for (unsigned exact = 0; exact < 2; ++exact) {
+      struct hk_queue *q = new_queue(exact);
+      struct hk_cmd_buffer *cb0 = new_cmd();
+      struct hk_cs *c1 = add(cb0, true);
+      struct hk_cs *r1 = add_pass(cb0, BITFIELD64_BIT(0));
+      stage_barrier(cb0, false, frag_color, frag_color);
+      struct hk_cs *r2 = add_pass(cb0, BITFIELD64_BIT(1));
+      (void)c1;
+      (void)r1;
+      struct hk_cmd_buffer *cmds_c[] = {cb0};
+      T("chain_first first_sq=CDM resolves",
+        hk_sync_resolve_submit(q, cmds_c, 1, false, true, 0, NULL));
+      T("chain_first first_sq=CDM preserves ta_split on later render",
+        r2->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+        r2->sync.resolved.barrier[HK_SYNC_CDM] == 1 &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_VDM] == DRM_ASAHI_BARRIER_NONE &&
+        r2->sync.resolved.barrier_ta[HK_SYNC_CDM] == 1 &&
+        r2->sync.resolved.ta_split);
+
+      q = new_queue(exact);
+      struct hk_cmd_buffer *cbv = new_cmd();
+      struct hk_cs *rv1 = add_pass(cbv, BITFIELD64_BIT(0));
+      stage_barrier(cbv, false, frag_color, frag_color);
+      struct hk_cs *rv2 = add_pass(cbv, BITFIELD64_BIT(1));
+      stage_barrier(cbv, false, frag_color, frag_color);
+      struct hk_cs *rv3 = add_pass(cbv, BITFIELD64_BIT(2));
+      (void)rv1;
+      struct hk_cmd_buffer *cmds_v[] = {cbv};
+      T("chain_first first_sq=VDM resolves",
+        hk_sync_resolve_submit(q, cmds_v, 1, false, true, 0, NULL));
+      /* rv2's TA must wait on rv1 (the input-sync carrier) -> no ta_split. */
+      T("chain_first first_sq=VDM chains second render TA on VDM #1",
+        rv2->sync.resolved.barrier[HK_SYNC_VDM] == 1 &&
+        rv2->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+        !rv2->sync.resolved.ta_split);
+      /* rv3's fragment waits on rv2, while its TA only chains on rv1 -> split. */
+      T("chain_first first_sq=VDM preserves ta_split on third render",
+        rv3->sync.resolved.barrier[HK_SYNC_VDM] == 2 &&
+        rv3->sync.resolved.barrier_ta[HK_SYNC_VDM] == 1 &&
+        rv3->sync.resolved.ta_split);
+   }
+
+   /* 4. Host qcopy stripping recomputes ta_split and enforces m5_vertex_tps
+    * when a stripped CDM collapses between barrier_ta[CDM] and barrier[CDM]. */
+   {
+      struct hk_queue *q = new_queue(true);
+      struct hk_cmd_buffer *cb = new_cmd();
+      struct hk_cs *r1 = add_pass(cb, BITFIELD64_BIT(0));
+      struct hk_cs *qcopy = add(cb, true);
+      struct hk_cs *r2 = add_pass(cb, BITFIELD64_BIT(1));
+      r2->m5_vertex_tps = true;
+      (void)r1;
+      (void)qcopy;
+      struct hk_cmd_buffer *cmds[] = {cb};
+      struct hk_sync_resolved out[3] = {
+         [0] = {
+            .index = 1,
+            .barrier = {DRM_ASAHI_BARRIER_NONE, 1},
+            .barrier_ta = {DRM_ASAHI_BARRIER_NONE, 1},
+         },
+         [1] = {
+            .index = 2,
+            .barrier = {1, 1},
+         },
+         [2] = {
+            .index = 2,
+            .barrier = {DRM_ASAHI_BARRIER_NONE, 2},
+            .barrier_ta = {DRM_ASAHI_BARRIER_NONE, 1},
+            .ta_split = true,
+         },
+      };
+      q->sync.submitted[HK_SYNC_VDM] = 2;
+      q->sync.submitted[HK_SYNC_CDM] = 2;
+      uint32_t sq_cdm = 2; /* CDM #1 = leading flush, CDM #2 = qcopy */
+      const bool strip_mask[3] = {false, true, false};
+      const uint64_t base[HK_SYNC_NUM_SQ] = {0, 0};
+      struct hk_sync_cdm_remap map[3] = {0};
+      const unsigned stripped = hk_sync_strip_host_qcopies(
+         &q->sync, cmds, 1, true, base, &sq_cdm, out, 3, strip_mask, map);
+      T("host qcopy strip collapses CDM dep, enforces m5_vertex_tps, clears ta_split",
+        stripped == 1 && sq_cdm == 1 &&
+        out[2].barrier[HK_SYNC_VDM] == 1 &&
+        out[2].barrier[HK_SYNC_CDM] == 1 &&
+        out[2].barrier_ta[HK_SYNC_VDM] == 1 &&
+        out[2].barrier_ta[HK_SYNC_CDM] == 1 &&
+        !out[2].ta_split);
+   }
+}
+
 int
 main(void)
 {
@@ -21986,6 +22271,7 @@ main(void)
    test_split_chain_writer();
    test_split_copy_compute_chain();
    test_split_random();
+   test_ta_split_preserved_with_leading_chain();
    printf("RESULT checks=%u failures=%u\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
