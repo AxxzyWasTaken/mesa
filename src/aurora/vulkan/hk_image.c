@@ -2060,8 +2060,12 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
          plane->addr = 0;
          return result;
       }
+      const bool single_va_sparse =
+         hk_image_flags_single_va_sparse(dev, create_flags);
       plane->sparse_scratch_B = agx_chip_g17_m5(dev->dev.chip) ? size : 0;
-      result = hk_bind_scratch(dev, plane->va, 0, size);
+      result = single_va_sparse
+                  ? hk_bind_scratch_primary(dev, plane->va, 0, size)
+                  : hk_bind_scratch(dev, plane->va, 0, size);
       if (result != VK_SUCCESS) {
          hk_release_sparse_scratch(dev, plane->sparse_scratch_B);
          plane->sparse_scratch_B = 0;
@@ -2071,9 +2075,14 @@ hk_image_plane_alloc_vma(struct hk_device *dev, struct hk_image_plane *plane,
          return result;
       }
       /* Bound memory is reached through this plane's own address as well
-       * (hk_cdm_alias_scope()); hk_image_plane_finish() drops the count,
-       * also when a later step of the image's creation fails. */
-      hk_device_va_alias_get(dev, HK_ALIAS_CAUSE_SPARSE);
+       * (hk_cdm_alias_scope()); hk_image_plane_finish() drops the tracking or
+       * alias count, also when a later step of the image's creation fails. */
+      if (single_va_sparse) {
+         plane->sparse_alias_tracked = true;
+         p_atomic_inc(&dev->sparse_alias.active_objects);
+      } else {
+         hk_device_va_alias_get(dev, HK_ALIAS_CAUSE_SPARSE);
+      }
    }
 
    if (sparse_resident) {
@@ -2126,7 +2135,13 @@ hk_image_plane_finish(struct hk_device *dev, struct hk_image_plane *plane,
    if (plane->va) {
       agx_va_free(&dev->dev, plane->va, true);
       plane->va = NULL;
-      hk_device_va_alias_put(dev);
+      if (plane->sparse_alias_tracked) {
+         hk_sparse_va_table_fini(dev, &plane->sparse_va_table);
+         plane->sparse_alias_tracked = false;
+         p_atomic_dec(&dev->sparse_alias.active_objects);
+      } else {
+         hk_device_va_alias_put(dev);
+      }
    }
    hk_release_sparse_scratch(dev, plane->sparse_scratch_B);
    plane->sparse_scratch_B = 0;
@@ -2637,6 +2652,10 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       if (!hk_ax03_plane_bind(plane, mem, memory_offset_B))
          return false;
       plane->mem = mem;
+      if (!p_atomic_read(&mem->has_direct_image_binding)) {
+         p_atomic_set(&mem->has_direct_image_binding, true);
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      }
       if (!p_atomic_read(&mem->has_image_binding)) {
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -2681,6 +2700,10 @@ hk_image_plane_bind(struct hk_device *dev, struct hk_image_plane *plane,
       }
       const bool had_qcopy =
          dev->host_qcopy_enabled && p_atomic_read(&mem->has_qcopy_dst_binding);
+      if (!p_atomic_read(&mem->has_direct_image_binding)) {
+         p_atomic_set(&mem->has_direct_image_binding, true);
+         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+      }
       if (!p_atomic_read(&mem->has_image_binding)) {
          p_atomic_set(&mem->has_image_binding, true);
          __atomic_thread_fence(__ATOMIC_SEQ_CST);

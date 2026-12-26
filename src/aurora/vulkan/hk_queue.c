@@ -2263,6 +2263,7 @@ struct hk_bind_builder {
    struct agx_va *va;
    struct hk_buffer *buffer;
    struct hk_image *image;
+   struct hk_sparse_va_table *alias_table;
    bool single_va;
 
    /* State */
@@ -2274,12 +2275,14 @@ struct hk_bind_builder {
 
    /* Array of drm_asahi_gem_bind_op's */
    struct util_dynarray binds;
+   /* Array of hk_sparse_alias_bind_op's (populated iff alias_table != NULL) */
+   struct util_dynarray alias_ops;
 };
 
 static inline struct hk_bind_builder
 hk_bind_builder(struct hk_device *dev, struct vk_object_base *obj_base,
                 struct agx_va *va, struct hk_buffer *buffer,
-                struct hk_image *image)
+                struct hk_image *image, struct hk_sparse_va_table *alias_table)
 {
    struct hk_bind_builder b = {
       .dev = dev,
@@ -2287,10 +2290,13 @@ hk_bind_builder(struct hk_device *dev, struct vk_object_base *obj_base,
       .va = va,
       .buffer = buffer,
       .image = image,
-      .single_va = buffer && hk_buffer_single_va_sparse(dev, buffer),
+      .alias_table = alias_table,
+      .single_va = (buffer && hk_buffer_single_va_sparse(dev, buffer)) ||
+                   (image && hk_image_single_va_sparse(dev, image)),
    };
 
    b.binds = UTIL_DYNARRAY_INIT;
+   b.alias_ops = UTIL_DYNARRAY_INIT;
    return b;
 }
 
@@ -2338,10 +2344,21 @@ hk_flush_bind(struct hk_bind_builder *b)
 
    util_dynarray_append(&b->binds, op);
 
-   /* Single-VA sparse buffers on soft-fault chips route both RW and RO
-    * accesses through the primary VA (hk_buffer_address_sparse_ro()), so the
-    * read-only shadow mapping is not populated until lazy promotion. Skip it
-    * to avoid creating an internal VA alias and halve the VM_BIND op count. */
+   if (b->alias_table) {
+      struct hk_sparse_alias_bind_op alias_op = {
+         .resource_offset = b->resourceOffset,
+         .size = b->size,
+         .mem = b->mem,
+         .memory_offset = b->memoryOffset,
+      };
+      util_dynarray_append(&b->alias_ops, alias_op);
+   }
+
+   /* Single-VA sparse buffers on soft-fault chips and single-VA sparse images
+    * do not populate the +sparse_ro_offset shadow mapping (buffers promote
+    * lazily if a fixed-function reader requires it; images never address
+    * +sparse_ro_offset). Skip it to avoid creating an internal VA alias and
+    * halve the VM_BIND op count. */
    if (b->single_va)
       return VK_SUCCESS;
 
@@ -2439,11 +2456,13 @@ hk_sparse_image_map_commit(struct hk_bind_builder *b)
    struct drm_asahi_gem_bind_op *ops = b->binds.data;
    const unsigned count = util_dynarray_num_elements(
       &b->binds, struct drm_asahi_gem_bind_op);
-   assert((count % 2) == 0);
+   const unsigned stride = b->single_va ? 1u : 2u;
+   assert((count % stride) == 0);
 
-   /* Each logical sparse bind is followed by its read-only shadow.  Publish
-    * residency metadata only after the atomic kernel batch succeeded. */
-   for (unsigned i = 0; i < count; i += 2) {
+   /* Dual-VA sparse binds follow each logical bind with its read-only shadow;
+    * single-VA sparse images emit one op per logical bind. Publish residency
+    * metadata only after the atomic kernel batch succeeded. */
+   for (unsigned i = 0; i < count; i += stride) {
       const struct drm_asahi_gem_bind_op *op = &ops[i];
       assert(op->addr >= b->va->addr);
       const uint64_t resource_offset = op->addr - b->va->addr;
@@ -2481,9 +2500,18 @@ hk_bind_builder_finish(struct hk_bind_builder *b)
    if (b->result == VK_SUCCESS && b->binds.size > 0) {
       const unsigned op_count =
          util_dynarray_num_elements(&b->binds, struct drm_asahi_gem_bind_op);
+      bool deferred_alias_drop = false;
 
-      /* One op per hardware tile plus its read-only shadow, so a large
-       * layered mip chain submits thousands. Log the total even if the
+      if (b->alias_table) {
+         hk_sparse_alias_bind_ops(
+            b->dev, b->alias_table, b->va->size_B, b->alias_ops.data,
+            util_dynarray_num_elements(&b->alias_ops,
+                                       struct hk_sparse_alias_bind_op),
+            &deferred_alias_drop);
+      }
+
+      /* One op per hardware tile (plus its read-only shadow on dual-VA), so a
+       * large layered mip chain submits thousands. Log the total even if the
        * backend splits the array across multiple VM_BIND ioctls. */
       perf_debug_dev(&b->dev->dev, "Sparse bind batch: %u ops (%u bytes)",
                      op_count, (unsigned)b->binds.size);
@@ -2505,8 +2533,18 @@ hk_bind_builder_finish(struct hk_bind_builder *b)
          if (b->result == VK_SUCCESS)
             hk_sparse_image_map_commit(b);
       }
+
+      if (b->alias_table) {
+         if (b->result == VK_SUCCESS) {
+            if (deferred_alias_drop)
+               hk_sparse_alias_commit_drop(b->dev);
+         } else {
+            hk_sparse_alias_mark_overflow(b->dev, deferred_alias_drop);
+         }
+      }
    }
 
+   util_dynarray_fini(&b->alias_ops);
    util_dynarray_fini(&b->binds);
    return b->result;
 }
@@ -2605,7 +2643,7 @@ hk_sparse_buffer_bind_memory(struct hk_device *device,
    }
 
    struct hk_bind_builder b =
-      hk_bind_builder(device, &buffer->vk.base, buffer->va, buffer, NULL);
+      hk_bind_builder(device, &buffer->vk.base, buffer->va, buffer, NULL, NULL);
 
    for (uint32_t i = 0; i < bind->bindCount; ++i) {
       struct hk_device_memory *cur_mem = NULL;
@@ -2647,8 +2685,9 @@ hk_sparse_image_opaque_bind_memory(
       const uint64_t plane_start = plane->offset_B;
       const uint64_t plane_end = plane_start + plane->va->size_B;
 
-      struct hk_bind_builder b =
-         hk_bind_builder(device, &image->vk.base, plane->va, NULL, image);
+      struct hk_bind_builder b = hk_bind_builder(
+         device, &image->vk.base, plane->va, NULL, image,
+         plane->sparse_alias_tracked ? &plane->sparse_va_table : NULL);
 
       for (uint32_t i = 0; i < bind->bindCount; ++i) {
          struct hk_device_memory *mem = NULL;
@@ -2755,9 +2794,10 @@ hk_sparse_image_bind_memory(struct hk_device *device,
    VK_FROM_HANDLE(hk_image, image, bind->image);
    struct ail_layout *layout = &image->planes[0].layout;
 
-   struct hk_bind_builder b =
-      hk_bind_builder(device, &image->vk.base, image->planes[0].va, NULL,
-                      image);
+   struct hk_image_plane *plane = &image->planes[0];
+   struct hk_bind_builder b = hk_bind_builder(
+      device, &image->vk.base, plane->va, NULL, image,
+      plane->sparse_alias_tracked ? &plane->sparse_va_table : NULL);
 
    for (uint32_t i = 0; i < bind->bindCount; ++i) {
       struct hk_device_memory *mem = NULL;

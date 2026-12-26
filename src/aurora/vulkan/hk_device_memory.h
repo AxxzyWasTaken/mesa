@@ -174,11 +174,17 @@ struct hk_device_memory {
    bool cover_mapped; /* Atomic. The application mapping itself can move. */
 
    /* Atomic flags tracking whether an image or buffer has ever been bound to
-    * this memory object. has_buffer_binding covers all direct buffer bindings
-    * (including TRANSFER_DST-only clear buffers) for sparse VA-alias tracking;
-    * has_non_clear_buffer_binding excludes pure VK_BUFFER_USAGE_TRANSFER_DST_BIT
-    * buffers, which cannot be read by shaders or transfer sources. */
+    * this memory object. has_image_binding covers both direct images and
+    * sparse image binds (for qcopy/sync aliasing); has_direct_image_binding
+    * covers only direct non-sparse image bindings (via hk_BindImageMemory2 /
+    * AX03) so canonical 1:1 sparse binds on a shared sparse tile heap do not
+    * look like direct+sparse mixing. has_buffer_binding covers all direct
+    * buffer bindings (including TRANSFER_DST-only clear buffers) for sparse
+    * VA-alias tracking; has_non_clear_buffer_binding excludes pure
+    * VK_BUFFER_USAGE_TRANSFER_DST_BIT buffers, which cannot be read by shaders
+    * or transfer sources. */
    bool has_image_binding;
+   bool has_direct_image_binding;
    bool has_buffer_binding;
    bool has_non_clear_buffer_binding;
 
