@@ -9788,14 +9788,15 @@ TEST_F(AGX3PackBinary, M5GradSampleReusesXYAndGradWithBankLifetime)
          EXPECT_NE(samples[1].wait, 0u);
          EXPECT_EQ(samples[1].kill, 1u);
          /* Non-G18G AGX3C relocates differing 2D gradients to bank 16 rather
-          * than stalling to reuse bank 0's XY: 6 COPYs per sample, 0 wait
-          * carriers in mode 1, and only the DEVICE_LOAD RAW wait in mode 2. */
+          * than stalling to reuse bank 0's XY: 6 COPYs per sample, and the
+          * single-slot DEVICE_LOAD RAW wait in mode 2 folds directly onto
+          * the first staging COPY with 0 wait carriers. */
          EXPECT_EQ(agx3_native_stats.staging_copies, 12u);
-         EXPECT_EQ(agx3_native_stats.wait_carriers, mode == 1 ? 0u : 1u);
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
          if (mode == 2) {
             uint8_t wait[AGX3_ALU_MAX_LENGTH], len = 0;
             ASSERT_TRUE(agx3_alu_band_identity_wait(enc, 64, 2, wait, &len));
-            EXPECT_NE(std::search(code.begin(), code.end(), wait, wait + len),
+            EXPECT_EQ(std::search(code.begin(), code.end(), wait, wait + len),
                       code.end());
          }
       } else {
@@ -27389,17 +27390,27 @@ TEST_F(AGX3PackBinary, StagedSampleUsesOneCarrierForRegisterAndBankWaits)
 
       const auto code = pack(b);
       ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
-      EXPECT_EQ(agx3_native_stats.wait_carriers, 1u) << "enc=" << enc;
 
-      /* AGX3B fixes 2D gradients at bank 0, so the carrier retires both slot 1
-       * (bank 0) and slot 2 (the coordinate load). Non-G18G AGX3C relocates
-       * the second 2D gradient to bank 16, retiring only slot 2. */
-      const uint16_t want_mask = enc == AGX_ISA_ENCODING_AGX3C ? 2u : 3u;
-      uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
-      ASSERT_TRUE(
-         agx3_alu_band_identity_wait(enc, dst.value, want_mask, bytes, &len));
-      EXPECT_NE(std::search(code.begin(), code.end(), bytes, bytes + len),
-                code.end()) << "enc=" << enc;
+      /* AGX3B fixes 2D gradients at bank 0, so the second sample needs both
+       * slot 1 (bank 0) and slot 2 (the coordinate load) and keeps one wait
+       * carrier. Non-G18G AGX3C relocates the second 2D gradient to bank 16,
+       * leaving only single-slot wait 2, which folds onto its first staging
+       * COPY with zero wait carriers. */
+      if (enc == AGX_ISA_ENCODING_AGX3B) {
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 1u) << "enc=" << enc;
+         uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+         ASSERT_TRUE(
+            agx3_alu_band_identity_wait(enc, dst.value, 3u, bytes, &len));
+         EXPECT_NE(std::search(code.begin(), code.end(), bytes, bytes + len),
+                   code.end()) << "enc=" << enc;
+      } else {
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "enc=" << enc;
+         uint8_t bytes[AGX3_ALU_MAX_LENGTH], len;
+         ASSERT_TRUE(
+            agx3_alu_band_identity_wait(enc, dst.value, 2u, bytes, &len));
+         EXPECT_EQ(std::search(code.begin(), code.end(), bytes, bytes + len),
+                   code.end()) << "enc=" << enc;
+      }
    }
 }
 
@@ -27411,7 +27422,8 @@ TEST_F(AGX3PackBinary, ComputeKeepsSampleWaitAfterIndependentAlu)
       b->shader->stage = MESA_SHADER_COMPUTE;
       /* Async load produces r4:r5 (coordinates), followed by an unrelated
        * synchronous uniform-float ALU before the staged texture_sample.
-       * Keep the ALU able to run while the load is still in flight. */
+       * Keep the ALU able to run while the load is still in flight; the
+       * single-slot sample wait folds directly onto the first staging COPY. */
       agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
                          agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
                          AGX_FORMAT_I32, 3, 0, false);
@@ -27432,7 +27444,110 @@ TEST_F(AGX3PackBinary, ComputeKeepsSampleWaitAfterIndependentAlu)
       agx3_native_stats = {};
       const auto code = pack(b);
       ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
-      EXPECT_EQ(agx3_native_stats.wait_carriers, 1u) << "enc=" << enc;
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "enc=" << enc;
+
+      /* Verify the independent uniform FADD still executes with wait_mask=0
+       * rather than having the sample's wait hoisted onto it. */
+      const struct agx3_uniform_float_src fadd_src[3] = {
+         {.kind = AGX3_FLOAT_REGISTER, .value = 10},
+         {.kind = AGX3_FLOAT_UNIFORM, .value = 8},
+         {},
+      };
+      uint8_t fadd_bytes[16], fadd_len = 0;
+      ASSERT_TRUE(agx3_uniform_float_encode(enc, AGX3_UNIFORM_FADD, 12,
+                                            fadd_src, false, false, 0,
+                                            fadd_bytes, &fadd_len))
+         << "enc=" << enc;
+      EXPECT_NE(std::search(code.begin(), code.end(), fadd_bytes,
+                            fadd_bytes + fadd_len),
+                code.end()) << "enc=" << enc;
+   }
+}
+
+TEST_F(AGX3PackBinary, StagedSampleFoldsSingleSlotWaitAcrossEncodings)
+{
+   /* Verify single-slot RAW waits fold into the first staging instruction on
+    * AGX3B, AGX3C, and AGX3D (including AGX3D transcoding), while multi-slot
+    * waits still emit one wait carrier. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      const enum agx_isa_encoding enc =
+         mode == 0 ? AGX_ISA_ENCODING_AGX3B : AGX_ISA_ENCODING_AGX3C;
+      const bool agx3d = mode == 2;
+
+      /* Single-slot wait: DEVICE_LOAD produces coordinates -> 0 carriers. */
+      {
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         key.dev.chip = agx3d ? AGX_CHIP_G18G
+                      : enc == AGX_ISA_ENCODING_AGX3C ? AGX_CHIP_G17S
+                                                      : AGX_CHIP_G17P;
+         key.dev.emit_agx3d = agx3d;
+
+         agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 3, 0, false);
+         agx_index dst = agx_register(20, AGX_SIZE_32);
+         dst.channels_m1 = 3;
+         agx_index coords = agx_register(4, AGX_SIZE_32);
+         coords.channels_m1 = 1;
+         agx_texture_sample_to(
+            b, dst, coords, agx_immediate(0), agx_immediate(0),
+            agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+            AGX_LOD_MODE_LOD_MIN, 0xf, false, false, false, AGX_GATHER_NONE,
+            false);
+         agx_stop(b);
+
+         agx3_native_stats = {};
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         EXPECT_EQ(agx3_native_stats.wait_carriers, 0u) << "mode=" << mode;
+         if (agx3d) {
+            util_dynarray agx3d_bin;
+            util_dynarray_init(&agx3d_bin, mem_ctx);
+            memcpy(util_dynarray_grow_bytes(&agx3d_bin, 1, code.size()),
+                   code.data(), code.size());
+            const char *why = nullptr;
+            unsigned fail_off = 0;
+            EXPECT_TRUE(agx3_transcode_agx3d(&agx3d_bin, 0, &why, &fail_off))
+               << (why ? why : "?") << " at " << fail_off;
+            EXPECT_GT(agx3d_bin.size, 0u);
+            util_dynarray_fini(&agx3d_bin);
+         }
+      }
+
+      /* Multi-slot wait: two independent DEVICE_LOADs feed coords + grad -> 1 carrier. */
+      {
+         agx_builder *b = builder(enc);
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         key.dev.chip = agx3d ? AGX_CHIP_G18G
+                      : enc == AGX_ISA_ENCODING_AGX3C ? AGX_CHIP_G17S
+                                                      : AGX_CHIP_G17P;
+         key.dev.emit_agx3d = agx3d;
+
+         agx_device_load_to(b, agx_register(4, AGX_SIZE_32),
+                            agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 3, 0, false);
+         agx_device_load_to(b, agx_register(8, AGX_SIZE_32),
+                            agx_uniform(4, AGX_SIZE_64), agx_immediate(0),
+                            AGX_FORMAT_I32, 0xf, 0, false);
+         agx_index dst = agx_register(20, AGX_SIZE_32);
+         dst.channels_m1 = 3;
+         agx_index coords = agx_register(4, AGX_SIZE_32);
+         coords.channels_m1 = 1;
+         agx_index grad = agx_register(8, AGX_SIZE_32);
+         grad.channels_m1 = 3;
+         agx_texture_sample_to(
+            b, dst, coords, grad, agx_immediate(0),
+            agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+            AGX_LOD_MODE_LOD_GRAD, 0xf, false, false, false, AGX_GATHER_NONE,
+            false);
+         agx_stop(b);
+
+         agx3_native_stats = {};
+         const auto code = pack(b);
+         ASSERT_FALSE(code.empty()) << agx3_last_pack_refusal();
+         EXPECT_GE(agx3_native_stats.wait_carriers, 1u) << "mode=" << mode;
+      }
    }
 }
 

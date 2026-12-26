@@ -5217,8 +5217,14 @@ agx3_emit_texture_sample_g17g(struct util_dynarray *emission,
                                         bytes, &len) ||
              !agx3_append(emission, bytes, len))
             return agx3_tex_decline(I, __LINE__);
+         if (reuse_xy && i == 0)
+            wait_mask = 0;
       }
    }
+
+   if (wait_mask && !cube && !native_staged_coords &&
+       !(reuse_xy && (!gradient_lod || reuse_grad)))
+      return agx3_tex_decline(I, __LINE__);
 
    if (pixel_entry) {
       uint8_t entry[AGX3_PIXEL_MAX_LENGTH], entry_len = 0;
@@ -6117,6 +6123,7 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                                     bytes, &len) ||
           !agx3_append(emission, bytes, len))
          return agx3_tex_decline(I, __LINE__);
+      wait_mask = 0;
       if (!agx3_tex_stage_copy_hints(enc, coord + 2, I->src[0].value + 2,
                                     stage_slot, 0,
                                     enc == AGX_ISA_ENCODING_AGX3C
@@ -6289,8 +6296,14 @@ agx3_emit_texture_sample(struct util_dynarray *emission,
                                         src_cache, src_discard, bytes, &len) ||
              !agx3_append(emission, bytes, len))
             return agx3_tex_decline(I, __LINE__);
+         if (reuse_xy && i == 0)
+            wait_mask = 0;
       }
    }
+
+   if (wait_mask && !cube && !native_staged_coords &&
+       !(published || (reuse_xy && (!gradient_lod || reuse_grad))))
+      return agx3_tex_decline(I, __LINE__);
 
    if (pixel_entry) {
       uint8_t entry[AGX3_PIXEL_MAX_LENGTH], entry_len = 0;
@@ -14459,6 +14472,7 @@ enum agx3_emit_total {
    AGX3_TOTAL_JOINED_ARMS,
    AGX3_TOTAL_JOINED_BREAKS,
    AGX3_TOTAL_LOOP_CARRIERS,
+   AGX3_TOTAL_LOOP_FOLDED_STAGING_WAITS,
    AGX3_TOTAL_CARRIERS,
    AGX3_TOTAL_CARRIERS_SEEN,
    AGX3_TOTAL_DRAINS,
@@ -14528,7 +14542,7 @@ struct agx3_pack_trace {
 struct agx3_cf_attempt {
    bool join, keep_loop_entries, join_all_break_footers;
    enum agx3_break_joins breaks;
-   unsigned size, carriers, loop_carriers;
+   unsigned size, carriers, loop_carriers, loop_folded_staging_waits;
    unsigned loop_drains, drains;
    unsigned joined_arms, joined_breaks, refused_breaks, kept_loop_entries;
 };
@@ -14569,6 +14583,7 @@ agx3_cf_attempt_measure(const agx_context *ctx, unsigned size,
    a->size = size;
    a->carriers = agx3_native_stats.wait_carriers;
    a->loop_carriers = ctx->agx3_loop_carriers;
+   a->loop_folded_staging_waits = ctx->agx3_loop_folded_staging_waits;
    if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
        ctx->stage == MESA_SHADER_COMPUTE &&
        ctx->out && ctx->out->uses_ray_traversal) {
@@ -14588,6 +14603,10 @@ agx3_cf_attempt_better(const struct agx3_cf_attempt *a,
 {
    if (a->loop_drains != b->loop_drains)
       return a->loop_drains < b->loop_drains;
+   const unsigned a_loop_waits = a->loop_carriers + a->loop_folded_staging_waits;
+   const unsigned b_loop_waits = b->loop_carriers + b->loop_folded_staging_waits;
+   if (a_loop_waits != b_loop_waits)
+      return a_loop_waits < b_loop_waits;
    if (a->loop_carriers != b->loop_carriers)
       return a->loop_carriers < b->loop_carriers;
    if (a->carriers != b->carriers)
@@ -14604,7 +14623,8 @@ agx3_cf_attempt_wins(const struct agx3_cf_attempt *a,
                      const struct agx3_cf_attempt *best, bool wins_ties)
 {
    if (a->join_all_break_footers &&
-       (a->loop_carriers > best->loop_carriers ||
+       (a->loop_carriers + a->loop_folded_staging_waits >
+           best->loop_carriers + best->loop_folded_staging_waits ||
         a->carriers > best->carriers || a->drains > best->drains))
       return false;
    return agx3_cf_attempt_better(a, best) ||
@@ -14658,6 +14678,8 @@ agx3_emit_totals(const agx_context *ctx, unsigned bytes,
    total[AGX3_TOTAL_JOINED_ARMS] = ctx->agx3_joined_arm_drains;
    total[AGX3_TOTAL_JOINED_BREAKS] = ctx->agx3_joined_breaks;
    total[AGX3_TOTAL_LOOP_CARRIERS] = ctx->agx3_loop_carriers;
+   total[AGX3_TOTAL_LOOP_FOLDED_STAGING_WAITS] =
+      ctx->agx3_loop_folded_staging_waits;
    total[AGX3_TOTAL_CARRIERS] = agx3_native_stats.wait_carriers;
    total[AGX3_TOTAL_CARRIERS_SEEN] = carriers_seen;
    total[AGX3_TOTAL_DRAINS] = agx3_native_stats.cf_drains;
@@ -14824,6 +14846,8 @@ agx3_emit_copy(agx_context *ctx, struct util_dynarray *emission,
    ctx->agx3_joined_arm_drains += AGX3_COPIED(AGX3_TOTAL_JOINED_ARMS);
    ctx->agx3_joined_breaks += AGX3_COPIED(AGX3_TOTAL_JOINED_BREAKS);
    ctx->agx3_loop_carriers += AGX3_COPIED(AGX3_TOTAL_LOOP_CARRIERS);
+   ctx->agx3_loop_folded_staging_waits +=
+      AGX3_COPIED(AGX3_TOTAL_LOOP_FOLDED_STAGING_WAITS);
    agx3_native_stats.wait_carriers += AGX3_COPIED(AGX3_TOTAL_CARRIERS);
    agx3_native_stats.cf_drains += AGX3_COPIED(AGX3_TOTAL_DRAINS);
    agx3_native_stats.loop_cf_drains += AGX3_COPIED(AGX3_TOTAL_LOOP_DRAINS);
@@ -18028,6 +18052,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
    ctx->agx3_joined_arm_drains = 0;
    ctx->agx3_joined_breaks = 0;
    ctx->agx3_loop_carriers = 0;
+   ctx->agx3_loop_folded_staging_waits = 0;
    unsigned carriers_seen = agx3_native_stats.wait_carriers;
    bool last_in_loop = false;
 
@@ -20610,12 +20635,28 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   if (!agx3_cached_array_waits(emission, enc, I, &wait))
                      AGX3_REFUSE(I);
                } else if (staged_sample) {
-                  /* Retire the full logical wait before the identity touches
-                   * the result register, plus any readers of the chosen bank. */
-                  if (!agx3_retire_result_wait(emission, enc, I,
-                                               wait | staging_wait))
-                     AGX3_REFUSE(I);
-                  wait = 0;
+                  const uint16_t combined = wait | staging_wait;
+                  const bool can_fold_wait =
+                     combined != 0 && !(combined & (combined - 1)) &&
+                     !native_staged_coords &&
+                     I->dim != AGX_DIM_CUBE && I->dim != AGX_DIM_CUBE_ARRAY &&
+                     (!reuse_xy ||
+                      (I->lod_mode == AGX_LOD_MODE_LOD_GRAD && !reuse_grad));
+                  if (can_fold_wait) {
+                     /* A single-slot producer or bank-conflict wait can be
+                      * carried directly by the first staging instruction
+                      * (COPY / PACK_SMPIR / direct stage) instead of emitting
+                      * a separate wait-carrier instruction. */
+                     wait = combined;
+                     if (loop_depth > 0)
+                        ctx->agx3_loop_folded_staging_waits++;
+                  } else if (combined) {
+                     /* Retire the full logical wait before the identity touches
+                      * the result register, plus any readers of the chosen bank. */
+                     if (!agx3_retire_result_wait(emission, enc, I, combined))
+                        AGX3_REFUSE(I);
+                     wait = 0;
+                  }
                } else if (!agx3_retire_slots_noop(emission, enc, staging_wait)) {
                   AGX3_REFUSE(I);
                }

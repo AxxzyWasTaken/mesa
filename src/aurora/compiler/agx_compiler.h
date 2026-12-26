@@ -1098,6 +1098,11 @@ typedef struct {
    bool agx3_join_all_break_footers;
    unsigned agx3_kept_loop_entries;
    unsigned agx3_loop_carriers;
+   /* Folded single-slot staging bank-conflict waits inside loops: folding the
+    * wait onto a sample's first staging COPY removes the carrier instruction
+    * but still stalls the loop on an in-flight bank holder, so CF-attempt
+    * selection counts them alongside agx3_loop_carriers. */
+   unsigned agx3_loop_folded_staging_waits;
    /* Pack with an if's arms draining at their ends instead of joining, and
     * how many arm ends of the last pack the join kept from draining
     * (agx3_pack_program()). */
