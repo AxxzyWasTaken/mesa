@@ -2322,6 +2322,13 @@ if with_tests
     link_args : [hk_test_ld_args, hk_wrap_test_link_args,
       '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create',
       '-Wl,--wrap=agx_get_bg_eot_shader_checked']), suite : ['asahi'])
+  test('hk_attachmentless_sidefx', executable('hk_attachmentless_sidefx_test',
+    files('tests/test-hk-attachmentless-sidefx.c'),
+    include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,
+      inc_asahi, inc_virtio_gpu, inc_virtio_vdrm, include_directories('.')],
+    dependencies : [hk_deps], link_with : [libhk],
+    link_args : [hk_test_ld_args, hk_wrap_test_link_args,
+      '-Wl,--wrap=hk_code_alloc', '-Wl,--wrap=agx_bo_create']), suite : ['asahi'])
   test('hk_agx3c_vs_cprog', executable('hk_agx3c_vs_cprog_test',
     files('tests/test-hk-agx3c-vs-cprog.c'),
     include_directories : [inc_gallium, inc_gallium_aux, inc_include, inc_src,

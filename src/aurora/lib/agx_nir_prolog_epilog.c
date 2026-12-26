@@ -1898,6 +1898,14 @@ agx_nir_fs_epilog_native(nir_builder *b, const void *key_,
       non_unwritten_translucent = true;
    }
 
+   if (key->attachmentless_sidefx) {
+      /* An attachmentless side-effecting draw with elided late Z/S feedback
+       * still needs TRANSLUCENT pass type so ISP HSR never drops overlapping
+       * fragments that write storage images or buffers. */
+      force_translucent = true;
+      non_unwritten_translucent = true;
+   }
+
    non_unwritten_translucent |= b->shader->info.fs.uses_fbfetch_output;
    b->shader->info.io_lowered = true;
    b->shader->info.fs.uses_fbfetch_output |= force_translucent;

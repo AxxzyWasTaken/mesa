@@ -379,6 +379,8 @@ agx_nir_fs_epilog_agx2(nir_builder *b, const void *key_)
    NIR_PASS(_, b->shader, lower_tests_zs, !key->link.already_ran_zs);
 
    b->shader->info.io_lowered = true;
+   if (key->attachmentless_sidefx)
+      force_translucent = true;
    b->shader->info.fs.uses_fbfetch_output |= force_translucent;
    b->shader->info.fs.uses_sample_shading = key->link.sample_shading;
 }
