@@ -1819,3 +1819,121 @@ TEST_F(PreamblePriority, RepeatedDeepComputeSamplerDescriptorChainHoists)
       ralloc_free(b.shader);
    }
 }
+
+TEST_F(PreamblePriority, SaturatedPreambleReclaimsMultiBitmaskFlags)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "sat_bitmask_flags");
+      nir_def *flags0 = ubo_load(&b, 1, 0);
+      nir_def *flags1 = ubo_load(&b, 1, 4);
+      nir_def *div = nir_channel(&b, nir_load_frag_coord(&b), 0);
+
+      /* 20 individual bit tests across 2 u32 words (40 halves if exported
+       * individually vs 4 halves if the 2 u32 words are exported). */
+      for (unsigned i = 0; i < 10; ++i) {
+         nir_def *bit0 =
+            i < 8 ? nir_iand_imm(&b, flags0, 1u << i)
+                  : nir_ubfe(&b, flags0, nir_imm_int(&b, i), nir_imm_int(&b, 1));
+         nir_push_if(&b, nir_ine_imm(&b, bit0, 0));
+         consume(&b, nir_fadd_imm(&b, div, (float)i));
+         nir_pop_if(&b, NULL);
+
+         nir_def *bit1 =
+            i < 8 ? nir_iand_imm(&b, flags1, 1u << i)
+                  : nir_ubfe(&b, flags1, nir_imm_int(&b, i), nir_imm_int(&b, 1));
+         nir_push_if(&b, nir_inot(&b, nir_ieq_imm(&b, bit1, 0)));
+         consume(&b, nir_fadd_imm(&b, div, 100.0f + (float)i));
+         nir_pop_if(&b, NULL);
+      }
+
+      /* 245 top-level scalar UBO loads (490 halves): with 40 halves wasted on
+       * 20 individual flag slots, >= 16 loads would spill; with reclamation
+       * (4 halves for flags0 + flags1), nearly all fit. */
+      for (unsigned i = 0; i < 245; ++i)
+         consume(&b, ubo_load(&b, 1, 64 + 4 * i));
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+      nir_validate_shader(b.shader, "after sat bitmask flag reclaim");
+      /* 245 loads + 2 flag words = 494 halves <= 500 fragment limit! */
+      EXPECT_EQ(main_loads(b.shader, 1), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(PreamblePriority, UnsaturatedPreambleKeepsMultiBitmaskFlagsInUniforms)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "unsat_bitmask_flags");
+      nir_def *flags = ubo_load(&b, 1, 0);
+      nir_def *div = nir_channel(&b, nir_load_frag_coord(&b), 0);
+
+      for (unsigned i = 0; i < 10; ++i) {
+         nir_def *bit =
+            i < 8 ? nir_iand_imm(&b, flags, 1u << i)
+                  : nir_ubfe(&b, flags, nir_imm_int(&b, i), nir_imm_int(&b, 1));
+         nir_push_if(&b, nir_ine_imm(&b, bit, 0));
+         consume(&b, nir_fadd_imm(&b, div, (float)i));
+         nir_pop_if(&b, NULL);
+      }
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+      nir_validate_shader(b.shader, "after unsat bitmask flags");
+      /* Unsaturated shader keeps the bit tests out of main. */
+      EXPECT_EQ(main_alu_op_count(b.shader, nir_op_iand), 0u);
+      EXPECT_EQ(main_alu_op_count(b.shader, nir_op_ubfe), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST_F(PreamblePriority, NestedComputeEarlyReturnGuardsNotPenalized)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "nested_cs_guards");
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *u0 = ubo_load(&b, 1, 0);
+      nir_def *acc = nir_u2f32(&b, gid);
+
+      /* Saturate the 504-half budget with top-level cheap single-use fmul. */
+      for (unsigned i = 0; i < 260; ++i)
+         acc = nir_fadd(&b, acc, nir_fmul_imm(&b, u0, 1.0f + (float)i * 0.25f));
+      consume(&b, acc);
+
+      /* 4 nested early-return guards (1-block short-circuit stub + large body). */
+      for (unsigned g = 0; g < 4; ++g) {
+         nir_push_if(&b, nir_ieq_imm(&b, gid, g));
+         consume(&b, nir_imm_int(&b, g));
+         nir_push_else(&b, NULL);
+      }
+
+      /* Large shader body (>= 8 blocks) inside the 4-deep early-return chain
+       * containing vec4 UBO loads used directly in the guard body. */
+      for (unsigned i = 0; i < 6; ++i) {
+         nir_def *v = nir_load_ubo(&b, 4, 32, nir_imm_int(&b, 0),
+                                   nir_imm_int(&b, 64 + 16 * i),
+                                   .access = ACCESS_CAN_SPECULATE,
+                                   .align_mul = 4, .range = 1 << 16);
+         consume(&b, v);
+         nir_push_if(&b, nir_ult_imm(&b, gid, 100 + i));
+         consume(&b, nir_fadd_imm(&b, acc, (float)i));
+         nir_pop_if(&b, NULL);
+      }
+
+      for (unsigned g = 0; g < 4; ++g)
+         nir_pop_if(&b, NULL);
+
+      unsigned sizes[] = {0, 1000, 1000};
+      ASSERT_TRUE(agx_nir_opt_preamble(b.shader, sizes, true, agx3c, &flatten));
+      nir_validate_shader(b.shader, "after nested cs guards");
+      EXPECT_EQ(main_loads(b.shader, 4), 0u);
+      EXPECT_GT(main_alu_op_count(b.shader, nir_op_fmul), 0u);
+      ralloc_free(b.shader);
+   }
+}

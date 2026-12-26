@@ -332,16 +332,36 @@ instr_cost(nir_instr *instr, const void *data)
  * descriptor table load at dozens of sites. Depth says little about how often
  * those run, so never discount below the weight of two ifs there: what the
  * sites save together can then win a uniform. */
+#define MAX_DOMINANT_COMPUTE_GUARDS 6
+
 struct preamble_weight_ctx {
    const struct set *branches;
-   const nir_cf_node *top_level_guard;
+   const nir_cf_node *dominant_guards[MAX_DOMINANT_COMPUTE_GUARDS];
+   unsigned num_dominant_guards;
    /* No code is worth less than this, however many ifs it is in. */
    float min_weight;
    /* Divides the weight for each branch inside the innermost loop. Below 1
     * it raises the weight: 0.25 makes such a value four times as important.
     */
    float loop_branch_cost;
+   /* When the uniform file saturates, avoid promoting individual single-bit
+    * flag tests on a shared 32-bit uniform word so the word itself is exported
+    * once (2 halves) instead of 2*N halves for N bit tests. */
+   bool reclaim_bitmask_flags;
 };
+
+static bool
+is_dominant_compute_guard(const struct preamble_weight_ctx *wctx,
+                          const nir_cf_node *node)
+{
+   if (!wctx || !node)
+      return false;
+   for (unsigned i = 0; i < wctx->num_dominant_guards; ++i) {
+      if (wctx->dominant_guards[i] == node)
+         return true;
+   }
+   return false;
+}
 
 static bool
 is_branch(const struct set *branches, nir_cf_node *node)
@@ -380,55 +400,72 @@ cf_list_is_single_empty_block(struct exec_list *list)
 }
 
 /* Detect a dominant top-level compute bounds guard (e.g. `if (gid < dims)`)
- * wrapping > 80% of main's blocks so it does not incur the /8 cold-branch
- * penalty and preserves relative priority against speculative inner branches.
- * Small setup ifs (such as `if (local_invocation_index == 0)` shared-memory
- * initialization) preceding the guard are tolerated. */
-static const nir_cf_node *
-find_top_level_compute_guard(nir_shader *nir)
+ * wrapping > 80% of main's blocks, plus any nested early-return guard chain
+ * (`if (early_exit) { tiny_stub } else { >= 75% of remaining body }`) produced
+ * by nir_lower_returns, so those guards do not incur the /8 cold-branch
+ * penalty per level and preserve relative priority against speculative inner
+ * branches. Small setup ifs (such as `if (local_invocation_index == 0)`
+ * shared-memory initialization) preceding the guard are tolerated. */
+static void
+find_dominant_compute_guards(nir_shader *nir,
+                             struct preamble_weight_ctx *wctx)
 {
+   wctx->num_dominant_guards = 0;
    if (!mesa_shader_stage_is_compute(nir->info.stage))
-      return NULL;
+      return;
 
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    if (!impl)
-      return NULL;
+      return;
 
-   const unsigned total = count_cf_blocks(&impl->body);
-   if (total == 0)
-      return NULL;
+   struct exec_list *cur_list = &impl->body;
+   for (unsigned depth = 0; depth < MAX_DOMINANT_COMPUTE_GUARDS; ++depth) {
+      const unsigned total = count_cf_blocks(cur_list);
+      if (total == 0)
+         break;
 
-   nir_if *guard = NULL;
-   unsigned best_blocks = 0;
-   foreach_list_typed(nir_cf_node, node, node, &impl->body) {
-      if (node->type == nir_cf_node_loop)
-         return NULL;
-      if (node->type == nir_cf_node_if) {
-         nir_if *nif = nir_cf_node_as_if(node);
-         const unsigned n = count_cf_blocks(&nif->then_list) +
-                            count_cf_blocks(&nif->else_list);
-         if (n > best_blocks) {
-            best_blocks = n;
-            guard = nif;
+      nir_if *guard = NULL;
+      unsigned best_blocks = 0;
+      foreach_list_typed(nir_cf_node, node, node, cur_list) {
+         if (node->type == nir_cf_node_loop)
+            return;
+         if (node->type == nir_cf_node_if) {
+            nir_if *nif = nir_cf_node_as_if(node);
+            const unsigned n = count_cf_blocks(&nif->then_list) +
+                               count_cf_blocks(&nif->else_list);
+            if (n > best_blocks) {
+               best_blocks = n;
+               guard = nif;
+            }
          }
       }
+      if (!guard)
+         break;
+
+      const unsigned then_blocks = count_cf_blocks(&guard->then_list);
+      const unsigned else_blocks = count_cf_blocks(&guard->else_list);
+      const unsigned dominant = MAX2(then_blocks, else_blocks);
+      const unsigned minor = MIN2(then_blocks, else_blocks);
+      const unsigned wrapped = then_blocks + else_blocks;
+      const bool one_arm_empty =
+         cf_list_is_single_empty_block(&guard->else_list) ||
+         cf_list_is_single_empty_block(&guard->then_list);
+
+      bool accept = false;
+      if (depth == 0) {
+         accept = dominant * 5u > total * 4u ||
+                  (one_arm_empty && wrapped * 5u > total * 4u);
+      } else {
+         accept = minor <= 2u && dominant >= 8u &&
+                  dominant * 4u >= total * 3u;
+      }
+      if (!accept)
+         break;
+
+      wctx->dominant_guards[wctx->num_dominant_guards++] = &guard->cf_node;
+      cur_list = then_blocks >= else_blocks ? &guard->then_list
+                                            : &guard->else_list;
    }
-   if (!guard)
-      return NULL;
-
-   const unsigned then_blocks = count_cf_blocks(&guard->then_list);
-   const unsigned else_blocks = count_cf_blocks(&guard->else_list);
-   const unsigned dominant = MAX2(then_blocks, else_blocks);
-   const unsigned wrapped = then_blocks + else_blocks;
-   const bool one_arm_empty =
-      cf_list_is_single_empty_block(&guard->else_list) ||
-      cf_list_is_single_empty_block(&guard->then_list);
-
-   if (dominant * 5u > total * 4u ||
-       (one_arm_empty && wrapped * 5u > total * 4u))
-      return &guard->cf_node;
-
-   return NULL;
 }
 
 static float
@@ -461,7 +498,7 @@ execution_weight(nir_block *block, const void *data)
    }
    bool past_loop = false;
    for (nir_cf_node *node = block->cf_node.parent; node; node = node->parent) {
-      if (node == wctx->top_level_guard)
+      if (is_dominant_compute_guard(wctx, node))
          continue;
       if (node->type == nir_cf_node_loop) {
          weight *= 8.0f;
@@ -1348,7 +1385,7 @@ rewrite_cost_g17p(nir_def *def, const void *data)
    float weight = def_use_execution_weight(def, data);
    if (wctx && nir_def_instr(def)->type == nir_instr_type_phi &&
        is_branch(wctx->branches, nir_cf_node_prev(&block->cf_node)) &&
-       nir_cf_node_prev(&block->cf_node) != wctx->top_level_guard)
+       !is_dominant_compute_guard(wctx, nir_cf_node_prev(&block->cf_node)))
       weight /= 8.0f;
 
    return rewrite_cost_impl(def, true, true, true) * weight;
@@ -1376,7 +1413,7 @@ rewrite_cost_agx3c(nir_def *def, const void *data)
    float weight = agx3c_execution_weight(def, data);
    if (wctx && nir_def_instr(def)->type == nir_instr_type_phi &&
        is_branch(wctx->branches, nir_cf_node_prev(&block->cf_node)) &&
-       nir_cf_node_prev(&block->cf_node) != wctx->top_level_guard)
+       !is_dominant_compute_guard(wctx, nir_cf_node_prev(&block->cf_node)))
       weight /= 8.0f;
 
    return rewrite_cost_impl(def, true, true, true) * weight;
@@ -1620,10 +1657,203 @@ agx3_avoid_zero_hi_pack_impl(const nir_instr *instr, bool agx3b,
       allow_mixed_handles);
 }
 
+/* Match a uniform 32-bit single-bit or low-mask extraction whose results are
+ * exclusively compared against zero (feature-flag bitmask testing). */
+static bool
+match_bitmask_test_extract(const nir_alu_instr *alu, nir_def **word_out,
+                           unsigned *comp_out)
+{
+   if (alu->def.divergent || alu->def.bit_size != 32 ||
+       alu->def.num_components != 1 || list_is_empty(&alu->def.uses))
+      return false;
+
+   nir_scalar base = {0};
+   if (alu->op == nir_op_iand) {
+      int const_src = -1;
+      for (unsigned s = 0; s < 2; ++s) {
+         if (nir_src_is_const(alu->src[s].src)) {
+            const_src = (int)s;
+            break;
+         }
+      }
+      if (const_src < 0 || nir_src_is_const(alu->src[1 - const_src].src))
+         return false;
+      const uint32_t mask = (uint32_t)nir_src_comp_as_uint(
+         alu->src[const_src].src, alu->src[const_src].swizzle[0]);
+      if (mask == 0 || mask == UINT32_MAX ||
+          (mask > 0xffu && !util_is_power_of_two_nonzero(mask)))
+         return false;
+      base = nir_scalar_chase_movs(nir_scalar_resolved(
+         alu->src[1 - const_src].src.ssa, alu->src[1 - const_src].swizzle[0]));
+   } else if (alu->op == nir_op_ubfe || alu->op == nir_op_ubitfield_extract) {
+      if (!nir_src_is_const(alu->src[1].src) ||
+          !nir_src_is_const(alu->src[2].src))
+         return false;
+      const unsigned off = (unsigned)nir_src_comp_as_uint(
+         alu->src[1].src, alu->src[1].swizzle[0]);
+      const unsigned bits = (unsigned)nir_src_comp_as_uint(
+         alu->src[2].src, alu->src[2].swizzle[0]);
+      if (off >= 32 || bits != 1)
+         return false;
+      base = nir_scalar_chase_movs(
+         nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+   } else if (alu->op == nir_op_ushr) {
+      if (!nir_src_is_const(alu->src[1].src) ||
+          nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[0]) != 31)
+         return false;
+      base = nir_scalar_chase_movs(
+         nir_scalar_resolved(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+   } else {
+      return false;
+   }
+
+   if (!base.def || base.def->divergent || base.def->bit_size != 32 ||
+       nir_scalar_is_const(base))
+      return false;
+
+   /* Every use of the extracted bit/mask must be a scalar zero comparison. */
+   nir_foreach_use_including_if(use, &alu->def) {
+      if (nir_src_is_if(use))
+         return false;
+      nir_instr *parent = nir_src_use_instr(use);
+      if (parent->type != nir_instr_type_alu)
+         return false;
+      nir_alu_instr *cmp = nir_instr_as_alu(parent);
+      if ((cmp->op != nir_op_ine && cmp->op != nir_op_ieq) ||
+          cmp->def.divergent || cmp->def.bit_size != 1 ||
+          cmp->def.num_components != 1)
+         return false;
+      const unsigned other = use == &cmp->src[0].src ? 1 : 0;
+      if (!nir_src_is_const(cmp->src[other].src) ||
+          nir_src_comp_as_uint(cmp->src[other].src, cmp->src[other].swizzle[0]) !=
+             0)
+         return false;
+   }
+
+   *word_out = base.def;
+   *comp_out = base.comp;
+   return true;
+}
+
+static bool
+count_word_bitmask_tests_in_uses(const nir_def *root, unsigned root_comp,
+                                 const nir_def *cur, unsigned cur_comp,
+                                 unsigned depth, unsigned *count)
+{
+   nir_foreach_use(use, cur) {
+      nir_instr *parent = nir_src_use_instr(use);
+      if (parent->type != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *alu = nir_instr_as_alu(parent);
+      if (alu->op == nir_op_mov && depth == 0 && alu->def.num_components == 1 &&
+          alu->src[0].swizzle[0] == cur_comp) {
+         if (count_word_bitmask_tests_in_uses(root, root_comp, &alu->def, 0, 1,
+                                              count))
+            return true;
+         continue;
+      }
+      nir_def *w = NULL;
+      unsigned wc = 0;
+      if (match_bitmask_test_extract(alu, &w, &wc) &&
+          w == root && wc == root_comp) {
+         if (++(*count) >= 3u)
+            return true;
+      }
+   }
+   return false;
+}
+
+static bool
+word_has_multi_bitmask_tests(const nir_def *word, unsigned comp)
+{
+   unsigned count = 0;
+   return count_word_bitmask_tests_in_uses(word, comp, word, comp, 0, &count);
+}
+
+static bool
+is_reclaimed_bitmask_cmp(const nir_alu_instr *cmp)
+{
+   if ((cmp->op != nir_op_ine && cmp->op != nir_op_ieq) ||
+       cmp->def.divergent || cmp->def.bit_size != 1 ||
+       cmp->def.num_components != 1)
+      return false;
+
+   for (unsigned s = 0; s < 2; ++s) {
+      if (!nir_src_is_const(cmp->src[s].src) ||
+          nir_src_comp_as_uint(cmp->src[s].src, cmp->src[s].swizzle[0]) != 0)
+         continue;
+      const nir_instr *other = nir_def_instr(cmp->src[1 - s].src.ssa);
+      if (other->type != nir_instr_type_alu)
+         return false;
+      nir_def *word = NULL;
+      unsigned comp = 0;
+      if (match_bitmask_test_extract(nir_instr_as_alu(other), &word, &comp) &&
+          word_has_multi_bitmask_tests(word, comp))
+         return true;
+   }
+   return false;
+}
+
+static bool
+is_reclaimed_bitmask_instr(const nir_instr *instr, const void *data)
+{
+   const struct preamble_weight_ctx *wctx = data;
+   if (!wctx || !wctx->reclaim_bitmask_flags ||
+       instr->type != nir_instr_type_alu)
+      return false;
+
+   const nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_iand:
+   case nir_op_ubfe:
+   case nir_op_ubitfield_extract:
+   case nir_op_ushr: {
+      nir_def *word = NULL;
+      unsigned comp = 0;
+      return match_bitmask_test_extract(alu, &word, &comp) &&
+             word_has_multi_bitmask_tests(word, comp);
+   }
+   case nir_op_ine:
+   case nir_op_ieq:
+      return is_reclaimed_bitmask_cmp(alu);
+   case nir_op_inot: {
+      if (alu->def.divergent || alu->def.bit_size != 1 ||
+          alu->def.num_components != 1)
+         return false;
+      const nir_instr *src_i = nir_def_instr(alu->src[0].src.ssa);
+      return src_i->type == nir_instr_type_alu &&
+             is_reclaimed_bitmask_cmp(nir_instr_as_alu(src_i));
+   }
+   default:
+      return false;
+   }
+}
+
+static unsigned
+count_reclaimable_bitmask_flags(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   unsigned count = 0;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         const nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if ((alu->op == nir_op_ine || alu->op == nir_op_ieq) &&
+             is_reclaimed_bitmask_cmp(alu)) {
+            if (++count >= 6u)
+               return count;
+         }
+      }
+   }
+   return count;
+}
+
 static bool
 agx3c_avoid_zero_hi_pack(const nir_instr *instr, const void *data)
 {
    return is_reduced_bound(instr) ||
+          is_reclaimed_bitmask_instr(instr, data) ||
           agx3_avoid_zero_hi_pack_impl(instr, false, true);
 }
 
@@ -1638,6 +1868,7 @@ static bool
 agx3b_avoid_instr(const nir_instr *instr, const void *data)
 {
    return is_reduced_bound(instr) ||
+          is_reclaimed_bitmask_instr(instr, data) ||
           keep_half_loop_operand_in_registers(instr, data) ||
           agx3_avoid_zero_hi_pack_impl(instr, true, false);
 }
@@ -3634,10 +3865,13 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
       }
       branches = surviving_branches(nir, &options, sizes, flatten);
       weight_ctx.branches = branches;
-      weight_ctx.top_level_guard = find_top_level_compute_guard(nir);
+      find_dominant_compute_guards(nir, &weight_ctx);
       weight_ctx.min_weight = min_execution_weight(nir);
       weight_ctx.loop_branch_cost = agx_profile_loop_branch_cost(nir);
       options.cb_data = &weight_ctx;
+      if (count_reclaimable_bitmask_flags(nir) >= 6u &&
+          free_preamble_halves(nir, &options, sizes) < 16u)
+         weight_ctx.reclaim_bitmask_flags = true;
    } else if (agx3c) {
       /* Match AGX3B general uniform capacity (500 halves for fragment,
        * reserving the trailing 12 halves below 512 for the fragment epilog
@@ -3672,10 +3906,13 @@ agx_nir_opt_preamble_capped(nir_shader *nir, unsigned *sizes, bool g17p,
                               nir_metadata_block_index);
          branches = surviving_branches(nir, &options, sizes, flatten);
          weight_ctx.branches = branches;
-         weight_ctx.top_level_guard = find_top_level_compute_guard(nir);
+         find_dominant_compute_guards(nir, &weight_ctx);
          weight_ctx.min_weight = min_execution_weight(nir);
          weight_ctx.loop_branch_cost = agx_profile_loop_branch_cost(nir);
          options.cb_data = &weight_ctx;
+         if (count_reclaimable_bitmask_flags(nir) >= 6u &&
+             free_preamble_halves(nir, &options, sizes) < 16u)
+            weight_ctx.reclaim_bitmask_flags = true;
       }
    }
    bool speculative = false;
