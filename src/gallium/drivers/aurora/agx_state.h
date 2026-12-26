@@ -953,6 +953,19 @@ struct agx_batch {
     */
    bool incoherent_writes;
 
+   /* On native AGX3, end of the trailing CDM barrier emitted by the last
+    * compute dispatch in this batch, and end of that barrier once upgraded
+    * in place to a full memory-scoped visibility flush.
+    */
+   uint8_t *cdm_barrier_end;
+   uint8_t *cdm_strong_barrier_end;
+
+   /* If true, agx_memory_barrier() kept this active compute batch open for
+    * in-stream compute ordering; switching to a graphics batch must flush it
+    * before recording render work.
+    */
+   bool cdm_kept_barrier;
+
    /* If true, a compute dispatch in this batch accesses a query BO. */
    bool query_access;
 

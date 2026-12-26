@@ -515,12 +515,35 @@ test_buffers(struct pipe_context *pctx, struct pipe_screen *screen,
    expect("query buffer", "input vertices", value, vertices);
 
    /* 16 bytes at a time, then 4 */
+   struct agx_context *ctx = agx_context(pctx);
    const uint32_t clear[] = {0x01020304, 0x05060708};
-   pctx->clear_buffer(pctx, buf, 0, sizeof(data), &clear[0], 4);
-   pctx->clear_buffer(pctx, buf, 4, 8, &clear[1], 4);
-   pipe_buffer_read(pctx, buf, 0, sizeof(data), data);
-   for (unsigned i = 0; i < ARRAY_SIZE(data); ++i)
-      expect("clear of a buffer", "word", data[i], clear[i == 1 || i == 2]);
+   if (agx_precomp_launchable(ctx, LIBAGX_FILL_UINT4) &&
+       agx_precomp_launchable(ctx, LIBAGX_FILL)) {
+      pctx->flush(pctx, NULL, 0);
+      pctx->clear_buffer(pctx, buf, 0, sizeof(data), &clear[0], 4);
+      pctx->clear_buffer(pctx, buf, 4, 8, &clear[1], 4);
+      struct agx_batch *b = ctx->batch;
+      expect("clear of a buffer", "batch accepted",
+             b && agx_batch_is_compute(b) && !b->native_rejected, 1);
+      expect("clear of a buffer", "gpu dispatches",
+             b ? util_dynarray_num_elements(&b->cdm_dispatch,
+                                            struct agx_cdm_dispatch)
+               : 0,
+             2);
+      /* Unaligned clears still fall back cleanly to the CPU path. */
+      const uint8_t byte_clear = 0x5a;
+      pctx->clear_buffer(pctx, buf, 1, 2, &byte_clear, 1);
+      uint8_t bytes[4] = {0};
+      pipe_buffer_read(pctx, buf, 0, sizeof(bytes), bytes);
+      expect("unaligned clear of a buffer", "byte 1", bytes[1], byte_clear);
+      expect("unaligned clear of a buffer", "byte 2", bytes[2], byte_clear);
+   } else {
+      pctx->clear_buffer(pctx, buf, 0, sizeof(data), &clear[0], 4);
+      pctx->clear_buffer(pctx, buf, 4, 8, &clear[1], 4);
+      pipe_buffer_read(pctx, buf, 0, sizeof(data), data);
+      for (unsigned i = 0; i < ARRAY_SIZE(data); ++i)
+         expect("clear of a buffer", "word", data[i], clear[i == 1 || i == 2]);
+   }
 
    pipe_resource_reference(&buf, NULL);
 }
