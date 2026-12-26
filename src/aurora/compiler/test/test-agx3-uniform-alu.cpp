@@ -3246,8 +3246,13 @@ TEST(AGX3UniformALU, M5NativeUniformBranchWitnesses)
    EXPECT_EQ(std::memcmp(out, uniform_zero, length), 0);
    EXPECT_FALSE(agx3_cf_icmp_uniform_imm(AGX_ISA_ENCODING_AGX3C,
       AGX3_CF_ICOND_EQ, 0, 9, 0, out, &length));
-   EXPECT_FALSE(agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3C,
+   /* AGX3C icmp encodes 9-bit uniform indices (0..510 even); 512 is out of range. */
+   EXPECT_TRUE(agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3C,
       AGX3_CF_ICOND_EQ, 0, 4, 256, {false,false}, out, &length));
+   EXPECT_TRUE(agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3C,
+      AGX3_CF_ICOND_EQ, 0, 4, 510, {false,false}, out, &length));
+   EXPECT_FALSE(agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3C,
+      AGX3_CF_ICOND_EQ, 0, 4, 512, {false,false}, out, &length));
 }
 
 TEST(AGX3UniformALU, M5IntegerSelectPromotesConstantAndCanonicalizesUniformCmp)

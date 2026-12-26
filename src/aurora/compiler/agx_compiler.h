@@ -2256,7 +2256,7 @@ agx_fcmpsel_is_tied_minmax(const agx_instr *I)
 static inline bool
 agx3b_cf_uniform_minifloat(enum agx_isa_encoding enc, const agx_instr *I)
 {
-   if (enc != AGX_ISA_ENCODING_AGX3B || I->nr_srcs != 2 ||
+   if (!agx_isa_is_agx3(enc) || I->nr_srcs != 2 ||
        (I->op != AGX_OPCODE_IF_FCMP && I->op != AGX_OPCODE_WHILE_FCMP &&
         I->op != AGX_OPCODE_BREAK_IF_FCMP))
       return false;

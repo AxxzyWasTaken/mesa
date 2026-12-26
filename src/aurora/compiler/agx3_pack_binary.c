@@ -9373,10 +9373,9 @@ agx3_cf_imm8(agx_index src)
 static bool
 agx3_cf_uniform32(enum agx_isa_encoding enc, agx_index src)
 {
-   const unsigned limit = enc == AGX_ISA_ENCODING_AGX3B ? 512 : 256;
-   return src.type == AGX_INDEX_UNIFORM && src.size == AGX_SIZE_32 &&
-          agx_channels(src) == 1 && !(src.value & 1) && src.value < limit &&
-          !src.abs && !src.neg;
+   return agx_isa_is_agx3(enc) && src.type == AGX_INDEX_UNIFORM &&
+          src.size == AGX_SIZE_32 && agx_channels(src) == 1 &&
+          !(src.value & 1) && src.value < 512 && !src.abs && !src.neg;
 }
 
 /* Emit the compare half of a fused AGX IR control-flow instruction. The flag
@@ -9686,8 +9685,8 @@ agx3_emit_cf_compare(struct util_dynarray *emission, enum agx_isa_encoding enc,
       return (!emission || agx3_append(emission, bytes, len));
    }
 
-   /* AGX3B 32-bit float register against an aligned 32-bit uniform (u0..u510). */
-   if (is_float && enc == AGX_ISA_ENCODING_AGX3B &&
+   /* AGX3 32-bit float register against an aligned 32-bit uniform (u0..u510). */
+   if (is_float && agx_isa_is_agx3(enc) &&
        agx3_cf_reg32(I->src[0]) && agx_channels(I->src[0]) == 1 &&
        !I->src[0].kill && !(I->src[0].cache && I->src[0].discard) &&
        I->src[1].type == AGX_INDEX_UNIFORM &&

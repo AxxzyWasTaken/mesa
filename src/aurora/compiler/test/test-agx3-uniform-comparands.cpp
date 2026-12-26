@@ -212,7 +212,7 @@ TEST_F(AGX3UniformComparands, UniformMinifloatFallbacks)
    };
 
    const auto enc = AGX_ISA_ENCODING_AGX3B;
-   check(AGX_ISA_ENCODING_AGX3C, false, u, imm);
+   check(AGX_ISA_ENCODING_AGX3C, true, u, imm);
    check(enc, true, u, agx_zero());
    check(enc, false, agx_uniform(13, AGX_SIZE_32), imm);
    check(enc, false, agx_uniform(12, AGX_SIZE_16), imm);
@@ -1731,7 +1731,8 @@ TEST_F(AGX3UniformComparands, Agx3BCfFcmpKeepsCanonicalizesAndPacksUniform32)
       EXPECT_EQ(if_mod->src[1].type, AGX_INDEX_NORMAL);
    }
 
-   /* Preamble and AGX3C keep materializing IF_FCMP uniforms to GPR. */
+   /* Preamble keeps materializing IF_FCMP uniforms to GPR; non-preamble AGX3C
+    * retains aligned 32-bit uniforms (u0..u510). */
    {
       agx_builder *b = builder(AGX_ISA_ENCODING_AGX3B, MESA_SHADER_COMPUTE);
       key.dev.chip = AGX_CHIP_G17P;
@@ -1748,10 +1749,60 @@ TEST_F(AGX3UniformComparands, Agx3BCfFcmpKeepsCanonicalizesAndPacksUniform32)
       key.dev.chip = AGX_CHIP_G17S;
       agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
       agx_instr *if_c =
-         agx_if_fcmp(b, x, agx_uniform(12, AGX_SIZE_32), 1, AGX_FCOND_LT,
+         agx_if_fcmp(b, x, agx_uniform(300, AGX_SIZE_32), 1, AGX_FCOND_LT,
                      false, NULL);
       agx_lower_uniform_sources(b->shader);
-      EXPECT_EQ(if_c->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(if_c->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(if_c->src[1].value, 300u);
+   }
+
+   /* Verify AGX3C encoding + AGX3D transcoding of high-bank (u256..u510)
+    * icmp/fcmp uniform compares, including uniform-vs-minifloat and 8-slot waits. */
+   {
+      auto check_cf_transcode = [&](const uint8_t *bytes, uint8_t len,
+                                    enum agx3_mnemonic mn) {
+         ASSERT_GT(len, 0u);
+         uint64_t fc[AGX3_MAX_FIELDS] = {};
+         ASSERT_GE(agx3_decode(&agx3c_table, bytes, len, mn, fc), 0);
+         struct util_dynarray bin;
+         util_dynarray_init(&bin, NULL);
+         memcpy(util_dynarray_grow_bytes(&bin, 1, len), bytes, len);
+         const char *why = nullptr;
+         unsigned fail_off = 0;
+         EXPECT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << (why ? why : "unknown");
+         uint64_t fd[AGX3_MAX_FIELDS] = {};
+         ASSERT_GE(agx3_decode(&agx3d_table, (const uint8_t *)bin.data, bin.size,
+                               mn, fd),
+                   0);
+         util_dynarray_fini(&bin);
+      };
+
+      uint8_t out[AGX3_CF_MAX_LENGTH], len = 0;
+      const struct agx3_cf_source_hints hint = {true, false};
+      for (uint16_t u : {(uint16_t)12, (uint16_t)256, (uint16_t)510}) {
+         for (uint16_t w : {(uint16_t)0x0, (uint16_t)0x80, (uint16_t)0xa5}) {
+            ASSERT_TRUE(agx3_cf_icmp_reg_uniform32_wait(
+               AGX_ISA_ENCODING_AGX3C, AGX3_CF_ICOND_ULT, 0, 4, u, hint, w,
+               out, &len));
+            check_cf_transcode(out, len, AGX3_MN_icmp);
+
+            ASSERT_TRUE(agx3_cf_icmp_uniform_imm_wait(
+               AGX_ISA_ENCODING_AGX3C, AGX3_CF_ICOND_EQ, 0, u, 7, w, out,
+               &len));
+            check_cf_transcode(out, len, AGX3_MN_icmp);
+
+            ASSERT_TRUE(agx3_cf_fcmp_reg_uniform32_wait(
+               AGX_ISA_ENCODING_AGX3C, AGX3_CF_FCOND_LT, true, 0, 4, u, hint,
+               w, out, &len));
+            check_cf_transcode(out, len, AGX3_MN_fcmp);
+
+            ASSERT_TRUE(agx3_cf_fcmp_uniform32_imm_wait(
+               AGX_ISA_ENCODING_AGX3C, AGX3_CF_FCOND_GT, false, 0, u, 0x3c, w,
+               out, &len));
+            check_cf_transcode(out, len, AGX3_MN_fcmp);
+         }
+      }
    }
 
    /* End-to-end AGX3B binary pack of IF_FCMP with upper-bank uniform u300. */
