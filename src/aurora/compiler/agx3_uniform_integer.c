@@ -50,13 +50,15 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
       src[1] = tmp;
    }
    if (m5 && mad) {
-      /* Native full-width endpoints: R/U/U (cs_loop, ld_constant) and
-       * U/R/R (sr_ids). Keep absent/immediate C and narrow operands closed. */
-      const bool uniform_first = src[2].kind == AGX3_UI_REGISTER;
-      if ((src[0].kind == AGX3_UI_UNIFORM) != uniform_first) {
-         struct agx3_uniform_integer_src tmp = src[0];
-         src[0] = src[1];
-         src[1] = tmp;
+      /* Preserve R/R/U (uniform addend only); for uniform multiplier forms
+       * canonicalize U/R/R and R/U/U (or R/U/#0). */
+      if (src[0].kind == AGX3_UI_UNIFORM || src[1].kind == AGX3_UI_UNIFORM) {
+         const bool uniform_first = src[2].kind == AGX3_UI_REGISTER;
+         if ((src[0].kind == AGX3_UI_UNIFORM) != uniform_first) {
+            struct agx3_uniform_integer_src tmp = src[0];
+            src[0] = src[1];
+            src[1] = tmp;
+         }
       }
    }
 
@@ -115,7 +117,7 @@ agx3_uniform_integer_encode(enum agx_isa_encoding encoding,
       }
    }
    if (d->shift)
-      FIELD(54, d->shift);
+      FIELD(m5 ? 55 : 54, d->shift);
    if (m5) {
       if (bitwise) {
          const unsigned table =

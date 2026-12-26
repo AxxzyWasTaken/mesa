@@ -728,19 +728,25 @@ constant_use_accepts_uniform(agx_context *ctx, const agx_instr *I, unsigned s,
        agx3c_float_accepts_uniform(ctx, I, s, uniform, size))
       return true;
 
-   /* On AGX3C (M5/M6), leave BITOP constant promotion to the late round so
-    * bitwise immediates do not displace low (<256) uniform slots ahead of
-    * agx_lower_uniform_sources(). Real UBO/push uniforms still stay native. */
+   /* On AGX3C (M5/M6), leave BITOP and newly enabled 16-bit/shifted/U-R/
+    * R*R+U/R*U+#0 integer constant promotion to the late round so they do not
+    * displace low (<256) uniform slots ahead of agx_lower_uniform_sources().
+    * Real UBO/push uniforms still stay native. */
    if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-       I->op == AGX_OPCODE_BITOP && has_late_round(ctx))
+       ((I->op == AGX_OPCODE_BITOP && has_late_round(ctx)) ||
+        ((I->op == AGX_OPCODE_IADD || I->op == AGX_OPCODE_IMAD) &&
+         (size == AGX_SIZE_16 || I->shift ||
+          (I->op == AGX_OPCODE_IADD && I->src[1].neg && s == 0) ||
+          (I->op == AGX_OPCODE_IMAD &&
+           (s == 2 || (I->nr_srcs == 3 &&
+                       I->src[2].type == AGX_INDEX_IMMEDIATE)))))))
       return false;
 
    return agx3_integer_accepts_uniform(ctx, I, s, uniform, size);
 }
 
 /* The native R/U/U (AGX3C) and U/R/U (AGX3B) IMADD endpoints can promote two
- * constants together. Only AGX3B can also promote the addend alone when
- * both multipliers stay in registers. */
+ * constants together. */
 static bool
 agx3_constant_mad_pair(agx_context *ctx, const agx_instr *I,
                        const BITSET_WORD *is_immediate, unsigned uniform,
@@ -748,6 +754,8 @@ agx3_constant_mad_pair(agx_context *ctx, const agx_instr *I,
 {
    if (!agx_encoding_is_agx3(ctx->key->dev.encoding) || ctx->is_preamble ||
        I->op != AGX_OPCODE_IMAD || I->nr_srcs != 3 || uniform > 508 ||
+       (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
+        I->dest[0].size == AGX_SIZE_16) ||
        I->src[0].type != AGX_INDEX_NORMAL ||
        I->src[1].type != AGX_INDEX_NORMAL ||
        I->src[2].type != AGX_INDEX_NORMAL ||
@@ -1192,9 +1200,10 @@ late_agx3_float_use(agx_context *ctx, const agx_instr *I, unsigned s,
                     unsigned uniform, enum agx_size size, bool block_in_loop)
 {
    if (I->op == AGX_OPCODE_BITOP || I->op == AGX_OPCODE_IADD ||
+       (I->op == AGX_OPCODE_IMAD &&
+        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C || s == 2)) ||
        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
-        ((I->op == AGX_OPCODE_IMAD && s == 2) ||
-         I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
+        (I->op == AGX_OPCODE_BFI || I->op == AGX_OPCODE_BFEIL ||
          I->op == AGX_OPCODE_ASR)))
       return agx3_integer_accepts_uniform(ctx, I, s, uniform, size);
 
