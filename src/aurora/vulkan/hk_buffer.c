@@ -237,6 +237,25 @@ hk_sparse_address_is_sparse(struct hk_device *dev, uint64_t address)
    return sparse;
 }
 
+bool
+hk_sparse_address_covers(struct hk_device *dev, uint64_t address,
+                         uint64_t size, bool tail)
+{
+   if (!__atomic_load_n(&dev->sparse_buffers.count, __ATOMIC_ACQUIRE))
+      return false;
+
+   bool covered = false;
+   u_rwlock_rdlock(&dev->sparse_buffers.lock);
+   const struct hk_buffer *buffer = hk_sparse_buffer_at_locked(dev, address);
+   if (buffer) {
+      const uint64_t off = address - buffer->va->addr;
+      covered = tail || size == VK_WHOLE_SIZE ||
+                size <= buffer->vk.size - off;
+   }
+   u_rwlock_rdunlock(&dev->sparse_buffers.lock);
+   return covered;
+}
+
 static bool
 hk_buffer_in_sparse_list(const struct hk_buffer *buffer)
 {
@@ -967,10 +986,6 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
       hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
       return "no_independent_map";
    }
-   if (!buffer->va_bind_tracked || buffer->vk.create_flags) {
-      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
-      return buffer->vk.create_flags ? "create_flags" : "untracked_binding";
-   }
    if (!mem->bo || !mem->bo->va || !mem->vk.size ||
        mem->vk.size > mem->bo->size || offset > mem->vk.size ||
        buffer->vk.size > mem->vk.size - offset ||
@@ -978,12 +993,20 @@ hk_cover_note_buffer_bind(struct hk_device *dev, struct hk_buffer *buffer,
       hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
       return "allocation_bounds";
    }
+   if (buffer->va) {
+      hk_cover_note_write(mem, HK_COVER_WRITE_BIND);
+      return buffer->vk.create_flags ? "create_flags" : "untracked_binding";
+   }
 
    const struct hk_physical_device *pdev = hk_device_physical(dev);
-   const char *reject = !pdev || mem->vk.memory_type_index >= pdev->mem_type_count
-      ? "memory_type"
-      : hk_cover_memory_reject(mem,
-           pdev->mem_types[mem->vk.memory_type_index].propertyFlags);
+   const char *reject = NULL;
+   if (!buffer->va_bind_tracked || buffer->vk.create_flags)
+      reject = buffer->vk.create_flags ? "create_flags" : "untracked_binding";
+   else if (!pdev || mem->vk.memory_type_index >= pdev->mem_type_count)
+      reject = "memory_type";
+   else
+      reject = hk_cover_memory_reject(
+         mem, pdev->mem_types[mem->vk.memory_type_index].propertyFlags);
    const VkBufferUsageFlags2 usage = buffer->vk.usage;
    const VkBufferUsageFlags2 allowed =
       VK_BUFFER_USAGE_2_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_2_INDEX_BUFFER_BIT |

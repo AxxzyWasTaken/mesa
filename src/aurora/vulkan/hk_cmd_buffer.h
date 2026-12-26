@@ -12218,7 +12218,7 @@ bool hk_agx3_decompress_image_level(struct hk_cmd_buffer *cmd,
 VkBuffer hk_address_range_buffer(struct hk_cmd_buffer *cmd, uint64_t address,
                                  uint64_t size_B,
                                  VkAddressCommandFlagsKHR flags,
-                                 uint64_t *offset_B);
+                                 uint64_t *offset_B, bool writes);
 
 /* Folds a VkMemoryRangeBarriersInfoKHR into buffer barriers; see
  * hk_cmd_buffer.c. */

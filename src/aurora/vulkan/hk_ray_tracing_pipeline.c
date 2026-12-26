@@ -7212,7 +7212,7 @@ hk_compile_ray_tracing_pipeline(
  * megakernel (or, on G17P and M5, per-raygen kernels) and retained library NIR
  * have a different layout and lifetime. */
 #define HK_RT_BINARY_MAGIC   0x42524b48u
-#define HK_RT_BINARY_VERSION 2u
+#define HK_RT_BINARY_VERSION 3u
 
 /* What an RT binary carries after the stage NIR. */
 enum hk_rt_binary_executable {
@@ -7436,6 +7436,7 @@ hk_rt_binary_serialize(struct hk_device *dev,
    blob_write_bytes(blob, &pipeline->stack_sizes,
                     sizeof(pipeline->stack_sizes));
    blob_write_uint32(blob, pipeline->stack_size);
+   blob_write_uint32(blob, pipeline->cover_no_physical_writes ? 1u : 0u);
    blob_write_bytes(blob, pipeline->groups,
                     pipeline->group_count * sizeof(pipeline->groups[0]));
    for (uint32_t i = 0; i < pipeline->stage_count; ++i) {
@@ -7723,6 +7724,7 @@ hk_rt_binary_load(struct hk_device *dev, struct hk_ray_tracing_pipeline *pipelin
    blob_copy_bytes(&blob, &pipeline->stack_sizes,
                    sizeof(pipeline->stack_sizes));
    pipeline->stack_size = blob_read_uint32(&blob);
+   pipeline->cover_no_physical_writes = (blob_read_uint32(&blob) & 1u) != 0;
    pipeline->stages = calloc(stages, sizeof(pipeline->stages[0]));
    pipeline->groups = calloc(groups, sizeof(pipeline->groups[0]));
    if ((stages && !pipeline->stages) || (groups && !pipeline->groups)) {
@@ -8092,9 +8094,16 @@ hk_create_ray_tracing_pipeline(
    if (result != VK_SUCCESS)
       goto fail;
 
-   for (uint32_t i = 0; i < pipeline->stage_count; i++)
+   bool no_phys_writes = pipeline->stage_count > 0;
+   for (uint32_t i = 0; i < pipeline->stage_count; i++) {
       pipeline->base.stages |= mesa_to_vk_shader_stage(
          pipeline->stages[i]->nir->info.stage);
+      if (no_phys_writes &&
+          (!pipeline->stages[i]->nir ||
+           !hk_nir_cover_no_physical_writes(pipeline->stages[i]->nir)))
+         no_phys_writes = false;
+   }
+   pipeline->cover_no_physical_writes = no_phys_writes;
 
    /* A library is a container of stages and groups; it is never executable and
     * compiling a megakernel for it would be wasted work. */

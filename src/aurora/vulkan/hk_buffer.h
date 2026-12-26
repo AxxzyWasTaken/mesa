@@ -419,6 +419,8 @@ bool hk_sparse_residency_overlaps(struct hk_device *dev, uint64_t address,
  * outlives every command recorded with that address. */
 const struct hk_buffer *hk_sparse_buffer_at(struct hk_device *dev,
                                             uint64_t address);
+bool hk_sparse_address_covers(struct hk_device *dev, uint64_t address,
+                              uint64_t size, bool tail);
 
 /* The end address of the VkBuffer with a descriptor buffer usage that contains
  * `address`, or 0. */

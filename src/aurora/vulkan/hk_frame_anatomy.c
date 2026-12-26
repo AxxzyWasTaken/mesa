@@ -1045,6 +1045,7 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                          hk_fa_position_op(ops[3]));
          }
       } else {
+         bool bda_miss = !strcmp(cover_miss, "gpu_written(bda)");
          HK_FA_APPEND(" cover_miss=%s", cover_miss);
          if (detail && detail->text[0] && vs && hk_fa_first_vs_miss(fa, vs)) {
             const struct hk_cover_draw *d = &cs->cover_draw;
@@ -1060,6 +1061,10 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                struct hk_cover_copy_note copy = hk_cover_copy_detail(
                   inputs[i].mem, inputs[i].offset, inputs[i].size);
                if (copy.reason) {
+                  if (!strcmp(copy.reason, "gpu_written(bda)") ||
+                      (copy.src_reason &&
+                       !strcmp(copy.src_reason, "gpu_written(bda)")))
+                     bda_miss = true;
                   HK_FA_APPEND(" copy_size=%" PRIu64 " same_cmdbuf=%u src_reject=%s",
                                copy.size, copy.owner == (uintptr_t)cs->cmd, copy.reason);
                   if (copy.src_copy_size)
@@ -1069,6 +1074,12 @@ hk_frame_anatomy_render(struct hk_frame_anatomy_submit *s,
                   break;
                }
             }
+         }
+         if (bda_miss) {
+            const uint32_t phys = __atomic_load_n(
+               &dev->cover_physical_writes_causes, __ATOMIC_RELAXED);
+            if (phys)
+               HK_FA_APPEND(" phys_causes=0x%x", phys);
          }
       }
    }

@@ -43062,13 +43062,14 @@ hk_CmdBindTransformFeedbackBuffers2EXT(
    struct hk_graphics_state *gfx = &cmd->state.gfx;
 
    hk_cmd_mark_gfx_used(cmd);
-   /* Address-only XFB bindings have no VkBuffer destination to latch. */
-   if (bindingCount)
-      p_atomic_set(&dev->cover_physical_writes, true);
    for (uint32_t i = 0; i < bindingCount; i++) {
+      const VkDeviceAddressRangeKHR *r = &pBindingInfos[i].addressRange;
+      if (r->address && r->size) {
+         hk_cover_address_write_ex(dev, r->address, r->size, false, false,
+                                   HK_COVER_PHYS_XFB);
+      }
       gfx->xfb[firstBinding + i] =
-         hk_address_command_range(dev, &pBindingInfos[i].addressRange,
-                                  pBindingInfos[i].addressFlags, false);
+         hk_address_command_range(dev, r, pBindingInfos[i].addressFlags, false);
    }
 }
 
@@ -43124,8 +43125,17 @@ hk_CmdEndTransformFeedback2EXT(
    hk_xfb_counter_range_addrs(firstCounterRange, counterRangeCount,
                               pCounterInfos, addrs);
    hk_note_xfb_counter_addrs_qcopy(cmd, counterRangeCount, addrs);
-   if (pCounterInfos && counterRangeCount)
-      p_atomic_set(&hk_cmd_buffer_device(cmd)->cover_physical_writes, true);
+   if (pCounterInfos) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      for (uint32_t i = 0; i < counterRangeCount; ++i) {
+         if (addrs[i]) {
+            const uint64_t sz =
+               MAX2(pCounterInfos[i].addressRange.size, sizeof(uint32_t));
+            hk_cover_address_write_ex(dev, addrs[i], sz, false, false,
+                                      HK_COVER_PHYS_XFB);
+         }
+      }
+   }
    hk_begin_end_xfb(commandBuffer, firstCounterRange, counterRangeCount, addrs,
                     false);
 }

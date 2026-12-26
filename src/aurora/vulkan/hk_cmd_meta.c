@@ -15633,7 +15633,7 @@ hk_CmdWriteBufferMarker2AMD(VkCommandBuffer commandBuffer,
 VkBuffer
 hk_address_range_buffer(struct hk_cmd_buffer *cmd, uint64_t address,
                         uint64_t size_B, VkAddressCommandFlagsKHR flags,
-                        uint64_t *offset_B)
+                        uint64_t *offset_B, bool writes)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
 
@@ -15673,8 +15673,10 @@ hk_address_range_buffer(struct hk_cmd_buffer *cmd, uint64_t address,
 
    VK_FROM_HANDLE(hk_buffer, buffer, handle);
    buffer->vk.device_address = address;
-   /* Raw address commands can bypass a VkBuffer destination entirely. */
-   p_atomic_set(&dev->cover_physical_writes, true);
+   if (writes) {
+      hk_cover_address_write_ex(dev, address, size_B, size_B == 0, false,
+                                HK_COVER_PHYS_COPY_MEM);
+   }
    buffer->raw_addr_wrapper = true;
    return handle;
 }
@@ -15697,9 +15699,11 @@ hk_CmdCopyMemoryKHR(VkCommandBuffer commandBuffer,
 
       uint64_t src_off, dst_off;
       VkBuffer src = hk_address_range_buffer(
-         cmd, region->srcRange.address, size_B, region->srcFlags, &src_off);
+         cmd, region->srcRange.address, size_B, region->srcFlags, &src_off,
+         false);
       VkBuffer dst = hk_address_range_buffer(
-         cmd, region->dstRange.address, size_B, region->dstFlags, &dst_off);
+         cmd, region->dstRange.address, size_B, region->dstFlags, &dst_off,
+         true);
       if (src == VK_NULL_HANDLE || dst == VK_NULL_HANDLE)
          return;
 
@@ -15722,13 +15726,13 @@ hk_CmdCopyMemoryKHR(VkCommandBuffer commandBuffer,
 
 static bool
 hk_memory_image_region(struct hk_cmd_buffer *cmd,
-                       const VkDeviceMemoryImageCopyKHR *region,
+                       const VkDeviceMemoryImageCopyKHR *region, bool writes,
                        VkBuffer *buffer, VkBufferImageCopy2 *copy)
 {
    uint64_t offset_B;
    *buffer = hk_address_range_buffer(cmd, region->addressRange.address,
                                      region->addressRange.size,
-                                     region->addressFlags, &offset_B);
+                                     region->addressFlags, &offset_B, writes);
    *copy = (VkBufferImageCopy2){
       .sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2,
       .bufferOffset = offset_B,
@@ -15752,7 +15756,7 @@ hk_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer,
       const VkDeviceMemoryImageCopyKHR *region = &pCopyMemoryInfo->pRegions[r];
       VkBuffer src;
       VkBufferImageCopy2 copy;
-      if (!hk_memory_image_region(cmd, region, &src, &copy))
+      if (!hk_memory_image_region(cmd, region, false, &src, &copy))
          return;
 
       const VkCopyBufferToImageInfo2 info = {
@@ -15778,7 +15782,7 @@ hk_CmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer,
       const VkDeviceMemoryImageCopyKHR *region = &pCopyMemoryInfo->pRegions[r];
       VkBuffer dst;
       VkBufferImageCopy2 copy;
-      if (!hk_memory_image_region(cmd, region, &dst, &copy))
+      if (!hk_memory_image_region(cmd, region, true, &dst, &copy))
          return;
 
       const VkCopyImageToBufferInfo2 info = {
@@ -15806,7 +15810,8 @@ hk_CmdFillMemoryKHR(VkCommandBuffer commandBuffer,
 
    uint64_t offset_B;
    VkBuffer dst = hk_address_range_buffer(cmd, pDstRange->address,
-                                          pDstRange->size, dstFlags, &offset_B);
+                                          pDstRange->size, dstFlags, &offset_B,
+                                          true);
    if (dst != VK_NULL_HANDLE)
       hk_CmdFillBuffer(commandBuffer, dst, offset_B, pDstRange->size, data);
 }
@@ -15826,7 +15831,7 @@ hk_CmdUpdateMemoryKHR(VkCommandBuffer commandBuffer,
    uint64_t offset_B;
    VkBuffer dst = hk_address_range_buffer(cmd, pDstRange->address,
                                           MAX2(pDstRange->size, dataSize),
-                                          dstFlags, &offset_B);
+                                          dstFlags, &offset_B, true);
    if (dst != VK_NULL_HANDLE)
       hk_CmdUpdateBuffer(commandBuffer, dst, offset_B, dataSize, pData);
 }

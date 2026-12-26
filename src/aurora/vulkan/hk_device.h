@@ -236,6 +236,7 @@ struct hk_device {
    /* Sticky across queues and recordings, including cached shaders. */
    uint32_t cover_shadow_bytes; /* Atomic, including pending copies. */
    bool cover_physical_writes;
+   uint32_t cover_physical_writes_causes; /* Atomic bitmask of hk_cover_phys_cause. */
    bool cover_notes; /* Explicit frame anatomy notes only. */
    /* Monotonic atomic counter incremented whenever a tracked image transitions
     * has_va_alias 0 -> 1 (overlapping image/buffer bind, untracked/sparse bind

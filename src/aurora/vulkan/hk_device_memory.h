@@ -41,6 +41,15 @@ struct hk_memory_shader_reach {
    } ranges[HK_MEMORY_SHADER_RANGES];
 };
 
+enum hk_cover_phys_cause {
+   HK_COVER_PHYS_SHADER     = 1u << 0,
+   HK_COVER_PHYS_TRACE_RAYS = 1u << 1,
+   HK_COVER_PHYS_AS         = 1u << 2,
+   HK_COVER_PHYS_DESC       = 1u << 3,
+   HK_COVER_PHYS_XFB        = 1u << 4,
+   HK_COVER_PHYS_COPY_MEM   = 1u << 5,
+};
+
 enum hk_cover_write_cause {
    HK_COVER_WRITE_USAGE = 1,
    HK_COVER_WRITE_BIND,
@@ -329,7 +338,29 @@ void hk_cover_note_range(struct hk_device_memory *mem, uint64_t offset,
                          uint64_t size, enum hk_cover_write_cause cause);
 const char *hk_cover_range_miss(struct hk_device_memory *mem, uint64_t offset,
                                 uint64_t size);
+void hk_cover_address_write_ex(struct hk_device *dev, uint64_t addr,
+                               uint64_t size, bool tail,
+                               bool require_mmap_independent,
+                               enum hk_cover_phys_cause cause);
 void hk_cover_address_write(struct hk_device *dev, uint64_t addr, uint64_t size);
+
+static inline void
+hk_cover_note_physical_write(struct hk_device *dev,
+                             enum hk_cover_phys_cause cause)
+{
+   if (!dev)
+      return;
+   __atomic_fetch_or(&dev->cover_physical_writes_causes, (uint32_t)cause,
+                     __ATOMIC_RELAXED);
+   p_atomic_set(&dev->cover_physical_writes, true);
+}
+
+static inline void
+hk_cover_address_write_tail(struct hk_device *dev, uint64_t addr,
+                            enum hk_cover_phys_cause cause)
+{
+   hk_cover_address_write_ex(dev, addr, 0, true, false, cause);
+}
 
 static inline void
 hk_cover_note_write(struct hk_device_memory *mem, enum hk_cover_write_cause cause)

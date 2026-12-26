@@ -215,6 +215,78 @@ test_no_lock(void)
    fixture_destroy(f);
 }
 
+static void
+test_narrow_address_write(void)
+{
+   struct fixture *f = fixture_create(2, MEM_SIZE);
+   struct hk_device_memory *other = &f->mem[0];
+   struct hk_device_memory *target = &f->mem[1];
+
+   /* Tail write (AS scratch / serialized dst) marks [off, cover_size) only
+    * without poisoning device-wide cover_physical_writes. */
+   hk_cover_address_write_tail(&f->dev, f->va[1].addr + 4096, HK_COVER_PHYS_AS);
+   CHECK(!f->dev.cover_physical_writes);
+   CHECK(!f->dev.cover_physical_writes_causes);
+   CHECK(!rejected(target, 0, 4096));
+   CHECK(rejected(target, 4096, MEM_SIZE - 4096));
+   CHECK(!rejected(other, 0, MEM_SIZE));
+
+   /* A write covered by a live sparse buffer does not escalate to device-wide
+    * physical writes (backing memories are already marked HK_COVER_WRITE_SPARSE
+    * on sparse bind). */
+   u_rwlock_init(&f->dev.sparse_buffers.lock);
+   list_inithead(&f->dev.sparse_buffers.list);
+   struct agx_va sparse_va = {.addr = VA_BASE + 9 * VA_STEP, .size_B = 65536};
+   struct hk_buffer sparse_buf = {
+      .vk = {.size = 65536, .create_flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT},
+      .va = &sparse_va,
+   };
+   list_addtail(&sparse_buf.sparse_link, &f->dev.sparse_buffers.list);
+   f->dev.sparse_buffers.count = 1;
+
+   hk_cover_address_write(&f->dev, sparse_va.addr + 128, 4096);
+   CHECK(!f->dev.cover_physical_writes);
+   CHECK(!f->dev.cover_physical_writes_causes);
+
+   hk_cover_address_write_tail(&f->dev, sparse_va.addr + 128, HK_COVER_PHYS_AS);
+   CHECK(!f->dev.cover_physical_writes);
+   CHECK(!f->dev.cover_physical_writes_causes);
+
+   /* Out-of-bounds write past the sparse buffer escalates and records cause. */
+   hk_cover_address_write_ex(&f->dev, sparse_va.addr + 65000, 1024, false,
+                             false, HK_COVER_PHYS_COPY_MEM);
+   CHECK(f->dev.cover_physical_writes);
+   CHECK(f->dev.cover_physical_writes_causes == HK_COVER_PHYS_COPY_MEM);
+   CHECK(rejected(other, 0, 64));
+
+   f->dev.sparse_buffers.count = 0;
+   list_del(&sparse_buf.sparse_link);
+   u_rwlock_destroy(&f->dev.sparse_buffers.lock);
+
+   /* Overflow past a cover_inputs allocation marks its tail and escalates. */
+   f->dev.cover_physical_writes = false;
+   f->dev.cover_physical_writes_causes = 0;
+   hk_cover_address_write_ex(&f->dev, f->va[0].addr + MEM_SIZE - 64, 128, false,
+                             false, HK_COVER_PHYS_XFB);
+   CHECK(f->dev.cover_physical_writes);
+   CHECK(f->dev.cover_physical_writes_causes == HK_COVER_PHYS_XFB);
+   CHECK(rejected(other, MEM_SIZE - 64, 64));
+
+   /* Without bo_mmap_independent, require_mmap_independent=true is a no-op
+    * while require_mmap_independent=false escalates conservatively. */
+   f->dev.dev.ops.bo_mmap_independent = false;
+   f->dev.cover_physical_writes = false;
+   f->dev.cover_physical_writes_causes = 0;
+   hk_cover_address_write(&f->dev, f->va[0].addr, 64);
+   CHECK(!f->dev.cover_physical_writes);
+   hk_cover_address_write_ex(&f->dev, f->va[0].addr, 64, false, false,
+                             HK_COVER_PHYS_AS);
+   CHECK(f->dev.cover_physical_writes);
+   CHECK(f->dev.cover_physical_writes_causes == HK_COVER_PHYS_AS);
+
+   fixture_destroy(f);
+}
+
 struct worker {
    struct fixture *f;
    unsigned index, count, rounds;
@@ -414,6 +486,7 @@ main(int argc, char **argv)
    }
    test_same_proofs();
    test_no_lock();
+   test_narrow_address_write();
    puts("PASS");
    return 0;
 }
