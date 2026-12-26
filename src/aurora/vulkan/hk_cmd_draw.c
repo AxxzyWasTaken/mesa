@@ -19415,9 +19415,12 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    }
 
    /* Folded inputs make loads uniform, which only the NIR from before the
-    * constant program was formed can still move there. */
+    * constant program was formed can still move there. Elided attachmentless
+    * side-effecting draws also re-run full DCE and preamble formation after
+    * dropping the unused depth/coverage exports. */
    bool use_postopt = simple_epilog && shader->g17p_mono_key.no_preamble &&
-                      !zero_flat && shader->g17p_mono_postopt_nir != NULL;
+                      !zero_flat && !ekey->attachmentless_sidefx &&
+                      shader->g17p_mono_postopt_nir != NULL;
    if (use_postopt) {
       nir = nir_shader_clone(mem, shader->g17p_mono_postopt_nir);
    } else {
@@ -19600,11 +19603,11 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    }
    /* On AGX3B the packer ends a complete fragment program with the final
     * pixel release of its last tile operation or depth/stencil transaction
-    * (g17p_final_release in agx3_pack_binary.c). A program with neither has
-    * none, so hk_g17p_mono_part_refusal() refuses it after the compile: a
-    * fragment shader drawn with no colour written and no depth or stencil
-    * exported. The backend adds none of these intrinsics. */
-   if (!uniform_blend && !inline_samples &&
+    * (g17p_final_release in agx3_pack_binary.c), or with a terminal bare
+    * pixrel 512 for translucent attachmentless side-effecting shaders. Any
+    * other program with neither has no release, so hk_g17p_mono_part_refusal()
+    * would refuse it after the compile. */
+   if (!uniform_blend && !inline_samples && !ekey->attachmentless_sidefx &&
        shader->g17p_mono_key.dev.encoding == AGX_ISA_ENCODING_AGX3B &&
        !hk_g17p_count_intrinsics(nir, nir_intrinsic_store_local_pixel_agx) &&
        !hk_g17p_count_intrinsics(nir, nir_intrinsic_load_local_pixel_agx) &&
@@ -19670,7 +19673,7 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
    if (partitions)
       memcpy(key.g17p_tile_partitions, partitions,
              sizeof(key.g17p_tile_partitions));
-   if (folded)
+   if (folded || ekey->attachmentless_sidefx)
       key.fs_varyings_hint = &shader->b.info.varyings.fs;
 
    /* With uniform exports or folded inputs, first try the program with its own
@@ -19708,9 +19711,10 @@ hk_g17p_inline_epilog_part(struct hk_device *dev, struct hk_shader *shader,
       const bool compiled = use_postopt
          ? agx_compile_shader_nir_postopt(nir, &key, part)
          : preopt
-            ? agx_compile_shader_nir_preoptimized(nir, &key, part,
-                                                  epilog_has_alu || folded,
-                                                  preamble_newly_enabled)
+            ? agx_compile_shader_nir_preoptimized(
+                 nir, &key, part,
+                 epilog_has_alu || folded || ekey->attachmentless_sidefx,
+                 preamble_newly_enabled)
             : agx_compile_shader_nir(nir, &key, part);
       compile_ns += os_time_get_nano() - compile_start;
       compiles++;
@@ -24189,7 +24193,9 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
       fields.no_color_writes = linked->b.g17p_colour_classes == 0;
       fields.tag_write_disable =
          (linked->b.fragment_control.opaque[0] & BITFIELD_BIT(21)) != 0;
-      fields.fragment_writes_depth = fs->info.fs.epilog_key.write_z;
+      fields.fragment_writes_depth =
+         fs->info.fs.epilog_key.write_z &&
+         !linked->fast_key.fs.epilog.attachmentless_sidefx;
       fields.fragment_pass = gfx->effective_fragment_pass_type;
       fields.disable_tri_merging =
          fc.disable_tri_merging ||
@@ -24557,7 +24563,9 @@ hk_flush_ppp_state(struct hk_cmd_buffer *cmd, struct hk_cs *cs, uint8_t **out)
             (linked->b.fragment_control.opaque[0] & BITFIELD_BIT(26)) != 0 ||
             agx_msaa_tri_merge_disable(render->tilebuffer.nr_samples,
                                        &linked->b, &fs->info.fs.epilog_key);
-      fields.fragment_writes_depth = fs->info.fs.epilog_key.write_z;
+      fields.fragment_writes_depth =
+            fs->info.fs.epilog_key.write_z &&
+            !linked->fast_key.fs.epilog.attachmentless_sidefx;
       fields.fragment_depth_mode = agx_ppp_fragment_depth_mode(
             agx_translate_depth_layout(fs->b.info.depth_layout),
             fs->b.info.early_fragment_tests, fs->info.fs.writes_memory);
@@ -26135,6 +26143,38 @@ hk_fs_link_key_build(const struct hk_device *dev, struct hk_shader *fs,
       }
    }
 
+   /* An attachmentless side-effecting draw with no occlusion query and no
+    * prolog/epilog kills has no colour, depth, stencil, or visibility target
+    * that can observe late Z/S feedback. Elide deferred Z/S and sample-mask
+    * exports so monolithic linking DCEs the pass-through FragDepth/MOVMSK tail
+    * and keeps TRANSLUCENT pass type (preserving HSR-free side-effect ordering
+    * while unlocking hardware triangle merging). */
+   const bool attachmentless_sidefx =
+      fs != NULL &&
+      fs->info.fs.writes_memory &&
+      !fs->b.info.early_fragment_tests &&
+      !fs->b.info.writes_sample_mask &&
+      in->color_att_count == 0 &&
+      !any_color_written &&
+      !key->epilog.native_spills &&
+      !in->depth_attachment &&
+      !in->stencil_attachment &&
+      !in->occlusion &&
+      !key->epilog.blend.alpha_to_coverage &&
+      !key->epilog.defer_api_sample_mask &&
+      !epilog_cuts &&
+      !prolog_discards &&
+      !key->prolog.run_zs_tests &&
+      !key->epilog.link.sample_shading &&
+      (key->epilog.link.write_z || key->epilog.link.write_s ||
+       key->epilog.link.sample_mask_after_force_early);
+   if (attachmentless_sidefx) {
+      key->epilog.link.write_z = false;
+      key->epilog.link.write_s = false;
+      key->epilog.link.sample_mask_after_force_early = false;
+      key->epilog.attachmentless_sidefx = true;
+   }
+
    const bool pure_noop =
       dev->null_fs != NULL &&
       !any_color_written &&
@@ -26284,11 +26324,13 @@ hk_prelink_pipeline_fragment(struct hk_device *dev,
                              struct hk_api_shader *fs_api,
                              const struct vk_graphics_pipeline_state *state)
 {
-   static const enum mesa_vk_dynamic_graphics_state key_states[] = {
+   static const enum mesa_vk_dynamic_graphics_state ms_key_states[] = {
       MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES,
       MESA_VK_DYNAMIC_MS_SAMPLE_MASK,
       MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE,
       MESA_VK_DYNAMIC_MS_ALPHA_TO_ONE_ENABLE,
+   };
+   static const enum mesa_vk_dynamic_graphics_state cb_key_states[] = {
       MESA_VK_DYNAMIC_CB_LOGIC_OP_ENABLE,
       MESA_VK_DYNAMIC_CB_LOGIC_OP,
       MESA_VK_DYNAMIC_CB_ATTACHMENT_COUNT,
@@ -26299,11 +26341,30 @@ hk_prelink_pipeline_fragment(struct hk_device *dev,
       MESA_VK_DYNAMIC_CB_WRITE_MASKS,
    };
 
-   if (!state->rp || !state->ms || !state->cb)
+   if (!state->rp || !state->ms)
       return;
-   for (unsigned i = 0; i < ARRAY_SIZE(key_states); ++i) {
-      if (BITSET_TEST(state->dynamic, key_states[i]))
+
+   bool has_color = false;
+   for (unsigned i = 0; i < state->rp->color_attachment_count; ++i) {
+      if (state->rp->color_attachment_formats[i] != VK_FORMAT_UNDEFINED) {
+         has_color = true;
+         break;
+      }
+   }
+   /* Vulkan omits pColorBlendState (leaving state->cb NULL) on pipelines with
+    * no active colour attachments (depth-only and attachmentless passes). */
+   if (has_color && !state->cb)
+      return;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(ms_key_states); ++i) {
+      if (BITSET_TEST(state->dynamic, ms_key_states[i]))
          return;
+   }
+   if (has_color) {
+      for (unsigned i = 0; i < ARRAY_SIZE(cb_key_states); ++i) {
+         if (BITSET_TEST(state->dynamic, cb_key_states[i]))
+            return;
+      }
    }
 
    struct vk_dynamic_graphics_state dyn;
@@ -26313,6 +26374,8 @@ hk_prelink_pipeline_fragment(struct hk_device *dev,
    dyn.vi = &vi;
    dyn.ms.sample_locations = &sl;
    vk_dynamic_graphics_state_fill(&dyn, state);
+   if (!has_color && !state->cb)
+      dyn.cb.attachment_count = 0;
 
    const struct vk_render_pass_state *rp = state->rp;
    const bool depth = rp->depth_attachment_format != VK_FORMAT_UNDEFINED;
@@ -27364,7 +27427,8 @@ hk_fast_link_fs_is_valid(struct hk_cmd_buffer *cmd,
          return false;
    }
 
-   if (hk_g17p_fs_may_read_only_early_reject(dev, fs) &&
+   if ((hk_g17p_fs_may_read_only_early_reject(dev, fs) ||
+        (fs && fs->info.fs.writes_memory)) &&
        (gfx->dirty & HK_DIRTY_OCCLUSION))
       return false;
 

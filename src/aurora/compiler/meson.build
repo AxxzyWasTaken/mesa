@@ -1773,6 +1773,34 @@ if with_tests
     protocol : 'gtest',
   )
 
+  test(
+    'agx_morton_twiddle_gen9',
+    executable(
+      'agx_morton_twiddle_gen9_test',
+      files('test/test-morton-twiddle-gen9.c', '../lib/agx_chip.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil, idep_libagx],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
+  test(
+    'agx_frag_sidefx_helper_writes',
+    executable(
+      'agx_frag_sidefx_helper_writes_test',
+      files('test/test-frag-sidefx-helper-writes.c'),
+      c_args : [c_msvc_compat_args, no_override_init_args],
+      gnu_symbol_visibility : 'hidden',
+      include_directories : [inc_include, inc_src],
+      dependencies : [idep_nir, idep_mesautil],
+      link_with : [libasahi_compiler],
+    ),
+    suite : ['asahi'],
+  )
+
   # R75: random small-shader fuzz for the AGX3 packer (host-side, no GPU
   # needed). Builder-level IR through agx3_pack_binary; a reject is a fail.
   # The meson test runs strict in-domain mode (-x); edge probing stays

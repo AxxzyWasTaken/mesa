@@ -1225,7 +1225,8 @@ lower_image_store_to_memory(nir_builder *b, nir_intrinsic_instr *intr,
    nir_store_global(b, nir_trim_vector(b, intr->src[3].ssa, channels),
                     address, .align_mul = nir_src_bit_size(intr->src[3]) / 8,
                     .write_mask = BITFIELD_MASK(channels),
-                    .access = access & (ACCESS_COHERENT | ACCESS_VOLATILE));
+                    .access = access & (ACCESS_COHERENT | ACCESS_VOLATILE |
+                                        ACCESS_INCLUDE_HELPERS));
    b->shader->info.use_lowered_image_to_global = true;
    nir_pop_if(b, NULL);
 
@@ -1237,15 +1238,17 @@ lower_image_store_to_memory(nir_builder *b, nir_intrinsic_instr *intr,
    nir_instr_remove(&intr->instr);
 }
 
-/* Interleave the low 16 bits of v with zeros: bit i moves to bit 2i. */
+/* Interleave two 8-bit in-tile coordinates (x, y in [0..255]) into a 16-bit
+ * Morton offset in 3 parallel SWAR stages. Every AGX tile fits inside a 16 KiB
+ * page (tile_w, tile_h <= 128), so both offsets fit in 7 bits. */
 static nir_def *
-spread_bits_16(nir_builder *b, nir_def *v)
+morton_within_tile_8(nir_builder *b, nir_def *offs_x, nir_def *offs_y)
 {
-   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 8)), 0x00ff00ff);
-   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 4)), 0x0f0f0f0f);
-   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 2)), 0x33333333);
-   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 1)), 0x55555555);
-   return v;
+   nir_def *xy = nir_ior(b, offs_x, nir_ishl_imm(b, offs_y, 16));
+   xy = nir_iand_imm(b, nir_ior(b, xy, nir_ishl_imm(b, xy, 4)), 0x0f0f0f0f);
+   xy = nir_iand_imm(b, nir_ior(b, xy, nir_ishl_imm(b, xy, 2)), 0x33333333);
+   xy = nir_iand_imm(b, nir_ior(b, xy, nir_ishl_imm(b, xy, 1)), 0x55555555);
+   return nir_iand_imm(b, nir_ior(b, xy, nir_ushr_imm(b, xy, 15)), 0xffff);
 }
 
 /*
@@ -1358,8 +1361,8 @@ lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
       nir_def *aligned_width =
          nir_iand(b, nir_iadd(b, width, mask_w), nir_inot(b, mask_w));
       nir_def *within =
-         nir_ior(b, spread_bits_16(b, nir_iand(b, x, mask_w)),
-                 nir_ishl_imm(b, spread_bits_16(b, nir_iand(b, y, mask_h)), 1));
+         morton_within_tile_8(b, nir_iand(b, x, mask_w),
+                              nir_iand(b, y, mask_h));
       nir_def *index = nir_iadd(
          b, nir_imul(b, nir_iand(b, y, nir_inot(b, mask_h)), aligned_width),
          nir_iadd(b, nir_imul(b, nir_iand(b, x, nir_inot(b, mask_w)), tile_h),

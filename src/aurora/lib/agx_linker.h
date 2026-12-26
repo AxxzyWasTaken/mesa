@@ -588,6 +588,11 @@ struct agx_fs_epilog_key {
    /* As in agx_fs_prolog_key, where this part kills these samples instead of
     * the prolog (agx_viewport_cuts_in_epilog()). */
    uint8_t viewport_cuts;
+   /* Attachmentless side-effecting draw with no occlusion query: late Z/S
+    * feedback and coverage export were elided, so keep the pass TRANSLUCENT
+    * (preventing HSR from culling overlapping side-effecting fragments while
+    * allowing triangle merging) and close the pixel transaction cleanly. */
+   bool attachmentless_sidefx;
    unsigned viewport_cut_root_B;
 };
 

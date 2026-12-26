@@ -14432,6 +14432,7 @@ typedef uint8_t agx3_output_order[AGX3_MAX_VERTEX_OUTPUTS];
    X(bool, ray_query_acquired)                                                 \
    X(bool, g17p_mrt_acquired)                                                  \
    X(bool, g17p_colour_open)                                                   \
+   X(bool, final_release_emitted)                                              \
    X(bool, g18g_image_write_placed)                                            \
    X(bool, fragment_input_started)                                             \
    X(bool, mesh_allocated)                                                     \
@@ -16605,6 +16606,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
    unsigned g17p_mrt_stores_seen = 0;
    bool g17p_mrt_acquired = false;
    bool g17p_colour_open = false;
+   bool final_release_emitted = false;
    unsigned texture_samples_remaining = texture_samples_left;
    unsigned sample_group_members_remaining = sample_group_members_left;
    const agx_instr *g17p_deferred_zs_wait = NULL;
@@ -18241,6 +18243,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                    !agx3_pixel_release(enc, classes, true, 0, bytes, &len) ||
                    !agx3_append(emission, bytes, len))
                   AGX3_REFUSE(I);
+               final_release_emitted = true;
             }
             continue;
          }
@@ -21093,10 +21096,14 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                I->writeout == 1 && wait == 0 && g17p_zs_writes > 0 &&
                I != g17p_final_release && !ctx->agx3_colour_link.zs_loop_release;
             const size_t release_at = emission->size;
+            const bool emit_final_release =
+               final_release || I == g17p_final_release;
             if (!agx3_emit_pixel(emission, enc, I, wait,
-                                 final_release || I == g17p_final_release,
+                                 emit_final_release,
                                  g17p_lone_pair, &ctx->agx3_colour_link, initial_size))
                AGX3_REFUSE(I);
+            if (I->op == AGX_OPCODE_SIGNAL_PIX && emit_final_release)
+               final_release_emitted = true;
             if (zs_loop_release && emission->size - release_at == AGX3_PIXEL_MAX_LENGTH) {
                ctx->agx3_colour_link.zs_loop_release = true;
                ctx->agx3_colour_link.zs_loop_release_offset =
@@ -21247,11 +21254,13 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                   }
                } else {
                   g17p_mrt_stores_seen++;
-                  if (last &&
-                      (!agx3_pixel_release(enc, g17p_mrt.store_release_classes,
-                                           true, 0, bytes, &len) ||
-                       !agx3_append(emission, bytes, len)))
-                     AGX3_REFUSE(I);
+                  if (last) {
+                     if (!agx3_pixel_release(enc, g17p_mrt.store_release_classes,
+                                             true, 0, bytes, &len) ||
+                         !agx3_append(emission, bytes, len))
+                        AGX3_REFUSE(I);
+                     final_release_emitted = true;
+                  }
                }
                continue;
             }
@@ -21345,6 +21354,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                         true, 0, bytes, &len) ||
                      !agx3_append(emission, bytes, len))))
                   AGX3_REFUSE(I);
+               if (!load && last && !g17p_mrt.release_at_stop)
+                  final_release_emitted = true;
                g17p_mrt_stores_seen += !load;
                g17p_mrt_acquired |= acquire;
                continue;
@@ -21440,6 +21451,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                                          &len) ||
                      !agx3_append(emission, bytes, len))))
                   AGX3_REFUSE(I);
+               if (!load && release_class && last && !interlock_bracket)
+                  final_release_emitted = true;
                continue;
             }
             if (I->op == AGX_OPCODE_ST_TILE && g17p_deferred_write) {
@@ -21506,12 +21519,14 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                       true, 0, release, &release_len) ||
                    !agx3_append(emission, release, release_len))
                   AGX3_REFUSE(I);
+               final_release_emitted = true;
             }
             if (g17g_deferred_write && I->op == AGX_OPCODE_ST_TILE && last) {
                uint8_t release[AGX3_PIXEL_MAX_LENGTH], release_len = 0;
                if (!agx3_pixel_release(enc, 12, true, 0, release, &release_len) ||
                    !agx3_append(emission, release, release_len))
                   AGX3_REFUSE(I);
+               final_release_emitted = true;
             }
             if (g18_sample_colour_stores && I->op == AGX_OPCODE_ST_TILE &&
                 last && !interlock_bracket) {
@@ -21520,6 +21535,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                    !agx3_pixel_release(enc, 12, true, 0, release, &release_len) ||
                    !agx3_append(emission, release, release_len))
                   AGX3_REFUSE(I);
+               final_release_emitted = true;
             }
             continue;
          }
@@ -29327,13 +29343,16 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       AGX3_PACK_FAIL();
 
    /* Native1061's attachmentless1x/2x/4x fragment is pixel entry, final
-    * release and end even when its epilog has no stores. This terminal
-    * secondary part has no emitted instructions or outstanding work. Mark
-    * its entry so the linker can retain only the first gate across parts. */
-   if (enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d &&
-       ctx->stage == MESA_SHADER_FRAGMENT && ctx->key->secondary &&
+    * release and end even when its epilog has no stores. The same protocol
+    * closes an empty translucent attachmentless side-effecting epilog on
+    * AGX3B/AGX3C/AGX3D. This terminal secondary part has no emitted
+    * instructions or outstanding work; mark its entry so the linker retains
+    * only the first gate across parts. */
+   if (ctx->stage == MESA_SHADER_FRAGMENT && ctx->key->secondary &&
        !ctx->is_preamble && !ctx->key->no_stop &&
-       !ctx->key->fs.ignore_tib_dependencies && emission->size == initial_size) {
+       !ctx->key->fs.ignore_tib_dependencies && emission->size == initial_size &&
+       ((enc == AGX_ISA_ENCODING_AGX3C && ctx->key->dev.emit_agx3d) ||
+        (ctx->nir && ctx->nir->info.fs.uses_fbfetch_output))) {
       uint8_t pixel[AGX3_PIXEL_MAX_LENGTH], length = 0;
       if (!agx3_pixel_colour_entry(enc, pixel, &length) ||
           !agx3_append(emission, pixel, length))
@@ -29343,6 +29362,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
       if (!agx3_pixel_release(enc, 0, true, 0, pixel, &length) ||
           !agx3_append(emission, pixel, length))
          AGX3_PACK_FAIL();
+      final_release_emitted = true;
    }
 
    if (!ctx->key->no_stop || ctx->is_preamble) {
@@ -29358,6 +29378,37 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
              !agx3_pixel_release(enc, 0, true, 0, bytes, &len) ||
              !agx3_append(emission, bytes, len))
             AGX3_PACK_FAIL();
+         final_release_emitted = true;
+      } else if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->is_preamble &&
+                 !ctx->key->secondary &&
+                 !ctx->key->fs.ignore_tib_dependencies &&
+                 !final_release_emitted &&
+                 ctx->nir && ctx->nir->info.fs.uses_fbfetch_output &&
+                 !(enc == AGX_ISA_ENCODING_AGX3C && fragment_ray_query &&
+                   g17p_colourless_fragment && ray_query_acquired)) {
+         /* A complete attachmentless side-effecting fragment (marked
+          * translucent via uses_fbfetch_output) has no tile or Z/S store to
+          * carry the final pixel release; retire any live scoreboard slots,
+          * ensure the pixel transaction is open, and close it with pixrel 512
+          * right before END. */
+         uint8_t bytes[AGX3_PIXEL_MAX_LENGTH], len = 0;
+         if (outstanding != 0 &&
+             !agx3_retire_slots_noop(emission, enc, outstanding))
+            AGX3_PACK_FAIL();
+         if (!g17p_colour_open) {
+            if (!agx3_pixel_colour_entry(enc, bytes, &len) ||
+                !agx3_append(emission, bytes, len))
+               AGX3_PACK_FAIL();
+            ctx->agx3_colour_link.entry_emitted = true;
+            ctx->agx3_colour_link.entry_offset =
+               emission->size - len - initial_size;
+            ctx->agx3_colour_link.entry_unspanned = true;
+            g17p_colour_open = true;
+         }
+         if (!agx3_pixel_release(enc, 0, true, 0, bytes, &len) ||
+             !agx3_append(emission, bytes, len))
+            AGX3_PACK_FAIL();
+         final_release_emitted = true;
       }
       const struct agx3_sel_instr end = {.op = AGX3_SEL_OP_END};
       if (!agx3_emit(emission, enc, &end))
