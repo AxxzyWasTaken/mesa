@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <xf86drm.h>
+#include "aurora/genxml/agx3_cmdstream.h"
 #include "aurora/lib/agx_device_virtio.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
 #include "aurora/lib/decode.h"
@@ -610,6 +611,9 @@ agx_batch_init(struct agx_context *ctx,
    batch->g17g_prims = 0;
    batch->g17g_small_budget = false;
    batch->incoherent_writes = false;
+   batch->cdm_barrier_end = NULL;
+   batch->cdm_strong_barrier_end = NULL;
+   batch->cdm_kept_barrier = false;
    batch->coherent_writes = false;
    batch->storage_dispatches = 0;
    batch->compute_internal = false;
@@ -1049,11 +1053,24 @@ agx_get_batch_for_framebuffer(struct agx_context *ctx,
    return batch;
 }
 
+void
+agx_flush_kept_compute_batches(struct agx_context *ctx, const char *reason)
+{
+   unsigned idx;
+   foreach_active(ctx, idx) {
+      struct agx_batch *b = &ctx->batches.slots[idx];
+      if (agx_batch_is_compute(b) && b->cdm_kept_barrier)
+         agx_flush_batch_for_reason(ctx, b, reason);
+   }
+}
+
 struct agx_batch *
 agx_get_batch(struct agx_context *ctx)
 {
    if (ctx->batch && unlikely(agx_batch_alloc_failed(ctx->batch)))
       agx_flush_batch(ctx, ctx->batch);
+
+   agx_flush_kept_compute_batches(ctx, "Compute barrier before graphics");
 
    if (!ctx->batch || agx_batch_is_compute(ctx->batch)) {
       ctx->batch = agx_get_batch_for_framebuffer(ctx, &ctx->framebuffer);
@@ -1074,6 +1091,32 @@ agx_get_compute_batch(struct agx_context *ctx)
    struct pipe_framebuffer_state key = {.width = AGX_COMPUTE_BATCH_WIDTH};
    ctx->batch = agx_get_batch_for_framebuffer(ctx, &key);
    return ctx->batch;
+}
+
+struct agx_batch *
+agx_get_compute_batch_with_cdm_space(struct agx_context *ctx,
+                                     unsigned launches)
+{
+   struct agx_batch *batch = agx_get_compute_batch(ctx);
+   if (unlikely(!batch))
+      return NULL;
+
+   /* Reserve room for @launches precompiled dispatches (including any barrier
+    * and stream terminate) while preserving the headroom agx_launch_grid()
+    * expects before its post-dispatch flush check. */
+   const size_t min_bytes =
+      (size_t)launches * 128u + agx_cdm_dispatch_upper_bound();
+
+   if (!batch->cdm.current || batch->cdm.end < batch->cdm.current ||
+       (size_t)(batch->cdm.end - batch->cdm.current) < min_bytes) {
+      agx_flush_batch_for_reason(ctx, batch, "CDM overfull");
+      batch = agx_get_compute_batch(ctx);
+      if (unlikely(!batch))
+         return NULL;
+   }
+
+   agx_batch_init_state(batch);
+   return batch;
 }
 
 void
@@ -4727,6 +4770,54 @@ agx_flush_shader_readers(struct agx_context *ctx)
    }
 }
 
+static bool
+agx_batch_upgrade_cdm_barrier(struct agx_context *ctx, struct agx_batch *batch)
+{
+   struct agx_device *dev = agx_device(ctx->base.screen);
+
+   /* Close any overlapping precomp sequence on M5/G18G so the next dispatch in
+    * this batch receives an explicit firmware CDM barrier. */
+   if (batch->cdm_dispatch.size) {
+      util_dynarray_top_ptr(&batch->cdm_dispatch, struct agx_cdm_dispatch)
+         ->overlap_end = true;
+   }
+
+   if (!agx_chip_native_agx3(dev->chip))
+      return true;
+
+   /* Already upgraded to a full memory-scoped visibility flush by an earlier
+    * back-to-back memory_barrier(). */
+   if (batch->cdm.bo && batch->cdm.current == batch->cdm_strong_barrier_end)
+      return true;
+
+   if (!batch->cdm.bo || batch->cdm.current != batch->cdm_barrier_end ||
+       !agx_chip_has_record(dev->chip, AGX_RECORD_CDM_STANDALONE_FLUSH))
+      return false;
+
+   uint8_t *cdm_base = agx_bo_map(batch->cdm.bo);
+   if (!cdm_base ||
+       (size_t)(batch->cdm.current - cdm_base) < AGX3_CDM_BARRIER_SIZE)
+      return false;
+
+   const struct agx3_cdm_barrier_info strong = {
+      .chip = dev->chip,
+      .flags = 0x5,
+      .wide_visibility = agx_chip_cdm_memory_scope_wide_vis(dev->chip),
+      .flush_memory =
+         agx_chip_has_record(dev->chip, AGX_RECORD_CDM_BARRIER_FLUSH_MEMORY) &&
+         agx3_cdm_barrier_flush_memory_flags(dev->chip, 0x5),
+   };
+   uint8_t packed[AGX3_CDM_BARRIER_SIZE];
+   if (!agx3_cdm_barrier_pack(&strong, packed))
+      return false;
+
+   /* Upgrade the trailing barrier in place rather than appending a second
+    * adjacent barrier record, matching Apple's CDM emitter contract. */
+   memcpy(batch->cdm.current - sizeof(packed), packed, sizeof(packed));
+   batch->cdm_strong_barrier_end = batch->cdm.current;
+   return true;
+}
+
 void
 agx_memory_barrier(struct pipe_context *pctx, unsigned flags)
 {
@@ -4736,10 +4827,28 @@ agx_memory_barrier(struct pipe_context *pctx, unsigned flags)
    const bool shader =
       flags & (PIPE_BARRIER_SHADER_BUFFER | PIPE_BARRIER_IMAGE);
    const bool order_accesses = ctx->sib.anchored && shader;
+   const unsigned gfx_or_cmd_flags =
+      PIPE_BARRIER_VERTEX_BUFFER | PIPE_BARRIER_INDEX_BUFFER |
+      PIPE_BARRIER_FRAMEBUFFER | PIPE_BARRIER_INDIRECT_BUFFER |
+      PIPE_BARRIER_STREAMOUT_BUFFER | PIPE_BARRIER_QUERY_BUFFER;
 
    unsigned i;
    foreach_active(ctx, i) {
       struct agx_batch *batch = &ctx->batches.slots[i];
+
+      /* Keep the current compute batch open across compute-to-compute memory
+       * barriers so consecutive dispatches (such as OpenCL kernels bracketed
+       * by rusticl barriers) stay in a single CDM stream instead of flushing a
+       * batch per dispatch. Flush instead when timer queries are attached or
+       * active so per-pass GL_TIME_ELAPSED / GL_TIMESTAMP measurements stay
+       * separated across the barrier. */
+      if (!order_accesses && batch == ctx->batch && batch->incoherent_writes &&
+          agx_batch_is_compute(batch) && !(flags & gfx_or_cmd_flags) &&
+          !batch->timestamps.size && !ctx->time_elapsed &&
+          agx_batch_upgrade_cdm_barrier(ctx, batch)) {
+         batch->cdm_kept_barrier = true;
+         continue;
+      }
 
       if (order_accesses || batch->incoherent_writes)
          agx_flush_batch_for_reason(ctx, batch, "Memory barrier");
