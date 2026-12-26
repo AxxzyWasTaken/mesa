@@ -158,8 +158,10 @@ TYPE(hk_agx3_retained_job, 4);
    (HK_AGX3_RETAINED_OFFSETS(jobs) + (leaves) * 4u)
 #define HK_AGX3_RETAINED_SLOTS(jobs, leaves)                                   \
    (HK_AGX3_RETAINED_LEVELS(jobs, leaves) + HK_AGX3_RETAINED_LEVEL_BYTES + (jobs) * 4u)
-#define HK_AGX3_RETAINED_BYTES(jobs, leaves)                                   \
+#define HK_AGX3_RETAINED_ARRIVALS(jobs, leaves)                                \
    (HK_AGX3_RETAINED_SLOTS(jobs, leaves) + (leaves) * 4u)
+#define HK_AGX3_RETAINED_BYTES(jobs, leaves)                                   \
+   (HK_AGX3_RETAINED_ARRIVALS(jobs, leaves) + (jobs) * 4u)
 
 /* Refit phases. A full build that allows updates saves its jobs, numbers
  * them leaf first, then counts its inner jobs by level and lists them. An
@@ -533,34 +535,24 @@ struct hk_agx3_refit_encode_batch_args {
    uint32_t base_group;
 };
 
-/* Push constants of direct single-geometry in-place triangle refit encoding
- * (agx3_leaf.comp built with HK_AGX3_REFIT_DIRECT): skips triangle placement
- * by loading vertices directly from the application's buffers using the source
- * structure's retained child offsets. The encoder needs nothing from prepare
- * either: an update of up to HK_AGX3_REFIT_FUSED_MAX_LEAVES (8192) triangles
- * skips it, while a larger one runs it beside the encoder for the arrival
- * counters and launch geometries of its inner levels. */
-struct hk_agx3_refit_direct_args {
-   VOID_REF metadata;
-   VOID_REF bounds;
-   VOID_REF output_bvh;
-   REF(uint32_t) status;
-   vk_bvh_geometry_data geometry;
-   uint32_t slot_bias;
-   uint32_t leaf_bound;
-};
-
-/* Batched direct in-place triangle refit task (single- or multi-geometry). */
+/* Direct-to-native in-place GEN1 triangle refit task (agx3_direct_refit.comp):
+ * loads vertices directly from the application's geometry buffers, encodes
+ * native GEN1 leaf and inner nodes bottom-up via retained self-resetting
+ * arrival counters, and writes the GEN1 envelope and live metadata in one
+ * compute dispatch. */
 struct hk_agx3_refit_direct_task {
    VOID_REF metadata;
    VOID_REF bounds;
    VOID_REF output_bvh;
    REF(uint32_t) status;
+   REF(uint32_t) envelope_status;
    REF(vk_bvh_geometry_data) geometries;
    uint32_t geometry_count;
    uint32_t slot_bias;
    uint32_t leaf_bound;
-   uint32_t padding;
+   uint32_t node_bound;
+   uint32_t resource_id;
+   uint32_t build_flags;
 };
 
 #ifdef VULKAN
@@ -570,9 +562,11 @@ TYPE(hk_agx3_refit_direct_task, 8);
 struct hk_agx3_refit_direct_grid_args {
    REF(hk_agx3_refit_direct_task) tasks;
    REF(uint32_t) group_ends;
-   /* The batch's launch geometry (HK_AGX3_REFIT_GRID_BYTES) to write. */
+   /* Launch geometries (grid_count * HK_AGX3_REFIT_GRID_BYTES) to write. */
    VOID_REF grid;
    uint32_t count;
+   uint32_t max_groups;
+   uint32_t grid_count;
    uint32_t padding;
 };
 

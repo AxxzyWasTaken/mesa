@@ -36,16 +36,6 @@
 /* Variants for one geometry kind: their jobs are inner nodes or that
  * kind's leaves only, so the other kinds' encoders, and their registers,
  * drop out. A job of another kind fails as an invalid job. */
-#ifdef HK_AGX3_REFIT_DIRECT
-#define HK_AGX3_REFIT 1
-#define HK_AGX3_LEAF_ONLY HK_AGX3_NODE_LEAF
-/* Inactive triangles have NaN vertices, as for leaf generation. */
-#define SpvCapabilitySignedZeroInfNanPreserve 4466
-#define SpvExecutionModeSignedZeroInfNanPreserve 4461
-spirv_execution_mode(extensions = ["SPV_KHR_float_controls"],
-                     capabilities = [SpvCapabilitySignedZeroInfNanPreserve],
-                     SpvExecutionModeSignedZeroInfNanPreserve, 32);
-#endif
 #ifdef HK_AGX3_REFIT_TRIANGLES
 #define HK_AGX3_REFIT 1
 #define HK_AGX3_LEAF_ONLY HK_AGX3_NODE_LEAF
@@ -69,18 +59,13 @@ spirv_execution_mode(extensions = ["SPV_KHR_float_controls"],
 #define HK_AGX3_RECORDS_FIRST 0
 #endif
 layout(local_size_x = 8 * JOBS) in;
-#if defined(HK_AGX3_REFIT_BATCHED) && defined(HK_AGX3_REFIT_DIRECT)
-layout(push_constant) uniform CONSTS { hk_agx3_refit_direct_batch_args batch; };
-hk_agx3_refit_direct_task args;
-#elif defined(HK_AGX3_REFIT_BATCHED) && defined(HK_AGX3_REFIT)
+#if defined(HK_AGX3_REFIT_BATCHED) && defined(HK_AGX3_REFIT)
 layout(push_constant) uniform CONSTS { hk_agx3_refit_encode_batch_args batch; };
 hk_agx3_refit_encode_args args;
 #else
 layout(push_constant) uniform CONSTS
 {
-#ifdef HK_AGX3_REFIT_DIRECT
-   hk_agx3_refit_direct_args args;
-#elif defined(HK_AGX3_REFIT)
+#if defined(HK_AGX3_REFIT)
    hk_agx3_refit_encode_args args;
 #else
    hk_agx3_leaf_args args;
@@ -244,23 +229,6 @@ encode_instance(REF(vk_ir_instance_node) src, uint64_t output_bvh,
             uvec4(pointer.x, pointer.y, 1u, 0u));
 }
 
-#if defined(HK_AGX3_REFIT_DIRECT_FAST_F32) || defined(HK_AGX3_REFIT_DIRECT_FAST_F16)
-#ifdef HK_AGX3_REFIT_DIRECT_FAST_F16
-TYPE(f16vec3, 2);
-#endif
-
-vec3
-load_vertex_direct_fast(uint64_t addr)
-{
-#ifdef HK_AGX3_REFIT_DIRECT_FAST_F16
-   /* Read exactly xyz even when the vertex is only two-byte aligned. */
-   return vec3(DEREF(REF(f16vec3)(addr)));
-#else
-   return DEREF(REF(vec3)(addr));
-#endif
-}
-#endif
-
 void
 main()
 {
@@ -269,11 +237,7 @@ main()
    uint task = hk_agx3_batch_find_task(batch.group_ends, batch.count,
                                        batch.base_group + gl_WorkGroupID.x,
                                        wg, wg_count);
-#ifdef HK_AGX3_REFIT_DIRECT
-   args = DEREF(INDEX(hk_agx3_refit_direct_task, batch.tasks, task));
-#else
    args = DEREF(INDEX(hk_agx3_refit_encode_args, batch.tasks, task));
-#endif
 #else
    uint wg = gl_WorkGroupID.x;
 #endif
@@ -281,36 +245,7 @@ main()
    uint id = wg * JOBS + slot;
    /* Every lane reaches every subgroup operation; a job that has no node to
     * encode, or fails a check, only stops doing work. */
-#ifdef HK_AGX3_REFIT_DIRECT
-   libagx_gen1_as_metadata live_meta =
-      DEREF(REF(libagx_gen1_as_metadata)(args.metadata));
-   if (live_meta.retained_bytes == 0ul)
-      return;
-   uint64_t retained = live_meta.native_base + live_meta.retained_offset;
-   hk_agx3_retained_state saved = DEREF(REF(hk_agx3_retained_state)(retained));
-   uint jobs = saved.job_count;
-   uint leaf_jobs = saved.leaf_jobs;
-   if (leaf_jobs > jobs || leaf_jobs + saved.inner_jobs != jobs)
-      leaf_jobs = jobs;
-   if (wg * JOBS >= leaf_jobs)
-      return;
-   uint64_t records = retained + uint64_t(HK_AGX3_RETAINED_STATE_BYTES);
-   uint64_t offsets = records + uint64_t(jobs) * uint64_t(HK_AGX3_RETAINED_JOB_BYTES);
-   bool live = id < jobs;
-   hk_agx3_retained_job record;
-   uint count = 0u, kind = 0u;
-   uint root_slot = 0u, child_slot = 0u;
-   uint64_t output_bvh = args.output_bvh;
-   if (live) {
-      record = DEREF(INDEX(hk_agx3_retained_job, records, id));
-      kind = (record.kind_count >> 4) & 15u;
-      live = kind != HK_AGX3_NODE_INNER;
-   }
-   if (live) {
-      root_slot = record.root_slot;
-      child_slot = record.child_slot;
-      count = record.kind_count & 15u;
-#elif defined(HK_AGX3_REFIT)
+#if defined(HK_AGX3_REFIT)
    hk_agx3_refit_state refit = DEREF(REF(hk_agx3_refit_state)(args.refit));
    if (wg >= refit.dispatch[0])
       return;
@@ -379,7 +314,6 @@ main()
    vec3 my_vertices[VERTICES];
    uint my_primitive = 0, my_primitive1 = 0, my_geometry_id = 0, my_type = 0;
    uint my_bad = 0;
-#if !defined(HK_AGX3_REFIT_DIRECT)
    VOID_REF child_ir = 0ul;
 #if !defined(HK_AGX3_REFIT)
    uint raw_off = 0u;
@@ -400,10 +334,8 @@ main()
       child_ir = OFFSET(inter_bvh, child_off);
 #endif
    }
-#endif
    if (mine) {
       if (!leaf) {
-#if !defined(HK_AGX3_REFIT_DIRECT)
          REF(vk_ir_node) src = REF(vk_ir_node)(child_ir);
          if (aabbs) {
             REF(vk_ir_aabb_node) box = REF(vk_ir_aabb_node)(src);
@@ -418,94 +350,11 @@ main()
             if (my_lo[a] > my_hi[a])
                my_bad |= HK_AGX3_LEAF_RANGE;
          }
-#endif
       } else {
 #ifndef HK_AGX3_LEAF_PAIRS
          vec3 tri[3];
          uint geometry_flags;
-#ifdef HK_AGX3_REFIT_DIRECT
-         uint prim_id = DEREF(INDEX(uint32_t, offsets, record.first + lane)) /
-                        SIZEOF(vk_ir_triangle_node);
-         if (prim_id >= args.leaf_bound) {
-            my_bad |= HK_AGX3_LEAF_RANGE;
-            geometry_flags = 0u;
-            my_primitive = 0u;
-            tri[0] = vec3(0.0);
-            tri[1] = vec3(0.0);
-            tri[2] = vec3(0.0);
-         } else {
-#ifdef HK_AGX3_REFIT_BATCHED
-            uint g = 0u;
-            if (args.geometry_count > 1u) {
-               uint glo = 0u, ghi = args.geometry_count;
-               while (glo + 1u < ghi) {
-                  uint gmid = (glo + ghi) >> 1;
-                  if (DEREF(INDEX(vk_bvh_geometry_data, args.geometries, gmid)).first_id <= prim_id)
-                     glo = gmid;
-                  else
-                     ghi = gmid;
-               }
-               g = glo;
-            }
-            vk_bvh_geometry_data geom =
-               DEREF(INDEX(vk_bvh_geometry_data, args.geometries, g));
-            uint local_prim = prim_id - geom.first_id;
-#else
-            vk_bvh_geometry_data geom = args.geometry;
-            uint local_prim = prim_id;
-#endif
-            geometry_flags = geom.geometry_id;
-            my_primitive = local_prim;
-#if defined(HK_AGX3_REFIT_DIRECT_FAST_F32) || defined(HK_AGX3_REFIT_DIRECT_FAST_F16)
-            uvec3 indices = local_prim * 3u + uvec3(0u, 1u, 2u);
-            if (geom.index_format == VK_INDEX_TYPE_UINT16) {
-               indices = uvec3(DEREF(INDEX(uint16_t, geom.indices, uint64_t(indices.x))),
-                               DEREF(INDEX(uint16_t, geom.indices, uint64_t(indices.y))),
-                               DEREF(INDEX(uint16_t, geom.indices, uint64_t(indices.z))));
-            } else if (geom.index_format == VK_INDEX_TYPE_UINT32) {
-               indices = uvec3(DEREF(INDEX(uint32_t, geom.indices, uint64_t(indices.x))),
-                               DEREF(INDEX(uint32_t, geom.indices, uint64_t(indices.y))),
-                               DEREF(INDEX(uint32_t, geom.indices, uint64_t(indices.z))));
-            }
-            /* vk_fill_geometry_data folds firstVertex and primitiveOffset into
-             * the vertex and index addresses for both paths. */
-            vec3 v0 = load_vertex_direct_fast(geom.data + uint64_t(indices.x) * uint64_t(geom.stride));
-            vec3 v1 = load_vertex_direct_fast(geom.data + uint64_t(indices.y) * uint64_t(geom.stride));
-            vec3 v2 = load_vertex_direct_fast(geom.data + uint64_t(indices.z) * uint64_t(geom.stride));
-            /* An updatable structure keeps an inactive triangle as zero
-             * vertices (VK_BUILD_FLAG_ALWAYS_ACTIVE). */
-            if (any(isnan(v0)) || any(isnan(v1)) || any(isnan(v2))) {
-               tri[0] = vec3(0.0);
-               tri[1] = vec3(0.0);
-               tri[2] = vec3(0.0);
-            } else {
-               tri[0] = v0;
-               tri[1] = v1;
-               tri[2] = v2;
-            }
-#else
-            triangle_vertices vertices =
-               load_vertices(geom.data,
-                             load_indices(geom.indices, geom.index_format, local_prim),
-                             geom.vertex_format, geom.stride);
-            if (geom.transform != 0ul) {
-               mat4 transform = mat4(1.0);
-               for (uint col = 0; col < 4; col++)
-                  for (uint row = 0; row < 3; row++)
-                     transform[col][row] = DEREF(INDEX(float, geom.transform, col + row * 4));
-               for (uint i = 0; i < 3; i++)
-                  vertices.vertex[i] = transform * vertices.vertex[i];
-            }
-            /* An updatable structure keeps an inactive triangle as zero
-             * vertices (VK_BUILD_FLAG_ALWAYS_ACTIVE). */
-            bool inactive = false;
-            for (uint i = 0; i < 3; i++)
-               inactive = inactive || any(isnan(vertices.vertex[i]));
-            for (uint v = 0; v < 3; ++v)
-               tri[v] = inactive ? vec3(0.0) : vertices.vertex[v].xyz;
-#endif
-         }
-#elif defined(HK_AGX3_REFIT)
+#if defined(HK_AGX3_REFIT)
          if (args.triangles != 0ul) {
             REF(hk_agx3_refit_triangle) src =
                INDEX(hk_agx3_refit_triangle, args.triangles, record.first + lane);
@@ -724,7 +573,7 @@ main()
       store128(geometry + 16ul, uvec4(hi_bits, my_geometry_id));
       store128(geometry + 32ul, uvec4(my_primitive, 0u, 0u, 0u));
       store128(geometry + 48ul, uvec4(0u));
-#if defined(HK_AGX3_REFIT) && !defined(HK_AGX3_REFIT_DIRECT)
+#if defined(HK_AGX3_REFIT)
    } else if (mine && instances) {
       /* As the envelope lays them out after the nodes. */
       uint64_t transforms = uint64_t(refit.end_slot) * 64ul;
