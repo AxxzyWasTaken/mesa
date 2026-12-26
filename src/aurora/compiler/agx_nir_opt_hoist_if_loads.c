@@ -116,10 +116,48 @@ def_halves(const nir_def *def)
 }
 
 static bool
+is_scs_sysval(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_load_scs_thread_index_agx:
+   case nir_intrinsic_load_scs_batch_index_agx:
+   case nir_intrinsic_load_scs_ray_index_agx:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+is_pure_scs_load(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_scs_agx:
+      return true;
+   case nir_intrinsic_load_scs_indexed_agx:
+   case nir_intrinsic_load_scs_base_agx:
+   case nir_intrinsic_load_scs_register_agx:
+      return nir_intrinsic_flags(intr) == 0;
+   default:
+      return false;
+   }
+}
+
+static bool
 is_load(const nir_instr *instr)
 {
    if (instr->type != nir_instr_type_intrinsic)
       return false;
+
+   if (is_pure_scs_load(instr))
+      return true;
 
    const nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
    return op == nir_intrinsic_load_agx || op == nir_intrinsic_load_constant_agx;
@@ -136,6 +174,7 @@ is_movable(nir_instr *instr)
 
    nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
    return intr->intrinsic == nir_intrinsic_load_preamble ||
+          is_scs_sysval(instr) || is_pure_scs_load(instr) ||
           (is_load(instr) && nir_intrinsic_can_reorder(intr));
 }
 
@@ -187,6 +226,8 @@ may_write_memory(const nir_instr *instr)
       const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
       if (is_barrier(instr))
          return true;
+      if (is_pure_scs_load(instr))
+         return false;
       return !(nir_intrinsic_infos[intr->intrinsic].flags &
                NIR_INTRINSIC_CAN_ELIMINATE);
    }
@@ -354,6 +395,7 @@ gather_arm_ex(struct hoist_state *s, nir_block *pre, struct exec_list *list,
               bool disallow_writable_loads)
 {
    util_dynarray_clear(instrs);
+   bool seen_write = disallow_writable_loads;
 
    foreach_list_typed(nir_cf_node, node, node, list) {
       if (node->type == nir_cf_node_if) {
@@ -361,6 +403,9 @@ gather_arm_ex(struct hoist_state *s, nir_block *pre, struct exec_list *list,
          if (cf_list_may_stop_lanes_ex(&nif->then_list, stop_on_barrier) ||
              cf_list_may_stop_lanes_ex(&nif->else_list, stop_on_barrier))
             return;
+         if (cf_list_may_write_memory(&nif->then_list) ||
+             cf_list_may_write_memory(&nif->else_list))
+            seen_write = true;
          continue;
       }
       if (node->type != nir_cf_node_block)
@@ -370,10 +415,15 @@ gather_arm_ex(struct hoist_state *s, nir_block *pre, struct exec_list *list,
          if (may_stop_lanes(instr) || (stop_on_barrier && is_barrier(instr)))
             return;
 
+         if (may_write_memory(instr))
+            seen_write = true;
+
          if (!is_movable(instr))
             continue;
          if (disallow_writable_loads && is_load(instr) &&
              !is_readonly_load(instr))
+            continue;
+         if (seen_write && is_pure_scs_load(instr))
             continue;
 
          uint64_t hash;
