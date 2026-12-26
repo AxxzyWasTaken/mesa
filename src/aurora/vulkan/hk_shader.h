@@ -1367,6 +1367,102 @@ hk_reopt_release(uint32_t *pending_jobs, uint64_t *pending_bytes,
    __atomic_fetch_sub(pending_jobs, 1u, __ATOMIC_RELAXED);
 }
 
+/* Hotness-prioritized Tier-1 re-optimization scheduling thresholds.
+ * Direct compute dispatches and graphics shader binds contribute weight 4 so
+ * a shader executed twice in recent frames reaches HOT (>= 8) while one-shot
+ * initialization shaders stay WARM and never preempt. Speculative multi-kernel
+ * single-kick ray-tracing template captures contribute weight 1 so active RT
+ * pipelines reach HOT within a few trace calls without outranking direct
+ * hot dispatches.
+ */
+#define HK_REOPT_USE_WEIGHT_DIRECT   4u
+#define HK_REOPT_USE_WEIGHT_CAPTURE  1u
+#define HK_REOPT_HOT_USES            8u
+#define HK_REOPT_RECENT_WINDOW       32768u
+#define HK_REOPT_MAX_PREEMPTS        4u
+
+enum hk_reopt_tier {
+   /* Never executed yet: compile smallest NIR first (SJF) to avoid giant
+    * startup shaders head-of-line blocking small ones. */
+   HK_REOPT_TIER_COLD = 0,
+   /* Executed once or a few times long ago (stale init/menu shader). */
+   HK_REOPT_TIER_STALE_ONCE = 1,
+   /* Recently executed once/few times, or stale multi-use shader. */
+   HK_REOPT_TIER_WARM = 2,
+   /* Actively repeating shader executed recently: highest priority, can
+    * cooperatively preempt in-flight lower-tier compiles. */
+   HK_REOPT_TIER_HOT = 3,
+};
+
+struct hk_reopt_prio_key {
+   uint32_t use_count;
+   uint32_t last_use_epoch;
+   size_t nir_size;
+   uint64_t seq;
+};
+
+static inline uint32_t
+hk_reopt_use_age(uint32_t cur_epoch, uint32_t last_use_epoch)
+{
+   const int32_t delta = (int32_t)(cur_epoch - last_use_epoch);
+   return delta > 0 ? (uint32_t)delta : 0u;
+}
+
+static inline enum hk_reopt_tier
+hk_reopt_tier_for(const struct hk_reopt_prio_key *k, uint32_t cur_epoch)
+{
+   if (k->use_count == 0)
+      return HK_REOPT_TIER_COLD;
+
+   const bool recent =
+      hk_reopt_use_age(cur_epoch, k->last_use_epoch) <= HK_REOPT_RECENT_WINDOW;
+   if (k->use_count >= HK_REOPT_HOT_USES)
+      return recent ? HK_REOPT_TIER_HOT : HK_REOPT_TIER_WARM;
+   return recent ? HK_REOPT_TIER_WARM : HK_REOPT_TIER_STALE_ONCE;
+}
+
+/* Return true when candidate `a` should be compiled before `b`. */
+static inline bool
+hk_reopt_outranks(const struct hk_reopt_prio_key *a,
+                  const struct hk_reopt_prio_key *b, uint32_t cur_epoch)
+{
+   const enum hk_reopt_tier ta = hk_reopt_tier_for(a, cur_epoch);
+   const enum hk_reopt_tier tb = hk_reopt_tier_for(b, cur_epoch);
+   if (ta != tb)
+      return ta > tb;
+
+   if (ta == HK_REOPT_TIER_WARM) {
+      const bool ra = hk_reopt_use_age(cur_epoch, a->last_use_epoch) <=
+                      HK_REOPT_RECENT_WINDOW;
+      const bool rb = hk_reopt_use_age(cur_epoch, b->last_use_epoch) <=
+                      HK_REOPT_RECENT_WINDOW;
+      if (ra != rb)
+         return ra;
+   }
+
+   if (ta >= HK_REOPT_TIER_WARM) {
+      /* Cost-efficiency ratio: higher use_count / max(nir_size, 8 KiB) first
+       * so hot medium-sized shaders upgrade rapidly while keeping large active
+       * kernels ahead of all lower tiers. Cross-multiplication avoids integer
+       * truncation and cannot overflow uint64_t (32-bit * 30-bit <= 62 bits). */
+      const uint64_t a_cost = CLAMP((uint64_t)a->nir_size, 8192ull, 1ull << 30);
+      const uint64_t b_cost = CLAMP((uint64_t)b->nir_size, 8192ull, 1ull << 30);
+      const uint64_t lhs = (uint64_t)a->use_count * b_cost;
+      const uint64_t rhs = (uint64_t)b->use_count * a_cost;
+      if (lhs != rhs)
+         return lhs > rhs;
+   }
+
+   if (a->nir_size != b->nir_size)
+      return a->nir_size < b->nir_size;
+
+   return a->seq < b->seq;
+}
+
+void hk_tier1_reopt_note_use(struct hk_device *dev,
+                             struct hk_tier1_reopt *reopt, uint32_t weight);
+void hk_device_reopt_drain_pending(struct hk_device *dev);
+
 /* The custom-border-emulating twin of a shader with a border source, built
  * on first use. Thread-safe; NULL if it cannot be built. */
 struct hk_api_shader *hk_border_twin(struct hk_device *dev,

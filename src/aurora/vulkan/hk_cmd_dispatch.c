@@ -899,6 +899,11 @@ hk_cmd_resolve_compute_border(struct hk_cmd_buffer *cmd)
          __atomic_load_n(&shader->tier1_twin, __ATOMIC_ACQUIRE);
       if (opt)
          cmd->state.cs.shader = opt;
+      else
+         hk_tier1_reopt_note_use(dev, shader->tier1_reopt,
+                                 cmd->m5_rt_capture
+                                    ? HK_REOPT_USE_WEIGHT_CAPTURE
+                                    : HK_REOPT_USE_WEIGHT_DIRECT);
    }
 }
 

@@ -201,6 +201,7 @@ fixture_fini(struct fixture *f)
       dev->reopt.enabled = false;
       util_queue_finish(&dev->reopt.queue);
       util_queue_finish(&dev->reopt.recover_queue);
+      hk_device_reopt_drain_pending(dev);
       util_queue_destroy(&dev->reopt.queue);
       util_queue_destroy(&dev->reopt.recover_queue);
       cnd_destroy(&dev->reopt.pause_cnd);

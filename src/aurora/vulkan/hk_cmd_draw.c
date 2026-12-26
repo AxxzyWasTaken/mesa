@@ -17329,6 +17329,9 @@ hk_cmd_bind_graphics_shader(struct hk_cmd_buffer *cmd,
          if (opt) {
             shader = opt;
             upgraded_tier1 = true;
+         } else {
+            hk_tier1_reopt_note_use(dev, shader->tier1_reopt,
+                                    HK_REOPT_USE_WEIGHT_DIRECT);
          }
       }
 

@@ -2060,6 +2060,9 @@ hk_CreateDevice(VkPhysicalDevice physicalDevice,
          mtx_init(&dev->reopt.pause_mtx, mtx_plain);
          cnd_init(&dev->reopt.pause_cnd);
          dev->reopt.pause_count = 0;
+         list_inithead(&dev->reopt.new_pending);
+         list_inithead(&dev->reopt.recover_pending);
+         dev->reopt.sched_lists_init = true;
          dev->reopt.initialized = true;
          dev->reopt.enabled = true;
       } else if (queue_ok) {
@@ -2189,6 +2192,7 @@ hk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       dev->reopt.enabled = false;
       util_queue_finish(&dev->reopt.queue);
       util_queue_finish(&dev->reopt.recover_queue);
+      hk_device_reopt_drain_pending(dev);
       util_queue_destroy(&dev->reopt.queue);
       util_queue_destroy(&dev->reopt.recover_queue);
       cnd_destroy(&dev->reopt.pause_cnd);

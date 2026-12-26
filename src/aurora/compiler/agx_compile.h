@@ -542,6 +542,11 @@ agx_compact_kernel_info(struct agx_shader_info *info)
 struct agx_shader_part {
    struct agx_shader_info info;
    void *binary;
+   /* Set when compilation stopped cooperatively via an active abort scope.
+    * Distinct from a compiler refusal: callers must not persist a refusal
+    * record and may re-queue the compile later.
+    */
+   bool aborted;
 };
 
 static inline bool
@@ -942,9 +947,28 @@ struct agx_shader_key {
    };
 };
 
+/* Optional per-thread cooperative preemption scope polled between optimization
+ * passes and speculative backend trials. When the active callback returns
+ * true, compilation latches aborted=true, stops promptly with no refusal
+ * diagnostic, and sets agx_shader_part::aborted.
+ */
+typedef bool (*agx_compile_should_abort_fn)(void *data);
+
+struct agx_compile_abort_scope {
+   agx_compile_should_abort_fn fn;
+   void *data;
+   bool aborted;
+   struct agx_compile_abort_scope *prev;
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+void agx_compile_abort_push(struct agx_compile_abort_scope *scope,
+                            agx_compile_should_abort_fn fn, void *data);
+void agx_compile_abort_pop(struct agx_compile_abort_scope *scope);
+bool agx_compile_should_abort(void);
 
 uint64_t agx_gather_texcoords(nir_shader *nir);
 

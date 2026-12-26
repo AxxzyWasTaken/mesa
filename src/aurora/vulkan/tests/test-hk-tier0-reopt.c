@@ -264,6 +264,186 @@ test_reopt_nested_nir_options_roundtrip(void)
    ralloc_free(orig);
 }
 
+static void
+test_reopt_priority_ranking(void)
+{
+   /* Age arithmetic handles normal deltas, concurrent epoch bumps ahead of
+    * cur_epoch, and uint32_t wraparound. */
+   CHECK(hk_reopt_use_age(100, 100) == 0);
+   CHECK(hk_reopt_use_age(100, 75) == 25);
+   CHECK(hk_reopt_use_age(100, 101) == 0);
+   CHECK(hk_reopt_use_age(5, UINT32_MAX - 2) == 8);
+   CHECK(hk_reopt_use_age(UINT32_MAX - 2, 5) == 0);
+
+   const uint32_t cur_epoch = 100000;
+   const uint32_t recent_epoch = cur_epoch - 10;
+   const uint32_t stale_epoch = cur_epoch - HK_REOPT_RECENT_WINDOW - 10;
+
+   const struct hk_reopt_prio_key hot_large = {
+      .use_count = HK_REOPT_HOT_USES,
+      .last_use_epoch = recent_epoch,
+      .nir_size = 10u << 20,
+      .seq = 50,
+   };
+   const struct hk_reopt_prio_key warm_recent = {
+      .use_count = HK_REOPT_USE_WEIGHT_DIRECT,
+      .last_use_epoch = recent_epoch,
+      .nir_size = 8192,
+      .seq = 10,
+   };
+   const struct hk_reopt_prio_key warm_stale_multi = {
+      .use_count = HK_REOPT_HOT_USES * 4,
+      .last_use_epoch = stale_epoch,
+      .nir_size = 8192,
+      .seq = 5,
+   };
+   const struct hk_reopt_prio_key stale_once = {
+      .use_count = HK_REOPT_USE_WEIGHT_DIRECT,
+      .last_use_epoch = stale_epoch,
+      .nir_size = 64u << 10,
+      .seq = 2,
+   };
+   const struct hk_reopt_prio_key cold_small = {
+      .use_count = 0,
+      .last_use_epoch = 0,
+      .nir_size = 4096,
+      .seq = 100,
+   };
+   const struct hk_reopt_prio_key cold_big = {
+      .use_count = 0,
+      .last_use_epoch = 0,
+      .nir_size = 10u << 20,
+      .seq = 1,
+   };
+
+   CHECK(hk_reopt_tier_for(&hot_large, cur_epoch) == HK_REOPT_TIER_HOT);
+   CHECK(hk_reopt_tier_for(&warm_recent, cur_epoch) == HK_REOPT_TIER_WARM);
+   CHECK(hk_reopt_tier_for(&warm_stale_multi, cur_epoch) == HK_REOPT_TIER_WARM);
+   CHECK(hk_reopt_tier_for(&stale_once, cur_epoch) == HK_REOPT_TIER_STALE_ONCE);
+   CHECK(hk_reopt_tier_for(&cold_small, cur_epoch) == HK_REOPT_TIER_COLD);
+
+   /* Strict tier ordering: HOT > WARM(recent) > WARM(stale multi) > STALE_ONCE > COLD. */
+   CHECK(hk_reopt_outranks(&hot_large, &warm_recent, cur_epoch));
+   CHECK(!hk_reopt_outranks(&warm_recent, &hot_large, cur_epoch));
+   CHECK(hk_reopt_outranks(&warm_recent, &warm_stale_multi, cur_epoch));
+   CHECK(!hk_reopt_outranks(&warm_stale_multi, &warm_recent, cur_epoch));
+   CHECK(hk_reopt_outranks(&warm_stale_multi, &stale_once, cur_epoch));
+   CHECK(hk_reopt_outranks(&stale_once, &cold_small, cur_epoch));
+
+   /* Inside COLD, shortest-job-first beats earlier FIFO sequence. */
+   CHECK(hk_reopt_outranks(&cold_small, &cold_big, cur_epoch));
+   CHECK(!hk_reopt_outranks(&cold_big, &cold_small, cur_epoch));
+
+   /* Equal cold sizes fall back to FIFO sequence. */
+   struct hk_reopt_prio_key cold_small_earlier = cold_small;
+   cold_small_earlier.seq = 99;
+   CHECK(hk_reopt_outranks(&cold_small_earlier, &cold_small, cur_epoch));
+   CHECK(!hk_reopt_outranks(&cold_small, &cold_small_earlier, cur_epoch));
+
+   /* Inside HOT, cost-efficiency uses / max(nir_size, 8 KiB) governs ranking
+    * without uint64_t overflow at extreme values. */
+   const struct hk_reopt_prio_key hot_eff_hi = {
+      .use_count = 80,
+      .last_use_epoch = recent_epoch,
+      .nir_size = 64u << 10,
+      .seq = 20,
+   };
+   const struct hk_reopt_prio_key hot_eff_lo = {
+      .use_count = 12,
+      .last_use_epoch = recent_epoch,
+      .nir_size = 16u << 10,
+      .seq = 1,
+   };
+   CHECK(hk_reopt_outranks(&hot_eff_hi, &hot_eff_lo, cur_epoch));
+   CHECK(!hk_reopt_outranks(&hot_eff_lo, &hot_eff_hi, cur_epoch));
+
+   const struct hk_reopt_prio_key hot_max_small = {
+      .use_count = UINT32_MAX,
+      .last_use_epoch = recent_epoch,
+      .nir_size = 8192,
+      .seq = 2,
+   };
+   const struct hk_reopt_prio_key hot_max_huge = {
+      .use_count = UINT32_MAX,
+      .last_use_epoch = recent_epoch,
+      .nir_size = 1ull << 31,
+      .seq = 1,
+   };
+   CHECK(hk_reopt_outranks(&hot_max_small, &hot_max_huge, cur_epoch));
+   CHECK(!hk_reopt_outranks(&hot_max_huge, &hot_max_small, cur_epoch));
+}
+
+struct abort_probe {
+   unsigned polls;
+   unsigned trip_at;
+};
+
+static bool
+abort_probe_cb(void *data)
+{
+   struct abort_probe *p = data;
+   return ++p->polls >= p->trip_at;
+}
+
+static void
+test_compile_cooperative_abort(void)
+{
+   static const enum agx_chip chips[] = {
+      AGX_CHIP_G14G,
+      AGX_CHIP_G15S,
+      AGX_CHIP_G17S,
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+      const enum agx_chip chip = chips[i];
+      const enum agx_isa_encoding enc = agx_chip_isa_encoding(chip);
+      struct agx_shader_key key = {
+         .dev = { .encoding = enc, .chip = chip },
+         .reserved_preamble = 32,
+         .fast_compile = false,
+      };
+
+      /* Immediate abort (poll 1) and mid-compile abort (poll 3). */
+      static const unsigned trips[] = { 1, 3 };
+      for (unsigned t = 0; t < ARRAY_SIZE(trips); ++t) {
+         nir_shader *nir = build_looped_compute_nir();
+         if (enc == AGX_ISA_ENCODING_AGX2)
+            agx_preprocess_nir(nir);
+         else
+            agx_preprocess_nir_native(nir, chip);
+
+         struct abort_probe probe = { .polls = 0, .trip_at = trips[t] };
+         struct agx_compile_abort_scope scope;
+         struct agx_shader_part part = {0};
+
+         agx_compile_abort_push(&scope, abort_probe_cb, &probe);
+         const bool ok = agx_compile_shader_nir(nir, &key, &part);
+         agx_compile_abort_pop(&scope);
+
+         CHECK(!ok);
+         CHECK(scope.aborted);
+         CHECK(part.aborted);
+         CHECK(part.binary == NULL);
+         CHECK(probe.polls == trips[t]);
+         CHECK(!agx_compile_should_abort());
+         ralloc_free(nir);
+      }
+
+      /* After popping the scope, a normal compile completes cleanly. */
+      nir_shader *nir = build_looped_compute_nir();
+      if (enc == AGX_ISA_ENCODING_AGX2)
+         agx_preprocess_nir(nir);
+      else
+         agx_preprocess_nir_native(nir, chip);
+
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(nir, &key, &part));
+      CHECK(!part.aborted && part.binary != NULL && part.info.binary_size > 0);
+      free(part.binary);
+      ralloc_free(nir);
+   }
+}
+
 int
 main(void)
 {
@@ -275,6 +455,8 @@ main(void)
    test_reopt_budget_reservation();
    test_reopt_byte_limit();
    test_reopt_nested_nir_options_roundtrip();
+   test_reopt_priority_ranking();
+   test_compile_cooperative_abort();
    glsl_type_singleton_decref();
    puts("PASS hk_tier0_reopt");
    return 0;
