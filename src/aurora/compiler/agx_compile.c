@@ -33744,9 +33744,16 @@ agx_compile_function(nir_shader *nir, nir_function_impl *impl,
          !m5_loose_tex_remat &&
          (out->stats.texture_operations > 0 || out->uses_ray_traversal) &&
          selected_sched_mode == AGX_M5_SAMPLE_SCHED_DEFAULT;
+      /* Keep pure-memory looping compute kernels (GEMVs, GEMMs, attention,
+       * MoE, etc.) out of cliff PRESSURE_FIRST just like try_compute_pf above:
+       * PRESSURE_FIRST skips loop ILP scheduling and serializes inner-loop
+       * device_load batches / cooperative-matrix overlap to chase an extra
+       * occupancy tier. */
       const bool agx3_compute_cliff_pf =
          agx3_main && m5_compute && remat_cap != 0 && !try_compute_pf &&
          !(m5_dense_tex_remat && !has_loop && gprs > 112) &&
+         !(has_loop && out->stats.texture_operations == 0 &&
+           !out->uses_ray_traversal) &&
          selected_sched_mode == AGX_M5_SAMPLE_SCHED_DEFAULT &&
          agx3_should_try_cliff_rescue(key->dev.encoding, out);
       /* The loop below stops at the first trial that lifts the tier, so keep
