@@ -1030,6 +1030,7 @@ if with_tests
          'test/test-ubo-zero-page-and-postdom-hoist.cpp',
          'test/test-spill-edge-scratch.cpp',
          'test/test-spill-phi-sources.cpp',
+         'test/test-spill-loop-phi-fanout.cpp',
          'test/test-unflatten-wide-selects.cpp',
          'test/test-agx-register-cache.cpp',
          'test/test-agx3c-collect-split.cpp',
