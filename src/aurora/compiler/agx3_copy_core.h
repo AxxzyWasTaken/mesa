@@ -77,16 +77,32 @@ bool agx3_copy_encode_uniform_to_reg32(enum agx_isa_encoding encoding,
                                        uint8_t out[AGX3_COPY_MAX_LENGTH],
                                        uint8_t *len);
 
+bool agx3_copy_encode_uniform_to_reg32_wait(enum agx_isa_encoding encoding,
+                                            uint16_t dest_half,
+                                            uint16_t uniform_half,
+                                            bool dest_cache,
+                                            uint16_t wait_mask,
+                                            uint8_t out[AGX3_COPY_MAX_LENGTH],
+                                            uint8_t *len);
+
 /*
  * Encode `copy dest16, uniform16` (f9=2, f10=1, f23=3, f24=1, f17=uniform):
- * ep0 below half 128, ep1 from half 128 on AGX3B (10 B) and AGX3C (8 B).
- * Carries no wait bits; callers must retire pending producers before issuing.
+ * ep0 below half 128 when the wait fits, ep1 otherwise (10 B on AGX3B, 8 B
+ * on AGX3C).
  */
 bool agx3_copy_encode_uniform_to_reg16(enum agx_isa_encoding encoding,
                                        uint16_t dest_half,
                                        uint16_t uniform_half, bool dest_cache,
                                        uint8_t out[AGX3_COPY_MAX_LENGTH],
                                        uint8_t *len);
+
+bool agx3_copy_encode_uniform_to_reg16_wait(enum agx_isa_encoding encoding,
+                                            uint16_t dest_half,
+                                            uint16_t uniform_half,
+                                            bool dest_cache,
+                                            uint16_t wait_mask,
+                                            uint8_t out[AGX3_COPY_MAX_LENGTH],
+                                            uint8_t *len);
 
 #ifdef __cplusplus
 }

@@ -509,9 +509,11 @@ agx3_alu_sqrt_step_source_modifiers(enum agx_isa_encoding enc, uint16_t dest, ui
                        uint8_t out[AGX3_ALU_MAX_LENGTH], uint8_t *len)
 {
    const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
-   if ((enc != AGX_ISA_ENCODING_AGX3B && !m5) || (m5 && wait_mask) || !out || !len || dest >= 256 ||
+   const unsigned slots = m5 ? 8u : 6u;
+   if ((enc != AGX_ISA_ENCODING_AGX3B && !m5) || !out || !len || dest >= 256 ||
        src >= 256 || ((dest | src) & 1) ||
-       (unsigned)hint > AGX3_ALU_HINT_CACHE || (wait_mask & ~UINT16_C(0x3f)))
+       (unsigned)hint > AGX3_ALU_HINT_CACHE ||
+       (wait_mask & ~((1u << slots) - 1u)))
       return false;
    /* Apple sqrt emits this step followed by FMUL with the original input.
     * Ordinary rsqrt is a distinct opcode and cannot replace this operation.
@@ -523,14 +525,15 @@ agx3_alu_sqrt_step_source_modifiers(enum agx_isa_encoding enc, uint16_t dest, ui
    const struct agx3_field_kv base_c[] = {
       {9,2},{10,2},{25,2},{26,2},{33,3},{34,68},
    };
-   struct agx3_field_kv fields[13] = {
+   struct agx3_field_kv fields[15] = {
       {2,dest},{18,src},{11,dest_cache},
       {27,hint == AGX3_ALU_HINT_CACHE},{29,hint == AGX3_ALU_HINT_DISCARD},
       {30,src_abs}, {31,src_neg},
    };
-   for (unsigned i = 0; i < 6; ++i)
+   for (unsigned i = 0; i < slots; ++i)
       fields[7+i] = (struct agx3_field_kv){35+i,!!(wait_mask & (1u<<i))};
-   return agx3_bind_compose(enc,AGX3_MN_f32sqrtstep,0,m5 ? base_c : base,m5 ? 6 : 4,fields,13,out,len);
+   return agx3_bind_compose(enc,AGX3_MN_f32sqrtstep,0,m5 ? base_c : base,
+                            m5 ? 6 : 4,fields,7 + slots,out,len);
 }
 
 bool

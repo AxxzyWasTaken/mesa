@@ -6596,6 +6596,28 @@ test_native_sqrt_step_negation(void)
    assert(!agx3_alu_sqrt_step_source_modifiers(
       AGX_ISA_ENCODING_AGX3B, 4, 0, AGX3_ALU_HINT_CACHE, true, 0x40,
       false, true, bytes, &len));
+
+   /* AGX3C encodes all eight scoreboard wait slots (f35..f42) and the full
+    * 256-half register file directly on f32sqrtstep. */
+   const uint16_t m5_waits[] = {0u, 1u, 0x20u, 0x40u, 0x80u, 0xa5u, 0xffu};
+   for (unsigned wi = 0; wi < sizeof(m5_waits) / sizeof(m5_waits[0]); ++wi) {
+      for (unsigned mod = 0; mod < 4; ++mod) {
+         assert(agx3_alu_sqrt_step_source_modifiers(
+            AGX_ISA_ENCODING_AGX3C, 254, 252, AGX3_ALU_HINT_CACHE, true,
+            m5_waits[wi], (mod & 1u) != 0, (mod & 2u) != 0, bytes, &len));
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         assert(agx3_decode(&agx3c_table, bytes, len, AGX3_MN_f32sqrtstep,
+                            f) >= 0);
+         assert(f[2] == 254 && f[18] == 252 && f[11] == 1 && f[27] == 1);
+         assert(f[30] == (mod & 1u) && f[31] == ((mod >> 1) & 1u));
+         assert(f[33] == 3 && f[34] == 68);
+         for (unsigned s = 0; s < 8; ++s)
+            assert(f[35 + s] == ((m5_waits[wi] >> s) & 1u));
+      }
+   }
+   assert(!agx3_alu_sqrt_step_source_modifiers(
+      AGX_ISA_ENCODING_AGX3C, 4, 0, AGX3_ALU_HINT_CACHE, true, 0x100,
+      false, false, bytes, &len));
 }
 
 static void

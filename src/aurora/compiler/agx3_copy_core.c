@@ -235,45 +235,78 @@ agx3_copy_encode_reg_to_uniform_g18g(enum agx_isa_encoding encoding,
 }
 
 bool
+agx3_copy_encode_uniform_to_reg16_wait(enum agx_isa_encoding encoding,
+                                       uint16_t dest_half,
+                                       uint16_t uniform_half, bool dest_cache,
+                                       uint16_t wait_mask,
+                                       uint8_t out[AGX3_COPY_MAX_LENGTH],
+                                       uint8_t *len)
+{
+   const bool m5 = encoding == AGX_ISA_ENCODING_AGX3C;
+   const unsigned slots = m5 ? 8 : 6;
+   if (out == NULL || len == NULL ||
+       (encoding != AGX_ISA_ENCODING_AGX3B && !m5) ||
+       dest_half >= 256 || uniform_half >= 512 ||
+       wait_mask >= (1u << slots))
+      return false;
+
+   /* The 16-bit widths of agx3_copy_encode_reg16() with the uniform source
+    * selector of agx3_copy_encode_uniform_to_reg32(). A 16-bit value is one
+    * half in either file, so neither index is aligned. Scoreboard waits
+    * occupy f30..f35 (AGX3B) or f30..f37 (AGX3C); compact ep0 carries
+    * single-slot waits below half 128 and ep1 carries arbitrary masks and
+    * high destinations.
+    */
+   const struct agx3_field_kv baseline_b[] = {
+      KV(9, 2), KV(10, 1), KV(23, 3), KV(24, 1),
+   };
+   const struct agx3_field_kv baseline_c[] = {
+      KV(9, 2), KV(10, 1), KV(23, 3), KV(24, 1), KV(28, 3), KV(29, 35),
+   };
+   struct agx3_field_kv overrides[11] = {
+      KV(2, dest_half), KV(17, uniform_half), KV(11, dest_cache),
+   };
+   unsigned n = 3;
+   for (unsigned i = 0; i < slots; ++i) {
+      if (wait_mask & (1u << i))
+         overrides[n++] = (struct agx3_field_kv)KV(30 + i, 1);
+   }
+
+   for (int ep = dest_half >= AGX3_COPY_REG16_DEST_HALVES ? 1 : 0; ep <= 1;
+        ++ep) {
+      if (agx3_bind_compose(encoding, AGX3_MN_copy, ep,
+                            m5 ? baseline_c : baseline_b,
+                            m5 ? AGX3_COPY_ARRAY_SIZE(baseline_c)
+                               : AGX3_COPY_ARRAY_SIZE(baseline_b),
+                            overrides, n, out, len))
+         return true;
+   }
+   return false;
+}
+
+bool
 agx3_copy_encode_uniform_to_reg16(enum agx_isa_encoding encoding,
                                   uint16_t dest_half, uint16_t uniform_half,
                                   bool dest_cache,
                                   uint8_t out[AGX3_COPY_MAX_LENGTH],
                                   uint8_t *len)
 {
-   const bool m5 = encoding == AGX_ISA_ENCODING_AGX3C;
-   if (out == NULL || len == NULL ||
-       (encoding != AGX_ISA_ENCODING_AGX3B && !m5) ||
-       dest_half >= 256 || uniform_half >= 512)
-      return false;
-
-   /* The 16-bit widths of agx3_copy_encode_reg16() with the uniform source
-    * selector of agx3_copy_encode_uniform_to_reg32(). A 16-bit value is one
-    * half in either file, so neither index is aligned.
-    */
-   const struct agx3_field_kv baseline[] = {
-      KV(9, 2), KV(10, 1), KV(23, 3), KV(24, 1),
-   };
-   const struct agx3_field_kv overrides[] = {
-      KV(2, dest_half), KV(17, uniform_half), KV(11, dest_cache),
-      KV(28, m5 ? 3 : 0), KV(29, m5 ? 35 : 0),
-   };
-
-   return agx3_bind_compose(encoding, AGX3_MN_copy,
-                            dest_half >= AGX3_COPY_REG16_DEST_HALVES ? 1 : 0,
-                            baseline,
-                            AGX3_COPY_ARRAY_SIZE(baseline), overrides,
-                            AGX3_COPY_ARRAY_SIZE(overrides), out, len);
+   return agx3_copy_encode_uniform_to_reg16_wait(encoding, dest_half,
+                                                 uniform_half, dest_cache, 0,
+                                                 out, len);
 }
 
 bool
-agx3_copy_encode_uniform_to_reg32(enum agx_isa_encoding encoding,
-                                  uint16_t dest_half, uint16_t uniform_half,
-                                  uint8_t out[AGX3_COPY_MAX_LENGTH],
-                                  uint8_t *len)
+agx3_copy_encode_uniform_to_reg32_wait(enum agx_isa_encoding encoding,
+                                       uint16_t dest_half,
+                                       uint16_t uniform_half, bool dest_cache,
+                                       uint16_t wait_mask,
+                                       uint8_t out[AGX3_COPY_MAX_LENGTH],
+                                       uint8_t *len)
 {
    const struct agx3_field_kv *baseline;
    unsigned nbaseline;
+   unsigned slots = 6;
 
    if (out == NULL || len == NULL)
       return false;
@@ -281,17 +314,20 @@ agx3_copy_encode_uniform_to_reg32(enum agx_isa_encoding encoding,
    if (encoding == AGX_ISA_ENCODING_AGX3B) {
       baseline = agx3b_copy_baseline;
       nbaseline = AGX3_COPY_ARRAY_SIZE(agx3b_copy_baseline);
+      slots = 6;
    } else if (agx_encoding_is_g17_class(encoding)) {
       /* G18G (agx3d) spells this copy with the agx3c field vector: the
        * applegpu_g18g build of a kernel storing a constant-buffer float4
        * reads it with copy.ep0 83 00 08 08 .. 83 06 0e 08 (f2 0..6,
        * f17 8..14, f23=3 f24=2 f28=3 f29=35), the G17G build with the same
-       * fields. Only those compact destinations are witnessed there. */
+       * fields. Direct AGX3D callers keep the compact no-wait domain; normal
+       * G18G compilation packs as AGX3C and transcodes to AGX3D ep1/ep2. */
       if (encoding == AGX_ISA_ENCODING_AGX3D &&
-          dest_half >= AGX3_COPY_REG16_DEST_HALVES)
+          (dest_half >= AGX3_COPY_REG16_DEST_HALVES || wait_mask != 0))
          return false;
       baseline = agx3c_copy_baseline;
       nbaseline = AGX3_COPY_ARRAY_SIZE(agx3c_copy_baseline);
+      slots = 8;
    } else {
       return false;
    }
@@ -302,21 +338,43 @@ agx3_copy_encode_uniform_to_reg32(enum agx_isa_encoding encoding,
       return false;
    if ((uniform_half & 1) || uniform_half + 2 > 512)
       return false;
+   if (wait_mask >= (1u << slots))
+      return false;
 
-   const struct agx3_field_kv overrides[] = {
+   struct agx3_field_kv overrides[11] = {
       KV(2, dest_half),
       KV(17, uniform_half),
+      KV(11, dest_cache),
    };
+   unsigned n = 3;
+   for (unsigned i = 0; i < slots; ++i) {
+      if (wait_mask & (1u << i))
+         overrides[n++] = (struct agx3_field_kv)KV(30 + i, 1);
+   }
 
-   if (dest_half < AGX3_COPY_REG16_DEST_HALVES)
+   if (encoding == AGX_ISA_ENCODING_AGX3D)
       return agx3_bind_compose(encoding, AGX3_MN_copy, agx3_bind_ep(encoding, 0),
-                               baseline, nbaseline, overrides,
-                               AGX3_COPY_ARRAY_SIZE(overrides), out, len);
+                               baseline, nbaseline, overrides, n, out, len);
 
-   /* Compact 4-byte ep0 carries a 7-bit destination in f2 (halves 0..127);
-    * destinations >= 128 move to ep1 (10-byte on AGX3B with f39=0, 8-byte on
-    * AGX3C) to deposit bit 7. High sources stay in ep0. */
-   return agx3_bind_compose(encoding, AGX3_MN_copy, 1, baseline, nbaseline,
-                            overrides,
-                            AGX3_COPY_ARRAY_SIZE(overrides), out, len);
+   /* Compact 4-byte ep0 carries a 7-bit destination (halves 0..127) and a
+    * single-slot wait; destinations >= 128 or wider wait masks move to ep1
+    * (10-byte on AGX3B, 8-byte on AGX3C). */
+   for (int ep = dest_half >= AGX3_COPY_REG16_DEST_HALVES ? 1 : 0; ep <= 1;
+        ++ep) {
+      if (agx3_bind_compose(encoding, AGX3_MN_copy, ep, baseline, nbaseline,
+                            overrides, n, out, len))
+         return true;
+   }
+   return false;
+}
+
+bool
+agx3_copy_encode_uniform_to_reg32(enum agx_isa_encoding encoding,
+                                  uint16_t dest_half, uint16_t uniform_half,
+                                  uint8_t out[AGX3_COPY_MAX_LENGTH],
+                                  uint8_t *len)
+{
+   return agx3_copy_encode_uniform_to_reg32_wait(encoding, dest_half,
+                                                 uniform_half, false, 0, out,
+                                                 len);
 }

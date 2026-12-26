@@ -679,6 +679,75 @@ main(void)
       }
    }
 
+   /* Waiting uniform-to-register copies carry scoreboard wait masks directly
+    * on ep0 (single-slot low dest) and ep1 (multi-slot or high dest) across
+    * both AGX3B (6 slots) and AGX3C (8 slots). */
+   {
+      const enum agx_isa_encoding encs[] = {
+         AGX_ISA_ENCODING_AGX3B,
+         AGX_ISA_ENCODING_AGX3C,
+      };
+      const uint16_t d16s[] = {0, 127, 128, 255};
+      const uint16_t u16s[] = {0, 255, 256, 511};
+      const uint16_t d32s[] = {0, 126, 128, 254};
+      const uint16_t u32s[] = {0, 254, 256, 510};
+      for (unsigned ei = 0; ei < ARRAY_SIZE(encs); ++ei) {
+         const enum agx_isa_encoding enc = encs[ei];
+         const bool m5 = enc == AGX_ISA_ENCODING_AGX3C;
+         const unsigned slots = m5 ? 8u : 6u;
+         const agx3_table *tbl = m5 ? &agx3c_table : &agx3b_table;
+         const uint16_t masks[] = {
+            0u, 1u, 1u << 5, (uint16_t)(m5 ? (1u << 6) : 0x3fu),
+            (uint16_t)(m5 ? (1u << 7) : 0x25u),
+            (uint16_t)((1u << slots) - 1u),
+         };
+         uint8_t buf[AGX3_COPY_MAX_LENGTH];
+         uint8_t blen = 0;
+         uint64_t fields[AGX3_MAX_FIELDS];
+
+         for (unsigned di = 0; di < ARRAY_SIZE(d16s); ++di) {
+            for (unsigned ui = 0; ui < ARRAY_SIZE(u16s); ++ui) {
+               for (unsigned mi = 0; mi < ARRAY_SIZE(masks); ++mi) {
+                  const bool cache = ((di + ui + mi) & 1u) != 0;
+                  CHECK(agx3_copy_encode_uniform_to_reg16_wait(
+                     enc, d16s[di], u16s[ui], cache, masks[mi], buf, &blen));
+                  int32_t form = agx3_decode(tbl, buf, blen, AGX3_MN_copy,
+                                             fields);
+                  CHECK(form >= 0 && fields[9] == 2 && fields[10] == 1 &&
+                        fields[23] == 3 && fields[24] == 1 &&
+                        fields[2] == d16s[di] && fields[17] == u16s[ui] &&
+                        fields[11] == (cache ? 1u : 0u));
+                  for (unsigned s = 0; s < slots; ++s)
+                     CHECK(fields[30 + s] == ((masks[mi] >> s) & 1u));
+               }
+            }
+         }
+         for (unsigned di = 0; di < ARRAY_SIZE(d32s); ++di) {
+            for (unsigned ui = 0; ui < ARRAY_SIZE(u32s); ++ui) {
+               for (unsigned mi = 0; mi < ARRAY_SIZE(masks); ++mi) {
+                  const bool cache = ((di + ui + mi) & 1u) != 0;
+                  CHECK(agx3_copy_encode_uniform_to_reg32_wait(
+                     enc, d32s[di], u32s[ui], cache, masks[mi], buf, &blen));
+                  int32_t form = agx3_decode(tbl, buf, blen, AGX3_MN_copy,
+                                             fields);
+                  CHECK(form >= 0 && fields[9] == 2 && fields[10] == 2 &&
+                        fields[23] == 3 && fields[24] == 2 &&
+                        fields[2] == d32s[di] && fields[17] == u32s[ui] &&
+                        fields[11] == (cache ? 1u : 0u));
+                  for (unsigned s = 0; s < slots; ++s)
+                     CHECK(fields[30 + s] == ((masks[mi] >> s) & 1u));
+               }
+            }
+         }
+
+         /* Reject out-of-range wait mask. */
+         CHECK(!agx3_copy_encode_uniform_to_reg16_wait(
+            enc, 0, 0, false, (uint16_t)(1u << slots), buf, &blen));
+         CHECK(!agx3_copy_encode_uniform_to_reg32_wait(
+            enc, 0, 0, false, (uint16_t)(1u << slots), buf, &blen));
+      }
+   }
+
    printf("%u checks, %u failures\n", checks, failures);
    return failures ? 1 : 0;
 }
