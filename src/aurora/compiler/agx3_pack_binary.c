@@ -834,7 +834,8 @@ agx3_try_float_modifier(struct util_dynarray *emission,
                                      (uint8_t)I->src[1].value, &m, &runtime,
                                      bytes, &len))
          return -1;
-      memcpy(util_dynarray_grow_bytes(emission, 1, len), bytes, len);
+      if (emission)
+         memcpy(util_dynarray_grow_bytes(emission, 1, len), bytes, len);
       return 1;
    }
 
@@ -14568,7 +14569,7 @@ agx3_cf_attempt_measure(const agx_context *ctx, unsigned size,
    a->carriers = agx3_native_stats.wait_carriers;
    a->loop_carriers = ctx->agx3_loop_carriers;
    if (agx_isa_is_agx3(ctx->key->dev.encoding) &&
-       !ctx->key->dev.emit_agx3d && ctx->stage == MESA_SHADER_COMPUTE &&
+       ctx->stage == MESA_SHADER_COMPUTE &&
        ctx->out && ctx->out->uses_ray_traversal) {
       a->loop_drains = agx3_native_stats.loop_cf_drains;
       a->drains = agx3_native_stats.cf_drains;
@@ -18532,7 +18533,7 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                const unsigned first = instr_index + 1;
                agx_block *header = agx_num_successors(block) == 1
                                           ? block->successors[0] : NULL;
-               if (!cf_has_pixel_prelude && !ctx->key->dev.emit_agx3d &&
+               if (!cf_has_pixel_prelude &&
                    ctx->stage == MESA_SHADER_COMPUTE && !cf_wait &&
                    agx3_is_loop_entry_push(I) && sl[instr_index].cf_push &&
                    first < count && agx_last_instr(block) == I &&
@@ -18543,8 +18544,8 @@ agx3_pack_shared(agx_context *ctx, struct util_dynarray *emission,
                    !ordered[first]->agx3_tex_coord_stage &&
                    !ordered[first]->agx3_tex_coords_staged &&
                    agx3_try_float_modifier(NULL, enc, ordered[first],
-                                          retire | res[first].wait_mask,
-                                          false) > 0) {
+                                           retire | res[first].wait_mask,
+                                           agx_is_g18g(&ctx->key->dev)) > 0) {
                   res[first].wait_mask |= retire;
                   cf_outstanding = 0;
                } else if (!cf_has_pixel_prelude &&

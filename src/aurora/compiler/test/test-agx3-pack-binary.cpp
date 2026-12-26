@@ -32564,3 +32564,130 @@ TEST_F(AGX3PackBinary, G18GStageCacheReuseSamplesAndFetches)
       }
    }
 }
+
+TEST_F(AGX3PackBinary, G18GLoopHeaderAluRetiresUnconsumedEntryGeneration)
+{
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(::testing::Message() << "mode=" << mode);
+      agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_block *entry = agx_start_block(b->shader);
+      agx_block *body = agx_test_block(b->shader);
+      body->loop_header = true;
+      agx_block_add_successor(entry, body);
+      agx_block_add_successor(body, body);
+
+      const agx_index base = agx_uniform(0, AGX_SIZE_64);
+      const agx_index initial = agx_register(4, AGX_SIZE_32);
+      const agx_index independent = agx_register(10, AGX_SIZE_32);
+      const agx_index extra = agx_register(12, AGX_SIZE_32);
+      agx_device_load_to(b, independent, base, agx_immediate(8),
+                         AGX_FORMAT_I32, 1, 0, false);
+      if (mode == 1) {
+         agx_device_load_to(b, extra, base, agx_immediate(12),
+                            AGX_FORMAT_I32, 1, 0, false);
+      }
+      agx_local_load_to(b, initial, agx_immediate(0),
+                        agx_register(0, AGX_SIZE_16), AGX_FORMAT_I32, 1);
+      agx_push_exec(b, 1);
+
+      agx_builder lb = agx_init_builder(b->shader, agx_after_block(body));
+      if (mode == 2) {
+         agx_index abs_init = initial;
+         abs_init.abs = true;
+         agx_fadd_to(&lb, agx_register(8, AGX_SIZE_32), abs_init,
+                     agx_immediate(0x80));
+      } else {
+         agx_fadd_to(&lb, agx_register(8, AGX_SIZE_32), initial, initial);
+      }
+      agx_device_store(&lb, agx_register(8, AGX_SIZE_32), base,
+                       agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+      agx_while_icmp(&lb, agx_register(0, AGX_SIZE_32),
+                     agx_register(2, AGX_SIZE_32), 1, AGX_ICOND_ULT, false,
+                     NULL);
+      agx_jmp_exec_any(&lb, body);
+      agx_pop_exec(&lb, 1);
+      agx_device_store(&lb, independent, base, agx_immediate(4),
+                       AGX_FORMAT_I32, 1, 0, false);
+      if (mode == 1) {
+         agx_device_store(&lb, extra, base, agx_immediate(16),
+                          AGX_FORMAT_I32, 1, 0, false);
+      }
+      agx_stop(&lb);
+
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem_ctx);
+      agx3_native_stats = {};
+      ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_EQ(agx3_native_stats.cf_drains, 0u);
+      EXPECT_EQ(agx3_native_stats.wait_carriers, 0u);
+
+      const char *why = nullptr;
+      unsigned at = 0;
+      ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+         << (why ? why : "?") << " at " << at;
+
+      /* Confirm the transcoded AGX3D f32add carries the folded wait mask. */
+      const uint8_t *p = (const uint8_t *)bin.data;
+      const size_t n = bin.size;
+      const unsigned want_mask = mode == 1 ? 7u : 3u;
+      bool saw_folded_add = false;
+      for (size_t off = 0; off < n;) {
+         const int len = agx3d_instr_length(p + off, n - off, NULL);
+         ASSERT_GT(len, 0);
+         uint64_t f[AGX3_MAX_FIELDS];
+         if (agx3_decode(&agx3d_table, p + off, (unsigned)len, AGX3_MN_f32add,
+                         f) >= 0) {
+            unsigned got_mask = 0;
+            for (unsigned bit = 0; bit < 8; ++bit)
+               got_mask |= (f[52 + bit] != 0) << bit;
+            if (got_mask == want_mask)
+               saw_folded_add = true;
+         }
+         off += (unsigned)len;
+      }
+      EXPECT_TRUE(saw_folded_add);
+   }
+}
+
+TEST_F(AGX3PackBinary, G18GRtComputePackMeasuresLoopDrains)
+{
+   agx_builder *b = builder(AGX_ISA_ENCODING_AGX3C);
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   agx_shader_info out = {};
+   out.uses_ray_traversal = true;
+   b->shader->out = &out;
+
+   agx_push_exec(b, 1);
+   agx_block *body = agx_test_block(b->shader);
+   agx_block *after = agx_test_block(b->shader);
+   agx_builder lb = agx_init_builder(b->shader, agx_after_block(body));
+   const agx_index base = agx_register(8, AGX_SIZE_64);
+   const agx_index result = agx_register(12, AGX_SIZE_32);
+   agx_device_load_to(&lb, result, base, agx_immediate(0),
+                      AGX_FORMAT_I32, 1, 0, false);
+   const agx_index r0l = agx_register(0, AGX_SIZE_16);
+   agx_break_if_icmp(&lb, r0l, r0l, 1, false, AGX_ICOND_UEQ, after);
+   agx_jmp_exec_any(&lb, body);
+   agx_pop_exec(&lb, 1);
+
+   agx_builder ab = agx_init_builder(b->shader, agx_after_block(after));
+   agx_device_store(&ab, result, base, agx_immediate(16),
+                    AGX_FORMAT_I32, 1, 0, false);
+   agx_stop(&ab);
+
+   struct util_dynarray bin;
+   util_dynarray_init(&bin, mem_ctx);
+   agx3_native_stats = {};
+   ASSERT_TRUE(agx3_pack_program(b->shader, &bin)) << agx3_last_pack_refusal();
+   ASSERT_GT(bin.size, 0u);
+   EXPECT_EQ(agx3_native_stats.loop_cf_drains, 0u);
+
+   const char *why = nullptr;
+   unsigned at = 0;
+   ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+      << (why ? why : "?") << " at " << at;
+}
