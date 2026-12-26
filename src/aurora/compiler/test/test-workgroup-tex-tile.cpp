@@ -165,9 +165,11 @@ make_static_3x3_shader(bool clamped, bool use_backend1, bool is_array,
    return b.shader;
 }
 
+enum class TexBinding { Direct, Indexed, Bindless };
+
 static nir_shader *
-make_dynamic_4x4_shader(unsigned orig_shared = 0, bool use_tex_offset = true,
-                        bool guarded = true)
+make_dynamic_4x4_shader(unsigned orig_shared, TexBinding binding,
+                        bool guarded = true, unsigned samples = 0)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "dynamic-4x4");
@@ -182,8 +184,14 @@ make_dynamic_4x4_shader(unsigned orig_shared = 0, bool use_tex_offset = true,
    nir_def *gy = nir_channel(&b, gid, 1);
    nir_def *mv_ptr = nir_load_preamble(&b, 1, 64, .base = 0);
    nir_def *out_ptr = nir_load_preamble(&b, 1, 64, .base = 8);
-   nir_def *tex_off =
-      use_tex_offset ? nir_load_preamble(&b, 1, 16, .base = 32) : NULL;
+   nir_def *desc = NULL;
+   nir_tex_src_type desc_type = nir_tex_src_texture_offset;
+   if (binding == TexBinding::Indexed) {
+      desc = nir_load_preamble(&b, 1, 16, .base = 32);
+   } else if (binding == TexBinding::Bindless) {
+      desc = nir_bindless_image_agx(&b, nir_imm_int(&b, 32), .desc_set = 0);
+      desc_type = nir_tex_src_texture_handle;
+   }
    nir_def *max_x = nir_load_preamble(&b, 1, 32, .base = 16);
    nir_def *max_y = nir_load_preamble(&b, 1, 32, .base = 18);
    nir_def *zero = nir_imm_int(&b, 0);
@@ -207,7 +215,8 @@ make_dynamic_4x4_shader(unsigned orig_shared = 0, bool use_tex_offset = true,
    nir_def *taps[16];
    for (int j = 0; j < 4; j++) {
       for (int i = 0; i < 4; i++) {
-         taps[j * 4 + i] = emit_txf_2d(&b, tex_off, xs[i], ys[j], true, false);
+         taps[j * 4 + i] = emit_txf_2d(&b, desc, xs[i], ys[j], true, false,
+                                       NULL, nir_type_float32, desc_type);
       }
    }
 
@@ -221,6 +230,15 @@ make_dynamic_4x4_shader(unsigned orig_shared = 0, bool use_tex_offset = true,
       }
       acc = nir_ffma(&b, row, nir_imm_float(&b, 0.25f + 0.05f * j), acc);
    }
+
+   for (unsigned i = 0; i < samples; i++) {
+      nir_def *coord = nir_i2f32(&b, nir_vec2(&b, xs[i % 4], ys[i / 4]));
+      nir_def *sample = nir_build_tex(
+         &b, nir_texop_txl, .coord = coord, .lod = nir_imm_float(&b, 0),
+         .dim = GLSL_SAMPLER_DIM_2D, .dest_type = nir_type_float32);
+      acc = nir_fadd(&b, acc, sample);
+   }
+
    nir_store_global(
       &b, acc, nir_iadd(&b, out_ptr, nir_u2u64(&b, nir_ishl_imm(&b, pix, 4))));
    if (guarded)
@@ -344,10 +362,47 @@ TEST(WorkgroupTexTile, Static1DRemap64x1LoopFill)
    ralloc_free(b.shader);
 }
 
+TEST(WorkgroupTexTile, Dynamic4x4MixedSampling)
+{
+   for (bool guarded : { false, true }) {
+      for (unsigned samples : { 7u, 8u }) {
+         nir_shader *s =
+            make_dynamic_4x4_shader(0, TexBinding::Indexed, guarded, samples);
+         const bool tile = samples < 8;
+         EXPECT_EQ(agx_nir_opt_workgroup_tex_tile(s), tile);
+         nir_validate_shader(s, "after mixed dynamic 4x4");
+
+         TileCounts c = count_shader(s);
+         EXPECT_EQ(c.txf, tile ? 17u : 16u);
+         EXPECT_EQ(c.loops, tile ? 1u : 0u);
+         if (!tile) {
+            EXPECT_EQ(c.wg_barriers, 0u);
+            EXPECT_EQ(s->info.shared_size, 0u);
+         }
+         ralloc_free(s);
+      }
+
+      nir_shader *s =
+         make_dynamic_4x4_shader(0, TexBinding::Bindless, guarded, 8);
+      EXPECT_TRUE(agx_nir_opt_workgroup_tex_tile(s));
+      nir_validate_shader(s, "after bindless mixed dynamic 4x4");
+      EXPECT_EQ(count_shader(s).loops, 1u);
+      ralloc_free(s);
+
+      /* One subgroup needs no shared reduction for the bounding box. */
+      s = make_dynamic_4x4_shader(0, TexBinding::Indexed, guarded, 8);
+      s->info.workgroup_size[1] = 4;
+      EXPECT_TRUE(agx_nir_opt_workgroup_tex_tile(s));
+      nir_validate_shader(s, "after single-subgroup mixed dynamic 4x4");
+      EXPECT_EQ(count_shader(s).loops, 1u);
+      ralloc_free(s);
+   }
+}
+
 TEST(WorkgroupTexTile, Dynamic4x4BoundingBoxChunked)
 {
    for (bool guarded : { true, false }) {
-      nir_shader *s = make_dynamic_4x4_shader(0, true, guarded);
+      nir_shader *s = make_dynamic_4x4_shader(0, TexBinding::Indexed, guarded);
       EXPECT_TRUE(agx_nir_opt_workgroup_tex_tile(s));
       nir_validate_shader(s, "after dynamic 4x4");
 
@@ -980,7 +1035,7 @@ TEST(WorkgroupTexTile, EndToEndCompileMultiChipAndG18Guard)
       /* Dynamic 4x4 starting from shared_size == 0 (and 64 B on G18G). */
       {
          unsigned orig_sh = (chip == AGX_CHIP_G18G) ? 64u : 0u;
-         nir_shader *s = make_dynamic_4x4_shader(orig_sh, false);
+         nir_shader *s = make_dynamic_4x4_shader(orig_sh, TexBinding::Direct);
          preprocess_for_chip(s, chip);
          struct agx_shader_key key = {};
          agx_device_key_set_target(&key.dev, chip);

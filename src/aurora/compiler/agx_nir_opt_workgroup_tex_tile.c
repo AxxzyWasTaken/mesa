@@ -2076,6 +2076,29 @@ try_dynamic_group(struct tile_state *st, nir_block *consumer_block,
       return false;
    unsigned tile_bytes = align(tile_cap * elem_bytes, 16u);
 
+   /* A cross-subgroup bounding box needs a shared reduction and a
+    * workgroup barrier before the fill. If the block already has at least
+    * half as many samples as taps (the fill's fetch budget), prefer keeping
+    * indexed fetches schedulable alongside those samples. Leave bindless
+    * fetches alone. They also address the descriptor heap, so coalescing
+    * them can still pay off. All taps in the group use the same descriptor.
+    */
+   if (st->num_sg > 1 &&
+       nir_tex_instr_src_index(taps[0].tex, nir_tex_src_texture_offset) >= 0) {
+      unsigned samples = 0;
+      nir_foreach_instr(instr, consumer_block) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         if (nir_tex_instr_need_sampler(tex) && !nir_tex_instr_is_query(tex))
+            samples++;
+      }
+
+      if (2 * samples >= num_taps)
+         return false;
+   }
+
    /* Verify no tap in the group depends on another tap in the group, and hoist
     * the pure coordinate/descriptor slice to `fill_cursor`. */
    nir_tex_instr *first_tex = taps[0].tex;
