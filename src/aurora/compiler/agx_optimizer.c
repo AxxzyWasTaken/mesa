@@ -1238,17 +1238,10 @@ agx_optimizer_inline_imm(agx_context *ctx, agx_instr **defs, agx_instr *I)
 
       /* AGX3B encodes saturated minifloat FMUL/FFMA on 32-bit destinations
        * natively (f32mul.ep2/3, f32fma.ep4/5); keep non-32-bit saturated dests
-       * in registers. G18G's saturated and f32->f16 narrowing FADD/FMUL/FFMA
-       * forms take register/uniform operands only, so never inline immediates
-       * into them. */
+       * in registers. */
       if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
           I->saturate && I->dest[0].size != AGX_SIZE_32 &&
           ((I->op == AGX_OPCODE_FFMA && s == 2) || I->op == AGX_OPCODE_FMUL))
-         continue;
-      if (ctx->key && agx_is_g18g(&ctx->key->dev) &&
-          (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
-           I->op == AGX_OPCODE_FMUL) &&
-          (I->saturate || I->dest[0].size == AGX_SIZE_16))
          continue;
 
       agx_instr *def = defs[src.value];
@@ -1507,9 +1500,9 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
     * Pulling that modifier into its producer invents saturated forms for
     * operations such as transcendental functions. AGX3B's 32-bit FFMA, FADD,
     * and FMUL all have native saturated forms (including minifloat immediates
-    * via f32mul.ep2/3 and f32fma.ep4/5), and G18G encodes saturated 32-bit
-    * and f32->f16 narrowing FFMA, FADD, and FMUL when no operand is an
-    * immediate; every other producer keeps the separate saturate. */
+    * via f32mul.ep2/3 and f32fma.ep4/5), and AGX3D encodes saturated 32-bit
+    * and f32->f16 narrowing FFMA, FADD, and FMUL (including minifloat
+    * immediates); every other producer keeps the separate saturate. */
    if (ctx->key &&
        (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B ||
         agx_is_g18g(&ctx->key->dev)) &&
@@ -1528,12 +1521,6 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
                  (I->op == AGX_OPCODE_FFMA || I->op == AGX_OPCODE_FADD ||
                   I->op == AGX_OPCODE_FMUL)) {
          allow_sat = true;
-         agx_foreach_src(I, s) {
-            if (I->src[s].type == AGX_INDEX_IMMEDIATE) {
-               allow_sat = false;
-               break;
-            }
-         }
       }
       if (!allow_sat)
          return false;
@@ -1586,11 +1573,10 @@ agx_optimizer_fmov_rev(agx_context *ctx, agx_instr *I, agx_instr *use)
          I->op != AGX_OPCODE_FFMA)))
       return false;
 
-   /* Fold immediate operands only for native narrowing forms. AGX3D
-    * also needs the explicit move for an immediate-bearing FMUL. */
+   /* Fold immediate operands only for native narrowing forms. */
    if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
        I->dest[0].size == AGX_SIZE_32 && use->dest[0].size == AGX_SIZE_16 &&
-       (I->op != AGX_OPCODE_FMUL || agx_is_g18g(&ctx->key->dev))) {
+       I->op != AGX_OPCODE_FMUL) {
       bool has_imm = false;
       agx_foreach_src(I, s) {
          if (I->src[s].type == AGX_INDEX_IMMEDIATE)

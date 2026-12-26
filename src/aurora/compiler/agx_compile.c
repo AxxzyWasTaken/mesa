@@ -8024,9 +8024,9 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
          }
 
          /* Half-destination FADD with an immediate:
-          * - `r32 + -0.0` narrows natively on M5 and G18G.
-          * - `r32 + imm` narrows natively on M5 (`agx3_falu_add_imm_narrow_m5`),
-          *   but not on G18G (materialize `imm` to f32 -> `fadd d16, r32, r32`).
+          * - `r32 + -0.0` narrows natively on AGX3C/AGX3D.
+          * - `r32 + imm` narrows natively on AGX3C/AGX3D
+          *   (`agx3_falu_add_imm_narrow_m5`).
           * - `mod(h16) + -0.0` (unsat) encodes via `hadd_{neg,abs}_negzero`.
           * - Any other `h16 + imm` has no AGX3C narrow-FADD immediate form;
           *   materialize `imm` to f16 so `agx3_falu_add_narrow_m5` encodes it. */
@@ -8045,10 +8045,6 @@ agx_lower_agx3c_unsupported_operands(agx_context *ctx)
                                                               AGX_SIZE_16);
                   progress = true;
                }
-            } else if (reg.size == AGX_SIZE_32 && g18g && !is_negzero) {
-               I->src[imm_s] =
-                  agx3c_materialize_minifloat(&b, I->src[imm_s], AGX_SIZE_32);
-               progress = true;
             }
          }
 

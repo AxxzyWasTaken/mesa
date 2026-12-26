@@ -2506,17 +2506,17 @@ agx3c_narrow_reg_src_ok(agx_index src, bool allow_half)
 
 /*
  * True when an immediate-bearing FADD/FFMA with a scalar 16-bit destination
- * has a grounded single-instruction AGX3C narrowing encoding:
- *  - Plain f2f16 (`fadd d16, r32, #-0.0`) on both M5 and G18G
- *    (agx3_falu_narrow_f32).
- *  - On M5 (!g18g), `fadd d16, r32, #imm` (agx3_falu_add_imm_narrow_m5) and
- *    `ffma d16` with an immediate addend, one immediate multiplier, or one
- *    immediate multiplier plus an immediate addend
+ * has a grounded single-instruction AGX3C/AGX3D narrowing encoding:
+ *  - Plain f2f16 (`fadd d16, r32, #-0.0`) (agx3_falu_narrow_f32).
+ *  - `fadd d16, r32, #imm` (agx3_falu_add_imm_narrow_m5) and `ffma d16` with
+ *    an immediate addend, one immediate multiplier, or one immediate
+ *    multiplier plus an immediate addend
  *    (agx3_falu_fma_{addend,mul,two}_imm_narrow_m5).
  */
 static inline bool
 agx3c_native_narrow_imm_falu(const agx_instr *I, bool emit_agx3d)
 {
+   (void)emit_agx3d;
    if (I->op == AGX_OPCODE_FADD && I->nr_srcs == 2) {
       const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
       const bool imm1 = I->src[1].type == AGX_INDEX_IMMEDIATE;
@@ -2531,10 +2531,10 @@ agx3c_native_narrow_imm_falu(const agx_instr *I, bool emit_agx3d)
          return false;
       if (plain_f2f16)
          return true;
-      return !emit_agx3d && !I->no_contraction;
+      return !I->no_contraction;
    }
 
-   if (!emit_agx3d && !I->no_contraction && I->op == AGX_OPCODE_FFMA &&
+   if (!I->no_contraction && I->op == AGX_OPCODE_FFMA &&
        I->nr_srcs == 3) {
       const bool imm0 = I->src[0].type == AGX_INDEX_IMMEDIATE;
       const bool imm1 = I->src[1].type == AGX_INDEX_IMMEDIATE;

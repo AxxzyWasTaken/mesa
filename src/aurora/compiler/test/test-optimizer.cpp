@@ -1013,8 +1013,15 @@ TEST_F(Optimizer, G18gFoldsSaturateAndNarrowIntoFaddFmulFfma)
       {"fmul_sat_narrow", AGX_OPCODE_FMUL, true, true, false, true},
       {"ffma_sat_narrow", AGX_OPCODE_FFMA, true, true, false, true},
       {"rcp_narrow_blocked", AGX_OPCODE_RCP, false, true, false, false},
-      {"fadd_imm_sat_blocked", AGX_OPCODE_FADD, true, false, true, false},
-      {"ffma_imm_narrow_blocked", AGX_OPCODE_FFMA, false, true, true, false},
+      {"fadd_imm_sat", AGX_OPCODE_FADD, true, false, true, true},
+      {"fmul_imm_sat", AGX_OPCODE_FMUL, true, false, true, true},
+      {"ffma_imm_sat", AGX_OPCODE_FFMA, true, false, true, true},
+      {"fadd_imm_narrow", AGX_OPCODE_FADD, false, true, true, true},
+      {"fmul_imm_narrow", AGX_OPCODE_FMUL, false, true, true, true},
+      {"ffma_imm_narrow", AGX_OPCODE_FFMA, false, true, true, true},
+      {"fadd_imm_sat_narrow", AGX_OPCODE_FADD, true, true, true, true},
+      {"fmul_imm_sat_narrow", AGX_OPCODE_FMUL, true, true, true, true},
+      {"ffma_imm_sat_narrow", AGX_OPCODE_FFMA, true, true, true, true},
    };
 
    for (const Case &c : cases) {
@@ -1053,8 +1060,8 @@ TEST_F(Optimizer, G18gFoldsSaturateAndNarrowIntoFaddFmulFfma)
       }
    }
 
-   /* Constant operand must not be inlined afterwards into saturated or
-    * narrowing G18G FADD/FMUL/FFMA. */
+   /* Constant operand now inlines cleanly into saturated or narrowing AGX3D
+    * FFMA as well. */
    for (bool narrow : {false, true}) {
       agx_builder *b = agx_test_builder(mem_ctx);
       struct agx_shader_key key = {};
@@ -1073,7 +1080,7 @@ TEST_F(Optimizer, G18gFoldsSaturateAndNarrowIntoFaddFmulFfma)
 
       EXPECT_EQ(I->dest[0].size, narrow ? AGX_SIZE_16 : AGX_SIZE_32);
       EXPECT_EQ(I->saturate, !narrow);
-      EXPECT_NE(I->src[2].type, AGX_INDEX_IMMEDIATE);
+      EXPECT_EQ(I->src[2].type, AGX_INDEX_IMMEDIATE);
    }
 }
 
