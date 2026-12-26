@@ -18818,8 +18818,8 @@ agx_ensure_cmdbuf_has_space(struct agx_batch *batch, struct agx_encoder *enc,
       }
       batch->g17p_bind_tail_latched = false;
       batch->g17p_have_latched_vs = false;
-   } else if (vdm && agx_chip_g17_m5(dev->chip)) {
-      /* The M5 command processor adds the render-context base to a Stream
+   } else if (vdm && agx_chip_hal300_path(dev->chip)) {
+      /* The HAL300 command processor adds the render-context base to a Stream
        * Link target, as it does to a PPP payload pointer: an absolute target
        * is read 0x1000000000 above the new chunk. Honeykrisp makes the same
        * translation in hk_cmd_buffer_emit_cs_jump(). */
@@ -18842,13 +18842,13 @@ agx_ensure_cmdbuf_has_space(struct agx_batch *batch, struct agx_encoder *enc,
    enc->end = enc->current + size;
 }
 
-/* M5 submits each dispatch from where it was recorded, so the compute stream of
- * a batch cannot be continued in another buffer. A draw that launches kernels
- * goes in a new batch if this one has little room left. */
+/* HAL300 submits each dispatch from its byte offset within batch->cdm.bo, so
+ * the compute stream of a batch cannot be continued in another buffer. A draw
+ * that launches kernels goes in a new batch if this one has little room left. */
 static bool
 agx_m5_compute_stream_full(const struct agx_batch *batch)
 {
-   return agx_chip_g17_m5(agx_device(batch->ctx->base.screen)->chip) &&
+   return agx_chip_hal300_path(agx_device(batch->ctx->base.screen)->chip) &&
           batch->cdm.bo && batch->cdm.end - batch->cdm.current < 0x10000;
 }
 
@@ -19934,9 +19934,11 @@ agx_draw_patches(struct agx_context *ctx, const struct pipe_draw_info *info,
       batch = agx_get_batch(ctx);
       if (unlikely(!batch))
          return;
-      /* Still a render of its own (agx_draw_vbo()). */
-      batch->g17g_prims = AGX_G17G_RENDER_PRIMS;
-      batch->g17g_small_budget = true;
+      if (m5) {
+         /* Still a render of its own (agx_draw_vbo()). */
+         batch->g17g_prims = AGX_G17G_RENDER_PRIMS;
+         batch->g17g_small_budget = true;
+      }
    }
 
    agx_batch_init_state(batch);
@@ -21397,7 +21399,8 @@ agx_draw_multi(struct pipe_context *pctx, const struct pipe_draw_info *info,
 
    /* HAL300 widens U8 indices to U16 per draw inside agx_draw_vbo(). */
    if (info->index_size == 1 && agx_chip_hal300_path(dev->chip) &&
-       agx_vdm_index_list_direct_is_hal300_inline(dev->chip)) {
+       agx_vdm_index_list_direct_is_hal300_inline(
+          agx_vdm_index_list_record_chip(dev->chip))) {
       util_draw_multi(pctx, info, drawid_offset, indirect, draws, num_draws);
       return;
    }
@@ -23711,7 +23714,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
     * the restart index remain unchanged; only the storage width changes. */
    if (info->index_size == 1 &&
        agx_chip_hal300_path(agx_device(pctx->screen)->chip) &&
-       agx_vdm_index_list_direct_is_hal300_inline(agx_device(pctx->screen)->chip)) {
+       agx_vdm_index_list_direct_is_hal300_inline(
+          agx_vdm_index_list_record_chip(agx_device(pctx->screen)->chip))) {
       if (indirect) {
          util_draw_indirect(pctx, info, drawid_offset, indirect);
          return;
@@ -23898,9 +23902,13 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
    if (unlikely(!batch))
       return;
 
-   /* Before anything of this draw is in the batch */
+   /* Before anything of this draw is in the batch. Nested driver draws from
+    * agx_draw_patches() and agx_draw_without_restart() stay in the outer
+    * draw's batch (which already ensured 64 KiB of CDM headroom) so
+    * batch->uniforms.tess_params and batch->heap remain valid. */
    const bool needs_ia_update = agx_draw_needs_ia_update(ctx);
-   if (unlikely(needs_ia_update && agx_m5_compute_stream_full(batch))) {
+   if (unlikely(agx_draw_should_flush_compute_stream(ctx, needs_ia_update) &&
+                agx_m5_compute_stream_full(batch))) {
       agx_flush_batch_for_reason(ctx, batch, "M5 compute stream full");
       batch = agx_get_batch(ctx);
       if (unlikely(!batch))
@@ -24215,7 +24223,8 @@ agx_draw_vbo(struct pipe_context *pctx, const struct pipe_draw_info *info,
       } else if (gsi->shape == POLY_GS_SHAPE_STATIC_INDEXED &&
                  agx_chip_hal300_path(agx_device(ctx->base.screen)->chip) &&
                  agx_vdm_index_list_direct_is_hal300_inline(
-                    agx_device(ctx->base.screen)->chip)) {
+                    agx_vdm_index_list_record_chip(
+                       agx_device(ctx->base.screen)->chip))) {
          /* HAL300 index lists take U16 or U32 indices only, as for the U8
           * API draws widened above; widen the static topology the same way,
           * its 0xff restarts included. */
