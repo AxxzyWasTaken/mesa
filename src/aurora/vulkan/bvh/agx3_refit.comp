@@ -26,7 +26,7 @@
 #include "hk_build_interface.h"
 #include "agx3_node.h"
 #if defined(HK_AGX3_REFIT_DIRECT_GRID)
-layout(local_size_x = HK_AGX3_REFIT_TOP_GROUP_SIZE) in;
+layout(local_size_x = HK_AGX3_REFIT_GROUP_SIZE) in;
 layout(push_constant) uniform CONSTS { hk_agx3_refit_direct_grid_args grid; };
 #elif defined(HK_AGX3_REFIT_TOP) && defined(HK_AGX3_REFIT_BATCHED)
 RO_TYPE(hk_agx3_refit_top_args, 8);
@@ -66,7 +66,7 @@ store_grid(uint64_t address, uint groups, uint local_x)
 }
 
 #ifdef HK_AGX3_REFIT_DIRECT_GRID
-shared uint s_subgroup_totals[HK_AGX3_REFIT_TOP_GROUP_SIZE / 32u];
+shared uint s_subgroup_totals[HK_AGX3_REFIT_GROUP_SIZE];
 shared uint s_chunk_total;
 
 void
@@ -76,12 +76,13 @@ main()
    uint sg_id = gl_SubgroupID;
    uint sg_lane = gl_SubgroupInvocationID;
    uint running = 0u;
-   for (uint base = 0u; base < grid.count; base += HK_AGX3_REFIT_TOP_GROUP_SIZE) {
+   for (uint base = 0u; base < grid.count; base += HK_AGX3_REFIT_GROUP_SIZE) {
       uint i = base + tid;
       uint groups = 0u;
       if (i < grid.count) {
          uint64_t meta =
             DEREF(INDEX(hk_agx3_refit_direct_task, grid.tasks, i)).metadata;
+         uint leaves = 0u;
          if (meta != 0ul) {
             libagx_gen1_as_metadata live =
                DEREF(REF(libagx_gen1_as_metadata)(meta));
@@ -90,28 +91,27 @@ main()
                hk_agx3_retained_state saved =
                   DEREF(REF(hk_agx3_retained_state)(retained));
                uint jobs = saved.job_count;
-               uint leaves = saved.leaf_jobs;
+               leaves = saved.leaf_jobs;
                if (leaves > jobs || leaves + saved.inner_jobs != jobs)
                   leaves = jobs;
-               groups = (leaves + HK_AGX3_NODE_JOBS_PER_GROUP - 1u) /
-                        HK_AGX3_NODE_JOBS_PER_GROUP;
             }
          }
+         groups = max(1u, (leaves + HK_AGX3_NODE_JOBS_PER_GROUP - 1u) /
+                             HK_AGX3_NODE_JOBS_PER_GROUP);
       }
       uint sg_inc = subgroupInclusiveAdd(groups);
-      if (sg_lane == 31u)
+      if (sg_lane == gl_SubgroupSize - 1u)
          s_subgroup_totals[sg_id] = sg_inc;
       controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                      gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
-      if (sg_id == 0u) {
-         uint v = sg_lane < (HK_AGX3_REFIT_TOP_GROUP_SIZE / 32u)
-                     ? s_subgroup_totals[sg_lane]
-                     : 0u;
-         uint ex = subgroupExclusiveAdd(v);
-         if (sg_lane < (HK_AGX3_REFIT_TOP_GROUP_SIZE / 32u))
-            s_subgroup_totals[sg_lane] = ex;
-         if (sg_lane == (HK_AGX3_REFIT_TOP_GROUP_SIZE / 32u) - 1u)
-            s_chunk_total = ex + v;
+      if (tid == 0u) {
+         uint sum = 0u;
+         for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            uint v = s_subgroup_totals[s];
+            s_subgroup_totals[s] = sum;
+            sum += v;
+         }
+         s_chunk_total = sum;
       }
       controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                      gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
@@ -119,13 +119,20 @@ main()
          DEREF(INDEX(uint32_t, grid.group_ends, i)) =
             running + s_subgroup_totals[sg_id] + sg_inc;
       running += s_chunk_total;
-      if (base + HK_AGX3_REFIT_TOP_GROUP_SIZE < grid.count) {
+      if (base + HK_AGX3_REFIT_GROUP_SIZE < grid.count) {
          controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup,
                         gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
       }
    }
-   if (tid == 0u)
-      store_grid(grid.grid, running, HK_AGX3_REFIT_ENCODE_GROUP_SIZE);
+   for (uint s = tid; s < grid.grid_count; s += HK_AGX3_REFIT_GROUP_SIZE) {
+      uint64_t start = uint64_t(s) * uint64_t(grid.max_groups);
+      uint slice = uint64_t(running) > start
+                      ? uint(min(uint64_t(running) - start,
+                                 uint64_t(grid.max_groups)))
+                      : 0u;
+      store_grid(grid.grid + uint64_t(s) * uint64_t(HK_AGX3_REFIT_GRID_BYTES),
+                 slice, HK_AGX3_REFIT_ENCODE_GROUP_SIZE);
+   }
 }
 #else /* !HK_AGX3_REFIT_DIRECT_GRID */
 
@@ -196,6 +203,9 @@ save(uint id)
                   id)) = ~0u;
    if (id >= jobs)
       return;
+   DEREF(INDEX(uint32_t,
+               args.retained + uint64_t(HK_AGX3_RETAINED_ARRIVALS(jobs, leaves)),
+               id)) = 0u;
    hk_agx3_leaf_job job = DEREF(INDEX(hk_agx3_leaf_job, args.plan_jobs, id));
    uint count = min(job.child_count, 8u);
    /* Hand out the job's child offsets or positions only, and keep the
