@@ -313,8 +313,8 @@ submit(const VkCommandBuffer *cbs, unsigned count)
       CHECK(count <= ARRAY_SIZE(cmds));
       for (unsigned i = 0; i < count; ++i)
          cmds[i] = &hk_cmd_buffer_from_handle(cbs[i])->vk;
-      hk_zclear_resolve(dev, cmds, count);
-      hk_cclear_resolve(dev, cmds, count);
+      hk_zclear_resolve(dev, cmds, count, true);
+      hk_cclear_resolve(cmds, count, true);
       return;
    }
    CHECK(PROC(QueueSubmit)(queue, 1, &info, VK_NULL_HANDLE) == VK_SUCCESS);
@@ -935,9 +935,15 @@ main(void)
       .pNext = &f13,
       .bufferDeviceAddress = VK_TRUE,
    };
+   VkPhysicalDeviceFeatures available;
+   IPROC(GetPhysicalDeviceFeatures)(pdev, &available);
+   const VkPhysicalDeviceFeatures features = {
+      .sparseBinding = available.sparseBinding,
+   };
    const VkDeviceCreateInfo device_info = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = &f12,
+      .pEnabledFeatures = &features,
       .queueCreateInfoCount = 1,
       .pQueueCreateInfos = &queue_info,
    };
@@ -1025,6 +1031,25 @@ main(void)
    }
    check_other_value();
    check_attachments();
+
+   /* Creating an unrelated sparse buffer used to disable every subsequent
+    * colour and depth/stencil clear on this device, even after destruction.
+    */
+   if (features.sparseBinding) {
+      context = "unrelated sparse buffer";
+      const VkBufferCreateInfo sparse_info = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT,
+         .size = 65536,
+         .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      };
+      VkBuffer sparse;
+      CHECK(PROC(CreateBuffer)(device, &sparse_info, NULL, &sparse) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&dev->sparse_used));
+      check_end_of_command_buffer(ATTACHMENT);
+      PROC(DestroyBuffer)(device, sparse, NULL);
+   }
    check_gbuffer_formats_and_empty_clear_pass();
 
    context = "teardown";

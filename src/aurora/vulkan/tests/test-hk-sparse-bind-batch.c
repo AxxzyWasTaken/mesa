@@ -128,6 +128,7 @@ check_partial_failure(void)
    struct agx_bo bo = {.uapi_handle = 42}, fill = {0};
    dev.sparse_fill = &fill;
    struct hk_device_memory memory = {.bo = &bo};
+   simple_mtx_init(&memory.shader_reach.lock, mtx_plain);
    struct {
       struct hk_sparse_buffer_map_header header;
       uint32_t bits[DIV_ROUND_UP(ARRAY_SIZE(binds), 32)];
@@ -170,6 +171,9 @@ check_partial_failure(void)
           VK_ERROR_DEVICE_LOST);
    assert(calls == 3);
 
+   /* Even a partially failed bind may have mapped this allocation. */
+   assert(!hk_device_memory_writes_are_recorded(&memory, 0, 0x4000, false));
+   simple_mtx_destroy(&memory.shader_reach.lock);
    vk_object_base_finish(&buffer.vk.base);
    vk_object_base_finish(&memory.vk.base);
    vk_object_base_finish(&dev.vk.base);

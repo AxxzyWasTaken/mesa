@@ -2585,11 +2585,17 @@ hk_sparse_note_mem_alias(struct hk_device *dev, struct hk_device_memory *mem,
       hk_device_memory_promote_alias_fd(dev, mem);
    hk_cover_note_write(mem, HK_COVER_WRITE_SPARSE);
    hk_sync_note_memory_va_alias_all(dev, mem);
-   if (!dev->host_qcopy_enabled)
+
+   /* Clear tracking needs the second-address veto even without host query
+    * copies. Mark the allocation before VM_BIND, including on partial failure.
+    */
+   if (!dev->host_qcopy_enabled) {
+      p_atomic_set(&mem->has_sparse_binding, true);
       return;
+   }
    const bool had_qcopy = p_atomic_read(&mem->has_qcopy_dst_binding);
    bool bumped = false;
-   if (!p_atomic_xchg(&mem->has_sparse_qcopy_alias, true)) {
+   if (!p_atomic_xchg(&mem->has_sparse_binding, true)) {
       __atomic_thread_fence(__ATOMIC_SEQ_CST);
       if (had_qcopy || p_atomic_read(&mem->has_qcopy_dst_binding)) {
          p_atomic_inc(&dev->qcopy_alias_gen);
@@ -4268,7 +4274,7 @@ hk_host_qcopy_ops_live_eligible(struct hk_device *dev,
       if (!mem)
          continue;
       if (p_atomic_read(&mem->has_image_binding) ||
-          p_atomic_read(&mem->has_sparse_qcopy_alias) ||
+          p_atomic_read(&mem->has_sparse_binding) ||
           p_atomic_read(&mem->has_qcopy_disallowed_usage) ||
           p_atomic_read(&mem->qcopy_unflushed_gpu_write) ||
           p_atomic_read(&mem->qcopy_gpu_conflict_demoted))
@@ -18342,15 +18348,17 @@ queue_submit_segment(struct hk_device *dev, struct hk_queue *queue,
                      struct vk_queue_submit *submit, bool allow_gpu_waits,
                      uint32_t submit_flags, bool *untouched)
 {
-   /* Before anything copies or packs the recorded streams: which passes
-    * start their depth tiles from a value their layer holds. */
+   /* Decide before packing. Even when bindings are unknown, reset any
+    * clear decisions left over from an earlier submission.
+    */
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_ZCLEAR)) {
       hk_zclear_resolve(dev, submit->command_buffers,
-                        submit->command_buffer_count);
+                        submit->command_buffer_count,
+                        queue->clear_bindings_ready);
    }
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_CCLEAR)) {
-      hk_cclear_resolve(dev, submit->command_buffers,
-                        submit->command_buffer_count);
+      hk_cclear_resolve(submit->command_buffers, submit->command_buffer_count,
+                        queue->clear_bindings_ready);
    }
 
    /* Render packing first: it also writes back the tails of command
@@ -19141,15 +19149,21 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
     * to signal, even a materialized one. Keep the original LOAD if this
     * submission (including any segment) could wait for such a write.
     * Never patch the recording: simultaneous submissions share it.
-    * Skip the cross-queue syncobj scan when no command buffer in this
-    * submission carries a cover consumer (cover draws, cover copies, or
-    * cover/affine fused copies). */
-   queue->cover_inputs_ready =
-      effective_submit == submit &&
-      (submit_flags & HK_CMD_SUBMIT_HAS_COVER_CONSUMERS) != 0 &&
-      !force_full_lazy_twins &&
-      !submit_has_external_wait &&
-      !hk_device_has_unsignalled_wait(dev, queue);
+    *
+    * A sparse bind can also be ordered before this work by a signal
+    * submitted later. Use the same proof before relying on the allocation's
+    * current bindings, even for the first sparse resource on the device.
+    * Resolve every segment with the original submission's decision.
+    */
+   const bool cover = submit_flags & HK_CMD_SUBMIT_HAS_COVER_CONSUMERS;
+   const bool check_bindings =
+      dev->vk.enabled_features.sparseBinding &&
+      (submit_flags & (HK_CMD_SUBMIT_HAS_CCLEAR | HK_CMD_SUBMIT_HAS_ZCLEAR));
+   const bool ready = (cover || check_bindings) && effective_submit == submit &&
+                      !force_full_lazy_twins && !submit_has_external_wait &&
+                      !hk_device_has_unsignalled_wait(dev, queue);
+   queue->cover_inputs_ready = cover && ready;
+   queue->clear_bindings_ready = !check_bindings || ready;
    struct hk_cover_shadow *pending_copies = NULL;
    if (unlikely(submit_flags & HK_CMD_SUBMIT_HAS_COVER_COPIES)) {
       for (uint32_t i = 0; i < submit->command_buffer_count; ++i)
@@ -19175,6 +19189,7 @@ hk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    queue->cover_submit = NULL;
    hk_cover_finish_copies(pending_copies, result == VK_SUCCESS);
    queue->cover_inputs_ready = false;
+   queue->clear_bindings_ready = false;
    queue->waits_classified_active = false;
    queue->waits_known_internal_active = false;
    queue->waits_internal_mask = 0;

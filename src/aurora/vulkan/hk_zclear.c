@@ -600,8 +600,7 @@ hk_zclear_resolve_mode(struct hk_device *dev,
    if (!agx_chip_zclear_depth_load(dev->dev.chip))
       return;
 
-   /* A sparse binding can map the same memory at another address. */
-   const bool allowed = enabled && p_atomic_read(&dev->sparse_used) == 0;
+   /* hk_zclear_layer_intact() rejects memory used for sparse bindings. */
    struct hk_zclear_layer live[HK_ZCLEAR_LAYERS];
    uint8_t live_count = 0;
 
@@ -610,7 +609,7 @@ hk_zclear_resolve_mode(struct hk_device *dev,
     * allocation-free on the stack. */
    struct set *seen = NULL;
    struct set *dups = NULL;
-   if (unlikely(allowed && count > 16)) {
+   if (unlikely(enabled && count > 16)) {
       seen = _mesa_pointer_set_create(NULL);
       dups = _mesa_pointer_set_create(NULL);
       if (seen && dups) {
@@ -634,7 +633,7 @@ hk_zclear_resolve_mode(struct hk_device *dev,
       if (z->has_passes) {
          /* One decision per stream: a command buffer submitted twice at
           * once gets none. */
-         bool once = allowed && z->enabled && !cmd->state.uses_events;
+         bool once = enabled && z->enabled && !cmd->state.uses_events;
          if (once && count > 1) {
             if (unlikely(count > 16)) {
                once = (seen && dups) ? !_mesa_set_search(dups, cmds[c]) : false;
@@ -713,8 +712,8 @@ hk_zclear_resolve_mode(struct hk_device *dev,
 
 void
 hk_zclear_resolve(struct hk_device *dev, struct vk_command_buffer *const *cmds,
-                  unsigned count)
+                  unsigned count, bool bindings_ready)
 {
    hk_zclear_init_stats_once();
-   hk_zclear_resolve_mode(dev, cmds, count, true);
+   hk_zclear_resolve_mode(dev, cmds, count, bindings_ready);
 }

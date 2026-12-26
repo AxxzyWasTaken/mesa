@@ -37,7 +37,6 @@
 struct hk_bg_eot;
 struct hk_cmd_buffer;
 struct hk_cs;
-struct hk_device;
 struct hk_device_memory;
 struct hk_image;
 struct vk_command_buffer;
@@ -125,8 +124,8 @@ struct hk_cclear_pass *hk_cclear_add_pass(struct hk_cmd_buffer *cmd,
 void hk_cclear_end_cmd(struct hk_cmd_buffer *cmd);
 void hk_cclear_reset(struct hk_cmd_buffer *cmd);
 
-void hk_cclear_resolve(struct hk_device *dev,
-                       struct vk_command_buffer *const *cmds, unsigned count);
+void hk_cclear_resolve(struct vk_command_buffer *const *cmds, unsigned count,
+                       bool bindings_ready);
 
 /* The main background program of a render stream in the submission that
  * hk_cclear_resolve() last ran for. */

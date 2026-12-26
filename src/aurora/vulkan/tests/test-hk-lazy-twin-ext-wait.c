@@ -382,7 +382,7 @@ static struct test_fixture *submitting;
 static unsigned submit_count;
 static int submit_errno;
 /* What the last submission let its checks assume, seen from the ioctl. */
-static bool seen_cover_ready, seen_known_internal;
+static bool seen_cover_ready, seen_clear_ready, seen_known_internal;
 /* Runs in the ioctl, once the kernel has published the submission's fences. */
 static void (*on_published)(struct test_fixture *f);
 
@@ -410,6 +410,7 @@ mock_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    (void)virt;
    submit_count++;
    seen_cover_ready = submitting->queue->cover_inputs_ready;
+   seen_clear_ready = submitting->queue->clear_bindings_ready;
    seen_known_internal = submitting->queue->waits_known_internal_active;
    if (submit_errno) {
       errno = submit_errno;
@@ -1086,6 +1087,48 @@ test_cover_consumers_gates_unsignalled_wait_scan(void)
    fixture_finish(&f);
 }
 
+/* A sparse bind on another queue can run before a clear through a wait
+ * whose signal has not been submitted yet. Check both clear consumers
+ * without cover draws and before the first sparse resource is created.
+ */
+static void
+test_sparse_clear_wait(void)
+{
+   for (unsigned depth = 0; depth < 2; ++depth) {
+      struct test_fixture f;
+      fixture_init(&f);
+      f.dev.vk.enabled_features.sparseBinding = true;
+
+      struct recording r;
+      init_recording(&f, &r);
+      struct hk_cclear_pass pass = {0};
+      if (depth)
+         r.cmd.zclear.has_passes = true;
+      else
+         r.cmd.cclear.passes = &pass;
+      hk_cmd_buffer_finalize_submit_flags(&r.cmd);
+      EXPECT(!(r.cmd.submit_flags & HK_CMD_SUBMIT_HAS_COVER_CONSUMERS));
+
+      CHECK(submit_recording(&f, &r, 0, NULL) == VK_SUCCESS);
+      EXPECT(seen_clear_ready && !seen_cover_ready);
+
+      struct vk_drm_syncobj s;
+      struct vk_sync_wait wait = init_wait(&s, VK_SYNC_IS_TIMELINE, 5);
+      CHECK(submit_recording(&f, &r, 1, &wait) == VK_SUCCESS);
+      EXPECT(!seen_clear_ready);
+      CHECK(submit_recording(&f, &r, 0, NULL) == VK_SUCCESS);
+      EXPECT(!seen_clear_ready);
+
+      signal_point(s.syncobj, 5);
+      retire_queue(&f);
+      CHECK(submit_recording(&f, &r, 0, NULL) == VK_SUCCESS);
+      EXPECT(seen_clear_ready && !seen_cover_ready);
+
+      vk_object_base_finish(&r.cmd.vk.base);
+      fixture_finish(&f);
+   }
+}
+
 static void
 test_agx2_sparse_sites_unmaterialized_wait(void)
 {
@@ -1177,6 +1220,7 @@ main(void)
        test_submit_wait_classification_single_pass_and_cache},
       {"cover consumers gate unsignalled wait scan",
        test_cover_consumers_gates_unsignalled_wait_scan},
+      {"sparse clear wait", test_sparse_clear_wait},
       {"agx2 sparse_sites unmaterialized wait",
        test_agx2_sparse_sites_unmaterialized_wait},
    };

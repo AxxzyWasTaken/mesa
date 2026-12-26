@@ -1617,6 +1617,9 @@ hk_device_memory_writes_are_recorded(struct hk_device_memory *mem,
 {
    struct hk_memory_shader_reach *r = &mem->shader_reach;
 
+   if (p_atomic_read(&mem->has_sparse_binding))
+      return false;
+
    if ((mem->bo->flags & (AGX_BO_SHARED | AGX_BO_SHAREABLE | AGX_BO_HOST_PTR)) ||
        mem->vk.import_handle_type || mem->vk.export_handle_types ||
        mem->vk.host_ptr || mem->alias_import || mem->host_alias_tracked ||

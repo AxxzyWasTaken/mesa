@@ -238,6 +238,7 @@ partial_image_miptail(struct hk_device *dev)
       .pBinds = binds,
    };
    assert(hk_sparse_image_opaque_bind_memory(dev, &info) == VK_SUCCESS);
+   assert(p_atomic_read(&memory.has_sparse_binding));
    assert(recorded_count == 2);
    check_pair(0, tail, 0x1fe0000, 0x18000, bo.uapi_handle, dev);
 
@@ -418,8 +419,14 @@ main(void)
    dev->sparse_fill = &fill;
    dev->dev.zero_bo = &zero;
    dev->dev.ops.bo_bind = record_bind;
+   struct agx_bo image_bo = {.uapi_handle = 1, .size = 8 * AIL_PAGESIZE};
+   struct hk_device_memory image_memory = {.bo = &image_bo};
+   image_memory.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
    buffer_aliases(dev, &memory);
-   image_aliases(dev, &memory);
+   assert(p_atomic_read(&memory.has_sparse_binding));
+   assert(!p_atomic_read(&image_memory.has_sparse_binding));
+   image_aliases(dev, &image_memory);
+   assert(p_atomic_read(&image_memory.has_sparse_binding));
    large_image_sparse_miptail_and_view(dev);
 
    dev->dev.chip = AGX_CHIP_G16G;

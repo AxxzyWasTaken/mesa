@@ -414,11 +414,14 @@ test_set_guards_events_duplicates_and_sparse(void)
    assert(!pass.zclear.depth.start_from_value);
    cb1.state.uses_events = false;
 
-   /* Active sparse bindings disable start_from_value. */
+   /* Only a second address for this allocation invalidates the clear.
+    * An unresolved wait must also undo a previous submission's decision.
+    */
    p_atomic_set(&f.dev.sparse_used, 1);
    hk_zclear_resolve_mode(&f.dev, ok, 2, true);
+   assert(pass.zclear.depth.start_from_value);
+   hk_zclear_resolve_mode(&f.dev, ok, 2, false);
    assert(!pass.zclear.depth.start_from_value);
-   p_atomic_set(&f.dev.sparse_used, 0);
 
    /* Large batch (> 16 CBs) duplicate detection via pointer set. */
    struct hk_cmd_buffer extra[18];
@@ -434,6 +437,12 @@ test_set_guards_events_duplicates_and_sparse(void)
 
    large[19] = &cb1.vk;
    hk_zclear_resolve_mode(&f.dev, large, 20, true);
+   assert(!pass.zclear.depth.start_from_value);
+
+   hk_zclear_resolve_mode(&f.dev, ok, 2, true);
+   assert(pass.zclear.depth.start_from_value);
+   p_atomic_set(&f.mem.has_sparse_binding, true);
+   hk_zclear_resolve_mode(&f.dev, ok, 2, true);
    assert(!pass.zclear.depth.start_from_value);
 
    /* Enabled on all AGX3 path chips (native AGX3, M5, and G18G); AGX2 stays disabled. */
@@ -480,6 +489,17 @@ test_non_qualifying_render_passes_rejected(void)
 
    struct hk_cmd_buffer cb;
    VkRenderingAttachmentInfo z_att;
+
+   /* Sparse images themselves are never clear-value candidates. */
+   init_cmd(&cb, &f.dev, true);
+   f.img.vk.create_flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
+   record_fast_clear(&cb, &f.img, 0, 1, 0xffff);
+   assert(!cb.zclear.layer_count);
+   VkRenderingInfo sparse =
+      make_depth_rendering_info(&z_att, &f.views[0], 4096, 4096);
+   hk_zclear_begin_rendering(&cb, &sparse);
+   assert(cb.zclear.pending.depth.use == HK_ZCLEAR_USE_NONE);
+   f.img.vk.create_flags = 0;
 
    /* Partial renderArea */
    init_cmd(&cb, &f.dev, true);

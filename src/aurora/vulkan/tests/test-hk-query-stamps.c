@@ -7119,9 +7119,9 @@ main(int argc, char **argv)
       mem.has_image_binding = true;
       assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
       mem.has_image_binding = false;
-      mem.has_sparse_qcopy_alias = true;
+      mem.has_sparse_binding = true;
       assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
-      mem.has_sparse_qcopy_alias = false;
+      mem.has_sparse_binding = false;
       mem.has_qcopy_disallowed_usage = true;
       assert(!hk_buffer_qcopy_dst_mem_is_eligible(&buf));
       mem.has_qcopy_disallowed_usage = false;

@@ -160,6 +160,7 @@ run(unsigned mode)
    struct hk_buffer buffer = {.va = &va};
    struct agx_bo bo = {.uapi_handle = 42};
    struct hk_device_memory memory = {.bo = &bo};
+   simple_mtx_init(&memory.shader_reach.lock, mtx_plain);
    vk_object_base_init(dev, &buffer.vk.base, VK_OBJECT_TYPE_BUFFER);
    vk_object_base_init(dev, &memory.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
    VkSparseMemoryBind bind = {.size = 0x4000,
@@ -200,6 +201,12 @@ run(unsigned mode)
                       : mode == 2 ? VK_ERROR_UNKNOWN
                                   : VK_SUCCESS));
    CHECK(p_atomic_read(&binds) == (mode == 0 || mode >= 3));
+   /* Only a bind that reached VM_BIND aliases the allocation here.
+    * Even a different page can no longer rely on VA-only clear tracking.
+    */
+   CHECK(hk_device_memory_writes_are_recorded(&memory, 0x4000, 0x8000, false) ==
+         !p_atomic_read(&binds));
+   simple_mtx_destroy(&memory.shader_reach.lock);
    vk_sync_finish(dev, &sync);
    vk_object_base_finish(&memory.vk.base);
    vk_object_base_finish(&buffer.vk.base);

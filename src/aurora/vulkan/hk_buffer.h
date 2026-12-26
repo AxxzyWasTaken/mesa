@@ -166,7 +166,7 @@ hk_buffer_qcopy_dst_mem_is_eligible(const struct hk_buffer *buf)
 
    const struct hk_device_memory *mem = buf->qcopy_dst_mem;
    return !p_atomic_read(&mem->has_image_binding) &&
-          !p_atomic_read(&mem->has_sparse_qcopy_alias) &&
+          !p_atomic_read(&mem->has_sparse_binding) &&
           !p_atomic_read(&mem->has_qcopy_disallowed_usage) &&
           !p_atomic_read(&mem->qcopy_unflushed_gpu_write) &&
           !p_atomic_read(&mem->qcopy_gpu_conflict_demoted);

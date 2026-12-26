@@ -188,6 +188,11 @@ struct hk_device_memory {
    bool has_buffer_binding;
    bool has_non_clear_buffer_binding;
 
+   /* Set atomically before any sparse buffer, image tile or opaque bind
+    * maps this allocation at another GPU address. Never cleared on unbind.
+    */
+   bool has_sparse_binding;
+
    /* Atomic flags tracking whether any GPU-readable buffer (usage outside
     * VK_BUFFER_USAGE_TRANSFER_DST_BIT) or any query-copy destination buffer
     * has been bound/used on this memory object. Only updated when
@@ -200,7 +205,6 @@ struct hk_device_memory {
     * conflict permanently demotes the memory (qcopy_gpu_conflict_demoted). */
    bool has_gpu_readable_binding;
    bool has_qcopy_dst_binding;
-   bool has_sparse_qcopy_alias;
    bool has_qcopy_disallowed_usage;
    bool qcopy_bda_queried;
    uint64_t qcopy_bda_query_seq;

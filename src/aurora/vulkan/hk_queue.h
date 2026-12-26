@@ -373,6 +373,7 @@ struct hk_queue {
    struct hk_cover_shadow *cover_pending;
    const struct vk_queue_submit *cover_submit;
    bool cover_inputs_ready; /* No pending host or external dependencies. */
+   bool clear_bindings_ready; /* No late sparse bind can precede the clears. */
    /* AGX2: unresolved host/external wait with may_alias_memory; force full
     * CDM barrier words on any submit-time fused AGX2 dispatch too. */
    bool force_full_agx2_barriers;

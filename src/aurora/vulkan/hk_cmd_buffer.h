@@ -7730,7 +7730,8 @@ void hk_zclear_resolve_mode(struct hk_device *dev,
                             struct vk_command_buffer *const *cmds,
                             unsigned count, bool enabled);
 void hk_zclear_resolve(struct hk_device *dev,
-                       struct vk_command_buffer *const *cmds, unsigned count);
+                       struct vk_command_buffer *const *cmds, unsigned count,
+                       bool bindings_ready);
 
 static inline void
 hk_zclear_write_all(struct hk_cmd_buffer *cmd, enum hk_zclear_stat why)

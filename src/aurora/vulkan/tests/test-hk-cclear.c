@@ -225,7 +225,7 @@ submit_list(const unsigned *list, unsigned count)
    struct vk_command_buffer *cmds[MAX_CBS + 2];
    for (unsigned i = 0; i < count; ++i)
       cmds[i] = &cb[list[i]].cmd.vk;
-   hk_cclear_resolve(&dev, cmds, count);
+   hk_cclear_resolve(cmds, count, true);
 }
 
 static void
@@ -822,6 +822,41 @@ test_several_attachments(void)
    assert(starts(1) == BITFIELD_MASK(HK_CCLEAR_ATTACHMENTS));
 }
 
+/* The choice is per attachment, both locally and across command buffers.
+ * Binding a page after recording invalidates only the affected allocation.
+ */
+static void
+test_sparse_backing(void)
+{
+   for (unsigned consumer = 0; consumer <= 1; ++consumer) {
+      reset();
+      struct agx_va va = {.addr = mem_va.addr + mem_bo.size};
+      struct agx_bo bo = {.va = &va, .size = SIZE_B};
+      struct hk_device_memory other = {.bo = &bo};
+      other.vk.base.type = VK_OBJECT_TYPE_DEVICE_MEMORY;
+      simple_mtx_init(&other.shader_reach.lock, mtx_plain);
+      img[1].planes[0].mem = &other;
+      img[1].planes[0].addr = va.addr;
+      img[1].planes[0].bo_offset_B = 0;
+      fill(0, 0, SEVEN);
+      fill(0, 1, NINE);
+      VkRenderingAttachmentInfo att[] = {attachment(0), attachment(1)};
+      const VkRenderingInfo info = rendering(att, ARRAY_SIZE(att));
+      assert(pass_with(consumer, &info) == 2);
+
+      dev.sparse_used = 1;
+      submit(consumer + 1);
+      assert(starts(consumer) == 3);
+      p_atomic_set(&mem.has_sparse_binding, true);
+      submit(consumer + 1);
+      assert(starts(consumer) == 2);
+      p_atomic_set(&other.has_sparse_binding, true);
+      submit(consumer + 1);
+      assert(!starts(consumer));
+      simple_mtx_destroy(&other.shader_reach.lock);
+   }
+}
+
 static void
 test_submissions(void)
 {
@@ -856,11 +891,23 @@ test_submissions(void)
    submit_list((unsigned[]){0, 2, 1}, 3);
    assert(!starts(1));
 
-   /* Memory that something else can write, or at another address. */
+   /* An unrelated sparse resource does not alias this allocation. Replay
+    * with a pending wait, then after a sparse bind of the same allocation.
+    */
    record_pair();
    dev.sparse_used = 1;
    submit(2);
+   assert(starts(1) == 1);
+   struct vk_command_buffer *cmds[] = {&cb[0].cmd.vk, &cb[1].cmd.vk};
+   hk_cclear_resolve(cmds, 2, false);
    assert(!starts(1));
+   submit(2);
+   assert(starts(1) == 1);
+   p_atomic_set(&mem.has_sparse_binding, true);
+   submit(2);
+   assert(!starts(1) && !strcmp(cb[1].pass.miss, "reachable"));
+
+   /* Memory that something else can write, or at another address. */
    record_pair();
    hk_device_memory_note_binding(&mem, 4 * SIZE_B, 5 * SIZE_B, true);
    submit(2);
@@ -917,6 +964,7 @@ main(void)
    test_shaders();
    test_mid_cb_and_invalidation();
    test_several_attachments();
+   test_sparse_backing();
    test_submissions();
    test_program_budget();
    puts("ok");

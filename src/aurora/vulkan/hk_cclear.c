@@ -443,11 +443,10 @@ hk_cclear_decide(struct hk_cclear_pass *pass,
  * Every pass gets a decision each time, so none is left from an earlier
  * submission of its command buffer. */
 void
-hk_cclear_resolve(struct hk_device *dev, struct vk_command_buffer *const *cmds,
-                  unsigned count)
+hk_cclear_resolve(struct vk_command_buffer *const *cmds, unsigned count,
+                  bool bindings_ready)
 {
-   /* A sparse binding can map the same memory at another address. */
-   const bool allowed = p_atomic_read(&dev->sparse_used) == 0;
+   /* hk_cclear_decide() rejects memory used for sparse bindings. */
    struct hk_cclear_layer live[HK_CCLEAR_LAYERS];
    uint8_t live_count = 0;
 
@@ -471,7 +470,7 @@ hk_cclear_resolve(struct hk_device *dev, struct vk_command_buffer *const *cmds,
          pass->chosen = NULL;
          pass->chosen_rts = 0;
          pass->miss = NULL;
-         if (allowed && !again && z->enabled && !cmd->state.uses_events)
+         if (bindings_ready && !again && z->enabled && !cmd->state.uses_events)
             hk_cclear_decide(pass, live, live_count);
       }
 
