@@ -36738,6 +36738,12 @@ agx_compile_backend_once(nir_shader *nir, struct agx_shader_key *key,
          NIR_PASS(_, nir, nir_opt_dce);
          nir_divergence_analysis(nir);
       }
+
+      bool unflattened_selects = false;
+      NIR_PASS(unflattened_selects, nir, agx_nir_unflatten_wide_selects);
+      if (unflattened_selects) {
+         nir_divergence_analysis(nir);
+      }
    }
 
    if (agx_should_dump(nir, AGX_DBG_SHADERS))
