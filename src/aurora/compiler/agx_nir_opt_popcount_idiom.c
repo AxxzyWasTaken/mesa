@@ -350,3 +350,268 @@ agx_nir_opt_popcount_idiom(nir_shader *shader)
 {
    return nir_shader_alu_pass(shader, pass, nir_metadata_control_flow, NULL);
 }
+
+/*
+ * Lowest-set-bit clear sharing (x & (x - 1) -> x ^ (x & -x)):
+ *
+ * Bitmask iteration loops using findLSB(mask) + (mask &= mask - 1) lower
+ * findLSB on architectures with native ffs (AGX2, AGX3C, AGX3D) to
+ * ufind_msb(mask & -mask). When the same basic block already computes
+ * bit = mask & -mask and mask has no other live uses after bit except
+ * mask & (mask - 1), replace mask & (mask - 1) with mask ^ bit immediately
+ * after bit. This is bit-exact for all integers (including 0 and INT_MIN),
+ * eliminates the (mask - 1) subtract, and kills old mask immediately without
+ * extending bit's live range.
+ */
+
+#define AGX_BITMASK_CLEAR_MAX_OPS 32
+
+struct bitmask_iso_entry {
+   nir_alu_instr *alu;
+   nir_alu_instr *neg_alu;
+   nir_scalar x;
+   unsigned x_src_idx;
+   unsigned pos;
+};
+
+struct bitmask_clr_entry {
+   nir_alu_instr *alu;
+   nir_alu_instr *sub_alu;
+   nir_scalar x;
+   unsigned pos;
+};
+
+static bool
+match_isolate_lowest_bit(nir_alu_instr *alu, nir_scalar *x_out,
+                         unsigned *x_src_idx, nir_alu_instr **neg_alu_out)
+{
+   const unsigned bits = alu->def.bit_size;
+   if (alu->op != nir_op_iand || alu->def.num_components != 1 ||
+       (bits != 16 && bits != 32 && bits != 64))
+      return false;
+
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar s_x = nir_scalar_chase_movs(nir_scalar_resolved(
+         alu->src[1 - i].src.ssa, alu->src[1 - i].swizzle[0]));
+      nir_scalar s_neg = nir_scalar_chase_movs(
+         nir_scalar_resolved(alu->src[i].src.ssa, alu->src[i].swizzle[0]));
+
+      if (is_op(s_neg, nir_op_ineg, bits)) {
+         nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s_neg, 0));
+         if (same(a, s_x)) {
+            *x_out = s_x;
+            *x_src_idx = 1 - i;
+            *neg_alu_out = nir_def_as_alu(s_neg.def);
+            return true;
+         }
+      } else if (is_op(s_neg, nir_op_isub, bits) &&
+                 is_imm(nir_scalar_chase_alu_src(s_neg, 0), 0)) {
+         nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s_neg, 1));
+         if (same(a, s_x)) {
+            *x_out = s_x;
+            *x_src_idx = 1 - i;
+            *neg_alu_out = nir_def_as_alu(s_neg.def);
+            return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+static bool
+match_clear_lowest_bit(nir_alu_instr *alu, nir_scalar *x_out,
+                       nir_alu_instr **sub_alu_out)
+{
+   const unsigned bits = alu->def.bit_size;
+   if (alu->op != nir_op_iand || alu->def.num_components != 1 ||
+       (bits != 16 && bits != 32 && bits != 64))
+      return false;
+
+   const uint64_t all_ones = repeat_mask(~UINT64_C(0), bits);
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_scalar s_x = nir_scalar_chase_movs(nir_scalar_resolved(
+         alu->src[1 - i].src.ssa, alu->src[1 - i].swizzle[0]));
+      nir_scalar s_sub = nir_scalar_chase_movs(
+         nir_scalar_resolved(alu->src[i].src.ssa, alu->src[i].swizzle[0]));
+
+      if (is_op(s_sub, nir_op_iadd, bits)) {
+         for (unsigned k = 0; k < 2; ++k) {
+            if (is_imm(nir_scalar_chase_alu_src(s_sub, k), all_ones)) {
+               nir_scalar a =
+                  nir_scalar_chase_movs(nir_scalar_chase_alu_src(s_sub, 1 - k));
+               if (same(a, s_x)) {
+                  *x_out = s_x;
+                  *sub_alu_out = nir_def_as_alu(s_sub.def);
+                  return true;
+               }
+            }
+         }
+      } else if (is_op(s_sub, nir_op_isub, bits) &&
+                 is_imm(nir_scalar_chase_alu_src(s_sub, 1), 1)) {
+         nir_scalar a = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s_sub, 0));
+         if (same(a, s_x)) {
+            *x_out = s_x;
+            *sub_alu_out = nir_def_as_alu(s_sub.def);
+            return true;
+         }
+      }
+   }
+
+   return false;
+}
+
+static bool
+instr_precedes_in_block(nir_instr *a, nir_instr *b)
+{
+   for (nir_instr *p = nir_instr_prev(b); p; p = nir_instr_prev(p)) {
+      if (p == a)
+         return true;
+   }
+   return false;
+}
+
+static bool
+x_dies_at_clear_after_iso(nir_def *x_def, nir_block *block,
+                          nir_alu_instr *iso_alu, nir_alu_instr *neg_alu,
+                          nir_alu_instr *clr_alu, nir_alu_instr *sub_alu)
+{
+   nir_foreach_use_including_if(use, x_def) {
+      if (nir_src_is_if(use)) {
+         nir_block *if_blk = nir_src_get_block(use);
+         if (if_blk == block || !nir_block_dominates(if_blk, block))
+            return false;
+         continue;
+      }
+
+      nir_instr *u = nir_src_use_instr(use);
+      if (u == &iso_alu->instr || u == &neg_alu->instr ||
+          u == &clr_alu->instr || u == &sub_alu->instr)
+         continue;
+
+      if (u->block == block) {
+         if (!instr_precedes_in_block(u, &iso_alu->instr))
+            return false;
+         continue;
+      }
+
+      /* Reject phi uses in successor blocks and any non-dominating uses. */
+      if (u->type == nir_instr_type_phi ||
+          !nir_block_dominates(u->block, block))
+         return false;
+   }
+   return true;
+}
+
+static bool
+opt_bitmask_clear_block(nir_builder *b, nir_block *block)
+{
+   struct bitmask_iso_entry isos[AGX_BITMASK_CLEAR_MAX_OPS];
+   struct bitmask_clr_entry clrs[AGX_BITMASK_CLEAR_MAX_OPS];
+   unsigned num_isos = 0;
+   unsigned num_clrs = 0;
+   unsigned pos = 0;
+
+   nir_foreach_instr(instr, block) {
+      ++pos;
+      if (instr->type != nir_instr_type_alu)
+         continue;
+
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op != nir_op_iand)
+         continue;
+
+      nir_scalar x;
+      unsigned x_src_idx = 0;
+      nir_alu_instr *neg_alu = NULL;
+      nir_alu_instr *sub_alu = NULL;
+      if (match_isolate_lowest_bit(alu, &x, &x_src_idx, &neg_alu)) {
+         if (num_isos < AGX_BITMASK_CLEAR_MAX_OPS) {
+            isos[num_isos++] = (struct bitmask_iso_entry){
+               .alu = alu,
+               .neg_alu = neg_alu,
+               .x = x,
+               .x_src_idx = x_src_idx,
+               .pos = pos,
+            };
+         }
+      } else if (match_clear_lowest_bit(alu, &x, &sub_alu)) {
+         if (num_clrs < AGX_BITMASK_CLEAR_MAX_OPS) {
+            clrs[num_clrs++] = (struct bitmask_clr_entry){
+               .alu = alu,
+               .sub_alu = sub_alu,
+               .x = x,
+               .pos = pos,
+            };
+         }
+      }
+   }
+
+   if (num_isos == 0 || num_clrs == 0)
+      return false;
+
+   bool progress = false;
+   for (unsigned i = 0; i < num_clrs; ++i) {
+      nir_alu_instr *clr = clrs[i].alu;
+      /* Only rewrite when (x - 1) is single-use so it becomes dead. */
+      if (!list_is_singular(&clrs[i].sub_alu->def.uses))
+         continue;
+
+      struct bitmask_iso_entry *match = NULL;
+
+      for (unsigned j = 0; j < num_isos; ++j) {
+         if (isos[j].pos < clrs[i].pos &&
+             isos[j].alu->def.bit_size == clr->def.bit_size &&
+             same(isos[j].x, clrs[i].x)) {
+            match = &isos[j];
+            break;
+         }
+      }
+
+      if (!match)
+         continue;
+
+      /* Require x to have no other live uses after iso (other than clr and
+       * its (x - 1) sub) so placing ixor(x, iso) right after iso kills old x
+       * immediately without extending live ranges. */
+      if (!x_dies_at_clear_after_iso(match->x.def, block, match->alu,
+                                     match->neg_alu, clr, clrs[i].sub_alu))
+         continue;
+
+      b->cursor = nir_after_instr(&match->alu->instr);
+      nir_alu_src *xs = &match->alu->src[match->x_src_idx];
+      nir_def *x_val = xs->src.ssa->num_components == 1
+                          ? xs->src.ssa
+                          : nir_channel(b, xs->src.ssa, xs->swizzle[0]);
+      nir_def *rep = nir_ixor(b, x_val, &match->alu->def);
+      nir_def_replace(&clr->def, rep);
+      progress = true;
+   }
+
+   return progress;
+}
+
+bool
+agx_nir_opt_bitmask_clear_from_isolate(nir_shader *shader)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl(impl, shader) {
+      nir_metadata_require(impl, nir_metadata_dominance);
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = false;
+
+      nir_foreach_block(block, impl) {
+         impl_progress |= opt_bitmask_clear_block(&b, block);
+      }
+
+      if (impl_progress) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      } else {
+         nir_progress(false, impl, nir_metadata_all);
+      }
+   }
+
+   return progress;
+}

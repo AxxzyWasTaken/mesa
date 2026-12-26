@@ -17821,6 +17821,19 @@ agx_optimize_nir(nir_shader *nir, bool soft_fault, bool uniform_atomics,
       }
    }
 
+   /* On chips with native ffs (AGX2, AGX3C, AGX3D), lower_find_lsb keeps
+    * (x & -x) live for ufind_msb, so rewrite same-block x & (x - 1) into
+    * x ^ (x & -x) to drop the (x - 1) subtract. Skip on AGX3B where
+    * agx_emit_g17p_ufind_msb already lowers single-use (x & -x) via (x - 1). */
+   if (!agx3b) {
+      bool bitmask_clear = false;
+      NIR_PASS(bitmask_clear, nir, agx_nir_opt_bitmask_clear_from_isolate);
+      if (bitmask_clear) {
+         pre_fuse_dirty = true;
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
+
    if (pre_preamble_blob)
       nir_serialize(pre_preamble_blob, nir, false);
 
