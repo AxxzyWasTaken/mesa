@@ -65,6 +65,7 @@ static enum pipe_reset_status last_reset;
 static int sync_file = -1;
 static bool vm_status_mock_active;
 static int32_t vm_status_mock_error;
+static unsigned vm_status_ioctl_calls;
 
 /* Whatever was exported has been closed again. */
 static void
@@ -139,6 +140,7 @@ ioctl(int fd, unsigned long request, ...)
       struct drm_asahi_get_params *params = arg;
       if (params && params->param_group == DRM_ASAHI_PARAM_GROUP_VM_STATUS &&
           params->size >= sizeof(struct drm_asahi_vm_status)) {
+         vm_status_ioctl_calls++;
          struct drm_asahi_vm_status *status =
             (struct drm_asahi_vm_status *)(uintptr_t)params->pointer;
          status->error = vm_status_mock_error;
@@ -1074,19 +1076,33 @@ check_vm_failed_reset_status(struct pipe_screen *screen)
    pctx->destroy(pctx);
 
    /* 3. Stock drm/asahi DRM_ASAHI_FEATURE_VM_STATUS ioctl path. */
+   const bool saved_is_virtio = dev->is_virtio;
    dev->aurora_v2 = NULL;
+   dev->is_virtio = false;
    dev->params.features |= DRM_ASAHI_FEATURE_VM_STATUS;
    vm_status_mock_active = true;
    vm_status_mock_error = 0;
+   vm_status_ioctl_calls = 0;
    pctx = screen->context_create(screen, NULL, 0);
    CHECK(pctx);
    CHECK(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);
+   CHECK(vm_status_ioctl_calls == 1);
    vm_status_mock_error = -ETIMEDOUT;
    CHECK(pctx->get_device_reset_status(pctx) == PIPE_GUILTY_CONTEXT_RESET);
+   CHECK(vm_status_ioctl_calls == 2);
+
+   /* 4. Virtio guests hold a virtgpu fd and must not send raw asahi ioctls. */
+   dev->is_virtio = true;
+   vm_status_ioctl_calls = 0;
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);
+   CHECK(vm_status_ioctl_calls == 0);
+   dev->is_virtio = saved_is_virtio;
+
    pctx->destroy(pctx);
 
    vm_status_mock_active = false;
    vm_status_mock_error = 0;
+   vm_status_ioctl_calls = 0;
    dev->params.features = saved_features;
    dev->aurora_v2 = saved_v2;
 }
