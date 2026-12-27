@@ -3511,16 +3511,69 @@ test_m5_indexed_reads(void)
    uint8_t bytes[AGX3_TEX_MAX_LENGTH], length;
    CHECK(agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length));
    CHECK(hex_eq(bytes, length, "0f061a00418060280800"));
+   /* AGX3_TEX_W16 flips only f10 (byte 0 bit 3) on non-immediate fetches. */
+   d.width = AGX3_TEX_W16;
+   CHECK(agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length));
+   CHECK(hex_eq(bytes, length, "07061a00418060280800"));
+
+   d.width = AGX3_TEX_W32;
    d.texture_kind = AGX3_TEX_OPERAND_REGISTER;
    d.texture_value = 0;
    d.array = true;
    d.wait_mask = 128;
    CHECK(agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length));
    CHECK(hex_eq(bytes, length, "0f061a004580e0080028"));
+   d.width = AGX3_TEX_W16;
+   CHECK(agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length));
+   CHECK(hex_eq(bytes, length, "07061a004580e0080028"));
+
+   /* Exercise odd/high W16 destinations, 3D, runtime LOD, multisample,
+    * heap_uniform_base, and sparse across uniform and register descriptors. */
+   {
+      struct agx3_tex_fetch_desc w16 = {
+         .dest = 9, .width = AGX3_TEX_W16, .mask = 7, .slot = 2,
+         .wait_mask = 2, .coord_kill = true, .final = true,
+         .texture_kind = AGX3_TEX_OPERAND_UNIFORM, .texture_value = 16,
+         .three_d = true, .register_lod = true,
+      };
+      CHECK(agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &w16, bytes, &length));
+      w16.dest = 251;
+      w16.texture_kind = AGX3_TEX_OPERAND_REGISTER;
+      w16.texture_value = 252;
+      w16.three_d = false;
+      w16.register_lod = false;
+      w16.heap_uniform_base = 8;
+      w16.sparse = true;
+      w16.mask = 15;
+      CHECK(agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &w16, bytes, &length));
+      w16.dest = 255;
+      w16.mask = 1;
+      w16.heap_uniform_base = 0;
+      w16.sparse = false;
+      w16.multisample = true;
+      w16.staged_sample = true;
+      CHECK(agx3_tex_encode_fetch(AGX_ISA_ENCODING_AGX3C, &w16, bytes, &length));
+      /* Non-immediate W16 still rejects non-immediate samplers, sampler > 1,
+       * and texture_kill. */
+      struct agx3_tex_fetch_desc bad = w16;
+      bad.multisample = false;
+      bad.staged_sample = false;
+      bad.sampler_kind = AGX3_TEX_OPERAND_UNIFORM;
+      bad.sampler_value = 4;
+      CHECK(rejected_and_cleared(AGX_ISA_ENCODING_AGX3C, &bad));
+      bad.sampler_kind = AGX3_TEX_OPERAND_IMMEDIATE;
+      bad.sampler_value = 2;
+      CHECK(rejected_and_cleared(AGX_ISA_ENCODING_AGX3C, &bad));
+      bad.sampler_value = 0;
+      bad.texture_kill = true;
+      CHECK(rejected_and_cleared(AGX_ISA_ENCODING_AGX3C, &bad));
+   }
+
    CHECK(agx3_tex_stage_array_layer(AGX_ISA_ENCODING_AGX3C, 4, 8, 0,
                                   false, true, bytes, &length));
    CHECK(hex_eq(bytes, length, "3700002a2507aa0a000040308100"));
 
+   d.width = AGX3_TEX_W32;
    d.texture_value = 1;
    CHECK(rejected_and_cleared(AGX_ISA_ENCODING_AGX3C, &d));
    return 0;

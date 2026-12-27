@@ -235,15 +235,14 @@ agx3_tex_encode_fetch(enum agx_isa_encoding enc,
          ov[n++] = (struct agx3_field_kv)KV(62 + i, 1);
 
    /*
-    * Immediate operands are ep3; register and uniform operands are ep4. Only
-    * AGX3b uses these encoding points for the non-immediate kinds too.
-    * AGX3c uses its own bounded ep0/1/2 forms below. f120 deposits
-    * instruction bit 142, past the 112-bit ep3 form, so a sparse read is
-    * always ep4.
+    * Immediate operands are ep3; register and uniform operands are ep4 on
+    * AGX3b. AGX3c uses its own bounded ep0/1/2/3 forms below, where f10
+    * (AGX3_TEX_W16 vs AGX3_TEX_W32) is orthogonal to operand kind across all
+    * encoding points. f120 deposits instruction bit 142, past the 112-bit ep3
+    * form, so a sparse read is always ep4 on AGX3b / ep3 on AGX3c.
     */
    if (enc == AGX_ISA_ENCODING_AGX3C && !immediate_operands &&
-       (d->width != AGX3_TEX_W32 ||
-        sk != AGX3_TEX_OPERAND_IMMEDIATE || d->sampler_value > 1 ||
+       (sk != AGX3_TEX_OPERAND_IMMEDIATE || d->sampler_value > 1 ||
         d->texture_kill))
       return false;
    const int ep = enc == AGX_ISA_ENCODING_AGX3B
