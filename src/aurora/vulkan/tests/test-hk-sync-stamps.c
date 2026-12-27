@@ -5178,6 +5178,375 @@ test_timestamp_no_retroactive_cdm_stall(void)
    }
 }
 
+/* End-timestamp copy budget (0, 1, 8, 9, 17 carriers), fallback without kernel
+ * copy flags, record-time end_aliases budget accounting on both producers and
+ * absorbed carriers, hk_queue_apply_absorbed_timestamps() append ordering, and
+ * mixed host-stripped reset / query ordering. */
+static void
+test_end_timestamp_copies_budget_and_aliases(void)
+{
+   /* 1. Burst counts (0, 1, 8, 9, 17 carriers) after a timestamped CDM and VDM
+    *    producer with kernel copies enabled vs disabled fallback. */
+   const unsigned bursts[] = {0, 1, 8, 9, 17};
+   for (unsigned is_vdm = 0; is_vdm < 2; ++is_vdm) {
+      for (unsigned bi = 0; bi < ARRAY_SIZE(bursts); ++bi) {
+         const unsigned n_car = bursts[bi];
+         struct hk_cmd_buffer *cmds[24];
+         struct hk_cmd_buffer *prod = new_cmd(AGX_CHIP_G17P, true);
+         if (is_vdm)
+            (void)render(prod);
+         else
+            (void)dispatch(prod);
+         stamp_all(prod, 0);
+         cmds[0] = prod;
+         for (unsigned c = 0; c < n_car; ++c)
+            cmds[1 + c] = carrier_cmd(AGX_CHIP_G17P, 1 + c);
+         const unsigned total = 1 + n_car;
+
+         /* With kernel copies enabled: first 8 absorb onto prod; carrier #9
+          * stays and absorbs #10..#17 (8 more!). */
+         {
+            struct hk_queue *q = new_queue(true);
+            struct hk_sync_resolved res[24] = {0};
+            bool mask[24] = {0};
+            struct hk_sync_absorbed_ts abs_ts[24] = {0};
+            const uint64_t pb[HK_SYNC_NUM_SQ] = {0, 0};
+            uint32_t sq_cdm = (is_vdm ? 0u : 1u) + n_car;
+            const struct hk_sync_absorb_opts opts = {
+               .allow_vdm_absorb = true,
+               .render_ts_copies = true,
+               .compute_ts_copies = true,
+            };
+            T("resolve burst with kernel copies",
+              hk_sync_resolve_submit_ex(q, cmds, total, false, false, 0, res,
+                                        NULL));
+            unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+               &q->sync, cmds, total, false, NULL, false, pb, &sq_cdm, res,
+               total, mask, abs_ts, &opts);
+            const unsigned expect_abs =
+               n_car <= 8u ? n_car : (n_car <= 17u ? n_car - 1u : 16u);
+            const unsigned expect_prod_abs = MIN2(n_car, 8u);
+            T("kernel copies absorb 0/1/8/9/17 carrier burst exactly",
+              absorbed == expect_abs && abs_ts[0].count == expect_prod_abs &&
+              sq_cdm == (is_vdm ? 0u : 1u) + n_car - expect_abs);
+            if (n_car == 17u) {
+               T("17-carrier burst leaves only 1 carrier holding 8 more copies",
+                 !mask[9] && abs_ts[9].count == 8u);
+            }
+         }
+
+         /* Without kernel copies: producer already has primary ts.end, so 0
+          * carriers absorb (graceful fallback). */
+         if (n_car > 0) {
+            struct hk_queue *q = new_queue(true);
+            struct hk_sync_resolved res[24] = {0};
+            bool mask[24] = {0};
+            struct hk_sync_absorbed_ts abs_ts[24] = {0};
+            const uint64_t pb[HK_SYNC_NUM_SQ] = {0, 0};
+            uint32_t sq_cdm = (is_vdm ? 0u : 1u) + n_car;
+            const struct hk_sync_absorb_opts opts = {
+               .allow_vdm_absorb = true,
+               .render_ts_copies = false,
+               .compute_ts_copies = false,
+            };
+            T("resolve burst without kernel copies",
+              hk_sync_resolve_submit_ex(q, cmds, total, false, false, 0, res,
+                                        NULL));
+            unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+               &q->sync, cmds, total, false, NULL, false, pb, &sq_cdm, res,
+               total, mask, abs_ts, &opts);
+            T("without kernel copies flag, 0 carriers absorb into busy prod",
+              absorbed == 0 && sq_cdm == (is_vdm ? 0u : 1u) + n_car);
+         }
+      }
+   }
+
+   /* 2. Unstamped producer + 10 bare CDM carriers: primary slot + 8 kernel copy
+    *    slots absorb exactly 9 carriers into 1 packet, leaving carrier #10. */
+   for (unsigned is_vdm = 0; is_vdm < 2; ++is_vdm) {
+      struct hk_cmd_buffer *cmds[11];
+      struct hk_cmd_buffer *prod = new_cmd(AGX_CHIP_G17P, true);
+      if (is_vdm)
+         (void)render(prod);
+      else
+         (void)dispatch(prod);
+      cmds[0] = prod;
+      for (unsigned c = 0; c < 10; ++c)
+         cmds[1 + c] = carrier_cmd(AGX_CHIP_G17P, 10 + c);
+
+      struct hk_queue *q = new_queue(true);
+      struct hk_sync_resolved res[11] = {0};
+      bool mask[11] = {0};
+      struct hk_sync_absorbed_ts abs_ts[11] = {0};
+      const uint64_t pb[HK_SYNC_NUM_SQ] = {0, 0};
+      uint32_t sq_cdm = (is_vdm ? 0u : 1u) + 10u;
+      const struct hk_sync_absorb_opts opts = {
+         .allow_vdm_absorb = true,
+         .render_ts_copies = true,
+         .compute_ts_copies = true,
+      };
+      T("resolve unstamped prod + 10 carriers",
+        hk_sync_resolve_submit_ex(q, cmds, 11, false, false, 0, res, NULL));
+      unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+         &q->sync, cmds, 11, false, NULL, false, pb, &sq_cdm, res, 11, mask,
+         abs_ts, &opts);
+      T("unstamped prod absorbs 9 carriers (1 primary + 8 copies), leaves 10th",
+        absorbed == 9 && abs_ts[0].count == 9 && !mask[10] &&
+        sq_cdm == (is_vdm ? 1u : 2u));
+
+      /* Verify hk_queue_apply_absorbed_timestamps() fills primary + 8 copies. */
+      struct drm_asahi_timestamp primary = {0};
+      struct drm_asahi_timestamp copies[8] = {0};
+      hk_queue_apply_absorbed_timestamps(&abs_ts[0], &primary, copies, true);
+      bool layout_ok = (primary.handle == 1 && primary.offset == 10 * 8u);
+      for (unsigned a = 0; a < 8; ++a)
+         layout_ok &= (copies[a].handle == 1 &&
+                       copies[a].offset == (11 + a) * 8u);
+      T("apply_absorbed_timestamps fills primary + all 8 copy slots", layout_ok);
+   }
+
+   /* 3. Asymmetric feature gating: only render_ts_copies or only
+    *    compute_ts_copies enabled only absorbs into the enabled engine. */
+   for (unsigned is_vdm = 0; is_vdm < 2; ++is_vdm) {
+      struct hk_cmd_buffer *cmds[5];
+      struct hk_cmd_buffer *prod = new_cmd(AGX_CHIP_G17P, true);
+      if (is_vdm)
+         (void)render(prod);
+      else
+         (void)dispatch(prod);
+      stamp_all(prod, 0);
+      cmds[0] = prod;
+      for (unsigned c = 0; c < 4; ++c)
+         cmds[1 + c] = carrier_cmd(AGX_CHIP_G17P, 1 + c);
+
+      struct hk_queue *q = new_queue(true);
+      struct hk_sync_resolved res[5] = {0};
+      bool mask[5] = {0};
+      struct hk_sync_absorbed_ts abs_ts[5] = {0};
+      const uint64_t pb[HK_SYNC_NUM_SQ] = {0, 0};
+      uint32_t sq_cdm = (is_vdm ? 0u : 1u) + 4u;
+      const struct hk_sync_absorb_opts opts = {
+         .allow_vdm_absorb = true,
+         .render_ts_copies = !is_vdm,
+         .compute_ts_copies = is_vdm,
+      };
+      T("resolve asymmetric copy-feature test",
+        hk_sync_resolve_submit_ex(q, cmds, 5, false, false, 0, res, NULL));
+      unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+         &q->sync, cmds, 5, false, NULL, false, pb, &sq_cdm, res, 5, mask,
+         abs_ts, &opts);
+      /* On VDM with compute_ts_copies only, prod absorbs 0, then carrier #1
+       * absorbs #2..#4 (3 via compute copies). On CDM with render_ts_copies
+       * only, 0 absorb anywhere. */
+      const unsigned expect_abs = is_vdm ? 3u : 0u;
+      T("asymmetric feature bit gates only the matching engine",
+        absorbed == expect_abs && abs_ts[0].count == 0);
+   }
+
+   /* 4. No slot-stealing regression: a stamped producer with 8 host-routed
+    *    end_aliases still retains all 8 kernel copy slots for bare CDM
+    *    carriers, and a carrier with 8 host-routed aliases still absorbs in
+    *    1 slot when allow_aliased_carriers is set (and is rejected when off). */
+   {
+      struct hk_cmd_buffer *cmds[9];
+      struct hk_cmd_buffer *prod = new_cmd(AGX_CHIP_G17P, true);
+      (void)dispatch(prod);
+      stamp_all(prod, 0);
+      struct hk_cs *pcs = last_cs(prod);
+      for (unsigned a = 0; a < 8; ++a)
+         T("add prod host-routed alias", hk_cs_end_alias_add(pcs, query(1 + a)));
+      cmds[0] = prod;
+      for (unsigned c = 0; c < 8; ++c)
+         cmds[1 + c] = carrier_cmd(AGX_CHIP_G17P, 10 + c);
+
+      struct hk_queue *q = new_queue(true);
+      struct hk_sync_resolved res[9] = {0};
+      bool mask[9] = {0};
+      struct hk_sync_absorbed_ts abs_ts[9] = {0};
+      const uint64_t pb[HK_SYNC_NUM_SQ] = {0, 0};
+      uint32_t sq_cdm = 9;
+      const struct hk_sync_absorb_opts opts = {
+         .allow_vdm_absorb = true,
+         .render_ts_copies = true,
+         .compute_ts_copies = true,
+      };
+      T("resolve prod with 8 host aliases + 8 bare carriers",
+        hk_sync_resolve_submit_ex(q, cmds, 9, false, false, 0, res, NULL));
+      unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+         &q->sync, cmds, 9, false, NULL, false, pb, &sq_cdm, res, 9, mask,
+         abs_ts, &opts);
+      T("prod with 8 host-routed aliases keeps all 8 copy slots for bare carriers",
+        absorbed == 8 && abs_ts[0].count == 8 && sq_cdm == 1);
+   }
+   for (unsigned allow_al = 0; allow_al < 2; ++allow_al) {
+      struct hk_cmd_buffer *prod = new_cmd(AGX_CHIP_G17P, true);
+      (void)dispatch(prod);
+      stamp_all(prod, 0);
+
+      struct hk_cmd_buffer *car = carrier_cmd(AGX_CHIP_G17P, 10);
+      struct hk_cs *c0 = last_cs(car);
+      for (unsigned a = 0; a < 8; ++a)
+         T("add carrier alias", hk_cs_end_alias_add(c0, query(11 + a)));
+
+      struct hk_cmd_buffer *cmds[] = {prod, car};
+      struct hk_queue *q = new_queue(true);
+      struct hk_sync_resolved res[2] = {0};
+      bool mask[2] = {0};
+      struct hk_sync_absorbed_ts abs_ts[2] = {0};
+      const uint64_t pb[HK_SYNC_NUM_SQ] = {0, 0};
+      uint32_t sq_cdm = 2;
+      const struct hk_sync_absorb_opts opts = {
+         .allow_vdm_absorb = true,
+         .render_ts_copies = true,
+         .compute_ts_copies = true,
+         .allow_aliased_carriers = allow_al != 0,
+      };
+      T("resolve aliased-carrier gating test",
+        hk_sync_resolve_submit_ex(q, cmds, 2, false, false, 0, res, NULL));
+      unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+         &q->sync, cmds, 2, false, NULL, false, pb, &sq_cdm, res, 2, mask,
+         abs_ts, &opts);
+      T("8-alias carrier absorbs in 1 slot iff allow_aliased_carriers",
+        absorbed == allow_al && mask[1] == (allow_al != 0) &&
+        abs_ts[0].count == allow_al && sq_cdm == 2u - allow_al);
+   }
+
+   /* 5. Mixed host-stripped reset (skip_mask) between producer and 8 carriers:
+    *    all 8 carriers still absorb cleanly across the skipped reset. */
+   {
+      struct hk_cmd_buffer *cmds[10];
+      struct hk_cmd_buffer *prod = new_cmd(AGX_CHIP_G17P, true);
+      (void)dispatch(prod);
+      stamp_all(prod, 0);
+      cmds[0] = prod;
+
+      struct hk_cmd_buffer *rst = new_cmd(AGX_CHIP_G17P, true);
+      (void)reset_stamps(rst);
+      hk_cmd_buffer_end_compute(rst);
+      cmds[1] = rst;
+
+      for (unsigned c = 0; c < 8; ++c)
+         cmds[2 + c] = carrier_cmd(AGX_CHIP_G17P, 1 + c);
+
+      const bool skip[10] = {false, true};
+      struct hk_queue *q = new_queue(true);
+      bool mask[10] = {0};
+      struct hk_sync_absorbed_ts abs_ts[10] = {0};
+      const uint64_t pb[HK_SYNC_NUM_SQ] = {0, 0};
+      uint32_t sq_cdm = 10;
+      bool tail_raised = false;
+      struct hk_sync_cdm_pre_state pre_cdm;
+      hk_sync_capture_cdm_pre_state(&q->sync, &pre_cdm);
+      T("prepare host qresets for 8-carrier submit",
+        hk_sync_prepare_host_qcopies(q, 10, sq_cdm));
+      T("resolve skipped-reset + 8-carrier submit",
+        hk_sync_resolve_host_qcopies(q, cmds, 10, false, false, 0, &sq_cdm, 10,
+                                     skip, 1, &tail_raised));
+      const struct hk_sync_absorb_opts opts = {
+         .allow_vdm_absorb = true,
+         .render_ts_copies = true,
+         .compute_ts_copies = true,
+         .skip_mask = skip,
+         .pre_cdm = &pre_cdm,
+      };
+      unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+         &q->sync, cmds, 10, false, NULL, false, pb, &sq_cdm,
+         q->sync_resolved.data, 10, mask, abs_ts, &opts);
+      T("8 carriers absorb across host-stripped reset onto preceding CDM",
+        absorbed == 8 && abs_ts[0].count == 8 && sq_cdm == 1);
+      util_dynarray_fini(&q->qcopy_remap);
+      util_dynarray_fini(&q->sync_resolved);
+   }
+
+   /* 6. Combined production mode (render_ts_copies + compute_ts_copies +
+    *    redirect_stamps all enabled):
+    *    - With a later eligible query copy: carriers 1..8 fill the 8 copy
+    *      slots and carrier 9 redirects its table entry to prod's end address
+    *      while abs_ts[0].count stays 8.
+    *    - Without a query copy: carrier 9 stays and becomes the next producer
+    *      absorbing carriers 10..17 into its own 8 copy slots. */
+   for (unsigned is_vdm = 0; is_vdm < 2; ++is_vdm) {
+      /* 6a: with later eligible query copy */
+      {
+         uint64_t table[10] = {0};
+         struct hk_cmd_buffer *cmds[11];
+         struct hk_cmd_buffer *prod = new_cmd(AGX_CHIP_G17P, true);
+         if (is_vdm)
+            (void)render(prod);
+         else
+            (void)dispatch(prod);
+         stamp_all(prod, 0);
+         cmds[0] = prod;
+         for (unsigned c = 0; c < 9; ++c)
+            cmds[1 + c] = carrier_cmd(AGX_CHIP_G17P, 1 + c);
+         struct hk_cmd_buffer *qcopy = new_cmd(AGX_CHIP_G17P, true);
+         resolve_queries(qcopy, 0, 10, table);
+         cmds[10] = qcopy;
+
+         struct hk_queue *q = new_queue(true);
+         struct hk_sync_resolved res[11] = {0};
+         bool mask[11] = {0};
+         struct hk_sync_absorbed_ts abs_ts[11] = {0};
+         const uint64_t pb[HK_SYNC_NUM_SQ] = {0, 0};
+         uint32_t sq_cdm = (is_vdm ? 0u : 1u) + 9u + 1u;
+         const struct hk_sync_absorb_opts opts = {
+            .allow_vdm_absorb = true,
+            .render_ts_copies = true,
+            .compute_ts_copies = true,
+            .redirect_stamps = true,
+         };
+         T("resolve copies+redirect with query copy",
+           hk_sync_resolve_submit_ex(q, cmds, 11, false, false, 0, res, NULL));
+         unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+            &q->sync, cmds, 11, false, NULL, false, pb, &sq_cdm, res, 11, mask,
+            abs_ts, &opts);
+         bool slots_clean = true;
+         for (unsigned c = 0; c < 9; ++c)
+            slots_clean &= (table[c] == 0);
+         T("copies+redirect: 1..8 fill copy slots, carrier 9 redirects to prod",
+           absorbed == 9 && abs_ts[0].count == 8 && mask[9] && !mask[10] &&
+           slots_clean && table[9] == query(0).addr &&
+           sq_cdm == (is_vdm ? 1u : 2u));
+      }
+
+      /* 6b: without query copy -> carrier 9 stays and absorbs 10..17 */
+      {
+         struct hk_cmd_buffer *cmds[18];
+         struct hk_cmd_buffer *prod = new_cmd(AGX_CHIP_G17P, true);
+         if (is_vdm)
+            (void)render(prod);
+         else
+            (void)dispatch(prod);
+         stamp_all(prod, 0);
+         cmds[0] = prod;
+         for (unsigned c = 0; c < 17; ++c)
+            cmds[1 + c] = carrier_cmd(AGX_CHIP_G17P, 1 + c);
+
+         struct hk_queue *q = new_queue(true);
+         struct hk_sync_resolved res[18] = {0};
+         bool mask[18] = {0};
+         struct hk_sync_absorbed_ts abs_ts[18] = {0};
+         const uint64_t pb[HK_SYNC_NUM_SQ] = {0, 0};
+         uint32_t sq_cdm = (is_vdm ? 0u : 1u) + 17u;
+         const struct hk_sync_absorb_opts opts = {
+            .allow_vdm_absorb = true,
+            .render_ts_copies = true,
+            .compute_ts_copies = true,
+            .redirect_stamps = true,
+         };
+         T("resolve copies+redirect without query copy",
+           hk_sync_resolve_submit_ex(q, cmds, 18, false, false, 0, res, NULL));
+         unsigned absorbed = hk_sync_absorb_bare_stamp_carriers_ex(
+            &q->sync, cmds, 18, false, NULL, false, pb, &sq_cdm, res, 18, mask,
+            abs_ts, &opts);
+         T("copies+redirect without query copy: carrier 9 stays and absorbs 10..17",
+           absorbed == 16 && abs_ts[0].count == 8 && !mask[9] &&
+           abs_ts[9].count == 8 && sq_cdm == (is_vdm ? 1u : 2u));
+      }
+   }
+}
+
+
 int
 main(void)
 {
@@ -5217,6 +5586,7 @@ main(void)
    test_in_pass_marker_post_gfx_ts_carrier();
    test_timestamp_no_retroactive_cdm_stall();
 
+   test_end_timestamp_copies_budget_and_aliases();
    printf("%u tests, %u failures\n", tests, failures);
    ralloc_free(test_context);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;

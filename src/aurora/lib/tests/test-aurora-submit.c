@@ -5385,6 +5385,514 @@ test_progress_pin_blocks_destroy_unmap(void)
    fclose(file);
 }
 
+static void
+register_mock_bo(struct agx_device *dev, uint32_t handle, struct agx_va *va,
+                 uint64_t addr, uint64_t size)
+{
+   struct agx_bo *bo = agx_lookup_bo(dev, handle);
+   memset(bo, 0, sizeof(*bo));
+   bo->dev = dev;
+   bo->handle = handle;
+   bo->uapi_handle = handle;
+   bo->size = size;
+   if (va) {
+      va->addr = addr;
+      va->size_B = size;
+      bo->va = va;
+   }
+}
+
+static void
+test_end_timestamp_copies_feature(void)
+{
+   static_assert(DRM_AURORA_FEAT_END_TIMESTAMP_COPIES == (1ULL << 35),
+                 "DRM_AURORA_FEAT_END_TIMESTAMP_COPIES must match kernel bit 35");
+   static_assert(
+      (DRM_AURORA_FEAT_END_TIMESTAMP_COPIES & DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS) == 0,
+      "DRM_AURORA_FEAT_END_TIMESTAMP_COPIES must not collide with bit 32");
+
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+
+   struct drm_asahi_params_global params;
+   memset(&params, 0, sizeof(params));
+   ssize_t n = agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params));
+   assert(n == sizeof(params));
+   assert(!(params.features & DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES));
+   assert(!(params.features & DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES));
+
+   m.info.feat_compat |= DRM_AURORA_FEAT_END_TIMESTAMP_COPIES;
+   memset(&params, 0, sizeof(params));
+   n = agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params));
+   assert(n == sizeof(params));
+   assert((params.features & DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES) != 0);
+   assert((params.features & DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES) != 0);
+   (void)n;
+
+   teardown_device_and_queue(&dev);
+}
+
+static void
+test_end_timestamp_copies_emission(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   util_sparse_array_init(&dev.bo_map, sizeof(struct agx_bo), 64);
+   dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_END_TIMESTAMP_COPIES;
+
+   struct agx_va va1 = {0}, va2 = {0};
+   register_mock_bo(&dev, 10, &va1, 0x100000000ull, 4096);
+   register_mock_bo(&dev, 11, &va2, 0x200000000ull, 4096);
+
+   /* 1. Compute packets: 0 copies, 1 copy (standalone without primary TS),
+    *    8 copies (with primary TS + duplicates), and sparse copies. */
+   memset(&cs, 0, sizeof(cs));
+   struct drm_asahi_cmd_compute c0 = {
+      .cdm_ctrl_stream_base = 0x10000,
+      .cdm_ctrl_stream_end = 0x10080,
+   };
+   struct drm_asahi_cmd_compute c1 = {
+      .cdm_ctrl_stream_base = 0x10100,
+      .cdm_ctrl_stream_end = 0x10180,
+      .ts_end_copies = {{.handle = 10, .offset = 8}},
+   };
+   struct drm_asahi_cmd_compute c8 = {
+      .cdm_ctrl_stream_base = 0x10200,
+      .cdm_ctrl_stream_end = 0x10280,
+      .ts.end = {.handle = 10, .offset = 0},
+   };
+   for (unsigned i = 0; i < DRM_AURORA_MAX_TIMESTAMP_COPIES; i++) {
+      c8.ts_end_copies[i] = (struct drm_asahi_timestamp){
+         .handle = (i == 7) ? 10u : 11u,
+         .offset = (i == 7) ? 0u : i * 8u, /* includes duplicate of primary */
+      };
+   }
+   struct drm_asahi_cmd_compute c_sparse = {
+      .cdm_ctrl_stream_base = 0x10300,
+      .cdm_ctrl_stream_end = 0x10380,
+   };
+   c_sparse.ts_end_copies[1] = (struct drm_asahi_timestamp){.handle = 10, .offset = 16};
+   c_sparse.ts_end_copies[4] = (struct drm_asahi_timestamp){.handle = 11, .offset = 24};
+   c_sparse.ts_end_copies[7] = (struct drm_asahi_timestamp){.handle = 10, .offset = 32};
+
+   /* 2. Render packets: 0 copies, 1 copy standalone, 8 copies with primary TS. */
+   struct drm_asahi_cmd_render r0 = {
+      .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+   };
+   struct drm_asahi_cmd_render r1 = {
+      .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+      .ts_frag_end_copies = {{.handle = 11, .offset = 64}},
+   };
+   struct drm_asahi_cmd_render r8 = {
+      .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+      .ts_frag.end = {.handle = 10, .offset = 40},
+   };
+   for (unsigned i = 0; i < DRM_AURORA_MAX_TIMESTAMP_COPIES; i++) {
+      r8.ts_frag_end_copies[i] = (struct drm_asahi_timestamp){
+         .handle = 11,
+         .offset = (i + 1) * 16u,
+      };
+   }
+
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c0, sizeof(c0));
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c1, sizeof(c1));
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c8, sizeof(c8));
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c_sparse, sizeof(c_sparse));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r0, sizeof(r0));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r1, sizeof(r1));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r8, sizeof(r8));
+   int ret = submit_stream(&dev, &cs);
+   assert(ret == 0 && m.executed_count == 7);
+   (void)ret;
+
+   size_t off = 0;
+   const size_t c_base = sizeof(struct drm_aurora_pkt_hdr) +
+                         sizeof(struct drm_aurora_pkt_compute);
+   const size_t r_base = sizeof(struct drm_aurora_pkt_hdr) +
+                         sizeof(struct drm_aurora_pkt_render);
+   const size_t ts_sub_sz = sizeof(struct drm_aurora_sub_hdr) +
+                            sizeof(struct drm_aurora_sub_timestamps);
+
+   /* c0: no sub-blocks */
+   struct drm_aurora_pkt_hdr hdr;
+   memcpy(&hdr, ring_buf + off, sizeof(hdr));
+   assert(hdr.type == DRM_AURORA_PKT_COMPUTE && hdr.size_bytes == c_base);
+   off += hdr.size_bytes;
+
+   /* c1: standalone DRM_AURORA_SUB_END_TIMESTAMP_COPIES (count=1) */
+   memcpy(&hdr, ring_buf + off, sizeof(hdr));
+   struct drm_aurora_sub_hdr sub;
+   uint64_t vas[DRM_AURORA_MAX_TIMESTAMP_COPIES];
+   memcpy(&sub, ring_buf + off + c_base, sizeof(sub));
+   memcpy(vas, ring_buf + off + c_base + sizeof(sub), sizeof(uint64_t));
+   assert(hdr.type == DRM_AURORA_PKT_COMPUTE &&
+          hdr.size_bytes == c_base + sizeof(sub) + sizeof(uint64_t));
+   assert(sub.type == DRM_AURORA_SUB_END_TIMESTAMP_COPIES && sub.count == 1 &&
+          sub.size_bytes == sizeof(sub) + sizeof(uint64_t));
+   assert(vas[0] == va1.addr + 8);
+   off += hdr.size_bytes;
+
+   /* c8: primary SUB_TIMESTAMPS + SUB_END_TIMESTAMP_COPIES (count=8) */
+   memcpy(&hdr, ring_buf + off, sizeof(hdr));
+   assert(hdr.type == DRM_AURORA_PKT_COMPUTE &&
+          hdr.size_bytes == c_base + ts_sub_sz + sizeof(sub) + 8 * sizeof(uint64_t));
+   memcpy(&sub, ring_buf + off + c_base, sizeof(sub));
+   assert(sub.type == DRM_AURORA_SUB_TIMESTAMPS && sub.count == 1);
+   struct drm_aurora_sub_timestamps ts_pay;
+   memcpy(&ts_pay, ring_buf + off + c_base + sizeof(sub), sizeof(ts_pay));
+   assert(ts_pay.compute_end_va == va1.addr);
+   memcpy(&sub, ring_buf + off + c_base + ts_sub_sz, sizeof(sub));
+   memcpy(vas, ring_buf + off + c_base + ts_sub_sz + sizeof(sub),
+          8 * sizeof(uint64_t));
+   assert(sub.type == DRM_AURORA_SUB_END_TIMESTAMP_COPIES && sub.count == 8 &&
+          sub.size_bytes == sizeof(sub) + 8 * sizeof(uint64_t));
+   for (unsigned i = 0; i < 8; i++)
+      assert(vas[i] == ((i == 7) ? va1.addr : (va2.addr + i * 8ull)));
+   off += hdr.size_bytes;
+
+   /* c_sparse: packed contiguously into count=3 */
+   memcpy(&hdr, ring_buf + off, sizeof(hdr));
+   memcpy(&sub, ring_buf + off + c_base, sizeof(sub));
+   memcpy(vas, ring_buf + off + c_base + sizeof(sub), 3 * sizeof(uint64_t));
+   assert(hdr.type == DRM_AURORA_PKT_COMPUTE &&
+          hdr.size_bytes == c_base + sizeof(sub) + 3 * sizeof(uint64_t));
+   assert(sub.type == DRM_AURORA_SUB_END_TIMESTAMP_COPIES && sub.count == 3);
+   assert(vas[0] == va1.addr + 16 && vas[1] == va2.addr + 24 &&
+          vas[2] == va1.addr + 32);
+   off += hdr.size_bytes;
+
+   /* r0: no sub-blocks */
+   memcpy(&hdr, ring_buf + off, sizeof(hdr));
+   assert(hdr.type == DRM_AURORA_PKT_RENDER && hdr.size_bytes == r_base);
+   off += hdr.size_bytes;
+
+   /* r1: standalone SUB_END_TIMESTAMP_COPIES (count=1) */
+   memcpy(&hdr, ring_buf + off, sizeof(hdr));
+   memcpy(&sub, ring_buf + off + r_base, sizeof(sub));
+   memcpy(vas, ring_buf + off + r_base + sizeof(sub), sizeof(uint64_t));
+   assert(hdr.type == DRM_AURORA_PKT_RENDER &&
+          hdr.size_bytes == r_base + sizeof(sub) + sizeof(uint64_t));
+   assert(sub.type == DRM_AURORA_SUB_END_TIMESTAMP_COPIES && sub.count == 1 &&
+          vas[0] == va2.addr + 64);
+   off += hdr.size_bytes;
+
+   /* r8: primary SUB_TIMESTAMPS + SUB_END_TIMESTAMP_COPIES (count=8) */
+   memcpy(&hdr, ring_buf + off, sizeof(hdr));
+   assert(hdr.type == DRM_AURORA_PKT_RENDER &&
+          hdr.size_bytes == r_base + ts_sub_sz + sizeof(sub) + 8 * sizeof(uint64_t));
+   memcpy(&sub, ring_buf + off + r_base, sizeof(sub));
+   assert(sub.type == DRM_AURORA_SUB_TIMESTAMPS && sub.count == 1);
+   memcpy(&ts_pay, ring_buf + off + r_base + sizeof(sub), sizeof(ts_pay));
+   assert(ts_pay.frag_end_va == va1.addr + 40);
+   memcpy(&sub, ring_buf + off + r_base + ts_sub_sz, sizeof(sub));
+   memcpy(vas, ring_buf + off + r_base + ts_sub_sz + sizeof(sub),
+          8 * sizeof(uint64_t));
+   assert(sub.type == DRM_AURORA_SUB_END_TIMESTAMP_COPIES && sub.count == 8);
+   for (unsigned i = 0; i < 8; i++)
+      assert(vas[i] == va2.addr + (i + 1) * 16ull);
+   off += hdr.size_bytes;
+   assert(off == progress.ring_cons);
+   (void)off;
+   (void)hdr;
+   (void)sub;
+   (void)vas;
+   (void)ts_pay;
+
+   util_sparse_array_finish(&dev.bo_map);
+   teardown_device_and_queue(&dev);
+}
+
+static void
+test_end_timestamp_copies_refusals(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   util_sparse_array_init(&dev.bo_map, sizeof(struct agx_bo), 64);
+
+   struct agx_va va_ok = {0}, va_wrap = {0};
+   register_mock_bo(&dev, 20, &va_ok, 0x300000000ull, 64);
+   register_mock_bo(&dev, 21, NULL, 0, 64); /* unmapped (va == NULL) */
+   register_mock_bo(&dev, 22, &va_wrap, UINT64_MAX - 7ull, 64);
+
+   /* 1. Missing DRM_AURORA_FEAT_END_TIMESTAMP_COPIES -> EOPNOTSUPP and full
+    *    ring rollback even after an earlier valid packet in the same submit. */
+   for (unsigned is_render = 0; is_render < 2; is_render++) {
+      memset(&cs, 0, sizeof(cs));
+      stream_compute(&cs, 0);
+      if (is_render) {
+         struct drm_asahi_cmd_render r = {
+            .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+            .ts_frag_end_copies = {{.handle = 20, .offset = 0}},
+         };
+         stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+      } else {
+         struct drm_asahi_cmd_compute c = {
+            .cdm_ctrl_stream_base = 0x10100, .cdm_ctrl_stream_end = 0x10180,
+            .ts_end_copies = {{.handle = 20, .offset = 0}},
+         };
+         stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+      }
+      errno = 0;
+      int ret = submit_stream(&dev, &cs);
+      assert(ret == -1 && errno == EOPNOTSUPP);
+      assert(m.kick_calls == 0 && m.executed_count == 0);
+      assert(dev.aurora_v2->queues[0].prod_bytes == 0);
+      (void)ret;
+   }
+
+   /* 2. Feature enabled: unknown handle, unmapped BO, OOB/overflow offset,
+    *    misaligned offset, and wrapping VA must all fail with EINVAL and
+    *    roll back prod_bytes cleanly for BOTH compute and render packets. */
+   dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_END_TIMESTAMP_COPIES;
+   const struct drm_asahi_timestamp bad_ts[] = {
+      {.handle = 99, .offset = 0},          /* unknown handle */
+      {.handle = 21, .offset = 0},          /* bo->va == NULL */
+      {.handle = 20, .offset = 60},         /* offset + 8 > bo->size (64) */
+      {.handle = 20, .offset = 64},         /* offset == bo->size */
+      {.handle = 20, .offset = UINT32_MAX}, /* integer overflow guard */
+      {.handle = 20, .offset = 4},          /* misaligned VA */
+      {.handle = 22, .offset = 0},          /* wrapping VA range */
+   };
+   for (unsigned is_render = 0; is_render < 2; is_render++) {
+      for (unsigned i = 0; i < ARRAY_SIZE(bad_ts); i++) {
+         memset(&cs, 0, sizeof(cs));
+         stream_compute(&cs, 0);
+         if (is_render) {
+            struct drm_asahi_cmd_render r = {
+               .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+               .ts_frag_end_copies = {
+                  {.handle = 20, .offset = 0},
+                  bad_ts[i],
+               },
+            };
+            stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+         } else {
+            struct drm_asahi_cmd_compute c = {
+               .cdm_ctrl_stream_base = 0x10100, .cdm_ctrl_stream_end = 0x10180,
+               .ts_end_copies = {
+                  {.handle = 20, .offset = 0},
+                  bad_ts[i],
+               },
+            };
+            stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+         }
+         errno = 0;
+         int ret = submit_stream(&dev, &cs);
+         assert(ret == -1 && errno == EINVAL);
+         assert(m.kick_calls == 0 && m.executed_count == 0);
+         assert(dev.aurora_v2->queues[0].prod_bytes == 0);
+         (void)ret;
+      }
+   }
+
+   /* 3. Queue remains completely usable after refusals. */
+   struct drm_asahi_sync syncs[1] = {
+      {.sync_type = DRM_ASAHI_SYNC_SYNCOBJ, .handle = 10},
+   };
+   check_next_submit_runs_alone(&dev, &m, syncs, 0, 1);
+
+   util_sparse_array_finish(&dev.bo_map);
+   teardown_device_and_queue(&dev);
+}
+
+static void
+test_end_timestamp_copies_limits(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   util_sparse_array_init(&dev.bo_map, sizeof(struct agx_bo), 64);
+   dev.aurora_v2->info.feat_compat |=
+      DRM_AURORA_FEAT_END_TIMESTAMP_COPIES | DRM_AURORA_FEAT_COMPUTE_RESOURCES;
+
+   struct agx_va va1 = {0};
+   register_mock_bo(&dev, 30, &va1, 0x400000000ull, 4096);
+
+   const size_t c_base = sizeof(struct drm_aurora_pkt_hdr) +
+                         sizeof(struct drm_aurora_pkt_compute);
+   const size_t r_base = sizeof(struct drm_aurora_pkt_hdr) +
+                         sizeof(struct drm_aurora_pkt_render);
+   const size_t copies8_sz = sizeof(struct drm_aurora_sub_hdr) +
+                             DRM_AURORA_MAX_TIMESTAMP_COPIES * sizeof(uint64_t);
+
+   /* 1. Ring wraparound: place prod_bytes so DRM_AURORA_SUB_END_TIMESTAMP_COPIES
+    *    splits right across the end of the ring buffer for both compute and
+    *    render packets, and verify every wrapped byte decodes cleanly. */
+   struct agx_aurora_v2_queue *q = &dev.aurora_v2->queues[0];
+   for (unsigned is_render = 0; is_render < 2; is_render++) {
+      const size_t base = is_render ? r_base : c_base;
+      const uint32_t start_off =
+         TEST_RING_BYTES - (uint32_t)(base + sizeof(struct drm_aurora_sub_hdr) + 16u);
+      q->prod_bytes = start_off;
+      progress.ring_cons = start_off;
+      m.kick_calls = 0;
+      m.executed_count = 0;
+
+      memset(&cs, 0, sizeof(cs));
+      if (is_render) {
+         struct drm_asahi_cmd_render r = {
+            .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+         };
+         for (unsigned i = 0; i < DRM_AURORA_MAX_TIMESTAMP_COPIES; i++)
+            r.ts_frag_end_copies[i] = (struct drm_asahi_timestamp){
+               .handle = 30, .offset = i * 8u,
+            };
+         stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+      } else {
+         struct drm_asahi_cmd_compute c = {
+            .cdm_ctrl_stream_base = 0x10000, .cdm_ctrl_stream_end = 0x10080,
+         };
+         for (unsigned i = 0; i < DRM_AURORA_MAX_TIMESTAMP_COPIES; i++)
+            c.ts_end_copies[i] = (struct drm_asahi_timestamp){
+               .handle = 30, .offset = i * 8u,
+            };
+         stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+      }
+
+      int ret = submit_stream(&dev, &cs);
+      assert(ret == 0 && m.kick_calls == 1 && m.executed_count == 1);
+      assert(q->prod_bytes == start_off + base + copies8_sz);
+      assert(progress.ring_cons == q->prod_bytes);
+
+      struct drm_aurora_pkt_hdr hdr;
+      struct drm_aurora_sub_hdr sub;
+      uint64_t vas[DRM_AURORA_MAX_TIMESTAMP_COPIES];
+      mock_ring_copy(&m, start_off, &hdr, sizeof(hdr));
+      mock_ring_copy(&m, start_off + (uint32_t)base, &sub, sizeof(sub));
+      mock_ring_copy(&m, start_off + (uint32_t)(base + sizeof(sub)), vas,
+                     sizeof(vas));
+      assert(hdr.type == (is_render ? DRM_AURORA_PKT_RENDER
+                                    : DRM_AURORA_PKT_COMPUTE));
+      assert(hdr.size_bytes == base + copies8_sz);
+      assert(sub.type == DRM_AURORA_SUB_END_TIMESTAMP_COPIES &&
+             sub.count == DRM_AURORA_MAX_TIMESTAMP_COPIES &&
+             sub.size_bytes == copies8_sz);
+      for (unsigned i = 0; i < DRM_AURORA_MAX_TIMESTAMP_COPIES; i++)
+         assert(vas[i] == va1.addr + i * 8ull);
+      (void)ret;
+      (void)hdr;
+      (void)sub;
+      (void)vas;
+   }
+
+   /* 2. Ring ENOSPC: free space fits base packet without copies, but NOT with
+    *    8 copies; must fail with ENOSPC and leave prod_bytes untouched. */
+   for (unsigned is_render = 0; is_render < 2; is_render++) {
+      const size_t base = is_render ? r_base : c_base;
+      const uint32_t free_bytes = (uint32_t)(base + copies8_sz - 8u);
+      progress.ring_cons = 0;
+      q->prod_bytes = TEST_RING_BYTES - free_bytes;
+      m.kick_calls = 0;
+      m.executed_count = 0;
+
+      memset(&cs, 0, sizeof(cs));
+      if (is_render) {
+         struct drm_asahi_cmd_render r = {
+            .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+         };
+         for (unsigned i = 0; i < DRM_AURORA_MAX_TIMESTAMP_COPIES; i++)
+            r.ts_frag_end_copies[i] = (struct drm_asahi_timestamp){
+               .handle = 30, .offset = i * 8u,
+            };
+         stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+      } else {
+         struct drm_asahi_cmd_compute c = {
+            .cdm_ctrl_stream_base = 0x10000, .cdm_ctrl_stream_end = 0x10080,
+         };
+         for (unsigned i = 0; i < DRM_AURORA_MAX_TIMESTAMP_COPIES; i++)
+            c.ts_end_copies[i] = (struct drm_asahi_timestamp){
+               .handle = 30, .offset = i * 8u,
+            };
+         stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+      }
+
+      const uint32_t saved_prod = q->prod_bytes;
+      errno = 0;
+      int ret = submit_stream(&dev, &cs);
+      assert(ret == -1 && errno == ENOSPC);
+      assert(m.kick_calls == 0 && m.executed_count == 0);
+      assert(q->prod_bytes == saved_prod);
+      (void)ret;
+      (void)saved_prod;
+   }
+
+   /* 3. DRM_AURORA_MAX_PKT_BYTES overflow: a compute packet with max resource
+    *    programs fits WITHOUT copies, but adding 8 end-timestamp copies pushes
+    *    total_sz past DRM_AURORA_MAX_PKT_BYTES -> EINVAL and prod_bytes intact. */
+   {
+      static struct drm_asahi_compute_program many[512];
+      for (unsigned i = 0; i < 512; i++)
+         many[i] = test_program(i);
+      const unsigned fit =
+         (DRM_AURORA_MAX_PKT_BYTES - c_base - sizeof(struct drm_aurora_sub_hdr)) /
+         sizeof(struct drm_aurora_compute_program);
+
+      static uint8_t big_cmdbuf[20480];
+      size_t pos = 0;
+      struct drm_asahi_cmd_header h1 = {
+         .cmd_type = DRM_ASAHI_SET_COMPUTE_RESOURCES,
+         .size = (uint16_t)(fit * sizeof(many[0])),
+         .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+         .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      };
+      memcpy(big_cmdbuf + pos, &h1, sizeof(h1));
+      pos += sizeof(h1);
+      memcpy(big_cmdbuf + pos, many, h1.size);
+      pos += h1.size;
+
+      struct drm_asahi_cmd_compute c = {
+         .cdm_ctrl_stream_base = 0x10000, .cdm_ctrl_stream_end = 0x10080,
+      };
+      for (unsigned i = 0; i < DRM_AURORA_MAX_TIMESTAMP_COPIES; i++)
+         c.ts_end_copies[i] = (struct drm_asahi_timestamp){
+            .handle = 30, .offset = i * 8u,
+         };
+      struct drm_asahi_cmd_header h2 = {
+         .cmd_type = DRM_ASAHI_CMD_COMPUTE,
+         .size = sizeof(c),
+         .vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+         .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      };
+      memcpy(big_cmdbuf + pos, &h2, sizeof(h2));
+      pos += sizeof(h2);
+      memcpy(big_cmdbuf + pos, &c, sizeof(c));
+      pos += sizeof(c);
+
+      progress.ring_cons = 0;
+      q->prod_bytes = 0;
+      m.kick_calls = 0;
+      m.executed_count = 0;
+      struct drm_asahi_submit sub = {
+         .queue_id = 7,
+         .cmdbuf_size = (uint32_t)pos,
+         .cmdbuf = (uintptr_t)big_cmdbuf,
+      };
+      errno = 0;
+      int ret = agx_aurora_v2_ops.submit(&dev, &sub, NULL);
+      assert(ret == -1 && errno == EINVAL);
+      assert(m.kick_calls == 0 && m.executed_count == 0);
+      assert(q->prod_bytes == 0);
+      (void)ret;
+   }
+
+   util_sparse_array_finish(&dev.bo_map);
+   teardown_device_and_queue(&dev);
+}
+
 int
 main(void)
 {
@@ -5448,6 +5956,10 @@ main(void)
    test_lockless_completed_timeline_concurrent_stress();
    test_submit_hint_collision_does_not_block();
    test_progress_pin_blocks_destroy_unmap();
+   test_end_timestamp_copies_feature();
+   test_end_timestamp_copies_emission();
+   test_end_timestamp_copies_refusals();
+   test_end_timestamp_copies_limits();
    printf("ok\n");
    return 0;
 }

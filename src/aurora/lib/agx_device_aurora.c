@@ -525,6 +525,9 @@ agx_aurora_v2_get_params(struct agx_device *dev, void *buf, size_t size)
       f |= DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE;
    if (info.feat_compat & DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS)
       f |= DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS;
+   if (info.feat_compat & DRM_AURORA_FEAT_END_TIMESTAMP_COPIES)
+      f |= DRM_ASAHI_FEATURE_RENDER_TIMESTAMP_COPIES |
+           DRM_ASAHI_FEATURE_COMPUTE_TIMESTAMP_COPIES;
    p->features = f;
 
    return sizeof(*p);
@@ -1044,9 +1047,69 @@ agx_aurora_v2_ts_va(struct agx_device *dev, const struct drm_asahi_timestamp *ts
    if (!ts->handle)
       return 0;
    struct agx_bo *bo = agx_lookup_bo(dev, ts->handle);
-   if (!bo || !bo->va || ts->offset + sizeof(uint64_t) > bo->size)
+   if (!bo || !bo->va || ts->offset > bo->size ||
+       bo->size - ts->offset < sizeof(uint64_t) ||
+       bo->va->addr > UINT64_MAX - ts->offset)
       return 0;
    return bo->va->addr + ts->offset;
+}
+
+static_assert(ARRAY_SIZE(((struct drm_asahi_cmd_render *)0)->ts_frag_end_copies) ==
+                 DRM_AURORA_MAX_TIMESTAMP_COPIES,
+              "render timestamp copy slots");
+static_assert(ARRAY_SIZE(((struct drm_asahi_cmd_compute *)0)->ts_end_copies) ==
+                 DRM_AURORA_MAX_TIMESTAMP_COPIES,
+              "compute timestamp copy slots");
+
+struct agx_aurora_v2_ts_copies_sub {
+   struct drm_aurora_sub_hdr hdr;
+   uint64_t vas[DRM_AURORA_MAX_TIMESTAMP_COPIES];
+};
+
+/* Pack nonzero end-timestamp copy requests into one
+ * DRM_AURORA_SUB_END_TIMESTAMP_COPIES sub-block. Returns its byte size, 0
+ * when no copy slot is populated, or -1 with errno set (EOPNOTSUPP without
+ * DRM_AURORA_FEAT_END_TIMESTAMP_COPIES; EINVAL for an invalid, unmapped,
+ * misaligned, or wrapping handle/offset so a requested copy is never
+ * silently dropped). */
+static ssize_t
+agx_aurora_v2_ts_copies(struct agx_device *dev,
+                        const struct agx_aurora_v2_state *st,
+                        const struct drm_asahi_timestamp
+                           copies[DRM_AURORA_MAX_TIMESTAMP_COPIES],
+                        struct agx_aurora_v2_ts_copies_sub *sub)
+{
+   uint32_t any_handle = 0;
+   for (unsigned i = 0; i < DRM_AURORA_MAX_TIMESTAMP_COPIES; i++)
+      any_handle |= copies[i].handle;
+   if (!any_handle)
+      return 0;
+
+   if (!(st->info.feat_compat & DRM_AURORA_FEAT_END_TIMESTAMP_COPIES)) {
+      errno = EOPNOTSUPP;
+      return -1;
+   }
+
+   unsigned count = 0;
+   for (unsigned i = 0; i < DRM_AURORA_MAX_TIMESTAMP_COPIES; i++) {
+      if (!copies[i].handle)
+         continue;
+      const uint64_t va = agx_aurora_v2_ts_va(dev, &copies[i]);
+      if (!va || (va & (sizeof(uint64_t) - 1u)) != 0 ||
+          va > UINT64_MAX - sizeof(uint64_t)) {
+         errno = EINVAL;
+         return -1;
+      }
+      sub->vas[count++] = va;
+   }
+
+   const size_t bytes = sizeof(sub->hdr) + (size_t)count * sizeof(sub->vas[0]);
+   sub->hdr = (struct drm_aurora_sub_hdr){
+      .type = DRM_AURORA_SUB_END_TIMESTAMP_COPIES,
+      .count = count,
+      .size_bytes = bytes,
+   };
+   return bytes;
 }
 
 static bool
@@ -1928,6 +1991,14 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
                emit_ts = false;
             }
          }
+         struct agx_aurora_v2_ts_copies_sub ts_copies_sub;
+         const ssize_t ts_copies_sz = agx_aurora_v2_ts_copies(
+            dev, st, r.ts_frag_end_copies, &ts_copies_sub);
+         if (ts_copies_sz < 0) {
+            ret = -1;
+            break;
+         }
+         total_sz += ts_copies_sz;
 
          struct drm_aurora_sub_hdr rres_sub;
          size_t rres_sz = 0;
@@ -2038,6 +2109,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          agx_aurora_v2_ring_write(q, &pkt, sizeof(pkt));
          if (emit_ts)
             agx_aurora_v2_ring_write(q, &ts_sub, sizeof(ts_sub));
+         if (ts_copies_sz)
+            agx_aurora_v2_ring_write(q, &ts_copies_sub, ts_copies_sz);
          if (rres_sz) {
             agx_aurora_v2_ring_write(q, &rres_sub, sizeof(rres_sub));
             if (rres_v2) {
@@ -2173,6 +2246,14 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
             else
                emit_ts = false;
          }
+         struct agx_aurora_v2_ts_copies_sub ts_copies_sub;
+         const ssize_t ts_copies_sz =
+            agx_aurora_v2_ts_copies(dev, st, c.ts_end_copies, &ts_copies_sub);
+         if (ts_copies_sz < 0) {
+            ret = -1;
+            break;
+         }
+         total_sz += ts_copies_sz;
 
          struct drm_aurora_sub_hdr res_sub;
          size_t res_sz = 0;
@@ -2263,6 +2344,8 @@ agx_aurora_v2_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
          agx_aurora_v2_ring_write(q, &pkt, sizeof(pkt));
          if (emit_ts)
             agx_aurora_v2_ring_write(q, &ts_sub, sizeof(ts_sub));
+         if (ts_copies_sz)
+            agx_aurora_v2_ring_write(q, &ts_copies_sub, ts_copies_sz);
          if (res_sz) {
             agx_aurora_v2_ring_write(q, &res_sub, sizeof(res_sub));
             for (uint32_t i = 0; i < res_count; i++) {
