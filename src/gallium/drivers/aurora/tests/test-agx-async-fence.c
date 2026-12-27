@@ -23,6 +23,7 @@
 
 #include "util/driconf.h"
 #include "util/xmlconfig.h"
+#include "agx_device_aurora.h"
 #include "agx_fence.h"
 #include "agx_state.h"
 
@@ -62,6 +63,8 @@ static bool wait_errno_etime;
 static void (*wait_blocking_hook)(void);
 static enum pipe_reset_status last_reset;
 static int sync_file = -1;
+static bool vm_status_mock_active;
+static int32_t vm_status_mock_error;
 
 /* Whatever was exported has been closed again. */
 static void
@@ -130,6 +133,17 @@ ioctl(int fd, unsigned long request, ...)
       CHECK(merged >= 0);
       merge->fence = merged;
       return 0;
+   }
+
+   if (vm_status_mock_active && request == DRM_IOCTL_ASAHI_GET_PARAMS) {
+      struct drm_asahi_get_params *params = arg;
+      if (params && params->param_group == DRM_ASAHI_PARAM_GROUP_VM_STATUS &&
+          params->size >= sizeof(struct drm_asahi_vm_status)) {
+         struct drm_asahi_vm_status *status =
+            (struct drm_asahi_vm_status *)(uintptr_t)params->pointer;
+         status->error = vm_status_mock_error;
+         return 0;
+      }
    }
 
    /* Everything else belongs to the drm-shim preload. */
@@ -971,6 +985,112 @@ check_ext_semaphore_fd(struct pipe_screen *screen)
    pctx->destroy(pctx);
 }
 
+/* When the kernel fails a VM asynchronously (e.g. a compute job hits the
+ * watchdog timeout), get_device_reset_status() must report
+ * PIPE_GUILTY_CONTEXT_RESET immediately without waiting for the next submit,
+ * and retiring a batch on drm/aurora must also mark the context faulted. */
+static void
+check_vm_failed_reset_status(struct pipe_screen *screen)
+{
+   struct agx_device *dev = agx_device(screen);
+   struct agx_aurora_v2_state *saved_v2 = dev->aurora_v2;
+   const uint64_t saved_features = dev->params.features;
+
+   /* 1. drm/aurora mapped VM status page with DRM_AURORA_FEAT_VM_STATUS_ERROR. */
+   struct drm_aurora_vm_status_page page = {
+      .status = DRM_AURORA_VM_STATUS_OK,
+      .error = 0,
+   };
+   struct agx_aurora_v2_state v2 = {
+      .info.feat_compat = DRM_AURORA_FEAT_VM_STATUS_ERROR,
+      .vm_status = &page,
+      .vm_status_size = sizeof(page),
+      .vm_status_vm_id = dev->vm_id,
+   };
+   dev->aurora_v2 = &v2;
+
+   struct pipe_context *pctx = screen->context_create(screen, NULL, 0);
+   struct pipe_context *unknown_ctx = screen->context_create(screen, NULL, 0);
+   struct pipe_context *tc_ctx =
+      screen->context_create(screen, NULL, PIPE_CONTEXT_PREFER_THREADED);
+   CHECK(pctx && unknown_ctx && tc_ctx);
+
+   struct agx_context *ctx = agx_context(pctx);
+   struct pipe_device_reset_callback cb = {.reset = on_reset};
+   pctx->set_device_reset_callback(pctx, &cb);
+
+   /* Healthy VM: clean context reports NO_RESET, unknown-reset context keeps
+    * PIPE_UNKNOWN_CONTEXT_RESET. */
+   agx_context_mark_reset(agx_context(unknown_ctx), PIPE_UNKNOWN_CONTEXT_RESET);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);
+   CHECK(unknown_ctx->get_device_reset_status(unknown_ctx) ==
+         PIPE_UNKNOWN_CONTEXT_RESET);
+   CHECK(tc_ctx->get_device_reset_status(tc_ctx) == PIPE_NO_RESET);
+
+   /* Submit a compute batch on drm/aurora (ctx->async_submit == false) and
+    * keep it in flight while the kernel fails the VM with -ETIMEDOUT. */
+   polls_pending = true;
+   resets = 0;
+   last_reset = PIPE_NO_RESET;
+   ctx->async_submit = false;
+   struct agx_batch *batch = agx_get_batch(ctx);
+   struct drm_asahi_cmd_compute c = {0};
+   agx_batch_submit(ctx, batch, &c, NULL);
+   CHECK(agx_batch_is_submitted(batch));
+
+   __atomic_store_n(&page.error, -ETIMEDOUT, __ATOMIC_RELEASE);
+
+   /* Before any next submit or batch retirement, get_device_reset_status()
+    * immediately reports PIPE_GUILTY_CONTEXT_RESET and upgrades an earlier
+    * PIPE_UNKNOWN_CONTEXT_RESET. */
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_GUILTY_CONTEXT_RESET);
+   CHECK(unknown_ctx->get_device_reset_status(unknown_ctx) ==
+         PIPE_GUILTY_CONTEXT_RESET);
+   CHECK(tc_ctx->get_device_reset_status(tc_ctx) == PIPE_GUILTY_CONTEXT_RESET);
+
+   /* Retiring the completed batch on drm/aurora (even with async_submit false)
+    * marks ctx->any_faults and fires the reset callback once. */
+   polls_pending = false;
+   CHECK(agx_reap_completed_batches(ctx) == 1);
+   CHECK(p_atomic_read(&ctx->any_faults));
+   CHECK(resets == 1 && last_reset == PIPE_GUILTY_CONTEXT_RESET);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_GUILTY_CONTEXT_RESET);
+
+   tc_ctx->destroy(tc_ctx);
+   unknown_ctx->destroy(unknown_ctx);
+   pctx->destroy(pctx);
+
+   /* 2. drm/aurora legacy status word (without DRM_AURORA_FEAT_VM_STATUS_ERROR). */
+   v2.info.feat_compat = 0;
+   page.error = 0;
+   page.status = DRM_AURORA_VM_STATUS_OK;
+   pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);
+   __atomic_store_n(&page.status, DRM_AURORA_VM_STATUS_FAULT, __ATOMIC_RELEASE);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_GUILTY_CONTEXT_RESET);
+   __atomic_store_n(&page.status, DRM_AURORA_VM_STATUS_LOST, __ATOMIC_RELEASE);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_GUILTY_CONTEXT_RESET);
+   pctx->destroy(pctx);
+
+   /* 3. Stock drm/asahi DRM_ASAHI_FEATURE_VM_STATUS ioctl path. */
+   dev->aurora_v2 = NULL;
+   dev->params.features |= DRM_ASAHI_FEATURE_VM_STATUS;
+   vm_status_mock_active = true;
+   vm_status_mock_error = 0;
+   pctx = screen->context_create(screen, NULL, 0);
+   CHECK(pctx);
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_NO_RESET);
+   vm_status_mock_error = -ETIMEDOUT;
+   CHECK(pctx->get_device_reset_status(pctx) == PIPE_GUILTY_CONTEXT_RESET);
+   pctx->destroy(pctx);
+
+   vm_status_mock_active = false;
+   vm_status_mock_error = 0;
+   dev->params.features = saved_features;
+   dev->aurora_v2 = saved_v2;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1074,6 +1194,7 @@ main(int argc, char **argv)
    check_fence_finish_flushes_idle_tc(screen);
    check_fence_pool_and_handoff(screen);
    check_ext_semaphore_fd(screen);
+   check_vm_failed_reset_status(screen);
 
    screen->destroy(screen);
    driDestroyOptionInfo(&info);
