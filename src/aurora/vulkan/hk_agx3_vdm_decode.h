@@ -92,9 +92,11 @@ extern "C" {
  * 94 / 80 / 74 add vs.covers_clip_z_mask and vs.covers_clip_z for constant-Z
  * depth-clear coverage analysis.
  * 95 / 81 / 75 add reads_external_images_only, writes_optimal_images_only,
- * reads_img_dims and writes_img_dims in hk_shader_info. */
-#define HK_AGX3_SHADER_BINARY_VERSION 95u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 81u
+ * reads_img_dims and writes_img_dims in hk_shader_info.
+ * 96 / 82 on AGX3 and CLASSIC when the first-provoking-fan fragment trailer
+ * carries a kind tag supporting either a compiled form or its deferred source. */
+#define HK_AGX3_SHADER_BINARY_VERSION 96u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 82u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod

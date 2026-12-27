@@ -598,6 +598,8 @@ hk_compute_has_texture_loop(const nir_shader *nir)
    return agx_compute_has_texture_loop(nir);
 }
 
+struct hk_first_fan_source;
+
 struct hk_shader {
    struct agx_shader_part b;
 
@@ -606,10 +608,16 @@ struct hk_shader {
    struct hk_shader *static_tests_variant;
    /* AGX3 fragment main that folded the first-provoking-fan coefficient
     * select (info.fs.needs_first_fan_variant): the same shader with that
-    * select kept, which draws rasterizing a triangle fan with the first
-    * vertex provoking bind instead (hk_bound_fs()). Owned, serialized with
-    * this shader. */
+    * select kept, compiled lazily from first_fan_source on the first draw
+    * that rasterizes a first-provoking triangle fan (hk_bound_fs()).
+    * Published via __ATOMIC_RELEASE once complete; owned, serialized with
+    * this shader (compiled form or deferred source). */
    struct hk_shader *first_fan_variant;
+   /* Deferred compile inputs for first_fan_variant when
+    * info.fs.needs_first_fan_variant is set. Owned by this hk_shader and
+    * immutable after creation (apart from its internal build lock) until
+    * hk_shader_destroy(). */
+   struct hk_first_fan_source *first_fan_source;
    /* Root table prefix a compute shader (or native HAL200 graphics shader)
     * reads (whole table for other stages, zero when unmeasured); serialized
     * after hk_shader_info. */
@@ -1761,6 +1769,12 @@ struct hk_api_shader *hk_per_vertex_twin(struct hk_device *dev,
 VkResult hk_fs_build_sample_variant(struct hk_device *dev,
                                     struct hk_api_shader *obj,
                                     unsigned samples);
+
+/* Lazily compile (or load from disk cache) the first-provoking-fan form of
+ * fragment main `main` when info.fs.needs_first_fan_variant is set.
+ * Thread-safe; a no-op if not needed or already published. */
+VkResult hk_fs_build_first_fan_variant(struct hk_device *dev,
+                                       struct hk_shader *main);
 
 /* Whether variant `idx` of a fragment shader has been completely published
  * and is safe to read locklessly (acquire-loads sample_source->ready_mask
