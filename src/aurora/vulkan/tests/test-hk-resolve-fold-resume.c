@@ -80,19 +80,26 @@ fixture_fini(struct test_fixture *f)
 
 static void
 init_2d_image(struct hk_image *img, VkFormat format,
-              VkSampleCountFlagBits samples, uint32_t w, uint32_t h)
+              VkSampleCountFlagBits samples, uint32_t w, uint32_t h,
+              uint64_t addr)
 {
    memset(img, 0, sizeof(*img));
    img->vk.base.type = VK_OBJECT_TYPE_IMAGE;
    img->vk.image_type = VK_IMAGE_TYPE_2D;
    img->vk.format = format;
    img->vk.samples = samples;
+   img->vk.tiling = VK_IMAGE_TILING_OPTIMAL;
+   img->vk.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
    img->vk.extent = (VkExtent3D){w, h, 1};
    img->vk.mip_levels = 1;
    img->vk.array_layers = 1;
    img->plane_count = 1;
-   img->planes[0].addr = 0x100000;
+   img->planes[0].addr = addr;
    img->planes[0].layout.size_B = 0x10000;
+   img->planes[0].layout.tiling = AIL_TILING_TWIDDLED;
 }
 
 static void
@@ -100,6 +107,8 @@ arm_pending_resolve(struct test_fixture *f, struct hk_image *src,
                     bool fs_reads_images)
 {
    f->cs.fs_reads_images = fs_reads_images;
+   f->cs.gfx_reads_images = fs_reads_images;
+   f->cs.stats.cmds = 4;
    f->cmd.sync.in_pass = false;
    f->cmd.sync.next_seq = 7;
    f->cmd.state.pending_msaa_resolve = (struct hk_pending_msaa_resolve){
@@ -149,21 +158,25 @@ static int
 test_resolve_fold_fs_barriers(void)
 {
    struct hk_image src, dst;
-   init_2d_image(&src, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT, 128, 128);
-   init_2d_image(&dst, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, 128, 128);
+   init_2d_image(&src, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT, 128, 128,
+                 0x100000);
+   init_2d_image(&dst, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, 128, 128,
+                 0x200000);
+   const uint64_t dst_bloom = hk_sync_image_bloom(dst.planes[0].addr);
 
    /* Ryan's WAR scenario: 4x pass with FS sampling dst, followed by a
     * COLOR_ATTACHMENT_OUTPUT -> TRANSFER image barrier transitioning src to
     * TRANSFER_SRC and dst SHADER_READ_ONLY -> TRANSFER_DST, then full-image
-    * vkCmdResolveImage2. The barrier orders FS reads, so folding must refuse
-    * on both native AGX3/M5 and G18G (whose barrier path returns before the
-    * native dependency tracker). */
+    * vkCmdResolveImage2. The pass read dst (recorded in bloom), so folding
+    * must refuse on both native AGX3/M5 and G18G. */
    static const enum agx_chip war_chips[] = { AGX_CHIP_G17P, AGX_CHIP_G18G };
    for (unsigned ci = 0; ci < ARRAY_SIZE(war_chips); ++ci) {
       struct test_fixture f;
       fixture_init(&f);
       f.dev.dev.chip = war_chips[ci];
       arm_pending_resolve(&f, &src, true);
+      f.cs.m5_read_img_view_bloom = dst_bloom;
+      f.cs.sync.read_img_bloom = dst_bloom;
 
       VkImageMemoryBarrier2 img_bars[2] = {
          {
@@ -224,6 +237,8 @@ test_resolve_fold_fs_barriers(void)
          struct test_fixture f;
          fixture_init(&f);
          arm_pending_resolve(&f, &src, true);
+         f.cs.m5_read_img_view_bloom = dst_bloom;
+         f.cs.sync.read_img_bloom = dst_bloom;
          VkMemoryBarrier2 mb = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
             .srcStageMask = st,
@@ -444,9 +459,9 @@ static int
 test_in_cb_resume_forbids_direct_resolve(void)
 {
    struct hk_image rt0_img, rt0_res_img, rt1_img;
-   init_2d_image(&rt0_img, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT, 128, 128);
-   init_2d_image(&rt0_res_img, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, 128, 128);
-   init_2d_image(&rt1_img, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT, 128, 128);
+   init_2d_image(&rt0_img, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT, 128, 128, 0x100000);
+   init_2d_image(&rt0_res_img, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_1_BIT, 128, 128, 0x200000);
+   init_2d_image(&rt1_img, VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT, 128, 128, 0x300000);
 
    struct hk_image_view rt0_view = {0}, rt0_resolve = {0}, rt1_view = {0};
    rt0_view.vk.base.type = VK_OBJECT_TYPE_IMAGE_VIEW;
@@ -601,8 +616,8 @@ test_begin_rendering_footprints(void)
 {
    const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
    struct hk_image src, dst;
-   init_2d_image(&src, format, VK_SAMPLE_COUNT_4_BIT, 128, 128);
-   init_2d_image(&dst, format, VK_SAMPLE_COUNT_1_BIT, 256, 256);
+   init_2d_image(&src, format, VK_SAMPLE_COUNT_4_BIT, 128, 128, 0x100000);
+   init_2d_image(&dst, format, VK_SAMPLE_COUNT_1_BIT, 256, 256, 0x200000);
    dst.vk.mip_levels = 2;
    src.vk.array_layers = dst.vk.array_layers = 6;
    struct hk_image_view src_view = {
@@ -793,7 +808,7 @@ static int
 test_stencil_only_zls_precise(void)
 {
    struct hk_image s_img;
-   init_2d_image(&s_img, VK_FORMAT_S8_UINT, VK_SAMPLE_COUNT_1_BIT, 128, 128);
+   init_2d_image(&s_img, VK_FORMAT_S8_UINT, VK_SAMPLE_COUNT_1_BIT, 128, 128, 0x400000);
    s_img.vk.aspects = VK_IMAGE_ASPECT_STENCIL_BIT;
    s_img.planes[0].layout = (struct ail_layout){
       .width_px = 128,
@@ -1522,7 +1537,7 @@ static int
 test_depth_stencil_clear_bgobj_sanitized(void)
 {
    struct hk_image z_img, s_img;
-   init_2d_image(&z_img, VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, 64, 64);
+   init_2d_image(&z_img, VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, 64, 64, 0x500000);
    z_img.vk.aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
    z_img.planes[0].layout = (struct ail_layout){
       .width_px = 64,
@@ -1544,7 +1559,7 @@ test_depth_stencil_clear_bgobj_sanitized(void)
       },
    };
 
-   init_2d_image(&s_img, VK_FORMAT_S8_UINT, VK_SAMPLE_COUNT_1_BIT, 64, 64);
+   init_2d_image(&s_img, VK_FORMAT_S8_UINT, VK_SAMPLE_COUNT_1_BIT, 64, 64, 0x600000);
    s_img.vk.aspects = VK_IMAGE_ASPECT_STENCIL_BIT;
    s_img.planes[0].layout = (struct ail_layout){
       .width_px = 64,

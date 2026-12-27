@@ -2176,6 +2176,7 @@ hk_reset_cmd_buffer_quiesced(struct hk_cmd_buffer *cmd,
                  "deferred_clear, pending_msaa_resolve, pending_dual_store, cs, and gfx must sit at the tail of state");
    memset(&cmd->state, 0, state_tail);
    cmd->state.pending_msaa_resolve.cs = NULL;
+   cmd->state.pending_msaa_resolve.resolve_pass_active = false;
    cmd->state.pending_dual_store.cs = NULL;
    cmd->state.pending_dual_store.copy_pass_active = false;
    cmd->state.fs2cs.pending = false;
@@ -2431,6 +2432,8 @@ hk_CmdExecuteCommands(VkCommandBuffer commandBuffer,
       &cmd->vk.base.device->dispatch_table;
    const struct hk_conditional_render_state primary_conditional =
       cmd->state.conditional;
+   cmd->state.pending_msaa_resolve.cs = NULL;
+   cmd->state.pending_msaa_resolve.resolve_pass_active = false;
    const struct hk_pending_dual_store saved_dual_store =
       ((!cmd->state.deferred_clear_count ||
         hk_deferred_clears_all_kept_vdms(cmd)) &&
@@ -5260,9 +5263,14 @@ hk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
    hk_render_stores_barrier(cmd, pDependencyInfo);
 
-   if (unlikely(cmd->state.pending_msaa_resolve.cs) && !cmd->sync.in_pass &&
-       hk_resolve_fold_barrier_orders_fs(pDependencyInfo))
-      cmd->state.pending_msaa_resolve.fs_barrier_seen = true;
+   if (unlikely(cmd->state.pending_msaa_resolve.cs)) {
+      if (cmd->sync.in_pass) {
+         cmd->state.pending_msaa_resolve.cs = NULL;
+         cmd->state.pending_msaa_resolve.resolve_pass_active = false;
+      } else if (hk_resolve_fold_barrier_orders_fs(pDependencyInfo)) {
+         cmd->state.pending_msaa_resolve.fs_barrier_seen = true;
+      }
+   }
    if (unlikely(cmd->state.pending_dual_store.cs) && !cmd->sync.in_pass &&
        hk_resolve_fold_barrier_orders_fs(pDependencyInfo))
       cmd->state.pending_dual_store.fs_barrier_seen = true;
@@ -17825,6 +17833,7 @@ hk_defer_clear_internal(struct hk_cmd_buffer *cmd, struct hk_image *image,
    }
    hk_undef_contents_note_write(cmd, image);
    cmd->state.pending_msaa_resolve.cs = NULL;
+   cmd->state.pending_msaa_resolve.resolve_pass_active = false;
    cmd->state.pending_dual_store.cs = NULL;
    cmd->state.pending_dual_store.copy_pass_active = false;
 
@@ -19576,6 +19585,7 @@ hk_flush_deferred_clears_impl(struct hk_cmd_buffer *cmd, const char *why,
    /* Whatever observes the deferred clears may also read a pending store. */
    cmd->state.pending_z_store.cs = NULL;
    cmd->state.pending_msaa_resolve.cs = NULL;
+   cmd->state.pending_msaa_resolve.resolve_pass_active = false;
    cmd->state.pending_dual_store.cs = NULL;
    cmd->state.pending_dual_store.copy_pass_active = false;
    cmd->state.deferred_clear_hold = false;
@@ -19633,6 +19643,7 @@ hk_flush_deferred_clears_masked(struct hk_cmd_buffer *cmd, const char *why,
 
    cmd->state.pending_z_store.cs = NULL;
    cmd->state.pending_msaa_resolve.cs = NULL;
+   cmd->state.pending_msaa_resolve.resolve_pass_active = false;
    cmd->state.pending_dual_store.cs = NULL;
    cmd->state.pending_dual_store.copy_pass_active = false;
    cmd->state.deferred_clear_hold = false;
@@ -19672,6 +19683,7 @@ hk_flush_deferred_clears_for_compute_impl(struct hk_cmd_buffer *cmd,
 {
    cmd->state.pending_z_store.cs = NULL;
    cmd->state.pending_msaa_resolve.cs = NULL;
+   cmd->state.pending_msaa_resolve.resolve_pass_active = false;
    cmd->state.pending_dual_store.cs = NULL;
    cmd->state.pending_dual_store.copy_pass_active = false;
    cmd->state.deferred_clear_hold = false;
@@ -19741,6 +19753,7 @@ hk_flush_deferred_clears_for_barrier_init(struct hk_cmd_buffer *cmd,
 {
    cmd->state.pending_z_store.cs = NULL;
    cmd->state.pending_msaa_resolve.cs = NULL;
+   cmd->state.pending_msaa_resolve.resolve_pass_active = false;
    cmd->state.pending_dual_store.cs = NULL;
    cmd->state.pending_dual_store.copy_pass_active = false;
    cmd->state.deferred_clear_hold = false;
@@ -19937,7 +19950,8 @@ hk_flush_deferred_clears_for_render_ex(struct hk_cmd_buffer *cmd,
       *carried_non_att_out = false;
 
    cmd->state.pending_z_store.cs = NULL;
-   cmd->state.pending_msaa_resolve.cs = NULL;
+   if (!cmd->state.pending_msaa_resolve.resolve_pass_active)
+      cmd->state.pending_msaa_resolve.cs = NULL;
    if (!cmd->state.pending_dual_store.copy_pass_active) {
       cmd->state.pending_dual_store.cs = NULL;
       cmd->state.pending_dual_store.copy_pass_active = false;

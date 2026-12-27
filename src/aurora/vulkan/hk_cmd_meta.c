@@ -14259,6 +14259,9 @@ hk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t attachmentCount,
    if (!attachmentCount || !rectCount)
       return;
 
+   cmd->state.pending_msaa_resolve.cs = NULL;
+   cmd->state.pending_msaa_resolve.resolve_pass_active = false;
+
    if (unlikely(cmd->used_gfx && cmd->state.gfx.render.deferred_color_mask)) {
       const uint8_t dmask = cmd->state.gfx.render.deferred_color_mask;
       for (uint32_t i = 0; i < attachmentCount; ++i) {

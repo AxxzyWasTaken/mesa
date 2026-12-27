@@ -2227,10 +2227,27 @@ void hk_sync_resolve_begin(struct hk_cmd_buffer *cmd, bool resumed);
 void hk_sync_resolve_end(struct hk_cmd_buffer *cmd);
 
 struct hk_image;
-/* Fold a trailing vkCmdResolveImage2 into cs's end-of-tile store_and_resolve:
- * applies pending transfer waits to cs's fragment half, records dst_image's
- * tile footprint and attachment bloom, and marks cs as transfer work for
- * subsequent dependencies. */
+/* Return whether folding a resolve writing dst_image into cs's fragment half
+ * would raise cs's existing fragment wait on the CDM subqueue (which could
+ * serialize cs's fragment pass behind an independent compute or transfer
+ * stream that only the separate resolve pass had to wait for). */
+bool hk_sync_fold_resolve_would_raise_wait(
+   struct hk_cmd_buffer *cmd, const struct hk_cs *cs, uint16_t dst_kind_mask,
+   const struct hk_sync_dep *extra_dep, const struct hk_sync_dep *extra_dep_ta,
+   const struct hk_image *dst_image, uint32_t level, uint32_t layer,
+   uint32_t width, uint32_t height);
+/* Fold a trailing vkCmdResolveImage2 or zero-draw MSAA resolve-only render pass
+ * into cs's end-of-tile store_and_resolve: applies pending dst_kind_mask waits
+ * (plus any extra incoming dependencies captured on a dropped resolve-only
+ * stream) to cs's fragment half, records dst_image's tile footprint and
+ * attachment bloom, and adds dst_kind_mask to cs's sync kinds for subsequent
+ * dependencies. */
+void hk_sync_fold_resolve_ex(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+                             uint16_t dst_kind_mask,
+                             const struct hk_sync_dep *extra_dep,
+                             const struct hk_sync_dep *extra_dep_ta,
+                             const struct hk_image *dst_image, uint32_t level,
+                             uint32_t layer, uint32_t width, uint32_t height);
 void hk_sync_fold_resolve(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
                           const struct hk_image *dst_image, uint32_t level,
                           uint32_t layer, uint32_t width, uint32_t height);

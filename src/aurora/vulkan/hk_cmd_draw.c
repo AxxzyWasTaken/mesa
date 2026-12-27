@@ -5100,43 +5100,77 @@ hk_dual_store_image_eligible(const struct hk_image *image)
  * metadata cache-line WAR hazard where 4 adjacent 32x32 tiles share a 128B
  * metadata line). */
 static bool
-hk_dual_store_war_safe(struct hk_cmd_buffer *cmd,
-                       const struct hk_pending_dual_store *p,
-                       const struct hk_image *dst_image)
+hk_eot_fold_war_safe(struct hk_cmd_buffer *cmd, const struct hk_cs *cs_prod,
+                     const struct hk_image *src_image,
+                     const struct hk_image *z_image,
+                     const struct hk_image *s_image, uint64_t alias_gen,
+                     const struct hk_image *dst_image,
+                     bool allow_swapchain_no_reads)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   const struct hk_cs *cs_prod = p->cs;
-   if (!cs_prod || !p->src_image || !dst_image)
+   if (!cs_prod || !src_image || !dst_image)
       return false;
 
-   if (dst_image == p->src_image || dst_image == p->z_image ||
-       dst_image == p->s_image)
-      return false;
-
-   if (__atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST) !=
-       p->alias_gen)
-      return false;
-
-   if (__atomic_load_n(&p->src_image->has_va_alias, __ATOMIC_SEQ_CST) ||
-       __atomic_load_n(&dst_image->has_va_alias, __ATOMIC_SEQ_CST))
-      return false;
-
-   if (hk_images_va_overlap_exact(p->src_image, dst_image) ||
-       (p->z_image && hk_images_va_overlap_exact(p->z_image, dst_image)) ||
-       (p->s_image && hk_images_va_overlap_exact(p->s_image, dst_image)))
+   if (dst_image == src_image || dst_image == z_image ||
+       dst_image == s_image)
       return false;
 
    if (cs_prod->m5_shader_writes_memory ||
        (cs_prod->sync.kind & HK_SYNC_GFX_MEM))
       return false;
 
-   const uint64_t dst_bloom =
-      hk_sync_image_bloom(dst_image->planes[0].addr);
+   const bool swapchain_no_reads =
+      allow_swapchain_no_reads && dst_image->swapchain_memory &&
+      !cs_prod->gfx_reads_images && !cs_prod->fs_reads_images &&
+      !dst_image->ax03 && !dst_image->disjoint && !dst_image->alias_fd &&
+      dst_image->plane_count == 1 &&
+      dst_image->planes[0].layout.tiling != AIL_TILING_LINEAR &&
+      dst_image->planes[0].addr != 0 &&
+      dst_image->planes[0].layout.size_B != 0;
+
    const VkImageCreateFlags view_bloom_unsafe_flags =
       VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
       VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT |
       VK_IMAGE_CREATE_ALIAS_BIT;
+   if (src_image->disjoint || src_image->ax03 || src_image->alias_fd ||
+       src_image->vk.external_handle_types || src_image->plane_count != 1 ||
+       (src_image->vk.create_flags & view_bloom_unsafe_flags) ||
+       dst_image->disjoint || dst_image->ax03 || dst_image->alias_fd ||
+       dst_image->plane_count != 1 ||
+       (dst_image->vk.create_flags & view_bloom_unsafe_flags) ||
+       (!swapchain_no_reads &&
+        (dst_image->vk.external_handle_types ||
+         dst_image->vk.tiling != VK_IMAGE_TILING_OPTIMAL)) ||
+       dst_image->planes[0].layout.tiling == AIL_TILING_LINEAR ||
+       !dst_image->planes[0].addr || !dst_image->planes[0].layout.size_B)
+      return false;
+
+   if (__atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST) !=
+       alias_gen)
+      return false;
+
+   if (__atomic_load_n(&src_image->has_va_alias, __ATOMIC_SEQ_CST) ||
+       __atomic_load_n(&src_image->has_buf_va_alias, __ATOMIC_SEQ_CST) ||
+       /* Swapchain images are rejected by hk_image_va_bind_eligible(), so
+        * hk_sync_note_image_bind() marks both alias flags as "untracked".
+        * WSI-owned swapchain memory cannot alias application buffers, and
+        * exact VA overlap against src/z/s is still checked below. */
+       (!swapchain_no_reads &&
+        (__atomic_load_n(&dst_image->has_va_alias, __ATOMIC_SEQ_CST) ||
+         __atomic_load_n(&dst_image->has_buf_va_alias, __ATOMIC_SEQ_CST))))
+      return false;
+
+   if (hk_images_va_overlap_exact(src_image, dst_image) ||
+       (z_image && hk_images_va_overlap_exact(z_image, dst_image)) ||
+       (s_image && hk_images_va_overlap_exact(s_image, dst_image)))
+      return false;
+
+   if (swapchain_no_reads)
+      return true;
+
+   const uint64_t dst_bloom =
+      hk_sync_image_bloom(dst_image->planes[0].addr);
    const bool dst_in_view_bloom =
       hk_pass_merge_supported(dev->dev.chip) &&
       (dst_image->vk.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -5162,12 +5196,48 @@ hk_dual_store_war_safe(struct hk_cmd_buffer *cmd,
           (cs_prod->sync.read_img_bloom & dst_bloom) != 0)
          return false;
    } else {
-      if (cs_prod->gfx_reads_images)
+      if (cs_prod->gfx_reads_images || cs_prod->fs_reads_images)
          return false;
    }
 
    return true;
 }
+
+/* Guard against turning process_empty_tiles=false into true when untouched
+ * tiles would incur extra depth/stencil stores or sparse low-coverage colour
+ * MSAA stores that outweigh eliminating the separate resolve pass. */
+static bool
+hk_msaa_resolve_fold_tile_traffic_ok(const struct hk_pending_msaa_resolve *p,
+                                     bool dst_stores_src)
+{
+   if (p->cs->cr.process_empty_tiles ||
+       p->src_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+       p->cs->cover_draw.bg.usc != 0)
+      return true;
+
+   /* When process_empty_tiles=false with LOAD/STORE depth or stencil, flipping
+    * empty tiles on adds 4x color store + 4x Z/S load+store per untouched tile
+    * against 4x color load saved per covered tile (>75% coverage break-even). */
+   agx_unpack(NULL, &p->cs->cr.zls_control, ZLS_CONTROL, prev_zls);
+   if (prev_zls.z_store || prev_zls.s_store)
+      return false;
+
+   return dst_stores_src || p->cs->stats.cmds >= 4 ||
+          p->cs->g17p_primitive_bound >= 64;
+}
+
+static bool
+hk_dual_store_war_safe(struct hk_cmd_buffer *cmd,
+                       const struct hk_pending_dual_store *p,
+                       const struct hk_image *dst_image)
+{
+   return hk_eot_fold_war_safe(cmd, p->cs, p->src_image, p->z_image, p->s_image,
+                               p->alias_gen, dst_image, false);
+}
+
+static struct hk_bg_eot hk_build_agx3_store_and_resolve_eot(
+   struct hk_cmd_buffer *cmd, const struct hk_pending_msaa_resolve *p,
+   const struct hk_native_pbe_descriptor *dst_pbe_in, bool skip_srgb);
 
 static bool
 hk_dual_store_resolve_push_samp_idx(const struct hk_descriptor_state *desc,
@@ -13772,7 +13842,58 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       hk_cmd_note_alias_fd_image_view(
          cmd, pRenderingInfo->pStencilAttachment->resolveImageView);
    }
-   cmd->state.pending_msaa_resolve.cs = NULL;
+   struct hk_pending_msaa_resolve prev_mr;
+   prev_mr.cs = NULL;
+   if (unlikely(cmd->state.pending_msaa_resolve.cs != NULL)) {
+      prev_mr = cmd->state.pending_msaa_resolve;
+      cmd->state.pending_msaa_resolve.cs = NULL;
+      cmd->state.pending_msaa_resolve.resolve_pass_active = false;
+      bool msaa_resolve_cand =
+         !cmd->in_meta &&
+         cmd->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+         (!cmd->state.deferred_clear_count ||
+          (hk_deferred_clears_all_kept_vdms(cmd) &&
+           !hk_deferred_clears_overlap_rendering(cmd, pRenderingInfo))) &&
+         !(pRenderingInfo->flags & (VK_RENDERING_SUSPENDING_BIT |
+                                    VK_RENDERING_RESUMING_BIT)) &&
+         !pRenderingInfo->viewMask && pRenderingInfo->layerCount == 1 &&
+         pRenderingInfo->colorAttachmentCount >= 1 &&
+         (!pRenderingInfo->pDepthAttachment ||
+          pRenderingInfo->pDepthAttachment->imageView == VK_NULL_HANDLE) &&
+         (!pRenderingInfo->pStencilAttachment ||
+          pRenderingInfo->pStencilAttachment->imageView == VK_NULL_HANDLE) &&
+         cmd->sync.next_seq == prev_mr.next_seq;
+      if (msaa_resolve_cand) {
+         unsigned active_count = 0, active_rt = 0;
+         for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; ++i) {
+            if (pRenderingInfo->pColorAttachments[i].imageView != VK_NULL_HANDLE) {
+               active_rt = i;
+               active_count++;
+            }
+         }
+         if (active_count == 1) {
+            const VkRenderingAttachmentInfo *att =
+               &pRenderingInfo->pColorAttachments[active_rt];
+            VK_FROM_HANDLE(hk_image_view, src_iview, att->imageView);
+            const struct hk_image *src_img =
+               container_of(src_iview->vk.image, struct hk_image, vk);
+            msaa_resolve_cand =
+               att->loadOp == VK_ATTACHMENT_LOAD_OP_LOAD &&
+               att->resolveMode == VK_RESOLVE_MODE_AVERAGE_BIT &&
+               att->resolveImageView != VK_NULL_HANDLE &&
+               (att->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE ||
+                att->storeOp == VK_ATTACHMENT_STORE_OP_NONE ||
+                att->storeOp == VK_ATTACHMENT_STORE_OP_STORE) &&
+               src_img == prev_mr.src_image;
+         } else {
+            msaa_resolve_cand = false;
+         }
+      }
+      if (msaa_resolve_cand) {
+         cmd->state.pending_msaa_resolve = prev_mr;
+         cmd->state.pending_msaa_resolve.resolve_pass_active = true;
+      }
+   }
    struct hk_pending_dual_store prev_ds = cmd->state.pending_dual_store;
    cmd->state.pending_dual_store.cs = NULL;
    cmd->state.pending_dual_store.copy_pass_active = false;
@@ -13804,6 +13925,13 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       hk_begin_rendering(commandBuffer, pRenderingInfo);
       hk_finish_carried_fs2cs_clear(cmd, &carried_clear);
       hk_arm_carried_z_store(cmd, &carried_z);
+      if (cmd->state.pending_msaa_resolve.resolve_pass_active &&
+          (!cmd->current_cs.gfx || cmd->current_cs.gfx == prev_mr.cs ||
+           cmd->current_cs.gfx->node.prev != &prev_mr.cs->node ||
+           cmd->current_cs.gfx->m5_continued_pass)) {
+         cmd->state.pending_msaa_resolve.cs = NULL;
+         cmd->state.pending_msaa_resolve.resolve_pass_active = false;
+      }
       if (cmd->state.pending_dual_store.copy_pass_active &&
           (!cmd->current_cs.gfx || cmd->current_cs.gfx == prev_ds.cs ||
            cmd->current_cs.gfx->node.prev != &prev_ds.cs->node ||
@@ -13838,6 +13966,8 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       if ((owned_merge || kept_vdm_merge) &&
           hk_m5_pass_merge_begin_full(cmd, pRenderingInfo, owned_merge,
                                       kept_vdm_merge)) {
+         cmd->state.pending_msaa_resolve.cs = NULL;
+         cmd->state.pending_msaa_resolve.resolve_pass_active = false;
          hk_render_pack_begin(cmd, pRenderingInfo);
          hk_cclear_begin_rendering(cmd, pRenderingInfo);
          hk_zclear_begin_rendering(cmd, pRenderingInfo);
@@ -13898,6 +14028,14 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                                           carry_alias_gen);
    hk_finish_carried_fs2cs_clear(cmd, &carried_clear);
    hk_arm_carried_z_store(cmd, &carried_z);
+   if (cmd->state.pending_msaa_resolve.resolve_pass_active &&
+       (flushed_fill || lazy_fill_count || !cmd->current_cs.gfx ||
+        cmd->current_cs.gfx == prev_mr.cs ||
+        cmd->current_cs.gfx->node.prev != &prev_mr.cs->node ||
+        cmd->current_cs.gfx->m5_continued_pass)) {
+      cmd->state.pending_msaa_resolve.cs = NULL;
+      cmd->state.pending_msaa_resolve.resolve_pass_active = false;
+   }
    if (cmd->state.pending_dual_store.copy_pass_active &&
        (flushed_fill || lazy_fill_count || !cmd->current_cs.gfx ||
         cmd->current_cs.gfx == prev_ds.cs ||
@@ -14152,10 +14290,16 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    struct hk_cs *cs = cmd->current_cs.gfx;
 
    struct hk_pending_z_store z_pending = {0};
+   struct hk_pending_msaa_resolve prev_mr;
+   prev_mr.cs = NULL;
+   prev_mr.resolve_pass_active = false;
+   if (unlikely(cmd->state.pending_msaa_resolve.resolve_pass_active))
+      prev_mr = cmd->state.pending_msaa_resolve;
    struct hk_pending_msaa_resolve msaa_resolve_pending = {0};
    struct hk_pending_dual_store prev_ds = cmd->state.pending_dual_store;
    struct hk_pending_dual_store dual_store_pending = {0};
    cmd->state.pending_msaa_resolve.cs = NULL;
+   cmd->state.pending_msaa_resolve.resolve_pass_active = false;
    cmd->state.pending_dual_store.cs = NULL;
    cmd->state.pending_dual_store.copy_pass_active = false;
    const bool had_aux_cs =
@@ -14493,6 +14637,7 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
                      render->tilebuffer.native_imageblock;
             }
             if (tib_matches) {
+               struct hk_device *dev = hk_cmd_buffer_device(cmd);
                const struct hk_image *z_img =
                   render->depth_att.iview
                      ? container_of(render->depth_att.iview->vk.image,
@@ -14508,12 +14653,15 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
                   .src_image = src_image,
                   .z_image = z_img,
                   .s_image = s_img,
-                  .src_eot_pbe = iview->planes[0].eot,
+                  .src_eot_pbe = hk_render_view_eot_pbe(
+                     dev, iview, false, att->g17p_uncompressed_eot),
                   .tib = compact_tib,
                   .src_format = src_image->vk.format,
                   .src_load_op = att->load_op,
                   .src_mip_level = iview->vk.base_mip_level,
                   .src_base_layer = iview->vk.base_array_layer,
+                  .alias_gen = __atomic_load_n(&dev->image_va_alias_gen,
+                                               __ATOMIC_SEQ_CST),
                };
             }
          }
@@ -14558,6 +14706,220 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
       cs = NULL;
 
    const bool need_resolve = hk_render_needs_meta_resolve(render);
+
+   bool folded_resolve_pass = false;
+   struct hk_sync_dep saved_resolve_dep[HK_SYNC_NUM_SQ] = {{0}, {0}};
+   struct hk_sync_dep saved_resolve_dep_ta[HK_SYNC_NUM_SQ] = {{0}, {0}};
+   const struct hk_image *folded_resolve_dst = NULL;
+   uint32_t folded_resolve_level = 0, folded_resolve_layer = 0;
+   uint32_t folded_resolve_w = 0, folded_resolve_h = 0;
+
+   if (unlikely(prev_mr.resolve_pass_active) && prev_mr.cs && cs &&
+       cs == render->zls_first_cs && cs->stats.cmds == 0 &&
+       !cs->m5_continued_pass && !list_is_empty(&cmd->control_streams) &&
+       list_last_entry(&cmd->control_streams, struct hk_cs, node) == cs &&
+       cs->node.prev == &prev_mr.cs->node && !need_resolve &&
+       !render->depth_att.iview && !render->stencil_att.iview &&
+       !render->view_mask && render->layer_count == 1 &&
+       render->cr.whole_attachments &&
+       render->area.offset.x == 0 && render->area.offset.y == 0 &&
+       render->area.extent.width == prev_mr.cs->cr.width &&
+       render->area.extent.height == prev_mr.cs->cr.height &&
+       cs->cr.width == prev_mr.cs->cr.width &&
+       cs->cr.height == prev_mr.cs->cr.height &&
+       !prev_mr.cs->timestamp.start.handle &&
+       !prev_mr.cs->timestamp.end.handle &&
+       !prev_mr.cs->timestamp.vtx_end.handle &&
+       !prev_mr.cs->g17p_timestamp_query && !prev_mr.cs->fused_copy &&
+       !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
+       !cs->timestamp.vtx_end.handle && !cs->oq_stamp[0].handle &&
+       !cs->oq_stamp[1].handle && !cs->oq_stamp[2].handle &&
+       !cs->oq_stamp[3].handle && !cs->oq_pending_count &&
+       !cs->oq_stamps.size && !cs->oq_pending_extra.size &&
+       !hk_cs_has_query_access(cs) && !cs->g17p_timestamp_query &&
+       !cmd->state.oq_pending_render && !had_aux_cs && !had_aux_cdm &&
+       !cmd->current_cs.pre_gfx && !cmd->current_cs.post_gfx &&
+       !cmd->state.uses_events && !cmd->sync.pending_start_ts.handle &&
+       !cmd->sync.stamp_copy_count && !cmd->sync.in_pass_marker_cs &&
+       !hk_conditional_render_is_active(&cmd->state.conditional, cmd->in_meta,
+                                        cmd->conditional_meta) &&
+       !cs->m5_shader_writes_memory && !(cs->sync.kind & HK_SYNC_GFX_MEM) &&
+       !cs->alias_sites && !cs->sparse_sites && !cs->stream_linked &&
+       !cs->link_weak_end && cs->end == end_before &&
+       !vk_command_buffer_has_error(&cmd->vk)) {
+      unsigned active_count = 0, active_rt = 0;
+      for (uint32_t i = 0; i < render->color_att_count; ++i) {
+         if (render->color_att[i].iview) {
+            active_rt = i;
+            active_count++;
+         }
+      }
+      if (active_count == 1) {
+         const struct hk_attachment *att = &render->color_att[active_rt];
+         const struct hk_image_view *src_iview = att->iview;
+         const struct hk_image_view *dst_iview = att->resolve_iview;
+         const struct hk_image *src_image =
+            container_of(src_iview->vk.image, struct hk_image, vk);
+         const struct hk_image *dst_image =
+            dst_iview ? container_of(dst_iview->vk.image, struct hk_image, vk)
+                      : NULL;
+         struct hk_device *dev = hk_cmd_buffer_device(cmd);
+         const VkImageCreateFlags unsafe_flags =
+            VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+            VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
+            VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
+         if (dst_image && att->load_op == VK_ATTACHMENT_LOAD_OP_LOAD &&
+             !att->clear && att->resolve_mode == VK_RESOLVE_MODE_AVERAGE_BIT &&
+             (att->store_op == VK_ATTACHMENT_STORE_OP_DONT_CARE ||
+              att->store_op == VK_ATTACHMENT_STORE_OP_NONE ||
+              att->store_op == VK_ATTACHMENT_STORE_OP_STORE) &&
+             src_image == prev_mr.src_image &&
+             src_iview->vk.format == prev_mr.src_format &&
+             src_iview->vk.base_mip_level == prev_mr.src_mip_level &&
+             src_iview->vk.base_array_layer == prev_mr.src_base_layer &&
+             src_iview->vk.layer_count == 1 &&
+             src_iview->vk.level_count == 1 &&
+             src_iview->vk.aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
+             dst_image != src_image && dst_image != prev_mr.z_image &&
+             dst_image != prev_mr.s_image && dst_image->plane_count == 1 &&
+             dst_image->vk.image_type == VK_IMAGE_TYPE_2D &&
+             dst_image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+             dst_image->vk.format == prev_mr.src_format &&
+             dst_iview->vk.format == prev_mr.src_format &&
+             dst_iview->vk.layer_count == 1 &&
+             dst_iview->vk.level_count == 1 &&
+             dst_iview->vk.aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
+             dst_iview->planes[0].eot_pbe_valid &&
+             !vk_format_is_int(prev_mr.src_format) &&
+             vk_format_is_color(prev_mr.src_format) &&
+             !(dst_image->vk.create_flags & unsafe_flags) &&
+             (!cmd->state.deferred_clear_count ||
+              !hk_deferred_clears_overlap_image(cmd, dst_image))) {
+            const uint32_t dst_level = dst_iview->vk.base_mip_level;
+            const uint32_t dst_layer = dst_iview->vk.base_array_layer;
+            const VkExtent3D dst_extent =
+               vk_image_mip_level_extent(&dst_image->vk, dst_level);
+
+            struct hk_sync_dep resolve_dep[HK_SYNC_NUM_SQ];
+            memcpy(resolve_dep, cs->sync.dep, sizeof(resolve_dep));
+            if (cs->sync.att_barrier_fallback &&
+                (!resolve_dep[HK_SYNC_VDM].cut ||
+                 hk_sync_before(resolve_dep[HK_SYNC_VDM].cut,
+                                cs->sync.att_barrier_fallback)))
+               resolve_dep[HK_SYNC_VDM].cut = cs->sync.att_barrier_fallback;
+            for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
+               if (cs->sync.skip_fallback[sq] &&
+                   (!resolve_dep[sq].cut ||
+                    hk_sync_before(resolve_dep[sq].cut,
+                                   cs->sync.skip_fallback[sq])))
+                  resolve_dep[sq].cut = cs->sync.skip_fallback[sq];
+            }
+
+            if (hk_msaa_resolve_fold_tile_traffic_ok(
+                   &prev_mr,
+                   att->store_op == VK_ATTACHMENT_STORE_OP_STORE) &&
+                hk_eot_fold_war_safe(cmd, prev_mr.cs, prev_mr.src_image,
+                                     prev_mr.z_image, prev_mr.s_image,
+                                     prev_mr.alias_gen, dst_image, true) &&
+                dst_extent.width == prev_mr.cs->cr.width &&
+                dst_extent.height == prev_mr.cs->cr.height &&
+                dst_extent.depth == 1 &&
+                (!agx_uses_fragment_attachments(&dev->dev) ||
+                 (dst_image->planes[0].addr &&
+                  dst_image->planes[0].layout.size_B)) &&
+                !hk_sync_fold_resolve_would_raise_wait(
+                   cmd, prev_mr.cs, HK_SYNC_GFX | HK_SYNC_GFX_FRAG,
+                   resolve_dep, cs->sync.dep_ta, dst_image, dst_level,
+                   dst_layer, prev_mr.cs->cr.width, prev_mr.cs->cr.height)) {
+               const struct hk_native_pbe_descriptor dst_pbe =
+                  hk_render_view_eot_pbe(dev, dst_iview, false,
+                                         att->g17p_uncompressed_resolve_eot);
+               const bool skip_srgb =
+                  (att->flags &
+                   VK_RENDERING_ATTACHMENT_RESOLVE_SKIP_TRANSFER_FUNCTION_BIT_KHR) !=
+                  0;
+               struct hk_bg_eot eot = hk_build_agx3_store_and_resolve_eot(
+                  cmd, &prev_mr, &dst_pbe, skip_srgb);
+               if (eot.usc && !vk_command_buffer_has_error(&cmd->vk)) {
+                  memcpy(saved_resolve_dep, resolve_dep,
+                         sizeof(saved_resolve_dep));
+                  memcpy(saved_resolve_dep_ta, cs->sync.dep_ta,
+                         sizeof(saved_resolve_dep_ta));
+                  memcpy(eot.anatomy_ops, prev_mr.cs->cr.eot.main.anatomy_ops,
+                         sizeof(eot.anatomy_ops));
+                  prev_mr.cs->cr.eot.main = eot;
+                  if (agx_chip_g17_m5(dev->dev.chip)) {
+                     prev_mr.cs->tile_resources.primary_bytes =
+                        MAX2(prev_mr.cs->tile_resources.primary_bytes,
+                             eot.primary_storage_B);
+                     prev_mr.cs->tile_resources.secondary_bytes =
+                        MAX2(prev_mr.cs->tile_resources.secondary_bytes,
+                             eot.staging_storage_B);
+                  }
+                  prev_mr.cs->cr.process_empty_tiles = true;
+
+                  if (agx_uses_fragment_attachments(&dev->dev)) {
+                     hk_drm_attachment_set_add_subresource(
+                        &prev_mr.cs->fragment_attachments,
+                        &dst_image->planes[0].layout,
+                        dst_image->planes[0].addr, dst_level, 1, dst_layer, 1,
+                        !dst_image->ax03, dev->dev.params.max_attachments, 0);
+                  }
+
+                  prev_mr.cs->intra_pack_valid = false;
+                  prev_mr.cs->intra_pack_has_first = false;
+                  if (cmd->render_pack.head &&
+                      (cmd->render_pack.head_stream == prev_mr.cs ||
+                       cmd->render_pack.head_stream == cs)) {
+                     cmd->render_pack.head = false;
+                     cmd->render_pack.head_stream = NULL;
+                     cmd->render_pack.head_why = "resolve";
+                  }
+                  if (cmd->render_pack.tail_stream == prev_mr.cs ||
+                      cmd->render_pack.tail_stream == cs) {
+                     cmd->render_pack.tail_open = false;
+                     cmd->render_pack.tail_stream = NULL;
+                     cmd->render_pack.tail_why = "resolve";
+                  }
+                  if (cmd->pass_merge.cs == prev_mr.cs ||
+                      cmd->pass_merge.cs == cs) {
+                     cmd->pass_merge.valid = false;
+                     cmd->pass_merge.cs = NULL;
+                  }
+                  if (cmd->m5_superset.cs == prev_mr.cs ||
+                      cmd->m5_superset.cs == cs)
+                     hk_m5_superset_clear(cmd);
+                  if (cmd->g17p_storage.dormant_open_cs == cs)
+                     cmd->g17p_storage.dormant_open_cs = NULL;
+                  if (cmd->g17p_storage.dormant_intra_cb.size) {
+                     util_dynarray_foreach(&cmd->g17p_storage.dormant_intra_cb,
+                                           struct hk_g17p_storage_intra_cb_entry,
+                                           ic) {
+                        if (ic->after_cs == cs) {
+                           ic->after_cs = prev_mr.cs;
+                           prev_mr.cs->g17p_storage_no_merge = true;
+                        }
+                     }
+                  }
+
+                  hk_sync_forget_stream(cmd, cs);
+                  list_del(&cs->node);
+                  hk_cs_recycle_for_cmd(cmd, cs);
+                  cs = NULL;
+
+                  continuable = false;
+                  rpack_refusal = "resolve";
+                  folded_resolve_pass = true;
+                  folded_resolve_dst = dst_image;
+                  folded_resolve_level = dst_level;
+                  folded_resolve_layer = dst_layer;
+                  folded_resolve_w = prev_mr.cs->cr.width;
+                  folded_resolve_h = prev_mr.cs->cr.height;
+               }
+            }
+         }
+      }
+   }
 
    bool fused_copy_pass = false;
    if (unlikely(prev_ds.copy_pass_active) && prev_ds.cs && cs &&
@@ -14809,9 +15171,25 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
 
    /* If an earlier pass's pending depth/stencil store was carried across this
     * disjoint render pass, preserve any aspect(s) that this pass's shaders
-    * did not read via descriptors. */
+    * did not read via descriptors. A folded zero-draw MSAA resolve pass ran no
+    * shaders and preserved prev_mr.cs, so keep its pending depth/stencil store
+    * live while marking empty_tiles_other when the folded resolve requires
+    * empty tiles. */
    struct hk_pending_z_store carried_z = {0};
-   if (!z_pending.cs && render->carried_z_store.cs && cs &&
+   if (!z_pending.cs && folded_resolve_pass &&
+       render->carried_z_store.cs == prev_mr.cs &&
+       !vk_command_buffer_has_error(&cmd->vk)) {
+      struct hk_device *dev = hk_cmd_buffer_device(cmd);
+      struct hk_pending_z_store cand = render->carried_z_store;
+      if (dev &&
+          __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST) ==
+             cand.alias_gen &&
+          __atomic_load_n(&cand.image->has_va_alias, __ATOMIC_SEQ_CST) == 0 &&
+          __atomic_load_n(&cand.image->has_buf_va_alias, __ATOMIC_SEQ_CST) == 0) {
+         cand.empty_tiles_other = true;
+         carried_z = cand;
+      }
+   } else if (!z_pending.cs && render->carried_z_store.cs && cs &&
        cs == render->carry_pending_z_cs &&
        cs != render->carried_z_store.cs &&
        !vk_command_buffer_has_error(&cmd->vk) && !need_resolve &&
@@ -15099,6 +15477,16 @@ hk_end_rendering(struct hk_cmd_buffer *cmd)
    memset(render, 0, offsetof(struct hk_rendering_state, color_att));
 
    hk_sync_end_rendering(cmd, suspending_pass);
+
+   if (unlikely(folded_resolve_pass)) {
+      hk_sync_fold_resolve_ex(cmd, prev_mr.cs,
+                              HK_SYNC_GFX | HK_SYNC_GFX_FRAG,
+                              saved_resolve_dep, saved_resolve_dep_ta,
+                              folded_resolve_dst, folded_resolve_level,
+                              folded_resolve_layer, folded_resolve_w,
+                              folded_resolve_h);
+      perf_debug(cmd, "Folded zero-draw MSAA resolve render pass into render pass EOT");
+   }
 
    /* Classic upstream submits each render after its predecessor. In
     * particular, coherent advanced blending in a later render pass must
@@ -15410,6 +15798,7 @@ hk_build_agx3_store_and_resolve_eot(
          return (struct hk_bg_eot){0};
 
       const struct agx3_g17p_graphics_program_desc desc = {
+         .usc_clusters = dev->dev.params.num_clusters_total,
          .program_va = reservation.va,
          .shader_va = shader->ptr + shader->info.main_offset,
          .shader_binary_size = shader->info.binary_size,
@@ -15453,6 +15842,7 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
 {
    struct hk_pending_msaa_resolve p = cmd->state.pending_msaa_resolve;
    cmd->state.pending_msaa_resolve.cs = NULL;
+   cmd->state.pending_msaa_resolve.resolve_pass_active = false;
    if (likely(!p.cs))
       return false;
 
@@ -15473,7 +15863,7 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
        list_last_entry(&cmd->control_streams, struct hk_cs, node) != cs ||
        cmd->sync.next_seq != p.next_seq ||
        cs->timestamp.start.handle || cs->timestamp.end.handle ||
-       hk_resolve_fold_fs_hazard(cs->fs_reads_images, p.fs_barrier_seen) ||
+       cs->timestamp.vtx_end.handle || cs->g17p_timestamp_query ||
        info->regionCount != 1)
       return false;
 
@@ -15484,6 +15874,7 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
       return false;
    const VkImageCreateFlags unsafe_flags =
       VK_IMAGE_CREATE_ALIAS_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+      VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT |
       VK_IMAGE_CREATE_SPARSE_ALIASED_BIT;
    if (src_image != p.src_image || dst_image == src_image ||
        dst_image == p.z_image || dst_image == p.s_image ||
@@ -15494,6 +15885,13 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
        vk_format_is_int(p.src_format) ||
        !vk_format_is_color(p.src_format) ||
        (dst_image->vk.create_flags & unsafe_flags))
+      return false;
+
+   if (!hk_eot_fold_war_safe(cmd, cs, p.src_image, p.z_image, p.s_image,
+                             p.alias_gen, dst_image, true))
+      return false;
+
+   if (!hk_msaa_resolve_fold_tile_traffic_ok(&p, false))
       return false;
 
    bool skip_srgb = false;
@@ -15537,6 +15935,11 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
        (!dst_image->planes[0].addr || !dst_image->planes[0].layout.size_B))
       return false;
 
+   if (hk_sync_fold_resolve_would_raise_wait(
+          cmd, cs, HK_SYNC_XFER, NULL, NULL, dst_image, dst_level, dst_layer,
+          region->extent.width, region->extent.height))
+      return false;
+
    const bool dst_uncomp =
       dst_image->g17p_storage_decomp &&
       hk_g17p_storage_should_write_uncompressed(cmd, dst_image, dst_level, 1,
@@ -15559,13 +15962,11 @@ hk_try_fold_msaa_resolve(struct hk_cmd_buffer *cmd,
       cs->tile_resources.secondary_bytes =
          MAX2(cs->tile_resources.secondary_bytes, eot.staging_storage_B);
    }
-   if (p.src_load_op != VK_ATTACHMENT_LOAD_OP_CLEAR) {
-      cs->cr.process_empty_tiles = true;
-      /* The resolve still needs them if the pass's depth or stencil store turns
-       * out to be dead (hk_kill_pending_z_store_aspects()). */
-      if (cmd->state.pending_z_store.cs == cs)
-         cmd->state.pending_z_store.empty_tiles_other = true;
-   }
+   cs->cr.process_empty_tiles = true;
+   /* The resolve still needs empty tiles if the pass's depth or stencil store
+    * turns out to be dead (hk_kill_pending_z_store_aspects()). */
+   if (cmd->state.pending_z_store.cs == cs)
+      cmd->state.pending_z_store.empty_tiles_other = true;
 
    if (agx_uses_fragment_attachments(&dev->dev)) {
       hk_drm_attachment_set_add_subresource(
