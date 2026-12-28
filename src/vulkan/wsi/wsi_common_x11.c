@@ -1506,6 +1506,20 @@ x11_server_ust_to_local(struct x11_swapchain *chain, uint64_t ust)
    return (uint64_t)MAX2((int64_t)ust - chain->server_ust_offset, 0);
 }
 
+static void
+x11_signal_present_id(struct x11_swapchain *chain, uint64_t present_id)
+{
+   if (!present_id)
+      return;
+
+   mtx_lock(&chain->present_progress_mutex);
+   if (present_id > chain->present_id) {
+      chain->present_id = present_id;
+      u_cnd_monotonic_broadcast(&chain->present_progress_cond);
+   }
+   mtx_unlock(&chain->present_progress_mutex);
+}
+
 static void x11_present_complete(struct x11_swapchain *swapchain,
                                  struct x11_image *image, uint32_t index,
                                  uint64_t msc, uint64_t ust, bool flip)
@@ -1522,15 +1536,7 @@ static void x11_present_complete(struct x11_swapchain *swapchain,
    if (timing_serial)
       wsi_swapchain_present_timing_notify_completion(&swapchain->base, timing_serial, ust * 1000, &image->base);
 
-   uint64_t signal_present_id = image->pending_completions[index].signal_present_id;
-   if (signal_present_id) {
-      mtx_lock(&swapchain->present_progress_mutex);
-      if (signal_present_id > swapchain->present_id) {
-         swapchain->present_id = signal_present_id;
-         u_cnd_monotonic_broadcast(&swapchain->present_progress_cond);
-      }
-      mtx_unlock(&swapchain->present_progress_mutex);
-   }
+   x11_signal_present_id(swapchain, image->pending_completions[index].signal_present_id);
 
    image->present_queued_count--;
    if (image->present_queued_count) {
@@ -1969,9 +1975,13 @@ x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
    assert(!chain->base.image_info.explicit_sync);
    struct x11_image *image = &chain->images[image_index];
 
-   /* Begin querying this before submitting the frame for improved async performance.
-    * In this _sw() mode we're expecting network round-trip delay, not just UNIX socket delay. */
-   xcb_get_geometry_cookie_t geom_cookie = xcb_get_geometry(chain->conn, chain->window);
+   const uint64_t present_id = image->present_id;
+   /* Overlap the geometry query with the upload on remote connections
+    * unless the caller needs confirmation that the server processed it.
+    */
+   xcb_get_geometry_cookie_t geom_cookie;
+   if (!present_id)
+      geom_cookie = xcb_get_geometry(chain->conn, chain->window);
 
    xcb_void_cookie_t cookie;
    void *myptr = image->base.cpu_map;
@@ -2027,6 +2037,11 @@ x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
       }
    }
 
+   /* PutImage has no Present Complete event. Order the existing round trip
+    * after the last request when we have a present ID to signal.
+    */
+   if (present_id)
+      geom_cookie = xcb_get_geometry(chain->conn, chain->window);
    xcb_flush(chain->conn);
 
    /* We don't have queued present here.
@@ -2046,6 +2061,8 @@ x11_present_to_x11_sw(struct x11_swapchain *chain, uint32_t image_index)
    free(err);
    free(geom);
 
+   if (result == VK_SUCCESS)
+      x11_signal_present_id(chain, present_id);
    wsi_queue_push(&chain->acquire_queue, image_index);
    return result;
 }
