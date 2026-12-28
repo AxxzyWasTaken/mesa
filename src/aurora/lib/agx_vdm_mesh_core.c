@@ -152,18 +152,28 @@ agx_vdm_mesh_state_unpack(enum agx_chip chip, const void *bytes, size_t size,
    return true;
 }
 
+static inline bool
+valid_grid_dim(uint32_t threads, uint32_t local_size)
+{
+   if (!threads || !local_size || local_size > 1024)
+      return false;
+   if ((local_size & (local_size - 1u)) == 0)
+      return (threads & (local_size - 1u)) == 0;
+   return (threads % local_size) == 0;
+}
+
 static bool
 valid_grid(const struct agx_vdm_mesh_dispatch_info *info)
 {
    if (!info)
       return false;
-   uint64_t total = 1;
-   for (unsigned i = 0; i < 3; i++) {
-      if (!info->threads[i] || !info->local_size[i] ||
-          info->local_size[i] > 1024 || info->threads[i] % info->local_size[i])
-         return false;
-      total *= info->local_size[i];
-   }
+   if (!valid_grid_dim(info->threads[0], info->local_size[0]) ||
+       !valid_grid_dim(info->threads[1], info->local_size[1]) ||
+       !valid_grid_dim(info->threads[2], info->local_size[2]))
+      return false;
+   const uint64_t total = (uint64_t)info->local_size[0] *
+                          (uint64_t)info->local_size[1] *
+                          (uint64_t)info->local_size[2];
    return total <= 1024;
 }
 
@@ -174,26 +184,28 @@ agx_vdm_mesh_dispatch_pack(enum agx_chip chip,
 {
    if (!out)
       return false;
-   if (!info) {
+   if (!info || !supported(chip) ||
+       (info->primitive != 0 && info->primitive != 1 && info->primitive != 6) ||
+       !valid_grid(info)) {
       memset(out, 0, AGX_VDM_MESH_DISPATCH_LENGTH);
       return false;
    }
 
-   const struct agx_vdm_mesh_dispatch_info in = *info;
-   if (!supported(chip) || !valid_grid(&in) ||
-       (in.primitive != 0 && in.primitive != 1 && in.primitive != 6)) {
-      memset(out, 0, AGX_VDM_MESH_DISPATCH_LENGTH);
-      return false;
-   }
-
-   uint8_t staged[AGX_VDM_MESH_DISPATCH_LENGTH];
-   agx_store_le32(staged,
-                  AGX_VDM_MESH_DISPATCH_BASE | ((uint32_t)in.primitive << 8));
-   for (unsigned i = 0; i < 3; i++) {
-      agx_store_le32(staged + 4 + 4 * i, in.threads[i]);
-      agx_store_le32(staged + 16 + 4 * i, in.local_size[i]);
-   }
-   memcpy(out, staged, sizeof(staged));
+   const uint32_t header =
+      AGX_VDM_MESH_DISPATCH_BASE | ((uint32_t)info->primitive << 8);
+   const uint32_t t0 = info->threads[0];
+   const uint32_t t1 = info->threads[1];
+   const uint32_t t2 = info->threads[2];
+   const uint32_t l0 = info->local_size[0];
+   const uint32_t l1 = info->local_size[1];
+   const uint32_t l2 = info->local_size[2];
+   agx_store_le32(out, header);
+   agx_store_le32(out + 4, t0);
+   agx_store_le32(out + 8, t1);
+   agx_store_le32(out + 12, t2);
+   agx_store_le32(out + 16, l0);
+   agx_store_le32(out + 20, l1);
+   agx_store_le32(out + 24, l2);
    return true;
 }
 
