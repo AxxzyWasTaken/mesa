@@ -548,6 +548,55 @@ TEST_F(Optimizer, G17PFoldsAConstantCompare)
    }
 }
 
+/* Constant popcount folds into mov_imm (zero-extending 16-bit inputs without
+ * sign extension), and AGX3 keeps constants in registers for bitrev and ffs
+ * because AGX3 unary integer ops have no immediate operand encoding. */
+TEST_F(Optimizer, AGX3ConstantPopcountFoldsAndUnaryIntKeepsReg)
+{
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      agx_builder *actual = agx_test_builder(mem_ctx);
+      agx_builder *expected = agx_test_builder(mem_ctx);
+      struct agx_shader_key key = {};
+      key.dev.encoding = enc;
+      actual->shader->key = &key;
+      expected->shader->key = &key;
+
+      agx_index z32 = agx_mov_imm(actual, 32, 0);
+      agx_unit_test(actual, agx_popcount(actual, z32));
+
+      agx_index all16 = agx_mov_imm(actual, 16, 0xffff);
+      agx_index wide = agx_temp(actual->shader, AGX_SIZE_32);
+      agx_popcount_to(actual, wide, all16);
+      agx_unit_test(actual, wide);
+
+      agx_index c32 = agx_mov_imm(actual, 32, 0xf0f000ff);
+      agx_unit_test(actual, agx_popcount(actual, c32));
+
+      agx_index k_rev = agx_mov_imm(actual, 32, 5);
+      agx_unit_test(actual, agx_bitrev(actual, k_rev));
+
+      agx_index k_ffs = agx_mov_imm(actual, 32, 8);
+      agx_unit_test(actual, agx_ffs(actual, k_ffs));
+
+      agx_index t[10];
+      for (unsigned i = 0; i < 10; ++i)
+         t[i] = agx_temp(expected->shader, i == 2 ? AGX_SIZE_16 : AGX_SIZE_32);
+      agx_unit_test(expected, agx_immediate(0));
+      agx_unit_test(expected, agx_immediate(16));
+      agx_unit_test(expected, agx_immediate(16));
+      agx_mov_imm_to(expected, t[6], 5);
+      agx_bitrev_to(expected, t[7], t[6]);
+      agx_unit_test(expected, t[7]);
+      agx_mov_imm_to(expected, t[8], 8);
+      agx_ffs_to(expected, t[9], t[8]);
+      agx_unit_test(expected, t[9]);
+
+      agx_optimize_and_dce(actual->shader);
+      ASSERT_SHADER_EQUAL(actual->shader, expected->shader);
+   }
+}
+
 /* The comparison width is unknown once both operands are immediates, so a
  * signed compare of a 16-bit immediate with its top bit set stays a select.
  */
