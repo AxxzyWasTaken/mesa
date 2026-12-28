@@ -68,6 +68,8 @@ struct kopper_swapchain {
    simple_mtx_t lock;
 
    unsigned last_present;
+   uint64_t present_serial;
+   uint64_t queued_present_id;
    unsigned num_images;
    uint32_t present_batch; // wait for this batch before destroying the swapchain
    VkSwapchainCreateInfoKHR scci;
@@ -105,6 +107,7 @@ struct kopper_displaytarget
    bool async; // True if submits should go through zink_screen::flush_queue
 
    VkSurfaceCapabilitiesKHR caps;
+   bool present_wait;
    VkImageFormatListCreateInfo format_list;
    enum kopper_type type;
    bool is_kill;
