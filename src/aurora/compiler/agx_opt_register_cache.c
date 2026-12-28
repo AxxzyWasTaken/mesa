@@ -2575,6 +2575,240 @@ agx_opt_postra_dead_copies(agx_context *ctx)
    return removed;
 }
 
+static bool
+agx_static_stack_byte_range(const agx_instr *I, bool *is_store_out,
+                            unsigned *off_out, unsigned *span_out,
+                            unsigned *elem_B_out)
+{
+   const bool is_store = I->op == AGX_OPCODE_STACK_STORE;
+   if (!is_store && I->op != AGX_OPCODE_STACK_LOAD)
+      return false;
+
+   if (I->shift != 0 || I->memory_byte_offset != 0 || I->mask == 0)
+      return false;
+
+   const agx_index off = I->src[is_store ? 1 : 0];
+   if (off.type != AGX_INDEX_IMMEDIATE || off.memory || off.neg)
+      return false;
+
+   unsigned elem_B;
+   switch (I->format) {
+   case AGX_FORMAT_I8:
+      elem_B = 1;
+      break;
+   case AGX_FORMAT_I16:
+   case AGX_FORMAT_F16:
+      elem_B = 2;
+      break;
+   case AGX_FORMAT_I32:
+      elem_B = 4;
+      break;
+   default:
+      return false;
+   }
+
+   const unsigned nr =
+      I->memory_is_packed ? util_bitcount(I->mask) : util_last_bit(I->mask);
+   if (nr == 0)
+      return false;
+
+   *is_store_out = is_store;
+   *off_out = off.value;
+   *span_out = nr * elem_B;
+   *elem_B_out = elem_B;
+   return true;
+}
+
+/*
+ * Eliminate post-RA spill stores to static RA scratch slots
+ * ([ctx->spill_base_B, ctx->scratch_size_B)) that have no remaining
+ * STACK_LOAD anywhere in the shader (for example after
+ * agx_opt_register_cache() forwarded their loads from physical registers).
+ * On AGX3 main programs, compact surviving RA spill slots to reclaim dead
+ * scratch bytes while preserving every access's natural alignment.
+ */
+unsigned
+agx_opt_dead_ra_stack_stores(agx_context *ctx)
+{
+   if (ctx->is_preamble || ctx->scratch_size_B <= ctx->spill_base_B)
+      return 0;
+
+   const unsigned base_B = ctx->spill_base_B;
+   const unsigned ra_B = ctx->scratch_size_B - base_B;
+   if (ra_B > 0x10000u)
+      return 0;
+
+   bool has_stack_adjust = false;
+   BITSET_WORD *read_bytes = BITSET_CALLOC(ra_B);
+   if (!read_bytes)
+      return 0;
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op == AGX_OPCODE_STACK_MAP || I->op == AGX_OPCODE_STACK_UNMAP) {
+         free(read_bytes);
+         return 0;
+      }
+      if (I->op == AGX_OPCODE_STACK_ADJUST) {
+         has_stack_adjust = true;
+         continue;
+      }
+      if (I->op != AGX_OPCODE_STACK_LOAD && I->op != AGX_OPCODE_STACK_STORE)
+         continue;
+
+      bool is_store = false;
+      unsigned off = 0, span = 0, elem_B = 0;
+      if (!agx_static_stack_byte_range(I, &is_store, &off, &span, &elem_B)) {
+         /* Dynamic variable scratch is strictly below spill_base_B; if
+          * spill_base_B == 0 or an unexpected static format appears, bail
+          * conservatively. */
+         const agx_index off_idx =
+            I->src[I->op == AGX_OPCODE_STACK_STORE ? 1 : 0];
+         if (base_B == 0 || off_idx.type == AGX_INDEX_IMMEDIATE) {
+            free(read_bytes);
+            return 0;
+         }
+         continue;
+      }
+
+      if (off + span <= base_B)
+         continue;
+
+      if (off < base_B || off + span > ctx->scratch_size_B) {
+         free(read_bytes);
+         return 0;
+      }
+
+      if (!is_store) {
+         const unsigned rel = off - base_B;
+         if (I->memory_is_packed) {
+            for (unsigned b = 0; b < span; ++b)
+               BITSET_SET(read_bytes, rel + b);
+         } else {
+            u_foreach_bit(c, I->mask) {
+               const unsigned c_rel = rel + c * elem_B;
+               for (unsigned b = 0; b < elem_B; ++b)
+                  BITSET_SET(read_bytes, c_rel + b);
+            }
+         }
+      }
+   }
+
+   unsigned removed = 0;
+   agx_foreach_instr_global_safe(ctx, I) {
+      if (I->op != AGX_OPCODE_STACK_STORE)
+         continue;
+
+      bool is_store = false;
+      unsigned off = 0, span = 0, elem_B = 0;
+      if (!agx_static_stack_byte_range(I, &is_store, &off, &span, &elem_B) ||
+          off < base_B)
+         continue;
+
+      const unsigned rel = off - base_B;
+      bool any_read = false;
+      if (I->memory_is_packed) {
+         for (unsigned b = 0; b < span && !any_read; ++b)
+            any_read = BITSET_TEST(read_bytes, rel + b);
+      } else {
+         u_foreach_bit(c, I->mask) {
+            const unsigned c_rel = rel + c * elem_B;
+            for (unsigned b = 0; b < elem_B && !any_read; ++b)
+               any_read = BITSET_TEST(read_bytes, c_rel + b);
+         }
+      }
+
+      if (!any_read) {
+         agx_remove_instruction(I);
+         removed++;
+      }
+   }
+
+   free(read_bytes);
+
+   if (!removed)
+      return 0;
+
+   /* On AGX3 (no AGX_OPCODE_STACK_ADJUST), compact surviving RA spill slots so
+    * removed stores also shrink the TPS scratch frame. */
+   const bool can_compact = ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding) &&
+                            !has_stack_adjust;
+   if (!can_compact)
+      return removed;
+
+   BITSET_WORD *used_bytes = BITSET_CALLOC(ra_B);
+   uint8_t *byte_align = calloc(ra_B, sizeof(*byte_align));
+   uint32_t *remap = calloc(ra_B, sizeof(*remap));
+   if (!used_bytes || !byte_align || !remap) {
+      free(used_bytes);
+      free(byte_align);
+      free(remap);
+      return removed;
+   }
+
+   agx_foreach_instr_global(ctx, I) {
+      if (I->op != AGX_OPCODE_STACK_LOAD && I->op != AGX_OPCODE_STACK_STORE)
+         continue;
+      bool is_store = false;
+      unsigned off = 0, span = 0, elem_B = 0;
+      if (!agx_static_stack_byte_range(I, &is_store, &off, &span, &elem_B) ||
+          off < base_B)
+         continue;
+      const unsigned rel = off - base_B;
+      for (unsigned b = 0; b < span; ++b)
+         BITSET_SET(used_bytes, rel + b);
+      if (elem_B > byte_align[rel])
+         byte_align[rel] = (uint8_t)elem_B;
+   }
+
+   unsigned cursor = base_B;
+   unsigned pos = 0;
+   while (pos < ra_B) {
+      if (!BITSET_TEST(used_bytes, pos)) {
+         pos++;
+         continue;
+      }
+      const unsigned run_start = pos;
+      unsigned run_align = 1;
+      while (pos < ra_B && BITSET_TEST(used_bytes, pos)) {
+         if (byte_align[pos] > run_align)
+            run_align = byte_align[pos];
+         pos++;
+      }
+      const unsigned run_len = pos - run_start;
+      /* Preserve (offset mod run_align) so every aligned access inside the
+       * contiguous run stays identically aligned after compaction. */
+      const unsigned rem = (base_B + run_start) & (run_align - 1u);
+      const unsigned cur_rem = cursor & (run_align - 1u);
+      const unsigned pad = (rem - cur_rem) & (run_align - 1u);
+      const unsigned new_off = cursor + pad;
+      assert(new_off <= base_B + run_start);
+      assert(new_off + run_len <= ctx->scratch_size_B);
+      for (unsigned b = 0; b < run_len; ++b)
+         remap[run_start + b] = new_off + b;
+      cursor = new_off + run_len;
+   }
+
+   if (cursor < ctx->scratch_size_B) {
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op != AGX_OPCODE_STACK_LOAD && I->op != AGX_OPCODE_STACK_STORE)
+            continue;
+         bool is_store = false;
+         unsigned off = 0, span = 0, elem_B = 0;
+         if (!agx_static_stack_byte_range(I, &is_store, &off, &span, &elem_B) ||
+             off < base_B)
+            continue;
+         I->src[is_store ? 1 : 0].value = remap[off - base_B];
+      }
+      ctx->scratch_size_B =
+         cursor > base_B ? MIN2(ctx->scratch_size_B, align(cursor, 4u)) : base_B;
+   }
+
+   free(used_bytes);
+   free(byte_align);
+   free(remap);
+   return removed;
+}
+
 /*
  * Mark last-use sources to allow the hardware to discard from the register
  * cache. Last use information follows immediately from (post-RA) liveness

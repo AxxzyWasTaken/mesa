@@ -27058,6 +27058,25 @@ after_schedule:
    /* Set last-use bits after lowering pseudo for best results. */
    agx_opt_register_cache(ctx);
 
+   /* Forwarding STACK_LOADs from physical registers in agx_opt_register_cache()
+    * can leave RA spill slots with no remaining readers. Drop dead RA
+    * STACK_STORE instructions, compact live AGX3 RA slots, and refresh hints. */
+   if (agx_opt_dead_ra_stack_stores(ctx)) {
+      if (!ctx->is_preamble &&
+          ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX2) {
+         const unsigned align_B = agx_is_agx3d(&ctx->key->dev) ? 16u : 4u;
+         out->scratch_size =
+            ctx->scratch_size_B ? align(ctx->scratch_size_B, align_B) : 0u;
+         if (ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+             out->agx3_spectpr_scratch_size > 0) {
+            const unsigned spill_frame_B = align(ctx->scratch_size_B, 4u);
+            ctx->agx3_atomic_return_tps_half = spill_frame_B / 2;
+            out->agx3_spectpr_scratch_size = spill_frame_B + 16;
+         }
+      }
+      agx_compute_register_cache(ctx);
+   }
+
    /* Expose native publication events after physical GPR allocation. Keep
     * the established source hints on the publication that really reads them.
     * Like the other passes after agx_lower_pseudo(), this one is not

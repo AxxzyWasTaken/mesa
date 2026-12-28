@@ -2000,3 +2000,77 @@ TEST(RegisterCache, PostraBackwardLoadCoalescing)
       util_dynarray_fini(&bin);
    }
 }
+
+TEST(RegisterCache, DeadRaStackStoreEliminationAndCompaction)
+{
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      Shader s;
+      agx_device_key_set_target(&s.key.dev, chip);
+      agx_builder *b = s.b;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->spill_base_B = 4;
+      b->shader->scratch_size_B = 16;
+
+      /* Slot #0 belongs to NIR scratch (< spill_base_B) and must never be
+       * deleted or relocated even with no reader. */
+      agx_instr *nir_st =
+         agx_stack_store(b, reg(0), agx_immediate(0), AGX_FORMAT_I32, 1);
+
+      /* Slot #4 is an RA spill slot whose only reader is forwarded to a
+       * register by agx_opt_register_cache(), leaving the store dead. */
+      agx_stack_store(b, reg(2), agx_immediate(4), AGX_FORMAT_I32, 1);
+      agx_stack_load_to(b, reg(4), agx_immediate(4), AGX_FORMAT_I32, 1);
+
+      /* Slot #8 is a dead RA spill slot with zero readers. */
+      agx_stack_store(b, reg(6), agx_immediate(8), AGX_FORMAT_I32, 1);
+
+      /* Slot #12 stays live across a barrier and should compact down to #4. */
+      agx_instr *live_st =
+         agx_stack_store(b, reg(4), agx_immediate(12), AGX_FORMAT_I32, 1);
+      agx_threadgroup_barrier(b);
+      agx_instr *live_ld =
+         agx_stack_load_to(b, reg(8), agx_immediate(12), AGX_FORMAT_I32, 1);
+      agx_iadd_to(b, reg(10), reg(8), reg(0), 0);
+      agx_stop(b);
+
+      agx_opt_register_cache(b->shader);
+      EXPECT_EQ(agx_opt_dead_ra_stack_stores(b->shader), 2u);
+      EXPECT_EQ(b->shader->scratch_size_B, 8u);
+      EXPECT_EQ(nir_st->src[1].value, 0u);
+      EXPECT_EQ(live_st->src[1].value, 4u);
+      EXPECT_EQ(live_ld->src[0].value, 4u);
+
+      agx_compute_register_cache(b->shader);
+      struct util_dynarray bin = UTIL_DYNARRAY_INIT;
+      ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+         << "AGX3 pack failed: " << agx3_last_pack_refusal();
+      EXPECT_GT(bin.size, 0u);
+      if (chip == AGX_CHIP_G18G) {
+         const char *why = NULL;
+         unsigned fail_off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << (why ? why : "unknown");
+      }
+      util_dynarray_fini(&bin);
+   }
+}
+
+TEST(RegisterCache, DeadRaStackStoreDynamicOffsetBailout)
+{
+   Shader s;
+   agx_device_key_set_target(&s.key.dev, AGX_CHIP_G17P);
+   agx_builder *b = s.b;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->spill_base_B = 0;
+   b->shader->scratch_size_B = 8;
+
+   /* With spill_base_B == 0, a dynamic stack load may alias any slot, so the
+    * pass must bail out conservatively and preserve both the store and size. */
+   agx_stack_store(b, reg(2), agx_immediate(4), AGX_FORMAT_I32, 1);
+   agx_stack_load_to(b, reg(4), reg(0), AGX_FORMAT_I32, 1);
+   agx_stop(b);
+
+   EXPECT_EQ(agx_opt_dead_ra_stack_stores(b->shader), 0u);
+   EXPECT_EQ(b->shader->scratch_size_B, 8u);
+}
