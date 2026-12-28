@@ -8282,7 +8282,7 @@ hk_m5_materialize_deferred_colors(struct hk_cmd_buffer *cmd,
             cmd, &dc.info, &taken_info, taken_color, &taken_depth,
             &taken_stencil);
          hk_flush_deferred_clears_for_render_ex(cmd, begin_info,
-                                                &carried_non_att);
+                                                &carried_non_att, true);
       }
    } else {
       if (unlikely(cmd->state.oq_pending_render))
@@ -14125,8 +14125,9 @@ hk_CmdBeginRendering(VkCommandBuffer commandBuffer,
          ? __atomic_load_n(&dev->image_va_alias_gen, __ATOMIC_SEQ_CST)
          : 0;
    bool carried_non_att = false;
-   const bool flushed_fill =
-      hk_flush_deferred_clears_for_render_ex(cmd, taken, &carried_non_att);
+   /* lazy_fills[] holds copies of entries, so no stream may be dropped. */
+   const bool flushed_fill = hk_flush_deferred_clears_for_render_ex(
+      cmd, taken, &carried_non_att, lazy_fill_count == 0);
    if (lazy_fill_count) {
       if (unlikely(cmd->marker_pending.count) &&
           cmd->marker_pending.before_render)

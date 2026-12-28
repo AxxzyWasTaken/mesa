@@ -9347,10 +9347,14 @@ void hk_flush_deferred_clears_before_render(struct hk_cmd_buffer *cmd);
  * into the following multi-RT pass (or batch into one CDM stream at EndCB).
  * When `carried_non_att_out` is non-NULL, non-aliasing kept-VDM entries marked
  * `non_att_visible` may also stay deferred across a disjoint primary render
- * pass, with the caller arming end-of-pass read-bloom validation. */
+ * pass, with the caller arming end-of-pass read-bloom validation.
+ * `may_drop_kept` lets the flush replace a large kept render with a fill. Pass
+ * false while holding copies of entries: their dependencies are not rewritten
+ * when a stream is dropped. */
 bool hk_flush_deferred_clears_for_render_ex(struct hk_cmd_buffer *cmd,
                                             const VkRenderingInfo *info,
-                                            bool *carried_non_att_out);
+                                            bool *carried_non_att_out,
+                                            bool may_drop_kept);
 bool hk_flush_deferred_clears_for_render(struct hk_cmd_buffer *cmd,
                                          const VkRenderingInfo *info);
 bool hk_deferred_clears_overlap_rendering(const struct hk_cmd_buffer *cmd,

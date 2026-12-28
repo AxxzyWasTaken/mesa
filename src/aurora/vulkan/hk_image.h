@@ -644,6 +644,10 @@ bool hk_clear_image_rect(struct hk_cmd_buffer *cmd, struct hk_image *image,
                          VkImageAspectFlags aspect, uint32_t level,
                          uint32_t layer, const VkRect2D *rect,
                          const uint32_t *clear_value);
+bool hk_whole_layer_uses_fast_clear(struct hk_cmd_buffer *cmd,
+                                    struct hk_image *image, unsigned plane,
+                                    uint32_t level, uint32_t base_layer,
+                                    uint32_t layer_count, bool record);
 void hk_clear_image_ex(struct hk_cmd_buffer *cmd, struct hk_image *image,
                        enum pipe_format view_format,
                        const uint32_t *clear_value,

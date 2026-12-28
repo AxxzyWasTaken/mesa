@@ -1281,12 +1281,11 @@ hk_g17p_storage_note_decompress(struct hk_device *dev, struct hk_image *image,
                               base_mip, mip_count, base_layer, layer_count);
 }
 
-bool
-hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
-                                          struct hk_image *image,
-                                          uint32_t base_mip, uint32_t mip_count,
-                                          uint32_t base_layer,
-                                          uint32_t layer_count)
+static bool
+should_write_uncompressed(const struct hk_cmd_buffer *cmd,
+                          struct hk_image *image, uint32_t base_mip,
+                          uint32_t mip_count, uint32_t base_layer,
+                          uint32_t layer_count, bool *clean)
 {
    if (!image || !image->g17p_storage_decomp)
       return false;
@@ -1316,6 +1315,34 @@ hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
                                                   base_layer, layer_count)) ||
         !image_range_meta_uncomp_safe(image, base_mip, mip_count, base_layer,
                                       layer_count)))
+      return false;
+
+   *clean = cmd_clean;
+   return true;
+}
+
+bool
+hk_g17p_storage_will_write_uncompressed(const struct hk_cmd_buffer *cmd,
+                                        struct hk_image *image,
+                                        uint32_t base_mip, uint32_t mip_count,
+                                        uint32_t base_layer,
+                                        uint32_t layer_count)
+{
+   bool clean;
+   return should_write_uncompressed(cmd, image, base_mip, mip_count,
+                                    base_layer, layer_count, &clean);
+}
+
+bool
+hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
+                                          struct hk_image *image,
+                                          uint32_t base_mip, uint32_t mip_count,
+                                          uint32_t base_layer,
+                                          uint32_t layer_count)
+{
+   bool cmd_clean;
+   if (!should_write_uncompressed(cmd, image, base_mip, mip_count, base_layer,
+                                  layer_count, &cmd_clean))
       return false;
 
    /* If this CB did not itself decompress/reset this range earlier, record an
