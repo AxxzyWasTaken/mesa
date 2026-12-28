@@ -1341,6 +1341,12 @@ find_icache_unroll_candidate(nir_function_impl *impl, struct exec_list *list,
                 min_unrolled_ops)
             break;
 
+         /* Only intercept loops NIR would consider fully unrolling. Larger
+          * loops belong to the later pass, which can choose a wider factor
+          * and report it for the spill retry. */
+         if (!nir_loop_meets_unroll_restrictions(impl->function->shader, loop))
+            break;
+
          struct const_counted_loop cl;
          bool ok = analyze_const_counted_loop(loop, &cl);
          if (!ok && canonicalize_wrapped_top_exit_if(loop)) {

@@ -1032,12 +1032,15 @@ TEST(FmWave2ConstLoopUnroll, NonCandidateLoopsSkipDominance)
 
 TEST(FmWave2ConstLoopUnroll, IcachePartialUnrollLargeComputeLoop)
 {
-   /* Case 1: 16-trip load-bearing loop with >768 unrolled scalar ops in the
-    * pre-nir_opt_if wrapped `if (iv < 16) { body } else { break; }` shape must
-    * partially unroll 4x in place and mark dont_unroll so nir_opt_loop_unroll
-    * keeps the loop inside the 8 KiB L1 I-cache. */
-   {
+   nir_shader_compiler_options options = agx_nir_options;
+   options.max_unroll_iterations = 64;
+
+   /* For the same 16-trip wrapped loop, six loads fit the NIR unroll
+    * budget and eight do not. Compare against NIR on the original loop. */
+   for (unsigned loads : {6u, 8u}) {
+      SCOPED_TRACE(loads);
       nir_builder b = make_compute_shader("icache-partial-unroll-16x");
+      b.shader->options = &options;
       b.shader->info.internal = false;
       nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
       nir_variable *iv =
@@ -1056,7 +1059,7 @@ TEST(FmWave2ConstLoopUnroll, IcachePartialUnrollLargeComputeLoop)
             nir_def *h = nir_load_var(&b, acc);
             nir_def *base =
                nir_iadd(&b, nir_imul_imm(&b, gid, 17u), nir_imul_imm(&b, it, 257u));
-            for (unsigned k = 0; k < 8; ++k) {
+            for (unsigned k = 0; k < loads; ++k) {
                nir_def *idx = nir_iand_imm(&b, nir_iadd_imm(&b, base, k * 4099u), 0x3fffff);
                nir_def *addr = nir_iadd(&b, buf, nir_u2u64(&b, nir_ishl_imm(&b, idx, 2)));
                nir_def *ld =
@@ -1084,10 +1087,18 @@ TEST(FmWave2ConstLoopUnroll, IcachePartialUnrollLargeComputeLoop)
       NIR_PASS(_, b.shader, nir_opt_dce);
       NIR_PASS(_, b.shader, nir_opt_constant_folding);
 
-      EXPECT_TRUE(agx_nir_opt_const_loop_unroll_icache(b.shader, 4, 9, 768));
+      nir_shader *reference = nir_shader_clone(NULL, b.shader);
+      NIR_PASS(_, reference, nir_opt_loop_unroll);
+      const bool full_unroll = !agx_nir_has_loop(reference);
+      ralloc_free(reference);
+      EXPECT_EQ(full_unroll, loads == 6);
+
+      EXPECT_EQ(agx_nir_opt_const_loop_unroll_icache(b.shader, 4, 9, 768),
+                full_unroll);
       nir_validate_shader(b.shader, "icache-partial-unroll-16x");
-      EXPECT_TRUE(loop->partially_unrolled);
-      EXPECT_EQ(loop->control, nir_loop_control_dont_unroll);
+      EXPECT_EQ(loop->partially_unrolled, full_unroll);
+      EXPECT_EQ(loop->control, full_unroll ? nir_loop_control_dont_unroll
+                                           : nir_loop_control_none);
 
       /* Subsequent full unroll must preserve the partially-unrolled loop. */
       NIR_PASS(_, b.shader, nir_opt_loop_unroll);
@@ -1096,10 +1107,14 @@ TEST(FmWave2ConstLoopUnroll, IcachePartialUnrollLargeComputeLoop)
    }
 
    /* Case 2: negative controls — short 8-trip loop, explicit dont_unroll
-    * loop, internal shader, and shared-memory tiled loop must be left
-    * completely untouched. */
-   for (unsigned mode = 0; mode < 4; ++mode) {
+    * loop, internal shader, shared-memory tiled loop, and loops over
+    * the full-unroll cost or trip limit must be left untouched. */
+   const unsigned trip_counts[] = {8, 16, 16, 16, 64, 40};
+   for (unsigned mode = 0; mode < ARRAY_SIZE(trip_counts); ++mode) {
+      SCOPED_TRACE(mode);
       nir_builder b = make_compute_shader("icache-partial-unroll-skip");
+      if (mode == 4)
+         b.shader->options = &options;
       b.shader->info.internal = (mode == 2);
       nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
       nir_variable *iv =
@@ -1109,7 +1124,8 @@ TEST(FmWave2ConstLoopUnroll, IcachePartialUnrollLargeComputeLoop)
       nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
       nir_store_var(&b, acc, gid, 1);
 
-      const unsigned trips = mode == 0 ? 8u : 16u;
+      const bool over_budget = mode >= 4;
+      const unsigned trips = trip_counts[mode];
       nir_def *buf = make_buffer_addr(&b, 4, nir_imm_int(&b, 0));
       nir_loop *loop = nir_push_loop(&b);
       if (mode == 1)
@@ -1118,7 +1134,7 @@ TEST(FmWave2ConstLoopUnroll, IcachePartialUnrollLargeComputeLoop)
          nir_def *it = nir_load_var(&b, iv);
          nir_break_if(&b, nir_uge(&b, it, nir_imm_int(&b, trips)));
          nir_def *h = nir_load_var(&b, acc);
-         for (unsigned k = 0; k < 8; ++k) {
+         for (unsigned k = 0; k < (over_budget ? 4u : 8u); ++k) {
             nir_def *idx = nir_iadd_imm(&b, it, k * 17u);
             nir_def *ld =
                mode == 3
@@ -1148,6 +1164,15 @@ TEST(FmWave2ConstLoopUnroll, IcachePartialUnrollLargeComputeLoop)
       EXPECT_FALSE(agx_nir_opt_const_loop_unroll_icache(b.shader, 4, 9, 768));
       EXPECT_FALSE(loop->partially_unrolled);
       nir_validate_shader(b.shader, "icache-partial-unroll-skip");
+
+      if (over_budget) {
+         /* The later pass can unroll these loops by eight and record the
+          * factor for the compiler's spill retry. */
+         unsigned widest = 0;
+         EXPECT_TRUE(agx_nir_opt_const_loop_unroll(b.shader, 8, &widest));
+         EXPECT_EQ(widest, 8u);
+         nir_validate_shader(b.shader, "icache-partial-unroll-fallback");
+      }
       ralloc_free(b.shader);
    }
 }
