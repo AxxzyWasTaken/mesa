@@ -662,3 +662,370 @@ TEST(Agx2TexelBuffer, StorageTexelBufferLoadAndStoreBounds)
       ralloc_free(ib.shader);
    }
 }
+
+namespace {
+
+struct LayerLowerCounts {
+   unsigned fround_even = 0;
+   unsigned f2u32 = 0;
+   unsigned u2f32 = 0;
+   unsigned i2f32 = 0;
+   unsigned b2f32 = 0;
+   unsigned b2i32 = 0;
+   unsigned imax_zero = 0;
+   unsigned umin_65535 = 0;
+};
+
+LayerLowerCounts
+count_layer_ops(nir_shader *shader)
+{
+   LayerLowerCounts c;
+   nir_foreach_block(block, nir_shader_get_entrypoint(shader)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         switch (alu->op) {
+         case nir_op_fround_even:
+            c.fround_even++;
+            break;
+         case nir_op_f2u32:
+            c.f2u32++;
+            break;
+         case nir_op_u2f32:
+            c.u2f32++;
+            break;
+         case nir_op_i2f32:
+            c.i2f32++;
+            break;
+         case nir_op_b2f32:
+            c.b2f32++;
+            break;
+         case nir_op_b2i32:
+            if (!nir_src_is_const(alu->src[0].src))
+               c.b2i32++;
+            break;
+         case nir_op_imax:
+            for (unsigned s = 0; s < 2; ++s) {
+               if (nir_src_is_const(alu->src[s].src) &&
+                   nir_src_as_int(alu->src[s].src) == 0)
+                  c.imax_zero++;
+            }
+            break;
+         case nir_op_umin:
+            for (unsigned s = 0; s < 2; ++s) {
+               if (nir_src_is_const(alu->src[s].src) &&
+                   nir_src_as_uint(alu->src[s].src) == 65535u)
+                  c.umin_65535++;
+            }
+            break;
+         default:
+            break;
+         }
+      }
+   }
+   return c;
+}
+
+enum ArrayLayerKind {
+   LAYER_B2F32,
+   LAYER_U2F32_U16,
+   LAYER_U2F32_BOUNDED_U16,
+   LAYER_U2F32_BOUNDED_24,
+   LAYER_U2F32_UNBOUNDED,
+   LAYER_I2F32_NONNEG_U16,
+   LAYER_I2F32_I16,
+   LAYER_I2F32_UNBOUNDED,
+   LAYER_FROUND_U2F32_BOUNDED,
+   LAYER_FRACTIONAL_FLOAT,
+   LAYER_U2F32_U64,
+};
+
+nir_shader *
+build_sampled_array_layer_shader(ArrayLayerKind kind)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "array_layer_lower");
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.num_ubos = 1;
+
+   nir_def *gid = nir_load_global_invocation_id(&b, 32);
+   nir_def *x = nir_channel(&b, gid, 0);
+   nir_def *u = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                             .align_mul = 4, .range_base = 0, .range = 64);
+   nir_def *v = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 4),
+                             .align_mul = 4, .range_base = 0, .range = 64);
+
+   nir_def *layer_f = NULL;
+   switch (kind) {
+   case LAYER_B2F32:
+      layer_f = nir_b2f32(&b, nir_ine_imm(&b, x, 0));
+      break;
+   case LAYER_U2F32_U16:
+      layer_f = nir_u2f32(&b, nir_u2u16(&b, x));
+      break;
+   case LAYER_U2F32_BOUNDED_U16:
+      layer_f = nir_u2f32(&b, nir_iand_imm(&b, x, 0x3ffu));
+      break;
+   case LAYER_U2F32_BOUNDED_24:
+      layer_f = nir_u2f32(&b, nir_iand_imm(&b, x, 0xffffffu));
+      break;
+   case LAYER_U2F32_UNBOUNDED:
+      layer_f = nir_u2f32(&b, x);
+      break;
+   case LAYER_I2F32_NONNEG_U16:
+      layer_f = nir_i2f32(&b, nir_iand_imm(&b, x, 0xffu));
+      break;
+   case LAYER_I2F32_I16:
+      layer_f = nir_i2f32(&b, nir_i2i16(&b, x));
+      break;
+   case LAYER_I2F32_UNBOUNDED:
+      layer_f = nir_i2f32(&b, x);
+      break;
+   case LAYER_FROUND_U2F32_BOUNDED:
+      layer_f = nir_fround_even(&b, nir_u2f32(&b, nir_iand_imm(&b, x, 0x3ffu)));
+      break;
+   case LAYER_FRACTIONAL_FLOAT:
+      layer_f = nir_fadd_imm(&b, u, 0.5f);
+      break;
+   case LAYER_U2F32_U64:
+      layer_f = nir_u2f32(&b, nir_load_ubo(&b, 1, 64, nir_imm_int(&b, 0),
+                                           nir_imm_int(&b, 16), .align_mul = 8,
+                                           .range_base = 0, .range = 64));
+      break;
+   }
+
+   nir_def *coord = nir_vec3(&b, u, v, layer_f);
+   nir_def *tex_h =
+      nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+   nir_def *smp_h = nir_bindless_sampler_agx(
+      &b, nir_imm_int(&b, 32), nir_imm_intN_t(&b, 28, 16), .desc_set = 0);
+
+   nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+   tex->op = nir_texop_txl;
+   tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+   tex->is_array = true;
+   tex->dest_type = nir_type_float32;
+   tex->coord_components = 3;
+   tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+   tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+   tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+   tex->src[3] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, smp_h);
+   nir_def_init(&tex->instr, &tex->def, 4, 32);
+   nir_builder_instr_insert(&b, &tex->instr);
+
+   nir_store_scratch(&b, &tex->def, nir_imm_int(&b, 0), .align_mul = 16,
+                     .write_mask = 0xf);
+   return b.shader;
+}
+
+} /* namespace */
+
+TEST(TextureLayerLowering, IntegerArrayLayerRoundTripElimination)
+{
+   for (unsigned gen : {7u, 9u, 10u}) {
+      const bool skip_clamp = gen >= 9u;
+
+      auto run = [&](ArrayLayerKind kind) {
+         nir_shader *s = build_sampled_array_layer_shader(kind);
+         nir_validate_shader(s, "before array layer lower");
+         EXPECT_TRUE(agx_nir_lower_texture_for_generation(s, gen));
+         nir_opt_copy_prop(s);
+         nir_opt_constant_folding(s);
+         nir_opt_dce(s);
+         nir_validate_shader(s, "after array layer lower");
+         LayerLowerCounts counts = count_layer_ops(s);
+         ralloc_free(s);
+         return counts;
+      };
+
+      /* b2f32 -> b2i32 with zero float round-trip on all generations. */
+      {
+         LayerLowerCounts c = run(LAYER_B2F32);
+         EXPECT_EQ(c.fround_even, 0u) << "gen=" << gen;
+         EXPECT_EQ(c.f2u32, 0u) << "gen=" << gen;
+         EXPECT_EQ(c.b2f32, 0u) << "gen=" << gen;
+         EXPECT_EQ(c.b2i32, 1u) << "gen=" << gen;
+         EXPECT_EQ(c.umin_65535, 0u) << "gen=" << gen;
+      }
+
+      /* u2f32 of 16-bit or <=65535-bounded 32-bit -> zero float ops, zero umin 65535. */
+      for (ArrayLayerKind kind :
+           {LAYER_U2F32_U16, LAYER_U2F32_BOUNDED_U16,
+            LAYER_FROUND_U2F32_BOUNDED}) {
+         LayerLowerCounts c = run(kind);
+         EXPECT_EQ(c.fround_even, 0u) << "gen=" << gen << " kind=" << kind;
+         EXPECT_EQ(c.f2u32, 0u) << "gen=" << gen << " kind=" << kind;
+         EXPECT_EQ(c.u2f32, 0u) << "gen=" << gen << " kind=" << kind;
+         EXPECT_EQ(c.umin_65535, 0u) << "gen=" << gen << " kind=" << kind;
+      }
+
+      /* u2f32 bounded <= 2^24 (> 65535): zero float ops on all gens; Gen9/10
+       * keep integer umin(..., 65535). */
+      {
+         LayerLowerCounts c = run(LAYER_U2F32_BOUNDED_24);
+         EXPECT_EQ(c.fround_even, 0u) << "gen=" << gen;
+         EXPECT_EQ(c.f2u32, 0u) << "gen=" << gen;
+         EXPECT_EQ(c.u2f32, 0u) << "gen=" << gen;
+         EXPECT_EQ(c.umin_65535, skip_clamp ? 1u : 0u) << "gen=" << gen;
+      }
+
+      /* Unbounded 32-bit u2f32: Gen9/10 lower to umin(x, 65535); AGX2 keeps
+       * the float conversion because > 2^24 is not exact in float32. */
+      {
+         LayerLowerCounts c = run(LAYER_U2F32_UNBOUNDED);
+         EXPECT_EQ(c.fround_even, skip_clamp ? 0u : 1u) << "gen=" << gen;
+         EXPECT_EQ(c.f2u32, skip_clamp ? 0u : 1u) << "gen=" << gen;
+         EXPECT_EQ(c.umin_65535, skip_clamp ? 1u : 0u) << "gen=" << gen;
+      }
+
+      /* Non-negative bounded i2f32 -> zero float ops, zero imax, zero umin 65535. */
+      {
+         LayerLowerCounts c = run(LAYER_I2F32_NONNEG_U16);
+         EXPECT_EQ(c.fround_even, 0u) << "gen=" << gen;
+         EXPECT_EQ(c.f2u32, 0u) << "gen=" << gen;
+         EXPECT_EQ(c.i2f32, 0u) << "gen=" << gen;
+         EXPECT_EQ(c.imax_zero, 0u) << "gen=" << gen;
+         EXPECT_EQ(c.umin_65535, 0u) << "gen=" << gen;
+      }
+
+      /* Signed 16-bit i2f32 -> imax(i2i32(x), 0) on all gens, no umin 65535. */
+      {
+         LayerLowerCounts c = run(LAYER_I2F32_I16);
+         EXPECT_EQ(c.fround_even, 0u) << "gen=" << gen;
+         EXPECT_EQ(c.f2u32, 0u) << "gen=" << gen;
+         EXPECT_EQ(c.i2f32, 0u) << "gen=" << gen;
+         EXPECT_EQ(c.imax_zero, 1u) << "gen=" << gen;
+         EXPECT_EQ(c.umin_65535, 0u) << "gen=" << gen;
+      }
+
+      /* Unbounded signed 32-bit i2f32: Gen9/10 emit umin(imax(x, 0), 65535);
+       * AGX2 keeps the float path. */
+      {
+         LayerLowerCounts c = run(LAYER_I2F32_UNBOUNDED);
+         EXPECT_EQ(c.fround_even, skip_clamp ? 0u : 1u) << "gen=" << gen;
+         EXPECT_EQ(c.f2u32, skip_clamp ? 0u : 1u) << "gen=" << gen;
+         EXPECT_EQ(c.imax_zero, skip_clamp ? 1u : 0u) << "gen=" << gen;
+         EXPECT_EQ(c.umin_65535, skip_clamp ? 1u : 0u) << "gen=" << gen;
+      }
+
+      /* Negative controls: fractional float and 64-bit u2f32 stay on float path. */
+      for (ArrayLayerKind kind : {LAYER_FRACTIONAL_FLOAT, LAYER_U2F32_U64}) {
+         LayerLowerCounts c = run(kind);
+         EXPECT_EQ(c.fround_even, 1u) << "gen=" << gen << " kind=" << kind;
+         EXPECT_EQ(c.f2u32, 1u) << "gen=" << gen << " kind=" << kind;
+      }
+   }
+}
+
+TEST(TextureLayerLowering, BoundedHwTxfAndImageLoadElideU16Saturation)
+{
+   /* 1. Bounded 2D-array txf (gid.z with wg_size.z == 1 -> <= 65534, masked
+    *    LOD <= 15) elides both umin(..., 65535) saturations; unbounded layer
+    *    and LOD retain both. */
+   for (bool bounded : {true, false}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "txf_bounded_sat");
+      b.shader->info.workgroup_size[0] = 8;
+      b.shader->info.workgroup_size[1] = 8;
+      b.shader->info.workgroup_size[2] = bounded ? 1 : 2;
+
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 64), .desc_set = 0);
+      nir_def *lod =
+         bounded ? nir_iand_imm(&b, nir_channel(&b, gid, 0), 15)
+                 : nir_channel(&b, gid, 0);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->is_array = true;
+      tex->dest_type = nir_type_uint32;
+      tex->coord_components = 3;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, gid);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_scratch(&b, &tex->def, nir_imm_int(&b, 0), .align_mul = 16,
+                        .write_mask = 0xf);
+
+      EXPECT_TRUE(agx_nir_lower_texture_with_buffer_metadata(
+         b.shader, 10 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS, false, 0, false));
+      nir_validate_shader(b.shader, "after bounded txf lower");
+      LayerLowerCounts c = count_layer_ops(b.shader);
+      EXPECT_EQ(c.umin_65535, bounded ? 0u : 2u) << "bounded=" << bounded;
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Bounded 2D_MS_ARRAY txf_ms (sample <= 7, layer <= 255) elides both
+    *    saturations; unbounded keeps both. */
+   for (bool bounded : {true, false}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "txf_ms_bounded_sat");
+      b.shader->info.workgroup_size[0] = 8;
+      b.shader->info.workgroup_size[1] = 8;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *x = nir_channel(&b, gid, 0);
+      nir_def *layer = bounded ? nir_iand_imm(&b, x, 255) : x;
+      nir_def *sample = bounded ? nir_iand_imm(&b, x, 7) : x;
+      nir_def *coord = nir_vec3(&b, x, nir_channel(&b, gid, 1), layer);
+      nir_def *handle =
+         nir_bindless_image_agx(&b, nir_imm_int(&b, 64), .desc_set = 0);
+
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 3);
+      tex->op = nir_texop_txf_ms;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_MS;
+      tex->is_array = true;
+      tex->dest_type = nir_type_uint32;
+      tex->coord_components = 3;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, handle);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_ms_index, sample);
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      nir_store_scratch(&b, &tex->def, nir_imm_int(&b, 0), .align_mul = 16,
+                        .write_mask = 0xf);
+
+      EXPECT_TRUE(agx_nir_lower_texture_with_buffer_metadata(
+         b.shader, 10 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS, false, 0, false));
+      nir_validate_shader(b.shader, "after bounded txf_ms lower");
+      LayerLowerCounts c = count_layer_ops(b.shader);
+      EXPECT_EQ(c.umin_65535, bounded ? 0u : 2u) << "bounded=" << bounded;
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Gen10 robust bindless_image_load on 2D array: bounded layer (<= 65535)
+    *    elides umin(..., 65535); unbounded 32-bit layer keeps it. */
+   for (bool bounded : {true, false}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "img_load_bounded_sat");
+      b.shader->info.workgroup_size[0] = 8;
+      b.shader->info.workgroup_size[1] = 8;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *x = nir_channel(&b, gid, 0);
+      nir_def *layer = bounded ? nir_iand_imm(&b, x, 0x3ffu) : x;
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *coord = nir_vec4(&b, x, nir_channel(&b, gid, 1), layer, zero);
+      nir_def *handle = nir_bindless_image_agx(&b, zero, .desc_set = 0);
+      nir_def *load = nir_bindless_image_load(
+         &b, 4, 32, handle, coord, zero, nir_imm_intN_t(&b, 0, 16),
+         .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true,
+         .format = PIPE_FORMAT_R32_FLOAT, .dest_type = nir_type_float32);
+      nir_store_scratch(&b, load, zero, .align_mul = 16, .write_mask = 0xf);
+
+      EXPECT_TRUE(agx_nir_lower_texture_with_buffer_metadata(
+         b.shader, 10 | AGX_NIR_TEXTURE_HW_TXF_BOUNDS, true, 0, false));
+      nir_validate_shader(b.shader, "after bounded image_load lower");
+      LayerLowerCounts c = count_layer_ops(b.shader);
+      EXPECT_EQ(c.umin_65535, bounded ? 0u : 1u) << "bounded=" << bounded;
+      ralloc_free(b.shader);
+   }
+}

@@ -611,6 +611,112 @@ main(void)
             pass++;
          }
       }
+
+      /* AGX3C stdev encodes four-half-aligned uniform bases across u0..u508
+       * and rejects unaligned or out-of-range bases. */
+      for (size_t bi = 0; bi < sizeof(valid_bases) / sizeof(valid_bases[0]); ++bi) {
+         struct agx3_mem_desc d = {
+            .data = 4,
+            .width = AGX3_MEM_W32,
+            .mask = 1,
+            .base_is_uniform = true,
+            .base = valid_bases[bi],
+            .idx_kind = AGX3_MEM_IDX_IMM,
+            .byte_off = 0,
+         };
+         uint8_t out[AGX3_MEM_MAX_LENGTH], len = 0;
+         if (!agx3_mem_encode_store(AGX_ISA_ENCODING_AGX3C, &d, out, &len) ||
+             len == 0) {
+            fprintf(stderr, "FAIL AGX3C stdev high uniform base u%u\n",
+                    valid_bases[bi]);
+            fail++;
+         } else {
+            pass++;
+         }
+      }
+      for (size_t bi = 0; bi < sizeof(invalid_bases) / sizeof(invalid_bases[0]); ++bi) {
+         struct agx3_mem_desc d = {
+            .data = 4,
+            .width = AGX3_MEM_W32,
+            .mask = 1,
+            .base_is_uniform = true,
+            .base = invalid_bases[bi],
+            .idx_kind = AGX3_MEM_IDX_IMM,
+            .byte_off = 0,
+         };
+         uint8_t out[AGX3_MEM_MAX_LENGTH], len = 0;
+         if (agx3_mem_encode_store(AGX_ISA_ENCODING_AGX3C, &d, out, &len)) {
+            fprintf(stderr, "FAIL AGX3C stdev accepted invalid base u%u\n",
+                    invalid_bases[bi]);
+            fail++;
+         } else {
+            pass++;
+         }
+      }
+   }
+
+   /* AGX3C stdev forms (8, 10 and 14 bytes) all accept the coherent bit
+    * (f75=1) at the same encoded length with a single-bit change. */
+   {
+      const struct {
+         const char *name;
+         uint8_t want_len;
+         struct agx3_mem_desc desc;
+      } cases[] = {
+         {
+            "8-byte compact imm",
+            8,
+            {
+               .data = 0, .width = AGX3_MEM_W32, .mask = 1,
+               .base_is_uniform = true, .base = 0,
+               .idx_kind = AGX3_MEM_IDX_IMM, .byte_off = 0,
+            },
+         },
+         {
+            "10-byte reg index + wait",
+            10,
+            {
+               .data = 0, .width = AGX3_MEM_W32, .mask = 15,
+               .base = 8, .idx_kind = AGX3_MEM_IDX_REG,
+               .idx_reg = 14, .idx_kill = true, .shift = 4, .wait_mask = 128,
+            },
+         },
+         {
+            "14-byte wide offset",
+            14,
+            {
+               .data = 2, .width = AGX3_MEM_W32, .mask = 3,
+               .base_is_uniform = true, .base = 4,
+               .idx_kind = AGX3_MEM_IDX_IMM, .byte_off = 512,
+            },
+         },
+      };
+      for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+         struct agx3_mem_desc plain = cases[ci].desc;
+         struct agx3_mem_desc coh = cases[ci].desc;
+         plain.coherent = false;
+         coh.coherent = true;
+         uint8_t out0[AGX3_MEM_MAX_LENGTH], out1[AGX3_MEM_MAX_LENGTH];
+         uint8_t len0 = 0, len1 = 0;
+         if (!agx3_mem_encode_store(AGX_ISA_ENCODING_AGX3C, &plain, out0, &len0) ||
+             !agx3_mem_encode_store(AGX_ISA_ENCODING_AGX3C, &coh, out1, &len1) ||
+             len0 != cases[ci].want_len || len1 != len0) {
+            fprintf(stderr, "FAIL AGX3C coherent stdev (%s): len0=%u len1=%u want=%u\n",
+                    cases[ci].name, len0, len1, cases[ci].want_len);
+            fail++;
+            continue;
+         }
+         unsigned diff_bits = 0;
+         for (uint8_t bi = 0; bi < len0; ++bi)
+            diff_bits += (unsigned)__builtin_popcount(out0[bi] ^ out1[bi]);
+         if (diff_bits != 1) {
+            fprintf(stderr, "FAIL AGX3C coherent stdev (%s): diff_bits=%u\n",
+                    cases[ci].name, diff_bits);
+            fail++;
+         } else {
+            pass++;
+         }
+      }
    }
 
    if (fail) {

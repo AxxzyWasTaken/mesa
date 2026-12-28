@@ -18,15 +18,18 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
    /* From the Vulkan spec:
     *
     *    OpImageQuery*...  return 0 if the bound descriptor is a null descriptor
+    *
+    * Keep this branchless so identical queries on one descriptor CSE and hoist
+    * into the preamble instead of splitting control flow around each texel
+    * fetch. Every field read below lies in the same 32-byte descriptor.
     */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
+   const bool is_null = (d.address == AGX_ZERO_PAGE_ADDRESS);
 
    /* Buffer textures are lowered to 2D so the original size is irrecoverable.
     * Instead, we stash it in the software-defined section.
     */
    if (is_buffer)
-      return d.buffer_size_sw;
+      return is_null ? (uint3)(0) : (uint3)(d.buffer_size_sw);
 
    /* Load standard dimensions */
    uint3 size = (uint3)(d.width, d.height, d.depth);
@@ -59,7 +62,7 @@ libagx_txs(constant struct agx_texture_packed *ptr, uint16_t lod,
    if (is_cube)
       size.y = size.x;
 
-   return size;
+   return is_null ? (uint3)(0) : size;
 }
 
 uint
@@ -68,11 +71,8 @@ libagx_texture_samples(constant struct agx_texture_packed *ptr)
    agx_unpack(NULL, ptr, TEXTURE, d);
 
    /* As above */
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
-
-   /* We may assume the input is multisampled, so just check the samples */
-   return (d.samples == AGX_SAMPLE_COUNT_2) ? 2 : 4;
+   const uint samples = (d.samples == AGX_SAMPLE_COUNT_2) ? 2u : 4u;
+   return (d.address == AGX_ZERO_PAGE_ADDRESS) ? 0u : samples;
 }
 
 uint
@@ -80,10 +80,9 @@ libagx_texture_levels(constant struct agx_texture_packed *ptr)
 {
    agx_unpack(NULL, ptr, TEXTURE, d);
 
-   if (d.address == AGX_ZERO_PAGE_ADDRESS)
-      return 0;
-   else
-      return (d.last_level - d.first_level) + 1;
+   return (d.address == AGX_ZERO_PAGE_ADDRESS)
+             ? 0u
+             : ((d.last_level - d.first_level) + 1u);
 }
 
 /*
@@ -158,22 +157,15 @@ libagx_twiddle_coordinates(ushort2 coord, uint16_t tile_w_px,
    return tile_row_start_px + tile_col_start_px + offset_within_tile_px;
 }
 
-static uint32_t
-libagx_spread_morton_16_gen9(uint16_t input)
-{
-   uint32_t x = input;
-   x = (x | (x << 8)) & 0x00ff00ffu;
-   x = (x | (x << 4)) & 0x0f0f0f0fu;
-   x = (x | (x << 2)) & 0x33333333u;
-   x = (x | (x << 1)) & 0x55555555u;
-   return x;
-}
-
 /* AGX2 has a dedicated INTL instruction.  No INTL exists in the complete
  * G17P compiler corpus; Apple's texture-atomic shaders instead build their
- * Morton index from integer bit operations.  Use the canonical four-stage
- * SWAR expansion on Gen9, which keeps this architectural lowering out of the
- * AGX2 path and avoids inventing an AGX3 encoding. */
+ * Morton index from integer bit operations.
+ *
+ * Every AGX tile fits inside a 16 KiB page (layout_core.c), so tile_w_px and
+ * tile_h_px are powers of two <= 128 (at most 7 offset bits each). Packing
+ * offs_px.x in bits [0..7] and offs_px.y in bits [16..23] lets a single
+ * 3-stage SWAR spread interleave both coordinates in parallel (exact for all
+ * tile dimensions <= 256). */
 static uint32_t
 libagx_twiddle_coordinates_gen9(ushort2 coord, uint16_t tile_w_px,
                                 uint16_t tile_h_px,
@@ -183,10 +175,11 @@ libagx_twiddle_coordinates_gen9(ushort2 coord, uint16_t tile_w_px,
       (ushort2)(tile_w_px - 1, tile_h_px - 1);
    const uint32_t tile_mask = upsample(tile_mask_vec.y, tile_mask_vec.x);
    const uint32_t coord_xy = upsample(coord.y, coord.x);
-   const ushort2 offs_px = as_ushort2(coord_xy & tile_mask);
-   const uint32_t offset_within_tile_px =
-      libagx_spread_morton_16_gen9(offs_px.x) |
-      (libagx_spread_morton_16_gen9(offs_px.y) << 1);
+   uint32_t xy = coord_xy & tile_mask;
+   xy = (xy | (xy << 4)) & 0x0f0f0f0fu;
+   xy = (xy | (xy << 2)) & 0x33333333u;
+   xy = (xy | (xy << 1)) & 0x55555555u;
+   const uint32_t offset_within_tile_px = (uint16_t)(xy | (xy >> 15));
    const ushort2 tile_px = as_ushort2(coord_xy & ~tile_mask);
 
    return tile_px.y * aligned_width_px +
@@ -231,7 +224,7 @@ libagx_image_texel_address(constant const struct agx_pbe_packed *ptr,
                   ((d.layer_stride_sw / bytes_per_sample_B) >> samples_log2);
    }
 
-   uint total_sa = (total_px << samples_log2) + sample_idx;
+   uint total_sa = is_msaa ? ((total_px << samples_log2) + sample_idx) : total_px;
 
    if (return_index)
       return total_sa;
@@ -274,27 +267,34 @@ libagx_bound_image_texel_address(uint4 base, uint4 layout, uint4 coord,
 }
 
 /* Validate that a Gen9/Gen10 PBE descriptor describes an uncompressed,
- * non-extended, non-interchange image whose texel blocksize matches the
- * shader's bytes_per_sample_B.  Software-lowered image atomics and coherent
- * memory-path image accesses multiply the tiled pixel index by the shader's
- * bytes_per_sample_B; if a view with a smaller format (e.g. R8/R16), a null
- * PBE (AGX_CHANNELS_R8), or a sampled-only/zeroed slot is bound, addressing
- * through the PBE would stretch 2x-8x past the image BO into adjacent GPU
- * allocations.
+ * non-interchange, non-linear-extended image whose texel blocksize matches
+ * the shader's bytes_per_sample_B.  Software-lowered image atomics and
+ * coherent memory-path image accesses multiply the tiled pixel index by the
+ * shader's bytes_per_sample_B; if a view with a smaller format (e.g. R8/R16),
+ * a null PBE (AGX_CHANNELS_R8), or a sampled-only/zeroed slot is bound,
+ * addressing through the PBE would stretch 2x-8x past the image BO into
+ * adjacent GPU allocations.
  *
  * Gen9 and Gen10 PBE descriptors share bit positions for Layout [5:4],
- * Channels [12:6], and Extended [127].
+ * Channels [12:6], and Extended [127].  Mipmapped uncompressed descriptors
+ * also set Extended [127] for their mip-chain words while keeping atomic_sw
+ * intact, so check the Compressed bit (word0[61] = w1[29] on Gen10,
+ * word0[59] = w1[27] on Gen9) and reject Extended only on linear layouts
+ * (Gen9 linear 2D arrays, which omit atomic_sw).
  */
 bool
 libagx_pbe_atomic_valid_gen9(constant const struct agx_pbe_gen9_packed *ptr,
-                             uint bytes_per_sample_B)
+                             uint bytes_per_sample_B, bool gen10)
 {
    const uint w0 = ptr->opaque[0];
    const uint layout = (w0 >> 4) & 0x3u;
    const uint channels = (w0 >> 6) & 0x7fu;
+   const bool compressed =
+      (ptr->opaque[1] & (gen10 ? (1u << 29) : (1u << 27))) != 0;
    const bool extended = (ptr->opaque[3] & (1u << 31)) != 0;
 
-   if (extended || layout == AGX_LAYOUT_INTERCHANGE)
+   if (compressed || layout == AGX_LAYOUT_INTERCHANGE ||
+       (layout == AGX_LAYOUT_LINEAR && extended))
       return false;
 
    if (bytes_per_sample_B == 4)
@@ -339,16 +339,34 @@ libagx_image_texel_address_gen9(
    const uint linear_stride_B = (uint)((native23 >> 40) & 0x1fffffu) + 16;
    const uint level = (ptr->opaque[5] >> 12) & 0xfu;
    const uint64_t sw = *sw_ptr;
-   const uint level_offset_B = (uint)(sw & 0x7ffffffu) << 7;
+   const uint64_t level_offset_B = (sw & 0x7ffffffUL) << 7;
    const uint tile_width_px = 1u << ((sw >> 27) & 0xfu);
    const uint tile_height_px = 1u << ((sw >> 31) & 0xfu);
-   const uint layer_stride_B = (uint)((sw >> 35) & 0x7ffffffu) << 7;
+   const uint64_t layer_stride_B = ((sw >> 35) & 0x7ffffffUL) << 7;
 
-   uint total_px;
+   if (bytes_per_sample_B == 0) {
+      const uint channels = (ptr->opaque[0] >> 6) & 0x7fu;
+      if (channels == AGX_CHANNELS_R32G32B32A32)
+         bytes_per_sample_B = 16;
+      else if (channels == AGX_CHANNELS_R32G32 ||
+               channels == AGX_CHANNELS_R16G16B16A16)
+         bytes_per_sample_B = 8;
+      else if (channels >= AGX_CHANNELS_R32 &&
+               channels <= AGX_CHANNELS_R8G8B8A8)
+         bytes_per_sample_B = 4;
+      else if (channels >= AGX_CHANNELS_R16 &&
+               channels <= AGX_CHANNELS_R5G5B5A1)
+         bytes_per_sample_B = 2;
+      else
+         bytes_per_sample_B = 1;
+   }
+   const uint shift_B = __builtin_ctz(bytes_per_sample_B);
+
+   uint64_t total_px;
    if (is_1d) {
       total_px = coord.x;
    } else if (linear) {
-      total_px = coord.y * (linear_stride_B / bytes_per_sample_B) + coord.x;
+      total_px = (uint64_t)coord.y * (linear_stride_B >> shift_B) + coord.x;
    } else {
       const uint width_px = max(width_px_lod0 >> level, 1u);
       /* libcl's generic align() asserts dynamically that its alignment is a
@@ -367,22 +385,22 @@ libagx_image_texel_address_gen9(
    const uint samples_log2 = is_msaa ? (uint)(sw >> 62) : 0;
 
    if (is_layered) {
-      total_px += coord[is_1d ? 1 : 2] *
-                  ((layer_stride_B / bytes_per_sample_B) >> samples_log2);
+      total_px += (uint64_t)coord[is_1d ? 1 : 2] *
+                  ((layer_stride_B >> shift_B) >> samples_log2);
    }
 
-   const uint total_sa = (total_px << samples_log2) + sample_idx;
+   const uint64_t total_sa =
+      is_msaa ? ((total_px << samples_log2) + sample_idx) : total_px;
    if (return_index)
       return total_sa;
 
-   return (buffer + (is_msaa ? 0 : level_offset_B)) +
-          (uint64_t)total_sa * bytes_per_sample_B;
+   return (buffer + (is_msaa ? 0 : level_offset_B)) + (total_sa << shift_B);
 }
 
 /* eMRT writes MS images through a linear PBE view. Its native descriptor
  * therefore cannot describe the source image's tile geometry. The private
  * eMRT sideband carries the original geometry and aligned pixel width. */
-uint
+uint64_t
 libagx_emrt_ms_index_gen9(constant const uint64_t *sw_ptr,
                          constant const uint *width_ptr, uint4 coord,
                          uint sample, uint bytes_per_sample)
@@ -390,12 +408,15 @@ libagx_emrt_ms_index_gen9(constant const uint64_t *sw_ptr,
    const uint64_t sw = *sw_ptr;
    const uint tile_width = 1u << ((sw >> 27) & 0xfu);
    const uint tile_height = 1u << ((sw >> 31) & 0xfu);
-   const uint layer_stride = (uint)((sw >> 35) & 0x7ffffffu) << 7;
+   const uint64_t layer_stride_B = ((sw >> 35) & 0x7ffffffUL) << 7;
    const uint samples_log2 = (uint)(sw >> 62);
-   const uint pixel = libagx_twiddle_coordinates_gen9(
+   const uint64_t pixel = libagx_twiddle_coordinates_gen9(
       convert_ushort2(coord.xy), tile_width, tile_height, *width_ptr);
-   return (pixel << samples_log2) + sample +
-          coord.z * (layer_stride / bytes_per_sample);
+   const uint64_t layer_offset_sa =
+      coord.z ? (uint64_t)coord.z *
+                   (layer_stride_B >> __builtin_ctz(bytes_per_sample))
+              : 0;
+   return (pixel << samples_log2) + sample + layer_offset_sa;
 }
 
 uint64_t

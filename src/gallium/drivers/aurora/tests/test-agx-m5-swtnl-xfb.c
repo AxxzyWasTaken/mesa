@@ -970,12 +970,13 @@ check_swtnl_dangling_draw_state(struct pipe_context *pipe, void *orig_vs)
    pipe->bind_vs_state(pipe, tmp_vs);
    agx_swtnl_draw(ctx, &info, &range);
    struct agx_uncompiled_shader *tmp_so = tmp_vs;
-   CHECK(tmp_so->swtnl_shader != NULL);
-   draw_bind_vertex_shader(ctx->swtnl_draw, tmp_so->swtnl_shader);
-   CHECK(ctx->swtnl_draw->vs.vertex_shader == tmp_so->swtnl_shader);
+   void *tmp_draw_vs = agx_swtnl_lookup_shader(ctx, tmp_so);
+   CHECK(tmp_draw_vs != NULL);
+   draw_bind_vertex_shader(ctx->swtnl_draw, tmp_draw_vs);
+   CHECK(ctx->swtnl_draw->vs.vertex_shader == tmp_draw_vs);
    agx_swtnl_delete_shader(ctx, tmp_so);
    CHECK(ctx->swtnl_draw->vs.vertex_shader == NULL);
-   CHECK(tmp_so->swtnl_shader == NULL);
+   CHECK(agx_swtnl_lookup_shader(ctx, tmp_so) == NULL);
 
    pipe->bind_vs_state(pipe, orig_vs);
    pipe->delete_vs_state(pipe, tmp_vs);
@@ -2019,7 +2020,7 @@ main(int argc, char **argv)
       pipe->delete_vs_state(pipe, vs_layer);
    }
 
-   /* Case 4: simple VS (no SSBO, vs->xfb_cpu_vs != NULL) writing gl_Layer +
+   /* Case 4: simple VS (no SSBO, vs->xfb_cpu_eligible) writing gl_Layer +
     * gl_ClipDistance[0] on a single-layer FB with rasterization and user clip
     * plane 0 enabled must stay on the capture-only CPU path (preserving the
     * original GPU VS with clip-distance rasterization) and capture both. */
@@ -2027,7 +2028,8 @@ main(int argc, char **argv)
       void *vs_simple = create_vs_layer_clip_simple_xfb(pipe);
       void *fs_const = create_fs_const(pipe);
       struct agx_uncompiled_shader *vs_simple_so = vs_simple;
-      CHECK(vs_simple_so->xfb_cpu_vs != NULL);
+      CHECK(vs_simple_so->xfb_cpu_eligible);
+      CHECK(agx_xfb_cpu_lookup_vs(ctx, vs_simple_so) != NULL);
       pipe->bind_vs_state(pipe, vs_simple);
       pipe->bind_fs_state(pipe, fs_const);
 

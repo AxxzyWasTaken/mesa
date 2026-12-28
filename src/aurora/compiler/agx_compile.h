@@ -118,7 +118,14 @@ struct agx_rodata {
    uint16_t size_16;
 };
 
-#define AGX3_UNIFORM_DMA_MAX_SPANS 6
+/* The driver tracks a launch program's uniform ranges in 64-bit masks. Vertex
+ * programs, which need the most other ranges, use up to eight, which leaves
+ * AGX3_UNIFORM_DMA_MAX_RANGES for spans. A span is as many ranges as
+ * agx3_uniform_dma_source_ranges() says. Up to 64 disjoint even-sized ranges
+ * covering at most 512 uniform halves emit at most 512/8 + 64*3/4 = 112 load
+ * chunks, within AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS (128). */
+#define AGX3_UNIFORM_DMA_MAX_SPANS 48
+#define AGX3_UNIFORM_DMA_MAX_RANGES 56
 
 enum agx3_uniform_dma_source {
    /* Memory at the 64-bit pointer held in uniform halves [pointer,
@@ -136,16 +143,55 @@ enum agx3_uniform_dma_source {
     * which the robust buffer access size alignments (at least 4) allow.
     */
    AGX3_UNIFORM_DMA_BUFFER,
+
+   /* An element of the descriptor set at that pointer, which a push constant
+    * selects: the memory agx3_uniform_dma_index_B() bytes past the pointer,
+    * for the push constant the root table holds at byte descriptor_B. The
+    * driver evaluates the index when it records the launch, and reads the zero
+    * page for an element past the end of the set: a shader reads one only
+    * speculatively, or on a path it does not take. */
+   AGX3_UNIFORM_DMA_INDEXED,
+};
+
+/* The element index min(push constant + add, max) << shift, in bytes. The
+ * compiler only takes indices whose largest value fits an int32_t. */
+struct agx3_uniform_dma_index {
+   uint32_t add;
+   uint32_t max;
+   uint8_t shift;
 };
 
 struct agx3_uniform_dma_span {
    uint8_t source; /* enum agx3_uniform_dma_source */
    uint16_t pointer;
-   uint16_t descriptor_B; /* AGX3_UNIFORM_DMA_BUFFER only */
+   uint16_t descriptor_B; /* not AGX3_UNIFORM_DMA_POINTER */
    uint16_t dest;         /* first uniform half written */
    uint16_t halfs;        /* even */
    uint32_t offset_B;     /* dword-aligned, within the pointed-to memory */
+   struct agx3_uniform_dma_index index; /* AGX3_UNIFORM_DMA_INDEXED only */
 };
+
+static inline unsigned
+agx3_uniform_dma_source_ranges(enum agx3_uniform_dma_source source)
+{
+   return source == AGX3_UNIFORM_DMA_BUFFER ? 2 : 1;
+}
+
+static inline bool
+agx3_uniform_dma_index_equal(const struct agx3_uniform_dma_index *a,
+                             const struct agx3_uniform_dma_index *b)
+{
+   return a->add == b->add && a->max == b->max && a->shift == b->shift;
+}
+
+static inline uint64_t
+agx3_uniform_dma_index_B(const struct agx3_uniform_dma_index *index,
+                         uint32_t push)
+{
+   const uint32_t element = push + index->add;
+   return (uint64_t)(element < index->max ? element : index->max)
+          << index->shift;
+}
 
 static inline bool
 agx3_uniform_dma_span_equal(const struct agx3_uniform_dma_span *a,
@@ -153,7 +199,8 @@ agx3_uniform_dma_span_equal(const struct agx3_uniform_dma_span *a,
 {
    return a->source == b->source && a->pointer == b->pointer &&
           a->descriptor_B == b->descriptor_B && a->dest == b->dest &&
-          a->halfs == b->halfs && a->offset_B == b->offset_B;
+          a->halfs == b->halfs && a->offset_B == b->offset_B &&
+          agx3_uniform_dma_index_equal(&a->index, &b->index);
 }
 
 enum agx_g18_sample_mask_form {
@@ -389,20 +436,35 @@ struct agx_shader_info {
    uint32_t innermost_loop_ra_spill_ops;
    uint32_t ra_spill_bytes;
    uint32_t device_loads;
+   uint32_t loop_device_loads;
    uint32_t shared_loads;
+   uint16_t remat_readonly_local_loads;
+   uint32_t waits;
    uint32_t nonloop_sample_overlaps;
    uint32_t nonloop_sample_issue_dist;
    uint32_t loop_sample_overlaps;
    uint32_t nonloop_mem_overlaps;
+   uint32_t loop_mem_overlaps;
+   uint32_t nonloop_mem_issue_dist;
+   uint32_t loop_mem_issue_dist;
    uint32_t pure_load_stream_overlaps;
+   uint32_t postra_dead_copies_removed;
    bool sampled_cap_dense;
    bool has_dense_sample_block;
+   bool has_multi_mem_block;
    bool has_pure_load_block;
    bool fs_spill_ra_hoist_rescued;
    bool m5_matmad_ilp_capped;
 
    /* How many of stats.carriers wait inside a loop */
    uint16_t loop_carriers;
+
+   /* Scoreboard waits folded directly into native AGX3 instructions (static
+    * spill-store WAR waits and non-compare control-flow waits). Folding
+    * removes a standalone carrier instruction without removing the scoreboard
+    * stall, so trial-selection gates count these alongside stats.carriers. */
+   uint16_t folded_waits;
+   uint16_t loop_folded_waits;
 
    /* G17P vertex program with a relocatable UVS layout: the immediate-index
     * UVSWs the linker rewrites, agx3_uvs_reloc_count byte-packed
@@ -490,6 +552,11 @@ agx_compact_kernel_info(struct agx_shader_info *info)
 struct agx_shader_part {
    struct agx_shader_info info;
    void *binary;
+   /* Set when compilation stopped cooperatively via an active abort scope.
+    * Distinct from a compiler refusal: callers must not persist a refusal
+    * record and may re-queue the compile later.
+    */
+   bool aborted;
 };
 
 static inline bool
@@ -558,6 +625,13 @@ struct agx_fs_shader_key {
     * all-samples constant, at one and at several samples. 0 is one sample.
     */
    uint8_t nr_samples;
+
+   /* Pixel classes already held by a linked main fragment shader upon entry
+    * to this secondary epilog (agx_shader_info::agx3_pixel_held, plus bit 0
+    * when agx_fast_link upgrades main's interlock wait from 0xc to 0xd for a
+    * late Z/S or coverage epilog). The epilog omits waits on these classes.
+    */
+   uint8_t main_pixel_held;
 };
 
 struct agx_device_key {
@@ -568,8 +642,9 @@ struct agx_device_key {
    /* Encoding used by the instruction packer, before any transcoding. */
    enum agx_isa_encoding encoding;
 
-   /* Does the target GPU need explicit cluster coherency for atomics?
-    * Only used on G13X.
+   /* Does the target GPU need explicit coherency between clusters or dies?
+    * Used for atomics on G13X and for fragment shader stores on multi-die
+    * AGX3C GPUs.
     */
    enum u_tristate needs_g13x_coherency;
 
@@ -628,7 +703,7 @@ agx_device_key_native_f2f16_rtz(const struct agx_device_key *dev)
  * for G17G instruction-set behaviour that G17G and G18G share.
  */
 static inline bool
-agx_is_g18g(const struct agx_device_key *dev)
+agx_is_agx3d(const struct agx_device_key *dev)
 {
    return dev->encoding == AGX_ISA_ENCODING_AGX3C && dev->emit_agx3d;
 }
@@ -745,6 +820,11 @@ struct agx_shader_key {
    uint8_t g17p_dma_static_set_mask;
    uint8_t g17p_dma_buffer_count;
    uint16_t g17p_dma_buffers_B;
+   /* The push constants, as bytes of the root table, that may select a
+    * descriptor set's element for AGX3_UNIFORM_DMA_INDEXED. None if the driver
+    * does not know them when it records the launch. */
+   uint16_t g17p_dma_push_B;
+   uint16_t g17p_dma_push_size_B;
 
    /* Set if this is a non-monolithic shader that must be linked with additional
     * shader parts before the program can be used. This suppresses omission of
@@ -873,14 +953,39 @@ struct agx_shader_key {
    uint16_t g17p_rodata_hint_base;
    uint16_t g17p_rodata_hint_size_16;
 
+   /* The coefficient registers of the split main program, when this compile of
+    * it reads only some of its varyings. The driver writes the bindings of a
+    * draw for all of the shader's programs, so each must use the same registers.
+    * NULL to assign them from the varyings read. */
+   const struct agx_varyings_fs *fs_varyings_hint;
+
    union {
       struct agx_fs_shader_key fs;
    };
 };
 
+/* Optional per-thread cooperative preemption scope polled between optimization
+ * passes and speculative backend trials. When the active callback returns
+ * true, compilation latches aborted=true, stops promptly with no refusal
+ * diagnostic, and sets agx_shader_part::aborted.
+ */
+typedef bool (*agx_compile_should_abort_fn)(void *data);
+
+struct agx_compile_abort_scope {
+   agx_compile_should_abort_fn fn;
+   void *data;
+   bool aborted;
+   struct agx_compile_abort_scope *prev;
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+void agx_compile_abort_push(struct agx_compile_abort_scope *scope,
+                            agx_compile_should_abort_fn fn, void *data);
+void agx_compile_abort_pop(struct agx_compile_abort_scope *scope);
+bool agx_compile_should_abort(void);
 
 uint64_t agx_gather_texcoords(nir_shader *nir);
 
@@ -1173,7 +1278,9 @@ static const nir_shader_compiler_options agx_nir_options = {
    .support_indirect_inputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |
                               BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
                               BITFIELD_BIT(MESA_SHADER_FRAGMENT),
-   .support_indirect_outputs = (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES),
+   .support_indirect_outputs =
+      (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES) |
+      BITFIELD_BIT(MESA_SHADER_MESH),
    /* Compiler range bound covers M5's native eight-sample path. Device
     * properties retain each chip's supported sample counts. */
    .max_samples = 8,

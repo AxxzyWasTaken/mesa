@@ -190,7 +190,7 @@ draw(const char *name, const VkViewport *viewport, bool remap)
    const struct hk_graphics_state *gfx =
       &hk_cmd_buffer_from_handle(cmd)->state.gfx;
 
-   vk.CmdDraw(cmd, 9, 1, 0, 0);
+   vk.CmdDraw(cmd, 27, 1, 0, 0);
 
    const struct hk_api_shader *vs = gfx->shaders[MESA_SHADER_VERTEX];
    const bool table = gfx->descriptors.root.draw.viewport_remap != 0;

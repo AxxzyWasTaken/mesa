@@ -24,6 +24,7 @@
 #include "hk_cmd_pool.h"
 #include "hk_device.h"
 #include "hk_gen1_rt_indirect_contract.h"
+#include "hk_nir_vertex_preamble.h"
 #include "aurora/lib/agx_abi.h"
 #include "libagx.h"
 #include "libagx_shaders.h"
@@ -486,19 +487,30 @@ test_agx3b_rq_compact_layout_all_agx3b_chips(void)
          hk_gen1_ray_query_layout(&f->dev, cs);
       assert(!cs_layout.candidates);
       assert(cs_layout.launch_header == 0x110000);
-      assert(cs_layout.payload_uniform == 124);
-      assert(cs_layout.status_uniform == 130);
+      assert(cs_layout.request_uniform == 4);
+      assert(cs_layout.savebase_uniform == 8);
+      assert(cs_layout.payload_uniform == 12);
+      assert(cs_layout.bvh_uniform == 16);
+      assert(cs_layout.context_uniform == 20);
+      assert(cs_layout.status_uniform == 24);
+      assert(cs_layout.intersect_context_uniform ==
+             HK_GEN1_RQ_COMPACT_CONTEXT_UNIFORM);
+      assert(cs_layout.as_table_uniform == 32);
 
       /* Graphics stages stay on the 304 B/thread candidate layout. */
       const struct agx_gen1_ray_query_layout fs_layout =
          hk_gen1_ray_query_layout(&f->dev, fs);
       assert(fs_layout.candidates);
       assert(fs_layout.launch_header == 0x210000);
+      assert(fs_layout.intersect_context_uniform ==
+             HK_GEN1_RQ_CANDIDATE_CONTEXT_UNIFORM);
 
       const struct agx_gen1_ray_query_layout vs_layout =
          hk_gen1_ray_query_layout(&f->dev, vs);
       assert(vs_layout.candidates);
       assert(vs_layout.launch_header == 0x210000);
+      assert(vs_layout.intersect_context_uniform ==
+             HK_GEN1_RQ_CANDIDATE_CONTEXT_UNIFORM);
    }
 
    /* Non-AGX3B chips do not select the AGX3B compact SCS layout. */

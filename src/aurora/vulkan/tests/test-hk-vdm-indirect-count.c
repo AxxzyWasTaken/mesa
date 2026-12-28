@@ -154,6 +154,91 @@ test_reusable_patch_state_machine(void)
 }
 
 static int
+test_batched_jobs_reusable(void)
+{
+   enum { NUM_JOBS = 3, MAX_DRAWS = 6, WORDS_PER_DRAW = 4 };
+   uint32_t slots[NUM_JOBS][MAX_DRAWS][WORDS_PER_DRAW];
+   uint32_t orig[NUM_JOBS][MAX_DRAWS][WORDS_PER_DRAW];
+   struct libagx_vdm_draw_span spans[NUM_JOBS][4];
+   uint32_t num_spans[NUM_JOBS] = {0};
+   uint32_t draw_counts[NUM_JOBS] = {0};
+   uint64_t end_targets[NUM_JOBS];
+   uint32_t link_w[NUM_JOBS][2];
+   struct libagx_vdm_truncate_job jobs[NUM_JOBS];
+
+   memset(jobs, 0, sizeof(jobs));
+   for (unsigned j = 0; j < NUM_JOBS; ++j) {
+      end_targets[j] = UINT64_C(0x123450000) + UINT64_C(0x1000) * j;
+      struct agx_vdm_stream_link_core link;
+      CHECK(agx_vdm_stream_link_core_pack(AGX_CHIP_G17P, end_targets[j], &link));
+      memcpy(link_w[j], link.bytes, sizeof(link_w[j]));
+
+      for (uint32_t i = 0; i < MAX_DRAWS; ++i) {
+         for (uint32_t w = 0; w < WORDS_PER_DRAW; ++w) {
+            uint32_t val = 0x50000000u | (j << 16) | (i << 8) | w;
+            slots[j][i][w] = val;
+            orig[j][i][w] = val;
+         }
+         CHECK(libagx_vdm_span_append(spans[j], &num_spans[j],
+                                      ARRAY_SIZE(spans[j]), i,
+                                      (uintptr_t)slots[j][i]));
+      }
+
+      jobs[j] = (struct libagx_vdm_truncate_job){
+         .spans = (uintptr_t)spans[j],
+         .draw_count = (uintptr_t)&draw_counts[j],
+         .num_spans = num_spans[j],
+         .max_draw_count = MAX_DRAWS,
+         .link_w0 = link_w[j][0],
+         .link_w1 = link_w[j][1],
+      };
+   }
+
+   static const uint32_t cycles[][NUM_JOBS] = {
+      {0, 3, MAX_DRAWS},
+      {5, 0, 2},
+      {99, MAX_DRAWS, 0},
+      {1, 4, 5},
+      {0, 0, 0},
+   };
+
+   for (unsigned c = 0; c < ARRAY_SIZE(cycles); ++c) {
+      for (unsigned j = 0; j < NUM_JOBS; ++j)
+         draw_counts[j] = cycles[c][j];
+
+      for (unsigned j = 0; j < NUM_JOBS; ++j)
+         libagx_vdm_patch_indirect_count_job(&jobs[j]);
+
+      for (unsigned j = 0; j < NUM_JOBS; ++j) {
+         const uint32_t cnt = draw_counts[j];
+         if (cnt >= MAX_DRAWS) {
+            CHECK(jobs[j].state.patched_addr == 0);
+         } else {
+            CHECK(jobs[j].state.patched_addr == (uintptr_t)slots[j][cnt]);
+         }
+         for (uint32_t i = 0; i < MAX_DRAWS; ++i) {
+            if (i == cnt && cnt < MAX_DRAWS) {
+               CHECK(slots[j][i][0] == link_w[j][0]);
+               CHECK(slots[j][i][1] == link_w[j][1]);
+               CHECK(slots[j][i][2] == orig[j][i][2]);
+               CHECK(slots[j][i][3] == orig[j][i][3]);
+               uint64_t decoded = 0;
+               CHECK(agx_vdm_stream_link_core_unpack(
+                  AGX_CHIP_G17P, slots[j][i], AGX_VDM_STREAM_LINK_CORE_LENGTH,
+                  &decoded));
+               CHECK(decoded == end_targets[j]);
+            } else {
+               for (uint32_t w = 0; w < WORDS_PER_DRAW; ++w)
+                  CHECK(slots[j][i][w] == orig[j][i][w]);
+            }
+         }
+      }
+   }
+
+   return 0;
+}
+
+static int
 test_cross_chip_link_roundtrip(void)
 {
    static const enum agx_chip supported_chips[] = {
@@ -371,6 +456,7 @@ main(void)
 {
    if (test_span_coalescing_and_lookup() ||
        test_reusable_patch_state_machine() ||
+       test_batched_jobs_reusable() ||
        test_cross_chip_link_roundtrip() ||
        test_stream_split_runtime_guard() ||
        test_template_word_patch_equivalence() ||

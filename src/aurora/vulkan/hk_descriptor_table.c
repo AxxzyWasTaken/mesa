@@ -364,18 +364,34 @@ hk_descriptor_table_alloc_locked(struct hk_device *dev,
    }
 
    if (table->next_desc >= table->max_alloc) {
+      if (table->replay.count) {
+         *index_out = hk_descriptor_free_list_peek(&table->replay);
+         hk_descriptor_free_list_take(&table->replay, *index_out);
+         return VK_SUCCESS;
+      }
       return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
                        "Descriptor table not large enough");
    }
 
    /* A single-chunk table is allocated at full capacity */
    if (table->va == NULL) {
+      if (table->replay.count) {
+         *index_out = hk_descriptor_free_list_peek(&table->replay);
+         hk_descriptor_free_list_take(&table->replay, *index_out);
+         return VK_SUCCESS;
+      }
       return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,
                        "Descriptor table not large enough");
    }
    result = hk_descriptor_table_add_chunk_locked(dev, table);
-   if (result != VK_SUCCESS)
+   if (result != VK_SUCCESS) {
+      if (table->replay.count) {
+         *index_out = hk_descriptor_free_list_peek(&table->replay);
+         hk_descriptor_free_list_take(&table->replay, *index_out);
+         return VK_SUCCESS;
+      }
       return result;
+   }
 
    if (table->next_desc >= table->alloc) {
       return vk_errorf(dev, VK_ERROR_OUT_OF_HOST_MEMORY,

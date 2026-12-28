@@ -21,6 +21,7 @@
 #include "vk_format.h"
 #include "vk_sampler.h"
 
+#include "util/format/u_format.h"
 #include "util/u_atomic.h"
 
 #include "aurora/genxml/agx_pack.h"
@@ -92,6 +93,89 @@ uses_border(const VkSamplerCreateInfo *info)
    return info->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
           info->addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
           info->addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+}
+
+VkBorderColor
+hk_fold_custom_border_color(enum agx_chip chip, bool scaled_sampling,
+                            const VkSamplerCreateInfo *info)
+{
+   if (info->borderColor != VK_BORDER_COLOR_FLOAT_CUSTOM_EXT &&
+       info->borderColor != VK_BORDER_COLOR_INT_CUSTOM_EXT)
+      return info->borderColor;
+
+   const VkSamplerCustomBorderColorCreateInfoEXT *cbc_info =
+      vk_find_struct_const(info->pNext,
+                           SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT);
+   if (!cbc_info)
+      return info->borderColor;
+
+   const VkSamplerBorderColorComponentMappingCreateInfoEXT *swiz_info =
+      vk_find_struct_const(
+         info->pNext,
+         SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT);
+   /* On chips without borderColorSwizzleFromImage, built-in hardware border
+    * colors cannot apply VkSamplerBorderColorComponentMappingCreateInfoEXT.
+    * Fail closed so custom-border software swizzling stays active. */
+   if (!agx_chip_has_border_color_swizzle_from_image(chip) &&
+       swiz_info != NULL)
+      return info->borderColor;
+
+   const uint32_t *u = cbc_info->customBorderColor.uint32;
+   if (info->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) {
+      bool may_be_scaled = scaled_sampling;
+      if (cbc_info->format != VK_FORMAT_UNDEFINED) {
+         const enum pipe_format pf = hk_format_to_pipe_format(cbc_info->format);
+         if (pf == PIPE_FORMAT_NONE || util_format_is_pure_integer(pf))
+            return info->borderColor;
+         may_be_scaled =
+            scaled_sampling && hk_scaled_texture_format(pf) != PIPE_FORMAT_NONE;
+      }
+
+      /* Bit-exact match against IEEE-754 +0.0f and +1.0f; rejects -0.0f,
+       * subnormals, and NaNs. */
+      const uint32_t f0 = 0x00000000u;
+      const uint32_t f1 = 0x3f800000u;
+      if (u[0] == f0 && u[1] == f0 && u[2] == f0 && u[3] == f0)
+         return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+      if (!may_be_scaled) {
+         if (u[0] == f0 && u[1] == f0 && u[2] == f0 && u[3] == f1)
+            return VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+         if (u[0] == f1 && u[1] == f1 && u[2] == f1 && u[3] == f1)
+            return VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+      }
+
+      /* Depth comparison compares Dref only against depth channel 0 (border R)
+       * before component swizzle (Vulkan 16.3.6), and +0.0f / -0.0f compare
+       * identically under every IEEE-754 comparison op. Fold single-channel
+       * 0.0 / 1.0 shadow borders (e.g. D3D12 {1,0,0,0}) to built-in hardware
+       * borders when border R is unswizzled. */
+      if (info->compareEnable &&
+          (swiz_info == NULL ||
+           swiz_info->components.r == VK_COMPONENT_SWIZZLE_IDENTITY ||
+           swiz_info->components.r == VK_COMPONENT_SWIZZLE_R)) {
+         if (u[0] == f0 || u[0] == 0x80000000u)
+            return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+         if (!may_be_scaled && u[0] == f1)
+            return VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+      }
+   } else {
+      if (cbc_info->format != VK_FORMAT_UNDEFINED) {
+         const enum pipe_format pf = hk_format_to_pipe_format(cbc_info->format);
+         if (pf == PIPE_FORMAT_NONE ||
+             (!util_format_is_pure_integer(pf) && !util_format_is_scaled(pf) &&
+              !util_format_has_stencil(util_format_description(pf))))
+            return info->borderColor;
+      }
+
+      if (u[0] == 0u && u[1] == 0u && u[2] == 0u && u[3] == 0u)
+         return VK_BORDER_COLOR_INT_TRANSPARENT_BLACK;
+      if (u[0] == 0u && u[1] == 0u && u[2] == 0u && u[3] == 1u)
+         return VK_BORDER_COLOR_INT_OPAQUE_BLACK;
+      if (u[0] == 1u && u[1] == 1u && u[2] == 1u && u[3] == 1u)
+         return VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+   }
+
+   return info->borderColor;
 }
 
 static enum agx_border_colour
@@ -278,6 +362,57 @@ hk_sampler_add(struct hk_device *dev, const struct hk_sampler_capture *replay,
    return hk_sampler_heap_add(dev, desc, out);
 }
 
+static bool
+hk_sampler_info_copy_1to1_safe(const struct hk_physical_device *pdev,
+                               const VkSamplerCreateInfo *info,
+                               VkSamplerReductionMode reduction_mode,
+                               bool d3d_nearest_mip)
+{
+   /* Evaluate strictly on the state encoded in the packed hardware sampler
+    * descriptor so deduplicated heap entries agree across all VkSamplers that
+    * share them. Software-side fields (Gen4 mipLodBias, emulated MIN/MAX
+    * reduction, YCbCr) are checked directly on the bound descriptor by the
+    * dual-store matcher.
+    *
+    * Anisotropy is safe for 1:1 fullscreen affine copies over >= 2x2 surfaces
+    * because du/dx = 1/W, dv/dy = 1/H, du/dy = dv/dx = 0 yields an isotropic
+    * 1:1 Jacobian (P_max = P_min = 1 -> N = 1, lambda = 0). */
+   const bool hw_has_lod_bias =
+      agx_chip_sampler_has_lod_bias(pdev->dev.chip);
+   const bool hw_bias_ok =
+      !hw_has_lod_bias ||
+      info->mipLodBias == 0.0f ||
+      (d3d_nearest_mip &&
+       info->mipLodBias == HK_D3D_NEAREST_MIP_BIAS &&
+       info->magFilter == info->minFilter);
+   const bool point_reduction_noop =
+      info->magFilter == VK_FILTER_NEAREST &&
+      info->minFilter == VK_FILTER_NEAREST &&
+      info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+      !info->anisotropyEnable && !info->compareEnable;
+   const bool hw_reduction_ok =
+      !hk_chip_has_native_sampler_minmax(pdev->dev.chip) ||
+      reduction_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE ||
+      point_reduction_noop;
+
+   return !info->compareEnable &&
+          !info->unnormalizedCoordinates &&
+          info->minLod <= 0.0f &&
+          info->maxLod >= 0.0f &&
+          hw_bias_ok &&
+          hw_reduction_ok &&
+          (info->magFilter == VK_FILTER_NEAREST ||
+           info->magFilter == VK_FILTER_LINEAR) &&
+          (info->minFilter == VK_FILTER_NEAREST ||
+           info->minFilter == VK_FILTER_LINEAR) &&
+          (!d3d_nearest_mip || info->mipLodBias == 0.0f ||
+           info->magFilter == info->minFilter) &&
+          ((info->magFilter == VK_FILTER_NEAREST &&
+            info->minFilter == VK_FILTER_NEAREST) ||
+           (info->addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER &&
+            info->addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER));
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 hk_CreateSampler(VkDevice device,
                  const VkSamplerCreateInfo *info /* pCreateInfo */,
@@ -290,15 +425,28 @@ hk_CreateSampler(VkDevice device,
    struct hk_sampler *sampler;
    VkResult result;
 
-   VkSamplerCreateInfo d3d_info;
+   VkSamplerCreateInfo local_info;
    const float api_mip_lod_bias = info->mipLodBias;
    const bool d3d_nearest_mip =
       hk_physical_device_instance(pdev)->drirc.misc.d3d_nearest_mip &&
-      info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST;
-   if (d3d_nearest_mip) {
-      d3d_info = *info;
-      d3d_info.mipLodBias += HK_D3D_NEAREST_MIP_BIAS;
-      info = &d3d_info;
+      info->mipmapMode == VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+      !info->unnormalizedCoordinates;
+   const VkSamplerCustomBorderColorCreateInfoEXT *cbc_info =
+      (info->borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT ||
+       info->borderColor == VK_BORDER_COLOR_INT_CUSTOM_EXT)
+         ? vk_find_struct_const(info->pNext,
+                                SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT)
+         : NULL;
+   const VkFormat cbc_format =
+      cbc_info ? cbc_info->format : VK_FORMAT_UNDEFINED;
+   const VkBorderColor folded_border =
+      hk_fold_custom_border_color(dev->dev.chip, pdev->scaled_sampling, info);
+   if (d3d_nearest_mip || folded_border != info->borderColor) {
+      local_info = *info;
+      if (d3d_nearest_mip)
+         local_info.mipLodBias += HK_D3D_NEAREST_MIP_BIAS;
+      local_info.borderColor = folded_border;
+      info = &local_info;
    }
 
    sampler = vk_sampler_create(&dev->vk, info, pAllocator, sizeof(*sampler));
@@ -332,16 +480,16 @@ hk_CreateSampler(VkDevice device,
     * moves explicit level 0 to +1/64. Under any sampler [minLod, maxLod] and
     * view minLod clamp, both clamp either to the same value or into [0, 1/64],
     * which always selects mip level 0. When magnification and minification
-    * share one isotropic, non-comparison, normalized, weighted-average filter
-    * without YCbCr conversion, sampling at 0 and +1/64 is identical. */
+    * share one isotropic, normalized filter without YCbCr conversion
+    * (including depth comparison and MIN/MAX reduction), sampling at 0 and
+    * +1/64 is identical. */
    sampler->d3d_nearest_mip_noop_at_zero =
       d3d_nearest_mip && api_mip_lod_bias == 0.0f &&
       info->magFilter == info->minFilter &&
-      !info->anisotropyEnable &&
-      !info->compareEnable &&
+      translate_max_anisotropy(info->anisotropyEnable, info->maxAnisotropy) ==
+         1 &&
       !info->unnormalizedCoordinates &&
-      sampler->vk.ycbcr_conversion == NULL &&
-      sampler->vk.reduction_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+      sampler->vk.ycbcr_conversion == NULL;
    if (sampler->vk.ycbcr_conversion) {
       sampler->ycbcr = sampler->vk.ycbcr_conversion->state;
       /* Packed 4:2:2 views on native AGX3 and M5 are backed by plain RGBA word
@@ -370,6 +518,18 @@ hk_CreateSampler(VkDevice device,
    bool workaround_rgba4 = dev->vk.enabled_features.customBorderColors ||
                            is_native_agx3;
    bool int_border_custom = pdev->scaled_sampling;
+   /* Depth comparison is advertised only on depth formats (hk_image.c), never
+    * on R4G4B4A4/B4G4R4A4, so comparison samplers can use native hardware
+    * OPAQUE_BLACK directly without RGBA4 border emulation. */
+   if (info->compareEnable)
+      workaround_rgba4 = false;
+   if (cbc_format != VK_FORMAT_UNDEFINED) {
+      const enum pipe_format cbc_pf = hk_format_to_pipe_format(cbc_format);
+      if (!hk_format_needs_opaque_black_emulation(cbc_pf))
+         workaround_rgba4 = false;
+      if (hk_scaled_texture_format(cbc_pf) == PIPE_FORMAT_NONE)
+         int_border_custom = false;
+   }
    const bool is_minmax_reduction =
       reduction_mode == VK_SAMPLER_REDUCTION_MODE_MIN ||
       reduction_mode == VK_SAMPLER_REDUCTION_MODE_MAX;
@@ -392,19 +552,18 @@ hk_CreateSampler(VkDevice device,
 
    bool deferred_rgba4_border = false;
    /* Gen10 descriptors use the same alternate heap slots for deferred RGBA4
-    * border emulation. Keep comparison samplers on the depth-gather path. */
+    * border emulation; Gen4 native AGX3 (G15) carries the alternate clamp-to-1
+    * index in min_lod_fp16 so software lod_bias_fp16 stays intact. */
    const bool defer_gen10 =
       agx_chip_gen10_deferred_border_sampler(dev->dev.chip) &&
       workaround_rgba4 && !info->compareEnable && !HK_PERF(dev, NOBORDER);
-   if ((is_native_agx3 || defer_gen10) &&
-       agx_chip_sampler_has_lod_bias(dev->dev.chip) &&
+   if ((is_native_agx3 || defer_gen10) && workaround_rgba4 &&
        uses_border(info) &&
        info->borderColor == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK &&
        !capture && !replay && !sampler->vk.ycbcr_conversion &&
        !needs_minmax_emu) {
       p_atomic_xchg(&pdev->has_rgba4_border_sampler, 1);
-      if (!p_atomic_read(&pdev->has_rgba4_image) &&
-          !p_atomic_read(&pdev->border_emulation)) {
+      if (!p_atomic_read(&pdev->has_rgba4_image)) {
          deferred_rgba4_border = true;
          workaround_rgba4 = false;
       }
@@ -414,27 +573,31 @@ hk_CreateSampler(VkDevice device,
       is_border_color_custom(info->borderColor, workaround_rgba4,
                              int_border_custom);
 
-   /* Shaders compiled from now on emulate the border colour, and shaders
-    * compiled before switch to their emulating twins when bound or drawn
-    * with. Publish before the sampler can reach a descriptor. */
+   /* Record that a genuinely emulated border sampler exists on this device so
+    * scoped set checks and submit-time lazy-twin scans can stay O(1) zero
+    * cost until needed. Publish before the sampler can reach a descriptor. */
    if (custom_border && !HK_PERF(dev, NOBORDER) &&
-       !p_atomic_read(&pdev->border_emulation) &&
-       p_atomic_cmpxchg(&pdev->border_emulation, 0, 1) == 0)
-      hk_border_emulation_remember(pdev);
+       !p_atomic_read(&pdev->border_emulation))
+      p_atomic_set(&pdev->border_emulation, 1);
 
    /* On Gen4 samplers and AGX3 hardware-bias samplers, software LOD-bias
     * lowering is deferred until a sampler with a non-zero (or NaN) mipLodBias
     * (after any d3d_nearest_mip adjustment above) exists. A sampler whose bias
     * is strictly hk_d3d_nearest_mip's +1/64 no-op at explicit level 0 only sets
     * HK_LOD_BIAS_EMU_NONZERO_ONLY so shaders whose only eligible ops are
-    * txl(0.0) stay bias-free. Publish before the sampler can reach a descriptor
-    * so earlier shaders switch to biased twins on bind/draw. */
+    * txl(0.0) stay bias-free. On AGX3 hardware-bias samplers (HAL200/Gen5),
+    * depth comparison ops always use the hardware sampler's native lod_bias
+    * field (hk_lower_g17p_sampler_bias() skips tex->is_shadow), so comparison
+    * samplers never trigger software LOD-bias emulation there. Publish before
+    * the sampler can reach a descriptor so earlier shaders switch to biased
+    * twins on bind/draw. */
    if (!(info->mipLodBias == 0.0f)) {
       uint32_t lod_bias_bit = 0;
       if (agx_chip_sampler_generation(pdev->dev.chip) ==
              AGX_SAMPLER_GENERATION_GEN4 ||
           (agx_chip_agx3_path(pdev->dev.chip) &&
-           agx_chip_sampler_has_lod_bias(pdev->dev.chip))) {
+           agx_chip_sampler_has_lod_bias(pdev->dev.chip) &&
+           !info->compareEnable)) {
          lod_bias_bit = sampler->d3d_nearest_mip_noop_at_zero
                            ? HK_LOD_BIAS_EMU_NONZERO_ONLY
                            : HK_LOD_BIAS_EMU_ALL;
@@ -520,6 +683,9 @@ hk_CreateSampler(VkDevice device,
       return result;
    }
 
+   sampler->plane_hw_copy_1to1_safe[sampler->plane_count] =
+      hk_sampler_info_copy_1to1_safe(pdev, hw_info, reduction_mode,
+                                     d3d_nearest_mip);
    sampler->plane_count++;
 
    /* In order to support CONVERSION_SEPARATE_RECONSTRUCTION_FILTER_BIT, we
@@ -564,6 +730,9 @@ hk_CreateSampler(VkDevice device,
             return result;
          }
 
+         sampler->plane_hw_copy_1to1_safe[sampler->plane_count] =
+            hk_sampler_info_copy_1to1_safe(pdev, &plane2_info, reduction_mode,
+                                           d3d_nearest_mip);
          sampler->plane_count++;
       }
    } else if (custom_border || deferred_rgba4_border) {
@@ -590,6 +759,9 @@ hk_CreateSampler(VkDevice device,
          return result;
       }
 
+      sampler->plane_hw_copy_1to1_safe[sampler->plane_count] =
+         hk_sampler_info_copy_1to1_safe(pdev, hw_info, reduction_mode,
+                                        d3d_nearest_mip);
       sampler->plane_count++;
 
       if (deferred_rgba4_border) {
@@ -606,6 +778,9 @@ hk_CreateSampler(VkDevice device,
                               pAllocator);
             return result;
          }
+         sampler->rgba4_hw_copy_1to1_safe =
+            hk_sampler_info_copy_1to1_safe(pdev, info, reduction_mode,
+                                           d3d_nearest_mip);
       }
 
       /* We also need to record the border.
@@ -654,6 +829,9 @@ hk_CreateSampler(VkDevice device,
             hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
             return result;
          }
+         sampler->plane_unbiased_copy_1to1_safe[plane] =
+            hk_sampler_info_copy_1to1_safe(pdev, &minmax_point_info,
+                                           reduction_mode, d3d_nearest_mip);
       }
    } else if (agx_chip_sampler_has_lod_bias(pdev->dev.chip) &&
               info->mipLodBias != 0.0f) {
@@ -682,6 +860,9 @@ hk_CreateSampler(VkDevice device,
             hk_DestroySampler(device, hk_sampler_to_handle(sampler), pAllocator);
             return result;
          }
+         sampler->plane_unbiased_copy_1to1_safe[plane] =
+            hk_sampler_info_copy_1to1_safe(pdev, &unbiased_info, reduction_mode,
+                                           d3d_nearest_mip);
       }
 
       if (deferred_rgba4_border) {
@@ -699,10 +880,38 @@ hk_CreateSampler(VkDevice device,
                               pAllocator);
             return result;
          }
+         sampler->rgba4_unbiased_copy_1to1_safe =
+            hk_sampler_info_copy_1to1_safe(pdev, &unbiased_info, reduction_mode,
+                                           d3d_nearest_mip);
       }
    }
 
    *pSampler = hk_sampler_to_handle(sampler);
+
+   sampler->copy_1to1_safe =
+      api_mip_lod_bias == 0.0f &&
+      sampler->vk.ycbcr_conversion == NULL &&
+      reduction_mode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE &&
+      !needs_minmax_emu &&
+      hk_sampler_info_copy_1to1_safe(pdev, info, reduction_mode,
+                                     d3d_nearest_mip);
+   sampler->copy_1to1_safe_noted = true;
+   for (uint8_t plane = 0; plane < sampler->plane_count; ++plane) {
+      hk_sampler_heap_note_copy_1to1_safe(
+         dev, sampler->planes[plane].hw,
+         sampler->plane_hw_copy_1to1_safe[plane], +1);
+      if (sampler->planes[plane].unbiased)
+         hk_sampler_heap_note_copy_1to1_safe(
+            dev, sampler->planes[plane].unbiased,
+            sampler->plane_unbiased_copy_1to1_safe[plane], +1);
+   }
+   if (sampler->rgba4_clamp_1_hw)
+      hk_sampler_heap_note_copy_1to1_safe(dev, sampler->rgba4_clamp_1_hw,
+                                          sampler->rgba4_hw_copy_1to1_safe, +1);
+   if (sampler->rgba4_clamp_1_unbiased)
+      hk_sampler_heap_note_copy_1to1_safe(
+         dev, sampler->rgba4_clamp_1_unbiased,
+         sampler->rgba4_unbiased_copy_1to1_safe, +1);
 
    return VK_SUCCESS;
 }
@@ -716,6 +925,26 @@ hk_DestroySampler(VkDevice device, VkSampler _sampler,
 
    if (!sampler)
       return;
+
+   if (sampler->copy_1to1_safe_noted) {
+      for (uint8_t plane = 0; plane < sampler->plane_count; ++plane) {
+         hk_sampler_heap_note_copy_1to1_safe(
+            dev, sampler->planes[plane].hw,
+            sampler->plane_hw_copy_1to1_safe[plane], -1);
+         if (sampler->planes[plane].unbiased)
+            hk_sampler_heap_note_copy_1to1_safe(
+               dev, sampler->planes[plane].unbiased,
+               sampler->plane_unbiased_copy_1to1_safe[plane], -1);
+      }
+      if (sampler->rgba4_clamp_1_hw)
+         hk_sampler_heap_note_copy_1to1_safe(
+            dev, sampler->rgba4_clamp_1_hw,
+            sampler->rgba4_hw_copy_1to1_safe, -1);
+      if (sampler->rgba4_clamp_1_unbiased)
+         hk_sampler_heap_note_copy_1to1_safe(
+            dev, sampler->rgba4_clamp_1_unbiased,
+            sampler->rgba4_unbiased_copy_1to1_safe, -1);
+   }
 
    for (uint8_t plane = 0; plane < sampler->plane_count; plane++) {
       hk_sampler_heap_remove(dev, sampler->planes[plane].hw);

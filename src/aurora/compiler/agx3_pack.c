@@ -1425,161 +1425,129 @@ agx3_pack_imadd_u32_reg_reg_reg(
    return true;
 }
 
-bool
-agx3_pack_scoped_barrier(enum agx_isa_encoding encoding,
-                         enum agx3_barrier_scope scope,
-                         struct agx3_encoded_scoped_barrier *out)
+enum agx3_barrier_enc_mask {
+   AGX3_BARRIER_ENC_B = 1u << 0,
+   AGX3_BARRIER_ENC_C = 1u << 1,
+   AGX3_BARRIER_ENC_D = 1u << 2,
+   AGX3_BARRIER_ENC_CD = AGX3_BARRIER_ENC_C | AGX3_BARRIER_ENC_D,
+   AGX3_BARRIER_ENC_ALL = AGX3_BARRIER_ENC_B | AGX3_BARRIER_ENC_CD,
+};
+
+struct agx3_barrier_desc {
+   uint8_t enc_mask;
+   uint8_t nfields;
+   bool two_word;
+   bool agx3b_default_slot1_wait;
+   struct agx3_field_kv fields[6];
+};
+
+/*
+ * Semantic barrier descriptors shared across AGX3B, AGX3C, and AGX3D.
+ *
+ * The barrier fields mean the same on all three encodings: memory class
+ * (f24 device, f25 SCS, f26 threadgroup, f27 imageblock, f28 texture), f29
+ * threadgroup rendezvous, f30 scope selector, f39 threadgroup memory scope,
+ * f40 fence/memory-only flag, and f41 texture barrier flag. AGX3C and AGX3D
+ * prepend fixed selector fields {14, 3}, {15, 9}; two-word texture barriers
+ * emit word 0 with f30=4 (plus any scoreboard wait bits in f16..f21 on AGX3B
+ * or f16..f23 on AGX3C/AGX3D) followed by word 1 with f30=3 and wait=0.
+ */
+static const struct agx3_barrier_desc agx3_barrier_descs[] = {
+   [AGX3_BARRIER_SCOPE_EXECUTION] = {
+      .enc_mask = AGX3_BARRIER_ENC_ALL,
+      .nfields = 3,
+      .fields = {{29, 1}, {30, 2}, {39, 1}},
+   },
+   [AGX3_BARRIER_SCOPE_THREADGROUP] = {
+      .enc_mask = AGX3_BARRIER_ENC_ALL,
+      .nfields = 4,
+      .fields = {{26, 1}, {29, 1}, {30, 2}, {39, 1}},
+   },
+   [AGX3_BARRIER_SCOPE_DEVICE] = {
+      .enc_mask = AGX3_BARRIER_ENC_ALL,
+      .nfields = 4,
+      .fields = {{24, 1}, {29, 1}, {30, 5}, {39, 1}},
+   },
+   [AGX3_BARRIER_SCOPE_TEXTURE] = {
+      .enc_mask = AGX3_BARRIER_ENC_ALL,
+      .nfields = 6,
+      .two_word = true,
+      .fields = {{28, 1}, {29, 1}, {30, 4}, {39, 1}, {40, 1}, {41, 1}},
+   },
+   /* Memory-only device fence: valid in a single active lane. */
+   [AGX3_BARRIER_SCOPE_DEVICE_FENCE] = {
+      .enc_mask = AGX3_BARRIER_ENC_ALL,
+      .nfields = 4,
+      .fields = {{24, 1}, {30, 5}, {39, 1}, {40, 1}},
+   },
+   [AGX3_BARRIER_SCOPE_TEXTURE_FENCE] = {
+      .enc_mask = AGX3_BARRIER_ENC_B,
+      .nfields = 4,
+      .two_word = true,
+      .fields = {{28, 1}, {30, 4}, {40, 1}, {41, 1}},
+   },
+   /* texture.fence() / atomic_thread_fence(mem_texture) at device or simd
+    * scope. On AGX3B, a zero wait_mask preserves the canonical slot-1 wait
+    * bit (f16=1); an explicit non-zero wait_mask replaces it. */
+   [AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT] = {
+      .enc_mask = AGX3_BARRIER_ENC_ALL,
+      .nfields = 4,
+      .two_word = true,
+      .agx3b_default_slot1_wait = true,
+      .fields = {{28, 1}, {30, 4}, {40, 1}, {41, 1}},
+   },
+   /* atomic_thread_fence(mem_texture, thread_scope_threadgroup). */
+   [AGX3_BARRIER_SCOPE_TEXTURE_FENCE_THREADGROUP] = {
+      .enc_mask = AGX3_BARRIER_ENC_CD,
+      .nfields = 5,
+      .two_word = true,
+      .fields = {{28, 1}, {30, 4}, {39, 1}, {40, 1}, {41, 1}},
+   },
+   /* Captured mesh_amplified entry before reading SR62/63 and LDDEV payload. */
+   [AGX3_BARRIER_SCOPE_MESH_PAYLOAD_ENTRY] = {
+      .enc_mask = AGX3_BARRIER_ENC_CD,
+      .nfields = 3,
+      .fields = {{24, 1}, {30, 3}, {40, 1}},
+   },
+   [AGX3_BARRIER_SCOPE_OBJECT_PAYLOAD_EXIT] = {
+      .enc_mask = AGX3_BARRIER_ENC_CD,
+      .nfields = 4,
+      .fields = {{24, 1}, {30, 4}, {39, 1}, {40, 1}},
+   },
+   /* Memory-only threadgroup fence: threadgroup barrier with f29 cleared and
+    * f40 set so divergent control flow never stalls on a rendezvous. */
+   [AGX3_BARRIER_SCOPE_THREADGROUP_FENCE] = {
+      .enc_mask = AGX3_BARRIER_ENC_ALL,
+      .nfields = 4,
+      .fields = {{26, 1}, {30, 2}, {39, 1}, {40, 1}},
+   },
+   /* Workgroup barrier over the compute imageblock (f27). */
+   [AGX3_BARRIER_SCOPE_IMAGEBLOCK] = {
+      .enc_mask = AGX3_BARRIER_ENC_B,
+      .nfields = 4,
+      .fields = {{27, 1}, {29, 1}, {30, 2}, {39, 1}},
+   },
+   /* M5/M6 RT SCS publish/ordering barrier (17 09 00 06 00 00). */
+   [AGX3_BARRIER_SCOPE_SCS_PUBLISH] = {
+      .enc_mask = AGX3_BARRIER_ENC_CD,
+      .nfields = 3,
+      .fields = {{25, 1}, {30, 1}, {39, 1}},
+   },
+};
+
+static uint8_t
+agx3_barrier_enc_bit(enum agx_isa_encoding encoding)
 {
-   if (scope == AGX3_BARRIER_SCOPE_SUBGROUP_SHARED) {
-      if (!agx_isa_is_agx3(encoding) || out == NULL)
-         return false;
-      memset(out, 0, sizeof(*out));
-      return true;
+   switch (encoding) {
+   case AGX_ISA_ENCODING_AGX3B:
+      return AGX3_BARRIER_ENC_B;
+   case AGX_ISA_ENCODING_AGX3C:
+      return AGX3_BARRIER_ENC_C;
+   case AGX_ISA_ENCODING_AGX3D:
+      return AGX3_BARRIER_ENC_D;
+   default:
+      return 0;
    }
-   if (scope == AGX3_BARRIER_SCOPE_SCS_PUBLISH) {
-      if (encoding != AGX_ISA_ENCODING_AGX3C || out == NULL)
-         return false;
-      static const uint8_t scs_pub[6] = {0x17, 0x09, 0x00, 0x06, 0x00, 0x00};
-      memset(out, 0, sizeof(*out));
-      memcpy(out->bytes, scs_pub, sizeof(scs_pub));
-      out->length = sizeof(scs_pub);
-      return true;
-   }
-   /*
-    * The barrier's fields mean the same on both encodings: the memory class
-    * (f24 device, f26 threadgroup, f28 texture), f29 the threadgroup
-    * rendezvous, f39 the threadgroup memory scope. Each witnessed
-    * memory-only fence is its barrier with f29 cleared and f40 set: the
-    * device fence (device barrier f24 f29 f39 -> f24 f39 f40) and, on AGX3C,
-    * atomic_thread_fence(mem_texture, thread_scope_threadgroup) (texture
-    * barrier f28 f29 f39 f40 f41 -> f28 f39 f40 f41). The threadgroup-memory
-    * fence is the threadgroup barrier (f26 f29 f39) with the same rule
-    * applied. A rendezvous in its place would count arrivals that a fence
-    * in divergent control flow never gets from the rest of the workgroup.
-    */
-   /* The imageblock memory class is f27, between threadgroup (f26) and
-    * texture (f28); the rest is the threadgroup barrier: f29 rendezvous, f30
-    * scope 2, f39 threadgroup memory scope. Compiled from our own imageblock
-    * compute kernels, which separate their imageblock stores from the block
-    * store with it. */
-   if (scope == AGX3_BARRIER_SCOPE_IMAGEBLOCK) {
-      if (out == NULL || encoding != AGX_ISA_ENCODING_AGX3B)
-         return false;
-      const struct agx3_field_kv fields[] = {
-         {27, 1}, {29, 1}, {30, 2}, {39, 1},
-      };
-      memset(out, 0, sizeof(*out));
-      return agx3_bind_compose(encoding, AGX3_MN_barrier, 0, fields, 4, NULL,
-                               0, out->bytes, &out->length);
-   }
-   if (scope == AGX3_BARRIER_SCOPE_THREADGROUP_FENCE) {
-      if (out == NULL || (encoding != AGX_ISA_ENCODING_AGX3B &&
-                          encoding != AGX_ISA_ENCODING_AGX3C))
-         return false;
-      const struct agx3_field_kv fields[] = {
-         {14, 3}, {15, 9}, {26, 1}, {30, 2}, {39, 1}, {40, 1},
-      };
-      const bool agx3c = encoding == AGX_ISA_ENCODING_AGX3C;
-      memset(out, 0, sizeof(*out));
-      /* f14/f15 are fixed fields of the AGX3C form only. */
-      return agx3_bind_compose(encoding, AGX3_MN_barrier, 0,
-                               fields + (agx3c ? 0 : 2),
-                               agx3c ? 6 : 4, NULL, 0, out->bytes,
-                               &out->length);
-   }
-   if (scope == AGX3_BARRIER_SCOPE_MESH_PAYLOAD_ENTRY ||
-       scope == AGX3_BARRIER_SCOPE_OBJECT_PAYLOAD_EXIT) {
-      if (encoding != AGX_ISA_ENCODING_AGX3C || out == NULL) return false;
-      /* mesh_amplified +0xa, before reading SR62/63 and LDDEV payload.
-       * Retain the capture's anonymous selector fields exactly. */
-      const struct agx3_field_kv mesh_fields[] = {
-         {14,3},{15,9},{24,1},{30,3},{40,1},
-      };
-      const struct agx3_field_kv object_fields[] = {
-         {14,3},{15,9},{24,1},{30,4},{39,1},{40,1},
-      };
-      bool object=scope==AGX3_BARRIER_SCOPE_OBJECT_PAYLOAD_EXIT;
-      const struct agx3_field_kv *fields=object ? object_fields : mesh_fields;
-      unsigned count=object ? sizeof(object_fields)/sizeof(object_fields[0])
-                            : sizeof(mesh_fields)/sizeof(mesh_fields[0]);
-      memset(out,0,sizeof(*out));
-      return agx3_bind_compose(encoding,AGX3_MN_barrier,0,fields,
-         count,NULL,0,out->bytes,&out->length);
-   }
-
-   static const uint8_t canonical_b[][AGX3_SCOPED_BARRIER_MAX_LENGTH] = {
-      [AGX3_BARRIER_SCOPE_EXECUTION] =
-         {0x07, 0x04, 0x54, 0x41, 0x09, 0x00},
-      [AGX3_BARRIER_SCOPE_THREADGROUP] =
-         {0x07, 0x04, 0x54, 0x61, 0x09, 0x00},
-      [AGX3_BARRIER_SCOPE_DEVICE] =
-         {0x07, 0x04, 0x54, 0x85, 0x08, 0x00},
-      [AGX3_BARRIER_SCOPE_TEXTURE] = {
-         0x07, 0x04, 0x54, 0x51, 0x0e, 0x00,
-         0x07, 0x04, 0x54, 0xd1, 0x0e, 0x00,
-      },
-      [AGX3_BARRIER_SCOPE_DEVICE_FENCE] =
-         {0x07, 0x04, 0x54, 0x84, 0x0a, 0x00},
-      [AGX3_BARRIER_SCOPE_TEXTURE_FENCE] = {
-         0x07, 0x04, 0x54, 0x50, 0x06, 0x00,
-         0x07, 0x04, 0x54, 0xd0, 0x06, 0x00,
-      },
-      [AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT] = {
-         0x07, 0x14, 0x54, 0x50, 0x06, 0x00,
-         0x07, 0x04, 0x54, 0xd0, 0x06, 0x00,
-      },
-   };
-   static const uint8_t canonical_c[][AGX3_SCOPED_BARRIER_MAX_LENGTH] = {
-      [AGX3_BARRIER_SCOPE_EXECUTION] =
-         {0x07, 0x51, 0x00, 0x06, 0x00, 0x00},
-      [AGX3_BARRIER_SCOPE_THREADGROUP] =
-         {0x27, 0x51, 0x00, 0x06, 0x00, 0x00},
-      /* G17G atomic_thread_fence(mem_device, seq_cst, thread_scope_device).
-       * Unlike the workgroup barrier, this is valid in one active lane. */
-      [AGX3_BARRIER_SCOPE_DEVICE_FENCE] =
-         {0x0f, 0x2b, 0x00, 0x06, 0x00, 0x00},
-      [AGX3_BARRIER_SCOPE_DEVICE] =
-         {0x0f, 0x69, 0x00, 0x06, 0x00, 0x00},
-      [AGX3_BARRIER_SCOPE_TEXTURE] = {
-         0x87, 0x67, 0x00, 0x06, 0x00, 0x00,
-         0x87, 0x5f, 0x00, 0x06, 0x00, 0x00,
-      },
-      /* G17G texture.fence() and atomic_thread_fence(mem_texture) at device
-       * or simdgroup scope (port/fencewit k_fence, k_atf_dev, k_atf_simd). */
-      [AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT] = {
-         0x87, 0x26, 0x00, 0x06, 0x00, 0x00,
-         0x87, 0x1e, 0x00, 0x06, 0x00, 0x00,
-      },
-      /* atomic_thread_fence(mem_texture, thread_scope_threadgroup). */
-      [AGX3_BARRIER_SCOPE_TEXTURE_FENCE_THREADGROUP] = {
-         0x87, 0x27, 0x00, 0x06, 0x00, 0x00,
-         0x87, 0x1f, 0x00, 0x06, 0x00, 0x00,
-      },
-   };
-   const uint8_t(*canonical)[AGX3_SCOPED_BARRIER_MAX_LENGTH] =
-      encoding == AGX_ISA_ENCODING_AGX3B ? canonical_b :
-      encoding == AGX_ISA_ENCODING_AGX3C ? canonical_c : NULL;
-   const uint8_t length =
-      scope == AGX3_BARRIER_SCOPE_TEXTURE ||
-            scope == AGX3_BARRIER_SCOPE_TEXTURE_FENCE ||
-            scope == AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT ||
-            scope == AGX3_BARRIER_SCOPE_TEXTURE_FENCE_THREADGROUP
-         ? 12
-         : 6;
-
-   if (canonical == NULL || out == NULL ||
-       scope < AGX3_BARRIER_SCOPE_EXECUTION ||
-       scope > AGX3_BARRIER_SCOPE_TEXTURE_FENCE_THREADGROUP ||
-       (encoding == AGX_ISA_ENCODING_AGX3B &&
-        scope > AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT) ||
-       (encoding == AGX_ISA_ENCODING_AGX3C &&
-        scope == AGX3_BARRIER_SCOPE_TEXTURE_FENCE))
-      return false;
-
-   memset(out, 0, sizeof(*out));
-   memcpy(out->bytes, canonical[scope], length);
-   out->length = length;
-   return true;
 }
 
 bool
@@ -1588,45 +1556,107 @@ agx3_pack_scoped_barrier_wait(enum agx_isa_encoding encoding,
                               uint16_t wait_mask,
                               struct agx3_encoded_scoped_barrier *out)
 {
-   if (!agx3_pack_scoped_barrier(encoding, scope, out))
+   if (out == NULL)
       return false;
-   if (!wait_mask)
-      return true;
 
-   /* Field 29 is the threadgroup rendezvous and field 39 the threadgroup
-    * memory scope; the first word is scope 4, the second scope 3. */
-   const bool rendezvous = scope == AGX3_BARRIER_SCOPE_TEXTURE;
-   const bool threadgroup =
-      rendezvous || scope == AGX3_BARRIER_SCOPE_TEXTURE_FENCE_THREADGROUP;
-   if (encoding != AGX_ISA_ENCODING_AGX3C || (wait_mask & ~UINT16_C(0xff)) ||
-       (scope != AGX3_BARRIER_SCOPE_TEXTURE &&
-        scope != AGX3_BARRIER_SCOPE_TEXTURE_FENCE_WAIT &&
-        scope != AGX3_BARRIER_SCOPE_TEXTURE_FENCE_THREADGROUP)) {
-      memset(out, 0, sizeof(*out));
+   memset(out, 0, sizeof(*out));
+   if (!agx3_wait_mask_valid(encoding, wait_mask))
       return false;
+
+   if (scope == AGX3_BARRIER_SCOPE_SUBGROUP_SHARED)
+      return wait_mask == 0;
+
+   const uint8_t enc_bit = agx3_barrier_enc_bit(encoding);
+   const unsigned idx = (unsigned)scope;
+   if (idx >= (sizeof(agx3_barrier_descs) / sizeof(agx3_barrier_descs[0])))
+      return false;
+
+   const struct agx3_barrier_desc *desc = &agx3_barrier_descs[idx];
+   if (!(desc->enc_mask & enc_bit) || desc->nfields == 0)
+      return false;
+
+   struct agx3_field_kv base[8];
+   unsigned nbase = 0;
+   if (encoding != AGX_ISA_ENCODING_AGX3B) {
+      base[nbase++] = (struct agx3_field_kv){14, 3};
+      base[nbase++] = (struct agx3_field_kv){15, 9};
    }
+   for (unsigned i = 0; i < desc->nfields; ++i)
+      base[nbase++] = desc->fields[i];
 
-   const struct agx3_field_kv base[] = {
-      {14, 3}, {15, 9}, {28, 1}, {29, rendezvous}, {30, 4},
-      {39, threadgroup}, {40, 1}, {41, 1},
-   };
+   const uint16_t effective_wait =
+      (encoding == AGX_ISA_ENCODING_AGX3B && desc->agx3b_default_slot1_wait &&
+       wait_mask == 0)
+         ? 1u
+         : wait_mask;
    struct agx3_field_kv wait[8];
-   unsigned n = 0;
-   for (unsigned i = 0; i < 8; ++i) {
-      if (wait_mask & (1u << i))
-         wait[n++] = (struct agx3_field_kv){16 + i, 1};
-   }
+   const unsigned nwait =
+      agx3_bind_append_wait_fields(encoding, 16, effective_wait, wait, 0);
 
-   uint8_t first[AGX3_SCOPED_BARRIER_MAX_LENGTH], len = 0;
-   if (!agx3_bind_compose(encoding, AGX3_MN_barrier, 0, base,
-                          sizeof(base) / sizeof(base[0]), wait, n, first,
-                          &len) ||
-       len != 6) {
+   const int ep = agx3_bind_ep(encoding, 0);
+   uint8_t len0 = 0;
+   if (!agx3_bind_compose(encoding, AGX3_MN_barrier, ep, base, nbase,
+                          nwait ? wait : NULL, nwait, out->bytes, &len0) ||
+       len0 != 6) {
       memset(out, 0, sizeof(*out));
       return false;
    }
-   memcpy(out->bytes, first, 6);
+
+   if (desc->two_word) {
+      const struct agx3_field_kv word1_ov = {30, 3};
+      uint8_t len1 = 0;
+      if (!agx3_bind_compose(encoding, AGX3_MN_barrier, ep, base, nbase,
+                             &word1_ov, 1, out->bytes + 6, &len1) ||
+          len1 != 6) {
+         memset(out, 0, sizeof(*out));
+         return false;
+      }
+      out->length = 12;
+   } else {
+      out->length = 6;
+   }
    return true;
+}
+
+bool
+agx3_pack_scoped_barrier(enum agx_isa_encoding encoding,
+                         enum agx3_barrier_scope scope,
+                         struct agx3_encoded_scoped_barrier *out)
+{
+   return agx3_pack_scoped_barrier_wait(encoding, scope, 0, out);
+}
+
+bool
+agx3_scoped_barrier_matches_any_wait(
+   enum agx_isa_encoding encoding,
+   const struct agx3_encoded_scoped_barrier *bar, const uint8_t *bytes)
+{
+   if (bar == NULL || bytes == NULL || bar->length < 6 ||
+       bar->length > AGX3_SCOPED_BARRIER_MAX_LENGTH)
+      return false;
+
+   /* Scoreboard wait bits in the first 6-byte barrier word:
+    *   AGX3B:       byte 1[7:4] (f16..f19), byte 2[1:0] (f20..f21)
+    *   AGX3C/AGX3D: byte 3[6:5] (f22..f23), byte 5[7:2] (f16..f21)
+    */
+   uint8_t mask[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+   if (encoding == AGX_ISA_ENCODING_AGX3B) {
+      mask[1] = 0x0f;
+      mask[2] = 0xfc;
+   } else if (encoding == AGX_ISA_ENCODING_AGX3C ||
+              encoding == AGX_ISA_ENCODING_AGX3D) {
+      mask[3] = 0x9f;
+      mask[5] = 0x03;
+   } else {
+      return false;
+   }
+
+   for (unsigned i = 0; i < 6; ++i) {
+      if ((bytes[i] & mask[i]) != (bar->bytes[i] & mask[i]))
+         return false;
+   }
+   return bar->length == 6 ||
+          memcmp(bytes + 6, bar->bytes + 6, bar->length - 6) == 0;
 }
 
 bool

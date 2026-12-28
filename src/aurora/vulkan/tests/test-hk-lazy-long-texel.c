@@ -138,9 +138,29 @@ total_instrs(struct hk_api_shader *shader)
 }
 
 static unsigned
+total_all_instrs(struct hk_api_shader *shader)
+{
+   unsigned total = 0;
+   hk_foreach_variant(shader, variant)
+      total += variant->b.info.stats.instrs + variant->b.info.stats.preamble_inst;
+   CHECK(total > 0);
+   return total;
+}
+
+static unsigned
 binary_bytes(struct hk_api_shader *shader)
 {
    return hk_only_variant(shader)->b.info.binary_size;
+}
+
+static unsigned
+total_binary_bytes(struct hk_api_shader *shader)
+{
+   unsigned total = 0;
+   hk_foreach_variant(shader, variant)
+      total += variant->b.info.binary_size;
+   CHECK(total > 0);
+   return total;
 }
 
 static struct hk_descriptor_set_layout *
@@ -581,7 +601,11 @@ check_m5_sampler_and_image_buffers(void)
       tbuf_layout);
    CHECK(s_flt_eager->long_texel_source == NULL &&
          s_flt_eager->long_texel_lowered);
-   CHECK(instrs(s_flt) < instrs(s_flt_eager));
+   /* 32-bit float long views remap onto the fast raw path inside the uniform
+    * preamble, adding zero instructions to the main shader. */
+   CHECK(instrs(s_flt) == instrs(s_flt_eager));
+   CHECK(total_all_instrs(s_flt) < total_all_instrs(s_flt_eager));
+   CHECK(binary_bytes(s_flt) < binary_bytes(s_flt_eager));
 
    struct hk_api_shader *s_flt_twin = hk_long_texel_twin(dev, s_flt);
    CHECK(s_flt_twin != NULL && s_flt_twin->long_texel_lowered &&
@@ -614,7 +638,14 @@ check_m5_sampler_and_image_buffers(void)
                                     images[f].data_type, "img"),
          ibuf_layout);
       CHECK(img_eager->long_texel_source == NULL && img_eager->long_texel_lowered);
-      CHECK(instrs(img_lazy) < instrs(img_eager));
+      if (images[f].format == PIPE_FORMAT_NONE &&
+          images[f].data_type == nir_type_uint32) {
+         CHECK(instrs(img_lazy) < instrs(img_eager));
+      } else {
+         CHECK(instrs(img_lazy) == instrs(img_eager));
+         CHECK(total_all_instrs(img_lazy) < total_all_instrs(img_eager));
+         CHECK(binary_bytes(img_lazy) < binary_bytes(img_eager));
+      }
 
       struct hk_api_shader *img_twin = hk_long_texel_twin(dev, img_lazy);
       CHECK(img_twin != NULL && img_twin->long_texel_lowered &&
@@ -866,7 +897,8 @@ check_twin_composition(void)
    CHECK(f2 && f2->border_emulating && f2->long_texel_lowered &&
          !f2->border_source && !f2->long_texel_source);
 
-   /* Path F: deserialize multi-promote (border + minLod + long_texel) */
+   /* Path F: deserialize multi-promote (minLod + long_texel keeps border lean
+    * unless assume_border_emulation is enabled, which promotes all three). */
    struct blob blob;
    p_atomic_set(&pdev->min_lod_emulation_mask, 0);
    p_atomic_set(&pdev->long_texel_buffer, 0);
@@ -876,8 +908,19 @@ check_twin_composition(void)
    p_atomic_set(&pdev->border_emulation, 1);
    p_atomic_set(&pdev->min_lod_emulation_mask, s1->min_lod_candidate_mask);
    p_atomic_set(&pdev->long_texel_buffer, 1);
+   struct hk_api_shader *promoted_lean = NULL;
+   CHECK(deserialize_shader(dev, &blob, &promoted_lean) == VK_SUCCESS);
+   CHECK(!promoted_lean->border_emulating &&
+         promoted_lean->border_source != NULL &&
+         promoted_lean->min_lod_emulating &&
+         promoted_lean->long_texel_lowered &&
+         !promoted_lean->min_lod_source && !promoted_lean->long_texel_source);
+   hk_api_shader_destroy(&dev->vk, &promoted_lean->vk, NULL);
+
+   instance->drirc.performance.assume_border_emulation = true;
    struct hk_api_shader *promoted = NULL;
    CHECK(deserialize_shader(dev, &blob, &promoted) == VK_SUCCESS);
+   instance->drirc.performance.assume_border_emulation = false;
    CHECK(promoted->border_emulating && promoted->min_lod_emulating &&
          promoted->long_texel_lowered && !promoted->border_source &&
          !promoted->min_lod_source && !promoted->long_texel_source);
@@ -1308,7 +1351,12 @@ check_late_float_accesses(bool descriptor_buffer)
             compile_one(dev, build_late_shader(kind, integer), layout);
          CHECK(lowered->long_texel_lowered && !lowered->long_texel_source &&
                !lowered->late_desc_lazy_twin);
-         CHECK(total_instrs(lowered) > total_instrs(lazy));
+         if (integer) {
+            CHECK(total_instrs(lowered) > total_instrs(lazy));
+         } else {
+            CHECK(total_all_instrs(lowered) > total_all_instrs(lazy));
+            CHECK(total_binary_bytes(lowered) > total_binary_bytes(lazy));
+         }
          struct hk_api_shader *const bound[] = {lazy, loaded};
          for (unsigned i = 0; i < ARRAY_SIZE(bound); ++i) {
             struct hk_api_shader *twin =
@@ -1342,7 +1390,8 @@ check_late_float_accesses(bool descriptor_buffer)
                dev, build_late_shader(kind, integer), layout, next_stages[n]);
          }
          check_late(vs[0], false);
-         CHECK(total_instrs(vs[0]) < total_instrs(lowered[0]));
+         CHECK(total_all_instrs(vs[0]) < total_all_instrs(lowered[0]));
+         CHECK(total_binary_bytes(vs[0]) < total_binary_bytes(lowered[0]));
          CHECK(!vs[1]->long_texel_source && !vs[1]->late_desc_lazy_twin);
          CHECK(total_instrs(vs[1]) == total_instrs(lowered[1]));
          for (unsigned integer = 0; integer < 2; ++integer) {
@@ -1511,7 +1560,8 @@ check_unpatchable_sampler_twins(enum agx_chip chip, bool descriptor_buffer)
       p_atomic_set(&pdev->long_texel_buffer, HK_LONG_TEXEL_SAMPLED);
       struct hk_api_shader *fresh =
          compile_before(dev, BUILD(), layout, next_stages[n]);
-      CHECK(total_instrs(fresh) > total_instrs(lazy));
+      CHECK(total_all_instrs(fresh) > total_all_instrs(lazy));
+      CHECK(total_binary_bytes(fresh) > total_binary_bytes(lazy));
       check_unpatchable_twin(fresh, fresh);
 
       /* At the next bind, and when a pipeline cache is loaded */
@@ -1816,7 +1866,8 @@ init_texel_heap(struct hk_device *dev)
    dev->sampled_images.next_desc = 1;
    dev->sampled_images.map = heap;
    u_rwlock_init(&dev->sparse_buffers.lock);
-   list_inithead(&dev->sparse_buffers.list);
+   rb_tree_init(&dev->sparse_buffers.with_map);
+   rb_tree_init(&dev->sparse_buffers.without_map);
    dev->dev.main_heap_base = UINT64_C(0x10000000);
    dev->dev.main_heap_size = UINT64_C(0x10000000);
    CHECK(hk_texel_windows_init(dev) == VK_SUCCESS);

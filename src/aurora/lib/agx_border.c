@@ -33,6 +33,21 @@ struct channel {
 static struct channel
 get_channel_info(enum pipe_format format, unsigned channel)
 {
+   const struct util_format_description *desc = util_format_description(format);
+
+   if (desc->layout == UTIL_FORMAT_LAYOUT_ASTC) {
+      if (util_format_is_astc_hdr(format))
+         return (struct channel){UTIL_FORMAT_TYPE_FLOAT, false, 16};
+      else if (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB)
+         return (struct channel){
+            UTIL_FORMAT_TYPE_UNSIGNED,
+            true,
+            channel == 3 ? 8 : 12,
+         };
+      else
+         return (struct channel){UTIL_FORMAT_TYPE_UNSIGNED, true, 8};
+   }
+
    /* Compressed formats may have packing with no PIPE equivalent, handle
     * specially.
     */
@@ -90,7 +105,6 @@ get_channel_info(enum pipe_format format, unsigned channel)
       break;
    }
 
-   const struct util_format_description *desc = util_format_description(format);
    struct util_format_channel_description chan_desc = desc->channel[channel];
    bool srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB) &&
                ((unsigned)desc->swizzle[0] == channel ||

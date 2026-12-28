@@ -39,6 +39,7 @@ enum vk_acceleration_structure_build_step {
    VK_ACCELERATION_STRUCTURE_BUILD_STEP_TOP,
    VK_ACCELERATION_STRUCTURE_BUILD_STEP_INIT_SCRATCH,
    VK_ACCELERATION_STRUCTURE_BUILD_STEP_BUILD_LEAVES,
+   VK_ACCELERATION_STRUCTURE_BUILD_STEP_PRESPLIT_TRIANGLES,
    VK_ACCELERATION_STRUCTURE_BUILD_STEP_MORTON_SORT,
    VK_ACCELERATION_STRUCTURE_BUILD_STEP_PAIR_TRIANGLES,
    VK_ACCELERATION_STRUCTURE_BUILD_STEP_ID_PREFIX_SUM,
@@ -116,6 +117,9 @@ struct vk_build_config {
     * structure with such bounds; others can keep and hit them. */
    bool finite_instance_bounds;
    bool late_pair_compression;
+   /* Spatially pre-split large diagonal opaque triangles before Morton sort
+    * and tree construction to reduce AABB overlap and traversal work. */
+   bool triangle_presplit;
    uint32_t build_flags;
 };
 
@@ -143,6 +147,7 @@ struct vk_acceleration_structure_build_state {
    const VkAccelerationStructureBuildRangeInfoKHR *build_range_infos;
    VkDeviceAddress indirect_addr;
    uint32_t indirect_stride;
+   uint32_t orig_leaf_node_count;
    uint32_t leaf_node_count;
    uint32_t internal_node_count;
    struct vk_scratch_layout scratch;
@@ -309,6 +314,76 @@ vk_get_as_geometry_type(const VkAccelerationStructureBuildGeometryInfoKHR *build
     * return something.
     */
    return VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+}
+
+#define VK_PRESPLIT_MIN_LEAVES       64u
+#define VK_PRESPLIT_MAX_TOTAL_LEAVES 8000000u
+
+/* Extra leaf slots reserved for spatial triangle pre-splitting. The total
+ * leaf count (orig_leaf_count + extra) is monotonically non-decreasing in
+ * orig_leaf_count so size queries for max primitive counts always cover
+ * builds with fewer primitives. */
+static inline uint32_t
+vk_presplit_extra_leaf_count(uint32_t orig_leaf_count)
+{
+   if (orig_leaf_count < VK_PRESPLIT_MIN_LEAVES ||
+       orig_leaf_count >= VK_PRESPLIT_MAX_TOTAL_LEAVES)
+      return 0;
+   uint32_t extra = orig_leaf_count / 4u;
+   uint32_t max_extra = VK_PRESPLIT_MAX_TOTAL_LEAVES - orig_leaf_count;
+   return extra < max_extra ? extra : max_extra;
+}
+
+/* Whether a bottom-level triangle build reserves extra leaf slots for spatial
+ * triangle pre-splitting. Depends only on fields guaranteed to match between
+ * vkGetAccelerationStructureBuildSizesKHR and vkCmdBuildAccelerationStructuresKHR
+ * (independent of build_info->mode and per-geometry flags). */
+static inline bool
+vk_as_can_presplit_triangles(const VkAccelerationStructureBuildGeometryInfoKHR *build_info,
+                             uint32_t orig_leaf_count)
+{
+   if (build_info->type != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+      return false;
+   if (vk_presplit_extra_leaf_count(orig_leaf_count) == 0)
+      return false;
+   if (build_info->flags & (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR |
+                            VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR))
+      return false;
+   if (build_info->geometryCount == 0 ||
+       vk_get_as_geometry_type(build_info) != VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+      return false;
+
+   for (uint32_t i = 0; i < build_info->geometryCount; ++i) {
+      const VkAccelerationStructureGeometryKHR *geom =
+         build_info->pGeometries ? &build_info->pGeometries[i]
+                                 : build_info->ppGeometries[i];
+      if (geom->geometryType != VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+         return false;
+   }
+   return true;
+}
+
+/* Whether a build-time command should execute the triangle pre-split passes.
+ * Requires at least one opaque geometry and skips splitting whenever any
+ * opaque geometry forbids duplicate any-hit invocations (for rays/instances
+ * that override opacity with FORCE_NO_OPAQUE). */
+static inline bool
+vk_as_should_run_presplit(const VkAccelerationStructureBuildGeometryInfoKHR *build_info)
+{
+   bool any_opaque = false;
+   for (uint32_t i = 0; i < build_info->geometryCount; ++i) {
+      const VkAccelerationStructureGeometryKHR *geom =
+         build_info->pGeometries ? &build_info->pGeometries[i]
+                                 : build_info->ppGeometries[i];
+      if (geom->geometryType != VK_GEOMETRY_TYPE_TRIANGLES_KHR)
+         return false;
+      if (geom->flags & VK_GEOMETRY_OPAQUE_BIT_KHR) {
+         if (geom->flags & VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR)
+            return false;
+         any_opaque = true;
+      }
+   }
+   return any_opaque;
 }
 
 struct vk_bvh_geometry_data

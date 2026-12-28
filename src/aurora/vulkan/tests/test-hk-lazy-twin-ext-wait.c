@@ -145,10 +145,14 @@ static struct mock_syncobj syncobjs[256];
 static uint32_t next_syncobj;
 
 /* Zero-timeout WAIT_AVAILABLE calls, the last one's point, and an error for
- * them to return. */
+ * them to return. Also count query/wait/transfer calls to verify single-pass
+ * wait classification and cover-consumer gating. */
 static unsigned probe_calls;
 static uint64_t probe_point;
 static int probe_error;
+static unsigned query_calls;
+static unsigned wait_calls;
+static unsigned transfer_calls;
 
 static struct mock_syncobj *
 get_syncobj(uint32_t handle)
@@ -273,6 +277,7 @@ __wrap_drmSyncobjWait(int fd, uint32_t *handles, unsigned num_handles,
    (void)fd;
    (void)timeout_nsec;
    (void)first_signaled;
+   wait_calls++;
    if (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)
       return fail(EINVAL);
    return mock_wait(handles, NULL, num_handles, flags);
@@ -285,6 +290,7 @@ __wrap_drmSyncobjTransfer(int fd, uint32_t dst_handle, uint64_t dst_point,
 {
    (void)fd;
    (void)flags;
+   transfer_calls++;
    const struct mock_syncobj src = *get_syncobj(src_handle);
    if (!point_available(&src, src_point))
       return fail(EINVAL);
@@ -299,6 +305,7 @@ __wrap_drmSyncobjQuery(int fd, uint32_t *handles, uint64_t *points,
                        uint32_t handle_count)
 {
    (void)fd;
+   query_calls++;
    for (uint32_t i = 0; i < handle_count; i++)
       points[i] = get_syncobj(handles[i])->signalled;
    return 0;
@@ -375,7 +382,7 @@ static struct test_fixture *submitting;
 static unsigned submit_count;
 static int submit_errno;
 /* What the last submission let its checks assume, seen from the ioctl. */
-static bool seen_cover_ready, seen_known_internal;
+static bool seen_cover_ready, seen_clear_ready, seen_known_internal;
 /* Runs in the ioctl, once the kernel has published the submission's fences. */
 static void (*on_published)(struct test_fixture *f);
 
@@ -403,6 +410,7 @@ mock_submit(struct agx_device *dev, struct drm_asahi_submit *submit,
    (void)virt;
    submit_count++;
    seen_cover_ready = submitting->queue->cover_inputs_ready;
+   seen_clear_ready = submitting->queue->clear_bindings_ready;
    seen_known_internal = submitting->queue->waits_known_internal_active;
    if (submit_errno) {
       errno = submit_errno;
@@ -441,6 +449,9 @@ fixture_init(struct test_fixture *f)
    probe_calls = 0;
    probe_point = 0;
    probe_error = 0;
+   query_calls = 0;
+   wait_calls = 0;
+   transfer_calls = 0;
    forced_patches = 0;
    submit_count = 0;
    submit_errno = 0;
@@ -943,6 +954,252 @@ test_submit_host_event_wait(void)
    fixture_finish(&f);
 }
 
+static void
+test_submit_wait_classification_single_pass_and_cache(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   f.dev.host_qreset_enabled = true;
+   f.queue->drm.ext_wait_syncobj = new_syncobj();
+
+   struct recording r;
+   init_recording(&f, &r);
+   hk_cmd_buffer_finalize_submit_flags(&r.cmd);
+
+   /* 4 mixed waits: start all signalled (pure-internal), then exercise 2
+    * signalled + 2 materialized unsignalled external waits on both regular
+    * and empty submissions. */
+   struct vk_drm_syncobj s[4];
+   struct vk_sync_wait waits[4] = {
+      init_wait(&s[0], VK_SYNC_IS_TIMELINE, 2),
+      init_wait(&s[1], VK_SYNC_IS_TIMELINE, 4),
+      init_wait(&s[2], VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE, 7),
+      init_wait(&s[3], VK_SYNC_IS_SHAREABLE, 0),
+   };
+   signal_point(s[0].syncobj, 2);
+   signal_point(s[1].syncobj, 5);
+   signal_point(s[2].syncobj, 7);
+   syncobjs[s[3].syncobj].has_fence = true;
+   syncobjs[s[3].syncobj].fence_signalled = true;
+
+   /* Pure-internal mixed waits must classify in 1 batched timeline query + 1
+    * binary wait check and emit zero WAIT_AVAILABLE probes. */
+   query_calls = 0;
+   wait_calls = 0;
+   probe_calls = 0;
+   CHECK(submit_recording(&f, &r, ARRAY_SIZE(waits), waits) == VK_SUCCESS);
+   EXPECT(forced_patches == 0);
+   EXPECT(seen_known_internal);
+   EXPECT(query_calls == 1);
+   EXPECT(wait_calls == 1);
+   EXPECT(probe_calls == 0);
+
+   /* Switch waits 2 and 3 to materialized unsignalled external waits. */
+   struct vk_drm_syncobj ext_tl, ext_bin;
+   waits[2] = init_wait(&ext_tl, VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE, 7);
+   waits[3] = init_wait(&ext_bin, VK_SYNC_IS_SHAREABLE, 0);
+   publish_point(ext_tl.syncobj, 7);
+   syncobjs[ext_bin.syncobj].has_fence = true;
+
+   /* Regular recording submit: classify once (1 batched query for all 3
+    * timelines, 1 binary wait check, 1 batched WAIT_AVAILABLE probe for only
+    * the 2 external waits), and reuse the cached per-wait mask inside
+    * waits_gpu_internal and hk_queue_track_external_waits without re-probing. */
+   retire_queue(&f);
+   f.queue->drm.signalled_value = f.queue->drm.timeline_value;
+   query_calls = 0;
+   wait_calls = 0;
+   probe_calls = 0;
+   transfer_calls = 0;
+   CHECK(submit_recording(&f, &r, ARRAY_SIZE(waits), waits) == VK_SUCCESS);
+   EXPECT(forced_patches == 0);
+   EXPECT(!seen_known_internal);
+   EXPECT(query_calls == 1);
+   EXPECT(wait_calls == 1);
+   EXPECT(probe_calls == 1);
+   /* Only the 2 external waits (indices 2 and 3) are transferred to
+    * ext_wait_syncobj; indices 0 and 1 were skipped via waits_internal_mask. */
+   EXPECT(transfer_calls == 2);
+   EXPECT(f.queue->drm.ext_wait_value == 2);
+
+   /* Empty submit with the same mixed waits must also classify once and reuse
+    * the per-wait mask inside queue_submit_empty(). */
+   query_calls = 0;
+   wait_calls = 0;
+   probe_calls = 0;
+   CHECK(submit_recording(&f, NULL, ARRAY_SIZE(waits), waits) == VK_SUCCESS);
+   EXPECT(forced_patches == 0);
+   EXPECT(query_calls == 1);
+   EXPECT(wait_calls == 1);
+   EXPECT(probe_calls == 1);
+   EXPECT(f.queue->drm.empty_wait_external_point == 4);
+
+   vk_object_base_finish(&r.cmd.vk.base);
+   fixture_finish(&f);
+}
+
+static void
+test_cover_consumers_gates_unsignalled_wait_scan(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   struct recording r;
+   init_recording(&f, &r);
+   hk_cmd_buffer_finalize_submit_flags(&r.cmd);
+   EXPECT((r.cmd.submit_flags & HK_CMD_SUBMIT_HAS_COVER_CONSUMERS) == 0);
+
+   /* Arm an unsignalled materialized external wait on f.queue. */
+   struct vk_drm_syncobj s;
+   struct vk_sync_wait wait =
+      init_wait(&s, VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE, 5);
+   publish_point(s.syncobj, 5);
+   CHECK(submit_recording(&f, &r, 1, &wait) == VK_SUCCESS);
+   EXPECT(f.queue->drm.unsignalled_wait_point == f.queue->drm.timeline_value);
+
+   /* A finalized CB without cover consumers must skip
+    * hk_device_has_unsignalled_wait() completely (0 drmSyncobjQuery ioctls). */
+   query_calls = 0;
+   CHECK(submit_recording(&f, &r, 0, NULL) == VK_SUCCESS);
+   EXPECT(query_calls == 0);
+   EXPECT(!seen_cover_ready);
+
+   /* Adding a cover draw sets HK_CMD_SUBMIT_HAS_COVER_CONSUMERS, so
+    * hk_device_has_unsignalled_wait() runs and keeps cover_inputs_ready false
+    * while the external wait is pending, then true once retired. Mark the
+    * synthetic CS as a continued pass so hk_cover_cs_applies_ordered() does
+    * not dereference absent cover-draw vertex buffers once ready. */
+   r.cs.cover_draw.depth = true;
+   r.cs.m5_continued_pass = true;
+   hk_cmd_buffer_finalize_submit_flags(&r.cmd);
+   EXPECT((r.cmd.submit_flags & HK_CMD_SUBMIT_HAS_COVER_CONSUMERS) != 0);
+
+   query_calls = 0;
+   CHECK(submit_recording(&f, &r, 0, NULL) == VK_SUCCESS);
+   EXPECT(query_calls > 0);
+   EXPECT(!seen_cover_ready);
+
+   signal_point(s.syncobj, 5);
+   retire_queue(&f);
+   CHECK(submit_recording(&f, &r, 0, NULL) == VK_SUCCESS);
+   EXPECT(seen_cover_ready);
+
+   vk_object_base_finish(&r.cmd.vk.base);
+   fixture_finish(&f);
+}
+
+/* A sparse bind on another queue can run before a clear through a wait
+ * whose signal has not been submitted yet. Check both clear consumers
+ * without cover draws and before the first sparse resource is created.
+ */
+static void
+test_sparse_clear_wait(void)
+{
+   for (unsigned depth = 0; depth < 2; ++depth) {
+      struct test_fixture f;
+      fixture_init(&f);
+      f.dev.vk.enabled_features.sparseBinding = true;
+
+      struct recording r;
+      init_recording(&f, &r);
+      struct hk_cclear_pass pass = {0};
+      if (depth)
+         r.cmd.zclear.has_passes = true;
+      else
+         r.cmd.cclear.passes = &pass;
+      hk_cmd_buffer_finalize_submit_flags(&r.cmd);
+      EXPECT(!(r.cmd.submit_flags & HK_CMD_SUBMIT_HAS_COVER_CONSUMERS));
+
+      CHECK(submit_recording(&f, &r, 0, NULL) == VK_SUCCESS);
+      EXPECT(seen_clear_ready && !seen_cover_ready);
+
+      struct vk_drm_syncobj s;
+      struct vk_sync_wait wait = init_wait(&s, VK_SYNC_IS_TIMELINE, 5);
+      CHECK(submit_recording(&f, &r, 1, &wait) == VK_SUCCESS);
+      EXPECT(!seen_clear_ready);
+      CHECK(submit_recording(&f, &r, 0, NULL) == VK_SUCCESS);
+      EXPECT(!seen_clear_ready);
+
+      signal_point(s.syncobj, 5);
+      retire_queue(&f);
+      CHECK(submit_recording(&f, &r, 0, NULL) == VK_SUCCESS);
+      EXPECT(seen_clear_ready && !seen_cover_ready);
+
+      vk_object_base_finish(&r.cmd.vk.base);
+      fixture_finish(&f);
+   }
+}
+
+static void
+test_agx2_sparse_sites_unmaterialized_wait(void)
+{
+   struct test_fixture f;
+   fixture_init(&f);
+   f.pdev.dev.chip = AGX_CHIP_G13G;
+   f.dev.dev.chip = AGX_CHIP_G13G;
+   u_rwlock_init(&f.dev.host_alias.patch_lock);
+
+   const uint32_t weak_word =
+      AGX_CDM_BARRIER_SSBO_WORD | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
+   const uint32_t full_word =
+      AGX_CDM_BARRIER_FULL_WORD | (AGX_CDM_BLOCK_TYPE_BARRIER << 29);
+
+   uint32_t stream_word = weak_word;
+   struct hk_sparse_site site = {
+      .word = &stream_word,
+      .value = full_word,
+   };
+   struct recording r;
+   init_recording(&f, &r);
+   r.cs.type = HK_CS_CDM;
+   r.cs.sync.kind = HK_SYNC_COMPUTE;
+   r.cmd.sparse_sites.data = &site;
+   r.cmd.sparse_sites.size = sizeof(site);
+   r.cmd.sparse_sites.capacity = sizeof(site);
+   hk_cmd_buffer_finalize_submit_flags(&r.cmd);
+   EXPECT((r.cmd.submit_flags & HK_CMD_SUBMIT_HAS_SPARSE_SITES) != 0);
+
+   /* 1. Materialized external wait with may_alias_memory=true must NOT force
+    *    an eager full-word upgrade while va_alias_resources == 0. */
+   f.dev.may_alias_memory = true;
+   struct vk_drm_syncobj mat;
+   struct vk_sync_wait mat_wait =
+      init_wait(&mat, VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE, 3);
+   publish_point(mat.syncobj, 3);
+   CHECK(submit_recording(&f, &r, 1, &mat_wait) == VK_SUCCESS);
+   EXPECT(stream_word == weak_word);
+   EXPECT(p_atomic_read(&r.cmd.sparse_patched) == 0);
+   signal_point(mat.syncobj, 3);
+   retire_queue(&f);
+
+   /* 2. Unmaterialized wait with may_alias_memory=false must NOT upgrade. */
+   f.dev.may_alias_memory = false;
+   struct vk_drm_syncobj unmat_no_alias;
+   struct vk_sync_wait unmat_wait0 =
+      init_wait(&unmat_no_alias, VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE, 4);
+   CHECK(submit_recording(&f, &r, 1, &unmat_wait0) == VK_SUCCESS);
+   EXPECT(stream_word == weak_word);
+   EXPECT(p_atomic_read(&r.cmd.sparse_patched) == 0);
+   publish_point(unmat_no_alias.syncobj, 4);
+   signal_point(unmat_no_alias.syncobj, 4);
+   retire_queue(&f);
+
+   /* 3. Unmaterialized wait with may_alias_memory=true MUST patch sparse_sites
+    *    to 0xfffff so a VA-aliasing resource created before host signal sees
+    *    full barriers. */
+   f.dev.may_alias_memory = true;
+   struct vk_drm_syncobj unmat_alias;
+   struct vk_sync_wait unmat_wait1 =
+      init_wait(&unmat_alias, VK_SYNC_IS_TIMELINE | VK_SYNC_IS_SHAREABLE, 5);
+   CHECK(submit_recording(&f, &r, 1, &unmat_wait1) == VK_SUCCESS);
+   EXPECT(stream_word == full_word);
+   EXPECT(p_atomic_read(&r.cmd.sparse_patched) == 1);
+   EXPECT(!f.queue->force_full_agx2_barriers);
+
+   u_rwlock_destroy(&f.dev.host_alias.patch_lock);
+   vk_object_base_finish(&r.cmd.vk.base);
+   fixture_finish(&f);
+}
+
 int
 main(void)
 {
@@ -959,6 +1216,13 @@ main(void)
        test_submit_materialized_empty_wait},
       {"submit with an unmaterialized wait", test_submit_unmaterialized_wait},
       {"submit with a host event wait", test_submit_host_event_wait},
+      {"single-pass wait classification and cache",
+       test_submit_wait_classification_single_pass_and_cache},
+      {"cover consumers gate unsignalled wait scan",
+       test_cover_consumers_gates_unsignalled_wait_scan},
+      {"sparse clear wait", test_sparse_clear_wait},
+      {"agx2 sparse_sites unmaterialized wait",
+       test_agx2_sparse_sites_unmaterialized_wait},
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(tests); i++) {

@@ -68,10 +68,11 @@ struct lower_descriptors_ctx {
    bool gen5_shadow_gather_border;
    bool gen10_alt_border;
    bool defer_g17p_lod_bias;
-   /* Hardware soft faults turn unmapped loads into zero, so uniform
-    * EXT_descriptor_buffer buffer descriptors (without
-    * UPDATE_UNUSED_WHILE_PENDING) can carry ACCESS_BUFFER_DESCRIPTOR_AGX for
-    * speculative preamble hoisting guarded by guard_speculative_load(). */
+   /* Hardware soft faults turn unmapped loads into zero, so uniform buffer
+    * descriptors (standard, push, dynamic, mutable, and EXT_descriptor_buffer,
+    * without UPDATE_UNUSED_WHILE_PENDING) can carry
+    * ACCESS_BUFFER_DESCRIPTOR_AGX for speculative preamble hoisting guarded by
+    * guard_speculative_load(). */
    bool soft_fault;
    mesa_shader_stage stage;
 };
@@ -280,12 +281,17 @@ def_is_const_expr_rec(nir_scalar s, unsigned depth)
    case nir_op_iadd:
    case nir_op_isub:
    case nir_op_imul:
+   case nir_op_amul:
+   case nir_op_imad:
    case nir_op_ishl:
    case nir_op_ushr:
    case nir_op_ishr:
    case nir_op_iand:
    case nir_op_ior:
    case nir_op_ixor:
+   case nir_op_umin:
+   case nir_op_umax:
+   case nir_op_u2u16:
    case nir_op_u2u32:
    case nir_op_u2u64:
    case nir_op_i2i32:
@@ -313,6 +319,8 @@ static nir_def *
 clamp_desc_array_index(nir_builder *b, nir_def *index, uint32_t array_size)
 {
    const uint32_t max_idx = array_size > 0 ? array_size - 1 : 0;
+   if (max_idx == 0)
+      return nir_imm_int(b, 0);
    if (nir_def_is_const(index)) {
       return nir_imm_int(b, MIN2(nir_src_as_uint(nir_src_for_ssa(index)),
                                  max_idx));
@@ -430,7 +438,15 @@ is_uniform_desc_index(nir_scalar s, unsigned depth)
          return is_uniform_desc_index(nir_get_scalar(intr->src[0].ssa, 0),
                                       depth - 1);
       if (intr->intrinsic == nir_intrinsic_load_preamble ||
-          intr->intrinsic == nir_intrinsic_load_root_agx)
+          intr->intrinsic == nir_intrinsic_load_root_agx ||
+          intr->intrinsic == nir_intrinsic_load_descriptor_set_agx ||
+          intr->intrinsic == nir_intrinsic_load_draw_id ||
+          intr->intrinsic == nir_intrinsic_load_base_vertex ||
+          intr->intrinsic == nir_intrinsic_load_first_vertex ||
+          intr->intrinsic == nir_intrinsic_load_base_instance ||
+          intr->intrinsic == nir_intrinsic_load_view_index ||
+          intr->intrinsic == nir_intrinsic_load_num_workgroups ||
+          intr->intrinsic == nir_intrinsic_load_base_workgroup_id)
          return true;
       if (intr->intrinsic == nir_intrinsic_load_global_constant) {
          return (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE) &&
@@ -439,7 +455,10 @@ is_uniform_desc_index(nir_scalar s, unsigned depth)
       }
       if (intr->intrinsic == nir_intrinsic_load_global_constant_offset) {
          nir_intrinsic_instr *base = nir_src_as_intrinsic(intr->src[0]);
-         if (base && base->intrinsic == nir_intrinsic_load_root_agx)
+         if ((base && base->intrinsic == nir_intrinsic_load_root_agx) ||
+             ((nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE) &&
+              is_uniform_desc_index(nir_get_scalar(intr->src[0].ssa, 0),
+                                    depth - 1)))
             return is_uniform_desc_index(nir_get_scalar(intr->src[1].ssa, 0),
                                          depth - 1);
       }
@@ -456,20 +475,29 @@ is_uniform_desc_index(nir_scalar s, unsigned depth)
    case nir_op_isub:
    case nir_op_imul:
    case nir_op_amul:
+   case nir_op_imad:
    case nir_op_ishl:
    case nir_op_ushr:
    case nir_op_ishr:
    case nir_op_iand:
    case nir_op_ior:
    case nir_op_ixor:
+   case nir_op_inot:
    case nir_op_umin:
    case nir_op_umax:
    case nir_op_imin:
    case nir_op_imax:
+   case nir_op_u2u8:
+   case nir_op_u2u16:
    case nir_op_u2u32:
    case nir_op_u2u64:
-   case nir_op_u2u16:
+   case nir_op_i2i8:
+   case nir_op_i2i16:
    case nir_op_i2i32:
+   case nir_op_i2i64:
+   case nir_op_pack_64_2x32_split:
+   case nir_op_unpack_64_2x32_split_x:
+   case nir_op_unpack_64_2x32_split_y:
    case nir_op_bcsel:
    case nir_op_ieq:
    case nir_op_ine:
@@ -529,14 +557,25 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
       /* Statically indexed non-partially-bound dynamic descriptors are valid
        * (or null with size == 0) on every path, matching static buffers below.
+       * On soft-fault Gen9/Gen10 GPUs, uniformly indexed dynamic descriptors
+       * (without UPDATE_UNUSED_WHILE_PENDING) are also safe to speculate
+       * through onto AGX_ZERO_PAGE_ADDRESS.
        */
+      const bool static_dyn_valid =
+         binding_layout->array_size > 0 && nir_def_is_const(index) &&
+         !(binding_layout->flags &
+           (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+            VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT |
+            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT));
+      const bool soft_fault_dyn_valid =
+         ctx->soft_fault && binding_layout->array_size > 0 &&
+         !(binding_layout->flags &
+           VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT) &&
+         is_uniform_desc_index(nir_get_scalar(index, 0), 8);
       const bool always_valid =
          (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 ||
           ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_10) &&
-         nir_def_is_const(index) &&
-         !(binding_layout->flags &
-           (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
-            VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT));
+         (static_dyn_valid || soft_fault_dyn_valid);
 
       /* Get the index in the root descriptor table dynamic_buffers array. */
       nir_def *dynamic_buffer_start = load_dynamic_buffer_start(b, set, ctx);
@@ -641,12 +680,13 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
        *
        * On descriptor-generation 9/10 GPUs with agx_has_soft_fault()
        * (not strictly G17P-only), speculating a constant-offset load
-       * through a uniform EXT_descriptor_buffer descriptor (without
-       * UPDATE_UNUSED_WHILE_PENDING) cannot fault: guard_speculative_load()
-       * redirects bound <= offset (including null descriptors) to
-       * AGX_ZERO_PAGE_ADDRESS, and soft-fault hardware turns any unmapped VA
-       * from an uninitialized untaken slot (or OOB tail words of a widened
-       * robust load) into zero without side effects.
+       * through any uniformly indexed buffer descriptor (standard, push,
+       * mutable, or EXT_descriptor_buffer, without UPDATE_UNUSED_WHILE_PENDING)
+       * cannot fault: guard_speculative_load() redirects bound <= offset
+       * (including null descriptors) to AGX_ZERO_PAGE_ADDRESS, and soft-fault
+       * hardware turns any unmapped VA from an uninitialized untaken slot (or
+       * OOB tail words of a widened robust load) into zero without side
+       * effects.
        */
       const bool desc_buf_only =
          (ctx->set_layouts[set]->vk.flags &
@@ -661,20 +701,21 @@ load_descriptor(nir_builder *b, unsigned num_components, unsigned bit_size,
          (binding_layout->type == VK_DESCRIPTOR_TYPE_MUTABLE_EXT &&
           buffer_binding);
       const bool static_set_valid =
-         !desc_buf_only && nir_def_is_const(index) && is_std_buf_desc &&
+         !desc_buf_only && binding_layout->array_size > 0 &&
+         nir_def_is_const(index) && is_std_buf_desc &&
          !(binding_layout->flags &
            (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT |
             VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT));
-      const bool soft_fault_db_valid =
-         ctx->soft_fault && desc_buf_only && is_buf_desc &&
+      const bool soft_fault_valid =
+         ctx->soft_fault && binding_layout->array_size > 0 && is_buf_desc &&
          !(binding_layout->flags &
            VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT) &&
          is_uniform_desc_index(nir_get_scalar(index, 0), 8);
       const bool always_valid =
          (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 ||
           ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_10) &&
-         (static_set_valid || soft_fault_db_valid);
+         (static_set_valid || soft_fault_valid);
 
       const enum gl_access_qualifier desc_access =
          (can_speculate ? ACCESS_CAN_SPECULATE : 0) |
@@ -928,17 +969,20 @@ load_image_handle(nir_builder *b, const struct lower_descriptors_ctx *ctx,
 
 /*
  * On GPUs with several clusters and the AGX2 cache operations (G13 and G14
- * Pro/Max/Ultra), PBE stores and texture-path loads are not coherent between
- * clusters: with the full device-scope release/acquire barrier train, an
- * image texel written on one cluster can still read stale on another (the
- * message-passing memory-model tests fail there and pass on the
- * single-cluster G14G). Device memory accesses that are encoded coherent do
- * reach the other clusters. So coherent and volatile image loads and stores
- * (ACCESS_COHERENT also marks the accesses that MakeAvailable/MakeVisible
- * cover, see nir_lower_memory_model) access the texel in memory directly,
- * through the address computation that image atomics use. Only plain
- * 32-bit-channel and non-atomic 64-bit integer formats, whose texels are
- * their memory words, take this path; storage images are never compressed.
+ * Pro/Max/Ultra), and on multi-die AGX3 GPUs (G17D / M5 Ultra), PBE stores
+ * and texture-path loads are not coherent between clusters/dies: even with
+ * device-scope release/acquire barriers, an image texel written on one
+ * cluster/die can still read stale on another. Device memory accesses that are
+ * encoded coherent do reach the other clusters/dies. So coherent and volatile
+ * image loads and stores (ACCESS_COHERENT also marks the accesses that
+ * MakeAvailable/MakeVisible cover, see nir_lower_memory_model) access the
+ * texel in memory directly, through the address computation that image atomics
+ * use. Storage images stay uncompressed when this path is active. Plain
+ * 16-bit-channel, 32-bit-channel, and non-atomic 64-bit integer formats take
+ * this path directly; on Gen9/Gen10, formatless coherent accesses
+ * (PIPE_FORMAT_NONE, as emitted for DX12 globallycoherent UAVs) inspect the
+ * PBE descriptor at runtime and take the direct memory path for those plain
+ * 16/32-bit formats while falling back to the native path for other formats.
  * 64-bit ACCESS_ATOMIC loads and stores stay on the bindless PBE path so
  * lower_bindless_image_atomic64_load_store() and agx_nir_lower_global_atomic64()
  * serialize them through the striped spinlock table alongside 64-bit atomics.
@@ -956,7 +1000,9 @@ image_access_needs_memory_path(nir_intrinsic_instr *intr,
    if (!is_load && !is_store)
       return false;
 
-   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   nir_variable *var = nir_intrinsic_get_var(intr, 0);
+   const enum gl_access_qualifier access =
+      nir_intrinsic_access(intr) | (var ? var->data.access : 0);
    if (!(access & (ACCESS_COHERENT | ACCESS_VOLATILE)))
       return false;
 
@@ -969,21 +1015,32 @@ image_access_needs_memory_path(nir_intrinsic_instr *intr,
    case GLSL_SAMPLER_DIM_1D:
    case GLSL_SAMPLER_DIM_2D:
    case GLSL_SAMPLER_DIM_3D:
+   case GLSL_SAMPLER_DIM_CUBE:
       break;
    default:
       return false;
    }
 
    enum pipe_format format = nir_intrinsic_format(intr);
-   if (format == PIPE_FORMAT_NONE) {
-      nir_variable *var = nir_intrinsic_get_var(intr, 0);
-      if (var)
-         format = var->data.image.format;
-   }
+   if (format == PIPE_FORMAT_NONE && var)
+      format = var->data.image.format;
    if (format == PIPE_FORMAT_NONE && bit_size == 64)
       format = PIPE_FORMAT_R64_UINT;
 
    switch (format) {
+   case PIPE_FORMAT_R16_FLOAT:
+   case PIPE_FORMAT_R16_SINT:
+   case PIPE_FORMAT_R16_UINT:
+   case PIPE_FORMAT_R16G16_FLOAT:
+   case PIPE_FORMAT_R16G16_SINT:
+   case PIPE_FORMAT_R16G16_UINT:
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT:
+      if (bit_size != 16 && bit_size != 32)
+         return false;
+      *format_out = format;
+      return true;
    case PIPE_FORMAT_R32_FLOAT:
    case PIPE_FORMAT_R32_SINT:
    case PIPE_FORMAT_R32_UINT:
@@ -993,7 +1050,7 @@ image_access_needs_memory_path(nir_intrinsic_instr *intr,
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
    case PIPE_FORMAT_R32G32B32A32_SINT:
    case PIPE_FORMAT_R32G32B32A32_UINT:
-      if (bit_size != 32)
+      if (bit_size != 16 && bit_size != 32)
          return false;
       *format_out = format;
       return true;
@@ -1003,22 +1060,60 @@ image_access_needs_memory_path(nir_intrinsic_instr *intr,
          return false;
       *format_out = format;
       return true;
+   case PIPE_FORMAT_NONE:
+      if ((ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 ||
+           ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_10) &&
+          (bit_size == 16 || bit_size == 32)) {
+         *format_out = PIPE_FORMAT_NONE;
+         return true;
+      }
+      return false;
    default:
       return false;
    }
 }
 
 static nir_def *
-agx3_pbe_words_blocksize_valid(nir_builder *b, nir_def *w0, nir_def *w3,
-                               unsigned blocksize_B)
+agx3_pbe_layout_valid(nir_builder *b, nir_def *w0, nir_def *w1, nir_def *w3,
+                      unsigned descriptor_generation, nir_def **channels_out)
 {
    nir_def *layout = nir_iand_imm(b, nir_ushr_imm(b, w0, 4), 0x3u);
    nir_def *channels = nir_iand_imm(b, nir_ushr_imm(b, w0, 6), 0x7fu);
-   nir_def *not_extended = nir_ieq_imm(b, nir_iand_imm(b, w3, 1u << 31), 0);
+   /* Mipmapped uncompressed Gen9/Gen10 PBE descriptors set Extended (w3[31])
+    * for their mip-chain words while keeping atomic_sw intact. Check the
+    * Compressed bit (word0[61] = w1[29] on Gen10, word0[59] = w1[27] on Gen9)
+    * and reject Extended only on linear layouts (Gen9 linear 2D arrays, which
+    * omit atomic_sw). */
+   const uint32_t comp_bit =
+      descriptor_generation == AGX_DESCRIPTOR_GENERATION_10 ? (1u << 29)
+                                                            : (1u << 27);
+   nir_def *not_compressed = nir_ieq_imm(b, nir_iand_imm(b, w1, comp_bit), 0);
    nir_def *not_interchange = nir_ine_imm(b, layout, AGX_LAYOUT_INTERCHANGE);
+   nir_def *not_linear_ext = nir_inot(
+      b, nir_iand(b, nir_ieq_imm(b, layout, AGX_LAYOUT_LINEAR),
+                  nir_ine_imm(b, nir_iand_imm(b, w3, 1u << 31), 0)));
+   if (channels_out)
+      *channels_out = channels;
+   return nir_iand(b, nir_iand(b, not_compressed, not_interchange),
+                   not_linear_ext);
+}
+
+static nir_def *
+agx3_pbe_words_blocksize_valid(nir_builder *b, nir_def *w0, nir_def *w1,
+                               nir_def *w3, unsigned descriptor_generation,
+                               unsigned blocksize_B)
+{
+   nir_def *channels = NULL;
+   nir_def *layout_ok = agx3_pbe_layout_valid(b, w0, w1, w3,
+                                              descriptor_generation, &channels);
 
    nir_def *fmt_ok;
-   if (blocksize_B == 4) {
+   if (blocksize_B == 1) {
+      fmt_ok = nir_ieq_imm(b, channels, AGX_CHANNELS_R8);
+   } else if (blocksize_B == 2) {
+      fmt_ok = nir_iand(b, nir_uge_imm(b, channels, AGX_CHANNELS_R16),
+                        nir_ule_imm(b, channels, AGX_CHANNELS_R5G5B5A1));
+   } else if (blocksize_B == 4) {
       fmt_ok = nir_iand(b, nir_uge_imm(b, channels, AGX_CHANNELS_R32),
                         nir_ule_imm(b, channels, AGX_CHANNELS_R8G8B8A8));
    } else if (blocksize_B == 8) {
@@ -1030,7 +1125,7 @@ agx3_pbe_words_blocksize_valid(nir_builder *b, nir_def *w0, nir_def *w3,
       fmt_ok = nir_imm_false(b);
    }
 
-   return nir_iand(b, nir_iand(b, not_extended, not_interchange), fmt_ok);
+   return nir_iand(b, layout_ok, fmt_ok);
 }
 
 static nir_def *
@@ -1042,11 +1137,235 @@ agx3_pbe_blocksize_valid(nir_builder *b, nir_def *pbe,
       return nir_imm_true(b);
 
    nir_def *desc = nir_load_from_texture_handle_agx(b, pbe);
-   nir_def *w0 = nir_load_global_constant(b, 1, 32, desc, .align_mul = 4);
-   nir_def *w3 = nir_load_global_constant(b, 1, 32, nir_iadd_imm(b, desc, 12),
-                                          .align_mul = 4);
-   return agx3_pbe_words_blocksize_valid(b, w0, w3, blocksize_B);
+   nir_def *words = nir_load_global_constant(b, 4, 32, desc, .align_mul = 4);
+   return agx3_pbe_words_blocksize_valid(
+      b, nir_channel(b, words, 0), nir_channel(b, words, 1),
+      nir_channel(b, words, 3), descriptor_generation, blocksize_B);
 }
+
+static nir_def *
+convert_and_pad_memory_texel(nir_builder *b, nir_def *texel,
+                             unsigned channels, unsigned dest_bit_size,
+                             unsigned num_components, nir_alu_type base_type)
+{
+   if (texel->bit_size != dest_bit_size) {
+      if (base_type == nir_type_float)
+         texel = dest_bit_size == 32 ? nir_f2f32(b, texel) : nir_f2f16(b, texel);
+      else if (base_type == nir_type_int)
+         texel = dest_bit_size == 32 ? nir_i2i32(b, texel) : nir_i2i16(b, texel);
+      else
+         texel = dest_bit_size == 32 ? nir_u2u32(b, texel) : nir_u2u16(b, texel);
+   }
+
+   /* Missing channels read as 0, 0, 1. */
+   nir_def *zero = nir_imm_intN_t(b, 0, dest_bit_size);
+   nir_def *one = base_type == nir_type_float
+                     ? nir_imm_floatN_t(b, 1.0, dest_bit_size)
+                     : nir_imm_intN_t(b, 1, dest_bit_size);
+   nir_def *chans[4];
+   for (unsigned c = 0; c < 4; ++c) {
+      if (c < channels)
+         chans[c] = nir_channel(b, texel, c);
+      else if (c == 3)
+         chans[c] = one;
+      else
+         chans[c] = zero;
+   }
+   return nir_vec(b, chans, num_components);
+}
+
+static nir_def *
+convert_memory_store_val(nir_builder *b, nir_def *val, unsigned channels,
+                         unsigned mem_bit_size, nir_alu_type base_type)
+{
+   val = nir_trim_vector(b, val, channels);
+   if (val->bit_size != mem_bit_size) {
+      if (base_type == nir_type_float)
+         val = mem_bit_size == 16 ? nir_f2f16(b, val) : nir_f2f32(b, val);
+      else if (base_type == nir_type_int)
+         val = mem_bit_size == 16 ? nir_i2i16(b, val) : nir_i2i32(b, val);
+      else
+         val = mem_bit_size == 16 ? nir_u2u16(b, val) : nir_u2u32(b, val);
+   }
+   return val;
+}
+
+static nir_def *
+agx3_pbe_formatless_supported(nir_builder *b, nir_def *w0, nir_def *w1,
+                              nir_def *w3, unsigned descriptor_generation,
+                              nir_alu_type base_type, nir_def **channels_out)
+{
+   nir_def *channels = NULL;
+   nir_def *layout_ok = agx3_pbe_layout_valid(b, w0, w1, w3,
+                                              descriptor_generation, &channels);
+   nir_def *type = nir_iand_imm(b, nir_ushr_imm(b, w0, 13), 0x7u);
+   nir_def *not_srgb = nir_ieq_imm(b, nir_iand_imm(b, w3, 1u << 29), 0);
+
+   unsigned expected_type;
+   if (base_type == nir_type_float)
+      expected_type = AGX_TEXTURE_TYPE_FLOAT;
+   else if (base_type == nir_type_int)
+      expected_type = AGX_TEXTURE_TYPE_SINT;
+   else
+      expected_type = AGX_TEXTURE_TYPE_UINT;
+
+   nir_def *ch_ok = nir_ior(
+      b,
+      nir_ior(b,
+              nir_ior(b, nir_ieq_imm(b, channels, AGX_CHANNELS_R16),
+                      nir_ieq_imm(b, channels, AGX_CHANNELS_R16G16)),
+              nir_ieq_imm(b, channels, AGX_CHANNELS_R16G16B16A16)),
+      nir_ior(b,
+              nir_ior(b, nir_ieq_imm(b, channels, AGX_CHANNELS_R32),
+                      nir_ieq_imm(b, channels, AGX_CHANNELS_R32G32)),
+              nir_ieq_imm(b, channels, AGX_CHANNELS_R32G32B32A32)));
+
+   *channels_out = channels;
+   return nir_iand(b, nir_iand(b, layout_ok, not_srgb),
+                   nir_iand(b, nir_ieq_imm(b, type, expected_type), ch_ok));
+}
+
+static nir_def *
+emit_store_window_morton_index(nir_builder *b, nir_def *x, nir_def *y,
+                               nir_def *z, nir_def *width, nir_def *tiles,
+                               nir_def *layer_stride_el);
+
+static void
+lower_store_window_emit(nir_builder *b, nir_intrinsic_instr *intr,
+                        nir_def *pbe, nir_def *pbe_addr,
+                        nir_deref_instr *deref,
+                        const struct lower_descriptors_ctx *ctx,
+                        bool post_desc, bool atomic_rmw, bool atomic_load64,
+                        bool atomic_store64, bool is_1d, uint8_t active_mask);
+
+static nir_def *
+memory_image_blocksize_from_channels(nir_builder *b, nir_def *pbe_ch)
+{
+   nir_def *is_2 = nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R16);
+   nir_def *is_4 = nir_ior(b, nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R16G16),
+                           nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R32));
+   nir_def *is_8 =
+      nir_ior(b, nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R16G16B16A16),
+              nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R32G32));
+   return nir_bcsel(b, is_2, nir_imm_int(b, 2),
+                    nir_bcsel(b, is_4, nir_imm_int(b, 4),
+                              nir_bcsel(b, is_8, nir_imm_int(b, 8),
+                                        nir_imm_int(b, 16))));
+}
+
+struct memory_image_window_info {
+   bool active;
+   nir_def *is_window;
+   nir_def *x, *y, *z;
+   nir_def *width, *tiles, *layer_stride_el;
+};
+
+static bool
+memory_image_may_use_store_window(nir_builder *b, nir_deref_instr *deref,
+                                  enum glsl_sampler_dim dim, bool array,
+                                  const struct lower_descriptors_ctx *ctx)
+{
+   if (ctx->descriptor_generation != AGX_DESCRIPTOR_GENERATION_10 ||
+       (dim != GLSL_SAMPLER_DIM_CUBE &&
+        !(array && (dim == GLSL_SAMPLER_DIM_1D || dim == GLSL_SAMPLER_DIM_2D))))
+      return false;
+
+   uint32_t set, binding;
+   nir_def *unused_index;
+   get_resource_deref_binding(b, deref, &set, &binding, &unused_index);
+   return get_binding_layout(set, binding, ctx)->stride >=
+          HK_M5_STORE_WINDOW_OFFSET + HK_M5_STORE_WINDOW_SIZE;
+}
+
+static nir_def *
+memory_image_in_bounds(nir_builder *b, nir_deref_instr *deref,
+                       nir_def *texture, nir_def *coord,
+                       enum glsl_sampler_dim dim, bool array,
+                       unsigned coord_comps,
+                       const struct lower_descriptors_ctx *ctx,
+                       struct memory_image_window_info *win)
+{
+   memset(win, 0, sizeof(*win));
+   /* Cube and cube-array storage views are packed as 2D arrays of faces
+    * (cubes_to_2d in hk_image_view.c). Querying the texture descriptor as a 2D
+    * array directly returns (width, height, total_faces) without dividing the
+    * layer count by 6 or dropping the 3rd component on non-array cubes. */
+   const enum glsl_sampler_dim size_dim =
+      dim == GLSL_SAMPLER_DIM_CUBE ? GLSL_SAMPLER_DIM_2D : dim;
+   const bool size_array = dim == GLSL_SAMPLER_DIM_CUBE ? true : array;
+   nir_def *size = nir_bindless_image_size(b, coord_comps, 32, texture,
+                                           nir_imm_int(b, 0),
+                                           .image_dim = size_dim,
+                                           .image_array = size_array);
+   nir_def *tex_in_bounds = nir_ball(b, nir_ult(b, coord, size));
+   if (!memory_image_may_use_store_window(b, deref, dim, array, ctx))
+      return tex_in_bounds;
+
+   const bool is_1d = dim == GLSL_SAMPLER_DIM_1D;
+   nir_def *window =
+      load_resource_deref_desc(b, 4, 32, deref, HK_M5_STORE_WINDOW_OFFSET, ctx);
+   nir_def *layer_stride_el = nir_channel(b, window, 0);
+   nir_def *tiles = nir_channel(b, window, 1);
+   nir_def *win_size = nir_channel(b, window, 2);
+   nir_def *layers = nir_channel(b, window, 3);
+   nir_def *width = nir_iand_imm(b, win_size, 0xffff);
+   nir_def *height = nir_ushr_imm(b, win_size, 16);
+   nir_def *x = nir_channel(b, coord, 0);
+   nir_def *y = is_1d ? nir_imm_int(b, 0) : nir_channel(b, coord, 1);
+   nir_def *z = nir_channel(b, coord, is_1d ? 1 : 2);
+   nir_def *win_in_bounds =
+      nir_iand(b, nir_iand(b, nir_ult(b, x, width), nir_ult(b, y, height)),
+               nir_ult(b, z, layers));
+
+   win->active = true;
+   win->is_window = nir_ine_imm(b, layer_stride_el, 0);
+   win->x = x;
+   win->y = y;
+   win->z = z;
+   win->width = width;
+   win->tiles = tiles;
+   win->layer_stride_el = layer_stride_el;
+   return nir_bcsel(b, win->is_window, win_in_bounds, tex_in_bounds);
+}
+
+static nir_def *
+memory_image_texel_address(nir_builder *b, nir_intrinsic_instr *intr,
+                           nir_def *pbe, nir_def *pbe_words, nir_def *sample,
+                           enum glsl_sampler_dim dim, bool array,
+                           enum pipe_format format, nir_def *pbe_ch,
+                           enum gl_access_qualifier access,
+                           const struct memory_image_window_info *win)
+{
+   if (!win->active) {
+      return nir_bindless_image_texel_address(
+         b, 64, pbe, intr->src[1].ssa, sample, .image_dim = dim,
+         .image_array = array, .format = format, .access = access);
+   }
+
+   nir_push_if(b, win->is_window);
+   nir_def *index = emit_store_window_morton_index(
+      b, win->x, win->y, win->z, win->width, win->tiles, win->layer_stride_el);
+   /* The linear window PBE keeps its address >> 4 in the low 40 bits of its
+    * second 64-bit word (agx_pbe_agx3_2d_pack()). */
+   nir_def *pbe_word1 = nir_pack_64_2x32_split(
+      b, nir_channel(b, pbe_words, 2), nir_channel(b, pbe_words, 3));
+   nir_def *base = nir_ishl_imm(
+      b, nir_iand_imm(b, pbe_word1, UINT64_C(0xffffffffff)), 4);
+   nir_def *bsz = format == PIPE_FORMAT_NONE
+                     ? memory_image_blocksize_from_channels(b, pbe_ch)
+                     : nir_imm_int(b, util_format_get_blocksize(format));
+   nir_def *win_addr =
+      nir_iadd(b, base, nir_imul(b, nir_u2u64(b, index), nir_u2u64(b, bsz)));
+   nir_push_else(b, NULL);
+   nir_def *tex_addr = nir_bindless_image_texel_address(
+      b, 64, pbe, intr->src[1].ssa, sample, .image_dim = dim,
+      .image_array = array, .format = format, .access = access);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, win_addr, tex_addr);
+}
+
+static void
+load_2d_image_as_array(nir_builder *b, nir_intrinsic_instr *intr);
 
 static void
 lower_image_load_from_memory(nir_builder *b, nir_intrinsic_instr *intr,
@@ -1057,45 +1376,155 @@ lower_image_load_from_memory(nir_builder *b, nir_intrinsic_instr *intr,
       hk_storage_image_descriptor_layout(ctx->descriptor_generation);
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
    const bool array = nir_intrinsic_image_array(intr);
-   const unsigned coord_comps =
-      glsl_get_sampler_dim_coordinate_components(dim) + (array ? 1 : 0);
-   const unsigned channels = util_format_get_nr_components(format);
-   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   const unsigned coord_comps = nir_image_intrinsic_coord_components(intr);
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   nir_variable *var = nir_intrinsic_get_var(intr, 0);
+   const enum gl_access_qualifier access =
+      nir_intrinsic_access(intr) | (var ? var->data.access : 0);
+   const nir_alu_type base_type =
+      nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr));
+   const unsigned dest_bit_size = intr->def.bit_size;
+   const unsigned num_components = intr->def.num_components;
 
    nir_def *pbe = load_image_handle(b, ctx, intr->src[0], native.pbe);
    nir_def *texture = load_image_handle(b, ctx, intr->src[0], native.texture);
    nir_def *coord = nir_trim_vector(b, intr->src[1].ssa, coord_comps);
+   nir_def *sample =
+      dim == GLSL_SAMPLER_DIM_MS ? intr->src[2].ssa : nir_imm_int(b, 0);
 
-   /* Out-of-bounds texels read as zero, as robust image loads do. */
-   nir_def *size = nir_bindless_image_size(b, coord_comps, 32, texture,
-                                           nir_imm_int(b, 0),
-                                           .image_dim = dim,
-                                           .image_array = array);
-   nir_def *in_bounds = nir_ball(b, nir_ult(b, coord, size));
+   if (format == PIPE_FORMAT_NONE) {
+      nir_def *desc = nir_load_from_texture_handle_agx(b, pbe);
+      nir_def *words = nir_load_global_constant(b, 4, 32, desc, .align_mul = 4);
+      nir_def *pbe_ch = NULL;
+      nir_def *use_mem = agx3_pbe_formatless_supported(
+         b, nir_channel(b, words, 0), nir_channel(b, words, 1),
+         nir_channel(b, words, 3), ctx->descriptor_generation, base_type,
+         &pbe_ch);
+
+      nir_push_if(b, use_mem);
+      struct memory_image_window_info win;
+      nir_def *in_bounds = memory_image_in_bounds(
+         b, deref, texture, coord, dim, array, coord_comps, ctx, &win);
+      /* Robust out-of-bounds loads return (0, 0, 0, 1) for formats without an
+       * alpha channel and (0, 0, 0, 0) for RGBA formats. */
+      nir_def *zero_s = nir_imm_intN_t(b, 0, dest_bit_size);
+      nir_def *one_s = base_type == nir_type_float
+                          ? nir_imm_floatN_t(b, 1.0, dest_bit_size)
+                          : nir_imm_intN_t(b, 1, dest_bit_size);
+      nir_def *has_alpha = nir_ior(
+         b, nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R16G16B16A16),
+         nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R32G32B32A32));
+      nir_def *oob_chans[4] = {
+         zero_s, zero_s, zero_s, nir_bcsel(b, has_alpha, zero_s, one_s),
+      };
+      nir_def *oob = nir_vec(b, oob_chans, num_components);
+
+      nir_push_if(b, in_bounds);
+      nir_def *address = memory_image_texel_address(
+         b, intr, pbe, words, sample, dim, array, PIPE_FORMAT_NONE, pbe_ch,
+         access, &win);
+      b->shader->info.use_lowered_image_to_global = true;
+
+      const enum gl_access_qualifier gaccess =
+         access & (ACCESS_COHERENT | ACCESS_VOLATILE);
+      nir_def *mem_val;
+      nir_push_if(b, nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R16));
+      nir_def *v_r16 = convert_and_pad_memory_texel(
+         b, nir_load_global(b, 1, 16, address, .align_mul = 2, .access = gaccess),
+         1, dest_bit_size, num_components, base_type);
+      nir_push_else(b, NULL);
+      nir_push_if(b, nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R16G16));
+      nir_def *v_rg16 = convert_and_pad_memory_texel(
+         b, nir_load_global(b, 2, 16, address, .align_mul = 4, .access = gaccess),
+         2, dest_bit_size, num_components, base_type);
+      nir_push_else(b, NULL);
+      nir_push_if(b, nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R16G16B16A16));
+      nir_def *v_rgba16 = convert_and_pad_memory_texel(
+         b, nir_load_global(b, 4, 16, address, .align_mul = 8, .access = gaccess),
+         4, dest_bit_size, num_components, base_type);
+      nir_push_else(b, NULL);
+      nir_push_if(b, nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R32));
+      nir_def *v_r32 = convert_and_pad_memory_texel(
+         b, nir_load_global(b, 1, 32, address, .align_mul = 4, .access = gaccess),
+         1, dest_bit_size, num_components, base_type);
+      nir_push_else(b, NULL);
+      nir_push_if(b, nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R32G32));
+      nir_def *v_rg32 = convert_and_pad_memory_texel(
+         b, nir_load_global(b, 2, 32, address, .align_mul = 8, .access = gaccess),
+         2, dest_bit_size, num_components, base_type);
+      nir_push_else(b, NULL);
+      nir_def *v_rgba32 = convert_and_pad_memory_texel(
+         b, nir_load_global(b, 4, 32, address, .align_mul = 16, .access = gaccess),
+         4, dest_bit_size, num_components, base_type);
+      nir_pop_if(b, NULL);
+      mem_val = nir_if_phi(b, v_rg32, v_rgba32);
+      nir_pop_if(b, NULL);
+      mem_val = nir_if_phi(b, v_r32, mem_val);
+      nir_pop_if(b, NULL);
+      mem_val = nir_if_phi(b, v_rgba16, mem_val);
+      nir_pop_if(b, NULL);
+      mem_val = nir_if_phi(b, v_rg16, mem_val);
+      nir_pop_if(b, NULL);
+      mem_val = nir_if_phi(b, v_r16, mem_val);
+
+      nir_pop_if(b, NULL);
+      nir_def *mem_res = nir_if_phi(b, mem_val, oob);
+
+      nir_push_else(b, NULL);
+      nir_intrinsic_instr *fallback =
+         nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+      nir_builder_instr_insert(b, &fallback->instr);
+      if (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9)
+         load_2d_image_as_array(b, fallback);
+      nir_rewrite_image_intrinsic(fallback, texture,
+                                  nir_image_intrinsic_type_bindless);
+      nir_pop_if(b, NULL);
+
+      nir_def_replace(&intr->def, nir_if_phi(b, mem_res, &fallback->def));
+      return;
+   }
+
+   const unsigned channels = util_format_get_nr_components(format);
+   const unsigned mem_bit_size =
+      util_format_get_component_bits(format, UTIL_FORMAT_COLORSPACE_RGB, 0);
+
+   /* Out-of-bounds texels read as zero for present channels (and missing
+    * channels pad to 0, 0, 1 below), as robust image loads do. */
+   struct memory_image_window_info win;
+   nir_def *in_bounds = memory_image_in_bounds(
+      b, deref, texture, coord, dim, array, coord_comps, ctx, &win);
    if (dim == GLSL_SAMPLER_DIM_MS) {
       nir_def *samples = nir_bindless_image_samples(b, 32, texture,
                                                     .image_dim = dim,
                                                     .image_array = array);
       in_bounds = nir_iand(b, in_bounds, nir_ult(b, intr->src[2].ssa, samples));
    }
-   in_bounds = nir_iand(
-      b, in_bounds,
-      agx3_pbe_blocksize_valid(b, pbe, ctx->descriptor_generation,
-                               util_format_get_blocksize(format)));
-   if (intr->def.bit_size == 64) {
+   nir_def *pbe_words = NULL;
+   if (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 ||
+       ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_10) {
+      nir_def *desc = nir_load_from_texture_handle_agx(b, pbe);
+      pbe_words = nir_load_global_constant(b, 4, 32, desc, .align_mul = 4);
+      in_bounds = nir_iand(
+         b, in_bounds,
+         agx3_pbe_words_blocksize_valid(
+            b, nir_channel(b, pbe_words, 0), nir_channel(b, pbe_words, 1),
+            nir_channel(b, pbe_words, 3), ctx->descriptor_generation,
+            util_format_get_blocksize(format)));
+   }
+   if (dest_bit_size == 64) {
       assert(channels == 1);
-      nir_def *zero = nir_imm_zero(b, intr->def.num_components, 64);
+      nir_def *zero = nir_imm_zero(b, num_components, 64);
 
       nir_push_if(b, in_bounds);
-      nir_def *address = nir_bindless_image_texel_address(
-         b, 64, pbe, intr->src[1].ssa, intr->src[2].ssa, .image_dim = dim,
-         .image_array = array, .format = format, .access = access);
+      nir_def *address = memory_image_texel_address(
+         b, intr, pbe, pbe_words, sample, dim, array, format, NULL, access,
+         &win);
       nir_def *val = nir_load_global(b, 1, 64, address, .align_mul = 8,
                                      .access = access & (ACCESS_COHERENT |
                                                          ACCESS_VOLATILE));
       b->shader->info.use_lowered_image_to_global = true;
       nir_def *loaded;
-      if (intr->def.num_components == 1) {
+      if (num_components == 1) {
          loaded = val;
       } else {
          nir_def *chans[4] = {
@@ -1104,7 +1533,7 @@ lower_image_load_from_memory(nir_builder *b, nir_intrinsic_instr *intr,
             nir_imm_int64(b, 0),
             nir_imm_int64(b, 1),
          };
-         loaded = nir_vec(b, chans, intr->def.num_components);
+         loaded = nir_vec(b, chans, num_components);
       }
       nir_pop_if(b, NULL);
 
@@ -1112,35 +1541,23 @@ lower_image_load_from_memory(nir_builder *b, nir_intrinsic_instr *intr,
       return;
    }
 
-   nir_def *zero = nir_imm_zero(b, channels, 32);
+   nir_def *zero = nir_imm_zero(b, channels, mem_bit_size);
 
    nir_push_if(b, in_bounds);
-   nir_def *address = nir_bindless_image_texel_address(
-      b, 64, pbe, intr->src[1].ssa, intr->src[2].ssa, .image_dim = dim,
-      .image_array = array, .format = format, .access = access);
-   nir_def *texel = nir_load_global(b, channels, 32, address, .align_mul = 4,
+   nir_def *address = memory_image_texel_address(
+      b, intr, pbe, pbe_words, sample, dim, array, format, NULL, access, &win);
+   nir_def *texel = nir_load_global(b, channels, mem_bit_size, address,
+                                    .align_mul = util_format_get_blocksize(format),
                                     .access = access & (ACCESS_COHERENT |
                                                         ACCESS_VOLATILE));
    b->shader->info.use_lowered_image_to_global = true;
    nir_pop_if(b, NULL);
    texel = nir_if_phi(b, texel, zero);
 
-   /* Missing channels read as 0, 0, 1. */
-   const bool is_float =
-      nir_alu_type_get_base_type(nir_intrinsic_dest_type(intr)) ==
-      nir_type_float;
-   nir_def *chans[4];
-   for (unsigned c = 0; c < 4; ++c) {
-      if (c < channels)
-         chans[c] = nir_channel(b, texel, c);
-      else if (c == 3)
-         chans[c] = is_float ? nir_imm_float(b, 1.0) : nir_imm_int(b, 1);
-      else
-         chans[c] = nir_imm_int(b, 0);
-   }
-
    nir_def_replace(&intr->def,
-                   nir_vec(b, chans, intr->def.num_components));
+                   convert_and_pad_memory_texel(b, texel, channels,
+                                                dest_bit_size, num_components,
+                                                base_type));
 }
 
 static void
@@ -1152,39 +1569,138 @@ lower_image_store_to_memory(nir_builder *b, nir_intrinsic_instr *intr,
       hk_storage_image_descriptor_layout(ctx->descriptor_generation);
    const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
    const bool array = nir_intrinsic_image_array(intr);
-   const unsigned coord_comps =
-      glsl_get_sampler_dim_coordinate_components(dim) + (array ? 1 : 0);
-   const unsigned channels = util_format_get_nr_components(format);
-   const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+   const unsigned coord_comps = nir_image_intrinsic_coord_components(intr);
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   nir_variable *var = nir_intrinsic_get_var(intr, 0);
+   const enum gl_access_qualifier access =
+      nir_intrinsic_access(intr) | (var ? var->data.access : 0);
+   const nir_alu_type base_type =
+      nir_alu_type_get_base_type(nir_intrinsic_src_type(intr));
 
    nir_def *pbe = load_image_handle(b, ctx, intr->src[0], native.pbe);
    nir_def *texture = load_image_handle(b, ctx, intr->src[0], native.texture);
    nir_def *coord = nir_trim_vector(b, intr->src[1].ssa, coord_comps);
+   nir_def *sample =
+      dim == GLSL_SAMPLER_DIM_MS ? intr->src[2].ssa : nir_imm_int(b, 0);
+
+   if (format == PIPE_FORMAT_NONE) {
+      nir_def *desc = nir_load_from_texture_handle_agx(b, pbe);
+      nir_def *words = nir_load_global_constant(b, 4, 32, desc, .align_mul = 4);
+      nir_def *pbe_ch = NULL;
+      nir_def *use_mem = agx3_pbe_formatless_supported(
+         b, nir_channel(b, words, 0), nir_channel(b, words, 1),
+         nir_channel(b, words, 3), ctx->descriptor_generation, base_type,
+         &pbe_ch);
+
+      nir_push_if(b, use_mem);
+      struct memory_image_window_info win;
+      nir_def *in_bounds = memory_image_in_bounds(
+         b, deref, texture, coord, dim, array, coord_comps, ctx, &win);
+      nir_push_if(b, in_bounds);
+      nir_def *address = memory_image_texel_address(
+         b, intr, pbe, words, sample, dim, array, PIPE_FORMAT_NONE, pbe_ch,
+         access, &win);
+      b->shader->info.use_lowered_image_to_global = true;
+
+      const enum gl_access_qualifier gaccess =
+         access & (ACCESS_COHERENT | ACCESS_VOLATILE | ACCESS_INCLUDE_HELPERS);
+      nir_def *src_val = intr->src[3].ssa;
+
+      nir_push_if(b, nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R16));
+      nir_store_global(b, convert_memory_store_val(b, src_val, 1, 16, base_type),
+                       address, .align_mul = 2, .write_mask = 0x1,
+                       .access = gaccess);
+      nir_push_else(b, NULL);
+      nir_push_if(b, nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R16G16));
+      nir_store_global(b, convert_memory_store_val(b, src_val, 2, 16, base_type),
+                       address, .align_mul = 4, .write_mask = 0x3,
+                       .access = gaccess);
+      nir_push_else(b, NULL);
+      nir_push_if(b, nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R16G16B16A16));
+      nir_store_global(b, convert_memory_store_val(b, src_val, 4, 16, base_type),
+                       address, .align_mul = 8, .write_mask = 0xf,
+                       .access = gaccess);
+      nir_push_else(b, NULL);
+      nir_push_if(b, nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R32));
+      nir_store_global(b, convert_memory_store_val(b, src_val, 1, 32, base_type),
+                       address, .align_mul = 4, .write_mask = 0x1,
+                       .access = gaccess);
+      nir_push_else(b, NULL);
+      nir_push_if(b, nir_ieq_imm(b, pbe_ch, AGX_CHANNELS_R32G32));
+      nir_store_global(b, convert_memory_store_val(b, src_val, 2, 32, base_type),
+                       address, .align_mul = 8, .write_mask = 0x3,
+                       .access = gaccess);
+      nir_push_else(b, NULL);
+      nir_store_global(b, convert_memory_store_val(b, src_val, 4, 32, base_type),
+                       address, .align_mul = 16, .write_mask = 0xf,
+                       .access = gaccess);
+      nir_pop_if(b, NULL);
+      nir_pop_if(b, NULL);
+      nir_pop_if(b, NULL);
+      nir_pop_if(b, NULL);
+      nir_pop_if(b, NULL);
+      nir_pop_if(b, NULL);
+
+      /* Later texture-path reads or cross-die atomics/loads must see the
+       * coherent store. */
+      if (!(access & ACCESS_NON_READABLE))
+         nir_fence_mem_to_tex_agx(b);
+
+      nir_push_else(b, NULL);
+      nir_intrinsic_instr *fallback =
+         nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+      nir_builder_instr_insert(b, &fallback->instr);
+      if (ctx->m5_store_window && win.active) {
+         lower_store_window_emit(b, fallback, pbe, NULL, deref, ctx, false,
+                                 false, false, false,
+                                 dim == GLSL_SAMPLER_DIM_1D,
+                                 HK_STORE_WINDOW_MASK);
+      } else {
+         nir_rewrite_image_intrinsic(fallback, pbe,
+                                     nir_image_intrinsic_type_bindless);
+      }
+      nir_pop_if(b, NULL);
+
+      nir_instr_remove(&intr->instr);
+      return;
+   }
+
+   const unsigned channels = util_format_get_nr_components(format);
+   const unsigned mem_bit_size =
+      util_format_get_component_bits(format, UTIL_FORMAT_COLORSPACE_RGB, 0);
 
    /* Out-of-bounds stores are dropped, as robust image stores are. */
-   nir_def *size = nir_bindless_image_size(b, coord_comps, 32, texture,
-                                           nir_imm_int(b, 0),
-                                           .image_dim = dim,
-                                           .image_array = array);
-   nir_def *in_bounds = nir_ball(b, nir_ult(b, coord, size));
+   struct memory_image_window_info win;
+   nir_def *in_bounds = memory_image_in_bounds(
+      b, deref, texture, coord, dim, array, coord_comps, ctx, &win);
    if (dim == GLSL_SAMPLER_DIM_MS) {
       nir_def *samples = nir_bindless_image_samples(b, 32, texture,
                                                     .image_dim = dim,
                                                     .image_array = array);
       in_bounds = nir_iand(b, in_bounds, nir_ult(b, intr->src[2].ssa, samples));
    }
-   in_bounds = nir_iand(
-      b, in_bounds,
-      agx3_pbe_blocksize_valid(b, pbe, ctx->descriptor_generation,
-                               util_format_get_blocksize(format)));
+   nir_def *pbe_words = NULL;
+   if (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 ||
+       ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_10) {
+      nir_def *desc = nir_load_from_texture_handle_agx(b, pbe);
+      pbe_words = nir_load_global_constant(b, 4, 32, desc, .align_mul = 4);
+      in_bounds = nir_iand(
+         b, in_bounds,
+         agx3_pbe_words_blocksize_valid(
+            b, nir_channel(b, pbe_words, 0), nir_channel(b, pbe_words, 1),
+            nir_channel(b, pbe_words, 3), ctx->descriptor_generation,
+            util_format_get_blocksize(format)));
+   }
    nir_push_if(b, in_bounds);
-   nir_def *address = nir_bindless_image_texel_address(
-      b, 64, pbe, intr->src[1].ssa, intr->src[2].ssa, .image_dim = dim,
-      .image_array = array, .format = format, .access = access);
-   nir_store_global(b, nir_trim_vector(b, intr->src[3].ssa, channels),
-                    address, .align_mul = nir_src_bit_size(intr->src[3]) / 8,
+   nir_def *address = memory_image_texel_address(
+      b, intr, pbe, pbe_words, sample, dim, array, format, NULL, access, &win);
+   nir_def *val = convert_memory_store_val(b, intr->src[3].ssa, channels,
+                                           mem_bit_size, base_type);
+   nir_store_global(b, val, address,
+                    .align_mul = util_format_get_blocksize(format),
                     .write_mask = BITFIELD_MASK(channels),
-                    .access = access & (ACCESS_COHERENT | ACCESS_VOLATILE));
+                    .access = access & (ACCESS_COHERENT | ACCESS_VOLATILE |
+                                        ACCESS_INCLUDE_HELPERS));
    b->shader->info.use_lowered_image_to_global = true;
    nir_pop_if(b, NULL);
 
@@ -1196,19 +1712,22 @@ lower_image_store_to_memory(nir_builder *b, nir_intrinsic_instr *intr,
    nir_instr_remove(&intr->instr);
 }
 
-/* Interleave the low 16 bits of v with zeros: bit i moves to bit 2i. */
+/* Interleave two 8-bit in-tile coordinates (x, y in [0..255]) into a 16-bit
+ * Morton offset in 3 parallel SWAR stages. Every AGX tile fits inside a 16 KiB
+ * page (tile_w, tile_h <= 128), so both offsets fit in 7 bits. */
 static nir_def *
-spread_bits_16(nir_builder *b, nir_def *v)
+morton_within_tile_8(nir_builder *b, nir_def *offs_x, nir_def *offs_y)
 {
-   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 8)), 0x00ff00ff);
-   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 4)), 0x0f0f0f0f);
-   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 2)), 0x33333333);
-   v = nir_iand_imm(b, nir_ior(b, v, nir_ishl_imm(b, v, 1)), 0x55555555);
-   return v;
+   nir_def *xy = nir_ior(b, offs_x, nir_ishl_imm(b, offs_y, 16));
+   xy = nir_iand_imm(b, nir_ior(b, xy, nir_ishl_imm(b, xy, 4)), 0x0f0f0f0f);
+   xy = nir_iand_imm(b, nir_ior(b, xy, nir_ishl_imm(b, xy, 2)), 0x33333333);
+   xy = nir_iand_imm(b, nir_ior(b, xy, nir_ishl_imm(b, xy, 1)), 0x55555555);
+   return nir_iand_imm(b, nir_ior(b, xy, nir_ushr_imm(b, xy, 15)), 0xffff);
 }
 
 /*
- * The M5 and M5 Pro (G17G, G17S) store to a layer of an array as a 3D store,
+ * M5 parts without native layer operands (G17G, G17D; !agx_chip_m5_layer_operand)
+ * store to a layer of an array as a 3D store,
  * which addresses at most HK_M5_STORE_MAX_SLICES slices. When a storage
  * view's level needs more, its PBE is a linear window over that level of
  * every layer of the view, and the descriptor's store window record says so
@@ -1229,53 +1748,106 @@ spread_bits_16(nir_builder *b, nir_def *v)
  * them for an application storage view (meta copies take the tiled or
  * graphics paths), and a window PBE would take them as linear.
  */
-static bool
-lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
-                      const struct lower_descriptors_ctx *ctx)
+static void
+emit_store_window_2d_store(nir_builder *b, nir_intrinsic_instr *intr,
+                           nir_def *pbe, nir_def *x, nir_def *y, nir_def *z,
+                           bool post_desc)
 {
-   if (!ctx->m5_store_window)
-      return false;
+   /* A HK_M5_STORE_2D view always has layers == 1 and a native Gen10 2D PBE
+    * which hardware-bounds-checks 32-bit (x, y) coordinates. Only the layer
+    * coordinate needs a software z == 0 guard. */
+   nir_push_if(b, nir_ieq_imm(b, z, 0));
+   {
+      nir_def *window_coord =
+         nir_vec4(b, x, y, nir_imm_int(b, 0), nir_imm_int(b, 0));
+      nir_intrinsic_instr *store =
+         nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+      nir_builder_instr_insert(b, &store->instr);
+      if (!post_desc)
+         nir_rewrite_image_intrinsic(store, pbe,
+                                     nir_image_intrinsic_type_bindless);
+      nir_src_rewrite(&store->src[1], window_coord);
+      nir_intrinsic_set_image_dim(store, GLSL_SAMPLER_DIM_2D);
+      nir_intrinsic_set_image_array(store, false);
+   }
+   nir_pop_if(b, NULL);
+}
 
-   const bool atomic_rmw = intr->intrinsic == nir_intrinsic_image_deref_atomic ||
-                           intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
-   const bool atomic_load64 =
-      intr->intrinsic == nir_intrinsic_image_deref_load &&
-      (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
-      intr->def.bit_size == 64;
-   const bool atomic_store64 =
-      intr->intrinsic == nir_intrinsic_image_deref_store &&
-      (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
-      nir_src_bit_size(intr->src[3]) == 64;
+static nir_def *
+emit_store_window_morton_index(nir_builder *b, nir_def *x, nir_def *y,
+                               nir_def *z, nir_def *width, nir_def *tiles,
+                               nir_def *layer_stride_el)
+{
+   nir_def *tile_w =
+      nir_ishl(b, nir_imm_int(b, 1), nir_iand_imm(b, tiles, 0xf));
+   nir_def *tile_h =
+      nir_ishl(b, nir_imm_int(b, 1), nir_ubitfield_extract_imm(b, tiles, 4, 4));
+   nir_def *mask_w = nir_iadd_imm(b, tile_w, -1);
+   nir_def *mask_h = nir_iadd_imm(b, tile_h, -1);
+   nir_def *aligned_width =
+      nir_iand(b, nir_iadd(b, width, mask_w), nir_inot(b, mask_w));
+   nir_def *within =
+      morton_within_tile_8(b, nir_iand(b, x, mask_w), nir_iand(b, y, mask_h));
+   nir_def *index = nir_iadd(
+      b, nir_imul(b, nir_iand(b, y, nir_inot(b, mask_h)), aligned_width),
+      nir_iadd(b, nir_imul(b, nir_iand(b, x, nir_inot(b, mask_w)), tile_h),
+               within));
+   return nir_iadd(b, index, nir_imul(b, z, layer_stride_el));
+}
+
+static void
+lower_store_window_emit(nir_builder *b, nir_intrinsic_instr *intr,
+                           nir_def *pbe, nir_def *pbe_addr,
+                           nir_deref_instr *deref,
+                           const struct lower_descriptors_ctx *ctx,
+                           bool post_desc, bool atomic_rmw, bool atomic_load64,
+                           bool atomic_store64, bool is_1d, uint8_t active_mask)
+{
    const bool atomic = atomic_rmw || atomic_load64 || atomic_store64;
    const bool has_result = atomic_rmw || atomic_load64;
-   if (intr->intrinsic != nir_intrinsic_image_deref_store && !atomic)
-      return false;
-
-   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
-   const bool is_1d = dim == GLSL_SAMPLER_DIM_1D;
-   if (dim != GLSL_SAMPLER_DIM_CUBE &&
-       !(nir_intrinsic_image_array(intr) &&
-         (is_1d || dim == GLSL_SAMPLER_DIM_2D)))
-      return false;
-
-   uint32_t set, binding;
-   nir_def *unused_index;
-   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
-   get_resource_deref_binding(b, deref, &set, &binding, &unused_index);
-   if (get_binding_layout(set, binding, ctx)->stride <
-       HK_M5_STORE_WINDOW_OFFSET + HK_M5_STORE_WINDOW_SIZE)
-      return false;
-
    const struct hk_storage_image_descriptor_layout native =
-      hk_storage_image_descriptor_layout(ctx->descriptor_generation);
-   nir_def *pbe = load_image_handle(b, ctx, intr->src[0], native.pbe);
-   nir_def *window = load_resource_deref_desc(
-      b, 4, 32, deref, HK_M5_STORE_WINDOW_OFFSET, ctx);
+      hk_storage_image_descriptor_layout(AGX_DESCRIPTOR_GENERATION_10);
 
    nir_def *coord = intr->src[1].ssa;
    nir_def *x = nir_channel(b, coord, 0);
    nir_def *y = is_1d ? nir_imm_int(b, 0) : nir_channel(b, coord, 1);
    nir_def *z = nir_channel(b, coord, is_1d ? 1 : 2);
+
+   if (!atomic && !(active_mask & HK_STORE_WINDOW_TILED)) {
+      /* 2D-only mode: no tiled linear store windows exist on the device, only
+       * one-layer compressed 2D PBE views (HK_M5_STORE_2D). A single scalar
+       * load of word 3 (layers) selects the 2D redirect with zero Morton
+       * arithmetic. */
+      assert(post_desc && pbe_addr);
+      nir_def *layers = nir_load_global_constant(
+         b, 1, 32,
+         nir_iadd_imm(b, pbe_addr,
+                      HK_M5_STORE_WINDOW_OFFSET + 12 - native.pbe),
+         .align_mul = 4);
+      nir_push_if(b, nir_ine_imm(b, layers, 0));
+      {
+         emit_store_window_2d_store(b, intr, pbe, x, y, z, true);
+      }
+      nir_push_else(b, NULL);
+      {
+         nir_intrinsic_instr *native_op =
+            nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
+         nir_builder_instr_insert(b, &native_op->instr);
+      }
+      nir_pop_if(b, NULL);
+      nir_instr_remove(&intr->instr);
+      return;
+   }
+
+   nir_def *window =
+      post_desc
+         ? nir_load_global_constant(
+              b, 4, 32,
+              nir_iadd_imm(b, pbe_addr,
+                           HK_M5_STORE_WINDOW_OFFSET - native.pbe),
+              .align_mul = 4)
+         : load_resource_deref_desc(b, 4, 32, deref, HK_M5_STORE_WINDOW_OFFSET,
+                                    ctx);
 
    nir_def *layer_stride_el = nir_channel(b, window, 0);
    nir_def *layers = nir_channel(b, window, 3);
@@ -1286,47 +1858,67 @@ lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
       nir_def *size = nir_channel(b, window, 2);
       nir_def *width = nir_iand_imm(b, size, 0xffff);
       nir_def *height = nir_ushr_imm(b, size, 16);
-      nir_def *in_bounds =
-         nir_iand(b, nir_iand(b, nir_ult(b, x, width), nir_ult(b, y, height)),
-                  nir_ult(b, z, layers));
-      /* Window atomics bypass bindless image atomic lowering. Check the
-       * linear PBE against the byte stride used for the global address.
-       */
-      const unsigned blocksize_B =
-         atomic_rmw ? intr->def.bit_size / 8 : (atomic ? 8 : 0);
-      nir_def *desc = NULL;
-      if (atomic) {
-         desc = load_resource_deref_desc(b, 4, 32, deref, native.pbe, ctx);
+
+      if (!atomic) {
+         /* Branch on HK_M5_STORE_2D before Morton twiddling so one-layer
+          * compressed 2D_ARRAY views never pay for tiled-window address math
+          * even when tiled windows also exist on the device. */
+         nir_push_if(b, nir_test_mask(b, tiles, HK_M5_STORE_2D));
+         {
+            emit_store_window_2d_store(b, intr, pbe, x, y, z, post_desc);
+         }
+         nir_push_else(b, NULL);
+         {
+            nir_def *in_bounds = nir_iand(
+               b, nir_iand(b, nir_ult(b, x, width), nir_ult(b, y, height)),
+               nir_ult(b, z, layers));
+            nir_push_if(b, in_bounds);
+            {
+               nir_def *index = emit_store_window_morton_index(
+                  b, x, y, z, width, tiles, layer_stride_el);
+               nir_def *window_coord = nir_vec4(
+                  b, nir_iand_imm(b, index, HK_M5_STORE_WINDOW_WIDTH - 1),
+                  nir_ushr_imm(b, index,
+                               util_logbase2(HK_M5_STORE_WINDOW_WIDTH)),
+                  nir_imm_int(b, 0), nir_imm_int(b, 0));
+               nir_intrinsic_instr *store = nir_instr_as_intrinsic(
+                  nir_instr_clone(b->shader, &intr->instr));
+               nir_builder_instr_insert(b, &store->instr);
+               if (!post_desc)
+                  nir_rewrite_image_intrinsic(
+                     store, pbe, nir_image_intrinsic_type_bindless);
+               nir_src_rewrite(&store->src[1], window_coord);
+               nir_intrinsic_set_image_dim(store, GLSL_SAMPLER_DIM_2D);
+               nir_intrinsic_set_image_array(store, false);
+            }
+            nir_pop_if(b, NULL);
+         }
+         nir_pop_if(b, NULL);
+      } else {
+         nir_def *in_bounds = nir_iand(
+            b, nir_iand(b, nir_ult(b, x, width), nir_ult(b, y, height)),
+            nir_ult(b, z, layers));
+         /* Window atomics bypass bindless image atomic lowering. Check the
+          * linear PBE against the byte stride used for the global address.
+          */
+         const unsigned blocksize_B =
+            atomic_rmw ? intr->def.bit_size / 8 : 8;
+         nir_def *desc =
+            post_desc
+               ? nir_load_global_constant(b, 4, 32, pbe_addr, .align_mul = 4)
+               : load_resource_deref_desc(b, 4, 32, deref, native.pbe, ctx);
          nir_def *valid = agx3_pbe_words_blocksize_valid(
-            b, nir_channel(b, desc, 0), nir_channel(b, desc, 3),
-            blocksize_B);
+            b, nir_channel(b, desc, 0), nir_channel(b, desc, 1),
+            nir_channel(b, desc, 3), AGX_DESCRIPTOR_GENERATION_10, blocksize_B);
          in_bounds = nir_iand(b, in_bounds, valid);
-      }
-      nir_def *zero =
-         has_result ? nir_imm_zero(b, intr->def.num_components,
-                                   intr->def.bit_size)
-                    : NULL;
+         nir_def *zero =
+            has_result ? nir_imm_zero(b, intr->def.num_components,
+                                      intr->def.bit_size)
+                       : NULL;
 
-      nir_push_if(b, in_bounds);
-      nir_def *tile_w = nir_ishl(b, nir_imm_int(b, 1),
-                                 nir_iand_imm(b, tiles, 0xf));
-      nir_def *tile_h = nir_ishl(b, nir_imm_int(b, 1),
-                                 nir_ubitfield_extract_imm(b, tiles, 4, 4));
-      nir_def *mask_w = nir_iadd_imm(b, tile_w, -1);
-      nir_def *mask_h = nir_iadd_imm(b, tile_h, -1);
-      nir_def *aligned_width =
-         nir_iand(b, nir_iadd(b, width, mask_w), nir_inot(b, mask_w));
-      nir_def *within =
-         nir_ior(b, spread_bits_16(b, nir_iand(b, x, mask_w)),
-                 nir_ishl_imm(b, spread_bits_16(b, nir_iand(b, y, mask_h)), 1));
-      nir_def *index = nir_iadd(
-         b, nir_imul(b, nir_iand(b, y, nir_inot(b, mask_h)), aligned_width),
-         nir_iadd(b, nir_imul(b, nir_iand(b, x, nir_inot(b, mask_w)), tile_h),
-                  within));
-      index = nir_iadd(b, index, nir_imul(b, z, layer_stride_el));
-
-      nir_def *in_window = NULL;
-      if (atomic) {
+         nir_push_if(b, in_bounds);
+         nir_def *index = emit_store_window_morton_index(
+            b, x, y, z, width, tiles, layer_stride_el);
          /* The linear PBE keeps its address >> 4 in the low 40 bits of its
           * second 64-bit word (agx_pbe_agx3_2d_pack()). */
          nir_def *pbe_word1 = nir_pack_64_2x32_split(
@@ -1336,6 +1928,7 @@ lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
          nir_def *address = nir_iadd(
             b, base, nir_imul_imm(b, nir_u2u64(b, index), blocksize_B));
          const enum gl_access_qualifier access = nir_intrinsic_access(intr);
+         nir_def *in_window = NULL;
          if (atomic_load64) {
             nir_def *val = nir_load_global(b, 1, 64, address, .align_mul = 8,
                                            .access = access);
@@ -1360,7 +1953,8 @@ lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
          } else {
             const unsigned bit_size = intr->def.bit_size;
             const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
-            if (intr->intrinsic == nir_intrinsic_image_deref_atomic_swap) {
+            if (intr->intrinsic == nir_intrinsic_image_deref_atomic_swap ||
+                intr->intrinsic == nir_intrinsic_bindless_image_atomic_swap) {
                in_window = nir_global_atomic_swap(
                   b, bit_size, address, intr->src[3].ssa, intr->src[4].ssa,
                   .atomic_op = op, .access = access);
@@ -1375,35 +1969,18 @@ lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
             if (!(access & ACCESS_NON_READABLE))
                nir_fence_mem_to_tex_agx(b);
          }
-      } else {
-         nir_def *store_2d = nir_test_mask(b, tiles, HK_M5_STORE_2D);
-         nir_def *window_coord = nir_vec4(
-            b,
-            nir_bcsel(b, store_2d, x,
-                      nir_iand_imm(b, index, HK_M5_STORE_WINDOW_WIDTH - 1)),
-            nir_bcsel(b, store_2d, y,
-                      nir_ushr_imm(b, index,
-                                   util_logbase2(HK_M5_STORE_WINDOW_WIDTH))),
-            nir_imm_int(b, 0), nir_imm_int(b, 0));
-         nir_intrinsic_instr *store =
-            nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
-         nir_builder_instr_insert(b, &store->instr);
-         nir_rewrite_image_intrinsic(store, pbe,
-                                     nir_image_intrinsic_type_bindless);
-         nir_src_rewrite(&store->src[1], window_coord);
-         nir_intrinsic_set_image_dim(store, GLSL_SAMPLER_DIM_2D);
-         nir_intrinsic_set_image_array(store, false);
+         nir_pop_if(b, NULL);
+         if (has_result)
+            window_result = nir_if_phi(b, in_window, zero);
       }
-      nir_pop_if(b, NULL);
-      if (has_result)
-         window_result = nir_if_phi(b, in_window, zero);
    }
    nir_push_else(b, NULL);
    nir_intrinsic_instr *native_op =
       nir_instr_as_intrinsic(nir_instr_clone(b->shader, &intr->instr));
    nir_builder_instr_insert(b, &native_op->instr);
-   nir_rewrite_image_intrinsic(native_op, pbe,
-                               nir_image_intrinsic_type_bindless);
+   if (!post_desc)
+      nir_rewrite_image_intrinsic(native_op, pbe,
+                                  nir_image_intrinsic_type_bindless);
    nir_pop_if(b, NULL);
 
    if (has_result) {
@@ -1412,7 +1989,71 @@ lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
    } else {
       nir_instr_remove(&intr->instr);
    }
+}
+
+static bool
+lower_m5_store_window(nir_builder *b, nir_intrinsic_instr *intr,
+                      const struct lower_descriptors_ctx *ctx)
+{
+   if (!ctx->m5_store_window)
+      return false;
+
+   const bool atomic_rmw = intr->intrinsic == nir_intrinsic_image_deref_atomic ||
+                           intr->intrinsic == nir_intrinsic_image_deref_atomic_swap;
+   const bool atomic_load64 =
+      intr->intrinsic == nir_intrinsic_image_deref_load &&
+      (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+      intr->def.bit_size == 64;
+   const bool atomic_store64 =
+      intr->intrinsic == nir_intrinsic_image_deref_store &&
+      (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+      nir_src_bit_size(intr->src[3]) == 64;
+   const bool atomic = atomic_rmw || atomic_load64 || atomic_store64;
+   if (intr->intrinsic != nir_intrinsic_image_deref_store && !atomic)
+      return false;
+
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   const bool is_1d = dim == GLSL_SAMPLER_DIM_1D;
+   if (dim != GLSL_SAMPLER_DIM_CUBE &&
+       !(nir_intrinsic_image_array(intr) &&
+         (is_1d || dim == GLSL_SAMPLER_DIM_2D)))
+      return false;
+
+   uint32_t set, binding;
+   nir_def *unused_index;
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   get_resource_deref_binding(b, deref, &set, &binding, &unused_index);
+   if (get_binding_layout(set, binding, ctx)->stride <
+       HK_M5_STORE_WINDOW_OFFSET + HK_M5_STORE_WINDOW_SIZE)
+      return false;
+
+   const struct hk_storage_image_descriptor_layout native =
+      hk_storage_image_descriptor_layout(ctx->descriptor_generation);
+   nir_def *pbe = load_image_handle(b, ctx, intr->src[0], native.pbe);
+   lower_store_window_emit(b, intr, pbe, NULL, deref, ctx, false,
+                              atomic_rmw, atomic_load64, atomic_store64, is_1d,
+                              HK_STORE_WINDOW_MASK);
    return true;
+}
+
+/* Gen9 reads the coordinates of a load according to the dimension in the
+ * descriptor: a 2D load of a 2D array, or the reverse, fetches texel (0, 0).
+ * D3D binds either view type to either declaration, so hk_image_view.c
+ * describes every 2D storage view as a 2D array and a 2D load reads layer 0. */
+static void
+load_2d_image_as_array(nir_builder *b, nir_intrinsic_instr *intr)
+{
+   const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+   if ((dim != GLSL_SAMPLER_DIM_1D && dim != GLSL_SAMPLER_DIM_2D) ||
+       nir_intrinsic_image_array(intr))
+      return;
+
+   const unsigned layer = nir_image_intrinsic_coord_components(intr);
+   nir_def *coord = intr->src[1].ssa;
+   nir_src_rewrite(&intr->src[1],
+                   nir_vector_insert_imm(
+                      b, coord, nir_imm_zero(b, 1, coord->bit_size), layer));
+   nir_intrinsic_set_image_array(intr, true);
 }
 
 static bool
@@ -1420,9 +2061,6 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
                    const struct lower_descriptors_ctx *ctx)
 {
    b->cursor = nir_before_instr(&intr->instr);
-
-   if (lower_m5_store_window(b, intr, ctx))
-      return true;
 
    enum pipe_format memory_format;
    if (image_access_needs_memory_path(intr, ctx, &memory_format)) {
@@ -1432,6 +2070,9 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
          lower_image_store_to_memory(b, intr, memory_format, ctx);
       return true;
    }
+
+   if (lower_m5_store_window(b, intr, ctx))
+      return true;
 
    /* Reads and queries use the texture descriptor; writes and atomics PBE. */
    const struct hk_storage_image_descriptor_layout native =
@@ -1453,6 +2094,11 @@ lower_image_intrin(nir_builder *b, nir_intrinsic_instr *intr,
       offs = native.pbe;
    } else {
       offs = native.texture;
+
+      if (ctx->descriptor_generation == AGX_DESCRIPTOR_GENERATION_9 &&
+          (intr->intrinsic == nir_intrinsic_image_deref_load ||
+           intr->intrinsic == nir_intrinsic_image_deref_sparse_load))
+         load_2d_image_as_array(b, intr);
    }
 
    nir_rewrite_image_intrinsic(intr,
@@ -1709,6 +2355,15 @@ lower_uvs_index(nir_builder *b, nir_intrinsic_instr *intrin, void *data)
          load_root(b, 1, 32,
                    nir_imm_int(b, hk_root_descriptor_offset(draw.line_stipple_recip)),
                    4));
+      return true;
+
+   case nir_intrinsic_load_discard_rects_agx:
+      b->cursor = nir_instr_remove(&intrin->instr);
+      nir_def_rewrite_uses(
+         &intrin->def,
+         load_root(b, 1, 64,
+                   nir_imm_int(b, hk_root_descriptor_offset(draw.discard_rects)),
+                   8));
       return true;
 
    default:
@@ -2423,7 +3078,7 @@ lower_tex_impl(nir_builder *b, nir_tex_instr *tex,
       if (clamp_to_0) {
          offs = native.clamp_0_sampler_index;
       } else if (clamp_to_1_alt) {
-         offs = native.lod_bias;
+         offs = ctx->sampler_has_lod_bias ? native.lod_bias : native.min_lod;
       }
 
       if ((ctx->descriptor_generation == 9 ||
@@ -2887,10 +3542,45 @@ collect_sparse_guarded_stores(nir_shader *nir, struct set *stores)
       nir_foreach_function_impl(impl, nir) {
          nir_foreach_block(block, impl) {
             nir_foreach_instr(instr, block) {
+               /* A uniform texel buffer fetch can alias any storage buffer in
+                * the shader, so guard SSBO stores when the shader also reads a
+                * texel buffer (matching shader_has_sparse_buffer_reads()). */
+               if (pass == 0 && instr->type == nir_instr_type_tex) {
+                  if (nir_instr_as_tex(instr)->sampler_dim ==
+                      GLSL_SAMPLER_DIM_BUF)
+                     read_unknown = true;
+                  continue;
+               }
                if (instr->type != nir_instr_type_intrinsic)
                   continue;
 
                nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (pass == 0) {
+                  switch (intr->intrinsic) {
+                  case nir_intrinsic_image_deref_load:
+                  case nir_intrinsic_image_deref_sparse_load:
+                  case nir_intrinsic_image_deref_atomic:
+                  case nir_intrinsic_image_deref_atomic_swap: {
+                     const nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+                     if (d) {
+                        const struct glsl_type *t = glsl_without_array(d->type);
+                        if (glsl_type_is_image(t) &&
+                            glsl_get_sampler_dim(t) == GLSL_SAMPLER_DIM_BUF)
+                           read_unknown = true;
+                     }
+                     continue;
+                  }
+                  case nir_intrinsic_bindless_image_load:
+                  case nir_intrinsic_bindless_image_sparse_load:
+                  case nir_intrinsic_bindless_image_atomic:
+                  case nir_intrinsic_bindless_image_atomic_swap:
+                     if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_BUF)
+                        read_unknown = true;
+                     continue;
+                  default:
+                     break;
+                  }
+               }
                const bool load =
                   intr->intrinsic == nir_intrinsic_load_deref ||
                   intr->intrinsic == nir_intrinsic_load_deref_block_intel ||
@@ -3022,28 +3712,31 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
             : nir_channel(b, addr, storage_address_has_map(ctx) ? 4 : 3);
       nir_def *has_map = nir_ine_imm(b, map_page, 0);
 
-      /* Ordinary buffers have no residency map. Keep their loads on the
-       * direct path instead of executing the sparse address translation and
-       * reading the zero page for every access. */
+      /* Ordinary buffers have no residency map. Keep their accesses on the
+       * direct path via a dont_flatten guard and do not mark the map header or
+       * bitmap loads ACCESS_CAN_SPECULATE: conditional simplification folds
+       * `has_map` to true inside the branch, so ACCESS_CAN_SPECULATE would let
+       * preamble/LICM hoist a raw `map_page << 14` load (VA 0x0 for ordinary
+       * buffers) out of the branch. Without ACCESS_CAN_SPECULATE, uniform
+       * top-level checks still hoist inside a reconstructed `if (has_map)`. */
       nir_if *map_if = nir_push_if(b, has_map);
+      map_if->control = nir_selection_control_dont_flatten;
       nir_def *map_base =
          nir_ishl_imm(b, nir_u2u64(b, map_page), 14);
-      nir_def *safe_map_base = nir_bcsel(
-         b, has_map, map_base, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
       nir_def *resource_base = nir_load_global_constant(
          b, 1, 64,
-         nir_iadd_imm(b, safe_map_base,
+         nir_iadd_imm(b, map_base,
                       offsetof(struct hk_sparse_buffer_map_header,
                                resource_base)),
          .align_mul = alignof(uint64_t),
-         .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+         .access = ACCESS_CAN_REORDER);
       nir_def *page_count = nir_load_global_constant(
          b, 1, 32,
-         nir_iadd_imm(b, safe_map_base,
+         nir_iadd_imm(b, map_base,
                       offsetof(struct hk_sparse_buffer_map_header,
                                page_count)),
          .align_mul = alignof(uint32_t),
-         .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+         .access = ACCESS_CAN_REORDER);
       nir_def *cur_addr =
          storage_address_is_64bit(ctx)
             ? nir_vector_insert_imm(b, addr, nir_imm_int64(b, 0), 3)
@@ -3064,17 +3757,25 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
       nir_def *resource_offset = nir_isub(b, access_addr, resource_base);
       nir_def *page = nir_ushr_imm(b, resource_offset, 14);
       nir_def *page_in_range = nir_ult(b, page, nir_u2u64(b, page_count));
-      nir_def *valid_map = nir_iand(b, has_map, page_in_range);
-      nir_def *word = nir_ushr_imm(b, page, 5);
-      nir_def *map_addr = nir_iadd_imm(
-         b, nir_iadd(b, map_base,
-                     nir_imul_imm(b, word, sizeof(uint32_t))),
-         sizeof(struct hk_sparse_buffer_map_header));
+      /* When page_in_range holds, page < page_count <= UINT32_MAX fits in
+       * 32 bits, so ((page32 >> 5) + header_words) << 2 fits in 30 bits
+       * (<= 0x2000000c) with no 64-bit shift or carry, and avoids hoisting a
+       * separate 64-bit map_base + header add (with carry) per sparse buffer
+       * into @preamble. */
+      static_assert((sizeof(struct hk_sparse_buffer_map_header) % 4) == 0 &&
+                       sizeof(struct hk_sparse_buffer_map_header) <= 64,
+                    "bitmap header offset fits in 32-bit word offset");
+      nir_def *page32 = nir_u2u32(b, page);
+      nir_def *word_idx = nir_iadd_imm(
+         b, nir_ushr_imm(b, page32, 5),
+         sizeof(struct hk_sparse_buffer_map_header) / 4);
+      nir_def *map_addr =
+         nir_iadd(b, map_base, nir_u2u64(b, nir_ishl_imm(b, word_idx, 2)));
       nir_def *safe_map_addr = nir_bcsel(
-         b, valid_map, map_addr, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
+         b, page_in_range, map_addr, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS));
       nir_def *resident_word = nir_load_global_constant(
          b, 1, 32, safe_map_addr, .align_mul = sizeof(uint32_t),
-         .access = ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
+         .access = ACCESS_CAN_REORDER);
       /* A variable MASK, not `(word >> (page & 31)) & 1`: that shape folds
        * into a one-bit ubitfield_extract whose offset never gets AGX's shift
        * mask back, so a buffer past the first bitmap word (512 KB) reads its
@@ -3082,11 +3783,8 @@ lower_sparse_buffer_deref(nir_builder *b, nir_intrinsic_instr *intr,
        * agx_nir_lower_texture.c's lower_sparse_buffer_texture(). */
       nir_def *resident_bit = nir_iand(
          b, resident_word,
-         nir_ishl(b, nir_imm_int(b, 1),
-                  nir_iand_imm(b, nir_u2u32(b, page), 31)));
-      resident = nir_ior(
-         b, nir_inot(b, has_map),
-         nir_iand(b, page_in_range, nir_ine_imm(b, resident_bit, 0)));
+         nir_ishl(b, nir_imm_int(b, 1), nir_iand_imm(b, page32, 31)));
+      resident = nir_iand(b, page_in_range, nir_ine_imm(b, resident_bit, 0));
 
       if (is_load) {
          nir_def *zero_base = nir_ior_imm(b, base, ctx->sparse_ro_offset);
@@ -3335,6 +4033,96 @@ hk_nir_lower_sparse_ssbo_derefs(nir_shader *nir,
 
    if (ctx.sparse_guarded_stores)
       _mesa_set_destroy(ctx.sparse_guarded_stores, NULL);
+
+   return progress;
+}
+
+/* Post-descriptor M5 store-window lowering (G17G/G17D; G17S/G17C use native
+ * layer operands and never call this). Runs in hk_lower_nir_post_tex() right before
+ * agx_nir_lower_texture_with_buffer_metadata() so layered storage-image
+ * shaders can compile with zero store-window overhead when active_mask == 0,
+ * a 2-instruction 2D store redirect when only HK_STORE_WINDOW_2D views
+ * exist (leaving atomics completely untouched), and full tiled-window lowering
+ * only if a >HK_M5_STORE_MAX_SLICES tiled view is created. */
+bool
+hk_nir_lower_store_window_post_desc(nir_shader *nir, uint8_t active_mask)
+{
+   active_mask &= HK_STORE_WINDOW_MASK;
+   if (!active_mask)
+      return false;
+
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      struct util_dynarray targets = UTIL_DYNARRAY_INIT;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            const bool atomic_rmw =
+               intr->intrinsic == nir_intrinsic_bindless_image_atomic ||
+               intr->intrinsic == nir_intrinsic_bindless_image_atomic_swap;
+            const bool atomic_load64 =
+               intr->intrinsic == nir_intrinsic_bindless_image_load &&
+               (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+               intr->def.bit_size == 64;
+            const bool atomic_store64 =
+               intr->intrinsic == nir_intrinsic_bindless_image_store &&
+               (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+               nir_src_bit_size(intr->src[3]) == 64;
+            const bool atomic = atomic_rmw || atomic_load64 || atomic_store64;
+            if (intr->intrinsic != nir_intrinsic_bindless_image_store &&
+                !atomic)
+               continue;
+
+            const enum glsl_sampler_dim dim = nir_intrinsic_image_dim(intr);
+            const bool is_1d = dim == GLSL_SAMPLER_DIM_1D;
+            if (dim != GLSL_SAMPLER_DIM_CUBE &&
+                !(nir_intrinsic_image_array(intr) &&
+                  (is_1d || dim == GLSL_SAMPLER_DIM_2D)))
+               continue;
+
+            if ((atomic || dim == GLSL_SAMPLER_DIM_CUBE) &&
+                !(active_mask & HK_STORE_WINDOW_TILED))
+               continue;
+
+            util_dynarray_append(&targets, intr);
+         }
+      }
+
+      if (util_dynarray_num_elements(&targets, nir_intrinsic_instr *) == 0) {
+         util_dynarray_fini(&targets);
+         continue;
+      }
+
+      nir_builder b = nir_builder_create(impl);
+      util_dynarray_foreach(&targets, nir_intrinsic_instr *, intrp) {
+         nir_intrinsic_instr *intr = *intrp;
+         const bool atomic_rmw =
+            intr->intrinsic == nir_intrinsic_bindless_image_atomic ||
+            intr->intrinsic == nir_intrinsic_bindless_image_atomic_swap;
+         const bool atomic_load64 =
+            intr->intrinsic == nir_intrinsic_bindless_image_load &&
+            (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+            intr->def.bit_size == 64;
+         const bool atomic_store64 =
+            intr->intrinsic == nir_intrinsic_bindless_image_store &&
+            (nir_intrinsic_access(intr) & ACCESS_ATOMIC) &&
+            nir_src_bit_size(intr->src[3]) == 64;
+         const bool is_1d =
+            nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_1D;
+
+         b.cursor = nir_before_instr(&intr->instr);
+         nir_def *pbe = intr->src[0].ssa;
+         nir_def *pbe_addr = nir_load_from_texture_handle_agx(&b, pbe);
+         lower_store_window_emit(&b, intr, pbe, pbe_addr, NULL, NULL, true,
+                                    atomic_rmw, atomic_load64, atomic_store64,
+                                    is_1d, active_mask);
+      }
+
+      util_dynarray_fini(&targets);
+      progress |= nir_progress(true, impl, nir_metadata_none);
+   }
 
    return progress;
 }

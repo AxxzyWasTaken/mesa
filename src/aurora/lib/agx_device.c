@@ -17,6 +17,7 @@
 #include "clc/asahi_clc.h"
 #include "drm-uapi/asahi_drm.h"
 #include "util/bitscan.h"
+#include "util/cache_ops.h"
 #include "util/macros.h"
 #include "util/ralloc.h"
 #include "util/timespec.h"
@@ -170,32 +171,17 @@ agx_bo_finish_free(struct agx_device *dev, struct agx_bo *bo,
                    bool recycle_va, bool recycle_alias)
 {
    const uint32_t handle = bo->handle;
+   struct agx_va *va = bo->va;
+   const uint64_t g17p_vdm_alias = bo->g17p_vdm_alias;
+   const size_t size = bo->size;
 
    agx_bo_trace(dev, "D handle=%u va=%#" PRIx64 " size=%#zx label=%s",
-                bo->uapi_handle, bo->va ? bo->va->addr : 0, bo->size,
+                bo->uapi_handle, va ? va->addr : 0, size,
                 bo->label ? bo->label : "-");
 
    /* The application owns the mapping of a host-pointer BO. */
    if (bo->_map && !(bo->flags & AGX_BO_HOST_PTR))
       dev->ops.bo_munmap(dev, bo);
-
-   if (bo->g17p_vdm_alias && recycle_alias) {
-      simple_mtx_lock(&dev->vma_lock);
-      util_vma_heap_free(&dev->g17p_vdm_alias_heap, bo->g17p_vdm_alias,
-                         bo->size);
-      simple_mtx_unlock(&dev->vma_lock);
-   }
-
-   if (bo->va) {
-      if (recycle_va) {
-         agx_va_free(dev, bo->va, false);
-      } else {
-         /* Quarantine the GPU VA in its VMA heap so a still-mapped range is
-          * never recycled, while still releasing the host bookkeeping struct
-          * (matching agx_va_free()'s quarantine contract). */
-         free(bo->va);
-      }
-   }
 
    if (bo->prime_fd != -1)
       close(bo->prime_fd);
@@ -203,15 +189,35 @@ agx_bo_finish_free(struct agx_device *dev, struct agx_bo *bo,
    if (bo->live_counted) {
       bo->live_counted = false;
       if (dev->live_bo_size_counter)
-         p_atomic_add(&dev->live_bo_size_counter->value, -(int64_t)bo->size);
+         p_atomic_add(&dev->live_bo_size_counter->value, -(int64_t)size);
    }
 
-   /* Reset the handle. This has to happen before the GEM close to avoid a race.
+   /* Reset the handle before GEM_CLOSE to avoid a race on handle reuse, and
+    * close the GEM handle before recycling the GPU VA: on stock drm/asahi,
+    * GEM_CLOSE is what unbinds the BO in the kernel VM, so releasing the VA
+    * first lets another thread bind a new BO over the still-live mapping.
     */
    memset(bo, 0, sizeof(*bo));
    __sync_synchronize();
 
    dev->ops.bo_free(dev, handle);
+
+   if (g17p_vdm_alias && recycle_alias) {
+      simple_mtx_lock(&dev->vma_lock);
+      util_vma_heap_free(&dev->g17p_vdm_alias_heap, g17p_vdm_alias, size);
+      simple_mtx_unlock(&dev->vma_lock);
+   }
+
+   if (va) {
+      if (recycle_va) {
+         agx_va_free(dev, va, false);
+      } else {
+         /* Quarantine the GPU VA in its VMA heap so a still-mapped range is
+          * never recycled, while still releasing the host bookkeeping struct
+          * (matching agx_va_free()'s quarantine contract). */
+         free(va);
+      }
+   }
 }
 
 void
@@ -261,20 +267,48 @@ agx_bo_free(struct agx_device *dev, struct agx_bo *bo)
    agx_bo_finish_free(dev, bo, recycle_va, recycle_alias);
 }
 
+/* The cache never admits AGX_BO_SHARED, so no PRIME import can resurrect
+ * an evicted BO. Once off the cache lists its only remaining readers are
+ * bo_map walkers. Clear the slot under their lock before releasing the VA
+ * or closing the handle. GEM cannot reuse the handle until close, and we
+ * only touch the local copy from here on.
+ */
+static void
+agx_bo_detach_cached(struct agx_device *dev, struct agx_bo *bo,
+                     struct agx_bo *detached)
+{
+   assert(!(bo->flags & AGX_BO_SHARED));
+   assert(!p_atomic_read(&bo->refcnt));
+
+   simple_mtx_lock(&dev->bo_map_lock);
+   *detached = *bo;
+   memset(bo, 0, sizeof(*bo));
+   simple_mtx_unlock(&dev->bo_map_lock);
+}
+
 void
-agx_bo_free_list(struct agx_device *dev, struct list_head *list)
+agx_bo_cache_free_list(struct agx_device *dev, struct list_head *list)
 {
    if (list_is_empty(list))
       return;
 
-   /* Single BO, stock drm/asahi (where GEM_CLOSE unbinds the BO), or tests
-    * without a bo_bind callback: delegate directly to agx_bo_free(). */
-   if (list_is_singular(list) ||
-       (!dev->is_virtio && !dev->aurora_v2) || !dev->ops.bo_bind) {
+   /* Keep the existing serialization where GEM_CLOSE itself unbinds the VA. */
+   if ((!dev->is_virtio && !dev->aurora_v2) || !dev->ops.bo_bind) {
+      simple_mtx_lock(&dev->bo_map_lock);
       list_for_each_entry_safe(struct agx_bo, entry, list, bucket_link) {
          list_del(&entry->bucket_link);
          agx_bo_free(dev, entry);
       }
+      simple_mtx_unlock(&dev->bo_map_lock);
+      return;
+   }
+
+   if (list_is_singular(list)) {
+      struct agx_bo *bo = list_first_entry(list, struct agx_bo, bucket_link);
+      struct agx_bo detached;
+      list_del(&bo->bucket_link);
+      agx_bo_detach_cached(dev, bo, &detached);
+      agx_bo_free(dev, &detached);
       return;
    }
 
@@ -304,46 +338,36 @@ agx_bo_free_list(struct agx_device *dev, struct list_head *list)
          }
       }
 
-      if (op_count == 0) {
-         for (uint32_t i = 0; i < bo_count; i++)
-            agx_bo_finish_free(dev, chunk[i], true, false);
-         continue;
-      }
-
-      if (vm_failed) {
-         for (uint32_t i = 0; i < bo_count; i++)
-            agx_bo_finish_free(dev, chunk[i], false, false);
-         continue;
-      }
-
-      if (dev->ops.bo_bind(dev, ops, op_count) == 0) {
-         for (uint32_t i = 0; i < bo_count; i++) {
-            struct agx_bo *bo = chunk[i];
-            if (bo->va) {
-               bo->va->guard_bound = false;
-               bo->va->ro_guard_bound = false;
-            }
-            agx_bo_finish_free(dev, bo, true, true);
+      /* The detached list owns the BOs and their VAs throughout VM_BIND.
+       * Snapshot only one BO at a time to keep the stack bounded. */
+      bool unbound = false;
+      if (op_count && !vm_failed) {
+         unbound = dev->ops.bo_bind(dev, ops, op_count) == 0;
+         if (!unbound && dev->aurora_v2) {
+            /* A sticky failure also dooms the remaining chunks. */
+            int32_t vm_err = 0;
+            vm_failed = agx_aurora_v2_vm_failed(dev, &vm_err) && vm_err != 0;
          }
-         continue;
       }
 
-      /* If the drm/aurora VM is already failed, every subsequent unbind on it
-       * is guaranteed to fail too; quarantine all VAs and aliases in this
-       * chunk (and any remaining chunks) without N redundant doomed ioctls. */
-      int32_t vm_err = 0;
-      if (dev->aurora_v2 && agx_aurora_v2_vm_failed(dev, &vm_err) &&
-          vm_err != 0) {
-         vm_failed = true;
-         for (uint32_t i = 0; i < bo_count; i++)
-            agx_bo_finish_free(dev, chunk[i], false, false);
-         continue;
+      for (uint32_t i = 0; i < bo_count; i++) {
+         struct agx_bo bo;
+         agx_bo_detach_cached(dev, chunk[i], &bo);
+         if (!op_count) {
+            agx_bo_finish_free(dev, &bo, true, false);
+         } else if (vm_failed) {
+            agx_bo_finish_free(dev, &bo, false, false);
+         } else if (unbound) {
+            if (bo.va) {
+               bo.va->guard_bound = false;
+               bo.va->ro_guard_bound = false;
+            }
+            agx_bo_finish_free(dev, &bo, true, true);
+         } else {
+            /* Retry individually to quarantine only failed VAs and aliases. */
+            agx_bo_free(dev, &bo);
+         }
       }
-
-      /* Transient or per-BO failure: fall back to per-BO unbind so only the
-       * BO(s) whose unbind actually failed have their VA/alias quarantined. */
-      for (uint32_t i = 0; i < bo_count; i++)
-         agx_bo_free(dev, chunk[i]);
    }
 }
 
@@ -791,28 +815,30 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
 
    handle = gem_create.handle;
 
+   enum agx_va_flags va_flags = flags & AGX_BO_LOW_VA ? AGX_VA_USC : 0;
+   struct agx_va *bo_va = va ?: agx_va_alloc(dev, size, align, va_flags, 0);
+   if (!bo_va) {
+      fprintf(stderr, "Failed to allocate BO VMA\n");
+      dev->ops.bo_free(dev, handle);
+      errno = ENOSPC;
+      return NULL;
+   }
+
    simple_mtx_lock(&dev->bo_map_lock);
    bo = agx_lookup_bo(dev, handle);
    agx_include_bo_handle(dev, handle);
-   simple_mtx_unlock(&dev->bo_map_lock);
 
    /* Fresh handle */
    assert(!memcmp(bo, &((struct agx_bo){}), sizeof(*bo)));
 
    bo->dev = dev;
    bo->size = gem_create.size;
-   bo->align = align;
+   bo->align = agx_bo_va_align(size, align, bo_va);
    bo->flags = flags;
    bo->handle = bo->uapi_handle = handle;
    bo->prime_fd = -1;
-
-   enum agx_va_flags va_flags = flags & AGX_BO_LOW_VA ? AGX_VA_USC : 0;
-   bo->va = va ?: agx_va_alloc(dev, size, bo->align, va_flags, 0);
-   if (!bo->va) {
-      fprintf(stderr, "Failed to allocate BO VMA\n");
-      agx_bo_free(dev, bo);
-      return NULL;
-   }
+   bo->va = bo_va;
+   simple_mtx_unlock(&dev->bo_map_lock);
 
    uint32_t bind = DRM_ASAHI_BIND_READ;
    if (!(flags & AGX_BO_READONLY)) {
@@ -836,7 +862,9 @@ agx_bo_alloc(struct agx_device *dev, size_t size, size_t align,
       if (agx_drm_vm_status(dev, &vm_error) && vm_error != 0)
          return bo;
 
+      simple_mtx_lock(&dev->bo_map_lock);
       agx_bo_free(dev, bo);
+      simple_mtx_unlock(&dev->bo_map_lock);
       return NULL;
    }
 
@@ -911,34 +939,32 @@ agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
       return NULL;
    }
 
+   struct agx_va *bo_va = agx_va_alloc(dev, size, align, 0, 0);
+   if (!bo_va) {
+      dev->ops.bo_free(dev, handle);
+      errno = ENOMEM;
+      return NULL;
+   }
+
    simple_mtx_lock(&dev->bo_map_lock);
    struct agx_bo *bo = agx_lookup_bo(dev, handle);
    agx_include_bo_handle(dev, handle);
-   simple_mtx_unlock(&dev->bo_map_lock);
 
    /* Fresh handle */
    assert(!memcmp(bo, &((struct agx_bo){}), sizeof(*bo)));
 
    bo->dev = dev;
    bo->size = size;
-   bo->align = align;
+   bo->align = agx_bo_va_align(size, align, bo_va);
    bo->flags = flags;
    bo->handle = bo->uapi_handle = handle;
    bo->prime_fd = -1;
    bo->label = "Host memory";
    bo->_map = ptr;
    bo->_map_size = size;
+   bo->va = bo_va;
    p_atomic_set(&bo->refcnt, 1);
-
-   if (dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE))
-      agxdecode_track_alloc(dev->agxdecode, bo);
-
-   bo->va = agx_va_alloc(dev, size, bo->align, 0, 0);
-   if (!bo->va) {
-      agx_bo_free(dev, bo);
-      errno = ENOMEM;
-      return NULL;
-   }
+   simple_mtx_unlock(&dev->bo_map_lock);
 
    uint32_t bind = DRM_ASAHI_BIND_READ;
    if (!(flags & AGX_BO_READONLY))
@@ -947,9 +973,17 @@ agx_bo_import_host_ptr(struct agx_device *dev, void *ptr, size_t size,
    if (agx_bo_bind_with_guard(dev, bo, bo->va, bo->va->addr, bo->size, 0,
                               bind)) {
       int err = errno;
+      simple_mtx_lock(&dev->bo_map_lock);
       agx_bo_free(dev, bo);
+      simple_mtx_unlock(&dev->bo_map_lock);
       errno = err;
       return NULL;
+   }
+
+   if (dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) {
+      simple_mtx_lock(&dev->bo_map_lock);
+      agxdecode_track_alloc(dev->agxdecode, bo);
+      simple_mtx_unlock(&dev->bo_map_lock);
    }
 
    return bo;
@@ -1063,7 +1097,7 @@ agx_bo_import(struct agx_device *dev, int fd)
          goto error;
 
       p_atomic_set(&bo->refcnt, 1);
-      bo->va = agx_va_alloc(dev, bo->size, bo->align, 0, 0);
+      bo->va = agx_va_alloc(dev, bo->size, AIL_PAGESIZE, 0, 0);
 
       if (!bo->va) {
          fprintf(
@@ -1072,6 +1106,7 @@ agx_bo_import(struct agx_device *dev, int fd)
             (long long)bo->size);
          goto error;
       }
+      bo->align = agx_bo_va_align(bo->size, AIL_PAGESIZE, bo->va);
 
       if (dev->is_virtio) {
          bo->uapi_handle = vdrm_handle_to_res_id(dev->vdrm, bo->handle);
@@ -1088,20 +1123,13 @@ agx_bo_import(struct agx_device *dev, int fd)
          goto error;
       }
    } else {
-      /* bo->refcnt == 0 can happen if the BO
-       * was being released but agx_bo_import() acquired the
-       * lock before agx_bo_unreference(). In that case, refcnt
-       * is 0 and we can't use agx_bo_reference() directly, we
-       * have to re-initialize the refcnt().
-       * Note that agx_bo_unreference() checks
-       * refcnt value just after acquiring the lock to
-       * make sure the object is not freed if agx_bo_import()
-       * acquired it in the meantime.
+      /* agx_bo_unreference() only transitions a shareable BO's refcnt from
+       * 1 -> 0 while holding bo_map_lock (and clears the slot before
+       * releasing the lock when freeing an AGX_BO_SHARED BO), so any live
+       * entry found here must still have refcnt > 0.
        */
-      if (p_atomic_read(&bo->refcnt) == 0)
-         p_atomic_set(&bo->refcnt, 1);
-      else
-         agx_bo_reference(bo);
+      assert(p_atomic_read(&bo->refcnt) > 0);
+      agx_bo_reference(bo);
 
       /* If this bo came back to us via import, it had better
        * been marked shared to begin with.
@@ -1117,7 +1145,9 @@ agx_bo_import(struct agx_device *dev, int fd)
    if (dev->debug &
        (AGX_DBG_TRACE | AGX_DBG_FAULTTRACE | AGX_DBG_ASYNCTRACE)) {
       agx_bo_map(bo);
+      simple_mtx_lock(&dev->bo_map_lock);
       agxdecode_track_alloc(dev->agxdecode, bo);
+      simple_mtx_unlock(&dev->bo_map_lock);
    }
 
    return bo;
@@ -1130,6 +1160,23 @@ error:
    agx_bo_free(dev, bo);
    simple_mtx_unlock(&dev->bo_map_lock);
    return NULL;
+}
+
+static int
+agx_import_sync_file_fd(int prime_fd, int fd)
+{
+   struct dma_buf_import_sync_file import_sync_file_ioctl = {
+      .flags = DMA_BUF_SYNC_WRITE,
+      .fd = fd,
+   };
+
+   if (fd < 0 || prime_fd < 0) {
+      errno = EINVAL;
+      return -1;
+   }
+
+   return drmIoctl(prime_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE,
+                   &import_sync_file_ioctl);
 }
 
 bool
@@ -1166,15 +1213,10 @@ agx_bo_make_shared(struct agx_device *dev, struct agx_bo *bo)
       goto out;
    }
 
-   /* Keep the transition transactional. In particular, a recoverable fd
-    * exhaustion must not leave AGX_BO_SHARED set with no dma-buf fd, because
-    * every later export and implicit-sync operation is allowed to retry. */
-   bo->prime_fd = prime_fd;
-
    /* If there is a pending writer to this BO, import it into the buffer
-    * for implicit sync.
+    * for implicit sync before publishing prime_fd or AGX_BO_SHARED.
     */
-   uint64_t writer = p_atomic_read_relaxed(&bo->writer);
+   uint64_t writer = p_atomic_read(&bo->writer);
    if (writer) {
       int out_sync_fd = -1;
       ret = drmSyncobjExportSyncFile(dev->fd, agx_bo_writer_syncobj(writer),
@@ -1186,7 +1228,7 @@ agx_bo_make_shared(struct agx_device *dev, struct agx_bo *bo)
          goto error;
       }
 
-      ret = agx_import_sync_file(dev, bo, out_sync_fd);
+      ret = agx_import_sync_file_fd(prime_fd, out_sync_fd);
       close(out_sync_fd);
       if (ret) {
          error = ret < -1 ? -ret : (errno ? errno : EIO);
@@ -1194,13 +1236,16 @@ agx_bo_make_shared(struct agx_device *dev, struct agx_bo *bo)
       }
    }
 
-   bo->flags |= AGX_BO_SHARED;
+   /* Keep the transition transactional and publish prime_fd with release
+    * ordering before AGX_BO_SHARED so lockless ARM64 readers using
+    * agx_bo_is_shared() (acquire) cannot observe prime_fd == -1. */
+   bo->prime_fd = prime_fd;
+   p_atomic_set(&bo->flags, (enum agx_bo_flags)(bo->flags | AGX_BO_SHARED));
    success = true;
    goto out;
 
 error:
-   close(bo->prime_fd);
-   bo->prime_fd = -1;
+   close(prime_fd);
 
 out:
    simple_mtx_unlock(&dev->bo_map_lock);
@@ -1383,7 +1428,12 @@ agx_create_fixed_bo(struct agx_device *dev, size_t size,
       return NULL;
 
    if (agx_bo_bind(dev, bo, address, size, 0, bind_flags) != 0) {
+      simple_mtx_lock(&dev->bo_map_lock);
+      if ((dev->debug & (AGX_DBG_TRACE | AGX_DBG_ASYNCTRACE)) &&
+          !(bo->flags & AGX_BO_GPU_CACHED))
+         agxdecode_track_free(dev->agxdecode, bo);
       agx_bo_free(dev, bo);
+      simple_mtx_unlock(&dev->bo_map_lock);
       return NULL;
    }
 
@@ -1425,12 +1475,13 @@ agx_drm_probe_cached_binds(struct agx_device *dev)
  * device or destroy a mutex whose initialization was not reached. */
 enum agx_device_init_stage {
    AGX_INIT_VIRTIO = BITFIELD_BIT(0),
-   AGX_INIT_BO_MAP = BITFIELD_BIT(1),
-   AGX_INIT_HEAPS = BITFIELD_BIT(2),
-   AGX_INIT_ALIAS_HEAP = BITFIELD_BIT(3),
-   AGX_INIT_GLSL = BITFIELD_BIT(4),
-   AGX_INIT_PRINTF = BITFIELD_BIT(5),
-   AGX_INIT_CONTEXT_SLOTS = BITFIELD_BIT(6),
+   AGX_INIT_VM = BITFIELD_BIT(1),
+   AGX_INIT_BO_MAP = BITFIELD_BIT(2),
+   AGX_INIT_HEAPS = BITFIELD_BIT(3),
+   AGX_INIT_ALIAS_HEAP = BITFIELD_BIT(4),
+   AGX_INIT_GLSL = BITFIELD_BIT(5),
+   AGX_INIT_PRINTF = BITFIELD_BIT(6),
+   AGX_INIT_CONTEXT_SLOTS = BITFIELD_BIT(7),
 };
 
 static void
@@ -1471,6 +1522,14 @@ agx_cleanup_partial_device(struct agx_device *dev, unsigned initialized)
       simple_mtx_destroy(&dev->bo_map_lock);
       simple_mtx_destroy(&dev->bo_mmap_lock);
       agxdecode_destroy_context(dev->agxdecode);
+      dev->agxdecode = NULL;
+   }
+   if (initialized & AGX_INIT_VM) {
+      struct drm_asahi_vm_destroy vm_destroy = {
+         .vm_id = dev->vm_id,
+      };
+      dev->ops.simple_ioctl(dev, DRM_IOCTL_ASAHI_VM_DESTROY, &vm_destroy);
+      dev->vm_id = 0;
    }
    if (initialized & AGX_INIT_VIRTIO) {
       vdrm_device_close(dev->vdrm);
@@ -1553,6 +1612,7 @@ agx_open_device(void *memctx, struct agx_device *dev)
    }
 
    memset(&dev->params, 0, sizeof(dev->params));
+   dev->ordered_partial_renders_compute = false;
    params_size = dev->ops.get_params(dev, &dev->params, sizeof(dev->params));
    if (params_size <= 0) {
       fprintf(stderr, "Failed to query AGX device parameters: %m\n");
@@ -1689,6 +1749,14 @@ agx_open_device(void *memctx, struct agx_device *dev)
     * but retaining the same floor keeps the robustness carveout unchanged.
     */
    assert(reservation == LIBAGX_PRINTF_BUFFER_ADDRESS);
+   static_assert(AGX_NULL_BUFFER_ADDRESS >=
+                    AGX_SCRATCH_PAGE_ADDRESS + AIL_PAGESIZE +
+                       (UINT64_C(1) << 31) + UINT64_C(32768),
+                 "null-buffer VA clears scratch page for signed 32-bit offsets and +-32 KiB displacements");
+   static_assert(AGX_NULL_BUFFER_ADDRESS + (UINT64_C(2) << 32) +
+                       UINT64_C(32768) <=
+                    LIBAGX_PRINTF_BUFFER_ADDRESS,
+                 "null-buffer VA clears 64 GiB reservation for arbitrary base_lo + unsigned 32-bit offsets + 32 KiB displacements");
    reservation += LIBAGX_PRINTF_BUFFER_SIZE;
 
    dev->guard_size = AIL_PAGESIZE;
@@ -1872,6 +1940,9 @@ agx_open_device(void *memctx, struct agx_device *dev)
       goto fail;
    }
 
+   dev->vm_id = vm_create.vm_id;
+   initialized |= AGX_INIT_VM;
+
    dev->agxdecode = agxdecode_new_context(dev->shader_base);
 
    agx_init_timestamps(dev);
@@ -2001,8 +2072,6 @@ agx_open_device(void *memctx, struct agx_device *dev)
          dev->extra_heap_initialized ? dev->extra_heap.free_size : 0;
    }
 
-   dev->vm_id = vm_create.vm_id;
-
    glsl_type_singleton_init_or_ref();
    initialized |= AGX_INIT_GLSL;
 
@@ -2095,6 +2164,8 @@ agx_open_device(void *memctx, struct agx_device *dev)
        * reference this context. Mutable PPP payloads use retained uploads. */
       if (!agx_g17p_bind0_initialize(context_map, AGX_G17P_RENDER_CONTEXT_SIZE))
          goto fail;
+      if (util_has_cache_ops())
+         util_flush_inval_range(context_map, AGX_G17P_RENDER_CONTEXT_SIZE);
       agx_bo_assert_range(context, 0, AGX_G17P_RENDER_CONTEXT_SIZE);
 
       if (!agx_g17p_bind_render_context_low_slots(dev, context))
@@ -2180,6 +2251,8 @@ agx_open_device(void *memctx, struct agx_device *dev)
                                   dev->params.num_cores_per_cluster,
                                   dev->params.num_clusters_total);
       }
+      if (util_has_cache_ops())
+         util_flush_inval_range(map, usc_base_size);
       agx_bo_assert_range(usc_base, 0, usc_base_size);
 
    }
@@ -2211,6 +2284,7 @@ agx_close_device(struct agx_device *dev)
    agx_bo_cache_evict_all(dev);
    util_sparse_array_finish(&dev->bo_map);
    agxdecode_destroy_context(dev->agxdecode);
+   dev->agxdecode = NULL;
 
    if (dev->replay_heap_initialized)
       util_vma_heap_finish(&dev->replay_heap);
@@ -2220,7 +2294,25 @@ agx_close_device(struct agx_device *dev)
    util_vma_heap_finish(&dev->usc_heap);
    if (agx_chip_native_agx3(dev->chip))
       util_vma_heap_finish(&dev->g17p_vdm_alias_heap);
+   simple_mtx_destroy(&dev->usc_vma_lock);
+   simple_mtx_destroy(&dev->vma_lock);
+   simple_mtx_destroy(&dev->bo_cache.lock);
+   simple_mtx_destroy(&dev->bo_map_lock);
+   simple_mtx_destroy(&dev->bo_mmap_lock);
    glsl_type_singleton_decref();
+
+   if (dev->ops.simple_ioctl && dev->vm_id) {
+      struct drm_asahi_vm_destroy vm_destroy = {
+         .vm_id = dev->vm_id,
+      };
+      dev->ops.simple_ioctl(dev, DRM_IOCTL_ASAHI_VM_DESTROY, &vm_destroy);
+      dev->vm_id = 0;
+   }
+
+   if (dev->vdrm) {
+      vdrm_device_close(dev->vdrm);
+      dev->vdrm = NULL;
+   }
 
    if (dev->aurora_v2)
       agx_aurora_v2_close_device(dev);
@@ -2378,20 +2470,7 @@ agx_destroy_command_queue(struct agx_device *dev, uint32_t queue_id)
 int
 agx_import_sync_file(struct agx_device *dev, struct agx_bo *bo, int fd)
 {
-   struct dma_buf_import_sync_file import_sync_file_ioctl = {
-      .flags = DMA_BUF_SYNC_WRITE,
-      .fd = fd,
-   };
-
-   if (fd < 0 || bo->prime_fd < 0) {
-      errno = EINVAL;
-      return -1;
-   }
-
-   int ret = drmIoctl(bo->prime_fd, DMA_BUF_IOCTL_IMPORT_SYNC_FILE,
-                      &import_sync_file_ioctl);
-
-   return ret;
+   return agx_import_sync_file_fd(bo->prime_fd, fd);
 }
 
 int
@@ -2448,6 +2527,9 @@ agx_debug_fault(struct agx_device *dev, uint64_t addr)
    } else {
       uint64_t start = best->va->addr;
       uint64_t end = best->va->addr + best->size;
+      const char *label = p_atomic_read(&best->label);
+      if (!label)
+         label = "";
       if (addr > (end + 1024 * 1024 * 1024)) {
          /* 1GiB max as a sanity check */
          mesa_logw("Address 0x%" PRIx64 " is unknown\n", addr);
@@ -2455,12 +2537,12 @@ agx_debug_fault(struct agx_device *dev, uint64_t addr)
          mesa_logw("Address 0x%" PRIx64 " is 0x%" PRIx64
                    " bytes beyond an object at 0x%" PRIx64 "..0x%" PRIx64
                    " (%s)\n",
-                   addr, addr - end, start, end - 1, best->label);
+                   addr, addr - end, start, end - 1, label);
       } else {
          mesa_logw("Address 0x%" PRIx64 " is 0x%" PRIx64
                    " bytes into an object at 0x%" PRIx64 "..0x%" PRIx64
                    " (%s)\n",
-                   addr, addr - start, start, end - 1, best->label);
+                   addr, addr - start, start, end - 1, label);
       }
    }
 

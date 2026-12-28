@@ -33,6 +33,7 @@ static VkDevice dev;
 static VkQueue queue;
 static VkCommandPool pool;
 static VkBuffer dst;
+static VkDeviceMemory dst_mem;
 static VkEvent event;
 
 enum wait_kind { WAIT_EMPTY, WAIT_NONE_STAGE, WAIT_HOST_STAGE, WAIT_DEVICE_SET };
@@ -124,7 +125,29 @@ run_case(enum wait_kind kind)
       .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
    };
    VkBuffer sparse;
-   const VkResult r = vkCreateBuffer(dev, &sbi, NULL, &sparse);
+   VkResult r = vkCreateBuffer(dev, &sbi, NULL, &sparse);
+   if (r == VK_SUCCESS) {
+      /* On soft-fault chips with dynamic alias tracking, sparse buffers start
+       * single-VA until a physical page actually aliases (here, sharing
+       * dst_mem with the direct-bound dst buffer). */
+      const VkSparseMemoryBind mem_bind = {
+         .resourceOffset = 0,
+         .size = 16384,
+         .memory = dst_mem,
+         .memoryOffset = 0,
+      };
+      const VkSparseBufferMemoryBindInfo buf_bind = {
+         .buffer = sparse,
+         .bindCount = 1,
+         .pBinds = &mem_bind,
+      };
+      const VkBindSparseInfo bsi = {
+         .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+         .bufferBindCount = 1,
+         .pBufferBinds = &buf_bind,
+      };
+      r = vkQueueBindSparse(queue, 1, &bsi, VK_NULL_HANDLE);
+   }
    fflush(stderr);
    dup2(saved, 2);
    close(saved);
@@ -228,9 +251,8 @@ main(void)
       .allocationSize = req.size,
       .memoryTypeIndex = __builtin_ctz(req.memoryTypeBits),
    };
-   VkDeviceMemory mem;
-   CHECK(vkAllocateMemory(dev, &mai, NULL, &mem));
-   CHECK(vkBindBufferMemory(dev, dst, mem, 0));
+   CHECK(vkAllocateMemory(dev, &mai, NULL, &dst_mem));
+   CHECK(vkBindBufferMemory(dev, dst, dst_mem, 0));
 
    static const struct {
       enum wait_kind kind;
@@ -252,7 +274,7 @@ main(void)
    }
 
    vkDestroyBuffer(dev, dst, NULL);
-   vkFreeMemory(dev, mem, NULL);
+   vkFreeMemory(dev, dst_mem, NULL);
    vkDestroyEvent(dev, event, NULL);
    vkDestroyCommandPool(dev, pool, NULL);
    vkDestroyDevice(dev, NULL);

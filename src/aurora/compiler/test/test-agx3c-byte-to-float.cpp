@@ -659,8 +659,9 @@ TEST(M5ByteToFloat, MaterializeHaddMinifloatOnM5)
    } cases[] = {
       {AGX_CHIP_G17P, false, false},
       {AGX_CHIP_G17C, false, true},
-      {AGX_CHIP_G17C, true, false},
+      {AGX_CHIP_G17C, true, true},
       {AGX_CHIP_G18G, false, true},
+      {AGX_CHIP_G18G, true, true},
    };
 
    for (auto c : cases) {

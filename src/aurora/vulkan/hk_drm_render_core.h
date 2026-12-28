@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "../lib/agx_drm_g18_staged.h"
 #include "drm-uapi/asahi_drm.h"
 
 #include <stdbool.h>
@@ -77,6 +78,13 @@ bool hk_drm_render_command_g18_pack_priors(
    uint64_t prior_vdm, uint64_t prior_cdm,
    const struct drm_asahi_g18_render_resources *resources,
    struct drm_asahi_cmd_render_g18 *out, uint16_t *size_out);
+
+bool hk_drm_render_command_g18_pack_staged(
+   uint64_t kernel_features, const struct drm_asahi_cmd_render *base,
+   uint64_t prior_vdm, uint64_t prior_cdm,
+   const struct drm_asahi_g18_render_resources *resources,
+   const struct drm_asahi_render_stage_prefixes *stage_prefixes,
+   struct agx_drm_cmd_render_g18_staged *out, uint16_t *size_out);
 
 void hk_drm_attachment_set_init(struct hk_drm_attachment_set *set);
 

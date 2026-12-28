@@ -45,6 +45,9 @@
  *   stencil                unstored stencil
  *   read-color             the late draw reads an unstored color in the pass
  *   read-color-depth       the same with depth that is loaded and stored
+ *   read-wide-color        the late draw reads an unstored color of 16 bytes a
+ *                          sample; the other color is cleared and stored
+ *   read-second-half       the same with two colors of 8 bytes a sample
  *   read-loaded-color      the late draw reads a color that is loaded and not
  *                          stored; depth is unstored
  *   kept-color             a color with load and store operation NONE; depth is
@@ -68,10 +71,16 @@
  *   gcc -Iinclude -o hk-vulkan-hardware-split \
  *      src/aurora/vulkan/tests/hk_vulkan_hardware_split.c -lvulkan
  *
+ * The driver itself splits a pass where the kind of depth bias changes. With
+ * --driver-split that happens before the late draws of every pass, which then
+ * only runs with few triangles. The bias is 0. The program can't prove this
+ * split, but AURORA_MESA_DEBUG=perf makes the driver say so.
+ *
  * The no-op DRM shim draws nothing. With --shim the test only records and
  * submits the passes.
  *
- * Usage: hk-vulkan-hardware-split [--shim] [--triangles N] [PASS...]
+ * Usage: hk-vulkan-hardware-split [--shim] [--driver-split] [--triangles N]
+ *                                 [PASS...]
  *        N is for a pass with many triangles, 48000000 by default.
  * Exit status 0 = pass, 1 = fail, 77 = not supported on this device. It is also
  * 0 if the device can't run some of the passes; the last line says how many.
@@ -162,6 +171,10 @@ static const struct test {
     .samples = 2 | 4, .reads = 1},
    {"read-color-depth", {{RGBA8, LOADED}, {RGBA8, CLEARED_UNSTORED}}, D32,
     LOADED, .samples = 4, .reads = 1},
+   {"read-wide-color", {{RGBA8, CLEARED}, {FULL, CLEARED_UNSTORED}},
+    .samples = 2 | 4, .reads = 1},
+   {"read-second-half", {{HALF, CLEARED}, {HALF, CLEARED_UNSTORED}},
+    .samples = 2 | 4, .reads = 1},
    {"read-loaded-color", {{RGBA8, LOADED}, {FULL, LOADED_UNSTORED}}, D32,
     CLEARED_UNSTORED, .samples = 2 | 4, .reads = 1},
    {"kept-color", {{RGBA8, LOADED}, {FULL, KEPT}}, D32, CLEARED_UNSTORED,
@@ -263,6 +276,7 @@ static VkDevice dev;
 static uint32_t queue_family;
 static bool has_none;
 static bool shim;
+static bool driver_split;
 
 static VkDeviceMemory
 allocate(const VkMemoryRequirements *req, VkMemoryPropertyFlags flags)
@@ -602,6 +616,7 @@ create_pipeline(const struct test *t, enum pipeline kind,
             &(VkPipelineRasterizationStateCreateInfo){
                .sType =
                   VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+               .depthBiasEnable = driver_split,
                .lineWidth = 1,
             },
          .pMultisampleState =
@@ -628,6 +643,12 @@ create_pipeline(const struct test *t, enum pipeline kind,
                   VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                .attachmentCount = num_colors(t),
                .pAttachments = blend,
+            },
+         .pDynamicState =
+            &(VkPipelineDynamicStateCreateInfo){
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+               .dynamicStateCount = driver_split,
+               .pDynamicStates = &(VkDynamicState){VK_DYNAMIC_STATE_DEPTH_BIAS},
             },
          .layout = layout,
          .renderPass = pass,
@@ -714,6 +735,27 @@ draw_rectangle(struct recording *r, enum pipeline pipeline, VkRect2D rect,
    draw(r, pipeline, 6, 0, first_layer, layers);
 }
 
+/* The kind of depth bias belongs to the whole render, so the driver splits a
+ * pass where it changes. */
+static void
+set_depth_bias(VkCommandBuffer cb, VkDepthBiasRepresentationEXT kind)
+{
+   if (!driver_split)
+      return;
+
+   const PFN_vkCmdSetDepthBias2EXT set =
+      (PFN_vkCmdSetDepthBias2EXT)vkGetDeviceProcAddr(dev,
+                                                     "vkCmdSetDepthBias2EXT");
+   const VkDepthBiasRepresentationInfoEXT representation = {
+      .sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT,
+      .depthBiasRepresentation = kind,
+   };
+   set(cb, &(VkDepthBiasInfoEXT){
+              .sType = VK_STRUCTURE_TYPE_DEPTH_BIAS_INFO_EXT,
+              .pNext = &representation,
+           });
+}
+
 static void
 record_draws(struct recording *r, const struct test *t, unsigned layers,
              unsigned triangles)
@@ -725,6 +767,8 @@ record_draws(struct recording *r, const struct test *t, unsigned layers,
    const unsigned first = t->empty == FIRST_LAYER;
    const unsigned count = layers - (t->empty != ONE_LAYER);
 
+   set_depth_bias(
+      r->cb, VK_DEPTH_BIAS_REPRESENTATION_LEAST_REPRESENTABLE_VALUE_FORMAT_EXT);
    r->push.depth = DRAWN_DEPTH;
    if (t->stencil == KEPT)
       draw_rectangle(r, TEST_STENCIL, left_half, 0, layers);
@@ -744,6 +788,7 @@ record_draws(struct recording *r, const struct test *t, unsigned layers,
    }
 
    /* The late draws */
+   set_depth_bias(r->cb, VK_DEPTH_BIAS_REPRESENTATION_FLOAT_EXT);
    r->push.depth = LATE_DEPTH;
    if (t->empty)
       draw_rectangle(r, DRAW, left_half, first ? 0 : layers - 1, 1);
@@ -922,9 +967,21 @@ write_set(VkDescriptorSet set, unsigned binding, VkDescriptorType type,
 static VkQueue
 create_device(void)
 {
-   const char *none = VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME;
+   const char *extensions[2];
+   uint32_t num_extensions = 0;
+   if (has_none)
+      extensions[num_extensions++] = VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME;
+   if (driver_split)
+      extensions[num_extensions++] = VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME;
+   VkPhysicalDeviceDepthBiasControlFeaturesEXT bias = {
+      .sType =
+         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT,
+      .depthBiasControl = true,
+      .floatRepresentation = true,
+   };
    const VkPhysicalDeviceVulkan12Features vk12 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+      .pNext = driver_split ? &bias : NULL,
       .shaderOutputLayer = true,
    };
    CHECK(vkCreateDevice(
@@ -940,8 +997,8 @@ create_device(void)
                .queueCount = 1,
                .pQueuePriorities = &(float){1},
             },
-         .enabledExtensionCount = has_none,
-         .ppEnabledExtensionNames = &none,
+         .enabledExtensionCount = num_extensions,
+         .ppEnabledExtensionNames = extensions,
          .pEnabledFeatures =
             &(VkPhysicalDeviceFeatures){
                .independentBlend = true,
@@ -1362,11 +1419,15 @@ main(int argc, char **argv)
    for (; first_name < argc && argv[first_name][0] == '-'; ++first_name) {
       if (!strcmp(argv[first_name], "--shim")) {
          shim = true;
+      } else if (!strcmp(argv[first_name], "--driver-split")) {
+         driver_split = true;
       } else if (!strcmp(argv[first_name], "--triangles") &&
                  first_name + 1 < argc) {
          triangles = strtoul(argv[++first_name], NULL, 0);
       } else {
-         fprintf(stderr, "usage: %s [--shim] [--triangles N] [PASS...]\n",
+         fprintf(stderr,
+                 "usage: %s [--shim] [--driver-split] [--triangles N] "
+                 "[PASS...]\n",
                  argv[0]);
          return 1;
       }
@@ -1409,6 +1470,23 @@ main(int argc, char **argv)
       return 77;
    }
    has_none = has_extension(VK_EXT_LOAD_STORE_OP_NONE_EXTENSION_NAME);
+   if (driver_split) {
+      VkPhysicalDeviceDepthBiasControlFeaturesEXT bias = {
+         .sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_BIAS_CONTROL_FEATURES_EXT,
+      };
+      if (has_extension(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME)) {
+         vkGetPhysicalDeviceFeatures2(
+            pdev, &(VkPhysicalDeviceFeatures2){
+                     .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                     .pNext = &bias,
+                  });
+      }
+      if (!bias.depthBiasControl || !bias.floatRepresentation) {
+         printf("the kind of depth bias can't change\n");
+         return 77;
+      }
+   }
 
    VkQueueFamilyProperties families[8];
    count = ARRAY_SIZE(families);
@@ -1429,6 +1507,8 @@ main(int argc, char **argv)
    vkGetPhysicalDeviceProperties2(pdev, &properties);
    printf("%s, %s\n", properties.properties.deviceName, driver.driverInfo);
    print_kernel_feature();
+   if (driver_split)
+      printf("the driver splits every pass before its late draws\n");
 
    unsigned ran = 0, failed = 0, skipped = 0;
    for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i) {
@@ -1449,7 +1529,8 @@ main(int argc, char **argv)
              * need much memory. */
             if ((shim && s != 1) || (t->empty && s == 2))
                continue;
-            for (unsigned many = shim; many <= 1; ++many) {
+            for (unsigned many = shim && !driver_split; many <= !driver_split;
+                 ++many) {
                failed += !run(t, samples, sizes[s].width, sizes[s].height,
                               many ? triangles : FEW_TRIANGLES);
                ++ran;

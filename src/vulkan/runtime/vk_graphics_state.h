@@ -61,6 +61,7 @@ enum mesa_vk_dynamic_graphics_state {
    MESA_VK_DYNAMIC_VP_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE,
    MESA_VK_DYNAMIC_VP_DEPTH_CLAMP_RANGE,
    MESA_VK_DYNAMIC_DR_RECTANGLES,
+   MESA_VK_DYNAMIC_DR_RECTANGLE_COUNT,
    MESA_VK_DYNAMIC_DR_MODE,
    MESA_VK_DYNAMIC_DR_ENABLE,
    MESA_VK_DYNAMIC_RS_RASTERIZER_DISCARD_ENABLE,
@@ -904,9 +905,13 @@ struct vk_dynamic_graphics_state {
        */
       VkRect2D rectangles[MESA_VK_MAX_DISCARD_RECTANGLES];
 
-      /** Number of rectangles
+      /** Number of rectangles that the test uses
        *
-       * MESA_VK_DYNAMIC_GRAPHICS_STATE_DR_RECTANGLES
+       * No command sets it. It comes from the pipeline, or is
+       * MESA_VK_MAX_DISCARD_RECTANGLES if that leaves out
+       * VkPipelineDiscardRectangleStateCreateInfoEXT and for shader objects.
+       *
+       * MESA_VK_DYNAMIC_DR_RECTANGLE_COUNT
        */
       uint32_t rectangle_count;
    } dr;

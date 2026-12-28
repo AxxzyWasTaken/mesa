@@ -440,21 +440,23 @@ main(void)
 
       /* Multi-round (>128-half) and closely-spaced / aliased ranges built via
        * template relocations: agx3d_ioto_build_reloc_patch() tracks every
-       * rollover ldimm and keeps every range independent. */
+       * rollover ldimm and keeps every range independent. With tight cache-hit
+       * GPR packing, range 2 must be wide enough (128 halfs) to cross the 127-
+       * dword GPU1 round boundary mid-range and emit a rollover ldimm. */
       struct agx3_ioto_uniform_range multi[7] = {
          {.start_halfs = 0, .size_halfs = 8, .address = UINT64_C(0x4000100000)},
          {.start_halfs = 8, .size_halfs = 126, .address = UINT64_C(0x4000100040)},
-         {.start_halfs = 136, .size_halfs = 64, .address = UINT64_C(0x4000100040)},
-         {.start_halfs = 200, .size_halfs = 16, .address = UINT64_C(0x4000200000)},
-         {.start_halfs = 216, .size_halfs = 8, .address = UINT64_C(0x4000200020)},
-         {.start_halfs = 224, .size_halfs = 32, .address = UINT64_C(0x4000300000)},
-         {.start_halfs = 256, .size_halfs = 64, .address = UINT64_C(0x4000300080)},
+         {.start_halfs = 136, .size_halfs = 128, .address = UINT64_C(0x4000100040)},
+         {.start_halfs = 264, .size_halfs = 16, .address = UINT64_C(0x4000200000)},
+         {.start_halfs = 280, .size_halfs = 8, .address = UINT64_C(0x4000200020)},
+         {.start_halfs = 288, .size_halfs = 32, .address = UINT64_C(0x4000300000)},
+         {.start_halfs = 320, .size_halfs = 64, .address = UINT64_C(0x4000300080)},
       };
       const uint64_t m_addrs0[7] = {
          multi[0].address, multi[1].address, multi[2].address, multi[3].address,
          multi[4].address, multi[5].address, multi[6].address,
       };
-      const uint16_t m_sizes[7] = {8, 126, 64, 16, 8, 32, 64};
+      const uint16_t m_sizes[7] = {8, 126, 128, 16, 8, 32, 64};
       struct agx3_g17p_graphics_program_desc tdesc = desc;
       tdesc.uniform_ranges = multi;
       tdesc.uniform_range_count = 7;

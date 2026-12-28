@@ -254,3 +254,125 @@ TEST_F(PreambleFlagBranches, AGX3CWidensBranchFlagTo32BitWord)
       ralloc_free(b.shader);
    }
 }
+
+TEST_F(PreambleFlagBranches, LatePreambleFlagIfsLowerTo32BitWord)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "late preamble flag ifs");
+
+   nir_function_impl *pre = nir_shader_get_preamble(b.shader);
+   nir_builder pb = nir_builder_create(pre);
+   pb.cursor = nir_before_impl(pre);
+   nir_def *addr = agx_test_load_preamble(&pb, 1, 64, 0);
+   nir_def *raw = agx_test_load_global_constant(
+      &pb, 1, 32, nir_iadd_imm(&pb, addr, 64), 4, (gl_access_qualifier)0);
+   nir_def *flag = nir_ine_imm(&pb, raw, 0);
+   nir_def *word_flag = nir_u2u32(
+      &pb, nir_bcsel(&pb, flag, nir_imm_intN_t(&pb, 0x3c00, 16),
+                     nir_imm_intN_t(&pb, 0x0000, 16)));
+   nir_store_preamble(&pb, word_flag, .base = 4);
+
+   nir_def *id = nir_u2f32(&b, nir_load_sample_id(&b));
+   nir_def *h1 = nir_load_preamble(&b, 1, 16, .base = 4);
+   nir_push_if(&b, nir_fneu(&b, h1, nir_imm_float16(&b, 0.0f)));
+   agx_test_store_output(&b, nir_vec4(&b, id, id, id, id), nir_imm_int(&b, 0),
+                         nir_type_float32, FRAG_RESULT_DATA0);
+   nir_pop_if(&b, NULL);
+
+   nir_def *h2 = nir_load_preamble(&b, 1, 16, .base = 4);
+   nir_push_if(&b, nir_feq(&b, h2, nir_imm_float16(&b, 0.0f)));
+   agx_test_store_output(&b, nir_vec4(&b, id, id, id, id), nir_imm_int(&b, 0),
+                         nir_type_float32, FRAG_RESULT_DATA1);
+   nir_pop_if(&b, NULL);
+
+   nir_validate_shader(b.shader, "before opt_preamble_flag_ifs");
+   ASSERT_TRUE(agx_nir_opt_preamble_flag_ifs(b.shader));
+   nir_validate_shader(b.shader, "after opt_preamble_flag_ifs");
+
+   unsigned seen_ine = 0, seen_ieq = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+      nir_if *nif = nir_block_get_following_if(block);
+      if (!nif)
+         continue;
+      nir_alu_instr *cmp = nir_def_as_alu_or_null(nif->condition.ssa);
+      ASSERT_NE(cmp, nullptr);
+      unsigned base = ~0u;
+      ASSERT_TRUE(nir_src_is_const(cmp->src[1].src));
+      ASSERT_EQ(nir_src_as_uint(cmp->src[1].src), 0u);
+      ASSERT_TRUE(is_load_preamble(cmp->src[0].src.ssa, 32, &base));
+      EXPECT_EQ(base, 4u);
+      if (cmp->op == nir_op_ine)
+         seen_ine++;
+      else if (cmp->op == nir_op_ieq)
+         seen_ieq++;
+   }
+   EXPECT_EQ(seen_ine, 1u);
+   EXPECT_EQ(seen_ieq, 1u);
+   ralloc_free(b.shader);
+}
+
+TEST_F(PreambleFlagBranches, LatePreambleFlagIfsNoPreambleDoesNotAllocatePreamble)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "no preamble");
+   nir_def *h = nir_load_preamble(&b, 1, 16, .base = 4);
+   nir_def *id = nir_u2f32(&b, nir_load_sample_id(&b));
+   nir_push_if(&b, nir_fneu(&b, h, nir_imm_float16(&b, 0.0f)));
+   agx_test_store_output(&b, nir_vec4(&b, id, id, id, id), nir_imm_int(&b, 0),
+                         nir_type_float32, FRAG_RESULT_DATA0);
+   nir_pop_if(&b, NULL);
+
+   nir_function_impl *main_impl = nir_shader_get_entrypoint(b.shader);
+   ASSERT_EQ(main_impl->preamble, nullptr);
+   EXPECT_FALSE(agx_nir_opt_preamble_flag_ifs(b.shader));
+   EXPECT_EQ(main_impl->preamble, nullptr);
+   nir_validate_shader(b.shader, "after no-preamble flag ifs");
+   ralloc_free(b.shader);
+}
+
+TEST_F(PreambleFlagBranches, LatePreambleFlagIfsRejectsSubnormalOddBaseAndDirtyHalf)
+{
+   struct Case {
+      const char *name;
+      int base;
+      uint16_t nz_bits;
+      bool overwrite_hi;
+   };
+   const Case cases[] = {
+      {"subnormal", 4, 0x0001u, false},
+      {"odd_base", 3, 0x3c00u, false},
+      {"dirty_hi_half", 4, 0x3c00u, true},
+   };
+
+   for (const auto &tc : cases) {
+      SCOPED_TRACE(tc.name);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "%s", tc.name);
+      nir_function_impl *pre = nir_shader_get_preamble(b.shader);
+      nir_builder pb = nir_builder_create(pre);
+      pb.cursor = nir_before_impl(pre);
+      nir_def *addr = agx_test_load_preamble(&pb, 1, 64, 0);
+      nir_def *raw = agx_test_load_global_constant(
+         &pb, 1, 32, nir_iadd_imm(&pb, addr, 64), 4, (gl_access_qualifier)0);
+      nir_def *flag = nir_ine_imm(&pb, raw, 0);
+      nir_def *word_flag = nir_u2u32(
+         &pb, nir_bcsel(&pb, flag, nir_imm_intN_t(&pb, tc.nz_bits, 16),
+                        nir_imm_intN_t(&pb, 0x0000, 16)));
+      nir_store_preamble(&pb, word_flag, .base = tc.base);
+      if (tc.overwrite_hi) {
+         nir_store_preamble(&pb, nir_imm_intN_t(&pb, 1, 16),
+                            .base = tc.base + 1);
+      }
+
+      nir_def *h = nir_load_preamble(&b, 1, 16, .base = tc.base);
+      nir_def *id = nir_u2f32(&b, nir_load_sample_id(&b));
+      nir_push_if(&b, nir_fneu(&b, h, nir_imm_float16(&b, 0.0f)));
+      agx_test_store_output(&b, nir_vec4(&b, id, id, id, id),
+                            nir_imm_int(&b, 0), nir_type_float32,
+                            FRAG_RESULT_DATA0);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_FALSE(agx_nir_opt_preamble_flag_ifs(b.shader));
+      ralloc_free(b.shader);
+   }
+}

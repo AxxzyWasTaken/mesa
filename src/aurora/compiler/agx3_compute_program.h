@@ -52,6 +52,8 @@ struct agx3_g17p_compute_program_desc {
     * base is materialized. Every relocation lies before the first COPY, at
     * the same offset in the composed program. */
    bool patchable;
+   bool long_ldimm;
+   const uint8_t *base_groups;
    struct agx_ioto_load_relocation *relocations;
    size_t relocation_capacity;
    size_t *relocation_count;

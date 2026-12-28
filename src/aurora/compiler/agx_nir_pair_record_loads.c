@@ -26,7 +26,8 @@ record_load(nir_intrinsic_instr *load)
 
    return (words || halves) &&
           !nir_intrinsic_sign_extend(load) &&
-          (nir_intrinsic_access(load) & ~ACCESS_IN_BOUNDS) == access &&
+          (nir_intrinsic_access(load) & ~(ACCESS_IN_BOUNDS | ACCESS_RESTRICT)) ==
+             access &&
           (nir_intrinsic_base(load) & ~AGX_NIR_MEMORY_BYTE_OFFSET_MASK) ==
              AGX_NIR_MEMORY_INDEX_BYTES;
 }
@@ -115,6 +116,108 @@ struct recent_record_load {
 };
 
 static bool
+is_disjoint_plain_store(const nir_intrinsic_instr *intr)
+{
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+      return false;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_shared:
+   case nir_intrinsic_store_scratch:
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output:
+   case nir_intrinsic_export_agx:
+   case nir_intrinsic_store_uvs_agx:
+   case nir_intrinsic_store_preamble:
+      return true;
+   case nir_intrinsic_store_deref: {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      return deref &&
+             nir_deref_mode_must_be(deref, nir_var_mem_shared |
+                                              nir_var_function_temp |
+                                              nir_var_shader_out);
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+is_plain_global_or_image_store(const nir_intrinsic_instr *intr)
+{
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+      return false;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_bounded:
+   case nir_intrinsic_store_global_offset:
+   case nir_intrinsic_store_agx:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_heap_store:
+      return true;
+   case nir_intrinsic_store_deref: {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      return deref &&
+             nir_deref_mode_must_be(deref, nir_var_mem_ssbo |
+                                              nir_var_mem_global);
+   }
+   default:
+      return false;
+   }
+}
+
+static void
+invalidate_recent_for_instr(struct recent_record_load *recent, unsigned count,
+                            const nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_call ||
+       instr->type == nir_instr_type_cmat_call) {
+      memset(recent, 0, count * sizeof(*recent));
+      return;
+   }
+   if (instr->type != nir_instr_type_intrinsic)
+      return;
+
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))) {
+      memset(recent, 0, count * sizeof(*recent));
+      return;
+   }
+
+   if (nir_intrinsic_infos[intr->intrinsic].flags & NIR_INTRINSIC_CAN_ELIMINATE)
+      return;
+
+   if (is_disjoint_plain_store(intr))
+      return;
+
+   if (is_plain_global_or_image_store(intr)) {
+      /* Without ACCESS_RESTRICT, a plain global/SSBO/image store may alias a
+       * NonWritable record load; drop only non-restrict entries so distinct
+       * restrict bindings still pair across stores. */
+      for (unsigned i = 0; i < count; ++i) {
+         if (recent[i].load &&
+             !(nir_intrinsic_access(recent[i].load) & ACCESS_RESTRICT))
+            recent[i].load = NULL;
+      }
+      return;
+   }
+
+   /* Barriers, fences, atomics, interlocks, discards/demotes, and unknown
+    * side-effecting intrinsics block pairing across them for all loads. */
+   memset(recent, 0, count * sizeof(*recent));
+}
+
+static bool
 pair_impl(nir_function_impl *impl)
 {
    bool progress = false;
@@ -130,12 +233,13 @@ pair_impl(nir_function_impl *impl)
       unsigned next = 0;
       uint32_t cur_pos = 0;
       nir_foreach_instr_safe(instr, block) {
-         if (instr->type != nir_instr_type_intrinsic)
+         if (instr->type != nir_instr_type_intrinsic ||
+             !record_load(nir_instr_as_intrinsic(instr))) {
+            invalidate_recent_for_instr(recent, ARRAY_SIZE(recent), instr);
             continue;
+         }
 
          nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
-         if (!record_load(load))
-            continue;
 
          nir_intrinsic_instr *cur = load;
          uint32_t pos = cur_pos++;

@@ -384,10 +384,12 @@ update_program(struct gl_context *ctx)
          ST_SET_STATE(dirty, ST_NEW_RASTERIZER);
    }
 
-   /* st_common_variant_key::drop_clip_dist depends on the later stages */
+   /* The clip distance fields of st_common_variant_key depend on the later
+    * stages, on the fragment shader only when no plane is enabled.
+    */
    if (!ctx->st->screen->caps.clip_planes &&
-       !ctx->Transform.ClipPlanesEnabled &&
-       (fp_changed || tep_changed || gp_changed)) {
+       ((fp_changed && !ctx->Transform.ClipPlanesEnabled) ||
+        tep_changed || gp_changed)) {
       if (writes_clip_dist(ctx->VertexProgram._Current))
          ST_SET_STATE(dirty, ST_NEW_VS_STATE);
 
@@ -397,6 +399,13 @@ update_program(struct gl_context *ctx)
       if (writes_clip_dist(ctx->GeometryProgram._Current))
          ST_SET_STATE(dirty, ST_NEW_GS_STATE);
    }
+
+   /* User clip planes go into the last stage, whatever it writes, and they
+    * add constants to it.
+    */
+   if (!ctx->st->screen->caps.clip_planes && st_user_clip_planes_enabled(ctx) &&
+       (vp_changed || tep_changed || gp_changed))
+      ST_SET_STATES(dirty, ctx->DriverFlags.NewClipPlaneEnable);
 
    if (cp_changed) {
       ST_SET_STATES(dirty, prev_cp_affected_states);

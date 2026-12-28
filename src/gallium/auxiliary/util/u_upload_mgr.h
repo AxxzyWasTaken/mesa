@@ -81,6 +81,21 @@ void
 u_upload_disable_persistent(struct u_upload_mgr *upload);
 
 /**
+ * Set a smaller initial slab size for progressive growth up to default_size.
+ * Each subsequent buffer allocation doubles the target slab size until reaching
+ * default_size. Preserved across u_upload_clone() and u_upload_clone_clientptr().
+ */
+void
+u_upload_set_initial_size(struct u_upload_mgr *upload, unsigned initial_size);
+
+/**
+ * Release the currently held upload buffer (unmapping it if mapped) and reset
+ * progressive slab sizing back to initial_size.
+ */
+void
+u_upload_release(struct u_upload_mgr *upload);
+
+/**
  * Destroy the upload manager.
  */
 void u_upload_destroy( struct u_upload_mgr *upload );

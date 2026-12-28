@@ -285,6 +285,18 @@ struct agx3_colour_link_info {
     * ordered on class pair 0 even where colour_classes does not name it. */
    bool interlock;
 
+   /* Producer-recorded AGX3 interlock wait in a split main fragment shader
+    * that waits on pair 0 alone (mask 12), so agx_fast_link can upgrade it
+    * in place to mask 13 (pair 0 + depth/coverage class 1) when paired with
+    * an epilog that runs late Z/S or coverage tests. */
+   bool interlock_wait_emitted;
+   uint16_t interlock_wait_mask;
+   uint32_t interlock_wait_offset;
+
+   /* Secondary epilog compiled assuming its linked main shader holds class 1
+    * alongside pair 0 (key->fs.main_pixel_held & 1). */
+   bool interlock_class1_from_main;
+
    bool copy_only;
    uint8_t copy_count;
    struct { uint16_t reg, uniform; } copies[4];
@@ -350,6 +362,8 @@ struct agx3_normflt_desc {
    bool dest_16;       /* f10 = 1: unpack into f16 lanes instead of f32 */
    bool dest_hint;     /* f11; set in every witness */
    uint16_t src;       /* 16-bit register holding the packed lanes */
+   bool src_cache;     /* f27: source cache hint */
+   bool src_discard;   /* f29: source discard (last use) */
    bool two_lanes;     /* unpack both bytes; false = one lane */
    bool snorm;         /* signed-normalized source */
    bool is_16bit;      /* 16-bit normalized lane */

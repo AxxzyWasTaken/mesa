@@ -326,6 +326,128 @@ check_mountinfo_separator(void)
 
 
 static int
+check_cgroup_hierarchy_cache(void)
+{
+   char temp[512];
+   make_temp_dir(temp, sizeof(temp));
+   char cg_path[640], mi_path[640], mnt_dir[640], leaf_dir[640], leaf2_dir[640];
+   char max_path[700], cur_path[700], max2_path[700], cur2_path[700];
+   snprintf(cg_path, sizeof(cg_path), "%s/cgroup", temp);
+   snprintf(mi_path, sizeof(mi_path), "%s/mountinfo", temp);
+   snprintf(mnt_dir, sizeof(mnt_dir), "%s/cg", temp);
+   snprintf(leaf_dir, sizeof(leaf_dir), "%s/cg/a", temp);
+   snprintf(leaf2_dir, sizeof(leaf2_dir), "%s/cg/b", temp);
+   snprintf(max_path, sizeof(max_path), "%s/memory.max", leaf_dir);
+   snprintf(cur_path, sizeof(cur_path), "%s/memory.current", leaf_dir);
+   snprintf(max2_path, sizeof(max2_path), "%s/memory.max", leaf2_dir);
+   snprintf(cur2_path, sizeof(cur2_path), "%s/memory.current", leaf2_dir);
+
+   assert(!mkdir(mnt_dir, 0700));
+   assert(!mkdir(leaf_dir, 0700));
+   assert(!mkdir(leaf2_dir, 0700));
+   write_file(cg_path, "0::/a\n");
+   char mountinfo[1024];
+   snprintf(mountinfo, sizeof(mountinfo),
+            "1 0 0:1 / %s rw - cgroup2 cgroup rw\n", mnt_dir);
+   write_file(mi_path, mountinfo);
+   write_file(max_path, "4096\n");
+   write_file(cur_path, "1024\n");
+   write_file(max2_path, "8192\n");
+   write_file(cur2_path, "512\n");
+
+   struct hk_cgroup_memory_cache *cache = calloc(1, sizeof(*cache));
+   assert(cache);
+
+   int64_t now = INT64_C(1000000000);
+   uint64_t avail = 0;
+
+   /* Initial lookup populates cache. */
+   assert(hk_get_cgroup_memory_available_cached(cache, cg_path, mi_path, now,
+                                                &avail));
+   assert(avail == 3072);
+   assert(cache->valid && !cache->overflow && cache->count == 1);
+
+   /* Within TTL, /proc files are NOT re-opened (remove them to prove it),
+    * while live memory.current updates are still reflected immediately. */
+   assert(!unlink(cg_path));
+   assert(!unlink(mi_path));
+   write_file(cur_path, "2048\n");
+   now += HK_CGROUP_HIERARCHY_CACHE_TTL_NS - 1;
+   assert(hk_get_cgroup_memory_available_cached(cache, cg_path, mi_path, now,
+                                                &avail));
+   assert(avail == 2048);
+
+   /* Unlimited hierarchy stays cached (returns false without touching proc). */
+   write_file(max_path, "max\n");
+   avail = 99;
+   assert(!hk_get_cgroup_memory_available_cached(cache, cg_path, mi_path, now,
+                                                 &avail));
+   assert(avail == 99);
+   write_file(max_path, "4096\n");
+
+   /* After TTL expires, proc files are re-parsed and pick up migration to /b. */
+   write_file(cg_path, "0::/b\n");
+   write_file(mi_path, mountinfo);
+   now += 1;
+   assert(hk_get_cgroup_memory_available_cached(cache, cg_path, mi_path, now,
+                                                &avail));
+   assert(avail == 7680);
+
+   /* If the cached leaf directory vanishes before TTL expiry, cache invalidates
+    * immediately and re-resolves from proc files. */
+   assert(!unlink(max2_path));
+   assert(!unlink(cur2_path));
+   assert(!rmdir(leaf2_dir));
+   write_file(cg_path, "0::/a\n");
+   now += 1000;
+   assert(hk_get_cgroup_memory_available_cached(cache, cg_path, mi_path, now,
+                                                &avail));
+   assert(avail == 2048);
+
+   /* Zero matching cgroup2 mounts stays cached until TTL expires. */
+   write_file(mi_path, "1 0 0:1 / /tmp rw - tmpfs tmpfs rw\n");
+   now += HK_CGROUP_HIERARCHY_CACHE_TTL_NS;
+   avail = 77;
+   assert(!hk_get_cgroup_memory_available_cached(cache, cg_path, mi_path, now,
+                                                 &avail));
+   assert(avail == 77 && cache->valid && cache->count == 0);
+   assert(!unlink(cg_path));
+   assert(!unlink(mi_path));
+   now += 1000;
+   assert(!hk_get_cgroup_memory_available_cached(cache, cg_path, mi_path, now,
+                                                 &avail));
+
+   /* More than HK_CGROUP_CACHE_MAX_MOUNTS matching mounts marks overflow and
+    * falls back to uncached reads without dropping any mount. */
+   char big_mi[4096];
+   size_t off = 0;
+   for (unsigned i = 0; i < HK_CGROUP_CACHE_MAX_MOUNTS + 1; i++) {
+      int n = snprintf(big_mi + off, sizeof(big_mi) - off,
+                       "%u 0 0:1 / %s rw - cgroup2 cgroup rw\n", i + 1,
+                       mnt_dir);
+      assert(n > 0 && (size_t)n < sizeof(big_mi) - off);
+      off += (size_t)n;
+   }
+   write_file(cg_path, "0::/a\n");
+   write_file(mi_path, big_mi);
+   now += HK_CGROUP_HIERARCHY_CACHE_TTL_NS;
+   assert(hk_get_cgroup_memory_available_cached(cache, cg_path, mi_path, now,
+                                                &avail));
+   assert(avail == 2048);
+   assert(cache->overflow && !cache->valid);
+
+   free(cache);
+   assert(!unlink(max_path));
+   assert(!unlink(cur_path));
+   assert(!unlink(cg_path));
+   assert(!unlink(mi_path));
+   assert(!rmdir(leaf_dir));
+   assert(!rmdir(mnt_dir));
+   assert(!rmdir(temp));
+   return 0;
+}
+
+static int
 check_swap_memory_budget(void)
 {
    const uint64_t mib = UINT64_C(1) << 20;
@@ -361,42 +483,56 @@ check_swap_memory_budget(void)
 
    /* Swap / RAM-backed zram active: MemAvailable < 1 GiB reserve (e.g. cold
     * anonymous pages awaiting kswapd under default watermark_scale_factor)
-    * credits half of SwapFree for ~2:1 zram overhead. */
-   assert(hk_effective_available_memory(768 * mib, 8 * gib, 16 * gib) ==
+    * credits two-thirds of SwapFree for ~2.5-3:1 zram compression. */
+   assert(hk_effective_available_memory(768 * mib, 6 * gib, 16 * gib) ==
           768 * mib + 4 * gib);
-   assert(hk_system_memory_budget_allows(256 * mib, 768 * mib, 8 * gib,
+   assert(hk_system_memory_budget_allows(256 * mib, 768 * mib, 6 * gib,
                                          16 * gib));
    assert(hk_system_memory_budget_allows(3 * gib + 768 * mib, 768 * mib,
-                                         8 * gib, 16 * gib));
+                                         6 * gib, 16 * gib));
    assert(!hk_system_memory_budget_allows(3 * gib + 768 * mib + 1, 768 * mib,
-                                          8 * gib, 16 * gib));
+                                          6 * gib, 16 * gib));
 
    /* Nearly exhausted swap still enforces the 1 GiB reserve. */
-   assert(hk_effective_available_memory(700 * mib, 512 * mib, 16 * gib) ==
+   assert(hk_effective_available_memory(700 * mib, 384 * mib, 16 * gib) ==
           956 * mib);
-   assert(!hk_system_memory_budget_allows(mib, 700 * mib, 512 * mib, 16 * gib));
-   assert(hk_effective_available_memory(700 * mib, gib, 16 * gib) ==
+   assert(!hk_system_memory_budget_allows(mib, 700 * mib, 384 * mib, 16 * gib));
+   assert(hk_effective_available_memory(700 * mib, 768 * mib, 16 * gib) ==
           1212 * mib);
-   assert(hk_system_memory_budget_allows(188 * mib, 700 * mib, gib, 16 * gib));
-   assert(!hk_system_memory_budget_allows(188 * mib + 1, 700 * mib, gib,
+   assert(hk_system_memory_budget_allows(188 * mib, 700 * mib, 768 * mib,
+                                         16 * gib));
+   assert(!hk_system_memory_budget_allows(188 * mib + 1, 700 * mib, 768 * mib,
                                           16 * gib));
 
-   /* Oversized swap (e.g. 64 GiB swap on 16 GiB RAM) is capped at half of
-    * currently occupied physical RAM so effective availability never exceeds
+   /* Oversized swap (e.g. 64 GiB swap on 16 GiB RAM) is capped at two-thirds
+    * of currently occupied physical RAM so effective availability never exceeds
     * total physical RAM. */
+   const uint64_t occ_16g = 16 * gib - 512 * mib;
    const uint64_t eff_big_swap =
       hk_effective_available_memory(512 * mib, 64 * gib, 16 * gib);
-   assert(eff_big_swap == 512 * mib + (16 * gib - 512 * mib) / 2);
+   assert(eff_big_swap ==
+          512 * mib + (occ_16g / 3) * 2 + ((occ_16g % 3) * 2) / 3);
    assert(eff_big_swap <= 16 * gib);
    assert(hk_system_memory_budget_allows(eff_big_swap - gib, 512 * mib,
                                          64 * gib, 16 * gib));
    assert(!hk_system_memory_budget_allows(eff_big_swap - gib + 1, 512 * mib,
                                           64 * gib, 16 * gib));
 
-   /* Hard physical RAM floor (reserve / 8): critically low MemAvailable
-    * withholds all swap credit even when gigabytes of swap are free. */
+   /* 8 GiB UMA system with 8 GiB zram swap under heavy Blender-style load:
+    * MemAvailable sits at 32-100 MiB while kswapd maintains wmark_low/high.
+    * Allocations succeed with abundant or partial swap free, and fail once
+    * swap is nearly exhausted or MemAvailable drops below the 16 MiB floor. */
+   const uint64_t ram_8g = 7680 * mib;
+   assert(hk_system_memory_budget_allows(512 * mib, 64 * mib, 8 * gib, ram_8g));
+   assert(hk_system_memory_budget_allows(256 * mib, 32 * mib, 2 * gib, ram_8g));
+   assert(!hk_system_memory_budget_allows(mib, 32 * mib, gib, ram_8g));
+   assert(!hk_system_memory_budget_allows(mib, 16 * mib - 1, 8 * gib, ram_8g));
+
+   /* Hard physical RAM floor (reserve / 64 = 16 MiB at the 1 GiB reserve):
+    * critically low MemAvailable withholds all swap credit even when gigabytes
+    * of swap are free. */
    const uint64_t floor_16g = gib / HK_MEMORY_PHYSICAL_FLOOR_DIV;
-   assert(floor_16g == 128 * mib);
+   assert(floor_16g == 16 * mib);
    assert(hk_effective_available_memory(floor_16g - 1, 16 * gib, 16 * gib) ==
           floor_16g - 1);
    assert(hk_effective_available_memory(floor_16g - 1, UINT64_MAX, 16 * gib) ==
@@ -406,26 +542,26 @@ check_swap_memory_budget(void)
    assert(hk_system_memory_budget_allows(HK_MEMORY_CHECK_MIN - 1,
                                          floor_16g - 1, 16 * gib, 16 * gib));
    /* At the floor, swap credit applies cleanly. */
-   assert(hk_effective_available_memory(floor_16g, 8 * gib, 16 * gib) ==
+   assert(hk_effective_available_memory(floor_16g, 6 * gib, 16 * gib) ==
           floor_16g + 4 * gib);
-   assert(hk_system_memory_budget_allows(256 * mib, floor_16g, 8 * gib,
+   assert(hk_system_memory_budget_allows(256 * mib, floor_16g, 6 * gib,
                                          16 * gib));
 
-   /* Above 50 GiB RAM, both the reserve (2%) and the floor (reserve / 8)
+   /* Above 50 GiB RAM, both the reserve (2%) and the floor (reserve / 64)
     * scale proportionally with total RAM. */
    const uint64_t reserve_128g = (128 * gib) / 50;
    const uint64_t floor_128g = reserve_128g / HK_MEMORY_PHYSICAL_FLOOR_DIV;
-   assert(floor_128g > 128 * mib);
+   assert(floor_128g > 16 * mib);
    assert(hk_effective_available_memory(floor_128g - 1, 64 * gib, 128 * gib) ==
           floor_128g - 1);
    assert(!hk_system_memory_budget_allows(mib, floor_128g - 1, 64 * gib,
                                           128 * gib));
-   assert(hk_effective_available_memory(floor_128g, 64 * gib, 128 * gib) ==
+   assert(hk_effective_available_memory(floor_128g, 48 * gib, 128 * gib) ==
           floor_128g + 32 * gib);
-   assert(hk_system_memory_budget_allows(gib, floor_128g, 64 * gib, 128 * gib));
+   assert(hk_system_memory_budget_allows(gib, floor_128g, 48 * gib, 128 * gib));
 
    /* Overflow, underflow, total_ram == 0, and avail_ram > total_ram safety. */
-   assert(hk_effective_available_memory(512 * mib, 8 * gib, 0) ==
+   assert(hk_effective_available_memory(512 * mib, 6 * gib, 0) ==
           512 * mib + 4 * gib);
    assert(hk_effective_available_memory(UINT64_MAX, UINT64_MAX, 0) ==
           UINT64_MAX);
@@ -554,6 +690,7 @@ main(int argc, char **argv)
    assert(check_octal_unescape_bounds() == 0);
    assert(check_counter_truncation() == 0);
    assert(check_mountinfo_separator() == 0);
+   assert(check_cgroup_hierarchy_cache() == 0);
    assert(check_swap_memory_budget() == 0);
    puts("PASS: cgroup memory headroom, swap/zram budget math, and malformed input");
    return 0;

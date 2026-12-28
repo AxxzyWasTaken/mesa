@@ -108,6 +108,8 @@ agx3_g17p_compute_program_generate(
          .range_count = desc->uniform_range_count,
          .cprog_inputs = desc->cprog_inputs,
          .patchable = desc->patchable,
+         .long_ldimm = desc->long_ldimm,
+         .base_groups = desc->base_groups,
       };
       const struct agx3_ioto_uniform_program_workspace workspace = {
          .body = body,

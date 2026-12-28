@@ -251,9 +251,22 @@ capture_fs(VkCommandBuffer cmd, bool dual,
       const struct agx_blend_rt_key rt = out.key.epilog.blend.rt[i];
       const struct agx_blend_standard blend =
          agx_unpack_blend_standard(rt.mode);
-      REQUIRE(!rt.advanced_blend && rt.colormask == state.colorWriteMask);
+      if (!dual && i == 0) {
+         /* VK_ATTACHMENT_UNUSED has no format, so its blend mode is
+          * canonicalized to opaque while preserving the raw mask. */
+         REQUIRE(!rt.advanced_blend && rt.colormask == state.colorWriteMask);
+         REQUIRE(rt.mode == agx_opaque_blend_mode());
+         continue;
+      }
+      /* Full existing-channel masks canonicalize to 0xf, and missing alpha
+       * channels canonicalize to opaque ADD(ONE, ZERO). */
+      const bool alpha = (state.colorWriteMask & 8) != 0;
+      REQUIRE(out.key.epilog.rt_formats[i] != PIPE_FORMAT_NONE);
+      REQUIRE(!rt.advanced_blend && rt.colormask == 0xf);
       REQUIRE(blend.rgb_func == vk_blend_op_to_pipe(state.colorBlendOp));
-      REQUIRE(blend.alpha_func == vk_blend_op_to_pipe(state.alphaBlendOp));
+      REQUIRE(blend.alpha_func ==
+              (alpha ? vk_blend_op_to_pipe(state.alphaBlendOp)
+                     : PIPE_BLEND_ADD));
       REQUIRE(blend.rgb_src_factor ==
               vk_blend_factor_to_pipe(
                  dual ? state.srcColorBlendFactor
@@ -263,13 +276,15 @@ capture_fs(VkCommandBuffer cmd, bool dual,
                  dual ? state.dstColorBlendFactor
                       : generic_factor(state.dstColorBlendFactor)));
       REQUIRE(blend.alpha_src_factor ==
-              vk_blend_factor_to_pipe(
-                 dual ? state.srcAlphaBlendFactor
-                      : generic_factor(state.srcAlphaBlendFactor)));
+              (alpha ? vk_blend_factor_to_pipe(
+                          dual ? state.srcAlphaBlendFactor
+                               : generic_factor(state.srcAlphaBlendFactor))
+                     : PIPE_BLENDFACTOR_ONE));
       REQUIRE(blend.alpha_dst_factor ==
-              vk_blend_factor_to_pipe(
-                 dual ? state.dstAlphaBlendFactor
-                      : generic_factor(state.dstAlphaBlendFactor)));
+              (alpha ? vk_blend_factor_to_pipe(
+                          dual ? state.dstAlphaBlendFactor
+                               : generic_factor(state.dstAlphaBlendFactor))
+                     : PIPE_BLENDFACTOR_ZERO));
    }
    return out;
 }

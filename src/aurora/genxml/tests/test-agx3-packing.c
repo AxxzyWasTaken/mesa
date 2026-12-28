@@ -1053,14 +1053,22 @@ test_agx3_cdm_barrier(void)
       CHECK_EQ(scoped, full.chip == AGX_CHIP_G17D);
       CHECK_EQ(agx3_cdm_barrier_pack(&full, packed), scoped);
       if (scoped) {
-         CHECK_EQ(agx3_cmdstream_load_le32(packed), 0x6000017c);
+         CHECK_EQ(agx3_cmdstream_load_le32(packed), 0x60000170);
          CHECK_EQ(agx3_cdm_barrier_unpack(full.chip, packed, sizeof(packed),
                                           &decoded),
                   true);
          CHECK_EQ(decoded.flush_memory, true);
          CHECK_EQ(decoded.flags, 0);
+         agx3_cmdstream_store_le32(packed, 0x6000017c);
+         CHECK_EQ(agx3_cdm_barrier_unpack(full.chip, packed, sizeof(packed),
+                                          &decoded),
+                  false);
       } else {
          agx3_cmdstream_store_le32(packed, 0x6000017c);
+         CHECK_EQ(agx3_cdm_barrier_unpack(full.chip, packed, sizeof(packed),
+                                          &decoded),
+                  false);
+         agx3_cmdstream_store_le32(packed, 0x60000170);
          CHECK_EQ(agx3_cdm_barrier_unpack(full.chip, packed, sizeof(packed),
                                           &decoded),
                   false);

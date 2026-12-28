@@ -4,6 +4,7 @@
  */
 
 #include "aurora/compiler/agx3_subgroup_core.h"
+#include "aurora/compiler/agx3_compose/agx3_decode.h"
 #include "util/macros.h"
 
 #include <stdio.h>
@@ -487,11 +488,14 @@ test_ballot_vectors(void)
    static const uint8_t int_live_b[] = {
       0x17, 0x07, 0x54, 0x00, 0x02, 0x08, 0x00, 0xb8, 0xa2, 0x02,
    };
+   static const uint8_t int_live_c[] = {
+      0x27, 0x00, 0x00, 0x3a, 0x21, 0x00, 0xae, 0x02, 0x08, 0x80, 0x20, 0x04,
+   };
    d.src_live = true;
    CHECK(agx3_subgroup_encode_ballot(AGX_ISA_ENCODING_AGX3B, &d, out, &length));
    CHECK(bytes_equal(out, length, int_live_b, sizeof(int_live_b)));
    CHECK(agx3_subgroup_encode_ballot(AGX_ISA_ENCODING_AGX3C, &d, out, &length));
-   CHECK(bytes_equal(out, length, int_c, sizeof(int_c)));
+   CHECK(bytes_equal(out, length, int_live_c, sizeof(int_live_c)));
    d.src_live = false;
 
    d.dest = 4;
@@ -1153,6 +1157,118 @@ test_half_reduce_vectors(void)
    return 0;
 }
 
+static int
+test_ballot_liveness_and_imm_bounds(void)
+{
+   uint8_t out[AGX3_SUBGROUP_MAX_LENGTH], length = 0;
+
+   /* f27 (source-0 hardware discard) must be 0 whenever src_live is true
+    * and 1 whenever src_live is false, across every non-immediate ballot form
+    * on AGX3B, AGX3C (M5), and AGX3C+g18g (G18G). */
+   static const struct {
+      enum agx_isa_encoding enc;
+      bool g18g;
+      bool quad;
+      enum agx3_subgroup_ballot_type type;
+      uint8_t cond;
+      enum agx3_mnemonic mn;
+   } nonimm_cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, false, false, AGX3_SUBGROUP_BALLOT_INTEGER, 5, AGX3_MN_simdiballot},
+      {AGX_ISA_ENCODING_AGX3B, false, false, AGX3_SUBGROUP_BALLOT_INTEGER, 6, AGX3_MN_simdiballot},
+      {AGX_ISA_ENCODING_AGX3B, false, true,  AGX3_SUBGROUP_BALLOT_INTEGER, 4, AGX3_MN_quadiballot},
+      {AGX_ISA_ENCODING_AGX3B, false, true,  AGX3_SUBGROUP_BALLOT_INTEGER, 5, AGX3_MN_quadiballot},
+      {AGX_ISA_ENCODING_AGX3B, false, false, AGX3_SUBGROUP_BALLOT_FLOAT,   0, AGX3_MN_simdfballot},
+      {AGX_ISA_ENCODING_AGX3B, false, false, AGX3_SUBGROUP_BALLOT_FLOAT,   1, AGX3_MN_simdfballot},
+      {AGX_ISA_ENCODING_AGX3B, false, true,  AGX3_SUBGROUP_BALLOT_FLOAT,   0, AGX3_MN_quadfballot},
+      {AGX_ISA_ENCODING_AGX3C, false, false, AGX3_SUBGROUP_BALLOT_INTEGER, 5, AGX3_MN_simdiballot},
+      {AGX_ISA_ENCODING_AGX3C, false, false, AGX3_SUBGROUP_BALLOT_INTEGER, 6, AGX3_MN_simdiballot},
+      {AGX_ISA_ENCODING_AGX3C, true,  false, AGX3_SUBGROUP_BALLOT_INTEGER, 5, AGX3_MN_simdiballot},
+      {AGX_ISA_ENCODING_AGX3C, true,  false, AGX3_SUBGROUP_BALLOT_INTEGER, 6, AGX3_MN_simdiballot},
+      {AGX_ISA_ENCODING_AGX3C, true,  true,  AGX3_SUBGROUP_BALLOT_INTEGER, 4, AGX3_MN_quadiballot},
+      {AGX_ISA_ENCODING_AGX3C, true,  false, AGX3_SUBGROUP_BALLOT_FLOAT,   0, AGX3_MN_simdfballot},
+      {AGX_ISA_ENCODING_AGX3C, true,  false, AGX3_SUBGROUP_BALLOT_FLOAT,   1, AGX3_MN_simdfballot},
+      {AGX_ISA_ENCODING_AGX3C, true,  true,  AGX3_SUBGROUP_BALLOT_FLOAT,   0, AGX3_MN_quadfballot},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(nonimm_cases); ++i) {
+      const agx3_table *tbl = nonimm_cases[i].enc == AGX_ISA_ENCODING_AGX3B
+                                 ? &agx3b_table
+                                 : &agx3c_table;
+      for (unsigned live = 0; live < 2; ++live) {
+         const struct agx3_subgroup_ballot_desc d = {
+            .quad = nonimm_cases[i].quad,
+            .type = nonimm_cases[i].type,
+            .dest = 2,
+            .src = 4,
+            .src_live = live != 0,
+            .condition = nonimm_cases[i].cond,
+         };
+         const bool ok = nonimm_cases[i].g18g
+            ? agx3_subgroup_encode_ballot_g18g(nonimm_cases[i].enc, &d, out,
+                                               &length)
+            : agx3_subgroup_encode_ballot(nonimm_cases[i].enc, &d, out,
+                                          &length);
+         CHECK(ok);
+         uint64_t f[AGX3_MAX_FIELDS] = {0};
+         CHECK(agx3_decode(tbl, out, length, nonimm_cases[i].mn, f) >= 0);
+         CHECK(f[23] == 2);
+         CHECK(f[16] == 4);
+         CHECK(f[27] == (live ? 0u : 1u));
+      }
+   }
+
+   /* G18G immediate live ballot keeps f25 = 1 and f27 = 0. */
+   {
+      const struct agx3_subgroup_ballot_desc d = {
+         .type = AGX3_SUBGROUP_BALLOT_INTEGER,
+         .dest = 0,
+         .src = 4,
+         .compare_immediate = true,
+         .compare_value = 0,
+         .src_live = true,
+         .condition = 4,
+         .invert = true,
+      };
+      CHECK(agx3_subgroup_encode_ballot_g18g(AGX_ISA_ENCODING_AGX3C, &d, out,
+                                             &length));
+      uint64_t f[AGX3_MAX_FIELDS] = {0};
+      CHECK(agx3_decode(&agx3c_table, out, length, AGX3_MN_simdiballot, f) >= 0);
+      CHECK(f[25] == 1);
+      CHECK(f[27] == 0);
+   }
+
+   /* f30 immediate comparand maxes at UINT8_MAX (255). */
+   for (unsigned c = 0; c < 3; ++c) {
+      const enum agx_isa_encoding enc =
+         c == 0 ? AGX_ISA_ENCODING_AGX3B : AGX_ISA_ENCODING_AGX3C;
+      const bool g18g = c == 2;
+      const agx3_table *tbl =
+         enc == AGX_ISA_ENCODING_AGX3B ? &agx3b_table : &agx3c_table;
+      struct agx3_subgroup_ballot_desc d = {
+         .type = AGX3_SUBGROUP_BALLOT_INTEGER,
+         .dest = 0,
+         .src = 2,
+         .compare_immediate = true,
+         .compare_value = UINT8_MAX,
+         .condition = 1,
+      };
+      const bool ok255 = g18g
+         ? agx3_subgroup_encode_ballot_g18g(enc, &d, out, &length)
+         : agx3_subgroup_encode_ballot(enc, &d, out, &length);
+      CHECK(ok255);
+      uint64_t f[AGX3_MAX_FIELDS] = {0};
+      CHECK(agx3_decode(tbl, out, length, AGX3_MN_simdiballot, f) >= 0);
+      CHECK(f[38] == 1);
+      CHECK(f[30] == UINT8_MAX);
+
+      d.compare_value = UINT8_MAX + 1;
+      const bool ok256 = g18g
+         ? agx3_subgroup_encode_ballot_g18g(enc, &d, out, &length)
+         : agx3_subgroup_encode_ballot(enc, &d, out, &length);
+      CHECK(!ok256);
+   }
+   return 0;
+}
+
 int
 main(void)
 {
@@ -1160,6 +1276,7 @@ main(void)
    CHECK(test_half_broadcast_vectors() == 0);
    CHECK(test_register_lane_hint_vectors() == 0);
    CHECK(test_ballot_vectors() == 0);
+   CHECK(test_ballot_liveness_and_imm_bounds() == 0);
    CHECK(test_reduce_vectors() == 0);
    CHECK(test_half_reduce_vectors() == 0);
    CHECK(test_rejection() == 0);

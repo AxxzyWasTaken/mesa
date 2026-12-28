@@ -160,9 +160,9 @@ draw(VkCommandBuffer cb, enum target target, enum draw which)
                          pipelines[target][which]);
    PROC(CmdBindDescriptorSets)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0,
                                1, &set, 0, NULL);
-   /* The driver can run a pass with one full-screen triangle as a dispatch.
-    * Two instances keep it a render. */
-   PROC(CmdDraw)(cb, 3, 2, 0, 0);
+   /* The driver can run a small pass of up to HK_FS2CS_MAX_TRIS triangles as a
+    * dispatch. Nine instances keep it a render. */
+   PROC(CmdDraw)(cb, 3, 9, 0, 0);
 }
 
 static void

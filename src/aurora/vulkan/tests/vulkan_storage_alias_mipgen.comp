@@ -1,0 +1,21 @@
+/* Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// Sampled read of one level, storage write of the next: the largest of the four source texels.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform writeonly image2DArray dst;
+layout(set = 0, binding = 1) uniform texture2DArray src;
+layout(push_constant) uniform PC { uint seed; uint mode; uint w; uint h; } pc;
+void main()
+{
+   ivec3 p = ivec3(gl_GlobalInvocationID);
+   if (p.x >= pc.w || p.y >= pc.h)
+      return;
+   ivec2 last = textureSize(src, 0).xy - 1;
+   vec4 v = vec4(0.0);
+   for (int i = 0; i < 4; ++i)
+      v = max(v, texelFetch(src, ivec3(min(p.xy * 2 + ivec2(i & 1, i >> 1), last), p.z), 0));
+   imageStore(dst, p, v);
+}

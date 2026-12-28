@@ -377,6 +377,8 @@ instrs_equal(const void *_i1, const void *_i2)
       return false;
    if (i1->uniform_cond != i2->uniform_cond)
       return false;
+   if (i1->likely_empty_exec != i2->likely_empty_exec)
+      return false;
    if (i1->loop_exit != i2->loop_exit)
       return false;
    if (i1->dim != i2->dim)
@@ -388,6 +390,8 @@ instrs_equal(const void *_i1, const void *_i2)
    if (i1->agx3_tex_coord_start != i2->agx3_tex_coord_start)
       return false;
    if (i1->agx3_tex_coords_staged != i2->agx3_tex_coords_staged)
+      return false;
+   if (i1->agx3_inline_stage != i2->agx3_inline_stage)
       return false;
    if (i1->agx3_cube_scalar_coords != i2->agx3_cube_scalar_coords)
       return false;
@@ -450,6 +454,8 @@ instrs_equal(const void *_i1, const void *_i2)
       return false;
    if (i1->no_contraction != i2->no_contraction)
       return false;
+   if (i1->no_reassoc != i2->no_reassoc)
+      return false;
    /* Narrowing toward zero and to nearest even are different values. */
    if (i1->round_toward_zero != i2->round_toward_zero)
       return false;
@@ -467,36 +473,55 @@ instrs_equal(const void *_i1, const void *_i2)
    return true;
 }
 
-/* M5 unpacked 2D/3D scalar LOD/bias samples require their half-float source to
- * be discarded at the sample (agx3_pack_binary.c). Extending the live range of
- * that source past the sample strips the discard bit. */
-static bool
-m5_unpacked_scalar_lod(const agx_context *ctx, const agx_instr *I)
-{
-   return ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-          I->op == AGX_OPCODE_TEXTURE_SAMPLE && !I->memory_is_packed &&
-          (I->dim == AGX_DIM_2D || I->dim == AGX_DIM_3D) &&
-          (I->lod_mode == AGX_LOD_MODE_LOD_MIN ||
-           I->lod_mode == AGX_LOD_MODE_AUTO_LOD_BIAS) &&
-          I->src[1].type == AGX_INDEX_NORMAL &&
-          I->src[1].size == AGX_SIZE_16;
-}
-
-/* The source of I that must die at I, or -1. Besides the LOD above, an
- * accumulating matmad16_agx3 writes its result over its accumulator, which
- * agx_lower_agx3_matrix_sources() copies for each one: merging two of those
- * copies leaves the first matmad16 nothing it may overwrite, and RA refuses
- * the shader. */
+/* The source of I that must die at I, or -1. Besides an unpacked LOD, an
+ * accumulating matmad16_agx3 writes its result over its accumulator (copied by
+ * agx_lower_agx3_matrix_sources()), and an AGX3B returning device atomic writes
+ * its result over its value operand (privatized by
+ * agx_lower_agx3b_atomic_returns()): merging two of those operands leaves the
+ * first consumer nothing it may overwrite, and RA/packing refuses the shader. */
 static int
 src_must_die(const agx_context *ctx, const agx_instr *I)
 {
-   if (m5_unpacked_scalar_lod(ctx, I))
+   if (agx3c_unpacked_scalar_lod(ctx, I))
       return 1;
    if (I->op == AGX_OPCODE_MATMAD16_AGX3 &&
        !(I->matrix_type & AGX3_MATRIX_ZERO_ACCUM) &&
        I->src[2].type == AGX_INDEX_NORMAL)
       return 2;
+   if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B &&
+       I->op == AGX_OPCODE_ATOMIC && I->nr_dests == 1 &&
+       !agx_is_null(I->dest[0]) && I->src[0].type == AGX_INDEX_NORMAL)
+      return 0;
    return -1;
+}
+
+static inline bool
+is_cse_sr_coverage(const agx_instr *I)
+{
+   return I->op == AGX_OPCODE_GET_SR_COVERAGE &&
+          I->sr == AGX_SR_INPUT_SAMPLE_MASK &&
+          I->nr_dests == 1 && I->nr_srcs == 0 &&
+          (I->dest[0].size == AGX_SIZE_16 || I->dest[0].size == AGX_SIZE_32);
+}
+
+static inline bool
+instr_invalidates_sr_coverage(const agx_instr *I)
+{
+   const enum agx_schedule_class cls = agx_opcodes_info[I->op].schedule_class;
+   if (cls != AGX_SCHEDULE_CLASS_COVERAGE &&
+       cls != AGX_SCHEDULE_CLASS_BARRIER &&
+       cls != AGX_SCHEDULE_CLASS_INVALID)
+      return false;
+
+   switch (I->op) {
+   case AGX_OPCODE_GET_SR_COVERAGE:
+   case AGX_OPCODE_GET_COVERAGE_1X_AGX3:
+   case AGX_OPCODE_DFDX:
+   case AGX_OPCODE_DFDY:
+      return false;
+   default:
+      return true;
+   }
 }
 
 /* Determines what instructions the above routines have to handle */
@@ -504,11 +529,12 @@ static bool
 instr_can_cse(const agx_context *ctx, const agx_instr *I)
 {
    if (!agx_opcodes_info[I->op].can_eliminate ||
-       !agx_opcodes_info[I->op].can_reorder)
+       (!agx_opcodes_info[I->op].can_reorder && !is_cse_sr_coverage(I)))
       return false;
 
    if (I->agx3_tex_coord_stage || I->agx3_tex_coord_component ||
-       I->agx3_tex_coord_start || I->agx3_tex_coords_staged)
+       I->agx3_tex_coord_start || I->agx3_tex_coords_staged ||
+       I->agx3_inline_stage)
       return false;
 
    agx_foreach_dest(I, d) {
@@ -646,18 +672,11 @@ use_accepts_negated_diff(const agx_context *ctx, const agx_instr *user,
    if (user->dest[0].size != expected_size || user->round_toward_zero)
       return false;
 
-   /* Post-legalization AGX3 packing rejects .neg on HMUL, AGX3B HADD,
-    * AGX3C saturated HADD, and AGX3B saturated HFMA. */
-   if (ctx->key && agx_isa_is_agx3(ctx->key->dev.encoding)) {
-      const enum agx_isa_encoding enc = ctx->key->dev.encoding;
-      if (user->op == AGX_OPCODE_HMUL)
-         return false;
-      if (user->op == AGX_OPCODE_HADD &&
-          (enc == AGX_ISA_ENCODING_AGX3B ||
-           (user->saturate && !ctx->key->dev.emit_agx3d)))
-         return false;
-      if (user->op == AGX_OPCODE_HFMA && user->saturate &&
-          enc == AGX_ISA_ENCODING_AGX3B)
+   /* Post-legalization AGX3B packing rejects .neg on HMUL, HADD, and
+    * saturated HFMA. AGX3C (M5 and G18G) encodes .neg natively on all three. */
+   if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
+      if (user->op == AGX_OPCODE_HMUL || user->op == AGX_OPCODE_HADD ||
+          (user->op == AGX_OPCODE_HFMA && user->saturate))
          return false;
    }
 
@@ -810,6 +829,15 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
             BITSET_SET(pinned, I->src[s].value);
          }
       }
+   } else if (ctx->key && ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3B) {
+      agx_foreach_instr_global(ctx, I) {
+         if (I->op == AGX_OPCODE_ATOMIC && I->nr_dests == 1 &&
+             !agx_is_null(I->dest[0]) && I->src[0].type == AGX_INDEX_NORMAL) {
+            if (!pinned)
+               pinned = BITSET_CALLOC(ctx->alloc);
+            BITSET_SET(pinned, I->src[0].value);
+         }
+      }
    }
 
    uint8_t stack_sizes[1024];
@@ -911,6 +939,7 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
       }
 
       unsigned position = 0;
+      agx_instr *cached_sr_cov[2] = {NULL, NULL};
       agx_foreach_instr_in_block(block, instr) {
          ++position;
          agx_foreach_ssa_src(instr, s) {
@@ -922,6 +951,14 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
                if (flip_neg)
                   instr->src[s].neg = !instr->src[s].neg;
                changed = true;
+            }
+         }
+         if (instr_invalidates_sr_coverage(instr)) {
+            for (unsigned w = 0; w < ARRAY_SIZE(cached_sr_cov); ++w) {
+               if (cached_sr_cov[w]) {
+                  _mesa_set_remove_key(instr_set, cached_sr_cov[w]);
+                  cached_sr_cov[w] = NULL;
+               }
             }
          }
          if (!instr_can_cse(ctx, instr))
@@ -943,19 +980,43 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
 
          if (!found) {
             _mesa_set_add(instr_set, instr);
+            if (is_cse_sr_coverage(instr))
+               cached_sr_cov[instr->dest[0].size == AGX_SIZE_32 ? 1 : 0] =
+                  instr;
             continue;
          }
 
          if (found) {
-            if (require_overlap) {
+            if (!require_overlap) {
+               if (pinned && (instr->op == AGX_OPCODE_COLLECT ||
+                              instr->op == AGX_OPCODE_MOV)) {
+                  bool a_pinned = false, b_pinned = false;
+                  agx_foreach_ssa_dest(instr, d) {
+                     a_pinned |= BITSET_TEST(pinned, match->dest[d].value);
+                     b_pinned |= BITSET_TEST(pinned, instr->dest[d].value);
+                  }
+                  if (a_pinned || b_pinned) {
+                     if (!negated_match && a_pinned && !b_pinned) {
+                        instr->shift_amount_zero_or_16 |=
+                           match->shift_amount_zero_or_16;
+                        entry->key = instr;
+                     }
+                     continue;
+                  }
+               }
+            } else {
                bool safe = true;
+               bool b_pinned = false;
                unsigned min_ext_from = position;
                agx_foreach_ssa_dest(instr, d) {
                   const unsigned a = match->dest[d].value;
                   const unsigned b = instr->dest[d].value;
-                  if (pinned &&
-                      (BITSET_TEST(pinned, a) || BITSET_TEST(pinned, b)))
-                     safe = false;
+                  if (pinned) {
+                     if (BITSET_TEST(pinned, b))
+                        b_pinned = true;
+                     if (BITSET_TEST(pinned, a) || BITSET_TEST(pinned, b))
+                        safe = false;
+                  }
                   if (has_live_out)
                      safe &= !u_sparse_bitset_test(&block->live_out, b);
 
@@ -985,10 +1046,16 @@ agx_opt_cse_impl(agx_context *ctx, enum cse_mode mode, unsigned max_demand,
                }
                if (!safe) {
                   if (!negated_match) {
-                     instr->shift_amount_zero_or_16 |=
-                        match->shift_amount_zero_or_16;
-                     entry->key = instr;
-                  } else {
+                     if (!b_pinned) {
+                        instr->shift_amount_zero_or_16 |=
+                           match->shift_amount_zero_or_16;
+                        entry->key = instr;
+                        if (is_cse_sr_coverage(instr))
+                           cached_sr_cov[instr->dest[0].size == AGX_SIZE_32 ? 1
+                                                                            : 0] =
+                              instr;
+                     }
+                  } else if (!b_pinned) {
                      _mesa_set_add(instr_set, instr);
                   }
                   continue;

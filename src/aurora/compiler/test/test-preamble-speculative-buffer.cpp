@@ -725,3 +725,439 @@ TEST(PreambleSpeculativeBuffer, DecodesMemoryBaseBitfieldsAndByteOffset)
       ralloc_free(b.shader);
    }
 }
+
+/* On !soft_fault targets with a saturated preamble, bounds-guardable
+ * speculative buffer-descriptor loads must compete directly against
+ * non-speculative preamble candidates rather than being limited to leftover
+ * free halves, while loads feeding a bounds check still remain unpromoted. */
+TEST(PreambleSpeculativeBuffer, SaturatedPreamblePromotesSpeculativeLoads)
+{
+   struct {
+      const char *name;
+      bool g17p, agx3c, agx3d;
+   } targets[] = {
+      {"AGX2", false, false, false},
+      {"AGX3B", true, false, false},
+      {"AGX3C", true, true, false},
+      {"AGX3D", true, true, true},
+   };
+
+   for (const auto &t : targets) {
+      SCOPED_TRACE(t.name);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "sat_spec_%s", t.name);
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *tbl = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *base_u = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *sid = nir_load_sample_id(&b);
+
+      nir_def *desc = nir_load_constant_agx(
+         &b, 4, 32, tbl, zero, .access = VALID_DESCRIPTOR, .base = 0,
+         .format = PIPE_FORMAT_R32_UINT);
+      nir_def *addr = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                             nir_channel(&b, desc, 1));
+      nir_def *bound = nir_channel(&b, desc, 2);
+
+      /* Saturate the uniform budget with low-priority single-use top-level
+       * uniform ALU so a pre-promotion trial leaves zero free halves. */
+      nir_def *acc = sid;
+      for (unsigned i = 0; i < 280; ++i) {
+         nir_def *u = nir_iadd_imm(&b, base_u, (i + 1) * 17u);
+         acc = nir_ixor(&b, acc, u);
+      }
+
+      /* High-value speculative vec4 load inside a divergent loop, plus a
+       * bounds-check-feeding load that must remain in main on !soft_fault. */
+      nir_push_if(&b, nir_ine_imm(&b, sid, 0));
+      nir_def *guarded_raw = nir_load_agx(
+         &b, 2, 32, addr, nir_imm_int(&b, 8), .access = BUFFER_READ, .base = 0,
+         .format = PIPE_FORMAT_R32_UINT);
+      nir_def *bounded = nir_bounds_agx(
+         &b, nir_channel(&b, guarded_raw, 0), nir_imm_int(&b, 36), bound);
+      acc = nir_iadd(&b, acc, bounded);
+
+      nir_push_loop(&b);
+      nir_def *hot = nir_load_constant_agx(
+         &b, 4, 32, addr, nir_imm_int(&b, 3), .access = BUFFER_READ, .base = 2,
+         .format = PIPE_FORMAT_R32_UINT);
+      nir_def *hot_sum = nir_iadd(&b, nir_channel(&b, hot, 0),
+                                  nir_channel(&b, hot, 1));
+      agx_test_store_output(&b, nir_iadd(&b, acc, hot_sum), zero,
+                            nir_type_uint32, FRAG_RESULT_DATA0);
+      nir_break_if(&b, nir_ieq_imm(&b, sid, 1));
+      nir_pop_loop(&b, NULL);
+      nir_pop_if(&b, NULL);
+
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      unsigned sizes[] = {6, 0, 0};
+      ASSERT_TRUE(agx_nir_opt_preamble_capped(
+         b.shader, sizes, t.g17p, t.agx3c, t.agx3d, false, 0, NULL));
+      nir_validate_shader(b.shader, "after saturated speculative preamble");
+
+      unsigned preamble_hot = 0, guarded_hot = 0;
+      unsigned main_hot = 0, main_bounded = 0;
+      bool main_speculatable = false;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *I = nir_instr_as_intrinsic(instr);
+               if (I->intrinsic != nir_intrinsic_load_constant_agx &&
+                   I->intrinsic != nir_intrinsic_load_agx)
+                  continue;
+               if (!(nir_intrinsic_access(I) & ACCESS_CAN_REORDER))
+                  continue;
+               if (I->intrinsic == nir_intrinsic_load_constant_agx &&
+                   !(nir_intrinsic_access(I) & ACCESS_BUFFER_DESCRIPTOR_AGX)) {
+                  if (impl->function->is_preamble) {
+                     preamble_hot++;
+                     nir_alu_instr *sel = nir_src_as_alu(I->src[0]);
+                     if (sel && sel->op == nir_op_bcsel &&
+                         nir_alu_src_as_uint(sel->src[2]) ==
+                            AGX_ZERO_PAGE_ADDRESS)
+                        guarded_hot++;
+                  } else {
+                     main_hot++;
+                     main_speculatable |=
+                        (nir_intrinsic_access(I) & ACCESS_CAN_SPECULATE) != 0;
+                  }
+               } else if (I->intrinsic == nir_intrinsic_load_agx) {
+                  if (!impl->function->is_preamble) {
+                     main_bounded++;
+                     main_speculatable |=
+                        (nir_intrinsic_access(I) & ACCESS_CAN_SPECULATE) != 0;
+                  }
+               }
+            }
+         }
+      }
+
+      EXPECT_EQ(preamble_hot, 1u);
+      EXPECT_EQ(guarded_hot, 1u);
+      EXPECT_EQ(main_hot, 0u);
+      EXPECT_EQ(main_bounded, 1u);
+      EXPECT_FALSE(main_speculatable);
+      ralloc_free(b.shader);
+   }
+}
+
+/* When a promoted speculative buffer load loses in a saturated preamble,
+ * stripping ACCESS_CAN_SPECULATE before the final nir_opt_preamble() clears
+ * the flag in main and exposes its 64-bit descriptor base pointer so the
+ * pointer is exported instead of rebuilt in main. */
+TEST(PreambleSpeculativeBuffer, PrunedSpeculativeLoadExportsBasePointer)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "pruned_spec_ptr");
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *tbl = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *sid = nir_load_sample_id(&b);
+
+      nir_def *desc_hot = nir_load_constant_agx(
+         &b, 4, 32, tbl, zero, .access = VALID_DESCRIPTOR, .base = 0,
+         .format = PIPE_FORMAT_R32_UINT);
+      nir_def *addr_hot = nir_pack_64_2x32_split(
+         &b, nir_channel(&b, desc_hot, 0), nir_channel(&b, desc_hot, 1));
+
+      nir_def *desc_cold = nir_load_constant_agx(
+         &b, 4, 32, tbl, nir_imm_int(&b, 4), .access = VALID_DESCRIPTOR,
+         .base = 0, .format = PIPE_FORMAT_R32_UINT);
+      nir_def *addr_cold = nir_pack_64_2x32_split(
+         &b, nir_channel(&b, desc_cold, 0), nir_channel(&b, desc_cold, 1));
+
+      /* 2 high-value vec4 loads in a loop (16 halves, each combined with
+       * divergent sid so nir_opt_preamble cannot fold them into one export)
+       * win 16 of the 20 remaining halves, leaving 4 halves: too small for
+       * cold (8 halves), just right for addr_cold (4 halves) after cold is
+       * pruned back to main. */
+      nir_push_if(&b, nir_ine_imm(&b, sid, 0));
+      nir_push_loop(&b);
+      nir_def *h0 = nir_load_constant_agx(
+         &b, 4, 32, addr_hot, nir_imm_int(&b, 1), .access = BUFFER_READ,
+         .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      nir_def *h1 = nir_load_constant_agx(
+         &b, 4, 32, addr_hot, nir_imm_int(&b, 2), .access = BUFFER_READ,
+         .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      agx_test_store_output(&b, nir_iadd(&b, h0, sid), zero, nir_type_uint32,
+                            FRAG_RESULT_DATA0);
+      agx_test_store_output(&b, nir_ixor(&b, h1, sid), zero, nir_type_uint32,
+                            FRAG_RESULT_DATA1);
+      nir_break_if(&b, nir_ieq_imm(&b, sid, 1));
+      nir_pop_loop(&b, NULL);
+      nir_pop_if(&b, NULL);
+
+      /* Cold speculative vec4 load (8 halves) loses to the loop loads, so it
+       * must stay in main without ACCESS_CAN_SPECULATE while addr_cold is
+       * hoisted cleanly into the preamble. */
+      nir_push_if(&b, nir_ine_imm(&b, sid, 2));
+      nir_def *cold = nir_load_constant_agx(
+         &b, 4, 32, addr_cold, nir_imm_int(&b, 3), .access = BUFFER_READ,
+         .base = 2, .format = PIPE_FORMAT_R32_UINT);
+      agx_test_store_output(&b, cold, zero, nir_type_uint32, FRAG_RESULT_DATA2);
+      nir_pop_if(&b, NULL);
+
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      unsigned sizes[] = {4, 0, 0};
+      ASSERT_TRUE(agx_nir_opt_preamble_capped(
+         b.shader, sizes, true, agx3c, false, false, 24u, NULL));
+      nir_validate_shader(b.shader, "after pruned speculative pointer export");
+
+      unsigned main_loads = 0, main_packs = 0, preamble_guarded = 0;
+      bool main_speculatable = false;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_alu &&
+                   !impl->function->is_preamble &&
+                   nir_instr_as_alu(instr)->op == nir_op_pack_64_2x32_split) {
+                  main_packs++;
+               }
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *I = nir_instr_as_intrinsic(instr);
+               if (I->intrinsic != nir_intrinsic_load_constant_agx ||
+                   (nir_intrinsic_access(I) & ACCESS_BUFFER_DESCRIPTOR_AGX) ||
+                   !(nir_intrinsic_access(I) & ACCESS_CAN_REORDER))
+                  continue;
+               if (impl->function->is_preamble) {
+                  nir_alu_instr *sel = nir_src_as_alu(I->src[0]);
+                  if (sel && sel->op == nir_op_bcsel &&
+                      nir_alu_src_as_uint(sel->src[2]) == AGX_ZERO_PAGE_ADDRESS)
+                     preamble_guarded++;
+               } else {
+                  main_loads++;
+                  main_speculatable |=
+                     (nir_intrinsic_access(I) & ACCESS_CAN_SPECULATE) != 0;
+               }
+            }
+         }
+      }
+
+      EXPECT_EQ(preamble_guarded, 2u);
+      EXPECT_EQ(main_loads, 1u);
+      EXPECT_FALSE(main_speculatable);
+      EXPECT_EQ(main_packs, 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Constant-offset buffer-descriptor loads enclosed only by movable uniform
+ * control flow already hoist into reconstructed uniform ifs in the preamble
+ * without speculation. promote_all_speculative_loads() must leave them
+ * unpromoted so their uniform ifs are not collapsed and no spurious
+ * AGX_ZERO_PAGE_ADDRESS guards are inserted, while sibling loads inside
+ * divergent ifs are still promoted and guarded. */
+TEST(PreambleSpeculativeBuffer, UniformIfLoadNotSpeculatedOrGuarded)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "uniform_if_no_spec");
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *tbl = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *uflag = agx_test_load_preamble(&b, 1, 32, 4);
+      nir_def *sid = nir_load_sample_id(&b);
+
+      nir_def *desc = nir_load_constant_agx(
+         &b, 4, 32, tbl, zero, .access = VALID_DESCRIPTOR, .base = 0,
+         .format = PIPE_FORMAT_R32_UINT);
+      nir_def *addr = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                             nir_channel(&b, desc, 1));
+
+      nir_def *elsewhere = nir_imm_vec4(&b, 0, 0, 0, 0);
+
+      /* Uniform if: load moves inside a reconstructed preamble if, unguarded. */
+      nir_push_if(&b, nir_ine_imm(&b, uflag, 0));
+      nir_def *u_read = nir_load_constant_agx(
+         &b, 4, 32, addr, nir_imm_int(&b, 1), .access = BUFFER_READ, .base = 2,
+         .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+      nir_def *u_val = nir_if_phi(&b, u_read, elsewhere);
+
+      /* Divergent if: load must be promoted and guarded with zero page. */
+      nir_push_if(&b, nir_ine_imm(&b, sid, 0));
+      nir_def *d_read = nir_load_constant_agx(
+         &b, 4, 32, addr, nir_imm_int(&b, 2), .access = BUFFER_READ, .base = 2,
+         .format = PIPE_FORMAT_R32_UINT);
+      nir_pop_if(&b, NULL);
+      nir_def *d_val = nir_if_phi(&b, d_read, elsewhere);
+
+      agx_test_store_output(&b, nir_iadd(&b, u_val, d_val), zero,
+                            nir_type_uint32, FRAG_RESULT_DATA0);
+
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      unsigned sizes[] = {6, 0, 0};
+      ASSERT_TRUE(agx_nir_opt_preamble_capped(
+         b.shader, sizes, true, agx3c, false, false, 0, NULL));
+      nir_validate_shader(b.shader, "after uniform-if no-spec preamble");
+
+      unsigned main_loads = 0, pre_ifs = 0;
+      unsigned in_if_unguarded = 0, in_if_guarded = 0;
+      unsigned top_guarded = 0, top_unguarded = 0;
+      nir_foreach_function_impl(impl, b.shader) {
+         if (impl->function->is_preamble) {
+            foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+               if (node->type == nir_cf_node_if)
+                  pre_ifs++;
+            }
+         }
+         nir_foreach_block(block, impl) {
+            const bool inside_if =
+               block->cf_node.parent->type == nir_cf_node_if;
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *I = nir_instr_as_intrinsic(instr);
+               if (I->intrinsic != nir_intrinsic_load_constant_agx ||
+                   (nir_intrinsic_access(I) & ACCESS_BUFFER_DESCRIPTOR_AGX) ||
+                   !(nir_intrinsic_access(I) & ACCESS_CAN_REORDER))
+                  continue;
+               if (!impl->function->is_preamble) {
+                  main_loads++;
+                  continue;
+               }
+               nir_alu_instr *sel = nir_src_as_alu(I->src[0]);
+               const bool guarded =
+                  sel && sel->op == nir_op_bcsel &&
+                  nir_alu_src_as_uint(sel->src[2]) == AGX_ZERO_PAGE_ADDRESS;
+               if (inside_if) {
+                  if (guarded)
+                     in_if_guarded++;
+                  else
+                     in_if_unguarded++;
+                  EXPECT_FALSE(nir_intrinsic_access(I) & ACCESS_CAN_SPECULATE);
+               } else {
+                  if (guarded)
+                     top_guarded++;
+                  else
+                     top_unguarded++;
+               }
+            }
+         }
+      }
+
+      EXPECT_EQ(main_loads, 0u);
+      EXPECT_EQ(pre_ifs, 1u);
+      EXPECT_EQ(in_if_unguarded, 1u);
+      EXPECT_EQ(in_if_guarded, 0u);
+      EXPECT_EQ(top_guarded, 1u);
+      EXPECT_EQ(top_unguarded, 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* When a staying speculative load's base pointer is already exported in the
+ * trial pass AND the load feeds a hoisted preamble expression (e.g. a compact
+ * scalar math result used in a hot loop), prune_stayed_speculative_loads()
+ * must preserve speculation so the hoisted expression is not dropped, while
+ * disallow_speculative_load() still clears ACCESS_CAN_SPECULATE on the staying
+ * main() copy. */
+TEST(PreambleSpeculativeBuffer, DualUseStayingLoadPreservesHoistedConsumer)
+{
+   for (bool agx3c : {false, true}) {
+      SCOPED_TRACE(agx3c ? "AGX3C" : "AGX3B");
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "dual_use_staying_load");
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_def *tbl = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *sid = nir_load_sample_id(&b);
+
+      nir_def *desc = nir_load_constant_agx(
+         &b, 4, 32, tbl, zero, .access = VALID_DESCRIPTOR, .base = 0,
+         .format = PIPE_FORMAT_R32_UINT);
+      nir_def *addr = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                             nir_channel(&b, desc, 1));
+
+      /* Dynamic load inside a loop guarantees addr (4 halves) is exported in
+       * the trial pass. Inside a divergent if, a single vec4 speculative load
+       * `dual` (8 halves) has both:
+       *  - a high-value scalar frcp() consumer used in the loop (2 halves),
+       *    which wins the remaining uniform budget in the trial pass, and
+       *  - divergent consumers of all other lanes in main, so `dual` itself
+       *    cannot fit in the 2 remaining halves and stays in main. */
+      nir_push_if(&b, nir_ine_imm(&b, sid, 0));
+      nir_def *dual = nir_load_constant_agx(
+         &b, 4, 32, addr, nir_imm_int(&b, 3), .access = BUFFER_READ, .base = 2,
+         .format = PIPE_FORMAT_R32_UINT);
+      nir_def *hoisted_rcp =
+         nir_frcp(&b, nir_fadd_imm(&b, nir_channel(&b, dual, 0), 1.0f));
+
+      nir_push_loop(&b);
+      nir_def *dyn = nir_load_constant_agx(
+         &b, 1, 32, addr, sid, .access = BUFFER_READ, .base = 2,
+         .format = PIPE_FORMAT_R32_UINT);
+      nir_def *hot_val = nir_fadd(&b, hoisted_rcp, nir_u2f32(&b, dyn));
+      agx_test_store_output(&b, hot_val, zero, nir_type_float32,
+                            FRAG_RESULT_DATA0);
+      nir_break_if(&b, nir_ieq_imm(&b, sid, 1));
+      nir_pop_loop(&b, NULL);
+
+      nir_def *mix = nir_iadd(
+         &b, nir_iadd(&b, nir_channel(&b, dual, 1), nir_channel(&b, dual, 2)),
+         nir_iadd(&b, nir_channel(&b, dual, 3), sid));
+      agx_test_store_output(&b, mix, zero, nir_type_uint32, FRAG_RESULT_DATA1);
+      nir_pop_if(&b, NULL);
+
+      NIR_PASS(_, b.shader, nir_opt_copy_prop);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      /* 4 initial + 4 addr + 2 hoisted_rcp = 10 halves: enough for addr and
+       * scalar frcp, too tight for the 8-half vec4 load itself. */
+      unsigned sizes[] = {4, 0, 0};
+      ASSERT_TRUE(agx_nir_opt_preamble_capped(
+         b.shader, sizes, true, agx3c, false, false, 10u, NULL));
+      nir_validate_shader(b.shader, "after dual-use staying load preamble");
+
+      unsigned preamble_rcps = 0, preamble_guarded_loads = 0;
+      unsigned main_const_loads = 0, main_packs = 0;
+      bool main_speculatable = false;
+      nir_foreach_function_impl(impl, b.shader) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type == nir_instr_type_alu) {
+                  nir_alu_instr *alu = nir_instr_as_alu(instr);
+                  if (impl->function->is_preamble && alu->op == nir_op_frcp)
+                     preamble_rcps++;
+                  if (!impl->function->is_preamble &&
+                      alu->op == nir_op_pack_64_2x32_split)
+                     main_packs++;
+               }
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *I = nir_instr_as_intrinsic(instr);
+               if (I->intrinsic != nir_intrinsic_load_constant_agx ||
+                   (nir_intrinsic_access(I) & ACCESS_BUFFER_DESCRIPTOR_AGX) ||
+                   !(nir_intrinsic_access(I) & ACCESS_CAN_REORDER) ||
+                   !nir_src_is_const(I->src[1]))
+                  continue;
+               if (impl->function->is_preamble) {
+                  nir_alu_instr *sel = nir_src_as_alu(I->src[0]);
+                  if (sel && sel->op == nir_op_bcsel &&
+                      nir_alu_src_as_uint(sel->src[2]) == AGX_ZERO_PAGE_ADDRESS)
+                     preamble_guarded_loads++;
+               } else {
+                  main_const_loads++;
+                  main_speculatable |=
+                     (nir_intrinsic_access(I) & ACCESS_CAN_SPECULATE) != 0;
+               }
+            }
+         }
+      }
+
+      EXPECT_GE(preamble_rcps, 1u);
+      EXPECT_GE(preamble_guarded_loads, 1u);
+      EXPECT_GE(main_const_loads, 1u);
+      EXPECT_FALSE(main_speculatable);
+      EXPECT_EQ(main_packs, 0u);
+      ralloc_free(b.shader);
+   }
+}

@@ -27,6 +27,9 @@
 struct mock_sync {
    struct vk_sync base;
    uint64_t pending_point;
+   uint64_t complete_point;
+   bool manual_complete;
+   uint64_t *external_complete;
 };
 
 static int pending_wait_calls;
@@ -39,12 +42,14 @@ static int free_calls;
 static bool fail_next_submit_oom;
 static int track_allocs;
 static int fail_alloc_at;
+static int last_alloc_scope;
 
 #ifdef VK_QUEUE_TEST_WRAP_THREAD
 static uintptr_t expected_temporary;
 static int temporary_seen;
 static int pause_complete_wait;
 static int complete_wait_entered;
+static int blocking_complete_wait_entered;
 static int fail_complete_wait;
 static int observe_complete_wait;
 static int ignore_complete_signals;
@@ -91,6 +96,7 @@ static void *VKAPI_CALL
 counting_alloc(void *user_data, size_t size, size_t alignment,
                VkSystemAllocationScope scope)
 {
+   p_atomic_set(&last_alloc_scope, (int)scope);
    if (p_atomic_read(&track_allocs) &&
        p_atomic_inc_return(&alloc_calls) == p_atomic_read(&fail_alloc_at))
       return NULL;
@@ -117,10 +123,12 @@ static VkResult
 mock_init(struct vk_device *device, struct vk_sync *sync, uint64_t initial_value)
 {
    struct mock_sync *ms = (struct mock_sync *)sync;
-   if (sync->flags & VK_SYNC_IS_TIMELINE)
-      p_atomic_set(&ms->pending_point, initial_value);
-   else
-      p_atomic_set(&ms->pending_point, initial_value ? 1 : 0);
+   const uint64_t val =
+      (sync->flags & VK_SYNC_IS_TIMELINE) ? initial_value : (initial_value ? 1 : 0);
+   p_atomic_set(&ms->pending_point, val);
+   p_atomic_set(&ms->complete_point, val);
+   ms->manual_complete = false;
+   ms->external_complete = NULL;
    return VK_SUCCESS;
 }
 
@@ -145,8 +153,19 @@ mock_signal(struct vk_device *device, struct vk_sync *sync, uint64_t value)
             break;
          cur = prev;
       }
+      if (!ms->manual_complete) {
+         cur = p_atomic_read(&ms->complete_point);
+         while (value > cur) {
+            uint64_t prev = p_atomic_cmpxchg(&ms->complete_point, cur, value);
+            if (prev == cur)
+               break;
+            cur = prev;
+         }
+      }
    } else {
       p_atomic_set(&ms->pending_point, 1);
+      if (!ms->manual_complete)
+         p_atomic_set(&ms->complete_point, 1);
    }
    return VK_SUCCESS;
 }
@@ -165,6 +184,7 @@ mock_reset(struct vk_device *device, struct vk_sync *sync)
    struct mock_sync *ms = (struct mock_sync *)sync;
    p_atomic_inc(&reset_calls);
    p_atomic_set(&ms->pending_point, 0);
+   p_atomic_set(&ms->complete_point, 0);
    return VK_SUCCESS;
 }
 
@@ -179,16 +199,30 @@ mock_move(struct vk_device *device, struct vk_sync *dst, struct vk_sync *src)
    struct mock_sync *mdst = (struct mock_sync *)dst;
    struct mock_sync *msrc = (struct mock_sync *)src;
    uint64_t val = p_atomic_read(&msrc->pending_point);
+   uint64_t cval = p_atomic_read(&msrc->complete_point);
    p_atomic_set(&mdst->pending_point, val);
+   p_atomic_set(&mdst->complete_point, cval);
+   mdst->manual_complete = msrc->manual_complete;
+   mdst->external_complete = msrc->external_complete;
    p_atomic_set(&msrc->pending_point, 0);
+   p_atomic_set(&msrc->complete_point, 0);
+   msrc->manual_complete = false;
+   msrc->external_complete = NULL;
    return VK_SUCCESS;
 }
 
 static bool
-mock_wait_satisfied(const struct vk_sync_wait *w)
+mock_wait_satisfied(const struct vk_sync_wait *w,
+                    enum vk_sync_wait_flags wait_flags)
 {
    struct mock_sync *ms = (struct mock_sync *)w->sync;
-   uint64_t cur = p_atomic_read(&ms->pending_point);
+   uint64_t cur;
+   if (!(wait_flags & VK_SYNC_WAIT_PENDING) && ms->manual_complete) {
+      cur = ms->external_complete ? p_atomic_read(ms->external_complete)
+                                  : p_atomic_read(&ms->complete_point);
+   } else {
+      cur = p_atomic_read(&ms->pending_point);
+   }
    if (w->sync->flags & VK_SYNC_IS_TIMELINE)
       return w->wait_value == 0 || cur >= w->wait_value;
    return cur != 0;
@@ -225,8 +259,11 @@ mock_wait_many(struct vk_device *device, uint32_t wait_count,
       if (p_atomic_xchg(&fail_complete_wait, 0))
          return VK_ERROR_UNKNOWN;
    }
-   if (observe)
+   if (observe) {
       p_atomic_inc(&complete_wait_entered);
+      if (abs_timeout_ns != 0)
+         p_atomic_inc(&blocking_complete_wait_entered);
+   }
 #endif
 
    if (wait_flags & VK_SYNC_WAIT_PENDING) {
@@ -237,7 +274,7 @@ mock_wait_many(struct vk_device *device, uint32_t wait_count,
    for (;;) {
       bool all_ready = true;
       for (uint32_t i = 0; i < wait_count; i++) {
-         if (!mock_wait_satisfied(&waits[i])) {
+         if (!mock_wait_satisfied(&waits[i], wait_flags)) {
             all_ready = false;
             break;
          }
@@ -1158,6 +1195,7 @@ struct test_batch {
    uint32_t signal_count;
    struct test_sem waits[TEST_BATCH_SEMS];
    struct test_sem signals[TEST_BATCH_SEMS];
+   bool has_bind;
 };
 
 static VkResult
@@ -1170,6 +1208,8 @@ submit_test_batches(struct vk_queue *queue, bool sparse, uint32_t count,
    VkTimelineSemaphoreSubmitInfo timelines[3];
    VkSubmitInfo2 submits[3];
    VkBindSparseInfo binds[3];
+   VkSparseMemoryBind mem_binds[3];
+   VkSparseBufferMemoryBindInfo buf_binds[3];
    require(count <= ARRAY_SIZE(submits), "too many test batches");
 
    for (uint32_t i = 0; i < count; i++) {
@@ -1208,11 +1248,19 @@ submit_test_batches(struct vk_queue *queue, bool sparse, uint32_t count,
          .signalSemaphoreValueCount = batch->signal_count,
          .pSignalSemaphoreValues = signal_values[i],
       };
+      mem_binds[i] = (VkSparseMemoryBind) { .size = 0x4000 };
+      buf_binds[i] = (VkSparseBufferMemoryBindInfo) {
+         .buffer = (VkBuffer)(uintptr_t)(0x1000 + i),
+         .bindCount = 1,
+         .pBinds = &mem_binds[i],
+      };
       binds[i] = (VkBindSparseInfo) {
          .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
          .pNext = &timelines[i],
          .waitSemaphoreCount = batch->wait_count,
          .pWaitSemaphores = wait_handles[i],
+         .bufferBindCount = batch->has_bind ? 1 : 0,
+         .pBufferBinds = batch->has_bind ? &buf_binds[i] : NULL,
          .signalSemaphoreCount = batch->signal_count,
          .pSignalSemaphores = signal_handles[i],
       };
@@ -2143,6 +2191,479 @@ test_lost_idle(struct vk_device *device, struct vk_queue *first,
    destroy_sem(device, never);
    destroy_sem(device, block);
 }
+
+static void
+mock_set_manual_complete(struct vk_semaphore *sem, uint64_t pending,
+                         uint64_t complete, uint64_t *external)
+{
+   struct mock_sync *ms = (struct mock_sync *)&sem->permanent;
+   ms->manual_complete = true;
+   ms->external_complete = external;
+   p_atomic_set(&ms->pending_point, pending);
+   p_atomic_set(&ms->complete_point, complete);
+   if (external)
+      p_atomic_set(external, complete);
+}
+
+static void
+mock_advance_complete(struct vk_semaphore *sem, uint64_t value)
+{
+   struct mock_sync *ms = (struct mock_sync *)&sem->permanent;
+   if (ms->external_complete)
+      p_atomic_set(ms->external_complete, value);
+   else
+      p_atomic_set(&ms->complete_point, value);
+}
+
+static int sparse_hook_complete;
+static int sparse_hook_blocking_entered;
+static int sparse_hook_head_was_uncompleted;
+
+static VkResult
+mock_wait_sparse_bind_inputs(struct vk_queue *queue, uint64_t abs_timeout_ns)
+{
+   if (abs_timeout_ns == 0)
+      return p_atomic_read(&sparse_hook_complete) ? VK_SUCCESS : VK_TIMEOUT;
+
+   if (!p_atomic_read(&queue->submit.head_waits_completed))
+      p_atomic_set(&sparse_hook_head_was_uncompleted, 1);
+   p_atomic_set(&sparse_hook_blocking_entered, 1);
+   while (!p_atomic_read(&sparse_hook_complete)) {
+      if (vk_device_is_lost_no_report(queue->base.device))
+         return VK_ERROR_DEVICE_LOST;
+      const struct timespec delay = { .tv_nsec = 1000000 };
+      thrd_sleep(&delay, NULL);
+   }
+   return VK_SUCCESS;
+}
+
+static void
+test_sync_bind_sparse_fast_path(struct vk_device *device, struct vk_queue *queue)
+{
+   struct vk_semaphore *tl = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   mock_set_manual_complete(tl, 2, 1, NULL);
+
+   device->sync_bind_sparse = true;
+   wrapped_queue = queue;
+   create_failure = thrd_nomem;
+
+   /* 1. Waitless bind batch stays inline with zero worker starts. */
+   const struct test_batch waitless = { .has_bind = true };
+   int before = p_atomic_read(&driver_submit_calls);
+   require(submit_test_batches(queue, true, 1, &waitless) == VK_SUCCESS &&
+           !p_atomic_read(&worker_starts) &&
+           p_atomic_read(&driver_submit_calls) == before + 1,
+           "waitless sync_bind_sparse bind did not stay inline");
+   require_immediate_and_idle(device, queue,
+                              "waitless bind left immediate mode");
+
+   /* 2. Timeline wait_value == 0 stays inline even when higher points are incomplete. */
+   const struct test_batch wait_zero = {
+      .wait_count = 1, .waits = { { tl, 0 } }, .has_bind = true,
+   };
+   before = p_atomic_read(&driver_submit_calls);
+   require(submit_test_batches(queue, true, 1, &wait_zero) == VK_SUCCESS &&
+           !p_atomic_read(&worker_starts) &&
+           p_atomic_read(&driver_submit_calls) == before + 1,
+           "wait_value==0 sync_bind_sparse bind did not stay inline");
+
+   /* 3. Already-complete wait (point 1 <= complete_point 1) stays inline. */
+   const struct test_batch complete_wait = {
+      .wait_count = 1, .waits = { { tl, 1 } }, .has_bind = true,
+   };
+   before = p_atomic_read(&driver_submit_calls);
+   require(submit_test_batches(queue, true, 1, &complete_wait) == VK_SUCCESS &&
+           !p_atomic_read(&worker_starts) &&
+           p_atomic_read(&driver_submit_calls) == before + 1,
+           "complete wait sync_bind_sparse bind did not stay inline");
+
+   /* 4. Empty sparse batch (no binds) waiting on pending-but-incomplete point 2
+    * stays inline because it performs no host page-table mutations. */
+   const struct test_batch empty_incomplete = {
+      .wait_count = 1, .waits = { { tl, 2 } }, .has_bind = false,
+   };
+   before = p_atomic_read(&driver_submit_calls);
+   require(submit_test_batches(queue, true, 1, &empty_incomplete) == VK_SUCCESS &&
+           !p_atomic_read(&worker_starts) &&
+           p_atomic_read(&driver_submit_calls) == before + 1,
+           "empty sparse batch with pending wait did not stay inline");
+
+   /* 5. With sync_bind_sparse == false, a bind waiting on pending-but-incomplete
+    * point 2 stays inline (no behavior change for async-VM_BIND drivers). */
+   device->sync_bind_sparse = false;
+   const struct test_batch incomplete_bind = {
+      .wait_count = 1, .waits = { { tl, 2 } }, .has_bind = true,
+   };
+   before = p_atomic_read(&driver_submit_calls);
+   require(submit_test_batches(queue, true, 1, &incomplete_bind) == VK_SUCCESS &&
+           !p_atomic_read(&worker_starts) &&
+           p_atomic_read(&driver_submit_calls) == before + 1,
+           "sync_bind_sparse=false bind did not stay inline");
+
+   create_failure = thrd_success;
+   wrapped_queue = NULL;
+   destroy_sem(device, tl);
+}
+
+static void
+test_sync_bind_sparse_offload(struct vk_device *device, struct vk_queue *q_sparse,
+                              struct vk_queue *q_direct)
+{
+   device->sync_bind_sparse = true;
+   struct vk_semaphore *tl_in = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   struct vk_semaphore *tl_out = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   struct vk_semaphore *tl_fifo = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   mock_set_manual_complete(tl_in, 1, 0, NULL);
+
+   /* Pending-but-incomplete wait on a bind batch offloads to q_sparse's
+    * submit worker and returns immediately without blocking the caller. */
+   const struct test_batch bind = {
+      .wait_count = 1, .waits = { { tl_in, 1 } },
+      .signal_count = 1, .signals = { { tl_out, 1 } },
+      .has_bind = true,
+   };
+   const int before = p_atomic_read(&driver_submit_calls);
+   p_atomic_set(&observe_complete_wait, 1);
+   p_atomic_set(&blocking_complete_wait_entered, 0);
+   require(submit_test_batches(q_sparse, true, 1, &bind) == VK_SUCCESS,
+           "incomplete sync_bind_sparse bind failed");
+   require(q_sparse->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED &&
+           !p_atomic_read(&q_sparse->submit.deferred_count) &&
+           !p_atomic_read(&device->deferred_submit_count),
+           "incomplete bind did not escalate to a submit worker");
+   wait_for_flag(&blocking_complete_wait_entered, NULL,
+                 "worker never entered VK_SYNC_WAIT_COMPLETE");
+   require(p_atomic_read(&driver_submit_calls) == before &&
+           !p_atomic_read(&q_sparse->submit.head_waits_completed) &&
+           !vk_sync_wait_is_known_pending(&tl_out->permanent, 1),
+           "driver_submit ran before input wait completed");
+
+   /* A sibling queue waiting on tl_out@1 parks inline without spawning its
+    * own worker thread, and a follow-up submit on q_sparse stays FIFO behind
+    * the offloaded bind. */
+   require(submit_timeline(q_direct, tl_out, 1, NULL, 0) == VK_SUCCESS,
+           "dependent sibling submit failed");
+   require(q_direct->submit.mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE &&
+           p_atomic_read(&q_direct->submit.deferred_count) == 1 &&
+           p_atomic_read(&device->deferred_submit_count) == 1,
+           "dependent sibling queue did not stay parked inline");
+
+   require(submit_timeline(q_sparse, NULL, 0, tl_fifo, 1) == VK_SUCCESS,
+           "follow-up FIFO submit failed");
+   require(p_atomic_read(&driver_submit_calls) == before &&
+           !vk_sync_wait_is_known_pending(&tl_fifo->permanent, 1),
+           "follow-up submit overtook offloaded sparse bind");
+
+   /* Completing tl_in@1 runs the bind, flushes q_direct inline, and drains
+    * the follow-up submit in order. */
+   mock_advance_complete(tl_in, 1);
+   wait_for_submits(before + 3,
+                    "offloaded bind, sibling flush, and FIFO follow-up did not finish");
+   queue_wait_idle(q_sparse);
+   require_immediate_and_idle(device, q_direct,
+                              "sibling queue did not flush inline on bind signal");
+   require(vk_sync_wait_is_known_pending(&tl_out->permanent, 1) &&
+           vk_sync_wait_is_known_pending(&tl_fifo->permanent, 1),
+           "signals did not advance after offloaded bind completed");
+
+   p_atomic_set(&observe_complete_wait, 0);
+   destroy_sem(device, tl_fifo);
+   destroy_sem(device, tl_out);
+   destroy_sem(device, tl_in);
+}
+
+static void
+test_sync_bind_sparse_shared_queue(struct vk_device *device,
+                                   struct vk_queue *q_real,
+                                   const VkDeviceQueueCreateInfo *qinfo)
+{
+   device->sync_bind_sparse = true;
+   struct vk_queue q_alias;
+   require(vk_queue_init(&q_alias, device, qinfo, 2) == VK_SUCCESS,
+           "q_alias init failed");
+   vk_queue_set_emulated(&q_alias, q_real);
+
+   struct vk_semaphore *tl_in = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   struct vk_semaphore *tl_out = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   mock_set_manual_complete(tl_in, 1, 0, NULL);
+
+   const struct test_batch bind = {
+      .wait_count = 1, .waits = { { tl_in, 1 } },
+      .signal_count = 1, .signals = { { tl_out, 1 } },
+      .has_bind = true,
+   };
+   const int before = p_atomic_read(&driver_submit_calls);
+   p_atomic_set(&observe_complete_wait, 1);
+   p_atomic_set(&blocking_complete_wait_entered, 0);
+   require(submit_test_batches(&q_alias, true, 1, &bind) == VK_SUCCESS,
+           "emulated queue sparse bind failed");
+   wait_for_flag(&blocking_complete_wait_entered, NULL,
+                 "emulated worker never entered VK_SYNC_WAIT_COMPLETE");
+
+   /* While q_alias's worker waits for completion, q_real must remain
+    * unlocked so independent submissions on the shared backing queue complete
+    * immediately. */
+   const VkSubmitInfo2 empty = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+   require(vk_common_QueueSubmit2(vk_queue_to_handle(q_real), 1, &empty,
+                                  VK_NULL_HANDLE) == VK_SUCCESS,
+           "backing queue submit failed while alias waited on sparse inputs");
+   require(p_atomic_read(&driver_submit_calls) == before + 1 &&
+           !vk_sync_wait_is_known_pending(&tl_out->permanent, 1),
+           "backing queue submit did not bypass alias completion wait");
+
+   mock_advance_complete(tl_in, 1);
+   wait_for_submits(before + 2, "emulated queue sparse bind did not finish");
+   queue_wait_idle(&q_alias);
+   require(vk_sync_wait_is_known_pending(&tl_out->permanent, 1),
+           "emulated queue sparse bind did not signal output");
+
+   p_atomic_set(&observe_complete_wait, 0);
+   vk_queue_finish(&q_alias);
+   destroy_sem(device, tl_out);
+   destroy_sem(device, tl_in);
+}
+
+static void
+test_sync_bind_sparse_binary_wait(struct vk_device *device, struct vk_queue *queue)
+{
+   device->sync_bind_sparse = true;
+   uint64_t bin_done = 0;
+   struct vk_semaphore *bin = create_sem(device, VK_SEMAPHORE_TYPE_BINARY, 0, 0);
+   struct vk_semaphore *tl_out = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   mock_set_manual_complete(bin, 1, 0, &bin_done);
+
+   const struct test_batch bind = {
+      .wait_count = 1, .waits = { { bin } },
+      .signal_count = 1, .signals = { { tl_out, 1 } },
+      .has_bind = true,
+   };
+   const int before = p_atomic_read(&driver_submit_calls);
+   p_atomic_set(&observe_complete_wait, 1);
+   p_atomic_set(&blocking_complete_wait_entered, 0);
+   require(submit_test_batches(queue, true, 1, &bind) == VK_SUCCESS,
+           "incomplete binary sparse bind failed");
+   require(queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED &&
+           !mock_payload(&bin->permanent),
+           "incomplete binary bind did not move payload to temporary and offload");
+   wait_for_flag(&blocking_complete_wait_entered, NULL,
+                 "worker never entered binary completion wait");
+   require(p_atomic_read(&driver_submit_calls) == before,
+           "binary bind entered driver_submit before GPU completion");
+
+   p_atomic_set(&bin_done, 1);
+   wait_for_submits(before + 1, "binary sparse bind did not complete");
+   queue_wait_idle(queue);
+   require(vk_sync_wait_is_known_pending(&tl_out->permanent, 1),
+           "binary sparse bind did not signal output");
+
+   p_atomic_set(&observe_complete_wait, 0);
+   destroy_sem(device, tl_out);
+   destroy_sem(device, bin);
+}
+
+static void
+test_sync_bind_sparse_driver_hook(struct vk_device *device, struct vk_queue *queue)
+{
+   device->sync_bind_sparse = true;
+   queue->wait_sparse_bind_inputs = mock_wait_sparse_bind_inputs;
+   p_atomic_set(&sparse_hook_complete, 0);
+   p_atomic_set(&sparse_hook_blocking_entered, 0);
+   p_atomic_set(&sparse_hook_head_was_uncompleted, 0);
+   p_atomic_set(&last_alloc_scope, -1);
+
+   /* Single waitless bind batch with an incomplete driver-side sparse wait:
+    * must allocate with DEVICE scope (not COMMAND), offload to worker, and
+    * wait in wait_sparse_bind_inputs(..., UINT64_MAX) before driver_submit. */
+   const struct test_batch bind = { .has_bind = true };
+   const int before = p_atomic_read(&driver_submit_calls);
+   require(submit_test_batches(queue, true, 1, &bind) == VK_SUCCESS,
+           "waitless bind with pending driver sparse hook failed");
+   require(p_atomic_read(&last_alloc_scope) == VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
+           "waitless bind with driver hook used COMMAND scope");
+   require(queue->submit.mode == VK_QUEUE_SUBMIT_MODE_THREADED,
+           "waitless bind with incomplete driver hook did not offload");
+   wait_for_flag(&sparse_hook_blocking_entered, NULL,
+                 "worker never called blocking wait_sparse_bind_inputs");
+   require(p_atomic_read(&sparse_hook_head_was_uncompleted) == 1 &&
+           p_atomic_read(&driver_submit_calls) == before,
+           "driver_submit ran before wait_sparse_bind_inputs completed");
+
+   p_atomic_set(&sparse_hook_complete, 1);
+   wait_for_submits(before + 1, "driver-hook sparse bind did not finish");
+   queue_wait_idle(queue);
+   queue->wait_sparse_bind_inputs = NULL;
+}
+
+static void
+test_sync_bind_sparse_multibatch(struct vk_device *device, struct vk_queue *q0,
+                                 struct vk_queue *q1,
+                                 const VkDeviceQueueCreateInfo *qinfo)
+{
+   device->sync_bind_sparse = true;
+   struct vk_semaphore *tl_in = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   struct vk_semaphore *tl_chain = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   struct vk_semaphore *tl_pub = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   mock_set_manual_complete(tl_in, 2, 0, NULL);
+
+   /* Case A: empty Batch 0 with pending-but-incomplete wait followed by
+    * waitless bind Batch 1. Preflight must start the worker before Batch 0. */
+   const struct test_batch empty_then_bind[] = {
+      { .wait_count = 1, .waits = { { tl_in, 1 } },
+        .signal_count = 1, .signals = { { tl_pub, 1 } }, .has_bind = false },
+      { .has_bind = true },
+   };
+   submit_needing_worker(device, q0, true, ARRAY_SIZE(empty_then_bind),
+                         empty_then_bind, tl_pub, false,
+                         "empty-then-bind multi-batch did not preflight worker");
+   queue_wait_idle(q0);
+
+   /* Case B: ready Batch 0 followed by bind Batch 1 with incomplete wait. */
+   p_atomic_set(&((struct mock_sync *)&tl_pub->permanent)->pending_point, 0);
+   const struct test_batch ready_then_incomplete_bind[] = {
+      { .signal_count = 1, .signals = { { tl_pub, 1 } }, .has_bind = false },
+      { .wait_count = 1, .waits = { { tl_in, 2 } }, .has_bind = true },
+   };
+   const int before_b = p_atomic_read(&driver_submit_calls);
+   submit_needing_worker(device, q1, true, ARRAY_SIZE(ready_then_incomplete_bind),
+                         ready_then_incomplete_bind, tl_pub, false,
+                         "ready-then-incomplete-bind did not preflight worker");
+   mock_advance_complete(tl_in, 2);
+   wait_for_submits(before_b + 2, "ready-then-incomplete-bind did not finish");
+   queue_wait_idle(q1);
+
+   /* Case C: bind Batch 0 signals tl_chain@1, bind Batch 1 waits on tl_chain@1.
+    * Batch 0's signal may not be GPU-complete yet when Batch 1 runs, so
+    * preflight must start the worker before admitting Batch 0. */
+   struct vk_queue q2;
+   require(vk_queue_init(&q2, device, qinfo, 2) == VK_SUCCESS, "q2 init");
+   q2.driver_submit = mock_driver_submit;
+   p_atomic_set(&((struct mock_sync *)&tl_pub->permanent)->pending_point, 0);
+   const struct test_batch chained_binds[] = {
+      { .signal_count = 2, .signals = { { tl_chain, 1 }, { tl_pub, 1 } },
+        .has_bind = true },
+      { .wait_count = 1, .waits = { { tl_chain, 1 } }, .has_bind = true },
+   };
+   const int before_c = p_atomic_read(&driver_submit_calls);
+   submit_needing_worker(device, &q2, true, ARRAY_SIZE(chained_binds),
+                         chained_binds, tl_pub, false,
+                         "chained bind batches did not preflight worker");
+   wait_for_submits(before_c + 2, "chained bind batches did not finish");
+   queue_wait_idle(&q2);
+   vk_queue_finish(&q2);
+
+   destroy_sem(device, tl_pub);
+   destroy_sem(device, tl_chain);
+   destroy_sem(device, tl_in);
+}
+
+static void
+test_sync_bind_sparse_quiesce(struct vk_device *device, struct vk_queue *q0)
+{
+   device->sync_bind_sparse = true;
+   struct vk_semaphore *tl_in = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   struct vk_semaphore *tl_out = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   mock_set_manual_complete(tl_in, 1, 0, NULL);
+
+   /* While the worker waits in VK_SYNC_WAIT_COMPLETE (head_waits_completed == 0),
+    * destroying the target sparse buffer quiesces the queue, marks it lost,
+    * aborts the wait, and drops the bind without ever calling driver_submit. */
+   const struct test_batch bind = {
+      .wait_count = 1, .waits = { { tl_in, 1 } },
+      .signal_count = 1, .signals = { { tl_out, 1 } },
+      .has_bind = true,
+   };
+   const int before = p_atomic_read(&driver_submit_calls);
+   p_atomic_set(&observe_complete_wait, 1);
+   p_atomic_set(&blocking_complete_wait_entered, 0);
+   require(submit_test_batches(q0, true, 1, &bind) == VK_SUCCESS,
+           "quiesce sparse bind submit failed");
+   wait_for_flag(&blocking_complete_wait_entered, NULL,
+                 "quiesce worker never entered completion wait");
+
+   require(!vk_queue_quiesce_pending_sparse_buffer(q0, (VkBuffer)(uintptr_t)0x9999),
+           "quiesce matched unrelated sparse buffer");
+   require(vk_queue_quiesce_pending_sparse_buffer(q0, (VkBuffer)(uintptr_t)0x1000),
+           "quiesce did not match blocked sparse buffer bind");
+   require(vk_device_is_lost_no_report(device) &&
+           p_atomic_read(&driver_submit_calls) == before &&
+           vk_queue_is_empty(q0),
+           "sparse quiesce did not abort blocked bind cleanly");
+
+   p_atomic_set(&observe_complete_wait, 0);
+   destroy_sem(device, tl_out);
+   destroy_sem(device, tl_in);
+}
+
+static void
+test_sync_bind_sparse_driver_loss(struct vk_device *device, struct vk_queue *q1)
+{
+   device->sync_bind_sparse = true;
+   struct vk_semaphore *tl_stuck = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   struct vk_semaphore *tl_host = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   mock_set_manual_complete(tl_stuck, 1, 0, NULL);
+
+   /* Driver status loss cancels VK_SYNC_WAIT_COMPLETE, drops the bind without
+    * calling driver_submit, and wakes host waiters with VK_ERROR_DEVICE_LOST. */
+   VkDevice handle = vk_device_to_handle(device);
+   struct host_wait_args hargs = {
+      .device = handle,
+      .semaphore = vk_semaphore_to_handle(tl_host),
+   };
+   device->check_status = mock_driver_status;
+   p_atomic_set(&expire_one_slice, 1);
+   p_atomic_set(&driver_fault, 0);
+
+   const struct test_batch stuck_bind = {
+      .wait_count = 1, .waits = { { tl_stuck, 1 } },
+      .signal_count = 1, .signals = { { tl_host, 1 } },
+      .has_bind = true,
+   };
+   const int before_loss = p_atomic_read(&driver_submit_calls);
+   require(submit_test_batches(q1, true, 1, &stuck_bind) == VK_SUCCESS,
+           "stuck sparse bind submit failed");
+   wait_for_flag(&device->_lost.lost, NULL,
+                 "worker did not detect driver loss during complete wait");
+   host_wait_thread(&hargs);
+   require(hargs.result == VK_ERROR_DEVICE_LOST &&
+           p_atomic_read(&driver_submit_calls) == before_loss &&
+           vk_queue_is_empty(q1),
+           "driver loss during sparse complete wait did not drop bind cleanly");
+
+   p_atomic_set(&expire_one_slice, 0);
+   destroy_sem(device, tl_host);
+   destroy_sem(device, tl_stuck);
+}
+
+static void
+test_sync_bind_sparse_stop(struct vk_device *device, struct vk_queue *q0)
+{
+   device->sync_bind_sparse = true;
+   struct vk_semaphore *tl_stuck = create_sem(device, VK_SEMAPHORE_TYPE_TIMELINE, 0, 0);
+   mock_set_manual_complete(tl_stuck, 1, 0, NULL);
+
+   /* vk_queue_stop_submissions on a worker blocked in VK_SYNC_WAIT_COMPLETE
+    * (head_waits_completed == 0) marks the queue lost and stops cleanly
+    * without calling driver_submit. */
+   p_atomic_set(&observe_complete_wait, 1);
+   p_atomic_set(&blocking_complete_wait_entered, 0);
+   const struct test_batch stop_bind = {
+      .wait_count = 1, .waits = { { tl_stuck, 1 } },
+      .has_bind = true,
+   };
+   const int before_stop = p_atomic_read(&driver_submit_calls);
+   require(submit_test_batches(q0, true, 1, &stop_bind) == VK_SUCCESS,
+           "stop sparse bind submit failed");
+   wait_for_flag(&blocking_complete_wait_entered, NULL,
+                 "stop worker never entered completion wait");
+   vk_queue_stop_submissions(q0);
+   require(vk_device_is_lost_no_report(device) &&
+           p_atomic_read(&driver_submit_calls) == before_stop &&
+           vk_queue_is_empty(q0),
+           "vk_queue_stop_submissions did not abort blocked sparse bind cleanly");
+
+   p_atomic_set(&observe_complete_wait, 0);
+   destroy_sem(device, tl_stuck);
+}
 #endif
 
 int
@@ -2263,6 +2784,24 @@ main(int argc, char **argv)
          test_lost_idle(&device, &q0, &q1, true);
       else if (strcmp(argv[1], "lost_idle_unrelated") == 0)
          test_lost_idle(&device, &q0, &q1, false);
+      else if (strcmp(argv[1], "sync_bind_sparse_fast_path") == 0)
+         test_sync_bind_sparse_fast_path(&device, &q0);
+      else if (strcmp(argv[1], "sync_bind_sparse_offload") == 0)
+         test_sync_bind_sparse_offload(&device, &q0, &q1);
+      else if (strcmp(argv[1], "sync_bind_sparse_shared_queue") == 0)
+         test_sync_bind_sparse_shared_queue(&device, &q0, &qinfo);
+      else if (strcmp(argv[1], "sync_bind_sparse_binary_wait") == 0)
+         test_sync_bind_sparse_binary_wait(&device, &q0);
+      else if (strcmp(argv[1], "sync_bind_sparse_driver_hook") == 0)
+         test_sync_bind_sparse_driver_hook(&device, &q0);
+      else if (strcmp(argv[1], "sync_bind_sparse_multibatch") == 0)
+         test_sync_bind_sparse_multibatch(&device, &q0, &q1, &qinfo);
+      else if (strcmp(argv[1], "sync_bind_sparse_quiesce") == 0)
+         test_sync_bind_sparse_quiesce(&device, &q0);
+      else if (strcmp(argv[1], "sync_bind_sparse_driver_loss") == 0)
+         test_sync_bind_sparse_driver_loss(&device, &q1);
+      else if (strcmp(argv[1], "sync_bind_sparse_stop") == 0)
+         test_sync_bind_sparse_stop(&device, &q0);
       else
          require(false, "unknown test case");
 

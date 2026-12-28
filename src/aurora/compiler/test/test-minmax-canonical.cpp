@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <vector>
 #include <gtest/gtest.h>
 #include "agx_test.h"
 #include "compiler/nir/nir_constant_expressions.h"
@@ -230,13 +231,30 @@ TEST(MinmaxCanonical, FmulzAbsMinRewriteIsBitExactAcrossSpecialValues)
 
 TEST(MinmaxCanonical, FmulzAbsMinEdgeCasesAndGuards)
 {
-   /* Negative non-zero constant must NOT be rewritten: min(|a|, -1.0) == 0.0
-    * is always false, whereas a == 0.0 would be true when a == 0. */
+   /* Negative non-zero constant must NOT be rewritten to a == 0.0 ? 0.0 : a:
+    * min(|a|, -1.0) == 0.0 is always false, so the guard folds directly to a. */
    {
       nir_builder nb = nir_builder_init_simple_shader(
-         MESA_SHADER_COMPUTE, &agx_nir_options, "fmulz neg const guard");
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fmulz neg const fold");
       nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
       nir_def *mn = nir_fmin_agx(&nb, nir_fabs(&nb, a), nir_imm_float(&nb, -1.0f));
+      nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, mn, nir_imm_float(&nb, 0.0f)),
+                               nir_imm_float(&nb, 0.0f), a);
+      nir_def *keep = nir_mov(&nb, sel);
+      EXPECT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      nir_scalar out = nir_scalar_chase_alu_src(nir_get_scalar(keep, 0), 0);
+      EXPECT_EQ(out.def, a);
+      ralloc_free(nb.shader);
+   }
+
+   /* Unknown possibly-negative operand must NOT be rewritten: when a == 0.0
+    * and b == -1.0, min(|a|, b) == -1.0 != 0.0 whereas a == 0.0 is true. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fmulz signed var guard");
+      nir_def *a = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *b = agx_test_load_preamble(&nb, 1, 32, 2);
+      nir_def *mn = nir_fmin_agx(&nb, nir_fabs(&nb, a), b);
       nir_def *sel = nir_bcsel(&nb, nir_feq(&nb, mn, nir_imm_float(&nb, 0.0f)),
                                nir_imm_float(&nb, 0.0f), a);
       nir_mov(&nb, sel);
@@ -711,6 +729,287 @@ TEST(MinmaxCanonical, AGX2FminmaxNegAndFmulzAbsMinCompile)
       EXPECT_TRUE(agx_compile_shader_nir(nb.shader, &key, &part));
       EXPECT_GT(part.info.main_size, 0u);
       free(part.binary);
+      ralloc_free(nb.shader);
+   }
+}
+
+namespace {
+
+/* loop { c = <compare>(a, b, t); if (c) break; } */
+struct AbsMinmaxLoop {
+   nir_builder b;
+   nir_def *x, *y, *t, *ax, *ay, *before, *keep;
+   nir_loop *loop;
+   nir_block *exits[2];
+};
+
+template <typename F>
+AbsMinmaxLoop
+abs_minmax_loop(unsigned bits, F compare)
+{
+   AbsMinmaxLoop l;
+   l.b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
+                                        "compare of absolute minimum");
+   nir_builder *b = &l.b;
+   b->fp_math_ctrl = nir_fp_preserve_sz_inf_nan;
+   l.x = agx_test_load_preamble(b, 1, bits, 0);
+   l.y = agx_test_load_preamble(b, 1, bits, 4);
+   l.before = nir_fmin(b, nir_fabs(b, l.x), nir_fabs(b, l.y));
+   l.loop = nir_push_loop(b);
+   l.ax = nir_fabs(b, l.x);
+   l.ay = nir_fabs(b, l.y);
+   l.keep = nir_mov(b, compare(l));
+   nir_store_preamble(b, nir_b2i32(b, l.keep), .base = 100);
+   for (unsigned i = 0; i < 2; ++i) {
+      nir_push_if(b, i ? nir_ult_imm(b, nir_u2u32(b, l.x), 7) : l.keep);
+      l.exits[i] = nir_cursor_current_block(b->cursor);
+      nir_jump(b, nir_jump_break);
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_loop(b, l.loop);
+   return l;
+}
+
+unsigned
+count_minmax(nir_shader *s)
+{
+   unsigned n = 0;
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_op op = nir_instr_as_alu(instr)->op;
+            n += op == nir_op_fmin || op == nir_op_fmin_agx ||
+                 op == nir_op_fmax || op == nir_op_fmax_agx;
+         }
+      }
+   }
+   return n;
+}
+
+} // namespace
+
+TEST(MinmaxCanonical, AbsMinmaxCompareIsExactForAllValues)
+{
+   for (unsigned bits : {16u, 32u}) {
+      const unsigned fraction = bits == 16 ? 10 : 23;
+      const uint64_t sign = uint64_t(1) << (bits - 1);
+      const uint64_t one = bits == 16 ? 0x3c00 : 0x3f800000;
+      const uint64_t mantissa = (uint64_t(1) << fraction) - 1;
+      const uint64_t exponent = (sign - 1) & ~mantissa;
+      const std::vector<uint64_t> edges = {
+         0, sign, 1, sign | 1, mantissa, mantissa + 1, one, one + 1, sign | one,
+         sign | (one + 1), exponent - 1, sign | (exponent - 1), exponent,
+         sign | exponent, exponent | 1, sign | exponent | mantissa};
+
+      for (unsigned form = 0; form < 32; ++form) {
+         const bool max = form & 1, less = form & 2, swap = form & 4;
+         const bool third = form & 8, agx = form & 16;
+         if (agx && bits != 32)
+            continue;
+
+         for (uint64_t limit : edges) {
+            auto l = abs_minmax_loop(bits, [&](AbsMinmaxLoop &l) {
+               nir_builder *b = &l.b;
+               auto pick = [&](nir_def *p, nir_def *q) {
+                  if (agx)
+                     return max ? nir_fmax_agx(b, p, q) : nir_fmin_agx(b, p, q);
+                  return max ? nir_fmax(b, p, q) : nir_fmin(b, p, q);
+               };
+               nir_def *m = pick(l.ax, l.ay);
+               if (third)
+                  m = pick(l.x, m);
+               l.t = nir_imm_intN_t(b, limit, bits);
+               nir_def *p = swap ? l.t : m, *q = swap ? m : l.t;
+               return less ? nir_flt(b, p, q) : nir_fge(b, p, q);
+            });
+
+            auto evaluate = [&] {
+               std::vector<bool> r;
+               nir_scalar s =
+                  nir_scalar_chase_alu_src(nir_get_scalar(l.keep, 0), 0);
+               for (uint64_t x : edges)
+                  for (uint64_t y : edges)
+                     r.push_back(evaluate_minmax(s, l.x, l.y, x, y, 0).b);
+               return r;
+            };
+
+            /* True if one of the values passes: min < t, t >= min, t < max and
+             * max >= t. The others need all of them to pass. */
+            const bool any = max ? less == swap : less != swap;
+            const std::vector<bool> before = evaluate();
+            nir_validate_shader(l.b.shader, "before");
+            ASSERT_EQ(agx_nir_opt_abs_minmax_compare(l.b.shader), any) << form;
+            nir_validate_shader(l.b.shader, "after");
+            NIR_PASS(_, l.b.shader, nir_opt_dce);
+            EXPECT_EQ(count_minmax(l.b.shader) == 0, any) << form;
+            EXPECT_EQ(before, evaluate()) << bits << " " << form << " " << limit;
+            ralloc_free(l.b.shader);
+         }
+      }
+   }
+}
+
+TEST(MinmaxCanonical, AbsMinmaxCompareGuards)
+{
+   auto less = [](AbsMinmaxLoop &l, nir_def *a, nir_def *b) {
+      return nir_flt_imm(&l.b, nir_fmin(&l.b, a, b), 2.0);
+   };
+   auto progress = [](AbsMinmaxLoop l) {
+      bool p = agx_nir_opt_abs_minmax_compare(l.b.shader);
+      nir_validate_shader(l.b.shader, "guards");
+      ralloc_free(l.b.shader);
+      return p;
+   };
+
+   EXPECT_TRUE(progress(abs_minmax_loop(
+      32, [&](AbsMinmaxLoop &l) { return less(l, l.ax, l.ay); })));
+
+   /* A single absolute value */
+   EXPECT_FALSE(progress(abs_minmax_loop(
+      32, [&](AbsMinmaxLoop &l) { return less(l, l.ax, l.y); })));
+
+   /* The minimum is needed anyway */
+   EXPECT_FALSE(progress(abs_minmax_loop(32, [&](AbsMinmaxLoop &l) {
+      nir_def *m = nir_fmin(&l.b, l.ax, l.ay);
+      nir_store_preamble(&l.b, m, .base = 102);
+      return nir_flt_imm(&l.b, m, 2.0);
+   })));
+
+   /* So is an absolute value */
+   EXPECT_FALSE(progress(abs_minmax_loop(32, [&](AbsMinmaxLoop &l) {
+      nir_store_preamble(&l.b, l.ax, .base = 102);
+      return less(l, l.ax, l.ay);
+   })));
+
+   /* The minimum is computed before the loop */
+   EXPECT_FALSE(progress(abs_minmax_loop(32, [&](AbsMinmaxLoop &l) {
+      return nir_flt(&l.b, l.before, nir_load_global(&l.b, 1, 32,
+                                                     nir_imm_int64(&l.b, 64)));
+   })));
+
+   /* Not in a loop */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "no loop");
+   nir_def *x = agx_test_load_preamble(&b, 1, 32, 0);
+   nir_def *y = agx_test_load_preamble(&b, 1, 32, 4);
+   nir_def *m = nir_fmin(&b, nir_fabs(&b, x), nir_fabs(&b, y));
+   nir_store_preamble(&b, nir_b2i32(&b, nir_flt_imm(&b, m, 2.0)), .base = 100);
+   EXPECT_FALSE(agx_nir_opt_abs_minmax_compare(b.shader));
+   ralloc_free(b.shader);
+}
+
+/* The absolute values that a phi after the loop reads are computed there. One phi
+ * can read the same value from two exits. */
+TEST(MinmaxCanonical, AbsMinmaxCompareMovesAbsAfterTheLoop)
+{
+   for (bool same : {false, true}) {
+      auto l = abs_minmax_loop(32, [&](AbsMinmaxLoop &l) {
+         return nir_flt_imm(&l.b, nir_fmin(&l.b, l.ax, l.ay), 2.0);
+      });
+      nir_block *after = nir_cursor_current_block(l.b.cursor);
+      nir_phi_instr *phi = nir_phi_instr_create(l.b.shader);
+      nir_def_init(&phi->instr, &phi->def, 1, 32);
+      nir_phi_instr_add_src(phi, l.exits[0], l.ax);
+      nir_phi_instr_add_src(phi, l.exits[1], same ? l.ax : l.ay);
+      nir_instr_insert(nir_before_block(after), &phi->instr);
+      l.b.cursor = nir_after_phis(after);
+      nir_intrinsic_instr *store =
+         nir_store_preamble(&l.b, &phi->def, .base = 102);
+      nir_validate_shader(l.b.shader, "before");
+
+      EXPECT_TRUE(agx_nir_opt_abs_minmax_compare(l.b.shader));
+      nir_validate_shader(l.b.shader, "after");
+
+      nir_alu_instr *abs = nir_src_as_alu(store->src[0]);
+      ASSERT_NE(abs, nullptr);
+      EXPECT_EQ(abs->op, nir_op_fabs);
+      EXPECT_EQ(abs->instr.block, after);
+      nir_phi_instr *inner = nir_src_as_phi(abs->src[0].src);
+      ASSERT_NE(inner, nullptr);
+      EXPECT_EQ(nir_phi_get_src_from_block(inner, l.exits[0])->src.ssa, l.x);
+      EXPECT_EQ(nir_phi_get_src_from_block(inner, l.exits[1])->src.ssa,
+                same ? l.x : l.y);
+      ralloc_free(l.b.shader);
+   }
+}
+
+TEST(MinmaxCanonical, CanonicalValueAndFmulzProofs)
+{
+   /* 1. agx_nir_opt_canonical_minmax: normal-bounded fmax_agx/fmin_agx, fsat,
+    * and b2f32 are canonical and drop their explicit -0.0 flush, whereas a
+    * wrong-sign or subnormal bound keeps its flush. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "canonical bounds");
+      nir_def *x = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *c = nir_ine_imm(&nb, agx_test_load_preamble(&nb, 1, 32, 4), 0);
+      nir_def *m_pos = nir_fmax_agx(&nb, x, nir_imm_float(&nb, 1.0f));
+      nir_def *m_neg = nir_fmin_agx(&nb, x, nir_imm_float(&nb, -1.0f));
+      nir_def *m_sat = nir_fmax_agx(&nb, nir_fsat(&nb, x), nir_b2f32(&nb, c));
+      nir_def *m_wrong = nir_fmax_agx(&nb, x, nir_imm_float(&nb, -1.0f));
+      nir_def *m_sub = nir_fmax_agx(&nb, x, nir_imm_int(&nb, 1));
+      nir_def *nz = nir_imm_int(&nb, 0x80000000u);
+      nir_store_global(&nb, nir_fadd(&nb, m_pos, nz), nir_imm_int64(&nb, 0));
+      nir_store_global(&nb, nir_fadd(&nb, m_neg, nz), nir_imm_int64(&nb, 4));
+      nir_store_global(&nb, nir_fadd(&nb, m_sat, nz), nir_imm_int64(&nb, 8));
+      nir_store_global(&nb, nir_fadd(&nb, m_wrong, nz), nir_imm_int64(&nb, 12));
+      nir_store_global(&nb, nir_fadd(&nb, m_sub, nz), nir_imm_int64(&nb, 16));
+
+      ASSERT_TRUE(agx_nir_opt_canonical_minmax(nb.shader));
+      nir_validate_shader(nb.shader, "canonical bounds");
+      /* 3 canonical flushes removed; m_wrong and m_sub keep theirs. */
+      EXPECT_EQ(count_alu_op(nb.shader, nir_op_fadd), 2u);
+      ralloc_free(nb.shader);
+   }
+
+   /* 2. agx_nir_opt_fmulz_abs_min: negative-bounded fmin_agx and finite
+    * ffma(u, u, 1.0) prove non-zero; f2f32(fsat(h)) proves finite for nsz
+    * zero-guard elision; ffma(x, x, |y|) proves non-negative for fmin split. */
+   {
+      nir_builder nb = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "fmulz extended proofs");
+      nb.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+      nir_def *x = agx_test_load_preamble(&nb, 1, 32, 0);
+      nir_def *y = agx_test_load_preamble(&nb, 1, 32, 4);
+      nir_def *h = agx_test_load_preamble(&nb, 1, 16, 8);
+      nir_def *u = nir_u2f32(&nb, agx_test_load_preamble(&nb, 1, 32, 12));
+      nir_def *z = nir_imm_float(&nb, 0.0f);
+
+      /* Positive: fmin_agx(x, -1.0) != 0.0 */
+      nir_def *cmp_min = nir_feq(&nb, nir_fmin_agx(&nb, x, nir_imm_float(&nb, -1.0f)), z);
+      /* Positive: ffma(u, u, 1.0) != 0.0 (u is finite u2f32) */
+      nir_def *cmp_fma = nir_feq(&nb, nir_ffma(&nb, u, u, nir_imm_float(&nb, 1.0f)), z);
+      /* Negative (FTZ): fmin_agx(x, -subnorm) can flush to -0.0 */
+      nir_def *cmp_sub = nir_feq(&nb, nir_fmin_agx(&nb, x, nir_imm_int(&nb, 0x80000001u)), z);
+      /* Negative (NaN): ffma(x, x, 1.0) with non-finite unknown x */
+      nir_def *cmp_unk = nir_feq(&nb, nir_ffma(&nb, x, x, nir_imm_float(&nb, 1.0f)), z);
+      /* Positive (nsz): zero-guard with finite partner f2f32(fsat(h)) */
+      nir_def *fh = nir_f2f32(&nb, nir_fsat(&nb, h));
+      nir_def *guard = nir_bcsel(&nb, nir_feq(&nb, x, z), z, nir_fmul(&nb, x, fh));
+      /* Positive: fmin_agx(|x|, ffma(x, x, |y|)) == 0 splits */
+      nir_def *nn = nir_ffma(&nb, x, x, nir_fabs(&nb, y));
+      nir_def *split = nir_bcsel(&nb, nir_feq(&nb, nir_fmin_agx(&nb, nir_fabs(&nb, x), nn), z),
+                                 z, nir_fmul(&nb, x, nn));
+
+      nir_store_global(&nb, nir_b2i32(&nb, cmp_min), nir_imm_int64(&nb, 0));
+      nir_store_global(&nb, nir_b2i32(&nb, cmp_fma), nir_imm_int64(&nb, 4));
+      nir_store_global(&nb, nir_b2i32(&nb, cmp_sub), nir_imm_int64(&nb, 8));
+      nir_store_global(&nb, nir_b2i32(&nb, cmp_unk), nir_imm_int64(&nb, 12));
+      nir_store_global(&nb, guard, nir_imm_int64(&nb, 16));
+      nir_store_global(&nb, split, nir_imm_int64(&nb, 20));
+
+      ASSERT_TRUE(agx_nir_opt_fmulz_abs_min(nb.shader));
+      nir_opt_dce(nb.shader);
+      nir_validate_shader(nb.shader, "fmulz extended proofs");
+
+      /* cmp_min and cmp_fma folded; cmp_sub, cmp_unk remain; split produces 2
+       * cascaded feq(x, 0) / feq(nn, 0) bcsels and drops its fmin_agx. */
+      EXPECT_EQ(count_alu_op(nb.shader, nir_op_feq), 4u);
+      EXPECT_EQ(count_alu_op(nb.shader, nir_op_bcsel), 2u);
+      EXPECT_EQ(count_alu_op(nb.shader, nir_op_fmin_agx), 1u);
       ralloc_free(nb.shader);
    }
 }

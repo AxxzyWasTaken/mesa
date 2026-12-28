@@ -47,3 +47,17 @@ hk_test_imm_write(constant struct libagx_imm_write *entry)
 {
    libagx_apply_imm_write(entry);
 }
+
+/* The index-writing loop of libagx_write_adj_indices_indirect() */
+void
+hk_test_adj_indices_indirect_emit(global uint *out, uint count, uint first,
+                                  uint vertex_offset, uint64_t index_buffer,
+                                  uint index_buffer_range_el, uint index_size_B,
+                                  enum mesa_prim prim, uint flatshade_first,
+                                  uint lane)
+{
+   libagx_write_adj_indices_indirect_emit(out, count, first, vertex_offset,
+                                          index_buffer, index_buffer_range_el,
+                                          index_size_B, prim, flatshade_first,
+                                          lane);
+}

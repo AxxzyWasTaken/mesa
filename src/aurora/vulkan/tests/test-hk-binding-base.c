@@ -953,12 +953,12 @@ check_valid_layouts_accepted(void)
 static void
 check_descriptor_buffer_soft_fault_preamble_hoist(void)
 {
-   /* Verify soft-fault-safe ACCESS_BUFFER_DESCRIPTOR_AGX on EXT_descriptor_buffer:
-    * - G17P (Gen9/Gen10 + soft_fault=true) preserves ACCESS_BUFFER_DESCRIPTOR_AGX
-    *   on uniform (const or push-constant-indexed) non-UPDATE_UNUSED_WHILE_PENDING
-    *   EXT_descriptor_buffer UBO/SSBO/MUTABLE descriptors, enabling speculative
-    *   preamble hoisting across a divergent branch guarded onto
-    *   AGX_ZERO_PAGE_ADDRESS.
+   /* Verify soft-fault-safe ACCESS_BUFFER_DESCRIPTOR_AGX across standard,
+    * dynamic, mutable, and EXT_descriptor_buffer sets:
+    * - Gen9/Gen10 + soft_fault=true preserves ACCESS_BUFFER_DESCRIPTOR_AGX on
+    *   uniform (const or push-constant-indexed) non-UPDATE_UNUSED_WHILE_PENDING
+    *   UBO/SSBO/MUTABLE/DYNAMIC descriptors, enabling speculative preamble
+    *   hoisting across a divergent branch guarded onto AGX_ZERO_PAGE_ADDRESS.
     * - Non-soft-fault (soft_fault=false, e.g. G13/G14/G15/AGX2), Gen8,
     *   UPDATE_UNUSED_WHILE_PENDING bindings, and divergent descriptor indices
     *   all stay strictly conservative (no ACCESS_BUFFER_DESCRIPTOR_AGX, load
@@ -966,39 +966,72 @@ check_descriptor_buffer_soft_fault_preamble_hoist(void)
    enum idx_kind {
       IDX_CONST,
       IDX_PUSH_CONST_ADD,
+      IDX_PUSH_CONST_IMAD,
       IDX_DIVERGENT,
    };
+   const VkDescriptorSetLayoutCreateFlags db_flag =
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
    const struct {
       const char *name;
       unsigned gen;
       bool soft_fault;
       VkDescriptorType type;
+      VkDescriptorSetLayoutCreateFlags set_flags;
       VkDescriptorBindingFlags binding_flags;
       enum idx_kind idx;
       bool expect_hoist;
    } cases[] = {
       {"g17p_db_ubo_const", AGX_DESCRIPTOR_GENERATION_9, true,
-       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, db_flag,
        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, IDX_CONST, true},
       {"g17p_db_ubo_push_const", AGX_DESCRIPTOR_GENERATION_9, true,
-       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, db_flag,
        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
           VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT,
        IDX_PUSH_CONST_ADD, true},
       {"g17p_db_mutable_push_const", AGX_DESCRIPTOR_GENERATION_9, true,
-       VK_DESCRIPTOR_TYPE_MUTABLE_EXT,
+       VK_DESCRIPTOR_TYPE_MUTABLE_EXT, db_flag,
        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, IDX_PUSH_CONST_ADD, true},
       {"g17_m5_db_ubo_const", AGX_DESCRIPTOR_GENERATION_10, true,
-       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, IDX_CONST, true},
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, db_flag, 0, IDX_CONST, true},
+      {"g17p_std_ubo_partially_bound_push_const", AGX_DESCRIPTOR_GENERATION_9,
+       true, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0,
+       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, IDX_PUSH_CONST_ADD, true},
+      {"g17_m5_std_mutable_var_count_imad", AGX_DESCRIPTOR_GENERATION_10, true,
+       VK_DESCRIPTOR_TYPE_MUTABLE_EXT, 0,
+       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+          VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT,
+       IDX_PUSH_CONST_IMAD, true},
+      {"g17_m5_dyn_ubo_partially_bound_push_const",
+       AGX_DESCRIPTOR_GENERATION_10, true,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 0,
+       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, IDX_PUSH_CONST_ADD, true},
       {"non_soft_fault_g13_gen8_db_ubo", AGX_DESCRIPTOR_GENERATION_8, false,
-       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, IDX_CONST, false},
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, db_flag, 0, IDX_CONST, false},
+      {"soft_fault_gen8_std_ubo_pb", AGX_DESCRIPTOR_GENERATION_8, true,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0,
+       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, IDX_CONST, false},
       {"non_soft_fault_gen9_db_ubo", AGX_DESCRIPTOR_GENERATION_9, false,
-       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, IDX_CONST, false},
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, db_flag, 0, IDX_CONST, false},
+      {"non_soft_fault_gen9_std_ubo_pb", AGX_DESCRIPTOR_GENERATION_9, false,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0,
+       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, IDX_PUSH_CONST_ADD, false},
+      {"non_soft_fault_gen10_dyn_ubo_pb", AGX_DESCRIPTOR_GENERATION_10, false,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 0,
+       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, IDX_PUSH_CONST_ADD, false},
       {"g17p_db_update_unused_while_pending", AGX_DESCRIPTOR_GENERATION_9, true,
-       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, db_flag,
+       VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT, IDX_CONST, false},
+      {"g17p_std_update_unused_while_pending", AGX_DESCRIPTOR_GENERATION_9,
+       true, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0,
        VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT, IDX_CONST, false},
       {"g17p_db_divergent_index", AGX_DESCRIPTOR_GENERATION_9, true,
-       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, IDX_DIVERGENT, false},
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, db_flag, 0, IDX_DIVERGENT, false},
+      {"g17p_std_divergent_index", AGX_DESCRIPTOR_GENERATION_9, true,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0,
+       VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, IDX_DIVERGENT, false},
+      {"g17p_dyn_divergent_index", AGX_DESCRIPTOR_GENERATION_9, true,
+       VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 0, 0, IDX_DIVERGENT, false},
    };
 
    for (unsigned i = 0; i < ARRAY_SIZE(cases); i++) {
@@ -1006,7 +1039,7 @@ check_descriptor_buffer_soft_fault_preamble_hoist(void)
       layout->descriptor_generation = cases[i].gen;
       layout->binding[0].flags = cases[i].binding_flags;
       layout->binding[0].array_size = 16;
-      layout->vk.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+      layout->vk.flags = cases[i].set_flags;
 
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_COMPUTE, &agx_nir_options, "%s", cases[i].name);
@@ -1021,6 +1054,12 @@ check_descriptor_buffer_soft_fault_preamble_hoist(void)
          nir_def *pc = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
                                               .base = 0, .range = 16);
          desc_idx = nir_iadd_imm(&b, pc, 2);
+         break;
+      }
+      case IDX_PUSH_CONST_IMAD: {
+         nir_def *pc = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                              .base = 0, .range = 16);
+         desc_idx = nir_imad(&b, pc, nir_imm_int(&b, 2), nir_imm_int(&b, 1));
          break;
       }
       case IDX_DIVERGENT:
@@ -1452,6 +1491,111 @@ check_no_speculate_unbounded_loads(void)
    }
 }
 
+static void
+check_draw_id_uniform_and_single_elem_clamp(void)
+{
+   /* 1. Draw-uniform system values (e.g. load_draw_id) indexing a partially
+    *    bound buffer binding on soft-fault Gen9/Gen10 get
+    *    ACCESS_BUFFER_DESCRIPTOR_AGX, while soft_fault=false stays untagged. */
+   for (unsigned sf = 0; sf < 2; ++sf) {
+      struct hk_descriptor_set_layout *layout =
+         make_layout(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      layout->descriptor_generation = AGX_DESCRIPTOR_GENERATION_9;
+      layout->binding[0].flags = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+      layout->binding[0].array_size = 16;
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "draw-id-uniform-desc");
+      nir_def *idx = nir_iadd_imm(&b, nir_load_draw_id(&b), 1);
+      nir_def *res_idx = nir_vulkan_resource_index(
+         &b, 4, 32, idx, .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_uniform_buffer,
+         .resource_type = nir_resource_type_uniform_buffer);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, 4, 32, res_idx, .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_deref_instr *root = nir_build_deref_cast_with_alignment(
+         &b, desc, nir_var_mem_ubo, glsl_uint_type(), 4, 4, 0);
+      nir_def *val = nir_load_deref_with_access(
+         &b, root, ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_store_global(&b, val, nir_imm_int64(&b, 0x400000), .align_mul = 4);
+
+      struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+      CHECK(hk_nir_lower_descriptors_ex(
+         b.shader, &vk_robustness_disabled, 1, layouts, false, false, false,
+         false, 0, false, false, false, false, false, false, false, sf != 0,
+         false, false));
+      nir_validate_shader(b.shader, "draw_id uniform desc");
+
+      unsigned tagged = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if ((intr->intrinsic == nir_intrinsic_load_global_constant_offset ||
+                 intr->intrinsic == nir_intrinsic_load_global_constant) &&
+                (nir_intrinsic_access(intr) & ACCESS_BUFFER_DESCRIPTOR_AGX))
+               tagged++;
+         }
+      }
+      CHECK(tagged == (sf ? 1u : 0u));
+      ralloc_free(b.shader);
+      free(layout);
+   }
+
+   /* 2. Single-element descriptor bindings (array_size == 1) with bounds
+    *    clamping enabled fold dynamic indices directly to 0 with no umin. */
+   {
+      struct hk_descriptor_set_layout *layout =
+         make_layout(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      layout->binding[0].array_size = 1;
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "single-elem-clamp");
+      nir_def *dyn = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                            .range = 32);
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, 4, 32, dyn, .desc_set = 0, .binding = 0,
+         .desc_type = nir_descriptor_type_uniform_buffer,
+         .resource_type = nir_resource_type_uniform_buffer);
+      nir_def *desc = nir_load_vulkan_descriptor(
+         &b, 4, 32, idx, .desc_type = nir_descriptor_type_uniform_buffer);
+      nir_deref_instr *root = nir_build_deref_cast(
+         &b, desc, nir_var_mem_ubo, glsl_uint_type(), 4);
+      nir_store_global(&b, nir_load_deref(&b, root),
+                       nir_imm_int64(&b, 0x400000), .align_mul = 4);
+
+      struct vk_pipeline_robustness_state rs = vk_robustness_disabled;
+      rs.uniform_buffers =
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_EXT;
+      struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+      CHECK(hk_nir_lower_descriptors(b.shader, &rs, 1, layouts, false, false, 0,
+                                     false, false, false, false, false, false,
+                                     false));
+      nir_validate_shader(b.shader, "single-elem clamp");
+
+      bool saw_umin = false;
+      unsigned tagged = 0;
+      nir_foreach_block(blk, b.impl) {
+         nir_foreach_instr(instr, blk) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_umin)
+               saw_umin = true;
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic == nir_intrinsic_load_global_constant_offset &&
+                   (nir_intrinsic_access(intr) & ACCESS_BUFFER_DESCRIPTOR_AGX))
+                  tagged++;
+            }
+         }
+      }
+      CHECK(!saw_umin);
+      CHECK(tagged == 1u);
+      ralloc_free(b.shader);
+      free(layout);
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1513,6 +1657,7 @@ main(int argc, char **argv)
    check_packed_uvec4_refused(true);
    check_mutable_and_complex_ssbo_zero_offset();
    check_descriptor_buffer_soft_fault_preamble_hoist();
+   check_draw_id_uniform_and_single_elem_clamp();
    check_no_speculate_unbounded_loads();
    glsl_type_singleton_decref();
    return 0;

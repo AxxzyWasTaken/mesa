@@ -23,6 +23,7 @@ enum agx3_uniform_integer_op {
 };
 enum agx3_uniform_integer_kind {
    AGX3_UI_ZERO = 1,
+   AGX3_UI_IMMEDIATE = 1,
    AGX3_UI_REGISTER = 2,
    AGX3_UI_UNIFORM = 3,
 };
@@ -30,10 +31,11 @@ struct agx3_uniform_integer_src {
    enum agx3_uniform_integer_kind kind;
    uint16_t value;
    bool cache, discard;
+   bool half, sign_extend;
 };
 struct agx3_uniform_integer_desc {
    enum agx3_uniform_integer_op op;
-   bool half, dest_cache;
+   bool half, dest_cache, saturate;
    uint16_t dest;
    /* Ordinary expression order. MAD has three sources; binary ops have two.
     * ANDC means src[0] & ~src[1] and only U/R is currently witnessed. */
@@ -52,29 +54,29 @@ agx3_uniform_integer_operands_valid(enum agx_isa_encoding enc,
    const bool uniform_second =
       d->src[0].kind == AGX3_UI_REGISTER && d->src[1].kind == AGX3_UI_UNIFORM;
 
-   if (enc == AGX_ISA_ENCODING_AGX3C) {
-      /* M5 IMADD requires a uniform multiplier (R/U/U or U/R/R after
-       * commuting). SUB only admits R/U. */
-      if (d->half || d->shift || (!uniform_first && !uniform_second))
-         return false;
-      if (d->op == AGX3_UI_MAD)
-         return d->src[2].kind == AGX3_UI_REGISTER ||
-                d->src[2].kind == AGX3_UI_UNIFORM;
-      return d->op == AGX3_UI_ADD || (d->op == AGX3_UI_SUB && uniform_second);
-   }
-
-   if (enc != AGX_ISA_ENCODING_AGX3B)
+   if (enc != AGX_ISA_ENCODING_AGX3B && enc != AGX_ISA_ENCODING_AGX3C)
       return false;
-   if (d->shift)
-      return d->op == AGX3_UI_ADD && d->shift <= 4 && uniform_first;
-   if (d->op == AGX3_UI_ANDC)
-      return uniform_first;
 
-   /* AGX3B IMADD also accepts a uniform in the addend alone. */
-   return uniform_first || uniform_second ||
-          (d->op == AGX3_UI_MAD && d->src[0].kind == AGX3_UI_REGISTER &&
-           d->src[1].kind == AGX3_UI_REGISTER &&
-           d->src[2].kind == AGX3_UI_UNIFORM);
+   const bool bin_uni_imm =
+      (d->src[0].kind == AGX3_UI_UNIFORM &&
+       d->src[1].kind == AGX3_UI_IMMEDIATE) ||
+      (d->src[0].kind == AGX3_UI_IMMEDIATE &&
+       d->src[1].kind == AGX3_UI_UNIFORM);
+   if (d->shift)
+      return (d->op == AGX3_UI_ADD || d->op == AGX3_UI_SUB) &&
+             d->shift <= 4 &&
+             (uniform_first || uniform_second || bin_uni_imm);
+   if (d->op >= AGX3_UI_AND)
+      return uniform_first || uniform_second || bin_uni_imm;
+   if (d->op == AGX3_UI_MAD) {
+      const bool m0_uni = d->src[0].kind == AGX3_UI_UNIFORM;
+      const bool m1_uni = d->src[1].kind == AGX3_UI_UNIFORM;
+      const bool m2_uni = d->src[2].kind == AGX3_UI_UNIFORM;
+      const bool m_valid = !(m0_uni && m1_uni);
+      return m_valid && (m0_uni || m1_uni || m2_uni);
+   }
+   return (d->op == AGX3_UI_ADD || d->op == AGX3_UI_SUB) &&
+          (uniform_first || uniform_second || bin_uni_imm);
 }
 
 /* Unsupported domains leave output and length unchanged. */

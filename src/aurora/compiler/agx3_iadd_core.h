@@ -150,6 +150,8 @@ struct agx3_isub_imm_desc {
    bool dest_cache;
    bool src_16, sign_extend;
    bool src_cache, src_kill;
+   bool saturate;
+   bool imm_signed;
    uint16_t wait_mask;
 };
 bool agx3_isub_immediate_encode(enum agx_isa_encoding encoding,

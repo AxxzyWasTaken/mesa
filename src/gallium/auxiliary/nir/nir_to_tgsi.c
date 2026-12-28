@@ -47,12 +47,20 @@
 #define NTT_LO64 (UTIL_ARCH_BIG_ENDIAN ? TGSI_SWIZZLE_Y : TGSI_SWIZZLE_X)
 #define NTT_HI64 (UTIL_ARCH_BIG_ENDIAN ? TGSI_SWIZZLE_X : TGSI_SWIZZLE_Y)
 
+struct ntt_tex_offset {
+   int32_t Index;
+   unsigned File : 4;
+   unsigned SwizzleX : 2;
+   unsigned SwizzleY : 2;
+   unsigned SwizzleZ : 2;
+};
+
 struct ntt_insn {
    enum tgsi_opcode opcode;
    struct ureg_dst dst[2];
    struct ureg_src src[4];
    enum tgsi_texture_type tex_target;
-   struct tgsi_texture_offset tex_offset[4];
+   struct ntt_tex_offset tex_offset[4];
 
    unsigned mem_qualifier;
    enum pipe_format mem_format;
@@ -259,7 +267,7 @@ ntt_64bit_1f(struct ntt_compile *c)
 }
 
 /* Per-channel masks of def/use within the block, and the per-channel
- * livein/liveout for the block as a whole.
+ * livein/liveout for the block as a whole, indexed by slot.
  */
 struct ntt_live_reg_block_state {
    uint8_t *def, *use, *livein, *liveout, *defin, *defout;
@@ -275,14 +283,107 @@ struct ntt_live_reg_state {
 
    struct ntt_live_reg_block_state *blocks;
 
+   /* The temps that can be live into a block, and the slot of each temp in the
+    * per-block arrays (~0 if it has none).  The others are only used after
+    * their defs in the same block, so the dataflow can't extend their interval.
+    * Large shaders have tens of thousands of those and of blocks.
+    */
+   unsigned *slot_temps;
+   unsigned *temp_slots;
+   unsigned num_slots;
+
    nir_block_worklist worklist;
 };
 
+static uint32_t
+ntt_insn_src_usage_mask(const struct ntt_insn *insn, int i)
+{
+   return tgsi_util_get_src_usage_mask(insn->opcode, i,
+                                       insn->dst->WriteMask,
+                                       insn->src[i].SwizzleX,
+                                       insn->src[i].SwizzleY,
+                                       insn->src[i].SwizzleZ,
+                                       insn->src[i].SwizzleW,
+                                       insn->tex_target,
+                                       insn->tex_target);
+}
+
+/* The channels of a temp defined so far in the last block that touched it. */
+struct ntt_block_def {
+   unsigned block;
+   uint8_t mask;
+};
+
+static void
+ntt_live_reg_find_use(struct ntt_live_reg_state *state,
+                      const struct ntt_block_def *defs, unsigned block,
+                      unsigned index, unsigned used_mask)
+{
+   if (state->temp_slots[index] != ~0u)
+      return;
+
+   unsigned def_mask = defs[index].block == block ? defs[index].mask : 0;
+   if (used_mask & ~def_mask) {
+      state->temp_slots[index] = state->num_slots;
+      state->slot_temps[state->num_slots++] = index;
+   }
+}
+
+/* Give a slot to each temp with a use that no def in its block screens off. */
+static void
+ntt_live_reg_assign_slots(struct ntt_compile *c, nir_function_impl *impl,
+                          struct ntt_live_reg_state *state)
+{
+   struct ntt_block_def *defs =
+      rzalloc_array(state->blocks, struct ntt_block_def, c->num_temps);
+
+   state->slot_temps = ralloc_array(state->blocks, unsigned, c->num_temps);
+   state->temp_slots = ralloc_array(state->blocks, unsigned, c->num_temps);
+   memset(state->temp_slots, ~0, c->num_temps * sizeof(unsigned));
+
+   nir_foreach_block(block, impl) {
+      struct ntt_block *ntt_block = ntt_block_from_nir(c, block);
+
+      util_dynarray_foreach(&ntt_block->insns, struct ntt_insn, insn) {
+         const struct tgsi_opcode_info *opcode_info =
+            tgsi_get_opcode_info(insn->opcode);
+
+         for (int i = 0; i < opcode_info->num_src; i++) {
+            if (insn->src[i].File == TGSI_FILE_TEMPORARY)
+               ntt_live_reg_find_use(state, defs, block->index,
+                                     insn->src[i].Index,
+                                     ntt_insn_src_usage_mask(insn, i));
+         }
+
+         if (insn->is_tex) {
+            for (int i = 0; i < ARRAY_SIZE(insn->tex_offset); i++) {
+               if (insn->tex_offset[i].File == TGSI_FILE_TEMPORARY)
+                  ntt_live_reg_find_use(state, defs, block->index,
+                                        insn->tex_offset[i].Index, 0xf);
+            }
+         }
+
+         for (int i = 0; i < opcode_info->num_dst; i++) {
+            if (insn->dst[i].File != TGSI_FILE_TEMPORARY)
+               continue;
+
+            struct ntt_block_def *def = &defs[insn->dst[i].Index];
+            if (def->block != block->index)
+               *def = (struct ntt_block_def){ .block = block->index };
+            def->mask |= insn->dst[i].WriteMask;
+         }
+      }
+   }
+
+   ralloc_free(defs);
+}
+
 static void
 ntt_live_reg_mark_use(struct ntt_compile *c, struct ntt_live_reg_block_state *bs,
-                      int ip, unsigned index, unsigned used_mask)
+                      int ip, unsigned index, unsigned slot, unsigned used_mask)
 {
-   bs->use[index] |= used_mask & ~bs->def[index];
+   if (slot != ~0u)
+      bs->use[slot] |= used_mask & ~bs->def[slot];
 
    c->liveness[index].start = MIN2(c->liveness[index].start, ip);
    c->liveness[index].end = MAX2(c->liveness[index].end, ip);
@@ -291,13 +392,15 @@ ntt_live_reg_mark_use(struct ntt_compile *c, struct ntt_live_reg_block_state *bs
 static void
 ntt_live_reg_setup_def_use(struct ntt_compile *c, nir_function_impl *impl, struct ntt_live_reg_state *state)
 {
+   ntt_live_reg_assign_slots(c, impl, state);
+
    for (int i = 0; i < impl->num_blocks; i++) {
-      state->blocks[i].def = rzalloc_array(state->blocks, uint8_t, c->num_temps);
-      state->blocks[i].defin = rzalloc_array(state->blocks, uint8_t, c->num_temps);
-      state->blocks[i].defout = rzalloc_array(state->blocks, uint8_t, c->num_temps);
-      state->blocks[i].use = rzalloc_array(state->blocks, uint8_t, c->num_temps);
-      state->blocks[i].livein = rzalloc_array(state->blocks, uint8_t, c->num_temps);
-      state->blocks[i].liveout = rzalloc_array(state->blocks, uint8_t, c->num_temps);
+      state->blocks[i].def = rzalloc_array(state->blocks, uint8_t, state->num_slots);
+      state->blocks[i].defin = rzalloc_array(state->blocks, uint8_t, state->num_slots);
+      state->blocks[i].defout = rzalloc_array(state->blocks, uint8_t, state->num_slots);
+      state->blocks[i].use = rzalloc_array(state->blocks, uint8_t, state->num_slots);
+      state->blocks[i].livein = rzalloc_array(state->blocks, uint8_t, state->num_slots);
+      state->blocks[i].liveout = rzalloc_array(state->blocks, uint8_t, state->num_slots);
    }
 
    int ip = 0;
@@ -322,23 +425,19 @@ ntt_live_reg_setup_def_use(struct ntt_compile *c, nir_function_impl *impl, struc
                continue;
             int index = insn->src[i].Index;
 
-            uint32_t used_mask = tgsi_util_get_src_usage_mask(insn->opcode, i,
-                                                              insn->dst->WriteMask,
-                                                              insn->src[i].SwizzleX,
-                                                              insn->src[i].SwizzleY,
-                                                              insn->src[i].SwizzleZ,
-                                                              insn->src[i].SwizzleW,
-                                                              insn->tex_target,
-                                                              insn->tex_target);
+            uint32_t used_mask = ntt_insn_src_usage_mask(insn, i);
 
             assert(!insn->src[i].Indirect || index < c->first_non_array_temp);
-            ntt_live_reg_mark_use(c, bs, ip, index, used_mask);
+            ntt_live_reg_mark_use(c, bs, ip, index, state->temp_slots[index],
+                                  used_mask);
          }
 
          if (insn->is_tex) {
             for (int i = 0; i < ARRAY_SIZE(insn->tex_offset); i++) {
                if (insn->tex_offset[i].File == TGSI_FILE_TEMPORARY)
-                  ntt_live_reg_mark_use(c, bs, ip, insn->tex_offset[i].Index, 0xf);
+                  ntt_live_reg_mark_use(c, bs, ip, insn->tex_offset[i].Index,
+                                        state->temp_slots[insn->tex_offset[i].Index],
+                                        0xf);
             }
          }
 
@@ -353,8 +452,12 @@ ntt_live_reg_setup_def_use(struct ntt_compile *c, nir_function_impl *impl, struc
             int index = insn->dst[i].Index;
             uint32_t writemask = insn->dst[i].WriteMask;
 
-            bs->def[index] |= writemask & ~bs->use[index];
-            bs->defout[index] |= writemask;
+            unsigned slot = state->temp_slots[index];
+
+            if (slot != ~0u) {
+               bs->def[slot] |= writemask & ~bs->use[slot];
+               bs->defout[slot] |= writemask;
+            }
 
             assert(!insn->dst[i].Indirect || index < c->first_non_array_temp);
             c->liveness[index].start = MIN2(c->liveness[index].start, ip);
@@ -403,7 +506,7 @@ ntt_live_regs(struct ntt_compile *c, nir_function_impl *impl)
          if (!succ || succ->index == impl->num_blocks)
             continue;
 
-         for (int i = 0; i < c->num_temps; i++) {
+         for (int i = 0; i < state.num_slots; i++) {
             uint8_t new_def = state.blocks[block->index].defout[i] & ~state.blocks[succ->index].defin[i];
 
             if (new_def) {
@@ -433,7 +536,9 @@ ntt_live_regs(struct ntt_compile *c, nir_function_impl *impl)
       struct ntt_block *ntt_block = ntt_block_from_nir(c, block);
       struct ntt_live_reg_block_state *bs = &state.blocks[block->index];
 
-      for (int i = 0; i < c->num_temps; i++) {
+      for (int i = 0; i < state.num_slots; i++) {
+         struct ntt_reg_interval *interval = &c->liveness[state.slot_temps[i]];
+
          /* Collect livein from our successors to include in our liveout. */
          for (int j = 0; j < ARRAY_SIZE(block->successors); j++) {
             nir_block *succ = block->successors[j];
@@ -444,7 +549,7 @@ ntt_live_regs(struct ntt_compile *c, nir_function_impl *impl)
             uint8_t new_liveout = sbs->livein[i] & ~bs->liveout[i];
             if (new_liveout) {
                if (state.blocks[block->index].defout[i])
-                  c->liveness[i].end = MAX2(c->liveness[i].end, ntt_block->end_ip);
+                  interval->end = MAX2(interval->end, ntt_block->end_ip);
                bs->liveout[i] |= sbs->livein[i];
             }
          }
@@ -460,7 +565,7 @@ ntt_live_regs(struct ntt_compile *c, nir_function_impl *impl)
                nir_block_worklist_push_tail(&state.worklist, pred);
 
             if (new_livein & state.blocks[block->index].defin[i])
-               c->liveness[i].start = MIN2(c->liveness[i].start, ntt_block->start_ip);
+               interval->start = MIN2(interval->start, ntt_block->start_ip);
          }
       }
    }
@@ -2868,7 +2973,6 @@ ntt_emit_texture(struct ntt_compile *c, nir_tex_instr *instr)
       insn->tex_offset[0].SwizzleX = offset.SwizzleX;
       insn->tex_offset[0].SwizzleY = offset.SwizzleY;
       insn->tex_offset[0].SwizzleZ = offset.SwizzleZ;
-      insn->tex_offset[0].Padding = 0;
    }
 
    if (nir_tex_instr_has_explicit_tg4_offsets(instr)) {
@@ -3080,15 +3184,24 @@ ntt_emit_block_ureg(struct ntt_compile *c, struct nir_block *block)
 
       default:
          if (insn->is_tex) {
+            struct tgsi_texture_offset offsets[ARRAY_SIZE(insn->tex_offset)] = {0};
             int num_offsets = 0;
             for (int i = 0; i < ARRAY_SIZE(insn->tex_offset); i++) {
-               if (insn->tex_offset[i].File != TGSI_FILE_NULL)
+               if (insn->tex_offset[i].File != TGSI_FILE_NULL) {
+                  assert((int16_t)insn->tex_offset[i].Index ==
+                         insn->tex_offset[i].Index);
+                  offsets[i].File = insn->tex_offset[i].File;
+                  offsets[i].Index = insn->tex_offset[i].Index;
+                  offsets[i].SwizzleX = insn->tex_offset[i].SwizzleX;
+                  offsets[i].SwizzleY = insn->tex_offset[i].SwizzleY;
+                  offsets[i].SwizzleZ = insn->tex_offset[i].SwizzleZ;
                   num_offsets = i + 1;
+               }
             }
             ureg_tex_insn(c->ureg, insn->opcode,
                           insn->dst, opcode_info->num_dst,
                           insn->tex_target,
-                          insn->tex_offset,
+                          offsets,
                           num_offsets,
                           insn->src, opcode_info->num_src);
          } else if (insn->is_mem) {

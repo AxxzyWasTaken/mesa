@@ -685,6 +685,8 @@ check_tier1_fs2cs_snapshots(void)
    CHECK(util_queue_init(&dev->reopt.queue, "hk:reopt", 8, 1, 0, NULL));
    CHECK(mtx_init(&dev->reopt.pause_mtx, mtx_plain) == thrd_success);
    CHECK(cnd_init(&dev->reopt.pause_cnd) == thrd_success);
+   dev->reopt.max_jobs = HK_REOPT_MAX_PENDING_JOBS;
+   dev->reopt.max_bytes = hk_reopt_max_pending_bytes(0);
    dev->reopt.initialized = true;
    dev->reopt.enabled = true;
 

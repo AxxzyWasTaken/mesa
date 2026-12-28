@@ -570,3 +570,177 @@ TEST(NonnegIdiv, ExtendedNonnegExpressionsAnd16Bit)
       ralloc_free(b.shader);
    }
 }
+
+TEST(NonnegIdiv, BottomTestedLoopIvRewritesToUnsigned)
+{
+   struct {
+      bool use_ne;
+      bool init_may_be_smax;
+      bool init_equals_bound;
+      bool expect_nonneg;
+   } cases[] = {
+      /* do { ... j++; } while (j < 16) starting from 0: safe */
+      {false, false, false, true},
+      /* do { ... j++; } while (j != 16) starting from 0: safe */
+      {true, false, false, true},
+      /* init may be INT32_MAX: iteration 0's j + 1 wraps to INT32_MIN < 16 */
+      {false, true, false, false},
+      /* init == 16 with while (j != 16): j + 1 = 17 skips bound and wraps */
+      {true, false, true, false},
+   };
+
+   for (const auto &c : cases) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "nonneg-bottom-loop");
+      nir_def *raw_start =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 16);
+      nir_def *stride =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 16);
+
+      /* Prove stride > 0 before the loop so idiv always rewrites; iabs is
+       * eliminated iff the bottom-tested IV is also proven nonnegative. */
+      nir_push_if(&b, nir_ige(&b, nir_imm_int(&b, 0), stride));
+      nir_jump(&b, nir_jump_return);
+      nir_pop_if(&b, NULL);
+
+      nir_def *init = c.init_may_be_smax
+                         ? nir_iand_imm(&b, raw_start, 0x7fffffff)
+                         : nir_imm_int(&b, c.init_equals_bound ? 16 : 0);
+
+      nir_loop *loop = nir_push_loop(&b);
+      nir_phi_instr *iv = nir_phi_instr_create(b.shader);
+      nir_def_init(&iv->instr, &iv->def, 1, 32);
+
+      nir_def *q = nir_idiv(&b, &iv->def, stride);
+      nir_def *r = nir_irem(&b, &iv->def, stride);
+      nir_store_global(&b, nir_iadd(&b, q, r), nir_imm_int64(&b, 0),
+                       .align_mul = 4);
+
+      nir_def *next_iv = nir_iadd_imm(&b, &iv->def, 1);
+      nir_def *exit_cond = c.use_ne ? nir_ieq_imm(&b, next_iv, 16)
+                                    : nir_ige_imm(&b, next_iv, 16);
+      nir_push_if(&b, exit_cond);
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_phi_instr_add_src(iv, nir_loop_predecessor_block(loop), init);
+      nir_phi_instr_add_src(iv, nir_loop_last_block(loop), next_iv);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(loop)),
+                       &iv->instr);
+      nir_pop_loop(&b, loop);
+
+      EXPECT_TRUE(agx_nir_opt_nonneg_idiv(b.shader));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "nonneg-bottom-loop");
+
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_idiv), 0u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_irem), 0u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_iabs), c.expect_nonneg ? 0u : 2u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(NonnegIdiv, NestedBoundedScaledAddLoopIv)
+{
+   struct {
+      int nblocks_div;
+      int scale;
+      bool use_shl;
+      bool algebraic_pow2_div;
+      int inner_bound;
+      bool expect_nonneg;
+   } cases[] = {
+      /* desc_search pattern: blk < num_cands / 16, j < 16, (blk << 4) + j */
+      {16, 16, true, false, 16, true},
+      /* desc_search post-nir_opt_algebraic: isign(n) * (iabs(n) >> 4) */
+      {16, 16, true, true, 16, true},
+      /* same with imul instead of ishl */
+      {16, 16, false, false, 16, true},
+      /* non-power-of-two tiling: blk < num_cands / 15, j < 15, blk * 15 + j */
+      {15, 15, false, false, 15, true},
+      /* overflow: blk < num_cands / 8 with blk * 16 + j can exceed INT32_MAX */
+      {8, 16, true, false, 16, false},
+      /* overflow with algebraic pow2 div / 8 */
+      {8, 16, true, true, 16, false},
+      /* overflow: blk <= 0x07fffffe, blk*16 <= 0x7fffffe0, +32 = 0x80000000 */
+      {16, 16, false, false, 33, false},
+   };
+
+   for (const auto &c : cases) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "nonneg-nested-scaled");
+      nir_def *num_cands =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 16);
+      nir_def *stride =
+         nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 16);
+
+      /* Keep stride unknown-sign (as in desc_search) so idiv/irem only rewrite
+       * when cand_id itself is proven nonnegative. */
+      nir_def *nblocks;
+      if (c.algebraic_pow2_div) {
+         nir_def *sgn = nir_imin(&b, nir_imax(&b, num_cands, nir_imm_int(&b, -1)),
+                                 nir_imm_int(&b, 1));
+         nir_def *mag =
+            nir_ushr_imm(&b, nir_iabs(&b, num_cands), c.nblocks_div == 16 ? 4 : 3);
+         nblocks = nir_imul(&b, sgn, mag);
+      } else {
+         nblocks = nir_idiv(&b, num_cands, nir_imm_int(&b, c.nblocks_div));
+      }
+
+      nir_def *zero = nir_imm_int(&b, 0);
+      nir_loop *outer = nir_push_loop(&b);
+      nir_phi_instr *blk = nir_phi_instr_create(b.shader);
+      nir_def_init(&blk->instr, &blk->def, 1, 32);
+
+      nir_push_if(&b, nir_ige(&b, &blk->def, nblocks));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_loop *inner = nir_push_loop(&b);
+      nir_phi_instr *j = nir_phi_instr_create(b.shader);
+      nir_def_init(&j->instr, &j->def, 1, 32);
+
+      nir_def *scaled = c.use_shl
+                           ? nir_ishl_imm(&b, &blk->def, 4)
+                           : nir_imul_imm(&b, &blk->def, c.scale);
+      nir_def *cand_id = nir_iadd(&b, scaled, &j->def);
+
+      nir_def *row = nir_idiv(&b, cand_id, stride);
+      nir_def *col = nir_irem(&b, cand_id, stride);
+      nir_store_global(&b, nir_iadd(&b, row, col), nir_imm_int64(&b, 0),
+                       .align_mul = 4);
+
+      nir_def *next_j = nir_iadd_imm(&b, &j->def, 1);
+      nir_push_if(&b, nir_ige_imm(&b, next_j, c.inner_bound));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_phi_instr_add_src(j, nir_loop_predecessor_block(inner), zero);
+      nir_phi_instr_add_src(j, nir_loop_last_block(inner), next_j);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(inner)),
+                       &j->instr);
+      nir_pop_loop(&b, inner);
+
+      nir_def *next_blk = nir_iadd_imm(&b, &blk->def, 1);
+      nir_phi_instr_add_src(blk, nir_loop_predecessor_block(outer), zero);
+      nir_phi_instr_add_src(blk, nir_loop_last_block(outer), next_blk);
+      nir_instr_insert(nir_before_block(nir_loop_first_block(outer)),
+                       &blk->instr);
+      nir_pop_loop(&b, outer);
+
+      EXPECT_EQ(agx_nir_opt_nonneg_idiv(b.shader), c.expect_nonneg);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "nonneg-nested-scaled");
+
+      /* nblocks = idiv(num_cands, const) stays for nir_opt_idiv_const (1 idiv
+       * when not already algebraically lowered). row/col rewrite iff cand_id
+       * is proven nonnegative. */
+      const unsigned nblocks_idivs = c.algebraic_pow2_div ? 0u : 1u;
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_idiv),
+                nblocks_idivs + (c.expect_nonneg ? 0u : 1u));
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_irem), c.expect_nonneg ? 0u : 1u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_udiv), c.expect_nonneg ? 1u : 0u);
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_umod), c.expect_nonneg ? 1u : 0u);
+      ralloc_free(b.shader);
+   }
+}

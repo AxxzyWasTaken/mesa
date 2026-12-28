@@ -146,6 +146,27 @@ if with_tests and dep_libdrm.found()
       ),
       suite : ['vulkan'] + (with_aurora_vk ? ['asahi'] : []),
     )
+
+    wsi_wayland_feedback_test_files = files('tests/wsi_wayland_feedback_test.c')
+    foreach _, protocol : wp_files
+      wsi_wayland_feedback_test_files += protocol
+    endforeach
+
+    test(
+      'wsi_wayland_feedback',
+      executable(
+        'wsi_wayland_feedback_test',
+        wsi_wayland_feedback_test_files,
+        include_directories : [inc_include, inc_src],
+        dependencies : [
+          idep_vulkan_runtime, idep_vulkan_wsi_headers, idep_mesautil,
+          idep_xmlconfig, dep_libdrm, dep_wayland_client, dep_wayland_server,
+          dep_thread,
+        ],
+        link_with : libvulkan_wsi,
+      ),
+      suite : ['vulkan'] + (with_aurora_vk ? ['asahi'] : []),
+    )
   endif
 
   if system_has_kms_drm and not with_platform_android

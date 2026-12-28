@@ -252,6 +252,23 @@ test_half_immediate_compare(void)
              0,5,0,(struct agx3_cf_source_hints){false,false},0,bytes,&length) ||
           length != 10 || memcmp(bytes,m5_bytes[i],10))
          failures++;
+      /* Non-zero 8-slot wait masks compose via ep 2 for AGX3D transcoding. */
+      const uint16_t masks[] = {0x01, 0x80, 0x5a, 0xff};
+      for (unsigned m = 0; m < ARRAY_SIZE(masks); ++m) {
+         checks++;
+         if (!agx3_cf_icmp_imm16_runtime_g18g(
+                AGX_ISA_ENCODING_AGX3C, m5_cond[i], 0, 5, 0,
+                (struct agx3_cf_source_hints){false, false}, masks[m], bytes,
+                &length) ||
+             length != 10)
+            failures++;
+      }
+      checks++;
+      if (agx3_cf_icmp_imm16_runtime_g18g(
+             AGX_ISA_ENCODING_AGX3C, m5_cond[i], 0, 5, 0,
+             (struct agx3_cf_source_hints){false, false}, 0x100, bytes,
+             &length))
+         failures++;
    }
 
    /* Fresh witnesses. The dead and live `ushort x < 4` kernels produce the
@@ -738,7 +755,7 @@ test_uniform_compare(void)
    REJECT(agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_EQ,
                                      0, 2, 512, none, out, &len));
    REJECT(agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3C, AGX3_CF_ICOND_EQ,
-                                     0, 2, 256, none, out, &len));
+                                     0, 2, 512, none, out, &len));
    REJECT(agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B,
                                      (enum agx3_cf_icond)3, 0, 2, 6, none,
                                      out, &len));
@@ -812,7 +829,7 @@ test_uniform_imm_compare(void)
    REJECT(agx3_cf_icmp_uniform_imm(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_EQ,
                                    0, 512, 0, out, &len));
    REJECT(agx3_cf_icmp_uniform_imm(AGX_ISA_ENCODING_AGX3C, AGX3_CF_ICOND_EQ,
-                                   0, 256, 0, out, &len));
+                                   0, 512, 0, out, &len));
    REJECT(agx3_cf_icmp_uniform_imm(AGX_ISA_ENCODING_AGX3B,
                                    (enum agx3_cf_icond)3, 0, 6, 0, out, &len));
    REJECT(agx3_cf_icmp_uniform_imm(AGX_ISA_ENCODING_AGX3B, AGX3_CF_ICOND_EQ,
@@ -864,8 +881,16 @@ test_uniform_minifloat_compare(void)
    }
 
    const enum agx3_cf_fcond eq = AGX3_CF_FCOND_EQ;
-   REJECT(agx3_cf_fcmp_uniform32_imm(AGX_ISA_ENCODING_AGX3C, eq, false, 0, 12,
+   ++checks;
+   if (!agx3_cf_fcmp_uniform32_imm_wait(AGX_ISA_ENCODING_AGX3C, eq, false, 0,
+                                       510, 0, 0x80u, out, &len)) {
+      fprintf(stderr, "AGX3C uniform/minifloat fcmp upper-bank failed\n");
+      ++failures;
+   }
+   REJECT(agx3_cf_fcmp_uniform32_imm(AGX_ISA_ENCODING_AGX3C, eq, false, 0, 512,
                                      0, out, &len));
+   REJECT(agx3_cf_fcmp_uniform32_imm_wait(AGX_ISA_ENCODING_AGX3C, eq, false, 0,
+                                          12, 0, 0x100u, out, &len));
    REJECT(agx3_cf_fcmp_uniform32_imm(enc, eq, false, 0, 13, 0, out, &len));
    REJECT(agx3_cf_fcmp_uniform32_imm(enc, eq, false, 0, 512, 0, out, &len));
    REJECT(agx3_cf_fcmp_uniform32_imm(enc, eq, false, 0, 12, 256, out, &len));
@@ -1031,8 +1056,16 @@ main(void)
                                         true, 0, 2, 12, plain, a, &la));
       REJECT(agx3_cf_fcmp_reg_uniform32(AGX_ISA_ENCODING_AGX3B, AGX3_CF_FCOND_LT,
                                         false, 0, 2, 12, conflict, a, &la));
+      ++checks;
+      if (!agx3_cf_fcmp_reg_uniform32_wait(AGX_ISA_ENCODING_AGX3C,
+                                           AGX3_CF_FCOND_LT, true, 0, 2, 510,
+                                           plain, 0x80u, a, &la))
+         ++failures;
       REJECT(agx3_cf_fcmp_reg_uniform32(AGX_ISA_ENCODING_AGX3C, AGX3_CF_FCOND_LT,
-                                        false, 0, 2, 12, plain, a, &la));
+                                        false, 0, 2, 512, plain, a, &la));
+      REJECT(agx3_cf_fcmp_reg_uniform32_wait(AGX_ISA_ENCODING_AGX3C,
+                                             AGX3_CF_FCOND_LT, false, 0, 2, 12,
+                                             plain, 0x100u, a, &la));
       REJECT(agx3_cf_fcmp_reg_uniform32_wait(AGX_ISA_ENCODING_AGX3B,
                                              AGX3_CF_FCOND_LT, false, 0, 2, 12,
                                              plain, 0x40u, a, &la));

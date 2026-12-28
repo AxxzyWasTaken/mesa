@@ -40,6 +40,20 @@ struct agx3_ioto_uniform_program_desc {
     * recorded relocations retargets the program to any addresses. */
    bool patchable;
 
+   /* Per-range independence mask (bit i covers ranges[i], for i < 64). Only
+    * selected ranges isolate their address base and emit fixed-size LDIMMs;
+    * unselected ranges continue sharing cached bases and compact LDIMMs. */
+   uint64_t patchable_mask;
+
+   /* Force 8-byte fixed-size LDIMMs for every materialized base so recorded
+    * relocations accept arbitrary 64-bit addresses while keeping base sharing. */
+   bool long_ldimm;
+
+   /* Optional per-range lockstep base-sharing groups (length range_count).
+    * Non-zero entries restrict base reuse to ranges with the exact same group
+    * id, preventing unrelated nearby allocations from sharing a base. */
+   const uint8_t *base_groups;
+
    /* Optional caller-owned 64-bit base, materialized before entering this
     * body.  Ranges at/above preloaded_base_address reuse it without emitting
     * LDIMM and the base survives every complete loader round. */

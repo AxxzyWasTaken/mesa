@@ -6,8 +6,19 @@
 #pragma once
 
 #include "util/format/u_formats.h"
+#include "util/half_float.h"
 #include "nir_builder.h"
 #include "nir_format_convert.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+bool agx_nir_drop_unit_range_source_clamps(nir_shader *s);
+
+#ifdef __cplusplus
+}
+#endif
 
 static inline nir_def *
 nir_sign_extend_if_sint(nir_builder *b, nir_def *x, enum pipe_format format)

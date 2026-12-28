@@ -1341,6 +1341,7 @@ g17p_rewrite_bindless_image_to_indexed(nir_intrinsic_instr *intr, bool load)
    nir_intrinsic_set_image_array(intr, array);
    nir_intrinsic_set_format(intr, format);
    nir_intrinsic_set_access(intr, access);
+   nir_intrinsic_set_range_base(intr, 0);
    if (load)
       nir_intrinsic_set_dest_type(intr, type);
    else
@@ -1751,7 +1752,9 @@ agx_nir_lower_g17p_sampled_storage(
    nir_builder b = nir_builder_create(nir_shader_get_entrypoint(shader));
    b.cursor = nir_before_instr(&store->instr);
    nir_src_rewrite(&store->src[0], nir_imm_intN_t(&b, 1, 16));
-   store->intrinsic = nir_intrinsic_image_store;
+   g17p_rewrite_bindless_image_to_indexed(store, false);
+   nir_progress(true, nir_shader_get_entrypoint(shader),
+                nir_metadata_control_flow);
 
    NIR_PASS(_, shader, nir_opt_dce);
    if (g17p_has_bindless_texture_access(shader))
@@ -2052,7 +2055,7 @@ g18g_const_handle(nir_src *src, nir_intrinsic_op op, uint8_t *set,
 static bool
 g18g_const_desc_u16(nir_scalar s, uint8_t *set, uint32_t *offset_B)
 {
-   nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
+   nir_intrinsic_instr *load = nir_def_as_intrinsic_or_null(s.def);
    if (!load || s.def->bit_size != 16)
       return false;
    uint64_t base_off = 0;
@@ -2071,10 +2074,10 @@ g18g_const_desc_u16(nir_scalar s, uint8_t *set, uint32_t *offset_B)
             nir_scalar a1 = nir_scalar_chase_alu_src(addr, 1);
             if (nir_scalar_is_const(a0)) {
                base_off = nir_scalar_as_uint(a0);
-               set_intr = nir_def_as_intrinsic(a1.def);
+               set_intr = nir_def_as_intrinsic_or_null(a1.def);
             } else if (nir_scalar_is_const(a1)) {
                base_off = nir_scalar_as_uint(a1);
-               set_intr = nir_def_as_intrinsic(a0.def);
+               set_intr = nir_def_as_intrinsic_or_null(a0.def);
             }
          }
       }
@@ -2209,7 +2212,7 @@ g18g_tex_sampler_entry(const nir_tex_instr *tex, nir_src *src, uint8_t *set,
          return g18g_const_alt_border_select(idx, s, base_B, offset_B,
                                              alt_border);
 
-      nir_intrinsic_instr *idx_intr = nir_def_as_intrinsic(idx.def);
+      nir_intrinsic_instr *idx_intr = nir_def_as_intrinsic_or_null(idx.def);
       if (idx_intr &&
           idx_intr->intrinsic == nir_intrinsic_hk_border_sampler_agx)
          return false;
@@ -2249,9 +2252,11 @@ g18g_table_add(struct agx_g18g_table_entry *entries, unsigned *count,
 
 bool
 agx_nir_lower_g18g_combined_tables(struct nir_shader *shader,
+                                   uint8_t static_set_mask,
                                    struct agx_g18g_table_binding *binding)
 {
-   if (!shader || !binding || shader->info.stage != MESA_SHADER_COMPUTE)
+   if (!shader || !binding || !static_set_mask ||
+       shader->info.stage != MESA_SHADER_COMPUTE)
       return false;
 
    struct agx_g18g_table_entry images[AGX_G18G_TABLE_MAX_TEXTURES / 2];
@@ -2281,6 +2286,7 @@ agx_nir_lower_g18g_combined_tables(struct nir_shader *shader,
                    !g18g_const_handle(&tex->src[ti].src,
                                       nir_intrinsic_bindless_image_agx, &set,
                                       &offset_B) ||
+                   set >= 8 || !(static_set_mask & BITFIELD_BIT(set)) ||
                    (offset_B & 7) != 0 ||
                    !g18g_table_add(textures, &texture_count,
                                    AGX_G18G_TABLE_MAX_TEXTURES, set,
@@ -2294,6 +2300,7 @@ agx_nir_lower_g18g_combined_tables(struct nir_shader *shader,
                   if (!g18g_tex_sampler_entry(tex, &tex->src[si].src, &set,
                                               &offset_B, &clamp_0,
                                               &alt_border) ||
+                      set >= 8 || !(static_set_mask & BITFIELD_BIT(set)) ||
                       !g18g_table_add(samplers, &sampler_count,
                                       AGX_G18G_TABLE_MAX_SAMPLERS - 1, set,
                                       offset_B, clamp_0, alt_border))
@@ -2317,6 +2324,7 @@ agx_nir_lower_g18g_combined_tables(struct nir_shader *shader,
                       intr,
                       intr->intrinsic == nir_intrinsic_bindless_image_load,
                       &key, &set) ||
+                   set >= 8 || !(static_set_mask & BITFIELD_BIT(set)) ||
                    !g18g_table_add(images, &image_count,
                                    AGX_G18G_TABLE_MAX_TEXTURES / 2, set, key,
                                    false, AGX_G18G_ALT_BORDER_NONE))

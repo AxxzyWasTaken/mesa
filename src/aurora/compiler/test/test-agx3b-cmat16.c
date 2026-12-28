@@ -16,6 +16,8 @@
 #include "agx_nir.h"
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_serialize.h"
+#include "util/blob.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -425,7 +427,7 @@ compile_g18g_cmat2(nir_shader *nir, const char *name,
 {
    unsigned wg_sg_m = 1, wg_sg_n = 1;
    bool split = false, pairing = true;
-   NIR_PASS(split, nir, agx_nir_lower_cmat_dimensions, &wg_sg_m, &wg_sg_n, &pairing, false);
+   NIR_PASS(split, nir, agx_nir_lower_cmat_dimensions, &wg_sg_m, &wg_sg_n, &pairing, false, false);
    if (pairing) {
       fprintf(stderr, "%s: tiled16 flexible lowering must not enable pairing\n",
               name);
@@ -731,7 +733,7 @@ check_exchange(unsigned wg, unsigned rows, unsigned cols,
 
    unsigned m, n;
    bool pairing;
-   bool ok = agx_nir_lower_cmat_dimensions(b.shader, &m, &n, &pairing, false);
+   bool ok = agx_nir_lower_cmat_dimensions(b.shader, &m, &n, &pairing, false, false);
    nir_validate_shader(b.shader, "after splitting workgroup exchange");
    nir_lower_vars_to_explicit_types(b.shader, nir_var_mem_shared,
                                     glsl_get_natural_size_align_bytes);
@@ -800,7 +802,7 @@ check_reduce_scratch(unsigned wg, unsigned expected_bytes, bool expect_lowered)
 
    unsigned m, n;
    bool pairing;
-   agx_nir_lower_cmat_dimensions(b.shader, &m, &n, &pairing, false);
+   agx_nir_lower_cmat_dimensions(b.shader, &m, &n, &pairing, false, false);
    nir_validate_shader(b.shader, "after lowering workgroup row reduction");
    nir_lower_vars_to_explicit_types(b.shader, nir_var_mem_shared,
                                     glsl_get_natural_size_align_bytes);
@@ -959,7 +961,7 @@ check_rectangular_reduction(unsigned rows, unsigned cols, nir_cmat_reduce flags,
                   .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
 
    bool pairing;
-   bool ok = agx_nir_lower_cmat_flexible(b.shader, &pairing, !tiled);
+   bool ok = agx_nir_lower_cmat_flexible(b.shader, &pairing, !tiled, false);
    ok &= agx_nir_lower_cmat_calls(b.shader, tiled);
    nir_validate_shader(b.shader, "rectangular FP16 sum");
    NIR_PASS(_, b.shader, nir_opt_deref);
@@ -1007,7 +1009,7 @@ check_workgroup_grid(unsigned threads, enum glsl_cmat_use use,
                        "unused");
    unsigned m = 0, n = 0;
    bool pairing;
-   bool ok = agx_nir_lower_cmat_dimensions(b.shader, &m, &n, &pairing, false);
+   bool ok = agx_nir_lower_cmat_dimensions(b.shader, &m, &n, &pairing, false, false);
    /* Flexible splitting creates separate tile variables. The original
     * variable still records the subgroup dimensions before dead-code cleanup.
     */
@@ -1175,6 +1177,562 @@ check_tensor_ssbo_index_cap(unsigned ptr_bits, unsigned dim)
    return ok;
 }
 
+/* DecodeFunc block stride must come from cmat_decode_stride (the pointee size
+ * of parameter 0) rather than the first deref_cast inside the decode body,
+ * falling back to the body cast only when cmat_decode_stride is 0.
+ */
+static bool
+check_tensor_decode_stride(unsigned dim, uint32_t explicit_stride,
+                           unsigned expected_stride)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cmat tensor decode stride");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   /* Build a DecodeFunc whose body casts load_param(1) to an 18-byte struct
+    * (simulating a multi-format switch whose first arm has an 18-byte block),
+    * while cmat_decode_stride may specify a larger pointee size (e.g. 34).
+    */
+   const struct glsl_type *small_arr = glsl_array_type(glsl_uint8_t_type(), 18, 1);
+   struct glsl_struct_field small_field = {
+      .type = small_arr,
+      .name = "data",
+      .location = -1,
+      .offset = 0,
+   };
+   const struct glsl_type *small_block =
+      glsl_interface_type(&small_field, 1, 0, false, "small_block");
+
+   nir_function *decode_fn = nir_function_create(b.shader, "decode");
+   decode_fn->cmat_call = true;
+   decode_fn->cmat_decode_stride = explicit_stride;
+   decode_fn->num_params = 2 + 2 * dim;
+   decode_fn->params = rzalloc_array(b.shader, nir_parameter, decode_fn->num_params);
+   decode_fn->params[0] = (nir_parameter) {
+      .num_components = 1,
+      .bit_size = 32,
+      .is_return = true,
+      .type = glsl_float_type(),
+   };
+   decode_fn->params[1] = (nir_parameter) {
+      .num_components = 1,
+      .bit_size = 64,
+      .type = glsl_uint64_t_type(),
+   };
+   for (unsigned i = 0; i < 2 * dim; ++i) {
+      decode_fn->params[2 + i] = (nir_parameter) {
+         .num_components = 1,
+         .bit_size = 32,
+         .type = glsl_uint_type(),
+      };
+   }
+
+   nir_function_impl *df_impl = nir_function_impl_create(decode_fn);
+   nir_builder db = nir_builder_at(nir_before_impl(df_impl));
+   nir_def *ret_ptr = nir_load_param(&db, 0);
+   nir_def *buf_ptr = nir_load_param(&db, 1);
+   nir_deref_instr *ret_deref =
+      nir_build_deref_cast(&db, ret_ptr, nir_var_function_temp, glsl_float_type(), 0);
+   nir_deref_instr *blk_deref =
+      nir_build_deref_cast(&db, buf_ptr, nir_var_mem_global, small_block, 0);
+   nir_deref_instr *arr_deref = nir_build_deref_struct(&db, blk_deref, 0);
+   nir_deref_instr *elem_deref =
+      nir_build_deref_array_imm(&db, arr_deref, 0);
+   nir_def *byte_val = nir_load_deref(&db, elem_deref);
+   nir_store_deref(&db, ret_deref, nir_u2f32(&db, byte_val), 1);
+
+   struct glsl_struct_field fields[6] = {
+      [NIR_TENSOR_LAYOUT_BLOCKSIZE] = {
+         .type = glsl_vector_type(GLSL_TYPE_UINT, dim),
+         .name = "blockSize",
+         .location = -1,
+         .offset = -1,
+      },
+      [NIR_TENSOR_LAYOUT_LAYOUT_DIM] = {
+         .type = glsl_vector_type(GLSL_TYPE_UINT, dim),
+         .name = "layoutDim",
+         .location = -1,
+         .offset = -1,
+      },
+      [NIR_TENSOR_LAYOUT_STRIDE] = {
+         .type = glsl_vector_type(GLSL_TYPE_UINT, dim),
+         .name = "stride",
+         .location = -1,
+         .offset = -1,
+      },
+      [NIR_TENSOR_LAYOUT_OFFSET] = {
+         .type = glsl_vector_type(GLSL_TYPE_INT, dim),
+         .name = "offset",
+         .location = -1,
+         .offset = -1,
+      },
+      [NIR_TENSOR_LAYOUT_SPAN] = {
+         .type = glsl_vector_type(GLSL_TYPE_UINT, dim),
+         .name = "span",
+         .location = -1,
+         .offset = -1,
+      },
+      [NIR_TENSOR_LAYOUT_CLAMP_VALUE] = {
+         .type = &glsl_type_builtin_uint,
+         .name = "clampValue",
+         .location = -1,
+         .offset = -1,
+      },
+   };
+   const struct glsl_type *layout_type =
+      glsl_struct_type(fields, 6, "tensor_layout", false);
+   nir_deref_instr *layout = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, layout_type, "layout"));
+
+   nir_def *block_sizes = nir_imm_ivec4(&b, 1, 32, 1, 1);
+   nir_def *dims = nir_imm_ivec4(&b, 64, 64, 1, 1);
+   nir_def *strides = nir_imm_ivec4(&b, 2, 1, 1, 1);
+   nir_def *zeros = nir_imm_ivec4(&b, 0, 0, 0, 0);
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_BLOCKSIZE),
+                   nir_trim_vector(&b, block_sizes, dim), BITFIELD_MASK(dim));
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_LAYOUT_DIM),
+                   nir_trim_vector(&b, dims, dim), BITFIELD_MASK(dim));
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_STRIDE),
+                   nir_trim_vector(&b, strides, dim), BITFIELD_MASK(dim));
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_OFFSET),
+                   nir_trim_vector(&b, zeros, dim), BITFIELD_MASK(dim));
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_SPAN),
+                   nir_trim_vector(&b, dims, dim), BITFIELD_MASK(dim));
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_CLAMP_VALUE),
+                   nir_imm_int(&b, 0), 1);
+
+   nir_def *base_addr = nir_imm_int64(&b, 0x10000);
+   nir_deref_instr *ptr = nir_build_deref_cast(
+      &b, base_addr, nir_var_mem_global, glsl_uint8_t_type(), 1);
+
+   const struct glsl_type *mtype =
+      cmat16(GLSL_TYPE_FLOAT, GLSL_CMAT_USE_ACCUMULATOR);
+   nir_deref_instr *mat = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, mtype, "mat"));
+   nir_deref_instr *clip = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, glsl_uvec_type(2), "clip"));
+   nir_store_deref(&b, clip, nir_imm_ivec2(&b, 0, 0), 0x3);
+
+   nir_cmat_call_instr *call = nir_cmat_call_instr_create(
+      b.shader, nir_cmat_call_op_tensor_load, decode_fn, NULL);
+   call->params[0] = nir_src_for_ssa(&mat->def);
+   call->params[1] = nir_src_for_ssa(&ptr->def);
+   call->params[2] = nir_src_for_ssa(&layout->def);
+   call->params[3] = nir_src_for_ssa(nir_undef(&b, 1, 32));
+   call->params[4] = nir_src_for_ssa(&clip->def);
+   struct nir_cmat_tensor_load tl = {
+      .layout_clamp_mode = NIR_TENSOR_CLAMP_UNDEFINED,
+   };
+   nir_cmat_call_set_tensor_load_info(call, tl);
+   nir_cmat_call_set_cmat_desc(call, *glsl_get_cmat_description(mtype));
+   nir_builder_instr_insert(&b, &call->instr);
+
+   nir_def *val = nir_cmat_extract(&b, 32, &mat->def, nir_imm_int(&b, 0));
+   nir_deref_instr *out = nir_build_deref_cast(
+      &b, nir_imm_int64(&b, 0x20000), nir_var_mem_global, glsl_float_type(), 4);
+   nir_store_deref(&b, out, val, 1);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b.shader, agx_nir_lower_cmat_tensor, false, 1, 1, false);
+   nir_validate_shader(b.shader, "after tensor decode stride lowering");
+
+   unsigned seen = 0;
+   bool bad_stride = false;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_deref)
+            continue;
+         nir_deref_instr *d = nir_instr_as_deref(instr);
+         if (d->deref_type == nir_deref_type_ptr_as_array &&
+             nir_deref_mode_is(d, nir_var_mem_global)) {
+            seen++;
+            if (nir_deref_instr_array_stride(d) != expected_stride)
+               bad_stride = true;
+         }
+      }
+   }
+
+   bool ok = seen > 0 && !bad_stride;
+   if (!ok) {
+      fprintf(stderr,
+              "tensor decode stride dim=%u explicit=%u expected=%u: seen=%u bad=%u\n",
+              dim, explicit_stride, expected_stride, seen, bad_stride);
+   }
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* Verify VK_NV_cooperative_matrix_decode_vector lowering in tensor_fast_decode
+ * for both direct contiguous operands (USE_B) and stride-2 paired operands
+ * (USE_A, which exchanges half of each vector across lanes l and l^8).
+ */
+static bool
+check_tensor_decode_vector(enum glsl_cmat_use use, int32_t offset_x,
+                           nir_tensor_clamp_mode clamp_mode)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cmat tensor decode vector");
+   b.shader->info.cs.has_cooperative_matrix = true;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   const struct glsl_type *f16 = glsl_float16_t_type();
+   const struct glsl_type *f16v4 = glsl_vector_type(GLSL_TYPE_FLOAT16, 4);
+
+   nir_function *scalar_fn = nir_function_create(b.shader, "decode_scalar");
+   scalar_fn->cmat_call = true;
+   scalar_fn->cmat_decode_stride = 18;
+   scalar_fn->num_params = 6;
+   scalar_fn->params = rzalloc_array(b.shader, nir_parameter, 6);
+   scalar_fn->params[0] = (nir_parameter){ .num_components = 1, .bit_size = 32, .is_return = true, .type = f16 };
+   scalar_fn->params[1] = (nir_parameter){ .num_components = 1, .bit_size = 64, .type = glsl_uint64_t_type() };
+   for (unsigned i = 0; i < 4; ++i)
+      scalar_fn->params[2 + i] = (nir_parameter){ .num_components = 1, .bit_size = 32, .type = glsl_uint_type() };
+   nir_function_impl *sf_impl = nir_function_impl_create(scalar_fn);
+   nir_builder sb = nir_builder_at(nir_before_impl(sf_impl));
+   nir_deref_instr *sret = nir_build_deref_cast(&sb, nir_load_param(&sb, 0), nir_var_function_temp, f16, 0);
+   nir_store_deref(&sb, sret, nir_imm_float16(&sb, 1.0f), 1);
+
+   nir_function *vec_fn = nir_function_create(b.shader, "decode_vec4");
+   vec_fn->cmat_call = true;
+   vec_fn->cmat_decode_stride = 18;
+   vec_fn->num_params = 6;
+   vec_fn->params = rzalloc_array(b.shader, nir_parameter, 6);
+   vec_fn->params[0] = (nir_parameter){ .num_components = 1, .bit_size = 32, .is_return = true, .type = f16v4 };
+   vec_fn->params[1] = (nir_parameter){ .num_components = 1, .bit_size = 64, .type = glsl_uint64_t_type() };
+   for (unsigned i = 0; i < 4; ++i)
+      vec_fn->params[2 + i] = (nir_parameter){ .num_components = 1, .bit_size = 32, .type = glsl_uint_type() };
+   nir_function_impl *vf_impl = nir_function_impl_create(vec_fn);
+   nir_builder vb = nir_builder_at(nir_before_impl(vf_impl));
+   nir_deref_instr *vret = nir_build_deref_cast(&vb, nir_load_param(&vb, 0), nir_var_function_temp, f16v4, 0);
+   nir_deref_instr *vptr = nir_build_deref_cast(&vb, nir_load_param(&vb, 1), nir_var_mem_global, f16v4, 8);
+   nir_store_deref(&vb, vret, nir_load_deref(&vb, vptr), 0xf);
+
+   struct glsl_struct_field fields[6] = {
+      [NIR_TENSOR_LAYOUT_BLOCKSIZE] = { .type = glsl_vector_type(GLSL_TYPE_UINT, 2), .name = "blockSize", .location = -1, .offset = -1 },
+      [NIR_TENSOR_LAYOUT_LAYOUT_DIM] = { .type = glsl_vector_type(GLSL_TYPE_UINT, 2), .name = "layoutDim", .location = -1, .offset = -1 },
+      [NIR_TENSOR_LAYOUT_STRIDE] = { .type = glsl_vector_type(GLSL_TYPE_UINT, 2), .name = "stride", .location = -1, .offset = -1 },
+      [NIR_TENSOR_LAYOUT_OFFSET] = { .type = glsl_vector_type(GLSL_TYPE_INT, 2), .name = "offset", .location = -1, .offset = -1 },
+      [NIR_TENSOR_LAYOUT_SPAN] = { .type = glsl_vector_type(GLSL_TYPE_UINT, 2), .name = "span", .location = -1, .offset = -1 },
+      [NIR_TENSOR_LAYOUT_CLAMP_VALUE] = { .type = &glsl_type_builtin_uint, .name = "clampValue", .location = -1, .offset = -1 },
+   };
+   const struct glsl_type *layout_type = glsl_struct_type(fields, 6, "tensor_layout", false);
+   nir_deref_instr *layout = nir_build_deref_var(&b, nir_local_variable_create(b.impl, layout_type, "layout"));
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_BLOCKSIZE), nir_imm_ivec2(&b, 1, 32), 0x3);
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_LAYOUT_DIM), nir_imm_ivec2(&b, 64, 64), 0x3);
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_STRIDE), nir_imm_ivec2(&b, 2, 1), 0x3);
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_OFFSET), nir_imm_ivec2(&b, 0, offset_x), 0x3);
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_SPAN), nir_imm_ivec2(&b, 16, 16), 0x3);
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_CLAMP_VALUE), nir_imm_int(&b, 0), 1);
+
+   nir_deref_instr *ptr = nir_build_deref_cast(&b, nir_imm_int64(&b, 0x10000), nir_var_mem_global, glsl_uint8_t_type(), 1);
+   const struct glsl_type *mtype = cmat16(GLSL_TYPE_FLOAT16, use);
+   nir_deref_instr *mat = nir_build_deref_var(&b, nir_local_variable_create(b.impl, mtype, "mat"));
+   nir_deref_instr *clip = nir_build_deref_var(&b, nir_local_variable_create(b.impl, glsl_uvec_type(2), "clip"));
+   nir_store_deref(&b, clip, nir_imm_ivec2(&b, 0, 0), 0x3);
+
+   nir_cmat_call_instr *call = nir_cmat_call_instr_create(
+      b.shader, nir_cmat_call_op_tensor_load, scalar_fn, vec_fn);
+   call->params[0] = nir_src_for_ssa(&mat->def);
+   call->params[1] = nir_src_for_ssa(&ptr->def);
+   call->params[2] = nir_src_for_ssa(&layout->def);
+   call->params[3] = nir_src_for_ssa(nir_undef(&b, 1, 32));
+   call->params[4] = nir_src_for_ssa(&clip->def);
+   struct nir_cmat_tensor_load tl = { .layout_clamp_mode = clamp_mode };
+   nir_cmat_call_set_tensor_load_info(call, tl);
+   nir_cmat_call_set_cmat_desc(call, *glsl_get_cmat_description(mtype));
+   nir_builder_instr_insert(&b, &call->instr);
+
+   nir_def *acc = nir_cmat_extract(&b, 16, &mat->def, nir_imm_int(&b, 0));
+   for (unsigned i = 1; i < 8; ++i)
+      acc = nir_fadd(&b, acc, nir_cmat_extract(&b, 16, &mat->def, nir_imm_int(&b, i)));
+   nir_deref_instr *out = nir_build_deref_cast(&b, nir_imm_int64(&b, 0x20000), nir_var_mem_global, f16, 2);
+   nir_store_deref(&b, out, acc, 1);
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b.shader, agx_nir_lower_cmat_tensor, false, 1, 1, false);
+   nir_validate_shader(b.shader, "after tensor decode vector lowering");
+
+   unsigned vec_loads = 0, shuffles = 0, scalar_consts = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type == nir_instr_type_load_const) {
+            nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+            if (lc->def.num_components == 1 && lc->def.bit_size == 16 &&
+                lc->value[0].u16 == 0x3c00)
+               scalar_consts++;
+            continue;
+         }
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+         if (intrin->intrinsic == nir_intrinsic_load_deref &&
+             intrin->def.num_components == 4 && intrin->def.bit_size == 16 &&
+             nir_deref_mode_is(nir_src_as_deref(intrin->src[0]), nir_var_mem_global))
+            vec_loads++;
+         else if (intrin->intrinsic == nir_intrinsic_shuffle_xor)
+            shuffles++;
+      }
+   }
+
+   bool want_shuffle = (use == GLSL_CMAT_USE_A);
+   bool expect_no_scalar = (offset_x % 4) == 0 &&
+                           clamp_mode == NIR_TENSOR_CLAMP_UNDEFINED;
+   bool ok = vec_loads == 2 &&
+             (expect_no_scalar ? scalar_consts == 0 : scalar_consts == 8) &&
+             (want_shuffle ? shuffles == 2 : shuffles == 0);
+   if (!ok) {
+      fprintf(stderr,
+              "tensor decode vector use=%u off_x=%d clamp=%u: vec_loads=%u shuffles=%u scalar_consts=%u\n",
+              use, offset_x, clamp_mode, vec_loads, shuffles, scalar_consts);
+   }
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* Tensor loads and stores (fast and generic paths) and workgroup-scope
+ * cmat_store lowering must preserve ACCESS_COHERENT | ACCESS_VOLATILE. */
+static bool
+check_tensor_and_wg_access(enum gl_access_qualifier acc, bool use_clamp,
+                           bool force_generic)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_tensor_access");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.cs.has_cooperative_matrix = true;
+
+   const unsigned dim = force_generic ? 3 : 2;
+   struct glsl_struct_field fields[6] = {
+      [NIR_TENSOR_LAYOUT_BLOCKSIZE] = {
+         .type = glsl_vector_type(GLSL_TYPE_UINT, dim),
+         .name = "blockSize",
+         .location = -1,
+         .offset = -1,
+      },
+      [NIR_TENSOR_LAYOUT_LAYOUT_DIM] = {
+         .type = glsl_vector_type(GLSL_TYPE_UINT, dim),
+         .name = "dim",
+         .location = -1,
+         .offset = -1,
+      },
+      [NIR_TENSOR_LAYOUT_STRIDE] = {
+         .type = glsl_vector_type(GLSL_TYPE_UINT, dim),
+         .name = "stride",
+         .location = -1,
+         .offset = -1,
+      },
+      [NIR_TENSOR_LAYOUT_OFFSET] = {
+         .type = glsl_vector_type(GLSL_TYPE_INT, dim),
+         .name = "offset",
+         .location = -1,
+         .offset = -1,
+      },
+      [NIR_TENSOR_LAYOUT_SPAN] = {
+         .type = glsl_vector_type(GLSL_TYPE_UINT, dim),
+         .name = "span",
+         .location = -1,
+         .offset = -1,
+      },
+      [NIR_TENSOR_LAYOUT_CLAMP_VALUE] = {
+         .type = &glsl_type_builtin_uint,
+         .name = "clampValue",
+         .location = -1,
+         .offset = -1,
+      },
+   };
+   const struct glsl_type *layout_type =
+      glsl_struct_type(fields, 6, "tensor_layout", false);
+   nir_deref_instr *layout = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, layout_type, "layout"));
+
+   nir_def *ones = nir_imm_ivec4(&b, 1, 1, 1, 1);
+   nir_def *dims = nir_imm_ivec4(&b, 16, 16, 1, 1);
+   nir_def *strides = nir_imm_ivec4(&b, 16, 1, 1, 1);
+   nir_def *offsets = nir_imm_ivec4(&b, 0, 0, 0, 0);
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_BLOCKSIZE),
+                   nir_trim_vector(&b, ones, dim), BITFIELD_MASK(dim));
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_LAYOUT_DIM),
+                   nir_trim_vector(&b, dims, dim), BITFIELD_MASK(dim));
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_STRIDE),
+                   nir_trim_vector(&b, strides, dim), BITFIELD_MASK(dim));
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_OFFSET),
+                   nir_trim_vector(&b, offsets, dim), BITFIELD_MASK(dim));
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_SPAN),
+                   nir_trim_vector(&b, dims, dim), BITFIELD_MASK(dim));
+   nir_store_deref(&b, nir_build_deref_struct(&b, layout, NIR_TENSOR_LAYOUT_CLAMP_VALUE),
+                   nir_imm_int(&b, 0), 1);
+
+   nir_deref_instr *gptr = nir_build_deref_cast(
+      &b, nir_imm_int64(&b, 0x10000), nir_var_mem_global, glsl_float_type(), 4);
+   const struct glsl_type *mtype =
+      cmat16(GLSL_TYPE_FLOAT, GLSL_CMAT_USE_ACCUMULATOR);
+   nir_deref_instr *mat = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, mtype, "mat"));
+   nir_deref_instr *clip = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, glsl_uvec_type(2), "clip"));
+   nir_store_deref(&b, clip, nir_imm_ivec2(&b, 0, 0), 0x3);
+
+   struct nir_cmat_tensor_load tl = {
+      .layout_clamp_mode = use_clamp ? NIR_TENSOR_CLAMP_CONSTANT
+                                     : NIR_TENSOR_CLAMP_UNDEFINED,
+      .access = acc,
+      .pad = 0xbeef,
+   };
+   const struct glsl_cmat_description mdesc = *glsl_get_cmat_description(mtype);
+
+   nir_cmat_call_instr *ld = nir_cmat_call_instr_create(
+      b.shader, nir_cmat_call_op_tensor_load, NULL, NULL);
+   ld->params[0] = nir_src_for_ssa(&mat->def);
+   ld->params[1] = nir_src_for_ssa(&gptr->def);
+   ld->params[2] = nir_src_for_ssa(&layout->def);
+   ld->params[3] = nir_src_for_ssa(nir_undef(&b, 1, 32));
+   ld->params[4] = nir_src_for_ssa(&clip->def);
+   nir_cmat_call_set_tensor_load_info(ld, tl);
+   nir_cmat_call_set_cmat_desc(ld, mdesc);
+   nir_builder_instr_insert(&b, &ld->instr);
+
+   nir_cmat_call_instr *st = nir_cmat_call_instr_create(
+      b.shader, nir_cmat_call_op_tensor_store, NULL, NULL);
+   st->params[0] = nir_src_for_ssa(&gptr->def);
+   st->params[1] = nir_src_for_ssa(&mat->def);
+   st->params[2] = nir_src_for_ssa(&layout->def);
+   st->params[3] = nir_src_for_ssa(nir_undef(&b, 1, 32));
+   nir_cmat_call_set_tensor_load_info(st, tl);
+   nir_cmat_call_set_cmat_desc(st, mdesc);
+   nir_builder_instr_insert(&b, &st->instr);
+
+   /* Verify full 32-bit access, zeroed padding, and cmat_desc round-trip
+    * through direct getters, nir_shader_clone, and nir_serialize/deserialize. */
+   bool ok = true;
+   {
+      struct nir_cmat_tensor_load rt_ld = nir_cmat_call_tensor_load_info(ld);
+      struct nir_cmat_tensor_load rt_st = nir_cmat_call_tensor_load_info(st);
+      struct glsl_cmat_description rt_desc = nir_cmat_call_cmat_desc(ld);
+      ok &= rt_ld.access == (uint32_t)acc && rt_ld.pad == 0 &&
+            rt_st.access == (uint32_t)acc && rt_st.pad == 0 &&
+            memcmp(&rt_desc, &mdesc, sizeof(mdesc)) == 0;
+
+      nir_shader *cloned = nir_shader_clone(NULL, b.shader);
+      struct blob blob;
+      blob_init(&blob);
+      nir_serialize(&blob, cloned, false);
+      ok &= !blob.out_of_memory;
+      struct blob_reader reader;
+      blob_reader_init(&reader, blob.data, blob.size);
+      nir_shader *deser = nir_deserialize(NULL, &agx_nir_options, &reader);
+      blob_finish(&blob);
+      ralloc_free(cloned);
+      ok &= deser != NULL;
+      if (deser) {
+         unsigned rt_calls = 0;
+         nir_foreach_block(block, nir_shader_get_entrypoint(deser)) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_cmat_call)
+                  continue;
+               nir_cmat_call_instr *c = nir_instr_as_cmat_call(instr);
+               struct nir_cmat_tensor_load ctl = nir_cmat_call_tensor_load_info(c);
+               struct glsl_cmat_description cd = nir_cmat_call_cmat_desc(c);
+               ok &= ctl.access == (uint32_t)acc && ctl.pad == 0 &&
+                     memcmp(&cd, &mdesc, sizeof(mdesc)) == 0;
+               rt_calls++;
+            }
+         }
+         ok &= rt_calls == 2;
+         ralloc_free(deser);
+      }
+   }
+
+   NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
+   NIR_PASS(_, b.shader, agx_nir_lower_cmat_tensor, false, 1, 1, false);
+   nir_validate_shader(b.shader, "after tensor access lowering");
+
+   unsigned loads = 0, stores = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_deref &&
+             intr->intrinsic != nir_intrinsic_store_deref)
+            continue;
+         nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+         if (!nir_deref_mode_is(d, nir_var_mem_global))
+            continue;
+         if (nir_intrinsic_access(intr) != acc)
+            ok = false;
+         if (intr->intrinsic == nir_intrinsic_load_deref)
+            loads++;
+         else
+            stores++;
+      }
+   }
+   ok &= loads > 0 && stores > 0;
+   if (!ok) {
+      fprintf(stderr,
+              "tensor access acc=0x%x clamp=%d generic=%d: loads=%u stores=%u\n",
+              acc, use_clamp, force_generic, loads, stores);
+   }
+   ralloc_free(b.shader);
+   return ok;
+}
+
+static bool
+check_wg_cmat_store_access(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_wg_store_access");
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.cs.has_cooperative_matrix = true;
+
+   struct glsl_cmat_description d = {
+      .element_type = GLSL_TYPE_FLOAT,
+      .scope = SCOPE_WORKGROUP,
+      .rows = 32,
+      .cols = 32,
+      .use = GLSL_CMAT_USE_ACCUMULATOR,
+   };
+   nir_deref_instr *mat = nir_build_deref_var(
+      &b, nir_local_variable_create(b.impl, glsl_cmat_type(&d), "mat"));
+   nir_cmat_construct(&b, &mat->def, nir_imm_float(&b, 1.0f));
+
+   nir_deref_instr *gptr = nir_build_deref_cast(
+      &b, nir_imm_int64(&b, 0x10000), nir_var_mem_global, glsl_float_type(), 4);
+   const enum gl_access_qualifier acc = ACCESS_COHERENT | ACCESS_VOLATILE;
+   nir_cmat_store(&b, &gptr->def, &mat->def, nir_imm_int(&b, 32),
+                  .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+                  .access = acc);
+
+   unsigned sg_m = 1, sg_n = 1;
+   bool pairing = false;
+   bool split = agx_nir_lower_cmat_dimensions(b.shader, &sg_m, &sg_n, &pairing, false, false);
+   nir_validate_shader(b.shader, "after wg store access dimensions");
+   unsigned found = 0;
+   bool ok = split;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_cmat_store) {
+            if (nir_intrinsic_access(intr) != acc)
+               ok = false;
+            found++;
+         }
+      }
+   }
+   ok &= found > 0;
+   ralloc_free(b.shader);
+   return ok;
+}
+
 int
 main(void)
 {
@@ -1230,6 +1788,24 @@ main(void)
    pass &= check_tensor_ssbo_index_cap(32, 2);
    pass &= check_tensor_ssbo_index_cap(64, 3);
    pass &= check_tensor_ssbo_index_cap(32, 3);
+   pass &= check_tensor_decode_stride(2, 34, 34);
+   pass &= check_tensor_decode_stride(3, 34, 34);
+   pass &= check_tensor_decode_stride(2, 0, 18);
+   pass &= check_tensor_decode_stride(3, 0, 18);
+   pass &= check_tensor_decode_vector(GLSL_CMAT_USE_B, 0, NIR_TENSOR_CLAMP_UNDEFINED);
+   pass &= check_tensor_decode_vector(GLSL_CMAT_USE_A, 0, NIR_TENSOR_CLAMP_UNDEFINED);
+   pass &= check_tensor_decode_vector(GLSL_CMAT_USE_A, 2, NIR_TENSOR_CLAMP_UNDEFINED);
+   pass &= check_tensor_decode_vector(GLSL_CMAT_USE_A, 0, NIR_TENSOR_CLAMP_CONSTANT);
+   pass &= check_tensor_and_wg_access(0, false, false);
+   pass &= check_tensor_and_wg_access(ACCESS_COHERENT | ACCESS_VOLATILE, false, false);
+   pass &= check_tensor_and_wg_access(ACCESS_COHERENT | ACCESS_VOLATILE, true, false);
+   pass &= check_tensor_and_wg_access(ACCESS_COHERENT | ACCESS_VOLATILE, true, true);
+   pass &= check_tensor_and_wg_access(
+      ACCESS_COHERENT | ACCESS_ROBUST_PER_COMPONENT, false, false);
+   pass &= check_tensor_and_wg_access(
+      ACCESS_SKIP_HELPERS | ACCESS_ROBUST_PER_ELEMENT | ACCESS_ROBUST_PER_COMPONENT,
+      true, true);
+   pass &= check_wg_cmat_store_access();
    glsl_type_singleton_decref();
    return pass ? 0 : 1;
 }

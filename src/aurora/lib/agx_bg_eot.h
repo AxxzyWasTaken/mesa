@@ -6,6 +6,7 @@
 #pragma once
 
 #include "agx_bg_eot_key.h"
+#include "agx_inflight_cache_core.h"
 #include "layout.h"
 #include "util/simple_mtx.h"
 #include "agx_tilebuffer.h"
@@ -36,6 +37,7 @@ struct agx_bg_eot_cache {
    struct agx_device *dev;
    struct agx_pool pool;
    simple_mtx_t lock;
+   struct agx_inflight_cache_sync sync;
 
    /* Map from agx_bg_eot_key to agx_bg_eot_shader */
    struct hash_table *ht;
@@ -81,6 +83,9 @@ struct agx_bg_eot_key {
     * Kept separate from the G17P store_and_resolve path above; the two
     * selectors drive different EOT programs. */
    bool m5_store_and_resolve;
+   /* Store single-sample non-layered RT0 (at tilebuffer offset 0) to two
+    * independent PBE destinations (PBE0 and PBE1) in one end-of-tile pass. */
+   bool dual_store_rt0;
    /* The framebuffer is an AGX_G17P_MRT_MIXED layout. The tile layout keeps
     * only the targets this program touches, at their framebuffer offsets. */
    bool mixed_mrt;

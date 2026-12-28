@@ -4,7 +4,8 @@
  * aurora-gl-polygon-mode: draws triangles as lines and as points
  * (glPolygonMode), and compares them with the same edges drawn with GL_LINES
  * and the same corners drawn with GL_POINTS while the mode is GL_FILL. Corners
- * have the point size, not the line width. Four more cases check that the mode
+ * have the point size, not the line width, and each its own if the shader sets
+ * it (gl_PointSize). Four more cases check that the mode
  * doesn't change lines and points. Needs the GPU, run it by hand. It also builds
  * alone: cc aurora_gl_polygon_mode.c -lEGL
  *
@@ -50,7 +51,7 @@
    F(GetError) F(GetIntegerv) F(GetProgramiv) F(GetRenderbufferParameteriv)    \
    F(GetString) F(LineWidth) F(LinkProgram) F(PointSize) F(PolygonMode)        \
    F(PolygonOffset) F(ReadPixels) F(RenderbufferStorageMultisample)            \
-   F(ShaderSource) F(UseProgram) F(Vertex3f) F(Viewport)
+   F(ShadeModel) F(ShaderSource) F(UseProgram) F(Vertex3f) F(Viewport)
 
 #define DECLARE(name) __typeof__(gl##name) *name;
 static struct {
@@ -197,33 +198,27 @@ offset_edges(bool plain)
    gl.DepthFunc(GL_LEQUAL);
 }
 
-/* The triangles through a geometry shader that writes no point size */
-static void
-geometry_shader(void)
+#define GLSL "#version 150 compatibility\n"
+
+static const char yellow[] =
+   GLSL "void main() { gl_FragColor = vec4(1, 1, 0, 1); }\n";
+
+/* The geometry shader may be NULL. */
+static GLuint
+create_program(const char *vs, const char *gs, const char *fs)
 {
-   static const struct {
+   const struct {
       GLenum stage;
       const char *source;
    } shaders[] = {
-      {GL_VERTEX_SHADER,
-       "#version 150 compatibility\n"
-       "void main() { gl_Position = gl_Vertex; }\n"},
-      {GL_GEOMETRY_SHADER,
-       "#version 150 compatibility\n"
-       "layout(triangles) in;\n"
-       "layout(triangle_strip, max_vertices = 3) out;\n"
-       "void main() {\n"
-       "   for (int i = 0; i < 3; ++i) {\n"
-       "      gl_Position = gl_in[i].gl_Position;\n"
-       "      EmitVertex();\n"
-       "   }\n"
-       "}\n"},
-      {GL_FRAGMENT_SHADER,
-       "#version 150 compatibility\n"
-       "void main() { gl_FragColor = vec4(1, 1, 0, 1); }\n"},
+      {GL_VERTEX_SHADER, vs},
+      {GL_GEOMETRY_SHADER, gs},
+      {GL_FRAGMENT_SHADER, fs},
    };
    const GLuint program = gl.CreateProgram();
    for (unsigned i = 0; i < 3; ++i) {
+      if (!shaders[i].source)
+         continue;
       const GLuint shader = gl.CreateShader(shaders[i].stage);
       gl.ShaderSource(shader, 1, &shaders[i].source, NULL);
       gl.CompileShader(shader);
@@ -234,6 +229,24 @@ geometry_shader(void)
    GLint ok;
    gl.GetProgramiv(program, GL_LINK_STATUS, &ok);
    CHECK(ok);
+   return program;
+}
+
+/* The triangles through a geometry shader that writes no point size */
+static void
+geometry_shader(void)
+{
+   const GLuint program =
+      create_program(GLSL "void main() { gl_Position = gl_Vertex; }\n",
+                     GLSL "layout(triangles) in;\n"
+                          "layout(triangle_strip, max_vertices = 3) out;\n"
+                          "void main() {\n"
+                          "   for (int i = 0; i < 3; ++i) {\n"
+                          "      gl_Position = gl_in[i].gl_Position;\n"
+                          "      EmitVertex();\n"
+                          "   }\n"
+                          "}\n",
+                     yellow);
    gl.UseProgram(program);
    triangles();
    gl.UseProgram(0);
@@ -315,6 +328,117 @@ points_geometry_shader(bool plain)
    gl.PointSize(1);
 }
 
+/* The shader gives each corner a size that depends on its place: 3, 7, 9 or 13
+ * pixels. glPointSize doesn't count then. */
+#define VERTEX_WITH_SIZE                                                       \
+   "void main() {\n"                                                           \
+   "   gl_Position = gl_Vertex;\n"                                             \
+   "   gl_FrontColor = gl_Color;\n"                                            \
+   "   gl_PointSize = 3.0 + (gl_Vertex.x > 0.0 ? 4.0 : 0.0) +\n"               \
+   "                  (gl_Vertex.y > 0.0 ? 6.0 : 0.0);\n"                      \
+   "}\n"
+
+static void
+begin_sizes(const char *geometry_shader)
+{
+   const GLuint program = create_program(
+      GLSL VERTEX_WITH_SIZE, geometry_shader,
+      geometry_shader ? yellow
+                      : GLSL "void main() { gl_FragColor = gl_Color; }\n");
+   gl.UseProgram(program);
+   /* It stays until it is not in use any more. */
+   gl.DeleteProgram(program);
+   gl.Enable(GL_PROGRAM_POINT_SIZE);
+   gl.PointSize(5);
+}
+
+static void
+end_sizes(void)
+{
+   gl.PointSize(1);
+   gl.Disable(GL_PROGRAM_POINT_SIZE);
+   gl.UseProgram(0);
+}
+
+static void
+sizes(bool plain)
+{
+   begin_sizes(NULL);
+   points(plain);
+   end_sizes();
+}
+
+static void
+sizes_front_faces(bool plain)
+{
+   begin_sizes(NULL);
+   if (plain) {
+      gl.Begin(GL_POINTS);
+      for (unsigned i = 0; i < 6; ++i)
+         vertex(i, 0);
+      gl.End();
+   } else {
+      culled(false);
+   }
+   end_sizes();
+}
+
+static void
+sizes_edge_flags(bool plain)
+{
+   begin_sizes(NULL);
+   if (plain) {
+      gl.Begin(GL_POINTS);
+      for (unsigned i = 0; i < 9; ++i) {
+         if (i != 1 && i != 3 && i != 8)
+            vertex(i, 0);
+      }
+      gl.End();
+   } else {
+      edge_flags(false);
+   }
+   end_sizes();
+}
+
+/* All corners of a triangle have the colour of its last vertex. The second one
+ * is blue, which counts as not drawn. */
+static void
+sizes_flat_color(bool plain)
+{
+   begin_sizes(NULL);
+   gl.ShadeModel(GL_FLAT);
+   gl.Begin(plain ? GL_POINTS : GL_TRIANGLES);
+   for (unsigned i = 0; i < 9; ++i) {
+      const bool blue = (i / 3 == 1) != (!plain && i % 3 != 2);
+      if (blue)
+         gl.Color3f(0, 0, 1);
+      else
+         gl.Color3f(1, 1, 0);
+      vertex(i, 0);
+   }
+   gl.End();
+   gl.ShadeModel(GL_SMOOTH);
+   end_sizes();
+}
+
+/* The size comes from the geometry shader, which outputs a strip. */
+static void
+sizes_geometry_shader(bool plain)
+{
+   begin_sizes(plain ? NULL
+                     : GLSL "layout(triangles) in;\n"
+                            "layout(triangle_strip, max_vertices = 3) out;\n"
+                            "void main() {\n"
+                            "   for (int i = 0; i < 3; ++i) {\n"
+                            "      gl_Position = gl_in[i].gl_Position;\n"
+                            "      gl_PointSize = gl_in[i].gl_PointSize;\n"
+                            "      EmitVertex();\n"
+                            "   }\n"
+                            "}\n");
+   points(plain);
+   end_sizes();
+}
+
 /* The mode is only for polygons. */
 static void
 real_lines(bool plain)
@@ -352,6 +476,11 @@ static const struct {
    {"corners while lines are wide", GL_POINT, points_wide_lines},
    {"big corners, then lines", GL_POINT, points_then_lines},
    {"big corners, geometry shader", GL_POINT, points_geometry_shader},
+   {"sizes from the shader", GL_POINT, sizes},
+   {"sizes, front faces", GL_POINT, sizes_front_faces},
+   {"sizes with glEdgeFlag", GL_POINT, sizes_edge_flags},
+   {"sizes, flat colour", GL_POINT, sizes_flat_color},
+   {"sizes, geometry shader", GL_POINT, sizes_geometry_shader},
    {"lines in mode GL_LINE", GL_LINE, real_lines},
    {"lines in mode GL_POINT", GL_POINT, real_lines},
    {"points in mode GL_LINE", GL_LINE, real_points},

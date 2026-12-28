@@ -4424,38 +4424,55 @@ m5_hw_workgroup_fits_cliques(const nir_shader *shader,
 static void
 m5_hw_emit_sweep(nir_builder *b, const struct hk_m5_rt_hw_config *hw)
 {
-   if (hw->split_scs)
-      return;
    nir_def *id = nir_u2u32(b, nir_load_scs_thread_index_agx(b));
    nir_def *first = nir_iand_imm(b, id, ~31u);
    nir_def *lane = nir_iand_imm(b, id, 31u);
 
-   /* Discard dirty warp-contiguous SCS cache lines for section 3 (32 x 64 B =
-    * 2048 B -> 4 rows) and the hot section-10 header + committed-hit slots
-    * (512 B + 1024 B -> 3 rows) before kernel exit so dead per-clique scratch
-    * is not written back to DRAM on SLC eviction. */
-   nir_def *s3 = nir_iadd_imm(b, nir_ishl_imm(b, first, 6), 0x8000u);
+   /* Discard dirty warp-contiguous SCS cache lines before kernel exit so dead
+    * per-clique scratch is not written back to DRAM on SLC eviction:
+    * - AGX3C (M5): section 3 (32 x 64 B = 2048 B -> 4 rows) + hot section-10
+    *   header & committed-hit slots (512 B + 1024 B -> 3 rows) = 7 rows.
+    * - AGX3D (G18G split_scs): Array A (32 x 16 B -> 1 row), Array B
+    *   (32 x 64 B -> 4 rows), S6 (32 x 16 B -> 1 row), and hot section-10
+    *   header & committed-hit slots (3 rows) = 9 rows (never touching s3). */
    nir_def *s10_warp =
       nir_iadd_imm(b, nir_ishl_imm(b, first, m5_hw_s10_stride_shift(hw)),
                    hw->stacks_end);
 
-   const struct {
+   struct m5_scs_touch {
       nir_def *base;
       unsigned offset;
-   } touch[7] = {
-      {s3, 0x0000u},
-      {s3, 0x0200u},
-      {s3, 0x0400u},
-      {s3, 0x0600u},
-      {s10_warp, 0x0000u},
-      {s10_warp, 0x0200u},
-      {s10_warp, 0x0400u},
-   };
+   } touch[9];
+   unsigned count = 0;
 
-   for (unsigned i = 0; i < ARRAY_SIZE(touch); ++i) {
+   if (hw->split_scs) {
+      nir_def *a_warp =
+         nir_iadd_imm(b, nir_ishl_imm(b, first, 4), HK_M5_RT_G18_A_BASE_B);
+      nir_def *b_warp =
+         nir_iadd_imm(b, nir_ishl_imm(b, first, 6), HK_M5_RT_G18_B_BASE_B);
+      nir_def *s6_warp =
+         nir_iadd_imm(b, nir_ishl_imm(b, first, 4), HK_M5_RT_G18_S6_BASE_B);
+      touch[count++] = (struct m5_scs_touch){a_warp, 0x0000u};
+      touch[count++] = (struct m5_scs_touch){b_warp, 0x0000u};
+      touch[count++] = (struct m5_scs_touch){b_warp, 0x0200u};
+      touch[count++] = (struct m5_scs_touch){b_warp, 0x0400u};
+      touch[count++] = (struct m5_scs_touch){b_warp, 0x0600u};
+      touch[count++] = (struct m5_scs_touch){s6_warp, 0x0000u};
+   } else {
+      nir_def *s3 = nir_iadd_imm(b, nir_ishl_imm(b, first, 6), 0x8000u);
+      touch[count++] = (struct m5_scs_touch){s3, 0x0000u};
+      touch[count++] = (struct m5_scs_touch){s3, 0x0200u};
+      touch[count++] = (struct m5_scs_touch){s3, 0x0400u};
+      touch[count++] = (struct m5_scs_touch){s3, 0x0600u};
+   }
+   touch[count++] = (struct m5_scs_touch){s10_warp, 0x0000u};
+   touch[count++] = (struct m5_scs_touch){s10_warp, 0x0200u};
+   touch[count++] = (struct m5_scs_touch){s10_warp, 0x0400u};
+
+   for (unsigned i = 0; i < count; ++i) {
       const unsigned flags = AGX_NIR_SCS_TOUCH |
          (i == 0 ? AGX_NIR_SCS_TOUCH_FENCE_BEFORE : 0) |
-         (i + 1 == ARRAY_SIZE(touch) ? AGX_NIR_SCS_TOUCH_FENCE_AFTER : 0);
+         (i + 1 == count ? AGX_NIR_SCS_TOUCH_FENCE_AFTER : 0);
       nir_load_scs_indexed_agx(b, 4, 32, touch[i].base, lane,
                                .base = touch[i].offset,
                                .component = 4,

@@ -3,6 +3,7 @@
  */
 #include "hk_shader.h"
 #include "aurora/compiler/agx_compile.h"
+#include "aurora/lib/agx_abi.h"
 #include "compiler/nir/nir_builder.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -778,6 +779,489 @@ test_merged_push_ubo_vec4_lowers_to_uniform_dma(void)
    ralloc_free(b.shader);
 }
 
+/* 16B-aligned vec3 (12B) loads and normalized 16B-aligned iadd.nuw(ior(x, 12), 4)
+ * vertex pulls must merge branchlessly under ROBUST_BUFFER_ACCESS_2_EXT, while
+ * non-16B-aligned iadd.nuw(ior(x, 8), 4) must stay scalar. */
+static void
+test_bounded_merges_16b_aligned_vec3_and_normalized_ior_iadd(void)
+{
+   /* Case 1: 16B-aligned vec3 (12B) vertex pull. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                     &agx_nir_options,
+                                                     "g16_bounded_vec3");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *x = nir_ishl_imm(&b, idx, 4);
+
+      nir_def *l[3];
+      for (unsigned j = 0; j < 3; j++) {
+         nir_def *off = j ? nir_uadd_sat(&b, x, nir_imm_int(&b, j * 4)) : x;
+         l[j] = nir_load_global_bounded(&b, 1, 32, base, off, size,
+                                        .align_mul = j == 0 ? 16 : 4,
+                                        .access = ACCESS_CAN_REORDER |
+                                                  ACCESS_NON_WRITEABLE);
+      }
+      store_at(&b, 0x200000000ull, nir_vec3(&b, l[0], l[1], l[2]));
+
+      CHECK(run_g16_merge(
+         b.shader,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+      nir_validate_shader(b.shader, "g16_bounded_vec3");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 1);
+      CHECK(c.load_global_vec == 1);
+      CHECK(c.load_global_max_comps == 3);
+      CHECK(c.if_count == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 2: normalized 16B-aligned iadd.nuw(ior(idx << 4, 12), 4) vec4 pull. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                     &agx_nir_options,
+                                                     "g16_bounded_ior_iadd");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *base16 = nir_ishl_imm(&b, idx, 4);
+      nir_def *x = nir_iadd_nuw(&b, nir_ior_imm(&b, base16, 12),
+                                nir_imm_int(&b, 4));
+
+      nir_def *l[4];
+      for (unsigned j = 0; j < 4; j++) {
+         nir_def *off = j ? nir_uadd_sat(&b, x, nir_imm_int(&b, j * 4)) : x;
+         l[j] = nir_load_global_bounded(&b, 1, 32, base, off, size,
+                                        .align_mul = 4,
+                                        .access = ACCESS_CAN_REORDER |
+                                                  ACCESS_NON_WRITEABLE);
+      }
+      store_at(&b, 0x200000000ull, nir_vec4(&b, l[0], l[1], l[2], l[3]));
+
+      CHECK(run_g16_merge(
+         b.shader,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+      nir_validate_shader(b.shader, "g16_bounded_ior_iadd");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.load_global == 1);
+      CHECK(c.load_global_vec == 1);
+      CHECK(c.load_global_max_comps == 4);
+      CHECK(c.if_count == 0);
+      ralloc_free(b.shader);
+   }
+
+   /* Case 3 (negative control): iadd.nuw(ior(idx << 4, 8), 4) is only 4B-aligned
+    * (congruent to 12 mod 16), so a 3-word wrapping pull must stay scalar. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX,
+                                                     &agx_nir_options,
+                                                     "g16_bounded_unaligned_ior");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *idx = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *base16 = nir_ishl_imm(&b, idx, 4);
+      nir_def *x = nir_iadd_nuw(&b, nir_ior_imm(&b, base16, 8),
+                                nir_imm_int(&b, 4));
+
+      nir_def *l[3];
+      for (unsigned j = 0; j < 3; j++) {
+         nir_def *off = j ? nir_uadd_sat(&b, x, nir_imm_int(&b, j * 4)) : x;
+         l[j] = nir_load_global_bounded(&b, 1, 32, base, off, size,
+                                        .align_mul = 4,
+                                        .access = ACCESS_CAN_REORDER |
+                                                  ACCESS_NON_WRITEABLE);
+      }
+      store_at(&b, 0x200000000ull, nir_vec3(&b, l[0], l[1], l[2]));
+
+      CHECK(!run_g16_merge(
+         b.shader,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+      nir_validate_shader(b.shader, "g16_bounded_unaligned_ior");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 3);
+      CHECK(c.load_global == 0);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Dynamic 4B-aligned ubfe(root, 0, 28) ACCESS_ROBUST_PER_COMPONENT clusters
+ * (with 1-word holes inside 16B windows) lower branchlessly via the trailing
+ * guard page + AGX_ZERO_PAGE_ADDRESS, keeping exact per-component bounds_agx
+ * for delta > 0 and compiling cleanly on AGX3B with zero spills. */
+static void
+test_bounded_guard_page_cluster_per_component_robustness(void)
+{
+   static const uint32_t deltas[6] = {0, 4, 8, 16, 20, 28};
+
+   for (unsigned s = 0; s < 2; s++) {
+      mesa_shader_stage stage = s == 0 ? MESA_SHADER_VERTEX : MESA_SHADER_FRAGMENT;
+      nir_builder b = nir_builder_init_simple_shader(
+         stage, &agx_nir_options,
+         s == 0 ? "g16_guard_cluster_vs" : "g16_guard_cluster_fs");
+      b.shader->info.io_lowered = true;
+
+      nir_def *root = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *desc = nir_load_global_constant(
+         &b, 4, 32, nir_iadd_imm(&b, root, 64),
+         .align_mul = 16,
+         .access = ACCESS_CAN_SPECULATE | ACCESS_BUFFER_DESCRIPTOR_AGX);
+      nir_def *base = nir_pack_64_2x32_split(&b, nir_channel(&b, desc, 0),
+                                             nir_channel(&b, desc, 1));
+      nir_def *size = nir_channel(&b, desc, 2);
+      nir_def *raw = nir_load_global_constant(
+         &b, 1, 32, nir_iadd_imm(&b, root, 128),
+         .align_mul = 4, .access = ACCESS_CAN_SPECULATE);
+      nir_def *x = nir_ubfe_imm(&b, raw, 0, 28);
+
+      nir_def *vals[6];
+      for (unsigned k = 0; k < 6; k++) {
+         nir_def *off = deltas[k] ? nir_iadd_imm(&b, x, deltas[k]) : x;
+         vals[k] = nir_load_global_bounded(
+            &b, 1, 32, base, off, size, .align_mul = 4,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                      ACCESS_ROBUST_PER_COMPONENT);
+      }
+      nir_def *sum0 = nir_iadd(&b, nir_iadd(&b, vals[0], vals[1]), vals[2]);
+      nir_def *sum1 = nir_iadd(&b, nir_iadd(&b, vals[3], vals[4]), vals[5]);
+      store_at(&b, 0x200000000ull, nir_vec2(&b, sum0, sum1));
+
+      CHECK(run_g16_merge(
+         b.shader,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+      nir_validate_shader(b.shader, "g16_guard_cluster");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.if_count == 0);
+      CHECK(c.load_global == 2); /* vec3 [0,4,8] + hole-bridging vec4 [16,20,(24),28] */
+      CHECK(c.load_global_vec == 2);
+      CHECK(c.load_global_max_comps == 4);
+      CHECK(c.load_global_speculate == 2);
+
+      unsigned bounds_cnt = 0;
+      uint32_t seen_bounds_mask = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->op == nir_op_bounds_agx) {
+               bounds_cnt++;
+               CHECK(nir_src_is_const(alu->src[1].src));
+               uint32_t need = nir_src_as_uint(alu->src[1].src);
+               CHECK(need == 8 || need == 12 || need == 20 || need == 24 ||
+                     need == 32);
+               seen_bounds_mask |= 1u << (need / 4);
+            }
+         }
+      }
+      CHECK(bounds_cnt == 5);
+      CHECK(seen_bounds_mask ==
+            ((1u << 2) | (1u << 3) | (1u << 5) | (1u << 6) | (1u << 8)));
+
+      agx_preprocess_nir(b.shader);
+      struct agx_shader_key key = {
+         .dev = {
+            .encoding = AGX_ISA_ENCODING_AGX3B,
+            .chip = AGX_CHIP_G16G,
+         },
+         .reserved_preamble = 4,
+         .agx3_native_cprog = true,
+         .g17p_native_uniforms = true,
+      };
+      struct agx_shader_part part = {0};
+      CHECK(agx_compile_shader_nir(b.shader, &key, &part));
+      CHECK(part.info.scratch_size == 0);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Concrete SSA evaluator for the straight-line NIR emitted by the guard-page
+ * cluster lowering, verifying both fault-safety (every load lands strictly in
+ * [AGX_ZERO_PAGE_ADDRESS, +64KiB) or [base, base + bound + 16KiB)) and
+ * bit-exact VK_EXT_robustness2 per-component zeroing across every boundary. */
+static uint32_t
+eval_test_word(uint32_t byte_off)
+{
+   return 0xA5000001u ^ (byte_off * 0x01010101u);
+}
+
+static void
+eval_guard_page_nir(nir_shader *nir, uint64_t base_addr, uint32_t bound,
+                    uint32_t raw_word, uint32_t out_words[6])
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_index_ssa_defs(impl);
+   uint64_t (*vals)[4] = calloc(impl->ssa_alloc, sizeof(*vals));
+   CHECK(vals != NULL);
+
+   memset(out_words, 0xCC, 6 * sizeof(uint32_t));
+   bool saw_store[6] = {false};
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         switch (instr->type) {
+         case nir_instr_type_load_const: {
+            nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+            for (unsigned c = 0; c < lc->def.num_components; c++)
+               vals[lc->def.index][c] =
+                  lc->def.bit_size == 64 ? lc->value[c].u64 : lc->value[c].u32;
+            break;
+         }
+         case nir_instr_type_alu: {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            for (unsigned c = 0; c < alu->def.num_components; c++) {
+               uint64_t s[4] = {0};
+               for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+                  unsigned sw = alu->src[i].swizzle[c];
+                  s[i] = vals[alu->src[i].src.ssa->index][sw];
+               }
+               uint64_t r = 0;
+               switch (alu->op) {
+               case nir_op_mov:
+               case nir_op_vec2:
+               case nir_op_vec3:
+               case nir_op_vec4:
+                  r = s[alu->op == nir_op_mov ? 0 : c];
+                  break;
+               case nir_op_iadd:
+                  r = alu->def.bit_size == 64
+                         ? (s[0] + s[1])
+                         : (uint32_t)((uint32_t)s[0] + (uint32_t)s[1]);
+                  break;
+               case nir_op_usub_sat: {
+                  uint32_t a = (uint32_t)s[0], b = (uint32_t)s[1];
+                  r = a > b ? (a - b) : 0u;
+                  break;
+               }
+               case nir_op_uge:
+                  r = ((uint32_t)s[0] >= (uint32_t)s[1]) ? 1u : 0u;
+                  break;
+               case nir_op_ult:
+                  r = ((uint32_t)s[0] < (uint32_t)s[1]) ? 1u : 0u;
+                  break;
+               case nir_op_bcsel:
+                  r = (s[0] & 1u) ? s[1] : s[2];
+                  break;
+               case nir_op_u2u64:
+                  r = (uint64_t)(uint32_t)s[0];
+                  break;
+               case nir_op_ubfe: {
+                  uint32_t v = (uint32_t)s[0];
+                  uint32_t off = (uint32_t)s[1];
+                  uint32_t bits = (uint32_t)s[2];
+                  r = bits >= 32 ? v : ((v >> off) & ((1u << bits) - 1u));
+                  break;
+               }
+               case nir_op_iand:
+                  r = (uint32_t)s[0] & (uint32_t)s[1];
+                  break;
+               case nir_op_bounds_agx:
+                  r = ((uint32_t)s[2] >= (uint32_t)s[1]) ? (uint32_t)s[0] : 0u;
+                  break;
+               default:
+                  fprintf(stderr, "unexpected alu op %s\n",
+                          nir_op_infos[alu->op].name);
+                  abort();
+               }
+               vals[alu->def.index][c] = r;
+            }
+            break;
+         }
+         case nir_instr_type_intrinsic: {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_constant) {
+               uint64_t addr = vals[intr->src[0].ssa->index][0];
+               if (addr == 0x100000000ull)
+                  vals[intr->def.index][0] = base_addr;
+               else if (addr == 0x100000008ull)
+                  vals[intr->def.index][0] = raw_word;
+               else if (addr == 0x10000000cull)
+                  vals[intr->def.index][0] = bound;
+               else
+                  abort();
+            } else if (intr->intrinsic == nir_intrinsic_load_global) {
+               uint64_t addr = vals[intr->src[0].ssa->index][0];
+               for (unsigned c = 0; c < intr->num_components; c++) {
+                  uint64_t a = addr + c * 4ull;
+                  if (a >= AGX_ZERO_PAGE_ADDRESS &&
+                      a + 4ull <= AGX_ZERO_PAGE_ADDRESS + AGX_ZERO_PAGE_SIZE) {
+                     vals[intr->def.index][c] = 0u;
+                  } else {
+                     /* Must never dereference null base_addr == 0, and every
+                      * byte must fall inside [base, base + bound + 16 KiB). */
+                     CHECK(base_addr != 0);
+                     CHECK(a >= base_addr);
+                     uint64_t off = a - base_addr;
+                     CHECK(off + 4ull <= (uint64_t)bound + 16384ull);
+                     vals[intr->def.index][c] =
+                        (off + 4ull <= (uint64_t)bound)
+                           ? eval_test_word((uint32_t)off)
+                           : 0u;
+                  }
+               }
+            } else if (intr->intrinsic == nir_intrinsic_store_global) {
+               uint64_t addr = vals[intr->src[1].ssa->index][0];
+               CHECK(addr >= 0x200000000ull &&
+                     addr < 0x200000000ull + 6 * 4ull);
+               unsigned idx = (unsigned)((addr - 0x200000000ull) / 4ull);
+               out_words[idx] = (uint32_t)vals[intr->src[0].ssa->index][0];
+               saw_store[idx] = true;
+            } else {
+               abort();
+            }
+            break;
+         }
+         default:
+            abort();
+         }
+      }
+   }
+   for (unsigned k = 0; k < 6; k++)
+      CHECK(saw_store[k]);
+   free(vals);
+}
+
+static void
+test_bounded_guard_page_exact_partial_oob_semantics(void)
+{
+   static const uint32_t deltas[6] = {0, 4, 8, 16, 20, 28};
+
+   /* Positive test: evaluate the exact lowered NIR across all boundary cases. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "g16_guard_eval");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *raw = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *x = nir_ubfe_imm(&b, raw, 0, 28);
+
+      nir_def *vals[6];
+      for (unsigned k = 0; k < 6; k++) {
+         nir_def *off = deltas[k] ? nir_iadd_imm(&b, x, deltas[k]) : x;
+         vals[k] = nir_load_global_bounded(
+            &b, 1, 32, base, off, size, .align_mul = 4,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                      ACCESS_ROBUST_PER_COMPONENT);
+      }
+      for (unsigned k = 0; k < 6; k++)
+         store_at(&b, 0x200000000ull + k * 4ull, vals[k]);
+
+      CHECK(run_g16_merge(
+         b.shader,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+      nir_validate_shader(b.shader, "g16_guard_eval");
+
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 0);
+      CHECK(c.if_count == 0);
+      CHECK(c.load_global == 2);
+
+      static const uint32_t test_raws[] = {
+         0x00000000u, 0xF0000000u, 0x30000004u, 0x70000008u, 0xA0FFFFFFu,
+         0x0FFFFFFCu,
+      };
+      static const uint32_t test_bounds[] = {
+         0u, 1u, 2u, 3u, 4u, 5u, 7u, 8u, 11u, 12u, 15u, 16u, 19u, 20u,
+         23u, 24u, 27u, 28u, 31u, 32u, 36u, 40u, 0x0FFFFFFFu, 0x10000000u,
+         0x10000004u, 0x1000001Cu, UINT32_MAX,
+      };
+
+      /* Null descriptor (base == 0, bound == 0) must never dereference base. */
+      for (unsigned ri = 0; ri < ARRAY_SIZE(test_raws); ri++) {
+         uint32_t got[6];
+         eval_guard_page_nir(b.shader, 0, 0, test_raws[ri], got);
+         for (unsigned k = 0; k < 6; k++)
+            CHECK(got[k] == 0u);
+      }
+
+      /* Non-null buffer across every word & byte boundary + UINT32_MAX. */
+      const uint64_t valid_base = 0x300000000ull;
+      for (unsigned ri = 0; ri < ARRAY_SIZE(test_raws); ri++) {
+         uint32_t x_val = test_raws[ri] & 0x0FFFFFFFu;
+         for (unsigned bi = 0; bi < ARRAY_SIZE(test_bounds); bi++) {
+            uint32_t bound = test_bounds[bi];
+            uint32_t got[6];
+            eval_guard_page_nir(b.shader, valid_base, bound, test_raws[ri], got);
+            for (unsigned k = 0; k < 6; k++) {
+               uint64_t end = (uint64_t)x_val + deltas[k] + 4ull;
+               uint32_t expected =
+                  (end <= (uint64_t)bound)
+                     ? eval_test_word(x_val + deltas[k])
+                     : 0u;
+               CHECK(got[k] == expected);
+            }
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Negative control: arbitrary 32-bit wrapping offset (no ubfe/iand proof)
+    * must NOT take the branchless guard-page path; a 4-word cluster stays
+    * scalar and a 6-word cluster uses the 2-arm exact if/else fallback. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "g16_guard_wrap_4");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *x = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *l[4];
+      for (unsigned j = 0; j < 4; j++) {
+         nir_def *off = j ? nir_iadd_imm(&b, x, j * 4) : x;
+         l[j] = nir_load_global_bounded(
+            &b, 1, 32, base, off, size, .align_mul = 4,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                      ACCESS_ROBUST_PER_COMPONENT);
+      }
+      store_at(&b, 0x200000000ull, nir_vec4(&b, l[0], l[1], l[2], l[3]));
+
+      CHECK(!run_g16_merge(
+         b.shader,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+      nir_validate_shader(b.shader, "g16_guard_wrap_4");
+      struct shader_counts c = count_ops(b.shader);
+      CHECK(c.load_global_bounded == 4);
+      CHECK(c.load_global == 0);
+      ralloc_free(b.shader);
+   }
+
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_VERTEX, &agx_nir_options, "g16_guard_wrap_6");
+      nir_def *base = make_input_u64(&b, 0);
+      nir_def *x = make_input_u32(&b, 8);
+      nir_def *size = make_input_u32(&b, 12);
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned j = 0; j < 6; j++) {
+         nir_def *off = j ? nir_iadd_imm(&b, x, j * 4) : x;
+         nir_def *v = nir_load_global_bounded(
+            &b, 1, 32, base, off, size, .align_mul = 4,
+            .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                      ACCESS_ROBUST_PER_COMPONENT);
+         acc = nir_iadd(&b, acc, v);
+      }
+      store_at(&b, 0x200000000ull, acc);
+
+      CHECK(run_g16_merge(
+         b.shader,
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT));
+      nir_validate_shader(b.shader, "g16_guard_wrap_6");
+      struct shader_counts c = count_ops(b.shader);
+      /* Must fall back to 2-arm versioned if (not branchless guard page). */
+      CHECK(c.if_count == 1);
+      CHECK(c.load_global_bounded == 6);
+      CHECK(c.load_global == 2); /* vec4 + vec2 in fast arm */
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -796,5 +1280,8 @@ main(void)
    test_bounded_ssbo_4b_stays_branchless();
    test_bounded_ssbo_multiple_units_in_block();
    test_merged_push_ubo_vec4_lowers_to_uniform_dma();
+   test_bounded_merges_16b_aligned_vec3_and_normalized_ior_iadd();
+   test_bounded_guard_page_cluster_per_component_robustness();
+   test_bounded_guard_page_exact_partial_oob_semantics();
    return 0;
 }

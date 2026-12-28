@@ -222,22 +222,22 @@ stage_mul_fma_full_agx3b(enum agx_isa_encoding enc, bool fma, uint16_t dest,
    for (unsigned i = 0; i < count; ++i) {
       switch (src[i].kind) {
       case AGX3_STAGE_FMA_REGISTER:
-         if (src[i].value >= 256 || (src[i].value & 1) ||
+         if (src[i].value >= 256 || (!src[i].half && (src[i].value & 1)) ||
              (src[i].live && src[i].discard))
             return false;
          regs++;
          break;
       case AGX3_STAGE_FMA_UNIFORM:
-         /* AGX3B/AGX3C encode 9-bit aligned 32-bit uniforms (0..510) with
-          * native .abs/.neg modifiers; liveness hints are never admitted on
-          * uniforms. */
-         if (src[i].value >= 512 || (src[i].value & 1) || src[i].live ||
-             src[i].discard)
+         /* AGX3B/AGX3C encode 9-bit uniforms (0..510 even for f32, 0..511 for
+          * f16) with native .abs/.neg modifiers; liveness hints are never
+          * admitted on uniforms. */
+         if (src[i].value >= 512 || (!src[i].half && (src[i].value & 1)) ||
+             src[i].live || src[i].discard)
             return false;
          break;
       case AGX3_STAGE_FMA_IMMEDIATE:
-         if (src[i].value > UINT8_MAX || src[i].abs || src[i].neg ||
-             src[i].live || src[i].discard)
+         if (src[i].half || src[i].value > UINT8_MAX || src[i].abs ||
+             src[i].neg || src[i].live || src[i].discard)
             return false;
          imms++;
          break;
@@ -253,12 +253,13 @@ stage_mul_fma_full_agx3b(enum agx_isa_encoding enc, bool fma, uint16_t dest,
         src[1].kind != AGX3_STAGE_FMA_REGISTER))
       return false;
 
-   struct agx3_field_kv base[9] = {
-      KV(9, 5), KV(10, 2), KV(26, 2), KV(43, 2), KV(60, 2),
-      KV(fma ? 77 : 74, 2),
+   struct agx3_field_kv base[7] = {
+      KV(9, 5), KV(10, 2), KV(fma ? 77 : 74, 2),
    };
-   unsigned nbase = 6;
-   if (fma)
+   unsigned nbase = 3;
+   if (!fma)
+      base[nbase++] = (struct agx3_field_kv)KV(60, 2);
+   else
       base[nbase++] = (struct agx3_field_kv)KV(91, 2);
    if (m5) {
       base[nbase++] = (struct agx3_field_kv)KV(fma ? 95 : 78, 1);
@@ -292,12 +293,12 @@ stage_mul_fma_full_agx3b(enum agx_isa_encoding enc, bool fma, uint16_t dest,
       const uint16_t val_A = sA->kind == AGX3_STAGE_FMA_IMMEDIATE ? 17
                              : sA->kind == AGX3_STAGE_FMA_UNIFORM ? 19
                                                                   : 18;
-      struct agx3_field_kv fields[40] = {
+      struct agx3_field_kv fields[44] = {
          KV(5, dest), KV(12, slot), KV(13, 0),
-         KV(42, kind_B), KV(val_B, sB->value),
-         KV(25, kind_A), KV(val_A, sA->value),
+         KV(42, kind_B), KV(43, sB->half ? 1 : 2), KV(val_B, sB->value),
+         KV(25, kind_A), KV(26, sA->half ? 1 : 2), KV(val_A, sA->value),
       };
-      unsigned n = 7;
+      unsigned n = 9;
       if (saturate)
          fields[n++] = (struct agx3_field_kv)KV(14, 1);
       if (sB->kind == AGX3_STAGE_FMA_REGISTER) {
@@ -325,6 +326,7 @@ stage_mul_fma_full_agx3b(enum agx_isa_encoding enc, bool fma, uint16_t dest,
                                 : sC->kind == AGX3_STAGE_FMA_UNIFORM ? 53
                                                                      : 52;
          fields[n++] = (struct agx3_field_kv)KV(59, kind_C);
+         fields[n++] = (struct agx3_field_kv)KV(60, sC->half ? 1 : 2);
          fields[n++] = (struct agx3_field_kv)KV(val_C, sC->value);
          if (sC->kind == AGX3_STAGE_FMA_REGISTER) {
             fields[n++] = (struct agx3_field_kv)KV(61, sC->live);

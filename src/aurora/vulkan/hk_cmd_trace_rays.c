@@ -71,9 +71,13 @@ hk_trace_rays_record(const VkStridedDeviceAddressRegionKHR *raygen,
 static struct hk_ray_tracing_pipeline *
 hk_bound_rt_pipeline(struct hk_cmd_buffer *cmd)
 {
-   /* Ray kernels bypass the graphics/compute shader bind hook. */
-   p_atomic_set(&hk_cmd_buffer_device(cmd)->cover_physical_writes, true);
    struct hk_ray_tracing_pipeline *pipeline = cmd->rt.pipeline;
+   /* Ray kernels bypass the graphics/compute shader bind hook; only escalate
+    * to device-wide physical writes when a stage is not proven free of
+    * physical pointer stores. */
+   if (!pipeline || !pipeline->cover_no_physical_writes)
+      hk_cover_note_physical_write(hk_cmd_buffer_device(cmd),
+                                   HK_COVER_PHYS_TRACE_RAYS);
 
    if (pipeline == NULL ||
        (pipeline->shader == NULL && pipeline->kernel_count == 0)) {
@@ -88,25 +92,24 @@ hk_bound_rt_pipeline(struct hk_cmd_buffer *cmd)
 }
 
 static size_t
-hk_rt_global_stack_bytes(const struct hk_ray_tracing_pipeline *pipeline)
+hk_rt_global_stack_bytes_for_stride(uint32_t stride)
 {
-   if (!pipeline->global_stack_stride)
+   if (!stride)
       return 0;
 
    const size_t slots = (size_t)HK_G18G_RT_GLOBAL_STACK_SLOTS;
-   return ALIGN_POT(slots * pipeline->global_stack_stride, AIL_PAGESIZE);
+   return ALIGN_POT(slots * stride, AIL_PAGESIZE);
 }
 
 static bool
-hk_rt_prepare_global_stack(struct hk_cmd_buffer *cmd,
-                           const struct hk_ray_tracing_pipeline *pipeline,
-                           uint64_t *rt_stack_addr_out,
-                           uint32_t *replay_bytes_out)
+hk_rt_prepare_global_stack_stride(struct hk_cmd_buffer *cmd, uint32_t stride,
+                                  uint64_t *rt_stack_addr_out,
+                                  uint32_t *replay_bytes_out)
 {
    *rt_stack_addr_out = 0;
    *replay_bytes_out = 0;
 
-   const size_t needed = hk_rt_global_stack_bytes(pipeline);
+   const size_t needed = hk_rt_global_stack_bytes_for_stride(stride);
    if (!needed)
       return true;
 
@@ -136,8 +139,9 @@ hk_rt_prepare_global_stack(struct hk_cmd_buffer *cmd,
 
    if (!cs->rt_global_stack_bo || cs->rt_global_stack_bo->size < needed) {
       struct hk_device *dev = hk_cmd_buffer_device(cmd);
-      struct agx_bo *bo = agx_bo_create(
-         &dev->dev, needed, AIL_PAGESIZE, 0, "RT global stack");
+      struct agx_bo *bo =
+         agx_bo_create(&dev->dev, needed, AIL_PAGESIZE,
+                       hk_device_gpu_only_bo_flags(dev), "RT global stack");
       if (!bo) {
          vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          return false;
@@ -151,6 +155,17 @@ hk_rt_prepare_global_stack(struct hk_cmd_buffer *cmd,
 
    *rt_stack_addr_out = cs->rt_global_stack_bo->va->addr;
    return true;
+}
+
+static bool
+hk_rt_prepare_global_stack(struct hk_cmd_buffer *cmd,
+                           const struct hk_ray_tracing_pipeline *pipeline,
+                           uint64_t *rt_stack_addr_out,
+                           uint32_t *replay_bytes_out)
+{
+   return hk_rt_prepare_global_stack_stride(cmd, pipeline->global_stack_stride,
+                                            rt_stack_addr_out,
+                                            replay_bytes_out);
 }
 
 /* The one kernel a trace dispatches without a GPU-side selection: the
@@ -302,15 +317,20 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
     * written at. Launch it with a weak tail there and strengthen that below,
     * with memory scope only where every dependency takes it. */
    const bool m5 = agx_chip_g17_m5(dev->dev.chip);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
    libagx_trace_rays_select_launch(cmd, agx_1d(1),
                                    m5 ? AGX_BARRIER_NONE : AGX_BARRIER_ALL,
                                    record_addr, record_dims_addr, groups.gpu,
                                    dims_addr, handles_addr, templates.gpu,
                                    slot.gpu, count);
+   cmd->state.xfer_global_store_recording = was_xfer;
 
    struct hk_cs *cs = hk_cmd_buffer_get_cs(cmd, true /* compute */);
    if (!cs)
       return true;
+   cs->sync.reads_images = true;
+   cs->sync.writes_images = true;
    hk_ensure_cs_has_space(cmd, cs, 0x40);
    if (m5)
       hk_cdm_visibility_flush(dev, cs, hk_cmd_alias_scope(cmd));
@@ -362,13 +382,48 @@ hk_trace_rays_single_kick(struct hk_cmd_buffer *cmd,
     * kernel variant can write images so a later SSBO-only barrier still flushes
     * raygen PBE writes, while pure-SSBO RT pipelines keep weak CDM barriers. */
    if (cs == cmd->current_cs.cs &&
-       hk_rt_pipeline_writes_images_for_cdm(cmd, pipeline))
-      cmd->state.cs.cdm_stream_has_images = true;
+       hk_rt_pipeline_writes_images_for_cdm(cmd, pipeline)) {
+      hk_cdm_note_image_write(cmd, cs, true);
+   }
+   /* Likewise, the select launch's strong tail on G15 (or a deferred
+    * memory-scoped flush before the link on M5) clears may_write_ro_shadow_buf
+    * before the returning Stream Link runs the raygen kernel; restore it so
+    * later indirect-dispatch prep, events, and stream tails flush it. */
+   cs->may_write_ro_shadow_buf = true;
    cs->calls_stream = true;
    cs->stats.cmds++;
    if (unlikely(dev->frame_anatomy))
       hk_frame_anatomy_note_m5_rt(cs, true, false, 0);
    return true;
+}
+
+static enum agx_barrier
+hk_trace_rays_setup_barrier(struct hk_cmd_buffer *cmd, bool indirect_consumer)
+{
+   const struct hk_device *dev = hk_cmd_buffer_device(cmd);
+   const enum agx_chip chip = dev->dev.chip;
+
+   if (hk_cmd_alias_scope(cmd) || HK_PERF(dev, FULLCDMBARRIER))
+      return AGX_BARRIER_ALL;
+
+   if (indirect_consumer) {
+      /* Single-die AGX3B/AGX3C chips read Mode-1 indirect group counts (or
+       * legacy G15 grid-helper global loads) coherently under the weak
+       * 0x60000160 CDM barrier, except G15 with native Mode-1 GROUPS_MODE
+       * where direct CDM fetch requires the wide-visibility flush. */
+      const bool g15_native_groups =
+         agx_chip_indirect_geometry_flush(chip) &&
+         agx_dev_native_indirect_groups(&dev->dev);
+      return agx_chip_cdm_indirect_arg_weak(chip) && !g15_native_groups
+                ? AGX_BARRIER_NONE
+                : AGX_BARRIER_ALL;
+   }
+
+   if (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT)
+      return AGX_BARRIER_ALL;
+
+   return agx_chip_cdm_pure_ssbo_weak(chip) ? AGX_BARRIER_NONE
+                                            : AGX_BARRIER_ALL;
 }
 
 /*
@@ -411,9 +466,13 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
    if (!groups_addr)
       return;
 
-   libagx_trace_rays_select_setup(cmd, agx_1d(1), AGX_BARRIER_ALL, record_addr,
-                                  record_dims_addr, groups_addr, dims_addr,
-                                  handles_addr, count);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
+   libagx_trace_rays_select_setup(cmd, agx_1d(1),
+                                  hk_trace_rays_setup_barrier(cmd, true),
+                                  record_addr, record_dims_addr, groups_addr,
+                                  dims_addr, handles_addr, count);
+   cmd->state.xfer_global_store_recording = was_xfer;
 
    /* Exactly one kernel gets threadgroups; the others are empty dispatches. */
    for (uint32_t k = 0; k < count; ++k) {
@@ -423,6 +482,123 @@ hk_trace_rays_select_and_dispatch(struct hk_cmd_buffer *cmd,
       hk_cmd_dispatch_rays(cmd, pipeline->kernels[k].shader, record_addr, 0,
                            group_count_addr,
                            agx_grid_indirect(group_count_addr));
+   }
+}
+
+/*
+ * Multi-raygen G18G pipeline where at least one kernel uses the device-global
+ * RT stack (stride > 0).  TPS-backed kernels still select on the GPU via
+ * libagx_trace_rays_select_setup(); global-stack kernels are direct-dispatched
+ * with the bounded grid and retire immediately on a raygen handle mismatch
+ * before entering their grid-stride loop or touching stack memory.
+ */
+static void
+hk_trace_rays_dispatch_multi_global_stack(
+   struct hk_cmd_buffer *cmd, struct hk_ray_tracing_pipeline *pipeline,
+   uint64_t record_addr, uint64_t record_dims_addr, uint64_t dims_addr,
+   uint32_t direct_groups_x)
+{
+   const uint32_t count = pipeline->kernel_count;
+   uint32_t tps_idx[count];
+   uint32_t tps_handles[count];
+   uint32_t gs_idx[count];
+   uint32_t gs_strides[count];
+   uint32_t tps_count = 0, gs_count = 0;
+
+   for (uint32_t k = 0; k < count; ++k) {
+      const uint32_t stride = pipeline->kernels[k].global_stack_stride;
+      if (stride) {
+         gs_idx[gs_count] = k;
+         gs_strides[gs_count] = stride;
+         gs_count++;
+      } else {
+         tps_idx[tps_count] = k;
+         tps_handles[tps_count] = pipeline->kernels[k].raygen_handle_index;
+         tps_count++;
+      }
+   }
+
+   /* Synthetic pipeline with only pipeline->global_stack_stride set. */
+   if (gs_count == 0) {
+      tps_count = 0;
+      for (uint32_t k = 0; k < count; ++k) {
+         gs_idx[k] = k;
+         gs_strides[k] = pipeline->global_stack_stride;
+      }
+      gs_count = count;
+   }
+
+   if (tps_count > 0) {
+      const uint64_t handles_addr =
+         hk_pool_upload(cmd, tps_handles, tps_count * sizeof(tps_handles[0]), 4);
+      const uint64_t groups_addr =
+         hk_pool_alloc(cmd, tps_count * sizeof(VkDispatchIndirectCommand), 8).gpu;
+      if (!handles_addr || !groups_addr)
+         return;
+
+      const bool was_xfer = cmd->state.xfer_global_store_recording;
+      cmd->state.xfer_global_store_recording = true;
+      libagx_trace_rays_select_setup(cmd, agx_1d(1),
+                                     hk_trace_rays_setup_barrier(cmd, true),
+                                     record_addr, record_dims_addr, groups_addr,
+                                     dims_addr, handles_addr, tps_count);
+      cmd->state.xfer_global_store_recording = was_xfer;
+
+      for (uint32_t j = 0; j < tps_count; ++j) {
+         const uint64_t group_count_addr =
+            groups_addr + j * sizeof(VkDispatchIndirectCommand);
+         hk_cmd_dispatch_rays(cmd, pipeline->kernels[tps_idx[j]].shader,
+                              record_addr, 0, group_count_addr,
+                              agx_grid_indirect(group_count_addr));
+      }
+   } else if (!direct_groups_x) {
+      const uint64_t group_count_addr =
+         hk_pool_alloc(cmd, sizeof(VkDispatchIndirectCommand), 8).gpu;
+      if (!group_count_addr)
+         return;
+
+      const bool was_xfer = cmd->state.xfer_global_store_recording;
+      cmd->state.xfer_global_store_recording = true;
+      libagx_trace_rays_indirect_setup(cmd, agx_1d(1),
+                                       hk_trace_rays_setup_barrier(cmd, false),
+                                       record_dims_addr, group_count_addr, 0,
+                                       dims_addr);
+      cmd->state.xfer_global_store_recording = was_xfer;
+   }
+
+   if ((cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) &&
+       (tps_count > 0 || !direct_groups_x))
+      hk_sync_barrier(cmd, HK_SYNC_COMPUTE, HK_SYNC_COMPUTE);
+
+   const uint32_t gx =
+      direct_groups_x ? direct_groups_x : HK_G18G_RT_GLOBAL_STACK_GROUPS;
+   const VkDispatchIndirectCommand fixed_groups = {.x = gx, .y = 1, .z = 1};
+   const uint64_t fixed_group_count_addr =
+      hk_pool_upload(cmd, &fixed_groups, sizeof(fixed_groups), 8);
+   if (!fixed_group_count_addr)
+      return;
+
+   const bool simultaneous =
+      (cmd->usage_flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT) != 0;
+   uint64_t shared_stack_addr = 0;
+   uint32_t shared_replay_bytes = 0;
+   if (!simultaneous &&
+       !hk_rt_prepare_global_stack(cmd, pipeline, &shared_stack_addr,
+                                   &shared_replay_bytes))
+      return;
+
+   for (uint32_t j = 0; j < gs_count; ++j) {
+      uint64_t rt_stack_addr = shared_stack_addr;
+      uint32_t replay_bytes = shared_replay_bytes;
+      if (simultaneous &&
+          !hk_rt_prepare_global_stack_stride(cmd, gs_strides[j], &rt_stack_addr,
+                                             &replay_bytes))
+         return;
+      cmd->rt_stack_replay_size = replay_bytes;
+      hk_cmd_dispatch_rays(cmd, pipeline->kernels[gs_idx[j]].shader,
+                           record_addr, rt_stack_addr, fixed_group_count_addr,
+                           agx_3d(gx, 1, 1));
+      cmd->rt_stack_replay_size = 0;
    }
 }
 
@@ -455,6 +631,16 @@ hk_CmdTraceRaysKHR(VkCommandBuffer commandBuffer,
       return;
 
    if (pipeline->kernel_count > 1) {
+      if (pipeline->global_stack_stride) {
+         const uint64_t total_rays = (uint64_t)width * height * depth;
+         const uint64_t needed_groups =
+            DIV_ROUND_UP(total_rays, HK_RT_WORKGROUP_SIZE_X);
+         const uint32_t gx =
+            (uint32_t)MIN2(needed_groups, HK_G18G_RT_GLOBAL_STACK_GROUPS);
+         hk_trace_rays_dispatch_multi_global_stack(
+            cmd, pipeline, record_addr, 0, record_addr + HK_RT_CMD_WIDTH, gx);
+         return;
+      }
       /* The record already holds the dimensions; only the selection is
        * execution-time work. */
       hk_trace_rays_select_and_dispatch(cmd, pipeline, record_addr, 0,
@@ -512,6 +698,11 @@ hk_trace_rays_indirect(struct hk_cmd_buffer *cmd,
                        uint64_t dims_addr)
 {
    if (pipeline->kernel_count > 1) {
+      if (pipeline->global_stack_stride) {
+         hk_trace_rays_dispatch_multi_global_stack(
+            cmd, pipeline, record_addr, record_dims_addr, dims_addr, 0);
+         return;
+      }
       hk_trace_rays_select_and_dispatch(cmd, pipeline, record_addr,
                                         record_dims_addr, dims_addr);
       return;
@@ -542,9 +733,12 @@ hk_trace_rays_indirect(struct hk_cmd_buffer *cmd,
        * kernel ran. */
       memset(geometry.cpu, 0, AGX3_G17P_INDIRECT_GEOMETRY_SIZE);
 
+      const bool was_xfer = cmd->state.xfer_global_store_recording;
+      cmd->state.xfer_global_store_recording = true;
       libagx_trace_rays_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_NONE,
                                        record_dims_addr, group_count_addr,
                                        geometry.gpu, dims_addr);
+      cmd->state.xfer_global_store_recording = was_xfer;
 
       /* The CDM fetches the block itself, which on G15 needs the wide
        * visibility flush (agx_chip_indirect_geometry_flush()). Make the tail
@@ -563,9 +757,13 @@ hk_trace_rays_indirect(struct hk_cmd_buffer *cmd,
       return;
    }
 
-   libagx_trace_rays_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_ALL,
-                                    record_dims_addr, group_count_addr, 0,
-                                    dims_addr);
+   const bool was_xfer = cmd->state.xfer_global_store_recording;
+   cmd->state.xfer_global_store_recording = true;
+   libagx_trace_rays_indirect_setup(
+      cmd, agx_1d(1),
+      hk_trace_rays_setup_barrier(cmd, !pipeline->global_stack_stride),
+      record_dims_addr, group_count_addr, 0, dims_addr);
+   cmd->state.xfer_global_store_recording = was_xfer;
 
    if (pipeline->global_stack_stride) {
       /* When simultaneous use isolates the megakernel launch into its own
@@ -616,6 +814,9 @@ hk_CmdTraceRaysIndirectKHR(
    if (!pipeline)
       return;
 
+   hk_device_memory_note_qcopy_gpu_bound_addr(hk_cmd_buffer_device(cmd),
+                                              indirectDeviceAddress);
+
    /* The application's buffer holds only a VkTraceRaysIndirectCommandKHR, so
     * the shader binding tables are assembled here and the three dimensions are
     * copied in by the setup kernel. */
@@ -644,6 +845,9 @@ hk_CmdTraceRaysIndirect2KHR(VkCommandBuffer commandBuffer,
    struct hk_ray_tracing_pipeline *pipeline = hk_bound_rt_pipeline(cmd);
    if (!pipeline)
       return;
+
+   hk_device_memory_note_qcopy_gpu_bound_addr(hk_cmd_buffer_device(cmd),
+                                              indirectDeviceAddress);
 
    /* The application supplied the whole record, so the kernels can read it
     * where it is; only the threadgroup counts still have to be derived. */

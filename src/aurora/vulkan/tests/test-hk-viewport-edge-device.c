@@ -13,6 +13,10 @@
  * So the scissor depends on more than the viewport. It has to follow each
  * change of the primitive, and only then: draws in ordinary viewports must not
  * emit it again.
+ *
+ * It cannot hide a part of a pixel. If the viewport ends between the samples of
+ * one, the fragment prolog or epilog has to kill the samples outside, for
+ * filled triangles only. All other draws keep the shaders that they had.
  */
 #include "aurora/lib/agx_ppp_hal300_depth_bias_scissor_core.h"
 #include "agx3b_vulkan_gpl_fast_link_shaders.h"
@@ -235,6 +239,125 @@ check_scissors(const struct hk_cs *cs, const struct config *c,
    }
 }
 
+/* The samples of the pixels at @p that are in the viewport in one direction. */
+static unsigned
+samples_inside(float start, float size, const struct sample *samples,
+               unsigned count, bool y, unsigned p)
+{
+   const int a = floorf(start * 256.0f + 0.5f);
+   const int b = floorf((start + size) * 256.0f + 0.5f);
+   unsigned mask = 0;
+   for (unsigned i = 0; i < count; ++i) {
+      const int at = p * 256 + (y ? samples[i].y : samples[i].x) * 16;
+      mask |= at >= MIN2(a, b) && at < MAX2(a, b) ? 1u << i : 0;
+   }
+   return mask;
+}
+
+/* What the shader reads at a GPU address. */
+static const void *
+uploaded(const struct hk_cmd_buffer *cmd, uint64_t address, size_t size)
+{
+   list_for_each_entry(struct hk_cmd_bo, bo, &cmd->uploader.main.bos, link) {
+      if (address >= bo->addr && address - bo->addr <= bo->size &&
+          size <= bo->size - (address - bo->addr))
+         return (const uint8_t *)bo->map + (address - bo->addr);
+   }
+   CHECK(!"the command buffer owns the table");
+   return NULL;
+}
+
+/* Whether the fragment program of the last draw kills the samples outside of
+ * the viewports, and gets the right ones. */
+static bool
+check_cuts(const struct hk_cmd_buffer *cmd, const struct config *c,
+           const struct view *v, enum primitive prim, unsigned draw)
+{
+   const struct sample *samples = sample_locations(c);
+   const unsigned count = c->samples, all = BITFIELD_MASK(count);
+   struct range shown[2][2] = {0};
+   bool want = false;
+
+   for (unsigned i = 0; i < v->count; ++i) {
+      const VkViewport *vp = &v->viewports[i];
+      shown[i][0] = expected_range(vp->x, vp->width, 0, SIZE, samples, count,
+                                   false);
+      shown[i][1] = expected_range(vp->y, vp->height, 0, SIZE, samples, count,
+                                   true);
+      for (unsigned p = shown[i][0].min; p < shown[i][0].max; ++p)
+         want |= samples_inside(vp->x, vp->width, samples, count, false, p) !=
+                 all;
+      for (unsigned p = shown[i][1].min; p < shown[i][1].max; ++p)
+         want |= samples_inside(vp->y, vp->height, samples, count, true, p) !=
+                 all;
+   }
+   want &= prim == TRIANGLES;
+
+   const struct hk_graphics_state *gfx = &cmd->state.gfx;
+   const struct hk_descriptor_state *desc = &gfx->descriptors;
+   const struct hk_fast_link_key_fs *key = &gfx->fast_link_fs.key;
+   const struct hk_linked_shader *linked = gfx->linked[MESA_SHADER_FRAGMENT];
+   const bool epilog = agx_chip_native_agx3(chip);
+   const unsigned cuts = want ? v->count : 0;
+   const unsigned root_B =
+      want ? hk_root_descriptor_offset(draw.viewport_cut) : 0;
+   const unsigned got = key->prolog.viewport_cuts + key->epilog.viewport_cuts;
+
+   CHECK(linked);
+   if (key->prolog.viewport_cuts != (epilog ? 0 : cuts) ||
+       key->epilog.viewport_cuts != (epilog ? cuts : 0) ||
+       key->prolog.viewport_cut_root_B + key->epilog.viewport_cut_root_B !=
+          root_B) {
+      printf("FAIL %ux%s%s, %s, draw %u, %s: %u viewports cut by the %s, "
+             "expected %u by the %s\n",
+             c->samples, c->custom_locations ? " custom locations" : "",
+             c->dynamic ? " dynamic" : "", v->name, draw, primitives[prim].name,
+             got, key->epilog.viewport_cuts ? "epilog" : "prolog", cuts,
+             epilog ? "epilog" : "prolog");
+      failed = true;
+      return want;
+   }
+   if (!want)
+      return false;
+
+   /* The program gets the address of the root, and that has the table. */
+   CHECK(linked->g17p_prolog_uses_root);
+   const struct hk_root_descriptor_table *root = desc->uploaded_root.cpu;
+   CHECK(root && desc->uploaded_root_size >=
+                    offsetof(struct hk_root_descriptor_table,
+                             draw.viewport_cut) +
+                       sizeof(root->draw.viewport_cut));
+   CHECK(root->draw.viewport_cut);
+   CHECK(root->draw.viewport_cut == desc->root.draw.viewport_cut);
+   const struct agx_viewport_cut *table = uploaded(
+      cmd, root->draw.viewport_cut, v->count * sizeof(struct agx_viewport_cut));
+
+   for (unsigned i = 0; i < v->count; ++i) {
+      const VkViewport *vp = &v->viewports[i];
+      for (unsigned axis = 0; axis < 2; ++axis) {
+         for (unsigned p = shown[i][axis].min; p < shown[i][axis].max; ++p) {
+            const unsigned inside = samples_inside(
+               axis ? vp->y : vp->x, axis ? vp->height : vp->width, samples,
+               count, axis, p);
+            unsigned hidden = 0;
+            for (unsigned e = axis; e < 4; e += 2)
+               hidden |=
+                  table[i].edge[e].pixel == p ? table[i].edge[e].hidden : 0;
+            if ((all & ~hidden) != inside) {
+               printf("FAIL %ux%s%s, %s, viewport %u, draw %u: %s %u keeps the "
+                      "samples %#x, expected %#x\n",
+                      c->samples,
+                      c->custom_locations ? " custom locations" : "",
+                      c->dynamic ? " dynamic" : "", v->name, i, draw,
+                      axis ? "row" : "column", p, all & ~hidden, inside);
+               failed = true;
+            }
+         }
+      }
+   }
+   return true;
+}
+
 static VkPipeline
 create_pipeline(VkShaderModule vs, VkShaderModule fs, VkPipelineLayout layout,
                 const struct config *c, enum primitive prim)
@@ -446,6 +569,7 @@ check_config(VkCommandPool pool, VkShaderModule vs, VkShaderModule fs,
    PROC(CmdDraw)(cb, 6, 1, 0, 0);
    CHECK(cmd->current_cs.gfx);
 
+   unsigned cuts = 0;
    for (unsigned i = 0; i < ARRAY_SIZE(views); ++i) {
       /* The first draw changes only the viewport, all others only the
        * primitive. */
@@ -473,6 +597,7 @@ check_config(VkCommandPool pool, VkShaderModule vs, VkShaderModule fs,
          PROC(CmdDraw)(cb, 6, 1, 0, 0);
          CHECK(cmd->current_cs.gfx == cs);
          check_scissors(cs, c, v, order[d], d);
+         cuts += check_cuts(cmd, c, v, order[d], d);
 
          /* M3 and M4 have the scissor in the same record as the primitive. */
          if (d && whole && c->dynamic && !agx_chip_native_agx3(chip) &&
@@ -485,8 +610,12 @@ check_config(VkCommandPool pool, VkShaderModule vs, VkShaderModule fs,
          /* The same draw again keeps the scissor on all chips. (Conservative
           * rasterization can change shaders for each draw.) */
          const size_t after = cs->scissor.size;
+         const uint64_t table =
+            cmd->state.gfx.descriptors.root.draw.viewport_cut;
          PROC(CmdDraw)(cb, 6, 1, 0, 0);
          check_scissors(cs, c, v, order[d], d);
+         check_cuts(cmd, c, v, order[d], d);
+         CHECK(cmd->state.gfx.descriptors.root.draw.viewport_cut == table);
          if (cs->scissor.size != after && order[d] != CONSERVATIVE) {
             printf("FAIL %ux, %s, draw %u, %s: nothing changed\n", c->samples,
                    v->name, d, primitives[order[d]].name);
@@ -494,6 +623,8 @@ check_config(VkCommandPool pool, VkShaderModule vs, VkShaderModule fs,
          }
       }
    }
+   /* One sample is always in the center, where the scissor is enough. */
+   CHECK((cuts > 0) == (c->samples > 1));
    PROC(CmdEndRendering)(cb);
    CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
 

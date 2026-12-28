@@ -28,6 +28,7 @@
 #include <string.h>
 
 #include "agx3_fltnorm_core.h"
+#include "agx3_compose/agx3_decode.h"
 #include "agx3_sr_core.h"
 #include "agx3_stage_core.h"
 #include "agx3_subgroup_core.h"
@@ -558,6 +559,7 @@ test_agx3c_and_normflt(void)
          .dest = v->dest,
          .dest_hint = !v->no_hint,
          .src = v->src,
+         .src_discard = true,
          .two_lanes = v->two,
          .wait_mask = v->wait,
          .srgb = v->srgb,
@@ -596,6 +598,7 @@ test_agx3c_and_normflt(void)
          .dest_16 = true,
          .dest_hint = true,
          .src = 5,
+         .src_discard = true,
          .two_lanes = true,
       };
       const bool ok = agx3_normflt_encode(nf16_vs[i].enc, &d16, o, &l);
@@ -624,6 +627,61 @@ test_agx3c_and_normflt(void)
    if (agx3_normflt_encode(B, &d32_odd, o, &l)) {
       fprintf(stderr, "normflt f32 accepted odd dest\n");
       failures++;
+   }
+
+   /* normflt propagates src_cache (f27) and src_discard (f29) faithfully
+    * across AGX3B, AGX3C, and AGX3D, and refuses contradictory cache+discard. */
+   static const struct {
+      enum agx_isa_encoding enc;
+      const agx3_table *tbl;
+      bool allow_dest16;
+   } normflt_encs[] = {
+      {AGX_ISA_ENCODING_AGX3B, &agx3b_table, true},
+      {AGX_ISA_ENCODING_AGX3C, &agx3c_table, true},
+      {AGX_ISA_ENCODING_AGX3D, &agx3d_table, false},
+   };
+   for (unsigned e = 0; e < sizeof(normflt_encs) / sizeof(*normflt_encs); ++e) {
+      for (unsigned d16 = 0; d16 < (normflt_encs[e].allow_dest16 ? 2u : 1u);
+           ++d16) {
+         for (unsigned mode = 0; mode < 4; ++mode) {
+            const bool sc = (mode & 1) != 0;
+            const bool sd = (mode & 2) != 0;
+            const struct agx3_normflt_desc dn = {
+               .dest = d16 ? 3 : 4,
+               .dest_16 = d16 != 0,
+               .dest_hint = true,
+               .src = 5,
+               .src_cache = sc,
+               .src_discard = sd,
+               .two_lanes = true,
+            };
+            checks++;
+            const bool ok = agx3_normflt_encode(normflt_encs[e].enc, &dn, o, &l);
+            if (sc && sd) {
+               if (ok) {
+                  fprintf(stderr, "normflt accepted cache+discard (enc %u)\n",
+                          normflt_encs[e].enc);
+                  failures++;
+               }
+               continue;
+            }
+            if (!ok) {
+               fprintf(stderr, "normflt encode failed (enc %u mode %u)\n",
+                       normflt_encs[e].enc, mode);
+               failures++;
+               continue;
+            }
+            uint64_t f[AGX3_MAX_FIELDS] = {0};
+            if (agx3_decode(normflt_encs[e].tbl, o, l, AGX3_MN_normflt, f) < 0 ||
+                f[27] != (sc ? 1u : 0u) || f[29] != (sd ? 1u : 0u)) {
+               fprintf(stderr,
+                       "normflt decode mismatch (enc %u d16 %u mode %u: f27=%llu f29=%llu)\n",
+                       normflt_encs[e].enc, d16, mode,
+                       (unsigned long long)f[27], (unsigned long long)f[29]);
+               failures++;
+            }
+         }
+      }
    }
 }
 

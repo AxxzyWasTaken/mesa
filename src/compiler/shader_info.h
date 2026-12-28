@@ -324,6 +324,14 @@ typedef struct shader_info {
    bool shared_element_index_agx:1;
 
    /**
+    * AGX only: shader is driver-synthesized (info.internal = true) around
+    * application shader code (e.g. FS2CS), so agx_nir_lower_math uses
+    * application FP32 math lowering rather than internal IEEE software
+    * emulations.
+    */
+   bool app_math_agx:1;
+
+   /**
     * Used for ARB_compute_variable_group_size.
     */
    bool workgroup_size_variable:1;

@@ -282,6 +282,58 @@ test_pattern_c_chained_and_multi_use(void)
    ralloc_free(b.shader);
 }
 
+static void
+test_constant_pair_folds_after_reassoc(void)
+{
+   /* When both hoisted loop-invariant operands are constants (e.g.
+    * (xf + 0.5) * 2.0), reassociation emits a preheader fmul(0.5, 2.0) that
+    * nir_opt_constant_folding() + nir_opt_cse() + nir_opt_dce() must fold
+    * down to a single constant with zero preheader ALU. */
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, NULL, "reassoc_fma_const_pair");
+
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *zero = nir_imm_int(&b, 0);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_block *pre = nir_cf_node_as_block(nir_cf_node_prev(&loop->cf_node));
+   nir_phi_instr *i_phi = nir_phi_instr_create(b.shader);
+   nir_def_init(&i_phi->instr, &i_phi->def, 1, 32);
+   nir_phi_instr_add_src(i_phi, pre, zero);
+   nir_builder_instr_insert(&b, &i_phi->instr);
+
+   nir_def *xf = nir_i2f32(&b, &i_phi->def);
+   nir_def *add = nir_fadd(&b, xf, nir_imm_float(&b, 0.5f));
+   nir_def *mul = nir_fmul(&b, add, nir_imm_float(&b, 2.0f));
+   nir_store_agx(&b, mul, base, &i_phi->def, .format = PIPE_FORMAT_R32_FLOAT);
+
+   nir_def *i_next = nir_iadd_imm(&b, &i_phi->def, 1);
+   nir_push_if(&b, nir_ige_imm(&b, i_next, 8));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_block *latch = nir_loop_last_block(loop);
+   nir_block *header = nir_loop_first_block(loop);
+   nir_instr_remove(&i_phi->instr);
+   nir_phi_instr_add_src(i_phi, latch, i_next);
+   nir_instr_insert(nir_before_block(header), &i_phi->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_validate_shader(b.shader, "before const pair");
+   CHECK(agx_nir_reassociate_loop_invariant_fma(b.shader));
+   nir_opt_constant_folding(b.shader);
+   nir_opt_cse(b.shader);
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "after const pair");
+
+   CHECK(count_op_in_block(pre, nir_op_fmul) == 0);
+   CHECK(count_op_in_block(header, nir_op_fadd) == 0);
+   CHECK(count_op_in_block(header, nir_op_fmul) == 0);
+   CHECK(count_op_in_block(header, nir_op_ffma) == 1);
+
+   ralloc_free(b.shader);
+}
+
 int
 main(void)
 {
@@ -301,6 +353,8 @@ main(void)
    test_pattern_b_ffma_fadd(true);
    /* Pattern C: chained ffma(inv, inv, X) -> ffma -> fmul and 3-user affine. */
    test_pattern_c_chained_and_multi_use();
+   /* Constant-pair folding after reassociation. */
+   test_constant_pair_folds_after_reassoc();
    /* Negative: do not steal fadd from a fuseable fmul. */
    test_negative_fuseable_fmul_inside_fadd();
 

@@ -1,0 +1,18 @@
+/* Copyright 2026 Aurora Silicon
+ * SPDX-License-Identifier: MIT
+ */
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+// Every texel of one level through the texture unit into a buffer.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 3) uniform texture2DArray src;
+layout(set = 0, binding = 2, std430) writeonly buffer Out { uvec4 texel[]; };
+layout(push_constant) uniform PC { uint base; uint lod; uint w; uint h; } pc;
+void main()
+{
+   uvec3 p = gl_GlobalInvocationID;
+   if (p.x >= pc.w || p.y >= pc.h)
+      return;
+   texel[pc.base + (p.z * pc.h + p.y) * pc.w + p.x] =
+      floatBitsToUint(texelFetch(src, ivec3(p), int(pc.lod)));
+}

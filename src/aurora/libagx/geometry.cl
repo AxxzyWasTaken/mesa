@@ -35,69 +35,143 @@ increment_ia_restart(global uint32_t *ia_vertices,
                      unsigned verts_per_patch, bool pointers_nonnull,
                      local uint *scratch)
 {
-   uint tid = cl_global_id.x;
-   unsigned count = draw[0];
+   const uint count = draw[0];
+   const uint inst_count = draw[1];
+   const bool need_verts = pointers_nonnull || ia_vertices || vs_invocations;
+   const bool need_prims =
+      pointers_nonnull || ia_primitives || c_prims || c_invs;
 
-   uint start = draw[2];
-   uint partial = 0;
+   if (count == 0u || inst_count == 0u || (!need_verts && !need_prims))
+      return;
 
-   /* Count non-restart indices */
-   for (uint i = tid; i < count; i += 1024) {
-      uint index = poly_load_index(index_buffer, index_buffer_range_el,
-                                   start + i, index_size_B);
+   const uint sg_id = get_sub_group_id();
+   const uint lid = get_sub_group_local_id();
+   const uint tid = sg_id * 32u + lid;
+   const uint start = draw[2];
 
-      if (index != restart_index)
-         partial++;
-   }
+   uint local_verts = 0u;
+   uint local_prims = 0u;
+   uint carry_len = 0u;
 
-   /* Reduce within each subgroup first, then accumulate across subgroups
-    * with a single atomic per subgroup instead of one per thread. */
-   uint sg_partial = sub_group_scan_exclusive_add(partial) + partial;
-   sg_partial = sub_group_broadcast(sg_partial, get_sub_group_size() - 1u);
-   *scratch = 0;
-   barrier(CLK_LOCAL_MEM_FENCE);
-   if (get_sub_group_local_id() == 0)
-      atomic_add(scratch, sg_partial);
-   barrier(CLK_LOCAL_MEM_FENCE);
+   /* Single coalesced 1024-wide pass over the index buffer: count non-restart
+    * vertices and decompose every restart-delimited run in parallel using
+    * subgroup ballots and a 32-entry per-subgroup summary in scratch[0..31]. */
+   uint base = 0u;
+   uint remaining = count;
+   while (remaining > 0u) {
+      const uint tile_len = min(1024u, remaining);
+      const bool in_tile = tid < tile_len;
+      bool is_restart = false;
 
-   /* Elect a single thread from the workgroup to increment the counters */
-   if (tid == 0) {
-      uint count = *scratch * draw[1];
-      if (pointers_nonnull) {
-         *ia_vertices += count;
-         *vs_invocations += count;
-      } else {
-         poly_increment_counters(ia_vertices, vs_invocations, NULL, count);
-      }
-   }
-
-   /* TODO: We should vectorize this */
-   if ((pointers_nonnull || ia_primitives || c_prims || c_invs) && tid == 0) {
-      uint accum = 0;
-      int last_restart = -1;
-      for (uint i = 0; i < count; ++i) {
+      if (in_tile) {
          uint index = poly_load_index(index_buffer, index_buffer_range_el,
-                                      start + i, index_size_B);
+                                      start + base + tid, index_size_B);
+         is_restart = (index == restart_index);
+         if (!is_restart)
+            local_verts++;
+      }
 
-         if (index == restart_index) {
-            accum += poly_decomposed_prims_for_vertices_with_tess(
-               prim, i - last_restart - 1, verts_per_patch);
-            last_restart = i;
+      if (need_prims) {
+         uint mask = sub_group_ballot(is_restart).x;
+         uint sg_last_p1 = mask ? (sg_id * 32u + 32u - clz(mask)) : 0u;
+
+         if (base > 0u)
+            barrier(CLK_LOCAL_MEM_FENCE);
+         if (lid == 0u)
+            scratch[sg_id] = sg_last_p1;
+         barrier(CLK_LOCAL_MEM_FENCE);
+
+         uint s_last = scratch[lid];
+         uint sg_nz = sub_group_ballot(s_last != 0u).x;
+
+         if (sg_nz == 0u) {
+            carry_len += tile_len;
+         } else {
+            uint last_sg = 31u - clz(sg_nz);
+            uint tile_last_p1 = scratch[last_sg];
+
+            uint prev_sg_mask = sg_nz & ((1u << sg_id) - 1u);
+            uint prev_sg_last_p1 =
+               prev_sg_mask ? scratch[31u - clz(prev_sg_mask)] : 0u;
+
+            if (is_restart) {
+               uint before_mask = mask & ((1u << lid) - 1u);
+               uint prev_p1 = before_mask
+                                 ? (sg_id * 32u + 32u - clz(before_mask))
+                                 : prev_sg_last_p1;
+               uint run_len = prev_p1 ? (tid - prev_p1) : (carry_len + tid);
+               if (run_len > 0u) {
+                  local_prims += poly_decomposed_prims_for_vertices_with_tess(
+                     prim, run_len, verts_per_patch);
+               }
+            }
+
+            carry_len = tile_len - tile_last_p1;
          }
       }
 
-      {
-         accum += poly_decomposed_prims_for_vertices_with_tess(
-            prim, count - last_restart - 1, verts_per_patch);
+      base += tile_len;
+      remaining -= tile_len;
+   }
+
+   if (need_prims && tid == 0u && carry_len > 0u) {
+      local_prims += poly_decomposed_prims_for_vertices_with_tess(
+         prim, carry_len, verts_per_patch);
+   }
+
+   /* Atomic-free two-level subgroup reduction using scratch[0..63]. */
+   uint sg_verts = 0u;
+   if (need_verts)
+      sg_verts = sub_group_scan_exclusive_add(local_verts) + local_verts;
+   uint sg_prims = 0u;
+   if (need_prims) {
+      sg_prims = sub_group_scan_exclusive_add(local_prims) + local_prims;
+      barrier(CLK_LOCAL_MEM_FENCE);
+   }
+
+   if (lid == 31u) {
+      if (need_verts)
+         scratch[sg_id] = sg_verts;
+      if (need_prims)
+         scratch[32u + sg_id] = sg_prims;
+   }
+   barrier(CLK_LOCAL_MEM_FENCE);
+
+   if (sg_id == 0u) {
+      uint total_verts = 0u;
+      if (need_verts) {
+         uint v = scratch[lid];
+         total_verts = sub_group_scan_exclusive_add(v) + v;
+      }
+      uint total_prims = 0u;
+      if (need_prims) {
+         uint p = scratch[32u + lid];
+         total_prims = sub_group_scan_exclusive_add(p) + p;
       }
 
-      uint count = accum * draw[1];
-      if (pointers_nonnull) {
-         *ia_primitives += count;
-         *c_prims += count;
-         *c_invs += count;
-      } else {
-         poly_increment_counters(ia_primitives, c_prims, c_invs, count);
+      if (lid == 31u) {
+         if (need_verts) {
+            uint vert_inc = total_verts * inst_count;
+            if (pointers_nonnull) {
+               *ia_vertices += vert_inc;
+               *vs_invocations += vert_inc;
+            } else {
+               poly_increment_counters(ia_vertices, vs_invocations, NULL,
+                                       vert_inc);
+            }
+         }
+
+         if (need_prims) {
+            uint prim_inc = total_prims * inst_count;
+            if (pointers_nonnull) {
+               *ia_primitives += prim_inc;
+               *c_prims += prim_inc;
+               *c_invs += prim_inc;
+            } else {
+               poly_increment_counters(ia_primitives, c_prims, c_invs,
+                                       prim_inc);
+            }
+         }
       }
    }
 }
@@ -112,11 +186,11 @@ libagx_increment_ia_restart(global uint32_t *ia_vertices,
                             uint32_t restart_index, uint32_t index_size_B,
                             enum mesa_prim prim, unsigned verts_per_patch)
 {
-   local uint scratch;
+   local uint scratch[64];
    increment_ia_restart(ia_vertices, ia_primitives, vs_invocations, c_prims,
                         c_invs, draw, index_buffer, index_buffer_range_el,
                         restart_index, index_size_B, prim, verts_per_patch,
-                        false, &scratch);
+                        false, scratch);
 }
 
 /* Honeykrisp's native G17P path passes the scratch page for every disabled
@@ -131,11 +205,11 @@ libagx_increment_ia_restart_nonnull(
    uint32_t index_buffer_range_el, uint32_t restart_index,
    uint32_t index_size_B, enum mesa_prim prim, unsigned verts_per_patch)
 {
-   local uint scratch;
+   local uint scratch[64];
    increment_ia_restart(ia_vertices, ia_primitives, vs_invocations, c_prims,
                         c_invs, draw, index_buffer, index_buffer_range_el,
                         restart_index, index_size_B, prim, verts_per_patch,
-                        true, &scratch);
+                        true, scratch);
 }
 
 KERNEL(1024)
@@ -352,6 +426,27 @@ libagx_prefix_sum_tess(global struct poly_tess_params *p, global uint *c_prims,
 
       poly_increment_counters(c_prims, c_invs, prims_generated, prims);
    }
+}
+
+/* Batched software-tessellation prefix sum + index allocation across N draws
+ * without pipeline/clipper statistics counters. One 1024-thread workgroup per
+ * draw executes poly_prefix_sum() and atomic poly_heap_try_alloc_offs() in
+ * parallel so a tessellation batch emits one launch instead of N launches. */
+KERNEL(1024)
+libagx_prefix_sum_tess_batch(constant uint64_t *params, uint32_t count)
+{
+   local uint scratch[32];
+   uint draw = cl_group_id.x;
+   if (draw >= count)
+      return;
+
+   global struct poly_tess_params *p =
+      (global struct poly_tess_params *)(uintptr_t)params[draw];
+   uint64_t total = poly_prefix_sum(scratch, p->counts, p->nr_patches,
+                                    1 /* words */, 0 /* word */, 1024);
+
+   if (cl_local_id.x == 0)
+      tess_write_draw(p, total);
 }
 
 static inline bool

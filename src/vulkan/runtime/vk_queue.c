@@ -207,11 +207,13 @@ vk_queue_submit_storage(struct vk_queue_submit *submit)
  */
 static VkSystemAllocationScope
 vk_queue_submit_scope(const struct vk_queue *queue, bool single_batch,
-                      uint32_t wait_count)
+                      uint32_t wait_count, bool has_bind)
 {
    if (queue->submit.mode == VK_QUEUE_SUBMIT_MODE_IMMEDIATE &&
        !queue->internally_synchronized &&
        single_batch && wait_count == 0 &&
+       !(has_bind && queue->base.device->sync_bind_sparse &&
+         queue->wait_sparse_bind_inputs != NULL) &&
        !vk_queue_has_deferred_submit(queue))
       return VK_SYSTEM_ALLOCATION_SCOPE_COMMAND;
 
@@ -637,6 +639,9 @@ vk_queue_submits_merge(struct vk_queue *queue,
    if (vk_queue_submit_has_bind(first) != vk_queue_submit_has_bind(second))
       return NULL;
 
+   if (first->is_bind_sparse != second->is_bind_sparse)
+      return NULL;
+
    if (first->perf_pass_index != second->perf_pass_index)
       return NULL;
 
@@ -723,6 +728,8 @@ vk_queue_submits_merge(struct vk_queue *queue,
 
    merged->perf_pass_index = first->perf_pass_index;
    assert(second->perf_pass_index == merged->perf_pass_index);
+   merged->is_bind_sparse = first->is_bind_sparse;
+   assert(second->is_bind_sparse == merged->is_bind_sparse);
 
    assert(merged->_bind_entry_count ==
           first->_bind_entry_count + second->_bind_entry_count);
@@ -1334,6 +1341,58 @@ vk_queue_wait_pending(struct vk_device *device,
    return result;
 }
 
+static bool
+vk_queue_submit_needs_complete_waits(const struct vk_device *device,
+                                     const struct vk_queue_submit *submit)
+{
+   return unlikely(device->sync_bind_sparse && vk_queue_submit_has_bind(submit));
+}
+
+static VkResult
+vk_queue_wait_complete(struct vk_device *device,
+                       uint32_t wait_count,
+                       const struct vk_sync_wait *waits,
+                       uint64_t abs_timeout_ns)
+{
+   if (wait_count == 0)
+      return VK_SUCCESS;
+
+   uint32_t first = wait_count;
+   for (uint32_t i = 0; i < wait_count; i++) {
+      if ((waits[i].sync->type->features & VK_SYNC_FEATURE_CPU_WAIT) &&
+          (!(vk_sync_get_flags(waits[i].sync) & VK_SYNC_IS_TIMELINE) ||
+           waits[i].wait_value != 0)) {
+         first = i;
+         break;
+      }
+   }
+
+   if (first == wait_count)
+      return VK_SUCCESS;
+
+   STACK_ARRAY(struct vk_sync_wait, complete_waits, wait_count - first);
+   if (unlikely(!complete_waits))
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+   uint32_t complete_count = 0;
+   for (uint32_t i = first; i < wait_count; i++) {
+      if ((waits[i].sync->type->features & VK_SYNC_FEATURE_CPU_WAIT) &&
+          (!(vk_sync_get_flags(waits[i].sync) & VK_SYNC_IS_TIMELINE) ||
+           waits[i].wait_value != 0))
+         complete_waits[complete_count++] = waits[i];
+   }
+
+   /* Only the submit worker blocks here (abs_timeout_ns != 0). Poll device
+    * status so device loss or teardown cancels the wait without hanging.
+    */
+   VkResult result = abs_timeout_ns == 0 ?
+      vk_sync_wait_many(device, complete_count, complete_waits,
+                        VK_SYNC_WAIT_COMPLETE, 0) :
+      vk_sync_wait_many_loss_polled(device, complete_count, complete_waits,
+                                    VK_SYNC_WAIT_COMPLETE, abs_timeout_ns);
+   STACK_ARRAY_FINISH(complete_waits);
+   return result;
+}
+
 static int
 vk_queue_submit_thread_func(void *_data)
 {
@@ -1378,7 +1437,33 @@ vk_queue_submit_thread_func(void *_data)
          goto lost_locked;
       }
 
+      if (vk_queue_submit_needs_complete_waits(queue->base.device, submit)) {
+         if (queue->wait_sparse_bind_inputs) {
+            result = queue->wait_sparse_bind_inputs(queue, UINT64_MAX);
+            if (unlikely(result != VK_SUCCESS)) {
+               vk_queue_set_lost(queue, "Wait for sparse bind inputs failed");
+               mtx_lock(&queue->submit.mutex);
+               goto lost_locked;
+            }
+         }
+
+         result = vk_queue_wait_complete(queue->base.device,
+                                         submit->wait_count, submit->waits,
+                                         UINT64_MAX);
+         if (unlikely(result != VK_SUCCESS)) {
+            vk_queue_set_lost(queue, "Wait for sparse bind inputs failed");
+            mtx_lock(&queue->submit.mutex);
+            goto lost_locked;
+         }
+      }
+
+      mtx_lock(&queue->submit.mutex);
+      if (unlikely(vk_device_is_lost_no_report(queue->base.device))) {
+         vk_queue_set_lost(queue, "Device lost before threaded submission");
+         goto lost_locked;
+      }
       p_atomic_set(&queue->submit.head_waits_completed, 1);
+      mtx_unlock(&queue->submit.mutex);
 
       const bool had_signals = submit->signal_count > 0;
 
@@ -1476,10 +1561,17 @@ vk_queue_enable_submit_thread_locked(struct vk_queue *queue)
  * wait never can, even one known pending at park time: parking moves its
  * payload to a temporary (vk_sync_move()), which carries no pending state,
  * so a later flush could only escalate after the batch was already parked.
+ * Likewise, a bind-carrying sparse batch on a sync_bind_sparse device needs
+ * a worker to wait for GPU completion without blocking another queue's flush
+ * or escalating after admission.
  */
 static bool
-vk_queue_submit_waits_private_deferrable(const struct vk_queue_submit *submit)
+vk_queue_submit_waits_private_deferrable(const struct vk_device *device,
+                                         const struct vk_queue_submit *submit)
 {
+   if (vk_queue_submit_needs_complete_waits(device, submit))
+      return false;
+
    for (uint32_t i = 0; i < submit->wait_count; i++) {
       struct vk_sync *sync = submit->waits[i].sync;
       if (!(vk_sync_get_flags(sync) & VK_SYNC_IS_TIMELINE))
@@ -1560,7 +1652,7 @@ vk_queue_flush_deferred(struct vk_queue *queue, uint32_t *submit_count_out)
                                      submit->waits, 0);
       if (result == VK_TIMEOUT) {
          const bool still_deferrable =
-            vk_queue_submit_waits_private_deferrable(submit);
+            vk_queue_submit_waits_private_deferrable(device, submit);
          mtx_lock(&queue->submit.mutex);
          if (vk_device_is_lost_no_report(device))
             continue;
@@ -1781,6 +1873,7 @@ struct vulkan_submit_info {
    struct vk_fence *fence;
 
    bool is_protected;
+   bool is_bind_sparse;
 
    /* This is the only batch of the vkQueueSubmit2/vkQueueBindSparse call */
    bool single_batch;
@@ -1807,6 +1900,9 @@ vk_queue_submit_create(struct vk_queue *queue,
    uint32_t signal_count = info->signal_count +
                            (info->fence != NULL);
 
+   const bool has_bind = info->buffer_bind_count > 0 ||
+                         info->image_opaque_bind_count > 0 ||
+                         info->image_bind_count > 0;
    struct vk_queue_submit *submit =
       vk_queue_submit_alloc(queue, info->wait_count,
                             info->command_buffer_count,
@@ -1818,7 +1914,7 @@ vk_queue_submit_create(struct vk_queue *queue,
                             signal_count,
                             info->is_protected,
                             vk_queue_submit_scope(queue, info->single_batch,
-                                                  info->wait_count));
+                                                  info->wait_count, has_bind));
    if (unlikely(submit == NULL))
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
 
@@ -1830,6 +1926,7 @@ vk_queue_submit_create(struct vk_queue *queue,
    const VkPerformanceQuerySubmitInfoKHR *perf_info =
       vk_find_struct_const(info->pNext, PERFORMANCE_QUERY_SUBMIT_INFO_KHR);
    submit->perf_pass_index = perf_info ? perf_info->counterPassIndex : 0;
+   submit->is_bind_sparse = info->is_bind_sparse;
 
    for (uint32_t i = 0; i < info->wait_count; i++)
       vk_queue_submit_add_semaphore_wait(queue, submit, &info->waits[i]);
@@ -2025,7 +2122,7 @@ vk_queue_defer_submit(struct vk_queue *queue, struct vk_queue_submit *submit)
 
    /* Starting the worker can fail or wait for a flusher. Do it before
     * enqueuing this submit or moving any binary wait payloads. */
-   if (!vk_queue_submit_waits_private_deferrable(submit)) {
+   if (!vk_queue_submit_waits_private_deferrable(queue->base.device, submit)) {
       result = vk_queue_enable_submit_thread(queue);
       if (unlikely(result != VK_SUCCESS))
          goto fail;
@@ -2069,6 +2166,23 @@ vk_queue_submit(struct vk_queue *queue,
          return vk_queue_defer_submit(queue, submit);
       if (unlikely(result != VK_SUCCESS))
          goto reject;
+
+      if (vk_queue_submit_needs_complete_waits(device, submit)) {
+         if (queue->wait_sparse_bind_inputs) {
+            result = queue->wait_sparse_bind_inputs(queue, 0);
+            if (result == VK_TIMEOUT)
+               return vk_queue_defer_submit(queue, submit);
+            if (unlikely(result != VK_SUCCESS))
+               goto reject;
+         }
+
+         result = vk_queue_wait_complete(device, submit->wait_count,
+                                         submit->waits, 0);
+         if (result == VK_TIMEOUT)
+            return vk_queue_defer_submit(queue, submit);
+         if (unlikely(result != VK_SUCCESS))
+            goto reject;
+      }
    }
 
    switch (mode) {
@@ -2190,14 +2304,30 @@ vk_queue_batch_semaphore(const struct vk_queue_batches *batches,
    return semaphore;
 }
 
+static bool
+vk_queue_batch_has_bind(const struct vk_queue_batches *batches, uint32_t batch)
+{
+   if (batches->binds == NULL)
+      return false;
+
+   const VkBindSparseInfo *info = &batches->binds[batch];
+   return info->bufferBindCount > 0 ||
+          info->imageOpaqueBindCount > 0 ||
+          info->imageBindCount > 0;
+}
+
 /* Whether the batch would start a submit worker if it were deferred. Only a
  * batch whose waits are all on private timelines can be parked inline; see
  * vk_queue_submit_waits_private_deferrable().
  */
 static bool
-vk_queue_batch_needs_worker_if_deferred(const struct vk_queue_batches *batches,
+vk_queue_batch_needs_worker_if_deferred(const struct vk_device *device,
+                                        const struct vk_queue_batches *batches,
                                         uint32_t batch)
 {
+   if (device->sync_bind_sparse && vk_queue_batch_has_bind(batches, batch))
+      return true;
+
    const uint32_t count = vk_queue_batch_semaphore_count(batches, batch, false);
    for (uint32_t i = 0; i < count; i++) {
       uint64_t value;
@@ -2229,16 +2359,50 @@ vk_queue_batch_signaled_earlier(const struct vk_queue_batches *batches,
    return false;
 }
 
-/* Whether every wait of the batch will be pending when it is admitted,
+/* Whether every wait of the batch will be ready when it is admitted,
  * provided that no earlier batch of the call is deferred: each wait is
  * pending now, known locally or found by a zero-timeout query, or signaled
- * by an earlier batch of the call, which is then already submitted.
+ * by an earlier batch of the call, which is then already submitted.  For a
+ * bind-carrying batch on a sync_bind_sparse device, waits (including earlier
+ * empty sparse batch waits) must also be complete.
  */
 static bool
 vk_queue_batch_waits_ready(struct vk_queue *queue,
                            const struct vk_queue_batches *batches,
                            uint32_t batch)
 {
+   struct vk_device *device = queue->base.device;
+   const bool needs_complete =
+      device->sync_bind_sparse && vk_queue_batch_has_bind(batches, batch);
+
+   if (needs_complete &&
+       queue->wait_sparse_bind_inputs &&
+       queue->wait_sparse_bind_inputs(queue, 0) != VK_SUCCESS)
+      return false;
+
+   if (needs_complete) {
+      for (uint32_t b = 0; b < batch; b++) {
+         if (vk_queue_batch_has_bind(batches, b))
+            continue;
+         const uint32_t prev_count =
+            vk_queue_batch_semaphore_count(batches, b, false);
+         for (uint32_t j = 0; j < prev_count; j++) {
+            uint64_t value;
+            struct vk_semaphore *semaphore =
+               vk_queue_batch_semaphore(batches, b, j, false, &value);
+            const struct vk_sync_wait wait = {
+               .sync = vk_semaphore_get_active_sync(semaphore),
+               .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+               .wait_value = value,
+            };
+            if (vk_queue_batch_signaled_earlier(batches, b, semaphore, value))
+               return false;
+            if (vk_queue_wait_complete(device, 1, &wait, 0) != VK_SUCCESS)
+               return false;
+         }
+      }
+   }
+
    const uint32_t count = vk_queue_batch_semaphore_count(batches, batch, false);
    for (uint32_t i = 0; i < count; i++) {
       uint64_t value;
@@ -2249,11 +2413,22 @@ vk_queue_batch_waits_ready(struct vk_queue *queue,
          .stage_mask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
          .wait_value = value,
       };
+      if (needs_complete) {
+         if (vk_queue_batch_signaled_earlier(batches, batch, semaphore, value))
+            return false;
+         if (!vk_sync_wait_is_known_pending(wait.sync, value) &&
+             vk_queue_wait_pending(device, 1, &wait, 0) != VK_SUCCESS)
+            return false;
+         if (vk_queue_wait_complete(device, 1, &wait, 0) != VK_SUCCESS)
+            return false;
+         continue;
+      }
+
       if (vk_sync_wait_is_known_pending(wait.sync, value) ||
           vk_queue_batch_signaled_earlier(batches, batch, semaphore, value))
          continue;
 
-      if (vk_queue_wait_pending(queue->base.device, 1, &wait, 0) != VK_SUCCESS)
+      if (vk_queue_wait_pending(device, 1, &wait, 0) != VK_SUCCESS)
          return false;
    }
    return true;
@@ -2270,14 +2445,16 @@ static VkResult
 vk_queue_preflight_batches(struct vk_queue *queue,
                            const struct vk_queue_batches *batches)
 {
+   struct vk_device *device = queue->base.device;
+
    if (batches->count < 2 ||
-       queue->base.device->submit_mode != VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND ||
+       device->submit_mode != VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND ||
        p_atomic_read(&queue->submit.mode) != VK_QUEUE_SUBMIT_MODE_IMMEDIATE)
       return VK_SUCCESS;
 
    uint32_t last = 0;
    for (uint32_t i = batches->count; i-- > 1;) {
-      if (vk_queue_batch_needs_worker_if_deferred(batches, i)) {
+      if (vk_queue_batch_needs_worker_if_deferred(device, batches, i)) {
          last = i;
          break;
       }
@@ -2291,7 +2468,7 @@ vk_queue_preflight_batches(struct vk_queue *queue,
       if (!may_defer)
          may_defer = !vk_queue_batch_waits_ready(queue, batches, i);
       if (may_defer && i > 0 &&
-          vk_queue_batch_needs_worker_if_deferred(batches, i))
+          vk_queue_batch_needs_worker_if_deferred(device, batches, i))
          return vk_queue_enable_submit_thread(queue);
    }
 
@@ -2418,15 +2595,23 @@ vk_queue_signal_submit_alloc(struct vk_queue *queue, struct vk_sync *sync,
 }
 
 static VkResult
-vk_queue_signal_sync(struct vk_queue *queue, struct vk_sync *sync)
+vk_queue_signal_sync_ex(struct vk_queue *queue, struct vk_sync *sync,
+                        bool is_bind_sparse)
 {
    struct vk_queue_submit *submit =
       vk_queue_signal_submit_alloc(queue, sync,
-                                   vk_queue_submit_scope(queue, true, 0));
+                                   vk_queue_submit_scope(queue, true, 0, false));
    if (unlikely(submit == NULL))
       return vk_error(queue, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   submit->is_bind_sparse = is_bind_sparse;
    return vk_queue_submit_signal(queue, submit);
+}
+
+static VkResult
+vk_queue_signal_sync(struct vk_queue *queue, struct vk_sync *sync)
+{
+   return vk_queue_signal_sync_ex(queue, sync, false);
 }
 
 void
@@ -2670,7 +2855,8 @@ vk_queue_bind_sparse(struct vk_queue *queue, uint32_t bindInfoCount,
       if (fence == NULL) {
          return VK_SUCCESS;
       } else {
-         return vk_queue_signal_sync(queue, vk_fence_get_active_sync(fence));
+         return vk_queue_signal_sync_ex(queue, vk_fence_get_active_sync(fence),
+                                        true);
       }
    }
 
@@ -2762,6 +2948,7 @@ vk_queue_bind_sparse(struct vk_queue *queue, uint32_t bindInfoCount,
          .image_bind_count = pBindInfo[i].imageBindCount,
          .image_binds = pBindInfo[i].pImageBinds,
          .fence = i == bindInfoCount - 1 ? fence : NULL,
+         .is_bind_sparse = true,
          .single_batch = bindInfoCount == 1,
       };
       struct vk_queue_submit *submit;

@@ -73,6 +73,17 @@ struct vk_queue {
    VkResult (*driver_submit)(struct vk_queue *queue,
                              struct vk_queue_submit *submit);
 
+   /** Optional wait for driver-side pending sparse bind waits
+    *
+    * When `vk_device::sync_bind_sparse` is true, called with
+    * `abs_timeout_ns == 0` before admitting a bind-carrying submission on an
+    * immediate queue, and with `abs_timeout_ns == UINT64_MAX` on the submit
+    * worker before calling `driver_submit`, so driver-tracked waits from
+    * earlier sparse batches complete before taking driver locks.
+    */
+   VkResult (*wait_sparse_bind_inputs)(struct vk_queue *queue,
+                                       uint64_t abs_timeout_ns);
+
    struct {
       /** Current submit mode
        *
@@ -390,6 +401,7 @@ struct vk_queue_submit {
    struct vk_sync_timeline_point **_wait_points;
    struct vk_sync_timeline_point **_signal_points;
    bool is_protected;
+   bool is_bind_sparse;
 };
 
 static inline bool

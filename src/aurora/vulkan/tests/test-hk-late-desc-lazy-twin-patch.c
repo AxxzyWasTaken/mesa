@@ -28,8 +28,8 @@
  *     draw parameters. The uniforms of the epilog, the table of spilled render
  *     targets and the blend constants, follow those of the twin instead, which
  *     can have more than the recorded shader.
- *  7. A vertex shader with ray queries that needs all twenty uniform ranges
- *     of a launch records and patches.
+ *  7. A vertex shader with ray queries that needs all uniform ranges of a
+ *     launch records and patches.
  *  8. A patched compute launch with Gen1 native ray queries loads the ray query
  *     block that was uploaded for it, whether it was recorded by a direct or an
  *     indirect dispatch or as a trace-rays template.
@@ -60,9 +60,11 @@
 #include "aurora/lib/agx_vdm_state_core.h"
 #include "aurora/vulkan/hk_cmd_buffer.h"
 #include "aurora/vulkan/hk_cmd_pool.h"
+#include "aurora/vulkan/hk_descriptor_set.h"
 #include "aurora/vulkan/hk_descriptor_set_layout.h"
 #include "aurora/vulkan/hk_device.h"
 #include "aurora/vulkan/hk_entrypoints.h"
+#include "aurora/vulkan/hk_nir_vertex_preamble.h"
 #include "aurora/vulkan/hk_image_view.h"
 #include "aurora/vulkan/hk_instance.h"
 #include "aurora/vulkan/hk_nir_lower_image_view_min_lod.h"
@@ -160,6 +162,7 @@ __wrap_hk_device_ensure_geometry_heap(struct hk_device *dev)
 static struct captured_ranges {
    struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
    size_t count;
+   unsigned builds;
    bool independent;
 } captured[2];
 
@@ -183,13 +186,30 @@ bool __wrap_hk_agx3_g18g_graphics_program_template_generate(
    const struct hk_agx3_g17p_graphics_program_desc *desc,
    struct agx3_g17p_graphics_program_template *program);
 
+static bool
+base_groups_all_distinct(const uint8_t *base_groups, size_t count)
+{
+   if (!base_groups || !count)
+      return false;
+   for (size_t i = 0; i < count; ++i) {
+      for (size_t j = i + 1; j < count; ++j) {
+         if (base_groups[i] == base_groups[j])
+            return false;
+      }
+   }
+   return true;
+}
+
 static void
 capture_ranges(const struct hk_agx3_g17p_graphics_program_desc *desc)
 {
    struct captured_ranges *c = &captured[desc->fragment];
    CHECK(desc->uniform_range_count <= ARRAY_SIZE(c->ranges));
    c->count = desc->uniform_range_count;
-   c->independent = desc->patchable;
+   c->builds++;
+   c->independent =
+      desc->patchable ||
+      base_groups_all_distinct(desc->base_groups, desc->uniform_range_count);
    memcpy(c->ranges, desc->uniform_ranges, c->count * sizeof(c->ranges[0]));
 }
 
@@ -656,6 +676,7 @@ fixture_init(struct patch_fixture *f, enum agx_chip chip)
    util_dynarray_init(&f->cmd.sparse_sites, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_sites, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_bos, NULL);
+   util_dynarray_init(&f->cmd.lazy_twin_border_uab_sets, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_minmax_uab_sets, NULL);
 
    f->ioto_bo = alloc_fake_bo(&f->dev.dev, 64 * 1024, AGX_BO_LOW_VA);
@@ -721,6 +742,7 @@ fixture_finish(struct patch_fixture *f)
    util_dynarray_fini(&f->cmd.lazy_twin_sites);
    util_dynarray_fini(&f->cmd.lazy_twin_refs);
    util_dynarray_fini(&f->cmd.lazy_twin_bos);
+   util_dynarray_fini(&f->cmd.lazy_twin_border_uab_sets);
    util_dynarray_fini(&f->cmd.lazy_twin_minmax_uab_sets);
    util_dynarray_fini(&f->cmd.alias_sites);
    util_dynarray_fini(&f->cmd.sparse_sites);
@@ -736,6 +758,68 @@ fixture_finish(struct patch_fixture *f)
    simple_mtx_destroy(&f->dev.dev.bo_mmap_lock);
    mtx_destroy(&f->inst.vk.debug_utils.callbacks_mutex);
    free_fake_bos();
+}
+
+/* Move a stream twice, with another stream's sites interleaved in the
+ * command buffer. The first merge folds a leading barrier, the second has
+ * to find both the original and the inherited sites after array growth. */
+static void
+test_nested_cdm_site_moves(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G17S);
+   struct hk_lazy_twin_ref *ref = hk_lazy_twin_ref_create(NULL);
+   CHECK(ref);
+
+   uint8_t bytes[3][HK_CS_SPACE_PADDING + 256] = {0};
+   struct hk_cs streams[3] = {0};
+   for (unsigned i = 0; i < ARRAY_SIZE(streams); i++) {
+      streams[i].cmd = &f->cmd;
+      streams[i].type = HK_CS_CDM;
+      streams[i].start = bytes[i];
+      streams[i].current = bytes[i] + 64;
+      streams[i].end = bytes[i] + sizeof(bytes[i]);
+   }
+   const size_t skip = AGX3_CDM_BARRIER_SIZE;
+   streams[0].strong_flush_end = streams[0].current;
+   streams[1].leading_barrier_end = bytes[1] + skip;
+
+   struct hk_lazy_twin_site site = {
+      .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT,
+      .ref = ref,
+      .needs_border = true,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(streams); i++) {
+      site.cs = &streams[i];
+      site.record = bytes[i] + 16;
+      hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &site);
+   }
+   site.cs = &streams[1];
+   site.record = bytes[1] + 32;
+   hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &site);
+   CHECK(hk_cs_merge_cdm(&streams[0], &streams[1]));
+   CHECK(streams[0].lazy_twin_sites == 3);
+
+   site.kind = HK_LAZY_TWIN_SITE_HAL300_PPP_FS;
+   site.cs = &f->gfx_cs;
+   site.record = f->gfx_cs.start;
+   for (unsigned i = 0; i < 64; i++)
+      hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &site);
+
+   uint8_t *dst = f->cs.current;
+   CHECK(hk_cs_merge_cdm(&f->cs, &streams[0]));
+   CHECK(f->cs.lazy_twin_sites == 3);
+   const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
+   CHECK(sites[0].cs == &f->cs && sites[0].record == dst + 16);
+   CHECK(sites[1].cs == &f->cs && sites[1].record == dst + 64 + 16 - skip);
+   CHECK(sites[2].cs == &streams[2] && sites[2].record == bytes[2] + 16);
+   CHECK(sites[3].cs == &f->cs && sites[3].record == dst + 64 + 32 - skip);
+   CHECK(sites[4].cs == &f->gfx_cs && sites[4].record == f->gfx_cs.start);
+
+   hk_lazy_twin_ref_unref(ref);
+   fixture_finish(f);
+   free(f);
 }
 
 static uint64_t
@@ -764,6 +848,7 @@ test_compute_end_to_end(enum agx_chip chip)
       HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_FLOAT);
 
    /* Reference eager compile with both border and minLod active. */
+   f->inst.drirc.performance.assume_border_emulation = true;
    p_atomic_set(&f->pdev.border_emulation, 1);
    p_atomic_set(&f->pdev.min_lod_emulation_mask, min_lod_2d_float);
    struct hk_api_shader *eager = compile_stage(
@@ -772,6 +857,7 @@ test_compute_end_to_end(enum agx_chip chip)
    const unsigned eager_instrs = hk_only_variant(eager)->b.info.stats.instrs;
 
    /* Compile with device flags = 0: must get fast non-emulating lazy twin. */
+   f->inst.drirc.performance.assume_border_emulation = false;
    p_atomic_set(&f->pdev.border_emulation, 0);
    p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
    struct hk_api_shader *cs_api = compile_stage(
@@ -808,43 +894,17 @@ test_compute_end_to_end(enum agx_chip chip)
       agx_workgroup(cs_s->b.info.workgroup_size[0],
                     cs_s->b.info.workgroup_size[1],
                     cs_s->b.info.workgroup_size[2]);
-   struct agx_ptr g18_ind_tmpl = {0};
    if (agx_chip_g17_m5(chip)) {
       hk_dispatch_m5_native(&f->cmd, &f->cs, cs_s, ind, wg);
    } else if (agx_chip_is_agx3d(chip)) {
-      /* Standalone fixture has no precompiled libagx_g18_indirect_launch
-       * helper; seed a 48-byte G18G indirect template (matching
-       * hk_g18_emit_indirect_launch()) and register its INDIRECT site. */
-      g18_ind_tmpl = hk_pool_alloc(&f->cmd, 48, 16);
-      CHECK(g18_ind_tmpl.cpu != NULL);
-      memcpy(g18_ind_tmpl.cpu, f->cs.start, 40);
-      uint32_t w0 = 0;
-      memcpy(&w0, g18_ind_tmpl.cpu, sizeof(w0));
-      w0 = util_cpu_to_le32(util_le32_to_cpu(w0) | UINT32_C(0x10000000));
-      memcpy(g18_ind_tmpl.cpu, &w0, sizeof(w0));
-      struct hk_lazy_twin_site ind_site = {
-         .kind = HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT,
-         .ref = cs_api->lazy_twin_ref,
-         .cs = &f->cs,
-         .record = g18_ind_tmpl.cpu,
-         .needs_border = cs_api->border_source != NULL,
-         .needs_minmax = cs_api->minmax_source != NULL,
-         .lod_bias_trigger_mask = cs_api->lod_bias_source ? cs_api->lod_bias_trigger_mask : 0,
-         .long_texel_trigger_mask = cs_api->long_texel_source ? cs_api->long_texel_trigger_mask : 0,
-         .min_lod_unemulated_mask =
-            cs_api->min_lod_source
-               ? (cs_api->min_lod_candidate_mask &
-                  ~cs_api->min_lod_emulated_mask)
-               : 0,
-         .root_gpu = f->cmd.state.cs.descriptors.uploaded_root.gpu,
-         .root_cpu = f->cmd.state.cs.descriptors.uploaded_root.cpu,
-         .root_size = f->cmd.state.cs.descriptors.uploaded_root_size,
-         .comp = {
-            .local_size = {wg.x, wg.y, wg.z},
-            .cdm_mode = (uint8_t)ind.mode,
-         },
-      };
-      hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &ind_site);
+      hk_dispatch_g17g_native(&f->cmd, &f->cs, cs_s, ind, wg);
+      CHECK(!f->cs.g18_dispatch_sealed);
+      CHECK(f->cs.stats.cmds == 3);
+      CHECK((f->cs.g18_compute_resources.flags & ((1u << 0) | (1u << 3))) ==
+            ((1u << 0) | (1u << 3)));
+      CHECK(f->cs.g18_compute_resources.local_size[0] == 0 &&
+            f->cs.g18_compute_resources.local_size[1] == 0 &&
+            f->cs.g18_compute_resources.local_size[2] == 0);
    } else if (agx_chip_native_agx3(chip)) {
       hk_dispatch_g17p_native(&f->cmd, &f->cs, cs_s, ind, wg);
    } else {
@@ -900,6 +960,8 @@ test_compute_end_to_end(enum agx_chip chip)
 
    /* Simulate vkCreateSampler(CUSTOM_BORDER) AFTER CB recording. */
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
          VK_SUCCESS);
    CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 1);
@@ -968,6 +1030,9 @@ test_compute_end_to_end(enum agx_chip chip)
             hk_only_variant(resolved)->only_linked->b.nr_gprs);
       CHECK((f->cs.g18_compute_resources.flags & ((1u << 0) | (1u << 3))) ==
             ((1u << 0) | (1u << 3)));
+      CHECK(f->cs.g18_compute_resources.local_size[0] == 0 &&
+            f->cs.g18_compute_resources.local_size[1] == 0 &&
+            f->cs.g18_compute_resources.local_size[2] == 0);
    }
 
    fprintf(stderr,
@@ -996,6 +1061,7 @@ test_graphics_vs_fs_patching(enum agx_chip chip)
       HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_FLOAT);
 
    /* Reference eager compiles. */
+   f->inst.drirc.performance.assume_border_emulation = true;
    p_atomic_set(&f->pdev.border_emulation, 1);
    p_atomic_set(&f->pdev.min_lod_emulation_mask, min_lod_2d_float);
    struct hk_api_shader *vs_eager = compile_stage(
@@ -1010,6 +1076,7 @@ test_graphics_vs_fs_patching(enum agx_chip chip)
       hk_fs_variant(fs_eager, 1)->b.info.stats.instrs;
 
    /* Compile VS & FS with device flags = 0 -> fast non-emulating twins. */
+   f->inst.drirc.performance.assume_border_emulation = false;
    p_atomic_set(&f->pdev.border_emulation, 0);
    p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
    struct hk_api_shader *vs_api = compile_stage(
@@ -1293,6 +1360,8 @@ test_edge_cases_g17p(void)
    memcpy(sim_rec_snapshot, sim_site->record, sizeof(sim_rec_snapshot));
    const uint32_t sim_gen = p_atomic_read(&f->cmd.pack_gen);
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    p_atomic_set(&f->pdev.min_lod_emulation_mask,
                 HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_FLOAT));
    struct vk_command_buffer *cmd_vk = &f->cmd.vk;
@@ -1305,6 +1374,7 @@ test_edge_cases_g17p(void)
    /* 2c. Test cross-CB and cross-queue pending host-wait tracking forces full
     * patch until the host-wait submission's timeline point is signalled. */
    p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, 0);
    p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
    hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
    f->cs.lazy_twin_sites = 0;
@@ -1345,6 +1415,8 @@ test_edge_cases_g17p(void)
 
    /* Patching after shader destruction must skip cleanly with zero UAF. */
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
          VK_SUCCESS);
 
@@ -1473,6 +1545,8 @@ test_agx3_no_helper_scratch(enum agx_chip chip)
    hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &fs_site);
 
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    struct vk_command_buffer *cmd_vk = &f->cmd.vk;
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
          VK_SUCCESS);
@@ -1631,6 +1705,8 @@ test_compute_workgroup_split_mismatch(enum agx_chip chip)
    /* Flip border_emulation, resolve the twin, and disqualify workgroup
     * splitting on it before submit-time patching. */
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    struct hk_api_shader *twin_unsplit =
       hk_resolve_emulation_twin(&f->dev, cs_split, false);
    CHECK(twin_unsplit != NULL && twin_unsplit != cs_split);
@@ -1660,6 +1736,7 @@ test_compute_workgroup_split_mismatch(enum agx_chip chip)
    f->cmd.g17p_cs_fast.valid = false;
    f->cmd.g17p_cs_cache.valid = false;
    p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, 0);
    p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
 
    struct hk_api_shader *cs_unsplit = compile_stage(
@@ -1690,6 +1767,8 @@ test_compute_workgroup_split_mismatch(enum agx_chip chip)
    }
 
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    struct hk_api_shader *twin_split =
       hk_resolve_emulation_twin(&f->dev, cs_unsplit, false);
    CHECK(twin_split != NULL && twin_split != cs_unsplit);
@@ -2225,9 +2304,9 @@ test_agx3_fs_lazy_twin_site_fresh_root_after_rebind(enum agx_chip chip,
    CHECK(gfx->fs_root == r1 && gfx->lazy_fs_root_gpu == r1);
 
    /* Find the active FS launch slot. */
-   struct hk_g17p_launch *fs_launch = NULL;
+   struct hk_ioto_launch *fs_launch = NULL;
    for (unsigned s = 0; s < ARRAY_SIZE(gfx->g17p_launch[1]); ++s) {
-      if (hk_g17p_launch_slot_valid(gfx, 1, s)) {
+      if (hk_ioto_launch_slot_valid(gfx, 1, s)) {
          fs_launch = &gfx->g17p_launch[1][s];
          break;
       }
@@ -2509,6 +2588,8 @@ test_agx3_ray_query_twin_uniforms(enum agx_chip chip)
 
    memset(captured, 0, sizeof(captured));
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    const uint32_t main_offset = f->cmd.uploader.main.offset;
    struct vk_command_buffer *cmd_vk = &f->cmd.vk;
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
@@ -2517,11 +2598,13 @@ test_agx3_ray_query_twin_uniforms(enum agx_chip chip)
    CHECK(f->cmd.uploader.main.offset == main_offset);
 
    const uint64_t heaps = f->dev.rodata.indexed_heap_pointers;
-   /* Each stage has a block of its own, in halves 0..167. */
+   /* Each stage has a block of its own, in halves 0..39. */
    const struct agx3_ioto_uniform_range *vs_rq = &recorded_vs.ranges[0];
    const struct agx3_ioto_uniform_range *fs_rq = &recorded_fs.ranges[0];
-   CHECK(vs_rq->start_halfs == 0 && vs_rq->size_halfs == 168);
-   CHECK(fs_rq->start_halfs == 0 && fs_rq->size_halfs == 168);
+   CHECK(vs_rq->start_halfs == 0 &&
+         vs_rq->size_halfs == HK_NATIVE_QUERY_STATE_HALFS);
+   CHECK(fs_rq->start_halfs == 0 &&
+         fs_rq->size_halfs == HK_NATIVE_QUERY_STATE_HALFS);
    CHECK(vs_rq->address != fs_rq->address);
    check_twin_loads(&recorded_vs, &captured[0], "vertex ray query block",
                     vs_rq->address);
@@ -2633,13 +2716,16 @@ test_agx3_compute_ray_query_twin_uniforms(enum agx_chip chip)
       CHECK(sites[i].kind == (i == INDIRECT
                                  ? HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT
                                  : HK_LAZY_TWIN_SITE_AGX3_CDM_DIRECT));
-      CHECK(blocks[i].start_halfs == 0 && blocks[i].size_halfs == 168);
+      CHECK(blocks[i].start_halfs == 0 &&
+            blocks[i].size_halfs == HK_NATIVE_QUERY_STATE_HALFS);
       for (unsigned j = 0; j < i; ++j)
          CHECK(blocks[i].address != blocks[j].address);
       recorded_va[i] = decode_agx3_cdm_program_va(sites[i].record);
    }
 
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    /* Compiling the twin also builds launch templates for it, without a ray
     * query block. Get that done before capturing what the patch builds. */
    CHECK(hk_resolve_emulation_twin(&f->dev, api, false) != api);
@@ -2895,6 +2981,8 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
 
    memset(captured, 0, sizeof(captured));
    p_atomic_set(&f->pdev.border_emulation, 1);
+   p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    struct vk_command_buffer *cmd_vk = &f->cmd.vk;
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
          VK_SUCCESS);
@@ -2938,9 +3026,12 @@ test_agx3_epilog_twin_uniforms(enum agx_chip chip, enum epilog_uniforms mode)
 /* A vertex shader that needs every uniform range a launch can have: the ray
  * query block, an attribute's base and clamp, the first vertex, the draw ID,
  * a texture, root data at a run time offset, constants that are no immediates,
- * and all uniform DMA spans, each of a buffer that ends inside it. */
+ * and as many uniform DMA spans as have two ranges, each of a buffer that ends
+ * inside it. */
+#define SHORT_UBOS (AGX3_UNIFORM_DMA_MAX_RANGES / 2)
+
 static nir_shader *
-build_twenty_range_vertex_shader(void)
+build_all_ranges_vertex_shader(void)
 {
    nir_shader *nir = build_sampled_2d_vertex_shader();
    nir_intrinsic_instr *store = final_store(nir);
@@ -2962,7 +3053,7 @@ build_twenty_range_vertex_shader(void)
       hk_ubo_addr_format(vk_robustness_disabled.uniform_buffers);
    const unsigned comps = nir_address_format_num_components(fmt);
    const unsigned bits = nir_address_format_bit_size(fmt);
-   for (unsigned i = 0; i < AGX3_UNIFORM_DMA_MAX_SPANS; ++i) {
+   for (unsigned i = 0; i < SHORT_UBOS; ++i) {
       nir_def *desc = nir_load_vulkan_descriptor(
          &b, comps, bits,
          nir_vulkan_resource_index(
@@ -2970,10 +3061,11 @@ build_twenty_range_vertex_shader(void)
             .desc_type = nir_descriptor_type_uniform_buffer),
          .desc_type = nir_descriptor_type_uniform_buffer);
       nir_deref_instr *base = nir_build_deref_cast(
-         &b, desc, nir_var_mem_ubo, glsl_vec4_type(), 16);
-      for (unsigned v = 0; v < 3; ++v) {
-         pos = nir_fadd(&b, pos, nir_load_deref(
-            &b, nir_build_deref_ptr_as_array(&b, base, nir_imm_int(&b, v))));
+         &b, desc, nir_var_mem_ubo, glsl_float_type(), 4);
+      for (unsigned v = 0; v < 2; ++v) {
+         nir_def *val = nir_load_deref(
+            &b, nir_build_deref_ptr_as_array(&b, base, nir_imm_int(&b, v)));
+         pos = nir_fadd(&b, pos, nir_vec4(&b, val, val, val, val));
       }
    }
    nir_src_rewrite(&store->src[1], pos);
@@ -3003,18 +3095,18 @@ create_dynamic_ubo_layout(struct hk_physical_device *pdev, unsigned count)
 
 #define SHORT_UBO_ADDRESS UINT64_C(0x76000000)
 
-/* Bind buffers of one vec4 with the given distance between them. */
+/* Bind buffers of one float with the given distance between them. */
 static void
 bind_short_ubos(struct patch_fixture *f, uint64_t distance)
 {
    struct hk_graphics_state *gfx = &f->cmd.state.gfx;
-   for (unsigned i = 0; i < AGX3_UNIFORM_DMA_MAX_SPANS; ++i) {
+   for (unsigned i = 0; i < SHORT_UBOS; ++i) {
       gfx->descriptors.root.dynamic_buffers[i] = (struct hk_buffer_address){
          .base_addr = SHORT_UBO_ADDRESS + i * distance,
-         .size = 16,
+         .size = 4,
       };
    }
-   gfx->descriptors.dynamic_buffer_end = AGX3_UNIFORM_DMA_MAX_SPANS;
+   gfx->descriptors.dynamic_buffer_end = SHORT_UBOS;
    hk_root_mark_dirty(&gfx->descriptors);
    gfx->root =
       hk_cmd_buffer_upload_root(&f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
@@ -3023,7 +3115,7 @@ bind_short_ubos(struct patch_fixture *f, uint64_t distance)
 }
 
 static void
-test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
+test_agx3_all_ranges_ray_query_vertex(enum agx_chip chip)
 {
    struct patch_fixture *f = calloc(1, sizeof(*f));
    CHECK(f);
@@ -3034,7 +3126,7 @@ test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
       &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
       VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
    struct hk_descriptor_set_layout *ubo_layout =
-      create_dynamic_ubo_layout(&f->pdev, AGX3_UNIFORM_DMA_MAX_SPANS);
+      create_dynamic_ubo_layout(&f->pdev, SHORT_UBOS);
    struct vk_descriptor_set_layout *layouts[2] = {&late_layout->vk,
                                                   &ubo_layout->vk};
 
@@ -3042,13 +3134,13 @@ test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
    p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
    struct hk_api_shader *vs_api =
       compile_stage(&f->dev, MESA_SHADER_VERTEX,
-                    build_twenty_range_vertex_shader(), 2, layouts);
+                    build_all_ranges_vertex_shader(), 2, layouts);
    CHECK(vs_api->late_desc_lazy_twin && vs_api->border_source);
    struct hk_shader *hw_vs = &vs_api->variants[HK_VS_VARIANT_HW];
    CHECK(hw_vs->info.agx3_gen1_fragment_rq);
    CHECK(hw_vs->info.agx3_indexed_sampler_valid);
    CHECK(hw_vs->b.info.rodata.size_16 != 0);
-   CHECK(hw_vs->b.info.agx3_uniform_dma_count == AGX3_UNIFORM_DMA_MAX_SPANS);
+   CHECK(hw_vs->b.info.agx3_uniform_dma_count == SHORT_UBOS);
    /* The budget counts the block and a hoisted preamble as one range. */
    CHECK(!hw_vs->b.info.agx3_preamble_hoistable);
 
@@ -3056,7 +3148,8 @@ test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
       .prolog = {
          .attribs[0] = {.format = PIPE_FORMAT_R32G32B32A32_FLOAT, .stride = 16},
          .hw = true,
-         .uniform_base = AGX_ABI_G17P_TEXTURE_POINTER_HALFS + 168,
+         .uniform_base =
+            AGX_ABI_G17P_TEXTURE_POINTER_HALFS + HK_NATIVE_QUERY_STATE_HALFS,
       },
    };
    BITSET_COPY(vs_key.prolog.component_mask,
@@ -3072,18 +3165,20 @@ test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
    gfx->fast_link_vs.valid = true;
    gfx->draw_params = UINT64_C(0x73000000);
    gfx->draw_id_ptr = UINT64_C(0x74000000);
+   struct hk_descriptor_set uab_set = {0};
+   gfx->descriptors.sets[0] = &uab_set;
    gfx->descriptors.root.sets[0] = UINT64_C(0x75000000);
    gfx->descriptors.uab_sets_mask = BITFIELD_BIT(0);
    bind_short_ubos(f, 0x400);
 
    memset(captured, 0, sizeof(captured));
    if (!hk_upload_usc_words(&f->cmd, hw_vs, linked_vs)) {
-      fprintf(stderr, "FAIL: a vertex program with 20 uniform ranges is "
-                      "refused\n");
+      fprintf(stderr, "FAIL: a vertex program with %u uniform ranges is "
+                      "refused\n", HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
       abort();
    }
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
-   CHECK(captured[0].count == 20);
+   CHECK(captured[0].count == HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
    const struct captured_ranges recorded = captured[0];
    const uint64_t root = gfx->root;
 
@@ -3098,17 +3193,45 @@ test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
                                  HK_LAZY_TWIN_SITE_AGX3_VDM_VS, vs_rec,
                                  &vdm_key);
 
-   /* Buffers that keep moving against each other end up with a loader that
-    * has a base for each range. */
-   for (unsigned i = 1; i < 8 && !captured[0].independent; ++i) {
+   /* With lockstep base_groups, independent buffers already receive distinct
+    * base groups on the initial draw so moving them against each other reuses
+    * that single loader with zero extra builds. */
+   CHECK(captured[0].independent);
+   const unsigned builds_before_drift = captured[0].builds;
+   for (unsigned i = 1; i < 8; ++i) {
       bind_short_ubos(f, 0x400 + 0x40 * i);
       CHECK(hk_upload_usc_words(&f->cmd, hw_vs, linked_vs) != 0);
-      CHECK(captured[0].count == 20);
+      CHECK(captured[0].count == HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
    }
+   CHECK(captured[0].builds == builds_before_drift);
+
+   /* Also verify that a 64-range all-independent loader still fits when high
+    * VAs (hi >= 128) widen short LDIMMs. */
+   for (unsigned i = 0; i < SHORT_UBOS; ++i) {
+      gfx->descriptors.root.dynamic_buffers[i] = (struct hk_buffer_address){
+         .base_addr = (UINT64_C(0x90) << 32) + SHORT_UBO_ADDRESS + i * 0x400,
+         .size = 4,
+      };
+   }
+   gfx->descriptors.dynamic_buffer_end = SHORT_UBOS;
+   hk_root_mark_dirty(&gfx->descriptors);
+   gfx->root =
+      hk_cmd_buffer_upload_root(&f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   CHECK(gfx->root != 0);
+   hk_root_mark_clean(&gfx->descriptors);
+   gfx->draw_params = (UINT64_C(0x91) << 32) | UINT64_C(0x73000000);
+   gfx->draw_id_ptr = (UINT64_C(0x92) << 32) | UINT64_C(0x74000000);
+   CHECK(hk_upload_usc_words(&f->cmd, hw_vs, linked_vs) != 0);
+   CHECK(captured[0].count == HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
    CHECK(captured[0].independent);
+   gfx->draw_params = UINT64_C(0x73000000);
+   gfx->draw_id_ptr = UINT64_C(0x74000000);
 
    memset(captured, 0, sizeof(captured));
    p_atomic_set(&f->pdev.border_emulation, 1);
+   __atomic_store_n(&uab_set.border_sampler_flags, HK_BORDER_SAMPLER_CUSTOM,
+                    __ATOMIC_RELEASE);
+   p_atomic_inc(&f->pdev.border_desc_update_gen);
    struct vk_command_buffer *cmd_vk = &f->cmd.vk;
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
          VK_SUCCESS);
@@ -3123,14 +3246,14 @@ test_agx3_twenty_range_ray_query_vertex(enum agx_chip chip)
    check_twin_loads(&recorded, &captured[0], "draw parameters",
                     gfx->draw_params);
    check_twin_loads(&recorded, &captured[0], "draw ID", gfx->draw_id_ptr);
-   for (unsigned i = 0; i < AGX3_UNIFORM_DMA_MAX_SPANS; ++i) {
+   for (unsigned i = 0; i < SHORT_UBOS; ++i) {
       check_twin_loads(&recorded, &captured[0], "uniform buffers",
                        SHORT_UBO_ADDRESS + i * 0x400);
    }
    /* With the zero tails of the buffers. */
-   CHECK(captured[0].count == 20);
-   fprintf(stderr, "chip %u ray query vertex program with 20 uniform ranges "
-                   "OK\n", chip);
+   CHECK(captured[0].count == HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
+   fprintf(stderr, "chip %u ray query vertex program with %u uniform ranges "
+                   "OK\n", chip, HK_AGX3_G17P_GRAPHICS_MAX_RANGES);
 
    hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
    free(ubo_layout);
@@ -3626,7 +3749,7 @@ build_plain_fullscreen_vs(void)
 }
 
 static nir_shader *
-build_fs2cs_sampled_and_tbuf_fs(void)
+build_fs2cs_sampled_and_tbuf_fs(bool two_rt)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_FRAGMENT, &agx_nir_options, "fs2cs late lazy fs");
@@ -3654,6 +3777,13 @@ build_fs2cs_sampled_and_tbuf_fs(void)
    nir_variable *out =
       nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "col");
    out->data.location = FRAG_RESULT_DATA0;
+
+   nir_variable *out1 = NULL;
+   if (two_rt) {
+      out1 = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(),
+                                 "col1");
+      out1->data.location = FRAG_RESULT_DATA1;
+   }
 
    nir_def *uv = nir_load_var(&b, uv_in);
    nir_deref_instr *tex_deref = nir_build_deref_var(&b, tex);
@@ -3683,6 +3813,8 @@ build_fs2cs_sampled_and_tbuf_fs(void)
 
    nir_def *sum = nir_fadd(&b, &smp->def, nir_u2f32(&b, &txf->def));
    nir_store_var(&b, out, sum, 0xf);
+   if (out1)
+      nir_store_var(&b, out1, nir_fmul_imm(&b, sum, 0.5f), 0xf);
    nir_shader_gather_info(b.shader, b.impl);
    return b.shader;
 }
@@ -3729,9 +3861,11 @@ create_late_sampler_and_tbuf_layout(struct hk_physical_device *pdev)
 }
 
 static void
-test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
-                                              enum hk_fs2cs_block_fmt block_fmt)
+test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(
+   enum agx_chip chip, enum hk_fs2cs_block_fmt block_fmt,
+   enum hk_fs2cs_block_fmt block_fmt1)
 {
+   const bool two_rt = block_fmt1 != HK_FS2CS_BLOCK_NONE;
    struct patch_fixture *f = calloc(1, sizeof(*f));
    CHECK(f);
    fixture_init(f, chip);
@@ -3754,12 +3888,14 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
                     layouts);
    struct hk_api_shader *fs_api =
       compile_stage(&f->dev, MESA_SHADER_FRAGMENT,
-                    build_fs2cs_sampled_and_tbuf_fs(), 1, layouts);
+                    build_fs2cs_sampled_and_tbuf_fs(two_rt), 1, layouts);
+   const bool agx2 = agx_chip_is_agx2(chip);
    CHECK(!vs_api->late_desc_lazy_twin && vs_api->lazy_twin_ref == NULL);
    CHECK(fs_api->late_desc_lazy_twin && fs_api->lazy_twin_ref != NULL);
    CHECK(fs_api->border_source != NULL);
    CHECK(fs_api->min_lod_source != NULL);
-   CHECK(fs_api->long_texel_source != NULL);
+   if (!agx2)
+      CHECK(fs_api->long_texel_source != NULL);
    CHECK(vs_api->variants[HK_VS_VARIANT_HW].fs2cs_nir != NULL);
    CHECK(fs_api->variants[0].fs2cs_nir != NULL);
 
@@ -3778,22 +3914,38 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
    key.fs_id = fs_s->fs2cs_id;
    key.num_verts = 3;
    key.topology = HK_FS2CS_TOPO_TRI_LIST;
-   key.rt_count = 1;
+   key.rt_count = two_rt ? 2 : 1;
    key.pbe_set = 1;
    key.block_fmt = (uint8_t)block_fmt;
+   key.block_fmt1 = (uint8_t)block_fmt1;
    key.rts[0].base_type = HK_FS2CS_RT_FLOAT;
    key.rts[0].clamp_mode =
-      block_fmt == HK_FS2CS_BLOCK_F16_4 ? HK_FS2CS_CLAMP_NONE
-                                        : HK_FS2CS_CLAMP_UNORM;
+      (block_fmt == HK_FS2CS_BLOCK_F16_4 ||
+       block_fmt == HK_FS2CS_BLOCK_RG11B10F)
+         ? HK_FS2CS_CLAMP_NONE
+         : HK_FS2CS_CLAMP_UNORM;
    key.rts[0].write_mask = 0xf;
    key.rts[0].fs_loc = 0;
+   if (two_rt) {
+      key.rts[1].base_type = HK_FS2CS_RT_FLOAT;
+      key.rts[1].clamp_mode =
+         (block_fmt1 == HK_FS2CS_BLOCK_F16_4 ||
+          block_fmt1 == HK_FS2CS_BLOCK_F16_1 ||
+          block_fmt1 == HK_FS2CS_BLOCK_RG11B10F)
+            ? HK_FS2CS_CLAMP_NONE
+            : HK_FS2CS_CLAMP_UNORM;
+      key.rts[1].write_mask = 0xf;
+      key.rts[1].fs_loc = 1;
+   }
 
    struct hk_shader *fs2cs_cs =
       hk_fs2cs_get_or_compile(&f->dev, vs_s, fs_s, &key, NULL);
    CHECK(fs2cs_cs != NULL && fs2cs_cs->only_linked != NULL);
-   if (block_fmt != HK_FS2CS_BLOCK_NONE)
-      CHECK(fs2cs_cs->b.info.imageblock_stride ==
-            hk_fs2cs_block_fmt_stride_B(block_fmt));
+   if (hk_fs2cs_key_uses_block_store(&key)) {
+      uint8_t expected_stride = 0;
+      CHECK(hk_fs2cs_block_layout(&key, NULL, &expected_stride));
+      CHECK(fs2cs_cs->b.info.imageblock_stride == expected_stride);
+   }
 
    struct agx_ptr root_alloc =
       hk_pool_alloc(&f->cmd, sizeof(struct hk_root_descriptor_table), 64);
@@ -3808,7 +3960,11 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
    void *record = NULL;
    const uint32_t tiles_x = 8, tiles_y = 8;
    const uint32_t wg_sz = block_fmt != HK_FS2CS_BLOCK_NONE ? 16 : 8;
-   if (agx_chip_hal300_path(chip)) {
+   if (agx2) {
+      CHECK(hk_fs2cs_dispatch_agx2(&f->cmd, &f->cs, fs2cs_cs, root_alloc.gpu,
+                                   tiles_x, tiles_y, wg_sz, &record));
+      CHECK(record != NULL && record == f->cs.last_agx2_cdm_launch);
+   } else if (agx_chip_hal300_path(chip)) {
       CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
                                  root_alloc.gpu, tiles_x, tiles_y, wg_sz,
                                  &record));
@@ -3856,12 +4012,16 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
                                     struct hk_lazy_twin_site) == 1);
    CHECK(f->cs.lazy_twin_sites == 1);
    CHECK(f->cmd.lazy_twin_needs_border);
-   CHECK(f->cmd.lazy_twin_long_texel_mask == HK_LONG_TEXEL_SAMPLED);
+   if (!agx2)
+      CHECK(f->cmd.lazy_twin_long_texel_mask == HK_LONG_TEXEL_SAMPLED);
    CHECK((f->cmd.lazy_twin_min_lod_mask & min_lod_mask) == min_lod_mask);
 
+   const size_t rec_sz = agx2 ? 32u : AGX3_CDM_DIRECT_LAUNCH_SIZE;
    uint8_t before[AGX3_CDM_DIRECT_LAUNCH_SIZE];
-   memcpy(before, record, sizeof(before));
-   const uint64_t va_before = decode_agx3_cdm_program_va(before);
+   memcpy(before, record, rec_sz);
+   const uint64_t va_before =
+      agx2 ? (uint64_t)((const uint32_t *)before)[1]
+           : decode_agx3_cdm_program_va(before);
    CHECK(va_before != 0);
 
    /* 1. Fast path: submitting before any emulation flag activates is a no-op. */
@@ -3871,38 +4031,43 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
          VK_SUCCESS);
    CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0);
    CHECK(f->cmd.lazy_twin_bos.size == 0);
-   CHECK(memcmp(before, record, sizeof(before)) == 0);
+   CHECK(memcmp(before, record, rec_sz) == 0);
 
-   /* 2. A long storage view AFTER vkEndCommandBuffer() does not concern the
-    * fragment shader's fetch. A long sampled one patches the FS2CS CDM dispatch
-    * to the long-texel promoted twin cleanly. */
-   p_atomic_set(&f->pdev.long_texel_buffer, HK_LONG_TEXEL_STORAGE);
-   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
-         VK_SUCCESS);
-   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0);
-   CHECK(memcmp(before, record, sizeof(before)) == 0);
-   p_atomic_set(&f->pdev.long_texel_buffer, HK_LONG_TEXEL_MASK);
-   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
-         VK_SUCCESS);
-   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_long_texel_mask) ==
-         HK_LONG_TEXEL_SAMPLED);
-   CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 0);
-   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
-   CHECK(f->cmd.lazy_twin_bos.size > 0);
-   uint8_t after_long[AGX3_CDM_DIRECT_LAUNCH_SIZE];
-   memcpy(after_long, record, sizeof(after_long));
-   const uint64_t va_long = decode_agx3_cdm_program_va(after_long);
-   CHECK(va_long != 0 && va_long != va_before);
+   /* 2. On AGX3, a long storage view AFTER vkEndCommandBuffer() does not
+    * concern the fragment shader's fetch, while a long sampled view patches
+    * the FS2CS CDM dispatch to the long-texel promoted twin cleanly. */
+   uint64_t va_long = va_before;
+   uint32_t expected_gen = gen0;
+   if (!agx2) {
+      p_atomic_set(&f->pdev.long_texel_buffer, HK_LONG_TEXEL_STORAGE);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0);
+      CHECK(memcmp(before, record, rec_sz) == 0);
+      p_atomic_set(&f->pdev.long_texel_buffer, HK_LONG_TEXEL_MASK);
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_long_texel_mask) ==
+            HK_LONG_TEXEL_SAMPLED);
+      CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 0);
+      expected_gen = gen0 + 1;
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == expected_gen);
+      CHECK(f->cmd.lazy_twin_bos.size > 0);
+      uint8_t after_long[AGX3_CDM_DIRECT_LAUNCH_SIZE];
+      memcpy(after_long, record, rec_sz);
+      va_long = decode_agx3_cdm_program_va(after_long);
+      CHECK(va_long != 0 && va_long != va_before);
 
-   /* Idempotent repeat submit. */
-   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
-         VK_SUCCESS);
-   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 1);
-   CHECK(memcmp(after_long, record, sizeof(after_long)) == 0);
+      /* Idempotent repeat submit. */
+      CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&f->cmd.pack_gen) == expected_gen);
+      CHECK(memcmp(after_long, record, rec_sz) == 0);
+   }
 
    /* 3. Flip border_emulation + min_lod_emulation_mask later: upgrades the
-    * already-patched FS2CS site (exercising nir_tex_src_lod_bias_min_agx
-    * lowering in hk_nir_fs2cs.c end-to-end!). */
+    * FS2CS site (exercising nir_tex_src_lod_bias_min_agx lowering in
+    * hk_nir_fs2cs.c end-to-end on both AGX2 and AGX3!). */
    p_atomic_set(&f->pdev.border_emulation, 1);
    p_atomic_set(&f->pdev.min_lod_emulation_mask, min_lod_mask);
    CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
@@ -3910,18 +4075,45 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
    CHECK(p_atomic_read(&f->cmd.lazy_twin_patched_border) == 1);
    CHECK((p_atomic_read(&f->cmd.lazy_twin_patched_min_lod_mask) &
           min_lod_mask) == min_lod_mask);
-   CHECK(p_atomic_read(&f->cmd.pack_gen) == gen0 + 2);
-   const uint64_t va_full = decode_agx3_cdm_program_va(record);
-   CHECK(va_full != 0 && va_full != va_long && va_full != va_before);
+   expected_gen++;
+   CHECK(p_atomic_read(&f->cmd.pack_gen) == expected_gen);
+   CHECK(f->cmd.lazy_twin_bos.size > 0);
+   uint8_t after_full[AGX3_CDM_DIRECT_LAUNCH_SIZE];
+   memcpy(after_full, record, rec_sz);
+   const uint64_t va_full =
+      agx2 ? (uint64_t)((const uint32_t *)after_full)[1]
+           : decode_agx3_cdm_program_va(after_full);
+   CHECK(va_full != 0 && va_full != va_before &&
+         (agx2 || va_full != va_long));
+
+   /* Idempotent repeat submit after full patch. */
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, false) ==
+         VK_SUCCESS);
+   CHECK(p_atomic_read(&f->cmd.pack_gen) == expected_gen);
+   CHECK(memcmp(after_full, record, rec_sz) == 0);
+
+   if (agx2) {
+      /* Negative guard: AGX2 FS2CS dst_read without raw_tex_desc must fail
+       * closed in hk_patch_fs2cs_lazy_twin_site(). */
+      struct hk_lazy_twin_site bad_site = site;
+      bad_site.fs2cs.key.needs_dst_read = 1;
+      bad_site.fs2cs.key.raw_tex_desc = 0;
+      struct hk_lazy_twin_patch_alloc bad_alloc = {
+         .dev = &f->dev,
+         .cmd = &f->cmd,
+      };
+      struct hk_lazy_twin_staged_patch bad_out = {0};
+      CHECK(!hk_patch_fs2cs_lazy_twin_site(&f->dev, &bad_alloc, &bad_site,
+                                           vs_api, fs_api, &bad_out));
+   }
 
    /* 4. Stream move/retarget helper updates HK_LAZY_TWIN_SITE_FS2CS too. */
    uint8_t moved_buf[256] = {0};
    struct hk_cs dst_cs = {0};
    const size_t rec_off = (uint8_t *)record - (uint8_t *)f->cs.start;
-   memcpy(moved_buf, (uint8_t *)f->cs.start + rec_off, sizeof(before));
-   hk_cmd_buffer_move_lazy_twin_sites(&f->cmd, &f->cs, &dst_cs,
-                                      f->cs.start, f->cs.current,
-                                      moved_buf, rec_off);
+   memcpy(moved_buf, (uint8_t *)f->cs.start + rec_off, rec_sz);
+   hk_cmd_buffer_move_lazy_twin_sites(&dst_cs, &f->cs, moved_buf,
+                                      rec_off + rec_sz, rec_off);
    struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
    CHECK(sites[0].cs == &dst_cs && sites[0].record == moved_buf);
 
@@ -3932,6 +4124,165 @@ test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
    hk_fs2cs_cache_finish(&f->dev);
    fixture_finish(f);
    free(f);
+}
+
+static void
+test_fs2cs_block_store_lazy_twin_cap_crossing(
+   enum agx_chip chip, enum hk_fs2cs_block_fmt block_fmt,
+   enum hk_fs2cs_block_fmt block_fmt1, bool force_full)
+{
+   const bool two_rt = block_fmt1 != HK_FS2CS_BLOCK_NONE;
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   fixture_init(f, chip);
+   hk_fs2cs_cache_init(&f->dev);
+
+   struct hk_descriptor_set_layout *late_layout =
+      create_late_sampler_and_tbuf_layout(&f->pdev);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.minmax_emulation, 0);
+   p_atomic_set(&f->pdev.lod_bias_emulation, 0);
+   p_atomic_set(&f->pdev.long_texel_buffer, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX, build_plain_fullscreen_vs(), 1,
+                    layouts);
+   struct hk_api_shader *fs_api =
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT,
+                    build_fs2cs_sampled_and_tbuf_fs(two_rt), 1, layouts);
+   struct hk_shader *vs_s = &vs_api->variants[HK_VS_VARIANT_HW];
+   struct hk_shader *fs_s = &fs_api->variants[0];
+   CHECK(vs_s->fs2cs_nir != NULL && fs_s->fs2cs_nir != NULL);
+
+   struct hk_fs2cs_key key = {0};
+   key.vs_id = vs_s->fs2cs_id;
+   key.fs_id = fs_s->fs2cs_id;
+   key.num_verts = 3;
+   key.topology = HK_FS2CS_TOPO_TRI_LIST;
+   key.rt_count = two_rt ? 2 : 1;
+   key.pbe_set = 1;
+   key.block_fmt = (uint8_t)block_fmt;
+   key.block_fmt1 = (uint8_t)block_fmt1;
+   key.no_compute_cprog = agx_chip_native_g15(chip) ? 1 : 0;
+   key.rts[0].base_type = HK_FS2CS_RT_FLOAT;
+   key.rts[0].clamp_mode = HK_FS2CS_CLAMP_NONE;
+   key.rts[0].write_mask = 0xf;
+   key.rts[0].fs_loc = 0;
+   if (two_rt) {
+      key.rts[1].base_type = HK_FS2CS_RT_FLOAT;
+      key.rts[1].clamp_mode = HK_FS2CS_CLAMP_NONE;
+      key.rts[1].write_mask = 0xf;
+      key.rts[1].fs_loc = 1;
+   }
+
+   struct hk_shader *fs2cs_cs =
+      hk_fs2cs_get_or_compile(&f->dev, vs_s, fs_s, &key, NULL);
+   CHECK(fs2cs_cs != NULL && fs2cs_cs->only_linked != NULL);
+
+   struct agx_ptr root_alloc =
+      hk_pool_alloc(&f->cmd, sizeof(struct hk_root_descriptor_table), 64);
+   CHECK(root_alloc.cpu && root_alloc.gpu);
+   struct hk_root_descriptor_table root_copy = {0};
+   root_copy.root_desc_addr = root_alloc.gpu;
+   root_copy.sets[0] = UINT64_C(0x75000000);
+   root_copy.sets[1] = UINT64_C(0x76000000);
+   root_copy.draw.geometry_params = UINT64_C(0x77000000);
+   memcpy(root_alloc.cpu, &root_copy, sizeof(root_copy));
+
+   void *record = NULL;
+   const uint32_t tiles_x = 8, tiles_y = 8, wg_sz = 16;
+   CHECK(hk_fs2cs_dispatch_g17p(&f->cmd, &f->cs, fs2cs_cs, &root_copy,
+                                root_alloc.gpu, tiles_x, tiles_y, wg_sz,
+                                &record));
+   CHECK(record != NULL);
+
+   struct hk_lazy_twin_ref *vs_ref = hk_api_shader_get_lazy_twin_ref(vs_api);
+   struct hk_lazy_twin_ref *fs_ref = hk_api_shader_get_lazy_twin_ref(fs_api);
+   const uint32_t min_lod_mask =
+      fs_api->min_lod_candidate_mask & ~fs_api->min_lod_emulated_mask;
+   CHECK(vs_ref != NULL && fs_ref != NULL && min_lod_mask != 0);
+
+   struct hk_lazy_twin_site site = {
+      .kind = HK_LAZY_TWIN_SITE_FS2CS,
+      .cs = &f->cs,
+      .record = record,
+      .needs_border = fs_api->border_source != NULL,
+      .needs_minmax = fs_api->minmax_source != NULL,
+      .lod_bias_trigger_mask =
+         fs_api->lod_bias_source ? fs_api->lod_bias_trigger_mask : 0,
+      .long_texel_trigger_mask =
+         fs_api->long_texel_source ? fs_api->long_texel_trigger_mask : 0,
+      .min_lod_unemulated_mask = min_lod_mask,
+      .root_gpu = root_alloc.gpu,
+      .root_cpu = root_alloc.cpu,
+      .root_size = sizeof(root_copy),
+      .fs2cs = {
+         .vs_ref = vs_ref,
+         .fs_ref = fs_ref,
+         .key = key,
+         .global_size = {tiles_x * wg_sz, tiles_y * wg_sz, 1u},
+         .local_size = {wg_sz, wg_sz, 1u},
+         .fs_lod_bias_trigger_mask =
+            fs_api->lod_bias_source ? fs_api->lod_bias_trigger_mask : 0,
+         .fs_long_texel_trigger_mask =
+            fs_api->long_texel_source ? fs_api->long_texel_trigger_mask : 0,
+      },
+   };
+   hk_cmd_buffer_note_lazy_twin_site(&f->cmd, &site);
+
+   /* Activate full emulation (or force_full) so the promoted twin uses more
+    * registers than the base shader. Patching MUST succeed (VK_SUCCESS) even
+    * if the twin FS/CS crosses block-store performance GPR caps. */
+   if (!force_full) {
+      p_atomic_set(&f->pdev.border_emulation, 1);
+      p_atomic_set(&f->pdev.min_lod_emulation_mask, min_lod_mask);
+      p_atomic_set(&f->pdev.long_texel_buffer, HK_LONG_TEXEL_MASK);
+   }
+   struct vk_command_buffer *cmd_vk = &f->cmd.vk;
+   CHECK(hk_submit_patch_lazy_twin_sites(&f->dev, &cmd_vk, 1, force_full) ==
+         VK_SUCCESS);
+
+   /* Also verify direct patching when the promoted twin FS nr_gprs is above
+    * every block-store performance cap (e.g. 120 > 104 / 48 / 32): it must
+    * still patch cleanly and never fail into device loss. */
+   struct hk_api_shader *fs_twin =
+      hk_resolve_emulation_twin_ex(&f->dev, fs_api, force_full, true, false);
+   CHECK(fs_twin != NULL);
+   fs_twin->variants[0].b.info.nr_gprs = 120;
+   struct hk_lazy_twin_patch_alloc palloc = {.dev = &f->dev, .cmd = &f->cmd};
+   struct hk_lazy_twin_staged_patch staged = {0};
+   CHECK(hk_patch_fs2cs_lazy_twin_site(&f->dev, &palloc, &site, vs_api, fs_twin,
+                                       &staged));
+   if (!two_rt && agx_chip_native_agx3(chip) && !agx_chip_native_g15(chip)) {
+      struct hk_fs2cs_key rolled_key = site.fs2cs.key;
+      rolled_key.vs_id = vs_s->fs2cs_id;
+      rolled_key.fs_id = fs_twin->variants[0].fs2cs_id;
+      rolled_key.roll_block_fast_loop = 1;
+      const uint32_t entries_before = f->dev.fs2cs.ht->entries;
+      struct hk_shader *cached = hk_fs2cs_get_or_compile(
+         &f->dev, vs_s, &fs_twin->variants[0], &rolled_key, NULL);
+      CHECK(cached != NULL);
+      CHECK(f->dev.fs2cs.ht->entries == entries_before);
+   }
+
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   hk_fs2cs_cache_finish(&f->dev);
+   fixture_finish(f);
+   free(f);
+}
+
+static void
+test_fs2cs_late_desc_lazy_twin_patch_for_chip(enum agx_chip chip,
+                                              enum hk_fs2cs_block_fmt block_fmt)
+{
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(chip, block_fmt,
+                                                    HK_FS2CS_BLOCK_NONE);
 }
 
 /* On G18G, agx_chip_direct_compute_uniform_dma() is true, so FS2CS must skip
@@ -3991,7 +4342,7 @@ test_g18g_fs2cs_uniform_dma_no_duplicate(void)
  * launch's trailing flags=5 CDM barrier, matching standalone G18G app
  * dispatches (#3227) and M5 FS2CS. Clearing app_dispatch_end (barrier or
  * overlapping attachment) or pinning the barrier (alias_pin) preserves it, and
- * hitting HK_G18_BATCH_LAUNCHES seals the stream and disarms app_dispatch_end. */
+ * hitting HK_AGX3D_BATCH_LAUNCHES seals the stream and disarms app_dispatch_end. */
 static void
 test_g18g_fs2cs_barrier_elision(void)
 {
@@ -4072,9 +4423,9 @@ test_g18g_fs2cs_barrier_elision(void)
    CHECK(f->cs.app_dispatch_end == after4);
    CHECK(f->cs.stats.cmds == 4);
 
-   /* 5. Reaching HK_G18_BATCH_LAUNCHES seals the stream, appends terminate,
+   /* 5. Reaching HK_AGX3D_BATCH_LAUNCHES seals the stream, appends terminate,
     *    and disarms app_dispatch_end. */
-   f->cs.stats.cmds = HK_G18_BATCH_LAUNCHES - 1;
+   f->cs.stats.cmds = HK_AGX3D_BATCH_LAUNCHES - 1;
    void *rec5 = NULL;
    CHECK(hk_fs2cs_dispatch_m5(&f->cmd, &f->cs, &shader, &root_copy,
                               root_alloc.gpu, 4, 4, 8, &rec5));
@@ -4146,8 +4497,8 @@ test_g18g_preamble_hoist_dispatch(void)
    linked.b.scratch_size = 0;
    f->dev.dev.params.features |= DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES;
 
-   /* 4. Reaching HK_G18_BATCH_LAUNCHES seals the stream and appends terminate. */
-   f->cs.stats.cmds = HK_G18_BATCH_LAUNCHES - 1;
+   /* 4. Reaching HK_AGX3D_BATCH_LAUNCHES seals the stream and appends terminate. */
+   f->cs.stats.cmds = HK_AGX3D_BATCH_LAUNCHES - 1;
    CHECK(hk_dispatch_preamble_cs(&f->cmd, &preamble_cs, root_va, out_va));
    CHECK(f->cs.g18_dispatch_sealed);
    CHECK((uint8_t *)f->cs.current ==
@@ -4382,7 +4733,7 @@ test_agx3_lod_bias_reusable_cb_transitions(enum agx_chip chip)
             decode_agx3_cdm_program_va(before[1]));
 
       struct hk_api_shader *dyn_twin_nz =
-         hk_resolve_emulation_twin_ex(&f->dev, cs_dyn, false, false);
+         hk_resolve_emulation_twin_ex(&f->dev, cs_dyn, false, false, false);
       CHECK(dyn_twin_nz && dyn_twin_nz != cs_dyn &&
             dyn_twin_nz->lod_bias_emulating);
 
@@ -4409,8 +4760,8 @@ test_agx3_lod_bias_reusable_cb_transitions(enum agx_chip chip)
       CHECK(decode_agx3_cdm_program_va(sites[0].record) !=
             decode_agx3_cdm_program_va(before[0]));
       CHECK(memcmp(after_nz[1], sites[1].record, 40) == 0);
-      CHECK(hk_resolve_emulation_twin_ex(&f->dev, cs_dyn, false, false) ==
-            dyn_twin_nz);
+      CHECK(hk_resolve_emulation_twin_ex(&f->dev, cs_dyn, false, false,
+                                         false) == dyn_twin_nz);
 
       uint8_t after_all[2][40];
       memcpy(after_all[0], sites[0].record, 40);
@@ -4677,6 +5028,9 @@ need_emulation(struct patch_fixture *f, enum lazy_source source)
    switch (source) {
    case LAZY_BORDER:
       p_atomic_set(&f->pdev.border_emulation, 1);
+      p_atomic_set(&f->pdev.border_desc_buffer_used, HK_BORDER_SAMPLER_CUSTOM);
+      p_atomic_set(&f->pdev.has_rgba4_image, 1);
+      p_atomic_inc(&f->pdev.border_desc_update_gen);
       break;
    case LAZY_MIN_LOD:
       p_atomic_set(
@@ -4792,21 +5146,25 @@ build_sampled_2d_image_write_compute_shader(void)
 }
 
 static struct patch_fixture *
-batch_fixture_create(enum agx_chip chip)
+batch_fixture_create(enum agx_chip chip, uint64_t features)
 {
    struct patch_fixture *f = calloc(1, sizeof(*f));
    CHECK(f);
    fixture_init(f, chip);
+   f->dev.dev.params.features |= features;
    f->dev.rodata.bo = alloc_fake_bo(&f->dev.dev, 4096, AGX_BO_LOW_VA);
-   f->dev.g17p_grid_helper = compile_grid_helper(&f->dev);
+   if (!agx_dev_native_indirect_groups(&f->dev.dev))
+      f->dev.g17p_grid_helper = compile_grid_helper(&f->dev);
    return f;
 }
 
 static void
 batch_fixture_destroy(struct patch_fixture *f)
 {
-   hk_api_shader_destroy(&f->dev.vk, &f->dev.g17p_grid_helper->vk,
-                         &f->dev.vk.alloc);
+   if (f->dev.g17p_grid_helper) {
+      hk_api_shader_destroy(&f->dev.vk, &f->dev.g17p_grid_helper->vk,
+                            &f->dev.vk.alloc);
+   }
    fixture_finish(f);
    free(f);
 }
@@ -4838,18 +5196,21 @@ bind_lazy_compute_shader(struct patch_fixture *f, enum lazy_source source,
    struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
 
    /* A shader compiled while an emulation is needed has it from the start.
-    * Min/max is always left to a twin, so the descriptor state below rules it
-    * out instead. */
+    * Custom border (without assume_border_emulation) and min/max are left to a
+    * twin, so enable assume_border_emulation for non-border cases and scope the
+    * descriptor state below. */
    for (unsigned other = 0; other < LAZY_SOURCE_COUNT; ++other) {
       if (other != source && other != LAZY_MINMAX)
          need_emulation(f, other);
    }
 
+   f->inst.drirc.performance.assume_border_emulation = (source != LAZY_BORDER);
    struct hk_api_shader *api = compile_stage(
       &f->dev, MESA_SHADER_COMPUTE,
       texel_buffer ? build_texel_buffer_compute_shader(GLSL_TYPE_UINT)
                    : build_sampled_2d_compute_shader(),
       1, layouts);
+   f->inst.drirc.performance.assume_border_emulation = false;
    CHECK(api->late_desc_lazy_twin && api->lazy_twin_ref);
    CHECK((api->border_source != NULL) == (source == LAZY_BORDER));
    CHECK((api->min_lod_source != NULL) == (source == LAZY_MIN_LOD));
@@ -4860,6 +5221,8 @@ bind_lazy_compute_shader(struct patch_fixture *f, enum lazy_source source,
 
    f->cmd.state.cs.shader = api;
    bind_late_set(f, source != LAZY_MINMAX);
+   if (source == LAZY_BORDER)
+      f->cmd.state.cs.descriptors.deferred_rgba4_sets_mask = BITFIELD_BIT(0);
    *layout_out = layout;
    return api;
 }
@@ -4915,8 +5278,9 @@ check_batched(enum agx_chip chip, const struct hk_cs *cs, unsigned count,
    }
 }
 
-/* The records of a native AGX3 compute stream: D for a direct launch, I for an
- * indirect one, B for a barrier. */
+/* The records of a native AGX3 compute stream: D for a direct launch, G for a
+ * Mode-1 indirect-groups launch, I for a Mode-2 compact indirect launch, B for
+ * a barrier. */
 struct cdm_records {
    char kinds[40];
    const uint8_t *at[40];
@@ -4937,12 +5301,16 @@ parse_cdm_records(const void *start, const void *end)
       if (type == 2)
          break;
       CHECK(type == 0 || type == 3);
-      const bool indirect = word0 & AGX3_G17P_NATIVE_INDIRECT_MODE;
-      const size_t size = type == 3  ? AGX3_CDM_BARRIER_SIZE
-                          : indirect ? AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE
-                                     : AGX3_CDM_DIRECT_LAUNCH_SIZE;
+      const uint32_t mode = (word0 >> 27) & 3;
+      CHECK(type == 3 || mode <= 2);
+      const size_t size =
+         type == 3   ? AGX3_CDM_BARRIER_SIZE
+         : mode == 2 ? AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE
+         : mode == 1 ? AGX3_G17P_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE
+                     : AGX3_CDM_DIRECT_LAUNCH_SIZE;
       CHECK(size <= left);
-      r.kinds[r.count] = type == 3 ? 'B' : indirect ? 'I' : 'D';
+      r.kinds[r.count] =
+         type == 3 ? 'B' : mode == 2 ? 'I' : mode == 1 ? 'G' : 'D';
       r.at[r.count++] = p;
       p += size;
    }
@@ -5017,10 +5385,10 @@ fake_bo_map(uint64_t address)
    return NULL;
 }
 
-/* The push constants in the root that a program loads. A root starts with its
- * own address. */
+/* The 64 bits at `offset` in the root that a program loads. A root starts with
+ * its own address. */
 static uint64_t
-loaded_push(const struct captured_ranges *program)
+loaded_root_u64(const struct captured_ranges *program, size_t offset)
 {
    for (unsigned i = 0; i < program->count; ++i) {
       const uint64_t address = program->ranges[i].address;
@@ -5031,12 +5399,18 @@ loaded_push(const struct captured_ranges *program)
       memcpy(&self, map, sizeof(self));
       if (self != address)
          continue;
-      uint64_t push;
-      memcpy(&push, map + hk_root_descriptor_offset(push), sizeof(push));
-      return push;
+      uint64_t value;
+      memcpy(&value, map + offset, sizeof(value));
+      return value;
    }
    CHECK(!"a program that loads its root");
    return 0;
+}
+
+static uint64_t
+loaded_push(const struct captured_ranges *program)
+{
+   return loaded_root_u64(program, hk_root_descriptor_offset(push));
 }
 
 /* Submit as hk_queue_submit() does. Every site must now launch `twin`, each
@@ -5049,11 +5423,18 @@ submit_and_check_twins(struct patch_fixture *f, struct hk_api_shader *twin,
    const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
    CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
                                     struct hk_lazy_twin_site) == count);
-   uint8_t before[8][AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE];
+   uint8_t before[8][AGX3_CDM_DIRECT_LAUNCH_SIZE];
+   size_t record_sizes[8];
    CHECK(count <= ARRAY_SIZE(before) &&
          count <= ARRAY_SIZE(captured_compute.programs));
-   for (unsigned i = 0; i < count; ++i)
-      memcpy(before[i], sites[i].record, sizeof(before[i]));
+   for (unsigned i = 0; i < count; ++i) {
+      const uint32_t mode = (agx3_cmdstream_load_le32(sites[i].record) >> 27) & 3;
+      record_sizes[i] =
+         mode == 2   ? AGX3_G17P_NATIVE_INDIRECT_LAUNCH_SIZE
+         : mode == 1 ? AGX3_G17P_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE
+                     : AGX3_CDM_DIRECT_LAUNCH_SIZE;
+      memcpy(before[i], sites[i].record, record_sizes[i]);
+   }
 
    captured_compute.program_count = 0;
    const uint32_t pack_gen = p_atomic_read(&f->cmd.pack_gen);
@@ -5065,6 +5446,7 @@ submit_and_check_twins(struct patch_fixture *f, struct hk_api_shader *twin,
 
    const struct hk_linked_shader *linked = hk_only_variant(twin)->only_linked;
    const uint64_t shader_va = linked->b.bo->va->addr + linked->b.entry_offset;
+   const size_t heap_offset = hk_root_descriptor_offset(sampler_heap_address);
    for (unsigned i = 0; i < count; ++i) {
       const uint8_t *record = sites[i].record;
       const uint64_t program_va = decode_agx3_cdm_program_va(record);
@@ -5076,40 +5458,47 @@ submit_and_check_twins(struct patch_fixture *f, struct hk_api_shader *twin,
       CHECK(captured_compute.shader_vas[i] == shader_va);
       CHECK(loaded_push(&captured_compute.programs[i]) ==
             launch_push(launches[i]));
+      if (hk_shader_root_size(hk_only_variant(twin)) > heap_offset) {
+         CHECK(loaded_root_u64(&captured_compute.programs[i], heap_offset) ==
+               f->sampler_bo->va->addr);
+      }
       check_disjoint_ranges(&captured_compute.programs[i]);
 
       /* The launch keeps its mode, and its grid after the program words. */
       CHECK(((agx3_cmdstream_load_le32(record) ^
               agx3_cmdstream_load_le32(before[i])) &
              ~UINT32_C(0x07ffffff)) == 0);
-      CHECK(memcmp(record + 16, before[i] + 16, sizeof(before[i]) - 16) == 0);
+      CHECK(memcmp(record + 16, before[i] + 16, record_sizes[i] - 16) == 0);
    }
 }
 
-/* Indirect dispatches of a shader that can still get a twin batch like any
- * others: all grid helpers, one barrier, then all launches. The twin replaces
- * the shader of each launch at submit, and nothing else. */
+/* Indirect dispatches of a shader that can still get a twin batch on legacy
+ * G15 (helpers, barrier, Mode-2 launches) and emit inline Mode-1 GROUPS_MODE
+ * launches on HAL200 and TI-spill G15. The twin replaces the shader of each
+ * launch at submit, and nothing else. */
 static void
-test_batched_indirect_lazy_twin(enum agx_chip chip, enum lazy_source source,
-                                bool force_full)
+test_batched_indirect_lazy_twin(enum agx_chip chip, uint64_t features,
+                                enum lazy_source source, bool force_full)
 {
    enum { BATCH = 4 };
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    struct hk_descriptor_set_layout *layout;
    struct hk_api_shader *api = bind_lazy_compute_shader(f, source, &layout);
 
    for (unsigned i = 0; i < BATCH; ++i) {
       record_indirect(f, i);
-      check_batched(chip, &f->cs, i + 1, lazy_source_names[source]);
+      check_batched(chip, &f->cs, native_groups ? 0 : i + 1,
+                    lazy_source_names[source]);
    }
    struct cdm_records r = parse_cdm_records(f->cs.start, f->cs.current);
-   check_kinds(&r, "DDDDB");
+   check_kinds(&r, native_groups ? "GGGGB" : "DDDDB");
 
    hk_flush_pending_indirect(&f->cmd, &f->cs);
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
    check_batched(chip, &f->cs, 0, "after the flush");
    r = parse_cdm_records(f->cs.start, f->cs.current);
-   check_kinds(&r, "DDDDBIIIIB");
+   check_kinds(&r, native_groups ? "GGGGB" : "DDDDBIIIIB");
 
    const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
    CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
@@ -5118,7 +5507,7 @@ test_batched_indirect_lazy_twin(enum agx_chip chip, enum lazy_source source,
    for (unsigned i = 0; i < BATCH; ++i) {
       CHECK(sites[i].kind == HK_LAZY_TWIN_SITE_AGX3_CDM_INDIRECT);
       CHECK(sites[i].cs == &f->cs);
-      CHECK(sites[i].record == r.at[BATCH + 1 + i]);
+      CHECK(sites[i].record == r.at[native_groups ? i : BATCH + 1 + i]);
       CHECK(sites[i].needs_border == (source == LAZY_BORDER));
       CHECK(sites[i].needs_minmax == (source == LAZY_MINMAX));
       CHECK((sites[i].long_texel_trigger_mask != 0) ==
@@ -5141,8 +5530,16 @@ test_batched_indirect_lazy_twin(enum agx_chip chip, enum lazy_source source,
    if (!force_full)
       need_emulation(f, source);
    struct hk_api_shader *twin = hk_resolve_emulation_twin_ex(
-      &f->dev, api, force_full, source == LAZY_MINMAX);
+      &f->dev, api, force_full, source == LAZY_BORDER, source == LAZY_MINMAX);
    CHECK(twin && twin != api && emulates(twin, source));
+   if (source == LAZY_MINMAX) {
+      /* Only the twin reads the sampler heap, whose address the recorded roots
+       * do not hold. */
+      const size_t heap = hk_root_descriptor_offset(sampler_heap_address);
+      CHECK(hk_shader_root_size(hk_only_variant(twin)) > heap);
+      for (unsigned i = 0; i < BATCH; ++i)
+         CHECK(sites[i].root_size <= heap);
+   }
    static const unsigned launches[BATCH] = {0, 1, 2, 3};
    submit_and_check_twins(f, twin, force_full, launches, BATCH);
    check_only_programs_changed(before, f->cs.start, end, sites, BATCH);
@@ -5161,14 +5558,19 @@ test_batched_indirect_lazy_twin(enum agx_chip chip, enum lazy_source source,
    record_indirect(f, BATCH);
    CHECK(f->cmd.state.cs.shader == twin);
    hk_flush_pending_indirect(&f->cmd, &f->cs);
-   r = parse_cdm_records(end, f->cs.current);
-   check_kinds(&r, "DBIB");
+   /* Inline Mode-1 overlaps the prior dispatch by dropping its trailing weak
+    * barrier, so the new launch starts at end - AGX3_CDM_BARRIER_SIZE. */
+   const void *tail_start =
+      native_groups ? (const uint8_t *)end - AGX3_CDM_BARRIER_SIZE : end;
+   r = parse_cdm_records(tail_start, f->cs.current);
+   check_kinds(&r, native_groups ? "GB" : "DBIB");
+   const uint8_t *fresh = r.at[native_groups ? 0 : 2];
    for (unsigned i = 0; i < BATCH; ++i) {
       const uint8_t *record = sites[i].record;
       CHECK(agx3_cmdstream_load_le32(record) ==
-            agx3_cmdstream_load_le32(r.at[2]));
+            agx3_cmdstream_load_le32(fresh));
       CHECK(((agx3_cmdstream_load_le32(record + 4) ^
-              agx3_cmdstream_load_le32(r.at[2] + 4)) &
+              agx3_cmdstream_load_le32(fresh + 4)) &
              UINT32_C(0x003fffff)) == 0);
    }
 
@@ -5179,12 +5581,13 @@ test_batched_indirect_lazy_twin(enum agx_chip chip, enum lazy_source source,
    batch_fixture_destroy(f);
 }
 
-/* A batch can hold launches that have no patch site, and a direct dispatch
- * ends it. Each site still names its own launch. */
+/* Indirect launches mixed with a shader without a twin and a direct dispatch:
+ * each site still names its own launch. */
 static void
-test_batched_indirect_mixed(enum agx_chip chip)
+test_batched_indirect_mixed(enum agx_chip chip, uint64_t features)
 {
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    struct hk_descriptor_set_layout *layout;
    struct hk_api_shader *api =
       bind_lazy_compute_shader(f, LAZY_BORDER, &layout);
@@ -5197,7 +5600,8 @@ test_batched_indirect_mixed(enum agx_chip chip)
    record_indirect(f, 1);
    f->cmd.state.cs.shader = api;
    record_indirect(f, 2);
-   check_batched(chip, &f->cs, 3, "around a shader without a twin");
+   check_batched(chip, &f->cs, native_groups ? 0 : 3,
+                 "around a shader without a twin");
 
    push_for_launch(f, 3);
    hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
@@ -5205,15 +5609,23 @@ test_batched_indirect_mixed(enum agx_chip chip)
 
    record_indirect(f, 4);
    record_indirect(f, 5);
-   check_batched(chip, &f->cs, 2, "after a direct dispatch");
+   check_batched(chip, &f->cs, native_groups ? 0 : 2,
+                 "after a direct dispatch");
    hk_flush_pending_indirect(&f->cmd, &f->cs);
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
 
+   if (native_groups) {
+      const struct cdm_records all =
+         parse_cdm_records(f->cs.start, f->cs.current);
+      check_kinds(&all, "GGGDGGB");
+   }
    const struct cdm_records r = parse_cdm_launches(f->cs.start, f->cs.current);
-   check_kinds(&r, "DDDIIIDDDII");
+   check_kinds(&r, native_groups ? "GGGDGG" : "DDDIIIDDDII");
    static const struct {
-      unsigned launch, record;
-   } expected[] = {{0, 3}, {2, 5}, {3, 6}, {4, 9}, {5, 10}};
+      unsigned launch, batched_record, native_record;
+   } expected[] = {
+      {0, 3, 0}, {2, 5, 2}, {3, 6, 3}, {4, 9, 4}, {5, 10, 5},
+   };
    const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
    CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
                                     struct hk_lazy_twin_site) ==
@@ -5221,13 +5633,15 @@ test_batched_indirect_mixed(enum agx_chip chip)
    unsigned launches[ARRAY_SIZE(expected)];
    for (unsigned i = 0; i < ARRAY_SIZE(expected); ++i) {
       launches[i] = expected[i].launch;
-      CHECK(sites[i].record == r.at[expected[i].record]);
+      const unsigned idx = native_groups ? expected[i].native_record
+                                         : expected[i].batched_record;
+      CHECK(sites[i].record == r.at[idx]);
    }
 
    uint8_t *before = snapshot(f->cs.start, f->cs.current);
    need_emulation(f, LAZY_BORDER);
    struct hk_api_shader *twin =
-      hk_resolve_emulation_twin_ex(&f->dev, api, false, false);
+      hk_resolve_emulation_twin_ex(&f->dev, api, false, true, false);
    CHECK(twin && twin != api);
    submit_and_check_twins(f, twin, false, launches, ARRAY_SIZE(launches));
    check_only_programs_changed(before, f->cs.start, f->cs.current, sites,
@@ -5241,9 +5655,11 @@ test_batched_indirect_mixed(enum agx_chip chip)
 }
 
 /* While an acceleration-structure build is recorded, launches whose grid is
- * already in threads join the batch without a helper. */
+ * already in threads join the batch without a helper. On native Mode-1 chips,
+ * INDIRECT_GLOBAL flushes any open INDIRECT_LOCAL batch and emits inline. */
 static void
-test_batched_indirect_local(enum agx_chip chip, bool force_full)
+test_batched_indirect_local(enum agx_chip chip, uint64_t features,
+                            bool force_full)
 {
    static const enum agx_cdm_mode modes[] = {
       AGX_CDM_MODE_INDIRECT_LOCAL,
@@ -5251,7 +5667,8 @@ test_batched_indirect_local(enum agx_chip chip, bool force_full)
       AGX_CDM_MODE_INDIRECT_LOCAL,
       AGX_CDM_MODE_INDIRECT_GLOBAL,
    };
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    struct hk_descriptor_set_layout *layout;
    struct hk_api_shader *api =
       bind_lazy_compute_shader(f, LAZY_LONG_TEXEL, &layout);
@@ -5269,33 +5686,36 @@ test_batched_indirect_local(enum agx_chip chip, bool force_full)
       };
       hk_dispatch_g17p_native(&f->cmd, &f->cs, s, grid, wg);
       CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
-      check_batched(chip, &f->cs, i + 1, "both indirect modes");
+      const unsigned expect_pending =
+         native_groups ? (modes[i] == AGX_CDM_MODE_INDIRECT_LOCAL ? 1 : 0)
+                       : i + 1;
+      check_batched(chip, &f->cs, expect_pending, "both indirect modes");
    }
    hk_flush_pending_indirect(&f->cmd, &f->cs);
    f->cmd.state.as_build_recording = false;
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
 
    const struct cdm_records r = parse_cdm_launches(f->cs.start, f->cs.current);
-   check_kinds(&r, "DDIIII");
+   check_kinds(&r, native_groups ? "IGIG" : "DDIIII");
    const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
    CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
                                     struct hk_lazy_twin_site) ==
          ARRAY_SIZE(modes));
    for (unsigned i = 0; i < ARRAY_SIZE(modes); ++i) {
       const uint8_t *record = sites[i].record;
-      CHECK(record == r.at[2 + i]);
+      CHECK(record == r.at[native_groups ? i : 2 + i]);
       const uint64_t grid_va =
          ((uint64_t)agx3_cmdstream_load_le32(record + 16) << 32) |
          agx3_cmdstream_load_le32(record + 20);
       CHECK((grid_va == UINT64_C(0x76000000) + i * 64) ==
-            (modes[i] == AGX_CDM_MODE_INDIRECT_LOCAL));
+            (native_groups || modes[i] == AGX_CDM_MODE_INDIRECT_LOCAL));
    }
 
    uint8_t *before = snapshot(f->cs.start, f->cs.current);
    if (!force_full)
       need_emulation(f, LAZY_LONG_TEXEL);
    struct hk_api_shader *twin =
-      hk_resolve_emulation_twin_ex(&f->dev, api, force_full, false);
+      hk_resolve_emulation_twin_ex(&f->dev, api, force_full, false, false);
    CHECK(twin && twin != api);
    static const unsigned launches[ARRAY_SIZE(modes)] = {0, 1, 2, 3};
    submit_and_check_twins(f, twin, force_full, launches, ARRAY_SIZE(modes));
@@ -5308,16 +5728,33 @@ test_batched_indirect_local(enum agx_chip chip, bool force_full)
    batch_fixture_destroy(f);
 }
 
+static void
+record_indirect_local(struct patch_fixture *f, unsigned i)
+{
+   push_for_launch(f, i);
+   struct hk_shader *s = hk_only_variant(f->cmd.state.cs.shader);
+   const struct agx_workgroup wg =
+      agx_workgroup(s->b.info.workgroup_size[0], s->b.info.workgroup_size[1],
+                    s->b.info.workgroup_size[2]);
+   const struct agx_grid grid = {
+      .mode = AGX_CDM_MODE_INDIRECT_LOCAL,
+      .ptr = UINT64_C(0x76000000) + i * 64,
+   };
+   hk_dispatch_g17p_native(&f->cmd, &f->cs, s, grid, wg);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+}
+
 /* A batch that reaches its limit is flushed by the next dispatch, into a new
  * chunk of the stream. */
 static void
-test_batched_indirect_full_batch(enum agx_chip chip)
+test_batched_indirect_full_batch(enum agx_chip chip, uint64_t features)
 {
    /* HK_G17P_MAX_PENDING_INDIRECT */
    const unsigned limit =
       (HK_CS_CHUNK_SIZE - AGX_CDM_STREAM_LINK_LENGTH - HK_CS_SPACE_PADDING) /
       AGX3_G17P_NATIVE_INDIRECT_MAIN_SIZE;
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    struct agx_bo *streams =
       alloc_fake_bo(&f->dev.dev, 2 * HK_CS_CHUNK_SIZE, AGX_BO_LOW_VA);
    f->cmd.uploader.streams = (struct hk_uploader){
@@ -5333,10 +5770,25 @@ test_batched_indirect_full_batch(enum agx_chip chip)
    struct hk_api_shader *plain = compile_stage(
       &f->dev, MESA_SHADER_COMPUTE, build_plain_compute_shader(), 0, NULL);
 
-   record_indirect(f, 0);
-   f->cmd.state.cs.shader = plain;
-   record_indirect(f, 1);
-   f->cmd.state.cs.shader = api;
+   if (native_groups) {
+      /* Use INDIRECT_LOCAL under as_build_recording to exercise the Mode-2
+       * batch limit on chips whose INDIRECT_GLOBAL path is inline Mode-1;
+       * start with one direct launch so the full batch spills into a fresh
+       * chunk. */
+      f->cmd.state.cs.shader = plain;
+      hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 1, 1, 1);
+      f->cmd.state.cs.shader = api;
+      f->cmd.state.as_build_recording = true;
+      record_indirect_local(f, 0);
+      f->cmd.state.cs.shader = plain;
+      record_indirect_local(f, 1);
+      f->cmd.state.cs.shader = api;
+   } else {
+      record_indirect(f, 0);
+      f->cmd.state.cs.shader = plain;
+      record_indirect(f, 1);
+      f->cmd.state.cs.shader = api;
+   }
    check_batched(chip, &f->cs, 2, "before the limit");
 
    /* Repeat the plain launch rather than fill the fixture's upload buffers. */
@@ -5344,13 +5796,20 @@ test_batched_indirect_full_batch(enum agx_chip chip)
       &f->cs.pending_indirect, struct hk_g17p_pending_indirect, 1);
    for (unsigned i = 2; i < limit - 1; ++i)
       util_dynarray_append(&f->cs.pending_indirect, filler);
-   record_indirect(f, 2);
+   if (native_groups)
+      record_indirect_local(f, 2);
+   else
+      record_indirect(f, 2);
    check_batched(chip, &f->cs, limit, "at the limit");
    CHECK(f->cs.chunk.cpu == f->cdm_bo->_map);
 
-   record_indirect(f, 3);
+   if (native_groups)
+      record_indirect_local(f, 3);
+   else
+      record_indirect(f, 3);
    check_batched(chip, &f->cs, 1, "past the limit");
    hk_flush_pending_indirect(&f->cmd, &f->cs);
+   f->cmd.state.as_build_recording = false;
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
 
    const uint8_t *chunk = streams->_map;
@@ -5367,7 +5826,7 @@ test_batched_indirect_full_batch(enum agx_chip chip)
    uint8_t *before = snapshot(chunk, f->cs.current);
    need_emulation(f, LAZY_LONG_TEXEL);
    struct hk_api_shader *twin =
-      hk_resolve_emulation_twin_ex(&f->dev, api, false, false);
+      hk_resolve_emulation_twin_ex(&f->dev, api, false, false, false);
    CHECK(twin && twin != api);
    static const unsigned launches[] = {0, 2, 3};
    submit_and_check_twins(f, twin, false, launches, ARRAY_SIZE(launches));
@@ -5381,17 +5840,18 @@ test_batched_indirect_full_batch(enum agx_chip chip)
    batch_fixture_destroy(f);
 }
 
-/* Merging streams copies batched launches, and the copies get patched. */
+/* Merging streams copies indirect launches, and the copies get patched. */
 static void
-test_batched_indirect_merge(enum agx_chip chip)
+test_batched_indirect_merge(enum agx_chip chip, uint64_t features)
 {
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    struct hk_descriptor_set_layout *layout;
    struct hk_api_shader *api =
       bind_lazy_compute_shader(f, LAZY_LONG_TEXEL, &layout);
 
    record_indirect(f, 0);
-   check_batched(chip, &f->cs, 1, "in the first stream");
+   check_batched(chip, &f->cs, native_groups ? 0 : 1, "in the first stream");
    hk_flush_pending_indirect(&f->cmd, &f->cs);
 
    struct agx_bo *bo = alloc_fake_bo(&f->dev.dev, 64 * 1024, AGX_BO_LOW_VA);
@@ -5408,7 +5868,7 @@ test_batched_indirect_merge(enum agx_chip chip)
    f->cmd.current_cs.cs = &second;
    record_indirect(f, 1);
    record_indirect(f, 2);
-   check_batched(chip, &second, 2, "in the second stream");
+   check_batched(chip, &second, native_groups ? 0 : 2, "in the second stream");
    hk_flush_pending_indirect(&f->cmd, &second);
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
    CHECK(second.lazy_twin_sites == 2);
@@ -5417,13 +5877,14 @@ test_batched_indirect_merge(enum agx_chip chip)
    f->cmd.current_cs.cs = &f->cs;
    CHECK(f->cs.lazy_twin_sites == 3);
    const struct cdm_records r = parse_cdm_launches(f->cs.start, f->cs.current);
-   check_kinds(&r, "DIDDII");
-   static const unsigned records[] = {1, 4, 5};
+   check_kinds(&r, native_groups ? "GGG" : "DIDDII");
+   static const unsigned batched_records[] = {1, 4, 5};
+   static const unsigned native_records[] = {0, 1, 2};
+   const unsigned *records = native_groups ? native_records : batched_records;
    const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
    CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
-                                    struct hk_lazy_twin_site) ==
-         ARRAY_SIZE(records));
-   for (unsigned i = 0; i < ARRAY_SIZE(records); ++i) {
+                                    struct hk_lazy_twin_site) == 3);
+   for (unsigned i = 0; i < 3; ++i) {
       CHECK(sites[i].cs == &f->cs);
       CHECK(sites[i].record == r.at[records[i]]);
    }
@@ -5431,7 +5892,7 @@ test_batched_indirect_merge(enum agx_chip chip)
    uint8_t *before = snapshot(f->cs.start, f->cs.current);
    need_emulation(f, LAZY_LONG_TEXEL);
    struct hk_api_shader *twin =
-      hk_resolve_emulation_twin_ex(&f->dev, api, false, false);
+      hk_resolve_emulation_twin_ex(&f->dev, api, false, false, false);
    CHECK(twin && twin != api);
    static const unsigned launches[] = {0, 1, 2};
    submit_and_check_twins(f, twin, false, launches, ARRAY_SIZE(launches));
@@ -5446,12 +5907,13 @@ test_batched_indirect_merge(enum agx_chip chip)
    batch_fixture_destroy(f);
 }
 
-/* vkEndCommandBuffer() emits an open batch before it patches in the full twin
+/* vkEndCommandBuffer() emits any open batch before it patches in the full twin
  * of a command buffer that can be pending more than once. */
 static void
-test_batched_indirect_simultaneous_use(enum agx_chip chip)
+test_batched_indirect_simultaneous_use(enum agx_chip chip, uint64_t features)
 {
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    struct hk_descriptor_set_layout *layout;
    struct hk_api_shader *api =
       bind_lazy_compute_shader(f, LAZY_LONG_TEXEL, &layout);
@@ -5461,17 +5923,18 @@ test_batched_indirect_simultaneous_use(enum agx_chip chip)
 
    record_indirect(f, 0);
    record_indirect(f, 1);
-   check_batched(chip, &f->cs, 2, "before vkEndCommandBuffer()");
+   check_batched(chip, &f->cs, native_groups ? 0 : 2,
+                 "before vkEndCommandBuffer()");
 
    struct hk_api_shader *twin =
-      hk_resolve_emulation_twin_ex(&f->dev, api, true, false);
+      hk_resolve_emulation_twin_ex(&f->dev, api, true, false, false);
    CHECK(twin && twin != api);
    captured_compute.program_count = 0;
    CHECK(hk_EndCommandBuffer(hk_cmd_buffer_to_handle(&f->cmd)) == VK_SUCCESS);
    check_batched(chip, &f->cs, 0, "after vkEndCommandBuffer()");
 
    const struct cdm_records r = parse_cdm_launches(f->cs.start, f->cs.current);
-   check_kinds(&r, "DDII");
+   check_kinds(&r, native_groups ? "GG" : "DDII");
    const struct hk_lazy_twin_site *sites = f->cmd.lazy_twin_sites.data;
    CHECK(util_dynarray_num_elements(&f->cmd.lazy_twin_sites,
                                     struct hk_lazy_twin_site) == 2);
@@ -5480,7 +5943,7 @@ test_batched_indirect_simultaneous_use(enum agx_chip chip)
    CHECK(captured_compute.program_count == 2);
    const struct hk_linked_shader *linked = hk_only_variant(twin)->only_linked;
    for (unsigned i = 0; i < 2; ++i) {
-      CHECK(sites[i].record == r.at[2 + i]);
+      CHECK(sites[i].record == r.at[native_groups ? i : 2 + i]);
       CHECK(captured_compute.shader_vas[i] ==
             linked->b.bo->va->addr + linked->b.entry_offset);
       CHECK(loaded_push(&captured_compute.programs[i]) == launch_push(i));
@@ -5503,26 +5966,34 @@ test_batched_indirect_simultaneous_use(enum agx_chip chip)
 /* A recording that failed never emits its batch. Its sites have no launch, and
  * patching skips them. */
 static void
-test_batched_indirect_failed_recording(enum agx_chip chip)
+test_batched_indirect_failed_recording(enum agx_chip chip, uint64_t features)
 {
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    struct hk_descriptor_set_layout *layout;
    struct hk_api_shader *api =
       bind_lazy_compute_shader(f, LAZY_LONG_TEXEL, &layout);
 
-   record_indirect(f, 0);
-   record_indirect(f, 1);
+   if (native_groups) {
+      f->cmd.state.as_build_recording = true;
+      record_indirect_local(f, 0);
+      record_indirect_local(f, 1);
+   } else {
+      record_indirect(f, 0);
+      record_indirect(f, 1);
+   }
    check_batched(chip, &f->cs, 2, "before the failure");
    f->cmd.vk.record_result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
    hk_flush_pending_indirect(&f->cmd, &f->cs);
+   f->cmd.state.as_build_recording = false;
    check_batched(chip, &f->cs, 0, "after the failure");
    struct cdm_records r = parse_cdm_launches(f->cs.start, f->cs.current);
-   check_kinds(&r, "DD");
+   check_kinds(&r, native_groups ? "" : "DD");
 
    CHECK(hk_cmd_buffer_patch_lazy_twin_sites(&f->cmd, true) == VK_SUCCESS);
    CHECK(f->cmd.lazy_twin_bos.size == 0);
    r = parse_cdm_launches(f->cs.start, f->cs.current);
-   check_kinds(&r, "DD");
+   check_kinds(&r, native_groups ? "" : "DD");
 
    hk_api_shader_destroy(&f->dev.vk, &api->vk, &f->dev.vk.alloc);
    free(layout);
@@ -5556,15 +6027,22 @@ record_compute_barrier(struct patch_fixture *f)
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
 }
 
-/* Launch A waits in a batch while launch B, which joins it, records a strong
- * flush that an earlier barrier deferred. That flush precedes A in the stream.
- * If A writes an image, the barrier before dispatch C, which samples it, still
- * has to record a strong flush. If A writes only buffers, the barrier keeps
- * the weak ordering record. Returns whether the barrier did as expected. */
+/* On legacy G15, launch A waits in a batch while launch B, which joins it,
+ * records a strong flush that precedes A in the stream: if A writes an image,
+ * the barrier before C still records a strong flush.
+ * On HAL200 (inline Mode-1), A runs before B's flush, so B's strong flush
+ * already covers A's image write and the barrier after read-only B stays weak.
+ * On TI-spill G15 (inline Mode-1 + indirect geometry flush), A upgrades the
+ * preceding barrier to 0x600215fe, overlaps read-only B, and the barrier
+ * before C flushes iff A wrote an image. */
 static bool
-test_batched_indirect_image_write(enum agx_chip chip, bool writes_image)
+test_batched_indirect_image_write(enum agx_chip chip, uint64_t features,
+                                  bool writes_image)
 {
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
+   const bool g15_geom_flush =
+      native_groups && agx_chip_indirect_geometry_flush(chip);
    static const VkDescriptorType image_types[] = {
       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
       VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
@@ -5616,14 +6094,15 @@ test_batched_indirect_image_write(enum agx_chip chip, bool writes_image)
    /* A */
    f->cmd.state.cs.shader = writes_image ? image_write : plain;
    record_indirect(f, 1);
-   check_batched(chip, &f->cs, 1, "with a flush deferred");
-   CHECK(f->cs.pending_ssbo_image_flush);
+   check_batched(chip, &f->cs, native_groups ? 0 : 1, "with a flush deferred");
+   CHECK(f->cs.pending_ssbo_image_flush == !g15_geom_flush);
    CHECK(f->cmd.state.cs.cdm_stream_has_images == writes_image);
 
    /* B */
    f->cmd.state.cs.shader = texel_read;
    record_indirect(f, 2);
-   check_batched(chip, &f->cs, 2, "behind the deferred flush");
+   check_batched(chip, &f->cs, native_groups ? 0 : 2,
+                 "behind the deferred flush");
    CHECK(!f->cs.pending_ssbo_image_flush);
 
    record_compute_barrier(f);
@@ -5634,20 +6113,38 @@ test_batched_indirect_image_write(enum agx_chip chip, bool writes_image)
    record_direct(f, 3);
    CHECK(f->cmd.current_cs.cs == &f->cs);
 
-   /* The earlier dispatch, the helpers of A and B, A and B, and C. */
    const struct cdm_records r = parse_cdm_records(f->cs.start, f->cs.current);
-   check_kinds(&r, "DBDBDBIIBDB");
    uint8_t strong[AGX3_CDM_BARRIER_SIZE];
    CHECK(hk_cdm_pack_visibility_flush(&f->dev, false, strong));
-   CHECK(memcmp(r.at[1], strong, sizeof(strong)) != 0);
-   CHECK(memcmp(r.at[3], strong, sizeof(strong)) == 0);
-   const bool flushed = memcmp(r.at[8], strong, sizeof(strong)) == 0;
-   if (flushed != writes_image) {
+   bool ok = false;
+   if (g15_geom_flush) {
+      uint8_t wide[AGX3_CDM_BARRIER_SIZE];
+      CHECK(hk_cdm_pack_visibility_flush(&f->dev, true, wide));
+      check_kinds(&r, "DBGGBDB");
+      CHECK(memcmp(r.at[1], wide, sizeof(wide)) == 0);
+      const bool flushed = memcmp(r.at[4], strong, sizeof(strong)) == 0;
+      ok = flushed == writes_image;
+   } else if (native_groups) {
+      check_kinds(&r, "DBGBGBDB");
+      CHECK(memcmp(r.at[1], strong, sizeof(strong)) != 0);
+      CHECK(memcmp(r.at[3], strong, sizeof(strong)) == 0);
+      /* B's flush already followed A, so the barrier after read-only B stays
+       * weak regardless of whether A wrote an image. */
+      ok = memcmp(r.at[5], strong, sizeof(strong)) != 0;
+   } else {
+      /* The earlier dispatch, the helpers of A and B, A and B, and C. */
+      check_kinds(&r, "DBDBDBIIBDB");
+      CHECK(memcmp(r.at[1], strong, sizeof(strong)) != 0);
+      CHECK(memcmp(r.at[3], strong, sizeof(strong)) == 0);
+      const bool flushed = memcmp(r.at[8], strong, sizeof(strong)) == 0;
+      ok = flushed == writes_image;
+   }
+   if (!ok) {
       fprintf(stderr,
-              "FAIL: chip %u: %s flush between a batched launch that writes "
-              "%s and the dispatch behind the barrier\n",
-              chip, flushed ? "a needless" : "no",
-              writes_image ? "an image" : "buffers");
+              "FAIL: chip %u (features=%#llx): unexpected barrier state for "
+              "indirect launch writing %s (records=%s)\n",
+              chip, (unsigned long long)features,
+              writes_image ? "an image" : "buffers", r.kinds);
    }
 
    hk_api_shader_destroy(&f->dev.vk, &image_read->vk, &f->dev.vk.alloc);
@@ -5657,17 +6154,18 @@ test_batched_indirect_image_write(enum agx_chip chip, bool writes_image)
    free(texel_layout);
    free(image_layout);
    batch_fixture_destroy(f);
-   return flushed == writes_image;
+   return ok;
 }
 
 /* Indirect dispatches of a shader that only reads its late-bound texel buffer
- * as floats batch without sites to patch. Once there is a long view, the next
+ * as floats run without sites to patch. Once there is a long view, the next
  * dispatch uses the twin, and the recorded ones keep their program. */
 static void
-test_batched_indirect_late_float(enum agx_chip chip)
+test_batched_indirect_late_float(enum agx_chip chip, uint64_t features)
 {
    enum { BATCH = 4 };
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
+   const bool native_groups = agx_dev_native_indirect_groups(&f->dev.dev);
    struct hk_descriptor_set_layout *layout = create_late_layout(
       &f->pdev, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
       VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
@@ -5682,14 +6180,15 @@ test_batched_indirect_late_float(enum agx_chip chip)
 
    for (unsigned i = 0; i < BATCH; ++i) {
       record_indirect(f, i);
-      check_batched(chip, &f->cs, i + 1, "late float texel buffer");
+      check_batched(chip, &f->cs, native_groups ? 0 : i + 1,
+                    "late float texel buffer");
    }
    struct cdm_records r = parse_cdm_records(f->cs.start, f->cs.current);
-   check_kinds(&r, "DDDDB");
+   check_kinds(&r, native_groups ? "GGGGB" : "DDDDB");
    hk_flush_pending_indirect(&f->cmd, &f->cs);
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
    r = parse_cdm_records(f->cs.start, f->cs.current);
-   check_kinds(&r, "DDDDBIIIIB");
+   check_kinds(&r, native_groups ? "GGGGB" : "DDDDBIIIIB");
    CHECK(f->cmd.lazy_twin_sites.size == 0 && f->cs.lazy_twin_sites == 0);
 
    need_emulation(f, LAZY_LONG_TEXEL);
@@ -5703,14 +6202,17 @@ test_batched_indirect_late_float(enum agx_chip chip)
 
    for (unsigned i = 0; i < BATCH; ++i) {
       record_indirect(f, BATCH + i);
-      check_batched(chip, &f->cs, i + 1, "late float texel buffer twin");
+      check_batched(chip, &f->cs, native_groups ? 0 : i + 1,
+                    "late float texel buffer twin");
    }
    const struct hk_api_shader *twin = f->cmd.state.cs.shader;
    CHECK(twin != api && twin->long_texel_lowered && !twin->long_texel_source);
    hk_flush_pending_indirect(&f->cmd, &f->cs);
    CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
-   r = parse_cdm_records(end, f->cs.current);
-   check_kinds(&r, "DDDDBIIIIB");
+   const void *tail_start =
+      native_groups ? (const uint8_t *)end - AGX3_CDM_BARRIER_SIZE : end;
+   r = parse_cdm_records(tail_start, f->cs.current);
+   check_kinds(&r, native_groups ? "GGGGB" : "DDDDBIIIIB");
    CHECK(f->cmd.lazy_twin_sites.size == 0 && f->cs.lazy_twin_sites == 0);
 
    free(before);
@@ -5722,9 +6224,10 @@ test_batched_indirect_late_float(enum agx_chip chip)
 /* A direct dispatch of a shader that never reads the group count does not store
  * it, unless the command buffer may be patched to a twin that does. */
 static void
-test_direct_late_texel_group_count(enum agx_chip chip, bool integer)
+test_direct_late_texel_group_count(enum agx_chip chip, uint64_t features,
+                                   bool integer)
 {
-   struct patch_fixture *f = batch_fixture_create(chip);
+   struct patch_fixture *f = batch_fixture_create(chip, features);
    struct hk_descriptor_set_layout *layout = create_late_layout(
       &f->pdev, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
       VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
@@ -5764,36 +6267,45 @@ test_direct_late_texel_group_count(enum agx_chip chip, bool integer)
 static void
 test_batched_indirect(void)
 {
-   /* One chip for each command stream and GPR file of the native path. */
-   static const enum agx_chip chips[] = {
-      AGX_CHIP_G15G,
-      AGX_CHIP_G16G,
-      AGX_CHIP_G17P,
+   /* Cover legacy batched Mode-2 (G15G without TI spill) as well as native
+    * Mode-1 GROUPS_MODE across G15G TI-spill, G16G, and G17P. */
+   static const struct {
+      enum agx_chip chip;
+      uint64_t features;
+   } targets[] = {
+      {AGX_CHIP_G15G, 0},
+      {AGX_CHIP_G15G, DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH},
+      {AGX_CHIP_G16G, 0},
+      {AGX_CHIP_G17P, 0},
    };
-   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
-      const enum agx_chip chip = chips[c];
+   for (unsigned c = 0; c < ARRAY_SIZE(targets); ++c) {
+      const enum agx_chip chip = targets[c].chip;
+      const uint64_t features = targets[c].features;
       for (unsigned source = 0; source < LAZY_SOURCE_COUNT; ++source) {
-         test_batched_indirect_lazy_twin(chip, source, false);
-         test_batched_indirect_lazy_twin(chip, source, true);
+         test_batched_indirect_lazy_twin(chip, features, source, false);
+         test_batched_indirect_lazy_twin(chip, features, source, true);
       }
-      test_batched_indirect_late_float(chip);
-      test_direct_late_texel_group_count(chip, false);
-      test_direct_late_texel_group_count(chip, true);
-      test_batched_indirect_mixed(chip);
-      test_batched_indirect_local(chip, false);
-      test_batched_indirect_local(chip, true);
-      test_batched_indirect_full_batch(chip);
-      test_batched_indirect_merge(chip);
-      test_batched_indirect_simultaneous_use(chip);
-      test_batched_indirect_failed_recording(chip);
-      fprintf(stderr, "chip %u batched indirect lazy twins OK\n", chip);
+      test_batched_indirect_late_float(chip, features);
+      test_direct_late_texel_group_count(chip, features, false);
+      test_direct_late_texel_group_count(chip, features, true);
+      test_batched_indirect_mixed(chip, features);
+      test_batched_indirect_local(chip, features, false);
+      test_batched_indirect_local(chip, features, true);
+      test_batched_indirect_full_batch(chip, features);
+      test_batched_indirect_merge(chip, features);
+      test_batched_indirect_simultaneous_use(chip, features);
+      test_batched_indirect_failed_recording(chip, features);
+      fprintf(stderr, "chip %u (features=%#llx) indirect lazy twins OK\n",
+              chip, (unsigned long long)features);
    }
 
    /* Report every chip before failing. */
    bool image_writes_ok = true;
-   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
-      image_writes_ok &= test_batched_indirect_image_write(chips[c], false);
-      image_writes_ok &= test_batched_indirect_image_write(chips[c], true);
+   for (unsigned c = 0; c < ARRAY_SIZE(targets); ++c) {
+      image_writes_ok &= test_batched_indirect_image_write(
+         targets[c].chip, targets[c].features, false);
+      image_writes_ok &= test_batched_indirect_image_write(
+         targets[c].chip, targets[c].features, true);
    }
    CHECK(image_writes_ok);
 }
@@ -5994,6 +6506,486 @@ test_local_read_fs_disables_late_desc_lazy_twin(void)
    }
 }
 
+static void
+test_g17p_dma_indexed_address_and_valid(void)
+{
+   const uint16_t push_B = hk_root_descriptor_offset(push);
+   uint8_t push[HK_MAX_PUSH_SIZE] = {0};
+
+   /* 1. Validation rejects zero/odd halfs and spans straddling a stride
+    *    boundary or a 16 KiB page boundary (when stride > 16 KiB). */
+   struct agx3_uniform_dma_span span = {
+      .source = AGX3_UNIFORM_DMA_INDEXED,
+      .pointer = 8,
+      .descriptor_B = push_B,
+      .dest = 16,
+      .halfs = 2,
+      .offset_B = 60,
+      .index = {.add = 0, .max = 255, .shift = 6},
+   };
+   CHECK(hk_g17p_dma_indexed_valid(&span));
+
+   span.offset_B = 0;
+   span.halfs = 32;
+   CHECK(hk_g17p_dma_indexed_valid(&span));
+
+   span.offset_B = 60;
+   span.halfs = 4; /* [60, 68) straddles 64-byte stride boundary */
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+
+   span.offset_B = 60;
+   span.halfs = 0;
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+   span.halfs = 3;
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+
+   span.index.shift = 15;
+   span.offset_B = 16380;
+   span.halfs = 2; /* [16380, 16384) stays within 16 KiB page */
+   CHECK(hk_g17p_dma_indexed_valid(&span));
+   span.halfs = 4; /* [16380, 16388) straddles 16 KiB page */
+   CHECK(!hk_g17p_dma_indexed_valid(&span));
+
+   /* 2. Address resolution at a 16 KiB-aligned set_end preserves the valid
+    *    tail span [set_end - 4, set_end) and redirects OOB next element to
+    *    AGX_ZERO_PAGE_ADDRESS. */
+   const uint64_t set_addr = UINT64_C(0x100000);
+   const uint32_t idx_last = 255;
+   memcpy(push, &idx_last, sizeof(idx_last));
+
+   span.index = (struct agx3_uniform_dma_index){.add = 0, .max = 255, .shift = 6};
+   span.offset_B = 60;
+   span.halfs = 2;
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 16384u, push) ==
+         set_addr + 16380u);
+
+   span.offset_B = 64;
+   span.halfs = 2;
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 16384u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+
+   /* 3. Non-stride-multiple set_B still resolves in-bounds elements within
+    *    the set's mapped 16 KiB page and zeros past set_end. */
+   const uint32_t idx_one = 1;
+   memcpy(push, &idx_one, sizeof(idx_one));
+   span.offset_B = 0;
+   span.halfs = 32;
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 100u, push) ==
+         set_addr + 64u);
+
+   const uint32_t idx_two = 2;
+   memcpy(push, &idx_two, sizeof(idx_two));
+   span.halfs = 2;
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 100u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+
+   /* 4. Zero base/size and address-arithmetic wraparound resolve safely to
+    *    AGX_ZERO_PAGE_ADDRESS. */
+   const uint32_t idx_zero = 0;
+   memcpy(push, &idx_zero, sizeof(idx_zero));
+   span.offset_B = 0;
+   span.halfs = 2;
+   CHECK(hk_g17p_dma_indexed_address(&span, 0, 16384u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+   CHECK(hk_g17p_dma_indexed_address(&span, set_addr, 0u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+   CHECK(hk_g17p_dma_indexed_address(&span, UINT64_MAX - 63u, 64u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+   CHECK(hk_g17p_dma_indexed_address(&span, UINT64_MAX - 16383u, 64u, push) ==
+         AGX_ZERO_PAGE_ADDRESS);
+}
+
+/* Verify inline HAL300 Mode-1 (INDIRECT_GLOBAL) and Mode-2 (INDIRECT_LOCAL)
+ * compute dispatch encoding and stream coalescing on G18G:
+ * - Zero libagx_g18_indirect_launch helper kicks (standalone fixture has no
+ *   precompiled libagx table, so any helper fallback would fail).
+ * - Zero g18_dispatch_sealed stream splits before HK_AGX3D_BATCH_LAUNCHES.
+ * - Flags=5 strong tails (0x60001560 / 0x6000157c under alias scope), never
+ *   flags=0 (0x60000160) weak barriers.
+ * - Independent indirect dispatches overlap; pipeline barriers preserve the
+ *   flags=5 strong barrier before indirect argument reads.
+ * - g18_compute_resources keeps local_size for Mode-1 and zeroes local_size
+ *   with flags bit 3 set once Mode-2 joins the stream. */
+static void
+test_g18g_native_indirect_dispatch_coalescing(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G18G);
+   /* Remove gfx_cs from control_streams so pipeline barriers keep the open
+    * CDM stream alive (outside a render pass with no open graphics batch). */
+   list_del(&f->gfx_cs.node);
+   f->cmd.current_cs.gfx = NULL;
+
+   struct hk_descriptor_set_layout *late_layout = create_late_sampler_layout(
+      &f->pdev, VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT, 0);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+   struct hk_api_shader *cs_api = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE, build_sampled_2d_compute_shader(), 1,
+      layouts);
+   struct hk_shader *cs_s = hk_only_variant(cs_api);
+   const struct agx_workgroup wg =
+      agx_workgroup(cs_s->b.info.workgroup_size[0],
+                    cs_s->b.info.workgroup_size[1],
+                    cs_s->b.info.workgroup_size[2]);
+
+   f->cmd.state.cs.shader = cs_api;
+   f->cmd.state.cs.descriptors.root.sets[0] = UINT64_C(0x75000000);
+   f->cmd.state.cs.descriptors.buffer_active = BITFIELD_BIT(0);
+   hk_root_mark_dirty(&f->cmd.state.cs.descriptors);
+
+   const uint8_t *base = f->cs.start;
+
+   /* 1. Direct dispatch (40B launch + 4B strong barrier = 44B). */
+   hk_CmdDispatchBase(hk_cmd_buffer_to_handle(&f->cmd), 0, 0, 0, 4, 1, 1);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(!f->cs.g18_dispatch_sealed && f->cs.stats.cmds == 1);
+   CHECK((uint8_t *)f->cs.current - base == 44u);
+   CHECK(agx3_cmdstream_load_le32(base + 40u) == UINT32_C(0x60001560));
+
+   /* 2. Independent Mode-1 (INDIRECT_GLOBAL) dispatch: elides prior 4B strong
+    *    barrier and appends 36B Mode-1 launch + 4B strong barrier -> 80B. */
+   const uint64_t groups_va_1 = UINT64_C(0x76001000);
+   hk_dispatch_g17g_native(&f->cmd, &f->cs, cs_s,
+                           agx_grid_indirect(groups_va_1), wg);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(!f->cs.g18_dispatch_sealed && f->cs.stats.cmds == 2);
+   CHECK(list_length(&f->cmd.control_streams) == 1);
+   CHECK((uint8_t *)f->cs.current - base == 80u);
+   CHECK((agx3_cmdstream_load_le32(base + 40u) >> 27) == 1u);
+   CHECK(agx3_cmdstream_load_le32(base + 56u) == (uint32_t)(groups_va_1 >> 32));
+   CHECK(agx3_cmdstream_load_le32(base + 60u) == (uint32_t)groups_va_1);
+   CHECK(agx3_cmdstream_load_le32(base + 64u) == wg.x &&
+         agx3_cmdstream_load_le32(base + 68u) == wg.y &&
+         agx3_cmdstream_load_le32(base + 72u) == wg.z);
+   CHECK(agx3_cmdstream_load_le32(base + 76u) == UINT32_C(0x60001560));
+   CHECK(f->cs.g18_compute_resources.flags == 1u);
+   CHECK(f->cs.g18_compute_resources.local_size[0] == wg.x &&
+         f->cs.g18_compute_resources.local_size[1] == wg.y &&
+         f->cs.g18_compute_resources.local_size[2] == wg.z);
+
+   /* 3. Pipeline barrier (COMPUTE WRITE -> DRAW_INDIRECT READ) keeps the
+    *    stream open, preserves 0x60001560, and prevents barrier elision. */
+   const VkMemoryBarrier2 mb = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+      .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+      .dstAccessMask = VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &mb,
+   };
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f->cmd), &dep);
+   CHECK(f->cmd.current_cs.cs == &f->cs && !f->cs.g18_dispatch_sealed);
+   CHECK(f->cs.app_dispatch_end == NULL);
+
+   /* 4. Dependent Mode-1 dispatch must NOT elide the 0x60001560 barrier ->
+    *    80B + 36B + 4B = 120B. */
+   const uint64_t groups_va_2 = UINT64_C(0x76002000);
+   hk_dispatch_g17g_native(&f->cmd, &f->cs, cs_s,
+                           agx_grid_indirect(groups_va_2), wg);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(!f->cs.g18_dispatch_sealed && f->cs.stats.cmds == 3);
+   CHECK((uint8_t *)f->cs.current - base == 120u);
+   CHECK(agx3_cmdstream_load_le32(base + 76u) == UINT32_C(0x60001560));
+   CHECK((agx3_cmdstream_load_le32(base + 80u) >> 27) == 1u);
+   CHECK(agx3_cmdstream_load_le32(base + 116u) == UINT32_C(0x60001560));
+
+   /* 5. Second independent Mode-1 dispatch overlaps #4 (120B - 4B + 40B = 156B). */
+   const uint64_t groups_va_3 = UINT64_C(0x76003000);
+   hk_dispatch_g17g_native(&f->cmd, &f->cs, cs_s,
+                           agx_grid_indirect(groups_va_3), wg);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(!f->cs.g18_dispatch_sealed && f->cs.stats.cmds == 4);
+   CHECK((uint8_t *)f->cs.current - base == 156u);
+   CHECK((agx3_cmdstream_load_le32(base + 116u) >> 27) == 1u);
+   CHECK(agx3_cmdstream_load_le32(base + 152u) == UINT32_C(0x60001560));
+
+   /* 6. Pipeline barrier + active VA alias upgrades trailing barrier to
+    *    0x6000157c, and a following Mode-2 (INDIRECT_LOCAL) dispatch emits
+    *    24B Mode-2 launch + 0x6000157c (156B + 28B = 184B), sets flags bit 3
+    *    and zeroes g18_compute_resources.local_size. */
+   p_atomic_set(&f->dev.alias_live, 1);
+   hk_CmdPipelineBarrier2(hk_cmd_buffer_to_handle(&f->cmd), &dep);
+   CHECK(agx3_cmdstream_load_le32(base + 152u) == UINT32_C(0x6000157c));
+
+   const uint64_t local_va = UINT64_C(0x76004000);
+   hk_dispatch_g17g_native(&f->cmd, &f->cs, cs_s,
+                           agx_grid_indirect_local(local_va),
+                           agx_workgroup(0, 0, 0));
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(!f->cs.g18_dispatch_sealed && f->cs.stats.cmds == 5);
+   CHECK(list_length(&f->cmd.control_streams) == 1);
+   CHECK((uint8_t *)f->cs.current - base == 184u);
+   CHECK((agx3_cmdstream_load_le32(base + 156u) >> 27) == 2u);
+   CHECK(agx3_cmdstream_load_le32(base + 172u) == (uint32_t)(local_va >> 32));
+   CHECK(agx3_cmdstream_load_le32(base + 176u) == (uint32_t)local_va);
+   CHECK(agx3_cmdstream_load_le32(base + 180u) == UINT32_C(0x6000157c));
+   CHECK(f->cs.g18_compute_resources.flags == ((1u << 0) | (1u << 3)));
+   CHECK(f->cs.g18_compute_resources.local_size[0] == 0 &&
+         f->cs.g18_compute_resources.local_size[1] == 0 &&
+         f->cs.g18_compute_resources.local_size[2] == 0);
+
+   /* Verify zero flags=0 (0x60000160) weak barriers anywhere in the stream. */
+   for (size_t off = 0; off < 184u; off += 4)
+      CHECK(agx3_cmdstream_load_le32(base + off) != UINT32_C(0x60000160));
+
+   /* 7. Hitting HK_AGX3D_BATCH_LAUNCHES seals the stream with 0x40000000. */
+   f->cs.stats.cmds = HK_AGX3D_BATCH_LAUNCHES - 1;
+   f->cs.app_dispatch_end = NULL;
+   hk_dispatch_g17g_native(&f->cmd, &f->cs, cs_s,
+                           agx_grid_indirect(groups_va_1), wg);
+   CHECK(!vk_command_buffer_has_error(&f->cmd.vk));
+   CHECK(f->cs.g18_dispatch_sealed);
+   CHECK(f->cs.stats.cmds == HK_AGX3D_BATCH_LAUNCHES);
+   CHECK((uint8_t *)f->cs.current - base == 184u + 36u + 4u + 4u);
+   CHECK(agx3_cmdstream_load_le32(base + 184u + 36u) == UINT32_C(0x6000157c));
+   CHECK(agx3_cmdstream_load_le32(base + 184u + 40u) == UINT32_C(0x40000000));
+
+   hk_api_shader_destroy(&f->dev.vk, &cs_api->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   fixture_finish(f);
+   free(f);
+}
+
+static void
+test_fs2cs_deferred_emulation_twin_after_fast_bind_only(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G17P);
+   hk_fs2cs_cache_init(&f->dev);
+
+   struct hk_descriptor_set_layout *late_layout =
+      create_late_sampler_and_tbuf_layout(&f->pdev);
+   struct vk_descriptor_set_layout *layouts[1] = {&late_layout->vk};
+
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   p_atomic_set(&f->pdev.minmax_emulation, 0);
+   p_atomic_set(&f->pdev.lod_bias_emulation, 0);
+   p_atomic_set(&f->pdev.long_texel_buffer, 0);
+   p_atomic_set(&f->pdev.min_lod_emulation_mask, 0);
+
+   nir_shader *fs_nir = build_fs2cs_sampled_and_tbuf_fs(false);
+   nir_foreach_function_impl(impl, fs_nir) {
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->op == nir_texop_tex) {
+               b.cursor = nir_before_instr(instr);
+               tex->op = nir_texop_txb;
+               nir_tex_instr_add_src(tex, nir_tex_src_bias,
+                                     nir_imm_float(&b, 0.5f));
+            }
+         }
+      }
+   }
+   struct hk_api_shader *vs_api =
+      compile_stage(&f->dev, MESA_SHADER_VERTEX, build_plain_fullscreen_vs(), 1,
+                    layouts);
+   struct hk_api_shader *fs_api =
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT, fs_nir, 1, layouts);
+
+   /* Plain fast_bind_only FS that zeroes gfx->*_free_stages and trigger masks
+    * when bound after D1. */
+   nir_builder pb = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "fs2cs fast_bind_only fs");
+   pb.shader->info.internal = false;
+   nir_variable *out = nir_variable_create(pb.shader, nir_var_shader_out,
+                                           glsl_vec4_type(), "out");
+   out->data.location = FRAG_RESULT_DATA0;
+   nir_store_var(&pb, out, nir_imm_vec4(&pb, 1.0f, 0.0f, 0.0f, 1.0f), 0xf);
+   struct hk_api_shader *fs_plain =
+      compile_stage(&f->dev, MESA_SHADER_FRAGMENT, pb.shader, 0, NULL);
+
+   CHECK(fs_plain->fast_bind_only);
+   CHECK(!fs_api->fast_bind_only);
+   CHECK(fs_api->border_source != NULL);
+   CHECK(fs_api->min_lod_source != NULL);
+   CHECK(fs_api->lod_bias_source != NULL);
+   CHECK(fs_api->long_texel_source != NULL);
+
+   /* Bind D1's shaders, then bind P2's fast_bind_only FS so gfx->*_free_stages
+    * and trigger/unemulated masks are cleared to 0. */
+   hk_cmd_bind_graphics_shader(&f->cmd, MESA_SHADER_VERTEX, vs_api);
+   hk_cmd_bind_graphics_shader(&f->cmd, MESA_SHADER_FRAGMENT, fs_api);
+   hk_cmd_bind_graphics_shader(&f->cmd, MESA_SHADER_FRAGMENT, fs_plain);
+   CHECK(f->cmd.state.gfx.border_free_stages == 0);
+   CHECK(f->cmd.state.gfx.minmax_free_stages == 0);
+   CHECK(f->cmd.state.gfx.min_lod_free_stages == 0);
+   CHECK(f->cmd.state.gfx.sparse_bda_free_stages == 0);
+   CHECK(f->cmd.state.gfx.lod_bias_free_stages == 0);
+   CHECK(f->cmd.state.gfx.long_texel_free_stages == 0);
+   CHECK(f->cmd.state.gfx.store_window_free_stages == 0);
+   CHECK(f->cmd.state.gfx.min_lod_unemulated_mask == 0);
+   CHECK(f->cmd.state.gfx.lod_bias_trigger_mask == 0);
+   CHECK(f->cmd.state.gfx.long_texel_trigger_mask == 0);
+   CHECK(f->cmd.state.gfx.store_window_unemulated_mask == 0);
+
+   /* Simulate fs2cs_prepare_draw() restoring D1's shaders while pending is
+    * true and gfx's cached stage/trigger masks still hold P2's zeroes. */
+   f->cmd.state.fs2cs.pending = true;
+   f->cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_api;
+
+   /* Baseline: no emulation active -> returns unpromoted fs_api. */
+   struct hk_shader *vs_s = NULL, *fs_s = NULL;
+   CHECK(hk_fs2cs_get_bound_shaders(&f->cmd, &vs_s, &fs_s));
+   CHECK(vs_s == &vs_api->variants[HK_VS_VARIANT_HW] &&
+         fs_s == &fs_api->variants[0]);
+
+   /* 1. minLod activation must still promote fs_api despite zero gfx masks. */
+   __atomic_store_n(&f->pdev.min_lod_emulation_mask,
+                    fs_api->min_lod_candidate_mask, __ATOMIC_RELEASE);
+   CHECK(hk_fs2cs_get_bound_shaders(&f->cmd, &vs_s, &fs_s));
+   CHECK(fs_s != &fs_api->variants[0]);
+   __atomic_store_n(&f->pdev.min_lod_emulation_mask, 0u, __ATOMIC_RELEASE);
+
+   /* 2. lod_bias activation must still promote fs_api despite zero gfx masks. */
+   p_atomic_set(&f->pdev.lod_bias_emulation, fs_api->lod_bias_trigger_mask);
+   CHECK(hk_fs2cs_get_bound_shaders(&f->cmd, &vs_s, &fs_s));
+   CHECK(fs_s != &fs_api->variants[0]);
+   p_atomic_set(&f->pdev.lod_bias_emulation, 0);
+
+   /* 3. long_texel activation must still promote fs_api despite zero gfx masks. */
+   p_atomic_set(&f->pdev.long_texel_buffer, fs_api->long_texel_trigger_mask);
+   CHECK(hk_fs2cs_get_bound_shaders(&f->cmd, &vs_s, &fs_s));
+   CHECK(fs_s != &fs_api->variants[0]);
+   p_atomic_set(&f->pdev.long_texel_buffer, 0);
+
+   /* 4. border activation with a bound border descriptor set must still promote
+    *    fs_api despite gfx->border_free_stages == 0. */
+   struct hk_descriptor_set border_set = {
+      .layout = late_layout,
+      .border_sampler_flags = HK_BORDER_SAMPLER_CUSTOM,
+   };
+   f->cmd.state.gfx.descriptors.sets[0] = &border_set;
+   f->cmd.state.gfx.descriptors.bound_sets_mask = BITFIELD_BIT(0);
+   f->cmd.state.gfx.descriptors.border_sets_mask = BITFIELD_BIT(0);
+   p_atomic_set(&f->pdev.border_emulation, 1);
+   CHECK(hk_fs2cs_get_bound_shaders(&f->cmd, &vs_s, &fs_s));
+   CHECK(fs_s != &fs_api->variants[0]);
+   p_atomic_set(&f->pdev.border_emulation, 0);
+   f->cmd.state.gfx.descriptors.sets[0] = NULL;
+   f->cmd.state.gfx.descriptors.bound_sets_mask = 0;
+   f->cmd.state.gfx.descriptors.border_sets_mask = 0;
+
+   /* 5. fast_bind_only pair resolves cleanly without touching emulation paths. */
+   f->cmd.state.gfx.shaders[MESA_SHADER_FRAGMENT] = fs_plain;
+   CHECK(hk_fs2cs_get_bound_shaders(&f->cmd, &vs_s, &fs_s));
+   CHECK(fs_s == &fs_plain->variants[0]);
+
+   f->cmd.state.fs2cs.pending = false;
+   hk_api_shader_destroy(&f->dev.vk, &fs_plain->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &fs_api->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &vs_api->vk, &f->dev.vk.alloc);
+   free(late_layout);
+   hk_fs2cs_cache_finish(&f->dev);
+   fixture_finish(f);
+   free(f);
+}
+
+static void
+test_g18g_combined_tables_rejects_uab_pool_layout(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f);
+   fixture_init(f, AGX_CHIP_G18G);
+   /* Image UAB and descriptor-buffer device features disabled; uab_layout
+    * carries UPDATE_AFTER_BIND_POOL_BIT. */
+   f->dev.vk.enabled_features.descriptorBuffer = false;
+   f->dev.vk.enabled_features.descriptorBindingSampledImageUpdateAfterBind = false;
+   f->dev.vk.enabled_features.descriptorBindingStorageImageUpdateAfterBind = false;
+
+   static const VkDescriptorType types[2] = {
+      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+   };
+   struct hk_descriptor_set_layout *static_layout =
+      create_late_layout_bindings(&f->pdev, types, ARRAY_SIZE(types), 0, 0);
+   struct hk_descriptor_set_layout *uab_layout = create_late_layout_bindings(
+      &f->pdev, types, ARRAY_SIZE(types),
+      VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT, 0);
+   struct vk_descriptor_set_layout *static_sets[1] = {&static_layout->vk};
+   struct vk_descriptor_set_layout *uab_sets[1] = {&uab_layout->vk};
+
+   struct hk_api_shader *cs_static = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE,
+      build_sampled_2d_image_write_compute_shader(), 1, static_sets);
+   struct hk_api_shader *cs_uab = compile_stage(
+      &f->dev, MESA_SHADER_COMPUTE,
+      build_sampled_2d_image_write_compute_shader(), 1, uab_sets);
+
+   CHECK(cs_static->variants[0].info.agx3_g18_tables_valid);
+   CHECK(!cs_uab->variants[0].info.agx3_g18_tables_valid);
+
+   hk_api_shader_destroy(&f->dev.vk, &cs_uab->vk, &f->dev.vk.alloc);
+   hk_api_shader_destroy(&f->dev.vk, &cs_static->vk, &f->dev.vk.alloc);
+   free(uab_layout);
+   free(static_layout);
+   fixture_finish(f);
+   free(f);
+}
+
+static void
+test_reset_trims_oversized_lazy_twin_arrays(void)
+{
+   struct patch_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   fixture_init(f, AGX_CHIP_G17P);
+
+   struct hk_lazy_twin_ref ref = {
+      .refcnt = 2,
+   };
+   struct hk_lazy_twin_ref *ref_ptr = &ref;
+   struct util_dynarray *arrays[] = {
+      &f->cmd.lazy_twin_sites,
+      &f->cmd.lazy_twin_refs,
+      &f->cmd.lazy_twin_border_uab_sets,
+      &f->cmd.lazy_twin_minmax_uab_sets,
+      &f->cmd.lazy_twin_bos,
+   };
+
+   /* Steady-state capacities (<= 128 KiB) stay warm across reset. */
+   for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i)
+      CHECK(util_dynarray_ensure_cap(arrays[i], 64u * 1024u) != NULL);
+   util_dynarray_append(&f->cmd.lazy_twin_refs, ref_ptr);
+   f->cmd.lazy_twin_held[0] = &ref;
+
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   CHECK(p_atomic_read(&ref.refcnt) == 1);
+   CHECK(f->cmd.lazy_twin_held[0] == NULL);
+   for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i) {
+      CHECK(arrays[i]->size == 0);
+      CHECK(arrays[i]->capacity >= 64u * 1024u);
+      CHECK(arrays[i]->data != NULL);
+   }
+
+   /* Oversized burst capacities (> 128 KiB) are released on reset. */
+   p_atomic_set(&ref.refcnt, 2);
+   for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i)
+      CHECK(util_dynarray_ensure_cap(arrays[i], 256u * 1024u) != NULL);
+   util_dynarray_append(&f->cmd.lazy_twin_refs, ref_ptr);
+   f->cmd.lazy_twin_held[0] = &ref;
+
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   CHECK(p_atomic_read(&ref.refcnt) == 1);
+   CHECK(f->cmd.lazy_twin_held[0] == NULL);
+   for (unsigned i = 0; i < ARRAY_SIZE(arrays); ++i) {
+      CHECK(arrays[i]->size == 0);
+      CHECK(arrays[i]->capacity == 0);
+      CHECK(arrays[i]->data == NULL);
+   }
+
+   fixture_finish(f);
+   free(f);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -6005,6 +6997,8 @@ main(int argc, char **argv)
       printf("PASS hk_batch_indirect_late_lazy\n");
       return 0;
    }
+   test_reset_trims_oversized_lazy_twin_arrays();
+   test_nested_cdm_site_moves();
    test_compute_end_to_end(AGX_CHIP_G14G);
    test_compute_end_to_end(AGX_CHIP_G17P);
    test_compute_end_to_end(AGX_CHIP_G17S);
@@ -6027,9 +7021,9 @@ main(int argc, char **argv)
       test_agx3_epilog_twin_uniforms(AGX_CHIP_G18G, mode);
    }
    test_agx3_epilog_twin_uniforms(AGX_CHIP_G17S, EPILOG_INLINE_SPILL_TABLE);
-   test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G15G);
-   test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G16G);
-   test_agx3_twenty_range_ray_query_vertex(AGX_CHIP_G17P);
+   test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G15G);
+   test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G16G);
+   test_agx3_all_ranges_ray_query_vertex(AGX_CHIP_G17P);
    test_agx3_no_helper_scratch(AGX_CHIP_G17P);
    test_agx3_no_helper_scratch(AGX_CHIP_G17S);
    test_edge_cases_g17p();
@@ -6057,6 +7051,10 @@ main(int argc, char **argv)
    test_agx3_root_bypass_fs_with_late_lazy(AGX_CHIP_G17P);
    test_agx3_root_bypass_fs_with_late_lazy(AGX_CHIP_G17S);
    test_fbl_and_mesh_fs_twins_preserve_layout_on_late_lazy();
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G13G,
+                                                 HK_FS2CS_BLOCK_NONE);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G14G,
+                                                 HK_FS2CS_BLOCK_NONE);
    test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17S,
                                                  HK_FS2CS_BLOCK_NONE);
    test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G18G,
@@ -6067,6 +7065,22 @@ main(int argc, char **argv)
                                                  HK_FS2CS_BLOCK_U8NORM_4);
    test_fs2cs_late_desc_lazy_twin_patch_for_chip(AGX_CHIP_G17P,
                                                  HK_FS2CS_BLOCK_F16_4);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(
+      AGX_CHIP_G17P, HK_FS2CS_BLOCK_F16_4, HK_FS2CS_BLOCK_F16_1);
+   test_fs2cs_late_desc_lazy_twin_patch_for_chip_ex(
+      AGX_CHIP_G17P, HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_BLOCK_RG11B10F);
+   test_fs2cs_block_store_lazy_twin_cap_crossing(
+      AGX_CHIP_G15G, HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_BLOCK_NONE, false);
+   test_fs2cs_block_store_lazy_twin_cap_crossing(
+      AGX_CHIP_G15G, HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_BLOCK_NONE, true);
+   test_fs2cs_block_store_lazy_twin_cap_crossing(
+      AGX_CHIP_G16G, HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_BLOCK_NONE, false);
+   test_fs2cs_block_store_lazy_twin_cap_crossing(
+      AGX_CHIP_G16G, HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_BLOCK_NONE, true);
+   test_fs2cs_block_store_lazy_twin_cap_crossing(
+      AGX_CHIP_G16G, HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_BLOCK_RG11B10F, false);
+   test_fs2cs_block_store_lazy_twin_cap_crossing(
+      AGX_CHIP_G16G, HK_FS2CS_BLOCK_RG11B10F, HK_FS2CS_BLOCK_RG11B10F, true);
    test_g18g_fs2cs_uniform_dma_no_duplicate();
    test_g18g_fs2cs_barrier_elision();
    test_g18g_preamble_hoist_dispatch();
@@ -6074,6 +7088,10 @@ main(int argc, char **argv)
    test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G17S);
    test_agx3_lod_bias_reusable_cb_transitions(AGX_CHIP_G18G);
    test_local_read_fs_disables_late_desc_lazy_twin();
+   test_g17p_dma_indexed_address_and_valid();
+   test_g18g_native_indirect_dispatch_coalescing();
+   test_fs2cs_deferred_emulation_twin_after_fast_bind_only();
+   test_g18g_combined_tables_rejects_uab_pool_layout();
    glsl_type_singleton_decref();
    printf("PASS hk_late_desc_lazy_twin_patch_test\n");
    return 0;

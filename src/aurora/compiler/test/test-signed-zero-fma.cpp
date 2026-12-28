@@ -236,12 +236,14 @@ TEST(SignedZeroFMA, NegatedMultiplicandFoldsIntoImmediate)
    }
 }
 
-/* An AGX3C FFMA takes plain half registers as they are, in any operand and
- * for either destination size, and a half value that two FFMAs read stays in
- * its half register. A value only one FFMA reads (whatever else reads it) is
- * still widened, as in a shape with a modified full register (which takes the
- * all-F32 form). AGX3B follows its own unmodified F32 scalar-register rule
- * (keeping half registers for 32-bit destinations and widening 16-bit ones). */
+/* An AGX3C FFMA takes half registers in its own typed operand slots.
+ * All-scalar-register 32-bit FFMAs (with or without abs/neg modifiers) keep
+ * half GPRs native on AGX3C via agx3_falu_fma_mod_runtime(). For 16-bit
+ * destinations, an unmodified half value that two FFMAs read stays in its half
+ * register, whereas a single 16-bit FFMA reader or a shape with a modified
+ * full register widens. AGX3B follows its own unmodified F32 scalar-register
+ * rule (keeping half registers for 32-bit destinations and widening 16-bit
+ * ones). */
 TEST(SignedZeroFMA, AGX3CKeepsHalfRegisterOperands)
 {
    struct {
@@ -311,8 +313,9 @@ TEST(SignedZeroFMA, AGX3CKeepsHalfRegisterOperands)
 
                   const bool keep = part.encoding == AGX_ISA_ENCODING_AGX3B
                                        ? (dest_size == 32 && !modified)
-                                       : (part.keeps && !modified &&
-                                          (dest_size == 32 || readers == 1));
+                                       : (part.keeps &&
+                                          (dest_size == 32 ||
+                                           (!modified && readers == 1)));
                   unsigned count = 0;
                   agx_foreach_instr_global(b->shader, K)
                      count++;
@@ -387,51 +390,60 @@ TEST(SignedZeroFMA, AGX3CCountsEachFFMAOnce)
    }
 }
 
-/* Legalization runs twice. A reader whose full register operand is modified
- * widens the half value, so on the second run it no longer counts: for 16-bit
- * destinations, one remaining reader is widened too while two keep the half
- * register; for unmodified all-scalar 32-bit FFMAs, plain readers keep the
- * half register even when only one remains. */
+/* Legalization runs twice. On AGX3C, an all-scalar-register 32-bit FFMA with a
+ * modified full register keeps its half operand native across both passes (so
+ * it still counts as a reader for 16-bit-dest plain readers). A 16-bit-dest
+ * modified FFMA widens its half operand on the first pass, dropping the read
+ * count on the second pass so a single remaining 16-bit-dest plain reader is
+ * widened too while two 16-bit-dest (or any 32-bit-dest) plain readers keep
+ * the half register. */
 TEST(SignedZeroFMA, AGX3CHalfOperandsAfterTwoLegalizations)
 {
-   for (unsigned dest_size : {16u, 32u}) {
-      for (unsigned plain_readers : {1u, 2u}) {
-         SCOPED_TRACE(dest_size);
-         SCOPED_TRACE(plain_readers);
-         void *mem = ralloc_context(NULL);
-         agx_builder *b = agx_test_builder(mem);
-         agx_shader_key key = {};
-         key.dev.chip = AGX_CHIP_G17C;
-         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-         b->shader->key = &key;
-         agx_index h = agx_temp(b->shader, AGX_SIZE_16);
-         const enum agx_size dsize =
-            dest_size == 16 ? AGX_SIZE_16 : AGX_SIZE_32;
-         agx_instr *plain[2] = {NULL, NULL};
-         for (unsigned f = 0; f < plain_readers; ++f) {
-            plain[f] = agx_ffma_to(b, agx_temp(b->shader, dsize), h,
-                                   agx_temp(b->shader, AGX_SIZE_32),
-                                   agx_temp(b->shader, AGX_SIZE_32));
-         }
-         agx_index x = agx_temp(b->shader, AGX_SIZE_32);
-         agx_instr *modified =
-            agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32), h, agx_neg(x),
-                        agx_temp(b->shader, AGX_SIZE_32));
+   for (unsigned mod_dest_size : {16u, 32u}) {
+      for (unsigned dest_size : {16u, 32u}) {
+         for (unsigned plain_readers : {1u, 2u}) {
+            SCOPED_TRACE(mod_dest_size);
+            SCOPED_TRACE(dest_size);
+            SCOPED_TRACE(plain_readers);
+            void *mem = ralloc_context(NULL);
+            agx_builder *b = agx_test_builder(mem);
+            agx_shader_key key = {};
+            key.dev.chip = AGX_CHIP_G17C;
+            key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+            b->shader->key = &key;
+            agx_index h = agx_temp(b->shader, AGX_SIZE_16);
+            const enum agx_size dsize =
+               dest_size == 16 ? AGX_SIZE_16 : AGX_SIZE_32;
+            const enum agx_size mod_dsize =
+               mod_dest_size == 16 ? AGX_SIZE_16 : AGX_SIZE_32;
+            agx_instr *plain[2] = {NULL, NULL};
+            for (unsigned f = 0; f < plain_readers; ++f) {
+               plain[f] = agx_ffma_to(b, agx_temp(b->shader, dsize), h,
+                                      agx_temp(b->shader, AGX_SIZE_32),
+                                      agx_temp(b->shader, AGX_SIZE_32));
+            }
+            agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+            agx_instr *modified =
+               agx_ffma_to(b, agx_temp(b->shader, mod_dsize), h, agx_neg(x),
+                           agx_temp(b->shader, AGX_SIZE_32));
 
-         agx_lower_agx3_fma_sources(b->shader);
-         agx_lower_agx3_fma_sources(b->shader);
+            agx_lower_agx3_fma_sources(b->shader);
+            agx_lower_agx3_fma_sources(b->shader);
 
-         EXPECT_EQ(modified->src[0].size, AGX_SIZE_32);
-         EXPECT_TRUE(modified->src[1].neg);
-         const bool expect_half = dest_size == 32 || plain_readers == 2;
-         for (unsigned f = 0; f < plain_readers; ++f) {
-            EXPECT_EQ(plain[f]->src[0].size,
-                      expect_half ? AGX_SIZE_16 : AGX_SIZE_32)
-               << f;
-            if (expect_half)
-               EXPECT_EQ(plain[f]->src[0].value, h.value) << f;
+            EXPECT_EQ(modified->src[0].size,
+                      mod_dest_size == 32 ? AGX_SIZE_16 : AGX_SIZE_32);
+            EXPECT_TRUE(modified->src[1].neg);
+            const bool expect_half =
+               dest_size == 32 || mod_dest_size == 32 || plain_readers == 2;
+            for (unsigned f = 0; f < plain_readers; ++f) {
+               EXPECT_EQ(plain[f]->src[0].size,
+                         expect_half ? AGX_SIZE_16 : AGX_SIZE_32)
+                  << f;
+               if (expect_half)
+                  EXPECT_EQ(plain[f]->src[0].value, h.value) << f;
+            }
+            ralloc_free(mem);
          }
-         ralloc_free(mem);
       }
    }
 }
@@ -467,10 +479,10 @@ TEST(SignedZeroFMA, G18GKeepsItsHalfWidening)
    }
 }
 
-/* A modifier on a 32-bit uniform operand takes the all-F32 form like one on
- * a full register: the half values are widened, not kept, so the modifier
- * stays on the FFMA instead of becoming a move and a bitop. */
-TEST(SignedZeroFMA, AGX3CModifiedUniformWidensHalves)
+/* AGX3C uniform FMA natively encodes mixed-width f16 GPR sources alongside
+ * modified aligned f32 uniform operands, keeping both the half source and the
+ * uniform modifier on the FFMA without widening moves or bitops. */
+TEST(SignedZeroFMA, AGX3CModifiedUniformKeepsHalves)
 {
    for (unsigned mod = 1; mod < 3; ++mod) {
       SCOPED_TRACE(mod);
@@ -498,7 +510,7 @@ TEST(SignedZeroFMA, AGX3CModifiedUniformWidensHalves)
          bitops += K->op == AGX_OPCODE_BITOP;
       EXPECT_EQ(bitops, 0u);
       for (unsigned f = 0; f < 2; ++f) {
-         EXPECT_EQ(F[f]->src[0].size, AGX_SIZE_32) << f;
+         EXPECT_EQ(F[f]->src[0].size, AGX_SIZE_16) << f;
          EXPECT_EQ(F[f]->src[2].type, AGX_INDEX_UNIFORM) << f;
          EXPECT_TRUE(F[f]->src[2].neg || F[f]->src[2].abs) << f;
       }

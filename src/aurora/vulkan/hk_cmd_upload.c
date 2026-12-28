@@ -14,9 +14,10 @@ hk_upload_caches_enabled(enum agx_chip chip)
           agx_chip_command_stream_generation(chip) == AGX_CS_GENERATION_AGX2;
 }
 
-/* Root BOs are CPU write-back on M3 and later, and nothing cleans them: only
- * shaders and the uniform loader read a root, as they read a uniform buffer
- * that the application puts in HOST_COHERENT | HOST_CACHED memory. */
+/* Root BOs are CPU write-back on M3 and later so recording can compare
+ * uploaded roots directly from CPU L1/L2 for deduplication, then cleaned and
+ * invalidated (dc civac) at command-buffer publication so GPU loads do not
+ * snoop CPU L2. */
 static struct agx_ptr
 hk_pool_root_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
                    uint32_t alignment, bool *cpu_cached_out)
@@ -31,6 +32,202 @@ hk_pool_root_alloc(struct hk_cmd_buffer *cmd, uint32_t size,
                                     HK_CMD_BO_ROOT, cpu_cached_out);
 }
 
+static inline uint64_t
+hk_root_hash_span(uint64_t h, const uint8_t *p, size_t len)
+{
+   size_t off = 0;
+   while (off + 8 <= len) {
+      uint64_t v;
+      memcpy(&v, p + off, 8);
+      h = (h ^ v) * UINT64_C(0x9e3779b97f4a7c15);
+      off += 8;
+   }
+   if (off < len) {
+      uint64_t v = 0;
+      memcpy(&v, p + off, len - off);
+      h = (h ^ v) * UINT64_C(0x9e3779b97f4a7c15);
+   }
+   return h;
+}
+
+/* Hash the active uploaded spans of a root table starting past root_desc_addr
+ * (bytes [0..8)), matching hk_root_bytes_equal() exactly. */
+static inline uint32_t
+hk_root_compute_hash(const void *data, VkPipelineBindPoint bind_point,
+                     size_t root_size, uint8_t dynamic_buffer_end)
+{
+   static_assert(hk_root_descriptor_offset(root_desc_addr) == 0 &&
+                    sizeof(((struct hk_root_descriptor_table *)0)
+                              ->root_desc_addr) == 8,
+                 "root_desc_addr must occupy bytes [0..8) of root table");
+   const uint8_t *p = data;
+   const size_t head_B = MIN2(
+      root_size,
+      hk_root_descriptor_offset(dynamic_buffers) +
+         dynamic_buffer_end *
+            sizeof(((struct hk_root_descriptor_table *)0)->dynamic_buffers[0]));
+   const size_t tail_B = hk_root_descriptor_offset(set_dynamic_buffer_start);
+   const size_t dyn_sizes_off_B =
+      hk_root_descriptor_offset(dynamic_buffer_sizes);
+   const size_t g16_off_B = hk_root_descriptor_offset(host_unif);
+   const size_t tail_head_end_B = MIN2(
+      root_size,
+      dyn_sizes_off_B +
+         dynamic_buffer_end *
+            sizeof(((struct hk_root_descriptor_table *)0)
+                      ->dynamic_buffer_sizes[0]));
+   const size_t cs_end_B =
+      hk_root_descriptor_offset(cs) +
+      sizeof(((struct hk_root_descriptor_table *)0)->cs);
+   const size_t push_off_B = hk_root_descriptor_offset(push);
+   const bool skip_draw_gap =
+      bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && head_B > push_off_B;
+   const size_t head_copy_B =
+      (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && !skip_draw_gap &&
+       head_B > cs_end_B && head_B <= push_off_B)
+         ? cs_end_B
+         : head_B;
+
+   uint64_t h = (uint64_t)root_size * UINT64_C(0x9e3779b97f4a7c15);
+   if (skip_draw_gap) {
+      if (cs_end_B > 8)
+         h = hk_root_hash_span(h, p + 8, cs_end_B - 8);
+      h = hk_root_hash_span(h, p + push_off_B, head_B - push_off_B);
+   } else if (head_copy_B > 8) {
+      h = hk_root_hash_span(h, p + 8, head_copy_B - 8);
+   }
+   if (tail_B < root_size) {
+      h = hk_root_hash_span(h, p + tail_B, tail_head_end_B - tail_B);
+      if (g16_off_B < root_size)
+         h = hk_root_hash_span(h, p + g16_off_B, root_size - g16_off_B);
+   }
+   return (uint32_t)(h ^ (h >> 32));
+}
+
+static inline bool
+hk_root_bytes_equal(const void *uploaded_cpu,
+                    const struct hk_root_descriptor_table *root,
+                    bool skip_draw_gap, size_t cs_end_B, size_t push_off_B,
+                    size_t head_B, size_t head_copy_B, size_t tail_B,
+                    size_t tail_head_end_B, size_t g16_off_B, size_t root_size)
+{
+   const uint8_t *a = uploaded_cpu;
+   const uint8_t *b = (const uint8_t *)root;
+   const bool head_eq = skip_draw_gap
+      ? ((cs_end_B <= 8 || memcmp(a + 8, b + 8, cs_end_B - 8) == 0) &&
+         memcmp(a + push_off_B, b + push_off_B, head_B - push_off_B) == 0)
+      : (head_copy_B <= 8 || memcmp(a + 8, b + 8, head_copy_B - 8) == 0);
+   if (!head_eq)
+      return false;
+   if (tail_B >= root_size)
+      return true;
+   if (memcmp(a + tail_B, b + tail_B, tail_head_end_B - tail_B) != 0)
+      return false;
+   return g16_off_B >= root_size ||
+          memcmp(a + g16_off_B, b + g16_off_B, root_size - g16_off_B) == 0;
+}
+
+static inline bool
+hk_root_bytes_equal_for_size(const void *uploaded_cpu,
+                             const struct hk_root_descriptor_table *root,
+                             VkPipelineBindPoint bind_point, size_t size,
+                             uint8_t dynamic_buffer_end)
+{
+   const size_t head_B = MIN2(
+      size,
+      hk_root_descriptor_offset(dynamic_buffers) +
+         dynamic_buffer_end * sizeof(root->dynamic_buffers[0]));
+   const size_t tail_B = hk_root_descriptor_offset(set_dynamic_buffer_start);
+   const size_t dyn_sizes_off_B =
+      hk_root_descriptor_offset(dynamic_buffer_sizes);
+   const size_t g16_off_B = hk_root_descriptor_offset(host_unif);
+   const size_t tail_head_end_B = MIN2(
+      size,
+      dyn_sizes_off_B +
+         dynamic_buffer_end * sizeof(root->dynamic_buffer_sizes[0]));
+   const size_t cs_end_B = hk_root_descriptor_offset(cs) + sizeof(root->cs);
+   const size_t push_off_B = hk_root_descriptor_offset(push);
+   const bool skip_draw_gap =
+      bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && head_B > push_off_B;
+   const size_t head_copy_B =
+      (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && !skip_draw_gap &&
+       head_B > cs_end_B && head_B <= push_off_B)
+         ? cs_end_B
+         : head_B;
+   return hk_root_bytes_equal(uploaded_cpu, root, skip_draw_gap, cs_end_B,
+                              push_off_B, head_B, head_copy_B, tail_B,
+                              tail_head_end_B, g16_off_B, size);
+}
+
+static inline void
+hk_root_history_demote_mru(struct hk_descriptor_state *desc,
+                           VkPipelineBindPoint bind_point)
+{
+   if (!desc->root_history_count) {
+      for (unsigned i = 0; i < HK_ROOT_UPLOAD_HISTORY_SLOTS; ++i)
+         desc->root_history_order[i] = (uint8_t)i;
+   }
+   const unsigned keep = MIN2((unsigned)desc->root_history_count,
+                              HK_ROOT_UPLOAD_HISTORY_SLOTS - 1u);
+   const uint8_t slot = desc->root_history_order[keep];
+   for (unsigned i = keep; i > 0; --i)
+      desc->root_history_order[i] = desc->root_history_order[i - 1];
+   desc->root_history_order[0] = slot;
+
+   const uint32_t mru_hash =
+      desc->uploaded_root_hash_valid
+         ? desc->uploaded_root_hash
+         : hk_root_compute_hash(desc->uploaded_root.cpu, bind_point,
+                                desc->uploaded_root_size,
+                                desc->uploaded_dynamic_buffer_end);
+   desc->root_history[slot] = (struct hk_root_upload_history_entry){
+      .ptr = desc->uploaded_root,
+      .size = desc->uploaded_root_size,
+      .hash = mru_hash,
+      .dynamic_buffer_end = desc->uploaded_dynamic_buffer_end,
+      .cpu_cached = desc->uploaded_root_cpu_cached,
+   };
+   desc->root_history_count = (uint8_t)(keep + 1u);
+}
+
+static inline void
+hk_root_finish_reuse(struct hk_cmd_buffer *cmd, struct hk_device *dev,
+                     struct hk_descriptor_state *desc,
+                     VkPipelineBindPoint bind_point, bool verify)
+{
+   desc->root.root_desc_addr = desc->uploaded_root.gpu;
+   desc->uploaded_root_generation = desc->generation;
+   if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+      const bool size_changed =
+         cmd->state.gfx.root_size != desc->uploaded_root_size;
+      const bool cpu_changed =
+         cmd->state.gfx.root_cpu != desc->uploaded_root.cpu;
+      if (desc->root_change.blend_const_launched || size_changed ||
+          (cmd->state.gfx.root &&
+           desc->uploaded_root.gpu != cmd->state.gfx.root)) {
+         cmd->state.gfx.g17p_bind_tail.valid = false;
+         cmd->state.gfx.g17p_bind_tail.fs_record_in_tail_valid = false;
+      }
+      if (unlikely(size_changed || cpu_changed)) {
+         cmd->state.gfx.fs_root_checked_root = 0;
+         cmd->state.gfx.fs_root_checked_push_mask = 0;
+      }
+      cmd->state.gfx.root_cpu = desc->uploaded_root.cpu;
+      cmd->state.gfx.root_size = desc->uploaded_root_size;
+      cmd->state.gfx.root_cpu_cached = true;
+      if (verify && agx_chip_agx3bc_path(dev->dev.chip) &&
+          (cmd->state.gfx.root_fragment_snapshot_cpu !=
+              desc->uploaded_root.cpu ||
+           size_changed)) {
+         hk_root_fragment_snapshot_publish(&cmd->state.gfx,
+                                           desc->uploaded_root.cpu,
+                                           desc->uploaded_root.cpu,
+                                           desc->uploaded_root_size);
+      }
+   }
+   hk_upload_stat(cmd, root_reuses, 1);
+}
+
 static uint64_t
 hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
                                      VkPipelineBindPoint bind_point,
@@ -40,6 +237,8 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
    struct hk_descriptor_state *desc = hk_get_descriptors_state(cmd, bind_point);
    struct hk_root_descriptor_table *root = &desc->root;
    const bool verify = unlikely(dev->dev.debug & AGX_DBG_VERIFY);
+   const bool generated = hk_cmd_generates_roots(cmd, bind_point);
+   const bool generated_cpu = generated && !cmd->state.generated.gpu_build;
 
    /* A compute shader's measured root prefix (hk_compile_nir()), or an
     * AGX2/AGX3 graphics pipeline's measured prefix; zero for an unmeasured
@@ -65,24 +264,13 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
          hk_root_descriptor_offset(shared_atomic64_locks) >=
             hk_root_descriptor_offset(printf_buffer_address),
       "cold device-constant root fields must sit at or past printf_buffer_address");
-   if (unlikely(root_size > hk_root_descriptor_offset(printf_buffer_address))) {
-      root->printf_buffer_address = dev->dev.printf_buffer_address;
-      root->sampler_heap_address =
-         dev->samplers.table.bo && dev->samplers.table.bo->va
-            ? dev->samplers.table.bo->va->addr
-            : 0;
-      root->physical_sparse_map = dev->physical_sparse_map
-         ? dev->physical_sparse_map->va->addr : 0;
-      root->physical_sparse_base = dev->dev.main_heap_base;
-      root->physical_sparse_size = dev->dev.main_heap_size;
-      root->shared_atomic64_locks =
-         dev->shared_atomic64_locks ? dev->shared_atomic64_locks->va->addr : 0;
-   }
+   if (unlikely(root_size > hk_root_descriptor_offset(printf_buffer_address)))
+      hk_root_set_device_constants(root, dev);
 
    /* Dynamic buffers past the highest one ever bound are read by no bound
     * layout. Never read the uninitialized hole in an earlier upload.
-    * Likewise, trimmed compute roots that reach push constants do not read
-    * the larger graphics-only union.draw padding between cs and push, and
+    * Likewise, compute roots that reach push constants do not read the
+    * larger graphics-only union.draw padding between cs and push, and
     * dynamic_buffer_sizes[] past dynamic_buffer_end is unread too. */
    const size_t head_B = MIN2(root_size,
       hk_root_descriptor_offset(dynamic_buffers) +
@@ -90,7 +278,7 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
    const size_t tail_B = hk_root_descriptor_offset(set_dynamic_buffer_start);
    const size_t dyn_sizes_off_B =
       hk_root_descriptor_offset(dynamic_buffer_sizes);
-   const size_t g16_off_B = hk_root_descriptor_offset(g16_host_unif);
+   const size_t g16_off_B = hk_root_descriptor_offset(host_unif);
    static_assert(hk_root_descriptor_offset(set_dynamic_buffer_start) <=
                     hk_root_descriptor_offset(dynamic_buffer_sizes),
                  "set_dynamic_buffer_start must precede dynamic_buffer_sizes");
@@ -105,59 +293,103 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
          hk_root_descriptor_offset(push),
       "compute root arm precedes push constants");
    const bool skip_draw_gap =
-      bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && tail_B >= root_size &&
-      head_B > push_off_B;
+      bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && head_B > push_off_B;
    const size_t head_copy_B =
       (bind_point == VK_PIPELINE_BIND_POINT_COMPUTE && !skip_draw_gap &&
        head_B > cs_end_B && head_B <= push_off_B)
          ? cs_end_B
          : head_B;
+
    /* CPU-decoded descriptor programs use a new root identity to invalidate
-    * their native program caches, even when only set memory changed. Reuse
-    * compares directly only against CPU write-back (AGX_BO_WRITEBACK) roots. */
-   if (desc->uploaded_root_cpu_cached && desc->uploaded_root.gpu &&
-       desc->uploaded_root_size >= root_size &&
-       desc->generation == desc->uploaded_root_generation &&
-       desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end) {
-      root->root_desc_addr = desc->uploaded_root.gpu;
-      const bool head_eq = skip_draw_gap
-         ? (memcmp(desc->uploaded_root.cpu, root, cs_end_B) == 0 &&
-            memcmp((const uint8_t *)desc->uploaded_root.cpu + push_off_B,
-                   (const uint8_t *)root + push_off_B,
-                   head_B - push_off_B) == 0)
-         : (memcmp(desc->uploaded_root.cpu, root, head_copy_B) == 0);
-      const bool tail_eq =
-         tail_B >= root_size ||
-         (memcmp((const uint8_t *)desc->uploaded_root.cpu + tail_B,
-                 (const uint8_t *)root + tail_B,
-                 tail_head_end_B - tail_B) == 0 &&
-          (g16_off_B >= root_size ||
-           memcmp((const uint8_t *)desc->uploaded_root.cpu + g16_off_B,
-                  (const uint8_t *)root + g16_off_B,
-                  root_size - g16_off_B) == 0));
-      if (head_eq && tail_eq) {
-         if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS &&
-             (desc->root_change.blend_const_launched ||
-              (cmd->state.gfx.root &&
-               desc->uploaded_root.gpu != cmd->state.gfx.root))) {
-            cmd->state.gfx.g17p_bind_tail.valid = false;
-            cmd->state.gfx.g17p_bind_tail.fs_record_in_tail_valid = false;
+    * their native program caches, even when only set memory changed.
+    * hk_descriptor_root_inval_gen() advances on every non-value descriptor
+    * state change (set binds, set_updated, meta restores, manual generation
+    * bumps), while staying constant across push-constant, pure dynbuf, VB,
+    * and draw-state alternations so an 8-entry LRU (MRU + 7 history) can
+    * reuse immutable CPU write-back roots without re-uploading or flushing.
+    * Generated commands need a table per sequence: the GPU makes equal ones
+    * differ. */
+   const uint64_t inval_gen = hk_descriptor_root_inval_gen(desc);
+   const bool can_reuse =
+      !generated_cpu && desc->uploaded_root_cpu_cached &&
+      desc->uploaded_root.gpu != 0 &&
+      inval_gen == desc->uploaded_root_inval_gen &&
+      desc->dynamic_buffer_end == desc->uploaded_dynamic_buffer_end;
+
+   uint32_t root_hash = 0;
+   bool root_hash_valid = false;
+   if (can_reuse) {
+      /* Fast path: check MRU without computing a hash. */
+      if (desc->uploaded_root_size >= root_size &&
+          hk_root_bytes_equal(desc->uploaded_root.cpu, root, skip_draw_gap,
+                              cs_end_B, push_off_B, head_B, head_copy_B, tail_B,
+                              tail_head_end_B, g16_off_B, root_size)) {
+         /* When reusing a wider uploaded root for a narrower pipeline, keep
+          * uploaded_root_size wide only if the unverified tail bytes still
+          * match desc->root. Otherwise clamp uploaded_root_size to root_size
+          * so a later wider pipeline sees hk_root_upload_needs_growth() and
+          * uploads fresh bytes instead of reading stale tail data. */
+         if (unlikely(desc->uploaded_root_size > root_size) &&
+             !hk_root_bytes_equal_for_size(desc->uploaded_root.cpu, root,
+                                           bind_point, desc->uploaded_root_size,
+                                           desc->dynamic_buffer_end)) {
+            desc->uploaded_root_size = root_size;
+            desc->uploaded_root_hash_valid = false;
          }
-         if (bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-            cmd->state.gfx.root_cpu = desc->uploaded_root.cpu;
-            cmd->state.gfx.root_size = desc->uploaded_root_size;
-            cmd->state.gfx.root_cpu_cached = true;
-            if (verify && agx_chip_agx3bc_path(dev->dev.chip) &&
-                cmd->state.gfx.root_fragment_snapshot_cpu !=
-                   desc->uploaded_root.cpu) {
-               hk_root_fragment_snapshot_publish(&cmd->state.gfx,
-                                                 desc->uploaded_root.cpu,
-                                                 desc->uploaded_root.cpu,
-                                                 desc->uploaded_root_size);
-            }
-         }
-         hk_upload_stat(cmd, root_reuses, 1);
+         hk_root_finish_reuse(cmd, dev, desc, bind_point, verify);
          return desc->uploaded_root.gpu;
+      }
+
+      if (desc->root_history_count) {
+         root_hash = hk_root_compute_hash(root, bind_point, root_size,
+                                          desc->dynamic_buffer_end);
+         root_hash_valid = true;
+         for (unsigned h = 0; h < desc->root_history_count; ++h) {
+            const uint8_t slot = desc->root_history_order[h];
+            const struct hk_root_upload_history_entry *e =
+               &desc->root_history[slot];
+            if (e->size < root_size)
+               continue;
+            if (e->size == root_size && likely(e->hash != root_hash))
+               continue;
+            if (!hk_root_bytes_equal(e->ptr.cpu, root, skip_draw_gap, cs_end_B,
+                                     push_off_B, head_B, head_copy_B, tail_B,
+                                     tail_head_end_B, g16_off_B, root_size))
+               continue;
+
+            const struct hk_root_upload_history_entry hit = *e;
+            for (unsigned i = h; i > 0; --i)
+               desc->root_history_order[i] = desc->root_history_order[i - 1];
+            desc->root_history_order[0] = slot;
+
+            const uint32_t mru_hash =
+               desc->uploaded_root_hash_valid
+                  ? desc->uploaded_root_hash
+                  : hk_root_compute_hash(desc->uploaded_root.cpu, bind_point,
+                                         desc->uploaded_root_size,
+                                         desc->uploaded_dynamic_buffer_end);
+            desc->root_history[slot] = (struct hk_root_upload_history_entry){
+               .ptr = desc->uploaded_root,
+               .size = desc->uploaded_root_size,
+               .hash = mru_hash,
+               .dynamic_buffer_end = desc->uploaded_dynamic_buffer_end,
+               .cpu_cached = desc->uploaded_root_cpu_cached,
+            };
+
+            const bool full_match =
+               hit.size == root_size ||
+               hk_root_bytes_equal_for_size(hit.ptr.cpu, root, bind_point,
+                                            hit.size, desc->dynamic_buffer_end);
+            desc->uploaded_root = hit.ptr;
+            desc->uploaded_root_size = full_match ? hit.size : root_size;
+            desc->uploaded_dynamic_buffer_end = hit.dynamic_buffer_end;
+            desc->uploaded_root_cpu_cached = hit.cpu_cached;
+            desc->uploaded_root_inval_gen = inval_gen;
+            desc->uploaded_root_hash = full_match ? hit.hash : root_hash;
+            desc->uploaded_root_hash_valid = true;
+            hk_root_finish_reuse(cmd, dev, desc, bind_point, verify);
+            return desc->uploaded_root.gpu;
+         }
       }
    }
 
@@ -181,6 +413,8 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
        cmd->state.gfx.root && root_ptr.gpu != cmd->state.gfx.root)
       cmd->state.gfx.g17p_bind_tail.valid = false;
    root->root_desc_addr = root_ptr.gpu;
+   if (generated_cpu && !hk_cmd_note_generated_root(cmd, root_ptr.gpu, root_size))
+      return 0;
    /* Capture a shadow snapshot only when the GPU-mapped root is uncached (or
     * AGX_DBG_VERIFY validates shadow parity). CPU write-back roots compare
     * directly from L1-cached root_cpu in hk_agx3_fragment_root_select(). */
@@ -207,11 +441,20 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
       }
    }
 
+   if (can_reuse && root_cached) {
+      hk_root_history_demote_mru(desc, bind_point);
+   } else {
+      desc->root_history_count = 0;
+   }
+
    desc->uploaded_root = root_ptr;
    desc->uploaded_root_size = root_size;
    desc->uploaded_root_generation = desc->generation;
    desc->uploaded_dynamic_buffer_end = desc->dynamic_buffer_end;
    desc->uploaded_root_cpu_cached = root_cached;
+   desc->uploaded_root_inval_gen = inval_gen;
+   desc->uploaded_root_hash = root_hash;
+   desc->uploaded_root_hash_valid = root_hash_valid;
    hk_upload_stat(cmd, root_uploads, 1);
    const size_t tail_bytes =
       tail_B < root_size
@@ -219,9 +462,9 @@ hk_cmd_buffer_upload_root_for_shader(struct hk_cmd_buffer *cmd,
               (g16_off_B < root_size ? root_size - g16_off_B : 0)
          : 0;
    hk_upload_stat(cmd, root_bytes,
-                  skip_draw_gap
-                     ? cs_end_B + (head_B - push_off_B)
-                     : head_copy_B + tail_bytes);
+                  (skip_draw_gap ? cs_end_B + (head_B - push_off_B)
+                                 : head_copy_B) +
+                     tail_bytes);
    return root_ptr.gpu;
 }
 

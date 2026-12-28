@@ -16,6 +16,9 @@
  * do not read an image in VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, so there
  * was a transition since, and the image barrier for it orders the two. A render
  * pass object can do the transition without one.
+ *
+ * The dispatch does not apply the depth bias, so a pass whose fragment shader
+ * reads gl_FragCoord.z with a depth bias has to stay a render.
  */
 #include "hk_cmd_buffer.h"
 #include "hk_device.h"
@@ -93,8 +96,8 @@ draw(VkCommandBuffer cb, VkPipeline pipeline, enum image sampled,
 }
 
 static void
-pass(VkCommandBuffer cb, enum image target, VkImageLayout layout,
-     enum image sampled, enum reads reads)
+pass_with(VkCommandBuffer cb, enum image target, VkImageLayout layout,
+          VkPipeline pipeline, enum image sampled, enum reads reads)
 {
    const VkRenderingAttachmentInfo att = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -111,8 +114,15 @@ pass(VkCommandBuffer cb, enum image target, VkImageLayout layout,
       .pColorAttachments = &att,
    };
    PROC(CmdBeginRendering)(cb, &info);
-   draw(cb, binds[reads].pipeline, sampled, reads);
+   draw(cb, pipeline, sampled, reads);
    PROC(CmdEndRendering)(cb);
+}
+
+static void
+pass(VkCommandBuffer cb, enum image target, VkImageLayout layout,
+     enum image sampled, enum reads reads)
+{
+   pass_with(cb, target, layout, binds[reads].pipeline, sampled, reads);
 }
 
 static void
@@ -212,6 +222,10 @@ struct test {
    enum write write;
    /* On M1 and M2, and on later chips. */
    unsigned agx2, agx3;
+   /* Pure WAR behind a deferred attachment barrier: single-die AGX3 without
+    * memory-scoped ordering records keeps the preceding launch's weak ordering
+    * record before pass C instead of emitting a strong cache flush. */
+   bool war_only;
 };
 
 static bool failed;
@@ -246,11 +260,19 @@ check(VkCommandPool pool, const struct test *t)
                        : VK_IMAGE_LAYOUT_GENERAL);
    }
 
+   /* The driver ends a pass when it knows what follows. Do not wait for that
+    * where this looks at the stream. */
    pass(cb, X, VK_IMAGE_LAYOUT_GENERAL, SOURCE, t->reads);
+   hk_fs2cs_release_end(cmd);
    const struct hk_cs *cs = cmd->current_cs.cs;
    bool joined = cs && (cs->sync.kind & HK_SYNC_GFX) && cs->stats.cmds;
+   const size_t full_launch_B =
+      joined
+         ? (size_t)((const uint8_t *)cs->current - (const uint8_t *)cs->start)
+         : 0;
    uint32_t cmds = joined ? cs->stats.cmds : 0;
    pass(cb, Z, VK_IMAGE_LAYOUT_GENERAL, W, t->reads);
+   hk_fs2cs_release_end(cmd);
    joined = joined && cmd->current_cs.cs == cs && cs->stats.cmds > cmds &&
             (t->reads == UNKNOWN) == (cs->fs2cs_reads.bloom == UINT64_MAX);
 
@@ -267,9 +289,21 @@ check(VkCommandPool pool, const struct test *t)
    if (t->barrier == MEMORY || t->barrier == TRANSITION_MEMORY)
       memory_barrier(cb);
    /* M1 and M2 have no such record. */
-   const bool record = joined && !agx2 && cs->app_dispatch_end != cs->current;
-   for (unsigned i = 0; i < t->between; ++i)
+   const bool barrier_record =
+      joined && !agx2 && cs->app_dispatch_end != cs->current;
+   for (unsigned i = 0; i < t->between; ++i) {
       pass(cb, Y, VK_IMAGE_LAYOUT_GENERAL, SOURCE, KNOWN);
+      hk_fs2cs_release_end(cmd);
+   }
+   const uint8_t *const before_c =
+      joined ? (const uint8_t *)cs->current : NULL;
+   uint32_t tail_before_c = 0;
+   const bool have_tail_before_c =
+      joined && !agx2 &&
+      before_c >= (const uint8_t *)cs->start + AGX3_CDM_BARRIER_SIZE;
+   if (have_tail_before_c)
+      memcpy(&tail_before_c, before_c - AGX3_CDM_BARRIER_SIZE,
+             sizeof(tail_before_c));
    if (t->write == RENDER_PASS) {
       render_pass_object(cb, t->target, SOURCE);
    } else {
@@ -278,13 +312,27 @@ check(VkCommandPool pool, const struct test *t)
                                   : VK_IMAGE_LAYOUT_GENERAL,
            SOURCE, KNOWN);
    }
+   hk_fs2cs_release_end(cmd);
    joined = joined && cmd->current_cs.cs == cs &&
             cs->stats.cmds > cmds + t->between;
 
    if (joined) {
       const uint32_t found = cs->stats.flushes - flushes;
+      uint32_t tail_after_c = 0;
+      if (have_tail_before_c)
+         memcpy(&tail_after_c, before_c - AGX3_CDM_BARRIER_SIZE,
+                sizeof(tail_after_c));
+      const bool pass_c_kept_record =
+         have_tail_before_c && !found &&
+         (size_t)((const uint8_t *)cs->current - before_c) == full_launch_B &&
+         tail_after_c == tail_before_c;
+      const bool record = barrier_record || pass_c_kept_record;
       const enum order order = found ? FLUSH : record ? RECORD : OVERLAP;
-      const unsigned expected = agx2 ? t->agx2 : t->agx3;
+      const bool agx3_war_weak =
+         !agx2 && agx_chip_is_agx3_single_die(dev->dev.chip) &&
+         !agx_cdm_ordering_memory_scope(&dev->dev);
+      const unsigned expected =
+         agx2 ? t->agx2 : (t->war_only && agx3_war_weak ? RECORD : t->agx3);
       const bool ok = (order & expected) != 0;
       printf("%s %-52s %u flushes%s, expected%s%s%s\n", ok ? "ok  " : "FAIL",
              t->name, found, record ? " and a record" : "",
@@ -304,44 +352,44 @@ static const struct test tests[] = {
    /* M1 and M2 order each pass after the one before it without a barrier
     * (hk_CmdEndRendering()), and take the flush of a global barrier at once. */
    {"no barrier, write W",
-    KNOWN, NONE, 0, W, GENERAL, FLUSH, OVERLAP},
+    KNOWN, NONE, 0, W, GENERAL, FLUSH, OVERLAP, false},
    {"memory barrier, write W",
-    KNOWN, MEMORY, 0, W, GENERAL, FLUSH, FLUSH},
+    KNOWN, MEMORY, 0, W, GENERAL, FLUSH, FLUSH, true},
    {"memory barrier, write Y, write W",
-    KNOWN, MEMORY, 1, W, GENERAL, FLUSH, FLUSH},
+    KNOWN, MEMORY, 1, W, GENERAL, FLUSH, FLUSH, true},
    {"memory barrier, write Y",
-    KNOWN, MEMORY, 0, Y, GENERAL, FLUSH, OVERLAP},
+    KNOWN, MEMORY, 0, Y, GENERAL, FLUSH, OVERLAP, false},
    {"memory barrier, write X",
-    KNOWN, MEMORY, 0, X, GENERAL, FLUSH, FLUSH},
+    KNOWN, MEMORY, 0, X, GENERAL, FLUSH, FLUSH, false},
    {"image barrier on X, write W",
-    KNOWN, IMAGE_X, 0, W, GENERAL, FLUSH, FLUSH},
+    KNOWN, IMAGE_X, 0, W, GENERAL, FLUSH, FLUSH, false},
    /* M3 and later keep the ordering record of pass B here. */
    {"image barrier on another image, write W",
-    KNOWN, IMAGE_OTHER, 0, W, GENERAL, FLUSH, RECORD},
+    KNOWN, IMAGE_OTHER, 0, W, GENERAL, FLUSH, RECORD, false},
    {"image barrier on another image, write Y",
-    KNOWN, IMAGE_OTHER, 0, Y, GENERAL, OVERLAP, RECORD},
+    KNOWN, IMAGE_OTHER, 0, Y, GENERAL, OVERLAP, RECORD, false},
 
    /* The layout is that of an attachment because of the barrier itself. */
    {"transition of W, write W",
-    KNOWN, TRANSITION, 0, W, ATTACHMENT, FLUSH, RECORD},
+    KNOWN, TRANSITION, 0, W, ATTACHMENT, FLUSH, RECORD, false},
    {"unknown reads, transition of W, write W",
-    UNKNOWN, TRANSITION, 0, W, ATTACHMENT, FLUSH, RECORD},
+    UNKNOWN, TRANSITION, 0, W, ATTACHMENT, FLUSH, RECORD, false},
    {"unknown reads, transition of W, memory barrier, write W",
-    UNKNOWN, TRANSITION_MEMORY, 0, W, ATTACHMENT, FLUSH, RECORD | FLUSH},
+    UNKNOWN, TRANSITION_MEMORY, 0, W, ATTACHMENT, FLUSH, RECORD | FLUSH, false},
 
    /* The layout tells that pass B did not read Y. */
    {"unknown reads, memory barrier, write Y",
-    UNKNOWN, MEMORY, 0, Y, ATTACHMENT, FLUSH, OVERLAP},
+    UNKNOWN, MEMORY, 0, Y, ATTACHMENT, FLUSH, OVERLAP, false},
    {"unknown reads, memory barrier, write Y in GENERAL",
-    UNKNOWN, MEMORY, 0, Y, GENERAL, FLUSH, FLUSH},
+    UNKNOWN, MEMORY, 0, Y, GENERAL, FLUSH, FLUSH, true},
 
    /* The layout tells nothing: the transition comes with the pass. */
    {"render pass object, write W",
-    KNOWN, NONE, 0, W, RENDER_PASS, FLUSH, FLUSH},
+    KNOWN, NONE, 0, W, RENDER_PASS, FLUSH, FLUSH, true},
    {"render pass object, write Y",
-    KNOWN, NONE, 0, Y, RENDER_PASS, FLUSH, OVERLAP},
+    KNOWN, NONE, 0, Y, RENDER_PASS, FLUSH, OVERLAP, false},
    {"unknown reads, render pass object, write Y",
-    UNKNOWN, NONE, 0, Y, RENDER_PASS, FLUSH, FLUSH},
+    UNKNOWN, NONE, 0, Y, RENDER_PASS, FLUSH, FLUSH, true},
 };
 
 static VkShaderModule
@@ -360,7 +408,7 @@ shader_module(const uint32_t *code, size_t size)
 /* For the render pass object, or for dynamic rendering without one. */
 static VkPipeline
 create_pipeline(VkShaderModule vs, VkShaderModule fs, VkPipelineLayout layout,
-                VkRenderPass rp)
+                VkRenderPass rp, bool depth_bias)
 {
    const VkPipelineShaderStageCreateInfo stages[] = {
       {
@@ -396,6 +444,8 @@ create_pipeline(VkShaderModule vs, VkShaderModule fs, VkPipelineLayout layout,
       .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
       .polygonMode = VK_POLYGON_MODE_FILL,
       .cullMode = VK_CULL_MODE_NONE,
+      .depthBiasEnable = depth_bias,
+      .depthBiasSlopeFactor = depth_bias ? 1.0f : 0.0f,
       .lineWidth = 1,
    };
    const VkPipelineMultisampleStateCreateInfo ms = {
@@ -511,7 +561,7 @@ create_binds(enum reads reads, VkSampler sampler, VkShaderModule vs,
    }
 
    binds[reads].pipeline =
-      create_pipeline(vs, fs, binds[reads].layout, VK_NULL_HANDLE);
+      create_pipeline(vs, fs, binds[reads].layout, VK_NULL_HANDLE, false);
 }
 
 static void
@@ -573,6 +623,44 @@ create_render_pass(void)
       CHECK(PROC(CreateFramebuffer)(device, &fb, NULL, &framebuffers[i]) ==
             VK_SUCCESS);
    }
+}
+
+/* Whether a pass that is the first in its command buffer runs as a dispatch. */
+static void
+check_depth_bias(VkCommandPool pool, VkShaderModule vs, VkShaderModule fs,
+                 bool reads_z, bool depth_bias)
+{
+   VkPipeline pipeline =
+      create_pipeline(vs, fs, binds[KNOWN].layout, VK_NULL_HANDLE, depth_bias);
+   VkCommandBuffer cb;
+   const VkCommandBufferAllocateInfo cai = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = pool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+   };
+   CHECK(PROC(AllocateCommandBuffers)(device, &cai, &cb) == VK_SUCCESS);
+   const VkCommandBufferBeginInfo bi = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   CHECK(PROC(BeginCommandBuffer)(cb, &bi) == VK_SUCCESS);
+   VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+   image_barrier(cb, X, VK_PIPELINE_STAGE_2_NONE, 0, VK_IMAGE_LAYOUT_UNDEFINED,
+                 VK_IMAGE_LAYOUT_GENERAL);
+
+   pass_with(cb, X, VK_IMAGE_LAYOUT_GENERAL, pipeline, SOURCE, KNOWN);
+   hk_fs2cs_release_end(cmd);
+   const struct hk_cs *cs = cmd->current_cs.cs;
+   const bool dispatch = cs && (cs->sync.kind & HK_SYNC_GFX) && cs->stats.cmds;
+   const bool ok = dispatch == !reads_z;
+   printf("%s depth bias %-3s, gl_FragCoord.z %-8s runs as a %s\n",
+          ok ? "ok  " : "FAIL", depth_bias ? "on" : "off",
+          reads_z ? "read" : "not read", dispatch ? "dispatch" : "render");
+   failed |= !ok;
+
+   CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   PROC(DestroyPipeline)(device, pipeline, NULL);
 }
 
 int
@@ -674,11 +762,13 @@ main(void)
       shader_module(hk_fs2cs_order_vert, sizeof(hk_fs2cs_order_vert));
    VkShaderModule fs =
       shader_module(hk_fs2cs_order_frag, sizeof(hk_fs2cs_order_frag));
+   VkShaderModule fs_depth = shader_module(hk_fs2cs_order_depth_frag,
+                                           sizeof(hk_fs2cs_order_depth_frag));
    for (enum reads i = 0; i < NUM_READS; ++i)
       create_binds(i, sampler, vs, fs);
    create_render_pass();
    render_pass_pipeline =
-      create_pipeline(vs, fs, binds[KNOWN].layout, render_pass);
+      create_pipeline(vs, fs, binds[KNOWN].layout, render_pass, false);
 
    const VkCommandPoolCreateInfo pool_info = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -689,6 +779,8 @@ main(void)
    printf("%s\n", agx_chip_name(dev->dev.chip));
    for (unsigned i = 0; i < ARRAY_SIZE(tests); ++i)
       check(pool, &tests[i]);
+   for (unsigned i = 0; i < 4; ++i)
+      check_depth_bias(pool, vs, i & 1 ? fs_depth : fs, i & 1, i & 2);
 
    PROC(DestroyCommandPool)(device, pool, NULL);
    PROC(DestroyPipeline)(device, render_pass_pipeline, NULL);
@@ -701,6 +793,7 @@ main(void)
    }
    PROC(DestroyShaderModule)(device, vs, NULL);
    PROC(DestroyShaderModule)(device, fs, NULL);
+   PROC(DestroyShaderModule)(device, fs_depth, NULL);
    for (enum image i = 0; i < NUM_IMAGES; ++i) {
       PROC(DestroyFramebuffer)(device, framebuffers[i], NULL);
       PROC(DestroyImageView)(device, views[i], NULL);

@@ -8,6 +8,7 @@
 #include "hk_descriptor_set.h"
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
+#include "hk_physical_device.h"
 
 #include "compiler/glsl_types.h"
 #include "nir_builder.h"
@@ -4783,6 +4784,8 @@ hk_nir_build_tiled_byte_stencil(void *mem_ctx, const nir_shader *orig_nir,
 
    b.shader->info.zero_initialize_shared_memory =
       orig_nir->info.zero_initialize_shared_memory;
+   b.shader->info.float_controls_execution_mode =
+      orig_nir->info.float_controls_execution_mode;
 
    if (plan->elem_kind == HK_BYTE_STENCIL_ELEM_RGBA8_CLAMPED) {
       if (plan->axis == HK_BYTE_STENCIL_HORIZ)
@@ -4878,7 +4881,8 @@ hk_byte_stencil_validate_dispatch_core(
    bool alias_free, const struct hk_descriptor_state *desc,
    const struct hk_byte_stencil_plan *plan, uint32_t base_x, uint32_t base_y,
    uint32_t base_z, uint32_t groups_x, uint32_t groups_y, uint32_t groups_z,
-   uint32_t *out_groups_x, uint32_t *out_groups_y)
+   uint32_t max_groups_x, uint32_t max_groups_y, uint32_t *out_groups_x,
+   uint32_t *out_groups_y)
 {
    if (!alias_free || !desc || !plan || !out_groups_x || !out_groups_y)
       return false;
@@ -4954,8 +4958,16 @@ hk_byte_stencil_validate_dispatch_core(
                            w_bytes))
       return false;
 
-   *out_groups_x = DIV_ROUND_UP((uint32_t)width, (uint32_t)plan->tile_w);
-   *out_groups_y = DIV_ROUND_UP((uint32_t)height, (uint32_t)plan->tile_h);
+   const uint32_t new_groups_x =
+      DIV_ROUND_UP((uint32_t)width, (uint32_t)plan->tile_w);
+   const uint32_t new_groups_y =
+      DIV_ROUND_UP((uint32_t)height, (uint32_t)plan->tile_h);
+   if (new_groups_x == 0 || new_groups_y == 0 ||
+       new_groups_x > max_groups_x || new_groups_y > max_groups_y)
+      return false;
+
+   *out_groups_x = new_groups_x;
+   *out_groups_y = new_groups_y;
    return true;
 }
 
@@ -4969,7 +4981,12 @@ hk_byte_stencil_validate_dispatch(const struct hk_device *dev,
                                   uint32_t *out_groups_x,
                                   uint32_t *out_groups_y)
 {
-   if (!dev)
+   if (!dev || !dev->vk.physical)
+      return false;
+
+   const uint32_t *max_wg =
+      dev->vk.physical->properties.maxComputeWorkGroupCount;
+   if (max_wg[2] < 1)
       return false;
 
    /* Guarantee 1:1 physical-to-VA mapping across all writable buffers so VA
@@ -4977,9 +4994,10 @@ hk_byte_stencil_validate_dispatch(const struct hk_device *dev,
    const bool alias_free =
       p_atomic_read(&dev->va_alias_resources) == 0 &&
       p_atomic_read(&dev->alias_live) == 0 &&
+      p_atomic_read(&dev->sparse_alias.active_objects) == 0 &&
       !hk_cdm_alias_scope(dev);
 
    return hk_byte_stencil_validate_dispatch_core(
       alias_free, desc, plan, base_x, base_y, base_z, groups_x, groups_y,
-      groups_z, out_groups_x, out_groups_y);
+      groups_z, max_wg[0], max_wg[1], out_groups_x, out_groups_y);
 }

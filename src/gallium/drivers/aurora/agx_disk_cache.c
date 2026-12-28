@@ -215,6 +215,7 @@ destroy_cached_shader(struct agx_device *dev, struct agx_compiled_shader *so)
    free(so->inline_blend_nir);
    agx_bo_unreference(dev, so->agx3_compute_bo);
    agx_bo_unreference(dev, so->bo);
+   simple_mtx_destroy(&so->template_lock);
    FREE(so);
 }
 
@@ -222,7 +223,7 @@ static struct agx_compiled_shader *
 read_shader(struct agx_screen *screen, struct blob_reader *blob,
             const struct agx_uncompiled_shader *uncompiled, bool is_root)
 {
-   struct agx_compiled_shader *binary = CALLOC_STRUCT(agx_compiled_shader);
+   struct agx_compiled_shader *binary = agx_alloc_compiled_shader();
    if (!binary)
       return NULL;
 

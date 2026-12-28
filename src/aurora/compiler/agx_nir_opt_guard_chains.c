@@ -83,6 +83,131 @@
 #define MAX_LIVE_HOISTED_DWORDS  48u
 #define MIN_COALESCE_BODY_INSTRS 12u
 
+/* Separable reconstruction filters can repeat the same guarded weights for
+ * every row. CSE cannot see across the branches and lowering a single sine
+ * expands it into a full range reduction. Compare the short scalar expressions
+ * before lowering. Bound the total visits, including shared subexpressions.
+ */
+static bool
+same_guarded_math(nir_def *a, nir_def *b, unsigned *budget, bool *trig)
+{
+   if (a == b)
+      return true;
+   if (!*budget || a->bit_size != b->bit_size || a->num_components != 1 ||
+       b->num_components != 1)
+      return false;
+   --*budget;
+
+   if (nir_def_is_const(a) && nir_def_is_const(b))
+      return nir_instrs_equal(nir_def_instr(a), nir_def_instr(b));
+
+   nir_alu_instr *x = nir_def_as_alu_or_null(a);
+   nir_alu_instr *y = nir_def_as_alu_or_null(b);
+   if (!x || !y || x->op != y->op || x->fp_math_ctrl != y->fp_math_ctrl)
+      return false;
+
+   switch (x->op) {
+   case nir_op_fsin:
+   case nir_op_fcos:
+      *trig = true;
+      break;
+   case nir_op_fmul:
+   case nir_op_fdiv:
+   case nir_op_frcp:
+   case nir_op_f2f16:
+   case nir_op_f2f32:
+      break;
+   default:
+      return false;
+   }
+
+   for (unsigned i = 0; i < nir_op_infos[x->op].num_inputs; ++i) {
+      if (x->src[i].swizzle[0] != y->src[i].swizzle[0] ||
+          !same_guarded_math(x->src[i].src.ssa, y->src[i].src.ssa, budget, trig))
+         return false;
+   }
+   return true;
+}
+
+static nir_phi_instr *
+guarded_scalar(nir_if *nif)
+{
+   if (nir_if_first_then_block(nif) != nir_if_last_then_block(nif) ||
+       nir_if_first_else_block(nif) != nir_if_last_else_block(nif) ||
+       nir_block_ends_in_jump(nir_if_last_then_block(nif)) ||
+       nir_block_ends_in_jump(nir_if_last_else_block(nif)))
+      return NULL;
+
+   nir_block *merge = nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+   nir_phi_instr *phi = nir_first_phi_in_block(merge);
+   if (!phi || nir_next_phi(phi) || phi->def.num_components != 1 ||
+       nir_def_is_unused(&phi->def))
+      return NULL;
+   return phi;
+}
+
+static nir_def *
+guard_edge(nir_phi_instr *phi, nir_block *block)
+{
+   return nir_phi_get_src_from_block(phi, block)->src.ssa;
+}
+
+static bool
+reuse_guarded_trig(nir_if *nif)
+{
+   nir_phi_instr *phi = guarded_scalar(nif);
+   if (!phi)
+      return false;
+
+   /* Earlier siblings in the same structured list dominate this merge.
+    * Match each edge separately. Reuse the merged value so no invocation
+    * evaluates arithmetic outside its original guard. */
+   nir_cf_node *node = &nif->cf_node;
+   for (unsigned i = 0; i < 16; ++i) {
+      node = nir_cf_node_prev(nir_cf_node_prev(node));
+      if (!node || node->type != nir_cf_node_if)
+         break;
+      nir_if *prev = nir_cf_node_as_if(node);
+      if (!nir_srcs_equal(prev->condition, nif->condition))
+         continue;
+
+      nir_phi_instr *old = guarded_scalar(prev);
+      if (!old || old->def.bit_size != phi->def.bit_size)
+         continue;
+
+      unsigned budget = 32;
+      bool trig = false;
+      if (same_guarded_math(guard_edge(old, nir_if_last_then_block(prev)),
+                            guard_edge(phi, nir_if_last_then_block(nif)),
+                            &budget, &trig) &&
+          same_guarded_math(guard_edge(old, nir_if_last_else_block(prev)),
+                            guard_edge(phi, nir_if_last_else_block(nif)),
+                            &budget, &trig) && trig) {
+         nir_def_rewrite_uses(&phi->def, &old->def);
+         return true;
+      }
+   }
+   return false;
+}
+
+bool
+agx_nir_opt_reuse_guarded_trig(nir_shader *shader)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, shader) {
+      bool changed = false;
+      if (impl->structured) {
+         nir_foreach_block(block, impl) {
+            nir_if *nif = nir_block_get_following_if(block);
+            if (nif && !list_is_singular(&nif->condition.ssa->uses))
+               changed |= reuse_guarded_trig(nif);
+         }
+      }
+      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
 static unsigned
 load_bytes(const nir_intrinsic_instr *intr)
 {

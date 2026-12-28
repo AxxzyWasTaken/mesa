@@ -416,6 +416,40 @@ test_native_immediate_subtract(void)
    }
    d=m5[0].d; d.wait_mask=256;
    CHECK(!agx3_isub_immediate_encode(AGX_ISA_ENCODING_AGX3C,&d,out,&len));
+
+   /* AGX3C/AGX3D 32-bit saturating add/sub with 8-bit immediate in slot B:
+    * unsigned accepts 0..255 (f28=0, f43=0, f54=1), signed accepts 0..127
+    * (f28=1, f43=1, f54=1). Narrow sources, AGX3B, and signed >127 reject. */
+   const struct agx3_isub_imm_desc sat_u_sub = {
+      .dest = 4, .src = 6, .immediate = 255, .src_kill = true, .saturate = true,
+      .wait_mask = 1,
+   };
+   CHECK(agx3_isub_immediate_encode(AGX_ISA_ENCODING_AGX3C, &sat_u_sub, out, &len));
+   CHECK(len == 12);
+   CHECK(agx3_iadd_immediate_encode(AGX_ISA_ENCODING_AGX3C, &sat_u_sub, out, &len));
+   CHECK(len == 12);
+   CHECK(!agx3_isub_immediate_encode(AGX_ISA_ENCODING_AGX3B, &sat_u_sub, out, &len));
+
+   struct agx3_isub_imm_desc sat_s = {
+      .dest = 4, .src = 6, .immediate = 127, .sign_extend = true,
+      .saturate = true, .imm_signed = true,
+   };
+   CHECK(agx3_isub_immediate_encode(AGX_ISA_ENCODING_AGX3C, &sat_s, out, &len));
+   CHECK(len == 12);
+   CHECK(agx3_iadd_immediate_encode(AGX_ISA_ENCODING_AGX3C, &sat_s, out, &len));
+   CHECK(len == 12);
+
+   sat_s.immediate = 128;
+   CHECK(!agx3_isub_immediate_encode(AGX_ISA_ENCODING_AGX3C, &sat_s, out, &len));
+   CHECK(!agx3_iadd_immediate_encode(AGX_ISA_ENCODING_AGX3C, &sat_s, out, &len));
+
+   struct agx3_isub_imm_desc sat_bad = sat_u_sub;
+   sat_bad.src_16 = true;
+   CHECK(!agx3_isub_immediate_encode(AGX_ISA_ENCODING_AGX3C, &sat_bad, out, &len));
+   sat_bad = sat_u_sub;
+   sat_bad.saturate = false;
+   sat_bad.imm_signed = true;
+   CHECK(!agx3_isub_immediate_encode(AGX_ISA_ENCODING_AGX3C, &sat_bad, out, &len));
 }
 
 static void
@@ -795,7 +829,7 @@ test_m5_imad(void)
    CHECK(!agx3_imad_encode_g18g(AGX_ISA_ENCODING_AGX3C,&d,out,&len));
    d.dest_64 = false;
    d.src_a_16 = true;
-   CHECK(!agx3_imad_encode_g18g(AGX_ISA_ENCODING_AGX3C,&d,out,&len));
+   CHECK(agx3_imad_encode_g18g(AGX_ISA_ENCODING_AGX3C,&d,out,&len));
    d.src_a_16 = false;
    d.src_c_cache = d.src_c_kill = true;
    CHECK(!agx3_imad_encode(AGX_ISA_ENCODING_AGX3C,&d,out,&len));

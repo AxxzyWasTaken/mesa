@@ -22,11 +22,13 @@ hk_descriptor_set_layout_hash(struct hk_descriptor_set_layout *layout)
    const bool push = layout->vk.flags &
       VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
    BLAKE3_UPDATE_VALUE(push);
-   /* Descriptor-buffer sets are never read on the CPU at record time, so
-    * shaders compile differently for them (HK_FEAT_DESCRIPTOR_BUFFER). */
+   /* Descriptor-buffer and update-after-bind-pool sets are never snapshotted on
+    * the CPU at record time (HK_FEAT_DESCRIPTOR_BUFFER / hk_static_set_mask()),
+    * so shaders compile differently for them. */
    const VkDescriptorSetLayoutCreateFlags buffer_flags = layout->vk.flags &
       (VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT |
-       VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT);
+       VK_DESCRIPTOR_SET_LAYOUT_CREATE_EMBEDDED_IMMUTABLE_SAMPLERS_BIT_EXT |
+       VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT);
    BLAKE3_UPDATE_VALUE(buffer_flags);
    BLAKE3_UPDATE_VALUE(layout->descriptor_generation);
    BLAKE3_UPDATE_VALUE(layout->native_sampler_indices);
@@ -55,6 +57,7 @@ hk_descriptor_set_layout_hash(struct hk_descriptor_set_layout *layout)
              * hk_nir_fold_known_lod_bias()). */
             if (sampler != NULL) {
                BLAKE3_UPDATE_VALUE(sampler->has_border);
+               BLAKE3_UPDATE_VALUE(sampler->deferred_rgba4_border);
                BLAKE3_UPDATE_VALUE(sampler->minmax_flags);
                BLAKE3_UPDATE_VALUE(sampler->mip_lod_bias);
                BLAKE3_UPDATE_VALUE(sampler->d3d_nearest_mip_noop_at_zero);
@@ -70,4 +73,72 @@ hk_descriptor_set_layout_hash(struct hk_descriptor_set_layout *layout)
    }
 #undef BLAKE3_UPDATE_VALUE
    _mesa_blake3_final(&blake3_ctx, layout->vk.blake3);
+
+   if (!layout->has_immutable_samplers) {
+      layout->immutable_samplers_hash = 0;
+      return;
+   }
+
+   struct mesa_blake3 imm_ctx;
+   _mesa_blake3_init(&imm_ctx);
+#define IMM_UPDATE(x) _mesa_blake3_update(&imm_ctx, &(x), sizeof(x))
+   for (uint32_t b = 0; b < layout->binding_count; b++) {
+      const struct hk_descriptor_set_binding_layout *binding =
+         &layout->binding[b];
+      if (!binding->immutable_samplers)
+         continue;
+      IMM_UPDATE(b);
+      IMM_UPDATE(binding->type);
+      IMM_UPDATE(binding->offset);
+      IMM_UPDATE(binding->stride);
+      IMM_UPDATE(binding->array_size);
+      for (uint32_t i = 0; i < binding->array_size; i++) {
+         const struct hk_sampler *sampler = binding->immutable_samplers[i];
+         const bool present = sampler != NULL;
+         IMM_UPDATE(present);
+         if (!present)
+            continue;
+         IMM_UPDATE(sampler->plane_count);
+         const unsigned planes =
+            MIN2(sampler->plane_count, (unsigned)ARRAY_SIZE(sampler->planes));
+         for (unsigned p = 0; p < planes; p++) {
+            const bool has_hw = sampler->planes[p].hw != NULL;
+            IMM_UPDATE(has_hw);
+            if (has_hw) {
+               IMM_UPDATE(sampler->planes[p].hw->index);
+               IMM_UPDATE(sampler->planes[p].hw->key);
+            }
+            const bool has_unbiased = sampler->planes[p].unbiased != NULL;
+            IMM_UPDATE(has_unbiased);
+            if (has_unbiased)
+               IMM_UPDATE(sampler->planes[p].unbiased->index);
+         }
+         const bool has_r4_hw = sampler->rgba4_clamp_1_hw != NULL;
+         IMM_UPDATE(has_r4_hw);
+         if (has_r4_hw)
+            IMM_UPDATE(sampler->rgba4_clamp_1_hw->index);
+         const bool has_r4_unbiased = sampler->rgba4_clamp_1_unbiased != NULL;
+         IMM_UPDATE(has_r4_unbiased);
+         if (has_r4_unbiased)
+            IMM_UPDATE(sampler->rgba4_clamp_1_unbiased->index);
+         IMM_UPDATE(sampler->lod_bias_fp16);
+         IMM_UPDATE(sampler->mip_lod_bias);
+         IMM_UPDATE(sampler->minmax_flags);
+         IMM_UPDATE(sampler->minmax_orig_word);
+         IMM_UPDATE(sampler->has_border);
+         IMM_UPDATE(sampler->deferred_rgba4_border);
+         IMM_UPDATE(sampler->border_is_int);
+         IMM_UPDATE(sampler->custom_border);
+         const bool has_ycbcr = sampler->vk.ycbcr_conversion != NULL;
+         IMM_UPDATE(has_ycbcr);
+         if (has_ycbcr)
+            IMM_UPDATE(sampler->ycbcr);
+      }
+   }
+#undef IMM_UPDATE
+   blake3_hash imm_hash;
+   _mesa_blake3_final(&imm_ctx, imm_hash);
+   uint64_t h = 0;
+   memcpy(&h, imm_hash, sizeof(h));
+   layout->immutable_samplers_hash = h ? h : 1u;
 }

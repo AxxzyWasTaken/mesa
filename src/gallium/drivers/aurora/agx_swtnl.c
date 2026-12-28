@@ -25,6 +25,7 @@
 #include "draw/draw_private.h"
 #include "draw/draw_vbuf.h"
 #include "draw/draw_vertex.h"
+#include "draw/draw_vs.h"
 #include "nir/nir_to_tgsi.h"
 #include "tgsi/tgsi_exec.h"
 #include "tgsi/tgsi_from_mesa.h"
@@ -234,8 +235,8 @@ swtnl_destroy(struct vbuf_render *render)
 
 /* The vertex shader that hands the CPU's output vertices to the fragment
  * shader: attribute 0 is the position, then one vec4 per varying slot, then
- * the point size. The primitive ID is a vec4 of equal words, and one is passed
- * on. */
+ * the point size. The primitive ID and fog coordinate are 1-component
+ * varyings carried in a vec4 attribute, and one component is passed on. */
 static void *
 agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
 {
@@ -276,7 +277,9 @@ agx_swtnl_passthrough_vs(struct agx_context *ctx, uint64_t slots, bool psiz)
       const gl_varying_slot slot = order[attrib];
       const unsigned in_comps = slot == VARYING_SLOT_PSIZ ? 1 : 4;
       const unsigned out_comps =
-         slot == VARYING_SLOT_PRIMITIVE_ID ? 1 : in_comps;
+         (slot == VARYING_SLOT_PRIMITIVE_ID || slot == VARYING_SLOT_FOGC)
+            ? 1
+            : in_comps;
 
       nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in,
                                              glsl_vec_type(in_comps), "in");
@@ -1458,6 +1461,68 @@ agx_swtnl_init(struct agx_context *ctx)
    return true;
 }
 
+#define AGX_SWTNL_SHADER_CACHE_LIMIT 256u
+
+struct agx_swtnl_cached_shader {
+   void *shader;
+   mesa_shader_stage type;
+   bool failed;
+};
+
+static void
+agx_swtnl_delete_entry(struct agx_context *ctx,
+                       struct agx_swtnl_cached_shader *entry)
+{
+   if (!entry)
+      return;
+
+   if (entry->shader && ctx->swtnl_draw) {
+      switch (entry->type) {
+      case MESA_SHADER_VERTEX: {
+         struct draw_vertex_shader *dvs = entry->shader;
+         if (ctx->swtnl_draw->vs.vertex_shader == dvs)
+            draw_bind_vertex_shader(ctx->swtnl_draw, NULL);
+         /* vs_exec_delete() frees dvs->state.tokens without clearing
+          * machine->Tokens, allowing allocator ABA reuse to skip rebinding. */
+         if (!ctx->swtnl_draw->llvm && ctx->swtnl_draw->vs.tgsi.machine &&
+             ctx->swtnl_draw->vs.tgsi.machine->Tokens == dvs->state.tokens)
+            ctx->swtnl_draw->vs.tgsi.machine->Tokens = NULL;
+         draw_delete_vertex_shader(ctx->swtnl_draw, dvs);
+         break;
+      }
+      case MESA_SHADER_TESS_CTRL:
+         if (ctx->swtnl_draw->tcs.tess_ctrl_shader == entry->shader)
+            draw_bind_tess_ctrl_shader(ctx->swtnl_draw, NULL);
+         draw_delete_tess_ctrl_shader(ctx->swtnl_draw, entry->shader);
+         break;
+      case MESA_SHADER_TESS_EVAL:
+         if (ctx->swtnl_draw->tes.tess_eval_shader == entry->shader)
+            draw_bind_tess_eval_shader(ctx->swtnl_draw, NULL);
+         draw_delete_tess_eval_shader(ctx->swtnl_draw, entry->shader);
+         break;
+      case MESA_SHADER_GEOMETRY:
+         if (ctx->swtnl_draw->gs.geometry_shader == entry->shader)
+            draw_bind_geometry_shader(ctx->swtnl_draw, NULL);
+         draw_delete_geometry_shader(ctx->swtnl_draw, entry->shader);
+         break;
+      default:
+         break;
+      }
+   }
+   FREE(entry);
+}
+
+static void
+agx_swtnl_clear_shaders(struct agx_context *ctx)
+{
+   if (!ctx->swtnl_shaders)
+      return;
+
+   hash_table_u64_foreach(ctx->swtnl_shaders, entry)
+      agx_swtnl_delete_entry(ctx, entry.data);
+   _mesa_hash_table_u64_clear(ctx->swtnl_shaders);
+}
+
 void
 agx_swtnl_destroy(struct agx_context *ctx)
 {
@@ -1469,6 +1534,12 @@ agx_swtnl_destroy(struct agx_context *ctx)
          ctx->base.delete_vs_state(&ctx->base, entry.data);
       _mesa_hash_table_u64_destroy(ctx->swtnl_vs);
       ctx->swtnl_vs = NULL;
+   }
+
+   if (ctx->swtnl_shaders) {
+      agx_swtnl_clear_shaders(ctx);
+      _mesa_hash_table_u64_destroy(ctx->swtnl_shaders);
+      ctx->swtnl_shaders = NULL;
    }
 
    /* The vbuf stage owns the render. */
@@ -1484,6 +1555,8 @@ agx_swtnl_destroy(struct agx_context *ctx)
 static unsigned
 swtnl_widen_bit_size(const nir_instr *instr, void *data)
 {
+   if (instr->type == nir_instr_type_phi)
+      return nir_instr_as_phi(instr)->def.bit_size == 16 ? 32 : 0;
    if (instr->type != nir_instr_type_alu)
       return 0;
 
@@ -1502,13 +1575,12 @@ swtnl_widen_bit_size(const nir_instr *instr, void *data)
    return narrow ? 32 : 0;
 }
 
-
-/* After swtnl_widen_bit_size only conversions touch 16-bit values. gallivm
- * mistranslates those in vertex-pipeline stages (the mediump executors of
- * the geometry and tessellation builtins crashed in cast_type), so carry
- * every 16-bit value in 32 bits: floats rounded to half precision with
- * fquantize2f16, integers with their low 16 bits significant and extended
- * where they are converted back. */
+/* After swtnl_widen_bit_size only conversions, moves and packs touch 16-bit
+ * values. nir_to_tgsi has none of those at 16 bits, and gallivm mistranslates
+ * them in vertex-pipeline stages (the mediump executors of the geometry and
+ * tessellation builtins crashed in cast_type), so carry every 16-bit value in
+ * 32 bits: floats rounded to half precision with fquantize2f16, integers with
+ * their low 16 bits significant and extended where they are converted back. */
 
 /* fquantize2f16 in 32-bit arithmetic (gallivm has no fquantize2f16): round
  * the mantissa to ten bits, flush half denormals to signed zero and
@@ -1532,6 +1604,42 @@ strip16_extend(nir_builder *b, nir_def *raw, bool sign)
 {
    return sign ? nir_ishr_imm(b, nir_ishl_imm(b, raw, 16), 16)
                : nir_iand_imm(b, raw, 0xffff);
+}
+
+/* The half-float bits of a 32-bit float in 32-bit arithmetic. Round to nearest
+ * even, overflow to infinity, keep NaN; a half denormal is
+ * round(|f| * 2^24). */
+static nir_def *
+swtnl_half_bits(nir_builder *b, nir_def *f)
+{
+   nir_def *sign = nir_iand_imm(b, nir_ushr_imm(b, f, 16), 0x8000);
+   nir_def *abs = nir_iand_imm(b, f, 0x7fffffff);
+   nir_def *r = nir_iadd_imm(b, abs, -0x38000000);
+   r = nir_iadd(
+      b, r, nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, r, 13), 1), 0xfff));
+   r = nir_umin(b, nir_ushr_imm(b, r, 13), nir_imm_int(b, 0x7c00));
+   nir_def *denormal = nir_f2u32(
+      b, nir_fround_even(b, nir_fmul_imm(b, nir_fabs(b, f), 16777216.0)));
+   r = nir_bcsel(b, nir_ult(b, abs, nir_imm_int(b, 0x38800000)), denormal, r);
+   r = nir_bcsel(b, nir_ult(b, nir_imm_int(b, 0x7f800000), abs),
+                 nir_imm_int(b, 0x7e00), r);
+   return nir_ior(b, sign, r);
+}
+
+/* The 32-bit float with the half-float bits in the low half of `h`, exactly:
+ * a half denormal is mantissa * 2^-24, a normal 32-bit float. */
+static nir_def *
+swtnl_half_to_float(nir_builder *b, nir_def *h)
+{
+   nir_def *sign = nir_ishl_imm(b, nir_iand_imm(b, h, 0x8000), 16);
+   nir_def *abs = nir_iand_imm(b, h, 0x7fff);
+   nir_def *shifted = nir_ishl_imm(b, abs, 13);
+   nir_def *r = nir_iadd_imm(b, shifted, 0x38000000);
+   r = nir_bcsel(b, nir_ult(b, abs, nir_imm_int(b, 0x0400)),
+                 nir_fmul_imm(b, nir_u2f32(b, abs), 0x1p-24), r);
+   r = nir_bcsel(b, nir_uge(b, abs, nir_imm_int(b, 0x7c00)),
+                 nir_ior_imm(b, shifted, 0x7f800000), r);
+   return nir_ior(b, sign, r);
 }
 
 struct strip16_val {
@@ -1560,10 +1668,12 @@ strip16_const(nir_builder *b, nir_alu_instr *alu, unsigned i,
    return nir_build_imm(b, num_comps, 32, vals);
 }
 
+/* Source i as 32-bit floats if `type` is float, else as integers with the low
+ * 16 bits significant. A value carried the other way changes over here: 16-bit
+ * moves, packs and phis do not say which kind they hold. */
 static nir_def *
 strip16_src(nir_builder *b, nir_alu_instr *alu, unsigned i,
-            const struct strip16_val *map, unsigned map_cap,
-            bool typed_const, nir_alu_type const_type)
+            const struct strip16_val *map, unsigned map_cap, nir_alu_type type)
 {
    nir_def *src = nir_ssa_for_alu_src(b, alu, i);
    if (src->bit_size != 16)
@@ -1571,23 +1681,25 @@ strip16_src(nir_builder *b, nir_alu_instr *alu, unsigned i,
 
    const unsigned num_comps = nir_ssa_alu_instr_src_components(alu, i);
    nir_def *def = alu->src[i].src.ssa;
-   if (nir_def_instr(def)->type == nir_instr_type_load_const) {
-      if (!typed_const)
-         return NULL;
-      return strip16_const(b, alu, i, const_type);
-   }
+   if (nir_def_is_const(def))
+      return strip16_const(b, alu, i, type);
+   if (nir_def_is_undef(def))
+      return nir_undef(b, num_comps, 32);
 
    if (def->index >= map_cap)
       return NULL;
    nir_def *wide = map[def->index].def;
    if (!wide)
       return NULL;
-   if (typed_const && map[def->index].is_float != (const_type == nir_type_float))
-      return NULL;
    unsigned swizzle[NIR_MAX_VEC_COMPONENTS];
    for (unsigned c = 0; c < num_comps; ++c)
       swizzle[c] = alu->src[i].swizzle[c];
-   return nir_swizzle(b, wide, swizzle, num_comps);
+   wide = nir_swizzle(b, wide, swizzle, num_comps);
+
+   const bool is_float = type == nir_type_float;
+   if (map[def->index].is_float == is_float)
+      return wide;
+   return is_float ? swtnl_half_to_float(b, wide) : swtnl_half_bits(b, wide);
 }
 
 static bool
@@ -1614,33 +1726,19 @@ agx_swtnl_strip_16bit(nir_shader *nir)
             if ((nir_op_is_vec(alu->op) || alu->op == nir_op_mov ||
                  alu->op == nir_op_bcsel) && alu->def.bit_size == 16 &&
                 alu->def.index < map_cap) {
-               /* Infer whether the 16-bit lanes carry half-floats or integers
-                * from the mapped operands; never guess on constant-only ops or
-                * mixed float/int lanes. */
+               /* Floats if every operand is carried as floats; constants
+                * and undefined values follow the others. */
                bool have_kind = false;
-               bool is_float = false;
-               bool kind_ok = true;
+               bool is_float = true;
                for (unsigned i = 0; i < info->num_inputs; ++i) {
-                  if (alu->op == nir_op_bcsel && i == 0)
-                     continue;
                   nir_def *def = alu->src[i].src.ssa;
-                  if (def->bit_size != 16 ||
-                      nir_def_instr(def)->type == nir_instr_type_load_const)
+                  if (def->bit_size != 16 || nir_def_is_const(def) ||
+                      nir_def_is_undef(def))
                      continue;
-                  if (def->index >= map_cap || !map[def->index].def) {
-                     kind_ok = false;
-                     break;
-                  }
-                  if (!have_kind) {
-                     have_kind = true;
-                     is_float = map[def->index].is_float;
-                  } else if (is_float != map[def->index].is_float) {
-                     kind_ok = false;
-                     break;
-                  }
+                  have_kind = true;
+                  is_float &= def->index < map_cap && map[def->index].is_float;
                }
-               if (!kind_ok || !have_kind)
-                  continue;
+               is_float &= have_kind;
 
                b.cursor = nir_before_instr(instr);
                nir_def *srcs[NIR_MAX_VEC_COMPONENTS] = {0};
@@ -1652,8 +1750,7 @@ agx_swtnl_strip_16bit(nir_shader *nir)
                      srcs[0] = nir_ssa_for_alu_src(&b, alu, 0);
                      continue;
                   }
-                  srcs[i] = strip16_src(&b, alu, i, map, map_cap, true,
-                                        const_t);
+                  srcs[i] = strip16_src(&b, alu, i, map, map_cap, const_t);
                   ok = srcs[i] != NULL;
                }
                if (!ok)
@@ -1663,6 +1760,44 @@ agx_swtnl_strip_16bit(nir_shader *nir)
                   : alu->op == nir_op_mov ? srcs[0]
                                           : nir_vec(&b, srcs, info->num_inputs);
                map[alu->def.index].is_float = is_float;
+               progress = true;
+               continue;
+            }
+
+            /* The two halves of a word */
+            if (alu->op == nir_op_pack_32_2x16 ||
+                alu->op == nir_op_pack_32_2x16_split) {
+               const bool split = alu->op == nir_op_pack_32_2x16_split;
+               b.cursor = nir_before_instr(instr);
+               nir_def *x =
+                  strip16_src(&b, alu, 0, map, map_cap, nir_type_uint);
+               nir_def *y =
+                  split ? strip16_src(&b, alu, 1, map, map_cap, nir_type_uint)
+                        : x;
+               if (!x || !y)
+                  continue;
+               if (!split) {
+                  y = nir_channel(&b, x, 1);
+                  x = nir_channel(&b, x, 0);
+               }
+               nir_def_replace(&alu->def,
+                               nir_ior(&b, nir_iand_imm(&b, x, 0xffff),
+                                       nir_ishl_imm(&b, y, 16)));
+               progress = true;
+               continue;
+            }
+            if (alu->op == nir_op_unpack_32_2x16 ||
+                alu->op == nir_op_unpack_32_2x16_split_x ||
+                alu->op == nir_op_unpack_32_2x16_split_y) {
+               if (alu->def.index >= map_cap)
+                  continue;
+               b.cursor = nir_before_instr(instr);
+               nir_def *x = nir_ssa_for_alu_src(&b, alu, 0);
+               nir_def *y = nir_ushr_imm(&b, x, 16);
+               map[alu->def.index].def =
+                  alu->op == nir_op_unpack_32_2x16 ? nir_vec2(&b, x, y)
+                  : alu->op == nir_op_unpack_32_2x16_split_x ? x
+                                                             : y;
                progress = true;
                continue;
             }
@@ -1690,8 +1825,7 @@ agx_swtnl_strip_16bit(nir_shader *nir)
                continue;
 
             b.cursor = nir_before_instr(instr);
-            nir_def *src =
-               strip16_src(&b, alu, 0, map, map_cap, true, in_t);
+            nir_def *src = strip16_src(&b, alu, 0, map, map_cap, in_t);
             if (!src)
                continue;
 
@@ -1745,6 +1879,69 @@ agx_swtnl_strip_16bit(nir_shader *nir)
    return progress;
 }
 
+static const struct glsl_type *
+swtnl_widen_type(const struct glsl_type *type)
+{
+   const struct glsl_type *elem = glsl_without_array(type);
+   if (!glsl_type_is_vector_or_scalar(elem) || glsl_get_bit_size(elem) != 16)
+      return type;
+   return glsl_type_wrap_in_arrays(
+      glsl_vector_type(GLSL_TYPE_UINT, glsl_get_vector_elements(elem)), type);
+}
+
+static bool
+swtnl_widen_temp_access(nir_builder *b, nir_intrinsic_instr *intr,
+                        UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_deref &&
+       intr->intrinsic != nir_intrinsic_store_deref)
+      return false;
+
+   nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+   if (!nir_deref_mode_is(deref, nir_var_function_temp) ||
+       !glsl_type_is_vector_or_scalar(deref->type) ||
+       glsl_get_bit_size(deref->type) != 32)
+      return false;
+
+   if (intr->intrinsic == nir_intrinsic_load_deref) {
+      if (intr->def.bit_size != 16)
+         return false;
+      intr->def.bit_size = 32;
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *narrow = nir_u2u16(b, &intr->def);
+      nir_def_rewrite_uses_after(&intr->def, narrow);
+   } else {
+      if (nir_src_bit_size(intr->src[1]) != 16)
+         return false;
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_src_rewrite(&intr->src[1], nir_u2u32(b, intr->src[1].ssa));
+   }
+   return true;
+}
+
+/* A dynamically indexed mediump array stays in a variable: hold the 16-bit
+ * elements in 32-bit ones. */
+static bool
+swtnl_widen_temps(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_function_temp_variable(var, impl) {
+         const struct glsl_type *type = swtnl_widen_type(var->type);
+         progress |= type != var->type;
+         var->type = type;
+      }
+   }
+   if (!progress) {
+      nir_shader_preserve_all_metadata(nir);
+      return false;
+   }
+
+   nir_fixup_deref_types(nir);
+   nir_shader_intrinsics_pass(nir, swtnl_widen_temp_access,
+                              nir_metadata_control_flow, NULL);
+   return true;
+}
 
 /* The lowerings llvmpipe asks NIR for (lp_screen.c): gallivm translates
  * none of these ops. */
@@ -1802,33 +1999,21 @@ swtnl_algebraic(nir_shader *nir)
    return progress;
 }
 
-/* The state tracker finalized the shader for this driver, which can leave
- * amul in it; the draw module knows only imul. */
-/* The half-float bits of a 32-bit float in 32-bit arithmetic: the 16-bit
- * widening below carries f2f16 results as 32-bit floats, so the lowered
- * packHalf2x16 (a 16-bit pack of two f2f16) would pack float32 bits. Round
- * to nearest even, overflow to infinity, keep NaN; a half denormal is
- * round(|f| * 2^24). */
-static nir_def *
-swtnl_half_bits(nir_builder *b, nir_def *f)
-{
-   nir_def *sign = nir_iand_imm(b, nir_ushr_imm(b, f, 16), 0x8000);
-   nir_def *abs = nir_iand_imm(b, f, 0x7fffffff);
-   nir_def *r = nir_iadd_imm(b, abs, -0x38000000);
-   r = nir_iadd(b, r,
-                nir_iadd_imm(b, nir_iand_imm(b, nir_ushr_imm(b, r, 13), 1), 0xfff));
-   r = nir_umin(b, nir_ushr_imm(b, r, 13), nir_imm_int(b, 0x7c00));
-   nir_def *denormal = nir_f2u32(
-      b, nir_fround_even(b, nir_fmul_imm(b, nir_fabs(b, f), 16777216.0)));
-   r = nir_bcsel(b, nir_ult(b, abs, nir_imm_int(b, 0x38800000)), denormal, r);
-   r = nir_bcsel(b, nir_ult(b, nir_imm_int(b, 0x7f800000), abs),
-                 nir_imm_int(b, 0x7e00), r);
-   return nir_ior(b, sign, r);
-}
-
+/* packHalf2x16 and unpackHalf2x16 in 32-bit arithmetic. The scalarizer lowers
+ * them through 16-bit values, which agx_swtnl_strip_16bit carries without half
+ * denormals. */
 static bool
-swtnl_lower_pack_half(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+swtnl_lower_half_2x16(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
 {
+   if (alu->op == nir_op_unpack_half_2x16) {
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def *v = nir_ssa_for_alu_src(b, alu, 0);
+      nir_def_replace(&alu->def,
+                      nir_vec2(b, swtnl_half_to_float(b, v),
+                               swtnl_half_to_float(b, nir_ushr_imm(b, v, 16))));
+      return true;
+   }
+
    if ((alu->op != nir_op_pack_half_2x16 &&
         alu->op != nir_op_pack_half_2x16_split) ||
        alu->def.num_components != 1)
@@ -1900,7 +2085,9 @@ agx_swtnl_lower_for_draw(nir_shader *nir)
             if (instr->type != nir_instr_type_alu)
                continue;
             nir_alu_instr *alu = nir_instr_as_alu(instr);
-            /* amul, and the mediump conversions the driver would fold */
+            /* The state tracker finalized the shader for this driver, which
+             * can leave amul in it; the draw module knows only imul. Also the
+             * mediump conversions the driver would fold. */
             nir_op op = alu->op;
             switch (alu->op) {
             case nir_op_amul: op = nir_op_imul; break;
@@ -1920,16 +2107,16 @@ agx_swtnl_lower_for_draw(nir_shader *nir)
       }
    }
 
-   NIR_PASS(progress, nir, nir_shader_alu_pass, swtnl_lower_pack_half,
+   NIR_PASS(progress, nir, nir_shader_alu_pass, swtnl_lower_half_2x16,
             nir_metadata_control_flow, NULL);
 
-   /* The lowerings first: unpack_half_2x16 and friends become 16-bit
-    * conversions, which the widening below then carries in 32 bits. */
+   /* The lowerings first: the 16-bit conversions they leave are carried in 32
+    * bits by the widening below. */
    nir->options = swtnl_draw_options();
    progress |= swtnl_algebraic(nir);
-   /* The pack/unpack_half lowerings live in the scalarizer. */
    NIR_PASS(progress, nir, nir_lower_alu_to_scalar, NULL, NULL);
    progress |= swtnl_algebraic(nir);
+   NIR_PASS(progress, nir, swtnl_widen_temps);
    NIR_PASS(progress, nir, nir_lower_bit_size, swtnl_widen_bit_size, NULL);
    NIR_PASS(progress, nir, nir_opt_dce);
    NIR_PASS(progress, nir, agx_swtnl_strip_16bit);
@@ -1947,7 +2134,36 @@ agx_swtnl_lower_for_draw(nir_shader *nir)
    return progress;
 }
 
-/* The draw module's copy of a shader, created on first use. */
+static bool
+swtnl_src_interpretable(nir_src *src, UNUSED void *state)
+{
+   unsigned bits = nir_src_bit_size(*src);
+   return bits != 8 && bits != 16;
+}
+
+/* Can nir_to_tgsi translate what agx_swtnl_lower_for_draw() left? It has no
+ * 8- or 16-bit operations. Walk every instruction rather than relying on
+ * nir_shader_info, which gathers bit sizes from ALU instructions only:
+ * 16-bit constants or load/store derefs (half floats in buffers and varyings,
+ * or dynamically indexed mediump matrices/structs) can bypass ALU ops. */
+bool
+agx_swtnl_can_interpret(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            nir_def *def = nir_instr_def(instr);
+            if (def && (def->bit_size == 8 || def->bit_size == 16))
+               return false;
+            if (!nir_foreach_src(instr, swtnl_src_interpretable, NULL))
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
+/* The draw module's per-context copy of a shader, created on first use. */
 static void *
 agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
 {
@@ -1955,11 +2171,28 @@ agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
       return NULL;
 
    agx_shader_wait_ready(so);
-   if (so->swtnl_shader || so->swtnl_failed)
-      return so->swtnl_shader;
+
+   const uint64_t key = agx_shader_ctx_cache_key(so);
+   if (ctx->swtnl_shaders) {
+      struct agx_swtnl_cached_shader *cached =
+         _mesa_hash_table_u64_search(ctx->swtnl_shaders, key);
+      if (cached)
+         return cached->shader;
+   } else {
+      ctx->swtnl_shaders = _mesa_hash_table_u64_create(NULL);
+      if (!ctx->swtnl_shaders)
+         return NULL;
+   }
+
+   struct agx_swtnl_cached_shader *entry =
+      CALLOC_STRUCT(agx_swtnl_cached_shader);
+   if (!entry)
+      return NULL;
+   entry->type = so->type;
 
    if (!so->early_serialized_nir.data || !so->early_serialized_nir.size) {
-      so->swtnl_failed = true;
+      entry->failed = true;
+      _mesa_hash_table_u64_insert(ctx->swtnl_shaders, key, entry);
       return NULL;
    }
 
@@ -1968,10 +2201,17 @@ agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
                     so->early_serialized_nir.size);
    nir_shader *nir = nir_deserialize(NULL, &agx_nir_options, &reader);
    if (!nir) {
-      so->swtnl_failed = true;
+      entry->failed = true;
+      _mesa_hash_table_u64_insert(ctx->swtnl_shaders, key, entry);
       return NULL;
    }
    agx_swtnl_lower_for_draw(nir);
+   if (!ctx->swtnl_draw->llvm && !agx_swtnl_can_interpret(nir)) {
+      ralloc_free(nir);
+      entry->failed = true;
+      _mesa_hash_table_u64_insert(ctx->swtnl_shaders, key, entry);
+      return NULL;
+   }
 
    struct pipe_shader_state state = {
       .type = PIPE_SHADER_IR_NIR,
@@ -1981,13 +2221,13 @@ agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
 
    switch (so->type) {
    case MESA_SHADER_VERTEX:
-      so->swtnl_shader = draw_create_vertex_shader(ctx->swtnl_draw, &state);
+      entry->shader = draw_create_vertex_shader(ctx->swtnl_draw, &state);
       break;
    case MESA_SHADER_TESS_CTRL:
-      so->swtnl_shader = draw_create_tess_ctrl_shader(ctx->swtnl_draw, &state);
+      entry->shader = draw_create_tess_ctrl_shader(ctx->swtnl_draw, &state);
       break;
    case MESA_SHADER_TESS_EVAL:
-      so->swtnl_shader = draw_create_tess_eval_shader(ctx->swtnl_draw, &state);
+      entry->shader = draw_create_tess_eval_shader(ctx->swtnl_draw, &state);
       break;
    case MESA_SHADER_GEOMETRY:
       /* The interpreter runs geometry shaders from TGSI only. nir_to_tgsi
@@ -1999,7 +2239,7 @@ agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
          if (!state.tokens)
             break;
       }
-      so->swtnl_shader = draw_create_geometry_shader(ctx->swtnl_draw, &state);
+      entry->shader = draw_create_geometry_shader(ctx->swtnl_draw, &state);
       if (state.type == PIPE_SHADER_IR_TGSI)
          FREE((void *)state.tokens);
       break;
@@ -2008,44 +2248,40 @@ agx_swtnl_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
    }
 
    /* On success the draw module owns the NIR. */
-   if (!so->swtnl_shader) {
+   if (!entry->shader) {
       ralloc_free(nir);
-      so->swtnl_failed = true;
+      entry->failed = true;
    }
-   return so->swtnl_shader;
+   _mesa_hash_table_u64_insert(ctx->swtnl_shaders, key, entry);
+   return entry->shader;
+}
+
+void *
+agx_swtnl_lookup_shader(struct agx_context *ctx,
+                        const struct agx_uncompiled_shader *so)
+{
+   if (!ctx || !so || !ctx->swtnl_shaders)
+      return NULL;
+
+   struct agx_swtnl_cached_shader *entry = _mesa_hash_table_u64_search(
+      ctx->swtnl_shaders, agx_shader_ctx_cache_key(so));
+   return entry ? entry->shader : NULL;
 }
 
 void
 agx_swtnl_delete_shader(struct agx_context *ctx, struct agx_uncompiled_shader *so)
 {
-   if (!ctx || !so || !so->swtnl_shader || !ctx->swtnl_draw)
+   if (!ctx || !so || !ctx->swtnl_shaders)
       return;
 
-   switch (so->type) {
-   case MESA_SHADER_VERTEX:
-      if (ctx->swtnl_draw->vs.vertex_shader == so->swtnl_shader)
-         draw_bind_vertex_shader(ctx->swtnl_draw, NULL);
-      draw_delete_vertex_shader(ctx->swtnl_draw, so->swtnl_shader);
-      break;
-   case MESA_SHADER_TESS_CTRL:
-      if (ctx->swtnl_draw->tcs.tess_ctrl_shader == so->swtnl_shader)
-         draw_bind_tess_ctrl_shader(ctx->swtnl_draw, NULL);
-      draw_delete_tess_ctrl_shader(ctx->swtnl_draw, so->swtnl_shader);
-      break;
-   case MESA_SHADER_TESS_EVAL:
-      if (ctx->swtnl_draw->tes.tess_eval_shader == so->swtnl_shader)
-         draw_bind_tess_eval_shader(ctx->swtnl_draw, NULL);
-      draw_delete_tess_eval_shader(ctx->swtnl_draw, so->swtnl_shader);
-      break;
-   case MESA_SHADER_GEOMETRY:
-      if (ctx->swtnl_draw->gs.geometry_shader == so->swtnl_shader)
-         draw_bind_geometry_shader(ctx->swtnl_draw, NULL);
-      draw_delete_geometry_shader(ctx->swtnl_draw, so->swtnl_shader);
-      break;
-   default:
-      break;
-   }
-   so->swtnl_shader = NULL;
+   const uint64_t key = agx_shader_ctx_cache_key(so);
+   struct agx_swtnl_cached_shader *entry =
+      _mesa_hash_table_u64_search(ctx->swtnl_shaders, key);
+   if (!entry)
+      return;
+
+   _mesa_hash_table_u64_remove(ctx->swtnl_shaders, key);
+   agx_swtnl_delete_entry(ctx, entry);
 }
 
 /*
@@ -2081,7 +2317,8 @@ agx_swtnl_applies(struct agx_context *ctx)
    const bool vs_layer =
       vs && vs->info.writes_layer &&
       (util_framebuffer_get_num_layers(&ctx->framebuffer) > 1 ||
-       (ctx->streamout.num_targets && vs->has_xfb_info && !vs->xfb_cpu_vs));
+       (ctx->streamout.num_targets && vs->has_xfb_info &&
+        !vs->xfb_cpu_eligible));
    if (!ctx->stage[MESA_SHADER_GEOMETRY].shader &&
        !ctx->stage[MESA_SHADER_TESS_EVAL].shader && !vs_layer)
       return false;
@@ -2323,10 +2560,16 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    struct draw_context *draw = ctx->swtnl_draw;
    struct agx_swtnl_render *r = agx_swtnl_render(ctx->swtnl_render);
    struct pipe_transfer *transfers[MESA_SHADER_FRAGMENT][PIPE_MAX_CONSTANT_BUFFERS] = {0};
-   struct pipe_transfer *ssbo_transfers[MESA_SHADER_FRAGMENT][PIPE_MAX_SHADER_BUFFERS] = {0};
-   uint8_t *ssbo_shadow[MESA_SHADER_FRAGMENT][PIPE_MAX_SHADER_BUFFERS] = {0};
-   uint8_t *ssbo_mapped[MESA_SHADER_FRAGMENT][PIPE_MAX_SHADER_BUFFERS] = {0};
-   unsigned ssbo_size[MESA_SHADER_FRAGMENT][PIPE_MAX_SHADER_BUFFERS] = {0};
+   struct swtnl_ssbo_range {
+      struct pipe_resource *res;
+      unsigned start;
+      unsigned end;
+      struct pipe_transfer *transfer;
+      uint8_t *mapped;
+      uint8_t *shadow;
+   } ssbo_ranges[MESA_SHADER_FRAGMENT * PIPE_MAX_SHADER_BUFFERS] = {0};
+   unsigned nr_ssbo_ranges = 0;
+   uint32_t ssbo_masks[MESA_SHADER_FRAGMENT] = {0};
    unsigned cb_masks[MESA_SHADER_FRAGMENT] = {0};
    struct pipe_transfer *vb_transfers[PIPE_MAX_ATTRIBS] = {0};
    struct pipe_transfer *so_transfers[PIPE_MAX_SO_BUFFERS] = {0};
@@ -2341,6 +2584,15 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
    struct agx_uncompiled_shader *gs = ctx->stage[MESA_SHADER_GEOMETRY].shader;
    if (!vs || !ctx->rast || !ctx->attributes)
       return;
+
+   /* Bound per-context cache growth when shared shaders are deleted on other
+    * contexts. All draw stages are unbound at the end of agx_swtnl_draw(). */
+   if (ctx->swtnl_shaders &&
+       _mesa_hash_table_u64_num_entries(ctx->swtnl_shaders) >=
+          AGX_SWTNL_SHADER_CACHE_LIMIT &&
+       !draw->vs.vertex_shader && !draw->tcs.tess_ctrl_shader &&
+       !draw->tes.tess_eval_shader && !draw->gs.geometry_shader)
+      agx_swtnl_clear_shaders(ctx);
 
    void *dvs = agx_swtnl_shader(ctx, vs);
    void *dtcs = tcs ? agx_swtnl_shader(ctx, tcs) : NULL;
@@ -2375,13 +2627,24 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       draw_set_tess_state(draw, ctx->default_outer_level,
                           ctx->default_inner_level);
 
-   /* What the fragment shader reads, from the last stage's outputs. */
+   /* What the fragment shader reads, from the last stage's outputs. Include
+    * the legacy fixed-function varyings (colours, fog, texture coordinates,
+    * back colours, clip distances) alongside the generic slots, except any
+    * texture coordinates that point sprites replace on the rasterizer. */
    struct agx_uncompiled_shader *fs = ctx->stage[MESA_SHADER_FRAGMENT].shader;
    agx_shader_wait_ready(fs);
-   uint64_t slots =
-      (fs ? fs->info.inputs_read : 0) & BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32);
    const bool points =
       agx_swtnl_output_prim(ctx, info->mode) == MESA_PRIM_POINTS;
+   const uint8_t sprite_coord_enable =
+      points ? ctx->rast->base.sprite_coord_enable : 0;
+   const uint64_t user_slots =
+      BITFIELD64_RANGE(VARYING_SLOT_VAR0, 32) |
+      BITFIELD64_RANGE(VARYING_SLOT_COL0,
+                       VARYING_SLOT_TEX7 - VARYING_SLOT_COL0 + 1) |
+      VARYING_BIT_BFC0 | VARYING_BIT_BFC1 |
+      VARYING_BIT_CLIP_DIST0 | VARYING_BIT_CLIP_DIST1;
+   uint64_t slots = (fs ? fs->info.inputs_read : 0) & user_slots &
+                    ~((uint64_t)sprite_coord_enable << VARYING_SLOT_TEX0);
 
    draw_prepare_shader_outputs(draw);
    if (fs && (fs->info.inputs_read & VARYING_BIT_PRIMITIVE_ID) && (tes || gs)) {
@@ -2497,20 +2760,90 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
       if (!stage->shader)
          continue;
 
-      const int tgsi_idx = s == MESA_SHADER_VERTEX ? 0
-                         : s == MESA_SHADER_GEOMETRY ? 1 : -1;
-
       cb_masks[s] = stage->cb_mask & BITFIELD_MASK(ARRAY_SIZE(transfers[s]));
       u_foreach_bit(i, cb_masks[s]) {
          mapped &= agx_cpu_bind_constant_buffer(ctx, draw, s, i,
                                                 &transfers[s][i]);
       }
 
-      /* Storage buffers: the executor's tessellation and geometry stages
-       * read their inputs and write their results through them. */
+      /* Collect bound storage buffer ranges across all CPU stages first so
+       * overlapping bindings to the same pipe_resource share one cacheable
+       * shadow buffer rather than clobbering each other's writes/atomics. */
       const uint32_t ssbo_mask =
-         stage->ssbo_mask & BITFIELD_MASK(ARRAY_SIZE(ssbo_transfers[s]));
+         stage->ssbo_mask & BITFIELD_MASK(PIPE_MAX_SHADER_BUFFERS);
+      ssbo_masks[s] = ssbo_mask;
       u_foreach_bit(i, ssbo_mask) {
+         const struct pipe_shader_buffer *sb = &stage->ssbo[i];
+         const unsigned size =
+            sb->buffer
+               ? agx_buffer_range_in_resource(sb->buffer, sb->buffer_offset,
+                                              sb->buffer_size)
+               : 0;
+         if (!size)
+            continue;
+
+         ssbo_ranges[nr_ssbo_ranges++] = (struct swtnl_ssbo_range){
+            .res = sb->buffer,
+            .start = sb->buffer_offset,
+            .end = sb->buffer_offset + size,
+         };
+      }
+   }
+
+   /* Transitively merge overlapping ranges on the same resource into a single
+    * union range while keeping disjoint sub-ranges independent. */
+   for (unsigned a = 0; a < nr_ssbo_ranges; ++a) {
+      bool merged;
+      do {
+         merged = false;
+         for (unsigned b = a + 1; b < nr_ssbo_ranges; ) {
+            if (ssbo_ranges[a].res == ssbo_ranges[b].res &&
+                ssbo_ranges[a].start < ssbo_ranges[b].end &&
+                ssbo_ranges[b].start < ssbo_ranges[a].end) {
+               ssbo_ranges[a].start =
+                  MIN2(ssbo_ranges[a].start, ssbo_ranges[b].start);
+               ssbo_ranges[a].end =
+                  MAX2(ssbo_ranges[a].end, ssbo_ranges[b].end);
+               ssbo_ranges[b] = ssbo_ranges[--nr_ssbo_ranges];
+               merged = true;
+            } else {
+               ++b;
+            }
+         }
+      } while (merged);
+   }
+
+   /* The executor's atomics (atomic counters, SSBO atomics) need cacheable
+    * memory: on the write-combined BO mapping they raised SIGBUS (GLES31
+    * opaque_type_indexing.atomic_counter.*_geometry). Map and shadow each
+    * merged range once and write it back once after draw_flush(). */
+   for (unsigned k = 0; k < nr_ssbo_ranges; ++k) {
+      struct swtnl_ssbo_range *sr = &ssbo_ranges[k];
+      const unsigned len = sr->end - sr->start;
+      sr->mapped = (uint8_t *)pipe_buffer_map_range(
+         &ctx->base, sr->res, sr->start, len, PIPE_MAP_READ | PIPE_MAP_WRITE,
+         &sr->transfer);
+      if (!sr->mapped) {
+         mapped = false;
+         continue;
+      }
+      sr->shadow = malloc(len);
+      if (sr->shadow) {
+         memcpy(sr->shadow, sr->mapped, len);
+      } else {
+         mapped = false;
+      }
+   }
+
+   for (unsigned s = 0; s < MESA_SHADER_FRAGMENT; ++s) {
+      if (!ssbo_masks[s])
+         continue;
+
+      struct agx_stage *stage = &ctx->stage[s];
+      const int tgsi_idx = s == MESA_SHADER_VERTEX ? 0
+                         : s == MESA_SHADER_GEOMETRY ? 1 : -1;
+
+      u_foreach_bit(i, ssbo_masks[s]) {
          const struct pipe_shader_buffer *sb = &stage->ssbo[i];
          const unsigned size =
             sb->buffer
@@ -2520,27 +2853,16 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
          uint8_t *ptr = NULL;
 
          if (size) {
-            ptr = (uint8_t *)map_buffer(ctx, sb->buffer,
-                                        PIPE_MAP_READ | PIPE_MAP_WRITE,
-                                        &ssbo_transfers[s][i]);
-            mapped &= ptr != NULL;
-            if (ptr)
-               ptr += sb->buffer_offset;
-         }
-         /* The executor's atomics (atomic counters, SSBO atomics) need
-          * cacheable memory: on the write-combined BO mapping they raised
-          * SIGBUS (GLES31 opaque_type_indexing.atomic_counter.*_geometry).
-          * Run the stages on a shadow copy and write it back after. */
-         if (ptr) {
-            ssbo_shadow[s][i] = malloc(size);
-            if (ssbo_shadow[s][i]) {
-               memcpy(ssbo_shadow[s][i], ptr, size);
-               ssbo_mapped[s][i] = ptr;
-               ssbo_size[s][i] = size;
-            } else {
-               mapped = false;
+            for (unsigned k = 0; k < nr_ssbo_ranges; ++k) {
+               const struct swtnl_ssbo_range *sr = &ssbo_ranges[k];
+               if (sr->res == sb->buffer &&
+                   sr->start <= sb->buffer_offset &&
+                   sb->buffer_offset + size <= sr->end) {
+                  if (sr->shadow)
+                     ptr = sr->shadow + (sb->buffer_offset - sr->start);
+                  break;
+               }
             }
-            ptr = ssbo_shadow[s][i];
          }
          draw_set_mapped_shader_buffer(draw, s, i, ptr, ptr ? size : 0);
          if (!draw->llvm && tgsi_idx >= 0) {
@@ -2696,17 +3018,18 @@ agx_swtnl_draw(struct agx_context *ctx, const struct pipe_draw_info *info,
          if (transfers[s][i])
             pipe_buffer_unmap(&ctx->base, transfers[s][i]);
       }
-      for (unsigned i = 0; i < PIPE_MAX_SHADER_BUFFERS; ++i) {
-         if (ssbo_shadow[s][i]) {
-            if (mapped)
-               memcpy(ssbo_mapped[s][i], ssbo_shadow[s][i], ssbo_size[s][i]);
-            free(ssbo_shadow[s][i]);
-         }
-         if (ssbo_transfers[s][i]) {
-            draw_set_mapped_shader_buffer(draw, s, i, NULL, 0);
-            pipe_buffer_unmap(&ctx->base, ssbo_transfers[s][i]);
-         }
+      u_foreach_bit(i, ssbo_masks[s])
+         draw_set_mapped_shader_buffer(draw, s, i, NULL, 0);
+   }
+   for (unsigned k = 0; k < nr_ssbo_ranges; ++k) {
+      struct swtnl_ssbo_range *sr = &ssbo_ranges[k];
+      if (sr->shadow) {
+         if (mapped)
+            memcpy(sr->mapped, sr->shadow, sr->end - sr->start);
+         free(sr->shadow);
       }
+      if (sr->transfer)
+         pipe_buffer_unmap(&ctx->base, sr->transfer);
    }
    draw_bind_vertex_shader(draw, NULL);
    draw_bind_tess_ctrl_shader(draw, NULL);

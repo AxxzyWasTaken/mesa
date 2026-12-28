@@ -14,6 +14,10 @@
 struct agx_scratch {
    struct agx_device *dev;
    struct agx_bo *buf;
+   /* Optional GPU-cached BO backing the per-core spill blocks when cached VM
+    * binds are available, leaving the tiny CPU-written header/blocklist in
+    * `buf` uncached. NULL when blocks live inline inside `buf`. */
+   struct agx_bo *blocks_bo;
    uint32_t max_core_id;
    uint32_t num_cores;
 
@@ -46,6 +50,15 @@ struct agx_scratch {
    size_t core_size;
 #endif
 };
+
+static inline size_t
+agx_scratch_size(const struct agx_scratch *scratch)
+{
+   if (!scratch)
+      return 0;
+   return (scratch->buf ? scratch->buf->size : 0) +
+          (scratch->blocks_bo ? scratch->blocks_bo->size : 0);
+}
 
 void agx_scratch_init(struct agx_device *dev, struct agx_scratch *scratch);
 void agx_scratch_fini(struct agx_scratch *scratch);

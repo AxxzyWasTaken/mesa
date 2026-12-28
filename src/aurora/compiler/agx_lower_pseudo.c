@@ -226,6 +226,8 @@ lower(agx_builder *b, agx_instr *I)
 
    /* Various instructions are implemented as bitwise truth tables */
    case AGX_OPCODE_MOV:
+      if (I->agx3_inline_stage)
+         return NULL;
       if (agx3 && agx_channels(I->dest[0]) > 1) {
          const unsigned channels = agx_channels(I->dest[0]);
          const unsigned stride = agx_size_align_16(I->dest[0].size);

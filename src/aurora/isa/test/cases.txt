@@ -178,6 +178,10 @@
 20c0fa000000         jmp_none 250
 2199014000000000     iter     r6, cf1
 219d004000000000     iter     r7, cf0
+2205c2340c000120     ballot   r1, ^r1l.abs, ^r1h, ult
+2205c2380c000120     ballot   r1, ^r1l.neg, ^r1h, ult
+2205c2304c000120     ballot   r1, ^r1l, ^r1h.abs, ult
+2205c2308c000120     ballot   r1, ^r1l, ^r1h.neg, ult
 2602c1f0             hadd     r0h, ^r0h, 0.234375
 268440000300         hadd     r1l, r0l, 1.0
 269642100400         hadd     r5h, r1l, r0h

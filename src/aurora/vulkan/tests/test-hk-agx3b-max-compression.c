@@ -342,7 +342,7 @@ check_agx3b_end_to_end(enum agx_chip chip)
          env.pdev, VK_FORMAT_B10G11R11_UFLOAT_PACK32, 0,
          color_rt | VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT));
 
-      /* Negative exclusions for B10G11R11: 3D, MSAA, storage-only, ALIAS on
+      /* Negative exclusions for B10G11R11: 3D, MSAA, storage-only, ALIAS_BIT
        * storage+RT, host transfer, disjoint. */
       VkImageCreateInfo negs[6] = {
          make_ci(VK_FORMAT_B10G11R11_UFLOAT_PACK32, 64, 64, 1, color_rt),
