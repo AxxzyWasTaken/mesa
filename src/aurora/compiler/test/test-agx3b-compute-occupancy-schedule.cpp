@@ -3370,6 +3370,43 @@ TEST_F(Agx3bComputeOccupancySchedule, TopDownFallbackDrainsFanOutChains)
    EXPECT_LT(peak_after, 128);
 }
 
+/* Backwards, consuming the next add opens one more live value. Opening an
+ * FFMA instead would need two more. A greedy bottom-up walk can accumulate
+ * all terms before it schedules the first FFMA. A forward walk can retire
+ * each term into the sum as soon as its three inputs are ready.
+ */
+TEST_F(Agx3bComputeOccupancySchedule, ScheduleWideSumOfProducts)
+{
+   struct agx_shader_key key;
+   agx_builder *b =
+      make_compute_shader(&key, AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16S, 256);
+   agx_context *ctx = b->shader;
+   agx_block *blk = list_first_entry(&ctx->blocks, agx_block, link);
+   b->cursor = agx_after_block(blk);
+   agx_index seed = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+
+   /* 112 live FP32 terms need 224 halves, exceeding the 192-half budget. */
+   std::array<agx_index, 112> terms;
+   for (unsigned i = 0; i < terms.size(); ++i) {
+      auto input = [&](unsigned j) {
+         return agx_fadd(b, seed, agx_mov_imm(b, 32, 0x3f800000u + 3 * i + j));
+      };
+      agx_index x = input(0), y = input(1), z = input(2);
+      terms[i] = agx_ffma(b, x, y, z);
+   }
+
+   agx_index sum = seed;
+   for (agx_index term : terms)
+      sum = agx_fadd(b, sum, term);
+   agx_unit_test(b, sum);
+
+   agx_validate(ctx, "before scheduling wide reduction");
+   ASSERT_GT(block_peak_halves(ctx, blk), AGX3B_NUM_REGS);
+   agx_pressure_schedule(ctx);
+   agx_validate(ctx, "after scheduling wide reduction");
+   EXPECT_LE(block_peak_halves(ctx, blk), AGX3B_NUM_REGS);
+}
+
 /* G18G compute ILP load-window scheduling:
  * 1. Sub-peak non-loop blocks with 2-3 device loads batch strictly inside
  *    agx3_cs_step_ra_cap (agx3_subpeak_load_mode) even when another block sits
