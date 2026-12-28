@@ -317,6 +317,52 @@ test_failed_submission(void)
    hk_frame_anatomy_finish(dev);
 }
 
+/* Edge stamps are written after packing. Legacy renders end at ts_frag,
+ * even when another command immediately follows them in the payload.
+ */
+static void
+test_render_edges(void)
+{
+   open_log();
+   dev->frame_anatomy->ts_mode = HK_FA_TS_EDGES;
+   dev->frame_anatomy->render_end_copies = true;
+   const size_t legacy =
+      offsetof(struct drm_asahi_cmd_render, bg_eot_rsrc_spec_hi);
+   const size_t full = sizeof(struct drm_asahi_cmd_render);
+   const size_t sizes[] = {legacy - 1, legacy, full};
+
+   for (unsigned i = 0; i < ARRAY_SIZE(sizes); ++i) {
+      struct {
+         struct drm_asahi_cmd_header h;
+         struct drm_asahi_cmd_render r;
+      } p = {
+         .h = {.cmd_type = DRM_ASAHI_CMD_RENDER,
+               .size = sizes[i],
+               .vdm_barrier = 7},
+         .r.ts_frag.end.handle = 123,
+      };
+      struct hk_frame_anatomy_submit *s =
+         hk_frame_anatomy_begin_submit(dev, queues[0], 1);
+      CHECK(s);
+      struct hk_frame_anatomy_rec *rec = hk_fa_new_rec(s, dev, 'R', 0);
+      CHECK(rec);
+      hk_frame_anatomy_prepare(s, dev, &p, sizeof(p));
+      hk_frame_anatomy_note_barriers(s, &p, 0, sizeof(p));
+
+      const bool valid = sizes[i] >= legacy;
+      CHECK(rec->barriers_known == valid);
+      CHECK(!valid || rec->vdm_barrier == 7);
+      CHECK(p.r.ts_vtx.start.handle == (valid ? TS_HANDLE : 0));
+      CHECK(p.r.ts_vtx.end.handle == (valid ? TS_HANDLE : 0));
+      CHECK(p.r.ts_frag.start.handle == (valid ? TS_HANDLE : 0));
+      CHECK(p.r.ts_frag.end.handle == 123);
+      CHECK(p.r.ts_frag_end_copies[0].handle ==
+            (sizes[i] == full ? TS_HANDLE : 0));
+      hk_frame_anatomy_end_submit(s, dev, queues[0], VK_SUCCESS);
+   }
+   hk_frame_anatomy_finish(dev);
+}
+
 /* At device destruction every record is written, those that never completed
  * too. A queue that is stuck is waited for once, not once per record. */
 static void
@@ -370,6 +416,7 @@ main(void)
    test_overlapping_submissions();
    test_query_count();
    test_failed_submission();
+   test_render_edges();
    test_finish();
 
    for (unsigned q = 0; q < QUEUES; ++q)
