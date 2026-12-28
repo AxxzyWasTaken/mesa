@@ -286,6 +286,28 @@ lower_16bit_atomic(nir_builder *b, nir_intrinsic_instr *intr)
 
    nir_def *mask = nir_ishl(b, nir_imm_int(b, 0xffff), shift);
    nir_def *inv_mask = nir_inot(b, mask);
+
+   /* 16-bit bitwise atomics (and/or/xor) lower directly to a single native
+    * 32-bit atomic by supplying the identity value (0 for or/xor, 0xffff for
+    * and) in the sibling halfword: no initial load, no CAS loop, and no false
+    * contention with the adjacent 16-bit element. */
+   if (!is_swap && (op == nir_atomic_op_iand || op == nir_atomic_op_ior ||
+                    op == nir_atomic_op_ixor)) {
+      nir_def *op32 = nir_ishl(b, nir_u2u32(b, operand), shift);
+      if (op == nir_atomic_op_iand)
+         op32 = nir_ior(b, op32, inv_mask);
+
+      nir_def *old_word =
+         is_shared
+            ? nir_shared_atomic(b, 32, aligned, op32, .base = 0,
+                                .atomic_op = op, .access = access)
+            : nir_global_atomic(b, 32, aligned, op32, .atomic_op = op,
+                                .access = access);
+      nir_def *old16 = nir_u2u16(b, nir_ushr(b, old_word, shift));
+      nir_def_replace(&intr->def, old16);
+      return true;
+   }
+
    nir_def *initial = load_current(b, is_shared, aligned, 0, 32, access);
 
    nir_phi_instr *phi = nir_phi_instr_create(b->shader);
@@ -310,6 +332,15 @@ lower_16bit_atomic(nir_builder *b, nir_intrinsic_instr *intr)
       new16 = nir_build_alu2(b, nir_atomic_op_to_alu(op), old16, operand);
    }
    b->fp_math_ctrl = save_fp_math_ctrl;
+
+   /* Avoid issuing a write-intent cmpxchg when a min/max atomic leaves the
+    * target halfword bit-identical (preserves signed zero, NaN, and FTZ). */
+   if (!is_swap && (op == nir_atomic_op_imin || op == nir_atomic_op_imax ||
+                    op == nir_atomic_op_umin || op == nir_atomic_op_umax ||
+                    op == nir_atomic_op_fmin || op == nir_atomic_op_fmax)) {
+      nir_break_if(b, nir_ieq(b, new16, old16));
+   }
+
    nir_def *new_word =
       nir_ior(b, nir_iand(b, old_word, inv_mask),
               nir_ishl(b, nir_u2u32(b, new16), shift));
@@ -369,6 +400,7 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       opts->hw_ftz_fp32 &&
       (b->shader->info.float_controls_execution_mode &
        FLOAT_CONTROLS_DENORM_PRESERVE_FP32) != 0;
+   const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
    if (is_swap) {
       nir_def *match = preserve_fp32
                           ? feq32_denorm_preserve(b, old, intr->src[1].ssa)
@@ -376,7 +408,6 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       nir_break_if(b, nir_inot(b, match));
       updated = intr->src[2].ssa;
    } else {
-      const nir_atomic_op op = nir_intrinsic_atomic_op(intr);
       if (preserve_fp32 && op == nir_atomic_op_fadd) {
          updated = fadd32_denorm_preserve(b, old, intr->src[1].ssa);
       } else if (preserve_fp32 &&
@@ -389,6 +420,13 @@ lower(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       }
    }
    b->fp_math_ctrl = save_fp_math_ctrl;
+
+   /* Avoid issuing a write-intent cmpxchg when fmin/fmax leaves the stored
+    * bits unchanged (exact bitwise compare preserves -0.0/+0.0, NaN, FTZ, and
+    * DenormPreserve). */
+   if (!is_swap && (op == nir_atomic_op_fmin || op == nir_atomic_op_fmax))
+      nir_break_if(b, nir_ieq(b, updated, old));
+
    nir_def *seen =
       compare_swap(b, is_shared, addr, 0, bit_size, access, old, updated);
    nir_break_if(b, nir_ieq(b, seen, old));

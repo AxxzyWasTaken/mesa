@@ -73,7 +73,7 @@ select_and_check_size(struct hk_graphics_state *fresh,
                       uint32_t required_size, bool memo, bool shadow)
 {
    CHECK(fresh_select(fresh, reads, required_size) ==
-         hk_agx3_fragment_root_select(cached, reads, 0, required_size, memo,
+         hk_agx3_fragment_root_select(cached, reads, 0, 0, required_size, memo,
                                       shadow));
    CHECK(fresh->fs_root == cached->fs_root);
    CHECK(fresh->fs_root_cpu == cached->fs_root_cpu);
@@ -174,7 +174,7 @@ main(void)
                fresh->fs_root_cpu = cached->fs_root_cpu = &gpu[0];
                fresh->fs_root_size = cached->fs_root_size = sizeof(source);
                cached->fs_root_checked_root = 0;
-               cached->fs_root_checked_push_match = false;
+               cached->fs_root_checked_push_mask = 0;
                cached->fs_root_fragment_snapshot = prior;
                cached->fs_root_fragment_snapshot_cpu = prior_cpu;
                select_and_check(fresh, cached, reads, memo, shadow);
@@ -490,33 +490,131 @@ main(void)
       source.dynamic_buffers[5] =
          (struct hk_buffer_address){.base_addr = 0x50000, .size = 256};
       publish(fresh, cached, &gpu[0], &source, 6, 0x1000, true);
-      CHECK(hk_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(4), 0,
+      CHECK(hk_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(4), 0, 0,
                                          true, use_shadow) == 0x1000);
 
       /* Slot 0 changes: a shader reading slot 4 keeps 0x1000 in place. */
       source.dynamic_buffers[0].base_addr = 0x10100;
       publish(fresh, cached, &gpu[1], &source, 6, 0x2000, true);
-      CHECK(hk_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(4), 0,
+      CHECK(hk_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(4), 0, 0,
                                          true, use_shadow) ==
             (in_place ? 0x1000 : 0x2000));
       /* A shader reading slot 0 adopts 0x2000, memo or not. */
-      CHECK(hk_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(0), 0,
+      CHECK(hk_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(0), 0, 0,
                                          true, use_shadow) == 0x2000);
 
       /* Slot 5 changes: slot 4 readers keep 0x2000, slot 5 readers adopt. */
       source.dynamic_buffers[5].base_addr = 0x50200;
       publish(fresh, cached, &gpu[2], &source, 6, 0x3000, true);
-      CHECK(hk_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(4), 0,
+      CHECK(hk_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(4), 0, 0,
                                          true, use_shadow) ==
             (in_place ? 0x2000 : 0x3000));
-      CHECK(hk_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(5), 0,
+      CHECK(hk_agx3_fragment_root_select(cached, 0, BITFIELD64_BIT(5), 0, 0,
                                          true, use_shadow) == 0x3000);
 
       /* A non-constant index (the opaque class) always adopts. */
       source.dynamic_buffers[0].base_addr = 0x10200;
       publish(fresh, cached, &gpu[3], &source, 6, 0x4000, true);
       CHECK(hk_agx3_fragment_root_select(cached, HK_ROOT_READS_DYNAMIC_BUFFERS,
-                                         0, 0, true, use_shadow) == 0x4000);
+                                         0, 0, 0, true, use_shadow) == 0x4000);
+   }
+
+   /* Fine-grained push-constant dword masks: a fragment shader reading only a
+    * subset of push[] dwords keeps fs_root across per-draw updates to disjoint
+    * (e.g. vertex-only) push dwords on both in-place and shadow-snapshot paths,
+    * accumulates checked dwords incrementally in fs_root_checked_push_mask, and
+    * adopts as soon as any dword it reads (or conservative mask 0) differs. */
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      const bool memo = mode & 1, use_shadow = mode & 2;
+      memset(cached, 0, sizeof(*cached));
+      memset(&source, 0, sizeof(source));
+      uint32_t push_dw[64] = {0};
+      for (unsigned i = 0; i < 64; ++i)
+         push_dw[i] = 0x100u + i;
+      memcpy(source.push, push_dw, sizeof(source.push));
+      publish(fresh, cached, &gpu[0], &source, 0, 0x1000, use_shadow);
+      CHECK(hk_agx3_fragment_root_select(
+               cached, HK_ROOT_READS_PUSH, 0,
+               BITFIELD64_BIT(0) | BITFIELD64_BIT(2), 0, memo, use_shadow) ==
+            0x1000);
+
+      /* Vertex updates push dword 9: FS reading {0, 2} keeps 0x1000. */
+      push_dw[9] = 0xdead0009u;
+      memcpy(source.push, push_dw, sizeof(source.push));
+      publish(fresh, cached, &gpu[1], &source, 0, 0x2000, use_shadow);
+      const uint64_t m02 = BITFIELD64_BIT(0) | BITFIELD64_BIT(2);
+      CHECK(hk_agx3_fragment_root_select(cached, HK_ROOT_READS_PUSH, 0, m02, 0,
+                                         memo, use_shadow) == 0x1000);
+      if (memo) {
+         CHECK(cached->fs_root_checked_root == 0x2000);
+         CHECK(cached->fs_root_checked_push_mask == m02);
+      }
+
+      /* Subset {0} hits memo directly; {2, 4, 63} checks non-contiguous runs
+       * including boundary dword 63 and grows the memo mask. */
+      CHECK(hk_agx3_fragment_root_select(cached, HK_ROOT_READS_PUSH, 0,
+                                         BITFIELD64_BIT(0), 0, memo,
+                                         use_shadow) == 0x1000);
+      const uint64_t m2463 =
+         BITFIELD64_BIT(2) | BITFIELD64_BIT(4) | BITFIELD64_BIT(63);
+      CHECK(hk_agx3_fragment_root_select(cached, HK_ROOT_READS_PUSH, 0, m2463,
+                                         0, memo, use_shadow) == 0x1000);
+      if (memo)
+         CHECK(cached->fs_root_checked_push_mask == (m02 | m2463));
+
+      /* Non-push FS ignores push_read_dwords even if it names differing dw 9. */
+      CHECK(hk_agx3_fragment_root_select(cached, 0, 0, BITFIELD64_BIT(9), 0,
+                                         memo, use_shadow) == 0x1000);
+
+      /* Conservative mask 0 with HK_ROOT_READS_PUSH must see differing dw 9
+       * and adopt 0x2000 (clearing memo). */
+      CHECK(hk_agx3_fragment_root_select(cached, HK_ROOT_READS_PUSH, 0, 0, 0,
+                                         memo, use_shadow) == 0x2000);
+      CHECK(cached->fs_root_checked_root == 0);
+      CHECK(cached->fs_root_checked_push_mask == 0);
+
+      /* Change boundary dword 63: FS reading {0..3} keeps 0x2000, while FS
+       * reading {0, 63} adopts 0x3000. */
+      push_dw[63] ^= 1u;
+      memcpy(source.push, push_dw, sizeof(source.push));
+      publish(fresh, cached, &gpu[2], &source, 0, 0x3000, use_shadow);
+      CHECK(hk_agx3_fragment_root_select(cached, HK_ROOT_READS_PUSH, 0, 0xfull,
+                                         0, memo, use_shadow) == 0x2000);
+      CHECK(hk_agx3_fragment_root_select(cached, HK_ROOT_READS_PUSH, 0,
+                                         BITFIELD64_BIT(0) | BITFIELD64_BIT(63),
+                                         0, memo, use_shadow) == 0x3000);
+
+      /* Single-byte change inside a read dword (dword 4, byte 17) must adopt. */
+      source.push[17] ^= 0x80u;
+      publish(fresh, cached, &gpu[3], &source, 0, 0x4000, use_shadow);
+      CHECK(hk_agx3_fragment_root_select(cached, HK_ROOT_READS_PUSH, 0,
+                                         BITFIELD64_BIT(3) | BITFIELD64_BIT(5),
+                                         0, memo, use_shadow) == 0x3000);
+      CHECK(hk_agx3_fragment_root_select(cached, HK_ROOT_READS_PUSH, 0,
+                                         BITFIELD64_BIT(4), 0, memo,
+                                         use_shadow) == 0x4000);
+
+      /* Trimmed root sizes zero-extend missing push dwords consistently. */
+      const uint32_t push_off = hk_root_descriptor_offset(push);
+      memset(cached, 0, sizeof(*cached));
+      memset(&source, 0, sizeof(source));
+      source.push[0] = 0x11;
+      source.push[8] = 0x22;
+      publish_size(fresh, cached, &gpu[4], &source, 0, push_off + 16, 0x5000,
+                   use_shadow);
+      CHECK(hk_agx3_fragment_root_select(cached, HK_ROOT_READS_PUSH, 0,
+                                         BITFIELD64_BIT(0), push_off + 16, memo,
+                                         use_shadow) == 0x5000);
+      /* Dword 2 (bytes 8..11) changed, dword 0 unchanged -> dword 0 keeps. */
+      source.push[8] = 0x33;
+      publish_size(fresh, cached, &gpu[5], &source, 0, push_off + 16, 0x6000,
+                   use_shadow);
+      CHECK(hk_agx3_fragment_root_select(cached, HK_ROOT_READS_PUSH, 0,
+                                         BITFIELD64_BIT(0), push_off + 16, memo,
+                                         use_shadow) == 0x5000);
+      CHECK(hk_agx3_fragment_root_select(cached, HK_ROOT_READS_PUSH, 0,
+                                         BITFIELD64_BIT(2), push_off + 16, memo,
+                                         use_shadow) == 0x6000);
    }
 
    printf("root fragment: %" PRIu64 " checks passed\n", checks);

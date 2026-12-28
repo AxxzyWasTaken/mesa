@@ -211,7 +211,21 @@ test_mesh_line_stipple_lowering(void)
       bool lowered = m5 ? agx_nir_lower_m5_mesh(s, &v)
                         : agx_nir_lower_gen1_mesh(s, &v);
       assert(lowered);
+      nir_validate_shader(s, "mesh line stipple");
       ralloc_free(s);
+
+      /* >128 lines exceeds 256 unwelded vertices and must be refused on both
+       * mesh lowerings so shared endpoints never race on stipple records. */
+      nir_shader *too_many = build_simple_line_mesh_shader();
+      too_many->info.mesh.max_primitives_out = 129;
+      struct agx_m5_mesh_varyings v2 = {0};
+      assert(m5 ? agx_m5_mesh_gather_varyings(too_many, &v2)
+                : agx_gen1_mesh_gather_varyings(too_many, &v2, 0));
+      agx_mesh_reserve_line_stipple(
+         &v2, m5 != 0, hk_root_descriptor_offset(draw.line_stipple_vp));
+      assert(!(m5 ? agx_nir_lower_m5_mesh(too_many, &v2)
+                  : agx_nir_lower_gen1_mesh(too_many, &v2)));
+      ralloc_free(too_many);
    }
 }
 

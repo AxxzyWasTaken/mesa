@@ -99,10 +99,44 @@ test_zls_depth_only(void)
    }
 }
 
+static void
+test_fragment_optional_scratch(void)
+{
+   struct agx_device dev = {0};
+
+   /* M5 takes optional fragment static TPS when the kernel carries render
+    * resources; without that feature, optional fragment spills stay off. */
+   static const enum agx_chip m5_chips[] = {
+      AGX_CHIP_G17G, AGX_CHIP_G17S, AGX_CHIP_G17C, AGX_CHIP_G17D,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(m5_chips); ++i) {
+      dev.chip = m5_chips[i];
+      dev.params.features = 0;
+      assert(!hk_fragment_launch_takes_optional_scratch(&dev));
+      dev.params.features = DRM_ASAHI_FEATURE_RENDER_RESOURCES;
+      assert(hk_fragment_launch_takes_optional_scratch(&dev));
+   }
+
+   /* G18G keeps optional fragment spills off so staged render prefixes are not
+    * displaced by the g18 render-scratch payload. */
+   dev.chip = AGX_CHIP_G18G;
+   dev.params.features =
+      DRM_ASAHI_FEATURE_RENDER_RESOURCES | DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH;
+   assert(!hk_fragment_launch_takes_optional_scratch(&dev));
+
+   /* AGX3B and AGX2 leave the decision to agx_sampled_compute_register_cap(). */
+   dev.chip = AGX_CHIP_G17P;
+   dev.params.features = 0;
+   assert(hk_fragment_launch_takes_optional_scratch(&dev));
+   dev.chip = AGX_CHIP_G13G;
+   assert(hk_fragment_launch_takes_optional_scratch(&dev));
+}
+
 int
 main(void)
 {
    test_zls_depth_only();
+   test_fragment_optional_scratch();
 
    struct agx_device dev = {0};
    dev.chip = AGX_CHIP_G17P;
@@ -567,6 +601,16 @@ main(void)
    };
    assert(!hk_queue_sibling_compute_supported(&g13_dev, false));
 
+   /* G18G (AGX3D) keeps cumulative signals enabled but disables sibling
+    * compute kernel queues to avoid ~3x contention on concurrent multi-dispatch
+    * depth>=2 submissions. */
+   struct agx_device g18_dev = {
+      .chip = AGX_CHIP_G18G,
+      .params.features = sib_features,
+   };
+   assert(hk_queue_uses_cumulative_signals(&g18_dev));
+   assert(!hk_queue_sibling_compute_supported(&g18_dev, true));
+
    /* Memory scope on every compute and transfer dependency: an M5 device of
     * more than one die, where the scoped ordering record is grounded (the M5
     * Ultra). There it holds on a device through which no memory can alias;
@@ -916,6 +960,20 @@ main(void)
    assert(hk_encoding_uses_ordered_tile_reduction(AGX_ISA_ENCODING_AGX3D));
    assert(!hk_encoding_uses_ordered_tile_reduction(AGX_ISA_ENCODING_AGX2));
    assert(!hk_encoding_uses_ordered_tile_reduction(AGX_ISA_ENCODING_UNKNOWN));
+
+   /* Single-sample smooth/centroid 1/W sharing applies to every AGX3 path
+    * chip (native AGX3B, M5, and G18G) and never to MSAA or unkeyed draws. */
+   for (unsigned i = 0; i < ARRAY_SIZE(elide_chips); ++i) {
+      assert(hk_chip_shares_center_w(elide_chips[i], 1));
+      assert(!hk_chip_shares_center_w(elide_chips[i], 0));
+      assert(!hk_chip_shares_center_w(elide_chips[i], 2));
+      assert(!hk_chip_shares_center_w(elide_chips[i], 4));
+      assert(!hk_chip_shares_center_w(elide_chips[i], 8));
+   }
+   assert(!hk_chip_shares_center_w(AGX_CHIP_G13G, 1));
+   assert(!hk_chip_shares_center_w(AGX_CHIP_G14X, 1));
+   assert(!hk_chip_shares_center_w(AGX_CHIP_G15P, 1));
+   assert(!hk_chip_shares_center_w(AGX_CHIP_UNKNOWN, 1));
 
    puts("native feature defaults: ok");
    return 0;

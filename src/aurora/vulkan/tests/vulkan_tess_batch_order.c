@@ -23,8 +23,8 @@
  *
  * Usage: vulkan-tess-batch-order [passes] [--shim [--indirect]]
  *   --shim      no-op DRM shim: record and submit one pass, skip the checks.
- *   --indirect  with --shim: record the pass as one vkCmdDrawIndirect, which
- *               is not batched and takes the indirect tessellation launches.
+ *   --indirect  with --shim: record four vkCmdDrawIndirect calls to exercise
+ *               batched indirect tessellation launches and stage barriers.
  * Exit status 0 = correct output.
  */
 #include <stdbool.h>
@@ -426,7 +426,7 @@ int main(int argc, char **argv) {
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1,
                             &set, 0, NULL);
-    for (unsigned d = 0; d < (indirect ? 1 : DRAWS); d++) {
+    for (unsigned d = 0; d < (indirect ? 4 : DRAWS); d++) {
       const struct pc p = params(d, iter, prev, slow_vs, slow_tcs);
       vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_ALL_GRAPHICS, 0, sizeof(p),
                          &p);
@@ -460,7 +460,7 @@ int main(int argc, char **argv) {
 
   if (shim) {
     printf("1 pass of %u draws recorded (no readback)\n",
-           indirect ? 1 : DRAWS);
+           indirect ? 4 : DRAWS);
     return 0;
   }
   if (bad) {

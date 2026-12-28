@@ -231,11 +231,16 @@ lower_sample_mask(nir_shader *shader, bool uniform_tests)
       (BITFIELD64_BIT(FRAG_RESULT_STENCIL) | BITFIELD64_BIT(FRAG_RESULT_DEPTH));
 
    if (shader->info.fs.early_fragment_tests) {
-      /* run tests early, if we need testing */
+      /* Run tests early if we need testing.  Memory-writing shaders must keep
+       * the entry sample_mask update even under early_fragment_tests:
+       * AGX_PASS_TYPE_TRANSLUCENT with hardware ISP early-Z alone still allows
+       * TBDR hidden-surface removal to drop earlier memory writes behind a
+       * closer later opaque draw. */
       if (shader->info.fs.uses_discard || writes_zs ||
           shader->info.writes_memory) {
-
          run_tests_at_start(shader);
+      } else {
+         return nir_no_progress(impl);
       }
    } else if (shader->info.fs.uses_discard) {
       /* If we have zs_emit, the tests will be triggered by zs_emit, otherwise
@@ -1146,14 +1151,13 @@ lower_sample_mask_deferred(nir_shader *shader, bool uniform_tests,
        shader->info.fs.uses_discard && !lanes_reach_sensitive_work)
       return lower_sample_mask(shader, uniform_tests);
 
-   if (early) {
-      if (shader->info.fs.uses_discard || writes_zs ||
-          shader->info.writes_memory)
-         run_tests_at_start(shader);
-   }
+   const bool ran_early = early && (shader->info.fs.uses_discard || writes_zs ||
+                                    shader->info.writes_memory);
+   if (ran_early)
+      run_tests_at_start(shader);
 
    if (!shader->info.fs.uses_discard)
-      return nir_progress(early, impl, nir_metadata_control_flow);
+      return nir_progress(ran_early, impl, nir_metadata_control_flow);
 
    nir_builder b = nir_builder_at(nir_before_impl(impl));
    struct deferred_ctx ctx = {

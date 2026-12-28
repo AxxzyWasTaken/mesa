@@ -1,5 +1,6 @@
 /* Copyright 2026 Aurora Silicon; SPDX-License-Identifier: MIT */
 
+#include <vector>
 #include <gtest/gtest.h>
 #include "agx_test.h"
 
@@ -629,4 +630,313 @@ TEST(G18GFtz, ContrastingNonFtzShaderUnchanged)
 
    free(part.binary);
    ralloc_free(b.shader);
+}
+
+static unsigned
+count_loops(nir_shader *shader)
+{
+   unsigned loops = 0;
+   nir_foreach_function_impl(impl, shader) {
+      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_loop)
+            loops++;
+      }
+   }
+   return loops;
+}
+
+TEST(G18GPreprocessParity, UnrollsLoopsUpTo64AndPreservesComputeBranch)
+{
+   /* 48-iteration loop exceeds the default 32-iteration unroll cap and
+    * requires AGX3 unroll_64 parity in agx_preprocess_nir_g18g(). */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "g18-unroll-48");
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *p = agx_test_load_preamble(&b, 1, 64, 0);
+   nir_def *x = nir_load_global(&b, 1, 32, p, .align_mul = 4);
+   nir_def *zero_i = nir_imm_int(&b, 0);
+   nir_def *zero_f = nir_imm_float(&b, 0.0f);
+
+   nir_loop *loop = nir_push_loop(&b);
+   nir_phi_instr *iv = nir_phi_instr_create(b.shader);
+   nir_def_init(&iv->instr, &iv->def, 1, 32);
+   nir_phi_instr *acc = nir_phi_instr_create(b.shader);
+   nir_def_init(&acc->instr, &acc->def, 1, 32);
+
+   nir_push_if(&b, nir_ige_imm(&b, &iv->def, 48));
+   nir_jump(&b, nir_jump_break);
+   nir_pop_if(&b, NULL);
+
+   nir_def *next_acc = nir_ffma(&b, &acc->def, nir_imm_float(&b, 0.99f), x);
+   nir_def *next_iv = nir_iadd_imm(&b, &iv->def, 1);
+
+   nir_phi_instr_add_src(iv, nir_loop_predecessor_block(loop), zero_i);
+   nir_phi_instr_add_src(iv, nir_loop_last_block(loop), next_iv);
+   nir_phi_instr_add_src(acc, nir_loop_predecessor_block(loop), zero_f);
+   nir_phi_instr_add_src(acc, nir_loop_last_block(loop), next_acc);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop)), &iv->instr);
+   nir_instr_insert(nir_before_block(nir_loop_first_block(loop)), &acc->instr);
+   nir_pop_loop(&b, loop);
+
+   nir_store_global(&b, &acc->def, nir_iadd_imm(&b, p, 4), .align_mul = 4);
+
+   agx_preprocess_nir_g18g(b.shader);
+   nir_validate_shader(b.shader, "g18-unroll-48");
+   EXPECT_EQ(count_loops(b.shader), 0u);
+
+   struct agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   key.no_preamble = true;
+   key.reserved_preamble = 32;
+
+   agx_shader_part part = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+   EXPECT_GT(part.info.main_size, 0u);
+   EXPECT_EQ(part.info.scratch_size, 0u);
+
+   free(part.binary);
+   ralloc_free(b.shader);
+}
+
+static unsigned
+count_ftz_mask_iands(nir_shader *nir)
+{
+   unsigned count = 0;
+   nir_foreach_block(block, nir_shader_get_entrypoint(nir)) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op != nir_op_iand || alu->def.bit_size != 32)
+            continue;
+         for (unsigned s = 0; s < 2; ++s) {
+            if (nir_src_is_const(alu->src[s].src) &&
+                nir_src_as_uint(alu->src[s].src) == 0x7f800000u)
+               count++;
+         }
+      }
+   }
+   return count;
+}
+
+TEST(G18GFtz, FrexpFlushesDenormalInputsOnFtz32Only)
+{
+   struct Case {
+      uint32_t in_bits;
+      uint32_t expect_sig;
+      int32_t expect_exp;
+   } cases[] = {
+      {0x00000001u, 0x00000000u, 0}, /* +denorm -> +0.0, exp 0 */
+      {0x80000001u, 0x80000000u, 0}, /* -denorm -> -0.0, exp 0 */
+      {0x3fc00000u, 0x3f400000u, 1}, /* 1.5f -> 0.75f, exp 1 */
+      {0xff800000u, 0xff800000u, 0}, /* -inf -> -inf */
+   };
+
+   for (const Case &c : cases) {
+      SCOPED_TRACE(c.in_bits);
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "g18-ftz-frexp");
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *p = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *x = nir_load_global(&b, 1, 32, p, .align_mul = 4);
+      nir_def *sig = nir_frexp_sig(&b, x);
+      nir_def *exp = nir_frexp_exp(&b, x);
+      nir_intrinsic_instr *store_sig =
+         nir_store_global(&b, sig, nir_iadd_imm(&b, p, 4), .align_mul = 4);
+      nir_intrinsic_instr *store_exp =
+         nir_store_global(&b, exp, nir_iadd_imm(&b, p, 8), .align_mul = 4);
+
+      agx_preprocess_nir_g18g(b.shader);
+      agx_nir_lower_g18_ftz(b.shader);
+      nir_validate_shader(b.shader, "g18-ftz-frexp");
+
+      /* Substitute test bits for the load and fold to verify exact outputs. */
+      nir_intrinsic_instr *load = NULL;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_load_global)
+               load = nir_instr_as_intrinsic(instr);
+         }
+      }
+      ASSERT_NE(load, nullptr);
+      b.cursor = nir_before_instr(&load->instr);
+      nir_def_rewrite_uses(&load->def, nir_imm_int(&b, c.in_bits));
+      nir_instr_remove(&load->instr);
+      while (nir_opt_constant_folding(b.shader) || nir_opt_algebraic(b.shader))
+         ;
+
+      ASSERT_TRUE(nir_src_is_const(store_sig->src[0]));
+      EXPECT_EQ(nir_src_as_uint(store_sig->src[0]), c.expect_sig);
+      if (c.in_bits != 0xff800000u) {
+         ASSERT_TRUE(nir_src_is_const(store_exp->src[0]));
+         EXPECT_EQ(nir_src_as_int(store_exp->src[0]), c.expect_exp);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* Without DenormFlushToZero(32), agx_nir_lower_g18_ftz_early is a no-op and
+    * agx_preprocess_nir_g18g inserts zero FTZ bitmask flushes for frexp. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "g18-no-ftz-frexp");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *p = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *x = nir_load_global(&b, 1, 32, p, .align_mul = 4);
+      nir_def *sig = nir_frexp_sig(&b, x);
+      nir_def *exp = nir_frexp_exp(&b, x);
+      nir_store_global(&b, sig, nir_iadd_imm(&b, p, 4), .align_mul = 4);
+      nir_store_global(&b, exp, nir_iadd_imm(&b, p, 8), .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_lower_g18_ftz_early(b.shader));
+      agx_preprocess_nir_g18g(b.shader);
+      EXPECT_EQ(count_ftz_mask_iands(b.shader), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(G18GFtz, SubgroupFminFmaxFlushesUnderFtz32Only)
+{
+   /* 1. Direct agx_nir_lower_g18_ftz on fp32 fmin/fmax reduce, inclusive_scan,
+    *    and exclusive_scan flushes raw inputs (turning ±denorm into ±0), avoids
+    *    double-flushing already-flushed inputs, and marks outputs flushed so
+    *    downstream float ALU adds zero extra flushes. */
+   for (nir_intrinsic_op intr_op :
+        {nir_intrinsic_reduce, nir_intrinsic_inclusive_scan,
+         nir_intrinsic_exclusive_scan}) {
+      for (nir_op red_op : {nir_op_fmin, nir_op_fmax}) {
+         for (unsigned cluster :
+              (intr_op == nir_intrinsic_reduce ? std::vector<unsigned>{0u, 4u}
+                                               : std::vector<unsigned>{0u})) {
+            SCOPED_TRACE(testing::Message()
+                         << "intr=" << intr_op << " op=" << red_op
+                         << " cluster=" << cluster);
+            nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                           &agx_nir_options,
+                                                           "g18-ftz-sub-mm");
+            b.shader->info.float_controls_execution_mode =
+               FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+            b.shader->info.workgroup_size[0] = 32;
+            b.shader->info.workgroup_size[1] = 1;
+            b.shader->info.workgroup_size[2] = 1;
+
+            nir_def *p = agx_test_load_preamble(&b, 1, 64, 0);
+            nir_def *raw = nir_load_global(&b, 1, 32, p, .align_mul = 4);
+            nir_def *r =
+               intr_op == nir_intrinsic_reduce
+                  ? nir_reduce(&b, raw, .reduction_op = red_op,
+                               .cluster_size = cluster)
+               : intr_op == nir_intrinsic_inclusive_scan
+                  ? nir_inclusive_scan(&b, raw, .reduction_op = red_op)
+                  : nir_exclusive_scan(&b, raw, .reduction_op = red_op);
+            /* Downstream non-denorm-producing float op should see r as already
+             * flushed and add 0 additional flushes. */
+            nir_def *sat = nir_fsat(&b, r);
+            nir_store_global(&b, sat, nir_iadd_imm(&b, p, 4), .align_mul = 4);
+
+            EXPECT_TRUE(agx_nir_lower_g18_ftz(b.shader));
+            nir_validate_shader(b.shader, "g18-ftz-sub-mm");
+            EXPECT_EQ(count_alu_op(b.shader, nir_op_bcsel), 1u);
+
+            /* Verify -denorm input reaching the subgroup intrinsic folds to -0. */
+            nir_intrinsic_instr *sub = NULL;
+            nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type == nir_instr_type_intrinsic &&
+                      nir_instr_as_intrinsic(instr)->intrinsic == intr_op)
+                     sub = nir_instr_as_intrinsic(instr);
+               }
+            }
+            ASSERT_NE(sub, nullptr);
+            b.cursor = nir_before_instr(nir_def_instr(raw));
+            nir_def_rewrite_uses(raw, nir_imm_int(&b, 0x80000001u));
+            nir_instr_remove(nir_def_instr(raw));
+            nir_opt_constant_folding(b.shader);
+            ASSERT_TRUE(nir_src_is_const(sub->src[0]));
+            EXPECT_EQ(nir_src_as_uint(sub->src[0]), 0x80000000u);
+            ralloc_free(b.shader);
+         }
+      }
+   }
+
+   /* 2. Already-flushed fcanonicalize input to native fp32 fmin/fmax reduce
+    *    emits exactly 1 flush (no duplicate flush). */
+   {
+      nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                     &agx_nir_options,
+                                                     "g18-ftz-sub-mm-dedup");
+      b.shader->info.float_controls_execution_mode =
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32;
+      nir_def *p = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *raw = nir_load_global(&b, 1, 32, p, .align_mul = 4);
+      nir_def *r = nir_reduce(&b, nir_fcanonicalize(&b, raw),
+                              .reduction_op = nir_op_fmin, .cluster_size = 0);
+      nir_store_global(&b, r, nir_iadd_imm(&b, p, 4), .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_lower_g18_ftz(b.shader));
+      nir_validate_shader(b.shader, "g18-ftz-sub-mm-dedup");
+      EXPECT_EQ(count_alu_op(b.shader, nir_op_bcsel), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. End-to-end G18G compile of native fp32 fmin/fmax reduce (whole and
+    *    quad) and scans: FTZ32 flushes without losing native reduce; non-FTZ
+    *    emits zero FTZ bitmask flushes. */
+   for (unsigned mode : {0u, (unsigned)FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32}) {
+      for (nir_op red_op : {nir_op_fmin, nir_op_fmax}) {
+         for (unsigned cluster : {0u, 4u}) {
+            SCOPED_TRACE(testing::Message()
+                         << "mode=" << mode << " op=" << red_op
+                         << " cluster=" << cluster);
+            nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                           &agx_nir_options,
+                                                           "g18-sub-mm-e2e");
+            b.shader->info.float_controls_execution_mode = mode;
+            b.shader->info.workgroup_size[0] = 32;
+            b.shader->info.workgroup_size[1] = 1;
+            b.shader->info.workgroup_size[2] = 1;
+
+            nir_def *p = agx_test_load_preamble(&b, 1, 64, 0);
+            nir_def *lane = nir_u2u64(
+               &b, nir_ishl_imm(&b, nir_load_subgroup_invocation(&b), 2));
+            nir_def *x = nir_load_global(&b, 1, 32, nir_iadd(&b, p, lane),
+                                         .align_mul = 4);
+            nir_def *r = nir_reduce(&b, x, .reduction_op = red_op,
+                                    .cluster_size = cluster);
+            nir_store_global(&b, r, nir_iadd(&b, nir_iadd_imm(&b, p, 256), lane),
+                             .align_mul = 4);
+
+            agx_preprocess_nir_g18g(b.shader);
+            if (!mode)
+               EXPECT_EQ(count_ftz_mask_iands(b.shader), 0u);
+
+            struct agx_shader_key key = {};
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+            key.no_preamble = true;
+            key.reserved_preamble = 32;
+
+            agx_shader_part part = {};
+            ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+            EXPECT_GT(part.info.main_size, 0u);
+            EXPECT_EQ(part.info.scratch_size, 0u);
+            free(part.binary);
+            ralloc_free(b.shader);
+         }
+      }
+   }
 }

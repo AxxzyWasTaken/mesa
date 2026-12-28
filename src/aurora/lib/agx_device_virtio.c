@@ -83,6 +83,7 @@ agx_virtio_bo_alloc(struct agx_device *dev, size_t size, size_t align,
       va = agx_va_alloc(dev, size, align, va_flags, 0);
    if (!va) {
       fprintf(stderr, "Failed to allocate BO VMA\n");
+      errno = ENOSPC;
       return NULL;
    }
 
@@ -97,26 +98,30 @@ agx_virtio_bo_alloc(struct agx_device *dev, size_t size, size_t align,
       return NULL;
    }
 
+   const uint32_t uapi_handle = vdrm_handle_to_res_id(dev->vdrm, handle);
+
    simple_mtx_lock(&dev->bo_map_lock);
    bo = agx_lookup_bo(dev, handle);
    agx_include_bo_handle(dev, handle);
-   simple_mtx_unlock(&dev->bo_map_lock);
 
    /* Fresh handle */
    assert(!memcmp(bo, &((struct agx_bo){}), sizeof(*bo)));
 
    bo->dev = dev;
    bo->size = size;
-   bo->align = align;
+   bo->align = agx_bo_va_align(size, align, va);
    bo->flags = flags;
    bo->handle = handle;
    bo->prime_fd = -1;
    bo->va = va;
-   bo->uapi_handle = vdrm_handle_to_res_id(dev->vdrm, handle);
+   bo->uapi_handle = uapi_handle;
+   simple_mtx_unlock(&dev->bo_map_lock);
 
    if (agx_va_needs_zero_guard(dev, bo->va) &&
        agx_va_bind_zero_guard(dev, bo->va, false)) {
+      simple_mtx_lock(&dev->bo_map_lock);
       agx_bo_free(dev, bo);
+      simple_mtx_unlock(&dev->bo_map_lock);
       return NULL;
    }
    return bo;
@@ -200,14 +205,15 @@ agx_virtio_bo_unbind_object(struct agx_device *dev, uint32_t object_handle)
 
 static void
 agx_virtio_bo_mmap(struct agx_device *dev, struct agx_bo *bo, void *fixed_addr,
-                   UNUSED size_t length)
+                   size_t length)
 {
-   bo->_map_size = bo->size;
-   bo->_map = vdrm_bo_map(dev->vdrm, bo->handle, bo->size, fixed_addr);
+   const size_t map_size = length ?: bo->size;
+   bo->_map_size = map_size;
+   bo->_map = vdrm_bo_map(dev->vdrm, bo->handle, map_size, fixed_addr);
    if (!bo->_map) {
       bo->_map_size = 0;
       fprintf(stderr, "mmap failed: result=%p size=0x%llx fd=%i\n", bo->_map,
-              (long long)bo->size, dev->fd);
+              (long long)map_size, dev->fd);
    }
 }
 

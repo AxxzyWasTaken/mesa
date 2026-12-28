@@ -788,6 +788,93 @@ clone_expr_subst_idx(nir_builder *b, nir_def *da, nir_def *idx_a,
    return &na->def;
 }
 
+static bool match_bool_and(nir_def *def, nir_def **a_out, nir_def **b_out);
+static bool match_bool_or(nir_def *def, nir_def **a_out, nir_def **b_out);
+
+/* Return true if `(idx != sentinel)` logically implies that `cond` takes the
+ * active arm (`cond == true` when `!active_on_false`, `cond == false` when
+ * `active_on_false`). Used to verify an outer wrapper `if` around an inner
+ * `if (idx != sentinel)` (e.g. `if (a != s || b != s)` or `if (a == s && b == s)`)
+ * cannot drop an unrelated predicate or speculate a guarded load. */
+static bool
+cond_implied_by_ne_sentinel(nir_def *cond, bool active_on_false, nir_def *idx,
+                            uint32_t sentinel, unsigned depth)
+{
+   if (depth > 8)
+      return false;
+
+   cond = strip_mov(cond);
+   while (cond && cond->num_components == 1 && cond->bit_size == 1 &&
+          nir_def_instr(cond)->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
+      if (alu->op != nir_op_inot || alu->src[0].src.ssa->num_components != 1)
+         break;
+      active_on_false = !active_on_false;
+      cond = strip_mov(alu->src[0].src.ssa);
+   }
+   if (!cond || cond->num_components != 1 || cond->bit_size != 1)
+      return false;
+
+   bool is_eq = false;
+   if (match_ne_const(cond, idx, sentinel, &is_eq))
+      return is_eq == active_on_false;
+
+   /* Handle algebraically combined `(a & b) != ~0u` (for sentinel == ~0u) and
+    * `(a | b) != 0u` (for sentinel == 0u), equivalent to `(a != s || b != s)`. */
+   if (nir_def_instr(cond)->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(cond));
+      if (alu->op == nir_op_ine || alu->op == nir_op_ieq) {
+         const bool cond_is_eq = (alu->op == nir_op_ieq);
+         if (cond_is_eq == active_on_false &&
+             (sentinel == 0xffffffffu || sentinel == 0u)) {
+            const nir_op want_bitop =
+               sentinel == 0xffffffffu ? nir_op_iand : nir_op_ior;
+            nir_def *target_idx = strip_mov(idx);
+            for (unsigned s = 0; s < 2; s++) {
+               if (!is_const_u32_alu_src(&alu->src[1 - s], sentinel))
+                  continue;
+               nir_def *comb = strip_mov(alu->src[s].src.ssa);
+               if (!comb || comb->num_components != 1 || comb->bit_size != 32 ||
+                   nir_def_instr(comb)->type != nir_instr_type_alu)
+                  continue;
+               nir_alu_instr *calu = nir_instr_as_alu(nir_def_instr(comb));
+               if (calu->op == want_bitop &&
+                   (strip_mov(calu->src[0].src.ssa) == target_idx ||
+                    strip_mov(calu->src[1].src.ssa) == target_idx))
+                  return true;
+            }
+         }
+      }
+   }
+
+   nir_def *lhs = NULL, *rhs = NULL;
+   if (!active_on_false) {
+      if (match_bool_or(cond, &lhs, &rhs))
+         return cond_implied_by_ne_sentinel(lhs, false, idx, sentinel,
+                                            depth + 1) ||
+                cond_implied_by_ne_sentinel(rhs, false, idx, sentinel,
+                                            depth + 1);
+      if (match_bool_and(cond, &lhs, &rhs))
+         return cond_implied_by_ne_sentinel(lhs, false, idx, sentinel,
+                                            depth + 1) &&
+                cond_implied_by_ne_sentinel(rhs, false, idx, sentinel,
+                                            depth + 1);
+   } else {
+      if (match_bool_and(cond, &lhs, &rhs))
+         return cond_implied_by_ne_sentinel(lhs, true, idx, sentinel,
+                                            depth + 1) ||
+                cond_implied_by_ne_sentinel(rhs, true, idx, sentinel,
+                                            depth + 1);
+      if (match_bool_or(cond, &lhs, &rhs))
+         return cond_implied_by_ne_sentinel(lhs, true, idx, sentinel,
+                                            depth + 1) &&
+                cond_implied_by_ne_sentinel(rhs, true, idx, sentinel,
+                                            depth + 1);
+   }
+
+   return false;
+}
+
 /* Match `val = (idx != sentinel) ? load_global(addr(idx)) : default_const`
  * represented as a phi after an `if` (or nested inside an outer `if (a!=s || b!=s)`). */
 static bool
@@ -842,17 +929,26 @@ match_guarded_key_phi(nir_def *key_def, nir_def *idx, uint32_t sentinel,
    }
 
    /* Case 2: outer `if (a != s || b != s)` wrapping an inner `if (idx != s)`
-    * (with the inactive arm yielding `default_const`). */
+    * (with the inactive arm yielding `default_const`). Verify the outer guard
+    * is implied by `idx != sentinel` so unrelated predicates are never dropped
+    * and guarded key loads are never speculated. */
    nir_def *inner_v = NULL, *outer_const = NULL;
+   bool active_on_false = false;
    if (nir_src_is_const(nir_src_for_ssa(else_v))) {
       inner_v = then_v;
       outer_const = else_v;
+      active_on_false = false;
    } else if (nir_src_is_const(nir_src_for_ssa(then_v))) {
       inner_v = else_v;
       outer_const = then_v;
+      active_on_false = true;
    } else {
       return false;
    }
+
+   if (!cond_implied_by_ne_sentinel(nif->condition.ssa, active_on_false, idx,
+                                    sentinel, 0))
+      return false;
 
    uint32_t inner_def = 0;
    if (!match_guarded_key_phi(inner_v, idx, sentinel, load_out, &inner_def))
@@ -1355,9 +1451,15 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
          bool bn = false;
          nir_block *bblk = NULL;
          if (match_break_if(nif, &bc, &bn, &bblk)) {
-            if (!k_break_blk &&
-                (match_iv_gt_bound(bc, bn, &k_phi->def, p_def) ||
-                 match_iv_gt_bound(bc, bn, k_next, p_def))) {
+            /* Pre-test break before `j_loop` must test `k > P`; post-test
+             * break after `j_loop` must test `k_next > P` and be guarded by
+             * `if (P >= 2)` so P < 2 skips the sort and k == P is never skipped. */
+            const bool valid_k_break =
+               !j_loop
+                  ? match_iv_gt_bound(bc, bn, &k_phi->def, p_def)
+                  : (p_ge2_if != NULL &&
+                     match_iv_gt_bound(bc, bn, k_next, p_def));
+            if (!k_break_blk && valid_k_break) {
                k_break_blk = bblk;
                continue;
             }
@@ -1425,9 +1527,16 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
          if (!match_break_if(nir_cf_node_as_if(n), &bc, &bn, &bblk))
             return false;
          bool is_eq0 = false;
-         if (!j_break_blk &&
-             ((match_ne_const(bc, &j_phi->def, 0, &is_eq0) && (is_eq0 != bn)) ||
-              (match_ne_const(bc, j_next, 0, &is_eq0) && (is_eq0 != bn)))) {
+         /* Pre-test break before `i_loop` must test `j == 0`; post-test break
+          * after `i_loop` and its shared barrier must test `j_next == 0` so
+          * `j == 1` is never skipped or left unsynchronized. */
+         const bool valid_j_break =
+            !i_loop
+               ? (match_ne_const(bc, &j_phi->def, 0, &is_eq0) &&
+                  (is_eq0 != bn))
+               : (j_barrier_ok &&
+                  match_ne_const(bc, j_next, 0, &is_eq0) && (is_eq0 != bn));
+         if (!j_break_blk && valid_j_break) {
             j_break_blk = bblk;
          } else {
             return false;
@@ -1717,6 +1826,10 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
    nir_store_var(&b, ik_var, nir_imm_int(&b, 0), 0x1);
    nir_push_if(&b, nir_ige_imm(&b, n_def, 2));
    {
+      if ((int32_t)sentinel >= 0) {
+         nir_store_var(&b, ik_var, nir_imm_int(&b, def_a), 0x1);
+         nir_push_if(&b, nir_ine_imm(&b, &init_iv->def, sentinel));
+      }
       nir_def *init_addr =
          clone_expr_subst_idx(&b, load_a->src[0].ssa, a_def, &init_iv->def,
                               init_body);
@@ -1733,11 +1846,9 @@ agx_nir_opt_shared_index_sort(nir_shader *nir)
             .align_mul = nir_intrinsic_align_mul(load_a),
             .align_offset = nir_intrinsic_align_offset(load_a));
       }
-      if ((int32_t)sentinel >= 0) {
-         init_key = nir_bcsel(&b, nir_ieq_imm(&b, &init_iv->def, sentinel),
-                              nir_imm_int(&b, def_a), init_key);
-      }
       nir_store_var(&b, ik_var, init_key, 0x1);
+      if ((int32_t)sentinel >= 0)
+         nir_pop_if(&b, NULL);
    }
    nir_pop_if(&b, NULL);
    nir_def *init_pair = nir_vec2(&b, &init_iv->def, nir_load_var(&b, ik_var));

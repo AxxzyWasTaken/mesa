@@ -225,6 +225,8 @@ g17g_program_body_generate(
       .range_count = desc->uniform_range_count,
       .patchable = desc->patchable,
       .patchable_mask = desc->patchable_mask,
+      .long_ldimm = desc->long_ldimm,
+      .base_groups = desc->base_groups,
       .cprog_inputs = desc->cprog_inputs,
    };
    body->first_copy = 0;
@@ -252,6 +254,7 @@ g17g_program_body_generate(
    /* Only native mesh uploads supply an entry. Cache the uniform body
     * alone, keeping all state packing and USC composition per draw. */
    if (entry && !desc->patchable && !desc->patchable_mask &&
+       !desc->long_ldimm && !desc->base_groups &&
        load_desc.range_count &&
        load_desc.range_count <= ARRAY_SIZE(entry->ranges) &&
        input_chunks <= ARRAY_SIZE(entry->relocations) &&

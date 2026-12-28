@@ -428,3 +428,61 @@ TEST(Border, SrgbChannelPrecisionFollowsLogicalRgb)
       EXPECT_EQ(unpacked.channel_3, c.expected[3]) << util_format_name(c.format);
    }
 }
+
+TEST(Border, AstcFormats)
+{
+   const float r = 0.25f, g = 0.50f, b = 0.75f, a = 1.0f;
+   const uint32_t in[4] = {fui(r), fui(g), fui(b), fui(a)};
+   const uint32_t r8 = _mesa_float_to_unorm(r, 8);
+   const uint32_t g8 = _mesa_float_to_unorm(g, 8);
+   const uint32_t b8 = _mesa_float_to_unorm(b, 8);
+   const uint32_t a8 = _mesa_float_to_unorm(a, 8);
+   const uint32_t r12 = _mesa_float_to_unorm(r, 12);
+   const uint32_t g12 = _mesa_float_to_unorm(g, 12);
+   const uint32_t b12 = _mesa_float_to_unorm(b, 12);
+   const uint32_t r16f = _mesa_float_to_half(r);
+   const uint32_t g16f = _mesa_float_to_half(g);
+   const uint32_t b16f = _mesa_float_to_half(b);
+   const uint32_t a16f = _mesa_float_to_half(a);
+
+   unsigned astc_count = 0;
+   unsigned astc_ldr = 0, astc_srgb = 0, astc_hdr = 0;
+
+   for (unsigned i = 1; i < PIPE_FORMAT_COUNT; ++i) {
+      const enum pipe_format fmt = (enum pipe_format)i;
+      const struct util_format_description *desc = util_format_description(fmt);
+      if (!desc || desc->layout != UTIL_FORMAT_LAYOUT_ASTC)
+         continue;
+
+      astc_count++;
+      struct agx_border_packed packed = {};
+      agx_pack_border(&packed, in, fmt);
+      agx_unpack(NULL, packed.opaque, BORDER, unpacked);
+
+      if (util_format_is_astc_hdr(fmt)) {
+         astc_hdr++;
+         EXPECT_EQ(unpacked.channel_0, r16f) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_1, g16f) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_2, b16f) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_3, a16f) << util_format_name(fmt);
+      } else if (util_format_is_srgb(fmt)) {
+         astc_srgb++;
+         EXPECT_EQ(unpacked.channel_0, r12) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_1, g12) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_2, b12) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_3, a8) << util_format_name(fmt);
+      } else {
+         astc_ldr++;
+         EXPECT_EQ(unpacked.channel_0, r8) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_1, g8) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_2, b8) << util_format_name(fmt);
+         EXPECT_EQ(unpacked.channel_3, a8) << util_format_name(fmt);
+      }
+   }
+
+   /* Must cover at least all 42 2D ASTC formats (14 LDR + 14 sRGB + 14 HDR). */
+   EXPECT_GE(astc_count, 42u);
+   EXPECT_GE(astc_ldr, 14u);
+   EXPECT_GE(astc_srgb, 14u);
+   EXPECT_GE(astc_hdr, 14u);
+}

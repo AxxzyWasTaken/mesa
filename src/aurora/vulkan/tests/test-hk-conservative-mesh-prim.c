@@ -194,10 +194,15 @@ cons_intrinsic(struct hk_eval_env *env, nir_intrinsic_instr *intr)
          CHECK(intr->def.bit_size == 64);
          def[0] = flat_mask;
       } else {
-         CHECK(addr == offsetof(struct poly_geometry_params,
-                                conservative_ndc_half_x));
-         for (unsigned c = 0; c < intr->def.num_components; ++c)
-            def[c] = hk_eval_f2u(run->half_px);
+         /* Half a pixel, and behind it a framebuffer that cuts nothing. */
+         const uint64_t half =
+            offsetof(struct poly_geometry_params, conservative_ndc_half_x);
+         CHECK(addr == half || addr == half + 2 * sizeof(float));
+         for (unsigned c = 0; c < intr->def.num_components; ++c) {
+            def[c] = hk_eval_f2u(addr == half ? run->half_px
+                                 : c < 2      ? -1e30f
+                                              : 1e30f);
+         }
       }
       return true;
    }

@@ -436,20 +436,35 @@ struct agx_shader_info {
    uint32_t innermost_loop_ra_spill_ops;
    uint32_t ra_spill_bytes;
    uint32_t device_loads;
+   uint32_t loop_device_loads;
    uint32_t shared_loads;
+   uint16_t remat_readonly_local_loads;
+   uint32_t waits;
    uint32_t nonloop_sample_overlaps;
    uint32_t nonloop_sample_issue_dist;
    uint32_t loop_sample_overlaps;
    uint32_t nonloop_mem_overlaps;
+   uint32_t loop_mem_overlaps;
+   uint32_t nonloop_mem_issue_dist;
+   uint32_t loop_mem_issue_dist;
    uint32_t pure_load_stream_overlaps;
+   uint32_t postra_dead_copies_removed;
    bool sampled_cap_dense;
    bool has_dense_sample_block;
+   bool has_multi_mem_block;
    bool has_pure_load_block;
    bool fs_spill_ra_hoist_rescued;
    bool m5_matmad_ilp_capped;
 
    /* How many of stats.carriers wait inside a loop */
    uint16_t loop_carriers;
+
+   /* Scoreboard waits folded directly into native AGX3 instructions (static
+    * spill-store WAR waits and non-compare control-flow waits). Folding
+    * removes a standalone carrier instruction without removing the scoreboard
+    * stall, so trial-selection gates count these alongside stats.carriers. */
+   uint16_t folded_waits;
+   uint16_t loop_folded_waits;
 
    /* G17P vertex program with a relocatable UVS layout: the immediate-index
     * UVSWs the linker rewrites, agx3_uvs_reloc_count byte-packed
@@ -537,6 +552,11 @@ agx_compact_kernel_info(struct agx_shader_info *info)
 struct agx_shader_part {
    struct agx_shader_info info;
    void *binary;
+   /* Set when compilation stopped cooperatively via an active abort scope.
+    * Distinct from a compiler refusal: callers must not persist a refusal
+    * record and may re-queue the compile later.
+    */
+   bool aborted;
 };
 
 static inline bool
@@ -605,6 +625,13 @@ struct agx_fs_shader_key {
     * all-samples constant, at one and at several samples. 0 is one sample.
     */
    uint8_t nr_samples;
+
+   /* Pixel classes already held by a linked main fragment shader upon entry
+    * to this secondary epilog (agx_shader_info::agx3_pixel_held, plus bit 0
+    * when agx_fast_link upgrades main's interlock wait from 0xc to 0xd for a
+    * late Z/S or coverage epilog). The epilog omits waits on these classes.
+    */
+   uint8_t main_pixel_held;
 };
 
 struct agx_device_key {
@@ -615,8 +642,9 @@ struct agx_device_key {
    /* Encoding used by the instruction packer, before any transcoding. */
    enum agx_isa_encoding encoding;
 
-   /* Does the target GPU need explicit cluster coherency for atomics?
-    * Only used on G13X.
+   /* Does the target GPU need explicit coherency between clusters or dies?
+    * Used for atomics on G13X and for fragment shader stores on multi-die
+    * AGX3C GPUs.
     */
    enum u_tristate needs_g13x_coherency;
 
@@ -675,7 +703,7 @@ agx_device_key_native_f2f16_rtz(const struct agx_device_key *dev)
  * for G17G instruction-set behaviour that G17G and G18G share.
  */
 static inline bool
-agx_is_g18g(const struct agx_device_key *dev)
+agx_is_agx3d(const struct agx_device_key *dev)
 {
    return dev->encoding == AGX_ISA_ENCODING_AGX3C && dev->emit_agx3d;
 }
@@ -925,14 +953,39 @@ struct agx_shader_key {
    uint16_t g17p_rodata_hint_base;
    uint16_t g17p_rodata_hint_size_16;
 
+   /* The coefficient registers of the split main program, when this compile of
+    * it reads only some of its varyings. The driver writes the bindings of a
+    * draw for all of the shader's programs, so each must use the same registers.
+    * NULL to assign them from the varyings read. */
+   const struct agx_varyings_fs *fs_varyings_hint;
+
    union {
       struct agx_fs_shader_key fs;
    };
 };
 
+/* Optional per-thread cooperative preemption scope polled between optimization
+ * passes and speculative backend trials. When the active callback returns
+ * true, compilation latches aborted=true, stops promptly with no refusal
+ * diagnostic, and sets agx_shader_part::aborted.
+ */
+typedef bool (*agx_compile_should_abort_fn)(void *data);
+
+struct agx_compile_abort_scope {
+   agx_compile_should_abort_fn fn;
+   void *data;
+   bool aborted;
+   struct agx_compile_abort_scope *prev;
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+void agx_compile_abort_push(struct agx_compile_abort_scope *scope,
+                            agx_compile_should_abort_fn fn, void *data);
+void agx_compile_abort_pop(struct agx_compile_abort_scope *scope);
+bool agx_compile_should_abort(void);
 
 uint64_t agx_gather_texcoords(nir_shader *nir);
 
@@ -1225,7 +1278,9 @@ static const nir_shader_compiler_options agx_nir_options = {
    .support_indirect_inputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |
                               BITFIELD_BIT(MESA_SHADER_TESS_EVAL) |
                               BITFIELD_BIT(MESA_SHADER_FRAGMENT),
-   .support_indirect_outputs = (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES),
+   .support_indirect_outputs =
+      (uint8_t)BITFIELD_MASK(MESA_SHADER_STAGES) |
+      BITFIELD_BIT(MESA_SHADER_MESH),
    /* Compiler range bound covers M5's native eight-sample path. Device
     * properties retain each chip's supported sample counts. */
    .max_samples = 8,

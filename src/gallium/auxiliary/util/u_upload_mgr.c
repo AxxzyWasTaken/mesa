@@ -41,7 +41,9 @@
 struct u_upload_mgr {
    struct pipe_context *pipe;
 
-   unsigned default_size;  /* Minimum size of the upload buffer, in bytes. */
+   unsigned default_size;  /* Maximum steady-state size of the upload buffer, in bytes. */
+   unsigned initial_size;  /* Initial slab size before progressive growth. */
+   unsigned current_size;  /* Target size for the next allocated slab. */
    unsigned bind;          /* Bitmask of PIPE_BIND_* flags. */
    enum pipe_resource_usage usage;
    unsigned flags;
@@ -69,6 +71,8 @@ u_upload_create_clientptr(struct pipe_context *pipe, unsigned default_size,
 
    upload->pipe = pipe;
    upload->default_size = default_size;
+   upload->initial_size = default_size;
+   upload->current_size = default_size;
    upload->bind = bind;
    upload->usage = usage;
    upload->flags = flags;
@@ -119,6 +123,11 @@ u_upload_clone(struct pipe_context *pipe, struct u_upload_mgr *upload)
    struct u_upload_mgr *result = u_upload_create(pipe, upload->default_size,
                                                  upload->bind, upload->usage,
                                                  upload->flags);
+   if (!result)
+      return NULL;
+
+   result->initial_size = upload->initial_size;
+   result->current_size = upload->initial_size;
    if (!upload->map_persistent && result->map_persistent)
       u_upload_disable_persistent(result);
 
@@ -134,8 +143,28 @@ u_upload_clone_clientptr(struct pipe_context *pipe, struct u_upload_mgr *upload,
                                                  upload->bind, upload->usage,
                                                  upload->flags | PIPE_RESOURCE_FLAG_MAP_CLIENT_POINTER,
                                                  clientptr_heap);
+   if (!result)
+      return NULL;
+
+   result->initial_size = upload->initial_size;
+   result->current_size = upload->initial_size;
 
    return result;
+}
+
+void
+u_upload_set_initial_size(struct u_upload_mgr *upload, unsigned initial_size)
+{
+   if (!upload)
+      return;
+
+   unsigned clamped = align(MAX2(initial_size, 4096u), 4096u);
+   if (clamped > upload->default_size)
+      clamped = upload->default_size;
+
+   upload->initial_size = clamped;
+   if (!upload->buffer)
+      upload->current_size = clamped;
 }
 
 void
@@ -180,6 +209,19 @@ u_upload_release_buffer(struct u_upload_mgr *upload)
    upload->buffer_size = 0;
 }
 
+void
+u_upload_release(struct u_upload_mgr *upload)
+{
+   if (!upload)
+      return;
+
+   u_upload_release_buffer(upload);
+   pipe_resource_release(upload->pipe, upload->buffer);
+   upload->buffer = NULL;
+   upload->offset = 0;
+   upload->current_size = upload->initial_size;
+}
+
 
 void
 u_upload_destroy(struct u_upload_mgr *upload)
@@ -206,7 +248,9 @@ u_upload_alloc_buffer(struct u_upload_mgr *upload, unsigned min_size, struct pip
 
    /* Allocate a new one:
     */
-   size = align(MAX2(upload->default_size, min_size), 4096);
+   unsigned target_size =
+      upload->current_size ? upload->current_size : upload->default_size;
+   size = align(MAX2(target_size, min_size), 4096);
 
    memset(&buffer, 0, sizeof buffer);
    buffer.target = PIPE_BUFFER;
@@ -236,11 +280,19 @@ u_upload_alloc_buffer(struct u_upload_mgr *upload, unsigned min_size, struct pip
    if (upload->map == NULL) {
       u_upload_release_buffer(upload);
       pipe_resource_release(upload->pipe, upload->buffer);
+      upload->buffer = NULL;
       return 0;
    }
 
    upload->buffer_size = size;
    upload->offset = 0;
+   if (upload->current_size < upload->default_size) {
+      unsigned grown = MAX2(upload->current_size, size);
+      if (grown >= upload->default_size || grown > upload->default_size / 2)
+         upload->current_size = upload->default_size;
+      else
+         upload->current_size = grown * 2;
+   }
    return size;
 }
 

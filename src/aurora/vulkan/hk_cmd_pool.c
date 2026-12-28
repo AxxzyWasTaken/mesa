@@ -35,6 +35,8 @@ struct hk_vdm_slab {
 #include <unistd.h>
 #include <xf86drm.h>
 #include "util/libsync.h"
+#include "util/os_time.h"
+#include "util/u_math.h"
 #include "util/u_atomic.h"
 #include "vk_queue.h"
 
@@ -136,7 +138,7 @@ hk_cmd_bo_create(struct hk_cmd_pool *pool, enum hk_cmd_bo_type type,
    if (agx_chip_agx3_path(dev->dev.chip)) {
       memset(bo->map, 0, bo->bo->size);
       if (flags & AGX_BO_WRITEBACK)
-         util_flush_range(bo->map, bo->bo->size);
+         util_flush_inval_range(bo->map, bo->bo->size);
    }
 
    *bo_out = bo;
@@ -190,6 +192,7 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
        : (class == HK_CMD_SLAB_IOTO || class == HK_CMD_SLAB_IOTO_GPU)
           ? AGX_BO_EXEC | AGX_BO_LOW_VA
           : 0) |
+      (gpu_only ? hk_device_gpu_only_bo_flags(dev) : 0) |
       (!gpu_only && hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK
                                                          : 0);
 
@@ -241,7 +244,8 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
    }
    if (need_vdm_alias) {
       slab->alias = hk_g17p_vdm_alias_alloc(&dev->dev, slab->bo->size);
-      const uint32_t bind = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE;
+      const uint32_t bind = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+                            agx_aurora_bind_cache_flags(&dev->dev, slab->bo);
       if (!slab->alias || agx_bo_bind(&dev->dev, slab->bo, slab->alias,
                                       slab->bo->size, 0, bind)) {
          if (slab->alias)
@@ -621,6 +625,7 @@ hk_device_init_cmd_bos(struct hk_device *dev)
       list_inithead(&dev->cmd_bos.free_bos[type]);
       dev->cmd_bos.num_free_bos[type] = 0;
    }
+   list_inithead(&dev->cmd_bos.large_lru);
    dev->cmd_bos.ready = true;
 }
 
@@ -654,6 +659,7 @@ hk_device_finish_cmd_bos(struct hk_device *dev)
       return;
 
    hk_device_drain_cmd_bos(dev);
+   hk_device_evict_cmd_large_bos(dev);
    dev->cmd_bos.ready = false;
    simple_mtx_destroy(&dev->cmd_bos.lock);
 }
@@ -742,12 +748,224 @@ hk_CreateCommandPool(VkDevice _device,
    list_inithead(&pool->free_cs);
    pool->num_free_cs = 0;
    pool->num_free_push_sets = 0;
+   for (unsigned b = 0; b < HK_CMD_LARGE_BUCKETS; ++b)
+      list_inithead(&pool->free_large_bos[b]);
 
    p_atomic_inc(&device->num_cmd_pools);
 
    *pCmdPool = hk_cmd_pool_to_handle(pool);
 
    return VK_SUCCESS;
+}
+
+/*
+ * Allocations larger than HK_CMD_BO_SIZE (per-draw vertex output buffers of
+ * geometry and vertex-output emulation, often megabytes each and thousands
+ * per second) get whole BOs that a pool recycles like its command BOs: a
+ * recording returns them on reset or free, when Vulkan guarantees the GPU is
+ * done with them (hk_cmd_pending_retain_lost() keeps them away after a
+ * loss). Sending them through agx_bo_cache instead made every miss a fresh
+ * GEM_CREATE, VM_BIND and page population.
+ *
+ * Nothing caps how much a pool keeps: it keeps what its recordings used. A
+ * returned BO that nothing has taken for more than one second (1-2 s, at the
+ * second granularity agx_bo_cache_evict_stale_bos() uses) is released when
+ * any pool next returns large BOs, so a pool that goes idle holds nothing for
+ * long while others still record; trim or destroy releases the pool's, and
+ * a failed or refused allocation (here or in vkAllocateMemory) releases
+ * every pool's.
+ *
+ * Every BO under virtio is an external object the host locks on every
+ * submit, which is why the device command BO cache is off there; idle large
+ * BOs go to agx_bo_cache as before instead.
+ */
+static bool
+hk_cmd_large_bos_recycle(const struct hk_device *dev)
+{
+   return dev->cmd_bos.ready && !dev->dev.is_virtio;
+}
+
+static unsigned
+hk_cmd_large_bucket(size_t size)
+{
+   assert(size > HK_CMD_BO_SIZE);
+   return MIN2(util_logbase2_64(size) - HK_CMD_LARGE_BUCKET_MIN,
+               HK_CMD_LARGE_BUCKETS - 1);
+}
+
+/* Like agx_bo_cache entries, idle BOs are not live driver memory, which
+ * shrinks the application heap (hk_heap_internal()). The pool holds the only
+ * reference, so agx_bo_unreference() cannot race on live_counted. */
+static void
+hk_cmd_large_bo_set_live(struct hk_device *dev, struct agx_bo *bo, bool live)
+{
+   if (bo->live_counted == live)
+      return;
+   bo->live_counted = live;
+   if (dev->dev.live_bo_size_counter)
+      p_atomic_add(&dev->dev.live_bo_size_counter->value,
+                   live ? (int64_t)bo->size : -(int64_t)bo->size);
+}
+
+/* Called with cmd_bos.lock held. */
+static void
+hk_cmd_large_bo_unlink(struct agx_bo *bo, struct list_head *dead)
+{
+   list_del(&bo->bucket_link);
+   list_del(&bo->lru_link);
+   if (dead)
+      list_addtail(&bo->lru_link, dead);
+}
+
+/* Outside cmd_bos.lock: unreference takes the BO map and cache locks. */
+static void
+hk_cmd_large_bos_release(struct hk_device *dev, struct list_head *dead)
+{
+   list_for_each_entry_safe(struct agx_bo, bo, dead, lru_link) {
+      list_del(&bo->lru_link);
+      agx_bo_unreference(&dev->dev, bo);
+   }
+}
+
+struct agx_bo *
+hk_cmd_pool_take_large_bo(struct hk_cmd_pool *pool, size_t size,
+                          uint32_t flags)
+{
+   struct hk_device *dev = hk_cmd_pool_device(pool);
+   if (!hk_cmd_large_bos_recycle(dev))
+      return NULL;
+
+   /* A BO of 1x-2x the request lies in its bucket or the next one. */
+   const unsigned first = hk_cmd_large_bucket(size);
+   const unsigned last = MIN2(first + 1, HK_CMD_LARGE_BUCKETS - 1);
+   struct agx_bo *found = NULL;
+
+   simple_mtx_lock(&dev->cmd_bos.lock);
+   for (unsigned b = first; b <= last && !found; ++b) {
+      list_for_each_entry(struct agx_bo, bo, &pool->free_large_bos[b],
+                          bucket_link) {
+         /* agx_bo_cache_entry_fits(): never more than 2x oversized. */
+         if (bo->size >= size && bo->size <= 2 * size && bo->flags == flags) {
+            found = bo;
+            break;
+         }
+      }
+   }
+   if (found)
+      hk_cmd_large_bo_unlink(found, NULL);
+   simple_mtx_unlock(&dev->cmd_bos.lock);
+
+   if (found)
+      hk_cmd_large_bo_set_live(dev, found, true);
+
+   return found;
+}
+
+struct agx_bo *
+hk_cmd_pool_alloc_large_bo(struct hk_cmd_pool *pool, size_t size,
+                           uint32_t flags)
+{
+   struct agx_bo *bo = hk_cmd_pool_take_large_bo(pool, size, flags);
+   if (bo)
+      return bo;
+
+   /* Round up to a quarter of the size's power of two (at most 25% slack)
+    * so the slightly different sizes of successive draws share BOs. */
+   size = ALIGN_POT(size, (size_t)1 << (util_logbase2_64(size) - 2));
+
+   struct hk_device *dev = hk_cmd_pool_device(pool);
+   bo = agx_bo_create(&dev->dev, size, 0, flags, "Large pool allocation");
+
+   /* Idle pool memory must never be why an allocation fails. */
+   if (!bo && hk_device_evict_cmd_large_bos(dev))
+      bo = agx_bo_create(&dev->dev, size, 0, flags, "Large pool allocation");
+
+   return bo;
+}
+
+void
+hk_cmd_pool_free_large_bos(struct hk_cmd_pool *pool, struct util_dynarray *bos)
+{
+   if (!bos->size)
+      return;
+
+   struct hk_device *dev = hk_cmd_pool_device(pool);
+   if (!hk_cmd_large_bos_recycle(dev)) {
+      util_dynarray_foreach(bos, struct agx_bo *, bo)
+         agx_bo_unreference(&dev->dev, *bo);
+      util_dynarray_clear(bos);
+      return;
+   }
+
+   const time_t now = os_time_get_nano() / INT64_C(1000000000);
+   struct list_head dead;
+   list_inithead(&dead);
+
+   util_dynarray_foreach(bos, struct agx_bo *, bo)
+      hk_cmd_large_bo_set_live(dev, *bo, false);
+
+   simple_mtx_lock(&dev->cmd_bos.lock);
+   util_dynarray_foreach(bos, struct agx_bo *, entry) {
+      struct agx_bo *bo = *entry;
+      bo->last_used = now;
+      list_add(&bo->bucket_link,
+               &pool->free_large_bos[hk_cmd_large_bucket(bo->size)]);
+      list_add(&bo->lru_link, &dev->cmd_bos.large_lru);
+   }
+
+   while (!list_is_empty(&dev->cmd_bos.large_lru)) {
+      struct agx_bo *oldest =
+         list_last_entry(&dev->cmd_bos.large_lru, struct agx_bo, lru_link);
+      /* <= 2 as in agx_bo_cache_evict_stale_bos(): only whole seconds. */
+      if (now - oldest->last_used <= 2)
+         break;
+      hk_cmd_large_bo_unlink(oldest, &dead);
+   }
+   simple_mtx_unlock(&dev->cmd_bos.lock);
+
+   util_dynarray_clear(bos);
+   hk_cmd_large_bos_release(dev, &dead);
+}
+
+bool
+hk_device_evict_cmd_large_bos(struct hk_device *dev)
+{
+   if (!hk_cmd_large_bos_recycle(dev))
+      return false;
+
+   struct list_head dead;
+   list_inithead(&dead);
+
+   simple_mtx_lock(&dev->cmd_bos.lock);
+   list_for_each_entry_safe(struct agx_bo, bo, &dev->cmd_bos.large_lru,
+                            lru_link)
+      hk_cmd_large_bo_unlink(bo, &dead);
+   simple_mtx_unlock(&dev->cmd_bos.lock);
+
+   const bool evicted = !list_is_empty(&dead);
+   hk_cmd_large_bos_release(dev, &dead);
+   return evicted;
+}
+
+static void
+hk_cmd_pool_destroy_large_bos(struct hk_cmd_pool *pool)
+{
+   struct hk_device *dev = hk_cmd_pool_device(pool);
+   if (!hk_cmd_large_bos_recycle(dev))
+      return;
+
+   struct list_head dead;
+   list_inithead(&dead);
+
+   simple_mtx_lock(&dev->cmd_bos.lock);
+   for (unsigned b = 0; b < HK_CMD_LARGE_BUCKETS; ++b) {
+      list_for_each_entry_safe(struct agx_bo, bo, &pool->free_large_bos[b],
+                               bucket_link)
+         hk_cmd_large_bo_unlink(bo, &dead);
+   }
+   simple_mtx_unlock(&dev->cmd_bos.lock);
+
+   hk_cmd_large_bos_release(dev, &dead);
 }
 
 static void
@@ -856,6 +1074,8 @@ hk_cmd_pool_destroy_bos(struct hk_cmd_pool *pool)
       pool->free_push_sets[i] = NULL;
    }
    pool->num_free_push_sets = 0;
+
+   hk_cmd_pool_destroy_large_bos(pool);
 }
 
 VkResult
@@ -1033,7 +1253,7 @@ hk_cmd_pool_clean_vdm_range(const struct hk_vdm_allocation *allocation,
    if (!slab->map || !size)
       return;
    const size_t clean_size = MIN2(size, (size_t)allocation->size);
-   util_flush_range_no_fence(
+   util_flush_inval_range_no_fence(
       (uint8_t *)slab->map + (allocation->addr - slab->bo->va->addr),
       clean_size);
 }
@@ -1508,12 +1728,14 @@ hk_cmd_pending_end(struct hk_device *dev, struct hk_cmd_pending *p,
 
 /* Transfer recording ownership to the device if Vulkan or the kernel reports
  * loss. Jobs may still read these bytes while the application resets or frees
- * its recordings. Use the existing list links so loss cleanup cannot fail
- * while the system is out of memory. */
+ * its recordings, unless recording began after loss (when hk_queue_submit()
+ * guarantees the kernel will never see it). Use the existing list links so
+ * loss cleanup cannot fail while the system is out of memory. */
 void
 hk_cmd_pending_retain_lost(struct hk_device *dev, struct hk_cmd_buffer *cmd)
 {
-   if (!dev->cmd_pending_ready || !hk_device_lost_or_vm_error(dev))
+   if (!dev->cmd_pending_ready || !hk_device_lost_or_vm_error(dev) ||
+       cmd->recorded_while_lost)
       return;
 
    struct list_head *lists[] = {
@@ -1538,6 +1760,14 @@ hk_cmd_pending_retain_lost(struct hk_device *dev, struct hk_cmd_buffer *cmd)
       list_splicetail(&cmd->ioto.retired_spans, &dev->cmd_lost_spans);
       list_inithead(&cmd->ioto.retired_spans);
    }
+
+   /* Only this recording references its pool allocations: hand the
+    * recording's reference to the device. */
+   util_dynarray_foreach(&cmd->pool_large_bos, struct agx_bo *, entry) {
+      assert(!list_is_linked(&(*entry)->lru_link));
+      list_addtail(&(*entry)->lru_link, &dev->cmd_lost_large_bos);
+   }
+   util_dynarray_clear(&cmd->pool_large_bos);
 
    util_dynarray_foreach(&cmd->large_bos, struct agx_bo *, entry) {
       struct agx_bo *bo = *entry;

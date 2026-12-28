@@ -955,6 +955,23 @@ threaded_context_flush_if_idle(struct pipe_context *_pipe)
    tc->seen_fb_state = false;
 }
 
+struct pipe_context *
+threaded_context_unwrap_if_idle(struct pipe_context *_pipe)
+{
+   if (!_pipe || _pipe->destroy != tc_destroy)
+      return _pipe;
+
+   struct threaded_context *tc = threaded_context(_pipe);
+   if (!util_queue_fence_is_signalled(&tc->batch_slots[tc->last].fence))
+      return NULL;
+
+   /* util_queue_fence_is_signalled() uses a relaxed load; synchronize with
+    * the driver thread's release in util_queue_fence_signal() before the
+    * caller touches tc->pipe. */
+   __atomic_thread_fence(__ATOMIC_ACQUIRE);
+   return tc->pipe;
+}
+
 static void
 tc_add_to_buffer_list(struct tc_buffer_list *next, struct pipe_resource *buf)
 {

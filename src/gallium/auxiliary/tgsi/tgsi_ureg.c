@@ -1124,6 +1124,7 @@ ureg_emit_src( struct ureg_program *ureg,
 
    assert(src.File != TGSI_FILE_NULL);
    assert(src.File < TGSI_FILE_COUNT);
+   assert((int16_t)src.Index == src.Index);
 
    out[n].value = 0;
    out[n].src.File = src.File;
@@ -1193,6 +1194,7 @@ ureg_emit_dst( struct ureg_program *ureg,
    assert(dst.File != TGSI_FILE_SAMPLER_VIEW);
    assert(dst.File != TGSI_FILE_IMMEDIATE);
    assert(dst.File < TGSI_FILE_COUNT);
+   assert((int16_t)dst.Index == dst.Index);
 
    out[n].value = 0;
    out[n].dst.File = dst.File;

@@ -1606,9 +1606,13 @@ nir_lower_explicit_io_instr(nir_builder *b,
    case nir_intrinsic_load_deref: {
       nir_def *value;
       /* A storage load whose bounds the driver checks per access stays
-       * whole, unless the access itself asks for per-component checks. */
+       * whole, unless the access itself asks for per-component checks.
+       * 64-bit-offset bounded formats lower via load_global and require
+       * scalarization unless ACCESS_ROBUST_PER_ELEMENT is set. */
       const bool whole_ssbo_load =
          vec_stride <= scalar_size && deref->modes == nir_var_mem_ssbo &&
+         (addr_format == nir_address_format_64bit_bounded_global ||
+          addr_format == nir_address_format_64bit_bounded_global_map) &&
          b->shader->options->bounded_ssbo_loads_whole_access &&
          !(nir_intrinsic_access(intrin) & ACCESS_ROBUST_PER_COMPONENT);
       if (scalarize && !whole_ssbo_load) {

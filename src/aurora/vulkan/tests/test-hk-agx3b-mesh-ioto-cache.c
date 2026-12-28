@@ -73,8 +73,8 @@ static unsigned
 count_loaders(const struct hk_linked_shader *linked)
 {
    unsigned n = 0;
-   for (struct hk_g17p_gfx_loader *it = linked->g17p_gfx_loaders; it;
-        it = *(struct hk_g17p_gfx_loader **)it)
+   for (struct hk_ioto_gfx_loader *it = linked->g17p_gfx_loaders; it;
+        it = *(struct hk_ioto_gfx_loader **)it)
       n++;
    return n;
 }
@@ -392,80 +392,94 @@ test_mesh_and_object_loader_caching(void)
    CHECK(cmd->ioto.programs == 5);
    CHECK(cmd->ioto.cursor == cursor_before_lru);
 
-   /* 7d. A 4th distinct state fills the 4-entry cache; all 4 entries hit with
-    *     0 emits. A 5th distinct state evicts the LRU entry (m_va0). */
-   const uint64_t root2 = root0 + 0x800;
-   cmd->state.gfx.root = root2;
-   cmd->state.gfx.mesh.launch = 0;
-   const uint64_t m_va3 = hk_upload_native_mesh_program(
-      cmd, &f.mesh_s, &f.mesh_linked, false, false);
-   CHECK(m_va3 != 0 && m_va3 != m_va0 && m_va3 != m_va1 && m_va3 != m_va2);
-   CHECK(cmd->ioto.programs == 6);
-   CHECK(cmd->state.gfx.g17p_ioto[0].history_count == 3);
-   /* Revisit m_va0..m_va3 in order: all 4 hit with 0 new emits; m_va1 becomes
-    * LRU after touching m_va0, m_va2, m_va3. */
-   const uint32_t cursor_4 = cmd->ioto.cursor;
-   cmd->state.gfx.root = root0;
-   cmd->state.gfx.mesh.launch = 0;
-   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
-                                       false) == m_va0);
-   cmd->state.gfx.root = root1;
-   cmd->state.gfx.mesh.launch = 1;
-   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
-                                       false) == m_va2);
-   cmd->state.gfx.root = root2;
-   cmd->state.gfx.mesh.launch = 0;
-   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
-                                       false) == m_va3);
-   CHECK(cmd->ioto.programs == 6);
-   CHECK(cmd->ioto.cursor == cursor_4);
+   /* 7d. Fill the 8-entry (1 MRU + 7 history) LRU cache; all 8 entries hit
+    *     with 0 emits. A 9th distinct state evicts the LRU entry (m_va1). */
+   uint64_t roots[8] = {
+      root0, root1, root1, root0 + 0x800,
+      root0 + 0xc00, root0 + 0x1000, root0 + 0x1400, root0 + 0x1800,
+   };
+   uint32_t launches[8] = {0, 0, 1, 0, 0, 0, 0, 0};
+   uint64_t m_vas[8] = {m_va0, m_va1, m_va2, 0, 0, 0, 0, 0};
+   for (unsigned i = 3; i < 8; ++i) {
+      cmd->state.gfx.root = roots[i];
+      cmd->state.gfx.mesh.launch = launches[i];
+      m_vas[i] = hk_upload_native_mesh_program(
+         cmd, &f.mesh_s, &f.mesh_linked, false, false);
+      CHECK(m_vas[i] != 0);
+      for (unsigned j = 0; j < i; ++j)
+         CHECK(m_vas[i] != m_vas[j]);
+   }
+   CHECK(cmd->ioto.programs == 10);
+   CHECK(cmd->state.gfx.g17p_ioto[0].history_count ==
+         HK_IOTO_HISTORY_SLOTS);
 
-   /* 5th state evicts m_va1 (LRU), while m_va0/m_va2/m_va3 remain cached. */
-   const uint64_t root3 = root0 + 0xc00;
-   cmd->state.gfx.root = root3;
-   const uint64_t m_va4 = hk_upload_native_mesh_program(
-      cmd, &f.mesh_s, &f.mesh_linked, false, false);
-   CHECK(m_va4 != 0 && m_va4 != m_va3);
-   CHECK(cmd->ioto.programs == 7);
-   const uint32_t cursor_5 = cmd->ioto.cursor;
-   cmd->state.gfx.root = root0;
-   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
-                                       false) == m_va0);
-   CHECK(cmd->ioto.programs == 7 && cmd->ioto.cursor == cursor_5);
-   cmd->state.gfx.root = root1;
+   /* Revisit every entry except index 1 (m_va1) so m_va1 becomes LRU; all hits
+    * emit 0 bytes and 0 programs. */
+   const uint32_t cursor_8 = cmd->ioto.cursor;
+   for (unsigned i = 0; i < 8; ++i) {
+      if (i == 1)
+         continue;
+      cmd->state.gfx.root = roots[i];
+      cmd->state.gfx.mesh.launch = launches[i];
+      CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                          false) == m_vas[i]);
+   }
+   CHECK(cmd->ioto.programs == 10);
+   CHECK(cmd->ioto.cursor == cursor_8);
+
+   /* 9th state evicts m_va1 (LRU), while the other 7 entries remain cached. */
+   const uint64_t root8 = root0 + 0x1c00;
+   cmd->state.gfx.root = root8;
    cmd->state.gfx.mesh.launch = 0;
+   const uint64_t m_va8 = hk_upload_native_mesh_program(
+      cmd, &f.mesh_s, &f.mesh_linked, false, false);
+   CHECK(m_va8 != 0 && m_va8 != m_vas[7]);
+   CHECK(cmd->ioto.programs == 11);
+   const uint32_t cursor_9 = cmd->ioto.cursor;
+   cmd->state.gfx.root = roots[0];
+   cmd->state.gfx.mesh.launch = launches[0];
+   CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
+                                       false) == m_vas[0]);
+   CHECK(cmd->ioto.programs == 11 && cmd->ioto.cursor == cursor_9);
+   cmd->state.gfx.root = roots[1];
+   cmd->state.gfx.mesh.launch = launches[1];
    const uint64_t m_va1_re = hk_upload_native_mesh_program(
       cmd, &f.mesh_s, &f.mesh_linked, false, false);
    CHECK(m_va1_re != 0 && m_va1_re != m_va1);
-   CHECK(cmd->ioto.programs == 8);
+   CHECK(cmd->ioto.programs == 12);
 
    /* 7e. Without a current program, a hit leaves a free history slot, which
     *     the next demotion takes before it evicts anything. */
-   CHECK(cmd->state.gfx.g17p_ioto[0].history_count == 3);
+   CHECK(cmd->state.gfx.g17p_ioto[0].history_count ==
+         HK_IOTO_HISTORY_SLOTS);
    cmd->state.gfx.g17p_ioto[0].loader_program = 0;
-   cmd->state.gfx.root = root3;
+   cmd->state.gfx.root = root8;
+   cmd->state.gfx.mesh.launch = 0;
    CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
-                                       false) == m_va4);
-   CHECK(cmd->state.gfx.g17p_ioto[0].history_count == 2);
-   cmd->state.gfx.root = root0 + 0x1000;
-   const uint64_t m_va5 = hk_upload_native_mesh_program(
+                                       false) == m_va8);
+   CHECK(cmd->state.gfx.g17p_ioto[0].history_count ==
+         HK_IOTO_HISTORY_SLOTS - 1u);
+   const uint64_t root9 = root0 + 0x2000;
+   cmd->state.gfx.root = root9;
+   const uint64_t m_va9 = hk_upload_native_mesh_program(
       cmd, &f.mesh_s, &f.mesh_linked, false, false);
-   CHECK(m_va5 != 0 && cmd->ioto.programs == 9);
-   CHECK(cmd->state.gfx.g17p_ioto[0].history_count == 3);
-   const uint32_t cursor_9 = cmd->ioto.cursor;
-   cmd->state.gfx.root = root2;
+   CHECK(m_va9 != 0 && cmd->ioto.programs == 13);
+   CHECK(cmd->state.gfx.g17p_ioto[0].history_count ==
+         HK_IOTO_HISTORY_SLOTS);
+   const uint32_t cursor_13 = cmd->ioto.cursor;
+   cmd->state.gfx.root = roots[3];
    CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
-                                       false) == m_va3);
-   cmd->state.gfx.root = root0;
+                                       false) == m_vas[3]);
+   cmd->state.gfx.root = roots[0];
    CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
-                                       false) == m_va0);
-   cmd->state.gfx.root = root3;
+                                       false) == m_vas[0]);
+   cmd->state.gfx.root = root8;
    CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
-                                       false) == m_va4);
-   cmd->state.gfx.root = root0 + 0x1000;
+                                       false) == m_va8);
+   cmd->state.gfx.root = root9;
    CHECK(hk_upload_native_mesh_program(cmd, &f.mesh_s, &f.mesh_linked, false,
-                                       false) == m_va5);
-   CHECK(cmd->ioto.programs == 9 && cmd->ioto.cursor == cursor_9);
+                                       false) == m_va9);
+   CHECK(cmd->ioto.programs == 13 && cmd->ioto.cursor == cursor_13);
 
    /* 8. Command-buffer reset clears all 3 g17p_ioto slots (including LRU
     *    history) and mesh upload caches cleanly, while cached loaders survive. */
@@ -879,7 +893,7 @@ test_mesh_cprog_loader_caching(void)
 }
 
 /* Regression test for fast->push_inline_imm bypass -> MRU demotion ->
- * hk_g17p_inline_push_loader_publish(). Before keeping inline_push_count,
+ * hk_ioto_inline_push_loader_publish(). Before keeping inline_push_count,
  * inline_has_draw_params, and loader_range_count in sync across bypass draws
  * (and verifying push_count/has_draw_params on history hits), demoting an
  * inline-push bypass MRU entry left stale zero counts/values in history[0],
@@ -1085,7 +1099,7 @@ test_inline_push_bypass_lru_demote(void)
    CHECK(gfx->g17p_ioto[0].loader != NULL);
    CHECK(gfx->g17p_ioto[0].history_count >= 1);
 
-   /* Draw 4a: hk_g17p_inline_push_loader_publish() with zeroed push constants
+   /* Draw 4a: hk_ioto_inline_push_loader_publish() with zeroed push constants
     * and draw params (0, 0) MUST NOT false-hit Draw 2's program ioto_va_2. */
    const uint32_t push_zero[4] = {0, 0, 0, 0};
    memcpy(desc->root.push, push_zero, sizeof(push_zero));

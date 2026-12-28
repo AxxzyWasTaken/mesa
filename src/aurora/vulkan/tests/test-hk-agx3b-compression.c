@@ -663,8 +663,11 @@ check_m5_depth(void)
       VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
    static const VkFormat formats[] = {
       VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT,
+      VK_FORMAT_D16_UNORM_S8_UINT, VK_FORMAT_S8_UINT,
    };
    for (unsigned f = 0; f < sizeof(formats) / sizeof(formats[0]); ++f) {
+      const bool split_ds = formats[f] == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+                            formats[f] == VK_FORMAT_D16_UNORM_S8_UINT;
       VkImageCreateInfo i = image(formats[f], 2976, 1872, 1, ds);
       i.flags = VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT;
       for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip) {
@@ -672,12 +675,10 @@ check_m5_depth(void)
          CHECK(hk_m5_depth_compression_eligible((enum agx_chip)chip, 0, &i) ==
                expect);
       }
-      /* Of the second planes, only the single-sample stencil plane of
-       * D32_SFLOAT_S8_UINT is admitted on HAL300 (M5 and G18G). */
-      CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17S, 1, &i) ==
-            (formats[f] == VK_FORMAT_D32_SFLOAT_S8_UINT));
-      CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G18G, 1, &i) ==
-            (formats[f] == VK_FORMAT_D32_SFLOAT_S8_UINT));
+      /* Of the second planes, the single-sample stencil plane of both split
+       * depth/stencil formats is admitted on HAL300 (M5 and G18G). */
+      CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17S, 1, &i) == split_ds);
+      CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G18G, 1, &i) == split_ds);
       CHECK(!hk_m5_depth_compression_eligible(AGX_CHIP_G17S, 0, NULL));
       /* Neither policy admits a depth image as colour, nor colour as depth. */
       CHECK(!hk_m5_color_compression_eligible(AGX_CHIP_G17S, 0, &i));
@@ -697,16 +698,14 @@ check_m5_depth(void)
       c = i;
       c.mipLevels = 2;
       CHECK(!hk_m5_depth_compression_eligible(AGX_CHIP_G17S, 0, &c));
-      /* Layered depth compresses on every HAL300/Gen10 part (M5 for all three
-       * formats; G18G for D32_SFLOAT and plane 0 of D32_SFLOAT_S8_UINT). */
+      /* Layered depth/stencil compresses on every HAL300/Gen10 part. */
       c = i;
       c.arrayLayers = 2;
       CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17S, 0, &c));
       CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17G, 0, &c));
       CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17C, 0, &c));
       CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G18G, 0, &c));
-      CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G18G, 1, &c) ==
-            (formats[f] == VK_FORMAT_D32_SFLOAT_S8_UINT));
+      CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G18G, 1, &c) == split_ds);
       /* So do cube-compatible depth arrays (vkd3d-proton's square six-layer
        * placed depth, both planes on M5 and G18G),
        * but only in a cube's shape. */
@@ -716,8 +715,7 @@ check_m5_depth(void)
       for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip) {
          const bool expect_p0 = agx_chip_hal300_path((enum agx_chip)chip);
          const bool expect_p1 =
-            agx_chip_hal300_path((enum agx_chip)chip) &&
-            formats[f] == VK_FORMAT_D32_SFLOAT_S8_UINT;
+            agx_chip_hal300_path((enum agx_chip)chip) && split_ds;
          CHECK(hk_m5_depth_compression_eligible((enum agx_chip)chip, 0, &c) ==
                expect_p0);
          CHECK(hk_m5_depth_compression_eligible((enum agx_chip)chip, 1, &c) ==
@@ -736,15 +734,13 @@ check_m5_depth(void)
       c = i;
       c.flags |= VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
       CHECK(!hk_m5_depth_compression_eligible(AGX_CHIP_G17S, 0, &c));
-      /* Placed aliases of identical parameters, both planes on M5; D32 plane 0
-       * only on G18G. */
+      /* Placed aliases of identical parameters, both planes on M5 and G18G. */
       c = i;
       c.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
       for (unsigned chip = 0; chip <= AGX_CHIP_UNKNOWN; ++chip) {
          const bool expect_p0 = agx_chip_hal300_path((enum agx_chip)chip);
          const bool expect_p1 =
-            agx_chip_hal300_path((enum agx_chip)chip) &&
-            formats[f] == VK_FORMAT_D32_SFLOAT_S8_UINT;
+            agx_chip_hal300_path((enum agx_chip)chip) && split_ds;
          CHECK(hk_m5_depth_compression_eligible((enum agx_chip)chip, 0, &c) ==
                expect_p0);
          CHECK(hk_m5_depth_compression_eligible((enum agx_chip)chip, 1, &c) ==
@@ -776,10 +772,9 @@ check_m5_depth(void)
       CHECK(!hk_m5_depth_compression_eligible(AGX_CHIP_G17S, 0, &c));
    }
 
-   /* No stencil-only or other depth/stencil formats. */
+   /* Unsupported depth/stencil or colour formats stay rejected. */
    static const VkFormat rejected[] = {
-      VK_FORMAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT,
-      VK_FORMAT_D16_UNORM_S8_UINT, VK_FORMAT_X8_D24_UNORM_PACK32,
+      VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_X8_D24_UNORM_PACK32,
       VK_FORMAT_R32_SFLOAT,
    };
    for (unsigned r = 0; r < sizeof(rejected) / sizeof(rejected[0]); ++r) {
@@ -972,6 +967,8 @@ check_m5_depth_msaa(void)
    _Static_assert(DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION ==
                      (UINT64_C(1) << 23), "depth capability allocation");
    const uint64_t capability = DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION;
+   const uint64_t stencil_cap =
+      capability | DRM_ASAHI_FEATURE_M5_STENCIL_MSAA_COMPRESSION;
    const uint64_t feature_sets[] = {0, UINT64_C(1) << 15,
                                   UINT64_C(1) << 16, capability, UINT64_MAX};
    const VkFormat formats[] = {VK_FORMAT_D32_SFLOAT,
@@ -979,37 +976,101 @@ check_m5_depth_msaa(void)
    const VkImageUsageFlags uses[] = {
       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+         VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+         VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT,
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+         VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
    };
    for (unsigned f = 0; f < 2; ++f) {
       for (unsigned n = 2; n <= 4; n *= 2) {
-         for (unsigned u = 0; u < 3; ++u) {
+         for (unsigned u = 0; u < sizeof(uses) / sizeof(uses[0]); ++u) {
             VkImageCreateInfo i = image(formats[f], 3024, 1964, 1, uses[u]);
             i.samples = n;
+            const bool has_dst = (uses[u] & VK_IMAGE_USAGE_TRANSFER_DST_BIT) != 0;
             for (unsigned c = 0; c < 5; ++c) {
                const bool capable = (feature_sets[c] & capability) != 0;
                CHECK(hk_m5_depth_msaa_compression_eligible(
                         AGX_CHIP_G17S, 0, &i, feature_sets[c]) ==
-                     (capable && u < 2));
+                     (capable && !has_dst));
                CHECK(hk_m5_depth_msaa_compression_eligible(
                         AGX_CHIP_G18G, 0, &i, feature_sets[c]) ==
-                     (capable && u < 2));
+                     (capable && !has_dst));
                CHECK(hk_m5_depth_msaa_transfer_eligible(
                         AGX_CHIP_G17S, 0, &i, feature_sets[c]) ==
-                     (capable && u == 2));
+                     (capable && has_dst));
                CHECK(hk_m5_depth_msaa_transfer_eligible(
                         AGX_CHIP_G18G, 0, &i, feature_sets[c]) ==
-                     (capable && u == 2));
+                     (capable && has_dst));
             }
          }
       }
    }
 
+   /* Real-world creation flags (vkd3d-proton ALIAS/MUTABLE/EXTENDED_USAGE and
+    * zink SAMPLE_LOCATIONS/FEEDBACK_LOOP) and non-shared pNext chains are
+    * admitted on plane 0 (both ZLS/read-only and transfer-dst) and on plane 1
+    * without TRANSFER_DST_BIT, while plane 1 with TRANSFER_DST_BIT stays on
+    * its narrow gate (R8_UINT is not in compressed_gen10_msaa PBE). */
+   VkImageFormatListCreateInfo fmt_list = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+   };
+   VkImageCreateInfo real_world = image(
+      VK_FORMAT_D32_SFLOAT_S8_UINT, 2560, 1440, 1,
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+         VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+         VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT);
+   real_world.samples = VK_SAMPLE_COUNT_4_BIT;
+   real_world.flags = VK_IMAGE_CREATE_ALIAS_BIT |
+                      VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                      VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+                      VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT |
+                      VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
+   real_world.pNext = &fmt_list;
+   CHECK(hk_m5_depth_msaa_compression_eligible(AGX_CHIP_G17S, 0, &real_world,
+                                               capability));
+   CHECK(hk_m5_depth_msaa_compression_eligible(AGX_CHIP_G18G, 0, &real_world,
+                                               capability));
+   CHECK(!hk_m5_depth_msaa_compression_eligible(AGX_CHIP_G17S, 1, &real_world,
+                                                capability));
+   CHECK(hk_m5_depth_msaa_compression_eligible(AGX_CHIP_G17S, 1, &real_world,
+                                               stencil_cap));
+   real_world.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   CHECK(!hk_m5_depth_msaa_compression_eligible(AGX_CHIP_G17S, 0, &real_world,
+                                                capability));
+   CHECK(hk_m5_depth_msaa_transfer_eligible(AGX_CHIP_G17S, 0, &real_world,
+                                            capability));
+   CHECK(hk_m5_depth_msaa_transfer_eligible(AGX_CHIP_G18G, 0, &real_world,
+                                            capability));
+   CHECK(!hk_m5_depth_msaa_transfer_eligible(AGX_CHIP_G17S, 1, &real_world,
+                                             stencil_cap));
+
+   VkExternalMemoryImageCreateInfo external = {
+      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
+   VkBaseInStructure wsi = {.sType = HK_G17P_WSI_IMAGE_CREATE_INFO_MESA};
+   fmt_list.pNext = &external;
+   CHECK(!hk_m5_depth_msaa_transfer_eligible(AGX_CHIP_G17S, 0, &real_world,
+                                             capability));
+   real_world.usage &= ~VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+   CHECK(!hk_m5_depth_msaa_compression_eligible(AGX_CHIP_G17S, 0, &real_world,
+                                                capability));
+   fmt_list.pNext = &wsi;
+   CHECK(!hk_m5_depth_msaa_compression_eligible(AGX_CHIP_G17S, 0, &real_world,
+                                                capability));
+   fmt_list.pNext = NULL;
+
    VkImageCreateInfo base = image(VK_FORMAT_D32_SFLOAT_S8_UINT, 17, 19, 1,
-                                 uses[2]);
+                                  uses[5]);
    base.samples = VK_SAMPLE_COUNT_4_BIT;
-   for (unsigned bad = 0; bad < 15; ++bad) {
+   for (unsigned bad = 0; bad < 16; ++bad) {
       VkImageCreateInfo i = base;
       unsigned plane = 0;
       switch (bad) {
@@ -1021,13 +1082,14 @@ check_m5_depth_msaa(void)
       case 5: i.extent.depth = 2; break;
       case 6: i.arrayLayers = 2; break;
       case 7: i.mipLevels = 2; break;
-      case 8: i.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT; break;
-      case 9: i.flags = VK_IMAGE_CREATE_EXTENDED_USAGE_BIT; break;
+      case 8: i.flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT; break;
+      case 9: i.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT; break;
       case 10: i.usage |= VK_IMAGE_USAGE_STORAGE_BIT; break;
       case 11: i.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT; break;
-      case 12: i.tiling = VK_IMAGE_TILING_LINEAR; break;
-      case 13: i.imageType = VK_IMAGE_TYPE_3D; break;
-      case 14: plane = 1; break;
+      case 12: i.usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT; break;
+      case 13: i.tiling = VK_IMAGE_TILING_LINEAR; break;
+      case 14: i.imageType = VK_IMAGE_TYPE_3D; break;
+      case 15: plane = 1; break;
       }
       CHECK(!hk_m5_depth_msaa_compression_eligible(AGX_CHIP_G17S, plane,
                                                  &i, capability));
@@ -1043,9 +1105,14 @@ check_m5_depth_msaa(void)
    base.pNext = &stencil;
    CHECK(hk_m5_depth_msaa_transfer_eligible(AGX_CHIP_G17S, 0, &base,
                                            capability));
+   /* Plane 1 still enforces the narrow stage-one stencilUsage gate. */
+   CHECK(hk_m5_depth_msaa_transfer_eligible(AGX_CHIP_G17S, 1, &base,
+                                            stencil_cap));
    stencil.stencilUsage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-   CHECK(!hk_m5_depth_msaa_transfer_eligible(AGX_CHIP_G17S, 0, &base,
+   CHECK(hk_m5_depth_msaa_transfer_eligible(AGX_CHIP_G17S, 0, &base,
                                             capability));
+   CHECK(!hk_m5_depth_msaa_transfer_eligible(AGX_CHIP_G17S, 1, &base,
+                                             stencil_cap));
    CHECK(!hk_m5_depth_msaa_transfer_eligible(AGX_CHIP_G17S, 0, NULL,
                                             capability));
 }
@@ -1377,20 +1444,34 @@ check_capture_replay_flag(void)
    CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17G, 0, &depth));
    CHECK(hk_m5_depth_compression_eligible(AGX_CHIP_G17G, 1, &depth));
 
-   /* The separate M5 multisample depth policies still exclude capture
-    * and replay, even with the kernel capability enabled. */
+   /* M5 multisample depth plane 0 admits descriptor buffer capture/replay as
+    * well (both ZLS/read-only and transfer-dst) when the kernel capability is
+    * enabled, while still refusing external memory chained behind replay data. */
    const uint64_t cap = DRM_ASAHI_FEATURE_M5_DEPTH_MSAA_COMPRESSION;
+   const VkExternalMemoryImageCreateInfo z_external = {
+      .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   };
    for (unsigned n = 2; n <= 4; n *= 2) {
       for (unsigned replay = 0; replay < 2; ++replay) {
          VkImageCreateInfo z = depth;
          z.samples = (VkSampleCountFlagBits)n;
          z.pNext = replay ? &replay_ext : NULL;
-         CHECK(!hk_m5_depth_msaa_compression_eligible(AGX_CHIP_G17G, 0, &z,
-                                                      cap));
+         CHECK(hk_m5_depth_msaa_compression_eligible(AGX_CHIP_G17G, 0, &z,
+                                                     cap));
          z.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                     VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-         CHECK(!hk_m5_depth_msaa_transfer_eligible(AGX_CHIP_G17G, 0, &z, cap));
+         CHECK(hk_m5_depth_msaa_transfer_eligible(AGX_CHIP_G17G, 0, &z, cap));
       }
+      VkOpaqueCaptureDescriptorDataCreateInfoEXT z_replay = replay_ext;
+      z_replay.pNext = &z_external;
+      VkImageCreateInfo z = depth;
+      z.samples = (VkSampleCountFlagBits)n;
+      z.pNext = &z_replay;
+      CHECK(!hk_m5_depth_msaa_compression_eligible(AGX_CHIP_G17G, 0, &z, cap));
+      z.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                 VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      CHECK(!hk_m5_depth_msaa_transfer_eligible(AGX_CHIP_G17G, 0, &z, cap));
    }
 
    VkImageCreateInfo msaa = color;

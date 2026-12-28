@@ -7,6 +7,7 @@
 
 #include "aurora/lib/agx_bo.h"
 #include "aurora/lib/agx_device_aurora.h"
+#include "drm-uapi/drm_fourcc.h"
 #include "hk_device.h"
 #include "hk_entrypoints.h"
 #include "hk_instance.h"
@@ -53,6 +54,35 @@ first_match(const struct hk_physical_device *pdev, VkMemoryPropertyFlags flags)
    return 0;
 }
 
+static VkHostImageCopyDevicePerformanceQueryEXT
+query_hic_perf(struct hk_physical_device *pdev, VkFormat format,
+               VkImageTiling tiling, VkImageUsageFlags usage,
+               VkExternalMemoryHandleTypeFlagBits ext_handle_type)
+{
+   VkHostImageCopyDevicePerformanceQueryEXT hic = {
+      .sType = VK_STRUCTURE_TYPE_HOST_IMAGE_COPY_DEVICE_PERFORMANCE_QUERY_EXT,
+   };
+   VkImageFormatProperties2 props = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+      .pNext = &hic,
+   };
+   VkPhysicalDeviceExternalImageFormatInfo ext_info = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+      .handleType = ext_handle_type,
+   };
+   VkPhysicalDeviceImageFormatInfo2 info = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+      .pNext = ext_handle_type ? &ext_info : NULL,
+      .format = format,
+      .type = VK_IMAGE_TYPE_2D,
+      .tiling = tiling,
+      .usage = usage | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT,
+   };
+   assert(hk_GetPhysicalDeviceImageFormatProperties2(
+             hk_physical_device_to_handle(pdev), &info, &props) == VK_SUCCESS);
+   return hic;
+}
+
 /* expect_force_vendor is 0 when no force_vk_vendor override applies. */
 static void
 test_memory_types(const char *app, const char *engine, bool expect_dev_local,
@@ -61,6 +91,7 @@ test_memory_types(const char *app, const char *engine, bool expect_dev_local,
    struct hk_instance instance = {0};
    struct hk_physical_device pdev = {0};
    struct hk_device dev = {0};
+   pdev.vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
    pdev.vk.instance = &instance.vk;
    pdev.dev.chip = AGX_CHIP_G13G;
    strcpy(pdev.dev.name, "test");
@@ -99,10 +130,32 @@ test_memory_types(const char *app, const char *engine, bool expect_dev_local,
       assert(pdev.mem_types[i].heapIndex == 0);
 
    struct vk_features features = {0};
-   struct vk_properties dev_props = {0};
-   hk_get_device_properties(&pdev.dev, &instance, &features, &dev_props);
-   assert(dev_props.vendorID == expect_vendor_id);
-   assert(dev_props.identicalMemoryTypeRequirements == !expect_dev_local);
+   hk_get_device_properties(&pdev.dev, &instance, &features,
+                            &pdev.vk.properties);
+   assert(pdev.vk.properties.vendorID == expect_vendor_id);
+   assert(pdev.vk.properties.identicalMemoryTypeRequirements ==
+          !expect_dev_local);
+
+   /* Without GPU-cached private binds, HOST_TRANSFER_BIT incurs no cache
+    * demotion, so plain images still report optimalDeviceAccess = VK_TRUE
+    * even when the RDR2 synthetic DEVICE_LOCAL type is exposed. */
+   {
+      VkHostImageCopyDevicePerformanceQueryEXT hic = query_hic_perf(
+         &pdev, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT,
+         0);
+      assert(hic.identicalMemoryLayout == VK_TRUE);
+      assert(hic.optimalDeviceAccess == VK_TRUE);
+
+      hic = query_hic_perf(&pdev, VK_FORMAT_R8G8B8A8_UNORM,
+                           VK_IMAGE_TILING_LINEAR,
+                           VK_IMAGE_USAGE_SAMPLED_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                           0);
+      assert(hic.identicalMemoryLayout == VK_TRUE);
+      assert(hic.optimalDeviceAccess == VK_TRUE);
+   }
 
    if (expect_dev_local) {
       VkImageStencilUsageCreateInfo stencil_usage = {
@@ -234,6 +287,7 @@ main(void)
       struct hk_physical_device pdev = {0};
       struct hk_device dev = {0};
       struct agx_aurora_v2_state v2 = {0};
+      pdev.vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
       pdev.vk.instance = &instance.vk;
       pdev.dev.chip = AGX_CHIP_G17G;
       strcpy(pdev.dev.name, "test");
@@ -264,10 +318,85 @@ main(void)
       check_memory_type_order(&pdev);
 
       struct vk_features features = {0};
-      struct vk_properties dev_props = {0};
-      hk_get_device_properties(&pdev.dev, &instance, &features, &dev_props);
-      assert(dev_props.vendorID == 0x106b);
-      assert(!dev_props.identicalMemoryTypeRequirements);
+      hk_get_device_properties(&pdev.dev, &instance, &features,
+                               &pdev.vk.properties);
+      assert(pdev.vk.properties.vendorID == 0x106b);
+      assert(!pdev.vk.properties.identicalMemoryTypeRequirements);
+
+      /* With GPU-cached private binds, HOST_TRANSFER_BIT excludes mem_types[0]
+       * (AGX_BO_GPU_CACHED) and demotes non-external images to uncached
+       * mappings. Non-block-compressed plain images keep identicalMemoryLayout
+       * = VK_TRUE (preserving Zink's feedback-loop compression probe) but must
+       * report optimalDeviceAccess = VK_FALSE so clients do not forfeit GPU L2
+       * + SLC caching. Block-compressed formats must keep optimalDeviceAccess =
+       * VK_TRUE per the Vulkan spec, and external images already exclude
+       * GPU-cached memory so HOST_TRANSFER_BIT adds no cache penalty. */
+      static const enum agx_chip hic_chips[] = { AGX_CHIP_G17P, AGX_CHIP_G17G };
+      for (unsigned ci = 0; ci < ARRAY_SIZE(hic_chips); ci++) {
+         pdev.dev.chip = hic_chips[ci];
+         hk_get_device_properties(&pdev.dev, &instance, &features,
+                                  &pdev.vk.properties);
+         const VkImageUsageFlags color_usage =
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+         VkHostImageCopyDevicePerformanceQueryEXT hic = query_hic_perf(
+            &pdev, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL,
+            color_usage, 0);
+         assert(hic.identicalMemoryLayout == VK_FALSE);
+         assert(hic.optimalDeviceAccess == VK_FALSE);
+
+         hic = query_hic_perf(&pdev, VK_FORMAT_R8G8B8A8_UNORM,
+                              VK_IMAGE_TILING_OPTIMAL,
+                              color_usage |
+                                 VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT,
+                              0);
+         assert(hic.identicalMemoryLayout == VK_TRUE);
+         assert(hic.optimalDeviceAccess == VK_FALSE);
+
+         hic = query_hic_perf(&pdev, VK_FORMAT_R32_UINT,
+                              VK_IMAGE_TILING_OPTIMAL,
+                              VK_IMAGE_USAGE_STORAGE_BIT |
+                                 VK_IMAGE_USAGE_SAMPLED_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                              0);
+         assert(hic.identicalMemoryLayout == VK_TRUE);
+         assert(hic.optimalDeviceAccess == VK_FALSE);
+
+         hic = query_hic_perf(&pdev, VK_FORMAT_R8G8B8A8_UNORM,
+                              VK_IMAGE_TILING_LINEAR,
+                              VK_IMAGE_USAGE_SAMPLED_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                              0);
+         assert(hic.identicalMemoryLayout == VK_TRUE);
+         assert(hic.optimalDeviceAccess == VK_FALSE);
+
+         hic = query_hic_perf(&pdev, VK_FORMAT_BC7_UNORM_BLOCK,
+                              VK_IMAGE_TILING_OPTIMAL,
+                              VK_IMAGE_USAGE_SAMPLED_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                              0);
+         assert(hic.identicalMemoryLayout == VK_TRUE);
+         assert(hic.optimalDeviceAccess == VK_TRUE);
+
+         hic = query_hic_perf(&pdev, VK_FORMAT_R8G8B8A8_UNORM,
+                              VK_IMAGE_TILING_LINEAR,
+                              VK_IMAGE_USAGE_SAMPLED_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                              VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
+         assert(hic.identicalMemoryLayout == VK_TRUE);
+         assert(hic.optimalDeviceAccess == VK_TRUE);
+
+         hic = query_hic_perf(&pdev, VK_FORMAT_R8G8B8A8_UNORM,
+                              VK_IMAGE_TILING_OPTIMAL, color_usage,
+                              VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT);
+         assert(hic.identicalMemoryLayout == VK_TRUE);
+         assert(hic.optimalDeviceAccess == VK_TRUE);
+      }
 
       VkMemoryFdPropertiesKHR props = {
          .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
@@ -422,9 +551,238 @@ main(void)
                                           &req_info, &req);
       assert(req.memoryRequirements.memoryTypeBits == 0x6u);
 
+      /* Non-sparse, non-disjoint DMA-BUF external images must report
+       * VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT and both
+       * prefersDedicatedAllocation and requiresDedicatedAllocation = VK_TRUE
+       * (for both LINEAR and DRM_FORMAT_MODIFIER_EXT), while disjoint
+       * multi-planar DMA-BUF images and OPAQUE_FD-only images keep
+       * requiresDedicatedAllocation = VK_FALSE. */
+      {
+         const VkExternalMemoryFeatureFlags dedicated_bit =
+            VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT;
+         VkExternalImageFormatProperties ext_fmt_props = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+         };
+         VkImageFormatProperties2 fmt_props = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+            .pNext = &ext_fmt_props,
+         };
+         VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod_info = {
+            .sType =
+               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+            .drmFormatModifier = DRM_FORMAT_MOD_LINEAR,
+            .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+         };
+         VkPhysicalDeviceExternalImageFormatInfo ext_fmt_info = {
+            .sType =
+               VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+            .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+         };
+         VkPhysicalDeviceImageFormatInfo2 fmt_info = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+            .pNext = &ext_fmt_info,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .type = VK_IMAGE_TYPE_2D,
+            .tiling = VK_IMAGE_TILING_LINEAR,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+         };
+
+         /* DMA-BUF + LINEAR -> DEDICATED_ONLY_BIT set. */
+         assert(hk_GetPhysicalDeviceImageFormatProperties2(
+                   hk_physical_device_to_handle(&pdev), &fmt_info,
+                   &fmt_props) == VK_SUCCESS);
+         assert(ext_fmt_props.externalMemoryProperties.externalMemoryFeatures &
+                dedicated_bit);
+
+         /* DMA-BUF + DRM_FORMAT_MODIFIER_EXT -> DEDICATED_ONLY_BIT set. */
+         fmt_info.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+         ext_fmt_info.pNext = &mod_info;
+         memset(&ext_fmt_props.externalMemoryProperties, 0,
+                sizeof(ext_fmt_props.externalMemoryProperties));
+         assert(hk_GetPhysicalDeviceImageFormatProperties2(
+                   hk_physical_device_to_handle(&pdev), &fmt_info,
+                   &fmt_props) == VK_SUCCESS);
+         assert(ext_fmt_props.externalMemoryProperties.externalMemoryFeatures &
+                dedicated_bit);
+
+         /* DMA-BUF + DISJOINT -> DEDICATED_ONLY_BIT clear. */
+         fmt_info.tiling = VK_IMAGE_TILING_LINEAR;
+         fmt_info.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+         fmt_info.flags = VK_IMAGE_CREATE_DISJOINT_BIT;
+         ext_fmt_info.pNext = NULL;
+         memset(&ext_fmt_props.externalMemoryProperties, 0,
+                sizeof(ext_fmt_props.externalMemoryProperties));
+         assert(hk_GetPhysicalDeviceImageFormatProperties2(
+                   hk_physical_device_to_handle(&pdev), &fmt_info,
+                   &fmt_props) == VK_SUCCESS);
+         assert(!(ext_fmt_props.externalMemoryProperties.externalMemoryFeatures &
+                  dedicated_bit));
+
+         /* OPAQUE_FD alone (LINEAR and OPTIMAL) -> DEDICATED_ONLY_BIT clear. */
+         fmt_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+         fmt_info.flags = 0;
+         ext_fmt_info.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+         memset(&ext_fmt_props.externalMemoryProperties, 0,
+                sizeof(ext_fmt_props.externalMemoryProperties));
+         assert(hk_GetPhysicalDeviceImageFormatProperties2(
+                   hk_physical_device_to_handle(&pdev), &fmt_info,
+                   &fmt_props) == VK_SUCCESS);
+         assert(!(ext_fmt_props.externalMemoryProperties.externalMemoryFeatures &
+                  dedicated_bit));
+
+         fmt_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+         memset(&ext_fmt_props.externalMemoryProperties, 0,
+                sizeof(ext_fmt_props.externalMemoryProperties));
+         assert(hk_GetPhysicalDeviceImageFormatProperties2(
+                   hk_physical_device_to_handle(&pdev), &fmt_info,
+                   &fmt_props) == VK_SUCCESS);
+         assert(!(ext_fmt_props.externalMemoryProperties.externalMemoryFeatures &
+                  dedicated_bit));
+
+         /* Memory requirements checks matching the format properties above. */
+         VkMemoryDedicatedRequirements ded = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
+         };
+         VkMemoryRequirements2 ded_req = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+            .pNext = &ded,
+         };
+         VkExternalMemoryImageCreateInfo dmabuf_ext = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+         };
+         VkImageCreateInfo ext_img = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = &dmabuf_ext,
+            .imageType = VK_IMAGE_TYPE_2D,
+            .format = VK_FORMAT_R8G8B8A8_UNORM,
+            .extent = {256, 256, 1},
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_LINEAR,
+            .usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+         };
+         VkDeviceImageMemoryRequirements ext_req_info = {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+            .pCreateInfo = &ext_img,
+         };
+         hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                             &ext_req_info, &ded_req);
+         assert(ded.prefersDedicatedAllocation == VK_TRUE);
+         assert(ded.requiresDedicatedAllocation == VK_TRUE);
+
+         /* DMA-BUF + DRM_FORMAT_MODIFIER_EXT -> prefers & requires true. */
+         const uint64_t linear_mod = DRM_FORMAT_MOD_LINEAR;
+         VkImageDrmFormatModifierListCreateInfoEXT mod_list = {
+            .sType =
+               VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
+            .drmFormatModifierCount = 1,
+            .pDrmFormatModifiers = &linear_mod,
+         };
+         dmabuf_ext.pNext = &mod_list;
+         ext_img.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+         hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                             &ext_req_info, &ded_req);
+         assert(ded.prefersDedicatedAllocation == VK_TRUE);
+         assert(ded.requiresDedicatedAllocation == VK_TRUE);
+
+         /* DMA-BUF | OPAQUE_FD -> prefers & requires true. */
+         dmabuf_ext.pNext = NULL;
+         dmabuf_ext.handleTypes =
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+         ext_img.tiling = VK_IMAGE_TILING_LINEAR;
+         hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                             &ext_req_info, &ded_req);
+         assert(ded.prefersDedicatedAllocation == VK_TRUE);
+         assert(ded.requiresDedicatedAllocation == VK_TRUE);
+
+         /* Disjoint multi-planar DMA-BUF -> prefers & requires false. */
+         dmabuf_ext.handleTypes =
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
+         ext_img.format = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+         ext_img.flags = VK_IMAGE_CREATE_DISJOINT_BIT;
+         ext_req_info.planeAspect = VK_IMAGE_ASPECT_PLANE_0_BIT;
+         hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                             &ext_req_info, &ded_req);
+         assert(ded.prefersDedicatedAllocation == VK_FALSE);
+         assert(ded.requiresDedicatedAllocation == VK_FALSE);
+
+         /* OPAQUE_FD alone -> prefers & requires false (suballocation OK). */
+         dmabuf_ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+         ext_img.format = VK_FORMAT_R8G8B8A8_UNORM;
+         ext_img.flags = 0;
+         ext_req_info.planeAspect = 0;
+         hk_GetDeviceImageMemoryRequirements(hk_device_to_handle(&dev),
+                                             &ext_req_info, &ded_req);
+         assert(ded.prefersDedicatedAllocation == VK_FALSE);
+         assert(ded.requiresDedicatedAllocation == VK_FALSE);
+      }
+
       driDestroyOptionCache(&instance.drirc.options);
       driDestroyOptionInfo(&instance.drirc.available_options);
       vk_object_base_finish(&dev.vk.base);
+   }
+
+   /* M6 & M7: verify maxEmbeddedImmutableSamplers matches usable sampler heap
+    * capacity per generation, and extendedDynamicState3SampleLocationsEnable
+    * stays gated on EXT_sample_locations (e.g. G18G without kernel support). */
+   {
+      struct hk_instance instance = {0};
+      const driConfigFileParseParams params = {
+         .driverName = "hk",
+         .applicationName = "test",
+      };
+      hk_parse_dri_options(&instance.drirc, &params);
+
+      const struct {
+         enum agx_chip chip;
+         uint64_t kernel_features;
+         uint32_t expect_embedded_samplers;
+         bool expect_sample_locations;
+      } cases[] = {
+         {AGX_CHIP_G13G, 0, 2032u, true},
+         {AGX_CHIP_G14G, 0, 2032u, true},
+         {AGX_CHIP_G15G, 0, 4095u, true},
+         {AGX_CHIP_G16G, 0, 4095u, true},
+         {AGX_CHIP_G17P, 0, 4095u, true},
+         {AGX_CHIP_G17G, 0, 2047u, true},
+         {AGX_CHIP_G17S, 0, 2047u, true},
+         {AGX_CHIP_G17D, 0, 2047u, true},
+         {AGX_CHIP_G18G, 0, 2047u, false},
+         {AGX_CHIP_G18G, DRM_ASAHI_FEATURE_G18_SAMPLE_LOCATIONS, 2047u, true},
+      };
+
+      for (unsigned i = 0; i < ARRAY_SIZE(cases); ++i) {
+         struct hk_physical_device pdev = {0};
+         pdev.vk.instance = &instance.vk;
+         pdev.dev.chip = cases[i].chip;
+         pdev.dev.params.features = cases[i].kernel_features;
+         strcpy(pdev.dev.name, "test");
+
+         struct vk_device_extension_table ext = {0};
+         struct vk_features feats = {0};
+         struct vk_properties props = {0};
+         hk_get_device_extensions(&pdev.dev, &instance, &ext);
+         hk_get_device_features(&pdev.dev, &instance, &ext, &feats);
+         hk_get_device_properties(&pdev.dev, &instance, &feats, &props);
+
+         assert(props.maxEmbeddedImmutableSamplers ==
+                cases[i].expect_embedded_samplers);
+         assert(props.maxEmbeddedImmutableSamplers >= 2032u);
+         assert(props.maxEmbeddedImmutableSamplers ==
+                MAX2(2032u, hk_sampler_heap_capacity(cases[i].chip) -
+                               hk_sampler_heap_reserved_slots(cases[i].chip)));
+         assert(ext.EXT_sample_locations == cases[i].expect_sample_locations);
+         assert(feats.extendedDynamicState3SampleLocationsEnable ==
+                ext.EXT_sample_locations);
+      }
+
+      driDestroyOptionCache(&instance.drirc.options);
+      driDestroyOptionInfo(&instance.drirc.available_options);
    }
    return 0;
 }

@@ -57,6 +57,10 @@ struct mock_kick_ctx {
    /* The ops of the last DRM_IOCTL_AURORA_VM_BIND. */
    unsigned bind_calls;
    unsigned bind_count;
+   unsigned bind_total_ops;
+   unsigned bind_unmap_ops;
+   unsigned bind_fail_on_call;
+   int bind_fail_errno;
    struct drm_aurora_vm_bind_op bind_ops[4];
 };
 
@@ -106,11 +110,21 @@ mock_ioctl(int fd, unsigned long req, void *arg, void *user)
    if (req == DRM_IOCTL_AURORA_VM_BIND) {
       const struct drm_aurora_vm_bind *b = arg;
       assert(b->op_stride == sizeof(struct drm_aurora_vm_bind_op));
-      assert(b->num_ops <= ARRAY_SIZE(m->bind_ops));
+      const struct drm_aurora_vm_bind_op *ops =
+         (const struct drm_aurora_vm_bind_op *)(uintptr_t)b->ops_ptr;
       m->bind_calls++;
       m->bind_count = b->num_ops;
-      memcpy(m->bind_ops, (const void *)(uintptr_t)b->ops_ptr,
-             b->num_ops * sizeof(m->bind_ops[0]));
+      m->bind_total_ops += b->num_ops;
+      for (unsigned i = 0; i < b->num_ops; ++i) {
+         if (ops[i].op == DRM_AURORA_VM_BIND_OP_UNMAP)
+            m->bind_unmap_ops++;
+      }
+      const unsigned copy_n = MIN2(b->num_ops, (unsigned)ARRAY_SIZE(m->bind_ops));
+      memcpy(m->bind_ops, ops, copy_n * sizeof(m->bind_ops[0]));
+      if (m->bind_fail_on_call && m->bind_calls == m->bind_fail_on_call) {
+         errno = m->bind_fail_errno;
+         return -1;
+      }
       return 0;
    }
 
@@ -973,6 +987,7 @@ test_flags_and_features(void)
       /* Only HAL300 firmware keeps partial renders behind fragment waits. */
       assert(!!(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS) ==
              m5);
+      assert(!dev.ordered_partial_renders_compute);
    }
    /* ... including HAL200 silicon on the HAL300 protocol (A18 Pro, 27.2). */
    m.info.size = sizeof(m.info);
@@ -986,6 +1001,7 @@ test_flags_and_features(void)
       assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
              sizeof(params));
       assert(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS);
+      assert(!dev.ordered_partial_renders_compute);
       /* That command set has no AS-build flag, and takes both render flags
        * HAL200 kernels refuse. */
       assert(!(params.features & below));
@@ -1071,12 +1087,85 @@ test_flags_and_features(void)
       }
    }
    m.info.feat_compat = 0;
-   struct drm_aurora_device_info m5_info = m.info;
-   m5_info.hal_generation = 300;
-   assert(!agx_aurora_v2_tiling_waits_previous(&m5_info));
-   m5_info.hal_generation = 200;
-   m5_info.sched_tier = DRM_AURORA_TIER_SKSM_HAL300;
-   assert(!agx_aurora_v2_tiling_waits_previous(&m5_info));
+   /* HAL300/HAL400 (m5_commands) kernels without EXACT_RENDER_PRIOR only take
+    * binary ta_prior_render, so any non-zero tiling render prefix waits for
+    * the immediately previous render; with EXACT_RENDER_PRIOR, split_ta sends
+    * exact distances so tiling no longer waits for the previous render. */
+   for (unsigned k = 0; k < 2; k++) {
+      struct drm_aurora_device_info m5_info = m.info;
+      m5_info.hal_generation = k == 0 ? 300 : 200;
+      m5_info.sched_tier = k == 0 ? 0 : DRM_AURORA_TIER_SKSM_HAL300;
+      for (unsigned i = 0; i < ARRAY_SIZE(pair_feats); i++) {
+         m5_info.feat_compat = pair_feats[i];
+         assert(agx_aurora_v2_tiling_waits_previous(&m5_info) ==
+                !(pair_feats[i] & DRM_AURORA_FEAT_EXACT_RENDER_PRIOR));
+      }
+   }
+
+   /* DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS unlocks ordered partial renders
+    * (both render and compute priors) on Classic (G15/G16) without promoting
+    * to m5_commands, stays strictly off on Classic/HAL200 kernels that do not
+    * advertise the bit, and leaves ordered_partial_renders_compute off on
+    * legacy HAL300/HAL400 kernels where DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS
+    * is only inferred via m5_commands. */
+   static_assert(DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS == (1ULL << 30),
+                 "DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS bit mismatch");
+   const struct {
+      uint32_t gpu_generation, hal_generation, sched_tier;
+      uint64_t feat_compat;
+      bool want_ordered, want_ordered_cdm, want_m5;
+   } partial_cases[] = {
+      /* Older Classic kernels without the bit stay conservative. */
+      {15, 100, DRM_AURORA_TIER_CLASSIC, 0, false, false, false},
+      {15, 100, DRM_AURORA_TIER_CLASSIC, narrows, false, false, false},
+      {16, 200, DRM_AURORA_TIER_CLASSIC, 0, false, false, false},
+      {16, 200, DRM_AURORA_TIER_CLASSIC, narrows, false, false, false},
+      /* Classic kernels advertising the bit unlock ordered partial renders. */
+      {15, 100, DRM_AURORA_TIER_CLASSIC,
+       DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS, true, true, false},
+      {15, 100, DRM_AURORA_TIER_CLASSIC,
+       narrows | DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS, true, true, false},
+      {16, 200, DRM_AURORA_TIER_CLASSIC,
+       DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS, true, true, false},
+      {16, 200, DRM_AURORA_TIER_CLASSIC,
+       narrows | DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS, true, true, false},
+      /* HAL200 without the bit stays strictly off. */
+      {16, 200, DRM_AURORA_TIER_SKSM_HAL200, 0, false, false, false},
+      {16, 200, DRM_AURORA_TIER_SKSM_HAL200, narrows, false, false, false},
+      {17, 200, DRM_AURORA_TIER_SKSM_HAL200, 0, false, false, false},
+      {17, 200, DRM_AURORA_TIER_SKSM_HAL200, narrows, false, false, false},
+      /* HAL300/HAL400: render bit stays on via m5_commands, but the compute
+       * guarantee requires DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS explicitly. */
+      {17, 200, DRM_AURORA_TIER_SKSM_HAL300, 0, true, false, true},
+      {17, 200, DRM_AURORA_TIER_SKSM_HAL300,
+       DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS, true, true, true},
+      {17, 300, DRM_AURORA_TIER_SKSM_HAL300, 0, true, false, true},
+      {17, 300, DRM_AURORA_TIER_SKSM_HAL300,
+       DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS, true, true, true},
+      {18, 400, DRM_AURORA_TIER_SKSM_HAL300, 0, true, false, true},
+      {18, 400, DRM_AURORA_TIER_SKSM_HAL300,
+       DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS, true, true, true},
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(partial_cases); i++) {
+      m.info.size = sizeof(m.info);
+      m.info.gpu_generation = partial_cases[i].gpu_generation;
+      m.info.hal_generation = partial_cases[i].hal_generation;
+      m.info.sched_tier = partial_cases[i].sched_tier;
+      m.info.feat_compat = partial_cases[i].feat_compat;
+      struct drm_asahi_params_global params;
+      assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+             sizeof(params));
+      assert(!!(params.features & DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS) ==
+             partial_cases[i].want_ordered);
+      assert(dev.ordered_partial_renders_compute ==
+             partial_cases[i].want_ordered_cdm);
+      assert(!!(params.features & DRM_ASAHI_FEATURE_COMPUTE_MATRIX) ==
+             partial_cases[i].want_m5);
+      assert(!!(params.features & DRM_ASAHI_FEATURE_BOUNDED_AS_BUILD) ==
+             !partial_cases[i].want_m5);
+   }
+   m.info.sched_tier = 0;
+   m.info.feat_compat = 0;
 
    /* The kernel feature bit controls the launch format independently of
     * the firmware version reported in device info. */
@@ -4005,11 +4094,20 @@ test_g18_graphics_scratch(void)
    assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
           sizeof(params));
    assert(!(params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH));
+   assert(!(params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE));
 
    m.info.feat_compat = DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH;
    assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
           sizeof(params));
    assert(params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH);
+   assert(!(params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE));
+
+   m.info.feat_compat = DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH |
+                        DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE;
+   assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+          sizeof(params));
+   assert(params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH);
+   assert(params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE);
    dev.aurora_v2->info.feat_compat = m.info.feat_compat;
 
    struct drm_asahi_cmd_render_g18 cmd;
@@ -4068,6 +4166,42 @@ test_g18_graphics_scratch(void)
           got.reserved[0] == 0 && got.reserved[1] == 0 &&
           got.reserved[2] == 0 && got.reserved[3] == 0);
 
+   /* Wide render envelope (multi-MRT, 4x MSAA, layered, 32x16 utile) is
+    * forwarded unchanged alongside DRM_AURORA_SUB_G18_RENDER_RESOURCES. */
+   struct drm_asahi_cmd_render_g18 wide = cmd;
+   wide.legacy.legacy.legacy.layers = 4;
+   wide.legacy.legacy.legacy.samples = 4;
+   wide.legacy.legacy.legacy.sample_size_B = 48;
+   wide.legacy.legacy.legacy.utile_width_px = 32;
+   wide.legacy.legacy.legacy.utile_height_px = 16;
+
+   const uint32_t wide_off = dev.aurora_v2->queues[0].prod_bytes;
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &wide, sizeof(wide));
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.kick_calls == 2 && m.executed_count == 2);
+
+   struct drm_aurora_pkt_hdr wphdr;
+   memcpy(&wphdr, ring_buf + wide_off, sizeof(wphdr));
+   assert(wphdr.type == DRM_AURORA_PKT_RENDER);
+   assert(wphdr.size_bytes ==
+          sub_off + sizeof(struct drm_aurora_sub_hdr) +
+             sizeof(struct drm_aurora_g18_render_resources));
+   struct drm_aurora_pkt_render wpkt;
+   memcpy(&wpkt, ring_buf + wide_off + sizeof(wphdr), sizeof(wpkt));
+   assert(wpkt.layers == 4 && wpkt.samples == 4 &&
+          wpkt.sample_size_bytes == 48 && wpkt.utile_width_px == 32 &&
+          wpkt.utile_height_px == 16);
+   struct drm_aurora_sub_hdr wshdr;
+   memcpy(&wshdr, ring_buf + wide_off + sub_off, sizeof(wshdr));
+   assert(wshdr.type == DRM_AURORA_SUB_G18_RENDER_RESOURCES &&
+          wshdr.count == 1 &&
+          wshdr.size_bytes == sizeof(struct drm_aurora_sub_hdr) +
+                                 sizeof(struct drm_aurora_g18_render_resources));
+   struct drm_aurora_g18_render_resources wgot;
+   memcpy(&wgot, ring_buf + wide_off + sub_off + sizeof(wshdr), sizeof(wgot));
+   assert(memcmp(&wgot, &got, sizeof(got)) == 0);
+
    /* Short payload is refused with EINVAL; missing feature with EOPNOTSUPP. */
    memset(&cs, 0, sizeof(cs));
    stream_push(&cs, DRM_ASAHI_CMD_RENDER, &cmd.legacy.legacy.legacy,
@@ -4080,6 +4214,507 @@ test_g18_graphics_scratch(void)
    dev.aurora_v2->info.feat_compat &= ~DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH;
    errno = 0;
    assert(submit_stream(&dev, &cs) == -1 && errno == EOPNOTSUPP);
+
+   teardown_device_and_queue(&dev);
+}
+
+/* Staged G18 graphics scratch render (560 bytes: DRM_ASAHI_RENDER_G18_RESOURCES
+ * + DRM_ASAHI_RENDER_STAGE_PREFIXES) translates into a drm_aurora_pkt_render
+ * carrying both split TA/FRAG exact priors and
+ * DRM_AURORA_SUB_G18_RENDER_RESOURCES, without mis-decoding resources as
+ * ray-query state. */
+static void
+test_g18_graphics_scratch_staged(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.hal_generation = 400;
+   dev.aurora_v2->info.feat_compat = DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH |
+                                     DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE |
+                                     DRM_AURORA_FEAT_EXACT_RENDER_PRIOR |
+                                     DRM_AURORA_FEAT_EXACT_COMPUTE_PRIOR |
+                                     DRM_AURORA_FEAT_RENDER_RAY_QUERY;
+
+   /* Submit 1: 3 baseline renders + 2 computes (ordinals 1..3, 1..2). */
+   memset(&cs, 0, sizeof(cs));
+   for (unsigned i = 0; i < 3; ++i)
+      stream_render(&cs, i);
+   for (unsigned i = 0; i < 2; ++i) {
+      struct drm_asahi_cmd_compute c = {
+         .cdm_ctrl_stream_base = 0x10000 + i * 0x100,
+         .cdm_ctrl_stream_end = 0x10040 + i * 0x100,
+      };
+      stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+   }
+   assert(submit_stream(&dev, &cs) == 0);
+
+   /* Submit 2: G18 staged scratch render.
+    * FRAG waits on render 3 (dist 1) & compute 2 (dist 1);
+    * TA waits on render 1 (dist 3) & compute 1 (dist 2). */
+   struct agx_drm_cmd_render_g18_staged cmd;
+   memset(&cmd, 0, sizeof(cmd));
+   cmd.g18.legacy.legacy.legacy.flags =
+      DRM_ASAHI_RENDER_G18_RESOURCES | DRM_ASAHI_RENDER_STAGE_PREFIXES;
+   cmd.g18.legacy.legacy.legacy.width_px = 64;
+   cmd.g18.legacy.legacy.legacy.height_px = 64;
+   cmd.g18.legacy.legacy.legacy.layers = 1;
+   cmd.g18.legacy.legacy.legacy.samples = 1;
+   cmd.g18.legacy.legacy.legacy.sample_size_B = 8;
+   cmd.g18.legacy.legacy.legacy.utile_width_px = 32;
+   cmd.g18.legacy.legacy.legacy.utile_height_px = 32;
+   cmd.g18.legacy.legacy.prior_vdm = 3;
+   cmd.g18.legacy.legacy.prior_cdm = 2;
+   cmd.g18.resources = (struct drm_asahi_g18_render_resources){
+      .version = 1,
+      .flags = 3,
+      .vertex_registers_16 = 128,
+      .vertex_scratch_bytes = 256,
+      .vertex_staging_16 = 32,
+      .fragment_registers_16 = 96,
+      .fragment_scratch_bytes = 512,
+      .fragment_staging_16 = 16,
+      .tile_registers_16 = {32, 48, 0, 16},
+      .tile_staging_16 = {8, 12, 0, 4},
+   };
+   cmd.stage_prefixes = (struct drm_asahi_render_stage_prefixes){
+      .ta_vdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      .ta_prior_vdm = 1,
+      .ta_cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+      .ta_prior_cdm = 1,
+   };
+
+   const uint32_t s2_off = dev.aurora_v2->queues[0].prod_bytes;
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &cmd, sizeof(cmd));
+   assert(submit_stream(&dev, &cs) == 0);
+
+   struct drm_aurora_pkt_hdr phdr;
+   struct drm_aurora_pkt_render pkt;
+   mock_ring_copy(&m, s2_off, &phdr, sizeof(phdr));
+   mock_ring_copy(&m, s2_off + sizeof(phdr), &pkt, sizeof(pkt));
+   assert(phdr.type == DRM_AURORA_PKT_RENDER);
+   assert(pkt.frag_prior_render == 1 && pkt.ta_prior_render == 3);
+   assert(pkt.frag_prior_compute == 1 && pkt.ta_prior_compute == 2);
+
+   /* Verify exact packet size: ONLY DRM_AURORA_SUB_G18_RENDER_RESOURCES (no
+    * spurious DRM_AURORA_SUB_RAY_QUERY subpacket). */
+   const size_t sub_off =
+      sizeof(struct drm_aurora_pkt_hdr) + sizeof(struct drm_aurora_pkt_render);
+   assert(phdr.size_bytes ==
+          sub_off + sizeof(struct drm_aurora_sub_hdr) +
+             sizeof(struct drm_aurora_g18_render_resources));
+   struct drm_aurora_sub_hdr shdr;
+   mock_ring_copy(&m, s2_off + sub_off, &shdr, sizeof(shdr));
+   assert(shdr.type == DRM_AURORA_SUB_G18_RENDER_RESOURCES && shdr.count == 1);
+   struct drm_aurora_g18_render_resources got;
+   mock_ring_copy(&m, s2_off + sub_off + sizeof(shdr), &got, sizeof(got));
+   assert(got.vertex_scratch_bytes == 256 && got.fragment_scratch_bytes == 512 &&
+          got.vertex_registers_16 == 128 && got.fragment_registers_16 == 96);
+
+   /* Mismatched sizes and forbidden flag combos are rejected with EINVAL. */
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &cmd.g18, sizeof(cmd.g18));
+   errno = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
+
+   struct agx_drm_cmd_render_g18_staged bad_flags = cmd;
+   bad_flags.g18.legacy.legacy.legacy.flags &= ~DRM_ASAHI_RENDER_STAGE_PREFIXES;
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &bad_flags, sizeof(bad_flags));
+   errno = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
+
+   bad_flags = cmd;
+   bad_flags.g18.legacy.legacy.legacy.flags =
+      DRM_ASAHI_RENDER_G18_RESOURCES | DRM_ASAHI_RENDER_COMPUTE_STAGE_BARRIERS;
+   memset(&cs, 0, sizeof(cs));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &bad_flags, sizeof(bad_flags.g18));
+   errno = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
+
+   teardown_device_and_queue(&dev);
+}
+
+/* Cross-submit render footprint persistence: disjoint renders narrow
+ * frag_prior_render across submission boundaries, overlapping renders stay
+ * conservative, clean refusals preserve history, and partial-failure desync
+ * clears it. */
+static void
+test_cross_submit_disjoint_render_prior(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.aurora_v2->info.hal_generation = 300;
+   dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_RENDER_ATTACHMENTS |
+                                      DRM_AURORA_FEAT_EXACT_RENDER_PRIOR;
+
+   /* Submit 1: R0 (0x100000) and R1 (0x200000), both whole attachments. */
+   memset(&cs, 0, sizeof(cs));
+   struct drm_asahi_attachment att0 = {.pointer = 0x100000, .size = 0x10000};
+   struct drm_asahi_attachment att1 = {.pointer = 0x200000, .size = 0x10000};
+   struct drm_asahi_cmd_render_with_prior r = {
+      .legacy = {
+         .vdm_ctrl_stream_base = 0x20000,
+         .width_px = 64, .height_px = 64, .layers = 1, .samples = 1,
+         .flags = DRM_ASAHI_RENDER_WHOLE_ATTACHMENTS,
+      },
+   };
+   stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, &att0, sizeof(att0));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+   r.legacy.vdm_ctrl_stream_base = 0x20100;
+   stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, &att1, sizeof(att1));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(dev.aurora_v2->queues[0].submitted_renders == 2);
+   assert(dev.aurora_v2->queues[0].recent_render_valid == 2);
+
+   /* Clean refusal (ENOMEM, 0 packets committed) leaves footprint history
+    * untouched. */
+   m.kick_calls = 0;
+   m.script_len = 1;
+   m.commit_pkts[0] = 0;
+   m.fail_errno[0] = ENOMEM;
+   assert(submit_stream(&dev, &cs) == -1 && errno == ENOMEM);
+   assert(dev.aurora_v2->queues[0].submitted_renders == 2);
+   assert(dev.aurora_v2->queues[0].recent_render_valid == 2);
+   assert(!dev.aurora_v2->queues[0].ordinals_desynced);
+
+   /* Submit 2:
+    * - R2 (0x100000) waits on Submit 1's R0 (prior_vdm=1 -> dist 2): disjoint
+    *   from Submit 1's R1 (0x200000) -> narrows to frag_prior_render=2.
+    * - R3 (0x200000) waits on Submit 1's R0 (prior_vdm=1 -> dist 3): overlaps
+    *   Submit 1's R1 -> stays conservative (frag_prior_render=1).
+    * - R4 (0x300000) waits on Submit 1's R0 (prior_vdm=1 -> dist 4): disjoint
+    *   from R1, R2, R3 across the submit boundary -> narrows to 4. */
+   m.script_len = 0;
+   const uint32_t s2_off = dev.aurora_v2->queues[0].prod_bytes;
+   memset(&cs, 0, sizeof(cs));
+   struct drm_asahi_attachment att3 = {.pointer = 0x300000, .size = 0x10000};
+   r.prior_vdm = 1;
+   r.legacy.vdm_ctrl_stream_base = 0x20200;
+   stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, &att0, sizeof(att0));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+   r.legacy.vdm_ctrl_stream_base = 0x20300;
+   stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, &att1, sizeof(att1));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+   r.legacy.vdm_ctrl_stream_base = 0x20400;
+   stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, &att3, sizeof(att3));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(dev.aurora_v2->queues[0].submitted_renders == 5);
+   assert(dev.aurora_v2->queues[0].recent_render_valid == 5);
+
+   uint32_t off = s2_off;
+   const uint64_t want[3] = {2, 1, 4};
+   for (unsigned i = 0; i < 3; ++i) {
+      struct drm_aurora_pkt_hdr phdr;
+      struct drm_aurora_pkt_render pr;
+      mock_ring_copy(&m, off, &phdr, sizeof(phdr));
+      mock_ring_copy(&m, off + sizeof(phdr), &pr, sizeof(pr));
+      assert(phdr.type == DRM_AURORA_PKT_RENDER);
+      assert(pr.frag_prior_render == want[i] && pr.ta_prior_render == want[i]);
+      off += phdr.size_bytes;
+   }
+
+   /* Partial failure marks ordinals_desynced and clears footprint history so a
+    * subsequent cross-submit render wait stays conservative. */
+   m.kick_calls = 0;
+   m.script_len = 1;
+   m.commit_pkts[0] = 1;
+   m.fail_errno[0] = EIO;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EIO);
+   assert(dev.aurora_v2->queues[0].ordinals_desynced);
+   assert(dev.aurora_v2->queues[0].recent_render_valid == 0);
+
+   m.script_len = 0;
+   const uint32_t s3_off = dev.aurora_v2->queues[0].prod_bytes;
+   memset(&cs, 0, sizeof(cs));
+   r.prior_vdm = 1;
+   r.legacy.vdm_ctrl_stream_base = 0x20500;
+   stream_push(&cs, DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS, &att3, sizeof(att3));
+   stream_push(&cs, DRM_ASAHI_CMD_RENDER, &r, sizeof(r));
+   assert(submit_stream(&dev, &cs) == 0);
+   struct drm_aurora_pkt_hdr phdr;
+   struct drm_aurora_pkt_render pr;
+   mock_ring_copy(&m, s3_off, &phdr, sizeof(phdr));
+   mock_ring_copy(&m, s3_off + sizeof(phdr), &pr, sizeof(pr));
+   assert(pr.frag_prior_render == 1 && pr.ta_prior_render == 1);
+
+   teardown_device_and_queue(&dev);
+}
+
+/* Verify agx_aurora_v2_unsupported_state() fast-path gating: succeeds when
+ * both DRM_AURORA_FEAT_SCRATCH_HELPERS and DRM_AURORA_FEAT_COMPUTE_RAY_QUERY
+ * are supported, and still refuses with EOPNOTSUPP without mutating the ring
+ * when either feature bit is missing. */
+static void
+test_unsupported_state_fastpath_gate(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   memset(&cs, 0, sizeof(cs));
+   struct drm_asahi_cmd_compute_with_prior c = {
+      .legacy = {
+         .cdm_ctrl_stream_base = 0x10000,
+         .cdm_ctrl_stream_end = 0x10080,
+         .helper = {.binary = 0x2000, .cfg = 0x40},
+      },
+      .scs_layout = 0x3000,
+   };
+   stream_push(&cs, DRM_ASAHI_CMD_COMPUTE, &c, sizeof(c));
+
+   /* Both features supported: fast-path skips pre-pass and submits cleanly. */
+   dev.aurora_v2->info.feat_compat |=
+      DRM_AURORA_FEAT_SCRATCH_HELPERS | DRM_AURORA_FEAT_COMPUTE_RAY_QUERY;
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(m.kick_calls == 1);
+
+   /* Missing SCRATCH_HELPERS only: refused with EOPNOTSUPP, no extra kick. */
+   dev.aurora_v2->info.feat_compat &= ~DRM_AURORA_FEAT_SCRATCH_HELPERS;
+   errno = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EOPNOTSUPP);
+   assert(m.kick_calls == 1);
+
+   /* Missing COMPUTE_RAY_QUERY only: refused with EOPNOTSUPP, no extra kick. */
+   dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_SCRATCH_HELPERS;
+   dev.aurora_v2->info.feat_compat &= ~DRM_AURORA_FEAT_COMPUTE_RAY_QUERY;
+   errno = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EOPNOTSUPP);
+   assert(m.kick_calls == 1);
+
+   teardown_device_and_queue(&dev);
+}
+
+/* Multi-chunk (>1024 ops) agx_aurora_v2_bo_bind(): a failure on chunk 0
+ * returns -1 (no prior chunks applied), while a failure on any later chunk
+ * returns AGX_BO_BIND_PARTIAL with preserved errno and zero destructive UNMAP
+ * rollback ioctls. */
+static void
+test_bo_bind_multichunk_partial_failure(void)
+{
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   dev.vm_id = 11;
+
+   const unsigned count = 2050; /* 3 chunks: 1024 + 1024 + 2 */
+   struct drm_asahi_gem_bind_op *ops = calloc(count, sizeof(*ops));
+   assert(ops != NULL);
+   for (unsigned i = 0; i < count; ++i) {
+      ops[i] = (struct drm_asahi_gem_bind_op){
+         .handle = 1,
+         .flags = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE,
+         .offset = (uint64_t)i * 0x4000ull,
+         .range = 0x4000ull,
+         .addr = UINT64_C(0x100000000) + (uint64_t)i * 0x4000ull,
+      };
+   }
+
+   /* 1. All three chunks succeed. */
+   assert(agx_aurora_v2_ops.bo_bind(&dev, ops, count) == 0);
+   assert(m.bind_calls == 3 && m.bind_total_ops == count &&
+          m.bind_unmap_ops == 0);
+
+   /* 2. Failure on first chunk (off == 0) returns -1 with preserved errno. */
+   m.bind_calls = m.bind_total_ops = m.bind_unmap_ops = 0;
+   m.bind_fail_on_call = 1;
+   m.bind_fail_errno = ENOMEM;
+   errno = 0;
+   assert(agx_aurora_v2_ops.bo_bind(&dev, ops, count) == -1);
+   assert(errno == ENOMEM);
+   assert(m.bind_calls == 1 && m.bind_unmap_ops == 0);
+
+   /* 3. Failure on second chunk (off == 1024) returns AGX_BO_BIND_PARTIAL,
+    *    preserves errno, and emits zero rollback UNMAP ioctls. */
+   m.bind_calls = m.bind_total_ops = m.bind_unmap_ops = 0;
+   m.bind_fail_on_call = 2;
+   m.bind_fail_errno = ENOMEM;
+   errno = 0;
+   assert(agx_aurora_v2_ops.bo_bind(&dev, ops, count) == AGX_BO_BIND_PARTIAL);
+   assert(errno == ENOMEM);
+   assert(m.bind_calls == 2 && m.bind_unmap_ops == 0);
+
+   /* 4. Failure on final chunk (off == 2048) returns AGX_BO_BIND_PARTIAL,
+    *    preserves errno, and emits zero rollback UNMAP ioctls. */
+   m.bind_calls = m.bind_total_ops = m.bind_unmap_ops = 0;
+   m.bind_fail_on_call = 3;
+   m.bind_fail_errno = EIO;
+   errno = 0;
+   assert(agx_aurora_v2_ops.bo_bind(&dev, ops, count) == AGX_BO_BIND_PARTIAL);
+   assert(errno == EIO);
+   assert(m.bind_calls == 3 && m.bind_unmap_ops == 0);
+
+   free(ops);
+   teardown_device_and_queue(&dev);
+}
+
+static void
+stream_compute_ta_prior(struct cmd_stream *cs, unsigned i,
+                        uint16_t vdm_barrier, uint64_t prior_vdm,
+                        uint64_t prior_vdm_ta)
+{
+   struct drm_asahi_cmd_compute_with_ta_prior c;
+   memset(&c, 0, sizeof(c));
+   c.base.legacy.cdm_ctrl_stream_base = 0x10000ull + i * 0x100ull;
+   c.base.legacy.cdm_ctrl_stream_end = 0x10080ull + i * 0x100ull;
+   c.base.prior_vdm = prior_vdm;
+   c.prior_vdm_ta = prior_vdm_ta;
+   struct drm_asahi_cmd_header hdr = {
+      .cmd_type = DRM_ASAHI_CMD_COMPUTE,
+      .size = sizeof(c),
+      .vdm_barrier = vdm_barrier,
+      .cdm_barrier = DRM_ASAHI_BARRIER_NONE,
+   };
+   assert(cs->size + sizeof(hdr) + sizeof(c) <= sizeof(cs->buf));
+   memcpy(cs->buf + cs->size, &hdr, sizeof(hdr));
+   cs->size += sizeof(hdr);
+   memcpy(cs->buf + cs->size, &c, sizeof(c));
+   cs->size += sizeof(c);
+}
+
+static void
+test_compute_ta_barriers(void)
+{
+   static_assert(sizeof(struct drm_asahi_cmd_compute_with_ta_prior) == 208,
+                 "compute TA prior payload size");
+   static_assert(
+      offsetof(struct drm_asahi_cmd_compute_with_ta_prior, prior_vdm_ta) == 200,
+      "compute prior_vdm_ta offset");
+
+   struct agx_device dev;
+   struct drm_aurora_queue_progress progress;
+   uint8_t ring_buf[TEST_RING_BYTES];
+   struct mock_kick_ctx m;
+   static struct cmd_stream cs;
+
+   setup_device_and_queue(&dev, &progress, ring_buf, &m);
+   m.info.size = sizeof(m.info);
+   m.info.feat_compat |= DRM_AURORA_FEAT_COMPUTE_RENDER_PRIOR;
+
+   /* Feature bit propagates through get_params only when kernel advertises it. */
+   struct drm_asahi_params_global params = {0};
+   assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+          sizeof(params));
+   assert(!(params.features & DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS));
+
+   m.info.feat_compat |= DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS;
+   memset(&params, 0, sizeof(params));
+   assert(agx_aurora_v2_ops.get_params(&dev, &params, sizeof(params)) ==
+          sizeof(params));
+   assert(params.features & DRM_ASAHI_FEATURE_COMPUTE_TA_BARRIERS);
+
+   /* Submit 1: two renders (ordinals 1..2) + four computes verifying:
+    * - C0: TA-only wait on R2 (prior_render=0, prior_render_ta=1)
+    * - C1: FS wait on R1 + TA wait on R2 (prior_render=2, prior_render_ta=1)
+    * - C2: FS wait on R2 + TA wait on R1 (redundant TA suppressed -> 0)
+    * - C3: FS wait on R2 + TA wait on R2 (equal TA suppressed -> 0) */
+   memset(&cs, 0, sizeof(cs));
+   stream_render(&cs, 0);
+   stream_render(&cs, 1);
+   stream_compute_ta_prior(&cs, 0, DRM_ASAHI_BARRIER_NONE, 0, 2);
+   stream_compute_ta_prior(&cs, 1, 1, 0, 2);
+   stream_compute_ta_prior(&cs, 2, 2, 0, 1);
+   stream_compute_ta_prior(&cs, 3, 2, 0, 2);
+   const uint32_t s1_start = dev.aurora_v2->queues[0].prod_bytes;
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(dev.aurora_v2->queues[0].submitted_renders == 2);
+
+   uint32_t off = s1_start;
+   unsigned cidx = 0;
+   const uint64_t want_fs[4] = {0, 2, 1, 1};
+   const uint32_t want_ta[4] = {1, 1, 0, 0};
+   while (off < dev.aurora_v2->queues[0].prod_bytes) {
+      struct drm_aurora_pkt_hdr phdr;
+      mock_ring_copy(&m, off, &phdr, sizeof(phdr));
+      if (phdr.type == DRM_AURORA_PKT_COMPUTE) {
+         struct drm_aurora_pkt_compute pc;
+         mock_ring_copy(&m, off + sizeof(phdr), &pc, sizeof(pc));
+         assert(cidx < 4);
+         assert(pc.prior_render == want_fs[cidx]);
+         assert(pc.prior_render_ta == want_ta[cidx]);
+         cidx++;
+      }
+      off += phdr.size_bytes;
+   }
+   assert(cidx == 4);
+
+   /* Submit 2: cross-submit FS on ordinal 1 (dist 3 after R3) + intra-submit
+    * TA on ordinal 3 (dist 1), plus cross-submit TA-only on ordinal 2 (dist 2). */
+   memset(&cs, 0, sizeof(cs));
+   stream_render(&cs, 2); /* ordinal 3 */
+   stream_compute_ta_prior(&cs, 4, DRM_ASAHI_BARRIER_NONE, 1, 3);
+   stream_compute_ta_prior(&cs, 5, DRM_ASAHI_BARRIER_NONE, 0, 2);
+   const uint32_t s2_start = dev.aurora_v2->queues[0].prod_bytes;
+   assert(submit_stream(&dev, &cs) == 0);
+   assert(dev.aurora_v2->queues[0].submitted_renders == 3);
+
+   off = s2_start;
+   cidx = 0;
+   const uint64_t want_s2_fs[2] = {3, 0};
+   const uint32_t want_s2_ta[2] = {1, 2};
+   while (off < dev.aurora_v2->queues[0].prod_bytes) {
+      struct drm_aurora_pkt_hdr phdr;
+      mock_ring_copy(&m, off, &phdr, sizeof(phdr));
+      if (phdr.type == DRM_AURORA_PKT_COMPUTE) {
+         struct drm_aurora_pkt_compute pc;
+         mock_ring_copy(&m, off + sizeof(phdr), &pc, sizeof(pc));
+         assert(cidx < 2);
+         assert(pc.prior_render == want_s2_fs[cidx]);
+         assert(pc.prior_render_ta == want_s2_ta[cidx]);
+         cidx++;
+      }
+      off += phdr.size_bytes;
+   }
+   assert(cidx == 2);
+
+   /* Out-of-range prior_vdm_ta (> total_renders) fails with EINVAL and does
+    * not kick or advance ring prod_bytes. */
+   const uint32_t prod_before = dev.aurora_v2->queues[0].prod_bytes;
+   const unsigned kicks_before = m.kick_calls;
+   memset(&cs, 0, sizeof(cs));
+   stream_compute_ta_prior(&cs, 6, DRM_ASAHI_BARRIER_NONE, 0, 4);
+   errno = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EINVAL);
+   assert(dev.aurora_v2->queues[0].prod_bytes == prod_before);
+   assert(m.kick_calls == kicks_before);
+
+   /* Missing feature bit fails with EOPNOTSUPP without kicking. */
+   dev.aurora_v2->info.feat_compat &= ~DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS;
+   memset(&cs, 0, sizeof(cs));
+   stream_compute_ta_prior(&cs, 7, DRM_ASAHI_BARRIER_NONE, 0, 3);
+   errno = 0;
+   assert(submit_stream(&dev, &cs) == -1 && errno == EOPNOTSUPP);
+   assert(dev.aurora_v2->queues[0].prod_bytes == prod_before);
+   assert(m.kick_calls == kicks_before);
+
+   /* ordinals_desynced fails closed to prior_render = 1, prior_render_ta = 0. */
+   dev.aurora_v2->info.feat_compat |= DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS;
+   dev.aurora_v2->queues[0].ordinals_desynced = true;
+   const uint32_t s3_start = dev.aurora_v2->queues[0].prod_bytes;
+   assert(submit_stream(&dev, &cs) == 0);
+   struct drm_aurora_pkt_hdr phdr;
+   struct drm_aurora_pkt_compute pc;
+   mock_ring_copy(&m, s3_start, &phdr, sizeof(phdr));
+   mock_ring_copy(&m, s3_start + sizeof(phdr), &pc, sizeof(pc));
+   assert(phdr.type == DRM_AURORA_PKT_COMPUTE);
+   assert(pc.prior_render == 1 && pc.prior_render_ta == 0);
 
    teardown_device_and_queue(&dev);
 }
@@ -4138,6 +4773,11 @@ main(void)
    test_g18_hal400_features();
    test_g18_compute_resources();
    test_g18_graphics_scratch();
+   test_g18_graphics_scratch_staged();
+   test_cross_submit_disjoint_render_prior();
+   test_unsupported_state_fastpath_gate();
+   test_bo_bind_multichunk_partial_failure();
+   test_compute_ta_barriers();
    printf("ok\n");
    return 0;
 }

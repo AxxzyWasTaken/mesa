@@ -36,6 +36,7 @@
 
 #include "aurora/compiler/agx3_pixel_core.h"
 #include "aurora/compiler/agx_compile.h"
+#include "aurora/compiler/agx_compiler.h"
 #include "aurora/compiler/agx_debug.h"
 #include "aurora/compiler/agx_nir.h"
 #include "aurora/compiler/agx_nir_texture.h"
@@ -182,10 +183,39 @@ layout_for(enum agx_chip chip, const enum pipe_format *formats, unsigned count,
       formats, count, samples, layered, 0, 0, 0, 0);
 }
 
+static unsigned
+count_intrinsics(const nir_shader *nir, nir_intrinsic_op op)
+{
+   unsigned count = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == op)
+               count++;
+         }
+      }
+   }
+   return count;
+}
+
 static bool
-compile_epilog(enum agx_chip chip, const struct draw *d,
-               const struct agx_tilebuffer_layout *tib,
-               struct agx_shader_part *part)
+lower_depth_never(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_depth_never_agx)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_intN_t(b, 0, intr->def.bit_size));
+   return true;
+}
+
+static bool
+compile_epilog_held(enum agx_chip chip, const struct draw *d,
+                    const struct agx_tilebuffer_layout *tib,
+                    uint8_t main_pixel_held, bool already_ran_zs,
+                    bool sample_mask_after_force_early,
+                    bool defer_api_sample_mask, struct agx_shader_part *part)
 {
    const bool agx3 = agx_chip_agx3_path(chip);
    const bool agx3d = agx_chip_is_agx3d(chip);
@@ -209,7 +239,12 @@ compile_epilog(enum agx_chip chip, const struct draw *d,
    key.link.write_z = d->write_z;
    key.link.write_s = d->write_s;
    key.link.sample_shading = d->sample_shading;
+   key.link.already_ran_zs = already_ran_zs;
+   key.link.sample_mask_after_force_early = sample_mask_after_force_early;
    key.blend.alpha_to_coverage = d->alpha_to_coverage;
+   key.defer_api_sample_mask = defer_api_sample_mask;
+   key.api_sample_mask = defer_api_sample_mask ? 0x5 : 0xff;
+   key.main_pixel_held = main_pixel_held;
    key.g18_native_mixed =
       agx_chip_native_mixed_epilog(chip) &&
       (agx_g18g_native_mixed_layered_mask(tib) != 0 ||
@@ -238,12 +273,38 @@ compile_epilog(enum agx_chip chip, const struct draw *d,
    const bool g17p = agx_chip_native_agx3(chip) ||
                      (agx_chip_g17_m5(chip) &&
                       (key.native_spills || d->sample_shading));
+   const bool g18_msaa = agx3d && (d->samples == 2 || d->samples == 4);
    if (g17p)
       agx_nir_fs_epilog_g17p(&b, &key);
    else
       agx_nir_fs_epilog(&b, &key);
+
+   if (g18_msaa && !d->sample_shading) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+      foreach_list_typed(nir_cf_node, node, node, &impl->body) {
+         if (node->type == nir_cf_node_loop)
+            nir_cf_node_as_loop(node)->control = nir_loop_control_unroll;
+      }
+      bool progress;
+      do {
+         progress = false;
+         NIR_PASS(progress, b.shader, nir_lower_vars_to_ssa);
+         NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+         NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+         NIR_PASS(progress, b.shader, nir_opt_loop_unroll);
+         NIR_PASS(progress, b.shader, nir_opt_dead_cf);
+         NIR_PASS(progress, b.shader, nir_opt_dce);
+      } while (progress);
+      NIR_PASS(_, b.shader, agx_nir_hoist_g17p_zs_writes);
+   }
+
    agx_preprocess_nir(b.shader);
-   if (agx3d && d->samples > 1)
+   if (g17p && !d->sample_shading &&
+       (count_intrinsics(b.shader, nir_intrinsic_store_zs_agx) > 1 ||
+        count_intrinsics(b.shader, nir_intrinsic_sample_mask_agx) > 1))
+      NIR_PASS(_, b.shader, agx_nir_hoist_g17p_zs_writes);
+
+   if (g18_msaa)
       agx_nir_lower_g18_tile_samples(b.shader, d->samples);
    else if (g17p || (agx_chip_g17_m5(chip) && d->samples > 1))
       agx_nir_lower_g17p_tile_samples(b.shader, d->samples);
@@ -252,6 +313,7 @@ compile_epilog(enum agx_chip chip, const struct draw *d,
       .secondary = true,
       .fs.nr_samples = agx3 ? d->samples : 0,
       .fs.generated_blend = g17p,
+      .fs.main_pixel_held = agx3 ? key.main_pixel_held : 0,
       .g17p_emrt = g17p && key.native_spills,
       .g18_native_mixed = key.g18_native_mixed,
    };
@@ -272,6 +334,14 @@ compile_epilog(enum agx_chip chip, const struct draw *d,
    const bool ok = agx_compile_shader_nir(b.shader, &shader_key, part);
    ralloc_free(b.shader);
    return ok;
+}
+
+static bool
+compile_epilog(enum agx_chip chip, const struct draw *d,
+               const struct agx_tilebuffer_layout *tib,
+               struct agx_shader_part *part)
+{
+   return compile_epilog_held(chip, d, tib, 0, false, false, false, part);
 }
 
 /* The program the linker makes of the parts. */
@@ -423,7 +493,7 @@ decode(enum agx_isa_encoding enc, bool agx3d, const uint8_t *code, size_t left,
 static void
 check_decoder(void)
 {
-   const unsigned masks[] = {1, 8, 12, 48, 60, 192, 252};
+   const unsigned masks[] = {1, 8, 12, 13, 48, 49, 60, 61, 192, 193, 252, 253};
    for (unsigned agx3b = 0; agx3b < 2; ++agx3b) {
       const enum agx_isa_encoding enc =
          agx3b ? AGX_ISA_ENCODING_AGX3B : AGX_ISA_ENCODING_AGX3C;
@@ -437,7 +507,7 @@ check_decoder(void)
             fprintf(stderr, "FAIL decoder: wait for %u\n", masks[i]);
             failures++;
          }
-         if (masks[i] == 8)
+         if (masks[i] == 8 || (masks[i] > 1 && (masks[i] & 1)))
             continue;
          if (!agx3_pixel_release(enc, masks[i], true, 0, code, &length) ||
              decode(enc, false, code, length, &event, &classes) != length ||
@@ -472,6 +542,7 @@ struct expect {
    unsigned kept;         /* colour class pairs that the state loader keeps */
    unsigned load_classes; /* classes that every tile load needs */
    unsigned tile_classes; /* classes that every tile store needs */
+   bool writes_sample_mask; /* state loader keeps class 1 acquired */
    bool depth_first;      /* writes depth ahead of its colour classes */
    bool application;      /* accesses buffers only inside its interlock */
    bool final_release;    /* needs one even without a tile access */
@@ -481,6 +552,7 @@ struct order {
    bool ok;
    unsigned reads, writes, buffer, tile_ops, branches, depths;
    unsigned first_wait;
+   unsigned class1_waits, class1_releases;
    bool sample_loop;
 };
 
@@ -504,6 +576,8 @@ check_order(const char *chip_name, const char *name, enum agx_chip chip,
       if (!(MAX2(expect.kept, 1) & BITFIELD_BIT(pair)))
          path.released |= PAIR0 << (2 * pair);
    }
+   if (!agx2 && !expect.writes_sample_mask)
+      path.released |= 1;
 
    checked++;
    while (at < size && !ended && !error) {
@@ -527,13 +601,21 @@ check_order(const char *chip_name, const char *name, enum agx_chip chip,
             entered = true;
             break;
          }
-         if (classes & path.released)
+         if (!agx2 && !entered)
+            error = "waits for a pixel class before entering the pixel transaction";
+         else if (!agx2 && (classes & path.held))
+            error = "waits for a pixel class that it already holds";
+         else if (classes & path.released)
             error = "waits for a class that it no longer holds back";
+         else if (!agx2 && (classes & 1) && (path.held & ~1u))
+            error = "acquires depth/coverage class 1 while holding a colour class";
          /* AGX2 keeps class 1 to the end. */
          if (!agx2 && expect.depth_first && (classes & ~1u) && (path.held & 1))
             error = "waits for a colour class before its depth write is over";
          if (!o.first_wait && (classes & ~1u))
             o.first_wait = classes;
+         if (classes & 1)
+            o.class1_waits++;
          path.held |= classes;
          break;
       case EVENT_RELEASE:
@@ -542,6 +624,8 @@ check_order(const char *chip_name, const char *name, enum agx_chip chip,
             classes |= FINAL_RELEASE - 1;
          if ((classes & PAIR0) && path.missing_fences)
             error = "releases the interlock ahead of the fences";
+         if (classes & 1)
+            o.class1_releases++;
          path.held &= ~classes;
          path.released |= classes & ~FINAL_RELEASE;
          break;
@@ -662,6 +746,7 @@ static struct order
 check_part(const char *chip_name, const char *name, enum agx_chip chip,
            const struct agx_shader_part *part, struct expect expect)
 {
+   expect.writes_sample_mask = part->info.writes_sample_mask;
    return check_order(chip_name, name, chip,
                       (const uint8_t *)part->binary + part->info.main_offset,
                       part->info.main_size, expect);
@@ -1150,6 +1235,8 @@ test_application_interlock(enum agx_chip chip, const char *chip_name)
                         (struct expect){
                            .kept = linked.g17p_colour_classes,
                            .tile_classes = PAIR0 << 2,
+                           .writes_sample_mask = main.info.writes_sample_mask ||
+                                                 epilog.info.writes_sample_mask,
                            .application = interlock,
                         });
          if (o.ok && (!expected_accesses(p, interlock, &o) || !o.tile_ops))
@@ -1157,6 +1244,262 @@ test_application_interlock(enum agx_chip chip, const char *chip_name)
       }
       free(main.binary);
       free(epilog.binary);
+   }
+}
+
+static bool
+compile_split_rov_main(enum agx_chip chip, unsigned samples, uint8_t written,
+                       bool writes_memory, bool early_tests, bool has_discard,
+                       bool explicit_zs, bool depth_before_interlock,
+                       struct agx_fs_epilog_link_info *epilog_link,
+                       struct agx_shader_part *part)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &agx_nir_options, "split rov main");
+   struct agx_shader_key key = {
+      .no_stop = true,
+      .no_preamble = true,
+      .reserved_preamble = 16,
+      .fs.nr_samples = samples,
+   };
+   agx_device_key_set_target(&key.dev, chip);
+
+   nir_def *colour = nir_load_preamble(&b, 4, 32, .base = 0);
+   nir_def *address = nir_load_preamble(&b, 1, 64, .base = 8);
+   nir_def *selector = nir_load_preamble(&b, 1, 32, .base = 12);
+   nir_def *z_val = nir_load_preamble(&b, 1, 32, .base = 14);
+
+   if (has_discard) {
+      nir_demote_if(&b, nir_ieq_imm(&b, selector, 0));
+      b.shader->info.fs.uses_discard = true;
+   }
+
+   nir_begin_invocation_interlock(&b);
+   colour = nir_fadd(&b, colour, nir_load_global(&b, 4, 32, address));
+   if (writes_memory)
+      nir_store_global(&b, colour, address);
+   nir_end_invocation_interlock(&b);
+
+   u_foreach_bit(rt, written) {
+      nir_store_output(&b, colour, nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_DATA0 + rt,
+                       .src_type = nir_type_float32, .write_mask = 0xf);
+      b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DATA0 + rt);
+   }
+   if (explicit_zs) {
+      nir_store_output(&b, z_val, nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_DEPTH,
+                       .src_type = nir_type_float32, .write_mask = 0x1);
+      nir_store_output(&b, nir_u2u16(&b, selector), nir_imm_int(&b, 0),
+                       .io_semantics.location = FRAG_RESULT_STENCIL,
+                       .src_type = nir_type_uint16, .write_mask = 0x1);
+      b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                                        BITFIELD64_BIT(FRAG_RESULT_STENCIL);
+   }
+   if (depth_before_interlock)
+      b.shader->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_DEPTH);
+   b.shader->info.writes_memory = writes_memory;
+   b.shader->info.fs.early_fragment_tests = early_tests;
+
+   if (agx_chip_is_agx3d(chip))
+      agx_preprocess_nir_g18g(b.shader);
+   else if (agx_chip_g17_m5(chip))
+      agx_preprocess_nir_m5_chip(b.shader, chip);
+   else if (agx_chip_native_agx3(chip))
+      agx_preprocess_nir_native(b.shader, chip);
+   else
+      agx_preprocess_nir(b.shader);
+   NIR_PASS(_, b.shader, agx_nir_lower_discard_zs_emit);
+
+   memset(epilog_link, 0, sizeof(*epilog_link));
+   NIR_PASS(_, b.shader, agx_nir_lower_fs_output_to_epilog_for_device, chip,
+            epilog_link);
+   if (depth_before_interlock) {
+      nir_builder zb =
+         nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(b.shader)));
+      nir_store_zs_agx(&zb, nir_imm_intN_t(&zb, 0xff, 16),
+                       nir_load_preamble(&zb, 1, 32, .base = 14),
+                       nir_undef(&zb, 1, 16), .base = 1);
+   }
+   if (agx_chip_hal300_path(chip)) {
+      NIR_PASS(_, b.shader, agx_nir_lower_sample_mask_deferred_m5,
+               agx_chip_g17_m5(chip));
+   } else if (agx_chip_native_agx3(chip)) {
+      NIR_PASS(_, b.shader, agx_nir_lower_sample_mask_deferred_g17p, NULL);
+   }
+   NIR_PASS(_, b.shader, nir_shader_intrinsics_pass, lower_depth_never,
+            nir_metadata_control_flow, NULL);
+
+   memset(part, 0, sizeof(*part));
+   const bool ok = agx_compile_shader_nir(b.shader, &key, part);
+   ralloc_free(b.shader);
+   return ok;
+}
+
+/* Split Main + Epilog with a fragment shader interlock (D3D11 ROV / GPL):
+ * verify that Main's held pair 0 (0xc) is never waited for a second time in
+ * the epilog, and that late depth/stencil or coverage tests never acquire
+ * class 1 while colour class 0xc is already held. */
+static void
+test_split_interlock_epilog(enum agx_chip chip, const char *chip_name)
+{
+   struct main_case {
+      const char *name;
+      bool writes_memory;
+      bool early_tests;
+      bool has_discard;
+      bool explicit_zs;
+      bool depth_before;
+      bool a2c;
+      bool defer_api_mask;
+   };
+   static const struct main_case mains[] = {
+      {"ROV late-Z", true, false, false, false, false, false, false},
+      {"ROV late-Z + discard", true, false, true, false, false, false, false},
+      {"ROV explicit Z+S", true, false, false, true, false, false, false},
+      {"ROV early tests", true, true, false, false, false, false, false},
+      {"ROV read-only", false, false, false, false, false, false, false},
+      {"ROV read-only + A2C", false, false, false, false, false, true, false},
+      {"ROV read-only + API mask", false, false, false, false, false, false, true},
+      {"ROV depth before interlock", true, false, false, false, true, false, false},
+   };
+
+   struct epilog_case {
+      const char *name;
+      unsigned num_rts;
+      enum pipe_format fmt;
+      uint8_t written;
+      uint8_t masked;
+      bool blend;
+   };
+   static const struct epilog_case epilogs[] = {
+      {"RT0 opaque RGBA8", 1, PIPE_FORMAT_R8G8B8A8_UNORM, 0x1, 0x0, false},
+      {"RT0 blend RGBA8", 1, PIPE_FORMAT_R8G8B8A8_UNORM, 0x1, 0x0, true},
+      {"RT0 opaque RGBA32F", 1, PIPE_FORMAT_R32G32B32A32_FLOAT, 0x1, 0x0, false},
+      {"RT0 blend RGBA32F", 1, PIPE_FORMAT_R32G32B32A32_FLOAT, 0x1, 0x0, true},
+      {"RT1-only opaque", 2, PIPE_FORMAT_R8G8B8A8_UNORM, 0x2, 0x0, false},
+      {"RT1-only blend", 2, PIPE_FORMAT_R8G8B8A8_UNORM, 0x2, 0x0, true},
+      {"RT0+RT1 opaque", 2, PIPE_FORMAT_R8G8B8A8_UNORM, 0x3, 0x0, false},
+      {"RT0+RT1 blend", 2, PIPE_FORMAT_R8G8B8A8_UNORM, 0x3, 0x0, true},
+      {"RT0+RT1+RT2 opaque", 3, PIPE_FORMAT_R8G8B8A8_UNORM, 0x7, 0x0, false},
+      {"RT0+RT1+RT2 blend", 3, PIPE_FORMAT_R8G8B8A8_UNORM, 0x7, 0x0, true},
+      {"RT0 masked out", 1, PIPE_FORMAT_R8G8B8A8_UNORM, 0x1, 0x1, false},
+      {"spilled MRT blend", 8, PIPE_FORMAT_R32G32B32A32_FLOAT, 0x81, 0x0, true},
+   };
+
+   static const unsigned sample_counts[] = {1, 4};
+
+   for (unsigned si = 0; si < ARRAY_SIZE(sample_counts); ++si) {
+      const unsigned samples = sample_counts[si];
+      for (unsigned mi = 0; mi < ARRAY_SIZE(mains); ++mi) {
+         const struct main_case *mc = &mains[mi];
+         if (mc->defer_api_mask && samples == 1)
+            continue;
+         /* Single-sample A2C is only active with MSAA in practice, keep 4x
+          * and 1x where supported. */
+         if (mc->a2c && samples == 1 && agx_chip_is_agx3d(chip))
+            continue;
+
+         for (unsigned ei = 0; ei < ARRAY_SIZE(epilogs); ++ei) {
+            const struct epilog_case *ec = &epilogs[ei];
+            if (mc->a2c && (ec->written & 1) == 0)
+               continue;
+            if (mc->a2c && ec->masked)
+               continue;
+            /* Spilled MRT with RT7 also requires written bit 7. */
+            char label[160];
+            snprintf(label, sizeof(label), "split %ux %s + %s", samples,
+                     mc->name, ec->name);
+
+            enum pipe_format formats[8] = {PIPE_FORMAT_NONE};
+            for (unsigned rt = 0; rt < ec->num_rts; ++rt)
+               formats[rt] = ec->fmt;
+            struct agx_tilebuffer_layout tib =
+               layout_for(chip, formats, ec->num_rts, samples, false);
+
+            struct agx_fs_epilog_link_info link_info;
+            struct agx_shader_part main = {0}, epilog = {0};
+            if (!compile_split_rov_main(chip, samples, ec->written,
+                                        mc->writes_memory, mc->early_tests,
+                                        mc->has_discard, mc->explicit_zs,
+                                        mc->depth_before, &link_info, &main)) {
+               fail(chip_name, label, agx_last_compile_refusal());
+               continue;
+            }
+
+            if (mc->early_tests && (main.info.agx3_pixel_held & 0xd) != 0xc)
+               fail(chip_name, label,
+                    "early-tests interlock main did not hold 0xc alone");
+            if (mc->depth_before && (main.info.agx3_pixel_held & 0xd) != 0xc)
+               fail(chip_name, label,
+                    "depth-before-interlock main falsely kept class 1 held");
+            if (!mc->early_tests && !mc->depth_before &&
+                (link_info.write_z || link_info.write_s ||
+                 link_info.sample_mask_after_force_early) &&
+                (main.info.agx3_pixel_held & 0xd) != 0xd)
+               fail(chip_name, label,
+                    "late-Z/sample-mask interlock main did not hold 0xd");
+
+            uint8_t held = main.info.agx3_pixel_held;
+            const bool already_ran_zs = mc->early_tests || mc->depth_before;
+            const bool needs_epilog_class1 =
+               !already_ran_zs &&
+               (link_info.write_z || link_info.write_s ||
+                link_info.sample_mask_after_force_early || mc->a2c ||
+                mc->defer_api_mask);
+            if ((held & 0xd) == 0xc && needs_epilog_class1)
+               held |= 0x1;
+
+            struct draw d = {
+               .name = label,
+               .samples = samples,
+               .written = ec->written,
+               .masked = ec->masked,
+               .blend = ec->blend,
+               .write_z = link_info.write_z,
+               .write_s = link_info.write_s,
+               .alpha_to_coverage = mc->a2c,
+            };
+
+            if (!compile_epilog_held(chip, &d, &tib, held, already_ran_zs,
+                                     link_info.sample_mask_after_force_early,
+                                     mc->defer_api_mask, &epilog)) {
+               fail(chip_name, label, agx_last_compile_refusal());
+               free(main.binary);
+               continue;
+            }
+
+            struct agx_linked_shader linked;
+            if (!link_parts(chip, &main, &epilog, &linked)) {
+               fail(chip_name, label, "does not link");
+               free(main.binary);
+               free(epilog.binary);
+               continue;
+            }
+
+            const bool writes_sm = main.info.writes_sample_mask ||
+                                   epilog.info.writes_sample_mask;
+            const struct order o =
+               check_order(chip_name, label, chip,
+                           link_code + linked.entry_offset, linked.size,
+                           (struct expect){
+                              .kept = linked.g17p_colour_classes,
+                              .writes_sample_mask = writes_sm,
+                              .application = true,
+                           });
+            if (o.ok && o.buffer < (mc->writes_memory ? 2u : 1u))
+               fail(chip_name, label, "lost its buffer accesses");
+            if (o.ok && (link_info.write_z || link_info.write_s || mc->depth_before) &&
+                !o.depths)
+               fail(chip_name, label, "lost its depth write");
+            if (o.ok && (needs_epilog_class1 || mc->depth_before) &&
+                !o.class1_waits)
+               fail(chip_name, label, "never acquired class 1");
+
+            free(main.binary);
+            free(epilog.binary);
+         }
+      }
    }
 }
 
@@ -1168,8 +1511,10 @@ main(void)
    for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
       for (unsigned fb = 0; fb < ARRAY_SIZE(framebuffers); ++fb)
          test_draws(chips[i].chip, chips[i].name, &framebuffers[fb]);
-      if (agx_chip_agx3_path(chips[i].chip))
+      if (agx_chip_agx3_path(chips[i].chip)) {
          test_application_interlock(chips[i].chip, chips[i].name);
+         test_split_interlock_epilog(chips[i].chip, chips[i].name);
+      }
       if (agx_chip_g17_m5(chips[i].chip))
          test_multisample_exports(chips[i].chip, chips[i].name);
    }

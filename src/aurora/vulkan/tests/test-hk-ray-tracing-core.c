@@ -316,6 +316,19 @@ check_pipeline_stack_overflow(void)
    assert(hk_rt_pipeline_stack_size(&call_ovf, 0, true) == UINT32_MAX);
    assert(hk_rt_pipeline_stack_size(&call_ovf, 0, false) == 0x10000000u);
 
+   /* outer-caller align16 + return-record overflow when callables nest */
+   const struct hk_rt_stack_sizes outer_ovf = {
+      .raygen = 0xfffffff8u,
+      .callable = 16,
+   };
+   assert(hk_rt_pipeline_stack_size(&outer_ovf, 0, true) == UINT32_MAX);
+
+   /* unaligned callable rounding up to overflow when callables nest */
+   const struct hk_rt_stack_sizes call_align_ovf = {
+      .callable = 0xfffffff1u,
+   };
+   assert(hk_rt_pipeline_stack_size(&call_align_ovf, 0, true) == UINT32_MAX);
+
    /* total sum overflow */
    const struct hk_rt_stack_sizes sum_ovf = {
       .raygen = 0xf0000000u,
@@ -341,12 +354,66 @@ check_pipeline_stack_callables(void)
 
    /* raygen + intersection + any-hit + one callable */
    assert(hk_rt_pipeline_stack_size(&sizes, 1, false) == 16480);
-   /* 31 callables once a callable calls another */
-   assert(hk_rt_pipeline_stack_size(&sizes, 1, true) == 139360);
+   /* 31 callables once a callable calls another: intersection and any-hit
+    * cannot execute callables, so the deepest outer caller is closest-hit
+    * (raygen + align16(closest_hit) + 16 + 31 * align16(callable)). */
+   assert(hk_rt_pipeline_stack_size(&sizes, 1, true) ==
+          4128 + 4128 + HK_RT_RETURN_RECORD_SIZE + 31 * 4096);
    /* every further level adds a closest-hit frame */
    assert(hk_rt_pipeline_stack_size(&sizes, 3, false) == 16480 + 2 * 4128);
 
-   /* no callable stage, no callable frame */
+   /* Unaligned outer caller raygen (depth 0 and depth 1 with empty hit/miss)
+    * must include align16(raygen) + 16-byte return record. */
+   const struct hk_rt_stack_sizes unaligned_rg = {
+      .raygen = 20,
+      .callable = 32,
+   };
+   assert(hk_rt_pipeline_stack_size(&unaligned_rg, 0, false) == 20 + 32);
+   assert(hk_rt_pipeline_stack_size(&unaligned_rg, 0, true) ==
+          32 + HK_RT_RETURN_RECORD_SIZE + 31 * 32);
+   assert(hk_rt_pipeline_stack_size(&unaligned_rg, 1, true) ==
+          32 + HK_RT_RETURN_RECORD_SIZE + 31 * 32);
+
+   /* Unaligned outer caller closest-hit/miss at depth 1 and depth 3. */
+   const struct hk_rt_stack_sizes unaligned_trace = {
+      .raygen = 20,
+      .closest_hit = 24,
+      .miss = 12,
+      .callable = 32,
+   };
+   assert(hk_rt_pipeline_stack_size(&unaligned_trace, 1, true) ==
+          20 + 32 + HK_RT_RETURN_RECORD_SIZE + 31 * 32);
+   assert(hk_rt_pipeline_stack_size(&unaligned_trace, 3, true) ==
+          20 + 2 * 24 + 32 + HK_RT_RETURN_RECORD_SIZE + 31 * 32);
+
+   /* Per-level 16-byte alignment when callables nest, without inflating
+    * non-nesting callables. */
+   const struct hk_rt_stack_sizes unaligned_call = {
+      .raygen = 16,
+      .callable = 36,
+   };
+   assert(hk_rt_pipeline_stack_size(&unaligned_call, 0, false) == 16 + 36);
+   assert(hk_rt_pipeline_stack_size(&unaligned_call, 0, true) ==
+          16 + HK_RT_RETURN_RECORD_SIZE + 31 * 48);
+
+   /* Zero-scratch raygen still reserves the outer caller's return record. */
+   const struct hk_rt_stack_sizes zero_rg = {
+      .callable = 16,
+   };
+   assert(hk_rt_pipeline_stack_size(&zero_rg, 0, true) ==
+          HK_RT_RETURN_RECORD_SIZE + 31 * 16);
+
+   /* Large intersection + any-hit path still wins when bigger than the
+    * nested callable path. */
+   const struct hk_rt_stack_sizes big_isec = {
+      .raygen = 64,
+      .intersection = 4096,
+      .any_hit = 4096,
+      .callable = 32,
+   };
+   assert(hk_rt_pipeline_stack_size(&big_isec, 1, true) == 64 + 4096 + 4096);
+
+   /* no callable stage, no callable frame or outer-caller overhead */
    const struct hk_rt_stack_sizes no_callable = {.raygen = 64, .miss = 32};
    assert(hk_rt_pipeline_stack_size(&no_callable, 1, false) == 96);
    assert(hk_rt_pipeline_stack_size(&no_callable, 1, true) == 96);

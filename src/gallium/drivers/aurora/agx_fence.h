@@ -20,12 +20,16 @@ struct pipe_fence_handle {
    struct tc_unflushed_batch_token *tc_token;
    uint32_t syncobj;
    bool owns_private_handle;
+   bool is_semaphore;
    bool signaled;
    bool faulted;
 };
 
 int agx_acquire_submit_syncobj(struct agx_screen *screen, uint32_t *handle);
 void agx_recycle_submit_syncobj(struct agx_screen *screen, uint32_t handle);
+int agx_syncobj_wait_retry(int fd, uint32_t *handles, unsigned count,
+                           int64_t timeout, unsigned flags,
+                           uint32_t *first_signaled);
 
 void agx_fence_reference(struct pipe_screen *pscreen,
                          struct pipe_fence_handle **ptr,
@@ -47,9 +51,14 @@ agx_fence_create_unflushed(struct pipe_context *pctx,
 
 void agx_fence_populate(struct agx_context *ctx, struct pipe_fence_handle *f);
 
+struct pipe_fence_handle *agx_semaphore_create(struct pipe_screen *pscreen);
+
 void agx_create_fence_fd(struct pipe_context *pctx,
                          struct pipe_fence_handle **pfence, int fd,
                          enum pipe_fd_type type);
 
 void agx_fence_server_sync(struct pipe_context *pctx,
                            struct pipe_fence_handle *f, uint64_t value);
+
+void agx_fence_server_signal(struct pipe_context *pctx,
+                             struct pipe_fence_handle *f, uint64_t value);

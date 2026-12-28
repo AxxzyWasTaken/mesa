@@ -125,6 +125,9 @@ main(void)
    unsetenv("BRL_FRAME_ANATOMY_DUMP");
    unsetenv("BRL_PRELINK");
    unsetenv("BRL_PRELINK_EXTRA");
+   unsetenv("HK_FS2CS_STATS");
+   unsetenv("HK_FS2CS_STATS_FILE");
+   unsetenv("BRL_RENDER_PACK_STATS");
    const uint64_t env_base = hk_codegen_env_hash();
 
    setenv("AURORA_MESA_DEBUG", "nocompress", 1);
@@ -161,6 +164,19 @@ main(void)
    CHECK(hk_codegen_env_hash() != env_base);
    unsetenv("BRL_FRAME_ANATOMY_DUMP");
    CHECK(hk_codegen_env_hash() == env_base);
+
+   /* Runtime-only *_STATS counters must not split the shader cache. */
+   setenv("HK_FS2CS_STATS", "1", 1);
+   CHECK(hk_codegen_env_hash() == env_base);
+   unsetenv("HK_FS2CS_STATS");
+
+   setenv("HK_FS2CS_STATS_FILE", "/tmp/fs2cs-stats.txt", 1);
+   CHECK(hk_codegen_env_hash() == env_base);
+   unsetenv("HK_FS2CS_STATS_FILE");
+
+   setenv("BRL_RENDER_PACK_STATS", "1", 1);
+   CHECK(hk_codegen_env_hash() == env_base);
+   unsetenv("BRL_RENDER_PACK_STATS");
 
    /* M5 (G17C) cache identity tracks compute resources and drm/aurora
     * COMPUTE_RAY_QUERY (hk_m5_rt_supported) without perturbing the opaque

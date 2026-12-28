@@ -12,8 +12,8 @@
 /* A non-coherent fixture: device-visible bytes change only on publication. */
 static uint8_t *device_map;
 static uint64_t published_size;
-void __wrap_util_flush_range(void *map, size_t size);
-void __wrap_util_flush_range(void *map, size_t size)
+void __wrap_util_flush_inval_range(void *map, size_t size);
+void __wrap_util_flush_inval_range(void *map, size_t size)
 {
    published_size = size;
    if (device_map)

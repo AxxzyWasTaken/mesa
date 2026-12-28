@@ -369,8 +369,8 @@ int main(void)
       uint8_t expected[] = {0x2f,0,0,0x1a,0x2d,0,0xa8,2,0x98,0};
       expected[8] = snorm ? 0x58 : 0x98;
       const struct agx3_normflt_desc d = {
-         .dest_hint = true, .two_lanes = true, .is_16bit = true,
-         .snorm = snorm, .wait_mask = 128,
+         .dest_hint = true, .src_discard = true, .two_lanes = true,
+         .is_16bit = true, .snorm = snorm, .wait_mask = 128,
       };
       if (!agx3_normflt_encode(AGX_ISA_ENCODING_AGX3C, &d, bytes, &length) ||
           length != sizeof(expected) || memcmp(bytes, expected, length)) {

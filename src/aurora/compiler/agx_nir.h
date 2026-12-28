@@ -74,10 +74,13 @@ bool agx_nir_fold_d3d_float_to_int(struct nir_shader *shader);
 bool agx_nir_opt_u8_absdiff(struct nir_shader *shader);
 bool agx_nir_opt_m5_narrow_to_float(struct nir_shader *shader);
 bool agx_nir_opt_popcount_idiom(struct nir_shader *shader);
+bool agx_nir_opt_bitmask_clear_from_isolate(struct nir_shader *shader);
 bool agx_nir_opt_clamped_words(struct nir_shader *shader);
 bool agx_nir_fold_pixel_coord(struct nir_shader *shader);
 bool agx_nir_fold_extract16_bfe(struct nir_shader *shader);
 bool agx_nir_opt_half_bitfield_extract(struct nir_shader *shader);
+bool agx_nir_opt_high_half_extract_to_ushr(struct nir_shader *shader,
+                                           bool agx3b, bool m5, bool g18g);
 bool agx_nir_opt_bypass_packed_byte_extract(struct nir_shader *shader);
 bool agx_nir_opt_narrow_signed_half(struct nir_shader *shader);
 bool agx_nir_cleanup_amul(struct nir_shader *shader);
@@ -90,13 +93,21 @@ bool agx_nir_m5_split_or_selects(struct nir_shader *shader);
 bool agx_nir_shift_amount_zero_or_16(struct nir_def *def, unsigned comp);
 bool agx_nir_opt_select_load(struct nir_shader *shader);
 bool agx_nir_pair_record_loads(struct nir_shader *shader);
+bool agx_nir_opt_selected_gradient(struct nir_shader *shader);
 bool agx_nir_fold_coord_mode(struct nir_shader *shader);
 bool agx_nir_unswitch_wrapped_coords(struct nir_shader *shader);
 bool agx_nir_unswitch_uniform_mode(struct nir_shader *shader);
 bool agx_nir_fuse_sum_addend(struct nir_shader *shader, bool agx3b);
 bool agx_nir_share_linear_sums(struct nir_shader *shader);
+bool agx_nir_opt_shared_reductions(struct nir_shader *shader);
 bool agx_nir_opt_factor_sums(struct nir_shader *shader);
+bool agx_nir_opt_factor_blends(struct nir_shader *shader);
+bool agx_nir_opt_affine_fp(struct nir_shader *shader);
+bool agx_nir_opt_trig_identities(struct nir_shader *shader,
+                                 bool has_native_sinc);
 bool agx_nir_opt_finite_checks(struct nir_shader *shader);
+bool agx_nir_reduce_finite_checks(struct nir_shader *shader,
+                                  bool has_fcmpsel_abs);
 bool agx_nir_opt_conditional_sums(struct nir_shader *shader);
 bool agx_nir_fold_pixel_center(struct nir_shader *shader);
 bool agx_nir_pipeline_link_reads(struct nir_shader *shader);
@@ -105,22 +116,32 @@ bool agx_nir_opt_flatten_loads(struct nir_shader *shader, unsigned limit,
                                unsigned max_loads);
 bool agx_nir_opt_sink_branch_alu(struct nir_shader *shader,
                                  bool keep_light_phi);
+bool agx_has_derivative_in_control_flow(struct nir_shader *nir);
 bool agx_nir_opt_sink_conditional_loads(struct nir_shader *shader);
+bool agx_nir_opt_sink_load_diamonds(struct nir_shader *shader);
 bool agx_nir_dce_unused_scs_loads(struct nir_shader *shader);
 bool agx_nir_opt_merge_loop_exits(struct nir_shader *shader);
 bool agx_nir_opt_merge_nested_early_exits(struct nir_shader *shader);
 bool agx_nir_opt_tail_merge_if(struct nir_shader *shader);
+bool agx_nir_opt_tail_merge_if_ex(struct nir_shader *shader,
+                                  bool normalize_switches);
+bool agx_nir_opt_normalize_switch_cf(struct nir_shader *shader);
 bool agx_nir_opt_tail_merge_loop_pair(struct nir_shader *shader);
+bool agx_nir_opt_factor_switch(struct nir_shader *shader);
 bool agx_nir_opt_hoist_if_common_alu(struct nir_shader *shader);
 bool agx_nir_opt_hoist_if_loads(struct nir_shader *shader);
 bool agx_nir_opt_sink_phi_bcsel(struct nir_shader *shader);
+bool agx_nir_unflatten_wide_selects(struct nir_shader *shader);
 bool agx_nir_hoist_loop_invariant_guard_bits(struct nir_shader *shader);
 bool agx_nir_opt_guard_chains(struct nir_shader *shader);
 bool agx_nir_opt_guard_chains_wide(struct nir_shader *shader);
+bool agx_nir_opt_reuse_guarded_trig(struct nir_shader *shader);
 bool agx_nir_opt_workgroup_origin(struct nir_shader *shader);
 bool agx_nir_opt_workgroup_z_invariant_tex(struct nir_shader *shader);
 bool agx_nir_opt_pack_byte_lut_select(struct nir_shader *shader);
+bool agx_nir_opt_const_lut_select(struct nir_shader *shader);
 bool agx_nir_opt_factor_loop_mac(struct nir_shader *shader);
+bool agx_nir_opt_hoist_loop_affine_scale(struct nir_shader *shader);
 bool agx_nir_opt_uniform_affine_bcsel(struct nir_shader *shader);
 bool agx_nir_opt_affine_iv_sr(struct nir_shader *shader);
 bool agx_nir_opt_affine_iv_sr_for_budget(struct nir_shader *shader,
@@ -135,11 +156,17 @@ bool agx_nir_opt_guard_alu(struct nir_shader *shader);
 /* Invoked by agx_nir_opt_guard_alu(); exported for unit tests. */
 bool agx_nir_opt_dedup_sqrt_rsq(struct nir_shader *shader);
 bool agx_nir_opt_flatten_short_circuit_uniform_loads(struct nir_shader *shader);
+bool agx_nir_opt_sink_frag_sample_uses(struct nir_shader *shader);
 bool agx_nir_opt_sink_loop_sample_uses(struct nir_shader *shader);
 bool agx_nir_opt_hoist_loop_samples(struct nir_shader *shader);
 bool agx_nir_opt_pair_cond_tex(struct nir_shader *shader);
 bool agx_nir_opt_factor_const_mul(struct nir_shader *shader);
 bool agx_nir_opt_hoist_fanin_alu(struct nir_shader *shader);
+bool agx_nir_opt_hoist_fanin_alu_ex(struct nir_shader *shader,
+                                    bool earliest_in_block,
+                                    bool *placed_early_out);
+bool agx_nir_has_pack_disjoint_phi_candidate(struct nir_shader *shader);
+bool agx_nir_opt_pack_disjoint_phis(struct nir_shader *shader);
 bool agx_nir_has_phi_load_candidate(struct nir_shader *shader);
 bool agx_nir_opt_phi_loads(struct nir_shader *shader);
 bool agx_nir_fold_u16_layer(struct nir_shader *shader);
@@ -156,6 +183,7 @@ bool agx_nir_lower_subgroups_m5(struct nir_shader *s, bool native_shuffle_xor,
                                 bool native_float_minmax);
 bool agx_nir_lower_subgroups_for_target(struct nir_shader *s, bool g17p,
                                         bool m5, bool g18g);
+bool agx_nir_opt_convergent_ballot(struct nir_shader *s);
 #ifndef NDEBUG
 bool agx_nir_subgroup_intrinsic_needs_lowering(
    const struct nir_shader *s, const struct nir_intrinsic_instr *intr,
@@ -180,8 +208,8 @@ bool agx_nir_opt_shared_byte_offsets(struct nir_shader *s);
 bool agx_nir_opt_shared_index_reassoc(struct nir_shader *s);
 /* Byte stride of the index immediate of AGX2 I32 lload/lstore (four 32-bit
  * elements per unit). */
-#define G13X_I32_SHARED_INDEX_UNIT_B 16
-bool agx_nir_opt_g13x_shared_offsets(struct nir_shader *s);
+#define AGX_I32_SHARED_INDEX_UNIT_B 16
+bool agx_nir_opt_shared_offsets(struct nir_shader *s);
 bool agx_nir_opt_bitfield_slices(struct nir_shader *s);
 bool agx_nir_opt_redundant_shift_masks(struct nir_shader *shader);
 bool agx_nir_reassociate_loop_invariant_eq(struct nir_shader *shader);
@@ -192,12 +220,22 @@ bool agx_nir_opt_sink_past_loops_for_encoding(struct nir_shader *shader,
 bool agx_nir_opt_sink_past_loops_ex(struct nir_shader *shader,
                                     enum agx_isa_encoding encoding,
                                     bool aggressive);
+bool agx_nir_has_hoist_before_loops_candidate(struct nir_shader *shader);
+bool agx_nir_opt_hoist_before_loops_ex(struct nir_shader *shader,
+                                       enum agx_isa_encoding encoding,
+                                       unsigned *saved_halves_out);
+bool agx_nir_opt_hoist_before_loops(struct nir_shader *shader,
+                                    enum agx_isa_encoding encoding);
 bool agx_nir_opt_sink_to_lca(struct nir_shader *shader);
 bool agx_nir_opt_sink_to_lca_for_encoding(struct nir_shader *shader,
                                           enum agx_isa_encoding encoding);
 bool agx_nir_opt_sink_to_lca_ex(struct nir_shader *shader,
                                 enum agx_isa_encoding encoding,
                                 bool sink_loads);
+bool agx_nir_opt_sink_to_lca_split(struct nir_shader *shader,
+                                   enum agx_isa_encoding encoding,
+                                   bool sink_loads,
+                                   bool split_loop_consts);
 bool agx_nir_opt_licm(struct nir_shader *shader, unsigned budget,
                       bool cap_rt_compute);
 bool agx_nir_opt_licm_for_encoding(struct nir_shader *shader,
@@ -215,6 +253,7 @@ bool agx_nir_opt_const_loop_unroll(struct nir_shader *shader,
                                    unsigned max_factor, unsigned *widest);
 bool agx_nir_lower_fminmax(struct nir_shader *s, bool ftz_only);
 bool agx_nir_lower_fminmax_signed_zero(struct nir_shader *s, bool ftz_only);
+bool agx_nir_lower_g18_ftz_early(struct nir_shader *s);
 bool agx_nir_lower_g18_ftz(struct nir_shader *s);
 bool agx_nir_lower_fp16_rtz(struct nir_shader *s);
 /* As agx_nir_lower_fp16_rtz(); with native_f2f16_rtz, narrow an exact f32
@@ -235,7 +274,13 @@ bool agx_nir_opt_coarse_ubo_bounds_ex(struct nir_shader *s,
                                       uint16_t max_preamble_uniforms,
                                       unsigned *main_instrs_out);
 bool agx_nir_opt_ubo_granule_zero_page(struct nir_shader *s);
+bool agx_nir_opt_ubo_zero_page_implication(struct nir_shader *shader,
+                                           bool soft_fault);
+bool agx_nir_opt_ubo_zero_page_clusters(struct nir_shader *shader);
+bool agx_nir_opt_ubo_zero_page(struct nir_shader *shader, bool soft_fault);
 bool agx_nir_opt_batch_raymarch_tex(struct nir_shader *s, unsigned batch_size);
+bool agx_nir_opt_batch_guarded_txf(struct nir_shader *nir,
+                                   bool allow_multi_self);
 bool agx_nir_opt_16bit_tex_returns(struct nir_shader *nir, bool agx3b, bool m5);
 bool agx_nir_fold_field_offsets(struct nir_shader *s);
 bool agx_nir_share_bounds(struct nir_shader *s, bool size_below_u32_max);
@@ -243,6 +288,7 @@ bool agx_nir_subsume_dom_ubo_bounds(struct nir_shader *s, bool soft_fault);
 bool agx_nir_lower_atomics(struct nir_shader *s, bool native_fadd);
 bool agx_nir_lower_atomics_ex(struct nir_shader *s, bool native_fadd,
                               bool hw_ftz_fp32);
+bool agx_nir_opt_divergent_atomics(struct nir_shader *shader);
 bool agx_nir_lower_shared_atomic64(struct nir_shader *s);
 bool agx_nir_lower_shared_atomic64_ex(struct nir_shader *s,
                                       uint32_t overflow_root_offset);
@@ -256,6 +302,8 @@ bool agx_nir_opt_canonical_minmax(struct nir_shader *s);
 bool agx_nir_opt_fminmax_neg(struct nir_shader *s);
 bool agx_nir_opt_fmulz_abs_min(struct nir_shader *s);
 bool agx_nir_opt_abs_minmax_compare(struct nir_shader *s);
+bool agx_nir_opt_factor_offset_minmax(struct nir_shader *s);
+bool agx_nir_opt_run_length_threshold(struct nir_shader *s);
 bool agx_nir_lower_fdiv(struct nir_shader *s);
 bool agx_nir_lower_fdiv_late(struct nir_shader *s);
 bool agx_nir_lower_log(struct nir_shader *s);
@@ -281,6 +329,8 @@ bool agx_nir_lower_g17p_texture_early(struct nir_shader *s,
 /* For a driver that describes every sampled 2D view as a 2D array (hk): 2D
  * operations sample layer 0 of one. */
 bool agx_nir_lower_g17p_2d_to_array(struct nir_shader *s);
+bool agx_nir_pack_uniform_levels_ex(struct nir_shader *s,
+                                    bool allow_half_stores);
 bool agx_nir_pack_uniform_levels(struct nir_shader *s);
 bool agx_nir_lower_agx3d_texture_early(struct nir_shader *s,
                                       bool support_lod_bias,
@@ -317,15 +367,21 @@ bool agx_nir_lower_texture(struct nir_shader *s);
  * let Borealis switch to a long-texel twin if one is described later. Gallium
  * never creates such a view. */
 #define AGX_NIR_TEXTURE_NO_LONG_BUFFER (1u << 12)
+/* Unbound pages of sparse residency buffers are left unmapped under hardware
+ * soft faults, so ordinary texel-buffer reads soft-fault to zero without
+ * software masking (sparse_buffer_residency = false), while storage texel
+ * buffer stores and atomics still guard unmapped pages so dropped writes
+ * cannot linger in cache for subsequent reads. */
+#define AGX_NIR_TEXTURE_SPARSE_BUFFER_STORES (1u << 13)
 bool agx_nir_lower_texture_for_generation(struct nir_shader *s, unsigned generation);
-/* robust_formatless_images: formatless image loads have not been lowered for
- * view-bounds robustness and require it. */
+/* robust_texel_fetch: texel fetches must be bounded to the view, in software
+ * unless AGX_NIR_TEXTURE_HW_TXF_BOUNDS says the hardware does it. */
 /* sparse_buffer_residency: ordinary texel-buffer reads must consult the
  * software sparse residency map, because the descriptor names the primary
  * mapping rather than the read-only shadow (hk_buffer_view.c). */
 bool agx_nir_lower_texture_with_buffer_metadata(struct nir_shader *s,
                                                unsigned generation,
-                                               bool robust_formatless_images,
+                                               bool robust_texel_fetch,
                                                uint64_t sparse_ro_offset,
                                                bool sparse_buffer_residency);
 struct nir_builder;
@@ -344,6 +400,8 @@ bool agx_nir_needs_texture_crawl(struct nir_instr *instr);
 /* Local arrays larger than this many bytes are lowered to scratch memory by
  * agx_preprocess_nir(); smaller ones become csel ladders. */
 #define AGX_SCRATCH_ARRAY_THRESHOLD_B 256
+
+bool agx_nir_opt_readonly_array_copies(struct nir_shader *nir);
 
 /* The step of agx_preprocess_nir() that does so, for passes that add such
  * arrays after it: the backend cannot take a variable with an indirect index.
@@ -528,6 +586,7 @@ struct agx_g18g_table_binding {
    struct agx_g18g_table_entry samplers[AGX_G18G_TABLE_MAX_SAMPLERS - 1];
 };
 bool agx_nir_lower_g18g_combined_tables(struct nir_shader *shader,
+                                        uint8_t static_set_mask,
                                         struct agx_g18g_table_binding *binding);
 
 /* Lower Gallium's exact write-only scalar-integer image state to native
@@ -570,19 +629,22 @@ bool agx_nir_cmat_supported(struct nir_shader *s);
 /* One reusable exchange buffer, including the compact reduction path. */
 #define AGX_CMAT_WG_SHARED_BYTES 8192
 bool agx_nir_lower_cmat_dimensions(struct nir_shader *s, unsigned *sg_m,
-                                   unsigned *sg_n, bool *pairing, bool allow_pairing);
+                                   unsigned *sg_n, bool *pairing,
+                                   bool allow_pairing, bool robust_ssbo);
 bool agx_nir_lower_cmat_tensor(struct nir_shader *s, bool pairing,
                                unsigned wg_sg_m, unsigned wg_sg_n,
                                bool use_tiled16);
 bool agx_nir_lower_cmat_flexible(struct nir_shader *s, bool *pairing,
-                                 bool allow_pairing);
+                                 bool allow_pairing, bool robust_ssbo);
 
 bool agx_nir_lower_texture_early_with_2d_robustness(struct nir_shader *s,
                                                     bool support_lod_bias,
                                                     bool lower_2d_robustness);
 
 bool agx_nir_opt_shared_tree_reduce(struct nir_shader *shader);
+bool agx_nir_opt_shared_tree_reduce_int(struct nir_shader *shader);
 bool agx_nir_opt_shared_var_tree_reduce(struct nir_shader *shader);
+bool agx_nir_opt_shared_var_tree_reduce_int(struct nir_shader *shader);
 bool agx_nir_opt_shared_flat_reduce(struct nir_shader *shader);
 bool agx_nir_opt_sink_single_lane_select(struct nir_shader *shader);
 
@@ -597,7 +659,11 @@ bool agx_nir_opt_u8x4_hsum(struct nir_shader *shader);
 bool agx_nir_opt_uniform_stride_chains(struct nir_shader *shader,
                                        bool no_textures);
 bool agx_nir_opt_unswitch_affine_bounds(struct nir_shader *shader);
+bool agx_nir_opt_unswitch_affine_clamps(struct nir_shader *shader);
+bool agx_nir_opt_unswitch_block_clamps(struct nir_shader *shader);
 bool agx_nir_shrink_memory_loads(struct nir_shader *nir, bool byte_offsets);
+bool agx_nir_shrink_memory_loads_ex(struct nir_shader *nir, bool byte_offsets,
+                                    bool preserve_shared);
 
 bool agx_nir_merge_global_words(struct nir_shader *shader);
 bool agx_nir_merge_global_words_ex(struct nir_shader *shader,
@@ -628,6 +694,9 @@ bool agx_nir_reassoc_const_offsets(struct nir_shader *shader);
 bool agx_nir_fold_aligned_masks(struct nir_shader *shader);
 bool agx_nir_guard_uniform_blend(struct nir_shader *shader);
 bool agx_nir_opt_guard_mix(struct nir_shader *shader);
+bool agx_nir_opt_guard_zero_blend(struct nir_shader *shader);
+bool agx_nir_opt_guard_zero_product(struct nir_shader *shader);
+bool agx_nir_opt_preamble_flag_ifs(struct nir_shader *shader);
 bool agx_nir_join_volume_writes(struct nir_shader *shader);
 bool agx_nir_opt_shared_tile_bounds(struct nir_shader *shader);
 bool agx_nir_opt_guard_selected_loads(struct nir_shader *shader);
@@ -651,7 +720,16 @@ bool agx_nir_opt_workgroup_tex_tile(struct nir_shader *shader);
 bool agx_nir_clamp_unorm16_unit_z(struct nir_shader *shader);
 bool agx_nir_opt_log_sqrt(struct nir_shader *shader);
 bool agx_nir_opt_sink_varyings(struct nir_shader *shader, bool is_agx3);
+bool agx_nir_opt_coarse_dynamic_bounds(struct nir_shader *shader,
+                                       bool fold_byte_offsets);
+bool agx_nir_opt_divergent_record_bounds(struct nir_shader *shader,
+                                         bool fold_byte_offsets);
+bool agx_nir_opt_divergent_record_bounds_ex(struct nir_shader *shader,
+                                            bool fold_byte_offsets,
+                                            unsigned max_records);
 bool agx_nir_opt_sqrt_threshold_guards(struct nir_shader *shader,
                                        bool allow_preamble,
                                        unsigned max_preamble_halves,
                                        uint16_t *push_count);
+bool agx_nir_opt_narrow_widening_phis(struct nir_shader *shader,
+                                      bool allow_float);

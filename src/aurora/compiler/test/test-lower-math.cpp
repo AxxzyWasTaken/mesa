@@ -343,6 +343,28 @@ TEST_F(LowerMathTest, AppShaderUnmarkedTrigStaysStock)
    EXPECT_EQ(count_alu(nir_op_fsin), 1u);
 }
 
+TEST_F(LowerMathTest, InternalAppMathUsesAppLowering)
+{
+   /* Driver-synthesized shaders around application code (info.internal = true,
+    * info.app_math_agx = true) must take the application FP32 math path
+    * instead of software IEEE div_rn / soft_log2 / Payne-Hanek trig. */
+   b.shader->info.internal = true;
+   b.shader->info.app_math_agx = true;
+   nir_def *a = nir_undef(&b, 1, 32);
+   nir_def *d = nir_undef(&b, 1, 32);
+   nir_fdiv(&b, a, d);
+   nir_flog2(&b, a);
+   nir_fsin(&b, a);
+
+   ASSERT_TRUE(agx_nir_lower_fdiv(b.shader));
+   EXPECT_EQ(count_alu(nir_op_fdiv), 0u);
+   EXPECT_EQ(count_alu(nir_op_frcp), 1u);
+   EXPECT_EQ(count_alu(nir_op_fmul), 1u);
+   EXPECT_EQ(count_alu(nir_op_flog2), 1u);
+   EXPECT_FALSE(agx_nir_lower_sincos(b.shader));
+   EXPECT_EQ(count_alu(nir_op_fsin), 1u);
+}
+
 TEST_F(LowerMathTest, DivPreserveModeLowersEmittedMul)
 {
    /* The a * frcp(d) rewrite runs before denorm-preserve lowering, the
@@ -401,8 +423,9 @@ TEST_F(LowerMathTest, DivFallbackKeepsFpMathCtrl)
  * Only the compensated cosine subtraction needs FMAs on the shorter path.
  */
 static void
-check_first_quadrant(float factor, float cap, bool shortened, bool swap = false,
-                     bool sqrt_input = true, bool g18g = false, unsigned mode = 0)
+check_first_quadrant_with(void (*preprocess)(nir_shader *), float factor,
+                          float cap, bool shortened, bool swap = false,
+                          bool sqrt_input = true, unsigned mode = 0)
 {
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options, "first quadrant");
@@ -420,10 +443,7 @@ check_first_quadrant(float factor, float cap, bool shortened, bool swap = false,
    nir_def *s = nir_fsin(&b, x), *c = nir_fcos(&b, x);
    nir_store_global(&b, nir_vec2(&b, s, c), nir_imm_int64(&b, 0x1000),
                     .align_mul = 4);
-   if (g18g)
-      agx_preprocess_nir_g18g(b.shader);
-   else
-      agx_preprocess_nir_m5(b.shader);
+   preprocess(b.shader);
 
    unsigned fmas = 0, sincs = 0;
    nir_foreach_function_impl(impl, b.shader) {
@@ -444,6 +464,21 @@ check_first_quadrant(float factor, float cap, bool shortened, bool swap = false,
    else
       EXPECT_GE(fmas, 4u);
    ralloc_free(b.shader);
+}
+
+static void
+check_first_quadrant(float factor, float cap, bool shortened, bool swap = false,
+                     bool sqrt_input = true, bool g18g = false, unsigned mode = 0)
+{
+   if (g18g) {
+      check_first_quadrant_with(agx_preprocess_nir_g18g, factor, cap,
+                                shortened, swap, sqrt_input, mode);
+      return;
+   }
+   check_first_quadrant_with(agx_preprocess_nir_g17p, factor, cap, shortened,
+                             swap, sqrt_input, mode);
+   check_first_quadrant_with(agx_preprocess_nir_m5, factor, cap, shortened,
+                             swap, sqrt_input, mode);
 }
 
 TEST(LowerMath, FirstQuadrantCappedRoot)

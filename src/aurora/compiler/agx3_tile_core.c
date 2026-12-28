@@ -395,8 +395,9 @@ agx3_tile_store_f13(enum agx_isa_encoding enc, uint16_t data,
 bool
 agx3_tile_store_explicit(enum agx_isa_encoding enc, uint16_t data,
                          enum agx3_tile_width width, uint8_t chan_mask,
-                         uint16_t tile_off, uint16_t coords, bool last,
-                         uint8_t out[AGX3_TILE_MAX_LENGTH], uint8_t *len)
+                         uint16_t tile_off, uint16_t coords, bool last_use,
+                         bool last, uint8_t out[AGX3_TILE_MAX_LENGTH],
+                         uint8_t *len)
 {
    if (out == NULL || len == NULL ||
        ranges_overlap(out, AGX3_TILE_MAX_LENGTH, len, sizeof(*len)))
@@ -412,15 +413,17 @@ agx3_tile_store_explicit(enum agx_isa_encoding enc, uint16_t data,
        (coords & 1) || tile_off > UINT8_MAX)
       return false;
 
-   /* f30 names the coordinate halves; f41 releases the imageblock write
-    * transaction after the last store. The rest is the fragment store's
-    * whole-pixel form without its implicit-pixel fields. */
-   const struct agx3_field_kv base[] = {KV(9, 2),  KV(13, 1), KV(37, 2),
-                                        KV(38, 1), KV(43, 1), KV(51, 1),
-                                        KV(52, 1), KV(65, 1), KV(66, 1)};
+   /* f13 is the payload's last-use bit, as in the fragment store. f30 names
+    * the coordinate halves; f41 releases the imageblock write transaction
+    * after the last store. The rest is the fragment store's whole-pixel form
+    * without its implicit-pixel fields. */
+   const struct agx3_field_kv base[] = {KV(9, 2),  KV(37, 2), KV(38, 1),
+                                        KV(43, 1), KV(51, 1), KV(52, 1),
+                                        KV(65, 1), KV(66, 1)};
    const struct agx3_field_kv ov[] = {
-      KV(2, data),     KV(10, width), KV(26, chan_mask),
-      KV(57, tile_off), KV(30, coords), KV(41, last),
+      KV(2, data),       KV(10, width),  KV(13, last_use),
+      KV(26, chan_mask), KV(30, coords), KV(41, last),
+      KV(57, tile_off),
    };
    return compose_tile_staged(enc, AGX3_MN_lstcol, 0, base,
                               AGX_MRT_ARRAY_SIZE(base), ov,
@@ -472,6 +475,7 @@ agx3_block_store_compute(enum agx_isa_encoding enc,
    if (!is_b(enc) || desc.lane_class < 0 || desc.lane_class > 3 ||
        desc.x >= 192 || desc.y >= 192 || (desc.x & 1) || (desc.y & 1) ||
        (desc.base_uniform & 3) || desc.base_uniform >= 512 ||
+       desc.tile_offset > UINT8_MAX || (desc.tile_offset & 3u) != 0 ||
        (desc.index_kill &&
         desc.index_kind != AGX3_BLOCK_STORE_INDEX_REGISTER) ||
        (desc.index_kind == AGX3_BLOCK_STORE_INDEX_UNIFORM &&
@@ -483,11 +487,11 @@ agx3_block_store_compute(enum agx_isa_encoding enc,
    uint8_t staged[AGX3_BLOCK_STORE_MAX_LENGTH] = {0};
    size_t staged_len = 0;
 
-   /* Staging halves 4..5: the imageblock byte offset and the layer, both the
-    * immediate zero of a single-layer tile at the imageblock's start. */
+   /* Staging halves 4..5: the imageblock byte offset (8-bit immediate f15)
+    * and the layer (immediate zero) of a single-layer 2D tile. */
    const struct agx3_field_kv pack[] = {
-      KV(5, 4),  KV(9, 5),  KV(10, 2), KV(12, 1), KV(23, 1),
-      KV(24, 1), KV(37, 1), KV(38, 1), KV(51, 1), KV(52, 2),
+      KV(5, 4),  KV(9, 5),  KV(10, 2), KV(12, 1), KV(15, desc.tile_offset),
+      KV(23, 1), KV(24, 1), KV(37, 1), KV(38, 1), KV(51, 1), KV(52, 2),
       KV(74, 8), KV(75, 16), KV(76, 7), KV(77, 24),
    };
    if (!block_store_append(staged, &staged_len, AGX3_MN_pack_imgwir, pack,

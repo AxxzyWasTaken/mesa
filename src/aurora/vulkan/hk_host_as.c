@@ -493,7 +493,7 @@ hk_host_as_stage_geometries(uint32_t count,
       if (size && (!map || !hk_host_as_va_span_valid(va, size)))
          return false;
       if (size && util_has_cache_ops())
-         util_flush_range(map, (size_t)size);
+         util_flush_inval_range(map, (size_t)size);
       return true;
    }
 
@@ -528,6 +528,6 @@ hk_host_as_stage_geometries(uint32_t count,
     * upload pools. Publish all staged vertices, AABBs and instance records
     * before the internal queue can launch the device builder. */
    if (size && util_has_cache_ops())
-      util_flush_range(map, (size_t)size);
+      util_flush_inval_range(map, (size_t)size);
    return true;
 }

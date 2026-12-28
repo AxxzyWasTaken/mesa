@@ -846,6 +846,82 @@ test_patchable_mask_isolation(void)
    return true;
 }
 
+static bool
+test_base_groups_and_long_ldimm(void)
+{
+   static const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17S};
+   /* Four nearby ranges (< 32 KiB apart): ranges 0 and 2 belong to group 1
+    * (e.g. two spans of one UBO), ranges 1 and 3 belong to group 2 (e.g. two
+    * spans of push constants). */
+   const struct agx3_ioto_uniform_range ranges[] = {
+      {.start_halfs = 0, .size_halfs = 8, .address = UINT64_C(0x1000010000)},
+      {.start_halfs = 8, .size_halfs = 8, .address = UINT64_C(0x1000010040)},
+      {.start_halfs = 16, .size_halfs = 8, .address = UINT64_C(0x1000010080)},
+      {.start_halfs = 24, .size_halfs = 8, .address = UINT64_C(0x10000100c0)},
+   };
+   const uint8_t groups[] = {1, 2, 1, 2};
+
+   for (size_t c = 0; c < ARRAY_SIZE(chips); ++c) {
+      struct {
+         uint8_t body[4096];
+         struct agx_ioto_inflight_load loads[64];
+         struct agx_ioto_inflight_load sort[64];
+         struct agx_ioto_load_cache_entry cache[64];
+         struct agx_ioto_load_relocation relocs[32];
+      } f;
+      size_t reloc_grp = 0, written_grp = 0, copy_grp = 0;
+      struct agx3_ioto_uniform_program_workspace ws = {
+         .body = f.body, .body_capacity = sizeof(f.body),
+         .loads = f.loads, .load_capacity = ARRAY_SIZE(f.loads),
+         .sort = f.sort, .sort_capacity = ARRAY_SIZE(f.sort),
+         .cache = f.cache, .cache_capacity = ARRAY_SIZE(f.cache),
+         .relocations = f.relocs, .relocation_capacity = ARRAY_SIZE(f.relocs),
+         .relocation_count = &reloc_grp,
+      };
+
+      /* Compact grouped mode: exactly 2 bases (one per group), short_hi
+       * allowed since hi = 0x10 < 128. */
+      struct agx3_ioto_uniform_program_desc d_grp = {
+         .ranges = ranges,
+         .range_count = ARRAY_SIZE(ranges),
+         .base_groups = groups,
+      };
+      CHECK(agx3_ioto_uniform_program_body_generate(
+         chips[c], &d_grp, ws, &written_grp, &copy_grp));
+      CHECK(reloc_grp == 2);
+      CHECK(f.relocs[0].range_index == 0 && f.relocs[1].range_index == 1);
+      CHECK(f.relocs[0].high_length == 2 && f.relocs[1].high_length == 2);
+
+      /* long_ldimm + base_groups: still 2 bases (keeps intra-group sharing!),
+       * but both low and high LDIMMs are full 8-byte unconstrained forms. */
+      size_t reloc_long = 0, written_long = 0, copy_long = 0;
+      ws.relocation_count = &reloc_long;
+      struct agx3_ioto_uniform_program_desc d_long = d_grp;
+      d_long.long_ldimm = true;
+      CHECK(agx3_ioto_uniform_program_body_generate(
+         chips[c], &d_long, ws, &written_long, &copy_long));
+      CHECK(reloc_long == 2);
+      CHECK(f.relocs[0].range_index == 0 && f.relocs[1].range_index == 1);
+      CHECK(f.relocs[0].low_length == 8 && f.relocs[0].high_length == 8);
+      CHECK(f.relocs[1].low_length == 8 && f.relocs[1].high_length == 8);
+      CHECK(written_long > written_grp);
+
+      /* Strictly smaller than full patchable (which emits 4 bases). */
+      size_t reloc_patch = 0, written_patch = 0, copy_patch = 0;
+      ws.relocation_count = &reloc_patch;
+      struct agx3_ioto_uniform_program_desc d_patch = {
+         .ranges = ranges,
+         .range_count = ARRAY_SIZE(ranges),
+         .patchable = true,
+      };
+      CHECK(agx3_ioto_uniform_program_body_generate(
+         chips[c], &d_patch, ws, &written_patch, &copy_patch));
+      CHECK(reloc_patch == 4);
+      CHECK(written_long < written_patch);
+   }
+   return true;
+}
+
 int
 main(void)
 {
@@ -855,7 +931,8 @@ main(void)
        !test_cprog_publication() || !test_cprog_publication_refusals() ||
        !test_cprog_rollover() || !test_cprog_program_body() ||
        !test_relocation_aliasing_and_overflow() ||
-       !test_patchable_mask_isolation())
+       !test_patchable_mask_isolation() ||
+       !test_base_groups_and_long_ldimm())
       return 1;
 
    printf("agx3_ioto_uniform_program: %u checks passed\n", checks);

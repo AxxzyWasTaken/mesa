@@ -4,12 +4,12 @@
  *
  * Verify the precompiled in-place decompression and fast-clear kernels
  * (libagx_agx3_decompress, libagx_reset_compression_metadata,
- * libagx_fast_clear) of HAL200 (G15/G16G/G17P) and HAL300/Gen10 (M5 g17g and
- * M6 g18g), hk_g17p_decompress_pack_mode(),
- * hk_g17p_decompress_image_type_supported(), Gen9 compressed texture
- * descriptor packing across all admitted colour formats and shapes, and the
- * Gen10 descriptor and 16x8 metadata tile of the single-sample 16-byte M5
- * spill.
+ * libagx_agx3_reset_compression_metadata, libagx_fast_clear) of HAL200
+ * (G15/G16G/G17P) and HAL300/Gen10 (M5 g17g and M6 g18g),
+ * hk_g17p_decompress_pack_mode(), hk_g17p_decompress_image_type_supported(),
+ * Gen9 compressed texture descriptor packing across all admitted colour formats
+ * and shapes, and the Gen10 descriptor and 16x8 metadata tile of the
+ * single-sample 16-byte M5 spill.
  */
 #include "aurora/compiler/agx_compile.h"
 #include "aurora/layout/layout.h"
@@ -79,8 +79,13 @@ check_r11_packed_subtiles(void)
       {0x7f7f7f7f7f7f7f27ull,
        {AGX3_R11_SUBTILE_NO_RAW, 40, 168, 296, 424, 552, 680, 808}},
       {0x7f7f27037f7f0300ull,
-       {AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW, 5, 133,
-        AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW, 305, 433}},
+       {AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW, 4, 132,
+        AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW, 304, 432}},
+      /* The last rows of an image, as M5 stores them. */
+      {0x00000000007f007aull,
+       {AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW, 123,
+        AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW,
+        AGX3_R11_SUBTILE_NO_RAW, AGX3_R11_SUBTILE_NO_RAW}},
    };
 
    for (unsigned y = 0; y < 16; ++y) {
@@ -191,6 +196,25 @@ main(void)
          check_kernel(libagx_g18g[prog], "libagx_agx3_decompress (g18g)");
          assert(libagx_g13g[prog] == NULL);
          assert(libagx_g13x[prog] == NULL);
+      }
+   }
+
+   /* Only the targets where fragment shaders can miss a plain write of the
+    * metadata need the reset that samples each tile first. */
+   for (unsigned s = 0; s < 3; ++s) {
+      for (unsigned layered = 0; layered < 2; ++layered) {
+         const unsigned prog =
+            LIBAGX_AGX3_RESET_COMPRESSION_METADATA(s, layered);
+         check_kernel(libagx_g17g[prog],
+                      "libagx_agx3_reset_compression_metadata (g17g)");
+         check_kernel(libagx_g18g[prog],
+                      "libagx_agx3_reset_compression_metadata (g18g)");
+         assert(libagx_g13g[prog] == NULL);
+         assert(libagx_g13x[prog] == NULL);
+         assert(libagx_g15g[prog] == NULL);
+         assert(libagx_g15s[prog] == NULL);
+         assert(libagx_g16g[prog] == NULL);
+         assert(libagx_g17p[prog] == NULL);
       }
    }
 

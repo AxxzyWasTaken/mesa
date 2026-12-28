@@ -12,6 +12,7 @@
 #include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_device.h"
 #include "util/cache_ops.h"
+#include "util/u_dynarray.h"
 
 #include "vk_command_pool.h"
 
@@ -36,6 +37,11 @@
 #define HK_CMD_POOL_RESET_WARM_BO_MAX_HIGH_RAM         16u
 #define HK_CMD_POOL_RESET_WARM_SMALL_SPAN_MAX_HIGH_RAM 64u
 #define HK_CMD_POOL_RESET_WARM_STREAM_SPAN_MAX_HIGH_RAM 16u
+
+/* Free lists of pool-owned allocations larger than HK_CMD_BO_SIZE, one per
+ * power of two from 2^17 (HK_CMD_BO_SIZE) to 2^32. */
+#define HK_CMD_LARGE_BUCKET_MIN 17
+#define HK_CMD_LARGE_BUCKETS (32 - HK_CMD_LARGE_BUCKET_MIN + 1)
 
 /* A recording with no recycled BO starts each uploader on a span of a shared
  * slab: one tile upload writes under 8 KiB in total, and a whole BO per
@@ -357,7 +363,6 @@ struct hk_cmd_pool {
    /** Recyclable push-descriptor staging buffers (16 KiB each). */
    struct hk_push_descriptor_set *free_push_sets[HK_CMD_POOL_PUSH_SET_CACHE_MAX];
    uint32_t num_free_push_sets;
-
    /* Two CPU-only uniform schedules, one each for mesh and object/task.
     * Externally synchronized with command recording on this pool. */
    struct agx3_g17g_mesh_body_cache *mesh_bodies;
@@ -368,6 +373,11 @@ struct hk_cmd_pool {
     * in this pool, so hk_destroy_cmd_buffer() does not repeat per-buffer
     * queue scans. */
    bool submissions_quiesced;
+
+   /** Idle large allocations (hk_cmd_pool_alloc_large_bo()), linked by
+    * agx_bo::bucket_link under hk_device::cmd_bos.lock, by floor(log2(size)).
+    */
+   struct list_head free_large_bos[HK_CMD_LARGE_BUCKETS];
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_cmd_pool, vk.base, VkCommandPool,
@@ -386,6 +396,13 @@ VkResult hk_cmd_pool_alloc_bo(struct hk_cmd_pool *pool,
 void hk_cmd_pool_free_bo_list(struct hk_cmd_pool *pool,
                               enum hk_cmd_bo_type type,
                               struct list_head *bos);
+struct agx_bo *hk_cmd_pool_take_large_bo(struct hk_cmd_pool *pool,
+                                         size_t size, uint32_t flags);
+struct agx_bo *hk_cmd_pool_alloc_large_bo(struct hk_cmd_pool *pool,
+                                          size_t size, uint32_t flags);
+void hk_cmd_pool_free_large_bos(struct hk_cmd_pool *pool,
+                                struct util_dynarray *bos);
+bool hk_device_evict_cmd_large_bos(struct hk_device *dev);
 VkResult hk_cmd_pool_alloc_bo_span(struct hk_cmd_pool *pool,
                                    enum hk_cmd_bo_type type, uint32_t size,
                                    struct hk_cmd_bo **bo_out);
@@ -432,7 +449,8 @@ void hk_device_finish_cmd_bos(struct hk_device *dev);
  * - Application command recordings follow Vulkan lifetime rules while the
  *   device is healthy; when a device is lost (or its VM reports a kernel
  *   error), hk_cmd_pending_retain_lost() keeps their BOs and spans out of
- *   reuse lists and BO caches until device destruction. */
+ *   reuse lists and BO caches until device destruction, unless recording
+ *   began after the loss. */
 struct agx_bo;
 struct hk_cmd_buffer;
 struct hk_cmd_pending;

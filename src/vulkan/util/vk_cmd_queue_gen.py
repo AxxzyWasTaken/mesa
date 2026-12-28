@@ -511,7 +511,9 @@ vk_cmd_enqueue_unless_primary_${c.name}(${c.decl_params()})
 {
     VK_FROM_HANDLE(vk_command_buffer, cmd_buffer, commandBuffer);
 
-   if (cmd_buffer->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+   if (cmd_buffer->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+       (likely(!cmd_buffer->defer_cmd) ||
+        !cmd_buffer->defer_cmd(cmd_buffer, ${to_enum_name(c.name)}))) {
       const struct vk_device_dispatch_table *disp =
          cmd_buffer->base.device->command_dispatch_table;
 

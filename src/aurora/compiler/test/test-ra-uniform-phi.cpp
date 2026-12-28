@@ -8,6 +8,10 @@
 #include "agx3_copy_core.h"
 #include "agx_test.h"
 #include "agx_test_check.h"
+extern "C" {
+#include "agx3_transcode.h"
+#include "aurora/isa/disasm.h"
+}
 
 /* A phi reading the uniform file becomes a move from it on that edge. On G17P
  * the 16-bit uniform copy names only the lower 128 halves, so the phi must be
@@ -281,8 +285,9 @@ TEST(RAUniformPhi, HalfPhiFromUniformMayUseTheUpperFile)
    ralloc_free(mem);
 }
 
-/* G18G keeps its seven-bit uniform copy destination bound at both widths. */
-TEST(RAUniformPhi, G18GUniformPhiStaysLow)
+/* G18G (AGX3D) uniform copies reach the full 256-half file via copy.ep0/ep1
+ * at both 16-bit and 32-bit widths. */
+TEST(RAUniformPhi, G18GUniformPhiMayUseTheUpperFile)
 {
    for (enum agx_size size : {AGX_SIZE_16, AGX_SIZE_32}) {
       void *mem = ralloc_context(NULL);
@@ -295,7 +300,7 @@ TEST(RAUniformPhi, G18GUniformPhiStaysLow)
 
       const int dest = highest_uniform_move(ctx, size);
       ASSERT_GE(dest, 0) << "the phi's edge copy";
-      EXPECT_LT(dest, (int)AGX3_COPY_REG16_DEST_HALVES);
+      EXPECT_GE(dest, (int)AGX3_COPY_REG16_DEST_HALVES);
       ralloc_free(mem);
    }
 }
@@ -576,52 +581,108 @@ TEST(RAUniformPhi, G18GImageLoadCoordsUse128HalfBank)
    ralloc_free(mem);
 }
 
-/* G18G TEXTURE_SAMPLE direct coordinates must still stay within the 64-half
- * bank (base <= 60) even when live values fill more than 64 halves. */
+/* On G18G, only unsplit direct-coordinate samples (immediate-descriptor 2D
+ * constant-bias) must stay within the 64-half direct bank (base <= 60, 4-half
+ * aligned) under > 64 live halves. Unsplit 2D_ARRAY stays < 128 (7-bit
+ * PACK_SMPIR layer), while unsplit 2D LOD_MIN stages via wide COPY across the
+ * full 256-half file. */
 TEST(RAUniformPhi, G18GTextureSampleCoordsStayBelow64)
 {
-   void *mem = ralloc_context(NULL);
-   agx_builder *b = agx_test_builder(mem);
-   agx_shader_key key = {};
-   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
-   b->shader->key = &key;
-   b->shader->stage = MESA_SHADER_COMPUTE;
-   b->shader->nir = rzalloc(mem, nir_shader);
-   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   /* 1. Direct-coord immediate-descriptor 2D AUTO_LOD_BIAS stays <= 64. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->nir = rzalloc(mem, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_FRAGMENT;
 
-   agx_index seed = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
-   agx_index live[40];
-   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
-      live[i] = agx_iadd(b, seed, agx_immediate(i + 1), 0);
+      agx_index seed = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index live[40];
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         live[i] = agx_iadd(b, seed, agx_immediate(i + 1), 0);
 
-   agx_index x = agx_iadd(b, seed, agx_immediate(100), 0);
-   agx_index y = agx_iadd(b, seed, agx_immediate(101), 0);
-   agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
-   agx_instr *col = agx_collect_to(b, coord, 2);
-   col->src[0] = x;
-   col->src[1] = y;
-   agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
-   agx_instr *S = agx_texture_sample_to(
-      b, dst, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
-      agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 15,
-      false, false, false, AGX_GATHER_NONE, false);
-   S->mask = 15;
-   agx_unit_test(b, dst);
-   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
-      agx_unit_test(b, live[i]);
+      agx_index x = agx_iadd(b, seed, agx_immediate(100), 0);
+      agx_index y = agx_iadd(b, seed, agx_immediate(101), 0);
+      agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = x;
+      col->src[1] = y;
+      agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *S = agx_texture_sample_to(
+         b, dst, coord, agx_immediate(0x3c00), agx_immediate(0),
+         agx_immediate(0), agx_immediate(0), agx_null(), AGX_DIM_2D,
+         AGX_LOD_MODE_AUTO_LOD_BIAS, 15, false, false, false, AGX_GATHER_NONE,
+         false);
+      S->mask = 15;
+      agx_unit_test(b, dst);
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         agx_unit_test(b, live[i]);
 
-   agx_ra(b->shader);
-   ASSERT_FALSE(b->shader->ra_failed);
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
 
-   unsigned samples = 0;
-   agx_foreach_instr_global(b->shader, I) {
-      if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
-         EXPECT_LE(I->src[0].value + 4u, 64u);
-         samples++;
+      unsigned samples = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+            EXPECT_LE(I->src[0].value + 4u, 64u);
+            EXPECT_EQ(I->src[0].value & 3u, 0u);
+            samples++;
+         }
       }
+      EXPECT_EQ(samples, 1u);
+      ralloc_free(mem);
    }
-   EXPECT_EQ(samples, 1u);
-   ralloc_free(mem);
+
+   /* 2. Staged 2D LOD_MIN is not pinned <= 64 and stays within the 256-half
+    *    file without spilling even when > 64 halves are live across it. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      b->shader->nir = rzalloc(mem, nir_shader);
+      b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+      agx_index seed = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+      agx_index live[40];
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         live[i] = agx_iadd(b, seed, agx_immediate(i + 1), 0);
+
+      agx_index x = agx_iadd(b, seed, agx_immediate(100), 0);
+      agx_index y = agx_iadd(b, seed, agx_immediate(101), 0);
+      agx_index coord = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coord, 2);
+      col->src[0] = x;
+      col->src[1] = y;
+      agx_index dst = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *S = agx_texture_sample_to(
+         b, dst, coord, agx_immediate(0), agx_immediate(0), agx_immediate(0),
+         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN, 15,
+         false, false, false, AGX_GATHER_NONE, false);
+      S->mask = 15;
+      agx_unit_test(b, dst);
+      for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+         agx_unit_test(b, live[i]);
+
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+
+      unsigned samples = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op == AGX_OPCODE_TEXTURE_SAMPLE) {
+            EXPECT_LE(I->src[0].value + 4u, 256u);
+            EXPECT_EQ(I->src[0].value & 1u, 0u);
+            samples++;
+         }
+      }
+      EXPECT_EQ(samples, 1u);
+      ralloc_free(mem);
+   }
 }
 
 /* End-to-end AGX3B RA + agx_lower_pseudo + agx3_pack_binary under > 128 live
@@ -733,5 +794,184 @@ TEST(RAUniformPhi, Agx3bHighPressureCopiesAllocateAbove128AndPack)
       off += ins_len;
    }
    EXPECT_GE(decoded_ep1_high_copies, 4u);
+   ralloc_free(mem);
+}
+
+/* End-to-end AGX3D (G18G) RA + agx_lower_pseudo + agx3_pack_binary +
+ * agx3_transcode_agx3d under > 128 live halves: 32-bit/16-bit uniform MOVs
+ * (including high uniform bank >= 256) and 16-bit/32-bit register copies
+ * allocate into high halves (>= 128) without spilling and transcode/decode
+ * cleanly in agx3d_table. */
+TEST(RAUniformPhi, Agx3dHighPressureCopiesAllocateAbove128AndTranscode)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+
+   agx_index seed = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_index live[65];
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      live[i] = agx_iadd(b, seed, agx_immediate(i + 1), 0);
+
+   agx_index u32_mov = agx_mov(b, agx_uniform(300, AGX_SIZE_32));
+   agx_index u16_mov = agx_mov(b, agx_uniform(305, AGX_SIZE_16));
+   agx_index r16_copy = agx_mov(b, u16_mov);
+   agx_index r32_copy = agx_mov(b, u32_mov);
+
+   agx_unit_test(b, u32_mov);
+   agx_unit_test(b, u16_mov);
+   agx_unit_test(b, r16_copy);
+   agx_unit_test(b, r32_copy);
+   for (unsigned i = 0; i < ARRAY_SIZE(live); ++i)
+      agx_unit_test(b, live[i]);
+   agx_stop(b);
+
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+   EXPECT_GE(b->shader->max_reg, AGX3_COPY_REG16_DEST_HALVES);
+   EXPECT_LT(b->shader->max_reg, (unsigned)AGX3D_NUM_REGS);
+
+   unsigned spills = 0;
+   unsigned high_u32_movs = 0, high_u16_movs = 0;
+   unsigned high_r16_movs = 0, high_r32_movs = 0;
+   agx_foreach_instr_global_safe(b->shader, I) {
+      if (I->op == AGX_OPCODE_STACK_LOAD || I->op == AGX_OPCODE_STACK_STORE)
+         spills++;
+      if (I->op == AGX_OPCODE_MOV && I->dest[0].type == AGX_INDEX_REGISTER &&
+          I->dest[0].value >= AGX3_COPY_REG16_DEST_HALVES) {
+         if (I->src[0].type == AGX_INDEX_UNIFORM &&
+             I->dest[0].size == AGX_SIZE_32)
+            high_u32_movs++;
+         else if (I->src[0].type == AGX_INDEX_UNIFORM &&
+                  I->dest[0].size == AGX_SIZE_16)
+            high_u16_movs++;
+         else if (I->src[0].type == AGX_INDEX_REGISTER &&
+                  I->dest[0].size == AGX_SIZE_16)
+            high_r16_movs++;
+         else if (I->src[0].type == AGX_INDEX_REGISTER &&
+                  I->dest[0].size == AGX_SIZE_32)
+            high_r32_movs++;
+      }
+      if (I->op == AGX_OPCODE_UNIT_TEST)
+         agx_remove_instruction(I);
+   }
+   EXPECT_EQ(spills, 0u);
+   EXPECT_GE(high_u32_movs, 1u);
+   EXPECT_GE(high_u16_movs, 1u);
+   EXPECT_GE(high_r16_movs, 1u);
+   EXPECT_GE(high_r32_movs, 1u);
+
+   agx_lower_pseudo(b->shader);
+
+   util_dynarray bin;
+   util_dynarray_init(&bin, mem);
+   ASSERT_TRUE(agx3_pack_binary(b->shader, &bin))
+      << "AGX3D high-pressure copy pack failed: " << agx3_last_pack_refusal();
+   ASSERT_GT(bin.size, 0u);
+
+   const char *why = NULL;
+   unsigned fail_off = 0;
+   ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+      << "AGX3D transcode failed at +0x" << std::hex << fail_off << ": "
+      << (why ? why : "?");
+
+   const uint8_t *code = static_cast<const uint8_t *>(bin.data);
+   unsigned decoded_high_copies = 0;
+   uint64_t fields[AGX3_MAX_FIELDS];
+   for (size_t off = 0; off < bin.size;) {
+      int ins_len = agx3d_instr_length(code + off, bin.size - off, nullptr);
+      ASSERT_GT(ins_len, 0) << "invalid AGX3D length at offset " << off;
+      int32_t form = agx3_decode(&agx3d_table, code + off, ins_len,
+                                 AGX3_MN_NONE, fields);
+      ASSERT_GE(form, 0) << "failed to decode AGX3D instruction at offset "
+                         << off;
+      if (agx3d_table.forms[form].mnemonic == AGX3_MN_copy &&
+          fields[9] == 2 && fields[2] >= AGX3_COPY_REG16_DEST_HALVES) {
+         decoded_high_copies++;
+      }
+      off += (size_t)ins_len;
+   }
+   EXPECT_GE(decoded_high_copies, 3u);
+   ralloc_free(mem);
+}
+
+/* On AGX2 (M1), pick_phi_source_agreement(), pick_phi_edge_affinity(), and
+ * pick_phi_unclaimed() keep agreeing and edge-affine phis in their incoming
+ * registers instead of letting an earlier immediate-only phi steal the lowest
+ * free register. */
+TEST(RAUniformPhi, Agx2PhiCoalescingAvoidsRedundantEdgeCopies)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G13G);
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->nir = rzalloc(mem, nir_shader);
+   b->shader->nir->info.stage = MESA_SHADER_COMPUTE;
+   b->shader->any_cf = true;
+
+   agx_block *entry = agx_start_block(b->shader);
+   agx_block *then_blk = agx_test_block(b->shader);
+   agx_block *else_blk = agx_test_block(b->shader);
+   agx_block *merge = agx_test_block(b->shader);
+   agx_block_add_successor(entry, then_blk);
+   agx_block_add_successor(entry, else_blk);
+   agx_block_add_successor(then_blk, merge);
+   agx_block_add_successor(else_blk, merge);
+
+   b->cursor = agx_after_block(entry);
+   agx_index v_same = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_index v_other = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_Y);
+
+   b->cursor = agx_after_block(then_blk);
+   agx_index t_val = agx_iadd(b, v_other, agx_immediate(1), 0);
+
+   b->cursor = agx_after_block(else_blk);
+   agx_index e_val = agx_iadd(b, v_other, agx_immediate(2), 0);
+
+   b->cursor = agx_after_block(merge);
+   /* Place an affinity-free immediate phi FIRST in merge so that without
+    * pick_phi_source_agreement()/pick_phi_unclaimed() it would steal v_same's
+    * register and force register moves on both arms. */
+   agx_index p_imm = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi0 = agx_phi_to(b, p_imm, 2);
+   phi0->src[0] = agx_immediate(1);
+   phi0->src[1] = agx_immediate(2);
+
+   agx_index p_agree = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi1 = agx_phi_to(b, p_agree, 2);
+   phi1->src[0] = v_same;
+   phi1->src[1] = v_same;
+
+   agx_index p_arm = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *phi2 = agx_phi_to(b, p_arm, 2);
+   phi2->src[0] = t_val;
+   phi2->src[1] = e_val;
+
+   agx_unit_test(b, p_imm);
+   agx_unit_test(b, p_agree);
+   agx_unit_test(b, p_arm);
+   agx_stop(b);
+
+   agx_validate(b->shader, "agx2 phi coalescing setup");
+   agx_ra(b->shader);
+   ASSERT_FALSE(b->shader->ra_failed);
+
+   /* Only MOV_IMM for p_imm is needed on each edge; p_agree and p_arm must
+    * coalesce without any GPR->GPR MOV or SWAP on either arm. */
+   unsigned gpr_edge_copies = 0;
+   for (agx_block *arm : {then_blk, else_blk}) {
+      agx_foreach_instr_in_block(arm, I) {
+         if (I->op == AGX_OPCODE_MOV || I->op == AGX_OPCODE_SWAP)
+            gpr_edge_copies++;
+      }
+   }
+   EXPECT_EQ(gpr_edge_copies, 0u);
    ralloc_free(mem);
 }

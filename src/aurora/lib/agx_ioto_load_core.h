@@ -74,6 +74,7 @@ struct agx_ioto_inflight_load {
 struct agx_ioto_load_cache_entry {
    uint64_t address;
    uint16_t base_half;
+   uint8_t base_group;
 };
 
 /* One absolute address materialized by an LDIMM low/high pair.  Consumers
@@ -196,6 +197,9 @@ struct agx_ioto_load_absolute {
    uint16_t cprog_dest_half;
    uint8_t cprog_input_mask;
    uint16_t cprog_input_tps_half;
+   /* Lockstep address-sharing group (0 = default ungrouped cache domain;
+    * non-zero values only share cached base registers within the same group). */
+   uint8_t base_group;
 };
 
 struct agx_ioto_load_allocation {
@@ -235,31 +239,29 @@ void agx_ioto_load_core_forget_bases(struct agx_ioto_load_core *core);
 /* The 8-byte LDIMM form, valid for any immediate, as a little-endian
  * 64-bit word: the destination fields, and the immediate fields that can be
  * ORed into an encoding of the same destination with a zero immediate. */
-static inline uint64_t
+static inline uint32_t
 agx_ioto_load_ldimm_long_dest(uint16_t dest_half)
 {
-   return (uint64_t)(UINT16_C(0x800c) | (((dest_half >> 1) & 0xf) << 4)) |
-          (uint64_t)(UINT16_C(0x0002) | ((dest_half & 1) << 2) |
-                     (((dest_half >> 5) & 3) << 6) |
-                     (((dest_half >> 7) & 1) << 3)) << 16;
+   return (uint32_t)(UINT16_C(0x800c) | (((dest_half >> 1) & 0xf) << 4)) |
+          ((uint32_t)(UINT16_C(0x0002) | ((dest_half & 1) << 2) |
+                      (((dest_half >> 5) & 3) << 6) |
+                      (((dest_half >> 7) & 1) << 3)) << 16);
 }
 
 static inline uint64_t
 agx_ioto_load_ldimm_long_immediate(uint32_t immediate)
 {
-   return (uint64_t)((immediate & 0x7f) << 8) |
-          (uint64_t)(((immediate >> 25) & 0x7f) << 9) << 16 |
-          (uint64_t)((((immediate >> 7) & 0xf) << 1) |
-                     (((immediate >> 11) & 3) << 10)) << 32 |
-          (uint64_t)(((immediate >> 13) & 0xf) |
-                     (((immediate >> 17) & 0xff) << 4)) << 48;
+   return (uint64_t)((immediate & 0xfe000000u) | ((immediate & 0x7fu) << 8)) |
+          ((uint64_t)(immediate & 0x00000780u) << 26) |
+          ((uint64_t)(immediate & 0x00001800u) << 31) |
+          ((uint64_t)(immediate & 0x01ffe000u) << 35);
 }
 
 static inline void
 agx_ioto_load_pack_ldimm_long(uint16_t dest_half, uint32_t immediate,
                               uint8_t out[AGX_IOTO_LOAD_LDIMM_MAX_SIZE])
 {
-   const uint64_t word = agx_ioto_load_ldimm_long_dest(dest_half) |
+   const uint64_t word = (uint64_t)agx_ioto_load_ldimm_long_dest(dest_half) |
                          agx_ioto_load_ldimm_long_immediate(immediate);
    for (unsigned i = 0; i < 8; ++i)
       out[i] = (uint8_t)(word >> (8 * i));

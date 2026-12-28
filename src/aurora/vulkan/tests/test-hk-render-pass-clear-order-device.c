@@ -23,6 +23,7 @@
 #include "hk_fs2cs_order_shaders.h"
 #include "hk_image.h"
 #include "hk_physical_device.h"
+#include "hk_queue.h"
 #include "hk_render_pass_clear_order_shaders.h"
 
 #undef NDEBUG
@@ -381,8 +382,8 @@ draw(VkCommandBuffer cb, VkPipeline pipeline, enum reads reads,
       PROC(CmdBindDescriptorSets)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                   binds[reads].layout, 0, 1, &set, 0, NULL);
    }
-   /* A pass of one or two triangles may run as a dispatch instead. */
-   PROC(CmdDraw)(cb, 9, 1, 0, 0);
+   /* A pass of up to HK_FS2CS_MAX_TRIS triangles may run as a dispatch instead. */
+   PROC(CmdDraw)(cb, 27, 1, 0, 0);
 }
 
 static void
@@ -1020,9 +1021,9 @@ create_binds(enum reads reads, VkShaderModule vs, VkShaderModule fs)
    if (reads == BUFFER)
       return;
 
-   /* For the source, W of each kind, and what else the depth-only render
-    * reads. */
-   const uint32_t max_sets = 1 + NUM_KINDS + NUM_CLEARED;
+   /* For the source, W of each kind, what else the depth-only render reads,
+    * and the lazy-clear / carried-Z/S / carried non_att_visible device tests. */
+   const uint32_t max_sets = 1 + NUM_KINDS + NUM_CLEARED + 20;
    const VkDescriptorPoolSize pool_sizes[] = {
       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, max_sets},
       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, max_sets},
@@ -1477,6 +1478,3448 @@ create_added_color_objects(VkSampler sampler, VkShaderModule vs,
    }
 }
 
+static unsigned
+count_streams_of_type(const struct hk_cmd_buffer *cmd, enum hk_cs_type type)
+{
+   unsigned n = 0;
+   list_for_each_entry(const struct hk_cs, cs, &cmd->control_streams, node) {
+      if (cs->type == type)
+         n++;
+   }
+   return n;
+}
+
+static VkPipeline
+create_dynamic_pipeline(VkShaderModule vs, VkShaderModule fs,
+                        VkPipelineLayout layout, VkFormat color_fmt,
+                        VkFormat depth_fmt, VkFormat stencil_fmt)
+{
+   const VkPipelineShaderStageCreateInfo stages[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = vs,
+         .pName = "main",
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = fs,
+         .pName = "main",
+      },
+   };
+   const VkPipelineVertexInputStateCreateInfo vi = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+   };
+   const VkPipelineInputAssemblyStateCreateInfo ia = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+   };
+   const VkViewport viewport = {.width = SIZE, .height = SIZE, .maxDepth = 1};
+   const VkRect2D scissor = {.extent = {SIZE, SIZE}};
+   const VkPipelineViewportStateCreateInfo vp = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1,
+      .pViewports = &viewport,
+      .scissorCount = 1,
+      .pScissors = &scissor,
+   };
+   const VkPipelineRasterizationStateCreateInfo rs = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .polygonMode = VK_POLYGON_MODE_FILL,
+      .cullMode = VK_CULL_MODE_NONE,
+      .lineWidth = 1,
+   };
+   const VkPipelineMultisampleStateCreateInfo ms = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+   };
+   const VkStencilOpState replace = {
+      .failOp = VK_STENCIL_OP_REPLACE,
+      .passOp = VK_STENCIL_OP_REPLACE,
+      .depthFailOp = VK_STENCIL_OP_REPLACE,
+      .compareOp = VK_COMPARE_OP_ALWAYS,
+      .compareMask = 0xff,
+      .writeMask = 0xff,
+      .reference = 1,
+   };
+   const VkPipelineDepthStencilStateCreateInfo ds = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+      .depthTestEnable = depth_fmt != VK_FORMAT_UNDEFINED,
+      .depthWriteEnable = depth_fmt != VK_FORMAT_UNDEFINED,
+      .depthCompareOp = VK_COMPARE_OP_ALWAYS,
+      .stencilTestEnable = stencil_fmt != VK_FORMAT_UNDEFINED,
+      .front = replace,
+      .back = replace,
+   };
+   const VkPipelineColorBlendAttachmentState blend = {.colorWriteMask = 0xf};
+   const VkPipelineColorBlendStateCreateInfo cb = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = color_fmt != VK_FORMAT_UNDEFINED ? 1 : 0,
+      .pAttachments = &blend,
+   };
+   const VkPipelineRenderingCreateInfo rendering = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .colorAttachmentCount = color_fmt != VK_FORMAT_UNDEFINED ? 1 : 0,
+      .pColorAttachmentFormats =
+         color_fmt != VK_FORMAT_UNDEFINED ? &color_fmt : NULL,
+      .depthAttachmentFormat = depth_fmt,
+      .stencilAttachmentFormat = stencil_fmt,
+   };
+   const VkGraphicsPipelineCreateInfo info = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &rendering,
+      .stageCount = fs ? 2 : 1,
+      .pStages = stages,
+      .pVertexInputState = &vi,
+      .pInputAssemblyState = &ia,
+      .pViewportState = &vp,
+      .pRasterizationState = &rs,
+      .pMultisampleState = &ms,
+      .pDepthStencilState = &ds,
+      .pColorBlendState = &cb,
+      .layout = layout,
+   };
+   VkPipeline pipeline;
+   CHECK(PROC(CreateGraphicsPipelines)(device, VK_NULL_HANDLE, 1, &info, NULL,
+                                       &pipeline) == VK_SUCCESS);
+   return pipeline;
+}
+
+static VkDescriptorSet
+create_view_set(enum reads r, VkSampler sampler, VkImageView view)
+{
+   const VkDescriptorSetAllocateInfo alloc = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = binds[r].pool,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &binds[r].set_layout,
+   };
+   VkDescriptorSet set;
+   CHECK(PROC(AllocateDescriptorSets)(device, &alloc, &set) == VK_SUCCESS);
+   const VkDescriptorImageInfo image_info = {
+      .sampler = sampler,
+      .imageView = view,
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+   };
+   const VkWriteDescriptorSet write = {
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = set,
+      .descriptorCount = 1,
+      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .pImageInfo = &image_info,
+   };
+   PROC(UpdateDescriptorSets)(device, 1, &write, 0, NULL);
+   return set;
+}
+
+static void
+check_lazy_general_clear_and_carried_zs(VkCommandPool pool, VkSampler sampler,
+                                        VkShaderModule vs, VkShaderModule fs)
+{
+   const bool agx2 = agx_chip_is_agx2(dev->dev.chip);
+
+   /* Allocate TRANSFER_DST-capable color and depth targets for
+    * vkCmdClear*Image() tests. */
+   struct target c_rt = {
+      .image = create_image(COLOR, VK_SAMPLE_COUNT_1_BIT,
+                            VK_IMAGE_USAGE_SAMPLED_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                            0),
+   };
+   VkMemoryRequirements req;
+   PROC(GetImageMemoryRequirements)(device, c_rt.image, &req);
+   c_rt.memory = allocate(req.size, req.memoryTypeBits, 0);
+   c_rt.view = bind_and_view(COLOR, c_rt.image, c_rt.memory);
+
+   struct target z_rt = {
+      .image = create_image(DEPTH, VK_SAMPLE_COUNT_1_BIT,
+                            VK_IMAGE_USAGE_SAMPLED_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                            0),
+   };
+   PROC(GetImageMemoryRequirements)(device, z_rt.image, &req);
+   z_rt.memory = allocate(req.size, req.memoryTypeBits, 0);
+   z_rt.view = bind_and_view(DEPTH, z_rt.image, z_rt.memory);
+
+   /* Ensure other's bloom does not accidentally collide with z_rt or c_rt. */
+   struct target safe_src = create_target_apart(COLOR, &z_rt);
+   while (bloom(&safe_src) == bloom(&c_rt)) {
+      struct target next = create_target_apart(COLOR, &z_rt);
+      destroy_target(&safe_src);
+      safe_src = next;
+   }
+   VkDescriptorSet safe_set = create_view_set(KNOWN, sampler, safe_src.view);
+   VkDescriptorSet z_set = create_view_set(KNOWN, sampler, z_rt.view);
+   VkDescriptorSet c_set = create_view_set(KNOWN, sampler, c_rt.view);
+   VkDescriptorSet uab_set =
+      create_view_set(UNKNOWN, sampler, safe_src.view);
+
+   /* Small unrelated buffer for pre-clear fill isolation test. */
+   const VkBufferCreateInfo bci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 4096,
+      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+   };
+   VkBuffer buf;
+   CHECK(PROC(CreateBuffer)(device, &bci, NULL, &buf) == VK_SUCCESS);
+   PROC(GetBufferMemoryRequirements)(device, buf, &req);
+   VkDeviceMemory buf_mem = allocate(req.size, req.memoryTypeBits, 0);
+   CHECK(PROC(BindBufferMemory)(device, buf, buf_mem, 0) == VK_SUCCESS);
+
+   VkPipeline dyn_color_z = create_dynamic_pipeline(
+      vs, fs, binds[KNOWN].layout, COLOR_FORMAT, VK_FORMAT_D32_SFLOAT,
+      VK_FORMAT_UNDEFINED);
+   VkPipeline dyn_color_only = create_dynamic_pipeline(
+      vs, fs, binds[KNOWN].layout, COLOR_FORMAT, VK_FORMAT_UNDEFINED,
+      VK_FORMAT_UNDEFINED);
+   VkPipeline dyn_color_uab = create_dynamic_pipeline(
+      vs, fs, binds[UNKNOWN].layout, COLOR_FORMAT,
+      VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED);
+   VkPipeline dyn_color_zs = create_dynamic_pipeline(
+      vs, fs, binds[KNOWN].layout, COLOR_FORMAT, VK_FORMAT_D32_SFLOAT_S8_UINT,
+      VK_FORMAT_D32_SFLOAT_S8_UINT);
+
+   /* --- Part 1: Lazy elision of vkCmdClear*Image under GENERAL --- */
+
+   /* 1A. vkCmdClearDepthStencilImage(z32f) + barrier(GENERAL->GENERAL,
+    * non-att dst) + BeginRendering(GENERAL, LOAD/STORE) + draw not sampling
+    * z32f: lazy CDM fill is dropped cleanly on AGX3. */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const VkClearDepthStencilValue zval = {.depth = 1.0f};
+      const VkImageSubresourceRange zrange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                                              0, 1};
+      PROC(CmdClearDepthStencilImage)(cb, z_rt.image, VK_IMAGE_LAYOUT_GENERAL,
+                                      &zval, 1, &zrange);
+      image_barrier(cb, &z_rt, VK_IMAGE_ASPECT_DEPTH_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+      const VkRenderingAttachmentInfo catt = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = c_rt.view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo zatt = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = z_rt.view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &catt,
+         .pDepthAttachment = &zatt,
+      };
+      PROC(CmdBeginRendering)(cb, &rp);
+      draw(cb, dyn_color_z, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      if (!agx2) {
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+         struct hk_cs *v = last_render(cmd);
+         CHECK(v != NULL);
+         agx_unpack(NULL, &v->cr.zls_control, ZLS_CONTROL, zc);
+         CHECK(zc.z_store && !zc.z_load && v->cr.process_empty_tiles);
+      }
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("ok   lazy GENERAL vkCmdClearDepthStencilImage dropped\n");
+   }
+
+   /* 1B. Negative: same sequence, but draw samples z_rt via descriptor set ->
+    * lazy CDM fill MUST stay before the render pass. */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const VkClearDepthStencilValue zval = {.depth = 1.0f};
+      const VkImageSubresourceRange zrange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                                              0, 1};
+      PROC(CmdClearDepthStencilImage)(cb, z_rt.image, VK_IMAGE_LAYOUT_GENERAL,
+                                      &zval, 1, &zrange);
+      image_barrier(cb, &z_rt, VK_IMAGE_ASPECT_DEPTH_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+      const VkRenderingAttachmentInfo catt = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = c_rt.view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo zatt = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = z_rt.view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &catt,
+         .pDepthAttachment = &zatt,
+      };
+      PROC(CmdBeginRendering)(cb, &rp);
+      draw(cb, dyn_color_z, KNOWN, z_set);
+      PROC(CmdEndRendering)(cb);
+      const bool z_render_clear =
+         agx_chip_raw_metadata_writes_stale(dev->dev.chip) &&
+         ail_is_level_logically_compressed(
+            &hk_image_from_handle(z_rt.image)->planes[0].layout, 0);
+      if (z_render_clear)
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) >= 2);
+      else
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) >= 1);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("ok   lazy GENERAL vkCmdClearDepthStencilImage kept when sampled\n");
+   }
+
+   /* 1C. Isolation from earlier compute stream: vkCmdFillBuffer opens a CDM
+    * stream before vkCmdClearDepthStencilImage(z_rt); dropping the lazy clear
+    * must preserve the buffer fill CDM stream intact. */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      PROC(CmdFillBuffer)(cb, buf, 0, 256, 0x12345678u);
+      const VkClearDepthStencilValue zval = {.depth = 1.0f};
+      const VkImageSubresourceRange zrange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1,
+                                              0, 1};
+      PROC(CmdClearDepthStencilImage)(cb, z_rt.image, VK_IMAGE_LAYOUT_GENERAL,
+                                      &zval, 1, &zrange);
+      image_barrier(cb, &z_rt, VK_IMAGE_ASPECT_DEPTH_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+      const VkRenderingAttachmentInfo catt = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = c_rt.view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo zatt = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = z_rt.view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &catt,
+         .pDepthAttachment = &zatt,
+      };
+      PROC(CmdBeginRendering)(cb, &rp);
+      draw(cb, dyn_color_z, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      if (!agx2)
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 1);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("ok   lazy GENERAL clear isolated from prior buffer fill CDM\n");
+   }
+
+   /* 1D. vkCmdClearColorImage(c_rt) overwritten by LOAD_OP_CLEAR under GENERAL
+    * is dropped cleanly when not sampled (and kept when sampled). */
+   for (unsigned sampled = 0; sampled < 2; ++sampled) {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      const VkClearColorValue cval = {.uint32 = {1, 2, 3, 4}};
+      const VkImageSubresourceRange crange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1,
+                                              0, 1};
+      PROC(CmdClearColorImage)(cb, c_rt.image, VK_IMAGE_LAYOUT_GENERAL, &cval,
+                               1, &crange);
+      image_barrier(cb, &c_rt, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                    VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
+      const VkRenderingAttachmentInfo catt = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = c_rt.view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue = {.color = {.uint32 = {9, 9, 9, 9}}},
+      };
+      const VkRenderingInfo rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &catt,
+      };
+      PROC(CmdBeginRendering)(cb, &rp);
+      draw(cb, dyn_color_only, KNOWN, sampled ? c_set : safe_set);
+      PROC(CmdEndRendering)(cb);
+      if (!agx2) {
+         const bool c_render_clear =
+            agx_chip_raw_metadata_writes_stale(dev->dev.chip) &&
+            ail_is_level_logically_compressed(
+               &hk_image_from_handle(c_rt.image)->planes[0].layout, 0);
+         if (sampled) {
+            if (c_render_clear)
+               CHECK(count_streams_of_type(cmd, HK_CS_VDM) >= 2);
+            else
+               CHECK(count_streams_of_type(cmd, HK_CS_CDM) >= 1);
+         } else {
+            CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+            if (c_render_clear)
+               CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 1);
+         }
+      }
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+   printf("ok   lazy GENERAL vkCmdClearColorImage overwrite drop/keep\n");
+
+   /* --- Part 2: Multi-pass pending_z_store carry with per-plane D32S8 --- */
+   VkImage ds_image = VK_NULL_HANDLE;
+   VkDeviceMemory ds_mem = VK_NULL_HANDLE;
+   for (unsigned attempt = 0; attempt < 16; ++attempt) {
+      const VkImageCreateInfo ici = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+         .extent = {SIZE, SIZE, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+      };
+      VkImage img;
+      CHECK(PROC(CreateImage)(device, &ici, NULL, &img) == VK_SUCCESS);
+      PROC(GetImageMemoryRequirements)(device, img, &req);
+      VkDeviceMemory mem = allocate(req.size, req.memoryTypeBits, 0);
+      CHECK(PROC(BindImageMemory)(device, img, mem, 0) == VK_SUCCESS);
+      const struct hk_image *hki = hk_image_from_handle(img);
+      const uint64_t db = hk_sync_image_bloom(hki->planes[0].addr);
+      const uint64_t sb = hk_sync_image_bloom(hki->planes[1].addr);
+      if (db != sb && db != bloom(&safe_src) && sb != bloom(&safe_src)) {
+         ds_image = img;
+         ds_mem = mem;
+         break;
+      }
+      PROC(DestroyImage)(device, img, NULL);
+      PROC(FreeMemory)(device, mem, NULL);
+   }
+   CHECK(ds_image != VK_NULL_HANDLE);
+
+   VkImageView ds_att_view, ds_depth_view, ds_stencil_view;
+   {
+      VkImageViewCreateInfo ivci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = ds_image,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+         .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT |
+                                 VK_IMAGE_ASPECT_STENCIL_BIT,
+                              0, 1, 0, 1},
+      };
+      CHECK(PROC(CreateImageView)(device, &ivci, NULL, &ds_att_view) ==
+            VK_SUCCESS);
+      ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+      CHECK(PROC(CreateImageView)(device, &ivci, NULL, &ds_depth_view) ==
+            VK_SUCCESS);
+      ivci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+      CHECK(PROC(CreateImageView)(device, &ivci, NULL, &ds_stencil_view) ==
+            VK_SUCCESS);
+   }
+   VkDescriptorSet ds_depth_set = create_view_set(KNOWN, sampler, ds_depth_view);
+   VkDescriptorSet ds_stencil_set =
+      create_view_set(KNOWN, sampler, ds_stencil_view);
+
+   /* 2A..2F: Pass 1 stores D32S8 -> disjoint color-only passes (varying what
+    * they sample / barrier / alias_gen) -> Pass 3 clears D32S8 full-area. */
+   enum carry_case {
+      CARRY_DEPTH_SAMPLE_STENCIL_DEAD,
+      CARRY_BOTH_STORED_DEPTH_SAMPLED_NARROW_STENCIL,
+      CARRY_STENCIL_SAMPLED_KEEP,
+      CARRY_UAB_KEEP,
+      CARRY_HOST_BARRIER_KEEP,
+      CARRY_ALIAS_GEN_BUMP_KEEP,
+      CARRY_CASE_COUNT,
+   };
+   for (enum carry_case c = 0; c < CARRY_CASE_COUNT; ++c) {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+
+      const bool store_z =
+         (c == CARRY_BOTH_STORED_DEPTH_SAMPLED_NARROW_STENCIL);
+      const VkRenderingAttachmentInfo p1_c = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = c_rt.view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo p1_z = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = ds_att_view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp =
+            store_z ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = store_z ? VK_ATTACHMENT_STORE_OP_STORE
+                            : VK_ATTACHMENT_STORE_OP_DONT_CARE,
+      };
+      const VkRenderingAttachmentInfo p1_s = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = ds_att_view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo p1 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &p1_c,
+         .pDepthAttachment = &p1_z,
+         .pStencilAttachment = &p1_s,
+      };
+      PROC(CmdBeginRendering)(cb, &p1);
+      const bool zls_precise = cmd->state.gfx.render.zls_precise;
+      CHECK(zls_precise == (agx_chip_agx3bc_path(dev->dev.chip) ||
+                            hk_dev_has_g18_partial_depth_store(&dev->dev)));
+      draw(cb, dyn_color_zs, KNOWN, safe_set);
+      struct hk_cs *p1_cs = cmd->current_cs.gfx;
+      CHECK(p1_cs != NULL);
+      PROC(CmdEndRendering)(cb);
+
+      /* Transition D32S8 to READ_ONLY + non-host memory barrier before
+       * intervening color-only post-processing passes. */
+      const VkMemoryBarrier2 mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                          VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkImageMemoryBarrier2 ib_ro = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+         .srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = ds_image,
+         .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT |
+                                 VK_IMAGE_ASPECT_STENCIL_BIT,
+                              0, 1, 0, 1},
+      };
+      const VkDependencyInfo dep_ro = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &mb,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &ib_ro,
+      };
+      PROC(CmdPipelineBarrier2)(cb, &dep_ro);
+
+      /* Two disjoint color-only passes; second one exercises the case's
+       * descriptor/barrier behavior. */
+      const VkRenderingAttachmentInfo p2_c = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = other.view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo p2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &p2_c,
+      };
+      PROC(CmdBeginRendering)(cb, &p2);
+      draw(cb, dyn_color_only, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+
+      PROC(CmdBeginRendering)(cb, &p2);
+      if (c == CARRY_STENCIL_SAMPLED_KEEP)
+         draw(cb, dyn_color_only, KNOWN, ds_stencil_set);
+      else if (c == CARRY_UAB_KEEP)
+         draw(cb, dyn_color_uab, UNKNOWN, uab_set);
+      else
+         draw(cb, dyn_color_only, KNOWN, ds_depth_set);
+      PROC(CmdEndRendering)(cb);
+
+      if (c == CARRY_HOST_BARRIER_KEEP) {
+         const VkMemoryBarrier2 hmb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+            .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+            .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT,
+         };
+         const VkDependencyInfo hdep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &hmb,
+         };
+         PROC(CmdPipelineBarrier2)(cb, &hdep);
+      } else if (c == CARRY_ALIAS_GEN_BUMP_KEEP) {
+         __atomic_fetch_add(&dev->image_va_alias_gen, 1, __ATOMIC_SEQ_CST);
+      }
+
+      const VkImageMemoryBarrier2 ib_att = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT,
+         .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = ds_image,
+         .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT |
+                                 VK_IMAGE_ASPECT_STENCIL_BIT,
+                              0, 1, 0, 1},
+      };
+      const VkDependencyInfo dep_att = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .imageMemoryBarrierCount = 1,
+         .pImageMemoryBarriers = &ib_att,
+      };
+      PROC(CmdPipelineBarrier2)(cb, &dep_att);
+
+      /* Final pass clears both depth and stencil full-area. */
+      const VkRenderingAttachmentInfo p3_z = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = ds_att_view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo p3_s = p3_z;
+      const VkRenderingInfo p3 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .pDepthAttachment = &p3_z,
+         .pStencilAttachment = &p3_s,
+      };
+      PROC(CmdBeginRendering)(cb, &p3);
+      PROC(CmdEndRendering)(cb);
+
+      agx_unpack(NULL, &p1_cs->cr.zls_control, ZLS_CONTROL, zc);
+      if (zls_precise) {
+         if (c == CARRY_DEPTH_SAMPLE_STENCIL_DEAD) {
+            CHECK(!zc.s_store);
+         } else if (c == CARRY_BOTH_STORED_DEPTH_SAMPLED_NARROW_STENCIL) {
+            CHECK(zc.z_store && !zc.s_store);
+         } else {
+            CHECK(zc.s_store);
+         }
+      } else {
+         CHECK(zc.s_store);
+      }
+
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+   printf("ok   carried pending_z_store per-plane D32S8 cases\n");
+
+   PROC(DestroyImageView)(device, ds_att_view, NULL);
+   PROC(DestroyImageView)(device, ds_depth_view, NULL);
+   PROC(DestroyImageView)(device, ds_stencil_view, NULL);
+   PROC(DestroyImage)(device, ds_image, NULL);
+   PROC(FreeMemory)(device, ds_mem, NULL);
+   PROC(DestroyPipeline)(device, dyn_color_z, NULL);
+   PROC(DestroyPipeline)(device, dyn_color_only, NULL);
+   PROC(DestroyPipeline)(device, dyn_color_uab, NULL);
+   PROC(DestroyPipeline)(device, dyn_color_zs, NULL);
+   PROC(DestroyBuffer)(device, buf, NULL);
+   PROC(FreeMemory)(device, buf_mem, NULL);
+   destroy_target(&safe_src);
+   destroy_target(&z_rt);
+   destroy_target(&c_rt);
+}
+
+static struct target
+create_custom_target(VkFormat format, VkImageAspectFlags aspect,
+                     uint32_t width, uint32_t height, VkImageUsageFlags usage)
+{
+   const VkImageCreateInfo ici = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = format,
+      .extent = {width, height, 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = usage,
+   };
+   struct target t = {0};
+   CHECK(PROC(CreateImage)(device, &ici, NULL, &t.image) == VK_SUCCESS);
+   VkMemoryRequirements req;
+   PROC(GetImageMemoryRequirements)(device, t.image, &req);
+   t.memory = allocate(req.size, req.memoryTypeBits, 0);
+   CHECK(PROC(BindImageMemory)(device, t.image, t.memory, 0) == VK_SUCCESS);
+   const VkImageViewCreateInfo ivci = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = t.image,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = format,
+      .subresourceRange = {aspect, 0, 1, 0, 1},
+   };
+   CHECK(PROC(CreateImageView)(device, &ivci, NULL, &t.view) == VK_SUCCESS);
+   return t;
+}
+
+static void
+record_empty_color_clear(VkCommandBuffer cb, const struct target *t,
+                         uint32_t width, uint32_t height, float r)
+{
+   const VkRenderingAttachmentInfo att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = t->view,
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .clearValue = {.color = {.float32 = {r, 0.25f, 0.5f, 1.0f}}},
+   };
+   const VkRenderingInfo rp = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.extent = {width, height}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &att,
+   };
+   PROC(CmdBeginRendering)(cb, &rp);
+   PROC(CmdEndRendering)(cb);
+}
+
+static void
+check_coalesce_empty_clear_vdms(VkCommandPool pool)
+{
+   struct target rts[4];
+   for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i) {
+      rts[i] = create_custom_target(
+         VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+   }
+   struct target small_rt = create_custom_target(
+      VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, SIZE / 2, SIZE / 2,
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+   struct target ds = create_custom_target(
+      VK_FORMAT_D32_SFLOAT_S8_UINT,
+      VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, SIZE, SIZE,
+      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+   struct target uncomp = create_custom_target(
+      VK_FORMAT_R32_UINT, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT);
+
+   const VkBufferCreateInfo bci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = 4096,
+      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+   };
+   VkBuffer buf = VK_NULL_HANDLE;
+   CHECK(PROC(CreateBuffer)(device, &bci, NULL, &buf) == VK_SUCCESS);
+   VkMemoryRequirements breq;
+   PROC(GetBufferMemoryRequirements)(device, buf, &breq);
+   VkDeviceMemory buf_mem = allocate(breq.size, breq.memoryTypeBits, 0);
+   CHECK(PROC(BindBufferMemory)(device, buf, buf_mem, 0) == VK_SUCCESS);
+
+   const bool stale = agx_chip_raw_metadata_writes_stale(dev->dev.chip);
+   const bool color_comp = ail_is_level_logically_compressed(
+      &hk_image_from_handle(rts[0].image)->planes[0].layout, 0);
+   const bool small_comp = ail_is_level_logically_compressed(
+      &hk_image_from_handle(small_rt.image)->planes[0].layout, 0);
+   const bool ds_comp = ail_is_level_logically_compressed(
+      &hk_image_from_handle(ds.image)->planes[0].layout, 0);
+   const bool uncomp_comp = ail_is_level_logically_compressed(
+      &hk_image_from_handle(uncomp.image)->planes[0].layout, 0);
+
+   /* A. 4x compressed colour + 1x compressed D32S8 single-attachment empty
+    * clear passes coalesce into 1 multi-attachment VDM at EndCommandBuffer. */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i)
+         record_empty_color_clear(cb, &rts[i], SIZE, SIZE, 0.1f * (float)(i + 1));
+      const VkRenderingAttachmentInfo ds_att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = ds.view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue = {.depthStencil = {.depth = 1.0f, .stencil = 7}},
+      };
+      const VkRenderingInfo ds_rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .pDepthAttachment = &ds_att,
+         .pStencilAttachment = &ds_att,
+      };
+      PROC(CmdBeginRendering)(cb, &ds_rp);
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (stale && color_comp && ds_comp) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 1);
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+         struct hk_cs *v = last_render(cmd);
+         CHECK(v && v->cr.process_empty_tiles && v->tib.nr_samples == 1);
+         agx_unpack(NULL, &v->cr.zls_control, ZLS_CONTROL, zc);
+         CHECK(zc.z_store && zc.s_store);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("ok   coalesce 4x color + D32S8 empty clear VDMs\n");
+   }
+
+   /* B. Leading smaller-extent singleton stays untouched while trailing
+    * matching-extent colour clears coalesce into 1 VDM (4 -> 2 VDMs). */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      record_empty_color_clear(cb, &small_rt, SIZE / 2, SIZE / 2, 0.2f);
+      for (unsigned i = 0; i < 3; ++i)
+         record_empty_color_clear(cb, &rts[i], SIZE, SIZE, 0.3f * (float)(i + 1));
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      if (stale && color_comp && small_comp) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 2);
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("ok   coalesce trailing extent clears with leading singleton\n");
+   }
+
+   /* C. Mixed compressed + uncompressed flush: uncompressed VDM drops to a
+    * compute fill while compressed VDMs coalesce into 1 VDM. */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      record_empty_color_clear(cb, &rts[0], SIZE, SIZE, 0.4f);
+      record_empty_color_clear(cb, &rts[1], SIZE, SIZE, 0.5f);
+      record_empty_color_clear(cb, &uncomp, SIZE, SIZE, 0.6f);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      if (stale && color_comp && !uncomp_comp) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 1);
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) >= 1);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("ok   coalesce mixed compressed + uncompressed empty clear VDMs\n");
+   }
+
+   /* D. Barrier preservation: prior draw B -> barrier -> 3x compressed empty
+    * clears -> flushing GFX-to-TRANSFER|HOST barrier (coalesces clears into C)
+    * -> FillBuffer F. Verify B -> C and C -> F dependencies stay intact.
+    * Include HOST_READ so hk_deferred_clear_barrier_flushes() commits the
+    * deferred clears at the barrier instead of holding them across the
+    * VA-disjoint FillBuffer for lazy render-pass absorption. */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      begin_render(cb, &other, VK_IMAGE_LAYOUT_GENERAL);
+      draw(cb, binds[KNOWN].pipeline, KNOWN, source_sets[KNOWN]);
+      PROC(CmdEndRendering)(cb);
+      struct hk_cs *b = last_render(cmd);
+      CHECK(b != NULL);
+
+      const VkMemoryBarrier2 gfx_bar = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+         .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+         .dstAccessMask =
+            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+      };
+      PROC(CmdPipelineBarrier2)(cb,
+                                &(VkDependencyInfo){
+                                   .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                   .memoryBarrierCount = 1,
+                                   .pMemoryBarriers = &gfx_bar,
+                                });
+      for (unsigned i = 0; i < 3; ++i)
+         record_empty_color_clear(cb, &rts[i], SIZE, SIZE, 0.7f);
+
+      const VkMemoryBarrier2 to_xfer = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask =
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+         .dstAccessMask =
+            VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT,
+      };
+      PROC(CmdPipelineBarrier2)(cb,
+                                &(VkDependencyInfo){
+                                   .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                   .memoryBarrierCount = 1,
+                                   .pMemoryBarriers = &to_xfer,
+                                });
+      PROC(CmdFillBuffer)(cb, buf, 0, 256, 0xdeadbeefu);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (stale && color_comp) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 2);
+         struct hk_cs *c = last_render(cmd);
+         CHECK(c && c != b && waits_for(c->sync.dep, b));
+         struct hk_cs *f = NULL;
+         list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+            if (it->type == HK_CS_CDM) {
+               f = it;
+               break;
+            }
+         }
+         CHECK(f && f->sync.dep[HK_SYNC_VDM].cut == c);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("ok   coalesce empty clear VDMs preserves sync barriers\n");
+   }
+
+   PROC(DestroyBuffer)(device, buf, NULL);
+   PROC(FreeMemory)(device, buf_mem, NULL);
+   destroy_target(&uncomp);
+   destroy_target(&ds);
+   destroy_target(&small_rt);
+   for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i)
+      destroy_target(&rts[i]);
+}
+
+static VkPipeline
+create_msaa4_pipeline(VkShaderModule vs, VkShaderModule fs,
+                      VkPipelineLayout layout, VkFormat color_fmt)
+{
+   const VkPipelineShaderStageCreateInfo stages[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_VERTEX_BIT,
+         .module = vs,
+         .pName = "main",
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+         .module = fs,
+         .pName = "main",
+      },
+   };
+   const VkPipelineVertexInputStateCreateInfo vi = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+   };
+   const VkPipelineInputAssemblyStateCreateInfo ia = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+      .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+   };
+   const VkViewport viewport = {.width = SIZE, .height = SIZE, .maxDepth = 1};
+   const VkRect2D scissor = {.extent = {SIZE, SIZE}};
+   const VkPipelineViewportStateCreateInfo vp = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+      .viewportCount = 1,
+      .pViewports = &viewport,
+      .scissorCount = 1,
+      .pScissors = &scissor,
+   };
+   const VkPipelineRasterizationStateCreateInfo rs = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+      .polygonMode = VK_POLYGON_MODE_FILL,
+      .cullMode = VK_CULL_MODE_NONE,
+      .lineWidth = 1,
+   };
+   const VkPipelineMultisampleStateCreateInfo ms = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+      .rasterizationSamples = VK_SAMPLE_COUNT_4_BIT,
+   };
+   const VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = 0xf};
+   const VkPipelineColorBlendStateCreateInfo cb = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+      .attachmentCount = 1,
+      .pAttachments = &cba,
+   };
+   const VkPipelineRenderingCreateInfo rci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+      .colorAttachmentCount = 1,
+      .pColorAttachmentFormats = &color_fmt,
+   };
+   const VkGraphicsPipelineCreateInfo pci = {
+      .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+      .pNext = &rci,
+      .stageCount = ARRAY_SIZE(stages),
+      .pStages = stages,
+      .pVertexInputState = &vi,
+      .pInputAssemblyState = &ia,
+      .pViewportState = &vp,
+      .pRasterizationState = &rs,
+      .pMultisampleState = &ms,
+      .pColorBlendState = &cb,
+      .layout = layout,
+   };
+   VkPipeline pipe;
+   CHECK(PROC(CreateGraphicsPipelines)(device, VK_NULL_HANDLE, 1, &pci, NULL,
+                                       &pipe) == VK_SUCCESS);
+   return pipe;
+}
+
+static void
+check_carry_non_att_visible_clears(VkCommandPool pool, VkSampler sampler,
+                                   VkShaderModule vs, VkShaderModule fs,
+                                   VkShaderModule discard_fs)
+{
+   struct target rts[4];
+   for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i) {
+      rts[i] = create_custom_target(
+         COLOR_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+   }
+
+   /* Pick a sampled source whose bloom does not collide with any rt[0..3]. */
+   struct target safe_src = create_custom_target(
+      COLOR_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+   uint64_t rts_bloom = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i)
+      rts_bloom |= bloom(&rts[i]);
+   for (unsigned attempt = 0; attempt < 32 && (bloom(&safe_src) & rts_bloom);
+        ++attempt) {
+      struct target next = create_custom_target(
+         COLOR_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+      destroy_target(&safe_src);
+      safe_src = next;
+   }
+
+   VkDescriptorSet safe_set = create_view_set(KNOWN, sampler, safe_src.view);
+   VkDescriptorSet rt0_set = create_view_set(KNOWN, sampler, rts[0].view);
+   VkDescriptorSet uab_set = create_view_set(UNKNOWN, sampler, safe_src.view);
+   VkPipeline dyn_color = create_dynamic_pipeline(
+      vs, fs, binds[KNOWN].layout, COLOR_FORMAT, VK_FORMAT_UNDEFINED,
+      VK_FORMAT_UNDEFINED);
+   VkPipeline dyn_color_uab = create_dynamic_pipeline(
+      vs, fs, binds[UNKNOWN].layout, COLOR_FORMAT, VK_FORMAT_UNDEFINED,
+      VK_FORMAT_UNDEFINED);
+
+   const bool carry_active =
+      agx_chip_agx3_path(dev->dev.chip) &&
+      hk_pass_merge_supported(dev->dev.chip);
+   const bool stale = agx_chip_raw_metadata_writes_stale(dev->dev.chip);
+   const bool color_comp = ail_is_level_logically_compressed(
+      &hk_image_from_handle(rts[0].image)->planes[0].layout, 0);
+   const bool bloom_disjoint = (bloom(&safe_src) & rts_bloom) == 0;
+   if (carry_active)
+      CHECK(bloom_disjoint);
+
+   /* 1. Back-to-back empty clear passes separated by SHADER_READ barriers
+    * (DXVK/NMS pattern), followed by a disjoint draw pass and then draws into
+    * all 4 cleared targets: all 4 empty clear VDMs are eliminated (4 -> 0). */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i) {
+         record_empty_color_clear(cb, &rts[i], SIZE, SIZE, 0.1f * (float)(i + 1));
+         image_barrier(cb, &rts[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_GENERAL);
+      }
+
+      /* Intervening disjoint draw pass that does not sample rts[0..3]. */
+      begin_render(cb, &other, VK_IMAGE_LAYOUT_GENERAL);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+
+      /* Consumer passes rendering into rts[0..3] under GENERAL layout. */
+      for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i) {
+         const VkRenderingAttachmentInfo att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = rts[i].view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         const VkRenderingInfo rp = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {.extent = {SIZE, SIZE}},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &att,
+         };
+         PROC(CmdBeginRendering)(cb, &rp);
+         draw(cb, dyn_color, KNOWN, safe_set);
+         PROC(CmdEndRendering)(cb);
+      }
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (carry_active && bloom_disjoint) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 1 + ARRAY_SIZE(rts));
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("%s carry non_att_visible clears across barriers and disjoint pass\n",
+             (carry_active && bloom_disjoint) ? "ok  " : "skip");
+   }
+
+   /* 2. Per-clear SHADER_READ barriers followed by EndCommandBuffer: all 4
+    * clears stay deferred together so HAL300 coalesces 4 -> 1 VDM and AGX3B
+    * unkeeps them into a single batched CDM fill. */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i) {
+         record_empty_color_clear(cb, &rts[i], SIZE, SIZE, 0.2f * (float)(i + 1));
+         image_barrier(cb, &rts[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_GENERAL);
+      }
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (carry_active && color_comp) {
+         if (stale) {
+            CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 1);
+            CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+         } else {
+            CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 0);
+            CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 1);
+         }
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("%s carry non_att_visible unlocks coalesce/batch at EndCB\n",
+             (carry_active && color_comp) ? "ok  " : "skip");
+   }
+
+   /* 3. Negative safety: intervening draw samples rt[0] (or uses UAB) ->
+    * rt[0]'s clear VDM MUST stay committed ahead of the reader pass and MUST
+    * NOT be dropped when a later pass renders to rt[0]. */
+   for (unsigned mode = 0; mode < 2; ++mode) {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      record_empty_color_clear(cb, &rts[0], SIZE, SIZE, 0.3f);
+      struct hk_cs *clear_vdm = last_render(cmd);
+      image_barrier(cb, &rts[0], VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL);
+
+      begin_render(cb, &other, VK_IMAGE_LAYOUT_GENERAL);
+      if (mode == 0)
+         draw(cb, dyn_color, KNOWN, rt0_set);
+      else
+         draw(cb, dyn_color_uab, UNKNOWN, uab_set);
+      PROC(CmdEndRendering)(cb);
+      struct hk_cs *reader_vdm = last_render(cmd);
+
+      const VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = rts[0].view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att,
+      };
+      PROC(CmdBeginRendering)(cb, &rp);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (carry_active) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 3);
+         CHECK(clear_vdm && reader_vdm &&
+               list_first_entry(&cmd->control_streams, struct hk_cs, node) ==
+                  clear_vdm);
+         CHECK(waits_for(reader_vdm->sync.dep, clear_vdm));
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+   printf("%s carry non_att_visible commits on direct read and UAB\n",
+          carry_active ? "ok  " : "skip");
+
+   /* 4. Adversarial contrasting workload: pass-merge preservation.
+    * Clear rt[0] -> SHADER_READ barrier -> Draw R1(other) -> Draw R2(other)
+    * (mergeable into R1) MUST still merge R1+R2 into a single VDM! */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      record_empty_color_clear(cb, &rts[0], SIZE, SIZE, 0.4f);
+      image_barrier(cb, &rts[0], VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL);
+
+      const VkRenderingAttachmentInfo att1 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = other.view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo att2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = other.view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp1 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att1,
+      };
+      const VkRenderingInfo rp2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att2,
+      };
+      PROC(CmdBeginRendering)(cb, &rp1);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      struct hk_cs *r1 = last_render(cmd);
+
+      PROC(CmdBeginRendering)(cb, &rp2);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      struct hk_cs *r2 = last_render(cmd);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (carry_active) {
+         CHECK(r1 && r2 && r1 == r2);
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 2);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("%s carry non_att_visible preserves subsequent pass merge\n",
+             carry_active ? "ok  " : "skip");
+   }
+
+   /* 5. Adversarial oscillation stress loop: repeated clear -> barrier ->
+    * unrelated pass -> reader pass -> overwrite pass with zero stale state. */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      for (unsigned iter = 0; iter < 6; ++iter) {
+         record_empty_color_clear(cb, &rts[0], SIZE, SIZE,
+                                  0.1f * (float)(iter + 1));
+         image_barrier(cb, &rts[0], VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_GENERAL);
+         begin_render(cb, &other, VK_IMAGE_LAYOUT_GENERAL);
+         draw(cb, dyn_color, KNOWN, (iter & 1) ? rt0_set : safe_set);
+         PROC(CmdEndRendering)(cb);
+         const VkRenderingAttachmentInfo att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = rts[0].view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         const VkRenderingInfo rp = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {.extent = {SIZE, SIZE}},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &att,
+         };
+         PROC(CmdBeginRendering)(cb, &rp);
+         draw(cb, dyn_color, KNOWN, safe_set);
+         PROC(CmdEndRendering)(cb);
+      }
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      if (carry_active && bloom_disjoint) {
+         /* Even iters (3) drop the clear (2 VDMs each); odd iters (3) read rt0
+          * so keep the clear (3 VDMs each) -> 3*2 + 3*3 = 15 VDMs total. */
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 15);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("%s carry non_att_visible oscillation stress loop\n",
+             (carry_active && bloom_disjoint) ? "ok  " : "skip");
+   }
+
+   /* 6. Adversarial contrasting workload (HAL300 & AGX3B):
+    * C1..C4 -> SHADER_READ barrier -> disjoint draw pass D (never reads
+    * C1..C4) -> EndCB. Both HAL300 and AGX3B coalesce C1..C4 in place ahead of
+    * D into 1 VDM (2 VDMs total, 0 CDMs, matching baseline with zero post-D
+    * CDM hop or barrier) and keep D's cross-CB render-pack tail open. */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i)
+         record_empty_color_clear(cb, &rts[i], SIZE, SIZE, 0.25f * (float)(i + 1));
+      for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i) {
+         image_barrier(cb, &rts[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_GENERAL);
+      }
+      begin_render(cb, &other, VK_IMAGE_LAYOUT_GENERAL);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      struct hk_cs *d_vdm = last_render(cmd);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (carry_active && color_comp && bloom_disjoint) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 2);
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+         CHECK(d_vdm && last_render(cmd) == d_vdm);
+         CHECK(cmd->render_pack.tail);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("%s carry non_att_visible contrasting C1..C4->bar->D->EndCB\n",
+             (carry_active && color_comp && bloom_disjoint) ? "ok  " : "skip");
+   }
+
+   /* 7. Partial read eviction + in-place coalesce parity:
+    * C1..C4 -> bar -> D(reads rt0) -> EndCB. Evicting on rt[0]'s hit coalesces
+    * C1..C4 in place ahead of D into 1 VDM (2 VDMs total, 0 CDMs, matching
+    * baseline on both HAL300 and AGX3B) with D waiting on the coalesced clear. */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i) {
+         record_empty_color_clear(cb, &rts[i], SIZE, SIZE, 0.15f * (float)(i + 1));
+         image_barrier(cb, &rts[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_GENERAL);
+      }
+
+      begin_render(cb, &other, VK_IMAGE_LAYOUT_GENERAL);
+      draw(cb, dyn_color, KNOWN, rt0_set);
+      PROC(CmdEndRendering)(cb);
+      struct hk_cs *d_vdm = last_render(cmd);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (carry_active && color_comp) {
+         struct hk_cs *first_vdm =
+            list_first_entry(&cmd->control_streams, struct hk_cs, node);
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 2);
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+         CHECK(first_vdm && d_vdm && first_vdm != d_vdm &&
+               waits_for(d_vdm->sync.dep, first_vdm));
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("%s carry non_att_visible partial read coalesces in place to base count\n",
+             (carry_active && color_comp) ? "ok  " : "skip");
+   }
+
+   /* 8. Negative safety: descriptor-buffer read fails closed and commits
+    * carried clear ahead of the reader pass. */
+   if (descriptor_buffer.supported) {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      record_empty_color_clear(cb, &rts[0], SIZE, SIZE, 0.35f);
+      struct hk_cs *clear_vdm = last_render(cmd);
+      image_barrier(cb, &rts[0], VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL);
+
+      begin_render(cb, &other, VK_IMAGE_LAYOUT_GENERAL);
+      draw(cb, binds[BUFFER].pipeline, BUFFER, VK_NULL_HANDLE);
+      PROC(CmdEndRendering)(cb);
+      struct hk_cs *reader_vdm = last_render(cmd);
+
+      const VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = rts[0].view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att,
+      };
+      PROC(CmdBeginRendering)(cb, &rp);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (carry_active) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 3);
+         CHECK(clear_vdm && reader_vdm &&
+               waits_for(reader_vdm->sync.dep, clear_vdm));
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("%s carry non_att_visible commits on descriptor buffer read\n",
+             carry_active ? "ok  " : "skip");
+   }
+
+   /* 9. Negative safety: mid-pass barrier split commits carried non_att_visible
+    * clears in place so a subsequent pass on rt[0] cannot drop the clear. */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      record_empty_color_clear(cb, &rts[0], SIZE, SIZE, 0.45f);
+      struct hk_cs *clear_vdm = last_render(cmd);
+      image_barrier(cb, &rts[0], VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL);
+
+      begin_render(cb, &other, VK_IMAGE_LAYOUT_GENERAL);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      const VkMemoryBarrier2 split_mb = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      const VkDependencyInfo split_dep = {
+         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+         .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+         .memoryBarrierCount = 1,
+         .pMemoryBarriers = &split_mb,
+      };
+      PROC(CmdPipelineBarrier2)(cb, &split_dep);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+
+      const VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = rts[0].view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att,
+      };
+      PROC(CmdBeginRendering)(cb, &rp);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (carry_active) {
+         CHECK(clear_vdm &&
+               list_first_entry(&cmd->control_streams, struct hk_cs, node) ==
+                  clear_vdm);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("%s carry non_att_visible commits on mid-pass split\n",
+             carry_active ? "ok  " : "skip");
+   }
+
+   /* 10. kept_vdm_merge safety: Clear rt[0] -> bar(SHADER_READ) -> R1(other,
+    * safe_set) -> R2(other, rt0_set). R2 merges into R1, commits rt[0] ahead
+    * of R1+R2, and R1+R2 waits on rt[0]'s clear VDM. */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      record_empty_color_clear(cb, &rts[0], SIZE, SIZE, 0.55f);
+      struct hk_cs *clear_vdm = last_render(cmd);
+      image_barrier(cb, &rts[0], VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL);
+
+      const VkRenderingAttachmentInfo att1 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = other.view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo att2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = other.view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp1 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att1,
+      };
+      const VkRenderingInfo rp2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att2,
+      };
+      PROC(CmdBeginRendering)(cb, &rp1);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      struct hk_cs *r1 = last_render(cmd);
+
+      PROC(CmdBeginRendering)(cb, &rp2);
+      draw(cb, dyn_color, KNOWN, rt0_set);
+      PROC(CmdEndRendering)(cb);
+      struct hk_cs *r2 = last_render(cmd);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (carry_active) {
+         CHECK(r1 && r2 && r1 == r2);
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 2);
+         CHECK(clear_vdm && waits_for(r1->sync.dep, clear_vdm));
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("%s carry non_att_visible kept_vdm_merge orders R2 read after clear\n",
+             carry_active ? "ok  " : "skip");
+   }
+
+   /* 11. Multi-clear eviction coalescing parity: C1..C4 -> bar -> D where D
+    * triggers UAB or a mid-pass barrier split MUST coalesce C1..C4 in place
+    * ahead of D (2 VDMs for UAB; 3 VDMs for split), matching baseline. */
+   for (unsigned kind = 0; kind < 2; ++kind) {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i) {
+         record_empty_color_clear(cb, &rts[i], SIZE, SIZE, 0.2f * (float)(i + 1));
+         image_barrier(cb, &rts[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_GENERAL);
+      }
+      begin_render(cb, &other, VK_IMAGE_LAYOUT_GENERAL);
+      if (kind == 0) {
+         draw(cb, dyn_color_uab, UNKNOWN, uab_set);
+      } else {
+         draw(cb, dyn_color, KNOWN, safe_set);
+         const VkMemoryBarrier2 split_mb = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         };
+         const VkDependencyInfo split_dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &split_mb,
+         };
+         PROC(CmdPipelineBarrier2)(cb, &split_dep);
+         draw(cb, dyn_color, KNOWN, safe_set);
+      }
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (carry_active && color_comp) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == (kind == 0 ? 2u : 3u));
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   }
+   printf("%s carry non_att_visible multi-clear UAB and split coalesce in place\n",
+          (carry_active && color_comp) ? "ok  " : "skip");
+
+   /* 12. Multi-clear descriptor-buffer eviction parity for BOTH LOAD and CLEAR
+    * passes: C1..C4 -> bar -> D(desc-buf) MUST yield 2 VDMs, 0 CDMs. */
+   if (descriptor_buffer.supported) {
+      for (unsigned use_load = 0; use_load < 2; ++use_load) {
+         VkCommandBuffer cb = begin_command_buffer(pool);
+         VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+         for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i) {
+            record_empty_color_clear(cb, &rts[i], SIZE, SIZE,
+                                     0.2f * (float)(i + 1));
+            image_barrier(cb, &rts[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                          VK_IMAGE_LAYOUT_GENERAL);
+         }
+         const VkRenderingAttachmentInfo att = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = other.view,
+            .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .loadOp = use_load ? VK_ATTACHMENT_LOAD_OP_LOAD
+                               : VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         const VkRenderingInfo rp = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {.extent = {SIZE, SIZE}},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &att,
+         };
+         PROC(CmdBeginRendering)(cb, &rp);
+         draw(cb, binds[BUFFER].pipeline, BUFFER, VK_NULL_HANDLE);
+         PROC(CmdEndRendering)(cb);
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+         if (carry_active && color_comp) {
+            CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 2);
+            CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+         }
+         PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      }
+      printf("%s carry non_att_visible multi-clear desc-buf LOAD+CLEAR coalesce\n",
+             (carry_active && color_comp) ? "ok  " : "skip");
+   }
+
+   /* 13. Dual-run coalescing: C1..C4 -> bar -> D -> C5, C6 -> EndCB.
+    * Both the pre-D run and the tail run coalesce independently (3 VDMs on
+    * HAL300; 2 VDMs + 1 tail CDM on AGX3B), matching baseline. */
+   {
+      struct target tail_rts[2];
+      for (unsigned i = 0; i < 2; ++i) {
+         tail_rts[i] = create_custom_target(
+            COLOR_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+      }
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i) {
+         record_empty_color_clear(cb, &rts[i], SIZE, SIZE, 0.1f * (float)(i + 1));
+         image_barrier(cb, &rts[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_GENERAL);
+      }
+      begin_render(cb, &other, VK_IMAGE_LAYOUT_GENERAL);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      for (unsigned i = 0; i < 2; ++i)
+         record_empty_color_clear(cb, &tail_rts[i], SIZE, SIZE, 0.6f + 0.1f * i);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (carry_active && color_comp) {
+         if (stale) {
+            CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 3);
+            CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+         } else {
+            CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 2);
+            CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 1);
+         }
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      for (unsigned i = 0; i < 2; ++i)
+         destroy_target(&tail_rts[i]);
+      printf("%s carry non_att_visible dual-run C1..C4->bar->D->C5,C6->EndCB\n",
+             (carry_active && color_comp && bloom_disjoint) ? "ok  " : "skip");
+   }
+
+   /* 14. Multi-clear pass-merge preservation: C1..C4 -> bar -> R1(other) ->
+    * R2(other, LOAD). R2 MUST merge into R1 even with 4 kept clear VDMs, and
+    * C1..C4 MUST coalesce in place ahead of R1+R2 (2 VDMs total). */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i) {
+         record_empty_color_clear(cb, &rts[i], SIZE, SIZE, 0.15f * (float)(i + 1));
+         image_barrier(cb, &rts[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_GENERAL);
+      }
+      const VkRenderingAttachmentInfo att1 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = other.view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo att2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = other.view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp1 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att1,
+      };
+      const VkRenderingInfo rp2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att2,
+      };
+      PROC(CmdBeginRendering)(cb, &rp1);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      struct hk_cs *r1 = last_render(cmd);
+
+      PROC(CmdBeginRendering)(cb, &rp2);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      struct hk_cs *r2 = last_render(cmd);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (carry_active && color_comp) {
+         CHECK(r1 && r2 && r1 == r2);
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 2);
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("%s carry non_att_visible 4-clear pass merge + in-place coalesce\n",
+             (carry_active && color_comp) ? "ok  " : "skip");
+   }
+
+   /* 15. Fast-path preservation with carried clears:
+    * 15a. Single carried clear preserves cross-CB render-pack tail.
+    * 15b. Carried clears preserve trailing vkCmdCopyImage2 EOT fold. */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      record_empty_color_clear(cb, &rts[0], SIZE, SIZE, 0.3f);
+      image_barrier(cb, &rts[0], VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL);
+      begin_render(cb, &other, VK_IMAGE_LAYOUT_GENERAL);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (carry_active && bloom_disjoint) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 2);
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+         CHECK(cmd->render_pack.tail);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+
+      struct target copy_src = create_custom_target(
+         COLOR_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+      struct target copy_dst = create_custom_target(
+         COLOR_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+      const bool copy_disjoint =
+         (bloom(&safe_src) & (bloom(&rts[0]) | bloom(&rts[1]) | bloom(&copy_dst))) == 0;
+
+      cb = begin_command_buffer(pool);
+      cmd = hk_cmd_buffer_from_handle(cb);
+      record_empty_color_clear(cb, &rts[0], SIZE, SIZE, 0.3f);
+      record_empty_color_clear(cb, &rts[1], SIZE, SIZE, 0.4f);
+      image_barrier(cb, &rts[0], VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL);
+      image_barrier(cb, &rts[1], VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL);
+
+      const VkRenderingAttachmentInfo catt = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = copy_src.view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo crp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &catt,
+      };
+      PROC(CmdBeginRendering)(cb, &crp);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      image_barrier(cb, &copy_src, VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+      const VkImageCopy2 copy_reg = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+         .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .extent = {SIZE, SIZE, 1},
+      };
+      const VkCopyImageInfo2 copy_info = {
+         .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+         .srcImage = copy_src.image,
+         .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+         .dstImage = copy_dst.image,
+         .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+         .regionCount = 1,
+         .pRegions = &copy_reg,
+      };
+      PROC(CmdCopyImage2)(cb, &copy_info);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (carry_active && color_comp && copy_disjoint) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 2);
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      destroy_target(&copy_src);
+      destroy_target(&copy_dst);
+      printf("%s carry non_att_visible preserves render-pack tail and copy fold\n",
+             (carry_active && color_comp && copy_disjoint) ? "ok  " : "skip");
+   }
+
+   /* 16. No extra wait on D for unrelated work:
+    * C1..C4 -> bar(->FRAGMENT) -> D -> unrelated vkCmdCopyBufferToImage (which
+    * immediately flushes deferred clears before emitting a CDM upload stream).
+    * Both HAL300 and AGX3B MUST leave C1..C4 in place ahead of D (coalesced to
+    * 1 VDM, 0 clear CDMs) so the unrelated upload CDM does NOT wait on D. */
+   {
+      struct target upload_dst = create_custom_target(
+         COLOR_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT, 16, 16,
+         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+      VkBuffer buf;
+      VkDeviceMemory buf_mem;
+      const VkBufferCreateInfo bci = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         .size = 16 * 16 * 4,
+         .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+      };
+      CHECK(PROC(CreateBuffer)(device, &bci, NULL, &buf) == VK_SUCCESS);
+      VkMemoryRequirements breq;
+      PROC(GetBufferMemoryRequirements)(device, buf, &breq);
+      const VkMemoryAllocateInfo bmai = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = breq.size,
+         .memoryTypeIndex = 0,
+      };
+      CHECK(PROC(AllocateMemory)(device, &bmai, NULL, &buf_mem) == VK_SUCCESS);
+      CHECK(PROC(BindBufferMemory)(device, buf, buf_mem, 0) == VK_SUCCESS);
+
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i) {
+         record_empty_color_clear(cb, &rts[i], SIZE, SIZE, 0.2f * (float)(i + 1));
+         image_barrier(cb, &rts[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_GENERAL);
+      }
+      begin_render(cb, &other, VK_IMAGE_LAYOUT_GENERAL);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      struct hk_cs *d_vdm = last_render(cmd);
+      const VkBufferImageCopy copy_reg = {
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .imageExtent = {16, 16, 1},
+      };
+      PROC(CmdCopyBufferToImage)(cb, buf, upload_dst.image,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                 &copy_reg);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (carry_active && color_comp && bloom_disjoint) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 2);
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) >= 1);
+         struct hk_cs *upload_cdm = NULL;
+         list_for_each_entry(struct hk_cs, it, &cmd->control_streams, node) {
+            if (it->type == HK_CS_CDM) {
+               upload_cdm = it;
+               break;
+            }
+         }
+         CHECK(d_vdm && upload_cdm && !waits_for(upload_cdm->sync.dep, d_vdm));
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      PROC(DestroyBuffer)(device, buf, NULL);
+      PROC(FreeMemory)(device, buf_mem, NULL);
+      destroy_target(&upload_dst);
+      printf("%s carry non_att_visible unrelated CDM does not wait on D\n",
+             (carry_active && color_comp && bloom_disjoint) ? "ok  " : "skip");
+   }
+
+   /* 17. FS2CS interaction while carry is active:
+    * C1..C4 -> bar -> fullscreen DONT_CARE pass D on an uncompressed R32_UINT
+    * storage-capable target (actually triggers FS2CS -> CDM on FS2CS-enabled
+    * chips) -> EndCB. C1..C4 MUST coalesce in place ahead of D into 1 clear
+    * VDM while D executes as FS2CS CDM with 0 stale carry state. */
+   {
+      const uint32_t fs2cs_sz = 128;
+      struct target fs2cs_rt = create_custom_target(
+         COLOR_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT, fs2cs_sz, fs2cs_sz,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i) {
+         record_empty_color_clear(cb, &rts[i], SIZE, SIZE, 0.25f * (float)(i + 1));
+         image_barrier(cb, &rts[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_GENERAL);
+      }
+      const VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = fs2cs_rt.view,
+         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {fs2cs_sz, fs2cs_sz}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att,
+      };
+      PROC(CmdBeginRendering)(cb, &rp);
+      PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dyn_color);
+      PROC(CmdBindDescriptorSets)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  binds[KNOWN].layout, 0, 1, &safe_set, 0,
+                                  NULL);
+      PROC(CmdDraw)(cb, 3, 1, 0, 0);
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      const bool fs2cs_chip =
+         carry_active && color_comp && hk_fs2cs_supported_chip(dev->dev.chip);
+      if (fs2cs_chip) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 1);
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 1);
+      } else if (carry_active && color_comp) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 2);
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      destroy_target(&fs2cs_rt);
+      printf("%s carry non_att_visible FS2CS hold/release/execute coalesces cleanly\n",
+             (carry_active && color_comp) ? "ok  " : "skip");
+   }
+
+   /* 18. Plain attachment-only clears + pass merge (contrasting regression
+    * check): C1..C4 (NO shader-read barrier) -> D1(other) -> D2(other, LOAD)
+    * -> G(C1..C4, LOAD). D1+D2 MUST merge into 1 VDM AND keep C1..C4 deferred
+    * so G absorbs all 4 clears as load-op clears (2 VDMs total, 0 clear VDMs,
+    * 0 CDMs). */
+   {
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i)
+         record_empty_color_clear(cb, &rts[i], SIZE, SIZE, 0.1f * (float)(i + 1));
+
+      const VkRenderingAttachmentInfo att1 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = other.view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo att2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = other.view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp1 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att1,
+      };
+      const VkRenderingInfo rp2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att2,
+      };
+      PROC(CmdBeginRendering)(cb, &rp1);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      struct hk_cs *r1 = last_render(cmd);
+
+      PROC(CmdBeginRendering)(cb, &rp2);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      struct hk_cs *r2 = last_render(cmd);
+
+      VkRenderingAttachmentInfo g_atts[4];
+      for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i) {
+         g_atts[i] = (VkRenderingAttachmentInfo){
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = rts[i].view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+      }
+      const VkRenderingInfo grp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = ARRAY_SIZE(g_atts),
+         .pColorAttachments = g_atts,
+      };
+      VkPipeline g_pipe = create_dynamic_pipeline(
+         vs, discard_fs, binds[KNOWN].layout, COLOR_FORMAT, VK_FORMAT_UNDEFINED,
+         VK_FORMAT_UNDEFINED);
+      PROC(CmdBeginRendering)(cb, &grp);
+      draw(cb, g_pipe, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (carry_active) {
+         CHECK(r1 && r2 && r1 == r2);
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 2);
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+      }
+      PROC(DestroyPipeline)(device, g_pipe, NULL);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      printf("%s plain clears stay deferred across pass merge and absorb in consumer\n",
+             carry_active ? "ok  " : "skip");
+   }
+
+   /* 19. AGX3B plain-clear unkeep parity:
+    * 19a. 4 mixed-extent plain clears -> D -> EndCB MUST still unkeep into
+    * 1 batched CDM fill on non-stale chips (1 VDM + 1 CDM, NOT 5 VDMs).
+    * 19b. C1(plain) -> D -> C2(plain) -> EndCB MUST still share 1 CDM fill. */
+   {
+      const uint32_t exts[4] = {64, 96, 128, 160};
+      struct target mix[4];
+      for (unsigned i = 0; i < 4; ++i) {
+         mix[i] = create_custom_target(
+            COLOR_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT, exts[i], exts[i],
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+      }
+
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      for (unsigned i = 0; i < 4; ++i)
+         record_empty_color_clear(cb, &mix[i], exts[i], exts[i], 0.1f * (i + 1));
+      begin_render(cb, &other, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      const bool agx3b_unkeep = carry_active && !stale;
+      if (agx3b_unkeep) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 1);
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 1);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+
+      cb = begin_command_buffer(pool);
+      cmd = hk_cmd_buffer_from_handle(cb);
+      record_empty_color_clear(cb, &mix[0], exts[0], exts[0], 0.2f);
+      begin_render(cb, &other, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      record_empty_color_clear(cb, &mix[1], exts[1], exts[1], 0.3f);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      if (agx3b_unkeep) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 1);
+         CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 1);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      for (unsigned i = 0; i < 4; ++i)
+         destroy_target(&mix[i]);
+      printf("%s AGX3B plain clears across D preserve batched CDM unkeep\n",
+             agx3b_unkeep ? "ok  " : "skip");
+   }
+
+   /* 20. USC-invalidate elision preservation across in-place coalescing:
+    * C1..C4 -> bar -> D1 -> bar -> D2 -> ... -> D6 -> EndCB. Coalescing C1..C4
+    * in place ahead of D1..D6 MUST NOT cancel usc_inval_elided on D2..D6. */
+   {
+      const uint64_t saved_features = dev->dev.params.features;
+      const bool saved_load_hazard_frag = dev->load_hazard_frag;
+      dev->dev.params.features |=
+         DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2 |
+         DRM_ASAHI_FEATURE_VDM_USC_INVALIDATE;
+      dev->load_hazard_frag = true;
+      struct target chain_rts[6];
+      for (unsigned i = 0; i < ARRAY_SIZE(chain_rts); ++i) {
+         chain_rts[i] = create_custom_target(
+            COLOR_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+      }
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i) {
+         record_empty_color_clear(cb, &rts[i], SIZE, SIZE, 0.2f * (float)(i + 1));
+         image_barrier(cb, &rts[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_GENERAL);
+      }
+      struct hk_cs *chain_vdms[6] = {0};
+      for (unsigned i = 0; i < ARRAY_SIZE(chain_rts); ++i) {
+         if (i > 0) {
+            const VkMemoryBarrier2 mb = {
+               .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+               .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+               .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+               .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+               .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+            };
+            const VkDependencyInfo dep = {
+               .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+               .memoryBarrierCount = 1,
+               .pMemoryBarriers = &mb,
+            };
+            PROC(CmdPipelineBarrier2)(cb, &dep);
+         }
+         begin_render(cb, &chain_rts[i], VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+         draw(cb, dyn_color, KNOWN, safe_set);
+         PROC(CmdEndRendering)(cb);
+         chain_vdms[i] = last_render(cmd);
+      }
+      unsigned elided_before = 0;
+      for (unsigned i = 1; i < ARRAY_SIZE(chain_vdms); ++i) {
+         if (chain_vdms[i] && chain_vdms[i]->sync.usc_inval_elided)
+            elided_before++;
+      }
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+
+      const bool elide_chip =
+         carry_active && color_comp &&
+         agx_chip_vdm_usc_inval_elide(dev->dev.chip) &&
+         (dev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2);
+      if (carry_active && color_comp) {
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 1 + ARRAY_SIZE(chain_rts));
+         CHECK(cmd->sync_pass_records_monotonic);
+      }
+      if (elide_chip) {
+         unsigned elided = 0;
+         for (unsigned i = 1; i < ARRAY_SIZE(chain_vdms); ++i) {
+            if (chain_vdms[i] && chain_vdms[i]->sync.usc_inval_elided)
+               elided++;
+         }
+         CHECK(elided_before >= 4);
+         CHECK(elided == elided_before);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      for (unsigned i = 0; i < ARRAY_SIZE(chain_rts); ++i)
+         destroy_target(&chain_rts[i]);
+      dev->dev.params.features = saved_features;
+      dev->load_hazard_frag = saved_load_hazard_frag;
+      printf("%s carry non_att_visible preserves downstream USC-inval elision\n",
+             elide_chip ? "ok  " : "skip");
+   }
+
+   /* 21. Remaining fast paths + pass-merge rollback with carried clears:
+    * 21a. M5 superset upgrade (D1(other) -> D2(other + depth)) with carried clear.
+    * 21b. MSAA 4x resolve fold with carried clear (disjoint folds, overlap refuses).
+    * 21c. Dual-store copy-pass candidate stays active with carried clear.
+    * 21d. Pass-merge rollback (deferred_color_mask -> UAB) preserves plain clears. */
+   {
+      /* 21a: M5 superset upgrade */
+      struct target depth_rt = create_custom_target(
+         VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, SIZE, SIZE,
+         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+      VkPipeline dyn_color_depth = create_dynamic_pipeline(
+         vs, fs, binds[KNOWN].layout, COLOR_FORMAT, VK_FORMAT_D32_SFLOAT,
+         VK_FORMAT_UNDEFINED);
+      VkCommandBuffer cb = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd, cb);
+      record_empty_color_clear(cb, &rts[0], SIZE, SIZE, 0.25f);
+      image_barrier(cb, &rts[0], VK_IMAGE_ASPECT_COLOR_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL);
+      const VkRenderingAttachmentInfo catt1 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = other.view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo catt2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = other.view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingAttachmentInfo datt = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = depth_rt.view,
+         .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp1 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &catt1,
+      };
+      const VkRenderingInfo rp2 = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &catt2,
+         .pDepthAttachment = &datt,
+      };
+      PROC(CmdBeginRendering)(cb, &rp1);
+      draw(cb, dyn_color, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      struct hk_cs *r1 = last_render(cmd);
+      const bool superset_armed = cmd->m5_superset.patchable;
+      PROC(CmdBeginRendering)(cb, &rp2);
+      draw(cb, dyn_color_depth, KNOWN, safe_set);
+      PROC(CmdEndRendering)(cb);
+      struct hk_cs *r2 = last_render(cmd);
+      CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+      if (carry_active) {
+         CHECK(superset_armed);
+         CHECK(r1 && r2 && r1 == r2);
+         CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 2);
+      }
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      PROC(DestroyPipeline)(device, dyn_color_depth, NULL);
+      destroy_target(&depth_rt);
+
+      /* 21b: MSAA 4x resolve fold (disjoint folds; overlapping dst refuses) */
+      const VkImageCreateInfo msaa_ici = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .extent = {SIZE, SIZE, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_4_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+      };
+      struct target msaa4 = {0};
+      CHECK(PROC(CreateImage)(device, &msaa_ici, NULL, &msaa4.image) == VK_SUCCESS);
+      VkMemoryRequirements mreq;
+      PROC(GetImageMemoryRequirements)(device, msaa4.image, &mreq);
+      msaa4.memory = allocate(mreq.size, mreq.memoryTypeBits, 0);
+      CHECK(PROC(BindImageMemory)(device, msaa4.image, msaa4.memory, 0) == VK_SUCCESS);
+      const VkImageViewCreateInfo miv = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = msaa4.image,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+      CHECK(PROC(CreateImageView)(device, &miv, NULL, &msaa4.view) == VK_SUCCESS);
+      struct target res_dst = create_custom_target(
+         VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            VK_IMAGE_USAGE_SAMPLED_BIT);
+      VkPipeline msaa4_pipe = create_msaa4_pipeline(
+         vs, discard_fs, binds[KNOWN].layout, VK_FORMAT_R8G8B8A8_UNORM);
+      for (unsigned overlap = 0; overlap < 2; ++overlap) {
+         struct target *cleared_rt = overlap ? &res_dst : &rts[0];
+         cb = begin_command_buffer(pool);
+         cmd = hk_cmd_buffer_from_handle(cb);
+         record_empty_color_clear(cb, cleared_rt, SIZE, SIZE, 0.35f);
+         image_barrier(cb, cleared_rt, VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_GENERAL);
+         const VkRenderingAttachmentInfo matt = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = msaa4.view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         const VkRenderingInfo mrp = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {.extent = {SIZE, SIZE}},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &matt,
+         };
+         PROC(CmdBeginRendering)(cb, &mrp);
+         PROC(CmdBindPipeline)(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, msaa4_pipe);
+         PROC(CmdDraw)(cb, 3, 1, 0, 0);
+         PROC(CmdEndRendering)(cb);
+         const bool resolve_armed = cmd->state.pending_msaa_resolve.cs != NULL;
+         image_barrier(cb, &msaa4, VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_2_RESOLVE_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+         const VkImageResolve2 rreg = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_RESOLVE_2,
+            .srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .extent = {SIZE, SIZE, 1},
+         };
+         const VkResolveImageInfo2 rinfo = {
+            .sType = VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2,
+            .srcImage = msaa4.image,
+            .srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            .dstImage = res_dst.image,
+            .dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            .regionCount = 1,
+            .pRegions = &rreg,
+         };
+         PROC(CmdResolveImage2)(cb, &rinfo);
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+         if (carry_active) {
+            CHECK(resolve_armed);
+            const unsigned total = count_streams_of_type(cmd, HK_CS_VDM) +
+                                   count_streams_of_type(cmd, HK_CS_CDM);
+            if (!overlap) {
+               if (!agx_chip_g17_m5(dev->dev.chip)) {
+                  CHECK(count_streams_of_type(cmd, HK_CS_VDM) == 2);
+                  CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+               }
+            } else {
+               CHECK(total >= 3);
+            }
+         }
+         PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+      }
+      PROC(DestroyPipeline)(device, msaa4_pipe, NULL);
+      destroy_target(&res_dst);
+      destroy_target(&msaa4);
+
+      /* 21c: Dual-store copy-pass candidate stays active with carried clears */
+      {
+         struct target ds_dst = create_custom_target(
+            COLOR_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+         cb = begin_command_buffer(pool);
+         cmd = hk_cmd_buffer_from_handle(cb);
+         record_empty_color_clear(cb, &rts[0], SIZE, SIZE, 0.3f);
+         image_barrier(cb, &rts[0], VK_IMAGE_ASPECT_COLOR_BIT,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                          VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                       VK_IMAGE_LAYOUT_GENERAL);
+         begin_render(cb, &other, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+         draw(cb, dyn_color, KNOWN, safe_set);
+         PROC(CmdEndRendering)(cb);
+         const bool ds_armed = cmd->state.pending_dual_store.cs != NULL;
+         const VkRenderingAttachmentInfo dsa = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = ds_dst.view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         const VkRenderingInfo dsrp = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {.extent = {SIZE, SIZE}},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &dsa,
+         };
+         PROC(CmdBeginRendering)(cb, &dsrp);
+         const bool ds_copy_active =
+            cmd->state.pending_dual_store.copy_pass_active;
+         draw(cb, dyn_color, KNOWN, safe_set);
+         PROC(CmdEndRendering)(cb);
+         CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+         if (carry_active) {
+            CHECK(ds_armed);
+            CHECK(ds_copy_active);
+         }
+         PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+         destroy_target(&ds_dst);
+      }
+
+      /* 21d: Real pass-merge rollback via deferred_color_mask (D1 writes
+       * other + depth_rb, D2 continues with color_b LOAD + depth_rb LOAD so
+       * deferred_color_mask != 0 and current_cs.gfx == r1_rb before D2's
+       * draw triggers hk_m5_materialize_deferred_colors()):
+       * - mode 0: plain clears rts[0..1] survive rollback and absorb in
+       *   G(rt0), G(rt1) (4 VDMs, 0 CDMs).
+       * - mode 1: non_att_visible clears rts[0..1], D2 draws safe_set; clears
+       *   are re-armed on rollback, survive D2, and absorb in G(rt0..1)
+       *   (4 VDMs, 0 CDMs).
+       * - mode 2: non_att_visible clears rts[0..1], D2 draws uab_set; clears
+       *   are re-armed on rollback, evicted at EndRendering(D2), and coalesced
+       *   in place ahead of D1 (5 VDMs, 0 CDMs). */
+      {
+         struct target depth_rb = create_custom_target(
+            VK_FORMAT_D32_SFLOAT, VK_IMAGE_ASPECT_DEPTH_BIT, SIZE, SIZE,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+         struct target color_b = create_custom_target(
+            COLOR_FORMAT, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+         VkPipeline dyn_rb = create_dynamic_pipeline(
+            vs, fs, binds[KNOWN].layout, COLOR_FORMAT, VK_FORMAT_D32_SFLOAT,
+            VK_FORMAT_UNDEFINED);
+         VkPipeline dyn_rb_uab = create_dynamic_pipeline(
+            vs, fs, binds[UNKNOWN].layout, COLOR_FORMAT, VK_FORMAT_D32_SFLOAT,
+            VK_FORMAT_UNDEFINED);
+         for (unsigned mode = 0; mode < 3; ++mode) {
+            cb = begin_command_buffer(pool);
+            cmd = hk_cmd_buffer_from_handle(cb);
+            for (unsigned i = 0; i < 2; ++i) {
+               record_empty_color_clear(cb, &rts[i], SIZE, SIZE, 0.1f * (i + 1));
+               if (mode > 0) {
+                  image_barrier(cb, &rts[i], VK_IMAGE_ASPECT_COLOR_BIT,
+                                VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                                   VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                VK_IMAGE_LAYOUT_GENERAL);
+               }
+            }
+            const VkRenderingAttachmentInfo d1_c = {
+               .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+               .imageView = other.view,
+               .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+               .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            };
+            const VkRenderingAttachmentInfo d1_z = {
+               .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+               .imageView = depth_rb.view,
+               .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+               .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+               .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            };
+            const VkRenderingInfo d1_rp = {
+               .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+               .renderArea = {.extent = {SIZE, SIZE}},
+               .layerCount = 1,
+               .colorAttachmentCount = 1,
+               .pColorAttachments = &d1_c,
+               .pDepthAttachment = &d1_z,
+            };
+            PROC(CmdBeginRendering)(cb, &d1_rp);
+            draw(cb, dyn_rb, KNOWN, safe_set);
+            PROC(CmdEndRendering)(cb);
+            struct hk_cs *r1_rb = last_render(cmd);
+
+            const VkRenderingAttachmentInfo d2_c = {
+               .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+               .imageView = color_b.view,
+               .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+               .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+               .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            };
+            const VkRenderingAttachmentInfo d2_z = {
+               .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+               .imageView = depth_rb.view,
+               .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+               .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+               .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            };
+            const VkRenderingInfo d2_rp = {
+               .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+               .renderArea = {.extent = {SIZE, SIZE}},
+               .layerCount = 1,
+               .colorAttachmentCount = 1,
+               .pColorAttachments = &d2_c,
+               .pDepthAttachment = &d2_z,
+            };
+            PROC(CmdBeginRendering)(cb, &d2_rp);
+            const bool merged_deferred_color =
+               cmd->current_cs.gfx == r1_rb &&
+               cmd->state.gfx.render.deferred_color_mask != 0;
+            if (mode == 2)
+               draw(cb, dyn_rb_uab, UNKNOWN, uab_set);
+            else
+               draw(cb, dyn_rb, KNOWN, safe_set);
+            PROC(CmdEndRendering)(cb);
+            struct hk_cs *r2_rb = last_render(cmd);
+
+            for (unsigned i = 0; i < 2; ++i) {
+               const VkRenderingAttachmentInfo gatt = {
+                  .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                  .imageView = rts[i].view,
+                  .imageLayout = mode > 0 ? VK_IMAGE_LAYOUT_GENERAL
+                                          : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                  .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+               };
+               const VkRenderingInfo grp = {
+                  .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                  .renderArea = {.extent = {SIZE, SIZE}},
+                  .layerCount = 1,
+                  .colorAttachmentCount = 1,
+                  .pColorAttachments = &gatt,
+               };
+               PROC(CmdBeginRendering)(cb, &grp);
+               draw(cb, dyn_color, KNOWN, safe_set);
+               PROC(CmdEndRendering)(cb);
+            }
+            CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
+            if (carry_active && color_comp) {
+               CHECK(merged_deferred_color);
+               CHECK(r1_rb && r2_rb && r1_rb != r2_rb);
+               CHECK(count_streams_of_type(cmd, HK_CS_VDM) ==
+                     (mode == 2 ? 5u : 4u));
+               CHECK(count_streams_of_type(cmd, HK_CS_CDM) == 0);
+            }
+            PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+         }
+         PROC(DestroyPipeline)(device, dyn_rb, NULL);
+         PROC(DestroyPipeline)(device, dyn_rb_uab, NULL);
+         destroy_target(&color_b);
+         destroy_target(&depth_rb);
+      }
+
+      printf("%s carry non_att_visible preserves superset, resolve-fold, dual-store, and rollback\n",
+             carry_active ? "ok  " : "skip");
+   }
+
+   PROC(DestroyPipeline)(device, dyn_color, NULL);
+   PROC(DestroyPipeline)(device, dyn_color_uab, NULL);
+   destroy_target(&safe_src);
+   for (unsigned i = 0; i < ARRAY_SIZE(rts); ++i)
+      destroy_target(&rts[i]);
+}
+
+static void
+record_att_only_barrier(VkCommandBuffer cb)
+{
+   /* Exact attachment-only cross-CB barrier shape (EARLY/LATE FRAG + COLOR_ATT
+    * -> same, zero vertex dstStage). */
+   const VkMemoryBarrier2 bar = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+      .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                       VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+   };
+   PROC(CmdPipelineBarrier2)(cb, &(VkDependencyInfo){
+                                    .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                    .memoryBarrierCount = 1,
+                                    .pMemoryBarriers = &bar,
+                                 });
+}
+
+static void
+record_empty_u32_clear(VkCommandBuffer cb, const struct target *t,
+                       uint32_t value)
+{
+   const VkRenderingAttachmentInfo att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = t->view,
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      .clearValue = {.color = {.uint32 = {value, 0, 0, 1}}},
+   };
+   const VkRenderingInfo rp = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.extent = {SIZE, SIZE}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &att,
+   };
+   PROC(CmdBeginRendering)(cb, &rp);
+   PROC(CmdEndRendering)(cb);
+}
+
+static void
+record_load_draw_pass(VkCommandBuffer cb, const struct target *t,
+                      uint32_t area_w, uint32_t area_h)
+{
+   const VkRenderingAttachmentInfo att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = t->view,
+      .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   const VkRenderingInfo rp = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = {.extent = {area_w, area_h}},
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &att,
+   };
+   PROC(CmdBeginRendering)(cb, &rp);
+   draw(cb, binds[KNOWN].pipeline, KNOWN, source_sets[KNOWN]);
+   PROC(CmdEndRendering)(cb);
+}
+
+static void
+resolve_pair(struct hk_queue *q, bool ordered, VkCommandBuffer cb1,
+             VkCommandBuffer cb2)
+{
+   memset(q, 0, sizeof(*q));
+   q->vk.base.device = &dev->vk;
+   q->sync.exact_prior = true;
+   q->sync.load_hazard_frag = ordered;
+   q->drm.timeline_value = 1;
+   struct hk_cmd_buffer *cbs[2] = {
+      hk_cmd_buffer_from_handle(cb1),
+      hk_cmd_buffer_from_handle(cb2),
+   };
+   CHECK(hk_sync_resolve_submit(q, cbs, 2, false, false, 0, NULL));
+}
+
+static void
+check_cross_cb_deferred_clear_ta_split(VkCommandPool pool)
+{
+   if (!agx_chip_agx3_path(dev->dev.chip))
+      return;
+
+   const bool saved_load_hazard_frag = dev->load_hazard_frag;
+   struct hk_queue *q = calloc(1, sizeof(*q));
+   CHECK(q != NULL);
+
+   /* Uncompressed R32_UINT and RGBA8 targets plus a compressed RGBA8 target. */
+   dev->dev.debug |= AGX_DBG_NOCOMPRESS;
+   struct target uncomp_r32 = create_custom_target(
+      VK_FORMAT_R32_UINT, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+         VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+   struct target uncomp_rgba8 = create_custom_target(
+      VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+   dev->dev.debug &= ~AGX_DBG_NOCOMPRESS;
+   struct target comp_rt = create_custom_target(
+      VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT, SIZE, SIZE,
+      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+   CHECK(!hk_image_from_handle(uncomp_r32.image)->planes[0].layout.compressed);
+   CHECK(!hk_image_from_handle(uncomp_rgba8.image)->planes[0].layout.compressed);
+
+   /* D3D12-style transient heap: two ALIAS_BIT images sharing one memory with
+    * no VkBuffer bound to it. */
+   struct target alias_img1 = {0}, alias_img2 = {0};
+   VkDeviceMemory alias_mem = VK_NULL_HANDLE;
+   {
+      dev->dev.debug |= AGX_DBG_NOCOMPRESS;
+      const VkImageCreateInfo ici = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = VK_IMAGE_CREATE_ALIAS_BIT,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R32_UINT,
+         .extent = {SIZE, SIZE, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_STORAGE_BIT,
+      };
+      CHECK(PROC(CreateImage)(device, &ici, NULL, &alias_img1.image) ==
+            VK_SUCCESS);
+      CHECK(PROC(CreateImage)(device, &ici, NULL, &alias_img2.image) ==
+            VK_SUCCESS);
+      dev->dev.debug &= ~AGX_DBG_NOCOMPRESS;
+      VkMemoryRequirements req;
+      PROC(GetImageMemoryRequirements)(device, alias_img1.image, &req);
+      alias_mem = allocate(req.size, req.memoryTypeBits, 0);
+      CHECK(PROC(BindImageMemory)(device, alias_img1.image, alias_mem, 0) ==
+            VK_SUCCESS);
+      CHECK(PROC(BindImageMemory)(device, alias_img2.image, alias_mem, 0) ==
+            VK_SUCCESS);
+      const VkImageViewCreateInfo ivci1 = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = alias_img1.image,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_R32_UINT,
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+      CHECK(PROC(CreateImageView)(device, &ivci1, NULL, &alias_img1.view) ==
+            VK_SUCCESS);
+      VkImageViewCreateInfo ivci2 = ivci1;
+      ivci2.image = alias_img2.image;
+      CHECK(PROC(CreateImageView)(device, &ivci2, NULL, &alias_img2.view) ==
+            VK_SUCCESS);
+   }
+
+   /* ALIAS_BIT image sharing memory with a VkBuffer before recording. */
+   struct target buf_alias_img = {0};
+   VkBuffer buf_alias_buf = VK_NULL_HANDLE;
+   VkDeviceMemory buf_alias_mem = VK_NULL_HANDLE;
+   {
+      dev->dev.debug |= AGX_DBG_NOCOMPRESS;
+      const VkImageCreateInfo ici = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = VK_IMAGE_CREATE_ALIAS_BIT,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R32_UINT,
+         .extent = {SIZE, SIZE, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_STORAGE_BIT,
+      };
+      CHECK(PROC(CreateImage)(device, &ici, NULL, &buf_alias_img.image) ==
+            VK_SUCCESS);
+      dev->dev.debug &= ~AGX_DBG_NOCOMPRESS;
+      const VkBufferCreateInfo bci = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         .size = 4096,
+         .usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+      };
+      CHECK(PROC(CreateBuffer)(device, &bci, NULL, &buf_alias_buf) ==
+            VK_SUCCESS);
+      VkMemoryRequirements ireq, breq;
+      PROC(GetImageMemoryRequirements)(device, buf_alias_img.image, &ireq);
+      PROC(GetBufferMemoryRequirements)(device, buf_alias_buf, &breq);
+      const uint32_t bits = ireq.memoryTypeBits & breq.memoryTypeBits;
+      CHECK(bits != 0);
+      buf_alias_mem = allocate(MAX2(ireq.size, breq.size), bits, 0);
+      CHECK(PROC(BindImageMemory)(device, buf_alias_img.image, buf_alias_mem,
+                                  0) == VK_SUCCESS);
+      CHECK(PROC(BindBufferMemory)(device, buf_alias_buf, buf_alias_mem, 0) ==
+            VK_SUCCESS);
+      const VkImageViewCreateInfo ivci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = buf_alias_img.image,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_R32_UINT,
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+      CHECK(PROC(CreateImageView)(device, &ivci, NULL, &buf_alias_img.view) ==
+            VK_SUCCESS);
+   }
+
+   /* ALIAS_BIT image whose memory receives a VkBuffer bind after recording
+    * (exercises submit-time alias_mem_stale fallback). */
+   struct target post_alias_img = {0};
+   VkBuffer post_alias_buf = VK_NULL_HANDLE;
+   VkDeviceMemory post_alias_mem = VK_NULL_HANDLE;
+   {
+      dev->dev.debug |= AGX_DBG_NOCOMPRESS;
+      const VkImageCreateInfo ici = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+         .flags = VK_IMAGE_CREATE_ALIAS_BIT,
+         .imageType = VK_IMAGE_TYPE_2D,
+         .format = VK_FORMAT_R32_UINT,
+         .extent = {SIZE, SIZE, 1},
+         .mipLevels = 1,
+         .arrayLayers = 1,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_STORAGE_BIT,
+      };
+      CHECK(PROC(CreateImage)(device, &ici, NULL, &post_alias_img.image) ==
+            VK_SUCCESS);
+      dev->dev.debug &= ~AGX_DBG_NOCOMPRESS;
+      const VkBufferCreateInfo bci = {
+         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+         .size = 4096,
+         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+      };
+      CHECK(PROC(CreateBuffer)(device, &bci, NULL, &post_alias_buf) ==
+            VK_SUCCESS);
+      VkMemoryRequirements ireq, breq;
+      PROC(GetImageMemoryRequirements)(device, post_alias_img.image, &ireq);
+      PROC(GetBufferMemoryRequirements)(device, post_alias_buf, &breq);
+      const uint32_t bits = ireq.memoryTypeBits & breq.memoryTypeBits;
+      CHECK(bits != 0);
+      post_alias_mem = allocate(MAX2(ireq.size, breq.size), bits, 0);
+      CHECK(PROC(BindImageMemory)(device, post_alias_img.image, post_alias_mem,
+                                  0) == VK_SUCCESS);
+      const VkImageViewCreateInfo ivci = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = post_alias_img.image,
+         .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_R32_UINT,
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+      CHECK(PROC(CreateImageView)(device, &ivci, NULL, &post_alias_img.view) ==
+            VK_SUCCESS);
+   }
+
+   const VkBufferCreateInfo dummy_bci = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = (VkDeviceSize)SIZE * SIZE * 4,
+      .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+               VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+   };
+   VkBuffer dummy_buf = VK_NULL_HANDLE;
+   CHECK(PROC(CreateBuffer)(device, &dummy_bci, NULL, &dummy_buf) == VK_SUCCESS);
+   VkMemoryRequirements dummy_req;
+   PROC(GetBufferMemoryRequirements)(device, dummy_buf, &dummy_req);
+   VkDeviceMemory dummy_mem =
+      allocate(dummy_req.size, dummy_req.memoryTypeBits, 0);
+   CHECK(PROC(BindBufferMemory)(device, dummy_buf, dummy_mem, 0) == VK_SUCCESS);
+
+   VkQueryPool qp = VK_NULL_HANDLE;
+   const VkQueryPoolCreateInfo qpci = {
+      .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+      .queryType = VK_QUERY_TYPE_TIMESTAMP,
+      .queryCount = 2,
+   };
+   CHECK(PROC(CreateQueryPool)(device, &qpci, NULL, &qp) == VK_SUCCESS);
+
+   /* 1. Positive (apibar=COLOR/DEPTH->COLOR/DEPTH, zero vertex dstStage):
+    * cb1 clears uncompressed R32_UINT via empty RP -> kept VDM, 0 CDM fills,
+    * hk_cclear layer recorded. cb2 loads it after attachment-only barrier ->
+    * TA||3D split in both single-submit and cross-submit resolves. */
+   {
+      dev->load_hazard_frag = true;
+      VkCommandBuffer cb1 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd1, cb1);
+      record_empty_u32_clear(cb1, &uncomp_r32, 7);
+      CHECK(PROC(EndCommandBuffer)(cb1) == VK_SUCCESS);
+      CHECK(count_streams_of_type(cmd1, HK_CS_VDM) == 1);
+      CHECK(count_streams_of_type(cmd1, HK_CS_CDM) == 0);
+      CHECK(cmd1->cclear.layer_count == 1);
+      struct hk_cs *v1 = last_render(cmd1);
+      CHECK(v1 && v1->cr.process_empty_tiles);
+
+      VkCommandBuffer cb2 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd2, cb2);
+      record_att_only_barrier(cb2);
+      record_load_draw_pass(cb2, &uncomp_r32, SIZE, SIZE);
+      CHECK(PROC(EndCommandBuffer)(cb2) == VK_SUCCESS);
+      struct hk_cs *r2 = last_render(cmd2);
+      CHECK(r2 != NULL);
+
+      resolve_pair(q, true, cb1, cb2);
+      CHECK(r2->sync.resolved.ta_split);
+      CHECK(r2->sync.resolved.barrier[HK_SYNC_VDM] == v1->sync.resolved.index);
+      CHECK(r2->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+            DRM_ASAHI_BARRIER_NONE);
+      CHECK(r2->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+      CHECK(r2->sync.resolved.barrier[HK_SYNC_CDM] == DRM_ASAHI_BARRIER_NONE);
+      CHECK(r2->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+            DRM_ASAHI_BARRIER_NONE);
+
+      /* Separate submits: cb1 in submit 1, cb2 in submit 2. */
+      memset(q, 0, sizeof(*q));
+      q->vk.base.device = &dev->vk;
+      q->sync.exact_prior = true;
+      q->sync.load_hazard_frag = true;
+      q->drm.timeline_value = 1;
+      CHECK(hk_sync_resolve_submit(q, &cmd1, 1, false, false, 0, NULL));
+      q->drm.timeline_value = 2;
+      CHECK(hk_sync_resolve_submit(q, &cmd2, 1, false, false, 0, NULL));
+      CHECK(r2->sync.resolved.ta_split);
+      CHECK(r2->sync.resolved.prior[HK_SYNC_VDM] == 1);
+      CHECK(r2->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+            DRM_ASAHI_BARRIER_NONE);
+      CHECK(r2->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb1);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb2);
+      printf("ok   cross-CB deferred-clear VDM unlocks TA||3D with att-only barrier\n");
+   }
+
+   /* 2. Positive (no API barrier in cb2, multi-RT uncompressed clear coalesced
+    * into 1 VDM): cb2 loads cleared RT -> whole-tile VDM load hazard unlocks
+    * TA||3D. */
+   {
+      dev->load_hazard_frag = true;
+      VkCommandBuffer cb1 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd1, cb1);
+      record_empty_u32_clear(cb1, &uncomp_r32, 9);
+      record_empty_color_clear(cb1, &uncomp_rgba8, SIZE, SIZE, 0.5f);
+      CHECK(PROC(EndCommandBuffer)(cb1) == VK_SUCCESS);
+      CHECK(count_streams_of_type(cmd1, HK_CS_VDM) == 1);
+      CHECK(count_streams_of_type(cmd1, HK_CS_CDM) == 0);
+      struct hk_cs *v1 = last_render(cmd1);
+
+      VkCommandBuffer cb2 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd2, cb2);
+      record_load_draw_pass(cb2, &uncomp_r32, SIZE, SIZE);
+      CHECK(PROC(EndCommandBuffer)(cb2) == VK_SUCCESS);
+      struct hk_cs *r2 = last_render(cmd2);
+
+      resolve_pair(q, true, cb1, cb2);
+      CHECK(r2->sync.resolved.ta_split);
+      CHECK(r2->sync.resolved.barrier[HK_SYNC_VDM] == v1->sync.resolved.index);
+      CHECK(r2->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+            DRM_ASAHI_BARRIER_NONE);
+      CHECK(r2->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb1);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb2);
+      printf("ok   cross-CB coalesced uncompressed clear VDM unlocks TA||3D without apibar\n");
+   }
+
+   /* 3. Positive (mixed compressed + uncompressed coalesced WITH an earlier
+    * independent compute stream still open in cb1): prior open CDM stream
+    * closes cleanly at EndCommandBuffer, clears coalesce into 1 VDM with 0
+    * extra CDM fills, hk_cclear records uncomp_r32, and cb2 gets TA||3D. */
+   {
+      dev->load_hazard_frag = true;
+      VkCommandBuffer cb1 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd1, cb1);
+      struct hk_cs *open_cdm = hk_cmd_buffer_get_cs(cmd1, true);
+      CHECK(open_cdm != NULL);
+      open_cdm->stats.cmds++;
+      record_empty_color_clear(cb1, &comp_rt, SIZE, SIZE, 0.25f);
+      record_empty_u32_clear(cb1, &uncomp_r32, 11);
+      CHECK(cmd1->current_cs.cs == open_cdm);
+      CHECK(PROC(EndCommandBuffer)(cb1) == VK_SUCCESS);
+      CHECK(count_streams_of_type(cmd1, HK_CS_VDM) == 1);
+      CHECK(count_streams_of_type(cmd1, HK_CS_CDM) == 1);
+      CHECK(cmd1->cclear.layer_count == 1);
+      struct hk_cs *v1 = last_render(cmd1);
+
+      VkCommandBuffer cb2 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd2, cb2);
+      record_att_only_barrier(cb2);
+      record_load_draw_pass(cb2, &uncomp_r32, SIZE, SIZE);
+      CHECK(PROC(EndCommandBuffer)(cb2) == VK_SUCCESS);
+      struct hk_cs *r2 = last_render(cmd2);
+
+      resolve_pair(q, true, cb1, cb2);
+      CHECK(r2->sync.resolved.ta_split);
+      CHECK(r2->sync.resolved.barrier[HK_SYNC_VDM] == v1->sync.resolved.index);
+      CHECK(r2->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+            DRM_ASAHI_BARRIER_NONE);
+      CHECK(r2->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+      CHECK(r2->sync.resolved.barrier_ta[HK_SYNC_CDM] ==
+            DRM_ASAHI_BARRIER_NONE);
+      CHECK(r2->sync.resolved.prior_ta[HK_SYNC_CDM] == 0);
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb1);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb2);
+      printf("ok   cross-CB mixed compressed+uncompressed clear coalesces behind open CDM\n");
+   }
+
+   /* 4. Positive (ALIAS_BIT image-only heap alias, no VkBuffer): still keeps
+    * VDM and unlocks TA||3D in cb2. */
+   {
+      dev->load_hazard_frag = true;
+      VkCommandBuffer cb1 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd1, cb1);
+      record_empty_u32_clear(cb1, &alias_img1, 13);
+      CHECK(PROC(EndCommandBuffer)(cb1) == VK_SUCCESS);
+      CHECK(count_streams_of_type(cmd1, HK_CS_VDM) == 1);
+      CHECK(count_streams_of_type(cmd1, HK_CS_CDM) == 0);
+      struct hk_cs *v1 = last_render(cmd1);
+
+      VkCommandBuffer cb2 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd2, cb2);
+      record_att_only_barrier(cb2);
+      record_load_draw_pass(cb2, &alias_img1, SIZE, SIZE);
+      CHECK(PROC(EndCommandBuffer)(cb2) == VK_SUCCESS);
+      struct hk_cs *r2 = last_render(cmd2);
+
+      resolve_pair(q, true, cb1, cb2);
+      CHECK(r2->sync.resolved.ta_split);
+      CHECK(r2->sync.resolved.barrier[HK_SYNC_VDM] == v1->sync.resolved.index);
+      CHECK(r2->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+            DRM_ASAHI_BARRIER_NONE);
+      CHECK(r2->sync.resolved.prior_ta[HK_SYNC_VDM] == 0);
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb1);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb2);
+      printf("ok   cross-CB ALIAS_BIT image-only heap alias unlocks TA||3D\n");
+   }
+
+   /* 5. Negative (!ORDERED_PARTIAL_RENDERS): uncompressed clear VDM drops back
+    * to CDM fill and cb2 stays serialized (ta_split == false). */
+   {
+      dev->load_hazard_frag = false;
+      VkCommandBuffer cb1 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd1, cb1);
+      record_empty_u32_clear(cb1, &uncomp_r32, 7);
+      CHECK(PROC(EndCommandBuffer)(cb1) == VK_SUCCESS);
+      CHECK(count_streams_of_type(cmd1, HK_CS_VDM) == 0);
+      CHECK(count_streams_of_type(cmd1, HK_CS_CDM) >= 1);
+
+      VkCommandBuffer cb2 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd2, cb2);
+      record_att_only_barrier(cb2);
+      record_load_draw_pass(cb2, &uncomp_r32, SIZE, SIZE);
+      CHECK(PROC(EndCommandBuffer)(cb2) == VK_SUCCESS);
+      struct hk_cs *r2 = last_render(cmd2);
+
+      resolve_pair(q, false, cb1, cb2);
+      CHECK(!r2->sync.resolved.ta_split);
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb1);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb2);
+      printf("ok   cross-CB !ORDERED_PARTIAL_RENDERS drops to CDM fill and serializes\n");
+   }
+
+   /* 6a. Non-aliased COLOR_ATTACHMENT_OPTIMAL clear across a global memory
+    * barrier without a layout transition stays attachment-only and keeps its
+    * VDM at EndCommandBuffer(). */
+   {
+      dev->load_hazard_frag = true;
+      VkCommandBuffer cb1 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd1, cb1);
+      record_empty_u32_clear(cb1, &uncomp_r32, 7);
+      const VkMemoryBarrier2 to_cs = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      PROC(CmdPipelineBarrier2)(
+         cb1, &(VkDependencyInfo){
+                 .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                 .memoryBarrierCount = 1,
+                 .pMemoryBarriers = &to_cs,
+              });
+      CHECK(cmd1->state.deferred_clear_count == 1);
+      CHECK(!cmd1->state.deferred_clear[0].non_att_visible);
+      CHECK(PROC(EndCommandBuffer)(cb1) == VK_SUCCESS);
+      CHECK(count_streams_of_type(cmd1, HK_CS_VDM) == 1);
+      CHECK(count_streams_of_type(cmd1, HK_CS_CDM) == 0);
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb1);
+      printf("ok   cross-CB global barrier on non-aliased attachment-only clear keeps VDM\n");
+   }
+
+   /* 6b. Negative (layout-exposing non_att_visible barrier in cb1): marks
+    * non_att_visible, drops VDM to CDM fill at EndCommandBuffer(), and
+    * serializes cb2. */
+   {
+      dev->load_hazard_frag = true;
+      VkCommandBuffer cb1 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd1, cb1);
+      record_empty_u32_clear(cb1, &uncomp_r32, 7);
+      const VkImageMemoryBarrier2 to_cs = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+         .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+         .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+         .image = uncomp_r32.image,
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+      PROC(CmdPipelineBarrier2)(
+         cb1, &(VkDependencyInfo){
+                 .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                 .imageMemoryBarrierCount = 1,
+                 .pImageMemoryBarriers = &to_cs,
+              });
+      CHECK(cmd1->state.deferred_clear_count == 1);
+      CHECK(cmd1->state.deferred_clear[0].non_att_visible);
+      CHECK(PROC(EndCommandBuffer)(cb1) == VK_SUCCESS);
+      CHECK(count_streams_of_type(cmd1, HK_CS_VDM) == 0);
+      CHECK(count_streams_of_type(cmd1, HK_CS_CDM) >= 1);
+
+      VkCommandBuffer cb2 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd2, cb2);
+      record_load_draw_pass(cb2, &uncomp_r32, SIZE, SIZE);
+      CHECK(PROC(EndCommandBuffer)(cb2) == VK_SUCCESS);
+      struct hk_cs *r2 = last_render(cmd2);
+
+      resolve_pair(q, true, cb1, cb2);
+      CHECK(!r2->sync.resolved.ta_split);
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb1);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb2);
+      printf("ok   cross-CB non_att_visible barrier in cb1 drops VDM and serializes\n");
+   }
+
+   /* 7. Negative (vertex-shader read barrier and transfer read barrier in
+    * cb2): both wait strictly on cb1's kept clear VDM. */
+   {
+      dev->load_hazard_frag = true;
+      VkCommandBuffer cb1 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd1, cb1);
+      record_empty_u32_clear(cb1, &uncomp_r32, 7);
+      CHECK(PROC(EndCommandBuffer)(cb1) == VK_SUCCESS);
+      CHECK(count_streams_of_type(cmd1, HK_CS_VDM) == 1);
+      struct hk_cs *v1 = last_render(cmd1);
+
+      VkCommandBuffer cb2_vtx = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd2_vtx, cb2_vtx);
+      const VkMemoryBarrier2 to_vtx = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT,
+      };
+      PROC(CmdPipelineBarrier2)(
+         cb2_vtx, &(VkDependencyInfo){
+                     .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                     .memoryBarrierCount = 1,
+                     .pMemoryBarriers = &to_vtx,
+                  });
+      {
+         const VkRenderingAttachmentInfo att_vtx = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = uncomp_r32.view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         };
+         const VkRenderingInfo rp_vtx = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {.extent = {SIZE, SIZE}},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &att_vtx,
+         };
+         PROC(CmdBeginRendering)(cb2_vtx, &rp_vtx);
+         draw(cb2_vtx, binds[KNOWN].pipeline, KNOWN, source_sets[KNOWN]);
+         hk_sync_vertex_images(cmd2_vtx, cmd2_vtx->current_cs.gfx);
+         PROC(CmdEndRendering)(cb2_vtx);
+      }
+      CHECK(PROC(EndCommandBuffer)(cb2_vtx) == VK_SUCCESS);
+      struct hk_cs *r2_vtx = last_render(cmd2_vtx);
+
+      resolve_pair(q, true, cb1, cb2_vtx);
+      CHECK(!r2_vtx->sync.resolved.ta_split);
+      CHECK(r2_vtx->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+            v1->sync.resolved.index);
+
+      VkCommandBuffer cb2_xfer = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd2_xfer, cb2_xfer);
+      const VkMemoryBarrier2 to_xfer = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+         .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT,
+      };
+      PROC(CmdPipelineBarrier2)(
+         cb2_xfer, &(VkDependencyInfo){
+                      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                      .memoryBarrierCount = 1,
+                      .pMemoryBarriers = &to_xfer,
+                   });
+      const VkBufferImageCopy region = {
+         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+         .imageExtent = {16, 16, 1},
+      };
+      PROC(CmdCopyImageToBuffer)(cb2_xfer, uncomp_r32.image,
+                                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                 dummy_buf, 1, &region);
+      CHECK(PROC(EndCommandBuffer)(cb2_xfer) == VK_SUCCESS);
+      struct hk_cs *copy_cs = NULL;
+      list_for_each_entry(struct hk_cs, it, &cmd2_xfer->control_streams, node) {
+         if (it->type == HK_CS_CDM) {
+            copy_cs = it;
+            break;
+         }
+      }
+      CHECK(copy_cs != NULL);
+
+      resolve_pair(q, true, cb1, cb2_xfer);
+      CHECK(copy_cs->sync.resolved.barrier[HK_SYNC_VDM] ==
+            v1->sync.resolved.index);
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb1);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb2_vtx);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb2_xfer);
+      printf("ok   cross-CB vertex/transfer read barriers in cb2 stay strictly ordered\n");
+   }
+
+   /* 8. Negative (partial non-tile-aligned renderArea in cb2): must not split
+    * TA/3D across partial tile hazards. */
+   {
+      dev->load_hazard_frag = true;
+      VkCommandBuffer cb1 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd1, cb1);
+      record_empty_u32_clear(cb1, &uncomp_r32, 7);
+      CHECK(PROC(EndCommandBuffer)(cb1) == VK_SUCCESS);
+      struct hk_cs *v1 = last_render(cmd1);
+
+      VkCommandBuffer cb2 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd2, cb2);
+      record_att_only_barrier(cb2);
+      record_load_draw_pass(cb2, &uncomp_r32, 17, 17);
+      CHECK(PROC(EndCommandBuffer)(cb2) == VK_SUCCESS);
+      struct hk_cs *r2 = last_render(cmd2);
+
+      resolve_pair(q, true, cb1, cb2);
+      CHECK(!r2->sync.resolved.ta_split);
+      CHECK(r2->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+            v1->sync.resolved.index);
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb1);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb2);
+      printf("ok   cross-CB partial renderArea in cb2 keeps full VDM wait\n");
+   }
+
+   /* 9. Negative (timestamp query on clear-only RP in cb1): VDM keeps its
+    * timestamp intact without being deferred away. */
+   {
+      dev->load_hazard_frag = true;
+      VkCommandBuffer cb1 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd1, cb1);
+      PROC(CmdResetQueryPool)(cb1, qp, 0, 1);
+      const VkRenderingAttachmentInfo att = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = uncomp_r32.view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .clearValue = {.color = {.uint32 = {7, 0, 0, 1}}},
+      };
+      const VkRenderingInfo rp = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att,
+      };
+      PROC(CmdBeginRendering)(cb1, &rp);
+      PROC(CmdWriteTimestamp2)(cb1, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, qp,
+                               0);
+      PROC(CmdEndRendering)(cb1);
+      CHECK(PROC(EndCommandBuffer)(cb1) == VK_SUCCESS);
+      CHECK(count_streams_of_type(cmd1, HK_CS_VDM) == 1);
+      struct hk_cs *v1 = last_render(cmd1);
+      CHECK(v1 && (v1->timestamp.start.handle || v1->timestamp.end.handle));
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb1);
+      printf("ok   cross-CB timestamp query on clear-only RP stays intact\n");
+   }
+
+   /* 10. Negative (buffer-aliased image before record AND post-record buffer
+    * bind triggering submit-time alias_att_bloom_stale): both force TA
+    * serialization against a disjoint vertex-stage image read. */
+   {
+      dev->load_hazard_frag = true;
+      VkCommandBuffer cb1 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd1, cb1);
+      record_empty_u32_clear(cb1, &buf_alias_img, 7);
+      CHECK(PROC(EndCommandBuffer)(cb1) == VK_SUCCESS);
+      struct hk_cs *v1 = last_render(cmd1);
+      CHECK(v1 != NULL);
+      CHECK(v1->sync.att_bloom == UINT64_MAX);
+
+      VkCommandBuffer cb2 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd2, cb2);
+      const VkMemoryBarrier2 to_vs = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+         .dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+         .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      };
+      PROC(CmdPipelineBarrier2)(
+         cb2, &(VkDependencyInfo){
+                 .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                 .memoryBarrierCount = 1,
+                 .pMemoryBarriers = &to_vs,
+              });
+      const VkRenderingAttachmentInfo att_buf = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = buf_alias_img.view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp_buf = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att_buf,
+      };
+      PROC(CmdBeginRendering)(cb2, &rp_buf);
+      draw(cb2, binds[KNOWN].pipeline, KNOWN, source_sets[KNOWN]);
+      CHECK(cmd2->current_cs.gfx != NULL);
+      hk_sync_vertex_images_bloom(cmd2, cmd2->current_cs.gfx, 1ull);
+      PROC(CmdEndRendering)(cb2);
+      CHECK(PROC(EndCommandBuffer)(cb2) == VK_SUCCESS);
+      struct hk_cs *r2 = last_render(cmd2);
+
+      resolve_pair(q, true, cb1, cb2);
+      CHECK(!r2->sync.resolved.ta_split);
+      CHECK(r2->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+            v1->sync.resolved.index);
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb1);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb2);
+
+      /* Post-record buffer bind onto post_alias_mem bumps image_va_alias_gen
+       * so submit-time alias_att_bloom_stale upgrades the kept clear VDM's
+       * bloom to UINT64_MAX and forces full VDM TA serialization. */
+      cb1 = begin_command_buffer(pool);
+      cmd1 = hk_cmd_buffer_from_handle(cb1);
+      record_empty_u32_clear(cb1, &post_alias_img, 7);
+      CHECK(PROC(EndCommandBuffer)(cb1) == VK_SUCCESS);
+      v1 = last_render(cmd1);
+      CHECK(v1 != NULL);
+      CHECK(v1->sync.att_bloom != UINT64_MAX);
+      CHECK(cmd1->sync.used_alias_att_bloom);
+
+      uint64_t disjoint_bloom = 1ull;
+      while (v1->sync.att_bloom & disjoint_bloom)
+         disjoint_bloom <<= 1;
+
+      cb2 = begin_command_buffer(pool);
+      cmd2 = hk_cmd_buffer_from_handle(cb2);
+      PROC(CmdPipelineBarrier2)(
+         cb2, &(VkDependencyInfo){
+                 .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                 .memoryBarrierCount = 1,
+                 .pMemoryBarriers = &to_vs,
+              });
+      const VkRenderingAttachmentInfo att_post = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+         .imageView = post_alias_img.view,
+         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+      };
+      const VkRenderingInfo rp_post = {
+         .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+         .renderArea = {.extent = {SIZE, SIZE}},
+         .layerCount = 1,
+         .colorAttachmentCount = 1,
+         .pColorAttachments = &att_post,
+      };
+      PROC(CmdBeginRendering)(cb2, &rp_post);
+      draw(cb2, binds[KNOWN].pipeline, KNOWN, source_sets[KNOWN]);
+      CHECK(cmd2->current_cs.gfx != NULL);
+      hk_sync_vertex_images_bloom(cmd2, cmd2->current_cs.gfx, disjoint_bloom);
+      PROC(CmdEndRendering)(cb2);
+      CHECK(PROC(EndCommandBuffer)(cb2) == VK_SUCCESS);
+      r2 = last_render(cmd2);
+
+      /* Before late buffer bind, disjoint VS image read splits TA cleanly. */
+      resolve_pair(q, true, cb1, cb2);
+      CHECK(r2->sync.resolved.ta_split);
+      CHECK(r2->sync.resolved.barrier[HK_SYNC_VDM] == v1->sync.resolved.index);
+      CHECK(r2->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+            DRM_ASAHI_BARRIER_NONE);
+
+      /* After late buffer bind, alias_att_bloom_stale forces TA wait. */
+      CHECK(PROC(BindBufferMemory)(device, post_alias_buf, post_alias_mem, 0) ==
+            VK_SUCCESS);
+      resolve_pair(q, true, cb1, cb2);
+      CHECK(!r2->sync.resolved.ta_split);
+      CHECK(r2->sync.resolved.barrier_ta[HK_SYNC_VDM] ==
+            v1->sync.resolved.index);
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb1);
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb2);
+      printf("ok   cross-CB buffer-aliased image (pre and post record) stays serialized\n");
+   }
+
+   /* 11. Non-tail kept clear VDM followed by a disjoint draw pass in cb1:
+    * VDM stays for TA||3D with zero fills, and hk_cclear keeps tracking the
+    * untainted clear across the disjoint pass. */
+   {
+      dev->load_hazard_frag = true;
+      VkCommandBuffer cb1 = begin_command_buffer(pool);
+      VK_FROM_HANDLE(hk_cmd_buffer, cmd1, cb1);
+      record_empty_u32_clear(cb1, &uncomp_r32, 7);
+      begin_render(cb1, &other, VK_IMAGE_LAYOUT_GENERAL);
+      draw(cb1, binds[KNOWN].pipeline, KNOWN, source_sets[KNOWN]);
+      PROC(CmdEndRendering)(cb1);
+      CHECK(PROC(EndCommandBuffer)(cb1) == VK_SUCCESS);
+      CHECK(count_streams_of_type(cmd1, HK_CS_VDM) == 2);
+      CHECK(count_streams_of_type(cmd1, HK_CS_CDM) == 0);
+      CHECK(cmd1->cclear.layer_count == 1);
+
+      PROC(FreeCommandBuffers)(device, pool, 1, &cb1);
+      printf("ok   cross-CB non-tail kept clear VDM stays VDM and preserves hk_cclear\n");
+   }
+
+   dev->load_hazard_frag = saved_load_hazard_frag;
+   free(q);
+   PROC(DestroyQueryPool)(device, qp, NULL);
+   PROC(DestroyBuffer)(device, dummy_buf, NULL);
+   PROC(FreeMemory)(device, dummy_mem, NULL);
+   PROC(DestroyImageView)(device, post_alias_img.view, NULL);
+   PROC(DestroyImage)(device, post_alias_img.image, NULL);
+   PROC(DestroyBuffer)(device, post_alias_buf, NULL);
+   PROC(FreeMemory)(device, post_alias_mem, NULL);
+   PROC(DestroyImageView)(device, buf_alias_img.view, NULL);
+   PROC(DestroyImage)(device, buf_alias_img.image, NULL);
+   PROC(DestroyBuffer)(device, buf_alias_buf, NULL);
+   PROC(FreeMemory)(device, buf_alias_mem, NULL);
+   PROC(DestroyImageView)(device, alias_img1.view, NULL);
+   PROC(DestroyImageView)(device, alias_img2.view, NULL);
+   PROC(DestroyImage)(device, alias_img1.image, NULL);
+   PROC(DestroyImage)(device, alias_img2.image, NULL);
+   PROC(FreeMemory)(device, alias_mem, NULL);
+   destroy_target(&comp_rt);
+   destroy_target(&uncomp_rgba8);
+   destroy_target(&uncomp_r32);
+}
+
 int
 main(void)
 {
@@ -1608,6 +5051,10 @@ main(void)
    dev->load_hazard_frag = load_hazard_frag;
    for (unsigned i = 0; i < ARRAY_SIZE(added_color_tests); ++i)
       check_added_color(pool, &added_color_tests[i]);
+   check_lazy_general_clear_and_carried_zs(pool, sampler, vs, fs);
+   check_coalesce_empty_clear_vdms(pool);
+   check_carry_non_att_visible_clears(pool, sampler, vs, fs, discard_fs);
+   check_cross_cb_deferred_clear_ta_split(pool);
 
    PROC(DestroyCommandPool)(device, pool, NULL);
    for (enum kind i = 0; i < NUM_KINDS; ++i) {

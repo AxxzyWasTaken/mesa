@@ -112,13 +112,13 @@ static unsigned checks;
    ROW(agx_chip_g17_m5(c), "0000 00000 0000 001111 0 0")                        \
    ROW(agx_chip_hal300_records(c), "0000 00000 0000 001000 1 0")                \
    ROW(agx_chip_m5_paths(c), "0000 00000 0000 001000 1 0")                      \
-   ROW(agx_chip_m5_layer_operand(c), "0000 00000 0000 000010 0 0")              \
-   ROW(agx_chip_gl_through_zink(c), "0000 00000 0000 000001 0 0")               \
+   ROW(agx_chip_m5_layer_operand(c), "0000 00000 0000 000110 0 0")              \
    ROW(agx_chip_codegen_supported(c), "1111 11111 1111 111111 0 0")             \
    ROW(agx_chip_driver_supported(c), "1111 01110 0100 100000 0 0")              \
    ROW(agx_chip_uses_legacy_precompiled_programs(c),                           \
        "1111 00000 0000 000000 0 0")                                            \
    ROW(agx_chip_hal300_path(c), "0000 00000 0000 001111 1 0")                   \
+   ROW(agx_chip_raw_metadata_writes_stale(c), "0000 00000 0000 001111 1 0")     \
    ROW(agx_chip_agx3_path(c), "0000 01110 0100 101111 1 0")                     \
    ROW(agx_chip_agx3bc_path(c), "0000 01110 0100 101111 0 0")                   \
    ROW(agx_chip_uses_attachment_hints(c), "0000 01110 0100 100000 1 0")         \
@@ -130,7 +130,6 @@ static unsigned checks;
    ROW(agx_chip_has_va_tagged_caches(c), "0000 01110 0100 101111 1 0")          \
    ROW(agx_chip_cdm_memory_scope_wide_vis(c), "0000 01110 0100 000000 0 0")     \
    ROW(agx_chip_host_write_flush(c), "1111 02220 0200 200000 0 0")              \
-   ROW(agx_chip_view_bounds_robust_images(c), "0000 00000 0000 100000 0 0")     \
    ROW(agx_chip_relocatable_uvs(c), "0000 00000 0000 100000 0 0")               \
    /* Capabilities and quirks. */                                              \
    ROW(agx_chip_has_native_render_context(c), "0000 00000 0000 100000 0 0")     \
@@ -147,7 +146,6 @@ static unsigned checks;
        "0000 00010 0000 000000 0 0")                                            \
    ROW(agx_chip_usc_base_page_fill_returns_for(c, 4),                          \
        "0000 01110 0100 100000 0 0")                                            \
-   ROW(agx_chip_explicit_robust_image_bounds(c), "0000 01110 0100 000000 0 0")  \
    ROW(agx_chip_vdm_indirect_index_bounds(c), "0000 01110 0100 101111 1 0")     \
    ROW(agx_chip_hw_texel_fetch_bounds(c), "0000 01110 0100 101111 1 0")         \
    ROW(agx_chip_native_imageblock(c), "0000 01110 0100 100000 0 0")             \
@@ -202,7 +200,7 @@ static unsigned checks;
        "0000 01110 0100 101111 1 0")                                            \
    ROW(agx_chip_max_uvs_user_words(c) == 125, "0000 01110 0100 101111 1 0")     \
    ROW(agx_chip_max_uvs_words(c) == 139, "0000 01110 0100 101111 1 0")          \
-   ROW(agx_chip_ra_prefer_high_bank(c), "0000 00000 0000 101111 0 0")           \
+   ROW(agx_chip_ra_prefer_high_bank(c), "0000 00000 0000 101111 1 0")           \
    /* Per-record allowlists: VDM. */                                           \
    ROW(agx_vdm_state_vertex_pipeline_pair_supported(c),                        \
        "0000 01111 0111 101111 1 0")                                            \
@@ -454,7 +452,6 @@ test_chip_sets(void)
              c == AGX_CHIP_G16G || m5 || c == AGX_CHIP_G18G));
       CHECK(agx_chip_cdm_memory_scope_wide_vis(c) ==
             (agx_chip_native_g15(c) || c == AGX_CHIP_G16G));
-      CHECK(agx_chip_view_bounds_robust_images(c) == (c == AGX_CHIP_G17P));
       CHECK(agx_chip_relocatable_uvs(c) == (c == AGX_CHIP_G17P));
       CHECK(agx_chip_sparse_unmapped_alias_measured(c) ==
             (native || m5 || c == AGX_CHIP_G18G));
@@ -724,37 +721,6 @@ test_classification_invariants(void)
    CHECK(strcmp(agx_isa_name(AGX_ISA_UNKNOWN), "unknown") == 0);
 }
 
-/* Device tree compatibles name a chip as the kernel's generation and variant
- * do; the loader reads them to pick zink (agx_chip_gl_through_zink()). */
-static void
-test_compatible(void)
-{
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g17d"), AGX_CHIP_G17D);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g17c"), AGX_CHIP_G17C);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g13g"), AGX_CHIP_G13G);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g14s"), AGX_CHIP_G14X);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g13x"), AGX_CHIP_UNKNOWN);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-t6050"), AGX_CHIP_UNKNOWN);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g17"), AGX_CHIP_UNKNOWN);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g17dd"), AGX_CHIP_UNKNOWN);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g017d"), AGX_CHIP_UNKNOWN);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-g"), AGX_CHIP_UNKNOWN);
-   CHECK_EQ(agx_chip_from_compatible("apple,agx-gD"), AGX_CHIP_UNKNOWN);
-   CHECK_EQ(agx_chip_from_compatible(""), AGX_CHIP_UNKNOWN);
-   CHECK_EQ(agx_chip_from_compatible(NULL), AGX_CHIP_UNKNOWN);
-
-   /* Every chip GL reaches through zink is named by its compatible. */
-   for (unsigned i = 0; i < AGX_CHIP_UNKNOWN; ++i) {
-      const enum agx_chip c = (enum agx_chip)i;
-      if (!agx_chip_gl_through_zink(c))
-         continue;
-      char compatible[32];
-      snprintf(compatible, sizeof(compatible), "apple,agx-g%.2s%c",
-               chip_names[i] + 1, chip_names[i][3] - 'A' + 'a');
-      CHECK_EQ(agx_chip_from_compatible(compatible), c);
-   }
-}
-
 int
 main(void)
 {
@@ -766,14 +732,13 @@ main(void)
    test_params_contracts();
    test_invalid_identity();
    test_classification_invariants();
-   test_compatible();
 
    for (unsigned i = 0; i < AGX_CHIP_UNKNOWN; ++i) {
       const enum agx_chip c = (enum agx_chip)i;
       CHECK_EQ(agx_chip_needs_compute_kick(c), c == AGX_CHIP_G17C);
       CHECK_EQ(agx_chip_gen1_implicit_rt_mesh(c), c == AGX_CHIP_G17P);
       CHECK_EQ(agx_chip_ra_prefer_high_bank(c),
-               c == AGX_CHIP_G17P || agx_chip_g17_m5(c));
+               c == AGX_CHIP_G17P || agx_chip_g17_m5(c) || c == AGX_CHIP_G18G);
       CHECK_EQ(agx_chip_has_variable_sample_locations(c),
                agx_chip_is_admitted(c) && c != AGX_CHIP_G18G);
       CHECK_EQ(agx_chip_is_agx3d(c), c == AGX_CHIP_G18G);

@@ -216,6 +216,7 @@ encode_internal(uint32_t index, uint32_t internal_count,
    REF(hk_bvh_box_node) dst = REF(hk_bvh_box_node)(
       OFFSET(args.output_bvh,
              SIZEOF(hk_bvh_header) + index * SIZEOF(hk_bvh_box_node)));
+   uint32_t references[2];
 
    for (uint32_t child = 0; child < 2; child++) {
       uint32_t ir_child = DEREF(src).children[child];
@@ -229,6 +230,7 @@ encode_internal(uint32_t index, uint32_t internal_count,
          empty.max = vec3(0.0 / 0.0);
          DEREF(dst).bounds[child] = empty;
          DEREF(dst).children[child] = HK_BVH_INVALID_NODE;
+         references[child] = HK_BVH_INVALID_NODE;
          continue;
       }
 
@@ -249,7 +251,7 @@ encode_internal(uint32_t index, uint32_t internal_count,
                   atomicAdd(DEREF(args.header).dst_leaf_node_offset, 1);
             encode_leaf(ir_index, leaf_index, leaf_nodes_offset);
          }
-         DEREF(dst).children[child] =
+         references[child] =
             (leaf_nodes_offset + leaf_index * out_size) |
             output_leaf_node_type();
          if (parent_table_offset != 0) {
@@ -261,7 +263,7 @@ encode_internal(uint32_t index, uint32_t internal_count,
          uint32_t src_index =
             (ir_child_offset - args.root_offset) / SIZEOF(vk_ir_box_node);
          uint32_t dst_index = internal_count - src_index - 1;
-         DEREF(dst).children[child] =
+         references[child] =
             (SIZEOF(hk_bvh_header) + dst_index * SIZEOF(hk_bvh_box_node)) |
             hk_bvh_node_internal;
          if (parent_table_offset != 0) {
@@ -270,7 +272,24 @@ encode_internal(uint32_t index, uint32_t internal_count,
                         dst_index)) = (index << 1) | child;
          }
       }
+      DEREF(dst).children[child] = references[child];
    }
+
+   /* Link the internal nodes below to this one. Their own invocations leave the
+    * link alone. */
+   for (uint32_t child = 0; child < 2; child++) {
+      if ((references[child] & 3u) != hk_bvh_node_internal)
+         continue;
+      uint32_t resume =
+         (SIZEOF(hk_bvh_header) + index * SIZEOF(hk_bvh_box_node)) |
+         hk_bvh_node_internal | HK_BVH_RESUME;
+      if (references[child] > references[1 - child])
+         resume |= HK_BVH_RESUME_LAST;
+      uint32_t offset = references[child] & ~3u;
+      DEREF(REF(hk_bvh_box_node)(OFFSET(args.output_bvh, offset))).resume = resume;
+   }
+   if (index == 0)
+      DEREF(dst).resume = HK_BVH_INVALID_NODE;
 }
 
 void

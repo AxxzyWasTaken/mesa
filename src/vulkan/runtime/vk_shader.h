@@ -253,6 +253,18 @@ enum vk_shader_hash_state_flag_bits {
     */
    VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_SHIFT = 8,
    VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_MASK = 0xffu << 8,
+
+   /** Stage-independent SPIR-V type hints embedded in shader module hashes. */
+   VK_SHADER_HASH_STATE_TYPE_HINTS_MASK =
+      VK_SHADER_HASH_STATE_NO_RAY_QUERY_BIT |
+      VK_SHADER_HASH_STATE_NO_IMAGE_BIT,
+
+   /** Fragment-stage SPIR-V hints embedded in shader module hashes. */
+   VK_SHADER_HASH_STATE_FS_HINTS_MASK =
+      VK_SHADER_HASH_STATE_FS_NO_DISCARD_BIT |
+      VK_SHADER_HASH_STATE_FS_NO_DEPTH_OUTPUT_BIT |
+      VK_SHADER_HASH_STATE_FS_NO_SIGNED_ZERO_PRESERVE_BIT |
+      VK_SHADER_HASH_STATE_FS_NO_COLOR_LOC_MASK,
 };
 
 struct vk_device_shader_ops {

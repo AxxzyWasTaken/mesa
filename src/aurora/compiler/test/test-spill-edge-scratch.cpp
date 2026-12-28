@@ -30,7 +30,8 @@ struct edge_isa {
    enum agx_chip chip;
 };
 
-const edge_isa agx3_isas[] = {
+const edge_isa edge_isas[] = {
+   {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G},
    {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S},
    {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G},
    {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P},
@@ -176,12 +177,12 @@ class SpillEdgeScratch : public testing::TestWithParam<edge_isa> {
             }
             break;
          case AGX_OPCODE_STACK_STORE:
-            for (unsigned h = 0; h < 2; ++h)
+            for (unsigned h = 0; h < 2 * agx_channels(I->src[0]); ++h)
                stack[I->src[1].value + 2 * h] =
                   get(regs, "r", I->src[0].value + h);
             break;
          case AGX_OPCODE_STACK_LOAD:
-            for (unsigned h = 0; h < 2; ++h)
+            for (unsigned h = 0; h < 2 * agx_channels(I->dest[0]); ++h)
                regs[I->dest[0].value + h] =
                   get(stack, "s", I->src[0].value + 2 * h);
             break;
@@ -582,38 +583,39 @@ TEST_P(SpillEdgeScratch, CompileNirRetriesWithReservedPrefixOn16BitEdge)
    ralloc_free(nb.shader);
 }
 
-INSTANTIATE_TEST_SUITE_P(AGX3, SpillEdgeScratch, testing::ValuesIn(agx3_isas));
+INSTANTIATE_TEST_SUITE_P(AllISAs, SpillEdgeScratch, testing::ValuesIn(edge_isas));
 
-/* Ten 32-bit values fit 24 halves, unless eight of them are kept free */
-TEST(SpillReserve, OnlyAGX2KeepsPrefix)
+/* Ten 32-bit values fit 24 halves on both AGX2 and AGX3 once the 8-half
+ * parallel-copy prefix is reclaimed, unless force_spill_pcopy_prefix restores
+ * the reserved prefix. */
+TEST(SpillReserve, ReclaimsPrefixByDefaultAndHonorsForceFallback)
 {
-   const edge_isa agx2 = {AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G};
-   std::vector<edge_isa> isas(agx3_isas, agx3_isas + ARRAY_SIZE(agx3_isas));
-   isas.push_back(agx2);
+   for (const edge_isa &isa : edge_isas) {
+      for (bool force_prefix : {false, true}) {
+         SCOPED_TRACE(isa.chip);
+         SCOPED_TRACE(force_prefix);
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, isa.chip);
+         key.has_scratch = true;
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->any_cf = true;
+         b->shader->force_spill_pcopy_prefix = force_prefix;
 
-   for (const edge_isa &isa : isas) {
-      SCOPED_TRACE(isa.chip);
-      void *mem = ralloc_context(NULL);
-      agx_builder *b = agx_test_builder(mem);
-      agx_shader_key key = {};
-      agx_device_key_set_target(&key.dev, isa.chip);
-      key.has_scratch = true;
-      b->shader->key = &key;
-      b->shader->stage = MESA_SHADER_COMPUTE;
-      b->shader->any_cf = true;
+         agx_index v[10];
+         for (unsigned i = 0; i < ARRAY_SIZE(v); ++i)
+            v[i] = agx_dfdx(b, agx_uniform(2 * i, AGX_SIZE_32));
+         for (agx_index x : v)
+            agx_unit_test(b, x);
 
-      agx_index v[10];
-      for (unsigned i = 0; i < ARRAY_SIZE(v); ++i)
-         v[i] = agx_dfdx(b, agx_uniform(2 * i, AGX_SIZE_32));
-      for (agx_index x : v)
-         agx_unit_test(b, x);
-
-      agx_compute_liveness(b->shader);
-      agx_spill(b->shader, 24, false);
-      ASSERT_FALSE(b->shader->ra_failed);
-      EXPECT_EQ(b->shader->has_spill_pcopy_reserved,
-                isa.encoding == AGX_ISA_ENCODING_AGX2);
-      ralloc_free(mem);
+         agx_compute_liveness(b->shader);
+         agx_spill(b->shader, 24, false);
+         ASSERT_FALSE(b->shader->ra_failed);
+         EXPECT_EQ(b->shader->has_spill_pcopy_reserved, force_prefix);
+         ralloc_free(mem);
+      }
    }
 }
 

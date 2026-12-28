@@ -402,7 +402,7 @@ TEST(AGX3CFirstPassLegalize, FormerlyRetriedShapesNativeAndLegalized)
       agx_stop(b);
 
       EXPECT_TRUE(legalize_ra_and_pack(b->shader)) << t.name;
-      EXPECT_EQ(sat_abs->src[0].abs, !t.emit_agx3d) << t.name;
+      EXPECT_TRUE(sat_abs->src[0].abs) << t.name;
       ralloc_free(mem);
    }
 }
@@ -456,20 +456,16 @@ TEST(AGX3CFirstPassLegalize, M5SaturatingHmulPreservesAbsModifier)
                bitops++;
          }
 
-         const bool keep_abs0 = !t.emit_agx3d && s.abs0 && !s.neg0;
-         const bool keep_abs1 = !t.emit_agx3d && !s.imm1 && s.abs1 && !s.neg1;
-         EXPECT_EQ(hmul->src[0].abs, keep_abs0) << t.name << " " << s.name;
-         EXPECT_EQ(hmul->src[1].abs, keep_abs1) << t.name << " " << s.name;
-         EXPECT_FALSE(hmul->src[0].neg) << t.name << " " << s.name;
-         EXPECT_FALSE(hmul->src[1].neg) << t.name << " " << s.name;
-         EXPECT_NE(hmul->src[1].type, AGX_INDEX_IMMEDIATE)
-            << t.name << " " << s.name;
-
-         if (!t.emit_agx3d && !s.neg0 && !s.neg1) {
-            EXPECT_EQ(bitops, 0u) << t.name << " " << s.name;
-         } else if (s.abs0 || s.neg0 || (!s.imm1 && (s.abs1 || s.neg1))) {
-            EXPECT_GT(bitops, 0u) << t.name << " " << s.name;
+         EXPECT_EQ(hmul->src[0].abs, s.abs0) << t.name << " " << s.name;
+         EXPECT_EQ(hmul->src[0].neg, s.neg0) << t.name << " " << s.name;
+         if (s.imm1) {
+            EXPECT_EQ(hmul->src[1].type, AGX_INDEX_IMMEDIATE)
+               << t.name << " " << s.name;
+         } else {
+            EXPECT_EQ(hmul->src[1].abs, s.abs1) << t.name << " " << s.name;
+            EXPECT_EQ(hmul->src[1].neg, s.neg1) << t.name << " " << s.name;
          }
+         EXPECT_EQ(bitops, 0u) << t.name << " " << s.name;
 
          EXPECT_TRUE(legalize_ra_and_pack(b->shader)) << t.name << " " << s.name;
          ralloc_free(mem);

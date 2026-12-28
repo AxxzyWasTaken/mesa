@@ -198,35 +198,25 @@ hk_agx3_refit_uses_direct_multi_triangles(bool skips_leaves, bool in_place,
           leaf_node_count > 0u && total_primitives == leaf_node_count;
 }
 
-/* Prepare clears the arrival counters and writes the launch geometries of the
- * levels an unfused update encodes by level, and locates (or copies) the
- * retained jobs for the encoders that take them from its refit state. */
+/* Direct in-place triangle updates (agx3_direct_refit.comp) encode leaves,
+ * climb all inner levels via retained self-resetting arrival counters, and
+ * write the envelope in one dispatch, so they never need prepare, propagate,
+ * inner, or refit_top. Non-direct updates still run prepare. */
 static inline bool
 hk_agx3_refit_needs_prepare(bool direct_leaf, uint32_t leaf_node_count)
 {
-   return !direct_leaf || !hk_agx3_refit_fused_all(leaf_node_count);
+   (void)leaf_node_count;
+   return !direct_leaf;
 }
 
-/* Use the batched direct triangle encoder whenever multiple direct updates are
- * present or a single direct update cannot use the single-geometry fast path
- * (e.g. multiple raw geometries, even if only one is non-empty). */
+/* Size every multi-BLAS or multi-workgroup direct-refit batch exactly on the
+ * GPU from retained leaf_jobs, avoiding up to 8x over-dispatch from worst-case
+ * leaf_node_count bounds. A single tiny BLAS (<= 4 triangles, 1 workgroup)
+ * dispatches directly with zero grid pass and zero barrier. */
 static inline bool
-hk_agx3_refit_uses_batch_direct(uint32_t direct_count,
-                                bool any_non_single_direct)
+hk_agx3_refit_uses_direct_grid(uint32_t direct_count, uint64_t total_groups)
 {
-   return direct_count > 1u || (direct_count == 1u && any_non_single_direct);
-}
-
-/* Size a batch of several fused direct updates exactly, with a pass over their
- * retained jobs that the encoder waits for. An unfused update launches beside
- * prepare instead, one job per triangle at most; the workgroups past the leaf
- * jobs return at once. The two never share a batch, so that a large update does
- * not cost the small ones of its call their exact size (see
- * hk_agx3_direct_refit_batch()). */
-static inline bool
-hk_agx3_refit_uses_direct_grid(uint32_t direct_count, bool fused_all)
-{
-   return fused_all && direct_count > 1u;
+   return direct_count > 1u || (direct_count == 1u && total_groups > 1u);
 }
 
 /* Fused small-build planning dispatches node encoding directly with a host

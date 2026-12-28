@@ -25,6 +25,7 @@ struct split_info {
    unsigned m_gran;
    unsigned n_gran;
    unsigned k_gran;
+   bool robust_ssbo;
 };
 
 static unsigned get_num_splits_box(const struct split_box *box)
@@ -802,20 +803,60 @@ split_cmat_load_store(nir_builder *b,
 
    struct split_mat *split = entry->data;
    unsigned splits = get_num_splits(split);
+   nir_deref_instr *addr_deref = nir_src_as_deref(intr->src[is_load]);
+   nir_def *orig_stride = intr->src[2].ssa;
+   const struct glsl_type *scalar_type = glsl_get_scalar_type(glsl_get_cmat_element(var->type));
+   unsigned elem_size = glsl_get_explicit_size(scalar_type, false);
+   unsigned deref_bytes_size = glsl_get_explicit_size(addr_deref->type, false);
+   if (!deref_bytes_size) {
+      if (glsl_type_is_vector_or_scalar(addr_deref->type))
+         deref_bytes_size = glsl_get_vector_elements(addr_deref->type) *
+                            (glsl_get_bit_size(addr_deref->type) / 8);
+      else
+         deref_bytes_size = elem_size;
+   }
+
+   const bool robust_ssbo = info->robust_ssbo && splits > 1 &&
+                            addr_deref->def.bit_size == 32 &&
+                            nir_deref_mode_is(addr_deref, nir_var_mem_ssbo);
+   nir_def *base64 = NULL;
+   nir_def *stride64 = NULL;
+   nir_def *robust_tile_stride = NULL;
+   if (robust_ssbo) {
+      b->cursor = nir_before_instr(instr);
+      base64 = nir_u2u64(b, nir_deref_buffer_offset(b, 32, &addr_deref->def));
+      stride64 = nir_u2u64(b, orig_stride);
+      nir_def *stride_elems64;
+      if (deref_bytes_size == elem_size) {
+         stride_elems64 = stride64;
+      } else if (deref_bytes_size % elem_size == 0) {
+         stride_elems64 = nir_imul_imm(b, stride64, deref_bytes_size / elem_size);
+      } else if (elem_size % deref_bytes_size == 0) {
+         stride_elems64 = nir_udiv_imm(b, stride64, elem_size / deref_bytes_size);
+      } else {
+         stride_elems64 =
+            nir_udiv_imm(b, nir_imul_imm(b, stride64, deref_bytes_size), elem_size);
+      }
+      if (orig_stride->bit_size > 32) {
+         stride_elems64 =
+            nir_bcsel(b, nir_ule_imm(b, stride64, UINT32_MAX), stride_elems64,
+                      nir_imm_int64(b, (uint64_t)UINT32_MAX + 1));
+      }
+      robust_tile_stride =
+         (orig_stride->bit_size > 32 || deref_bytes_size > elem_size)
+            ? stride_elems64
+            : nir_u2u32(b, stride_elems64);
+   }
+
    for (unsigned i = 0; i < splits; i++) {
       nir_deref_instr *new_deref = recreate_derefs(b, &intr->src[!is_load], split->split_vars[i]);
       nir_deref_instr *ptr_deref;
-      nir_def *stride = intr->src[2].ssa;
-      nir_def *ptr = intr->src[is_load].ssa;
+      nir_def *stride = orig_stride;
+      nir_def *ptr = &addr_deref->def;
 
       b->cursor = nir_before_instr(instr);
       if (i > 0) {
-         nir_deref_instr *addr_deref = nir_src_as_deref(intr->src[is_load]);
          unsigned dst_bit_size = addr_deref->def.bit_size;
-         nir_def *this_index = nir_imm_zero(b, 1, dst_bit_size);
-         unsigned deref_bytes_size = glsl_get_explicit_size(addr_deref->type, false);
-         const struct glsl_type *scalar_type = glsl_get_scalar_type(glsl_get_cmat_element(var->type));
-         unsigned elem_size = glsl_get_explicit_size(scalar_type, false);
          struct glsl_cmat_description desc = *glsl_get_cmat_description(split->split_vars[i]->type);
          unsigned row_offset, col_offset;
 
@@ -825,6 +866,49 @@ split_cmat_load_store(nir_builder *b,
          if (layout == GLSL_MATRIX_LAYOUT_ROW_MAJOR)
             SWAP(row_offset, col_offset);
 
+         if (robust_ssbo) {
+            nir_def *stride_ok =
+               (row_offset && orig_stride->bit_size > 32)
+                  ? nir_ule_imm(b, stride64, UINT32_MAX)
+                  : nir_imm_true(b);
+            nir_def *major_bytes =
+               row_offset
+                  ? nir_imul_imm(b, stride64,
+                                 (uint64_t)row_offset * deref_bytes_size)
+                  : nir_imm_int64(b, 0);
+            nir_def *delta64 =
+               nir_iadd_imm(b, major_bytes, (uint64_t)col_offset * elem_size);
+            nir_def *total64 = nir_iadd(b, base64, delta64);
+            const uint32_t oob_off = UINT32_MAX - (elem_size - 1);
+            nir_def *in_u32 =
+               nir_iand(b, stride_ok, nir_ule_imm(b, total64, oob_off));
+            nir_if *bounds_guard = nir_push_if(b, in_u32);
+            ptr_deref = nir_build_deref_cast(
+               b, &addr_deref->def, addr_deref->modes, glsl_uint8_t_type(), 1);
+            ptr_deref = nir_build_deref_ptr_as_array(
+               b, ptr_deref, nir_u2u32(b, delta64));
+            ptr_deref = nir_build_deref_cast_with_alignment(
+               b, &ptr_deref->def, addr_deref->modes, scalar_type, elem_size,
+               elem_size, 0);
+            if (is_load) {
+               nir_cmat_load(b, &new_deref->def, &ptr_deref->def,
+                             robust_tile_stride,
+                             .matrix_layout = layout,
+                             .access = nir_intrinsic_access(intr));
+               nir_push_else(b, bounds_guard);
+               nir_cmat_construct(b, &new_deref->def,
+                                  nir_imm_zero(b, 1, elem_size * 8));
+            } else {
+               nir_cmat_store(b, &ptr_deref->def, &new_deref->def,
+                              robust_tile_stride,
+                              .matrix_layout = layout,
+                              .access = nir_intrinsic_access(intr));
+            }
+            nir_pop_if(b, bounds_guard);
+            continue;
+         }
+
+         nir_def *this_index = nir_imm_zero(b, 1, dst_bit_size);
          ptr_deref = nir_build_deref_cast(b, &addr_deref->def, addr_deref->modes, scalar_type, elem_size);
          stride = nir_udiv_imm(b, nir_imul_imm(b, stride, deref_bytes_size), elem_size);
 
@@ -956,6 +1040,7 @@ split_cmat_call_tensor_load_store(nir_builder *b,
       split_tensor_load.tensor_view = tensor_load.tensor_view;
       split_tensor_load.view_has_dims = tensor_load.view_has_dims;
       split_tensor_load.layout_clamp_mode = tensor_load.layout_clamp_mode;
+      split_tensor_load.access = tensor_load.access;
       for (unsigned p = 0; p < NIR_TENSOR_VIEW_MAX_PERMUTATIONS; p++)
          split_tensor_load.view_permutations[p] = tensor_load.view_permutations[p];
 
@@ -985,7 +1070,7 @@ split_matrix_impl(nir_function_impl *impl, struct split_info *info)
 {
    bool progress = false;
    nir_builder b = nir_builder_create(impl);
-   nir_foreach_block_reverse (block, impl) {
+   nir_foreach_block_reverse_safe (block, impl) {
       nir_foreach_instr_reverse_safe (instr, block) {
          b.cursor = nir_before_instr(instr);
          switch (instr->type) {
@@ -1128,6 +1213,7 @@ lower_dimensions(nir_shader *shader, nir_function_impl *impl,
       .m_gran = args->m_gran,
       .n_gran = args->n_gran,
       .k_gran = args->k_gran,
+      .robust_ssbo = args->robust_ssbo,
    };
 
    nir_foreach_variable_in_shader(var, shader) {
@@ -1505,7 +1591,11 @@ nir_calc_tensor_derefs(nir_builder *b, struct nir_calc_tensor_info *info,
       nir_variable *decode_out_tmp = nir_local_variable_create(b->impl, out_type, "decode_vec_tmp");
       nir_deref_instr *decode_out_tmp_deref = nir_build_deref_var(b, decode_out_tmp);
       nir_call_instr *call = nir_call_instr_create(b->shader, decode_fn);
-      nir_deref_instr *param_deref = find_decode_deref(decode_fn->impl);
+      unsigned stride = decode_fn->cmat_decode_stride;
+      nir_deref_instr *param_deref =
+         stride ? NULL : find_decode_deref(decode_fn->impl);
+      if (!stride && param_deref)
+         stride = glsl_get_explicit_size(param_deref->type, true);
 
       /*
        * The first parameter must be a pointer type with storage class PhysicalStorageBuffer,
@@ -1513,11 +1603,12 @@ nir_calc_tensor_derefs(nir_builder *b, struct nir_calc_tensor_info *info,
        * matrixCoordToTensorElement(WithView) by the size of the pointee type.
        */
       nir_def *idx_def;
-      if (param_deref) {
-         nir_deref_instr *idx_deref = nir_build_deref_cast(b, &iter_deref->def,
-                                                           iter_deref->modes,
-                                                           param_deref->type,
-                                                           glsl_get_explicit_size(param_deref->type, true));
+      if (stride) {
+         const struct glsl_type *type =
+            param_deref ? param_deref->type : glsl_uint8_t_type();
+         nir_deref_instr *idx_deref =
+            nir_build_deref_cast(b, &iter_deref->def, iter_deref->modes,
+                                 type, stride);
          idx_deref = nir_build_deref_ptr_as_array(b, idx_deref, nir_u2uN(b, idx, iter_deref->def.bit_size));
          idx_def = &idx_deref->def;
       } else

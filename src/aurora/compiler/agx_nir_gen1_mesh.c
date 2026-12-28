@@ -705,10 +705,17 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
       layout.line_marks = layout.output_base + layout.bytes;
       layout.bytes += ALIGN_POT(s->info.mesh.max_vertices_out, 64);
    }
+   const bool line_stipple = varyings->line_stipple_root_B && prim_vertices(s) == 2;
+   const unsigned unweld_vertices = prim_vertices(s) * s->info.mesh.max_primitives_out;
+   const unsigned unweld_stride = ALIGN_POT(unweld_vertices, 4) * 4;
+   if (line_stipple && unweld_vertices > 256)
+      M5_REFUSE();
+   const unsigned unweld_need = line_stipple ? layout.planes * unweld_stride : 0;
    /* API shared memory and outputs that do not fit threadgroup memory
     * together: the arena starts at 0, over the API shared memory, and stays
     * in a pool slot until the API body ends (agx_mesh_spill_claim()). */
-   const bool spill = layout.output_base + layout.bytes > 32768;
+   const bool spill = layout.output_base + layout.bytes > 32768 ||
+      (layout.output_base > 0 && layout.output_base + layout.bytes + unweld_need > 32768);
    /* The slot index word follows the API shared memory. */
    const unsigned spill_word = ALIGN_POT(api_shared, 4);
    /* Bytes of the planes left in the slot, and of their staging window. */
@@ -757,16 +764,17 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
       split_B = n * layout.plane_stride;
       window_B = 128 * n;
    }
-   /* A per-primitive layer or viewport travels in a vertex word, so
-    * primitives sharing a vertex would share it: give every primitive its own
-    * vertices (as the M5 lowering does), in an export arena after the
-    * layout, when they fit the 256 exported vertices. */
-   const bool line_stipple = varyings->line_stipple_root_B && prim_vertices(s) == 2;
-   const unsigned unweld_vertices = prim_vertices(s) * s->info.mesh.max_primitives_out;
-   const unsigned unweld_stride = ALIGN_POT(unweld_vertices, 4) * 4;
+   /* A per-primitive layer, viewport, or line stipple record travels in a
+    * vertex word, so primitives sharing a vertex would share or race on it:
+    * give every primitive its own vertices (as the M5 lowering does), in an
+    * export arena after the layout, when they fit the 256 exported vertices.
+    * Line stipple requires private unwelded vertices and refuses otherwise. */
    const unsigned unweld_base = layout.output_base + layout.bytes;
-   const bool unweld = (primitive_lv || line_stipple) && unweld_vertices <= 256 &&
+   const bool unweld = (primitive_lv || line_stipple) && !split_B &&
+      unweld_vertices <= 256 &&
       unweld_base + layout.planes * unweld_stride <= 32768;
+   if (line_stipple && !unweld)
+      M5_REFUSE();
    /* The layer and viewport the rasterizer takes from the exported vertex
     * word are staged in threadgroup memory, after the export arena. They
     * also go to the primitive's record for a fragment shader reading
@@ -1326,18 +1334,19 @@ agx_nir_lower_gen1_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
       }
    }
    if (line_stipple) {
+      assert(unweld && !layout.split_count);
       nir_def *lane = nir_load_subgroup_invocation(&b);
+      nir_def *stipple_p = nir_umin(&b, nir_u2u32(&b, p),
+                                    nir_imm_int(&b, s->info.mesh.max_primitives_out));
       const unsigned pos_plane = first_plane(varyings, VARYING_SLOT_POS);
       const unsigned ls_plane = first_plane(varyings, AGX_LINE_STIPPLE_SLOT);
       for (unsigned prim = 0; prim < s->info.mesh.max_primitives_out; prim += 32) {
          nir_def *index = nir_iadd_imm(&b, lane, prim);
-         nir_push_if(&b, nir_ult(&b, index, nir_u2u32(&b, p)));
-         nir_def *v0_idx = nir_u2u32(&b, nir_load_shared(&b, 1, 8,
-            nir_iadd_imm(&b, nir_imul_imm(&b, index, 2), layout.output_base),
-            .align_mul = 1));
-         nir_def *v1_idx = nir_u2u32(&b, nir_load_shared(&b, 1, 8,
-            nir_iadd_imm(&b, nir_imul_imm(&b, index, 2), layout.output_base + 1),
-            .align_mul = 1));
+         nir_push_if(&b, nir_ult(&b, index, stipple_p));
+         /* Unwelding gave primitive index private identity endpoints 2*index
+          * and 2*index+1, so each line writes disjoint vertex slots. */
+         nir_def *v0_idx = nir_imul_imm(&b, index, 2);
+         nir_def *v1_idx = nir_iadd_imm(&b, v0_idx, 1);
          nir_def *p0_c[4], *p1_c[4];
          for (unsigned c = 0; c < 4; ++c) {
             unsigned off = arena_offset(&layout, pos_plane + c);

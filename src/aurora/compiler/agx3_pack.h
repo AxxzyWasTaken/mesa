@@ -385,13 +385,22 @@ bool agx3_pack_scoped_barrier(enum agx_isa_encoding encoding,
                               enum agx3_barrier_scope scope,
                               struct agx3_encoded_scoped_barrier *out);
 
-/* Encode an AGX3C texture barrier carrying a scoreboard wait mask (slots 1..8
- * in fields 16..23). A zero wait mask matches agx3_pack_scoped_barrier().
+/* Encode an AGX3B (6-bit slots 1..6 in fields 16..21) or AGX3C/AGX3D (8-bit
+ * slots 1..8 in fields 16..23) scoped barrier carrying a scoreboard wait mask.
+ * A zero wait mask matches agx3_pack_scoped_barrier().
  */
 bool agx3_pack_scoped_barrier_wait(enum agx_isa_encoding encoding,
                                    enum agx3_barrier_scope scope,
                                    uint16_t wait_mask,
                                    struct agx3_encoded_scoped_barrier *out);
+
+/* Match `bytes[0..bar->length)` against a packed scoped barrier while ignoring
+ * the scoreboard wait bits in the first 6-byte barrier word (f16..f21 on
+ * AGX3B, f16..f23 on AGX3C/AGX3D).
+ */
+bool agx3_scoped_barrier_matches_any_wait(
+   enum agx_isa_encoding encoding,
+   const struct agx3_encoded_scoped_barrier *bar, const uint8_t *bytes);
 
 /* Encode the canonical 4-byte unconditional shader terminator (`0e 00 00 00`). */
 bool agx3_pack_end(enum agx_isa_encoding encoding,

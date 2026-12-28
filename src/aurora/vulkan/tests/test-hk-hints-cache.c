@@ -76,8 +76,6 @@ static const struct {
    size_t state;
    void (*remember)(struct hk_physical_device *pdev);
 } hints[] = {
-   {"border", offsetof(struct hk_physical_device, border_emulation),
-    hk_border_emulation_remember},
    {"min_lod", offsetof(struct hk_physical_device, min_lod_emulation_mask),
     hk_min_lod_emulation_remember},
    {"sparse_bda", offsetof(struct hk_physical_device, sparse_bda_residency),
@@ -86,6 +84,8 @@ static const struct {
     hk_lod_bias_emulation_remember},
    {"long_texel", offsetof(struct hk_physical_device, long_texel_buffer),
     hk_long_texel_buffer_remember},
+   {"store_window", offsetof(struct hk_physical_device, store_window),
+    hk_store_window_remember},
 };
 
 static uint32_t *
@@ -145,6 +145,11 @@ main(int argc, char **argv)
       hk_hint_remember(pdev, "long_texel", 1);
       ++arg;
    }
+   if (arg < argc && !strcmp(argv[arg], "--old-border")) {
+      hk_hint_remember(pdev, "border", 1);
+      ++arg;
+   }
+   CHECK(p_atomic_read(&pdev->border_emulation) == 0);
 
    /* As the first object that needs the emulation does. */
    for (; arg < argc; ++arg) {

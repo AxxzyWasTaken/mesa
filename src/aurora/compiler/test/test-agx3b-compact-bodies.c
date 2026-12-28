@@ -85,7 +85,7 @@ struct instrs {
    unsigned start[INSTR_MAX + 1]; /* start[count] is the body length */
 };
 
-static uint8_t branch_template[AGX3_CF_MAX_LENGTH];
+static uint8_t branch_template[2][AGX3_CF_MAX_LENGTH];
 
 static bool PRINTFLIKE(2, 3)
 fail(const char *name, const char *format, ...)
@@ -134,22 +134,25 @@ split(const char *name, const uint8_t *code, unsigned length,
 
 /* The branch the generators emit (agx3_cf_branch()), with displacement d. */
 static bool
-make_branch(int64_t d, uint8_t out[AGX3_CF_BRANCH_LENGTH])
+make_branch(bool bn, int64_t d, uint8_t out[AGX3_CF_BRANCH_LENGTH])
 {
-   memcpy(out, branch_template, AGX3_CF_BRANCH_LENGTH);
-   return agx3_cf_patch_branch(ENC, true, out, d);
+   memcpy(out, branch_template[bn], AGX3_CF_BRANCH_LENGTH);
+   return agx3_cf_patch_branch(ENC, bn, out, d);
 }
 
 /* The instruction that the branch at instruction k lands on (in->count for
  * the end of the body), or -1 when instruction k is not such a branch. */
 static int
-branch_target(const uint8_t *code, const struct instrs *in, unsigned k)
+branch_target(const uint8_t *code, const struct instrs *in, unsigned k, bool bn)
 {
-   if (instr_size(in, k) != AGX3_CF_BRANCH_LENGTH)
+   /* AGX3B displacements start at bit 25. */
+   if (instr_size(in, k) != AGX3_CF_BRANCH_LENGTH ||
+       memcmp(code + in->start[k], branch_template[bn], 3))
       return -1;
    for (unsigned t = 0; t <= in->count; ++t) {
       uint8_t branch[AGX3_CF_BRANCH_LENGTH];
-      if (make_branch((int64_t)in->start[t] - (int64_t)in->start[k], branch) &&
+      if (make_branch(bn, (int64_t)in->start[t] - (int64_t)in->start[k],
+                      branch) &&
           !memcmp(branch, code + in->start[k], AGX3_CF_BRANCH_LENGTH))
          return (int)t;
    }
@@ -218,7 +221,7 @@ check_compact_body(const struct compact_spec *spec,
 {
    static struct instrs fi, ci;
    static int op_of[INSTR_MAX], target[INSTR_MAX];
-   static bool keep[INSTR_MAX];
+   static bool keep[INSTR_MAX], bn[INSTR_MAX];
    static unsigned at[INSTR_MAX + 1];
    static uint8_t expect[BODY_MAX];
    const char *name = spec->name;
@@ -247,20 +250,58 @@ check_compact_body(const struct compact_spec *spec,
 
    for (unsigned k = 0; k < fi.count; ++k) {
       op_of[k] = -1;
-      target[k] = branch_target(code, &fi, k);
+      target[k] = branch_target(code, &fi, k, true);
+      bn[k] = target[k] >= 0;
+      if (!bn[k])
+         target[k] = branch_target(code, &fi, k, false);
    }
 
-   /* Place the table's ops on the full body's instructions from both ends.
-    * What stays unplaced is code the full body adds between ops (the
-    * triangle's and the AABB's exact edge rules). */
+   unsigned hi = fi.count;
+   if (ops == agx3_rt_gen1_triangle_ops) {
+      /* Removing ops 65..100 and 120..155 puts the second guard at 83.
+       * Both b instructions must reach the starts of the two straight-line
+       * tests after end, and each must return to its own cndend. Check the
+       * full layout here. The byte comparison below relocates all four
+       * branches independently for the compact layout. */
+      const unsigned a = 64, b = 119 - (101 - 65);
+      hi = count - (101 - 65) - (156 - 120);
+      if (hi >= fi.count || bn[a] || bn[b] || target[a] != (int)hi ||
+          target[b] <= (int)hi + 1 || target[b] >= (int)fi.count - 1)
+         return fail(name, "bad exact edge entry");
+      const unsigned back_a = target[b] - 1, back_b = fi.count - 1;
+      if (bn[back_a] || bn[back_b] || target[back_a] != (int)a + 1 ||
+          target[back_b] != (int)b + 1)
+         return fail(name, "bad exact edge return");
+      /* Each block must contain its original arithmetic, in order, among
+       * the injected ownership checks. This also catches swapped blocks. */
+      for (unsigned tri = 0; tri < 2; ++tri) {
+         unsigned j = tri ? 120 : 65;
+         const unsigned end = tri ? 156 : 101;
+         const unsigned back = tri ? back_b : back_a;
+         for (unsigned k = tri ? back_a + 1 : hi; k < back; ++k) {
+            if (target[k] >= 0)
+               return fail(name, "branch in exact edge test at %u", k);
+            if (j < end && op_matches(code, &fi, target, k, &ops[j]))
+               ++j;
+         }
+         if (j != end)
+            return fail(name, "missing exact edge op %u", j);
+      }
+   }
+
+   /* Place the table's ops from both ends of the main path. The triangle's
+    * outlined edge tests and the AABB's injected rules stay unplaced. */
    unsigned lo_op = 0, lo = 0;
-   while (lo_op < count && lo < fi.count &&
+   while (lo_op < count && lo < hi &&
           op_matches(code, &fi, target, lo, &ops[lo_op])) {
       op_of[lo] = (int)lo_op;
+      if (target[lo] >= (int)hi && !bn[lo] && ops[lo_op].name == AGX3_MN_bn)
+         lo_op = ops[lo_op].target;
+      else
+         lo_op++;
       lo++;
-      lo_op++;
    }
-   unsigned hi_op = count, hi = fi.count;
+   unsigned hi_op = count;
    while (hi_op > lo_op && hi > lo &&
           op_matches(code, &fi, target, hi - 1, &ops[hi_op - 1])) {
       hi--;
@@ -345,7 +386,7 @@ check_compact_body(const struct compact_spec *spec,
                         "the branch at full instruction %u (op %d) lands on "
                         "full instruction %u (op %d), which is omitted",
                         k, op_of[k], t, op_of[t]);
-         if (!make_branch((int64_t)at[t] - (int64_t)at[k], out))
+         if (!make_branch(bn[k], (int64_t)at[t] - (int64_t)at[k], out))
             return fail(name, "cannot re-aim the branch at full instruction %u",
                         k);
          branches++;
@@ -438,15 +479,15 @@ check_program(const struct compact_spec *spec,
 }
 
 /* The triangle leaf leaves out its candidate-queue code: the
- * enqueue block 258..423 (op 257 branches over it), and the queue-full
- * check 440..448 with the end 457 that closes it. Ops 449..456 between
+ * enqueue block 261..426 (op 260 branches over it), and the queue-full
+ * check 443..451 with the end 460 that closes it. Ops 452..459 between
  * them stay: they pick the leaf action and update the hit word at query
  * offset 260 (mesa#2924). The instance pointers move from 8960/9152 to
  * 2432/2624. */
 static const struct op_range triangle_omit[] = {
-   {258, 423},
-   {440, 448},
-   {457, 457},
+   {261, 426},
+   {443, 451},
+   {460, 460},
 };
 static const unsigned triangle_rebase[] = {8960, 8964, 9152, 9156};
 
@@ -542,16 +583,18 @@ int
 main(void)
 {
    uint8_t n = 0;
-   if (!agx3_cf_branch(ENC, true, branch_template, &n) ||
-       n != AGX3_CF_BRANCH_LENGTH) {
-      fprintf(stderr, "agx3_cf_branch() failed\n");
-      return 1;
+   for (unsigned bn = 0; bn < 2; ++bn) {
+      if (!agx3_cf_branch(ENC, bn, branch_template[bn], &n) ||
+          n != AGX3_CF_BRANCH_LENGTH) {
+         fprintf(stderr, "agx3_cf_branch() failed\n");
+         return 1;
+      }
    }
 
-   /* Compact triangle replaces op 424 (clr r19 on the non-opaque arm) with a
+   /* Compact triangle replaces op 427 (clr r19 on the non-opaque arm) with a
     * 16-bit zeroing AND carrying scoreboard wait mask 0x3f so ops 158/159
-    * (r18/r74) have completed before op 426 despite omitting ops 258..423. */
-   struct op_replace triangle_replace[1] = {{.op = 424}};
+    * (r18/r74) have completed before op 429 despite omitting ops 261..426. */
+   struct op_replace triangle_replace[1] = {{.op = 427}};
    if (!agx3_alu_bit_imm(ENC, AGX3_ALU_BAND, true, 19, 19, 0,
                          AGX3_ALU_HINT_NONE, 0x3f,
                          triangle_replace[0].bytes,

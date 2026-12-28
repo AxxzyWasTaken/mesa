@@ -54,6 +54,8 @@ struct hk_agx3_g17p_graphics_program_desc {
    bool preloaded_root;
    bool patchable;
    uint64_t patchable_mask;
+   bool long_ldimm;
+   const uint8_t *base_groups;
    struct agx_ioto_constant_program constant_program;
    const struct agx3_cprog_inputs *cprog_inputs;
    /* agx3_g17p_graphics_program_desc::usc_clusters */
@@ -312,6 +314,12 @@ bool hk_agx3_g17p_precompiled_data_layout(size_t data_size_B,
 bool hk_agx3_g17p_native_compute_dispatch_append_with_barrier(
    const struct agx3_compute_program *program,
    const struct agx3_compute_direct_grid *grid, uint8_t barrier_flags,
+   bool g15_hal200_launch, struct agx3_compute_dispatch_sink *sink);
+
+/* Byte bridge for the standalone 36-byte mode-1 indirect-groups launch. */
+bool hk_agx3_g17p_native_indirect_groups_compute_launch_append(
+   const struct agx3_compute_program *program, uint64_t groups_va,
+   const uint32_t local_size[3], uint8_t barrier_flags,
    bool g15_hal200_launch, struct agx3_compute_dispatch_sink *sink);
 
 /* Byte bridge for the native main/grid-helper indirect record pair.  Helper

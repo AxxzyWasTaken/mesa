@@ -98,10 +98,12 @@ queue_ioctl(struct agx_device *dev, unsigned request, void *arg)
    ((struct drm_asahi_queue_create *)arg)->queue_id = 42;
    return 0;
 }
+static bool expect_bind_sparse;
 static VkResult
 driver_submit(struct vk_queue *q, struct vk_queue_submit *s)
 {
    submits++;
+   CHECK(s->is_bind_sparse == expect_bind_sparse);
    for (unsigned i = 0; i < s->wait_count; i++)
       CHECK(((struct test_sync *)s->waits[i].sync)->signalled);
    for (unsigned i = 0; i < s->signal_count; i++)
@@ -241,6 +243,7 @@ run(enum agx_chip chip, bool aurora_v2, unsigned mode, bool temporary,
    }
    creates = submits = resets = moves = signals = 0;
    create_error = error;
+   expect_bind_sparse = (mode == 2 || mode == 4);
    VkQueue q = vk_queue_to_handle(&queue.vk);
    const bool terminal =
       mode != 3 && (error == EIO || error == EPERM || error == EACCES);
@@ -343,6 +346,7 @@ run_rq(bool rq_first)
    VkQueue q = vk_queue_to_handle(&queue.vk);
    creates = submits = 0;
    create_error = 0;
+   expect_bind_sparse = false;
    created_layouts[0] = created_layouts[1] = 0;
 
    /* A refused first call leaves the queue missing and retryable. */

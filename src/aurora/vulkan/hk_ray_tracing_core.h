@@ -192,8 +192,11 @@ struct hk_rt_stack_sizes {
  * The callable frames sit on top.  Only raygen, closest-hit, miss and callable
  * shaders can call a callable, so when `callables_nest` is false (no callable
  * stage calls another) a call chain stacks at most one callable frame.  When
- * it is true, callables are bounded at the 31 the specification's minimum
- * maxRayRecursionDepth implies, which is what lavapipe reserves.
+ * it is true, entering the callable dispatcher from raygen or the deepest
+ * closest-hit/miss stage pushes that outer caller's 16-byte-aligned frame plus
+ * a 16-byte return record, and up to 31 16-byte-aligned callable frames sit
+ * above it (bounded by the specification's minimum maxRayRecursionDepth, as
+ * lavapipe reserves).
  *
  * It is an upper bound, not a measured dynamic size:
  * VK_DYNAMIC_STATE_RAY_TRACING_PIPELINE_STACK_SIZE_KHR cannot shrink it,

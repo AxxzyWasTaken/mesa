@@ -46,6 +46,14 @@ test_uapi_extension_layout(void)
                  "G18 render resources ABI");
    static_assert(sizeof(struct drm_asahi_cmd_render_g18) == 528,
                  "G18 render command ABI");
+   static_assert(offsetof(struct agx_drm_cmd_render_g18_staged,
+                          g18.resources) == 448,
+                 "G18 staged render resources offset ABI");
+   static_assert(offsetof(struct agx_drm_cmd_render_g18_staged,
+                          stage_prefixes) == 528,
+                 "G18 staged render stage prefixes offset ABI");
+   static_assert(sizeof(struct agx_drm_cmd_render_g18_staged) == 560,
+                 "G18 staged render command ABI");
    static_assert(sizeof(struct drm_asahi_cmd_compute_with_prior) == 200,
                  "exact-prior compute command ABI");
    static_assert(offsetof(struct drm_asahi_cmd_compute_g18, resources) == 200,
@@ -64,6 +72,8 @@ test_uapi_extension_layout(void)
                  "G18 native tile samples feature ABI");
    static_assert(DRM_ASAHI_FEATURE_G18_COMPUTE_RESOURCES == (1ULL << 52),
                  "G18 compute resources feature ABI");
+   static_assert(DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE == (1ULL << 60),
+                 "G18 wide graphics scratch feature ABI");
 }
 
 static void
@@ -586,11 +596,236 @@ test_g18_render_resources_feature_gate(void)
    assert(!hk_drm_render_command_g18_pack(
       DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &layered, &res, &out, &size));
 
+   struct drm_asahi_cmd_render small_utile = base;
+   small_utile.utile_width_px = 32;
+   small_utile.utile_height_px = 16;
+   assert(!hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &small_utile, &res, &out, &size));
+   small_utile.utile_width_px = 16;
+   small_utile.utile_height_px = 16;
+   assert(!hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &small_utile, &res, &out, &size));
+
+   /* WIDE alone without G18_GRAPHICS_SCRATCH is still refused. */
+   assert(!hk_drm_render_command_g18_pack(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE, &base, &res, &out, &size));
+
    struct drm_asahi_g18_render_resources bad_tile = res;
    bad_tile.tile_registers_16[2] = 0;
    bad_tile.tile_staging_16[2] = 4;
    assert(!hk_drm_render_command_g18_pack(
       DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH, &base, &bad_tile, &out, &size));
+
+   /* Wide envelope: multi-MRT, 2x/4x MSAA, layered, 16x16/32x16/32x32 utiles. */
+   const uint64_t wide_feat = DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH |
+                              DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE;
+
+   /* Multi-MRT 1x 32x32 up to 128 B/sample (128 KiB). */
+   const uint8_t wide_1x_samples[] = {16, 32, 64, 128};
+   for (unsigned i = 0; i < ARRAY_SIZE(wide_1x_samples); ++i) {
+      struct drm_asahi_cmd_render c = base;
+      c.sample_size_B = wide_1x_samples[i];
+      memset(&out, 0xaa, sizeof(out));
+      assert(hk_drm_render_command_g18_pack(wide_feat, &c, &res, &out, &size));
+      assert(size == sizeof(struct drm_asahi_cmd_render_g18));
+      assert(out.legacy.legacy.legacy.sample_size_B == wide_1x_samples[i]);
+      assert(out.legacy.legacy.legacy.flags ==
+             (DRM_ASAHI_RENDER_RSRC_SPEC_HI | DRM_ASAHI_RENDER_G18_RESOURCES));
+   }
+
+   /* MSAA 2x and 4x across 32x32, 32x16, and 16x16 utiles up to 96 KiB. */
+   const struct {
+      uint8_t samples;
+      uint8_t uw, uh;
+      uint8_t sample_B;
+      uint16_t layers;
+   } valid_wide[] = {
+      {2, 32, 32, 8, 1},
+      {2, 32, 32, 48, 1},   /* 96 KiB exact */
+      {2, 32, 16, 48, 4},   /* 48 KiB layered */
+      {2, 16, 16, 48, 2},   /* 24 KiB layered */
+      {4, 32, 16, 8, 1},
+      {4, 32, 16, 48, 4},   /* 96 KiB exact, layered */
+      {4, 16, 16, 96, 1},   /* 96 KiB exact */
+      {4, 32, 32, 24, 1},   /* 96 KiB exact */
+      {1, 32, 32, 64, 4},   /* 64 KiB 1x layered multi-MRT */
+      {1, 32, 16, 128, 4},  /* 64 KiB 1x 32x16 layered */
+      {1, 16, 16, 128, 4},  /* 32 KiB 1x 16x16 layered */
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(valid_wide); ++i) {
+      struct drm_asahi_cmd_render c = base;
+      c.samples = valid_wide[i].samples;
+      c.utile_width_px = valid_wide[i].uw;
+      c.utile_height_px = valid_wide[i].uh;
+      c.sample_size_B = valid_wide[i].sample_B;
+      c.layers = valid_wide[i].layers;
+      memset(&out, 0xaa, sizeof(out));
+      assert(hk_drm_render_command_g18_pack_priors(
+         wide_feat | DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS, &c, 7, 11, &res,
+         &out, &size));
+      assert(size == sizeof(struct drm_asahi_cmd_render_g18));
+      assert(out.legacy.legacy.legacy.samples == valid_wide[i].samples);
+      assert(out.legacy.legacy.legacy.utile_width_px == valid_wide[i].uw);
+      assert(out.legacy.legacy.legacy.utile_height_px == valid_wide[i].uh);
+      assert(out.legacy.legacy.legacy.sample_size_B == valid_wide[i].sample_B);
+      assert(out.legacy.legacy.legacy.layers == valid_wide[i].layers);
+      assert(out.legacy.legacy.prior_vdm == 7 &&
+             out.legacy.legacy.prior_cdm == 11);
+   }
+
+   /* Colourless wide passes still promote sample_size_B == 0 to 8. */
+   struct drm_asahi_cmd_render wide_colourless = base;
+   wide_colourless.samples = 4;
+   wide_colourless.utile_width_px = 32;
+   wide_colourless.utile_height_px = 16;
+   wide_colourless.layers = 4;
+   wide_colourless.sample_size_B = 0;
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_render_command_g18_pack(wide_feat, &wide_colourless, &res,
+                                         &out, &size));
+   assert(out.legacy.legacy.legacy.sample_size_B == 8);
+
+   /* Invalid bounds are still rejected under wide mode. */
+   const struct {
+      uint8_t samples;
+      uint8_t uw, uh;
+      uint8_t sample_B;
+      uint16_t layers;
+   } invalid_wide[] = {
+      {0, 32, 32, 8, 1},    /* samples = 0 */
+      {3, 32, 32, 8, 1},    /* samples = 3 */
+      {8, 32, 16, 8, 1},    /* samples = 8 */
+      {1, 32, 32, 8, 0},    /* layers = 0 */
+      {1, 32, 32, 136, 1},  /* 1x > 128 KiB (136 KiB) */
+      {1, 32, 32, 144, 1},  /* 1x > 128 KiB (144 KiB) */
+      {2, 32, 32, 56, 1},   /* 2x > 96 KiB (112 KiB) */
+      {4, 32, 16, 56, 1},   /* 4x > 96 KiB (112 KiB) */
+      {4, 32, 16, 64, 1},   /* 4x > 96 KiB (128 KiB) */
+      {4, 16, 16, 104, 1},  /* 4x > 96 KiB (104 KiB) */
+      {1, 16, 32, 8, 1},    /* bad utile 16x32 */
+      {1, 64, 32, 8, 1},    /* bad utile 64x32 */
+      {1, 8, 8, 8, 1},      /* bad utile 8x8 */
+      {1, 0, 0, 8, 1},      /* bad utile 0x0 */
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(invalid_wide); ++i) {
+      struct drm_asahi_cmd_render c = base;
+      c.samples = invalid_wide[i].samples;
+      c.utile_width_px = invalid_wide[i].uw;
+      c.utile_height_px = invalid_wide[i].uh;
+      c.sample_size_B = invalid_wide[i].sample_B;
+      c.layers = invalid_wide[i].layers;
+      assert(!hk_drm_render_command_g18_pack(wide_feat, &c, &res, &out, &size));
+   }
+}
+
+static void
+test_g18_render_staged_pack_and_rebase(void)
+{
+   const struct drm_asahi_cmd_render base = {
+      .flags = DRM_ASAHI_RENDER_RSRC_SPEC_HI,
+      .width_px = 64,
+      .height_px = 64,
+      .layers = 1,
+      .samples = 1,
+      .sample_size_B = 8,
+      .utile_width_px = 32,
+      .utile_height_px = 32,
+   };
+   const struct drm_asahi_g18_render_resources res = {
+      .version = 1,
+      .flags = 3,
+      .vertex_registers_16 = 64,
+      .vertex_scratch_bytes = 528,
+      .vertex_staging_16 = 8,
+      .fragment_registers_16 = 48,
+      .fragment_scratch_bytes = 256,
+      .fragment_staging_16 = 4,
+      .tile_registers_16 = {24, 28, 0, 0},
+      .tile_staging_16 = {4, 4, 0, 0},
+   };
+   const struct drm_asahi_render_stage_prefixes sp = {
+      .ta_cdm_barrier = 2,
+      .ta_prior_cdm = 10,
+      .ta_vdm_barrier = 3,
+      .ta_prior_vdm = 20,
+   };
+   const uint64_t feats = DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH |
+                          DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS |
+                          DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2;
+   struct agx_drm_cmd_render_g18_staged out;
+   uint16_t size = 0;
+
+   /* Missing exact-prior or stage-prefix feature bits are rejected. */
+   assert(!hk_drm_render_command_g18_pack_staged(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH |
+         DRM_ASAHI_FEATURE_RENDER_STAGE_PREFIXES_V2,
+      &base, 41, 53, &res, &sp, &out, &size));
+   assert(!hk_drm_render_command_g18_pack_staged(
+      DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH |
+         DRM_ASAHI_FEATURE_EXACT_PRIOR_BARRIERS,
+      &base, 41, 53, &res, &sp, &out, &size));
+
+   /* Non-zero reserved fields in stage_prefixes are rejected. */
+   struct drm_asahi_render_stage_prefixes bad_sp = sp;
+   bad_sp.reserved1 = 1;
+   assert(!hk_drm_render_command_g18_pack_staged(
+      feats, &base, 41, 53, &res, &bad_sp, &out, &size));
+
+   /* Valid staged G18 render packs to 560 bytes with both flags and tails. */
+   memset(&out, 0xaa, sizeof(out));
+   assert(hk_drm_render_command_g18_pack_staged(feats, &base, 41, 53, &res, &sp,
+                                                &out, &size));
+   assert(size == sizeof(struct agx_drm_cmd_render_g18_staged));
+   assert(size == 560);
+   assert(out.g18.legacy.legacy.legacy.flags ==
+          (DRM_ASAHI_RENDER_RSRC_SPEC_HI | DRM_ASAHI_RENDER_G18_RESOURCES |
+           DRM_ASAHI_RENDER_STAGE_PREFIXES));
+   assert(out.g18.legacy.legacy.prior_vdm == 41 &&
+          out.g18.legacy.legacy.prior_cdm == 53);
+   assert(out.g18.resources.vertex_scratch_bytes == 528 &&
+          out.g18.resources.fragment_scratch_bytes == 256);
+   assert(out.stage_prefixes.ta_vdm_barrier == 3 &&
+          out.stage_prefixes.ta_prior_vdm == 20 &&
+          out.stage_prefixes.ta_cdm_barrier == 2 &&
+          out.stage_prefixes.ta_prior_cdm == 10);
+
+   /* hk_drm_rebase_prior() rebases both main and TA stage prefixes on 560B
+    * staged G18 renders while preserving G18 resources untouched. */
+   struct drm_asahi_cmd_header hdr = {
+      .cmd_type = DRM_ASAHI_CMD_RENDER,
+      .size = size,
+      .vdm_barrier = 6,
+      .cdm_barrier = 4,
+   };
+   const uint64_t initial[2] = {100, 200};
+   /* Slice boundary at vdm_before=4, cdm_before=2:
+    * - main vdm_barrier 6 > 4 -> 2, prior_vdm stays 41
+    * - main cdm_barrier 4 > 2 -> 2, prior_cdm stays 53
+    * - ta_vdm_barrier 3 <= 4 -> NONE, ta_prior_vdm becomes 100 + 3 = 103
+    * - ta_cdm_barrier 2 <= 2 -> NONE, ta_prior_cdm becomes 200 + 2 = 202 */
+   assert(hk_drm_rebase_prior(&hdr, &out, 4, 2, initial, true));
+   assert(hdr.vdm_barrier == 2 && hdr.cdm_barrier == 2);
+   assert(out.g18.legacy.legacy.prior_vdm == 41 &&
+          out.g18.legacy.legacy.prior_cdm == 53);
+   assert(out.stage_prefixes.ta_vdm_barrier == DRM_ASAHI_BARRIER_NONE &&
+          out.stage_prefixes.ta_prior_vdm == 103 &&
+          out.stage_prefixes.ta_cdm_barrier == DRM_ASAHI_BARRIER_NONE &&
+          out.stage_prefixes.ta_prior_cdm == 202);
+   assert(out.g18.resources.vertex_scratch_bytes == 528 &&
+          out.g18.resources.fragment_scratch_bytes == 256);
+
+   /* Mismatched sizes/flags are refused atomically by hk_drm_rebase_prior(). */
+   struct drm_asahi_cmd_header bad_hdr = hdr;
+   bad_hdr.size = sizeof(struct drm_asahi_cmd_render_g18);
+   assert(!hk_drm_rebase_prior(&bad_hdr, &out, 0, 0, initial, true));
+   bad_hdr.size = sizeof(struct drm_asahi_cmd_render_staged);
+   assert(!hk_drm_rebase_prior(&bad_hdr, &out, 0, 0, initial, true));
+
+   struct agx_drm_cmd_render_g18_staged non_g18 = out;
+   non_g18.g18.legacy.legacy.legacy.flags &= ~DRM_ASAHI_RENDER_G18_RESOURCES;
+   bad_hdr = hdr;
+   bad_hdr.size = sizeof(struct agx_drm_cmd_render_g18_staged);
+   assert(!hk_drm_rebase_prior(&bad_hdr, &non_g18, 0, 0, initial, true));
 }
 
 static int
@@ -1349,6 +1584,111 @@ check_rebase_prior_overflow_and_atomicity(void)
    return 0;
 }
 
+static int
+check_attachment_inplace_coalesce_and_overflow(void)
+{
+   /* 1. Full capacity set (HK_DRM_MAX_FRAGMENT_ATTACHMENTS disjoint spans):
+    * adding a 21st disjoint span must fail atomically without mutating any
+    * existing entry, while clearing set.complete. */
+   struct hk_drm_attachment_set full;
+   hk_drm_attachment_set_init(&full);
+   for (uint32_t i = 0; i < HK_DRM_MAX_FRAGMENT_ATTACHMENTS; ++i) {
+      if (!hk_drm_attachment_set_add(&full, 0x10000 + (uint64_t)i * 0x4000,
+                                     0x1000)) {
+         fprintf(stderr, "FAIL: failed to populate attachment slot %u\n", i);
+         return 1;
+      }
+   }
+   assert(full.count == HK_DRM_MAX_FRAGMENT_ATTACHMENTS && full.complete);
+
+   const struct hk_drm_attachment_set snapshot = full;
+   struct hk_drm_attachment_set overflow = full;
+   if (hk_drm_attachment_set_add(&overflow, 0x900000, 0x1000) ||
+       overflow.complete) {
+      fprintf(stderr, "FAIL: disjoint add past capacity succeeded\n");
+      return 1;
+   }
+   if (overflow.count != snapshot.count ||
+       memcmp(overflow.list, snapshot.list,
+              snapshot.count * sizeof(snapshot.list[0])) != 0) {
+      fprintf(stderr, "FAIL: rejected overflow add mutated set->list\n");
+      return 1;
+   }
+
+   /* 2. Full capacity set: a bridging span overlapping slots 2..5 must succeed
+    * in-place, collapsing 4 entries into 1 (count drops from 20 to 17). */
+   const struct drm_asahi_attachment bridge = {
+      .pointer = 0x10000 + 2 * 0x4000 + 0x800,
+      .size = 3 * 0x4000,
+   };
+   if (!hk_drm_attachment_set_can_add(&full, &bridge, 1,
+                                      HK_DRM_MAX_FRAGMENT_ATTACHMENTS - 3) ||
+       hk_drm_attachment_set_can_add(&full, &bridge, 1,
+                                     HK_DRM_MAX_FRAGMENT_ATTACHMENTS - 4)) {
+      fprintf(stderr, "FAIL: can_add miscomputed in-place bridge collapse\n");
+      return 1;
+   }
+   if (!hk_drm_attachment_set_add(&full, bridge.pointer, bridge.size) ||
+       !full.complete || full.count != HK_DRM_MAX_FRAGMENT_ATTACHMENTS - 3) {
+      fprintf(stderr,
+              "FAIL: bridge merge at capacity failed (count=%u complete=%d)\n",
+              full.count, full.complete);
+      return 1;
+   }
+   const uint64_t expected_start = 0x10000 + 2 * 0x4000;
+   const uint64_t expected_size = 3 * 0x4000 + 0x1000;
+   bool found_merged = false;
+   for (uint32_t i = 0; i < full.count; ++i) {
+      if (full.list[i].pointer == expected_start &&
+          full.list[i].size == expected_size) {
+         found_merged = true;
+         break;
+      }
+   }
+   if (!found_merged) {
+      fprintf(stderr, "FAIL: merged span [0x%llx, +0x%llx) missing\n",
+              (unsigned long long)expected_start,
+              (unsigned long long)expected_size);
+      return 1;
+   }
+
+   /* 3. can_add(count=0) checks limit and existing entry validity without
+    * mutating or accepting corrupted entries. */
+   if (!hk_drm_attachment_set_can_add(&full, NULL, 0, full.count) ||
+       hk_drm_attachment_set_can_add(&full, NULL, 0, full.count - 1)) {
+      fprintf(stderr, "FAIL: can_add(count=0) limit check failed\n");
+      return 1;
+   }
+
+   /* 4. Overlapping list[0] with corrupted list[3] must fail atomically and
+    * leave every entry unmodified. */
+   struct hk_drm_attachment_set partial;
+   hk_drm_attachment_set_init(&partial);
+   partial.count = 4;
+   partial.list[0] = (struct drm_asahi_attachment){0x10000, 0x2000};
+   partial.list[1] = (struct drm_asahi_attachment){0x20000, 0x2000};
+   partial.list[2] = (struct drm_asahi_attachment){0x30000, 0x2000};
+   partial.list[3] = (struct drm_asahi_attachment){0, 0x1000};
+   const struct hk_drm_attachment_set partial_orig = partial;
+   if (hk_drm_attachment_set_add(&partial, 0x11000, 0x10000) ||
+       partial.complete) {
+      fprintf(stderr, "FAIL: add succeeded despite corrupted list[3]\n");
+      return 1;
+   }
+   if (partial.count != partial_orig.count ||
+       memcmp(partial.list, partial_orig.list,
+              partial_orig.count * sizeof(partial_orig.list[0])) != 0) {
+      fprintf(stderr, "FAIL: failed add mutated earlier entries before list[3]\n");
+      return 1;
+   }
+   if (hk_drm_attachment_set_can_add(&partial, NULL, 0, 16)) {
+      fprintf(stderr, "FAIL: can_add(count=0) accepted null-pointer list[3]\n");
+      return 1;
+   }
+
+   return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1371,6 +1711,8 @@ main(int argc, char **argv)
          return check_aliasing_safety();
       if (!strcmp(argv[1], "--check-rebase-prior-overflow"))
          return check_rebase_prior_overflow_and_atomicity();
+      if (!strcmp(argv[1], "--check-attachment-inplace-coalesce"))
+         return check_attachment_inplace_coalesce_and_overflow();
       fprintf(stderr, "Unknown check: %s\n", argv[1]);
       return 2;
    }
@@ -1388,6 +1730,7 @@ main(int argc, char **argv)
    test_legacy_kernel_command_boundaries();
    test_g18_compute_resources_feature_gate();
    test_g18_render_resources_feature_gate();
+   test_g18_render_staged_pack_and_rebase();
    assert(check_null_guards() == 0);
    assert(check_zls_pixel_bounds() == 0);
    assert(check_attachment_count_oob() == 0);
@@ -1397,6 +1740,7 @@ main(int argc, char **argv)
    assert(check_attachment_atomic_and_va48() == 0);
    assert(check_aliasing_safety() == 0);
    assert(check_rebase_prior_overflow_and_atomicity() == 0);
+   assert(check_attachment_inplace_coalesce_and_overflow() == 0);
    puts("Borealis DRM render resource specs: all checks passed");
    return 0;
 }

@@ -5,6 +5,9 @@
 
 #include "hk_nir_forward_image_stores.h"
 
+#include <stdlib.h>
+#include <string.h>
+
 #include "nir.h"
 #include "nir_builder.h"
 #include "nir_format_convert.h"
@@ -453,6 +456,31 @@ forward_load(nir_builder *b, const struct tracked_image *t,
 }
 
 static bool
+is_image_barrier(const nir_intrinsic_instr *intr)
+{
+   return intr->intrinsic == nir_intrinsic_barrier &&
+          (nir_intrinsic_memory_modes(intr) & nir_var_image);
+}
+
+static int
+tracked_image_index(const struct forward_state *state,
+                    nir_intrinsic_instr *intr, nir_def **index_out)
+{
+   nir_def *index;
+   nir_variable *image = image_access_variable(intr, &index);
+   if (index_out)
+      *index_out = index;
+   if (!image)
+      return -1;
+
+   for (unsigned i = 0; i < state->count; ++i) {
+      if (state->images[i].image == image)
+         return (int)i;
+   }
+   return -1;
+}
+
+static bool
 forward_impl(nir_function_impl *impl, bool robust_images)
 {
    struct forward_state state = {0};
@@ -519,13 +547,154 @@ forward_impl(nir_function_impl *impl, bool robust_images)
       }
    }
 
-   nir_builder b = nir_builder_at(nir_before_impl(impl));
-   bool any = false;
+   STATIC_ASSERT(MAX_TRACKED_IMAGES <= 32);
+   uint32_t candidate_mask = 0;
    for (unsigned i = 0; i < state.count; ++i) {
-      struct tracked_image *t = &state.images[i];
-      if (t->unsupported || !t->loaded || !t->stored)
+      const struct tracked_image *t = &state.images[i];
+      if (!t->unsupported && t->loaded && t->stored)
+         candidate_mask |= BITFIELD_BIT(i);
+   }
+   if (!candidate_mask)
+      return false;
+
+   nir_metadata_require(impl, nir_metadata_block_index);
+   const unsigned nblocks = impl->num_blocks;
+
+   uint32_t stack_buf[3 * 64];
+   uint32_t *heap_buf = NULL;
+   uint32_t *store_out = NULL;
+   uint32_t *load_live_in = NULL;
+   uint32_t *load_live_out = NULL;
+   if (nblocks <= 64) {
+      memset(stack_buf, 0, 3 * nblocks * sizeof(*stack_buf));
+      store_out = stack_buf;
+   } else {
+      heap_buf = calloc(3 * nblocks, sizeof(*heap_buf));
+      store_out = heap_buf;
+   }
+
+   uint32_t reached_mask = 0;
+   if (store_out) {
+      load_live_in = store_out + nblocks;
+      load_live_out = load_live_in + nblocks;
+
+      /* Forward CFG reachability: bit i in store_out[B] means an
+       * image_deref_store to candidate image i can reach the end of block B
+       * without crossing a nir_var_image barrier. Because blocks are visited
+       * in program order and each block's transfer function is monotonic on a
+       * finite bitmask lattice, this converges to the exact least fixed point
+       * across branches and loop back-edges. */
+      for (bool changed = true; changed;) {
+         changed = false;
+         nir_foreach_block(block, impl) {
+            uint32_t mask = 0;
+            nir_foreach_pred(pred, block)
+               mask |= store_out[pred->index];
+
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (is_image_barrier(intr)) {
+                  mask = 0;
+               } else if (intr->intrinsic == nir_intrinsic_image_deref_store) {
+                  int idx = tracked_image_index(&state, intr, NULL);
+                  if (idx >= 0 && (candidate_mask & BITFIELD_BIT(idx)))
+                     mask |= BITFIELD_BIT(idx);
+               }
+            }
+
+            if (mask != store_out[block->index]) {
+               store_out[block->index] = mask;
+               changed = true;
+            }
+         }
+      }
+
+      /* Forward an image only if at least one image_deref_store to it can
+       * reach an image_deref_load of the same image without crossing a
+       * nir_var_image barrier (eliminating forwarding boilerplate on pure
+       * read-modify-write kernels and mutually exclusive store/load paths). */
+      nir_foreach_block(block, impl) {
+         uint32_t mask = 0;
+         nir_foreach_pred(pred, block)
+            mask |= store_out[pred->index];
+
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (is_image_barrier(intr)) {
+               mask = 0;
+            } else if (intr->intrinsic == nir_intrinsic_image_deref_load) {
+               int idx = tracked_image_index(&state, intr, NULL);
+               if (idx >= 0 && (mask & BITFIELD_BIT(idx)))
+                  reached_mask |= BITFIELD_BIT(idx);
+            } else if (intr->intrinsic == nir_intrinsic_image_deref_store) {
+               int idx = tracked_image_index(&state, intr, NULL);
+               if (idx >= 0 && (candidate_mask & BITFIELD_BIT(idx)))
+                  mask |= BITFIELD_BIT(idx);
+            }
+         }
+      }
+
+      if (!reached_mask) {
+         free(heap_buf);
+         return false;
+      }
+
+      /* Backward CFG liveness restricted to reached_mask: bit i in
+       * load_live_out[B] means a barrier-free CFG path exists from the end of
+       * block B to an image_deref_load of image i. Stores do not kill liveness
+       * because a later robust out-of-bounds or helper-invocation store leaves
+       * the earlier recorded value intact. */
+      for (bool changed = true; changed;) {
+         changed = false;
+         nir_foreach_block_reverse(block, impl) {
+            uint32_t out = 0;
+            for (unsigned s = 0; s < 2; ++s) {
+               nir_block *succ = block->successors[s];
+               if (succ && succ != impl->end_block)
+                  out |= load_live_in[succ->index];
+            }
+
+            uint32_t live = out;
+            nir_foreach_instr_reverse(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (is_image_barrier(intr)) {
+                  live = 0;
+               } else if (intr->intrinsic == nir_intrinsic_image_deref_load) {
+                  int idx = tracked_image_index(&state, intr, NULL);
+                  if (idx >= 0 && (reached_mask & BITFIELD_BIT(idx)))
+                     live |= BITFIELD_BIT(idx);
+               }
+            }
+
+            if (out != load_live_out[block->index] ||
+                live != load_live_in[block->index]) {
+               load_live_out[block->index] = out;
+               load_live_in[block->index] = live;
+               changed = true;
+            }
+         }
+      }
+   } else {
+      /* Conservative fallback if heap allocation fails: keep G17P correctness
+       * by forwarding every candidate image. */
+      reached_mask = candidate_mask;
+   }
+
+   nir_builder b = nir_builder_at(nir_before_impl(impl));
+   for (unsigned i = 0; i < state.count; ++i) {
+      if (!(reached_mask & BITFIELD_BIT(i)))
          continue;
 
+      struct tracked_image *t = &state.images[i];
       t->valid = nir_local_variable_create(impl, glsl_bool_type(),
                                            "image_store_valid");
       t->coord = nir_local_variable_create(
@@ -546,13 +715,19 @@ forward_impl(nir_function_impl *impl, bool robust_images)
                                             "image_store_lod");
       }
       nir_store_var(&b, t->valid, nir_imm_false(&b), 0x1);
-      any = true;
    }
 
-   if (!any)
-      return false;
-
    nir_foreach_block(block, impl) {
+      /* Forward within block: emit image-barrier invalidations and forward
+       * only loads that a barrier-free store can reach. */
+      uint32_t active = reached_mask;
+      if (store_out) {
+         active = 0;
+         nir_foreach_pred(pred, block)
+            active |= store_out[pred->index];
+         active &= reached_mask;
+      }
+
       nir_foreach_instr_safe(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
@@ -563,14 +738,17 @@ forward_impl(nir_function_impl *impl, bool robust_images)
           * no longer authoritative. Shared-only barriers leave it intact.
           * Do not invalidate at unrelated image writes: forwarding is a
           * correctness workaround for G17P, not just an optimization. */
-         if (intr->intrinsic == nir_intrinsic_barrier &&
-             (nir_intrinsic_memory_modes(intr) & nir_var_image)) {
-            b.cursor = nir_before_instr(instr);
-            for (unsigned i = 0; i < state.count; ++i) {
-               if (state.images[i].valid)
-                  nir_store_var(&b, state.images[i].valid,
-                                nir_imm_false(&b), 0x1);
+         if (is_image_barrier(intr)) {
+            if (active) {
+               b.cursor = nir_before_instr(instr);
+               for (unsigned i = 0; i < state.count; ++i) {
+                  if ((active & BITFIELD_BIT(i)) && state.images[i].valid)
+                     nir_store_var(&b, state.images[i].valid,
+                                   nir_imm_false(&b), 0x1);
+               }
             }
+            if (store_out)
+               active = 0;
             continue;
          }
 
@@ -579,22 +757,49 @@ forward_impl(nir_function_impl *impl, bool robust_images)
             continue;
 
          nir_def *index;
-         nir_variable *image = image_access_variable(intr, &index);
-         struct tracked_image *t = NULL;
-         for (unsigned i = 0; i < state.count; ++i) {
-            if (state.images[i].image == image && state.images[i].valid)
-               t = &state.images[i];
-         }
-         if (!t)
+         int idx = tracked_image_index(&state, intr, &index);
+         if (idx < 0 || !state.images[idx].valid)
             continue;
 
-         if (intr->intrinsic == nir_intrinsic_image_deref_store)
-            record_store(&b, t, intr, index, robust_images);
-         else
-            forward_load(&b, t, intr, index);
+         if (intr->intrinsic == nir_intrinsic_image_deref_store) {
+            active |= BITFIELD_BIT(idx);
+         } else if (active & BITFIELD_BIT(idx)) {
+            forward_load(&b, &state.images[idx], intr, index);
+         }
+      }
+
+      /* Backward within block: record only stores that can reach a subsequent
+       * load without crossing a nir_var_image barrier. */
+      uint32_t live = store_out ? load_live_out[block->index] : reached_mask;
+      nir_foreach_instr_reverse_safe(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (is_image_barrier(intr)) {
+            if (store_out)
+               live = 0;
+            continue;
+         }
+
+         if (intr->intrinsic != nir_intrinsic_image_deref_load &&
+             intr->intrinsic != nir_intrinsic_image_deref_store)
+            continue;
+
+         nir_def *index;
+         int idx = tracked_image_index(&state, intr, &index);
+         if (idx < 0 || !state.images[idx].valid)
+            continue;
+
+         if (intr->intrinsic == nir_intrinsic_image_deref_load) {
+            live |= BITFIELD_BIT(idx);
+         } else if (live & BITFIELD_BIT(idx)) {
+            record_store(&b, &state.images[idx], intr, index, robust_images);
+         }
       }
    }
 
+   free(heap_buf);
    nir_progress(true, impl, nir_metadata_none);
    return true;
 }
@@ -604,8 +809,12 @@ hk_nir_forward_image_stores(nir_shader *nir, bool robust_images)
 {
    bool progress = false;
 
-   nir_foreach_function_impl(impl, nir)
-      progress |= forward_impl(impl, robust_images);
+   nir_foreach_function_impl(impl, nir) {
+      if (forward_impl(impl, robust_images))
+         progress = true;
+      else
+         nir_no_progress(impl);
+   }
 
    if (progress)
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);

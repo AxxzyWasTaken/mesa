@@ -62,6 +62,9 @@ struct hk_descriptor_set_layout {
     * this ABI because Gen9 covers several distinct chips. */
    bool native_sampler_indices;
    bool border_swizzle_from_image;
+   /* True on chips whose sampler word has no hardware LOD-bias field (Gen4),
+    * so standalone sampler descriptors keep software bias in lod_bias_fp16. */
+   bool sampler_lod_bias_in_desc;
 
    /* Precomputed at layout creation: true if the layout or any binding permits
     * UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */
@@ -75,6 +78,10 @@ struct hk_descriptor_set_layout {
     * binding permits UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */
    bool has_uab_gfx_images;
 
+   /* Precomputed at layout creation: true if any compute-visible image
+    * binding permits UPDATE_AFTER_BIND or UPDATE_UNUSED_WHILE_PENDING. */
+   bool has_uab_cs_images;
+
    /* Precomputed at layout creation: true if any single-element STORAGE_BUFFER
     * binding without layout or binding flags is visible to compute shaders and
     * needs CPU backing provenance (hk_descriptor_set::storage_backings). */
@@ -84,9 +91,22 @@ struct hk_descriptor_set_layout {
     * samplers that must be initialized on vkAllocateDescriptorSets(). */
    bool has_immutable_samplers;
 
+   /* Descriptor-level hash of immutable samplers (0 when none), covering
+    * hardware sampler heap indices and border values excluded from the
+    * shader-cache vk.blake3 key so push descriptor layout switches always
+    * refresh immutable sampler bytes. */
+   uint64_t immutable_samplers_hash;
+
    /* Precomputed at layout creation: true if any immutable sampler requires
     * software MIN/MAX reduction emulation (sampler->minmax_flags != 0). */
    bool has_minmax_immutable_sampler;
+
+   /* Precomputed at layout creation: HK_BORDER_SAMPLER_* bitmask of immutable
+    * samplers that require border emulation (HK_BORDER_SAMPLER_CUSTOM for
+    * unconditional custom borders; HK_BORDER_SAMPLER_DEFERRED_RGBA4 for
+    * standalone deferred FLOAT_OPAQUE_BLACK samplers). Combined deferred
+    * samplers are checked per-write against view->is_rgba4. */
+   uint8_t immutable_border_sampler_flags;
 
    /* Size of the descriptor buffer for this descriptor set */
    /* Does not contain the size needed for variable count descriptors */

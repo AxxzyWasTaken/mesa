@@ -32,6 +32,24 @@ lower(agx_builder *b, agx_instr *I)
       agx_index src = I->src[0];
       src.size = AGX_SIZE_32;
 
+      if (dest.type == AGX_INDEX_REGISTER && src.type == AGX_INDEX_REGISTER &&
+          dest.memory == src.memory && !src.abs && !src.neg) {
+         if (dest.value == src.value)
+            return true;
+
+         /* Copy the high 32-bit word first when the destination overlaps the
+          * source's high half so the low-word copy cannot clobber it. */
+         if (dest.value > src.value && dest.value < src.value + 4) {
+            agx_index dest_hi = dest;
+            agx_index src_hi = src;
+            dest_hi.value += 2;
+            src_hi.value += 2;
+            agx_mov_to(b, dest_hi, src_hi);
+            agx_mov_to(b, dest, src);
+            return true;
+         }
+      }
+
       /* Low 32-bit */
       agx_mov_to(b, dest, src);
 
