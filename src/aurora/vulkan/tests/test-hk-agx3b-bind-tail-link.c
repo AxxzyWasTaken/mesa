@@ -58,9 +58,9 @@ fixture_init(struct bind_tail_fixture *f, size_t stream_size,
    f->stream_mem = calloc(1, stream_size);
    f->streams_mem = calloc(1, 256 * 1024);
    f->main_mem = calloc(1, 256 * 1024);
-   f->dummy_vs = calloc(1, sizeof(struct hk_api_shader) +
-                              sizeof(struct hk_shader));
+   f->dummy_vs = calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
    CHECK(f->stream_mem && f->streams_mem && f->main_mem && f->dummy_vs);
+   f->dummy_vs->vk.stage = MESA_SHADER_VERTEX;
 
    f->pdev.dev.chip = AGX_CHIP_G17P;
    f->dev.vk.physical = &f->pdev.vk;
@@ -606,10 +606,9 @@ test_emit_native_bind_tail_dyn_gen_match(void)
    struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
 
    struct hk_api_shader *vs_api =
-      calloc(1, sizeof(struct hk_api_shader) +
-                   (HK_VS_VARIANT_HW + 1) * sizeof(struct hk_shader));
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
    struct hk_api_shader *fs_api =
-      calloc(1, sizeof(struct hk_api_shader) + sizeof(struct hk_shader));
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
    struct hk_linked_shader linked_fs = {0};
    CHECK(vs_api != NULL && fs_api != NULL);
    vs_api->vk.stage = MESA_SHADER_VERTEX;

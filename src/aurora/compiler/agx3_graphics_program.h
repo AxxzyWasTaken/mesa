@@ -82,6 +82,14 @@ struct agx3_g17p_graphics_program_desc {
     * (agx3_ioto_uniform_program_desc::patchable_mask). */
    uint64_t patchable_mask;
 
+   /* Force 8-byte LDIMMs on every materialized base
+    * (agx3_ioto_uniform_program_desc::long_ldimm). */
+   bool long_ldimm;
+
+   /* Optional per-range lockstep base-sharing groups
+    * (agx3_ioto_uniform_program_desc::base_groups). */
+   const uint8_t *base_groups;
+
    /* Executed after resource publication and the terminal state protocol.
     * program_va must name the actual first byte for relative external
     * branches; absolute G17P branches can be copied unchanged to another

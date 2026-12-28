@@ -129,3 +129,149 @@ TEST_F(HitObject, record_from_query_operands)
       EXPECT_EQ(store->src[1].ssa, &get->def);
    }
 }
+
+TEST_F(HitObject, record_miss_nv_operands)
+{
+   /* Assembled and validated with spirv-as/spirv-val --target-env vulkan1.3:
+    *
+    * OpCapability RayTracingKHR
+    * OpCapability ShaderInvocationReorderNV
+    * OpExtension "SPV_KHR_ray_tracing"
+    * OpExtension "SPV_NV_shader_invocation_reorder"
+    * OpHitObjectRecordMissNV %hit %sbt_idx(5) %origin(1,2,3) %tmin(0.25)
+    *                         %dir(0,1,-1) %tmax(100.0)
+    *
+    * OpHitObjectRecordMissNV has 6 operands (no RayFlags operand), unlike
+    * OpHitObjectRecordMissEXT which has 7.
+    */
+   spirv_caps.ShaderInvocationReorderNV = true;
+   static const uint32_t words[] = {
+      0x07230203, 0x00010600, 0x00070000, 0x00000016,
+      0x00000000, 0x00020011, 0x0000117f, 0x00020011,
+      0x00001507, 0x0006000a, 0x5f565053, 0x5f52484b,
+      0x5f796172, 0x63617274, 0x00676e69, 0x000a000a,
+      0x5f565053, 0x735f564e, 0x65646168, 0x6e695f72,
+      0x61636f76, 0x6e6f6974, 0x6f65725f, 0x72656472,
+      0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+      0x0006000f, 0x000014c1, 0x00000001, 0x6e69616d,
+      0x00000000, 0x00000002, 0x00020013, 0x00000003,
+      0x00030021, 0x00000004, 0x00000003, 0x00040015,
+      0x00000005, 0x00000020, 0x00000000, 0x00030016,
+      0x00000006, 0x00000020, 0x00040017, 0x00000007,
+      0x00000006, 0x00000003, 0x000214a1, 0x00000008,
+      0x00040020, 0x00000009, 0x00000006, 0x00000008,
+      0x0004003b, 0x00000009, 0x00000002, 0x00000006,
+      0x0004002b, 0x00000005, 0x0000000a, 0x00000005,
+      0x0004002b, 0x00000006, 0x0000000b, 0x3f800000,
+      0x0004002b, 0x00000006, 0x0000000c, 0x40000000,
+      0x0004002b, 0x00000006, 0x0000000d, 0x40400000,
+      0x0004002b, 0x00000006, 0x0000000e, 0x3e800000,
+      0x0004002b, 0x00000006, 0x0000000f, 0x00000000,
+      0x0004002b, 0x00000006, 0x00000010, 0x3f800000,
+      0x0004002b, 0x00000006, 0x00000011, 0xbf800000,
+      0x0004002b, 0x00000006, 0x00000012, 0x42c80000,
+      0x0006002c, 0x00000007, 0x00000013, 0x0000000b,
+      0x0000000c, 0x0000000d, 0x0006002c, 0x00000007,
+      0x00000014, 0x0000000f, 0x00000010, 0x00000011,
+      0x00050036, 0x00000003, 0x00000001, 0x00000000,
+      0x00000004, 0x000200f8, 0x00000015, 0x0007148f,
+      0x00000002, 0x0000000a, 0x00000013, 0x0000000e,
+      0x00000014, 0x00000012, 0x000100fd, 0x00010038,
+   };
+
+   get_nir(ARRAY_SIZE(words), words, MESA_SHADER_RAYGEN);
+   ASSERT_NE(shader, nullptr);
+
+   nir_intrinsic_instr *miss = find_intrinsic(nir_intrinsic_hit_object_record_miss, 0);
+   ASSERT_NE(miss, nullptr);
+   ASSERT_NE(nir_src_as_deref(miss->src[0]), nullptr);
+   ASSERT_TRUE(nir_src_is_const(miss->src[1]));
+   ASSERT_TRUE(nir_src_is_const(miss->src[2]));
+   ASSERT_TRUE(nir_src_is_const(miss->src[3]));
+   ASSERT_TRUE(nir_src_is_const(miss->src[4]));
+   ASSERT_TRUE(nir_src_is_const(miss->src[5]));
+   ASSERT_TRUE(nir_src_is_const(miss->src[6]));
+
+   EXPECT_EQ(nir_src_as_uint(miss->src[1]), 0u);
+   EXPECT_EQ(nir_src_as_uint(miss->src[2]), 5u);
+   EXPECT_FLOAT_EQ(nir_src_comp_as_float(miss->src[3], 0), 1.0f);
+   EXPECT_FLOAT_EQ(nir_src_comp_as_float(miss->src[3], 1), 2.0f);
+   EXPECT_FLOAT_EQ(nir_src_comp_as_float(miss->src[3], 2), 3.0f);
+   EXPECT_FLOAT_EQ(nir_src_as_float(miss->src[4]), 0.25f);
+   EXPECT_FLOAT_EQ(nir_src_comp_as_float(miss->src[5], 0), 0.0f);
+   EXPECT_FLOAT_EQ(nir_src_comp_as_float(miss->src[5], 1), 1.0f);
+   EXPECT_FLOAT_EQ(nir_src_comp_as_float(miss->src[5], 2), -1.0f);
+   EXPECT_FLOAT_EQ(nir_src_as_float(miss->src[6]), 100.0f);
+}
+
+TEST_F(HitObject, record_miss_ext_operands)
+{
+   /* Assembled and validated with spirv-as/spirv-val --target-env vulkan1.3:
+    *
+    * OpCapability RayTracingKHR
+    * OpCapability ShaderInvocationReorderEXT
+    * OpExtension "SPV_KHR_ray_tracing"
+    * OpExtension "SPV_EXT_shader_invocation_reorder"
+    * OpHitObjectRecordMissEXT %hit %flags(5) %miss_idx(9) %origin(1,2,3)
+    *                          %tmin(0.5) %dir(0,-1,0) %tmax(250.0)
+    */
+   static const uint32_t words[] = {
+      0x07230203, 0x00010600, 0x00070000, 0x00000017,
+      0x00000000, 0x00020011, 0x0000117f, 0x00020011,
+      0x0000150c, 0x0006000a, 0x5f565053, 0x5f52484b,
+      0x5f796172, 0x63617274, 0x00676e69, 0x000a000a,
+      0x5f565053, 0x5f545845, 0x64616873, 0x695f7265,
+      0x636f766e, 0x6f697461, 0x65725f6e, 0x6564726f,
+      0x00000072, 0x0003000e, 0x00000000, 0x00000001,
+      0x0006000f, 0x000014c1, 0x00000001, 0x6e69616d,
+      0x00000000, 0x00000002, 0x00020013, 0x00000003,
+      0x00030021, 0x00000004, 0x00000003, 0x00040015,
+      0x00000005, 0x00000020, 0x00000000, 0x00030016,
+      0x00000006, 0x00000020, 0x00040017, 0x00000007,
+      0x00000006, 0x00000003, 0x000214c1, 0x00000008,
+      0x00040020, 0x00000009, 0x00000006, 0x00000008,
+      0x0004003b, 0x00000009, 0x00000002, 0x00000006,
+      0x0004002b, 0x00000005, 0x0000000a, 0x00000005,
+      0x0004002b, 0x00000005, 0x0000000b, 0x00000009,
+      0x0004002b, 0x00000006, 0x0000000c, 0x3f800000,
+      0x0004002b, 0x00000006, 0x0000000d, 0x40000000,
+      0x0004002b, 0x00000006, 0x0000000e, 0x40400000,
+      0x0004002b, 0x00000006, 0x0000000f, 0x3f000000,
+      0x0004002b, 0x00000006, 0x00000010, 0x00000000,
+      0x0004002b, 0x00000006, 0x00000011, 0xbf800000,
+      0x0004002b, 0x00000006, 0x00000012, 0x00000000,
+      0x0004002b, 0x00000006, 0x00000013, 0x437a0000,
+      0x0006002c, 0x00000007, 0x00000014, 0x0000000c,
+      0x0000000d, 0x0000000e, 0x0006002c, 0x00000007,
+      0x00000015, 0x00000010, 0x00000011, 0x00000012,
+      0x00050036, 0x00000003, 0x00000001, 0x00000000,
+      0x00000004, 0x000200f8, 0x00000016, 0x000814b9,
+      0x00000002, 0x0000000a, 0x0000000b, 0x00000014,
+      0x0000000f, 0x00000015, 0x00000013, 0x000100fd,
+      0x00010038,
+   };
+
+   get_nir(ARRAY_SIZE(words), words, MESA_SHADER_RAYGEN);
+   ASSERT_NE(shader, nullptr);
+
+   nir_intrinsic_instr *miss = find_intrinsic(nir_intrinsic_hit_object_record_miss, 0);
+   ASSERT_NE(miss, nullptr);
+   ASSERT_NE(nir_src_as_deref(miss->src[0]), nullptr);
+   ASSERT_TRUE(nir_src_is_const(miss->src[1]));
+   ASSERT_TRUE(nir_src_is_const(miss->src[2]));
+   ASSERT_TRUE(nir_src_is_const(miss->src[3]));
+   ASSERT_TRUE(nir_src_is_const(miss->src[4]));
+   ASSERT_TRUE(nir_src_is_const(miss->src[5]));
+   ASSERT_TRUE(nir_src_is_const(miss->src[6]));
+
+   EXPECT_EQ(nir_src_as_uint(miss->src[1]), 5u);
+   EXPECT_EQ(nir_src_as_uint(miss->src[2]), 9u);
+   EXPECT_FLOAT_EQ(nir_src_comp_as_float(miss->src[3], 0), 1.0f);
+   EXPECT_FLOAT_EQ(nir_src_comp_as_float(miss->src[3], 1), 2.0f);
+   EXPECT_FLOAT_EQ(nir_src_comp_as_float(miss->src[3], 2), 3.0f);
+   EXPECT_FLOAT_EQ(nir_src_as_float(miss->src[4]), 0.5f);
+   EXPECT_FLOAT_EQ(nir_src_comp_as_float(miss->src[5], 0), 0.0f);
+   EXPECT_FLOAT_EQ(nir_src_comp_as_float(miss->src[5], 1), -1.0f);
+   EXPECT_FLOAT_EQ(nir_src_comp_as_float(miss->src[5], 2), 0.0f);
+   EXPECT_FLOAT_EQ(nir_src_as_float(miss->src[6]), 250.0f);
+}

@@ -17,6 +17,7 @@
 extern "C" {
 #include "agx3_compose/agx3_decode.h"
 #include "agx3_pack.h"
+#include "agx3_transcode.h"
 #include "agx_compile.h"
 #include "agx_nir.h"
 #include "aurora/isa/disasm.h"
@@ -119,8 +120,9 @@ TEST_F(Agx3PairMovImm16, PositiveEndToEndPackAndDecode)
    static constexpr std::array<uint16_t, 8> weights = {
       0x2565, 0xad9f, 0x2f86, 0xb2ea, 0x304c, 0xa82b, 0x9c39, 0xb5fd,
    };
-   const std::array<enum agx_chip, 5> chips = {
-      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G17G,
+   const std::array<enum agx_chip, 6> chips = {
+      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P,
+      AGX_CHIP_G17S, AGX_CHIP_G17G, AGX_CHIP_G18G,
    };
 
    for (enum agx_chip chip : chips) {
@@ -197,6 +199,7 @@ TEST_F(Agx3PairMovImm16, PositiveDirectIRCoalescesSplitWithZeroCopies)
    } targets[] = {
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G},
    };
 
    for (const auto &t : targets) {
@@ -219,6 +222,10 @@ TEST_F(Agx3PairMovImm16, PositiveDirectIRCoalescesSplitWithZeroCopies)
       agx_unit_test(b, a3);
       agx_stop(b);
 
+      if (key.dev.emit_agx3d) {
+         agx_lower_agx3_immediates(ctx);
+         agx_dce(ctx, true);
+      }
       agx_ra(ctx);
       ASSERT_FALSE(ctx->ra_failed);
       agx_lower_pseudo(ctx);
@@ -247,6 +254,13 @@ TEST_F(Agx3PairMovImm16, PositiveDirectIRCoalescesSplitWithZeroCopies)
       }
       struct util_dynarray bin = UTIL_DYNARRAY_INIT;
       ASSERT_TRUE(agx3_pack_program(ctx, &bin));
+      if (key.dev.emit_agx3d) {
+         const char *why = nullptr;
+         unsigned fail_off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_off))
+            << "agx3d transcode failed at " << fail_off << ": "
+            << (why ? why : "(unknown)");
+      }
       unsigned l16 = 0, l32 = 0;
       std::vector<uint32_t> bin_imms;
       decode_ldimms(&key.dev, static_cast<const uint8_t *>(bin.data), bin.size,
@@ -254,7 +268,7 @@ TEST_F(Agx3PairMovImm16, PositiveDirectIRCoalescesSplitWithZeroCopies)
       EXPECT_EQ(l16, 0u);
       EXPECT_EQ(l32, 2u);
       EXPECT_EQ(bin_imms, imm32s);
-      /* Two 32-bit ldimms (16 bytes total) vs four 16-bit ldimms (32 bytes). */
+      /* Two 32-bit ldimms (16B on AGX3B/C; 12B on AGX3D) vs four unpaired. */
       const size_t paired_size = bin.size;
       util_dynarray_fini(&bin);
 
@@ -276,6 +290,10 @@ TEST_F(Agx3PairMovImm16, PositiveDirectIRCoalescesSplitWithZeroCopies)
       agx_unit_test(b_base, ba3);
       agx_stop(b_base);
 
+      if (key_base.dev.emit_agx3d) {
+         agx_lower_agx3_immediates(ctx_base);
+         agx_dce(ctx_base, true);
+      }
       const int saved_debug = agx_compiler_debug;
       agx_compiler_debug |= AGX_DBG_NOOPT;
       agx_ra(ctx_base);
@@ -289,7 +307,22 @@ TEST_F(Agx3PairMovImm16, PositiveDirectIRCoalescesSplitWithZeroCopies)
       }
       struct util_dynarray bin_base = UTIL_DYNARRAY_INIT;
       ASSERT_TRUE(agx3_pack_program(ctx_base, &bin_base));
-      EXPECT_EQ(paired_size + 16u, bin_base.size);
+      if (key_base.dev.emit_agx3d) {
+         const char *why = nullptr;
+         unsigned fail_off = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin_base, 0, &why, &fail_off))
+            << "agx3d transcode failed at " << fail_off << ": "
+            << (why ? why : "(unknown)");
+         unsigned base_l16 = 0, base_l32 = 0;
+         decode_ldimms(&key_base.dev,
+                       static_cast<const uint8_t *>(bin_base.data),
+                       bin_base.size, &base_l16, &base_l32, nullptr);
+         EXPECT_EQ(base_l16, 0u);
+         EXPECT_EQ(base_l32, 4u);
+         EXPECT_LT(paired_size, bin_base.size);
+      } else {
+         EXPECT_EQ(paired_size + 16u, bin_base.size);
+      }
       util_dynarray_fini(&bin_base);
    }
 }
@@ -310,6 +343,7 @@ TEST_F(Agx3PairMovImm16, ContrastingControlA_PreservesOccupancyCliff)
       /* 102 live halves + 1 mov_imm + 1 consumer dest = 104 halves (1024t) */
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, 102u, 104u},
       {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, 102u, 104u},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 102u, 104u},
       /* AGX3B 96-half Dynamic Caching boundary: 94 live + 2 = 96 halves */
       {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G17P, 94u, 96u},
    };
@@ -618,36 +652,6 @@ TEST_F(Agx3PairMovImm16, ContrastingControlB_SmallOddCollectAndAgx2Untouched)
       agx_shader_key key;
       agx_builder *b = make_shader(&key, AGX_ISA_ENCODING_AGX2, AGX_CHIP_G13G);
       agx_context *ctx = b->shader;
-
-      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_16));
-      agx_index w0 = agx_mov_imm(b, 16, 0x2565u);
-      agx_index a0 = agx_hmul(b, w0, x);
-      agx_index w1 = agx_mov_imm(b, 16, 0xad9fu);
-      agx_index a1 = agx_hfma(b, w1, x, a0);
-      agx_unit_test(b, a1);
-      agx_stop(b);
-
-      EXPECT_FALSE(agx3_opt_pair_mov_imm16(ctx, 92u));
-      unsigned c16 = 0, c32 = 0;
-      count_mov_imms(ctx, &c16, &c32);
-      EXPECT_EQ(c16, 2u);
-      EXPECT_EQ(c32, 0u);
-   }
-
-   /* G18G (AGX3D, which uses encoding=AGX3C with emit_agx3d=true) stays untouched. */
-   {
-      agx_shader_key key = {};
-      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
-      ASSERT_EQ(key.dev.encoding, AGX_ISA_ENCODING_AGX3C);
-      ASSERT_TRUE(key.dev.emit_agx3d);
-
-      agx_builder *b = agx_test_builder(mem);
-      agx_context *ctx = b->shader;
-      ctx->key = &key;
-      ctx->stage = MESA_SHADER_COMPUTE;
-      ctx->out = rzalloc(mem, struct agx_shader_info);
-      ctx->nir = rzalloc(mem, nir_shader);
-      ctx->nir->info.stage = MESA_SHADER_COMPUTE;
 
       agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_16));
       agx_index w0 = agx_mov_imm(b, 16, 0x2565u);

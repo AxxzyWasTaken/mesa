@@ -80,8 +80,11 @@ static const uint32_t gen1_refit_boxes_spv[] = {
 static const uint32_t gen1_refit_triangles_spv[] = {
 #include "bvh/hk_agx3_refit_encode_triangles.spv.h"
 };
+static const uint32_t gen1_refit_direct_grid_spv[] = {
+#include "bvh/hk_agx3_refit_direct_grid.spv.h"
+};
 static const uint32_t gen1_refit_direct_spv[] = {
-#include "bvh/hk_agx3_refit_encode_triangles_direct_batched.spv.h"
+#include "bvh/hk_agx3_direct_refit.spv.h"
 };
 static const uint32_t gen1_refit_top_spv[] = {
 #include "bvh/hk_agx3_refit_top.spv.h"
@@ -112,7 +115,8 @@ enum pipe {
    LEAF, LEAF_REST, SOFT_ENCODE, SOFT_COPY, SOFT_REFIT_TRI, SOFT_REFIT_IR,
    /* These encode a node in eight lanes. */
    GEN1_LEAVES, GEN1_PLAN, GEN1_NODE, GEN1_ENVELOPE, GEN1_REFIT, GEN1_PLACE,
-   GEN1_REFIT_BOXES, GEN1_REFIT_TRIANGLES, GEN1_REFIT_DIRECT, GEN1_REFIT_TOP,
+   GEN1_REFIT_BOXES, GEN1_REFIT_TRIANGLES, GEN1_REFIT_DIRECT_GRID,
+   GEN1_REFIT_DIRECT, GEN1_REFIT_TOP,
    M5_LEAVES, M5_PLAN, M5_NODE, M5_ENVELOPE, M5_REFIT, M5_GRID, M5_DIRECT,
    PIPE_COUNT,
    NATIVE = GEN1_LEAVES,
@@ -131,6 +135,7 @@ static const struct {
    [GEN1_REFIT] = SPV(gen1_refit), [GEN1_PLACE] = SPV(gen1_place),
    [GEN1_REFIT_BOXES] = SPV(gen1_refit_boxes),
    [GEN1_REFIT_TRIANGLES] = SPV(gen1_refit_triangles),
+   [GEN1_REFIT_DIRECT_GRID] = SPV(gen1_refit_direct_grid),
    [GEN1_REFIT_DIRECT] = SPV(gen1_refit_direct),
    [GEN1_REFIT_TOP] = SPV(gen1_refit_top),
    [M5_LEAVES] = SPV(m5_leaves), [M5_PLAN] = SPV(m5_plan), [M5_NODE] = SPV(m5_node),
@@ -894,26 +899,49 @@ gen1_update(struct context *ctx, const struct input *in, const struct as *src,
          reserve(ctx, GEOMETRIES * sizeof(*geometries), 8);
       struct hk_agx3_refit_direct_task *task = reserve(ctx, sizeof(*task), 8);
       uint32_t *group_end = reserve(ctx, sizeof(*group_end), 8);
+      uint32_t *grid = reserve(ctx, HK_AGX3_REFIT_GRID_BYTES, 16);
       uint32_t count = 0;
       for (unsigned g = 0; g < GEOMETRIES; ++g) {
          if (in->counts->real[g])
             geometries[count++] = in->geometries[g];
       }
       *task = (struct hk_agx3_refit_direct_task){
-         .metadata = va(ctx, dst->metadata), .bounds = encode + layout.jobs,
-         .output_bvh = va(ctx, dst->image), .status = encode + layout.node_status,
-         .geometries = va(ctx, geometries), .geometry_count = count,
+         .metadata = va(ctx, dst->metadata),
+         .bounds = encode + layout.jobs,
+         .output_bvh = va(ctx, dst->image),
+         .status = encode + layout.node_status,
+         .envelope_status = encode + layout.envelope_status,
+         .geometries = va(ctx, geometries),
+         .geometry_count = count,
          .leaf_bound = in->leaves,
+         .node_bound = layout.node_bound,
+         .resource_id = RESOURCE_ID,
+         .build_flags = BUILD_FLAGS,
       };
-      *group_end = groups;
+      const struct hk_agx3_refit_direct_grid_args grid_args = {
+         .tasks = va(ctx, task),
+         .group_ends = va(ctx, group_end),
+         .grid = va(ctx, grid),
+         .count = 1,
+         .max_groups = groups,
+         .grid_count = 1,
+      };
+      dispatch(ctx, GEN1_REFIT_DIRECT_GRID, &grid_args, sizeof(grid_args), 1);
+      submit(ctx);
+      assert(grid[0] % HK_AGX3_REFIT_ENCODE_GROUP_SIZE == 0 &&
+             grid[1] == 1 && grid[2] == 1 &&
+             grid[3] == HK_AGX3_REFIT_ENCODE_GROUP_SIZE &&
+             grid[4] == 1 && grid[5] == 1);
+      const uint32_t exact_groups = grid[0] / HK_AGX3_REFIT_ENCODE_GROUP_SIZE;
+      assert(exact_groups >= 1 && exact_groups <= groups);
+      assert(*group_end == exact_groups);
       const struct hk_agx3_refit_direct_batch_args args = {
          .tasks = va(ctx, task), .group_ends = va(ctx, group_end), .count = 1,
       };
-      dispatch(ctx, GEN1_REFIT_DIRECT, &args, sizeof(args), groups);
-      /* The driver leaves out prepare and passes no refit state here, but
-       * Lavapipe loads from it even so. */
-      dispatch(ctx, GEN1_REFIT, &prepare, sizeof(prepare),
-               threads / HK_AGX3_REFIT_GROUP_SIZE);
+      dispatch(ctx, GEN1_REFIT_DIRECT, &args, sizeof(args), exact_groups);
+      submit(ctx);
+      ctx->refused |= *(uint32_t *)(s.encode + layout.envelope_status) != HK_AGX3_LEAF_SUCCESS;
+      return;
    } else {
       for (unsigned g = 0; skips_leaves && g < GEOMETRIES; ++g) {
          const struct hk_agx3_refit_leaf_args place = {

@@ -55,6 +55,7 @@ struct agx3_stage_float_src {
    bool neg;
    bool live;
    bool discard;
+   bool half;
 };
 
 /* Full AGX3B staged f32mul / f32fma into the sampler-staging file (f9=5).

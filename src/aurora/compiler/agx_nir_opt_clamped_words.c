@@ -264,27 +264,123 @@ is_uniform(nir_def *def, unsigned depth)
    }
 }
 
+static bool
+is_disjoint_plain_store(const nir_intrinsic_instr *intr)
+{
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+      return false;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_shared:
+   case nir_intrinsic_store_scratch:
+   case nir_intrinsic_store_output:
+   case nir_intrinsic_store_per_vertex_output:
+   case nir_intrinsic_export_agx:
+   case nir_intrinsic_store_uvs_agx:
+   case nir_intrinsic_store_preamble:
+      return true;
+   case nir_intrinsic_store_deref: {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      return deref &&
+             nir_deref_mode_must_be(deref, nir_var_mem_shared |
+                                              nir_var_function_temp |
+                                              nir_var_shader_out);
+   }
+   default:
+      return false;
+   }
+}
+
+static bool
+is_plain_global_or_image_store(const nir_intrinsic_instr *intr)
+{
+   if (nir_intrinsic_has_access(intr) &&
+       (nir_intrinsic_access(intr) &
+        (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)))
+      return false;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_store_ssbo:
+   case nir_intrinsic_store_global:
+   case nir_intrinsic_store_global_bounded:
+   case nir_intrinsic_store_global_offset:
+   case nir_intrinsic_store_agx:
+   case nir_intrinsic_image_store:
+   case nir_intrinsic_bindless_image_store:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_heap_store:
+      return true;
+   case nir_intrinsic_store_deref: {
+      const nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+      return deref &&
+             nir_deref_mode_must_be(deref, nir_var_mem_ssbo |
+                                              nir_var_mem_global);
+   }
+   default:
+      return false;
+   }
+}
+
 /* Whether a read at `last` may move up to `first` in its block. */
 static bool
 can_hoist(nir_intrinsic_instr *load, nir_instr *first, nir_instr *last)
 {
-   const bool reorderable = nir_intrinsic_can_reorder(load);
+   const bool is_const =
+      load->intrinsic == nir_intrinsic_load_global_constant_bounded;
+   const enum gl_access_qualifier acc = nir_intrinsic_access(load);
+   const bool non_aliased_ro =
+      is_const ||
+      ((acc & (ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE | ACCESS_RESTRICT)) ==
+          (ACCESS_CAN_REORDER | ACCESS_NON_WRITEABLE | ACCESS_RESTRICT) &&
+       !(acc & (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC)));
 
    for (nir_instr *I = first; I != last; I = nir_instr_next(I)) {
-      if (I->type == nir_instr_type_call || I->type == nir_instr_type_jump)
+      if (I->type == nir_instr_type_call ||
+          I->type == nir_instr_type_cmat_call ||
+          I->type == nir_instr_type_jump)
          return false;
 
-      if (I->type != nir_instr_type_intrinsic || reorderable)
+      if (I->type != nir_instr_type_intrinsic)
          continue;
 
-      /* Another plain read does not order this one. */
       nir_intrinsic_instr *intr = nir_instr_as_intrinsic(I);
-      const bool eliminable = nir_intrinsic_infos[intr->intrinsic].flags &
-                              NIR_INTRINSIC_CAN_ELIMINATE;
-      if (!eliminable ||
-          (nir_intrinsic_has_access(intr) &&
-           (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT))))
+      switch (intr->intrinsic) {
+      case nir_intrinsic_terminate:
+      case nir_intrinsic_terminate_if:
+      case nir_intrinsic_demote:
+      case nir_intrinsic_demote_if:
+      case nir_intrinsic_demote_samples:
          return false;
+      case nir_intrinsic_barrier:
+         if (!is_const)
+            return false;
+         continue;
+      default:
+         break;
+      }
+
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) &
+           (ACCESS_VOLATILE | ACCESS_COHERENT | ACCESS_ATOMIC))) {
+         if (!is_const)
+            return false;
+         continue;
+      }
+
+      /* Another plain read does not order this one. */
+      if (nir_intrinsic_infos[intr->intrinsic].flags &
+          NIR_INTRINSIC_CAN_ELIMINATE)
+         continue;
+
+      if (is_disjoint_plain_store(intr))
+         continue;
+
+      if (non_aliased_ro && is_plain_global_or_image_store(intr))
+         continue;
+
+      return false;
    }
 
    return true;

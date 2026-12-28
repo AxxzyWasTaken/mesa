@@ -416,6 +416,18 @@ struct vk_device {
     */
    uint32_t deferred_submit_count;
 
+   /** Sparse binding mutates mappings synchronously on the host
+    *
+    * Drivers whose driver_submit() performs sparse VM binds on the CPU must
+    * wait for input semaphores to complete (not merely become pending) before
+    * modifying page tables.  Under VK_QUEUE_SUBMIT_MODE_THREADED_ON_DEMAND,
+    * setting this flag lets the queue runtime keep vkQueueBindSparse()
+    * non-blocking by offloading bind-carrying batches with incomplete waits
+    * to the queue's submit worker and waiting for completion there before
+    * taking driver locks.
+    */
+   bool sync_bind_sparse;
+
    struct vk_memory_trace_data memory_trace_data;
 
    mtx_t swapchain_private_mtx;

@@ -962,12 +962,19 @@ main(void)
       CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &bad_p, &bad_n, &res) !=
             NULL);
 
-      /* Negative: secondary CBs, zls_changed, or no active depth/stencil. */
-      bad_n = next;
-      bad_n.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
-      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
+      /* Secondary CBs support speculative deferred-color continuation too. */
+      struct hk_pass_merge_pass_desc sec_p = prev;
+      struct hk_pass_merge_pass_desc sec_n = next;
+      sec_p.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      sec_n.flags |= VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &sec_n, &res) ==
             NULL);
+      CHECK(res.deferred_color_mask == 0x1 && res.active_color_mask == 0);
+      CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &sec_p, &sec_n, &res) ==
+            NULL);
+      CHECK(res.deferred_color_mask == 0x1 && res.active_color_mask == 0);
 
+      /* Negative: zls_changed, or no active depth/stencil. */
       bad_n = next;
       bad_n.depth.store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
       CHECK(hk_pass_merge_eval_subset(AGX_CHIP_G17P, &prev, &bad_n, &res) !=
@@ -1263,6 +1270,33 @@ main(void)
       bad_n.stencil.feedback_loop = true;
       CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &prev, &bad_n, true,
                                          &res) != NULL);
+
+      /* Secondary CBs support superset upgrade (color, depth, stencil) and
+       * remapped subsets just like primary passes. */
+      struct hk_pass_merge_pass_desc sec_p = prev, sec_n = next;
+      sec_p.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      sec_n.flags = VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT;
+      sec_p.depth = (struct hk_pass_merge_att_desc){0};
+      sec_n.depth = (struct hk_pass_merge_att_desc){
+         .iview = (const void *)0x400,
+         .layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
+         .load_op = VK_ATTACHMENT_LOAD_OP_LOAD,
+         .store_op = VK_ATTACHMENT_STORE_OP_NONE,
+         .samples = 1,
+      };
+      CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &sec_p, &sec_n, true,
+                                         &res) == NULL);
+      CHECK(res.color_upgraded && res.depth_added && res.stencil_added);
+      CHECK(res.prev_to_next_color[0] == 0 && res.prev_to_next_color[1] == 2);
+
+      /* Remapped subset back from 8RT -> {rt0, rt2} with secondary CBs. */
+      struct hk_pass_merge_pass_desc sec_sub = sec_p;
+      sec_sub.depth = sec_n.depth;
+      sec_sub.stencil = sec_n.stencil;
+      CHECK(hk_pass_merge_eval_subset_ex(AGX_CHIP_G17P, &sec_n, &sec_sub, false,
+                                         &res) == NULL);
+      CHECK(res.is_subset && res.color_remapped);
+      CHECK(res.color_tile_to_api[0] == 0 && res.color_tile_to_api[2] == 1);
    }
 
    printf("hk_pass_merge policy: %u checks passed\n", checks);

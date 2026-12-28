@@ -112,6 +112,66 @@ TEST(UniformMatmul, RespectsExactFpMathCtrl)
    ralloc_free(b.shader);
 }
 
+/* clamp((dot(v, dir) - e0) * scale, 0, 1) as smoothstep(e0, e1, dot) uses it,
+ * with scale = 1 / (e1 - e0) or a plain uniform. */
+static void
+build_spot_cone(nir_builder *b, bool reciprocal)
+{
+   nir_def *lid = nir_load_local_invocation_id(b);
+   nir_def *acc = nir_fmul(b, nir_u2f32(b, nir_channel(b, lid, 0)),
+                           load_u32_f(b, 0));
+   acc = nir_ffma(b, nir_u2f32(b, nir_channel(b, lid, 1)), load_u32_f(b, 4), acc);
+   acc = nir_ffma(b, nir_u2f32(b, nir_channel(b, lid, 2)), load_u32_f(b, 8), acc);
+   acc = nir_fadd(b, acc, load_u32_f(b, 12));
+
+   nir_def *e0 = load_u32_f(b, 16), *e1 = load_u32_f(b, 20);
+   nir_def *sum = nir_fadd(b, acc, nir_fneg(b, e0));
+   nir_def *scale =
+      reciprocal ? nir_frcp(b, nir_fadd(b, e1, nir_fneg(b, e0))) : e1;
+   nir_def *scaled = nir_fmul(b, sum, scale);
+   nir_def *biased = nir_fadd(b, nir_fmul(b, scaled, load_u32_f(b, 24)),
+                              load_u32_f(b, 28));
+   nir_store_global(b, nir_fsat(b, biased), nir_imm_int64(b, 0x1000));
+}
+
+TEST(UniformMatmul, DoesNotDistributeSumOverReciprocal)
+{
+   /* Positive control: a plain uniform scale is folded into the coefficients. */
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,
+                                                  &agx_nir_options,
+                                                  "spot-cone-plain-scale");
+   build_spot_cone(&b, false);
+   ASSERT_TRUE(agx_nir_opt_uniform_matmul(b.shader, false));
+   nir_validate_shader(b.shader, "spot cone, plain scale");
+   ralloc_free(b.shader);
+
+   /* With equal edges the scale is Inf: (sum) * Inf must stay one product. */
+   b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, &agx_nir_options,
+                                      "spot-cone-reciprocal");
+   build_spot_cone(&b, true);
+   agx_nir_opt_uniform_matmul(b.shader, false);
+   nir_validate_shader(b.shader, "spot cone, reciprocal scale");
+   nir_opt_dce(b.shader);
+   unsigned scaled_sums = 0;
+   nir_foreach_block(block, b.impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu ||
+             nir_instr_as_alu(instr)->op != nir_op_frcp)
+            continue;
+         nir_foreach_use(use, nir_instr_def(instr)) {
+            nir_alu_instr *mul = nir_instr_as_alu(nir_src_use_instr(use));
+            ASSERT_EQ(mul->op, nir_op_fmul);
+            nir_alu_instr *sum = nir_def_as_alu_or_null(mul->src[0].src.ssa);
+            ASSERT_NE(sum, nullptr);
+            EXPECT_EQ(sum->op, nir_op_fadd);
+            scaled_sums++;
+         }
+      }
+   }
+   EXPECT_EQ(scaled_sums, 1u);
+   ralloc_free(b.shader);
+}
+
 TEST(UniformMatmul, SkipsScalarSingleBasisChains)
 {
    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE,

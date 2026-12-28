@@ -525,6 +525,207 @@ build_min_lod_texel_compute_shader(void)
    return b.shader;
 }
 
+/* Read-only uniform texel buffer fetches writing to a 2D storage image (no
+ * buffer stores): under hk_sparse_buffer_unmapped(), ordinary reads soft-fault
+ * to zero in hardware and require no sparse deferral or software bitmap
+ * checks. */
+static nir_shader *
+build_texel_readonly_compute_shader(unsigned fetches)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "soft-fault readonly texel");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *tb = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_texture_type(GLSL_SAMPLER_DIM_BUF, false, GLSL_TYPE_FLOAT),
+      "texel_buffer");
+   tb->data.descriptor_set = 0;
+   tb->data.binding = 0;
+
+   nir_variable *img = nir_variable_create(
+      b.shader, nir_var_image,
+      glsl_image_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_FLOAT), "out_img");
+   img->data.descriptor_set = 1;
+   img->data.binding = 0;
+
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+   for (unsigned i = 0; i < fetches; ++i) {
+      nir_def *v = nir_txf(&b, nir_iadd_imm(&b, tid, i),
+                           .texture_deref = nir_build_deref_var(&b, tb),
+                           .dest_type = nir_type_float32);
+      acc = nir_fadd(&b, acc, v);
+   }
+
+   nir_deref_instr *img_deref = nir_build_deref_var(&b, img);
+   nir_def *coord = nir_vec4(&b, tid, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                             nir_imm_int(&b, 0));
+   nir_image_deref_store(&b, &img_deref->def, coord, nir_imm_int(&b, 0), acc,
+                         nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_2D,
+                         .format = PIPE_FORMAT_R32G32B32A32_FLOAT);
+   return b.shader;
+}
+
+/* Multi-fetch uniform float32 texel buffer vertex shader (no buffer stores). */
+static nir_shader *
+build_multi_texel_vs(unsigned fetches)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "soft-fault multi texel vs");
+   b.shader->info.internal = false;
+
+   nir_variable *tb = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_texture_type(GLSL_SAMPLER_DIM_BUF, false, GLSL_TYPE_FLOAT),
+      "texel_buffer");
+   tb->data.descriptor_set = 0;
+   tb->data.binding = 0;
+
+   nir_variable *pos = nir_variable_create(
+      b.shader, nir_var_shader_out, glsl_vec4_type(), "gl_Position");
+   pos->data.location = VARYING_SLOT_POS;
+
+   nir_def *vid = nir_load_vertex_id(&b);
+   nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 1.0f);
+   for (unsigned i = 0; i < fetches; ++i) {
+      nir_def *v = nir_txf(&b, nir_iadd_imm(&b, nir_imul_imm(&b, vid, fetches), i),
+                           .texture_deref = nir_build_deref_var(&b, tb),
+                           .dest_type = nir_type_float32);
+      acc = nir_fadd(&b, acc, v);
+   }
+   nir_store_var(&b, pos, acc, 0xf);
+   return b.shader;
+}
+
+/* Storage texel buffer write (imageStore or imageAtomicAdd): must still defer
+ * and guard unmapped sparse pages under hk_sparse_buffer_unmapped(). */
+static nir_shader *
+build_storage_texel_write_compute_shader(bool atomic)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      atomic ? "soft-fault storage texel atomic"
+             : "soft-fault storage texel store");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *stb = nir_variable_create(
+      b.shader, nir_var_image,
+      glsl_image_type(GLSL_SAMPLER_DIM_BUF, false, GLSL_TYPE_UINT),
+      "storage_texel");
+   stb->data.descriptor_set = 0;
+   stb->data.binding = 0;
+
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_deref_instr *deref = nir_build_deref_var(&b, stb);
+   nir_def *coord = nir_vec4(&b, tid, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                             nir_imm_int(&b, 0));
+   if (atomic) {
+      nir_def *old = nir_image_deref_atomic(
+         &b, 32, &deref->def, coord, nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+         .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32_UINT,
+         .atomic_op = nir_atomic_op_iadd);
+      nir_image_deref_store(&b, &deref->def,
+                            nir_vec4(&b, nir_iadd_imm(&b, tid, 1),
+                                     nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                                     nir_imm_int(&b, 0)),
+                            nir_imm_int(&b, 0),
+                            nir_vec4(&b, old, old, old, old),
+                            nir_imm_int(&b, 0),
+                            .image_dim = GLSL_SAMPLER_DIM_BUF,
+                            .format = PIPE_FORMAT_R32_UINT);
+   } else {
+      nir_image_deref_store(&b, &deref->def, coord, nir_imm_int(&b, 0),
+                            nir_vec4(&b, tid, tid, tid, tid),
+                            nir_imm_int(&b, 0),
+                            .image_dim = GLSL_SAMPLER_DIM_BUF,
+                            .format = PIPE_FORMAT_R32G32B32A32_UINT);
+   }
+   return b.shader;
+}
+
+/* 2D sampled image texelFetch (minLod) + storage texel buffer imageStore. */
+static nir_shader *
+build_min_lod_storage_texel_store_compute_shader(void)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "g17p lazy sparse min lod storage texel store");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *tex = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_texture_type(GLSL_SAMPLER_DIM_2D, false, GLSL_TYPE_UINT),
+      "sampled_image");
+   tex->data.descriptor_set = 0;
+   tex->data.binding = 0;
+
+   nir_variable *stb = nir_variable_create(
+      b.shader, nir_var_image,
+      glsl_image_type(GLSL_SAMPLER_DIM_BUF, false, GLSL_TYPE_UINT),
+      "storage_texel");
+   stb->data.descriptor_set = 1;
+   stb->data.binding = 0;
+
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *img_val = nir_txf(&b, nir_vec2(&b, tid, tid),
+                              .texture_deref = nir_build_deref_var(&b, tex));
+   nir_deref_instr *deref = nir_build_deref_var(&b, stb);
+   nir_def *coord = nir_vec4(&b, tid, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                             nir_imm_int(&b, 0));
+   nir_image_deref_store(&b, &deref->def, coord, nir_imm_int(&b, 0), img_val,
+                         nir_imm_int(&b, 0), .image_dim = GLSL_SAMPLER_DIM_BUF,
+                         .format = PIPE_FORMAT_R32G32B32A32_UINT);
+   return b.shader;
+}
+
+/* Uniform texel buffer read + descriptor-set SSBO store: under
+ * hk_sparse_buffer_unmapped(), the texel read can alias the SSBO so the SSBO
+ * store must be guarded. */
+static nir_shader *
+build_texel_read_and_desc_ssbo_store_compute_shader(unsigned ssbo_comps)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "soft-fault texel read + desc ssbo store");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_variable *tb = nir_variable_create(
+      b.shader, nir_var_uniform,
+      glsl_texture_type(GLSL_SAMPLER_DIM_BUF, false, GLSL_TYPE_UINT),
+      "texel_buffer");
+   tb->data.descriptor_set = 0;
+   tb->data.binding = 0;
+
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *texel =
+      nir_txf(&b, tid, .texture_deref = nir_build_deref_var(&b, tb));
+
+   nir_def *idx = nir_vulkan_resource_index(
+      &b, ssbo_comps, 32, nir_imm_int(&b, 0), .desc_set = 1, .binding = 0,
+      .desc_type = nir_descriptor_type_storage_buffer,
+      .resource_type = nir_resource_type_read_write_storage_buffer);
+   nir_def *addr = nir_load_vulkan_descriptor(
+      &b, ssbo_comps, 32, idx, .desc_type = nir_descriptor_type_storage_buffer);
+   nir_deref_instr *base = nir_build_deref_cast_with_alignment(
+      &b, addr, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+   nir_deref_instr *elem = nir_build_deref_ptr_as_array(&b, base, tid);
+   nir_store_deref(&b, elem, nir_channel(&b, texel, 0), 1);
+   return b.shader;
+}
+
 static nir_shader *
 build_minmax_texel_compute_shader(void)
 {
@@ -600,6 +801,12 @@ instrs(struct hk_api_shader *shader)
    return hk_only_variant(shader)->b.info.stats.instrs;
 }
 
+static const struct agx2_stats *
+hw_stats(struct hk_api_shader *shader)
+{
+   return &hk_any_variant(shader)->b.info.stats;
+}
+
 static struct hk_api_shader *
 compile_compute_with_layouts(struct hk_device *dev, nir_shader *nir,
                              uint32_t set_layout_count,
@@ -624,6 +831,26 @@ static struct hk_api_shader *
 compile_compute(struct hk_device *dev, nir_shader *nir)
 {
    return compile_compute_with_layouts(dev, nir, 0, NULL);
+}
+
+static struct hk_api_shader *
+compile_vertex_with_layouts(struct hk_device *dev, nir_shader *nir,
+                            uint32_t set_layout_count,
+                            struct vk_descriptor_set_layout *const *set_layouts)
+{
+   struct vk_shader_compile_info info = {
+      .stage = MESA_SHADER_VERTEX,
+      .nir = nir,
+      .robustness = &vk_robustness_disabled,
+      .set_layout_count = set_layout_count,
+      .set_layouts = set_layouts,
+   };
+   struct vk_shader *vk_shader = NULL;
+   VkResult res = hk_device_shader_ops.compile(
+      &dev->vk, 1, &info, NULL, &dev->vk.enabled_features, &dev->vk.alloc,
+      &vk_shader);
+   CHECK(res == VK_SUCCESS && vk_shader != NULL);
+   return container_of(vk_shader, struct hk_api_shader, vk);
 }
 
 /* Compile a built-in stage the way vk_meta does. */
@@ -1086,6 +1313,113 @@ check_chip(enum agx_chip chip)
    hk_api_shader_destroy(&dev->vk, &ro_nosoft->vk, &dev->vk.alloc);
    dev->dev.params.features = saved_features;
    pdev->dev.params.features = saved_features;
+
+   /* 11. Soft-fault unmapped texel buffers:
+    *   - Read-only uniform texel CS & multi-fetch VS require zero sparse
+    *     deferral and emit identical unmasked code across sparse_bda_residency
+    *     0 -> 1, avoiding software residency checks (verified vs nosoft).
+    *   - Storage texel imageStore / imageAtomic and uniform-texel-read +
+    *     descriptor-set SSBO store still defer and upgrade cleanly. */
+   {
+      struct vk_descriptor_set_layout *ro_tb_layouts[2] = {&tb_layout->vk,
+                                                           &simg_layout->vk};
+      p_atomic_set(&pdev->long_texel_buffer, 1);
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      struct hk_api_shader *ro_tb0 = compile_compute_with_layouts(
+         dev, build_texel_readonly_compute_shader(4), 2, ro_tb_layouts);
+      CHECK(ro_tb0->sparse_bda_source == NULL && !ro_tb0->sparse_bda_guarded);
+
+      struct hk_api_shader *vs0 = compile_vertex_with_layouts(
+         dev, build_multi_texel_vs(6), 1, tb_layouts);
+      CHECK(vs0->sparse_bda_source == NULL && !vs0->sparse_bda_guarded);
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *ro_tb1 = compile_compute_with_layouts(
+         dev, build_texel_readonly_compute_shader(4), 2, ro_tb_layouts);
+      CHECK(ro_tb1->sparse_bda_source == NULL && !ro_tb1->sparse_bda_guarded);
+      CHECK(instrs(ro_tb0) == instrs(ro_tb1));
+
+      struct hk_api_shader *vs1 = compile_vertex_with_layouts(
+         dev, build_multi_texel_vs(6), 1, tb_layouts);
+      CHECK(vs1->sparse_bda_source == NULL && !vs1->sparse_bda_guarded);
+      CHECK(hw_stats(vs0)->instrs == hw_stats(vs1)->instrs);
+
+      /* Compare against non-soft-fault (sparse_buffer_residency = true). */
+      dev->dev.params.features &= ~DRM_ASAHI_FEATURE_SOFT_FAULTS;
+      pdev->dev.params.features = dev->dev.params.features;
+      struct hk_api_shader *ro_tb_nosoft = compile_compute_with_layouts(
+         dev, build_texel_readonly_compute_shader(4), 2, ro_tb_layouts);
+      struct hk_api_shader *vs_nosoft = compile_vertex_with_layouts(
+         dev, build_multi_texel_vs(6), 1, tb_layouts);
+      CHECK(ro_tb_nosoft->sparse_bda_guarded &&
+            instrs(ro_tb1) < instrs(ro_tb_nosoft));
+      CHECK(vs_nosoft->sparse_bda_guarded &&
+            hw_stats(vs1)->instrs < hw_stats(vs_nosoft)->instrs);
+      fprintf(stderr,
+              "chip %u soft-fault texel reads (nosoft->soft, long=1): "
+              "vs6=%u->%u (-%u instrs, gpr %u->%u, %u->%u B), "
+              "cs4=%u->%u (-%u instrs, gpr %u->%u)\n",
+              chip, hw_stats(vs_nosoft)->instrs, hw_stats(vs1)->instrs,
+              hw_stats(vs_nosoft)->instrs - hw_stats(vs1)->instrs,
+              hw_stats(vs_nosoft)->gprs, hw_stats(vs1)->gprs,
+              hw_stats(vs_nosoft)->code_size, hw_stats(vs1)->code_size,
+              instrs(ro_tb_nosoft), instrs(ro_tb1),
+              instrs(ro_tb_nosoft) - instrs(ro_tb1),
+              hk_only_variant(ro_tb_nosoft)->b.info.stats.gprs,
+              hk_only_variant(ro_tb1)->b.info.stats.gprs);
+      hk_api_shader_destroy(&dev->vk, &vs_nosoft->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &ro_tb_nosoft->vk, &dev->vk.alloc);
+      dev->dev.params.features = saved_features;
+      pdev->dev.params.features = saved_features;
+      hk_api_shader_destroy(&dev->vk, &vs1->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &vs0->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &ro_tb1->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &ro_tb0->vk, &dev->vk.alloc);
+      p_atomic_set(&pdev->long_texel_buffer, 0);
+
+      /* Storage texel imageStore and imageAtomic still defer and guard. */
+      struct hk_descriptor_set_layout *stb_layout =
+         create_single_binding_layout(pdev,
+                                      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
+      struct vk_descriptor_set_layout *stb_layouts[1] = {&stb_layout->vk};
+      for (int atomic = 0; atomic < 2; ++atomic) {
+         p_atomic_set(&pdev->sparse_bda_residency, 0);
+         struct hk_api_shader *st_un = compile_compute_with_layouts(
+            dev, build_storage_texel_write_compute_shader(atomic), 1,
+            stb_layouts);
+         CHECK(st_un->sparse_bda_source != NULL && !st_un->sparse_bda_guarded);
+         p_atomic_set(&pdev->sparse_bda_residency, 1);
+         struct hk_api_shader *st_tw = hk_sparse_bda_twin(dev, st_un);
+         struct hk_api_shader *st_fr = compile_compute_with_layouts(
+            dev, build_storage_texel_write_compute_shader(atomic), 1,
+            stb_layouts);
+         CHECK(st_tw && st_tw->sparse_bda_guarded &&
+               instrs(st_tw) > instrs(st_un) &&
+               instrs(st_tw) == instrs(st_fr));
+         hk_api_shader_destroy(&dev->vk, &st_fr->vk, &dev->vk.alloc);
+         hk_api_shader_destroy(&dev->vk, &st_un->vk, &dev->vk.alloc);
+      }
+      free(stb_layout);
+
+      /* Uniform texel read + descriptor-set SSBO store: SSBO store guarded. */
+      struct vk_descriptor_set_layout *tb_ssbo_layouts[2] = {&tb_layout->vk,
+                                                             &layout->vk};
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      struct hk_api_shader *ts_un = compile_compute_with_layouts(
+         dev, build_texel_read_and_desc_ssbo_store_compute_shader(5), 2,
+         tb_ssbo_layouts);
+      CHECK(ts_un->sparse_bda_source != NULL && !ts_un->sparse_bda_guarded);
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *ts_tw = hk_sparse_bda_twin(dev, ts_un);
+      struct hk_api_shader *ts_fr = compile_compute_with_layouts(
+         dev, build_texel_read_and_desc_ssbo_store_compute_shader(5), 2,
+         tb_ssbo_layouts);
+      CHECK(ts_tw && ts_tw->sparse_bda_guarded &&
+            instrs(ts_tw) > instrs(ts_un) && instrs(ts_tw) == instrs(ts_fr));
+      hk_api_shader_destroy(&dev->vk, &ts_fr->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &ts_un->vk, &dev->vk.alloc);
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+   }
    free(simg_layout);
 
    /* Guarded -> unguarded: what deferral saves until a sparse buffer
@@ -1751,52 +2085,159 @@ check_g17p_lazy_sparse(bool soft_fault)
    }
    hk_api_shader_destroy(&dev->vk, &ssbo_unguarded->vk, &dev->vk.alloc);
 
-   /* 4. minLod + sparse texel buffer composition on G17P: minLod twin while
-    * sparse_bda_residency == 0 keeps sparse texel checks deferred until
-    * sparse_bda_residency flips to 1. */
+   /* 4. minLod + sparse texel buffer composition on G17P:
+    *   - With soft faults (hk_sparse_buffer_unmapped), read-only uniform texel
+    *     fetches soft-fault to zero and do not defer or emit software residency
+    *     checks, while storage texel buffer stores still defer and compose with
+    *     minLod twins.
+    *   - Without soft faults, uniform texel fetches still defer and compose
+    *     with minLod twins. */
    instance->drirc.misc.image_view_min_lod = true;
    dev->vk.enabled_features.minLod = true;
    struct hk_descriptor_set_layout *img_layout = create_single_binding_layout(
       pdev, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
    struct hk_descriptor_set_layout *tb_layout = create_single_binding_layout(
       pdev, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+   struct hk_descriptor_set_layout *stb_layout = create_single_binding_layout(
+      pdev, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER);
    struct vk_descriptor_set_layout *both_layouts[2] = {&img_layout->vk,
                                                        &tb_layout->vk};
+   struct vk_descriptor_set_layout *min_lod_stb_layouts[2] = {&img_layout->vk,
+                                                              &stb_layout->vk};
 
    const uint32_t min_lod_2d_int =
       HK_MIN_LOD_CLASS_BIT(HK_MIN_LOD_DIM_2D, HK_MIN_LOD_TYPE_INT);
-   p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_int);
-   p_atomic_set(&pdev->sparse_bda_residency, 1);
-   struct hk_api_shader *both_fresh = compile_compute_with_layouts(
-      dev, build_min_lod_texel_compute_shader(), 2, both_layouts);
-   CHECK(both_fresh->min_lod_emulating && both_fresh->sparse_bda_guarded);
+   if (soft_fault) {
+      p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      struct hk_api_shader *ro0 = compile_compute_with_layouts(
+         dev, build_min_lod_texel_compute_shader(), 2, both_layouts);
+      CHECK(ro0->min_lod_source != NULL && ro0->sparse_bda_source == NULL &&
+            !ro0->sparse_bda_guarded);
 
-   p_atomic_set(&pdev->min_lod_emulation_mask, 0);
-   p_atomic_set(&pdev->sparse_bda_residency, 0);
-   struct hk_api_shader *lazy = compile_compute_with_layouts(
-      dev, build_min_lod_texel_compute_shader(), 2, both_layouts);
-   CHECK(lazy->min_lod_source != NULL && lazy->sparse_bda_source != NULL);
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *ro1 = compile_compute_with_layouts(
+         dev, build_min_lod_texel_compute_shader(), 2, both_layouts);
+      CHECK(ro1->min_lod_source != NULL && ro1->sparse_bda_source == NULL &&
+            !ro1->sparse_bda_guarded);
+      CHECK(instrs(ro0) == instrs(ro1));
+      hk_api_shader_destroy(&dev->vk, &ro1->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &ro0->vk, &dev->vk.alloc);
 
-   p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_int);
-   struct hk_api_shader *min_lod_only = hk_min_lod_twin(dev, lazy);
-   CHECK(min_lod_only && min_lod_only->min_lod_emulating);
-   CHECK(!min_lod_only->sparse_bda_guarded &&
-         min_lod_only->sparse_bda_source != NULL);
-   CHECK(instrs(min_lod_only) < instrs(both_fresh));
+      /* Storage texel buffer store + minLod still composes both lazy twins. */
+      p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_int);
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *both_fresh = compile_compute_with_layouts(
+         dev, build_min_lod_storage_texel_store_compute_shader(), 2,
+         min_lod_stb_layouts);
+      CHECK(both_fresh->min_lod_emulating && both_fresh->sparse_bda_guarded);
 
-   p_atomic_set(&pdev->sparse_bda_residency, 1);
-   struct hk_api_shader *upgraded = hk_sparse_bda_twin(dev, min_lod_only);
-   CHECK(upgraded && upgraded->min_lod_emulating &&
-         upgraded->sparse_bda_guarded);
-   CHECK(instrs(upgraded) == instrs(both_fresh));
+      p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      struct hk_api_shader *lazy = compile_compute_with_layouts(
+         dev, build_min_lod_storage_texel_store_compute_shader(), 2,
+         min_lod_stb_layouts);
+      CHECK(lazy->min_lod_source != NULL && lazy->sparse_bda_source != NULL);
+
+      p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_int);
+      struct hk_api_shader *min_lod_only = hk_min_lod_twin(dev, lazy);
+      CHECK(min_lod_only && min_lod_only->min_lod_emulating);
+      CHECK(!min_lod_only->sparse_bda_guarded &&
+            min_lod_only->sparse_bda_source != NULL);
+      CHECK(instrs(min_lod_only) < instrs(both_fresh));
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *upgraded = hk_sparse_bda_twin(dev, min_lod_only);
+      CHECK(upgraded && upgraded->min_lod_emulating &&
+            upgraded->sparse_bda_guarded);
+      CHECK(instrs(upgraded) == instrs(both_fresh));
+
+      hk_api_shader_destroy(&dev->vk, &lazy->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &both_fresh->vk, &dev->vk.alloc);
+
+      /* Uniform texel read + descriptor-set SSBO store guards SSBO store on G17P. */
+      struct vk_descriptor_set_layout *tb_ssbo_layouts[2] = {&tb_layout->vk,
+                                                             &ssbo_layout->vk};
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      struct hk_api_shader *ts_un = compile_compute_with_layouts(
+         dev,
+         build_texel_read_and_desc_ssbo_store_compute_shader(
+            hk_ssbo_addr_has_map(pdev->dev.chip) ? 5 : 4),
+         2, tb_ssbo_layouts);
+      CHECK(ts_un->sparse_bda_source != NULL && !ts_un->sparse_bda_guarded);
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *ts_tw = hk_sparse_bda_twin(dev, ts_un);
+      struct hk_api_shader *ts_fr = compile_compute_with_layouts(
+         dev,
+         build_texel_read_and_desc_ssbo_store_compute_shader(
+            hk_ssbo_addr_has_map(pdev->dev.chip) ? 5 : 4),
+         2, tb_ssbo_layouts);
+      CHECK(ts_tw && ts_tw->sparse_bda_guarded &&
+            instrs(ts_tw) > instrs(ts_un) && instrs(ts_tw) == instrs(ts_fr));
+      hk_api_shader_destroy(&dev->vk, &ts_fr->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &ts_un->vk, &dev->vk.alloc);
+
+      /* Multi-fetch uniform texel VS stays unmasked under soft faults. */
+      struct vk_descriptor_set_layout *tb_only_layouts[1] = {&tb_layout->vk};
+      p_atomic_set(&pdev->long_texel_buffer, 1);
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *vs_soft = compile_vertex_with_layouts(
+         dev, build_multi_texel_vs(6), 1, tb_only_layouts);
+      CHECK(vs_soft->sparse_bda_source == NULL && !vs_soft->sparse_bda_guarded);
+      dev->dev.params.features = 0;
+      pdev->dev.params.features = 0;
+      struct hk_api_shader *vs_nosoft = compile_vertex_with_layouts(
+         dev, build_multi_texel_vs(6), 1, tb_only_layouts);
+      CHECK(vs_nosoft->sparse_bda_guarded &&
+            hw_stats(vs_soft)->instrs < hw_stats(vs_nosoft)->instrs);
+      fprintf(stderr,
+              "G17P soft-fault texel VS (nosoft->soft, long=1): "
+              "vs6=%u->%u (-%u instrs, gpr %u->%u, %u->%u B)\n",
+              hw_stats(vs_nosoft)->instrs, hw_stats(vs_soft)->instrs,
+              hw_stats(vs_nosoft)->instrs - hw_stats(vs_soft)->instrs,
+              hw_stats(vs_nosoft)->gprs, hw_stats(vs_soft)->gprs,
+              hw_stats(vs_nosoft)->code_size, hw_stats(vs_soft)->code_size);
+      dev->dev.params.features = DRM_ASAHI_FEATURE_SOFT_FAULTS;
+      pdev->dev.params.features = DRM_ASAHI_FEATURE_SOFT_FAULTS;
+      hk_api_shader_destroy(&dev->vk, &vs_nosoft->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &vs_soft->vk, &dev->vk.alloc);
+      p_atomic_set(&pdev->long_texel_buffer, 0);
+   } else {
+      p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_int);
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *both_fresh = compile_compute_with_layouts(
+         dev, build_min_lod_texel_compute_shader(), 2, both_layouts);
+      CHECK(both_fresh->min_lod_emulating && both_fresh->sparse_bda_guarded);
+
+      p_atomic_set(&pdev->min_lod_emulation_mask, 0);
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      struct hk_api_shader *lazy = compile_compute_with_layouts(
+         dev, build_min_lod_texel_compute_shader(), 2, both_layouts);
+      CHECK(lazy->min_lod_source != NULL && lazy->sparse_bda_source != NULL);
+
+      p_atomic_set(&pdev->min_lod_emulation_mask, min_lod_2d_int);
+      struct hk_api_shader *min_lod_only = hk_min_lod_twin(dev, lazy);
+      CHECK(min_lod_only && min_lod_only->min_lod_emulating);
+      CHECK(!min_lod_only->sparse_bda_guarded &&
+            min_lod_only->sparse_bda_source != NULL);
+      CHECK(instrs(min_lod_only) < instrs(both_fresh));
+
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *upgraded = hk_sparse_bda_twin(dev, min_lod_only);
+      CHECK(upgraded && upgraded->min_lod_emulating &&
+            upgraded->sparse_bda_guarded);
+      CHECK(instrs(upgraded) == instrs(both_fresh));
+
+      hk_api_shader_destroy(&dev->vk, &lazy->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &both_fresh->vk, &dev->vk.alloc);
+   }
 
    /* 5. Verify hk_reserve_sparse_scratch does not underflow on G17P. */
    CHECK(dev->sparse_scratch_B == 0);
    CHECK(hk_reserve_sparse_scratch(dev, 65536) == VK_SUCCESS);
    CHECK(dev->sparse_scratch_B == 0);
 
-   hk_api_shader_destroy(&dev->vk, &lazy->vk, &dev->vk.alloc);
-   hk_api_shader_destroy(&dev->vk, &both_fresh->vk, &dev->vk.alloc);
+   free(stb_layout);
    free(tb_layout);
    free(img_layout);
    free(ssbo_layout);
@@ -3053,6 +3494,239 @@ check_cached_twin_sparse_bda_deferred(void)
    nftw(dir, remove_cache_entry, 8, FTW_DEPTH | FTW_PHYS);
 }
 
+static nir_shader *
+build_multi_desc_ssbo_compute_shader(unsigned ssbo_comps, unsigned count,
+                                     bool divergent)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      divergent ? "divergent multi ssbo sparse guard"
+                : "top-level multi ssbo sparse guard");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = 32;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *tid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_if *div_if = NULL;
+   if (divergent)
+      div_if = nir_push_if(&b, nir_ult_imm(&b, tid, 16));
+
+   for (unsigned i = 0; i < count; ++i) {
+      nir_def *idx = nir_vulkan_resource_index(
+         &b, ssbo_comps, 32, nir_imm_int(&b, 0), .desc_set = 0, .binding = i,
+         .desc_type = nir_descriptor_type_storage_buffer,
+         .resource_type = nir_resource_type_read_write_storage_buffer);
+      nir_def *addr = nir_load_vulkan_descriptor(
+         &b, ssbo_comps, 32, idx,
+         .desc_type = nir_descriptor_type_storage_buffer);
+      nir_deref_instr *base = nir_build_deref_cast_with_alignment(
+         &b, addr, nir_var_mem_ssbo, glsl_uint_type(), 4, 4, 0);
+      nir_deref_instr *elem = nir_build_deref_ptr_as_array(&b, base, tid);
+      nir_def *old = nir_load_deref(&b, elem);
+      nir_store_deref(&b, elem, nir_iadd_imm(&b, old, 1), 1);
+      nir_deref_atomic(&b, 32, &elem->def, nir_imm_int(&b, 1),
+                       .atomic_op = nir_atomic_op_iadd);
+   }
+
+   if (div_if)
+      nir_pop_if(&b, div_if);
+   return b.shader;
+}
+
+static void
+inspect_sparse_guard_list(struct exec_list *list, bool in_guard,
+                          unsigned *dont_flatten_ifs,
+                          unsigned *speculative_map_loads,
+                          unsigned *reorderable_map_loads,
+                          unsigned *bit64_word_ops)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      if (node->type == nir_cf_node_if) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         bool guard = nif->control == nir_selection_control_dont_flatten;
+         if (guard)
+            (*dont_flatten_ifs)++;
+         inspect_sparse_guard_list(&nif->then_list, in_guard || guard,
+                                   dont_flatten_ifs, speculative_map_loads,
+                                   reorderable_map_loads, bit64_word_ops);
+         inspect_sparse_guard_list(&nif->else_list, in_guard, dont_flatten_ifs,
+                                   speculative_map_loads, reorderable_map_loads,
+                                   bit64_word_ops);
+      } else if (node->type == nir_cf_node_block && in_guard) {
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instr->type == nir_instr_type_intrinsic) {
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_global_constant)
+                  continue;
+               unsigned acc = nir_intrinsic_access(intr);
+               if (acc & ACCESS_CAN_SPECULATE)
+                  (*speculative_map_loads)++;
+               else if (acc & ACCESS_CAN_REORDER)
+                  (*reorderable_map_loads)++;
+            } else if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (alu->def.bit_size == 64 &&
+                   (alu->op == nir_op_imul ||
+                    (alu->op == nir_op_ushr &&
+                     nir_src_is_const(alu->src[1].src) &&
+                     nir_src_as_uint(alu->src[1].src) == 5))) {
+                  (*bit64_word_ops)++;
+               }
+            }
+         }
+      }
+   }
+}
+
+/* Verify across all AGX3 targets (G15S, G16G, G17P, G17S, G18G) that:
+ *  1. lower_sparse_buffer_deref() marks every `if (has_map)` guard
+ *     dont_flatten, keeps map header/bitmap loads non-speculatable, and emits
+ *     32-bit page-word bitmap indexing (no 64-bit `page >> 5` or `word * 4`).
+ *  2. Full Vulkan compilation of divergent multi-SSBO shaders does not bloat
+ *     @preamble with cold sparse-map uniform slots on any AGX3 chip. */
+static void
+check_sparse_ssbo_guard_speculation(void)
+{
+   const struct {
+      enum agx_chip chip;
+      const char *name;
+      bool soft_fault;
+   } targets[] = {
+      {AGX_CHIP_G15S, "G15S", false},
+      {AGX_CHIP_G16G, "G16G", false},
+      {AGX_CHIP_G17P, "G17P", true},
+      {AGX_CHIP_G17S, "G17S", true},
+      {AGX_CHIP_G18G, "G18G", true},
+   };
+
+   for (unsigned t = 0; t < ARRAY_SIZE(targets); ++t) {
+      const enum agx_chip chip = targets[t].chip;
+      const bool soft_fault = targets[t].soft_fault;
+      struct hk_instance *instance = calloc(1, sizeof(*instance));
+      struct hk_physical_device *pdev = calloc(1, sizeof(*pdev));
+      struct hk_device *dev = calloc(1, sizeof(*dev));
+      CHECK(instance && pdev && dev);
+
+      instance->vk.base.type = VK_OBJECT_TYPE_INSTANCE;
+      instance->vk.base.client_visible = true;
+      instance->vk.app_info.api_version = VK_API_VERSION_1_4;
+      list_inithead(&instance->vk.debug_utils.callbacks);
+      list_inithead(&instance->vk.debug_utils.instance_callbacks);
+      list_inithead(&instance->vk.debug_report.callbacks);
+      pdev->vk.base.type = VK_OBJECT_TYPE_PHYSICAL_DEVICE;
+      pdev->vk.instance = &instance->vk;
+      pdev->dev.chip = chip;
+      pdev->dev.params.num_clusters_total = 1;
+      pdev->dev.params.num_cores_per_cluster = 10;
+      pdev->dev.params.features = soft_fault ? DRM_ASAHI_FEATURE_SOFT_FAULTS : 0;
+      pdev->dev.shader_base = UINT64_C(0x100000000);
+      pdev->vk.properties.subgroupSize = 32;
+      pdev->vk.properties.minSubgroupSize = 32;
+      pdev->vk.properties.maxSubgroupSize = 32;
+      pdev->vk.properties.subgroupSupportedOperations = 0x1ff;
+      pdev->vk.properties.subgroupSupportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+      pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat16 = true;
+      pdev->vk.properties.shaderSignedZeroInfNanPreserveFloat32 = true;
+      memset(&pdev->vk.supported_features, 1,
+             sizeof(pdev->vk.supported_features));
+      memset(&pdev->vk.supported_extensions, 1,
+             sizeof(pdev->vk.supported_extensions));
+
+      dev->vk.base.type = VK_OBJECT_TYPE_DEVICE;
+      dev->vk.base.device = &dev->vk;
+      dev->vk.shader_ops = &hk_device_shader_ops;
+      dev->vk.physical = &pdev->vk;
+      dev->vk.alloc = *vk_default_allocator();
+      dev->vk.robustness_state = vk_robustness_disabled;
+      dev->vk.enabled_features.sparseResidencyBuffer = true;
+      dev->vk.enabled_features.bufferDeviceAddress = true;
+      dev->dev = pdev->dev;
+
+      const unsigned n_ssbos = 5;
+      struct hk_descriptor_set_layout *layout =
+         calloc(1, sizeof(*layout) + n_ssbos * sizeof(layout->binding[0]));
+      CHECK(layout);
+      uint32_t stride = 0, alignment = 0;
+      hk_descriptor_stride_align_for_type(
+         pdev, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &stride, &alignment);
+      CHECK(stride > 0);
+      layout->descriptor_generation = agx_chip_descriptor_generation(chip);
+      layout->binding_count = n_ssbos;
+      for (unsigned i = 0; i < n_ssbos; ++i) {
+         layout->binding[i] = (struct hk_descriptor_set_binding_layout){
+            .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .array_size = 1,
+            .stride = stride,
+            .offset = i * stride,
+         };
+      }
+      struct vk_descriptor_set_layout *layouts[1] = {&layout->vk};
+      const unsigned ssbo_comps = hk_ssbo_addr_has_map(chip) ? 5 : 4;
+      const bool soft_unmapped = hk_sparse_buffer_unmapped(&dev->dev);
+
+      /* 1. Direct descriptor-lowering NIR check. */
+      nir_shader *lowered =
+         build_multi_desc_ssbo_compute_shader(ssbo_comps, n_ssbos, true);
+      CHECK(hk_nir_lower_descriptors_ex(
+         lowered, &vk_robustness_disabled, 1, layouts, true, soft_unmapped,
+         false, hk_ssbo_addr_has_map(chip), UINT64_C(1) << 40, false, false,
+         false, false, false, false, false, soft_fault, false, false));
+      nir_validate_shader(lowered, "sparse ssbo guard check");
+
+      unsigned dont_flatten_ifs = 0, speculative_map_loads = 0;
+      unsigned reorderable_map_loads = 0, bit64_word_ops = 0;
+      inspect_sparse_guard_list(&nir_shader_get_entrypoint(lowered)->body,
+                                false, &dont_flatten_ifs,
+                                &speculative_map_loads, &reorderable_map_loads,
+                                &bit64_word_ops);
+      /* 5 SSBOs x 2 guarded accesses (load+atomic on !soft_unmapped,
+       * store+atomic on soft_unmapped) = 10 guards, 3 map loads each = 30. */
+      CHECK(dont_flatten_ifs == 10);
+      CHECK(speculative_map_loads == 0);
+      CHECK(reorderable_map_loads == 30);
+      CHECK(bit64_word_ops == 0);
+      ralloc_free(lowered);
+
+      /* 2. Full Vulkan compilation: compare unguarded vs guarded preamble size
+       *    and uniform push_count for 5-SSBO divergent and 1-SSBO top-level. */
+      p_atomic_set(&pdev->sparse_bda_residency, 0);
+      struct hk_api_shader *div5_unguarded = compile_compute_with_layouts(
+         dev, build_multi_desc_ssbo_compute_shader(ssbo_comps, n_ssbos, true),
+         1, layouts);
+      p_atomic_set(&pdev->sparse_bda_residency, 1);
+      struct hk_api_shader *div5_guarded = compile_compute_with_layouts(
+         dev, build_multi_desc_ssbo_compute_shader(ssbo_comps, n_ssbos, true),
+         1, layouts);
+      struct hk_api_shader *top1_guarded = compile_compute_with_layouts(
+         dev, build_multi_desc_ssbo_compute_shader(ssbo_comps, 1, false), 1,
+         layouts);
+
+      const struct agx_shader_info *u_info =
+         &hk_only_variant(div5_unguarded)->b.info;
+      const struct agx_shader_info *g_info =
+         &hk_only_variant(div5_guarded)->b.info;
+      const struct agx_shader_info *t_info =
+         &hk_only_variant(top1_guarded)->b.info;
+      CHECK(u_info->stats.instrs > 0 && g_info->stats.instrs > 0 &&
+            t_info->stats.instrs > 0);
+      /* On chips with a compute preamble (G17P/G17S), cold sparse-map header
+       * loads inside a divergent `if` must not speculate into @preamble (which
+       * bloated the 5-SSBO preamble past 1200 B with five VA 0x0 loads). */
+      if (g_info->has_preamble && hk_ssbo_addr_has_map(chip))
+         CHECK(g_info->preamble_size < 900);
+
+      hk_api_shader_destroy(&dev->vk, &top1_guarded->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &div5_guarded->vk, &dev->vk.alloc);
+      hk_api_shader_destroy(&dev->vk, &div5_unguarded->vk, &dev->vk.alloc);
+      free(layout);
+      free_fake_bos();
+      free(dev);
+      free(pdev);
+      free(instance);
+   }
+}
+
 static void
 check_classic_sparse_residency(void)
 {
@@ -3066,6 +3740,7 @@ check_classic_sparse_residency(void)
    check_classic_lazy_sparse(AGX_CHIP_G16G, false);
    check_classic_lazy_sparse(AGX_CHIP_G18G, false);
    check_cached_twin_sparse_bda_deferred();
+   check_sparse_ssbo_guard_speculation();
 }
 
 static void
@@ -3083,6 +3758,7 @@ check_border_emulation(void)
    check_lazy_border_tail_merge(AGX_CHIP_G17P);
    check_lazy_border_tail_merge(AGX_CHIP_G17S);
    check_lazy_border_tail_merge(AGX_CHIP_G17C);
+   check_lazy_border_tail_merge(AGX_CHIP_G18G);
 }
 
 int

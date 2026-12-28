@@ -64,6 +64,7 @@
 #define MAX_AFFINE_TERMS     4u
 #define MAX_LOCAL_TERMS      3u
 #define MAX_DYN_DIM          24u
+#define DYN_MAX_FP_PER_TEX   24u
 #define MAX_TOTAL_SHARED_B   16384u
 #define UNROLL_MAX_ITERS     3u
 
@@ -1565,6 +1566,14 @@ phase_tile_budget_bytes(const struct tile_state *st, unsigned num_taps,
    if (st->orig_shared + meta_reserve >= MAX_TOTAL_SHARED_B)
       return 0;
    unsigned avail = MAX_TOTAL_SHARED_B - st->orig_shared - meta_reserve;
+   if (is_dynamic) {
+      /* Keep total threadgroup memory (including pre-existing shared_size)
+       * within the occupancy budget for speculative dynamic tiles. */
+      if (st->orig_shared + meta_reserve >= budget)
+         return 0;
+      budget -= st->orig_shared + meta_reserve;
+      return MIN2(budget, avail);
+   }
    if (budget > meta_reserve)
       budget -= meta_reserve;
    return MIN2(budget, avail);
@@ -2005,11 +2014,467 @@ emit_static_batch(struct tile_state *st, nir_block *consumer_block,
 
 /* ---- Dynamic bounding-box tile analysis & codegen ---- */
 
+static uint32_t
+scalar_known_zeros(nir_scalar s, unsigned wx, unsigned wy, unsigned depth)
+{
+   if (depth > 10 || s.def->bit_size != 32)
+      return 0;
+
+   if (nir_scalar_is_const(s))
+      return ~nir_scalar_as_uint(s);
+
+   nir_instr *instr = nir_def_instr(s.def);
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic == nir_intrinsic_load_local_invocation_id) {
+         unsigned lim = (s.comp == 0) ? wx : (s.comp == 1 ? wy : 1u);
+         return ~mask_for_max(lim > 0 ? lim - 1u : 0);
+      }
+      if (intr->intrinsic == nir_intrinsic_load_local_invocation_index) {
+         unsigned lim = wx * wy;
+         return ~mask_for_max(lim > 0 ? lim - 1u : 0);
+      }
+      return 0;
+   }
+
+   if (!nir_scalar_is_alu(s))
+      return 0;
+
+   nir_op op = nir_scalar_alu_op(s);
+   switch (op) {
+   case nir_op_mov:
+      return scalar_known_zeros(nir_scalar_chase_alu_src(s, 0), wx, wy,
+                                depth + 1);
+
+   case nir_op_iand:
+      return scalar_known_zeros(nir_scalar_chase_alu_src(s, 0), wx, wy,
+                                depth + 1) |
+             scalar_known_zeros(nir_scalar_chase_alu_src(s, 1), wx, wy,
+                                depth + 1);
+
+   case nir_op_ior:
+      return scalar_known_zeros(nir_scalar_chase_alu_src(s, 0), wx, wy,
+                                depth + 1) &
+             scalar_known_zeros(nir_scalar_chase_alu_src(s, 1), wx, wy,
+                                depth + 1);
+
+   case nir_op_ishl: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh))
+         return 0;
+      unsigned sv = nir_scalar_as_uint(sh) & 31u;
+      uint32_t z =
+         scalar_known_zeros(nir_scalar_chase_alu_src(s, 0), wx, wy, depth + 1);
+      return sv > 0 ? ((z << sv) | ((1u << sv) - 1u)) : z;
+   }
+
+   case nir_op_ushr: {
+      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
+      if (!nir_scalar_is_const(sh))
+         return 0;
+      unsigned sv = nir_scalar_as_uint(sh) & 31u;
+      uint32_t z =
+         scalar_known_zeros(nir_scalar_chase_alu_src(s, 0), wx, wy, depth + 1);
+      return sv > 0 ? ((z >> sv) | (~0u << (32u - sv))) : z;
+   }
+
+   case nir_op_ubfe:
+   case nir_op_ubitfield_extract: {
+      nir_scalar bits = nir_scalar_chase_alu_src(s, 2);
+      if (!nir_scalar_is_const(bits))
+         return 0;
+      unsigned bv = nir_scalar_as_uint(bits);
+      if (bv == 0)
+         return 0xffffffffu;
+      if (bv >= 32)
+         return 0;
+      uint32_t mask = (1u << bv) - 1u;
+      nir_scalar off = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(off)) {
+         unsigned ov = nir_scalar_as_uint(off);
+         if (ov >= 32)
+            return 0xffffffffu;
+         uint32_t a_ones = ~scalar_known_zeros(
+            nir_scalar_chase_alu_src(s, 0), wx, wy, depth + 1);
+         return ~((a_ones >> ov) & mask);
+      }
+      return ~mask;
+   }
+
+   case nir_op_iadd: {
+      uint32_t za =
+         scalar_known_zeros(nir_scalar_chase_alu_src(s, 0), wx, wy, depth + 1);
+      uint32_t zb =
+         scalar_known_zeros(nir_scalar_chase_alu_src(s, 1), wx, wy, depth + 1);
+      if ((~za & ~zb) == 0)
+         return za & zb;
+      return 0;
+   }
+
+   case nir_op_imadshl_agx: {
+      nir_scalar s0 = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(s, 1);
+      nir_scalar s2 = nir_scalar_chase_alu_src(s, 2);
+      nir_scalar ssh = nir_scalar_chase_alu_src(s, 3);
+      if (!nir_scalar_is_const(ssh))
+         return 0;
+      unsigned sv = nir_scalar_as_uint(ssh) & 31u;
+      uint32_t z2 = scalar_known_zeros(s2, wx, wy, depth + 1);
+      z2 = sv > 0 ? ((z2 << sv) | ((1u << sv) - 1u)) : z2;
+      if ((nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) == 0) ||
+          (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) == 0))
+         return z2;
+      nir_scalar other;
+      if (nir_scalar_is_const(s0) && nir_scalar_as_uint(s0) == 1)
+         other = s1;
+      else if (nir_scalar_is_const(s1) && nir_scalar_as_uint(s1) == 1)
+         other = s0;
+      else
+         return 0;
+      uint32_t z0 = scalar_known_zeros(other, wx, wy, depth + 1);
+      if ((~z0 & ~z2) == 0)
+         return z0 & z2;
+      return 0;
+   }
+
+   default:
+      return 0;
+   }
+}
+
+static void
+peel_const_offset(nir_scalar s, unsigned wx, unsigned wy, nir_scalar *base_out,
+                  int64_t *off_out)
+{
+   int64_t off = 0;
+   for (unsigned step = 0; step < 6; step++) {
+      if (s.def->bit_size != 32 || !nir_scalar_is_alu(s))
+         break;
+      nir_op op = nir_scalar_alu_op(s);
+      if (op == nir_op_mov) {
+         s = nir_scalar_chase_alu_src(s, 0);
+      } else if (op == nir_op_iadd) {
+         nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+         if (nir_scalar_is_const(b)) {
+            int32_t v = (int32_t)nir_scalar_as_int(b);
+            if (v < -4096 || v > 4096)
+               break;
+            off += v;
+            s = a;
+         } else if (nir_scalar_is_const(a)) {
+            int32_t v = (int32_t)nir_scalar_as_int(a);
+            if (v < -4096 || v > 4096)
+               break;
+            off += v;
+            s = b;
+         } else {
+            break;
+         }
+      } else if (op == nir_op_isub) {
+         nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+         if (!nir_scalar_is_const(b))
+            break;
+         int32_t v = (int32_t)nir_scalar_as_int(b);
+         if (v < -4096 || v > 4096)
+            break;
+         off -= v;
+         s = a;
+      } else if (op == nir_op_ior) {
+         nir_scalar a = nir_scalar_chase_alu_src(s, 0);
+         nir_scalar b = nir_scalar_chase_alu_src(s, 1);
+         if (nir_scalar_is_const(b)) {
+            uint32_t v = nir_scalar_as_uint(b);
+            if (v > 4096 || (v & ~scalar_known_zeros(a, wx, wy, 0)) != 0)
+               break;
+            off += (int64_t)v;
+            s = a;
+         } else if (nir_scalar_is_const(a)) {
+            uint32_t v = nir_scalar_as_uint(a);
+            if (v > 4096 || (v & ~scalar_known_zeros(b, wx, wy, 0)) != 0)
+               break;
+            off += (int64_t)v;
+            s = b;
+         } else {
+            break;
+         }
+      } else {
+         break;
+      }
+   }
+   *base_out = s;
+   *off_out = off;
+}
+
+/* Reject dynamic bounding-box tiling when compile-time coordinate analysis
+ * already proves the 1D span exceeds MAX_DYN_DIM (e.g. SPD 64x64 downsamplers
+ * fetching x and x | 32 in a single invocation, where runtime `use_tile` would
+ * fail on interior workgroups and pay pure reduction/barrier overhead). */
 static bool
-try_dynamic_group(struct tile_state *st, nir_block *consumer_block,
-                  nir_cursor fill_cursor, nir_def *guard_cond,
-                  bool guard_uniform, const struct txf_info *taps,
-                  unsigned num_taps, unsigned n_defs)
+dynamic_axis_span_exceeds_limit(const struct tile_state *st,
+                                struct wg_ctx *wg_ctx,
+                                const nir_scalar *coords, unsigned count)
+{
+   struct peeled_coord peeled[MAX_UNIQUE_AXIS_COORDS];
+   bool same_clamp = true;
+   for (unsigned k = 0; k < count; k++) {
+      peeled[k] = peel_clamp(coords[k], wg_ctx);
+      if (k > 0 && !clamp_equal(&peeled[0], &peeled[k]))
+         same_clamp = false;
+   }
+
+   if (same_clamp && peeled[0].kind != CLAMP_NONE &&
+       nir_scalar_is_const(peeled[0].lo) && nir_scalar_is_const(peeled[0].hi)) {
+      int64_t lo = nir_scalar_as_int(peeled[0].lo);
+      int64_t hi = nir_scalar_as_int(peeled[0].hi);
+      if (hi - lo < (int64_t)MAX_DYN_DIM)
+         return false;
+   }
+
+   nir_scalar bases[MAX_UNIQUE_AXIS_COORDS];
+   int64_t offs[MAX_UNIQUE_AXIS_COORDS];
+   for (unsigned k = 0; k < count; k++) {
+      nir_scalar inner = same_clamp ? peeled[k].inner : coords[k];
+      peel_const_offset(inner, st->wx, st->wy, &bases[k], &offs[k]);
+   }
+
+   for (unsigned a = 0; a < count; a++) {
+      for (unsigned b = a + 1; b < count; b++) {
+         if (scalar_equal(bases[a], bases[b]) &&
+             llabs(offs[a] - offs[b]) >= (int64_t)MAX_DYN_DIM)
+            return true;
+      }
+   }
+
+   /* Also catch unclamped local-affine axes whose workgroup-wide span already
+    * exceeds MAX_DYN_DIM. */
+   if (same_clamp && peeled[0].kind == CLAMP_NONE) {
+      struct local_affine aff[MAX_UNIQUE_AXIS_COORDS];
+      bool all_affine = true;
+      int32_t min_v = INT32_MAX, max_v = INT32_MIN;
+      for (unsigned k = 0; k < count; k++) {
+         if (!analyze_local_affine(coords[k], st->wx, st->wy, wg_ctx, &aff[k],
+                                   0)) {
+            all_affine = false;
+            break;
+         }
+         canonicalize_u_terms(&aff[k]);
+         if (k > 0 && !u_terms_equal(&aff[0], &aff[k])) {
+            all_affine = false;
+            break;
+         }
+         int32_t lo = aff[k].l_min + aff[k].const_off;
+         int32_t hi = aff[k].l_max + aff[k].const_off;
+         if (lo < min_v)
+            min_v = lo;
+         if (hi > max_v)
+            max_v = hi;
+      }
+      if (all_affine && min_v <= max_v &&
+          (int64_t)max_v - (int64_t)min_v + 1 > (int64_t)MAX_DYN_DIM)
+         return true;
+   }
+
+   return false;
+}
+
+static unsigned
+alu_fp_work_weight(const nir_alu_instr *alu)
+{
+   unsigned read_mask = nir_def_components_read(&alu->def);
+   if (read_mask == 0)
+      return 0;
+
+   unsigned comps = util_bitcount(read_mask);
+
+   switch (alu->op) {
+   /* Free source/destination modifiers on AGX. */
+   case nir_op_fabs:
+   case nir_op_fneg:
+   case nir_op_fsat:
+      return 0;
+
+   /* Unlowered trig expands to Cody-Waite range reduction + SFU. */
+   case nir_op_fsin:
+   case nir_op_fcos:
+      return 16u * comps;
+
+   /* Unlowered divide lowers to frcp + fmul. */
+   case nir_op_fdiv:
+   case nir_op_frem:
+      return 5u * comps;
+
+   /* 1/4-rate SFU / transcendental ops. */
+   case nir_op_frcp:
+   case nir_op_frsq:
+   case nir_op_fsqrt:
+   case nir_op_flog2:
+   case nir_op_fexp2:
+   case nir_op_fpow:
+   case nir_op_fsin_agx:
+   case nir_op_fsinc_agx3:
+      return 4u * comps;
+
+   /* Vector dot products produce a scalar from N multiplies/adds. */
+   case nir_op_fdot2:
+   case nir_op_fdot2_replicated:
+      return 2u;
+   case nir_op_fdot3:
+   case nir_op_fdot3_replicated:
+      return 3u;
+   case nir_op_fdot4:
+   case nir_op_fdot4_replicated:
+      return 4u;
+
+   /* AGX float min/max carry tuint32 operand types in nir_op_infos. */
+   case nir_op_fmin_agx:
+   case nir_op_fmax_agx:
+      return comps;
+
+   default: {
+      if (nir_op_is_vec_or_mov(alu->op) || nir_op_is_selection(alu->op))
+         return 0;
+      const nir_op_info *info = &nir_op_infos[alu->op];
+      if (nir_alu_type_get_base_type(info->output_type) == nir_type_float)
+         return comps;
+      if (info->num_inputs > 0 &&
+          nir_alu_type_get_base_type(info->input_types[0]) == nir_type_float)
+         return comps;
+      return 0;
+   }
+   }
+}
+
+struct fp_tex_cost {
+   uint64_t fp_work;
+   uint64_t tex_ops;
+   bool contains_consumer;
+   bool has_tile_load;
+};
+
+static struct fp_tex_cost
+cf_list_fp_tex_cost(struct exec_list *list, const struct tile_state *st,
+                    struct wg_ctx *wg_ctx, const nir_block *consumer_block,
+                    const nir_def *guard_cond)
+{
+   struct fp_tex_cost res = { 0 };
+
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block: {
+         nir_block *block = nir_cf_node_as_block(node);
+         if (block == consumer_block)
+            res.contains_consumer = true;
+
+         nir_foreach_instr(instr, block) {
+            if (st->tile_loads && _mesa_set_search(st->tile_loads, instr))
+               res.has_tile_load = true;
+
+            if (instr->type == nir_instr_type_alu) {
+               nir_alu_instr *alu = nir_instr_as_alu(instr);
+               if (!def_all_comps_wg_uniform(&alu->def, wg_ctx))
+                  res.fp_work += alu_fp_work_weight(alu);
+            } else if (instr->type == nir_instr_type_tex) {
+               nir_tex_instr *tex = nir_instr_as_tex(instr);
+               if (!nir_tex_instr_is_query(tex))
+                  res.tex_ops++;
+            } else if (instr->type == nir_instr_type_intrinsic) {
+               switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+               case nir_intrinsic_image_load:
+               case nir_intrinsic_image_deref_load:
+               case nir_intrinsic_bindless_image_load:
+               case nir_intrinsic_image_heap_load:
+                  res.tex_ops++;
+                  break;
+               default:
+                  break;
+               }
+            }
+         }
+         break;
+      }
+
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         struct fp_tex_cost t = cf_list_fp_tex_cost(
+            &nif->then_list, st, wg_ctx, consumer_block, guard_cond);
+         struct fp_tex_cost e = cf_list_fp_tex_cost(
+            &nif->else_list, st, wg_ctx, consumer_block, guard_cond);
+
+         res.contains_consumer |= t.contains_consumer || e.contains_consumer;
+         res.has_tile_load |= t.has_tile_load || e.has_tile_load;
+
+         if (t.contains_consumer) {
+            res.fp_work += t.fp_work;
+            res.tex_ops += t.tex_ops;
+         } else if (e.contains_consumer) {
+            res.fp_work += e.fp_work;
+            res.tex_ops += e.tex_ops;
+         } else if (t.has_tile_load && !e.has_tile_load) {
+            /* Prior dynamic tile fast-path vs cold fallback else: count the
+             * hot tiled path only. */
+            res.fp_work += t.fp_work;
+            res.tex_ops += t.tex_ops;
+         } else if (guard_cond && nif->condition.ssa == guard_cond) {
+            res.fp_work += t.fp_work;
+            res.tex_ops += t.tex_ops;
+         } else if (e.fp_work == 0 && e.tex_ops == 0) {
+            res.fp_work += t.fp_work;
+            res.tex_ops += t.tex_ops;
+         } else if (t.fp_work == 0 && t.tex_ops == 0) {
+            res.fp_work += e.fp_work;
+            res.tex_ops += e.tex_ops;
+         } else {
+            res.fp_work += (t.fp_work + e.fp_work + 1u) / 2u;
+            res.tex_ops += (t.tex_ops + e.tex_ops + 1u) / 2u;
+         }
+         break;
+      }
+
+      case nir_cf_node_loop: {
+         nir_loop *loop = nir_cf_node_as_loop(node);
+         struct fp_tex_cost l = cf_list_fp_tex_cost(
+            &loop->body, st, wg_ctx, consumer_block, guard_cond);
+         res.contains_consumer |= l.contains_consumer;
+         res.has_tile_load |= l.has_tile_load;
+         res.fp_work += l.fp_work;
+         res.tex_ops += l.tex_ops;
+         break;
+      }
+
+      default:
+         break;
+      }
+   }
+
+   return res;
+}
+
+/* Dynamic bounding-box tiling adds subgroup reductions, shared-memory
+ * occupancy pressure, workgroup barriers, cooperative fill-loop divmod ALU,
+ * and chunked fallback control flow. On shaders that are already heavily
+ * FP/SFU-bound across their execution path (e.g. Lanczos/sinc upscalers),
+ * texture latency is already hidden under the FP/SFU pipe, so dynamic tiling
+ * adds pure critical-path overhead regardless of descriptor binding. */
+static bool
+shader_is_fp_bound_for_dynamic_tile(const struct tile_state *st,
+                                    struct wg_ctx *wg_ctx,
+                                    const nir_block *consumer_block,
+                                    const nir_def *guard_cond)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(st->shader);
+   struct fp_tex_cost cost =
+      cf_list_fp_tex_cost(&impl->body, st, wg_ctx, consumer_block, guard_cond);
+   return cost.tex_ops > 0 && cost.fp_work >= DYN_MAX_FP_PER_TEX * cost.tex_ops;
+}
+
+static bool
+try_dynamic_group(struct tile_state *st, struct wg_ctx *wg_ctx,
+                  nir_block *consumer_block, nir_cursor fill_cursor,
+                  nir_def *guard_cond, bool guard_uniform,
+                  const struct txf_info *taps, unsigned num_taps,
+                  unsigned n_defs)
 {
    if (num_taps < MIN_DYNAMIC_TAPS || num_taps > MAX_GROUP_TAPS)
       return false;
@@ -2061,6 +2526,10 @@ try_dynamic_group(struct tile_state *st, nir_block *consumer_block,
    if (used_mask == 0 || nx < 2 || ny < 2)
       return false;
 
+   if (dynamic_axis_span_exceeds_limit(st, wg_ctx, uniq_x, nx) ||
+       dynamic_axis_span_exceeds_limit(st, wg_ctx, uniq_y, ny))
+      return false;
+
    unsigned used_comps = util_bitcount(used_mask);
    unsigned budget = phase_tile_budget_bytes(st, num_taps, true);
    unsigned elem_bytes = used_comps * 4u;
@@ -2075,6 +2544,33 @@ try_dynamic_group(struct tile_state *st, nir_block *consumer_block,
    if (tile_cap < 64u)
       return false;
    unsigned tile_bytes = align(tile_cap * elem_bytes, 16u);
+
+   if (shader_is_fp_bound_for_dynamic_tile(st, wg_ctx, consumer_block,
+                                           guard_cond))
+      return false;
+
+   /* A cross-subgroup bounding box needs a shared reduction and a
+    * workgroup barrier before the fill. If the block already has at least
+    * half as many samples as taps (the fill's fetch budget), prefer keeping
+    * indexed fetches schedulable alongside those samples. Leave bindless
+    * fetches alone. They also address the descriptor heap, so coalescing
+    * them can still pay off. All taps in the group use the same descriptor.
+    */
+   if (st->num_sg > 1 &&
+       nir_tex_instr_src_index(taps[0].tex, nir_tex_src_texture_offset) >= 0) {
+      unsigned samples = 0;
+      nir_foreach_instr(instr, consumer_block) {
+         if (instr->type != nir_instr_type_tex)
+            continue;
+
+         nir_tex_instr *tex = nir_instr_as_tex(instr);
+         if (nir_tex_instr_need_sampler(tex) && !nir_tex_instr_is_query(tex))
+            samples++;
+      }
+
+      if (2 * samples >= num_taps)
+         return false;
+   }
 
    /* Verify no tap in the group depends on another tap in the group, and hoist
     * the pure coordinate/descriptor slice to `fill_cursor`. */
@@ -2522,7 +3018,7 @@ process_txf_list(struct tile_state *st, struct wg_ctx *wg_ctx,
             continue;
          nir_block *dyn_block =
             guard_cond ? consumer_block : buckets[k].taps[0].tex->instr.block;
-         if (try_dynamic_group(st, dyn_block, fill_cursor, guard_cond,
+         if (try_dynamic_group(st, wg_ctx, dyn_block, fill_cursor, guard_cond,
                                guard_uniform, buckets[k].taps, buckets[k].count,
                                n_defs)) {
             any_progress = true;

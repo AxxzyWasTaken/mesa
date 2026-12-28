@@ -432,7 +432,8 @@ void hk_device_finish_cmd_bos(struct hk_device *dev);
  * - Application command recordings follow Vulkan lifetime rules while the
  *   device is healthy; when a device is lost (or its VM reports a kernel
  *   error), hk_cmd_pending_retain_lost() keeps their BOs and spans out of
- *   reuse lists and BO caches until device destruction. */
+ *   reuse lists and BO caches until device destruction, unless recording
+ *   began after the loss. */
 struct agx_bo;
 struct hk_cmd_buffer;
 struct hk_cmd_pending;

@@ -292,7 +292,7 @@ agx3_ioto_uniform_program_body_generate(
 
    core.relocations = workspace.relocations;
    core.relocation_capacity = workspace.relocation_capacity;
-   core.long_ldimm = desc->patchable;
+   core.long_ldimm = desc->patchable || desc->long_ldimm;
    if (desc->preloaded_base_valid &&
        !agx_ioto_load_core_set_fixed_base(
           &core, desc->preloaded_base_address,
@@ -359,6 +359,9 @@ agx3_ioto_uniform_program_body_generate(
             .address = range->address + (uint64_t)dword * 4,
             .lane_mask = lane_mask,
             .cprog_dest_half = (uint16_t)cprog_dest_half,
+            .base_group = (!range_patchable && desc->base_groups)
+                             ? desc->base_groups[i]
+                             : 0,
          };
          if (desc->cprog_inputs) {
             for (unsigned h = 0; h < 2u * count; ++h) {

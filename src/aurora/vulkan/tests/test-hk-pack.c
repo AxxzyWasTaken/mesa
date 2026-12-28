@@ -837,15 +837,20 @@ test_boundary(void)
      !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
                          false));
    g18_cs->cdm_barrier_split = false;
+   g18_cs->reads_ro_shadow = true;
+   T("G18G rejects reads_ro_shadow stream",
+     !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
+                         false));
+   g18_cs->reads_ro_shadow = false;
    g18_cs->strong_flush_end = NULL;
    T("G18G rejects stream without strong-flush tail",
      !hk_pack_run_member(dev_with(AGX_CHIP_G18G, 0), g18_cmd, g18_term,
                          false));
 
-   /* G18G planner cap: HK_G18_BATCH_LAUNCHES + 36 single-launch CBs split
-    * at HK_G18_BATCH_LAUNCHES into a cap-member run and a 36-member run. */
+   /* G18G planner cap: HK_AGX3D_BATCH_LAUNCHES + 36 single-launch CBs split
+    * at HK_AGX3D_BATCH_LAUNCHES into a cap-member run and a 36-member run. */
    {
-      const unsigned total_cbs = HK_G18_BATCH_LAUNCHES + 36u;
+      const unsigned total_cbs = HK_AGX3D_BATCH_LAUNCHES + 36u;
       struct hk_pack_member *g18_members =
          test_alloc(total_cbs * sizeof(*g18_members));
       struct hk_pack_run *g18_runs =
@@ -874,7 +879,7 @@ test_boundary(void)
          g18_term, false);
       const struct hk_pack_limits g18_limits = {
          .max_attachments = UINT32_MAX,
-         .max_dispatches = HK_G18_BATCH_LAUNCHES,
+         .max_dispatches = HK_AGX3D_BATCH_LAUNCHES,
          .overhead = g18_term_size + HK_CS_SPACE_PADDING +
                      AGX_CDM_STREAM_LINK_LENGTH,
       };
@@ -883,12 +888,12 @@ test_boundary(void)
       const unsigned g18_run_count = hk_pack_plan(
          g18_members, total_cbs, &g18_limits, g18_runs, &g18_packed,
          &g18_total_bytes);
-      T("G18G packs cap + 36 CBs into cap + 36 under HK_G18_BATCH_LAUNCHES",
+      T("G18G packs cap + 36 CBs into cap + 36 under HK_AGX3D_BATCH_LAUNCHES",
         g18_elig == total_cbs && g18_run_count == 2 &&
            g18_packed == total_cbs &&
            g18_runs[0].first == 0 &&
-           g18_runs[0].count == HK_G18_BATCH_LAUNCHES &&
-           g18_runs[1].first == HK_G18_BATCH_LAUNCHES &&
+           g18_runs[0].count == HK_AGX3D_BATCH_LAUNCHES &&
+           g18_runs[1].first == HK_AGX3D_BATCH_LAUNCHES &&
            g18_runs[1].count == 36u);
    }
 
@@ -2135,6 +2140,8 @@ test_compute_pair_stream_safety(void)
    T("compute_pair rejects g18_dispatch_sealed", !hk_compute_pair_stream_eligible(&cs));
    cs = base; cs.cdm_barrier_split = true;
    T("compute_pair rejects cdm_barrier_split", !hk_compute_pair_stream_eligible(&cs));
+   cs = base; cs.reads_ro_shadow = true;
+   T("compute_pair rejects reads_ro_shadow", !hk_compute_pair_stream_eligible(&cs));
 
    cs = base; cs.imm_writes.size = 16;
    T("compute_pair rejects imm_writes", !hk_compute_pair_stream_eligible(&cs));
@@ -3428,6 +3435,19 @@ test_placement(void)
    T("memory", hk_placement_ops(50, 3, 2, false, 0) == 55);
    T("loop", hk_placement_ops(68, 1, 0, true, 1536) == 1537);
    T("unknown loop", hk_placement_ops(68, 1, 0, true, 0) == 0);
+
+   struct agx_device g18_dev = {.chip = AGX_CHIP_G18G};
+   struct agx_device m5_dev = {.chip = AGX_CHIP_G17S};
+   T("G18G saturating dispatch avoids multi-channel",
+     hk_g18_cdm_avoid_multi_channel(&g18_dev, 32768));
+   T("G18G fullscreen dispatch avoids multi-channel",
+     hk_g18_cdm_avoid_multi_channel(&g18_dev, 2073600));
+   T("G18G small dispatch keeps multi-channel",
+     !hk_g18_cdm_avoid_multi_channel(&g18_dev, 16384));
+   T("G18G zero/indirect-only keeps multi-channel",
+     !hk_g18_cdm_avoid_multi_channel(&g18_dev, 0));
+   T("M5 large dispatch keeps multi-channel",
+     !hk_g18_cdm_avoid_multi_channel(&m5_dev, 2073600));
 }
 
 int

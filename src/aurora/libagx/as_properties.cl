@@ -400,3 +400,20 @@ libagx_gen1_as_empty(global uint64_t *image, global uint64_t *metadata,
    };
    *(global struct libagx_gen1_as_metadata *)metadata = live;
 }
+
+/* Updates GPU-cached Gen1 AS table entries without CPU-mapping the table.
+ * Each patch entry names a unique resource_id within the batch so invocations
+ * write disjoint 16-byte table slots.
+ */
+KERNEL(32)
+libagx_gen1_as_patch_table(global uint64_t *table,
+                           global struct libagx_gen1_as_table_patch *patches,
+                           uint32_t count)
+{
+   uint32_t i = cl_global_id.x;
+   if (i >= count)
+      return;
+   uint64_t slot = (uint64_t)patches[i].resource_id * 2u;
+   table[slot] = patches[i].base;
+   table[slot + 1u] = 0;
+}

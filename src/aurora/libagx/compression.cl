@@ -193,14 +193,21 @@ libagx_reset_compression_metadata(global uint64_t *metadata,
                                   uint32_t metadata_layer_stride_tl,
                                   uint16_t metadata_width_tl,
                                   uint16_t metadata_height_tl,
+                                  uint16_t tile_x_off,
+                                  uint16_t tile_y_off,
+                                  uint16_t rect_width_tl,
+                                  uint16_t rect_height_tl,
                                   uint dense__2)
 {
    uint3 c = cl_global_id;
-   if (c.x < metadata_width_tl && c.y < metadata_height_tl) {
-      /* A dense reset writes the same value to the entire footprint. */
+   if (c.x < rect_width_tl && c.y < rect_height_tl) {
+      const uint3 tile = c + (uint3)(tile_x_off, tile_y_off, 0);
+      /* A dense reset writes the same value to the entire footprint.
+       * Callers only select dense__2 when resetting the full level. */
       uint index_tl = dense__2
-         ? c.y * metadata_width_tl + c.x + c.z * metadata_layer_stride_tl
-         : index_metadata(c, metadata_width_tl, metadata_height_tl,
+         ? tile.y * metadata_width_tl + tile.x +
+              tile.z * metadata_layer_stride_tl
+         : index_metadata(tile, metadata_width_tl, metadata_height_tl,
                           metadata_layer_stride_tl);
       metadata[index_tl] = tile_uncompressed;
    }
@@ -222,14 +229,17 @@ libagx_agx3_reset_compression_metadata(
    global void *texture_heap, global void *sampler_heap,
    global uint64_t *metadata, uint64_t tile_uncompressed,
    uint32_t metadata_layer_stride_tl, uint16_t metadata_width_tl,
-   uint16_t metadata_height_tl, uint16_t tile_height_sa, uint read_index,
-   uint zero, uint samples_log2__3, uint layered__2)
+   uint16_t metadata_height_tl, uint16_t tile_x_off, uint16_t tile_y_off,
+   uint16_t rect_width_tl, uint16_t rect_height_tl, uint16_t tile_height_sa,
+   uint read_index, uint zero, uint samples_log2__3, uint layered__2)
 {
    const uint samples = 1u << samples_log2__3;
    uint3 c = cl_global_id;
-   if (c.x < metadata_width_tl && c.y < metadata_height_tl) {
+   if (c.x < rect_width_tl && c.y < rect_height_tl) {
+      const uint3 tile = c + (uint3)(tile_x_off, tile_y_off, 0);
       const uint handle = nir_bindless_image_agx(read_index, 0);
-      const int4 c_sa = (int4)(c.x * 16u, c.y * (uint)tile_height_sa, c.z, 0);
+      const int4 c_sa =
+         (int4)(tile.x * 16u, tile.y * (uint)tile_height_sa, tile.z, 0);
       const int4 px = samples == 1 ? c_sa : decompose_px(c_sa, samples);
       uint4 texel;
       if (samples == 1) {
@@ -255,7 +265,7 @@ libagx_agx3_reset_compression_metadata(
       }
 
       const uint index_tl =
-         index_metadata(c, metadata_width_tl, metadata_height_tl,
+         index_metadata(tile, metadata_width_tl, metadata_height_tl,
                         layered__2 ? metadata_layer_stride_tl : 0u);
       metadata[index_tl] = tile_uncompressed ^ (uint64_t)(texel.x & zero);
    }
@@ -408,15 +418,17 @@ libagx_agx3_decompress(global void *texture_heap, global void *sampler_heap,
                        uint32_t metadata_layer_stride_tl,
                        uint32_t aligned_width_px, uint32_t level_width_px,
                        uint32_t level_height_px, uint16_t metadata_width_tl,
-                       uint16_t metadata_height_tl, uint16_t tile_width_px,
+                       uint16_t metadata_height_tl, uint16_t tile_x_off,
+                       uint16_t tile_y_off, uint16_t tile_width_px,
                        uint16_t tile_height_px, uint16_t tile_height_sa,
                        uint read_index, uint pack_mode, uint zero,
                        uint samples_log2__3, uint layered__2)
 {
    const uint samples = 1u << samples_log2__3;
-   const uint layer = cl_group_id.z;
+   const uint3 tile = cl_group_id + (uint3)(tile_x_off, tile_y_off, 0);
+   const uint layer = tile.z;
    const uint index_tl = index_metadata(
-      cl_group_id, metadata_width_tl, metadata_height_tl,
+      tile, metadata_width_tl, metadata_height_tl,
       layered__2 ? metadata_layer_stride_tl : 0u);
    const uint64_t tile_metadata = metadata[index_tl];
    if (tile_metadata == tile_uncompressed)
@@ -424,7 +436,7 @@ libagx_agx3_decompress(global void *texture_heap, global void *sampler_heap,
 
    const uint handle = nir_bindless_image_agx(read_index, 0);
    const uint2 origin =
-      (uint2)(cl_group_id.x * 16u, cl_group_id.y * (uint)tile_height_sa);
+      (uint2)(tile.x * 16u, tile.y * (uint)tile_height_sa);
    const uint2 lane = (uint2)((cl_local_id.x & 1u) * 8u, cl_local_id.x >> 1);
    const bool active_row = lane.y < (uint)tile_height_sa;
    global uchar *layer_body =
@@ -630,17 +642,19 @@ libagx_fast_clear(global uint2 *meta, global uint4 *body, uint width_tl,
                   uint meta_layer_stride_tl, uint body_layer_stride_uint4,
                   uint meta_tile_h_log2, uint blocksize_B_log2__5,
                   uint samples_log2__3, uint a,
-                  uint b, uint c, uint d, uint solid_mode)
+                  uint b, uint c, uint d, uint solid_mode,
+                  uint tile_x_off, uint tile_y_off)
 {
    uint samples = 1 << samples_log2__3;
    uint blocksize_B = 1 << blocksize_B_log2__5;
+   uint3 tile_id = cl_global_id + (uint3)(tile_x_off, tile_y_off, 0);
 
    /* Set the tile to be solid */
-   meta[index_metadata(cl_global_id, width_tl, height_tl, meta_layer_stride_tl)] =
+   meta[index_metadata(tile_id, width_tl, height_tl, meta_layer_stride_tl)] =
       solid_mode;
 
-   ushort2 coord_el = (ushort2)(cl_global_id.x << 4,
-                                cl_global_id.y << meta_tile_h_log2);
+   ushort2 coord_el = (ushort2)(tile_id.x << 4,
+                                tile_id.y << meta_tile_h_log2);
 
    /* Calculate the offset of the tile in the body buffer */
    ushort2 dim_sa = (ushort2)(width_tl << 4, height_tl << meta_tile_h_log2);
@@ -659,7 +673,7 @@ libagx_fast_clear(global uint2 *meta, global uint4 *body, uint width_tl,
     */
    blocksize_B *= samples;
    uint64_t body_offs = ((uint64_t)twiddled * blocksize_B) / sizeof(uint4);
-   body_offs += (uint64_t)cl_global_id.z * body_layer_stride_uint4;
+   body_offs += (uint64_t)tile_id.z * body_layer_stride_uint4;
 
    /* Write 8 copies of the clear colour. We vectorize with 128-bit writes,
     * unless 8 copies would be less than 128-bit which only occurs for 8-bit

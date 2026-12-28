@@ -94,6 +94,18 @@
 
 #define AGX_SCRATCH_PAGE_ADDRESS (AGX_ZERO_PAGE_ADDRESS + AGX_ZERO_PAGE_SIZE)
 
+/* Unmapped base address for null storage-buffer descriptors on soft-fault
+ * targets, placed at 32 GiB inside the unmapped [4 GiB + 80 KiB, 64 GiB)
+ * low VA reservation (above AGX_SCRATCH_PAGE_ADDRESS and below
+ * LIBAGX_PRINTF_BUFFER_ADDRESS, G17P's render context, M5's driver window,
+ * and all user/USC heaps). Redirecting only the high 32 bits to
+ * AGX_NULL_BUFFER_ADDRESS >> 32 places any null descriptor in [32 GiB, 36 GiB);
+ * with checked_offsets enabled for null-only soft-fault SSBO shaders, every
+ * 32-bit unsigned offset [0, 4 GiB), signed index [-2 GiB, +2 GiB), and ±32 KiB
+ * hardware displacement stays inside [30 GiB - 32 KiB, 40 GiB + 32 KiB),
+ * leaving >= 23 GiB unmapped on either side on all chips. */
+#define AGX_NULL_BUFFER_ADDRESS (UINT64_C(8) << 32)
+
 /* Honeykrisp G17P texel-buffer metadata follows the native texture/PBE and
  * heap-index records. These are software ABI fields, not Gen9 hardware bits.
  */
@@ -125,8 +137,11 @@
 #define AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32   2u
 #define AGX_G17P_BUFFER_TEXTURE_RAW_R32      3u
 #define AGX_G17P_BUFFER_TEXTURE_RAW_RG32     4u
-#define AGX_G17P_BUFFER_TEXTURE_RAW_IS_UNIFORM_ONLY(kind) \
-   ((kind) >= AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32 &&       \
+/* Non-sparse identity-swizzle 32-bit raw kinds (RGBA32, R32, RG32) are lowered
+ * to direct memory accesses for both uniform texel buffers (constant cache) and
+ * storage texel buffers (coherent device memory). RGB32 is uniform-only. */
+#define AGX_G17P_BUFFER_TEXTURE_RAW_IS_FAST_32B(kind) \
+   ((kind) >= AGX_G17P_BUFFER_TEXTURE_RAW_RGBA32 &&   \
     (kind) < AGX_G17P_BUFFER_TEXTURE_RAW_LONG_R8)
 /* A view past the 2^28 texels a 2D descriptor can address, which the shader
  * reads and writes as plain memory at the exact address; its texture and PBE

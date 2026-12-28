@@ -304,9 +304,11 @@ placed_map_bounded_by_allocation(struct hk_device *dev)
    };
    VkResult r = hk_MapMemory2KHR(hk_device_to_handle(dev), &info, &p);
    assert(r == VK_SUCCESS && p == base);
-   /* The map must cover the allocation, not the oversized BO. */
-   assert(mem_obj(m)->bo->_map_size == alloc_size ||
-          mem_obj(m)->map_size == alloc_size);
+   /* Placed mapping on independent-mmap backend must be owned by the
+    * VkDeviceMemory and never pollute bo->_map or bo->_map_size. */
+   assert(mem_obj(m)->map_owned);
+   assert(mem_obj(m)->map == base && mem_obj(m)->map_size == alloc_size);
+   assert(mem_obj(m)->bo->_map == NULL && mem_obj(m)->bo->_map_size == 0);
 
    memset(p, 0x43, MIB);
    unmap_mem(dev, m, VK_MEMORY_UNMAP_RESERVE_BIT_EXT);
@@ -314,6 +316,110 @@ placed_map_bounded_by_allocation(struct hk_device *dev)
 
    munmap(base, rsv);
    hk_FreeMemory(hk_device_to_handle(dev), m, NULL);
+}
+
+/* 2b. Freeing a still-placed-mapped oversized BO without vkUnmapMemory must
+ *     never leak the app-reserved truncated mapping into bo_cache (both on
+ *     bo_mmap_independent and on the fallback !bo_mmap_independent path), and
+ *     a failed placed map must not fall through to bo->_map. */
+static void
+placed_map_free_without_unmap_and_fallback(struct hk_device *dev)
+{
+   const uint64_t alloc_size = 4 * MIB;
+
+   /* Case A: independent mmap backend (production drm/asahi + drm/aurora). */
+   agx_bo_cache_evict_all(&dev->dev);
+   dev->dev.ops.bo_mmap_independent = true;
+   next_alloc_oversize = 2;
+   VkDeviceMemory m = alloc_mem(dev, alloc_size);
+   next_alloc_oversize = 1;
+   struct agx_bo *bo = mem_obj(m)->bo;
+   const uint32_t h = bo->handle;
+   assert(bo->size == 2 * alloc_size);
+
+   uint64_t rsv = bo->size + 4096;
+   void *base = mmap(NULL, rsv, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   assert(base != MAP_FAILED);
+   char *live = mmap((char *)base + alloc_size, 4096, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+   assert(live != MAP_FAILED);
+   *live = 0x6b;
+
+   VkMemoryMapPlacedInfoEXT placed = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT,
+      .pPlacedAddress = base,
+   };
+   VkMemoryMapInfoKHR info = {
+      .sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR,
+      .pNext = &placed,
+      .memory = m,
+      .offset = 0,
+      .size = VK_WHOLE_SIZE,
+      .flags = VK_MEMORY_MAP_PLACED_BIT_EXT,
+   };
+
+   /* Failed owned placed map must fail closed without touching bo->_map. */
+   void *p = (void *)0xdead;
+   bo_mmap_fails = true;
+   assert(hk_MapMemory2KHR(hk_device_to_handle(dev), &info, &p) ==
+          VK_ERROR_MEMORY_MAP_FAILED);
+   bo_mmap_fails = false;
+   assert(p == NULL && bo->_map == NULL && bo->_map_size == 0);
+
+   assert(hk_MapMemory2KHR(hk_device_to_handle(dev), &info, &p) == VK_SUCCESS);
+   assert(p == base && mem_obj(m)->map_owned);
+   assert(bo->_map == NULL && bo->_map_size == 0);
+   memset(p, 0x37, MIB);
+
+   /* Free without unmapping: placed range is unmapped, neighbour stays live,
+    * and the cached BO carries no stale truncated mapping. */
+   hk_FreeMemory(hk_device_to_handle(dev), m, NULL);
+   assert(*live == 0x6b && "free unmapped neighbour page");
+   assert(live_bos[h] == bo && bo->_map == NULL && bo->_map_size == 0);
+
+   /* A full-size allocation reuses the cached BO and maps all 2 * alloc_size. */
+   VkDeviceMemory m_full = alloc_mem(dev, 2 * alloc_size);
+   assert(mem_obj(m_full)->bo->handle == h);
+   void *full_p = NULL;
+   map_mem(dev, m_full, 0, VK_WHOLE_SIZE, &full_p);
+   assert(full_p != base);
+   memset((char *)full_p + alloc_size, 0x77, MIB);
+   unmap_mem(dev, m_full, 0);
+   hk_FreeMemory(hk_device_to_handle(dev), m_full, NULL);
+   munmap(base, rsv);
+
+   /* Case B: fallback !bo_mmap_independent backend tracks mem->map_placed and
+    * unmaps bo->_map on hk_FreeMemory so it never leaks into bo_cache. */
+   agx_bo_cache_evict_all(&dev->dev);
+   dev->dev.ops.bo_mmap_independent = false;
+   next_alloc_oversize = 2;
+   VkDeviceMemory m2 = alloc_mem(dev, alloc_size);
+   next_alloc_oversize = 1;
+   struct agx_bo *bo2 = mem_obj(m2)->bo;
+   const uint32_t h2 = bo2->handle;
+   assert(bo2->size == 2 * alloc_size);
+
+   base = mmap(NULL, rsv, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+   assert(base != MAP_FAILED);
+   live = mmap((char *)base + alloc_size, 4096, PROT_READ | PROT_WRITE,
+               MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+   assert(live != MAP_FAILED);
+   *live = 0x7c;
+
+   placed.pPlacedAddress = base;
+   info.memory = m2;
+   p = NULL;
+   assert(hk_MapMemory2KHR(hk_device_to_handle(dev), &info, &p) == VK_SUCCESS);
+   assert(p == base && !mem_obj(m2)->map_owned && mem_obj(m2)->map_placed);
+   assert(bo2->_map == base && bo2->_map_size == alloc_size);
+   memset(p, 0x29, MIB);
+
+   hk_FreeMemory(hk_device_to_handle(dev), m2, NULL);
+   assert(*live == 0x7c && "fallback free unmapped neighbour page");
+   assert(live_bos[h2] == bo2 && bo2->_map == NULL && bo2->_map_size == 0);
+
+   munmap(base, rsv);
+   dev->dev.ops.bo_mmap_independent = true;
 }
 
 /* 3. One live mapping per VkDeviceMemory is spec, not a workaround target:
@@ -417,6 +523,7 @@ main(void)
 
    large_map_unmap_cycle(dev);
    placed_map_bounded_by_allocation(dev);
+   placed_map_free_without_unmap_and_fallback(dev);
    double_map_refused(dev);
    map_failure_returns_error(dev);
    free_while_mapped(dev);

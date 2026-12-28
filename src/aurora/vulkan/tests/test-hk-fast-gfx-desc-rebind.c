@@ -266,10 +266,8 @@ fixture_init(struct test_fixture *f, bool vs_preamble_descbuf)
    f->cs.restart_index = 0xffffu;
    f->cmd.current_cs.gfx = &f->cs;
 
-   f->vs_api =
-      calloc(1, sizeof(*f->vs_api) +
-                   (HK_VS_VARIANT_HW + 1) * sizeof(f->vs_api->variants[0]));
-   f->fs_api = calloc(1, sizeof(*f->fs_api) + sizeof(f->fs_api->variants[0]));
+   f->vs_api = calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+   f->fs_api = calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
    CHECK(f->vs_api != NULL && f->fs_api != NULL);
    f->vs_api->vk.stage = MESA_SHADER_VERTEX;
    f->fs_api->vk.stage = MESA_SHADER_FRAGMENT;
@@ -530,17 +528,17 @@ test_vertex_uniform_prefixes(void)
       BITFIELD64_RANGE(0, 4) | BITFIELD64_RANGE(8, 4) | BITFIELD64_RANGE(40, 4);
    CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, vs, &f.linked_vs, root,
                                          ranges, &count, sources));
-   CHECK(count == 3 && sources[0] == HK_G17P_RANGE_SOURCE_ATTRIB_BASE);
+   CHECK(count == 3 && sources[0] == HK_IOTO_RANGE_SOURCE_ATTRIB_BASE);
    CHECK(ranges[0].size_halfs == 12);
-   CHECK(sources[1] == HK_G17P_RANGE_SOURCE_ROOT && ranges[1].size_halfs == 8);
-   CHECK(sources[2] == HK_G17P_RANGE_SOURCE_PUSH);
+   CHECK(sources[1] == HK_IOTO_RANGE_SOURCE_ROOT && ranges[1].size_halfs == 8);
+   CHECK(sources[2] == HK_IOTO_RANGE_SOURCE_PUSH);
 
    /* Even half of the second clamp keeps both dwords at the original
     * location, after all four base slots. */
    vs->b.info.agx3_uniform_halfs[0] |= BITFIELD64_BIT(19);
    CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, vs, &f.linked_vs, root,
                                          ranges, &count, sources));
-   CHECK(count == 4 && sources[1] == HK_G17P_RANGE_SOURCE_ATTRIB_CLAMP);
+   CHECK(count == 4 && sources[1] == HK_IOTO_RANGE_SOURCE_ATTRIB_CLAMP);
    CHECK(ranges[1].start_halfs == 16 && ranges[1].size_halfs == 4);
    CHECK(ranges[1].address == root + hk_root_descriptor_offset(draw.attrib_clamps));
 
@@ -556,6 +554,51 @@ test_vertex_uniform_prefixes(void)
       CHECK(ranges[2].size_halfs == (prolog ? 8 : 12));
    }
    fixture_fini(&f);
+}
+
+static void
+test_fs_live_set_trim_without_root_usage_valid(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+   struct hk_shader *fs = &f.fs_api->variants[0];
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   const uint64_t root = f.root_va.addr;
+   size_t count = 0;
+
+   /* HAL200 native-preamble FS has agx3_uniform_halfs_valid without
+    * agx3_root_uniform_usage_valid. Live set trimming must still drop dead set
+    * slots so range emission matches hk_ioto_launch_record()'s set_mask. */
+   CHECK(!fs->b.info.agx3_root_uniform_usage_valid);
+   CHECK(fs->b.info.agx3_uniform_halfs_valid);
+   CHECK(!fs->info.agx3_uses_root);
+   CHECK(fs->info.set_count == 2);
+
+   fs->b.info.agx3_uniform_halfs[0] = 0;
+   CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, fs, &f.linked_fs, root,
+                                         ranges, &count, sources));
+   CHECK(count == 0);
+
+   /* Reading only set 0 trims set 1 from the root range. */
+   fs->b.info.agx3_uniform_halfs[0] =
+      BITFIELD64_RANGE(AGX_ABI_FUNI_ROOT + 4, 4);
+   CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, fs, &f.linked_fs, root,
+                                         ranges, &count, sources));
+   CHECK(count == 1 && sources[0] == HK_IOTO_RANGE_SOURCE_ROOT);
+   CHECK(ranges[0].start_halfs == AGX_ABI_FUNI_ROOT);
+   CHECK(ranges[0].size_halfs == 8);
+
+   /* Unrecorded linked reads fail closed to the full declared set_count. */
+   f.linked_fs.g17p_unrecorded_reads = true;
+   CHECK(hk_g17p_graphics_uniform_ranges(&f.cmd, fs, &f.linked_fs, root,
+                                         ranges, &count, sources));
+   CHECK(count == 1 && sources[0] == HK_IOTO_RANGE_SOURCE_ROOT);
+   CHECK(ranges[0].size_halfs == 12);
+   f.linked_fs.g17p_unrecorded_reads = false;
+
+   fixture_fini(&f);
+   printf("PASS test_fs_live_set_trim_without_root_usage_valid\n");
 }
 
 static void
@@ -801,7 +844,7 @@ uploaded(const struct test_fixture *f, uint64_t va)
 static const uint32_t *
 loaded(const struct test_fixture *f, unsigned stage, unsigned dest)
 {
-   const struct hk_g17p_graphics_ioto_cache_entry *c =
+   const struct hk_graphics_ioto_cache_entry *c =
       &f->cmd.state.gfx.g17p_ioto[stage];
    for (unsigned i = 0; i < c->loader_range_count; ++i) {
       if (c->loader_ranges[i].start_halfs == dest)
@@ -874,7 +917,7 @@ check_vs_program(const struct test_fixture *f, bool use_descbuf, bool second)
 {
    const struct hk_graphics_state *gfx = &f->cmd.state.gfx;
    const struct hk_root_descriptor_table *want = &gfx->descriptors.root;
-   const struct hk_g17p_graphics_ioto_cache_entry *c = &gfx->g17p_ioto[0];
+   const struct hk_graphics_ioto_cache_entry *c = &gfx->g17p_ioto[0];
 
    CHECK(gfx->direct_draw_fast.last_vs_program == c->loader_program);
    CHECK(!memcmp(loaded(f, 0, 0), want->draw.attrib_base, sizeof(uint64_t)));
@@ -1171,7 +1214,7 @@ test_fs_root_slice(bool by_address)
    CHECK(fs_push_4(&f, by_address)[1] == 45);
 
    /* A launch that cannot use a copy uploads the root. */
-   gfx->g17p_launch[1][hk_g17p_launch_slot_index(&f.linked_fs, vs)]
+   gfx->g17p_launch[1][hk_ioto_launch_slot_index(&f.linked_fs, vs)]
       .root_bypass_ok = false;
    push_dwords(&f, 5, 1, (const uint32_t[]){55});
    CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
@@ -1244,7 +1287,7 @@ test_vs_template_after_loader_change(void)
    struct hk_graphics_state *gfx = &cmd->state.gfx;
    struct hk_descriptor_state *desc = &gfx->descriptors;
    struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
-   const struct hk_g17p_gfx_loader *const armed = gfx->g17p_ioto[0].loader;
+   const struct hk_ioto_gfx_loader *const armed = gfx->g17p_ioto[0].loader;
    CHECK(fast->valid && fast->vs_template_pending && armed);
 
    /* A descriptor rebind that also loads draw parameters. */
@@ -1338,10 +1381,10 @@ test_declines_and_guardrails(void)
 
    /* Host-evaluated fragment uniforms decline arming direct_draw_fast so push
     * constant updates always re-run the host evaluator before root upload. */
-   gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 1;
+   gfx->linked[MESA_SHADER_FRAGMENT]->host_unif.n_out = 1;
    hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
    CHECK(!fast->valid);
-   gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 0;
+   gfx->linked[MESA_SHADER_FRAGMENT]->host_unif.n_out = 0;
 
    /* Re-arm cleanly. */
    hk_agx3_arm_direct_draw_fast(cmd, &f.cs, draw, false, false, false, false);
@@ -1356,9 +1399,9 @@ test_declines_and_guardrails(void)
 
    /* Even if already armed, a host-evaluated FS declines fast direct-draw
     * replay cleanly. */
-   gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 1;
+   gfx->linked[MESA_SHADER_FRAGMENT]->host_unif.n_out = 1;
    CHECK(!hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
-   gfx->linked[MESA_SHADER_FRAGMENT]->g16_host.n_out = 0;
+   gfx->linked[MESA_SHADER_FRAGMENT]->host_unif.n_out = 0;
 
    /* Pending push descriptors decline desc rebind. */
    VkDescriptorSet s1b = hk_descriptor_set_to_handle(f.set1_b);
@@ -2589,10 +2632,277 @@ test_vs_image_reads_desc_rebind_and_sync(void)
    printf("PASS test_vs_image_reads_desc_rebind_and_sync\n");
 }
 
+static void
+test_sets_slice_dedup_cache_and_header_bypass_loader(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+   bind_initial_and_arm(&f, false);
+
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_agx3_direct_draw_fast *fast = &gfx->direct_draw_fast;
+
+   CHECK(fast->valid && fast->desc_rebind_ready);
+
+   /* Verify root_sets_only FS launch stays on simple_sources fast loop! */
+   bool found_fs_launch = false;
+   for (unsigned s = 0; s < HK_IOTO_LAUNCH_SLOTS; ++s) {
+      if ((gfx->g17p_launch_valid_mask[1] & BITFIELD64_BIT(s)) &&
+          gfx->g17p_launch[1][s].root_sets_only) {
+         CHECK(gfx->g17p_launch[1][s].simple_sources);
+         found_fs_launch = true;
+      }
+   }
+   CHECK(found_fs_launch);
+
+   const uint64_t root_uploads0 = cmd->state.upload_stats.root_uploads;
+   VkDescriptorSet s1a = hk_descriptor_set_to_handle(f.set1_a);
+   VkDescriptorSet s1b = hk_descriptor_set_to_handle(f.set1_b);
+
+   /* 1st rebind to set1_b: populates slot 0 of agx3_sets_slice cache. */
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1b, 0,
+                            NULL);
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(gfx->agx3_sets_slice_count == 1);
+   const uint64_t fs_prog_b = f.cs.g17p_bind_tail.fs_program;
+
+   /* 2nd rebind back to set1_a: populates slot 1 of agx3_sets_slice cache. */
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1a, 0,
+                            NULL);
+   CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+   CHECK(gfx->agx3_sets_slice_count == 2);
+   const uint64_t fs_prog_a = f.cs.g17p_bind_tail.fs_program;
+   CHECK(fs_prog_a != fs_prog_b);
+
+   /* Subsequent alternating rebinds (set1_b <-> set1_a) must hit BOTH the
+    * sets_slice dedup cache (zero main uploader growth) AND the FS Ioto cache
+    * (zero Ioto arena growth and identical FS program VAs)! */
+   const uint32_t main_before = cmd->uploader.main.offset;
+   const uint32_t ioto_before = cmd->ioto.cursor;
+   for (unsigned iter = 0; iter < 4; ++iter) {
+      hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1b,
+                               0, NULL);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog_b);
+
+      hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                               VK_PIPELINE_BIND_POINT_GRAPHICS,
+                               vk_pipeline_layout_to_handle(&f.pl), 1, 1, &s1a,
+                               0, NULL);
+      CHECK(hk_agx3_try_fast_direct_draw_indexed(cmd, 3, 1, 0, 0, 0));
+      CHECK(f.cs.g17p_bind_tail.fs_program == fs_prog_a);
+   }
+   CHECK(cmd->uploader.main.offset == main_before);
+   CHECK(cmd->ioto.cursor == ioto_before);
+   CHECK(cmd->state.upload_stats.root_uploads == root_uploads0);
+   CHECK(gfx->agx3_sets_slice_count == 2);
+
+   /* Graphics state invalidation clears the sets_slice dedup cache cleanly. */
+   hk_cmd_invalidate_graphics_state(cmd);
+   CHECK(gfx->agx3_sets_slice_count == 0);
+   CHECK(gfx->agx3_sets_slice_next == 0);
+
+   fixture_fini(&f);
+   printf("PASS test_sets_slice_dedup_cache_and_header_bypass_loader\n");
+}
+
+static void
+test_ioto_base_groups_prevent_shape_blowout(void)
+{
+   struct test_fixture f;
+   fixture_init(&f, false);
+   struct hk_cmd_buffer *cmd = &f.cmd;
+   struct hk_graphics_state *gfx = &cmd->state.gfx;
+   struct hk_shader *vs = &f.vs_api->variants[HK_VS_VARIANT_HW];
+
+   /* Configure a VS with:
+    *   - root descriptor header
+    *   - 2 push-constant DMA spans (same lockstep push group)
+    *   - 2 UBO0 DMA spans (set 0 desc 0, same lockstep buffer group)
+    *   - 2 UBO1 DMA spans (set 0 desc 16, distinct lockstep buffer group)
+    *   - draw_params (singleton)
+    * All initial addresses sit within < 32 KiB so ungrouped caching would
+    * falsely cluster them and blow out at shapes >= 4 on independent drift. */
+   const unsigned root_u = vs->info.agx3_root_uniform;
+   vs->info.agx3_uses_root = true;
+   vs->info.set_count = 1;
+   vs->info.vs.attribs_read = 0;
+   BITSET_ZERO(vs->info.vs.attrib_components_read);
+   vs->b.info.agx3_uniform_halfs_valid = false;
+   vs->b.info.agx3_uniform_dma_count = 6;
+   vs->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = root_u,
+      .dest = 64,
+      .halfs = 2,
+      .offset_B = hk_root_descriptor_offset(push),
+   };
+   vs->b.info.agx3_uniform_dma[1] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_POINTER,
+      .pointer = root_u,
+      .dest = 72,
+      .halfs = 2,
+      .offset_B = hk_root_descriptor_offset(push) + 32,
+   };
+   vs->b.info.agx3_uniform_dma[2] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = root_u + 4,
+      .descriptor_B = 0,
+      .dest = 80,
+      .halfs = 2,
+      .offset_B = 0,
+   };
+   vs->b.info.agx3_uniform_dma[3] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = root_u + 4,
+      .descriptor_B = 0,
+      .dest = 88,
+      .halfs = 2,
+      .offset_B = 64,
+   };
+   vs->b.info.agx3_uniform_dma[4] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = root_u + 4,
+      .descriptor_B = 16,
+      .dest = 96,
+      .halfs = 2,
+      .offset_B = 0,
+   };
+   vs->b.info.agx3_uniform_dma[5] = (struct agx3_uniform_dma_span){
+      .source = AGX3_UNIFORM_DMA_BUFFER,
+      .pointer = root_u + 4,
+      .descriptor_B = 16,
+      .dest = 104,
+      .halfs = 2,
+      .offset_B = 64,
+   };
+
+   /* Populate two UBO descriptors in set0_a whose Draw-1 VAs sit within
+    * 4 KiB of gfx->root and gfx->draw_params. */
+   struct hk_buffer_address ba0 = {
+      .base_addr = f.root_va.addr + 0x1000,
+      .size = 256,
+   };
+   struct hk_buffer_address ba1 = {
+      .base_addr = f.root_va.addr + 0x2000,
+      .size = 256,
+   };
+   memcpy(f.set0_a_mem + 0, &ba0, sizeof(ba0));
+   memcpy(f.set0_a_mem + 16, &ba1, sizeof(ba1));
+
+   VkDescriptorSet s0a = hk_descriptor_set_to_handle(f.set0_a);
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(cmd),
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            vk_pipeline_layout_to_handle(&f.pl), 0, 1, &s0a, 0,
+                            NULL);
+   gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   gfx->draw_params = f.root_va.addr + 0x0800;
+
+   /* Direct unit check of hk_ioto_compute_base_groups(). */
+   struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t sources[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+   uint8_t groups[HK_IOTO_PATCH_MAX_RANGES];
+   size_t rcount = 0;
+   CHECK(hk_g17p_graphics_uniform_ranges(cmd, vs, &f.linked_vs, gfx->root,
+                                         ranges, &rcount, sources));
+   CHECK(hk_ioto_compute_base_groups(vs, sources, ranges, rcount, groups));
+   int idx_root = -1, idx_p0 = -1, idx_p1 = -1;
+   int idx_u0a = -1, idx_u0b = -1, idx_u1a = -1, idx_u1b = -1;
+   for (size_t i = 0; i < rcount; ++i) {
+      if (sources[i] == HK_IOTO_RANGE_SOURCE_ROOT)
+         idx_root = (int)i;
+      else if (ranges[i].start_halfs == 64)
+         idx_p0 = (int)i;
+      else if (ranges[i].start_halfs == 72)
+         idx_p1 = (int)i;
+      else if (ranges[i].start_halfs == 80)
+         idx_u0a = (int)i;
+      else if (ranges[i].start_halfs == 88)
+         idx_u0b = (int)i;
+      else if (ranges[i].start_halfs == 96)
+         idx_u1a = (int)i;
+      else if (ranges[i].start_halfs == 104)
+         idx_u1b = (int)i;
+   }
+   CHECK(idx_root >= 0 && idx_p0 >= 0 && idx_p1 >= 0 && idx_u0a >= 0 &&
+         idx_u0b >= 0 && idx_u1a >= 0 && idx_u1b >= 0);
+   CHECK(groups[idx_p0] == groups[idx_p1] && groups[idx_p0] != groups[idx_root]);
+   CHECK(groups[idx_u0a] == groups[idx_u0b] &&
+         groups[idx_u1a] == groups[idx_u1b] &&
+         groups[idx_u0a] != groups[idx_u1a] &&
+         groups[idx_u0a] != groups[idx_root]);
+
+   /* Draw 1 publishes primary loader: all 3 intra-group pairs (push, UBO0,
+    * UBO1) share base registers while staying isolated across groups, and all
+    * 4 base registers fit under dest_half < 32 so their initial high words use
+    * compact short_hi LDIMMs. */
+   const uint64_t p0 = hk_upload_usc_words(cmd, vs, &f.linked_vs);
+   CHECK(p0 != 0);
+   const struct hk_ioto_gfx_loader *loader0 = gfx->g17p_ioto[0].loader;
+   CHECK(loader0 != NULL);
+
+   /* Drift root, UBO0, UBO1, and draw_params independently across 6 draws:
+    * every draw must reuse the EXACT SAME primary loader (zero new shapes,
+    * zero shapes >= 4 blowout!). */
+   for (unsigned d = 1; d <= 6; ++d) {
+      ba0.base_addr = f.root_va.addr + 0x100000ULL * d;
+      ba1.base_addr = f.root_va.addr + 0x500000ULL * d + 0x30000ULL;
+      memcpy(f.set0_a_mem + 0, &ba0, sizeof(ba0));
+      memcpy(f.set0_a_mem + 16, &ba1, sizeof(ba1));
+      gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      gfx->draw_params = f.root_va.addr + 0x20000ULL * d;
+      const uint64_t pd = hk_upload_usc_words(cmd, vs, &f.linked_vs);
+      CHECK(pd != 0);
+      CHECK(gfx->g17p_ioto[0].loader == loader0);
+   }
+
+   /* Now cross hi >= 128 on UBO0 and UBO1 across 6 draws: loader0 misses
+    * short_hi, publishes a widened grouped loader, and reuses it across every
+    * subsequent high-VA and low-VA draw. */
+   const struct hk_ioto_gfx_loader *hi_loader = NULL;
+   for (unsigned d = 1; d <= 6; ++d) {
+      ba0.base_addr = ((uint64_t)(0x90 + d) << 32) | 0x4000ULL;
+      ba1.base_addr = ((uint64_t)(0xa0 + d) << 32) | 0x8000ULL;
+      memcpy(f.set0_a_mem + 0, &ba0, sizeof(ba0));
+      memcpy(f.set0_a_mem + 16, &ba1, sizeof(ba1));
+      gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+      gfx->draw_params = ((uint64_t)(0xb0 + d) << 32) | 0x2000ULL;
+      const uint64_t pd = hk_upload_usc_words(cmd, vs, &f.linked_vs);
+      CHECK(pd != 0);
+      if (d == 1)
+         hi_loader = gfx->g17p_ioto[0].loader;
+      else
+         CHECK(gfx->g17p_ioto[0].loader == hi_loader);
+   }
+   CHECK(hi_loader != NULL && hi_loader != loader0);
+
+   /* Returning to hi < 128 still fits the widened grouped hi_loader with zero
+    * loader thrashing or cache churn. */
+   ba0.base_addr = f.root_va.addr + 0x900000ULL;
+   ba1.base_addr = f.root_va.addr + 0xa00000ULL;
+   memcpy(f.set0_a_mem + 0, &ba0, sizeof(ba0));
+   memcpy(f.set0_a_mem + 16, &ba1, sizeof(ba1));
+   gfx->root = hk_cmd_buffer_upload_root(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS);
+   gfx->draw_params = f.root_va.addr + 0x0800ULL;
+   CHECK(hk_upload_usc_words(cmd, vs, &f.linked_vs) != 0);
+   CHECK(gfx->g17p_ioto[0].loader == hi_loader);
+
+   fixture_fini(&f);
+   printf("PASS test_ioto_base_groups_prevent_shape_blowout\n");
+}
+
 int
 main(void)
 {
    test_vertex_uniform_prefixes();
+   test_fs_live_set_trim_without_root_usage_valid();
    test_fs_only_sets_rebind_and_zero_root_upload();
    test_preamble_vs_descbuf_and_full_obj_rebind();
    for (unsigned i = 0; i < 4; ++i)
@@ -2606,5 +2916,7 @@ main(void)
    test_descbuf_noop_does_not_split_m5_pass_merge();
    test_desc_rebind_tracks_read_img_bloom_and_deferred_frag_barrier();
    test_vs_image_reads_desc_rebind_and_sync();
+   test_sets_slice_dedup_cache_and_header_bypass_loader();
+   test_ioto_base_groups_prevent_shape_blowout();
    return 0;
 }

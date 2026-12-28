@@ -1139,8 +1139,7 @@ tex_is_speculatable_pure(const nir_tex_instr *tex)
    if (nir_tex_instr_has_implicit_derivative(tex))
       return false;
 
-   if (!tex->can_speculate &&
-       (tex->texture_non_uniform || tex->sampler_non_uniform))
+   if (!tex->can_speculate)
       return false;
 
    switch (tex->op) {

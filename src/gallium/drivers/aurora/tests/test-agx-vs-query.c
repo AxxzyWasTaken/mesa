@@ -1988,16 +1988,16 @@ check_query_timestamp_after_flush(struct pipe_context *pctx)
 {
    struct agx_context *ctx = agx_context(pctx);
    struct agx_device *dev = agx_device(pctx->screen);
-   if (!pctx->screen->caps.query_timestamp || !ctx->timestamps)
+   if (!pctx->screen->caps.query_timestamp)
       return true;
 
    struct draw_state s;
    CHECK(setup_draw(pctx, &s));
-   struct agx_timestamps *timestamps = agx_bo_map(ctx->timestamps);
-   CHECK(timestamps);
 
    struct pipe_query *pq = pctx->create_query(pctx, PIPE_QUERY_TIMESTAMP, 0);
-   CHECK(pq && ctx->uses_timestamp_queries);
+   CHECK(pq && ctx->uses_timestamp_queries && ctx->timestamps);
+   struct agx_timestamps *timestamps = agx_bo_map(ctx->timestamps);
+   CHECK(timestamps);
    struct agx_query *q = (void *)pq;
 
    /* 1. Render batch flushed before glQueryCounter(GL_TIMESTAMP) must record

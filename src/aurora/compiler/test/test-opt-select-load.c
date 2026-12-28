@@ -778,6 +778,82 @@ test_fold_shared_element_index_scaling_and_guards(void)
    }
 }
 
+static void
+test_hazard_guards_and_restrict_preservation(void)
+{
+   /* 0: aliased RO load_agx (no RESTRICT) across store_global -> blocked
+    * 1: restrict RO load_agx across barrier -> blocked
+    * 2: load_shared(CAN_REORDER) across store_shared -> blocked
+    * 3: load_shared(CAN_REORDER) across barrier -> blocked
+    * 4: aliased RO load_agx across conditional if { store_global } -> blocked
+    * 5: restrict RO load_agx across store_global -> folds (perf control)
+    * 6: load_shared(CAN_REORDER) across store_global -> folds (perf control)
+    * 7: aliased RO load_agx across disjoint store_shared -> folds */
+   for (unsigned mode = 0; mode < 8; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, NULL, "select_load_hazards");
+      b.shader->info.shared_size = 256;
+      nir_def *gid = nir_load_global_invocation_id(&b, 32);
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *other_base = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *idx_t = nir_channel(&b, gid, 0);
+      nir_def *idx_f = nir_channel(&b, gid, 1);
+      nir_def *cond = nir_ine_imm(&b, nir_channel(&b, gid, 2), 0);
+
+      const bool is_shared = (mode == 2 || mode == 3 || mode == 6);
+      nir_def *lt, *lf;
+      if (is_shared) {
+         lt = nir_load_shared(&b, 1, 32, nir_ishl_imm(&b, idx_t, 2),
+                              .access = ACCESS_CAN_REORDER, .align_mul = 4);
+         lf = nir_load_shared(&b, 1, 32, nir_ishl_imm(&b, idx_f, 2),
+                              .access = ACCESS_CAN_REORDER, .align_mul = 4);
+      } else {
+         enum gl_access_qualifier acc =
+            (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                       ACCESS_CAN_REORDER |
+                                       ((mode == 1 || mode == 5)
+                                           ? ACCESS_RESTRICT
+                                           : 0));
+         lt = nir_load_agx(&b, 1, 32, base, idx_t, .access = acc,
+                           .format = PIPE_FORMAT_R32_UINT);
+         lf = nir_load_agx(&b, 1, 32, base, idx_f, .access = acc,
+                           .format = PIPE_FORMAT_R32_UINT);
+      }
+
+      if (mode == 0 || mode == 5 || mode == 6) {
+         nir_store_global(&b, nir_imm_int(&b, 7), other_base, .write_mask = 1,
+                          .align_mul = 4);
+      } else if (mode == 1 || mode == 3) {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = is_shared ? nir_var_mem_shared
+                                               : nir_var_mem_global);
+      } else if (mode == 2 || mode == 7) {
+         nir_store_shared(&b, nir_imm_int(&b, 7), nir_imm_int(&b, 0),
+                          .align_mul = 4);
+      } else if (mode == 4) {
+         nir_push_if(&b, nir_ine_imm(&b, idx_t, 0));
+         nir_store_global(&b, nir_imm_int(&b, 7), other_base, .write_mask = 1,
+                          .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      }
+
+      nir_def *sel = nir_bcsel(&b, cond, lt, lf);
+      nir_store_global(&b, sel, other_base, .write_mask = 1, .align_mul = 4);
+
+      const bool expect_fold = mode >= 5;
+      nir_validate_shader(b.shader, "before select_load_hazards");
+      CHECK(agx_nir_opt_select_load(b.shader) == expect_fold);
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "after select_load_hazards");
+      CHECK(count_intrinsic(b.shader, is_shared ? nir_intrinsic_load_shared
+                                                : nir_intrinsic_load_agx) ==
+            (expect_fold ? 1u : 2u));
+      ralloc_free(b.shader);
+   }
+}
+
 int
 main(void)
 {
@@ -795,6 +871,7 @@ main(void)
    test_fold_txd_and_reordered_tex_srcs();
    test_fold_shared_ping_pong_diff_base_and_align_guard();
    test_fold_shared_element_index_scaling_and_guards();
+   test_hazard_guards_and_restrict_preservation();
 
    if (failures) {
       fprintf(stderr, "test-opt-select-load: %u failure(s)\n", failures);

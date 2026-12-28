@@ -170,6 +170,10 @@ struct agx3_slot_instr {
    /* A threadgroup store: it first retires every before_local_store
     * generation still in flight. */
    bool local_store;
+   /* This asynchronous instruction leaves an unwaited completion generation
+    * (with no architectural GPR destination) that must be retired before any
+    * subsequent asynchronous instruction reuses its scoreboard slot. */
+   bool retire_before_reuse;
    /* Selected sources read through completion, independently of ordinary
     * issue-time GPR inputs, so a later write of one waits for this
     * instruction. Native SMP uses this for its staging group, and AGX3C for
@@ -187,6 +191,9 @@ struct agx3_slot_instr {
    /* 0 = any slot. Otherwise the round-robin choice is limited to slots
     * 1..max_slot, for an encoding that can only name those slots. */
    uint8_t max_slot;
+   /* Bitmask of slots (bit s-1 for slot s) that round-robin allocation must
+    * not assign to this instruction, without retiring or clearing them. */
+   uint16_t avoid_slots;
    /* Optional source index plus one whose completed producer slot may be
     * recycled for this event. This is a preference, never a new wait: the
     * source's actual generation must already be synchronized by dataflow.

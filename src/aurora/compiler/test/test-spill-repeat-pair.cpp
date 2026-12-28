@@ -1139,9 +1139,10 @@ TEST_F(SpillRepeatPair, EvictsSourceFreeRepeatLoadBeforeNonRepeatableOnAgx3)
    EXPECT_EQ(loads, 2u);
 }
 
-TEST_F(SpillRepeatPair, RepeatLoadEvictionDisabledOnAgx2)
+TEST_F(SpillRepeatPair, EvictsSourceFreeRepeatLoadOnAgx2)
 {
-   /* AGX2 preserves baseline next-use eviction order. */
+   /* AGX2 evicts source-free read-only device_loads outside loops instead of
+    * spilling non-repeatable values to scratch. */
    key.dev.encoding = AGX_ISA_ENCODING_AGX2;
    key.dev.chip = AGX_CHIP_G13G;
 
@@ -1150,6 +1151,107 @@ TEST_F(SpillRepeatPair, RepeatLoadEvictionDisabledOnAgx2)
                                       agx_immediate(0), AGX_FORMAT_I32, 0x1, 0,
                                       false);
    ld->memory_can_reorder = true;
+
+   agx_index q[7];
+   for (unsigned i = 0; i < 7; ++i)
+      q[i] = leaf(4 + i);
+
+   agx_unit_test(b, rload);
+   agx_index peak = leaf(30);
+   agx_unit_test(b, peak);
+   for (unsigned i = 0; i < 6; ++i)
+      agx_unit_test(b, q[i]);
+   agx_unit_test(b, rload);
+   agx_unit_test(b, q[6]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+   unsigned loads = 0;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         loads++;
+         EXPECT_EQ(I->memory_byte_offset, 0);
+      }
+   }
+   EXPECT_EQ(loads, 2u);
+}
+
+TEST_F(SpillRepeatPair, Agx2RepeatSplitVectorLoadAdjustsImmediateIndex)
+{
+   /* Reloading component 2 of a split vec4 immediate-indexed DEVICE_LOAD on
+    * AGX2 must fold the component offset into src[1] (with shift=0 and
+    * memory_byte_offset=0), never emitting a non-zero memory_byte_offset. */
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.dev.chip = AGX_CHIP_G13G;
+
+   agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_index idx = agx_abs(agx_immediate(3));
+   agx_instr *ld = agx_device_load_to(b, vec, agx_uniform(0, AGX_SIZE_64), idx,
+                                      AGX_FORMAT_I32, 0xf, 1, false);
+   ld->memory_can_reorder = true;
+
+   agx_instr *sp = agx_split(b, 4, vec);
+   agx_index lanes[4];
+   for (unsigned c = 0; c < 4; ++c) {
+      lanes[c] = agx_temp(b->shader, AGX_SIZE_32);
+      sp->dest[c] = lanes[c];
+   }
+
+   /* Keep lane 2 live across pressure; consume other lanes immediately so only
+    * lane 2 needs eviction and reload. */
+   agx_unit_test(b, lanes[0]);
+   agx_unit_test(b, lanes[1]);
+   agx_unit_test(b, lanes[3]);
+
+   agx_index q[7];
+   for (unsigned i = 0; i < 7; ++i)
+      q[i] = leaf(4 + i);
+   agx_index peak = leaf(30);
+   agx_unit_test(b, peak);
+   for (unsigned i = 0; i < 6; ++i)
+      agx_unit_test(b, q[i]);
+   agx_unit_test(b, lanes[2]);
+   agx_unit_test(b, q[6]);
+
+   spill();
+
+   counts n = count();
+   EXPECT_EQ(n.stores, 0u);
+   EXPECT_EQ(n.fills, 0u);
+
+   bool saw_scalar_reload = false;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_DEVICE_LOAD) {
+         EXPECT_EQ(I->memory_byte_offset, 0);
+         if (I->mask == 1) {
+            saw_scalar_reload = true;
+            EXPECT_EQ(I->src[1].type, AGX_INDEX_IMMEDIATE);
+            EXPECT_TRUE(I->src[1].abs);
+            EXPECT_EQ(I->shift, 0u);
+            /* (3 << 1) + 2 == 8 */
+            EXPECT_EQ(I->src[1].value, 8u);
+         }
+      }
+   }
+   EXPECT_TRUE(saw_scalar_reload);
+}
+
+TEST_F(SpillRepeatPair, Agx2RejectsNonZeroByteOffsetRepeatLoad)
+{
+   /* AGX2 DEVICE_LOAD has no memory_byte_offset field; loads carrying one must
+    * not be accepted by can_remat_load() / remat_load_offset(). */
+   key.dev.encoding = AGX_ISA_ENCODING_AGX2;
+   key.dev.chip = AGX_CHIP_G13G;
+
+   agx_index rload = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld = agx_device_load_to(b, rload, agx_uniform(0, AGX_SIZE_64),
+                                      agx_immediate(0), AGX_FORMAT_I32, 0x1, 0,
+                                      false);
+   ld->memory_can_reorder = true;
+   ld->memory_byte_offset = 4;
 
    agx_index q[7];
    for (unsigned i = 0; i < 7; ++i)

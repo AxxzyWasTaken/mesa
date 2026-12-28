@@ -1805,3 +1805,165 @@ TEST_F(FlattenLoadsKeeps, LazyLivenessAndTargetedFastOuts)
       ralloc_free(b.shader);
    }
 }
+
+TEST_F(FlattenLoadsKeeps, SinkConditionalLoadsDisjointMemoryDomainsAndScratch)
+{
+   /* 1. Fragment shader: load_global + explicit-LOD txl sink past store_output
+    * and store_scratch into a conditional branch. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_FRAGMENT, &agx_nir_options, "sink_disjoint_frag");
+      b.shader->info.io_lowered = true;
+      nir_def *cond =
+         nir_ine_imm(&b, agx_test_load_preamble(&b, 1, 32, SLOT_COND), 0);
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, SLOT_BASE);
+      nir_def *fc = nir_load_frag_coord(&b);
+
+      nir_def *gv = nir_load_global(&b, 1, 32, base, .align_mul = 4);
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+      tex->op = nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b, fc, 2));
+      tex->src[1] =
+         nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+
+      agx_test_store_output(&b, nir_imm_float(&b, 1.0f), nir_imm_int(&b, 0),
+                            nir_type_float32, FRAG_RESULT_DATA0);
+      nir_store_scratch(&b, nir_imm_int(&b, 7), nir_imm_int(&b, 0),
+                        .align_mul = 4, .write_mask = 1);
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_def *sum =
+         nir_fadd(&b, nir_u2f32(&b, gv), nir_channel(&b, &tex->def, 0));
+      nir_store_global(&b, sum, nir_iadd_imm(&b, base, 64), .align_mul = 4);
+      nir_pop_if(&b, nif);
+
+      nir_divergence_analysis(b.shader);
+      EXPECT_TRUE(agx_nir_opt_sink_conditional_loads(b.shader));
+      nir_validate_shader(b.shader, "sink_disjoint_frag");
+      EXPECT_EQ(nir_def_instr(gv)->block, nir_if_first_then_block(nif));
+      EXPECT_EQ(tex->instr.block, nir_if_first_then_block(nif));
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Compute shader: loads cross stores in provably disjoint memory domains
+    * (global/scratch past store_shared; shared/scratch past store_global +
+    * bindless_image_store; global/shared past store_scratch). */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sink_disjoint_compute");
+      b.shader->info.shared_size = 256;
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, SLOT_BASE);
+
+      nir_def *l0 = nullptr, *l1 = nullptr;
+      if (mode == 0) {
+         l0 = nir_load_global(&b, 1, 32, base, .align_mul = 4);
+         l1 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+         nir_store_shared(&b, gid, nir_imm_int(&b, 0), .write_mask = 1,
+                          .align_mul = 4);
+      } else if (mode == 1) {
+         l0 = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+         l1 = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+         nir_store_global(&b, gid, base, .align_mul = 4);
+         nir_intrinsic_instr *ist = nir_bindless_image_store(
+            &b, nir_imm_int(&b, 0), nir_imm_ivec4(&b, 0, 0, 0, 0),
+            nir_imm_int(&b, 0), nir_imm_ivec4(&b, 1, 0, 0, 0),
+            nir_imm_int(&b, 0));
+         nir_intrinsic_set_image_dim(ist, GLSL_SAMPLER_DIM_2D);
+         nir_intrinsic_set_format(ist, PIPE_FORMAT_R32G32B32A32_UINT);
+         nir_intrinsic_set_src_type(ist, nir_type_uint32);
+      } else {
+         l0 = nir_load_global(&b, 1, 32, base, .align_mul = 4);
+         l1 = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+         nir_store_scratch(&b, gid, nir_imm_int(&b, 0), .align_mul = 4,
+                           .write_mask = 1);
+      }
+
+      nir_if *nif = nir_push_if(&b, nir_ult_imm(&b, gid, 32));
+      nir_store_global(&b, nir_iadd(&b, l0, l1), nir_iadd_imm(&b, base, 64),
+                       .align_mul = 4);
+      nir_pop_if(&b, nif);
+
+      EXPECT_TRUE(agx_nir_opt_sink_conditional_loads(b.shader)) << mode;
+      nir_validate_shader(b.shader, "sink_disjoint_compute");
+      EXPECT_EQ(nir_def_instr(l0)->block, nir_if_first_then_block(nif)) << mode;
+      EXPECT_EQ(nir_def_instr(l1)->block, nir_if_first_then_block(nif)) << mode;
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Negative controls: same-domain stores, coherent/volatile/atomic ops,
+    * barriers, demote, and tilebuffer local-pixel stores must block sinking. */
+   for (unsigned kind = 0; kind < 10; ++kind) {
+      const bool is_frag = kind >= 8;
+      nir_builder b = nir_builder_init_simple_shader(
+         is_frag ? MESA_SHADER_FRAGMENT : MESA_SHADER_COMPUTE, &agx_nir_options,
+         "sink_blocked_interference");
+      b.shader->info.shared_size = 256;
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, SLOT_BASE);
+      nir_def *cond =
+         nir_ine_imm(&b, agx_test_load_preamble(&b, 1, 32, SLOT_COND), 0);
+
+      nir_def *ld = nullptr;
+      if (kind == 0 || kind == 7)
+         ld = nir_load_scratch(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+      else if (kind == 1 || kind == 5 || kind == 6)
+         ld = nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0), .align_mul = 4);
+      else
+         ld = nir_load_global(&b, 1, 32, base, .align_mul = 4);
+
+      if (kind == 0) {
+         nir_store_scratch(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
+                           .align_mul = 4, .write_mask = 1);
+      } else if (kind == 1) {
+         nir_store_shared(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
+                          .write_mask = 1, .align_mul = 4);
+      } else if (kind == 2) {
+         nir_store_global(&b, nir_imm_int(&b, 1), base, .align_mul = 4);
+      } else if (kind == 3) {
+         nir_intrinsic_instr *ist = nir_bindless_image_store(
+            &b, nir_imm_int(&b, 0), nir_imm_ivec4(&b, 0, 0, 0, 0),
+            nir_imm_int(&b, 0), nir_imm_ivec4(&b, 1, 0, 0, 0),
+            nir_imm_int(&b, 0));
+         nir_intrinsic_set_image_dim(ist, GLSL_SAMPLER_DIM_2D);
+         nir_intrinsic_set_format(ist, PIPE_FORMAT_R32G32B32A32_UINT);
+         nir_intrinsic_set_src_type(ist, nir_type_uint32);
+      } else if (kind == 4) {
+         nir_store_shared(&b, nir_imm_int(&b, 1), nir_imm_int(&b, 0),
+                          .access = ACCESS_COHERENT, .write_mask = 1,
+                          .align_mul = 4);
+      } else if (kind == 5) {
+         nir_store_global(&b, nir_imm_int(&b, 1), base,
+                          .access = ACCESS_VOLATILE, .align_mul = 4);
+      } else if (kind == 6) {
+         nir_global_atomic(&b, 32, base, nir_imm_int(&b, 1),
+                           .atomic_op = nir_atomic_op_iadd);
+      } else if (kind == 7) {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = nir_var_mem_shared);
+      } else if (kind == 8) {
+         nir_demote(&b);
+      } else {
+         agx_test_store_local_pixel_agx(&b, nir_imm_int(&b, 1),
+                                        nir_imm_intN_t(&b, 0xff, 16),
+                                        nir_undef(&b, 2, 16), 0, 1,
+                                        PIPE_FORMAT_R32_UINT);
+      }
+
+      nir_if *nif = nir_push_if(&b, cond);
+      nir_store_global(&b, ld, nir_iadd_imm(&b, base, 64), .align_mul = 4);
+      nir_pop_if(&b, nif);
+
+      EXPECT_FALSE(agx_nir_opt_sink_conditional_loads(b.shader)) << kind;
+      EXPECT_EQ(nir_def_instr(ld)->block, nir_start_block(b.impl)) << kind;
+      nir_validate_shader(b.shader, "sink_blocked_interference");
+      ralloc_free(b.shader);
+   }
+}

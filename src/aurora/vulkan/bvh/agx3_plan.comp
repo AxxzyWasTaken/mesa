@@ -206,6 +206,10 @@ pair_flags(uint t0, uint t1)
    uint flags = DEREF(a).geometry_id_and_flags;
    if (flags != DEREF(b).geometry_id_and_flags)
       return 0u;
+   /* Spatial pre-splitting emits multiple IR leaves for the same triangle.
+    * Never pair two references to the same primitive into a single quad. */
+   if (DEREF(a).triangle_id == DEREF(b).triangle_id)
+      return 0u;
    vec3 va[3], vb[3];
    for (uint v = 0; v < 3; ++v)
       for (uint c = 0; c < 3; ++c) {

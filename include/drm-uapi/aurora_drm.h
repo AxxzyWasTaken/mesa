@@ -256,7 +256,25 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_RAY_QUERY_RESOURCES		= 1ULL << 28,
 	DRM_AURORA_FEAT_SPLIT_EMPTY_TILES		= 1ULL << 29,
 	DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS		= 1ULL << 30,
+	/*
+	 * HAL400: DRM_AURORA_SUB_G18_RENDER_RESOURCES is accepted across all
+	 * valid HAL400 render envelopes (samples in {1, 2, 4}, layers >= 1,
+	 * utiles in {(16, 16), (32, 16), (32, 32)}, tile storage up to 128 KiB
+	 * for 1x or 96 KiB for MSAA), not only the narrow single-sample,
+	 * single-layer, 32x32, <= 8 B/sample envelope. Always paired with
+	 * DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH.
+	 */
+	DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE	= 1ULL << 31,
 };
+
+/*
+ * DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS: Classic 27.2: compute packets accept a
+ * nonzero prior_render_ta distance naming a prior render whose vertex/tiling
+ * (TA) stage alone must finish before the compute packet begins, independent
+ * of any earlier fragment-stage prior_render wait. Defined outside enum
+ * drm_aurora_feat_compat_flags so the enum keeps its 32-bit type.
+ */
+#define DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS		((1ULL) << 32)
 
 enum drm_aurora_sched_tier {
 	DRM_AURORA_TIER_CLASSIC		= 1, /* M3 Pro, M4 (firmware 27.2) */
@@ -782,7 +800,12 @@ struct drm_aurora_pkt_compute {
 	__u64 cdm_ctrl_stream_base;
 	__u64 cdm_ctrl_stream_end;
 	__u32 compute_flags;		/* enum drm_aurora_compute_flags */
-	__u32 pad;
+	/* 0 waits for none; n >= 1 waits through the TA (vertex/tiling) stage
+	 * of the n-th earlier render packet (same 1-based reverse distance as
+	 * prior_render). Requires DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS; 0 when
+	 * unsupported or when already covered by prior_render.
+	 */
+	__u32 prior_render_ta;
 	__u64 sampler_heap;		/* Optional (0 on bindless HAL300+) */
 	__u32 sampler_count;
 	__u32 pad1;

@@ -46,7 +46,9 @@ struct loaded_word {
    nir_def *base;
    nir_def *index; /* NULL if constant, and then part of the offset */
    unsigned shift;
+   unsigned raw_base_flags;
    bool sign_extend;
+   bool dominates_merge;
    int64_t offset_B;
 };
 
@@ -115,9 +117,8 @@ match_loaded_word(nir_def *def, const nir_block *merge,
 
    nir_intrinsic_instr *load = nir_def_as_intrinsic(s.def);
 
-   /* A load from before the branch is not one that the branch chose. */
-   if (nir_block_dominates(load->instr.block, (nir_block *)merge))
-      return false;
+   word->dominates_merge =
+      nir_block_dominates(load->instr.block, (nir_block *)merge);
 
    const unsigned flags =
       nir_intrinsic_base(load) & ~AGX_NIR_MEMORY_BYTE_OFFSET_MASK;
@@ -128,6 +129,7 @@ match_loaded_word(nir_def *def, const nir_block *merge,
    const unsigned size_B = load->def.bit_size / 8;
    word->load = load;
    word->base = load->src[0].ssa;
+   word->raw_base_flags = flags;
    word->offset_B = (int16_t)((unsigned)nir_intrinsic_base(load) >>
                               AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT) +
                     (int)(s.comp * size_B);
@@ -166,7 +168,8 @@ same_structure(const struct phi_word *a, const struct phi_word *b)
       if (a->side[i].base != b->side[i].base ||
           a->side[i].index != b->side[i].index ||
           a->side[i].shift != b->side[i].shift ||
-          a->side[i].sign_extend != b->side[i].sign_extend)
+          a->side[i].sign_extend != b->side[i].sign_extend ||
+          a->side[i].dominates_merge != b->side[i].dominates_merge)
          return false;
    }
    return a->side[0].offset_B - a->side[1].offset_B ==
@@ -282,8 +285,10 @@ before_first_use(struct phi_word *const *words, unsigned count,
 
 /* Replace `count` words, at most four consecutive locations, with one load. */
 static void
-load_words(nir_builder *b, nir_def *addr, struct phi_word *const *words,
-           unsigned count, unsigned ref, int64_t origin_B)
+load_words(nir_builder *b, nir_def *addr, nir_def *index_phi,
+           unsigned raw_flags, bool sign_extend,
+           struct phi_word *const *words, unsigned count, unsigned ref,
+           int64_t origin_B)
 {
    const struct loaded_word *first = &words[0]->side[ref];
    const struct loaded_word *last = &words[count - 1]->side[ref];
@@ -301,20 +306,26 @@ load_words(nir_builder *b, nir_def *addr, struct phi_word *const *words,
    }
 
    b->cursor = before_first_use(words, count, words[0]->target);
-   nir_def *index = nir_imm_int(b, 0);
+   nir_def *index = index_phi ? index_phi : nir_imm_int(b, 0);
+   if (!index_phi)
+      index->divergent = false;
    const unsigned num_components =
       (last->offset_B - first->offset_B) / (int)size_B + 1;
    assert((last->offset_B - first->offset_B) % (int)size_B == 0);
-   const unsigned base = (unsigned)(uint16_t)(first->offset_B - origin_B)
-                         << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT;
+   const unsigned base =
+      ((unsigned)(uint16_t)(first->offset_B - origin_B)
+       << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT) |
+      raw_flags;
    const enum pipe_format format = nir_intrinsic_format(first->load);
    nir_def *load =
-      constant ? nir_load_constant_agx(b, num_components, bit_size, addr, index,
-                                       .access = access, .base = base,
-                                       .format = format)
-               : nir_load_agx(b, num_components, bit_size, addr, index,
-                              .access = access, .base = base, .format = format);
-   load->divergent = addr->divergent;
+      constant
+         ? nir_load_constant_agx(b, num_components, bit_size, addr, index,
+                                 .access = access, .base = base,
+                                 .format = format, .sign_extend = sign_extend)
+         : nir_load_agx(b, num_components, bit_size, addr, index,
+                        .access = access, .base = base, .format = format,
+                        .sign_extend = sign_extend);
+   load->divergent = addr->divergent || index->divergent;
 
    for (unsigned i = 0; i < count; ++i) {
       nir_def *word = load;
@@ -465,6 +476,7 @@ opt_merge(nir_builder *b, nir_if *nif, struct util_dynarray *words,
             &word.side[i]);
       }
       if (!matches || !same_conversion(&word) ||
+          (word.side[0].dominates_merge && word.side[1].dominates_merge) ||
           word.side[0].load->def.bit_size != word.side[1].load->def.bit_size)
          continue;
 
@@ -487,9 +499,11 @@ opt_merge(nir_builder *b, nir_if *nif, struct util_dynarray *words,
          util_dynarray_append(group, word);
       }
 
-      /* Drop any word whose original load has surviving uses outside the
-       * rewritten phis, so DCE removes every replaced load instead of
-       * duplicating it dynamically on the branch. */
+      /* Drop any word whose in-branch load has surviving uses outside the
+       * rewritten phis, so DCE removes every in-branch load instead of
+       * duplicating it dynamically on the branch. A dominating-side load keeps
+       * its earlier pre-branch uses, while rewriting the merge frees all of
+       * its fields from staying live across the branch and enclosing loops. */
       struct phi_word **sorted = util_dynarray_begin(group);
       unsigned count = util_dynarray_num_elements(group, struct phi_word *);
       bool pruned = true;
@@ -497,10 +511,15 @@ opt_merge(nir_builder *b, nir_if *nif, struct util_dynarray *words,
          pruned = false;
          unsigned kept = 0;
          for (unsigned i = 0; i < count; ++i) {
-            if (def_only_feeds_group(&sorted[i]->side[0].load->def, sorted,
-                                     count, 0) &&
-                def_only_feeds_group(&sorted[i]->side[1].load->def, sorted,
-                                     count, 0)) {
+            const bool ok0 =
+               sorted[i]->side[0].dominates_merge ||
+               def_only_feeds_group(&sorted[i]->side[0].load->def, sorted,
+                                    count, 0);
+            const bool ok1 =
+               sorted[i]->side[1].dominates_merge ||
+               def_only_feeds_group(&sorted[i]->side[1].load->def, sorted,
+                                    count, 0);
+            if (ok0 && ok1) {
                sorted[kept++] = sorted[i];
             } else {
                pruned = true;
@@ -509,37 +528,101 @@ opt_merge(nir_builder *b, nir_if *nif, struct util_dynarray *words,
          count = kept;
       }
 
+      if (count == 0)
+         continue;
+
+      const bool has_dom_side = sorted[0]->side[0].dominates_merge ||
+                                sorted[0]->side[1].dominates_merge;
+
+      /* When both sides read from the exact same dominating base pointer,
+       * index scaling, sign extension, and byte offsets and differ only in
+       * their 32-bit index, merge a single 32-bit index phi (2 halves, zero
+       * address arithmetic) instead of materializing 64-bit addresses. */
+      const struct loaded_word *w0 = &sorted[0]->side[0];
+      const struct loaded_word *w1 = &sorted[0]->side[1];
+      bool use_index_phi =
+         w0->base == w1->base && w0->index != NULL && w1->index != NULL &&
+         w0->index->bit_size == 32 && w1->index->bit_size == 32 &&
+         w0->index->num_components == 1 && w1->index->num_components == 1 &&
+         w0->raw_base_flags == w1->raw_base_flags &&
+         w0->sign_extend == w1->sign_extend && w0->offset_B == w1->offset_B &&
+         nir_block_dominates(nir_def_instr(w0->base)->block, merge);
+      if (use_index_phi) {
+         for (unsigned i = 0; i < count; ++i) {
+            const struct loaded_word *a = &sorted[i]->side[0];
+            const struct loaded_word *b_w = &sorted[i]->side[1];
+            if (a->raw_base_flags != w0->raw_base_flags ||
+                b_w->raw_base_flags != w0->raw_base_flags ||
+                a->offset_B != b_w->offset_B ||
+                a->offset_B < INT16_MIN || a->offset_B > INT16_MAX) {
+               use_index_phi = false;
+               break;
+            }
+         }
+      }
+
       unsigned moved_halves = 0;
+      unsigned total_halves = 0;
       for (unsigned i = 0; i < count; ++i) {
+         const unsigned h = sorted[i]->phi->def.bit_size / 16u;
+         total_halves += h;
          if (sorted[i]->target != merge)
-            moved_halves += sorted[i]->phi->def.bit_size / 16;
+            moved_halves += h;
       }
 
-      /* The address takes four halves. */
-      if (moved_halves <= 4)
-         continue;
-
-      unsigned ref;
-      int64_t origin_B;
-      if (!choose_offsets(sorted, count, &ref, &origin_B))
-         continue;
-
-      nir_def *addr[2];
-      for (unsigned i = 0; i < 2; ++i) {
-         addr[i] = build_address(
-            b, preds[i], &sorted[0]->side[i],
-            origin_B + sorted[0]->side[i].offset_B -
-               sorted[0]->side[ref].offset_B);
+      const unsigned carrier_halves = use_index_phi ? 2u : 4u;
+      if (has_dom_side) {
+         if (total_halves < 16u ||
+             (moved_halves <= carrier_halves && total_halves < 24u))
+            continue;
+      } else {
+         if (moved_halves <= carrier_halves)
+            continue;
       }
 
-      b->cursor = nir_before_block(merge);
-      nir_phi_instr *phi = nir_phi_instr_create(b->shader);
-      nir_phi_instr_add_src(phi, preds[0], addr[0]);
-      nir_phi_instr_add_src(phi, preds[1], addr[1]);
-      nir_def_init(&phi->instr, &phi->def, 1, 64);
-      phi->def.divergent = nif->condition.ssa->divergent ||
-                           addr[0]->divergent || addr[1]->divergent;
-      nir_builder_instr_insert(b, &phi->instr);
+      unsigned ref = 0;
+      int64_t origin_B = 0;
+      nir_def *load_addr = NULL;
+      nir_def *load_index = NULL;
+      unsigned load_raw_flags = 0;
+      bool load_sign_extend = false;
+
+      if (use_index_phi) {
+         b->cursor = nir_before_block(merge);
+         nir_phi_instr *idx_phi = nir_phi_instr_create(b->shader);
+         nir_phi_instr_add_src(idx_phi, preds[0], w0->index);
+         nir_phi_instr_add_src(idx_phi, preds[1], w1->index);
+         nir_def_init(&idx_phi->instr, &idx_phi->def, 1, 32);
+         idx_phi->def.divergent = nif->condition.ssa->divergent ||
+                                  w0->index->divergent || w1->index->divergent;
+         nir_builder_instr_insert(b, &idx_phi->instr);
+
+         load_addr = w0->base;
+         load_index = &idx_phi->def;
+         load_raw_flags = w0->raw_base_flags;
+         load_sign_extend = w0->sign_extend;
+      } else {
+         if (!choose_offsets(sorted, count, &ref, &origin_B))
+            continue;
+
+         nir_def *addr[2];
+         for (unsigned i = 0; i < 2; ++i) {
+            addr[i] = build_address(
+               b, preds[i], &sorted[0]->side[i],
+               origin_B + sorted[0]->side[i].offset_B -
+                  sorted[0]->side[ref].offset_B);
+         }
+
+         b->cursor = nir_before_block(merge);
+         nir_phi_instr *phi = nir_phi_instr_create(b->shader);
+         nir_phi_instr_add_src(phi, preds[0], addr[0]);
+         nir_phi_instr_add_src(phi, preds[1], addr[1]);
+         nir_def_init(&phi->instr, &phi->def, 1, 64);
+         phi->def.divergent = nif->condition.ssa->divergent ||
+                              addr[0]->divergent || addr[1]->divergent;
+         nir_builder_instr_insert(b, &phi->instr);
+         load_addr = &phi->def;
+      }
 
       qsort(sorted, count, sizeof(*sorted), compare_words);
 
@@ -549,14 +632,18 @@ opt_merge(nir_builder *b, nir_if *nif, struct util_dynarray *words,
          for (end = i + 1; end < count; ++end) {
             const struct loaded_word *prev = &sorted[end - 1]->side[1];
             const struct loaded_word *next = &sorted[end]->side[1];
+            const bool same_orig_load =
+               sorted[end]->side[0].load == sorted[i]->side[0].load &&
+               sorted[end]->side[1].load == sorted[i]->side[1].load;
             if (sorted[end]->target != sorted[i]->target ||
                 next->load->def.bit_size != first->load->def.bit_size ||
                 (next->offset_B - first->offset_B) % size_B != 0 ||
-                next->offset_B - prev->offset_B > size_B ||
+                (!same_orig_load && next->offset_B - prev->offset_B > size_B) ||
                 next->offset_B - first->offset_B >= 4 * size_B)
                break;
          }
-         load_words(b, &phi->def, &sorted[i], end - i, ref, origin_B);
+         load_words(b, load_addr, load_index, load_raw_flags, load_sign_extend,
+                    &sorted[i], end - i, ref, origin_B);
       }
       progress = true;
    }
@@ -616,7 +703,9 @@ agx_nir_opt_phi_loads(nir_shader *shader)
    nir_foreach_function_impl(impl, shader) {
       bool impl_progress = false;
       nir_builder b = nir_builder_create(impl);
-      nir_metadata_require(impl, nir_metadata_control_flow);
+      nir_metadata_require(impl, nir_metadata_control_flow |
+                                    nir_metadata_dominance |
+                                    nir_metadata_dominance_lca);
       nir_index_instrs(impl);
 
       nir_foreach_block(block, impl) {

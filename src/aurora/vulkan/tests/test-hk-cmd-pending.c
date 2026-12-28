@@ -253,6 +253,65 @@ test_lost_quarantine(enum agx_chip chip, bool vm_status_loss)
 }
 
 static void
+test_lost_post_loss_recording_recycled(bool vm_status_loss)
+{
+   struct hk_device dev;
+   struct hk_cmd_pool pool;
+   struct hk_cmd_buffer cmd;
+   init_test_device(&dev, AGX_CHIP_G17S);
+   init_test_pool(&pool, &dev);
+   init_test_cmd(&cmd, &pool);
+
+   int32_t vm_error = -EIO;
+   if (vm_status_loss)
+      dev.vm_status_mirror.word = &vm_error;
+   else
+      p_atomic_set(&dev.vk._lost.lost, 1);
+
+   cmd.recorded_while_lost = true;
+
+   struct agx_bo backing = { .refcnt = 2 };
+   struct hk_cmd_bo *bo = calloc(1, sizeof(*bo));
+   assert(bo);
+   bo->bo = &backing;
+   list_addtail(&bo->link, &cmd.uploader.main.bos);
+
+   struct hk_vdm_allocation vdm = {0}, ioto = {0};
+   list_addtail(&vdm.link, &cmd.vdm_allocations);
+   cmd.ioto.span = &ioto;
+
+   struct agx_bo large = { .refcnt = 2 };
+   struct agx_bo *large_ptr = &large;
+   util_dynarray_append(&cmd.large_bos, large_ptr);
+
+   hk_cmd_pending_retain_lost(&dev, &cmd);
+
+   assert(list_is_empty(&dev.cmd_lost_bos));
+   assert(list_is_empty(&dev.cmd_lost_spans));
+   assert(list_is_empty(&dev.cmd_lost_large_bos));
+   assert(!list_is_empty(&cmd.uploader.main.bos));
+   assert(!list_is_empty(&cmd.vdm_allocations));
+   assert(cmd.ioto.span == &ioto);
+   assert(p_atomic_read(&large.refcnt) == 2);
+
+   hk_cmd_pool_free_bo_list(&pool, HK_CMD_BO_MAIN, &cmd.uploader.main.bos);
+   assert(pool.num_free_bos[HK_CMD_BO_MAIN] == 1);
+   struct hk_cmd_bo *reused = NULL;
+   assert(hk_cmd_pool_alloc_bo(&pool, HK_CMD_BO_MAIN, &reused) == VK_SUCCESS);
+   assert(reused == bo);
+
+   list_del(&vdm.link);
+   cmd.ioto.span = NULL;
+   hk_cmd_buffer_release_bos(&cmd, &dev.dev);
+   assert(p_atomic_read(&large.refcnt) == 1);
+   util_dynarray_fini(&cmd.large_bos);
+   free(bo);
+   hk_cmd_pending_finish(&dev);
+   simple_mtx_destroy(&dev.cmd_pending_lock);
+   simple_mtx_destroy(&dev.dev.bo_map_lock);
+}
+
+static void
 test_vm_status_mirror_fast_reap(void)
 {
    /* Case 1: clean vm_status_mirror + reached signalled_value reaps a
@@ -454,6 +513,8 @@ main(void)
    test_retained_set_growth();
    test_lost_quarantine(AGX_CHIP_G17S, false);
    test_lost_quarantine(AGX_CHIP_G16G, true);
+   test_lost_post_loss_recording_recycled(false);
+   test_lost_post_loss_recording_recycled(true);
    test_vm_status_mirror_fast_reap();
    puts("hk_cmd_pending: ok");
    return 0;

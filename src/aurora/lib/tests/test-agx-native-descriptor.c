@@ -595,6 +595,60 @@ test_texture_mode_compression_bounds(void)
 }
 
 static void
+test_texture_gen10_image_mode_alignment(void)
+{
+   struct agx_native_texture_descriptor out;
+   struct AGX_TEXTURE t = make_valid_base_texture();
+   const uint64_t base_addr = UINT64_C(0x10000080000);
+
+   /* Gen10 Image mode occupies bits 64..65, overlapping Address (address >> 4).
+    * Any non-NORMAL mode requires 64-byte alignment; 16/32/48-byte offsets
+    * must fail closed instead of silently corrupting the address/mode bits. */
+   const enum agx_image_mode modes[] = {
+      (enum agx_image_mode)1,
+      (enum agx_image_mode)2,
+      AGX_IMAGE_MODE_SPARSE,
+   };
+   for (unsigned m = 0; m < ARRAY_SIZE(modes); ++m) {
+      t.mode = modes[m];
+      for (uint64_t off = 0x10; off < 0x40; off += 0x10) {
+         t.address = base_addr + off;
+         assert(!agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+      }
+
+      /* 64-byte aligned address succeeds and preserves both address and mode.
+       * Bits 64..65 carry image_mode while bits 66..107 carry address[47:6]. */
+      t.address = base_addr + 0x40;
+      assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+      struct AGX_TEXTURE_GEN10 decoded10;
+      assert(AGX_TEXTURE_GEN10_unpack(NULL, (const uint8_t *)out.opaque,
+                                      &decoded10));
+      assert(decoded10.image_mode_enable);
+      const unsigned expected_mode =
+         modes[m] == AGX_IMAGE_MODE_SPARSE ? 1u : (unsigned)modes[m];
+      assert(decoded10.image_mode == expected_mode);
+      assert((decoded10.address & ~UINT64_C(0x3f)) == base_addr + 0x40);
+      assert(decoded10.address ==
+             ((base_addr + 0x40) | ((uint64_t)expected_mode << 4)));
+   }
+
+   /* Gen10 NORMAL mode and Gen9 sparse mode still accept 16-byte alignment. */
+   for (uint64_t off = 0x10; off < 0x40; off += 0x10) {
+      t.address = base_addr + off;
+      t.mode = AGX_IMAGE_MODE_NORMAL;
+      assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_10, &out, &t));
+      struct AGX_TEXTURE_GEN10 decoded10;
+      assert(AGX_TEXTURE_GEN10_unpack(NULL, (const uint8_t *)out.opaque,
+                                      &decoded10));
+      assert(!decoded10.image_mode_enable);
+      assert(decoded10.address == base_addr + off);
+
+      t.mode = AGX_IMAGE_MODE_SPARSE;
+      assert(agx_pack_native_texture(AGX_DESCRIPTOR_GENERATION_9, &out, &t));
+   }
+}
+
+static void
 test_texture_compressed_contract(void)
 {
    struct agx_native_texture_descriptor out;
@@ -965,6 +1019,8 @@ main(int argc, char **argv)
       test_texture_level_bounds();
    if (!only || strcmp(only, "mode_compression_bounds") == 0)
       test_texture_mode_compression_bounds();
+   if (!only || strcmp(only, "gen10_image_mode_alignment") == 0)
+      test_texture_gen10_image_mode_alignment();
    if (!only || strcmp(only, "compressed_contract") == 0)
       test_texture_compressed_contract();
    if (!only || strcmp(only, "texture_enum_agx2_bounds") == 0)

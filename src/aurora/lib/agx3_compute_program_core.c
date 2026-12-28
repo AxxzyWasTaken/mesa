@@ -377,9 +377,10 @@ agx3_hal300_native_indirect_append(const struct agx3_compute_program *program,
 }
 
 bool
-agx3_g17g_native_indirect_compute_launch_append(
+agx3_g17g_native_indirect_compute_launch_append_ex(
    const struct agx3_compute_program *program, uint64_t grid_va,
-   uint8_t barrier_flags, struct agx3_compute_dispatch_sink *sink)
+   uint8_t barrier_flags, bool flush_memory,
+   struct agx3_compute_dispatch_sink *sink)
 {
    if (!program || !agx_chip_m5_paths(program->chip) ||
        !program->g17g_native_compute_live_bound)
@@ -387,13 +388,22 @@ agx3_g17g_native_indirect_compute_launch_append(
 
    return agx3_hal300_native_indirect_append(
       program, AGX3_G17G_NATIVE_INDIRECT_LOCAL_MODE, grid_va, NULL,
-      barrier_flags, false, sink);
+      barrier_flags, flush_memory, sink);
 }
 
 bool
-agx3_g17g_native_indirect_groups_compute_launch_append(
+agx3_g17g_native_indirect_compute_launch_append(
+   const struct agx3_compute_program *program, uint64_t grid_va,
+   uint8_t barrier_flags, struct agx3_compute_dispatch_sink *sink)
+{
+   return agx3_g17g_native_indirect_compute_launch_append_ex(
+      program, grid_va, barrier_flags, false, sink);
+}
+
+bool
+agx3_g17g_native_indirect_groups_compute_launch_append_ex(
    const struct agx3_compute_program *program, uint64_t groups_va,
-   const uint32_t local_size[3], uint8_t barrier_flags,
+   const uint32_t local_size[3], uint8_t barrier_flags, bool flush_memory,
    struct agx3_compute_dispatch_sink *sink)
 {
    if (!program || !local_size || !agx_chip_m5_paths(program->chip) ||
@@ -402,7 +412,17 @@ agx3_g17g_native_indirect_groups_compute_launch_append(
 
    return agx3_hal300_native_indirect_append(
       program, AGX3_G17G_NATIVE_INDIRECT_GROUPS_MODE, groups_va, local_size,
-      barrier_flags, false, sink);
+      barrier_flags, flush_memory, sink);
+}
+
+bool
+agx3_g17g_native_indirect_groups_compute_launch_append(
+   const struct agx3_compute_program *program, uint64_t groups_va,
+   const uint32_t local_size[3], uint8_t barrier_flags,
+   struct agx3_compute_dispatch_sink *sink)
+{
+   return agx3_g17g_native_indirect_groups_compute_launch_append_ex(
+      program, groups_va, local_size, barrier_flags, false, sink);
 }
 
 /* M5 indirect groups retain the direct program header and append local

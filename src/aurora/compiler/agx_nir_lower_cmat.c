@@ -847,6 +847,10 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
       bool store = intr->intrinsic == nir_intrinsic_cmat_store;
       struct glsl_cmat_description desc = matrix_desc(intr->src[store ? 1 : 0]);
       nir_deref_instr *mem_ptr = nir_src_as_deref(intr->src[store ? 0 : 1]);
+      nir_variable *mem_var = nir_deref_instr_get_variable(mem_ptr);
+      const enum gl_access_qualifier access =
+         nir_intrinsic_access(intr) |
+         (mem_var ? (enum gl_access_qualifier)mem_var->data.access : 0);
       const bool ssbo_robust =
          robust_ssbo && nir_deref_mode_is(mem_ptr, nir_var_mem_ssbo);
       nir_def *data = store ? load_matrix(b, intr->src[1]) : NULL;
@@ -913,7 +917,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
             ptr = nir_build_deref_cast_with_alignment(
                b, &ptr->def, ptr->modes, glsl_vector_type(GLSL_TYPE_UINT, 4),
                0, 4, 0);
-            nir_def *words = nir_load_deref(b, ptr);
+            nir_def *words = nir_load_deref_with_access(b, ptr, access);
             /* A select of a half per element, never a shift of the word. */
             nir_def *odd = nir_ine_imm(b, nir_iand_imm(b, col, 1), 0);
             for (unsigned e = 0; e < 4; ++e) {
@@ -941,7 +945,7 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
                ptr = nir_build_deref_cast_with_alignment(
                   b, &ptr->def, ptr->modes,
                   glsl_vector_type(desc.element_type, 4), 0, bytes, 0);
-               nir_def *loaded = nir_load_deref(b, ptr);
+               nir_def *loaded = nir_load_deref_with_access(b, ptr, access);
                values[i + half * 2] = nir_channel(b, loaded, half);
                values[i + half * 2 + 1] = nir_channel(b, loaded, half + 2);
             }
@@ -974,9 +978,10 @@ lower_matrix_instr(nir_builder *b, nir_instr *instr, struct hash_table *types,
             nir_def *channels[4];
             for (unsigned j = 0; j < width; ++j)
                channels[j] = nir_channel(b, data, i + j * component_step);
-            nir_store_deref(b, ptr, nir_vec(b, channels, width), ~0);
+            nir_store_deref_with_access(b, ptr, nir_vec(b, channels, width),
+                                        ~0, access);
          } else {
-            nir_def *loaded = nir_load_deref(b, ptr);
+            nir_def *loaded = nir_load_deref_with_access(b, ptr, access);
             if (word)
                loaded = nir_unpack_32_4x8(b, loaded);
             for (unsigned j = 0; j < width; ++j)
@@ -1828,9 +1833,13 @@ agx_nir_lower_cmat_calls(nir_shader *nir, bool use_tiled16)
    struct set *live = _mesa_pointer_set_create(NULL);
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
-         if (instr->type == nir_instr_type_cmat_call &&
-             nir_instr_as_cmat_call(instr)->callee)
-            _mesa_set_add(live, nir_instr_as_cmat_call(instr)->callee);
+         if (instr->type == nir_instr_type_cmat_call) {
+            nir_cmat_call_instr *call = nir_instr_as_cmat_call(instr);
+            if (call->callee)
+               _mesa_set_add(live, call->callee);
+            if (call->decode_vec_fn)
+               _mesa_set_add(live, call->decode_vec_fn);
+         }
       }
    }
    nir_foreach_function_safe(func, nir) {
@@ -2066,20 +2075,20 @@ clamp_skip_value(nir_builder *b, struct nir_calc_tensor_info *info,
  */
 static nir_def *
 load_unless(nir_builder *b, nir_deref_instr *d, nir_def *skip,
-            nir_def *skipped)
+            nir_def *skipped, enum gl_access_qualifier access)
 {
    if (!skip)
-      return nir_load_deref(b, d);
+      return nir_load_deref_with_access(b, d, access);
    if (nir_deref_mode_is(d, nir_var_mem_global)) {
       unsigned bytes = skipped->bit_size / 8;
       nir_def *addr = nir_bcsel(b, skip, nir_imm_int64(b, AGX_ZERO_PAGE_ADDRESS),
                                 global_address(b, d));
       d = nir_build_deref_cast_with_alignment(b, addr, nir_var_mem_global,
                                               d->type, 0, bytes, 0);
-      return nir_bcsel(b, skip, skipped, nir_load_deref(b, d));
+      return nir_bcsel(b, skip, skipped, nir_load_deref_with_access(b, d, access));
    }
    nir_if *nif = nir_push_if(b, nir_inot(b, skip));
-   nir_def *v = nir_load_deref(b, d);
+   nir_def *v = nir_load_deref_with_access(b, d, access);
    nir_pop_if(b, nif);
    return nir_if_phi(b, v, skipped);
 }
@@ -2162,7 +2171,7 @@ struct tensor_items {
    unsigned count, per_piece;
    unsigned dy[TENSOR_MAX_ELEMENTS], dx[TENSOR_MAX_ELEMENTS];
    unsigned min_dx, max_dx, max_dy;
-   nir_def *y0, *x0;
+   nir_def *y0, *x0, *x_even;
    /* An A operand's lane holds every other column from an odd or an even
     * one: 1 if x0 is the odd one, for loads that begin at the even one.
     */
@@ -2220,6 +2229,19 @@ tensor_items(nir_builder *b, struct nir_calc_tensor_info *info,
                      fast->transposed ? row : col);
    it->parity = !tiled16 && a && !fast->transposed && desc.rows == 16
                    ? nir_iand_imm(b, c0, 1) : NULL;
+   if (it->parity) {
+      nir_def *col_even =
+         pieces > 1
+            ? nir_iadd_imm(b, nir_ishl_imm(b, nir_iand_imm(b, lane, 1), 5),
+                           64 * group)
+            : nir_iadd_imm(b, nir_ishl_imm(b, nir_iand_imm(b, lane, 1), 3),
+                           fast->col_offset);
+      if (wg_col_off)
+         col_even = nir_iadd(b, col_even, wg_col_off);
+      it->x_even = nir_iadd(b, nir_channel(b, info->offsets, 1), col_even);
+   } else {
+      it->x_even = it->x0;
+   }
 }
 
 /* A run: the lane's unread elements of one tensor row within four columns of
@@ -2333,13 +2355,14 @@ rows_unwrapped(nir_builder *b, struct tensor_items *it, nir_def *stride,
 static void
 load_each(nir_builder *b, struct tensor_items *it, nir_def *stride,
           nir_deref_instr *ptr, struct glsl_cmat_description desc,
-          nir_def **values)
+          enum gl_access_qualifier access, nir_def **values)
 {
    for (unsigned i = 0; i < it->count; ++i) {
       nir_def *y = nir_iadd_imm(b, it->y0, it->dy[i]);
       nir_def *x = nir_iadd_imm(b, it->x0, it->dx[i]);
       nir_def *idx = nir_iadd(b, nir_imul(b, y, stride), x);
-      values[i] = nir_load_deref(b, tensor_elements(b, ptr, desc, idx, 1));
+      values[i] = nir_load_deref_with_access(
+         b, tensor_elements(b, ptr, desc, idx, 1), access);
    }
 }
 
@@ -2347,7 +2370,7 @@ load_each(nir_builder *b, struct tensor_items *it, nir_def *stride,
 static void
 load_runs(nir_builder *b, struct tensor_items *it, nir_def *stride,
           nir_deref_instr *ptr, struct glsl_cmat_description desc,
-          nir_def **values)
+          enum gl_access_qualifier access, nir_def **values)
 {
    uint32_t done = 0;
    unsigned members[4], places[4], start, width;
@@ -2360,7 +2383,8 @@ load_runs(nir_builder *b, struct tensor_items *it, nir_def *stride,
       nir_def *y = nir_iadd_imm(b, it->y0, it->dy[first]);
       nir_def *idx = nir_iadd(b, nir_imul(b, y, stride),
                               nir_iadd_imm(b, it->x0, start));
-      nir_def *v = nir_load_deref(b, tensor_elements(b, ptr, desc, idx, width));
+      nir_def *v = nir_load_deref_with_access(
+         b, tensor_elements(b, ptr, desc, idx, width), access);
       for (unsigned i = 0; i < n; ++i)
          values[members[i]] = nir_channel(b, v, places[i]);
    }
@@ -2372,7 +2396,8 @@ load_runs(nir_builder *b, struct tensor_items *it, nir_def *stride,
  */
 static void
 load_vectors(nir_builder *b, struct tensor_items *it, nir_def *stride,
-             nir_deref_instr *ptr, nir_def **values)
+             nir_deref_instr *ptr, enum gl_access_qualifier access,
+             nir_def **values)
 {
    nir_def *x = it->parity ? nir_isub(b, it->x0, it->parity) : it->x0;
    nir_def *shift = it->parity ? nir_ishl_imm(b, it->parity, 4) : NULL;
@@ -2393,7 +2418,7 @@ load_vectors(nir_builder *b, struct tensor_items *it, nir_def *stride,
       d = nir_build_deref_cast_with_alignment(b, &d->def, d->modes,
                                               glsl_vector_type(GLSL_TYPE_UINT, 4),
                                               0, 4, 0);
-      words[vectors] = nir_load_deref(b, d);
+      words[vectors] = nir_load_deref_with_access(b, d, access);
       for (unsigned i = first; i < it->count; ++i) {
          if (it->dy[i] == it->dy[first] && it->dx[i] / 8 == v) {
             done |= BITFIELD_BIT(i);
@@ -2430,7 +2455,7 @@ static void
 tensor_fast_load(nir_builder *b, struct nir_calc_tensor_info *info,
                  struct tensor_fast *fast, nir_deref_instr *ptr,
                  struct glsl_cmat_description desc, struct tensor_items *it,
-                 nir_def **values)
+                 enum gl_access_qualifier access, nir_def **values)
 {
    unsigned bits = glsl_base_type_bit_size(desc.element_type);
    bool checked = info->clamp_mode != NIR_TENSOR_CLAMP_UNDEFINED;
@@ -2496,9 +2521,9 @@ tensor_fast_load(nir_builder *b, struct nir_calc_tensor_info *info,
    nir_def *fast_values[TENSOR_MAX_ELEMENTS], *other_values[TENSOR_MAX_ELEMENTS];
    nir_if *nif = nir_push_if(b, fast_ok);
    if (wide)
-      load_vectors(b, &read, stride, tensor, fast_values);
+      load_vectors(b, &read, stride, tensor, access, fast_values);
    else
-      load_runs(b, &read, stride, tensor, desc, fast_values);
+      load_runs(b, &read, stride, tensor, desc, access, fast_values);
    if (rows_out) {
       nir_def *replace = nir_iand(b, rows_out, nir_ine_imm(b, info->clamp_value, 0));
       for (unsigned i = 0; i < it->count; ++i) {
@@ -2511,14 +2536,14 @@ tensor_fast_load(nir_builder *b, struct nir_calc_tensor_info *info,
       /* Rows not 4-byte aligned, or indices that wrap within a vector. */
       nir_def *run_values[TENSOR_MAX_ELEMENTS];
       nir_if *runs = nir_push_if(b, rows_unwrapped(b, it, fast->stride, false));
-      load_runs(b, it, fast->stride, ptr, desc, run_values);
+      load_runs(b, it, fast->stride, ptr, desc, access, run_values);
       nir_push_else(b, runs);
-      load_each(b, it, fast->stride, ptr, desc, other_values);
+      load_each(b, it, fast->stride, ptr, desc, access, other_values);
       nir_pop_if(b, runs);
       for (unsigned i = 0; i < it->count; ++i)
          other_values[i] = nir_if_phi(b, run_values[i], other_values[i]);
    } else if (!checked) {
-      load_each(b, it, fast->stride, ptr, desc, other_values);
+      load_each(b, it, fast->stride, ptr, desc, access, other_values);
    } else {
       for (unsigned i = 0; i < it->count; ++i) {
          nir_def *y = nir_iadd_imm(b, it->y0, it->dy[i]);
@@ -2531,7 +2556,7 @@ tensor_fast_load(nir_builder *b, struct nir_calc_tensor_info *info,
             b, ptr, desc, nir_iadd(b, nir_imul(b, cy, fast->stride), cx), 1);
          other_values[i] = load_unless(
             b, d, clamp_skip(b, info, in, fast->dim0, fast->dim1),
-            clamp_skip_value(b, info, bits));
+            clamp_skip_value(b, info, bits), access);
       }
    }
    nir_pop_if(b, nif);
@@ -2547,7 +2572,7 @@ static void
 tensor_fast_store(nir_builder *b, struct nir_calc_tensor_info *info,
                   struct tensor_fast *fast, nir_deref_instr *ptr,
                   struct glsl_cmat_description desc, struct tensor_items *it,
-                  nir_def **values)
+                  enum gl_access_qualifier access, nir_def **values)
 {
    unsigned bits = glsl_base_type_bit_size(desc.element_type);
    bool checked = info->clamp_mode != NIR_TENSOR_CLAMP_UNDEFINED;
@@ -2581,7 +2606,8 @@ tensor_fast_store(nir_builder *b, struct nir_calc_tensor_info *info,
          channels[places[i]] = values[members[i]];
          mask |= BITFIELD_BIT(places[i]);
       }
-      nir_store_deref(b, d, nir_vec(b, channels, width), mask);
+      nir_store_deref_with_access(b, d, nir_vec(b, channels, width), mask,
+                                  access);
    }
 
    nir_push_else(b, edge);
@@ -2595,7 +2621,7 @@ tensor_fast_store(nir_builder *b, struct nir_calc_tensor_info *info,
       }
       nir_deref_instr *d = tensor_elements(
          b, ptr, desc, nir_iadd(b, nir_imul(b, y, fast->stride), x), 1);
-      nir_store_deref(b, d, values[i], 1);
+      nir_store_deref_with_access(b, d, values[i], 1, access);
       if (checked)
          nir_pop_if(b, in);
    }
@@ -2633,11 +2659,16 @@ decode_element(nir_builder *b, nir_function *fn, nir_deref_instr *param,
                nir_deref_instr *ptr, nir_def *idx, nir_def **block,
                nir_def **at)
 {
+   unsigned stride = fn->cmat_decode_stride;
+   if (!stride && param)
+      stride = glsl_get_explicit_size(param->type, true);
+
    nir_def *block_ptr;
-   if (param) {
+   if (stride) {
+      const struct glsl_type *type =
+         param ? param->type : glsl_uint8_t_type();
       nir_deref_instr *d = nir_build_deref_cast(
-         b, &ptr->def, ptr->modes, param->type,
-         glsl_get_explicit_size(param->type, true));
+         b, &ptr->def, ptr->modes, type, stride);
       d = nir_build_deref_ptr_as_array(b, d, nir_u2uN(b, idx, ptr->def.bit_size));
       block_ptr = &d->def;
    } else {
@@ -2659,6 +2690,388 @@ decode_element(nir_builder *b, nir_function *fn, nir_deref_instr *param,
    return nir_load_deref(b, out_deref);
 }
 
+struct decode_vec_group {
+   unsigned dy;
+   unsigned start_dx;
+   unsigned members[8];
+};
+
+/* Partition the lane's elements into groups covered by DecodeVectorFunc of
+ * width vec_width along the tensor's inner dimension. Without parity, each
+ * group is vec_width consecutive columns; with parity (A operands on 16x16
+ * GEMM where lanes l and l^8 hold interleaved even/odd columns), each lane's
+ * group is vec_width even-strided columns paired with l^8 over 2*vec_width
+ * consecutive columns. Returns 0 if the lane's elements do not partition so.
+ */
+static unsigned
+build_decode_vec_groups(const struct tensor_items *it, unsigned vec_width,
+                        struct decode_vec_group *groups)
+{
+   if (it->parity && vec_width != 2 && vec_width != 4)
+      return 0;
+   if (it->count % vec_width != 0)
+      return 0;
+
+   unsigned step = it->parity ? 2 : 1;
+   unsigned span = step * vec_width;
+   uint32_t done = 0;
+   unsigned count = 0;
+
+   for (unsigned first = 0; first < it->count; ++first) {
+      if (done & BITFIELD_BIT(first))
+         continue;
+
+      unsigned dy = it->dy[first];
+      unsigned start = it->dx[first];
+      for (unsigned i = first + 1; i < it->count; ++i) {
+         if (!(done & BITFIELD_BIT(i)) && it->dy[i] == dy)
+            start = MIN2(start, it->dx[i]);
+      }
+      if ((start - it->min_dx) % span != 0)
+         return 0;
+
+      struct decode_vec_group *g = &groups[count++];
+      g->dy = dy;
+      g->start_dx = start;
+      for (unsigned k = 0; k < vec_width; ++k) {
+         unsigned want = start + k * step;
+         bool found = false;
+         for (unsigned i = first; i < it->count; ++i) {
+            if (!(done & BITFIELD_BIT(i)) && it->dy[i] == dy &&
+                it->dx[i] == want) {
+               done |= BITFIELD_BIT(i);
+               g->members[k] = i;
+               found = true;
+               break;
+            }
+         }
+         if (!found)
+            return 0;
+      }
+   }
+   return count;
+}
+
+static void
+decode_vec_group_emit(nir_builder *b, nir_function *vec_fn,
+                      nir_deref_instr *vec_param, nir_deref_instr *ptr,
+                      const struct tensor_items *it, unsigned vec_width,
+                      const struct decode_vec_group *g, nir_def *idx,
+                      nir_def *by, nir_def *bx, nir_def *ay, nir_def *ix,
+                      nir_def **out_vals)
+{
+   nir_def *block[2] = {by, bx};
+   nir_def *ax = nir_iadd_imm(b, ix, g->start_dx - it->min_dx);
+   if (it->parity)
+      ax = nir_iadd(b, ax, nir_ishl_imm(b, it->parity, util_logbase2(vec_width)));
+   nir_def *at[2] = {ay, ax};
+   nir_def *v = decode_element(b, vec_fn, vec_param, ptr, idx, block, at);
+
+   if (!it->parity) {
+      for (unsigned k = 0; k < vec_width; ++k)
+         out_vals[g->members[k]] = nir_channel(b, v, k);
+      return;
+   }
+
+   /* Even lane (l) decoded [g .. g+V-1] and odd lane (l^8) decoded
+    * [g+V .. g+2V-1]. Exchange the interleaved half so l holds even offsets
+    * and l^8 holds odd offsets.
+    */
+   unsigned half = vec_width / 2;
+   nir_def *is_odd = nir_ine_imm(b, it->parity, 0);
+   nir_def *keep[2], *send[2], *recv[2];
+   for (unsigned k = 0; k < half; ++k) {
+      nir_def *ev = nir_channel(b, v, 2 * k);
+      nir_def *od = nir_channel(b, v, 2 * k + 1);
+      keep[k] = nir_bcsel(b, is_odd, od, ev);
+      send[k] = nir_bcsel(b, is_odd, ev, od);
+   }
+   shuffle_xor_values(b, send, recv, half, 8);
+   for (unsigned k = 0; k < half; ++k) {
+      out_vals[g->members[k]] = nir_bcsel(b, is_odd, recv[k], keep[k]);
+      out_vals[g->members[half + k]] = nir_bcsel(b, is_odd, keep[k], recv[k]);
+   }
+}
+
+static bool
+eval_const_u32(nir_def *def, unsigned comp, uint32_t *out, unsigned depth)
+{
+   if (depth >= 8 || def->bit_size != 32)
+      return false;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const) {
+      *out = nir_instr_as_load_const(instr)->value[comp].u32;
+      return true;
+   }
+   if (instr->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      if (alu->op == nir_op_mov)
+         return eval_const_u32(alu->src[0].src.ssa, alu->src[0].swizzle[comp],
+                               out, depth + 1);
+      if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
+          alu->op == nir_op_vec4)
+         return eval_const_u32(alu->src[comp].src.ssa, alu->src[comp].swizzle[0],
+                               out, depth + 1);
+   }
+   return false;
+}
+
+/* Sound lower bound on trailing zero bits of component `comp` of a 32-bit
+ * NIR value (guaranteed divisible by 2^ret mod 2^32). Walks arithmetic and
+ * loop phis (via greatest fixed point on monotone trailing-zero-preserving
+ * ops) so statically aligned tile/block offsets fold away scalar fallbacks.
+ */
+static unsigned
+known_zero_low_bits_rec(nir_def *def, unsigned comp, nir_def **vis,
+                        unsigned nvis, unsigned depth)
+{
+   if (def->bit_size != 32 || depth >= 16)
+      return 0;
+
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type == nir_instr_type_load_const) {
+      uint32_t v = nir_instr_as_load_const(instr)->value[comp].u32;
+      return v ? (unsigned)(ffs(v) - 1) : 32;
+   }
+
+   if (instr->type == nir_instr_type_phi) {
+      if (comp != 0 || def->num_components != 1)
+         return 0;
+      for (unsigned i = 0; i < nvis; ++i) {
+         if (vis[i] == def)
+            return 32;
+      }
+      if (nvis >= 16)
+         return 0;
+      vis[nvis] = def;
+      unsigned tz = 32;
+      nir_phi_instr *phi = nir_instr_as_phi(instr);
+      nir_foreach_phi_src(src, phi) {
+         tz = MIN2(tz, known_zero_low_bits_rec(src->src.ssa, 0, vis, nvis + 1,
+                                               depth + 1));
+         if (tz == 0)
+            break;
+      }
+      return tz;
+   }
+
+   if (instr->type != nir_instr_type_alu)
+      return 0;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   switch (alu->op) {
+   case nir_op_mov:
+      return known_zero_low_bits_rec(alu->src[0].src.ssa,
+                                     alu->src[0].swizzle[comp], vis, nvis,
+                                     depth + 1);
+   case nir_op_vec2:
+   case nir_op_vec3:
+   case nir_op_vec4:
+      return known_zero_low_bits_rec(alu->src[comp].src.ssa,
+                                     alu->src[comp].swizzle[0], vis, nvis,
+                                     depth + 1);
+   case nir_op_iadd:
+   case nir_op_isub:
+   case nir_op_ior:
+   case nir_op_ixor: {
+      unsigned a = known_zero_low_bits_rec(alu->src[0].src.ssa,
+                                           alu->src[0].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      if (a == 0)
+         return 0;
+      unsigned b = known_zero_low_bits_rec(alu->src[1].src.ssa,
+                                           alu->src[1].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      return MIN2(a, b);
+   }
+   case nir_op_iand: {
+      unsigned a = known_zero_low_bits_rec(alu->src[0].src.ssa,
+                                           alu->src[0].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      unsigned b = known_zero_low_bits_rec(alu->src[1].src.ssa,
+                                           alu->src[1].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      if (a > 0 && nir_src_is_const(alu->src[1].src)) {
+         uint32_t m = nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[comp]);
+         uint32_t low = a >= 32 ? ~0u : BITFIELD_MASK(a);
+         if ((m & ~low) == 0)
+            return 32;
+      }
+      if (b > 0 && nir_src_is_const(alu->src[0].src)) {
+         uint32_t m = nir_src_comp_as_uint(alu->src[0].src, alu->src[0].swizzle[comp]);
+         uint32_t low = b >= 32 ? ~0u : BITFIELD_MASK(b);
+         if ((m & ~low) == 0)
+            return 32;
+      }
+      return MAX2(a, b);
+   }
+   case nir_op_ishl: {
+      unsigned a = known_zero_low_bits_rec(alu->src[0].src.ssa,
+                                           alu->src[0].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      if (nir_src_is_const(alu->src[1].src)) {
+         unsigned s = nir_src_comp_as_uint(alu->src[1].src, alu->src[1].swizzle[comp]) & 31;
+         return MIN2(32u, a + s);
+      }
+      return a;
+   }
+   case nir_op_umod: {
+      uint32_t m = 0;
+      if (eval_const_u32(alu->src[1].src.ssa, alu->src[1].swizzle[comp], &m, 0) &&
+          util_is_power_of_two_nonzero(m)) {
+         unsigned b_bits = util_logbase2(m);
+         unsigned a = known_zero_low_bits_rec(alu->src[0].src.ssa,
+                                              alu->src[0].swizzle[comp], vis,
+                                              nvis, depth + 1);
+         return a >= b_bits ? 32u : a;
+      }
+      return 0;
+   }
+   case nir_op_imul: {
+      unsigned a = known_zero_low_bits_rec(alu->src[0].src.ssa,
+                                           alu->src[0].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      unsigned b = known_zero_low_bits_rec(alu->src[1].src.ssa,
+                                           alu->src[1].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      return MIN2(32u, a + b);
+   }
+   case nir_op_bcsel: {
+      unsigned a = known_zero_low_bits_rec(alu->src[1].src.ssa,
+                                           alu->src[1].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      if (a == 0)
+         return 0;
+      unsigned b = known_zero_low_bits_rec(alu->src[2].src.ssa,
+                                           alu->src[2].swizzle[comp], vis, nvis,
+                                           depth + 1);
+      return MIN2(a, b);
+   }
+   default:
+      return 0;
+   }
+}
+
+static unsigned
+known_zero_low_bits(nir_def *def)
+{
+   nir_def *vis[16];
+   return known_zero_low_bits_rec(def, 0, vis, 0, 0);
+}
+
+static bool
+match_div_pow2(nir_def *def, unsigned comp, nir_def **base_out,
+               unsigned *shift_out)
+{
+   if (def->bit_size != 32)
+      return false;
+   nir_instr *instr = nir_def_instr(def);
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op == nir_op_mov)
+      return match_div_pow2(alu->src[0].src.ssa, alu->src[0].swizzle[comp],
+                            base_out, shift_out);
+   uint32_t c = 0;
+   if (alu->op == nir_op_udiv &&
+       alu->src[0].src.ssa->num_components == 1 &&
+       eval_const_u32(alu->src[1].src.ssa, alu->src[1].swizzle[comp], &c, 0) &&
+       util_is_power_of_two_nonzero(c)) {
+      *base_out = alu->src[0].src.ssa;
+      *shift_out = util_logbase2(c);
+      return true;
+   }
+   if (alu->op == nir_op_ushr &&
+       alu->src[0].src.ssa->num_components == 1 &&
+       eval_const_u32(alu->src[1].src.ssa, alu->src[1].swizzle[comp], &c, 0) &&
+       c < 32) {
+      *base_out = alu->src[0].src.ssa;
+      *shift_out = c;
+      return true;
+   }
+   return false;
+}
+
+static bool
+match_add_const(nir_def *sum, nir_def *target, uint32_t *delta_out)
+{
+   nir_instr *instr = nir_def_instr(sum);
+   if (instr->type != nir_instr_type_alu)
+      return false;
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   if (alu->op != nir_op_iadd)
+      return false;
+   for (unsigned i = 0; i < 2; ++i) {
+      if (alu->src[i].src.ssa == target &&
+          eval_const_u32(alu->src[1 - i].src.ssa, alu->src[1 - i].swizzle[0],
+                         delta_out, 0))
+         return true;
+   }
+   return false;
+}
+
+/* Fold same-block checks `udiv(x, 2^B) == udiv(x + delta, 2^B)` and
+ * zero-masked low-bit checks `iand(v, mask)` when `known_zero_low_bits`
+ * proves them constant, so dead scalar decode fallbacks are eliminated
+ * before decode functions are inlined.
+ */
+static bool
+fold_cmat_block_checks(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      if (!impl->function->is_entrypoint) {
+         nir_no_progress(impl);
+         continue;
+      }
+      bool impl_progress = false;
+      nir_builder b = nir_builder_create(impl);
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            if (alu->def.num_components != 1)
+               continue;
+            if (alu->op == nir_op_iand && alu->def.bit_size == 32) {
+               if (known_zero_low_bits(&alu->def) == 32) {
+                  b.cursor = nir_before_instr(instr);
+                  nir_def_replace(&alu->def, nir_imm_int(&b, 0));
+                  impl_progress = true;
+               }
+               continue;
+            }
+            if (alu->op != nir_op_ieq)
+               continue;
+            nir_def *a_base = NULL, *b_base = NULL;
+            unsigned a_shift = 0, b_shift = 0;
+            if (!match_div_pow2(alu->src[0].src.ssa, alu->src[0].swizzle[0],
+                                &a_base, &a_shift) ||
+                !match_div_pow2(alu->src[1].src.ssa, alu->src[1].swizzle[0],
+                                &b_base, &b_shift) ||
+                a_shift != b_shift || a_shift == 0)
+               continue;
+            nir_def *x = NULL;
+            uint32_t delta = 0;
+            if (match_add_const(b_base, a_base, &delta))
+               x = a_base;
+            else if (match_add_const(a_base, b_base, &delta))
+               x = b_base;
+            else
+               continue;
+            unsigned gran = MIN2(known_zero_low_bits(x), a_shift);
+            if ((uint64_t)delta < (1ull << gran)) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_replace(&alu->def, nir_imm_true(&b));
+               impl_progress = true;
+            }
+         }
+      }
+      progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
+   }
+   return progress;
+}
+
 /* The common case with a decode function: each element's block found
  * directly from its tensor coordinates, with no branch around its call.
  * When the lane's elements are inside the tensor and those of each tensor
@@ -2666,7 +3079,9 @@ decode_element(nir_builder *b, nir_function *fn, nir_deref_instr *param,
  * the decode function's loads of the block, and of what it finds by the
  * block's coordinates (a scale, say), are the same loads, which the optimizer
  * merges when the memory is read-only: with K paired, the eight elements of
- * a lane's column of a 64-deep group are one block of eight. Otherwise each
+ * a lane's column of a 64-deep group are one block of eight. When a vector
+ * decode function is supplied and the lane's elements partition into aligned
+ * vector groups, decode each group with one vector call. Otherwise each
  * element is clamped as the layout says and finds its own block.
  */
 static void
@@ -2676,27 +3091,112 @@ tensor_fast_decode(nir_builder *b, struct nir_calc_tensor_info *info,
                    nir_def **values)
 {
    nir_function *fn = info->decode_fnptr;
-   nir_deref_instr *param = decode_block_deref(fn->impl);
+   nir_deref_instr *param =
+      fn->cmat_decode_stride ? NULL : decode_block_deref(fn->impl);
    unsigned bits = glsl_base_type_bit_size(desc.element_type);
    bool checked = info->clamp_mode != NIR_TENSOR_CLAMP_UNDEFINED;
    nir_def *bs0 = nir_channel(b, info->block_sizes, 0);
    nir_def *bs1 = nir_channel(b, info->block_sizes, 1);
    nir_def *stride1 = nir_channel(b, info->strides, 1);
 
-   nir_def *x_first = nir_iadd_imm(b, it->x0, it->min_dx);
-   nir_def *x_last = nir_iadd_imm(b, it->x0, it->max_dx);
-   nir_def *bx = nir_udiv(b, x_first, bs1);
-   nir_def *shared = nir_ieq(b, bx, nir_udiv(b, x_last, bs1));
-   if (checked) {
-      shared = nir_iand(b, shared,
-                        coords_inside(b, it->y0, 0, it->max_dy, fast->dim0));
-      shared = nir_iand(b, shared,
-                        coords_inside(b, it->x0, it->min_dx, it->max_dx, fast->dim1));
+   nir_function *vec_fn = info->decode_vec_fnptr;
+   unsigned vec_width = 0;
+   struct decode_vec_group groups[TENSOR_MAX_ELEMENTS / 2];
+   unsigned num_groups = 0;
+   if (vec_fn) {
+      const struct glsl_type *vtype = glsl_get_bare_type(vec_fn->params[0].type);
+      unsigned vw = glsl_get_vector_elements(vtype);
+      if (vw >= 2 && vw <= 8 && util_is_power_of_two_nonzero(vw) &&
+          glsl_base_type_bit_size(glsl_get_base_type(vtype)) == bits) {
+         num_groups = build_decode_vec_groups(it, vw, groups);
+         if (num_groups)
+            vec_width = vw;
+      }
    }
 
    nir_def *shared_values[TENSOR_MAX_ELEMENTS], *own_values[TENSOR_MAX_ELEMENTS];
-   nir_if *nif = nir_push_if(b, shared);
-   {
+   nir_if *nif;
+   if (num_groups) {
+      nir_deref_instr *vec_param =
+         vec_fn->cmat_decode_stride ? NULL : decode_block_deref(vec_fn->impl);
+      nir_def *x_base = it->x_even;
+      unsigned lo_dx = it->min_dx;
+      unsigned hi_dx = it->parity ? (it->max_dx | 1u) : it->max_dx;
+      nir_def *x_first = lo_dx ? nir_iadd_imm(b, x_base, lo_dx) : x_base;
+      nir_def *x_last = nir_iadd_imm(b, x_first, hi_dx - lo_dx);
+      nir_def *bx = nir_udiv(b, x_first, bs1);
+      nir_def *ix = nir_umod(b, x_first, bs1);
+      nir_def *vec_ok = nir_iand(
+         b, nir_ieq(b, bx, nir_udiv(b, x_last, bs1)),
+         nir_iand(b, nir_ieq_imm(b, nir_iand_imm(b, bs1, vec_width - 1), 0),
+                  nir_ieq_imm(b, nir_iand_imm(b, ix, vec_width - 1), 0)));
+      if (checked) {
+         vec_ok = nir_iand(b, vec_ok,
+                           coords_inside(b, x_base, lo_dx, hi_dx, fast->dim1));
+      }
+
+      nif = nir_push_if(b, vec_ok);
+      uint32_t row_done = 0;
+      for (unsigned gi = 0; gi < num_groups; ++gi) {
+         if (row_done & BITFIELD_BIT(gi))
+            continue;
+         unsigned dy = groups[gi].dy;
+         nir_def *y = nir_iadd_imm(b, it->y0, dy);
+         nir_def *skip = NULL;
+         if (checked) {
+            nir_def *in_y = coord_inside(b, y, fast->dim0);
+            y = nir_bcsel(b, in_y, y,
+                          clamp_coord(b, info->clamp_mode, y, fast->dim0));
+            skip = clamp_skip(b, info, in_y, fast->dim0, fast->dim1);
+         }
+         nir_def *by = nir_udiv(b, y, bs0);
+         nir_def *ay = nir_umod(b, y, bs0);
+         nir_def *idx = nir_iadd(b, nir_imul(b, by, fast->stride),
+                                 nir_imul(b, bx, stride1));
+         if (skip) {
+            nir_def *skipped = clamp_skip_value(b, info, bits);
+            nir_def *row_vals[TENSOR_MAX_ELEMENTS] = {NULL};
+            nir_if *call_if = nir_push_if(b, nir_inot(b, skip));
+            for (unsigned gj = gi; gj < num_groups; ++gj) {
+               if (groups[gj].dy != dy)
+                  continue;
+               row_done |= BITFIELD_BIT(gj);
+               decode_vec_group_emit(b, vec_fn, vec_param, ptr, it, vec_width,
+                                     &groups[gj], idx, by, bx, ay, ix, row_vals);
+            }
+            nir_pop_if(b, call_if);
+            for (unsigned gj = gi; gj < num_groups; ++gj) {
+               if (groups[gj].dy != dy)
+                  continue;
+               for (unsigned k = 0; k < vec_width; ++k) {
+                  unsigned m = groups[gj].members[k];
+                  shared_values[m] = nir_if_phi(b, row_vals[m], skipped);
+               }
+            }
+         } else {
+            for (unsigned gj = gi; gj < num_groups; ++gj) {
+               if (groups[gj].dy != dy)
+                  continue;
+               row_done |= BITFIELD_BIT(gj);
+               decode_vec_group_emit(b, vec_fn, vec_param, ptr, it, vec_width,
+                                     &groups[gj], idx, by, bx, ay, ix,
+                                     shared_values);
+            }
+         }
+      }
+   } else {
+      nir_def *x_first = it->min_dx ? nir_iadd_imm(b, it->x0, it->min_dx) : it->x0;
+      nir_def *x_last = nir_iadd_imm(b, x_first, it->max_dx - it->min_dx);
+      nir_def *bx = nir_udiv(b, x_first, bs1);
+      nir_def *shared = nir_ieq(b, bx, nir_udiv(b, x_last, bs1));
+      if (checked) {
+         shared = nir_iand(b, shared,
+                           coords_inside(b, it->y0, 0, it->max_dy, fast->dim0));
+         shared = nir_iand(b, shared,
+                           coords_inside(b, it->x0, it->min_dx, it->max_dx, fast->dim1));
+      }
+
+      nif = nir_push_if(b, shared);
       nir_def *ix = nir_umod(b, x_first, bs1);
       for (unsigned i = 0; i < it->count; ++i) {
          nir_def *y = nir_iadd_imm(b, it->y0, it->dy[i]);
@@ -2748,9 +3248,9 @@ static void
 tensor_generic_access(nir_builder *b, struct nir_calc_tensor_info *info,
                       nir_deref_instr *ptr, nir_deref_instr *clip,
                       struct glsl_cmat_description desc, bool load,
-                      nir_def **values, unsigned count, bool paired,
-                      unsigned g, unsigned s, nir_def *wg_row_off,
-                      nir_def *wg_col_off)
+                      enum gl_access_qualifier access, nir_def **values,
+                      unsigned count, bool paired, unsigned g, unsigned s,
+                      nir_def *wg_row_off, nir_def *wg_col_off)
 {
    nir_def *lane = nir_load_subgroup_invocation(b);
    nir_def *r0 = matrix_row(b, lane, desc, 0), *c0 = matrix_col(b, lane, desc, 0);
@@ -2785,11 +3285,12 @@ tensor_generic_access(nir_builder *b, struct nir_calc_tensor_info *info,
          /* A decoded element is skipped by the common addressing. */
          if (!info->decode_fnptr) {
             v = load_unless(b, d, info->skip,
-                            info->skip ? nir_u2uN(b, info->skip_value, bits) : NULL);
+                            info->skip ? nir_u2uN(b, info->skip_value, bits) : NULL,
+                            access);
          }
       } else {
          nir_push_if(b, nir_inot(b, info->do_clamp));
-         nir_store_deref(b, d, values[e], 1);
+         nir_store_deref_with_access(b, d, values[e], 1, access);
          nir_pop_if(b, NULL);
       }
 
@@ -2821,6 +3322,11 @@ lower_tensor_calls(nir_builder *b, nir_cmat_call_instr **calls,
       clips[p] = load ? nir_src_as_deref(calls[p]->params[4]) : NULL;
    }
    nir_deref_instr *ptr = nir_src_as_deref(call->params[load ? 1 : 0]);
+   struct nir_cmat_tensor_load tl = nir_cmat_call_tensor_load_info(call);
+   nir_variable *mem_var = nir_deref_instr_get_variable(ptr);
+   const enum gl_access_qualifier access =
+      (enum gl_access_qualifier)tl.access |
+      (mem_var ? (enum gl_access_qualifier)mem_var->data.access : 0);
    struct glsl_cmat_description desc = *glsl_get_cmat_description(mats[0]->type);
    unsigned count = desc.rows * desc.cols / 32;
    unsigned bits = glsl_base_type_bit_size(desc.element_type);
@@ -2879,19 +3385,19 @@ lower_tensor_calls(nir_builder *b, nir_cmat_call_instr **calls,
       memcpy(slow_values, values, sizeof(values));
       nir_if *nif = nir_push_if(b, cond);
       if (!load)
-         tensor_fast_store(b, &info, &fast, ptr, desc, &it, fast_values);
+         tensor_fast_store(b, &info, &fast, ptr, desc, &it, access, fast_values);
       else if (info.decode_fnptr)
          tensor_fast_decode(b, &info, &fast, ptr, desc, &it, fast_values);
       else
-         tensor_fast_load(b, &info, &fast, ptr, desc, &it, fast_values);
+         tensor_fast_load(b, &info, &fast, ptr, desc, &it, access, fast_values);
       nir_push_else(b, nif);
       for (unsigned p = 0; p < pieces; ++p) {
          struct nir_calc_tensor_info piece_info = info;
          nir_calc_tensor_derefs_init(b, &piece_info, calls[p]);
          piece_paired(calls[p], desc, pairing, &g, &s);
          tensor_generic_access(b, &piece_info, ptr, clips[p], desc, load,
-                               slow_values + p * count, count, paired, g, s,
-                               wg_row_off, wg_col_off);
+                               access, slow_values + p * count, count, paired,
+                               g, s, wg_row_off, wg_col_off);
       }
       nir_pop_if(b, nif);
       if (load) {
@@ -2905,7 +3411,7 @@ lower_tensor_calls(nir_builder *b, nir_cmat_call_instr **calls,
             nir_calc_tensor_derefs_init(b, &piece_info, calls[p]);
          piece_paired(calls[p], desc, pairing, &g, &s);
          tensor_generic_access(b, &piece_info, ptr, clips[p], desc, load,
-                               values + p * count, count, paired, g, s,
+                               access, values + p * count, count, paired, g, s,
                                wg_row_off, wg_col_off);
       }
    }
@@ -2932,9 +3438,11 @@ function_is_called(nir_shader *nir, nir_function *func)
    nir_foreach_function_impl(impl, nir) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
-            if (instr->type == nir_instr_type_cmat_call &&
-                nir_instr_as_cmat_call(instr)->callee == func)
-               return true;
+            if (instr->type == nir_instr_type_cmat_call) {
+               nir_cmat_call_instr *call = nir_instr_as_cmat_call(instr);
+               if (call->callee == func || call->decode_vec_fn == func)
+                  return true;
+            }
          }
       }
    }
@@ -2948,7 +3456,7 @@ static bool
 same_tensor_load(nir_cmat_call_instr *a, nir_cmat_call_instr *b)
 {
    if (a->op != nir_cmat_call_op_tensor_load || b->op != a->op ||
-       a->callee != b->callee)
+       a->callee != b->callee || a->decode_vec_fn != b->decode_vec_fn)
       return false;
    for (unsigned i = 1; i <= 3; ++i) {
       if (a->params[i].ssa != b->params[i].ssa)
@@ -2958,6 +3466,7 @@ same_tensor_load(nir_cmat_call_instr *a, nir_cmat_call_instr *b)
    struct nir_cmat_tensor_load tb = nir_cmat_call_tensor_load_info(b);
    ta.split_row_index = tb.split_row_index = 0;
    ta.split_col_index = tb.split_col_index = 0;
+   ta.pad = tb.pad = 0;
    struct glsl_cmat_description da = nir_cmat_call_cmat_desc(a);
    struct glsl_cmat_description db = nir_cmat_call_cmat_desc(b);
    return !memcmp(&ta, &tb, sizeof(ta)) && !memcmp(&da, &db, sizeof(da));
@@ -3078,6 +3587,18 @@ agx_nir_lower_cmat_tensor(nir_shader *nir, bool pairing, unsigned wg_sg_m,
       return nir_no_progress(impl);
 
    nir_progress(true, impl, nir_metadata_none);
+
+   /* Lower tensor layout/view temporaries to SSA and fold statically-known
+    * layout/block-alignment guards so dead scalar decode fallbacks and
+    * generic paths are dropped before decode functions are inlined.
+    */
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   bool folded = false;
+   NIR_PASS(folded, nir, fold_cmat_block_checks);
+   if (folded)
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_dead_cf);
 
    /* Inline the decode functions' calls, then drop the functions no
     * cooperative matrix call refers to any more.
@@ -3250,7 +3771,8 @@ needs_16x16_pieces(nir_shader *nir)
  * 64 take K paired 64 deep (the tensor loads' comment).
  */
 bool
-agx_nir_lower_cmat_flexible(nir_shader *nir, bool *pairing, bool allow_pairing)
+agx_nir_lower_cmat_flexible(nir_shader *nir, bool *pairing, bool allow_pairing,
+                            bool robust_ssbo)
 {
    *pairing = false;
    if (nir->info.stage != MESA_SHADER_COMPUTE || !nir->info.cs.has_cooperative_matrix)
@@ -3279,6 +3801,7 @@ agx_nir_lower_cmat_flexible(nir_shader *nir, bool *pairing, bool allow_pairing)
       .m_gran = gran,
       .n_gran = gran,
       .k_gran = gran,
+      .robust_ssbo = robust_ssbo,
    };
    return nir_lower_cooperative_matrix_flexible_dimensions(nir, &args);
 }
@@ -3481,11 +4004,25 @@ wg_cross_use_needs_exchange(struct glsl_cmat_description dst,
 }
 
 static nir_deref_instr *
+wg_build_ssbo_byte_ptr(nir_builder *b, nir_deref_instr *addr_deref,
+                       enum glsl_base_type elem_type, nir_def *delta32)
+{
+   const struct glsl_type *scalar_type = glsl_scalar_type(elem_type);
+   unsigned elem_size = glsl_base_type_bit_size(elem_type) / 8;
+   nir_deref_instr *ptr = nir_build_deref_cast(
+      b, &addr_deref->def, addr_deref->modes, glsl_uint8_t_type(), 1);
+   ptr = nir_build_deref_ptr_as_array(b, ptr, delta32);
+   return nir_build_deref_cast_with_alignment(
+      b, &ptr->def, addr_deref->modes, scalar_type, elem_size, elem_size, 0);
+}
+
+static nir_deref_instr *
 wg_offset_cmat_ptr(nir_builder *b, nir_deref_instr *addr_deref,
                    enum glsl_base_type elem_type, nir_def *stride,
                    enum glsl_matrix_layout layout,
-                   nir_def *row_off, nir_def *col_off,
-                   nir_def **stride_out)
+                   nir_def *row_off, nir_def *col_off, bool robust_ssbo,
+                   nir_def **stride_out, nir_def **in_bounds_out,
+                   nir_def **delta32_out)
 {
    const struct glsl_type *scalar_type = glsl_scalar_type(elem_type);
    unsigned elem_size = glsl_base_type_bit_size(elem_type) / 8;
@@ -3497,19 +4034,76 @@ wg_offset_cmat_ptr(nir_builder *b, nir_deref_instr *addr_deref,
       else
          deref_bytes_size = elem_size;
    }
-   nir_def *stride_elems =
-      deref_bytes_size == elem_size
-         ? stride
-         : nir_udiv_imm(b, nir_imul_imm(b, stride, deref_bytes_size), elem_size);
-   nir_def *major_off = layout == GLSL_MATRIX_LAYOUT_ROW_MAJOR ? row_off : col_off;
-   nir_def *minor_off = layout == GLSL_MATRIX_LAYOUT_ROW_MAJOR ? col_off : row_off;
-   nir_def *elem_off = nir_iadd(b, nir_imul(b, major_off, stride_elems), minor_off);
+   nir_def *stride64 = nir_u2u64(b, stride);
+   nir_def *stride_elems64;
+   if (deref_bytes_size == elem_size) {
+      stride_elems64 = stride64;
+   } else if (deref_bytes_size % elem_size == 0) {
+      stride_elems64 = nir_imul_imm(b, stride64, deref_bytes_size / elem_size);
+   } else if (elem_size % deref_bytes_size == 0) {
+      stride_elems64 = nir_udiv_imm(b, stride64, elem_size / deref_bytes_size);
+   } else {
+      stride_elems64 =
+         nir_udiv_imm(b, nir_imul_imm(b, stride64, deref_bytes_size), elem_size);
+   }
+   nir_def *major_off =
+      nir_u2u64(b, layout == GLSL_MATRIX_LAYOUT_ROW_MAJOR ? row_off : col_off);
+   nir_def *minor_off =
+      nir_u2u64(b, layout == GLSL_MATRIX_LAYOUT_ROW_MAJOR ? col_off : row_off);
+
+   /* Robust 32-bit storage-buffer addresses carry a 32-bit byte offset;
+    * narrowing a 64-bit element offset to 32 bits wraps large subgroup-slice
+    * offsets back inside the buffer. Compute the slice byte offset in 64 bits
+    * and return in_u32 + delta32 so lower_workgroup() guards the slice load
+    * and store and builds the offset deref only on the in-bounds branch. */
+   if (robust_ssbo && addr_deref->def.bit_size == 32 &&
+       nir_deref_mode_is(addr_deref, nir_var_mem_ssbo)) {
+      nir_def *base32 = nir_deref_buffer_offset(b, 32, &addr_deref->def);
+      nir_def *base64 = nir_u2u64(b, base32);
+      nir_def *stride_ok =
+         stride->bit_size > 32
+            ? nir_ior(b, nir_ieq_imm(b, major_off, 0),
+                      nir_ule_imm(b, stride64, UINT32_MAX))
+            : nir_imm_true(b);
+      nir_def *major_bytes =
+         nir_imul_imm(b, nir_imul(b, major_off, stride64), deref_bytes_size);
+      nir_def *minor_bytes = nir_imul_imm(b, minor_off, elem_size);
+      nir_def *delta64 = nir_iadd(b, major_bytes, minor_bytes);
+      nir_def *total64 = nir_iadd(b, base64, delta64);
+      const uint32_t oob_off = UINT32_MAX - (elem_size - 1);
+      nir_def *in_u32 =
+         nir_iand(b, stride_ok, nir_ule_imm(b, total64, oob_off));
+      /* Clamp any >UINT32_MAX 64-bit stride to UINT32_MAX + 1 so neither
+       * stride scaling here nor downstream flexible tile splitting can wrap
+       * an out-of-bounds 64-bit stride back into <=UINT32_MAX. */
+      if (stride->bit_size > 32) {
+         stride_elems64 =
+            nir_bcsel(b, nir_ule_imm(b, stride64, UINT32_MAX), stride_elems64,
+                      nir_imm_int64(b, (uint64_t)UINT32_MAX + 1));
+      }
+      *stride_out = (stride->bit_size > 32 || deref_bytes_size > elem_size)
+                       ? stride_elems64
+                       : nir_u2u32(b, stride_elems64);
+      *in_bounds_out = in_u32;
+      *delta32_out = nir_u2u32(b, delta64);
+      return NULL;
+   }
+
+   nir_def *elem_off =
+      nir_iadd(b, nir_imul(b, major_off, stride_elems64), minor_off);
 
    nir_deref_instr *ptr = nir_build_deref_cast(
       b, &addr_deref->def, addr_deref->modes, scalar_type, elem_size);
    ptr = nir_build_deref_ptr_as_array(
       b, ptr, nir_u2uN(b, elem_off, ptr->def.bit_size));
-   *stride_out = stride_elems;
+   /* Preserve 64-bit stride when the pointer or input stride is 64-bit, or
+    * when scaling from a wider deref type can overflow 32 bits. */
+   *stride_out = (ptr->def.bit_size == 64 || stride->bit_size > 32 ||
+                  deref_bytes_size > elem_size)
+                    ? stride_elems64
+                    : nir_u2u32(b, stride_elems64);
+   *in_bounds_out = NULL;
+   *delta32_out = NULL;
    return ptr;
 }
 
@@ -3639,7 +4233,7 @@ wg_split_exchange(struct wg_exchange *ex)
 
 static bool
 lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
-                struct util_dynarray *exchanges)
+                struct util_dynarray *exchanges, bool robust_ssbo)
 {
    *sg_m_out = 1;
    *sg_n_out = 1;
@@ -3940,19 +4534,52 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
                      break;
                   nir_def *row_off, *col_off;
                   wg_slice_offset(&b, orig, sg_m, sg_n, &row_off, &col_off);
+                  nir_deref_instr *addr_deref = nir_src_as_deref(intr->src[is_load]);
                   nir_def *stride_elems = NULL;
+                  nir_def *in_bounds = NULL;
+                  nir_def *delta32 = NULL;
                   nir_deref_instr *ptr = wg_offset_cmat_ptr(
-                     &b, nir_src_as_deref(intr->src[is_load]),
-                     orig.element_type, intr->src[2].ssa,
+                     &b, addr_deref, orig.element_type, intr->src[2].ssa,
                      nir_intrinsic_matrix_layout(intr),
-                     row_off, col_off, &stride_elems);
+                     row_off, col_off, robust_ssbo, &stride_elems, &in_bounds,
+                     &delta32);
                   if (is_load) {
-                     nir_src_rewrite(&intr->src[1], &ptr->def);
-                     nir_src_rewrite(&intr->src[2], stride_elems);
+                     if (in_bounds) {
+                        nir_if *bounds_guard = nir_push_if(&b, in_bounds);
+                        ptr = wg_build_ssbo_byte_ptr(&b, addr_deref,
+                                                     orig.element_type,
+                                                     delta32);
+                        nir_cmat_load(&b, intr->src[0].ssa, &ptr->def,
+                                      stride_elems,
+                                      .matrix_layout =
+                                         nir_intrinsic_matrix_layout(intr),
+                                      .access = nir_intrinsic_access(intr));
+                        nir_push_else(&b, bounds_guard);
+                        nir_cmat_construct(
+                           &b, intr->src[0].ssa,
+                           nir_imm_zero(
+                              &b, 1,
+                              glsl_base_type_bit_size(orig.element_type)));
+                        nir_pop_if(&b, bounds_guard);
+                        nir_instr_remove(instr);
+                     } else {
+                        nir_src_rewrite(&intr->src[1], &ptr->def);
+                        nir_src_rewrite(&intr->src[2], stride_elems);
+                     }
                   } else {
                      nir_if *guard = wg_push_store_guard(&b, orig, sg_m, sg_n);
+                     nir_if *bounds_guard =
+                        in_bounds ? nir_push_if(&b, in_bounds) : NULL;
+                     if (in_bounds) {
+                        ptr = wg_build_ssbo_byte_ptr(&b, addr_deref,
+                                                     orig.element_type,
+                                                     delta32);
+                     }
                      nir_cmat_store(&b, &ptr->def, intr->src[1].ssa, stride_elems,
-                                    .matrix_layout = nir_intrinsic_matrix_layout(intr));
+                                    .matrix_layout = nir_intrinsic_matrix_layout(intr),
+                                    .access = nir_intrinsic_access(intr));
+                     if (bounds_guard)
+                        nir_pop_if(&b, bounds_guard);
                      if (guard)
                         nir_pop_if(&b, guard);
                      nir_instr_remove(instr);
@@ -4295,12 +4922,14 @@ lower_workgroup(nir_shader *nir, unsigned *sg_m_out, unsigned *sg_n_out,
 
 bool
 agx_nir_lower_cmat_dimensions(nir_shader *nir, unsigned *sg_m, unsigned *sg_n,
-                              bool *pairing, bool allow_pairing)
+                              bool *pairing, bool allow_pairing,
+                              bool robust_ssbo)
 {
    struct util_dynarray exchanges;
    util_dynarray_init(&exchanges, NULL);
-   bool wg = lower_workgroup(nir, sg_m, sg_n, &exchanges);
-   bool split = agx_nir_lower_cmat_flexible(nir, pairing, allow_pairing);
+   bool wg = lower_workgroup(nir, sg_m, sg_n, &exchanges, robust_ssbo);
+   bool split =
+      agx_nir_lower_cmat_flexible(nir, pairing, allow_pairing, robust_ssbo);
    /* An unsplittable matrix is rejected by agx_nir_cmat_supported.
     * Only visit the per-tile accesses if splitting actually ran.
     */

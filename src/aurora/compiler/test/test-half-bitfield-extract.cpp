@@ -1042,3 +1042,131 @@ TEST(HalfBitfieldExtract, NarrowSignedHalfManyCandidatesAndChainedImadshl)
    free(part.binary);
    ralloc_free(b.shader);
 }
+
+TEST(HalfBitfieldExtract, HighHalfExtractToUshrNonWideningConsumers)
+{
+   /* 1. Bitwise hash mix (`x ^ (x >> 16)`) lowered to
+    * u2u32(unpack_32_2x16_split_y(x)) must rewrite back to ushr(x, 16) on
+    * all AGX3 targets (AGX3B, AGX3C, AGX3D) with exact value equivalence. */
+   const uint32_t vals[] = {
+      0x00000000u, 0xffffffffu, 0x80000000u, 0x7fffffffu,
+      0x00010000u, 0x0000ffffu, 0xfedcba98u, 0xa55a5aa5u,
+   };
+
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      const bool agx3b = (mode == 0);
+      const bool m5 = (mode >= 1);
+      const bool g18g = (mode == 2);
+      SCOPED_TRACE(mode);
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hi-extract-xor");
+      nir_def *p = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0), .align_mul = 4);
+      nir_def *hi = nir_u2u32(&b, nir_unpack_32_2x16_split_y(&b, p));
+      nir_def *mixed = nir_ixor(&b, p, hi);
+      nir_store_global(&b, mixed, nir_imm_int64(&b, 8), .align_mul = 4);
+
+      nir_shader *orig = nir_shader_clone(NULL, b.shader);
+      EXPECT_TRUE(agx_nir_opt_high_half_extract_to_ushr(b.shader, agx3b, m5, g18g));
+      nir_validate_shader(b.shader, "hi-extract-xor");
+
+      EXPECT_EQ(count_alu(b.shader, nir_op_ushr), 1u);
+      EXPECT_EQ(count_alu(b.shader, nir_op_u2u32), 0u);
+      EXPECT_EQ(count_alu(b.shader, nir_op_unpack_32_2x16_split_y), 0u);
+
+      for (uint32_t p0 : vals)
+         EXPECT_EQ(eval_global_u32(b.shader, p0, 0), eval_global_u32(orig, p0, 0));
+
+      ralloc_free(orig);
+      ralloc_free(b.shader);
+   }
+
+   /* 2. imul consumer with a still-live source word rewrites on AGX3B and
+    * G18G (where IMAD refuses 16-bit zext), but preserves u2u32(unpack_y) on
+    * AGX3C (M5 native widening IMAD). */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      const bool agx3b = (mode == 0);
+      const bool m5 = (mode >= 1);
+      const bool g18g = (mode == 2);
+      SCOPED_TRACE(mode);
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hi-extract-imul");
+      nir_def *p = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0), .align_mul = 4);
+      nir_def *q = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 4), .align_mul = 4);
+      nir_def *hi = nir_u2u32(&b, nir_unpack_32_2x16_split_y(&b, p));
+      nir_store_global(&b, nir_iadd(&b, p, nir_imul(&b, hi, q)),
+                       nir_imm_int64(&b, 8), .align_mul = 4);
+
+      const bool expect_rewrite = agx3b || g18g;
+      EXPECT_EQ(agx_nir_opt_high_half_extract_to_ushr(b.shader, agx3b, m5, g18g),
+                expect_rewrite);
+      EXPECT_EQ(count_alu(b.shader, nir_op_ushr), expect_rewrite ? 1u : 0u);
+      nir_validate_shader(b.shader, "hi-extract-imul");
+      ralloc_free(b.shader);
+   }
+
+   /* 3. Preserve native widening consumers (iadd, u2f32, u2u16), dead-word
+    * single-use extracts (already a single 6-byte FSCIB zext mov), and
+    * multi-use unpack_32_2x16_split_y. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hi-extract-preserve");
+      nir_def *p = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0), .align_mul = 4);
+      nir_def *q = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 4), .align_mul = 4);
+      nir_def *dead = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 12), .align_mul = 4);
+
+      nir_def *hi_add = nir_u2u32(&b, nir_unpack_32_2x16_split_y(&b, p));
+      nir_def *sum = nir_iadd(&b, hi_add, q);
+
+      nir_def *hi_flt = nir_u2f32(&b, nir_u2u32(&b, nir_unpack_32_2x16_split_y(&b, q)));
+
+      nir_def *dead_hi = nir_u2u32(&b, nir_unpack_32_2x16_split_y(&b, dead));
+      nir_def *dead_mul = nir_imul(&b, dead_hi, q);
+
+      nir_def *shared_half = nir_unpack_32_2x16_split_y(&b, p);
+      nir_def *multi_xor = nir_ixor(&b, nir_u2u32(&b, shared_half), q);
+      nir_def *multi_add = nir_u2u32(&b, nir_iadd_imm(&b, shared_half, 1));
+
+      nir_store_global(&b, nir_iadd(&b, nir_iadd(&b, sum, nir_f2u32(&b, hi_flt)),
+                                    nir_iadd(&b, dead_mul,
+                                             nir_iadd(&b, multi_xor, multi_add))),
+                       nir_imm_int64(&b, 8), .align_mul = 4);
+
+      EXPECT_FALSE(agx_nir_opt_high_half_extract_to_ushr(b.shader, true, false, false));
+      EXPECT_EQ(count_alu(b.shader, nir_op_ushr), 0u);
+      nir_validate_shader(b.shader, "hi-extract-preserve");
+      ralloc_free(b.shader);
+   }
+
+   /* 4. End-to-end compile across G17P (AGX3B), G17S (AGX3C), and G18G (AGX3D)
+    * succeeds with zero refusals. */
+   const enum agx_chip chips[] = {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G};
+   for (enum agx_chip chip : chips) {
+      SCOPED_TRACE(chip);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hi-extract-e2e");
+      b.shader->info.workgroup_size[0] = 16;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_global(&b, 1, 32, addr, .align_mul = 4);
+      x = nir_imul_imm(&b, nir_ixor(&b, x, nir_ushr_imm(&b, x, 16)), 0x45d9f3bu);
+      x = nir_imul_imm(&b, nir_ixor(&b, x, nir_ushr_imm(&b, x, 16)), 0x45d9f3bu);
+      x = nir_ixor(&b, x, nir_ushr_imm(&b, x, 16));
+      nir_store_global(&b, x, nir_iadd_imm(&b, addr, 4), .align_mul = 4);
+
+      agx_preprocess_nir_native(b.shader, chip);
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.reserved_preamble = 4;
+      key.no_preamble = true;
+
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part)) << chip;
+      EXPECT_GT(part.info.binary_size, 0u) << chip;
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+}

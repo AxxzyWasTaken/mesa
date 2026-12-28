@@ -1,0 +1,28 @@
+#version 460
+/* SPDX-License-Identifier: MIT */
+/* Shader of brl_vulkan_linear_array_store.c, built twice, for the arrays
+ * store_2d and store_array (with -DARRAY):
+ *    glslangValidator -V --target-env vulkan1.2 -S comp --vn <array> ...
+ */
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#ifdef ARRAY
+layout(set = 0, binding = 0) uniform writeonly uimage2DArray img;
+#else
+layout(set = 0, binding = 0) uniform writeonly uimage2D img;
+#endif
+
+/* layer: the layer that array views store to */
+layout(push_constant) uniform Push { int layer; } push;
+
+void main()
+{
+   const uvec2 p = gl_GlobalInvocationID.xy;
+   /* Every channel fits eight bits and is never zero */
+   const uvec4 v = uvec4(p.x + 1, p.y + 1, (p.x ^ p.y) + 1, (p.x + p.y) + 1);
+#ifdef ARRAY
+   imageStore(img, ivec3(p, push.layer), v);
+#else
+   imageStore(img, ivec2(p), v);
+#endif
+}

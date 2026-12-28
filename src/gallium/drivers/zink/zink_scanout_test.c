@@ -35,10 +35,15 @@
 #define WIDTH 256
 #define HEIGHT 64
 #define STRIDE (WIDTH * 4)
+#define TILED_MOD fourcc_mod_code(APPLE, 1)
+#define TILED_STRIDE (WIDTH * 4 + 256)
+#define TILED_OFFSET 4096
 
 static struct renderonly_scanout scanout;
 static int buffer_watch = -1;
 static int imported_fd = -1;
+static int gpu_alloc_count = 0;
+static uint64_t created_modifier = DRM_FORMAT_MOD_LINEAR;
 static bool fail_image, fail_memory, fail_bind;
 
 static struct renderonly_scanout *
@@ -77,6 +82,17 @@ image_format_properties(VkPhysicalDevice pdev, const VkPhysicalDeviceImageFormat
       .sampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxResourceSize = UINT32_MAX,
    };
+   VkExternalImageFormatProperties *ext =
+      vk_find_struct(props->pNext, EXTERNAL_IMAGE_FORMAT_PROPERTIES);
+   if (ext) {
+      ext->externalMemoryProperties = (VkExternalMemoryProperties){
+         .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+                                   VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+         .exportFromImportedHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+         .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+                                  VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+      };
+   }
    return VK_SUCCESS;
 }
 
@@ -86,6 +102,18 @@ create_image(VkDevice dev, const VkImageCreateInfo *info,
 {
    if (fail_image)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   const VkImageDrmFormatModifierListCreateInfoEXT *mod_list =
+      vk_find_struct_const(info->pNext, IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT);
+   const VkImageDrmFormatModifierExplicitCreateInfoEXT *mod_explicit =
+      vk_find_struct_const(info->pNext, IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
+   if (mod_list && mod_list->drmFormatModifierCount > 0)
+      created_modifier = mod_list->pDrmFormatModifiers[0];
+   else if (mod_explicit)
+      created_modifier = mod_explicit->drmFormatModifier;
+   else
+      created_modifier = DRM_FORMAT_MOD_LINEAR;
+
    *image = (VkImage)(uintptr_t)1;
    return VK_SUCCESS;
 }
@@ -103,7 +131,35 @@ destroy_image_view(VkDevice dev, VkImageView view, const VkAllocationCallbacks *
 static VKAPI_ATTR VkResult VKAPI_CALL
 image_modifier(VkDevice dev, VkImage image, VkImageDrmFormatModifierPropertiesEXT *props)
 {
-   props->drmFormatModifier = DRM_FORMAT_MOD_LINEAR;
+   props->drmFormatModifier = created_modifier;
+   return VK_SUCCESS;
+}
+
+static VKAPI_ATTR void VKAPI_CALL
+image_subresource_layout(VkDevice dev, VkImage image,
+                         const VkImageSubresource *subresource,
+                         VkSubresourceLayout *layout)
+{
+   memset(layout, 0, sizeof(*layout));
+   if (created_modifier == TILED_MOD) {
+      layout->offset = TILED_OFFSET;
+      layout->rowPitch = TILED_STRIDE;
+      layout->size = TILED_STRIDE * HEIGHT;
+   } else {
+      layout->offset = 0;
+      layout->rowPitch = STRIDE;
+      layout->size = STRIDE * HEIGHT;
+   }
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL
+get_memory_fd(VkDevice dev, const VkMemoryGetFdInfoKHR *info, int *pFd)
+{
+   int fds[2];
+   CHECK(info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
+   CHECK(pipe(fds) == 0);
+   close(fds[0]);
+   *pFd = fds[1];
    return VK_SUCCESS;
 }
 
@@ -127,10 +183,20 @@ allocate_memory(VkDevice dev, const VkMemoryAllocateInfo *info,
 
    const VkImportMemoryFdInfoKHR *import =
       vk_find_struct_const(info->pNext, IMPORT_MEMORY_FD_INFO_KHR);
-   CHECK(import && import->fd >= 0);
-   CHECK(imported_fd == -1);
-   imported_fd = import->fd;
-   *mem = (VkDeviceMemory)(uintptr_t)1;
+   if (import) {
+      CHECK(import->fd >= 0);
+      CHECK(imported_fd == -1);
+      imported_fd = import->fd;
+      *mem = (VkDeviceMemory)(uintptr_t)1;
+      return VK_SUCCESS;
+   }
+
+   const VkExportMemoryAllocateInfo *export_info =
+      vk_find_struct_const(info->pNext, EXPORT_MEMORY_ALLOCATE_INFO);
+   CHECK(export_info &&
+         (export_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT));
+   gpu_alloc_count++;
+   *mem = (VkDeviceMemory)(uintptr_t)2;
    return VK_SUCCESS;
 }
 
@@ -139,9 +205,15 @@ free_memory(VkDevice dev, VkDeviceMemory mem, const VkAllocationCallbacks *alloc
 {
    if (mem == VK_NULL_HANDLE)
       return;
-   CHECK(imported_fd >= 0);
-   close(imported_fd);
-   imported_fd = -1;
+   if (mem == (VkDeviceMemory)(uintptr_t)1) {
+      CHECK(imported_fd >= 0);
+      close(imported_fd);
+      imported_fd = -1;
+   } else {
+      CHECK(mem == (VkDeviceMemory)(uintptr_t)2);
+      CHECK(gpu_alloc_count > 0);
+      gpu_alloc_count--;
+   }
 }
 
 static VKAPI_ATTR VkResult VKAPI_CALL
@@ -208,6 +280,97 @@ test_failure(struct pipe_screen *pscreen, bool with_modifiers, bool *fail)
    check_buffer_released();
 }
 
+static void
+test_gpu_import(struct pipe_screen *pscreen, struct renderonly *ro)
+{
+   const struct pipe_resource templ = {
+      .target = PIPE_TEXTURE_2D,
+      .format = PIPE_FORMAT_R8G8B8A8_UNORM,
+      .width0 = WIDTH,
+      .height0 = HEIGHT,
+      .depth0 = 1,
+      .array_size = 1,
+      .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW | PIPE_BIND_SCANOUT,
+   };
+   const uint64_t tiled = TILED_MOD;
+
+   ro->create_for_resource = renderonly_create_gpu_import_for_resource;
+
+   /* Non-linear modifier list without LINEAR must succeed directly on the GPU
+    * without touching KMS dumb buffers.
+    */
+   struct pipe_resource *pres =
+      pscreen->resource_create_with_modifiers(pscreen, &templ, &tiled, 1);
+   CHECK(pres);
+   CHECK(zink_resource(pres)->ro_scanout == NULL);
+   CHECK(zink_resource(pres)->obj->modifier == TILED_MOD);
+   CHECK(zink_resource(pres)->obj->exportable_dmabuf);
+   CHECK(gpu_alloc_count == 1);
+
+   struct winsys_handle whandle = { .type = WINSYS_HANDLE_TYPE_FD };
+   CHECK(pscreen->resource_get_handle(pscreen, NULL, pres, &whandle, 0));
+   CHECK((int)whandle.handle >= 0);
+   CHECK(whandle.modifier == TILED_MOD);
+   CHECK(whandle.stride == TILED_STRIDE);
+   CHECK(whandle.offset == TILED_OFFSET);
+   CHECK(zink_resource(pres)->ro_scanout == NULL);
+   close((int)whandle.handle);
+
+   /* With kms_fd == -1, lazy KMS import fails cleanly without leaking or crashing. */
+   memset(&whandle, 0, sizeof(whandle));
+   whandle.type = WINSYS_HANDLE_TYPE_KMS;
+   CHECK(!pscreen->resource_get_handle(pscreen, NULL, pres, &whandle, 0));
+   CHECK(zink_resource(pres)->ro_scanout == NULL);
+
+   /* Once imported into KMS, KMS handle queries preserve exact Vulkan layout
+    * metadata (modifier, offset, stride) instead of dumb-buffer defaults.
+    */
+   scanout = (struct renderonly_scanout){.handle = 42, .stride = 999, .refcnt = 1};
+   zink_resource(pres)->ro_scanout = &scanout;
+
+   uint64_t val = 0;
+   CHECK(pscreen->resource_get_param(pscreen, NULL, pres, 0, 0, 0,
+                                     PIPE_RESOURCE_PARAM_STRIDE, 0, &val));
+   CHECK(val == TILED_STRIDE);
+   CHECK(pscreen->resource_get_param(pscreen, NULL, pres, 0, 0, 0,
+                                     PIPE_RESOURCE_PARAM_OFFSET, 0, &val));
+   CHECK(val == TILED_OFFSET);
+
+   memset(&whandle, 0, sizeof(whandle));
+   whandle.type = WINSYS_HANDLE_TYPE_KMS;
+   CHECK(pscreen->resource_get_handle(pscreen, NULL, pres, &whandle, 0));
+   CHECK(whandle.handle == 42);
+   CHECK(whandle.modifier == TILED_MOD);
+   CHECK(whandle.stride == TILED_STRIDE);
+   CHECK(whandle.offset == TILED_OFFSET);
+
+   pipe_resource_reference(&pres, NULL);
+   CHECK(scanout.refcnt == 0);
+   CHECK(gpu_alloc_count == 0);
+
+   /* Modifier-less scanout (e.g. gbm_bo_create(RGBA_8888, SCANOUT|RENDERING))
+    * must also allocate an exportable GPU buffer without dumb buffers.
+    */
+   pres = pscreen->resource_create(pscreen, &templ);
+   CHECK(pres);
+   CHECK(zink_resource(pres)->ro_scanout == NULL);
+   CHECK(zink_resource(pres)->obj->modifier == DRM_FORMAT_MOD_LINEAR);
+   CHECK(zink_resource(pres)->obj->exportable_dmabuf);
+   CHECK(gpu_alloc_count == 1);
+
+   memset(&whandle, 0, sizeof(whandle));
+   whandle.type = WINSYS_HANDLE_TYPE_FD;
+   CHECK(pscreen->resource_get_handle(pscreen, NULL, pres, &whandle, 0));
+   CHECK((int)whandle.handle >= 0);
+   CHECK(whandle.modifier == DRM_FORMAT_MOD_LINEAR);
+   CHECK(whandle.stride == STRIDE);
+   CHECK(whandle.offset == 0);
+   close((int)whandle.handle);
+
+   pipe_resource_reference(&pres, NULL);
+   CHECK(gpu_alloc_count == 0);
+}
+
 int
 main(void)
 {
@@ -218,17 +381,29 @@ main(void)
       .gpu_fd = -1,
    };
    simple_mtx_init(&ro.bo_map_lock, mtx_plain);
+   util_sparse_array_init(&ro.bo_map, sizeof(struct renderonly_scanout), 64);
 
    struct zink_screen *screen = rzalloc(NULL, struct zink_screen);
    struct pipe_screen *pscreen = &screen->base;
-   const enum pipe_format format = PIPE_FORMAT_B8G8R8A8_UNORM;
-   VkDrmFormatModifierPropertiesEXT linear = {
-      .drmFormatModifier = DRM_FORMAT_MOD_LINEAR,
-      .drmFormatModifierPlaneCount = 1,
-      .drmFormatModifierTilingFeatures = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
-                                         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-                                         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
-                                         VK_FORMAT_FEATURE_TRANSFER_DST_BIT,
+   const enum pipe_format formats[] = {
+      PIPE_FORMAT_B8G8R8A8_UNORM,
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+   };
+   VkFormatFeatureFlags mod_feats = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                    VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                                    VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+   VkDrmFormatModifierPropertiesEXT mods[2] = {
+      {
+         .drmFormatModifier = TILED_MOD,
+         .drmFormatModifierPlaneCount = 1,
+         .drmFormatModifierTilingFeatures = mod_feats,
+      },
+      {
+         .drmFormatModifier = DRM_FORMAT_MOD_LINEAR,
+         .drmFormatModifierPlaneCount = 1,
+         .drmFormatModifierTilingFeatures = mod_feats,
+      },
    };
 
    screen->ro = &ro;
@@ -236,22 +411,28 @@ main(void)
    screen->instance_info = &instance_info;
    screen->resizable_bar = true;
    screen->info.have_EXT_image_drm_format_modifier = true;
+   screen->info.have_KHR_external_memory_fd = true;
    screen->info.have_EXT_external_memory_dma_buf = true;
    screen->info.mem_props.memoryTypeCount = 1;
    screen->info.mem_props.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
    screen->info.mem_props.memoryHeapCount = 1;
    screen->info.mem_props.memoryHeaps[0].size = UINT32_MAX;
    screen->heap_count[ZINK_HEAP_DEVICE_LOCAL] = 1;
-   screen->format_props_init[format] = true;
-   screen->format_props[format].linearTilingFeatures = linear.drmFormatModifierTilingFeatures;
-   screen->modifier_props[format].drmFormatModifierCount = 1;
-   screen->modifier_props[format].pDrmFormatModifierProperties = &linear;
+   for (unsigned i = 0; i < ARRAY_SIZE(formats); i++) {
+      screen->format_props_init[formats[i]] = true;
+      screen->format_props[formats[i]].linearTilingFeatures = mod_feats;
+      screen->format_props[formats[i]].optimalTilingFeatures = mod_feats;
+      screen->modifier_props[formats[i]].drmFormatModifierCount = ARRAY_SIZE(mods);
+      screen->modifier_props[formats[i]].pDrmFormatModifierProperties = mods;
+   }
 
    screen->vk.GetPhysicalDeviceImageFormatProperties2 = image_format_properties;
    screen->vk.CreateImage = create_image;
    screen->vk.DestroyImage = destroy_image;
    screen->vk.DestroyImageView = destroy_image_view;
    screen->vk.GetImageDrmFormatModifierPropertiesEXT = image_modifier;
+   screen->vk.GetImageSubresourceLayout = image_subresource_layout;
+   screen->vk.GetMemoryFdKHR = get_memory_fd;
    screen->vk.GetImageMemoryRequirements = image_memory_requirements;
    screen->vk.AllocateMemory = allocate_memory;
    screen->vk.FreeMemory = free_memory;
@@ -269,9 +450,12 @@ main(void)
       test_failure(pscreen, i, &fail_bind);
    }
 
+   test_gpu_import(pscreen, &ro);
+
    u_transfer_helper_destroy(pscreen->transfer_helper);
    zink_bo_deinit(screen);
    zink_resource_struct_pools_deinit(screen);
+   util_sparse_array_finish(&ro.bo_map);
    simple_mtx_destroy(&ro.bo_map_lock);
    ralloc_free(screen);
    return 0;

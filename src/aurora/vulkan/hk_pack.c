@@ -38,7 +38,7 @@
  *   caches are tagged by virtual address, hk_pack_runs() passes
  *   hk_cdm_alias_scope(dev) to the boundary and tail flushes so aliased
  *   mappings get the memory-scoped form. G18G launches each end in an inline
- *   flags=5 strong flush and hk_pack_runs() caps runs at HK_G18_BATCH_LAUNCHES
+ *   flags=5 strong flush and hk_pack_runs() caps runs at HK_AGX3D_BATCH_LAUNCHES
  *   while combining g18_compute_resources.
  */
 static size_t
@@ -135,17 +135,17 @@ hk_compute_pair_stream_eligible(const struct hk_cs *cs)
     * for a copied stream. */
    return cs && cs->type == HK_CS_CDM && cs->compute_pair &&
           cs->stats.cmds == 1 && cs->stats.calls == 1 &&
-          cs->pack_dispatches == 1 && !cs->stream_linked &&
-          !cs->calls_stream && !cs->sib_indirect &&
-          !cs->uses_global_atomics && !cs->imm_writes.size &&
-          !cs->pending_indirect.size &&
+          cs->pack_dispatches == 1 && !cs->stream_linked && !cs->calls_stream &&
+          !cs->sib_indirect && !cs->uses_global_atomics &&
+          !cs->imm_writes.size && !cs->pending_indirect.size &&
           !cs->query_access && !cs->query_access_untracked &&
           !cs->query_access_ranges.size && !cs->imm_write_query_untracked &&
           !cs->imm_write_query_ranges.size && !cs->query_reset_pending &&
           !cs->timestamp.start.handle && !cs->timestamp.end.handle &&
-          !cs->g17p_timestamp_query && !cs->gen1_native_rq &&
-          !cs->as_build && cs->alias_sites <= 1 && !cs->g18_dispatch_sealed &&
-          !cs->cdm_barrier_split;
+          !cs->g17p_timestamp_query && !cs->gen1_native_rq && !cs->as_build &&
+          cs->alias_sites <= 1 && !cs->g18_dispatch_sealed &&
+          !cs->cdm_barrier_split && !cs->reads_ro_shadow &&
+          !cs->sparse_xfer_dst_end_flush;
 }
 
 /* Conservative instruction count per query thread for libagx_reset_query_struct
@@ -276,15 +276,17 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
    if ((cs->uses_global_atomics && !atomics) || cs->calls_stream ||
        cs->stream_linked || cs->sib_indirect ||
        ((cs->query_access || cs->query_access_untracked ||
-         cs->query_access_ranges.size) && !query_reset) ||
+         cs->query_access_ranges.size) &&
+        !query_reset) ||
        cs->imm_write_query_untracked || cs->imm_write_query_ranges.size ||
        cs->query_reset_pending || cs->timestamp.start.handle ||
-       cs->timestamp.end.handle ||
-       (cs->g17p_timestamp_query && !query_reset) ||
+       cs->timestamp.end.handle || (cs->g17p_timestamp_query && !query_reset) ||
        cs->gen1_native_rq || cs->as_build || cs->imm_writes.size ||
        cs->pending_indirect.size ||
-       (agx_chip_indirect_geometry_flush(dev->dev.chip) && cs->has_indirect_groups) ||
-       cs->g18_dispatch_sealed || cs->cdm_barrier_split)
+       (agx_chip_indirect_geometry_flush(dev->dev.chip) &&
+        cs->has_indirect_groups) ||
+       cs->g18_dispatch_sealed || cs->cdm_barrier_split ||
+       cs->reads_ro_shadow || cs->sparse_xfer_dst_end_flush)
       return NULL;
 
    const size_t terminate_size = hk_pack_cdm_terminate_size(dev->dev.chip);
@@ -329,6 +331,8 @@ hk_pack_run_member(const struct hk_device *dev, const struct hk_cmd_buffer *cmd,
             return NULL;
       }
    }
+   if (cs->sync.dep_cdm_vdm_ta.cut || cmd->sync.req_cdm_vdm_ta.cut)
+      return NULL;
 
    /* Leave unpatched recordings with many alias patch sites unpacked so
     * packing does not trade one saved command for dozens of memory-wide
@@ -368,6 +372,8 @@ hk_pack_is_empty_bridge(const struct hk_cmd_buffer *cmd)
             return false;
       }
    }
+   if (cmd->sync.req_cdm_vdm_ta.cut)
+      return false;
 
    return true;
 }
@@ -394,7 +400,7 @@ hk_pack_cacheable_cmd(const struct hk_cmd_buffer *cmd)
  * classes and the render kinds before it. */
 static uint16_t
 hk_pack_cmd_carried(const struct hk_cmd_buffer *cmd, uint16_t render_kinds,
-                    uint16_t carried)
+                    uint16_t carried, bool compute_ta_split)
 {
    struct {
       const struct hk_cs *cut;
@@ -405,6 +411,17 @@ hk_pack_cmd_carried(const struct hk_cmd_buffer *cmd, uint16_t render_kinds,
       tail[k].cut = req->cut;
       tail[k].prior = req->prior & render_kinds;
       tail[k].chain = hk_sync_chain_kinds_any(req->prior) & carried;
+   }
+   const struct hk_sync_dep *tareq = &cmd->sync.req_cdm_vdm_ta;
+   const uint16_t ta_prior = tareq->prior & render_kinds;
+   const uint16_t ta_chain = hk_sync_chain_kinds_any(tareq->prior) & carried;
+   if (!compute_ta_split) {
+      const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
+      if (tareq->cut &&
+          (!tail[comp_k].cut || tareq->cut->sync.seq > tail[comp_k].cut->sync.seq))
+         tail[comp_k].cut = tareq->cut;
+      tail[comp_k].prior |= ta_prior;
+      tail[comp_k].chain |= ta_chain;
    }
 
    uint16_t raised = 0;
@@ -420,6 +437,8 @@ hk_pack_cmd_carried(const struct hk_cmd_buffer *cmd, uint16_t render_kinds,
       if (!every)
          raised |= BITFIELD_BIT(k);
    }
+   if (compute_ta_split && (tareq->cut || ta_prior || ta_chain))
+      raised |= HK_SYNC_COMPUTE;
    /* Barriers the resolver adds to these classes (hk_sync_resolve_submit()). */
    if (cmd->sync.att_barrier_vdm)
       raised |= HK_SYNC_GFX_FRAG;
@@ -434,9 +453,11 @@ hk_pack_cmd_carried(const struct hk_cmd_buffer *cmd, uint16_t render_kinds,
 static void
 hk_pack_describe(struct hk_pack_member *member, const struct hk_cmd_buffer *cmd,
                  const struct hk_cs *cs, uint16_t render_kinds,
-                 uint16_t carried, size_t terminate_size, bool empty_bridge)
+                 uint16_t carried, size_t terminate_size, bool empty_bridge,
+                 bool compute_ta_split)
 {
    memset(member, 0, sizeof(*member));
+   const uint16_t ta_tail_prior = cmd ? cmd->sync.req_cdm_vdm_ta.prior : 0;
    if (!cs) {
       if (!empty_bridge)
          return;
@@ -446,8 +467,17 @@ hk_pack_describe(struct hk_pack_member *member, const struct hk_cmd_buffer *cmd,
          member->render_tail[k] = prior & render_kinds;
          member->chain_tail[k] = hk_sync_chain_kinds_any(prior);
       }
+      const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
+      if (compute_ta_split) {
+         member->render_ta_tail = ta_tail_prior & render_kinds;
+         member->chain_tail[comp_k] |= hk_sync_chain_kinds_any(ta_tail_prior);
+      } else {
+         member->render_tail[comp_k] |= ta_tail_prior & render_kinds;
+         member->chain_tail[comp_k] |= hk_sync_chain_kinds_any(ta_tail_prior);
+      }
       member->carried = carried;
       member->render_ran = render_kinds != 0;
+      member->compute_ta_split = compute_ta_split;
       return;
    }
 
@@ -459,16 +489,40 @@ hk_pack_describe(struct hk_pack_member *member, const struct hk_cmd_buffer *cmd,
    member->bytes =
       (const uint8_t *)cs->current - (const uint8_t *)cs->start - terminate_size;
    member->kinds = cs->sync.kind;
-   member->render_waits = cs->sync.dep[HK_SYNC_VDM].prior & render_kinds;
-   member->chain_waits =
-      hk_sync_chain_kinds_any(cs->sync.dep[HK_SYNC_VDM].prior);
+   const bool ta_consumer =
+      compute_ta_split && (cs->sync.kind & HK_SYNC_COMPUTE) != 0 &&
+      !(cs->sync.kind & (HK_SYNC_STAMP | HK_SYNC_QRESET)) &&
+      !cs->sync.brl_transition && !cs->sync.heap_reset_only;
+   const uint16_t dep_prior = cs->sync.dep[HK_SYNC_VDM].prior;
+   const uint16_t dep_ta_prior = cs->sync.dep_cdm_vdm_ta.prior;
+   if (ta_consumer) {
+      member->render_waits = dep_prior & render_kinds;
+      member->chain_waits = hk_sync_chain_kinds_any(dep_prior) |
+                            hk_sync_chain_kinds_any(dep_ta_prior);
+      member->render_ta_waits = (dep_prior | dep_ta_prior) & render_kinds;
+      member->chain_ta_waits = member->chain_waits;
+   } else {
+      member->render_waits = (dep_prior | dep_ta_prior) & render_kinds;
+      member->chain_waits = hk_sync_chain_kinds_any(dep_prior | dep_ta_prior);
+      member->render_ta_waits = member->render_waits;
+      member->chain_ta_waits = member->chain_waits;
+   }
    for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
       const uint16_t prior = cmd->sync.req[k][HK_SYNC_VDM].prior;
       member->render_tail[k] = prior & render_kinds;
       member->chain_tail[k] = hk_sync_chain_kinds_any(prior);
    }
+   const unsigned comp_k = util_logbase2(HK_SYNC_COMPUTE);
+   if (compute_ta_split) {
+      member->render_ta_tail = ta_tail_prior & render_kinds;
+      member->chain_tail[comp_k] |= hk_sync_chain_kinds_any(ta_tail_prior);
+   } else {
+      member->render_tail[comp_k] |= ta_tail_prior & render_kinds;
+      member->chain_tail[comp_k] |= hk_sync_chain_kinds_any(ta_tail_prior);
+   }
    member->carried = carried;
    member->render_ran = render_kinds != 0;
+   member->compute_ta_split = compute_ta_split;
    member->query_reset = hk_pack_is_query_reset_stream(cs);
 }
 
@@ -488,6 +542,7 @@ hk_pack_describe_submit(struct hk_pack_member *members,
    unsigned eligible = 0;
    const enum hk_pack_boundary boundary = hk_pack_boundary(dev);
    const size_t terminate_size = hk_pack_cdm_terminate_size(dev->dev.chip);
+   const bool compute_ta_split = sync->compute_ta_barriers;
    uint16_t render_kinds = hk_sync_queue_kinds(sync, HK_SYNC_VDM);
    uint16_t carried = hk_sync_queue_carried(sync, HK_SYNC_VDM);
    for (unsigned i = 0; i < n; ++i) {
@@ -496,9 +551,10 @@ hk_pack_describe_submit(struct hk_pack_member *members,
       const bool empty_bridge = !cs && boundary != HK_PACK_BOUNDARY_NONE &&
                                 cmds[i] && hk_pack_is_empty_bridge(cmds[i]);
       hk_pack_describe(&members[i], cmds[i], cs, render_kinds, carried,
-                       terminate_size, empty_bridge);
+                       terminate_size, empty_bridge, compute_ta_split);
       if (cmds[i]) {
-         carried = hk_pack_cmd_carried(cmds[i], render_kinds, carried);
+         carried =
+            hk_pack_cmd_carried(cmds[i], render_kinds, carried, compute_ta_split);
          render_kinds |= hk_sync_cmd_kinds(cmds[i], HK_SYNC_VDM);
       }
       eligible += cs != NULL;
@@ -515,6 +571,7 @@ struct hk_pack_waits {
 /* The tails of a run's members, per destination class. */
 struct hk_pack_tails {
    struct hk_pack_waits tail[HK_SYNC_NUM_KINDS];
+   struct hk_pack_waits ta_tail;
    /* The classes with a tail, and those carried in from before the run. */
    uint16_t any, carried;
 };
@@ -529,12 +586,16 @@ hk_pack_waits_within(struct hk_pack_waits w, struct hk_pack_waits limit)
  * classes `chain`, after the run's members so far. */
 static struct hk_pack_waits
 hk_pack_chained(const struct hk_pack_tails *tails, uint16_t render,
-                uint16_t chain)
+                uint16_t chain, bool include_ta)
 {
    struct hk_pack_waits w = {render, chain & tails->carried};
    u_foreach_bit(k, chain & tails->any) {
       w.render |= tails->tail[k].render;
       w.carried |= tails->tail[k].carried;
+   }
+   if (include_ta && (chain & HK_SYNC_COMPUTE)) {
+      w.render |= tails->ta_tail.render;
+      w.carried |= tails->ta_tail.carried;
    }
    return w;
 }
@@ -545,13 +606,15 @@ hk_pack_add_tails(struct hk_pack_tails *tails, const struct hk_pack_member *m)
    /* The barriers of one member are already chained with each other. */
    const struct hk_pack_tails before = *tails;
    for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
-      const struct hk_pack_waits w =
-         hk_pack_chained(&before, m->render_tail[k], m->chain_tail[k]);
+      const bool include_ta = BITFIELD_BIT(k) != HK_SYNC_COMPUTE;
+      const struct hk_pack_waits w = hk_pack_chained(
+         &before, m->render_tail[k], m->chain_tail[k], include_ta);
       tails->tail[k].render |= w.render;
       tails->tail[k].carried |= w.carried;
       if (w.render || w.carried)
          tails->any |= BITFIELD_BIT(k);
    }
+   tails->ta_tail.render |= m->render_ta_tail;
 }
 
 /* What the tails make a packet of kinds `kinds` wait for:
@@ -559,12 +622,17 @@ hk_pack_add_tails(struct hk_pack_tails *tails, const struct hk_pack_member *m)
  * packet's stream belongs to, as the resolver applies carried requirements
  * (hk_sync_full_kinds()). */
 static struct hk_pack_waits
-hk_pack_tail(const struct hk_pack_tails *tails, uint16_t kinds)
+hk_pack_tail(const struct hk_pack_tails *tails, uint16_t kinds, bool include_ta)
 {
    struct hk_pack_waits w = {0};
-   u_foreach_bit(k, hk_sync_full_kinds(kinds) & tails->any) {
+   const uint16_t full = hk_sync_full_kinds(kinds);
+   u_foreach_bit(k, full & tails->any) {
       w.render |= tails->tail[k].render;
       w.carried |= tails->tail[k].carried;
+   }
+   if (include_ta && (full & HK_SYNC_COMPUTE)) {
+      w.render |= tails->ta_tail.render;
+      w.carried |= tails->ta_tail.carried;
    }
    return w;
 }
@@ -631,6 +699,7 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
    uint32_t attachments = 0;
    uint16_t kinds = 0;
    struct hk_pack_waits waits = {0};
+   struct hk_pack_waits ta_waits = {0};
    struct hk_pack_tails tails = {0};
    bool unbounded_loops = false;
    bool run_query_reset = false;
@@ -647,14 +716,27 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
          cs ? hk_pack_member_threads(cs, m->query_reset) : 0;
       const uint64_t m_work =
          cs ? hk_pack_member_static_work(cs, m->query_reset) : 0;
+      const bool run_ta_consumer =
+         m && m->compute_ta_split &&
+         ((kinds | (cs ? m->kinds : 0)) & HK_SYNC_COMPUTE) != 0 &&
+         !((kinds | (cs ? m->kinds : 0)) & (HK_SYNC_STAMP | HK_SYNC_QRESET));
 
       const bool fits = cs && run.count &&
          m->query_reset == run_query_reset &&
          (!m->query_reset || ((m->kinds ^ kinds) & ~HK_SYNC_GFX_MEM) == 0) &&
          !(m->render_ran && (m->kinds & ~kinds)) &&
          hk_pack_waits_within(
-            hk_pack_chained(&tails, m->render_waits, m->chain_waits), waits) &&
-         hk_pack_waits_within(hk_pack_tail(&tails, kinds | m->kinds), waits) &&
+            hk_pack_chained(&tails, m->render_waits, m->chain_waits,
+                            !run_ta_consumer),
+            waits) &&
+         hk_pack_waits_within(
+            hk_pack_chained(&tails, m->render_ta_waits, m->chain_ta_waits,
+                            true),
+            ta_waits) &&
+         hk_pack_waits_within(
+            hk_pack_tail(&tails, kinds | m->kinds, !run_ta_consumer), waits) &&
+         hk_pack_waits_within(hk_pack_tail(&tails, kinds | m->kinds, true),
+                              ta_waits) &&
          !(unbounded_loops && cs->pack_loops) &&
          !(m_unbounded && obs_ns > 0) &&
          m_obs <= HK_PACK_MAX_OBS_NS - obs_ns &&
@@ -698,7 +780,10 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
       if (!cs && m && m->empty && run.count) {
          struct hk_pack_tails bridged = tails;
          hk_pack_add_tails(&bridged, m);
-         if (hk_pack_waits_within(hk_pack_tail(&bridged, kinds), waits)) {
+         if (hk_pack_waits_within(
+                hk_pack_tail(&bridged, kinds, !run_ta_consumer), waits) &&
+             hk_pack_waits_within(hk_pack_tail(&bridged, kinds, true),
+                                  ta_waits)) {
             run.count++;
             tails = bridged;
             continue;
@@ -745,8 +830,22 @@ hk_pack_plan(const struct hk_pack_member *members, unsigned n,
          kinds = m->kinds;
          /* It takes the carried requirements of its own classes too. */
          tails = (struct hk_pack_tails){.carried = m->carried};
-         waits = hk_pack_chained(&tails, m->render_waits,
-                                 m->chain_waits | hk_sync_full_kinds(kinds));
+         const bool start_ta_consumer =
+            m->compute_ta_split && (kinds & HK_SYNC_COMPUTE) != 0 &&
+            !(kinds & (HK_SYNC_STAMP | HK_SYNC_QRESET));
+         const uint16_t start_fs_chain =
+            m->chain_waits |
+            (start_ta_consumer
+                ? (hk_sync_full_kinds(kinds) & ~HK_SYNC_COMPUTE)
+                : hk_sync_full_kinds(kinds));
+         waits =
+            hk_pack_chained(&tails, m->render_waits, start_fs_chain, false);
+         ta_waits = hk_pack_chained(&tails, m->render_ta_waits,
+                                    m->chain_ta_waits |
+                                       hk_sync_full_kinds(kinds),
+                                    true);
+         ta_waits.render |= waits.render;
+         ta_waits.carried |= waits.carried;
          hk_pack_add_tails(&tails, m);
          unbounded_loops = m_unbounded;
          run_query_reset = m->query_reset;
@@ -791,6 +890,15 @@ hk_pack_init_packet(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
 
    assert(!cmd->sync_pass_records.size);
    hk_sync_reset(cmd);
+   cmd->qcopy_record_gen = 0;
+   cmd->qcopy_xfer_mem_barrier_gen = 0;
+   cmd->qcopy_xfer_exec_barrier_gen = 0;
+   cmd->qcopy_had_untracked_host_xfer = false;
+   cmd->state.uses_events = false;
+   cmd->cclear.att_only_expose_all_gen = 0;
+   cmd->cclear.att_only_expose_count = 0;
+   cmd->cclear.dead_clears = NULL;
+   cmd->zclear.wrote_unknown_gen = 0;
    cmd->vk.base.device = &dev->vk;
    list_inithead(&cmd->control_streams);
    list_addtail(&cs->node, &cmd->control_streams);
@@ -812,6 +920,7 @@ hk_pack_init_packet(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
  * chains separate command buffers (hk_sync_chain_kinds()). */
 struct hk_pack_left {
    uint16_t prior[HK_SYNC_NUM_KINDS];
+   uint16_t cdm_vdm_ta_prior;
    uint16_t any, cut;
 };
 
@@ -826,15 +935,21 @@ hk_pack_left(const struct hk_cmd_buffer *packet, unsigned sq)
       if (packet->sync.req[k][sq].cut)
          left.cut |= BITFIELD_BIT(k);
    }
+   if (sq == HK_SYNC_VDM)
+      left.cdm_vdm_ta_prior = packet->sync.req_cdm_vdm_ta.prior;
    return left;
 }
 
 static uint16_t
-hk_pack_chain(const struct hk_pack_left *left, uint16_t prior)
+hk_pack_chain_only(const struct hk_pack_left *left, uint16_t prior,
+                   bool include_ta)
 {
-   uint16_t kinds = prior;
-   u_foreach_bit(k, hk_sync_chain_kinds(prior) & left->any)
+   uint16_t kinds = 0;
+   const uint16_t chain = hk_sync_chain_kinds(prior);
+   u_foreach_bit(k, chain & left->any)
       kinds |= left->prior[k];
+   if (include_ta && (chain & HK_SYNC_COMPUTE))
+      kinds |= left->cdm_vdm_ta_prior;
    /* Of the renders transfer work waits for, a dependency narrowed to memory
     * writers takes over those, as the resolver does (chain_writers()). */
    if ((prior & HK_SYNC_XFER_MEM) &&
@@ -845,8 +960,16 @@ hk_pack_chain(const struct hk_pack_left *left, uint16_t prior)
    if (prior & HK_SYNC_CHAIN_COMPUTE_MEM) {
       u_foreach_bit(k, (HK_SYNC_COMPUTE | HK_SYNC_CHAIN_COMPUTE) & left->any)
          kinds |= hk_sync_vertex_prior(left->prior[k]);
+      if (include_ta)
+         kinds |= hk_sync_vertex_prior(left->cdm_vdm_ta_prior);
    }
    return kinds;
+}
+
+static uint16_t
+hk_pack_chain(const struct hk_pack_left *left, uint16_t prior, bool include_ta)
+{
+   return prior | hk_pack_chain_only(left, prior, include_ta);
 }
 
 void
@@ -858,12 +981,28 @@ hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    if (!packet || !cs || !source || !item || !preceding_kinds)
       return;
 
+   const bool ta_consumer =
+      (cs->sync.kind & HK_SYNC_COMPUTE) != 0 &&
+      !(cs->sync.kind & (HK_SYNC_STAMP | HK_SYNC_QRESET)) &&
+      !cs->sync.brl_transition && !cs->sync.heap_reset_only;
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       const struct hk_pack_left left = hk_pack_left(packet, sq);
-      cs->sync.dep[sq].prior |= hk_pack_chain(&left, item->sync.dep[sq].prior);
+      cs->sync.dep[sq].prior |=
+         hk_pack_chain(&left, item->sync.dep[sq].prior, !ta_consumer);
+      if (sq == HK_SYNC_VDM && item->sync.dep_cdm_vdm_ta.prior) {
+         if (ta_consumer) {
+            cs->sync.dep_cdm_vdm_ta.prior |= item->sync.dep_cdm_vdm_ta.prior;
+            cs->sync.dep[HK_SYNC_VDM].prior |= hk_pack_chain_only(
+               &left, item->sync.dep_cdm_vdm_ta.prior, false);
+         } else {
+            cs->sync.dep[HK_SYNC_VDM].prior |=
+               hk_pack_chain(&left, item->sync.dep_cdm_vdm_ta.prior, true);
+         }
+      }
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          const struct hk_sync_dep *req = &source->sync.req[k][sq];
-         const uint16_t prior = hk_pack_chain(&left, req->prior);
+         const bool include_ta = BITFIELD_BIT(k) != HK_SYNC_COMPUTE;
+         const uint16_t prior = hk_pack_chain(&left, req->prior, include_ta);
          packet->sync.req[k][sq].prior |= prior;
          /* A prior-only tail can name work already in this packet, or chain
           * with one that does; later command buffers then wait for the
@@ -877,8 +1016,25 @@ hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
          if (!last && (hk_sync_full_kinds(cs->sync.kind) & BITFIELD_BIT(k)))
             cs->sync.dep[sq].prior |= prior;
       }
+      if (sq == HK_SYNC_VDM && source->sync.req_cdm_vdm_ta.prior) {
+         const uint16_t ta_prior = source->sync.req_cdm_vdm_ta.prior;
+         const uint16_t ta_chained = hk_pack_chain_only(&left, ta_prior, false);
+         packet->sync.req_cdm_vdm_ta.prior |= ta_prior;
+         packet->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].prior |=
+            ta_chained;
+         if (!last && (hk_sync_full_kinds(cs->sync.kind) & HK_SYNC_COMPUTE)) {
+            if (ta_consumer) {
+               cs->sync.dep_cdm_vdm_ta.prior |= ta_prior;
+               cs->sync.dep[HK_SYNC_VDM].prior |= ta_chained;
+            } else {
+               cs->sync.dep[HK_SYNC_VDM].prior |= ta_prior | ta_chained;
+            }
+         }
+      }
    }
    packet->sync.has_gpu_query_reset |= source->sync.has_gpu_query_reset;
+   cs->sync.reads_images |= item->sync.reads_images;
+   cs->sync.writes_images |= item->sync.writes_images;
    cs->query_access |= item->query_access;
    cs->query_access_untracked |= item->query_access_untracked;
    cs->g17p_timestamp_query |= item->g17p_timestamp_query;
@@ -897,6 +1053,33 @@ hk_pack_fold_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
       }
    }
    cs->qcopy_dst_write_untracked |= item->qcopy_dst_write_untracked;
+   cs->qcopy_dst_has_write |= item->qcopy_dst_has_write;
+   if (source->qcopy_had_untracked_host_xfer) {
+      if (!packet->qcopy_had_untracked_host_xfer ||
+          source->qcopy_record_gen < packet->qcopy_record_gen)
+         packet->qcopy_record_gen = source->qcopy_record_gen;
+      packet->qcopy_had_untracked_host_xfer = true;
+   }
+   if (item->uses_bda) {
+      cs->uses_bda = true;
+      if (packet->qcopy_xfer_mem_barrier_gen || item->bda_mem_barrier_gen) {
+         cs->bda_mem_barrier_gen = MAX2(
+            cs->bda_mem_barrier_gen,
+            MAX2(packet->qcopy_xfer_mem_barrier_gen, 1u));
+      }
+   }
+   if (item->writes_bda) {
+      cs->writes_bda = true;
+      if (packet->qcopy_xfer_exec_barrier_gen || item->bda_exec_barrier_gen) {
+         cs->bda_exec_barrier_gen = MAX2(
+            cs->bda_exec_barrier_gen,
+            MAX2(packet->qcopy_xfer_exec_barrier_gen, 1u));
+      }
+   }
+   if (source->qcopy_xfer_mem_barrier_gen)
+      packet->qcopy_xfer_mem_barrier_gen++;
+   if (source->qcopy_xfer_exec_barrier_gen)
+      packet->qcopy_xfer_exec_barrier_gen++;
    if (item->qcopy_dst_writes.size && !cs->qcopy_dst_write_untracked) {
       util_dynarray_foreach(&item->qcopy_dst_writes,
                             struct hk_qcopy_dst_write, w) {
@@ -914,17 +1097,42 @@ hk_pack_fold_empty_member(struct hk_cmd_buffer *packet, struct hk_cs *cs,
    if (!packet || !cs || !source || !preceding_kinds)
       return;
 
+   if (source->qcopy_xfer_mem_barrier_gen)
+      packet->qcopy_xfer_mem_barrier_gen++;
+   if (source->qcopy_xfer_exec_barrier_gen)
+      packet->qcopy_xfer_exec_barrier_gen++;
+
+   const bool ta_consumer =
+      (cs->sync.kind & HK_SYNC_COMPUTE) != 0 &&
+      !(cs->sync.kind & (HK_SYNC_STAMP | HK_SYNC_QRESET)) &&
+      !cs->sync.brl_transition && !cs->sync.heap_reset_only;
    for (unsigned sq = 0; sq < HK_SYNC_NUM_SQ; ++sq) {
       const struct hk_pack_left left = hk_pack_left(packet, sq);
       for (unsigned k = 0; k < HK_SYNC_NUM_KINDS; ++k) {
          const struct hk_sync_dep *req = &source->sync.req[k][sq];
-         const uint16_t prior = hk_pack_chain(&left, req->prior);
+         const bool include_ta = BITFIELD_BIT(k) != HK_SYNC_COMPUTE;
+         const uint16_t prior = hk_pack_chain(&left, req->prior, include_ta);
          packet->sync.req[k][sq].prior |= prior;
          if ((hk_sync_chain_kinds(req->prior) & left.cut) ||
              (sq == HK_SYNC_CDM && (req->prior & *preceding_kinds)))
             packet->sync.req[k][sq].cut = cs;
          if (hk_sync_full_kinds(cs->sync.kind) & BITFIELD_BIT(k))
             cs->sync.dep[sq].prior |= prior;
+      }
+      if (sq == HK_SYNC_VDM && source->sync.req_cdm_vdm_ta.prior) {
+         const uint16_t ta_prior = source->sync.req_cdm_vdm_ta.prior;
+         const uint16_t ta_chained = hk_pack_chain_only(&left, ta_prior, false);
+         packet->sync.req_cdm_vdm_ta.prior |= ta_prior;
+         packet->sync.req[util_logbase2(HK_SYNC_COMPUTE)][HK_SYNC_VDM].prior |=
+            ta_chained;
+         if (hk_sync_full_kinds(cs->sync.kind) & HK_SYNC_COMPUTE) {
+            if (ta_consumer) {
+               cs->sync.dep_cdm_vdm_ta.prior |= ta_prior;
+               cs->sync.dep[HK_SYNC_VDM].prior |= ta_chained;
+            } else {
+               cs->sync.dep[HK_SYNC_VDM].prior |= ta_prior | ta_chained;
+            }
+         }
       }
    }
 }
@@ -959,6 +1167,10 @@ hk_pack_relocate_sync(struct hk_cmd_buffer *packet, struct hk_cs *cs,
             packet->sync.req[k][sq].cut = cs;
       }
    }
+   if (cs->sync.dep_cdm_vdm_ta.cut == old_cs)
+      cs->sync.dep_cdm_vdm_ta.cut = cs;
+   if (packet->sync.req_cdm_vdm_ta.cut == old_cs)
+      packet->sync.req_cdm_vdm_ta.cut = cs;
 }
 
 bool

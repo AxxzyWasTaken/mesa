@@ -1040,11 +1040,13 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
    if (varyings->cull_primitive)
       primitive_slots |= VARYING_BIT_CULL_PRIMITIVE;
    const bool unweld = agx_m5_mesh_unwelds(varyings);
-   /* Without per-primitive layer or viewport words, per-primitive words can
-    * instead travel on the provoking vertex alone (mesh_layout_provoking),
-    * where private vertices for every corner do not fit. A vertex layer
-    * (vertex_layer) is a vertex word, which the private copies take too. */
-   const bool provoking_ok = unweld &&
+   /* Without per-primitive layer, viewport, or line stipple words,
+    * per-primitive words can instead travel on the provoking vertex alone
+    * (mesh_layout_provoking), where private vertices for every corner do not
+    * fit. Line stipple writes a per-line record to both endpoints and requires
+    * private unwelded vertices. A vertex layer (vertex_layer) is a vertex word,
+    * which the private copies take too. */
+   const bool provoking_ok = unweld && !varyings->line_stipple_root_B &&
       (!varyings->lv || varyings->vertex_layer);
    unsigned threads=s->info.workgroup_size[0]*s->info.workgroup_size[1]*
                     s->info.workgroup_size[2];
@@ -1127,7 +1129,12 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
          layout.bytes += marks;
       }
    }
-   unsigned physical_threads=MAX2(threads,MIN2(layout.export_vertices,32));
+   /* SIMD group 0 exports with one lane per vertex, primitive and index
+    * word of a 32-wide batch, so give it enough lanes for the largest. */
+   const unsigned export_lanes =
+      MAX3(layout.export_vertices, s->info.mesh.max_primitives_out,
+           DIV_ROUND_UP(prim_vertices(s) * s->info.mesh.max_primitives_out, 4));
+   unsigned physical_threads=MAX2(threads,MIN2(export_lanes,32));
    bool counts=false;
    nir_foreach_function_impl(impl,s) {
       nir_foreach_block(block,impl) {
@@ -1467,17 +1474,16 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
    nir_allocate_mesh_uvb_agx(&b,p,v);
    nir_def *lane=nir_load_subgroup_invocation(&b);
    if (varyings->line_stipple_root_B && prim_vertices(s) == 2) {
+      assert(layout.unweld && !layout.provoking);
       const unsigned pos_plane = first_plane(varyings, VARYING_SLOT_POS);
       const unsigned ls_plane = first_plane(varyings, AGX_LINE_STIPPLE_SLOT);
       for (unsigned prim = 0; prim < s->info.mesh.max_primitives_out; prim += 32) {
          nir_def *index = nir_iadd_imm(&b, lane, prim);
          nir_push_if(&b, nir_ult(&b, index, nir_u2u32(&b, p)));
-         nir_def *v0_idx = nir_u2u32(&b, nir_load_shared(&b, 1, 8,
-            nir_iadd_imm(&b, nir_imul_imm(&b, index, 2), layout.output_base),
-            .align_mul = 1));
-         nir_def *v1_idx = nir_u2u32(&b, nir_load_shared(&b, 1, 8,
-            nir_iadd_imm(&b, nir_imul_imm(&b, index, 2), layout.output_base + 1),
-            .align_mul = 1));
+         /* Unwelding gave primitive index private identity endpoints 2*index
+          * and 2*index+1, so each line writes disjoint vertex slots. */
+         nir_def *v0_idx = nir_imul_imm(&b, index, 2);
+         nir_def *v1_idx = nir_iadd_imm(&b, v0_idx, 1);
          nir_def *p0_c[4], *p1_c[4];
          for (unsigned c = 0; c < 4; ++c) {
             unsigned off = layout.position + layout.plane_stride * (pos_plane + c);
@@ -1526,8 +1532,13 @@ agx_nir_lower_m5_mesh(nir_shader *s, struct agx_m5_mesh_varyings *varyings)
          nir_pop_if(&b, NULL);
       }
       b.fp_math_ctrl = fp;
-      nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP,
-                  .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared);
+      /* UVB exports read positions from threadgroup memory outside this
+       * subgroup; keep subgroup execution scope (inside subgroup 0 only) and
+       * fence threadgroup memory. */
+      nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP,
+                  .memory_scope = SCOPE_WORKGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
    }
    if (varyings->viewport_remap_root_B) {
       /* Last, as everything above reads or moves positions in the viewport of

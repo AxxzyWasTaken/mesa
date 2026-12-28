@@ -260,6 +260,7 @@ test_trace_rays_select_flush(void)
    assert(!cmd->state.cs.cdm_stream_has_images);
    /* The linked launch follows the flush. */
    assert(f.cs.strong_flush_end != f.cs.current);
+   assert(f.cs.may_write_ro_shadow_buf);
    assert(f.cs.calls_stream);
 
    /* A dependency between two traces still flushes in front of the second
@@ -296,7 +297,8 @@ test_trace_rays_select_flush(void)
    hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
    assert(cmd->state.cs.cdm_stream_has_images);
 
-   /* Where every dependency takes memory scope, so does this flush. */
+   /* Where every dependency takes memory scope, so does this flush, while the
+    * returning Stream Link still leaves may_write_ro_shadow_buf set. */
    f.dev.may_alias_memory = true;
    start = f.cs.current;
    hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
@@ -304,6 +306,19 @@ test_trace_rays_select_flush(void)
    end = f.cs.current;
    assert(end[-3] == before_link && end[-4] == strong_memory);
    assert(count_words(start, end, strong) == 0);
+   assert(f.cs.may_write_ro_shadow_buf);
+
+   /* Likewise when a pending sparse transfer upgrades the flush before the
+    * link to memory scope via hk_cdm_deferred_memory_scope(). */
+   f.dev.may_alias_memory = false;
+   f.cs.has_unflushed_sparse_xfer_dst = true;
+   start = f.cs.current;
+   hk_CmdTraceRaysKHR(cb, &sbt, &sbt, &sbt, &sbt, 64, 64, 1);
+   assert(!vk_command_buffer_has_error(&cmd->vk));
+   end = f.cs.current;
+   assert(end[-3] == before_link && end[-4] == strong_memory);
+   assert(!f.cs.has_unflushed_sparse_xfer_dst);
+   assert(f.cs.may_write_ro_shadow_buf);
 
    cmd->rt.pipeline = NULL;
    for (unsigned k = 0; k < ARRAY_SIZE(kernels); ++k)

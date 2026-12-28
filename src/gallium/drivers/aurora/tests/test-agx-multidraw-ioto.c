@@ -14,9 +14,12 @@
 #include <unistd.h>
 
 #include "aurora/compiler/agx_compile.h"
+#include "aurora/lib/agx3c_va.h"
 #include "aurora/lib/agx_vdm_hal200_direct_draw_core.h"
 #include "aurora/lib/agx_vdm_index_list_core.h"
 #include "aurora/lib/agx_vdm_state_core.h"
+#include "aurora/lib/agx_vdm_stream_link_core.h"
+#include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
@@ -110,6 +113,98 @@ create_fs(struct pipe_context *pctx, bool ubo)
    return fs;
 }
 
+static void
+store_varying_var(nir_builder *b, gl_varying_slot slot, nir_def *value)
+{
+   nir_variable *var = nir_create_variable_with_location(
+      b->shader, nir_var_shader_out, slot, glsl_vec4_type());
+   nir_store_var(b, var, value, 0xf);
+}
+
+static void *
+create_vs_var0(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_VERTEX, &agx_nir_options, "multidraw-ioto VS var0");
+   nir_def *x = nir_u2f32(&b, nir_load_vertex_id(&b));
+   store_varying_var(&b, VARYING_SLOT_POS,
+                     nir_vec4(&b, x, x, nir_imm_float(&b, 0.0f),
+                              nir_imm_float(&b, 1.0f)));
+   store_varying_var(&b, VARYING_SLOT_VAR0, nir_replicate(&b, x, 4));
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+   };
+   void *vs = pctx->create_vs_state(pctx, &state);
+   CHECK(vs);
+   return vs;
+}
+
+static void *
+create_tes(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_TESS_EVAL, &agx_nir_options, "multidraw-ioto TES");
+   b.shader->info.tess._primitive_mode = TESS_PRIMITIVE_TRIANGLES;
+   b.shader->info.tess.spacing = TESS_SPACING_EQUAL;
+   nir_def *coord = nir_load_tess_coord(&b);
+   nir_def *pos = nir_vec4(&b, nir_channel(&b, coord, 0),
+                           nir_channel(&b, coord, 1), nir_imm_float(&b, 0.0f),
+                           nir_imm_float(&b, 1.0f));
+   store_varying_var(&b, VARYING_SLOT_POS, pos);
+   store_varying_var(&b, VARYING_SLOT_VAR0, pos);
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+   };
+   void *tes = pctx->create_tes_state(pctx, &state);
+   CHECK(tes);
+   return tes;
+}
+
+static void *
+create_gs(struct pipe_context *pctx)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_GEOMETRY, &agx_nir_options, "multidraw-ioto GS");
+   b.shader->info.gs.input_primitive = MESA_PRIM_TRIANGLES;
+   b.shader->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+   b.shader->info.gs.vertices_in = 3;
+   b.shader->info.gs.vertices_out = 3;
+   b.shader->info.gs.invocations = 1;
+   b.shader->info.gs.active_stream_mask = 1;
+
+   nir_variable *in =
+      nir_variable_create(b.shader, nir_var_shader_in,
+                          glsl_array_type(glsl_vec4_type(), 3, 0), "in");
+   in->data.location = VARYING_SLOT_VAR0;
+   nir_variable *pos = nir_create_variable_with_location(
+      b.shader, nir_var_shader_out, VARYING_SLOT_POS, glsl_vec4_type());
+
+   nir_def *first = nir_load_array_var_imm(&b, in, 0);
+   nir_push_if(&b, nir_flt_imm(&b, nir_channel(&b, first, 0), 100.0));
+   for (unsigned v = 0; v < 3; ++v) {
+      nir_def *value = nir_load_array_var_imm(&b, in, v);
+      nir_store_var(&b, pos, value, 0xf);
+      nir_emit_vertex(&b, .stream_id = 0);
+   }
+   nir_end_primitive(&b, .stream_id = 0);
+   nir_pop_if(&b, NULL);
+   nir_shader_gather_info(b.shader, b.impl);
+
+   struct pipe_shader_state state = {
+      .type = PIPE_SHADER_IR_NIR,
+      .ir.nir = b.shader,
+   };
+   void *gs = pctx->create_gs_state(pctx, &state);
+   CHECK(gs);
+   return gs;
+}
+
 /* Locate a batch pool BO containing GPU address va and read len bytes. */
 static bool
 read_pool_va(struct agx_batch *batch, uint64_t va, void *out, size_t len)
@@ -123,6 +218,27 @@ read_pool_va(struct agx_batch *batch, uint64_t va, void *out, size_t len)
          if (!cpu)
             return false;
          memcpy(out, cpu + (va - bo->va->addr), len);
+         return true;
+      }
+   }
+   return false;
+}
+
+/* Locate a batch pool BO containing mapped CPU pointer ptr and return its VA. */
+static bool
+find_pool_cpu_va(struct agx_batch *batch, const uint8_t *ptr, size_t len,
+                 uint64_t *va_out)
+{
+   util_dynarray_foreach(&batch->pool.bos, struct agx_bo *, bo_ptr) {
+      struct agx_bo *bo = *bo_ptr;
+      if (!bo || !bo->va)
+         continue;
+      const uint8_t *cpu = agx_bo_map(bo);
+      if (!cpu)
+         continue;
+      if (ptr >= cpu && (size_t)(ptr - cpu) <= bo->size &&
+          len <= bo->size - (size_t)(ptr - cpu)) {
+         *va_out = bo->va->addr + (uint64_t)(ptr - cpu);
          return true;
       }
    }
@@ -385,14 +501,47 @@ main(void)
          .index_size = 1,
          .index.resource = ib_u8,
          .instance_count = 1,
+         .primitive_restart = true,
+         .restart_index = 0xffu,
       };
       struct pipe_draw_start_count_bias u8_draws[2] = {
          {.start = 0, .count = 3, .index_bias = 0},
          {.start = 3, .count = 3, .index_bias = 0},
       };
+      const uint64_t u8_bo_va = agx_resource(ib_u8)->bo->va->addr;
+      const uint64_t u8_bo_end = u8_bo_va + agx_resource(ib_u8)->bo->size;
+
+      /* Single U8 draw: HAL300 (M5 and G18G) must widen U8 indices to U16. */
+      const uint64_t d_u8_single = ctx->perf.draws;
+      pctx->draw_vbo(pctx, &u8_info, 0, NULL, &u8_draws[0], 1);
+      CHECK(ctx->perf.draws == d_u8_single + 1);
+      if (hal300) {
+         struct agx_vdm_index_list_direct_indexed_info unpacked = {0};
+         CHECK(agx_vdm_index_list_direct_indexed_unpack(
+            agx_vdm_index_list_record_chip(dev->chip),
+            ctx->batch->vdm.current - 32, 32, &unpacked));
+         CHECK(unpacked.index_size == AGX_VDM_INDEX_LIST_INDEX_SIZE_U16);
+         CHECK(unpacked.count == 3 && unpacked.instances == 1);
+         CHECK(unpacked.restart_enable);
+         CHECK(unpacked.index_buffer < u8_bo_va ||
+               unpacked.index_buffer >= u8_bo_end);
+      }
+
+      /* Multi-draw U8: HAL300 must route through U8->U16 widening per draw. */
       const uint64_t d_u8 = ctx->perf.draws;
       pctx->draw_vbo(pctx, &u8_info, 0, NULL, u8_draws, ARRAY_SIZE(u8_draws));
       CHECK(ctx->perf.draws == d_u8 + 2);
+      if (hal300) {
+         struct agx_vdm_index_list_direct_indexed_info unpacked = {0};
+         CHECK(agx_vdm_index_list_direct_indexed_unpack(
+            agx_vdm_index_list_record_chip(dev->chip),
+            ctx->batch->vdm.current - 32, 32, &unpacked));
+         CHECK(unpacked.index_size == AGX_VDM_INDEX_LIST_INDEX_SIZE_U16);
+         CHECK(unpacked.count == 3 && unpacked.instances == 1);
+         CHECK(unpacked.restart_enable);
+         CHECK(unpacked.index_buffer < u8_bo_va ||
+               unpacked.index_buffer >= u8_bo_end);
+      }
 
       pctx->flush(pctx, NULL, 0);
       if (!g18g) CHECK(!ctx->any_faults); else ctx->any_faults = false;
@@ -640,6 +789,212 @@ main(void)
       pctx->flush(pctx, NULL, 0);
       if (!g18g) CHECK(!ctx->any_faults); else ctx->any_faults = false;
       pipe_resource_reference(&mdi_buf, NULL);
+   }
+
+   /* ---------------------------------------------------------------------
+    * 7. HAL300 (M5 and G18G) VDM Stream Link compaction and CDM stream-full
+    *    batch rollover
+    * --------------------------------------------------------------------- */
+   if (hal300) {
+      pctx->bind_vs_state(pctx, vs_plain);
+      struct pipe_draw_info link_info = {
+         .mode = MESA_PRIM_TRIANGLES,
+         .instance_count = 1,
+      };
+      struct pipe_draw_start_count_bias link_draws[2] = {
+         {.start = 0, .count = 3},
+         {.start = 3, .count = 3},
+      };
+
+      /* 7a. Trigger a VDM chunk rollover in agx_draw_vbo() and verify the
+       * Stream Link target is compacted relative to AGX_M5_DRIVER_BASE. */
+      pctx->draw_vbo(pctx, &link_info, 0, NULL, &link_draws[0], 1);
+      CHECK(ctx->batch && ctx->batch->vdm.bo);
+      uint8_t *link_pos = ctx->batch->vdm.current;
+      ctx->batch->vdm.end = link_pos + 0x400;
+
+      pctx->draw_vbo(pctx, &link_info, 0, NULL, &link_draws[1], 1);
+      CHECK(ctx->batch && ctx->batch->vdm.end != link_pos + 0x400);
+      const uint8_t *new_chunk_cpu = ctx->batch->vdm.end - 65536;
+      CHECK(ctx->batch->vdm.current > new_chunk_cpu &&
+            ctx->batch->vdm.current <= ctx->batch->vdm.end);
+      uint64_t new_chunk_gpu = 0;
+      CHECK(find_pool_cpu_va(ctx->batch, new_chunk_cpu, 65536, &new_chunk_gpu));
+      uint64_t expected_compact = 0;
+      CHECK(agx_m5_vdm_compact(new_chunk_gpu, &expected_compact));
+      CHECK(new_chunk_gpu >= AGX_M5_DRIVER_BASE &&
+            expected_compact != new_chunk_gpu);
+      uint64_t link_target = 0;
+      CHECK(agx_vdm_stream_link_core_unpack(
+         dev->chip, link_pos, AGX_VDM_STREAM_LINK_CORE_LENGTH, &link_target));
+      CHECK(link_target == expected_compact);
+
+      /* 7b. Trigger a second VDM chunk rollover from agx_draw_multi(). */
+      uint8_t *multi_link_pos = ctx->batch->vdm.current;
+      ctx->batch->vdm.end = multi_link_pos + 0x400;
+
+      pctx->draw_vbo(pctx, &link_info, 0, NULL, link_draws,
+                     ARRAY_SIZE(link_draws));
+      CHECK(ctx->batch && ctx->batch->vdm.end != multi_link_pos + 0x400);
+      const uint8_t *multi_chunk_cpu = ctx->batch->vdm.end - 65536;
+      CHECK(ctx->batch->vdm.current > multi_chunk_cpu &&
+            ctx->batch->vdm.current <= ctx->batch->vdm.end);
+      uint64_t multi_chunk_gpu = 0;
+      CHECK(find_pool_cpu_va(ctx->batch, multi_chunk_cpu, 65536,
+                             &multi_chunk_gpu));
+      uint64_t multi_compact = 0;
+      CHECK(agx_m5_vdm_compact(multi_chunk_gpu, &multi_compact));
+      uint64_t multi_target = 0;
+      CHECK(agx_vdm_stream_link_core_unpack(
+         dev->chip, multi_link_pos, AGX_VDM_STREAM_LINK_CORE_LENGTH,
+         &multi_target));
+      CHECK(multi_target == multi_compact);
+
+      pctx->flush(pctx, NULL, 0);
+      if (!g18g) CHECK(!ctx->any_faults); else ctx->any_faults = false;
+
+      /* 7c. Verify CDM stream-full forces a fresh batch on HAL300 instead of
+       * linking batch->cdm into another BO while recording offsets from
+       * batch->cdm.bo. */
+      struct pipe_query *ia_q = pctx->create_query(
+         pctx, PIPE_QUERY_PIPELINE_STATISTICS_SINGLE,
+         PIPE_STAT_QUERY_IA_VERTICES);
+      CHECK(ia_q);
+      CHECK(pctx->begin_query(pctx, ia_q));
+      pctx->draw_vbo(pctx, &link_info, 0, NULL, &link_draws[0], 1);
+      CHECK(ctx->batch && ctx->batch->draws == 1 && ctx->batch->cdm.bo);
+      ctx->batch->cdm.end = ctx->batch->cdm.current + 0x1000;
+
+      pctx->draw_vbo(pctx, &link_info, 0, NULL, &link_draws[1], 1);
+      CHECK(ctx->batch && ctx->batch->draws == 1 && ctx->batch->cdm.bo);
+      const uint8_t *cdm_base = agx_bo_map(ctx->batch->cdm.bo);
+      CHECK(cdm_base && ctx->batch->cdm.current >= cdm_base &&
+            ctx->batch->cdm.current <= cdm_base + ctx->batch->cdm.bo->size);
+
+      CHECK(pctx->end_query(pctx, ia_q));
+      pctx->destroy_query(pctx, ia_q);
+      pctx->flush(pctx, NULL, 0);
+      if (!g18g) CHECK(!ctx->any_faults); else ctx->any_faults = false;
+
+      /* 7d. Verify nested driver draws (agx_draw_patches /
+       * agx_draw_without_restart) never trigger a mid-draw CDM flush when a
+       * geometry shader is bound, while outer GS draws still roll over. */
+      void *vs_var0 = create_vs_var0(pctx);
+      void *tes = create_tes(pctx);
+      void *gs = create_gs(pctx);
+
+      CHECK(!agx_draw_should_flush_compute_stream(ctx, false));
+      CHECK(agx_draw_should_flush_compute_stream(ctx, true));
+
+      pctx->bind_gs_state(pctx, gs);
+      CHECK(agx_draw_should_flush_compute_stream(ctx, false));
+      CHECK(agx_draw_should_flush_compute_stream(ctx, true));
+
+      ctx->in_tess = true;
+      CHECK(!agx_draw_should_flush_compute_stream(ctx, false));
+      CHECK(!agx_draw_should_flush_compute_stream(ctx, true));
+      ctx->in_tess = false;
+
+      ctx->active_draw_without_restart = true;
+      CHECK(!agx_draw_should_flush_compute_stream(ctx, false));
+      CHECK(!agx_draw_should_flush_compute_stream(ctx, true));
+      ctx->active_draw_without_restart = false;
+
+      if (g18g) {
+         pctx->bind_vs_state(pctx, vs_var0);
+
+         /* Outer GS draw with < 64 KiB remaining in batch->cdm rolls over. */
+         pctx->draw_vbo(pctx, &link_info, 0, NULL, &link_draws[0], 1);
+         CHECK(ctx->batch && ctx->batch->draws == 1 && ctx->batch->cdm.bo);
+         const uint32_t gs_seq = ctx->batch->seqnum;
+         ctx->batch->cdm.end = ctx->batch->cdm.current + 0x1000;
+
+         pctx->draw_vbo(pctx, &link_info, 0, NULL, &link_draws[1], 1);
+         CHECK(ctx->batch && ctx->batch->seqnum != gs_seq &&
+               ctx->batch->draws == 1 && ctx->batch->cdm.bo);
+         const uint8_t *gs_cdm_base = agx_bo_map(ctx->batch->cdm.bo);
+         CHECK(gs_cdm_base && ctx->batch->cdm.current >= gs_cdm_base &&
+               ctx->batch->cdm.current <=
+                  gs_cdm_base + ctx->batch->cdm.bo->size);
+
+         /* Nested agx_draw_without_restart() with GS: start at exactly 64 KiB
+          * remaining so the unroll kernel crosses below 64 KiB before the
+          * nested draw_vbo(); the nested draw must stay in the same batch and
+          * preserve batch->heap. */
+         struct pipe_draw_info restart_info = {
+            .mode = MESA_PRIM_TRIANGLE_STRIP,
+            .index_size = 2,
+            .index.resource = ib,
+            .primitive_restart = true,
+            .restart_index = 0xffffu,
+            .instance_count = 1,
+         };
+         pctx->draw_vbo(pctx, &restart_info, 0, NULL, &link_draws[0], 1);
+         CHECK(ctx->batch && ctx->batch->cdm.bo && ctx->batch->heap != 0);
+         CHECK((size_t)(ctx->batch->cdm.end - ctx->batch->cdm.current) >=
+               0x10000);
+         const uint32_t restart_seq = ctx->batch->seqnum;
+         const unsigned restart_draws = ctx->batch->draws;
+         const uint64_t restart_heap = ctx->batch->heap;
+         struct agx_bo *restart_cdm_bo = ctx->batch->cdm.bo;
+         ctx->batch->cdm.end = ctx->batch->cdm.current + 0x10000;
+
+         pctx->draw_vbo(pctx, &restart_info, 0, NULL, &link_draws[0], 1);
+         CHECK(ctx->batch && ctx->batch->seqnum == restart_seq);
+         CHECK(ctx->batch->cdm.bo == restart_cdm_bo);
+         CHECK(ctx->batch->draws == restart_draws + 1);
+         CHECK(ctx->batch->heap == restart_heap);
+         CHECK((size_t)(ctx->batch->cdm.end - ctx->batch->cdm.current) <
+               0x10000);
+         CHECK(!ctx->active_draw_without_restart);
+
+         pctx->flush(pctx, NULL, 0);
+         ctx->any_faults = false;
+
+         /* Nested agx_draw_patches() with TES + GS: start at exactly 64 KiB
+          * remaining so the tessellation kernels cross below 64 KiB before the
+          * nested draw_vbo(); the nested draw must stay in the same batch and
+          * preserve both batch->heap and batch->uniforms.tess_params. */
+         pctx->set_patch_vertices(pctx, 3);
+         pctx->set_tess_state(pctx, (float[]){2, 2, 2, 2}, (float[]){2, 2});
+         pctx->bind_tes_state(pctx, tes);
+         struct pipe_draw_info patch_info = {
+            .mode = MESA_PRIM_PATCHES,
+            .instance_count = 1,
+         };
+         pctx->draw_vbo(pctx, &patch_info, 0, NULL, &link_draws[0], 1);
+         CHECK(ctx->batch && ctx->batch->cdm.bo && ctx->batch->heap != 0 &&
+               ctx->batch->uniforms.tess_params != 0);
+         CHECK((size_t)(ctx->batch->cdm.end - ctx->batch->cdm.current) >=
+               0x10000);
+         const uint32_t tess_seq = ctx->batch->seqnum;
+         const unsigned tess_draws = ctx->batch->draws;
+         const uint64_t tess_heap = ctx->batch->heap;
+         const uint64_t prev_tess_params = ctx->batch->uniforms.tess_params;
+         struct agx_bo *tess_cdm_bo = ctx->batch->cdm.bo;
+         ctx->batch->cdm.end = ctx->batch->cdm.current + 0x10000;
+
+         pctx->draw_vbo(pctx, &patch_info, 0, NULL, &link_draws[0], 1);
+         CHECK(ctx->batch && ctx->batch->seqnum == tess_seq);
+         CHECK(ctx->batch->cdm.bo == tess_cdm_bo);
+         CHECK(ctx->batch->draws == tess_draws + 1);
+         CHECK(ctx->batch->heap == tess_heap);
+         CHECK(ctx->batch->uniforms.tess_params != 0 &&
+               ctx->batch->uniforms.tess_params != prev_tess_params);
+         CHECK((size_t)(ctx->batch->cdm.end - ctx->batch->cdm.current) <
+               0x10000);
+         CHECK(!ctx->in_tess);
+
+         pctx->bind_tes_state(pctx, NULL);
+         pctx->flush(pctx, NULL, 0);
+         ctx->any_faults = false;
+      }
+
+      pctx->bind_gs_state(pctx, NULL);
+      pctx->bind_vs_state(pctx, vs_plain);
+      pctx->delete_gs_state(pctx, gs);
+      pctx->delete_tes_state(pctx, tes);
+      pctx->delete_vs_state(pctx, vs_var0);
    }
 
    /* Suppress unused warning on non-G18G */

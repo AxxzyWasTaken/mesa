@@ -197,16 +197,39 @@ TEST(NarrowBarriers, Subgroup0MergedPhasePreservesCrossSubgroupHazard)
 
 TEST(NarrowBarriers, Subgroup0OtherMemoryOrdered)
 {
-   for (bool readonly : {false, true}) {
+   /* 0: mutable load_global -> MUST keep SCOPE_WORKGROUP
+    * 1: aliased NonWritable|CanReorder load_global (no RESTRICT) -> MUST keep
+    *    SCOPE_WORKGROUP because lane 63 may write aliased memory after barrier
+    * 2: restrict NonWritable|CanReorder|Restrict load_global -> narrows
+    * 3: load_global_constant (no RESTRICT needed) -> narrows
+    * 4: load_ubo (no RESTRICT needed) -> narrows */
+   for (unsigned mode = 0; mode < 5; ++mode) {
+      SCOPED_TRACE(mode);
       nir_builder b = compute_shader("other-mem-order", 64);
       b.shader->info.shared_size = 4;
       nir_def *t = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
-      const gl_access_qualifier ro =
-         (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
-      nir_def *flag = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0));
-      nir_intrinsic_set_align(nir_def_as_intrinsic(flag), 4, 0);
-      if (readonly)
-         nir_intrinsic_set_access(nir_def_as_intrinsic(flag), ro);
+      nir_def *flag = NULL;
+      if (mode == 3) {
+         flag = nir_load_global_constant(&b, 1, 32, nir_imm_int64(&b, 0),
+                                         .align_mul = 4);
+      } else if (mode == 4) {
+         flag = nir_load_ubo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                             .align_mul = 4, .range = 4);
+      } else {
+         flag = nir_load_global(&b, 1, 32, nir_imm_int64(&b, 0));
+         nir_intrinsic_set_align(nir_def_as_intrinsic(flag), 4, 0);
+         if (mode == 1) {
+            nir_intrinsic_set_access(
+               nir_def_as_intrinsic(flag),
+               (gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                     ACCESS_CAN_REORDER));
+         } else if (mode == 2) {
+            nir_intrinsic_set_access(
+               nir_def_as_intrinsic(flag),
+               (gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                     ACCESS_CAN_REORDER | ACCESS_RESTRICT));
+         }
+      }
       emit_barrier(&b, nir_var_mem_shared, SCOPE_WORKGROUP, SCOPE_WORKGROUP);
       nir_push_if(&b, nir_ieq_imm(&b, t, 63));
       store_global_word(&b, nir_imm_int(&b, 1), nir_imm_int64(&b, 0));
@@ -217,8 +240,7 @@ TEST(NarrowBarriers, Subgroup0OtherMemoryOrdered)
       nir_validate_shader(b.shader, "other-mem-order");
       mesa_scope scope;
       collect_barrier_exec_scopes(b.shader, &scope, 1);
-      EXPECT_EQ(scope, readonly ? SCOPE_SUBGROUP : SCOPE_WORKGROUP)
-         << "readonly=" << readonly;
+      EXPECT_EQ(scope, mode >= 2 ? SCOPE_SUBGROUP : SCOPE_WORKGROUP);
       ralloc_free(b.shader);
    }
 }
@@ -289,7 +311,7 @@ TEST(NarrowBarriers, Subgroup0Linearized2DAnd3DLocalId)
     * of gl_LocalInvocationIndex / HLSL SV_GroupIndex). Barriers after tid < 32
     * and tid < 16 must narrow while the initial full-workgroup barrier stays
     * SCOPE_WORKGROUP. */
-   for (unsigned mode = 0; mode < 5; ++mode) {
+   for (unsigned mode = 0; mode < 6; ++mode) {
       const bool is_3d = mode == 2;
       nir_builder b = is_3d ? compute_shader("linear-3d", 8, 8, 4)
                             : compute_shader("linear-2d", 16, 16, 1);
@@ -308,11 +330,16 @@ TEST(NarrowBarriers, Subgroup0Linearized2DAnd3DLocalId)
                                        nir_imm_int(&b, 3));
          t = nir_imadshl_agx(&b, lx, nir_imm_int(&b, 1), yz, nir_imm_int(&b, 3));
       } else if (mode == 3) {
-         /* Wrong stride (8 instead of 16): tid < 32 reaches y=2..3 (subgroup 1)! */
-         t = nir_imadshl_agx(&b, lx, nir_imm_int(&b, 1), ly, nir_imm_int(&b, 3));
-      } else {
+         /* Wrong stride (4 instead of 16): even tid < 16 reaches y=3 (subgroup 1)! */
+         t = nir_imadshl_agx(&b, lx, nir_imm_int(&b, 1), ly, nir_imm_int(&b, 2));
+      } else if (mode == 4) {
          /* Transposed (ly + lx * 16): tid < 32 covers x=0..1 across all y=0..15! */
          t = nir_imadshl_agx(&b, ly, nir_imm_int(&b, 1), lx, nir_imm_int(&b, 4));
+      } else {
+         /* Half stride (8 instead of 16): t < 32 reaches y=2..3 (subgroup 1,
+          * must stay SCOPE_WORKGROUP), while t < 16 forces y<=1 so true linear
+          * tid <= 31 (provably subgroup 0, narrows to SCOPE_SUBGROUP). */
+         t = nir_imadshl_agx(&b, lx, nir_imm_int(&b, 1), ly, nir_imm_int(&b, 3));
       }
       nir_def *addr = nir_u2u16(&b, nir_ishl_imm(&b, t, 2));
       store_shared_word(&b, t, addr);
@@ -331,16 +358,17 @@ TEST(NarrowBarriers, Subgroup0Linearized2DAnd3DLocalId)
       store_global_word(&b, sum, nir_imm_int64(&b, 0));
       nir_pop_if(&b, NULL);
 
-      const bool expect_narrow = mode < 3;
-      EXPECT_EQ(agx_nir_narrow_subgroup0_barriers(b.shader), expect_narrow)
+      const bool expect_narrow_32 = mode < 3;
+      const bool expect_narrow_16 = mode < 3 || mode == 5;
+      EXPECT_EQ(agx_nir_narrow_subgroup0_barriers(b.shader), expect_narrow_16)
          << "mode=" << mode;
       nir_validate_shader(b.shader, "linear-local-id");
       mesa_scope scopes[3];
       collect_barrier_exec_scopes(b.shader, scopes, 3);
       EXPECT_EQ(scopes[0], SCOPE_WORKGROUP) << "mode=" << mode;
-      EXPECT_EQ(scopes[1], expect_narrow ? SCOPE_SUBGROUP : SCOPE_WORKGROUP)
+      EXPECT_EQ(scopes[1], expect_narrow_32 ? SCOPE_SUBGROUP : SCOPE_WORKGROUP)
          << "mode=" << mode;
-      EXPECT_EQ(scopes[2], expect_narrow ? SCOPE_SUBGROUP : SCOPE_WORKGROUP)
+      EXPECT_EQ(scopes[2], expect_narrow_16 ? SCOPE_SUBGROUP : SCOPE_WORKGROUP)
          << "mode=" << mode;
       ralloc_free(b.shader);
    }
@@ -572,8 +600,12 @@ count_agx3_barrier(const agx_shader_part &part, enum agx_isa_encoding encoding,
    const uint8_t *code = static_cast<const uint8_t *>(part.binary);
    int n = 0;
    for (unsigned i = part.info.main_offset;
-        i + bar.length <= part.info.main_offset + part.info.main_size; ++i)
-      n += !memcmp(code + i, bar.bytes, bar.length);
+        i + bar.length <= part.info.main_offset + part.info.main_size; ++i) {
+      if (bar.length >= 6)
+         n += agx3_scoped_barrier_matches_any_wait(encoding, &bar, code + i);
+      else
+         n += !memcmp(code + i, bar.bytes, bar.length);
+   }
    return n;
 }
 
@@ -948,34 +980,110 @@ TEST(NarrowBarriers, PruneBarrierModesPreservesRealHazards)
       ralloc_free(b.shader);
    }
 
-   /* 3. Pure WAR (tex_read -> AllMemoryBarrierWithGroupSync() -> imageStore,
-    *    zero writes before B): drops nir_var_image (no texture cache
-    *    invalidation needed) and clamps SCOPE_DEVICE -> SCOPE_WORKGROUP (no
-    *    DEVICE_FENCE flush), while keeping nir_var_mem_global at
-    *    SCOPE_WORKGROUP so pending tex loads drain before the rendezvous. */
-   {
+   /* 3. Pure intra-workgroup WAR (tex_read -> AllMemoryBarrierWithGroupSync()
+    *    -> plain non-coherent imageStore or store_global, zero writes before
+    *    B): drops nir_var_image (no texture cache invalidation needed) and
+    *    clamps SCOPE_DEVICE -> SCOPE_WORKGROUP (no DEVICE_FENCE flush), while
+    *    keeping nir_var_mem_global at SCOPE_WORKGROUP so pending tex loads
+    *    drain at the rendezvous. Read-only texture + shared-only barriers
+    *    still collapse to shared-only at SCOPE_WORKGROUP. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      SCOPED_TRACE(mode);
       nir_builder b = compute_shader("tex-war-clamps-wg", 64);
       b.shader->info.shared_size = 256;
       nir_def *t = nir_load_local_invocation_index(&b);
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *saddr = nir_u2u16(&b, nir_ishl_imm(&b, t, 2));
       nir_def *val = emit_tex_fetch(&b, nir_vec2(&b, t, nir_imm_int(&b, 0)),
                                     nir_texop_txf);
+      if (mode != 0)
+         store_shared_word(&b, nir_channel(&b, val, 0), saddr);
       nir_intrinsic_instr *bar = emit_all_mem_barrier(&b);
-      nir_intrinsic_instr *st = nir_bindless_image_store(
-         &b, nir_imm_int(&b, 0),
-         nir_vec4(&b, t, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
-                  nir_imm_int(&b, 0)),
-         nir_imm_int(&b, 0), val, nir_imm_int(&b, 0));
-      nir_intrinsic_set_image_dim(st, GLSL_SAMPLER_DIM_2D);
-      nir_intrinsic_set_format(st, PIPE_FORMAT_R32G32B32A32_FLOAT);
-      nir_intrinsic_set_src_type(st, nir_type_float32);
+      if (mode == 0) {
+         nir_intrinsic_instr *st = nir_bindless_image_store(
+            &b, nir_imm_int(&b, 0),
+            nir_vec4(&b, t, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                     nir_imm_int(&b, 0)),
+            nir_imm_int(&b, 0), val, nir_imm_int(&b, 0));
+         nir_intrinsic_set_image_dim(st, GLSL_SAMPLER_DIM_2D);
+         nir_intrinsic_set_format(st, PIPE_FORMAT_R32G32B32A32_FLOAT);
+         nir_intrinsic_set_src_type(st, nir_type_float32);
+      } else if (mode == 1) {
+         nir_def *s = load_shared_word(
+            &b, nir_u2u16(&b, nir_ishl_imm(
+                                 &b, nir_ixor(&b, t, nir_imm_int(&b, 1)), 2)));
+         store_global_word(&b, s, base);
+      } else {
+         nir_def *s = load_shared_word(
+            &b, nir_u2u16(&b, nir_ishl_imm(
+                                 &b, nir_ixor(&b, t, nir_imm_int(&b, 1)), 2)));
+         store_shared_word(&b, s, saddr);
+      }
 
       EXPECT_TRUE(agx_nir_narrow_subgroup0_barriers(b.shader));
       nir_validate_shader(b.shader, "tex-war-clamps-wg");
       EXPECT_EQ(nir_intrinsic_memory_modes(bar) & nir_var_image, 0u);
+      EXPECT_EQ(nir_intrinsic_execution_scope(bar), SCOPE_WORKGROUP);
+      EXPECT_EQ(nir_intrinsic_memory_scope(bar), SCOPE_WORKGROUP);
+      if (mode == 2) {
+         EXPECT_EQ(nir_intrinsic_memory_modes(bar), nir_var_mem_shared);
+      } else {
+         EXPECT_NE(nir_intrinsic_memory_modes(bar) &
+                      (nir_var_mem_global | nir_var_mem_ssbo),
+                   0u);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 3b. Cross-workgroup WAR after tex_read: when after_ops contains a
+    *     cross-WG-synchronizing write or release (coherent/volatile store,
+    *     global/SSBO atomic, or memory-only release fence), SCOPE_DEVICE
+    *     MUST be preserved while nir_var_image is still dropped. */
+   for (unsigned mode = 0; mode < 6; ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = compute_shader("tex-war-cross-wg-keeps-device", 64);
+      b.shader->info.shared_size = 256;
+      nir_def *t = nir_load_local_invocation_index(&b);
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *val = emit_tex_fetch(&b, nir_vec2(&b, t, nir_imm_int(&b, 0)),
+                                    nir_texop_txf);
+      nir_intrinsic_instr *bar = emit_all_mem_barrier(&b);
+      if (mode == 0) {
+         nir_intrinsic_instr *st = nir_bindless_image_store(
+            &b, nir_imm_int(&b, 0),
+            nir_vec4(&b, t, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                     nir_imm_int(&b, 0)),
+            nir_imm_int(&b, 0), val, nir_imm_int(&b, 0));
+         nir_intrinsic_set_image_dim(st, GLSL_SAMPLER_DIM_2D);
+         nir_intrinsic_set_format(st, PIPE_FORMAT_R32G32B32A32_FLOAT);
+         nir_intrinsic_set_src_type(st, nir_type_float32);
+         nir_intrinsic_set_access(st, ACCESS_COHERENT);
+      } else if (mode == 1 || mode == 2) {
+         nir_intrinsic_instr *st =
+            nir_store_global(&b, nir_channel(&b, val, 0), base);
+         nir_intrinsic_set_align(st, 4, 0);
+         nir_intrinsic_set_access(
+            st, mode == 1 ? ACCESS_COHERENT : ACCESS_VOLATILE);
+      } else if (mode == 3) {
+         nir_global_atomic(&b, 32, base, nir_imm_int(&b, 1),
+                           .atomic_op = nir_atomic_op_iadd);
+      } else if (mode == 4) {
+         nir_ssbo_atomic(&b, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0),
+                         nir_imm_int(&b, 1), .atomic_op = nir_atomic_op_iadd);
+      } else {
+         store_global_word(&b, nir_channel(&b, val, 0), base);
+         nir_intrinsic_instr *rel = emit_barrier(
+            &b, nir_var_mem_global, SCOPE_NONE, SCOPE_DEVICE);
+         nir_intrinsic_set_memory_semantics(rel, NIR_MEMORY_RELEASE);
+      }
+
+      EXPECT_TRUE(agx_nir_narrow_subgroup0_barriers(b.shader));
+      nir_validate_shader(b.shader, "tex-war-cross-wg-keeps-device");
+      EXPECT_EQ(nir_intrinsic_memory_modes(bar) & nir_var_image, 0u);
       EXPECT_NE(nir_intrinsic_memory_modes(bar) &
                    (nir_var_mem_global | nir_var_mem_ssbo),
                 0u);
-      EXPECT_EQ(nir_intrinsic_memory_scope(bar), SCOPE_WORKGROUP);
+      EXPECT_EQ(nir_intrinsic_memory_scope(bar), SCOPE_DEVICE);
       EXPECT_EQ(nir_intrinsic_execution_scope(bar), SCOPE_WORKGROUP);
       ralloc_free(b.shader);
    }
@@ -1100,6 +1208,191 @@ TEST(NarrowBarriers, PruneBarrierModesPreservesRealHazards)
       EXPECT_EQ(nir_intrinsic_memory_scope(bar), SCOPE_DEVICE);
       ralloc_free(b.shader);
    }
+
+   /* 9. Cross-workgroup acquire before a texture/texel-buffer read when the
+    *    barrier carries only buffer/global modes (no nir_var_image, e.g.
+    *    memoryBarrierBuffer(); barrier(); before texelFetch(samplerBuffer))
+    *    MUST keep global/SSBO at SCOPE_DEVICE / SCOPE_QUEUE_FAMILY on both
+    *    64-thread and 32-thread single-subgroup workgroups (never dropping
+    *    memory modes or collapsing to SCOPE_SUBGROUP). */
+   for (unsigned width : {64u, 32u}) {
+      for (mesa_scope scope : {SCOPE_DEVICE, SCOPE_QUEUE_FAMILY}) {
+         nir_builder b =
+            compute_shader("cross-wg-buffer-acquire-before-tex", width);
+         b.shader->info.shared_size = width * 4;
+         nir_def *t = nir_load_local_invocation_index(&b);
+         nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+         nir_def *flag = load_global_word(&b, base, ACCESS_COHERENT);
+         nir_intrinsic_instr *bar = emit_barrier(
+            &b, (nir_variable_mode)(nir_var_mem_global | nir_var_mem_ssbo),
+            SCOPE_WORKGROUP, scope);
+         nir_def *v = emit_tex_fetch(&b, nir_vec2(&b, t, nir_imm_int(&b, 0)),
+                                     nir_texop_txf);
+         store_shared_word(&b, nir_iadd(&b, flag, nir_channel(&b, v, 0)),
+                           nir_u2u16(&b, nir_ishl_imm(&b, t, 2)));
+
+         if (width <= 32)
+            EXPECT_FALSE(agx_nir_narrow_single_subgroup_barriers(b.shader))
+               << "width=" << width << " scope=" << scope;
+         else
+            EXPECT_FALSE(agx_nir_narrow_subgroup0_barriers(b.shader))
+               << "width=" << width << " scope=" << scope;
+         nir_validate_shader(b.shader, "cross-wg-buffer-acquire-before-tex");
+         EXPECT_NE(nir_intrinsic_memory_modes(bar) &
+                      (nir_var_mem_global | nir_var_mem_ssbo),
+                   0u)
+            << "width=" << width << " scope=" << scope;
+         EXPECT_EQ(nir_intrinsic_memory_scope(bar), scope)
+            << "width=" << width << " scope=" << scope;
+         EXPECT_EQ(nir_intrinsic_execution_scope(bar), SCOPE_WORKGROUP)
+            << "width=" << width << " scope=" << scope;
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* 10. Contrasting negative controls for (9):
+    *     (a) Immutable read-only load (NON_WRITEABLE | CAN_REORDER | RESTRICT)
+    *         before barrier(DEVICE, global|ssbo) -> tex_read still prunes the
+    *         device barrier completely (tested with both shared_size > 0 and
+    *         shared_size == 0).
+    *     (b) Intra-workgroup barrier(WORKGROUP, global|ssbo) between coherent
+    *         load and tex_read (no writes in this workgroup) still prunes the
+    *         device barrier completely. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      const bool intra_wg = mode == 2;
+      const bool has_shared = mode != 1;
+      nir_builder b = compute_shader("acquire-before-tex-contrasting", 64);
+      b.shader->info.shared_size = has_shared ? 256 : 0;
+      nir_def *t = nir_load_local_invocation_index(&b);
+      nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+      const gl_access_qualifier acc =
+         intra_wg
+            ? ACCESS_COHERENT
+            : (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                                    ACCESS_RESTRICT);
+      nir_def *flag = load_global_word(&b, base, acc);
+      nir_intrinsic_instr *bar = emit_barrier(
+         &b, (nir_variable_mode)(nir_var_mem_global | nir_var_mem_ssbo),
+         SCOPE_WORKGROUP, intra_wg ? SCOPE_WORKGROUP : SCOPE_DEVICE);
+      nir_def *v = emit_tex_fetch(&b, nir_vec2(&b, t, nir_imm_int(&b, 0)),
+                                  nir_texop_txf);
+      if (has_shared) {
+         store_shared_word(&b, nir_iadd(&b, flag, nir_channel(&b, v, 0)),
+                           nir_u2u16(&b, nir_ishl_imm(&b, t, 2)));
+      }
+
+      EXPECT_TRUE(agx_nir_narrow_subgroup0_barriers(b.shader))
+         << "mode=" << mode;
+      nir_validate_shader(b.shader, "acquire-before-tex-contrasting");
+      EXPECT_EQ(nir_intrinsic_memory_modes(bar), 0u) << "mode=" << mode;
+      EXPECT_EQ(nir_intrinsic_memory_scope(bar), SCOPE_NONE)
+         << "mode=" << mode;
+      EXPECT_EQ(nir_intrinsic_execution_scope(bar), SCOPE_WORKGROUP)
+         << "mode=" << mode;
+      ralloc_free(b.shader);
+   }
+}
+
+/* End-to-end compile check across AGX2, AGX3B, AGX3C, and AGX3D for
+ * cross-workgroup buffer acquire ahead of texelFetch (regression + contrasting
+ * immutable-load control). */
+TEST(NarrowBarriers, CrossWgBufferAcquireBeforeTexEndToEndAllChipFamilies)
+{
+   const struct {
+      enum agx_chip chip;
+      enum agx_isa_encoding encoding;
+      bool emit_agx3d;
+   } targets[] = {
+      {AGX_CHIP_G13G, AGX_ISA_ENCODING_AGX2, false},
+      {AGX_CHIP_G16G, AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_CHIP_G17P, AGX_ISA_ENCODING_AGX3B, false},
+      {AGX_CHIP_G17S, AGX_ISA_ENCODING_AGX3C, false},
+      {AGX_CHIP_G18G, AGX_ISA_ENCODING_AGX3C, true},
+   };
+   const gl_access_qualifier ro =
+      (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+                            ACCESS_RESTRICT);
+
+   for (bool coherent_acquire : {true, false}) {
+      for (unsigned width : {64u, 32u}) {
+         for (const auto &t : targets) {
+            SCOPED_TRACE(::testing::Message()
+                         << "coherent=" << coherent_acquire
+                         << " width=" << width << " chip=" << t.chip);
+            nir_builder b =
+               compute_shader("e2e-cross-wg-buf-acq-tex", width);
+            b.shader->info.internal = false;
+            b.shader->info.shared_size = width * 4;
+            nir_def *i = nir_load_local_invocation_index(&b);
+            nir_def *base = agx_test_load_preamble(&b, 1, 64, 0);
+            nir_def *flag = load_global_word(
+               &b, base, coherent_acquire ? ACCESS_COHERENT : ro);
+            emit_barrier(
+               &b, (nir_variable_mode)(nir_var_mem_global | nir_var_mem_ssbo),
+               SCOPE_WORKGROUP, SCOPE_DEVICE);
+            nir_tex_instr *tex = nir_tex_instr_create(b.shader, 2);
+            tex->op = nir_texop_txf;
+            tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            tex->dest_type = nir_type_float32;
+            tex->coord_components = 2;
+            tex->texture_index = 0;
+            tex->src[0] = nir_tex_src_for_ssa(
+               nir_tex_src_backend1,
+               t.encoding == AGX_ISA_ENCODING_AGX2
+                  ? nir_vec2(&b, nir_u2u16(&b, i), nir_imm_intN_t(&b, 0, 16))
+                  : nir_vec2(&b, i, nir_imm_int(&b, 0)));
+            tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(&b, 0));
+            nir_def_init(&tex->instr, &tex->def, 4, 32);
+            nir_builder_instr_insert(&b, &tex->instr);
+            nir_def *sum = nir_iadd(
+               &b, nir_iadd(&b, nir_channel(&b, &tex->def, 0),
+                            nir_channel(&b, &tex->def, 1)),
+               nir_iadd(&b, nir_channel(&b, &tex->def, 2),
+                        nir_channel(&b, &tex->def, 3)));
+            store_shared_word(&b, nir_iadd(&b, flag, sum),
+                              nir_ishl_imm(&b, i, 2));
+
+            if (t.encoding == AGX_ISA_ENCODING_AGX2)
+               agx_preprocess_nir(b.shader);
+            else if (t.emit_agx3d)
+               agx_preprocess_nir_m5_chip(b.shader, t.chip);
+            else
+               agx_preprocess_nir_native(b.shader, t.chip);
+
+            agx_shader_key key = {};
+            agx_device_key_set_target(&key.dev, t.chip);
+            key.reserved_preamble = 8;
+            key.no_preamble = true;
+
+            agx_shader_part part = {};
+            ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+               << agx3_last_pack_refusal();
+            ASSERT_NE(part.binary, nullptr);
+
+            if (t.encoding == AGX_ISA_ENCODING_AGX2) {
+               /* device_barrier_1: 0xF5 | (3 << 10) | (1 << 8) | (9 << 12) = 0xf5, 0x9d */
+               const uint8_t *code = static_cast<const uint8_t *>(part.binary);
+               unsigned dev_bars = 0;
+               for (unsigned off = part.info.main_offset;
+                    off + 1 < part.info.main_offset + part.info.main_size;
+                    off += 2)
+                  dev_bars += code[off] == 0xf5 && code[off + 1] == 0x9d;
+               EXPECT_EQ(dev_bars, coherent_acquire ? 1u : 0u);
+            } else {
+               const int expect_dev = coherent_acquire ? 1 : 0;
+               EXPECT_EQ(count_agx3_barrier(part, t.encoding,
+                                            AGX3_BARRIER_SCOPE_DEVICE),
+                         expect_dev);
+               EXPECT_EQ(count_agx3_barrier(part, t.encoding,
+                                            AGX3_BARRIER_SCOPE_DEVICE_FENCE),
+                         expect_dev);
+            }
+
+            free(part.binary);
+            ralloc_free(b.shader);
+         }
+      }
+   }
 }
 
 /* End-to-end compile check across all four Apple GPU families (AGX2, AGX3B,
@@ -1188,5 +1481,176 @@ TEST(NarrowBarriers, PruneAllMemoryBarrierEndToEndAllChipFamilies)
          free(part.binary);
          ralloc_free(b.shader);
       }
+   }
+}
+
+TEST(NarrowBarriers, Subgroup0BroadPredicatesAndQuadDerivatives)
+{
+   /* Test subgroup_id, shifted/divided/masked tid, 2D/3D axis bounds (single,
+    * compound &&, nested if, bitwise-OR zero), and DERIVATIVE_GROUP_QUADS
+    * soundness. Each shader has:
+    *   store_shared (unguarded) -> barrier[0] (stays WG)
+    *   if (pred) { shared read+write } -> barrier[1] (narrows iff pred => sg0)
+    *   if (subgroup_id == 0) { shared read -> global store }
+    */
+   enum pred_kind {
+      SG_EQ_0,
+      SG_LT_1,
+      SG_NE_0_ELSE,
+      SG_EQ_1_NEG,
+      TID_SHR5_EQ_0,
+      TID_SHR4_LT_2,
+      TID_SHR6_EQ_0_NEG,
+      TID_UDIV32_EQ_0,
+      TID_AND_NOT31_EQ_0,
+      TID_AND_32_WG64,
+      TID_AND_32_WG128_NEG,
+      AXIS_2D_Y_EQ_0,
+      AXIS_2D_Y_LT_2,
+      AXIS_2D_Y_LT_3_NEG,
+      AXIS_2D_OR_XY_EQ_0,
+      AXIS_3D_COMPOUND_AND,
+      AXIS_3D_NESTED_IF,
+      AXIS_3D_Y_LT_5_NEG,
+      QUAD_DERIV_TID_NEG,
+      QUAD_DERIV_SG0_POS,
+   };
+   const struct {
+      enum pred_kind kind;
+      uint16_t wg[3];
+      bool quad_deriv;
+      bool expect_narrow;
+   } cases[] = {
+      {SG_EQ_0, {256, 1, 1}, false, true},
+      {SG_LT_1, {256, 1, 1}, false, true},
+      {SG_NE_0_ELSE, {256, 1, 1}, false, true},
+      {SG_EQ_1_NEG, {256, 1, 1}, false, false},
+      {TID_SHR5_EQ_0, {256, 1, 1}, false, true},
+      {TID_SHR4_LT_2, {256, 1, 1}, false, true},
+      {TID_SHR6_EQ_0_NEG, {256, 1, 1}, false, false},
+      {TID_UDIV32_EQ_0, {256, 1, 1}, false, true},
+      {TID_AND_NOT31_EQ_0, {256, 1, 1}, false, true},
+      {TID_AND_32_WG64, {64, 1, 1}, false, true},
+      {TID_AND_32_WG128_NEG, {128, 1, 1}, false, false},
+      {AXIS_2D_Y_EQ_0, {32, 8, 1}, false, true},
+      {AXIS_2D_Y_LT_2, {16, 16, 1}, false, true},
+      {AXIS_2D_Y_LT_3_NEG, {16, 16, 1}, false, false},
+      {AXIS_2D_OR_XY_EQ_0, {16, 16, 1}, false, true},
+      {AXIS_3D_COMPOUND_AND, {8, 8, 4}, false, true},
+      {AXIS_3D_NESTED_IF, {8, 8, 4}, false, true},
+      {AXIS_3D_Y_LT_5_NEG, {8, 8, 4}, false, false},
+      {QUAD_DERIV_TID_NEG, {16, 16, 1}, true, false},
+      {QUAD_DERIV_SG0_POS, {16, 16, 1}, true, true},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(c.kind);
+      nir_builder b = compute_shader("sg0-pred", c.wg[0], c.wg[1], c.wg[2]);
+      b.shader->info.shared_size = 1024;
+      if (c.quad_deriv)
+         b.shader->info.derivative_group = DERIVATIVE_GROUP_QUADS;
+
+      nir_def *tid = nir_load_local_invocation_index(&b);
+      nir_def *lid = nir_load_local_invocation_id(&b);
+      nir_def *lx = nir_channel(&b, lid, 0);
+      nir_def *ly = nir_channel(&b, lid, 1);
+      nir_def *lz = nir_channel(&b, lid, 2);
+      nir_def *sg = nir_load_subgroup_id(&b);
+      nir_def *addr = nir_u2u16(&b, nir_ishl_imm(&b, tid, 2));
+
+      store_shared_word(&b, tid, addr);
+      emit_barrier(&b, nir_var_mem_shared, SCOPE_WORKGROUP, SCOPE_WORKGROUP);
+
+      if (c.kind == SG_NE_0_ELSE) {
+         nir_push_if(&b, nir_ine_imm(&b, sg, 0));
+         nir_push_else(&b, NULL);
+         nir_def *v = load_shared_word(&b, addr);
+         store_shared_word(&b, nir_iadd_imm(&b, v, 1), addr);
+         nir_pop_if(&b, NULL);
+      } else if (c.kind == AXIS_3D_NESTED_IF) {
+         nir_push_if(&b, nir_ieq_imm(&b, lz, 0));
+         nir_push_if(&b, nir_ult_imm(&b, ly, 4));
+         nir_def *v = load_shared_word(&b, addr);
+         store_shared_word(&b, nir_iadd_imm(&b, v, 1), addr);
+         nir_pop_if(&b, NULL);
+         nir_pop_if(&b, NULL);
+      } else {
+         nir_def *cond = NULL;
+         switch (c.kind) {
+         case SG_EQ_0:
+         case QUAD_DERIV_SG0_POS:
+            cond = nir_ieq_imm(&b, sg, 0);
+            break;
+         case SG_LT_1:
+            cond = nir_ult_imm(&b, sg, 1);
+            break;
+         case SG_EQ_1_NEG:
+            cond = nir_ieq_imm(&b, sg, 1);
+            break;
+         case TID_SHR5_EQ_0:
+            cond = nir_ieq_imm(&b, nir_ushr_imm(&b, tid, 5), 0);
+            break;
+         case TID_SHR4_LT_2:
+            cond = nir_ult_imm(&b, nir_ushr_imm(&b, tid, 4), 2);
+            break;
+         case TID_SHR6_EQ_0_NEG:
+            cond = nir_ieq_imm(&b, nir_ushr_imm(&b, tid, 6), 0);
+            break;
+         case TID_UDIV32_EQ_0:
+            cond = nir_ieq_imm(&b, nir_udiv(&b, tid, nir_imm_int(&b, 32)), 0);
+            break;
+         case TID_AND_NOT31_EQ_0:
+            cond = nir_ieq_imm(&b, nir_iand_imm(&b, tid, ~31u), 0);
+            break;
+         case TID_AND_32_WG64:
+         case TID_AND_32_WG128_NEG:
+            cond = nir_ieq_imm(&b, nir_iand_imm(&b, tid, 32u), 0);
+            break;
+         case AXIS_2D_Y_EQ_0:
+            cond = nir_ieq_imm(&b, ly, 0);
+            break;
+         case AXIS_2D_Y_LT_2:
+            cond = nir_ult_imm(&b, ly, 2);
+            break;
+         case AXIS_2D_Y_LT_3_NEG:
+            cond = nir_ult_imm(&b, ly, 3);
+            break;
+         case AXIS_2D_OR_XY_EQ_0:
+            cond = nir_ieq_imm(&b, nir_ior(&b, lx, ly), 0);
+            break;
+         case AXIS_3D_COMPOUND_AND:
+            cond = nir_iand(&b, nir_ieq_imm(&b, lz, 0), nir_ult_imm(&b, ly, 4));
+            break;
+         case AXIS_3D_Y_LT_5_NEG:
+            cond = nir_iand(&b, nir_ieq_imm(&b, lz, 0), nir_ult_imm(&b, ly, 5));
+            break;
+         case QUAD_DERIV_TID_NEG:
+            cond = nir_ult_imm(&b, tid, 32);
+            break;
+         default:
+            UNREACHABLE("handled above");
+         }
+         nir_push_if(&b, cond);
+         nir_def *v = load_shared_word(&b, addr);
+         store_shared_word(&b, nir_iadd_imm(&b, v, 1), addr);
+         nir_pop_if(&b, NULL);
+      }
+
+      emit_barrier(&b, nir_var_mem_shared, SCOPE_WORKGROUP, SCOPE_WORKGROUP);
+
+      nir_push_if(&b, nir_ieq_imm(&b, sg, 0));
+      nir_def *res = load_shared_word(&b, nir_imm_intN_t(&b, 0, 16));
+      store_global_word(&b, res, nir_imm_int64(&b, 0));
+      nir_pop_if(&b, NULL);
+
+      EXPECT_EQ(agx_nir_narrow_subgroup0_barriers(b.shader), c.expect_narrow)
+         << "kind=" << c.kind;
+      nir_validate_shader(b.shader, "sg0-pred");
+      mesa_scope scopes[2];
+      ASSERT_NO_FATAL_FAILURE(collect_barrier_exec_scopes(b.shader, scopes, 2));
+      EXPECT_EQ(scopes[0], SCOPE_WORKGROUP) << "kind=" << c.kind;
+      EXPECT_EQ(scopes[1], c.expect_narrow ? SCOPE_SUBGROUP : SCOPE_WORKGROUP)
+         << "kind=" << c.kind;
+      ralloc_free(b.shader);
    }
 }

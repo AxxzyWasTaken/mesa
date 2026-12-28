@@ -143,9 +143,17 @@ bool agx3_g17g_native_compute_dispatch_append(
 #define AGX3_G17G_NATIVE_INDIRECT_LOCAL_MODE  UINT32_C(0x10000000)
 #define AGX3_G17G_NATIVE_INDIRECT_LOCAL_LAUNCH_SIZE  24u
 #define AGX3_G17G_NATIVE_INDIRECT_GROUPS_LAUNCH_SIZE 36u
+bool agx3_g17g_native_indirect_compute_launch_append_ex(
+   const struct agx3_compute_program *program, uint64_t grid_va,
+   uint8_t barrier_flags, bool flush_memory,
+   struct agx3_compute_dispatch_sink *sink);
 bool agx3_g17g_native_indirect_compute_launch_append(
    const struct agx3_compute_program *program, uint64_t grid_va,
    uint8_t barrier_flags, struct agx3_compute_dispatch_sink *sink);
+bool agx3_g17g_native_indirect_groups_compute_launch_append_ex(
+   const struct agx3_compute_program *program, uint64_t groups_va,
+   const uint32_t local_size[3], uint8_t barrier_flags, bool flush_memory,
+   struct agx3_compute_dispatch_sink *sink);
 bool agx3_g17g_native_indirect_groups_compute_launch_append(
    const struct agx3_compute_program *program, uint64_t groups_va,
    const uint32_t local_size[3], uint8_t barrier_flags,

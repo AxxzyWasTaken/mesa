@@ -6271,6 +6271,467 @@ test_general_pack_loop_bounds(void)
       HK_EVAL_CHECK(!hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && !lb.valid);
       ralloc_free(s);
    }
+
+   /* 6. M11(a): Signed ishr halving with `!= 0` exit converges negative values
+    * to -1 (infinite loop), whereas unsigned ushr or provably non-negative
+    * ishr (or `<= 0` exit) terminates soundly. */
+   {
+      /* 6a. Negative constant init with ishr and `!= 0`: infinite loop -> fail closed. */
+      nir_shader *s = new_compute_shader("ishr_neg_const_eq0", 32, 1, 1);
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_variable *vs = nir_local_variable_create(b.impl, glsl_int_type(), "s");
+      nir_store_var(&b, vs, nir_imm_int(&b, -1), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *sv = nir_load_var(&b, vs);
+         nir_push_if(&b, nir_ieq_imm(&b, sv, 0));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_store_var(&b, vs, nir_ishr_imm(&b, sv, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_lower_vars_to_ssa(s);
+      nir_validate_shader(s, "ishr_neg_const_eq0");
+      struct hk_pack_loop_bound lb = {0};
+      HK_EVAL_CHECK(!hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && !lb.valid);
+      ralloc_free(s);
+   }
+   {
+      /* 6b. Unknown (SSBO) init with ishr and `!= 0`: may be negative -> fail closed. */
+      nir_shader *s = new_compute_shader("ishr_ssbo_eq0", 32, 1, 1);
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_def *init = nir_load_ssbo(&b, 1, 32, nir_imm_int(&b, 0), nir_imm_int(&b, 0));
+      nir_variable *vs = nir_local_variable_create(b.impl, glsl_int_type(), "s");
+      nir_store_var(&b, vs, init, 1);
+      nir_push_loop(&b);
+      {
+         nir_def *sv = nir_load_var(&b, vs);
+         nir_push_if(&b, nir_ieq_imm(&b, sv, 0));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_store_var(&b, vs, nir_ishr_imm(&b, sv, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_lower_vars_to_ssa(s);
+      nir_validate_shader(s, "ishr_ssbo_eq0");
+      struct hk_pack_loop_bound lb = {0};
+      HK_EVAL_CHECK(!hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && !lb.valid);
+      ralloc_free(s);
+   }
+   {
+      /* 6c. Direct push-constant init with ishr and `!= 0`: valid with
+       * PUSH_I32_NONNEG (accepts >= 0, fails closed on < 0). */
+      nir_shader *s = new_compute_shader("ishr_push_eq0", 32, 1, 1);
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_def *init = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                             .base = 0, .range = 4);
+      nir_variable *vs = nir_local_variable_create(b.impl, glsl_int_type(), "s");
+      nir_store_var(&b, vs, init, 1);
+      nir_push_loop(&b);
+      {
+         nir_def *sv = nir_load_var(&b, vs);
+         nir_push_if(&b, nir_ieq_imm(&b, sv, 0));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_store_var(&b, vs, nir_ishr_imm(&b, sv, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_lower_vars_to_ssa(s);
+      nir_validate_shader(s, "ishr_push_eq0");
+      struct hk_pack_loop_bound lb = {0};
+      HK_EVAL_CHECK(hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && lb.valid);
+      int32_t push[1] = {16};
+      uint32_t grid[3] = {1, 1, 1};
+      uint64_t val = 0;
+      /* 16 -> 8 -> 4 -> 2 -> 1 -> 0: 5 trips -> total = 6 */
+      HK_EVAL_CHECK(hk_pack_eval_loop_bound_dispatch(&lb, NULL, push, sizeof(push), grid, &val));
+      HK_EVAL_CHECK(val == 6);
+      push[0] = -1;
+      HK_EVAL_CHECK(!hk_pack_eval_loop_bound_dispatch(&lb, NULL, push, sizeof(push), grid, &val));
+      ralloc_free(s);
+   }
+   {
+      /* 6d. Unsigned ushr with `!= 0` and 0xffffffffu init runs 32 trips, NOT 0. */
+      nir_shader *s = new_compute_shader("ushr_allones_eq0", 32, 1, 1);
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_variable *vs = nir_local_variable_create(b.impl, glsl_uint_type(), "s");
+      nir_store_var(&b, vs, nir_imm_int(&b, 0xffffffffu), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *sv = nir_load_var(&b, vs);
+         nir_push_if(&b, nir_ieq_imm(&b, sv, 0));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_store_var(&b, vs, nir_ushr_imm(&b, sv, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_lower_vars_to_ssa(s);
+      nir_validate_shader(s, "ushr_allones_eq0");
+      struct hk_pack_loop_bound lb = {0};
+      HK_EVAL_CHECK(hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && lb.valid);
+      uint64_t val = 0;
+      HK_EVAL_CHECK(hk_pack_eval_loop_bound(&lb, NULL, &val));
+      HK_EVAL_CHECK(val == 33);
+      ralloc_free(s);
+   }
+   {
+      /* 6e. Signed ishr with `<= 0` exit and negative init (-1) exits immediately. */
+      nir_shader *s = new_compute_shader("ishr_neg_le0", 32, 1, 1);
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_variable *vs = nir_local_variable_create(b.impl, glsl_int_type(), "s");
+      nir_store_var(&b, vs, nir_imm_int(&b, -1), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *sv = nir_load_var(&b, vs);
+         nir_push_if(&b, nir_ilt_imm(&b, sv, 1));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_store_var(&b, vs, nir_ishr_imm(&b, sv, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_lower_vars_to_ssa(s);
+      nir_validate_shader(s, "ishr_neg_le0");
+      struct hk_pack_loop_bound lb = {0};
+      HK_EVAL_CHECK(hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && lb.valid);
+      uint64_t val = 0;
+      HK_EVAL_CHECK(hk_pack_eval_loop_bound(&lb, NULL, &val));
+      HK_EVAL_CHECK(val == 1);
+      ralloc_free(s);
+   }
+
+   /* 7. M11(b): Signed `iv <= INT32_MAX` (strict_gt with limit == INT32_MAX)
+    * never terminates and must fail closed; `iv < INT32_MAX` with step 1 passes. */
+   {
+      nir_shader *s = new_compute_shader("signed_le_int32_max", 32, 1, 1);
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_variable *vi = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+      nir_store_var(&b, vi, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, vi);
+         /* Breaks when INT32_MAX < i (i.e., continues while i <= INT32_MAX). */
+         nir_push_if(&b, nir_ilt(&b, nir_imm_int(&b, INT32_MAX), i));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_store_var(&b, vi, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_lower_vars_to_ssa(s);
+      nir_validate_shader(s, "signed_le_int32_max");
+      struct hk_pack_loop_bound lb = {0};
+      HK_EVAL_CHECK(!hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && !lb.valid);
+      ralloc_free(s);
+   }
+   {
+      nir_shader *s = new_compute_shader("signed_lt_int32_max_step1", 32, 1, 1);
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_variable *vi = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+      nir_store_var(&b, vi, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, vi);
+         nir_push_if(&b, nir_ige(&b, i, nir_imm_int(&b, INT32_MAX)));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_store_var(&b, vi, nir_iadd_imm(&b, i, 1), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_lower_vars_to_ssa(s);
+      nir_validate_shader(s, "signed_lt_int32_max_step1");
+      struct hk_pack_loop_bound lb = {0};
+      HK_EVAL_CHECK(hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && lb.valid);
+      uint64_t val = 0;
+      HK_EVAL_CHECK(hk_pack_eval_loop_bound(&lb, NULL, &val));
+      HK_EVAL_CHECK(val == (uint64_t)INT32_MAX + 1ull);
+      ralloc_free(s);
+   }
+
+   /* 8. M11(c): step > 1 wraparound across INT32_MAX (signed) or UINT32_MAX
+    * (unsigned) must fail closed, while non-wrapping step > 1 loops stay valid. */
+   {
+      /* 8a. Signed `for (i = 0; i < INT32_MAX; i += 2)` wraps past INT32_MAX. */
+      nir_shader *s = new_compute_shader("signed_step2_wrap", 32, 1, 1);
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_variable *vi = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+      nir_store_var(&b, vi, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, vi);
+         nir_push_if(&b, nir_ige(&b, i, nir_imm_int(&b, INT32_MAX)));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_store_var(&b, vi, nir_iadd_imm(&b, i, 2), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_lower_vars_to_ssa(s);
+      nir_validate_shader(s, "signed_step2_wrap");
+      struct hk_pack_loop_bound lb = {0};
+      HK_EVAL_CHECK(!hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && !lb.valid);
+      ralloc_free(s);
+   }
+   {
+      /* 8b. Signed `for (i = 0; i < INT32_MAX - 1; i += 2)` terminates cleanly. */
+      nir_shader *s = new_compute_shader("signed_step2_ok", 32, 1, 1);
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_variable *vi = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+      nir_store_var(&b, vi, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, vi);
+         nir_push_if(&b, nir_ige(&b, i, nir_imm_int(&b, INT32_MAX - 1)));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_store_var(&b, vi, nir_iadd_imm(&b, i, 2), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_lower_vars_to_ssa(s);
+      nir_validate_shader(s, "signed_step2_ok");
+      struct hk_pack_loop_bound lb = {0};
+      HK_EVAL_CHECK(hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && lb.valid);
+      uint64_t val = 0;
+      HK_EVAL_CHECK(hk_pack_eval_loop_bound(&lb, NULL, &val));
+      HK_EVAL_CHECK(val == ((uint64_t)(INT32_MAX - 1) / 2ull) + 1ull);
+      ralloc_free(s);
+   }
+   {
+      /* 8c. Unsigned `for (i = 0u; i < UINT32_MAX; i += 2u)` wraps past UINT32_MAX. */
+      nir_shader *s = new_compute_shader("unsigned_step2_wrap", 32, 1, 1);
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_variable *vi = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, vi, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, vi);
+         nir_push_if(&b, nir_uge(&b, i, nir_imm_int(&b, UINT32_MAX)));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_store_var(&b, vi, nir_iadd_imm(&b, i, 2), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_lower_vars_to_ssa(s);
+      nir_validate_shader(s, "unsigned_step2_wrap");
+      struct hk_pack_loop_bound lb = {0};
+      HK_EVAL_CHECK(!hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && !lb.valid);
+      ralloc_free(s);
+   }
+   {
+      /* 8d. Unsigned `for (i = 0u; i < UINT32_MAX - 1u; i += 2u)` terminates cleanly. */
+      nir_shader *s = new_compute_shader("unsigned_step2_ok", 32, 1, 1);
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_variable *vi = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+      nir_store_var(&b, vi, nir_imm_int(&b, 0), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i = nir_load_var(&b, vi);
+         nir_push_if(&b, nir_uge(&b, i, nir_imm_int(&b, UINT32_MAX - 1u)));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+         nir_store_var(&b, vi, nir_iadd_imm(&b, i, 2), 1);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_lower_vars_to_ssa(s);
+      nir_validate_shader(s, "unsigned_step2_ok");
+      struct hk_pack_loop_bound lb = {0};
+      HK_EVAL_CHECK(hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && lb.valid);
+      uint64_t val = 0;
+      HK_EVAL_CHECK(hk_pack_eval_loop_bound(&lb, NULL, &val));
+      HK_EVAL_CHECK(val == ((uint64_t)(UINT32_MAX - 1u) / 2ull) + 1ull);
+      ralloc_free(s);
+   }
+   {
+      /* 8e. Bottom-tested signed loop with init = INT32_MAX wraps negative on
+       * first increment and must fail closed instead of claiming 1 trip. */
+      nir_shader *s = new_compute_shader("signed_bottom_init_wrap", 32, 1, 1);
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_variable *vi = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+      nir_store_var(&b, vi, nir_imm_int(&b, INT32_MAX), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i_next = nir_iadd_imm(&b, nir_load_var(&b, vi), 1);
+         nir_store_var(&b, vi, i_next, 1);
+         nir_push_if(&b, nir_ige(&b, i_next, nir_imm_int(&b, 10)));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_lower_vars_to_ssa(s);
+      nir_validate_shader(s, "signed_bottom_init_wrap");
+      struct hk_pack_loop_bound lb = {0};
+      HK_EVAL_CHECK(!hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && !lb.valid);
+      ralloc_free(s);
+   }
+   {
+      /* 8f. Dynamic signed bottom-tested loop with init = INT32_MAX and
+       * push-constant limit wraps negative on first increment -> fail closed. */
+      nir_shader *s = new_compute_shader("signed_bottom_dyn_int32_max", 32, 1, 1);
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_def *lim = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                            .base = 0, .range = 4);
+      nir_variable *vi = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+      nir_store_var(&b, vi, nir_imm_int(&b, INT32_MAX), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i_next = nir_iadd_imm(&b, nir_load_var(&b, vi), 1);
+         nir_store_var(&b, vi, i_next, 1);
+         nir_push_if(&b, nir_ige(&b, i_next, lim));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_lower_vars_to_ssa(s);
+      nir_validate_shader(s, "signed_bottom_dyn_int32_max");
+      struct hk_pack_loop_bound lb = {0};
+      HK_EVAL_CHECK(!hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && !lb.valid);
+      ralloc_free(s);
+   }
+   {
+      /* 8g. Dynamic signed bottom-tested loop with init = INT32_MAX and
+       * push-constant step + limit must fail closed at dispatch evaluation. */
+      nir_shader *s = new_compute_shader("signed_bottom_dyn_int32_max_step", 32, 1, 1);
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_def *lim = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                            .base = 0, .range = 8);
+      nir_def *stp = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4),
+                                            .base = 0, .range = 8);
+      nir_variable *vi = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+      nir_store_var(&b, vi, nir_imm_int(&b, INT32_MAX), 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i_next = nir_iadd(&b, nir_load_var(&b, vi), stp);
+         nir_store_var(&b, vi, i_next, 1);
+         nir_push_if(&b, nir_ige(&b, i_next, lim));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_lower_vars_to_ssa(s);
+      nir_validate_shader(s, "signed_bottom_dyn_int32_max_step");
+      struct hk_pack_loop_bound lb = {0};
+      if (hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && lb.valid) {
+         int32_t push[2] = { 10, 1 };
+         uint32_t grid[3] = { 1, 1, 1 };
+         uint64_t val = 0;
+         HK_EVAL_CHECK(!hk_pack_eval_loop_bound_dispatch(&lb, NULL, push, sizeof(push), grid, &val));
+      }
+      ralloc_free(s);
+   }
+   {
+      /* 8h. Dynamic signed bottom-tested loop with init = global_id.x and
+       * push-constant limit: bounded for normal grid sizes, fails closed when
+       * init_max + step can wrap INT32_MAX (even with grid.count[0] <= INT32_MAX). */
+      nir_shader *s = new_compute_shader("signed_bottom_dyn_gid", 32, 1, 1);
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+      nir_def *lim = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                            .base = 0, .range = 4);
+      nir_variable *vi = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+      nir_store_var(&b, vi, gid, 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i_next = nir_iadd_imm(&b, nir_load_var(&b, vi), 64);
+         nir_store_var(&b, vi, i_next, 1);
+         nir_push_if(&b, nir_ige(&b, i_next, lim));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_lower_vars_to_ssa(s);
+      nir_validate_shader(s, "signed_bottom_dyn_gid");
+      struct hk_pack_loop_bound lb = {0};
+      HK_EVAL_CHECK(hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && lb.valid);
+
+      int32_t push[1] = { 10 };
+      uint32_t grid[3] = { 64, 1, 1 };
+      uint64_t val = 0;
+      /* Normal grid (64 * 32 + 64 <= INT32_MAX): ceil(10 / 64) = 1 -> total = 2. */
+      HK_EVAL_CHECK(hk_pack_eval_loop_bound_dispatch(&lb, NULL, push, sizeof(push), grid, &val));
+      HK_EVAL_CHECK(val == 2);
+
+      /* Large grid with grid.count[0] = 67108863 * 32 = INT32_MAX - 31 <= INT32_MAX,
+       * where global_id.x + 64 wraps signed 32-bit -> must fail closed. */
+      grid[0] = (uint32_t)INT32_MAX / 32u;
+      HK_EVAL_CHECK(!hk_pack_eval_loop_bound_dispatch(&lb, NULL, push, sizeof(push), grid, &val));
+      ralloc_free(s);
+   }
+   {
+      /* 8i. Dynamic signed bottom-tested grid-stride loop (`wg_id.x * F`,
+       * `step = num_wg.x * F`): normal dispatches remain bounded, wrapping
+       * `2 * step > INT32_MAX` fails closed. */
+      nir_shader *s = new_compute_shader("signed_bottom_dyn_grid_stride", 32, 1, 1);
+      nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+      nir_def *wg = nir_channel(&b, nir_load_workgroup_id(&b), 0);
+      nir_def *nwg = nir_channel(&b, nir_load_num_workgroups(&b), 0);
+      nir_def *lim = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                            .base = 0, .range = 8);
+      nir_def *fac = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4),
+                                            .base = 0, .range = 8);
+      nir_def *init = nir_imul(&b, wg, fac);
+      nir_def *stp = nir_imul(&b, nwg, fac);
+      nir_variable *vi = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+      nir_store_var(&b, vi, init, 1);
+      nir_push_loop(&b);
+      {
+         nir_def *i_next = nir_iadd(&b, nir_load_var(&b, vi), stp);
+         nir_store_var(&b, vi, i_next, 1);
+         nir_push_if(&b, nir_ige(&b, i_next, lim));
+         nir_jump(&b, nir_jump_break);
+         nir_pop_if(&b, NULL);
+      }
+      nir_pop_loop(&b, NULL);
+      nir_lower_vars_to_ssa(s);
+      nir_validate_shader(s, "signed_bottom_dyn_grid_stride");
+      struct hk_pack_loop_bound lb = {0};
+      HK_EVAL_CHECK(hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && lb.valid);
+
+      int32_t push[2] = { 4096, 32 };
+      uint32_t grid[3] = { 64, 1, 1 };
+      uint64_t val = 0;
+      /* step = 64 * 32 = 2048, ceil(4096 / 2048) = 2 -> total = 3. */
+      HK_EVAL_CHECK(hk_pack_eval_loop_bound_dispatch(&lb, NULL, push, sizeof(push), grid, &val));
+      HK_EVAL_CHECK(val == 3);
+
+      /* step = 1000000 * 2000 = 2000000000: lim + step <= INT32_MAX,
+       * but init_max + step = 4000000000 > INT32_MAX -> must fail closed. */
+      push[0] = 10;
+      push[1] = 2000;
+      grid[0] = 1000000u;
+      HK_EVAL_CHECK(!hk_pack_eval_loop_bound_dispatch(&lb, NULL, push, sizeof(push), grid, &val));
+      ralloc_free(s);
+   }
+   {
+      /* 8j. Dynamic signed bottom-tested loops initialized from subgroup
+       * invocation or subgroup id remain bounded with constant step. */
+      for (unsigned kind = 0; kind < 2; ++kind) {
+         nir_shader *s = new_compute_shader(
+            kind == 0 ? "signed_bottom_sg_inv" : "signed_bottom_sg_id", 128, 1, 1);
+         nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(s)));
+         nir_def *init = kind == 0 ? nir_load_subgroup_invocation(&b)
+                                   : nir_load_subgroup_id(&b);
+         nir_def *lim = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0),
+                                               .base = 0, .range = 4);
+         nir_variable *vi = nir_local_variable_create(b.impl, glsl_int_type(), "i");
+         nir_store_var(&b, vi, init, 1);
+         nir_push_loop(&b);
+         {
+            nir_def *i_next = nir_iadd_imm(&b, nir_load_var(&b, vi), 32);
+            nir_store_var(&b, vi, i_next, 1);
+            nir_push_if(&b, nir_ige(&b, i_next, lim));
+            nir_jump(&b, nir_jump_break);
+            nir_pop_if(&b, NULL);
+         }
+         nir_pop_loop(&b, NULL);
+         nir_lower_vars_to_ssa(s);
+         nir_validate_shader(s, "signed_bottom_sg");
+         struct hk_pack_loop_bound lb = {0};
+         HK_EVAL_CHECK(hk_nir_compute_pack_loop_bound(s, NULL, 0, &lb) && lb.valid);
+         int32_t push[1] = { 128 };
+         uint32_t grid[3] = { 1, 1, 1 };
+         uint64_t val = 0;
+         HK_EVAL_CHECK(hk_pack_eval_loop_bound_dispatch(&lb, NULL, push, sizeof(push), grid, &val));
+         HK_EVAL_CHECK(val == 5);
+         ralloc_free(s);
+      }
+   }
 }
 
 

@@ -13,6 +13,7 @@
 
 extern "C" {
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_constant_expressions.h"
 #include "agx_nir.h"
 #include "util/float8.h"
 #include "util/half_float.h"
@@ -516,5 +517,237 @@ TEST(AGXFloat8, CmatLoweringValidates)
       }
       ralloc_free(b.shader);
    }
+   glsl_type_singleton_decref();
+}
+
+namespace {
+
+static uint8_t
+eval_lowered_f16_to_fp8_shader(nir_shader *shader, uint16_t input)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   std::vector<nir_const_value> vals(impl->ssa_alloc);
+   uint8_t result = 0;
+   bool stored = false;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         switch (instr->type) {
+         case nir_instr_type_load_const: {
+            nir_load_const_instr *lc = nir_instr_as_load_const(instr);
+            vals[lc->def.index] = lc->value[0];
+            break;
+         }
+         case nir_instr_type_intrinsic: {
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_preamble) {
+               vals[intr->def.index] = nir_const_value_for_uint(input, 16);
+            } else if (intr->intrinsic == nir_intrinsic_store_deref) {
+               result = vals[intr->src[1].ssa->index].u8;
+               stored = true;
+            }
+            break;
+         }
+         case nir_instr_type_alu: {
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            const nir_op_info *info = &nir_op_infos[alu->op];
+            nir_const_value src[NIR_ALU_MAX_INPUTS];
+            nir_const_value *srcs[NIR_ALU_MAX_INPUTS];
+            unsigned bit_size =
+               nir_alu_type_get_type_size(info->output_type) ? 0
+                                                             : alu->def.bit_size;
+
+            for (unsigned i = 0; i < info->num_inputs; ++i) {
+               nir_def *def = alu->src[i].src.ssa;
+               src[i] = vals[def->index];
+               srcs[i] = &src[i];
+               if (!bit_size &&
+                   !nir_alu_type_get_type_size(info->input_types[i]))
+                  bit_size = def->bit_size;
+            }
+
+            uint16_t poison = 0;
+            /* AGX hardware executes float ops in RTNE + denorm-preserve once
+             * agx_nir_lower_fp16_rtz/ftz have lowered shader modes. */
+            nir_eval_const_opcode(alu->op, &vals[alu->def.index], &poison, 1,
+                                  bit_size ? bit_size : 32, srcs, 0);
+            break;
+         }
+         case nir_instr_type_deref:
+            break;
+         default:
+            ADD_FAILURE() << "unexpected instr type " << instr->type;
+            break;
+         }
+      }
+   }
+   EXPECT_TRUE(stored);
+   return result;
+}
+
+static uint8_t
+ref_f16_to_fp8(nir_op op, uint16_t h, bool ftz16)
+{
+   if (ftz16 && (h & 0x7c00u) == 0)
+      h &= 0x8000u;
+   float f = _mesa_half_to_float(h);
+   switch (op) {
+   case nir_op_f2e5m2:
+      return _mesa_float_to_e5m2(f);
+   case nir_op_f2e5m2_sat:
+      return _mesa_float_to_e5m2_sat(f);
+   case nir_op_f2e4m3fn:
+      return _mesa_float_to_e4m3fn(f);
+   case nir_op_f2e4m3fn_sat:
+      return _mesa_float_to_e4m3fn_sat(f);
+   case nir_op_f2e4m3fn_satfn:
+      return std::isinf(f) ? (uint8_t)(0x7fu | ((h >> 8) & 0x80u))
+                           : _mesa_float_to_e4m3fn_sat(f);
+   default:
+      UNREACHABLE("unexpected fp8 op");
+   }
+}
+
+} /* namespace */
+
+/* Every one of the 65,536 FP16 bit patterns converts bit-exactly through the
+ * direct 16-bit FP16->FP8 fast path across FTZ(16) and RTZ(16) modes. */
+TEST(AGXFloat8, Float16ToFP8All65536)
+{
+   glsl_type_singleton_init_or_ref();
+   const nir_op ops[] = {
+      nir_op_f2e5m2,
+      nir_op_f2e5m2_sat,
+      nir_op_f2e4m3fn,
+      nir_op_f2e4m3fn_sat,
+      nir_op_f2e4m3fn_satfn,
+   };
+
+   for (nir_op op : ops) {
+      const bool is_e5m2 = (op == nir_op_f2e5m2 || op == nir_op_f2e5m2_sat);
+      for (bool ftz16 : {false, true}) {
+         for (bool rtz16 : {false, true}) {
+            nir_builder b = nir_builder_init_simple_shader(
+               MESA_SHADER_COMPUTE, &agx_nir_options, "f16_to_fp8_all65536");
+            unsigned mode = 0;
+            if (ftz16)
+               mode |= FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP16;
+            if (rtz16)
+               mode |= FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP16;
+            b.shader->info.float_controls_execution_mode = mode;
+
+            nir_def *h = nir_load_preamble(&b, 1, 16, .base = 0);
+            nir_def *f32 = nir_f2f32(&b, h);
+            nir_def *res = nir_build_alu1(&b, op, f32);
+            nir_variable *out = nir_variable_create(
+               b.shader, nir_var_shader_out, glsl_uint8_t_type(), "out");
+            nir_store_var(&b, out, res, 1);
+
+            ASSERT_TRUE(agx_nir_lower_float8(b.shader));
+            nir_validate_shader(b.shader, "after agx_nir_lower_float8 f16->fp8");
+
+            const bool expect_fused = is_e5m2 || !rtz16;
+            bool has_f2f32 = false;
+            bool has_32bit_alu = false;
+            nir_foreach_block(block, b.impl) {
+               nir_foreach_instr(instr, block) {
+                  if (instr->type != nir_instr_type_alu)
+                     continue;
+                  nir_alu_instr *alu = nir_instr_as_alu(instr);
+                  if (alu->op == nir_op_f2f32)
+                     has_f2f32 = true;
+                  if (alu->def.bit_size == 32)
+                     has_32bit_alu = true;
+               }
+            }
+            EXPECT_EQ(has_f2f32, !expect_fused)
+               << nir_op_infos[op].name << " ftz16=" << ftz16
+               << " rtz16=" << rtz16;
+            EXPECT_EQ(has_32bit_alu, !expect_fused)
+               << nir_op_infos[op].name << " ftz16=" << ftz16
+               << " rtz16=" << rtz16;
+
+            if (rtz16)
+               agx_nir_lower_fp16_rtz(b.shader);
+            if (ftz16)
+               agx_nir_lower_fp16_ftz(b.shader);
+            nir_validate_shader(b.shader, "after fp16 rtz/ftz");
+            nir_index_ssa_defs(b.impl);
+
+            for (unsigned h_bits = 0; h_bits < 65536; ++h_bits) {
+               uint8_t got =
+                  eval_lowered_f16_to_fp8_shader(b.shader, (uint16_t)h_bits);
+               uint8_t exp = ref_f16_to_fp8(op, (uint16_t)h_bits, ftz16);
+               if (is_e5m2 ? is_e5m2_nan(exp) : is_e4m3_nan(exp)) {
+                  ASSERT_TRUE(is_e5m2 ? is_e5m2_nan(got) : is_e4m3_nan(got))
+                     << nir_op_infos[op].name << " ftz16=" << ftz16
+                     << " rtz16=" << rtz16 << " h=0x" << std::hex << h_bits;
+               } else {
+                  ASSERT_EQ(got, exp)
+                     << nir_op_infos[op].name << " ftz16=" << ftz16
+                     << " rtz16=" << rtz16 << " h=0x" << std::hex << h_bits;
+               }
+            }
+
+            ralloc_free(b.shader);
+         }
+      }
+   }
+   glsl_type_singleton_decref();
+}
+
+/* f2f32(f64) must not match the 16-bit FP16->FP8 fast path, and vector
+ * FP16->FP8 conversions fuse cleanly across all lanes. */
+TEST(AGXFloat8, Float16ToFP8GuardsAndVector)
+{
+   glsl_type_singleton_init_or_ref();
+
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "f64_to_fp8_guard");
+      nir_def *d = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *res = nir_f2e5m2(&b, nir_f2f32(&b, d));
+      nir_variable *out = nir_variable_create(
+         b.shader, nir_var_shader_out, glsl_uint8_t_type(), "out");
+      nir_store_var(&b, out, res, 1);
+
+      ASSERT_TRUE(agx_nir_lower_float8(b.shader));
+      nir_validate_shader(b.shader, "after f64->fp8 guard");
+      bool has_f2f32 = false;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_f2f32)
+               has_f2f32 = true;
+         }
+      }
+      EXPECT_TRUE(has_f2f32);
+      ralloc_free(b.shader);
+   }
+
+   for (nir_op op : {nir_op_f2e4m3fn_sat, nir_op_f2e5m2_sat}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "f16vec4_to_fp8");
+      nir_def *h = nir_load_preamble(&b, 4, 16, .base = 0);
+      nir_def *res = nir_build_alu1(&b, op, nir_f2f32(&b, h));
+      nir_variable *out = nir_variable_create(
+         b.shader, nir_var_shader_out,
+         glsl_vector_type(GLSL_TYPE_UINT8, 4), "out");
+      nir_store_var(&b, out, res, 0xf);
+
+      ASSERT_TRUE(agx_nir_lower_float8(b.shader));
+      nir_validate_shader(b.shader, "after f16vec4->fp8");
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_alu_instr *alu = nir_instr_as_alu(instr);
+            EXPECT_NE(alu->op, nir_op_f2f32);
+            EXPECT_NE(alu->def.bit_size, 32u);
+         }
+      }
+      ralloc_free(b.shader);
+   }
+
    glsl_type_singleton_decref();
 }

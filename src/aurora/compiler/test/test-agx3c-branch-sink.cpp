@@ -989,4 +989,71 @@ TEST(Agx3cBranchSink, SinkConditionalLoadsRespectsPreambleAndDerivatives)
    }
 }
 
+TEST(Agx3cBranchSink, SinkConditionalLoadsRespectsAliasAndBarrierOnCanReorder)
+{
+   /* 0: aliased RO load_global (no RESTRICT) across store_global -> blocked
+    * 1: restrict RO load_global across barrier -> blocked
+    * 2: load_shared(CAN_REORDER) across store_shared -> blocked
+    * 3: load_shared(CAN_REORDER) across barrier -> blocked
+    * 4: restrict RO load_global across store_global -> sinks (perf control)
+    * 5: aliased RO load_global (no RESTRICT) across store_shared -> sinks
+    * 6: load_shared(CAN_REORDER) across store_global -> sinks (perf control)
+    * 7: load_constant_agx across store_global + barrier -> sinks */
+   for (unsigned mode = 0; mode < 8; ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "sink-can-reorder-hazards");
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.shared_size = 256;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *in_base = agx_test_load_preamble(&b, 1, 64, 0);
+      nir_def *out_base = agx_test_load_preamble(&b, 1, 64, 4);
+      nir_def *off = nir_u2u64(&b, nir_ishl_imm(&b, tid, 2));
+
+      nir_def *val = NULL;
+      if (mode == 2 || mode == 3 || mode == 6) {
+         val = nir_load_shared(&b, 1, 32, nir_ishl_imm(&b, tid, 2),
+                               .access = ACCESS_CAN_REORDER, .align_mul = 4);
+      } else if (mode == 7) {
+         val = nir_load_constant_agx(&b, 1, 32, in_base, tid,
+                                     .format = PIPE_FORMAT_R32_UINT);
+      } else {
+         gl_access_qualifier acc = (gl_access_qualifier)(
+            ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+            ((mode == 1 || mode == 4) ? ACCESS_RESTRICT : 0));
+         val = make_load_global(&b, 1, 32, nir_iadd(&b, in_base, off), 4, acc);
+      }
+
+      if (mode == 0 || mode == 4 || mode == 6 || mode == 7)
+         make_store_global(&b, tid, out_base, 4);
+      if (mode == 2 || mode == 5)
+         nir_store_shared(&b, tid, nir_imm_int(&b, 0), .align_mul = 4);
+      if (mode == 1 || mode == 3 || mode == 7) {
+         nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                     .memory_scope = SCOPE_WORKGROUP,
+                     .memory_semantics = NIR_MEMORY_ACQ_REL,
+                     .memory_modes = (mode == 3) ? nir_var_mem_shared
+                                                 : nir_var_mem_global);
+      }
+
+      /* Make sure a uniform load_constant_agx has a uniform condition so
+       * preserve_uniform_preamble doesn't inhibit sinking in mode 7. */
+      nir_def *cond = mode == 7
+                         ? nir_ine_imm(&b, agx_test_load_preamble(&b, 1, 32, 8),
+                                       0)
+                         : nir_ine_imm(&b, tid, 0);
+      nir_push_if(&b, cond);
+      make_store_global(&b, val, nir_iadd(&b, out_base, off), 4);
+      nir_pop_if(&b, NULL);
+
+      nir_divergence_analysis(b.shader);
+      const bool expect_sink = mode >= 4;
+      EXPECT_EQ(agx_nir_opt_sink_conditional_loads(b.shader), expect_sink);
+      nir_validate_shader(b.shader, "after sink-can-reorder-hazards");
+      EXPECT_EQ(instr_inside_if(nir_def_instr(val)), expect_sink);
+      ralloc_free(b.shader);
+   }
+}
+
 } /* namespace */

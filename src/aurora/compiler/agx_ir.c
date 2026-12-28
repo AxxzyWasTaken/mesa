@@ -50,7 +50,7 @@ agx_reconverged_mrt_tail(agx_context *ctx)
     * eight samples, in a loop over the covered samples. */
    const bool covered_loops =
       ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-      !agx_is_g18g(&ctx->key->dev);
+      !agx_is_agx3d(&ctx->key->dev);
    const bool multisample_epilog = ctx->key->secondary &&
       (ctx->key->fs.nr_samples == 2 || ctx->key->fs.nr_samples == 4 ||
        (covered_loops && ctx->key->fs.nr_samples == 8));

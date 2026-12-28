@@ -190,6 +190,7 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
        : (class == HK_CMD_SLAB_IOTO || class == HK_CMD_SLAB_IOTO_GPU)
           ? AGX_BO_EXEC | AGX_BO_LOW_VA
           : 0) |
+      (gpu_only ? hk_device_gpu_only_bo_flags(dev) : 0) |
       (!gpu_only && hk_g17p_cached_cmd_memory(&dev->dev) ? AGX_BO_WRITEBACK
                                                          : 0);
 
@@ -241,7 +242,8 @@ hk_device_create_vdm_slab(struct hk_device *dev, enum hk_cmd_slab_class class,
    }
    if (need_vdm_alias) {
       slab->alias = hk_g17p_vdm_alias_alloc(&dev->dev, slab->bo->size);
-      const uint32_t bind = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE;
+      const uint32_t bind = DRM_ASAHI_BIND_READ | DRM_ASAHI_BIND_WRITE |
+                            agx_aurora_bind_cache_flags(&dev->dev, slab->bo);
       if (!slab->alias || agx_bo_bind(&dev->dev, slab->bo, slab->alias,
                                       slab->bo->size, 0, bind)) {
          if (slab->alias)
@@ -1508,12 +1510,14 @@ hk_cmd_pending_end(struct hk_device *dev, struct hk_cmd_pending *p,
 
 /* Transfer recording ownership to the device if Vulkan or the kernel reports
  * loss. Jobs may still read these bytes while the application resets or frees
- * its recordings. Use the existing list links so loss cleanup cannot fail
- * while the system is out of memory. */
+ * its recordings, unless recording began after loss (when hk_queue_submit()
+ * guarantees the kernel will never see it). Use the existing list links so
+ * loss cleanup cannot fail while the system is out of memory. */
 void
 hk_cmd_pending_retain_lost(struct hk_device *dev, struct hk_cmd_buffer *cmd)
 {
-   if (!dev->cmd_pending_ready || !hk_device_lost_or_vm_error(dev))
+   if (!dev->cmd_pending_ready || !hk_device_lost_or_vm_error(dev) ||
+       cmd->recorded_while_lost)
       return;
 
    struct list_head *lists[] = {

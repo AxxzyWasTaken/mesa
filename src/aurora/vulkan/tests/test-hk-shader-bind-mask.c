@@ -261,7 +261,17 @@ test_non_vs_fs_mask_and_rebind(void)
    hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_MESH, NULL);
    assert(gfx->non_vs_fs_stage_mask == 0);
 
-   /* hk_cmd_invalidate_graphics_state() zeroes non_vs_fs_stage_mask. */
+   /* hk_cmd_invalidate_graphics_state() zeroes non_vs_fs_stage_mask and clears
+    * pass_merge_buf_memo_valid on open/continuable graphics streams. */
+   struct hk_cs cur_gfx_cs = {.pass_merge_buf_memo_valid = true};
+   struct hk_cs merge_cs = {.pass_merge_buf_memo_valid = true};
+   struct hk_cs susp_cs = {.pass_merge_buf_memo_valid = true};
+   cmd->current_cs.gfx = &cur_gfx_cs;
+   cmd->pass_merge.valid = true;
+   cmd->pass_merge.cs = &merge_cs;
+   cmd->suspended_pass.valid = true;
+   cmd->suspended_pass.cs = &susp_cs;
+
    hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_GEOMETRY, gs);
    hk_cmd_bind_graphics_shader(cmd, MESA_SHADER_MESH, mesh);
    assert(gfx->non_vs_fs_stage_mask ==
@@ -271,6 +281,21 @@ test_non_vs_fs_mask_and_rebind(void)
    assert(gfx->non_vs_fs_stage_mask == 0);
    assert(gfx->shaders[MESA_SHADER_GEOMETRY] == NULL);
    assert(gfx->shaders[MESA_SHADER_MESH] == NULL);
+   assert(!cur_gfx_cs.pass_merge_buf_memo_valid);
+   assert(!merge_cs.pass_merge_buf_memo_valid);
+   assert(!susp_cs.pass_merge_buf_memo_valid);
+
+   /* Non-valid pass_merge/suspended_pass slots leave stale pointers alone. */
+   merge_cs.pass_merge_buf_memo_valid = true;
+   susp_cs.pass_merge_buf_memo_valid = true;
+   cmd->pass_merge.valid = false;
+   cmd->suspended_pass.valid = false;
+   hk_cmd_invalidate_graphics_state(cmd);
+   assert(merge_cs.pass_merge_buf_memo_valid);
+   assert(susp_cs.pass_merge_buf_memo_valid);
+   cmd->current_cs.gfx = NULL;
+   cmd->pass_merge.cs = NULL;
+   cmd->suspended_pass.cs = NULL;
 
    free(mesh);
    free(task);

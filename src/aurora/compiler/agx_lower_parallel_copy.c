@@ -45,11 +45,20 @@ print_copies(const struct agx_copy *copies, unsigned nr)
  */
 
 static bool
+copy_has_agx3_modifier(const agx_builder *b, const struct agx_copy *copy)
+{
+   return b->shader->key &&
+          b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2 &&
+          (copy->src.abs || copy->src.neg);
+}
+
+static bool
 copy_uses_scratch(const struct agx_copy *copy)
 {
    return copy->dest_mem && (copy->src.memory ||
                              copy->src.type == AGX_INDEX_IMMEDIATE ||
-                             copy->src.type == AGX_INDEX_UNIFORM);
+                             copy->src.type == AGX_INDEX_UNIFORM ||
+                             copy->src.abs || copy->src.neg);
 }
 
 static bool
@@ -93,14 +102,69 @@ agx_parallel_copies_mem_temps(const struct agx_copy *copies,
                               unsigned num_copies)
 {
    unsigned temps = 0;
+   unsigned mem_idx[64];
+   unsigned n_mem = 0;
+   bool overflow = false;
+
    for (unsigned i = 0; i < num_copies; ++i) {
       if (!copy_uses_scratch(&copies[i]))
          continue;
 
       temps = MAX2(temps, 1);
 
-      /* A cycle needs every slot in it to be both read and written */
-      if (copies[i].src.type != AGX_INDEX_REGISTER ||
+      if (copies[i].src.type != AGX_INDEX_REGISTER || !copies[i].src.memory ||
+          (copies[i].src.value == copies[i].dest && !copies[i].src.abs &&
+           !copies[i].src.neg))
+         continue;
+
+      if (n_mem < ARRAY_SIZE(mem_idx))
+         mem_idx[n_mem++] = i;
+      else
+         overflow = true;
+   }
+
+   if (temps == 0 || n_mem < 2)
+      return temps;
+
+   if (!overflow) {
+      /* Iteratively peel unblocked memory->memory copies (whose destination is
+       * disjoint from every remaining active copy's source). Acyclic chains
+       * such as spilled loop-carried shift registers peel completely and only
+       * need a single scratch register, avoiding extra GPR allocation or
+       * save/restore traffic in RA. */
+      uint64_t active = BITFIELD64_MASK(n_mem);
+      bool changed = true;
+      while (active && changed) {
+         changed = false;
+         for (unsigned a = 0; a < n_mem; ++a) {
+            if (!(active & BITFIELD64_BIT(a)))
+               continue;
+            const struct agx_copy *ca = &copies[mem_idx[a]];
+            const unsigned dw = agx_size_align_16(ca->src.size);
+            bool blocked = false;
+            for (unsigned b = 0; b < n_mem; ++b) {
+               if (b == a || !(active & BITFIELD64_BIT(b)))
+                  continue;
+               const struct agx_copy *cb = &copies[mem_idx[b]];
+               const unsigned sw = agx_size_align_16(cb->src.size);
+               if (cb->src.value < ca->dest + dw &&
+                   ca->dest < cb->src.value + sw) {
+                  blocked = true;
+                  break;
+               }
+            }
+            if (!blocked) {
+               active &= ~BITFIELD64_BIT(a);
+               changed = true;
+            }
+         }
+      }
+      return active ? 2 : 1;
+   }
+
+   for (unsigned i = 0; i < num_copies; ++i) {
+      if (!copy_uses_scratch(&copies[i]) ||
+          copies[i].src.type != AGX_INDEX_REGISTER || !copies[i].src.memory ||
           copies[i].src.value == copies[i].dest)
          continue;
 
@@ -124,6 +188,7 @@ do_copy_cached(agx_builder *b, const struct agx_copy *copy, bool *scratch_valid,
    agx_index dst = copy->dest_mem
                       ? agx_memory_register(copy->dest, copy->src.size)
                       : agx_register(copy->dest, copy->src.size);
+   const bool agx3_mod = copy_has_agx3_modifier(b, copy);
 
    if (copy_uses_scratch(copy)) {
       /* Memory is written from a register only. Memory-memory copies, and
@@ -134,10 +199,19 @@ do_copy_cached(agx_builder *b, const struct agx_copy *copy, bool *scratch_valid,
       agx_index scratch_reg = mem_temp(b, temps, 0, copy->src.size);
       if (!scratch_valid || !*scratch_valid ||
           !scratch_src_matches(scratch_src, &copy->src)) {
-         if (copy->src.type == AGX_INDEX_IMMEDIATE)
+         if (copy->src.type == AGX_INDEX_IMMEDIATE) {
             agx_mov_imm_to(b, scratch_reg, copy->src.value);
-         else
+         } else if (agx3_mod && copy->src.memory) {
+            agx_index plain = copy->src;
+            plain.abs = plain.neg = false;
+            agx_mov_to(b, scratch_reg, plain);
+            agx_index modified = scratch_reg;
+            modified.abs = copy->src.abs;
+            modified.neg = copy->src.neg;
+            agx_mov_to(b, scratch_reg, modified);
+         } else {
             agx_mov_to(b, scratch_reg, copy->src);
+         }
          if (scratch_valid) {
             *scratch_valid = true;
             *scratch_src = copy->src;
@@ -146,6 +220,14 @@ do_copy_cached(agx_builder *b, const struct agx_copy *copy, bool *scratch_valid,
       agx_mov_to(b, dst, scratch_reg);
    } else if (copy->src.type == AGX_INDEX_IMMEDIATE) {
       agx_mov_imm_to(b, dst, copy->src.value);
+   } else if (agx3_mod && copy->src.memory) {
+      agx_index plain = copy->src;
+      plain.abs = plain.neg = false;
+      agx_mov_to(b, dst, plain);
+      agx_index modified = dst;
+      modified.abs = copy->src.abs;
+      modified.neg = copy->src.neg;
+      agx_mov_to(b, dst, modified);
    } else {
       agx_mov_to(b, dst, copy->src);
    }
@@ -172,8 +254,13 @@ do_swap(agx_builder *b, const struct agx_copy *copy,
 {
    assert(copy->src.type == AGX_INDEX_REGISTER && "only GPRs are swapped");
 
-   if (copy->dest == copy->src.value)
+   const bool agx3_modified = copy_has_agx3_modifier(b, copy);
+
+   if (copy->dest == copy->src.value) {
+      if (agx3_modified)
+         do_copy_cached(b, copy, NULL, NULL, temps);
       return;
+   }
 
    agx_index x = copy->dest_mem
                     ? agx_memory_register(copy->dest, copy->src.size)
@@ -185,10 +272,6 @@ do_swap(agx_builder *b, const struct agx_copy *copy,
     * swap has no field for one, so swap the registers themselves and apply
     * the modifier to the moved value afterwards.
     */
-   const bool agx3_modified =
-      b->shader->key &&
-      b->shader->key->dev.encoding != AGX_ISA_ENCODING_AGX2 &&
-      (y.abs || y.neg);
    if (agx3_modified)
       y.abs = y.neg = false;
 
@@ -201,17 +284,22 @@ do_swap(agx_builder *b, const struct agx_copy *copy,
 
       agx_mov_to(b, temp1, x);
       agx_mov_to(b, temp2, y);
+      if (agx3_modified) {
+         agx_index modified = temp2;
+         modified.abs = copy->src.abs;
+         modified.neg = copy->src.neg;
+         agx_mov_to(b, temp2, modified);
+      }
       agx_mov_to(b, y, temp1);
       agx_mov_to(b, x, temp2);
    } else {
       agx_swap(b, x, y);
-   }
-
-   if (agx3_modified) {
-      agx_index modified = x;
-      modified.abs = copy->src.abs;
-      modified.neg = copy->src.neg;
-      agx_mov_to(b, x, modified);
+      if (agx3_modified) {
+         agx_index modified = x;
+         modified.abs = copy->src.abs;
+         modified.neg = copy->src.neg;
+         agx_mov_to(b, x, modified);
+      }
    }
 }
 
@@ -236,7 +324,36 @@ struct copy_ctx {
    struct agx_copy **physreg_dest;
 
    struct agx_copy *entries;
+
+   /* Deferred 32-bit float modifier fixups for 32-bit copies that had to be
+    * split into 16-bit halves. Applied in place once all copies complete.
+    */
+   struct agx_copy *mod_fixups;
+   unsigned mod_fixup_count;
+   unsigned mod_fixup_cap;
+   bool mod_fixups_heap;
 };
+
+static void
+push_mod_fixup(struct copy_ctx *ctx, struct agx_copy fixup)
+{
+   if (ctx->mod_fixup_count == ctx->mod_fixup_cap) {
+      unsigned new_cap = MAX2(ctx->mod_fixup_cap * 2, 16u);
+      struct agx_copy *grown =
+         ctx->mod_fixups_heap
+            ? realloc(ctx->mod_fixups, new_cap * sizeof(*grown))
+            : malloc(new_cap * sizeof(*grown));
+      if (!grown)
+         UNREACHABLE("failed to allocate parallel-copy modifier fixups");
+      if (!ctx->mod_fixups_heap && ctx->mod_fixup_count)
+         memcpy(grown, ctx->mod_fixups,
+                ctx->mod_fixup_count * sizeof(*grown));
+      ctx->mod_fixups = grown;
+      ctx->mod_fixup_cap = new_cap;
+      ctx->mod_fixups_heap = true;
+   }
+   ctx->mod_fixups[ctx->mod_fixup_count++] = fixup;
+}
 
 static bool
 entry_blocked(struct agx_copy *entry, struct copy_ctx *ctx)
@@ -258,13 +375,34 @@ is_real(struct agx_copy *entry)
 
 /* TODO: Generalize to other bit sizes */
 static void
-split_32bit_copy(struct copy_ctx *ctx, struct agx_copy *entry)
+split_32bit_copy(const agx_builder *b, struct copy_ctx *ctx,
+                 struct agx_copy *entry)
 {
    assert(!entry->done);
    assert(is_real(entry));
    assert(agx_size_align_16(entry->src.size) == 2);
    assert(ctx->entry_count < ctx->entry_cap);
    assert(entry->dest + 1 < ctx->reg_count);
+
+   /* A 32-bit float abs/neg acts on bit 31 only and cannot be duplicated onto
+    * both 16-bit halves. Copy the raw halves cleanly and apply the 32-bit
+    * modifier to the reassembled destination once all copies complete.
+    */
+   if (copy_has_agx3_modifier(b, entry)) {
+      agx_index dst = entry->dest_mem
+                         ? agx_memory_register(entry->dest, AGX_SIZE_32)
+                         : agx_register(entry->dest, AGX_SIZE_32);
+      dst.abs = entry->src.abs;
+      dst.neg = entry->src.neg;
+      push_mod_fixup(ctx, (struct agx_copy){
+         .dest = entry->dest,
+         .dest_mem = entry->dest_mem,
+         .src = dst,
+      });
+      entry->src.abs = false;
+      entry->src.neg = false;
+   }
+
    struct agx_copy *new_entry = &ctx->entries[ctx->entry_count++];
 
    new_entry->dest = entry->dest + 1;
@@ -275,6 +413,84 @@ split_32bit_copy(struct copy_ctx *ctx, struct agx_copy *entry)
    entry->src.size = AGX_SIZE_16;
    new_entry->src.size = AGX_SIZE_16;
    ctx->physreg_dest[entry->dest + 1] = new_entry;
+}
+
+/* Try to emit a pure closed memory-to-memory cycle of length k >= 3 using
+ * temp1/temp2 in 2*k stack ops (k loads + k stores) instead of 4*(k - 1) via
+ * k - 1 swaps. Leaves k == 2 to do_swap() (same 4 ops with dual-load ILP).
+ */
+static void
+try_emit_mem_cycle(agx_builder *b, struct copy_ctx *ctx,
+                   struct agx_copy *start,
+                   const struct agx_pcopy_temps *temps)
+{
+   assert(start->dest_mem && is_real(start));
+   if (start->src.abs || start->src.neg)
+      return;
+
+   const enum agx_size size = start->src.size;
+   const unsigned width = agx_size_align_16(size);
+   unsigned k = 0;
+   struct agx_copy *cur = start;
+
+   /* Pass 1: verify that `start` lies on a pure closed cycle of identical-width
+    * memory copies where every slot has exact alignment and single reader
+    * (physreg_use_count == 1). */
+   do {
+      if (cur->done || !is_real(cur) || cur->src.size != size ||
+          cur->src.abs || cur->src.neg || cur->dest == cur->src.value)
+         return;
+
+      for (unsigned j = 0; j < width; ++j) {
+         if (ctx->physreg_dest[cur->dest + j] != cur ||
+             ctx->physreg_use_count[cur->dest + j] != 1)
+            return;
+      }
+
+      if (cur->src.value + width > ctx->reg_count)
+         return;
+
+      struct agx_copy *next = ctx->physreg_dest[cur->src.value];
+      if (!next || next->dest != cur->src.value)
+         return;
+
+      cur = next;
+      k++;
+      if (k > ctx->entry_count)
+         return;
+   } while (cur != start);
+
+   if (k < 3)
+      return;
+
+   /* Pass 2: break the cycle in 2*k moves using the exact same two scratch
+    * GPRs that do_swap() reserves for memory-memory cycles. */
+   const bool given = temps && !agx_is_null(temps->mem[1]);
+   agx_index temp1 = given ? mem_temp(b, temps, 0, size)
+                           : agx_register(4, size);
+   agx_index temp2 = mem_temp(b, given ? temps : NULL, 1, size);
+
+   agx_mov_to(b, temp2, agx_memory_register(start->dest, size));
+
+   cur = start;
+   for (unsigned step = 0; step < k; ++step) {
+      struct agx_copy *next =
+         (step + 1 < k) ? ctx->physreg_dest[cur->src.value] : NULL;
+      agx_index dst = agx_memory_register(cur->dest, size);
+      if (step + 1 < k) {
+         agx_mov_to(b, temp1, cur->src);
+         agx_mov_to(b, dst, temp1);
+      } else {
+         assert(cur->src.value == start->dest);
+         agx_mov_to(b, dst, temp2);
+      }
+      cur->done = true;
+      for (unsigned j = 0; j < width; ++j) {
+         ctx->physreg_dest[cur->dest + j] = NULL;
+         ctx->physreg_use_count[cur->dest + j] = 0;
+      }
+      cur = next;
+   }
 }
 
 static void
@@ -327,12 +543,15 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
    unsigned stack_use_count[PCOPY_STACK_REGS];
    struct agx_copy *stack_dest[PCOPY_STACK_REGS];
    struct agx_copy stack_entries[PCOPY_STACK_ENTRIES];
+   struct agx_copy stack_mod_fixups[16];
    void *heap_buf = NULL;
 
    struct copy_ctx ctx_storage = {
       .entry_count = num_entries,
       .entry_cap = entry_cap,
       .reg_count = reg_count,
+      .mod_fixups = stack_mod_fixups,
+      .mod_fixup_cap = ARRAY_SIZE(stack_mod_fixups),
    };
    struct copy_ctx *ctx = &ctx_storage;
 
@@ -411,14 +630,21 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
    /* Try to vectorize aligned 16-bit copies to use 32-bit operations instead */
    for (unsigned i = 0; i < ctx->entry_count; i++) {
       struct agx_copy *entry = &ctx->entries[i];
-      if (entry->src.size != AGX_SIZE_16)
+      if (entry->done || entry->src.size != AGX_SIZE_16)
          continue;
 
-      if ((entry->dest & 1) || (entry->src.value & 1))
+      if (entry->dest & 1)
+         continue;
+
+      if (entry->src.abs || entry->src.neg)
          continue;
 
       if (entry->src.type != AGX_INDEX_UNIFORM &&
-          entry->src.type != AGX_INDEX_REGISTER)
+          entry->src.type != AGX_INDEX_REGISTER &&
+          entry->src.type != AGX_INDEX_IMMEDIATE)
+         continue;
+
+      if (entry->src.type != AGX_INDEX_IMMEDIATE && (entry->src.value & 1))
          continue;
 
       unsigned next_dest = entry->dest + 1;
@@ -426,18 +652,25 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
          continue;
 
       struct agx_copy *next_copy = ctx->physreg_dest[next_dest];
-      if (!next_copy)
+      if (!next_copy || next_copy->done)
          continue;
 
       assert(next_copy->dest == next_dest && "data structure invariant");
       assert(next_copy->src.size == AGX_SIZE_16 && "unaligned copy");
 
       if (next_copy->src.type != entry->src.type ||
-          next_copy->src.memory != entry->src.memory)
+          next_copy->src.memory != entry->src.memory ||
+          next_copy->src.abs || next_copy->src.neg)
          continue;
 
-      if (next_copy->src.value != (entry->src.value + 1))
+      if (entry->src.type == AGX_INDEX_IMMEDIATE) {
+         if (entry->src.value > UINT16_MAX || next_copy->src.value > UINT16_MAX)
+            continue;
+         entry->src.value =
+            (entry->src.value & 0xffffu) | (next_copy->src.value << 16);
+      } else if (next_copy->src.value != (entry->src.value + 1)) {
          continue;
+      }
 
       /* Vectorize the copies */
       ctx->physreg_dest[next_dest] = entry;
@@ -705,7 +938,7 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
                   ctx->physreg_use_count[entry->dest + 1] == 0)) &&
                 is_real(entry)) {
                const unsigned new_idx = ctx->entry_count;
-               split_32bit_copy(ctx, entry);
+               split_32bit_copy(b, ctx, entry);
                active[active_count++] = new_idx;
                if (!entry_blocked(entry, ctx) && !in_ready[i]) {
                   in_ready[i] = 1;
@@ -728,7 +961,7 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
             if (((ctx->physreg_use_count[entry->dest] == 0 ||
                   ctx->physreg_use_count[entry->dest + 1] == 0)) &&
                 is_real(entry)) {
-               split_32bit_copy(ctx, entry);
+               split_32bit_copy(b, ctx, entry);
                progress = true;
             }
          }
@@ -752,7 +985,13 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
 
          assert(is_real(entry));
          if (entry->dest == entry->src.value) {
+            if (copy_has_agx3_modifier(b, entry))
+               do_copy_cached(b, entry, NULL, NULL, temps);
             entry->done = true;
+            for (unsigned j = 0; j < agx_size_align_16(entry->src.size); j++) {
+               ctx->physreg_use_count[entry->src.value + j]--;
+               ctx->physreg_dest[entry->dest + j] = NULL;
+            }
             progress = true;
             break;
          }
@@ -798,7 +1037,7 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
                                       blocking->src.value + 2 <= entry->dest + width;
                if (overlaps && !contained) {
                   const unsigned new_idx = ctx->entry_count;
-                  split_32bit_copy(ctx, blocking);
+                  split_32bit_copy(b, ctx, blocking);
                   active[active_count++] = new_idx;
                }
             }
@@ -834,7 +1073,7 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
                const bool contained = blocking->src.value >= entry->dest &&
                                       blocking->src.value + 2 <= entry->dest + width;
                if (overlaps && !contained)
-                  split_32bit_copy(ctx, blocking);
+                  split_32bit_copy(b, ctx, blocking);
             }
 
             for (unsigned j = 0; j < ctx->entry_count; j++) {
@@ -859,7 +1098,22 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
       }
    }
 
-   /* Step 3: resolve cycles through swapping. */
+   /* Step 3: resolve remaining cycles. For memory copies, first emit any pure
+    * closed cycle of length k >= 3 in 2*k ops (saving 2*(k - 2) stack ops over
+    * pairwise swaps) while physreg_dest/physreg_use_count are exact. */
+   if (cls) {
+      const unsigned scan_count =
+         use_fast_queue ? active_count : ctx->entry_count;
+      for (unsigned a = 0; a < scan_count; a++) {
+         struct agx_copy *entry =
+            &ctx->entries[use_fast_queue ? active[a] : a];
+         if (entry->done || !is_real(entry) || entry->dest == entry->src.value)
+            continue;
+         try_emit_mem_cycle(b, ctx, entry, temps);
+      }
+   }
+
+   /* Resolve remaining cycles through swapping. */
    if (use_fast_queue) {
       for (unsigned ai = 0; ai < active_count; ai++) {
          struct agx_copy *entry = &ctx->entries[active[ai]];
@@ -869,6 +1123,8 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
          assert(is_real(entry));
 
          if (entry->dest == entry->src.value) {
+            if (copy_has_agx3_modifier(b, entry))
+               do_copy_cached(b, entry, NULL, NULL, temps);
             entry->done = true;
             continue;
          }
@@ -886,7 +1142,7 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
                    blocking->src.value + 1 >= entry->dest &&
                    agx_size_align_16(blocking->src.size) == 2) {
                   const unsigned new_idx = ctx->entry_count;
-                  split_32bit_copy(ctx, blocking);
+                  split_32bit_copy(b, ctx, blocking);
                   active[active_count++] = new_idx;
                }
             }
@@ -916,6 +1172,8 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
 
          /* catch trivial copies */
          if (entry->dest == entry->src.value) {
+            if (copy_has_agx3_modifier(b, entry))
+               do_copy_cached(b, entry, NULL, NULL, temps);
             entry->done = true;
             continue;
          }
@@ -935,7 +1193,7 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
                if (blocking->src.value <= entry->dest &&
                    blocking->src.value + 1 >= entry->dest &&
                    agx_size_align_16(blocking->src.size) == 2) {
-                  split_32bit_copy(ctx, blocking);
+                  split_32bit_copy(b, ctx, blocking);
                }
             }
          }
@@ -959,6 +1217,11 @@ agx_emit_parallel_copies_for_class(agx_builder *b, struct agx_copy *copies,
       }
    }
 
+   for (unsigned i = 0; i < ctx->mod_fixup_count; i++)
+      do_copy_cached(b, &ctx->mod_fixups[i], NULL, NULL, temps);
+
+   if (ctx->mod_fixups_heap)
+      free(ctx->mod_fixups);
    free(ready_heap);
    free(same_heap);
    free(heap_buf);
@@ -1023,7 +1286,8 @@ agx_emit_parallel_copies_temps(agx_builder *b, struct agx_copy *copies,
    for (unsigned i = 0; i < num_copies; ++i) {
       bool is_direct_store = copies[i].dest_mem &&
                              copies[i].src.type == AGX_INDEX_REGISTER &&
-                             !copies[i].src.memory;
+                             !copies[i].src.memory &&
+                             !copies[i].src.abs && !copies[i].src.neg;
       if (is_direct_store) {
          const unsigned dw = agx_size_align_16(copies[i].src.size);
          bool dest_read_by_mem = false;

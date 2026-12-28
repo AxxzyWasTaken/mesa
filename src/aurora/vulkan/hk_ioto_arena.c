@@ -95,8 +95,6 @@ hk_ioto_arena_grow(struct hk_cmd_buffer *cmd, size_t size, const char *label)
          arena->chunk_bytes += span_size;
          return true;
       }
-      if (!arena->map && size <= HK_CMD_SPAN_SIZE)
-         return false;
    }
 
    const size_t chunk =

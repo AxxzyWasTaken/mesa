@@ -468,7 +468,12 @@ agx_pack_alu(struct util_dynarray *emission, agx_instr *I)
          src_short &= ~(1u << 9);
       }
 
-      if (info.is_float || (I->op == AGX_OPCODE_FCMPSEL && !is_cmpsel)) {
+      /* The fused ballot compares take the source modifiers of fcmpsel. They
+       * are not is_float, because the AGX3 forms take none.
+       */
+      if (info.is_float || (I->op == AGX_OPCODE_FCMPSEL && !is_cmpsel) ||
+          I->op == AGX_OPCODE_FCMP_BALLOT ||
+          I->op == AGX_OPCODE_FCMP_QUAD_BALLOT) {
          unsigned fmod = agx_pack_float_mod(I->src[s]);
          unsigned fmod_offset = is_f16 ? 9 : 10;
          src_short |= (fmod << fmod_offset);

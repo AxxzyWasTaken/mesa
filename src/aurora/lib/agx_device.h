@@ -194,6 +194,12 @@ struct agx_device {
     * the allocation at *offset. Without it, each program gets its own BO. */
    struct agx_bo *(*code_alloc)(struct agx_device *dev, size_t size,
                                 uint32_t *offset);
+   /* Optional content-addressed uploader for immutable linked executables:
+    * returns a referenced BO holding `size` bytes equal to `data` at *offset.
+    * When set, agx_fast_link() assembles into a scratch buffer and uploads
+    * through this hook so identical executables share one USC allocation. */
+   struct agx_bo *(*code_upload)(struct agx_device *dev, const void *data,
+                                 size_t size, uint32_t *offset);
 
    uint32_t debug;
 
@@ -223,6 +229,13 @@ struct agx_device {
     * agx_has_gpu_cached_binds(). */
    bool asahi_cached_binds;
    bool compute_placement;
+   /* drm/aurora: DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS is explicitly
+    * advertised, so partial renders stay ordered behind frag_prior_compute as
+    * well as frag_prior_render. Clear on drm/asahi (whose
+    * DRM_ASAHI_FEATURE_ORDERED_PARTIAL_RENDERS covers render priors alone) and
+    * on legacy drm/aurora kernels where the render bit is inferred from
+    * m5_commands. */
+   bool ordered_partial_renders_compute;
    /* virtio: the host's count of failed commands (asahi_shmem::async_error),
     * NULL if the host doesn't publish it. */
    const uint32_t *async_errors;
@@ -301,6 +314,8 @@ struct agx_device {
    simple_mtx_t bo_mmap_lock;
    /* Exclusive upper bound for every loop over bo_map. */
    uint32_t max_handle;
+   /* Timestamp of last periodic BO dump, protected by bo_map_lock. */
+   time_t bo_dump_last_time;
 
    struct {
       simple_mtx_t lock;
@@ -478,8 +493,10 @@ agx_bo_map_placed(struct agx_bo *bo, void *fixed_addr, size_t length)
    if (bo->flags & AGX_BO_HOST_PTR)
       return fixed_addr && fixed_addr != bo->_map ? NULL : bo->_map;
 
+   const size_t wanted_size = (fixed_addr && length) ? length : bo->size;
    void *map = p_atomic_read(&bo->_map);
-   if (map && (!fixed_addr || map == fixed_addr))
+   if (map && (!fixed_addr || map == fixed_addr) &&
+       agx_bo_map_size(bo) == wanted_size)
       return map;
 
    /* Threads that share a BO can map it for the first time at once (two
@@ -492,7 +509,8 @@ agx_bo_map_placed(struct agx_bo *bo, void *fixed_addr, size_t length)
     * to map the BO itself, so it maps the BO in place under the lock. */
    simple_mtx_lock(&bo->dev->bo_mmap_lock);
    map = bo->_map;
-   if (!map || (fixed_addr && map != fixed_addr)) {
+   if (!map || (fixed_addr && map != fixed_addr) ||
+       agx_bo_map_size(bo) != wanted_size) {
       /* The BO cache deliberately preserves CPU mappings.  A Vulkan
        * allocation may therefore inherit a mapping from an earlier allocation
        * even though the new VkDeviceMemory object has never been mapped.  A
@@ -579,7 +597,7 @@ agx_bo_map_owned(struct agx_bo *bo, void *fixed_addr, size_t length,
       }
       simple_mtx_unlock(&bo->dev->bo_mmap_lock);
    }
-   *size = agx_bo_map_size(&copy);
+   *size = copy._map ? agx_bo_map_size(&copy) : 0;
    return copy._map;
 }
 
@@ -1029,6 +1047,20 @@ static inline bool
 agx_g18_graphics_scratch(const struct agx_device *dev)
 {
    return (dev->params.features & DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH) != 0;
+}
+
+/*
+ * Whether the kernel accepts DRM_ASAHI_RENDER_G18_RESOURCES across all valid
+ * HAL400 render envelopes (multi-MRT, 2x/4x MSAA, layered, 16x16/32x16/32x32
+ * utiles up to 128 KiB 1x / 96 KiB MSAA), rather than only the narrow
+ * single-sample, single-layer, 32x32, <= 8 B/sample envelope.
+ */
+static inline bool
+agx_g18_graphics_scratch_wide(const struct agx_device *dev)
+{
+   return agx_g18_graphics_scratch(dev) &&
+          (dev->params.features &
+           DRM_ASAHI_FEATURE_G18_GRAPHICS_SCRATCH_WIDE) != 0;
 }
 
 /* Classic and AGX3D submission can reject ZLS bit 0 even on eligible

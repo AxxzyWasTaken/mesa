@@ -874,8 +874,7 @@ hk_pass_merge_eval_subset_ex(enum agx_chip chip,
 
    const bool allow_upgrade =
       allow_upgrade_in && allow_subset && prev->samples == 1 &&
-      prev->layer_count == 1 && prev->whole_attachments &&
-      !(next->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+      prev->layer_count == 1 && prev->whole_attachments;
 
    const char *why = hk_pass_merge_slot_continues(
       &next->depth, &prev->depth, prev->samples, false, prev->zls_precise,
@@ -1029,9 +1028,7 @@ hk_pass_merge_eval_subset_ex(enum agx_chip chip,
           * G-buffer pass followed by a 2-RT pass binding {RT0, RT2} at API
           * slots {0, 1}). Tile slot 0 must stay inactive or map to API slot 0
           * so epilog alpha-to-coverage always observes location 0 alpha. */
-         if (allow_subset && prev->color_count > 0 && next->color_count > 0 &&
-             !(next->flags &
-               VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) {
+         if (allow_subset && prev->color_count > 0 && next->color_count > 0) {
             int8_t rm_tile_to_api[HK_PASS_MERGE_MAX_COLOR];
             for (unsigned i = 0; i < HK_PASS_MERGE_MAX_COLOR; ++i)
                rm_tile_to_api[i] = -1;
@@ -1202,7 +1199,6 @@ hk_pass_merge_eval_subset_ex(enum agx_chip chip,
          prev->depth.store_op != VK_ATTACHMENT_STORE_OP_STORE) ||
         (out->active_stencil &&
          prev->stencil.store_op != VK_ATTACHMENT_STORE_OP_STORE) ||
-        (next->flags & VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) ||
         out->color_added || out->color_upgraded || out->color_remapped ||
         out->depth_added || out->stencil_added || out->color_eot_changed ||
         out->zls_changed || out->any_resolve)) {

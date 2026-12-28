@@ -265,6 +265,12 @@ assert_ioto_matches_fresh(const struct test_fixture *f,
    CHECK(agx3_cdm_direct_template_sources_compute(false, false, false,
                                                   &launch_sources));
    const struct hk_shader *s = &f->cs_api->variants[0];
+   uint8_t base_groups[HK_IOTO_PATCH_MAX_RANGES];
+   const uint8_t *groups =
+      (!patchable &&
+       hk_ioto_compute_compute_base_groups(s, ranges, range_count, base_groups))
+         ? base_groups
+         : NULL;
    const struct agx3_g17p_compute_program_desc desc = {
       .program_va = program_va,
       .shader_va = f->linked.b.bo->va->addr + f->linked.b.entry_offset,
@@ -278,6 +284,7 @@ assert_ioto_matches_fresh(const struct test_fixture *f,
       .launch_sources = launch_sources,
       .ldshdr_f1 = AGX_IOTO_G17P_COMPUTE_LDSHDR_F1_DIRECT_ADD3,
       .patchable = patchable,
+      .base_groups = groups,
    };
    struct agx3_g17p_compute_program *fresh = calloc(1, sizeof(*fresh));
    CHECK(fresh != NULL);
@@ -393,7 +400,7 @@ test_slice_bypass_set_and_push_rebinds(void)
       {.start_halfs = 48, .size_halfs = 8, .address = db_base + 0x400 + 32},
    };
    assert_ioto_matches_fresh(&f, expect_r1, 4, fast->program_va,
-                             f.ioto_map + ioto_off1, fast->ioto_length, true);
+                             f.ioto_map + ioto_off1, fast->ioto_length, false);
 
    /* 1b. Push-only update AFTER descriptor rebind must preserve sets_va1 and
     *     the rebound set-0 DMA address while uploading only 16 B push slice. */
@@ -419,7 +426,8 @@ test_slice_bypass_set_and_push_rebinds(void)
       {.start_halfs = 48, .size_halfs = 8, .address = db_base + 0x400 + 32},
    };
    assert_ioto_matches_fresh(&f, expect_r1b, 4, fast->program_va,
-                             f.ioto_map + ioto_off_1b, fast->ioto_length, true);
+                             f.ioto_map + ioto_off_1b, fast->ioto_length,
+                             false);
 
    /* 1c. Simultaneous descriptor rebind + push update + 2D grid change:
     *     single contiguous 40 B upload (24 B sets + 16 B push). */
@@ -448,7 +456,8 @@ test_slice_bypass_set_and_push_rebinds(void)
       {.start_halfs = 48, .size_halfs = 8, .address = db_base + 0x800 + 32},
    };
    assert_ioto_matches_fresh(&f, expect_r1c, 4, fast->program_va,
-                             f.ioto_map + ioto_off_1c, fast->ioto_length, true);
+                             f.ioto_map + ioto_off_1c, fast->ioto_length,
+                             false);
 
    /* 1d. Unbound (NULL) set 0 patches set-DMA to AGX_ZERO_PAGE_ADDRESS. */
    desc->root.sets[0] = 0;
@@ -468,7 +477,8 @@ test_slice_bypass_set_and_push_rebinds(void)
       {.start_halfs = 48, .size_halfs = 8, .address = AGX_ZERO_PAGE_ADDRESS},
    };
    assert_ioto_matches_fresh(&f, expect_r1d, 4, fast->program_va,
-                             f.ioto_map + ioto_off_1d, fast->ioto_length, true);
+                             f.ioto_map + ioto_off_1d, fast->ioto_length,
+                             false);
 
    /* 1e. Misaligned set address declines cleanly with zero mutation. */
    desc->root.sets[0] = UINT64_C(0x80000402);
@@ -625,7 +635,7 @@ test_barriered_g17p_cs_cache_desc_rebind(void)
    assert_ioto_matches_fresh(&f, expect_r, 2,
                              cmd->g17p_cs_cache.launch.program_va,
                              cmd->g17p_cs_cache.program_bytes,
-                             cmd->g17p_cs_cache.program_length, true);
+                             cmd->g17p_cs_cache.program_length, false);
 
    fixture_fini(&f);
    printf("PASS test_barriered_g17p_cs_cache_desc_rebind\n");
@@ -949,44 +959,44 @@ test_declines_rollback_and_zero_range(void)
          .halfs = 8,
       };
 
-      /* Bind the exact same descriptor memory to both set 0 and set 1. */
+      /* Bind the exact same descriptor memory to both set 0 and set 1: with
+       * per-set base_groups and relocation range_index tagging, set 0 and set 1
+       * stay in distinct base groups and never alias even at identical Draw-1
+       * addresses, so fast set rebinding is immediately armed and patches only
+       * the rebound set. */
       desc->root.sets[0] = UINT64_C(0x83000000);
       desc->root.sets[1] = UINT64_C(0x83000000);
       hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
       CHECK(cmd->g17p_cs_cache.valid);
-      const void *aliased_loader = cmd->g17p_cs_cache.loader;
-      CHECK(aliased_loader != NULL);
-      /* Must not populate an independent set-rebind cache from aliased sets. */
-      CHECK(!cmd->g17p_cs_fast.desc_rebind_ready ||
-            cmd->g17p_cs_fast.root_patch_ready);
+      const void *initial_loader = cmd->g17p_cs_cache.loader;
+      CHECK(initial_loader != NULL);
+      CHECK(cmd->g17p_cs_fast.desc_rebind_ready);
 
-      /* Rebind only set 1: fast path must decline and slow-path cached-loader
-       * reuse must miss the aliased loader and compose distinct addresses. */
+      /* Rebind only set 1: fast path succeeds directly, keeping set 0 at
+       * 0x83000010 and patching set 1 to 0x84000010 byte-identically. */
       desc->root.sets[1] = UINT64_C(0x84000000);
       desc->generation++;
       desc->non_push_generation++;
-      CHECK(!hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 1, 1, 1));
-      hk_CmdDispatchBase(cb, 0, 0, 0, 1, 1, 1);
-      CHECK(cmd->g17p_cs_cache.valid);
-      const void *ind_loader = cmd->g17p_cs_cache.loader;
-      CHECK(ind_loader != NULL && ind_loader != aliased_loader);
+      CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 1, 1, 1));
       const uint16_t root_halfs = cmd->g17p_cs_cache.ranges[0].size_halfs;
+      const uint32_t fast_off0 =
+         (uint32_t)(cmd->g17p_cs_fast.program_va - f.arena_va.addr);
       const struct agx3_ioto_uniform_range expect_unaliased[3] = {
          {.start_halfs = 0, .size_halfs = root_halfs, .address = desc->uploaded_root.gpu},
          {.start_halfs = 24, .size_halfs = 8, .address = UINT64_C(0x83000000) + 16},
          {.start_halfs = 40, .size_halfs = 8, .address = UINT64_C(0x84000000) + 16},
       };
       assert_ioto_matches_fresh(&f, expect_unaliased, 3,
-                                cmd->g17p_cs_cache.launch.program_va,
-                                cmd->g17p_cs_cache.program_bytes,
-                                cmd->g17p_cs_cache.program_length, true);
+                                cmd->g17p_cs_fast.program_va,
+                                f.ioto_map + fast_off0,
+                                cmd->g17p_cs_fast.ioto_length, false);
 
-      /* Now that sets are distinct and the loader is independent, rebinding
-       * set 1 again succeeds via the fast path with distinct patched ranges. */
+      /* Rebinding set 1 again continues reusing the exact same loader. */
       desc->root.sets[1] = UINT64_C(0x85000000);
       desc->generation++;
       desc->non_push_generation++;
       CHECK(hk_agx3_try_fast_direct_dispatch(cmd, 0, 0, 0, 1, 1, 1));
+      CHECK(cmd->g17p_cs_cache.loader == initial_loader);
       const uint32_t fast_off =
          (uint32_t)(cmd->g17p_cs_fast.program_va - f.arena_va.addr);
       const struct agx3_ioto_uniform_range expect_rebound[3] = {
@@ -997,7 +1007,7 @@ test_declines_rollback_and_zero_range(void)
       assert_ioto_matches_fresh(&f, expect_rebound, 3,
                                 cmd->g17p_cs_fast.program_va,
                                 f.ioto_map + fast_off,
-                                cmd->g17p_cs_fast.ioto_length, true);
+                                cmd->g17p_cs_fast.ioto_length, false);
       fixture_fini(&f);
    }
 

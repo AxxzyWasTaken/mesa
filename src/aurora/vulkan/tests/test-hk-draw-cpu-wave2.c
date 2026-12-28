@@ -27,7 +27,8 @@
 #include "aurora/lib/agx_uvs.h"
 #include "aurora/lib/agx_vdm_state_core.h"
 #include "aurora/lib/agx_vdm_state_update_core.h"
-#include "hk_agx3b_patch.h"
+#include "hk_agx3_ioto_program_core.h"
+#include "hk_ioto_patch.h"
 #include "hk_cmd_buffer.h"
 #include "hk_image_view.h"
 #include "hk_cmd_pool.h"
@@ -55,7 +56,7 @@ static unsigned checks;
 static void
 test_short_hi_patch_equivalence(void)
 {
-   struct hk_g17p_patch_reloc relocs[4] = {
+   struct hk_ioto_patch_reloc relocs[4] = {
       { .offset = 0,  .range = 0, .short_mask = 2, .dest = { 1, 2 }, .delta = 0 },
       { .offset = 16, .range = 1, .short_mask = 2, .dest = { 3, 4 }, .delta = 0x40 },
       { .offset = 32, .range = 2, .short_mask = 2, .dest = { 5, 6 }, .delta = 0x80 },
@@ -107,12 +108,12 @@ test_short_hi_patch_equivalence(void)
       for (unsigned i = 0; i < 4; ++i)
          ranges[i].address = cases[c].addr[i];
 
-      const bool ref_fit = hk_g17p_patch_compact_fits(
+      const bool ref_fit = hk_ioto_patch_compact_fits(
          cases[c].shared, 4, orig_addrs, leaders, 4, short_relocs, relocs,
          ranges);
-      const bool fast_all = hk_g17p_patch_compact_fits_all_short_hi(
+      const bool fast_all = hk_ioto_patch_compact_fits_all_short_hi(
          cases[c].shared, 4, orig_addrs, leaders, 4, relocs, ranges);
-      const bool fast_short = hk_g17p_patch_compact_fits_short_hi(
+      const bool fast_short = hk_ioto_patch_compact_fits_short_hi(
          cases[c].shared, 4, orig_addrs, leaders, 4, short_relocs, relocs,
          ranges);
       CHECK(ref_fit == cases[c].expect_fit);
@@ -123,14 +124,14 @@ test_short_hi_patch_equivalence(void)
          uint8_t ref_bytes[64], fast_bytes[64];
          memset(ref_bytes, 0xa5, sizeof(ref_bytes));
          memset(fast_bytes, 0xa5, sizeof(fast_bytes));
-         hk_g17p_patch_relocs_apply(relocs, 4, ranges, ref_bytes);
-         hk_g17p_patch_relocs_apply_short_hi(relocs, 4, ranges, fast_bytes);
+         hk_ioto_patch_relocs_apply(relocs, 4, ranges, ref_bytes);
+         hk_ioto_patch_relocs_apply_short_hi(relocs, 4, ranges, fast_bytes);
          CHECK(memcmp(ref_bytes, fast_bytes, sizeof(ref_bytes)) == 0);
       }
    }
 
    /* Mixed short_hi_only (subset of relocs are short_mask == 2, others == 0). */
-   struct hk_g17p_patch_reloc mixed_relocs[3] = {
+   struct hk_ioto_patch_reloc mixed_relocs[3] = {
       { .offset = 0,  .range = 0, .short_mask = 0, .dest = { 1, 2 }, .delta = 0 },
       { .offset = 16, .range = 1, .short_mask = 2, .dest = { 3, 4 }, .delta = 0 },
       { .offset = 32, .range = 2, .short_mask = 0, .dest = { 5, 6 }, .delta = 0 },
@@ -141,14 +142,14 @@ test_short_hi_patch_equivalence(void)
       { .address = UINT64_C(0x7f00000000) }, /* short_hi: hi=127 fits */
       { .address = UINT64_C(0xa000000000) },
    };
-   CHECK(hk_g17p_patch_compact_fits(false, 3, NULL, NULL, 1, mixed_short,
+   CHECK(hk_ioto_patch_compact_fits(false, 3, NULL, NULL, 1, mixed_short,
                                     mixed_relocs, mr));
-   CHECK(hk_g17p_patch_compact_fits_short_hi(
+   CHECK(hk_ioto_patch_compact_fits_short_hi(
       false, 3, NULL, NULL, 1, mixed_short, mixed_relocs, mr));
    mr[1].address = UINT64_C(0x8000000000);
-   CHECK(!hk_g17p_patch_compact_fits(false, 3, NULL, NULL, 1, mixed_short,
+   CHECK(!hk_ioto_patch_compact_fits(false, 3, NULL, NULL, 1, mixed_short,
                                      mixed_relocs, mr));
-   CHECK(!hk_g17p_patch_compact_fits_short_hi(
+   CHECK(!hk_ioto_patch_compact_fits_short_hi(
       false, 3, NULL, NULL, 1, mixed_short, mixed_relocs, mr));
 }
 
@@ -340,8 +341,7 @@ test_ioto_mru_digest_and_replay(void)
    wave2_fixture_init(f, AGX_CHIP_G17S);
 
    struct hk_api_shader *vs_api =
-      calloc(1, sizeof(*vs_api) +
-                   (HK_VS_VARIANT_HW + 1) * sizeof(vs_api->variants[0]));
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
    CHECK(vs_api != NULL);
    vs_api->vk.stage = MESA_SHADER_VERTEX;
 
@@ -425,9 +425,13 @@ test_ioto_mru_digest_and_replay(void)
    const uint64_t p2_again = hk_upload_usc_words(&f->cmd, vs, &linked);
    CHECK(p2_again != UINT64_C(0x100003ff00));
 
-   /* Reset clears mru_digest_program cleanly. */
+   /* Reset clears mru_digest_program and sets_slice dedup cache cleanly. */
+   gfx->agx3_sets_slice_count = 3;
+   gfx->agx3_sets_slice_next = 3;
    hk_reset_cmd_buffer_quiesced(&f->cmd, 0, true);
    CHECK(gfx->g17p_ioto[0].mru_digest_program == 0);
+   CHECK(gfx->agx3_sets_slice_count == 0);
+   CHECK(gfx->agx3_sets_slice_next == 0);
 
    free(vs_api);
    wave2_fixture_fini(f);
@@ -548,8 +552,7 @@ test_expanded_caches_and_o1_reset(void)
    /* 3d. 64-entry g17p_smooth_memo spanning slots >= 32 + O(1) reset. */
    CHECK(HK_G17P_SMOOTH_MEMO_SLOTS == 64u);
    struct hk_api_shader *vs_api =
-      calloc(1, sizeof(*vs_api) +
-                   (HK_VS_VARIANT_HW + 1) * sizeof(vs_api->variants[0]));
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
    CHECK(vs_api != NULL);
    vs_api->vk.stage = MESA_SHADER_VERTEX;
    struct hk_shader *vs = &vs_api->variants[HK_VS_VARIANT_HW];
@@ -614,9 +617,7 @@ test_vdm_update_16_entry_cache(void)
    struct hk_linked_shader linked_vs[16];
    memset(linked_vs, 0, sizeof(linked_vs));
    for (unsigned i = 0; i < n_vs; ++i) {
-      vs_apis[i] =
-         calloc(1, sizeof(*vs_apis[i]) +
-                      (HK_VS_VARIANT_HW + 1) * sizeof(vs_apis[i]->variants[0]));
+      vs_apis[i] = calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
       CHECK(vs_apis[i] != NULL);
       vs_apis[i]->vk.stage = MESA_SHADER_VERTEX;
       struct hk_shader *hw_vs = &vs_apis[i]->variants[HK_VS_VARIANT_HW];
@@ -806,10 +807,9 @@ test_m5_fast_direct_draw_dyn_state(void)
    wave2_fixture_init(f, AGX_CHIP_G17S);
 
    struct hk_api_shader *vs_api =
-      calloc(1, sizeof(*vs_api) +
-                   (HK_VS_VARIANT_HW + 1) * sizeof(vs_api->variants[0]));
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
    struct hk_api_shader *fs_api =
-      calloc(1, sizeof(*fs_api) + sizeof(fs_api->variants[0]));
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
    CHECK(vs_api && fs_api);
    vs_api->vk.stage = MESA_SHADER_VERTEX;
    fs_api->vk.stage = MESA_SHADER_FRAGMENT;
@@ -1075,6 +1075,245 @@ test_m5_fast_direct_draw_dyn_state(void)
    free(f);
 }
 
+/* ---- 6. Compact 16B relocs, LDIMM bit-exactness, immutable rodata/heap
+ *         reloc elision, partitioned long/short-hi patching & 8-entry LRU ---- */
+
+static uint64_t
+ref_ldimm_long_immediate(uint32_t immediate)
+{
+   return (uint64_t)((immediate & 0x7f) << 8) |
+          (uint64_t)(((immediate >> 25) & 0x7f) << 9) << 16 |
+          (uint64_t)((((immediate >> 7) & 0xf) << 1) |
+                     (((immediate >> 11) & 3) << 10)) << 32 |
+          (uint64_t)(((immediate >> 13) & 0xf) |
+                     (((immediate >> 17) & 0xff) << 4)) << 48;
+}
+
+static void
+test_compact_relocs_ldimm_and_rodata_elision(void)
+{
+   CHECK(sizeof(struct hk_ioto_patch_reloc) == 16);
+
+   /* Exhaustive single-bit + corner cases + 65,536 PRNG samples for
+    * agx_ioto_load_ldimm_long_immediate() bit-exactness. */
+   const uint32_t corners[] = {
+      0u, 1u, 0x7fu, 0x80u, 0x7ffu, 0x1fffu, 0x1ffffffu, 0xfe000000u,
+      0x55555555u, 0xaaaaaaaau, 0xffffffffu,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(corners); ++i)
+      CHECK(agx_ioto_load_ldimm_long_immediate(corners[i]) ==
+            ref_ldimm_long_immediate(corners[i]));
+   for (unsigned b = 0; b < 32; ++b) {
+      const uint32_t bit = 1u << b;
+      CHECK(agx_ioto_load_ldimm_long_immediate(bit) ==
+            ref_ldimm_long_immediate(bit));
+      CHECK(agx_ioto_load_ldimm_long_immediate(~bit) ==
+            ref_ldimm_long_immediate(~bit));
+   }
+   uint32_t rng = 0x12345678u;
+   for (unsigned i = 0; i < 65536; ++i) {
+      rng ^= rng << 13;
+      rng ^= rng >> 17;
+      rng ^= rng << 5;
+      CHECK(agx_ioto_load_ldimm_long_immediate(rng) ==
+            ref_ldimm_long_immediate(rng));
+   }
+
+   /* hk_ioto_patch_relocs_apply_long() equivalence on 48-bit VAs >= 512 GiB. */
+   struct hk_ioto_patch_reloc long_relocs[3] = {
+      { .offset = 0,  .range = 0, .short_mask = 0,
+        .dest = { agx_ioto_load_ldimm_long_dest(4),
+                  agx_ioto_load_ldimm_long_dest(6) }, .delta = 0 },
+      { .offset = 16, .range = 1, .short_mask = 0,
+        .dest = { agx_ioto_load_ldimm_long_dest(12),
+                  agx_ioto_load_ldimm_long_dest(14) }, .delta = 0x40 },
+      { .offset = 32, .range = 2, .short_mask = 0,
+        .dest = { agx_ioto_load_ldimm_long_dest(20),
+                  agx_ioto_load_ldimm_long_dest(22) }, .delta = 0x100 },
+   };
+   struct agx3_ioto_uniform_range lr[3] = {
+      { .address = UINT64_C(0x10000040000) },
+      { .address = UINT64_C(0x8000012340) },
+      { .address = UINT64_C(0x123456789000) },
+   };
+   uint8_t ref_buf[64], fast_buf[64];
+   memset(ref_buf, 0x5a, sizeof(ref_buf));
+   memset(fast_buf, 0x5a, sizeof(fast_buf));
+   hk_ioto_patch_relocs_apply(long_relocs, 3, lr, ref_buf);
+   hk_ioto_patch_relocs_apply_long(long_relocs, 3, lr, fast_buf);
+   CHECK(memcmp(ref_buf, fast_buf, sizeof(ref_buf)) == 0);
+
+   /* M5 (G17S) shader with promoted constants at AGX_M5_SHADER_BASE (hi=256 >= 128)
+    * + indexed_heap_pointers + root range: immutable constant relocs are elided
+    * while template bytes match a fresh compose bit-for-bit across 8 roots
+    * (testing both partitioned_long_hi patching and 8-entry IOTO LRU history). */
+   struct wave2_fixture *f = calloc(1, sizeof(*f));
+   CHECK(f != NULL);
+   wave2_fixture_init(f, AGX_CHIP_G17S);
+
+   const uint64_t m5_shader_base = UINT64_C(0x10000000000);
+   f->dev.dev.shader_base = m5_shader_base;
+   f->shader_va.addr = m5_shader_base + 0x40000;
+   f->shader_va.size_B = 4096;
+   f->arena_va.addr = m5_shader_base + 0x20000;
+   f->cmd.ioto.base = f->arena_va.addr;
+   f->dev.sampled_images.base_va = UINT64_C(0x1000500000);
+   f->dev.samplers.table.bo = &f->main_bo;
+   f->dev.rodata.indexed_heap_pointers = UINT64_C(0x1000600000);
+
+   struct hk_api_shader *vs_api =
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
+   CHECK(vs_api != NULL);
+   vs_api->vk.stage = MESA_SHADER_VERTEX;
+
+   struct hk_shader *vs = &vs_api->variants[HK_VS_VARIANT_HW];
+   vs->compiled = true;
+   vs->bo = &f->shader_bo;
+   vs->info.stage = MESA_SHADER_VERTEX;
+   vs->b.info.stage = MESA_SHADER_VERTEX;
+   vs->agx3_vdm_state_update.source_layout =
+      AGX_VDM_STATE_UPDATE_SOURCE_LAYOUT_AGX3_VERTEX_PROGRAM_VARIANT;
+   vs->info.agx3_indexed_sampler_valid = true;
+   vs->info.agx3_uses_root = true;
+   vs->info.agx3_root_uniform = 8;
+   vs->b.info.agx3_root_uniform_usage_valid = true;
+   vs->b.info.agx3_main_uses_root_uniform = true;
+   vs->b.info.binary_size = 4096;
+   vs->b.info.rodata.base_uniform = 32;
+   vs->b.info.rodata.size_16 = 8;
+   vs->b.info.rodata.offset = 0x200;
+
+   struct hk_linked_shader linked = {0};
+   linked.b.bo = &f->shader_bo;
+   linked.b.entry_offset = 0x80;
+   linked.b.size = 256;
+   linked.b.nr_gprs = 16;
+   linked.b.g17p_compiler_d_valid = true;
+   linked.b.g17p_compiler_d = 16;
+
+   struct hk_graphics_state *gfx = &f->cmd.state.gfx;
+   gfx->shaders[MESA_SHADER_VERTEX] = vs_api;
+   gfx->linked[MESA_SHADER_VERTEX] = &linked;
+   gfx->render.tilebuffer = (struct agx_tilebuffer_layout){
+      .tile_size = 32 * 32,
+      .sample_size_B = 8,
+      .nr_samples = 1,
+      .max_sample_size_B = 64,
+      .max_samples_per_tile = 2048,
+      .max_bytes_per_tile = 32768,
+   };
+
+   uint64_t roots[9];
+   uint64_t progs[9];
+   for (unsigned i = 0; i < 8; ++i) {
+      roots[i] = UINT64_C(0x1000300000) + (uint64_t)i * 0x400;
+      gfx->root = roots[i];
+      const uint32_t start_off = align(f->cmd.ioto.cursor, HK_IOTO_PROGRAM_ALIGNMENT);
+      progs[i] = hk_upload_usc_words(&f->cmd, vs, &linked);
+      CHECK(progs[i] == f->arena_va.addr + start_off);
+      const uint32_t emitted_len = f->cmd.ioto.cursor - start_off;
+
+      /* Cross-check emitted bytes bit-for-bit against a fresh compilation. */
+      struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+      size_t rcount = 0;
+      CHECK(hk_g17p_graphics_uniform_ranges(&f->cmd, vs, &linked, roots[i],
+                                            ranges, &rcount, NULL));
+      CHECK(rcount == 3);
+      struct hk_agx3_g17p_graphics_program_desc desc = {
+         .usc_clusters = f->dev.dev.params.num_clusters_total,
+         .program_va = progs[i],
+         .shader_va = f->shader_va.addr + linked.b.entry_offset,
+         .shader_binary_size = linked.b.size,
+         .nr_gprs = linked.b.nr_gprs,
+         .compiler_d = linked.b.g17p_compiler_d,
+         .compiler_d_valid = true,
+         .uniform_ranges = ranges,
+         .uniform_range_count = rcount,
+         .imageblock = {
+            .tile_size_px = gfx->render.tilebuffer.tile_size,
+            .sample_size_B = gfx->render.tilebuffer.sample_size_B,
+            .nr_samples = gfx->render.tilebuffer.nr_samples,
+         },
+      };
+      struct agx3_g17p_graphics_program_template *fresh = calloc(1, sizeof(*fresh));
+      CHECK(fresh != NULL);
+      CHECK(hk_agx3_g17p_graphics_program_template_generate(
+         f->dev.dev.chip, &desc, fresh));
+      CHECK(fresh->program.length == emitted_len);
+      CHECK(memcmp(f->ioto_map + start_off, fresh->program.bytes,
+                   emitted_len) == 0);
+      free(fresh);
+   }
+
+   /* All 8 distinct roots fit in 1 MRU + 7 history -> 0 emits on replay! */
+   CHECK(gfx->g17p_ioto[0].history_count == HK_IOTO_HISTORY_SLOTS);
+   const uint32_t cursor_after_8 = f->cmd.ioto.cursor;
+   for (unsigned iter = 0; iter < 3; ++iter) {
+      for (unsigned i = 0; i < 8; ++i) {
+         gfx->root = roots[i];
+         CHECK(hk_upload_usc_words(&f->cmd, vs, &linked) == progs[i]);
+      }
+   }
+   CHECK(f->cmd.ioto.cursor == cursor_after_8);
+
+   /* 9th root evicts LRU (roots[0]), while roots[1..7] stay cached. */
+   roots[8] = UINT64_C(0x1000300000) + 8u * 0x400;
+   gfx->root = roots[8];
+   progs[8] = hk_upload_usc_words(&f->cmd, vs, &linked);
+   CHECK(progs[8] != 0 && f->cmd.ioto.cursor > cursor_after_8);
+   const uint32_t cursor_after_9 = f->cmd.ioto.cursor;
+   for (unsigned i = 1; i <= 8; ++i) {
+      gfx->root = roots[i];
+      CHECK(hk_upload_usc_words(&f->cmd, vs, &linked) == progs[i]);
+   }
+   CHECK(f->cmd.ioto.cursor == cursor_after_9);
+
+   /* Also verify patching when a dynamic root itself uses a long-hi VA (>= 512 GiB)
+    * alongside elided immutable rodata/indexed_heap_pointers ranges. */
+   for (unsigned i = 0; i < 2; ++i) {
+      const uint64_t hi_root = UINT64_C(0x10000300000) + (uint64_t)i * 0x400;
+      gfx->root = hi_root;
+      const uint32_t start_off = align(f->cmd.ioto.cursor, HK_IOTO_PROGRAM_ALIGNMENT);
+      const uint64_t prog_hi = hk_upload_usc_words(&f->cmd, vs, &linked);
+      CHECK(prog_hi == f->arena_va.addr + start_off);
+      const uint32_t emitted_len = f->cmd.ioto.cursor - start_off;
+
+      struct agx3_ioto_uniform_range ranges[HK_AGX3_G17P_GRAPHICS_MAX_RANGES];
+      size_t rcount = 0;
+      CHECK(hk_g17p_graphics_uniform_ranges(&f->cmd, vs, &linked, hi_root,
+                                            ranges, &rcount, NULL));
+      struct hk_agx3_g17p_graphics_program_desc desc = {
+         .usc_clusters = f->dev.dev.params.num_clusters_total,
+         .program_va = prog_hi,
+         .shader_va = f->shader_va.addr + linked.b.entry_offset,
+         .shader_binary_size = linked.b.size,
+         .nr_gprs = linked.b.nr_gprs,
+         .compiler_d = linked.b.g17p_compiler_d,
+         .compiler_d_valid = true,
+         .uniform_ranges = ranges,
+         .uniform_range_count = rcount,
+         .imageblock = {
+            .tile_size_px = gfx->render.tilebuffer.tile_size,
+            .sample_size_B = gfx->render.tilebuffer.sample_size_B,
+            .nr_samples = gfx->render.tilebuffer.nr_samples,
+         },
+      };
+      struct agx3_g17p_graphics_program_template *fresh = calloc(1, sizeof(*fresh));
+      CHECK(fresh != NULL);
+      CHECK(hk_agx3_g17p_graphics_program_template_generate(
+         f->dev.dev.chip, &desc, fresh));
+      CHECK(fresh->program.length == emitted_len);
+      CHECK(memcmp(f->ioto_map + start_off, fresh->program.bytes,
+                   emitted_len) == 0);
+      free(fresh);
+   }
+
+   hk_g17p_linked_graphics_cache_finish(&f->dev, &linked);
+   free(vs_api);
+   wave2_fixture_fini(f);
+   free(f);
+}
+
 int
 main(void)
 {
@@ -1083,6 +1322,7 @@ main(void)
    test_expanded_caches_and_o1_reset();
    test_vdm_update_16_entry_cache();
    test_m5_fast_direct_draw_dyn_state();
+   test_compact_relocs_ldimm_and_rodata_elision();
    printf("hk_draw_cpu_wave2: PASS (%u checks)\n", checks);
    return 0;
 }

@@ -7,6 +7,7 @@
 #include "poly/geometry.h"
 #include "agx_pack.h"
 #include "libagx_dgc.h"
+#include "generated_commands.h"
 #include "trace_rays.h"
 
 /*
@@ -21,8 +22,8 @@ libagx_predicate_indirect(global uint32_t *out, constant uint32_t *in,
    uint draw = cl_global_id.x;
    uint words = indexed__2 ? 5 : 4;
    bool enabled = draw < *draw_count;
-   out += draw * words;
-   in += draw * stride_el;
+   out += (uint64_t)draw * words;
+   in += (uint64_t)draw * stride_el;
 
    /* Vulkan strides only guarantee dword alignment, including for the
     * fifth indexed-draw word. The vector builtins require scalar alignment. */
@@ -626,6 +627,34 @@ libagx_write_adj_indices(global uint *out, uint64_t index_buffer,
                                : src);
 }
 
+static void
+libagx_write_adj_indices_indirect_emit(global uint *out, uint count, uint first,
+                                       uint vertex_offset,
+                                       uint64_t index_buffer,
+                                       uint index_buffer_range_el,
+                                       uint index_size_B, enum mesa_prim prim,
+                                       uint flatshade_first, uint tid)
+{
+   uint64_t in_buf =
+      index_size_B
+         ? poly_index_buffer(index_buffer, index_buffer_range_el, first,
+                             index_size_B, nir_load_ro_sink_address_poly())
+         : 0;
+   uint in_range_el =
+      index_size_B ? poly_index_buffer_range_el(index_buffer_range_el, first)
+                   : 0;
+
+   for (uint i = tid; i < count; i += 1024) {
+      uint src = poly_map_adj_vertex(i, prim, flatshade_first);
+
+      out[i] =
+         index_size_B
+            ? vertex_offset +
+                 poly_load_index(in_buf, in_range_el, src, index_size_B)
+            : first + src;
+   }
+}
+
 /*
  * The indirect form of libagx_write_adj_indices.  The output index count is
  * not known until the GPU has read the indirect command, so the index buffer
@@ -675,17 +704,10 @@ libagx_write_adj_indices_indirect(global struct poly_heap *heap,
       return;
 
    global uint *out = (global uint *)(heap->base + offs_sh);
-
-   for (uint i = tid; i < count; i += 1024) {
-      uint src = poly_map_adj_vertex(i, prim, flatshade_first);
-
-      out[i] =
-         index_size_B
-            ? vertex_offset + poly_load_index(
-                                 index_buffer + (uint64_t)first * index_size_B,
-                                 index_buffer_range_el, src, index_size_B)
-            : first + src;
-   }
+   libagx_write_adj_indices_indirect_emit(out, count, first, vertex_offset,
+                                          index_buffer, index_buffer_range_el,
+                                          index_size_B, prim, flatshade_first,
+                                          tid);
 }
 
 /*
@@ -951,6 +973,109 @@ libagx_draw_robust_index_jobs(constant struct libagx_robust_index_job *jobs,
                                 topology, restart_index, job->draw_state_offset,
                                 job->render_state_emitted != 0,
                                 job->empty_draw_jump);
+   }
+}
+
+/*
+ * Direct GPU-authored VDM emission for DGC indexed draws with an index-buffer
+ * token (MESA_VK_DGC_IB). Native in-bounds U8/U16/U32 index buffers bind
+ * directly in the hardware Index List with zero geometry-heap allocation and
+ * zero widening copies; null/out-of-bounds/invalid tokens use the zero page or
+ * fall back to libagx_resolve_robust_index() zero-padding on partial overread.
+ *
+ * `cmd` is zeroed for a sequence past `*sequenceCount`, in which case `token`
+ * may be garbage and must not be read.
+ */
+KERNEL(32)
+libagx_dgc_draw_indexed(global uint32_t *vdm, global struct poly_heap *heap,
+                        constant uint32_t *token,
+                        constant VkDrawIndexedIndirectCommand *cmd,
+                        uint32_t dxgi, uint32_t restart, enum agx_chip chip,
+                        enum agx_primitive topology,
+                        uint32_t draw_state_context_offset,
+                        uint32_t render_state_emitted,
+                        uint64_t empty_draw_jump)
+{
+   uint tid = get_sub_group_local_id();
+   uint2 counts = vload2(0, (constant uint32_t *)cmd);
+
+   struct agx_draw draw;
+   uint32_t restart_index = 0xffffffffu;
+
+   if (counts.x == 0u || counts.y == 0u) {
+      draw = agx_draw_indexed(0u, 0u, 0u, 0, 0u, AGX_ZERO_PAGE_ADDRESS, 4u,
+                              AGX_INDEX_SIZE_U32, restart != 0u);
+   } else {
+      uint64_t address = 0u;
+      uint32_t size_B = 0u;
+      uint32_t index_B = 4u;
+      bool misaligned = false;
+      libagx_dgc_index_token_info(token, dxgi != 0u, &address, &size_B,
+                                  &index_B, &misaligned);
+      enum agx_index_size index_size =
+         index_B == 1u   ? AGX_INDEX_SIZE_U8
+         : index_B == 2u ? AGX_INDEX_SIZE_U16
+                         : AGX_INDEX_SIZE_U32;
+
+      if (misaligned) {
+         uint first_index = cmd->firstIndex;
+         uint in_size_el =
+            agx_robust_index_available(first_index, size_B, index_size);
+         draw = agx_draw_indexed(counts.x, counts.y, 0u, 0, 0u,
+                                 AGX_ZERO_PAGE_ADDRESS, 4u, index_size,
+                                 restart != 0u);
+         if (in_size_el != 0u) {
+            uint out_size_el =
+               counts.x <= in_size_el
+                  ? counts.x
+                  : agx_robust_index_clamped_count(counts.x, in_size_el,
+                                                   topology);
+            uint padded_offs = 0xffffffffu;
+            if (tid == 0u && heap) {
+               padded_offs =
+                  libagx_alloc_index_copy(heap, out_size_el, index_size);
+               if (padded_offs == 0xffffffffu &&
+                   topology == AGX_PRIMITIVE_POINTS && counts.x > in_size_el) {
+                  out_size_el = agx_robust_index_clamped_count(
+                     out_size_el, in_size_el, AGX_PRIMITIVE_TRIANGLES);
+                  padded_offs =
+                     libagx_alloc_index_copy(heap, out_size_el, index_size);
+               }
+            }
+            padded_offs = sub_group_broadcast(padded_offs, 0);
+            out_size_el = sub_group_broadcast(out_size_el, 0);
+            if (padded_offs == 0xffffffffu) {
+               draw.b.count[0] = 0u;
+            } else {
+               uint copy_el = min(in_size_el, out_size_el);
+               uint in_size_B = agx_indices_to_B(copy_el, index_size);
+               uint out_size_B = agx_indices_to_B(out_size_el, index_size);
+               global uchar *padded = heap->base + padded_offs;
+               constant void *in_buf =
+                  (constant void *)(address +
+                                    ((uint64_t)first_index << index_size));
+               draw.b.count[0] = out_size_el;
+               draw.index_buffer = (uintptr_t)padded;
+               draw.index_buffer_range_B = out_size_B;
+               agx_robust_index_copy(padded, in_buf, in_size_B, out_size_B,
+                                     tid);
+            }
+         }
+      } else {
+         draw = libagx_resolve_robust_index(heap, cmd, counts, address, size_B,
+                                            0u, restart != 0u, topology,
+                                            index_size, tid);
+      }
+      restart_index = agx_primitive_restart_index(index_size);
+   }
+
+   if (tid == 0u) {
+      draw.index_bias = cmd->vertexOffset;
+      draw.start_instance = cmd->firstInstance;
+      agx_vdm_draw_dgc_indexed(vdm, chip, draw, topology, restart_index,
+                               draw_state_context_offset,
+                               render_state_emitted != 0u, empty_draw_jump,
+                               restart != 0u);
    }
 }
 

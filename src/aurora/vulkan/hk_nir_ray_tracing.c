@@ -6,8 +6,8 @@
  *
  * Software BVH traversal built in NIR, ported from lavapipe
  * (src/gallium/frontends/lavapipe/nir/lvp_nir_ray_tracing.c).  The node
- * layout in hk_bvh.h is byte-identical to lavapipe's so that the two stay
- * comparable field by field.
+ * layout in hk_bvh.h has lavapipe's fields so that the two stay comparable field
+ * by field.
  */
 
 #include "hk_nir_ray_tracing.h"
@@ -78,6 +78,44 @@ hk_safe_inv_dir(nir_builder *b, nir_def *dir)
                     nir_frcp(b, dir));
 }
 
+/* Whether a ray meets a box before ray_tmax, and where it enters the box. */
+static nir_def *
+hk_build_hit_box(nir_builder *b, nir_def *nmin, nir_def *nmax, nir_def *ray_tmax,
+                 nir_def *origin, nir_def *inv_dir, nir_def **distance)
+{
+   /* If x of the aabb min is NaN, then this is an inactive aabb.
+    * We don't need to care about any other components being NaN as that is UB.
+    * https://docs.vulkan.org/spec/latest/chapters/accelstructures.html#acceleration-structure-inactive-prims
+    */
+   nir_def *min_x = nir_channel(b, nmin, 0);
+   /* Use nir_fisnan() (which sets nir_fp_preserve_nan) so
+    * nir_opt_algebraic does not fold fneu(min_x, min_x) to false. */
+   nir_def *min_x_is_not_nan = nir_inot(b, nir_fisnan(b, min_x));
+
+   nir_def *bound0 = nir_fmul(b, nir_fsub(b, nmin, origin), inv_dir);
+   nir_def *bound1 = nir_fmul(b, nir_fsub(b, nmax, origin), inv_dir);
+
+   nir_def *tmin =
+      nir_fmax(b,
+               nir_fmax(b, nir_imm_float(b, 0.0f),
+                        nir_fmin(b, nir_channel(b, bound0, 0), nir_channel(b, bound1, 0))),
+               nir_fmax(b, nir_fmin(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1)),
+                        nir_fmin(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2))));
+
+   nir_def *tmax =
+      nir_fmin(b,
+               nir_fmin(b, nir_fmax(b, nir_channel(b, bound0, 0), nir_channel(b, bound1, 0)),
+                        nir_fmax(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1))),
+               nir_fmax(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2)));
+
+   /* Use ray_tmax >= tmin so rays starting inside an AABB (clamped
+    * tmin == 0) still visit the box when ray_tmax == 0 while still
+    * rejecting NaN ray_tmax. */
+   *distance = tmin;
+   return nir_iand(b, min_x_is_not_nan,
+                   nir_iand(b, nir_fge(b, tmax, tmin), nir_fge(b, ray_tmax, tmin)));
+}
+
 static nir_def *
 hk_build_intersect_ray_box(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax,
                            nir_def *origin, nir_def *inv_dir)
@@ -89,7 +127,6 @@ hk_build_intersect_ray_box(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax
    static_assert(offsetof(struct hk_bvh_box_node, children[0]) == 48,
                  "children[0] offset");
 
-   nir_def *zero = nir_imm_float(b, 0.0f);
    nir_def *inf = nir_imm_float(b, INFINITY);
    nir_def *invalid = nir_imm_int(b, HK_BVH_INVALID_NODE);
 
@@ -126,38 +163,9 @@ hk_build_intersect_ray_box(nir_builder *b, nir_def *node_addr, nir_def *ray_tmax
          nmax = nir_channels(b, w2, 0xe);
       }
 
-      /* If x of the aabb min is NaN, then this is an inactive aabb.
-       * We don't need to care about any other components being NaN as that is UB.
-       * https://docs.vulkan.org/spec/latest/chapters/accelstructures.html#acceleration-structure-inactive-prims
-       */
-      nir_def *min_x = nir_channel(b, nmin, 0);
-      /* Use nir_fisnan() (which sets nir_fp_preserve_nan) so
-       * nir_opt_algebraic does not fold fneu(min_x, min_x) to false. */
-      nir_def *min_x_is_not_nan = nir_inot(b, nir_fisnan(b, min_x));
-
-      nir_def *bound0 = nir_fmul(b, nir_fsub(b, nmin, origin), inv_dir);
-      nir_def *bound1 = nir_fmul(b, nir_fsub(b, nmax, origin), inv_dir);
-
-      nir_def *tmin =
-         nir_fmax(b,
-                  nir_fmax(b, zero,
-                           nir_fmin(b, nir_channel(b, bound0, 0), nir_channel(b, bound1, 0))),
-                  nir_fmax(b, nir_fmin(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1)),
-                           nir_fmin(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2))));
-
-      nir_def *tmax =
-         nir_fmin(b,
-                  nir_fmin(b, nir_fmax(b, nir_channel(b, bound0, 0), nir_channel(b, bound1, 0)),
-                           nir_fmax(b, nir_channel(b, bound0, 1), nir_channel(b, bound1, 1))),
-                  nir_fmax(b, nir_channel(b, bound0, 2), nir_channel(b, bound1, 2)));
-
-      /* Use ray_tmax >= tmin so rays starting inside an AABB (clamped
-       * tmin == 0) still visit the box when ray_tmax == 0 while still
-       * rejecting NaN ray_tmax. */
-      hits[i] =
-         nir_iand(b, min_x_is_not_nan,
-                  nir_iand(b, nir_fge(b, tmax, tmin), nir_fge(b, ray_tmax, tmin)));
-      distances[i] = nir_bcsel(b, hits[i], tmin, inf);
+      nir_def *distance;
+      hits[i] = hk_build_hit_box(b, nmin, nmax, ray_tmax, origin, inv_dir, &distance);
+      distances[i] = nir_bcsel(b, hits[i], distance, inf);
    }
 
    nir_def *child0 = nir_bcsel(b, hits[0], nir_channel(b, children, 0), invalid);
@@ -501,38 +509,92 @@ hk_build_aabb_case(nir_builder *b, const struct hk_ray_traversal_args *args,
    nir_pop_if(b, NULL);
 }
 
+/* A place to go on at, with the type of a rare leaf so that only the path of
+ * those has to look for it. HK_BVH_BEGIN: this node just found the stack full. */
+#define HK_BVH_STEP  (HK_BVH_RESUME | hk_bvh_node_aabb)
+#define HK_BVH_BEGIN (1u << 4)
+static_assert((hk_bvh_node_internal | hk_bvh_node_aabb) == hk_bvh_node_aabb, "links become steps");
+
 /*
- * Push, refusing to run off the end of the stack.
+ * One step of the traversal without a stack, see hk_bvh.h. The children of a node
+ * are visited in the order of their references, the lower one first. Together
+ * with the links to the nodes above, that order is enough to find what is left to
+ * visit below the node where this began.
  *
- * A tree deeper than the stack still loses the subtree it could not defer --
- * that gap is described in hk_bvh.h and is not closed here.  What the guard
- * removes is everything *worse* than a missed hit:
- *
- *  - Unguarded, the pointer was incremented even when the store was dropped,
- *    so it could run past the end.  The matching pop then read a slot that
- *    was never written and fed the undefined result into the node address
- *    computation -- a wild global read, not a missed subtree.
- *  - Dropping the out-of-range store at all was an accidental property of
- *    the lowering that happens to run (nir_lower_indirect_derefs_to_if_else
- *    _trees matches no branch).  G17P has a known scratch/spill gap, and the
- *    day this array lowers to scratch instead, the same store becomes a real
- *    out-of-bounds write.
- *
- * Bounding it here makes both arguments independent of which lowering runs.
- * The capacity comes from the array the caller actually supplied rather than
- * a shared constant, so a ray-tracing-pipeline caller that sizes its own
- * stack differently is still checked against its own bound.
+ * The place is a node that finds the stack full, or a popped place to go on at.
+ * tmax only gets smaller, so a box that was missed on the way down is missed
+ * again.
  */
 static void
-hk_build_push_stack(nir_builder *b, const struct hk_ray_traversal_args *args, nir_def *node)
+hk_build_stackless_step(nir_builder *b, const struct hk_ray_traversal_args *args,
+                        nir_def *place, nir_def *tmax)
 {
-   unsigned entries = glsl_get_length(args->vars.stack->type);
-   nir_def *stack_ptr = nir_load_deref(b, args->vars.stack_ptr);
+   const unsigned entries = glsl_get_length(args->vars.stack->type);
+   assert(entries > 2 * HK_STACK_RESUME_ENTRIES);
+   const unsigned full = entries - 2 * HK_STACK_RESUME_ENTRIES;
+   nir_def *top = nir_load_deref(b, args->vars.stack_ptr);
+   nir_def *offset = nir_iand_imm(b, place, ~(uint32_t)(sizeof(struct hk_bvh_box_node) - 1));
+   nir_def *node = nir_ior_imm(b, offset, hk_bvh_node_internal);
+   nir_def *node_addr = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, offset));
 
-   nir_push_if(b, nir_ult_imm(b, stack_ptr, entries));
+   nir_push_if(b, nir_test_mask(b, place, HK_BVH_RESUME_LAST));
    {
-      nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, stack_ptr), node, 0x1);
-      nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, stack_ptr, 1), 0x1);
+      nir_def *began = nir_load_deref(
+         b, nir_build_deref_array(b, args->vars.stack, nir_iadd_imm(b, top, -1)));
+      nir_push_if(b, nir_ieq(b, began, node));
+      {
+         nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, top, -1), 0x1);
+      }
+      nir_push_else(b, NULL);
+      {
+         nir_def *above = nir_load_global(
+            b, 1, 32, nir_iadd_imm(b, node_addr, offsetof(struct hk_bvh_box_node, resume)),
+            .align_mul = 4, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+         nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, top),
+                         nir_ior_imm(b, above, HK_BVH_STEP), 0x1);
+         nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, top, 1), 0x1);
+      }
+      nir_pop_if(b, NULL);
+      nir_store_deref(b, args->vars.current_node, nir_imm_int(b, HK_BVH_INVALID_NODE), 0x1);
+   }
+   nir_push_else(b, NULL);
+   {
+      nir_def *resumed = nir_inot(b, nir_test_mask(b, place, HK_BVH_BEGIN));
+
+      /* The top level can have begun this too, but its entries are below
+       * stack_base while the ray is in an instance. */
+      nir_def *base = nir_imax(b, nir_load_deref(b, args->vars.stack_base), nir_imm_int(b, full));
+      nir_def *begun = nir_ilt(b, base, top);
+      nir_push_if(b, nir_inot(b, nir_ior(b, resumed, begun)));
+      {
+         nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, top), node, 0x1);
+      }
+      nir_pop_if(b, NULL);
+
+      /* A place to go on at has been popped, one from further up is replaced. */
+      nir_def *entry = nir_iadd(b, top, nir_bcsel(b, resumed, nir_imm_int(b, 0),
+                                                  nir_bcsel(b, begun, nir_imm_int(b, -1),
+                                                            nir_imm_int(b, 1))));
+      nir_def *next = nir_bcsel(b, resumed, nir_imm_int(b, HK_BVH_STEP | HK_BVH_RESUME_LAST),
+                                nir_imm_int(b, HK_BVH_STEP));
+      nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, entry),
+                      nir_ior(b, node, next), 0x1);
+      nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, entry, 1), 0x1);
+
+      nir_def *children = nir_load_global(
+         b, 2, 32, nir_iadd_imm(b, node_addr, offsetof(struct hk_bvh_box_node, children)),
+         .align_mul = 16, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
+      nir_def *child0 = nir_channel(b, children, 0);
+      nir_def *child1 = nir_channel(b, children, 1);
+      nir_def *child = nir_bcsel(b, resumed, nir_umax(b, child0, child1),
+                                 nir_umin(b, child0, child1));
+      nir_def *hits = hk_build_intersect_ray_box(b, node_addr, tmax,
+                                                 nir_load_deref(b, args->vars.origin),
+                                                 nir_load_deref(b, args->vars.inv_dir));
+      nir_def *hit = nir_ior(b, nir_ieq(b, child, nir_channel(b, hits, 0)),
+                             nir_ieq(b, child, nir_channel(b, hits, 1)));
+      nir_store_deref(b, args->vars.current_node,
+                      nir_bcsel(b, hit, child, nir_imm_int(b, HK_BVH_INVALID_NODE)), 0x1);
    }
    nir_pop_if(b, NULL);
 }
@@ -612,7 +674,15 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
          {
             nir_push_if(b, nir_ieq_imm(b, node_type, hk_bvh_node_aabb));
             {
-               hk_build_aabb_case(b, args, &ray_flags, node_addr);
+               nir_push_if(b, nir_test_mask(b, bvh_node, HK_BVH_RESUME));
+               {
+                  hk_build_stackless_step(b, args, bvh_node, tmax);
+               }
+               nir_push_else(b, NULL);
+               {
+                  hk_build_aabb_case(b, args, &ray_flags, node_addr);
+               }
+               nir_pop_if(b, NULL);
             }
             nir_push_else(b, NULL);
             {
@@ -662,12 +732,23 @@ hk_build_ray_traversal(nir_builder *b, const struct hk_ray_traversal_args *args)
                b, node_addr, tmax,
                nir_load_deref(b, args->vars.origin),
                nir_load_deref(b, args->vars.inv_dir));
+            nir_def *farther = nir_channel(b, result, 1);
+            nir_def *both = nir_ine_imm(b, farther, HK_BVH_INVALID_NODE);
+            nir_def *stack_ptr = nir_load_deref(b, args->vars.stack_ptr);
+            nir_def *room = nir_ult_imm(
+               b, stack_ptr, glsl_get_length(args->vars.stack->type) - 2 * HK_STACK_RESUME_ENTRIES);
 
-            nir_store_deref(b, args->vars.current_node, nir_channel(b, result, 0), 0x1);
-
-            nir_push_if(b, nir_ine_imm(b, nir_channel(b, result, 1), HK_BVH_INVALID_NODE));
+            /* Leave the farther child on the stack. With a full stack, visit this
+             * node again as a step without one. */
+            nir_store_deref(b, args->vars.current_node,
+                            nir_bcsel(b, nir_iand(b, both, nir_inot(b, room)),
+                                      nir_ior_imm(b, bvh_node, HK_BVH_STEP | HK_BVH_BEGIN),
+                                      nir_channel(b, result, 0)), 0x1);
+            nir_push_if(b, nir_iand(b, both, room));
             {
-               hk_build_push_stack(b, args, nir_channel(b, result, 1));
+               nir_store_deref(b, nir_build_deref_array(b, args->vars.stack, stack_ptr),
+                               farther, 0x1);
+               nir_store_deref(b, args->vars.stack_ptr, nir_iadd_imm(b, stack_ptr, 1), 0x1);
             }
             nir_pop_if(b, NULL);
          }

@@ -19,9 +19,10 @@
 #include "util/macros.h"
 #include "util/u_dynarray.h"
 
-#define HK_FOLD_GS_MAX_VERTS     3u
-#define HK_FOLD_GS_MAX_EXPR_NODES 64u
-#define HK_FOLD_GS_MAX_EXPR_DEPTH 32u
+#define HK_FOLD_GS_MAX_VERTS            3u
+#define HK_FOLD_GS_MAX_EXPR_NODES       64u
+#define HK_FOLD_GS_MAX_TOTAL_EXPR_NODES 256u
+#define HK_FOLD_GS_MAX_EXPR_DEPTH       32u
 
 struct hk_vs_comp_out {
    bool written;
@@ -312,6 +313,8 @@ hk_fold_vs_scalar_is_instance_uniform(struct hk_vs_unif_ctx *ctx, nir_scalar s,
       switch (intr->intrinsic) {
       case nir_intrinsic_load_instance_id:
       case nir_intrinsic_load_base_instance:
+      case nir_intrinsic_load_base_vertex:
+      case nir_intrinsic_load_first_vertex:
       case nir_intrinsic_load_draw_id:
       case nir_intrinsic_load_view_index:
       case nir_intrinsic_load_root_agx:
@@ -319,6 +322,16 @@ hk_fold_vs_scalar_is_instance_uniform(struct hk_vs_unif_ctx *ctx, nir_scalar s,
       case nir_intrinsic_load_preamble:
          uniform = true;
          break;
+
+      case nir_intrinsic_load_deref: {
+         nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+         if (deref &&
+             nir_deref_mode_must_be(deref, nir_var_mem_ubo |
+                                              nir_var_mem_push_const |
+                                              nir_var_mem_constant))
+            check_srcs = true;
+         break;
+      }
 
       case nir_intrinsic_load_push_constant:
       case nir_intrinsic_load_ubo:
@@ -351,6 +364,49 @@ hk_fold_vs_scalar_is_instance_uniform(struct hk_vs_unif_ctx *ctx, nir_scalar s,
                   ctx, nir_get_scalar(src_def, c), depth + 1);
             }
          }
+      }
+      break;
+   }
+
+   case nir_instr_type_deref: {
+      nir_deref_instr *deref = nir_instr_as_deref(instr);
+      if (!nir_deref_mode_must_be(deref, nir_var_mem_ubo |
+                                            nir_var_mem_push_const |
+                                            nir_var_mem_constant))
+         break;
+
+      switch (deref->deref_type) {
+      case nir_deref_type_var:
+         uniform = true;
+         break;
+      case nir_deref_type_struct:
+      case nir_deref_type_cast: {
+         uniform = true;
+         nir_def *parent_def = deref->parent.ssa;
+         for (unsigned c = 0; c < parent_def->num_components && uniform; ++c) {
+            uniform = hk_fold_vs_scalar_is_instance_uniform(
+               ctx, nir_get_scalar(parent_def, c), depth + 1);
+         }
+         break;
+      }
+      case nir_deref_type_array:
+      case nir_deref_type_ptr_as_array: {
+         uniform = true;
+         nir_def *parent_def = deref->parent.ssa;
+         for (unsigned c = 0; c < parent_def->num_components && uniform; ++c) {
+            uniform = hk_fold_vs_scalar_is_instance_uniform(
+               ctx, nir_get_scalar(parent_def, c), depth + 1);
+         }
+         nir_def *index_def = deref->arr.index.ssa;
+         for (unsigned c = 0; c < index_def->num_components && uniform; ++c) {
+            uniform = hk_fold_vs_scalar_is_instance_uniform(
+               ctx, nir_get_scalar(index_def, c), depth + 1);
+         }
+         break;
+      }
+      default:
+         uniform = false;
+         break;
       }
       break;
    }
@@ -389,7 +445,8 @@ hk_fold_vs_scalar_is_instance_uniform(struct hk_vs_unif_ctx *ctx, nir_scalar s,
 static bool
 hk_fold_gs_match_expr_dag(const nir_scalar exprs[HK_FOLD_GS_MAX_VERTS],
                           unsigned verts_in,
-                          bool static_first_provoking_tri_list,
+                          bool allow_provoking_non_uniform,
+                          bool float_controls_match,
                           const struct hk_vs_comp_out vs_out[VARYING_SLOT_MAX][4],
                           struct hk_vs_unif_ctx *unif_ctx, unsigned depth,
                           unsigned *node_budget)
@@ -473,7 +530,7 @@ hk_fold_gs_match_expr_dag(const nir_scalar exprs[HK_FOLD_GS_MAX_VERTS],
        * dynamic topology, in[0] does not match the hardware provoking vertex
        * and must be rejected. (For verts_in == 1 / POINTS, Mode A already
        * handled in[0] == in[v] above.) */
-      return vtx[0] == 0 && static_first_provoking_tri_list;
+      return vtx[0] == 0 && allow_provoking_non_uniform;
    }
 
    case nir_instr_type_alu: {
@@ -481,13 +538,29 @@ hk_fold_gs_match_expr_dag(const nir_scalar exprs[HK_FOLD_GS_MAX_VERTS],
       if (!hk_fold_gs_alu_scalar_pure(alu0->op))
          return false;
 
-      const unsigned num_inputs = nir_op_infos[alu0->op].num_inputs;
+      const nir_op_info *info = &nir_op_infos[alu0->op];
+      if (!float_controls_match) {
+         bool uses_float =
+            nir_alu_type_get_base_type(info->output_type) == nir_type_float ||
+            alu0->fp_math_ctrl != 0;
+         for (unsigned i = 0; i < info->num_inputs && !uses_float; ++i) {
+            if (nir_alu_type_get_base_type(info->input_types[i]) ==
+                nir_type_float)
+               uses_float = true;
+         }
+         if (uses_float)
+            return false;
+      }
+
+      const unsigned num_inputs = info->num_inputs;
       for (unsigned v = 1; v < verts_in; ++v) {
          nir_instr *iv = nir_def_instr(s[v].def);
          if (iv->type != nir_instr_type_alu)
             return false;
          nir_alu_instr *aluv = nir_instr_as_alu(iv);
-         if (aluv->op != alu0->op || aluv->fp_math_ctrl != alu0->fp_math_ctrl)
+         if (aluv->op != alu0->op || aluv->fp_math_ctrl != alu0->fp_math_ctrl ||
+             aluv->no_signed_wrap != alu0->no_signed_wrap ||
+             aluv->no_unsigned_wrap != alu0->no_unsigned_wrap)
             return false;
       }
 
@@ -499,9 +572,9 @@ hk_fold_gs_match_expr_dag(const nir_scalar exprs[HK_FOLD_GS_MAX_VERTS],
                                       aluv->src[i].swizzle[s[v].comp]);
          }
          if (!hk_fold_gs_match_expr_dag(child, verts_in,
-                                        static_first_provoking_tri_list,
-                                        vs_out, unif_ctx, depth + 1,
-                                        node_budget))
+                                        allow_provoking_non_uniform,
+                                        float_controls_match, vs_out, unif_ctx,
+                                        depth + 1, node_budget))
             return false;
       }
       return true;
@@ -519,7 +592,7 @@ struct hk_expr_clone_entry {
 };
 
 struct hk_expr_clone_ctx {
-   struct hk_expr_clone_entry entries[2u * HK_FOLD_GS_MAX_EXPR_NODES];
+   struct hk_expr_clone_entry entries[HK_FOLD_GS_MAX_TOTAL_EXPR_NODES];
    unsigned count;
    unsigned verts_in;
    const struct hk_vs_comp_out (*vs_out)[4];
@@ -573,12 +646,14 @@ hk_fold_clone_gs_expr_to_vs(nir_builder *b, nir_scalar s,
       nir_alu_instr *cloned = nir_alu_instr_create(b->shader, alu->op);
       cloned->no_signed_wrap = alu->no_signed_wrap;
       cloned->no_unsigned_wrap = alu->no_unsigned_wrap;
-      for (unsigned i = 0; i < num_inputs; ++i)
+      cloned->fp_math_ctrl = alu->fp_math_ctrl;
+      for (unsigned i = 0; i < num_inputs; ++i) {
          cloned->src[i].src = nir_src_for_ssa(srcs[i]);
-      const unsigned saved_fp_ctrl = b->fp_math_ctrl;
-      b->fp_math_ctrl = alu->fp_math_ctrl;
-      result = nir_builder_alu_instr_finish_and_insert(b, cloned);
-      b->fp_math_ctrl = saved_fp_ctrl;
+         memset(cloned->src[i].swizzle, 0, sizeof(cloned->src[i].swizzle));
+      }
+      nir_def_init(&cloned->instr, &cloned->def, 1, alu->def.bit_size);
+      nir_builder_instr_insert(b, &cloned->instr);
+      result = &cloned->def;
       break;
    }
 
@@ -827,6 +902,10 @@ hk_nir_try_fold_passthrough_layer_gs(nir_shader *vs, nir_shader *gs,
    memset(plan, 0, sizeof(plan));
 
    bool matched = true;
+   unsigned total_expr_budget = HK_FOLD_GS_MAX_TOTAL_EXPR_NODES;
+   const bool float_controls_match =
+      vs->info.float_controls_execution_mode ==
+      gs->info.float_controls_execution_mode;
 
    /* Require all 4 position components to be emitted on vertex 0 (and hence all
     * vertices below). */
@@ -870,13 +949,16 @@ hk_nir_try_fold_passthrough_layer_gs(nir_shader *vs, nir_shader *gs,
             for (unsigned v = 0; v < verts_in; ++v)
                exprs[v] = gs_out[v][loc][comp].val;
 
-            unsigned budget = HK_FOLD_GS_MAX_EXPR_NODES;
+            unsigned budget = MIN2(HK_FOLD_GS_MAX_EXPR_NODES, total_expr_budget);
+            const unsigned start_budget = budget;
             if (!hk_fold_gs_match_expr_dag(exprs, verts_in,
                                            static_first_provoking_tri_list,
-                                           vs_out, &unif_ctx, 0, &budget)) {
+                                           float_controls_match, vs_out,
+                                           &unif_ctx, 0, &budget)) {
                matched = false;
                break;
             }
+            total_expr_budget -= (start_budget - budget);
 
             plan[loc][comp] = (struct hk_fold_out_comp){
                .kind = HK_FOLD_OUT_EXPR,
@@ -888,21 +970,24 @@ hk_nir_try_fold_passthrough_layer_gs(nir_shader *vs, nir_shader *gs,
             continue;
          }
 
-         /* All non-layer/viewport outputs must be either an exact 1:1
-          * per-vertex copy from in[v] or (for user varyings) an identical
-          * compile-time constant across all emitted vertices. */
+         /* Try exact 1:1 per-vertex passthrough first (in[v] -> out[v]). Keep
+          * fixed identity slots (POS, PSIZ, CLIP/CULL_DIST*) strictly 1:1 so
+          * VS geometry/coverage properties remain unchanged. For user varyings
+          * (VAR0..), fall through on mismatch to handle compile-time constants
+          * and pure scalar expressions (per-vertex ALU over in[v] and/or
+          * instance-uniform broadcasts from in[k]). */
          unsigned src_vtx0 = 0, src_slot0 = 0, src_comp0 = 0;
          uint8_t src_bits0 = 0;
+         bool is_passthrough = false;
          if (hk_fold_gs_decode_per_vertex_load(gs_out[0][loc][comp].val,
                                                verts_in, &src_vtx0, &src_slot0,
                                                &src_comp0, &src_bits0) &&
-             src_vtx0 == 0 && src_bits0 == bit_size) {
-            if (hk_fold_gs_is_fixed_identity_slot(loc) &&
-                (src_slot0 != loc || src_comp0 != comp)) {
-               matched = false;
-               break;
-            }
-
+             src_vtx0 == 0 && src_bits0 == bit_size &&
+             (!hk_fold_gs_is_fixed_identity_slot(loc) ||
+              (src_slot0 == loc && src_comp0 == comp)) &&
+             vs_out[src_slot0][src_comp0].written &&
+             vs_out[src_slot0][src_comp0].bit_size == bit_size) {
+            is_passthrough = true;
             for (unsigned v = 1; v < verts_in; ++v) {
                unsigned vtx_v = 0, slot_v = 0, comp_v = 0;
                uint8_t bits_v = 0;
@@ -911,19 +996,13 @@ hk_nir_try_fold_passthrough_layer_gs(nir_shader *vs, nir_shader *gs,
                       &comp_v, &bits_v) ||
                    vtx_v != v || slot_v != src_slot0 || comp_v != src_comp0 ||
                    bits_v != bit_size) {
-                  matched = false;
+                  is_passthrough = false;
                   break;
                }
             }
-            if (!matched)
-               break;
+         }
 
-            if (!vs_out[src_slot0][src_comp0].written ||
-                vs_out[src_slot0][src_comp0].bit_size != bit_size) {
-               matched = false;
-               break;
-            }
-
+         if (is_passthrough) {
             plan[loc][comp] = (struct hk_fold_out_comp){
                .kind = HK_FOLD_OUT_PASSTHROUGH,
                .bit_size = bit_size,
@@ -932,8 +1011,15 @@ hk_nir_try_fold_passthrough_layer_gs(nir_shader *vs, nir_shader *gs,
                .src_type = src_type,
                .sem = gs_out[0][loc][comp].sem,
             };
-         } else if (loc >= VARYING_SLOT_VAR0 &&
-                    nir_scalar_is_const(gs_out[0][loc][comp].val)) {
+            continue;
+         }
+
+         if (loc < VARYING_SLOT_VAR0) {
+            matched = false;
+            break;
+         }
+
+         if (nir_scalar_is_const(gs_out[0][loc][comp].val)) {
             const uint64_t val0 = nir_scalar_as_uint(gs_out[0][loc][comp].val);
             for (unsigned v = 1; v < verts_in; ++v) {
                if (!nir_scalar_is_const(gs_out[v][loc][comp].val) ||
@@ -954,10 +1040,34 @@ hk_nir_try_fold_passthrough_layer_gs(nir_shader *vs, nir_shader *gs,
                .sem = gs_out[0][loc][comp].sem,
                .const_val = lc->value[gs_out[0][loc][comp].val.comp],
             };
-         } else {
+            continue;
+         }
+
+         /* Allow pure scalar ALU and/or instance-uniform in[k] broadcasts on
+          * user varyings (VAR0..). Never allow non-uniform provoking-vertex
+          * broadcast here because FS may smoothly interpolate user varyings
+          * rather than reading a flat provoking value. */
+         nir_scalar exprs[HK_FOLD_GS_MAX_VERTS];
+         for (unsigned v = 0; v < verts_in; ++v)
+            exprs[v] = gs_out[v][loc][comp].val;
+
+         unsigned budget = MIN2(HK_FOLD_GS_MAX_EXPR_NODES, total_expr_budget);
+         const unsigned start_budget = budget;
+         if (!hk_fold_gs_match_expr_dag(exprs, verts_in, false,
+                                        float_controls_match, vs_out, &unif_ctx,
+                                        0, &budget)) {
             matched = false;
             break;
          }
+         total_expr_budget -= (start_budget - budget);
+
+         plan[loc][comp] = (struct hk_fold_out_comp){
+            .kind = HK_FOLD_OUT_EXPR,
+            .bit_size = bit_size,
+            .src_type = src_type,
+            .sem = gs_out[0][loc][comp].sem,
+            .gs_expr = gs_out[0][loc][comp].val,
+         };
       }
    }
 

@@ -435,6 +435,26 @@ hk_agx3_compressed_buf2img_chip_supported(enum agx_chip chip)
  * AGX3 Gen10 compressed buffer-to-image compute upload. */
 bool hk_agx3_compressed_buf2img_view_format_supported(VkFormat view_format);
 
+/* Dispatch grid for the AGX3 Gen10 compressed-destination image-to-image
+ * compute copy. Each 16x16 workgroup aligns to 16x16 (and 16x8 for 16B)
+ * compression blocks with each 32-lane warp writing one contiguous 8x4
+ * Morton subtile inside a single block. */
+struct hk_agx3_gen10_copy_grid {
+   uint32_t tile_x0;
+   uint32_t tile_y0;
+   uint32_t groups_x;
+   uint32_t groups_y;
+};
+
+/* Whether a canonical integer storage-PBE view format is supported by the
+ * AGX3 Gen10 compressed-destination compute image copy. */
+bool hk_agx3_gen10_copy_view_format_supported(VkFormat view_format);
+
+bool hk_agx3_gen10_copy_grid_init(uint32_t x0, uint32_t y0, uint32_t width,
+                                  uint32_t height, uint32_t max_groups_x,
+                                  uint32_t max_groups_y,
+                                  struct hk_agx3_gen10_copy_grid *grid);
+
 /* Return the canonical bitwise storage-PBE view format for a HAL200/AGX3B
  * compute imageblock upload (R8G8B8A8_UINT for 4-byte 8-bit formats,
  * R32_UINT for 4-byte 32-bit formats), or VK_FORMAT_UNDEFINED when the format
@@ -512,3 +532,37 @@ bool hk_g17p_linear_tiled_slice_addrs_valid(uint64_t dst_addr, uint64_t dst_off,
                                             uint64_t src_addr, uint64_t src_off,
                                             uint64_t src_layout_size_B,
                                             uint64_t slice_B);
+
+struct hk_1to1_rgba8_blit_plan {
+   uint32_t src_x0;
+   uint32_t src_y0;
+   uint32_t dst_x0;
+   uint32_t dst_y0;
+   uint32_t width;
+   uint32_t height;
+   bool flip_x;
+   bool flip_y;
+   bool exact_tile;
+};
+
+/* Whether a 1:1 blit between two 8-bit 4-channel UNORM or sRGB color formats
+ * is a pure channel copy or R<->B swizzle without colorspace conversion.
+ * Sets *swap_rb_out when red and blue must be exchanged. */
+bool hk_1to1_rgba8_blit_formats(VkFormat src_format, VkFormat dst_format,
+                                bool *swap_rb_out);
+
+/* Validate and normalize one 2D 1:1 (unscaled, optionally X/Y-flipped) blit
+ * region against source and destination mip extents. src_x0/src_y0 name the
+ * source texel corresponding to destination (dst_x0, dst_y0): the minimum
+ * source coordinate when unflipped, or the maximum inclusive coordinate when
+ * flipped along that axis. */
+bool hk_1to1_rgba8_blit_region_plan(const VkImageBlit2 *region,
+                                    uint32_t src_mip_w, uint32_t src_mip_h,
+                                    uint32_t dst_mip_w, uint32_t dst_mip_h,
+                                    struct hk_1to1_rgba8_blit_plan *plan);
+
+/* Whether a 1:1 blit into a linear 4-byte-per-texel destination slice can use
+ * 128-bit coalesced uvec4 stores with a 32-bit uvec4 element index. */
+bool hk_1to1_rgba8_blit_linear_use_vec4(uint64_t dst_row0_addr,
+                                        uint32_t dst_pitch_B, uint32_t width,
+                                        uint32_t height);

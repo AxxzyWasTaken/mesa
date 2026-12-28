@@ -140,10 +140,16 @@ TEST(DualAbsoluteSelect, KeepsInvalidInputsRejected)
       if (mode == 3)
          h[3] = AGX3_ALU_HINT_CACHE;
       if (mode == 4)
-         wait = 2;
+         wait = 0x40;
       EXPECT_TRUE(
          legacy(dest, s, ab, neg, imm, h, 5, true, false, wait).empty());
    }
+   /* Multi-slot 6-bit waits encode natively on AGX3B. */
+   uint16_t s[] = {50, 54, 4, 0};
+   agx3_alu_hint h[] = {AGX3_ALU_HINT_CACHE, AGX3_ALU_HINT_CACHE,
+                        AGX3_ALU_HINT_DISCARD, AGX3_ALU_HINT_NONE};
+   EXPECT_FALSE(
+      legacy(4, s, ab, neg, imm, h, 5, true, false, 0x25).empty());
 }
 
 /* An absolute comparand stays on the select instead of becoming an AND. */

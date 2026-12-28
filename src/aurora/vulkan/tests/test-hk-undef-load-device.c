@@ -62,7 +62,7 @@ proc(const char *name)
 #define WIDTH  2560
 #define HEIGHT 1440
 /* The size of the images that a compute dispatch may draw (hk_fs2cs.h). */
-#define SMALL 256
+#define SMALL 128
 
 enum image {
    /* What a deferred renderer fills first: colours and depth-stencil. */

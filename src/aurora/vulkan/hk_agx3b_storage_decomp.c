@@ -463,16 +463,46 @@ mip_range_bitmask(uint32_t base_mip, uint32_t mip_count)
    return mask;
 }
 
+static uint64_t
+layer_range_bitmask(uint32_t base_layer, uint32_t layer_count)
+{
+   if (base_layer >= 64 || !layer_count)
+      return 0;
+   const uint32_t count = MIN2(layer_count, 64u - base_layer);
+   return count == 64u ? ~0ull : (((1ull << count) - 1ull) << base_layer);
+}
+
 static void
-image_clear_uncomp_mips(struct hk_image *image, uint32_t base_mip,
-                        uint32_t mip_count)
+image_clear_uncomp_all(struct hk_image *image)
 {
    if (!image)
+      return;
+   __atomic_store_n(&image->g17p_storage_uncomp_mips, 0u, __ATOMIC_RELEASE);
+   __atomic_store_n(&image->g17p_storage_uncomp_layers_m0, 0ull,
+                    __ATOMIC_RELEASE);
+}
+
+static void
+image_clear_uncomp_mips(struct hk_image *image, uint32_t base_mip,
+                        uint32_t mip_count, uint32_t base_layer,
+                        uint32_t layer_count)
+{
+   if (!image || !mip_count || !layer_count)
       return;
    const uint32_t mask = mip_range_bitmask(base_mip, mip_count);
    if (mask)
       __atomic_fetch_and(&image->g17p_storage_uncomp_mips, ~mask,
                          __ATOMIC_RELEASE);
+   if (base_mip == 0 && image->vk.array_layers > 1 &&
+       image->vk.array_layers <= 64 &&
+       base_layer < image->vk.array_layers) {
+      const uint32_t eff_layers =
+         MIN2(layer_count, image->vk.array_layers - base_layer);
+      const uint64_t lmask = layer_range_bitmask(base_layer, eff_layers);
+      if (lmask)
+         __atomic_fetch_and(&image->g17p_storage_uncomp_layers_m0, ~lmask,
+                            __ATOMIC_RELEASE);
+   }
 }
 
 static void
@@ -480,7 +510,25 @@ image_set_uncomp_mips(struct hk_image *image, uint32_t base_mip,
                       uint32_t mip_count, uint32_t base_layer,
                       uint32_t layer_count)
 {
-   if (!image || base_layer != 0 || layer_count < image->vk.array_layers)
+   if (!image || !mip_count || !layer_count ||
+       base_layer >= image->vk.array_layers)
+      return;
+   const uint32_t eff_layers =
+      MIN2(layer_count, image->vk.array_layers - base_layer);
+   const bool all_layers =
+      base_layer == 0 && eff_layers >= image->vk.array_layers;
+   if (base_mip == 0 && image->vk.array_layers > 1 &&
+       image->vk.array_layers <= 64) {
+      const uint64_t lmask = layer_range_bitmask(base_layer, eff_layers);
+      const uint64_t all_lmask =
+         layer_range_bitmask(0, image->vk.array_layers);
+      const uint64_t now = __atomic_or_fetch(
+         &image->g17p_storage_uncomp_layers_m0, lmask, __ATOMIC_RELEASE);
+      if ((now & all_lmask) == all_lmask)
+         __atomic_fetch_or(&image->g17p_storage_uncomp_mips, BITFIELD_BIT(0),
+                           __ATOMIC_RELEASE);
+   }
+   if (!all_layers)
       return;
    const uint32_t mask = mip_range_bitmask(base_mip, mip_count);
    if (mask)
@@ -490,17 +538,35 @@ image_set_uncomp_mips(struct hk_image *image, uint32_t base_mip,
 
 static bool
 image_range_meta_uncomp(const struct hk_image *image, uint32_t base_mip,
-                        uint32_t mip_count)
+                        uint32_t mip_count, uint32_t base_layer,
+                        uint32_t layer_count)
 {
-   if (!image || !image->planes[0].layout.compressed)
+   if (!image || !image->planes[0].layout.compressed || !mip_count ||
+       !layer_count || base_layer >= image->vk.array_layers)
       return false;
    const struct ail_layout *layout = &image->planes[0].layout;
+   const bool per_layer_m0 =
+      image->vk.array_layers > 1 && image->vk.array_layers <= 64;
+   const uint32_t eff_layers =
+      MIN2(layer_count, image->vk.array_layers - base_layer);
+   const uint64_t req_lmask =
+      per_layer_m0 ? layer_range_bitmask(base_layer, eff_layers) : 0ull;
    const uint32_t uncomp =
       __atomic_load_n(&image->g17p_storage_uncomp_mips, __ATOMIC_ACQUIRE);
+   const uint64_t uncomp_l0 =
+      per_layer_m0
+         ? __atomic_load_n(&image->g17p_storage_uncomp_layers_m0,
+                           __ATOMIC_ACQUIRE)
+         : 0ull;
    for (uint32_t i = 0; i < mip_count; ++i) {
       const uint32_t lvl = base_mip + i;
       if (!ail_is_level_logically_compressed(layout, lvl))
          continue;
+      if (lvl == 0 && per_layer_m0) {
+         if ((uncomp_l0 & req_lmask) != req_lmask)
+            return false;
+         continue;
+      }
       if (lvl >= 32 || !(uncomp & BITFIELD_BIT(lvl)))
          return false;
    }
@@ -509,13 +575,77 @@ image_range_meta_uncomp(const struct hk_image *image, uint32_t base_mip,
 
 static bool
 image_range_meta_uncomp_safe(const struct hk_image *image, uint32_t base_mip,
-                             uint32_t mip_count)
+                             uint32_t mip_count, uint32_t base_layer,
+                             uint32_t layer_count)
 {
    return image &&
           !__atomic_load_n(&image->g17p_storage_has_va_alias,
                            __ATOMIC_ACQUIRE) &&
           !hk_g17p_storage_image_may_alias_buffer(image) &&
-          image_range_meta_uncomp(image, base_mip, mip_count);
+          image_range_meta_uncomp(image, base_mip, mip_count, base_layer,
+                                  layer_count);
+}
+
+static bool
+image_range_skip_missed(const struct hk_image *image, uint32_t base_mip,
+                        uint32_t mip_count, bool reset_only)
+{
+   if (!image || !mip_count)
+      return false;
+   const uint32_t mask = mip_range_bitmask(base_mip, mip_count);
+   if (!mask)
+      return false;
+   const uint32_t *field = reset_only
+                              ? &image->g17p_storage_skip_miss_reset_mips
+                              : &image->g17p_storage_skip_miss_decomp_mips;
+   return (__atomic_load_n(field, __ATOMIC_ACQUIRE) & mask) != 0;
+}
+
+static void
+image_note_skip_miss_mask(struct hk_image *image, uint32_t mask,
+                          bool reset_only)
+{
+   if (!image || !mask ||
+       __atomic_load_n(&image->g17p_storage_demoted, __ATOMIC_ACQUIRE) != 0)
+      return;
+   uint32_t *field = reset_only ? &image->g17p_storage_skip_miss_reset_mips
+                                : &image->g17p_storage_skip_miss_decomp_mips;
+   __atomic_fetch_or(field, mask, __ATOMIC_RELEASE);
+}
+
+static void
+image_clear_skip_miss(struct hk_image *image, uint32_t base_mip,
+                      uint32_t mip_count)
+{
+   if (!image || !mip_count)
+      return;
+   const uint32_t mask = mip_range_bitmask(base_mip, mip_count);
+   if (!mask)
+      return;
+   const uint32_t decomp_clear =
+      mask &
+      ~__atomic_load_n(&image->g17p_storage_skip_recovered_decomp_mips,
+                       __ATOMIC_ACQUIRE) &
+      __atomic_load_n(&image->g17p_storage_skip_miss_decomp_mips,
+                      __ATOMIC_RELAXED);
+   if (decomp_clear) {
+      __atomic_fetch_or(&image->g17p_storage_skip_recovered_decomp_mips,
+                        decomp_clear, __ATOMIC_RELEASE);
+      __atomic_fetch_and(&image->g17p_storage_skip_miss_decomp_mips,
+                         ~decomp_clear, __ATOMIC_RELEASE);
+   }
+   const uint32_t reset_clear =
+      mask &
+      ~__atomic_load_n(&image->g17p_storage_skip_recovered_reset_mips,
+                       __ATOMIC_ACQUIRE) &
+      __atomic_load_n(&image->g17p_storage_skip_miss_reset_mips,
+                      __ATOMIC_RELAXED);
+   if (reset_clear) {
+      __atomic_fetch_or(&image->g17p_storage_skip_recovered_reset_mips,
+                        reset_clear, __ATOMIC_RELEASE);
+      __atomic_fetch_and(&image->g17p_storage_skip_miss_reset_mips,
+                         ~reset_clear, __ATOMIC_RELEASE);
+   }
 }
 
 static bool
@@ -540,6 +670,29 @@ cmd_dirty_overlaps(const struct hk_g17p_storage_cmd_state *st,
    util_dynarray_foreach(&st->dormant_dirty, struct hk_g17p_storage_dirty_entry,
                          e) {
       if (!e->reset_only && entry_overlaps(e, &query))
+         return true;
+   }
+   return false;
+}
+
+static bool
+cmd_clean_before_storage_overlaps(const struct hk_g17p_storage_cmd_state *st,
+                                  const struct hk_image *image,
+                                  uint32_t base_mip, uint32_t mip_count,
+                                  uint32_t base_layer, uint32_t layer_count)
+{
+   if (!st || !image || st->clean_before_storage.size == 0)
+      return false;
+   const struct hk_g17p_storage_dirty_entry query = {
+      .image = (struct hk_image *)image,
+      .base_mip = (uint16_t)base_mip,
+      .mip_count = (uint16_t)mip_count,
+      .base_layer = (uint16_t)base_layer,
+      .layer_count = (uint16_t)layer_count,
+   };
+   util_dynarray_foreach(&st->clean_before_storage,
+                         struct hk_g17p_storage_dirty_entry, e) {
+      if (entry_overlaps(e, &query))
          return true;
    }
    return false;
@@ -621,8 +774,7 @@ dev_evict_alias_va(struct hk_g17p_storage_dev_state *dev_st, uint64_t va_lo,
       dev_st->dirty.size = out * sizeof(struct hk_g17p_storage_dirty_entry);
       for (size_t i = out; i < count; ++i) {
          if (items[i].image) {
-            __atomic_store_n(&items[i].image->g17p_storage_uncomp_mips, 0u,
-                             __ATOMIC_RELEASE);
+            image_clear_uncomp_all(items[i].image);
             if (!dev_dirty_contains_image(dev_st, items[i].image))
                p_atomic_set(&items[i].image->g17p_storage_dev_dirty, 0);
          }
@@ -651,8 +803,7 @@ dev_evict_alias_va(struct hk_g17p_storage_dev_state *dev_st, uint64_t va_lo,
       dev_st->dormant.size = out * sizeof(struct hk_g17p_storage_dirty_entry);
       for (size_t i = out; i < count; ++i) {
          if (items[i].image) {
-            __atomic_store_n(&items[i].image->g17p_storage_uncomp_mips, 0u,
-                             __ATOMIC_RELEASE);
+            image_clear_uncomp_all(items[i].image);
             if (!dev_dormant_contains_image(dev_st, items[i].image))
                __atomic_store_n(&items[i].image->g17p_storage_ever_compressed,
                                 0u, __ATOMIC_RELEASE);
@@ -824,33 +975,23 @@ static bool make_dirty_entry(struct hk_image *image, uint32_t base_mip,
                              uint32_t layer_count,
                              struct hk_g17p_storage_dirty_entry *out);
 
-void
-hk_g17p_storage_note_storage_view(struct hk_device *dev, struct hk_image *image)
+static void
+note_storage_view_locked(struct hk_g17p_storage_dev_state *st,
+                         struct hk_image *image, bool count_stat)
 {
-   if (!dev || !image || !image->g17p_storage_decomp)
+   if (!image || !image->g17p_storage_decomp)
       return;
-
-   struct hk_g17p_storage_dev_state *st = &dev->g17p_storage_decomp;
-   if (!st->initialized || !st->enabled)
-      return;
-
-   if (likely(__atomic_load_n(&image->g17p_storage_view_created,
-                              __ATOMIC_ACQUIRE) == 2u))
-      return;
-
-   simple_mtx_lock(&st->lock);
    if (__atomic_load_n(&image->g17p_storage_view_created,
-                       __ATOMIC_RELAXED) == 2u) {
-      simple_mtx_unlock(&st->lock);
+                       __ATOMIC_RELAXED) == 2u)
       return;
-   }
 
    /* Dekker store (B1): publish storage_view_created != 0 BEFORE checking
     * ever_compressed / dormant entries (B2), paired with SEQ_CST store-load
     * in submit_prepare so neither ordering can miss dirtying this image. */
    __atomic_store_n(&image->g17p_storage_view_created, 1u, __ATOMIC_SEQ_CST);
    __atomic_add_fetch(&st->storage_view_gen, 1u, __ATOMIC_SEQ_CST);
-   p_atomic_inc(&st->stats.storage_views);
+   if (count_stat)
+      p_atomic_inc(&st->stats.storage_views);
 
    const bool ever_comp =
       __atomic_load_n(&image->g17p_storage_ever_compressed,
@@ -868,9 +1009,11 @@ hk_g17p_storage_note_storage_view(struct hk_device *dev, struct hk_image *image)
       for (size_t i = 0; i < count; ++i) {
          if (items[i].image == image) {
             const bool skip_reset =
-               demoted && items[i].reset_only &&
+               items[i].reset_only &&
                image_range_meta_uncomp_safe(image, items[i].base_mip,
-                                            items[i].mip_count);
+                                            items[i].mip_count,
+                                            items[i].base_layer,
+                                            items[i].layer_count);
             if (!skip_reset) {
                dynarray_add_entry(&st->dirty, &items[i]);
                promoted = true;
@@ -882,7 +1025,9 @@ hk_g17p_storage_note_storage_view(struct hk_device *dev, struct hk_image *image)
       st->dormant.size = out * sizeof(struct hk_g17p_storage_dirty_entry);
    }
 
-   if (ever_comp && !promoted && !demoted) {
+   if (ever_comp && !promoted &&
+       (!demoted || __atomic_load_n(&image->g17p_storage_has_va_alias,
+                                    __ATOMIC_ACQUIRE))) {
       struct hk_g17p_storage_dirty_entry full;
       if (make_dirty_entry(image, 0, image->vk.mip_levels, 0,
                            image->vk.array_layers, &full)) {
@@ -898,6 +1043,24 @@ hk_g17p_storage_note_storage_view(struct hk_device *dev, struct hk_image *image)
    dev_sync_dormant_count(st);
 
    __atomic_store_n(&image->g17p_storage_view_created, 2u, __ATOMIC_RELEASE);
+}
+
+void
+hk_g17p_storage_note_storage_view(struct hk_device *dev, struct hk_image *image)
+{
+   if (!dev || !image || !image->g17p_storage_decomp)
+      return;
+
+   struct hk_g17p_storage_dev_state *st = &dev->g17p_storage_decomp;
+   if (!st->initialized || !st->enabled)
+      return;
+
+   if (likely(__atomic_load_n(&image->g17p_storage_view_created,
+                              __ATOMIC_ACQUIRE) == 2u))
+      return;
+
+   simple_mtx_lock(&st->lock);
+   note_storage_view_locked(st, image, true);
    simple_mtx_unlock(&st->lock);
 }
 
@@ -919,20 +1082,33 @@ hk_g17p_storage_note_image_bind(struct hk_device *dev,
    const size_t count =
       util_dynarray_num_elements(&st->mem_binds,
                                  struct hk_g17p_storage_mem_bind);
+   bool aliased = false;
    for (size_t i = 0; i < count; ++i) {
       if (items[i].mem != mem || items[i].image == image)
          continue;
       if (items[i].lo < hi && lo < items[i].hi) {
+         aliased = true;
          __atomic_store_n(&image->g17p_storage_has_va_alias, 1u,
                           __ATOMIC_RELEASE);
+         image_clear_uncomp_all(image);
          if (items[i].image) {
             __atomic_store_n(&items[i].image->g17p_storage_has_va_alias, 1u,
                              __ATOMIC_RELEASE);
-            __atomic_store_n(&items[i].image->g17p_storage_uncomp_mips, 0u,
-                             __ATOMIC_RELEASE);
+            image_clear_uncomp_all(items[i].image);
+            note_storage_view_locked(st, items[i].image, false);
          }
       }
    }
+   if (!aliased &&
+       (mem->alias_import || mem->alias_fd ||
+        mem->vk.export_handle_types != 0)) {
+      aliased = true;
+      __atomic_store_n(&image->g17p_storage_has_va_alias, 1u,
+                       __ATOMIC_RELEASE);
+      image_clear_uncomp_all(image);
+   }
+   if (aliased)
+      note_storage_view_locked(st, image, false);
    util_dynarray_append_typed(&st->mem_binds, struct hk_g17p_storage_mem_bind,
                               ((struct hk_g17p_storage_mem_bind){
                                  .mem = mem,
@@ -1114,6 +1290,8 @@ hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
 {
    if (!image || !image->g17p_storage_decomp)
       return false;
+   if (__atomic_load_n(&image->g17p_storage_has_va_alias, __ATOMIC_ACQUIRE))
+      return false;
    /* A submit can promote the image while this CB is recorded. Passes that
     * continue or merge with one that already wrote it uncompressed need the
     * same choice, so it holds for the rest of the CB. */
@@ -1132,7 +1310,12 @@ hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
    const bool cmd_clean =
       cmd && hk_g17p_storage_cmd_is_clean(&cmd->g17p_storage, image, base_mip,
                                           mip_count, base_layer, layer_count);
-   if (!cmd_clean && !image_range_meta_uncomp_safe(image, base_mip, mip_count))
+   if (!cmd_clean &&
+       ((cmd && cmd_clean_before_storage_overlaps(&cmd->g17p_storage, image,
+                                                  base_mip, mip_count,
+                                                  base_layer, layer_count)) ||
+        !image_range_meta_uncomp_safe(image, base_mip, mip_count, base_layer,
+                                      layer_count)))
       return false;
 
    /* If this CB did not itself decompress/reset this range earlier, record an
@@ -1142,8 +1325,10 @@ hk_g17p_storage_should_write_uncompressed(struct hk_cmd_buffer *cmd,
    if (cmd && !cmd_clean) {
       struct hk_g17p_storage_dirty_entry entry;
       if (make_dirty_entry(image, base_mip, mip_count, base_layer, layer_count,
-                           &entry))
+                           &entry)) {
+         entry.reset_only = true;
          dynarray_add_entry(&cmd->g17p_storage.uncomp_writes, &entry);
+      }
    }
    return true;
 }
@@ -1517,11 +1702,19 @@ cmd_mark_dirty(struct hk_cmd_buffer *cmd, struct hk_image *image,
       dev ? __atomic_load_n(&dev->g17p_storage_decomp.storage_view_gen,
                             __ATOMIC_ACQUIRE)
           : 0;
+   const bool has_va_alias =
+      __atomic_load_n(&image->g17p_storage_has_va_alias, __ATOMIC_ACQUIRE) != 0;
    const bool has_view =
+      has_va_alias ||
       __atomic_load_n(&image->g17p_storage_view_created, __ATOMIC_ACQUIRE) != 0;
 
    dynarray_remove_range(&st->clean, &entry, true);
    dynarray_remove_range(&st->clean_after, &entry, true);
+   if (has_va_alias && entry.va_lo < entry.va_hi) {
+      dynarray_evict_alias_va(&st->clean, entry.va_lo, entry.va_hi, image);
+      dynarray_evict_alias_va(&st->clean_after, entry.va_lo, entry.va_hi,
+                              image);
+   }
    if (has_view) {
       /* Exact subtraction preserves sibling mips/layers (e.g. an earlier
        * dormant UNDEFINED reset on mips 0..1 when mip 0 is rendered). Promote
@@ -1707,6 +1900,10 @@ hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
    }
 }
 
+static bool entry_overlaps_or_va_alias_any(
+   const struct hk_g17p_storage_dirty_entry *e,
+   const struct util_dynarray *ranges);
+
 void
 hk_g17p_storage_cmd_mark_clean(struct hk_cmd_buffer *cmd,
                                struct hk_image *image,
@@ -1728,7 +1925,8 @@ hk_g17p_storage_cmd_mark_clean(struct hk_cmd_buffer *cmd,
    }
    dynarray_add_entry(&st->clean, &entry);
    dynarray_add_entry(&st->clean_after, &entry);
-   if (!st->uses_storage_shader && st->uncomp_writes.size == 0)
+   if (!st->uses_storage_shader &&
+       !entry_overlaps_or_va_alias_any(&entry, &st->uncomp_writes))
       dynarray_add_entry(&st->clean_before_storage, &entry);
 }
 
@@ -1762,6 +1960,19 @@ hk_g17p_storage_cmd_is_clean(const struct hk_g17p_storage_cmd_state *st,
    return false;
 }
 
+static bool
+va_range_overlaps_any_entry(const struct util_dynarray *ranges, uint64_t va_lo,
+                            uint64_t va_hi)
+{
+   if (va_lo >= va_hi || ranges->size == 0)
+      return false;
+   util_dynarray_foreach(ranges, struct hk_g17p_storage_dirty_entry, r) {
+      if (r->va_lo < r->va_hi && r->va_lo < va_hi && va_lo < r->va_hi)
+         return true;
+   }
+   return false;
+}
+
 void
 hk_g17p_storage_cmd_evict_alias_va(struct hk_cmd_buffer *cmd,
                                    uint64_t va_lo, uint64_t va_hi,
@@ -1787,7 +1998,8 @@ hk_g17p_storage_cmd_evict_alias_va(struct hk_cmd_buffer *cmd,
    }
 
    dynarray_add_va_range(&st->evict_vas_after, va_lo, va_hi, keep_image);
-   if (!st->uses_storage_shader && st->uncomp_writes.size == 0)
+   if (!st->uses_storage_shader &&
+       !va_range_overlaps_any_entry(&st->uncomp_writes, va_lo, va_hi))
       dynarray_add_va_range(&st->evict_vas_before_storage, va_lo, va_hi,
                             keep_image);
 }
@@ -1883,15 +2095,44 @@ cmd_note_layout(struct hk_g17p_storage_cmd_state *st, struct hk_image *image,
    }
 }
 
+static bool
+range_can_elide_barrier(const struct hk_g17p_storage_cmd_state *st,
+                        const struct hk_image *image, uint32_t view_state,
+                        bool has_deferred_clear, uint32_t base_mip,
+                        uint32_t mip_count, uint32_t base_layer,
+                        uint32_t layer_count, bool reset_only)
+{
+   return view_state == 2u && !has_deferred_clear &&
+          (!reset_only ||
+           hk_g17p_storage_cmd_is_clean(st, image, base_mip, mip_count,
+                                        base_layer, layer_count) ||
+           !cmd_clean_before_storage_overlaps(st, image, base_mip, mip_count,
+                                              base_layer, layer_count)) &&
+          (!image_range_skip_missed(image, base_mip, mip_count, reset_only) ||
+           __atomic_load_n(&image->g17p_storage_demoted, __ATOMIC_ACQUIRE) !=
+              0) &&
+          !cmd_dirty_overlaps(st, image, base_mip, mip_count, base_layer,
+                              layer_count) &&
+          image_range_meta_uncomp_safe(image, base_mip, mip_count, base_layer,
+                                       layer_count);
+}
+
 enum hk_g17p_storage_barrier_op
-hk_g17p_storage_classify_barrier(const struct hk_g17p_storage_cmd_state *st,
-                                 const struct hk_image *image,
-                                 const VkImageMemoryBarrier2 *bar,
-                                 uint32_t queue_family_index,
-                                 bool *acquire_out)
+hk_g17p_storage_classify_barrier_ex(const struct hk_g17p_storage_cmd_state *st,
+                                    const struct hk_image *image,
+                                    const VkImageMemoryBarrier2 *bar,
+                                    uint32_t queue_family_index,
+                                    bool has_deferred_clear,
+                                    bool *acquire_out,
+                                    bool *skipped_guard_out,
+                                    bool *skipped_reset_only_out)
 {
    if (acquire_out)
       *acquire_out = false;
+   if (skipped_guard_out)
+      *skipped_guard_out = false;
+   if (skipped_reset_only_out)
+      *skipped_reset_only_out = false;
 
    if (!image || !bar || !image->g17p_storage_decomp ||
        !image->planes[0].layout.compressed)
@@ -1931,22 +2172,29 @@ hk_g17p_storage_classify_barrier(const struct hk_g17p_storage_cmd_state *st,
    /* Prong 1: while no application STORAGE_BIT VkImageView has been created
     * for this image, shaders cannot legally access it as a storage image.
     * Stay zero-overhead compressed (no UNDEFINED metadata reset, no decompress). */
-   if (!__atomic_load_n(&image->g17p_storage_view_created, __ATOMIC_ACQUIRE))
+   const uint32_t view_state =
+      __atomic_load_n(&image->g17p_storage_view_created, __ATOMIC_ACQUIRE);
+   if (!view_state)
       return HK_G17P_STORAGE_BAR_NONE;
-
-   const bool demoted =
-      __atomic_load_n(&image->g17p_storage_demoted, __ATOMIC_ACQUIRE) != 0;
 
    if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
       if (bar->newLayout == VK_IMAGE_LAYOUT_UNDEFINED)
          return HK_G17P_STORAGE_BAR_NONE;
-      /* Prong 2: a demoted non-aliased image whose metadata for this range is
-       * already guaranteed tile_uncompressed (and not dirty) needs zero resets. */
-      if (demoted && !p_atomic_read(&image->g17p_storage_dev_dirty) &&
-          !cmd_dirty_overlaps(st, image, base_mip, mip_count, base_layer,
-                              layer_count) &&
-          image_range_meta_uncomp_safe(image, base_mip, mip_count))
+      /* If every compressed mip/layer in this range is already proven
+       * tile_uncompressed (view registration complete, no VA/buffer alias, no
+       * in-CB dirty writes or deferred clears overlapping this range, and no
+       * prior submit-time guard miss on these mips while non-demoted), skip the
+       * metadata reset and rely on the submit-time uncomp_writes guard to
+       * re-verify before execution. */
+      if (range_can_elide_barrier(st, image, view_state, has_deferred_clear,
+                                  base_mip, mip_count, base_layer,
+                                  layer_count, true /* reset_only */)) {
+         if (skipped_guard_out)
+            *skipped_guard_out = true;
+         if (skipped_reset_only_out)
+            *skipped_reset_only_out = true;
          return HK_G17P_STORAGE_BAR_NONE;
+      }
       return HK_G17P_STORAGE_BAR_RESET;
    }
 
@@ -1962,29 +2210,50 @@ hk_g17p_storage_classify_barrier(const struct hk_g17p_storage_cmd_state *st,
                                           base_layer, layer_count))
       return HK_G17P_STORAGE_BAR_NONE;
 
-   /* Prong 2: once demoted and all prior compressed writes have been drained,
-    * future renders on a non-aliased image write uncompressed over
-    * tile_uncompressed metadata -> 0 decompresses on GENERAL transitions. */
-   if (demoted && !p_atomic_read(&image->g17p_storage_dev_dirty) &&
-       !cmd_dirty_overlaps(st, image, base_mip, mip_count, base_layer,
-                           layer_count) &&
-       image_range_meta_uncomp_safe(image, base_mip, mip_count))
+   if (!barrier_needs_decompress(bar)) {
+      /* Under VK_KHR_unified_image_layouts (GENERAL -> GENERAL) with only
+       * SHADER_SAMPLED_READ_BIT / SHADER_READ_BIT / COLOR_ATTACHMENT_* / etc.,
+       * stay compressed with zero decompresses; any subsequent shader that
+       * actually accesses a storage image flushes the dirty set lazily. */
       return HK_G17P_STORAGE_BAR_NONE;
+   }
 
-   if (barrier_needs_decompress(bar))
-      return HK_G17P_STORAGE_BAR_DECOMPRESS;
+   /* Per-mip / per-layer tile_uncompressed elision: even when other mips or
+    * layers of the image remain compressed/dirty (e.g. mip 0 rendered
+    * compressed while mips 1..N are compute-only storage pyramids), any range
+    * already proven tile_uncompressed (without prior guard misses while
+    * non-demoted) needs zero decompresses; a full decompress guard in
+    * uncomp_writes re-verifies at submit time. */
+   if (range_can_elide_barrier(st, image, view_state, has_deferred_clear,
+                               base_mip, mip_count, base_layer, layer_count,
+                               false /* reset_only */)) {
+      if (skipped_guard_out)
+         *skipped_guard_out = true;
+      if (skipped_reset_only_out)
+         *skipped_reset_only_out = false;
+      return HK_G17P_STORAGE_BAR_NONE;
+   }
 
-   /* Under VK_KHR_unified_image_layouts (GENERAL -> GENERAL) with only
-    * SHADER_SAMPLED_READ_BIT / SHADER_READ_BIT / COLOR_ATTACHMENT_* / etc.,
-    * stay compressed with zero decompresses; any subsequent shader that
-    * actually accesses a storage image flushes the dirty set lazily. */
-   return HK_G17P_STORAGE_BAR_NONE;
+   return HK_G17P_STORAGE_BAR_DECOMPRESS;
+}
+
+enum hk_g17p_storage_barrier_op
+hk_g17p_storage_classify_barrier(const struct hk_g17p_storage_cmd_state *st,
+                                 const struct hk_image *image,
+                                 const VkImageMemoryBarrier2 *bar,
+                                 uint32_t queue_family_index,
+                                 bool *acquire_out)
+{
+   return hk_g17p_storage_classify_barrier_ex(st, image, bar,
+                                              queue_family_index, false,
+                                              acquire_out, NULL, NULL);
 }
 
 void
-hk_g17p_storage_cmd_note_skipped_undef(struct hk_cmd_buffer *cmd,
+hk_g17p_storage_cmd_note_skipped_range(struct hk_cmd_buffer *cmd,
                                        struct hk_image *image,
-                                       const VkImageSubresourceRange *range)
+                                       const VkImageSubresourceRange *range,
+                                       bool reset_only)
 {
    if (!cmd || !image || !range || !image->g17p_storage_decomp ||
        !image->planes[0].layout.compressed)
@@ -1995,22 +2264,61 @@ hk_g17p_storage_cmd_note_skipped_undef(struct hk_cmd_buffer *cmd,
    const uint32_t base_mip = range->baseMipLevel;
    const uint32_t mip_count =
       vk_image_subresource_level_count(&image->vk, range);
-   /* A submit may have promoted it since the barrier was classified. */
-   if (!__atomic_load_n(&image->g17p_storage_demoted, __ATOMIC_ACQUIRE) &&
-       !image_range_meta_uncomp_safe(image, base_mip, mip_count))
-      return;
    const uint32_t base_layer = range->baseArrayLayer;
    const uint32_t layer_count =
       vk_image_subresource_layer_count(&image->vk, range);
    if (!mip_count || !layer_count ||
+       !image_range_has_compressed_level(image, base_mip, mip_count) ||
        hk_g17p_storage_cmd_is_clean(&cmd->g17p_storage, image, base_mip,
                                     mip_count, base_layer, layer_count))
       return;
 
    struct hk_g17p_storage_dirty_entry entry;
    if (make_dirty_entry(image, base_mip, mip_count, base_layer, layer_count,
-                        &entry))
+                        &entry)) {
+      entry.reset_only = reset_only;
       dynarray_add_entry(&cmd->g17p_storage.uncomp_writes, &entry);
+   }
+}
+
+void
+hk_g17p_storage_cmd_note_skipped_undef(struct hk_cmd_buffer *cmd,
+                                       struct hk_image *image,
+                                       const VkImageSubresourceRange *range)
+{
+   hk_g17p_storage_cmd_note_skipped_range(cmd, image, range, true);
+}
+
+void
+hk_g17p_storage_cmd_note_skipped_barrier(struct hk_cmd_buffer *cmd,
+                                         struct hk_image *image,
+                                         const VkImageMemoryBarrier2 *bar,
+                                         uint32_t queue_family_index)
+{
+   if (!cmd || !image || !bar || !image->g17p_storage_decomp ||
+       !image->planes[0].layout.compressed)
+      return;
+   if (image->vk.sharing_mode == VK_SHARING_MODE_EXCLUSIVE &&
+       bar->srcQueueFamilyIndex != bar->dstQueueFamilyIndex &&
+       bar->dstQueueFamilyIndex != queue_family_index)
+      return;
+
+   if (bar->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+      if (bar->newLayout != VK_IMAGE_LAYOUT_UNDEFINED)
+         hk_g17p_storage_cmd_note_skipped_range(cmd, image,
+                                                &bar->subresourceRange, true);
+      return;
+   }
+
+   if (bar->oldLayout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT)
+      return;
+
+   if (bar->newLayout != VK_IMAGE_LAYOUT_GENERAL)
+      return;
+
+   if (barrier_needs_decompress(bar))
+      hk_g17p_storage_cmd_note_skipped_range(cmd, image, &bar->subresourceRange,
+                                             false);
 }
 
 static bool
@@ -2278,24 +2586,24 @@ emit_layout_level(struct hk_cmd_buffer *cmd, struct hk_storage_batch *batch,
    const bool first = batch->count == 0;
    const bool disjoint = hk_storage_batch_add(batch, &op);
 
+   struct hk_cs *target_cs = storage_target_cs(cmd, target);
    if (!disjoint || (!overlap && !first))
-      storage_batch_flush(cmd, storage_target_cs(cmd, target));
+      storage_batch_flush(cmd, target_cs);
 
-   /* The first launch keeps the ordering record of whatever precedes it. */
-   const unsigned barrier = !overlap ? AGX_BARRIER_ALL
-                            : first  ? AGX_BARRIER_NONE
-                                     : AGX_BARRIER_OVERLAP;
+   /* The first launch keeps the ordering record of whatever precedes it: clear
+    * overlap_precomp_end before launch 0 so it cannot rewind an unrelated prior
+    * launch, while passing AGX_BARRIER_OVERLAP on every launch so AGX3D (G18)
+    * also sets overlap_precomp_end on launch 0 and overlaps the batch. */
+   if (overlap && (first || !disjoint) && target_cs)
+      target_cs->overlap_precomp_end = NULL;
+
+   const unsigned barrier = overlap ? AGX_BARRIER_OVERLAP : AGX_BARRIER_ALL;
    if (!hk_agx3_decompress_layout_level(cmd, image_type, layout, base, level,
                                         base_layer, layer_count, reset_only,
                                         barrier | target) ||
        vk_command_buffer_has_error(&cmd->vk))
       return false;
 
-   if (overlap && first) {
-      struct hk_cs *cs = storage_target_cs(cmd, target);
-      if (cs && cs->current == cs->weak_barrier_end)
-         cs->overlap_precomp_end = cs->current;
-   }
    return true;
 }
 
@@ -2518,9 +2826,11 @@ hk_g17p_storage_flush_buf_alias_dirty(struct hk_cmd_buffer *cmd,
 static bool
 cmd_has_g17p_storage_deferred_clear(const struct hk_cmd_buffer *cmd)
 {
+   const uint64_t cs_bloom = hk_deferred_clear_active_compute_bloom(cmd);
    for (unsigned i = 0; i < cmd->state.deferred_clear_count; ++i) {
-      const struct hk_image *img = cmd->state.deferred_clear[i].image;
-      if (img && img->g17p_storage_decomp)
+      const struct hk_deferred_clear *e = &cmd->state.deferred_clear[i];
+      if (e->image && e->image->g17p_storage_decomp &&
+          !hk_deferred_clear_can_retain_across_compute_bloom(cmd, e, cs_bloom))
          return true;
    }
    return false;
@@ -2636,7 +2946,7 @@ hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd)
    }
 
    if (cmd->state.deferred_clear_count) {
-      hk_flush_deferred_clears(cmd);
+      hk_flush_deferred_clears_for_compute_no_carry(cmd);
       cmd_promote_dormant_if_needed(cmd);
    }
 
@@ -2646,9 +2956,23 @@ hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd)
       return;
    }
 
+   if (cmd->state.deferred_clear_count) {
+      bool overlaps_dc = false;
+      util_dynarray_foreach(&to_flush, struct hk_g17p_storage_dirty_entry, e) {
+         if (hk_deferred_clears_overlap_image(cmd, e->image)) {
+            overlaps_dc = true;
+            break;
+         }
+      }
+      if (overlaps_dc)
+         hk_flush_deferred_clears(cmd);
+   }
+
    hk_cmd_buffer_end_compute(cmd);
    hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_COMPUTE);
 
+   const bool saved_dc_retain = cmd->state.deferred_clear_compute_retain;
+   cmd->state.deferred_clear_compute_retain = true;
    struct hk_storage_batch batch = {0};
    bool emitted = false;
    for (unsigned pass = 0; pass < 2; ++pass) {
@@ -2681,6 +3005,7 @@ hk_g17p_storage_flush_dirty_compute(struct hk_cmd_buffer *cmd)
          }
       }
    }
+   cmd->state.deferred_clear_compute_retain = saved_dc_retain;
    util_dynarray_fini(&to_flush);
 
    if (emitted && cmd->current_cs.cs) {
@@ -3080,6 +3405,75 @@ entry_has_live_foreign_overlap_slice(
    return false;
 }
 
+static void
+subtract_live_foreign_slice(struct hk_device *dev,
+                            const struct hk_g17p_storage_dirty_entry *items,
+                            size_t count, const struct hk_queue *queue,
+                            const struct hk_g17p_storage_dirty_entry *uw,
+                            struct util_dynarray *rem)
+{
+   for (size_t j = 0; j < count && rem->size != 0; ++j) {
+      const struct hk_g17p_storage_dirty_entry *other = &items[j];
+      if (other->image != uw->image || other->producer_queue == queue ||
+          !entry_overlaps(other, uw))
+         continue;
+      if (entry_producer_retired(dev, other) ||
+          queue_observed_covers_producer(queue, other))
+         continue;
+      dynarray_subtract_range(rem, other, false, NULL, false);
+   }
+}
+
+static bool
+entry_overlaps_any_in(const struct hk_g17p_storage_dirty_entry *e,
+                      const struct util_dynarray *ranges)
+{
+   util_dynarray_foreach(ranges, struct hk_g17p_storage_dirty_entry, r) {
+      if (entry_overlaps(e, r))
+         return true;
+   }
+   return false;
+}
+
+static bool
+uncomp_writes_overlap_kinds(const struct hk_g17p_storage_dirty_entry *e,
+                            const struct util_dynarray *uncomp_writes,
+                            uint32_t *reset_mask_out,
+                            uint32_t *decomp_mask_out)
+{
+   bool any = false;
+   uint32_t reset_mask = 0u;
+   uint32_t decomp_mask = 0u;
+   const uint32_t e_end = (uint32_t)e->base_mip + e->mip_count;
+   util_dynarray_foreach(uncomp_writes, struct hk_g17p_storage_dirty_entry, r) {
+      uint32_t hit_mask = 0u;
+      if (entry_overlaps(e, r)) {
+         const uint32_t r_end = (uint32_t)r->base_mip + r->mip_count;
+         const uint32_t lo = MAX2((uint32_t)e->base_mip, (uint32_t)r->base_mip);
+         const uint32_t hi = MIN2(e_end, r_end);
+         if (lo < hi)
+            hit_mask = mip_range_bitmask(lo, hi - lo);
+         any = true;
+      } else if (e->image != r->image && e->va_lo < e->va_hi &&
+                 r->va_lo < r->va_hi && e->va_lo < r->va_hi &&
+                 r->va_lo < e->va_hi) {
+         hit_mask = mip_range_bitmask(e->base_mip, e->mip_count);
+         any = true;
+      } else {
+         continue;
+      }
+      if (r->reset_only)
+         reset_mask |= hit_mask;
+      else
+         decomp_mask |= hit_mask;
+   }
+   if (reset_mask_out)
+      *reset_mask_out = reset_mask;
+   if (decomp_mask_out)
+      *decomp_mask_out = decomp_mask;
+   return any;
+}
+
 static bool
 entry_blocked_by_foreign(struct hk_device *dev,
                          const struct hk_g17p_storage_dirty_entry *cur_items,
@@ -3111,18 +3505,56 @@ prep_covers_entry(const struct util_dynarray *prep,
    if (!prep || prep->size == 0)
       return false;
    util_dynarray_foreach(prep, struct hk_g17p_storage_dirty_entry, p) {
-      if (entry_covers(p, target))
+      if (entry_covers(p, target) && (!p->reset_only || target->reset_only))
          return true;
    }
    return false;
 }
 
+static void
+emit_uncomp_write_prep(struct util_dynarray *prep_out,
+                       const struct hk_g17p_storage_dirty_entry *uw)
+{
+   if (!uw->image ||
+       image_range_meta_uncomp_safe(uw->image, uw->base_mip, uw->mip_count,
+                                    uw->base_layer, uw->layer_count) ||
+       prep_covers_entry(prep_out, uw))
+      return;
+   struct hk_g17p_storage_dirty_entry prep_e = *uw;
+   prep_e.producer_queue = NULL;
+   prep_e.producer_point = 0;
+   prep_e.producer_submit_id = 0;
+   prep_e.reset_only = uw->reset_only;
+   prep_e.covered_by_intra_cb = false;
+   if (prep_out) {
+      if (!prep_e.reset_only) {
+         dynarray_subtract_range(prep_out, &prep_e, false, NULL,
+                                 true /* only_reset_only */);
+      }
+      dynarray_add_entry(prep_out, &prep_e);
+   }
+   uint32_t miss_mask = 0u;
+   for (uint32_t i = 0; i < uw->mip_count; ++i) {
+      const uint32_t lvl = uw->base_mip + i;
+      if (lvl < 32 &&
+          !image_range_meta_uncomp_safe(uw->image, lvl, 1, uw->base_layer,
+                                        uw->layer_count))
+         miss_mask |= BITFIELD_BIT(lvl);
+   }
+   image_note_skip_miss_mask(uw->image, miss_mask, uw->reset_only);
+   image_set_uncomp_mips(uw->image, uw->base_mip, uw->mip_count, uw->base_layer,
+                         uw->layer_count);
+}
+
 static bool
-entry_overlaps_any(const struct hk_g17p_storage_dirty_entry *e,
-                   const struct util_dynarray *ranges)
+entry_overlaps_or_va_alias_any(const struct hk_g17p_storage_dirty_entry *e,
+                               const struct util_dynarray *ranges)
 {
    util_dynarray_foreach(ranges, struct hk_g17p_storage_dirty_entry, r) {
       if (entry_overlaps(e, r))
+         return true;
+      if (e->image != r->image && e->va_lo < e->va_hi && r->va_lo < r->va_hi &&
+          e->va_lo < r->va_hi && r->va_lo < e->va_hi)
          return true;
    }
    return false;
@@ -3183,9 +3615,16 @@ hk_g17p_storage_dev_apply_cmd_state_full(
     * COLOR_ATTACHMENT->GENERAL at the start of this CB). */
    util_dynarray_foreach(&cmd_st->clean_before_storage,
                          struct hk_g17p_storage_dirty_entry, cl) {
+      const bool had_dev_dirty =
+         entry_overlaps_any_in(cl, &dev_st->dirty) ||
+         entry_overlaps_any_in(cl, &dev_st->dormant);
       dynarray_remove_range(&dev_st->dirty, cl, false);
       dynarray_remove_range(&dev_st->dormant, cl, false);
       if (cl->image) {
+         if (!had_dev_dirty &&
+             !cmd_dirty_overlaps(cmd_st, cl->image, cl->base_mip, cl->mip_count,
+                                 cl->base_layer, cl->layer_count))
+            image_clear_skip_miss(cl->image, cl->base_mip, cl->mip_count);
          image_set_uncomp_mips(cl->image, cl->base_mip, cl->mip_count,
                                cl->base_layer, cl->layer_count);
          if (!dev_dirty_contains_image(dev_st, cl->image))
@@ -3237,9 +3676,12 @@ hk_g17p_storage_dev_apply_cmd_state_full(
          const bool can_prep_foreign =
             !same_queue && (entry_producer_retired(dev, &e) ||
                             queue_observed_covers_producer(queue, &e));
+         uint32_t reset_miss_mask = 0u;
+         uint32_t decomp_miss_mask = 0u;
          const bool need_for_uncomp =
             has_uncomp_writes &&
-            entry_overlaps_any(&e, &cmd_st->uncomp_writes);
+            uncomp_writes_overlap_kinds(&e, &cmd_st->uncomp_writes,
+                                        &reset_miss_mask, &decomp_miss_mask);
          const bool want_flush =
             (same_queue || can_prep_foreign) &&
             ((cmd_st->uses_storage_shader && !entry_is_hidden(&e)) ||
@@ -3253,6 +3695,10 @@ hk_g17p_storage_dev_apply_cmd_state_full(
             if (prep_out)
                dynarray_add_entry(prep_out, &e);
             if (e.image) {
+               if (reset_miss_mask)
+                  image_note_skip_miss_mask(e.image, reset_miss_mask, true);
+               if (decomp_miss_mask)
+                  image_note_skip_miss_mask(e.image, decomp_miss_mask, false);
                image_set_uncomp_mips(e.image, e.base_mip, e.mip_count,
                                      e.base_layer, e.layer_count);
             }
@@ -3286,9 +3732,12 @@ hk_g17p_storage_dev_apply_cmd_state_full(
                             queue_observed_covers_producer(queue, &e));
          const bool need_for_buf =
             cmd_st->writes_buffer_mem && entry_has_buf_alias(&e);
+         uint32_t reset_miss_mask = 0u;
+         uint32_t decomp_miss_mask = 0u;
          const bool need_for_uncomp =
             has_uncomp_writes &&
-            entry_overlaps_any(&e, &cmd_st->uncomp_writes);
+            uncomp_writes_overlap_kinds(&e, &cmd_st->uncomp_writes,
+                                        &reset_miss_mask, &decomp_miss_mask);
          if ((same_queue || can_prep_foreign) &&
              (need_for_buf || need_for_uncomp) &&
              !entry_blocked_by_foreign(dev, items, out, i, count, &dev_st->dirty,
@@ -3296,6 +3745,10 @@ hk_g17p_storage_dev_apply_cmd_state_full(
             if (prep_out)
                dynarray_add_entry(prep_out, &e);
             if (e.image) {
+               if (reset_miss_mask)
+                  image_note_skip_miss_mask(e.image, reset_miss_mask, true);
+               if (decomp_miss_mask)
+                  image_note_skip_miss_mask(e.image, decomp_miss_mask, false);
                image_set_uncomp_mips(e.image, e.base_mip, e.mip_count,
                                      e.base_layer, e.layer_count);
             }
@@ -3313,29 +3766,49 @@ hk_g17p_storage_dev_apply_cmd_state_full(
       }
    }
 
-   /* 3a. Submit-time verification for uncompressed writes / skipped UNDEFINED
-    * resets on demoted images: if any mip is not proven tile_uncompressed at
-    * submit time (e.g. invalidated by an alias bind or aborted prior CB) and
-    * wasn't already covered by a full decompress in prep_out, emit a
-    * reset_only prep before this CB executes. */
+   /* 3a. Submit-time verification for uncompressed writes / skipped clean
+    * barriers: if any mip/layer is not proven tile_uncompressed at submit time
+    * (e.g. invalidated by an alias/buffer bind, compressed render, or aborted
+    * prior CB) and wasn't already covered by a sufficient prep in prep_out,
+    * emit a prep before this CB executes, preserving uw->reset_only (true for
+    * skipped UNDEFINED / uncompressed overwrites, false for skipped GENERAL
+    * decompresses so live compressed pixels are decompressed rather than
+    * discarded) and live foreign-queue isolation. */
    if (has_uncomp_writes) {
+      const struct hk_g17p_storage_dirty_entry *dirty_items = dev_st->dirty.data;
+      const size_t dirty_count = util_dynarray_num_elements(
+         &dev_st->dirty, struct hk_g17p_storage_dirty_entry);
+      const struct hk_g17p_storage_dirty_entry *dorm_items =
+         dev_st->dormant.data;
+      const size_t dorm_count = util_dynarray_num_elements(
+         &dev_st->dormant, struct hk_g17p_storage_dirty_entry);
       util_dynarray_foreach(&cmd_st->uncomp_writes,
                             struct hk_g17p_storage_dirty_entry, uw) {
          if (!uw->image ||
              image_range_meta_uncomp_safe(uw->image, uw->base_mip,
-                                          uw->mip_count) ||
+                                          uw->mip_count, uw->base_layer,
+                                          uw->layer_count) ||
              prep_covers_entry(prep_out, uw))
             continue;
-         struct hk_g17p_storage_dirty_entry reset_e = *uw;
-         reset_e.producer_queue = NULL;
-         reset_e.producer_point = 0;
-         reset_e.producer_submit_id = 0;
-         reset_e.reset_only = true;
-         reset_e.covered_by_intra_cb = false;
-         if (prep_out)
-            dynarray_add_entry(prep_out, &reset_e);
-         image_set_uncomp_mips(uw->image, uw->base_mip, uw->mip_count,
-                               uw->base_layer, uw->layer_count);
+         if (entry_has_live_foreign_overlap_slice(dev, dirty_items, 0,
+                                                  dirty_count, queue, uw) ||
+             entry_has_live_foreign_overlap_slice(dev, dorm_items, 0,
+                                                  dorm_count, queue, uw)) {
+            struct util_dynarray rem = UTIL_DYNARRAY_INIT;
+            util_dynarray_append_typed(&rem, struct hk_g17p_storage_dirty_entry,
+                                       *uw);
+            subtract_live_foreign_slice(dev, dirty_items, dirty_count, queue,
+                                        uw, &rem);
+            subtract_live_foreign_slice(dev, dorm_items, dorm_count, queue, uw,
+                                        &rem);
+            util_dynarray_foreach(&rem, struct hk_g17p_storage_dirty_entry,
+                                  piece) {
+               emit_uncomp_write_prep(prep_out, piece);
+            }
+            util_dynarray_fini(&rem);
+            continue;
+         }
+         emit_uncomp_write_prep(prep_out, uw);
       }
    }
 
@@ -3356,12 +3829,11 @@ hk_g17p_storage_dev_apply_cmd_state_full(
       if (__atomic_load_n(&ic->entry.image->g17p_storage_view_created,
                           __ATOMIC_SEQ_CST) == 0)
          continue;
-      const bool demoted =
-         __atomic_load_n(&ic->entry.image->g17p_storage_demoted,
-                         __ATOMIC_ACQUIRE) != 0;
-      if (demoted && ic->entry.reset_only &&
+      if (ic->entry.reset_only &&
           image_range_meta_uncomp_safe(ic->entry.image, ic->entry.base_mip,
-                                       ic->entry.mip_count))
+                                       ic->entry.mip_count,
+                                       ic->entry.base_layer,
+                                       ic->entry.layer_count))
          continue;
       if (ic->after_cs == NULL) {
          if (prep_out)
@@ -3391,9 +3863,18 @@ hk_g17p_storage_dev_apply_cmd_state_full(
 
    util_dynarray_foreach(&cmd_st->clean_after,
                          struct hk_g17p_storage_dirty_entry, cl) {
+      const bool had_dev_dirty =
+         entry_overlaps_any_in(cl, &dev_st->dirty) ||
+         entry_overlaps_any_in(cl, &dev_st->dormant);
       dynarray_remove_range(&dev_st->dirty, cl, false);
       dynarray_remove_range(&dev_st->dormant, cl, false);
       if (cl->image) {
+         if (!had_dev_dirty &&
+             !entry_overlaps_any_in(cl, &cmd_st->clean_before_storage) &&
+             !entry_overlaps_any_in(cl, &cmd_st->uncomp_writes) &&
+             !cmd_dirty_overlaps(cmd_st, cl->image, cl->base_mip, cl->mip_count,
+                                 cl->base_layer, cl->layer_count))
+            image_clear_skip_miss(cl->image, cl->base_mip, cl->mip_count);
          image_set_uncomp_mips(cl->image, cl->base_mip, cl->mip_count,
                                cl->base_layer, cl->layer_count);
          if (!dev_dirty_contains_image(dev_st, cl->image))
@@ -3446,7 +3927,8 @@ hk_g17p_storage_dev_apply_cmd_state_full(
       dynarray_set_layout_hidden(&dev_st->dirty, &tagged, tagged.layout_hidden);
       dynarray_add_entry(&dev_st->dirty, &tagged);
       if (d->image) {
-         image_clear_uncomp_mips(d->image, d->base_mip, d->mip_count);
+         image_clear_uncomp_mips(d->image, d->base_mip, d->mip_count,
+                                 d->base_layer, d->layer_count);
          p_atomic_set(&d->image->g17p_storage_dev_dirty, 1);
       }
    }
@@ -3479,20 +3961,20 @@ hk_g17p_storage_dev_apply_cmd_state_full(
                        __ATOMIC_SEQ_CST);
       if (__atomic_load_n(&d->image->g17p_storage_view_created,
                           __ATOMIC_SEQ_CST) != 0) {
-         const bool demoted =
-            __atomic_load_n(&d->image->g17p_storage_demoted,
-                            __ATOMIC_ACQUIRE) != 0;
          const bool skip_reset =
-            demoted && tagged.reset_only &&
-            image_range_meta_uncomp_safe(d->image, d->base_mip, d->mip_count);
+            tagged.reset_only &&
+            image_range_meta_uncomp_safe(d->image, d->base_mip, d->mip_count,
+                                         d->base_layer, d->layer_count);
          if (!skip_reset) {
-            image_clear_uncomp_mips(d->image, d->base_mip, d->mip_count);
+            image_clear_uncomp_mips(d->image, d->base_mip, d->mip_count,
+                                    d->base_layer, d->layer_count);
             dev_supersede_overlapping(dev, dev_st, queue, &tagged, true);
             dynarray_add_entry(&dev_st->dirty, &tagged);
             p_atomic_set(&d->image->g17p_storage_dev_dirty, 1);
          }
       } else {
-         image_clear_uncomp_mips(d->image, d->base_mip, d->mip_count);
+         image_clear_uncomp_mips(d->image, d->base_mip, d->mip_count,
+                                 d->base_layer, d->layer_count);
          dev_supersede_overlapping(dev, dev_st, queue, &tagged, false);
          dynarray_add_entry(&dev_st->dormant, &tagged);
       }
@@ -3777,11 +4259,13 @@ acquire_prep_slot(struct hk_device *dev, struct hk_queue *queue,
       for (size_t i = 0; i < n_slots; ++i) {
          if (slots[i].done_point <= done) {
             slots[i].done_point = UINT64_MAX;
-            VkResult res = disp->ResetCommandBuffer(slots[i].vk_cb, 0);
-            if (res != VK_SUCCESS) {
-               slots[i].done_point = 0;
-               return res;
-            }
+            /* The GPU is done with it, and the runtime never queues it: it
+             * only goes into the submission that is being built here. A reset
+             * through the API would wait until no queue of the application
+             * flushes its parked submissions, and this can be called from
+             * such a flush (vk_queue_flush_deferred()). */
+            hk_reset_cmd_buffer_quiesced(
+               hk_cmd_buffer_from_handle(slots[i].vk_cb), 0, false);
             *slot_idx_out = (uint32_t)i;
             *vk_cb_out = slots[i].vk_cb;
             return VK_SUCCESS;
@@ -3838,6 +4322,8 @@ record_prep_cb(struct hk_device *dev, VkCommandBuffer vk_cb,
       return res;
 
    VK_FROM_HANDLE(hk_cmd_buffer, cmd, vk_cb);
+   /* Begun inside hk_queue_submit(), after its loss check. */
+   cmd->recorded_while_lost = false;
    hk_sync_barrier(cmd, HK_SYNC_ALL, HK_SYNC_COMPUTE);
 
    /* Always execute full decompresses (!reset_only) before metadata-only
@@ -3901,7 +4387,8 @@ cmd_has_g17p_storage_state(const struct hk_g17p_storage_cmd_state *st,
                             struct hk_g17p_storage_dirty_entry, uw) {
          if (uw->image &&
              !image_range_meta_uncomp_safe(uw->image, uw->base_mip,
-                                           uw->mip_count))
+                                           uw->mip_count, uw->base_layer,
+                                           uw->layer_count))
             return true;
       }
    }
@@ -4051,8 +4538,11 @@ build_intra_cb_slice(struct hk_cmd_buffer *slice, struct hk_cs *cs_buf,
                                    is_last, !is_last, NULL, NULL, &n_cs))
       return false;
 
-   for (unsigned j = 0; j < n_cs; ++j)
-      cs_buf[j].zclear.start_from_value = false;
+   for (unsigned j = 0; j < n_cs; ++j) {
+      cs_buf[j].zclear.depth.start_from_value = false;
+      cs_buf[j].zclear.stencil.start_from_value = false;
+      cs_buf[j].cclear = NULL;
+   }
 
    slice->uses_heap = source->uses_heap;
    slice->sync.heap_pass = source->sync.heap_pass;
@@ -4220,7 +4710,8 @@ hk_g17p_storage_submit_prepare(struct hk_device *dev, struct hk_queue *queue,
                tagged.producer_submit_id = submit_id;
                tagged.covered_by_intra_cb = false;
                image_clear_uncomp_mips(tagged.image, tagged.base_mip,
-                                       tagged.mip_count);
+                                       tagged.mip_count, tagged.base_layer,
+                                       tagged.layer_count);
                dev_supersede_overlapping(dev, dev_st, queue, &tagged, true);
                dynarray_add_entry(&dev_st->dirty, &tagged);
                p_atomic_set(&tagged.image->g17p_storage_dev_dirty, 1);
@@ -4624,7 +5115,9 @@ hk_g17p_storage_submit_retire(struct hk_device *dev, struct hk_queue *queue,
                      } else {
                         image_clear_uncomp_mips(prepped[k].image,
                                                 prepped[k].base_mip,
-                                                prepped[k].mip_count);
+                                                prepped[k].mip_count,
+                                                prepped[k].base_layer,
+                                                prepped[k].layer_count);
                         if (!prepped[k].skip_restore) {
                            struct hk_g17p_storage_dirty_entry restored =
                               prepped[k];

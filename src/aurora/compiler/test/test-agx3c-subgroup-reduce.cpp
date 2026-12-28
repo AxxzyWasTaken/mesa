@@ -2514,10 +2514,12 @@ class workgroup_sim {
  public:
    workgroup_sim(nir_shader *shader, const std::vector<uint32_t> &in)
        : nir(shader), impl(nir_shader_get_entrypoint(shader)), input(in),
-         output(16), shared(16384, 0xdeadbeef)
+         shared(16384, 0xdeadbeef)
    {
       const uint16_t *wg = nir->info.workgroup_size;
       invocations = wg[0] * wg[1] * wg[2];
+      output.resize(MAX2(16u, invocations * 4u));
+      last_pred.resize(invocations, nullptr);
       nir_index_ssa_defs(impl);
       values.resize(impl->ssa_alloc);
    }
@@ -2624,11 +2626,38 @@ class workgroup_sim {
          exec_list(&nif->then_list, first, taken);
       if (mask & ~taken)
          exec_list(&nif->else_list, first, mask & ~taken);
+      nir_block *then_last = nir_if_last_then_block(nif);
+      nir_block *else_last = nir_if_last_else_block(nif);
+      u_foreach_bit(l, mask)
+         last_pred[first + l] =
+            (taken & BITFIELD_BIT(l)) ? then_last : else_last;
    }
 
    void exec(nir_instr *instr, unsigned first, uint32_t mask)
    {
       switch (instr->type) {
+      case nir_instr_type_undef: {
+         nir_undef_instr *u = nir_instr_as_undef(instr);
+         u_foreach_bit(l, mask) {
+            for (unsigned c = 0; c < u->def.num_components; c++)
+               write(&u->def, c, first + l, 0);
+         }
+         break;
+      }
+      case nir_instr_type_phi: {
+         nir_phi_instr *phi = nir_instr_as_phi(instr);
+         u_foreach_bit(l, mask) {
+            nir_foreach_phi_src(ps, phi) {
+               if (ps->pred == last_pred[first + l]) {
+                  for (unsigned c = 0; c < phi->def.num_components; c++)
+                     value(&phi->def, c, first + l) =
+                        value(ps->src.ssa, c, first + l);
+                  break;
+               }
+            }
+         }
+         break;
+      }
       case nir_instr_type_load_const: {
          nir_load_const_instr *lc = nir_instr_as_load_const(instr);
          u_foreach_bit(l, mask) {
@@ -2677,12 +2706,29 @@ class workgroup_sim {
          exec_reduce(intr, first, mask);
          return;
       }
+      if (intr->intrinsic == nir_intrinsic_shuffle_xor) {
+         u_foreach_bit(l, mask) {
+            const unsigned src_lane =
+               first + (l ^ (unsigned)read(intr->src[1], 0, first + l));
+            for (unsigned c = 0; c < intr->def.num_components; c++)
+               value(&intr->def, c, first + l) =
+                  value(intr->src[0].ssa, c, src_lane);
+         }
+         return;
+      }
 
       u_foreach_bit(l, mask) {
          const unsigned lane = first + l;
          switch (intr->intrinsic) {
          case nir_intrinsic_barrier:
             break;
+         case nir_intrinsic_load_local_invocation_id: {
+            const uint16_t *wg = nir->info.workgroup_size;
+            write(&intr->def, 0, lane, lane % wg[0]);
+            write(&intr->def, 1, lane, (lane / wg[0]) % wg[1]);
+            write(&intr->def, 2, lane, lane / (wg[0] * wg[1]));
+            break;
+         }
          case nir_intrinsic_load_local_invocation_index:
             write(&intr->def, 0, lane, lane);
             break;
@@ -2704,8 +2750,10 @@ class workgroup_sim {
             }
             break;
          case nir_intrinsic_store_global:
-            word(output, read(intr->src[1], 0, lane) - SIM_OUTPUT) =
-               read(intr->src[0], 0, lane);
+            for (unsigned c = 0; c < intr->src[0].ssa->num_components; c++) {
+               word(output, read(intr->src[1], 0, lane) - SIM_OUTPUT + c * 4) =
+                  read(intr->src[0], c, lane);
+            }
             break;
          case nir_intrinsic_load_shared:
             for (unsigned c = 0; c < intr->def.num_components; c++) {
@@ -2715,8 +2763,10 @@ class workgroup_sim {
             }
             break;
          case nir_intrinsic_store_shared:
-            word(shared, shared_byte(intr, intr->src[1], lane)) =
-               read(intr->src[0], 0, lane);
+            for (unsigned c = 0; c < intr->src[0].ssa->num_components; c++) {
+               word(shared, shared_byte(intr, intr->src[1], lane) + c * 4) =
+                  read(intr->src[0], c, lane);
+            }
             break;
          default:
             ADD_FAILURE() << "unexpected intrinsic "
@@ -2732,6 +2782,7 @@ class workgroup_sim {
    nir_function_impl *impl;
    std::vector<uint32_t> input, output, shared;
    std::vector<std::vector<nir_const_value>> values;
+   std::vector<const nir_block *> last_pred;
    unsigned invocations;
 };
 
@@ -3558,6 +3609,678 @@ TEST(Agx3cSubgroupReduce, OneDOnZAxisAndTransposed2DRejected)
          EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), 1u);
       else
          EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), 0u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(Agx3cSubgroupReduce, MultiSubgroupTreeCollapseBitExactAndBarrierReduction)
+{
+   for (unsigned wg : {128u, 256u, 512u, 1024u}) {
+      SCOPED_TRACE(wg);
+      std::vector<uint32_t> in(wg * 3);
+      for (unsigned i = 0; i < wg; i++) {
+         /* Non-associative IEEE-754 floats (large cancellations + tiny values)
+          * to catch any change in pairwise reduction order. */
+         float fx = (i % 7 == 0)   ? 1e16f
+                    : (i % 7 == 3) ? -1e16f
+                                   : ((float)((int)(i * 19u % 97u) - 48) * 0.125f);
+         float fy = ((float)(i + 1) * 1.375f) * ((i & 1) ? -1.0f : 1.0f);
+         uint32_t ux, uy;
+         memcpy(&ux, &fx, sizeof(ux));
+         memcpy(&uy, &fy, sizeof(uy));
+         in[i * 3 + 0] = ux;
+         in[i * 3 + 1] = uy;
+         in[i * 3 + 2] = i * 2654435761u + 17u;
+      }
+
+      nir_builder b = build_tree_reduction(wg, false, false, false, false, true);
+      const std::vector<uint32_t> ref = workgroup_sim(b.shader, in).run();
+
+      EXPECT_TRUE(agx_nir_opt_shared_tree_reduce(b.shader));
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "multi-subgroup tree reduce");
+
+      /* All log2(wg) + 1 barriers collapse to 1 cross-subgroup WG barrier. */
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_barrier), 1u);
+      /* Two native integer reductions (per-subgroup + cross-subgroup). */
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), 2u);
+      /* Vec2 float intra-subgroup tail = 2 * 5 = 10 shuffle_xor. */
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shuffle_xor), 10u);
+
+      /* Every fadd preserves nir_fp_exact. */
+      unsigned exact_fadds = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_fadd) {
+               EXPECT_EQ(nir_instr_as_alu(instr)->fp_math_ctrl, nir_fp_exact);
+               exact_fadds++;
+            }
+         }
+      }
+      EXPECT_GT(exact_fadds, 10u);
+
+      const std::vector<uint32_t> got = workgroup_sim(b.shader, in).run();
+      EXPECT_EQ(got[0], ref[0]);
+      EXPECT_EQ(got[1], ref[1]);
+      EXPECT_EQ(got[2], ref[2]);
+      ralloc_free(b.shader);
+   }
+}
+
+static nir_builder
+build_int_only_tree_reduction(unsigned wg, bool subgroup_only_bar,
+                              bool use_prod_if, unsigned prod_bound)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "int-tree-reduce");
+   b.shader->info.internal = false;
+   b.shader->info.workgroup_size[0] = wg;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = prod_bound * 4;
+
+   nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *in_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *v = nir_load_global(
+      &b, 1, 32, nir_iadd(&b, in_addr, nir_u2u64(&b, nir_ishl_imm(&b, tid, 2))),
+      .align_mul = 4);
+   nir_def *off = nir_ishl_imm(&b, tid, 2);
+
+   if (use_prod_if)
+      nir_push_if(&b, nir_ult_imm(&b, tid, prod_bound));
+   nir_store_shared(&b, v, off, .base = 0, .write_mask = 0x1, .align_mul = 4);
+   if (use_prod_if)
+      nir_pop_if(&b, NULL);
+
+   if (subgroup_only_bar) {
+      nir_barrier(&b, .execution_scope = SCOPE_SUBGROUP,
+                  .memory_scope = SCOPE_SUBGROUP,
+                  .memory_semantics = NIR_MEMORY_ACQ_REL,
+                  .memory_modes = nir_var_mem_shared);
+   } else {
+      emit_shared_barrier(&b);
+   }
+
+   for (unsigned stride = prod_bound / 2; stride >= 1; stride >>= 1) {
+      nir_def *cond = (stride == 1) ? nir_ieq_imm(&b, tid, 0)
+                                    : nir_ult_imm(&b, tid, stride);
+      nir_push_if(&b, cond);
+      nir_def *lo_off = (stride == 1) ? nir_imm_int(&b, 0) : off;
+      nir_def *hi_off = (stride == 1) ? nir_imm_int(&b, 4)
+                                      : nir_iadd_imm(&b, off, stride * 4);
+      nir_def *lo = nir_load_shared(&b, 1, 32, lo_off, .base = 0, .align_mul = 4);
+      nir_def *hi = nir_load_shared(&b, 1, 32, hi_off, .base = 0, .align_mul = 4);
+      nir_store_shared(&b, nir_iadd(&b, lo, hi), lo_off, .base = 0,
+                       .write_mask = 0x1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      emit_shared_barrier(&b);
+   }
+
+   nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+   nir_def *res =
+      nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0), .base = 0, .align_mul = 4);
+   nir_store_global(&b, res, out_addr, .align_mul = 4);
+   nir_pop_if(&b, NULL);
+   return b;
+}
+
+TEST(Agx3cSubgroupReduce, MultiSubgroupIntOnlyCompactsSharedSizeAndCompilesAcrossISAs)
+{
+   std::vector<uint32_t> in(256);
+   for (unsigned i = 0; i < 256; i++)
+      in[i] = i * 37u + 13u;
+
+   nir_builder b = build_int_only_tree_reduction(256, false, false, 256);
+   const std::vector<uint32_t> ref = workgroup_sim(b.shader, in).run();
+
+   EXPECT_TRUE(agx_nir_opt_shared_tree_reduce(b.shader));
+   NIR_PASS(_, b.shader, nir_opt_dce);
+   nir_validate_shader(b.shader, "wg256 int hierarchical reduce");
+
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_barrier), 1u);
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), 2u);
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_store_shared), 1u);
+   EXPECT_EQ(count_intr(b.shader, nir_intrinsic_load_shared), 1u);
+   /* 8 subgroups * 4 bytes = 32 bytes (down from 1024 bytes). */
+   EXPECT_EQ(b.shader->info.shared_size, 32u);
+
+   const std::vector<uint32_t> got = workgroup_sim(b.shader, in).run();
+   EXPECT_EQ(got[0], ref[0]);
+   ralloc_free(b.shader);
+
+   /* End-to-end compile across AGX3B, AGX3C, and AGX3D. */
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      SCOPED_TRACE(chip);
+      nir_builder e2e = build_int_only_tree_reduction(256, false, false, 256);
+      const enum agx_isa_encoding isa = agx_chip_isa_encoding(chip);
+      if (isa == AGX_ISA_ENCODING_AGX3B)
+         agx_preprocess_nir_native(e2e.shader, chip);
+      else if (isa == AGX_ISA_ENCODING_AGX3C)
+         agx_preprocess_nir_m5_chip(e2e.shader, chip);
+      else
+         agx_preprocess_nir_g18g(e2e.shader);
+
+      struct agx_shader_key key = {};
+      agx_device_key_set_target(&key.dev, chip);
+      key.reserved_preamble = 16;
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(e2e.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_LE(part.info.local_size, 32u);
+      EXPECT_EQ(count_mnemonic(&part, isa, "sRediadd"), 2u);
+      free(part.binary);
+      ralloc_free(e2e.shader);
+   }
+}
+
+TEST(Agx3cSubgroupReduce, MultiSubgroupAllLanesSlot0ProdIfDerefAndNegativeSafety)
+{
+   /* All lanes read slot 0 (wg = 128): preserves slot-0 publish + trailing barrier. */
+   {
+      std::vector<uint32_t> in(128 * 3);
+      for (unsigned i = 0; i < 128; i++) {
+         float f = (float)(i + 1) * 0.5f;
+         uint32_t u;
+         memcpy(&u, &f, sizeof(u));
+         in[i * 3 + 0] = u;
+         in[i * 3 + 1] = u;
+         in[i * 3 + 2] = i + 1;
+      }
+      nir_builder b = build_tree_reduction(128, false, false, true, false, true);
+      const std::vector<uint32_t> ref = workgroup_sim(b.shader, in).run();
+      EXPECT_TRUE(agx_nir_opt_shared_tree_reduce(b.shader));
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "wg128 all lanes slot 0");
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_barrier), 2u);
+      const std::vector<uint32_t> got = workgroup_sim(b.shader, in).run();
+      for (unsigned lane = 0; lane < 128; lane++) {
+         EXPECT_EQ(got[lane * 3 + 0], ref[lane * 3 + 0]);
+         EXPECT_EQ(got[lane * 3 + 1], ref[lane * 3 + 1]);
+         EXPECT_EQ(got[lane * 3 + 2], ref[lane * 3 + 2]);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* prod_if (if (tid < 128) inside wg=256): collapses to 1 barrier + 2 reduces. */
+   {
+      std::vector<uint32_t> in(256);
+      for (unsigned i = 0; i < 256; i++)
+         in[i] = i * 11u + 3u;
+      nir_builder b = build_int_only_tree_reduction(256, false, true, 128);
+      const std::vector<uint32_t> ref = workgroup_sim(b.shader, in).run();
+      EXPECT_TRUE(agx_nir_opt_shared_tree_reduce(b.shader));
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "wg256 prod_if 128");
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_barrier), 1u);
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), 2u);
+      const std::vector<uint32_t> got = workgroup_sim(b.shader, in).run();
+      EXPECT_EQ(got[0], ref[0]);
+      ralloc_free(b.shader);
+   }
+
+   /* Negative: cross-subgroup step barrier with only SCOPE_SUBGROUP refuses
+    * multi-subgroup collapse (only the intra-subgroup tid<32 tail can lower,
+    * keeping the cross-subgroup barriers and 1 reduce instead of 2). */
+   {
+      nir_builder b = build_int_only_tree_reduction(128, true, false, 128);
+      agx_nir_opt_shared_tree_reduce(b.shader);
+      nir_validate_shader(b.shader, "subgroup-only barrier negative");
+      EXPECT_GE(count_intr(b.shader, nir_intrinsic_barrier), 2u);
+      EXPECT_LE(count_intr(b.shader, nir_intrinsic_reduce), 1u);
+      ralloc_free(b.shader);
+   }
+
+   /* Negative: live intermediate slot read in wg=128 refused. */
+   {
+      nir_builder b = build_tree_reduction(128, true, false, false, false, false);
+      EXPECT_FALSE(agx_nir_opt_shared_tree_reduce(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* deref_mode (agx_nir_opt_shared_var_tree_reduce) on wg=128. */
+   glsl_type_singleton_init_or_ref();
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "shared-var-wg128");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 128;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_variable *arr = nir_variable_create(
+         b.shader, nir_var_mem_shared,
+         glsl_array_type(glsl_uint_type(), 128, 0), "s_sum");
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+      nir_deref_instr *w0 =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, arr), tid);
+      nir_store_deref(&b, w0, nir_iadd_imm(&b, tid, 1), 0x1);
+      emit_shared_barrier(&b);
+
+      for (unsigned stride = 64; stride >= 1; stride >>= 1) {
+         nir_def *cond = (stride == 1) ? nir_ieq_imm(&b, tid, 0)
+                                       : nir_ult_imm(&b, tid, stride);
+         nir_push_if(&b, cond);
+         nir_deref_instr *v = nir_build_deref_var(&b, arr);
+         nir_deref_instr *d_lo = nir_build_deref_array(&b, v, tid);
+         nir_deref_instr *d_hi =
+            nir_build_deref_array(&b, v, nir_iadd_imm(&b, tid, stride));
+         nir_store_deref(&b, d_lo,
+                         nir_iadd(&b, nir_load_deref(&b, d_lo),
+                                  nir_load_deref(&b, d_hi)),
+                         0x1);
+         nir_pop_if(&b, NULL);
+         emit_shared_barrier(&b);
+      }
+
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+      nir_deref_instr *d0 =
+         nir_build_deref_array_imm(&b, nir_build_deref_var(&b, arr), 0);
+      nir_store_global(&b, nir_load_deref(&b, d0), out_addr, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_TRUE(agx_nir_opt_shared_var_tree_reduce(b.shader));
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "shared var wg128");
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_barrier), 1u);
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), 2u);
+      ralloc_free(b.shader);
+   }
+   glsl_type_singleton_decref();
+}
+
+TEST(Agx3cSubgroupReduce, Agx2IntOnlyTreeReduce)
+{
+   /* 1. AGX2 integer-only mode lowers full-subgroup integer reductions
+    *    (wg=32 and wg=256) using nir_intrinsic_reduce only (zero shuffle_xor)
+    *    and compiles cleanly end-to-end on AGX2 (G13G) and AGX3D (G18G). */
+   for (unsigned wg : {32u, 256u}) {
+      nir_builder b = build_int_only_tree_reduction(wg, false, false, wg);
+      EXPECT_TRUE(agx_nir_opt_shared_tree_reduce_int(b.shader));
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "agx2 int-only tree reduce");
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shuffle_xor), 0u);
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), wg == 32u ? 1u : 2u);
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_barrier), wg == 32u ? 0u : 1u);
+
+      for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G18G}) {
+         SCOPED_TRACE(chip);
+         nir_shader *clone = nir_shader_clone(NULL, b.shader);
+         if (chip == AGX_CHIP_G18G)
+            agx_preprocess_nir_g18g(clone);
+         else
+            agx_preprocess_nir(clone);
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.reserved_preamble = 16;
+         key.has_scratch = true;
+         struct agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(clone, &key, &part));
+         ASSERT_NE(part.binary, nullptr);
+         EXPECT_EQ(part.info.ra_spill_ops, 0u);
+         free(part.binary);
+         ralloc_free(clone);
+      }
+      ralloc_free(b.shader);
+   }
+
+   /* 2. Negative: AGX2 integer-only mode refuses float reductions (wg=32 and
+    *    wg=128) and partial-subgroup integer reductions (wg=32 with only
+    *    tid < 16 active), never emitting nir_shuffle_xor. */
+   for (unsigned wg : {32u, 128u}) {
+      nir_builder b = build_tree_reduction(wg, false, false, false, false, false);
+      EXPECT_FALSE(agx_nir_opt_shared_tree_reduce_int(b.shader));
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shuffle_xor), 0u);
+      ralloc_free(b.shader);
+   }
+   {
+      nir_builder b = build_int_only_tree_reduction(32, false, true, 16);
+      EXPECT_FALSE(agx_nir_opt_shared_tree_reduce_int(b.shader));
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shuffle_xor), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* 3. deref_mode integer-only mode (agx_nir_opt_shared_var_tree_reduce_int)
+    *    lowers wg=128 integer reductions with zero shuffle_xor and refuses
+    *    float reductions. */
+   glsl_type_singleton_init_or_ref();
+   for (bool is_float : {false, true}) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options,
+         is_float ? "agx2-shared-var-f32" : "agx2-shared-var-u32");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 128;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_variable *arr = nir_variable_create(
+         b.shader, nir_var_mem_shared,
+         glsl_array_type(is_float ? glsl_float_type() : glsl_uint_type(), 128, 0),
+         "s_val");
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+
+      nir_deref_instr *w0 =
+         nir_build_deref_array(&b, nir_build_deref_var(&b, arr), tid);
+      nir_def *init = is_float ? nir_u2f32(&b, tid) : nir_iadd_imm(&b, tid, 1);
+      nir_store_deref(&b, w0, init, 0x1);
+      emit_shared_barrier(&b);
+
+      for (unsigned stride = 64; stride >= 1; stride >>= 1) {
+         nir_def *cond = (stride == 1) ? nir_ieq_imm(&b, tid, 0)
+                                       : nir_ult_imm(&b, tid, stride);
+         nir_push_if(&b, cond);
+         nir_deref_instr *v = nir_build_deref_var(&b, arr);
+         nir_deref_instr *d_lo = nir_build_deref_array(&b, v, tid);
+         nir_deref_instr *d_hi =
+            nir_build_deref_array(&b, v, nir_iadd_imm(&b, tid, stride));
+         nir_def *lo = nir_load_deref(&b, d_lo);
+         nir_def *hi = nir_load_deref(&b, d_hi);
+         nir_store_deref(&b, d_lo,
+                         is_float ? nir_fadd(&b, lo, hi) : nir_iadd(&b, lo, hi),
+                         0x1);
+         nir_pop_if(&b, NULL);
+         emit_shared_barrier(&b);
+      }
+
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+      nir_deref_instr *d0 =
+         nir_build_deref_array_imm(&b, nir_build_deref_var(&b, arr), 0);
+      nir_store_global(&b, nir_load_deref(&b, d0), out_addr, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      EXPECT_EQ(agx_nir_opt_shared_var_tree_reduce_int(b.shader), !is_float);
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shuffle_xor), 0u);
+      if (!is_float) {
+         NIR_PASS(_, b.shader, nir_opt_dce);
+         nir_validate_shader(b.shader, "agx2 shared var u32 wg128");
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_barrier), 1u);
+         EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), 2u);
+      }
+      ralloc_free(b.shader);
+   }
+   glsl_type_singleton_decref();
+}
+
+/* Multi-block `prod_if` (`if (tid < 32)` containing nested control flow before
+ * the tail shared store, as in GTAO_Main): collapses the 5-step shared tree
+ * reduction in both `shared_var` (deref) mode and flat shared mode, preserves
+ * bit-exact workgroup simulation across all 64 lanes, and compiles cleanly on
+ * AGX3B (G16G) with zero spills. */
+TEST(Agx3cSubgroupReduce, MultiBlockProdIfSharedVarAndBitExactTreeReduce)
+{
+   /* 1. Deref mode (`agx_nir_opt_shared_var_tree_reduce`) with separate
+    *    dynamically-indexed shared array and nested `if` inside `prod_if`. */
+   glsl_type_singleton_init_or_ref();
+   {
+      auto build_gtaomain_like = []() {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "multiblock-prod-if-var");
+         b.shader->info.internal = false;
+         b.shader->info.workgroup_size[0] = 8;
+         b.shader->info.workgroup_size[1] = 8;
+         b.shader->info.workgroup_size[2] = 1;
+
+         nir_variable *other = nir_variable_create(
+            b.shader, nir_var_mem_shared,
+            glsl_array_type(glsl_float_type(), 64, 0), "g_other");
+         nir_variable *mover = nir_variable_create(
+            b.shader, nir_var_mem_shared,
+            glsl_array_type(glsl_vec4_type(), 32, 0), "g_mover");
+
+         nir_def *lid = nir_load_local_invocation_id(&b);
+         nir_def *tid = nir_iadd(&b, nir_ishl_imm(&b, nir_channel(&b, lid, 1), 3),
+                                 nir_channel(&b, lid, 0));
+         nir_def *in_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+         nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 4);
+         nir_def *dyn_idx = nir_load_preamble(&b, 1, 32, .base = 8);
+
+         nir_def *v = nir_load_global(
+            &b, 4, 32,
+            nir_iadd(&b, in_addr, nir_u2u64(&b, nir_ishl_imm(&b, tid, 4))),
+            .align_mul = 16);
+
+         nir_deref_instr *other_w =
+            nir_build_deref_array(&b, nir_build_deref_var(&b, other), tid);
+         nir_store_deref(&b, other_w, nir_channel(&b, v, 0), 0x1);
+
+         /* Multi-block `prod_if`: nested `if` computes per-lane value before
+          * the tail block stores to `mover[tid]`. */
+         nir_push_if(&b, nir_ult_imm(&b, tid, 32));
+         nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, tid, 1), 0));
+         nir_def *scaled = nir_fmul_imm(&b, v, 2.0);
+         nir_push_else(&b, NULL);
+         nir_def *shifted = nir_fadd_imm(&b, v, 0.5);
+         nir_pop_if(&b, NULL);
+         nir_def *sel = nir_if_phi(&b, scaled, shifted);
+         nir_deref_instr *m_w =
+            nir_build_deref_array(&b, nir_build_deref_var(&b, mover), tid);
+         nir_store_deref(&b, m_w, sel, 0xf);
+         nir_pop_if(&b, NULL);
+         emit_shared_barrier(&b);
+
+         for (unsigned stride = 16; stride >= 1; stride >>= 1) {
+            nir_def *cond = (stride == 1) ? nir_ieq_imm(&b, tid, 0)
+                                          : nir_ult_imm(&b, tid, stride);
+            nir_push_if(&b, cond);
+            nir_deref_instr *m_var = nir_build_deref_var(&b, mover);
+            nir_deref_instr *d_hi = nir_build_deref_array(
+               &b, m_var, nir_iadd_imm(&b, tid, stride));
+            nir_deref_instr *d_lo = nir_build_deref_array(&b, m_var, tid);
+            nir_def *hi = nir_load_deref(&b, d_hi);
+            nir_def *lo = nir_load_deref(&b, d_lo);
+            nir_def *rx = nir_fadd(&b, nir_channel(&b, lo, 0), nir_channel(&b, hi, 0));
+            nir_def *ry = nir_fadd(&b, nir_channel(&b, lo, 1), nir_channel(&b, hi, 1));
+            nir_def *rz = nir_fadd(&b, nir_channel(&b, lo, 2), nir_channel(&b, hi, 2));
+            nir_def *rw = nir_fmin(&b, nir_channel(&b, lo, 3), nir_channel(&b, hi, 3));
+            nir_store_deref(&b, d_lo, nir_vec4(&b, rx, ry, rz, rw), 0xf);
+            nir_pop_if(&b, NULL);
+            emit_shared_barrier(&b);
+         }
+
+         nir_deref_instr *m0 =
+            nir_build_deref_array_imm(&b, nir_build_deref_var(&b, mover), 0);
+         nir_def *mv = nir_load_deref(&b, m0);
+         nir_deref_instr *other_r =
+            nir_build_deref_array(&b, nir_build_deref_var(&b, other), dyn_idx);
+         nir_def *ov = nir_load_deref(&b, other_r);
+         nir_def *out = nir_vec4(&b, nir_fadd(&b, nir_channel(&b, mv, 0), ov),
+                                 nir_channel(&b, mv, 1), nir_channel(&b, mv, 2),
+                                 nir_channel(&b, mv, 3));
+         nir_store_global(
+            &b, out,
+            nir_iadd(&b, out_addr, nir_u2u64(&b, nir_ishl_imm(&b, tid, 4))),
+            .align_mul = 16);
+         return std::make_pair(b, mover);
+      };
+
+      auto [b, mover] = build_gtaomain_like();
+      nir_validate_shader(b.shader, "before multiblock prod_if var");
+      EXPECT_TRUE(agx_nir_opt_shared_var_tree_reduce(b.shader));
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "after multiblock prod_if var");
+
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_barrier), 1u);
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_shuffle_xor), 20u);
+      EXPECT_EQ(count_var_deref_intr(b.shader, nir_intrinsic_store_deref, mover),
+                1u);
+      EXPECT_EQ(count_var_deref_intr(b.shader, nir_intrinsic_load_deref, mover),
+                1u);
+
+      /* End-to-end AGX3B (G16G) compile verification. */
+      NIR_PASS(_, b.shader, nir_lower_vars_to_explicit_types,
+               nir_var_mem_shared, glsl_get_natural_size_align_bytes);
+      NIR_PASS(_, b.shader, nir_lower_explicit_io, nir_var_mem_shared,
+               nir_address_format_32bit_offset);
+      agx_preprocess_nir_native(b.shader, AGX_CHIP_G16G);
+      struct agx_shader_key key = agx3b_key(AGX_CHIP_G16G);
+      key.has_scratch = true;
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      ASSERT_NE(part.binary, nullptr);
+      EXPECT_EQ(part.info.ra_spill_ops, 0u);
+      free(part.binary);
+      ralloc_free(b.shader);
+   }
+   glsl_type_singleton_decref();
+
+   /* 2. Flat shared mode (`agx_nir_opt_shared_tree_reduce`) with bit-exact
+    *    64-lane workgroup simulation. */
+   {
+      std::vector<uint32_t> in(64);
+      for (unsigned i = 0; i < 64; i++)
+         in[i] = i * 29u + 7u;
+
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "multiblock-prod-if-sim");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 32 * 4;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *in_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 4);
+      nir_def *v = nir_load_global(
+         &b, 1, 32,
+         nir_iadd(&b, in_addr, nir_u2u64(&b, nir_ishl_imm(&b, tid, 2))),
+         .align_mul = 4);
+      nir_def *off = nir_ishl_imm(&b, tid, 2);
+
+      nir_push_if(&b, nir_ult_imm(&b, tid, 32));
+      nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, tid, 1), 0));
+      nir_def *odd_v = nir_iadd_imm(&b, v, 100);
+      nir_push_else(&b, NULL);
+      nir_def *even_v = nir_imul_imm(&b, v, 3);
+      nir_pop_if(&b, NULL);
+      nir_def *prod_v = nir_if_phi(&b, odd_v, even_v);
+      nir_store_shared(&b, prod_v, off, .base = 0, .write_mask = 0x1,
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      emit_shared_barrier(&b);
+
+      for (unsigned stride = 16; stride >= 1; stride >>= 1) {
+         nir_def *cond = (stride == 1) ? nir_ieq_imm(&b, tid, 0)
+                                       : nir_ult_imm(&b, tid, stride);
+         nir_push_if(&b, cond);
+         nir_def *lo_off = (stride == 1) ? nir_imm_int(&b, 0) : off;
+         nir_def *hi_off = (stride == 1) ? nir_imm_int(&b, 4)
+                                         : nir_iadd_imm(&b, off, stride * 4);
+         nir_def *lo = nir_load_shared(&b, 1, 32, lo_off, .base = 0, .align_mul = 4);
+         nir_def *hi = nir_load_shared(&b, 1, 32, hi_off, .base = 0, .align_mul = 4);
+         nir_store_shared(&b, nir_iadd(&b, lo, hi), lo_off, .base = 0,
+                          .write_mask = 0x1, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+         emit_shared_barrier(&b);
+      }
+
+      nir_def *r0 =
+         nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0), .base = 0, .align_mul = 4);
+      nir_store_global(
+         &b, r0,
+         nir_iadd(&b, out_addr, nir_u2u64(&b, nir_ishl_imm(&b, tid, 2))),
+         .align_mul = 4);
+
+      const std::vector<uint32_t> ref = workgroup_sim(b.shader, in).run();
+      EXPECT_TRUE(agx_nir_opt_shared_tree_reduce(b.shader));
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      nir_validate_shader(b.shader, "multiblock prod_if sim");
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_barrier), 1u);
+      EXPECT_EQ(count_intr(b.shader, nir_intrinsic_reduce), 1u);
+
+      const std::vector<uint32_t> got = workgroup_sim(b.shader, in).run();
+      for (unsigned lane = 0; lane < 64; lane++)
+         EXPECT_EQ(got[lane], ref[lane]);
+      ralloc_free(b.shader);
+   }
+}
+
+/* Negative safety controls for multi-block `prod_if`: a benign multi-block
+ * `if (tid < 2)` matches, whereas adding a barrier, an early halt jump, a
+ * loop, or a non-tail shared access inside `prod_if->then_list` rejects. */
+TEST(Agx3cSubgroupReduce, MultiBlockProdIfRejectsUnsafeControlFlowAndPrefixShared)
+{
+   enum case_kind {
+      VALID_MULTIBLOCK,
+      NEG_BARRIER,
+      NEG_JUMP,
+      NEG_PREFIX_SHARED,
+      NEG_LOOP,
+   };
+   for (case_kind kind :
+        {VALID_MULTIBLOCK, NEG_BARRIER, NEG_JUMP, NEG_PREFIX_SHARED, NEG_LOOP}) {
+      SCOPED_TRACE(kind);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "multiblock-prod-if-neg");
+      b.shader->info.internal = false;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+      b.shader->info.shared_size = 64 * 4;
+
+      nir_def *tid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+      nir_def *out_addr = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *off = nir_ishl_imm(&b, tid, 2);
+
+      nir_push_if(&b, nir_ult_imm(&b, tid, 2));
+      nir_def *val = nir_iadd_imm(&b, tid, 1);
+      if (kind == VALID_MULTIBLOCK) {
+         nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, tid, 1), 0));
+         nir_def *alt = nir_iadd_imm(&b, val, 7);
+         nir_push_else(&b, NULL);
+         nir_pop_if(&b, NULL);
+         val = nir_if_phi(&b, alt, val);
+      } else if (kind == NEG_BARRIER) {
+         nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, tid, 1), 0));
+         emit_shared_barrier(&b);
+         nir_pop_if(&b, NULL);
+      } else if (kind == NEG_JUMP) {
+         nir_push_if(&b, nir_ieq_imm(&b, tid, 1));
+         nir_jump(&b, nir_jump_halt);
+         nir_pop_if(&b, NULL);
+      } else if (kind == NEG_PREFIX_SHARED) {
+         nir_push_if(&b, nir_ine_imm(&b, nir_iand_imm(&b, tid, 1), 0));
+         nir_store_shared(&b, val, nir_iadd_imm(&b, off, 128), .base = 0,
+                          .write_mask = 0x1, .align_mul = 4);
+         nir_pop_if(&b, NULL);
+      } else if (kind == NEG_LOOP) {
+         nir_loop *loop = nir_push_loop(&b);
+         nir_jump(&b, nir_jump_break);
+         nir_pop_loop(&b, loop);
+      }
+      nir_store_shared(&b, val, off, .base = 0, .write_mask = 0x1,
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      emit_shared_barrier(&b);
+
+      /* Single reduction step `tid == 0` so no inner sub-tree can match
+       * independently when `prod_if` is rejected. */
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+      nir_def *lo =
+         nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0), .base = 0, .align_mul = 4);
+      nir_def *hi =
+         nir_load_shared(&b, 1, 32, nir_imm_int(&b, 4), .base = 0, .align_mul = 4);
+      nir_store_shared(&b, nir_iadd(&b, lo, hi), nir_imm_int(&b, 0), .base = 0,
+                       .write_mask = 0x1, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      emit_shared_barrier(&b);
+
+      nir_push_if(&b, nir_ieq_imm(&b, tid, 0));
+      nir_def *r0 =
+         nir_load_shared(&b, 1, 32, nir_imm_int(&b, 0), .base = 0, .align_mul = 4);
+      nir_store_global(&b, r0, out_addr, .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      nir_validate_shader(b.shader, "before multiblock prod_if neg");
+      if (kind == VALID_MULTIBLOCK)
+         EXPECT_TRUE(agx_nir_opt_shared_tree_reduce(b.shader));
+      else
+         EXPECT_FALSE(agx_nir_opt_shared_tree_reduce(b.shader));
+      nir_validate_shader(b.shader, "after multiblock prod_if neg");
       ralloc_free(b.shader);
    }
 }

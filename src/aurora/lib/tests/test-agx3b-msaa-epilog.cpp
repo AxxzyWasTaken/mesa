@@ -2680,6 +2680,46 @@ compile_sample_discard_epilog(nir_shader *s, const agx_fs_epilog_key &fs,
    return agx_compile_shader_nir(s, &key, part);
 }
 
+/* Pixel-rate late depth with a shader mask, alpha coverage and an optional
+ * API mask (#4742). Only the depth words should trigger tests. */
+TEST_F(G17PMSAAEpilog, LateDepthWithAlphaCoverage)
+{
+   for (unsigned samples : {2u, 4u}) {
+      for (bool partial : {false, true}) {
+         SCOPED_TRACE(::testing::Message() << "samples=" << samples
+                                          << " partial=" << partial);
+         const sample_discard_shape shape = {
+            AGX_CHIP_G15G, samples, true, false, true, 1};
+         agx_fs_epilog_key fs = sample_discard_epilog_key(shape, {}, false);
+         fs.link.loc_written = fs.link.size_32 = 1;
+         fs.link.colour_comps = 0xf;
+         fs.link.write_z = true;
+         fs.link.sample_mask_after_force_early = true;
+         fs.blend.alpha_to_coverage = true;
+         fs.defer_api_sample_mask = partial;
+         fs.api_sample_mask = (partial ? 0x5 : 0xf) & BITFIELD_MASK(samples);
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "late depth and coverage");
+         agx_nir_fs_epilog_g17p(&b, &fs);
+         agx_preprocess_nir(b.shader);
+         agx_nir_lower_g17p_tile_samples(b.shader, samples);
+         nir_validate_shader(b.shader, "late depth and coverage");
+
+         agx_shader_part part = {};
+         const bool ok = compile_sample_discard_epilog(b.shader, fs, shape, &part);
+         EXPECT_TRUE(ok) << agx_last_compile_refusal();
+         if (ok) {
+            EXPECT_EQ(count_agx3b_instrs(part, AGX3_MN_movmsk), 0u);
+            EXPECT_EQ(count_agx3b_instrs(part, AGX3_MN_depthf),
+                      util_bitcount(fs.api_sample_mask));
+         }
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 /* The main part hands its discards to the epilog and updates no coverage. */
 static void
 check_sample_discard_main(const sample_discard_shape &shape,
@@ -3285,6 +3325,334 @@ TEST(G17PMsaaEpilog, UnrollForceEarlyLocalReadBackendCompiles)
          free(part_mask.binary);
          free(zero_mask.binary);
          free(runtime.binary);
+      }
+   }
+}
+
+TEST(G17PMsaaEpilog, LocalReadEquivReusesPackedNormAndIntProbeWords)
+{
+   struct Case {
+      const char *name;
+      enum pipe_format fmt;
+      unsigned comps;
+      unsigned bit_size;
+      bool is_int;
+      bool expect_reuse;
+      unsigned expect_unpack_format;
+      unsigned expect_unpack_local;
+   };
+
+   static const Case cases[] = {
+      {"rgb10a2_4x32", PIPE_FORMAT_R10G10B10A2_UNORM, 4, 32, false, true, 3, 0},
+      {"rg11b10f_3x32", PIPE_FORMAT_R11G11B10_FLOAT, 3, 32, false, true, 3, 0},
+      {"rg11b10f_4x32", PIPE_FORMAT_R11G11B10_FLOAT, 4, 32, false, true, 3, 0},
+      {"u16norm_2x16", PIPE_FORMAT_R16_UNORM, 2, 16, false, true, 3, 0},
+      {"u16norm_2x32", PIPE_FORMAT_R16_UNORM, 2, 32, false, true, 3, 0},
+      {"u16norm_4x16", PIPE_FORMAT_R16_UNORM, 4, 16, false, true, 6, 0},
+      {"u16norm_4x32", PIPE_FORMAT_R16_UNORM, 4, 32, false, true, 6, 0},
+      {"u16norm_1x32", PIPE_FORMAT_R16_UNORM, 1, 32, false, true, 3, 0},
+      {"s16norm_4x32", PIPE_FORMAT_R16_SNORM, 4, 32, false, true, 6, 0},
+      {"u8norm_2x16", PIPE_FORMAT_R8_UNORM, 2, 16, false, true, 0, 3},
+      {"u8norm_2x32", PIPE_FORMAT_R8_UNORM, 2, 32, false, true, 0, 3},
+      {"i8_4x16", PIPE_FORMAT_R8_UINT, 4, 16, true, true, 0, 0},
+      {"i8_4x32", PIPE_FORMAT_R8_UINT, 4, 32, true, true, 0, 0},
+      {"i8_2x16", PIPE_FORMAT_R8_UINT, 2, 16, true, true, 0, 0},
+      {"f16_1x16", PIPE_FORMAT_R16_FLOAT, 1, 16, false, true, 0, 0},
+      {"f16_1x32", PIPE_FORMAT_R16_FLOAT, 1, 32, false, true, 0, 0},
+      /* Negative control: RGB9E5 is not accepted by agx_emit_unpack_format. */
+      {"rgb9e5_4x32_no_reuse", PIPE_FORMAT_R9G9B9E5_FLOAT, 4, 32, false, false,
+       0, 0},
+   };
+
+   const unsigned samples = 4;
+
+   for (enum agx_chip chip : {AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17G}) {
+      for (const Case &c : cases) {
+         SCOPED_TRACE(::testing::Message() << "chip=" << chip << " " << c.name);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "equiv-reuse-%s", c.name);
+         b.shader->info.fs.uses_sample_shading = true;
+         b.shader->info.fs.uses_fbfetch_output = true;
+
+         nir_intrinsic_instr *ld = nir_intrinsic_instr_create(
+            b.shader, nir_intrinsic_load_local_pixel_agx);
+         ld->num_components = c.comps;
+         ld->src[0] = nir_src_for_ssa(nir_imm_intN_t(&b, 0xff, 16));
+         nir_intrinsic_set_base(ld, 0);
+         nir_intrinsic_set_format(ld, c.fmt);
+         nir_intrinsic_set_target(ld, 0);
+         nir_def_init(&ld->instr, &ld->def, c.comps, c.bit_size);
+         nir_builder_instr_insert(&b, &ld->instr);
+
+         nir_def *val = &ld->def;
+         if (c.is_int)
+            val = nir_u2f32(&b, val);
+         else if (c.bit_size == 16)
+            val = nir_f2f32(&b, val);
+
+         /* Keep every loaded component live so DCE retains all unpack lanes. */
+         nir_def *sum = nir_channel(&b, val, 0);
+         for (unsigned i = 1; i < c.comps; ++i)
+            sum = nir_fadd(&b, sum, nir_channel(&b, val, i));
+         nir_def *out = nir_vec4(&b, sum, sum, sum, sum);
+         equiv_test_store_pixel(&b, out, 8, 1);
+
+         struct agx_g17p_colour_layout layout;
+         agx_g17p_colour_layout_init(&layout, BITFIELD_BIT(1), BITFIELD_BIT(1),
+                                     0xf, false);
+         ASSERT_TRUE(agx_nir_lower_to_per_sample(b.shader));
+         ASSERT_TRUE(
+            agx_nir_unroll_g17p_samples_equiv(b.shader, samples, &layout));
+
+         bool progress;
+         do {
+            progress = false;
+            progress |= nir_opt_constant_folding(b.shader);
+            progress |= nir_opt_algebraic(b.shader);
+            progress |= nir_opt_dce(b.shader);
+         } while (progress);
+         agx_nir_hoist_g17p_zs_writes(b.shader);
+         agx_nir_lower_g17p_tile_samples(b.shader, samples);
+         b.shader->info.fs.uses_sample_shading = false;
+         nir_validate_shader(b.shader, c.name);
+
+         unsigned loads = 0, unpack_fmt = 0, unpack_local = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_op op = nir_instr_as_intrinsic(instr)->intrinsic;
+               loads += op == nir_intrinsic_load_local_pixel_agx;
+               unpack_fmt += op == nir_intrinsic_unpack_format_agx;
+               unpack_local += op == nir_intrinsic_unpack_local_pixel_agx;
+            }
+         }
+
+         EXPECT_EQ(loads, c.expect_reuse ? 6u : 7u);
+         EXPECT_EQ(unpack_fmt, c.expect_unpack_format);
+         EXPECT_EQ(unpack_local, c.expect_unpack_local);
+
+         agx_preprocess_nir(b.shader);
+
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.no_preamble = true;
+         key.agx3_local_read = true;
+         key.fs.nr_samples = samples;
+         BITSET_SET(key.g17p_tile_partitions, 0);
+         BITSET_SET(key.g17p_tile_partitions, 8);
+         agx_shader_part part = {};
+         EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << agx_last_compile_refusal();
+         EXPECT_EQ(part.info.scratch_size, 0u);
+         free(part.binary);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
+/* Single-sample spilled render targets must test bit 0 ((samples & 1) != 0)
+ * rather than samples != 0, predicate on !helper_invocation on AGX3 (G17P/
+ * G17S/G18G) while leaving AGX2 untouched, fold 1x alpha-to-coverage into
+ * write_samples when spilling, and never mark epilogs writes_memory = true. */
+TEST_F(G17PMSAAEpilog, SingleSampleSpillBit0HelperPredicateAndA2C)
+{
+   /* 1. Direct agx_nir_lower_tilebuffer_with_conversions_info() checks for
+    *    1x spilled RT: samples == 0xFE (bit 0 clear, upper bits set) must fold
+    *    away the store; samples == 0x01 must keep it; AGX3 emits
+    *    load_helper_invocation + ACCESS_INCLUDE_HELPERS while AGX2 does not. */
+   enum TargetKind { TK_AGX2, TK_G17P_M5, TK_G18G };
+   for (TargetKind tk : {TK_AGX2, TK_G17P_M5, TK_G18G}) {
+      const bool lower_g17p = tk == TK_G17P_M5;
+      const bool x_alpha_one = tk == TK_G18G;
+      const bool expect_helper = lower_g17p || x_alpha_one;
+
+      for (uint16_t sample_mask : {uint16_t(0xfe), uint16_t(0x01)}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "tk=" << tk << " sample_mask=0x" << std::hex
+                      << sample_mask);
+         enum pipe_format fmts[2] = {
+            PIPE_FORMAT_R32G32B32A32_FLOAT,
+            PIPE_FORMAT_R32G32B32A32_FLOAT,
+         };
+         struct agx_tilebuffer_layout tib =
+            agx_build_tilebuffer_layout_with_limits(fmts, 2, 1, false, 16,
+                                                    32768, 2048);
+         ASSERT_FALSE(tib.spilled[0]);
+         ASSERT_TRUE(tib.spilled[1]);
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "spill-1x-bit0");
+         nir_def *samples = nir_imm_intN_t(&b, sample_mask, 16);
+         nir_def *col = nir_imm_vec4(&b, 1.0f, 0.5f, 0.25f, 1.0f);
+         nir_store_output(&b, col, nir_imm_int(&b, 0), .base = 1,
+                          .write_mask = 0xf, .src_type = nir_type_float32,
+                          .io_semantics = {.location = FRAG_RESULT_DATA1,
+                                           .num_slots = 1});
+         b.shader->info.io_lowered = true;
+         b.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA1);
+
+         uint8_t colormasks[8] = {0xf, 0xf};
+         unsigned bindless_base = 16;
+         bool translucent = false;
+         agx_nir_lower_tilebuffer_with_conversions_info(
+            b.shader, &tib, colormasks, &bindless_base, samples, &translucent,
+            false, false, false, false, lower_g17p, x_alpha_one, false, NULL);
+
+         EXPECT_FALSE(b.shader->info.writes_memory);
+
+         bool progress;
+         do {
+            progress = false;
+            progress |= nir_opt_constant_folding(b.shader);
+            progress |= nir_opt_algebraic(b.shader);
+            progress |= nir_opt_dead_cf(b.shader);
+            progress |= nir_opt_dce(b.shader);
+         } while (progress);
+         nir_validate_shader(b.shader, "spill-1x-bit0");
+
+         unsigned img_stores = 0, helper_loads = 0;
+         unsigned include_helpers_stores = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_bindless_image_store) {
+                  img_stores++;
+                  if (nir_intrinsic_access(in) & ACCESS_INCLUDE_HELPERS)
+                     include_helpers_stores++;
+               } else if (in->intrinsic ==
+                          nir_intrinsic_load_helper_invocation) {
+                  helper_loads++;
+               }
+            }
+         }
+
+         if (sample_mask == 0xfe) {
+            EXPECT_EQ(img_stores, 0u);
+            EXPECT_EQ(helper_loads, 0u);
+         } else {
+            EXPECT_EQ(img_stores, 1u);
+            EXPECT_EQ(helper_loads, expect_helper ? 1u : 0u);
+            EXPECT_EQ(include_helpers_stores, expect_helper ? 1u : 0u);
+         }
+         ralloc_free(b.shader);
+      }
+   }
+
+   /* 2. Full 1x spilled + alpha-to-coverage epilogs across G17P (AGX3B),
+    *    G17S (M5/AGX3C), and G18G (AGX3D), plus non-spilled 1x fast path. */
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G17S, AGX_CHIP_G18G}) {
+      for (bool spill : {false, true}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "chip=" << chip << " spill=" << spill);
+         agx_fs_epilog_key fs = {};
+         const unsigned targets = spill ? 3u : 1u;
+         fs.nr_samples = 1;
+         fs.blend.alpha_to_coverage = true;
+         fs.max_sample_size_B = spill ? 16 : 64;
+         fs.max_bytes_per_tile = 32768;
+         fs.max_samples_per_tile = 2048;
+         fs.native_spills = true;
+         fs.emrt_heap_base = 16;
+         fs.blend_constant_base = 20;
+         fs.link.loc_written = (uint8_t)BITFIELD_MASK(targets);
+         fs.link.size_32 = (uint8_t)BITFIELD_MASK(targets);
+         fs.link.colour_comps = BITFIELD_MASK(4 * targets);
+         for (unsigned rt = 0; rt < targets; ++rt) {
+            fs.rt_formats[rt] = PIPE_FORMAT_R32G32B32A32_FLOAT;
+            fs.remap[rt] = rt;
+            fs.blend.rt[rt].colormask = 0xf;
+            fs.blend.rt[rt].mode = agx_pack_blend_standard(
+               PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+               PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+         }
+         agx_fs_epilog_apply_device_policy(chip, &fs);
+
+         const agx_tilebuffer_layout tib =
+            agx_build_tilebuffer_layout_with_limits(
+               fs.rt_formats, targets, 1, false, fs.max_sample_size_B,
+               fs.max_bytes_per_tile, fs.max_samples_per_tile);
+         ASSERT_EQ(agx_tilebuffer_spills(&tib), spill);
+
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "spill-1x-a2c");
+         if (chip == AGX_CHIP_G18G)
+            agx_nir_fs_epilog(&b, &fs);
+         else
+            agx_nir_fs_epilog_g17p(&b, &fs);
+         EXPECT_FALSE(b.shader->info.writes_memory);
+         nir_validate_shader(b.shader, "spill-1x-a2c");
+
+         unsigned img_stores = 0, helper_loads = 0, sample_mask_updates = 0;
+         unsigned local_stores = 0;
+         bool seen_img_store = false;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_sample_mask_agx ||
+                   in->intrinsic == nir_intrinsic_demote_samples) {
+                  EXPECT_FALSE(seen_img_store)
+                     << "1x A2C coverage update must precede spilled stores";
+                  sample_mask_updates++;
+               } else if (in->intrinsic == nir_intrinsic_bindless_image_store) {
+                  seen_img_store = true;
+                  img_stores++;
+                  EXPECT_NE(nir_intrinsic_access(in) & ACCESS_INCLUDE_HELPERS,
+                            0u);
+               } else if (in->intrinsic ==
+                          nir_intrinsic_load_helper_invocation) {
+                  helper_loads++;
+               } else if (in->intrinsic == nir_intrinsic_store_local_pixel_agx) {
+                  local_stores++;
+                  EXPECT_TRUE(nir_src_is_const(in->src[1]));
+                  EXPECT_EQ(nir_src_as_uint(in->src[1]), 0xffu);
+               }
+            }
+         }
+         EXPECT_GE(sample_mask_updates, 1u);
+         EXPECT_EQ(local_stores, 1u);
+         if (spill) {
+            EXPECT_EQ(img_stores, 2u);
+            EXPECT_EQ(helper_loads, 2u);
+         } else {
+            EXPECT_EQ(img_stores, 0u);
+            EXPECT_EQ(helper_loads, 0u);
+         }
+
+         /* Full preprocess + compile must succeed without spurious depth
+          * writes (insert_late_test) on all three AGX3 generations. */
+         agx_preprocess_nir(b.shader);
+         if (chip == AGX_CHIP_G17P)
+            agx_nir_hoist_g17p_zs_writes(b.shader);
+         agx_nir_lower_g17p_tile_samples(b.shader, 1);
+
+         unsigned depth_stores = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
+               if (in->intrinsic == nir_intrinsic_store_zs_agx)
+                  depth_stores++;
+            }
+         }
+         EXPECT_EQ(depth_stores, 0u);
+
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.no_preamble = true;
+         key.secondary = true;
+         key.g17p_emrt = spill;
+         key.fs.nr_samples = 1;
+         agx_shader_part part = {};
+         EXPECT_TRUE(agx_compile_shader_nir(b.shader, &key, &part))
+            << agx_last_compile_refusal();
+         free(part.binary);
+         ralloc_free(b.shader);
       }
    }
 }

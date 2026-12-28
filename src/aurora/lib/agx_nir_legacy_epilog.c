@@ -11,6 +11,7 @@
 #include "agx_abi.h"
 #include "agx_linker.h"
 #include "agx_nir.h"
+#include "agx_nir_format_helpers.h"
 #include "agx_nir_lower_vbo.h"
 #include "agx_pack.h"
 #include "agx_tilebuffer.h"
@@ -89,6 +90,20 @@ lower_tests_zs(nir_shader *s, bool value)
                                      nir_metadata_control_flow, &value);
 }
 
+static bool
+lower_sample_mask_kill_only(nir_builder *b, nir_intrinsic_instr *intr,
+                            UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_sample_mask_agx)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_src_rewrite(&intr->src[1],
+                   nir_imm_intN_t(b, 0, intr->src[1].ssa->bit_size));
+   nir_intrinsic_set_flags(intr, nir_intrinsic_flags(intr) &
+                                    ~AGX_SAMPLE_MASK_FORCE_TESTS);
+   return true;
+}
+
 static inline bool
 blend_uses_2src(struct agx_blend_rt_key rt)
 {
@@ -137,6 +152,17 @@ copy_colour(nir_builder *b, const struct agx_fs_epilog_key *key,
                     .src_type = nir_type_float | size);
 }
 
+static void
+disable_blend(nir_lower_blend_rt *rt)
+{
+   rt->advanced_blend = false;
+   rt->rgb = rt->alpha = (nir_lower_blend_channel){
+      .func = PIPE_BLEND_ADD,
+      .src_factor = PIPE_BLENDFACTOR_ONE,
+      .dst_factor = PIPE_BLENDFACTOR_ZERO,
+   };
+}
+
 void
 agx_nir_fs_epilog_agx2(nir_builder *b, const void *key_)
 {
@@ -157,15 +183,18 @@ agx_nir_fs_epilog_agx2(nir_builder *b, const void *key_)
          /* If this render target uses dual source blending, also copy the dual
           * source colour. While the copy_colour above is needed even for
           * missing attachments to handle alpha-to-coverage, this copy is only
-          * for blending so should be suppressed for missing attachments to keep
-          * the assert from blowing up on OpenGL.
+          * for blending so should be suppressed for missing attachments or
+          * dead/masked-out blend state to keep the assert from blowing up on
+          * OpenGL.
           */
-         if (!key->blend.rt[rt].advanced_blend &&
-             blend_uses_2src(key->blend.rt[rt]) &&
-             key->rt_formats[rt] != PIPE_FORMAT_NONE) {
-
-            assert(location == 0);
-            copy_colour(b, key, rt, 1, true);
+         if (key->rt_formats[rt] != PIPE_FORMAT_NONE) {
+            const struct agx_blend_rt_key canon = agx_canonicalize_blend_rt(
+               key->rt_formats[rt], key->blend.rt[rt],
+               key->blend.logicop_enable);
+            if (!canon.advanced_blend && blend_uses_2src(canon)) {
+               assert(location == 0);
+               copy_colour(b, key, rt, 1, true);
+            }
          }
       }
    }
@@ -198,15 +227,22 @@ agx_nir_fs_epilog_agx2(nir_builder *b, const void *key_)
 
    static_assert(ARRAY_SIZE(opts.rt) == 8, "max RTs out of sync");
 
+   bool any_logicop_target = false;
    for (unsigned i = 0; i < 8; ++i) {
-      if (key->blend.rt[i].advanced_blend) {
+      if (key->rt_formats[i] != PIPE_FORMAT_NONE &&
+          agx_format_supports_logicop(key->rt_formats[i]))
+         any_logicop_target = true;
+
+      const struct agx_blend_rt_key canon = agx_canonicalize_blend_rt(
+         key->rt_formats[i], key->blend.rt[i], key->blend.logicop_enable);
+      if (canon.advanced_blend) {
          const struct agx_blend_advanced blend =
-            agx_unpack_blend_advanced(key->blend.rt[i].mode);
+            agx_unpack_blend_advanced(canon.mode);
 
          opts.rt[i] = (nir_lower_blend_rt){
             .format = key->rt_formats[i],
             .advanced_blend = true,
-            .colormask = key->blend.rt[i].colormask,
+            .colormask = canon.colormask,
             .blend_mode = blend.op,
             .src_premultiplied = blend.src_premultiplied,
             .dst_premultiplied = blend.dst_premultiplied,
@@ -215,7 +251,7 @@ agx_nir_fs_epilog_agx2(nir_builder *b, const void *key_)
          };
       } else {
          const struct agx_blend_standard blend =
-            agx_unpack_blend_standard(key->blend.rt[i].mode);
+            agx_unpack_blend_standard(canon.mode);
 
          opts.rt[i] = (nir_lower_blend_rt){
             .format = key->rt_formats[i],
@@ -228,10 +264,14 @@ agx_nir_fs_epilog_agx2(nir_builder *b, const void *key_)
             .alpha.dst_factor = blend.alpha_dst_factor,
             .alpha.func = blend.alpha_func,
 
-            .colormask = key->blend.rt[i].colormask,
+            .colormask = canon.colormask,
          };
       }
    }
+
+   if (opts.logicop_enable &&
+       (opts.logicop_func == PIPE_LOGICOP_COPY || !any_logicop_target))
+      opts.logicop_enable = false;
 
    /* It's more efficient to use masked stores (with
     * agx_nir_lower_tilebuffer) than to emulate colour masking with
@@ -243,20 +283,29 @@ agx_nir_fs_epilog_agx2(nir_builder *b, const void *key_)
       if (key->rt_formats[i] == PIPE_FORMAT_NONE)
          continue;
 
-      if (agx_tilebuffer_supports_mask(&tib, i)) {
-         colormasks[i] = key->blend.rt[i].colormask;
+      const unsigned exist_mask =
+         util_format_colormask(util_format_description(key->rt_formats[i]));
+      const uint8_t eff_mask = key->blend.rt[i].colormask & exist_mask;
+      if (eff_mask == 0) {
+         colormasks[i] = 0;
+         opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
+         disable_blend(&opts.rt[i]);
+      } else if (eff_mask == exist_mask) {
+         colormasks[i] = (uint8_t)BITFIELD_MASK(4);
+         opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
+      } else if (agx_tilebuffer_supports_mask(&tib, i)) {
+         colormasks[i] = eff_mask;
          opts.rt[i].colormask = (uint8_t)BITFIELD_MASK(4);
       } else {
          colormasks[i] = (uint8_t)BITFIELD_MASK(4);
+         opts.rt[i].colormask = eff_mask;
       }
 
       /* If not all bound RTs are fully written to, we need to force
        * translucent pass type. agx_nir_lower_tilebuffer will take
        * care of this for its own colormasks input.
        */
-      unsigned comps = util_format_get_nr_components(key->rt_formats[i]);
-      if ((opts.rt[i].colormask & BITFIELD_MASK(comps)) !=
-          BITFIELD_MASK(comps)) {
+      if ((opts.rt[i].colormask & exist_mask) != exist_mask) {
          force_translucent = true;
       }
    }
@@ -292,6 +341,8 @@ agx_nir_fs_epilog_agx2(nir_builder *b, const void *key_)
                &opts);
 
    NIR_PASS(_, b->shader, nir_lower_blend, &opts);
+   if (key->colour_unit_range)
+      NIR_PASS(_, b->shader, agx_nir_drop_unit_range_source_clamps);
    if (key->d3d_clamp_float_rt)
       NIR_PASS(_, b->shader, agx_nir_clamp_d3d_float_rt_outputs, key, &tib,
                false);
@@ -337,11 +388,21 @@ agx_nir_fs_epilog_agx2(nir_builder *b, const void *key_)
                               nir_metadata_control_flow, NULL);
 
    /* There is no shader part after the epilog, so we're always responsible for
-    * running our own tests, unless the fragment shader forced early tests.
+    * running our own tests, unless an earlier shader part already ran them.
     */
    NIR_PASS(_, b->shader, lower_tests_zs, !key->link.already_ran_zs);
+   if (key->link.already_ran_zs && b->shader->info.fs.uses_discard) {
+      NIR_PASS(_, b->shader, nir_shader_intrinsics_pass,
+               lower_sample_mask_kill_only, nir_metadata_control_flow, NULL);
+      /* An earlier shader part ran Z/S tests before this epilog kill (for
+       * instance a forced-early shader with alpha-to-coverage). Keep the draw
+       * ordered so HSR cannot drop pixels behind killed samples. */
+      force_translucent = true;
+   }
 
    b->shader->info.io_lowered = true;
+   if (key->attachmentless_sidefx)
+      force_translucent = true;
    b->shader->info.fs.uses_fbfetch_output |= force_translucent;
    b->shader->info.fs.uses_sample_shading = key->link.sample_shading;
 }

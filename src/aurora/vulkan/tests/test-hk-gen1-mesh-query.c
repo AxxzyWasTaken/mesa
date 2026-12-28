@@ -18,6 +18,7 @@
 #include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
 #include "hk_instance.h"
+#include "hk_nir_vertex_preamble.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
 #include "libagx_dgc.h"
@@ -151,7 +152,7 @@ __wrap_hk_gen1_upload_rq_uniforms_ex(struct hk_cmd_buffer *cmd,
    memcpy(query_context, context, sizeof(query_context));
    *range = (struct agx3_ioto_uniform_range){
       .start_halfs = 0,
-      .size_halfs = 168,
+      .size_halfs = HK_NATIVE_QUERY_STATE_HALFS,
       .address = UINT64_C(0x5a80000000),
    };
    return true;
@@ -614,7 +615,7 @@ check_launch(void)
       s->info.stage = MESA_SHADER_MESH;
       s->info.agx3_gen1_fragment_rq = true;
       s->info.agx3_uses_root = true;
-      s->info.agx3_root_uniform = 168;
+      s->info.agx3_root_uniform = HK_NATIVE_QUERY_STATE_HALFS;
       s->info.set_count = 1;
       s->b.info.stage = MESA_SHADER_COMPUTE;
       s->b.info.workgroup_size[0] = 5;
@@ -660,7 +661,7 @@ check_vertex_heaps(void)
 
    for (unsigned i = 0; i < 2 * ARRAY_SIZE(chips); ++i) {
       const bool query = i & 1;
-      const unsigned heap_half = query ? 168 : 0;
+      const unsigned heap_half = query ? HK_NATIVE_QUERY_STATE_HALFS : 0;
       struct fake_device *f = fake_device_create(chips[i / 2]);
       f->dev.dev.params.features = DRM_ASAHI_FEATURE_COMPUTE_TI_SPILL_LAUNCH;
 
@@ -943,7 +944,7 @@ check_empty_launch(void)
       s->only_linked = &linked;
       s->info.agx3_gen1_fragment_rq = true;
       s->info.agx3_uses_root = true;
-      s->info.agx3_root_uniform = 168;
+      s->info.agx3_root_uniform = HK_NATIVE_QUERY_STATE_HALFS;
       s->info.set_count = 1;
       s->b.info.binary_size = 256;
       s->b.info.agx3_staging_known = true;

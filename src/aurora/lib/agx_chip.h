@@ -247,7 +247,6 @@ enum agx_chip_quirk {
    AGX_QUIRK_SCHEDULING_STALLS = 1 << 7,
    AGX_QUIRK_M5_PATHS = 1 << 8,
    AGX_QUIRK_M5_LAYER_OPERAND = 1 << 9,
-   AGX_QUIRK_GL_THROUGH_ZINK = 1 << 10,
    /* Firmware latches command start stamps before waits resolve, so Borealis
     * places timestamps on command completion (end stamps). */
    AGX_QUIRK_UNORDERED_START_STAMPS = 1 << 11,
@@ -416,18 +415,17 @@ enum agx_chip_quirk {
      AGX_RECORDS_M5 | AGX_RECORD_HAL300_NATIVE_CAPTURE,                        \
      AGX_QUIRKS_M5 | AGX_QUIRK_M5_PATHS, __VA_ARGS__)                          \
    X(G17S, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300, AGX_RECORDS_M5,  \
-     AGX_QUIRKS_M5, __VA_ARGS__)                                                           \
+     AGX_QUIRKS_M5 | AGX_QUIRK_M5_LAYER_OPERAND, __VA_ARGS__)                  \
    X(G17C, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300, AGX_RECORDS_M5,  \
      AGX_QUIRKS_M5 | AGX_QUIRK_M5_LAYER_OPERAND |                              \
         AGX_QUIRK_COMPUTE_KICK_PREEMPT, __VA_ARGS__)                                  \
    X(G17D, AGX3, AGX3C, HAL300, 10, GEN5, GPU1, SKSM, HAL300,                  \
      AGX_RECORDS_M5 | AGX_RECORD_CDM_ORDERING_FLUSH_MEMORY,                    \
-     AGX_QUIRKS_M5 | AGX_QUIRK_GL_THROUGH_ZINK | AGX_QUIRK_MULTI_DIE,          \
-     __VA_ARGS__)                                   \
+     AGX_QUIRKS_M5 | AGX_QUIRK_MULTI_DIE, __VA_ARGS__)                         \
    X(G18G, AGX3, AGX3D, HAL300, 10, GEN5, NONE, SKSM, HAL300,                  \
      AGX_RECORDS_G18G,                                                         \
      AGX_QUIRK_M5_PATHS | AGX_QUIRK_VA_TAGGED_CACHES |                         \
-        AGX_QUIRK_SPARSE_UNMAPPED_ALIAS,                                       \
+        AGX_QUIRK_SPARSE_UNMAPPED_ALIAS | AGX_QUIRK_RA_PREFER_HIGH_BANK,       \
      __VA_ARGS__)
 
 enum agx_chip {
@@ -827,40 +825,6 @@ agx_chip_from_identity(const struct drm_asahi_params_global *params)
    }
 }
 
-/* The chip a GPU device tree compatible of the form "apple,agx-g<generation>
- * <variant>" names ("apple,agx-g17d" is G17D), through agx_chip_from_identity()
- * given the generation and variant alone; UNKNOWN for any other string, such
- * as an SoC compatible ("apple,agx-t6050"). A compatible carries no SoC ID, so
- * where agx_chip_from_identity() also reads the kernel's chip ID (the M4 Pro
- * and M4 Max on the G17 runtime, G17P there) this gives the generation's own
- * row (G16S, G16C): for a chip-wide bit only, such as
- * agx_chip_gl_through_zink(), which none of those rows has. For code that
- * reads the device tree without opening the device, such as the loader.
- */
-static inline enum agx_chip
-agx_chip_from_compatible(const char *compatible)
-{
-   static const char prefix[] = "apple,agx-g";
-   struct drm_asahi_params_global params = {0};
-   const char *c = compatible;
-
-   for (unsigned i = 0; i < sizeof(prefix) - 1; ++i, ++c) {
-      if (!c || *c != prefix[i])
-         return AGX_CHIP_UNKNOWN;
-   }
-   if (*c < '1' || *c > '9')
-      return AGX_CHIP_UNKNOWN;
-   for (; *c >= '0' && *c <= '9'; ++c) {
-      params.gpu_generation = params.gpu_generation * 10 + (*c - '0');
-      if (params.gpu_generation > 99)
-         return AGX_CHIP_UNKNOWN;
-   }
-   if (*c < 'a' || *c > 'z' || c[1] != '\0')
-      return AGX_CHIP_UNKNOWN;
-   params.gpu_variant = *c - 'a' + 'A';
-   return agx_chip_from_identity(&params);
-}
-
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -953,8 +917,9 @@ agx_chip_is_agx3_single_die(enum agx_chip chip)
  * (unk_0..8, PBE/texture-cache maintenance included) applies to every
  * admitted AGX2 command-stream chip (G13/G14); non-AGX2 chips keep the full
  * word. The word alone does not decide when a barrier is emitted, and a
- * device that created a sparse resource upgrades to the full word at emit or
- * submit (hk_cdm_flush(), hk_submit_patch_sparse_sites()). */
+ * device that holds a sparse or live VA-aliasing resource upgrades to the
+ * full word at emit or submit (hk_cdm_flush(),
+ * hk_submit_patch_sparse_sites()). */
 static inline uint32_t
 agx2_cdm_barrier_default_word(enum agx_chip chip)
 {
@@ -976,8 +941,8 @@ agx2_cdm_barrier_ssbo_word(uint32_t default_word)
 }
 
 /* The word emitted at a tracked compute dependency (hk_cdm_flush()): the
- * full word once the device holds a sparse resource or under
- * fullcdmbarrier, the caller-selected chip word otherwise. */
+ * full word while the device holds a sparse or live VA-aliasing resource or
+ * under fullcdmbarrier, the caller-selected chip word otherwise. */
 static inline uint32_t
 agx2_cdm_barrier_emit_word(uint32_t default_word, bool sparse_used,
                            bool force_full)
@@ -1133,18 +1098,6 @@ static inline bool
 agx_chip_m5_layer_operand(enum agx_chip chip)
 {
    return agx_chip_info(chip)->quirks & AGX_QUIRK_M5_LAYER_OPERAND;
-}
-
-/*
- * Whether GL on this chip runs through zink over Borealis rather than the
- * asahi Gallium driver, whose paths have not run there: the Gallium screen
- * refuses the chip (agx_screen_create()), and the loader picks zink for it.
- * The M5 Ultra (G17D) today.
- */
-static inline bool
-agx_chip_gl_through_zink(enum agx_chip chip)
-{
-   return agx_chip_info(chip)->quirks & AGX_QUIRK_GL_THROUGH_ZINK;
 }
 
 /*

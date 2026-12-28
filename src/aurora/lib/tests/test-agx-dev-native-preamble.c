@@ -624,6 +624,180 @@ check_fast_link_loads_varyings_and_prolog_offset(void)
    }
 }
 
+static void
+check_fast_link_staging_and_container_lead(void)
+{
+   /* 1. Verify agx3_build_container_lead() byte-exact parity against scalar
+    * reference for both 10-slot (G16G) and 6-slot (G17P) helper tables. */
+   static const struct {
+      enum agx_chip chip;
+      unsigned cores_per_cluster;
+      unsigned expected_slots;
+   } lead_cases[] = {
+      {AGX_CHIP_G16G, 0, 10},
+      {AGX_CHIP_G17P, 6, 6},
+      {AGX_CHIP_G17P, 10, 10},
+   };
+   static const uint8_t helper_term[16] = {
+      0xf7, 0x03, 0xaa, 0x00, 0x8f, 0x02, 0x54, 0x01,
+      0x06, 0x00, 0x06, 0x00, 0x06, 0x00, 0x06, 0x00,
+   };
+   for (unsigned c = 0; c < ARRAY_SIZE(lead_cases); ++c) {
+      uint8_t actual[0x341], ref[0x340];
+      memset(actual, 0xa5, sizeof(actual));
+      memset(ref, 0, sizeof(ref));
+      ref[0] = 0x40;
+      ref[1] = 0x03;
+      for (size_t o = 0x40u; o < sizeof(ref); o += 2u) {
+         ref[o] = 0x06;
+         ref[o + 1u] = 0x00;
+      }
+      const unsigned slots = lead_cases[c].expected_slots;
+      for (unsigned t = 0; t < 2u; ++t) {
+         const size_t base = 0x100u + (size_t)t * 0x100u;
+         for (unsigned s = 0; s < slots; ++s) {
+            uint8_t *rec = ref + base + (size_t)s * 0x10u;
+            memset(rec, 0, 10u);
+            rec[0] = 0x0f;
+            rec[2] = 0x54;
+            rec[3] = (uint8_t)((slots - s) * 0x10u);
+         }
+         memcpy(ref + base + (size_t)slots * 0x10u, helper_term, 16u);
+         memcpy(ref + base + (size_t)(slots + 1u) * 0x10u, helper_term, 16u);
+      }
+      agx3_build_container_lead(actual, lead_cases[c].chip,
+                                lead_cases[c].cores_per_cluster);
+      CHECK(memcmp(actual, ref, sizeof(ref)) == 0);
+      CHECK(actual[0x340] == 0xa5);
+   }
+
+   /* 2. Verify agx_fast_link stages and validates in host memory BEFORE
+    * calling code_alloc on FLTNORM, UVS relocation, and container failures. */
+   {
+      uint8_t bad_bin[16];
+      memset(bad_bin, 0x11, sizeof(bad_bin));
+
+      struct agx_device dev;
+      memset(&dev, 0, sizeof(dev));
+      dev.chip = AGX_CHIP_G17P;
+      dev.shader_base = 0x100000000ull;
+      dev.code_alloc = link_test_code_alloc;
+      dev.params.num_clusters_total = 1;
+
+      struct agx_shader_part bad_fltnorm;
+      memset(&bad_fltnorm, 0, sizeof(bad_fltnorm));
+      bad_fltnorm.binary = bad_bin;
+      bad_fltnorm.info.stage = MESA_SHADER_FRAGMENT;
+      bad_fltnorm.info.main_size = sizeof(bad_bin);
+      bad_fltnorm.info.nr_gprs = 8;
+      bad_fltnorm.info.agx3_fltnorm_start = true;
+
+      struct agx_linked_shader linked;
+      memset(&linked, 0, sizeof(linked));
+      link_test_alloc_calls = 0;
+      CHECK(!agx_fast_link(&linked, &dev, true, &bad_fltnorm, NULL, NULL, 0,
+                           NULL));
+      CHECK(link_test_alloc_calls == 0);
+      CHECK(linked.bo == NULL);
+
+      struct agx_shader_part bad_uvs;
+      memset(&bad_uvs, 0, sizeof(bad_uvs));
+      bad_uvs.binary = bad_bin;
+      bad_uvs.info.stage = MESA_SHADER_VERTEX;
+      bad_uvs.info.main_size = sizeof(bad_bin);
+      bad_uvs.info.nr_gprs = 8;
+      bad_uvs.info.agx3_uvs_reloc_count = 1;
+
+      memset(&linked, 0, sizeof(linked));
+      link_test_alloc_calls = 0;
+      CHECK(!agx_fast_link(&linked, &dev, false, &bad_uvs, NULL, NULL, 0,
+                           NULL));
+      CHECK(link_test_alloc_calls == 0);
+      CHECK(linked.bo == NULL);
+
+      struct agx_device bad_m5 = dev;
+      bad_m5.chip = AGX_CHIP_G17S;
+      bad_m5.params.num_clusters_total = 0;
+
+      struct agx_shader_part plain_fs;
+      memset(&plain_fs, 0, sizeof(plain_fs));
+      plain_fs.binary = bad_bin;
+      plain_fs.info.stage = MESA_SHADER_FRAGMENT;
+      plain_fs.info.main_size = sizeof(bad_bin);
+      plain_fs.info.nr_gprs = 8;
+
+      memset(&linked, 0, sizeof(linked));
+      link_test_alloc_calls = 0;
+      CHECK(!agx_fast_link(&linked, &bad_m5, true, &plain_fs, NULL, NULL, 0,
+                           NULL));
+      CHECK(link_test_alloc_calls == 0);
+      CHECK(linked.bo == NULL);
+   }
+
+   /* 3. Verify heap-staged (> 4096B) linking and exact zeroing of container
+    * header tail + unaligned code padding tail against 0xaa-poisoned BOs. */
+   {
+      const enum agx_chip chips[] = {
+         AGX_CHIP_G13G,
+         AGX_CHIP_G17P,
+         AGX_CHIP_G17S,
+         AGX_CHIP_G18G,
+      };
+      const size_t code_sz = 5000u; /* > 4096B stack threshold, 56B align tail */
+      const size_t aligned_sz = ALIGN_POT(code_sz, 64u);
+      uint8_t *large_bin = malloc(code_sz);
+      CHECK(large_bin != NULL);
+      if (large_bin) {
+         for (size_t j = 0; j < code_sz; ++j)
+            large_bin[j] = (uint8_t)(j * 37u + 13u);
+
+         for (unsigned i = 0; i < ARRAY_SIZE(chips); ++i) {
+            struct agx_device dev;
+            memset(&dev, 0, sizeof(dev));
+            dev.chip = chips[i];
+            dev.shader_base = 0x100000000ull;
+            dev.code_alloc = link_test_code_alloc;
+            dev.params.num_clusters_total = 2;
+            dev.params.num_cores_per_cluster = 6;
+
+            struct agx_shader_part main_part;
+            memset(&main_part, 0, sizeof(main_part));
+            main_part.binary = large_bin;
+            main_part.info.stage = MESA_SHADER_FRAGMENT;
+            main_part.info.main_size = code_sz;
+            main_part.info.nr_gprs = 12;
+
+            struct agx_linked_shader linked;
+            memset(&linked, 0, sizeof(linked));
+            link_test_alloc_calls = 0;
+            CHECK(agx_fast_link(&linked, &dev, true, &main_part, NULL, NULL, 0,
+                                NULL));
+            CHECK(link_test_alloc_calls == 1);
+            CHECK(linked.bo != NULL && linked.size == code_sz);
+            const uint8_t *code_out =
+               link_test_code_backing + linked.entry_offset;
+            CHECK(memcmp(code_out, large_bin, code_sz) == 0);
+
+            if (chips[i] != AGX_CHIP_G13G) {
+               CHECK(linked.entry_offset >= 0x3c0u);
+               const uint8_t *blk_hdr = code_out - 0x80u;
+               const uint32_t expected_blk = (uint32_t)(0x80u + aligned_sz);
+               const uint32_t got_blk = (uint32_t)blk_hdr[0] |
+                                        ((uint32_t)blk_hdr[1] << 8) |
+                                        ((uint32_t)blk_hdr[2] << 16) |
+                                        ((uint32_t)blk_hdr[3] << 24);
+               CHECK(got_blk == expected_blk);
+               for (size_t z = 4u; z < 0x40u; ++z)
+                  CHECK(blk_hdr[z] == 0);
+               for (size_t z = code_sz; z < aligned_sz; ++z)
+                  CHECK(code_out[z] == 0);
+            }
+         }
+         free(large_bin);
+      }
+   }
+}
+
 int
 main(int argc, char **argv)
 {
@@ -777,6 +951,7 @@ main(int argc, char **argv)
    check_pool_null_va_and_cleanup();
    check_pool_progressive_slabs();
    check_fast_link_loads_varyings_and_prolog_offset();
+   check_fast_link_staging_and_container_lead();
 
    if (failures) {
       fprintf(stderr, "agx_dev_native_compute_preamble: %u of %u checks failed\n",

@@ -12,6 +12,7 @@
 #include "agx_abi.h"
 #include "agx_helpers.h"
 #include "hk_generated_commands_core.h"
+#include "libagx/libagx_dgc.h"
 #include "vk_alloc.h"
 #include "vk_device.h"
 
@@ -580,6 +581,135 @@ check_indices(void)
    CHECK(libagx_dgc_widen_index(a16, 3, 2, 1, true) == 0xffffffff);
 }
 
+static void
+check_direct_index_binding(void)
+{
+   /* 1. Token normalization across Vulkan/DXGI U8/U16/U32, huge >128 MiB
+    *    buffers, trailing partial bytes, misalignment, null, invalid type,
+    *    and 48-bit VA limit clamping. */
+   uint64_t addr = 0;
+   uint32_t size_B = 0, index_B = 0;
+   bool misaligned = false;
+
+   /* Huge 512 MiB (>128 MiB geometry heap slot) U32 index buffer stays direct. */
+   const uint32_t huge_u32[4] = {0x10000000u, 0x1u, 512u << 20,
+                                 LIBAGX_DGC_VK_INDEX_UINT32};
+   libagx_dgc_index_token_info(huge_u32, false, &addr, &size_B, &index_B,
+                               &misaligned);
+   CHECK(addr == UINT64_C(0x110000000) && size_B == (512u << 20) &&
+         index_B == 4u && !misaligned);
+
+   /* DXGI U16 with 2-byte aligned base and odd trailing byte rounded down. */
+   const uint32_t dxgi_u16[4] = {0x20002u, 0u, 15u, LIBAGX_DGC_DXGI_R16_UINT};
+   libagx_dgc_index_token_info(dxgi_u16, true, &addr, &size_B, &index_B,
+                               &misaligned);
+   CHECK(addr == 0x20002u && size_B == 14u && index_B == 2u && !misaligned);
+
+   /* Vulkan U8 accepts arbitrary 1-byte alignment. */
+   const uint32_t vk_u8[4] = {0x30001u, 0u, 9u, LIBAGX_DGC_VK_INDEX_UINT8};
+   libagx_dgc_index_token_info(vk_u8, false, &addr, &size_B, &index_B,
+                               &misaligned);
+   CHECK(addr == 0x30001u && size_B == 9u && index_B == 1u && !misaligned);
+
+   /* Misaligned U16 and U32 flag misaligned=true for shadow copy fallback. */
+   const uint32_t bad_u16[4] = {0x20001u, 0u, 16u, LIBAGX_DGC_VK_INDEX_UINT16};
+   libagx_dgc_index_token_info(bad_u16, false, &addr, &size_B, &index_B,
+                               &misaligned);
+   CHECK(addr == 0x20001u && size_B == 16u && index_B == 2u && misaligned);
+
+   const uint32_t bad_u32[4] = {0x20002u, 0u, 16u, LIBAGX_DGC_DXGI_R32_UINT};
+   libagx_dgc_index_token_info(bad_u32, true, &addr, &size_B, &index_B,
+                               &misaligned);
+   CHECK(addr == 0x20002u && size_B == 16u && index_B == 4u && misaligned);
+
+   /* Null address, >= 48-bit VA, and invalid index type normalize to zero page. */
+   const uint32_t null_tok[4] = {0u, 0u, 64u, LIBAGX_DGC_VK_INDEX_UINT32};
+   libagx_dgc_index_token_info(null_tok, false, &addr, &size_B, &index_B,
+                               &misaligned);
+   CHECK(addr == 0u && size_B == 0u && index_B == 4u && !misaligned);
+
+   const uint32_t hi_tok[4] = {0u, 1u << 16, 64u, LIBAGX_DGC_VK_INDEX_UINT32};
+   libagx_dgc_index_token_info(hi_tok, false, &addr, &size_B, &index_B,
+                               &misaligned);
+   CHECK(addr == 0u && size_B == 0u && index_B == 4u && !misaligned);
+
+   const uint32_t inv_tok[4] = {0x1000u, 0u, 64u, 99u};
+   libagx_dgc_index_token_info(inv_tok, false, &addr, &size_B, &index_B,
+                               &misaligned);
+   CHECK(addr == 0u && size_B == 0u && index_B == 4u && !misaligned);
+
+   /* VA-top clamping rounds down to whole elements. */
+   const uint64_t near_top = (UINT64_C(1) << 48) - 10u;
+   const uint32_t top_tok[4] = {(uint32_t)near_top, (uint32_t)(near_top >> 32),
+                                64u, LIBAGX_DGC_VK_INDEX_UINT32};
+   libagx_dgc_index_token_info(top_tok, false, &addr, &size_B, &index_B,
+                               &misaligned);
+   CHECK(addr == near_top && size_B == 8u && index_B == 4u && misaligned);
+
+   /* 2. VDM slot sizing and record packing across AGX2, HAL200, and HAL300
+    *    for direct huge U32/U16/U8 draws (with and without restart) and empty
+    *    draws. */
+   const enum agx_chip chips[] = {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17G};
+   for (unsigned c = 0; c < ARRAY_SIZE(chips); ++c) {
+      const enum agx_chip chip = chips[c];
+      const bool hal200 = agx_chip_native_hal200(chip);
+      const bool hal300 = agx_vdm_index_list_direct_is_hal300_inline(chip);
+      for (unsigned restart = 0; restart < 2; ++restart) {
+         const bool tail = hal200 && restart;
+         const unsigned slot_B =
+            libagx_dgc_draw_indexed_vdm_size(chip, tail, restart);
+         const enum agx_index_size sizes[] = {
+            AGX_INDEX_SIZE_U8, AGX_INDEX_SIZE_U16, AGX_INDEX_SIZE_U32,
+         };
+         for (unsigned si = 0; si < ARRAY_SIZE(sizes); ++si) {
+            uint32_t words[16] = {0};
+            const uint32_t count =
+               sizes[si] == AGX_INDEX_SIZE_U32 ? (100u << 20) : 1024u;
+            const uint64_t range_B = (uint64_t)count << sizes[si];
+            struct agx_draw draw = agx_draw_indexed(
+               count, 1u, 0u, 7, 0u, UINT64_C(0x110000000), range_B, sizes[si],
+               restart != 0);
+            const uint32_t restart_val = agx_primitive_restart_index(sizes[si]);
+            uint32_t *end = agx_vdm_draw_dgc_indexed(
+               words, chip, draw, AGX_PRIMITIVE_TRIANGLES, restart_val, 0x1234u,
+               tail, UINT64_C(0x200000), restart != 0);
+            CHECK((size_t)((uint8_t *)end - (uint8_t *)words) == slot_B);
+            if (hal200) {
+               unsigned off = tail ? 1u : 0u;
+               if (tail)
+                  CHECK(words[0] == 0x1234u);
+               CHECK(words[off] == 0x40000001u);
+               CHECK(words[off + 1] == restart_val);
+            } else if (restart) {
+               CHECK(words[0] == 0x40000001u);
+               CHECK(words[1] == restart_val);
+            }
+         }
+
+         /* Empty draw: links past slot on HAL200/HAL300, fills slot on AGX2. */
+         uint32_t empty_words[16] = {0};
+         struct agx_draw empty_draw = agx_draw_indexed(
+            0u, 0u, 0u, 0, 0u, AGX_ZERO_PAGE_ADDRESS, 4u, AGX_INDEX_SIZE_U32,
+            restart != 0);
+         const uint64_t jump = UINT64_C(0x55000040);
+         uint32_t *end = agx_vdm_draw_dgc_indexed(
+            empty_words, chip, empty_draw, AGX_PRIMITIVE_TRIANGLES, 0xffffffffu,
+            0x1234u, tail, jump, restart != 0);
+         if (hal200 || hal300) {
+            unsigned off = (hal200 && tail) ? 1u : 0u;
+            if (hal200 && tail)
+               CHECK(empty_words[0] == 0x1234u);
+            CHECK(empty_words[off] == (0x80000000u | (uint32_t)(jump >> 32)));
+            CHECK(empty_words[off + 1] == (uint32_t)jump);
+            CHECK((size_t)((uint8_t *)end - (uint8_t *)empty_words) ==
+                  (off + 2u) * 4u);
+         } else {
+            CHECK((size_t)((uint8_t *)end - (uint8_t *)empty_words) == slot_B);
+         }
+      }
+   }
+}
+
 int
 main(void)
 {
@@ -597,6 +727,7 @@ main(void)
    check_patch_batch();
    check_count();
    check_indices();
+   check_direct_index_binding();
 
    /* The token that names DXGI indices is told from the other. */
    const VkIndirectCommandsLayoutTokenEXT tokens[] = {

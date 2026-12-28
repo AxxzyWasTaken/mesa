@@ -1046,9 +1046,10 @@ TEST(OptLicm, PackSamplerLodRespectsConstrainedSamplerBank)
    ASSERT_NO_FATAL_FAILURE(run_case(62, false));
 }
 
-/* On G18G, a 64-half-constrained coordinate value also occupies the enclosing
- * 128-half bank shared with uniform copies. Extending it across a block whose
- * 128-half bank is full must be rejected even when the 64-half bank fits. */
+/* On G18G, a 64-half-constrained unsplit TEXTURE_SAMPLE coordinate also
+ * occupies the enclosing 128-half bank shared with TEXTURE_LOAD coordinates.
+ * Extending it across a block whose 128-half bank is full must be rejected
+ * even when the 64-half bank fits. */
 TEST(OptLicm, G18GDomCseChecksEnclosing128HalfBank)
 {
    void *mem = ralloc_context(NULL);
@@ -1064,40 +1065,53 @@ TEST(OptLicm, G18GDomCseChecksEnclosing128HalfBank)
    agx_block_add_successor(b0, b1);
    agx_block_add_successor(b1, b2);
 
-   /* b0 defines a uniform copy used as a 64-half-constrained G18G texture
-    * coordinate, plus 60 live 32-bit uniform copies (120 halves in [8, 128)). */
+   /* b0 defines a uniform copy used as a 64-half-constrained G18G unsplit
+    * TEXTURE_SAMPLE coordinate, plus 60 live 32-bit TEXTURE_LOAD coordinates
+    * (120 halves in [8, 128)). */
    b->cursor = agx_after_block(b0);
    agx_index c0 = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
    agx_index t0 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
-   agx_texture_load_to(b, t0, c0, agx_immediate(0), agx_immediate(0),
-                       agx_immediate(0), agx_immediate(0), agx_null(),
-                       AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+   agx_texture_sample_to(b, t0, c0, agx_immediate(0), agx_immediate(0),
+                         agx_immediate(0), agx_immediate(0), agx_null(),
+                         AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false,
+                         false, AGX_GATHER_NONE, false);
    agx_instr *sp0 = agx_split(b, 4, t0);
    sp0->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
    for (unsigned c = 1; c < 4; ++c)
       sp0->dest[c] = agx_null();
    agx_unit_test(b, sp0->dest[0]);
 
-   agx_index u[60];
-   for (unsigned i = 0; i < 60; ++i)
+   agx_index u[64];
+   for (unsigned i = 0; i < 64; ++i)
       u[i] = agx_mov(b, agx_uniform(4 + 2 * i, AGX_SIZE_32));
 
-   /* b1 carries all 60 32-bit uniform copies live-in (8 + 120 = 128 halves in
-    * the 128-half bank), then consumes them. Total demand <= 130 << 160. */
+   /* b1 carries all 64 32-bit TEXTURE_LOAD coordinates live-in (128 halves in
+    * the 128-half bank), then consumes them. Total demand <= 136 << 160. */
    b->cursor = agx_after_block(b1);
-   agx_index sum = u[0];
-   for (unsigned i = 1; i < 60; ++i)
-      sum = agx_iadd(b, sum, u[i], 0);
+   agx_index sum = agx_mov_imm(b, 32, 0);
+   for (unsigned i = 0; i < 64; ++i) {
+      agx_index tl = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_texture_load_to(b, tl, u[i], agx_immediate(0), agx_immediate(0),
+                          agx_immediate(0), agx_immediate(0), agx_null(),
+                          AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+      agx_instr *spl = agx_split(b, 4, tl);
+      spl->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
+      for (unsigned c = 1; c < 4; ++c)
+         spl->dest[c] = agx_null();
+      sum = agx_iadd(b, sum, spl->dest[0], 0);
+   }
    agx_unit_test(b, sum);
 
-   /* b2 repeats mov u0 for another texture load; merging into c0 would keep c0
-    * live across b1 and overflow the enclosing 128-half bank (130 > 128). */
+   /* b2 repeats mov u0 for another unsplit texture sample; merging into c0
+    * would keep c0 live across b1 and overflow the enclosing 128-half bank
+    * (130 > 128). */
    b->cursor = agx_after_block(b2);
    agx_index c2 = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
    agx_index t2 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
-   agx_texture_load_to(b, t2, c2, agx_immediate(0), agx_immediate(0),
-                       agx_immediate(0), agx_immediate(0), agx_null(),
-                       AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+   agx_texture_sample_to(b, t2, c2, agx_immediate(0), agx_immediate(0),
+                         agx_immediate(0), agx_immediate(0), agx_null(),
+                         AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false,
+                         false, AGX_GATHER_NONE, false);
    agx_instr *sp2 = agx_split(b, 4, t2);
    sp2->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
    for (unsigned c = 1; c < 4; ++c)
@@ -1639,14 +1653,17 @@ TEST(OptLicm, IncrementalDomCseMatchesFreshLivenessAndBankTightening)
       coords[i] = agx_mov(b, agx_uniform(10 + 2 * i, AGX_SIZE_32));
 
    /* b_sib uses c0 as plain ALU (so c0 is already live across b_sib) and uses
-    * all 31 64-half coords as G18G texture loads (filling the 64-half bank). */
+    * all 31 64-half coords as G18G unsplit texture samples (filling the
+    * 64-half bank). */
    b->cursor = agx_after_block(b_sib);
    agx_index sib_acc = agx_iadd(b, c0, safe0, 0);
    for (unsigned i = 0; i < 31; ++i) {
       agx_index t = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
-      agx_texture_load_to(b, t, coords[i], agx_immediate(0), agx_immediate(0),
-                          agx_immediate(0), agx_immediate(0), agx_null(),
-                          AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+      agx_texture_sample_to(b, t, coords[i], agx_immediate(0),
+                            agx_immediate(0), agx_immediate(0),
+                            agx_immediate(0), agx_null(), AGX_DIM_1D,
+                            AGX_LOD_MODE_LOD_MIN, 0xf, false, false, false,
+                            AGX_GATHER_NONE, false);
       agx_instr *sp = agx_split(b, 4, t);
       sp->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
       for (unsigned c = 1; c < 4; ++c)
@@ -1655,15 +1672,17 @@ TEST(OptLicm, IncrementalDomCseMatchesFreshLivenessAndBankTightening)
    }
    agx_unit_test(b, sib_acc);
 
-   /* b_use repeats mov u0 as a 64-half-constrained texture coord (merging into
-    * c0 would tighten c0's limit from 128 to 64 and overflow b_sib's 64-half
-    * bank!) AND repeats mov u2 as plain ALU (must still merge via greedy). */
+   /* b_use repeats mov u0 as a 64-half-constrained unsplit texture sample
+    * coord (merging into c0 would tighten c0's limit to 64 and overflow
+    * b_sib's 64-half bank!) AND repeats mov u2 as plain ALU (must still merge
+    * via greedy). */
    b->cursor = agx_after_block(b_use);
    agx_index c2 = agx_mov(b, agx_uniform(0, AGX_SIZE_32));
    agx_index t2 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
-   agx_texture_load_to(b, t2, c2, agx_immediate(0), agx_immediate(0),
-                       agx_immediate(0), agx_immediate(0), agx_null(),
-                       AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false);
+   agx_texture_sample_to(b, t2, c2, agx_immediate(0), agx_immediate(0),
+                         agx_immediate(0), agx_immediate(0), agx_null(),
+                         AGX_DIM_1D, AGX_LOD_MODE_LOD_MIN, 0xf, false, false,
+                         false, AGX_GATHER_NONE, false);
    agx_instr *sp2 = agx_split(b, 4, t2);
    sp2->dest[0] = agx_temp(b->shader, AGX_SIZE_32);
    for (unsigned c = 1; c < 4; ++c)
@@ -1874,10 +1893,10 @@ TEST(OptLicm, FastOutPathsAndKeyOverflowFallback)
    }
 }
 
-/* M5 high-pressure compute loops sink pure thread-constant coordinate DAGs
+/* High-pressure compute loops sink pure thread-constant coordinate DAGs
  * (GET_SR + uniforms + pure ALU) that are dead inside the loop into the
- * post-loop dominator block, deduplicating shared sub-expressions and leaving
- * non-M5 targets and uniform-writing shaders untouched. */
+ * post-loop dominator block across AGX2, AGX3B, and AGX3C, deduplicating
+ * shared sub-expressions and leaving uniform-writing shaders untouched. */
 TEST(OptLicm, SinksM5DeadLoopCoordinateDagsIntoExit)
 {
    struct Case {
@@ -1888,7 +1907,8 @@ TEST(OptLicm, SinksM5DeadLoopCoordinateDagsIntoExit)
    const Case cases[] = {
       {AGX_ISA_ENCODING_AGX3C, false, true},
       {AGX_ISA_ENCODING_AGX3B, false, true},
-      {AGX_ISA_ENCODING_AGX2, false, false},
+      {AGX_ISA_ENCODING_AGX2, false, true},
+      {AGX_ISA_ENCODING_AGX2, true, false},
       {AGX_ISA_ENCODING_AGX3C, true, false},
    };
 
@@ -1936,5 +1956,221 @@ TEST(OptLicm, SinksM5DeadLoopCoordinateDagsIntoExit)
       } else {
          EXPECT_EQ(count(l.exit, AGX_OPCODE_GET_SR), 0u);
       }
+   }
+}
+
+TEST(OptCseUniformDom, DeduplicatesImmediatesPackLodAndComputeSrAcrossDomBlocks)
+{
+   void *mem = ralloc_context(NULL);
+   agx_builder *b = agx_test_builder(mem);
+   agx_shader_key key = {};
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+   b->shader->key = &key;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->uniforms_written = true;
+
+   agx_block *b0 = agx_start_block(b->shader);
+   agx_block *b1 = agx_test_block(b->shader);
+   agx_block *b2 = agx_test_block(b->shader);
+   agx_block *b3 = agx_test_block(b->shader);
+   agx_block_add_successor(b0, b1);
+   agx_block_add_successor(b0, b2);
+   agx_block_add_successor(b1, b3);
+   agx_block_add_successor(b2, b3);
+
+   b->cursor = agx_after_block(b0);
+   agx_index lod = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index u0 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_index k32 = agx_mov_imm(b, 32, 0x3f800000);
+   agx_index k16 = agx_mov_imm(b, 16, 0x3c00);
+   agx_index p0 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_pack_sampler_lod_agx3_to(b, p0, lod);
+   agx_index sr0 = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_unit_test(b, agx_iadd(b, agx_iadd(b, u0, k32, 0),
+                             agx_iadd(b, p0, sr0, 0), 0));
+   agx_unit_test(b, k16);
+
+   b->cursor = agx_after_block(b1);
+   agx_index u1 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_index k32_1 = agx_mov_imm(b, 32, 0x3f800000);
+   agx_index k16_1 = agx_mov_imm(b, 16, 0x3c00);
+   agx_index p1 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_pack_sampler_lod_agx3_to(b, p1, lod);
+   agx_index sr1 = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_unit_test(b, agx_iadd(b, agx_iadd(b, u1, k32_1, 0),
+                             agx_iadd(b, p1, sr1, 0), 0));
+   agx_unit_test(b, k16_1);
+
+   b->cursor = agx_after_block(b2);
+   agx_unit_test(b, agx_mov_imm(b, 32, 0x40000000));
+
+   b->cursor = agx_after_block(b3);
+   agx_index u3 = agx_mov(b, agx_uniform(8, AGX_SIZE_32));
+   agx_index k32_3 = agx_mov_imm(b, 32, 0x3f800000);
+   agx_index p3 = agx_temp(b->shader, AGX_SIZE_32);
+   agx_pack_sampler_lod_agx3_to(b, p3, lod);
+   agx_index sr3 = agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X);
+   agx_unit_test(b, agx_iadd(b, agx_iadd(b, u3, k32_3, 0),
+                             agx_iadd(b, p3, sr3, 0), 0));
+
+   EXPECT_TRUE(agx_opt_cse_uniform_dom(b->shader, 64, 104));
+   expect_liveness_matches_fresh(b->shader);
+
+   /* uniforms_written=true keeps MOV u* unmerged while deduplicating MOV_IMM,
+    * PACK_SAMPLER_LOD_AGX3, and thread-constant compute GET_SR. */
+   EXPECT_EQ(count_uniform_mov(b1), 1u);
+   EXPECT_EQ(count_uniform_mov(b3), 1u);
+   EXPECT_EQ(count(b0, AGX_OPCODE_MOV_IMM), 2u);
+   EXPECT_EQ(count(b1, AGX_OPCODE_MOV_IMM), 0u);
+   EXPECT_EQ(count(b3, AGX_OPCODE_MOV_IMM), 0u);
+   EXPECT_EQ(count(b0, AGX_OPCODE_PACK_SAMPLER_LOD_AGX3), 1u);
+   EXPECT_EQ(count(b1, AGX_OPCODE_PACK_SAMPLER_LOD_AGX3), 0u);
+   EXPECT_EQ(count(b3, AGX_OPCODE_PACK_SAMPLER_LOD_AGX3), 0u);
+   EXPECT_EQ(count(b0, AGX_OPCODE_GET_SR), 1u);
+   EXPECT_EQ(count(b1, AGX_OPCODE_GET_SR), 0u);
+   EXPECT_EQ(count(b3, AGX_OPCODE_GET_SR), 0u);
+   ralloc_free(mem);
+}
+
+TEST(OptCseUniformDom, ExtendedOpsRespectStageSrPinStageFlagBudgetAndLoops)
+{
+   /* 1. Non-compute stage must not CSE GET_SR. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_block *b0 = agx_start_block(b->shader);
+      agx_block *b1 = agx_test_block(b->shader);
+      agx_block_add_successor(b0, b1);
+
+      b->cursor = agx_after_block(b0);
+      agx_unit_test(b, agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X));
+      b->cursor = agx_after_block(b1);
+      agx_unit_test(b, agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X));
+
+      EXPECT_FALSE(agx_opt_cse_uniform_dom(b->shader, 32, 64));
+      EXPECT_EQ(count(b1, AGX_OPCODE_GET_SR), 1u);
+      ralloc_free(mem);
+   }
+
+   /* 2. Non-thread-constant SR (exec-mask-dependent) must not CSE. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_block *b0 = agx_start_block(b->shader);
+      agx_block *b1 = agx_test_block(b->shader);
+      agx_block_add_successor(b0, b1);
+
+      b->cursor = agx_after_block(b0);
+      agx_unit_test(b, agx_get_sr(b, 16, AGX_SR_ACTIVE_THREAD_INDEX_IN_QUAD));
+      b->cursor = agx_after_block(b1);
+      agx_unit_test(b, agx_get_sr(b, 16, AGX_SR_ACTIVE_THREAD_INDEX_IN_QUAD));
+
+      EXPECT_FALSE(agx_opt_cse_uniform_dom(b->shader, 32, 64));
+      EXPECT_EQ(count(b1, AGX_OPCODE_GET_SR), 1u);
+      ralloc_free(mem);
+   }
+
+   /* 3. Staged MOV_IMM (agx3_tex_coord_stage) and pinned PACK_SAMPLER_LOD_AGX3
+    * (consumed by COLLECT) must stay unmerged. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_block *b0 = agx_start_block(b->shader);
+      agx_block *b1 = agx_test_block(b->shader);
+      agx_block_add_successor(b0, b1);
+
+      b->cursor = agx_after_block(b0);
+      agx_index lod = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index k0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *km0 = agx_mov_imm_to(b, k0, 7);
+      km0->agx3_tex_coord_stage = true;
+      agx_index p0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_pack_sampler_lod_agx3_to(b, p0, lod);
+      agx_unit_test(b, agx_iadd(b, k0, p0, 0));
+
+      b->cursor = agx_after_block(b1);
+      agx_index k1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *km1 = agx_mov_imm_to(b, k1, 7);
+      km1->agx3_tex_coord_stage = true;
+      agx_unit_test(b, k1);
+      agx_index p1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_pack_sampler_lod_agx3_to(b, p1, lod);
+      agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, vec, 2);
+      col->src[0] = p1;
+      col->src[1] = agx_mov_imm(b, 32, 0);
+      agx_unit_test(b, vec);
+
+      EXPECT_FALSE(agx_opt_cse_uniform_dom(b->shader, 32, 64));
+      EXPECT_EQ(count(b1, AGX_OPCODE_MOV_IMM), 2u);
+      EXPECT_EQ(count(b1, AGX_OPCODE_PACK_SAMPLER_LOD_AGX3), 1u);
+      ralloc_free(mem);
+   }
+
+   /* 4. Tight max_demand prevents raising demand for MOV_IMM / GET_SR. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_block *b0 = agx_start_block(b->shader);
+      agx_block *b1 = agx_test_block(b->shader);
+      agx_block *b2 = agx_test_block(b->shader);
+      agx_block_add_successor(b0, b1);
+      agx_block_add_successor(b1, b2);
+
+      b->cursor = agx_after_block(b0);
+      agx_unit_test(b, agx_mov_imm(b, 32, 0x1234));
+      agx_unit_test(b, agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X));
+
+      b->cursor = agx_after_block(b1);
+      agx_index q0 = agx_mov_imm(b, 32, 1);
+      agx_index q1 = agx_mov_imm(b, 32, 2);
+      agx_index q2 = agx_mov_imm(b, 32, 3);
+      agx_unit_test(b, agx_iadd(b, q0, agx_iadd(b, q1, q2, 0), 0));
+
+      b->cursor = agx_after_block(b2);
+      agx_unit_test(b, agx_mov_imm(b, 32, 0x1234));
+      agx_unit_test(b, agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X));
+
+      agx_compute_liveness(b->shader);
+      unsigned base = agx_calc_register_demand(b->shader, false);
+      EXPECT_FALSE(agx_opt_cse_uniform_dom(b->shader, base, 64));
+      EXPECT_EQ(count(b2, AGX_OPCODE_MOV_IMM), 1u);
+      EXPECT_EQ(count(b2, AGX_OPCODE_GET_SR), 1u);
+      EXPECT_LE(agx_calc_register_demand(b->shader, false), base);
+      ralloc_free(mem);
+   }
+
+   /* 5. Intervening loop blocks extending MOV_IMM / GET_SR across it. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      agx_block *pre1 = agx_start_block(b->shader);
+      agx_block *loop1 = agx_test_block(b->shader);
+      agx_block *pre2 = agx_test_block(b->shader);
+      loop1->loop_header = true;
+      agx_block_add_successor(pre1, loop1);
+      agx_block_add_successor(loop1, loop1);
+      agx_block_add_successor(loop1, pre2);
+
+      b->cursor = agx_after_block(pre1);
+      agx_unit_test(b, agx_mov_imm(b, 32, 0x5555));
+      agx_unit_test(b, agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X));
+
+      b->cursor = agx_after_block(loop1);
+      agx_unit_test(b, agx_mov_imm(b, 32, 1));
+
+      b->cursor = agx_after_block(pre2);
+      agx_unit_test(b, agx_mov_imm(b, 32, 0x5555));
+      agx_unit_test(b, agx_get_sr(b, 32, AGX_SR_THREAD_POSITION_IN_GRID_X));
+
+      EXPECT_FALSE(agx_opt_cse_uniform_dom(b->shader, 32, 64));
+      EXPECT_EQ(count(pre2, AGX_OPCODE_MOV_IMM), 1u);
+      EXPECT_EQ(count(pre2, AGX_OPCODE_GET_SR), 1u);
+      ralloc_free(mem);
    }
 }

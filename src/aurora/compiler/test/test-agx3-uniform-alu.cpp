@@ -20,6 +20,7 @@
 #include "agx_test.h"
 #include "agx_test_check.h"
 extern "C" {
+#include "agx3_transcode.h"
 #include "agx_nir.h"
 #include "agx_nir_texture.h"
 #include "aurora/isa/disasm.h"
@@ -79,10 +80,20 @@ TEST(AGX3UniformALU, PackedUniformLoadPointerBoundaries)
       }
       ralloc_free(mem);
    }
-   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
       AGX_OPCODE_DEVICE_STORE, 1, 448, AGX_SIZE_64));
-   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
       AGX_OPCODE_ATOMIC, 1, 448, AGX_SIZE_64));
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+      AGX_OPCODE_DEVICE_STORE, 1, 508, AGX_SIZE_64));
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+      AGX_OPCODE_ATOMIC, 1, 508, AGX_SIZE_64));
+   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+      AGX_OPCODE_DEVICE_STORE, 1, 450, AGX_SIZE_64));
+   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+      AGX_OPCODE_ATOMIC, 1, 510, AGX_SIZE_64));
+   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+      AGX_OPCODE_DEVICE_STORE, 1, 512, AGX_SIZE_64));
 }
 
 static uint32_t
@@ -171,7 +182,9 @@ TEST(AGX3UniformALU, UniformDifferencePreservesPositiveZero)
 
 TEST(AGX3UniformALU, UniformDifferenceMayNegateRelaxedZero)
 {
-   EXPECT_EQ(uniform_difference_zero_bits(true), 0x80000000u);
+   /* AGX3C encodes f32add(u, -r) natively, so even relaxed signed-zero keeps
+    * the exact difference (+0.0) without rewriting to -(r - u). */
+   EXPECT_EQ(uniform_difference_zero_bits(true), 0u);
 }
 
 TEST(AGX3UniformALU, CSEKeepsDifferentSignedZeroContracts)
@@ -262,12 +275,13 @@ TEST(AGX3FetchBanks, MultisampleRetirementPreservesPendingR0)
 TEST(AGX3FetchBanks, ImageRetirementPreservesPendingR0)
 {
    /* Image reads stage from half 16 and have six operand banks: the seventh
-    * read recycles the first bank while the second read's r0 is in flight,
-    * and carries the retirement on its own coordinates. */
+    * read recycles the first bank while the second read's r0 is in flight.
+    * On AGX3C (M5), the bank retirement folds onto the seventh read's first
+    * staging COPY directly without touching r0 or emitting a wait carrier. */
    unsigned r0 = ~0u, coords = ~0u;
    retirement_carriers(false, 7, &r0, &coords);
    EXPECT_EQ(r0, 0u);
-   EXPECT_EQ(coords, 1u);
+   EXPECT_EQ(coords, 0u);
 }
 
 static agx_instr *
@@ -292,10 +306,14 @@ split_test_registers(agx_builder *b, agx_instr *I, unsigned x, unsigned y,
    fetch->nr_srcs = 8;
    fetch->dest[0] = I->dest[0];
    memcpy(fetch->src, I->src, 6 * sizeof(agx_index));
-   fetch->src[0] = agx_register(x, AGX_SIZE_32);
-   fetch->src[6] = agx_register(y, AGX_SIZE_32);
-   fetch->src[7] = I->dim != AGX_DIM_2D ? agx_register(sample, AGX_SIZE_32)
-                                        : agx_null();
+   auto raw_reg = [](unsigned val) {
+      agx_index r = agx_register(0, AGX_SIZE_32);
+      r.value = val;
+      return r;
+   };
+   fetch->src[0] = raw_reg(x);
+   fetch->src[6] = raw_reg(y);
+   fetch->src[7] = I->dim != AGX_DIM_2D ? raw_reg(sample) : agx_null();
    fetch->agx3_split_coords = true;
    agx_cursor cursor = agx_before_instr(I);
    agx_builder_insert(&cursor, fetch);
@@ -382,7 +400,8 @@ TEST(AGX3FetchBanks, SplitCoordinatesReplaceCollects)
    agx_builder *b = agx_test_builder(mem);
    b->shader->key = &key;
    b->shader->stage = MESA_SHADER_COMPUTE;
-   agx_index x = agx_mov_imm(b, 32, 5), y = agx_mov_imm(b, 32, 7);
+   agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32)),
+             y = agx_preload(b, agx_register(2, AGX_SIZE_32));
    agx_index samples[2] = {agx_mov_imm(b, 32, 0), agx_mov_imm(b, 32, 1)};
    for (unsigned i = 0; i < 2; ++i) {
       agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
@@ -393,16 +412,27 @@ TEST(AGX3FetchBanks, SplitCoordinatesReplaceCollects)
       split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), coords,
                        AGX_DIM_2D_MS);
    }
-   /* A uniform component cannot be staged in place: keep the vector. */
-   agx_index uniform_coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
-   agx_instr *collect = agx_collect_to(b, uniform_coords, 2);
-   collect->src[0] = x;
-   collect->src[1] = agx_uniform(8, AGX_SIZE_32);
-   split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), uniform_coords,
+   /* Direct uniform X/Y coordinates split and stage directly. */
+   agx_index direct_uni = agx_uniform(8, AGX_SIZE_32);
+   agx_index direct_coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+   agx_instr *direct_collect = agx_collect_to(b, direct_coords, 2);
+   direct_collect->src[0] = x;
+   direct_collect->src[1] = direct_uni;
+   split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), direct_coords,
                     AGX_DIM_2D);
 
+   /* A uniform layer component (c=2) cannot be staged in place: keep the
+    * vector. */
+   agx_index uniform_coords = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+   agx_instr *collect = agx_collect_to(b, uniform_coords, 3);
+   collect->src[0] = x;
+   collect->src[1] = y;
+   collect->src[2] = direct_uni;
+   split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), uniform_coords,
+                    AGX_DIM_2D_ARRAY);
+
    EXPECT_TRUE(agx3_split_texture_coordinates(b->shader));
-   unsigned split = 0, vector = 0;
+   unsigned split = 0, split_direct = 0, vector = 0;
    agx_foreach_instr_global(b->shader, I) {
       if (I->op != AGX_OPCODE_TEXTURE_LOAD)
          continue;
@@ -414,12 +444,19 @@ TEST(AGX3FetchBanks, SplitCoordinatesReplaceCollects)
       }
       ASSERT_EQ(I->nr_srcs, 8);
       EXPECT_EQ(I->src[0].value, x.value);
-      EXPECT_EQ(I->src[6].value, y.value);
-      EXPECT_EQ(I->src[7].value, samples[split].value);
+      if (I->dim == AGX_DIM_2D) {
+         EXPECT_TRUE(agx_is_equiv(I->src[6], direct_uni));
+         EXPECT_TRUE(agx_is_null(I->src[7]));
+         ++split_direct;
+      } else {
+         EXPECT_EQ(I->src[6].value, y.value);
+         EXPECT_EQ(I->src[7].value, samples[split].value);
+         ++split;
+      }
       EXPECT_EQ(I->src[3].type, AGX_INDEX_IMMEDIATE);
-      ++split;
    }
    EXPECT_EQ(split, 2u);
+   EXPECT_EQ(split_direct, 1u);
    EXPECT_EQ(vector, 1u);
 
    /* Other encodings keep their coordinate vectors. */
@@ -462,8 +499,10 @@ TEST(AGX3ImageWrite, SplitReadsScalarsAndUniformIndex)
       b->shader->stage = MESA_SHADER_COMPUTE;
 
       const agx_index heap = agx_uniform(20, AGX_SIZE_64);
-      agx_index x = agx_mov_imm(b, 32, 5), y = agx_mov_imm(b, 32, 7);
-      agx_index z = agx_mov_imm(b, 32, 9), v = agx_mov_imm(b, 32, 11);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index z = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index v = agx_preload(b, agx_register(6, AGX_SIZE_32));
       agx_index low = agx_mov(b, agx_uniform(12, AGX_SIZE_32));
       agx_index high = agx_mov(b, agx_uniform(300, AGX_SIZE_32));
       auto store = [&](agx_index data, agx_index coords, agx_index index,
@@ -479,11 +518,12 @@ TEST(AGX3ImageWrite, SplitReadsScalarsAndUniformIndex)
       agx_index whole = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
       split_test_fetch(b, whole, split_write_vector(b, {x, y}), AGX_DIM_2D);
       store(whole, split_write_vector(b, {y, x}), high, AGX_DIM_2D);
-      /* 2: vectors that something else needs, or that hold a uniform. */
+      /* 2: vectors that something else needs, or that hold an unaligned
+       * uniform. */
       agx_index shared = split_write_vector(b, {x, y});
       split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4), shared,
                        AGX_DIM_2D);
-      store(split_write_vector(b, {v, v, v, agx_uniform(8, AGX_SIZE_32)}),
+      store(split_write_vector(b, {v, v, v, agx_uniform(9, AGX_SIZE_32)}),
             shared, z, AGX_DIM_2D);
 
       const bool agx3 = encoding != AGX_ISA_ENCODING_AGX2;
@@ -499,8 +539,10 @@ TEST(AGX3ImageWrite, SplitReadsScalarsAndUniformIndex)
       ASSERT_EQ(I->nr_srcs, AGX3_SPLIT_WRITE_SRCS);
       EXPECT_TRUE(I->agx3_split_write_data && I->agx3_split_write_coords);
       EXPECT_EQ(I->dim, AGX_DIM_3D);
-      for (unsigned c = 0; c < 4; ++c)
-         EXPECT_TRUE(agx_is_equiv(agx3_image_write_data(I, c), v)) << c;
+      for (unsigned c = 0; c < 4; ++c) {
+         const agx_index expected = c == 2 ? agx_immediate32(0) : v;
+         EXPECT_TRUE(agx_is_equiv(agx3_image_write_data(I, c), expected)) << c;
+      }
       EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 0), x));
       EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 1), y));
       EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 2), z));
@@ -525,6 +567,209 @@ TEST(AGX3ImageWrite, SplitReadsScalarsAndUniformIndex)
 
       /* Nothing is left to do. */
       EXPECT_FALSE(agx3_split_image_writes(b->shader));
+      ralloc_free(mem);
+   }
+}
+
+/* Copy-propagation can fold a uniform or immediate directly into a COLLECT
+ * before agx3_split_image_writes() runs. Split those vectors directly when
+ * the component slot supports direct scalar staging, while rejecting 2D_ARRAY
+ * layer slots, unaligned uniforms, and mutable uniforms. */
+TEST(AGX3ImageWrite, SplitCollectWithDirectUniformAndImmediate)
+{
+   struct cfg {
+      enum agx_isa_encoding encoding;
+      enum agx_chip chip;
+      bool emit_agx3d;
+   };
+   const cfg cfgs[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   };
+
+   for (const cfg &c : cfgs) {
+      SCOPED_TRACE(c.chip);
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = c.encoding;
+      key.dev.chip = c.chip;
+      key.dev.emit_agx3d = c.emit_agx3d;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      const agx_index heap = agx_uniform(20, AGX_SIZE_64);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index v = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      const agx_index u12 = agx_uniform(12, AGX_SIZE_32);
+      const agx_index u14 = agx_uniform(14, AGX_SIZE_32);
+      const agx_index one = agx_immediate32(0x3f800000);
+      const agx_index three = agx_immediate32(3);
+
+      /* 0: 3D write with folded uniform, immediate, and undef components. */
+      agx_image_write(b,
+                      split_write_vector(b, {v, u12, one, agx_undef(AGX_SIZE_32)}),
+                      split_write_vector(b, {x, u14, three}), agx_immediate(0),
+                      heap, agx_immediate(0), AGX_DIM_3D, false);
+      /* 1: 2D_ARRAY write with immediate layer (c=2 >= coord_direct) stays
+       * unsplit for coords, while data still splits. */
+      agx_image_write(b, split_write_vector(b, {v, v, v, one}),
+                      split_write_vector(b, {x, y, three}), agx_immediate(0),
+                      heap, agx_immediate(0), AGX_DIM_2D_ARRAY, false);
+      /* 2: 2D_ARRAY write with undef layer (c=2 >= coord_direct) stays
+       * unsplit for coords. */
+      agx_image_write(
+         b, split_write_vector(b, {v, v, v, v}),
+         split_write_vector(b, {u12, y, agx_undef(AGX_SIZE_32)}),
+         agx_immediate(0), heap, agx_immediate(0), AGX_DIM_2D_ARRAY, false);
+      /* 3: Unaligned uniform in data and negated uniform in coords stay
+       * unsplit. */
+      agx_image_write(
+         b, split_write_vector(b, {v, agx_uniform(9, AGX_SIZE_32), v, v}),
+         split_write_vector(b, {x, agx_neg(u12)}),
+         agx_immediate(0), heap, agx_immediate(0), AGX_DIM_2D, false);
+
+      EXPECT_TRUE(agx3_split_image_writes(b->shader));
+
+      agx_instr *I = split_write_nth(b->shader, 0);
+      ASSERT_EQ(I->nr_srcs, AGX3_SPLIT_WRITE_SRCS);
+      EXPECT_TRUE(I->agx3_split_write_data && I->agx3_split_write_coords);
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_data(I, 0), v));
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_data(I, 1), u12));
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_data(I, 2), one));
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_data(I, 3), agx_immediate32(0)));
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 0), x));
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 1), u14));
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 2), three));
+
+      I = split_write_nth(b->shader, 1);
+      ASSERT_EQ(I->nr_srcs, AGX3_SPLIT_WRITE_SRCS);
+      EXPECT_TRUE(I->agx3_split_write_data);
+      EXPECT_FALSE(I->agx3_split_write_coords);
+
+      I = split_write_nth(b->shader, 2);
+      ASSERT_EQ(I->nr_srcs, AGX3_SPLIT_WRITE_SRCS);
+      EXPECT_TRUE(I->agx3_split_write_data);
+      EXPECT_FALSE(I->agx3_split_write_coords);
+
+      I = split_write_nth(b->shader, 3);
+      EXPECT_EQ(I->nr_srcs, 5);
+      EXPECT_FALSE(I->agx3_split_write_data);
+      EXPECT_FALSE(I->agx3_split_write_coords);
+
+      ralloc_free(mem);
+
+      /* Mutable uniforms forbid uniform staging, while immediates stay valid. */
+      mem = ralloc_context(NULL);
+      b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+      x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      v = agx_preload(b, agx_register(6, AGX_SIZE_32));
+      agx_uniform_store(b, v, agx_immediate(12), 1);
+      agx_image_write(b, split_write_vector(b, {v, u12, v, v}),
+                      split_write_vector(b, {x, three}), agx_immediate(0),
+                      heap, agx_immediate(0), AGX_DIM_2D, false);
+
+      EXPECT_TRUE(agx3_split_image_writes(b->shader));
+      I = split_write_nth(b->shader, 0);
+      ASSERT_EQ(I->nr_srcs, AGX3_SPLIT_WRITE_SRCS);
+      EXPECT_FALSE(I->agx3_split_write_data);
+      EXPECT_TRUE(I->agx3_split_write_coords);
+      EXPECT_TRUE(agx_is_equiv(agx3_image_write_coord(I, 1), three));
+      ralloc_free(mem);
+   }
+}
+
+/* Sample coordinate COLLECTs whose components were already copy-propagated to
+ * direct uniforms or immediates split cleanly on M4, M5 and M6, while 2D_ARRAY
+ * layer components and texel fetches reject direct uniform/immediate coords. */
+TEST(AGX3FetchBanks, SplitSampleCollectWithDirectUniformAndImmediate)
+{
+   struct cfg {
+      enum agx_isa_encoding encoding;
+      enum agx_chip chip;
+      bool emit_agx3d;
+   };
+   const cfg cfgs[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, false},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, true},
+   };
+
+   for (const cfg &c : cfgs) {
+      SCOPED_TRACE(c.chip);
+      void *mem = ralloc_context(NULL);
+      agx_shader_key key = {};
+      key.dev.encoding = c.encoding;
+      key.dev.chip = c.chip;
+      key.dev.emit_agx3d = c.emit_agx3d;
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      const agx_index u12 = agx_uniform(12, AGX_SIZE_32);
+      const agx_index half = agx_immediate32(0x3f000000);
+      const agx_index tex = agx_uniform(24, AGX_SIZE_64);
+      const agx_index smp = agx_uniform(28, AGX_SIZE_64);
+
+      /* 0: 3D sample with direct uniform y and immediate z splits cleanly. */
+      agx_instr *s3d = agx_texture_sample_to(
+         b, agx_vec_temp(b->shader, AGX_SIZE_32, 4),
+         split_write_vector(b, {x, u12, half}), agx_immediate(0),
+         agx_immediate(0), tex, smp, agx_null(), AGX_DIM_3D,
+         AGX_LOD_MODE_AUTO_LOD, 15, false, false, false, AGX_GATHER_NONE,
+         false);
+      (void)s3d;
+
+      /* 1: 2D_ARRAY sample with uniform layer (c=2 >= direct_count) stays
+       * unsplit. */
+      agx_texture_sample_to(
+         b, agx_vec_temp(b->shader, AGX_SIZE_32, 4),
+         split_write_vector(b, {x, y, u12}), agx_immediate(0),
+         agx_immediate(0), tex, smp, agx_null(), AGX_DIM_2D_ARRAY,
+         AGX_LOD_MODE_AUTO_LOD, 15, false, false, false, AGX_GATHER_NONE,
+         false);
+
+      /* 2: 2D texel fetch with direct uniform coord splits cleanly. */
+      split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4),
+                       split_write_vector(b, {x, u12}), AGX_DIM_2D);
+
+      /* 3: 2D_ARRAY texel fetch with uniform layer (c=2 >= direct_count)
+       * stays unsplit. */
+      split_test_fetch(b, agx_vec_temp(b->shader, AGX_SIZE_32, 4),
+                       split_write_vector(b, {x, y, u12}), AGX_DIM_2D_ARRAY);
+
+      EXPECT_TRUE(agx3_split_texture_coordinates(b->shader));
+
+      unsigned idx = 0;
+      agx_foreach_instr_global(b->shader, I) {
+         if (I->op != AGX_OPCODE_TEXTURE_SAMPLE &&
+             I->op != AGX_OPCODE_TEXTURE_LOAD)
+            continue;
+         if (idx == 0) {
+            ASSERT_TRUE(I->agx3_split_coords);
+            ASSERT_EQ(I->nr_srcs, 8);
+            EXPECT_TRUE(agx_is_equiv(I->src[0], x));
+            EXPECT_TRUE(agx_is_equiv(I->src[6], u12));
+            EXPECT_TRUE(agx_is_equiv(I->src[7], half));
+         } else if (idx == 2) {
+            ASSERT_TRUE(I->agx3_split_coords);
+            ASSERT_EQ(I->nr_srcs, 8);
+            EXPECT_TRUE(agx_is_equiv(I->src[0], x));
+            EXPECT_TRUE(agx_is_equiv(I->src[6], u12));
+            EXPECT_TRUE(agx_is_null(I->src[7]));
+         } else {
+            EXPECT_FALSE(I->agx3_split_coords) << idx;
+         }
+         ++idx;
+      }
+      EXPECT_EQ(idx, 4u);
       ralloc_free(mem);
    }
 }
@@ -580,14 +825,26 @@ TEST(AGX3FetchBanks, SplitCoordinatesAGX3B)
       EXPECT_NE(scattered, vector);
       EXPECT_FALSE(
          split_test_pack(dim, 40, 40, 40, false, AGX_ISA_ENCODING_AGX3B).empty());
-      /* AGX3B stages split coordinates with seven-bit COPY: >= 128 refuses. */
-      EXPECT_TRUE(
+      /* AGX3B stages split x/y with eight-bit COPY (0..254, >= 256 refuses)
+       * and 2D_MS/2D_ARRAY third coords with PACK_SMPIR (0..190, >= 192
+       * refuses). */
+      EXPECT_FALSE(
          split_test_pack(dim, 128, 20, 60, false, AGX_ISA_ENCODING_AGX3B).empty());
+      EXPECT_FALSE(
+         split_test_pack(dim, 254, 252, 60, false, AGX_ISA_ENCODING_AGX3B).empty());
       EXPECT_TRUE(
-         split_test_pack(dim, 20, 128, 60, false, AGX_ISA_ENCODING_AGX3B).empty());
+         split_test_pack(dim, 256, 20, 60, false, AGX_ISA_ENCODING_AGX3B).empty());
+      EXPECT_TRUE(
+         split_test_pack(dim, 20, 256, 60, false, AGX_ISA_ENCODING_AGX3B).empty());
       if (dim != AGX_DIM_2D) {
-         EXPECT_TRUE(
+         EXPECT_FALSE(
             split_test_pack(dim, 20, 22, 128, false, AGX_ISA_ENCODING_AGX3B)
+               .empty());
+         EXPECT_FALSE(
+            split_test_pack(dim, 20, 22, 190, false, AGX_ISA_ENCODING_AGX3B)
+               .empty());
+         EXPECT_TRUE(
+            split_test_pack(dim, 20, 22, 192, false, AGX_ISA_ENCODING_AGX3B)
                .empty());
       }
    }
@@ -695,7 +952,7 @@ TEST(AGX3FetchBanks, SplitSampleCoordinatesStageLikeVector)
     * the reference may have discarded it. */
    EXPECT_TRUE(split_test_pack_sample(30, 11, 30).empty());
 
-   /* AGX3B split 2D samples stage with seven-bit COPY and refuse >= 128. */
+   /* AGX3B split 2D samples stage with eight-bit COPY (0..254) and refuse >= 256. */
    for (int reference : {-1, 30}) {
       SCOPED_TRACE(reference);
       const std::vector<uint8_t> vector =
@@ -708,8 +965,16 @@ TEST(AGX3FetchBanks, SplitSampleCoordinatesStageLikeVector)
       EXPECT_FALSE(
          split_test_pack_sample(21, 21, reference, true, AGX_ISA_ENCODING_AGX3B)
             .empty());
-      EXPECT_TRUE(
+      EXPECT_FALSE(
          split_test_pack_sample(64, 11, reference, false, AGX_ISA_ENCODING_AGX3B)
+            .empty());
+      EXPECT_FALSE(
+         split_test_pack_sample(127, 126, reference, false,
+                                AGX_ISA_ENCODING_AGX3B)
+            .empty());
+      EXPECT_TRUE(
+         split_test_pack_sample(128, 11, reference, false,
+                                AGX_ISA_ENCODING_AGX3B)
             .empty());
    }
    EXPECT_TRUE(
@@ -748,8 +1013,9 @@ TEST(AGX3FetchBanks, SplitSampleCoordinatesReplaceCollects)
    agx_builder *b = agx_test_builder(mem);
    b->shader->key = &key;
    b->shader->stage = MESA_SHADER_FRAGMENT;
-   agx_index x = agx_mov_imm(b, 32, 5), y = agx_mov_imm(b, 32, 7);
-   agx_index reference = agx_mov_imm(b, 32, 9);
+   agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+   agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+   agx_index reference = agx_preload(b, agx_register(4, AGX_SIZE_32));
    agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
    agx_instr *collect = agx_collect_to(b, coords, 2);
    collect->src[0] = x;
@@ -878,15 +1144,34 @@ TEST(AGX3FetchBanks, SplitSample3DAnd2DArrayStageLikeVector)
             EXPECT_EQ(scattered.size(), vector.size());
             EXPECT_NE(scattered, vector);
 
-            /* Third coordinate (layer / z) stays in the seven-bit GPR bank on
-             * both encodings; x and y may sit above 128 on AGX3C only. */
-            EXPECT_TRUE(split_test_pack_sample3(dim, 21, 9, 64, -1, reg_lod,
-                                                AGX_LOD_MODE_LOD_MIN, false,
-                                                enc)
-                           .empty());
+            /* Third coordinate (layer / z) stays below 128 on AGX3C; on AGX3B
+             * 3D z uses eight-bit COPY (< 256) and 2D_ARRAY layer uses
+             * PACK_SMPIR (< 192). x and y reach the upper bank on both. */
+            if (enc == AGX_ISA_ENCODING_AGX3C) {
+               EXPECT_TRUE(split_test_pack_sample3(dim, 21, 9, 64, -1, reg_lod,
+                                                   AGX_LOD_MODE_LOD_MIN, false,
+                                                   enc)
+                              .empty());
+            } else {
+               const unsigned max_z_word = dim == AGX_DIM_3D ? 127u : 95u;
+               EXPECT_FALSE(split_test_pack_sample3(dim, 21, 9, 64, -1, reg_lod,
+                                                    AGX_LOD_MODE_LOD_MIN, false,
+                                                    enc)
+                               .empty());
+               EXPECT_FALSE(split_test_pack_sample3(dim, 21, 9, max_z_word, -1,
+                                                    reg_lod,
+                                                    AGX_LOD_MODE_LOD_MIN, false,
+                                                    enc)
+                               .empty());
+               EXPECT_TRUE(split_test_pack_sample3(dim, 21, 9, max_z_word + 1,
+                                                   -1, reg_lod,
+                                                   AGX_LOD_MODE_LOD_MIN, false,
+                                                   enc)
+                              .empty());
+            }
             const std::vector<uint8_t> high_xy = split_test_pack_sample3(
                dim, 100, 75, 15, -1, reg_lod, AGX_LOD_MODE_LOD_MIN, true, enc);
-            EXPECT_EQ(high_xy.empty(), enc == AGX_ISA_ENCODING_AGX3B);
+            EXPECT_FALSE(high_xy.empty());
 
             /* Overlap between a split coordinate and register LOD refuses. */
             if (reg_lod >= 0) {
@@ -1125,9 +1410,10 @@ TEST(AGX3FetchBanks, SplitSample3DAnd2DArrayReplaceCollects)
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_FRAGMENT;
-      agx_index x = agx_mov_imm(b, 32, 5), y = agx_mov_imm(b, 32, 7),
-                z = agx_mov_imm(b, 32, 1);
-      agx_index ref = agx_mov_imm(b, 32, 9);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index y = agx_preload(b, agx_register(2, AGX_SIZE_32));
+      agx_index z = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index ref = agx_preload(b, agx_register(6, AGX_SIZE_32));
       agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
       agx_instr *collect = agx_collect_to(b, coords, 3);
       collect->src[0] = x;
@@ -1255,10 +1541,25 @@ TEST(AGX3FetchBanks, SplitImageLoadAnd3DFetchStageLikeVector)
          ASSERT_FALSE(scat.empty());
          EXPECT_EQ(scat.size(), vec.size());
          EXPECT_NE(scat, vec);
-         EXPECT_TRUE(split_test_pack_fetch_op(AGX_OPCODE_TEXTURE_LOAD,
-                                              AGX_DIM_3D, 20, 22, 128, reg_lod,
-                                              false, enc)
-                        .empty());
+         if (enc == AGX_ISA_ENCODING_AGX3C) {
+            EXPECT_TRUE(split_test_pack_fetch_op(AGX_OPCODE_TEXTURE_LOAD,
+                                                 AGX_DIM_3D, 20, 22, 128,
+                                                 reg_lod, false, enc)
+                           .empty());
+         } else {
+            EXPECT_FALSE(split_test_pack_fetch_op(AGX_OPCODE_TEXTURE_LOAD,
+                                                  AGX_DIM_3D, 20, 22, 128,
+                                                  reg_lod, false, enc)
+                            .empty());
+            EXPECT_FALSE(split_test_pack_fetch_op(AGX_OPCODE_TEXTURE_LOAD,
+                                                  AGX_DIM_3D, 20, 22, 254,
+                                                  reg_lod, false, enc)
+                            .empty());
+            EXPECT_TRUE(split_test_pack_fetch_op(AGX_OPCODE_TEXTURE_LOAD,
+                                                 AGX_DIM_3D, 20, 22, 256,
+                                                 reg_lod, false, enc)
+                           .empty());
+         }
          if (reg_lod) {
             EXPECT_TRUE(split_test_pack_fetch_op(AGX_OPCODE_TEXTURE_LOAD,
                                                  AGX_DIM_3D, 100, 22, 24, true,
@@ -1349,8 +1650,11 @@ TEST(AGX3FetchBanks, SplitImageLoadAnd3DFetchReplaceCollects)
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
       b->shader->stage = MESA_SHADER_COMPUTE;
-      agx_index x = agx_mov_imm(b, 32, 5), y = agx_mov_imm(b, 32, 7),
-                z = agx_mov_imm(b, 32, 2);
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32)),
+                y = agx_preload(b, agx_register(2, AGX_SIZE_32)),
+                z = agx_preload(b, agx_register(4, AGX_SIZE_32));
+      agx_index ix = agx_mov_imm(b, 32, 5), iy = agx_mov_imm(b, 32, 7),
+                iz = agx_mov_imm(b, 32, 2);
       agx_index c2 = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
       agx_instr *col2 = agx_collect_to(b, c2, 2);
       col2->src[0] = x;
@@ -1360,6 +1664,11 @@ TEST(AGX3FetchBanks, SplitImageLoadAnd3DFetchReplaceCollects)
       col3->src[0] = x;
       col3->src[1] = y;
       col3->src[2] = z;
+      agx_index c3_imm = agx_vec_temp(b->shader, AGX_SIZE_32, 3);
+      agx_instr *col3_imm = agx_collect_to(b, c3_imm, 3);
+      col3_imm->src[0] = ix;
+      col3_imm->src[1] = iy;
+      col3_imm->src[2] = iz;
 
       agx_instr *img2d = agx_alloc_instr(b, AGX_OPCODE_IMAGE_LOAD, 1, 6);
       img2d->dest[0] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
@@ -1400,6 +1709,19 @@ TEST(AGX3FetchBanks, SplitImageLoadAnd3DFetchReplaceCollects)
       img3d->mask = 0xf;
       agx_builder_insert(&b->cursor, img3d);
 
+      agx_instr *img3d_imm = agx_alloc_instr(b, AGX_OPCODE_IMAGE_LOAD, 1, 6);
+      img3d_imm->dest[0] = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      img3d_imm->src[0] = c3_imm;
+      img3d_imm->src[1] = agx_immediate(0);
+      img3d_imm->src[2] = agx_immediate(0);
+      img3d_imm->src[3] = agx_immediate(0);
+      img3d_imm->src[4] = agx_immediate(0);
+      img3d_imm->src[5] = agx_null();
+      img3d_imm->dim = AGX_DIM_3D;
+      img3d_imm->lod_mode = AGX_LOD_MODE_LOD_MIN;
+      img3d_imm->mask = 0xf;
+      agx_builder_insert(&b->cursor, img3d_imm);
+
       EXPECT_TRUE(agx3_split_texture_coordinates(b->shader));
       unsigned split = 0;
       agx_foreach_instr_global(b->shader, I) {
@@ -1407,15 +1729,21 @@ TEST(AGX3FetchBanks, SplitImageLoadAnd3DFetchReplaceCollects)
             continue;
          ASSERT_TRUE(I->agx3_split_coords);
          ASSERT_EQ(I->nr_srcs, 8);
-         EXPECT_EQ(I->src[0].value, x.value);
-         EXPECT_EQ(I->src[6].value, y.value);
-         if (I->dim == AGX_DIM_2D)
-            EXPECT_TRUE(agx_is_null(I->src[7]));
-         else
-            EXPECT_EQ(I->src[7].value, z.value);
+         if (split == 3) {
+            EXPECT_TRUE(agx_is_equiv(I->src[0], agx_immediate(5)));
+            EXPECT_TRUE(agx_is_equiv(I->src[6], agx_immediate(7)));
+            EXPECT_TRUE(agx_is_equiv(I->src[7], agx_immediate(2)));
+         } else {
+            EXPECT_EQ(I->src[0].value, x.value);
+            EXPECT_EQ(I->src[6].value, y.value);
+            if (I->dim == AGX_DIM_2D)
+               EXPECT_TRUE(agx_is_null(I->src[7]));
+            else
+               EXPECT_EQ(I->src[7].value, z.value);
+         }
          ++split;
       }
-      EXPECT_EQ(split, 3u);
+      EXPECT_EQ(split, 4u);
       ralloc_free(mem);
    }
 }
@@ -1557,9 +1885,9 @@ TEST(AGX3UniformALU, TextureUniformOperandPairs)
 
 TEST(AGX3UniformALU, M5TextureUniformMixedOperands)
 {
-   /* Non-G18G AGX3C fragment/compute SMP can keep a low-file 64-bit uniform
-    * texture or sampler handle alongside either a GPR or uniform partner, but
-    * never alongside an immediate. G18G keeps uniform handles paired. */
+   /* AGX3C (including G18G) fragment/compute SMP can keep a low-file 64-bit
+    * uniform texture or sampler handle alongside either a GPR or uniform
+    * partner, but never alongside an immediate. */
    enum other { OTHER_UNIFORM, OTHER_IMMEDIATE, OTHER_REGISTER };
    for (bool g18g : {false, true}) {
       for (bool uniform_sampler : {false, true}) {
@@ -1589,7 +1917,7 @@ TEST(AGX3UniformALU, M5TextureUniformMixedOperands)
             agx_optimizer_forward(b->shader);
             agx_lower_uniform_sources(b->shader);
             const bool keep_u = other == OTHER_UNIFORM ||
-                                (!g18g && other == OTHER_REGISTER);
+                                other == OTHER_REGISTER;
             const unsigned u_src = uniform_sampler ? 4 : 3;
             const unsigned p_src = uniform_sampler ? 3 : 4;
             EXPECT_EQ(I->src[u_src].type == AGX_INDEX_UNIFORM, keep_u)
@@ -1782,15 +2110,17 @@ TEST(AGX3UniformALU, MinmaxBoundariesAndNoWaitAliasing)
                   bool ok = agx3_uniform_minmax_encode(
                      AGX_ISA_ENCODING_AGX3B, reg, reg, uniform, half, maximum,
                      false, false, false, wait, bytes, &length);
-                  ASSERT_EQ(ok, (wait & (wait - 1)) == 0)
+                  ASSERT_TRUE(ok)
                      << "half=" << half << " uniform=" << uniform
-                     << " reg=" << reg;
-                  if (ok) {
-                     EXPECT_TRUE(
-                        encodings.insert(std::string((char *)bytes, length))
-                           .second);
-                  }
+                     << " reg=" << reg << " wait=" << wait;
+                  EXPECT_TRUE(
+                     encodings.insert(std::string((char *)bytes, length))
+                        .second);
                }
+               uint8_t bytes[16], length;
+               EXPECT_FALSE(agx3_uniform_minmax_encode(
+                  AGX_ISA_ENCODING_AGX3B, reg, reg, uniform, half, maximum,
+                  false, false, false, 0x40, bytes, &length));
             }
          }
       }
@@ -1843,16 +2173,16 @@ TEST(AGX3UniformALU, RefusesInvalidInputsWithoutWriting)
                                           AGX3_UNIFORM_FADD, 0, src, false,
                                           false, 0, bytes, &length));
    src[1].discard = false;
-   /* M5 ADD takes one uniform and one register; only the uniform may be
-    * negated, and the result is never saturated. */
+   /* M5 ADD natively supports negated registers and saturate, but still
+    * requires at least one register operand. */
    src[0].neg = true;
-   EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
-                                          AGX3_UNIFORM_FADD, 0, src, false,
-                                          false, 0, bytes, &length));
+   EXPECT_TRUE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
+                                         AGX3_UNIFORM_FADD, 0, src, false,
+                                         false, 0, bytes, &length));
    src[0].neg = false;
-   EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
-                                          AGX3_UNIFORM_FADD, 0, src, true,
-                                          false, 0, bytes, &length));
+   EXPECT_TRUE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
+                                         AGX3_UNIFORM_FADD, 0, src, true,
+                                         false, 0, bytes, &length));
    src[0].kind = AGX3_FLOAT_UNIFORM;
    EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
                                           AGX3_UNIFORM_FADD, 0, src, false,
@@ -2493,17 +2823,22 @@ TEST(AGX3UniformALU, M5LoweringRetainsWitnessedFloatUniforms)
    agx_instr *fma_imm = agx_ffma_to(b, agx_temp(b->shader, AGX_SIZE_32),
                                     value, agx_uniform(70, AGX_SIZE_16),
                                     agx_immediate_f(1.0));
-   /* An absolute uniform is not a witnessed operand. */
+   /* Same-width absolute uniform is natively supported; a modified mixed-width
+    * half uniform in an f32 op stays materialized. */
    agx_instr *add_abs = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32),
                                     value,
                                     agx_abs(agx_uniform(158, AGX_SIZE_32)));
+   agx_instr *add_mixed_abs =
+      agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), value,
+                  agx_abs(agx_uniform(70, AGX_SIZE_16)));
    agx_lower_uniform_sources(b->shader);
    EXPECT_EQ(mul->src[1].type, AGX_INDEX_UNIFORM);
    EXPECT_EQ(add->src[1].type, AGX_INDEX_UNIFORM);
    EXPECT_EQ(fma->src[0].type, AGX_INDEX_UNIFORM);
    EXPECT_EQ(fma->src[2].type, AGX_INDEX_UNIFORM);
    EXPECT_EQ(fma_imm->src[1].type, AGX_INDEX_UNIFORM);
-   EXPECT_NE(add_abs->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(add_abs->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_NE(add_mixed_abs->src[1].type, AGX_INDEX_UNIFORM);
    ralloc_free(mem);
 }
 
@@ -2944,8 +3279,8 @@ TEST(AGX3UniformALU, M5IntegerUniformSelectInvalidFormsAreTransactional)
       agx3_isel_desc d = good;
       switch (mode) {
       case 0: d.cmp0_uniform = true; break;
-      case 1: d.dest_16 = true; break;
-      case 2: d.cmp_16 = true; break;
+      case 1: d.cmp0_uniform = true; d.cmp1_uniform = false; d.cmp0 = 379; break;
+      case 2: d.cmp0_uniform = true; d.cmp1_uniform = false; d.cmp0 = 512; break;
       case 3: d.cmp_mixed_width = true; break;
       case 4: d.cmp1 = 379; break;
       case 5: d.cmp1 = 512; break;
@@ -2981,8 +3316,13 @@ TEST(AGX3UniformALU, M5NativeUniformBranchWitnesses)
    EXPECT_EQ(std::memcmp(out, uniform_zero, length), 0);
    EXPECT_FALSE(agx3_cf_icmp_uniform_imm(AGX_ISA_ENCODING_AGX3C,
       AGX3_CF_ICOND_EQ, 0, 9, 0, out, &length));
-   EXPECT_FALSE(agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3C,
+   /* AGX3C icmp encodes 9-bit uniform indices (0..510 even); 512 is out of range. */
+   EXPECT_TRUE(agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3C,
       AGX3_CF_ICOND_EQ, 0, 4, 256, {false,false}, out, &length));
+   EXPECT_TRUE(agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3C,
+      AGX3_CF_ICOND_EQ, 0, 4, 510, {false,false}, out, &length));
+   EXPECT_FALSE(agx3_cf_icmp_reg_uniform32(AGX_ISA_ENCODING_AGX3C,
+      AGX3_CF_ICOND_EQ, 0, 4, 512, {false,false}, out, &length));
 }
 
 TEST(AGX3UniformALU, M5IntegerSelectPromotesConstantAndCanonicalizesUniformCmp)
@@ -3168,25 +3508,48 @@ TEST(AGX3UniformALU, M5HalfFcmpselPreservesSmallIntegerImmediate)
       }
    }
 
-   /* 2. Register-guard parity with packer: a uniform comparand must not be
-    *    treated as encodable by agx3c_fsel16_imm_encodable(). */
-   {
-      void *mem = ralloc_context(NULL);
-      agx_shader_key key = {};
-      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
-      key.dev.chip = AGX_CHIP_G17S;
-      agx_builder *b = agx_test_builder(mem);
-      b->shader->key = &key;
-      b->shader->stage = MESA_SHADER_COMPUTE;
-      agx_index u = agx_uniform(16, AGX_SIZE_32);
-      agx_index c1 = agx_temp(b->shader, AGX_SIZE_32);
-      agx_index reg_sel = agx_temp(b->shader, AGX_SIZE_16);
-      agx_instr *sel = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_16),
-                                      u, c1, agx_immediate(0x80), reg_sel,
-                                      AGX_FCOND_LT);
-      agx_materialize_agx3_alu_constants(b->shader);
-      EXPECT_EQ(sel->src[2].type, AGX_INDEX_NORMAL);
-      ralloc_free(mem);
+   /* 2. Packer parity with uniform comparands: a 9-bit uniform comparand with
+    *    an 8-bit integer select immediate stays native via
+    *    agx3_alu_fcmp_select16_gpu1() on both AGX3C and AGX3D, while a
+    *    preamble shader (where uniform operands are disallowed) or an
+    *    out-of-range select immediate still materializes. */
+   for (bool emit_agx3d : {false, true}) {
+      const struct {
+         unsigned uval;
+         uint16_t sel_imm;
+         bool is_preamble;
+         bool expect_inline;
+      } ucases[] = {
+         {16u,  0x80u,  false, true},
+         {510u, 0x80u,  false, true},
+         {16u,  0x80u,  true,  false},
+         {16u,  0x100u, false, false},
+      };
+      for (const auto &uc : ucases) {
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+         if (emit_agx3d)
+            agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         else
+            key.dev.chip = AGX_CHIP_G17S;
+         agx_builder *b = agx_test_builder(mem);
+         b->shader->key = &key;
+         b->shader->stage = MESA_SHADER_COMPUTE;
+         b->shader->is_preamble = uc.is_preamble;
+         agx_index u = agx_uniform(uc.uval, AGX_SIZE_32);
+         agx_index c1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index reg_sel = agx_temp(b->shader, AGX_SIZE_16);
+         agx_instr *sel = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_16),
+                                         u, c1, agx_immediate(uc.sel_imm),
+                                         reg_sel, AGX_FCOND_LT);
+         agx_materialize_agx3_alu_constants(b->shader);
+         EXPECT_EQ(sel->src[2].type,
+                   uc.expect_inline ? AGX_INDEX_IMMEDIATE : AGX_INDEX_NORMAL)
+            << "emit_agx3d=" << emit_agx3d << " uval=" << uc.uval
+            << " sel_imm=" << uc.sel_imm << " is_preamble=" << uc.is_preamble;
+         ralloc_free(mem);
+      }
    }
 }
 
@@ -3341,8 +3704,8 @@ TEST(AGX3UniformALU, Agx3bHalfGprInF32Fma)
       }
    }
 
-   /* M5 refuses mixed half-GPR uniform FMA; AGX3B refuses combining a half GPR
-    * with a half uniform or saturate. */
+   /* Both AGX3B and AGX3C encode mixed half-GPR uniform FMA with saturate,
+    * while refusing combining a half GPR with a half uniform. */
    agx3_uniform_float_src src[3] = {};
    src[0].kind = AGX3_FLOAT_REGISTER;
    src[0].value = 1;
@@ -3351,14 +3714,19 @@ TEST(AGX3UniformALU, Agx3bHalfGprInF32Fma)
    src[1].value = 12;
    src[2].value = 14;
    uint8_t bytes[16], length = 0;
-   EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
-                                          AGX3_UNIFORM_FMA, 0, src, false,
-                                          false, 0, bytes, &length));
-   EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3B,
-                                          AGX3_UNIFORM_FMA, 0, src, true,
-                                          false, 0, bytes, &length));
+   EXPECT_TRUE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
+                                         AGX3_UNIFORM_FMA, 0, src, false,
+                                         false, 0, bytes, &length));
+   EXPECT_GT(length, 0u);
+   EXPECT_TRUE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3B,
+                                         AGX3_UNIFORM_FMA, 0, src, true,
+                                         false, 0, bytes, &length));
+   EXPECT_GT(length, 0u);
    src[1].half = true;
    EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3B,
+                                          AGX3_UNIFORM_FMA, 0, src, false,
+                                          false, 0, bytes, &length));
+   EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
                                           AGX3_UNIFORM_FMA, 0, src, false,
                                           false, 0, bytes, &length));
 }
@@ -3865,7 +4233,9 @@ TEST(AGX3UniformALU, M5PromotesCompactedHalfAndModifiedFloatConstants)
 
       ASSERT_EQ(neg_mul->src[1].type, AGX_INDEX_UNIFORM);
       EXPECT_EQ(neg_mul->src[1].size, AGX_SIZE_32);
-      EXPECT_FALSE(neg_mul->src[1].neg);
+      /* AGX3C encodes .neg directly on uniform FMUL operands, so the original
+       * 3.25f constant promotes directly with .neg preserved. */
+      EXPECT_TRUE(neg_mul->src[1].neg);
       EXPECT_FALSE(neg_mul->src[1].abs);
 
       uint32_t bits100 = 0, bits_neg = 0;
@@ -3878,7 +4248,7 @@ TEST(AGX3UniformALU, M5PromotesCompactedHalfAndModifiedFloatConstants)
                                 b->shader->out->rodata.base_uniform],
              sizeof(bits_neg));
       EXPECT_EQ(bits100, fui(100.0f));
-      EXPECT_EQ(bits_neg, fui(-3.25f));
+      EXPECT_EQ(bits_neg, fui(3.25f));
       ralloc_free(mem);
    }
 
@@ -3961,8 +4331,7 @@ TEST(AGX3UniformALU, AGX3SelectAndBranchUniformCopyElimination)
                                       u0, r, t, f, AGX_ICOND_ULT);
       inv->invert_cond = true;
 
-      /* r < u0 ? u1 : u2 cannot keep all 3 uniforms on M5, so it should keep
-       * 2 uniforms (cmp1 + one select arm) and copy only 1. */
+      /* r < u0 ? u1 : u2 keeps all 3 uniforms natively on AGX3C/AGX3D. */
       agx_instr *fsel = agx_fcmpsel_to(b, agx_temp(b->shader, AGX_SIZE_32),
                                        r, u0, u1, u2, AGX_FCOND_LT);
       agx_lower_uniform_sources(b->shader);
@@ -3976,7 +4345,7 @@ TEST(AGX3UniformALU, AGX3SelectAndBranchUniformCopyElimination)
       unsigned fsel_kept = 0;
       for (unsigned i = 0; i < 4; ++i)
          fsel_kept += fsel->src[i].type == AGX_INDEX_UNIFORM;
-      EXPECT_EQ(fsel_kept, 2u);
+      EXPECT_EQ(fsel_kept, 3u);
       ralloc_free(mem);
    }
 
@@ -4013,7 +4382,7 @@ TEST(AGX3UniformALU, M5FloatUniformNegCanonicalization)
    agx_shader_key key = {};
    key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
 
-   /* (-r) * u + r2 -> r * (-u) + r2 stays native without copying u. */
+   /* (-r) * u + r2 stays native directly without copying u. */
    {
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
@@ -4024,13 +4393,13 @@ TEST(AGX3UniformALU, M5FloatUniformNegCanonicalization)
                                  agx_neg(x), u, y);
       agx_lower_uniform_sources(b->shader);
       EXPECT_EQ(I->src[0].type, AGX_INDEX_NORMAL);
-      EXPECT_FALSE(I->src[0].neg);
+      EXPECT_TRUE(I->src[0].neg);
       EXPECT_EQ(I->src[1].type, AGX_INDEX_UNIFORM);
-      EXPECT_TRUE(I->src[1].neg);
+      EXPECT_FALSE(I->src[1].neg);
       EXPECT_EQ(I->src[2].type, AGX_INDEX_NORMAL);
    }
 
-   /* (-r) * (-u) -> r * u cancels both negations. */
+   /* (-r) * (-u) stays native directly without copying u. */
    {
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
@@ -4041,12 +4410,10 @@ TEST(AGX3UniformALU, M5FloatUniformNegCanonicalization)
       agx_lower_uniform_sources(b->shader);
       EXPECT_EQ(I->op, AGX_OPCODE_FMUL);
       EXPECT_EQ(I->src[0].type, AGX_INDEX_NORMAL);
-      EXPECT_FALSE(I->src[0].neg);
       EXPECT_EQ(I->src[1].type, AGX_INDEX_UNIFORM);
-      EXPECT_FALSE(I->src[1].neg);
    }
 
-   /* Unsaturated r * (-u) lowers to native ffma(r, -u, #-0.0) without copying u. */
+   /* Unsaturated r * (-u) stays native as fmul without copying u or rewriting to ffma. */
    {
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
@@ -4054,23 +4421,22 @@ TEST(AGX3UniformALU, M5FloatUniformNegCanonicalization)
       agx_index u = agx_uniform(4, AGX_SIZE_32);
       agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), x, agx_neg(u));
       agx_lower_uniform_sources(b->shader);
-      unsigned movs = 0, ffmas = 0;
+      unsigned movs = 0, fmuls = 0;
       agx_foreach_instr_global(b->shader, I) {
          movs += I->op == AGX_OPCODE_MOV;
-         if (I->op == AGX_OPCODE_FFMA) {
-            ffmas++;
+         if (I->op == AGX_OPCODE_FMUL) {
+            fmuls++;
             EXPECT_EQ(I->src[0].type, AGX_INDEX_NORMAL);
             EXPECT_FALSE(I->src[0].neg);
             EXPECT_EQ(I->src[1].type, AGX_INDEX_UNIFORM);
             EXPECT_TRUE(I->src[1].neg);
-            EXPECT_TRUE(agx_is_equiv(I->src[2], agx_negzero()));
          }
       }
       EXPECT_EQ(movs, 0u);
-      EXPECT_EQ(ffmas, 1u);
+      EXPECT_EQ(fmuls, 1u);
    }
 
-   /* Exact fadd(u, -r) whose only uses are .abs rewrites to fadd(r, -u). */
+   /* Exact fadd(u, -r) stays native directly without copying u. */
    {
       agx_builder *b = agx_test_builder(mem);
       b->shader->key = &key;
@@ -4081,9 +4447,9 @@ TEST(AGX3UniformALU, M5FloatUniformNegCanonicalization)
       add->no_signed_zero = false;
       agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), agx_abs(d), agx_negzero());
       agx_lower_uniform_sources(b->shader);
-      EXPECT_EQ(add->src[0].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(add->src[0].type, AGX_INDEX_UNIFORM);
       EXPECT_FALSE(add->src[0].neg);
-      EXPECT_EQ(add->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(add->src[1].type, AGX_INDEX_NORMAL);
       EXPECT_TRUE(add->src[1].neg);
    }
 
@@ -4225,8 +4591,9 @@ TEST(AGX3UniformALU, Agx3bHighUniformStoreAtomicAndLateFloatPromotion)
       ralloc_free(mem);
    }
 
-   /* 3. g17p_rodata_hint suppresses late AGX3B float promotion so split
-    *    inline-blend recompiles never alter the main rodata layout. */
+   /* 3. Under g17p_rodata_hint, late AGX3B/AGX3C float promotion skips
+    *    constants absent from the hint table so inline-blend recompiles never
+    *    alter the main rodata layout. */
    {
       void *mem = ralloc_context(NULL);
       uint16_t hint_tbl[2] = {0, 0};
@@ -4248,6 +4615,96 @@ TEST(AGX3UniformALU, Agx3bHighUniformStoreAtomicAndLateFloatPromotion)
       agx_instr *add = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x, c);
       agx_opt_promote_m5_float_constants(b->shader);
       EXPECT_EQ(add->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(b->shader->out->rodata.size_16, 0u);
+      EXPECT_EQ(b->shader->out->push_count, 16u);
+      ralloc_free(mem);
+   }
+
+   /* 4. Under g17p_rodata_hint, late promotion reuses matching hint slots
+    *    after an ordinary-round prefix while preserving the prefix verbatim
+    *    and leaving non-matching constants unpromoted. */
+   for (enum agx_isa_encoding enc :
+        {AGX_ISA_ENCODING_AGX3B, AGX_ISA_ENCODING_AGX3C}) {
+      SCOPED_TRACE(enc == AGX_ISA_ENCODING_AGX3C ? "AGX3C" : "AGX3B");
+      void *mem = ralloc_context(NULL);
+      uint32_t words[2] = {fui(0.25f), fui(0.125f)};
+      uint16_t hint_tbl[4];
+      memcpy(hint_tbl, words, sizeof(hint_tbl));
+
+      agx_shader_key key = {};
+      key.dev.encoding = enc;
+      key.dev.chip =
+         enc == AGX_ISA_ENCODING_AGX3C ? AGX_CHIP_G17S : AGX_CHIP_G17P;
+      key.promote_constants = true;
+      key.g17p_rodata_hint = hint_tbl;
+      key.g17p_rodata_hint_base = 16;
+      key.g17p_rodata_hint_size_16 = 4;
+
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->out->push_count = 16;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c1 = agx_mov_imm(b, 32, fui(0.25f));
+      agx_instr *mul = agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), x, c1);
+      agx_opt_promote_constants(b->shader);
+      ASSERT_EQ(mul->src[1].type, AGX_INDEX_UNIFORM);
+      ASSERT_EQ(mul->src[1].value, 16u);
+      ASSERT_EQ(b->shader->out->rodata.size_16, 2u);
+
+      agx_index c2 = agx_mov_imm(b, 32, fui(0.125f));
+      agx_instr *add = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x, c2);
+      agx_index c3 = agx_mov_imm(b, 32, fui(0.375f));
+      agx_instr *miss =
+         agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x, c3);
+      agx_opt_promote_m5_float_constants(b->shader);
+
+      EXPECT_EQ(add->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(add->src[1].value, 18u);
+      EXPECT_EQ(miss->src[1].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(b->shader->out->rodata.base_uniform, 16u);
+      EXPECT_EQ(b->shader->out->rodata.size_16, 4u);
+      EXPECT_EQ(b->shader->out->push_count, 20u);
+      EXPECT_EQ(memcmp(b->shader->rodata, hint_tbl, sizeof(hint_tbl)), 0);
+      ralloc_free(mem);
+   }
+
+   /* 5. Under g17p_rodata_hint with empty ordinary-round rodata and
+    *    push_count <= hint_base, late promotion still promotes matching hint
+    *    entries at hint_base and copies the hint prefix verbatim. */
+   {
+      void *mem = ralloc_context(NULL);
+      uint32_t words[2] = {fui(0.25f), fui(0.125f)};
+      uint16_t hint_tbl[4];
+      memcpy(hint_tbl, words, sizeof(hint_tbl));
+
+      agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      key.dev.chip = AGX_CHIP_G17S;
+      key.promote_constants = true;
+      key.g17p_rodata_hint = hint_tbl;
+      key.g17p_rodata_hint_base = 16;
+      key.g17p_rodata_hint_size_16 = 4;
+
+      agx_builder *b = agx_test_builder(mem);
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->out->push_count = 14;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+
+      agx_index x = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index c2 = agx_mov_imm(b, 32, fui(0.125f));
+      agx_instr *add = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x, c2);
+      agx_opt_promote_m5_float_constants(b->shader);
+
+      EXPECT_EQ(add->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(add->src[1].value, 18u);
+      EXPECT_EQ(b->shader->out->rodata.base_uniform, 16u);
+      EXPECT_EQ(b->shader->out->rodata.size_16, 4u);
+      EXPECT_EQ(b->shader->out->push_count, 20u);
+      EXPECT_EQ(memcmp(b->shader->rodata, hint_tbl, sizeof(hint_tbl)), 0);
       ralloc_free(mem);
    }
 }
@@ -4298,7 +4755,7 @@ TEST(AGX3UniformALU, G18gSelectAndBranchUniformCopyElimination)
       unsigned fsel_kept = 0;
       for (unsigned i = 0; i < 4; ++i)
          fsel_kept += fsel3->src[i].type == AGX_INDEX_UNIFORM;
-      EXPECT_EQ(fsel_kept, 2u);
+      EXPECT_EQ(fsel_kept, 3u);
 
       EXPECT_EQ(fmin_u->src[1].type, AGX_INDEX_UNIFORM);
       EXPECT_EQ(fmin_u->src[3].type, AGX_INDEX_UNIFORM);
@@ -4614,7 +5071,7 @@ TEST(AGX3UniformALU, Agx3bHalfUniformModifiersAndSaturate)
       }
    }
 
-   /* M5 stays closed for half uniform ALU. */
+   /* M5 also natively encodes half uniform ALU with modifiers and saturate. */
    agx3_uniform_float_src src[3] = {};
    src[0].kind = AGX3_FLOAT_REGISTER;
    src[0].value = 2;
@@ -4622,9 +5079,9 @@ TEST(AGX3UniformALU, Agx3bHalfUniformModifiersAndSaturate)
    src[1].value = 12;
    src[1].neg = true;
    uint8_t bytes[16], length = 0;
-   EXPECT_FALSE(agx3_uniform_half_encode(AGX_ISA_ENCODING_AGX3C,
-                                         AGX3_UNIFORM_FADD, 0, src, true, false,
-                                         0, bytes, &length));
+   EXPECT_TRUE(agx3_uniform_half_encode(AGX_ISA_ENCODING_AGX3C,
+                                        AGX3_UNIFORM_FADD, 0, src, true, false,
+                                        0, bytes, &length));
 }
 
 TEST(AGX3UniformALU, Agx3bF32UniformAbsNegAllSlots)
@@ -4678,16 +5135,86 @@ TEST(AGX3UniformALU, Agx3bF32UniformAbsNegAllSlots)
                                           AGX3_UNIFORM_FADD, 0, mixed, false,
                                           false, 0, bytes, &length));
 
-   /* M5 refuses abs on uniform operands. */
+   /* M5 also natively encodes abs on same-width uniform operands, while
+    * keeping mixed-width half uniforms plain. */
    agx3_uniform_float_src m5[3] = {};
    m5[0].kind = AGX3_FLOAT_REGISTER;
    m5[0].value = 2;
    m5[1].kind = AGX3_FLOAT_UNIFORM;
    m5[1].value = 12;
    m5[1].abs = true;
+   EXPECT_TRUE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
+                                         AGX3_UNIFORM_FADD, 0, m5, false,
+                                         false, 0, bytes, &length));
    EXPECT_FALSE(agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C,
-                                          AGX3_UNIFORM_FADD, 0, m5, false,
+                                          AGX3_UNIFORM_FADD, 0, mixed, false,
                                           false, 0, bytes, &length));
+}
+
+TEST(AGX3UniformALU, M5F32AndF16ModifiersAndAgx3dTranscode)
+{
+   for (bool half : {false, true}) {
+      for (auto op : {AGX3_UNIFORM_FADD, AGX3_UNIFORM_FMUL, AGX3_UNIFORM_FMA}) {
+         const unsigned nsrc = op == AGX3_UNIFORM_FMA ? 3u : 2u;
+         const enum agx3_mnemonic mn =
+            half ? (op == AGX3_UNIFORM_FMA    ? AGX3_MN_f16fma
+                    : op == AGX3_UNIFORM_FMUL ? AGX3_MN_f16mul
+                                              : AGX3_MN_f16add)
+                 : (op == AGX3_UNIFORM_FMA    ? AGX3_MN_f32fma
+                    : op == AGX3_UNIFORM_FMUL ? AGX3_MN_f32mul
+                                              : AGX3_MN_f32add);
+         for (unsigned uslot = 0; uslot < nsrc; ++uslot) {
+            for (bool sat : {false, true}) {
+               for (uint8_t wait : {(uint8_t)0x0, (uint8_t)0x80, (uint8_t)0xa5}) {
+                  SCOPED_TRACE(testing::Message()
+                               << "half=" << half << " op=" << op
+                               << " uslot=" << uslot << " sat=" << sat
+                               << " wait=0x" << std::hex << (unsigned)wait);
+                  agx3_uniform_float_src src[3] = {};
+                  for (unsigned s = 0; s < nsrc; ++s) {
+                     if (s == uslot) {
+                        src[s].kind = AGX3_FLOAT_UNIFORM;
+                        src[s].value = half ? 511 : 508;
+                        src[s].abs = true;
+                        src[s].neg = (s & 1) != 0;
+                     } else {
+                        src[s].kind = AGX3_FLOAT_REGISTER;
+                        src[s].value = half ? (3 + s) : (2 * (s + 1));
+                        src[s].neg = true;
+                     }
+                  }
+                  uint8_t bytes[16] = {}, length = 0;
+                  bool ok =
+                     half ? agx3_uniform_half_encode(AGX_ISA_ENCODING_AGX3C, op,
+                                                     5, src, sat, false, wait,
+                                                     bytes, &length)
+                          : agx3_uniform_float_encode(AGX_ISA_ENCODING_AGX3C, op,
+                                                      4, src, sat, false, wait,
+                                                      bytes, &length);
+                  ASSERT_TRUE(ok);
+                  ASSERT_GT(length, 0u);
+                  uint64_t f_c[AGX3_MAX_FIELDS] = {};
+                  ASSERT_GE(agx3_decode(&agx3c_table, bytes, length, mn, f_c), 0);
+                  EXPECT_EQ(f_c[14], sat ? 1u : 0u);
+
+                  struct util_dynarray bin;
+                  util_dynarray_init(&bin, NULL);
+                  memcpy(util_dynarray_grow_bytes(&bin, 1, length), bytes, length);
+                  const char *why = nullptr;
+                  unsigned fail_offset = 0;
+                  EXPECT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &fail_offset))
+                     << (why ? why : "unknown");
+                  uint64_t f_d[AGX3_MAX_FIELDS] = {};
+                  ASSERT_GE(agx3_decode(&agx3d_table, (const uint8_t *)bin.data,
+                                        bin.size, mn, f_d),
+                            0);
+                  EXPECT_EQ(f_d[14], sat ? 1u : 0u);
+                  util_dynarray_fini(&bin);
+               }
+            }
+         }
+      }
+   }
 }
 
 TEST(AGX3UniformALU, Agx3bLoweringKeepsModifiedUniformFloatAndHalf)
@@ -4851,8 +5378,14 @@ TEST(AGX3UniformALU, Agx3bStVaryUniformLoweringAndAccepts)
    EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3B,
                                           AGX_OPCODE_ST_VARY, 1, 0,
                                           AGX_SIZE_16));
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+                                         AGX_OPCODE_ST_VARY, 1, 0,
+                                         AGX_SIZE_32));
    EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
-                                          AGX_OPCODE_ST_VARY, 1, 0,
+                                          AGX_OPCODE_ST_VARY, 1, 1,
+                                          AGX_SIZE_32));
+   EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+                                          AGX_OPCODE_ST_VARY, 1, 512,
                                           AGX_SIZE_32));
    EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX2,
                                           AGX_OPCODE_ST_VARY, 1, 0,
@@ -4892,7 +5425,7 @@ TEST(AGX3UniformALU, Agx3bStVaryUniformLoweringAndAccepts)
    EXPECT_NE(odd_u->src[1].type, AGX_INDEX_UNIFORM);
    EXPECT_NE(oob_u->src[1].type, AGX_INDEX_UNIFORM);
 
-   /* AGX3C must still materialize ST_VARY src[1] uniforms to GPRs. */
+   /* AGX3C also retains aligned ST_VARY src[1] uniforms for direct staging. */
    agx_shader_key m5_key = {};
    m5_key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
    m5_key.dev.chip = AGX_CHIP_G17G;
@@ -4901,8 +5434,12 @@ TEST(AGX3UniformALU, Agx3bStVaryUniformLoweringAndAccepts)
    b_m5->shader->stage = MESA_SHADER_VERTEX;
    agx_instr *m5_st =
       agx_st_vary(b_m5, agx_immediate(0), agx_uniform(12, AGX_SIZE_32));
+   agx_instr *m5_neg =
+      agx_st_vary(b_m5, agx_immediate(1), agx_neg(agx_uniform(14, AGX_SIZE_32)));
    agx_lower_uniform_sources(b_m5->shader);
-   EXPECT_NE(m5_st->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(m5_st->src[1].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(m5_st->src[1].value, 12u);
+   EXPECT_NE(m5_neg->src[1].type, AGX_INDEX_UNIFORM);
 
    ralloc_free(mem);
 }
@@ -5619,7 +6156,15 @@ TEST(AGX3UniformALU, Agx3bUnaryFloatUniformAcceptAndLower)
                                              AGX_SIZE_32));
       EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3B, op, 0, 0,
                                              AGX_SIZE_64));
-      EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C, op, 0, 0,
+      EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C, op, 0, 0,
+                                            AGX_SIZE_32));
+      EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C, op, 0, 510,
+                                            AGX_SIZE_32));
+      EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C, op, 0, 511,
+                                            AGX_SIZE_16));
+      EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C, op, 0, 1,
+                                             AGX_SIZE_32));
+      EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C, op, 0, 512,
                                              AGX_SIZE_32));
       EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX2, op, 0, 0,
                                             AGX_SIZE_32));
@@ -5635,9 +6180,15 @@ TEST(AGX3UniformALU, Agx3bUnaryFloatUniformAcceptAndLower)
    EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3B,
                                           AGX_OPCODE_SINC_AGX3, 0, 1,
                                           AGX_SIZE_32));
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+                                         AGX_OPCODE_SINC_AGX3, 0, 0,
+                                         AGX_SIZE_32));
+   EXPECT_TRUE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
+                                         AGX_OPCODE_SINC_AGX3, 0, 510,
+                                         AGX_SIZE_32));
    EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3C,
                                           AGX_OPCODE_SINC_AGX3, 0, 0,
-                                          AGX_SIZE_32));
+                                          AGX_SIZE_16));
    EXPECT_FALSE(agx_instr_accepts_uniform(AGX_ISA_ENCODING_AGX3B,
                                           AGX_OPCODE_SIN_PT_1, 0, 0,
                                           AGX_SIZE_32));
@@ -5726,7 +6277,8 @@ TEST(AGX3UniformALU, Agx3bUnaryFloatUniformAcceptAndLower)
    EXPECT_NE(bad_h16_exp2_abs->src[0].type, AGX_INDEX_UNIFORM);
    EXPECT_NE(oob_log2->src[0].type, AGX_INDEX_UNIFORM);
 
-   /* Preamble and AGX3C must still materialize uniforms to GPRs. */
+   /* Preamble must still materialize uniforms to GPRs, while AGX3C main
+    * shaders now keep valid unary float uniforms in place. */
    agx_builder *b_pre = agx_test_builder(mem);
    b_pre->shader->key = &key;
    b_pre->shader->stage = MESA_SHADER_FRAGMENT;
@@ -5748,10 +6300,10 @@ TEST(AGX3UniformALU, Agx3bUnaryFloatUniformAcceptAndLower)
                  agx_uniform(10, AGX_SIZE_32));
    agx_instr *m5_floor =
       agx_floor_to(b_m5, agx_temp(b_m5->shader, AGX_SIZE_32),
-                   agx_uniform(12, AGX_SIZE_32));
+                   agx_uniform(510, AGX_SIZE_32));
    agx_lower_uniform_sources(b_m5->shader);
-   EXPECT_NE(m5_rcp->src[0].type, AGX_INDEX_UNIFORM);
-   EXPECT_NE(m5_floor->src[0].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(m5_rcp->src[0].type, AGX_INDEX_UNIFORM);
+   EXPECT_EQ(m5_floor->src[0].type, AGX_INDEX_UNIFORM);
 
    ralloc_free(mem);
 }
@@ -6151,4 +6703,383 @@ TEST(AGX3UniformALU, Agx3bZeroLayer2DArrayPublications)
 
    util_dynarray_fini(&bin);
    ralloc_free(mem);
+}
+
+TEST(AGX3UniformALU, G18GLateLoopPromotesFcmpselAndTranscodes)
+{
+   /* G18G (AGX3D) late-round constant promotion promotes FCMPSEL float
+    * constants (both general selects and tied fmin/fmax) whose MOV_IMM
+    * definitions live inside loops (mode=1) for compute and fragment shaders,
+    * leaves non-loop FCMPSEL constants (mode=0) and loop-invariant hoisted
+    * MOV_IMM definitions outside the loop (mode=2, e.g. compute.tiled_lighting)
+    * unpromoted, and packs + transcodes cleanly through agx3_transcode_agx3d(). */
+   for (mesa_shader_stage stage : {MESA_SHADER_COMPUTE, MESA_SHADER_FRAGMENT}) {
+      for (unsigned mode = 0; mode < 3; ++mode) {
+         const bool in_loop = mode != 0;
+         const bool def_in_loop = mode == 1;
+         SCOPED_TRACE(::testing::Message()
+                      << "stage=" << stage << " mode=" << mode);
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         nir_shader nir = {};
+         nir.info.stage = stage;
+         struct agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         b->shader->nir = &nir;
+         b->shader->key = &key;
+         b->shader->out = rzalloc(mem, struct agx_shader_info);
+         b->shader->out->push_count = 16;
+         b->shader->stage = stage;
+
+         agx_block *entry = agx_start_block(b->shader);
+         agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+         agx_index f = agx_preload(b, agx_register(2, AGX_SIZE_32));
+         agx_index lo = agx_preload(b, agx_register(4, AGX_SIZE_32));
+         agx_index hi = agx_preload(b, agx_register(6, AGX_SIZE_32));
+         agx_index c_sel = agx_null(), c_min = agx_null();
+         if (!def_in_loop) {
+            c_sel = agx_mov_imm(b, 32, fui(0.3f));
+            c_min = agx_mov_imm(b, 32, fui(65504.0f));
+         }
+         agx_block *work = entry;
+         agx_block *latch = NULL;
+         agx_block *exit_blk = entry;
+         if (in_loop) {
+            work = agx_test_block(b->shader);
+            latch = agx_test_block(b->shader);
+            exit_blk = agx_test_block(b->shader);
+            work->loop_header = true;
+            agx_block_add_successor(entry, work);
+            agx_block_add_successor(work, latch);
+            agx_block_add_successor(work, exit_blk);
+            agx_block_add_successor(latch, work);
+            agx_push_exec(b, 1);
+         }
+
+         agx_builder wb = agx_init_builder(b->shader, agx_after_block(work));
+         if (def_in_loop) {
+            c_sel = agx_mov_imm(&wb, 32, fui(0.3f));
+            c_min = agx_mov_imm(&wb, 32, fui(65504.0f));
+         }
+         agx_index r0 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_index r1 = agx_temp(b->shader, AGX_SIZE_32);
+         agx_instr *sel = agx_fcmpsel_to(&wb, r0, c_sel, x, agx_zero(), f,
+                                         AGX_FCOND_GE);
+         agx_instr *fmin_i = agx_fcmpsel_to(&wb, r1, x, c_min, x, c_min,
+                                            AGX_FCOND_LTN);
+         agx_index sum = agx_fadd(&wb, r0, r1);
+         agx_device_store(&wb, sum, agx_uniform(0, AGX_SIZE_64),
+                          agx_immediate(0), AGX_FORMAT_I32, 1, 0, false);
+         if (in_loop) {
+            agx_while_icmp(&wb, lo, hi, 1, AGX_ICOND_ULT, false, exit_blk);
+            agx_builder lb =
+               agx_init_builder(b->shader, agx_after_block(latch));
+            agx_jmp_exec_any(&lb, work);
+            agx_builder eb =
+               agx_init_builder(b->shader, agx_after_block(exit_blk));
+            agx_pop_exec(&eb, 1);
+            agx_stop(&eb);
+         } else {
+            agx_stop(&wb);
+         }
+
+         agx_opt_promote_m5_float_constants(b->shader);
+         /* Non-loop FCMPSELs and loop-body FCMPSELs reading loop-defined
+          * immediates promote in the late round; loop-body FCMPSELs reading
+          * hoisted pre-loop immediates stay register-only on AGX3D. */
+         if (!in_loop || def_in_loop) {
+            EXPECT_EQ(sel->src[0].type, AGX_INDEX_UNIFORM);
+            EXPECT_EQ(fmin_i->src[1].type, AGX_INDEX_UNIFORM);
+            EXPECT_EQ(fmin_i->src[3].type, AGX_INDEX_UNIFORM);
+         } else {
+            EXPECT_EQ(sel->src[0].type, AGX_INDEX_NORMAL);
+            EXPECT_EQ(fmin_i->src[1].type, AGX_INDEX_NORMAL);
+         }
+
+         if ((!in_loop || def_in_loop) && stage == MESA_SHADER_COMPUTE) {
+            agx_dce(b->shader, true);
+            agx_ra(b->shader);
+            ASSERT_FALSE(b->shader->ra_failed);
+            agx_lower_pseudo(b->shader);
+            agx_opt_register_cache(b->shader);
+            struct util_dynarray bin;
+            util_dynarray_init(&bin, mem);
+            ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+               << agx3_last_pack_refusal();
+            const char *why = nullptr;
+            unsigned at = 0;
+            ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+               << (why ? why : "?") << " at " << at;
+            util_dynarray_fini(&bin);
+         }
+         ralloc_free(mem);
+      }
+   }
+}
+
+TEST(AGX3UniformALU, Agx3cAndAgx3dLatePromotesIcmpselConstantsAndTranscodes)
+{
+   for (bool emit_agx3d : {false, true}) {
+      SCOPED_TRACE(emit_agx3d);
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      nir_shader nir = {};
+      nir.info.stage = MESA_SHADER_COMPUTE;
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+      if (emit_agx3d)
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      b->shader->nir = &nir;
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->out->push_count = 16;
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index x = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index c_cmp = agx_mov_imm(b, 32, 0x12345678u);
+      agx_index c_sel = agx_mov_imm(b, 32, 0x87654321u);
+      agx_index dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *isel = agx_icmpsel_to(b, dst, c_cmp, x, c_sel, x,
+                                       AGX_ICOND_ULT);
+      agx_device_store(b, dst, agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      agx_opt_promote_m5_float_constants(b->shader);
+      /* c_cmp was swapped into src[1] with reversed cond UGT; both c_cmp and
+       * c_sel promoted to aligned 32-bit uniforms. */
+      EXPECT_EQ(isel->src[0].type, AGX_INDEX_NORMAL);
+      EXPECT_EQ(isel->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(isel->src[2].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(isel->icond, AGX_ICOND_UGT);
+
+      agx_dce(b->shader, true);
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem);
+      ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      if (emit_agx3d) {
+         const char *why = nullptr;
+         unsigned at = 0;
+         ASSERT_TRUE(agx3_transcode_agx3d(&bin, 0, &why, &at))
+            << (why ? why : "?") << " at " << at;
+      }
+      util_dynarray_fini(&bin);
+      ralloc_free(mem);
+   }
+}
+
+TEST(AGX3UniformALU, Agx3bMixedHalfGprUniformFaluParity)
+{
+   /* 1. Encoder roundtrip: AGX3B FADD/FMUL/FFMA with 1 and 2 f16 GPRs + u32
+    *    uniforms (low & high u510), .abs/.neg/.sat, and 6-bit waits. */
+   for (auto op : {AGX3_UNIFORM_FADD, AGX3_UNIFORM_FMUL, AGX3_UNIFORM_FMA}) {
+      for (unsigned uni : {0u, 14u, 254u, 256u, 510u}) {
+         for (bool sat : {false, true}) {
+            for (bool use_abs : {false, true}) {
+               for (bool use_neg : {false, true}) {
+                  agx3_uniform_float_src src[3] = {};
+                  src[0].kind = AGX3_FLOAT_REGISTER;
+                  src[0].value = 3;
+                  src[0].half = true;
+                  src[0].abs = use_abs;
+                  src[0].neg = use_neg;
+                  src[1].kind = AGX3_FLOAT_UNIFORM;
+                  src[1].value = uni;
+                  if (op == AGX3_UNIFORM_FMA) {
+                     src[2].kind = AGX3_FLOAT_REGISTER;
+                     src[2].value = 131;
+                     src[2].half = true;
+                     src[2].neg = !use_neg;
+                  }
+                  uint8_t bytes[16], length = 0;
+                  ASSERT_TRUE(agx3_uniform_float_encode(
+                     AGX_ISA_ENCODING_AGX3B, op, 0, src, sat, false, 0x25,
+                     bytes, &length))
+                     << "op=" << op << " uni=" << uni << " sat=" << sat
+                     << " abs=" << use_abs << " neg=" << use_neg;
+                  EXPECT_GT(length, 0u);
+               }
+            }
+         }
+      }
+   }
+
+   /* 2. Full pass pipeline on AGX3B: optimizer folds f16->f32 widenings into
+    *    FADD/FMUL/FFMA with u32 uniforms (including two half GPRs + modifiers
+    *    + saturate), agx_lower_uniform_sources keeps them native, and
+    *    agx3_pack_program packs cleanly with zero refusals. */
+   {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      nir_shader nir = {};
+      nir.info.stage = MESA_SHADER_COMPUTE;
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      b->shader->nir = &nir;
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index h0 = agx_preload(b, agx_register(1, AGX_SIZE_16));
+      agx_index h1 = agx_preload(b, agx_register(3, AGX_SIZE_16));
+      agx_index w0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index w1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_fmov_to(b, w0, h0);
+      agx_fmov_to(b, w1, h1);
+
+      agx_index a = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *add =
+         agx_fadd_to(b, a, agx_abs(w0), agx_uniform(300, AGX_SIZE_32));
+      add->saturate = true;
+
+      agx_index m = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *mul =
+         agx_fmul_to(b, m, agx_neg(w1), agx_uniform(508, AGX_SIZE_32));
+      mul->saturate = true;
+
+      agx_index f = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *fma = agx_ffma_to(b, f, agx_neg(w0),
+                                   agx_uniform(256, AGX_SIZE_32), agx_abs(w1));
+      fma->saturate = true;
+
+      /* Negative guard: h16 GPR + u16 uniform must NOT stay combined. */
+      agx_index bad = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *bad_add =
+         agx_fadd_to(b, bad, h0, agx_uniform(10, AGX_SIZE_16));
+
+      agx_device_store(b, agx_fadd(b, agx_fadd(b, a, m), agx_fadd(b, f, bad)),
+                       agx_uniform(0, AGX_SIZE_64), agx_immediate(0),
+                       AGX_FORMAT_I32, 1, 0, false);
+      agx_stop(b);
+
+      agx_optimizer_forward(b->shader);
+      agx_dce(b->shader, true);
+      EXPECT_EQ(add->src[0].size, AGX_SIZE_16);
+      EXPECT_EQ(mul->src[0].size, AGX_SIZE_16);
+      EXPECT_EQ(fma->src[0].size, AGX_SIZE_16);
+      EXPECT_EQ(fma->src[2].size, AGX_SIZE_16);
+
+      agx_lower_uniform_sources(b->shader);
+      EXPECT_EQ(add->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(mul->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_EQ(fma->src[1].type, AGX_INDEX_UNIFORM);
+      EXPECT_NE(bad_add->src[1].type, AGX_INDEX_UNIFORM);
+
+      agx_dce(b->shader, true);
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem);
+      ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+         << agx3_last_pack_refusal();
+      EXPECT_GT(bin.size, 0u);
+      util_dynarray_fini(&bin);
+      ralloc_free(mem);
+   }
+}
+
+TEST(AGX3UniformALU, Agx3bHighUniformScsIndexedAndConstantLodFold)
+{
+   /* 1. AGX3B SCS_LOAD/STORE_UNIFORM_INDEXED_AGX3 keeps high uniform bases
+    *    (u256..u510) native across agx_lower_uniform_sources and packs. */
+   for (unsigned base : {256u, 384u, 508u}) {
+      void *mem = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(mem);
+      nir_shader nir = {};
+      nir.info.stage = MESA_SHADER_COMPUTE;
+      struct agx_shader_key key = {};
+      key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+      b->shader->nir = &nir;
+      b->shader->key = &key;
+      b->shader->out = rzalloc(mem, struct agx_shader_info);
+      b->shader->stage = MESA_SHADER_COMPUTE;
+
+      agx_index idx = agx_preload(b, agx_register(0, AGX_SIZE_32));
+      agx_index val = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *ld = agx_scs_load_uniform_indexed_agx3_to(
+         b, val, agx_uniform(base, AGX_SIZE_64), idx, 0, AGX_FORMAT_I32, 1, 0,
+         false, false);
+      agx_instr *st = agx_scs_store_uniform_indexed_agx3(
+         b, val, agx_uniform(base, AGX_SIZE_64), idx, 0, AGX_FORMAT_I32, 1, 0);
+      agx_stop(b);
+
+      agx_lower_uniform_sources(b->shader);
+      EXPECT_EQ(ld->src[0].type, AGX_INDEX_UNIFORM) << "base=" << base;
+      EXPECT_EQ(ld->src[0].value, base);
+      EXPECT_EQ(st->src[1].type, AGX_INDEX_UNIFORM) << "base=" << base;
+      EXPECT_EQ(st->src[1].value, base);
+
+      agx_dce(b->shader, true);
+      agx_ra(b->shader);
+      ASSERT_FALSE(b->shader->ra_failed);
+      agx_lower_pseudo(b->shader);
+      agx_opt_register_cache(b->shader);
+      struct util_dynarray bin;
+      util_dynarray_init(&bin, mem);
+      ASSERT_TRUE(agx3_pack_program(b->shader, &bin))
+         << "base=" << base << ": " << agx3_last_pack_refusal();
+      EXPECT_GT(bin.size, 0u);
+      util_dynarray_fini(&bin);
+      ralloc_free(mem);
+   }
+
+   /* 2. AGX3B agx3c_fold_constant_lods (inside agx_lower_uniform_sources)
+    *    folds exact constant LOD/bias MOV_IMM on FS/CS for 2D/2D_ARRAY/3D +
+    *    immediate offset, while preserving non-PACK_SAMPLER_LOD_AGX3 packed
+    *    level words. */
+   for (auto stage : {MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE}) {
+      for (auto dim : {AGX_DIM_2D, AGX_DIM_2D_ARRAY, AGX_DIM_3D}) {
+         void *mem = ralloc_context(NULL);
+         agx_builder *b = agx_test_builder(mem);
+         struct agx_shader_key key = {};
+         key.dev.encoding = AGX_ISA_ENCODING_AGX3B;
+         b->shader->key = &key;
+         b->shader->stage = stage;
+
+         const unsigned coord_comps = dim == AGX_DIM_2D ? 2 : 3;
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, coord_comps);
+         agx_preload_to(b, coords, agx_register(4, AGX_SIZE_32));
+         agx_index c_lod =
+            agx_mov_imm(b, 16, _mesa_float_to_half(stage == MESA_SHADER_FRAGMENT
+                                                      ? -0.5f
+                                                      : 2.0f));
+         agx_index res = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *smp = agx_texture_sample_to(
+            b, res, coords, c_lod, agx_zero(), agx_immediate(0), agx_zero(),
+            agx_immediate(0x11), dim,
+            stage == MESA_SHADER_FRAGMENT ? AGX_LOD_MODE_AUTO_LOD_BIAS
+                                          : AGX_LOD_MODE_LOD_MIN,
+            15, true, false, false, AGX_GATHER_NONE, false);
+         smp->offset_xyz = 0x11;
+
+         /* A prepacked non-PACK_SAMPLER_LOD_AGX3 level word stays intact. */
+         agx_index packed_word = agx_mov_imm(b, 32, 0x00013c00u);
+         agx_index res2 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+         agx_instr *smp_packed = agx_texture_sample_to(
+            b, res2, coords, packed_word, agx_zero(), agx_immediate(0),
+            agx_zero(), agx_null(), dim, AGX_LOD_MODE_LOD_MIN, 0, false, false,
+            false, AGX_GATHER_NONE, false);
+         smp_packed->mask = 15;
+         smp_packed->memory_is_packed = true;
+
+         agx_unit_test(b, res);
+         agx_unit_test(b, res2);
+
+         agx_lower_uniform_sources(b->shader);
+
+         EXPECT_EQ(smp->src[1].type, AGX_INDEX_IMMEDIATE)
+            << "stage=" << stage << " dim=" << dim;
+         EXPECT_FALSE(smp->memory_is_packed);
+         EXPECT_EQ(smp_packed->src[1].type, AGX_INDEX_NORMAL);
+         EXPECT_TRUE(smp_packed->memory_is_packed);
+         ralloc_free(mem);
+      }
+   }
 }

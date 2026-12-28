@@ -584,9 +584,43 @@ test_polygon_and_primitive_msaa(void)
 static int
 test_multiround_uniforms(enum agx_chip chip)
 {
+   /* Tight GPR packing avoids reserving a dead 2-dword base slot on address-
+    * cache hits, so a 180-half (90-dword) range plus an 8-half range fits in a
+    * single round on M5's 127-dword register file instead of spilling to two. */
+   {
+      struct agx3_ioto_uniform_range single_ranges[] = {
+         { .start_halfs = 0, .size_halfs = 8, .address = 0x4000001000 },
+         { .start_halfs = 8, .size_halfs = 180, .address = 0x5000010000 },
+      };
+      uint8_t sbody[AGX3_G17P_GRAPHICS_PROGRAM_MAX_SIZE];
+      struct agx_ioto_inflight_load sloads[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
+      struct agx_ioto_inflight_load ssort[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
+      struct agx_ioto_load_cache_entry scache[AGX3_G17P_GRAPHICS_MAX_LOAD_CHUNKS];
+      const struct agx3_ioto_uniform_program_desc sload_desc = {
+         .ranges = single_ranges,
+         .range_count = ARRAY_SIZE(single_ranges), .patchable = true,
+      };
+      const struct agx3_ioto_uniform_program_workspace sworkspace = {
+         .body = sbody, .body_capacity = sizeof(sbody),
+         .loads = sloads, .load_capacity = ARRAY_SIZE(sloads),
+         .sort = ssort, .sort_capacity = ARRAY_SIZE(ssort),
+         .cache = scache, .cache_capacity = ARRAY_SIZE(scache),
+      };
+      size_t sbody_size, slast_copy, sfirst_copy;
+      CHECK(agx3_ioto_uniform_program_body_generate(chip, &sload_desc,
+                                                    sworkspace, &sbody_size,
+                                                    &slast_copy));
+      CHECK(agx_ioto_program_first_copy_offset(chip, sbody, sbody_size,
+                                               &sfirst_copy));
+      CHECK(sfirst_copy == slast_copy);
+   }
+
+   /* A 260-half (130-dword) range exceeds M5's 127-dword register file even
+    * under tight packing, exercising genuinely multi-round emission and
+    * post-early-COPY relocation patching. */
    struct agx3_ioto_uniform_range ranges[] = {
       { .start_halfs = 0, .size_halfs = 8, .address = 0x4000001000 },
-      { .start_halfs = 8, .size_halfs = 180, .address = 0x5000010000 },
+      { .start_halfs = 8, .size_halfs = 260, .address = 0x5000010000 },
    };
    struct agx3_g17p_graphics_program_desc desc = {
       .usc_clusters = m5_clusters(chip),

@@ -303,3 +303,17 @@ hk_dev_has_g18_partial_depth_store(const struct agx_device *dev)
 #define HK_BORDER_SAMPLER_CUSTOM         (1u << 0)
 #define HK_BORDER_SAMPLER_DEFERRED_RGBA4 (1u << 1)
 #define HK_BORDER_SAMPLER_ALL            (HK_BORDER_SAMPLER_CUSTOM | HK_BORDER_SAMPLER_DEFERRED_RGBA4)
+
+/* Bitmask tracking which M5 layered storage-image store-window modes have been
+ * described on a physical device (G17G/G17D; G17S/G17C have native layer
+ * operands):
+ * - HK_STORE_WINDOW_2D: a one-layer compressed 2D_ARRAY storage view whose
+ *   PBE is 2D (HK_M5_STORE_2D). Ordinary layered stores take a 2-instruction
+ *   2D redirect; image atomics are unaffected.
+ * - HK_STORE_WINDOW_TILED: a >HK_M5_STORE_MAX_SLICES tiled storage view
+ *   whose PBE is a linear window. Both layered stores and atomics need the
+ *   full tiled-window lowering (which also covers HK_M5_STORE_2D stores). */
+#define HK_STORE_WINDOW_2D    (1u << 0)
+#define HK_STORE_WINDOW_TILED (1u << 1)
+#define HK_STORE_WINDOW_MASK \
+   (HK_STORE_WINDOW_2D | HK_STORE_WINDOW_TILED)

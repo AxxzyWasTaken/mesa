@@ -529,6 +529,14 @@ bool hk_render_pack_pre_is_g17p_storage_safe(const struct hk_cs *pre);
 
 /* Whether a later member's leading CDM stream `bs_pre` may be hoisted ahead of
  * earlier members already in `state`. Returns NULL if safe, or a refusal reason. */
+const char *hk_render_pack_pre_cs_refusal_ex(
+   const struct hk_render_pack_run_state *state, const struct hk_cs *bs_pre,
+   unsigned run_post, uint8_t post_heap_slots, bool post_heap_only,
+   uint16_t run_vdm_kinds, const uint16_t run_vdm_tail_req[HK_SYNC_NUM_KINDS],
+   const uint16_t run_post_tail_req[HK_SYNC_NUM_KINDS],
+   uint16_t run_vdm_tail_req_vtx_indirect,
+   uint16_t run_post_tail_req_vtx_indirect);
+
 const char *hk_render_pack_pre_cs_refusal(
    const struct hk_render_pack_run_state *state, const struct hk_cs *bs_pre,
    unsigned run_post, uint8_t post_heap_slots, bool post_heap_only,
@@ -682,14 +690,34 @@ bool hk_render_pack_ts_cb_compatible(const struct hk_cmd_buffer *tcmd,
                                      const struct hk_render_pack_pass *next_pass,
                                      struct hk_render_pack_run_state *state);
 
+/* Destination classes and indirect-draw flag present in packet members
+ * strictly AFTER the current member. Folding a member's trailing barrier into
+ * the packet's own dep/dep_ta only needs classes consumed by later members
+ * (earlier members ran before that barrier), while packet->sync.req still
+ * accumulates every trailing barrier for later command buffers and hoisted
+ * pre_cs streams. */
+struct hk_render_pack_suffix_sync {
+   uint16_t carry;
+   uint16_t ta_carry;
+   bool vtx_indirect;
+};
+
 /* Fold an absorbed intervening timestamp-only command buffer's stream
  * dependencies and tail requirements into `packet`/`cs`. */
+void hk_render_pack_add_ts_cb_suffix(
+   struct hk_cmd_buffer *packet, struct hk_cs *cs,
+   const struct hk_cmd_buffer *source, uint16_t *preceding_kinds,
+   const struct hk_render_pack_suffix_sync *suffix);
 void hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                               const struct hk_cmd_buffer *source,
                               uint16_t *preceding_kinds);
 
 /* Fold an absorbed intervening streamless bridge command buffer's barrier
  * requirements into `packet`/`cs` without marking the packet as a stamp. */
+void hk_render_pack_add_empty_bridge_suffix(
+   struct hk_cmd_buffer *packet, struct hk_cs *cs,
+   const struct hk_cmd_buffer *source, uint16_t *preceding_kinds,
+   const struct hk_render_pack_suffix_sync *suffix);
 void hk_render_pack_add_empty_bridge(struct hk_cmd_buffer *packet,
                                      struct hk_cs *cs,
                                      const struct hk_cmd_buffer *source,
@@ -727,6 +755,12 @@ void hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
  * carries a deferred graphics-scoped leading timestamp (`item->sync.lead_ts_defer`),
  * omit `item->timestamp.vtx_end` from the merged render and fold `item`'s
  * pre-fold vertex-half dependencies into `cs->sync.dep_ta`. */
+bool hk_render_pack_add_ex_suffix(
+   struct hk_cmd_buffer *packet, struct hk_cs *cs,
+   const struct hk_cmd_buffer *source, const struct hk_cs *item, bool first,
+   bool last, uint16_t *preceding_kinds, bool drop_lead_ts,
+   const struct hk_render_pack_suffix_sync *suffix);
+
 bool hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                            const struct hk_cmd_buffer *source,
                            const struct hk_cs *item, bool first, bool last,

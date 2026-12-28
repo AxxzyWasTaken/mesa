@@ -244,20 +244,49 @@ TEST_F(PhiLoads, KeepsEveryAddress)
 
             unsigned loaded = 0;
             for (nir_intrinsic_instr *intr : loads(user)) {
-               ASSERT_EQ(nir_def_instr(intr->src[0].ssa)->type,
-                         nir_instr_type_phi);
-               ASSERT_EQ(nir_src_as_uint(intr->src[1]), 0u);
-               nir_phi_instr *phi = nir_def_as_phi(intr->src[0].ssa);
-               ASSERT_EQ(phi->instr.block, merge);
+               const unsigned raw_flags =
+                  nir_intrinsic_base(intr) & ~AGX_NIR_MEMORY_BYTE_OFFSET_MASK;
                const int64_t offset_B =
                   (int16_t)(nir_intrinsic_base(intr) >>
                             AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT);
-               for (unsigned s = 0; s < 2; ++s) {
-                  nir_src src =
-                     nir_phi_get_src_from_block(phi, sides_of_merge[s])->src;
-                  ASSERT_TRUE(nir_src_is_const(src));
-                  EXPECT_EQ(nir_src_as_uint(src) + offset_B,
-                            (s ? c : a).address(size_B, loaded * size_B));
+               if (nir_def_instr(intr->src[0].ssa)->type ==
+                   nir_instr_type_phi) {
+                  ASSERT_EQ(nir_src_as_uint(intr->src[1]), 0u);
+                  nir_phi_instr *phi = nir_def_as_phi(intr->src[0].ssa);
+                  ASSERT_EQ(phi->instr.block, merge);
+                  for (unsigned s = 0; s < 2; ++s) {
+                     nir_src src =
+                        nir_phi_get_src_from_block(phi, sides_of_merge[s])->src;
+                     ASSERT_TRUE(nir_src_is_const(src));
+                     EXPECT_EQ(nir_src_as_uint(src) + offset_B,
+                               (s ? c : a).address(size_B, loaded * size_B));
+                  }
+               } else {
+                  /* Same-base/flags/offset pairs merge a 32-bit index phi
+                   * instead of materializing 64-bit addresses. */
+                  ASSERT_TRUE(nir_src_is_const(intr->src[0]));
+                  ASSERT_EQ(nir_def_instr(intr->src[1].ssa)->type,
+                            nir_instr_type_phi);
+                  nir_phi_instr *idx_phi = nir_def_as_phi(intr->src[1].ssa);
+                  ASSERT_EQ(idx_phi->instr.block, merge);
+                  ASSERT_EQ(idx_phi->def.bit_size, 32u);
+                  const uint64_t base = nir_src_as_uint(intr->src[0]);
+                  const unsigned shift =
+                     raw_flags == AGX_NIR_MEMORY_INDEX_BYTES
+                        ? 0
+                        : raw_flags + util_logbase2(size_B);
+                  const bool sext = nir_intrinsic_sign_extend(intr);
+                  for (unsigned s = 0; s < 2; ++s) {
+                     nir_src src =
+                        nir_phi_get_src_from_block(idx_phi, sides_of_merge[s])
+                           ->src;
+                     ASSERT_TRUE(nir_src_is_const(src));
+                     const uint64_t idx64 =
+                        sext ? (uint64_t)(int64_t)nir_src_as_int(src)
+                             : (uint64_t)nir_src_as_uint(src);
+                     EXPECT_EQ(base + (idx64 << shift) + offset_B,
+                               (s ? c : a).address(size_B, loaded * size_B));
+                  }
                }
                loaded += intr->def.num_components;
             }
@@ -492,4 +521,112 @@ TEST_F(PhiLoads, LeavesPartiallyUsedLoadsAlone)
    EXPECT_EQ(count_phis(merge), 4u);
    ASSERT_EQ(loads(user).size(), 1u);
    EXPECT_EQ(loads(user)[0]->def.num_components, 4u);
+}
+
+/* A wide structure loaded before a branch and conditionally replaced inside
+ * one arm sinks to a single 32-bit index phi and preserves vec4 coalescing
+ * across unused middle components of an original vec4 load. */
+TEST_F(PhiLoads, DominatingSideUsesIndexPhiAndCoalescesVec4Gap)
+{
+   opaque = true;
+   const Side dom_side = {0x1000000000, 5, 2, false, 64};
+   const Side alt_side = {0x1000000000, 17, 2, false, 64};
+
+   nir_def *d0 = load(dom_side, 0, 4);
+   nir_def *d1 = load(dom_side, 16, 4);
+   nir_def *d2 = load(dom_side, 32, 4);
+   /* Use one component before the branch so the dominating loads stay live
+    * prior to the branch while their merged fields no longer span the branch. */
+   store(nir_channel(&b, d0, 0));
+
+   /* Re-use one opaque index across the dominating side's three loads. */
+   nir_def *dom_idx = indices[0].def;
+   for (size_t i = 1; i < indices.size(); ++i)
+      nir_def_rewrite_uses(indices[i].def, dom_idx);
+
+   std::vector<nir_def *> dom_words;
+   for (unsigned i = 0; i < 4; ++i)
+      dom_words.push_back(nir_channel(&b, d0, i));
+   for (unsigned i = 0; i < 4; ++i)
+      dom_words.push_back(nir_channel(&b, d1, i));
+   for (unsigned i : {0u, 1u, 3u})
+      dom_words.push_back(nir_channel(&b, d2, i));
+
+   nir_if *nif = nir_push_if(&b, cond);
+   const size_t alt_start = indices.size();
+   nir_def *a0 = load(alt_side, 0, 4);
+   nir_def *a1 = load(alt_side, 16, 4);
+   nir_def *a2 = load(alt_side, 32, 4);
+   nir_def *alt_idx = indices[alt_start].def;
+   for (size_t i = alt_start + 1; i < indices.size(); ++i)
+      nir_def_rewrite_uses(indices[i].def, alt_idx);
+
+   std::vector<nir_def *> alt_words;
+   for (unsigned i = 0; i < 4; ++i)
+      alt_words.push_back(nir_channel(&b, a0, i));
+   for (unsigned i = 0; i < 4; ++i)
+      alt_words.push_back(nir_channel(&b, a1, i));
+   for (unsigned i : {0u, 1u, 3u})
+      alt_words.push_back(nir_channel(&b, a2, i));
+
+   nir_push_else(&b, nif);
+   nir_pop_if(&b, nif);
+   merge = nir_cursor_current_block(b.cursor);
+   sides_of_merge[0] = nir_if_last_then_block(nif);
+   sides_of_merge[1] = nir_if_last_else_block(nif);
+
+   /* Select components .x/.y/.w from d2/a2 (gap at .z) plus all of d0/d1. */
+   std::vector<nir_def *> phis;
+   for (size_t i = 0; i < dom_words.size(); ++i)
+      phis.push_back(nir_if_phi(&b, alt_words[i], dom_words[i]));
+
+   nir_block *user = use_later(phis);
+   ASSERT_TRUE(run());
+
+   /* Only one 32-bit index phi remains in the merge block. */
+   EXPECT_EQ(count_phis(merge), 1u);
+   nir_phi_instr *idx_phi = NULL;
+   nir_foreach_phi(phi, merge)
+      idx_phi = phi;
+   ASSERT_NE(idx_phi, nullptr);
+   EXPECT_EQ(idx_phi->def.bit_size, 32u);
+
+   /* The three original vec4 loads (including the .x/.y/.w gapped load)
+    * remain three vec4 loads in `user`, with zero in-branch loads left. */
+   EXPECT_EQ(loads(sides_of_merge[0]).size(), 0u);
+   auto moved = loads(user);
+   ASSERT_EQ(moved.size(), 3u);
+   for (unsigned k = 0; k < 3; ++k) {
+      EXPECT_EQ(moved[k]->def.num_components, 4u);
+      EXPECT_EQ(moved[k]->src[1].ssa, &idx_phi->def);
+   }
+}
+
+/* Small dominating-side groups (< 16 halves) stay untouched so we do not
+ * duplicate loads for tiny savings. */
+TEST_F(PhiLoads, LeavesSmallDominatingGroupAlone)
+{
+   opaque = true;
+   const Side dom_side = {0x1000000000, 5, 2, false, 64};
+   const Side alt_side = {0x1000000000, 17, 2, false, 64};
+
+   nir_def *d0 = load(dom_side, 0, 4);
+   store(nir_channel(&b, d0, 0));
+   nir_def *dw[4], *aw[4];
+   for (unsigned i = 0; i < 4; ++i)
+      dw[i] = nir_channel(&b, d0, i);
+
+   nir_if *nif = nir_push_if(&b, cond);
+   nir_def *a0 = load(alt_side, 0, 4);
+   for (unsigned i = 0; i < 4; ++i)
+      aw[i] = nir_channel(&b, a0, i);
+   nir_push_else(&b, nif);
+   nir_pop_if(&b, nif);
+   merge = nir_cursor_current_block(b.cursor);
+
+   std::vector<nir_def *> phis;
+   for (unsigned i = 0; i < 4; ++i)
+      phis.push_back(nir_if_phi(&b, aw[i], dw[i]));
+   use_later(phis);
+   EXPECT_FALSE(run());
 }

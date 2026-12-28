@@ -6,6 +6,7 @@
 #include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_frame_anatomy.h"
+#include "hk_queue.h"
 #include "util/half_float.h"
 #include <fenv.h>
 #include <float.h>
@@ -41,9 +42,21 @@ struct hk_cover_order {
 };
 
 static inline bool
+hk_cover_shadow_writer_retired(const struct hk_cover_shadow *s)
+{
+   if (!s->writer || !__atomic_load_n(&s->finished, __ATOMIC_ACQUIRE))
+      return false;
+   const uint64_t point = __atomic_load_n(&s->writer_point, __ATOMIC_ACQUIRE);
+   if (!point)
+      return false;
+   return hk_queue_timeline_point_retired(s->dev, s->writer, point);
+}
+
+static inline bool
 hk_cover_visible(const struct hk_cover_shadow *s, struct hk_cover_order order)
 {
-   if (s->rewritten && s->writer != order.queue)
+   if (s->rewritten && s->writer != order.queue &&
+       !hk_cover_shadow_writer_retired(s))
       return false;
    for (const struct hk_cover_shadow *p = order.pending; p; p = p->submit_next) {
       if (p == s)
@@ -55,13 +68,17 @@ hk_cover_visible(const struct hk_cover_shadow *s, struct hk_cover_order order)
 
 /* A host-visible intermediate can be overwritten by the host after this
  * submission. Use only its ordered pending bytes, never publish them or
- * fall through to a stale CPU map for any part of a GPU destination. */
+ * fall through to a stale CPU map for any part of a GPU destination.
+ * When the returned pointer comes from a shadow, *shadow_out receives a
+ * reference that the caller must drop via hk_cover_shadow_unref(). */
 static inline const uint8_t *
-hk_cover_resolve(struct hk_cover_input input, uint32_t *available,
-                 struct hk_cover_order order, const char **miss, bool copying)
+hk_cover_resolve_ref(struct hk_cover_input input, uint32_t *available,
+                     struct hk_cover_order order, const char **miss,
+                     bool copying, struct hk_cover_shadow **shadow_out)
 {
    struct hk_device_memory *mem = input.mem;
    *available = input.size;
+   *shadow_out = NULL;
    if (!mem)
       return NULL;
 
@@ -77,13 +94,21 @@ hk_cover_resolve(struct hk_cover_input input, uint32_t *available,
          uint64_t off = input.offset - s->offset;
          if (off < s->size && !s->invalid && hk_cover_visible(s, order)) {
             *available = MIN2(input.size, s->size - off);
+            p_atomic_inc(&s->refs);
+            if (!copying)
+               __atomic_store_n(&s->used_by_cover, true, __ATOMIC_RELAXED);
+            *shadow_out = s;
             map = s->data + off;
             break;
          }
       }
+      if (!gpu && mem->cover_retired_ranges.size &&
+          hk_cover_retired_range_overlaps_locked(mem, input.offset, input.size))
+         gpu = true;
       if (gpu && miss && (!map || *available != input.size))
-         *miss = mem->cover_shadows ? "private src_snap_miss=1"
-                                     : "private src_has_snap=0";
+         *miss = (mem->cover_shadows || mem->cover_retired_ranges.size)
+                    ? "private src_snap_miss=1"
+                    : "private src_has_snap=0";
       simple_mtx_unlock(&mem->shader_reach.lock);
       if (gpu)
          return map;
@@ -100,9 +125,11 @@ hk_cover_resolve(struct hk_cover_input input, uint32_t *available,
 
 static inline const uint8_t *
 hk_cover_map(struct hk_cover_input input, uint32_t *available,
-             struct hk_cover_order order)
+             struct hk_cover_order order,
+             struct hk_cover_shadow **shadow_out)
 {
-   return hk_cover_resolve(input, available, order, NULL, false);
+   return hk_cover_resolve_ref(input, available, order, NULL, false,
+                               shadow_out);
 }
 
 struct hk_cover_copy {
@@ -110,6 +137,87 @@ struct hk_cover_copy {
    struct hk_cover_shadow *shadow;
    bool staging;
 };
+
+/* Release every shadow reference owned by a command buffer on reset or
+ * destruction. Never dereference copy->dst.mem here: Vulkan permits freeing
+ * destination memory before resetting or destroying a command buffer. */
+static inline void
+hk_cover_clear_cmd_copies(struct hk_cmd_buffer *cmd)
+{
+   util_dynarray_foreach(&cmd->cover_copies, struct hk_cover_copy, copy) {
+      if (copy->shadow) {
+         __atomic_store_n(&copy->shadow->abandoned, true, __ATOMIC_RELEASE);
+         hk_cover_shadow_unref(copy->shadow);
+      }
+   }
+   util_dynarray_clear(&cmd->cover_copies);
+}
+
+/* Reclaim shadows that can no longer supply bytes or race any later write.
+ * Call with mem->shader_reach.lock held. */
+static inline void
+hk_cover_reclaim_shadows_locked(struct hk_device_memory *mem)
+{
+   struct hk_cover_shadow **pp = &mem->cover_shadows;
+   while (*pp) {
+      struct hk_cover_shadow *s = *pp;
+      const bool abandoned = __atomic_load_n(&s->abandoned, __ATOMIC_ACQUIRE);
+      if (!s->claimed && abandoned) {
+         *pp = s->next;
+         hk_cover_shadow_unref(s);
+         continue;
+      }
+      if (s->invalid && (s->claimed || abandoned) &&
+          hk_cover_range_fully_written_locked(mem, s->offset, s->size)) {
+         *pp = s->next;
+         hk_cover_shadow_unref(s);
+         continue;
+      }
+      if (s->claimed && (s->invalid || s->transient) &&
+          hk_cover_shadow_writer_retired(s) &&
+          hk_cover_retired_range_note_locked(mem, s->offset, s->size)) {
+         *pp = s->next;
+         hk_cover_shadow_unref(s);
+         continue;
+      }
+      pp = &s->next;
+   }
+}
+
+/* Evict the oldest hardware-retired shadow whose sole remaining reference is
+ * mem->cover_shadows from a private allocation. Call with
+ * mem->shader_reach.lock held so no new reader can acquire a reference while
+ * refs == 1 is observed and unlinking immediately frees the shadow bytes. */
+static inline bool
+hk_cover_evict_one_locked(struct hk_device_memory *mem, bool match_tier,
+                          bool want_small, bool allow_used,
+                          uint32_t *freed_payload_out)
+{
+   struct hk_cover_shadow **victim = NULL;
+   for (struct hk_cover_shadow **pp = &mem->cover_shadows; *pp;
+        pp = &(*pp)->next) {
+      struct hk_cover_shadow *s = *pp;
+      if (!s->claimed || !hk_cover_shadow_writer_retired(s) ||
+          p_atomic_read(&s->refs) != 1)
+         continue;
+      const bool s_small = s->marker || s->size <= HK_COVER_SMALL_COPY_MAX;
+      if (match_tier && s_small != want_small)
+         continue;
+      if (!allow_used && __atomic_load_n(&s->used_by_cover, __ATOMIC_RELAXED))
+         continue;
+      victim = pp;
+   }
+   if (!victim)
+      return false;
+   struct hk_cover_shadow *s = *victim;
+   if (!hk_cover_retired_range_note_locked(mem, s->offset, s->size))
+      return false;
+   if (freed_payload_out)
+      *freed_payload_out = s->marker ? 0 : s->size;
+   *victim = s->next;
+   hk_cover_shadow_unref(s);
+   return true;
+}
 
 /* Preserve the destination veto in two-hop frame anatomy notes. */
 static inline const char *
@@ -141,7 +249,7 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
    const bool marker = !src && !inline_data;
    const bool staging = dst->vk.usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
    if (!mem || (marker && !staging) ||
-       (!mem->cover_private && (!staging || (!marker && r->size > 256) ||
+       (!mem->cover_private && ((!marker && r->size > HK_COVER_SMALL_COPY_MAX) ||
                                 !mem->cover_size || mem->cover_reject)))
       return "dst_not_private";
    if (!r->size || r->size > HK_COVER_COPY_MAX)
@@ -179,35 +287,70 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
       return miss;
 
    simple_mtx_lock(&mem->shader_reach.lock);
-   /* Preserve space for small forwarding copies even after a full pool
-    * upload. All snapshots still count against the global device cap. */
+   hk_cover_reclaim_shadows_locked(mem);
+   /* Keep small (<= 256 B) forwarding/quad-VB shadows in a separate per-memory
+    * tier so large pool uploads cannot starve them. All snapshots still count
+    * against the global device cap. */
+   const bool is_small = marker || to.size <= HK_COVER_SMALL_COPY_MAX;
    const unsigned max_bytes =
-      HK_COVER_SHADOW_BUDGET + (to.size <= 256 ? 16384 : 0);
-   const unsigned max_count = to.size <= 256 ? 128 : 64;
+      is_small ? HK_COVER_SMALL_SHADOW_BUDGET : HK_COVER_SHADOW_BUDGET;
+   const unsigned max_count =
+      is_small ? HK_COVER_SMALL_SHADOW_MAX : HK_COVER_LARGE_SHADOW_MAX;
    const unsigned payload = marker ? 0 : to.size;
    unsigned n = 0, bytes = payload;
    for (struct hk_cover_shadow *s = mem->cover_shadows; s; s = s->next) {
-      bytes += s->marker ? 0 : s->size;
-      if (++n >= max_count || bytes > max_bytes ||
-          ((!staging || (!marker && to.size > 256)) &&
-           to.offset < s->offset + s->size && s->offset < to.offset + to.size)) {
-         simple_mtx_unlock(&mem->shader_reach.lock);
-         return n >= max_count || bytes > max_bytes ? "budget" : "overlap";
+      const bool s_small = s->marker || s->size <= HK_COVER_SMALL_COPY_MAX;
+      if (s_small == is_small) {
+         n++;
+         bytes += s->marker ? 0 : s->size;
+      }
+      if (to.offset < s->offset + s->size && s->offset < to.offset + to.size) {
+         const bool full_small_replace =
+            !marker && to.size <= HK_COVER_SMALL_COPY_MAX &&
+            to.offset <= s->offset &&
+            s->offset + s->size <= to.offset + to.size;
+         if ((!marker && to.size > HK_COVER_SMALL_COPY_MAX) ||
+             (!staging && !full_small_replace)) {
+            simple_mtx_unlock(&mem->shader_reach.lock);
+            return "overlap";
+         }
       }
    }
-   /* Charge before allocating, across all memory objects. Leave room for
-    * small second hops even when the staging pools fill the budget. */
+   while (mem->cover_private && (n >= max_count || bytes > max_bytes)) {
+      uint32_t freed = 0;
+      if (!hk_cover_evict_one_locked(mem, true, is_small, false, &freed) &&
+          !hk_cover_evict_one_locked(mem, true, is_small, true, &freed))
+         break;
+      n--;
+      bytes -= freed;
+   }
+   if (n >= max_count || bytes > max_bytes) {
+      simple_mtx_unlock(&mem->shader_reach.lock);
+      return "budget";
+   }
+   /* Charge before allocating, across all memory objects. Keep dedicated
+    * headroom for <= 256 B copies even when larger pools fill the budget. */
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
    const uint32_t charge = sizeof(struct hk_cover_shadow) + payload;
-   const uint32_t limit = HK_COVER_DEVICE_BUDGET - (to.size > 4096 ? 65536 : 0);
-   uint32_t used;
-   do {
-      used = p_atomic_read(&dev->cover_shadow_bytes);
+   const uint32_t reserve =
+      is_small ? 0 : (to.size > 4096 ? 512 * 1024 : 256 * 1024);
+   const uint32_t limit = HK_COVER_DEVICE_BUDGET - reserve;
+   if (charge > limit) {
+      simple_mtx_unlock(&mem->shader_reach.lock);
+      return "device_budget";
+   }
+   for (;;) {
+      const uint32_t used = p_atomic_read(&dev->cover_shadow_bytes);
       if (used > limit - charge) {
+         if (mem->cover_private &&
+             hk_cover_evict_one_locked(mem, false, false, false, NULL))
+            continue;
          simple_mtx_unlock(&mem->shader_reach.lock);
          return "device_budget";
       }
-   } while (p_atomic_cmpxchg(&dev->cover_shadow_bytes, used, used + charge) != used);
+      if (p_atomic_cmpxchg(&dev->cover_shadow_bytes, used, used + charge) == used)
+         break;
+   }
 
    struct hk_cover_shadow *shadow = calloc(1, charge);
    struct hk_cover_copy *copy = shadow ?
@@ -228,7 +371,7 @@ hk_cover_reserve_copy(struct hk_cmd_buffer *cmd, const struct hk_buffer *src,
    if (shadow->transient)
       p_atomic_set(&mem->cover_transient, true);
    shadow->dev = dev;
-   shadow->refs = 1;
+   shadow->refs = 2; /* One for mem->cover_shadows, one for cmd->cover_copies. */
    shadow->offset = to.offset;
    shadow->size = to.size;
    shadow->next = mem->cover_shadows;
@@ -300,25 +443,44 @@ hk_cover_note_fill(struct hk_cmd_buffer *cmd, const struct hk_buffer *dst,
  * same submit may lose a proof but cannot see the later version. A replay
  * or unordered writer permanently disqualifies the affected range. */
 static inline const char *
-hk_cover_claim_copy(struct hk_cover_copy *copy, const struct hk_queue *queue)
+hk_cover_claim_copy(struct hk_cover_copy *copy, struct hk_queue *queue,
+                    bool *was_claimed_out)
 {
    struct hk_device_memory *mem = copy->dst.mem;
    struct hk_cover_shadow *s = copy->shadow;
    const char *why = NULL;
+   *was_claimed_out = false;
    simple_mtx_lock(&mem->shader_reach.lock);
    if (s->claimed) {
+      *was_claimed_out = true;
       why = "replay";
    } else {
       s->claimed = true;
       s->writer = queue;
-      for (struct hk_cover_shadow *old = mem->cover_shadows; old; old = old->next) {
+      if (mem->cover_retired_ranges.size &&
+          hk_cover_retired_range_overlaps_locked(mem, s->offset, s->size))
+         s->rewritten = true;
+      struct hk_cover_shadow **pp = &mem->cover_shadows;
+      while (*pp) {
+         struct hk_cover_shadow *old = *pp;
          if (old == s || !old->claimed || s->offset >= old->offset + old->size ||
-             old->offset >= s->offset + s->size)
+             old->offset >= s->offset + s->size) {
+            pp = &old->next;
             continue;
+         }
          old->invalid = true;
          s->rewritten = true;
-         if (old->writer != queue)
+         const bool old_ordered =
+            old->writer == queue || hk_cover_shadow_writer_retired(old);
+         if (!old_ordered)
             why = "cross_queue";
+         if (old_ordered && s->offset <= old->offset &&
+             old->offset + old->size <= s->offset + s->size) {
+            *pp = old->next;
+            hk_cover_shadow_unref(old);
+            continue;
+         }
+         pp = &old->next;
       }
    }
    simple_mtx_unlock(&mem->shader_reach.lock);
@@ -328,14 +490,22 @@ hk_cover_claim_copy(struct hk_cover_copy *copy, const struct hk_queue *queue)
 /* The source need only live until submission completes. Never look it up
  * through an old command buffer after the kernel can signal completion. */
 static inline void
-hk_cover_prepare_copies(struct hk_cmd_buffer *cmd, unsigned cmd_index, bool inputs_ready,
-                        struct hk_cover_shadow **pending, const struct hk_queue *queue)
+hk_cover_prepare_copies(struct hk_cmd_buffer *cmd, unsigned cmd_index,
+                        bool inputs_ready, struct hk_cover_shadow **pending,
+                        struct hk_cover_shadow **claimed,
+                        struct hk_queue *queue)
 {
    unsigned ordinal = 0;
    util_dynarray_foreach(&cmd->cover_copies, struct hk_cover_copy, copy) {
       struct hk_cover_shadow *s = copy->shadow;
       unsigned index = ordinal++;
-      const char *why = hk_cover_claim_copy(copy, queue);
+      bool was_claimed = false;
+      const char *why = hk_cover_claim_copy(copy, queue, &was_claimed);
+      if (!was_claimed) {
+         p_atomic_inc(&s->refs);
+         s->claim_next = *claimed;
+         *claimed = s;
+      }
       const bool ordered_staging = !why && copy->staging;
       if (!why && s->marker)
          continue;
@@ -352,10 +522,15 @@ hk_cover_prepare_copies(struct hk_cmd_buffer *cmd, unsigned cmd_index, bool inpu
             .cmd_index = cmd_index, .copy_count = index,
          };
          uint32_t available;
-         const uint8_t *map = hk_cover_resolve(copy->src, &available, order,
-                                               &why, true);
+         struct hk_cover_shadow *src_shadow = NULL;
+         const uint8_t *map = hk_cover_resolve_ref(copy->src, &available, order,
+                                                   &why, true, &src_shadow);
+         if (!why && (!map || available < s->size))
+            why = "src_range";
          if (!why)
             memcpy(s->data, map, s->size);
+         if (src_shadow)
+            hk_cover_shadow_unref(src_shadow);
       }
       if (why) {
          /* An ordered staging write with unavailable bytes has already
@@ -378,15 +553,33 @@ hk_cover_prepare_copies(struct hk_cmd_buffer *cmd, unsigned cmd_index, bool inpu
 }
 
 static inline void
-hk_cover_finish_copies(struct hk_cover_shadow *pending, bool success)
+hk_cover_finish_copies(struct hk_cover_shadow *pending,
+                       struct hk_cover_shadow *claimed,
+                       bool success, uint64_t submit_point)
 {
-   /* Publish globally only on success. Never dereference a submitted CB
-    * or allocation after the kernel can signal completion. */
+   /* Publish globally only on success, storing writer_point before ready and
+    * marking finished last so reclamation cannot observe a half-published
+    * shadow. Never dereference a submitted CB or allocation after the kernel
+    * can signal completion. */
    while (pending) {
       struct hk_cover_shadow *s = pending;
       pending = s->submit_next;
-      if (success && !s->transient)
-         p_atomic_set(&s->ready, true);
+      if (success) {
+         if (submit_point)
+            __atomic_store_n(&s->writer_point, submit_point, __ATOMIC_RELEASE);
+         if (!s->transient)
+            __atomic_store_n(&s->ready, true, __ATOMIC_RELEASE);
+      }
+      hk_cover_shadow_unref(s);
+   }
+   while (claimed) {
+      struct hk_cover_shadow *s = claimed;
+      claimed = s->claim_next;
+      if (success) {
+         if (submit_point)
+            __atomic_store_n(&s->writer_point, submit_point, __ATOMIC_RELEASE);
+         __atomic_store_n(&s->finished, true, __ATOMIC_RELEASE);
+      }
       hk_cover_shadow_unref(s);
    }
 }
@@ -832,16 +1025,21 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
    if (miss)
       return miss;
    uint32_t vb_size, ib_size;
-   const uint8_t *vb = hk_cover_map(d->vertex, &vb_size, order);
-   const uint8_t *ib = hk_cover_map(d->index, &ib_size, order);
-   if (!vb || (d->index_size && !ib))
-      return (!vb && d->vertex.mem->cover_private) ||
+   struct hk_cover_shadow *vb_shadow = NULL, *ib_shadow = NULL;
+   const uint8_t *vb = hk_cover_map(d->vertex, &vb_size, order, &vb_shadow);
+   const uint8_t *ib = hk_cover_map(d->index, &ib_size, order, &ib_shadow);
+   if (!vb || (d->index_size && !ib)) {
+      miss = (!vb && d->vertex.mem->cover_private) ||
              (!ib && d->index.mem && d->index.mem->cover_private)
                 ? "no_static_copy" : "unmapped";
+      goto out;
+   }
    if (d->count != (d->shape == HK_VS_COVER_TRI3 ? 3 :
                     d->shape == HK_VS_COVER_QUAD6_LIST ? 6 : 4) ||
-       (ib && ((uint64_t)d->first + d->count) * d->index_size > ib_size))
-      return "bounds";
+       (ib && ((uint64_t)d->first + d->count) * d->index_size > ib_size)) {
+      miss = "bounds";
+      goto out;
+   }
 
    /* Fetch each referenced word once, even across shared subexpressions. */
    const struct hk_position_program *p = &d->program;
@@ -852,15 +1050,26 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
       struct hk_cover_input input = d->ubos[j];
       miss = hk_cover_input_miss(input);
       if (miss)
-         return miss;
+         goto out;
       uint32_t size;
-      const uint8_t *ub = hk_cover_map(input, &size, order);
-      if (!ub)
-         return input.mem->cover_private ? "no_static_copy" : "unmapped";
-      if (size < input.size)
-         return "bounds";
+      struct hk_cover_shadow *ub_shadow = NULL;
+      const uint8_t *ub = hk_cover_map(input, &size, order, &ub_shadow);
+      if (!ub) {
+         if (ub_shadow)
+            hk_cover_shadow_unref(ub_shadow);
+         miss = input.mem->cover_private ? "no_static_copy" : "unmapped";
+         goto out;
+      }
+      if (size < input.size) {
+         if (ub_shadow)
+            hk_cover_shadow_unref(ub_shadow);
+         miss = "bounds";
+         goto out;
+      }
       u_foreach_bit64(i, p->loads[j])
          memcpy(&reg[4 + i], ub + p->word[i], 4);
+      if (ub_shadow)
+         hk_cover_shadow_unref(ub_shadow);
    }
    for (unsigned i = 0; i < p->words; ++i) {
       if (!((p->loads[0] | p->loads[1]) & BITFIELD64_BIT(i)))
@@ -874,7 +1083,8 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
                      i, slot, slot < 0 ? 0 : d->ubos[slot].offset + p->word[i],
                      fui(reg[4 + i]));
          }
-         return "transform";
+         miss = "transform";
+         goto out;
       }
    }
 
@@ -886,11 +1096,15 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
          memcpy(&raw, ib + index * d->index_size, d->index_size);
          index = (int64_t)raw + d->bias;
       }
-      if (index < 0 || index > INT32_MAX)
-         return "bounds";
+      if (index < 0 || index > INT32_MAX) {
+         miss = "bounds";
+         goto out;
+      }
       uint64_t off = d->offset + (uint64_t)index * d->stride;
-      if (off > vb_size || d->width > vb_size - off)
-         return "bounds";
+      if (off > vb_size || d->width > vb_size - off) {
+         miss = "bounds";
+         goto out;
+      }
 
       /* Vulkan fills absent Z/W with 0/1, including vec4 shader inputs
        * backed by two-component formats. Only admit exact SNORM endpoints. */
@@ -904,12 +1118,16 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
             memcpy(&bits, vb + off + 2 * j, 2);
             if (d->format == VK_FORMAT_R16G16B16A16_SNORM) {
                int16_t v = bits;
-               if (v && v > -32767 && v < 32767)
-                  return "attr_snorm";
+               if (v && v > -32767 && v < 32767) {
+                  miss = "attr_snorm";
+                  goto out;
+               }
                reg[j] = v < 0 ? -1 : v > 0;
             } else {
-               if ((bits & 0x7fff) && (bits & 0x7fff) < 0x400)
-                  return "attr_denorm";
+               if ((bits & 0x7fff) && (bits & 0x7fff) < 0x400) {
+                  miss = "attr_denorm";
+                  goto out;
+               }
                reg[j] = _mesa_half_to_float(bits);
             }
          }
@@ -922,7 +1140,8 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
                snprintf(order.detail->text, sizeof(order.detail->text),
                         "non_finite_or_denorm v=%u channel=%u bits=%08x",
                         i, j, fui(reg[j]));
-            return "transform";
+            miss = "transform";
+            goto out;
          }
       }
       unsigned instruction = 0;
@@ -940,7 +1159,8 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
                         instruction, op.op, reg[op.a], reg[op.b], reg[op.c]);
             }
          }
-         return "transform";
+         miss = "transform";
+         goto out;
       }
       /* Only XYW enters the perimeter test. Normalize the accepted depth
        * interval to the standard clip convention for that helper. */
@@ -950,7 +1170,11 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
    }
 
    enum hk_vs_cover_winding winding;
-   if (!hk_vs_buffer_coverage(pos, d->shape, &winding)) {
+   const bool covered =
+      d->has_clip_rect
+         ? hk_vs_buffer_coverage_rect(pos, d->shape, d->clip_rect, &winding)
+         : hk_vs_buffer_coverage(pos, d->shape, &winding);
+   if (!covered) {
       if (order.detail) {
          float x0 = FLT_MAX, x1 = -FLT_MAX, y0 = FLT_MAX, y1 = -FLT_MAX;
          for (unsigned i = 0; i < d->count; ++i) {
@@ -958,7 +1182,8 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
             if (z < 0 || z > w) {
                snprintf(order.detail->text, sizeof(order.detail->text),
                         "z_clip v=%u z=%.9g w=%.9g", i, z, w);
-               return "coverage";
+               miss = "coverage";
+               goto out;
             }
             float x = pos[i][0] / w, y = pos[i][1] / w;
             x0 = MIN2(x0, x);
@@ -969,9 +1194,17 @@ hk_cover_evaluate_ordered(const struct hk_cover_draw *d, struct hk_cover_order o
          snprintf(order.detail->text, sizeof(order.detail->text),
                   "ndc_bbox=[%.9g,%.9g,%.9g,%.9g] w0=%.9g", x0, x1, y0, y1, pos[0][3]);
       }
-      return "coverage";
+      miss = "coverage";
+      goto out;
    }
-   return d->required && d->required != winding ? "winding" : NULL;
+   miss = d->required && d->required != winding ? "winding" : NULL;
+
+out:
+   if (ib_shadow)
+      hk_cover_shadow_unref(ib_shadow);
+   if (vb_shadow)
+      hk_cover_shadow_unref(vb_shadow);
+   return miss;
 }
 
 static inline const char *

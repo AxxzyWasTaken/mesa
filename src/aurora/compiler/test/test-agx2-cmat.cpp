@@ -1368,3 +1368,592 @@ TEST(AGX3Cmat, SharedLoadsClaimOnlyKnownAlignment)
 
    glsl_type_singleton_decref();
 }
+
+/* wg_offset_cmat_ptr() must handle 64-bit Stride without NIR bit-size
+ * validation failures and compute element offsets in 64 bits so large strides
+ * or wide vector deref scaling cannot wrap in 32-bit arithmetic. */
+TEST(AGX2Cmat, WorkgroupOffsetCmatPtr64BitStrideAndNoWrap)
+{
+   glsl_type_singleton_init_or_ref();
+
+   struct Case {
+      const char *name;
+      const struct glsl_type *ptr_type;
+      unsigned ptr_stride_B;
+      unsigned stride_bits;
+      uint64_t stride_val;
+      uint64_t expect_stride_elems;
+   };
+   const Case cases[] = {
+      {"f16_ptr_u64_stride", glsl_float16_t_type(), 2, 64,
+       UINT64_C(0x100000020), UINT64_C(0x100000020)},
+      {"uvec4_ptr_u64_stride", glsl_uvec4_type(), 16, 64,
+       UINT64_C(0x40000004), UINT64_C(0x200000020)},
+      {"uvec4_ptr_u32_stride_overflows_u32_when_scaled", glsl_uvec4_type(),
+       16, 32, UINT64_C(0x20000001), UINT64_C(0x100000008)},
+   };
+
+   const struct glsl_cmat_description wg_desc = {
+      .rows = 32,
+      .cols = 32,
+      .element_type = GLSL_TYPE_FLOAT16,
+      .scope = SCOPE_WORKGROUP,
+      .use = GLSL_CMAT_USE_ACCUMULATOR,
+   };
+
+   for (const Case &c : cases) {
+      SCOPED_TRACE(c.name);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "%s", c.name);
+      b.shader->info.cs.has_cooperative_matrix = true;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_variable *mat = nir_local_variable_create(
+         b.impl, glsl_cmat_type(&wg_desc), "wg_mat");
+      nir_deref_instr *dmat = nir_build_deref_var(&b, mat);
+
+      nir_def *base = nir_pack_64_2x32(&b, nir_load_preamble(&b, 2, 32));
+      nir_deref_instr *in_ptr = nir_build_deref_cast(
+         &b, base, nir_var_mem_global, c.ptr_type, c.ptr_stride_B);
+      nir_deref_instr *out_ptr = nir_build_deref_cast(
+         &b, nir_iadd_imm(&b, base, 0x1000), nir_var_mem_global, c.ptr_type,
+         c.ptr_stride_B);
+      nir_def *stride = nir_imm_intN_t(&b, c.stride_val, c.stride_bits);
+
+      nir_cmat_load(&b, &dmat->def, &in_ptr->def, stride,
+                    .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_cmat_store(&b, &out_ptr->def, &dmat->def, stride,
+                     .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+                     .access = ACCESS_COHERENT);
+
+      unsigned sg_m = 1, sg_n = 1;
+      bool pairing = false;
+      ASSERT_TRUE(agx_nir_lower_cmat_dimensions(b.shader, &sg_m, &sg_n,
+                                                &pairing, false, false));
+      EXPECT_EQ(sg_m * sg_n, 2u);
+      nir_validate_shader(b.shader, "after agx_nir_lower_cmat_dimensions");
+      NIR_PASS(_, b.shader, nir_opt_constant_folding);
+      nir_validate_shader(b.shader, "after constant folding wg cmat");
+
+      unsigned loads = 0, stores = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_cmat_load ||
+                intr->intrinsic == nir_intrinsic_cmat_store) {
+               const bool is_load = intr->intrinsic == nir_intrinsic_cmat_load;
+               loads += is_load;
+               stores += !is_load;
+               if (!is_load) {
+                  EXPECT_EQ(nir_intrinsic_access(intr), ACCESS_COHERENT);
+               }
+               nir_def *sdef = intr->src[2].ssa;
+               EXPECT_EQ(sdef->bit_size, 64u);
+               ASSERT_TRUE(nir_src_is_const(intr->src[2]));
+               EXPECT_EQ(nir_src_as_uint(intr->src[2]), c.expect_stride_elems);
+            }
+         }
+      }
+      EXPECT_GT(loads, 0u);
+      EXPECT_GT(stores, 0u);
+
+      /* Must also lower cleanly all the way through agx_nir_lower_cmat. */
+      ASSERT_TRUE(agx_nir_lower_cmat(b.shader, true, false, false, false));
+      nir_validate_shader(b.shader, "after agx_nir_lower_cmat");
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}
+
+/* For robust bounded 32-bit SSBO pointers, both wg_offset_cmat_ptr() and
+ * split_cmat_load_store() must compute 64-bit byte offsets, clamp >UINT32_MAX
+ * 64-bit strides, and guard slice/tile loads (zero-constructing on overflow)
+ * and stores so neither narrowing nor flexible tile offsets wrap back inside
+ * the buffer. When robust_ssbo is false, no deref_buffer_offset or guard
+ * branches are emitted. */
+TEST(AGX2Cmat, WorkgroupOffsetCmatPtrRobustSSBONoWrap)
+{
+   glsl_type_singleton_init_or_ref();
+
+   struct Case {
+      const char *name;
+      uint16_t rows;
+      uint16_t cols;
+      unsigned wg_size;
+      enum glsl_matrix_layout layout;
+      const struct glsl_type *ptr_type;
+      unsigned ptr_stride_B;
+      unsigned stride_bits;
+      uint64_t stride_val;
+      uint32_t base_off;
+      unsigned subgroup_id;
+      unsigned expect_in_bounds_loads;
+      unsigned expect_stores;
+      uint32_t expect_min_in_bounds_off;
+   };
+   const Case cases[] = {
+      /* Out-of-bounds subgroup 1 cases that previously wrapped into 0..4096. */
+      {"f16_u64_stride_sg1", 32, 32, 64, GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+       glsl_float16_t_type(), 2, 64, UINT64_C(0x100000020), 0, 1, 0, 0, 0},
+      {"uvec4_u32_stride_0x20000001_sg1", 32, 32, 64,
+       GLSL_MATRIX_LAYOUT_ROW_MAJOR, glsl_uvec4_type(), 16, 32,
+       UINT64_C(0x20000001), 0, 1, 0, 0, 0},
+      {"uvec4_u32_stride_0x20000000_sg1", 32, 32, 64,
+       GLSL_MATRIX_LAYOUT_ROW_MAJOR, glsl_uvec4_type(), 16, 32,
+       UINT64_C(0x20000000), 0, 1, 0, 0, 0},
+      {"f16_u32_stride_0x10000000_sg1", 32, 32, 64,
+       GLSL_MATRIX_LAYOUT_ROW_MAJOR, glsl_float16_t_type(), 2, 32,
+       UINT64_C(0x10000000), 0, 1, 0, 0, 0},
+      {"uvec4_u64_stride_wraps_64_sg1", 32, 32, 64,
+       GLSL_MATRIX_LAYOUT_ROW_MAJOR, glsl_uvec4_type(), 16, 64,
+       UINT64_C(0x2000000000000001), 0, 1, 0, 0, 0},
+      {"f16_nonzero_base_overflow_sg1", 32, 32, 64,
+       GLSL_MATRIX_LAYOUT_ROW_MAJOR, glsl_float16_t_type(), 2, 32, 32,
+       0xFFFFFC00u, 1, 0, 0, 0},
+      /* Tile col_offset wrap: sg1 origin lands at 0xFFFFFFE0 <= oob_off, then
+       * tile i=1 adds +32B which would wrap to 0 without per-tile guarding. */
+      {"f16_tile_col_wrap_sg1", 32, 32, 64, GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+       glsl_float16_t_type(), 2, 32, 32, 0xFFFFFBE0u, 1, 0, 0, 0},
+      /* 64-bit stride with deref_bytes_size == elem_size: (stride*2)/2 would
+       * wrap to 32 in split_cmat_load_store() without unconditional clamping. */
+      {"f16_u64_stride_wrap_tile1_sg0", 32, 32, 64,
+       GLSL_MATRIX_LAYOUT_ROW_MAJOR, glsl_float16_t_type(), 2, 64,
+       UINT64_C(0x8000000000000020), 0, 0, 8, 8, 0},
+      /* Subgroup 0 with huge uvec4 64-bit stride: row 0 stays in bounds (8),
+       * while scaled stride stays > UINT32_MAX so row 8 stays OOB. */
+      {"uvec4_u64_stride_wraps_64_sg0", 32, 32, 64,
+       GLSL_MATRIX_LAYOUT_ROW_MAJOR, glsl_uvec4_type(), 16, 64,
+       UINT64_C(0x2000000000000001), 0, 0, 8, 8, 0},
+      /* Multi-row flexible tiles (64x32 -> 32x32 per subgroup -> 2x2 tiles):
+       * tiles i=2,3 have row_offset=16 and must not wrap past UINT32_MAX. */
+      {"uvec4_64x32_row_tile_wrap_sg0", 64, 32, 64,
+       GLSL_MATRIX_LAYOUT_ROW_MAJOR, glsl_uvec4_type(), 16, 32,
+       UINT64_C(0x20000001), 0, 0, 8, 8, 0},
+      {"f16_64x32_row_tile_wrap_sg0", 64, 32, 64,
+       GLSL_MATRIX_LAYOUT_ROW_MAJOR, glsl_float16_t_type(), 2, 32,
+       UINT64_C(0x08000000), 0, 0, 8, 8, 0},
+      {"f16_64x32_row_tile_wrap_sg1", 64, 32, 64,
+       GLSL_MATRIX_LAYOUT_ROW_MAJOR, glsl_float16_t_type(), 2, 32,
+       UINT64_C(0x02000000), 0x40000000u, 1, 0, 0, 0},
+      /* Column-major with sg_n > 1 (128 threads -> 2x2 subgroups): sg1 has
+       * col_off=16 (major offset in column-major) -> must not wrap. */
+      {"f16_col_major_sg_n_wrap_sg1", 32, 32, 128,
+       GLSL_MATRIX_LAYOUT_COLUMN_MAJOR, glsl_float16_t_type(), 2, 32,
+       UINT64_C(0x10000000), 0, 1, 0, 0, 0},
+      /* Edge cases: base_off = UINT32_MAX (> oob_off) and stride == 0. */
+      {"f16_base_u32_max_sg0", 32, 32, 64, GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+       glsl_float16_t_type(), 2, 32, 32, UINT32_MAX, 0, 0, 0, 0},
+      {"f16_stride_zero_sg1", 32, 32, 64, GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+       glsl_float16_t_type(), 2, 32, 0, 0, 1, 16, 16, 0},
+      /* In-bounds subgroup 1 case: row_off=16, stride=32 f16 -> offset 1024. */
+      {"f16_in_bounds_stride32_sg1", 32, 32, 64, GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+       glsl_float16_t_type(), 2, 32, 32, 0, 1, 16, 16, 1024},
+   };
+
+   for (const Case &c : cases) {
+      SCOPED_TRACE(c.name);
+      const struct glsl_cmat_description wg_desc = {
+         .rows = c.rows,
+         .cols = c.cols,
+         .element_type = GLSL_TYPE_FLOAT16,
+         .scope = SCOPE_WORKGROUP,
+         .use = GLSL_CMAT_USE_ACCUMULATOR,
+      };
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "%s", c.name);
+      b.shader->info.cs.has_cooperative_matrix = true;
+      b.shader->info.workgroup_size[0] = c.wg_size;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_variable *mat = nir_local_variable_create(
+         b.impl, glsl_cmat_type(&wg_desc), "wg_mat");
+      nir_deref_instr *dmat = nir_build_deref_var(&b, mat);
+
+      nir_def *base_lo = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *base_hi = nir_load_preamble(&b, 1, 32, .base = 1);
+      nir_def *buf_size = nir_imm_int(&b, 4096);
+      nir_def *buf_off = nir_imm_int(&b, c.base_off);
+      nir_def *ssbo_addr =
+         nir_vec4(&b, base_lo, base_hi, buf_size, buf_off);
+
+      nir_deref_instr *in_ptr = nir_build_deref_cast(
+         &b, ssbo_addr, nir_var_mem_ssbo, c.ptr_type, c.ptr_stride_B);
+      nir_deref_instr *out_ptr = nir_build_deref_cast(
+         &b, ssbo_addr, nir_var_mem_ssbo, c.ptr_type, c.ptr_stride_B);
+      nir_def *stride = nir_imm_intN_t(&b, c.stride_val, c.stride_bits);
+
+      nir_cmat_load(&b, &dmat->def, &in_ptr->def, stride,
+                    .matrix_layout = c.layout);
+      nir_cmat_store(&b, &out_ptr->def, &dmat->def, stride,
+                     .matrix_layout = c.layout,
+                     .access = ACCESS_COHERENT);
+
+      unsigned sg_m = 1, sg_n = 1;
+      bool pairing = false;
+      ASSERT_TRUE(agx_nir_lower_cmat_dimensions(b.shader, &sg_m, &sg_n,
+                                                &pairing, false, true));
+      EXPECT_EQ(sg_m * sg_n, c.wg_size / 32u);
+      nir_validate_shader(b.shader, "after agx_nir_lower_cmat_dimensions ssbo");
+      NIR_PASS(_, b.shader, nir_opt_deref);
+      NIR_PASS(_, b.shader, nir_opt_dce);
+      NIR_PASS(_, b.shader, nir_remove_dead_variables,
+               nir_var_function_temp | nir_var_shader_temp, NULL);
+      nir_validate_shader(b.shader, "after nir_opt_deref ssbo");
+
+      ASSERT_TRUE(agx_nir_lower_cmat(b.shader, true, false, false, true));
+      nir_validate_shader(b.shader, "after agx_nir_lower_cmat robust ssbo");
+
+      NIR_PASS(_, b.shader, nir_lower_explicit_io, nir_var_mem_ssbo,
+               nir_address_format_64bit_bounded_global);
+      nir_validate_shader(b.shader, "after explicit io robust ssbo");
+
+      /* Specialize subgroup_id and lane 0 so bounds checks fold completely. */
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_subgroup_id) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_replace(&intr->def, nir_imm_int(&b, c.subgroup_id));
+            } else if (intr->intrinsic ==
+                       nir_intrinsic_load_subgroup_invocation) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_replace(&intr->def, nir_imm_int(&b, 0));
+            }
+         }
+      }
+
+      bool progress;
+      do {
+         progress = false;
+         NIR_PASS(progress, b.shader, nir_lower_vars_to_ssa);
+         NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+         NIR_PASS(progress, b.shader, nir_opt_algebraic);
+         NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+         NIR_PASS(progress, b.shader, nir_opt_dead_cf);
+         NIR_PASS(progress, b.shader, nir_opt_dce);
+      } while (progress);
+      nir_validate_shader(b.shader, "after folding robust ssbo wg cmat");
+
+      unsigned in_bounds_loads = 0, total_stores = 0;
+      uint32_t min_load_off = UINT32_MAX;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_bounded) {
+               ASSERT_TRUE(nir_src_is_const(intr->src[1]));
+               uint32_t off = nir_src_as_uint(intr->src[1]);
+               if (off < 4096) {
+                  in_bounds_loads++;
+                  min_load_off = MIN2(min_load_off, off);
+               }
+            } else if (intr->intrinsic == nir_intrinsic_store_global_bounded ||
+                       intr->intrinsic == nir_intrinsic_store_global) {
+               total_stores++;
+            }
+         }
+      }
+
+      EXPECT_EQ(in_bounds_loads, c.expect_in_bounds_loads);
+      EXPECT_EQ(total_stores, c.expect_stores);
+      if (c.expect_in_bounds_loads > 0) {
+         EXPECT_EQ(min_load_off, c.expect_min_in_bounds_off);
+      }
+
+      ralloc_free(b.shader);
+   }
+
+   /* Verify that an OOB robust SSBO load zero-initializes the matrix via the
+    * else cmat_construct(0) branch (non-vacuous: store to a separate in-bounds
+    * buffer so the loaded zero elements stay live). */
+   {
+      const struct glsl_cmat_description wg_desc = {
+         .rows = 32,
+         .cols = 32,
+         .element_type = GLSL_TYPE_FLOAT16,
+         .scope = SCOPE_WORKGROUP,
+         .use = GLSL_CMAT_USE_ACCUMULATOR,
+      };
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "oob_load_zero_construct");
+      b.shader->info.cs.has_cooperative_matrix = true;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_variable *mat = nir_local_variable_create(
+         b.impl, glsl_cmat_type(&wg_desc), "wg_mat");
+      nir_deref_instr *dmat = nir_build_deref_var(&b, mat);
+
+      nir_def *base_lo = nir_load_preamble(&b, 1, 32, .base = 0);
+      nir_def *base_hi = nir_load_preamble(&b, 1, 32, .base = 1);
+      nir_def *ssbo_addr =
+         nir_vec4(&b, base_lo, base_hi, nir_imm_int(&b, 4096), nir_imm_int(&b, 0));
+      nir_deref_instr *in_ptr = nir_build_deref_cast(
+         &b, ssbo_addr, nir_var_mem_ssbo, glsl_float16_t_type(), 2);
+      nir_deref_instr *out_ptr = nir_build_deref_cast(
+         &b, ssbo_addr, nir_var_mem_ssbo, glsl_float16_t_type(), 2);
+
+      nir_cmat_load(&b, &dmat->def, &in_ptr->def,
+                    nir_imm_int64(&b, UINT64_C(0x100000020)),
+                    .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_cmat_store(&b, &out_ptr->def, &dmat->def, nir_imm_int(&b, 32),
+                     .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+      unsigned sg_m = 1, sg_n = 1;
+      bool pairing = false;
+      ASSERT_TRUE(agx_nir_lower_cmat_dimensions(b.shader, &sg_m, &sg_n,
+                                                &pairing, false, true));
+      ASSERT_TRUE(agx_nir_lower_cmat(b.shader, true, false, false, true));
+      NIR_PASS(_, b.shader, nir_lower_explicit_io, nir_var_mem_ssbo,
+               nir_address_format_64bit_bounded_global);
+
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_subgroup_id) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_replace(&intr->def, nir_imm_int(&b, 1));
+            } else if (intr->intrinsic ==
+                       nir_intrinsic_load_subgroup_invocation) {
+               b.cursor = nir_before_instr(instr);
+               nir_def_replace(&intr->def, nir_imm_int(&b, 0));
+            }
+         }
+      }
+      bool progress;
+      do {
+         progress = false;
+         NIR_PASS(progress, b.shader, nir_lower_vars_to_ssa);
+         NIR_PASS(progress, b.shader, nir_opt_copy_prop);
+         NIR_PASS(progress, b.shader, nir_opt_algebraic);
+         NIR_PASS(progress, b.shader, nir_opt_constant_folding);
+         NIR_PASS(progress, b.shader, nir_opt_dead_cf);
+         NIR_PASS(progress, b.shader, nir_opt_dce);
+      } while (progress);
+
+      unsigned loads = 0, zero_stores = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_global_bounded) {
+               loads++;
+            } else if (intr->intrinsic == nir_intrinsic_store_global_bounded ||
+                       intr->intrinsic == nir_intrinsic_store_global) {
+               ASSERT_TRUE(nir_src_is_const(intr->src[0]));
+               EXPECT_EQ(nir_src_as_uint(intr->src[0]), 0u);
+               zero_stores++;
+            }
+         }
+      }
+      EXPECT_EQ(loads, 0u);
+      EXPECT_EQ(zero_stores, 16u);
+      ralloc_free(b.shader);
+   }
+
+   /* Non-robust 32-bit SSBOs (robust_ssbo = false) must keep the zero-overhead
+    * fast path with zero deref_buffer_offset intrinsics and zero guard ifs. */
+   {
+      const struct glsl_cmat_description wg_desc = {
+         .rows = 32,
+         .cols = 32,
+         .element_type = GLSL_TYPE_FLOAT16,
+         .scope = SCOPE_WORKGROUP,
+         .use = GLSL_CMAT_USE_ACCUMULATOR,
+      };
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "non_robust_ssbo_fast_path");
+      b.shader->info.cs.has_cooperative_matrix = true;
+      b.shader->info.workgroup_size[0] = 64;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_variable *mat = nir_local_variable_create(
+         b.impl, glsl_cmat_type(&wg_desc), "wg_mat");
+      nir_deref_instr *dmat = nir_build_deref_var(&b, mat);
+
+      nir_def *ssbo_addr = nir_load_preamble(&b, 4, 32, .base = 0);
+      nir_def *stride = nir_load_preamble(&b, 1, 32, .base = 4);
+      nir_deref_instr *ptr = nir_build_deref_cast(
+         &b, ssbo_addr, nir_var_mem_ssbo, glsl_float16_t_type(), 2);
+
+      nir_cmat_load(&b, &dmat->def, &ptr->def, stride,
+                    .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+      nir_cmat_store(&b, &ptr->def, &dmat->def, stride,
+                     .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR);
+
+      unsigned sg_m = 1, sg_n = 1;
+      bool pairing = false;
+      ASSERT_TRUE(agx_nir_lower_cmat_dimensions(b.shader, &sg_m, &sg_n,
+                                                &pairing, false, false));
+      nir_validate_shader(b.shader, "after non-robust dimensions");
+
+      unsigned deref_offsets = 0, ifs = 0;
+      foreach_list_typed(nir_cf_node, node, node, &b.impl->body) {
+         if (node->type == nir_cf_node_if)
+            ifs++;
+      }
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic ==
+                   nir_intrinsic_deref_buffer_offset) {
+               deref_offsets++;
+            }
+         }
+      }
+      EXPECT_EQ(deref_offsets, 0u);
+      EXPECT_EQ(ifs, 0u);
+      ralloc_free(b.shader);
+   }
+
+   glsl_type_singleton_decref();
+}
+
+/* Cooperative matrix loads and stores must propagate ACCESS_COHERENT and
+ * ACCESS_VOLATILE (and preserve access == 0 when unset) in both hardware and
+ * software lowering paths, including the alternate 16-bit and 8-bit A-operand
+ * fast load paths. */
+TEST(AGX3Cmat, PreservesCoherentAndVolatileAccess)
+{
+   glsl_type_singleton_init_or_ref();
+
+   const enum gl_access_qualifier flags[] = {
+      (enum gl_access_qualifier)0,
+      ACCESS_COHERENT,
+      ACCESS_VOLATILE,
+      (enum gl_access_qualifier)(ACCESS_COHERENT | ACCESS_VOLATILE),
+   };
+
+   for (enum gl_access_qualifier acc : flags) {
+      SCOPED_TRACE(acc);
+
+      /* 1. agx_nir_lower_cmat: regular 16x16 f32 load + store, 16-bit alternate
+       * word load (A operand row-major, 4B aligned), and 8-bit alternate load. */
+      {
+         nir_builder b = cmat16_builder();
+         nir_deref_instr *g_f32 = nir_build_deref_cast(
+            &b, nir_imm_int64(&b, 0x10000), nir_var_mem_global,
+            glsl_float_type(), 4);
+         nir_deref_instr *g_f16 = nir_build_deref_cast(
+            &b, nir_imm_int64(&b, 0x20000), nir_var_mem_global,
+            glsl_float16_t_type(), 2);
+         nir_deref_instr *g_i8 = nir_build_deref_cast(
+            &b, nir_imm_int64(&b, 0x30000), nir_var_mem_global,
+            glsl_int8_t_type(), 1);
+
+         nir_def *mat_c = cmat16_var(&b, GLSL_TYPE_FLOAT, GLSL_CMAT_USE_ACCUMULATOR);
+         nir_def *mat_a16 = cmat16_var(&b, GLSL_TYPE_FLOAT16, GLSL_CMAT_USE_A);
+         nir_def *mat_a8 = cmat16_var(&b, GLSL_TYPE_INT8, GLSL_CMAT_USE_A);
+
+         nir_cmat_load(&b, mat_c, &g_f32->def, nir_imm_int(&b, 16),
+                       .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+                       .access = acc);
+         nir_cmat_store(&b, &g_f32->def, mat_c, nir_imm_int(&b, 16),
+                        .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+                        .access = acc);
+         nir_cmat_load(&b, mat_a16, &g_f16->def, nir_imm_int(&b, 16),
+                       .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+                       .access = acc);
+         nir_cmat_load(&b, mat_a8, &g_i8->def, nir_imm_int(&b, 16),
+                       .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+                       .access = acc);
+
+         ASSERT_TRUE(agx_nir_lower_cmat(b.shader, true, false, true, false));
+         nir_validate_shader(b.shader, "after agx_nir_lower_cmat access");
+
+         unsigned loads = 0, stores = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_deref &&
+                   intr->intrinsic != nir_intrinsic_store_deref)
+                  continue;
+               nir_deref_instr *d = nir_src_as_deref(intr->src[0]);
+               if (!nir_deref_mode_is(d, nir_var_mem_global))
+                  continue;
+               EXPECT_EQ(nir_intrinsic_access(intr), acc);
+               if (intr->intrinsic == nir_intrinsic_load_deref)
+                  loads++;
+               else
+                  stores++;
+            }
+         }
+         EXPECT_GT(loads, 0u);
+         EXPECT_GT(stores, 0u);
+         ralloc_free(b.shader);
+      }
+
+      /* 2. agx_nir_lower_cmat_sw: load + store preserve access flags. */
+      {
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "cmat_sw_access");
+         b.shader->info.workgroup_size[0] = 32;
+         b.shader->info.workgroup_size[1] = 1;
+         b.shader->info.workgroup_size[2] = 1;
+         b.shader->info.cs.has_cooperative_matrix = true;
+         struct glsl_cmat_description d = {
+            .rows = 8,
+            .cols = 8,
+            .element_type = GLSL_TYPE_FLOAT,
+            .scope = SCOPE_SUBGROUP,
+            .use = GLSL_CMAT_USE_ACCUMULATOR,
+         };
+         nir_variable *mv = nir_local_variable_create(
+            b.impl, glsl_cmat_type(&d), "mat");
+         nir_deref_instr *m = nir_build_deref_var(&b, mv);
+         nir_deref_instr *g = nir_build_deref_cast(
+            &b, nir_imm_int64(&b, 0x10000), nir_var_mem_global,
+            glsl_float_type(), 4);
+         nir_cmat_load(&b, &m->def, &g->def, nir_imm_int(&b, 8),
+                       .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+                       .access = acc);
+         nir_cmat_store(&b, &g->def, &m->def, nir_imm_int(&b, 8),
+                        .matrix_layout = GLSL_MATRIX_LAYOUT_ROW_MAJOR,
+                        .access = acc);
+
+         ASSERT_TRUE(agx_nir_lower_cmat_sw(b.shader, false));
+         nir_validate_shader(b.shader, "after agx_nir_lower_cmat_sw access");
+
+         unsigned loads = 0, stores = 0;
+         nir_foreach_block(block, b.impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_deref &&
+                   intr->intrinsic != nir_intrinsic_store_deref)
+                  continue;
+               nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               if (!nir_deref_mode_is(deref, nir_var_mem_global))
+                  continue;
+               EXPECT_EQ(nir_intrinsic_access(intr), acc);
+               if (intr->intrinsic == nir_intrinsic_load_deref)
+                  loads++;
+               else
+                  stores++;
+            }
+         }
+         EXPECT_GT(loads, 0u);
+         EXPECT_GT(stores, 0u);
+         ralloc_free(b.shader);
+      }
+   }
+
+   glsl_type_singleton_decref();
+}

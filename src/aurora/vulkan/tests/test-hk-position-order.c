@@ -3,9 +3,10 @@
  *
  * Verify that hk_preprocess_nir_internal() preserves gl_Position evaluation
  * order before agx_preprocess_nir_*() runs nir_opt_algebraic(), so a
- * G-buffer/depth VS and a forward VS that exports a shared intermediate as
- * a varying evaluate gl_Position identically on AGX3 targets while leaving
- * unrelated varyings and non-vertex stages unmarked.
+ * G-buffer/depth VS and a forward/velocity VS that exports a shared
+ * intermediate as a varying evaluate gl_Position identically across AGX2 and
+ * AGX3 targets while leaving unrelated varyings and non-vertex stages
+ * unmarked.
  */
 #include <math.h>
 #include <stdint.h>
@@ -312,6 +313,11 @@ int
 main(void)
 {
    static const enum agx_chip chips[] = {
+      AGX_CHIP_G13G,
+      AGX_CHIP_G13X,
+      AGX_CHIP_G14G,
+      AGX_CHIP_G14X,
+      AGX_CHIP_G15G,
       AGX_CHIP_G16G,
       AGX_CHIP_G17P,
       AGX_CHIP_G17C,

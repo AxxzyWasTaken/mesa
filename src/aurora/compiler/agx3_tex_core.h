@@ -252,7 +252,7 @@ struct agx3_tex_sample_desc {
    enum agx3_tex_sample_abi sample_abi;
    /* As agx3_tex_fetch_desc::sparse, on every sample shape and width. */
    bool sparse;
-   /* G18G only: set by the G18G layer (agx_is_g18g()). Admits the native
+   /* G18G only: set by the G18G layer (agx_is_agx3d()). Admits the native
     * G18 sample shapes it encodes on AGX_ISA_ENCODING_AGX3C beyond the
     * G17G-family admission (native371-949), and keeps its staged array
     * layer and sample-group spelling. False keeps every other GPU's
