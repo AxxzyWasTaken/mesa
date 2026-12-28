@@ -1037,8 +1037,9 @@ TEST(FmWave2ConstLoopUnroll, IcachePartialUnrollLargeComputeLoop)
 
    /* For the same 16-trip wrapped loop, six loads fit the NIR unroll
     * budget and eight do not. Compare against NIR on the original loop. */
-   for (unsigned loads : {6u, 8u}) {
+   auto check_wrapped = [&](unsigned loads, bool reuse_bound) {
       SCOPED_TRACE(loads);
+      SCOPED_TRACE(reuse_bound);
       nir_builder b = make_compute_shader("icache-partial-unroll-16x");
       b.shader->options = &options;
       b.shader->info.internal = false;
@@ -1052,9 +1053,10 @@ TEST(FmWave2ConstLoopUnroll, IcachePartialUnrollLargeComputeLoop)
 
       nir_def *buf = make_buffer_addr(&b, 4, nir_imm_int(&b, 0));
       nir_loop *loop = nir_push_loop(&b);
+      nir_def *bound = nir_imm_int(&b, 16);
       {
          nir_def *it = nir_load_var(&b, iv);
-         nir_push_if(&b, nir_ult(&b, it, nir_imm_int(&b, 16)));
+         nir_push_if(&b, nir_ult(&b, it, bound));
          {
             nir_def *h = nir_load_var(&b, acc);
             nir_def *base =
@@ -1080,7 +1082,11 @@ TEST(FmWave2ConstLoopUnroll, IcachePartialUnrollLargeComputeLoop)
       }
       nir_pop_loop(&b, loop);
 
-      store_global_ex(&b, nir_load_var(&b, acc),
+      /* CSE can share the loop bound with a shift after the loop. */
+      nir_def *result = nir_load_var(&b, acc);
+      if (reuse_bound)
+         result = nir_ishl(&b, result, bound);
+      store_global_ex(&b, result,
                       make_buffer_addr(&b, 12, nir_imm_int(&b, 0)), 4);
       NIR_PASS(_, b.shader, nir_lower_vars_to_ssa);
       NIR_PASS(_, b.shader, nir_opt_copy_prop);
@@ -1104,6 +1110,10 @@ TEST(FmWave2ConstLoopUnroll, IcachePartialUnrollLargeComputeLoop)
       NIR_PASS(_, b.shader, nir_opt_loop_unroll);
       EXPECT_TRUE(agx_nir_has_loop(b.shader));
       ralloc_free(b.shader);
+   };
+   for (unsigned loads : {6u, 8u}) {
+      check_wrapped(loads, false);
+      check_wrapped(loads, true);
    }
 
    /* Case 2: negative controls — short 8-trip loop, explicit dont_unroll

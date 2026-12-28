@@ -343,14 +343,17 @@ analyze_const_counted_loop(nir_loop *loop, struct const_counted_loop *out)
             return false;
       }
 
-      /* For top-tested loops, keep only loops whose live-outs are header phis
-       * so in-place unrolling preserves dominance of every outside use. */
+      /* The original header still dominates the exit after unrolling.
+       * Its phis carry the final values, and constants shared with code
+       * after the loop (e.g. the trip limit) are identical in every copy.
+       */
       nir_foreach_block_in_cf_node(block, &loop->cf_node) {
          nir_foreach_instr(instr, block) {
             nir_def *def = nir_instr_def(instr);
             if (!def)
                continue;
-            if (instr->type == nir_instr_type_phi && block == header)
+            if (block == header && (instr->type == nir_instr_type_phi ||
+                                    instr->type == nir_instr_type_load_const))
                continue;
             nir_foreach_use_including_if(src, def) {
                if (!block_in_loop(src_use_block(src), loop))
