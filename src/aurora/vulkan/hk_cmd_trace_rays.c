@@ -728,6 +728,8 @@ hk_trace_rays_indirect(struct hk_cmd_buffer *cmd,
        * kernel ran. */
       memset(geometry.cpu, 0, AGX3_G17P_INDIRECT_GEOMETRY_SIZE);
 
+      const bool had_cmds =
+         cmd->current_cs.cs && cmd->current_cs.cs->stats.cmds > 0;
       const bool was_xfer = cmd->state.xfer_global_store_recording;
       cmd->state.xfer_global_store_recording = true;
       libagx_trace_rays_indirect_setup(cmd, agx_1d(1), AGX_BARRIER_NONE,
@@ -745,6 +747,8 @@ hk_trace_rays_indirect(struct hk_cmd_buffer *cmd,
       if (vk_command_buffer_has_error(&cmd->vk))
          return;
       hk_cdm_cache_flush(dev, cs);
+      if (!had_cmds && cs->stats.cmds == 1)
+         cs->gen1_rq_setup_only = true;
 
       hk_cmd_dispatch_rays(cmd, hk_rt_single_kernel(pipeline), record_addr, 0,
                            group_count_addr,

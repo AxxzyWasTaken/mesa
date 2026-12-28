@@ -3965,6 +3965,7 @@ struct hk_cs {
    bool uses_sampler_heap;
    bool gen1_native_rq;
    bool gen1_native_rq_compact;
+   bool gen1_rq_setup_only;
    bool gen1_native_fragment_rq;
    bool gen1_native_vertex_rq;
    /* A dispatch drives the M5 intersector (hk_m5_rt). */
@@ -11057,11 +11058,14 @@ hk_cmd_buffer_m5_window_cs(struct hk_cmd_buffer *cmd, struct hk_cs **ptr,
 }
 
 /* The stream for an AGX3B compute ray-query launch, given the open stream
- * `cs` at *ptr. Each Gen1 CDM kick publishes one packed scs_layout, so when
- * adjacent dispatches switch between compact (88 B/thread) and candidate
- * (304 B/thread) profiles, end the open stream and open the next one waiting
- * on it so the two kicks never share per-core SCS[0x600c] or overlap on
- * multi-channel compute. */
+ * `cs` at *ptr. Each Gen1 CDM kick publishes one packed scs_layout:
+ * - Switching between compact (88 B/thread) and candidate (304 B/thread)
+ *   profiles must always split so the two kicks never share per-core
+ *   SCS[0x600c] or overlap on multi-channel compute.
+ * - Switching between candidate (304 B/thread) and non-RQ compute across a
+ *   serialized boundary (barrier/flush between launches) also splits so large
+ *   non-RQ dispatches do not inherit the 304 B/thread SCS residency cap,
+ *   while unbarriered adjacent launches keep overlapping in the same stream. */
 static inline struct hk_cs *
 hk_cmd_buffer_agx3b_rq_profile_cs(struct hk_cmd_buffer *cmd,
                                   struct hk_cs **ptr, struct hk_cs *cs,
@@ -11069,8 +11073,24 @@ hk_cmd_buffer_agx3b_rq_profile_cs(struct hk_cmd_buffer *cmd,
                                   bool shader_rq_compact)
 {
    struct hk_device *dev = hk_cmd_buffer_device(cmd);
-   if (!uses_ray_traversal || !dev->gen1_native_rq || !cs->gen1_native_rq ||
-       cs->gen1_native_rq_compact == shader_rq_compact)
+   if (!dev->gen1_native_rq)
+      return cs;
+
+   const bool setup_only = cs->gen1_rq_setup_only;
+   cs->gen1_rq_setup_only = false;
+   const bool rq_compact = shader_rq_compact;
+   const bool profile_mismatch =
+      uses_ray_traversal && cs->gen1_native_rq &&
+      cs->gen1_native_rq_compact != rq_compact;
+   const bool cand_rq = uses_ray_traversal && !rq_compact;
+   const bool cs_cand_rq = cs->gen1_native_rq && !cs->gen1_native_rq_compact;
+   const bool serialized =
+      cs->current != cs->app_dispatch_end && !cs->pending_indirect.size;
+   const bool cand_non_rq_mismatch =
+      !setup_only && cs->stats.cmds > 0 && serialized &&
+      ((cand_rq && !cs->gen1_native_rq) ||
+       (!uses_ray_traversal && cs_cand_rq));
+   if (!profile_mismatch && !cand_non_rq_mismatch)
       return cs;
 
    hk_cmd_buffer_end_compute_internal(cmd, ptr);
