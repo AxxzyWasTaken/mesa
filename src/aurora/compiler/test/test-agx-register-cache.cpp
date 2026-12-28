@@ -2074,3 +2074,59 @@ TEST(RegisterCache, DeadRaStackStoreDynamicOffsetBailout)
    EXPECT_EQ(agx_opt_dead_ra_stack_stores(b->shader), 0u);
    EXPECT_EQ(b->shader->scratch_size_B, 8u);
 }
+
+TEST(RegisterCache, DeadRaStackStoreCfgLivenessReusedSlot)
+{
+   Shader s;
+   agx_device_key_set_target(&s.key.dev, AGX_CHIP_G17P);
+   agx_builder *b = s.b;
+   b->shader->stage = MESA_SHADER_COMPUTE;
+   b->shader->spill_base_B = 0;
+   b->shader->scratch_size_B = 4;
+
+   /* Block 0: live range 1 stores to slot #0 and its intra-block load is
+    * forwarded by agx_opt_register_cache(), leaving store 1 intact because
+    * agx_opt_register_cache() is block-local. Block 1 then overwrites slot #0
+    * for a disjoint live range before reloading it across a barrier. Cross-
+    * block backward byte-liveness proves store 1 is dead even though slot #0
+    * still has a reader in block 1. */
+   agx_block *b0 = agx_start_block(b->shader);
+   agx_block *b1 = agx_test_block(b->shader);
+   agx_block_add_successor(b0, b1);
+
+   b->cursor = agx_after_block(b0);
+   agx_stack_store(b, reg(2), agx_immediate(0), AGX_FORMAT_I32, 1);
+   agx_stack_load_to(b, reg(4), agx_immediate(0), AGX_FORMAT_I32, 1);
+   agx_iadd_to(b, reg(6), reg(4), reg(2), 0);
+
+   b->cursor = agx_after_block(b1);
+   agx_instr *live_st =
+      agx_stack_store(b, reg(6), agx_immediate(0), AGX_FORMAT_I32, 1);
+   agx_threadgroup_barrier(b);
+   agx_instr *live_ld =
+      agx_stack_load_to(b, reg(8), agx_immediate(0), AGX_FORMAT_I32, 1);
+   agx_iadd_to(b, reg(10), reg(8), reg(6), 0);
+   agx_stop(b);
+
+   agx_opt_register_cache(b->shader);
+   EXPECT_EQ(agx_opt_dead_ra_stack_stores(b->shader), 1u);
+   EXPECT_EQ(b->shader->scratch_size_B, 4u);
+
+   unsigned stores = 0, loads = 0;
+   bool saw_live_st = false, saw_live_ld = false;
+   agx_foreach_instr_global(b->shader, I) {
+      if (I->op == AGX_OPCODE_STACK_STORE) {
+         stores++;
+         if (I == live_st)
+            saw_live_st = true;
+      } else if (I->op == AGX_OPCODE_STACK_LOAD) {
+         loads++;
+         if (I == live_ld)
+            saw_live_ld = true;
+      }
+   }
+   EXPECT_EQ(stores, 1u);
+   EXPECT_EQ(loads, 1u);
+   EXPECT_TRUE(saw_live_st);
+   EXPECT_TRUE(saw_live_ld);
+}
