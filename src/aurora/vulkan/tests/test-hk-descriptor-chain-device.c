@@ -4,7 +4,8 @@
  *
  * The strong flush between writing a descriptor buffer and a dispatch that
  * fetches from it, when the dependency between them is a chain through
- * graphics stages (run under the no-op DRM shim, one run per chip).
+ * graphics stages, or names only compute and transfer work (run under the
+ * no-op DRM shim, one run per chip).
  *
  * A shader that uses only buffers may run behind transfers or dispatches with
  * no strong flush, because its loads are coherent with their stores. The
@@ -16,6 +17,7 @@
 
 #undef NDEBUG
 #include <assert.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -155,21 +157,44 @@ copy_descriptors(void)
    written();
 }
 
-/* Dispatch the shader and end the case. expected is what a chip with weak
- * records between launches records. The dual-die M5 flushes no less. */
-static void
-end(unsigned expected)
+/* Dispatch the shader, end the command buffer and return the flushes. */
+static unsigned
+finish(void)
 {
    dispatch();
    const unsigned n = flushes() - flushes_before;
    CHECK(PROC(EndCommandBuffer)(cb) == VK_SUCCESS);
-   const bool ok = agx_chip_cdm_pure_ssbo_weak(dev->dev.chip)
-                      ? n == expected
-                      : n >= expected;
+   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+   return n;
+}
+
+static void
+report(bool ok, unsigned n, unsigned expected)
+{
    printf("%s %-52s %u flushes, expected %u\n", ok ? "ok  " : "FAIL",
           case_name, n, expected);
    failed |= !ok;
-   PROC(FreeCommandBuffers)(device, pool, 1, &cb);
+}
+
+/* End the case. expected is what a chip with weak records between launches
+ * records. The dual-die M5 flushes no less. */
+static void
+end(unsigned expected)
+{
+   const unsigned n = finish();
+   report(agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) ? n == expected
+                                                     : n >= expected,
+          n, expected);
+}
+
+/* End a case in which the dual-die M5 records a number of its own. */
+static void
+end_exact(unsigned weak, unsigned dual_die)
+{
+   const unsigned expected =
+      agx_chip_cdm_pure_ssbo_weak(dev->dev.chip) ? weak : dual_die;
+   const unsigned n = finish();
+   report(n == expected, n, expected);
 }
 
 static void
@@ -199,6 +224,30 @@ barrier(VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
         VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access)
 {
    barriers(1, &MEMORY(src_stage, src_access, dst_stage, dst_access), NULL);
+}
+
+/* The same for the descriptor buffer only. */
+static void
+buffer_barrier(VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
+               VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access)
+{
+   const VkBufferMemoryBarrier2 entry = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+      .srcStageMask = src_stage,
+      .srcAccessMask = src_access,
+      .dstStageMask = dst_stage,
+      .dstAccessMask = dst_access,
+      .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+      .buffer = descriptors,
+      .size = VK_WHOLE_SIZE,
+   };
+   const VkDependencyInfo dep = {
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .bufferMemoryBarrierCount = 1,
+      .pBufferMemoryBarriers = &entry,
+   };
+   PROC(CmdPipelineBarrier2)(cb, &dep);
 }
 
 /* An image barrier for texture i. */
@@ -357,6 +406,199 @@ check_chain(const char *name, VkPipelineStageFlags2 dst, VkAccessFlags2 access,
    end(1);
 }
 
+/* The descriptors are written by a dispatch. The driver relies on its ordering
+ * record for storage loads, also on the one with memory scope of the dual-die
+ * M5, but not for the fetch of descriptors. */
+static void
+check_dispatch_written(void)
+{
+   const VkAccessFlags2 storage_write = ACCESS(SHADER_STORAGE_WRITE_BIT);
+   const VkAccessFlags2 fetches[] = {DESCRIPTOR_READ, ACCESS(MEMORY_READ_BIT)};
+   const char *const names[][4] = {
+      {"dispatch, compute", "dispatch, compute (buffer)",
+       "dispatch, compute (storage), compute", "dispatch, compute or copy"},
+      {"dispatch, compute (MEMORY_READ)",
+       "dispatch, compute (buffer, MEMORY_READ)",
+       "dispatch, compute (storage), compute (MEMORY_READ)",
+       "dispatch, compute or copy (MEMORY_READ)"},
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(fetches); ++i) {
+      begin(names[i][0]);
+      dispatch();
+      written();
+      barrier(STAGE(COMPUTE_SHADER), storage_write, STAGE(COMPUTE_SHADER),
+              fetches[i]);
+      end_exact(1, 1);
+
+      begin(names[i][1]);
+      dispatch();
+      written();
+      buffer_barrier(STAGE(COMPUTE_SHADER), storage_write,
+                     STAGE(COMPUTE_SHADER), fetches[i]);
+      end_exact(1, 1);
+
+      /* The first barrier makes the write available, the second one makes it
+       * visible to the fetch. */
+      begin(names[i][2]);
+      dispatch();
+      written();
+      barrier(STAGE(COMPUTE_SHADER), storage_write, STAGE(COMPUTE_SHADER),
+              STORAGE_READ);
+      dispatch();
+      barrier(STAGE(COMPUTE_SHADER), 0, STAGE(COMPUTE_SHADER), fetches[i]);
+      end_exact(1, 1);
+
+      begin(names[i][3]);
+      dispatch();
+      written();
+      barrier(STAGE(COMPUTE_SHADER), storage_write,
+              STAGE(COMPUTE_SHADER) | STAGE(COPY),
+              fetches[i] | ACCESS(TRANSFER_READ_BIT));
+      end_exact(1, 1);
+   }
+
+   /* Nothing here is made visible to a fetch. */
+   begin("16 x dispatch, compute (storage)");
+   dispatch();
+   written();
+   for (unsigned i = 0; i < 16; ++i) {
+      barrier(STAGE(COMPUTE_SHADER), storage_write, STAGE(COMPUTE_SHADER),
+              STORAGE_READ | storage_write);
+      dispatch();
+   }
+   end_exact(0, 0);
+
+   /* Each barrier of a call counts by itself: only the copy may read anything,
+    * and it fetches no descriptors. Single-die pure-SSBO chips (which only arm
+    * pending_memory_read_flush when MEMORY_READ covers compute stages) and the
+    * dual-die M5 both keep their record there. */
+   begin("dispatch, copy (MEMORY_READ) and compute (storage)");
+   dispatch();
+   written();
+   barriers(2,
+            (VkMemoryBarrier2[]){
+               MEMORY(STAGE(COMPUTE_SHADER), storage_write, STAGE(COPY),
+                      ACCESS(MEMORY_READ_BIT)),
+               MEMORY(STAGE(COMPUTE_SHADER), storage_write,
+                      STAGE(COMPUTE_SHADER), STORAGE_READ),
+            },
+            NULL);
+   end_exact(0, 0);
+}
+
+/* A barrier between compute and transfer work in check_sequences(). */
+struct link {
+   VkPipelineStageFlags2 src_stage, dst_stage;
+   VkAccessFlags2 src_access, dst_access;
+};
+
+#define SEQUENCE_LINKS (3 * 2 * 3 * 4)
+
+static struct link
+sequence_link(unsigned i)
+{
+   const VkPipelineStageFlags2 stages[] = {
+      STAGE(COMPUTE_SHADER),
+      STAGE(COPY),
+      STAGE(COMPUTE_SHADER) | STAGE(COPY),
+   };
+   const VkPipelineStageFlags2 src = stages[i % 3], dst = stages[i / 6 % 3];
+   const bool src_writes = i / 3 % 2;
+   const bool comp = dst & STAGE(COMPUTE_SHADER), copy = dst & STAGE(COPY);
+   const VkAccessFlags2 reads[] = {
+      0,
+      (comp ? STORAGE_READ : 0) | (copy ? ACCESS(TRANSFER_READ_BIT) : 0),
+      (comp ? DESCRIPTOR_READ : 0) | (copy ? ACCESS(TRANSFER_READ_BIT) : 0),
+      ACCESS(MEMORY_READ_BIT),
+   };
+   VkAccessFlags2 writes = 0;
+   if (src & STAGE(COMPUTE_SHADER))
+      writes |= ACCESS(SHADER_STORAGE_WRITE_BIT);
+   if (src & STAGE(COPY))
+      writes |= ACCESS(TRANSFER_WRITE_BIT);
+
+   return (struct link){
+      .src_stage = src,
+      .src_access = src_writes ? writes : 0,
+      .dst_stage = dst,
+      .dst_access = reads[i / 18],
+   };
+}
+
+/* Whether two barriers make a write visible to the fetch of descriptors by
+ * compute work. One makes it available: it names the write. That one, or a
+ * later one that starts at a stage it reached, makes it visible. */
+static bool
+sequence_reaches_fetch(VkPipelineStageFlags2 stage, VkAccessFlags2 access,
+                       const struct link links[2])
+{
+   VkPipelineStageFlags2 reached = 0;
+   for (unsigned i = 0; i < 2; ++i) {
+      const struct link *l = &links[i];
+      const bool names_write =
+         (l->src_stage & stage) && (l->src_access & access);
+      if (!names_write && !(l->src_stage & reached))
+         continue;
+
+      if ((l->dst_stage & STAGE(COMPUTE_SHADER)) &&
+          (l->dst_access & (DESCRIPTOR_READ | ACCESS(MEMORY_READ_BIT))))
+         return true;
+      reached |= l->dst_stage;
+   }
+   return false;
+}
+
+/* Every sequence of two memory or buffer barriers between compute and transfer
+ * work: where it makes the descriptors visible to the dispatch, there is a
+ * flush, whatever the chip. */
+static void
+check_sequences(bool copied, bool buffers)
+{
+   const VkPipelineStageFlags2 stage =
+      copied ? STAGE(COPY) : STAGE(COMPUTE_SHADER);
+   const VkAccessFlags2 access =
+      copied ? ACCESS(TRANSFER_WRITE_BIT) : ACCESS(SHADER_STORAGE_WRITE_BIT);
+   unsigned count = 0, missed = 0;
+
+   for (unsigned i = 0; i < SEQUENCE_LINKS * SEQUENCE_LINKS; ++i) {
+      const struct link links[2] = {
+         sequence_link(i / SEQUENCE_LINKS),
+         sequence_link(i % SEQUENCE_LINKS),
+      };
+      if (!sequence_reaches_fetch(stage, access, links))
+         continue;
+
+      begin("sequence");
+      if (copied) {
+         copy_descriptors();
+      } else {
+         dispatch();
+         written();
+      }
+      for (unsigned l = 0; l < 2; ++l) {
+         (buffers ? buffer_barrier : barrier)(
+            links[l].src_stage, links[l].src_access, links[l].dst_stage,
+            links[l].dst_access);
+      }
+      count++;
+      if (finish() == 0 && missed++ < 4) {
+         for (unsigned l = 0; l < 2; ++l) {
+            printf("     missed: %" PRIx64 "/%" PRIx64 " -> %" PRIx64
+                   "/%" PRIx64 "\n",
+                   links[l].src_stage, links[l].src_access, links[l].dst_stage,
+                   links[l].dst_access);
+         }
+      }
+   }
+
+   CHECK(count > 0);
+   printf("%s %s, 2 %s barriers: %u of %u sequences without a flush\n",
+          missed ? "FAIL" : "ok  ", copied ? "copy" : "dispatch",
+          buffers ? "buffer" : "memory", missed, count);
+   failed |= missed != 0;
+}
+
 static void
 check_all(void)
 {
@@ -373,6 +615,10 @@ check_all(void)
            STORAGE_READ);
    barrier(STAGE(COMPUTE_SHADER), 0, STAGE(COMPUTE_SHADER), DESCRIPTOR_READ);
    end(1);
+
+   check_dispatch_written();
+   for (unsigned i = 0; i < 4; ++i)
+      check_sequences(i & 1, i & 2);
 
    /* Chains through graphics stages. */
    begin("copy, fragment, compute");

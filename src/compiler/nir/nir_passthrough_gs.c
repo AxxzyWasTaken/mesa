@@ -144,6 +144,10 @@ nir_create_passthrough_gs(const nir_shader_compiler_options *options,
    nir->info.gs.invocations = 1;
    nir->info.gs.active_stream_mask = 1;
 
+   /* The variables do not tell clip distances from cull distances. */
+   nir->info.clip_distance_array_size = prev_stage->info.clip_distance_array_size;
+   nir->info.cull_distance_array_size = prev_stage->info.cull_distance_array_size;
+
    nir->info.has_transform_feedback_varyings = prev_stage->info.has_transform_feedback_varyings;
    memcpy(nir->info.xfb_stride, prev_stage->info.xfb_stride, sizeof(prev_stage->info.xfb_stride));
    if (prev_stage->xfb_info) {

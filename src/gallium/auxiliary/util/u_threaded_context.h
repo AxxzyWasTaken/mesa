@@ -835,6 +835,9 @@ threaded_context_has_idle_pending_batch(struct pipe_context *_pipe);
 void
 threaded_context_flush_if_idle(struct pipe_context *_pipe);
 
+struct pipe_context *
+threaded_context_unwrap_if_idle(struct pipe_context *_pipe);
+
 struct tc_draw_single *
 tc_add_draw_single_call(struct pipe_context *_pipe,
                         struct pipe_resource *index_bo);

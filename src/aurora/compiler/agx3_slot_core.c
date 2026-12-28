@@ -204,15 +204,147 @@ agx3_slot_token_count(const struct agx3_slot_instr *instrs, unsigned n)
    return count;
 }
 
+/* Compute the earliest later instruction index that waits for each async
+ * instruction's generation (consumer RAW/WAW, latched-source WAR, drain,
+ * control-flow mask change, local store, or texture-read fence), as well as
+ * entry-pending generations. Returns `n` when no future waiter exists in this
+ * region. Purely heuristic: malformed bounds are ignored here so the main pass
+ * keeps its exact rejection and output-prefix semantics. */
+static void
+agx3_slot_compute_first_use(const struct agx3_slot_instr *instrs, unsigned n,
+                            unsigned token_count,
+                            const struct agx3_slot_entry *entry,
+                            unsigned entry_count,
+                            const struct agx3_slot_live_range *live,
+                            unsigned live_count, uint32_t *first_use,
+                            uint32_t entry_first_use[9])
+{
+   for (unsigned s = 0; s < 9; ++s)
+      entry_first_use[s] = n;
+   for (unsigned i = 0; i < n; ++i)
+      first_use[i] = n;
+   if (n < 2 || !token_count)
+      return;
+
+   uint32_t stack_next_use[1024];
+   uint32_t stack_next_write[1024];
+   uint32_t *next_use = token_count <= ARRAY_SIZE(stack_next_use)
+                           ? stack_next_use
+                           : malloc(token_count * sizeof(uint32_t));
+   uint32_t *next_write = token_count <= ARRAY_SIZE(stack_next_write)
+                             ? stack_next_write
+                             : malloc(token_count * sizeof(uint32_t));
+   if (!next_use || !next_write) {
+      if (next_use != stack_next_use)
+         free(next_use);
+      if (next_write != stack_next_write)
+         free(next_write);
+      return;
+   }
+
+   for (unsigned r = 0; r < token_count; ++r) {
+      next_use[r] = n;
+      next_write[r] = n;
+   }
+
+   uint32_t next_drain = n;
+   uint32_t next_after_tex = n;
+   uint32_t next_local_store = n;
+   uint32_t next_cf_mask = n;
+
+   for (unsigned i = n; i-- > 0;) {
+      const struct agx3_slot_instr *I = &instrs[i];
+      const unsigned nr_srcs = MIN2(I->nr_srcs, AGX3_SLOT_MAX_REGS);
+      const unsigned nr_dsts = MIN2(I->nr_dsts, AGX3_SLOT_MAX_REGS);
+
+      if (I->is_async || I->attach_slot_of) {
+         uint32_t fu = next_drain;
+         if (I->texture_read)
+            fu = MIN2(fu, next_after_tex);
+         if (I->before_local_store)
+            fu = MIN2(fu, next_local_store);
+         if (I->retire_before_cf)
+            fu = MIN2(fu, next_cf_mask);
+         if (I->is_async) {
+            for (unsigned d = 0; d < nr_dsts; ++d) {
+               const uint16_t r = I->dst[d];
+               if (r < token_count)
+                  fu = MIN2(fu, next_use[r]);
+            }
+         }
+         if (I->latches_srcs || I->late_src_mask) {
+            for (unsigned s = 0; s < nr_srcs; ++s) {
+               if (I->latches_srcs || (I->late_src_mask & (UINT32_C(1) << s))) {
+                  const uint16_t r = I->src[s];
+                  if (r < token_count)
+                     fu = MIN2(fu, next_write[r]);
+               }
+            }
+         }
+         first_use[i] = fu;
+      }
+
+      if (I->drain || I->cf != AGX3_SLOT_CF_NONE)
+         next_drain = i;
+      if (I->after_texture_reads)
+         next_after_tex = i;
+      if (I->local_store)
+         next_local_store = i;
+      if (I->cf_push || I->cf_pop || I->cf_else || I->cf_break)
+         next_cf_mask = i;
+
+      for (unsigned s = 0; s < nr_srcs; ++s) {
+         const uint16_t r = I->src[s];
+         if (r < token_count)
+            next_use[r] = i;
+      }
+      for (unsigned d = 0; d < nr_dsts; ++d) {
+         const uint16_t r = I->dst[d];
+         if (r < token_count) {
+            next_use[r] = i;
+            next_write[r] = i;
+         }
+      }
+   }
+
+   uint16_t entry_slots = 0;
+   for (unsigned k = 0; entry && k < entry_count; ++k) {
+      const uint16_t r = entry[k].token;
+      const uint8_t s = entry[k].slot;
+      if (r < token_count && s >= 1 && s <= 8) {
+         entry_first_use[s] = MIN2(entry_first_use[s], next_use[r]);
+         entry_slots |= (uint16_t)(1u << (s - 1));
+      }
+   }
+   for (unsigned k = 0; live && k < live_count; ++k) {
+      const uint8_t s = live[k].slot;
+      if (s < 1 || s > 8)
+         continue;
+      const unsigned end =
+         MIN2((unsigned)live[k].first + live[k].count, token_count);
+      for (unsigned r = live[k].first; r < end; ++r)
+         entry_first_use[s] = MIN2(entry_first_use[s], next_use[r]);
+      entry_slots |= (uint16_t)(1u << (s - 1));
+   }
+   u_foreach_bit(b, entry_slots)
+      entry_first_use[b + 1] = MIN2(entry_first_use[b + 1], next_drain);
+
+   if (next_use != stack_next_use)
+      free(next_use);
+   if (next_write != stack_next_write)
+      free(next_write);
+}
+
 /* One assignment state, as a structured level saves it. */
 struct agx3_slot_state {
    uint16_t pending, entry_pending, active_reader_slots, carrier_reader_slots;
    uint16_t active_load_slots, texture_read_slots, retire_cf_slots;
-   uint16_t local_store_slots;
+   uint16_t local_store_slots, retire_reuse_slots;
    bool has_reg_slots;
    bool waited[9], reissuable[9], load_overflow[9];
    uint8_t join_class[9], join_count[9], load_count[9];
    uint16_t reg_count[9], reader_count[9];
+   uint32_t first_use[9];
    struct agx3_slot_live_load loads[9][AGX3_SLOT_MAX_LOADS];
    uint16_t *reg_slots;
    uint16_t *reader_slots;
@@ -289,6 +421,21 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       return false;
    }
    bool ok = false;
+   uint32_t stack_first_use[512];
+   uint32_t *first_use = NULL;
+   uint32_t entry_first_use[9];
+   if (n >= 2) {
+      first_use = n <= ARRAY_SIZE(stack_first_use)
+                     ? stack_first_use
+                     : malloc((size_t)n * sizeof(uint32_t));
+   }
+   if (first_use) {
+      agx3_slot_compute_first_use(instrs, n, token_count, entry, entry_count,
+                                  live, live_count, first_use, entry_first_use);
+   } else {
+      for (unsigned s = 0; s < 9; ++s)
+         entry_first_use[s] = n;
+   }
    memset(reg_slots, 0, token_count * sizeof(reg_slots[0]));
    uint16_t slot_reg_count[9] = {0};
    uint16_t slot_reg_tokens[9][AGX3_SLOT_TRACK_CAP];
@@ -348,6 +495,9 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
    bool slot_reissuable[9] = {false};
    uint8_t slot_join_class[9] = {0};
    uint8_t slot_join_count[9] = {0};
+   uint32_t slot_first_use[9];
+   for (unsigned s = 0; s < 9; ++s)
+      slot_first_use[s] = entry_first_use[s];
 
    /* Per-slot live ordered non-coherent device loads. */
    struct agx3_slot_live_load slot_loads[9][AGX3_SLOT_MAX_LOADS];
@@ -368,6 +518,11 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
    /* Slots whose outstanding generation includes a before_local_store
     * instruction, used together with `pending` like retire_cf_slots. */
    uint16_t local_store_slots = 0;
+
+   /* Slots whose outstanding generation was issued with retire_before_reuse
+    * (e.g. an early nonterminal UVSW) and must be waited before any later
+    * asynchronous producer may reuse that slot. */
+   uint16_t retire_reuse_slots = 0;
 
    unsigned next = 0; /* round-robin cursor into 0..nslots-1 */
    unsigned depth = 0; /* open structured control-flow levels */
@@ -448,18 +603,28 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
           (I->join_class && (!I->is_async || !I->join_limit || I->join_limit > 8)) ||
           (!I->join_class && (I->join_limit || I->prefer_join)))
          goto out_free;
+      if (I->attach_slot_of &&
+          (I->is_async || I->attach_slot_of > i ||
+           !out[I->attach_slot_of - 1].slot ||
+           out[I->attach_slot_of - 1].slot > nslots))
+         goto out_free;
       const uint16_t valid_slots = (uint16_t)((1u << nslots) - 1u);
       const unsigned cap =
          I->max_slot && I->max_slot < nslots ? I->max_slot : nslots;
       const uint16_t cap_slots = (uint16_t)((1u << cap) - 1u);
       if ((I->nr_srcs < 32 && (I->late_src_mask >> I->nr_srcs)) ||
-          (!I->is_async && I->late_src_mask))
+          (!I->is_async && !I->attach_slot_of && I->late_src_mask))
          goto out_free;
+      const uint16_t forbidden = I->transient_slots | I->avoid_slots;
       if ((I->transient_slots & ~valid_slots) ||
+          (I->avoid_slots & ~valid_slots) ||
           (I->preferred_slot &&
-           (I->transient_slots & (1u << (I->preferred_slot - 1)))) ||
+           (forbidden & (1u << (I->preferred_slot - 1)))) ||
+          (I->attach_slot_of &&
+           (I->transient_slots &
+            (1u << (out[I->attach_slot_of - 1].slot - 1)))) ||
           (I->is_async && !I->preferred_slot &&
-           !(cap_slots & ~I->transient_slots)))
+           !(cap_slots & ~forbidden)))
          goto out_free;
       if (I->load_order.active &&
           (!I->is_async ||
@@ -474,6 +639,8 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       if (I->retire_before_cf && !I->is_async)
          goto out_free;
       if (I->before_local_store && !I->is_async)
+         goto out_free;
+      if (I->retire_before_reuse && !I->is_async)
          goto out_free;
 
       out[i].pending_before = pending;
@@ -622,9 +789,11 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             slot_reissuable[slot] = false;
             slot_join_class[slot] = 0;
             slot_join_count[slot] = 0;
+            slot_first_use[slot] = n;
             slot_load_count[slot] = 0;
             slot_load_overflow[slot] = false;
             active_load_slots &= (uint16_t)~bit;
+            retire_reuse_slots &= (uint16_t)~bit;
             pending &= (uint16_t)~bit;
          }
       }
@@ -636,8 +805,10 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       AGX3_CLEAR_LOAD_MASK(retired);
       carrier_reader_slots &= (uint16_t)~retired;
       entry_pending &= (uint16_t)~war_mask;
+      retire_reuse_slots &= (uint16_t)~retired;
       pending &= (uint16_t)~war_mask;
 
+      uint8_t reader_slot = 0;
       if (I->is_async) {
          /*
           * A slot names one generation at a time. Issuing it while an earlier
@@ -665,14 +836,14 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
                      ? (uint8_t)(__builtin_ctz(producers) + 1) : 0;
                if (producer_slot && producer_slot <= cap &&
                    slot_waited[producer_slot] &&
-                   !(I->transient_slots & (1u << (producer_slot - 1))))
+                   !(forbidden & (1u << (producer_slot - 1))))
                   slot = producer_slot;
             }
             if (I->prefer_join && !slot) {
                for (unsigned t = 0; t < nslots && !slot; ++t) {
                   const uint8_t candidate = (uint8_t)((next + t) % nslots + 1);
                   if (candidate > cap ||
-                      (I->transient_slots & (1u << (candidate - 1))))
+                      (forbidden & (1u << (candidate - 1))))
                      continue;
                   if (!slot_waited[candidate] &&
                       slot_join_class[candidate] == I->join_class &&
@@ -680,25 +851,82 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
                      slot = candidate;
                }
             }
-            /* Prefer an already-waited or unused slot before joining or
-             * reissuing a live generation, so independent instructions do not
-             * unnecessarily serialize onto a single scoreboard slot. */
+            /* Prefer a truly idle or already-waited slot before an
+             * unreferenced still-pending slot, avoiding avoidable stall waits
+             * when another slot is already synchronized. */
             for (unsigned t = 0; t < nslots && !slot; ++t) {
                const uint8_t candidate = (uint8_t)((next + t) % nslots + 1);
-               if (candidate > cap ||
-                   (I->transient_slots & (1u << (candidate - 1))))
+               const uint16_t bit = (uint16_t)(1u << (candidate - 1));
+               if (candidate > cap || (forbidden & bit))
                   continue;
-               if (slot_waited[candidate] ||
-                   (slot_reg_count[candidate] == 0 &&
-                    slot_reader_count[candidate] == 0 &&
-                    !(active_load_slots & (1u << (candidate - 1)))))
+               if (slot_waited[candidate] || !(pending & bit))
+                  slot = candidate;
+            }
+            for (unsigned t = 0; t < nslots && !slot; ++t) {
+               const uint8_t candidate = (uint8_t)((next + t) % nslots + 1);
+               const uint16_t bit = (uint16_t)(1u << (candidate - 1));
+               if (candidate > cap || (forbidden & bit))
+                  continue;
+               if (slot_reg_count[candidate] == 0 &&
+                   slot_reader_count[candidate] == 0 &&
+                   !(active_load_slots & bit) &&
+                   !(retire_reuse_slots & bit))
                   slot = candidate;
             }
             if (!slot && (I->reissues_live_slot || I->join_class)) {
+               const uint32_t my_fu = first_use ? first_use[i] : n;
+               if (!I->reissues_live_slot && I->join_class &&
+                   my_fu > i && my_fu < n) {
+                  /* Join a compatible live slot whose earliest consumer will
+                   * not be stalled by this op (smallest c_fu >= my_fu), or
+                   * else the slot with the latest consumer (largest c_fu <
+                   * my_fu) so earlier consumers remain unblocked. */
+                  uint8_t best_slot = 0;
+                  unsigned best_tier = 0;
+                  uint32_t best_fu = 0;
+                  uint8_t best_count = 0;
+                  for (unsigned t = 0; t < nslots; ++t) {
+                     const uint8_t candidate =
+                        (uint8_t)((next + t) % nslots + 1);
+                     if (candidate > cap ||
+                         (forbidden & (1u << (candidate - 1))))
+                        continue;
+                     if (slot_join_class[candidate] != I->join_class ||
+                         slot_join_count[candidate] >= I->join_limit)
+                        continue;
+                     const uint32_t c_fu = slot_first_use[candidate];
+                     if (!(c_fu > i && c_fu < n))
+                        continue;
+                     const unsigned tier = c_fu >= my_fu ? 1u : 2u;
+                     bool better = false;
+                     if (!best_slot || tier < best_tier) {
+                        better = true;
+                     } else if (tier == best_tier) {
+                        if (tier == 1u) {
+                           better =
+                              c_fu < best_fu ||
+                              (c_fu == best_fu &&
+                               slot_join_count[candidate] < best_count);
+                        } else {
+                           better =
+                              c_fu > best_fu ||
+                              (c_fu == best_fu &&
+                               slot_join_count[candidate] < best_count);
+                        }
+                     }
+                     if (better) {
+                        best_slot = candidate;
+                        best_tier = tier;
+                        best_fu = c_fu;
+                        best_count = slot_join_count[candidate];
+                     }
+                  }
+                  slot = best_slot;
+               }
                for (unsigned t = 0; t < nslots && !slot; ++t) {
                   const uint8_t candidate = (uint8_t)((next + t) % nslots + 1);
                   if (candidate > cap ||
-                      (I->transient_slots & (1u << (candidate - 1))))
+                      (forbidden & (1u << (candidate - 1))))
                      continue;
                   if ((I->reissues_live_slot && slot_reissuable[candidate]) ||
                       (I->join_class &&
@@ -711,7 +939,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
                for (unsigned t = 0; t < nslots && !slot; ++t) {
                   const uint8_t candidate = (uint8_t)((next + t) % nslots + 1);
                   if (candidate > cap ||
-                      (I->transient_slots & (1u << (candidate - 1))))
+                      (forbidden & (1u << (candidate - 1))))
                      continue;
                   slot = candidate;
                }
@@ -733,6 +961,11 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             slot_waited[slot] = true;
          }
 
+         if ((retire_reuse_slots & (1u << (slot - 1))) && !slot_waited[slot]) {
+            wait_mask |= (uint16_t)(1u << (slot - 1));
+            slot_waited[slot] = true;
+         }
+
          /* A joined queue must complete before an incompatible producer
           * replaces it. In particular, an SCS completion or a texture
           * publication must not inherit a pending device-read generation. */
@@ -747,6 +980,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
          out[i].war_mask = war_mask;
          out[i].slot = slot;
          entry_pending &= (uint16_t)~wait_mask;
+         retire_reuse_slots &= (uint16_t)~wait_mask;
          pending &= (uint16_t)~wait_mask;
          pending |= (uint16_t)(1u << (slot - 1));
 
@@ -770,6 +1004,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             texture_read_slots &= (uint16_t)~slot_bit;
             retire_cf_slots &= (uint16_t)~slot_bit;
             local_store_slots &= (uint16_t)~slot_bit;
+            retire_reuse_slots &= (uint16_t)~slot_bit;
          }
          /* A live generation the slot is reissued over keeps its texture
           * reads: one wait of the slot retires both. */
@@ -779,14 +1014,21 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             retire_cf_slots |= slot_bit;
          if (I->before_local_store)
             local_store_slots |= slot_bit;
+         if (I->retire_before_reuse)
+            retire_reuse_slots |= slot_bit;
          agx3_slot_invalidate_loads(slot_loads, slot_load_count,
                                     slot_load_overflow, &active_load_slots,
                                     I->dst, I->nr_dsts);
+         u_foreach_bit(rb, (uint16_t)(wait_mask | war_mask))
+            slot_first_use[rb + 1] = n;
          slot_waited[slot] = false; /* freshly outstanding */
          slot_reissuable[slot] = I->reissues_live_slot;
          slot_join_count[slot] = I->join_class ?
             (new_join ? 1 : slot_join_count[slot] + 1) : 0;
          slot_join_class[slot] = I->join_class;
+         const uint32_t my_fu = first_use ? first_use[i] : n;
+         slot_first_use[slot] =
+            new_join ? my_fu : MIN2(slot_first_use[slot], my_fu);
          if (I->load_order.active) {
             const struct agx3_slot_live_load entry =
                agx3_slot_live_load_from_order(&I->load_order);
@@ -810,36 +1052,16 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
             else
                slot_reg_len[slot] = UINT8_MAX;
          }
-         if ((I->latches_srcs || I->late_src_mask) && I->nr_srcs) {
-            if (!reader_slots_init) {
-               memset(reader_slots, 0, token_count * sizeof(reader_slots[0]));
-               reader_slots_init = true;
-            }
-            active_reader_slots |= slot_bit;
-            if (I->war_by_carrier)
-               carrier_reader_slots |= slot_bit;
-            else
-               carrier_reader_slots &= (uint16_t)~slot_bit;
-            for (unsigned s = 0; s < I->nr_srcs; ++s) {
-               if (I->latches_srcs || (I->late_src_mask & (UINT32_C(1) << s))) {
-                  const uint16_t r = I->src[s];
-                  if (!(reader_slots[r] & slot_bit)) {
-                     reader_slots[r] |= slot_bit;
-                     slot_reader_count[slot]++;
-                     if (slot_reader_len[slot] < AGX3_SLOT_TRACK_CAP)
-                        slot_reader_tokens[slot][slot_reader_len[slot]++] = r;
-                     else
-                        slot_reader_len[slot] = UINT8_MAX;
-                  }
-               }
-            }
-         }
+         reader_slot = slot;
       } else {
          out[i].wait_mask = wait_mask;
          out[i].war_mask = war_mask;
          out[i].slot = 0;
          entry_pending &= (uint16_t)~wait_mask;
+         retire_reuse_slots &= (uint16_t)~wait_mask;
          pending &= (uint16_t)~wait_mask;
+         u_foreach_bit(rb, (uint16_t)(wait_mask | war_mask))
+            slot_first_use[rb + 1] = n;
          agx3_slot_invalidate_loads(slot_loads, slot_load_count,
                                     slot_load_overflow, &active_load_slots,
                                     I->dst, I->nr_dsts);
@@ -852,6 +1074,41 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
                u_foreach_bit(ob, old)
                   slot_reg_count[ob + 1]--;
                reg_slots[r] = 0; /* synchronous result, no wait needed */
+            }
+         }
+         if (I->attach_slot_of) {
+            const uint8_t attached = out[I->attach_slot_of - 1].slot;
+            const uint16_t attached_bit = (uint16_t)(1u << (attached - 1));
+            const uint32_t my_fu = first_use ? first_use[i] : n;
+            pending |= attached_bit;
+            slot_waited[attached] = false;
+            slot_first_use[attached] = MIN2(slot_first_use[attached], my_fu);
+            reader_slot = attached;
+         }
+      }
+
+      if (reader_slot && (I->latches_srcs || I->late_src_mask) && I->nr_srcs) {
+         const uint16_t reader_bit = (uint16_t)(1u << (reader_slot - 1));
+         if (!reader_slots_init) {
+            memset(reader_slots, 0, token_count * sizeof(reader_slots[0]));
+            reader_slots_init = true;
+         }
+         if (I->war_by_carrier)
+            carrier_reader_slots |= reader_bit;
+         else if (I->is_async || !(active_reader_slots & reader_bit))
+            carrier_reader_slots &= (uint16_t)~reader_bit;
+         active_reader_slots |= reader_bit;
+         for (unsigned s = 0; s < I->nr_srcs; ++s) {
+            if (I->latches_srcs || (I->late_src_mask & (UINT32_C(1) << s))) {
+               const uint16_t r = I->src[s];
+               if (!(reader_slots[r] & reader_bit)) {
+                  reader_slots[r] |= reader_bit;
+                  slot_reader_count[reader_slot]++;
+                  if (slot_reader_len[reader_slot] < AGX3_SLOT_TRACK_CAP)
+                     slot_reader_tokens[reader_slot][slot_reader_len[reader_slot]++] = r;
+                  else
+                     slot_reader_len[reader_slot] = UINT8_MAX;
+               }
             }
          }
       }
@@ -871,11 +1128,13 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
          texture_read_slots = 0;
          retire_cf_slots = 0;
          local_store_slots = 0;
+         retire_reuse_slots = 0;
          for (unsigned slot = 1; slot <= nslots; ++slot) {
             slot_waited[slot] = true;
             slot_reissuable[slot] = false;
             slot_join_count[slot] = 0;
             slot_join_class[slot] = 0;
+            slot_first_use[slot] = n;
          }
       }
 
@@ -908,6 +1167,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       (S)->texture_read_slots = texture_read_slots;                          \
       (S)->retire_cf_slots = retire_cf_slots;                                \
       (S)->local_store_slots = local_store_slots;                            \
+      (S)->retire_reuse_slots = retire_reuse_slots;                          \
       if (active_load_slots) {                                               \
          memcpy((S)->load_count, slot_load_count, sizeof(slot_load_count));  \
          memcpy((S)->load_overflow, slot_load_overflow,                      \
@@ -926,6 +1186,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       memcpy((S)->reg_count, slot_reg_count, sizeof(slot_reg_count));        \
       memcpy((S)->reader_count, slot_reader_count,                           \
              sizeof(slot_reader_count));                                      \
+      memcpy((S)->first_use, slot_first_use, sizeof(slot_first_use));        \
    } while (0)
 #define AGX3_SLOT_RESTORE(S)                                                  \
    do {                                                                       \
@@ -958,6 +1219,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       texture_read_slots = (S)->texture_read_slots;                          \
       retire_cf_slots = (S)->retire_cf_slots;                                \
       local_store_slots = (S)->local_store_slots;                            \
+      retire_reuse_slots = (S)->retire_reuse_slots;                          \
       if (active_load_slots) {                                               \
          memcpy(slot_load_count, (S)->load_count, sizeof(slot_load_count));  \
          memcpy(slot_load_overflow, (S)->load_overflow,                      \
@@ -979,6 +1241,7 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       memcpy(slot_reg_count, (S)->reg_count, sizeof(slot_reg_count));        \
       memcpy(slot_reader_count, (S)->reader_count,                           \
              sizeof(slot_reader_count));                                      \
+      memcpy(slot_first_use, (S)->first_use, sizeof(slot_first_use));        \
       for (unsigned _s = 1; _s <= nslots; ++_s) {                             \
          slot_reg_len[_s] = slot_reg_count[_s] ? UINT8_MAX : 0;               \
          slot_reader_len[_s] = slot_reader_count[_s] ? UINT8_MAX : 0;         \
@@ -986,10 +1249,17 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
    } while (0)
 #define AGX3_SLOT_JOIN(S)                                                     \
    do {                                                                       \
-      if ((S)->has_reg_slots) {                                               \
+      /* Stale reg_slots bits of a slot retired on one path must never alias  \
+       * a live pending generation of that slot on the other path. */         \
+      const uint16_t _clear_here = (uint16_t)(~pending & (S)->pending);       \
+      u_foreach_bit(_cb, _clear_here)                                         \
+         AGX3_CLEAR_REG_SLOT(_cb + 1);                                        \
+      const uint16_t _import_mask = (S)->pending;                             \
+      if ((S)->has_reg_slots && _import_mask) {                               \
          for (unsigned r = 0; r < token_count; ++r) {                         \
             const uint16_t _old = reg_slots[r];                               \
-            const uint16_t _add = (S)->reg_slots[r] & (uint16_t)~_old;        \
+            const uint16_t _add =                                             \
+               ((S)->reg_slots[r] & _import_mask) & (uint16_t)~_old;          \
             if (_add) {                                                       \
                reg_slots[r] = (uint16_t)(_old | _add);                        \
                u_foreach_bit(_b, _add)                                        \
@@ -1024,10 +1294,15 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
                slot_join_count[slot] =                                       \
                   MAX2(slot_join_count[slot], (S)->join_count[slot]);        \
             }                                                                \
+            slot_first_use[slot] =                                           \
+               MIN2(slot_first_use[slot], (S)->first_use[slot]);             \
          } else if (there) {                                                 \
             slot_reissuable[slot] = (S)->reissuable[slot];                   \
             slot_join_class[slot] = (S)->join_class[slot];                   \
             slot_join_count[slot] = (S)->join_count[slot];                   \
+            slot_first_use[slot] = (S)->first_use[slot];                     \
+         } else if (!here) {                                                 \
+            slot_first_use[slot] = n;                                        \
          }                                                                   \
          /* Synchronised exactly when no joined path left it pending. */    \
          slot_waited[slot] = !here && !there;                                \
@@ -1044,6 +1319,9 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
       local_store_slots = (uint16_t)((local_store_slots & pending) |         \
                                      ((S)->local_store_slots &               \
                                       (S)->pending));                        \
+      retire_reuse_slots = (uint16_t)((retire_reuse_slots & pending) |       \
+                                      ((S)->retire_reuse_slots &             \
+                                       (S)->pending));                       \
       pending |= (S)->pending;                                               \
       entry_pending |= (S)->entry_pending;                                   \
       carrier_reader_slots = (uint16_t)((carrier_reader_slots &              \
@@ -1141,6 +1419,8 @@ agx3_slot_assign_core(const struct agx3_slot_instr *instrs, unsigned n,
    ok = true;
 
 out_free:
+   if (first_use && first_use != stack_first_use)
+      free(first_use);
    if (reg_slots != stack_reg_slots)
       free(reg_slots);
    if (reader_slots != stack_reader_slots)

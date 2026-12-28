@@ -451,35 +451,42 @@ TEST(DceDeviceLoad, NarrowsAgx3TextureSampleAndLoadAndGuardsNegatives)
       ralloc_free(mem);
    }
 
-   /* G18G TEXTURE_SAMPLE must NOT narrow. */
+   /* G18G TEXTURE_SAMPLE narrows partial masks (1..15) to the live subset. */
    {
-      void *mem = ralloc_context(NULL);
-      agx_shader_key key;
-      agx_shader_info info;
-      agx_builder *b = make_agx3c_cs_builder(mem, &key, &info);
-      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
-      ASSERT_TRUE(agx_is_g18g(&key.dev));
-      agx_context *ctx = b->shader;
+      for (uint8_t want_mask : {0x1u, 0x3u, 0x5u, 0x7u}) {
+         void *mem = ralloc_context(NULL);
+         agx_shader_key key;
+         agx_shader_info info;
+         agx_builder *b = make_agx3c_cs_builder(mem, &key, &info);
+         agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+         ASSERT_TRUE(agx_is_agx3d(&key.dev));
+         agx_context *ctx = b->shader;
 
-      agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
-      agx_index cx = agx_mov_imm(b, 32, 0);
-      agx_index cy = agx_mov_imm(b, 32, 0);
-      agx_instr *col = agx_collect_to(b, coord, 2); col->src[0] = cx; col->src[1] = cy;
+         agx_index coord = agx_vec_temp(ctx, AGX_SIZE_32, 2);
+         agx_index cx = agx_mov_imm(b, 32, 0);
+         agx_index cy = agx_mov_imm(b, 32, 0);
+         agx_instr *col = agx_collect_to(b, coord, 2);
+         col->src[0] = cx;
+         col->src[1] = cy;
 
-      agx_index vec = agx_vec_temp(ctx, AGX_SIZE_32, 4);
-      agx_instr *tex = agx_texture_sample_to(
-         b, vec, coord, agx_immediate(0), agx_zero(), agx_immediate(0),
-         agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
-         0xf, false, false, false, AGX_GATHER_NONE, false);
-      agx_instr *sp = agx_split(b, 4, vec);
-      for (unsigned i = 0; i < 4; ++i)
-         sp->dest[i] = agx_temp(ctx, AGX_SIZE_32);
-      agx_unit_test(b, sp->dest[0]);
+         agx_index vec = agx_vec_temp(ctx, AGX_SIZE_32, 4);
+         agx_instr *tex = agx_texture_sample_to(
+            b, vec, coord, agx_immediate(0), agx_zero(), agx_immediate(0),
+            agx_immediate(0), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
+            0xf, false, false, false, AGX_GATHER_NONE, false);
+         agx_instr *sp = agx_split(b, 4, vec);
+         for (unsigned i = 0; i < 4; ++i)
+            sp->dest[i] = agx_temp(ctx, AGX_SIZE_32);
+         for (unsigned i = 0; i < 4; ++i) {
+            if (want_mask & BITFIELD_BIT(i))
+               agx_unit_test(b, sp->dest[i]);
+         }
 
-      agx_dce(ctx, true);
-      EXPECT_EQ(tex->mask, 0xfu);
-      EXPECT_EQ(sp->nr_dests, 4u);
-      ralloc_free(mem);
+         agx_dce(ctx, true);
+         EXPECT_EQ(tex->mask, want_mask);
+         EXPECT_EQ(sp->nr_dests, (unsigned)util_bitcount(want_mask));
+         ralloc_free(mem);
+      }
    }
 }
 

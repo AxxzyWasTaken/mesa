@@ -13,7 +13,9 @@
 #include "agx_pack.h"
 #include "agx_tilebuffer.h"
 #include "nir_lower_blend.h"
+#include "util/format/u_format.h"
 #include "util/macros.h"
+#include "util/simple_mtx.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,7 +30,11 @@ struct agx_linked_shader {
    struct agx_bo *bo;
 
    /* Gallium-owned, bounded Ioto template cache. Entries are ralloc children
-    * of this linked shader and contain no live batch allocations. */
+    * of this linked shader and contain no live batch allocations.
+    * template_lock serializes accesses to g17p_graphics_templates,
+    * g17p_graphics_templates_generated, and m5_graphics_templates across
+    * contexts sharing this shader. */
+   simple_mtx_t template_lock;
    struct agx_g17p_graphics_template *g17p_graphics_templates;
    uint32_t g17p_graphics_templates_generated;
 
@@ -178,7 +184,28 @@ struct agx_velem_key {
    uint8_t binding : 5;
 
    bool has_offset : 1;
-   uint8_t _pad0 : 7;
+
+   /* The stride is not known when linking. The base has it
+    * (AGX_ABI_VBO_BASE_STRIDE_SHIFT), counted in elements of the format the
+    * attribute is fetched with, or in bytes if it is unaligned.
+    */
+   bool stride_in_base : 1;
+
+   /* Coalesced loads must verify runtime buffer bounds (hi_base / max_idx)
+    * and fall back to per-attribute loads when effective robustness is at
+    * least AGX_ROBUSTNESS_GL (including when !soft_fault promotes
+    * AGX_ROBUSTNESS_DISABLED to AGX_ROBUSTNESS_GL in lower_vbo()) and the
+    * caller has not statically proven equal agx_calculate_vbo_clamp() counts
+    * across the binding. Has no effect below AGX_ROBUSTNESS_GL.
+    */
+   bool coalesce_runtime_bounds : 1;
+
+   /* Coalesced loads must verify runtime 4-byte alignment of the anchor base
+    * address and fall back to per-attribute loads when unaligned.
+    */
+   bool coalesce_runtime_align : 1;
+
+   uint8_t _pad0 : 4;
    uint8_t _pad1;
 };
 static_assert(sizeof(struct agx_velem_key) == 12, "packed");
@@ -222,6 +249,9 @@ struct agx_vs_prolog_key {
    struct agx_robustness robustness;
 };
 
+/* A rectangle of the table that load_discard_rects_agx returns: 4 uint16_t */
+#define AGX_DISCARD_RECT_SIZE_B 8
+
 struct agx_fs_prolog_key {
    /* glSampleMask() mask */
    uint8_t api_sample_mask;
@@ -243,6 +273,20 @@ struct agx_fs_prolog_key {
 
    /* G17P rasterization samples its coverage updates are compiled for */
    uint8_t nr_samples;
+
+   /* Vulkan discard rectangles to test against, 0 without the test, and
+    * whether to discard outside of all of them instead of inside of any */
+   uint8_t discard_rects           : 4;
+   uint8_t discard_rects_inclusive : 1;
+   uint8_t pad                     : 3;
+
+   /* The number of viewports, if one ends between the samples of a pixel and
+    * this part kills the samples outside of it: see agx_viewport_cut. The
+    * fragment root table has the address of one of them per viewport, at
+    * viewport_cut_root_B. Zero for all other draws, with that offset zero too.
+    */
+   uint8_t viewport_cuts;
+   unsigned viewport_cut_root_B;
 
    /* If we emulate cull distance, the base offset for our allocated coefficient
     * registers so we don't interfere with the main shader.
@@ -507,11 +551,21 @@ struct agx_fs_epilog_key {
     */
    bool defer_monolithic_msaa;
 
+   /* Load dynamic blend constants through the fragment root pointer at
+    * AGX_ABI_FUNI_ROOT + blend_const_root_B instead of a dedicated uniform
+    * slot. Used when the main shader's uniform footprint leaves no room for
+    * relocated blend constants. */
+   bool blend_const_from_root;
+
    /* Absolute uniform-half base for dynamic blend constants. Zero selects
     * the standard fragment ABI at AGX_ABI_FUNI_BLEND_R. HAL200 resource
     * pointers occupy that standard range, so a linked G17P epilog may place
     * the constants after the main shader's uniform footprint instead. */
    uint16_t blend_constant_base;
+
+   /* Root descriptor byte offset of draw.blend_constant when
+    * blend_const_from_root is set; zero otherwise. */
+   uint16_t blend_const_root_B;
 
    /* Two-bit enum agx_epilog_clear_fill code per render target (bits 2*rt+1:2*rt).
     * When non-zero for a bound, shader-unwritten LOAD_OP_CLEAR attachment, the
@@ -545,7 +599,163 @@ struct agx_fs_epilog_key {
     * conversion rule: finite values > +-MAX_FLOAT clamp instead of
     * overflowing to +-Inf). */
    uint8_t d3d_clamp_float_rt;
+
+   /* As in agx_fs_prolog_key, where this part kills these samples instead of
+    * the prolog (agx_viewport_cuts_in_epilog()). */
+   uint8_t viewport_cuts;
+   /* Attachmentless side-effecting draw with no occlusion query: late Z/S
+    * feedback and coverage export were elided, so keep the pass TRANSLUCENT
+    * (preventing HSR from culling overlapping side-effecting fragments while
+    * allowing triangle merging) and close the pixel transaction cleanly. */
+   bool attachmentless_sidefx;
+   unsigned viewport_cut_root_B;
 };
+
+/* Whether the epilog kills the samples outside of the viewports, instead of the
+ * prolog.
+ *
+ * On M3, M4 and A18 Pro only one coverage update of a shader may test depth and
+ * stencil, so a mask has to be a part of the update that the epilog does, like
+ * the API sample mask. For the same reason all AGX3 chips fold that mask into
+ * the first update of a shader with forced early tests, and a kill ahead of it
+ * loses samples (agx_nir_apply_api_mask_to_force_early()). Only the epilog is
+ * left for these.
+ */
+static inline bool
+agx_viewport_cuts_in_epilog(enum agx_chip chip, bool nontrivial_force_early)
+{
+   return agx_chip_native_agx3(chip) ||
+          (agx_chip_agx3_path(chip) && nontrivial_force_early);
+}
+
+static inline unsigned
+agx_opaque_blend_mode(void)
+{
+   return agx_pack_blend_standard(
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
+      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
+}
+
+static inline bool
+agx_format_supports_logicop(enum pipe_format fmt)
+{
+   return fmt != PIPE_FORMAT_NONE && !util_format_is_float(fmt) &&
+          !util_format_is_srgb(fmt);
+}
+
+static inline enum pipe_blendfactor
+agx_canonicalize_blend_factor_no_alpha(enum pipe_blendfactor factor)
+{
+   switch (factor) {
+   case PIPE_BLENDFACTOR_DST_ALPHA:
+      return PIPE_BLENDFACTOR_ONE;
+   case PIPE_BLENDFACTOR_INV_DST_ALPHA:
+      return PIPE_BLENDFACTOR_ZERO;
+   default:
+      return factor;
+   }
+}
+
+static inline void
+agx_canonicalize_blend_channel(enum pipe_blend_func *func,
+                               enum pipe_blendfactor *src_factor,
+                               enum pipe_blendfactor *dst_factor,
+                               bool has_alpha)
+{
+   if (*func == PIPE_BLEND_MIN || *func == PIPE_BLEND_MAX) {
+      *src_factor = PIPE_BLENDFACTOR_ONE;
+      *dst_factor = PIPE_BLENDFACTOR_ONE;
+      return;
+   }
+
+   if (!has_alpha) {
+      *src_factor = agx_canonicalize_blend_factor_no_alpha(*src_factor);
+      *dst_factor = agx_canonicalize_blend_factor_no_alpha(*dst_factor);
+   }
+
+   if (*func == PIPE_BLEND_SUBTRACT && *dst_factor == PIPE_BLENDFACTOR_ZERO)
+      *func = PIPE_BLEND_ADD;
+}
+
+/* Canonicalize per-RT blend state against the attachment's logical API format
+ * and active channel mask so dead equations, pure-integer blend state, logic-op
+ * overrides, and unreferenced channels never trigger spurious tile loads,
+ * translucent pass types, or redundant epilog cache variants. */
+static inline struct agx_blend_rt_key
+agx_canonicalize_blend_rt(enum pipe_format api_fmt,
+                          struct agx_blend_rt_key rt,
+                          bool logicop_enable)
+{
+   const unsigned opaque_mode = agx_opaque_blend_mode();
+
+   if (api_fmt == PIPE_FORMAT_NONE) {
+      rt.advanced_blend = 0;
+      rt.mode = opaque_mode;
+      return rt;
+   }
+
+   const struct util_format_description *desc =
+      util_format_description(api_fmt);
+   const unsigned exist_mask = util_format_colormask(desc);
+   const unsigned eff_mask = rt.colormask & exist_mask;
+
+   if (eff_mask == 0)
+      rt.colormask = 0;
+   else if (eff_mask == exist_mask)
+      rt.colormask = (uint8_t)BITFIELD_MASK(4);
+   else
+      rt.colormask = (uint8_t)eff_mask;
+
+   if (logicop_enable || util_format_is_pure_integer(api_fmt) ||
+       util_format_is_scaled(api_fmt) || eff_mask == 0) {
+      rt.advanced_blend = 0;
+      rt.mode = opaque_mode;
+      return rt;
+   }
+
+   if (rt.advanced_blend)
+      return rt;
+
+   const struct agx_blend_standard b = agx_unpack_blend_standard(rt.mode);
+   enum pipe_blend_func rgb_func = b.rgb_func;
+   enum pipe_blendfactor rgb_src = b.rgb_src_factor;
+   enum pipe_blendfactor rgb_dst = b.rgb_dst_factor;
+   enum pipe_blend_func alpha_func = b.alpha_func;
+   enum pipe_blendfactor alpha_src = b.alpha_src_factor;
+   enum pipe_blendfactor alpha_dst = b.alpha_dst_factor;
+   const bool has_alpha = (exist_mask & 0x8) != 0;
+
+   if ((eff_mask & 0x7) == 0) {
+      rgb_func = PIPE_BLEND_ADD;
+      rgb_src = PIPE_BLENDFACTOR_ONE;
+      rgb_dst = PIPE_BLENDFACTOR_ZERO;
+   } else {
+      agx_canonicalize_blend_channel(&rgb_func, &rgb_src, &rgb_dst, has_alpha);
+   }
+
+   if ((eff_mask & 0x8) == 0) {
+      alpha_func = PIPE_BLEND_ADD;
+      alpha_src = PIPE_BLENDFACTOR_ONE;
+      alpha_dst = PIPE_BLENDFACTOR_ZERO;
+   } else {
+      agx_canonicalize_blend_channel(&alpha_func, &alpha_src, &alpha_dst,
+                                     has_alpha);
+   }
+
+   rt.mode = agx_pack_blend_standard(rgb_func, rgb_src, rgb_dst,
+                                     alpha_func, alpha_src, alpha_dst);
+   return rt;
+}
+
+static inline enum pipe_format
+agx_fs_epilog_api_format(const struct agx_fs_epilog_key *key, unsigned rt)
+{
+   if (key->blend_formats[rt] != PIPE_FORMAT_NONE)
+      return key->blend_formats[rt];
+   if (key->scaled_formats[rt] != PIPE_FORMAT_NONE)
+      return key->scaled_formats[rt];
+   return key->rt_formats[rt];
+}
 
 static inline enum agx_epilog_clear_fill
 agx_fs_epilog_clear_fill_for_rt(const struct agx_fs_epilog_key *key,

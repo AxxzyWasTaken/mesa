@@ -1145,6 +1145,36 @@ lower_index_to_offset_sat(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
    return progress;
 }
 
+/* OpenGL 4.6 section 8.23.1 clamps the reference to [0, 1] if the texture is
+ * fixed-point. The hardware goes by the format it reads, which is Z32_FLOAT for
+ * a Z24 texture, so do it here. The format is only known at draw time. */
+static bool
+lower_shadow_ref_clamp(nir_builder *b, nir_tex_instr *tex, UNUSED void *data)
+{
+   const int ref_idx = nir_tex_instr_src_index(tex, nir_tex_src_comparator);
+   if (ref_idx < 0)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   const int offset_idx =
+      nir_tex_instr_src_index(tex, nir_tex_src_texture_offset);
+   nir_def *index =
+      offset_idx >= 0
+         ? add_base_index_u32(b, tex->src[offset_idx].src.ssa, tex->texture_index)
+         : nir_imm_int(b, tex->texture_index);
+
+   struct agx_stage_uniforms *s = NULL;
+   nir_def *clamp = load_stage_array(
+      b, index, 1, 16, (uintptr_t)&s->clamp_shadow_ref,
+      sizeof(s->clamp_shadow_ref[0]), 2, ARRAY_SIZE(s->clamp_shadow_ref));
+
+   nir_def *ref = tex->src[ref_idx].src.ssa;
+   nir_src_rewrite(&tex->src[ref_idx].src,
+                   nir_bcsel(b, nir_ine_imm(b, clamp, 0), nir_fsat(b, ref), ref));
+   return true;
+}
+
 bool
 agx_nir_lower_bindings(nir_shader *shader,
                        struct agx_lower_bindings_options *options)
@@ -1156,6 +1186,10 @@ agx_nir_lower_bindings(nir_shader *shader,
     * dynamic offsets cannot wrap around past UINT32_MAX before clamping. */
    bool progress = nir_shader_tex_pass(shader, lower_index_to_offset_sat,
                                        nir_metadata_control_flow, NULL);
+
+   /* Before the texture offset turns into a handle below. */
+   progress |= nir_shader_tex_pass(shader, lower_shadow_ref_clamp,
+                                   nir_metadata_control_flow, NULL);
 
    /* Next run constant folding so the constant optimizations above have a
     * chance.

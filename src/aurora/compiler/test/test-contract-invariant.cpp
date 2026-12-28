@@ -407,4 +407,36 @@ TEST_F(ContractInvariant, SameExpressionSameBits)
    EXPECT_GT(changed, 100u);
 }
 
+static bool
+mark_progress_for_test(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+   return true;
+}
+
+static bool
+nested_progress_then_contract(nir_shader *nir)
+{
+   bool progress = false;
+   NIR_PASS(progress, nir, mark_progress_for_test);
+   NIR_PASS(progress, nir, agx_nir_contract_invariant);
+   return progress;
+}
+
+TEST_F(ContractInvariant, NoInvariantPreservesMetadataValidationFlag)
+{
+   begin(false);
+   store(vary, nir_fadd(&b, nir_fmul(&b, in[0], in[1]), in[2]));
+
+   /* Mirror hk_nir_pre_invariant(): an earlier pass makes progress, then
+    * agx_nir_contract_invariant() exits early without progress. The outer
+    * NIR_PASS checks nir_metadata_not_properly_reset on return true.
+    */
+   bool progress = false;
+   NIR_PASS(progress, b.shader, nested_progress_then_contract);
+   EXPECT_TRUE(progress);
+}
+
 } // namespace

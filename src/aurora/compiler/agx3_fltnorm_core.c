@@ -447,27 +447,22 @@ agx3_normflt_encode(enum agx_isa_encoding enc,
 
    if (!enc_ok(enc) || (enc == AGX_ISA_ENCODING_AGX3D && d->dest_16) ||
        (!d->dest_16 && (d->dest & 1)) || d->dest >= 256 ||
-       d->src >= 256)
+       d->src >= 256 || (d->src_cache && d->src_discard))
       return false;
    if ((d->wait_mask & ~wait_limit(enc)) != 0)
       return false;
 
-   /* f25 = 2 register source and f29 = 1 in every witness. f26 is the source
-    * width: one 16-bit register for packed 8-bit lanes and a single 16-bit
-    * lane, and two for a pair of 16-bit lanes (applegpu_g17p RG16Unorm,
-    * RGBA16Unorm and RGBA16Snorm blending reads `1c` where R16 and RGBA8
-    * read `14`). Fresh G17G/G18G R16/RG16 UNORM/SNORM tile reads and
-    * unpack_unorm2x16_to_float/unpack_snorm2x16_to_float programs establish
-    * the same scalar/pair widths and normalized modes 2/3. AGX3c adds this
+   /* f25 = 2 register source, f27 = source cache hint, f29 = source discard.
+    * f26 is the source width: one 16-bit register for packed 8-bit lanes and a
+    * single 16-bit lane, and two for a pair of 16-bit lanes. AGX3c adds this
     * form's sub-opcode pair. */
-   struct agx3_field_kv base[7];
+   struct agx3_field_kv base[6];
    unsigned nbase = 0;
    base[nbase++] = (struct agx3_field_kv)KV(9, 2);
    base[nbase++] = (struct agx3_field_kv)KV(10, d->dest_16 ? 1 : 2);
    base[nbase++] = (struct agx3_field_kv)KV(25, 2);
    base[nbase++] =
       (struct agx3_field_kv)KV(26, d->is_16bit && d->two_lanes ? 2 : 1);
-   base[nbase++] = (struct agx3_field_kv)KV(29, 1);
    /* G18G (agx3d) keeps normflt's agx3c encoding: 8 of the 14 aligned
     * applegpu_g17g/applegpu_g18g normflt words of the m5 reference corpus are
     * byte-identical and the rest differ only in wait choice (f32..f39, still
@@ -477,11 +472,13 @@ agx3_normflt_encode(enum agx_isa_encoding enc,
       base[nbase++] = (struct agx3_field_kv)KV(31, 115);
    }
 
-   struct agx3_field_kv ov[14];
+   struct agx3_field_kv ov[16];
    unsigned n = 0;
    ov[n++] = (struct agx3_field_kv)KV(2, d->dest);
    ov[n++] = (struct agx3_field_kv)KV(11, d->dest_hint ? 1 : 0);
    ov[n++] = (struct agx3_field_kv)KV(18, d->src);
+   ov[n++] = (struct agx3_field_kv)KV(27, d->src_cache ? 1 : 0);
+   ov[n++] = (struct agx3_field_kv)KV(29, d->src_discard ? 1 : 0);
    ov[n++] = (struct agx3_field_kv)KV(41, d->two_lanes ? 1 : 0);
    uint8_t mode;
    if (!norm_mode(d->snorm, d->is_16bit, d->srgb, d->two_lanes, &mode))

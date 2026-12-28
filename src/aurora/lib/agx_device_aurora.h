@@ -13,8 +13,24 @@
 
 #include "drm-uapi/aurora_drm.h"
 #include "agx_device.h"
+#include "agx_drm_g18_staged.h"
 
 #define AGX_AURORA_V2_MAX_QUEUES 128
+
+/* Remember a bounded suffix of recent whole-attachment render footprints
+ * across submissions on each queue so exact render prior narrowing works
+ * both within a submission and across submission boundaries. */
+#define AGX_AURORA_RENDER_LOOKBACK 32
+
+struct agx_aurora_render_span {
+   uint64_t start;
+   uint64_t end;
+};
+
+struct agx_aurora_render_footprint {
+   uint8_t count;
+   struct agx_aurora_render_span ranges[DRM_AURORA_MAX_ATTACHMENTS];
+};
 
 /* DRM_ASAHI_BIND_CACHED of the kernel UAPI. Bind ops of both kernel drivers
  * carry it: agx_aurora_v2_bo_bind() translates it for drm/aurora. */
@@ -28,6 +44,8 @@ struct agx_aurora_v2_queue {
    uint32_t prod_bytes;
    uint64_t submitted_renders;
    uint64_t submitted_computes;
+   struct agx_aurora_render_footprint *recent_renders;
+   uint32_t recent_render_valid;
    uint8_t *ring; /* ring_bytes of command packets */
    const struct drm_aurora_queue_progress *progress;
    simple_mtx_t lock;
@@ -105,6 +123,22 @@ agx_aurora_v2_m5_commands(const struct drm_aurora_device_info *info)
 {
    return info->hal_generation >= 300 ||
           info->sched_tier >= DRM_AURORA_TIER_SKSM_HAL300;
+}
+
+/* Whether tiling that names any earlier render starts after every earlier
+ * render of its queue. Classic and HAL200 kernels hold such tiling for the
+ * later of the renders its two stages name, because a partial render runs
+ * fragment work while the render tiles, and agx_aurora_v2_submit() names the
+ * previous render for the fragment stage unless it narrows render prefixes.
+ * HAL300/HAL400 kernels (m5_commands) without DRM_AURORA_FEAT_EXACT_RENDER_PRIOR
+ * accept only a binary ta_prior_render, so agx_aurora_v2_submit() collapses
+ * any non-zero tiling render prefix to the immediately previous render. */
+static inline bool
+agx_aurora_v2_tiling_waits_previous(const struct drm_aurora_device_info *info)
+{
+   if (agx_aurora_v2_m5_commands(info))
+      return !(info->feat_compat & DRM_AURORA_FEAT_EXACT_RENDER_PRIOR);
+   return !agx_aurora_v2_narrows_render_prior(info->feat_compat);
 }
 
 static inline bool

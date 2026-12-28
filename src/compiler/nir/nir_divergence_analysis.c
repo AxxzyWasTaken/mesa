@@ -399,6 +399,15 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_depth_never_agx:
    case nir_intrinsic_load_is_first_fan_agx:
    case nir_intrinsic_load_root_agx:
+   case nir_intrinsic_load_physical_sparse_nonempty_agx:
+   case nir_intrinsic_load_sysval_agx:
+   case nir_intrinsic_load_alpha_to_coverage_agx:
+   case nir_intrinsic_load_shader_part_tests_zs_agx:
+   case nir_intrinsic_load_fixed_point_size_agx:
+   case nir_intrinsic_load_line_stipple_buf_agx:
+   case nir_intrinsic_load_line_stipple_params_agx:
+   case nir_intrinsic_load_line_stipple_recip_agx:
+   case nir_intrinsic_load_discard_rects_agx:
    case nir_intrinsic_load_descriptor_set_agx:
    case nir_intrinsic_load_uvs_index_agx:
    case nir_intrinsic_load_tex_sprite_mask_agx:
@@ -750,6 +759,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_load_global_offset:
    case nir_intrinsic_load_global_nv:
    case nir_intrinsic_load_agx:
+   case nir_intrinsic_load_global_predicated_agx:
    case nir_intrinsic_load_global_pan:
    case nir_intrinsic_load_etna:
    case nir_intrinsic_load_deref: {
@@ -852,6 +862,8 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    /* Intrinsics with divergence depending on sources */
    case nir_intrinsic_convert_alu_types:
    case nir_intrinsic_unpack_local_pixel_agx:
+   case nir_intrinsic_unpack_format_agx:
+   case nir_intrinsic_pack_format_agx:
    case nir_intrinsic_ddx:
    case nir_intrinsic_ddx_fine:
    case nir_intrinsic_ddx_coarse:

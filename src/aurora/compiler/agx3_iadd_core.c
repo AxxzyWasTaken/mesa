@@ -168,8 +168,10 @@ agx3_add_sub_immediate_encode(enum agx_isa_encoding encoding, bool subtract,
    const unsigned slots = gpu1 ? 8 : 6;
    if (!d || !out || !len ||
        (encoding != AGX_ISA_ENCODING_AGX3B && !gpu1) || (!subtract && !gpu1) ||
+       (d->saturate && (!gpu1 || d->src_16)) ||
+       (d->imm_signed && (!d->saturate || d->immediate > 127)) ||
        d->dest > 254 || (d->dest & 1) || d->src >= 256 ||
-       (!d->src_16 && ((d->src & 1) || d->sign_extend)) ||
+       (!d->src_16 && ((d->src & 1) || (d->sign_extend && !d->saturate))) ||
        d->immediate > 255 || (d->src_cache && d->src_kill) ||
        (d->wait_mask & ~((1u << slots) - 1)))
       return false;
@@ -183,12 +185,16 @@ agx3_add_sub_immediate_encode(enum agx_isa_encoding encoding, bool subtract,
       KV(9,2), KV(10,2), KV(23,2), KV(24,d->src_16 ? 1 : 2),
       KV(38,1), KV(39,1), KV(44,3), KV(45,subtract ? 100 : 80),
    };
-   struct agx3_field_kv fields[15] = {
+   struct agx3_field_kv fields[18] = {
       KV(2,d->dest), KV(16,d->src), KV(30,d->immediate),
       KV(25,d->src_cache), KV(27,d->src_kill), KV(28,d->sign_extend),
       KV(11,d->dest_cache),
    };
    unsigned n=7;
+   if (d->saturate)
+      fields[n++] = (struct agx3_field_kv)KV(54, 1);
+   if (d->imm_signed)
+      fields[n++] = (struct agx3_field_kv)KV(43, 1);
    /* HAL300 AGX3c isub32 retains the operand fields, with explicit GPR
     * dispatch/opcode and eight dependencies in fields 46..53. */
    for (unsigned slot=0;slot<slots;slot++)
@@ -635,9 +641,9 @@ agx3_imad_encode_g18g(enum agx_isa_encoding encoding,
       !d->addend_is_immediate && !d->negate_addend &&
       (d->no_addend || d->src_c_16);
    const bool g17_half_product = m5 &&
-      !d->dest_16 && !d->dest_64 && (d->src_a_16 || d->no_addend) &&
-      d->multiplier_is_register && d->multiplier_16 &&
-      !d->src_c_16 && !d->src_c_64 && !d->src_c_sign_extend &&
+      !d->dest_16 && !d->dest_64 &&
+      (d->src_a_16 || (d->multiplier_is_register && d->multiplier_16)) &&
+      !d->src_c_64 && !d->src_c_sign_extend &&
       !d->addend_is_immediate;
    /* G17G 32x32->64 `imadd64` (f10=3, f60=85): register multiplier with an
     * immediate (0 for addend-free) or 64-bit register addend; f28/f43 set
@@ -697,7 +703,7 @@ agx3_imad_encode_g18g(enum agx_isa_encoding encoding,
          return false;
       if ((d->src_a_16 || d->multiplier_16) && d->addend_is_immediate)
          return false;
-      if (d->multiplier_16 && !d->no_addend &&
+      if (!m5 && d->multiplier_16 && !d->no_addend &&
           (d->src_c_16 || d->src_c_64))
          return false;
    }

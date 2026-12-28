@@ -41,9 +41,22 @@ struct hk_sampler {
    float mip_lod_bias;
    /* mip_lod_bias is strictly hk_d3d_nearest_mip's +1/64 over an API bias of
     * 0, and every sampler property that could distinguish LOD 0 from +1/64
-    * (mag/min filter, anisotropy, comparison, unnormalized coordinates, YCbCr,
-    * reduction mode) makes +1/64 a no-op at explicit level 0. */
+    * (mag/min filter, effective anisotropy, unnormalized coordinates, YCbCr)
+    * makes +1/64 a no-op at explicit level 0. */
    bool d3d_nearest_mip_noop_at_zero;
+   /* Provably identity-safe when sampling pixel centers at mip 0 of a >= 2x2
+    * 2D image (non-compare, normalized, zero API bias, weighted average, no
+    * border/YCbCr/min-max emulation, and non-border wrap when linear-filtered).
+    * Per-slot booleans record the exact flag passed to
+    * hk_sampler_heap_note_copy_1to1_safe() for each hardware heap entry so
+    * deduplicated slots are evaluated from their own packed hardware state and
+    * unbalanced refcounts cannot occur on destroy. */
+   bool copy_1to1_safe;
+   bool copy_1to1_safe_noted;
+   bool plane_hw_copy_1to1_safe[2];
+   bool plane_unbiased_copy_1to1_safe[2];
+   bool rgba4_hw_copy_1to1_safe;
+   bool rgba4_unbiased_copy_1to1_safe;
 
    uint8_t plane_count;
    uint16_t lod_bias_fp16;
@@ -64,6 +77,10 @@ struct hk_sampler {
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(hk_sampler, vk.base, VkSampler,
                                VK_OBJECT_TYPE_SAMPLER)
+
+VkBorderColor hk_fold_custom_border_color(enum agx_chip chip,
+                                          bool scaled_sampling,
+                                          const VkSamplerCreateInfo *info);
 
 /* VK_EXT_descriptor_buffer capture/replay data of a sampler: each plane's
  * sampler heap indices plus one, 0 for none. */

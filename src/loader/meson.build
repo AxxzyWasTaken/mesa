@@ -52,3 +52,17 @@ libloader = static_library(
   dependencies : [idep_mesautil, dep_libdrm, dep_thread, dep_xcb, dep_xcb_xrandr],
   build_by_default : false,
 )
+
+if with_tests and dep_libdrm.found() and host_machine.system() == 'linux'
+  test(
+    'loader_test',
+    executable(
+      'loader_test',
+      'loader_test.c',
+      include_directories : [inc_include, inc_src, inc_util, inc_gallium],
+      link_with : [libloader],
+      dependencies : [idep_mesautil, idep_xmlconfig, dep_libdrm, dep_thread, dep_xcb, dep_xcb_xrandr],
+    ),
+    suite : ['loader'],
+  )
+endif

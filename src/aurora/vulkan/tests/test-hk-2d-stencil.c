@@ -18,6 +18,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define TEST_MAX_WG_X 0x7fffffffu
+#define TEST_MAX_WG_Y 65535u
+
 static const nir_shader_compiler_options test_nir_options = {
    .has_cs_global_id = true,
 };
@@ -274,7 +277,8 @@ test_box_blur_matcher_and_builder(void)
 
       uint32_t gx = 0, gy = 0;
       assert(hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                  60, 135, 1, &gx, &gy));
+                                                  60, 135, 1, TEST_MAX_WG_X,
+                                                  TEST_MAX_WG_Y, &gx, &gy));
       /* r = 3: strips start 4 columns left of their outputs and yield 120
        * columns; 128-row tiles. */
       assert(hk_box_blur_halo(3) == 4 && hk_box_blur_out_w(3) == 120);
@@ -298,34 +302,40 @@ test_box_blur_matcher_and_builder(void)
       pc[2] = 3;
       memcpy(desc.root.push, pc, sizeof(pc));
       assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                   60, 135, 1, &gx, &gy));
+                                                   60, 135, 1, TEST_MAX_WG_X,
+                                                   TEST_MAX_WG_Y, &gx, &gy));
       pc[0] = 1920;
       pc[2] = 1920;
       memcpy(desc.root.push, pc, sizeof(pc));
 
       /* Aliasing active -> reject. */
       assert(!hk_2d_stencil_validate_dispatch_core(false, &desc, &plan, 0, 0, 0,
-                                                   60, 135, 1, &gx, &gy));
+                                                   60, 135, 1, TEST_MAX_WG_X,
+                                                   TEST_MAX_WG_Y, &gx, &gy));
       /* Overlapping VA ranges -> reject. */
       bufs[1].base_addr = 0x100100;
       assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                   60, 135, 1, &gx, &gy));
+                                                   60, 135, 1, TEST_MAX_WG_X,
+                                                   TEST_MAX_WG_Y, &gx, &gy));
       bufs[1].base_addr = 0x2000000;
       /* Radius > MAX -> reject. */
       pc[3] = HK_2D_STENCIL_MAX_RADIUS + 1;
       memcpy(desc.root.push, pc, sizeof(pc));
       assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                   60, 135, 1, &gx, &gy));
+                                                   60, 135, 1, TEST_MAX_WG_X,
+                                                   TEST_MAX_WG_Y, &gx, &gy));
       /* Radius < 0 -> reject. */
       pc[3] = -1;
       memcpy(desc.root.push, pc, sizeof(pc));
       assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                   60, 135, 1, &gx, &gy));
+                                                   60, 135, 1, TEST_MAX_WG_X,
+                                                   TEST_MAX_WG_Y, &gx, &gy));
       /* Grid too small -> reject. */
       pc[3] = 3;
       memcpy(desc.root.push, pc, sizeof(pc));
       assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                   59, 135, 1, &gx, &gy));
+                                                   59, 135, 1, TEST_MAX_WG_X,
+                                                   TEST_MAX_WG_Y, &gx, &gy));
       ralloc_free(s);
    }
 
@@ -611,32 +621,37 @@ test_stereo_sad_matcher_and_builder(void)
 
       uint32_t gx = 0, gy = 0;
       assert(hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                  5, 720, 1, &gx, &gy));
+                                                  5, 720, 1, TEST_MAX_WG_X,
+                                                  TEST_MAX_WG_Y, &gx, &gy));
       assert(gx == 20 && gy == 45);
 
       /* In-place prev_disp == dst_disp and prev_cost == dst_cost -> valid! */
       bufs[2] = bufs[4];
       bufs[3] = bufs[5];
       assert(hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                  5, 720, 1, &gx, &gy));
+                                                  5, 720, 1, TEST_MAX_WG_X,
+                                                  TEST_MAX_WG_Y, &gx, &gy));
 
       /* Partial overlap prev_disp != dst_disp -> reject! */
       bufs[2].base_addr = bufs[4].base_addr + 4;
       assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                   5, 720, 1, &gx, &gy));
+                                                   5, 720, 1, TEST_MAX_WG_X,
+                                                   TEST_MAX_WG_Y, &gx, &gy));
       bufs[2].base_addr = 0x3000000;
 
       /* dst_disp overlaps left -> reject! */
       bufs[4].base_addr = 0x1000100;
       assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                   5, 720, 1, &gx, &gy));
+                                                   5, 720, 1, TEST_MAX_WG_X,
+                                                   TEST_MAX_WG_Y, &gx, &gy));
       bufs[4].base_addr = 0x8000000;
 
       /* window_size too large -> reject! */
       pc[5] = (int32_t)(2 * HK_2D_STENCIL_MAX_RADIUS + 2);
       memcpy(desc.root.push, pc, sizeof(pc));
       assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                   5, 720, 1, &gx, &gy));
+                                                   5, 720, 1, TEST_MAX_WG_X,
+                                                   TEST_MAX_WG_Y, &gx, &gy));
       ralloc_free(s);
    }
 
@@ -873,13 +888,15 @@ test_sobel_3x3_matcher_and_builder(void)
 
       uint32_t gx = 0, gy = 0;
       assert(hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                  2, 1024, 1, &gx, &gy));
+                                                  2, 1024, 1, TEST_MAX_WG_X,
+                                                  TEST_MAX_WG_Y, &gx, &gy));
       assert(gx == 16 && gy == 128);
 
       /* dir overlaps mag -> reject. */
       bufs[2].base_addr = bufs[1].base_addr + 16;
       assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                   2, 1024, 1, &gx, &gy));
+                                                   2, 1024, 1, TEST_MAX_WG_X,
+                                                   TEST_MAX_WG_Y, &gx, &gy));
       ralloc_free(s);
    }
 
@@ -1640,20 +1657,23 @@ test_fast9_matcher_and_builder(void)
       /* Grid-stride dispatch with fewer groups than pixels -> accepted. */
       uint32_t gx = 0, gy = 0;
       assert(hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                  8, 8, 1, &gx, &gy));
+                                                  8, 8, 1, TEST_MAX_WG_X,
+                                                  TEST_MAX_WG_Y, &gx, &gy));
       assert(gx == 64 && gy == 128);
 
       /* Overlapping buffers -> reject. */
       bufs[3].base_addr = bufs[1].base_addr + 16;
       assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                   8, 8, 1, &gx, &gy));
+                                                   8, 8, 1, TEST_MAX_WG_X,
+                                                   TEST_MAX_WG_Y, &gx, &gy));
       bufs[3].base_addr = 0x5000000;
 
       /* Negative threshold -> reject. */
       pc[4] = -1;
       memcpy(desc.root.push, pc, sizeof(pc));
       assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                   8, 8, 1, &gx, &gy));
+                                                   8, 8, 1, TEST_MAX_WG_X,
+                                                   TEST_MAX_WG_Y, &gx, &gy));
       ralloc_free(s);
    }
 
@@ -1858,29 +1878,34 @@ check_resolve_binding(void)
 
    uint32_t gx = 0, gy = 0;
    assert(hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                               64, 64, 1, &gx, &gy));
+                                               64, 64, 1, TEST_MAX_WG_X,
+                                               TEST_MAX_WG_Y, &gx, &gy));
 
    /* array_size == 0 must be rejected. */
    layout->binding[0].array_size = 0;
    assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                64, 64, 1, &gx, &gy));
+                                                64, 64, 1, TEST_MAX_WG_X,
+                                                TEST_MAX_WG_Y, &gx, &gy));
 
    /* array_size == 2 must be rejected. */
    layout->binding[0].array_size = 2;
    assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                64, 64, 1, &gx, &gy));
+                                                64, 64, 1, TEST_MAX_WG_X,
+                                                TEST_MAX_WG_Y, &gx, &gy));
    layout->binding[0].array_size = 1;
 
    /* VARIABLE_DESCRIPTOR_COUNT_BIT must be rejected. */
    layout->binding[0].flags = VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
    assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                64, 64, 1, &gx, &gy));
+                                                64, 64, 1, TEST_MAX_WG_X,
+                                                TEST_MAX_WG_Y, &gx, &gy));
    layout->binding[0].flags = 0;
 
    /* DESCRIPTOR_BUFFER_BIT_EXT layout flag must be rejected. */
    layout->vk.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
    assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                64, 64, 1, &gx, &gy));
+                                                64, 64, 1, TEST_MAX_WG_X,
+                                                TEST_MAX_WG_Y, &gx, &gy));
    layout->vk.flags = 0;
 
    ralloc_free(s);
@@ -1930,9 +1955,11 @@ check_null_args(void)
    desc.push_written_dwords = 0xf;
    uint32_t gx = 0, gy = 0;
    assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                64, 64, 1, NULL, &gy));
+                                                64, 64, 1, TEST_MAX_WG_X,
+                                                TEST_MAX_WG_Y, NULL, &gy));
    assert(!hk_2d_stencil_validate_dispatch_core(true, &desc, &plan, 0, 0, 0,
-                                                64, 64, 1, &gx, NULL));
+                                                64, 64, 1, TEST_MAX_WG_X,
+                                                TEST_MAX_WG_Y, &gx, NULL));
 
    ralloc_free(s);
    free(layout);
@@ -1991,6 +2018,195 @@ check_fast9_volatile_atomic(void)
 }
 
 static void
+check_float_controls_and_wg_count_bounds(void)
+{
+   const uint32_t fc_modes[] = {
+      FLOAT_CONTROLS_ROUNDING_MODE_RTZ_FP32 |
+         FLOAT_CONTROLS_DENORM_FLUSH_TO_ZERO_FP32,
+      FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP32 |
+         FLOAT_CONTROLS_DENORM_PRESERVE_FP32 |
+         FLOAT_CONTROLS_DENORM_PRESERVE_FP16,
+   };
+
+   /* 1. Tiled 2D stencil builders + fused Sobel+NMS must preserve
+    * orig_nir->info.float_controls_execution_mode. */
+   {
+      struct hk_descriptor_set_layout *layout2 = make_test_layout(2, false);
+      struct hk_descriptor_set_layout *layout3 = make_test_layout(3, false);
+      struct hk_descriptor_set_layout *layout4 = make_test_layout(4, false);
+      struct hk_descriptor_set_layout *layout6 = make_test_layout(6, false);
+      struct vk_descriptor_set_layout *l2[1] = {&layout2->vk};
+      struct vk_descriptor_set_layout *l3[1] = {&layout3->vk};
+      struct vk_descriptor_set_layout *l4[1] = {&layout4->vk};
+      struct vk_descriptor_set_layout *l6[1] = {&layout6->vk};
+
+      nir_shader *shaders[4] = {
+         build_box_blur_shader(BV_NONE, 16, 16),
+         build_stereo_sad_shader(SV_NONE, 256, 1),
+         build_sobel_3x3_shader(SOB_NONE, 1024, 1),
+         build_fast9_shader(FAST9_NONE),
+      };
+      struct vk_descriptor_set_layout **layouts[4] = {l2, l6, l3, l4};
+
+      for (unsigned k = 0; k < 4; k++) {
+         for (unsigned fi = 0; fi < ARRAY_SIZE(fc_modes); fi++) {
+            shaders[k]->info.float_controls_execution_mode = fc_modes[fi];
+            struct hk_2d_stencil_plan plan = {0};
+            assert(hk_nir_match_2d_stencil(shaders[k], 1, layouts[k], &plan));
+            nir_shader *tiled = hk_nir_build_tiled_2d_stencil(
+               NULL, shaders[k], &plan,
+               nir_address_format_64bit_bounded_global);
+            assert(tiled != NULL);
+            assert(tiled->info.float_controls_execution_mode == fc_modes[fi]);
+            ralloc_free(tiled);
+            if (plan.kind == HK_2D_STENCIL_SOBEL_3X3_U8) {
+               nir_shader *fused = hk_nir_build_sobel_nms(
+                  NULL, shaders[k], &plan,
+                  nir_address_format_64bit_bounded_global);
+               assert(fused != NULL);
+               assert(fused->info.float_controls_execution_mode == fc_modes[fi]);
+               ralloc_free(fused);
+            }
+         }
+         ralloc_free(shaders[k]);
+      }
+
+      /* 2. Dispatch validators must reject tiled grids exceeding
+       * maxComputeWorkGroupCount[0..1] for all 2D stencil kinds. */
+      uint32_t gx = 0, gy = 0;
+
+      /* Box blur: tile_h = 128, out_w(3) = 120. */
+      {
+         nir_shader *s = build_box_blur_shader(BV_NONE, 32, 8);
+         struct hk_2d_stencil_plan plan = {0};
+         assert(hk_nir_match_2d_stencil(s, 1, l2, &plan));
+         ralloc_free(s);
+         struct hk_buffer_address bufs[2] = {
+            {.base_addr = 0x100000000ULL, .size = 0x10000000ULL},
+            {.base_addr = 0x200000000ULL, .size = 0x10000000ULL},
+         };
+         struct hk_descriptor_set ds = {
+            .layout = layout2, .mapped_ptr = bufs, .size = sizeof(bufs),
+         };
+         struct hk_descriptor_state desc = {0};
+         desc.sets[0] = &ds;
+         desc.push_written_dwords = 0xf;
+         int32_t pc[4] = {1920, 1080, 1920, 3};
+         memcpy(desc.root.push, pc, sizeof(pc));
+         /* gx = 16, gy = 9 */
+         assert(hk_2d_stencil_validate_dispatch_core(
+            true, &desc, &plan, 0, 0, 0, 60, 135, 1, 16u, 9u, &gx, &gy));
+         assert(!hk_2d_stencil_validate_dispatch_core(
+            true, &desc, &plan, 0, 0, 0, 60, 135, 1, 15u, 9u, &gx, &gy));
+         assert(!hk_2d_stencil_validate_dispatch_core(
+            true, &desc, &plan, 0, 0, 0, 60, 135, 1, 16u, 8u, &gx, &gy));
+      }
+
+      /* Stereo SAD: gx = 20, gy = 45. */
+      {
+         nir_shader *s = build_stereo_sad_shader(SV_NONE, 256, 1);
+         struct hk_2d_stencil_plan plan = {0};
+         assert(hk_nir_match_2d_stencil(s, 1, l6, &plan));
+         ralloc_free(s);
+         struct hk_buffer_address bufs[6] = {
+            {.base_addr = 0x1000000, .size = 1280 * 720},
+            {.base_addr = 0x2000000, .size = 1280 * 720},
+            {.base_addr = 0x3000000, .size = 1280 * 720},
+            {.base_addr = 0x4000000, .size = 1280 * 720 * 4},
+            {.base_addr = 0x8000000, .size = 1280 * 720},
+            {.base_addr = 0x9000000, .size = 1280 * 720 * 4},
+         };
+         struct hk_descriptor_set ds = {
+            .layout = layout6, .mapped_ptr = bufs, .size = sizeof(bufs),
+         };
+         struct hk_descriptor_state desc = {0};
+         desc.sets[0] = &ds;
+         desc.push_written_dwords = 0x3f;
+         int32_t pc[6] = {1280, 720, 1280, 0, 63, 11};
+         memcpy(desc.root.push, pc, sizeof(pc));
+         assert(hk_2d_stencil_validate_dispatch_core(
+            true, &desc, &plan, 0, 0, 0, 5, 720, 1, 20u, 45u, &gx, &gy));
+         assert(!hk_2d_stencil_validate_dispatch_core(
+            true, &desc, &plan, 0, 0, 0, 5, 720, 1, 19u, 45u, &gx, &gy));
+         assert(!hk_2d_stencil_validate_dispatch_core(
+            true, &desc, &plan, 0, 0, 0, 5, 720, 1, 20u, 44u, &gx, &gy));
+      }
+
+      /* Sobel 3x3: tile_h = 8 -> height = 65535 * 8 passes, +1 -> 65536 rejected. */
+      {
+         nir_shader *s = build_sobel_3x3_shader(SOB_NONE, 1024, 16);
+         struct hk_2d_stencil_plan plan = {0};
+         assert(hk_nir_match_2d_stencil(s, 1, l3, &plan));
+         ralloc_free(s);
+         const uint64_t h_ok = (uint64_t)TEST_MAX_WG_Y * plan.tile_h;
+         const uint64_t h_bad = h_ok + 1u;
+         struct hk_buffer_address bufs[3] = {
+            {.base_addr = 0x100000000ULL, .size = 128u * h_bad},
+            {.base_addr = 0x200000000ULL, .size = 128u * h_bad * 4u},
+            {.base_addr = 0x300000000ULL, .size = 128u * h_bad * 4u},
+         };
+         struct hk_descriptor_set ds = {
+            .layout = layout3, .mapped_ptr = bufs, .size = sizeof(bufs),
+         };
+         struct hk_descriptor_state desc = {0};
+         desc.sets[0] = &ds;
+         desc.push_written_dwords = 0x7;
+         int32_t pc_ok[3] = {128, (int32_t)h_ok, 128};
+         memcpy(desc.root.push, pc_ok, sizeof(pc_ok));
+         assert(hk_2d_stencil_validate_dispatch_core(
+            true, &desc, &plan, 0, 0, 0, 1, 32768, 1, TEST_MAX_WG_X,
+            TEST_MAX_WG_Y, &gx, &gy));
+         assert(gx == 1u && gy == TEST_MAX_WG_Y);
+
+         int32_t pc_bad[3] = {128, (int32_t)h_bad, 128};
+         memcpy(desc.root.push, pc_bad, sizeof(pc_bad));
+         assert(!hk_2d_stencil_validate_dispatch_core(
+            true, &desc, &plan, 0, 0, 0, 1, 32769, 1, TEST_MAX_WG_X,
+            TEST_MAX_WG_Y, &gx, &gy));
+      }
+
+      /* FAST9: grid-stride, tile_h = 8 -> height = 65535 * 8 passes, +1 rejected. */
+      {
+         nir_shader *s = build_fast9_shader(FAST9_NONE);
+         struct hk_2d_stencil_plan plan = {0};
+         assert(hk_nir_match_2d_stencil(s, 1, l4, &plan));
+         ralloc_free(s);
+         const uint64_t h_ok = (uint64_t)TEST_MAX_WG_Y * plan.tile_h;
+         const uint64_t h_bad = h_ok + 1u;
+         struct hk_buffer_address bufs[4] = {
+            {.base_addr = 0x100000000ULL, .size = 64u * (h_bad + 8u)},
+            {.base_addr = 0x200000000ULL, .size = 64u * h_bad * 4u},
+            {.base_addr = 0x300000000ULL, .size = 4u},
+            {.base_addr = 0x400000000ULL, .size = 64u * h_bad * 8u},
+         };
+         struct hk_descriptor_set ds = {
+            .layout = layout4, .mapped_ptr = bufs, .size = sizeof(bufs),
+         };
+         struct hk_descriptor_state desc = {0};
+         desc.sets[0] = &ds;
+         desc.push_written_dwords = 0x1f;
+         int32_t pc_ok[5] = {32, (int32_t)h_ok, 64, 3, 20};
+         memcpy(desc.root.push, pc_ok, sizeof(pc_ok));
+         assert(hk_2d_stencil_validate_dispatch_core(
+            true, &desc, &plan, 0, 0, 0, 8, 8, 1, TEST_MAX_WG_X,
+            TEST_MAX_WG_Y, &gx, &gy));
+         assert(gx == 1u && gy == TEST_MAX_WG_Y);
+
+         int32_t pc_bad[5] = {32, (int32_t)h_bad, 64, 3, 20};
+         memcpy(desc.root.push, pc_bad, sizeof(pc_bad));
+         assert(!hk_2d_stencil_validate_dispatch_core(
+            true, &desc, &plan, 0, 0, 0, 8, 8, 1, TEST_MAX_WG_X,
+            TEST_MAX_WG_Y, &gx, &gy));
+      }
+
+      free(layout2);
+      free(layout3);
+      free(layout4);
+      free(layout6);
+   }
+}
+
+static void
 test_hardening_regressions(void)
 {
    check_hoist_jump();
@@ -2001,6 +2217,7 @@ test_hardening_regressions(void)
    check_null_args();
    check_empty_entrypoint();
    check_fast9_volatile_atomic();
+   check_float_controls_and_wg_count_bounds();
    printf("hk_2d_stencil: hardening regression tests passed\n");
 }
 

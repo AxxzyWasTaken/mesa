@@ -63,6 +63,12 @@ kmsro_screen_create(int kms_fd, const struct pipe_screen_config *config,
    int *gpu_fds = NULL;
    unsigned int n_devices = 0;
 
+   /* kmsro pairs a display-only KMS node with a separate render node;
+    * KMS dumb-buffer and destroy ioctls return EACCES on a render node.
+    */
+   if (drmGetNodeTypeFromFd(kms_fd) == DRM_NODE_RENDER)
+      return NULL;
+
    gpu_fds = pipe_loader_get_compatible_render_capable_device_fds(kms_fd, &n_devices);
    if (n_devices == 0) {
       goto out;
@@ -131,14 +137,17 @@ kmsro_screen_create(int kms_fd, const struct pipe_screen_config *config,
 #endif
       }
 
-      free(render_dev_name);
-
 #if defined(GALLIUM_ZINK)
       if (!screen) {
-         ro->create_for_resource = renderonly_create_kms_dumb_buffer_for_resource;
+         if (agx_is_native_drm_driver(render_dev_name))
+            ro->create_for_resource = renderonly_create_gpu_import_for_resource;
+         else
+            ro->create_for_resource = renderonly_create_kms_dumb_buffer_for_resource;
          screen = zink_drm_create_screen_renderonly(ro->gpu_fd, ro, config);
       }
 #endif
+
+      free(render_dev_name);
 
       /* test if the screen is actually graphics render capable */
       if (screen) {

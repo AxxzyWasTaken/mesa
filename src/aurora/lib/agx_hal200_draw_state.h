@@ -141,8 +141,9 @@ struct agx_hal200_draw_state_packed {
 };
 
 /* Offsets of standalone-updatable records in the bind group. */
-#define AGX_HAL200_PRIMARY_FACE_OFFSET 0x30
-#define AGX_HAL200_CULL_OFFSET         0x6c
+#define AGX_HAL200_PRIMARY_FACE_OFFSET   0x30
+#define AGX_HAL200_SECONDARY_FACE_OFFSET 0x4c
+#define AGX_HAL200_CULL_OFFSET           0x6c
 
 /* The viewport half of the state block: the scissor and depth-bias records,
  * the viewport record and raster_control, from scissor_enable, the depth

@@ -417,3 +417,80 @@ TEST_F(ShrinkMemoryLoadsTest, KeepsCoherentAndAtomicLoadsIntact)
       ralloc_free(b.shader);
    }
 }
+
+TEST_F(ShrinkMemoryLoadsTest, ShrinksSiblingLoadsWhenPreserveSharedIsFalse)
+{
+   nir_builder b = make_cs("post_hoist_shrink_siblings");
+   nir_def *addr = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *cond = nir_ieq_imm(&b, nir_iand_imm(&b, gid, 1), 0);
+
+   nir_def *ld_then = NULL;
+   nir_def *ld_else = NULL;
+   nir_def *res_then = NULL;
+   nir_def *res_else = NULL;
+
+   nir_push_if(&b, cond);
+   {
+      /* Both arms keep a 32x3 load after .x and .z were hoisted out, leaving
+       * only .y read in each arm. */
+      ld_then = nir_load_constant_agx(&b, 3, 32, addr, nir_imm_int(&b, 1),
+                                      .base = 2,
+                                      .format = PIPE_FORMAT_R32_UINT);
+      res_then = nir_iadd_imm(&b, nir_channel(&b, ld_then, 1), 11);
+   }
+   nir_push_else(&b, NULL);
+   {
+      ld_else = nir_load_constant_agx(&b, 3, 32, addr, nir_imm_int(&b, 1),
+                                      .base = 2,
+                                      .format = PIPE_FORMAT_R32_UINT);
+      res_else = nir_imul_imm(&b, nir_channel(&b, ld_else, 1), 3);
+   }
+   nir_pop_if(&b, NULL);
+
+   nir_store_global(&b, nir_if_phi(&b, res_then, res_else), addr,
+                    .write_mask = 1, .align_mul = 4);
+
+   /* Default preserve_shared=true trims trailing .z (3 -> 2) on both shared
+    * loads, but keeps leading .x intact so both stay at base=2. */
+   EXPECT_TRUE(agx_nir_shrink_memory_loads(b.shader, true));
+   unsigned n_loads = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_constant_agx) {
+               EXPECT_EQ(intr->def.num_components, 2u);
+               EXPECT_EQ(nir_intrinsic_base(intr), 2u);
+               n_loads++;
+            }
+         }
+      }
+   }
+   EXPECT_EQ(n_loads, 2u);
+
+   /* Post-hoist preserve_shared=false shrinks both independently to .y (+4B). */
+   EXPECT_TRUE(agx_nir_shrink_memory_loads_ex(b.shader, true, false));
+   nir_validate_shader(b.shader, "after post-hoist sibling shrink");
+   n_loads = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic == nir_intrinsic_load_constant_agx) {
+               EXPECT_EQ(intr->def.num_components, 1u);
+               EXPECT_EQ(nir_intrinsic_base(intr),
+                         2u | (4u << AGX_NIR_MEMORY_BYTE_OFFSET_SHIFT));
+               n_loads++;
+            }
+         }
+      }
+   }
+   EXPECT_EQ(n_loads, 2u);
+
+   ralloc_free(b.shader);
+}

@@ -78,9 +78,25 @@ extern "C" {
  * 84 / 70 / 65 store fs.input_attachment_mask for every fragment shader.
  * 85 / 71 / 66 add variant_flags6 and what the twin for a viewport that the
  * hardware cannot take compiles from. 86 / 72 store long_texel_trigger_mask,
- * and formatless 32-bit float texel buffer accesses reach long views. */
-#define HK_AGX3_SHADER_BINARY_VERSION 86u
-#define HK_CLASSIC_SHADER_BINARY_VERSION 72u
+ * and formatless 32-bit float texel buffer accesses reach long views.
+ * 87 / 73 / 67 add fs.copy_1to1 for producer-EOT dual-store copy fusion.
+ * 88 / 74 / 68 add fs.flat_inputs and single_instance_zero for single-instance
+ * flat varying folding.
+ * 89 / 75 / 69 store per-shader border_set_mask for descriptor-scoped
+ * custom-border emulation.
+ * 90 / 76 / 70 extend fs.copy_1to1 with array indices and push-constant
+ * sampler array indexing.
+ * 91 / 77 / 71 add reads_global_memory.
+ * 92 / 78 / 72 add writes_texel_buffers.
+ * 93 / 79 / 73 store M5 lazy store-window candidate/emulated masks and source.
+ * 94 / 80 / 74 add vs.covers_clip_z_mask and vs.covers_clip_z for constant-Z
+ * depth-clear coverage analysis.
+ * 95 / 81 / 75 add reads_external_images_only, writes_optimal_images_only,
+ * reads_img_dims and writes_img_dims in hk_shader_info.
+ * 96 / 82 on AGX3 and CLASSIC distinguish float and integer raw 32-bit texel
+ * buffer metadata kinds (shifting RAW_LONG_* from 5 to 9). */
+#define HK_AGX3_SHADER_BINARY_VERSION 96u
+#define HK_CLASSIC_SHADER_BINARY_VERSION 82u
 /* AGX2 binaries include attachmentless layer-zero root lowering, fs.reads_layer,
  * per-pipeline vertex input robustness in hk_shader_info.vs, the compute
  * root prefix, the line stipple mode of twin sources, per-class minLod
@@ -90,9 +106,13 @@ extern "C" {
  * lazy sampler minmax state and minmax_set_mask, the first-provoking-fan
  * record, what Tier 1 compiles from, m5_task_replay,
  * fs.per_vertex_shared, fs.reads_primitive_id, the components of each
- * output of a software vertex stage, fs.input_attachment_mask, and the source
- * of the viewport twin. */
-#define HK_AGX2_SHADER_BINARY_VERSION 66u
+ * output of a software vertex stage, fs.input_attachment_mask, the source
+ * of the viewport twin, fs.copy_1to1 (including array indices and
+ * push-constant sampler array indexing), fs.flat_inputs, single_instance_zero,
+ * per-shader border_set_mask, reads_global_memory, writes_texel_buffers,
+ * M5 lazy store-window masks/source, vs.covers_clip_z_{mask,}, and
+ * image-dimension / write-class flags. */
+#define HK_AGX2_SHADER_BINARY_VERSION 75u
 
 static inline uint32_t
 hk_shader_binary_version(enum agx_chip chip)

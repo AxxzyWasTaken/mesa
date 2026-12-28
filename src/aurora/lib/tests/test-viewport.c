@@ -236,6 +236,101 @@ test_samples(void)
    return ok;
 }
 
+/* The samples that the fragment shader hides in a pixel. */
+static unsigned
+hidden_samples(const struct agx_viewport_cut *cut, unsigned x, unsigned y)
+{
+   unsigned hidden = 0;
+   for (unsigned e = 0; e < 4; ++e)
+      hidden |= cut->edge[e].pixel == (e & 1 ? y : x) ? cut->edge[e].hidden : 0;
+   return hidden;
+}
+
+/* Viewports of all sizes and places, against the definition: of a pixel that
+ * the scissor shows, the samples in the viewport are left. In 1/256 pixel. */
+static bool
+test_cuts(void)
+{
+   static const int ranges[][2] = {
+      {0, 1024}, {90, 1000}, {-300, 700}, {200, 1400}, {330, 420}, {512, 512},
+   };
+   const int width = 5, height = 4;
+
+   for (unsigned s = 0; s < ARRAY_SIZE(samples); ++s) {
+      const uint64_t positions = samples[s].positions;
+      const unsigned count = samples[s].count;
+      const struct agx_pixel_inset inset =
+         agx_pixel_inset_samples(positions, count);
+      unsigned partial = 0, cuts = 0, uncut = 0;
+
+      for (int a = -300; a < 1400; a += 9) {
+         for (int size = 0; size < 1500; size = size * 5 / 4 + 7) {
+            for (unsigned i = 0; i < 4 * ARRAY_SIZE(ranges); ++i) {
+               /* The axes swap roles, and the viewport can be flipped. */
+               const bool swap = i & 1, flip = i & 2;
+               const int first[2] = {a, a + size};
+               const int *const x = swap ? ranges[i / 4] : first;
+               const int *const y = swap ? first : ranges[i / 4];
+               const float x0 = x[0] / 256.0f, x1 = x[1] / 256.0f;
+               const float y0 = y[flip] / 256.0f, y1 = y[!flip] / 256.0f;
+               const struct agx_viewport_cut cut = agx_viewport_cut(
+                  x0, x1, y0, y1, positions, count, width, height);
+
+               unsigned minx, maxx, miny, maxy;
+               agx_viewport_pixel_range(x0, x1, inset.left, inset.right, width,
+                                        &minx, &maxx);
+               agx_viewport_pixel_range(y0, y1, inset.top, inset.bottom, height,
+                                        &miny, &maxy);
+
+               bool hides = false;
+               for (unsigned py = miny; py < maxy; ++py) {
+                  for (unsigned px = minx; px < maxx; ++px) {
+                     unsigned inside = 0;
+                     for (unsigned j = 0; j < count; ++j) {
+                        const unsigned pos = positions >> (j * 8) & 0xff;
+                        const int sx = px * 256 + (int)(pos & 0xf) * 16;
+                        const int sy = py * 256 + (int)(pos >> 4) * 16;
+                        if (sx >= x[0] && sx < x[1] && sy >= y[0] && sy < y[1])
+                           inside |= 1u << j;
+                     }
+
+                     const unsigned all = (1u << count) - 1;
+                     const unsigned left =
+                        all & ~hidden_samples(&cut, px, py);
+                     if (left != inside) {
+                        fprintf(stderr,
+                                "FAIL %s: %.9g to %.9g, %.9g to %.9g: pixel "
+                                "%u, %u has samples %#x, want %#x\n",
+                                samples[s].name, x0, x1, y0, y1, px, py, left,
+                                inside);
+                        return false;
+                     }
+                     partial += inside && inside != all;
+                     hides |= inside != all;
+                  }
+               }
+
+               /* A draw without such a pixel keeps its shaders. */
+               if (minx < maxx && miny < maxy &&
+                   agx_viewport_cut_hides(&cut) != hides) {
+                  fprintf(stderr,
+                          "FAIL %s: %.9g to %.9g, %.9g to %.9g: hides\n",
+                          samples[s].name, x0, x1, y0, y1);
+                  return false;
+               }
+               cuts += hides;
+               uncut += !hides;
+            }
+         }
+      }
+
+      /* Nothing is left to do with only one sample. */
+      assert((partial > 0) == (count > 1));
+      assert((cuts > 0) == (count > 1) && uncut > 0);
+   }
+   return true;
+}
+
 static void
 test_inset(void)
 {
@@ -509,11 +604,13 @@ main(void)
    bool ok = test_whole_pixels();
    ok &= test_centers();
    ok &= test_samples();
+   ok &= test_cuts();
    ok &= test_ordinary_viewports();
    ok &= test_far_corners();
    ok &= test_far_edges();
    if (!ok)
       return 1;
-   puts("viewport: whole pixels, centers, samples and far corners passed");
+   puts("viewport: whole pixels, centers, samples, cuts and far corners "
+        "passed");
    return 0;
 }

@@ -356,6 +356,51 @@ TEST(Tilebuffer, G17PNarrowSRGB)
    }
 }
 
+/* These formats are RGBA8 with another order of the channels in memory. Only the
+ * image descriptors know about that, the tile is the same. OpenGL renders to
+ * A8R8G8B8 and A8B8G8R8 (GL_UNSIGNED_INT_8_8_8_8).
+ */
+TEST(Tilebuffer, RGBA8ChannelOrders)
+{
+   static const enum pipe_format orders[][2] = {
+      {PIPE_FORMAT_A8R8G8B8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM},
+      {PIPE_FORMAT_A8B8G8R8_UNORM, PIPE_FORMAT_R8G8B8A8_UNORM},
+      {PIPE_FORMAT_X8R8G8B8_UNORM, PIPE_FORMAT_R8G8B8X8_UNORM},
+      {PIPE_FORMAT_X8B8G8R8_UNORM, PIPE_FORMAT_R8G8B8X8_UNORM},
+      {PIPE_FORMAT_A8R8G8B8_SNORM, PIPE_FORMAT_R8G8B8A8_SNORM},
+      {PIPE_FORMAT_A8B8G8R8_SNORM, PIPE_FORMAT_R8G8B8A8_SNORM},
+      {PIPE_FORMAT_X8R8G8B8_SNORM, PIPE_FORMAT_R8G8B8X8_SNORM},
+      {PIPE_FORMAT_X8B8G8R8_SNORM, PIPE_FORMAT_R8G8B8X8_SNORM},
+      {PIPE_FORMAT_A8R8G8B8_SRGB, PIPE_FORMAT_R8G8B8A8_SRGB},
+      {PIPE_FORMAT_A8B8G8R8_SRGB, PIPE_FORMAT_R8G8B8A8_SRGB},
+      {PIPE_FORMAT_X8R8G8B8_SRGB, PIPE_FORMAT_R8G8B8X8_SRGB},
+      {PIPE_FORMAT_X8B8G8R8_SRGB, PIPE_FORMAT_R8G8B8X8_SRGB},
+   };
+   for (const auto &pair : orders) {
+      const char *name = util_format_name(pair[0]);
+      EXPECT_EQ(ail_pixel_format[pair[0]].renderable,
+                ail_pixel_format[pair[1]].renderable) << name;
+      EXPECT_EQ(agx_g17p_mrt_eot_selector(pair[0]),
+                agx_g17p_mrt_eot_selector(pair[1])) << name;
+      EXPECT_EQ(agx_g18g_native_mixed_eot_class(pair[0]),
+                agx_g18g_native_mixed_eot_class(pair[1])) << name;
+
+      enum pipe_format formats[AGX_MAX_RENDER_TARGETS] = {pair[0]};
+      for (unsigned samples : {1, 4}) {
+         const auto one = agx_build_tilebuffer_layout(formats, 1, samples, false);
+         EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&one)) << name;
+      }
+
+      formats[1] = PIPE_FORMAT_R16G16B16A16_FLOAT;
+      const auto two = agx_build_tilebuffer_layout(formats, 2, 1, false);
+      EXPECT_EQ(agx_g17p_classify_mrt(&two), AGX_G17P_MRT_MIXED) << name;
+      EXPECT_TRUE(agx_g17p_rt0_tile_layout_supported(&two)) << name;
+
+      const auto m6 = agx_build_tilebuffer_layout_g18_mixed(formats, 2);
+      EXPECT_EQ(agx_g18g_native_mixed_mask(&m6), 0x3u) << name;
+   }
+}
+
 TEST(Tilebuffer, G17PAllRGBA8AttachmentMasksUseCompactStorage)
 {
    for (unsigned mask = 1; mask < 256; ++mask) {

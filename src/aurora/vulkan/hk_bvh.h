@@ -13,10 +13,11 @@
  * The byte encoders and their regression fixtures live in agx_rt_bvh.h and
  * tests/test-rt-bvh.c. Hardware traversal must use that native format.
  *
- * This software layout is byte-identical to
- * lavapipe's (src/gallium/frontends/lavapipe/lvp_acceleration_structure.h),
- * because the NIR traversal in hk_nir_ray_tracing.c is a port of lavapipe's
- * and keeping the layouts identical keeps that port auditable field by field.
+ * The fields are those of lavapipe's layout
+ * (src/gallium/frontends/lavapipe/lvp_acceleration_structure.h), because the
+ * NIR traversal in hk_nir_ray_tracing.c is a port of lavapipe's and keeping them
+ * the same keeps that port auditable field by field. Box nodes also have a link
+ * to the node above.
  *
  * A node reference is `byte_offset_from_bvh_base | type` with the type in the
  * low 2 bits, so every node must be at least 4-byte aligned.
@@ -90,7 +91,10 @@ struct hk_bvh_instance_node {
 struct hk_bvh_box_node {
    vk_aabb bounds[2];
    uint32_t children[2];
-   uint32_t padding[2];
+   /* Where to go on after this node and all below it: the node above, with
+    * HK_BVH_RESUME bits. The root has HK_BVH_INVALID_NODE. */
+   uint32_t resume;
+   uint32_t padding;
 };
 
 /*
@@ -121,22 +125,31 @@ struct hk_bvh_header {
 #define HK_BVH_INVALID_NODE     0xFFFFFFFF
 
 /*
+ * A reference to an internal node with HK_BVH_RESUME is a place to go on at. The
+ * child with the lower reference is done, and with HK_BVH_RESUME_LAST the other
+ * one too. Internal nodes are 64-byte aligned and leaves at least 8, so no
+ * reference to a node has HK_BVH_RESUME set.
+ */
+#define HK_BVH_RESUME      (1u << 2)
+#define HK_BVH_RESUME_LAST (1u << 3)
+
+/*
  * Traversal stack depth.  At 72 entries (288 bytes > AGX_SCRATCH_ARRAY_THRESHOLD_B),
  * nir_lower_vars_to_scratch() places the stack in L1-cached per-thread scratch
  * memory (one indexed load/store per push or pop) rather than keeping 53 live
  * GPRs behind 53-way binary select trees in the traversal loop.  This matches
  * the native AGX3C software-fallback traversal stack sizing and also deepens
  * the stack for unbalanced PLOC/H-PLOC trees.
+ *
+ * No size is enough for every tree: over boxes nested in each other the builder
+ * makes chains, and a ray from inside can need an entry per level. Below a node
+ * that finds the stack full, the traversal therefore goes on without one and
+ * finds its way back up by the links of the nodes. For that it keeps the last
+ * entries, HK_STACK_RESUME_ENTRIES for the top level and as many for the bottom
+ * level: the node where this began, and the place to go on at.
  */
 #define HK_MAX_TLAS_DEPTH 24
 #define HK_MAX_BLAS_DEPTH 48
-
-/*
- * TODO: PLOC builds can exceed HK_MAX_TLAS_DEPTH + HK_MAX_BLAS_DEPTH because
- * the GPU encoder does not yet flatten over-deep subtrees (hk_build_push_stack()
- * drops deferred subtrees instead of overflowing). Output indices are already
- * in topological parent-before-child order, so a linear depth pass plus
- * subtree rebalancing in the encoder would close this.
- */
+#define HK_STACK_RESUME_ENTRIES 2
 
 #endif /* HK_BVH_H */

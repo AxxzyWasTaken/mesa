@@ -662,3 +662,62 @@ TEST_F(ClampedWords, WrappingShiftClearsNowrapForCheckedAddressLowering)
       }
    }
 }
+
+TEST_F(ClampedWords, AliasingStoreAndBarrierHazards)
+{
+   /* 0: aliased RO load_global_bounded (no RESTRICT) across store_global -> blocked
+    * 1: restrict RO load_global_bounded across barrier -> blocked
+    * 2: restrict RO load_global_bounded across store_global -> optimizes
+    * 3: load_global_constant_bounded across store_global + barrier -> optimizes */
+   for (unsigned mode = 0; mode < 4; ++mode) {
+      SCOPED_TRACE(mode);
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "clamped_words_hazards");
+
+      nir_def *desc = nir_load_global_constant(
+         &b, 4, 32, nir_imm_int64(&b, DESC), .align_mul = 16);
+      nir_def *base = nir_pack_64_2x32(&b, nir_channels(&b, desc, 0x3));
+      nir_def *size = nir_channel(&b, desc, 2);
+      nir_def *out_base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *x = nir_load_local_invocation_index(&b);
+      nir_def *limit = nir_imm_int(&b, CLAMP);
+
+      const gl_access_qualifier acc = (gl_access_qualifier)(
+         ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER |
+         ((mode == 1 || mode == 2) ? ACCESS_RESTRICT : 0));
+
+      nir_def *sum = nir_imm_int(&b, 0);
+      for (unsigned w = 0; w < 4; ++w) {
+         nir_def *o =
+            nir_iand_imm(&b, nir_umin(&b, nir_iadd_imm(&b, x, w * 4), limit), ~3u);
+         nir_def *v =
+            mode == 3
+               ? nir_load_global_constant_bounded(&b, 1, 32, base, o, size,
+                                                  .align_mul = 4)
+               : nir_load_global_bounded(&b, 1, 32, base, o, size,
+                                         .access = acc, .align_mul = 4);
+         sum = nir_iadd(&b, sum, v);
+         if (w == 1) {
+            if (mode == 0 || mode == 2 || mode == 3) {
+               nir_store_global(&b, sum, out_base, .write_mask = 1,
+                                .align_mul = 4);
+            }
+            if (mode == 1 || mode == 3) {
+               nir_barrier(&b, .execution_scope = SCOPE_WORKGROUP,
+                           .memory_scope = SCOPE_WORKGROUP,
+                           .memory_semantics = NIR_MEMORY_ACQ_REL,
+                           .memory_modes = nir_var_mem_global);
+            }
+         }
+      }
+      nir_store_shared(&b, sum, nir_imm_int(&b, 0), .align_mul = 4);
+      nir_opt_constant_folding(b.shader);
+      nir_opt_cse(b.shader);
+
+      const bool expect_opt = mode >= 2;
+      EXPECT_EQ(agx_nir_opt_clamped_words(b.shader), expect_opt);
+      nir_validate_shader(b.shader, "clamped_words_hazards");
+      EXPECT_EQ(count_ifs(b.shader), expect_opt ? 1u : 0u);
+      ralloc_free(b.shader);
+   }
+}

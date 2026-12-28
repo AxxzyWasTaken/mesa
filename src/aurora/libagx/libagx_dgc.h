@@ -1110,6 +1110,48 @@ libagx_draw_robust_index_vdm_size(enum agx_chip chip,
    return size_B;
 }
 
+/* Reserved VDM bytes for libagx_dgc_draw_indexed(): HAL200 already includes
+ * its 8-byte VDM_STATE_RESTART_INDEX pair inside
+ * libagx_draw_robust_index_vdm_size(); AGX2 and HAL300 consume persistent
+ * restart state, so reserve 8 bytes when primitive restart is enabled and the
+ * index width is chosen on the GPU from the DGC index-buffer token. */
+static inline unsigned
+libagx_dgc_draw_indexed_vdm_size(enum agx_chip chip, bool render_state_emitted,
+                                 bool restart)
+{
+   unsigned size_B =
+      libagx_draw_robust_index_vdm_size(chip, render_state_emitted);
+   if (restart && !agx_chip_native_hal200(chip))
+      size_B += 8;
+   return size_B;
+}
+
+/* Emit the VDM record for libagx_dgc_draw_indexed(), shared with host tests. */
+static inline GLOBAL uint32_t *
+agx_vdm_draw_dgc_indexed(GLOBAL uint32_t *out, enum agx_chip chip,
+                         struct agx_draw draw, enum agx_primitive topology,
+                         uint32_t restart_index,
+                         uint32_t draw_state_context_offset,
+                         bool render_state_emitted, uint64_t empty_draw_jump,
+                         bool restart_slot)
+{
+   const bool empty = draw.b.count[0] == 0 || draw.b.count[1] == 0;
+   const bool links = agx_chip_native_hal200(chip) ||
+                      agx_vdm_index_list_direct_is_hal300_inline(chip);
+
+   /* On HAL300, an empty draw links straight past the whole reserved slot.
+    * On AGX2, VDM executes the whole slot linearly, so emit the restart-state
+    * prefix even for count == 0. */
+   if (restart_slot && !agx_chip_native_hal200(chip) && !(empty && links)) {
+      *out++ = 0x40000001u;
+      *out++ = restart_index;
+   }
+
+   return agx_vdm_draw_robust_index(out, chip, draw, topology, restart_index,
+                                    draw_state_context_offset,
+                                    render_state_emitted, empty_draw_jump);
+}
+
 /* A batch shares its index binding, topology and heap. Every record keeps its
  * own source arguments, VDM destination and native state/empty-draw link. */
 #define LIBAGX_ROBUST_INDEX_COALESCE_BLOCK 1024u
@@ -1174,6 +1216,20 @@ struct libagx_gs_setup_indirect_job {
 };
 static_assert(sizeof(struct libagx_gs_setup_indirect_job) == 72,
               "GS indirect setup job host/device ABI");
+
+/* Batched indirect tessellation setup job (libagx_tess_setup_indirect_batch). */
+struct libagx_tess_setup_indirect_job {
+   uint64_t p;
+   uint64_t grids;
+   uint64_t vp;
+   uint64_t indirect;
+   uint64_t in_index_buffer;
+   uint64_t vertex_outputs;
+   uint32_t in_index_buffer_range_el;
+   uint32_t in_index_size_B;
+};
+static_assert(sizeof(struct libagx_tess_setup_indirect_job) == 56,
+              "Tessellation indirect setup job host/device ABI");
 
 static inline void
 libagx_g17p_patch_mesh_skip_one(CONST struct libagx_g17p_mesh_skip_job *job)
@@ -1302,6 +1358,8 @@ struct libagx_indirect_vdm_desc {
    uint64_t ioto_template;
    /* 0 when the vertex shader does not read gl_DrawID. */
    uint64_t draw_ids_out;
+   /* 0 when conditional rendering is not active. */
+   uint64_t predicate_buffer;
    uint32_t max_draw_count;
    uint32_t in_stride_B;
    uint32_t vdm_record_dwords;
@@ -1314,10 +1372,10 @@ struct libagx_indirect_vdm_desc {
    uint32_t ioto_stride_B;
    uint32_t reloc_count;
    uint32_t draw_id_base;
-   uint32_t _pad;
+   uint32_t predicate_inverted;
    struct libagx_indirect_ioto_reloc relocs[LIBAGX_INDIRECT_VDM_MAX_RELOCS];
 };
-static_assert(sizeof(struct libagx_indirect_vdm_desc) == 304,
+static_assert(sizeof(struct libagx_indirect_vdm_desc) == 312,
               "indirect VDM builder host/device ABI");
 
 static inline uint64_t
@@ -1410,7 +1468,8 @@ static inline void
 libagx_build_indirect_vdm_sublane_slice(
    CONST struct libagx_indirect_vdm_desc *desc, uint32_t tid, uint32_t count,
    uint64_t sub_vdm_base, uint64_t ioto_out_base, uint64_t src_buffer,
-   uint32_t src_stride_B, uint64_t end_link_compact)
+   uint32_t src_stride_B, uint64_t draw_ids_base, bool write_draw_ids,
+   uint64_t end_link_compact)
 {
    const uint32_t draw = tid / LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
    const uint32_t sublane = tid % LIBAGX_INDIRECT_VDM_LANES_PER_DRAW;
@@ -1434,9 +1493,9 @@ libagx_build_indirect_vdm_sublane_slice(
    uint64_t prog_va = 0;
 
    if (ioto_out_base) {
-      if (desc->draw_ids_out && sublane == 0) {
+      if (write_draw_ids && draw_ids_base && sublane == 0) {
          GLOBAL uint32_t *draw_ids =
-            (GLOBAL uint32_t *)(uintptr_t)desc->draw_ids_out;
+            (GLOBAL uint32_t *)(uintptr_t)draw_ids_base;
          draw_ids[draw] = desc->draw_id_base + draw;
       }
 
@@ -1445,7 +1504,7 @@ libagx_build_indirect_vdm_sublane_slice(
       CONST uint32_t *ioto_src =
          (CONST uint32_t *)(uintptr_t)desc->ioto_template;
       const uint64_t params_va = draw_va + desc->param_offset_B;
-      const uint64_t draw_id_va = desc->draw_ids_out + (uint64_t)draw * 4u;
+      const uint64_t draw_id_va = draw_ids_base + (uint64_t)draw * 4u;
       const uint32_t ioto_quads = desc->ioto_copy_dwords >> 2;
 
       for (uint32_t q = sublane; q < ioto_quads;
@@ -1625,20 +1684,34 @@ libagx_draw_ia_count(uint32_t vertices, uint32_t instances, enum mesa_prim prim)
    return count;
 }
 
+static inline uint32_t
+libagx_indirect_vdm_effective_count(CONST struct libagx_indirect_vdm_desc *desc)
+{
+   if (desc->predicate_buffer) {
+      const uint32_t pred =
+         *(const GLOBAL uint32_t *)(uintptr_t)desc->predicate_buffer;
+      if ((pred != 0u) == (desc->predicate_inverted != 0u))
+         return 0u;
+   }
+
+   uint32_t count = desc->max_draw_count;
+   if (desc->count_buffer) {
+      const uint32_t raw_count =
+         *(const GLOBAL uint32_t *)(uintptr_t)desc->count_buffer;
+      count = libagx_indirect_draws_left(raw_count, desc->draw_id_base, count);
+   }
+   return count;
+}
+
 static inline void
 libagx_build_indirect_vdm_sublane(CONST struct libagx_indirect_vdm_desc *desc,
                                   uint32_t tid)
 {
-   uint32_t count = desc->max_draw_count;
-   if (desc->count_buffer) {
-      uint32_t raw_count =
-         *(const GLOBAL uint32_t *)(uintptr_t)desc->count_buffer;
-      count = libagx_indirect_draws_left(raw_count, desc->draw_id_base, count);
-   }
+   const uint32_t count = libagx_indirect_vdm_effective_count(desc);
 
    libagx_build_indirect_vdm_sublane_slice(
       desc, tid, count, desc->sub_vdm, desc->ioto_out, desc->in_buffer,
-      desc->in_stride_B, desc->return_link_compact);
+      desc->in_stride_B, desc->draw_ids_out, true, desc->return_link_compact);
 }
 
 /*
@@ -1676,7 +1749,7 @@ struct libagx_indirect_vdm_coalesce_desc {
    /* Bitmask of LIBAGX_INDIRECT_VDM_COALESCE_FLAG_*. */
    uint32_t indexed;
 };
-static_assert(sizeof(struct libagx_indirect_vdm_coalesce_desc) == 328,
+static_assert(sizeof(struct libagx_indirect_vdm_coalesce_desc) == 336,
               "coalesced indirect VDM builder host/device ABI");
 
 struct libagx_indirect_cmd_u32 {
@@ -1745,14 +1818,7 @@ static inline uint32_t
 libagx_indirect_vdm_coalesce_count(
    CONST struct libagx_indirect_vdm_coalesce_desc *desc)
 {
-   uint32_t count = desc->base.max_draw_count;
-   if (desc->base.count_buffer) {
-      uint32_t raw_count =
-         *(const GLOBAL uint32_t *)(uintptr_t)desc->base.count_buffer;
-      count = libagx_indirect_draws_left(raw_count, desc->base.draw_id_base,
-                                         count);
-   }
-   return count;
+   return libagx_indirect_vdm_effective_count(&desc->base);
 }
 
 static inline uint64_t
@@ -1826,6 +1892,7 @@ libagx_indirect_vdm_coalesce_chunk_emit(
    CONST struct libagx_indirect_vdm_coalesce_desc *desc, uint32_t wg,
    uint32_t lid, uint32_t count, uint32_t num_runs,
    LIBAGX_LOCAL const struct libagx_indirect_cmd_u32 *sh_cmd,
+   LIBAGX_LOCAL const uint16_t *sh_orig_lid,
    LIBAGX_LOCAL const uint16_t *sh_run_start,
    LIBAGX_LOCAL const uint16_t *sh_run_end)
 {
@@ -1833,6 +1900,10 @@ libagx_indirect_vdm_coalesce_chunk_emit(
       (desc->indexed & LIBAGX_INDIRECT_VDM_COALESCE_FLAG_INDEXED) != 0u;
    const uint32_t cmd_stride_B = indexed ? 20u : 16u;
    const uint32_t wg_start = wg * LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE;
+   const uint64_t wg_draw_ids_out =
+      desc->base.draw_ids_out
+         ? (desc->base.draw_ids_out + (uint64_t)wg_start * 4u)
+         : 0u;
 
    if (lid < num_runs) {
       const uint32_t s = sh_run_start[lid];
@@ -1845,6 +1916,12 @@ libagx_indirect_vdm_coalesce_chunk_emit(
       }
       libagx_indirect_cmd_store(desc->coalesced_cmds_out, wg_start + lid,
                                 indexed, merged);
+      if (wg_draw_ids_out) {
+         GLOBAL uint32_t *draw_ids =
+            (GLOBAL uint32_t *)(uintptr_t)wg_draw_ids_out;
+         draw_ids[lid] =
+            desc->base.draw_id_base + wg_start + (uint32_t)sh_orig_lid[s];
+      }
    }
 
    const uint64_t wg_sub_vdm =
@@ -1864,7 +1941,7 @@ libagx_indirect_vdm_coalesce_chunk_emit(
         tid += LIBAGX_INDIRECT_VDM_COALESCE_WG_SIZE) {
       libagx_build_indirect_vdm_sublane_slice(
          &desc->base, tid, num_runs, wg_sub_vdm, wg_ioto_out, wg_cmds_va,
-         cmd_stride_B, end_link);
+         cmd_stride_B, wg_draw_ids_out, false, end_link);
    }
 }
 
@@ -2083,6 +2160,33 @@ libagx_vdm_patch_indirect_count_impl(
 
    dst[0] = link_w0;
    dst[1] = link_w1;
+}
+
+/*
+ * One job of libagx_patch_vdm_indirect_count_batch(): embeds its own mutable
+ * save/restore state for reusable command buffers alongside the immutable
+ * draw-span table, runtime count pointer and pre-packed VDM_STREAM_LINK words.
+ */
+struct libagx_vdm_truncate_job {
+   struct libagx_vdm_truncate_state state;
+   uint64_t spans;
+   uint64_t draw_count;
+   uint32_t num_spans;
+   uint32_t max_draw_count;
+   uint32_t link_w0;
+   uint32_t link_w1;
+};
+static_assert(sizeof(struct libagx_vdm_truncate_job) == 48,
+              "VDM truncate job host/device ABI");
+
+static inline void
+libagx_vdm_patch_indirect_count_job(GLOBAL struct libagx_vdm_truncate_job *job)
+{
+   libagx_vdm_patch_indirect_count_impl(
+      &job->state,
+      (CONST struct libagx_vdm_draw_span *)(uintptr_t)job->spans,
+      (CONST uint32_t *)(uintptr_t)job->draw_count, job->num_spans,
+      job->max_draw_count, job->link_w0, job->link_w1);
 }
 
 #ifndef __OPENCL_VERSION__

@@ -8,8 +8,9 @@
  * - Per-BO stream_linked isolation lets unlinked stream_only BOs keep exact
  *   hk_cmd_bo_clean_unlinked_streams() bounds even when another BO holds a
  *   linked stream, while cross-BO jump targets remain conservatively flushed.
- * - Root BOs are never cleaned, whatever the shape of the upload, and
- *   publication still fences for them.
+ * - Root BOs stay hot in CPU cache during recording for reuse comparisons,
+ *   then clean and invalidate (dc civac) their exact written extents at
+ *   publication behind the single completion fence.
  */
 
 #undef NDEBUG
@@ -21,13 +22,19 @@
 #include "aurora/lib/agx_bo.h"
 #include "aurora/lib/agx_chip.h"
 #include "aurora/lib/agx_va_runtime_hole.h"
+#include "hk_buffer.h"
 #include "hk_cmd_buffer.h"
 #include "hk_cmd_pool.h"
+#include "hk_descriptor_set.h"
+#include "hk_descriptor_set_layout.h"
 #include "hk_device.h"
+#include "hk_device_memory.h"
 #include "hk_entrypoints.h"
+#include "hk_event.h"
 #include "hk_instance.h"
 #include "hk_physical_device.h"
 #include "hk_shader.h"
+#include "vk_pipeline_layout.h"
 
 #define MAX_FLUSHES 64
 
@@ -37,18 +44,31 @@ struct flush_rec {
 };
 
 static struct flush_rec flushes[MAX_FLUSHES];
+static struct flush_rec init_flushes[MAX_FLUSHES];
 static unsigned flush_count;
+static unsigned init_flush_count;
 static unsigned fence_count;
 
-void __wrap_util_flush_range_no_fence(void *start, size_t size);
+void __wrap_util_flush_inval_range_no_fence(void *start, size_t size);
 void
-__wrap_util_flush_range_no_fence(void *start, size_t size)
+__wrap_util_flush_inval_range_no_fence(void *start, size_t size)
 {
    if (flush_count < MAX_FLUSHES) {
       flushes[flush_count].start = start;
       flushes[flush_count].size = size;
    }
    flush_count++;
+}
+
+void __wrap_util_flush_inval_range(void *start, size_t size);
+void
+__wrap_util_flush_inval_range(void *start, size_t size)
+{
+   if (init_flush_count < MAX_FLUSHES) {
+      init_flushes[init_flush_count].start = start;
+      init_flushes[init_flush_count].size = size;
+   }
+   init_flush_count++;
 }
 
 void __wrap_util_post_flush_fence(void);
@@ -62,8 +82,20 @@ static void
 reset_flushes(void)
 {
    flush_count = 0;
+   init_flush_count = 0;
    fence_count = 0;
    memset(flushes, 0, sizeof(flushes));
+   memset(init_flushes, 0, sizeof(init_flushes));
+}
+
+static bool
+find_init_flush(const void *start, size_t size)
+{
+   for (unsigned i = 0; i < init_flush_count && i < MAX_FLUSHES; ++i) {
+      if (init_flushes[i].start == start && init_flushes[i].size == size)
+         return true;
+   }
+   return false;
 }
 
 static bool
@@ -489,10 +521,11 @@ upload_checked_compute_root(struct fixture *f, const struct hk_shader *cs)
 
 /* 4. Root uploads of every shape (full, trimmed, with a hole in
  *    dynamic_buffers[], and with a gap before the push constants) issue no
- *    clean, neither while recording nor at publication, across root BOs.
- *    Publication still fences once for the stores. */
+ *    clean while recording (preserving CPU L1/L2 reuse comparisons), then
+ *    clean and invalidate each root BO to its exact written extent behind a
+ *    single fence at publication. */
 static void
-test_root_bos_are_not_cleaned(enum agx_chip chip)
+test_root_bos_are_cleaned_to_written_extent(enum agx_chip chip)
 {
    struct fixture f;
    fixture_init(&f);
@@ -531,26 +564,177 @@ test_root_bos_are_not_cleaned(enum agx_chip chip)
          f.cmd.uploader.root.offset = f.cmd.uploader.root.capacity;
       }
    }
-   assert(f.cmd.uploader.root.current_bo != first_bo);
+   struct hk_cmd_bo *second_bo = f.cmd.uploader.root.current_bo;
+   const uint32_t second_used = f.cmd.uploader.root.offset;
+   assert(second_bo != first_bo && second_used > 0 && second_used < second_bo->size);
    assert(flush_count == 0 && fence_count == 0);
 
    assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
-   assert(flush_count == 0);
+   assert(flush_count == 2);
+   assert(find_flush(first_bo->map, first_bo->used_size));
+   assert(find_flush(second_bo->map, second_used));
    assert(fence_count == 1);
 
-   /* Data next to the roots is still cleaned, and only that. */
+   /* Data next to the roots is cleaned together with the root BOs behind one
+    * completion fence. */
    struct agx_ptr data = hk_pool_alloc(&f.cmd, 256, 16);
    assert(data.cpu);
    desc->generation++;
    upload_checked_compute_root(&f, NULL);
+   const uint32_t updated_root_used = f.cmd.uploader.root.offset;
    reset_flushes();
    assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
-   assert(flush_count == 1);
+   assert(flush_count == 3);
    assert(find_flush(data.cpu, 256));
+   assert(find_flush(first_bo->map, first_bo->used_size));
+   assert(find_flush(second_bo->map, updated_root_used));
    assert(fence_count == 1);
 
    fixture_fini(&f);
-   printf("PASS test_root_bos_are_not_cleaned chip=%u\n", chip);
+   printf("PASS test_root_bos_are_cleaned_to_written_extent chip=%u\n", chip);
+}
+
+/* 13. hk_FlushMappedMemoryRanges() cleans and invalidates (dc civac) CPU-cached
+ *     mapped allocations (AGX_BO_WRITEBACK and writable AGX_BO_HOST_PTR) behind
+ *     one fence, honors VK_WHOLE_SIZE and placed-map clamping to mem->vk.size,
+ *     and skips unmapped, WC, and read-only userptr allocations. */
+static void
+test_flush_mapped_memory_ranges(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+   VkDevice dev = hk_device_to_handle(&f.dev);
+
+   uint8_t wb_buf[4096] = {0};
+   uint8_t wc_buf[4096] = {0};
+   uint8_t host_rw_buf[4096] = {0};
+   uint8_t host_ro_buf[4096] = {0};
+
+   /* WB allocation backed by an oversized cached BO (placed-map scenario:
+    * mem->vk.size = 2048 < bo.size = 4096). */
+   struct agx_bo wb_bo = {
+      .size = sizeof(wb_buf),
+      .flags = AGX_BO_WRITEBACK,
+      ._map = wb_buf,
+      ._map_size = sizeof(wb_buf),
+   };
+   struct hk_device_memory wb_mem = {0};
+   vk_object_base_init(&f.dev.vk, &wb_mem.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   wb_mem.vk.size = 2048;
+   wb_mem.bo = &wb_bo;
+   wb_mem.map = wb_buf;
+
+   struct agx_bo wc_bo = {
+      .size = sizeof(wc_buf),
+      .flags = 0,
+      ._map = wc_buf,
+      ._map_size = sizeof(wc_buf),
+   };
+   struct hk_device_memory wc_mem = {0};
+   vk_object_base_init(&f.dev.vk, &wc_mem.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   wc_mem.vk.size = sizeof(wc_buf);
+   wc_mem.bo = &wc_bo;
+   wc_mem.map = wc_buf;
+
+   struct agx_bo host_rw_bo = {
+      .size = sizeof(host_rw_buf),
+      .flags = AGX_BO_HOST_PTR,
+      ._map = host_rw_buf,
+      ._map_size = sizeof(host_rw_buf),
+   };
+   struct hk_device_memory host_rw_mem = {0};
+   vk_object_base_init(&f.dev.vk, &host_rw_mem.vk.base,
+                       VK_OBJECT_TYPE_DEVICE_MEMORY);
+   host_rw_mem.vk.size = sizeof(host_rw_buf);
+   host_rw_mem.bo = &host_rw_bo;
+   host_rw_mem.map = host_rw_buf;
+
+   struct agx_bo host_ro_bo = {
+      .size = sizeof(host_ro_buf),
+      .flags = AGX_BO_HOST_PTR | AGX_BO_READONLY,
+      ._map = host_ro_buf,
+      ._map_size = sizeof(host_ro_buf),
+   };
+   struct hk_device_memory host_ro_mem = {0};
+   vk_object_base_init(&f.dev.vk, &host_ro_mem.vk.base,
+                       VK_OBJECT_TYPE_DEVICE_MEMORY);
+   host_ro_mem.vk.size = sizeof(host_ro_buf);
+   host_ro_mem.bo = &host_ro_bo;
+   host_ro_mem.map = host_ro_buf;
+
+   /* Explicit subrange + VK_WHOLE_SIZE clamped to mem->vk.size (2048), batched
+    * behind a single fence. */
+   const VkMappedMemoryRange wb_ranges[2] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+         .memory = hk_device_memory_to_handle(&wb_mem),
+         .offset = 128,
+         .size = 512,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+         .memory = hk_device_memory_to_handle(&wb_mem),
+         .offset = 1024,
+         .size = VK_WHOLE_SIZE,
+      },
+   };
+   reset_flushes();
+   assert(hk_FlushMappedMemoryRanges(dev, 2, wb_ranges) == VK_SUCCESS);
+   assert(flush_count == 2);
+   assert(fence_count == 1);
+   assert(find_flush(wb_buf + 128, 512));
+   assert(find_flush(wb_buf + 1024, 1024));
+
+   /* Writable HOST_PTR flushes; WC and read-only HOST_PTR skip dc civac. */
+   const VkMappedMemoryRange mixed_ranges[3] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+         .memory = hk_device_memory_to_handle(&wc_mem),
+         .offset = 0,
+         .size = VK_WHOLE_SIZE,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+         .memory = hk_device_memory_to_handle(&host_ro_mem),
+         .offset = 0,
+         .size = VK_WHOLE_SIZE,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+         .memory = hk_device_memory_to_handle(&host_rw_mem),
+         .offset = 256,
+         .size = 768,
+      },
+   };
+   reset_flushes();
+   assert(hk_FlushMappedMemoryRanges(dev, 3, mixed_ranges) == VK_SUCCESS);
+   assert(flush_count == 1);
+   assert(fence_count == 1);
+   assert(find_flush(host_rw_buf + 256, 768));
+
+   /* Unmapped WB memory and out-of-bounds offset skip cleanly without fencing. */
+   wb_mem.map = NULL;
+   reset_flushes();
+   assert(hk_FlushMappedMemoryRanges(dev, 1, &wb_ranges[0]) == VK_SUCCESS);
+   assert(flush_count == 0 && fence_count == 0);
+
+   wb_mem.map = wb_buf;
+   const VkMappedMemoryRange oob_range = {
+      .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+      .memory = hk_device_memory_to_handle(&wb_mem),
+      .offset = 2048,
+      .size = 64,
+   };
+   reset_flushes();
+   assert(hk_FlushMappedMemoryRanges(dev, 1, &oob_range) == VK_SUCCESS);
+   assert(flush_count == 0 && fence_count == 0);
+
+   vk_object_base_finish(&host_ro_mem.vk.base);
+   vk_object_base_finish(&host_rw_mem.vk.base);
+   vk_object_base_finish(&wc_mem.vk.base);
+   vk_object_base_finish(&wb_mem.vk.base);
+   fixture_fini(&f);
+   printf("PASS test_flush_mapped_memory_ranges\n");
 }
 
 /* 5. A trimmed compute root leaves the graphics-only gap before the push
@@ -649,11 +833,25 @@ test_g18g_cached_cmd_memory_and_uploaders(void)
 
    assert(hk_g17p_cached_cmd_memory(&f.dev.dev));
 
-   /* Control-stream roots allocate from uploader.streams (stream_only BO). */
-   struct agx_ptr s_ptr = hk_pool_cs_alloc(&f.cmd, 4096, 1024);
+   /* G18G VDM roots match M5 (32 KiB) and G18G CDM roots shrink from 64 KiB
+    * to 32 KiB (HK_G18_CDM_ROOT_SIZE) while fitting a full 256-launch batch
+    * plus the final 0x2000 reservation without overflowing into a CDM link. */
+   const uint32_t vdm_root_sz = hk_cs_root_size(AGX_CHIP_G18G, false);
+   const uint32_t cdm_root_sz = hk_cs_root_size(AGX_CHIP_G18G, true);
+   assert(vdm_root_sz == HK_G17P_VDM_ROOT_SIZE);
+   assert(cdm_root_sz == HK_G18_CDM_ROOT_SIZE);
+   assert(hk_cs_space_fits(cdm_root_sz - HK_HOST_WRITE_FLUSH_SIZE -
+                              (HK_AGX3D_BATCH_LAUNCHES - 1u) * 48u,
+                           0x2000u, AGX_CDM_STREAM_LINK_LENGTH));
+
+   /* Two 32 KiB G18G roots share one 64 KiB stream_only BO. */
+   struct agx_ptr s_ptr = hk_pool_cs_alloc(&f.cmd, cdm_root_sz, 1024);
    assert(s_ptr.cpu != NULL && s_ptr.gpu != 0);
    struct hk_cmd_bo *s_bo = f.cmd.uploader.streams.current_bo;
    assert(s_bo && s_bo->stream_only && !s_bo->stream_linked);
+   struct agx_ptr s_ptr2 = hk_pool_cs_alloc(&f.cmd, vdm_root_sz, 1024);
+   assert(s_ptr2.cpu != NULL && s_ptr2.gpu != 0);
+   assert(f.cmd.uploader.streams.current_bo == s_bo);
    assert(f.cmd.uploader.main.current_bo == NULL);
 
    /* Root descriptor tables allocate from CPU-cached uploader.root and reuse
@@ -1061,6 +1259,224 @@ test_rt_launch_slot_read_ahead(void)
    fixture_fini(&f);
 }
 
+/* 14. agx_bo_sync_for_device() cleans and invalidates (dc civac) mapped
+ *     writable CPU-cached BOs (AGX_BO_WRITEBACK and writable AGX_BO_HOST_PTR),
+ *     clamps to _map_size, skips WC/unmapped/read-only host pointers, and
+ *     hk_update_physical_sparse_map() flushes both updated bitmap words and
+ *     the 16-byte header. */
+static void
+test_bo_sync_for_device_and_physical_sparse_map(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+
+   uint8_t wb_buf[4096] = {0};
+   uint8_t wc_buf[4096] = {0};
+   uint8_t host_rw_buf[4096] = {0};
+   uint8_t host_ro_buf[4096] = {0};
+
+   struct agx_bo wb_bo = {
+      .dev = &f.dev.dev,
+      .size = sizeof(wb_buf),
+      .flags = AGX_BO_WRITEBACK,
+      ._map = wb_buf,
+      ._map_size = 2048,
+   };
+   struct agx_bo wb_gpu_ro_bo = {
+      .dev = &f.dev.dev,
+      .size = sizeof(wb_buf),
+      .flags = AGX_BO_WRITEBACK | AGX_BO_READONLY,
+      ._map = wb_buf,
+   };
+   struct agx_bo wb_unmapped_bo = {
+      .dev = &f.dev.dev,
+      .size = sizeof(wb_buf),
+      .flags = AGX_BO_WRITEBACK,
+   };
+   struct agx_bo wc_bo = {
+      .dev = &f.dev.dev,
+      .size = sizeof(wc_buf),
+      .flags = 0,
+      ._map = wc_buf,
+   };
+   struct agx_bo host_rw_bo = {
+      .dev = &f.dev.dev,
+      .size = sizeof(host_rw_buf),
+      .flags = AGX_BO_HOST_PTR,
+      ._map = host_rw_buf,
+   };
+   struct agx_bo host_ro_bo = {
+      .dev = &f.dev.dev,
+      .size = sizeof(host_ro_buf),
+      .flags = AGX_BO_HOST_PTR | AGX_BO_READONLY,
+      ._map = host_ro_buf,
+   };
+
+   /* Mapped WB BO clamps to _map_size (2048) and skips size == 0. */
+   reset_flushes();
+   assert(agx_bo_sync_for_device(&wb_bo, 1024, 2048) == 0);
+   assert(agx_bo_sync_for_device(&wb_bo, 2048, 512) == 0);
+   assert(agx_bo_sync_for_device(&wb_bo, 0, 0) == 0);
+   assert(init_flush_count == 1);
+   assert(find_init_flush(wb_buf + 1024, 1024));
+
+   /* GEM GPU-readonly WB BO and writable userptr both flush; WC, unmapped WB,
+    * and read-only userptr must not. */
+   reset_flushes();
+   assert(agx_bo_sync_for_device(&wb_gpu_ro_bo, 64, 128) == 0);
+   assert(agx_bo_sync_for_device(&host_rw_bo, 16, 48) == 0);
+   assert(agx_bo_sync_for_device(&wb_unmapped_bo, 0, 256) == 0);
+   assert(agx_bo_sync_for_device(&wc_bo, 0, 256) == 0);
+   assert(agx_bo_sync_for_device(&host_ro_bo, 0, 256) == 0);
+   assert(init_flush_count == 2);
+   assert(find_init_flush(wb_buf + 64, 128));
+   assert(find_init_flush(host_rw_buf + 16, 48));
+
+   /* hk_update_physical_sparse_map() updates bitmap + header and flushes both. */
+   uint32_t sparse_map_mem[AIL_PAGESIZE / sizeof(uint32_t)] = {0};
+   struct agx_bo sparse_bo = {
+      .dev = &f.dev.dev,
+      .size = sizeof(sparse_map_mem),
+      .flags = AGX_BO_WRITEBACK | AGX_BO_ZERO_ON_REUSE,
+      ._map = sparse_map_mem,
+   };
+   f.dev.dev.main_heap_base = UINT64_C(0x100000000);
+   f.dev.dev.main_heap_size = UINT64_C(1024) * AIL_PAGESIZE;
+   f.dev.physical_sparse_map = &sparse_bo;
+
+   reset_flushes();
+   assert(hk_update_physical_sparse_map(
+             &f.dev, f.dev.dev.main_heap_base + 33 * AIL_PAGESIZE,
+             4 * AIL_PAGESIZE, true) == VK_SUCCESS);
+   assert(sparse_map_mem[0] == 4);
+   assert(sparse_map_mem[4 + 1] == (0xfu << 1));
+   assert(init_flush_count == 2);
+   assert(find_init_flush((const uint8_t *)sparse_map_mem + 16 + sizeof(uint32_t),
+                          sizeof(uint32_t)));
+   assert(find_init_flush(sparse_map_mem, 16));
+   f.dev.physical_sparse_map = NULL;
+
+   fixture_fini(&f);
+   printf("PASS test_bo_sync_for_device_and_physical_sparse_map\n");
+}
+
+/* Verify that hk_cmd_buffer_publish_cached_uploads() piggybacks pending
+ * descriptor dc civac fences onto its single completion fence when command
+ * uploads are dirty, drains the fence on an empty command buffer when
+ * descriptor flushes are pending, and emits zero fences on an empty command
+ * buffer with no pending descriptor flushes. */
+static void
+test_desc_flush_fence_hoist_into_cb_publish(void)
+{
+   struct fixture f;
+   fixture_init(&f);
+
+   /* 1. Empty CB + no pending descriptor flush -> 0 fences. */
+   hk_desc_clear_unfence_flush();
+   reset_flushes();
+   assert(!hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 0 && !hk_desc_flush_fence_pending);
+
+   /* 2. Empty CB + pending descriptor flush -> drains 1 fence and clears flag. */
+   hk_desc_note_unfence_flush();
+   reset_flushes();
+   assert(!hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1 && !hk_desc_flush_fence_pending);
+
+   /* 3. Dirty CB + pending descriptor flush -> shares the single CB fence. */
+   struct agx_ptr p = hk_pool_alloc(&f.cmd, 256, 64);
+   assert(p.cpu != NULL);
+   hk_desc_note_unfence_flush();
+   reset_flushes();
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1 && !hk_desc_flush_fence_pending);
+
+   /* 4. hk_FlushMappedMemoryRanges() also clears pending descriptor fence. */
+   uint8_t mem_buf[4096] = {0};
+   struct agx_bo mem_bo = {
+      .dev = &f.dev.dev,
+      .size = sizeof(mem_buf),
+      .flags = AGX_BO_WRITEBACK,
+      ._map = mem_buf,
+   };
+   struct hk_device_memory mem = {
+      .vk = {.size = sizeof(mem_buf)},
+      .bo = &mem_bo,
+      .map = mem_buf,
+   };
+   vk_object_base_init(&f.dev.vk, &mem.vk.base, VK_OBJECT_TYPE_DEVICE_MEMORY);
+   const VkMappedMemoryRange r = {
+      .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+      .memory = hk_device_memory_to_handle(&mem),
+      .offset = 0,
+      .size = 256,
+   };
+   hk_desc_note_unfence_flush();
+   reset_flushes();
+   assert(hk_FlushMappedMemoryRanges(hk_device_to_handle(&f.dev), 1, &r) ==
+          VK_SUCCESS);
+   assert(fence_count == 1 && !hk_desc_flush_fence_pending);
+
+   /* 5. Direct hk_CmdBindDescriptorSets() flushes a never-updated set's
+    *    deferred uncleaned_span and notes the pending fence for CB end. */
+   vk_object_base_init(&f.dev.vk, &f.cmd.vk.base, VK_OBJECT_TYPE_COMMAND_BUFFER);
+   uint8_t set_buf[256] = {0};
+   struct hk_descriptor_set_layout bind_layout = {0};
+   vk_object_base_init(&f.dev.vk, &bind_layout.vk.base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT);
+   struct vk_pipeline_layout pipe_layout = {0};
+   vk_object_base_init(&f.dev.vk, &pipe_layout.base,
+                       VK_OBJECT_TYPE_PIPELINE_LAYOUT);
+   pipe_layout.set_count = 1;
+   pipe_layout.set_layouts[0] = &bind_layout.vk;
+   struct hk_descriptor_set bind_set = {0};
+   vk_object_base_init(&f.dev.vk, &bind_set.base,
+                       VK_OBJECT_TYPE_DESCRIPTOR_SET);
+   bind_set.layout = &bind_layout;
+   bind_set.mapped_ptr = set_buf;
+   bind_set.addr = UINT64_C(0x60000000);
+   bind_set.size = sizeof(set_buf);
+   bind_set.cpu_cached = true;
+   bind_set.uncleaned_span = hk_desc_uncleaned_pack(0, sizeof(set_buf));
+
+   VkDescriptorSet bind_ds = hk_descriptor_set_to_handle(&bind_set);
+   hk_desc_clear_unfence_flush();
+   reset_flushes();
+   hk_CmdBindDescriptorSets(hk_cmd_buffer_to_handle(&f.cmd),
+                            VK_PIPELINE_BIND_POINT_COMPUTE,
+                            vk_pipeline_layout_to_handle(&pipe_layout), 0, 1,
+                            &bind_ds, 0, NULL);
+   assert(bind_set.uncleaned_span == 0);
+   assert(flush_count == 1 && fence_count == 0 && hk_desc_flush_fence_pending);
+   assert(find_flush(set_buf, sizeof(set_buf)));
+   assert(hk_cmd_buffer_publish_cached_uploads(&f.cmd));
+   assert(fence_count == 1 && !hk_desc_flush_fence_pending);
+   vk_object_base_finish(&bind_set.base);
+   vk_object_base_finish(&pipe_layout.base);
+   vk_object_base_finish(&bind_layout.vk.base);
+
+   /* 6. hk_SetEvent() drains a pending descriptor flush fence before setting
+    *    the event word visible to waiting GPU work. */
+   uint64_t ev_status[2] = {0, 0};
+   struct hk_event ev = {0};
+   vk_object_base_init(&f.dev.vk, &ev.base, VK_OBJECT_TYPE_EVENT);
+   simple_mtx_init(&ev.lock, mtx_plain);
+   util_dynarray_init(&ev.ops, NULL);
+   ev.status = ev_status;
+   hk_desc_note_unfence_flush();
+   reset_flushes();
+   assert(hk_SetEvent(hk_device_to_handle(&f.dev), hk_event_to_handle(&ev)) ==
+          VK_SUCCESS);
+   assert(fence_count == 1 && !hk_desc_flush_fence_pending);
+   assert(ev_status[0] == HK_EVENT_SET);
+   util_dynarray_fini(&ev.ops);
+   simple_mtx_destroy(&ev.lock);
+   vk_object_base_finish(&ev.base);
+
+   fixture_fini(&f);
+   printf("PASS test_desc_flush_fence_hoist_into_cb_publish\n");
+}
+
 int
 main(void)
 {
@@ -1068,9 +1484,9 @@ main(void)
    test_retired_and_burned_bo_bounds();
    test_retired_vdm_span_bounds();
    test_per_bo_stream_linked_isolation();
-   test_root_bos_are_not_cleaned(AGX_CHIP_G15G);
-   test_root_bos_are_not_cleaned(AGX_CHIP_G17P);
-   test_root_bos_are_not_cleaned(AGX_CHIP_G18G);
+   test_root_bos_are_cleaned_to_written_extent(AGX_CHIP_G15G);
+   test_root_bos_are_cleaned_to_written_extent(AGX_CHIP_G17P);
+   test_root_bos_are_cleaned_to_written_extent(AGX_CHIP_G18G);
    test_compute_root_reuse_ignores_draw_gap();
    test_stack_vdm_jump_marks_patch_bo_linked();
    test_g18g_cached_cmd_memory_and_uploaders();
@@ -1078,5 +1494,8 @@ main(void)
    test_agx2_stream_spans();
    test_chunk_only_linked_stream_flush_bounds();
    test_g18_indirect_stream_padding_cleaned();
+   test_flush_mapped_memory_ranges();
+   test_bo_sync_for_device_and_physical_sparse_map();
+   test_desc_flush_fence_hoist_into_cb_publish();
    return 0;
 }

@@ -273,10 +273,34 @@ hk_g17p_storage_cmd_forget_cs(struct hk_g17p_storage_cmd_state *st,
 void hk_g17p_storage_queue_mark_internal(struct hk_device *dev,
                                          struct hk_queue *queue);
 
+/* Storage descriptors name an image in GENERAL, RENDERING_LOCAL_READ or
+ * SHARED_PRESENT (VUID-VkWriteDescriptorSet-descriptorType-04152). */
+static inline bool
+hk_g17p_storage_layout_hides_storage(VkImageLayout layout)
+{
+   switch (layout) {
+   case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL:
+   case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL:
+   case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+   case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+      return true;
+   default:
+      return false;
+   }
+}
+
 void hk_g17p_storage_cmd_mark_dirty(struct hk_cmd_buffer *cmd,
                                     struct hk_image *image,
                                     uint32_t base_mip, uint32_t mip_count,
                                     uint32_t base_layer, uint32_t layer_count);
+void hk_g17p_storage_cmd_mark_dirty_ex(struct hk_cmd_buffer *cmd,
+                                       struct hk_image *image,
+                                       uint32_t base_mip, uint32_t mip_count,
+                                       uint32_t base_layer,
+                                       uint32_t layer_count,
+                                       bool layout_hidden);
 void hk_g17p_storage_mark_render_dirty(struct hk_cmd_buffer *cmd,
                                        const struct hk_rendering_state *render,
                                        bool mid_pass_split);
@@ -300,6 +324,15 @@ void hk_g17p_storage_cmd_note_initial_transition(struct hk_cmd_buffer *cmd,
                                                  uint32_t layer_count,
                                                  VkImageLayout new_layout);
 
+enum hk_g17p_storage_barrier_op hk_g17p_storage_classify_barrier_ex(
+   const struct hk_g17p_storage_cmd_state *st, const struct hk_image *image,
+   const VkImageMemoryBarrier2 *bar, uint32_t queue_family_index,
+   bool has_deferred_clear, bool *acquire_out, bool *skipped_guard_out,
+   bool *skipped_reset_only_out);
+void hk_g17p_storage_cmd_note_skipped_range(
+   struct hk_cmd_buffer *cmd, struct hk_image *image,
+   const VkImageSubresourceRange *range, bool reset_only);
+/* Convenience/test wrappers over _classify_barrier_ex() / _note_skipped_range(). */
 enum hk_g17p_storage_barrier_op hk_g17p_storage_classify_barrier(
    const struct hk_g17p_storage_cmd_state *st, const struct hk_image *image,
    const VkImageMemoryBarrier2 *bar, uint32_t queue_family_index,
@@ -307,7 +340,11 @@ enum hk_g17p_storage_barrier_op hk_g17p_storage_classify_barrier(
 void hk_g17p_storage_cmd_note_skipped_undef(
    struct hk_cmd_buffer *cmd, struct hk_image *image,
    const VkImageSubresourceRange *range);
+void hk_g17p_storage_cmd_note_skipped_barrier(
+   struct hk_cmd_buffer *cmd, struct hk_image *image,
+   const VkImageMemoryBarrier2 *bar, uint32_t queue_family_index);
 
+bool hk_g17p_storage_image_may_alias_buffer(const struct hk_image *image);
 bool hk_g17p_storage_dep_needs_buf_alias_flush(const struct hk_cmd_buffer *cmd,
                                                const VkDependencyInfo *info);
 

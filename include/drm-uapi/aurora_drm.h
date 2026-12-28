@@ -144,8 +144,11 @@ enum drm_aurora_cap_flags {
  * on earlier dispatches must be explicit, including for end timestamps.
  *
  * DRM_AURORA_FEAT_EXACT_RENDER_PRIOR: a render stage can count back to an
- * earlier render on this queue, as a compute packet does. On HAL200, tiling
- * still waits for the previous fragment on its own pair. On HAL300, tiling
+ * earlier render on this queue, as a compute packet does. On Classic,
+ * fragment-only render priors emit an explicit fragment-stage barrier and
+ * partial renders stay ordered behind prior fragment work
+ * (DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS). On HAL200, tiling still waits
+ * for the previous fragment on its own pair. On HAL300 and HAL400, tiling
  * honors its own render count on the same render pair while fragment
  * dependencies and overlapping attachment writes remain ordered on the
  * fragment stage. On the other pair, overlapping attachment writes remain
@@ -183,6 +186,15 @@ enum drm_aurora_cap_flags {
  * DRM_AURORA_FEAT_SPLIT_EMPTY_TILES: render packets accept
  * DRM_AURORA_RENDER_SPLIT_EMPTY_TILES. Without this bit the flag is refused
  * with EINVAL.
+ *
+ * DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS: every fragment pass of a render
+ * command, including partial renders the firmware runs when the tiler heap
+ * overflows, stays ordered behind its fragment priors: earlier fragment work
+ * on the queue and the prior renders/computes named by frag_prior_render and
+ * frag_prior_compute. Userspace may therefore order fragment-stage attachment
+ * loads and stores against earlier work without waiting in the tiling stage.
+ * Advertised on Classic, HAL300, and HAL400; not advertised on HAL200 or
+ * Tier 3.
  */
 enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_COMPUTE_RESOURCES		= 1ULL << 0,
@@ -243,7 +255,26 @@ enum drm_aurora_feat_compat_flags {
 	DRM_AURORA_FEAT_IDLE_VM_RECLAIM			= 1ULL << 27,
 	DRM_AURORA_FEAT_RAY_QUERY_RESOURCES		= 1ULL << 28,
 	DRM_AURORA_FEAT_SPLIT_EMPTY_TILES		= 1ULL << 29,
+	DRM_AURORA_FEAT_ORDERED_PARTIAL_RENDERS		= 1ULL << 30,
+	/*
+	 * HAL400: DRM_AURORA_SUB_G18_RENDER_RESOURCES is accepted across all
+	 * valid HAL400 render envelopes (samples in {1, 2, 4}, layers >= 1,
+	 * utiles in {(16, 16), (32, 16), (32, 32)}, tile storage up to 128 KiB
+	 * for 1x or 96 KiB for MSAA), not only the narrow single-sample,
+	 * single-layer, 32x32, <= 8 B/sample envelope. Always paired with
+	 * DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH.
+	 */
+	DRM_AURORA_FEAT_G18_GRAPHICS_SCRATCH_WIDE	= 1ULL << 31,
 };
+
+/*
+ * DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS: Classic 27.2: compute packets accept a
+ * nonzero prior_render_ta distance naming a prior render whose vertex/tiling
+ * (TA) stage alone must finish before the compute packet begins, independent
+ * of any earlier fragment-stage prior_render wait. Defined outside enum
+ * drm_aurora_feat_compat_flags so the enum keeps its 32-bit type.
+ */
+#define DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS		((1ULL) << 32)
 
 enum drm_aurora_sched_tier {
 	DRM_AURORA_TIER_CLASSIC		= 1, /* M3 Pro, M4 (firmware 27.2) */
@@ -769,7 +800,12 @@ struct drm_aurora_pkt_compute {
 	__u64 cdm_ctrl_stream_base;
 	__u64 cdm_ctrl_stream_end;
 	__u32 compute_flags;		/* enum drm_aurora_compute_flags */
-	__u32 pad;
+	/* 0 waits for none; n >= 1 waits through the TA (vertex/tiling) stage
+	 * of the n-th earlier render packet (same 1-based reverse distance as
+	 * prior_render). Requires DRM_AURORA_FEAT_COMPUTE_TA_BARRIERS; 0 when
+	 * unsupported or when already covered by prior_render.
+	 */
+	__u32 prior_render_ta;
 	__u64 sampler_heap;		/* Optional (0 on bindless HAL300+) */
 	__u32 sampler_count;
 	__u32 pad1;

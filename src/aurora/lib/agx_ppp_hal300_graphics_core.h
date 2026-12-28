@@ -188,10 +188,12 @@ bool agx_ppp_hal300_graphics_core_pack(
    enum agx_chip chip, const struct agx_ppp_hal300_graphics_fields *fields,
    struct agx_ppp_hal300_graphics_core *out);
 
-/* Record index and fragment-program pair layout inside the HAL300 PPP update. */
+/* Record indices and field offsets inside the HAL300 PPP update. */
 #define AGX_PPP_HAL300_PROGRAM_RECORD             1
 #define AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_OFFSET 16
 #define AGX_PPP_HAL300_PROGRAM_RECORD_PAIR_SIZE   8
+#define AGX_PPP_HAL300_SECONDARY_RECORD           5
+#define AGX_PPP_HAL300_SECONDARY_PASS_OFFSET      4
 
 /* Replace the fragment program address in a core packed by
  * agx_ppp_hal300_graphics_core_pack() for the same chip, keeping the pair's

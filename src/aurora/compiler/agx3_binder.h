@@ -98,6 +98,58 @@ agx3_bind_ep(enum agx_isa_encoding encoding, int ep)
    return encoding == AGX_ISA_ENCODING_AGX3D ? AGX3_BIND_APPLE_ORDER : ep;
 }
 
+/*
+ * Scoreboard wait-slot geometry shared across the three AGX3 binary encodings:
+ *   - AGX3B: 6 wait slots (bits 0..5, mask 0x3f)
+ *   - AGX3C / AGX3D: 8 wait slots (bits 0..7, mask 0xff)
+ */
+static inline unsigned
+agx3_wait_slot_count(enum agx_isa_encoding encoding)
+{
+   switch (encoding) {
+   case AGX_ISA_ENCODING_AGX3B:
+      return 6;
+   case AGX_ISA_ENCODING_AGX3C:
+   case AGX_ISA_ENCODING_AGX3D:
+      return 8;
+   default:
+      return 0;
+   }
+}
+
+static inline uint16_t
+agx3_wait_mask_all(enum agx_isa_encoding encoding)
+{
+   const unsigned slots = agx3_wait_slot_count(encoding);
+   return slots ? (uint16_t)((1u << slots) - 1u) : 0u;
+}
+
+static inline bool
+agx3_wait_mask_valid(enum agx_isa_encoding encoding, uint16_t wait_mask)
+{
+   const uint16_t all = agx3_wait_mask_all(encoding);
+   return all != 0 && (wait_mask & ~all) == 0;
+}
+
+/*
+ * Append nonzero wait-slot field entries starting at `first_field` for
+ * `wait_mask` (slots 1..N map to `first_field + 0..N-1`). The binder's scratch
+ * vector is zero-initialized, so zero wait bits can be omitted. Caller must
+ * provide room for up to 8 entries in `out` and validate `wait_mask` first.
+ */
+static inline unsigned
+agx3_bind_append_wait_fields(enum agx_isa_encoding encoding,
+                             uint16_t first_field, uint16_t wait_mask,
+                             struct agx3_field_kv *out, unsigned count)
+{
+   const unsigned slots = agx3_wait_slot_count(encoding);
+   for (unsigned i = 0; i < slots; ++i) {
+      if (wait_mask & (1u << i))
+         out[count++] = (struct agx3_field_kv){(uint16_t)(first_field + i), 1};
+   }
+   return count;
+}
+
 #ifdef __cplusplus
 }
 #endif

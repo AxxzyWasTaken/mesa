@@ -33,6 +33,7 @@
 #include "hk_memory_budget.h"
 #include "hk_sampler.h"
 #include "hk_entrypoints.h"
+#include "hk_generated_commands_core.h"
 #include "hk_image.h"
 #include "hk_instance.h"
 #include "hk_agx3_as_format.h"
@@ -171,7 +172,7 @@ hk_cache_identity(const uint8_t compiler_id[32], const struct agx_device *dev,
    memcpy(disk_cache_id, blake3, sizeof(*disk_cache_id));
 }
 
-static void
+void
 hk_get_device_extensions(const struct agx_device *dev,
                          const struct hk_instance *instance,
                          struct vk_device_extension_table *ext)
@@ -332,6 +333,8 @@ hk_get_device_extensions(const struct agx_device *dev,
        * spilling graphics shaders (agx_has_descriptor_buffer). */
       .EXT_descriptor_buffer = agx_has_descriptor_buffer(dev),
       .EXT_descriptor_indexing = true,
+      .EXT_device_generated_commands = true,
+      .EXT_discard_rectangles = true,
 #ifdef VK_USE_PLATFORM_DISPLAY_KHR
       .EXT_display_control = false,
 #endif
@@ -341,9 +344,7 @@ hk_get_device_extensions(const struct agx_device *dev,
       .EXT_extended_dynamic_state3 = true,
       .EXT_external_memory_dma_buf = true,
       .EXT_external_memory_host = agx_has_host_import(dev),
-      .EXT_fragment_shader_interlock =
-         !agx_chip_hal300_path(dev->chip) || agx_chip_g17_m5(dev->chip) ||
-         agx_chip_is_agx3d(dev->chip),
+      .EXT_fragment_shader_interlock = true,
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = true,
@@ -440,7 +441,7 @@ hk_get_device_extensions(const struct agx_device *dev,
    };
 }
 
-static void
+void
 hk_get_device_features(
    const struct agx_device *dev, const struct hk_instance *instance,
    const struct vk_device_extension_table *supported_extensions,
@@ -589,6 +590,10 @@ hk_get_device_features(
       .cooperativeMatrixPerElementOperationsNV = supported_extensions->NV_cooperative_matrix2,
       .cooperativeMatrixTensorAddressing = supported_extensions->NV_cooperative_matrix2,
       .cooperativeMatrixBlockLoads = supported_extensions->NV_cooperative_matrix2,
+
+      /* VK_NV_cooperative_matrix_decode_vector */
+      .cooperativeMatrixDecodeVector =
+         supported_extensions->NV_cooperative_matrix_decode_vector,
 
       .shaderInt8 = true,
       .descriptorIndexing = true,
@@ -794,7 +799,11 @@ hk_get_device_features(
        * Video is not supported, so the video half stays false.
        */
       .unifiedImageLayouts = supported_extensions->KHR_unified_image_layouts,
-      .unifiedImageLayoutsVideo = false,
+      .unifiedImageLayoutsVideo = supported_extensions->KHR_unified_image_layouts &&
+                                  supported_extensions->KHR_video_queue,
+
+      /* VK_KHR_video_maintenance1 */
+      .videoMaintenance1 = supported_extensions->KHR_video_maintenance1,
 
       /* VK_KHR_vertex_attribute_divisor */
       .vertexAttributeInstanceRateDivisor = true,
@@ -878,6 +887,10 @@ hk_get_device_features(
       .descriptorBufferPushDescriptors =
          supported_extensions->EXT_descriptor_buffer,
 
+      /* VK_EXT_device_generated_commands */
+      .deviceGeneratedCommands = true,
+      .dynamicGeneratedPipelineLayout = true,
+
       /* VK_EXT_dynamic_rendering_unused_attachments */
       .dynamicRenderingUnusedAttachments = true,
 
@@ -905,7 +918,8 @@ hk_get_device_features(
       .extendedDynamicState3ConservativeRasterizationMode = true,
       .extendedDynamicState3ExtraPrimitiveOverestimationSize = false,
       .extendedDynamicState3DepthClipEnable = true,
-      .extendedDynamicState3SampleLocationsEnable = true,
+      .extendedDynamicState3SampleLocationsEnable =
+         supported_extensions->EXT_sample_locations,
       .extendedDynamicState3ColorBlendAdvanced =
          supported_extensions->EXT_blend_operation_advanced,
       .extendedDynamicState3ProvokingVertexMode = true,
@@ -1255,6 +1269,23 @@ hk_supported_shader_stages(const struct vk_features *features)
     * operations like any other compute code. */
    if (features->rayTracingPipeline)
       stages |= HK_RAY_TRACING_STAGES;
+
+   return stages;
+}
+
+/* Stages of the shaders that generated commands can run: every draw and
+ * dispatch goes through the ordinary indirect paths. Both mesh stages come
+ * together, as a mesh draw token launches whichever of them are bound, and a
+ * device without task shaders has none to bind. */
+static VkShaderStageFlags
+hk_generated_commands_stages(const struct vk_features *features)
+{
+   VkShaderStageFlags stages =
+      hk_supported_shader_stages(features) &
+      (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT);
+
+   if (features->meshShader)
+      stages |= VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT;
 
    return stages;
 }
@@ -1795,6 +1826,9 @@ hk_get_device_properties(const struct agx_device *dev,
       /* VK_EXT_custom_border_color */
       .maxCustomBorderColorSamplers = 1 << 20,
 
+      /* VK_EXT_discard_rectangles */
+      .maxDiscardRectangles = MESA_VK_MAX_DISCARD_RECTANGLES,
+
       /* VK_EXT_descriptor_buffer. A descriptor-buffer set is the same memory
        * a descriptor pool hands out, so every size is the binding stride of
        * that type, and set offsets keep every record as aligned as pool sets
@@ -1812,7 +1846,12 @@ hk_get_device_properties(const struct agx_device *dev,
       .maxResourceDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
       .maxSamplerDescriptorBufferBindings = HK_MAX_DESCRIPTOR_BUFFERS,
       .maxEmbeddedImmutableSamplerBindings = HK_MAX_DESCRIPTOR_BUFFERS,
-      .maxEmbeddedImmutableSamplers = 2032,
+      /* VK_EXT_descriptor_buffer requires maxEmbeddedImmutableSamplers >= 2032.
+       * AGX2 has 1024 hardware sampler slots and relies on packed-key sampler
+       * deduplication (matching maxSamplerAllocationCount), while AGX3/HAL300
+       * expose their full usable sampler heap capacity (2047 / 4095). */
+      .maxEmbeddedImmutableSamplers =
+         MAX2(2032u, hk_sampler_heap_usable_capacity(dev->chip)),
       /* Capture/replay: memory, buffers and images keep their addresses, an
        * image view its heap textures and a sampler its heap samplers. An
        * acceleration structure descriptor is its buffer's address. */
@@ -1861,6 +1900,23 @@ hk_get_device_properties(const struct agx_device *dev,
          dev->main_heap_size + dev->extra_heap_size,
       .descriptorBufferAddressSpaceSize =
          dev->main_heap_size + dev->extra_heap_size,
+
+      /* VK_EXT_device_generated_commands */
+      .maxIndirectPipelineCount = 4096,
+      .maxIndirectShaderObjectCount = 0,
+      .maxIndirectSequenceCount = HK_DGC_MAX_SEQUENCES,
+      .maxIndirectCommandsTokenCount = HK_DGC_MAX_TOKENS,
+      .maxIndirectCommandsTokenOffset = HK_DGC_MAX_TOKEN_OFFSET,
+      .maxIndirectCommandsIndirectStride = HK_DGC_MAX_STRIDE,
+      .supportedIndirectCommandsInputModes =
+         VK_INDIRECT_COMMANDS_INPUT_MODE_VULKAN_INDEX_BUFFER_EXT |
+         VK_INDIRECT_COMMANDS_INPUT_MODE_DXGI_INDEX_BUFFER_EXT,
+      .supportedIndirectCommandsShaderStages =
+         hk_generated_commands_stages(features),
+      .supportedIndirectCommandsShaderStagesPipelineBinding = 0,
+      .supportedIndirectCommandsShaderStagesShaderBinding = 0,
+      .deviceGeneratedCommandsTransformFeedback = false,
+      .deviceGeneratedCommandsMultiDrawIndirectCount = false,
 
       /* VK_EXT_extended_dynamic_state3 */
       .dynamicPrimitiveTopologyUnrestricted = true,
@@ -2124,9 +2180,10 @@ uint64_t
 hk_codegen_env_hash(void)
 {
    static const char *const runtime_only[] = {
-      "TRACE", "DUMP", "_LOG", "PERF", "VERBOSE", "DEBUG_OBJECT", "SLOW_DRAW",
-      "DISK_CACHE_ID", "LAZY_GENERIC", "FORCE_GENERIC", "BIND_PREDICT",
-      "VARIANT_TRACE", "SLOW_SUBMIT", "PROLOG_DISK_CACHE", "FRAME_ANATOMY",
+      "TRACE", "DUMP", "_LOG", "_STATS", "PERF", "VERBOSE", "DEBUG_OBJECT",
+      "SLOW_DRAW", "DISK_CACHE_ID", "LAZY_GENERIC", "FORCE_GENERIC",
+      "BIND_PREDICT", "VARIANT_TRACE", "SLOW_SUBMIT", "PROLOG_DISK_CACHE",
+      "FRAME_ANATOMY",
    };
    const char *list[512];
    unsigned n = 0;
@@ -2246,25 +2303,12 @@ hk_hint_remember(struct hk_physical_device *pdev, const char *hint,
 
 /* Entries stay valid across driver builds. Rename a hint when the bits of its
  * mask change meaning or when it used to be recorded too eagerly. */
-static const char hk_border_hint[] = "border";
 static const char hk_min_lod_hint[] = "min_lod";
 static const char hk_sparse_bda_hint[] = "sparse_bda";
 static const char hk_lod_bias_hint[] = "lod_bias";
 /* Was "long_texel", whose bit 0 stood for a long view of any type. */
 static const char hk_long_texel_hint[] = "long_texel_types";
-
-void
-hk_border_emulation_recall(struct hk_physical_device *pdev)
-{
-   if (hk_hint_recall(pdev, hk_border_hint, 1))
-      p_atomic_set(&pdev->border_emulation, 1);
-}
-
-void
-hk_border_emulation_remember(struct hk_physical_device *pdev)
-{
-   hk_hint_remember(pdev, hk_border_hint, 1);
-}
+static const char hk_store_window_hint[] = "store_window";
 
 void
 hk_min_lod_emulation_recall(struct hk_physical_device *pdev)
@@ -2329,6 +2373,35 @@ hk_long_texel_buffer_remember(struct hk_physical_device *pdev)
                        HK_LONG_TEXEL_MASK);
 }
 
+void
+hk_store_window_recall(struct hk_physical_device *pdev)
+{
+   const uint32_t mask =
+      hk_hint_recall(pdev, hk_store_window_hint, HK_STORE_WINDOW_MASK);
+   if (mask)
+      __atomic_fetch_or(&pdev->store_window, mask, __ATOMIC_RELEASE);
+}
+
+void
+hk_store_window_remember(struct hk_physical_device *pdev)
+{
+   hk_hint_remember(pdev, hk_store_window_hint,
+                    p_atomic_read(&pdev->store_window) &
+                       HK_STORE_WINDOW_MASK);
+}
+
+void
+hk_note_store_window(struct hk_physical_device *pdev, uint32_t bits)
+{
+   bits &= HK_STORE_WINDOW_MASK;
+   if (!bits || (p_atomic_read(&pdev->store_window) & bits) == bits)
+      return;
+   const uint32_t prev =
+      __atomic_fetch_or(&pdev->store_window, bits, __ATOMIC_ACQ_REL);
+   if ((prev & bits) != bits)
+      hk_store_window_remember(pdev);
+}
+
 static void
 hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
 {
@@ -2381,11 +2454,11 @@ hk_physical_device_init_pipeline_cache(struct hk_physical_device *pdev)
     * evict shaders. */
    pdev->hints_disk_cache = disk_cache_create_with_default_size(
       renderer, "hk-hints-v1", env_hash, max_size);
-   hk_border_emulation_recall(pdev);
    hk_min_lod_emulation_recall(pdev);
    hk_sparse_bda_residency_recall(pdev);
    hk_lod_bias_emulation_recall(pdev);
    hk_long_texel_buffer_recall(pdev);
+   hk_store_window_recall(pdev);
 #endif
 }
 
@@ -2639,8 +2712,16 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
    vk_physical_device_dispatch_table_from_entrypoints(
       &dispatch_table, &wsi_physical_device_entrypoints, false);
 
+   hk_video_v4l2_probe(NULL, &pdev->video_encode);
+
    struct vk_device_extension_table supported_extensions;
    hk_get_device_extensions(&pdev->dev, instance, &supported_extensions);
+   if (pdev->video_encode.supported) {
+      supported_extensions.KHR_video_queue = true;
+      supported_extensions.KHR_video_encode_queue = true;
+      supported_extensions.KHR_video_encode_h265 = true;
+      supported_extensions.KHR_video_maintenance1 = true;
+   }
    if (hk_gen1_as_only_enabled(&pdev->dev)) {
       supported_extensions.KHR_acceleration_structure = true;
       supported_extensions.KHR_deferred_host_operations = true;
@@ -2697,6 +2778,8 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
     * hardware-verified. */
    supported_extensions.NV_cooperative_matrix2 =
       m5_cmat || agx_chip_is_agx3d(pdev->dev.chip);
+   supported_extensions.NV_cooperative_matrix_decode_vector =
+      supported_extensions.NV_cooperative_matrix2;
 
    supported_extensions.EXT_mesh_shader = agx_chip_g17_m5(pdev->dev.chip) &&
       (pdev->dev.params.features & DRM_ASAHI_FEATURE_RENDER_RESOURCES_V2);
@@ -2898,13 +2981,24 @@ hk_create_drm_physical_device(struct vk_instance *_instance,
     * queues. */
    if ((pdev->dev.params.features & DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES) &&
        !(pdev->dev.debug & AGX_DBG_1QUEUE)) {
+      /* Sparse binds use the same VM and queue maintenance path on every
+       * family. Let copy queues bind directly instead of serializing through
+       * a shared graphics queue while waiting for their input semaphores.
+       */
+      const VkQueueFlags sparse = queue_flags & VK_QUEUE_SPARSE_BINDING_BIT;
       pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
-         .queue_flags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT,
+         .queue_flags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT | sparse,
          .queue_count = queue_count,
       };
       pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
-         .queue_flags = VK_QUEUE_TRANSFER_BIT,
+         .queue_flags = VK_QUEUE_TRANSFER_BIT | sparse,
          .queue_count = queue_count,
+      };
+   }
+   if (pdev->video_encode.supported) {
+      pdev->queue_families[pdev->queue_family_count++] = (struct hk_queue_family){
+         .queue_flags = VK_QUEUE_VIDEO_ENCODE_BIT_KHR,
+         .queue_count = 1,
       };
    }
    assert(pdev->queue_family_count <= ARRAY_SIZE(pdev->queue_families));
@@ -2996,18 +3090,32 @@ hk_physical_device_destroy(struct vk_physical_device *vk_pdev)
  */
 static bool
 hk_budget_available(struct hk_physical_device *pdev, uint64_t reserve,
-                    uint64_t *available)
+                    uint64_t used, uint64_t *available)
 {
-   /* Bound staleness to half a millisecond, well below a frame even at
-    * 120 Hz. Allow a full extra reserve of headroom on the reuse path.
+   /* Tier sample reuse by remaining headroom above reserve while invalidating
+    * early whenever this process's heap usage grows significantly:
+    *  - Ample margin (>= reserve above reserve, i.e. >= 2 * reserve): 50 ms
+    *  - Moderate margin (>= reserve / 4 above reserve, e.g. 8 GiB hosts with
+    *    1.25-2 GiB free): 10 ms
+    *  - Tight / swap-backed pressure below reserve / 4 physical margin: live
     */
-   const int64_t lifetime_ns = 500 * 1000;
+   const int64_t ample_ttl_ns = INT64_C(50) * 1000 * 1000;
+   const int64_t moderate_ttl_ns = INT64_C(10) * 1000 * 1000;
+   const uint64_t ample_max_delta = UINT64_C(64) << 20;
+   const uint64_t moderate_max_delta = UINT64_C(32) << 20;
+
    simple_mtx_lock(&pdev->budget_sample.lock);
    const int64_t now = os_time_get_nano();
    const int64_t then = pdev->budget_sample.when_ns;
+   const int64_t ttl_ns = pdev->budget_sample.ttl_ns;
+   const uint64_t used_at_sample = pdev->budget_sample.used_at_sample;
+   const uint64_t invalidate_delta = pdev->budget_sample.invalidate_delta;
+   const bool usage_within_delta =
+      used <= used_at_sample || used - used_at_sample < invalidate_delta;
+
    bool ok = true;
-   if (then > 0 && now >= then && now - then < lifetime_ns &&
-       pdev->budget_sample.available / 2 > reserve) {
+   if (then > 0 && ttl_ns > 0 && now >= then && now - then < ttl_ns &&
+       usage_within_delta) {
       *available = pdev->budget_sample.available;
    } else {
       uint64_t avail_ram = 0;
@@ -3035,9 +3143,29 @@ hk_budget_available(struct hk_physical_device *pdev, uint64_t reserve,
             }
          }
       }
-      /* Only reuse cached samples when physical RAM itself has ample margin
-       * above the reserve, so swap-backed or near-floor pressure stays live. */
-      pdev->budget_sample.when_ns = (ok && avail_ram / 2 > reserve) ? now : 0;
+
+      /* Bound the reuse tier by the smaller of physical RAM margin and
+       * effective (swap/cgroup-clamped) margin so swap-backed or near-floor
+       * pressure stays live. */
+      int64_t next_ttl_ns = 0;
+      uint64_t next_delta = 0;
+      if (ok && avail_ram > reserve && *available > reserve) {
+         const uint64_t phys_margin = avail_ram - reserve;
+         const uint64_t eff_margin = *available - reserve;
+         const uint64_t min_margin = MIN2(phys_margin, eff_margin);
+         if (min_margin >= reserve) {
+            next_ttl_ns = ample_ttl_ns;
+            next_delta = MIN2(min_margin / 4, ample_max_delta);
+         } else if (min_margin >= reserve / 4) {
+            next_ttl_ns = moderate_ttl_ns;
+            next_delta = MIN2(min_margin / 4, moderate_max_delta);
+         }
+      }
+
+      pdev->budget_sample.when_ns = next_ttl_ns > 0 ? now : 0;
+      pdev->budget_sample.ttl_ns = next_ttl_ns;
+      pdev->budget_sample.used_at_sample = used;
+      pdev->budget_sample.invalidate_delta = next_delta;
       if (ok)
          pdev->budget_sample.available = *available;
    }
@@ -3099,7 +3227,7 @@ hk_GetPhysicalDeviceMemoryProperties2(
             uint64_t budget = allocated;
             const uint64_t reserve = hk_memory_reserve();
             uint64_t available;
-            if (hk_budget_available(pdev, reserve, &available)) {
+            if (hk_budget_available(pdev, reserve, used, &available)) {
                if (available < reserve) {
                   budget = used - MIN2(used, reserve - available);
                } else {
@@ -3150,16 +3278,37 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
    VK_OUTARRAY_MAKE_TYPED(VkQueueFamilyProperties2, out, pQueueFamilyProperties,
                           pQueueFamilyPropertyCount);
 
+   uint32_t non_video_mask = 0;
+   for (uint8_t i = 0; i < pdev->queue_family_count; i++) {
+      if (!(pdev->queue_families[i].queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR))
+         non_video_mask |= BITFIELD_BIT(i);
+   }
+
    for (uint8_t i = 0; i < pdev->queue_family_count; i++) {
       const struct hk_queue_family *queue_family = &pdev->queue_families[i];
+      const bool is_video =
+         (queue_family->queue_flags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR) != 0;
 
       vk_outarray_append_typed(VkQueueFamilyProperties2, &out, p)
       {
          p->queueFamilyProperties.queueFlags = queue_family->queue_flags;
          p->queueFamilyProperties.queueCount = queue_family->queue_count;
-         p->queueFamilyProperties.timestampValidBits = 64;
+         p->queueFamilyProperties.timestampValidBits = is_video ? 0 : 64;
          p->queueFamilyProperties.minImageTransferGranularity =
             (VkExtent3D){1, 1, 1};
+
+         VkQueueFamilyVideoPropertiesKHR *video = vk_find_struct(
+            p->pNext, QUEUE_FAMILY_VIDEO_PROPERTIES_KHR);
+         if (video) {
+            video->videoCodecOperations =
+               is_video ? VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR : 0;
+         }
+
+         VkQueueFamilyQueryResultStatusPropertiesKHR *qrs = vk_find_struct(
+            p->pNext, QUEUE_FAMILY_QUERY_RESULT_STATUS_PROPERTIES_KHR);
+         if (qrs) {
+            qrs->queryResultStatusSupport = is_video ? VK_TRUE : VK_FALSE;
+         }
 
          VkQueueFamilyGlobalPriorityPropertiesKHR *prio = vk_find_struct(
             p->pNext, QUEUE_FAMILY_GLOBAL_PRIORITY_PROPERTIES_KHR);
@@ -3178,12 +3327,12 @@ hk_GetPhysicalDeviceQueueFamilyProperties2(
          VkQueueFamilyOwnershipTransferPropertiesKHR *transfer = vk_find_struct(
             p->pNext, QUEUE_FAMILY_OWNERSHIP_TRANSFER_PROPERTIES_KHR);
          if (transfer) {
-            /* All exposed queue families share identical kernel queues and
+            /* All exposed GPU queue families share identical kernel queues and
              * optimal image layouts (both compressed and uncompressed), so
-             * any optimal image can be accessed across every exposed family
+             * any optimal image can be accessed across every GPU family
              * without a queue family ownership transfer. */
             transfer->optimalImageTransferToQueueFamilies =
-               BITFIELD_MASK(pdev->queue_family_count);
+               is_video ? 0 : non_video_mask;
          }
       }
    }

@@ -42,11 +42,12 @@ class HoistLoads : public testing::Test {
 };
 
 static agx_index
-load(agx_builder *b, agx_index off, bool coherent)
+load(agx_builder *b, agx_index off, bool coherent, bool can_reorder = false)
 {
    agx_index v = agx_temp(b->shader, AGX_SIZE_32);
-   agx_device_load_to(b, v, agx_uniform(0, AGX_SIZE_64), off, AGX_FORMAT_I32, 1,
-                      0, coherent);
+   agx_instr *I = agx_device_load_to(b, v, agx_uniform(0, AGX_SIZE_64), off,
+                                     AGX_FORMAT_I32, 1, 0, coherent);
+   I->memory_can_reorder = can_reorder;
    return v;
 }
 
@@ -58,13 +59,13 @@ TEST_F(HoistLoads, AboveAluAndThreadgroupBarrier)
          agx_index off = agx_mov_imm(b, AGX_SIZE_32, 4);
          agx_index y = agx_fadd(b, x, x);
          agx_threadgroup_barrier(b);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_unit_test(b, v);
          agx_unit_test(b, y);
       },
       {
          agx_index off = agx_mov_imm(b, AGX_SIZE_32, 4);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
          agx_index y = agx_fadd(b, x, x);
          agx_threadgroup_barrier(b);
@@ -82,14 +83,14 @@ TEST_F(HoistLoads, HoistsPureAddrProducerChain)
          agx_index y = agx_fadd(b, x, x);
          agx_threadgroup_barrier(b);
          agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_unit_test(b, v);
          agx_unit_test(b, y);
       },
       {
          agx_index base = agx_mov_imm(b, AGX_SIZE_32, 0x100);
          agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
          agx_index y = agx_fadd(b, x, x);
          agx_threadgroup_barrier(b);
@@ -221,30 +222,39 @@ TEST_F(HoistLoads, CoherentLoadStays)
    });
 }
 
-TEST_F(HoistLoads, ComputeSyncCrossesThreadgroupBarrierStopsAtMemoryBarrier)
+TEST_F(HoistLoads, ReadOnlyLoadCrossesThreadgroupBarrierStopsAtMemoryBarrier)
 {
-   /* In compute shaders, threadgroup_barrier synchronizes threadgroup/shared
-    * execution only (not global device memory), so an independent non-coherent
-    * device_load may hoist across it. A preceding memory_barrier orders global
-    * memory and must stop the load from crossing past the memory boundary.
-    */
+   /* Nothing writes this memory, so the rendezvous does not order the load. */
    CASE(
       {
          agx_index base = agx_mov_imm(b, AGX_SIZE_32, 0x100);
          agx_memory_barrier(b);
          agx_threadgroup_barrier(b);
          agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_unit_test(b, v);
       },
       {
          agx_index base = agx_mov_imm(b, AGX_SIZE_32, 0x100);
          agx_memory_barrier(b);
          agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
-         agx_index v = load(b, off, false);
+         agx_index v = load(b, off, false, true);
          agx_threadgroup_barrier(b);
          agx_unit_test(b, v);
       });
+}
+
+TEST_F(HoistLoads, WritableLoadStaysBehindThreadgroupBarrier)
+{
+   /* Another invocation may store this memory before it arrives at the
+    * threadgroup_barrier, so the load must not be issued before it. */
+   NEGCASE({
+      agx_index off = agx_mov_imm(b, AGX_SIZE_32, 4);
+      agx_memory_barrier(b);
+      agx_threadgroup_barrier(b);
+      agx_index v = load(b, off, false);
+      agx_unit_test(b, v);
+   });
 }
 
 /* M5 vertex and fragment programs run the hoist with an AGX3 key. */
@@ -589,16 +599,30 @@ TEST_F(HoistLoads, NotAboveDerivative)
    });
 }
 
-TEST_F(HoistLoads, NotAboveVertexOutput)
+TEST_F(HoistLoads, AboveVertexOutput)
 {
-   NEGCASE({
-      b->shader->key = &m5_key;
-      agx_index off = agx_mov_imm(b, AGX_SIZE_32, 4);
-      agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0x3f800000);
-      agx_st_vary(b, agx_immediate(4), x);
-      agx_index v = load(b, off, false);
-      agx_unit_test(b, v);
-   });
+   /* ST_VARY writes only to dedicated UVS vertex-output storage and cannot
+    * alias global/texture/local memory, so non-coherent loads and their pure
+    * address chains may hoist across it. */
+   CASE(
+      {
+         b->shader->key = &m5_key;
+         agx_index base = agx_mov_imm(b, AGX_SIZE_32, 0x100);
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0x3f800000);
+         agx_st_vary(b, agx_immediate(4), x);
+         agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
+         agx_index v = load(b, off, false);
+         agx_unit_test(b, v);
+      },
+      {
+         b->shader->key = &m5_key;
+         agx_index base = agx_mov_imm(b, AGX_SIZE_32, 0x100);
+         agx_index off = agx_iadd(b, base, agx_immediate(4), 0);
+         agx_index v = load(b, off, false);
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0x3f800000);
+         agx_st_vary(b, agx_immediate(4), x);
+         agx_unit_test(b, v);
+      });
 }
 
 TEST_F(HoistLoads, NotAboveStoreToOtherBase)
@@ -952,7 +976,10 @@ compile_agx3_chained_loads(enum agx_chip chip, mesa_shader_stage stage,
       nir_store_global(&b, acc, nir_iadd(&b, out, nir_u2u64(&b, nir_imul_imm(&b, idx, 16))));
    nir_intrinsic_set_align(store, 16, 0);
 
-   agx_preprocess_nir_m5(b.shader);
+   if (agx_chip_is_agx2(chip))
+      agx_preprocess_nir(b.shader);
+   else
+      agx_preprocess_nir_m5(b.shader);
 
    agx_shader_key key = {};
    agx_device_key_set_target(&key.dev, chip);
@@ -1380,15 +1407,16 @@ TEST_F(HoistLoads, Agx3VertexTrialReusesKilledSplitOnly)
    key.is_helper = true;
    EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
    key.is_helper = false;
-   agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
-   EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
    agx_device_key_set_target(&key.dev, AGX_CHIP_G13G);
    EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
 
-   /* AGX3B queues the same vertex split trial, so it needs the same credit. */
-   agx_device_key_set_target(&key.dev, AGX_CHIP_G17P);
-   EXPECT_TRUE(agx_trial_coalesces_split(ctx, split));
-   EXPECT_EQ(agx_calc_register_demand(ctx, false) + 4, normal);
+   /* AGX3B and AGX3D (G18G) queue the same vertex split trial, so they need
+    * the same coalescing credit. */
+   for (enum agx_chip chip : {AGX_CHIP_G17P, AGX_CHIP_G18G}) {
+      agx_device_key_set_target(&key.dev, chip);
+      EXPECT_TRUE(agx_trial_coalesces_split(ctx, split));
+      EXPECT_EQ(agx_calc_register_demand(ctx, false) + 4, normal);
+   }
    ctx->compute_split_remat = false;
    EXPECT_FALSE(agx_trial_coalesces_split(ctx, split));
 }
@@ -2603,6 +2631,78 @@ TEST_F(HoistLoads, Agx3CPerBlockRaCapPreservesNonPeakHoistingAboveCap)
    agx_validate(cb->shader, "agx3c uncapped hoist control");
 }
 
+TEST_F(HoistLoads, FragSinkRetryBetter)
+{
+   agx_shader_info base = {};
+   base.nr_gprs = 192;
+   base.scratch_size = 40;
+   base.stats.spills = base.stats.fills = 10;
+   base.stats.native = 2400;
+
+   EXPECT_FALSE(agx_frag_sink_retry_better(&base, &base));
+
+   /* Ten spills and fills less may cost four instructions each */
+   agx_shader_info cand = base;
+   cand.stats.spills = cand.stats.fills = 5;
+   cand.scratch_size = 20;
+   cand.stats.native = 2440;
+   EXPECT_TRUE(agx_frag_sink_retry_better(&base, &cand));
+   cand.stats.native = 2441;
+   EXPECT_FALSE(agx_frag_sink_retry_better(&base, &cand));
+
+   /* More threads win at any length, and fewer never do */
+   cand.nr_gprs = 160;
+   EXPECT_TRUE(agx_frag_sink_retry_better(&base, &cand));
+   cand.nr_gprs = 256;
+   cand.stats.native = 2000;
+   EXPECT_FALSE(agx_frag_sink_retry_better(&base, &cand));
+
+   /* The same spills in a smaller frame */
+   cand = base;
+   cand.scratch_size = 36;
+   EXPECT_TRUE(agx_frag_sink_retry_better(&base, &cand));
+}
+
+TEST_F(HoistLoads, SameSpillsButShorter)
+{
+   agx_shader_info base = {};
+   base.nr_gprs = 192;
+   base.device_loads = 20;
+   base.scratch_size = 8;
+   base.stats.spills = base.stats.fills = 2;
+   base.stats.carriers = 1;
+   base.stats.cf_drains = 1;
+   base.stats.instrs = 2300;
+   base.stats.native = 2400;
+
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &base));
+
+   agx_shader_info shorter = base;
+   shorter.stats.instrs = 2290;
+   shorter.stats.native = 2390;
+   EXPECT_TRUE(agx_same_spills_but_shorter(&base, &shorter));
+
+   /* A wait costs four instructions */
+   agx_shader_info cand = shorter;
+   cand.stats.carriers += 2;
+   EXPECT_TRUE(agx_same_spills_but_shorter(&base, &cand));
+   cand.stats.carriers++;
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &cand));
+
+   cand = shorter;
+   cand.stats.fills++;
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &cand));
+   cand = shorter;
+   cand.nr_gprs++;
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &cand));
+   cand = shorter;
+   cand.device_loads++;
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &cand));
+   cand = shorter;
+   cand.stats.loop_cf_drains++;
+   EXPECT_FALSE(agx_same_spills_but_shorter(&base, &cand));
+}
+
 TEST_F(HoistLoads, Agx3CFragSinkRescuedTieBetter)
 {
    agx_shader_info base = {};
@@ -3082,12 +3182,14 @@ TEST_F(HoistLoads, Agx3BComputeSpillRaCapHoist)
 TEST_F(HoistLoads, Agx2SpillingComputeRetriesWithPressureSchedule)
 {
    /* Build a 1024-thread workgroup AGX2 (G15S) compute shader (104-half file
-    * limit) that keeps 9 vec4 accumulators live across a series of global
-    * loads + SFU math. On the default AGX2 compute pass (no pressure schedule,
-    * agx_hoist_loads enabled), hoisting loads pushes live pressure past 104
-    * halves and forces spills. The AGX2 compute spill-retry re-runs from the
-    * pre-ILP snapshot with agx_pressure_schedule() enabled and load hoisting
-    * disabled, strictly reducing spills without regressing occupancy. */
+    * limit) that keeps 10 vec4 accumulators live across a series of global
+    * loads + SFU math (10 vec4s = 80 halves, matching the 104-half usable file
+    * after AGX2 spill-prefix reclamation). On the default AGX2 compute pass (no
+    * pressure schedule, agx_hoist_loads enabled), hoisting loads pushes live
+    * pressure past 104 halves and forces spills. The AGX2 compute spill-retry
+    * re-runs from the pre-ILP snapshot with agx_pressure_schedule() enabled and
+    * load hoisting disabled, strictly reducing spills without regressing
+    * occupancy. */
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, &agx_nir_options,
       "agx2_spilling_compute_pressure_retry");
@@ -3101,7 +3203,7 @@ TEST_F(HoistLoads, Agx2SpillingComputeRetriesWithPressureSchedule)
    nir_def *lane_off = nir_u2u64(&b, nir_imul_imm(&b, gid, 4096));
    nir_def *row_base = nir_iadd(&b, in_base, lane_off);
 
-   constexpr unsigned A = 9;
+   constexpr unsigned A = 10;
    nir_def *acc[A];
    for (unsigned a = 0; a < A; ++a) {
       nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)a * 16);
@@ -3190,13 +3292,18 @@ TEST_F(HoistLoads, Agx2NonSpillingComputeOccupancyLiftWithPressureSchedule)
       nir_intrinsic_set_align(nir_def_as_intrinsic(acc[a]), 16, 0);
    }
 
-   for (unsigned step = 0; step < 12; ++step) {
-      nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)(A + step) * 16);
-      nir_def *ld = nir_load_global(&b, 4, 32, addr);
-      nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 16, 0);
-      nir_def *t =
-         nir_fexp2(&b, nir_fmul(&b, ld, nir_imm_float(&b, 1.0f + 0.03f * step)));
-      for (unsigned r = 0; r < 2; ++r) {
+   for (unsigned step = 0; step < 6; ++step) {
+      nir_def *t = NULL;
+      for (unsigned k = 0; k < 4; ++k) {
+         unsigned idx = step * 4 + k;
+         nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)(A + idx) * 16);
+         nir_def *ld = nir_load_global(&b, 4, 32, addr);
+         nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 16, 0);
+         nir_def *u = nir_fexp2(
+            &b, nir_fmul(&b, ld, nir_imm_float(&b, 1.0f + 0.03f * idx)));
+         t = t ? nir_fadd(&b, t, u) : u;
+      }
+      for (unsigned r = 0; r < 4; ++r) {
          for (unsigned a = 0; a < A; ++a) {
             acc[a] = nir_ffma(&b, t, nir_imm_float(&b, 0.5f + 0.05f * a), acc[a]);
          }
@@ -3204,10 +3311,10 @@ TEST_F(HoistLoads, Agx2NonSpillingComputeOccupancyLiftWithPressureSchedule)
       }
    }
 
+   nir_def *out_row = nir_imul_imm(&b, gid, A * 16);
    for (unsigned a = 0; a < A; ++a) {
-      nir_def *dst = nir_iadd(
-         &b, out_base,
-         nir_u2u64(&b, nir_iadd_imm(&b, nir_imul_imm(&b, gid, A * 16), a * 16)));
+      nir_def *dst =
+         nir_iadd(&b, out_base, nir_u2u64(&b, nir_iadd_imm(&b, out_row, a * 16)));
       nir_intrinsic_instr *store = nir_store_global(&b, acc[a], dst);
       nir_intrinsic_set_align(store, 16, 0);
    }
@@ -3270,9 +3377,11 @@ TEST_F(HoistLoads, Agx2NonSpillingLoadBoundComputeSkipsPressureRetry)
    nir_def *row_base =
       nir_iadd(&b, in_base, nir_u2u64(&b, nir_imul_imm(&b, gid, 4096)));
 
-   /* Hold 11 vec4 accumulators (88 halves) while streaming 16 independent vec4
-    * loads with just 1 fadd per load (low ALU-to-load ratio). */
-   constexpr unsigned A = 11;
+   /* Hold 17 vec4 accumulators (136 halves) while streaming 6 independent vec4
+    * loads with just 1 fadd per load (low ALU-to-load ratio) so pressure-first
+    * yields only a single-tier (+128 thread) jump below the +256 big_occ_jump
+    * override and the gate keeps the baseline hoisted schedule. */
+   constexpr unsigned A = 17;
    nir_def *acc[A];
    for (unsigned a = 0; a < A; ++a) {
       nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)a * 16);
@@ -3280,17 +3389,17 @@ TEST_F(HoistLoads, Agx2NonSpillingLoadBoundComputeSkipsPressureRetry)
       nir_intrinsic_set_align(nir_def_as_intrinsic(acc[a]), 16, 0);
    }
 
-   for (unsigned step = 0; step < 16; ++step) {
+   for (unsigned step = 0; step < 6; ++step) {
       nir_def *addr = nir_iadd_imm(&b, row_base, (uint64_t)(A + step) * 16);
       nir_def *ld = nir_load_global(&b, 4, 32, addr);
       nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 16, 0);
       acc[step % A] = nir_fadd(&b, acc[step % A], ld);
    }
 
+   nir_def *out_row = nir_imul_imm(&b, gid, A * 16);
    for (unsigned a = 0; a < A; ++a) {
-      nir_def *dst = nir_iadd(
-         &b, out_base,
-         nir_u2u64(&b, nir_iadd_imm(&b, nir_imul_imm(&b, gid, A * 16), a * 16)));
+      nir_def *dst =
+         nir_iadd(&b, out_base, nir_u2u64(&b, nir_iadd_imm(&b, out_row, a * 16)));
       nir_intrinsic_instr *store = nir_store_global(&b, acc[a], dst);
       nir_intrinsic_set_align(store, 16, 0);
    }
@@ -3508,8 +3617,7 @@ TEST_F(HoistLoads, FogKeepsTextureLoadsInReductionOrder)
       agx_instr *second = tap();
       agx_unit_test(b, agx_fadd(b, alu, second->dest[0]));
       ASSERT_TRUE(agx_hoist_loads(b->shader));
-      EXPECT_EQ(fog ? first->link.next : second->link.next,
-                fog ? &second->link : &first->link);
+      EXPECT_EQ(first->link.next, &second->link);
       ralloc_free(n.shader);
    }
 }
@@ -3758,4 +3866,834 @@ TEST_F(HoistLoads, G18gComputePerBlockRaCapHoistPreservesNonPeakHoisting)
 
    free(part.binary);
    ralloc_free(b.shader);
+}
+
+TEST_F(HoistLoads, Agx2HoistsExplicitLodTexAndCapsRaAndInFlight)
+{
+   /* 1. Explicit-LOD TEXTURE_SAMPLE hoists above ALU on AGX2 (G13G), while
+    *    AUTO_LOD stays in place. */
+   CASE(
+      {
+         b->shader->key = &agx2_key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = tex_sample(b, coords, AGX_LOD_MODE_LOD_MIN);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      },
+      {
+         b->shader->key = &agx2_key;
+         b->shader->stage = MESA_SHADER_FRAGMENT;
+         agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+         agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+         agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+         agx_instr *col = agx_collect_to(b, coords, 2);
+         col->src[0] = c0;
+         col->src[1] = c1;
+         agx_index v = tex_sample(b, coords, AGX_LOD_MODE_LOD_MIN);
+         agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+         agx_index y = agx_fadd(b, x, x);
+         agx_unit_test(b, v);
+         agx_unit_test(b, y);
+      });
+
+   NEGCASE({
+      b->shader->key = &agx2_key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0xcafe);
+      agx_index y = agx_fadd(b, x, x);
+      agx_index c0 = agx_mov_imm(b, AGX_SIZE_32, 1);
+      agx_index c1 = agx_mov_imm(b, AGX_SIZE_32, 2);
+      agx_index coords = agx_vec_temp(b->shader, AGX_SIZE_32, 2);
+      agx_instr *col = agx_collect_to(b, coords, 2);
+      col->src[0] = c0;
+      col->src[1] = c1;
+      agx_index v = tex_sample(b, coords, AGX_LOD_MODE_AUTO_LOD);
+      agx_unit_test(b, v);
+      agx_unit_test(b, y);
+   });
+
+   /* 2. RA-demand-capped hoisting on AGX2 caps the peak block while hoisting
+    *    the non-peak block. */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &agx2_key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->m5_hoist_ra_cap = 8;
+
+      agx_block *peak_blk = agx_start_block(b->shader);
+      agx_block *nonpeak_blk = agx_test_block(b->shader);
+      agx_block_add_successor(peak_blk, nonpeak_blk);
+
+      agx_index x0 = agx_mov_imm(b, 32, 1);
+      agx_index x1 = agx_mov_imm(b, 32, 2);
+      agx_index x2 = agx_mov_imm(b, 32, 3);
+      agx_index x3 = agx_mov_imm(b, 32, 4);
+      agx_index x4 = agx_mov_imm(b, 32, 5);
+      agx_index s0 = agx_fadd(b, x0, x1);
+      agx_index s1 = agx_fadd(b, x2, x3);
+      agx_index s2 = agx_fadd(b, s0, s1);
+      agx_index s3 = agx_fadd(b, s2, x4);
+      agx_index v0 = load(b, agx_immediate(0), false);
+      agx_unit_test(b, s3);
+      agx_unit_test(b, v0);
+
+      agx_builder nb =
+         agx_init_builder(b->shader, agx_after_block(nonpeak_blk));
+      agx_index y0 = agx_mov_imm(&nb, 32, 7);
+      agx_index v1 = load(&nb, agx_immediate(4), false);
+      agx_unit_test(&nb, y0);
+      agx_unit_test(&nb, v1);
+
+      EXPECT_TRUE(agx_hoist_loads(b->shader));
+
+      unsigned peak_pos = ~0u, nonpeak_pos = ~0u, idx = 0;
+      agx_foreach_instr_in_block(peak_blk, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            peak_pos = idx;
+         idx++;
+      }
+      idx = 0;
+      agx_foreach_instr_in_block(nonpeak_blk, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            nonpeak_pos = idx;
+         idx++;
+      }
+      EXPECT_GT(peak_pos, 0u);
+      EXPECT_EQ(nonpeak_pos, 0u);
+      agx_validate(b->shader, "agx2 per-block hoist ra cap");
+   }
+
+   /* 3. With AGX_HOIST_RA_CAP_TIER_SAFE on AGX2, hoisting 12 independent loads
+    *    bounds simultaneous in-flight async ops to <= 8 (AGX_MAX_PENDING). */
+   {
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &agx2_key;
+      b->shader->stage = MESA_SHADER_VERTEX;
+      b->shader->m5_hoist_ra_cap = AGX_HOIST_RA_CAP_TIER_SAFE;
+
+      agx_index acc = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 12; ++i) {
+         agx_index v = load(b, agx_immediate(i * 4), false);
+         acc = agx_fadd(b, acc, v);
+      }
+      agx_unit_test(b, acc);
+
+      EXPECT_TRUE(agx_hoist_loads(b->shader));
+      unsigned loads_before_first_fadd = 0;
+      agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+         if (I->op == AGX_OPCODE_FADD)
+            break;
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            loads_before_first_fadd++;
+      }
+      EXPECT_GT(loads_before_first_fadd, 1u);
+      EXPECT_LE(loads_before_first_fadd, 8u);
+      agx_validate(b->shader, "agx2 hoist async in-flight cap");
+   }
+
+   /* 4. End-to-end AGX2 (G13G) VS and FS compile of 20 chained vec4 loads
+    *    preserves full 1024-thread occupancy and zero spills/scratch. */
+   for (mesa_shader_stage stage : {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
+      SCOPED_TRACE(stage);
+      agx_shader_info info = {};
+      compile_agx3_chained_loads(AGX_CHIP_G13G, stage, 20, &info);
+      EXPECT_EQ(info.stats.spills, 0u);
+      EXPECT_EQ(info.stats.fills, 0u);
+      EXPECT_EQ(info.scratch_size, 0u);
+      EXPECT_EQ(agx_occupancy_for_register_count(info.nr_gprs).max_threads,
+                1024u);
+   }
+}
+
+TEST_F(HoistLoads, SubpeakOnlyRaCapSkipsPeakBlockAndHoistsSubpeakBlock)
+{
+   struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+   } cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G16G},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S},
+   };
+
+   for (const auto &c : cases) {
+      SCOPED_TRACE(agx_chip_name(c.chip));
+      agx_shader_key key = {};
+      key.dev.encoding = c.enc;
+      key.dev.chip = c.chip;
+
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->m5_hoist_ra_cap = 10u | AGX_HOIST_RA_CAP_SUBPEAK_ONLY;
+
+      agx_block *peak_blk = agx_start_block(b->shader);
+      agx_block *nonpeak_blk = agx_test_block(b->shader);
+      agx_block_add_successor(peak_blk, nonpeak_blk);
+
+      /* Peak block: 5 live 32-bit values + fadd chain = 12 halves > cap 10. */
+      agx_index x0 = agx_mov_imm(b, 32, 1);
+      agx_index x1 = agx_mov_imm(b, 32, 2);
+      agx_index x2 = agx_mov_imm(b, 32, 3);
+      agx_index x3 = agx_mov_imm(b, 32, 4);
+      agx_index x4 = agx_mov_imm(b, 32, 5);
+      agx_index s0 = agx_fadd(b, x0, x1);
+      agx_index s1 = agx_fadd(b, x2, x3);
+      agx_index s2 = agx_fadd(b, s0, s1);
+      agx_index s3 = agx_fadd(b, s2, x4);
+      agx_index v0 = load(b, agx_immediate(0), false);
+      agx_unit_test(b, s3);
+      agx_unit_test(b, v0);
+
+      unsigned orig_peak_pos = ~0u, idx = 0;
+      agx_foreach_instr_in_block(peak_blk, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            orig_peak_pos = idx;
+         idx++;
+      }
+
+      /* Sub-peak block: <= 6 halves <= cap 10. */
+      agx_builder nb =
+         agx_init_builder(b->shader, agx_after_block(nonpeak_blk));
+      agx_index y0 = agx_mov_imm(&nb, 32, 10);
+      agx_index y1 = agx_mov_imm(&nb, 32, 20);
+      agx_index t0 = agx_fadd(&nb, y0, y1);
+      agx_index t1 = agx_fadd(&nb, t0, y0);
+      agx_index t2 = agx_fadd(&nb, t1, y1);
+      agx_index v1 = load(&nb, agx_immediate(4), false);
+      agx_unit_test(&nb, t2);
+      agx_unit_test(&nb, v1);
+
+      EXPECT_TRUE(agx_hoist_loads(b->shader));
+
+      unsigned peak_pos = ~0u;
+      idx = 0;
+      agx_foreach_instr_in_block(peak_blk, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            peak_pos = idx;
+         idx++;
+      }
+      unsigned nonpeak_pos = ~0u;
+      idx = 0;
+      agx_foreach_instr_in_block(nonpeak_blk, I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            nonpeak_pos = idx;
+         idx++;
+      }
+      /* Peak block is skipped completely; sub-peak block hoists to pos 0. */
+      EXPECT_EQ(peak_pos, orig_peak_pos);
+      EXPECT_EQ(nonpeak_pos, 0u);
+      agx_validate(b->shader, "subpeak-only hoist ra cap");
+   }
+}
+
+/* On AGX3C, pure-memory looping compute kernels (zero texture operations, no
+ * ray traversal) whose ILP-scheduled baseline lands in the register cliff band
+ * (<= 192h or 193..252h) must NOT run agx3_compute_cliff_pf's PRESSURE_FIRST
+ * retry, which skips agx_ilp_schedule and serializes inner-loop device_load
+ * batches to chase an extra occupancy tier. */
+TEST_F(HoistLoads, Agx3cPureMemoryComputeLoopSkipsCliffPressureFirst)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options,
+      "agx3c_pure_mem_compute_loop_skip_cliff_pf");
+   b.shader->info.workgroup_size[0] = 128;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+   b.shader->info.shared_size = 512;
+
+   nir_def *gid = nir_channel(&b, nir_load_global_invocation_id(&b, 32), 0);
+   nir_def *lid = nir_channel(&b, nir_load_local_invocation_id(&b), 0);
+   nir_def *in_base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *out_base = nir_load_preamble(&b, 1, 64, .base = 4);
+   nir_def *iters = nir_load_preamble(&b, 1, 32, .base = 8);
+   nir_def *row_base =
+      nir_iadd(&b, in_base, nir_u2u64(&b, nir_imul_imm(&b, gid, 4096)));
+
+   constexpr unsigned A = 17;
+   nir_variable *acc_vars[A];
+   for (unsigned a = 0; a < A; ++a) {
+      acc_vars[a] = nir_local_variable_create(b.impl, glsl_vec4_type(), "acc");
+      nir_store_var(&b, acc_vars[a],
+                    nir_imm_vec4(&b, (float)a, 0.0f, 0.0f, 0.0f), 0xf);
+   }
+
+   nir_variable *iv = nir_local_variable_create(b.impl, glsl_uint_type(), "i");
+   nir_store_var(&b, iv, nir_imm_int(&b, 0), 1);
+
+   nir_push_loop(&b);
+   {
+      nir_def *i = nir_load_var(&b, iv);
+      nir_push_if(&b, nir_uge(&b, i, iters));
+      nir_jump(&b, nir_jump_break);
+      nir_pop_if(&b, NULL);
+
+      nir_def *step_base =
+         nir_iadd(&b, row_base, nir_u2u64(&b, nir_imul_imm(&b, i, 256)));
+      /* Batch 6 independent loads upfront in program order (matching tiled
+       * GEMM / Q8_0 kernels) so baseline keeps all 6 overlapped inside the
+       * loop (loop_mem_overlaps > 0) at ~208h (512 threads, inside the AGX3C
+       * cliff band), while agx3_compute_cliff_pf's PRESSURE_FIRST would
+       * serialize them down into <= 160h/184h. */
+      nir_def *vals[6];
+      for (unsigned k = 0; k < 6; ++k) {
+         nir_def *addr = nir_iadd_imm(&b, step_base, (uint64_t)(k + 1) * 16);
+         nir_def *ld = nir_load_global(&b, 4, 32, addr);
+         nir_intrinsic_set_align(nir_def_as_intrinsic(ld), 16, 0);
+         nir_intrinsic_set_access(nir_def_as_intrinsic(ld),
+                                  ACCESS_NON_WRITEABLE);
+         vals[k] = nir_fmax(&b, ld, nir_imm_float(&b, 0.0f));
+      }
+      for (unsigned k = 0; k < 6; ++k) {
+         for (unsigned j = 0; j < 3; ++j) {
+            unsigned a = k * 3 + j;
+            if (a >= A)
+               break;
+            nir_def *cur = nir_load_var(&b, acc_vars[a]);
+            /* Enough FMA work per group (> AGX_HOIST_WINDOW=64 across all
+             * groups) so PRESSURE_FIRST separates each load beyond the
+             * load-hoist window and collapses loop_mem_overlaps. */
+            for (unsigned r = 0; r < 4; ++r) {
+               nir_def *scale =
+                  nir_imm_float(&b, 1.0f + 0.0625f * (float)(j * 4 + r + 1));
+               cur = nir_ffma(&b, vals[k], scale, cur);
+            }
+            nir_store_var(&b, acc_vars[a], cur, 0xf);
+         }
+      }
+      nir_store_shared(&b, nir_channel(&b, nir_load_var(&b, acc_vars[0]), 0),
+                       nir_imul_imm(&b, lid, 4));
+      nir_store_var(&b, iv, nir_iadd_imm(&b, i, 1), 1);
+   }
+   nir_pop_loop(&b, NULL);
+
+   nir_def *out_row = nir_imul_imm(&b, gid, A * 16);
+   for (unsigned a = 0; a < A; ++a) {
+      nir_def *dst =
+         nir_iadd(&b, out_base, nir_u2u64(&b, nir_iadd_imm(&b, out_row, a * 16)));
+      nir_intrinsic_instr *store =
+         nir_store_global(&b, nir_load_var(&b, acc_vars[a]), dst);
+      nir_intrinsic_set_align(store, 16, 0);
+   }
+
+   agx_preprocess_nir(b.shader);
+
+   agx_shader_key key = {};
+   agx_device_key_set_target(&key.dev, AGX_CHIP_G17C);
+   key.no_preamble = true;
+   key.reserved_preamble = 12;
+   key.has_scratch = true;
+   key.optional_spills = true;
+
+   agx_shader_part opt = {};
+   ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &opt))
+      << agx_last_compile_refusal();
+   ASSERT_NE(opt.binary, nullptr);
+
+   EXPECT_EQ(opt.info.stats.spills + opt.info.stats.fills, 0u);
+   EXPECT_EQ(opt.info.stats.texture_operations, 0u);
+   EXPECT_FALSE(opt.info.uses_ray_traversal);
+   EXPECT_GT(opt.info.stats.loops, 0u);
+   /* Confirm the baseline actually sits in the AGX3C cliff band (so the test
+    * cannot pass vacuously) and keeps its inner-loop load batching intact. */
+   EXPECT_TRUE(agx3_should_try_cliff_rescue(key.dev.encoding, &opt.info))
+      << "nr_gprs=" << opt.info.nr_gprs;
+   EXPECT_GE(opt.info.loop_mem_overlaps, 4u);
+
+   free(opt.binary);
+   ralloc_free(b.shader);
+}
+
+/* On AGX3 vertex shaders, paged-VBO address chains lowered through
+ * read_first_invocation can span > 8 pure address-producing instructions
+ * (up to AGX_HOIST_MAX_CHAIN = 20). Vertex shaders hoist such chains above
+ * unrelated ALU so outer page-table loads overlap, while fragment shaders
+ * keep the tighter 8-instruction chain limit. */
+TEST_F(HoistLoads, Agx3VertexHoistsLongReadFirstInvocationChain)
+{
+   for (mesa_shader_stage stage : {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT}) {
+      SCOPED_TRACE(stage);
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &m5_key;
+      b->shader->stage = stage;
+
+      agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0x3f800000);
+      agx_index y = agx_fadd(b, x, x);
+      agx_index z = agx_fmul(b, y, x);
+
+      /* 12-op pure address-producer chain (> 8, <= 20) feeding a device_load. */
+      agx_index cur = agx_mov_imm(b, AGX_SIZE_32, 16);
+      for (unsigned i = 0; i < 11; ++i)
+         cur = agx_iadd(b, cur, agx_immediate(i + 1), 0);
+      agx_index v = load(b, cur, false);
+      agx_unit_test(b, v);
+      agx_unit_test(b, z);
+
+      bool moved = agx_hoist_loads(b->shader);
+      agx_validate(b->shader, "agx3 long vertex addr chain");
+
+      unsigned pos = 0, pos_load = ~0u, pos_fadd = ~0u;
+      agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            pos_load = pos;
+         else if (I->op == AGX_OPCODE_FADD)
+            pos_fadd = pos;
+         pos++;
+      }
+      if (stage == MESA_SHADER_VERTEX) {
+         EXPECT_TRUE(moved);
+         EXPECT_LT(pos_load, pos_fadd);
+      } else {
+         EXPECT_FALSE(moved);
+         EXPECT_GT(pos_load, pos_fadd);
+      }
+   }
+}
+
+/* When agx_hoist_loads runs on an AGX3 vertex shader, an independent outer
+ * depth-0 load may hoist above earlier unrelated ALU/loads, but a dependent
+ * depth-1 load whose address comes from an in-block load must not cross
+ * earlier independent depth-0 loads and serialize them behind a pointer-chase
+ * stall. */
+TEST_F(HoistLoads, Agx3VertexHoistDoesNotCrossDepth0WithDependentLoad)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   b->shader->key = &m5_key;
+   b->shader->stage = MESA_SHADER_VERTEX;
+
+   agx_index off0 = agx_mov_imm(b, AGX_SIZE_32, 0);
+   agx_index indep = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld_indep = agx_device_load_to(
+      b, indep, agx_uniform(0, AGX_SIZE_64), off0, AGX_FORMAT_I32, 1, 0, false);
+
+   agx_index x = agx_mov_imm(b, AGX_SIZE_32, 0x3f800000);
+   agx_index y = agx_fadd(b, x, x);
+
+   agx_index off1 = agx_mov_imm(b, AGX_SIZE_32, 4);
+   agx_index ptr = agx_temp(b->shader, AGX_SIZE_64);
+   agx_instr *ld_ptr = agx_device_load_to(
+      b, ptr, agx_uniform(4, AGX_SIZE_64), off1, AGX_FORMAT_I32, 0x3, 0, false);
+
+   agx_index val = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld_dep = agx_device_load_to(
+      b, val, ptr, off0, AGX_FORMAT_I32, 1, 0, false);
+
+   agx_unit_test(b, agx_fadd(b, agx_fadd(b, indep, val), y));
+
+   agx_hoist_loads(b->shader);
+   agx_validate(b->shader, "agx3 vertex dependent load hoist order");
+
+   unsigned pos = 0, pos_indep = ~0u, pos_ptr = ~0u, pos_dep = ~0u;
+   agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+      if (I == ld_indep)
+         pos_indep = pos;
+      else if (I == ld_ptr)
+         pos_ptr = pos;
+      else if (I == ld_dep)
+         pos_dep = pos;
+      pos++;
+   }
+
+   /* Both depth-0 loads (ld_ptr and ld_indep) issue ahead of depth-1 ld_dep. */
+   EXPECT_LT(pos_ptr, pos_dep);
+   EXPECT_LT(pos_indep, pos_dep);
+}
+
+/* On AGX3 compute and fragment shaders, agx_hoist_loads preserves FIFO issue
+ * order across TEXTURE_SAMPLE, TEXTURE_LOAD, and IMAGE_LOAD so each tap still
+ * hoists above intervening ALU without reversing the stream into LIFO. */
+TEST_F(HoistLoads, Agx3PreservesFifoTextureOrderAcrossOpsAndStages)
+{
+   const struct {
+      enum agx_isa_encoding enc;
+      enum agx_chip chip;
+      mesa_shader_stage stage;
+   } cases[] = {
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, MESA_SHADER_COMPUTE},
+      {AGX_ISA_ENCODING_AGX3B, AGX_CHIP_G15S, MESA_SHADER_FRAGMENT},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, MESA_SHADER_COMPUTE},
+      {AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G17S, MESA_SHADER_FRAGMENT},
+   };
+
+   for (const auto &tc : cases) {
+      SCOPED_TRACE(tc.stage);
+      agx_shader_key key = {};
+      key.dev.encoding = tc.enc;
+      key.dev.chip = tc.chip;
+
+      agx_builder *b = agx_test_builder(mem_ctx);
+      b->shader->key = &key;
+      b->shader->stage = tc.stage;
+
+      agx_index coords = agx_uniform(0, AGX_SIZE_32);
+      coords.channels_m1 = 1;
+      agx_index x = agx_mov_imm(b, 32, 0x3f800000);
+
+      agx_instr *t0 = agx_texture_sample_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), coords, agx_zero(), agx_zero(),
+         agx_zero(), agx_zero(), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
+         0x1, false, false, false, AGX_GATHER_NONE, false);
+      agx_instr *a0 = agx_fadd_to(b, agx_temp(b->shader, AGX_SIZE_32), x, x);
+      agx_instr *t1 = agx_texture_load_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), coords, agx_zero(), agx_zero(),
+         agx_zero(), agx_zero(), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
+         0x1, false, false);
+      agx_instr *a1 =
+         agx_fmul_to(b, agx_temp(b->shader, AGX_SIZE_32), a0->dest[0], x);
+      agx_instr *t2 = agx_image_load_to(
+         b, agx_temp(b->shader, AGX_SIZE_32), coords, agx_zero(), agx_zero(),
+         agx_zero(), agx_zero(), agx_null(), AGX_DIM_2D, AGX_LOD_MODE_LOD_MIN,
+         0x1, false, false, false);
+
+      agx_unit_test(b, a1->dest[0]);
+      agx_unit_test(b, t0->dest[0]);
+      agx_unit_test(b, t1->dest[0]);
+      agx_unit_test(b, t2->dest[0]);
+
+      EXPECT_TRUE(agx_hoist_loads(b->shader));
+      agx_validate(b->shader, "agx3 fifo texture hoist");
+
+      unsigned pos = 0, p_t0 = ~0u, p_t1 = ~0u, p_t2 = ~0u, p_a0 = ~0u,
+               p_a1 = ~0u;
+      agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+         if (I == t0)
+            p_t0 = pos;
+         else if (I == t1)
+            p_t1 = pos;
+         else if (I == t2)
+            p_t2 = pos;
+         else if (I == a0)
+            p_a0 = pos;
+         else if (I == a1)
+            p_a1 = pos;
+         pos++;
+      }
+      EXPECT_LT(p_t0, p_t1);
+      EXPECT_LT(p_t1, p_t2);
+      EXPECT_LT(p_t2, p_a0);
+      EXPECT_LT(p_a0, p_a1);
+   }
+}
+
+/* Shared-coord/grad 2D_ARRAY LOD_GRAD samples separated by intervening wide
+ * vector device_loads and ALU consumers batch sequentially immediately after
+ * the anchor sample (keeping each sibling's narrow descriptor slice right
+ * before that sibling so descriptor live ranges never stack across A). When a
+ * block is already at prog_ra_peak, grouping must never raise peak demand. */
+TEST_F(HoistLoads, Agx3SharedGradSamplesGroupSequentiallyAndRespectPeakCap)
+{
+   auto collect_elems = [](agx_builder *b, agx_index *elems, unsigned comps) {
+      agx_index vec = agx_vec_temp(b->shader, AGX_SIZE_32, comps);
+      agx_instr *col = agx_collect_to(b, vec, comps);
+      for (unsigned i = 0; i < comps; i++)
+         col->src[i] = elems[i];
+      return vec;
+   };
+
+   auto preload_range = [](agx_builder *b, agx_index *out, unsigned reg,
+                           unsigned comps) {
+      for (unsigned i = 0; i < comps; i++) {
+         out[i] = agx_temp(b->shader, AGX_SIZE_32);
+         agx_preload_to(b, out[i], agx_register(reg + i * 2, AGX_SIZE_32));
+      }
+   };
+
+   auto reduce_vec = [](agx_builder *b, agx_index vec, unsigned comps) {
+      if (comps == 1)
+         return vec;
+      agx_instr *sp = agx_split(b, comps, vec);
+      for (unsigned i = 0; i < comps; i++)
+         sp->dest[i] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_index acc = sp->dest[0];
+      for (unsigned i = 1; i < comps; i++)
+         acc = agx_fadd(b, acc, sp->dest[i]);
+      return acc;
+   };
+
+   auto emit_grad_sample = [](agx_builder *b, agx_index coords, agx_index grad,
+                              agx_index desc, unsigned mask) {
+      unsigned comps = util_bitcount(mask);
+      agx_index dest = comps == 1 ? agx_temp(b->shader, AGX_SIZE_32)
+                                  : agx_vec_temp(b->shader, AGX_SIZE_32, comps);
+      return agx_texture_sample_to(
+         b, dest, coords, grad, agx_immediate(0), desc,
+         agx_uniform(22, AGX_SIZE_64), agx_null(), AGX_DIM_2D_ARRAY,
+         AGX_LOD_MODE_LOD_GRAD, mask, false, false, false, AGX_GATHER_NONE,
+         false);
+   };
+
+   /* Sub-peak block: all 3 shared-grad samples (k=2) batch ahead of both wide
+    * xyzw device_loads while preserving sequential slice-before-sample order,
+    * killing coords+grad early so the wide loads stay below the tight cap. */
+   {
+      void *local = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(local);
+      b->shader->key = &agx3b_key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->m5_hoist_ra_cap = 32u | AGX_HOIST_RA_CAP_NARROW_FIRST;
+
+      agx_index c_el[3], g_el[4];
+      preload_range(b, c_el, 0, 3);
+      preload_range(b, g_el, 6, 4);
+      agx_index coords = collect_elems(b, c_el, 3);
+      agx_index grad = collect_elems(b, g_el, 4);
+
+      agx_index d0_lo = load(b, agx_mov_imm(b, 32, 100), false);
+      agx_index d0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_iadd_to(b, d0, d0_lo, agx_immediate(0), 0);
+      agx_instr *s0 = emit_grad_sample(b, coords, grad, d0, 0x1);
+
+      agx_index w0 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *ld_w0 = agx_device_load_to(
+         b, w0, agx_uniform(56, AGX_SIZE_64), agx_mov_imm(b, 32, 32),
+         AGX_FORMAT_I32, 0xf, 0, false);
+      agx_index u0 = agx_fadd(b, s0->dest[0], reduce_vec(b, w0, 4));
+
+      agx_index d1_lo = load(b, agx_mov_imm(b, 32, 104), false);
+      agx_index d1 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *c1 = agx_iadd_to(b, d1, d1_lo, agx_immediate(0), 0);
+      agx_instr *s1 = emit_grad_sample(b, coords, grad, d1, 0x1);
+
+      agx_index w1 = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_instr *ld_w1 = agx_device_load_to(
+         b, w1, agx_uniform(56, AGX_SIZE_64), agx_mov_imm(b, 32, 16),
+         AGX_FORMAT_I32, 0xf, 0, false);
+      agx_index u1 = agx_fadd(b, agx_fadd(b, u0, s1->dest[0]),
+                              reduce_vec(b, w1, 4));
+
+      agx_index d2_lo = load(b, agx_mov_imm(b, 32, 108), false);
+      agx_index d2 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *c2 = agx_iadd_to(b, d2, d2_lo, agx_immediate(0), 0);
+      agx_instr *s2 = emit_grad_sample(b, coords, grad, d2, 0x7);
+      agx_index out = agx_fadd(b, u1, reduce_vec(b, s2->dest[0], 3));
+      agx_unit_test(b, out);
+
+      agx_validate(b->shader, "before agx3 shared grad sequential group");
+      EXPECT_TRUE(agx_hoist_loads(b->shader));
+      agx_validate(b->shader, "agx3 shared grad sequential group");
+
+      unsigned pos = 0, p_s0 = ~0u, p_c1 = ~0u, p_s1 = ~0u, p_c2 = ~0u,
+               p_s2 = ~0u, p_w0 = ~0u, p_w1 = ~0u;
+      agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+         if (I == s0) p_s0 = pos;
+         else if (I == c1) p_c1 = pos;
+         else if (I == s1) p_s1 = pos;
+         else if (I == c2) p_c2 = pos;
+         else if (I == s2) p_s2 = pos;
+         else if (I == ld_w0) p_w0 = pos;
+         else if (I == ld_w1) p_w1 = pos;
+         pos++;
+      }
+      /* Sequential slice order: s0 < c1 < s1 < c2 < s2, all ahead of ld_w0/w1. */
+      EXPECT_LT(p_s0, p_c1);
+      EXPECT_LT(p_c1, p_s1);
+      EXPECT_LT(p_s1, p_c2);
+      EXPECT_LT(p_c2, p_s2);
+      EXPECT_LT(p_s2, p_w0);
+      EXPECT_LT(p_s2, p_w1);
+      ralloc_free(local);
+   }
+
+   /* Adjacent sibling + multi-group regression test: an immediately adjacent
+    * shared-grad sibling (A->link.next == &S->link) must not corrupt the
+    * instruction list, and a second independent shared-grad group later in
+    * the same block must still batch cleanly using refreshed positions. */
+   {
+      void *local = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(local);
+      b->shader->key = &agx3b_key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      b->shader->m5_hoist_ra_cap = 48u | AGX_HOIST_RA_CAP_NARROW_FIRST;
+
+      agx_index cA_el[3], gA_el[4], cB_el[3], gB_el[4];
+      preload_range(b, cA_el, 0, 3);
+      preload_range(b, gA_el, 6, 4);
+      preload_range(b, cB_el, 14, 3);
+      preload_range(b, gB_el, 20, 4);
+      agx_index cA = collect_elems(b, cA_el, 3);
+      agx_index gA = collect_elems(b, gA_el, 4);
+      agx_index cB = collect_elems(b, cB_el, 3);
+      agx_index gB = collect_elems(b, gB_el, 4);
+
+      /* Group A: two immediately adjacent siblings followed by a third after ALU. */
+      agx_instr *a0 = emit_grad_sample(b, cA, gA, agx_uniform(0, AGX_SIZE_32), 0x1);
+      agx_instr *a1 = emit_grad_sample(b, cA, gA, agx_uniform(2, AGX_SIZE_32), 0x1);
+      agx_index a_alu_dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *a_alu = agx_fadd_to(b, a_alu_dst, a0->dest[0], a1->dest[0]);
+      agx_instr *a2 = emit_grad_sample(b, cA, gA, agx_uniform(4, AGX_SIZE_32), 0x1);
+      agx_index a_out = agx_fadd(b, a_alu_dst, a2->dest[0]);
+
+      /* Group B: two siblings separated by ALU + wide load. */
+      agx_instr *b0 = emit_grad_sample(b, cB, gB, agx_uniform(6, AGX_SIZE_32), 0x1);
+      agx_index bw = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+      agx_device_load_to(
+         b, bw, agx_uniform(56, AGX_SIZE_64), agx_mov_imm(b, 32, 48),
+         AGX_FORMAT_I32, 0xf, 0, false);
+      agx_index b_alu_dst = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *b_alu = agx_fadd_to(b, b_alu_dst, b0->dest[0],
+                                     reduce_vec(b, bw, 4));
+      agx_instr *b1 = emit_grad_sample(b, cB, gB, agx_uniform(8, AGX_SIZE_32), 0x1);
+      agx_index out = agx_fadd(b, a_out, agx_fadd(b, b_alu_dst, b1->dest[0]));
+      agx_unit_test(b, out);
+
+      agx_validate(b->shader, "before agx3 shared grad adjacent and multi-group");
+      EXPECT_TRUE(agx_hoist_loads(b->shader));
+      agx_validate(b->shader, "agx3 shared grad adjacent and multi-group");
+
+      unsigned pos = 0, p_a0 = ~0u, p_a1 = ~0u, p_a2 = ~0u, p_a_alu = ~0u,
+               p_b0 = ~0u, p_b1 = ~0u, p_b_alu = ~0u;
+      agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+         if (I == a0) p_a0 = pos;
+         else if (I == a1) p_a1 = pos;
+         else if (I == a2) p_a2 = pos;
+         else if (I == a_alu) p_a_alu = pos;
+         else if (I == b0) p_b0 = pos;
+         else if (I == b1) p_b1 = pos;
+         else if (I == b_alu) p_b_alu = pos;
+         pos++;
+      }
+      EXPECT_LT(p_a0, p_a_alu);
+      EXPECT_LT(p_a1, p_a_alu);
+      EXPECT_LT(p_a2, p_a_alu);
+      EXPECT_LT(p_b0, p_b_alu);
+      EXPECT_LT(p_b1, p_b_alu);
+      ralloc_free(local);
+   }
+
+   /* Peak-block cap regression test: when a block's demand already equals
+    * prog_ra_peak (> ra_cap), a sibling whose hoisting would push demand above
+    * prog_ra_peak must stay ungrouped so peak register pressure never grows. */
+   {
+      void *local = ralloc_context(NULL);
+      agx_builder *b = agx_test_builder(local);
+      b->shader->key = &agx3b_key;
+      b->shader->stage = MESA_SHADER_FRAGMENT;
+      /* Tight ra_cap below the post-collect live plateau (coords=8h, grad=8h,
+       * k[0..7]=16h, s0=2h -> 34h > collect peak 24h), so orig_demand ==
+       * prog_ra_peak > ra_cap and group_cap == prog_ra_peak. */
+      b->shader->m5_hoist_ra_cap = 20u | AGX_HOIST_RA_CAP_NARROW_FIRST;
+
+      agx_index c_el[3], g_el[4];
+      preload_range(b, c_el, 0, 3);
+      preload_range(b, g_el, 6, 4);
+      agx_index coords = collect_elems(b, c_el, 3);
+      agx_index grad = collect_elems(b, g_el, 4);
+
+      /* Live values created after collect so the peak sits at s0, not collect. */
+      agx_index k[8];
+      for (unsigned i = 0; i < 8; i++)
+         k[i] = agx_mov_imm(b, 32, 0x3f800000 + i);
+
+      agx_instr *s0 = emit_grad_sample(b, coords, grad,
+                                       agx_uniform(0, AGX_SIZE_32), 0x1);
+      agx_index u0 = agx_temp(b->shader, AGX_SIZE_32);
+      agx_instr *u0_inst = agx_fadd_to(b, u0, s0->dest[0], k[0]);
+
+      /* s0 (2h) dies at u0_inst while u0 (2h) stays live, and k[0] dies at
+       * u0_inst; placing s1 (2h) after u0_inst keeps demand == prog_ra_peak,
+       * whereas hoisting s1 before u0_inst stacks s0+s1+k[0] (+2h > peak). */
+      agx_instr *s1 = emit_grad_sample(b, coords, grad,
+                                       agx_uniform(2, AGX_SIZE_32), 0x1);
+      agx_index out = agx_fadd(b, u0, s1->dest[0]);
+      for (unsigned i = 1; i < 8; i++)
+         out = agx_fadd(b, out, k[i]);
+      /* Keep coords and grad live past s1 so moving s1 cannot shrink them. */
+      agx_instr *s2 = emit_grad_sample(b, coords, grad,
+                                       agx_uniform(4, AGX_SIZE_32), 0x1);
+      s2->coherent = true;
+      out = agx_fadd(b, out, s2->dest[0]);
+      agx_unit_test(b, out);
+
+      agx_validate(b->shader, "before agx3 shared grad peak cap");
+      agx_hoist_loads(b->shader);
+      agx_validate(b->shader, "agx3 shared grad peak cap");
+
+      unsigned pos = 0, p_u0 = ~0u, p_s1 = ~0u;
+      agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+         if (I == u0_inst) p_u0 = pos;
+         else if (I == s1) p_s1 = pos;
+         pos++;
+      }
+      /* s1 must NOT hoist past u0_inst since doing so would exceed prog_ra_peak. */
+      EXPECT_GT(p_s1, p_u0);
+      ralloc_free(local);
+   }
+}
+
+/* AGX_HOIST_RA_CAP_NARROW_FIRST hoists narrow (<= 4-half) loads ahead of wide
+ * (> 4-half) vector loads within ra_cap on sub-peak blocks, and leaves wide
+ * loads unhoisted when hoisting them would exceed ra_cap. */
+TEST_F(HoistLoads, Agx3NarrowFirstHoistsNarrowBeforeWideWithinCap)
+{
+   agx_builder *b = agx_test_builder(mem_ctx);
+   b->shader->key = &agx3b_key;
+   b->shader->stage = MESA_SHADER_FRAGMENT;
+   /* Tight cap (32h): orig_demand is 30h at split(wide) (12h live + 2h alu_y +
+    * 8h wide + 8h split dests). At alu_inst, 12h live + 10h local ALU temps +
+    * 2h alu_y = 24h: Pass 0 hoists narrow (+2h -> 26h at alu_inst, 32h at
+    * split(wide) <= 32h), while Pass 1 refuses to hoist wide (+8h -> 34h > 32h
+    * at alu_inst). */
+   b->shader->m5_hoist_ra_cap = 32u | AGX_HOIST_RA_CAP_NARROW_FIRST;
+
+   agx_index live[6];
+   for (unsigned i = 0; i < 6; i++) {
+      live[i] = agx_temp(b->shader, AGX_SIZE_32);
+      agx_preload_to(b, live[i], agx_register(i * 2, AGX_SIZE_32));
+   }
+
+   agx_index alu_x = agx_mov_imm(b, 32, 0x3f800000);
+   agx_index a0 = agx_fadd(b, alu_x, live[0]);
+   agx_index a1 = agx_fadd(b, alu_x, live[1]);
+   agx_index a2 = agx_fadd(b, alu_x, live[2]);
+   agx_index a3 = agx_fadd(b, alu_x, live[3]);
+   agx_index a4 = agx_fadd(b, alu_x, live[4]);
+   agx_index a5 = agx_fadd(b, alu_x, live[5]);
+   agx_index alu_y = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *alu_inst = agx_fadd_to(b, alu_y, a0, a1);
+   alu_y = agx_fadd(b, alu_y, a2);
+   alu_y = agx_fadd(b, alu_y, a3);
+   alu_y = agx_fadd(b, alu_y, a4);
+   alu_y = agx_fadd(b, alu_y, a5);
+
+   agx_index wide = agx_vec_temp(b->shader, AGX_SIZE_32, 4);
+   agx_instr *ld_wide = agx_device_load_to(
+      b, wide, agx_uniform(0, AGX_SIZE_64), agx_mov_imm(b, 32, 0),
+      AGX_FORMAT_I32, 0xf, 0, false);
+   agx_instr *spw = agx_split(b, 4, wide);
+   for (unsigned i = 0; i < 4; i++)
+      spw->dest[i] = agx_temp(b->shader, AGX_SIZE_32);
+   agx_index w_red = agx_fadd(b, agx_fadd(b, spw->dest[0], spw->dest[1]),
+                              agx_fadd(b, spw->dest[2], spw->dest[3]));
+
+   agx_index narrow = agx_temp(b->shader, AGX_SIZE_32);
+   agx_instr *ld_narrow = agx_device_load_to(
+      b, narrow, agx_uniform(4, AGX_SIZE_64), agx_mov_imm(b, 32, 4),
+      AGX_FORMAT_I32, 0x1, 0, false);
+
+   agx_index out = agx_fadd(b, alu_y, agx_fadd(b, w_red, narrow));
+   for (unsigned i = 0; i < 6; i++)
+      out = agx_fadd(b, out, live[i]);
+   agx_unit_test(b, out);
+
+   agx_validate(b->shader, "before agx3 narrow-first hoist cap");
+   EXPECT_TRUE(agx_hoist_loads(b->shader));
+   agx_validate(b->shader, "agx3 narrow-first hoist cap");
+
+   unsigned pos = 0, p_alu = ~0u, p_wide = ~0u, p_narrow = ~0u;
+   agx_foreach_instr_in_block(agx_start_block(b->shader), I) {
+      if (I == alu_inst) p_alu = pos;
+      else if (I == ld_wide) p_wide = pos;
+      else if (I == ld_narrow) p_narrow = pos;
+      pos++;
+   }
+   /* Narrow load fits <= 32h and hoists above ALU; wide vec4 stays below ALU. */
+   EXPECT_LT(p_narrow, p_alu);
+   EXPECT_GT(p_wide, p_alu);
 }

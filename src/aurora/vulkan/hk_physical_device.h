@@ -10,6 +10,7 @@
 #include "aurora/lib/agx_device.h"
 #include <sys/types.h>
 #include "hk_private.h"
+#include "hk_video_v4l2.h"
 #include "util/os_misc.h"
 #include "vk_physical_device.h"
 #include "vk_sync.h"
@@ -95,11 +96,17 @@ struct hk_physical_device {
    struct {
       simple_mtx_t lock;
       int64_t when_ns;
+      int64_t ttl_ns;
       uint64_t available;
+      uint64_t used_at_sample;
+      uint64_t invalidate_delta;
    } budget_sample;
 
-   struct hk_queue_family queue_families[3];
+   struct hk_queue_family queue_families[4];
    uint8_t queue_family_count;
+
+   /* Probed V4L2 M2M hardware HEVC encoder capabilities (apple-ave, etc.). */
+   struct hk_video_encode_caps video_encode;
 
    /* Kernel queue limits with DRM_ASAHI_FEATURE_INDEPENDENT_QUEUES, zero
     * when the kernel does not report them. */
@@ -122,15 +129,27 @@ struct hk_physical_device {
    bool scaled_sampling;
    bool scaled_storage;
 
-   /* Set once a device of this GPU creates a sampler whose border colour G17P
-    * shaders must emulate (hk_CreateSampler). Shaders compiled before then
-    * leave the emulation out and are replaced by emulating twins when bound
-    * (hk_border_twin); hk_deserialize_api_shader_impl() eagerly promotes
-    * deferred-twin entries (reusing promoted twins from disk_cache) and rejects
-    * demotions while shaders without border-eligible sampling stay cached. */
+   /* Set once a device of this GPU creates a sampler whose border colour
+    * shaders must emulate (hk_CreateSampler), or an RGBA4 image view pairs
+    * with a deferred FLOAT_OPAQUE_BLACK sampler. Acts as a fast-path guard:
+    * when zero, no draw or dispatch can bind an emulated border sampler; once
+    * set, draws and dispatches promote to hk_border_twin() only when a bound
+    * descriptor set intersecting the shader's border_set_mask carries an
+    * active emulated border sampler (or assume_border_emulation is enabled). */
    uint32_t border_emulation;
 
-   /* Set once a device of this GPU creates an RGBA4 UNORM image view
+   /* Atomic bitmask (HK_BORDER_SAMPLER_*) of emulated border sampler classes
+    * serialized into a VK_EXT_descriptor_buffer via vkGetDescriptorEXT() or a
+    * non-embedded descriptor-buffer set layout's immutable sampler. */
+   uint32_t border_desc_buffer_used;
+
+   /* Monotonic generation bumped whenever any pool descriptor set gains a new
+    * border_sampler_flags bit, border_desc_buffer_used gains a bit, or
+    * has_rgba4_image transitions from 0 to 1, so repeated submits can skip
+    * rescanning lazy-twin sites in O(1) when unchanged. */
+   uint32_t border_desc_update_gen;
+
+   /* Set once a device of this GPU creates an image view with is_rgba4 set
     * (hk_image_view_init) or a G17P CLAMP_TO_BORDER FLOAT_OPAQUE_BLACK
     * sampler (hk_CreateSampler). Native AGX3 only enables custom-border
     * emulation for FLOAT_OPAQUE_BLACK when both exist. */
@@ -203,10 +222,18 @@ struct hk_physical_device {
 #define HK_LONG_TEXEL_INTEGER (1u << 2)
    uint32_t long_texel_buffer;
 
-   /* Which of border_emulation, min_lod_emulation_mask, sparse_bda_residency,
-    * lod_bias_emulation and long_texel_buffer earlier runs of this program set.
-    * Unlike vk.disk_cache, it does not depend on the driver build. NULL without
-    * a disk cache. */
+   /* Set once hk_image_view packs a one-layer compressed 2D_ARRAY storage view
+    * (HK_STORE_WINDOW_2D) or a >HK_M5_STORE_MAX_SLICES linear store window
+    * (HK_STORE_WINDOW_TILED) on M5 chips without native layer operands
+    * (G17G/G17D; G17S/G17C use native layer operands). Layered storage-image
+    * shaders start with zero store-window
+    * lowering and promote lazily (NONE -> 2D_ONLY -> FULL) on first use. */
+   uint32_t store_window;
+
+   /* Which of min_lod_emulation_mask, sparse_bda_residency,
+    * lod_bias_emulation, long_texel_buffer and store_window earlier runs of
+    * this program set. Unlike vk.disk_cache, it does not depend on the driver
+    * build. NULL without a disk cache. */
    struct disk_cache *hints_disk_cache;
 };
 
@@ -245,8 +272,6 @@ hk_physical_device_min_lod_mask(const struct hk_physical_device *pdev)
    return __atomic_load_n(&pdev->min_lod_emulation_mask, __ATOMIC_ACQUIRE);
 }
 
-void hk_border_emulation_recall(struct hk_physical_device *pdev);
-void hk_border_emulation_remember(struct hk_physical_device *pdev);
 void hk_min_lod_emulation_recall(struct hk_physical_device *pdev);
 struct hk_instance;
 bool hk_image_view_min_lod_supported(const struct hk_instance *instance,
@@ -258,7 +283,17 @@ void hk_lod_bias_emulation_recall(struct hk_physical_device *pdev);
 void hk_lod_bias_emulation_remember(struct hk_physical_device *pdev);
 void hk_long_texel_buffer_recall(struct hk_physical_device *pdev);
 void hk_long_texel_buffer_remember(struct hk_physical_device *pdev);
+void hk_store_window_recall(struct hk_physical_device *pdev);
+void hk_store_window_remember(struct hk_physical_device *pdev);
+void hk_note_store_window(struct hk_physical_device *pdev, uint32_t bits);
 
+void hk_get_device_extensions(const struct agx_device *dev,
+                              const struct hk_instance *instance,
+                              struct vk_device_extension_table *ext);
+void hk_get_device_features(
+   const struct agx_device *dev, const struct hk_instance *instance,
+   const struct vk_device_extension_table *supported_extensions,
+   struct vk_features *features);
 void hk_get_device_properties(const struct agx_device *dev,
                               const struct hk_instance *instance,
                               const struct vk_features *features,

@@ -19,10 +19,10 @@
  * Target constraints:
  * - AGX3B (G15/G16/G17P): supports AGX3_TEX_W16 on both immediate (ep3) and
  *   indexed/register/uniform (ep4) samples and fetches.
- * - AGX3C M5 (G17S/G17G, !emit_agx3d): supports AGX3_TEX_W16 on samples and
+ * - AGX3C / AGX3D (G17S/G17G/G18G): supports AGX3_TEX_W16 on samples and
  *   immediate-descriptor fetches; agx3_tex_encode_fetch() refuses W16 on
  *   non-immediate AGX3C fetches, so those stay 32-bit.
- * - G18G (emit_agx3d) and AGX2 are excluded by the caller.
+ * - AGX2 is excluded by the caller.
  */
 
 static bool
@@ -113,14 +113,15 @@ agx_nir_opt_16bit_tex_returns(nir_shader *nir, bool agx3b, bool m5)
    if (!agx3b && !m5)
       return false;
 
-   /* Leave shaders with explicit FP16 float-control rounding or denorm
-    * requirements on the 32-bit + explicit ALU conversion path. */
+   /* Leave shaders with explicit FP16 float-control rounding or FTZ
+    * requirements on the 32-bit + explicit ALU conversion path. AGX3
+    * hardware W16 preserves FP16 denorms natively, so DENORM_PRESERVE_FP16
+    * is safe. */
    const uint32_t mode = nir->info.float_controls_execution_mode;
    if (nir_get_rounding_mode_from_float_controls(mode, nir_type_float16) !=
        nir_rounding_mode_undef)
       return false;
-   if (nir_is_denorm_preserve(mode, 16) ||
-       nir_is_denorm_flush_to_zero(mode, 16))
+   if (nir_is_denorm_flush_to_zero(mode, 16))
       return false;
 
    bool progress = false;

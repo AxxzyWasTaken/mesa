@@ -463,7 +463,8 @@ hk_compute_kick_init(struct hk_device *dev, unsigned period_ms)
 
    unsigned count = 0;
    vk_foreach_queue(iter, &dev->vk) {
-      if (!vk_queue_is_emulated(iter))
+      const struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+      if (!vk_queue_is_emulated(iter) && !q->is_video_encode)
          count++;
    }
    if (!count)
@@ -497,8 +498,9 @@ hk_compute_kick_init(struct hk_device *dev, unsigned period_ms)
    k->dev = dev;
    k->period_ns = (int64_t)period_ms * 1000000;
    vk_foreach_queue(iter, &dev->vk) {
-      if (!vk_queue_is_emulated(iter))
-         k->watch[k->watch_count++] = container_of(iter, struct hk_queue, vk);
+      struct hk_queue *q = container_of(iter, struct hk_queue, vk);
+      if (!vk_queue_is_emulated(iter) && !q->is_video_encode)
+         k->watch[k->watch_count++] = q;
    }
 
    for (unsigned i = 0; i < k->watch_count; i++) {

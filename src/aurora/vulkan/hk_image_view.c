@@ -413,9 +413,15 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
          cubes_to_2d);
       /* agx_nir_lower_g17p_2d_to_array() samples every 2D view as a 2D
        * array, so the descriptor's dimension matches whichever one D3D
-       * declares. */
-      if (sampled_like && cfg.dimension == AGX_TEXTURE_DIMENSION_2D &&
-          agx_chip_agx3bc_path(dev->dev.chip))
+       * declares. On Gen9 hk_nir_lower_descriptors() does the same for
+       * storage image loads. */
+      const bool load_as_array =
+         sampled_like
+            ? agx_chip_agx3bc_path(dev->dev.chip)
+            : usage == HK_DESC_USAGE_STORAGE &&
+                 agx_chip_descriptor_generation(dev->dev.chip) ==
+                    AGX_DESCRIPTOR_GENERATION_9;
+      if (load_as_array && cfg.dimension == AGX_TEXTURE_DIMENSION_2D)
          cfg.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
       cfg.layout = agx_translate_layout(layout->tiling);
       cfg.channels = ail_pixel_format[p_format].channels;
@@ -490,10 +496,46 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
             page = ail_bytes_to_pages(layout->level_offsets_B[level]);
          }
 
-         cfg.mode = AGX_IMAGE_MODE_SPARSE;
-         cfg.address = plane->sparse_map_addr +
-                       ail_page_to_sparse_index_el(layout, layer, page) *
-                          (uint64_t)AIL_SPARSE_ELSIZE_B;
+         if ((page % AIL_PAGES_PER_FOLIO) == 0) {
+            cfg.mode = AGX_IMAGE_MODE_SPARSE;
+            cfg.address = plane->sparse_map_addr +
+                          ail_page_to_sparse_index_el(layout, layer, page) *
+                             (uint64_t)AIL_SPARSE_ELSIZE_B;
+         } else {
+            /* A hardware sparse table address must start on a folio boundary
+             * (2048 B); sub-folio offsets are misaligned for Gen10 (64 B) and
+             * even AGX2/Gen9 (16 B), and would walk into the folio counter
+             * half. When the uncompressed block-grid layout matches the
+             * compressed image at `level`, address from level 0 with a
+             * folio-aligned sparse table base and first_level = level;
+             * otherwise keep the page-aligned direct VA in normal mode. */
+            const unsigned w_el = DIV_ROUND_UP(layout->width_px, denom.x);
+            const unsigned h_el = DIV_ROUND_UP(layout->height_px, denom.y);
+            const struct ail_tile tile =
+               ail_get_max_tile_size(ail_get_blocksize_B(layout));
+            const unsigned stx_tiles = DIV_ROUND_UP(w_el, tile.width_el);
+            const unsigned sty_tiles = DIV_ROUND_UP(h_el, tile.height_el);
+            if (layout->tiling == AIL_TILING_GPU && !layout->compressed &&
+                !packed_ycbcr && !layout->mipmapped_z &&
+                (cfg.dimension == AGX_TEXTURE_DIMENSION_2D ||
+                 cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY) &&
+                level > 0 && level < 32 &&
+                (stx_tiles & BITFIELD_MASK(level)) == 0 &&
+                (sty_tiles & BITFIELD_MASK(level)) == 0 &&
+                u_minify(w_el, level) >= tile.width_el &&
+                u_minify(h_el, level) >= tile.height_el &&
+                u_minify(w_el, level) == cfg.width &&
+                u_minify(h_el, level) == cfg.height) {
+               cfg.width = w_el;
+               cfg.height = h_el;
+               cfg.first_level = level;
+               cfg.last_level = level;
+               cfg.mode = AGX_IMAGE_MODE_SPARSE;
+               cfg.address = plane->sparse_map_addr +
+                             ail_page_to_sparse_index_el(layout, layer, 0) *
+                                (uint64_t)AIL_SPARSE_ELSIZE_B;
+            }
+         }
       }
 
       cfg.srgb = (desc->colorspace == UTIL_FORMAT_COLORSPACE_SRGB);
@@ -506,18 +548,27 @@ pack_texture(struct hk_device *dev, struct hk_image_view *view,
        * compressed-read vs uncompressed-write texture-cache hazards during
        * in-pass blending. Likewise, lazy-decompressed Gen9 storage+RT images
        * pack application HK_DESC_USAGE_STORAGE views uncompressed so storage
-       * reads/writes operate directly on tile_uncompressed tiles. */
+       * reads/writes operate directly on tile_uncompressed tiles, and single-
+       * level HK_DESC_USAGE_FS2CS dst-read descriptors on uncompressed tail
+       * mips (including narrow 16x8 tails) match force_uncompressed PBE
+       * packing on chips without native compressed storage PBE. */
       const bool g17p_storage_uncompressed =
          agx_chip_native_agx3(dev->dev.chip) &&
          image->g17p_storage_decomp &&
          usage == HK_DESC_USAGE_STORAGE &&
          !(view->vk.create_flags &
            VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA);
+      const bool fs2cs_tail_uncompressed =
+         usage == HK_DESC_USAGE_FS2CS &&
+         !util_format_is_depth_or_stencil(p_format) &&
+         !hk_chip_supports_compressed_storage_pbe(dev->dev.chip) &&
+         !ail_is_level_logically_compressed(layout, level);
       const bool compressed_tex =
          layout->compressed &&
          !(agx_chip_uses_indexed_sampler_path(dev->dev.chip) &&
            usage == HK_DESC_USAGE_EMRT) &&
-         !g17p_storage_uncompressed;
+         !g17p_storage_uncompressed &&
+         !fs2cs_tail_uncompressed;
       if (compressed_tex) {
          cfg.compressed = true;
          cfg.extended = true;
@@ -656,6 +707,7 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
       layers = 1;
 
    struct AGX_PBE cfg = {AGX_PBE_header};
+   uint32_t store_window_bit = 0;
    if (atomic_sw_out)
       *atomic_sw_out = 0;
    {
@@ -663,11 +715,11 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          translate_image_view_type(view->vk.view_type, msaa, layers > 1,
                                    usage, usage != HK_DESC_USAGE_SAMPLED);
 
-      /* The M5 parts but the M5 Max write a layered image as 3D, with the
-       * layer in the z coordinate (agx3_pack_binary.c); the M5 Max (G17C)
-       * takes a layer operand (agx_chip_m5_layer_operand()). Describe those
-       * stores as 3D, as Gallium does: a slice of a 3D image is a layer of
-       * the 2D array.
+      /* M5 parts without a native layer operand (G17G/G17D) write a layered
+       * image as 3D, with the layer in the z coordinate (agx3_pack_binary.c);
+       * G17S and G17C take a layer operand (agx_chip_m5_layer_operand()).
+       * Describe those stores as 3D, as Gallium does: a slice of a 3D image
+       * is a layer of the 2D array.
        * End-of-tile stores use block access and keep their own dimension.
        */
       const bool layers_as_3d =
@@ -721,6 +773,10 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
             layout->tilesize_el[level].width_el,
             layout->tilesize_el[level].height_el, layers, store_window_out);
       }
+      if (window_rows)
+         store_window_bit = HK_STORE_WINDOW_TILED;
+      else if (store_2d)
+         store_window_bit = HK_STORE_WINDOW_2D;
 
       cfg.layout = agx_translate_layout(layout->tiling);
       cfg.channels = ail_pixel_format[p_format].channels;
@@ -809,10 +865,13 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
          }
 
          /* A single-layer BG/EOT descriptor is 2D even when the API view
-          * is an array. It does not need the linear array-stride extension. */
+          * is an array. It does not need the linear array-stride extension.
+          * A spilled render target is an array even when the API view is 2D,
+          * and Gen9 has linear arrays only with the extension. */
          if (layout->tiling == AIL_TILING_LINEAR &&
-             hk_image_view_type_is_array(view->vk.view_type) &&
-             (layers > 1 || cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY)) {
+             cfg.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY &&
+             (generation == AGX_DESCRIPTOR_GENERATION_9 ||
+              hk_image_view_type_is_array(view->vk.view_type))) {
 
             cfg.depth_linear = layers;
             cfg.layer_stride_linear = (layout->layer_stride_B - 0x80);
@@ -955,8 +1014,11 @@ pack_pbe(struct hk_device *dev, struct hk_image_view *view, unsigned view_plane,
 
    /* A window record must never describe a PBE that did not pack. */
    const bool packed = hk_pack_native_pbe(generation, out, &cfg);
-   if (!packed && store_window_out)
+   if (!packed && store_window_out) {
       memset(store_window_out, 0, HK_M5_STORE_WINDOW_SIZE);
+   } else if (packed && unlikely(store_window_bit)) {
+      hk_note_store_window(hk_device_physical(dev), store_window_bit);
+   }
    return packed;
 }
 
@@ -997,6 +1059,51 @@ hk_image_pack_eot_pbe(struct hk_device *dev, struct hk_image *image,
 {
    return hk_image_pack_eot_pbe_ex(dev, image, mip_level, base_layer, false,
                                    out);
+}
+
+bool
+hk_image_pack_sampled_1to1_tex(struct hk_device *dev, struct hk_image *image,
+                               uint32_t mip_level, uint32_t level_count,
+                               uint32_t base_layer, VkFormat format,
+                               struct hk_native_texture_descriptor *out)
+{
+   if (!image || image->plane_count != 1 ||
+       image->vk.image_type != VK_IMAGE_TYPE_2D ||
+       image->vk.samples != 1 ||
+       mip_level >= image->vk.mip_levels ||
+       level_count == 0 ||
+       level_count > image->vk.mip_levels - mip_level ||
+       base_layer >= image->vk.array_layers)
+      return false;
+
+   struct hk_image_view view = {
+      .vk = {
+         .image = &image->vk,
+         .view_type = VK_IMAGE_VIEW_TYPE_2D,
+         .format = format,
+         .view_format = format,
+         .aspects = VK_IMAGE_ASPECT_COLOR_BIT,
+         .swizzle = {
+            .r = VK_COMPONENT_SWIZZLE_R,
+            .g = VK_COMPONENT_SWIZZLE_G,
+            .b = VK_COMPONENT_SWIZZLE_B,
+            .a = VK_COMPONENT_SWIZZLE_A,
+         },
+         .base_mip_level = mip_level,
+         .level_count = level_count,
+         .base_array_layer = base_layer,
+         .layer_count = 1,
+         .extent = {
+            .width = u_minify(image->vk.extent.width, mip_level),
+            .height = u_minify(image->vk.extent.height, mip_level),
+            .depth = 1,
+         },
+      },
+      .planes = {
+         [0] = { .image_plane = 0 },
+      },
+   };
+   return pack_texture(dev, &view, 0, HK_DESC_USAGE_SAMPLED, out);
 }
 
 bool
@@ -1092,6 +1199,82 @@ hk_image_view_get_fs2cs_tex_heap_index(struct hk_device *dev,
       return false;
 
    uint32_t prev = p_atomic_cmpxchg(&view->fs2cs_tex_heap_index, 0, idx);
+   if (unlikely(prev != 0)) {
+      hk_descriptor_table_remove(dev, &dev->sampled_images, idx);
+      idx = prev;
+   }
+
+   *index_out = idx;
+   return true;
+}
+
+bool
+hk_image_view_pack_fs2cs_stencil_tex(struct hk_device *dev,
+                                     const struct hk_image_view *view,
+                                     struct hk_native_texture_descriptor *out)
+{
+   if (!dev || !view || !out || !view->vk.image ||
+       view->vk.image->samples != 1 ||
+       view->vk.image->image_type != VK_IMAGE_TYPE_2D ||
+       !(view->vk.aspects & VK_IMAGE_ASPECT_STENCIL_BIT))
+      return false;
+
+   const struct hk_image *image =
+      container_of(view->vk.image, struct hk_image, vk);
+   if (image->vk.create_flags & (VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+                                 VK_IMAGE_CREATE_SPARSE_ALIASED_BIT))
+      return false;
+
+   if (view->vk.format != VK_FORMAT_S8_UINT &&
+       !hk_split_depth_stencil(view->vk.format))
+      return false;
+   if (image->vk.format != VK_FORMAT_S8_UINT &&
+       !hk_split_depth_stencil(image->vk.format))
+      return false;
+
+   const uint8_t stencil_plane =
+      hk_image_aspects_to_plane(image, VK_IMAGE_ASPECT_STENCIL_BIT);
+   if (stencil_plane >= image->plane_count ||
+       image->planes[stencil_plane].layout.format != PIPE_FORMAT_S8_UINT)
+      return false;
+
+   /* Combined D+S views store the depth plane in planes[0]; pack a temporary
+    * stencil-only view referencing the physical S8_UINT plane directly. */
+   struct hk_image_view stencil_view = *view;
+   stencil_view.vk.format = VK_FORMAT_S8_UINT;
+   stencil_view.vk.view_format = VK_FORMAT_S8_UINT;
+   stencil_view.vk.aspects = VK_IMAGE_ASPECT_STENCIL_BIT;
+   stencil_view.plane_count = 1;
+   stencil_view.planes[0].image_plane = stencil_plane;
+
+   return pack_texture(dev, &stencil_view, 0, HK_DESC_USAGE_FS2CS, out);
+}
+
+bool
+hk_image_view_get_fs2cs_stencil_tex_heap_index(struct hk_device *dev,
+                                               struct hk_image_view *view,
+                                               uint32_t *index_out)
+{
+   if (!dev || !view || !index_out || !agx_chip_agx3_path(dev->dev.chip))
+      return false;
+
+   uint32_t idx = p_atomic_read(&view->fs2cs_stencil_tex_heap_index);
+   if (likely(idx != 0)) {
+      *index_out = idx;
+      return true;
+   }
+
+   struct hk_native_texture_descriptor tex;
+   if (!hk_image_view_pack_fs2cs_stencil_tex(dev, view, &tex))
+      return false;
+
+   if (hk_descriptor_table_add(dev, &dev->sampled_images, &tex, sizeof(tex),
+                               &idx) != VK_SUCCESS ||
+       idx == 0)
+      return false;
+
+   uint32_t prev =
+      p_atomic_cmpxchg(&view->fs2cs_stencil_tex_heap_index, 0, idx);
    if (unlikely(prev != 0)) {
       hk_descriptor_table_remove(dev, &dev->sampled_images, idx);
       idx = prev;
@@ -1253,25 +1436,22 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
          : util_format_is_pure_sint(integer) ? 1 : 2;
       view->g17p_uscaled_normalized =
          hk_uscaled_normalized_format(logical) != PIPE_FORMAT_NONE;
-      /* Native AGX_BORDER_COLOUR_OPAQUE_BLACK puts 1.0 in channel 3 of the
-       * shared R4G4B4A4 hardware layout before the format swizzle. Only the
-       * formats that read alpha from another channel get it wrong: VK
-       * R4G4B4A4_UNORM_PACK16 (PIPE A4B4G4R4) returns (1,0,0,0) and VK
-       * B4G4R4A4_UNORM_PACK16 (PIPE A4R4G4B4) returns (0,0,1,0). The
-       * VK_EXT_4444_formats A4R4G4B4/A4B4G4R4 read alpha from channel 3 and
-       * are exact, so they must not turn border emulation on. */
-      view->is_rgba4 = logical == PIPE_FORMAT_A4B4G4R4_UNORM ||
-                       logical == PIPE_FORMAT_A4R4G4B4_UNORM;
+      /* Only these formats may turn border emulation on: shaders that use a
+       * border sampler are recompiled when it does. */
+      view->is_rgba4 = hk_format_needs_opaque_black_emulation(logical);
       if (unlikely(view->is_rgba4) &&
           (agx_chip_native_agx3(dev->dev.chip) ||
            agx_chip_gen10_deferred_border_sampler(dev->dev.chip))) {
          struct hk_physical_device *pdev = hk_device_physical(dev);
-         p_atomic_xchg(&pdev->has_rgba4_image, 1);
+         if (!__atomic_exchange_n(&pdev->has_rgba4_image, 1u,
+                                  __ATOMIC_ACQ_REL)) {
+            __atomic_fetch_add(&pdev->border_desc_update_gen, 1u,
+                               __ATOMIC_ACQ_REL);
+         }
          if (p_atomic_read(&pdev->has_rgba4_border_sampler) &&
              !HK_PERF(dev, NOBORDER) &&
-             !p_atomic_read(&pdev->border_emulation) &&
-             p_atomic_cmpxchg(&pdev->border_emulation, 0, 1) == 0)
-            hk_border_emulation_remember(pdev);
+             !p_atomic_read(&pdev->border_emulation))
+            p_atomic_set(&pdev->border_emulation, 1);
       }
    }
    view->border_swizzle_word = hk_compute_border_swizzle_word(&view->vk.swizzle);
@@ -1435,9 +1615,10 @@ hk_image_view_init(struct hk_device *dev, struct hk_image_view *view,
             const struct ail_layout *layout =
                &image->planes[view->planes[p].image_plane].layout;
             const unsigned level = view->vk.base_mip_level;
+            /* Linear images have no tiles. */
             view->planes[p].emrt_aligned_width =
                align(u_minify(layout->width_px, level),
-                     layout->tilesize_el[level].width_el);
+                     MAX2(layout->tilesize_el[level].width_el, 1));
             VkResult result = hk_image_view_heap_add(
                dev, view, replay, p, HK_VIEW_HEAP_EMRT_READ,
                &view->planes[p].emrt_texture,
@@ -1465,6 +1646,9 @@ hk_DestroyImageView(VkDevice _device, VkImageView imageView,
       if (view->fs2cs_tex_heap_index)
          hk_descriptor_table_remove(dev, &dev->sampled_images,
                                     view->fs2cs_tex_heap_index);
+      if (view->fs2cs_stencil_tex_heap_index)
+         hk_descriptor_table_remove(dev, &dev->sampled_images,
+                                    view->fs2cs_stencil_tex_heap_index);
       for (unsigned p = 0; p < view->plane_count; ++p) {
          if (view->planes[p].emrt_read_heap_index)
             hk_image_view_heap_remove(dev, view,
@@ -1526,6 +1710,16 @@ hk_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
          VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
        (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
       hk_g17p_storage_note_storage_view(dev, image);
+   }
+   if (unlikely(!(view->vk.create_flags &
+                  VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
+                (view->vk.create_flags &
+                 VK_IMAGE_VIEW_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT) &&
+                (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
+                image->sparse_lazy_storage_ro &&
+                __atomic_load_n(&image->sparse_ro_only,
+                                __ATOMIC_ACQUIRE) != 0)) {
+      hk_sparse_alias_promote_image_rw(dev, image);
    }
    if (view->plane_count == 1 && view->vk.aspects == VK_IMAGE_ASPECT_COLOR_BIT &&
        !ail_is_view_compatible(

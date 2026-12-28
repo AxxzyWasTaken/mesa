@@ -57,8 +57,7 @@ agx_vector_load_can_narrow(const agx_context *ctx, const agx_instr *I,
       if (!ctx->key)
          return false;
       if (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
-          !(ctx->key->dev.encoding == AGX_ISA_ENCODING_AGX3C &&
-            !agx_is_g18g(&ctx->key->dev)))
+          ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3C)
          return false;
       if (I->sparse || I->query_lod || I->shadow ||
           I->gather != AGX_GATHER_NONE)
@@ -67,9 +66,11 @@ agx_vector_load_can_narrow(const agx_context *ctx, const agx_instr *I,
 
    case AGX_OPCODE_TEXTURE_LOAD:
    case AGX_OPCODE_IMAGE_LOAD:
-      /* AGX3B supports all 1..15 result masks on texture/image loads; AGX3C
-       * fetch encoding restricts non-15 masks and indexed fetches. */
-      if (!ctx->key || ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B)
+      /* AGX3B and G18G (AGX3D) support all 1..15 result masks on texture and
+       * image loads; non-G18G AGX3C fetch encoding keeps its existing gate. */
+      if (!ctx->key ||
+          (ctx->key->dev.encoding != AGX_ISA_ENCODING_AGX3B &&
+           !agx_is_agx3d(&ctx->key->dev)))
          return false;
       if (I->sparse || I->query_lod || I->shadow ||
           I->gather != AGX_GATHER_NONE)

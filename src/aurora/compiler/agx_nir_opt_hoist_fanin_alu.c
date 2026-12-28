@@ -321,6 +321,12 @@ place_src_cb(nir_src *src, void *state)
    return true;
 }
 
+struct latest_in_block_ctx {
+   nir_block *dest_blk;
+   const bool *in_cone;
+   nir_instr *latest;
+};
+
 static bool
 crosses_uniform_if(nir_block *block, nir_block *target)
 {
@@ -337,7 +343,67 @@ crosses_uniform_if(nir_block *block, nir_block *target)
 }
 
 static bool
-hoist_fanin_impl(nir_function_impl *impl)
+latest_in_block_cb(nir_src *src, void *state)
+{
+   struct latest_in_block_ctx *c = state;
+   nir_def *d = src->ssa;
+   nir_instr *si = nir_def_instr(d);
+   if (is_cheap_invariant(si))
+      return true;
+   if (si->block == c->dest_blk &&
+       (!c->latest || si->index > c->latest->index))
+      c->latest = si;
+   if (!c->in_cone[d->index]) {
+      nir_foreach_use(use, d) {
+         nir_instr *u = nir_src_use_instr(use);
+         if (u->block != c->dest_blk || u->type == nir_instr_type_jump)
+            continue;
+         nir_def *udef = nir_instr_def(u);
+         if (udef && c->in_cone[udef->index])
+            continue;
+         if (!c->latest || u->index > c->latest->index)
+            c->latest = u;
+      }
+   }
+   return true;
+}
+
+struct pull_inv_ctx {
+   nir_block *dest_blk;
+   nir_instr *before;
+   uint32_t prev_idx;
+   bool has_prev;
+};
+
+static bool
+pull_invariant_src_cb(nir_src *src, void *state)
+{
+   struct pull_inv_ctx *c = state;
+   nir_instr *si = nir_def_instr(src->ssa);
+   if (is_cheap_invariant(si) && si->block == c->dest_blk &&
+       (!c->has_prev || si->index > c->prev_idx) &&
+       nir_instr_next(si) != c->before) {
+      nir_instr_move(nir_before_instr(c->before), si);
+   }
+   return true;
+}
+
+static void
+reindex_block_if_dirty(nir_block *block, bool *block_dirty,
+                       uint32_t *block_next_idx)
+{
+   if (!block_dirty[block->index])
+      return;
+   uint32_t idx = 0;
+   nir_foreach_instr(instr, block)
+      instr->index = idx++;
+   block_next_idx[block->index] = idx;
+   block_dirty[block->index] = false;
+}
+
+static bool
+hoist_fanin_impl(nir_function_impl *impl, bool earliest_in_block,
+                 bool *placed_early_out)
 {
    if (exec_list_is_singular(&impl->body))
       return false;
@@ -356,6 +422,7 @@ hoist_fanin_impl(nir_function_impl *impl)
 
    unsigned stack_loop_depth[256];
    uint32_t stack_block_next_idx[256];
+   bool stack_block_dirty[256];
    nir_block *stack_earliest[2048];
    bool stack_in_cone[2048];
 
@@ -366,6 +433,9 @@ hoist_fanin_impl(nir_function_impl *impl)
       nr_blocks <= ARRAY_SIZE(stack_block_next_idx)
          ? stack_block_next_idx
          : malloc(nr_blocks * sizeof(*block_next_idx));
+   bool *block_dirty = nr_blocks <= ARRAY_SIZE(stack_block_dirty)
+                          ? stack_block_dirty
+                          : calloc(nr_blocks, sizeof(*block_dirty));
    nir_block **earliest = ssa_alloc <= ARRAY_SIZE(stack_earliest)
                              ? stack_earliest
                              : calloc(ssa_alloc, sizeof(*earliest));
@@ -373,11 +443,14 @@ hoist_fanin_impl(nir_function_impl *impl)
                       ? stack_in_cone
                       : calloc(ssa_alloc, sizeof(*in_cone));
 
-   if (!loop_depth || !block_next_idx || !earliest || !in_cone) {
+   if (!loop_depth || !block_next_idx || !block_dirty || !earliest ||
+       !in_cone) {
       if (loop_depth != stack_loop_depth)
          free(loop_depth);
       if (block_next_idx != stack_block_next_idx)
          free(block_next_idx);
+      if (block_dirty != stack_block_dirty)
+         free(block_dirty);
       if (earliest != stack_earliest)
          free(earliest);
       if (in_cone != stack_in_cone)
@@ -385,6 +458,8 @@ hoist_fanin_impl(nir_function_impl *impl)
       return false;
    }
 
+   if (block_dirty == stack_block_dirty)
+      memset(block_dirty, 0, nr_blocks * sizeof(*block_dirty));
    if (in_cone == stack_in_cone)
       memset(in_cone, 0, ssa_alloc * sizeof(*in_cone));
 
@@ -504,6 +579,12 @@ hoist_fanin_impl(nir_function_impl *impl)
 
                if (killed_halves >= added_halves + 2 &&
                    !crosses_uniform_if(block, target)) {
+                  if (earliest_in_block) {
+                     for (unsigned i = 0; i < cb.cone_count; ++i)
+                        reindex_block_if_dirty(cb.cone[i]->block, block_dirty,
+                                               block_next_idx);
+                  }
+
                   /* Sort cone in original (block->index, instr->index) order so
                    * every definition moves before its consumers. */
                   for (unsigned i = 1; i < cb.cone_count; ++i) {
@@ -539,9 +620,41 @@ hoist_fanin_impl(nir_function_impl *impl)
                            ? pc.best
                            : ci->block;
                      if (ci->block != dest_blk) {
-                        nir_instr_move(nir_after_block_before_jump(dest_blk),
-                                       ci);
-                        ci->index = block_next_idx[dest_blk->index]++;
+                        if (!earliest_in_block || is_cheap_invariant(ci)) {
+                           nir_instr_move(nir_after_block_before_jump(dest_blk),
+                                          ci);
+                           ci->index = block_next_idx[dest_blk->index]++;
+                        } else {
+                           reindex_block_if_dirty(dest_blk, block_dirty,
+                                                  block_next_idx);
+                           struct latest_in_block_ctx lc = {
+                              .dest_blk = dest_blk,
+                              .in_cone = in_cone,
+                              .latest = NULL,
+                           };
+                           nir_foreach_src(ci, latest_in_block_cb, &lc);
+                           if (lc.latest) {
+                              nir_instr_move(
+                                 nir_after_instr_and_phis(lc.latest), ci);
+                              nir_instr *prev = nir_instr_prev(ci);
+                              struct pull_inv_ctx pic = {
+                                 .dest_blk = dest_blk,
+                                 .before = ci,
+                                 .prev_idx = prev ? prev->index : 0,
+                                 .has_prev = prev != NULL,
+                              };
+                              nir_foreach_src(ci, pull_invariant_src_cb, &pic);
+                              nir_instr *next = nir_instr_next(ci);
+                              if (placed_early_out && next &&
+                                  next->type != nir_instr_type_jump)
+                                 *placed_early_out = true;
+                              block_dirty[dest_blk->index] = true;
+                           } else {
+                              nir_instr_move(
+                                 nir_after_block_before_jump(dest_blk), ci);
+                              ci->index = block_next_idx[dest_blk->index]++;
+                           }
+                        }
                         moved_any = true;
                      }
                   }
@@ -569,6 +682,8 @@ hoist_fanin_impl(nir_function_impl *impl)
       free(loop_depth);
    if (block_next_idx != stack_block_next_idx)
       free(block_next_idx);
+   if (block_dirty != stack_block_dirty)
+      free(block_dirty);
    if (earliest != stack_earliest)
       free(earliest);
    if (in_cone != stack_in_cone)
@@ -577,9 +692,12 @@ hoist_fanin_impl(nir_function_impl *impl)
 }
 
 bool
-agx_nir_opt_hoist_fanin_alu(nir_shader *shader)
+agx_nir_opt_hoist_fanin_alu_ex(nir_shader *shader, bool earliest_in_block,
+                               bool *placed_early_out)
 {
    bool progress = false;
+   if (placed_early_out)
+      *placed_early_out = false;
 
    nir_foreach_function_impl(impl, shader) {
       if (impl->function->is_preamble || exec_list_is_singular(&impl->body)) {
@@ -587,9 +705,16 @@ agx_nir_opt_hoist_fanin_alu(nir_shader *shader)
          continue;
       }
 
-      bool impl_progress = hoist_fanin_impl(impl);
+      bool impl_progress =
+         hoist_fanin_impl(impl, earliest_in_block, placed_early_out);
       progress |= nir_progress(impl_progress, impl, nir_metadata_control_flow);
    }
 
    return progress;
+}
+
+bool
+agx_nir_opt_hoist_fanin_alu(nir_shader *shader)
+{
+   return agx_nir_opt_hoist_fanin_alu_ex(shader, false, NULL);
 }

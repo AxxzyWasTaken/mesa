@@ -534,6 +534,11 @@ check_layered_multisample_pbe(void)
    assert((word0 & 0xf) == 8);
    assert(((word0 >> 58) & 3) == 0);
    assert(((word1 >> 44) & 0xffff) == 11);
+
+   semantic.samples = AGX_SAMPLE_COUNT_4;
+   assert(hk_pack_native_pbe(10, &packed, &semantic));
+   memcpy(&word0, (const uint8_t *)packed.opaque, sizeof(word0));
+   assert(((word0 >> 58) & 3) == 1);
 }
 
 static void
@@ -2351,7 +2356,8 @@ main(void)
       assert(!hk_pack_native_pbe(10, &packed, &semantic));
       semantic.buffer -= 16;
       semantic.page_aligned_layers = true;
-      assert(!hk_pack_native_pbe(10, &packed, &semantic));
+      assert(hk_pack_native_pbe(10, &packed, &semantic));
+      assert(!memcmp(&packed, expected_pbe, sizeof(expected_pbe)));
       semantic.page_aligned_layers = false;
       semantic.dimension = AGX_TEXTURE_DIMENSION_2D_ARRAY;
       assert(hk_pack_native_pbe(10, &packed, &semantic));

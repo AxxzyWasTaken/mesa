@@ -58,9 +58,9 @@ fixture_init(struct bind_tail_fixture *f, size_t stream_size,
    f->stream_mem = calloc(1, stream_size);
    f->streams_mem = calloc(1, 256 * 1024);
    f->main_mem = calloc(1, 256 * 1024);
-   f->dummy_vs = calloc(1, sizeof(struct hk_api_shader) +
-                              sizeof(struct hk_shader));
+   f->dummy_vs = calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
    CHECK(f->stream_mem && f->streams_mem && f->main_mem && f->dummy_vs);
+   f->dummy_vs->vk.stage = MESA_SHADER_VERTEX;
 
    f->pdev.dev.chip = AGX_CHIP_G17P;
    f->dev.vk.physical = &f->pdev.vk;
@@ -439,6 +439,89 @@ test_robust_index_marks_stream_linked_and_invalidates_tail(void)
 }
 
 static void
+test_external_vdm_links_clear_chunk_only_linked(void)
+{
+   /* 1. hk_g17p_queue_mesh_skip_link() clears chunk_only_linked. */
+   {
+      struct bind_tail_fixture f;
+      fixture_init(&f, 32768, 256);
+
+      struct hk_cs pre_cs = {
+         .type = HK_CS_CDM,
+         .cmd = &f.cmd,
+         .g17p_mesh_skip_pending =
+            {
+               .jobs = {.cpu = f.main_mem, .gpu = f.main_bo.addr},
+               .capacity = 4,
+            },
+      };
+      f.cmd.current_cs.pre_gfx = &pre_cs;
+      f.cs.stream_linked = true;
+      f.cs.chunk_only_linked = true;
+
+      uint8_t *patch_cpu = f.cs.current;
+      uint64_t patch_addr = hk_cs_current_addr(&f.cs);
+      f.cs.current += 32;
+
+      hk_g17p_queue_mesh_skip_link(&f.cmd, &f.cs, patch_cpu, patch_addr,
+                                   UINT64_C(0x600000), 0, 0, 0, 0);
+
+      CHECK(!vk_command_buffer_has_error(&f.cmd.vk));
+      CHECK(f.cs.stream_linked);
+      CHECK(!f.cs.chunk_only_linked);
+      CHECK(f.stream_bo.stream_linked);
+      CHECK(pre_cs.g17p_mesh_skip_pending.count == 1);
+
+      f.cmd.current_cs.pre_gfx = NULL;
+      fixture_fini(&f);
+   }
+
+   /* 2. hk_emit_robust_index() clears chunk_only_linked. */
+   {
+      struct bind_tail_fixture f;
+      fixture_init(&f, 32768, 256);
+
+      struct hk_robust_index_batch batch = {
+         .chunk_size = 4,
+         .capacity = 4,
+         .jobs = {.cpu = f.main_mem, .gpu = f.main_bo.addr},
+         .cs = &f.cs,
+      };
+      struct agx_draw draw = agx_draw_indexed_indirect(
+         UINT64_C(0x600000), UINT64_C(0x700000), 64, AGX_INDEX_SIZE_U16, false);
+
+      f.cs.stream_linked = true;
+      f.cs.chunk_only_linked = true;
+
+      hk_emit_robust_index(&f.cmd, &f.cs, draw, AGX_PRIMITIVE_TRIANGLES, false,
+                           &batch);
+
+      CHECK(!vk_command_buffer_has_error(&f.cmd.vk));
+      CHECK(f.cs.stream_linked);
+      CHECK(!f.cs.chunk_only_linked);
+
+      fixture_fini(&f);
+   }
+
+   /* 3. hk_agx3_close_dangling_bind_tail() clears chunk_only_linked. */
+   {
+      struct bind_tail_fixture f;
+      fixture_init(&f, 256, 256 - 16);
+
+      f.cs.stream_linked = true;
+      f.cs.chunk_only_linked = true;
+
+      hk_agx3_close_dangling_bind_tail(&f.cmd, &f.cs, true);
+
+      CHECK(!vk_command_buffer_has_error(&f.cmd.vk));
+      CHECK(f.cs.stream_linked);
+      CHECK(!f.cs.chunk_only_linked);
+
+      fixture_fini(&f);
+   }
+}
+
+static void
 test_fs_ppp_inline_patch_and_header_parity(void)
 {
    const enum agx_chip chips[] = {AGX_CHIP_G15G, AGX_CHIP_G16G, AGX_CHIP_G17P};
@@ -606,10 +689,9 @@ test_emit_native_bind_tail_dyn_gen_match(void)
    struct hk_g17p_prepared_bind_tail *prepared = &gfx->g17p_bind_tail;
 
    struct hk_api_shader *vs_api =
-      calloc(1, sizeof(struct hk_api_shader) +
-                   (HK_VS_VARIANT_HW + 1) * sizeof(struct hk_shader));
+      calloc(1, hk_api_shader_size(MESA_SHADER_VERTEX, 0));
    struct hk_api_shader *fs_api =
-      calloc(1, sizeof(struct hk_api_shader) + sizeof(struct hk_shader));
+      calloc(1, hk_api_shader_size(MESA_SHADER_FRAGMENT, 0));
    struct hk_linked_shader linked_fs = {0};
    CHECK(vs_api != NULL && fs_api != NULL);
    vs_api->vk.stage = MESA_SHADER_VERTEX;
@@ -718,6 +800,7 @@ main(void)
    test_indirect_multi_rollover_reemits_bind_tail();
    test_indirect_count2_rollover_reemits_bind_tail_and_selector();
    test_robust_index_marks_stream_linked_and_invalidates_tail();
+   test_external_vdm_links_clear_chunk_only_linked();
    test_fs_ppp_inline_patch_and_header_parity();
    test_ppp_record_cache_single_hash_slot();
    test_emit_native_bind_tail_dyn_gen_match();

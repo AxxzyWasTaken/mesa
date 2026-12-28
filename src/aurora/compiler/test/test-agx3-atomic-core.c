@@ -433,6 +433,22 @@ test_agx3b_high_uniform_device_bases(void)
       d.base = invalid_bases[i];
       assert(!agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3B, &d, out, &len));
    }
+
+   for (size_t i = 0; i < sizeof(valid_bases) / sizeof(valid_bases[0]); ++i) {
+      struct agx3_device_atomic_desc d =
+         valid_device_desc(AGX_ISA_ENCODING_AGX3C);
+      d.base_kind = AGX3_ATOMIC_BASE_UNIFORM;
+      d.base = valid_bases[i];
+      assert(agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3C, &d, out, &len));
+      assert(len > 0 && len <= AGX3_ATOMIC_MAX_LENGTH);
+   }
+   for (size_t i = 0; i < sizeof(invalid_bases) / sizeof(invalid_bases[0]); ++i) {
+      struct agx3_device_atomic_desc d =
+         valid_device_desc(AGX_ISA_ENCODING_AGX3C);
+      d.base_kind = AGX3_ATOMIC_BASE_UNIFORM;
+      d.base = invalid_bases[i];
+      assert(!agx3_atomic_encode_device(AGX_ISA_ENCODING_AGX3C, &d, out, &len));
+   }
 }
 
 static void

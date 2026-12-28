@@ -468,6 +468,55 @@ hk_nir_lb_same_scalar_or_push(nir_scalar a, nir_scalar b, unsigned depth)
    return false;
 }
 
+/* Return true when `init_s` is a grid-stride scaled init `wg_id[axis] * F`
+ * matching `step_s == num_wg[axis] * F` (ignoring base_workgroup_id == 0
+ * offsets). Since OP_CEIL_DIV_I32 verifies `step = num_wg[axis] * F <= INT32_MAX`
+ * with `F >= 1`, `0 <= init < step <= INT32_MAX` holds. */
+static inline bool
+hk_nir_lb_is_grid_stride_init(nir_scalar init_s, nir_scalar step_s,
+                              unsigned depth)
+{
+   init_s = nir_scalar_resolved(init_s.def, init_s.comp);
+   if (!depth || !nir_scalar_is_alu(init_s))
+      return false;
+   const nir_op op = nir_scalar_alu_op(init_s);
+   if (op == nir_op_iadd) {
+      nir_scalar s0 = nir_scalar_chase_alu_src(init_s, 0);
+      nir_scalar s1 = nir_scalar_chase_alu_src(init_s, 1);
+      if (hk_nir_lb_is_zero_when_base0(s0, depth - 1))
+         return hk_nir_lb_is_grid_stride_init(s1, step_s, depth - 1);
+      if (hk_nir_lb_is_zero_when_base0(s1, depth - 1))
+         return hk_nir_lb_is_grid_stride_init(s0, step_s, depth - 1);
+      return false;
+   }
+   if (op != nir_op_imul && op != nir_op_amul)
+      return false;
+   step_s = nir_scalar_resolved(step_s.def, step_s.comp);
+   if (!nir_scalar_is_alu(step_s) ||
+       (nir_scalar_alu_op(step_s) != nir_op_imul &&
+        nir_scalar_alu_op(step_s) != nir_op_amul))
+      return false;
+   nir_scalar i0 = nir_scalar_chase_alu_src(init_s, 0);
+   nir_scalar i1 = nir_scalar_chase_alu_src(init_s, 1);
+   nir_scalar st0 = nir_scalar_chase_alu_src(step_s, 0);
+   nir_scalar st1 = nir_scalar_chase_alu_src(step_s, 1);
+   for (unsigned a = 0; a < 2; ++a) {
+      nir_scalar wg = a == 0 ? i0 : i1;
+      nir_scalar fac = a == 0 ? i1 : i0;
+      unsigned axis = 0;
+      if (!hk_nir_lb_is_wg_id_axis(wg, &axis, 4))
+         continue;
+      for (unsigned c = 0; c < 2; ++c) {
+         nir_scalar nwg = c == 0 ? st0 : st1;
+         nir_scalar sfac = c == 0 ? st1 : st0;
+         if (hk_nir_lb_is_num_wg_axis(nwg, axis) &&
+             hk_nir_lb_same_scalar_or_push(fac, sfac, 2))
+            return true;
+      }
+   }
+   return false;
+}
+
 /* Return true when `init_s` is guaranteed >= 0 at dispatch time (with
  * base_group == 0 and grid * wg_size <= INT32_MAX). */
 static inline bool
@@ -504,41 +553,18 @@ hk_nir_lb_init_nonneg(nir_scalar init_s, nir_scalar step_s, bool is_unsigned,
       if (hk_nir_lb_is_zero_when_base0(s1, depth - 1))
          return hk_nir_lb_init_nonneg(s0, step_s, false, depth - 1);
    }
-   /* Grid-stride scaled init: wg_id[axis] * F with step == num_wg[axis] * F.
-    * Since OP_CEIL_DIV_I32 verifies step = num_wg[axis] * F <= INT32_MAX and
-    * F >= 1, 0 <= wg_id[axis] * F < step <= INT32_MAX cannot wrap negative. */
-   if (op == nir_op_imul || op == nir_op_amul) {
-      step_s = nir_scalar_resolved(step_s.def, step_s.comp);
-      if (nir_scalar_is_alu(step_s) &&
-          (nir_scalar_alu_op(step_s) == nir_op_imul ||
-           nir_scalar_alu_op(step_s) == nir_op_amul)) {
-         nir_scalar i0 = nir_scalar_chase_alu_src(init_s, 0);
-         nir_scalar i1 = nir_scalar_chase_alu_src(init_s, 1);
-         nir_scalar st0 = nir_scalar_chase_alu_src(step_s, 0);
-         nir_scalar st1 = nir_scalar_chase_alu_src(step_s, 1);
-         for (unsigned a = 0; a < 2; ++a) {
-            nir_scalar wg = a == 0 ? i0 : i1;
-            nir_scalar fac = a == 0 ? i1 : i0;
-            unsigned axis = 0;
-            if (!hk_nir_lb_is_wg_id_axis(wg, &axis, 4))
-               continue;
-            for (unsigned c = 0; c < 2; ++c) {
-               nir_scalar nwg = c == 0 ? st0 : st1;
-               nir_scalar sfac = c == 0 ? st1 : st0;
-               if (hk_nir_lb_is_num_wg_axis(nwg, axis) &&
-                   hk_nir_lb_same_scalar_or_push(fac, sfac, 2))
-                  return true;
-            }
-         }
-      }
-   }
+   if (op == nir_op_imul || op == nir_op_amul)
+      return hk_nir_lb_is_grid_stride_init(init_s, step_s, depth);
    return false;
 }
 
 static inline bool
 hk_nir_lb_is_const_div_or_shr(nir_scalar s, nir_scalar *num_out,
-                              uint32_t *div_out, bool *is_signed_out)
+                              uint32_t *div_out, bool *is_signed_out,
+                              bool *is_arith_shr_out)
 {
+   if (is_arith_shr_out)
+      *is_arith_shr_out = false;
    s = nir_scalar_resolved(s.def, s.comp);
    if (!nir_scalar_is_alu(s) || s.def->bit_size != 32)
       return false;
@@ -574,6 +600,8 @@ hk_nir_lb_is_const_div_or_shr(nir_scalar s, nir_scalar *num_out,
             *num_out = v;
             *div_out = 1u << sh;
             *is_signed_out = (op == nir_op_ishr);
+            if (is_arith_shr_out)
+               *is_arith_shr_out = (op == nir_op_ishr);
             return true;
          }
       }
@@ -798,7 +826,7 @@ hk_nir_lb_emit_push_or_grid_expr(struct hk_nir_lb_builder *b, nir_scalar s,
       nir_scalar num = {0};
       uint32_t div = 0;
       bool div_signed = false;
-      if (hk_nir_lb_is_const_div_or_shr(s, &num, &div, &div_signed) &&
+      if (hk_nir_lb_is_const_div_or_shr(s, &num, &div, &div_signed, NULL) &&
           div >= 2 && (!div_signed || !is_unsigned)) {
          const int num_op = hk_nir_lb_emit_push_or_grid_expr(
             b, num, !div_signed, is_limit, true, depth - 1);
@@ -943,6 +971,26 @@ hk_nir_lb_emit_grid_coord_max(struct hk_nir_lb_builder *b, nir_scalar s,
                                 b->nir->info.workgroup_size[2];
             if (sz <= UINT32_MAX)
                return hk_nir_lb_const(b, (uint32_t)sz);
+         }
+         return -1;
+      case nir_intrinsic_load_subgroup_invocation: {
+         const uint32_t max_sg =
+            (b->nir && b->nir->info.max_subgroup_size)
+               ? b->nir->info.max_subgroup_size
+               : 32u;
+         return hk_nir_lb_const(b, max_sg);
+      }
+      case nir_intrinsic_load_subgroup_id:
+         if (b->nir && !b->nir->info.workgroup_size_variable) {
+            const uint64_t sz = (uint64_t)b->nir->info.workgroup_size[0] *
+                                b->nir->info.workgroup_size[1] *
+                                b->nir->info.workgroup_size[2];
+            const uint32_t min_sg =
+               b->nir->info.min_subgroup_size ? b->nir->info.min_subgroup_size
+                                              : 1u;
+            const uint64_t nsg = (sz + min_sg - 1u) / min_sg;
+            if (nsg <= UINT32_MAX)
+               return hk_nir_lb_const(b, (uint32_t)nsg);
          }
          return -1;
       case nir_intrinsic_load_base_workgroup_id:
@@ -1198,14 +1246,94 @@ hk_nir_lb_try_window_trips(struct hk_nir_lb_builder *b, nir_scalar init_s,
 }
 
 static inline bool
-hk_nir_lb_is_halving_update(nir_scalar update, const nir_def *iv_def)
+hk_nir_lb_halving_init_nonneg(const struct hk_nir_lb_builder *b, nir_scalar s,
+                              unsigned depth)
+{
+   s = nir_scalar_resolved(s.def, s.comp);
+   if (s.def->bit_size != 32)
+      return false;
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_int(s) >= 0;
+   if (nir_scalar_is_intrinsic(s)) {
+      switch (nir_scalar_intrinsic_op(s)) {
+      case nir_intrinsic_load_local_invocation_id:
+      case nir_intrinsic_load_local_invocation_index:
+      case nir_intrinsic_load_workgroup_id:
+      case nir_intrinsic_load_num_workgroups:
+      case nir_intrinsic_load_base_workgroup_id:
+      case nir_intrinsic_load_subgroup_invocation:
+      case nir_intrinsic_load_subgroup_id:
+         return true;
+      case nir_intrinsic_load_workgroup_size:
+         return b->nir && !b->nir->info.workgroup_size_variable &&
+                s.comp < 3 && b->nir->info.workgroup_size[s.comp] <= INT32_MAX;
+      default:
+         return false;
+      }
+   }
+   if (!depth || !nir_scalar_is_alu(s))
+      return false;
+   const nir_op op = nir_scalar_alu_op(s);
+   if (op == nir_op_ushr) {
+      nir_scalar k = nir_scalar_chase_alu_src(s, 1);
+      return nir_scalar_is_const(k) && nir_scalar_as_uint(k) >= 1 &&
+             nir_scalar_as_uint(k) < 32;
+   }
+   if (op == nir_op_udiv) {
+      nir_scalar d = nir_scalar_chase_alu_src(s, 1);
+      return nir_scalar_is_const(d) && nir_scalar_as_uint(d) >= 2;
+   }
+   if (op == nir_op_iand) {
+      nir_scalar a0 = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar a1 = nir_scalar_chase_alu_src(s, 1);
+      return (nir_scalar_is_const(a0) && nir_scalar_as_int(a0) >= 0) ||
+             (nir_scalar_is_const(a1) && nir_scalar_as_int(a1) >= 0);
+   }
+   if (op == nir_op_ishr) {
+      nir_scalar k = nir_scalar_chase_alu_src(s, 1);
+      return nir_scalar_is_const(k) && nir_scalar_as_uint(k) < 32 &&
+             hk_nir_lb_halving_init_nonneg(b, nir_scalar_chase_alu_src(s, 0),
+                                           depth - 1);
+   }
+   if (op == nir_op_idiv) {
+      nir_scalar d = nir_scalar_chase_alu_src(s, 1);
+      return nir_scalar_is_const(d) && nir_scalar_as_int(d) > 0 &&
+             hk_nir_lb_halving_init_nonneg(b, nir_scalar_chase_alu_src(s, 0),
+                                           depth - 1);
+   }
+   if (op == nir_op_imax) {
+      return hk_nir_lb_halving_init_nonneg(b, nir_scalar_chase_alu_src(s, 0),
+                                           depth - 1) ||
+             hk_nir_lb_halving_init_nonneg(b, nir_scalar_chase_alu_src(s, 1),
+                                           depth - 1);
+   }
+   if (op == nir_op_imin) {
+      return hk_nir_lb_halving_init_nonneg(b, nir_scalar_chase_alu_src(s, 0),
+                                           depth - 1) &&
+             hk_nir_lb_halving_init_nonneg(b, nir_scalar_chase_alu_src(s, 1),
+                                           depth - 1);
+   }
+   return false;
+}
+
+static inline bool
+hk_nir_lb_is_halving_update(nir_scalar update, const nir_def *iv_def,
+                            uint32_t *div_out, bool *is_signed_out,
+                            bool *is_arith_shr_out)
 {
    nir_scalar num = {0};
    uint32_t div = 0;
    bool is_signed = false;
-   if (!hk_nir_lb_is_const_div_or_shr(update, &num, &div, &is_signed))
+   bool is_arith_shr = false;
+   if (!hk_nir_lb_is_const_div_or_shr(update, &num, &div, &is_signed,
+                                      &is_arith_shr))
       return false;
-   return num.def == iv_def && div >= 2;
+   if (num.def != iv_def || div < 2)
+      return false;
+   *div_out = div;
+   *is_signed_out = is_signed;
+   *is_arith_shr_out = is_arith_shr;
+   return true;
 }
 
 static inline bool
@@ -1227,23 +1355,47 @@ hk_nir_lb_is_halving_break(struct hk_nir_lb_builder *b, nir_scalar cond,
    if (s0.def->bit_size != 32 || s1.def->bit_size != 32)
       return false;
 
-   /* Normalize to: breaks when `cand <= 0` or `cand == 0`. */
+   /* Normalize to: breaks when `cand <= 0` (`breaks_on_neg = true`) or only
+    * when `cand == 0` (`breaks_on_neg = false`). */
    nir_scalar cand = {0};
    bool ok_rel = false;
+   bool breaks_on_neg = false;
    if (nir_scalar_is_const(s1)) {
       const int64_t c = nir_scalar_as_int(s1);
-      if (break_on_true)
-         ok_rel = (op == nir_op_ieq && c == 0) || (op == nir_op_ilt && c == 1);
-      else
-         ok_rel = (op == nir_op_ine && c == 0) || (op == nir_op_ige && c == 1);
+      if (break_on_true) {
+         if (op == nir_op_ieq && c == 0)
+            ok_rel = true;
+         else if (op == nir_op_ilt && c == 1) {
+            ok_rel = true;
+            breaks_on_neg = true;
+         }
+      } else {
+         if (op == nir_op_ine && c == 0)
+            ok_rel = true;
+         else if (op == nir_op_ige && c == 1) {
+            ok_rel = true;
+            breaks_on_neg = true;
+         }
+      }
       if (ok_rel)
          cand = s0;
    } else if (nir_scalar_is_const(s0)) {
       const int64_t c = nir_scalar_as_int(s0);
-      if (break_on_true)
-         ok_rel = (op == nir_op_ieq && c == 0) || (op == nir_op_ige && c == 0);
-      else
-         ok_rel = (op == nir_op_ine && c == 0) || (op == nir_op_ilt && c == 0);
+      if (break_on_true) {
+         if (op == nir_op_ieq && c == 0)
+            ok_rel = true;
+         else if (op == nir_op_ige && c == 0) {
+            ok_rel = true;
+            breaks_on_neg = true;
+         }
+      } else {
+         if (op == nir_op_ine && c == 0)
+            ok_rel = true;
+         else if (op == nir_op_ilt && c == 0) {
+            ok_rel = true;
+            breaks_on_neg = true;
+         }
+      }
       if (ok_rel)
          cand = s1;
    }
@@ -1292,43 +1444,92 @@ hk_nir_lb_is_halving_break(struct hk_nir_lb_builder *b, nir_scalar cond,
       if (!iv)
          return false;
    }
-   if (!hk_nir_lb_is_halving_update(nir_get_scalar(back_src->ssa, 0), &iv->def))
+   uint32_t div = 0;
+   bool is_signed = false;
+   bool is_arith_shr = false;
+   if (!hk_nir_lb_is_halving_update(nir_get_scalar(back_src->ssa, 0), &iv->def,
+                                    &div, &is_signed, &is_arith_shr))
       return false;
    nir_scalar init_s = nir_scalar_resolved(init_src->ssa, 0);
    if (nir_scalar_is_const(init_s)) {
       const int64_t v = nir_scalar_as_int(init_s);
-      if (v > 0 && v <= INT32_MAX) {
+      /* Signed arithmetic right shift converges negative values to -1, not 0,
+       * so a `!= 0` exit never terminates from a negative initial value. */
+      if (is_arith_shr && !breaks_on_neg && v < 0)
+         return false;
+      if (v == 0) {
+         *const_trips_out = bottom_tested ? 1ull : 0ull;
+         return true;
+      }
+      if (v > 0) {
          uint64_t t = 0;
-         for (uint32_t u = (uint32_t)v; u > 0; u >>= 1)
+         for (uint32_t u = (uint32_t)v; u > 0; u /= div)
             t++;
          *const_trips_out = t > 0 ? t : 1ull;
          return true;
       }
-      if (v <= 0) {
+      if (!is_signed) {
+         if (breaks_on_neg && !bottom_tested) {
+            *const_trips_out = 0ull;
+            return true;
+         }
+         uint64_t t = 0;
+         for (uint32_t u = (uint32_t)nir_scalar_as_uint(init_s); u > 0; u /= div)
+            t++;
+         *const_trips_out = t > 0 ? t : 1ull;
+         return true;
+      }
+      if (breaks_on_neg) {
          *const_trips_out = bottom_tested ? 1ull : 0ull;
          return true;
       }
+      uint64_t t = 0;
+      for (uint64_t mag = (uint64_t)(-(int64_t)v); mag > 0; mag /= div)
+         t++;
+      *const_trips_out = t > 0 ? t : 1ull;
+      return true;
    }
-   /* Try dynamic floor(log2(init_upper)) + 1 when init is push/grid-bounded. */
-   const uint8_t saved_count = *b->count;
-   const bool saved_failed = b->failed;
-   const int init_op = hk_nir_lb_emit_push_or_grid_expr(
-      b, init_s, false, true, true, 8);
-   if (init_op >= 0 && !b->failed) {
-      int lg = hk_nir_lb_emit(b, (struct hk_pack_loop_op){
-         .kind = HK_PACK_LOOP_OP_LOG2_PLUS1,
-         .lhs = (uint8_t)init_op,
-      });
-      if (lg >= 0 && bottom_tested)
-         lg = hk_nir_lb_max(b, lg, hk_nir_lb_const(b, 1));
-      if (lg >= 0 && !b->failed) {
-         *dyn_trips_out = lg;
-         return true;
+
+   const bool init_proven_nonneg = hk_nir_lb_halving_init_nonneg(b, init_s, 4);
+   uint32_t push_off = 0;
+   const bool init_is_direct_push = hk_nir_lb_push_offset(init_s, &push_off);
+   /* Signed arithmetic right shift with a `!= 0` exit only terminates when the
+    * initial value is guaranteed non-negative. */
+   if (is_arith_shr && !breaks_on_neg && !init_proven_nonneg &&
+       !init_is_direct_push)
+      return false;
+
+   /* Try dynamic floor(log2(init_upper)) + 1 when init is push/grid-bounded.
+    * When negative values do not break immediately (e.g. `!= 0` exit, or
+    * bottom-tested unsigned shift turning negative positive), require init to
+    * be proven non-negative or a direct push constant checked by
+    * PUSH_I32_NONNEG so subtractions like `A - lid` cannot undercount. */
+   const bool dyn_init_safe =
+      (breaks_on_neg && (is_signed || !bottom_tested)) ||
+      init_proven_nonneg || init_is_direct_push;
+   if (dyn_init_safe) {
+      const uint8_t saved_count = *b->count;
+      const bool saved_failed = b->failed;
+      const int init_op = hk_nir_lb_emit_push_or_grid_expr(
+         b, init_s, false, true, true, 8);
+      if (init_op >= 0 && !b->failed) {
+         int lg = hk_nir_lb_emit(b, (struct hk_pack_loop_op){
+            .kind = HK_PACK_LOOP_OP_LOG2_PLUS1,
+            .lhs = (uint8_t)init_op,
+         });
+         if (lg >= 0 && bottom_tested)
+            lg = hk_nir_lb_max(b, lg, hk_nir_lb_const(b, 1));
+         if (lg >= 0 && !b->failed) {
+            *dyn_trips_out = lg;
+            return true;
+         }
       }
+      *b->count = saved_count;
+      b->failed = saved_failed;
    }
-   *b->count = saved_count;
-   b->failed = saved_failed;
-   *const_trips_out = 32ull;
+   if (is_arith_shr && !breaks_on_neg && !init_proven_nonneg)
+      return false;
+   *const_trips_out = init_proven_nonneg ? 31ull : 32ull;
    return true;
 }
 
@@ -1560,11 +1761,14 @@ hk_nir_lb_loop_trips_node(struct hk_nir_lb_builder *b, nir_loop *loop)
                const int64_t stop_i = lim_i + (strict_bound ? 1 : 0);
                if (stop_i >= (int64_t)INT32_MIN + mag) {
                   uint64_t trips = 0;
+                  bool ok = true;
                   if (init_i >= stop_i)
                      trips = ((uint64_t)(init_i - stop_i) + (uint64_t)mag) / (uint64_t)mag;
-                  if (bottom_tested && trips == 0)
+                  else if (bottom_tested && init_i - mag < (int64_t)INT32_MIN)
+                     ok = false;
+                  if (ok && bottom_tested && trips == 0)
                      trips = 1;
-                  if (trips <= UINT32_MAX && trips < best_const_trips) {
+                  if (ok && trips <= UINT32_MAX && trips < best_const_trips) {
                      best_const_trips = trips;
                      found_const = true;
                   }
@@ -1627,22 +1831,36 @@ hk_nir_lb_loop_trips_node(struct hk_nir_lb_builder *b, nir_loop *loop)
                const int64_t init_i = nir_scalar_as_int(init_s);
                const int64_t step_i = nir_scalar_as_int(step_s);
                const int64_t limit_i = nir_scalar_as_int(limit_s) + (strict_gt ? 1 : 0);
-               if (step_i <= 0 || limit_i > (int64_t)INT32_MAX + 1)
+               if (step_i <= 0 || limit_i > (int64_t)INT32_MAX) {
                   ok = false;
-               else if (limit_i > init_i)
-                  trips = ((uint64_t)(limit_i - init_i) + (uint64_t)step_i - 1ull) / (uint64_t)step_i;
+               } else if (limit_i > init_i) {
+                  trips = ((uint64_t)(limit_i - init_i) + (uint64_t)step_i - 1ull) /
+                          (uint64_t)step_i;
+                  /* Verify the exiting update `init + trips * step` does not
+                   * wrap signed 32-bit past INT32_MAX (e.g. step > 1 skipping
+                   * past limit into negative values). */
+                  const uint64_t advance = trips * (uint64_t)step_i;
+                  if (advance > (uint64_t)((int64_t)INT32_MAX - init_i))
+                     ok = false;
+               } else if (bottom_tested && init_i + step_i > (int64_t)INT32_MAX) {
+                  ok = false;
+               }
             } else {
                const uint64_t init_u = nir_scalar_as_uint(init_s);
                const uint64_t step_u = nir_scalar_as_uint(step_s);
                const uint64_t limit_u = nir_scalar_as_uint(limit_s) + (strict_gt ? 1ull : 0ull);
-               if (step_u == 0 || (strict_gt && nir_scalar_as_uint(limit_s) == UINT32_MAX))
+               if (step_u == 0 || limit_u > (uint64_t)UINT32_MAX) {
                   ok = false;
-               else if (limit_u > init_u) {
+               } else if (limit_u > init_u) {
                   const uint64_t span = limit_u - init_u;
-                  if (span > UINT64_MAX - (step_u - 1ull))
+                  trips = (span + step_u - 1ull) / step_u;
+                  /* Verify `init + trips * step` does not wrap u32 past
+                   * UINT32_MAX back below limit. */
+                  const uint64_t advance = trips * step_u;
+                  if (advance > (uint64_t)UINT32_MAX - init_u)
                      ok = false;
-                  else
-                     trips = (span + step_u - 1ull) / step_u;
+               } else if (bottom_tested && init_u + step_u > (uint64_t)UINT32_MAX) {
+                  ok = false;
                }
             }
             if (ok && bottom_tested && trips == 0)
@@ -1680,8 +1898,70 @@ hk_nir_lb_loop_trips_node(struct hk_nir_lb_builder *b, nir_loop *loop)
                      .lhs = (uint8_t)lim_op,
                      .rhs = (uint8_t)stp_op,
                   });
-                  if (cdiv >= 0 && bottom_tested)
-                     cdiv = hk_nir_lb_max(b, cdiv, hk_nir_lb_const(b, 1));
+                  if (cdiv >= 0 && bottom_tested) {
+                     if (is_unsigned) {
+                        if (!(nir_scalar_is_const(init_s) &&
+                              nir_scalar_as_uint(init_s) == 0))
+                           cdiv = hk_nir_lb_add(b, cdiv, hk_nir_lb_const(b, 1));
+                        else
+                           cdiv = hk_nir_lb_max(b, cdiv, hk_nir_lb_const(b, 1));
+                     } else if (nir_scalar_is_const(init_s) &&
+                                nir_scalar_as_int(init_s) == 0) {
+                        cdiv = hk_nir_lb_max(b, cdiv, hk_nir_lb_const(b, 1));
+                     } else {
+                        /* Bottom-tested signed loops always execute
+                         * `init + step` once before the exit test. If
+                         * `init >= lim` and `init + step` wraps past INT32_MAX,
+                         * it lands near INT32_MIN < lim and runs billions of
+                         * iterations. Require `init_max + step <= INT32_MAX`. */
+                        const uint8_t chk_saved = *b->count;
+                        const bool chk_failed = b->failed;
+                        int init_max = hk_nir_lb_emit_grid_coord_max(b, init_s, 6);
+                        if (init_max < 0) {
+                           *b->count = chk_saved;
+                           b->failed = chk_failed;
+                           if (hk_nir_lb_is_grid_stride_init(init_s, step_s, 4))
+                              init_max = stp_op;
+                        }
+                        if (init_max < 0 || b->failed) {
+                           cdiv = -1;
+                        } else {
+                           uint32_t init_c = 0;
+                           if (hk_nir_lb_is_const(b, init_max, &init_c) &&
+                               init_c == 0) {
+                              *b->count = chk_saved;
+                              b->failed = chk_failed;
+                              cdiv = hk_nir_lb_max(b, cdiv, hk_nir_lb_const(b, 1));
+                           } else {
+                              const int init_plus_step =
+                                 hk_nir_lb_add(b, init_max, stp_op);
+                              uint32_t sum_c = 0;
+                              if (init_plus_step < 0 || b->failed) {
+                                 cdiv = -1;
+                              } else if (hk_nir_lb_is_const(b, init_plus_step,
+                                                            &sum_c)) {
+                                 if (sum_c > (uint32_t)INT32_MAX) {
+                                    cdiv = -1;
+                                 } else {
+                                    *b->count = chk_saved;
+                                    b->failed = chk_failed;
+                                    cdiv = hk_nir_lb_max(b, cdiv,
+                                                         hk_nir_lb_const(b, 1));
+                                 }
+                              } else {
+                                 const int chk = hk_nir_lb_emit(
+                                    b, (struct hk_pack_loop_op){
+                                       .kind = HK_PACK_LOOP_OP_ASSERT_I32,
+                                       .lhs = (uint8_t)init_plus_step,
+                                    });
+                                 cdiv = hk_nir_lb_add(b, cdiv, chk);
+                                 cdiv = hk_nir_lb_max(b, cdiv,
+                                                      hk_nir_lb_const(b, 1));
+                              }
+                           }
+                        }
+                     }
+                  }
                   if (cdiv >= 0 && !b->failed)
                      dyn_trips_op = cdiv;
                }

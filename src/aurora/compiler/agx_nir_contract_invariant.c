@@ -155,8 +155,10 @@ agx_nir_contract_invariant(nir_shader *nir)
          invariant_temp |= var->data.invariant;
    }
 
-   if (!invariant && !invariant_temp)
+   if (!invariant && !invariant_temp) {
+      nir_shader_preserve_all_metadata(nir);
       return false;
+   }
 
    bool progress = false;
 

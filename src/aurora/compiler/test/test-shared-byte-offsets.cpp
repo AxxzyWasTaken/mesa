@@ -958,12 +958,23 @@ TEST(GemmMatch, SharedAccessAfterLoop) { check_gemm_refusal(GemmMutation::Shared
 enum class DirectGemmCase {
    UnguardedBC,
    GuardedClampC,
+   GuardedRowBiasC,
+   GuardedRowBiasSpeculativeC,
+   DeepRowBaseC4,
+   DeepRowBaseC5,
+   DeepRowBaseC6,
    DirectBExtraReader,
    DirectBWriteableLoad,
    DirectBInLoopExternalWrite,
    DirectCPreLoopWrite,
    DirectCPostLoopRead,
    DirectCNonAdjacentGuardedIfs,
+   DirectCBiasRowRestrict,
+   DirectCBiasColRestrict,
+   DirectCBiasConstant,
+   DirectCBiasMutable,
+   DirectCBiasAliasedRO,
+   DirectCBiasSameBaseAsC,
 };
 
 static nir_builder
@@ -1000,6 +1011,18 @@ build_direct_gemm_shader(DirectGemmCase tc, bool sign_extend = false)
    nir_def *col = nir_iadd(&b, col_orig, x);
    nir_def *row_orig = nir_ishl_imm(&b, nir_channel(&b, wg, 1), 5);
    nir_def *c_row_base = nir_iadd(&b, row_orig, y8);
+   if (tc == DirectGemmCase::DeepRowBaseC4 ||
+       tc == DirectGemmCase::DeepRowBaseC5 ||
+       tc == DirectGemmCase::DeepRowBaseC6) {
+      unsigned extra = tc == DirectGemmCase::DeepRowBaseC4 ? 3u
+                     : tc == DirectGemmCase::DeepRowBaseC5 ? 4u
+                                                           : 5u;
+      for (unsigned e = 0; e < extra; ++e) {
+         nir_def *u = nir_load_push_constant(
+            &b, 1, 32, nir_imm_int(&b, 48 + 4 * e), .range = 4);
+         c_row_base = nir_iadd(&b, c_row_base, u);
+      }
+   }
 
    nir_def *zero = nir_imm_float(&b, 0.0f);
    nir_def *one = nir_imm_float(&b, 1.0f);
@@ -1115,12 +1138,71 @@ build_direct_gemm_shader(DirectGemmCase tc, bool sign_extend = false)
 
    const bool guarded =
       tc == DirectGemmCase::GuardedClampC ||
+      tc == DirectGemmCase::GuardedRowBiasC ||
+      tc == DirectGemmCase::GuardedRowBiasSpeculativeC ||
       tc == DirectGemmCase::DirectCNonAdjacentGuardedIfs;
+   const bool row_bias =
+      tc == DirectGemmCase::GuardedRowBiasC ||
+      tc == DirectGemmCase::GuardedRowBiasSpeculativeC;
+
+   const bool has_bias =
+      tc == DirectGemmCase::DirectCBiasRowRestrict ||
+      tc == DirectGemmCase::DirectCBiasColRestrict ||
+      tc == DirectGemmCase::DirectCBiasConstant ||
+      tc == DirectGemmCase::DirectCBiasMutable ||
+      tc == DirectGemmCase::DirectCBiasAliasedRO ||
+      tc == DirectGemmCase::DirectCBiasSameBaseAsC;
+   nir_def *bias_base =
+      tc == DirectGemmCase::DirectCBiasSameBaseAsC ? c_base : aux_base;
+   nir_def *col_bias = NULL;
+   if (tc == DirectGemmCase::DirectCBiasColRestrict) {
+      col_bias = nir_load_agx(
+         &b, 1, 32, bias_base, col,
+         .access = (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_RESTRICT),
+         .base = 0, .format = PIPE_FORMAT_R32_UINT, .sign_extend = sign_extend);
+   }
 
    for (unsigned row = 0; row < AGX_GEMM_ROWS_PER_LANE; ++row) {
       nir_def *c_row = nir_iadd_imm(&b, c_row_base, row);
       nir_def *c_idx = nir_iadd(&b, nir_imul(&b, c_row, c_stride), col);
       nir_def *val = &exit_phi[row]->def;
+      if (has_bias) {
+         nir_def *bv = col_bias;
+         if (!bv) {
+            if (tc == DirectGemmCase::DirectCBiasConstant) {
+               bv = nir_load_constant_agx(&b, 1, 32, bias_base, c_row,
+                                          .access = (gl_access_qualifier)0,
+                                          .base = 0,
+                                          .format = PIPE_FORMAT_R32_UINT,
+                                          .sign_extend = sign_extend);
+            } else {
+               gl_access_qualifier bacc = (gl_access_qualifier)0;
+               if (tc == DirectGemmCase::DirectCBiasRowRestrict ||
+                   tc == DirectGemmCase::DirectCBiasSameBaseAsC) {
+                  bacc = (gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                               ACCESS_RESTRICT);
+               } else if (tc == DirectGemmCase::DirectCBiasAliasedRO) {
+                  bacc = (gl_access_qualifier)(ACCESS_NON_WRITEABLE |
+                                               ACCESS_CAN_REORDER);
+               }
+               bv = nir_load_agx(&b, 1, 32, bias_base, c_row, .access = bacc,
+                                 .base = 0, .format = PIPE_FORMAT_R32_UINT,
+                                 .sign_extend = sign_extend);
+            }
+         }
+         val = nir_fadd(&b, val, bv);
+      } else if (row_bias) {
+         const gl_access_qualifier bias_acc =
+            tc == DirectGemmCase::GuardedRowBiasSpeculativeC
+               ? (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_RESTRICT |
+                                       ACCESS_CAN_SPECULATE)
+               : (gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_RESTRICT);
+         nir_def *bias_val = nir_load_agx(&b, 1, 32, aux_base, c_row,
+                                          .access = bias_acc, .base = 0,
+                                          .format = PIPE_FORMAT_R32_UINT,
+                                          .sign_extend = sign_extend);
+         val = nir_fadd(&b, val, bias_val);
+      }
       if (tc == DirectGemmCase::GuardedClampC) {
          val = nir_fmin_agx(&b, nir_fmax_agx(&b, val, nir_imm_float(&b, 0.0f)),
                             nir_imm_float(&b, 6.0f));
@@ -1274,6 +1356,129 @@ TEST(GemmMatch, DirectCRejectsNonAdjacentGuardedIfs)
    EXPECT_TRUE(match.b_direct);
    EXPECT_FALSE(match.c_direct);
    ralloc_free(b.shader);
+}
+
+TEST(GemmMatch, DirectCBiasAliasSafetyAndRestrictPreservation)
+{
+   /* Provably non-aliased bias loads (distinct restrict NonWritable load_agx or
+    * load_constant_agx) keep c_direct and lower cleanly. */
+   for (DirectGemmCase tc : {DirectGemmCase::DirectCBiasRowRestrict,
+                             DirectGemmCase::DirectCBiasColRestrict,
+                             DirectGemmCase::DirectCBiasConstant}) {
+      SCOPED_TRACE((int)tc);
+      nir_builder b = build_direct_gemm_shader(tc);
+      struct agx_gemm_match match = {};
+      ASSERT_TRUE(agx_nir_match_gemm(b.shader, &match));
+      EXPECT_TRUE(match.b_direct);
+      EXPECT_TRUE(match.c_direct);
+      ASSERT_EQ(match.c_group_count, 1u);
+      EXPECT_EQ(match.c_groups[0].bias_kind,
+                tc == DirectGemmCase::DirectCBiasColRestrict
+                   ? AGX_GEMM_BIAS_COL
+                   : AGX_GEMM_BIAS_ROW);
+      ASSERT_TRUE(agx_nir_lower_gemm(b.shader, &match));
+      nir_validate_shader(b.shader, "gemm-direct bias lowered");
+      ralloc_free(b.shader);
+   }
+
+   /* Mutable bias loads, NonWritable loads without ACCESS_RESTRICT, or bias
+    * sharing the C store base must reject c_direct (falling back to the safe
+    * shared-staged C epilogue) rather than reordering bias loads across C
+    * stores. */
+   for (DirectGemmCase tc : {DirectGemmCase::DirectCBiasMutable,
+                             DirectGemmCase::DirectCBiasAliasedRO,
+                             DirectGemmCase::DirectCBiasSameBaseAsC}) {
+      SCOPED_TRACE((int)tc);
+      nir_builder b = build_direct_gemm_shader(tc);
+      struct agx_gemm_match match = {};
+      ASSERT_TRUE(agx_nir_match_gemm(b.shader, &match));
+      EXPECT_TRUE(match.b_direct);
+      EXPECT_FALSE(match.c_direct);
+      ralloc_free(b.shader);
+   }
+}
+
+/* M19: On the c_direct boundary slow path, row-bias loads without
+ * ACCESS_CAN_SPECULATE must be guarded by at least one in-bounds column so
+ * lanes with c_row < m_lim && c_col + off >= n_lim never speculate. */
+TEST(GemmMatch, DirectCRowBiasBoundaryGuardsWithoutCanSpeculate)
+{
+   for (bool can_speculate : {false, true}) {
+      SCOPED_TRACE(can_speculate);
+      nir_builder b = build_direct_gemm_shader(
+         can_speculate ? DirectGemmCase::GuardedRowBiasSpeculativeC
+                       : DirectGemmCase::GuardedRowBiasC);
+      struct agx_gemm_match match = {};
+      ASSERT_TRUE(agx_nir_match_gemm(b.shader, &match));
+      ASSERT_TRUE(match.c_direct);
+      ASSERT_EQ(match.c_group_count, 1u);
+      EXPECT_TRUE(match.c_groups[0].guarded);
+      EXPECT_EQ(match.c_groups[0].bias_kind, AGX_GEMM_BIAS_ROW);
+      nir_def *bias_base = match.c_groups[0].bias_base;
+
+      ASSERT_TRUE(agx_nir_lower_gemm(b.shader, &match));
+      nir_validate_shader(b.shader, "gemm-direct row bias boundary");
+
+      /* Count row-bias loads in interior fast path vs boundary slow path and
+       * inspect whether the slow-path load sits inside a nested column guard. */
+      unsigned bias_loads = 0;
+      unsigned slow_nested_guards = 0;
+      nir_foreach_block(block, b.impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_agx ||
+                intr->src[0].ssa != bias_base)
+               continue;
+            bias_loads++;
+            /* Count enclosing nir_if depth inside the c_interior if/else.
+             * Fast path is depth 1 (inside c_interior->then_list).
+             * Slow path unguarded is depth 2 (inside c_interior->else -> row_if).
+             * Slow path guarded is depth 3 (inside c_interior->else -> row_if -> rb_if). */
+            unsigned if_depth = 0;
+            for (nir_cf_node *n = block->cf_node.parent; n; n = n->parent) {
+               if (n->type == nir_cf_node_if)
+                  if_depth++;
+            }
+            if (if_depth >= 3)
+               slow_nested_guards++;
+         }
+      }
+      /* 1 load in interior fast path + 1 load in boundary slow path. */
+      EXPECT_EQ(bias_loads, 2u);
+      EXPECT_EQ(slow_nested_guards, can_speculate ? 0u : 1u);
+      ralloc_free(b.shader);
+   }
+}
+
+/* M20: match_add_local_y8() must match emit_tile_base_y_scalar()'s recursion
+ * depth bound so >= 5 uniform additions never hit UNREACHABLE. */
+TEST(GemmMatch, DirectCRowBaseDeepUniformAddChainDoesNotCrash)
+{
+   /* 4 additions on (local_id.y << 3): within depth limit -> c_direct matches & lowers. */
+   {
+      nir_builder b = build_direct_gemm_shader(DirectGemmCase::DeepRowBaseC4);
+      struct agx_gemm_match match = {};
+      ASSERT_TRUE(agx_nir_match_gemm(b.shader, &match));
+      EXPECT_TRUE(match.c_direct);
+      ASSERT_TRUE(agx_nir_lower_gemm(b.shader, &match));
+      nir_validate_shader(b.shader, "gemm-direct deep row base 4");
+      ralloc_free(b.shader);
+   }
+
+   /* 5 and 6 additions: exceed depth 4 -> c_direct declines cleanly without crashing. */
+   for (DirectGemmCase tc :
+        {DirectGemmCase::DeepRowBaseC5, DirectGemmCase::DeepRowBaseC6}) {
+      SCOPED_TRACE(static_cast<int>(tc));
+      nir_builder b = build_direct_gemm_shader(tc);
+      struct agx_gemm_match match = {};
+      ASSERT_TRUE(agx_nir_match_gemm(b.shader, &match));
+      EXPECT_FALSE(match.c_direct);
+      ASSERT_TRUE(agx_nir_lower_gemm(b.shader, &match));
+      nir_validate_shader(b.shader, "gemm-direct deep row base fallback");
+      ralloc_free(b.shader);
+   }
 }
 
 /* G18G (AGX3C with emit_agx3d) supports 8x8 f32 matmad and runs the 32x32
@@ -1886,7 +2091,7 @@ TEST(SharedByteOffsets, G13xDynamicByteOffset)
                                .align_mul = 1)
             : nir_def_as_intrinsic(nir_load_shared(&b, 1, c.bits, offset,
                                                     .align_mul = 1));
-         EXPECT_EQ(agx_nir_opt_g13x_shared_offsets(b.shader), c.fold);
+         EXPECT_EQ(agx_nir_opt_shared_offsets(b.shader), c.fold);
          EXPECT_EQ(nir_intrinsic_base(intr), c.fold ? c.add : 0);
          if (c.fold) {
             nir_def *base = nir_get_io_offset_src(intr)->ssa;
@@ -1912,12 +2117,12 @@ TEST(SharedByteOffsets, G13xFixedByteOffset)
       nir_intrinsic_instr *store =
          nir_store_shared(&b, value, offset, .align_mul = 4);
       bool fold = bytes > 0 && bytes % 16 == 0;
-      EXPECT_EQ(agx_nir_opt_g13x_shared_offsets(b.shader), fold);
+      EXPECT_EQ(agx_nir_opt_shared_offsets(b.shader), fold);
       for (auto *intr : {nir_def_as_intrinsic(value), store}) {
          EXPECT_EQ(nir_intrinsic_base(intr), fold ? bytes : 0);
          EXPECT_EQ(nir_src_as_uint(*nir_get_io_offset_src(intr)), fold ? 0 : bytes);
       }
-      EXPECT_FALSE(agx_nir_opt_g13x_shared_offsets(b.shader));
+      EXPECT_FALSE(agx_nir_opt_shared_offsets(b.shader));
       nir_validate_shader(b.shader, "G13X fixed byte offset");
       ralloc_free(b.shader);
    }
@@ -1951,7 +2156,7 @@ TEST(SharedByteOffsets, G13xWiden16x2Load)
                                       .align_mul = c.align_mul);
       nir_store_global(&b, pair, nir_imm_int64(&b, 0), .align_mul = 4);
 
-      EXPECT_EQ(agx_nir_opt_g13x_shared_offsets(b.shader), c.expect_progress);
+      EXPECT_EQ(agx_nir_opt_shared_offsets(b.shader), c.expect_progress);
       nir_opt_dce(b.shader);
 
       unsigned load32 = 0, load16 = 0;
@@ -1996,7 +2201,7 @@ TEST(SharedByteOffsets, G13xDeepBitwiseTermBound)
       nir_def_as_intrinsic(nir_load_shared(&b, 1, 32, offset, .align_mul = 4));
    nir_store_global(&b, &load->def, nir_imm_int64(&b, 0), .align_mul = 4);
 
-   EXPECT_TRUE(agx_nir_opt_g13x_shared_offsets(b.shader));
+   EXPECT_TRUE(agx_nir_opt_shared_offsets(b.shader));
    EXPECT_EQ(nir_intrinsic_base(load), 64);
    nir_validate_shader(b.shader, "G13X deep bitwise bound result");
    ralloc_free(b.shader);
@@ -3476,12 +3681,16 @@ eval_u32_def(nir_def *def, const uint32_t push[3])
       return src(0) & src(1);
    case nir_op_ior:
       return src(0) | src(1);
+   case nir_op_ixor:
+      return src(0) ^ src(1);
    case nir_op_ishl:
       return src(0) << (src(1) & 31u);
    case nir_op_ushr:
       return src(0) >> (src(1) & 31u);
    case nir_op_iadd:
       return src(0) + src(1);
+   case nir_op_isub:
+      return src(0) - src(1);
    case nir_op_imul:
       return src(0) * src(1);
    case nir_op_ult:
@@ -4062,7 +4271,7 @@ TEST(SharedByteOffsets, MultiFunctionRangeCacheIsolation)
       nir_validate_shader(b1.shader, "multi-fn before");
 
       if (test_g13x)
-         EXPECT_TRUE(agx_nir_opt_g13x_shared_offsets(b1.shader));
+         EXPECT_TRUE(agx_nir_opt_shared_offsets(b1.shader));
       else
          EXPECT_TRUE(agx_nir_opt_shared_byte_offsets(b1.shader));
       nir_validate_shader(b1.shader, "multi-fn after");
@@ -4470,4 +4679,235 @@ TEST(WrappedCoordinates, FoldPixelTransformOnlyWithPrivateWords)
       }
       ralloc_free(b.shader);
    }
+}
+
+TEST(SharedByteOffsets, DivideExactSubBitopsAndBcsel)
+{
+   /* Positives: 32-bit byte arithmetic through isub, ior, ixor, masked iand,
+    * and bcsel divides cleanly by 4 into 16-bit element indices with zero
+    * per-access ushr instructions. */
+   {
+      nir_builder b = workgroup_shader("shared-divide-exact-rich");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+
+      nir_def *o_sub = nir_isub(&b, nir_ishl_imm(&b, x, 2), nir_imm_int(&b, 4));
+      nir_def *o_or =
+         nir_ior(&b, nir_ishl_imm(&b, x, 4), nir_ishl_imm(&b, y, 2));
+      nir_def *o_xor =
+         nir_ixor(&b, nir_ishl_imm(&b, x, 2), nir_imm_int(&b, 16));
+      nir_def *o_and = nir_iand_imm(&b, nir_ishl_imm(&b, x, 2), 0x3ffu);
+      nir_def *o_sel = nir_bcsel(&b, nir_ult_imm(&b, x, 4),
+                                 nir_ishl_imm(&b, x, 2),
+                                 nir_ishl_imm(&b, y, 2));
+
+      nir_store_shared(&b, nir_imm_int(&b, 1), o_sub, .align_mul = 4);
+      nir_store_shared(&b, nir_imm_int(&b, 2), o_or, .align_mul = 4);
+      nir_store_shared(&b, nir_imm_int(&b, 3), o_xor, .align_mul = 4);
+      nir_store_shared(&b, nir_imm_int(&b, 4), o_and, .align_mul = 4);
+      nir_store_shared(&b, nir_imm_int(&b, 5), o_sel, .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_lower_shared_bitsize(b.shader, true));
+      nir_opt_dce(b.shader);
+      nir_validate_shader(b.shader, "shared-divide-exact-rich");
+      EXPECT_EQ(count_alu(b.shader, nir_op_ushr), 0u);
+      ralloc_free(b.shader);
+   }
+
+   /* Negatives: narrow 16-bit isub (wrap hazard), bcsel with non-divisible
+    * arm, iand(x, 0xfffffffc) with non-divisible variable, and partial isub
+    * must all keep ushr and emit no orphaned dead ops. */
+   {
+      nir_builder b = workgroup_shader("shared-divide-exact-neg");
+      nir_def *id = nir_load_local_invocation_id(&b);
+      nir_def *x = nir_channel(&b, id, 0);
+      nir_def *y = nir_channel(&b, id, 1);
+
+      nir_def *o_narrow =
+         nir_isub(&b, nir_ishl_imm(&b, nir_u2u16(&b, x), 2),
+                  nir_imm_intN_t(&b, 4, 16));
+      nir_def *o_bad_sel =
+         nir_bcsel(&b, nir_ult_imm(&b, x, 4), nir_ishl_imm(&b, x, 2), y);
+      nir_def *o_bad_and = nir_iand_imm(&b, x, 0xfffffffcu);
+      nir_def *o_bad_sub = nir_isub(&b, nir_ishl_imm(&b, x, 2), y);
+
+      nir_store_shared(&b, nir_imm_int(&b, 1), o_narrow, .align_mul = 4);
+      nir_store_shared(&b, nir_imm_int(&b, 2), o_bad_sel, .align_mul = 4);
+      nir_store_shared(&b, nir_imm_int(&b, 3), o_bad_and, .align_mul = 4);
+      nir_store_shared(&b, nir_imm_int(&b, 4), o_bad_sub, .align_mul = 4);
+
+      EXPECT_TRUE(agx_nir_lower_shared_bitsize(b.shader, true));
+      nir_validate_shader(b.shader, "shared-divide-exact-neg");
+      EXPECT_EQ(count_alu(b.shader, nir_op_ushr), 4u);
+      ralloc_free(b.shader);
+   }
+}
+
+TEST(SharedByteOffsets, KnownZeroBitsRichOpsDisjointIor)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "known-zero-rich-ior");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+   nir_def *y = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 4), .range = 4);
+   nir_def *z = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 8), .range = 4);
+
+   /* Positives (all 5 must fuse ior -> imadshl_agx):
+    * 0: carry-bounded iadd: (x&3) + (y&3) <= 6 -> bits 3..31 known zero.
+    * 1: carry-free disjoint iadd: (x&3) + ((y&3)<<4) -> bits 2..3 known zero.
+    * 2: isub trailing zeros: ((x<<4) - (y<<4)) -> bits 0..3 known zero.
+    * 3: ixor: (x&3) ^ (y&3) -> bits 2..31 known zero.
+    * 4: bcsel: bcsel(x<4, x&3, y&3) -> bits 2..31 known zero. */
+   nir_def *p0 = nir_ior(&b,
+                         nir_iadd(&b, nir_iand_imm(&b, x, 3u),
+                                  nir_iand_imm(&b, y, 3u)),
+                         nir_ishl_imm(&b, nir_iand_imm(&b, z, 3u), 3));
+   nir_def *p1 =
+      nir_ior(&b,
+              nir_iadd(&b, nir_iand_imm(&b, x, 3u),
+                       nir_ishl_imm(&b, nir_iand_imm(&b, y, 3u), 4)),
+              nir_ishl_imm(&b, nir_iand_imm(&b, z, 3u), 2));
+   nir_def *p2 =
+      nir_ior(&b,
+              nir_isub(&b, nir_ishl_imm(&b, x, 4), nir_ishl_imm(&b, y, 4)),
+              nir_ishl_imm(&b, nir_iand_imm(&b, z, 3u), 2));
+   nir_def *p3 = nir_ior(&b,
+                         nir_ixor(&b, nir_iand_imm(&b, x, 3u),
+                                  nir_iand_imm(&b, y, 3u)),
+                         nir_ishl_imm(&b, nir_iand_imm(&b, z, 3u), 2));
+   nir_def *p4 =
+      nir_ior(&b,
+              nir_bcsel(&b, nir_ult_imm(&b, x, 4), nir_iand_imm(&b, x, 3u),
+                        nir_iand_imm(&b, y, 3u)),
+              nir_ishl_imm(&b, nir_iand_imm(&b, z, 3u), 2));
+
+   /* Negatives (both must keep nir_op_ior):
+    * 5: iadd carry into bit 2 collides with (z&3)<<2.
+    * 6: isub borrow sets upper bits including bit 3..4. */
+   nir_def *n0 = nir_ior(&b,
+                         nir_iadd(&b, nir_iand_imm(&b, x, 3u),
+                                  nir_iand_imm(&b, y, 3u)),
+                         nir_ishl_imm(&b, nir_iand_imm(&b, z, 3u), 2));
+   nir_def *n1 = nir_ior(&b,
+                         nir_isub(&b, nir_iand_imm(&b, x, 3u),
+                                  nir_iand_imm(&b, y, 3u)),
+                         nir_ishl_imm(&b, nir_iand_imm(&b, z, 3u), 3));
+
+   nir_intrinsic_instr *st[7] = {
+      nir_store_global(&b, p0, nir_imm_int64(&b, 0), .align_mul = 4),
+      nir_store_global(&b, p1, nir_imm_int64(&b, 4), .align_mul = 4),
+      nir_store_global(&b, p2, nir_imm_int64(&b, 8), .align_mul = 4),
+      nir_store_global(&b, p3, nir_imm_int64(&b, 12), .align_mul = 4),
+      nir_store_global(&b, p4, nir_imm_int64(&b, 16), .align_mul = 4),
+      nir_store_global(&b, n0, nir_imm_int64(&b, 20), .align_mul = 4),
+      nir_store_global(&b, n1, nir_imm_int64(&b, 24), .align_mul = 4),
+   };
+
+   const uint32_t samples[][3] = {
+      {0u, 3u, 3u},
+      {3u, 3u, 1u},
+      {0x12345678u, 0x9abcdef3u, 0x00000002u},
+      {0xffffffffu, 0x00000000u, 0xffffffffu},
+   };
+   uint32_t before[4][7];
+   for (unsigned s = 0; s < 4; ++s)
+      for (unsigned k = 0; k < 7; ++k)
+         before[s][k] = eval_u32_def(st[k]->src[0].ssa, samples[s]);
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "known-zero-rich-ior");
+
+   for (unsigned s = 0; s < 4; ++s)
+      for (unsigned k = 0; k < 7; ++k)
+         EXPECT_EQ(eval_u32_def(st[k]->src[0].ssa, samples[s]), before[s][k])
+            << "s=" << s << " k=" << k;
+
+   for (unsigned k = 0; k < 5; ++k)
+      EXPECT_EQ(nir_def_as_alu(st[k]->src[0].ssa)->op, nir_op_imadshl_agx)
+         << "k=" << k;
+   EXPECT_EQ(nir_def_as_alu(st[5]->src[0].ssa)->op, nir_op_ior);
+   EXPECT_EQ(nir_def_as_alu(st[6]->src[0].ssa)->op, nir_op_ior);
+   ralloc_free(b.shader);
+}
+
+TEST(SharedByteOffsets, BitfieldSlicesShiftedMasksAndInPlaceEmit)
+{
+   nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL,
+                                                  "shifted-mask-slices");
+   nir_def *x = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .range = 4);
+
+   /* 0: In-place shifted masks -> single iand(x, 0x00ffff00). */
+   nir_def *r0 =
+      nir_ior(&b, nir_iand_imm(&b, x, 0x0000ff00u),
+              nir_iand_imm(&b, x, 0x00ff0000u));
+   /* 1: Full 32-bit identity merge -> x directly (0 ALUs). */
+   nir_def *r1 =
+      nir_ior(&b, nir_iand_imm(&b, x, 0x00ffffffu),
+              nir_iand_imm(&b, x, 0xff000000u));
+   /* 2: Shifted ushr(iand) merge -> single ubfx(x, 4, 8). */
+   nir_def *r2 =
+      nir_ior(&b, nir_ushr_imm(&b, nir_iand_imm(&b, x, 0x0f00u), 4),
+              nir_ushr_imm(&b, nir_iand_imm(&b, x, 0x00f0u), 4));
+   /* 3: Shifted iand(ushr) merge -> single ubfx(x, 4, 8). */
+   nir_def *r3 =
+      nir_ior(&b, nir_iand_imm(&b, nir_ushr_imm(&b, x, 4), 0x00f0u),
+              nir_iand_imm(&b, nir_ushr_imm(&b, x, 4), 0x000fu));
+   /* 4 (negative): non-contiguous mask -> keep ior. */
+   nir_def *r4 =
+      nir_ior(&b, nir_iand_imm(&b, x, 0x000f0f00u),
+              nir_iand_imm(&b, x, 0x00f00000u));
+   /* 5 (negative): non-adjacent shifted masks (gap at bits 16..23) -> keep ior. */
+   nir_def *r5 =
+      nir_ior(&b, nir_iand_imm(&b, x, 0x0000ff00u),
+              nir_iand_imm(&b, x, 0xff000000u));
+
+   nir_intrinsic_instr *st[6] = {
+      nir_store_global(&b, r0, nir_imm_int64(&b, 0), .align_mul = 4),
+      nir_store_global(&b, r1, nir_imm_int64(&b, 4), .align_mul = 4),
+      nir_store_global(&b, r2, nir_imm_int64(&b, 8), .align_mul = 4),
+      nir_store_global(&b, r3, nir_imm_int64(&b, 12), .align_mul = 4),
+      nir_store_global(&b, r4, nir_imm_int64(&b, 16), .align_mul = 4),
+      nir_store_global(&b, r5, nir_imm_int64(&b, 20), .align_mul = 4),
+   };
+
+   const uint32_t samples[][3] = {
+      {0x12345678u, 0u, 0u},
+      {0xffffffffu, 0u, 0u},
+      {0xa55a0ff0u, 0u, 0u},
+      {0x00000000u, 0u, 0u},
+   };
+   uint32_t before[4][6];
+   for (unsigned s = 0; s < 4; ++s)
+      for (unsigned k = 0; k < 6; ++k)
+         before[s][k] = eval_u32_def(st[k]->src[0].ssa, samples[s]);
+
+   EXPECT_TRUE(agx_nir_opt_bitfield_slices(b.shader));
+   nir_opt_dce(b.shader);
+   nir_validate_shader(b.shader, "shifted-mask-slices");
+
+   for (unsigned s = 0; s < 4; ++s)
+      for (unsigned k = 0; k < 6; ++k)
+         EXPECT_EQ(eval_u32_def(st[k]->src[0].ssa, samples[s]), before[s][k])
+            << "s=" << s << " k=" << k;
+
+   nir_alu_instr *a0 = nir_def_as_alu(st[0]->src[0].ssa);
+   EXPECT_EQ(a0->op, nir_op_iand);
+   EXPECT_EQ(nir_src_as_uint(a0->src[1].src), 0x00ffff00u);
+
+   EXPECT_EQ(st[1]->src[0].ssa, x);
+
+   nir_alu_instr *a2 = nir_def_as_alu(st[2]->src[0].ssa);
+   EXPECT_EQ(a2->op, nir_op_ubitfield_extract);
+   EXPECT_EQ(nir_src_as_uint(a2->src[1].src), 4u);
+   EXPECT_EQ(nir_src_as_uint(a2->src[2].src), 8u);
+
+   nir_alu_instr *a3 = nir_def_as_alu(st[3]->src[0].ssa);
+   EXPECT_EQ(a3->op, nir_op_ubitfield_extract);
+   EXPECT_EQ(nir_src_as_uint(a3->src[1].src), 4u);
+   EXPECT_EQ(nir_src_as_uint(a3->src[2].src), 8u);
+
+   EXPECT_EQ(nir_def_as_alu(st[4]->src[0].ssa)->op, nir_op_ior);
+   EXPECT_EQ(nir_def_as_alu(st[5]->src[0].ssa)->op, nir_op_ior);
+   ralloc_free(b.shader);
 }

@@ -1055,6 +1055,483 @@ TEST(FactorConstMul, HoistFaninSkipsUniformIfButAllowsDivergentIf)
    }
 }
 
+TEST(HoistFaninAlu, NearCliffAgx3bGateAndRetry)
+{
+   /* Build a non-spilling compute shader sitting just above the 104-half
+    * (1024-thread) occupancy cliff with non-rematerializable global loads live
+    * across an intervening branch plus a late 4-to-1 fan-in packing cone
+    * (saving 6 halves when hoisted before the branch). */
+   auto compile_case = [](unsigned n_live_loads, unsigned n_remat_alu,
+                          unsigned n_cones, enum agx_chip chip,
+                          enum agx_isa_encoding enc,
+                          struct agx_shader_info *out_info) {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist-near-cliff-%u-%u-%u",
+         n_live_loads, n_remat_alu, n_cones);
+      b.shader->info.workgroup_size[0] = 32;
+      b.shader->info.workgroup_size[1] = 1;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_def *addr = nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, lane, 2)));
+
+      nir_def *cone_in[4][4];
+      assert(n_cones <= 4);
+      for (unsigned c = 0; c < n_cones; ++c) {
+         for (unsigned k = 0; k < 4; ++k) {
+            unsigned slot = c * 4 + k + 1;
+            cone_in[c][k] = nir_load_global(
+               &b, 1, 32, nir_iadd_imm(&b, addr, slot * 128), .align_mul = 4);
+         }
+      }
+
+      /* Separate cone_in[] from live[] with a side-effecting branch so
+       * hoisting the fan-in cones to the LCA of cone_in[] (entry block)
+       * retires cone_in[] before live[] reaches peak pressure. */
+      nir_push_if(&b, nir_ine_imm(&b, lane, 1));
+      nir_store_global(&b, cone_in[0][0], nir_iadd_imm(&b, addr, 16384),
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+
+      nir_def *live[64];
+      assert(n_live_loads <= ARRAY_SIZE(live));
+      for (unsigned i = 0; i < n_live_loads; ++i) {
+         unsigned slot = n_cones * 4 + i + 1;
+         live[i] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, slot * 128),
+                                   .align_mul = 4);
+      }
+
+      nir_def *remat[8];
+      assert(n_remat_alu <= ARRAY_SIZE(remat));
+      for (unsigned i = 0; i < n_remat_alu; ++i) {
+         remat[i] = nir_iadd_imm(&b, live[i % n_live_loads], 17 + i * 7);
+      }
+
+      /* Intervening side-effecting branch produces a merge-block phi so uses
+       * of live[] below cannot be hoisted above the branch, leaving only the
+       * cone_in[] packing cones hoistable by agx_nir_opt_hoist_fanin_alu(). */
+      nir_variable *gate_var =
+         nir_local_variable_create(b.impl, glsl_uint_type(), "gate");
+      nir_store_var(&b, gate_var, nir_imm_int(&b, 1), 1);
+      nir_push_if(&b, nir_ine_imm(&b, lane, 0));
+      nir_def *branch_val =
+         nir_load_global(&b, 1, 32, nir_iadd_imm(&b, addr, 32768),
+                         .align_mul = 4);
+      for (unsigned i = 0; i < n_remat_alu; ++i)
+         branch_val = nir_ixor(&b, branch_val, remat[i]);
+      nir_store_var(&b, gate_var, branch_val, 1);
+      nir_store_global(&b, live[0], nir_iadd_imm(&b, addr, 16384),
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      nir_def *gate = nir_load_var(&b, gate_var);
+
+      nir_def *acc = nir_imm_int(&b, 0);
+      for (unsigned c = 0; c < n_cones; ++c) {
+         nir_def *p0 = nir_iand_imm(&b, cone_in[c][0], 0xff);
+         nir_def *p1 = nir_iand_imm(&b, cone_in[c][1], 0xff);
+         nir_def *p2 = nir_iand_imm(&b, cone_in[c][2], 0xff);
+         nir_def *p3 = nir_iand_imm(&b, cone_in[c][3], 0xff);
+         nir_def *packed = nir_ior(
+            &b, nir_ior(&b, p0, nir_ishl_imm(&b, p1, 8)),
+            nir_ior(&b, nir_ishl_imm(&b, p2, 16), nir_ishl_imm(&b, p3, 24)));
+         acc = nir_ixor(&b, acc, packed);
+      }
+      for (unsigned i = 0; i < n_live_loads; ++i)
+         acc = nir_iadd(&b, acc, nir_ixor(&b, live[i], gate));
+      for (unsigned i = 0; i < n_remat_alu; ++i)
+         acc = nir_ixor(&b, acc, nir_iadd(&b, remat[i], gate));
+
+      nir_store_global(&b, acc, addr, .align_mul = 4);
+
+      struct agx_shader_key key = {};
+      key.dev.chip = chip;
+      key.dev.encoding = enc;
+      key.reserved_preamble = 16;
+
+      agx_preprocess_nir_for_encoding(b.shader, enc);
+      struct agx_shader_part part = {};
+      ASSERT_TRUE(agx_compile_shader_nir(b.shader, &key, &part));
+      *out_info = part.info;
+      free(part.binary);
+      ralloc_free(b.shader);
+   };
+
+   /* 1. Accepted AGX3B near-cliff case (direct hoisting): 44 live global loads
+    *    + 2 4-to-1 cones sits just above the 104-half cliff (106..112 halves
+    *    -> 896 threads) before hoisting; AGX3B near-cliff pi == 2 lifts it to
+    *    <= 104 halves (1024 threads) cleanly with zero spills/scratch. On
+    *    AGX3C, the AGX3B-only gate leaves the shader at its baseline tier. */
+   struct agx_shader_info info_3b = {}, info_3c = {};
+   compile_case(44, 0, 2, AGX_CHIP_G16C, AGX_ISA_ENCODING_AGX3B, &info_3b);
+   compile_case(44, 0, 2, AGX_CHIP_G17C, AGX_ISA_ENCODING_AGX3C, &info_3c);
+
+   EXPECT_EQ(info_3b.scratch_size, 0u);
+   EXPECT_EQ(info_3b.stats.spills, 0u);
+   EXPECT_EQ(info_3b.stats.fills, 0u);
+   EXPECT_LE(info_3b.nr_gprs, 104u);
+   EXPECT_EQ(agx_occupancy_for_register_count(info_3b.nr_gprs).max_threads,
+             1024u);
+
+   EXPECT_EQ(info_3c.scratch_size, 0u);
+   EXPECT_EQ(info_3c.stats.spills, 0u);
+   EXPECT_EQ(info_3c.stats.fills, 0u);
+   EXPECT_GT(info_3c.nr_gprs, 104u);
+   EXPECT_LE(info_3c.nr_gprs, 112u);
+   EXPECT_EQ(agx_occupancy_for_register_count(info_3c.nr_gprs).max_threads,
+             896u);
+
+   /* 2. Accepted AGX3B near-cliff case (paired remat retry): 45 live loads +
+    *    2 cheap rematerializable ALU values (4 halves) + 1 cone (6 halves)
+    *    sits near 110 halves (896t) so neither hoisting alone nor remat alone
+    *    crosses 104, while hoisting + paired remat retry reaches <= 104
+    *    (1024 threads) cleanly with zero spills/scratch. */
+   struct agx_shader_info info_remat_3b = {}, info_remat_3c = {};
+   compile_case(45, 2, 1, AGX_CHIP_G16C, AGX_ISA_ENCODING_AGX3B, &info_remat_3b);
+   compile_case(45, 2, 1, AGX_CHIP_G17C, AGX_ISA_ENCODING_AGX3C, &info_remat_3c);
+
+   EXPECT_EQ(info_remat_3b.scratch_size, 0u);
+   EXPECT_EQ(info_remat_3b.stats.spills, 0u);
+   EXPECT_EQ(info_remat_3b.stats.fills, 0u);
+   EXPECT_LE(info_remat_3b.nr_gprs, 104u);
+   EXPECT_EQ(agx_occupancy_for_register_count(info_remat_3b.nr_gprs).max_threads,
+             1024u);
+   EXPECT_GT(info_remat_3c.nr_gprs, 104u);
+
+   /* 3. Rejected AGX3B near-cliff case: 49 live non-rematerializable loads +
+    *    1 cone sits at ~112 halves (near_occ_cliff) and stays > 104 halves
+    *    even after hoisting + remat retry, so the pi != 2 invariant refuses a
+    *    same-tier commit (matching AGX3C baseline with zero spills/scratch). */
+   struct agx_shader_info info_rej = {}, info_rej_3c = {};
+   compile_case(49, 0, 1, AGX_CHIP_G16C, AGX_ISA_ENCODING_AGX3B, &info_rej);
+   compile_case(49, 0, 1, AGX_CHIP_G17C, AGX_ISA_ENCODING_AGX3C, &info_rej_3c);
+   EXPECT_EQ(info_rej.scratch_size, 0u);
+   EXPECT_EQ(info_rej.stats.spills, 0u);
+   EXPECT_EQ(info_rej.stats.fills, 0u);
+   EXPECT_GT(info_rej.nr_gprs, 104u);
+   EXPECT_LE(info_rej.nr_gprs, 112u);
+   EXPECT_EQ(agx_occupancy_for_register_count(info_rej.nr_gprs).max_threads,
+             896u);
+   EXPECT_EQ(info_rej.nr_gprs, info_rej_3c.nr_gprs);
+}
+
+TEST(HoistFaninAlu, EarliestInBlockKillPointPlacement)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "hoist-fanin-earliest-killpoint");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+
+   nir_def *t[4];
+   for (unsigned i = 0; i < 4; ++i)
+      t[i] = nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, i * 4),
+                             .align_mul = 4);
+
+   /* Non-cone uses of t[0], t[1] occur early; later_store sits after them in
+    * the same destination block so earliest_in_block can reduce (t[0], t[1])
+    * strictly before later_store while keeping SSA order after early_sum. */
+   nir_def *early_sum = nir_fadd(&b, t[0], t[1]);
+   nir_instr *use_early = nir_def_instr(early_sum);
+   nir_store_global(&b, early_sum, nir_iadd_imm(&b, base, 64), .align_mul = 4);
+
+   nir_def *later_val =
+      nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 128), .align_mul = 4);
+   nir_store_global(&b, later_val, nir_iadd_imm(&b, base, 132), .align_mul = 4);
+   nir_instr *later_store =
+      nir_block_last_instr(nir_cursor_current_block(b.cursor));
+
+   nir_def *cond = nir_ine_imm(&b, later_val, 0);
+   nir_push_if(&b, cond);
+   nir_store_global(&b, later_val, nir_iadd_imm(&b, base, 136), .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   /* Tail fan-in cone using t[0..3] and a local constant inside the reducing
+    * cone so c_scale must be pulled ahead of its hoisted consumer. */
+   nir_def *c_scale = nir_imm_float(&b, 0.25f);
+   nir_def *p01 = nir_fmin(&b, nir_fmul(&b, t[0], c_scale), t[1]);
+   nir_def *p23 = nir_fmin(&b, t[2], t[3]);
+   nir_def *res = nir_fmin(&b, p01, p23);
+   nir_store_global(&b, res, nir_iadd_imm(&b, base, 140), .align_mul = 4);
+
+   /* Default mode (earliest_in_block=false) leaves placed_early false and
+    * places the hoisted cone after later_store. */
+   nir_shader *clone_end = nir_shader_clone(NULL, b.shader);
+   bool placed_end = true;
+   EXPECT_TRUE(agx_nir_opt_hoist_fanin_alu_ex(clone_end, false, &placed_end));
+   EXPECT_FALSE(placed_end);
+   nir_validate_shader(clone_end, "hoist-fanin-before-jump");
+   ralloc_free(clone_end);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_block *entry = nir_start_block(impl);
+   bool placed_early = false;
+   EXPECT_TRUE(agx_nir_opt_hoist_fanin_alu_ex(b.shader, true, &placed_early));
+   EXPECT_TRUE(placed_early);
+   EXPECT_FALSE(impl->valid_metadata & nir_metadata_instr_index);
+   nir_validate_shader(b.shader, "hoist-fanin-earliest-killpoint");
+
+   nir_index_instrs(impl);
+   nir_instr *p01_i = nir_def_instr(p01);
+   nir_instr *res_i = nir_def_instr(res);
+   nir_instr *c_i = nir_def_instr(c_scale);
+   EXPECT_EQ(p01_i->block, entry);
+   EXPECT_EQ(res_i->block, entry);
+   EXPECT_EQ(c_i->block, entry);
+   EXPECT_GT(p01_i->index, use_early->index);
+   EXPECT_LT(p01_i->index, later_store->index);
+   EXPECT_LT(res_i->index, later_store->index);
+   EXPECT_LT(c_i->index, p01_i->index);
+
+   ralloc_free(b.shader);
+}
+
+TEST(HoistFaninAlu, EarliestInBlockPhiProducerDominance)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_COMPUTE, &agx_nir_options, "hoist-fanin-earliest-phi");
+   nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+   nir_def *flag =
+      nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 0), .align_mul = 4);
+
+   nir_variable *vars[4];
+   for (unsigned i = 0; i < 4; ++i)
+      vars[i] = nir_local_variable_create(b.impl, glsl_float_type(), "tap");
+
+   nir_push_if(&b, nir_ine_imm(&b, flag, 0));
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *v = nir_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, base, (i + 1) * 4), .align_mul = 4);
+      nir_store_var(&b, vars[i], v, 1);
+   }
+   nir_push_else(&b, NULL);
+   for (unsigned i = 0; i < 4; ++i) {
+      nir_def *v = nir_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, base, (i + 5) * 4), .align_mul = 4);
+      nir_store_var(&b, vars[i], v, 1);
+   }
+   nir_pop_if(&b, NULL);
+
+   /* Lower variables to SSA phis in the merge block before adding later work. */
+   nir_def *phi_taps[4];
+   for (unsigned i = 0; i < 4; ++i)
+      phi_taps[i] = nir_load_var(&b, vars[i]);
+
+   nir_block *merge_blk = nir_cursor_current_block(b.cursor);
+   nir_def *mid =
+      nir_load_global(&b, 1, 32, nir_iadd_imm(&b, base, 64), .align_mul = 4);
+   nir_store_global(&b, mid, nir_iadd_imm(&b, base, 68), .align_mul = 4);
+   nir_instr *later_store = nir_block_last_instr(merge_blk);
+
+   nir_push_if(&b, nir_ine_imm(&b, mid, 0));
+   nir_store_global(&b, mid, nir_iadd_imm(&b, base, 72), .align_mul = 4);
+   nir_pop_if(&b, NULL);
+
+   nir_def *bias = nir_imm_float(&b, 1.0f);
+   nir_def *reduced = nir_fmin(
+      &b, nir_fmin(&b, nir_fadd(&b, phi_taps[0], bias), phi_taps[1]),
+      nir_fmin(&b, phi_taps[2], phi_taps[3]));
+   nir_store_global(&b, reduced, nir_iadd_imm(&b, base, 76), .align_mul = 4);
+
+   nir_lower_vars_to_ssa(b.shader);
+
+   bool placed_early = false;
+   EXPECT_TRUE(agx_nir_opt_hoist_fanin_alu_ex(b.shader, true, &placed_early));
+   EXPECT_TRUE(placed_early);
+   nir_validate_shader(b.shader, "hoist-fanin-earliest-phi");
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(b.shader);
+   nir_index_instrs(impl);
+   nir_instr *last_phi = NULL;
+   nir_foreach_phi(phi, merge_blk)
+      last_phi = &phi->instr;
+   ASSERT_NE(last_phi, nullptr);
+
+   nir_instr *red_i = nir_def_instr(reduced);
+   nir_instr *bias_i = nir_def_instr(bias);
+   EXPECT_EQ(red_i->block, merge_blk);
+   EXPECT_EQ(bias_i->block, nir_start_block(impl));
+   EXPECT_GT(red_i->index, last_phi->index);
+   EXPECT_LT(red_i->index, later_store->index);
+
+   ralloc_free(b.shader);
+}
+
+TEST(HoistFaninAlu, EarliestInBlockEndToEndMultiTapFilter)
+{
+   /* Construct a multi-tap 3-channel filter (9 groups x 3 channels = 27 f32
+    * phis) consumed sequentially by a weighted sum in merge_blk before a
+    * block of live loads and an intervening branch, with 6 late min/max cones
+    * in the post-branch tail:
+    * - Block-end hoisting keeps all 27 phis live across the weighted sum and
+    *   subsequent live loads in merge_blk.
+    * - Earliest-in-block placement interleaves each fmin/fmax step right after
+    *   its tap's last non-cone filter use, cutting peak live values inside
+    *   merge_blk dramatically while compiling cleanly end-to-end on AGX3C. */
+   auto build_shader = []() {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "hoist-fanin-e2e-earliest");
+      b.shader->info.workgroup_size[0] = 8;
+      b.shader->info.workgroup_size[1] = 8;
+      b.shader->info.workgroup_size[2] = 1;
+
+      nir_def *base = nir_load_preamble(&b, 1, 64, .base = 0);
+      nir_def *lane = nir_load_local_invocation_index(&b);
+      nir_def *addr =
+         nir_iadd(&b, base, nir_u2u64(&b, nir_ishl_imm(&b, lane, 2)));
+
+      const unsigned n_taps = 27;
+      nir_variable *taps[27];
+      for (unsigned i = 0; i < n_taps; ++i)
+         taps[i] = nir_local_variable_create(b.impl, glsl_float_type(), "t");
+
+      nir_push_if(&b, nir_ine_imm(&b, lane, 0));
+      for (unsigned i = 0; i < n_taps; ++i) {
+         nir_def *v = nir_load_global(
+            &b, 1, 32, nir_iadd_imm(&b, addr, (i + 1) * 128), .align_mul = 4);
+         nir_store_var(&b, taps[i], v, 1);
+      }
+      nir_push_else(&b, NULL);
+      for (unsigned i = 0; i < n_taps; ++i) {
+         nir_def *v = nir_load_global(
+            &b, 1, 32, nir_iadd_imm(&b, addr, (i + 33) * 128), .align_mul = 4);
+         nir_store_var(&b, taps[i], v, 1);
+      }
+      nir_pop_if(&b, NULL);
+
+      nir_def *tap_val[27];
+      for (unsigned i = 0; i < n_taps; ++i)
+         tap_val[i] = nir_load_var(&b, taps[i]);
+
+      /* Sequential weighted filter over all 27 taps in merge_blk. */
+      nir_def *wsum = nir_imm_float(&b, 0.0f);
+      for (unsigned i = 0; i < n_taps; ++i)
+         wsum = nir_fadd(&b, wsum, nir_fmul_imm(&b, tap_val[i], 0.1f * (i + 1)));
+
+      /* Subsequent live loads in merge_blk carried across the tail branch. */
+      const unsigned n_live = 64;
+      nir_def *live[64];
+      for (unsigned i = 0; i < n_live; ++i) {
+         live[i] = nir_load_global(
+            &b, 1, 32, nir_iadd_imm(&b, addr, (i + 80) * 128), .align_mul = 4);
+      }
+
+      nir_variable *gate_var =
+         nir_local_variable_create(b.impl, glsl_float_type(), "gate");
+      nir_store_var(&b, gate_var, nir_imm_float(&b, 1.0f), 1);
+      nir_push_if(&b, nir_ine_imm(&b, lane, 1));
+      nir_def *gval = nir_load_global(
+         &b, 1, 32, nir_iadd_imm(&b, addr, 32768), .align_mul = 4);
+      nir_store_var(&b, gate_var, gval, 1);
+      nir_store_global(&b, wsum, nir_iadd_imm(&b, addr, 32896),
+                       .align_mul = 4);
+      nir_pop_if(&b, NULL);
+      nir_def *gate = nir_load_var(&b, gate_var);
+
+      /* Six late 9-to-1 min/max reduction cones (3 channels x min/max). */
+      nir_def *acc = wsum;
+      for (unsigned ch = 0; ch < 3; ++ch) {
+         nir_def *rmin = tap_val[ch];
+         nir_def *rmax = tap_val[ch];
+         for (unsigned i = ch + 3; i < n_taps; i += 3) {
+            rmin = nir_fmin(&b, rmin, tap_val[i]);
+            rmax = nir_fmax(&b, rmax, tap_val[i]);
+         }
+         acc = nir_fadd(&b, acc, nir_fadd(&b, rmin, rmax));
+      }
+      for (unsigned i = 0; i < n_live; ++i)
+         acc = nir_fadd(&b, acc, nir_fmul(&b, live[i], gate));
+
+      nir_store_global(&b, acc, addr, .align_mul = 4);
+      return b.shader;
+   };
+
+   /* Measure how many merge-block phis remain live past the first live load in
+    * block-end vs earliest-in-block placement. */
+   auto count_phis_live_at_block_end_loads = [](nir_shader *s) {
+      nir_function_impl *impl = nir_shader_get_entrypoint(s);
+      nir_index_instrs(impl);
+      nir_block *merge_blk = NULL;
+      nir_foreach_block(blk, impl) {
+         nir_instr *first = nir_block_first_instr(blk);
+         if (first && first->type == nir_instr_type_phi) {
+            merge_blk = blk;
+            break;
+         }
+      }
+      EXPECT_NE(merge_blk, nullptr);
+      if (!merge_blk)
+         return 0u;
+
+      /* Find the last load_global inside merge_blk. */
+      uint32_t last_load_idx = 0;
+      nir_foreach_instr(instr, merge_blk) {
+         if (instr->type == nir_instr_type_intrinsic &&
+             nir_instr_as_intrinsic(instr)->intrinsic ==
+                nir_intrinsic_load_global)
+            last_load_idx = instr->index;
+      }
+      EXPECT_GT(last_load_idx, 0u);
+
+      unsigned live_past_loads = 0;
+      nir_foreach_phi(phi, merge_blk) {
+         bool used_after = false;
+         nir_foreach_use_including_if(use, &phi->def) {
+            if (nir_src_is_if(use)) {
+               used_after = true;
+               break;
+            }
+            nir_instr *u = nir_src_use_instr(use);
+            if (u->block != merge_blk || u->index > last_load_idx) {
+               used_after = true;
+               break;
+            }
+         }
+         if (used_after)
+            live_past_loads++;
+      }
+      return live_past_loads;
+   };
+
+   struct agx_shader_key key = {};
+   key.dev.chip = AGX_CHIP_G17S;
+   key.dev.encoding = AGX_ISA_ENCODING_AGX3C;
+   key.reserved_preamble = 16;
+   key.has_scratch = true;
+   key.max_scratch_B = 4096;
+   key.optional_spills = true;
+
+   nir_shader *s_end = build_shader();
+   agx_preprocess_nir_for_encoding(s_end, key.dev.encoding);
+   bool placed_end = true;
+   EXPECT_TRUE(agx_nir_opt_hoist_fanin_alu_ex(s_end, false, &placed_end));
+   EXPECT_FALSE(placed_end);
+   nir_validate_shader(s_end, "hoist-fanin-e2e-end");
+   const unsigned live_end = count_phis_live_at_block_end_loads(s_end);
+   ralloc_free(s_end);
+
+   nir_shader *s_early = build_shader();
+   agx_preprocess_nir_for_encoding(s_early, key.dev.encoding);
+   bool placed_early = false;
+   EXPECT_TRUE(agx_nir_opt_hoist_fanin_alu_ex(s_early, true, &placed_early));
+   EXPECT_TRUE(placed_early);
+   nir_validate_shader(s_early, "hoist-fanin-e2e-early");
+   const unsigned live_early = count_phis_live_at_block_end_loads(s_early);
+   ralloc_free(s_early);
+
+   /* Block-end leaves all 27 phis live across the 64 loads; earliest-in-block
+    * kills all 27 phis before the first load begins. */
+   EXPECT_EQ(live_end, 27u);
+   EXPECT_EQ(live_early, 0u);
+
+   /* Full AGX3C end-to-end compile succeeds cleanly. */
+   nir_shader *s_full = build_shader();
+   agx_preprocess_nir_for_encoding(s_full, key.dev.encoding);
+   struct agx_shader_part part_full = {};
+   ASSERT_TRUE(agx_compile_shader_nir(s_full, &key, &part_full));
+   EXPECT_GT(part_full.info.binary_size, 4u);
+   free(part_full.binary);
+   ralloc_free(s_full);
+}
+
 TEST(FactorConstMul, Agx3bEndToEndWideningAndNegWeights)
 {
    nir_builder b = nir_builder_init_simple_shader(

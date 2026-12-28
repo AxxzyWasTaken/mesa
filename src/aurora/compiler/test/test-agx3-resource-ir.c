@@ -379,6 +379,351 @@ test_many_values(void)
       CHECK(S.placements[v] == 4 * v % AGX3_SLOT_RESOURCE_HALVES);
 }
 
+static void
+test_cf_completions(void)
+{
+   /* 1. Two consecutive if/else published samples where each else arm writes a
+    *    fallback value to the sample's destination register. The else-arm
+    *    write must not prematurely truncate completion of the then-arm sample,
+    *    while an unconditional post-pop consumer does allow bank reuse. */
+   for (unsigned consume_between = 0; consume_between < 2; ++consume_between) {
+      reset(16, 16);
+      S.base[0].is_async = false;
+      S.base[0].cf_push = 1;
+      S.base[0].cf_arm = true;
+      const unsigned a = value(1, 4, 4, MOVABLE);
+      use(a, 2, true);
+      S.base[2].nr_dsts = 1;
+      S.base[2].dst[0] = 20;
+      S.base[3].is_async = false;
+      S.base[3].cf_else = true;
+      S.base[4].is_async = false;
+      S.base[4].nr_dsts = 1;
+      S.base[4].dst[0] = 20;
+      S.base[5].is_async = false;
+      S.base[5].cf_pop = 1;
+      S.base[6].is_async = false;
+      if (consume_between) {
+         S.base[6].nr_srcs = 1;
+         S.base[6].src[0] = 20;
+      }
+      S.base[7].is_async = false;
+      S.base[7].cf_push = 1;
+      S.base[7].cf_arm = true;
+      const unsigned b = value(8, 4, 4, MOVABLE);
+      use(b, 9, true);
+      S.base[9].nr_dsts = 1;
+      S.base[9].dst[0] = 22;
+      S.base[10].is_async = false;
+      S.base[10].cf_else = true;
+      S.base[11].is_async = false;
+      S.base[11].nr_dsts = 1;
+      S.base[11].dst[0] = 22;
+      S.base[12].is_async = false;
+      S.base[12].cf_pop = 1;
+      S.base[13].is_async = false;
+      S.base[13].nr_srcs = 1;
+      S.base[13].src[0] = 20;
+      S.base[14].is_async = false;
+      S.base[14].nr_srcs = 1;
+      S.base[14].src[0] = 22;
+      CHECK(lower());
+      CHECK(S.placements[a] == 0);
+      CHECK(S.placements[b] == (consume_between ? 0 : 4));
+   }
+
+   /* 2. Nested if/else in both arms: neither inner nor outer else fallbacks
+    *    retire a then-arm sample before the outer pop, while an unconditional
+    *    consumer after the outer pop releases its bank for later publications. */
+   {
+      reset(18, 16);
+      S.base[0].is_async = false;
+      S.base[0].cf_push = 1;
+      S.base[0].cf_arm = true;
+      S.base[1].is_async = false;
+      S.base[1].cf_push = 1;
+      S.base[1].cf_arm = true;
+      const unsigned a = value(2, 4, 4, MOVABLE);
+      use(a, 3, true);
+      S.base[3].nr_dsts = 1;
+      S.base[3].dst[0] = 20;
+      S.base[4].is_async = false;
+      S.base[4].cf_else = true;
+      S.base[5].is_async = false;
+      S.base[5].nr_dsts = 1;
+      S.base[5].dst[0] = 20;
+      S.base[6].is_async = false;
+      S.base[6].cf_pop = 1;
+      S.base[7].is_async = false;
+      S.base[7].cf_else = true;
+      S.base[8].is_async = false;
+      S.base[8].cf_push = 1;
+      S.base[8].cf_arm = true;
+      S.base[9].is_async = false;
+      S.base[9].nr_dsts = 1;
+      S.base[9].dst[0] = 20;
+      S.base[10].is_async = false;
+      S.base[10].cf_else = true;
+      S.base[11].is_async = false;
+      S.base[11].nr_dsts = 1;
+      S.base[11].dst[0] = 20;
+      S.base[12].is_async = false;
+      S.base[12].cf_pop = 1;
+      S.base[13].is_async = false;
+      S.base[13].cf_pop = 1;
+      const unsigned b = value(14, 4, 4, MOVABLE);
+      use(b, 15, true);
+      S.base[15].nr_srcs = 1;
+      S.base[15].src[0] = 20;
+      S.base[15].nr_dsts = 1;
+      S.base[15].dst[0] = 24;
+      const unsigned c = value(16, 4, 4, MOVABLE);
+      CHECK(lower());
+      CHECK(S.placements[a] == 0);
+      CHECK(S.placements[b] == 4);
+      CHECK(S.placements[c] == 0);
+   }
+
+   /* 3a. Single-arm if/pop: an access inside the conditional arm must not
+    *     retire a pre-if async producer (lanes skipping the arm do not wait). */
+   {
+      reset(10, 16);
+      const unsigned a = value(0, 4, 4, MOVABLE);
+      use(a, 1, true);
+      S.base[1].nr_dsts = 1;
+      S.base[1].dst[0] = 20;
+      S.base[2].is_async = false;
+      S.base[2].cf_push = 1;
+      S.base[2].cf_arm = true;
+      S.base[3].is_async = false;
+      S.base[3].nr_srcs = 1;
+      S.base[3].src[0] = 20;
+      S.base[4].is_async = false;
+      S.base[4].cf_pop = 1;
+      const unsigned b = value(5, 4, 4, MOVABLE);
+      S.base[6].is_async = false;
+      S.base[6].nr_srcs = 1;
+      S.base[6].src[0] = 20;
+      CHECK(lower());
+      CHECK(S.placements[a] == 0);
+      CHECK(S.placements[b] == 4);
+   }
+
+   /* 3b. Two-arm if/else: a pre-if producer is retired by pop iff BOTH arms
+    *     retire it (access+access or access+drain); retiring in only one arm
+    *     keeps the pre-if bank reserved past pop. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      reset(10, 16);
+      const unsigned a = value(0, 4, 4, MOVABLE);
+      use(a, 1, true);
+      S.base[1].nr_dsts = 1;
+      S.base[1].dst[0] = 20;
+      S.base[2].is_async = false;
+      S.base[2].cf_push = 1;
+      S.base[2].cf_arm = true;
+      S.base[3].is_async = false;
+      if (mode != 2) {
+         S.base[3].nr_srcs = 1;
+         S.base[3].src[0] = 20;
+      }
+      S.base[4].is_async = false;
+      S.base[4].cf_else = true;
+      S.base[5].is_async = false;
+      if (mode == 1) {
+         S.base[5].drain = true;
+      } else {
+         S.base[5].nr_dsts = 1;
+         S.base[5].dst[0] = 20;
+      }
+      S.base[6].is_async = false;
+      S.base[6].cf_pop = 1;
+      const unsigned b = value(7, 4, 4, MOVABLE);
+      S.base[8].is_async = false;
+      S.base[8].nr_srcs = 1;
+      S.base[8].src[0] = 20;
+      CHECK(lower());
+      CHECK(S.placements[a] == 0);
+      CHECK(S.placements[b] == (mode == 2 ? 4 : 0));
+   }
+
+   /* 4a. Loop cf_break: an async op before a non-draining break escapes to
+    *     loop_pop, so post-break accesses and the backedge AGX3_SLOT_CF_DRAIN
+    *     do not retire it; a draining break does retire it. */
+   for (unsigned draining_break = 0; draining_break < 2; ++draining_break) {
+      reset(12, 16);
+      S.base[0].is_async = false;
+      S.base[0].cf_push = 1;
+      S.base[0].cf_arm = true;
+      S.base[0].cf_loop = true;
+      const unsigned a = value(1, 4, 4, MOVABLE);
+      use(a, 2, true);
+      S.base[2].nr_dsts = 1;
+      S.base[2].dst[0] = 20;
+      S.base[3].is_async = false;
+      S.base[3].cf_break = 1;
+      if (draining_break)
+         S.base[3].cf = AGX3_SLOT_CF_DRAIN;
+      S.base[4].is_async = false;
+      S.base[4].nr_srcs = 1;
+      S.base[4].src[0] = 20;
+      S.base[5].is_async = false;
+      S.base[5].cf = AGX3_SLOT_CF_DRAIN;
+      S.base[6].is_async = false;
+      S.base[6].cf_pop = 1;
+      const unsigned b = value(7, 4, 4, MOVABLE);
+      S.base[8].is_async = false;
+      S.base[8].nr_srcs = 1;
+      S.base[8].src[0] = 20;
+      CHECK(lower());
+      CHECK(S.placements[a] == 0);
+      CHECK(S.placements[b] == (draining_break ? 0 : 4));
+   }
+
+   /* 4b. Nested if/else inside a loop where else executes cf_break = 2:
+    *     agx3_slot_core carries then's state through else's join into the
+    *     break, so an in-loop consumer after if_pop must not retire the
+    *     then-arm op before a post-loop publication. */
+   {
+      reset(14, 16);
+      S.base[0].is_async = false;
+      S.base[0].cf_push = 1;
+      S.base[0].cf_arm = true;
+      S.base[0].cf_loop = true;
+      S.base[1].is_async = false;
+      S.base[1].cf_push = 1;
+      S.base[1].cf_arm = true;
+      const unsigned a = value(2, 4, 4, MOVABLE);
+      use(a, 3, true);
+      S.base[3].nr_dsts = 1;
+      S.base[3].dst[0] = 20;
+      S.base[4].is_async = false;
+      S.base[4].cf_else = true;
+      S.base[5].is_async = false;
+      S.base[5].cf_break = 2;
+      S.base[6].is_async = false;
+      S.base[6].cf_pop = 1;
+      S.base[7].is_async = false;
+      S.base[7].nr_srcs = 1;
+      S.base[7].src[0] = 20;
+      S.base[8].is_async = false;
+      S.base[8].cf = AGX3_SLOT_CF_DRAIN;
+      S.base[9].is_async = false;
+      S.base[9].cf_pop = 1;
+      const unsigned b = value(10, 4, 4, MOVABLE);
+      S.base[11].is_async = false;
+      S.base[11].nr_srcs = 1;
+      S.base[11].src[0] = 20;
+      CHECK(lower());
+      CHECK(S.placements[a] == 0);
+      CHECK(S.placements[b] == 4);
+   }
+
+   /* 4c. AGX3_SLOT_CF_DRAIN inside only one arm does not retire a pre-if op,
+    *     while draining in both arms or on the unconditional if itself does. */
+   for (unsigned mode = 0; mode < 3; ++mode) {
+      reset(12, 16);
+      const unsigned a = value(0, 4, 4, MOVABLE);
+      use(a, 1, true);
+      S.base[1].nr_dsts = 1;
+      S.base[1].dst[0] = 20;
+      S.base[2].is_async = false;
+      S.base[2].cf_push = 1;
+      S.base[2].cf_arm = true;
+      if (mode == 2)
+         S.base[2].cf = AGX3_SLOT_CF_DRAIN;
+      S.base[3].is_async = false;
+      S.base[3].cf = AGX3_SLOT_CF_DRAIN;
+      S.base[4].is_async = false;
+      S.base[4].cf_else = true;
+      S.base[5].is_async = false;
+      if (mode == 1)
+         S.base[5].cf = AGX3_SLOT_CF_DRAIN;
+      S.base[6].is_async = false;
+      S.base[6].cf_pop = 1;
+      const unsigned b = value(7, 4, 4, MOVABLE);
+      S.base[8].is_async = false;
+      S.base[8].nr_srcs = 1;
+      S.base[8].src[0] = 20;
+      CHECK(lower());
+      CHECK(S.placements[a] == 0);
+      CHECK(S.placements[b] == (mode == 0 ? 4 : 0));
+   }
+
+   /* 5a. Multi-pop (cf_pop = 2) closing two nested conditional levels. */
+   {
+      reset(10, 16);
+      const unsigned a = value(0, 4, 4, MOVABLE);
+      use(a, 1, true);
+      S.base[1].nr_dsts = 1;
+      S.base[1].dst[0] = 20;
+      S.base[2].is_async = false;
+      S.base[2].cf_push = 1;
+      S.base[3].is_async = false;
+      S.base[3].cf_push = 1;
+      S.base[4].is_async = false;
+      S.base[4].nr_srcs = 1;
+      S.base[4].src[0] = 20;
+      S.base[5].is_async = false;
+      S.base[5].cf_pop = 2;
+      const unsigned b = value(6, 4, 4, MOVABLE);
+      S.base[7].is_async = false;
+      S.base[7].nr_srcs = 1;
+      S.base[7].src[0] = 20;
+      CHECK(lower());
+      CHECK(S.placements[a] == 0);
+      CHECK(S.placements[b] == 4);
+   }
+
+   /* 5b. Deep nesting (> stack fast-path depth 8) exercises heap allocation. */
+   {
+      const unsigned depth = 16;
+      reset(64, 16);
+      for (unsigned d = 0; d < depth; ++d) {
+         S.base[d].is_async = false;
+         S.base[d].cf_push = 1;
+         S.base[d].cf_arm = true;
+      }
+      const unsigned a = value(depth, 4, 4, MOVABLE);
+      use(a, depth + 1, true);
+      S.base[depth + 1].nr_dsts = 1;
+      S.base[depth + 1].dst[0] = 20;
+      S.base[depth + 2].is_async = false;
+      S.base[depth + 2].cf_else = true;
+      S.base[depth + 3].is_async = false;
+      S.base[depth + 3].nr_dsts = 1;
+      S.base[depth + 3].dst[0] = 20;
+      for (unsigned d = 0; d < depth; ++d) {
+         S.base[depth + 4 + d].is_async = false;
+         S.base[depth + 4 + d].cf_pop = 1;
+      }
+      const unsigned b = value(2 * depth + 4, 4, 4, MOVABLE);
+      S.base[2 * depth + 5].is_async = false;
+      S.base[2 * depth + 5].nr_srcs = 1;
+      S.base[2 * depth + 5].src[0] = 20;
+      CHECK(lower());
+      CHECK(S.placements[a] == 0);
+      CHECK(S.placements[b] == 4);
+   }
+
+   /* 5c. Malformed / unbalanced CF falls back conservatively without failing. */
+   {
+      reset(10, 16);
+      const unsigned a = value(0, 4, 4, MOVABLE);
+      use(a, 1, true);
+      S.base[1].nr_dsts = 1;
+      S.base[1].dst[0] = 20;
+      S.base[2].is_async = false;
+      S.base[2].cf_pop = 1;
+      S.base[3].is_async = false;
+      S.base[3].nr_srcs = 1;
+      S.base[3].src[0] = 20;
+      const unsigned b = value(4, 4, 4, MOVABLE);
+      CHECK(lower());
+      CHECK(S.placements[a] == 0);
+      CHECK(S.placements[b] == 4);
+   }
+}
+
 int
 main(void)
 {
@@ -388,6 +733,7 @@ main(void)
    test_pressure();
    test_against_reference();
    test_many_values();
+   test_cf_completions();
    printf("agx3_resource_ir: %u checks, %u failures\n", checks, failures);
    return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -16,7 +16,9 @@
 #include "compiler/nir/nir_builder.h"
 #include "compiler/nir/nir_constant_expressions.h"
 #include "agx_compile.h"
+extern "C" {
 #include "agx_nir.h"
+}
 
 namespace {
 
@@ -307,6 +309,25 @@ class HoistDemotes : public ::testing::Test {
       nir_def_init(&tex->instr, &tex->def, 4, 32);
       nir_builder_instr_insert(&b, &tex->instr);
       return nir_channel(&b, &tex->def, 3);
+   }
+
+   nir_def *sample_sparse(unsigned texture, nir_def *u, unsigned bits = 32,
+                          bool implicit = true)
+   {
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, implicit ? 1 : 2);
+      tex->op = implicit ? nir_texop_tex : nir_texop_txl;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->dest_type = bits == 16 ? nir_type_float16 : nir_type_float32;
+      tex->is_sparse = true;
+      tex->coord_components = 2;
+      tex->texture_index = tex->sampler_index = texture;
+      tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(&b, u, u));
+      if (!implicit)
+         tex->src[1] =
+            nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b, 0.0f));
+      nir_def_init(&tex->instr, &tex->def, 5, bits);
+      nir_builder_instr_insert(&b, &tex->instr);
+      return &tex->def;
    }
 
    nir_def *shade(nir_def *v)
@@ -657,6 +678,151 @@ TEST_F(HoistDemotes, RandomShadersKeepTheirResults)
    }
 
    EXPECT_GE(moved, 100u);
+}
+
+TEST_F(HoistDemotes, FiveComponentSparseTextureInsideIf)
+{
+   for (unsigned bits : {32u, 16u}) {
+      SCOPED_TRACE(bits);
+      ralloc_free(b.shader);
+      reset();
+
+      nir_def *x = input(0), *y = input(1);
+      nir_def *color = shade(x);
+      nir_def *cutout = nir_flt(&b, y, x);
+
+      nir_push_if(&b, cutout);
+      nir_def *sp = sample_sparse(0, y, bits);
+      nir_def *alpha = nir_channel(&b, sp, 3);
+      nir_def *resident = nir_channel(&b, sp, 4);
+      if (bits == 16) {
+         alpha = nir_f2f32(&b, alpha);
+         resident = nir_u2u32(&b, resident);
+      }
+      nir_demote_if(&b, nir_ior(&b, nir_flt_imm(&b, alpha, 0.5f),
+                                nir_ieq_imm(&b, resident, 0)));
+      /* Keep both data channels and the 5th residency channel live below. */
+      nir_def *tinted =
+         nir_fadd(&b, nir_fmul(&b, color, alpha), nir_u2f32(&b, resident));
+      nir_pop_if(&b, NULL);
+      output(nir_if_phi(&b, tinted, color));
+
+      EXPECT_EQ(hoist(), 1);
+
+      unsigned samples = 0;
+      nir_foreach_block(block, nir_shader_get_entrypoint(b.shader)) {
+         nir_foreach_instr(instr, block)
+            samples += instr->type == nir_instr_type_tex;
+      }
+      EXPECT_EQ(samples, 7u) << "the sparse texture must not be sampled again";
+   }
+
+   /* Verify a hoisted 5-component sparse texture (with all 5 channels including
+    * residency live across the exported phi) compiles cleanly on every chip
+    * where Borealis runs agx_nir_opt_hoist_demotes (AGX2, AGX3B, AGX3C). */
+   for (enum agx_chip chip : {AGX_CHIP_G13G, AGX_CHIP_G17P, AGX_CHIP_G17S}) {
+      for (unsigned bits : {32u, 16u}) {
+         SCOPED_TRACE(::testing::Message()
+                      << "chip=" << chip << " bits=" << bits);
+         nir_builder cb = nir_builder_init_simple_shader(
+            MESA_SHADER_FRAGMENT, &agx_nir_options, "hoist sparse compile");
+         cb.shader->info.io_lowered = true;
+         cb.shader->info.fs.uses_discard = true;
+         cb.shader->info.fs.needs_coarse_quad_helper_invocations = true;
+
+         nir_def *coord = nir_load_frag_coord(&cb);
+         nir_def *u = nir_channel(&cb, coord, 0);
+         nir_def *v = nir_channel(&cb, coord, 1);
+         nir_def *color = u;
+         for (unsigned i = 0; i < 6; ++i) {
+            nir_tex_instr *t = nir_tex_instr_create(cb.shader, 1);
+            t->op = nir_texop_tex;
+            t->sampler_dim = GLSL_SAMPLER_DIM_2D;
+            t->dest_type = nir_type_float32;
+            t->coord_components = 2;
+            t->texture_index = t->sampler_index = 8 + i;
+            t->src[0] =
+               nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(&cb, color, v));
+            nir_def_init(&t->instr, &t->def, 4, 32);
+            nir_builder_instr_insert(&cb, &t->instr);
+            color = nir_fadd(&cb, color, nir_channel(&cb, &t->def, 0));
+         }
+
+         nir_push_if(&cb, nir_flt(&cb, v, u));
+         nir_tex_instr *st = nir_tex_instr_create(cb.shader, 1);
+         st->op = nir_texop_tex;
+         st->sampler_dim = GLSL_SAMPLER_DIM_2D;
+         st->dest_type = bits == 16 ? nir_type_float16 : nir_type_float32;
+         st->is_sparse = true;
+         st->coord_components = 2;
+         st->texture_index = st->sampler_index = 0;
+         st->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(&cb, u, v));
+         nir_def_init(&st->instr, &st->def, 5, bits);
+         nir_builder_instr_insert(&cb, &st->instr);
+         nir_def *r = nir_channel(&cb, &st->def, 0);
+         nir_def *alpha = nir_channel(&cb, &st->def, 3);
+         nir_def *resident = nir_channel(&cb, &st->def, 4);
+         if (bits == 16) {
+            r = nir_f2f32(&cb, r);
+            alpha = nir_f2f32(&cb, alpha);
+            resident = nir_u2u32(&cb, resident);
+         }
+         nir_demote_if(&cb, nir_ior(&cb, nir_flt_imm(&cb, alpha, 0.5f),
+                                    nir_ieq_imm(&cb, resident, 0)));
+         nir_def *tinted = nir_fadd(
+            &cb, nir_fmul(&cb, color, nir_fadd(&cb, r, alpha)),
+            nir_u2f32(&cb, resident));
+         nir_pop_if(&cb, NULL);
+         nir_def *out = nir_if_phi(&cb, tinted, color);
+         nir_store_local_pixel_agx(
+            &cb, nir_vec4(&cb, out, out, out, out),
+            nir_imm_intN_t(&cb, 0xff, 16), nir_undef(&cb, 2, 16), 0, 0xf,
+            PIPE_FORMAT_R8_UNORM);
+         cb.shader->info.outputs_written = BITFIELD64_BIT(FRAG_RESULT_DATA0);
+
+         agx_nir_lower_texture_for_generation(
+            cb.shader, chip == AGX_CHIP_G13G ? 7 : 9);
+         agx_nir_lower_discard_zs_emit(cb.shader);
+         ASSERT_TRUE(agx_nir_opt_hoist_demotes(cb.shader));
+         nir_validate_shader(cb.shader, "hoisted 5-comp sparse before compile");
+         if (chip == AGX_CHIP_G13G) {
+            agx_nir_lower_sample_mask(cb.shader);
+         } else if (chip == AGX_CHIP_G17P) {
+            agx_nir_lower_sample_mask_deferred_g17p(cb.shader, NULL);
+         } else {
+            agx_nir_lower_sample_mask_deferred_m5(cb.shader, true);
+         }
+         nir_foreach_block(block, cb.impl) {
+            nir_foreach_instr_safe(in, block) {
+               if (in->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(in);
+               if (intr->intrinsic ==
+                   nir_intrinsic_load_shader_part_tests_zs_agx) {
+                  cb.cursor = nir_before_instr(in);
+                  nir_def_replace(
+                     &intr->def,
+                     nir_imm_intN_t(&cb, 1, intr->def.bit_size));
+               }
+            }
+         }
+         if (chip == AGX_CHIP_G13G)
+            agx_preprocess_nir(cb.shader);
+         else if (chip == AGX_CHIP_G17P)
+            agx_preprocess_nir_g17p(cb.shader);
+         else
+            agx_preprocess_nir_m5_chip(cb.shader, chip);
+
+         agx_shader_key key = {};
+         agx_device_key_set_target(&key.dev, chip);
+         key.fs.nr_samples = 1;
+         key.no_preamble = true;
+         agx_shader_part part = {};
+         ASSERT_TRUE(agx_compile_shader_nir(cb.shader, &key, &part));
+         free(part.binary);
+         ralloc_free(cb.shader);
+      }
+   }
 }
 
 } // namespace

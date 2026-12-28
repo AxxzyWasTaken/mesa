@@ -797,33 +797,69 @@ g17p_equiv_probe_is_body_read(const struct g17p_equiv_probe *p)
           p->raw_bit_size == p->bit_size;
 }
 
-/* A 32-bit raw probe of two or four 16-bit integer or float lanes holds the
- * exact bit pattern of sample 0's body read in packed 32-bit words, which
- * unpack into 16-bit half-registers with zero instructions (agx_subdivide_to)
- * instead of reloading the tilebuffer on the fast path. */
+/* A raw probe of 16-bit integer/float lanes or 8-bit integer lanes holds the
+ * exact bit pattern of sample 0's body read in packed words, which unpack in
+ * registers instead of reloading the tilebuffer on the fast path. */
 static bool
 g17p_equiv_probe_can_unpack_v0(const struct g17p_equiv_probe *p)
 {
-   return p->raw_format == PIPE_FORMAT_R32_UINT && p->raw_bit_size == 32 &&
-          p->raw_components * 2 == p->num_components &&
-          (p->format == PIPE_FORMAT_R16_UINT ||
-           p->format == PIPE_FORMAT_R16_FLOAT) &&
-          (p->bit_size == 16 || p->bit_size == 32);
+   const enum ail_isa_format format = (enum ail_isa_format)p->format;
+   if (p->bit_size != 16 && p->bit_size != 32)
+      return false;
+
+   if (format == AIL_ISA_FORMAT_I16 || format == AIL_ISA_FORMAT_F16) {
+      return (p->raw_format == PIPE_FORMAT_R32_UINT && p->raw_bit_size == 32 &&
+              p->raw_components * 2 == p->num_components) ||
+             (p->raw_format == PIPE_FORMAT_R16_UINT && p->raw_bit_size == 16 &&
+              p->raw_components == p->num_components);
+   }
+
+   if (format == AIL_ISA_FORMAT_I8) {
+      return (p->raw_format == PIPE_FORMAT_R32_UINT && p->raw_bit_size == 32 &&
+              p->raw_components == 1 && p->num_components == 4) ||
+             (p->raw_format == PIPE_FORMAT_R16_UINT && p->raw_bit_size == 16 &&
+              p->raw_components == 1 && p->num_components == 2);
+   }
+
+   return false;
 }
 
-/* A 32-bit raw probe of four 8-bit normalized lanes holds the packed bytes a
- * tile read of the body's format returns, so sample 0's body read is decoded
- * from the probe word (agx_emit_unpack_local_pixel) instead of reloading the
- * tilebuffer on the fast path. */
+/* A raw probe of 8-bit/16-bit normalized lanes, sRGB bytes, RGB10A2, or
+ * RG11B10F holds the exact packed bytes a tile read returns, so sample 0's
+ * body read is decoded in registers via AGX3's native normflt/unpack instead
+ * of reloading the tilebuffer on the fast path. RGB9E5 stays excluded because
+ * agx_emit_unpack_format() does not accept it. */
 static bool
 g17p_equiv_probe_can_decode_v0(const struct g17p_equiv_probe *p)
 {
    const enum ail_isa_format format = (enum ail_isa_format)p->format;
-   return p->raw_format == PIPE_FORMAT_R32_UINT && p->raw_bit_size == 32 &&
-          p->raw_components == 1 && p->num_components == 4 &&
-          (format == AIL_ISA_FORMAT_U8NORM || format == AIL_ISA_FORMAT_S8NORM ||
-           format == AIL_ISA_FORMAT_SRGBA8) &&
-          (p->bit_size == 16 || p->bit_size == 32);
+
+   if (format == AIL_ISA_FORMAT_U8NORM || format == AIL_ISA_FORMAT_S8NORM ||
+       format == AIL_ISA_FORMAT_SRGBA8) {
+      return (p->bit_size == 16 || p->bit_size == 32) &&
+             ((p->raw_format == PIPE_FORMAT_R32_UINT && p->raw_bit_size == 32 &&
+               p->raw_components == 1 && p->num_components == 4) ||
+              (p->raw_format == PIPE_FORMAT_R16_UINT && p->raw_bit_size == 16 &&
+               p->raw_components == 1 && p->num_components == 2));
+   }
+
+   if (format == AIL_ISA_FORMAT_RGB10A2 || format == AIL_ISA_FORMAT_RG11B10F) {
+      return p->raw_format == PIPE_FORMAT_R32_UINT && p->raw_bit_size == 32 &&
+             p->raw_components == 1 && p->num_components >= 1 &&
+             p->num_components <= 4 && p->bit_size == 32;
+   }
+
+   if (format == AIL_ISA_FORMAT_U16NORM || format == AIL_ISA_FORMAT_S16NORM) {
+      return (p->bit_size == 16 || p->bit_size == 32) &&
+             ((p->raw_format == PIPE_FORMAT_R32_UINT && p->raw_bit_size == 32 &&
+               p->raw_components * 2 == p->num_components &&
+               (p->num_components == 2 || p->num_components == 4)) ||
+              (p->raw_format == PIPE_FORMAT_R16_UINT && p->raw_bit_size == 16 &&
+               p->raw_components == p->num_components &&
+               p->num_components >= 1 && p->num_components <= 4));
+   }
+
+   return false;
 }
 
 static bool
@@ -992,27 +1028,122 @@ specialize_g17p_equiv_copy(nir_function_impl *impl, nir_cf_list *copy,
                if (k >= 0 && reuse_v0[k]) {
                   nir_def *val = reuse_v0[k];
                   const struct g17p_equiv_probe *p = &probes[k];
-                  if (g17p_equiv_probe_can_decode_v0(p)) {
+                  if (g17p_equiv_probe_is_body_read(p)) {
+                     /* Already in the body's exact shape. */
+                  } else if (g17p_equiv_probe_can_decode_v0(p)) {
                      nir_builder b = nir_builder_create(impl);
                      b.cursor = nir_before_instr(instr);
-                     val = nir_unpack_local_pixel_agx(
-                        &b, p->num_components, p->bit_size, val,
-                        .format = p->format);
-                  } else if (!g17p_equiv_probe_is_body_read(p)) {
+                     const enum ail_isa_format format =
+                        (enum ail_isa_format)p->format;
+                     if (format == AIL_ISA_FORMAT_U8NORM ||
+                         format == AIL_ISA_FORMAT_S8NORM ||
+                         format == AIL_ISA_FORMAT_SRGBA8) {
+                        if (p->raw_bit_size == 16)
+                           val = nir_u2u32(&b, val);
+                        val = nir_unpack_local_pixel_agx(
+                           &b, p->num_components, p->bit_size, val,
+                           .format = p->format);
+                     } else if (format == AIL_ISA_FORMAT_RGB10A2) {
+                        val = nir_unpack_format_agx(&b, p->num_components, val,
+                                                    .format = p->format);
+                     } else if (format == AIL_ISA_FORMAT_RG11B10F) {
+                        if (p->num_components <= 3) {
+                           val = nir_unpack_format_agx(&b, p->num_components,
+                                                       val,
+                                                       .format = p->format);
+                        } else {
+                           nir_def *rgb = nir_unpack_format_agx(
+                              &b, 3, val, .format = p->format);
+                           val = nir_vec4(&b, nir_channel(&b, rgb, 0),
+                                          nir_channel(&b, rgb, 1),
+                                          nir_channel(&b, rgb, 2),
+                                          nir_imm_float(&b, 1.0f));
+                        }
+                     } else {
+                        assert(format == AIL_ISA_FORMAT_U16NORM ||
+                               format == AIL_ISA_FORMAT_S16NORM);
+                        if (p->raw_bit_size == 32) {
+                           if (p->raw_components == 1) {
+                              val = nir_unpack_format_agx(&b, 2, val,
+                                                          .format = p->format);
+                           } else {
+                              assert(p->raw_components == 2);
+                              nir_def *lo = nir_unpack_format_agx(
+                                 &b, 2, nir_channel(&b, val, 0),
+                                 .format = p->format);
+                              nir_def *hi = nir_unpack_format_agx(
+                                 &b, 2, nir_channel(&b, val, 1),
+                                 .format = p->format);
+                              val = nir_vec4(&b, nir_channel(&b, lo, 0),
+                                             nir_channel(&b, lo, 1),
+                                             nir_channel(&b, hi, 0),
+                                             nir_channel(&b, hi, 1));
+                           }
+                        } else {
+                           assert(p->raw_bit_size == 16);
+                           nir_def *lanes[4];
+                           const unsigned pairs =
+                              DIV_ROUND_UP(p->num_components, 2);
+                           for (unsigned i = 0; i < pairs; ++i) {
+                              const unsigned count =
+                                 MIN2(2u, p->num_components - i * 2);
+                              nir_def *word =
+                                 count == 2
+                                    ? nir_pack_32_2x16_split(
+                                         &b, nir_channel(&b, val, 2 * i),
+                                         nir_channel(&b, val, 2 * i + 1))
+                                    : nir_u2u32(&b,
+                                                nir_channel(&b, val, 2 * i));
+                              nir_def *unpacked = nir_unpack_format_agx(
+                                 &b, count, word, .format = p->format);
+                              for (unsigned c = 0; c < count; ++c)
+                                 lanes[2 * i + c] = nir_channel(&b, unpacked, c);
+                           }
+                           val = nir_vec(&b, lanes, p->num_components);
+                        }
+                        if (p->bit_size == 16)
+                           val = nir_f2f16(&b, val);
+                     }
+                  } else {
                      assert(g17p_equiv_probe_can_unpack_v0(p));
                      nir_builder b = nir_builder_create(impl);
                      b.cursor = nir_before_instr(instr);
-                     nir_def *lanes[4];
-                     for (unsigned i = 0; i < p->raw_components; ++i) {
-                        nir_def *word = nir_channel(&b, val, i);
-                        lanes[2 * i] = nir_unpack_32_2x16_split_x(&b, word);
-                        lanes[2 * i + 1] = nir_unpack_32_2x16_split_y(&b, word);
-                     }
-                     val = nir_vec(&b, lanes, p->num_components);
-                     if (p->bit_size == 32) {
-                        val = p->format == PIPE_FORMAT_R16_FLOAT
-                                 ? nir_f2f32(&b, val)
-                                 : nir_u2u32(&b, val);
+                     const enum ail_isa_format format =
+                        (enum ail_isa_format)p->format;
+                     if (format == AIL_ISA_FORMAT_I8) {
+                        nir_def *lanes[4];
+                        if (p->raw_bit_size == 32) {
+                           nir_def *h0 = nir_unpack_32_2x16_split_x(&b, val);
+                           nir_def *h1 = nir_unpack_32_2x16_split_y(&b, val);
+                           lanes[0] = nir_iand_imm(&b, h0, 0xff);
+                           lanes[1] = nir_ushr_imm(&b, h0, 8);
+                           lanes[2] = nir_iand_imm(&b, h1, 0xff);
+                           lanes[3] = nir_ushr_imm(&b, h1, 8);
+                        } else {
+                           assert(p->raw_bit_size == 16);
+                           lanes[0] = nir_iand_imm(&b, val, 0xff);
+                           lanes[1] = nir_ushr_imm(&b, val, 8);
+                        }
+                        val = nir_vec(&b, lanes, p->num_components);
+                        if (p->bit_size == 32)
+                           val = nir_u2u32(&b, val);
+                     } else {
+                        if (p->raw_bit_size == 32) {
+                           nir_def *lanes[4];
+                           for (unsigned i = 0; i < p->raw_components; ++i) {
+                              nir_def *word = nir_channel(&b, val, i);
+                              lanes[2 * i] =
+                                 nir_unpack_32_2x16_split_x(&b, word);
+                              lanes[2 * i + 1] =
+                                 nir_unpack_32_2x16_split_y(&b, word);
+                           }
+                           val = nir_vec(&b, lanes, p->num_components);
+                        }
+                        if (p->bit_size == 32) {
+                           val = format == AIL_ISA_FORMAT_F16
+                                    ? nir_f2f32(&b, val)
+                                    : nir_u2u32(&b, val);
+                        }
                      }
                   }
                   nir_def_rewrite_uses(&intr->def, val);
@@ -1704,6 +1835,9 @@ movable_zs_source(nir_def *def)
        * coordinates. Both inputs are invariant across coverage/Z/S updates. */
       case nir_intrinsic_load_frag_coord:
       case nir_intrinsic_load_pixel_coord:
+      /* Nor do the edges of the viewports change, which come from the root. */
+      case nir_intrinsic_load_preamble:
+      case nir_intrinsic_load_global_constant:
          return true;
       default:
          return false;
@@ -1992,6 +2126,9 @@ m5_pixel_rate_instr(const nir_instr *instr)
    /* The coverage dither is per pixel. */
    case nir_intrinsic_load_frag_coord:
    case nir_intrinsic_load_pixel_coord:
+   /* So are the samples outside of the viewports. */
+   case nir_intrinsic_load_preamble:
+   case nir_intrinsic_load_global_constant:
       return true;
    default:
       return false;

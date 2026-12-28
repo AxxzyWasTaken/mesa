@@ -92,10 +92,13 @@ nir_lower_clip_disable(nir_shader *shader, unsigned clip_plane_enable)
 {
    assert(shader->info.io_lowered);
 
+   /* cull distances follow the clip distances in the same slots and are always enabled */
+   clip_plane_enable |= ~BITFIELD_MASK(shader->info.clip_distance_array_size);
+
    /* if all user planes are enabled in API that are written in the array, always ignore;
     * this explicitly covers the 2x vec4 case
     */
-   if (clip_plane_enable == u_bit_consecutive(0, shader->info.clip_distance_array_size))
+   if (clip_plane_enable == ~0u)
       return false;
 
    return nir_shader_intrinsics_pass(shader, lower_clip_plane_store_io,

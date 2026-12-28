@@ -542,15 +542,18 @@ check_null_ts(struct pipe_screen *screen)
    CHECK(pctx);
    struct agx_context *ctx = agx_context(pctx);
 
-   /* Simulate failed/absent timestamp BO while a batch recorded a query. */
+   /* Create the timer query first (which lazily allocates ctx->timestamps),
+    * then drop ctx->timestamps to simulate a failed/absent timestamp BO while
+    * a batch recorded a query. */
+   struct pipe_query *pq =
+      pctx->create_query(pctx, PIPE_QUERY_TIME_ELAPSED, 0);
+   CHECK(pq);
    if (ctx->timestamps) {
+      device->ops.bo_unbind_object(device, ctx->timestamp_handle);
       agx_bo_unreference(device, ctx->timestamps);
       ctx->timestamps = NULL;
    }
 
-   struct pipe_query *pq =
-      pctx->create_query(pctx, PIPE_QUERY_TIME_ELAPSED, 0);
-   CHECK(pq);
    struct agx_batch *batch = agx_get_batch(ctx);
    agx_batch_add_timestamp_query(batch, (struct agx_query *)pq);
    CHECK(batch->timestamps.size > 0);

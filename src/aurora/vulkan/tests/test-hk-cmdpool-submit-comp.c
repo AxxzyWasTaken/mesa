@@ -39,6 +39,8 @@ int __wrap_drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle);
 int __wrap_drmSyncobjDestroy(int fd, uint32_t handle);
 void __wrap_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
 void __real_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd);
+void __wrap_hk_fs2cs_before_state_change_slow(struct hk_cmd_buffer *cmd);
+void __real_hk_fs2cs_before_state_change_slow(struct hk_cmd_buffer *cmd);
 void __wrap_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
                                 enum agx_barrier barrier,
                                 enum libagx_program idx, void *data,
@@ -50,6 +52,7 @@ void __real_hk_dispatch_precomp(struct hk_cmd_buffer *cmd, struct agx_grid grid,
 
 static bool wrap_fs2cs_flush_intercept;
 static unsigned wrap_fs2cs_flush_calls;
+static unsigned wrap_fs2cs_state_change_calls;
 static bool wrap_fs2cs_flush_saw_vs[8];
 static bool wrap_fs2cs_flush_saw_cond_active[8];
 static bool wrap_fs2cs_flush_saw_pass_merge_valid[8];
@@ -83,6 +86,24 @@ __wrap_hk_fs2cs_flush_pending_slow(struct hk_cmd_buffer *cmd)
       return;
    }
    __real_hk_fs2cs_flush_pending_slow(cmd);
+}
+
+void
+__wrap_hk_fs2cs_before_state_change_slow(struct hk_cmd_buffer *cmd)
+{
+   if (wrap_fs2cs_flush_intercept) {
+      wrap_fs2cs_state_change_calls++;
+      if (!cmd->state.fs2cs.pending)
+         return;
+      if (!cmd->state.fs2cs.multidraw_eligible ||
+          cmd->state.fs2cs.holds_secondary_state ||
+          cmd->state.fs2cs.draw_count == 0 ||
+          cmd->state.fs2cs.draw_count > HK_FS2CS_MAX_DRAWS) {
+         __wrap_hk_fs2cs_flush_pending_slow(cmd);
+         return;
+      }
+   }
+   __real_hk_fs2cs_before_state_change_slow(cmd);
 }
 
 void
@@ -220,6 +241,8 @@ init_mock_pool(struct hk_cmd_pool *pool, struct hk_device *dev)
       for (unsigned b = 0; b < HK_CMD_SPAN_BUCKET_COUNT; ++b)
          list_inithead(&pool->free_spans[t][b]);
    }
+   for (unsigned b = 0; b < HK_CMD_LARGE_BUCKETS; ++b)
+      list_inithead(&pool->free_large_bos[b]);
    list_inithead(&pool->free_ioto_spans);
    list_inithead(&pool->free_vdm_spans);
    list_inithead(&pool->free_cs);
@@ -1284,15 +1307,20 @@ test_compression_admission(void)
       };
       assert(image_compresses(AGX_CHIP_G17S, &info));
       /* Native HAL200 (G15/G16/G17P) compresses non-aliased COLOR_ATTACHMENT |
-       * STORAGE via lazy decompression, while ALIAS_BIT and storage-only images
-       * stay plain. */
+       * STORAGE via lazy decompression, while ALIAS_BIT, storage-only, and
+       * disjoint images stay plain. */
       assert(!image_compresses(AGX_CHIP_G17P, &info));
       VkImageCreateInfo non_alias = info;
       non_alias.flags &= ~VK_IMAGE_CREATE_ALIAS_BIT;
       assert(image_compresses(AGX_CHIP_G17P, &non_alias));
-      VkImageCreateInfo storage_only = non_alias;
+      VkImageCreateInfo storage_only = info;
       storage_only.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
       assert(!image_compresses(AGX_CHIP_G17P, &storage_only));
+      storage_only.flags &= ~VK_IMAGE_CREATE_ALIAS_BIT;
+      assert(!image_compresses(AGX_CHIP_G17P, &storage_only));
+      VkImageCreateInfo alias_disjoint = info;
+      alias_disjoint.flags |= VK_IMAGE_CREATE_DISJOINT_BIT;
+      assert(!image_compresses(AGX_CHIP_G17P, &alias_disjoint));
    }
 
    /* M5 mutable R8 (RT+storage) and RGBA32F (storage) without format list. */
@@ -1815,6 +1843,7 @@ test_secondary_cmd_buffer_lifecycle(void)
    init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
    dev.cmd_dispatch.CmdSetLineWidth = mock_replay_cmd_set_line_width;
    dev.vk.command_dispatch_table = &dev.cmd_dispatch;
+   dev.vk.dispatch_table.CmdSetLineWidth = mock_replay_cmd_set_line_width;
 
    struct hk_cmd_pool pool;
    init_mock_pool(&pool, &dev);
@@ -1984,6 +2013,7 @@ test_fs2cs_secondary_contents(void)
    init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
    dev.cmd_dispatch.CmdSetLineWidth = mock_replay_cmd_set_line_width;
    dev.vk.command_dispatch_table = &dev.cmd_dispatch;
+   dev.vk.dispatch_table.CmdSetLineWidth = mock_replay_cmd_set_line_width;
 
    struct hk_cmd_pool pool;
    init_mock_pool(&pool, &dev);
@@ -2085,6 +2115,113 @@ test_fs2cs_secondary_contents(void)
 }
 
 static void
+test_secondary_exec_preserves_clear_and_cdm_state(void)
+{
+   struct hk_instance inst;
+   struct hk_physical_device pdev;
+   struct hk_device dev;
+   init_mock_device(&inst, &pdev, &dev, AGX_CHIP_G17P, false);
+   secondary_replay_calls = 0;
+   secondary_replay_mock_vs = NULL;
+   dev.cmd_dispatch.CmdSetLineWidth = mock_replay_cmd_set_line_width;
+   dev.vk.command_dispatch_table = &dev.cmd_dispatch;
+   dev.vk.dispatch_table.CmdSetLineWidth = mock_replay_cmd_set_line_width;
+
+   struct hk_cmd_pool pool;
+   init_mock_pool(&pool, &dev);
+   vk_object_base_init(&dev.vk, &pool.vk.base, VK_OBJECT_TYPE_COMMAND_POOL);
+   list_inithead(&pool.vk.command_buffers);
+   list_inithead(&pool.vk.free_command_buffers[0]);
+   list_inithead(&pool.vk.free_command_buffers[1]);
+
+   struct vk_command_buffer *vk_primary = NULL;
+   struct vk_command_buffer *vk_sec = NULL;
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                                   &vk_primary) == VK_SUCCESS);
+   assert(hk_cmd_buffer_ops.create(&pool.vk, VK_COMMAND_BUFFER_LEVEL_SECONDARY,
+                                   &vk_sec) == VK_SUCCESS);
+
+   struct hk_cmd_buffer *cmd =
+      container_of(vk_primary, struct hk_cmd_buffer, vk);
+   VkCommandBuffer cb = hk_cmd_buffer_to_handle(cmd);
+   VkCommandBuffer sec =
+      hk_cmd_buffer_to_handle(container_of(vk_sec, struct hk_cmd_buffer, vk));
+
+   const VkCommandBufferBeginInfo sec_begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(hk_BeginCommandBuffer(sec, &sec_begin) == VK_SUCCESS);
+   vk_cmd_enqueue_CmdSetLineWidth(sec, 1.0f);
+   assert(hk_EndCommandBuffer(sec) == VK_SUCCESS);
+
+   const VkCommandBufferBeginInfo pri_begin = {
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+   };
+   assert(hk_BeginCommandBuffer(cb, &pri_begin) == VK_SUCCESS);
+
+   struct hk_cs open_cdm = {.type = HK_CS_CDM};
+   cmd->sync.in_pass = true;
+   cmd->used_cs = true;
+   cmd->current_cs.cs = &open_cdm;
+   cmd->state.cs.cdm_barrier_pending = true;
+   cmd->state.cs.cdm_barrier_full_needed = false;
+   cmd->state.cs.cdm_barrier_war_only = true;
+   cmd->state.cs.cdm_stream_has_images = false;
+   cmd->g17p_cs_cache.valid = true;
+   cmd->g17p_cs_fast.valid = true;
+
+   cmd->zclear.enabled = true;
+   cmd->zclear.wrote_unknown = false;
+   cmd->zclear.layer_count = 1;
+   cmd->zclear.layers[0].data = (struct hk_zclear_range){0x1000, 0x2000};
+   cmd->cclear.layer_count = 1;
+   cmd->cclear.layers[0].lo = 0x3000;
+   cmd->cclear.layers[0].hi = 0x4000;
+
+   struct hk_cs kept_vdm = {.type = HK_CS_VDM};
+   cmd->state.deferred_clear_count = 1;
+   cmd->state.deferred_clear[0] = (struct hk_deferred_clear){
+      .vdm_cs = &kept_vdm,
+      .from_gfx = true,
+      .zclear_tainted = false,
+   };
+
+   /* Positive: replaying a non-writing secondary CB inside a render pass
+    * preserves zclear, cclear, carried deferred clears, and open CDM stream
+    * barrier/image-write tracking while still dropping compute CPU caches. */
+   hk_CmdExecuteCommands(cb, 1, &sec);
+   assert(!cmd->zclear.wrote_unknown);
+   assert(cmd->zclear.layer_count == 1);
+   assert(cmd->cclear.layer_count == 1);
+   assert(cmd->state.deferred_clear_count == 1);
+   assert(!cmd->state.deferred_clear[0].zclear_tainted);
+   assert(!cmd->state.cs.cdm_barrier_full_needed);
+   assert(cmd->state.cs.cdm_barrier_war_only);
+   assert(!cmd->state.cs.cdm_stream_has_images);
+   assert(!cmd->g17p_cs_cache.valid);
+   assert(!cmd->g17p_cs_fast.valid);
+
+   /* Negative fail-closed: an invalid secondary CB that drops an active
+    * primary conditional scope still invalidates zclear/cclear tracking. */
+   cmd->state.deferred_clear_count = 0;
+   cmd->state.conditional.active = true;
+   hk_CmdExecuteCommands(cb, 1, &sec);
+   assert(secondary_replay_calls == 2);
+   assert(cmd->zclear.wrote_unknown);
+   assert(cmd->zclear.layer_count == 0);
+   assert(cmd->cclear.layer_count == 0);
+
+   cmd->sync.in_pass = false;
+   cmd->state.conditional.active = false;
+   cmd->current_cs.cs = NULL;
+   cmd->state.deferred_clear_count = 0;
+   hk_cmd_buffer_ops.destroy(vk_sec);
+   hk_cmd_buffer_ops.destroy(vk_primary);
+   vk_object_base_finish(&pool.vk.base);
+   finish_mock_device(&dev);
+}
+
+static void
 test_dirty_cmds_pool_reset_and_destroy(void)
 {
    struct hk_instance inst;
@@ -2142,11 +2279,11 @@ test_dirty_cmds_pool_reset_and_destroy(void)
    /* Populate launch and combined sampler valid bitmasks on dirty_keep. */
    dirty_keep->used_gfx = true;
    dirty_keep->g17p_gfx_caches_used = true;
-   hk_g17p_launch_slot_set_valid(&dirty_keep->state.gfx, 0, 3, true);
-   hk_g17p_launch_slot_set_valid(&dirty_keep->state.gfx, 1, 29, true);
+   hk_ioto_launch_slot_set_valid(&dirty_keep->state.gfx, 0, 3, true);
+   hk_ioto_launch_slot_set_valid(&dirty_keep->state.gfx, 1, 29, true);
    hk_g17p_combined_sampler_set_valid(&dirty_keep->state.gfx, 17, true);
-   assert(hk_g17p_launch_slot_valid(&dirty_keep->state.gfx, 0, 3));
-   assert(hk_g17p_launch_slot_valid(&dirty_keep->state.gfx, 1, 29));
+   assert(hk_ioto_launch_slot_valid(&dirty_keep->state.gfx, 0, 3));
+   assert(hk_ioto_launch_slot_valid(&dirty_keep->state.gfx, 1, 29));
    assert(hk_g17p_combined_sampler_valid(&dirty_keep->state.gfx, 17));
 
    /* Enqueue enough commands to overflow secondary's 64 KiB linear buffer. */
@@ -2274,6 +2411,7 @@ test_fs2cs_entry_point_flushes(void)
 #define RESET_FS2CS_STATE(pending_val)                                         \
    do {                                                                        \
       wrap_fs2cs_flush_calls = 0;                                              \
+      wrap_fs2cs_state_change_calls = 0;                                       \
       cmd->vk.record_result = VK_SUCCESS;                                      \
       cmd->state.fs2cs.pending = (pending_val);                                \
       open_cs.current = cdm_buf;                                               \
@@ -2560,8 +2698,9 @@ test_fs2cs_entry_point_flushes(void)
    util_dynarray_fini(&post_cs.imm_writes);
    cmd->current_cs.post_gfx = NULL;
 
-   /* 7. Task/mesh-only graphics push-constant updates must flush deferred
-    *    FS2CS BEFORE overwriting cmd->state.gfx.descriptors.root.push. */
+   /* 7. Task/mesh-only graphics push-constant updates must snapshot/flush
+    *    deferred FS2CS via hk_fs2cs_before_state_change() BEFORE overwriting
+    *    cmd->state.gfx.descriptors.root.push. */
    const uint32_t old_val = 0xaaaa1111u;
    const uint32_t new_val = 0xbbbb2222u;
    const uint32_t new_val2 = 0xcccc3333u;
@@ -2569,7 +2708,8 @@ test_fs2cs_entry_point_flushes(void)
    RESET_FS2CS_STATE(true);
    hk_CmdPushConstants(cb, VK_NULL_HANDLE, VK_SHADER_STAGE_MESH_BIT_EXT, 0,
                        sizeof(new_val), &new_val);
-   CHECK_FS2CS(wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending &&
+   CHECK_FS2CS(wrap_fs2cs_state_change_calls == 1 &&
+                  wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending &&
                   wrap_fs2cs_flush_saw_push0[0] == old_val &&
                   memcmp(cmd->state.gfx.descriptors.root.push, &new_val,
                          sizeof(new_val)) == 0,
@@ -2584,7 +2724,8 @@ test_fs2cs_entry_point_flushes(void)
    };
    RESET_FS2CS_STATE(true);
    hk_CmdPushConstants2KHR(cb, &pc2);
-   CHECK_FS2CS(wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending &&
+   CHECK_FS2CS(wrap_fs2cs_state_change_calls == 1 &&
+                  wrap_fs2cs_flush_calls == 1 && !cmd->state.fs2cs.pending &&
                   wrap_fs2cs_flush_saw_push0[0] == new_val &&
                   memcmp(cmd->state.gfx.descriptors.root.push, &new_val2,
                          sizeof(new_val2)) == 0,
@@ -2810,6 +2951,7 @@ main(void)
    test_reset_command_pool_and_pristine_skip();
    test_secondary_cmd_buffer_lifecycle();
    test_fs2cs_secondary_contents();
+   test_secondary_exec_preserves_clear_and_cdm_state();
    test_fs2cs_entry_point_flushes();
    test_fs2cs_multi_draw_deferral();
    test_dirty_cmds_pool_reset_and_destroy();

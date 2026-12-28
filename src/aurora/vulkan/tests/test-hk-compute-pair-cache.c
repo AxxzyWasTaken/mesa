@@ -64,6 +64,7 @@ check_layout_equal(const struct hk_descriptor_set_layout *a,
    assert(a->has_update_after_bind == b->has_update_after_bind);
    assert(a->has_uab_vs_images == b->has_uab_vs_images);
    assert(a->has_uab_gfx_images == b->has_uab_gfx_images);
+   assert(a->has_uab_cs_images == b->has_uab_cs_images);
    assert(a->binding_count == b->binding_count);
    for (uint32_t i = 0; i < a->binding_count; ++i) {
       assert(a->binding[i].type == b->binding[i].type);
@@ -1619,7 +1620,7 @@ main(int argc, char **argv)
 
    check_fused_m5_dispatch(AGX_CHIP_G17G, 2, 1, true, 0x60000160);
    check_fused_m5_dispatch(AGX_CHIP_G17G, 2, 2, true, 0x60000160);
-   check_fused_m5_dispatch(AGX_CHIP_G17D, 8, 2, true, 0x6000017c);
+   check_fused_m5_dispatch(AGX_CHIP_G17D, 8, 2, true, 0x60000170);
    check_fused_m5_dispatch(AGX_CHIP_G17G, 0, 1, false, 0);
    check_fused_m5_dispatch(AGX_CHIP_G17D, 0, 2, false, 0);
 

@@ -44,8 +44,12 @@ occurrences(const agx_shader_part &part, enum agx_isa_encoding encoding,
    const uint8_t *code = static_cast<const uint8_t *>(part.binary);
    int n = 0;
    for (unsigned i = part.info.main_offset;
-        i + bar.length <= part.info.main_offset + part.info.main_size; ++i)
-      n += !memcmp(code + i, bar.bytes, bar.length);
+        i + bar.length <= part.info.main_offset + part.info.main_size; ++i) {
+      if (bar.length >= 6)
+         n += agx3_scoped_barrier_matches_any_wait(encoding, &bar, code + i);
+      else
+         n += !memcmp(code + i, bar.bytes, bar.length);
+   }
    return n;
 }
 

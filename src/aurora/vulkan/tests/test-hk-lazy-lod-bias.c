@@ -187,6 +187,15 @@ binary_bytes(struct hk_api_shader *shader)
    return hk_only_variant(shader)->b.info.binary_size;
 }
 
+/* Main and preamble code, without the constant data before the main program
+ * and the padding that aligns each of them. */
+static unsigned
+code_bytes(struct hk_api_shader *shader)
+{
+   const struct agx_shader_info *info = &hk_only_variant(shader)->b.info;
+   return info->main_size + info->preamble_size;
+}
+
 static void
 count_tex_ops(const nir_shader *nir, unsigned *tex_out, unsigned *txb_out)
 {
@@ -582,11 +591,13 @@ test_gen4_chip(enum agx_chip chip, const char *name)
    destroy_shader(dev, pcf_lazy);
 
    /* 2. Commutativity across lod_bias, border_emulation, and min_lod. */
+   instance->drirc.performance.assume_border_emulation = true;
    p_atomic_set(&pdev->border_emulation, 1);
    p_atomic_set(&pdev->min_lod_emulation_mask, bit_2d);
    p_atomic_set(&pdev->lod_bias_emulation, 1);
    struct hk_api_shader *all_fresh =
       compile_fragment(dev, build_2d_sampled_fs(), layouts, 1);
+   instance->drirc.performance.assume_border_emulation = false;
    CHECK(all_fresh->border_emulating && !all_fresh->border_source);
    CHECK(all_fresh->min_lod_emulating && !all_fresh->min_lod_source);
    CHECK(all_fresh->lod_bias_emulating && !all_fresh->lod_bias_source);
@@ -678,6 +689,14 @@ test_gen4_chip(enum agx_chip chip, const char *name)
    CHECK(!c_min_lod->lod_bias_emulating && c_min_lod->lod_bias_source != NULL);
 
    p_atomic_set(&pdev->lod_bias_emulation, 1);
+   struct hk_api_shader *c_min_bias =
+      hk_resolve_emulation_twin(dev, lazy_c, false);
+   CHECK(c_min_bias && c_min_bias->min_lod_emulating &&
+         c_min_bias->lod_bias_emulating && !c_min_bias->border_emulating);
+   CHECK(!c_min_bias->min_lod_source && !c_min_bias->lod_bias_source &&
+         c_min_bias->border_source != NULL);
+
+   p_atomic_set(&pdev->border_emulation, 1);
    struct hk_api_shader *c_all = hk_resolve_emulation_twin(dev, lazy_c, false);
    CHECK(c_all && c_all->min_lod_emulating && c_all->lod_bias_emulating &&
          c_all->border_emulating);
@@ -724,8 +743,17 @@ test_gen4_chip(enum agx_chip chip, const char *name)
 
    p_atomic_set(&pdev->border_emulation, 1);
    p_atomic_set(&pdev->min_lod_emulation_mask, bit_2d);
+   struct hk_api_shader *deser_scoped = NULL;
+   CHECK(roundtrip_shader(dev, ser_lazy, &deser_scoped) == VK_SUCCESS);
+   CHECK(deser_scoped->lod_bias_emulating && !deser_scoped->lod_bias_source);
+   CHECK(!deser_scoped->border_emulating && deser_scoped->border_source != NULL);
+   CHECK(deser_scoped->min_lod_emulating && !deser_scoped->min_lod_source);
+   destroy_shader(dev, deser_scoped);
+
+   instance->drirc.performance.assume_border_emulation = true;
    struct hk_api_shader *deser_all = NULL;
    CHECK(roundtrip_shader(dev, ser_lazy, &deser_all) == VK_SUCCESS);
+   instance->drirc.performance.assume_border_emulation = false;
    CHECK(deser_all->lod_bias_emulating && !deser_all->lod_bias_source);
    CHECK(deser_all->border_emulating && !deser_all->border_source);
    CHECK(deser_all->min_lod_emulating && !deser_all->min_lod_source);
@@ -879,9 +907,132 @@ test_agx3_hw_bias_chip(enum agx_chip chip)
    CHECK(p_atomic_read(&pdev->lod_bias_emulation) == 0);
    hk_DestroySampler(hk_device_to_handle(dev), zero_sampler, NULL);
 
+   /* With d3d_nearest_mip, unnormalized-coordinate samplers have no mipmaps
+    * and must not receive +1/64 or trigger lod_bias_emulation. */
+   instance->drirc.misc.d3d_nearest_mip = true;
+   VkSampler unnorm_sampler = VK_NULL_HANDLE;
+   const VkSamplerCreateInfo unnorm_info = {
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_LINEAR,
+      .minFilter = VK_FILTER_LINEAR,
+      .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+      .unnormalizedCoordinates = VK_TRUE,
+   };
+   CHECK(hk_CreateSampler(hk_device_to_handle(dev), &unnorm_info, NULL,
+                          &unnorm_sampler) == VK_SUCCESS);
+   {
+      VK_FROM_HANDLE(hk_sampler, hs, unnorm_sampler);
+      CHECK(hs->mip_lod_bias == 0.0f);
+      CHECK(!hs->d3d_nearest_mip_noop_at_zero);
+      CHECK(hs->planes[0].unbiased == NULL);
+   }
+   CHECK(p_atomic_read(&pdev->lod_bias_emulation) == 0);
+   hk_DestroySampler(hk_device_to_handle(dev), unnorm_sampler, NULL);
+
+   /* On AGX3 hardware-bias chips, depth comparison ops always use the hardware
+    * sampler's native lod_bias field (hk_lower_g17p_sampler_bias() skips
+    * tex->is_shadow), so comparison samplers never trigger software LOD-bias
+    * emulation, whether from d3d_nearest_mip or an explicit API bias. */
+   const VkSamplerCreateInfo compare_cases[] = {
+      {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_LINEAR,
+         .minFilter = VK_FILTER_LINEAR,
+         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+         .compareEnable = VK_TRUE,
+         .compareOp = VK_COMPARE_OP_LESS,
+      },
+      {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_LINEAR,
+         .minFilter = VK_FILTER_NEAREST,
+         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR,
+         .mipLodBias = -0.5f,
+         .compareEnable = VK_TRUE,
+         .compareOp = VK_COMPARE_OP_LESS_OR_EQUAL,
+      },
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(compare_cases); ++i) {
+      VkSampler cmp_samp = VK_NULL_HANDLE;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &compare_cases[i], NULL,
+                             &cmp_samp) == VK_SUCCESS);
+      CHECK(p_atomic_read(&pdev->lod_bias_emulation) == 0);
+      hk_DestroySampler(hk_device_to_handle(dev), cmp_samp, NULL);
+   }
+
+   /* With d3d_nearest_mip, MIN/MAX reduction samplers with equal isotropic
+    * filters (common for Hi-Z/HZB pyramids) and isotropic anisotropyEnable
+    * (maxAnisotropy <= 1.0) only set NONZERO_ONLY, keeping txl(0.0) fast. */
+   const VkSamplerReductionMode red_modes[] = {
+      VK_SAMPLER_REDUCTION_MODE_MIN,
+      VK_SAMPLER_REDUCTION_MODE_MAX,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(red_modes); ++i) {
+      const VkSamplerReductionModeCreateInfo red_ci = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO,
+         .reductionMode = red_modes[i],
+      };
+      VkSamplerCreateInfo mm_info = zero_info;
+      mm_info.pNext = &red_ci;
+      VkSampler mm_samp = VK_NULL_HANDLE;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &mm_info, NULL,
+                             &mm_samp) == VK_SUCCESS);
+      CHECK(p_atomic_read(&pdev->lod_bias_emulation) ==
+            HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(!hk_api_shader_needs_lod_bias_twin(pdev, txl0));
+      hk_DestroySampler(hk_device_to_handle(dev), mm_samp, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+
+      /* Contrasting negative cases: magFilter != minFilter or non-zero API
+       * bias on MIN/MAX still set HK_LOD_BIAS_EMU_ALL. */
+      mm_info.minFilter = VK_FILTER_NEAREST;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &mm_info, NULL,
+                             &mm_samp) == VK_SUCCESS);
+      CHECK((p_atomic_read(&pdev->lod_bias_emulation) & HK_LOD_BIAS_EMU_ALL) !=
+            0);
+      hk_DestroySampler(hk_device_to_handle(dev), mm_samp, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+
+      mm_info.minFilter = VK_FILTER_LINEAR;
+      mm_info.mipLodBias = -0.5f;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &mm_info, NULL,
+                             &mm_samp) == VK_SUCCESS);
+      CHECK((p_atomic_read(&pdev->lod_bias_emulation) & HK_LOD_BIAS_EMU_ALL) !=
+            0);
+      hk_DestroySampler(hk_device_to_handle(dev), mm_samp, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+   }
+   p_atomic_set(&pdev->minmax_emulation, 0);
+
+   /* anisotropyEnable with maxAnisotropy <= 1.0 is isotropic (NONZERO_ONLY);
+    * maxAnisotropy == 4.0 is truly anisotropic and sets HK_LOD_BIAS_EMU_ALL. */
+   {
+      VkSamplerCreateInfo aniso1 = zero_info;
+      aniso1.anisotropyEnable = VK_TRUE;
+      aniso1.maxAnisotropy = 1.0f;
+      VkSampler aniso_samp = VK_NULL_HANDLE;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &aniso1, NULL,
+                             &aniso_samp) == VK_SUCCESS);
+      CHECK(p_atomic_read(&pdev->lod_bias_emulation) ==
+            HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      CHECK(!hk_api_shader_needs_lod_bias_twin(pdev, txl0));
+      hk_DestroySampler(hk_device_to_handle(dev), aniso_samp, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+
+      aniso1.maxAnisotropy = 4.0f;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &aniso1, NULL,
+                             &aniso_samp) == VK_SUCCESS);
+      CHECK((p_atomic_read(&pdev->lod_bias_emulation) & HK_LOD_BIAS_EMU_ALL) !=
+            0);
+      hk_DestroySampler(hk_device_to_handle(dev), aniso_samp, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+   }
+
    /* With d3d_nearest_mip, a nearest-mip equal-filter sampler sets only
     * NONZERO_ONLY: txl(0.0) stays unpromoted while dynamic txl promotes. */
-   instance->drirc.misc.d3d_nearest_mip = true;
    VkSampler d3d_noop_sampler = VK_NULL_HANDLE;
    CHECK(hk_CreateSampler(hk_device_to_handle(dev), &zero_info, NULL,
                           &d3d_noop_sampler) == VK_SUCCESS);
@@ -1887,31 +2038,116 @@ test_post_desc_vectorized_clamp0(enum clamp0_address address)
    }
    nir_opt_constant_folding(b.shader);
 
-   unsigned biases = 0, samplers = 0;
+   unsigned g17p_vec2 = 0, narrow16 = 0;
    nir_foreach_function_impl(impl, b.shader) {
       nir_foreach_block(block, impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;
             nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
-            if (load->intrinsic != nir_intrinsic_load_global_constant ||
-                load->def.num_components != 1)
+            if (load->intrinsic != nir_intrinsic_load_global_constant)
                continue;
-            CHECK(nir_src_is_const(load->src[0]));
-            const uint64_t at = nir_src_as_uint(load->src[0]) - sw;
-            if (load->def.bit_size == 32) {
-               CHECK(at == offsetof(struct hk_sampled_image_descriptor_sw,
-                                    g17p.lod_bias));
-               biases++;
-            } else {
-               CHECK(at == offsetof(struct hk_sampled_image_descriptor_sw,
-                                    g17p.unbiased_clamp_0_sampler_index));
-               samplers++;
+            if (load->def.bit_size == 16 && load->def.num_components == 1) {
+               narrow16++;
+               continue;
+            }
+            if (load->def.bit_size == 32 && load->def.num_components == 2) {
+               CHECK(nir_src_is_const(load->src[0]));
+               CHECK(nir_src_as_uint(load->src[0]) == sw);
+               CHECK(nir_intrinsic_align_mul(load) >= 8);
+               g17p_vec2++;
             }
          }
       }
    }
-   CHECK(biases == 1 && samplers == 1);
+   CHECK(g17p_vec2 == 1 && narrow16 == 0);
+   ralloc_free(b.shader);
+}
+
+static void
+test_post_desc_multi_sample_cache(unsigned desc_gen, bool gen10_alt_border)
+{
+   static const nir_shader_compiler_options opts = {0};
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, &opts, "g17p_lod_bias_multi_sample_cache");
+
+   nir_def *idx16 = nir_imm_intN_t(&b, 1, 16);
+   if (gen10_alt_border) {
+      idx16 = nir_hk_border_sampler_agx(&b, idx16,
+                                        nir_imm_intN_t(&b, HK_BORDER_CLAMP_1_ALT_BIT, 16),
+                                        nir_imm_intN_t(&b, 2, 16));
+   }
+   nir_def *samp =
+      nir_bindless_sampler_agx(&b, nir_imm_int(&b, 32), idx16, .desc_set = 0);
+   nir_def *tex_h =
+      nir_bindless_image_agx(&b, nir_imm_int(&b, 0), .desc_set = 0);
+
+   const struct {
+      nir_texop op;
+      unsigned flags;
+   } specs[4] = {
+      {nir_texop_txl, gen10_alt_border ? HK_TEXTURE_FLAG_CLAMP_TO_1_ALT : 0},
+      {nir_texop_txb, gen10_alt_border ? HK_TEXTURE_FLAG_CLAMP_TO_1_ALT
+                                       : AGX_TEXTURE_FLAG_CLAMP_TO_0},
+      {nir_texop_txl, HK_TEXTURE_FLAG_CLAMP_TO_1_ALT},
+      {nir_texop_txb, HK_TEXTURE_FLAG_CLAMP_TO_1_ALT},
+   };
+
+   nir_def *acc = nir_imm_vec4(&b, 0.0f, 0.0f, 0.0f, 0.0f);
+   for (unsigned i = 0; i < ARRAY_SIZE(specs); ++i) {
+      nir_tex_instr *tex = nir_tex_instr_create(b.shader, 4);
+      tex->op = specs[i].op;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      tex->coord_components = 2;
+      tex->dest_type = nir_type_float32;
+      tex->backend_flags = specs[i].flags;
+      tex->src[0] =
+         nir_tex_src_for_ssa(nir_tex_src_coord, nir_imm_vec2(&b, 0.25f, 0.5f));
+      tex->src[1] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, tex_h);
+      tex->src[2] = nir_tex_src_for_ssa(nir_tex_src_sampler_handle, samp);
+      tex->src[3] = nir_tex_src_for_ssa(
+         specs[i].op == nir_texop_txl ? nir_tex_src_lod : nir_tex_src_bias,
+         nir_imm_float(&b, (float)i));
+      nir_def_init(&tex->instr, &tex->def, 4, 32);
+      nir_builder_instr_insert(&b, &tex->instr);
+      acc = nir_fadd(&b, acc, &tex->def);
+   }
+   nir_store_output(&b, acc, nir_imm_int(&b, 0),
+                    .io_semantics.location = FRAG_RESULT_DATA0);
+
+   nir_validate_shader(b.shader, "before multi-sample cache");
+   CHECK(hk_nir_lower_g17p_sampler_bias_post_desc(b.shader, desc_gen,
+                                                  gen10_alt_border));
+   nir_validate_shader(b.shader, "after multi-sample cache");
+
+   unsigned vec2_32 = 0, scalar_32 = 0, narrow16 = 0;
+   nir_foreach_function_impl(impl, b.shader) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+            if (load->intrinsic != nir_intrinsic_load_global_constant)
+               continue;
+            if (load->def.bit_size == 16) {
+               narrow16++;
+            } else if (load->def.bit_size == 32 &&
+                       load->def.num_components == 2) {
+               CHECK(nir_intrinsic_align_mul(load) >= 8);
+               vec2_32++;
+            } else if (load->def.bit_size == 32 &&
+                       load->def.num_components == 1) {
+               CHECK(nir_intrinsic_align_mul(load) >= 4);
+               scalar_32++;
+            }
+         }
+      }
+   }
+   /* 1 cached 2x32 load for (unbiased, unbiased_clamp0, lod_bias) shared by
+    * all 4 samples, plus 1 cached 1x32 aligned load for unbiased_alt shared by
+    * the two CLAMP_TO_1_ALT samples, and zero narrow 16-bit loads. */
+   CHECK(vec2_32 == 1 && scalar_32 == 1 && narrow16 == 0);
+   CHECK(count_global_const_loads(b.shader) == 2);
    ralloc_free(b.shader);
 }
 
@@ -2236,6 +2472,88 @@ test_gen4_immutable_sampler(enum agx_chip chip)
          VK_SUCCESS);
    CHECK(p_atomic_read(&pdev->lod_bias_emulation) == 0);
 
+   /* Unnormalized coordinates never receive d3d_nearest_mip's +1/64. */
+   {
+      const VkSamplerCreateInfo unnorm = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .magFilter = VK_FILTER_LINEAR,
+         .minFilter = VK_FILTER_LINEAR,
+         .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+         .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+         .unnormalizedCoordinates = VK_TRUE,
+      };
+      VkSampler s = VK_NULL_HANDLE;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &unnorm, NULL, &s) ==
+            VK_SUCCESS);
+      VK_FROM_HANDLE(hk_sampler, hs, s);
+      CHECK(hs->mip_lod_bias == 0.0f);
+      CHECK(p_atomic_read(&pdev->lod_bias_emulation) == 0);
+      hk_DestroySampler(hk_device_to_handle(dev), s, NULL);
+   }
+
+   /* Nearest-mip equal-filter comparison, MIN/MAX reduction, and maxAnisotropy
+    * <= 1.0 samplers all treat +1/64 as a no-op at level 0 on Gen4 and set
+    * only HK_LOD_BIAS_EMU_NONZERO_ONLY. */
+   {
+      VkSamplerCreateInfo cmp_nearest = info;
+      cmp_nearest.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      cmp_nearest.compareEnable = VK_TRUE;
+      cmp_nearest.compareOp = VK_COMPARE_OP_LESS;
+      VkSampler s = VK_NULL_HANDLE;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &cmp_nearest, NULL,
+                             &s) == VK_SUCCESS);
+      CHECK(p_atomic_read(&pdev->lod_bias_emulation) ==
+            HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      hk_DestroySampler(hk_device_to_handle(dev), s, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+
+      const VkSamplerReductionModeCreateInfo min_ci = {
+         .sType = VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO,
+         .reductionMode = VK_SAMPLER_REDUCTION_MODE_MIN,
+      };
+      VkSamplerCreateInfo mm_nearest = info;
+      mm_nearest.pNext = &min_ci;
+      mm_nearest.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &mm_nearest, NULL,
+                             &s) == VK_SUCCESS);
+      CHECK(p_atomic_read(&pdev->lod_bias_emulation) ==
+            HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      hk_DestroySampler(hk_device_to_handle(dev), s, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+      p_atomic_set(&pdev->minmax_emulation, 0);
+
+      VkSamplerCreateInfo aniso1 = info;
+      aniso1.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+      aniso1.anisotropyEnable = VK_TRUE;
+      aniso1.maxAnisotropy = 1.0f;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &aniso1, NULL, &s) ==
+            VK_SUCCESS);
+      CHECK(p_atomic_read(&pdev->lod_bias_emulation) ==
+            HK_LOD_BIAS_EMU_NONZERO_ONLY);
+      hk_DestroySampler(hk_device_to_handle(dev), s, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+
+      /* Contrasting negative cases: mismatched mag/min on comparison or true
+       * anisotropy (> 1.0) still set HK_LOD_BIAS_EMU_ALL on Gen4. */
+      cmp_nearest.minFilter = VK_FILTER_NEAREST;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &cmp_nearest, NULL,
+                             &s) == VK_SUCCESS);
+      CHECK((p_atomic_read(&pdev->lod_bias_emulation) & HK_LOD_BIAS_EMU_ALL) !=
+            0);
+      hk_DestroySampler(hk_device_to_handle(dev), s, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+
+      aniso1.maxAnisotropy = 4.0f;
+      CHECK(hk_CreateSampler(hk_device_to_handle(dev), &aniso1, NULL, &s) ==
+            VK_SUCCESS);
+      CHECK((p_atomic_read(&pdev->lod_bias_emulation) & HK_LOD_BIAS_EMU_ALL) !=
+            0);
+      hk_DestroySampler(hk_device_to_handle(dev), s, NULL);
+      p_atomic_set(&pdev->lod_bias_emulation, 0);
+   }
+
    info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
    CHECK(hk_CreateSampler(hk_device_to_handle(dev), &info, NULL, &nearest) ==
          VK_SUCCESS);
@@ -2296,8 +2614,8 @@ test_gen4_immutable_sampler(enum agx_chip chip)
          fixed[op][i] = shader[1];
          fprintf(stderr, "%s %s, sampler %u: %uB (%u IR), loaded %uB (%u IR)\n",
                  agx_chip_name(chip), op ? "level 0" : "sample", i,
-                 binary_bytes(shader[1]), instrs(shader[1]),
-                 binary_bytes(loaded[op]), instrs(loaded[op]));
+                 code_bytes(shader[1]), instrs(shader[1]),
+                 code_bytes(loaded[op]), instrs(loaded[op]));
 
          const bool adds_nothing = i == 0 || (op == 1 && i == 1);
          if (adds_nothing || immediate_level) {
@@ -2308,7 +2626,9 @@ test_gen4_immutable_sampler(enum agx_chip chip)
             }
             /* No sampler of the device changes the code. */
             CHECK(same_code(shader[0], shader[1]));
-            CHECK(binary_bytes(shader[1]) < binary_bytes(loaded[op]));
+            /* AGX2 fragment shaders keep the constant level in 2 bytes of
+             * data before the code, whose padding says nothing about a bias. */
+            CHECK(code_bytes(shader[1]) < code_bytes(loaded[op]));
          } else {
             CHECK(shader[0]->lod_bias_source && !shader[0]->lod_bias_emulating);
             CHECK(shader[1]->lod_bias_emulating);
@@ -2326,9 +2646,19 @@ test_gen4_immutable_sampler(enum agx_chip chip)
    CHECK(!same_code(fixed[0][1], fixed[0][0]));
    CHECK(!same_code(fixed[0][2], fixed[0][0]));
 
-   /* Every shape compiles with a biased immutable sampler. The +1/64 of a
-    * comparison sampler counts at level 0 too, and a cube comparison takes a
-    * level or bias only in a register, so it still loads it. */
+   /* Every shape compiles with a biased immutable sampler. With nearest_compare
+    * (+1/64 from d3d_nearest_mip), explicit level 0 folds to 0 on every shape
+    * (including cube shadows), while non-zero/implicit forms and genuinely
+    * biased comparison samplers keep their bias (loaded on AGX2 or cube shadow
+    * where AGX3B takes level/bias only in a register). */
+   VkSampler biased_compare;
+   info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+   info.mipLodBias = -1.0f;
+   info.compareEnable = VK_TRUE;
+   info.compareOp = VK_COMPARE_OP_LESS;
+   CHECK(hk_CreateSampler(hk_device_to_handle(dev), &info, NULL,
+                          &biased_compare) == VK_SUCCESS);
+
    const struct {
       nir_texop op;
       float lod_val;
@@ -2342,6 +2672,8 @@ test_gen4_immutable_sampler(enum agx_chip chip)
    for (unsigned shape = 0; shape < 8; ++shape) {
       const bool cube = shape & 1, array = shape & 2, shadow = shape & 4;
       for (unsigned f = 0; f < ARRAY_SIZE(lod_forms); ++f) {
+         const bool txl0 =
+            lod_forms[f].op == nir_texop_txl && lod_forms[f].lod_val == 0.0f;
          VK_FROM_HANDLE(hk_sampler, sampler,
                         shadow ? nearest_compare : biased);
          layout->binding[0].immutable_samplers = &sampler;
@@ -2351,10 +2683,26 @@ test_gen4_immutable_sampler(enum agx_chip chip)
                            array, shadow, lod_forms[f].op,
                            lod_forms[f].lod_val),
             layouts, 1);
-         CHECK(s->lod_bias_emulating == (!immediate_level || (cube && shadow)));
+         const bool expect_emu =
+            (shadow && txl0) ? false : (!immediate_level || (cube && shadow));
+         CHECK(s->lod_bias_emulating == expect_emu);
          destroy_shader(dev, s);
+
+         if (shadow) {
+            VK_FROM_HANDLE(hk_sampler, bcmp, biased_compare);
+            layout->binding[0].immutable_samplers = &bcmp;
+            struct hk_api_shader *bs = compile_fragment(
+               dev,
+               build_shape_fs(cube ? GLSL_SAMPLER_DIM_CUBE : GLSL_SAMPLER_DIM_2D,
+                              array, true, lod_forms[f].op,
+                              lod_forms[f].lod_val),
+               layouts, 1);
+            CHECK(bs->lod_bias_emulating == (!immediate_level || cube));
+            destroy_shader(dev, bs);
+         }
       }
    }
+   hk_DestroySampler(hk_device_to_handle(dev), biased_compare, NULL);
 
    /* Unbiased immutable comparison sampler: on AGX3B, cube/cube-array shadow
     * with a constant nonzero level or constant bias still loads the zero bias
@@ -2407,11 +2755,14 @@ main(void)
    test_post_desc_vectorized_clamp0(CLAMP0_CONSTANT_OFFSET);
    test_post_desc_vectorized_clamp0(CLAMP0_IN_SET);
    test_post_desc_vectorized_clamp0(CLAMP0_IN_ARRAY);
+   test_post_desc_multi_sample_cache(9, false);
+   test_post_desc_multi_sample_cache(10, false);
+   test_post_desc_multi_sample_cache(10, true);
    test_gen4_fold_known_bias_nir();
 
-   /* Verify post-desc AGX3 hw-bias bcsel emits exactly 2 global loads (bias +
-    * unbiased sampler index) without speculative untaken-arm loads and clears
-    * private COMBINED_BIAS / CLAMP_TO_1_ALT flags cleanly. */
+   /* Verify post-desc AGX3 hw-bias bcsel emits a single vectorized 2x32 global
+    * load (unbiased sampler indices + bias) without speculative untaken-arm
+    * loads and clears private COMBINED_BIAS / CLAMP_TO_1_ALT flags cleanly. */
    {
       static const nir_shader_compiler_options opts = {0};
       nir_builder b = nir_builder_init_simple_shader(
@@ -2442,7 +2793,7 @@ main(void)
       nir_validate_shader(b.shader, "before g17p bcsel");
       CHECK(hk_nir_lower_g17p_sampler_bias_post_desc(b.shader, 9, false));
       nir_validate_shader(b.shader, "after g17p bcsel");
-      CHECK(count_global_const_loads(b.shader) == 2);
+      CHECK(count_global_const_loads(b.shader) == 1);
       CHECK((tex->backend_flags & HK_TEXTURE_FLAG_COMBINED_BIAS) != 0);
       CHECK(hk_nir_clear_combined_bias_flags(b.shader));
       CHECK((tex->backend_flags &

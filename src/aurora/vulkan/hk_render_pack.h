@@ -206,6 +206,10 @@ struct hk_render_pack_edges {
    bool head_ended;
    /* The head render pass has a pre-graphics or leading compute CDM stream. */
    bool head_has_pregfx;
+   /* True only when the head pre-graphics stream is a pure buffer-only driver
+    * draw-prep stream (hk_render_pack_pre_is_g17p_storage_safe()), touching
+    * zero images or storage descriptors. */
+   bool head_pregfx_g17p_storage_safe;
    /* The head render pass resumes a suspended one, and a barrier that ends a
     * render came before its first draw (hk_split_pass_at_barrier()). */
    bool head_split;
@@ -474,8 +478,11 @@ struct hk_render_pack_run_state {
     * barriers ahead of intervening timestamp-only CBs. */
    bool tail_applied;
    /* An earlier member stored a compressed g17p_storage_decomp colour
-    * attachment (forbids packing with a later storage shader or pre_gfx). */
+    * attachment (forbids packing with a later storage shader or unsafe pre_gfx). */
    bool has_g17p_storage_dirty;
+   /* An earlier dirty compressed g17p_storage_decomp colour attachment may
+    * alias buffer memory (forbids hoisting even pure buffer-only pre_gfx). */
+   bool has_g17p_storage_buf_alias;
    /* The attachments that the members cleared or drew, a mask of
     * HK_RENDER_PACK_SLOTS. The packed render stores them at its end. */
    uint16_t written_atts;
@@ -514,8 +521,22 @@ bool hk_render_pack_post_is_heap_reset(const struct hk_cs *post);
 bool hk_render_pack_tail_cs_alive(const struct hk_cmd_buffer *cmd,
                                   const struct hk_cs *cs);
 
+/* Whether `pre` is a pure buffer-only driver draw-prep CDM stream
+ * (robust-index repair or indirect-VDM build with zero API compute dispatches
+ * and zero image/storage/layout/meta work) that may hoist past a dirty
+ * non-buffer-aliased compressed g17p_storage_decomp colour attachment. */
+bool hk_render_pack_pre_is_g17p_storage_safe(const struct hk_cs *pre);
+
 /* Whether a later member's leading CDM stream `bs_pre` may be hoisted ahead of
  * earlier members already in `state`. Returns NULL if safe, or a refusal reason. */
+const char *hk_render_pack_pre_cs_refusal_ex(
+   const struct hk_render_pack_run_state *state, const struct hk_cs *bs_pre,
+   unsigned run_post, uint8_t post_heap_slots, bool post_heap_only,
+   uint16_t run_vdm_kinds, const uint16_t run_vdm_tail_req[HK_SYNC_NUM_KINDS],
+   const uint16_t run_post_tail_req[HK_SYNC_NUM_KINDS],
+   uint16_t run_vdm_tail_req_vtx_indirect,
+   uint16_t run_post_tail_req_vtx_indirect);
+
 const char *hk_render_pack_pre_cs_refusal(
    const struct hk_render_pack_run_state *state, const struct hk_cs *bs_pre,
    unsigned run_post, uint8_t post_heap_slots, bool post_heap_only,
@@ -669,14 +690,34 @@ bool hk_render_pack_ts_cb_compatible(const struct hk_cmd_buffer *tcmd,
                                      const struct hk_render_pack_pass *next_pass,
                                      struct hk_render_pack_run_state *state);
 
+/* Destination classes and indirect-draw flag present in packet members
+ * strictly AFTER the current member. Folding a member's trailing barrier into
+ * the packet's own dep/dep_ta only needs classes consumed by later members
+ * (earlier members ran before that barrier), while packet->sync.req still
+ * accumulates every trailing barrier for later command buffers and hoisted
+ * pre_cs streams. */
+struct hk_render_pack_suffix_sync {
+   uint16_t carry;
+   uint16_t ta_carry;
+   bool vtx_indirect;
+};
+
 /* Fold an absorbed intervening timestamp-only command buffer's stream
  * dependencies and tail requirements into `packet`/`cs`. */
+void hk_render_pack_add_ts_cb_suffix(
+   struct hk_cmd_buffer *packet, struct hk_cs *cs,
+   const struct hk_cmd_buffer *source, uint16_t *preceding_kinds,
+   const struct hk_render_pack_suffix_sync *suffix);
 void hk_render_pack_add_ts_cb(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                               const struct hk_cmd_buffer *source,
                               uint16_t *preceding_kinds);
 
 /* Fold an absorbed intervening streamless bridge command buffer's barrier
  * requirements into `packet`/`cs` without marking the packet as a stamp. */
+void hk_render_pack_add_empty_bridge_suffix(
+   struct hk_cmd_buffer *packet, struct hk_cs *cs,
+   const struct hk_cmd_buffer *source, uint16_t *preceding_kinds,
+   const struct hk_render_pack_suffix_sync *suffix);
 void hk_render_pack_add_empty_bridge(struct hk_cmd_buffer *packet,
                                      struct hk_cs *cs,
                                      const struct hk_cmd_buffer *source,
@@ -714,6 +755,12 @@ void hk_render_pack_init(struct hk_cmd_buffer *packet, struct hk_cs *cs,
  * carries a deferred graphics-scoped leading timestamp (`item->sync.lead_ts_defer`),
  * omit `item->timestamp.vtx_end` from the merged render and fold `item`'s
  * pre-fold vertex-half dependencies into `cs->sync.dep_ta`. */
+bool hk_render_pack_add_ex_suffix(
+   struct hk_cmd_buffer *packet, struct hk_cs *cs,
+   const struct hk_cmd_buffer *source, const struct hk_cs *item, bool first,
+   bool last, uint16_t *preceding_kinds, bool drop_lead_ts,
+   const struct hk_render_pack_suffix_sync *suffix);
+
 bool hk_render_pack_add_ex(struct hk_cmd_buffer *packet, struct hk_cs *cs,
                            const struct hk_cmd_buffer *source,
                            const struct hk_cs *item, bool first, bool last,
@@ -836,3 +883,48 @@ bool hk_render_pack_pass_aliases_va_ranges_ex(
  * disabled or when any attachment/target image has unknown/external/sparse VA. */
 bool hk_render_pack_pass_aliases_image(const struct hk_render_pack_pass *pass,
                                        const struct vk_image *image);
+
+/* Maximum number of mutually independent intervening render passes B_1..B_k
+ * hoisted ahead of A in order to link A with a continuing pass C inside a
+ * primary command buffer at vkEndCommandBuffer(). */
+#define HK_VDM_HOIST_MAX_INTERVENING 4u
+
+/* Per-VDM snapshot captured for intra-command-buffer independent pass hoisting
+ * and continuation packing (guarded by hk_cs::intra_pack_has_first /
+ * hk_cs::intra_pack_valid in Section 3 of struct hk_cs). */
+struct hk_vdm_intra_pack {
+   struct hk_render_pack_pass first_pass;
+   struct hk_render_pack_pass last_pass;
+   uint64_t color_att_bloom;
+   uint64_t depth_att_bloom;
+   uint64_t stencil_att_bloom;
+   uint16_t written_atts;
+   uint8_t zls_modified;
+   bool has_g17p_storage_dirty;
+   bool all_atts_non_aliased;
+   /* Current end-of-stream VDM terminate record and its chunk end while
+    * chaining streams in hk_render_pack_reorder_vdm(). */
+   void *vdm_tail_terminate;
+   void *vdm_tail_end;
+};
+
+/* Command-buffer hooks used by hk_render_pack_reorder_vdm() so the pass itself
+ * remains testable in CPU-only unit tests without linking hk_cmd_buffer.c. */
+struct hk_vdm_hoist_ops {
+   void (*mark_linked)(struct hk_cmd_buffer *cmd, const void *ptr);
+   uint64_t (*link_target)(struct hk_cmd_buffer *cmd, uint64_t addr);
+   uint64_t (*upload_table)(struct hk_cmd_buffer *cmd, const void *data,
+                            size_t size, size_t align, bool usc);
+   void (*recycle_cs)(struct hk_cmd_buffer *cmd, struct hk_cs *cs);
+};
+
+/* Intra-command-buffer pass hoisting and continuation packing: for sequences
+ * A -> B_1..B_k -> C (0 <= k <= HK_VDM_HOIST_MAX_INTERVENING) of primary,
+ * non-meta, non-aliasing VDM streams with no memory writes, queries, events,
+ * or intervening compute/transfer streams, where every B_j is data-disjoint
+ * from A (zero WAW/RAW/WAR overlap) and C continues A's tile pass, hoists
+ * B_1..B_k ahead of A and links C onto A's VDM stream.
+ *
+ * Returns the number of VDM streams merged into predecessors. */
+unsigned hk_render_pack_reorder_vdm(struct hk_cmd_buffer *cmd,
+                                    const struct hk_vdm_hoist_ops *ops);

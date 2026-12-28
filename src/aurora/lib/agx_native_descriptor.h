@@ -216,12 +216,6 @@ bool agx_pack_native_pbe(enum agx_descriptor_generation generation,
                          struct agx_native_pbe_descriptor *out,
                          const struct AGX_PBE *semantic);
 
-/* Pack a Gen10 PBE descriptor using the G18G-specific mip/layered/multisample
- * PBE encoders (preserving exact existing G18G Gallium behaviour).
- */
-bool agx_pack_g18_native_pbe(struct agx_native_pbe_descriptor *out,
-                             const struct AGX_PBE *semantic);
-
 /* Construct the generation-native robust null PBE descriptor. It is a pure
  * function of the generation, so it is packed once per generation via an
  * atomic-once table and copied inline afterwards. Writes exactly

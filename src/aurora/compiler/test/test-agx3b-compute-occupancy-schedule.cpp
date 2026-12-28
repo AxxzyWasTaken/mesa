@@ -984,10 +984,145 @@ TEST_F(Agx3bComputeOccupancySchedule, TextureCliffRetryKeepsLoopOverlap)
    cand.loop_sample_overlaps = 12;
    EXPECT_TRUE(agx3b_texture_cliff_retry_better(&base, &cand));
 
-   /* Outside loops, the tier is worth the overlap of a single pass. */
+   /* Outside loops, reaching the 104-half (1,024-thread) tier can trade
+    * non-loop overlap, while steps that remain above 104 halves must preserve
+    * multi-tap sample batching. */
    base = cand = {};
    base.nonloop_sample_overlaps = 6;
    EXPECT_TRUE(agx3b_texture_cliff_retry_better(&base, &cand));
+
+   base.has_dense_sample_block = true;
+   base.stats.texture_operations = 49;
+   base.nr_gprs = 134;
+   base.nonloop_sample_overlaps = 230;
+   cand.nr_gprs = 128;
+   cand.nonloop_sample_overlaps = 153;
+   EXPECT_FALSE(agx3b_texture_cliff_retry_better(&base, &cand));
+   EXPECT_FALSE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
+
+   /* Few-texture ALU shaders are unaffected so they can still step down. */
+   base.stats.texture_operations = 2;
+   EXPECT_TRUE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
+   base.stats.texture_operations = 49;
+
+   cand.nonloop_sample_overlaps = 230;
+   EXPECT_TRUE(agx3b_texture_cliff_retry_better(&base, &cand));
+   EXPECT_TRUE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
+
+   cand.nr_gprs = 104;
+   cand.nonloop_sample_overlaps = 153;
+   EXPECT_TRUE(agx3b_texture_cliff_retry_better(&base, &cand));
+   EXPECT_TRUE(agx3b_compute_occ_preserves_sample_overlap(&base, &cand));
+}
+
+TEST_F(Agx3bComputeOccupancySchedule, RematSplitSiblingBetterPrefersCleanerTierLift)
+{
+   EXPECT_FALSE(agx_remat_split_sibling_better(NULL, NULL));
+
+   struct agx_shader_info base = {}, cand = {};
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   /* Mirrors coalesced postfx_up at the 104-half (1024-thread) occupancy tier:
+    * split_remat=false over-remats around uncoalesced killed vector splits
+    * (102 halves, 404 instrs, 484 native, 32 ic), while split_remat=true stays
+    * in the same 1024-thread tier (104 halves) with fewer instructions and
+    * lower integer-cycle overhead. */
+   base.nr_gprs = 102;
+   base.stats.instrs = 404;
+   base.stats.native = 484;
+   base.stats.ic = 32;
+   base.nonloop_sample_overlaps = 92;
+   base.loop_sample_overlaps = 6;
+
+   cand = base;
+   /* Exact tie keeps the baseline. */
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   cand.nr_gprs = 104;
+   cand.stats.instrs = 398;
+   cand.stats.native = 478;
+   cand.stats.ic = 24;
+   EXPECT_TRUE(agx_remat_split_sibling_better(&base, &cand));
+
+   /* Pure ic or wait reduction at the same occupancy tier and size wins. */
+   cand = base;
+   cand.nr_gprs = 104;
+   cand.stats.ic = 24;
+   EXPECT_TRUE(agx_remat_split_sibling_better(&base, &cand));
+
+   base.stats.carriers = 2;
+   cand = base;
+   cand.stats.carriers = 1;
+   EXPECT_TRUE(agx_remat_split_sibling_better(&base, &cand));
+   base.stats.carriers = 0;
+
+   /* Reject any regression in occupancy tier, spills, scratch, loads, waits,
+    * overlaps, instruction counts, or ic. */
+   cand = base;
+   cand.nr_gprs = 112;
+   cand.stats.instrs = 380;
+   cand.stats.native = 450;
+   cand.stats.ic = 16;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   /* Never drop across a sub-96 Dynamic Caching granule boundary. */
+   struct agx_shader_info sub96_base = base;
+   sub96_base.nr_gprs = 96;
+   cand = sub96_base;
+   cand.nr_gprs = 104;
+   cand.stats.instrs = 390;
+   cand.stats.native = 470;
+   cand.stats.ic = 24;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&sub96_base, &cand));
+
+   /* Strict occupancy lift beats even at equal instruction count. */
+   struct agx_shader_info lower_occ = base;
+   lower_occ.nr_gprs = 112;
+   cand = lower_occ;
+   cand.nr_gprs = 104;
+   EXPECT_TRUE(agx_remat_split_sibling_better(&lower_occ, &cand));
+
+   /* Reject regressions in spills, scratch, waits, loads, overlaps, or ic. */
+   auto make_good_cand = [&]() {
+      struct agx_shader_info c = base;
+      c.nr_gprs = 104;
+      c.stats.instrs = 398;
+      c.stats.native = 478;
+      c.stats.ic = 24;
+      return c;
+   };
+
+   cand = make_good_cand();
+   cand.stats.spills = 1;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   cand = make_good_cand();
+   cand.scratch_size = 16;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   cand = make_good_cand();
+   cand.stats.carriers = 1;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   cand = make_good_cand();
+   cand.stats.cf_drains = 1;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   cand = make_good_cand();
+   cand.device_loads = 1;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   cand = make_good_cand();
+   cand.nonloop_sample_overlaps = 91;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   cand = make_good_cand();
+   cand.stats.native = 485;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
+
+   cand = make_good_cand();
+   cand.stats.ic = 36;
+   EXPECT_FALSE(agx_remat_split_sibling_better(&base, &cand));
 }
 
 /* Multi-output texture reduction mirroring LSFG-style 3x3 conv compute blocks:
@@ -3176,4 +3311,96 @@ TEST_F(Agx3bComputeOccupancySchedule, G18gLoadLoopWideWindowRespectsModeledRaTie
    }
    EXPECT_LE(high_hoisted, 4u);
    EXPECT_LE(block_peak_halves(hctx, hbody), 208);
+}
+
+/* G18G compute ILP load-window scheduling:
+ * 1. Sub-peak non-loop blocks with 2-3 device loads batch strictly inside
+ *    agx3_cs_step_ra_cap (agx3_subpeak_load_mode) even when another block sits
+ *    near the static occupancy tier ceiling (load_cap == 0), never crossing
+ *    the static occupancy tier.
+ * 2. Full-budget compute loops near the static occupancy tier ceiling keep
+ *    zero-growth strict RA demand without dropping an occupancy tier. */
+TEST_F(Agx3bComputeOccupancySchedule, G18GSubpeakLoadModeAndZeroGrowthRespectStaticTiers)
+{
+   /* Case 1: sub-peak entry block (3 device loads) + peak block near 104h. */
+   {
+      agx_shader_key key;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 128);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.has_scratch = true;
+      agx_context *ctx = b->shader;
+
+      agx_block *entry = list_first_entry(&ctx->blocks, agx_block, link);
+      agx_block *peak_blk = agx_test_block(ctx);
+      agx_block_add_successor(entry, peak_blk);
+
+      b->cursor = agx_after_block(entry);
+      agx_index base = agx_preload(b, agx_register(0, AGX_SIZE_64));
+      agx_index sum = agx_mov_imm(b, 32, 0);
+      for (unsigned i = 0; i < 3; ++i) {
+         agx_index v = agx_temp(ctx, AGX_SIZE_32);
+         agx_device_load_to(b, v, base, agx_immediate(i * 64),
+                            AGX_FORMAT_I32, 0x1, 2, false);
+         sum = agx_fadd(b, sum, v);
+      }
+
+      /* Peak block holds 45 live f32s + sum + base (~94 halves -> load_cap=0
+       * in the 104-half 1024-thread tier, while agx3_cs_step_ra_cap = 96). */
+      b->cursor = agx_after_block(peak_blk);
+      std::vector<agx_index> vals;
+      for (unsigned i = 0; i < 45; ++i)
+         vals.push_back(agx_mov_imm(b, 32, 0x3f800000u + i));
+      agx_index out = sum;
+      for (unsigned i = 0; i < vals.size(); ++i)
+         out = agx_fadd(b, out, vals[i]);
+      agx_unit_test(b, out);
+
+      agx_validate(ctx, "before g18g subpeak nonloop loads");
+      const int peak_before = block_peak_halves(ctx, peak_blk);
+      ASSERT_GT(peak_before, 88);
+      ASSERT_LE(peak_before, 104);
+
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after g18g subpeak nonloop loads");
+
+      unsigned hoisted = 0;
+      agx_foreach_instr_in_block(entry, I) {
+         if (I->op == AGX_OPCODE_FADD)
+            break;
+         if (I->op == AGX_OPCODE_DEVICE_LOAD)
+            hoisted++;
+      }
+      EXPECT_GE(hoisted, 2u);
+      EXPECT_LE(block_peak_halves(ctx, entry), 96);
+      EXPECT_LE(block_peak_halves(ctx, peak_blk), 104);
+      EXPECT_EQ(
+         agx_occupancy_for_register_count(block_peak_halves(ctx, peak_blk))
+            .max_threads,
+         1024u);
+   }
+
+   /* Case 2: full-budget compute loop near the 104-half static tier ceiling. */
+   {
+      agx_shader_key key;
+      agx_builder *b =
+         make_compute_shader(&key, AGX_ISA_ENCODING_AGX3C, AGX_CHIP_G18G, 128);
+      agx_device_key_set_target(&key.dev, AGX_CHIP_G18G);
+      key.has_scratch = true;
+      agx_context *ctx = b->shader;
+
+      agx_block *body = build_device_load_loop(b, 43, 4);
+      agx_validate(ctx, "before g18g zero-growth loop");
+      const int before = block_peak_halves(ctx, body);
+      ASSERT_GT(before, 88);
+      ASSERT_LE(before, 104);
+
+      agx_ilp_schedule(ctx);
+      agx_validate(ctx, "after g18g zero-growth loop");
+
+      const int after = block_peak_halves(ctx, body);
+      EXPECT_LE(after, 104);
+      EXPECT_EQ(agx_occupancy_for_register_count(after).max_threads,
+                agx_occupancy_for_register_count(before).max_threads);
+   }
 }

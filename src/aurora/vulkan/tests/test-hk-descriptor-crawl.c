@@ -69,11 +69,12 @@ check_reads_images_texel_buffers(void)
       nir_builder_instr_insert(&b, &tex->instr);
       CHECK(!hk_shader_reads_images(b.shader));
       CHECK(hk_shader_reads_texel_buffers(b.shader));
+      CHECK(!hk_shader_writes_texel_buffers(b.shader));
       ralloc_free(b.shader);
    }
 
    /* 2. Storage texel buffer bindless_image_load (GLSL_SAMPLER_DIM_BUF):
-    * NOT reads_images, IS reads_texel_buffers. */
+    * NOT reads_images, IS reads_texel_buffers, NOT writes_texel_buffers. */
    {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_VERTEX, &agx_nir_options, "vs-texel-buf-bindless");
@@ -83,11 +84,12 @@ check_reads_images_texel_buffers(void)
          .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32G32B32A32_FLOAT);
       CHECK(!hk_shader_reads_images(b.shader));
       CHECK(hk_shader_reads_texel_buffers(b.shader));
+      CHECK(!hk_shader_writes_texel_buffers(b.shader));
       ralloc_free(b.shader);
    }
 
    /* 3. Storage texel buffer image_deref_load (GLSL_SAMPLER_DIM_BUF):
-    * NOT reads_images, IS reads_texel_buffers. */
+    * NOT reads_images, IS reads_texel_buffers, NOT writes_texel_buffers. */
    {
       nir_builder b = nir_builder_init_simple_shader(
          MESA_SHADER_VERTEX, &agx_nir_options, "vs-texel-buf-deref");
@@ -101,6 +103,50 @@ check_reads_images_texel_buffers(void)
          .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32G32B32A32_FLOAT);
       CHECK(!hk_shader_reads_images(b.shader));
       CHECK(hk_shader_reads_texel_buffers(b.shader));
+      CHECK(!hk_shader_writes_texel_buffers(b.shader));
+      ralloc_free(b.shader);
+   }
+
+   /* 3b. Storage texel buffer stores/atomics: IS writes_texel_buffers, whereas
+    * 2D image stores are NOT writes_texel_buffers. */
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cs-texel-buf-store");
+      nir_bindless_image_store(
+         &b, nir_imm_int(&b, 0), nir_imm_ivec4(&b, 0, 0, 0, 0),
+         nir_imm_int(&b, 0), nir_imm_vec4(&b, 0, 0, 0, 0), nir_imm_int(&b, 0),
+         .image_dim = GLSL_SAMPLER_DIM_BUF,
+         .format = PIPE_FORMAT_R32G32B32A32_FLOAT);
+      CHECK(hk_shader_reads_texel_buffers(b.shader));
+      CHECK(hk_shader_writes_texel_buffers(b.shader));
+      ralloc_free(b.shader);
+   }
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cs-texel-buf-deref-atomic");
+      nir_variable *var = nir_variable_create(
+         b.shader, nir_var_image,
+         glsl_image_type(GLSL_SAMPLER_DIM_BUF, false, GLSL_TYPE_UINT), "buf");
+      nir_deref_instr *deref = nir_build_deref_var(&b, var);
+      nir_image_deref_atomic(
+         &b, 32, &deref->def, nir_imm_ivec4(&b, 0, 0, 0, 0),
+         nir_imm_int(&b, 0), nir_imm_int(&b, 1),
+         .image_dim = GLSL_SAMPLER_DIM_BUF, .format = PIPE_FORMAT_R32_UINT,
+         .atomic_op = nir_atomic_op_iadd);
+      CHECK(hk_shader_reads_texel_buffers(b.shader));
+      CHECK(hk_shader_writes_texel_buffers(b.shader));
+      ralloc_free(b.shader);
+   }
+   {
+      nir_builder b = nir_builder_init_simple_shader(
+         MESA_SHADER_COMPUTE, &agx_nir_options, "cs-2d-img-store");
+      nir_bindless_image_store(
+         &b, nir_imm_int(&b, 0), nir_imm_ivec4(&b, 0, 0, 0, 0),
+         nir_imm_int(&b, 0), nir_imm_vec4(&b, 0, 0, 0, 0), nir_imm_int(&b, 0),
+         .image_dim = GLSL_SAMPLER_DIM_2D,
+         .format = PIPE_FORMAT_R32G32B32A32_FLOAT);
+      CHECK(!hk_shader_reads_texel_buffers(b.shader));
+      CHECK(!hk_shader_writes_texel_buffers(b.shader));
       ralloc_free(b.shader);
    }
 

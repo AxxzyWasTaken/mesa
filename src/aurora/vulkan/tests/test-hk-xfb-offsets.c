@@ -153,13 +153,25 @@ test_chip(enum agx_chip chip)
    const VkDeviceSize counter_off0 = 0x40;
    const VkDeviceSize counter_off1 = 0x80;
 
+   struct hk_cs pre_gfx = {
+      .cmd = &f.cmd,
+      .type = HK_CS_CDM,
+   };
+   f.cmd.current_cs.pre_gfx = &pre_gfx;
+
+   const enum agx_barrier expected_barrier =
+      agx_chip_cdm_pure_ssbo_weak(chip) ? (AGX_BARRIER_NONE | AGX_PREGFX)
+                                        : (AGX_BARRIER_ALL | AGX_PREGFX);
+   const bool expect_weak = !(expected_barrier & AGX_BARRIER_ALL);
+
    /* Session 0: begin without counter buffers, end with counter buffer 0. */
    hk_CmdBeginTransformFeedbackEXT(cb, 0, 0, NULL, NULL);
    const uint64_t offs0 = f.cmd.state.gfx.xfb_offsets;
    CHECK(offs0 != 0);
    CHECK(f.cmd.state.gfx.xfb_enabled);
    CHECK(dispatch_count == 1);
-   CHECK(last_dispatch.barrier == (AGX_BARRIER_ALL | AGX_PREGFX));
+   CHECK(last_dispatch.barrier == expected_barrier);
+   CHECK(pre_gfx.pre_gfx_needs_end_flush == expect_weak);
    CHECK(last_dispatch.grid_x == 4);
    for (unsigned i = 0; i < 4; ++i) {
       CHECK(last_dispatch.params.dest[i] == offs0 + i * sizeof(uint32_t));
@@ -170,6 +182,7 @@ test_chip(enum agx_chip chip)
    CHECK(!f.cmd.state.gfx.xfb_enabled);
    CHECK(f.cmd.state.gfx.xfb_offsets == offs0);
    CHECK(dispatch_count == 2);
+   CHECK(last_dispatch.barrier == expected_barrier);
    CHECK(last_dispatch.grid_x == 1);
    CHECK(last_dispatch.params.dest[0] ==
          counter_buf.vk.device_address + counter_off0);
@@ -184,6 +197,7 @@ test_chip(enum agx_chip chip)
    CHECK(ranges_disjoint(offs0, offs1, 4 * sizeof(uint32_t)));
    CHECK(f.cmd.state.gfx.xfb_enabled);
    CHECK(dispatch_count == 3);
+   CHECK(last_dispatch.barrier == expected_barrier);
    CHECK(last_dispatch.grid_x == 4);
    for (unsigned i = 0; i < 4; ++i) {
       CHECK(last_dispatch.params.dest[i] == offs1 + i * sizeof(uint32_t));
@@ -193,6 +207,7 @@ test_chip(enum agx_chip chip)
    hk_CmdEndTransformFeedbackEXT(cb, 0, 1, &counter_handle, &counter_off1);
    CHECK(!f.cmd.state.gfx.xfb_enabled);
    CHECK(dispatch_count == 4);
+   CHECK(last_dispatch.barrier == expected_barrier);
    CHECK(last_dispatch.grid_x == 1);
    CHECK(last_dispatch.params.dest[0] ==
          counter_buf.vk.device_address + counter_off1);
@@ -212,6 +227,7 @@ test_chip(enum agx_chip chip)
    CHECK(ranges_disjoint(offs0, offs2, 4 * sizeof(uint32_t)));
    CHECK(ranges_disjoint(offs1, offs2, 4 * sizeof(uint32_t)));
    CHECK(dispatch_count == 5);
+   CHECK(last_dispatch.barrier == expected_barrier);
    CHECK(last_dispatch.grid_x == 4);
    for (unsigned i = 0; i < 4; ++i)
       CHECK(last_dispatch.params.dest[i] == offs2 + i * sizeof(uint32_t));
@@ -223,16 +239,36 @@ test_chip(enum agx_chip chip)
    hk_CmdEndTransformFeedback2EXT(cb, 1, 1, &info2);
    CHECK(!f.cmd.state.gfx.xfb_enabled);
    CHECK(dispatch_count == 6);
+   CHECK(last_dispatch.barrier == expected_barrier);
    CHECK(last_dispatch.grid_x == 1);
    CHECK(last_dispatch.params.dest[0] == UINT64_C(0x50000100));
    CHECK(last_dispatch.params.src[0] == offs2 + sizeof(uint32_t));
+
+   /* Alias-scope and FULLCDMBARRIER guards must fall back to AGX_BARRIER_ALL
+    * even on single-die coherent chips and leave pre_gfx_needs_end_flush clear. */
+   pre_gfx.pre_gfx_needs_end_flush = false;
+   f.dev.host_alias.dynamic = true;
+   f.cmd.state.touches_alias_fd = true;
+   hk_CmdBeginTransformFeedbackEXT(cb, 0, 0, NULL, NULL);
+   CHECK(dispatch_count == 7);
+   CHECK(last_dispatch.barrier == (AGX_BARRIER_ALL | AGX_PREGFX));
+   CHECK(!pre_gfx.pre_gfx_needs_end_flush);
+   f.cmd.state.touches_alias_fd = false;
+   f.dev.host_alias.dynamic = false;
+
+   f.dev.perftest |= HK_PERF_FULLCDMBARRIER;
+   hk_CmdEndTransformFeedbackEXT(cb, 0, 1, &counter_handle, &counter_off0);
+   CHECK(dispatch_count == 8);
+   CHECK(last_dispatch.barrier == (AGX_BARRIER_ALL | AGX_PREGFX));
+   CHECK(!pre_gfx.pre_gfx_needs_end_flush);
+   f.dev.perftest &= ~HK_PERF_FULLCDMBARRIER;
 
    /* End with no offset block (e.g. after a prior OOM) must not dispatch. */
    f.cmd.state.gfx.xfb_offsets = 0;
    f.cmd.state.gfx.xfb_enabled = true;
    hk_CmdEndTransformFeedbackEXT(cb, 0, 1, &counter_handle, &counter_off0);
    CHECK(!f.cmd.state.gfx.xfb_enabled);
-   CHECK(dispatch_count == 6);
+   CHECK(dispatch_count == 8);
 
    fixture_fini(&f);
    return 0;
@@ -247,6 +283,7 @@ main(void)
       AGX_CHIP_G16G,
       AGX_CHIP_G17P,
       AGX_CHIP_G17S,
+      AGX_CHIP_G17D,
       AGX_CHIP_G18G,
    };
 

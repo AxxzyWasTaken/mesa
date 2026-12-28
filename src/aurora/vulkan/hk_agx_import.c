@@ -163,7 +163,10 @@ import_stage(struct hk_device *dev, struct hk_shader *s,
                              HK_ROOT_READS_ADDRESS;
    s->info.agx3_push_read_dwords = UINT64_MAX;
    s->info.reads_external_memory = true;
+   s->info.reads_ubo = true;
+   s->info.reads_global_memory = true;
    s->info.reads_images = p->textures != 0;
+   s->info.reads_img_dims = p->textures != 0 ? HK_IMG_DIM_ALL : 0;
    struct agx_shader_info *i = &s->b.info;
    *i = (struct agx_shader_info){
       .stage = stage, .nr_gprs = p->gprs, .scratch_size = p->scratch,

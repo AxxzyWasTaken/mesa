@@ -154,6 +154,9 @@ struct program {
 /* What may be true before an instruction, for the lanes at each nesting count
  * of the execution mask. Lanes at count 0 are active. */
 struct state {
+   /* lanes[0] says some path can have an active lane. Track separately
+    * whether any incoming path can have none. */
+   bool may_be_empty;
    bool lanes[MAX_NEST + 1]; /* whether a lane may be at this count */
    uint8_t half[MAX_NEST + 1][NUM_HALVES];
 };
@@ -375,6 +378,10 @@ flow_to(struct walk *w, unsigned to, const struct state *s)
 {
    if (to >= w->p->count)
       return;
+   if (s->may_be_empty && !w->states[to].may_be_empty) {
+      w->states[to].may_be_empty = true;
+      w->dirty[to] = true;
+   }
    for (unsigned c = 0; c <= MAX_NEST; ++c) {
       if (merge_lanes(&w->states[to], c, s, c))
          w->dirty[to] = true;
@@ -431,6 +438,8 @@ static bool
 move_lanes(const struct instr *in, const struct state *s, struct state *out)
 {
    memset(out, 0, sizeof(*out));
+   /* Conservatively forget non-emptiness when the mask changes. */
+   out->may_be_empty = true;
    for (unsigned c = 0; c <= MAX_NEST; ++c) {
       if (!s->lanes[c])
          continue;
@@ -504,14 +513,26 @@ walk_program(const struct program *p, enum walk_mode mode)
 
       unsigned next = i + 1;
       switch (in->name) {
+      case AGX3_MN_end:
+         /* The out-of-line triangle edge tests follow end in memory. */
+         break;
       case AGX3_MN_b:
       case AGX3_MN_bn: {
          /* b branches when a lane is active, bn when none is. */
          const bool b = in->name == AGX3_MN_b;
-         if (s.lanes[0])
+         /* A taken b proves a nonempty mask until the next mask op.
+          * In particular, a straight-line edge test entered by b cannot
+          * fall through its return b into a different edge test. */
+         const bool may_be_empty = s.may_be_empty;
+         if (s.lanes[0]) {
+            s.may_be_empty = false;
             flow_to(&w, b ? in->target : i + 1, &s);
-         s.lanes[0] = false;
-         flow_to(&w, b ? i + 1 : in->target, &s);
+         }
+         if (may_be_empty) {
+            s.may_be_empty = true;
+            s.lanes[0] = false;
+            flow_to(&w, b ? i + 1 : in->target, &s);
+         }
          next = MIN2(next, in->target);
          break;
       }

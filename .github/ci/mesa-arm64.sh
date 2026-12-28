@@ -45,6 +45,24 @@ meson setup build-lavapipe \
 meson test -C build-lavapipe --suite lavapipe \
   --timeout-multiplier 3 --print-errorlogs
 
+# Borealis tests that run its shaders on Lavapipe use eight lanes or fewer above,
+# on Fedora's Lavapipe. Run them with 16 on this one: Mesa releases without
+# 06cfd2aee769 overflow the stack there. The wrapper replaces the width that
+# Meson sets.
+meson compile -C build-lavapipe vulkan_lvp lvp_devenv_icd
+meson devenv -C build-lavapipe \
+  meson test -C "$PWD/build" --no-rebuild --suite lavapipe \
+  --wrapper 'env LP_NATIVE_VECTOR_WIDTH=512' --logbase lavapipe-16-lanes \
+  --num-processes "$(nproc)" --timeout-multiplier 3 --print-errorlogs
+# They skip if there is no Lavapipe or it lacks a feature, which Meson accepts.
+if grep '"result": "SKIP"' build/meson-logs/lavapipe-16-lanes-env.json; then
+  echo "Borealis tests did not run on Lavapipe with 16 lanes." >&2
+  exit 1
+elif [[ $? != 1 ]]; then
+  echo "Could not check the Borealis tests with 16 lanes." >&2
+  exit 1
+fi
+
 ccache --show-stats
 # Hits refresh an object's timestamp, so this keeps what the current tree uses
 # and drops the rest. Otherwise the saved cache grows to its 5 GiB limit, and two

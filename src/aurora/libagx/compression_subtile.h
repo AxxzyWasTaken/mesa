@@ -35,13 +35,17 @@ agx3_r11_raw_subtile_offset_B(uint64_t metadata, uint32_t x, uint32_t y)
    if (((modes >> (8 * (subtile & 3))) & 0xffu) != 0x7fu)
       return AGX3_R11_SUBTILE_NO_RAW;
 
-   /* Each preceding subtile's byte encodes its length minus one. */
+   /* Each preceding subtile's byte encodes its length minus one, except that a
+    * zero subtile, which is what a store leaves of one outside the image, takes
+    * no space (measured on M4 and M5).
+    */
    uint32_t offset_B = 0;
 #ifdef __OPENCL_C_VERSION__
 #pragma unroll
 #endif
    for (uint32_t j = 0; j < 7; ++j) {
-      const uint32_t size_B = ((metadata >> (8 * j)) & 0xffu) + 1;
+      const uint32_t mode = (metadata >> (8 * j)) & 0xffu;
+      const uint32_t size_B = mode + (mode != 0);
       offset_B += j < subtile ? size_B : 0;
    }
    return offset_B;
