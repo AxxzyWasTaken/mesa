@@ -3397,9 +3397,8 @@ hk_flush_pending_indirect(struct hk_cmd_buffer *cmd, struct hk_cs *cs)
       }
       if (unlikely(entries[k].lazy_twin_site)) {
          /* Either form starts with the launch. A twin replaces its program. */
-         struct hk_lazy_twin_site *site = util_dynarray_element(
-            &cmd->lazy_twin_sites, struct hk_lazy_twin_site,
-            entries[k].lazy_twin_site - 1);
+         struct hk_lazy_twin_site *site = hk_lazy_twin_site_at(
+            &cmd->lazy_twin_sites, entries[k].lazy_twin_site - 1);
          assert(site->cs == cs && !site->record);
          site->record = sink.data;
       }

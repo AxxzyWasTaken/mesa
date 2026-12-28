@@ -244,7 +244,7 @@ wave2_fixture_init(struct wave2_fixture *f, enum agx_chip chip)
    util_dynarray_init(&f->cmd.oq_ends, NULL);
    util_dynarray_init(&f->cmd.meta_push_saves, NULL);
    util_dynarray_init(&f->cmd.large_bos, NULL);
-   util_dynarray_init(&f->cmd.lazy_twin_sites, NULL);
+   f->cmd.lazy_twin_sites = (struct hk_lazy_twin_site_store){0};
    util_dynarray_init(&f->cmd.lazy_twin_refs, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_bos, NULL);
    util_dynarray_init(&f->cmd.lazy_twin_border_uab_sets, NULL);
@@ -309,7 +309,9 @@ wave2_fixture_fini(struct wave2_fixture *f)
    util_dynarray_fini(&f->cmd.oq_ends);
    util_dynarray_fini(&f->cmd.meta_push_saves);
    util_dynarray_fini(&f->cmd.large_bos);
-   util_dynarray_fini(&f->cmd.lazy_twin_sites);
+   hk_cmd_buffer_reset_lazy_twin_sites(&f->cmd);
+   free(f->cmd.lazy_twin_sites.chunks);
+   f->cmd.lazy_twin_sites = (struct hk_lazy_twin_site_store){0};
    util_dynarray_fini(&f->cmd.lazy_twin_refs);
    util_dynarray_fini(&f->cmd.lazy_twin_bos);
    util_dynarray_fini(&f->cmd.lazy_twin_border_uab_sets);

@@ -923,6 +923,7 @@ hk_CreateCommandPool(VkDevice _device,
    list_inithead(&pool->free_cs);
    pool->num_free_cs = 0;
    pool->num_free_push_sets = 0;
+   pool->num_free_lazy_twin_chunks = 0;
    for (unsigned b = 0; b < HK_CMD_LARGE_BUCKETS; ++b)
       list_inithead(&pool->free_large_bos[b]);
 
@@ -1198,6 +1199,12 @@ hk_cmd_pool_trim_warm(struct hk_cmd_pool *pool)
    }
 
    hk_device_free_span_list(dev, &dead_spans);
+
+   for (uint32_t i = 0; i < pool->num_free_lazy_twin_chunks; ++i) {
+      free(pool->free_lazy_twin_chunks[i]);
+      pool->free_lazy_twin_chunks[i] = NULL;
+   }
+   pool->num_free_lazy_twin_chunks = 0;
 }
 
 static void
@@ -1261,6 +1268,12 @@ hk_cmd_pool_destroy_bos(struct hk_cmd_pool *pool)
       pool->free_push_sets[i] = NULL;
    }
    pool->num_free_push_sets = 0;
+
+   for (uint32_t i = 0; i < pool->num_free_lazy_twin_chunks; ++i) {
+      free(pool->free_lazy_twin_chunks[i]);
+      pool->free_lazy_twin_chunks[i] = NULL;
+   }
+   pool->num_free_lazy_twin_chunks = 0;
 
    hk_cmd_pool_destroy_large_bos(pool);
 }

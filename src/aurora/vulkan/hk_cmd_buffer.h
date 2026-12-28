@@ -7180,6 +7180,29 @@ struct hk_m5_superset_fs_site {
    bool uses_blend_constant;
 };
 
+/* Fixed-size chunked storage for cmd->lazy_twin_sites: growing across chunks
+ * never realloc()/memcpy()s 672-byte hk_lazy_twin_site entries, indexed lookup
+ * stays O(1), and reset immediately returns chunks to the pool's bounded
+ * freelist (zero idle RSS per VkCommandBuffer). */
+#define HK_LAZY_TWIN_CHUNK_SHIFT 6u
+#define HK_LAZY_TWIN_CHUNK_SITES (1u << HK_LAZY_TWIN_CHUNK_SHIFT)
+#define HK_LAZY_TWIN_CHUNK_MASK  (HK_LAZY_TWIN_CHUNK_SITES - 1u)
+
+struct hk_lazy_twin_site;
+
+struct hk_lazy_twin_site_store {
+   struct hk_lazy_twin_site **chunks;
+   uint32_t count;
+   uint32_t chunk_count;
+   uint32_t chunk_cap;
+};
+
+static inline uint32_t
+hk_lazy_twin_site_count(const struct hk_lazy_twin_site_store *store)
+{
+   return store->count;
+}
+
 struct hk_cmd_buffer {
    struct vk_command_buffer vk;
 
@@ -8044,7 +8067,7 @@ struct hk_cmd_buffer {
    /* Recorded draw/dispatch sites emitted with a border-free / minLod-free
     * lazy twin on a late-sampled-descriptor layout (struct hk_lazy_twin_site),
     * patched before submission if border/minLod emulation activates later. */
-   struct util_dynarray lazy_twin_sites;
+   struct hk_lazy_twin_site_store lazy_twin_sites;
    /* A reference on each struct hk_lazy_twin_ref the sites use, until the
     * sites are dropped. The sites have none of their own: all threads that
     * record with a shader would write to its counter in each draw. The last
@@ -9065,9 +9088,32 @@ void hk_cmd_lazy_twin_site_init_minmax(struct hk_cmd_buffer *cmd,
  * more than the site's index in cmd->lazy_twin_sites, or 0 if none was added. */
 uint32_t hk_cmd_buffer_add_lazy_twin_site(struct hk_cmd_buffer *cmd,
                                           const struct hk_lazy_twin_site *site);
+/* Construct a site in place inside cmd->lazy_twin_sites to avoid copying the
+ * 672-byte struct through the stack. Must be paired with commit. */
+struct hk_lazy_twin_site *
+hk_cmd_buffer_begin_lazy_twin_site(struct hk_cmd_buffer *cmd);
+uint32_t hk_cmd_buffer_commit_lazy_twin_site(struct hk_cmd_buffer *cmd,
+                                             struct hk_lazy_twin_site *dst);
 /* As above, for a record that is already in the stream. */
 void hk_cmd_buffer_note_lazy_twin_site(struct hk_cmd_buffer *cmd,
                                        const struct hk_lazy_twin_site *site);
+
+static inline struct hk_lazy_twin_site *
+hk_lazy_twin_site_at(const struct hk_lazy_twin_site_store *store, uint32_t idx)
+{
+   assert(idx < store->count);
+   return &store->chunks[idx >> HK_LAZY_TWIN_CHUNK_SHIFT]
+                        [idx & HK_LAZY_TWIN_CHUNK_MASK];
+}
+
+#define hk_lazy_twin_sites_foreach(store_ptr, var)                             \
+   for (uint32_t _lt_i = 0, _lt_n = (store_ptr)->count, _lt_brk = 0;           \
+        !_lt_brk && _lt_i < _lt_n; ++_lt_i)                                    \
+      for (struct hk_lazy_twin_site *var =                                     \
+              (_lt_brk = 1,                                                    \
+               &(store_ptr)->chunks[_lt_i >> HK_LAZY_TWIN_CHUNK_SHIFT]         \
+                                   [_lt_i & HK_LAZY_TWIN_CHUNK_MASK]);         \
+           var; var = NULL, _lt_brk = 0)
 
 static inline void
 hk_cmd_buffer_move_lazy_twin_sites(struct hk_cs *dst, const struct hk_cs *src,
@@ -9075,10 +9121,10 @@ hk_cmd_buffer_move_lazy_twin_sites(struct hk_cs *dst, const struct hk_cs *src,
 {
    /* A jump changes ownership but leaves the launch records in place.
     * Keep the moved sites reachable if dst is itself merged later. */
-   struct hk_lazy_twin_site *sites = src->cmd->lazy_twin_sites.data;
+   const struct hk_lazy_twin_site_store *store = &src->cmd->lazy_twin_sites;
    uint32_t index = src->lazy_twin_head;
    while (index) {
-      struct hk_lazy_twin_site *site = &sites[index - 1];
+      struct hk_lazy_twin_site *site = hk_lazy_twin_site_at(store, index - 1);
       assert(site->cs == src && hk_lazy_twin_site_is_cdm(site->kind));
       const uint32_t next = site->next_cdm_site;
       site->cs = dst;

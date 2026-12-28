@@ -700,7 +700,7 @@ test_late_desc_cb_patching(void)
    cmd->vk.base.device = &dev->vk;
    cmd->pack_gen = 1;
    list_inithead(&cmd->control_streams);
-   util_dynarray_init(&cmd->lazy_twin_sites, NULL);
+   cmd->lazy_twin_sites = (struct hk_lazy_twin_site_store){0};
    util_dynarray_init(&cmd->lazy_twin_refs, NULL);
    util_dynarray_init(&cmd->lazy_twin_bos, NULL);
    util_dynarray_init(&cmd->lazy_twin_border_uab_sets, NULL);
@@ -757,7 +757,8 @@ test_late_desc_cb_patching(void)
    CHECK(memcmp(after_2d, record, sizeof(record)) != 0);
 
    hk_cmd_buffer_reset_lazy_twin_sites(cmd);
-   util_dynarray_fini(&cmd->lazy_twin_sites);
+   free(cmd->lazy_twin_sites.chunks);
+   cmd->lazy_twin_sites = (struct hk_lazy_twin_site_store){0};
    util_dynarray_fini(&cmd->lazy_twin_refs);
    util_dynarray_fini(&cmd->lazy_twin_bos);
    util_dynarray_fini(&cmd->lazy_twin_border_uab_sets);

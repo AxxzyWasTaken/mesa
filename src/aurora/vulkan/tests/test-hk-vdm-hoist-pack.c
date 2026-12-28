@@ -1522,7 +1522,7 @@ test_lazy_twin_remap_and_bda_propagation(void)
    {
       reset_ops();
       struct hk_cmd_buffer *cmd = new_cmd();
-      util_dynarray_init(&cmd->lazy_twin_sites, test_ctx);
+      cmd->lazy_twin_sites = (struct hk_lazy_twin_site_store){0};
 
       struct hk_cs *a = add_vdm(cmd, &sp_a, NULL, NULL);
       struct hk_cs *b = add_vdm(cmd, &sp_b, NULL, NULL);
@@ -1543,8 +1543,13 @@ test_lazy_twin_remap_and_bda_propagation(void)
          {.kind = HK_LAZY_TWIN_SITE_HAL300_PPP_FS, .cs = c},
          {.kind = HK_LAZY_TWIN_SITE_HAL200_PPP_FS, .cs = d},
       };
-      for (unsigned i = 0; i < ARRAY_SIZE(sites); ++i)
-         util_dynarray_append(&cmd->lazy_twin_sites, sites[i]);
+      struct hk_lazy_twin_site *chunk_ptrs[1] = {sites};
+      cmd->lazy_twin_sites = (struct hk_lazy_twin_site_store){
+         .chunks = chunk_ptrs,
+         .chunk_count = 1,
+         .chunk_cap = 1,
+         .count = ARRAY_SIZE(sites),
+      };
 
       cmd->render_pack.head = false;
       cmd->render_pack.head_stream = c;
@@ -1552,7 +1557,8 @@ test_lazy_twin_remap_and_bda_propagation(void)
       cmd->render_pack.tail_stream = d;
 
       const unsigned merged = hk_render_pack_reorder_vdm(cmd, &test_hoist_ops);
-      struct hk_lazy_twin_site *out = cmd->lazy_twin_sites.data;
+      struct hk_lazy_twin_site *out =
+         hk_lazy_twin_site_at(&cmd->lazy_twin_sites, 0);
       T("Hoist/merge collapses C and D into A with lazy_twin_sites present",
         merged == 2 && g_ops.recycle_calls == 2 && g_ops.recycled[0] == c &&
            g_ops.recycled[1] == d);
