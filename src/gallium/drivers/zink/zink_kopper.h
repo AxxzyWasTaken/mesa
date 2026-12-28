@@ -70,6 +70,7 @@ struct kopper_swapchain {
    unsigned last_present;
    uint64_t present_serial;
    uint64_t queued_present_id;
+   uint64_t prior_present_id;
    uint64_t first_present_id;
    bool present_progress;
    unsigned num_images;

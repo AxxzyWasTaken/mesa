@@ -970,8 +970,10 @@ kopper_present(void *data, void *gdata, int thread_idx)
    }
    VkResult error2 = VKSCR(QueuePresentKHR)(screen->queue, &cpi->info);
    if (swapchain->present_serial && (error2 == VK_SUCCESS || error2 == VK_SUBOPTIMAL_KHR) &&
-       (error == VK_SUCCESS || error == VK_SUBOPTIMAL_KHR))
+       (error == VK_SUCCESS || error == VK_SUBOPTIMAL_KHR)) {
+      swapchain->prior_present_id = swapchain->queued_present_id;
       swapchain->queued_present_id = swapchain->present_serial;
+   }
    /* under the lock, so an acquire that returns the image finds it */
    if (cpi->info.waitSemaphoreCount)
       swapchain->images[cpi->image].present = cpi->sem;
@@ -1074,10 +1076,10 @@ zink_kopper_present_queue(struct zink_screen *screen, struct zink_resource *res,
       if (cdt->async) {
          util_queue_fence_wait(&swapchain->present_fence);
          simple_mtx_lock(&swapchain->lock);
-         previous = swapchain->queued_present_id;
+         previous = swapchain->prior_present_id;
          simple_mtx_unlock(&swapchain->lock);
       } else {
-         previous = swapchain->queued_present_id;
+         previous = swapchain->prior_present_id;
       }
    }
    if (cdt->async) {
@@ -1091,9 +1093,9 @@ zink_kopper_present_queue(struct zink_screen *screen, struct zink_resource *res,
          util_queue_finish(&screen->flush_queue);
       kopper_present(cpi, screen, -1);
    }
-   /* Let this frame run while the preceding swap reaches Present Complete.
-    * Throttle the producer before it samples input again, never the shared
-    * submit worker or a thread holding the queue or swapchain lock.
+   /* Leave room for an image at the X server and one rendering on the
+    * GPU. Wait for the older accepted swap before the next input poll.
+    * Do not block a worker or hold the queue or swapchain lock here.
     */
    if (previous) {
       /* Older X11 PutImage implementations advertise present wait but
