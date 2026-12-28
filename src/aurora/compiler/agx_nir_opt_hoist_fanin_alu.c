@@ -619,6 +619,15 @@ hoist_fanin_impl(nir_function_impl *impl, bool earliest_in_block,
                          nir_block_dominates(pc.best, ci->block))
                            ? pc.best
                            : ci->block;
+
+                     /* An input can be available earlier than the root. Keep
+                      * it at the cone target if moving it farther would
+                      * speculate work outside a uniform branch.
+                      */
+                     if (dest_blk != target &&
+                         crosses_uniform_if(target, dest_blk))
+                        dest_blk = target;
+
                      if (ci->block != dest_blk) {
                         if (!earliest_in_block || is_cheap_invariant(ci)) {
                            nir_instr_move(nir_after_block_before_jump(dest_blk),

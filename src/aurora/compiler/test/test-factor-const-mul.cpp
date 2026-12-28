@@ -1055,6 +1055,40 @@ TEST(FactorConstMul, HoistFaninSkipsUniformIfButAllowsDivergentIf)
    }
 }
 
+TEST(HoistFaninAlu, KeepInputsInsideUniformArm)
+{
+   for (bool early : {false, true}) {
+      for (bool uniform : {false, true}) {
+         SCOPED_TRACE(testing::Message() << "early=" << early
+                                         << " uniform=" << uniform);
+         nir_builder b = nir_builder_init_simple_shader(
+            MESA_SHADER_COMPUTE, &agx_nir_options, "nested-fanin");
+         nir_def *x = nir_unit_test_divergent_input(&b, 1, 32, 0);
+         nir_def *outer = uniform ? nir_unit_test_uniform_input(&b, 1, 1, 1)
+                                  : nir_unit_test_divergent_input(&b, 1, 1, 1);
+
+         nir_push_if(&b, outer);
+         nir_def *y = nir_unit_test_divergent_input(&b, 1, 32, 2);
+         nir_push_if(&b, nir_unit_test_divergent_input(&b, 1, 1, 3));
+         nir_def *neg = nir_ineg(&b, x);
+         nir_def *sum = nir_iadd(&b, neg, y);
+         nir_unit_test_output(&b, sum);
+         nir_pop_if(&b, NULL);
+         nir_pop_if(&b, NULL);
+
+         /* The sum can move up to y. Its first input only needs x, but
+          * speculating the negation outside a uniform arm wastes work.
+          */
+         EXPECT_TRUE(agx_nir_opt_hoist_fanin_alu_ex(b.shader, early, NULL));
+         nir_validate_shader(b.shader, "nested fan-in");
+         EXPECT_EQ(nir_def_instr(sum)->block, nir_def_instr(y)->block);
+         EXPECT_EQ(nir_def_instr(neg)->block,
+                   nir_def_instr(uniform ? y : x)->block);
+         ralloc_free(b.shader);
+      }
+   }
+}
+
 TEST(HoistFaninAlu, NearCliffAgx3bGateAndRetry)
 {
    /* Build a non-spilling compute shader sitting just above the 104-half
